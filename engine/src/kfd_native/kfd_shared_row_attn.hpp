@@ -1,0 +1,219 @@
+#pragma once
+// KFD Native Shared-Row Attention + Masked-V Zeroing (gfx1101, 0 HIP / 0 ROCr)
+// Absolute 64-key split geometry shared identically by M=1 decode and M<=16 verify/tree,
+// 4-Q-head shared KV tile reuse (27,904 B LDS <= 32 KiB, 2 CTAs/CU, 0 B scratch),
+// and per-query-row Masked-V zeroing on partially visible boundary tiles only.
+
+#include "kfd_driver.hpp"
+#if STRATA_HAS_LINUX_KFD_IOCTL_H
+#include "kfd_hsaco_registry.hpp"
+#endif
+#include "pm4_ib_engine.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace strata::kfd {
+
+inline constexpr int32_t kSharedRowSplitKeys    = 64;   // 4 x 16-key WMMA tiles per split
+inline constexpr int32_t kSharedRowTileKeys     = 16;   // RDNA3 WMMA 16x16x16
+inline constexpr int32_t kSharedRowQHeadsPerCta = 4;    // 4 Wave32 = 128 threads/CTA
+inline constexpr int32_t kSharedRowQHeadGroups  = 8;    // 32 Q-heads / 4 Q-heads per CTA
+inline constexpr int32_t kSharedRowMinSplits    = 16;   // live_range <= 2048
+inline constexpr int32_t kSharedRowMaxSplits    = 64;   // live_range > 2048
+inline constexpr int32_t kSharedRowHeadDim      = 128;
+inline constexpr int32_t kSharedRowNumQHeads    = 32;
+inline constexpr int32_t kSharedRowNumKvHeads   = 2;
+inline constexpr int32_t kSharedRowSwaWindow    = 2048; // exact 32 x 64-key splits
+inline constexpr uint32_t kSharedRowLdsBytes    = 27904u;
+
+// COv5 explicit kernarg struct for Pass 1 (64-key split attention).
+struct alignas(8) SharedRowAttnSplitArgs {
+    uint64_t q{0};             // [M, 32, 128] float
+    uint64_t k_cache_f16{0};   // [kv_cap, 2, 128] uint16_t
+    uint64_t v_cache_f16{0};   // [kv_cap, 2, 128] uint16_t
+    uint64_t tree_k_f16{0};    // nullptr if linear; [16, 2, 128] if tree
+    uint64_t tree_v_f16{0};    // nullptr if linear; [16, 2, 128] if tree
+    uint64_t depth{0};         // nullptr if linear; [M] int32_t
+    uint64_t masks{0};         // nullptr if linear; [M] uint16_t
+    uint64_t part_o{0};        // [M, 32, num_splits, 128] float
+    uint64_t part_m{0};        // [M, 32, num_splits] float
+    uint64_t part_l{0};        // [M, 32, num_splits] float
+    int32_t  m{1};
+    int32_t  start_pos{0};
+    int32_t  is_swa{0};
+    int32_t  swa_window{kSharedRowSwaWindow};
+    int32_t  kv_cap{kSharedRowSwaWindow};
+    int32_t  num_splits{kSharedRowMinSplits};
+    int32_t  is_tree{0};
+    int32_t  pad0{0};
+    uint64_t d_pos_ptr{0};     // optional device pointer overriding start_pos
+};
+static_assert(sizeof(SharedRowAttnSplitArgs) == 120);
+static_assert(offsetof(SharedRowAttnSplitArgs, d_pos_ptr) == 0x70);
+
+// COv5 explicit kernarg struct for Pass 2 (deterministic ascending split combine + sigmoid gate).
+struct alignas(8) SharedRowAttnCombineArgs {
+    uint64_t gate{0};          // [M, 32, 128] float
+    uint64_t part_o{0};        // [M, 32, num_splits, 128] float
+    uint64_t part_m{0};        // [M, 32, num_splits] float
+    uint64_t part_l{0};        // [M, 32, num_splits] float
+    uint64_t out_f32{0};       // [M, 32, 128] float (nullable)
+    uint64_t out_f16{0};       // [M, 32, 128] uint16_t (nullable)
+    int32_t  m{1};
+    int32_t  num_splits{kSharedRowMinSplits};
+};
+static_assert(sizeof(SharedRowAttnCombineArgs) == 56);
+static_assert(offsetof(SharedRowAttnCombineArgs, num_splits) == 0x34);
+
+// Sticky adaptive split selector: MUST be identical for M=1 decode and M=8/16 verify.
+[[nodiscard]] constexpr int32_t select_shared_row_splits(
+    int32_t is_swa, int32_t swa_window, int32_t max_context_or_pos) noexcept {
+    const int32_t live = is_swa ? swa_window : max_context_or_pos;
+    return (live <= kSharedRowSwaWindow) ? kSharedRowMinSplits : kSharedRowMaxSplits;
+}
+
+struct SharedRowSplitBounds {
+    int32_t k_min{0};
+    int32_t k_limit{0};
+    int32_t s_begin{0};
+    int32_t s_end{0};
+};
+
+[[nodiscard]] constexpr SharedRowSplitBounds compute_shared_row_bounds(
+    int32_t q_min_pos, int32_t q_max_pos, int32_t is_swa,
+    int32_t swa_window, int32_t kv_cap) noexcept {
+    const int32_t k_min = (is_swa && q_min_pos >= swa_window) ? (q_min_pos - swa_window + 1) : 0;
+    const int32_t k_limit = (!is_swa && q_max_pos >= kv_cap) ? (kv_cap - 1) : q_max_pos;
+    return SharedRowSplitBounds{
+        .k_min = k_min,
+        .k_limit = k_limit,
+        .s_begin = k_min / kSharedRowSplitKeys,
+        .s_end = (k_limit >= 0) ? (k_limit / kSharedRowSplitKeys) : -1,
+    };
+}
+
+// Absolute split ownership parity helper: split_id owns all s with (s % num_splits) == split_id.
+[[nodiscard]] constexpr int32_t first_owned_split(
+    int32_t s_begin, int32_t split_id, int32_t num_splits) noexcept {
+    const int32_t rem = s_begin % num_splits;
+    return s_begin + ((split_id >= rem) ? (split_id - rem) : (split_id + num_splits - rem));
+}
+
+#if STRATA_HAS_LINUX_KFD_IOCTL_H
+// Host-side PM4 StaticIB emitter for Pass 1 + barrier + Pass 2.
+[[nodiscard]] inline Result<void> emit_shared_row_attention(
+    pm4::StaticIB& ib,
+    KernargArena& arena,
+    const KfdDriver& drv,
+    const elf::ResolvedKernel& rk_split,
+    const elf::ResolvedKernel& rk_combine,
+    const SharedRowAttnSplitArgs& split_args,
+    const SharedRowAttnCombineArgs& combine_args) noexcept {
+    const uint32_t gy = static_cast<uint32_t>((split_args.m + 15) / 16);
+    const uint32_t ns = static_cast<uint32_t>(split_args.num_splits);
+    if (auto r = HsacoRegistry::emit_kernel(
+            ib, arena, drv, rk_split,
+            static_cast<uint32_t>(kSharedRowQHeadGroups), gy, ns,
+            128u, 1u, 1u,
+            split_args, /*dynamic_lds_bytes=*/0u); !r) {
+        return r;
+    }
+    ib.emit_intra_chain_barrier();
+    return HsacoRegistry::emit_kernel(
+        ib, arena, drv, rk_combine,
+        static_cast<uint32_t>(kSharedRowNumQHeads),
+        static_cast<uint32_t>(combine_args.m), 1u,
+        128u, 1u, 1u,
+        combine_args, /*dynamic_lds_bytes=*/0u);
+}
+
+#endif // STRATA_HAS_LINUX_KFD_IOCTL_H
+
+// CPU reference for 64-key absolute split + Masked-V zeroing (used by hardware-free parity tests).
+// Guarantees future/evicted V values (even NaN/Inf poison) are zeroed before PV accumulation.
+inline void shared_row_split64_masked_v_ref(
+    std::span<const float> q_vec,       // [head_dim]
+    std::span<const float> k_ring,      // [kv_cap * head_dim]
+    std::span<const float> v_ring,      // [kv_cap * head_dim]
+    std::span<float> out_vec,           // [head_dim]
+    int32_t qpos,
+    int32_t is_swa,
+    int32_t swa_window,
+    int32_t kv_cap,
+    int32_t num_splits,
+    float scale) noexcept {
+    const int32_t head_dim = static_cast<int32_t>(q_vec.size());
+    const int32_t k_min = (is_swa && qpos >= swa_window) ? (qpos - swa_window + 1) : 0;
+    const int32_t k_limit = (!is_swa && qpos >= kv_cap) ? (kv_cap - 1) : qpos;
+    const int32_t s_begin = k_min / kSharedRowSplitKeys;
+    const int32_t s_end = k_limit / kSharedRowSplitKeys;
+
+    std::vector<float> part_o(static_cast<size_t>(num_splits) * static_cast<size_t>(head_dim), 0.0f);
+    std::vector<float> part_m(static_cast<size_t>(num_splits), -1e30f);
+    std::vector<float> part_l(static_cast<size_t>(num_splits), 0.0f);
+
+    for (int32_t sid = 0; sid < num_splits; ++sid) {
+        float m_acc = -1e30f;
+        float l_acc = 0.0f;
+        float* o_ptr = &part_o[static_cast<size_t>(sid) * static_cast<size_t>(head_dim)];
+        for (int32_t s = first_owned_split(s_begin, sid, num_splits); s <= s_end; s += num_splits) {
+            const int32_t split_k0 = s * kSharedRowSplitKeys;
+            for (int32_t t = 0; t < 4; ++t) {
+                const int32_t tile_k0 = split_k0 + t * kSharedRowTileKeys;
+                const int32_t tile_k1 = tile_k0 + kSharedRowTileKeys - 1;
+                if (tile_k1 < k_min || tile_k0 > k_limit) continue;
+                const bool partial = (tile_k0 < k_min) || (tile_k1 > k_limit);
+                for (int32_t r = 0; r < kSharedRowTileKeys; ++r) {
+                    const int32_t kp = tile_k0 + r;
+                    const bool valid = (kp >= k_min) && (kp <= k_limit);
+                    if (!valid) continue; // Masked-V zeroing: never touch future/evicted V or K
+                    const int32_t slot = is_swa ? (kp % kv_cap) : kp;
+                    const float* kr = &k_ring[static_cast<size_t>(slot) * static_cast<size_t>(head_dim)];
+                    const float* vr = &v_ring[static_cast<size_t>(slot) * static_cast<size_t>(head_dim)];
+                    float dot = 0.0f;
+                    for (int32_t d = 0; d < head_dim; ++d) dot += q_vec[static_cast<size_t>(d)] * kr[d];
+                    dot *= scale;
+                    const float m_new = std::max(m_acc, dot);
+                    const float alpha = (l_acc == 0.0f) ? 0.0f : std::exp(m_acc - m_new);
+                    const float p = std::exp(dot - m_new);
+                    l_acc = l_acc * alpha + p;
+                    for (int32_t d = 0; d < head_dim; ++d) {
+                        const float v_val = (partial && !valid) ? 0.0f : vr[d];
+                        o_ptr[d] = o_ptr[d] * alpha + p * v_val;
+                    }
+                    m_acc = m_new;
+                }
+            }
+        }
+        part_m[static_cast<size_t>(sid)] = m_acc;
+        part_l[static_cast<size_t>(sid)] = l_acc;
+    }
+
+    // Pass 2: deterministic ascending split merge
+    float m_tot = -1e30f;
+    float l_tot = 0.0f;
+    std::fill(out_vec.begin(), out_vec.end(), 0.0f);
+    for (int32_t sid = 0; sid < num_splits; ++sid) {
+        const float pl = part_l[static_cast<size_t>(sid)];
+        if (pl == 0.0f) continue;
+        const float pm = part_m[static_cast<size_t>(sid)];
+        const float m_new = std::max(m_tot, pm);
+        const float a0 = (l_tot == 0.0f) ? 0.0f : std::exp(m_tot - m_new);
+        const float a1 = std::exp(pm - m_new);
+        const float* po = &part_o[static_cast<size_t>(sid) * static_cast<size_t>(head_dim)];
+        for (int32_t d = 0; d < head_dim; ++d) {
+            out_vec[static_cast<size_t>(d)] = out_vec[static_cast<size_t>(d)] * a0 + po[d] * a1;
+        }
+        l_tot = l_tot * a0 + pl * a1;
+        m_tot = m_new;
+    }
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    for (int32_t d = 0; d < head_dim; ++d) out_vec[static_cast<size_t>(d)] *= inv_l;
+}
+
+} // namespace strata::kfd

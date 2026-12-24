@@ -27,6 +27,9 @@
 #include "strata/quant/strata-quant-common.h"
 #include "glimmer_w7_hotpath_dispatch_gfx1101.hpp"
 #include "glimmer_mall_tile_swizzle_gfx1101.hpp"
+#ifdef STRATA_NATIVE_KFD_ONLY
+#include "glimmer_global_kv_2bit_gfx1101.hpp"
+#endif
 
 namespace strata::glimmer::hip_kernels {
 
@@ -1562,3 +1565,8 @@ attention_mall_swizzle_tile_gfx1101(
 }
 
 }  // namespace strata::glimmer::hip_kernels
+
+#ifdef STRATA_NATIVE_KFD_ONLY
+#include "glimmer_shared_row_attn_gfx1101.hpp"
+#include "glimmer_tree32_gfx1101.hpp"
+#endif

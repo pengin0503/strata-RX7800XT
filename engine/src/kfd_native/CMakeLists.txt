@@ -17,6 +17,15 @@ set_target_properties(test_kfd_native_cxx23 PROPERTIES
 )
 target_link_libraries(test_kfd_native_cxx23 PRIVATE strata_kfd_native)
 
+# Hardware-free C++23 Wave A-D & RDNA3 port verification suite (0 HIP, 0 ROCr)
+add_executable(test_kfd_wave_abcd_ports tests/test_kfd_wave_abcd_ports.cpp)
+set_target_properties(test_kfd_wave_abcd_ports PROPERTIES
+  CXX_STANDARD 23
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
+)
+target_link_libraries(test_kfd_wave_abcd_ports PRIVATE strata_kfd_native)
+
 # Real RX 7800 XT hardware benchmark binary (4-chain PM4 IB microsecond latency probe)
 add_executable(bench_kfd_4chain_gfx1101 bench/bench_kfd_4chain_gfx1101.cpp)
 set_target_properties(bench_kfd_4chain_gfx1101 PROPERTIES
@@ -83,7 +92,15 @@ if(STRATA_BUILD_OFFLINE_HSACO)
     set(_out "${_hsaco_dir}/${_stem}.gfx1101.hsaco")
     set(_verify_headers "")
     if(_stem STREQUAL "glimmer_dflash2_gfx1101")
-      list(APPEND _verify_headers "${_glimmer_dir}/hip/glimmer_verify_w2_gfx1101.hpp")
+      list(APPEND _verify_headers
+        "${_glimmer_dir}/hip/glimmer_verify_w2_gfx1101.hpp"
+        "${_glimmer_dir}/hip/glimmer_pf64_batch_gfx1101.hpp"
+        "${_glimmer_dir}/hip/glimmer_df2_wave_b_gfx1101.hpp")
+    elseif(_stem STREQUAL "glimmer_attention_gfx1101")
+      list(APPEND _verify_headers
+        "${_glimmer_dir}/hip/glimmer_shared_row_attn_gfx1101.hpp"
+        "${_glimmer_dir}/hip/glimmer_global_kv_2bit_gfx1101.hpp"
+        "${_glimmer_dir}/hip/glimmer_tree32_gfx1101.hpp")
     endif()
     add_custom_command(
       OUTPUT "${_out}"
@@ -109,10 +126,11 @@ if(STRATA_BUILD_OFFLINE_HSACO)
   add_custom_command(
     OUTPUT "${_meta_hdr}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_hsaco_metadata.py"
-      --llvm-readobj "${STRATA_LLVM_READOBJ}" --output "${_meta_hdr}" ${_hsaco_outputs}
+      --llvm-readobj "${STRATA_LLVM_READOBJ}" --strict-gfx1101 --output "${_meta_hdr}" ${_hsaco_outputs}
     DEPENDS ${_hsaco_outputs} "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_hsaco_metadata.py"
     COMMENT "Generating C++23 constexpr HSACO metadata header"
     VERBATIM
   )
+  add_custom_target(glimmer_attention_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_attention_gfx1101.gfx1101.hsaco")
   add_custom_target(glimmer_hsaco_offline ALL DEPENDS ${_hsaco_outputs} "${_meta_hdr}")
 endif()

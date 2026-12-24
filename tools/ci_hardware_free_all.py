@@ -135,6 +135,19 @@ GATE_WATCHED_PATHS: dict[str, tuple[str, ...]] = {
     "rdna3_elf_scr_audit_gate": (
         "tools/rdna3_elf_scr_audit.py",
     ),
+    "kfd_wave_abcd_ports_cpp": (
+        "engine/src/kfd_native/",
+    ),
+    "kfd_wave_ports_lean_proofs": (
+        "proofs/lean/StrataKfdWavePortsProofs.lean",
+        "tools/check_lean_proofs.py",
+    ),
+    "kfd_unified_bench_self_test": (
+        "tools/kfd_unified_bench.py",
+    ),
+    "gen_hsaco_metadata_self_test": (
+        "engine/src/kfd_native/tools/gen_hsaco_metadata.py",
+    ),
     "python_unittests": (
         "tests/",
         "tools/",
@@ -1535,6 +1548,103 @@ def run_rdna3_elf_scr_audit_gate(
         "RDNA3 ELF/ASM SCR=0B Static Auditor Gate", "rdna3_elf_scr_audit.py", timeout_sec)
 
 
+
+
+def run_kfd_unified_bench_self_test_gate(
+    repo_root: Path, *, strict: bool = False, timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC
+) -> GateResult:
+    return _run_required_self_test_gate(
+        repo_root,
+        "kfd_unified_bench_self_test",
+        "KFD Unified Bench Self-Test",
+        "kfd_unified_bench.py",
+        timeout_sec,
+    )
+
+
+def run_gen_hsaco_metadata_self_test_gate(
+    repo_root: Path, *, strict: bool = False, timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC
+) -> GateResult:
+    gate_id, name = "gen_hsaco_metadata_self_test", "HSACO Metadata Strict-gfx1101 Self-Test"
+    script = repo_root / "engine/src/kfd_native/tools/gen_hsaco_metadata.py"
+    if not script.is_file():
+        return _missing_gate(gate_id, name, script)
+    cmd = [sys.executable, "-B", str(script), "--self-test"]
+    rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
+    if err_code is not None:
+        return _exec_fail(gate_id, name, err_code, rc, elapsed_ms, cmd, stderr, {})
+    lines = (stdout.strip() or stderr.strip()).splitlines()
+    return _finalize_gate(
+        gate_id, name, rc, elapsed_ms, cmd, lines[-1] if lines else f"exit {rc}", {},
+        [] if rc == 0 else [stderr.strip() or stdout.strip() or f"exit {rc}"],
+        fail_error_code="EXEC_FAILED",
+    )
+
+
+def run_kfd_wave_abcd_ports_cpp_gate(
+    repo_root: Path, *, strict: bool = False, timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC
+) -> GateResult:
+    gate_id, name = "kfd_wave_abcd_ports_cpp", "KFD Wave A-D Ports C++23 Suite"
+    src = repo_root / "engine/src/kfd_native/tests/test_kfd_wave_abcd_ports.cpp"
+    if not src.is_file():
+        return _missing_gate(gate_id, name, src)
+    cxx = shutil.which("g++") or shutil.which("clang++")
+    if not cxx:
+        return _skipped_gate(gate_id, name, "Skipped (no C++23 compiler found)")
+    with tempfile.TemporaryDirectory(prefix="strata_kfd_wave_cpp_") as td:
+        bin_path = Path(td) / "test_kfd_wave_abcd_ports"
+        compile_cmd = [
+            cxx,
+            "-std=c++23",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Wconversion",
+            "-Werror",
+            f"-I{repo_root / 'engine/src/kfd_native'}",
+            str(src),
+            "-o",
+            str(bin_path),
+        ]
+        rc, stdout, stderr, c_ms, err_code = _run_subprocess(compile_cmd, cwd=repo_root, timeout_sec=timeout_sec)
+        if err_code is not None or rc != 0:
+            return _finalize_gate(
+                gate_id, name, rc if rc != 0 else 1, c_ms, compile_cmd,
+                "C++23 compile failed", {}, [stderr.strip() or stdout.strip() or f"rc={rc}"],
+                fail_error_code=err_code or "COMPILE_FAILED",
+            )
+        rc2, stdout2, stderr2, r_ms, err_code2 = _run_subprocess([str(bin_path)], cwd=repo_root, timeout_sec=timeout_sec)
+        lines = (stdout2.strip() or stderr2.strip()).splitlines()
+        return _finalize_gate(
+            gate_id, name, rc2, c_ms + r_ms, [str(bin_path)],
+            lines[-1] if lines else f"exit {rc2}", {},
+            [] if (rc2 == 0 and err_code2 is None) else [stderr2.strip() or stdout2.strip() or f"rc={rc2}"],
+            fail_error_code=err_code2 or "EXEC_FAILED",
+        )
+
+
+def run_kfd_wave_ports_lean_proofs_gate(
+    repo_root: Path, *, strict: bool = False, timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC
+) -> GateResult:
+    gate_id, name = "kfd_wave_ports_lean_proofs", "KFD Wave A-D Lean 4 Proofs"
+    checker = repo_root / "tools/check_lean_proofs.py"
+    proof = repo_root / "proofs/lean/StrataKfdWavePortsProofs.lean"
+    if not proof.is_file():
+        return _missing_gate(gate_id, name, proof)
+    if not checker.is_file():
+        return _missing_gate(gate_id, name, checker)
+    cmd = [sys.executable, str(checker), str(proof), "--no-expected-check", "--json"]
+    rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
+    if err_code is not None:
+        return _exec_fail(gate_id, name, err_code, rc, elapsed_ms, cmd, stderr, {})
+    return _finalize_gate(
+        gate_id, name, rc, elapsed_ms, cmd,
+        "StrataKfdWavePortsProofs.lean verified (0 sorry/admit/axiom)" if rc == 0 else f"exit {rc}",
+        {}, [] if rc == 0 else [stderr.strip() or stdout.strip() or f"exit {rc}"],
+        fail_error_code="LEAN_CHECK_FAILED",
+    )
+
+
 def run_streaming_gap_gate(
     repo_root: Path, *, strict: bool = False, timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC
 ) -> GateResult:
@@ -2009,6 +2119,10 @@ def run_all_gates(
         ("streaming_gap_gate", "Streaming 300ms Gap Gate", lambda: run_streaming_gap_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("qwen4_rx7800xt_recipe_gate", "Qwen4-35B RX 7800 XT 16GB Recipe Gate", lambda: run_qwen4_rx7800xt_recipe_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("rdna3_elf_scr_audit_gate", "RDNA3 ELF/ASM SCR=0B Static Auditor Gate", lambda: run_rdna3_elf_scr_audit_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
+        ("kfd_wave_abcd_ports_cpp", "KFD Wave A-D Ports C++23 Suite", lambda: run_kfd_wave_abcd_ports_cpp_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
+        ("kfd_wave_ports_lean_proofs", "KFD Wave A-D Lean 4 Proofs", lambda: run_kfd_wave_ports_lean_proofs_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
+        ("kfd_unified_bench_self_test", "KFD Unified Bench Self-Test", lambda: run_kfd_unified_bench_self_test_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
+        ("gen_hsaco_metadata_self_test", "HSACO Metadata Strict-gfx1101 Self-Test", lambda: run_gen_hsaco_metadata_self_test_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("python_unittests", "Python Unittest Suite", lambda: run_python_unittests_gate(resolved_root, quick=quick, strict=strict, jobs=effective_jobs, timeout_sec=test_timeout_sec)),
         ("node_esm_tests", "Node ESM Test Suite", lambda: run_node_esm_tests_gate(resolved_root, quick=quick, strict=strict, jobs=effective_jobs, timeout_sec=test_timeout_sec)),
     ]

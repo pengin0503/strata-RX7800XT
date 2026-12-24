@@ -6,6 +6,10 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
+
+GFX1101_MAX_LDS_BYTES = 32768
+GFX1101_WAVEFRONT_SIZE = 32
 
 
 def parse_simple_yaml_kernels(yaml_text: str) -> list[dict]:
@@ -94,6 +98,28 @@ def extract_kernels(llvm_readobj: str, hsaco: pathlib.Path) -> list[dict]:
     return out_list
 
 
+
+def validate_strict_gfx1101(kernels: list[dict]) -> list[str]:
+    """Fail-closed static audit for RX 7800 XT (gfx1101) Native KFD HSACO metadata."""
+    errors: list[str] = []
+    for k in kernels:
+        sym = k.get("symbol", "<unknown>")
+        hsaco = k.get("hsaco_file", "<unknown>")
+        if int(k.get("scratch_bytes", 0)) != 0:
+            errors.append(
+                f"{hsaco}:{sym}: private_segment_fixed_size={k['scratch_bytes']} != 0 (0-scratch invariant violated)"
+            )
+        if int(k.get("static_lds_bytes", 0)) > GFX1101_MAX_LDS_BYTES:
+            errors.append(
+                f"{hsaco}:{sym}: group_segment_fixed_size={k['static_lds_bytes']} > {GFX1101_MAX_LDS_BYTES}"
+            )
+        if int(k.get("wavefront_size", 0)) != GFX1101_WAVEFRONT_SIZE:
+            errors.append(
+                f"{hsaco}:{sym}: wavefront_size={k['wavefront_size']} != {GFX1101_WAVEFRONT_SIZE}"
+            )
+    return errors
+
+
 def emit_header(kernels: list[dict], out_path: pathlib.Path) -> None:
     lines = [
         "#pragma once",
@@ -127,20 +153,89 @@ def emit_header(kernels: list[dict], out_path: pathlib.Path) -> None:
             f'{k["vgpr_count"]}u, {k["sgpr_count"]}u, '
             f'{k["wavefront_size"]}u, {"true" if k["has_hidden_args"] else "false"}}},'
         )
-    lines += ["}};", "", "} // namespace strata::kfd::hsaco_meta", ""]
+    max_lds = max((int(k["static_lds_bytes"]) for k in kernels), default=0)
+    max_priv = max((int(k["scratch_bytes"]) for k in kernels), default=0)
+    lines += [
+        "}};",
+        "",
+        f"inline constexpr uint32_t kHsacoKernelCount     = {len(kernels)}u;",
+        f"inline constexpr uint32_t kHsacoMaxLdsBytes     = {max_lds}u;",
+        f"inline constexpr uint32_t kHsacoMaxPrivateBytes = {max_priv}u;",
+        "",
+        "} // namespace strata::kfd::hsaco_meta",
+        "",
+    ]
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines), encoding="utf-8")
 
 
+def run_self_test() -> int:
+    good = [
+        {
+            "hsaco_file": "glimmer_attention_gfx1101.gfx1101.hsaco",
+            "symbol": "qknorm_rope_tree32_kernel",
+            "kernarg_size": 128,
+            "kernarg_align": 8,
+            "static_lds_bytes": 0,
+            "scratch_bytes": 0,
+            "vgpr_count": 48,
+            "sgpr_count": 40,
+            "wavefront_size": 32,
+            "has_hidden_args": True,
+        },
+        {
+            "hsaco_file": "glimmer_attention_gfx1101.gfx1101.hsaco",
+            "symbol": "glimmer_shared_row_attn_split64_f16_kernel",
+            "kernarg_size": 120,
+            "kernarg_align": 8,
+            "static_lds_bytes": 10496,
+            "scratch_bytes": 0,
+            "vgpr_count": 96,
+            "sgpr_count": 48,
+            "wavefront_size": 32,
+            "has_hidden_args": True,
+        },
+    ]
+    assert validate_strict_gfx1101(good) == [], "Expected valid kernels to pass strict gfx1101 check"
+    bad_scratch = [{**good[0], "scratch_bytes": 16}]
+    bad_lds = [{**good[0], "static_lds_bytes": 32769}]
+    bad_wave = [{**good[0], "wavefront_size": 64}]
+    assert len(validate_strict_gfx1101(bad_scratch)) == 1
+    assert len(validate_strict_gfx1101(bad_lds)) == 1
+    assert len(validate_strict_gfx1101(bad_wave)) == 1
+    with tempfile.TemporaryDirectory() as td:
+        hdr = pathlib.Path(td) / "glimmer_hsaco_metadata_gen.hpp"
+        emit_header(good, hdr)
+        text = hdr.read_text(encoding="utf-8")
+        assert "qknorm_rope_tree32_kernel" in text
+        assert "kHsacoKernelCount     = 2u;" in text
+        assert "kHsacoMaxLdsBytes     = 10496u;" in text
+        assert "kHsacoMaxPrivateBytes = 0u;" in text
+    print("[PASS] gen_hsaco_metadata.py --self-test (strict gfx1101 + emit_header)")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--llvm-readobj", required=True)
-    ap.add_argument("--output", required=True, type=pathlib.Path)
-    ap.add_argument("hsacos", nargs="+", type=pathlib.Path)
+    ap.add_argument("--self-test", action="store_true", help="Run hardware-free self-test without llvm-readobj")
+    ap.add_argument("--llvm-readobj", default=None)
+    ap.add_argument("--output", default=None, type=pathlib.Path)
+    ap.add_argument("--strict-gfx1101", action="store_true", help="Fail if any kernel violates 0-scratch, <=32KiB LDS, or Wave32")
+    ap.add_argument("hsacos", nargs="*", type=pathlib.Path)
     args = ap.parse_args()
+    if args.self_test:
+        return run_self_test()
+    if not args.llvm_readobj or args.output is None or not args.hsacos:
+        ap.error("--llvm-readobj, --output, and at least one hsaco are required unless --self-test is passed")
     all_k: list[dict] = []
     for h in args.hsacos:
         all_k.extend(extract_kernels(args.llvm_readobj, h))
+    if args.strict_gfx1101:
+        errs = validate_strict_gfx1101(all_k)
+        if errs:
+            for e in errs:
+                print(f"[gen_hsaco_metadata] STRICT_GFX1101_FAIL: {e}", file=sys.stderr)
+            return 2
     emit_header(all_k, args.output)
     return 0
 

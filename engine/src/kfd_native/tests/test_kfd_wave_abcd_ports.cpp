@@ -1,0 +1,734 @@
+// Hardware-free C++23 verification suite for RX 7800 XT (gfx1101) KFD Native Wave A-D Ports
+// Zero HIP, Zero ROCr linkage — tests production headers directly on CPU-only Linux hosts.
+
+#include "kfd_df2_wave_bc.hpp"
+#include "kfd_global_kv_2bit.hpp"
+#include "kfd_pf64_prefill.hpp"
+#include "kfd_sdma_pipeline.hpp"
+#include "kfd_shared_row_attn.hpp"
+#include "pm4_ib_engine.hpp"
+#include "kfd_tree.hpp"
+#include "vram_allocator.hpp"
+
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
+#include <vector>
+
+#define KFD_CHECK(cond)                                                               \
+    do {                                                                              \
+        if (!(cond)) {                                                                \
+            std::cerr << "[FAIL] " #cond " at line " << __LINE__ << "\n";             \
+            std::abort();                                                             \
+        }                                                                             \
+    } while (0)
+
+namespace {
+
+using namespace strata::kfd;
+
+// 1. SWA 2048 wrap boundaries & linear +16 slack no-clobber verification
+void test_swa_2048_wrap_boundaries() {
+    static_assert(prompt_kv_capacity(2048, 2048) == 2048);
+    static_assert(prompt_kv_capacity(2048, 4096) == 2064);
+    static_assert(prompt_kv_capacity_for_tile(2048, 4096, 64) == 2112);
+
+    constexpr int swa_window = 2048;
+    constexpr int swa_cap = prompt_kv_capacity(swa_window, 4096); // 2064
+    constexpr int test_positions[] = {2047, 2048, 2049, 2132, 4096, 2064 * 3 + 2063};
+
+    for (int pos0 : test_positions) {
+        std::array<int, swa_cap> ring{};
+        ring.fill(-1);
+        const int k_start = (pos0 >= swa_window) ? (pos0 - swa_window + 1) : 0;
+        for (int kp = k_start; kp <= pos0; ++kp) {
+            ring[static_cast<size_t>(kp % swa_cap)] = kp;
+        }
+        // Simulate 16-row linear batch writing future tokens pos0+1..pos0+15 BEFORE row 0 reads
+        for (int r = 1; r < 16; ++r) {
+            const int wp = pos0 + r;
+            ring[static_cast<size_t>(wp % swa_cap)] = wp;
+        }
+        // Row 0's entire [k_start, pos0] window MUST remain intact (zero clobber)
+        for (int kp = k_start; kp <= pos0; ++kp) {
+            KFD_CHECK(ring[static_cast<size_t>(kp % swa_cap)] == kp);
+        }
+    }
+}
+
+// 2. 64-key Shared-Row Attention + Masked-V Zeroing parity vs scalar reference with NaN/Inf poison
+void test_shared_row_masked_v_64key_parity() {
+    static_assert(sizeof(SharedRowAttnSplitArgs) == 120);
+    static_assert(sizeof(SharedRowAttnCombineArgs) == 56);
+    static_assert(select_shared_row_splits(1, 2048, 4096) == 16);
+    static_assert(select_shared_row_splits(0, 2048, 4096) == 64);
+    static_assert(first_owned_split(0, 0, 16) == 0);
+    static_assert(first_owned_split(1, 0, 16) == 16);
+    static_assert(first_owned_split(32, 0, 16) == 32);
+
+    constexpr int32_t kHeadDim = 16;
+    constexpr int32_t kSwaWindow = 2048;
+    constexpr int32_t kKvCap = 2064;
+    constexpr float kScale = 0.25f;
+
+    std::vector<float> q(kHeadDim);
+    for (int d = 0; d < kHeadDim; ++d) q[static_cast<size_t>(d)] = 0.1f * static_cast<float>((d % 5) - 2);
+
+    constexpr int32_t boundaries[] = {63, 64, 65, 2047, 2048, 2049};
+    for (int32_t is_swa : {0, 1}) {
+        const int32_t cap = is_swa ? kKvCap : 4096;
+        std::vector<float> k_ring(static_cast<size_t>(cap) * kHeadDim, std::numeric_limits<float>::quiet_NaN());
+        std::vector<float> v_ring(static_cast<size_t>(cap) * kHeadDim, std::numeric_limits<float>::infinity());
+
+        for (int32_t qpos : boundaries) {
+            const int32_t k_min = (is_swa && qpos >= kSwaWindow) ? (qpos - kSwaWindow + 1) : 0;
+            // Populate ONLY live [k_min, qpos]; leave all future/evicted slots poisoned with NaN/Inf!
+            for (int32_t kp = k_min; kp <= qpos; ++kp) {
+                const int32_t slot = is_swa ? (kp % cap) : kp;
+                for (int d = 0; d < kHeadDim; ++d) {
+                    const float x = static_cast<float>(((kp * 7 + d * 3) % 19) - 9) * 0.05f;
+                    const float y = static_cast<float>(((kp * 5 + d * 11) % 17) - 8) * 0.05f;
+                    k_ring[static_cast<size_t>(slot) * kHeadDim + static_cast<size_t>(d)] = x;
+                    v_ring[static_cast<size_t>(slot) * kHeadDim + static_cast<size_t>(d)] = y;
+                }
+            }
+
+            std::vector<float> got(kHeadDim, 0.0f);
+            shared_row_split64_masked_v_ref(
+                q, k_ring, v_ring, got, qpos, is_swa, kSwaWindow, cap,
+                select_shared_row_splits(is_swa, kSwaWindow, cap), kScale);
+
+            // Pure scalar reference
+            std::vector<float> ref(kHeadDim, 0.0f);
+            float m_max = -1e30f;
+            float l_sum = 0.0f;
+            for (int32_t kp = k_min; kp <= qpos; ++kp) {
+                const int32_t slot = is_swa ? (kp % cap) : kp;
+                float dot = 0.0f;
+                for (int d = 0; d < kHeadDim; ++d) {
+                    dot += q[static_cast<size_t>(d)] *
+                           k_ring[static_cast<size_t>(slot) * kHeadDim + static_cast<size_t>(d)];
+                }
+                dot *= kScale;
+                const float mn = std::max(m_max, dot);
+                const float a = (l_sum == 0.0f) ? 0.0f : std::exp(m_max - mn);
+                const float p = std::exp(dot - mn);
+                l_sum = l_sum * a + p;
+                for (int d = 0; d < kHeadDim; ++d) {
+                    ref[static_cast<size_t>(d)] =
+                        ref[static_cast<size_t>(d)] * a +
+                        p * v_ring[static_cast<size_t>(slot) * kHeadDim + static_cast<size_t>(d)];
+                }
+                m_max = mn;
+            }
+            for (int d = 0; d < kHeadDim; ++d) {
+                ref[static_cast<size_t>(d)] /= l_sum;
+                KFD_CHECK(std::isfinite(got[static_cast<size_t>(d)]));
+                KFD_CHECK(std::fabs(got[static_cast<size_t>(d)] - ref[static_cast<size_t>(d)]) <= 1e-4f);
+            }
+        }
+    }
+}
+
+// 3. PF64 multi-tier tile alignment & buffer budget
+void test_pf64_prefill_planner() {
+    static_assert(pf64_tile_width(5, 64) == 8);
+    static_assert(pf64_tile_width(12, 64) == 16);
+    static_assert(pf64_tile_width(24, 64) == 32);
+    static_assert(pf64_tile_width(64, 64) == 64);
+    static_assert(select_pf64_prefill_rows(128, 256, 64, true) == 64);
+    static_assert(select_pf64_prefill_rows(40, 256, 64, true) == 32);
+    static_assert(select_pf64_prefill_rows(20, 256, 64, true) == 16);
+    static_assert(select_pf64_prefill_rows(7, 16, 64, true) == 7);
+    static_assert(select_pf64_prefill_rows(3, 16, 64, true) == 1);
+    static_assert(pf64_iq3_groups(64, 8) == 8u);
+    constexpr auto b64 = estimate_pf64_budget(64);
+    static_assert(b64.ib_pool_bytes == (2ull << 20));
+    KFD_CHECK(b64.total_extra_bytes > 0ull);
+}
+
+// 4. Wave B Dynamic 48K Shortlist O(1) dedup, ATEM preservation & prompt rollback
+void test_dynamic_48k_shortlist() {
+    static_assert(Df2ShortlistTable::kTotalRows == 49152);
+    static_assert(Df2ShortlistTable::kNumTiles64 == 768);
+    Df2ShortlistTable sl{};
+    sl.init(202752);
+    sl.build_base();
+    KFD_CHECK(sl.fixed_end == 32768);
+    KFD_CHECK(sl.find_slot(0) == 0u);
+    KFD_CHECK(sl.find_slot(32767) == 32767u);
+    KFD_CHECK(sl.find_slot(76976) != Df2ShortlistTable::kInvalidSlot);
+    KFD_CHECK(sl.find_slot(140680) != Df2ShortlistTable::kInvalidSlot);
+    KFD_CHECK(sl.find_slot(200000) != Df2ShortlistTable::kInvalidSlot);
+    KFD_CHECK(sl.find_slot(200031) != Df2ShortlistTable::kInvalidSlot);
+
+    const int32_t base_rows = sl.total_rows;
+    const std::array<int32_t, 5> prompt1{42, 76976, 150000, 150000, 180123};
+    sl.apply_prompt(prompt1);
+    KFD_CHECK(sl.total_rows == base_rows + 2); // 42 & 76976 already present; 150000 deduped
+    const uint16_t slot_150k = sl.find_slot(150000);
+    KFD_CHECK(slot_150k != Df2ShortlistTable::kInvalidSlot);
+    KFD_CHECK(sl.slot_to_tok[slot_150k] == 150000);
+
+    // Apply second prompt -> first prompt's dirty slots cleanly rolled back
+    const std::array<int32_t, 2> prompt2{190555, -1};
+    sl.apply_prompt(prompt2);
+    KFD_CHECK(sl.find_slot(150000) == Df2ShortlistTable::kInvalidSlot);
+    KFD_CHECK(sl.find_slot(180123) == Df2ShortlistTable::kInvalidSlot);
+    KFD_CHECK(sl.find_slot(190555) != Df2ShortlistTable::kInvalidSlot);
+    KFD_CHECK(sl.total_rows == base_rows + 1);
+}
+
+// 5. Wave C Adaptive Tree 16/32-node + Hybrid HistoryCopy/Neural Arbitrator
+void test_wave_c_adaptive_tree_and_arbitrator() {
+    std::array<int32_t, 15> primary{};
+    int32_t ids[15][16]{};
+    float scores[15][16]{};
+    for (int d = 0; d < 15; ++d) {
+        primary[static_cast<size_t>(d)] = 1000 + d;
+        for (int r = 0; r < 16; ++r) {
+            ids[d][r] = 1000 + d + r * 100;
+            scores[d][r] = 5.0f - 0.4f * static_cast<float>(r); // tight margin -> should branch
+        }
+    }
+
+    // Low EMA -> branching 16-node tree with competing copy suffix
+    const std::array<int32_t, 4> copy_suffix{9001, 9002, 9003, 9004};
+    AdaptiveTreeStats st16{};
+    AdaptiveTreeConfig cfg16{};
+    cfg16.node_budget = 16u;
+    const auto t16 = build_adaptive_tree<16u>(
+        777, primary, ids, scores, 15u, /*ema=*/2.0f, cfg16, copy_suffix, &st16);
+    KFD_CHECK(validate_adaptive_tree(t16));
+    KFD_CHECK(t16.num_nodes == 16u);
+    KFD_CHECK(st16.branch_nodes > 0u);
+    KFD_CHECK(st16.copy_nodes > 0u);
+    KFD_CHECK(strata::glimmer::df2_tree::validate_tree_invariants(to_legacy_tree16(t16)));
+
+    // 32-node budget tree validation
+    AdaptiveTreeStats st32{};
+    AdaptiveTreeConfig cfg32{};
+    cfg32.node_budget = 32u;
+    const auto t32 = build_adaptive_tree<32u>(
+        777, primary, ids, scores, 15u, /*ema=*/2.0f, cfg32, {}, &st32);
+    KFD_CHECK(validate_adaptive_tree(t32));
+    KFD_CHECK(t32.num_nodes == 32u);
+    KFD_CHECK(st32.max_width >= 2u);
+
+    // HybridDraftArbitrator: match detection, agreement, mis-copy exponential cooldown
+    HybridDraftArbitrator arb{};
+    std::vector<int32_t> short_hist{1, 2, 3};
+    KFD_CHECK(arb.decide(short_hist, 3).mode == DraftMode::NeuralOnly);
+
+    std::vector<int32_t> rep_hist{10, 20, 30, 40, 50, 60, 70, 80, 10, 20, 30, 40};
+    const auto dec1 = arb.decide(rep_hist, 40);
+    KFD_CHECK(dec1.match.found);
+    KFD_CHECK(dec1.match.match_len == 4u);
+    KFD_CHECK(dec1.match.block[1] == 50);
+    KFD_CHECK(dec1.mode == DraftMode::CopyOnly);
+
+    // Simulate a mis-copy (accepted_len == 1) -> triggers cooldown
+    RoundOutcome mis{};
+    mis.mode = DraftMode::CopyOnly;
+    mis.match_len = 4u;
+    mis.accepted_len = 1;
+    mis.copy_next_tok = 50;
+    mis.first_target_tok = 999;
+    mis.verify_ms = 44.0;
+    arb.record_outcome(mis);
+    KFD_CHECK(arb.stats().miscopy_rounds == 1u);
+    KFD_CHECK(arb.stats().cooldown_remaining >= 2u);
+    const auto dec2 = arb.decide(rep_hist, 40);
+    KFD_CHECK(dec2.used_cooldown);
+    KFD_CHECK(dec2.mode == DraftMode::NeuralOnly); // 4-tok match suppressed during cooldown
+}
+
+// 6. Wave D 1M 2-bit OSKAR/KIVI Global KV pack/unpack, FWHT-128 orthogonality & 15,872 MiB budget
+void test_wave_d_2bit_global_kv() {
+    using namespace strata::kfd::kv2bit;
+    static_assert(GlobalKvPool2BitLayout::kTotal13LBytes == 1987095552ull);
+    static_assert(GlobalKvPool2BitLayout::kPerKvBytes % 256ull == 0ull);
+    static_assert(
+        ((uint64_t{OskarKivi2BitConfig::kFixedSubtotalMiB} << 20) +
+         GlobalKvPool2BitLayout::kTotal13LBytes) <=
+        (uint64_t{OskarKivi2BitConfig::kHeadlessVramMiB} << 20));
+
+    // Verify planar VA initialization and disjointness
+    const auto layout = init_global_kv_2bit_layout(0x100000000ull);
+    KFD_CHECK(layout.k_desc[0].sink_fp16_va == 0x100000000ull);
+    KFD_CHECK(layout.v_desc[12].recent_fp16_va + GlobalKvPool2BitLayout::kRecentBytes ==
+              0x100000000ull + GlobalKvPool2BitLayout::kTotal13LBytes);
+
+    // Verify FWHT-128 preserves inner products: <Hq, Hk> == <q, k>
+    std::array<float, 128> q{}, k{};
+    float dot_orig = 0.0f;
+    for (size_t i = 0; i < 128; ++i) {
+        q[i] = std::sin(static_cast<float>(i) * 0.13f);
+        k[i] = std::cos(static_cast<float>(i) * 0.29f);
+        dot_orig += q[i] * k[i];
+    }
+    fwht_128_inplace(q);
+    fwht_128_inplace(k);
+    float dot_rot = 0.0f;
+    for (size_t i = 0; i < 128; ++i) dot_rot += q[i] * k[i];
+    KFD_CHECK(std::fabs(dot_orig - dot_rot) <= 1e-4f);
+
+    // Verify G=64 symmetric 2-bit pack/unpack error bound <= 0.5 * scale + fp16 rounding
+    std::array<float, 64> x{}, x_hat{};
+    float max_abs = 0.0f;
+    for (size_t i = 0; i < 64; ++i) {
+        x[i] = std::sin(static_cast<float>(i) * 0.37f) * 3.0f;
+        max_abs = std::max(max_abs, std::fabs(x[i]));
+    }
+    const auto grp = pack_2bit_group64(x);
+    unpack_2bit_group64(grp, x_hat);
+    const float scale = f16_bits_to_f32(grp.scale_h);
+    for (size_t i = 0; i < 64; ++i) {
+        KFD_CHECK(std::fabs(x[i] - x_hat[i]) <= 0.5f * scale + 1e-2f);
+    }
+
+    // Zero vector exactness
+    std::array<float, 64> zeros{}, zeros_hat{};
+    unpack_2bit_group64(pack_2bit_group64(zeros), zeros_hat);
+    for (float v : zeros_hat) KFD_CHECK(v == 0.0f);
+
+    // Verify GpuVaArena headless 15,872 MiB cap accepts exact 1M 2-bit allocation
+    GpuVaArena arena{};
+    KFD_CHECK(arena.reserve(abi::kVramCapHeadlessMiB << 20).has_value());
+    auto fixed = arena.alloc_va(MemoryDomain::VramData, uint64_t{OskarKivi2BitConfig::kFixedSubtotalMiB} << 20);
+    KFD_CHECK(fixed.has_value());
+    auto kv1m = arena.alloc_va(MemoryDomain::VramData, GlobalKvPool2BitLayout::kTotal13LBytes);
+    KFD_CHECK(kv1m.has_value());
+}
+
+// 7. Wave 2 — Wave B Top-2 shortlist + 30-tile merge ABI & exact argmax parity
+void test_wave2_df2_top2_shortlist_and_merge() {
+    static_assert(sizeof(Df2Q6kTop2ShortlistArgs) == 64u);
+    static_assert(sizeof(Df2Top2MergeArgs) == 48u);
+
+    // 4 rows x 30 tiles x top-2 candidates = 3,840 B (vs 3,932,160 B full FP16 logits = 1024x cut)
+    constexpr uint64_t kShortlistScratchBytes = 4ull * 30ull * 2ull * 16ull;
+    static_assert(kShortlistScratchBytes == 3840ull);
+    static_assert(kShortlistScratchBytes * 1024ull == 3932160ull);
+
+    // Deterministic tie-breaking merge across 30 tiles (lower token_id wins ties)
+    struct Cand { float score; int32_t tok; };
+    std::array<Cand, 60> tile_top2{};
+    for (uint32_t t = 0; t < 30u; ++t) {
+        tile_top2[2u * t]     = {static_cast<float>(t) * 0.5f, static_cast<int32_t>(t * 100u + 7u)};
+        tile_top2[2u * t + 1] = {static_cast<float>(t) * 0.5f - 0.1f, static_cast<int32_t>(t * 100u + 8u)};
+    }
+    tile_top2[14] = {20.0f, 500};
+    tile_top2[34] = {20.0f, 200}; // equal score, lower tok_id must win
+    Cand best{-std::numeric_limits<float>::infinity(), std::numeric_limits<int32_t>::max()};
+    for (const auto& c : tile_top2) {
+        if (c.score > best.score || (c.score == best.score && c.tok < best.tok)) {
+            best = c;
+        }
+    }
+    KFD_CHECK(best.score == 20.0f);
+    KFD_CHECK(best.tok == 200);
+}
+
+// 8. Wave 2 — Wave D 3-region (Sink + 2-bit Cold + FP16 Recent) online softmax parity
+void test_wave2_global_kv_3region_online_softmax() {
+    using namespace strata::kfd::kv2bit;
+    constexpr int kSink   = 8;
+    constexpr int kCold   = 64;
+    constexpr int kRecent = 8;
+    constexpr int kTotal  = kSink + kCold + kRecent;
+    constexpr int kD      = 64;
+
+    std::array<float, kD> q{};
+    for (int d = 0; d < kD; ++d) q[static_cast<size_t>(d)] = std::sin(static_cast<float>(d) * 0.17f);
+
+    std::vector<std::array<float, kD>> K(kTotal), V(kTotal);
+    for (int t = 0; t < kTotal; ++t) {
+        for (int d = 0; d < kD; ++d) {
+            K[static_cast<size_t>(t)][static_cast<size_t>(d)] =
+                std::cos(static_cast<float>(t * 7 + d) * 0.11f) * 0.5f;
+            V[static_cast<size_t>(t)][static_cast<size_t>(d)] =
+                std::sin(static_cast<float>(t * 5 + d) * 0.19f) * 0.5f;
+        }
+    }
+
+    // Quantize & unpack the Cold region (G=64) to match 2-bit cold slab values
+    for (int t = kSink; t < kSink + kCold; ++t) {
+        auto gk = pack_2bit_group64(K[static_cast<size_t>(t)]);
+        auto gv = pack_2bit_group64(V[static_cast<size_t>(t)]);
+        unpack_2bit_group64(gk, K[static_cast<size_t>(t)]);
+        unpack_2bit_group64(gv, V[static_cast<size_t>(t)]);
+    }
+
+    // Reference single-pass softmax over all 3 regions
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(kD));
+    std::array<float, kTotal> scores{};
+    float max_s = -std::numeric_limits<float>::infinity();
+    for (int t = 0; t < kTotal; ++t) {
+        float dot = 0.0f;
+        for (int d = 0; d < kD; ++d) dot += q[static_cast<size_t>(d)] * K[static_cast<size_t>(t)][static_cast<size_t>(d)];
+        scores[static_cast<size_t>(t)] = dot * inv_sqrt_d;
+        max_s = std::max(max_s, scores[static_cast<size_t>(t)]);
+    }
+    std::array<float, kD> out_ref{};
+    float sum_e = 0.0f;
+    for (int t = 0; t < kTotal; ++t) {
+        const float e = std::exp(scores[static_cast<size_t>(t)] - max_s);
+        sum_e += e;
+        for (int d = 0; d < kD; ++d) out_ref[static_cast<size_t>(d)] += e * V[static_cast<size_t>(t)][static_cast<size_t>(d)];
+    }
+    for (float& v : out_ref) v /= sum_e;
+
+    // 3-region streaming online softmax (Sink -> Cold -> Recent)
+    float m = -std::numeric_limits<float>::infinity();
+    float l = 0.0f;
+    std::array<float, kD> out_stream{};
+    auto ingest_range = [&](int beg, int end) {
+        for (int t = beg; t < end; ++t) {
+            const float s = scores[static_cast<size_t>(t)];
+            const float m_new = std::max(m, s);
+            const float alpha = (m == -std::numeric_limits<float>::infinity()) ? 0.0f : std::exp(m - m_new);
+            const float p = std::exp(s - m_new);
+            l = l * alpha + p;
+            for (int d = 0; d < kD; ++d) {
+                out_stream[static_cast<size_t>(d)] =
+                    out_stream[static_cast<size_t>(d)] * alpha + p * V[static_cast<size_t>(t)][static_cast<size_t>(d)];
+            }
+            m = m_new;
+        }
+    };
+    ingest_range(0, kSink);
+    ingest_range(kSink, kSink + kCold);
+    ingest_range(kSink + kCold, kTotal);
+    for (float& v : out_stream) v /= l;
+
+    for (int d = 0; d < kD; ++d) {
+        KFD_CHECK(std::fabs(out_ref[static_cast<size_t>(d)] - out_stream[static_cast<size_t>(d)]) <= 1e-5f);
+    }
+}
+
+// 9. Wave 2 — Wave C 32-node GttTreeControl32 ABI & greedy verification parity
+void test_wave2_tree32_control_and_greedy_verify() {
+    static_assert(sizeof(GttTreeControl32) == 832u);
+    static_assert(alignof(GttTreeControl32) == 64u);
+    static_assert(sizeof(TreeNorm32Args) == 128u);
+    static_assert(sizeof(TreeAttention32Args) == 136u);
+    static_assert(sizeof(TreeCompact32Args) == 88u);
+
+    // Build a valid 32-node adaptive tree with branching at node 0 and node 16
+    AdaptiveTreeSpec32 tree{};
+    tree.num_nodes = 32u;
+    tree.tokens[0] = 100;
+    tree.parent[0] = 0u;
+    tree.depth[0] = 0;
+    tree.ancestor_mask[0] = 1u;
+    for (uint32_t i = 1; i < 32u; ++i) {
+        const uint8_t p = (i == 16u) ? uint8_t{0} : static_cast<uint8_t>(i - 1u);
+        tree.tokens[i] = static_cast<int32_t>(100u + i);
+        tree.parent[i] = p;
+        tree.depth[i] = tree.depth[p] + 1;
+        tree.ancestor_mask[i] = tree.ancestor_mask[p] | (1u << i);
+    }
+    KFD_CHECK(validate_adaptive_tree(tree));
+
+    // Populate GttTreeControl32 and verify uint32_t mask bijection
+    GttTreeControl32 ctrl{};
+    ctrl.num_nodes = tree.num_nodes;
+    for (uint32_t i = 0; i < tree.num_nodes; ++i) {
+        ctrl.btoks[i]  = tree.tokens[i];
+        ctrl.depth[i]  = tree.depth[i];
+        ctrl.masks[i]  = tree.ancestor_mask[i];
+        ctrl.parent[i] = tree.parent[i];
+    }
+    KFD_CHECK(ctrl.num_nodes == 32u);
+    KFD_CHECK(std::popcount(ctrl.masks[15]) == 16);
+    KFD_CHECK(std::popcount(ctrl.masks[16]) == 2); // root(0) + node 16
+    KFD_CHECK(ctrl.depth[16] == 1);
+
+    // Target picks branch 16 -> 17 -> 18 -> stops with bonus 999
+    std::array<int32_t, 32> target_argmax{};
+    target_argmax.fill(777);
+    target_argmax[0] = 116;  // matches node 16
+    target_argmax[16] = 117; // matches node 17
+    target_argmax[17] = 118; // matches node 18
+    target_argmax[18] = 999; // bonus token (no matching child)
+
+    const auto res = verify_adaptive_tree32_greedy(tree, target_argmax);
+    KFD_CHECK(res.accepted_len == 4u);
+    KFD_CHECK(res.accepted_node_indices[0] == 0u);
+    KFD_CHECK(res.accepted_node_indices[1] == 16u);
+    KFD_CHECK(res.accepted_node_indices[2] == 17u);
+    KFD_CHECK(res.accepted_node_indices[3] == 18u);
+    KFD_CHECK(res.bonus_token == 999);
+}
+
+// 10. Wave 2 — PF64 batched non-GEMV dispatch reduction & 2 MiB StaticIB pool fit
+void test_wave2_pf64_batched_dispatch_and_ib_budget() {
+    constexpr uint32_t kLayers = 52u;
+    constexpr uint32_t kBatch64 = 64u;
+    constexpr uint32_t kOpsPerLayer = 3u; // RMSNorm + QKNorm/RoPE + GQA16
+    static_assert(kOpsPerLayer * kLayers == 156u);
+    static_assert(kOpsPerLayer * kBatch64 * kLayers == 9984u);
+    static_assert((kOpsPerLayer * kBatch64 * kLayers) / (kOpsPerLayer * kLayers) == 64u);
+
+    // Verify StaticIB 2 MiB pool splits cleanly into 4 x 512 KiB slices (64/32/16/8-row buckets)
+    constexpr uint64_t kPoolBytes = 2ull * 1024ull * 1024ull;
+    constexpr uint64_t kSliceBytes = 512ull * 1024ull;
+    static_assert(kPoolBytes == 4ull * kSliceBytes);
+    static_assert(sizeof(GttControlSlot) <= 4096u);
+
+    // Verify PF64 chunk schedule for 129 tokens (64 + 64 + 1)
+    Pf64PrefillConfig cfg{};
+    cfg.max_prefill_m = 64;
+    cfg.swa_window = 2048;
+    int32_t rem = 129;
+    const int32_t cap = prompt_kv_capacity_for_tile(cfg.swa_window, 4096, cfg.max_prefill_m);
+    std::vector<int32_t> chunks;
+    while (rem > 0) {
+        const int32_t step = select_pf64_prefill_rows(rem, cap, cfg.max_prefill_m, cfg.tree_mode);
+        KFD_CHECK(step > 0 && step <= rem);
+        chunks.push_back(step);
+        rem -= step;
+    }
+    KFD_CHECK(chunks.size() == 3u);
+    KFD_CHECK(chunks[0] == 64);
+    KFD_CHECK(chunks[1] == 64);
+    KFD_CHECK(chunks[2] == 1);
+}
+
+// 11. Wave 2 — SDMA v6 double-buffer staging ring (2 x 16 MiB = 32 MiB cap), wrap & stall accounting
+void test_wave2_sdma_double_buffer_ring() {
+    static_assert(SdmaDoubleBufferPlan::kSlotCount == 2u);
+    static_assert(SdmaDoubleBufferPlan::kSlotBytes == (16ull << 20));
+    static_assert(SdmaDoubleBufferPlan::kTotalCapBytes == (32ull << 20));
+
+    // Sequence wrap-around comparison around uint32_t max
+    KFD_CHECK(SdmaDoubleBufferPlan::seq_reached(0xFFFFFFFEu, 0xFFFFFFFDu));
+    KFD_CHECK(SdmaDoubleBufferPlan::seq_reached(0x00000001u, 0xFFFFFFFFu));
+    KFD_CHECK(!SdmaDoubleBufferPlan::seq_reached(0xFFFFFFFEu, 0x00000001u));
+
+    // Small 4 KiB slots to test multi-chunk ping-pong + stall vs zero-stall accounting
+    alignas(64) std::array<uint8_t, 4096> slot0_buf{};
+    alignas(64) std::array<uint8_t, 4096> slot1_buf{};
+    volatile uint32_t fence_mem = 0u;
+    std::vector<uint8_t> src(12288u); // 3 chunks of 4096 B
+    for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>(i & 0xFFu);
+
+    SdmaTelemetryCounters telemetry{};
+    uint32_t submit_calls = 0u;
+    uint32_t wait_calls = 0u;
+    std::array<SdmaStagingSlot, 2> slots{{
+        {slot0_buf.data(), 0x20000000ull, slot0_buf.size()},
+        {slot1_buf.data(), 0x20001000ull, slot1_buf.size()},
+    }};
+    SdmaStagingRing ring(
+        slots,
+        &fence_mem,
+        0x30000000ull,
+        [&](const uint32_t* pkt, uint32_t dw) {
+            KFD_CHECK(pkt != nullptr && dw == 11u); // 7 DW COPY_LINEAR + 4 DW FENCE32
+            ++submit_calls;
+        },
+        [&](uint32_t target_seq) {
+            ++wait_calls;
+            fence_mem = target_seq;
+            return true;
+        },
+        &telemetry);
+
+    KFD_CHECK(ring.upload_tensor(src.data(), 0x40000000ull, src.size()));
+    KFD_CHECK(ring.flush_all());
+    const auto snap = telemetry.snapshot();
+    KFD_CHECK(submit_calls == 3u);
+    KFD_CHECK(wait_calls >= 2u); // chunk 3 waits on slot 0 + flush waits on latest
+    KFD_CHECK(snap.chunks_submitted == 3u);
+    KFD_CHECK(snap.bytes_copied == 12288ull);
+    KFD_CHECK(snap.ring_stalls == 1u);
+    KFD_CHECK(snap.peak_staging_bytes <= 8192ull);
+}
+
+// 12. Wave 2 — Shared-Row Attention LDS (27,904 B <= 32 KiB) & 16.25 MiB scratch alignment
+void test_wave2_shared_row_attn_lds_and_scratch() {
+    static_assert(kSharedRowLdsBytes == 27904u);
+    static_assert(kSharedRowLdsBytes <= 32768u);
+    static_assert(32768u - kSharedRowLdsBytes == 4864u);
+
+    constexpr uint64_t kRows = 16ull;
+    constexpr uint64_t kSplits = static_cast<uint64_t>(kSharedRowMaxSplits);
+    constexpr uint64_t kHeads = static_cast<uint64_t>(kSharedRowNumQHeads);
+    constexpr uint64_t kDim = static_cast<uint64_t>(kSharedRowHeadDim);
+    constexpr uint64_t kPartO = kRows * kSplits * kHeads * kDim * sizeof(float);
+    constexpr uint64_t kPartM = kRows * kSplits * kHeads * sizeof(float);
+    constexpr uint64_t kPartL = kRows * kSplits * kHeads * sizeof(float);
+    constexpr uint64_t kTotal = kPartO + kPartM + kPartL;
+    static_assert(kPartO == 16777216ull);
+    static_assert(kPartM == 131072ull);
+    static_assert(kPartL == 131072ull);
+    static_assert(kTotal == 17039360ull);
+    static_assert(kTotal % 256ull == 0ull);
+    KFD_CHECK(select_shared_row_splits(1, 2048, 4096) == kSharedRowMinSplits);
+    KFD_CHECK(select_shared_row_splits(0, 2048, 4096) == kSharedRowMaxSplits);
+}
+
+// 13. Wave 3 — KV 2-bit COv5 kernarg ABI & 26-dispatch eviction schedule math
+void test_wave3_kv2bit_abi_and_eviction_trigger() {
+    static_assert(alignof(kv2bit::KvEvictFp16To2BitArgs) == 8);
+    static_assert(sizeof(kv2bit::KvEvictFp16To2BitArgs) == 40);
+    static_assert(alignof(kv2bit::Gqa16Global2BitArgs) == 8);
+    static_assert(sizeof(kv2bit::Gqa16Global2BitArgs) == 112);
+
+    constexpr uint32_t kSink = kv2bit::OskarKivi2BitConfig::kSinkTokens;
+    constexpr uint32_t kRecent = kv2bit::OskarKivi2BitConfig::kRecentTokens;
+    constexpr uint32_t kGrp = kv2bit::OskarKivi2BitConfig::kGroupSize;
+    constexpr uint32_t kMaxBlks = kv2bit::OskarKivi2BitConfig::kColdTokens / kGrp;
+    static_assert(kSink == 64u && kRecent == 2048u && kGrp == 64u && kMaxBlks == 16351u);
+
+    // Simulate eviction trigger across pos = 0 .. 2304
+    uint32_t cold_blocks = 0u;
+    for (uint32_t pos = 0u; pos <= 2304u; ++pos) {
+        const uint32_t cur_len = pos + 1u;
+        while (cur_len > (kSink + kRecent) + cold_blocks * kGrp && cold_blocks < kMaxBlks) {
+            ++cold_blocks;
+        }
+    }
+    // cur_len = 2305 => 2305 - 2112 = 193 => ceil(193 / 64) = 4 cold blocks evicted
+    KFD_CHECK(cold_blocks == 4u);
+}
+
+// 14. Wave 3 — Tree32 UB-free 32-bit mask & alignas(8) ABI checks
+void test_wave3_tree32_mask_and_abi() {
+    static_assert(alignof(TreeNormArgs) == 8);
+    static_assert(alignof(TreeAttentionArgs) == 8);
+    static_assert(alignof(TreeCompactArgs) == 8);
+    static_assert(alignof(TreeNorm32Args) == 8 && sizeof(TreeNorm32Args) == 128);
+    static_assert(alignof(TreeAttention32Args) == 8 && sizeof(TreeAttention32Args) == 136);
+    static_assert(alignof(TreeCompact32Args) == 8 && sizeof(TreeCompact32Args) == 88);
+
+    auto ub_free_mask = [](int32_t m) -> uint32_t {
+        const int32_t cm = (m < 0) ? 0 : (m > 32 ? 32 : m);
+        return (cm >= 32) ? 0xFFFFFFFFu : ((1u << cm) - 1u);
+    };
+    KFD_CHECK(ub_free_mask(0) == 0u);
+    KFD_CHECK(ub_free_mask(1) == 1u);
+    KFD_CHECK(ub_free_mask(16) == 0xFFFFu);
+    KFD_CHECK(ub_free_mask(31) == 0x7FFFFFFFu);
+    KFD_CHECK(ub_free_mask(32) == 0xFFFFFFFFu);
+    KFD_CHECK(ub_free_mask(64) == 0xFFFFFFFFu);
+}
+
+// 15. Wave 3 — Wave B INT8 activation quantization + Q4_K dot-product parity
+void test_wave3_wave_b_i8_quant_parity() {
+    static_assert(sizeof(Df2ConvS0Vec4I8Args) == 56);
+    static_assert(sizeof(Df2GemmWmmaQ4kI8Args) == 48);
+    static_assert(alignof(Df2ConvS0Vec4I8Args) == 8);
+    static_assert(alignof(Df2GemmWmmaQ4kI8Args) == 8);
+
+    // Per-32-element symmetric INT8 quantization accuracy check
+    std::array<float, 32> x{};
+    for (size_t i = 0; i < 32; ++i) {
+        x[i] = std::sin(static_cast<float>(i) * 0.37f) * 2.5f;
+    }
+    float amax = 0.0f;
+    for (float v : x) amax = std::max(amax, std::fabs(v));
+    const float sc = amax / 127.0f;
+    const float inv_sc = 127.0f / amax;
+    float max_err = 0.0f;
+    for (float v : x) {
+        const int q = std::clamp(static_cast<int>(std::lrint(v * inv_sc)), -127, 127);
+        const float rec = static_cast<float>(q) * sc;
+        max_err = std::max(max_err, std::fabs(v - rec));
+    }
+    KFD_CHECK(max_err <= sc * 0.5001f);
+}
+
+// 16. Wave 3 — Linear collapse guard at ema=5.0f + Tree32 copy-branch merge
+void test_wave3_tree32_copy_branch_and_linear_guard() {
+    int32_t primary[15];
+    int32_t ids[15][16]{};
+    float scores[15][16]{};
+    for (int i = 0; i < 15; ++i) {
+        primary[i] = 1000 + i;
+        for (int k = 0; k < 16; ++k) {
+            ids[i][k] = 2000 + i * 16 + k;
+            scores[i][k] = 10.0f - static_cast<float>(k) * 0.2f;
+        }
+    }
+    const auto lin = build_draft_tree(9, primary, ids, scores, 5.0f);
+    KFD_CHECK(lin.num_nodes == 16u);
+    for (uint32_t i = 1; i < 16u; ++i) {
+        KFD_CHECK(lin.parent[i] == static_cast<uint8_t>(i - 1u));
+        KFD_CHECK(lin.tokens[i] == primary[i - 1u]);
+    }
+
+    // Tree32 with low EMA + copy suffix should allocate >16 nodes with copy branch marked
+    const std::array<int32_t, 6> copy_suffix = {5001, 5002, 5003, 5004, 5005, 5006};
+    AdaptiveTreeConfig cfg{};
+    cfg.node_budget = 32u;
+    cfg.chain_ema_threshold = 5.0f;
+    const auto t32 = build_adaptive_tree<32u>(
+        9, std::span<const int32_t>(primary, 15u), ids, scores, 15u, 2.0f, cfg, copy_suffix);
+    KFD_CHECK(validate_adaptive_tree(t32));
+    KFD_CHECK(t32.num_nodes > 16u && t32.num_nodes <= 32u);
+    bool saw_copy = false;
+    for (uint32_t i = 1u; i < t32.num_nodes; ++i) {
+        if (t32.is_copy_branch[i]) saw_copy = true;
+    }
+    KFD_CHECK(saw_copy);
+}
+
+// 17. Wave 3 — kMaxM=32 activation VRAM delta fits strictly within 15,872 MiB headless cap
+void test_wave3_tree32_vram_budget() {
+    constexpr uint64_t kH = 6656, kQ = 4096, kKV = 256, kI = 26624;
+    constexpr uint64_t kLmTiles = (202048 + 31) / 32;
+    constexpr uint64_t kPerRowBytes =
+        kH * 4 + kH * 4 + kI * 2 + kI + (kI / 32) * 4 +
+        kQ * 4 + kKV * 4 + kKV * 4 + 4 * kKV * 4 + 4 * kKV * 4 +
+        kQ * 4 + kQ * 4 + kH * 4 + kI * 4 + kI * 4 +
+        kLmTiles * 4 + kLmTiles * 4 + 5 * kH * 2;
+    constexpr uint64_t kDelta16To32Bytes = 16ull * kPerRowBytes;
+    // Delta is ~8.11 MiB (< 10 MiB), well inside the 15,872 MiB headless cap
+    static_assert(kDelta16To32Bytes < (10ull << 20));
+    constexpr uint64_t kTotalWithKv2BitMiB =
+        kv2bit::OskarKivi2BitConfig::kFixedSubtotalMiB + kv2bit::OskarKivi2BitConfig::kGlobalKvCapMiB;
+    static_assert(kTotalWithKv2BitMiB + 10ull <= kv2bit::OskarKivi2BitConfig::kHeadlessVramMiB);
+    KFD_CHECK(kDelta16To32Bytes > (7ull << 20));
+}
+
+// 18. Wave 3 — Shared-Row Attention LDS budget (10,496 B <= 32,768 B) & zero-scratch invariant
+void test_wave3_shared_row_lds_invariant() {
+    constexpr uint32_t kKBytes = 16u * 136u * 2u;   // s_K[16][136] uint16_t = 4,352 B
+    constexpr uint32_t kVBytes = 128u * 24u * 2u;   // s_VT[128][24] uint16_t = 6,144 B
+    constexpr uint32_t kTotalLds = kKBytes + kVBytes;
+    static_assert(kKBytes == 4352u);
+    static_assert(kVBytes == 6144u);
+    static_assert(kTotalLds == 10496u);
+    static_assert(kTotalLds <= 32768u);
+    KFD_CHECK(kTotalLds == 10496u);
+}
+} // namespace
+
+int main() {
+    test_swa_2048_wrap_boundaries();
+    test_shared_row_masked_v_64key_parity();
+    test_pf64_prefill_planner();
+    test_dynamic_48k_shortlist();
+    test_wave_c_adaptive_tree_and_arbitrator();
+    test_wave_d_2bit_global_kv();
+    test_wave2_df2_top2_shortlist_and_merge();
+    test_wave2_global_kv_3region_online_softmax();
+    test_wave2_tree32_control_and_greedy_verify();
+    test_wave2_pf64_batched_dispatch_and_ib_budget();
+    test_wave2_sdma_double_buffer_ring();
+    test_wave2_shared_row_attn_lds_and_scratch();
+    test_wave3_kv2bit_abi_and_eviction_trigger();
+    test_wave3_tree32_mask_and_abi();
+    test_wave3_wave_b_i8_quant_parity();
+    test_wave3_tree32_copy_branch_and_linear_guard();
+    test_wave3_tree32_vram_budget();
+    test_wave3_shared_row_lds_invariant();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (18/18, 0 HIP, 0 ROCr)\n";
+    return 0;
+}

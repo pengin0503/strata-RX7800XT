@@ -1,5 +1,19 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+> **Codex / AGY Sync Guard**: Before starting any experiment or benchmark, check [`docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md`](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) (do-not-repeat ledger) and run [`tools/kfd_unified_bench.py`](../tools/kfd_unified_bench.py) so both agents enforce identical GGUF SHA-256, identical prompts, individual+summed tok/s, KL=0, and 0-swap VRAM gates.
+
+### Wave 2 Hardware A/B Execution Matrix (`rx7800xt-opt`, Cumulative v2)
+
+| Track | Flag / Mode | Hardware A/B Target | Quality / Memory Gate |
+|---|---|---|---|
+| **Wave B Top-2 Shortlist** | `--dflash2 tree --df2-shortlist 49152` | Eliminate 3.75 MiB `d_logits` round-trip (`3,840 B` shortlist) | Bit-exact argmax parity vs full logits, `0 B` scratch |
+| **Wave C 32-Node Tree** | `--dflash2 tree` (`GttTreeControl32`) | Raise `avg_accept` beyond 16-node ceiling on code/reasoning | `KL = 0.0` vs linear chain (`--dflash2 tree-chain`) |
+| **PF64 Batched Prefill** | `--prefill32` / `--prefill64` | Cut non-GEMV dispatches `64x` (`9,984 → 156` across 52L) | `KL = 0.0` vs `--prefill1`, `2 MiB` StaticIB cap |
+| **Shared-Row Attention** | `glimmer_attention_gfx1101.hsaco` | Multi-row `K/V` reuse across SWA wrap (`2047/2048/2049`) | `27,904 B <= 32 KiB` LDS, `16.25 MiB` scratch |
+| **Wave D 1M 2-bit KV** | `--kv-2bit --ctx 1048576` | Fit 13L 1M context in `1,895.04 MiB` slab (`15,837 MiB` total) | `SWAP=(0,0)`, `<= 15,872 MiB` headless VRAM cap |
+| **SDMA v6 Double-Buffer** | Default weight upload (`kfd_sdma_pipeline.hpp`) | Overlap host-to-GTT copy with SDMA v6 `COPY_LINEAR` | `32 MiB` staging ring cap, monotonic `sdma_seq` |
+
+
 ## 2026-12-24 — Row-parallel KFD prefill is the default
 
 - [Measurements](RX7800XT_MEASURED_LEDGER.md#kfd-row) · [reproduction](bench-results/kfd-row-prefill-20261224/README.md) · [RDNA3 and CUDA port decisions](research/RX7800XT_RDNA3_PORTS_2026_12_24.md). Rebuild the KFD executable and HSACOs together. Use `--prefill1` for the scalar reference. The older `--prefill16` is still an explicit, rejected WMMA experiment.
@@ -932,3 +946,49 @@ T1-6 remains opt-in: the Swift HIP experiment (未収録: `research/STRATA_SWIFT
 - [`RX7800XT_MEASURED_LEDGER.md`](RX7800XT_MEASURED_LEDGER.md) — Canonical Win11 & Linux benchmark ledger
 - [`RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md`](ARCHIVE_RX7800XT_HISTORICAL_LOGS.md) — Ubuntu 24.04.5 LTS + apt ROCm 10.2 setup & dual-OS guide
 - [`RX7800XT_2026-12-07_SUMMARY.md`](ARCHIVE_RX7800XT_HISTORICAL_LOGS.md) — Preserved Win11 `2026-12-07` milestone summary
+
+
+---
+
+## Wave 3: Ubuntu 24.04 / ROCm 10.2 RX 7800 XT One-Shot Build & A/B Runbook
+
+### 1. Apply Cumulative v3 Patch & Build Offline HSACO (`--strict-gfx1101`) + Native KFD Binary
+```bash
+git checkout rx7800xt-opt
+gzip -dc strata_rx7800xt_kfd_wave_abcd_cumulative_v3_from_59f494b4.patch.gz | git apply
+
+cmake -S engine/src/kfd_native -B build-kfd-native -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_BUILD_OFFLINE_HSACO=ON
+cmake --build build-kfd-native --target glimmer_hsaco_offline strata-glimmer-kfd test_kfd_native_cxx23 test_kfd_wave_abcd_ports
+```
+*Note*: `glimmer_hsaco_offline` now runs `gen_hsaco_metadata.py --strict-gfx1101` automatically, failing the build if any gfx1101 kernel has `scratch_bytes > 0`, `static_lds_bytes > 32768`, or `wavefront_size != 32`.
+
+### 2. Verify Zero HIP/ROCr Linkage & Run Hardware-Free C++23 Suites
+```bash
+ldd build-kfd-native/strata-glimmer-kfd | grep -E "amdhip|hsa-runtime" && exit 1 || echo "0 HIP / 0 ROCr OK"
+./build-kfd-native/test_kfd_native_cxx23
+./build-kfd-native/test_kfd_wave_abcd_ports
+```
+
+### 3. Run Unified A/B Benchmarks (`kfd_unified_bench.py`)
+```bash
+# Baseline (default prefill16 + tree16)
+python3 tools/kfd_unified_bench.py \
+  --binary build-kfd-native/strata-glimmer-kfd \
+  --hsaco-dir build-kfd-native/hsaco \
+  --model /path/to/Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf \
+  --draft-model /path/to/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --variant default --dflash2 tree --ctx 4096 \
+  --output /tmp/kfd_bench_baseline.json
+
+# Wave 3 Candidate (PF64 prefill + Tree32 adaptive speculative decode)
+python3 tools/kfd_unified_bench.py \
+  --binary build-kfd-native/strata-glimmer-kfd \
+  --hsaco-dir build-kfd-native/hsaco \
+  --model /path/to/Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf \
+  --draft-model /path/to/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --variant prefill64 --dflash2 tree32 --ctx 4096 \
+  --baseline-json /tmp/kfd_bench_baseline.json \
+  --output /tmp/kfd_bench_wave3_tree32.json
+```

@@ -1,9 +1,13 @@
 #include "kfd_driver.hpp"
 #include "kfd_tree.hpp"
+#include "kfd_shared_row_attn.hpp"
+#include "kfd_pf64_prefill.hpp"
+#include "kfd_global_kv_2bit.hpp"
 #include "kfd_df2_speculative.hpp"
 #include "kfd_hsaco_registry.hpp"
 #include "pm4_ib_engine.hpp"
 #include "vram_allocator.hpp"
+#include "kfd_sdma_pipeline.hpp"
 
 #include "glimmer_config.hpp"
 #include "glimmer_chat_template.hpp"
@@ -380,6 +384,89 @@ struct alignas(8) ReduceLmHeadArgmaxArgs {
 };
 static_assert(sizeof(ReduceLmHeadArgmaxArgs) == 32);
 
+struct alignas(8) Pf64BatchedRmsNormArgs {
+    uint64_t d_in;
+    uint64_t d_w;
+    uint64_t d_out;
+    int32_t  rows;
+    int32_t  H;
+    float    eps;
+};
+static_assert(sizeof(Pf64BatchedRmsNormArgs) == 40);
+
+struct alignas(8) Pf64BatchedQkNormRopeArgs {
+    uint64_t d_q;
+    uint64_t d_k;
+    uint64_t d_v;
+    uint64_t d_q_norm;
+    uint64_t d_k_norm;
+    uint64_t d_k_cache;
+    uint64_t d_v_cache;
+    uint64_t d_pos_base_ptr;
+    int32_t  rows;
+    int32_t  is_swa;
+    int32_t  swa_cap;
+    float    neg_log2_theta_div64;
+    float    eps;
+};
+static_assert(sizeof(Pf64BatchedQkNormRopeArgs) == 88);
+
+struct alignas(8) Pf64BatchedGqa16Args {
+    uint64_t d_q;
+    uint64_t d_gate;
+    uint64_t d_k_cache;
+    uint64_t d_v_cache;
+    uint64_t d_out;
+    uint64_t d_pos_base_ptr;
+    int32_t  rows;
+    int32_t  is_swa;
+    int32_t  swa_window;
+    int32_t  swa_cap;
+};
+static_assert(sizeof(Pf64BatchedGqa16Args) == 64);
+
+struct alignas(8) KvEvictFp16To2BitArgs {
+    uint64_t recent_fp16;
+    uint64_t cold_q;
+    uint64_t cold_scale;
+    uint32_t recent_read_head;
+    uint32_t cold_block_idx;
+    int32_t  apply_fwht;
+    int32_t  pad0;
+};
+static_assert(sizeof(KvEvictFp16To2BitArgs) == 40);
+
+struct alignas(8) Gqa16Global2BitArgs {
+    uint64_t q_in;
+    uint64_t gate_in;
+    uint64_t k_sink_fp16;
+    uint64_t v_sink_fp16;
+    uint64_t k_cold_q;
+    uint64_t k_cold_scale;
+    uint64_t v_cold_q;
+    uint64_t v_cold_scale;
+    uint64_t k_recent_fp16;
+    uint64_t v_recent_fp16;
+    uint64_t out_f32;
+    uint32_t sink_len;
+    uint32_t cold_blocks;
+    uint32_t recent_head;
+    uint32_t recent_count;
+    float    attn_scale;
+    uint32_t pad0;
+};
+static_assert(sizeof(Gqa16Global2BitArgs) == 112);
+
+struct GlobalKv2BitSlabSpec {
+    uint64_t fixed_subtotal_bytes = uint64_t{kv2bit::OskarKivi2BitConfig::kFixedSubtotalMiB} << 20;
+    uint64_t slab_bytes           = kv2bit::GlobalKvPool2BitLayout::kTotal13LBytes;
+    uint64_t vram_cap_bytes       = uint64_t{kv2bit::OskarKivi2BitConfig::kHeadlessVramMiB} << 20;
+    [[nodiscard]] bool fits_headless_budget() const noexcept {
+        return slab_bytes <= (uint64_t{kv2bit::OskarKivi2BitConfig::kGlobalKvCapMiB} << 20) &&
+               (fixed_subtotal_bytes + slab_bytes) <= vram_cap_bytes;
+    }
+};
+
 struct LayerVram {
     KfdBuffer slab{};
     uint64_t attn_norm{0}, post_attn_norm{0}, ffn_norm{0}, post_ffw_norm{0};
@@ -405,21 +492,25 @@ int main(int argc, char** argv) {
     bool chat = false;
     bool bench_v16 = false;
     bool tree_mode = false;
+    bool tree32_mode = false;
     bool linear_tree = false;
     bool dflash2_on        = false;
-    int df2_shortlist      = 65536; // FR-Spec BPE prefix shortlist (0 = full 202K; 65536 = -1.93ms/r, 0 acc drop)
+    int df2_shortlist      = Df2ShortlistTable::kTotalRows; // Dynamic 48K shortlist (32K fixed + 16K dynamic = 49,152; 0 = full 202K)
     int max_tokens         = 64;
     int ctx_len            = 4096;
+    int32_t max_prefill_m  = 16;
+    bool kv_2bit           = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view a(argv[i]);
         if (a == "--dflash2" && i + 1 < argc) {
             const std::string_view mode(argv[++i]);
             linear_tree = mode == "tree-chain";
-            tree_mode = linear_tree || mode == "tree";
+            tree32_mode = mode == "tree32";
+            tree_mode = linear_tree || mode == "tree" || tree32_mode;
             dflash2_on = tree_mode || mode == "on";
             if (!dflash2_on && mode != "off") {
-                std::cerr << "Expected --dflash2 off|on|tree-chain|tree\n";
+                std::cerr << "Expected --dflash2 off|on|tree-chain|tree|tree32\n";
                 return 1;
             }
         } else if (a == "--dflash2-model" && i + 1 < argc) {
@@ -430,6 +521,9 @@ int main(int argc, char** argv) {
         }
         else if (a == "--prefill1") scalar_prefill = true;
         else if (a == "--prefill16") prefill16 = true;
+        else if (a == "--prefill32") max_prefill_m = 32;
+        else if (a == "--prefill64") max_prefill_m = 64;
+        else if (a == "--kv-2bit") kv_2bit = true;
         else if (a == "--chat") chat = true;
         else if (a == "--bench-verify16") bench_v16 = true;
         else if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
@@ -449,6 +543,14 @@ int main(int argc, char** argv) {
         return 1;
     }
     auto t_start = std::chrono::steady_clock::now();
+#if !STRATA_HAS_LINUX_KFD_IOCTL_H
+    (void)t_start; (void)row_prefill; (void)max_prefill_m; (void)kv_2bit;
+    (void)chat; (void)bench_v16; (void)tree_mode; (void)tree32_mode; (void)linear_tree;
+    (void)dflash2_on; (void)df2_shortlist; (void)model_path; (void)df2_path;
+    (void)hsaco_dir; (void)prompt;
+    std::cerr << "[SKIP] Built without Linux KFD ioctl headers (CPU-only CI build)\n";
+    return 0;
+#else
 
     // 1. Open RX 7800 XT directly via /dev/kfd (0 HIP, 0 ROCr)
     auto drv_res = KfdDriver::open(abi::kVramCapHeadlessMiB << 20);
@@ -466,6 +568,8 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] Failed to load offline .hsaco files from " << hsaco_dir << "\n";
         return 1;
     }
+    const auto n_attn = reg.load_file(drv, hsaco_dir + "/glimmer_attention_gfx1101.gfx1101.hsaco");
+    const bool has_attn_hsaco = static_cast<bool>(n_attn);
 
     // Resolve all required production Glimmer kernels (all verified 0-scratch & Wave32)
     const auto* k_embd_iq3s  = reg.find("24embd_iq3s_batched_kernel");
@@ -477,6 +581,21 @@ int main(int argc, char** argv) {
     const auto* k_gqa16      = reg.find("32gqa16_attn_gated_indirect_kernel");
     const auto* k_gqa_fused  = reg.find("36gqa_attn_causal_gated_batched_kernel");
     const auto* k_gqa_vec4   = reg.find("28gqa16_swa_verify_vec4_kernel");
+    const auto* k_pf64_rmsnorm = reg.find("glimmer_pf64_batched_rmsnorm_kernel");
+    const auto* k_pf64_qknorm  = reg.find("glimmer_pf64_batched_qknorm_rope_kernel");
+    const auto* k_pf64_gqa16   = reg.find("glimmer_pf64_batched_gqa16_kernel");
+    const auto* k_sr_split = has_attn_hsaco ? reg.find("glimmer_shared_row_attn_split64_f16_kernel") : nullptr;
+    const auto* k_sr_combine = has_attn_hsaco ? reg.find("glimmer_shared_row_attn_combine_gate_kernel") : nullptr;
+    const bool has_shared_row_kernels =
+        (k_sr_split != nullptr) && (k_sr_combine != nullptr) &&
+        (k_sr_split->private_segment_fixed_size == 0u) &&
+        (k_sr_combine->private_segment_fixed_size == 0u);
+    const auto* k_kv2b_evict = (kv_2bit && has_attn_hsaco) ? reg.find("glimmer_kv_evict_fp16_to_2bit_kernel") : nullptr;
+    const auto* k_kv2b_attn  = (kv_2bit && has_attn_hsaco) ? reg.find("glimmer_gqa16_global_2bit_kernel") : nullptr;
+    if (kv_2bit && (!k_kv2b_evict || !k_kv2b_attn)) {
+        std::cerr << "[FAIL] --kv-2bit requires offline glimmer_attention_gfx1101.gfx1101.hsaco built with STRATA_NATIVE_KFD_ONLY=1\n";
+        return 1;
+    }
 
     const auto* k_rep_iq3xxs = reg.find("31repack_iq3xxs_tile16_soa_kernel");
     const auto* k_rep_q4k    = reg.find("28repack_q4k_tile16_soa_kernel");
@@ -581,13 +700,36 @@ int main(int argc, char** argv) {
     const int32_t swa_ar = static_cast<int32_t>(GlimmerConfig::kSwaWindow);
     const float neg_log2_theta_div64 = -std::log2(GlimmerConfig::kRopeThetaLocal) * (1.0f / 64.0f);
 
-    // Upload token_embd.weight (IQ3_S, ~551 MiB) directly to GPU VRAM for 0-CPU-copy token lookup!
-    auto tok_embd_buf = drv.alloc_buffer(MemoryDomain::VramData, embd_tv->byte_size, true);
-    if (!tok_embd_buf) {
-        std::cerr << "[FAIL] token_embd VRAM alloc failed\n";
+    // Allocate GTT control slot, SDMA queue, and 2 x 16 MiB staging ring for pipelined weight uploads
+    auto gtt_buf = drv.alloc_buffer(MemoryDomain::GttCoherent, 4096, true);
+    auto sq_res  = drv.create_sdma_queue(65536u);
+    auto stg_a   = drv.alloc_buffer(MemoryDomain::GttCoherent, SdmaDoubleBufferPlan::kSlotBytes, true, abi::kHugePage2MiB);
+    auto stg_b   = drv.alloc_buffer(MemoryDomain::GttCoherent, SdmaDoubleBufferPlan::kSlotBytes, true, abi::kHugePage2MiB);
+    if (!gtt_buf || !sq_res || !stg_a || !stg_b) {
+        std::cerr << "[FAIL] SDMA staging buffer/queue alloc failed\n";
         return 1;
     }
-    std::memcpy(tok_embd_buf->host_ptr, embd_tv->host_ptr, embd_tv->byte_size);
+    auto sdma_ring = sq_res->as_sdma_ring();
+    auto* slot     = static_cast<GttControlSlot*>(gtt_buf->host_ptr);
+    const uint64_t sdma_fva = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_ctx_done);
+    SdmaTelemetryCounters sdma_stats{};
+    SdmaStagingRing staging(
+        std::array<SdmaStagingSlot, 2>{{
+            SdmaStagingSlot{stg_a->host_ptr, stg_a->gpu_va, stg_a->size},
+            SdmaStagingSlot{stg_b->host_ptr, stg_b->gpu_va, stg_b->size},
+        }},
+        &slot->seq_ctx_done,
+        sdma_fva,
+        [&](const uint32_t* dw, uint32_t count) noexcept { sdma_ring.submit_dwords(dw, count); },
+        [&](uint32_t target_seq) noexcept { return spin_wait_gtt_seq(&slot->seq_ctx_done, target_seq, 50'000'000u); },
+        &sdma_stats);
+
+    // Upload token_embd.weight (IQ3_S, ~551 MiB) to GPU VRAM via pipelined SDMA v6
+    auto tok_embd_buf = drv.alloc_buffer(MemoryDomain::VramData, embd_tv->byte_size, false);
+    if (!tok_embd_buf || !staging.upload_tensor(embd_tv->host_ptr, tok_embd_buf->gpu_va, embd_tv->byte_size)) {
+        std::cerr << "[FAIL] token_embd VRAM alloc/SDMA upload failed\n";
+        return 1;
+    }
 
     // 4. Upload all 52 layers + output_norm + output.weight directly to RX 7800 XT VRAM via ReBAR
     std::vector<LayerVram> layers(L);
@@ -631,19 +773,21 @@ int main(int argc, char** argv) {
         const uint64_t o_q = place(t_q), o_k = place(t_k), o_v = place(t_v), o_g = place(t_g), o_o = place(t_o);
         const uint64_t o_fg = place(t_fg), o_fu = place(t_fu), o_fd = place(t_fd);
 
-        auto slab = drv.alloc_buffer(MemoryDomain::VramData, off, /*cpu_map=*/true);
+        auto slab = drv.alloc_buffer(MemoryDomain::VramData, off, /*cpu_map=*/false);
         if (!slab) {
             std::cerr << "[FAIL] VRAM alloc failed at layer " << l << ": " << slab.error().message << "\n";
             return 1;
         }
-        auto* base = static_cast<uint8_t*>(slab->host_ptr);
-        auto copy_t = [&](uint64_t o, const loader::LoadedTensorView* tv) {
-            std::memcpy(base + o, tv->host_ptr, tv->byte_size);
+        auto copy_t = [&](uint64_t o, const loader::LoadedTensorView* tv) -> bool {
+            return staging.upload_tensor(tv->host_ptr, slab->gpu_va + o, tv->byte_size);
         };
-        copy_t(o_an, t_an); copy_t(o_pan, t_pan); copy_t(o_fn, t_fn); copy_t(o_pfn, t_pfn);
-        copy_t(o_qn, t_qn); copy_t(o_kn, t_kn);
-        copy_t(o_q, t_q); copy_t(o_k, t_k); copy_t(o_v, t_v); copy_t(o_g, t_g); copy_t(o_o, t_o);
-        copy_t(o_fg, t_fg); copy_t(o_fu, t_fu); copy_t(o_fd, t_fd);
+        if (!copy_t(o_an, t_an) || !copy_t(o_pan, t_pan) || !copy_t(o_fn, t_fn) || !copy_t(o_pfn, t_pfn) ||
+            !copy_t(o_qn, t_qn) || !copy_t(o_kn, t_kn) ||
+            !copy_t(o_q, t_q) || !copy_t(o_k, t_k) || !copy_t(o_v, t_v) || !copy_t(o_g, t_g) || !copy_t(o_o, t_o) ||
+            !copy_t(o_fg, t_fg) || !copy_t(o_fu, t_fu) || !copy_t(o_fd, t_fd)) {
+            std::cerr << "[FAIL] SDMA upload failed at layer " << l << "\n";
+            return 1;
+        }
 
         auto& lv = layers[l];
         lv.slab           = *slab;
@@ -670,21 +814,37 @@ int main(int argc, char** argv) {
     const auto* t_out_norm = require_tv("output_norm.weight");
     const auto* t_out_w    = require_tv("output.weight");
     if (!t_out_norm || !t_out_w) return 1;
-    auto out_norm_buf = drv.alloc_buffer(MemoryDomain::VramData, t_out_norm->byte_size, true);
-    auto out_w_buf    = drv.alloc_buffer(MemoryDomain::VramData, t_out_w->byte_size, true);
+    auto out_norm_buf = drv.alloc_buffer(MemoryDomain::VramData, t_out_norm->byte_size, false);
+    auto out_w_buf    = drv.alloc_buffer(MemoryDomain::VramData, t_out_w->byte_size, false);
     if (!out_norm_buf || !out_w_buf) {
         std::cerr << "[FAIL] Output head VRAM alloc failed\n";
         return 1;
     }
-    std::memcpy(out_norm_buf->host_ptr, t_out_norm->host_ptr, t_out_norm->byte_size);
-    std::memcpy(out_w_buf->host_ptr, t_out_w->host_ptr, t_out_w->byte_size);
+    if (!staging.upload_tensor(t_out_norm->host_ptr, out_norm_buf->gpu_va, t_out_norm->byte_size) ||
+        !staging.upload_tensor(t_out_w->host_ptr, out_w_buf->gpu_va, t_out_w->byte_size) ||
+        !staging.flush_all()) {
+        std::cerr << "[FAIL] Output head SDMA upload/flush failed\n";
+        return 1;
+    }
+    drv.free_buffer(*stg_a);
+    drv.free_buffer(*stg_b);
+    const auto sdma_snap = sdma_stats.snapshot();
+    std::cout << "[SDMA UPLOAD] bytes=" << sdma_snap.bytes_copied
+              << " packets=" << sdma_snap.copy_packets
+              << " stalls=" << sdma_snap.ring_stalls
+              << " peak_staging=" << (sdma_snap.peak_staging_bytes >> 20) << " MiB\n";
     max_repack_bytes = std::max(max_repack_bytes, t_out_w->byte_size);
     total_weight_bytes += out_norm_buf->size + out_w_buf->size;
 
     // 5. Allocate KV caches (FP16 for both SWA [ar=2048] and Global [ctx_len])
     // A full prompt block stores 15 future rows before row zero reads
     // its window. Keep a block of slack without increasing attention span.
-    const int32_t swa_cap = row_prefill ? prompt_kv_capacity(swa_ar, ctx_len) : swa_ar;
+    const bool needs_swa_slack = row_prefill || (dflash2_on && !tree_mode);
+    const int32_t swa_cap = needs_swa_slack ? prompt_kv_capacity_for_tile(swa_ar, ctx_len, max_prefill_m) : swa_ar;
+    if (needs_swa_slack && ctx_len > swa_ar && swa_cap < swa_ar + 15) {
+        std::cerr << "[FAIL] Insufficient SWA slack for 16-row linear batch (swa_cap=" << swa_cap << ")\n";
+        return 1;
+    }
     const uint64_t swa_kv_bytes  = static_cast<uint64_t>(swa_cap) * KV * sizeof(uint16_t);
     const uint64_t glob_kv_bytes = static_cast<uint64_t>(ctx_len) * KV * sizeof(uint16_t);
     uint64_t total_kv_bytes = 0;
@@ -706,8 +866,50 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 6. Allocate M=16-capable activation buffers (~28 MiB), 5-tap buffer, GTT slot, StaticIBs
-    constexpr int32_t kMaxM = 16;
+    kv2bit::GlobalKvPool2BitLayout kv2bit_layout{};
+    KfdBuffer kv2bit_slab{};
+    GlobalKv2BitSlabSpec kv2bit_spec{};
+    if (kv_2bit) {
+        if (!kv2bit_spec.fits_headless_budget()) {
+            std::cerr << "[FAIL] GlobalKv2BitSlabSpec exceeds 15,872 MiB headless VRAM budget\n";
+            return 1;
+        }
+        if (static_cast<uint32_t>(ctx_len) > kv2bit::OskarKivi2BitConfig::kMaxCtx) {
+            std::cerr << "[FAIL] --kv-2bit supports --ctx <= " << kv2bit::OskarKivi2BitConfig::kMaxCtx << "\n";
+            return 1;
+        }
+        auto s_res = drv.alloc_buffer(MemoryDomain::VramData, kv2bit_spec.slab_bytes, false);
+        if (!s_res) {
+            std::cerr << "[FAIL] Global 2-bit KV slab alloc failed\n";
+            return 1;
+        }
+        kv2bit_slab = *s_res;
+        kv2bit_layout = kv2bit::init_global_kv_2bit_layout(kv2bit_slab.gpu_va);
+    }
+    KfdBuffer ib_kv2b_evict_buf{};
+    if (kv_2bit) {
+        auto ev_res = drv.alloc_buffer(MemoryDomain::VramData, 64u << 10, true, abi::kGpuPageSize, true);
+        if (!ev_res) {
+            std::cerr << "[FAIL] Global 2-bit KV eviction IB alloc failed\n";
+            return 1;
+        }
+        ib_kv2b_evict_buf = *ev_res;
+    }
+    KfdBuffer gtt_tree32_buf{};
+    GttTreeControl32* tree32_slot = nullptr;
+    if (tree32_mode) {
+        auto t32_res = drv.alloc_buffer(MemoryDomain::GttCoherent, abi::kGpuPageSize, true);
+        if (!t32_res) {
+            std::cerr << "[FAIL] GttTreeControl32 GTT alloc failed\n";
+            return 1;
+        }
+        gtt_tree32_buf = *t32_res;
+        std::memset(gtt_tree32_buf.host_ptr, 0, abi::kGpuPageSize);
+        tree32_slot = static_cast<GttTreeControl32*>(gtt_tree32_buf.host_ptr);
+    }
+
+    // 6. Allocate M<=64-capable activation buffers, 5-tap buffer, StaticIBs
+    const int32_t kMaxM = std::max(tree32_mode ? 32 : 16, (row_prefill && max_prefill_m > 16) ? max_prefill_m : 16);
     const int32_t lm_tiles = (V + 31) / 32; // bn_waves = 2 -> 32 rows/tile
     auto d_x         = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * H * 4, true);
     auto d_norm      = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * H * 4, false);
@@ -727,29 +929,47 @@ int main(int argc, char** argv) {
     auto d_part_val  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * lm_tiles * 4, false);
     auto d_part_idx  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * lm_tiles * 4, false);
     auto d_btaps_f16 = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * 5 * H * 2, false);
-    auto gtt_buf     = drv.alloc_buffer(MemoryDomain::GttCoherent, 4096, true);
     auto ib_decode   = drv.alloc_buffer(MemoryDomain::VramData, 1u << 20, true, abi::kGpuPageSize, true);
+    auto ib_prefill  = drv.alloc_buffer(MemoryDomain::VramData, estimate_pf64_budget(max_prefill_m).ib_pool_bytes, true, abi::kGpuPageSize, true);
     auto ib_v16_pre  = drv.alloc_buffer(MemoryDomain::VramData, 1u << 20, true, abi::kGpuPageSize, true);
     auto ib_v16_post = drv.alloc_buffer(MemoryDomain::VramData, 256u << 10, true, abi::kGpuPageSize, true);
     auto ib_repack   = drv.alloc_buffer(MemoryDomain::GttCoherent, 256u << 10, true, abi::kGpuPageSize, true);
     if (!d_x || !d_norm || !d_xf16 || !d_xi8 || !d_xscale || !d_q || !d_k || !d_v || !d_gate || !d_attn_out ||
         !d_proj_out || !d_ffn_gate || !d_ffn_up || !d_part_val || !d_part_idx || !d_btaps_f16 ||
-        !gtt_buf || !ib_decode || !ib_v16_pre || !ib_v16_post || !ib_repack) {
+        !ib_decode || !ib_prefill || !ib_v16_pre || !ib_v16_post || !ib_repack) {
         std::cerr << "[FAIL] Scratch/control buffer alloc failed\n";
         return 1;
     }
 
+    // Shared-Row Attention scratch (16.25 MiB at M=16, num_splits=64; 256B-aligned)
+    struct SharedRowAttnScratchSpec {
+        KfdBuffer slab{};
+        uint64_t part_o{0}, part_m{0}, part_l{0}, total_bytes{0};
+        bool valid() const noexcept { return slab.gpu_va != 0ull; }
+    } sr_scratch{};
+    if (has_shared_row_kernels) {
+        constexpr uint64_t kSrMaxSplits = static_cast<uint64_t>(kSharedRowMaxSplits);
+        const uint64_t part_o_bytes = abi::align_up(16ull * kSharedRowNumQHeads * kSrMaxSplits * kSharedRowHeadDim * sizeof(float), 256ull);
+        const uint64_t part_m_bytes = abi::align_up(16ull * kSharedRowNumQHeads * kSrMaxSplits * sizeof(float), 256ull);
+        const uint64_t total_sr_bytes = part_o_bytes + 2ull * part_m_bytes;
+        auto sr_buf = drv.alloc_buffer(MemoryDomain::VramData, total_sr_bytes, false);
+        if (sr_buf) {
+            sr_scratch.slab = *sr_buf;
+            sr_scratch.part_o = sr_buf->gpu_va;
+            sr_scratch.part_m = sr_buf->gpu_va + part_o_bytes;
+            sr_scratch.part_l = sr_buf->gpu_va + part_o_bytes + part_m_bytes;
+            sr_scratch.total_bytes = total_sr_bytes;
+        }
+    }
+    const bool use_shared_row = has_shared_row_kernels && sr_scratch.valid();
+
     auto cq_res = drv.create_compute_queue(65536u, 7u);
-    auto sq_res = drv.create_sdma_queue(65536u);
-    if (!cq_res || !sq_res) {
-        std::cerr << "[FAIL] Queue creation failed\n";
+    if (!cq_res) {
+        std::cerr << "[FAIL] Compute queue creation failed\n";
         return 1;
     }
-    auto cq_ring   = cq_res->as_compute_ring();
-    auto sdma_ring = sq_res->as_sdma_ring();
-    auto* slot     = static_cast<GttControlSlot*>(gtt_buf->host_ptr);
+    auto cq_ring = cq_res->as_compute_ring();
     const uint64_t fence_va  = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_verify_done);
-    const uint64_t sdma_fva  = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_ctx_done);
     const uint64_t argmax_va = gtt_buf->gpu_va + offsetof(GttControlSlot, argmax);
     const uint64_t state_va  = gtt_buf->gpu_va; // token_id + pos at offset 0 == StepStateDev!
 
@@ -770,7 +990,7 @@ int main(int argc, char** argv) {
             std::cerr << "[FAIL] Temp repack VRAM alloc failed (" << (max_repack_bytes >> 20) << " MiB)\n";
             return 1;
         }
-        uint32_t rp_seq = 0, sdma_seq = 0;
+        uint32_t rp_seq = 0, sdma_seq = staging.last_submitted_seq();
         pm4::StaticIB rp_ib{static_cast<uint32_t*>(ib_repack->host_ptr), ib_repack->gpu_va, 0u, (256u << 10) / 4u};
 
         auto repack_one = [&](uint64_t w_va, uint32_t qt, uint64_t bytes, int32_t N, int32_t K) -> bool {
@@ -921,21 +1141,81 @@ int main(int argc, char** argv) {
         full.finalize();
         prefix = full;
     };
-    const uint64_t btoks_va = gtt_buf->gpu_va + offsetof(GttControlSlot, btoks);
-    const uint64_t states_va = gtt_buf->gpu_va + offsetof(GttControlSlot, prompt_states);
-    // Size specialization follows ggml's MMVQ dispatch (see engine/third_party/ggml/LICENSE).
-    // Keep all three streams in the existing 1 MiB allocation.
+    const uint64_t btoks_va   = gtt_buf->gpu_va + offsetof(GttControlSlot, btoks);
+    const uint64_t pf64_bt_va = gtt_buf->gpu_va + offsetof(GttControlSlot, pf64_btoks);
+    const uint64_t pf64_am_va = gtt_buf->gpu_va + offsetof(GttControlSlot, pf64_argmax);
+    const uint64_t states_va  = gtt_buf->gpu_va + offsetof(GttControlSlot, prompt_states);
+    const uint64_t pos_va_top = gtt_buf->gpu_va + offsetof(GttControlSlot, pos);
+    // 4 x 512 KiB slices in dedicated 2 MiB ib_prefill pool for {64, 32, 16, 8}
     constexpr uint32_t slice = (256u << 10) / sizeof(uint32_t);
     ib.capacity_dw = slice;
     pm4::StaticIB tail_ib{ib.cpu_ptr + slice, ib.gpu_va + sizeof(uint32_t) * slice, 0, slice};
     pm4::StaticIB row_ib{ib.cpu_ptr + 2 * slice, ib.gpu_va + 2 * sizeof(uint32_t) * slice, 0, 2 * slice};
-    pm4::StaticIB row_kv{};
-    auto build_rows = [&](pm4::StaticIB& ib, uint32_t rows, uint32_t& dispatches) -> int {
+    constexpr uint32_t pf_slice_dw = (512u << 10) / sizeof(uint32_t);
+    auto* pf_cpu = static_cast<uint32_t*>(ib_prefill->host_ptr);
+    pm4::StaticIB row_ib64{pf_cpu + 0 * pf_slice_dw, ib_prefill->gpu_va + 0ull * (512ull << 10), 0u, pf_slice_dw};
+    pm4::StaticIB row_ib32{pf_cpu + 1 * pf_slice_dw, ib_prefill->gpu_va + 1ull * (512ull << 10), 0u, pf_slice_dw};
+    pm4::StaticIB row_kv{}, row_kv32{}, row_kv64{};
+    struct Kv2BitAttnPatch {
+        uint32_t* sink_len{nullptr};
+        uint32_t* cold_blocks{nullptr};
+        uint32_t* recent_head{nullptr};
+        uint32_t* recent_count{nullptr};
+    };
+    struct Kv2BitEvictPatch {
+        uint32_t* recent_read_head{nullptr};
+        uint32_t* cold_block_idx{nullptr};
+    };
+    std::array<Kv2BitAttnPatch, kv2bit::OskarKivi2BitConfig::kNumGlobalLayers> kv2b_attn_patches{};
+    std::array<Kv2BitEvictPatch, kv2bit::OskarKivi2BitConfig::kNumGlobalLayers * 2u> kv2b_evict_patches{};
+    pm4::StaticIB ib_kv2b_evict{};
+    uint32_t kv2b_cold_blocks = 0u;
+    if (kv_2bit) {
+        ib_kv2b_evict = pm4::StaticIB{
+            static_cast<uint32_t*>(ib_kv2b_evict_buf.host_ptr),
+            ib_kv2b_evict_buf.gpu_va, 0u, (64u << 10) / sizeof(uint32_t)};
+        ib_kv2b_evict.emit_intra_chain_barrier();
+        for (uint32_t g = 0u; g < kv2bit::OskarKivi2BitConfig::kNumGlobalLayers; ++g) {
+            const auto& kd = kv2bit_layout.k_desc[g];
+            const auto& vd = kv2bit_layout.v_desc[g];
+            // K eviction (apply_fwht=1: FWHT-128 rotated 2-bit keys)
+            {
+                uint8_t* kp = arena.peek_next_host_ptr();
+                kv2b_evict_patches[g * 2u + 0u] = {
+                    reinterpret_cast<uint32_t*>(kp + offsetof(kv2bit::KvEvictFp16To2BitArgs, recent_read_head)),
+                    reinterpret_cast<uint32_t*>(kp + offsetof(kv2bit::KvEvictFp16To2BitArgs, cold_block_idx)),
+                };
+                if (!HsacoRegistry::emit_kernel(
+                        ib_kv2b_evict, arena, drv, *k_kv2b_evict, 2u, 1u, 1u, 128u, 1u, 1u,
+                        kv2bit::KvEvictFp16To2BitArgs{
+                            kd.recent_fp16_va, kd.cold_q_va, kd.cold_scale_va, 0u, 0u, 1, 0})) {
+                    return 1;
+                }
+            }
+            // V eviction (apply_fwht=0: unrotated values so online-softmax out_f32 needs no inverse FWHT)
+            {
+                uint8_t* vp = arena.peek_next_host_ptr();
+                kv2b_evict_patches[g * 2u + 1u] = {
+                    reinterpret_cast<uint32_t*>(vp + offsetof(kv2bit::KvEvictFp16To2BitArgs, recent_read_head)),
+                    reinterpret_cast<uint32_t*>(vp + offsetof(kv2bit::KvEvictFp16To2BitArgs, cold_block_idx)),
+                };
+                if (!HsacoRegistry::emit_kernel(
+                        ib_kv2b_evict, arena, drv, *k_kv2b_evict, 2u, 1u, 1u, 128u, 1u, 1u,
+                        kv2bit::KvEvictFp16To2BitArgs{
+                            vd.recent_fp16_va, vd.cold_q_va, vd.cold_scale_va, 0u, 0u, 0, 0})) {
+                    return 1;
+                }
+            }
+        }
+        ib_kv2b_evict.finalize();
+    }
+    auto build_rows = [&](pm4::StaticIB& ib, uint32_t rows, pm4::StaticIB* kv_out, uint32_t& dispatches) -> int {
         const int m = static_cast<int>(rows);
-        constexpr uint32_t pack = 8;
-        const uint32_t iq_groups = rows == 1 ? 1 : rows / pack;
+        const uint32_t iq_groups = rows == 1 ? 1u : pf64_iq3_groups(static_cast<int32_t>(rows), 8);
+        const uint64_t toks_va = (rows == 1) ? state_va : ((rows <= 16) ? btoks_va : pf64_bt_va);
+        const uint64_t out_am_va = (rows <= 16) ? argmax_va : pf64_am_va;
         const auto specialized = [&](const char* prefix, bool iq) {
-            const std::string suffix = rows == 8 ? "Li8E" : "Li16E";
+            const std::string suffix = (rows == 8) ? "Li8E" : (rows == 16) ? "Li16E" : (rows == 32) ? "Li32E" : "Li64E";
             return reg.find(std::string(prefix) + suffix + (iq ? "Li8E" : ""));
         };
         const auto* k_gemv_xxs = rows == 1 ? k_gemv_xxs_single : specialized("33glimmer_gemv_tile16_iq3_i8_kernelILb1ELb0E", true);
@@ -990,16 +1270,22 @@ int main(int argc, char** argv) {
         // Fused GPU IQ3_S token_embd lookup + weightless post-embedding RMSNorm (0 CPU copy!)
         if (!HsacoRegistry::emit_kernel(
             ib, arena, drv, *k_embd_iq3s, rows, 1u, 1u, 256u, 1u, 1u,
-            EmbdIq3sBatchedArgs{tok_embd_buf->gpu_va, rows == 1 ? state_va : btoks_va, 0, 0, d_x->gpu_va, m, H, 1, eps_pre})) return 1;
+            EmbdIq3sBatchedArgs{tok_embd_buf->gpu_va, toks_va, 0, 0, d_x->gpu_va, m, H, 1, eps_pre})) return 1;
         ++dispatches;
         ib.emit_intra_chain_barrier();
-        // Layer 0 attn_norm + f32->f16 + f16->i8
-        for (uint32_t r = 0; r < rows; ++r) {
-            if (!HsacoRegistry::emit_kernel(ib, arena, drv, *k_rmsnorm, 1u, 1u, 1u, 256u, 1u, 1u,
-                    RmsNormArgs{d_x->gpu_va + r * H * 4, layers[0].attn_norm,
-                                d_norm->gpu_va + r * H * 4, H, eps_pre})) return 1;
+        // Layer 0 attn_norm + f32->f16 + f16->i8 (batched when PF64 kernel present)
+        if (rows > 1 && k_pf64_rmsnorm) {
+            if (!HsacoRegistry::emit_kernel(ib, arena, drv, *k_pf64_rmsnorm, 1u, rows, 1u, 256u, 1u, 1u,
+                    Pf64BatchedRmsNormArgs{d_x->gpu_va, layers[0].attn_norm, d_norm->gpu_va, m, H, eps_pre})) return 1;
+            ++dispatches;
+        } else {
+            for (uint32_t r = 0; r < rows; ++r) {
+                if (!HsacoRegistry::emit_kernel(ib, arena, drv, *k_rmsnorm, 1u, 1u, 1u, 256u, 1u, 1u,
+                        RmsNormArgs{d_x->gpu_va + r * H * 4, layers[0].attn_norm,
+                                    d_norm->gpu_va + r * H * 4, H, eps_pre})) return 1;
+            }
+            dispatches += rows;
         }
-        dispatches += rows;
         ib.emit_intra_chain_barrier();
         if (!HsacoRegistry::emit_kernel(ib, arena, drv, *k_f32_to_f16, static_cast<uint32_t>(((m * H + 1) / 2 + 255) / 256), 1u, 1u, 256u, 1u, 1u,
                                          F32ToF16Args{d_norm->gpu_va, d_xf16->gpu_va, m * H})) return 1;
@@ -1040,29 +1326,84 @@ int main(int argc, char** argv) {
             if (!emit_row_proj(lv.w_v, lv.qt_v, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_v->gpu_va, KV, H)) return 1;
             ib.emit_intra_chain_barrier();
 
-            // QK-Norm + RoPE + KV Store
-            for (uint32_t r = 0; r < rows; ++r) {
-                const auto row_state = rows == 1 ? state_va : states_va + r * sizeof(GttControlSlot::PromptState);
+            // QK-Norm + RoPE + KV Store (batched 1-dispatch when PF64 kernel present)
+            if (rows > 1 && k_pf64_qknorm) {
                 if (!HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_qknorm, 34u, 1u, 1u, 64u, 1u, 1u,
-                    QkNormRopeKvStoreIndirectArgs{
-                        d_q->gpu_va + r * Q * 4, d_k->gpu_va + r * KV * 4, d_v->gpu_va + r * KV * 4, lv.attn_q_norm, lv.attn_k_norm,
-                        lv.k_cache, lv.v_cache, row_state, is_swa, cap,
+                    ib, arena, drv, *k_pf64_qknorm, 34u, rows, 1u, 64u, 1u, 1u,
+                    Pf64BatchedQkNormRopeArgs{
+                        d_q->gpu_va, d_k->gpu_va, d_v->gpu_va, lv.attn_q_norm, lv.attn_k_norm,
+                        lv.k_cache, lv.v_cache, pos_va_top, m, is_swa, cap,
                         is_swa ? neg_log2_theta_div64 : 0.0f, eps_pre})) return 1;
                 ++dispatches;
+            } else {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    const auto row_state = rows == 1 ? state_va : states_va + r * sizeof(GttControlSlot::PromptState);
+                    if (!HsacoRegistry::emit_kernel(
+                        ib, arena, drv, *k_qknorm, 34u, 1u, 1u, 64u, 1u, 1u,
+                        QkNormRopeKvStoreIndirectArgs{
+                            d_q->gpu_va + r * Q * 4, d_k->gpu_va + r * KV * 4, d_v->gpu_va + r * KV * 4, lv.attn_q_norm, lv.attn_k_norm,
+                            lv.k_cache, lv.v_cache, row_state, is_swa, cap,
+                            is_swa ? neg_log2_theta_div64 : 0.0f, eps_pre})) return 1;
+                    ++dispatches;
+                }
             }
             ib.emit_intra_chain_barrier();
 
-            if (l + 1 == L && rows != 8) cut_after_kv(ib, rows == 1 ? kv1 : row_kv);
-            // GQA-16 Gated Attention (4 waves/head = 128 threads, fastest M=1 latency)
-            for (uint32_t r = 0; r < rows; ++r) {
-                const auto row_state = rows == 1 ? state_va : states_va + r * sizeof(GttControlSlot::PromptState);
+            if (l + 1 == L && kv_out != nullptr) cut_after_kv(ib, *kv_out);
+            // GQA-16 Gated Attention (Shared-Row split64 or PF64 batched or legacy per-row)
+            if (kv_2bit && is_global && rows == 1u) {
+                const uint32_t g_idx = l / 4u;
+                const auto& kd = kv2bit_layout.k_desc[g_idx];
+                const auto& vd = kv2bit_layout.v_desc[g_idx];
+                uint8_t* ap = arena.peek_next_host_ptr();
+                kv2b_attn_patches[g_idx] = {
+                    reinterpret_cast<uint32_t*>(ap + offsetof(kv2bit::Gqa16Global2BitArgs, sink_len)),
+                    reinterpret_cast<uint32_t*>(ap + offsetof(kv2bit::Gqa16Global2BitArgs, cold_blocks)),
+                    reinterpret_cast<uint32_t*>(ap + offsetof(kv2bit::Gqa16Global2BitArgs, recent_head)),
+                    reinterpret_cast<uint32_t*>(ap + offsetof(kv2bit::Gqa16Global2BitArgs, recent_count)),
+                };
                 if (!HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_gqa16, 32u, 1u, 1u, 128u, 1u, 1u,
-                    Gqa16AttnGatedIndirectArgs{
-                        d_q->gpu_va + r * Q * 4, d_gate->gpu_va + r * Q * 4, lv.k_cache, lv.v_cache,
-                        d_attn_out->gpu_va + r * Q * 4, row_state, is_swa, swa_ar, cap})) return 1;
+                        ib, arena, drv, *k_kv2b_attn, 32u, 1u, 1u, 32u, 1u, 1u,
+                        kv2bit::Gqa16Global2BitArgs{
+                            d_q->gpu_va, d_gate->gpu_va,
+                            kd.sink_fp16_va, vd.sink_fp16_va,
+                            kd.cold_q_va, kd.cold_scale_va,
+                            vd.cold_q_va, vd.cold_scale_va,
+                            kd.recent_fp16_va, vd.recent_fp16_va,
+                            d_attn_out->gpu_va,
+                            0u, 0u, 0u, 0u, 0.08838834764831845f, 0u})) {
+                    return 1;
+                }
                 ++dispatches;
+            } else if (use_shared_row && rows <= 16) {
+                const int32_t ns = select_shared_row_splits(is_swa, swa_ar, cap);
+                SharedRowAttnSplitArgs sargs{};
+                sargs.q = d_q->gpu_va; sargs.k_cache_f16 = lv.k_cache; sargs.v_cache_f16 = lv.v_cache;
+                sargs.part_o = sr_scratch.part_o; sargs.part_m = sr_scratch.part_m; sargs.part_l = sr_scratch.part_l;
+                sargs.m = m; sargs.is_swa = is_swa; sargs.swa_window = swa_ar; sargs.kv_cap = cap;
+                sargs.num_splits = ns; sargs.d_pos_ptr = pos_va_top;
+                SharedRowAttnCombineArgs cargs{};
+                cargs.gate = d_gate->gpu_va; cargs.part_o = sr_scratch.part_o; cargs.part_m = sr_scratch.part_m; cargs.part_l = sr_scratch.part_l;
+                cargs.out_f32 = d_attn_out->gpu_va; cargs.m = m; cargs.num_splits = ns;
+                if (!emit_shared_row_attention(ib, arena, drv, *k_sr_split, *k_sr_combine, sargs, cargs)) return 1;
+                dispatches += 2u;
+            } else if (rows > 1 && k_pf64_gqa16) {
+                if (!HsacoRegistry::emit_kernel(
+                    ib, arena, drv, *k_pf64_gqa16, 32u, rows, 1u, 128u, 1u, 1u,
+                    Pf64BatchedGqa16Args{
+                        d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache,
+                        d_attn_out->gpu_va, pos_va_top, m, is_swa, swa_ar, cap})) return 1;
+                ++dispatches;
+            } else {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    const auto row_state = rows == 1 ? state_va : states_va + r * sizeof(GttControlSlot::PromptState);
+                    if (!HsacoRegistry::emit_kernel(
+                        ib, arena, drv, *k_gqa16, 32u, 1u, 1u, 128u, 1u, 1u,
+                        Gqa16AttnGatedIndirectArgs{
+                            d_q->gpu_va + r * Q * 4, d_gate->gpu_va + r * Q * 4, lv.k_cache, lv.v_cache,
+                            d_attn_out->gpu_va + r * Q * 4, row_state, is_swa, swa_ar, cap})) return 1;
+                    ++dispatches;
+                }
             }
             ib.emit_intra_chain_barrier();
 
@@ -1163,15 +1504,17 @@ int main(int argc, char** argv) {
 
         if (!HsacoRegistry::emit_kernel(
             ib, arena, drv, *k_lm_red, rows, 1u, 1u, 256u, 1u, 1u,
-            ReduceLmHeadArgmaxArgs{d_part_val->gpu_va, d_part_idx->gpu_va, lm_tiles, 0, argmax_va})) return 1;
+            ReduceLmHeadArgmaxArgs{d_part_val->gpu_va, d_part_idx->gpu_va, lm_tiles, 0, out_am_va})) return 1;
         ++dispatches;
         ib.finalize();
         return 0;
     };
-    uint32_t row_dispatches = 0, tail_dispatches = 0;
-    if (build_rows(ib, 1, total_kernels) ||
-        (row_prefill && tree_mode && build_rows(tail_ib, 8, tail_dispatches)) ||
-        (row_prefill && build_rows(row_ib, 16, row_dispatches))) return 1;
+    uint32_t row_dispatches = 0, tail_dispatches = 0, d32 = 0, d64 = 0;
+    if (build_rows(ib, 1, &kv1, total_kernels) ||
+        (row_prefill && tree_mode && build_rows(tail_ib, 8, nullptr, tail_dispatches)) ||
+        (row_prefill && build_rows(row_ib, 16, &row_kv, row_dispatches)) ||
+        (row_prefill && max_prefill_m >= 32 && build_rows(row_ib32, 32, &row_kv32, d32)) ||
+        (row_prefill && max_prefill_m >= 64 && build_rows(row_ib64, 64, &row_kv64, d64))) return 1;
     // Flush CPU Write-Combining buffers to VRAM (ReBAR) before first GPU fetch of StaticIB
     std::atomic_thread_fence(std::memory_order_seq_cst);
     (void)*reinterpret_cast<const volatile uint32_t*>(ib_decode->host_ptr);
@@ -1183,32 +1526,37 @@ int main(int argc, char** argv) {
     pm4::StaticIB ib_post{static_cast<uint32_t*>(ib_v16_post->host_ptr), ib_v16_post->gpu_va, 0u, (256u << 10) / 4u};
     uint32_t v16_kernels = 0;
 
+    const int32_t verify_m = tree32_mode ? 32 : 16;
+    const uint32_t verify_mu = static_cast<uint32_t>(verify_m);
+    const uint64_t verify_btoks_va = tree32_mode ? (gtt_tree32_buf.gpu_va + offsetof(GttTreeControl32, btoks)) : btoks_va;
+    const uint64_t verify_argmax_va = tree32_mode ? (gtt_tree32_buf.gpu_va + offsetof(GttTreeControl32, argmax)) : argmax_va;
+
     auto emit_proj_m16 = [&](pm4::StaticIB& dst_ib, uint64_t w_va, uint32_t qt,
                              uint64_t x_f16_va, uint64_t x_i8_va, uint64_t x_sc_va,
-                             uint64_t y_f32_va, int32_t N, int32_t K) -> bool {
+                             uint64_t y_f32_va, int32_t N, int32_t K, int32_t M = 16) -> bool {
         Result<void> r{};
         const uint32_t gx = static_cast<uint32_t>((N + 63) / 64);
         if (qt == 18u) {
             r = HsacoRegistry::emit_kernel(
                 dst_ib, arena, drv, *k_wmma_xxs_i8, gx, 1u, 1u, 128u, 1u, 1u,
-                WmmaIq3xxsI8Args{w_va, x_i8_va, x_sc_va, 0ull, y_f32_va, 16, N, K},
+                WmmaIq3xxsI8Args{w_va, x_i8_va, x_sc_va, 0ull, y_f32_va, M, N, K},
                 /*dynamic_lds_bytes=*/4096u * 4u);
         } else if (qt == 21u) {
             r = HsacoRegistry::emit_kernel(
                 dst_ib, arena, drv, *k_wmma_iq3s_i8, gx, 1u, 1u, 128u, 1u, 1u,
-                WmmaIq3sI8Args{w_va, x_i8_va, x_sc_va, y_f32_va, 16, N, K});
+                WmmaIq3sI8Args{w_va, x_i8_va, x_sc_va, y_f32_va, M, N, K});
         } else if (qt == 12u) {
             r = HsacoRegistry::emit_kernel(
                 dst_ib, arena, drv, *k_wmma_q4k, gx, 1u, 1u, 128u, 1u, 1u,
-                GemmWmmaQ4kArgs{w_va, x_f16_va, y_f32_va, 16, N, K, 1.0f, 0.0f});
+                GemmWmmaQ4kArgs{w_va, x_f16_va, y_f32_va, M, N, K, 1.0f, 0.0f});
         } else if (qt == 13u) {
             r = HsacoRegistry::emit_kernel(
                 dst_ib, arena, drv, *k_wmma_q5k, gx, 1u, 1u, 128u, 1u, 1u,
-                GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, 16, N, K});
+                GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, M, N, K});
         } else if (qt == 14u) {
             r = HsacoRegistry::emit_kernel(
                 dst_ib, arena, drv, *k_wmma_q6k, gx, 1u, 1u, 128u, 1u, 1u,
-                GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, 16, N, K});
+                GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, M, N, K});
         } else {
             return false;
         }
@@ -1223,15 +1571,31 @@ int main(int argc, char** argv) {
     const auto* tree_norm = reg.find("31qknorm_rope_tree_batched_kernel");
     const auto* tree_attn = reg.find("34gqa_attn_tree_gated_batched_kernel");
     const auto* tree_copy = reg.find("31tree_kv_compact_accepted_kernel");
+    const auto* tree32_norm = (tree32_mode && has_attn_hsaco) ? reg.find("qknorm_rope_tree32_kernel") : nullptr;
+    const auto* tree32_attn = (tree32_mode && has_attn_hsaco) ? reg.find("gqa_attn_tree32_gated_kernel") : nullptr;
+    const auto* tree32_copy = (tree32_mode && has_attn_hsaco) ? reg.find("tree_kv_compact32_kernel") : nullptr;
     const uint64_t depth_va = gtt_buf->gpu_va + offsetof(GttControlSlot, depth);
     const uint64_t masks_va = gtt_buf->gpu_va + offsetof(GttControlSlot, masks);
+    const uint64_t depth32_va = tree32_mode ? (gtt_tree32_buf.gpu_va + offsetof(GttTreeControl32, depth)) : 0ull;
+    const uint64_t masks32_va = tree32_mode ? (gtt_tree32_buf.gpu_va + offsetof(GttTreeControl32, masks)) : 0ull;
+    const uint64_t acc_nodes32_va = tree32_mode ? (gtt_tree32_buf.gpu_va + offsetof(GttTreeControl32, accepted_node_indices)) : 0ull;
+    const uint64_t acc_len32_va = tree32_mode ? (gtt_tree32_buf.gpu_va + offsetof(GttTreeControl32, accepted_len)) : 0ull;
     const uint64_t tree_stride = static_cast<uint64_t>(kMaxM) * KV * sizeof(uint16_t);
     // Repacking has completed. Reuse its command storage for the path commit.
     pm4::StaticIB commit{static_cast<uint32_t*>(ib_repack->host_ptr), ib_repack->gpu_va,
                          0u, (256u << 10) / 4u};
     KfdBuffer tree_kv{};
     if (tree_mode) {
-        if (!tree_norm || !tree_attn || !tree_copy || !reg.find("27df2_inject_tree_path_kernel") ||
+        if (tree32_mode) {
+            if (!tree32_norm || !tree32_attn || !tree32_copy ||
+                tree32_norm->private_segment_fixed_size != 0u ||
+                tree32_attn->private_segment_fixed_size != 0u ||
+                tree32_copy->private_segment_fixed_size != 0u ||
+                !reg.find("27df2_inject_tree_path_kernel")) {
+                std::cerr << "[FAIL] --dflash2 tree32 requires glimmer_attention_gfx1101.gfx1101.hsaco built with STRATA_NATIVE_KFD_ONLY=1\n";
+                return 1;
+            }
+        } else if (!tree_norm || !tree_attn || !tree_copy || !reg.find("27df2_inject_tree_path_kernel") ||
             tree_attn->kernarg_size != sizeof(TreeAttentionArgs) + sizeof(elf::Cov5ImplicitArgs)) {
             std::cerr << "[FAIL] Rebuild glimmer_hsaco_offline for tree verification\n";
             return 1;
@@ -1245,15 +1609,15 @@ int main(int argc, char** argv) {
     // Pre-tap StaticIB: embed M=16 + weightless norm + layer 0 norm (f16+i8) + layers 0..48 + tap[4] at entry of layer 49
     ib_pre.emit_intra_chain_barrier();
     (void)HsacoRegistry::emit_kernel(
-        ib_pre, arena, drv, *k_embd_iq3s, 16u, 1u, 1u, 256u, 1u, 1u,
-        EmbdIq3sBatchedArgs{tok_embd_buf->gpu_va, btoks_va, 0, 0, d_x->gpu_va, 16, H, 1, eps_pre});
+        ib_pre, arena, drv, *k_embd_iq3s, verify_mu, 1u, 1u, 256u, 1u, 1u,
+        EmbdIq3sBatchedArgs{tok_embd_buf->gpu_va, verify_btoks_va, 0, 0, d_x->gpu_va, verify_m, H, 1, eps_pre});
     ++v16_kernels;
     ib_pre.emit_intra_chain_barrier();
     (void)HsacoRegistry::emit_kernel(
-        ib_pre, arena, drv, *k_rms_b_i8, 16u, 1u, 1u, 256u, 1u, 1u,
+        ib_pre, arena, drv, *k_rms_b_i8, verify_mu, 1u, 1u, 256u, 1u, 1u,
         RmsNormBatchedF16I8Args{
             d_x->gpu_va, layers[0].attn_norm, 0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
-            16, H, eps_pre});
+            verify_m, H, eps_pre});
     ++v16_kernels;
     ib_pre.emit_intra_chain_barrier();
 
@@ -1290,12 +1654,12 @@ int main(int argc, char** argv) {
                 cur_ib, arena, drv, *k_wmma_xxs_p, nb_n * 2u, 1u, 1u, 128u, 1u, 1u,
                 WmmaIq3xxsI8PairArgs{
                     lv.w_q, lv.w_gate, d_xi8->gpu_va, d_xscale->gpu_va, 0ull,
-                    d_q->gpu_va, d_gate->gpu_va, 16, Q, H},
+                    d_q->gpu_va, d_gate->gpu_va, verify_m, Q, H},
                 /*dynamic_lds_bytes=*/4096u * 4u);
             ++v16_kernels;
         } else {
-            if (!emit_proj_m16(cur_ib, lv.w_q, lv.qt_q, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_q->gpu_va, Q, H)) return 1;
-            if (!emit_proj_m16(cur_ib, lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_gate->gpu_va, Q, H)) return 1;
+            if (!emit_proj_m16(cur_ib, lv.w_q, lv.qt_q, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_q->gpu_va, Q, H, verify_m)) return 1;
+            if (!emit_proj_m16(cur_ib, lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_gate->gpu_va, Q, H, verify_m)) return 1;
         }
         const elf::ResolvedKernel* k_kv_sk = nullptr;
         if (lv.qt_k == 12u && lv.qt_v == 13u) k_kv_sk = k_kv_12_13;
@@ -1307,38 +1671,60 @@ int main(int argc, char** argv) {
         if (use_kv_sk) {
             (void)HsacoRegistry::emit_kernel(
                 cur_ib, arena, drv, *k_kv_sk, static_cast<uint32_t>((KV + 15) / 16), 2u, 4u, 32u, 1u, 1u,
-                KvPairSplitk1WaveArgs{lv.w_k, lv.w_v, d_xf16->gpu_va, d_k_part->gpu_va, d_v_part->gpu_va, 16, KV, H});
+                KvPairSplitk1WaveArgs{lv.w_k, lv.w_v, d_xf16->gpu_va, d_k_part->gpu_va, d_v_part->gpu_va, verify_m, KV, H});
             ++v16_kernels;
         } else {
-            if (!emit_proj_m16(cur_ib, lv.w_k, lv.qt_k, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_k->gpu_va, KV, H)) return 1;
-            if (!emit_proj_m16(cur_ib, lv.w_v, lv.qt_v, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_v->gpu_va, KV, H)) return 1;
+            if (!emit_proj_m16(cur_ib, lv.w_k, lv.qt_k, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_k->gpu_va, KV, H, verify_m)) return 1;
+            if (!emit_proj_m16(cur_ib, lv.w_v, lv.qt_v, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_v->gpu_va, KV, H, verify_m)) return 1;
         }
         cur_ib.emit_intra_chain_barrier();
 
         if (tree_mode) {
             const auto tk = tree_kv.gpu_va + 2 * l * tree_stride;
             const auto tv = tk + tree_stride;
-            if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree_norm, 34, 16, 1, 64, 1, 1,
-                    TreeNormArgs{d_q->gpu_va, d_k->gpu_va, d_v->gpu_va, lv.attn_q_norm, lv.attn_k_norm,
-                        tk, tv, depth_va, 0, 32, 2, 0, is_swa, 0,
-                        is_swa ? neg_log2_theta_div64 : 0.f, eps_pre, pos_va,
-                        use_kv_sk ? d_k_part->gpu_va : 0, use_kv_sk ? d_v_part->gpu_va : 0,
-                        use_kv_sk ? 16 * KV : 0})) return 1;
-            cur_ib.emit_intra_chain_barrier();
-            if (l + 1 == L) cut_after_kv(cur_ib, kv16_post);
             const bool packed = lv.qt_o == 18u || lv.qt_o == 21u;
-            if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree_attn, packed ? 32u : 16u, 16, 1, 32, 1, 1,
-                    TreeAttentionArgs{d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache,
-                        tk, tv, depth_va, masks_va, 0, packed ? 0 : d_xf16->gpu_va, 16, 0, is_swa, swa_ar, cap, 0, pos_va,
-                        packed ? d_xi8->gpu_va : 0, packed ? d_xscale->gpu_va : 0, !packed}))
-                return 1;
-            cur_ib.emit_intra_chain_barrier();
-            v16_kernels += 2;
-            if (!HsacoRegistry::emit_kernel(commit, arena, drv, *tree_copy, 2, 16, 1, 32, 1, 1,
-                    TreeCompactArgs{lv.k_cache, lv.v_cache, tk, tv,
-                        gtt_buf->gpu_va + offsetof(GttControlSlot, accepted),
-                        0, 0, 2, is_swa, cap, 0, pos_va,
-                        gtt_buf->gpu_va + offsetof(GttControlSlot, accepted_len)})) return 1;
+            if (tree32_mode) {
+                if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree32_norm, 34u, 32u, 1u, 32u, 1u, 1u,
+                        TreeNorm32Args{d_q->gpu_va, d_k->gpu_va, d_v->gpu_va, lv.attn_q_norm, lv.attn_k_norm,
+                            tk, tv, depth32_va, 0, 32, 2, 0, is_swa, 0,
+                            is_swa ? neg_log2_theta_div64 : 0.f, eps_pre, pos_va,
+                            use_kv_sk ? d_k_part->gpu_va : 0ull, use_kv_sk ? d_v_part->gpu_va : 0ull,
+                            use_kv_sk ? (verify_m * KV) : 0, 32})) return 1;
+                cur_ib.emit_intra_chain_barrier();
+                if (l + 1 == L) cut_after_kv(cur_ib, kv16_post);
+                if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree32_attn, 32u, 32u, 1u, 32u, 1u, 1u,
+                        TreeAttention32Args{d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache,
+                            tk, tv, depth32_va, masks32_va, 0ull, packed ? 0ull : d_xf16->gpu_va,
+                            32, 0, is_swa, swa_ar, cap, 0, pos_va,
+                            packed ? d_xi8->gpu_va : 0ull, packed ? d_xscale->gpu_va : 0ull, 0, 32}))
+                    return 1;
+                cur_ib.emit_intra_chain_barrier();
+                v16_kernels += 2;
+                if (!HsacoRegistry::emit_kernel(commit, arena, drv, *tree32_copy, 2u, 32u, 1u, 32u, 1u, 1u,
+                        TreeCompact32Args{lv.k_cache, lv.v_cache, tk, tv, acc_nodes32_va,
+                            0, 0, 2, is_swa, cap, 0, pos_va, acc_len32_va, 32, 0})) return 1;
+            } else {
+                if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree_norm, 34, 16, 1, 64, 1, 1,
+                        TreeNormArgs{d_q->gpu_va, d_k->gpu_va, d_v->gpu_va, lv.attn_q_norm, lv.attn_k_norm,
+                            tk, tv, depth_va, 0, 32, 2, 0, is_swa, 0,
+                            is_swa ? neg_log2_theta_div64 : 0.f, eps_pre, pos_va,
+                            use_kv_sk ? d_k_part->gpu_va : 0, use_kv_sk ? d_v_part->gpu_va : 0,
+                            use_kv_sk ? 16 * KV : 0})) return 1;
+                cur_ib.emit_intra_chain_barrier();
+                if (l + 1 == L) cut_after_kv(cur_ib, kv16_post);
+                if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree_attn, packed ? 32u : 16u, 16, 1, 32, 1, 1,
+                        TreeAttentionArgs{d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache,
+                            tk, tv, depth_va, masks_va, 0, packed ? 0 : d_xf16->gpu_va, 16, 0, is_swa, swa_ar, cap, 0, pos_va,
+                            packed ? d_xi8->gpu_va : 0, packed ? d_xscale->gpu_va : 0, !packed}))
+                    return 1;
+                cur_ib.emit_intra_chain_barrier();
+                v16_kernels += 2;
+                if (!HsacoRegistry::emit_kernel(commit, arena, drv, *tree_copy, 2, 16, 1, 32, 1, 1,
+                        TreeCompactArgs{lv.k_cache, lv.v_cache, tk, tv,
+                            gtt_buf->gpu_va + offsetof(GttControlSlot, accepted),
+                            0, 0, 2, is_swa, cap, 0, pos_va,
+                            gtt_buf->gpu_va + offsetof(GttControlSlot, accepted_len)})) return 1;
+            }
         } else {
             (void)HsacoRegistry::emit_kernel(
                 cur_ib, arena, drv, *k_qk_batched, 34u, 16u, 1u, 64u, 1u, 1u,
@@ -1375,14 +1761,14 @@ int main(int argc, char** argv) {
 
         }
 
-        if (!emit_proj_m16(cur_ib, lv.w_o, lv.qt_o, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_proj_out->gpu_va, H, Q)) return 1;
+        if (!emit_proj_m16(cur_ib, lv.w_o, lv.qt_o, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_proj_out->gpu_va, H, Q, verify_m)) return 1;
         cur_ib.emit_intra_chain_barrier();
 
         (void)HsacoRegistry::emit_kernel(
-            cur_ib, arena, drv, *k_post_f16_i8, 16u, 1u, 1u, 1024u, 1u, 1u,
+            cur_ib, arena, drv, *k_post_f16_i8, verify_mu, 1u, 1u, 1024u, 1u, 1u,
             PostNormResNextNormF16I8Args{
                 d_x->gpu_va, d_proj_out->gpu_va, lv.post_attn_norm, lv.ffn_norm,
-                0ull, 0ull, d_xi8->gpu_va, d_xscale->gpu_va, 16, H, eps_post, eps_pre});
+                0ull, 0ull, d_xi8->gpu_va, d_xscale->gpu_va, verify_m, H, eps_post, eps_pre});
         ++v16_kernels;
         cur_ib.emit_intra_chain_barrier();
 
@@ -1397,7 +1783,7 @@ int main(int argc, char** argv) {
                     cur_ib, arena, drv, *k_wmma_gu_xx, gx_i, 1u, 1u, 128u, 1u, 1u,
                     WmmaIq3xxsI8FusedGuArgs{
                         lv.w_ffn_gate, lv.w_ffn_up, d_xi8->gpu_va, d_xscale->gpu_va, 0ull,
-                        0ull, gu_f16_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va, 16, I, H},
+                        0ull, gu_f16_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va, verify_m, I, H},
                     /*dynamic_lds_bytes=*/4096u * 4u);
                 ++v16_kernels;
             } else if ((lv.qt_ffn_gate == 18u || lv.qt_ffn_gate == 21u) && lv.qt_ffn_up == 21u) {
@@ -1406,29 +1792,29 @@ int main(int argc, char** argv) {
                     cur_ib, arena, drv, *k_gu, gx_i, 1u, 1u, 128u, 1u, 1u,
                     WmmaIq3sI8FusedGuArgs{
                         lv.w_ffn_gate, lv.w_ffn_up, d_xi8->gpu_va, d_xscale->gpu_va,
-                        0ull, gu_f16_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va, 16, I, H});
+                        0ull, gu_f16_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va, verify_m, I, H});
                 ++v16_kernels;
             } else {
-                if (!emit_proj_m16(cur_ib, lv.w_ffn_gate, lv.qt_ffn_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_gate->gpu_va, I, H)) return 1;
-                if (!emit_proj_m16(cur_ib, lv.w_ffn_up, lv.qt_ffn_up, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_up->gpu_va, I, H)) return 1;
+                if (!emit_proj_m16(cur_ib, lv.w_ffn_gate, lv.qt_ffn_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_gate->gpu_va, I, H, verify_m)) return 1;
+                if (!emit_proj_m16(cur_ib, lv.w_ffn_up, lv.qt_ffn_up, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_up->gpu_va, I, H, verify_m)) return 1;
                 cur_ib.emit_intra_chain_barrier();
                 (void)HsacoRegistry::emit_kernel(
-                    cur_ib, arena, drv, *k_silu_b_f16, static_cast<uint32_t>((16 * I + 255) / 256), 1u, 1u, 256u, 1u, 1u,
-                    SiluMulBatchedF16Args{d_ffn_gate->gpu_va, d_ffn_up->gpu_va, 0ull, d_xf16->gpu_va, 16 * I});
+                    cur_ib, arena, drv, *k_silu_b_f16, static_cast<uint32_t>((verify_m * I + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                    SiluMulBatchedF16Args{d_ffn_gate->gpu_va, d_ffn_up->gpu_va, 0ull, d_xf16->gpu_va, verify_m * I});
                 ++v16_kernels;
             }
         }
         cur_ib.emit_intra_chain_barrier();
 
-        if (!emit_proj_m16(cur_ib, lv.w_ffn_down, lv.qt_ffn_down, d_xf16->gpu_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va, d_proj_out->gpu_va, H, I)) return 1;
+        if (!emit_proj_m16(cur_ib, lv.w_ffn_down, lv.qt_ffn_down, d_xf16->gpu_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va, d_proj_out->gpu_va, H, I, verify_m)) return 1;
         cur_ib.emit_intra_chain_barrier();
 
         const uint64_t next_norm_va = (l + 1u < L) ? layers[l + 1u].attn_norm : out_norm_buf->gpu_va;
         (void)HsacoRegistry::emit_kernel(
-            cur_ib, arena, drv, *k_post_f16_i8, 16u, 1u, 1u, 1024u, 1u, 1u,
+            cur_ib, arena, drv, *k_post_f16_i8, verify_mu, 1u, 1u, 1024u, 1u, 1u,
             PostNormResNextNormF16I8Args{
                 d_x->gpu_va, d_proj_out->gpu_va, lv.post_ffw_norm, next_norm_va,
-                0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, 16, H, eps_post, eps_pre});
+                0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, verify_m, H, eps_post, eps_pre});
         ++v16_kernels;
         cur_ib.emit_intra_chain_barrier();
     }
@@ -1438,12 +1824,12 @@ int main(int argc, char** argv) {
         ib_post, arena, drv, *k_lm_q6k_4, static_cast<uint32_t>(lm_tiles_4), 1u, 1u, 128u, 1u, 1u,
         LmHeadQ6kArgmaxArgs{
             out_w_buf->gpu_va, d_xf16->gpu_va, d_part_val->gpu_va, d_part_idx->gpu_va,
-            16, V, H, lm_tiles_4, out_mult});
+            verify_m, V, H, lm_tiles_4, out_mult});
     ++v16_kernels;
     ib_post.emit_intra_chain_barrier();
     (void)HsacoRegistry::emit_kernel(
-        ib_post, arena, drv, *k_lm_red, 16u, 1u, 1u, 256u, 1u, 1u,
-        ReduceLmHeadArgmaxArgs{d_part_val->gpu_va, d_part_idx->gpu_va, lm_tiles_4, 0, argmax_va});
+        ib_post, arena, drv, *k_lm_red, verify_mu, 1u, 1u, 256u, 1u, 1u,
+        ReduceLmHeadArgmaxArgs{d_part_val->gpu_va, d_part_idx->gpu_va, lm_tiles_4, 0, verify_argmax_va});
     ++v16_kernels;
     ib_post.finalize();
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1503,9 +1889,57 @@ int main(int argc, char** argv) {
             slot->masks[i] = tree.ancestor_mask[i];
         }
     };
+    auto publish_tree32 = [&](const AdaptiveTreeSpec32& tree) {
+        tree32_slot->num_nodes = tree.num_nodes;
+        tree32_slot->max_depth = static_cast<uint8_t>(tree.max_depth);
+        tree32_slot->max_width = static_cast<uint8_t>(tree.num_nodes > 0u ? (tree.num_nodes - tree.max_depth) : 0u);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            tree32_slot->btoks[i]          = (i < tree.num_nodes) ? tree.tokens[i] : 0;
+            tree32_slot->depth[i]          = (i < tree.num_nodes) ? static_cast<int32_t>(tree.depth[i]) : 0;
+            tree32_slot->masks[i]          = (i < tree.num_nodes) ? tree.ancestor_mask[i] : 0u;
+            tree32_slot->parent[i]         = (i < tree.num_nodes) ? tree.parent[i] : 0u;
+            tree32_slot->is_copy_branch[i] = (i < tree.num_nodes) ? tree.is_copy_branch[i] : 0u;
+        }
+    };
 
     uint32_t step_seq = slot->seq_verify_done;
     auto run_step = [&](int32_t token_id, int32_t pos, bool logits = true) -> int32_t {
+        if (kv_2bit) {
+            const uint32_t cur_len = static_cast<uint32_t>(pos + 1);
+            constexpr uint32_t kSink = kv2bit::OskarKivi2BitConfig::kSinkTokens;
+            constexpr uint32_t kRecent = kv2bit::OskarKivi2BitConfig::kRecentTokens;
+            constexpr uint32_t kGrp = kv2bit::OskarKivi2BitConfig::kGroupSize;
+            constexpr uint32_t kMaxColdBlks = kv2bit::OskarKivi2BitConfig::kColdTokens / kGrp;
+            while (cur_len > (kSink + kRecent) + kv2b_cold_blocks * kGrp &&
+                   kv2b_cold_blocks < kMaxColdBlks) {
+                const uint32_t read_head = (kv2b_cold_blocks * kGrp) & (kRecent - 1u);
+                for (auto& ep : kv2b_evict_patches) {
+                    *ep.recent_read_head = read_head;
+                    *ep.cold_block_idx   = kv2b_cold_blocks;
+                }
+                std::atomic_thread_fence(std::memory_order_release);
+                const uint32_t ev_target = ++step_seq;
+                cq_ring.submit_ib_step(ib_kv2b_evict, fence_va, ev_target, /*send_irq=*/false);
+                if (!spin_wait_gtt_seq(&slot->seq_verify_done, ev_target, 500'000'000u)) {
+                    std::cerr << "[FAIL] KV 2-bit eviction timeout at pos=" << pos << "\n";
+                    return -1;
+                }
+                ++kv2b_cold_blocks;
+            }
+            const uint32_t sink_len = std::min(cur_len, kSink);
+            const uint32_t post_sink = (cur_len > kSink) ? (cur_len - kSink) : 0u;
+            const uint32_t cold_toks = kv2b_cold_blocks * kGrp;
+            const uint32_t recent_cnt = (post_sink > cold_toks) ? std::min(post_sink - cold_toks, kRecent) : 0u;
+            const uint32_t recent_hd = post_sink & (kRecent - 1u);
+            for (auto& ap : kv2b_attn_patches) {
+                if (ap.sink_len) {
+                    *ap.sink_len     = sink_len;
+                    *ap.cold_blocks  = kv2b_cold_blocks;
+                    *ap.recent_head  = recent_hd;
+                    *ap.recent_count = recent_cnt;
+                }
+            }
+        }
         slot->token_id = token_id;
         slot->pos      = pos;
         std::atomic_thread_fence(std::memory_order_release);
@@ -1543,7 +1977,7 @@ int main(int argc, char** argv) {
     uint32_t tap_seq = slot->seq_tap_done;
     int blocks = 0;
     while (pos < prompt_n) {
-        const int rows = row_prefill ? parallel_prompt_rows(prompt_n - pos, ctx_len - pos, tree_mode) :
+        const int rows = row_prefill ? select_pf64_prefill_rows(prompt_n - pos, ctx_len - pos, max_prefill_m, tree_mode) :
                          prefill16 ? prefill_rows(prompt_n - pos, pos, swa_ar, tree_mode) : 1;
         const bool last = pos + rows == prompt_n;
         if (rows == 1) {
@@ -1555,30 +1989,41 @@ int main(int argc, char** argv) {
         } else if (row_prefill) {
             // Only live rows enter draft history. Unused target slots are
             // outside the causal prefix and are overwritten before use.
-            for (int i = 0; i < 16; ++i) {
-                slot->btoks[i] = i < rows ? prompt_ids[pos + i] : 0;
-                slot->prompt_states[i] = {slot->btoks[i], pos + i};
-                slot->accepted[i] = i;
+            const int tile = pf64_tile_width(rows, max_prefill_m);
+            if (tile <= 16) {
+                for (int i = 0; i < 16; ++i) {
+                    slot->btoks[i] = i < rows ? prompt_ids[pos + i] : 0;
+                    slot->prompt_states[i] = {slot->btoks[i], pos + i};
+                    slot->accepted[i] = i;
+                }
+            } else {
+                for (int i = 0; i < tile; ++i) {
+                    slot->pf64_btoks[i] = i < rows ? prompt_ids[pos + i] : 0;
+                }
             }
             slot->accepted_len = rows;
             slot->pos = pos;
             std::atomic_thread_fence(std::memory_order_release);
-            const auto& stream = !last ? row_kv : prompt_tile_width(rows) == 8 ? tail_ib : row_ib;
+            const auto& stream =
+                !last      ? (tile == 64 ? row_kv64 : tile == 32 ? row_kv32 : row_kv) :
+                tile == 64 ? row_ib64 :
+                tile == 32 ? row_ib32 :
+                tile == 16 ? row_ib : tail_ib;
             cq_ring.submit_ib_step(stream, tap_fva, ++tap_seq, false);
-            const auto ctx = dflash2_on ? df2_engine.launch_ctx16_async(tap_seq, pos) : 0u;
+            const auto ctx = (dflash2_on && tile <= 16) ? df2_engine.launch_ctx16_async(tap_seq, pos) : 0u;
             if (!spin_wait_gtt_seq(&slot->seq_tap_done, tap_seq, 500'000'000u) ||
-                (dflash2_on && !df2_engine.wait_ctx_done(ctx))) {
+                (dflash2_on && tile <= 16 && !df2_engine.wait_ctx_done(ctx))) {
                 std::cerr << "[FAIL] Row prefill timeout at pos=" << pos << "\n";
                 return 1;
             }
-            if (tree_mode) {
+            if (tree_mode && tile <= 16) {
                 cq_ring.submit_ib_step(inject_rows, fence_va, ++step_seq, false);
                 if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
                     std::cerr << "[FAIL] Row context injection timeout\n";
                     return 1;
                 }
             }
-            if (last) next_tok = slot->argmax[rows - 1];
+            if (last) next_tok = (tile <= 16) ? slot->argmax[rows - 1] : slot->pf64_argmax[rows - 1];
             ++blocks;
         } else {
             // Pad only the temporary tree. Causality isolates earlier rows.
@@ -1626,66 +2071,71 @@ int main(int argc, char** argv) {
 
     auto td0 = std::chrono::steady_clock::now();
     if (dflash2_on) {
-        // Pure 0-HIP / 0-ROCr DFlash-2 Speculative Decode with Hardware ACE Context Overlap + N-Gram History Copy!
+        // Pure 0-HIP / 0-ROCr DFlash-2 Speculative Decode with Wave B Dynamic 48K Shortlist,
+        // Wave C Adaptive Tree + Hybrid HistoryCopy/Neural Arbitrator, and ACE Context Overlap!
+        df2_engine.update_shortlist_prompt(prompt_ids);
         std::vector<int32_t> history;
         history.reserve(prompt_ids.size() + static_cast<size_t>(max_tokens) + 16);
         history.insert(history.end(), prompt_ids.begin(), prompt_ids.end());
         history.push_back(next_tok);
 
-        auto try_history_copy = [&](int32_t* out_block16) -> bool {
-            const size_t n = history.size();
-            if (n < 6) return false;
-            // Search most recent suffix match of length 4 in history[0 .. n-2] (avoids 3-tok false positives on prose)
-            constexpr size_t k = 4;
-            if (n > k + 1) {
-                for (size_t i = n - k - 1; i-- > 0; ) {
-                    bool match = true;
-                    for (size_t j = 0; j < k; ++j) {
-                        if (history[i + j] != history[n - k + j]) { match = false; break; }
-                    }
-                    if (match && i + k < n) {
-                        out_block16[0] = history.back();
-                        const size_t avail = std::min<size_t>(15, n - (i + k));
-                        for (size_t m = 0; m < avail; ++m) out_block16[1 + m] = history[i + k + m];
-                        for (size_t m = avail; m < 15; ++m) out_block16[1 + m] = Df2KfdEngine::kMaskTokenId;
-                        return true;
-                    }
-                }
-            }
-            return false;
-        };
-
+        HybridDraftArbitrator arb{};
         uint32_t last_ctx_seq = 0u; // prefill already committed synchronously
         int32_t anchor_tok = next_tok;
         int rounds = 0;
-        int copy_rounds = 0;
         int branch_hits = 0;
-        float ema = 3.f;
         double sum_draft_ms = 0.0;
         double sum_verify_ms = 0.0;
         double sum_commit_ms = 0.0;
 
         while (static_cast<int>(gen_ids.size()) < max_tokens && !finished()) {
-            // 1. Try 0-ms N-Gram History Copy first; otherwise run 5-layer DFlash-2 Draft M=16 on cq_ring!
-            int32_t copy_blk[16];
-            const bool copied = try_history_copy(copy_blk);
-            if (copied) {
+            // 1. Wave C Hybrid Arbitration (CopyOnly / HybridMerge / NeuralOnly, zero input-name checks)
+            const ArbitratorDecision dec = arb.decide(history, anchor_tok);
+            const bool copy_only = (dec.mode == DraftMode::CopyOnly);
+            double round_draft_ms = 0.0;
+            if (copy_only) {
                 if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
-                for (int m = 0; m < 16; ++m) slot->btoks[m] = copy_blk[m];
-                ++copy_rounds;
+                for (int m = 0; m < 16; ++m) slot->btoks[m] = dec.match.block[m];
             } else {
                 const double d_ms = df2_engine.run_draft16(last_ctx_seq, pos, anchor_tok);
                 if (d_ms < 0.0) return 1;
+                round_draft_ms = d_ms;
                 sum_draft_ms += d_ms;
                 for (int m = 0; m < 16; ++m) slot->btoks[m] = slot->draft_toks[m];
+                if (dec.mode == DraftMode::HybridMerge) {
+                    (void)arb.observe_agreement(dec.match, slot->draft_toks[1]);
+                }
             }
 
             df2_tree::TreeSpec16 tree{};
+            AdaptiveTreeSpec16 adaptive_tree{};
+            AdaptiveTreeSpec32 adaptive_tree32{};
             if (tree_mode) {
-                tree = copied || linear_tree
-                    ? df2_tree::build_chain_tree16(anchor_tok, slot->btoks + 1)
-                    : build_draft_tree(anchor_tok, slot->draft_toks + 1, slot->top_ids, slot->top_scores, ema);
-                publish_tree(tree);
+                const std::span<const int32_t> copy_suffix =
+                    (dec.mode == DraftMode::HybridMerge && dec.match.avail_len > 0u)
+                        ? std::span<const int32_t>(dec.match.block + 1, dec.match.avail_len)
+                        : std::span<const int32_t>{};
+                if (tree32_mode) {
+                    AdaptiveTreeConfig tcfg{};
+                    tcfg.node_budget = 32u;
+                    tcfg.chain_ema_threshold = 5.0f;
+                    adaptive_tree32 = build_adaptive_tree<32u>(
+                        anchor_tok, std::span<const int32_t>((copy_only ? slot->btoks : slot->draft_toks) + 1, 15u),
+                        slot->top_ids, slot->top_scores, 15u, copy_only ? 100.0f : arb.neural_accept_ema(), tcfg, copy_suffix);
+                    publish_tree32(adaptive_tree32);
+                } else if (copy_only || linear_tree) {
+                    tree = df2_tree::build_chain_tree16(anchor_tok, slot->btoks + 1);
+                    publish_tree(tree);
+                } else {
+                    AdaptiveTreeConfig tcfg{};
+                    tcfg.node_budget = df2_tree::kMaxTreeNodes;
+                    tcfg.chain_ema_threshold = 5.0f;
+                    adaptive_tree = build_adaptive_tree<16u>(
+                        anchor_tok, std::span<const int32_t>(slot->draft_toks + 1, 15u),
+                        slot->top_ids, slot->top_scores, 15u, arb.neural_accept_ema(), tcfg, copy_suffix);
+                    tree = to_legacy_tree16(adaptive_tree);
+                    publish_tree(tree);
+                }
             }
 
             // 2. Submit Split-Tap Verify + ACE Async Context Overlap!
@@ -1705,26 +2155,58 @@ int main(int argc, char** argv) {
                 return 1;
             }
             auto tv1 = std::chrono::steady_clock::now();
-            sum_verify_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+            const double round_verify_ms = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+            sum_verify_ms += round_verify_ms;
             ++rounds;
 
             // 3. Greedy speculative accept (1..16 tokens)
             int acc = 1;
             const int32_t* output = slot->argmax;
             df2_tree::TreeVerifyResult path{};
+            AdaptiveTreeVerifyResult32 path32{};
+            bool round_branch_hit = false;
+            bool followed_copy_branch = false;
+            double round_commit_ms = 0.0;
             if (tree_mode) {
-                path = df2_tree::verify_zero_entropy_tree16_greedy(tree, slot->argmax);
-                acc = static_cast<int>(path.accepted_len);
-                output = path.accepted_tokens.data();
-                if (!copied) ema += 0.125f * (static_cast<float>(acc) - ema);
-                for (int i = 0; i < acc; ++i)
-                    slot->accepted[i] = path.accepted_node_indices[static_cast<size_t>(i)];
-                if (!copied) {
-                    for (int i = 1; i < acc; ++i) {
-                        if (tree.tokens[slot->accepted[i]] != slot->draft_toks[i]) {
-                            ++branch_hits;
-                            break;
+                if (tree32_mode) {
+                    path32 = verify_adaptive_tree32_greedy(
+                        adaptive_tree32, std::span<const int32_t>(tree32_slot->argmax, 32u));
+                    acc = static_cast<int>(path32.accepted_len);
+                    output = path32.accepted_tokens.data();
+                    for (int i = 0; i < acc; ++i) {
+                        const uint8_t nid = path32.accepted_node_indices[static_cast<size_t>(i)];
+                        tree32_slot->accepted_node_indices[static_cast<size_t>(i)] = nid;
+                        slot->accepted[i] = static_cast<int32_t>(nid);
+                    }
+                    if (!copy_only) {
+                        for (int i = 1; i < acc; ++i) {
+                            const uint32_t nid = static_cast<uint32_t>(tree32_slot->accepted_node_indices[static_cast<size_t>(i)]);
+                            if (i < 16 && adaptive_tree32.tokens[nid] != slot->draft_toks[i]) {
+                                round_branch_hit = true;
+                            }
+                            if (nid < adaptive_tree32.num_nodes && adaptive_tree32.is_copy_branch[nid]) {
+                                followed_copy_branch = true;
+                            }
                         }
+                        if (round_branch_hit) ++branch_hits;
+                    }
+                } else {
+                    path = df2_tree::verify_zero_entropy_tree16_greedy(tree, slot->argmax);
+                    acc = static_cast<int>(path.accepted_len);
+                    output = path.accepted_tokens.data();
+                    for (int i = 0; i < acc; ++i)
+                        slot->accepted[i] = path.accepted_node_indices[static_cast<size_t>(i)];
+                    if (!copy_only) {
+                        for (int i = 1; i < acc; ++i) {
+                            const uint32_t nid = static_cast<uint32_t>(slot->accepted[i]);
+                            if (tree.tokens[nid] != slot->draft_toks[i]) {
+                                round_branch_hit = true;
+                            }
+                            if (nid < adaptive_tree.num_nodes && adaptive_tree.is_copy_branch[nid]) {
+                                followed_copy_branch = true;
+                            }
+                        }
+                        if (round_branch_hit) ++branch_hits;
                     }
                 }
                 if (chat) acc = static_cast<int>(SpecialTokens::through_stop(
@@ -1732,20 +2214,36 @@ int main(int argc, char** argv) {
                 const auto commit_start = std::chrono::steady_clock::now();
                 if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
                 last_ctx_seq = 0;
-                slot->accepted_len = std::min(acc, max_tokens - static_cast<int>(gen_ids.size()));
+                const int32_t capped_acc = std::min(acc, max_tokens - static_cast<int>(gen_ids.size()));
+                slot->accepted_len = capped_acc;
+                if (tree32_mode) tree32_slot->accepted_len = capped_acc;
                 std::atomic_thread_fence(std::memory_order_release);
                 cq_ring.submit_ib_step(commit, fence_va, ++step_seq, false);
                 if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
                     std::cerr << "[FAIL] Tree KV commit timeout\n";
                     return 1;
                 }
-                sum_commit_ms += std::chrono::duration<double, std::milli>(
+                round_commit_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - commit_start).count();
+                sum_commit_ms += round_commit_ms;
             } else {
                 while (acc < 16 && slot->argmax[acc - 1] == slot->btoks[acc]) ++acc;
                 if (chat) acc = static_cast<int>(SpecialTokens::through_stop(
                     std::span(output, static_cast<size_t>(acc))));
             }
+            RoundOutcome outcome{};
+            outcome.mode = dec.mode;
+            outcome.match_len = dec.match.match_len;
+            outcome.accepted_len = acc;
+            outcome.first_target_tok = slot->argmax[0];
+            outcome.copy_next_tok = (dec.match.found && dec.match.avail_len > 0u) ? dec.match.block[1] : -1;
+            outcome.neural_next_tok = copy_only ? -1 : slot->draft_toks[1];
+            outcome.draft_ms = round_draft_ms;
+            outcome.verify_ms = round_verify_ms;
+            outcome.commit_ms = round_commit_ms;
+            outcome.branch_hit = round_branch_hit;
+            arb.record_outcome(outcome, followed_copy_branch);
+
             acc = std::min(acc, max_tokens - static_cast<int>(gen_ids.size()));
             for (int m = 0; m < acc; ++m) {
                 gen_ids.push_back(output[m]);
@@ -1756,11 +2254,15 @@ int main(int argc, char** argv) {
         }
         if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
         auto td1_sp = std::chrono::steady_clock::now();
+        const auto& as = arb.stats();
         if (tree_mode) std::cout << "  [TREE] branch hits=" << branch_hits << " rounds=" << rounds
-                                << " commit=" << sum_commit_ms / std::max(1, rounds) << " ms/r\n";
+                                << " commit=" << sum_commit_ms / std::max(1, rounds) << " ms/r"
+                                << " hybrid_copy_wins=" << as.hybrid_copy_wins << "\n";
         const double sp_ms = std::chrono::duration<double, std::milli>(td1_sp - td0).count();
         const int sp_n = static_cast<int>(gen_ids.size()) - 1;
-        std::cout << "  [KFD DFLASH2] rounds=" << rounds << " (copy=" << copy_rounds << ")"
+        std::cout << "  [KFD DFLASH2] rounds=" << rounds
+                  << " (copy=" << as.copy_only_rounds << " hybrid=" << as.hybrid_rounds
+                  << " miscopy=" << as.miscopy_rounds << " saved=" << as.est_saved_draft_ms << "ms)"
                   << " | avg_accept=" << (static_cast<double>(sp_n) / std::max(1, rounds)) << " tok/r"
                   << " | " << (sp_ms / std::max(1, rounds)) << " ms/r"
                   << " (draft=" << (sum_draft_ms / std::max(1, rounds))
@@ -1850,10 +2352,15 @@ int main(int argc, char** argv) {
     const std::string decoded = tok.decode(gen_ids, /*include_special=*/false);
     std::cout << "  Output : " << decoded << "\n";
 
+    if (sr_scratch.valid()) drv.free_buffer(sr_scratch.slab);
+    if (kv_2bit && kv2bit_slab.size) drv.free_buffer(kv2bit_slab);
+    if (kv_2bit && ib_kv2b_evict_buf.size) drv.free_buffer(ib_kv2b_evict_buf);
+    if (tree32_mode && gtt_tree32_buf.size) drv.free_buffer(gtt_tree32_buf);
     df2_engine.destroy();
     drv.destroy_queue(*sq_res);
     drv.destroy_queue(*cq_res);
     arena.destroy(drv);
     reg.destroy(drv);
     return 0;
+#endif
 }

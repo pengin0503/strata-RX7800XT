@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kfd_df2_wave_bc.hpp"
 #include "kfd_driver.hpp"
 #include "kfd_hsaco_registry.hpp"
 #include "pm4_ib_engine.hpp"
@@ -7,6 +8,7 @@
 #include "glimmer_weight_loader.hpp"
 
 #include <array>
+#include <span>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -205,6 +207,7 @@ struct alignas(8) Df2SelectorWalkArgs {
     uint64_t d_anchor_ptr;
 };
 
+
 class Df2KfdEngine {
 public:
     static constexpr int32_t kNumLayers     = 5;
@@ -377,6 +380,15 @@ public:
         const auto* k_topk_p16  = reg.find("27df2_topk16_part_vec4_kernelILi16EEEv");
         const auto* k_topk_mrg  = reg.find("23df2_topk16_merge_kernelEPKfPKiPfPi.kd");
         const auto* k_sel_w32   = reg.find("33df2_selector_walk_w32_vec8_kernelEPKfPKiS3_PKtS7_iiiiPiS5_.kd");
+        // Optional Wave B Top-2 shortlist + merge kernels (clean fallback when absent)
+        const auto* k_q6k_top2  = reg.find("gemm_wmma_q6k_df2_top2_shortlist_kernel");
+        const auto* k_top2_mrg  = reg.find("df2_top2_merge_kernel");
+        const bool use_wave_b_top2 = (k_q6k_top2 != nullptr && k_top2_mrg != nullptr);
+        const auto* k_conv_s0_i8 = reg.find("df2_conv_s0_vec4_i8_kernel");
+        const auto* k_q4k_i8     = reg.find("gemm_wmma_q4k_i8_kernel");
+        const bool use_wave_b_i8 = (k_conv_s0_i8 != nullptr && k_q4k_i8 != nullptr &&
+                                    k_conv_s0_i8->private_segment_fixed_size == 0u &&
+                                    k_q4k_i8->private_segment_fixed_size == 0u);
         if (!k_embd || !k_rms_f16 || !k_q4k || !k_q4k_qkv4 || !k_q4k_qkv2 || !k_q4k_gu ||
             !k_bf16 || !k_q6k || !k_conv_s0 || !k_conv_s1 || !k_inj5 || !k_qk_b ||
             !k_bidir || !k_topk_p8 || !k_topk_p13 || !k_topk_p16 || !k_topk_mrg || !k_sel_w32) {
@@ -409,13 +421,18 @@ public:
         const uint64_t d_norm_f16  = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 2);
         const uint64_t d_dyn       = alloc_v(static_cast<uint64_t>(kBlockSize) * 1664 * 4);
         const uint64_t d_conv_f16  = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 2);
+        const uint64_t d_conv_q8   = use_wave_b_i8 ? alloc_v(static_cast<uint64_t>(kBlockSize) * H) : 0ull;
+        const uint64_t d_conv_sc   = use_wave_b_i8 ? alloc_v(static_cast<uint64_t>(kBlockSize) * (H >> 5) * 4) : 0ull;
         const uint64_t d_q         = alloc_v(static_cast<uint64_t>(kBlockSize) * 4096 * 4);
         const uint64_t d_k         = alloc_v(static_cast<uint64_t>(kBlockSize) * 1024 * 4);
         const uint64_t d_v         = alloc_v(static_cast<uint64_t>(kBlockSize) * 1024 * 4);
         const uint64_t d_attn_f16  = alloc_v(static_cast<uint64_t>(kBlockSize) * 4096 * 2);
         const uint64_t d_proj      = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 4);
         const uint64_t d_ffn_f16   = alloc_v(static_cast<uint64_t>(kBlockSize) * kFfnInter * 2);
-        const uint64_t d_logits    = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * V * 4);
+        constexpr int32_t kWaveBShortlistTiles = 30;  // 30 CU blocks for RX 7800 XT
+        const uint64_t d_logits    = use_wave_b_top2
+            ? 0ull
+            : alloc_v(static_cast<uint64_t>(kBlockSize - 1) * V * 4);
         const uint64_t d_sel_gate  = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kSelectorRank * 4);
         const uint64_t d_part_v    = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
         const uint64_t d_part_i    = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
@@ -432,7 +449,7 @@ public:
         auto b_ctx1   = drv.alloc_buffer(MemoryDomain::VramData, 64u << 10, true, abi::kGpuPageSize, true);
         auto b_ctx16  = drv.alloc_buffer(MemoryDomain::VramData, 64u << 10, true, abi::kGpuPageSize, true);
         auto b_draft  = drv.alloc_buffer(MemoryDomain::VramData, 256u << 10, true, abi::kGpuPageSize, true);
-        if (!d_g_f32 || !d_logits || !d_top16_i || !b_ctx1 || !b_ctx16 || !b_draft) {
+        if (!d_g_f32 || (use_wave_b_i8 && (!d_conv_q8 || !d_conv_sc)) || (!use_wave_b_top2 && !d_logits) || !d_top16_i || !b_ctx1 || !b_ctx16 || !b_draft) {
             std::cerr << "[FAIL] Df2 scratch/IB VRAM alloc failed\n";
             return false;
         }
@@ -549,16 +566,33 @@ public:
                 ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((1664 + 63) / 64), 1u, 1u, 128u, 1u, 1u,
                 Df2GemmWmmaBf16Args{lv.attn_conv_proj, d_norm_f16, d_dyn, kBlockSize, 1664, H});
             ib_draft_.emit_intra_chain_barrier();
-            (void)HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *k_conv_s0, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
-                Df2ConvS0Vec4Args{d_norm, d_dyn, lv.attn_conv_base, d_conv_f16, kBlockSize, H});
-            ib_draft_.emit_intra_chain_barrier();
+            if (use_wave_b_i8) {
+                (void)HsacoRegistry::emit_kernel(
+                    ib_draft_, arena, drv, *k_conv_s0_i8, static_cast<uint32_t>((H + 127) / 128), kBlockSize, 1u, 32u, 1u, 1u,
+                    Df2ConvS0Vec4I8Args{d_norm, d_dyn, lv.attn_conv_base, d_conv_f16, d_conv_q8, d_conv_sc, kBlockSize, H});
+                ib_draft_.emit_intra_chain_barrier();
+                // Wave B Q4_K x INT8 Q/K/V projections (0-scratch Wave32)
+                (void)HsacoRegistry::emit_kernel(
+                    ib_draft_, arena, drv, *k_q4k_i8, static_cast<uint32_t>((4096 + 63) / 64), kBlockSize, 1u, 128u, 1u, 1u,
+                    Df2GemmWmmaQ4kI8Args{lv.wq, d_conv_q8, d_conv_sc, d_q, kBlockSize, 4096, H, 1.0f});
+                (void)HsacoRegistry::emit_kernel(
+                    ib_draft_, arena, drv, *k_q4k_i8, static_cast<uint32_t>((1024 + 63) / 64), kBlockSize, 1u, 128u, 1u, 1u,
+                    Df2GemmWmmaQ4kI8Args{lv.wk, d_conv_q8, d_conv_sc, d_k, kBlockSize, 1024, H, 1.0f});
+                (void)HsacoRegistry::emit_kernel(
+                    ib_draft_, arena, drv, *k_q4k_i8, static_cast<uint32_t>((1024 + 63) / 64), kBlockSize, 1u, 128u, 1u, 1u,
+                    Df2GemmWmmaQ4kI8Args{lv.wv, d_conv_q8, d_conv_sc, d_v, kBlockSize, 1024, H, 1.0f});
+            } else {
+                (void)HsacoRegistry::emit_kernel(
+                    ib_draft_, arena, drv, *k_conv_s0, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
+                    Df2ConvS0Vec4Args{d_norm, d_dyn, lv.attn_conv_base, d_conv_f16, kBlockSize, H});
+                ib_draft_.emit_intra_chain_barrier();
 
-            // Fused Q+K+V Q4_K WMMA
-            (void)HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *k_q4k_qkv4, qkv_gx, 1u, 1u, 128u, 1u, 1u,
-                Df2GemmWmmaQ4kQkvM16Args{
-                    lv.wq, lv.wk, lv.wv, d_conv_f16, d_q, d_k, d_v, kBlockSize, 4096, 1024, 1024, H});
+                // Fused Q+K+V Q4_K WMMA
+                (void)HsacoRegistry::emit_kernel(
+                    ib_draft_, arena, drv, *k_q4k_qkv4, qkv_gx, 1u, 1u, 128u, 1u, 1u,
+                    Df2GemmWmmaQ4kQkvM16Args{
+                        lv.wq, lv.wk, lv.wv, d_conv_f16, d_q, d_k, d_v, kBlockSize, 4096, 1024, 1024, H});
+            }
             ib_draft_.emit_intra_chain_barrier();
 
             // QK-Norm + NeoX RoPE (32 Q + 8 KV = 40 heads, pos from GttControlSlot::pos)
@@ -627,27 +661,47 @@ public:
         // Optional FR-Spec BPE-frequency prefix shortlist (V_draft <= V, 0 extra VRAM, exact Target Verify!)
         constexpr int32_t kMSlots = kBlockSize - 1;
         const uint64_t slots_f16_va = d_norm_f16 + static_cast<uint64_t>(H) * 2ull;
-        // 1) Shared Target Q6_K LM-Head -> d_logits[15, V_draft]
-        (void)HsacoRegistry::emit_kernel(
-            ib_draft_, arena, drv, *k_q6k, static_cast<uint32_t>((V_draft + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-            Df2GemmWmmaQ6kTile16Args{target_out_w_va, slots_f16_va, d_logits, kMSlots, V_draft, H});
-        // 2) Selector hidden gate (BF16) -> d_sel_gate[15, 256] (runs concurrently with LM-Head!)
-        (void)HsacoRegistry::emit_kernel(
-            ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((kSelectorRank + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-            Df2GemmWmmaBf16Args{w_sel_hidden_, slots_f16_va, d_sel_gate, kMSlots, kSelectorRank, H});
-        ib_draft_.emit_intra_chain_barrier();
+        if (use_wave_b_top2) {
+            // Wave B: Q6_K Top-2 shortlist per CU block (0 B d_logits) + selector hidden gate
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_q6k_top2,
+                static_cast<uint32_t>(kWaveBShortlistTiles), 1u, 1u, 128u, 1u, 1u,
+                Df2Q6kTop2ShortlistArgs{
+                    target_out_w_va, slots_f16_va, 0ull, d_part_v, d_part_i,
+                    kMSlots, V_draft, H, kWaveBShortlistTiles, 1.0f, /*use_remap=*/0});
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((kSelectorRank + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+                Df2GemmWmmaBf16Args{w_sel_hidden_, slots_f16_va, d_sel_gate, kMSlots, kSelectorRank, H});
+            ib_draft_.emit_intra_chain_barrier();
 
-        // 3) Top-16 part + merge + Wave32 Selector Markov Walk -> GttControlSlot::draft_toks[0..15]!
-        const int32_t chunk = (V_draft + kTopKParts - 1) / kTopKParts;
-        const auto* k_topk_p = (chunk <= 2048) ? k_topk_p8 : ((chunk <= 3328) ? k_topk_p13 : k_topk_p16);
-        (void)HsacoRegistry::emit_kernel(
-            ib_draft_, arena, drv, *k_topk_p, kMSlots, kTopKParts, 1u, 256u, 1u, 1u,
-            Df2TopK16PartArgs{d_logits, V_draft, 0, d_part_v, d_part_i});
-        ib_draft_.emit_intra_chain_barrier();
-        (void)HsacoRegistry::emit_kernel(
-            ib_draft_, arena, drv, *k_topk_mrg, kMSlots, 1u, 1u, 256u, 1u, 1u,
-            Df2TopK16MergeArgs{d_part_v, d_part_i, d_top16_v, d_top16_i});
-        ib_draft_.emit_intra_chain_barrier();
+            // Merge 30 CU blocks -> top-2 + stride-16 buffer for k_sel_w32
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_top2_mrg, kMSlots, 1u, 1u, 32u, 1u, 1u,
+                Df2Top2MergeArgs{d_part_v, d_part_i, d_top16_v, d_top16_i, kMSlots, kWaveBShortlistTiles, 16, 0});
+            ib_draft_.emit_intra_chain_barrier();
+        } else {
+            // Fallback: 1) Shared Target Q6_K LM-Head -> d_logits[15, V_draft]
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_q6k, static_cast<uint32_t>((V_draft + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+                Df2GemmWmmaQ6kTile16Args{target_out_w_va, slots_f16_va, d_logits, kMSlots, V_draft, H});
+            // 2) Selector hidden gate (BF16) -> d_sel_gate[15, 256] (runs concurrently with LM-Head!)
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((kSelectorRank + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+                Df2GemmWmmaBf16Args{w_sel_hidden_, slots_f16_va, d_sel_gate, kMSlots, kSelectorRank, H});
+            ib_draft_.emit_intra_chain_barrier();
+
+            // 3) Top-16 part + merge
+            const int32_t chunk = (V_draft + kTopKParts - 1) / kTopKParts;
+            const auto* k_topk_p = (chunk <= 2048) ? k_topk_p8 : ((chunk <= 3328) ? k_topk_p13 : k_topk_p16);
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_topk_p, kMSlots, kTopKParts, 1u, 256u, 1u, 1u,
+                Df2TopK16PartArgs{d_logits, V_draft, 0, d_part_v, d_part_i});
+            ib_draft_.emit_intra_chain_barrier();
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_topk_mrg, kMSlots, 1u, 1u, 256u, 1u, 1u,
+                Df2TopK16MergeArgs{d_part_v, d_part_i, d_top16_v, d_top16_i});
+            ib_draft_.emit_intra_chain_barrier();
+        }
         (void)HsacoRegistry::emit_kernel(
             ib_draft_, arena, drv, *k_sel_w32, 1u, 1u, 1u, 32u, 1u, 1u,
             Df2SelectorWalkArgs{
@@ -733,6 +787,17 @@ public:
         std::cout << "\n";
     }
 
+    void update_shortlist_prompt(std::span<const int32_t> prompt_ids) {
+        if (V_ <= 0) return;
+        if (shortlist_.vocab_size != V_) {
+            shortlist_.init(V_);
+            shortlist_.build_base();
+        }
+        shortlist_.apply_prompt(prompt_ids);
+    }
+
+    [[nodiscard]] const Df2ShortlistTable& shortlist() const noexcept { return shortlist_; }
+
     void destroy() {
         if (!initialized_ || !drv_) return;
         drv_->destroy_queue(ace_q_);
@@ -776,6 +841,7 @@ private:
     const int32_t* top16_i_host_{nullptr};
     uint32_t ctx_seq_{0};
     uint32_t draft_seq_{0};
+    Df2ShortlistTable shortlist_{};
 };
 
 } // namespace strata::kfd

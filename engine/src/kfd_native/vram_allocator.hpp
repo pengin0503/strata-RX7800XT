@@ -38,6 +38,9 @@ struct alignas(64) GttControlSlot {
     struct PromptState { int32_t token_id, pos; };
     static_assert(sizeof(PromptState) == 8);
     PromptState prompt_states[16]{};
+    // PF64 batched prefill token & argmax slots (+512 B, total stays <= 4096 B)
+    int32_t pf64_btoks[64]{};
+    int32_t pf64_argmax[64]{};
 };
 static_assert(sizeof(GttControlSlot) <= 4096);
 static_assert(alignof(GttControlSlot) == 64);

@@ -417,8 +417,10 @@ __device__ __forceinline__ void verify_vec4_attention(
   const int kvh = verify_w2_kvh_from_qh(qh);     // 0..1 (paired Q-heads share kvh!)
   const int m = blockIdx.y;                      // 0..M-1
 
-  if (kv_cap <= 0 || (is_swa && swa_window <= 0)) return;
-  const int base = d_pos_ptr ? *d_pos_ptr : start_pos;
+  if (kv_cap <= 0 || (is_swa && (swa_window <= 0 || kv_cap < swa_window))) return;
+  int base = d_pos_ptr ? *d_pos_ptr : start_pos;
+  if (base < 0) base = 0;
+  if (!is_swa && base >= kv_cap) base = kv_cap - 1;
   int pos = base + (Tree ? depth[m] : m);
   if (!is_swa && pos >= kv_cap) pos = kv_cap - 1;
   const int k_start = verify_w2_swa_k_start(pos, is_swa, swa_window);
@@ -440,19 +442,22 @@ __device__ __forceinline__ void verify_vec4_attention(
   float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
   int slot = verify_w2_ring_slot(k_start, is_swa, kv_cap);
-  unsigned active = Tree ? masks[m] : 0u;
+  const unsigned node_mask = (gridDim.y >= 32) ? ~0u : ((1u << gridDim.y) - 1u);
+  unsigned active = Tree ? (static_cast<unsigned>(masks[m]) & node_mask) : 0u;
   for (int kp = k_start; kp <= pos; ++kp) {
+    int cur_slot = slot;
     const uint16_t* keys = k_cache;
     const uint16_t* values = v_cache;
     if constexpr (Tree) {
       if (kp >= base) {
-        slot = __ffs(active) - 1;
+        if (!active) break;
+        cur_slot = __ffs(active) - 1;
         active &= active - 1;
         keys = tree_k;
         values = tree_v;
       }
     }
-    const std::size_t kv_off = verify_w2_kv_vec4_offset(slot, kvh, sub_lane);
+    const std::size_t kv_off = verify_w2_kv_vec4_offset(cur_slot, kvh, sub_lane);
     const uint4 k8 = *reinterpret_cast<const uint4*>(keys + kv_off);
     float dot = detail::vw2_dot_f32_h2x4(q, k8);
     dot = detail::vw2_warp_sum16(dot);
@@ -475,7 +480,9 @@ __device__ __forceinline__ void verify_vec4_attention(
       detail::vw2_axpy_p_h2x4(p, v8, o);
     }
 
-    slot = is_swa ? verify_w2_ring_step(slot, kv_cap) : (slot + 1);
+    if (!Tree || kp < base) {
+      slot = is_swa ? verify_w2_ring_step(slot, kv_cap) : (slot + 1);
+    }
   }
 
   constexpr float kW2Log2E = 1.4426950408889634f;

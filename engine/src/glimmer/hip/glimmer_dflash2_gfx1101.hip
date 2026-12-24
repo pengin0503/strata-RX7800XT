@@ -61,6 +61,9 @@ static inline bool read_env_bool(const char* name, bool default_val) {
 #include "glimmer_w11_dflash2_flat_qsa_gfx1101.hpp"
 #include "glimmer_df2_int4_dispatch_gfx1101.hpp"
 #include "glimmer_w12_wmma_prefill_gfx1101.hpp"
+#ifdef STRATA_NATIVE_KFD_ONLY
+#include "glimmer_pf64_batch_gfx1101.hpp"
+#endif
 
 #include <cmath>
 #include <cstdlib>
@@ -12828,6 +12831,18 @@ template __global__ void glimmer_gemv_tile16_iq3_i8_kernel<false, false, 8, 8>(
     const uint8_t* W0, const uint8_t* W1, const int8_t* Xq, const float* Xs, float* Y0, float* Y1, int N, int K);
 template __global__ void glimmer_gemv_tile16_iq3_i8_kernel<false, false, 16, 8>(
     const uint8_t* W0, const uint8_t* W1, const int8_t* Xq, const float* Xs, float* Y0, float* Y1, int N, int K);
+template __global__ void glimmer_gemv_tile16_iq3_i8_kernel<true, false, 32, 8>(
+    const uint8_t* W0, const uint8_t* W1, const int8_t* Xq, const float* Xs, float* Y0, float* Y1, int N, int K);
+template __global__ void glimmer_gemv_tile16_iq3_i8_kernel<true, false, 64, 8>(
+    const uint8_t* W0, const uint8_t* W1, const int8_t* Xq, const float* Xs, float* Y0, float* Y1, int N, int K);
+template __global__ void glimmer_gemv_tile16_iq3_i8_kernel<true, true, 32, 8>(
+    const uint8_t* W0, const uint8_t* W1, const int8_t* Xq, const float* Xs, float* Y0, float* Y1, int N, int K);
+template __global__ void glimmer_gemv_tile16_iq3_i8_kernel<true, true, 64, 8>(
+    const uint8_t* W0, const uint8_t* W1, const int8_t* Xq, const float* Xs, float* Y0, float* Y1, int N, int K);
+template __global__ void glimmer_gemv_tile16_iq3_i8_kernel<false, false, 32, 8>(
+    const uint8_t* W0, const uint8_t* W1, const int8_t* Xq, const float* Xs, float* Y0, float* Y1, int N, int K);
+template __global__ void glimmer_gemv_tile16_iq3_i8_kernel<false, false, 64, 8>(
+    const uint8_t* W0, const uint8_t* W1, const int8_t* Xq, const float* Xs, float* Y0, float* Y1, int N, int K);
 #endif
 
 template <bool GateXxs, bool UpXxs, int Rows, int Pack>
@@ -12985,6 +13000,18 @@ template __global__ void glimmer_gemv_tile16_iq3_i8_fused_gu_silu_kernel<true, f
 template __global__ void glimmer_gemv_tile16_iq3_i8_fused_gu_silu_kernel<false, false, 8, 8>(
     const uint8_t* Wg, const uint8_t* Wu, const int8_t* Xq, const float* Xs, float* out_f32, uint16_t* out_f16, int8_t* out_q8, float* out_scale, int N, int K);
 template __global__ void glimmer_gemv_tile16_iq3_i8_fused_gu_silu_kernel<false, false, 16, 8>(
+    const uint8_t* Wg, const uint8_t* Wu, const int8_t* Xq, const float* Xs, float* out_f32, uint16_t* out_f16, int8_t* out_q8, float* out_scale, int N, int K);
+template __global__ void glimmer_gemv_tile16_iq3_i8_fused_gu_silu_kernel<true, true, 32, 8>(
+    const uint8_t* Wg, const uint8_t* Wu, const int8_t* Xq, const float* Xs, float* out_f32, uint16_t* out_f16, int8_t* out_q8, float* out_scale, int N, int K);
+template __global__ void glimmer_gemv_tile16_iq3_i8_fused_gu_silu_kernel<true, true, 64, 8>(
+    const uint8_t* Wg, const uint8_t* Wu, const int8_t* Xq, const float* Xs, float* out_f32, uint16_t* out_f16, int8_t* out_q8, float* out_scale, int N, int K);
+template __global__ void glimmer_gemv_tile16_iq3_i8_fused_gu_silu_kernel<true, false, 32, 8>(
+    const uint8_t* Wg, const uint8_t* Wu, const int8_t* Xq, const float* Xs, float* out_f32, uint16_t* out_f16, int8_t* out_q8, float* out_scale, int N, int K);
+template __global__ void glimmer_gemv_tile16_iq3_i8_fused_gu_silu_kernel<true, false, 64, 8>(
+    const uint8_t* Wg, const uint8_t* Wu, const int8_t* Xq, const float* Xs, float* out_f32, uint16_t* out_f16, int8_t* out_q8, float* out_scale, int N, int K);
+template __global__ void glimmer_gemv_tile16_iq3_i8_fused_gu_silu_kernel<false, false, 32, 8>(
+    const uint8_t* Wg, const uint8_t* Wu, const int8_t* Xq, const float* Xs, float* out_f32, uint16_t* out_f16, int8_t* out_q8, float* out_scale, int N, int K);
+template __global__ void glimmer_gemv_tile16_iq3_i8_fused_gu_silu_kernel<false, false, 64, 8>(
     const uint8_t* Wg, const uint8_t* Wu, const int8_t* Xq, const float* Xs, float* out_f32, uint16_t* out_f16, int8_t* out_q8, float* out_scale, int N, int K);
 #endif
 
@@ -13704,6 +13731,14 @@ template __global__ void glimmer_gemv_tile16_kquant_f16_kernel<13, 8>(
     const uint8_t* W, const uint16_t* X, float* Y, int N, int K, float output_mult, float softcap);
 template __global__ void glimmer_gemv_tile16_kquant_f16_kernel<13, 16>(
     const uint8_t* W, const uint16_t* X, float* Y, int N, int K, float output_mult, float softcap);
+template __global__ void glimmer_gemv_tile16_kquant_f16_kernel<12, 32>(
+    const uint8_t* W, const uint16_t* X, float* Y, int N, int K, float output_mult, float softcap);
+template __global__ void glimmer_gemv_tile16_kquant_f16_kernel<12, 64>(
+    const uint8_t* W, const uint16_t* X, float* Y, int N, int K, float output_mult, float softcap);
+template __global__ void glimmer_gemv_tile16_kquant_f16_kernel<13, 32>(
+    const uint8_t* W, const uint16_t* X, float* Y, int N, int K, float output_mult, float softcap);
+template __global__ void glimmer_gemv_tile16_kquant_f16_kernel<13, 64>(
+    const uint8_t* W, const uint16_t* X, float* Y, int N, int K, float output_mult, float softcap);
 #endif
 
 void launch_gemm_wmma_q5k_tile16_f16(
@@ -14139,5 +14174,9 @@ bool launch_gemm_wmma_tile16_f16_splitk_1wave(
   }
   return false;
 }
+
+#if defined(STRATA_NATIVE_KFD_ONLY)
+#include "glimmer_df2_wave_b_gfx1101.hpp"
+#endif
 
 }  // namespace strata::glimmer::df2_hip

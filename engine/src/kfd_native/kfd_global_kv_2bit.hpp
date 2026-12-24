@@ -1,0 +1,250 @@
+#pragma once
+// Wave D: 1M (1,048,576) 2-bit OSKAR/KIVI Global KV Module for RX 7800 XT (gfx1101)
+// Fits 13 Global NoPE layers x 2 KV heads x 128 head_dim x 1,048,576 tokens inside
+// 1,895.04 MiB (<= 1,915 MiB target; total VRAM 15,837.04 MiB <= 15,872 MiB headless cap, 0 B swap).
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+namespace strata::kfd::kv2bit {
+
+struct OskarKivi2BitConfig {
+    static constexpr uint32_t kNumGlobalLayers = 13;
+    static constexpr uint32_t kNumKvHeads      = 2;
+    static constexpr uint32_t kHeadDim         = 128;
+    static constexpr uint32_t kKvWidth         = kNumKvHeads * kHeadDim; // 256
+    static constexpr uint32_t kMaxCtx          = 1u << 20;               // 1,048,576
+    static constexpr uint32_t kSinkTokens      = 64;                     // FP16 pinned
+    static constexpr uint32_t kRecentTokens    = 2048;                   // FP16 ring
+    static constexpr uint32_t kColdTokens      = kMaxCtx - kSinkTokens - kRecentTokens; // 1,046,464
+    static constexpr uint32_t kGroupSize       = 64;                     // 64 (sym fp16) or 32 (sym fp8)
+    static constexpr uint32_t kAlignBytes      = 256;
+
+    // Fixed RX 7800 XT headless allocations (MiB) from Wave D budget
+    static constexpr uint32_t kTargetWeightsMiB = 11931;
+    static constexpr uint32_t kDraftWeightsMiB  = 1784;
+    static constexpr uint32_t kSwaKvFp16MiB     = 97;
+    static constexpr uint32_t kDraftKvRingMiB   = 40;
+    static constexpr uint32_t kActAndIbMiB      = 90;
+    static constexpr uint32_t kFixedSubtotalMiB =
+        kTargetWeightsMiB + kDraftWeightsMiB + kSwaKvFp16MiB + kDraftKvRingMiB + kActAndIbMiB; // 13,942
+    static constexpr uint32_t kGlobalKvCapMiB   = 1915;
+    static constexpr uint32_t kHeadlessVramMiB  = 15872;
+
+    static_assert(kColdTokens == 1046464u);
+    static_assert(kColdTokens % 64u == 0u && kColdTokens % 32u == 0u);
+    static_assert(kFixedSubtotalMiB == 13942u);
+    static_assert(kFixedSubtotalMiB + kGlobalKvCapMiB == 15857u);
+    static_assert(kFixedSubtotalMiB + kGlobalKvCapMiB <= kHeadlessVramMiB);
+};
+
+// Option A (recommended): G=64 symmetric, FP16 scale, 2.25 bpw (18 B / 64 elems)
+struct alignas(4) KChannelGroup64 {
+    uint32_t q[4]{};   // 16 B: 64 x 2-bit codes (16 tokens/word x 4 words)
+    uint16_t scale_h{}; //  2 B: IEEE-754 fp16 symmetric scale
+};
+
+struct alignas(4) VTokenGroup64 {
+    uint32_t q[4]{};   // 16 B: 64 x 2-bit codes (16 dims/word x 4 words)
+    uint16_t scale_h{}; //  2 B: IEEE-754 fp16 symmetric scale
+};
+
+// Option B: G=32 symmetric, FP8 (E4M3) scale, 2.25 bpw (9 B / 32 elems)
+struct KChannelGroup32Fp8 {
+    uint32_t q[2]{};   // 8 B: 32 x 2-bit codes
+    uint8_t  scale_e4{};
+};
+static_assert(sizeof(KChannelGroup32Fp8) == 12 || sizeof(KChannelGroup32Fp8) == 9);
+
+// Planar VRAM descriptor for ONE global layer's K (or V) buffer (64 B aligned)
+struct alignas(64) GlobalKvLayer2BitDesc {
+    uint64_t sink_fp16_va{0};       // [64][256] fp16
+    uint64_t cold_q_va{0};          // 66,973,696 B planar uint32_t
+    uint64_t cold_scale_va{0};      //  8,371,712 B planar uint16_t (G=64) or uint8_t (G=32 fp8)
+    uint64_t recent_fp16_va{0};     // [2048][256] fp16 ring buffer
+    uint32_t cold_blocks_valid{0};  // committed 64-token cold blocks [0, 16351]
+    uint32_t recent_head{0};        // ring write cursor [0, 2048)
+    uint32_t recent_count{0};       // valid tokens in recent ring [0, 2048]
+    uint32_t total_len{0};          // total committed sequence length [0, 1,048,576]
+};
+static_assert(sizeof(GlobalKvLayer2BitDesc) == 64);
+static_assert(alignof(GlobalKvLayer2BitDesc) == 64);
+
+struct alignas(64) GlobalKvPool2BitLayout {
+    static constexpr uint64_t kSinkBytes   = uint64_t{OskarKivi2BitConfig::kSinkTokens}   * OskarKivi2BitConfig::kKvWidth * 2ull;        //     32,768 B
+    static constexpr uint64_t kColdQBytes  = uint64_t{OskarKivi2BitConfig::kColdTokens}   * OskarKivi2BitConfig::kKvWidth / 4ull;        // 66,973,696 B
+    static constexpr uint64_t kColdSBytes  = uint64_t{OskarKivi2BitConfig::kColdTokens}   * OskarKivi2BitConfig::kKvWidth / 64ull * 2ull;//  8,371,712 B
+    static constexpr uint64_t kRecentBytes = uint64_t{OskarKivi2BitConfig::kRecentTokens} * OskarKivi2BitConfig::kKvWidth * 2ull;        //  1,048,576 B
+    static constexpr uint64_t kPerKvBytes  = kSinkBytes + kColdQBytes + kColdSBytes + kRecentBytes;                                      // 76,426,752 B
+    static constexpr uint64_t kPerLayerBytes = kPerKvBytes * 2ull;                                                                       // 152,853,504 B
+    static constexpr uint64_t kTotal13LBytes = kPerLayerBytes * OskarKivi2BitConfig::kNumGlobalLayers;                                   // 1,987,095,552 B
+
+    static_assert(kPerKvBytes == 76426752ull);
+    static_assert(kPerKvBytes % OskarKivi2BitConfig::kAlignBytes == 0ull);
+    static_assert(kTotal13LBytes == 1987095552ull);
+    static_assert(kTotal13LBytes <= (uint64_t{OskarKivi2BitConfig::kGlobalKvCapMiB} << 20));
+    static_assert(
+        ((uint64_t{OskarKivi2BitConfig::kFixedSubtotalMiB} << 20) + kTotal13LBytes) <=
+        (uint64_t{OskarKivi2BitConfig::kHeadlessVramMiB} << 20));
+
+    GlobalKvLayer2BitDesc k_desc[OskarKivi2BitConfig::kNumGlobalLayers]{};
+    GlobalKvLayer2BitDesc v_desc[OskarKivi2BitConfig::kNumGlobalLayers]{};
+    uint64_t slab_base_va{0};
+    uint64_t slab_bytes{kTotal13LBytes};
+};
+
+// Initialize planar GPU VA descriptors for all 13 Global NoPE layers from a single slab VA.
+[[nodiscard]] inline GlobalKvPool2BitLayout init_global_kv_2bit_layout(uint64_t slab_base_va) noexcept {
+    GlobalKvPool2BitLayout layout{};
+    layout.slab_base_va = slab_base_va;
+    layout.slab_bytes = GlobalKvPool2BitLayout::kTotal13LBytes;
+    uint64_t off = slab_base_va;
+    auto bind_one = [&](GlobalKvLayer2BitDesc& d) noexcept {
+        d.sink_fp16_va   = off; off += GlobalKvPool2BitLayout::kSinkBytes;
+        d.cold_q_va      = off; off += GlobalKvPool2BitLayout::kColdQBytes;
+        d.cold_scale_va  = off; off += GlobalKvPool2BitLayout::kColdSBytes;
+        d.recent_fp16_va = off; off += GlobalKvPool2BitLayout::kRecentBytes;
+        d.cold_blocks_valid = 0;
+        d.recent_head = 0;
+        d.recent_count = 0;
+        d.total_len = 0;
+    };
+    for (uint32_t l = 0; l < OskarKivi2BitConfig::kNumGlobalLayers; ++l) {
+        bind_one(layout.k_desc[l]);
+        bind_one(layout.v_desc[l]);
+    }
+    return layout;
+}
+
+// IEEE-754 float32 <-> float16 helpers (hardware-free C++23)
+[[nodiscard]] inline uint16_t f32_to_f16_bits(float v) noexcept {
+    const uint32_t u = std::bit_cast<uint32_t>(v);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = u & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x800000u;
+        const uint32_t shift = static_cast<uint32_t>(14 - exp);
+        return static_cast<uint16_t>(sign | (mant >> shift));
+    }
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+}
+
+[[nodiscard]] inline float f16_bits_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+    const uint32_t exp = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+    const uint32_t mant = static_cast<uint32_t>(h) & 0x3FFu;
+    uint32_t u = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            u = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x400u) == 0u) { m <<= 1; --e; }
+            m &= 0x3FFu;
+            u = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        u = sign | 0x7F800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    return std::bit_cast<float>(u);
+}
+
+// Fast Walsh-Hadamard Transform (orthogonal, length 128, scaled by 1/sqrt(128))
+// Preserves inner products: <H q, H k> == <q, k> while spreading K channel outliers.
+inline void fwht_128_inplace(std::span<float, 128> x) noexcept {
+    for (size_t len = 1; len < 128; len <<= 1) {
+        for (size_t i = 0; i < 128; i += (len << 1)) {
+            for (size_t j = 0; j < len; ++j) {
+                const float u = x[i + j];
+                const float v = x[i + j + len];
+                x[i + j]       = u + v;
+                x[i + j + len] = u - v;
+            }
+        }
+    }
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    for (float& v : x) v *= kInvSqrt128;
+}
+
+// Symmetric mid-riser 2-bit pack/unpack for G=64 (codes {0,1,2,3} -> {-1.5, -0.5, +0.5, +1.5})
+[[nodiscard]] inline KChannelGroup64 pack_2bit_group64(std::span<const float, 64> x) noexcept {
+    KChannelGroup64 out{};
+    float max_abs = 0.0f;
+    for (float v : x) max_abs = std::max(max_abs, std::fabs(v));
+    const float s = max_abs / 1.5f;
+    out.scale_h = f32_to_f16_bits(s);
+    const float s_q = f16_bits_to_f32(out.scale_h);
+    const float inv_s = (s_q > 0.0f) ? (1.0f / s_q) : 0.0f;
+    for (uint32_t i = 0; i < 64u; ++i) {
+        const int qi = (s_q > 0.0f)
+            ? std::clamp(static_cast<int>(std::lrintf(x[i] * inv_s + 1.5f)), 0, 3)
+            : 2;
+        out.q[i >> 4] |= (static_cast<uint32_t>(qi) << (2u * (i & 15u)));
+    }
+    return out;
+}
+
+inline void unpack_2bit_group64(const KChannelGroup64& grp, std::span<float, 64> out) noexcept {
+    const float s = f16_bits_to_f32(grp.scale_h);
+    for (uint32_t i = 0; i < 64u; ++i) {
+        const uint32_t q = (grp.q[i >> 4] >> (2u * (i & 15u))) & 0x3u;
+        out[i] = (static_cast<float>(q) - 1.5f) * s;
+    }
+}
+
+
+// COv5 kernarg structs matching extern "C" kernels in glimmer_global_kv_2bit_gfx1101.hpp
+struct alignas(8) KvEvictFp16To2BitArgs {
+    uint64_t recent_fp16;
+    uint64_t cold_q;
+    uint64_t cold_scale;
+    uint32_t recent_read_head;
+    uint32_t cold_block_idx;
+    int32_t  apply_fwht;
+    int32_t  pad0;
+};
+static_assert(alignof(KvEvictFp16To2BitArgs) == 8);
+static_assert(offsetof(KvEvictFp16To2BitArgs, recent_read_head) == 24);
+static_assert(offsetof(KvEvictFp16To2BitArgs, cold_block_idx) == 28);
+static_assert(offsetof(KvEvictFp16To2BitArgs, apply_fwht) == 32);
+static_assert(sizeof(KvEvictFp16To2BitArgs) == 40);
+
+struct alignas(8) Gqa16Global2BitArgs {
+    uint64_t q_in;
+    uint64_t gate_in;
+    uint64_t k_sink_fp16;
+    uint64_t v_sink_fp16;
+    uint64_t k_cold_q;
+    uint64_t k_cold_scale;
+    uint64_t v_cold_q;
+    uint64_t v_cold_scale;
+    uint64_t k_recent_fp16;
+    uint64_t v_recent_fp16;
+    uint64_t out_f32;
+    uint32_t sink_len;
+    uint32_t cold_blocks;
+    uint32_t recent_head;
+    uint32_t recent_count;
+    float    attn_scale;
+    uint32_t pad0;
+};
+static_assert(alignof(Gqa16Global2BitArgs) == 8);
+static_assert(offsetof(Gqa16Global2BitArgs, sink_len) == 88);
+static_assert(offsetof(Gqa16Global2BitArgs, cold_blocks) == 92);
+static_assert(offsetof(Gqa16Global2BitArgs, recent_head) == 96);
+static_assert(offsetof(Gqa16Global2BitArgs, recent_count) == 100);
+static_assert(offsetof(Gqa16Global2BitArgs, attn_scale) == 104);
+static_assert(sizeof(Gqa16Global2BitArgs) == 112);
+
+} // namespace strata::kfd::kv2bit

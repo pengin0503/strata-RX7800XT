@@ -9,9 +9,12 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <vector>
+
+#define KFD_CHECK(cond) do { if (!(cond)) { std::cerr << "[FAIL] " #cond " at line " << __LINE__ << "\n"; std::abort(); } } while (0)
 
 using namespace strata::kfd;
 
@@ -27,11 +30,11 @@ static void test_cwsr_rx7800xt() {
     assert(t.requires_rsrc1_priv_workaround());
 
     const auto cwsr = abi::compute_gfx1101_cwsr(t);
-    assert(cwsr.wg_data_size == 0x1b6c000u);
-    assert(cwsr.ctl_stack_size == 0x6000u);
-    assert(cwsr.ctx_save_restore_size == 0x1b72000u);
-    assert(cwsr.debug_memory_size == 0xf000u);
-    assert(cwsr.total_alloc_size == 0x1b81000ull);
+    KFD_CHECK(cwsr.wg_data_size == 0x1b6c000u);
+    KFD_CHECK(cwsr.ctl_stack_size == 0x6000u);
+    KFD_CHECK(cwsr.ctx_save_restore_size == 0x1b72000u);
+    KFD_CHECK(cwsr.debug_memory_size == 0xf000u);
+    KFD_CHECK(cwsr.total_alloc_size == 0x1b81000ull);
 
     // GC 11.0.4 must NOT set PRIV=1
     abi::GpuTopology t4 = t;
@@ -91,18 +94,18 @@ static void test_elf64_loader_and_relocations() {
     r.r_offset = 0x1008;
     r.r_info = ELF64_R_INFO(0, elf::kR_AMDGPU_RELATIVE64);
     r.r_addend = 0x40;
-    assert(elf::apply_rela_entry(*loaded, r, 0).has_value());
+    KFD_CHECK(elf::apply_rela_entry(*loaded, r, 0).has_value());
     uint64_t patched = 0;
     std::memcpy(&patched, loaded->host_ptr + (0x1008 - loaded->min_vaddr), 8);
-    assert(patched == loaded->load_bias + 0x40);
+    KFD_CHECK(patched == loaded->load_bias + 0x40);
 
     // Verify zero-scratch gate
     elf::AmdhsaKernelDescriptor kd{};
     kd.group_segment_fixed_size = 32768;
     kd.private_segment_fixed_size = 0;
-    assert(elf::validate_gfx1101_descriptor(kd).has_value());
+    KFD_CHECK(elf::validate_gfx1101_descriptor(kd).has_value());
     kd.private_segment_fixed_size = 16;
-    assert(!elf::validate_gfx1101_descriptor(kd).has_value());
+    KFD_CHECK(!elf::validate_gfx1101_descriptor(kd).has_value());
 }
 
 static void test_pm4_ib_and_sdma6_packets() {
@@ -128,11 +131,11 @@ static void test_pm4_ib_and_sdma6_packets() {
         if (ib_mem[i] == pm4::pkt3(pm4::OP_ACQUIRE_MEM, 7u)) {
             found_acq = true;
             const uint32_t gcr = ib_mem[i + 7];
-            assert(gcr == pm4::ACQ_GCR_INTRA_SHADER);
-            assert((gcr & (pm4::ACQ_GCR_GL2_WB | pm4::ACQ_GCR_GL2_INV)) == 0u);
+            KFD_CHECK(gcr == pm4::ACQ_GCR_INTRA_SHADER);
+            KFD_CHECK((gcr & (pm4::ACQ_GCR_GL2_WB | pm4::ACQ_GCR_GL2_INV)) == 0u);
         }
     }
-    assert(found_acq);
+    KFD_CHECK(found_acq);
 
     // Verify ComputeRing single-doorbell IB submit
     std::array<uint32_t, 64> ring_mem{};

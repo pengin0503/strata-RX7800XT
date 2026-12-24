@@ -9,6 +9,8 @@
 #include <cstring>
 #include <elf.h>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #ifndef EM_AMDGPU
@@ -237,6 +239,130 @@ inline Result<void> validate_gfx1101_descriptor(const AmdhsaKernelDescriptor& kd
         return make_error(KfdErrc::LdsExceeded, 0, "Kernel LDS exceeds 64 KiB on gfx1101");
     }
     return {};
+}
+
+struct ResolvedKernel {
+    std::string            symbol;
+    uint64_t               kd_va{0};
+    uint64_t               entry_va{0};
+    uint32_t               rsrc1{0};
+    uint32_t               rsrc2{0};
+    uint32_t               rsrc3{0};
+    uint32_t               kernarg_size{0};
+    uint32_t               group_segment_fixed_size{0};
+    uint32_t               private_segment_fixed_size{0};
+    uint16_t               kernel_code_properties{0};
+    uint16_t               kernarg_preload{0};
+    bool                   wave32{true};
+};
+
+// Apply all SHT_RELA relocations and resolve all *.kd AMDHSA kernel descriptors from an ELF64 .hsaco.
+inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
+    std::span<const uint8_t> elf_bytes,
+    const LoadedHsaco& img,
+    bool apply_rsrc1_priv_wa = true) {
+    if (elf_bytes.size() < sizeof(Elf64_Ehdr)) {
+        return make_error(KfdErrc::ElfInvalid, 0, "ELF64 header truncated");
+    }
+    Elf64_Ehdr ehdr{};
+    std::memcpy(&ehdr, elf_bytes.data(), sizeof(ehdr));
+    if (ehdr.e_shoff == 0 || ehdr.e_shnum == 0 || ehdr.e_shentsize < sizeof(Elf64_Shdr)) {
+        return make_error(KfdErrc::ElfInvalid, 0, "ELF64 section headers missing");
+    }
+
+    auto read_shdr = [&](uint32_t idx, Elf64_Shdr& out) -> bool {
+        if (idx >= ehdr.e_shnum) return false;
+        const size_t off = ehdr.e_shoff + static_cast<size_t>(idx) * ehdr.e_shentsize;
+        if (off + sizeof(Elf64_Shdr) > elf_bytes.size()) return false;
+        std::memcpy(&out, elf_bytes.data() + off, sizeof(out));
+        return true;
+    };
+
+    // 1. Apply SHT_RELA relocations (e.g., .rela.dyn)
+    for (uint32_t i = 0; i < ehdr.e_shnum; ++i) {
+        Elf64_Shdr sh{};
+        if (!read_shdr(i, sh) || sh.sh_type != SHT_RELA || sh.sh_entsize < sizeof(Elf64_Rela)) continue;
+        Elf64_Shdr sym_sh{};
+        const bool has_syms = (sh.sh_link < ehdr.e_shnum) && read_shdr(sh.sh_link, sym_sh) &&
+                              (sym_sh.sh_entsize >= sizeof(Elf64_Sym));
+        const size_t n_rela = sh.sh_size / sh.sh_entsize;
+        for (size_t r = 0; r < n_rela; ++r) {
+            const size_t r_off = sh.sh_offset + r * sh.sh_entsize;
+            if (r_off + sizeof(Elf64_Rela) > elf_bytes.size()) {
+                return make_error(KfdErrc::ElfInvalid, 0, "SHT_RELA entry out of bounds");
+            }
+            Elf64_Rela rela{};
+            std::memcpy(&rela, elf_bytes.data() + r_off, sizeof(rela));
+            uint64_t sym_va = 0;
+            const uint32_t sym_idx = static_cast<uint32_t>(ELF64_R_SYM(rela.r_info));
+            if (sym_idx != 0 && has_syms) {
+                const size_t s_off = sym_sh.sh_offset + static_cast<size_t>(sym_idx) * sym_sh.sh_entsize;
+                if (s_off + sizeof(Elf64_Sym) <= elf_bytes.size()) {
+                    Elf64_Sym sym{};
+                    std::memcpy(&sym, elf_bytes.data() + s_off, sizeof(sym));
+                    sym_va = img.load_bias + sym.st_value;
+                }
+            }
+            auto ar = apply_rela_entry(img, rela, sym_va);
+            if (!ar) return Unexpected(ar.error());
+        }
+    }
+
+    // 2. Scan SHT_DYNSYM (preferred) or SHT_SYMTAB for *.kd symbols
+    std::vector<ResolvedKernel> kernels;
+    for (uint32_t target_type : {static_cast<uint32_t>(SHT_DYNSYM), static_cast<uint32_t>(SHT_SYMTAB)}) {
+        if (!kernels.empty()) break;
+        for (uint32_t i = 0; i < ehdr.e_shnum; ++i) {
+            Elf64_Shdr sh{}, str_sh{};
+            if (!read_shdr(i, sh) || sh.sh_type != target_type || sh.sh_entsize < sizeof(Elf64_Sym)) continue;
+            if (!read_shdr(sh.sh_link, str_sh) || str_sh.sh_offset + str_sh.sh_size > elf_bytes.size()) continue;
+            const char* strtab = reinterpret_cast<const char*>(elf_bytes.data() + str_sh.sh_offset);
+            const size_t n_syms = sh.sh_size / sh.sh_entsize;
+            for (size_t s = 0; s < n_syms; ++s) {
+                const size_t s_off = sh.sh_offset + s * sh.sh_entsize;
+                if (s_off + sizeof(Elf64_Sym) > elf_bytes.size()) continue;
+                Elf64_Sym sym{};
+                std::memcpy(&sym, elf_bytes.data() + s_off, sizeof(sym));
+                if (sym.st_name >= str_sh.sh_size) continue;
+                const std::string_view name(strtab + sym.st_name);
+                if (name.size() < 3 || name.substr(name.size() - 3) != ".kd") continue;
+
+                const uint64_t kd_off = sym.st_value - img.min_vaddr;
+                if (kd_off + sizeof(AmdhsaKernelDescriptor) > img.alloc_size) {
+                    return make_error(KfdErrc::ElfInvalid, 0, "Kernel descriptor out of loaded image bounds");
+                }
+                AmdhsaKernelDescriptor kd{};
+                std::memcpy(&kd, img.host_ptr + kd_off, sizeof(kd));
+                auto vr = validate_gfx1101_descriptor(kd, 0u);
+                if (!vr) return Unexpected(vr.error());
+
+                const uint64_t kd_va = img.load_bias + sym.st_value;
+                const uint64_t entry_va = static_cast<uint64_t>(
+                    static_cast<int64_t>(kd_va) + kd.kernel_code_entry_byte_offset);
+                if ((entry_va & (kIsaEntryAlign - 1u)) != 0) {
+                    return make_error(KfdErrc::ElfInvalid, 0, "Resolved ISA entry_va not 256B aligned");
+                }
+                const uint32_t rsrc1 = kd.compute_pgm_rsrc1 | (apply_rsrc1_priv_wa ? (1u << 20) : 0u);
+                // bit 10 of kernel_code_properties: ENABLE_WAVEFRONT_SIZE32
+                const bool wave32 = (kd.kernel_code_properties & (1u << 10)) != 0u;
+                kernels.push_back(ResolvedKernel{
+                    .symbol                     = std::string(name),
+                    .kd_va                      = kd_va,
+                    .entry_va                   = entry_va,
+                    .rsrc1                      = rsrc1,
+                    .rsrc2                      = kd.compute_pgm_rsrc2,
+                    .rsrc3                      = kd.compute_pgm_rsrc3,
+                    .kernarg_size               = kd.kernarg_size,
+                    .group_segment_fixed_size   = kd.group_segment_fixed_size,
+                    .private_segment_fixed_size = kd.private_segment_fixed_size,
+                    .kernel_code_properties     = kd.kernel_code_properties,
+                    .kernarg_preload            = kd.kernarg_preload,
+                    .wave32                     = wave32,
+                });
+            }
+        }
+    }
+    return kernels;
 }
 
 } // namespace strata::kfd::elf

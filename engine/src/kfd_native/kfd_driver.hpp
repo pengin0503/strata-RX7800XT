@@ -2,11 +2,14 @@
 
 #include "kfd_error.hpp"
 #include "kfd_ioctl_abi.hpp"
+#include "pm4_ib_engine.hpp"
+#include "sdma_v6_engine.hpp"
 #include "vram_allocator.hpp"
 
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -16,6 +19,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace strata::kfd {
 
@@ -111,5 +115,442 @@ inline bool spin_wait_gtt_seq(const volatile uint32_t* seq_ptr, uint32_t target_
     }
     return (*seq_ptr >= target_seq);
 }
+
+#if STRATA_HAS_LINUX_KFD_IOCTL_H
+
+struct KfdBuffer {
+    uint64_t     gpu_va{0};
+    uint64_t     handle{0};
+    uint64_t     size{0};
+    void*        host_ptr{nullptr};
+    MemoryDomain domain{MemoryDomain::VramData};
+    bool         mapped_to_gpu{false};
+    bool         cpu_mapped{false};
+};
+
+struct SdmaRing {
+    uint32_t*          ring_dw{nullptr};
+    uint32_t           ring_mask_dw{0};
+    volatile uint64_t* wptr_mem{nullptr};
+    volatile uint64_t* doorbell64{nullptr};
+    uint64_t           put_dw{0};
+
+    // Submits count_dw DWORDs already written at ring_dw[(put_dw + i) & ring_mask_dw]
+    // or copies from a linear CommandWriter buffer into the circular SDMA v6 ring.
+    // Note: SDMA v6 wptr & doorbell are in BYTES (put_dw * 4), unlike Compute PM4 (DWORDs).
+    void submit_dwords(const uint32_t* src_dw, uint32_t count_dw) noexcept {
+        for (uint32_t i = 0; i < count_dw; ++i) {
+            ring_dw[put_dw++ & ring_mask_dw] = src_dw[i];
+        }
+        const uint64_t put_bytes = put_dw * 4ull;
+        std::atomic_thread_fence(std::memory_order_release);
+        *wptr_mem   = put_bytes;
+        *doorbell64 = put_bytes;
+    }
+};
+
+struct KfdQueue {
+    uint32_t           queue_id{0};
+    uint32_t           queue_type{abi::kQueueTypeCompute};
+    uint32_t           ring_size_bytes{0};
+    KfdBuffer          ring_buf{};
+    KfdBuffer          eop_buf{};
+    KfdBuffer          cwsr_buf{};
+    KfdBuffer          ptr_buf{};
+    void*              doorbell_mmap{nullptr};
+    uint64_t           doorbell_mmap_size{0};
+    volatile uint64_t* doorbell64{nullptr};
+    volatile uint64_t* wptr{nullptr};
+    volatile uint64_t* rptr{nullptr};
+    uint64_t           raw_doorbell_offset{0};
+    bool               active{false};
+
+    [[nodiscard]] pm4::ComputeRing as_compute_ring() const noexcept {
+        return pm4::ComputeRing{
+            .ring_dw      = static_cast<uint32_t*>(ring_buf.host_ptr),
+            .ring_mask_dw = (ring_size_bytes / 4u) - 1u,
+            .wptr_mem     = wptr,
+            .doorbell64   = doorbell64,
+            .put_dw       = 0ull,
+        };
+    }
+
+    [[nodiscard]] SdmaRing as_sdma_ring() const noexcept {
+        return SdmaRing{
+            .ring_dw      = static_cast<uint32_t*>(ring_buf.host_ptr),
+            .ring_mask_dw = (ring_size_bytes / 4u) - 1u,
+            .wptr_mem     = wptr,
+            .doorbell64   = doorbell64,
+            .put_dw       = 0ull,
+        };
+    }
+};
+
+struct ProcessApertures {
+    uint64_t lds_base{0};
+    uint64_t lds_limit{0};
+    uint64_t scratch_base{0};
+    uint64_t scratch_limit{0};
+    uint64_t gpuvm_base{0};
+    uint64_t gpuvm_limit{0};
+};
+
+// Pure C++23 Linux /dev/kfd + /dev/dri/renderD* direct driver (0 HIP, 0 ROCr).
+class KfdDriver {
+public:
+    KfdDriver() = default;
+    ~KfdDriver() {
+        free_buffer(event_page_);
+    }
+    KfdDriver(const KfdDriver&) = delete;
+    KfdDriver& operator=(const KfdDriver&) = delete;
+
+    static Result<std::unique_ptr<KfdDriver>> open(
+        uint64_t vram_cap_bytes = abi::kVramCapDisplayMiB << 20) {
+        auto topo = discover_gfx1101_topology();
+        if (!topo) return Unexpected(topo.error());
+
+        auto drv = std::unique_ptr<KfdDriver>(new KfdDriver());
+        drv->topo_ = *topo;
+
+        int kfd = ::open("/dev/kfd", O_RDWR | O_CLOEXEC);
+        if (kfd < 0) {
+            return make_error(KfdErrc::OpenFailed, errno, "Failed to open /dev/kfd");
+        }
+        drv->kfd_fd_.reset(kfd);
+
+        kfd_ioctl_get_version_args ver{};
+        if (::ioctl(drv->kfd_fd_.get(), AMDKFD_IOC_GET_VERSION, &ver) != 0) {
+            return make_error(KfdErrc::IoctlFailed, errno, "AMDKFD_IOC_GET_VERSION failed");
+        }
+        drv->kfd_major_ = ver.major_version;
+        drv->kfd_minor_ = ver.minor_version;
+        if (ver.major_version != 1u || ver.minor_version < 11u) {
+            return make_error(KfdErrc::UnsupportedKfdVersion, 0, "Unsupported KFD ioctl version");
+        }
+
+        const std::string render_path =
+            "/dev/dri/renderD" + std::to_string(drv->topo_.drm_render_minor);
+        int drm = ::open(render_path.c_str(), O_RDWR | O_CLOEXEC);
+        if (drm < 0) {
+            return make_error(KfdErrc::OpenFailed, errno, "Failed to open " + render_path);
+        }
+        drv->drm_fd_.reset(drm);
+
+        kfd_ioctl_acquire_vm_args acq{};
+        acq.drm_fd = static_cast<uint32_t>(drv->drm_fd_.get());
+        acq.gpu_id = drv->topo_.gpu_id;
+        if (::ioctl(drv->kfd_fd_.get(), AMDKFD_IOC_ACQUIRE_VM, &acq) != 0) {
+            return make_error(KfdErrc::IoctlFailed, errno, "AMDKFD_IOC_ACQUIRE_VM failed");
+        }
+
+        // Query process apertures (LDS/Scratch/GPUVM bases) BEFORE/AFTER ACQUIRE_VM
+        kfd_ioctl_get_process_apertures_new_args ap_count{};
+        ap_count.kfd_process_device_apertures_ptr = 0;
+        ap_count.num_of_nodes = 0;
+        if (::ioctl(drv->kfd_fd_.get(), AMDKFD_IOC_GET_PROCESS_APERTURES_NEW, &ap_count) == 0 &&
+            ap_count.num_of_nodes > 0) {
+            std::vector<kfd_process_device_apertures> aps(ap_count.num_of_nodes);
+            kfd_ioctl_get_process_apertures_new_args ap_args{};
+            ap_args.kfd_process_device_apertures_ptr = reinterpret_cast<uint64_t>(aps.data());
+            ap_args.num_of_nodes = ap_count.num_of_nodes;
+            if (::ioctl(drv->kfd_fd_.get(), AMDKFD_IOC_GET_PROCESS_APERTURES_NEW, &ap_args) == 0) {
+                for (uint32_t i = 0; i < ap_args.num_of_nodes && i < aps.size(); ++i) {
+                    if (aps[i].gpu_id == drv->topo_.gpu_id) {
+                        drv->apertures_ = ProcessApertures{
+                            .lds_base      = aps[i].lds_base,
+                            .lds_limit     = aps[i].lds_limit,
+                            .scratch_base  = aps[i].scratch_base,
+                            .scratch_limit = aps[i].scratch_limit,
+                            .gpuvm_base    = aps[i].gpuvm_base,
+                            .gpuvm_limit   = aps[i].gpuvm_limit,
+                        };
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Match ROCm 10.2 (Linux 7.0 KFD v1.22):
+        // default=NONCOHERENT, alternate=COHERENT spanning [0x200000, 0x800000000000)
+        // plus RUNTIME_ENABLE(mode_mask=1). Without alternate_aperture, GFX11 CPF hits
+        // PERMISSION_FAULTS=0x3 on GTT wptr polling.
+        kfd_ioctl_set_memory_policy_args pol{};
+        pol.gpu_id                  = drv->topo_.gpu_id;
+        pol.default_policy          = KFD_IOC_CACHE_POLICY_NONCOHERENT;
+        pol.alternate_policy        = KFD_IOC_CACHE_POLICY_COHERENT;
+        pol.alternate_aperture_base = 0x200000ull;
+        pol.alternate_aperture_size = 0x7fffffe00000ull;
+        if (::ioctl(drv->kfd_fd_.get(), AMDKFD_IOC_SET_MEMORY_POLICY, &pol) != 0) {
+            return make_error(KfdErrc::IoctlFailed, errno, "AMDKFD_IOC_SET_MEMORY_POLICY failed");
+        }
+
+        if (drv->kfd_major_ > 1u || (drv->kfd_major_ == 1u && drv->kfd_minor_ >= 14u)) {
+            kfd_ioctl_runtime_enable_args rte{};
+            rte.mode_mask = 1u;
+            (void)::ioctl(drv->kfd_fd_.get(), AMDKFD_IOC_RUNTIME_ENABLE, &rte);
+        }
+
+        auto res = drv->arena_.reserve(vram_cap_bytes);
+        if (!res) return Unexpected(res.error());
+
+        // Initialize KFD event page (matches ROCr & tinygrad KFDIface)
+        auto ev_page = drv->alloc_buffer(MemoryDomain::GttCoherent, 0x8000u, true);
+        if (!ev_page) return Unexpected(ev_page.error());
+        drv->event_page_ = *ev_page;
+        kfd_ioctl_create_event_args ev_init{};
+        ev_init.event_page_offset = drv->event_page_.handle;
+        ev_init.event_type        = abi::kEventTypeSignal;
+        (void)::ioctl(drv->kfd_fd_.get(), AMDKFD_IOC_CREATE_EVENT, &ev_init);
+
+        return drv;
+    }
+
+    [[nodiscard]] const abi::GpuTopology& topology() const noexcept { return topo_; }
+    [[nodiscard]] const ProcessApertures& apertures() const noexcept { return apertures_; }
+    [[nodiscard]] uint32_t kfd_major() const noexcept { return kfd_major_; }
+    [[nodiscard]] uint32_t kfd_minor() const noexcept { return kfd_minor_; }
+    [[nodiscard]] uint64_t vram_used_bytes() const noexcept { return arena_.vram_used_bytes(); }
+
+    Result<KfdBuffer> alloc_buffer(MemoryDomain domain, uint64_t bytes,
+                                   bool cpu_map = false,
+                                   uint64_t align = abi::kGpuPageSize,
+                                   bool executable = false) {
+        const uint64_t sz = abi::align_up(bytes, abi::kGpuPageSize);
+        auto va_res = arena_.alloc_va(domain, sz, align);
+        if (!va_res) return Unexpected(va_res.error());
+
+        uint32_t flags = abi::kAllocWritable | abi::kAllocNoSubstitute;
+        if (executable) flags |= abi::kAllocExecutable;
+        switch (domain) {
+            case MemoryDomain::VramData:
+                flags |= abi::kAllocVram;
+                if (cpu_map) flags |= abi::kAllocPublic;
+                break;
+            case MemoryDomain::GttCoherent:
+                // Match ROCm 10.2 GTT flags (0x96000002 / 0xd6000002; do NOT set PUBLIC on GTT)
+                flags |= abi::kAllocGtt | abi::kAllocCoherent | abi::kAllocUncached;
+                break;
+            case MemoryDomain::ExecutableHsaco:
+                flags |= abi::kAllocGtt | abi::kAllocCoherent | abi::kAllocExecutable;
+                break;
+            case MemoryDomain::ScratchRing:
+                flags |= abi::kAllocVram;
+                break;
+        }
+
+        kfd_ioctl_alloc_memory_of_gpu_args alloc{};
+        alloc.va_addr = *va_res;
+        alloc.size    = sz;
+        alloc.gpu_id  = topo_.gpu_id;
+        alloc.flags   = flags;
+        if (::ioctl(kfd_fd_.get(), AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &alloc) != 0) {
+            return make_error(KfdErrc::IoctlFailed, errno, "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU failed");
+        }
+
+        KfdBuffer buf{};
+        buf.gpu_va = *va_res;
+        buf.handle = alloc.handle;
+        buf.size   = sz;
+        buf.domain = domain;
+
+        // CRITICAL: mmap(MAP_FIXED) on drm_fd BEFORE AMDKFD_IOC_MAP_MEMORY_TO_GPU (matches libhsakmt).
+        // Even non-CPU-mapped VRAM BOs (eop_buf, cwsr_buf) must be backed by a DRM VMA (PROT_NONE)
+        // so KFD/MES ioctls and mmu_notifier see the exact DRM BO VMA.
+        {
+            const int prot = cpu_map ? (PROT_READ | PROT_WRITE) : PROT_NONE;
+            void* p = ::mmap(reinterpret_cast<void*>(buf.gpu_va), sz,
+                             prot, MAP_SHARED | MAP_FIXED,
+                             drm_fd_.get(), static_cast<off_t>(alloc.mmap_offset));
+            if (p == MAP_FAILED) {
+                free_buffer(buf);
+                return make_error(KfdErrc::MmapFailed, errno, "DRM mmap_offset MAP_FIXED failed");
+            }
+            buf.host_ptr   = cpu_map ? p : nullptr;
+            buf.cpu_mapped = true;
+            if (cpu_map) {
+                std::memset(buf.host_ptr, 0, sz);
+            }
+        }
+
+        uint32_t dev_id = topo_.gpu_id;
+        kfd_ioctl_map_memory_to_gpu_args map_args{};
+        map_args.handle               = buf.handle;
+        map_args.device_ids_array_ptr = reinterpret_cast<uint64_t>(&dev_id);
+        map_args.n_devices            = 1u;
+        map_args.n_success            = 0u;
+        if (::ioctl(kfd_fd_.get(), AMDKFD_IOC_MAP_MEMORY_TO_GPU, &map_args) != 0 ||
+            map_args.n_success != 1u) {
+            free_buffer(buf);
+            return make_error(KfdErrc::IoctlFailed, errno, "AMDKFD_IOC_MAP_MEMORY_TO_GPU failed");
+        }
+        buf.mapped_to_gpu = true;
+        return buf;
+    }
+
+    void free_buffer(KfdBuffer& buf) noexcept {
+        if (buf.cpu_mapped && buf.gpu_va != 0) {
+            // Restore PROT_NONE reservation in VA arena
+            (void)::mmap(reinterpret_cast<void*>(buf.gpu_va), buf.size, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+            buf.host_ptr   = nullptr;
+            buf.cpu_mapped = false;
+        }
+        if (buf.mapped_to_gpu && buf.handle != 0) {
+            uint32_t dev_id = topo_.gpu_id;
+            kfd_ioctl_unmap_memory_from_gpu_args unmap{};
+            unmap.handle               = buf.handle;
+            unmap.device_ids_array_ptr = reinterpret_cast<uint64_t>(&dev_id);
+            unmap.n_devices            = 1u;
+            (void)::ioctl(kfd_fd_.get(), AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &unmap);
+            buf.mapped_to_gpu = false;
+        }
+        if (buf.handle != 0) {
+            kfd_ioctl_free_memory_of_gpu_args fr{};
+            fr.handle = buf.handle;
+            (void)::ioctl(kfd_fd_.get(), AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
+            buf.handle = 0;
+        }
+    }
+
+    Result<KfdQueue> create_compute_queue(uint32_t ring_size_bytes = 65536u,
+                                          uint32_t priority = 7u) {
+        KfdQueue q{};
+        q.queue_type      = abi::kQueueTypeCompute;
+        q.ring_size_bytes = ring_size_bytes;
+
+        auto ring = alloc_buffer(MemoryDomain::GttCoherent, ring_size_bytes, true, abi::kGpuPageSize, true);
+        if (!ring) return Unexpected(ring.error());
+        q.ring_buf = *ring;
+
+        auto eop = alloc_buffer(MemoryDomain::VramData, abi::kGpuPageSize, false, abi::kGpuPageSize, true);
+        if (!eop) { destroy_queue(q); return Unexpected(eop.error()); }
+        q.eop_buf = *eop;
+
+        const auto cwsr_sz = abi::compute_gfx1101_cwsr(topo_);
+        auto cwsr = alloc_buffer(MemoryDomain::VramData, cwsr_sz.total_alloc_size, false, abi::kGpuPageSize, true);
+        if (!cwsr) { destroy_queue(q); return Unexpected(cwsr.error()); }
+        q.cwsr_buf = *cwsr;
+
+        auto ptrs = alloc_buffer(MemoryDomain::GttCoherent, abi::kGpuPageSize, true, abi::kHugePage2MiB);
+        if (!ptrs) { destroy_queue(q); return Unexpected(ptrs.error()); }
+        q.ptr_buf = *ptrs;
+
+        q.wptr = reinterpret_cast<volatile uint64_t*>(static_cast<uint8_t*>(q.ptr_buf.host_ptr) + 0);
+        q.rptr = reinterpret_cast<volatile uint64_t*>(static_cast<uint8_t*>(q.ptr_buf.host_ptr) + 64);
+
+        kfd_ioctl_create_queue_args args{};
+        args.ring_base_address        = q.ring_buf.gpu_va;
+        args.write_pointer_address    = q.ptr_buf.gpu_va + 0ull;
+        args.read_pointer_address     = q.ptr_buf.gpu_va + 64ull;
+        args.ring_size                = ring_size_bytes;
+        args.gpu_id                   = topo_.gpu_id;
+        args.queue_type               = abi::kQueueTypeCompute;
+        args.queue_percentage         = KFD_MAX_QUEUE_PERCENTAGE;
+        args.queue_priority           = priority;
+        args.eop_buffer_address       = q.eop_buf.gpu_va;
+        args.eop_buffer_size          = q.eop_buf.size;
+        args.ctx_save_restore_address = q.cwsr_buf.gpu_va;
+        args.ctx_save_restore_size    = cwsr_sz.ctx_save_restore_size;
+        args.ctl_stack_size           = cwsr_sz.ctl_stack_size;
+
+        if (::ioctl(kfd_fd_.get(), AMDKFD_IOC_CREATE_QUEUE, &args) != 0) {
+            destroy_queue(q);
+            return make_error(KfdErrc::IoctlFailed, errno, "AMDKFD_IOC_CREATE_QUEUE (compute) failed");
+        }
+        q.queue_id = args.queue_id;
+        q.active   = true;
+        q.raw_doorbell_offset = args.doorbell_offset;
+
+        auto db = map_doorbell(q, args.doorbell_offset);
+        if (!db) { destroy_queue(q); return Unexpected(db.error()); }
+        return q;
+    }
+
+    Result<KfdQueue> create_sdma_queue(uint32_t ring_size_bytes = 65536u) {
+        KfdQueue q{};
+        q.queue_type      = abi::kQueueTypeSdma;
+        q.ring_size_bytes = ring_size_bytes;
+
+        auto ring = alloc_buffer(MemoryDomain::GttCoherent, ring_size_bytes, true, abi::kGpuPageSize, true);
+        if (!ring) return Unexpected(ring.error());
+        q.ring_buf = *ring;
+
+        auto ptrs = alloc_buffer(MemoryDomain::GttCoherent, abi::kGpuPageSize, true, abi::kHugePage2MiB);
+        if (!ptrs) { destroy_queue(q); return Unexpected(ptrs.error()); }
+        q.ptr_buf = *ptrs;
+
+        q.wptr = reinterpret_cast<volatile uint64_t*>(static_cast<uint8_t*>(q.ptr_buf.host_ptr) + 0);
+        q.rptr = reinterpret_cast<volatile uint64_t*>(static_cast<uint8_t*>(q.ptr_buf.host_ptr) + 64);
+
+        kfd_ioctl_create_queue_args args{};
+        args.ring_base_address     = q.ring_buf.gpu_va;
+        args.write_pointer_address = q.ptr_buf.gpu_va + 0ull;
+        args.read_pointer_address  = q.ptr_buf.gpu_va + 64ull;
+        args.ring_size             = ring_size_bytes;
+        args.gpu_id                = topo_.gpu_id;
+        args.queue_type            = abi::kQueueTypeSdma;
+        args.queue_percentage      = KFD_MAX_QUEUE_PERCENTAGE;
+        args.queue_priority        = 7u;
+
+        if (::ioctl(kfd_fd_.get(), AMDKFD_IOC_CREATE_QUEUE, &args) != 0) {
+            destroy_queue(q);
+            return make_error(KfdErrc::IoctlFailed, errno, "AMDKFD_IOC_CREATE_QUEUE (sdma) failed");
+        }
+        q.queue_id = args.queue_id;
+        q.active   = true;
+        q.raw_doorbell_offset = args.doorbell_offset;
+
+        auto db = map_doorbell(q, args.doorbell_offset);
+        if (!db) { destroy_queue(q); return Unexpected(db.error()); }
+        return q;
+    }
+
+    void destroy_queue(KfdQueue& q) noexcept {
+        if (q.doorbell_mmap != nullptr) {
+            ::munmap(q.doorbell_mmap, q.doorbell_mmap_size);
+            q.doorbell_mmap = nullptr;
+            q.doorbell64    = nullptr;
+        }
+        if (q.active) {
+            kfd_ioctl_destroy_queue_args args{};
+            args.queue_id = q.queue_id;
+            (void)::ioctl(kfd_fd_.get(), AMDKFD_IOC_DESTROY_QUEUE, &args);
+            q.active = false;
+        }
+        free_buffer(q.ptr_buf);
+        free_buffer(q.cwsr_buf);
+        free_buffer(q.eop_buf);
+        free_buffer(q.ring_buf);
+    }
+
+private:
+    Result<void> map_doorbell(KfdQueue& q, uint64_t doorbell_offset) noexcept {
+        constexpr uint64_t kWin = abi::kDoorbellWindowBytes; // 0x2000 (8 KiB)
+        const uint64_t base_off = doorbell_offset & ~(kWin - 1ull);
+        const uint64_t in_off   = doorbell_offset & (kWin - 1ull);
+        void* p = ::mmap(nullptr, kWin, PROT_READ | PROT_WRITE, MAP_SHARED,
+                         kfd_fd_.get(), static_cast<off_t>(base_off));
+        if (p == MAP_FAILED) {
+            return make_error(KfdErrc::MmapFailed, errno, "Failed to mmap KFD doorbell window");
+        }
+        q.doorbell_mmap      = p;
+        q.doorbell_mmap_size = kWin;
+        q.doorbell64         = reinterpret_cast<volatile uint64_t*>(
+            static_cast<uint8_t*>(p) + in_off);
+        return {};
+    }
+
+    abi::GpuTopology topo_{};
+    ProcessApertures apertures_{};
+    UniqueFd         kfd_fd_{};
+    UniqueFd         drm_fd_{};
+    GpuVaArena       arena_{};
+    KfdBuffer        event_page_{};
+    uint32_t         kfd_major_{0};
+    uint32_t         kfd_minor_{0};
+};
+
+#endif // STRATA_HAS_LINUX_KFD_IOCTL_H
 
 } // namespace strata::kfd

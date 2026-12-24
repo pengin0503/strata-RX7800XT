@@ -209,8 +209,8 @@ struct alignas(64) ComputeRing {
     volatile uint64_t* doorbell64{nullptr};
     uint64_t           put_dw{0};
 
-    // Single 4-DWORD IB push + single step-exit RELEASE_MEM + single 64-bit doorbell write
-    void submit_ib_step(const StaticIB& ib, uint64_t fence_va, uint64_t fence_val,
+    // Single 4-DWORD IB push + single step-exit RELEASE_MEM (32-bit seq) + single 64-bit doorbell write
+    void submit_ib_step(const StaticIB& ib, uint64_t fence_va, uint32_t fence_val,
                         bool send_irq = false, uint32_t int_ctxid = 0u) noexcept {
         auto push = [&](uint32_t w) noexcept {
             ring_dw[put_dw++ & ring_mask_dw] = w;
@@ -222,11 +222,11 @@ struct alignas(64) ComputeRing {
 
         push(pkt3(OP_RELEASE_MEM, 7u, 0x00u));
         push(REL_GCR_STEP_EXIT | (EV_IDX_EOP << 8) | EV_BOTTOM_OF_PIPE_TS);
-        push(rel_w2(REL_DATA_64, send_irq ? REL_INT_IRQ_WC : REL_INT_WC_NO_IRQ, 1u));
-        push(static_cast<uint32_t>(fence_va) & ~7u);
+        push(rel_w2(REL_DATA_32, send_irq ? REL_INT_IRQ_WC : REL_INT_WC_NO_IRQ, 1u));
+        push(static_cast<uint32_t>(fence_va) & ~3u);
         push(static_cast<uint32_t>(fence_va >> 32));
-        push(static_cast<uint32_t>(fence_val));
-        push(static_cast<uint32_t>(fence_val >> 32));
+        push(fence_val);
+        push(0u);
         push(int_ctxid);
 
         std::atomic_thread_fence(std::memory_order_release);

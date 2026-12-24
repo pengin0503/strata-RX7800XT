@@ -1,6 +1,7 @@
 # Pure C++23 Linux RX 7800 XT (gfx1101) Native KFD / PM4 / SDMA v6 Runtime
 # ZERO libamdhip64.so (HIP Runtime), ZERO libhsa-runtime64.so (ROCr Runtime) linkage.
 cmake_minimum_required(VERSION 3.22)
+project(strata_kfd_native LANGUAGES CXX)
 
 add_library(strata_kfd_native INTERFACE)
 target_include_directories(strata_kfd_native INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -24,6 +25,15 @@ set_target_properties(bench_kfd_4chain_gfx1101 PROPERTIES
   CXX_EXTENSIONS OFF
 )
 target_link_libraries(bench_kfd_4chain_gfx1101 PRIVATE strata_kfd_native)
+
+# Real RX 7800 XT offline .hsaco ELF64 kernel dispatch & bit-exact verification (0 HIP, 0 ROCr)
+add_executable(bench_kfd_hsaco_dispatch_gfx1101 bench/bench_kfd_hsaco_dispatch_gfx1101.cpp)
+set_target_properties(bench_kfd_hsaco_dispatch_gfx1101 PROPERTIES
+  CXX_STANDARD 23
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
+)
+target_link_libraries(bench_kfd_hsaco_dispatch_gfx1101 PRIVATE strata_kfd_native)
 
 # Offline .hsaco code object compilation pipeline (amdclang++ --cuda-device-only)
 option(STRATA_BUILD_OFFLINE_HSACO "Compile Glimmer gfx1101 .hip kernels offline to standalone .hsaco ELFs" OFF)
@@ -51,15 +61,15 @@ if(STRATA_BUILD_OFFLINE_HSACO)
     add_custom_command(
       OUTPUT "${_out}"
       COMMAND "${STRATA_OFFLINE_HIPCLANG}"
-        -x hip --cuda-device-only
+        -x hip --cuda-device-only --no-gpu-bundle-output
         --offload-arch=gfx1101
         -mno-wavefrontsize64
         -mcode-object-version=5
         -fno-gpu-rdc -O3 -std=c++20
         -DSTRATA_ENABLE_HIP=1 -DSTRATA_WMMA_GFX11=1
         -DSTRATA_NATIVE_KFD_ONLY=1 -D__HIP_PLATFORM_AMD__=1
-        -I"${_glimmer_dir}" -I"${_glimmer_dir}/hip"
-        -I"${CMAKE_CURRENT_SOURCE_DIR}/.." -I"${CMAKE_CURRENT_SOURCE_DIR}/../../include"
+        "-I${_glimmer_dir}" "-I${_glimmer_dir}/hip"
+        "-I${CMAKE_CURRENT_SOURCE_DIR}/.." "-I${CMAKE_CURRENT_SOURCE_DIR}/../../include"
         -o "${_out}" "${_src}"
       DEPENDS "${_src}"
       COMMENT "Compiling offline gfx1101 .hsaco: ${_stem}.gfx1101.hsaco"

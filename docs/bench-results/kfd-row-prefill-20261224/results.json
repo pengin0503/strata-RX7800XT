@@ -1,0 +1,2020 @@
+{
+  "base": "3d30a8817 with local Wave A/C and KV cut",
+  "host": "headless gfx1101, Ubuntu 24.04.5, ROCm 10.2",
+  "sha256": {
+    "strata-glimmer-kfd": "e8014d7112283f432dc68453a506ba296682e07d097b1466ae82030f84abedcd",
+    "glimmer_dflash2_gfx1101.gfx1101.hsaco": "66b3baa0b3e381e2de4d197d1230033aa006fdc56bced59918d5dedee3973e2e",
+    "glimmer_e2e_gfx1101.gfx1101.hsaco": "2df758babc899f1e1965d7899b8080689e7bfa2319534bc51c1658327169f9f0"
+  },
+  "diagnostic": {
+    "4-probe-0-0": [
+      4.578302487261107e-06,
+      0.0011720452355383677,
+      3.0926627800949213e-07,
+      0.018792360546727397,
+      0.00019633072962739302,
+      5.0167369665203145e-11,
+      2.075370353707898e-10,
+      3.758296302332766e-10,
+      9.848118042473267e-06,
+      0.038383671647779435,
+      0.006124882771308076,
+      0.06935719473193765,
+      6.681519643461335e-09,
+      1.0271994161563848e-05,
+      2.7475418966359524e-09,
+      2.844028901027091e-05,
+      2.953613099865848e-10
+    ],
+    "4-probe-0-1": [
+      0.00017182234305794527,
+      0.0025928055257391277,
+      8.394405580508934e-07,
+      0.02231665682286498,
+      3.5017865524245723e-06,
+      1.4615437368093784e-10,
+      1.50580804368983e-10,
+      2.8143124230774196e-10,
+      9.931946034909187e-06,
+      0.04952982094117256,
+      0.007272792171202852,
+      0.07732910528365777,
+      1.0208836188147868e-08,
+      1.0424650869229151e-05,
+      2.748033708779158e-09,
+      3.781702118704479e-05,
+      7.456124419506256e-11
+    ],
+    "4-probe-0-16": [
+      5.010598159765112e-05,
+      0.0011794199011851624,
+      1.3747287643414035e-06,
+      0.01583062731393626,
+      0.0005773467224638908,
+      4.468199675402619e-11,
+      2.5799421662125574e-11,
+      3.200524562497103e-10,
+      1.4713126954794902e-05,
+      0.04568414219587975,
+      0.0018384594780789898,
+      0.05638096345271392,
+      6.850005903965989e-09,
+      7.428740750334636e-06,
+      2.6359920041165275e-09,
+      1.9855456732489532e-05,
+      1.0001719667931576e-10
+    ],
+    "4-probe-1-0": [
+      6.889753559864118e-05,
+      0.0010005828346665887,
+      2.1288815975068296e-07,
+      0.04289028631420099,
+      0.00031071119850155664,
+      4.080717719711218e-11,
+      5.1417391704930654e-12,
+      4.73234335495868e-10,
+      4.90971325902034e-08,
+      0.023887033388663558,
+      0.0001696581657136075,
+      0.08222578911227102,
+      1.6824979284725774e-08,
+      5.520490345984404e-06,
+      9.752388026574973e-10,
+      1.6144059037242912e-06,
+      9.436415160233529e-11
+    ],
+    "4-probe-16-0": [
+      2.2039407434198105e-05,
+      0.0005177216008220493,
+      3.01753997145977e-07,
+      0.0019355295531198204,
+      4.497273248280306e-06,
+      6.616111279357708e-11,
+      5.709402093470385e-11,
+      4.182589691589432e-10,
+      2.0882856550450902e-06,
+      0.0007729127166279568,
+      0.0038520840332865085,
+      0.0021489292625021528,
+      9.803886783995228e-09,
+      3.5233573350585747e-07,
+      6.3540075724511545e-12,
+      2.298704926836505e-07,
+      7.222013108582965e-11
+    ],
+    "4-probe-32-1": [
+      1.9896007822043417e-06,
+      0.0004759571653897284,
+      6.893174155062156e-07,
+      0.000617112853295008,
+      9.29031702527396e-05,
+      1.0109364669891447e-10,
+      5.2610567229462206e-11,
+      1.5536010789018408e-10,
+      1.3419431067608445e-06,
+      0.0015618974357474343,
+      0.0023814036849919683,
+      0.007103015947353445,
+      1.8109886406109034e-09,
+      5.738135846396505e-07,
+      1.301086590476812e-10,
+      0.00010107066627814772,
+      8.347264734247562e-10
+    ]
+  },
+  "quality": {
+    "quality": [
+      {
+        "case": 0,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 1,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 2,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 3,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 4,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 5,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    ],
+    "final": [
+      {
+        "case": 0,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 1,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 2,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 3,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 4,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 5,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    ],
+    "finish": [
+      {
+        "case": 0,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 1,
+        "identical": 0,
+        "argmax": 17,
+        "peak": 0.00011149935071959433,
+        "kl": [
+          1.6088479879378275e-07,
+          1.9688707980291972e-10,
+          3.234942243730416e-13,
+          3.3419106146975303e-12,
+          1.4758209232033318e-10,
+          8.29680749594426e-10,
+          2.2782038905240763e-13,
+          8.04323655828523e-10,
+          3.838836513977308e-10,
+          9.235627173663055e-11,
+          4.7288751480569345e-11,
+          1.2706178890461046e-08,
+          1.2854302139996147e-06,
+          9.007091907286132e-11,
+          0.00011149935071959433,
+          1.74218822497945e-05,
+          4.24161556813386e-12
+        ]
+      },
+      {
+        "case": 2,
+        "identical": 0,
+        "argmax": 17,
+        "peak": 0.0006369891839250879,
+        "kl": [
+          0.00019176224726007588,
+          1.2616151236807371e-06,
+          1.0959104156550101e-07,
+          4.4915029357190047e-07,
+          1.0973783139290814e-07,
+          3.900364849230279e-09,
+          4.1869754903544414e-09,
+          1.204285050898027e-05,
+          4.219322533814615e-10,
+          9.167583341949643e-09,
+          0.0006369891839250879,
+          0.00019811744412152836,
+          1.000241087402781e-05,
+          5.942156775916283e-05,
+          1.6280418917624037e-10,
+          2.926282933094834e-07,
+          4.0637484998496176e-11
+        ]
+      },
+      {
+        "case": 3,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 4,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 5,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    ],
+    "width": [
+      {
+        "case": 0,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 1,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 2,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 3,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 4,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "case": 5,
+        "identical": 17,
+        "argmax": 17,
+        "peak": 0.0,
+        "kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    ]
+  },
+  "wrap": [
+    {
+      "run": "width",
+      "output": "STONE-40\n",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=134",
+        "[KFD DFLASH2] rounds=2 (copy=0) | avg_accept=1.5 tok/r | 126.809 ms/r (draft=13.5261 verify=113.244 [ACE overlap])",
+        "Prefill: 2132 tok in 15230.5 ms (139.982 tok/s)",
+        "Decode : 3 tok in 253.629 ms (11.8283 tok/s, 84.543 ms/tok)",
+        "Token IDs: 190107 25 1391 200008",
+        "Finish : stop"
+      ]
+    },
+    {
+      "run": "ref",
+      "output": "STONE-40\n",
+      "stats": [
+        "[KFD DFLASH2] rounds=2 (copy=0) | avg_accept=1.5 tok/r | 123.268 ms/r (draft=13.2687 verify=109.964 [ACE overlap])",
+        "Prefill: 2132 tok in 73328.5 ms (29.0746 tok/s)",
+        "Decode : 3 tok in 246.553 ms (12.1678 tok/s, 82.1844 ms/tok)",
+        "Token IDs: 190107 25 1391 200008",
+        "Finish : stop"
+      ]
+    }
+  ],
+  "runs": {
+    "base-2-a": {
+      "run": "base-2-a",
+      "peak": [
+        15849836544,
+        24895488,
+        14432415744
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "cbfb0fc201065151b041b4f624ff9d2aa6e4683e0601a1cbdf14ce707b3a9503",
+      "stats": [
+        "[TREE] branch hits=6 rounds=21 commit=0.0315481 ms/r",
+        "[KFD DFLASH2] rounds=21 (copy=1) | avg_accept=4.52381 tok/r | 53.4584 ms/r (draft=5.88029 verify=47.5442 [ACE overlap])",
+        "Prefill: 80 tok in 2117.8 ms (37.7751 tok/s)",
+        "Decode : 95 tok in 1122.64 ms (84.6217 tok/s, 11.8173 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "base-4-a": {
+      "run": "base-4-a",
+      "peak": [
+        15849836544,
+        24895488,
+        14432428032
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "1e5672512a488923e39ae75e946bd04ec868a9f46afe049cfe7203a7d94b9497",
+      "stats": [
+        "[TREE] branch hits=10 rounds=22 commit=0.0311949 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=0) | avg_accept=4.31818 tok/r | 55.7929 ms/r (draft=6.33613 verify=49.4227 [ACE overlap])",
+        "Prefill: 134 tok in 3579.12 ms (37.4394 tok/s)",
+        "Decode : 95 tok in 1227.46 ms (77.3955 tok/s, 12.9206 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "best-0-a": {
+      "run": "best-0-a",
+      "peak": [
+        15939485696,
+        24895488,
+        14261764096
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880",
+      "stats": [
+        "[ROW PREFILL] full_kernels=2176 tail_kernels=1336 blocks=6",
+        "[TREE] branch hits=0 rounds=3 commit=0.0352193 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=6.33333 tok/r | 51.2192 ms/r (draft=4.14346 verify=47.037 [ACE overlap])",
+        "Prefill: 87 tok in 557.956 ms (155.926 tok/s)",
+        "Decode : 19 tok in 153.662 ms (123.648 tok/s, 8.08749 ms/tok)",
+        "Finish : stop"
+      ],
+      "match": true
+    },
+    "best-0-ar": {
+      "run": "best-0-ar",
+      "peak": [
+        13979615232,
+        24821760,
+        12561743872
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880",
+      "stats": [
+        "[ROW PREFILL] full_kernels=2171 tail_kernels=0 blocks=5",
+        "Prefill: 87 tok in 695.546 ms (125.082 tok/s)",
+        "Decode : 19 tok in 547.549 ms (34.7001 tok/s, 28.8184 ms/tok)",
+        "Finish : stop"
+      ],
+      "match": true
+    },
+    "best-0-lin": {
+      "run": "best-0-lin",
+      "peak": [
+        15938637824,
+        24895488,
+        14348271616
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880",
+      "stats": [
+        "[ROW PREFILL] full_kernels=2176 tail_kernels=0 blocks=5",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=6.33333 tok/r | 50.896 ms/r (draft=4.09169 verify=46.8037 [ACE overlap])",
+        "Prefill: 87 tok in 683.646 ms (127.259 tok/s)",
+        "Decode : 19 tok in 152.695 ms (124.431 tok/s, 8.0366 ms/tok)",
+        "Finish : stop"
+      ],
+      "match": true
+    },
+    "best-1-a": {
+      "run": "best-1-a",
+      "peak": [
+        15939489792,
+        24895488,
+        14338506752
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "8efcd717d711c89236eac7cb79dcb41c1eff9edaf6b6c494f59cbdd6d4d8f2fa",
+      "stats": [
+        "[ROW PREFILL] full_kernels=2176 tail_kernels=1336 blocks=6",
+        "[TREE] branch hits=0 rounds=3 commit=0.034411 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=0) | avg_accept=7 tok/r | 53.0154 ms/r (draft=6.1549 verify=46.8222 [ACE overlap])",
+        "Prefill: 84 tok in 556.821 ms (150.856 tok/s)",
+        "Decode : 21 tok in 159.053 ms (132.031 tok/s, 7.57395 ms/tok)",
+        "Finish : stop"
+      ],
+      "match": true
+    },
+    "best-2-a": {
+      "run": "best-2-a",
+      "peak": [
+        15939489792,
+        24895488,
+        14389690368
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "cbfb0fc201065151b041b4f624ff9d2aa6e4683e0601a1cbdf14ce707b3a9503",
+      "stats": [
+        "[ROW PREFILL] full_kernels=2176 tail_kernels=1336 blocks=5",
+        "[TREE] branch hits=6 rounds=21 commit=0.0338067 ms/r",
+        "[KFD DFLASH2] rounds=21 (copy=1) | avg_accept=4.52381 tok/r | 53.6502 ms/r (draft=5.9374 verify=47.6775 [ACE overlap])",
+        "Prefill: 80 tok in 498.595 ms (160.451 tok/s)",
+        "Decode : 95 tok in 1126.67 ms (84.3193 tok/s, 11.8597 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "best-3-a": {
+      "run": "best-3-a",
+      "peak": [
+        15895830528,
+        24895488,
+        14245236736
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "40a37af63a12f15865f2e61b3f2fcbe7edeb46eba070fee5a9ef180a95dc0425",
+      "stats": [
+        "[ROW PREFILL] full_kernels=2176 tail_kernels=1336 blocks=6",
+        "[TREE] branch hits=1 rounds=12 commit=0.0330854 ms/r",
+        "[KFD DFLASH2] rounds=12 (copy=2) | avg_accept=2.83333 tok/r | 52.5285 ms/r (draft=5.18107 verify=47.3128 [ACE overlap])",
+        "Prefill: 97 tok in 626.53 ms (154.821 tok/s)",
+        "Decode : 34 tok in 630.347 ms (53.9386 tok/s, 18.5396 ms/tok)",
+        "Finish : stop"
+      ],
+      "match": true
+    },
+    "best-4-a": {
+      "run": "best-4-a",
+      "peak": [
+        15850557440,
+        24895488,
+        14432485376
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "1e5672512a488923e39ae75e946bd04ec868a9f46afe049cfe7203a7d94b9497",
+      "stats": [
+        "[ROW PREFILL] full_kernels=2176 tail_kernels=1336 blocks=9",
+        "[TREE] branch hits=10 rounds=22 commit=0.034042 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=0) | avg_accept=4.31818 tok/r | 55.7656 ms/r (draft=6.41209 verify=49.3181 [ACE overlap])",
+        "Prefill: 134 tok in 865.212 ms (154.875 tok/s)",
+        "Decode : 95 tok in 1226.85 ms (77.4341 tok/s, 12.9142 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "best-5-a": {
+      "run": "best-5-a",
+      "peak": [
+        15939485696,
+        24895488,
+        14347902976
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "5849bc22183e7035be1f9bca3b2428cb92673f3559e513798a548862c11e0c78",
+      "stats": [
+        "[ROW PREFILL] full_kernels=2176 tail_kernels=1336 blocks=5",
+        "[TREE] branch hits=1 rounds=18 commit=0.033314 ms/r",
+        "[KFD DFLASH2] rounds=18 (copy=2) | avg_accept=5.27778 tok/r | 53.2482 ms/r (draft=5.52436 verify=47.6892 [ACE overlap])",
+        "Prefill: 79 tok in 500.621 ms (157.804 tok/s)",
+        "Decode : 95 tok in 958.482 ms (99.1151 tok/s, 10.0893 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "best-n0-a": {
+      "run": "best-n0-a",
+      "peak": [
+        15850553344,
+        24895488,
+        14432432128
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "1d8aa330fe57f37e2d63cb7b26aa5bfc82a3b3ea927726e0668a3f19a1be4d75",
+      "stats": [
+        "[ROW PREFILL] full_kernels=2176 tail_kernels=1336 blocks=23",
+        "[TREE] branch hits=0 rounds=3 commit=0.0334323 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=3.33333 tok/r | 59.8414 ms/r (draft=4.7107 verify=55.0931 [ACE overlap])",
+        "Prefill: 365 tok in 2376.77 ms (153.569 tok/s)",
+        "Decode : 10 tok in 179.535 ms (55.6995 tok/s, 17.9535 ms/tok)",
+        "Finish : stop"
+      ],
+      "needle": true
+    },
+    "best-n1-a": {
+      "run": "best-n1-a",
+      "peak": [
+        15850557440,
+        24895488,
+        14432493568
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "10801ceccdc59b6496dd9278be3ba6ad56fee522a501e6c86dcc7d03d7919f77",
+      "stats": [
+        "[ROW PREFILL] full_kernels=2176 tail_kernels=1336 blocks=44",
+        "[TREE] branch hits=0 rounds=1 commit=0.033212 ms/r",
+        "[KFD DFLASH2] rounds=1 (copy=0) | avg_accept=8 tok/r | 73.5725 ms/r (draft=8.28366 verify=65.2435 [ACE overlap])",
+        "Prefill: 699 tok in 4653.95 ms (150.195 tok/s)",
+        "Decode : 8 tok in 73.5808 ms (108.724 tok/s, 9.1976 ms/tok)",
+        "Finish : stop"
+      ],
+      "needle": true
+    },
+    "best-n2-a": {
+      "run": "best-n2-a",
+      "peak": [
+        15850557440,
+        24895488,
+        14432493568
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "440b01a771046ea84996961ab96b3f13d754fd5c4a810f818031fee8d3dd24d1",
+      "stats": [
+        "[ROW PREFILL] full_kernels=2176 tail_kernels=1336 blocks=36",
+        "[TREE] branch hits=0 rounds=3 commit=0.0354097 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=2.66667 tok/r | 66.2947 ms/r (draft=5.17654 verify=61.0782 [ACE overlap])",
+        "Prefill: 567 tok in 3735.9 ms (151.771 tok/s)",
+        "Decode : 8 tok in 198.895 ms (40.2222 tok/s, 24.8619 ms/tok)",
+        "Finish : stop"
+      ],
+      "needle": true
+    },
+    "best-r0-a": {
+      "run": "best-r0-a",
+      "peak": [
+        15939489792,
+        24895488,
+        14393950208
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "fe5b01a5ac5b8a25810dbe8ab2d10714c8f41dda9d8c6bbc84af77cbd1b494c1",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[ROW PREFILL] full_kernels=2176 tail_kernels=1336 blocks=3",
+        "[TREE] branch hits=1 rounds=17 commit=0.0346444 ms/r",
+        "[KFD DFLASH2] rounds=17 (copy=8) | avg_accept=7.52941 tok/r | 49.8917 ms/r (draft=3.20196 verify=46.654 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.9945 ms)",
+        "[VERIFY16] 11 rounds: median=46.2445 ms/r | min=45.9099 ms/r | max=48.6659 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 51 tok in 379.736 ms (134.304 tok/s)",
+        "Decode : 128 tok in 848.169 ms (150.913 tok/s, 6.62632 ms/tok)"
+      ],
+      "match": true
+    },
+    "best-r1-a": {
+      "run": "best-r1-a",
+      "peak": [
+        15850553344,
+        24895488,
+        14432456704
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "458bb7e5fe581e6166452d048e2150c7b00151c7e7d8b96d62b95b7a4b396bbd",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[ROW PREFILL] full_kernels=2176 tail_kernels=1336 blocks=6",
+        "[TREE] branch hits=6 rounds=25 commit=0.034207 ms/r",
+        "[KFD DFLASH2] rounds=25 (copy=4) | avg_accept=5.12 tok/r | 53.4453 ms/r (draft=5.24519 verify=48.1644 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=47.3544 ms)",
+        "[VERIFY16] 11 rounds: median=47.2537 ms/r | min=46.9224 ms/r | max=47.5984 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 88 tok in 566.27 ms (155.403 tok/s)",
+        "Decode : 128 tok in 1336.15 ms (95.7977 tok/s, 10.4387 ms/tok)"
+      ],
+      "match": true
+    },
+    "best-r2-a": {
+      "run": "best-r2-a",
+      "peak": [
+        15939489792,
+        24895488,
+        14325530624
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "305608bad1264b128385c358667b79552889b19ddd8da816da777b32f65926e8",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[ROW PREFILL] full_kernels=2176 tail_kernels=1336 blocks=2",
+        "[TREE] branch hits=4 rounds=29 commit=0.0344432 ms/r",
+        "[KFD DFLASH2] rounds=29 (copy=0) | avg_accept=4.41379 tok/r | 52.7756 ms/r (draft=6.12414 verify=46.6153 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.5375 ms)",
+        "[VERIFY16] 11 rounds: median=45.8244 ms/r | min=45.4001 ms/r | max=45.9802 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 33 tok in 225.99 ms (146.024 tok/s)",
+        "Decode : 128 tok in 1530.51 ms (83.6322 tok/s, 11.9571 ms/tok)"
+      ],
+      "match": true
+    },
+    "best-r3-a": {
+      "run": "best-r3-a",
+      "peak": [
+        15850553344,
+        24895488,
+        14102839296
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "82293b9612ad002a0afcd805a1bfc7a380110a9228c31c691ffc4845fd36f82d",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[ROW PREFILL] full_kernels=2176 tail_kernels=1336 blocks=4",
+        "[TREE] branch hits=0 rounds=24 commit=0.0349112 ms/r",
+        "[KFD DFLASH2] rounds=24 (copy=12) | avg_accept=5.33333 tok/r | 51.1612 ms/r (draft=3.13855 verify=47.9868 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=46.5738 ms)",
+        "[VERIFY16] 11 rounds: median=46.6763 ms/r | min=46.5092 ms/r | max=47.1557 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 63 tok in 407.705 ms (154.524 tok/s)",
+        "Decode : 128 tok in 1227.87 ms (104.245 tok/s, 9.59277 ms/tok)"
+      ],
+      "match": true
+    },
+    "finish-0-a": {
+      "run": "finish-0-a",
+      "peak": [
+        15850557440,
+        24895488,
+        14159450112
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=6",
+        "[TREE] branch hits=0 rounds=3 commit=0.0343447 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=6.33333 tok/r | 51.4337 ms/r (draft=4.125 verify=47.2704 [ACE overlap])",
+        "Prefill: 87 tok in 557.379 ms (156.088 tok/s)",
+        "Decode : 19 tok in 154.307 ms (123.131 tok/s, 8.12141 ms/tok)",
+        "Finish : stop"
+      ],
+      "match": true
+    },
+    "finish-2-a": {
+      "run": "finish-2-a",
+      "peak": [
+        15850557440,
+        24895488,
+        14432489472
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "cbfb0fc201065151b041b4f624ff9d2aa6e4683e0601a1cbdf14ce707b3a9503",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=5",
+        "[TREE] branch hits=6 rounds=21 commit=0.0340014 ms/r",
+        "[KFD DFLASH2] rounds=21 (copy=1) | avg_accept=4.52381 tok/r | 53.7859 ms/r (draft=5.92913 verify=47.8214 [ACE overlap])",
+        "Prefill: 80 tok in 498.296 ms (160.547 tok/s)",
+        "Decode : 95 tok in 1129.51 ms (84.1072 tok/s, 11.8896 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "finish-4-a": {
+      "run": "finish-4-a",
+      "peak": [
+        15850557440,
+        24895488,
+        14432436224
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "1e5672512a488923e39ae75e946bd04ec868a9f46afe049cfe7203a7d94b9497",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=9",
+        "[TREE] branch hits=10 rounds=22 commit=0.0333433 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=0) | avg_accept=4.31818 tok/r | 55.9837 ms/r (draft=6.41405 verify=49.5342 [ACE overlap])",
+        "Prefill: 134 tok in 870.489 ms (153.936 tok/s)",
+        "Decode : 95 tok in 1231.66 ms (77.1318 tok/s, 12.9648 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "new-0-a": {
+      "run": "new-0-a",
+      "peak": [
+        15939411968,
+        24895488,
+        14365216768
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=6",
+        "[TREE] branch hits=0 rounds=3 commit=0.0353463 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=6.33333 tok/r | 51.0253 ms/r (draft=4.13559 verify=46.8505 [ACE overlap])",
+        "Prefill: 87 tok in 598.968 ms (145.25 tok/s)",
+        "Decode : 19 tok in 153.081 ms (124.117 tok/s, 8.05691 ms/tok)",
+        "Finish : stop"
+      ],
+      "match": true
+    },
+    "new-0-ar": {
+      "run": "new-0-ar",
+      "peak": [
+        14773063680,
+        24821760,
+        12561715200
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880",
+      "stats": [
+        "[ROW PREFILL] kernels=2171 blocks=5",
+        "Prefill: 87 tok in 696.121 ms (124.978 tok/s)",
+        "Decode : 19 tok in 547.554 ms (34.6998 tok/s, 28.8186 ms/tok)",
+        "Finish : stop"
+      ],
+      "match": true
+    },
+    "new-0-lin": {
+      "run": "new-0-lin",
+      "peak": [
+        15850479616,
+        24895488,
+        14137548800
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=5",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=6.33333 tok/r | 51.9145 ms/r (draft=4.05464 verify=47.8586 [ACE overlap])",
+        "Prefill: 87 tok in 682.884 ms (127.401 tok/s)",
+        "Decode : 19 tok in 155.757 ms (121.985 tok/s, 8.19775 ms/tok)",
+        "Finish : stop"
+      ],
+      "match": true
+    },
+    "new-2-a": {
+      "run": "new-2-a",
+      "peak": [
+        15939411968,
+        24895488,
+        14336602112
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "cbfb0fc201065151b041b4f624ff9d2aa6e4683e0601a1cbdf14ce707b3a9503",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=5",
+        "[TREE] branch hits=6 rounds=21 commit=0.035385 ms/r",
+        "[KFD DFLASH2] rounds=21 (copy=1) | avg_accept=4.52381 tok/r | 53.511 ms/r (draft=5.88261 verify=47.5916 [ACE overlap])",
+        "Prefill: 80 tok in 498.015 ms (160.638 tok/s)",
+        "Decode : 95 tok in 1123.74 ms (84.5394 tok/s, 11.8288 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "new-4-a": {
+      "run": "new-4-a",
+      "peak": [
+        15850479616,
+        24895488,
+        14432468992
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "1e5672512a488923e39ae75e946bd04ec868a9f46afe049cfe7203a7d94b9497",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=9",
+        "[TREE] branch hits=10 rounds=22 commit=0.0340638 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=0) | avg_accept=4.31818 tok/r | 55.621 ms/r (draft=6.33827 verify=49.2462 [ACE overlap])",
+        "Prefill: 134 tok in 908.545 ms (147.489 tok/s)",
+        "Decode : 95 tok in 1223.68 ms (77.6348 tok/s, 12.8808 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "new-n0-a": {
+      "run": "new-n0-a",
+      "peak": [
+        15850475520,
+        24895488,
+        14432464896
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "1d8aa330fe57f37e2d63cb7b26aa5bfc82a3b3ea927726e0668a3f19a1be4d75",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=23",
+        "[TREE] branch hits=0 rounds=3 commit=0.0327813 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=3.33333 tok/r | 59.8956 ms/r (draft=4.64696 verify=55.2116 [ACE overlap])",
+        "Prefill: 365 tok in 2369.51 ms (154.04 tok/s)",
+        "Decode : 10 tok in 179.693 ms (55.6504 tok/s, 17.9693 ms/tok)",
+        "Finish : stop"
+      ],
+      "needle": true
+    },
+    "new-n1-a": {
+      "run": "new-n1-a",
+      "peak": [
+        15850479616,
+        24895488,
+        14432489472
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "10801ceccdc59b6496dd9278be3ba6ad56fee522a501e6c86dcc7d03d7919f77",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=44",
+        "[TREE] branch hits=0 rounds=1 commit=0.032511 ms/r",
+        "[KFD DFLASH2] rounds=1 (copy=0) | avg_accept=8 tok/r | 73.9782 ms/r (draft=8.32584 verify=65.6062 [ACE overlap])",
+        "Prefill: 699 tok in 4644.07 ms (150.514 tok/s)",
+        "Decode : 8 tok in 73.989 ms (108.124 tok/s, 9.24863 ms/tok)",
+        "Finish : stop"
+      ],
+      "needle": true
+    },
+    "new-n2-a": {
+      "run": "new-n2-a",
+      "peak": [
+        15939407872,
+        24895488,
+        14286929920
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "440b01a771046ea84996961ab96b3f13d754fd5c4a810f818031fee8d3dd24d1",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=36",
+        "[TREE] branch hits=0 rounds=3 commit=0.0325077 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=2.66667 tok/r | 66.3983 ms/r (draft=5.07254 verify=61.2886 [ACE overlap])",
+        "Prefill: 567 tok in 3772.19 ms (150.31 tok/s)",
+        "Decode : 8 tok in 199.205 ms (40.1596 tok/s, 24.9006 ms/tok)",
+        "Finish : stop"
+      ],
+      "needle": true
+    },
+    "new-r0-a": {
+      "run": "new-r0-a",
+      "peak": [
+        15850479616,
+        24895488,
+        14264909824
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "fe5b01a5ac5b8a25810dbe8ab2d10714c8f41dda9d8c6bbc84af77cbd1b494c1",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[ROW PREFILL] kernels=2176 blocks=3",
+        "[TREE] branch hits=1 rounds=17 commit=0.0339883 ms/r",
+        "[KFD DFLASH2] rounds=17 (copy=8) | avg_accept=7.52941 tok/r | 49.7745 ms/r (draft=3.18313 verify=46.5563 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.7632 ms)",
+        "[VERIFY16] 11 rounds: median=46.1068 ms/r | min=45.7893 ms/r | max=47.8915 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 51 tok in 378.377 ms (134.786 tok/s)",
+        "Decode : 128 tok in 846.171 ms (151.27 tok/s, 6.61071 ms/tok)"
+      ],
+      "match": true
+    },
+    "new-r1-a": {
+      "run": "new-r1-a",
+      "peak": [
+        15939411968,
+        24895488,
+        14329573376
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "458bb7e5fe581e6166452d048e2150c7b00151c7e7d8b96d62b95b7a4b396bbd",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[ROW PREFILL] kernels=2176 blocks=6",
+        "[TREE] branch hits=6 rounds=25 commit=0.0342921 ms/r",
+        "[KFD DFLASH2] rounds=25 (copy=4) | avg_accept=5.12 tok/r | 53.1472 ms/r (draft=5.18994 verify=47.9217 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=47.0478 ms)",
+        "[VERIFY16] 11 rounds: median=47.1487 ms/r | min=46.9023 ms/r | max=47.4608 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 88 tok in 606.404 ms (145.118 tok/s)",
+        "Decode : 128 tok in 1328.69 ms (96.3355 tok/s, 10.3804 ms/tok)"
+      ],
+      "match": true
+    },
+    "new-r2-a": {
+      "run": "new-r2-a",
+      "peak": [
+        15939411968,
+        24895488,
+        14335946752
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "305608bad1264b128385c358667b79552889b19ddd8da816da777b32f65926e8",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[ROW PREFILL] kernels=2176 blocks=2",
+        "[TREE] branch hits=4 rounds=29 commit=0.0338565 ms/r",
+        "[KFD DFLASH2] rounds=29 (copy=0) | avg_accept=4.41379 tok/r | 52.5401 ms/r (draft=6.08343 verify=46.4216 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.6376 ms)",
+        "[VERIFY16] 11 rounds: median=45.581 ms/r | min=45.4981 ms/r | max=46.1158 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 33 tok in 225.211 ms (146.529 tok/s)",
+        "Decode : 128 tok in 1523.68 ms (84.0073 tok/s, 11.9037 ms/tok)"
+      ],
+      "match": true
+    },
+    "new-r3-a": {
+      "run": "new-r3-a",
+      "peak": [
+        15850475520,
+        24895488,
+        14246686720
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "82293b9612ad002a0afcd805a1bfc7a380110a9228c31c691ffc4845fd36f82d",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[ROW PREFILL] kernels=2176 blocks=4",
+        "[TREE] branch hits=0 rounds=24 commit=0.0336542 ms/r",
+        "[KFD DFLASH2] rounds=24 (copy=12) | avg_accept=5.33333 tok/r | 50.9251 ms/r (draft=3.10083 verify=47.7896 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=46.9942 ms)",
+        "[VERIFY16] 11 rounds: median=46.5686 ms/r | min=46.3341 ms/r | max=47.2801 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 63 tok in 403.015 ms (156.322 tok/s)",
+        "Decode : 128 tok in 1222.22 ms (104.727 tok/s, 9.54859 ms/tok)"
+      ],
+      "match": true
+    },
+    "pack16-0-a": {
+      "run": "pack16-0-a",
+      "peak": [
+        15849832448,
+        24895488,
+        14157422592
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880",
+      "stats": [
+        "[ROW PREFILL] blocks=5",
+        "[TREE] branch hits=0 rounds=3 commit=0.033603 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=6.33333 tok/r | 50.8697 ms/r (draft=4.03078 verify=46.8014 [ACE overlap])",
+        "Prefill: 87 tok in 732.949 ms (118.699 tok/s)",
+        "Decode : 19 tok in 152.616 ms (124.495 tok/s, 8.03243 ms/tok)",
+        "Finish : stop"
+      ],
+      "match": true
+    },
+    "pack16-2-a": {
+      "run": "pack16-2-a",
+      "peak": [
+        15938760704,
+        24895488,
+        14383718400
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "cbfb0fc201065151b041b4f624ff9d2aa6e4683e0601a1cbdf14ce707b3a9503",
+      "stats": [
+        "[ROW PREFILL] blocks=5",
+        "[TREE] branch hits=6 rounds=21 commit=0.0332599 ms/r",
+        "[KFD DFLASH2] rounds=21 (copy=1) | avg_accept=4.52381 tok/r | 53.2865 ms/r (draft=5.8787 verify=47.3731 [ACE overlap])",
+        "Prefill: 80 tok in 500 ms (160 tok/s)",
+        "Decode : 95 tok in 1119.03 ms (84.8948 tok/s, 11.7793 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "pack16-4-a": {
+      "run": "pack16-4-a",
+      "peak": [
+        15938760704,
+        24895488,
+        14367297536
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "1e5672512a488923e39ae75e946bd04ec868a9f46afe049cfe7203a7d94b9497",
+      "stats": [
+        "[ROW PREFILL] blocks=8",
+        "[TREE] branch hits=10 rounds=22 commit=0.0334025 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=0) | avg_accept=4.31818 tok/r | 55.4461 ms/r (draft=6.31653 verify=49.0939 [ACE overlap])",
+        "Prefill: 134 tok in 1010.15 ms (132.654 tok/s)",
+        "Decode : 95 tok in 1219.83 ms (77.8798 tok/s, 12.8403 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "pack4-0-a": {
+      "run": "pack4-0-a",
+      "peak": [
+        15849795584,
+        24895488,
+        14432460800
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880",
+      "stats": [
+        "[ROW PREFILL] blocks=5",
+        "[TREE] branch hits=0 rounds=3 commit=0.0346617 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=6.33333 tok/r | 50.9933 ms/r (draft=4.10196 verify=46.8517 [ACE overlap])",
+        "Prefill: 87 tok in 777.373 ms (111.915 tok/s)",
+        "Decode : 19 tok in 152.987 ms (124.194 tok/s, 8.05194 ms/tok)",
+        "Finish : stop"
+      ],
+      "match": true
+    },
+    "pack4-2-a": {
+      "run": "pack4-2-a",
+      "peak": [
+        15849795584,
+        24895488,
+        14432481280
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "cbfb0fc201065151b041b4f624ff9d2aa6e4683e0601a1cbdf14ce707b3a9503",
+      "stats": [
+        "[ROW PREFILL] blocks=5",
+        "[TREE] branch hits=6 rounds=21 commit=0.0345439 ms/r",
+        "[KFD DFLASH2] rounds=21 (copy=1) | avg_accept=4.52381 tok/r | 53.5907 ms/r (draft=5.94394 verify=47.6107 [ACE overlap])",
+        "Prefill: 80 tok in 583.255 ms (137.161 tok/s)",
+        "Decode : 95 tok in 1125.42 ms (84.4128 tok/s, 11.8465 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "pack4-4-a": {
+      "run": "pack4-4-a",
+      "peak": [
+        15849791488,
+        24895488,
+        14432423936
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "1e5672512a488923e39ae75e946bd04ec868a9f46afe049cfe7203a7d94b9497",
+      "stats": [
+        "[ROW PREFILL] blocks=8",
+        "[TREE] branch hits=10 rounds=22 commit=0.0328634 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=0) | avg_accept=4.31818 tok/r | 55.6995 ms/r (draft=6.39058 verify=49.2741 [ACE overlap])",
+        "Prefill: 134 tok in 1104.9 ms (121.278 tok/s)",
+        "Decode : 95 tok in 1225.4 ms (77.5254 tok/s, 12.899 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "pack4-4-b": {
+      "run": "pack4-4-b",
+      "peak": [
+        15849791488,
+        24895488,
+        14432473088
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "1e5672512a488923e39ae75e946bd04ec868a9f46afe049cfe7203a7d94b9497",
+      "stats": [
+        "[ROW PREFILL] blocks=8",
+        "[TREE] branch hits=10 rounds=22 commit=0.0343434 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=0) | avg_accept=4.31818 tok/r | 55.8047 ms/r (draft=6.37315 verify=49.3957 [ACE overlap])",
+        "Prefill: 134 tok in 1109.73 ms (120.75 tok/s)",
+        "Decode : 95 tok in 1227.71 ms (77.3797 tok/s, 12.9233 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "pack8-0-a": {
+      "run": "pack8-0-a",
+      "peak": [
+        15849816064,
+        24895488,
+        14138929152
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880",
+      "stats": [
+        "[ROW PREFILL] blocks=5",
+        "[TREE] branch hits=0 rounds=3 commit=0.0347087 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=6.33333 tok/r | 50.8903 ms/r (draft=4.05693 verify=46.7946 [ACE overlap])",
+        "Prefill: 87 tok in 692.082 ms (125.708 tok/s)",
+        "Decode : 19 tok in 152.68 ms (124.444 tok/s, 8.03577 ms/tok)",
+        "Finish : stop"
+      ],
+      "match": true
+    },
+    "pack8-2-a": {
+      "run": "pack8-2-a",
+      "peak": [
+        15849816064,
+        24895488,
+        14212153344
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "cbfb0fc201065151b041b4f624ff9d2aa6e4683e0601a1cbdf14ce707b3a9503",
+      "stats": [
+        "[ROW PREFILL] blocks=5",
+        "[TREE] branch hits=6 rounds=22 commit=0.0337223 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=1) | avg_accept=4.31818 tok/r | 53.3147 ms/r (draft=5.88066 verify=47.3988 [ACE overlap])",
+        "Prefill: 80 tok in 495.254 ms (161.533 tok/s)",
+        "Decode : 95 tok in 1172.94 ms (80.9931 tok/s, 12.3467 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "pack8-4-a": {
+      "run": "pack8-4-a",
+      "peak": [
+        15849816064,
+        24895488,
+        14187077632
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "1e5672512a488923e39ae75e946bd04ec868a9f46afe049cfe7203a7d94b9497",
+      "stats": [
+        "[ROW PREFILL] blocks=8",
+        "[TREE] branch hits=10 rounds=22 commit=0.0344495 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=0) | avg_accept=4.31818 tok/r | 55.5177 ms/r (draft=6.32058 verify=49.1606 [ACE overlap])",
+        "Prefill: 134 tok in 973.925 ms (137.588 tok/s)",
+        "Decode : 95 tok in 1221.41 ms (77.7792 tok/s, 12.8569 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "pack8-4-b": {
+      "run": "pack8-4-b",
+      "peak": [
+        15849811968,
+        24895488,
+        14432477184
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "1e5672512a488923e39ae75e946bd04ec868a9f46afe049cfe7203a7d94b9497",
+      "stats": [
+        "[ROW PREFILL] blocks=8",
+        "[TREE] branch hits=10 rounds=22 commit=0.0339877 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=0) | avg_accept=4.31818 tok/r | 55.5896 ms/r (draft=6.31998 verify=49.2341 [ACE overlap])",
+        "Prefill: 134 tok in 974.403 ms (137.52 tok/s)",
+        "Decode : 95 tok in 1222.98 ms (77.679 tok/s, 12.8735 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "rdna-0-a": {
+      "run": "rdna-0-a",
+      "peak": [
+        15939485696,
+        24895488,
+        14312230912
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=6",
+        "[TREE] branch hits=0 rounds=3 commit=0.0334557 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=6.33333 tok/r | 50.8967 ms/r (draft=4.12288 verify=46.7365 [ACE overlap])",
+        "Prefill: 87 tok in 557.974 ms (155.921 tok/s)",
+        "Decode : 19 tok in 152.702 ms (124.426 tok/s, 8.03692 ms/tok)",
+        "Finish : stop"
+      ],
+      "match": true
+    },
+    "rdna-2-a": {
+      "run": "rdna-2-a",
+      "peak": [
+        15850553344,
+        24895488,
+        14081499136
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "cbfb0fc201065151b041b4f624ff9d2aa6e4683e0601a1cbdf14ce707b3a9503",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=5",
+        "[TREE] branch hits=6 rounds=21 commit=0.033831 ms/r",
+        "[KFD DFLASH2] rounds=21 (copy=1) | avg_accept=4.52381 tok/r | 53.4576 ms/r (draft=5.91807 verify=47.5043 [ACE overlap])",
+        "Prefill: 80 tok in 498.087 ms (160.615 tok/s)",
+        "Decode : 95 tok in 1122.61 ms (84.6239 tok/s, 11.817 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "rdna-4-a": {
+      "run": "rdna-4-a",
+      "peak": [
+        15850557440,
+        24895488,
+        14432489472
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "1e5672512a488923e39ae75e946bd04ec868a9f46afe049cfe7203a7d94b9497",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=9",
+        "[TREE] branch hits=10 rounds=22 commit=0.0336207 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=0) | avg_accept=4.31818 tok/r | 55.5592 ms/r (draft=6.36894 verify=49.1548 [ACE overlap])",
+        "Prefill: 134 tok in 863.955 ms (155.101 tok/s)",
+        "Decode : 95 tok in 1222.32 ms (77.7213 tok/s, 12.8665 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "rdna-4-b": {
+      "run": "rdna-4-b",
+      "peak": [
+        15850586112,
+        24895488,
+        14252527616
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "1e5672512a488923e39ae75e946bd04ec868a9f46afe049cfe7203a7d94b9497",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=9",
+        "[TREE] branch hits=10 rounds=22 commit=0.0338348 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=0) | avg_accept=4.31818 tok/r | 55.6441 ms/r (draft=6.38247 verify=49.226 [ACE overlap])",
+        "Prefill: 134 tok in 864.884 ms (154.934 tok/s)",
+        "Decode : 95 tok in 1224.19 ms (77.6026 tok/s, 12.8862 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "single-0-a": {
+      "run": "single-0-a",
+      "peak": [
+        15849836544,
+        24895488,
+        14432460800
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880",
+      "stats": [
+        "[ROW PREFILL] blocks=5",
+        "[TREE] branch hits=0 rounds=3 commit=0.0335263 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=6.33333 tok/r | 50.9183 ms/r (draft=4.04194 verify=46.8381 [ACE overlap])",
+        "Prefill: 87 tok in 1253.01 ms (69.4326 tok/s)",
+        "Decode : 19 tok in 152.766 ms (124.374 tok/s, 8.04029 ms/tok)",
+        "Finish : stop"
+      ],
+      "match": true
+    },
+    "single-2-a": {
+      "run": "single-2-a",
+      "peak": [
+        15849832448,
+        24895488,
+        14432473088
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "cbfb0fc201065151b041b4f624ff9d2aa6e4683e0601a1cbdf14ce707b3a9503",
+      "stats": [
+        "[ROW PREFILL] blocks=5",
+        "[TREE] branch hits=6 rounds=21 commit=0.0357299 ms/r",
+        "[KFD DFLASH2] rounds=21 (copy=1) | avg_accept=4.52381 tok/r | 53.4533 ms/r (draft=5.87755 verify=47.5381 [ACE overlap])",
+        "Prefill: 80 tok in 1061.04 ms (75.3978 tok/s)",
+        "Decode : 95 tok in 1122.53 ms (84.6299 tok/s, 11.8162 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "single-4-a": {
+      "run": "single-4-a",
+      "peak": [
+        15849836544,
+        24895488,
+        14432473088
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "1e5672512a488923e39ae75e946bd04ec868a9f46afe049cfe7203a7d94b9497",
+      "stats": [
+        "[ROW PREFILL] blocks=8",
+        "[TREE] branch hits=10 rounds=22 commit=0.0339799 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=0) | avg_accept=4.31818 tok/r | 55.4215 ms/r (draft=6.30269 verify=49.0831 [ACE overlap])",
+        "Prefill: 134 tok in 1860.34 ms (72.0298 tok/s)",
+        "Decode : 95 tok in 1219.29 ms (77.9144 tok/s, 12.8346 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "width-0-a": {
+      "run": "width-0-a",
+      "peak": [
+        15850553344,
+        24895488,
+        14110646272
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=6",
+        "[TREE] branch hits=0 rounds=3 commit=0.0339133 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=6.33333 tok/r | 51.1487 ms/r (draft=4.10067 verify=47.0105 [ACE overlap])",
+        "Prefill: 87 tok in 556.257 ms (156.403 tok/s)",
+        "Decode : 19 tok in 153.452 ms (123.817 tok/s, 8.07644 ms/tok)",
+        "Finish : stop"
+      ],
+      "match": true
+    },
+    "width-2-a": {
+      "run": "width-2-a",
+      "peak": [
+        15850561536,
+        24895488,
+        14432460800
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "cbfb0fc201065151b041b4f624ff9d2aa6e4683e0601a1cbdf14ce707b3a9503",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=5",
+        "[TREE] branch hits=6 rounds=21 commit=0.0339885 ms/r",
+        "[KFD DFLASH2] rounds=21 (copy=1) | avg_accept=4.52381 tok/r | 53.7892 ms/r (draft=6.11307 verify=47.6407 [ACE overlap])",
+        "Prefill: 80 tok in 497.601 ms (160.771 tok/s)",
+        "Decode : 95 tok in 1129.58 ms (84.1021 tok/s, 11.8903 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "width-4-a": {
+      "run": "width-4-a",
+      "peak": [
+        15850557440,
+        24895488,
+        14432481280
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "1e5672512a488923e39ae75e946bd04ec868a9f46afe049cfe7203a7d94b9497",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=9",
+        "[TREE] branch hits=10 rounds=22 commit=0.0333791 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=0) | avg_accept=4.31818 tok/r | 55.5094 ms/r (draft=6.36816 verify=49.1063 [ACE overlap])",
+        "Prefill: 134 tok in 865.209 ms (154.876 tok/s)",
+        "Decode : 95 tok in 1221.22 ms (77.7912 tok/s, 12.8549 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    },
+    "width-4-b": {
+      "run": "width-4-b",
+      "peak": [
+        15939489792,
+        24895488,
+        14323961856
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "sha256": "1e5672512a488923e39ae75e946bd04ec868a9f46afe049cfe7203a7d94b9497",
+      "stats": [
+        "[ROW PREFILL] kernels=2176 blocks=9",
+        "[TREE] branch hits=10 rounds=22 commit=0.0339727 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=0) | avg_accept=4.31818 tok/r | 55.6381 ms/r (draft=6.37379 verify=49.228 [ACE overlap])",
+        "Prefill: 134 tok in 865.283 ms (154.863 tok/s)",
+        "Decode : 95 tok in 1224.06 ms (77.6109 tok/s, 12.8848 ms/tok)",
+        "Finish : length"
+      ],
+      "match": true
+    }
+  },
+  "holdouts": [
+    {
+      "prompt": "次の文のうち、かぎ括弧の内側だけを一度だけ転記してください。朝礼で「第3倉庫の鍵は受付で返却してください」と伝えました。",
+      "scalar": {
+        "sha256": "9806fcabdbb77848b27334813cf4803f00b2856f369a93bb15088fedb1e06b4d",
+        "stats": [
+          "Prefill: 88 tok in 2301.72 ms (38.2323 tok/s)",
+          "Decode : 13 tok in 152.435 ms (85.282 tok/s, 11.7258 ms/tok)",
+          "Finish : stop"
+        ]
+      },
+      "row": {
+        "sha256": "9806fcabdbb77848b27334813cf4803f00b2856f369a93bb15088fedb1e06b4d",
+        "stats": [
+          "Prefill: 88 tok in 556.083 ms (158.25 tok/s)",
+          "Decode : 13 tok in 152.267 ms (85.3764 tok/s, 11.7128 ms/tok)",
+          "Finish : stop"
+        ]
+      },
+      "match": true
+    },
+    {
+      "prompt": "Change only the return expression so an empty sequence yields None. Return the complete function without a code fence.\ndef last(seq):\n    return seq[-1]\n",
+      "row": {
+        "sha256": "c5b7f67d4837fce61977a92c667310c2e2b65047eb2b6200a4356accf11a85f5",
+        "stats": [
+          "Prefill: 78 tok in 496.902 ms (156.973 tok/s)",
+          "Decode : 14 tok in 104.68 ms (133.741 tok/s, 7.47713 ms/tok)",
+          "Finish : stop"
+        ]
+      },
+      "scalar": {
+        "sha256": "c5b7f67d4837fce61977a92c667310c2e2b65047eb2b6200a4356accf11a85f5",
+        "stats": [
+          "Prefill: 78 tok in 2036.62 ms (38.2988 tok/s)",
+          "Decode : 14 tok in 107.431 ms (130.316 tok/s, 7.67364 ms/tok)",
+          "Finish : stop"
+        ]
+      },
+      "match": true
+    },
+    {
+      "prompt": "Ada is three years older than Ben. In four years their ages add to 35. Give their present ages as two integers, older first.",
+      "scalar": {
+        "sha256": "6af22bf75ae2bacec31f5961520d3142345a9c765d1b2419a4f1d2ec36029f14",
+        "stats": [
+          "Prefill: 76 tok in 1981.24 ms (38.3599 tok/s)",
+          "Decode : 63 tok in 529.323 ms (119.02 tok/s, 8.40195 ms/tok)",
+          "Finish : length"
+        ]
+      },
+      "row": {
+        "sha256": "6af22bf75ae2bacec31f5961520d3142345a9c765d1b2419a4f1d2ec36029f14",
+        "stats": [
+          "Prefill: 76 tok in 498.457 ms (152.47 tok/s)",
+          "Decode : 63 tok in 531.411 ms (118.552 tok/s, 8.43509 ms/tok)",
+          "Finish : length"
+        ]
+      },
+      "match": true
+    }
+  ]
+}

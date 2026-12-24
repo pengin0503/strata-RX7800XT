@@ -1,0 +1,989 @@
+{
+  "head": "3d30a8817 + local Wave A/C",
+  "sha256": {
+    "base": "174b56e4dac90416cea37a16cf6aeb0b8a32e41710cf691349894a82ec04b070",
+    "depth": "68c623e04dd230b830e9b9b9510ef85f19644b8f39502fd2fb1f016193047efd",
+    "chat": "b5b9ad236b13642cc82b2fb29e7ce3a2379a97c3162bbe91654d9ef026510e73",
+    "fast": "eb8d253931c476d76355fa454f55bfc8f02b81952f091bce3eba4d68bce5d206",
+    "skip": "eb8d253931c476d76355fa454f55bfc8f02b81952f091bce3eba4d68bce5d206"
+  },
+  "depth": [
+    {
+      "run": "base-0-a",
+      "prompt": "次の案内を、日時と場所を変えずに自然な敬語に直してください。来週水曜の午後3時、北館の第2会議室で資料を渡すから、10分前に来て。",
+      "peak_bytes": [
+        15849762816,
+        24895488,
+        14432452608
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "fe5b01a5ac5b8a25810dbe8ab2d10714c8f41dda9d8c6bbc84af77cbd1b494c1",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=1 rounds=17 commit=0.0296456 ms/r",
+        "[KFD DFLASH2] rounds=17 (copy=8) | avg_accept=7.52941 tok/r | 49.2918 ms/r (draft=3.17297 verify=46.0878 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.7061 ms)",
+        "[VERIFY16] 11 rounds: median=45.7418 ms/r | min=45.5186 ms/r | max=46.2932 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 51 tok in 1481.95 ms (34.4142 tok/s)",
+        "Decode : 128 tok in 837.975 ms (152.749 tok/s, 6.54668 ms/tok)"
+      ]
+    },
+    {
+      "run": "depth-0-a",
+      "prompt": "次の案内を、日時と場所を変えずに自然な敬語に直してください。来週水曜の午後3時、北館の第2会議室で資料を渡すから、10分前に来て。",
+      "peak_bytes": [
+        15849766912,
+        24895488,
+        14432432128
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "fe5b01a5ac5b8a25810dbe8ab2d10714c8f41dda9d8c6bbc84af77cbd1b494c1",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=1 rounds=17 commit=0.0305955 ms/r",
+        "[KFD DFLASH2] rounds=17 (copy=8) | avg_accept=7.52941 tok/r | 49.454 ms/r (draft=3.17734 verify=46.2447 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.6068 ms)",
+        "[VERIFY16] 11 rounds: median=45.7614 ms/r | min=45.6366 ms/r | max=46.0404 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 51 tok in 1481.13 ms (34.4332 tok/s)",
+        "Decode : 128 tok in 840.735 ms (152.248 tok/s, 6.56824 ms/tok)"
+      ]
+    },
+    {
+      "run": "base-0-b",
+      "prompt": "次の案内を、日時と場所を変えずに自然な敬語に直してください。来週水曜の午後3時、北館の第2会議室で資料を渡すから、10分前に来て。",
+      "peak_bytes": [
+        15938695168,
+        24895488,
+        14377914368
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "fe5b01a5ac5b8a25810dbe8ab2d10714c8f41dda9d8c6bbc84af77cbd1b494c1",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=1 rounds=17 commit=0.0297056 ms/r",
+        "[KFD DFLASH2] rounds=17 (copy=8) | avg_accept=7.52941 tok/r | 49.9022 ms/r (draft=3.19544 verify=46.6756 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.843 ms)",
+        "[VERIFY16] 11 rounds: median=46.0334 ms/r | min=45.7683 ms/r | max=46.328 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 51 tok in 1484.27 ms (34.3604 tok/s)",
+        "Decode : 128 tok in 848.353 ms (150.881 tok/s, 6.62776 ms/tok)"
+      ]
+    },
+    {
+      "run": "depth-0-b",
+      "prompt": "次の案内を、日時と場所を変えずに自然な敬語に直してください。来週水曜の午後3時、北館の第2会議室で資料を渡すから、10分前に来て。",
+      "peak_bytes": [
+        15938691072,
+        24895488,
+        14403198976
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "fe5b01a5ac5b8a25810dbe8ab2d10714c8f41dda9d8c6bbc84af77cbd1b494c1",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=1 rounds=17 commit=0.0300612 ms/r",
+        "[KFD DFLASH2] rounds=17 (copy=8) | avg_accept=7.52941 tok/r | 49.6983 ms/r (draft=3.18265 verify=46.4841 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=46.4019 ms)",
+        "[VERIFY16] 11 rounds: median=46.2552 ms/r | min=45.777 ms/r | max=46.5887 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 51 tok in 1487.25 ms (34.2914 tok/s)",
+        "Decode : 128 tok in 844.887 ms (151.499 tok/s, 6.60068 ms/tok)"
+      ]
+    },
+    {
+      "run": "base-1-a",
+      "prompt": "Fix only the loop condition in this Python binary search. Explain why the last item is missed.\ndef find(a,x):\n    lo, hi = 0, len(a)-1\n    while lo < hi:\n        m=(lo+hi)//2\n        if a[m]==x: return m\n        if a[m]<x: lo=m+1\n        else: hi=m-1\n    return -1\n",
+      "peak_bytes": [
+        15938695168,
+        24895488,
+        14408081408
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "458bb7e5fe581e6166452d048e2150c7b00151c7e7d8b96d62b95b7a4b396bbd",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=6 rounds=25 commit=0.0298832 ms/r",
+        "[KFD DFLASH2] rounds=25 (copy=4) | avg_accept=5.12 tok/r | 53.0123 ms/r (draft=5.20306 verify=47.7773 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=47.2035 ms)",
+        "[VERIFY16] 11 rounds: median=47.2184 ms/r | min=46.8998 ms/r | max=49.28 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 88 tok in 2576.08 ms (34.1604 tok/s)",
+        "Decode : 128 tok in 1325.33 ms (96.58 tok/s, 10.3541 ms/tok)"
+      ]
+    },
+    {
+      "run": "depth-1-a",
+      "prompt": "Fix only the loop condition in this Python binary search. Explain why the last item is missed.\ndef find(a,x):\n    lo, hi = 0, len(a)-1\n    while lo < hi:\n        m=(lo+hi)//2\n        if a[m]==x: return m\n        if a[m]<x: lo=m+1\n        else: hi=m-1\n    return -1\n",
+      "peak_bytes": [
+        15849766912,
+        24895488,
+        14432395264
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "458bb7e5fe581e6166452d048e2150c7b00151c7e7d8b96d62b95b7a4b396bbd",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=6 rounds=25 commit=0.0290861 ms/r",
+        "[KFD DFLASH2] rounds=25 (copy=4) | avg_accept=5.12 tok/r | 53.0728 ms/r (draft=5.21691 verify=47.8253 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=46.7258 ms)",
+        "[VERIFY16] 11 rounds: median=47.1481 ms/r | min=46.6314 ms/r | max=47.4947 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 88 tok in 2572.93 ms (34.2023 tok/s)",
+        "Decode : 128 tok in 1326.83 ms (96.4702 tok/s, 10.3659 ms/tok)"
+      ]
+    },
+    {
+      "run": "base-1-b",
+      "prompt": "Fix only the loop condition in this Python binary search. Explain why the last item is missed.\ndef find(a,x):\n    lo, hi = 0, len(a)-1\n    while lo < hi:\n        m=(lo+hi)//2\n        if a[m]==x: return m\n        if a[m]<x: lo=m+1\n        else: hi=m-1\n    return -1\n",
+      "peak_bytes": [
+        15849771008,
+        24895488,
+        14237614080
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "458bb7e5fe581e6166452d048e2150c7b00151c7e7d8b96d62b95b7a4b396bbd",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=6 rounds=25 commit=0.0305132 ms/r",
+        "[KFD DFLASH2] rounds=25 (copy=4) | avg_accept=5.12 tok/r | 53.338 ms/r (draft=5.33648 verify=47.9694 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=47.4366 ms)",
+        "[VERIFY16] 11 rounds: median=47.2567 ms/r | min=46.8583 ms/r | max=47.5336 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 88 tok in 2581.25 ms (34.0921 tok/s)",
+        "Decode : 128 tok in 1333.47 ms (95.9904 tok/s, 10.4177 ms/tok)"
+      ]
+    },
+    {
+      "run": "depth-1-b",
+      "prompt": "Fix only the loop condition in this Python binary search. Explain why the last item is missed.\ndef find(a,x):\n    lo, hi = 0, len(a)-1\n    while lo < hi:\n        m=(lo+hi)//2\n        if a[m]==x: return m\n        if a[m]<x: lo=m+1\n        else: hi=m-1\n    return -1\n",
+      "peak_bytes": [
+        15849766912,
+        24895488,
+        14432452608
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "458bb7e5fe581e6166452d048e2150c7b00151c7e7d8b96d62b95b7a4b396bbd",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=6 rounds=25 commit=0.0296388 ms/r",
+        "[KFD DFLASH2] rounds=25 (copy=4) | avg_accept=5.12 tok/r | 53.1997 ms/r (draft=5.23362 verify=47.9349 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=47.1912 ms)",
+        "[VERIFY16] 11 rounds: median=47.1891 ms/r | min=46.9847 ms/r | max=49.5705 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 88 tok in 2581.16 ms (34.0931 tok/s)",
+        "Decode : 128 tok in 1330.01 ms (96.24 tok/s, 10.3907 ms/tok)"
+      ]
+    },
+    {
+      "run": "base-2-a",
+      "prompt": "A 240 metre train takes 30 seconds to pass a pole and 55 seconds to cross a bridge. How long is the bridge? Show your work.",
+      "peak_bytes": [
+        15849762816,
+        24895488,
+        14432448512
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "305608bad1264b128385c358667b79552889b19ddd8da816da777b32f65926e8",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=4 rounds=29 commit=0.0300722 ms/r",
+        "[KFD DFLASH2] rounds=29 (copy=0) | avg_accept=4.41379 tok/r | 52.2133 ms/r (draft=6.07699 verify=46.1046 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.3049 ms)",
+        "[VERIFY16] 11 rounds: median=45.3526 ms/r | min=44.962 ms/r | max=45.5466 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 33 tok in 953.586 ms (34.6062 tok/s)",
+        "Decode : 128 tok in 1514.2 ms (84.533 tok/s, 11.8297 ms/tok)"
+      ]
+    },
+    {
+      "run": "depth-2-a",
+      "prompt": "A 240 metre train takes 30 seconds to pass a pole and 55 seconds to cross a bridge. How long is the bridge? Show your work.",
+      "peak_bytes": [
+        15938695168,
+        24895488,
+        14395547648
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "305608bad1264b128385c358667b79552889b19ddd8da816da777b32f65926e8",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=4 rounds=29 commit=0.0296037 ms/r",
+        "[KFD DFLASH2] rounds=29 (copy=0) | avg_accept=4.41379 tok/r | 52.2962 ms/r (draft=6.08274 verify=46.1822 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.2965 ms)",
+        "[VERIFY16] 11 rounds: median=45.3338 ms/r | min=45.0569 ms/r | max=45.9314 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 33 tok in 954.851 ms (34.5604 tok/s)",
+        "Decode : 128 tok in 1516.61 ms (84.3989 tok/s, 11.8485 ms/tok)"
+      ]
+    },
+    {
+      "run": "base-2-b",
+      "prompt": "A 240 metre train takes 30 seconds to pass a pole and 55 seconds to cross a bridge. How long is the bridge? Show your work.",
+      "peak_bytes": [
+        15849766912,
+        24895488,
+        14432419840
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "305608bad1264b128385c358667b79552889b19ddd8da816da777b32f65926e8",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=4 rounds=29 commit=0.02944 ms/r",
+        "[KFD DFLASH2] rounds=29 (copy=0) | avg_accept=4.41379 tok/r | 52.7408 ms/r (draft=6.12797 verify=46.5819 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=46.0343 ms)",
+        "[VERIFY16] 11 rounds: median=45.851 ms/r | min=45.4563 ms/r | max=46.1104 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 33 tok in 959.767 ms (34.3834 tok/s)",
+        "Decode : 128 tok in 1529.5 ms (83.6875 tok/s, 11.9492 ms/tok)"
+      ]
+    },
+    {
+      "run": "depth-2-b",
+      "prompt": "A 240 metre train takes 30 seconds to pass a pole and 55 seconds to cross a bridge. How long is the bridge? Show your work.",
+      "peak_bytes": [
+        15849766912,
+        24895488,
+        14421659648
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "305608bad1264b128385c358667b79552889b19ddd8da816da777b32f65926e8",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=4 rounds=29 commit=0.0303382 ms/r",
+        "[KFD DFLASH2] rounds=29 (copy=0) | avg_accept=4.41379 tok/r | 52.5832 ms/r (draft=6.11301 verify=46.4385 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.3423 ms)",
+        "[VERIFY16] 11 rounds: median=45.7286 ms/r | min=45.4724 ms/r | max=45.8486 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 33 tok in 957.73 ms (34.4565 tok/s)",
+        "Decode : 128 tok in 1524.93 ms (83.9382 tok/s, 11.9135 ms/tok)"
+      ]
+    },
+    {
+      "run": "base-3-a",
+      "prompt": "Continue this CSV for twenty more days. Output CSV only.\ndate,site,reading\n2026-03-01,north,17\n2026-03-02,north,17\n2026-03-03,north,17\n2026-03-04,north,17\n",
+      "peak_bytes": [
+        15938695168,
+        24895488,
+        14371500032
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "82293b9612ad002a0afcd805a1bfc7a380110a9228c31c691ffc4845fd36f82d",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=0 rounds=24 commit=0.0300963 ms/r",
+        "[KFD DFLASH2] rounds=24 (copy=12) | avg_accept=5.33333 tok/r | 50.7731 ms/r (draft=3.11726 verify=47.6246 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=46.201 ms)",
+        "[VERIFY16] 11 rounds: median=46.3645 ms/r | min=46.1124 ms/r | max=46.7769 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 63 tok in 1833.37 ms (34.3629 tok/s)",
+        "Decode : 128 tok in 1218.57 ms (105.041 tok/s, 9.52009 ms/tok)"
+      ]
+    },
+    {
+      "run": "depth-3-a",
+      "prompt": "Continue this CSV for twenty more days. Output CSV only.\ndate,site,reading\n2026-03-01,north,17\n2026-03-02,north,17\n2026-03-03,north,17\n2026-03-04,north,17\n",
+      "peak_bytes": [
+        15849766912,
+        24895488,
+        14172422144
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "82293b9612ad002a0afcd805a1bfc7a380110a9228c31c691ffc4845fd36f82d",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=0 rounds=24 commit=0.0293755 ms/r",
+        "[KFD DFLASH2] rounds=24 (copy=12) | avg_accept=5.33333 tok/r | 50.7297 ms/r (draft=3.11952 verify=47.5798 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=46.1683 ms)",
+        "[VERIFY16] 11 rounds: median=46.4475 ms/r | min=46.2296 ms/r | max=46.6703 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 63 tok in 1834.53 ms (34.3412 tok/s)",
+        "Decode : 128 tok in 1217.53 ms (105.131 tok/s, 9.51194 ms/tok)"
+      ]
+    },
+    {
+      "run": "base-3-b",
+      "prompt": "Continue this CSV for twenty more days. Output CSV only.\ndate,site,reading\n2026-03-01,north,17\n2026-03-02,north,17\n2026-03-03,north,17\n2026-03-04,north,17\n",
+      "peak_bytes": [
+        15849766912,
+        24895488,
+        14185914368
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "82293b9612ad002a0afcd805a1bfc7a380110a9228c31c691ffc4845fd36f82d",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=0 rounds=24 commit=0.0306962 ms/r",
+        "[KFD DFLASH2] rounds=24 (copy=12) | avg_accept=5.33333 tok/r | 51.0446 ms/r (draft=3.12936 verify=47.8835 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=46.8702 ms)",
+        "[VERIFY16] 11 rounds: median=46.6717 ms/r | min=46.3252 ms/r | max=46.8313 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 63 tok in 1841.2 ms (34.2167 tok/s)",
+        "Decode : 128 tok in 1225.09 ms (104.482 tok/s, 9.57098 ms/tok)"
+      ]
+    },
+    {
+      "run": "depth-3-b",
+      "prompt": "Continue this CSV for twenty more days. Output CSV only.\ndate,site,reading\n2026-03-01,north,17\n2026-03-02,north,17\n2026-03-03,north,17\n2026-03-04,north,17\n",
+      "peak_bytes": [
+        15849766912,
+        24895488,
+        14275551232
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "82293b9612ad002a0afcd805a1bfc7a380110a9228c31c691ffc4845fd36f82d",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=0 rounds=24 commit=0.0314273 ms/r",
+        "[KFD DFLASH2] rounds=24 (copy=12) | avg_accept=5.33333 tok/r | 51.1785 ms/r (draft=3.12035 verify=48.0249 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=46.533 ms)",
+        "[VERIFY16] 11 rounds: median=46.6915 ms/r | min=46.4463 ms/r | max=46.8708 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 63 tok in 1843.47 ms (34.1748 tok/s)",
+        "Decode : 128 tok in 1228.3 ms (104.209 tok/s, 9.59609 ms/tok)"
+      ]
+    }
+  ],
+  "chat": [
+    {
+      "run": "chat-tree-0",
+      "prompt": "次の一文を引用符も含めてそのまま一度だけ転記してください。\n「北側の窓を開け、19時07分に記録を再開した。」\n転記結果：",
+      "stats": [
+        "[TREE] branch hits=0 rounds=3 commit=0.0297693 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=6.33333 tok/r | 50.9129 ms/r (draft=4.06894 verify=46.8098 [ACE overlap])",
+        "Prefill: 87 tok in 2550.94 ms (34.105 tok/s)",
+        "Decode : 19 tok in 152.754 ms (124.383 tok/s, 8.03969 ms/tok)",
+        "Token IDs: 5659 7355 49190 1169 186979 144265 7702 942 656 5858 3022 2323 1872 105054 2130 9386 9883 5972 99091 200008",
+        "Finish : stop"
+      ],
+      "output_sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880"
+    },
+    {
+      "run": "chat-tree-1",
+      "prompt": "Change only the return expression to avoid sharing the default list.\n```python\ndef add(x, xs=None):\n    return xs + [x]\n```\nCorrected function:\n```python\n",
+      "stats": [
+        "[TREE] branch hits=0 rounds=3 commit=0.0292713 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=0) | avg_accept=7 tok/r | 52.9475 ms/r (draft=6.13008 verify=46.7838 [ACE overlap])",
+        "Prefill: 84 tok in 2460.84 ms (34.1347 tok/s)",
+        "Decode : 21 tok in 158.858 ms (132.193 tok/s, 7.56468 ms/tok)",
+        "Token IDs: 1488 14343 198 1251 1208 2595 24 24668 14139 1960 277 677 330 25068 537 97135 584 612 100 1149 1488 200008",
+        "Finish : stop"
+      ],
+      "output_sha256": "8efcd717d711c89236eac7cb79dcb41c1eff9edaf6b6c494f59cbdd6d4d8f2fa"
+    },
+    {
+      "run": "chat-tree-2",
+      "prompt": "A bag holds 4 red and 6 blue beads. Two beads are drawn without replacement. Give the probability of two red beads as a reduced fraction and explain.",
+      "stats": [
+        "[TREE] branch hits=6 rounds=21 commit=0.0305306 ms/r",
+        "[KFD DFLASH2] rounds=21 (copy=1) | avg_accept=4.52381 tok/r | 53.4614 ms/r (draft=5.91127 verify=47.5182 [ACE overlap])",
+        "Prefill: 80 tok in 2337.74 ms (34.221 tok/s)",
+        "Decode : 95 tok in 1122.7 ms (84.6171 tok/s, 11.8179 ms/tok)",
+        "Token IDs: 954 6833 323 20633 1472 4242 89986 3905 19585 373 4568 442 15203 4664 103 30 2668 859 5996 20762 442 80446 84275 6470",
+        "Finish : length"
+      ],
+      "output_sha256": "cbfb0fc201065151b041b4f624ff9d2aa6e4683e0601a1cbdf14ce707b3a9503"
+    },
+    {
+      "run": "chat-tree-3",
+      "prompt": "次の案内を、日時と場所を変えずに自然な敬語に直してください。来週水曜の午後3時、北館の第2会議室で資料を渡すから、10分前に来て。",
+      "stats": [
+        "[TREE] branch hits=1 rounds=12 commit=0.0295688 ms/r",
+        "[KFD DFLASH2] rounds=12 (copy=2) | avg_accept=2.83333 tok/r | 52.5329 ms/r (draft=5.16169 verify=47.34 [ACE overlap])",
+        "Prefill: 97 tok in 2850.07 ms (34.0342 tok/s)",
+        "Decode : 34 tok in 630.411 ms (53.9331 tok/s, 18.5415 ms/tok)",
+        "Token IDs: 3208 42640 4556 87911 64491 177604 31 5858 942 7355 50697 1169 4838 30 92743 16612 30413 26346 32213 693 42595 97672 48600 2019",
+        "Finish : stop"
+      ],
+      "output_sha256": "40a37af63a12f15865f2e61b3f2fcbe7edeb46eba070fee5a9ef180a95dc0425"
+    },
+    {
+      "run": "chat-tree-4",
+      "prompt": "Fix only the loop condition in this Python binary search. Explain why the last item is missed.\ndef find(a,x):\n    lo, hi = 0, len(a)-1\n    while lo < hi:\n        m=(lo+hi)//2\n        if a[m]==x: return m\n        if a[m]<x: lo=m+1\n        else: hi=m-1\n    return -1\n",
+      "stats": [
+        "[TREE] branch hits=10 rounds=22 commit=0.029585 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=0) | avg_accept=4.31818 tok/r | 55.8865 ms/r (draft=6.37874 verify=49.4764 [ACE overlap])",
+        "Prefill: 134 tok in 3956.22 ms (33.8707 tok/s)",
+        "Decode : 95 tok in 1229.52 ms (77.266 tok/s, 12.9423 ms/tok)",
+        "Token IDs: 954 9329 7113 1632 8988 1090 440 15865 30642 373 10786 26 1573 2036 446 1632 8988 1090 5475 15865 30642 1574 442 17375",
+        "Finish : length"
+      ],
+      "output_sha256": "1e5672512a488923e39ae75e946bd04ec868a9f46afe049cfe7203a7d94b9497"
+    },
+    {
+      "run": "chat-tree-5",
+      "prompt": "A 240 metre train takes 30 seconds to pass a pole and 55 seconds to cross a bridge. How long is the bridge? Show your work.",
+      "stats": [
+        "[TREE] branch hits=1 rounds=18 commit=0.0297157 ms/r",
+        "[KFD DFLASH2] rounds=18 (copy=2) | avg_accept=5.27778 tok/r | 53.2995 ms/r (draft=5.52907 verify=47.7395 [ACE overlap])",
+        "Prefill: 79 tok in 2317.67 ms (34.0859 tok/s)",
+        "Decode : 95 tok in 959.409 ms (99.0192 tok/s, 10.099 ms/tok)",
+        "Token IDs: 442 21219 105693 22 27019 323 9394 319 220 10968 55319 198 22 6715 328 2107 262 21039 319 220 1028 9646 198 22",
+        "Finish : length"
+      ],
+      "output_sha256": "5849bc22183e7035be1f9bca3b2428cb92673f3559e513798a548862c11e0c78"
+    },
+    {
+      "run": "fast-tree-0",
+      "prompt": "次の一文を引用符も含めてそのまま一度だけ転記してください。\n「北側の窓を開け、19時07分に記録を再開した。」\n転記結果：",
+      "stats": [
+        "[TREE] branch hits=0 rounds=3 commit=0.029903 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=6.33333 tok/r | 50.7457 ms/r (draft=4.11479 verify=46.5975 [ACE overlap])",
+        "Prefill: 87 tok in 241.573 ms (360.139 tok/s)",
+        "Decode : 19 tok in 152.241 ms (124.802 tok/s, 8.01266 ms/tok)",
+        "Token IDs: 5659 7355 49190 1169 186979 144265 7702 942 656 5858 3022 2323 1872 105054 2130 9386 9883 5972 99091 200008",
+        "Finish : stop"
+      ],
+      "output_sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880"
+    },
+    {
+      "run": "fast-tree-1",
+      "prompt": "Change only the return expression to avoid sharing the default list.\n```python\ndef add(x, xs=None):\n    return xs + [x]\n```\nCorrected function:\n```python\n",
+      "stats": [
+        "[TREE] branch hits=0 rounds=3 commit=0.0295087 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=0) | avg_accept=7 tok/r | 52.8482 ms/r (draft=6.16999 verify=46.6446 [ACE overlap])",
+        "Prefill: 84 tok in 241.522 ms (347.794 tok/s)",
+        "Decode : 21 tok in 158.552 ms (132.449 tok/s, 7.55009 ms/tok)",
+        "Token IDs: 1488 14343 198 1251 1208 2595 24 24668 14139 1960 277 677 330 25068 537 97135 584 612 100 1149 1488 200008",
+        "Finish : stop"
+      ],
+      "output_sha256": "8efcd717d711c89236eac7cb79dcb41c1eff9edaf6b6c494f59cbdd6d4d8f2fa"
+    },
+    {
+      "run": "fast-tree-2",
+      "prompt": "A bag holds 4 red and 6 blue beads. Two beads are drawn without replacement. Give the probability of two red beads as a reduced fraction and explain.",
+      "stats": [
+        "[TREE] branch hits=6 rounds=21 commit=0.0305335 ms/r",
+        "[KFD DFLASH2] rounds=21 (copy=1) | avg_accept=4.52381 tok/r | 53.4938 ms/r (draft=5.9084 verify=47.5529 [ACE overlap])",
+        "Prefill: 80 tok in 198.471 ms (403.081 tok/s)",
+        "Decode : 95 tok in 1123.39 ms (84.5657 tok/s, 11.8251 ms/tok)",
+        "Token IDs: 954 6833 323 20633 1472 4242 89986 3905 19585 373 4568 442 15203 4664 103 30 2668 859 5996 20762 442 80446 84275 6470",
+        "Finish : length"
+      ],
+      "output_sha256": "cbfb0fc201065151b041b4f624ff9d2aa6e4683e0601a1cbdf14ce707b3a9503"
+    },
+    {
+      "run": "fast-tree-3",
+      "prompt": "次の案内を、日時と場所を変えずに自然な敬語に直してください。来週水曜の午後3時、北館の第2会議室で資料を渡すから、10分前に来て。",
+      "stats": [
+        "[TREE] branch hits=1 rounds=12 commit=0.0296899 ms/r",
+        "[KFD DFLASH2] rounds=12 (copy=2) | avg_accept=2.83333 tok/r | 52.1876 ms/r (draft=5.14404 verify=47.0113 [ACE overlap])",
+        "Prefill: 97 tok in 267.75 ms (362.278 tok/s)",
+        "Decode : 34 tok in 626.267 ms (54.2899 tok/s, 18.4196 ms/tok)",
+        "Token IDs: 3208 42640 4556 87911 64491 177604 31 5858 942 7355 50697 1169 4838 30 92743 16612 30413 26346 32213 693 42595 97672 48600 2019",
+        "Finish : stop"
+      ],
+      "output_sha256": "40a37af63a12f15865f2e61b3f2fcbe7edeb46eba070fee5a9ef180a95dc0425"
+    },
+    {
+      "run": "fast-tree-4",
+      "prompt": "Fix only the loop condition in this Python binary search. Explain why the last item is missed.\ndef find(a,x):\n    lo, hi = 0, len(a)-1\n    while lo < hi:\n        m=(lo+hi)//2\n        if a[m]==x: return m\n        if a[m]<x: lo=m+1\n        else: hi=m-1\n    return -1\n",
+      "stats": [
+        "[TREE] branch hits=11 rounds=22 commit=0.0291105 ms/r",
+        "[KFD DFLASH2] rounds=22 (copy=0) | avg_accept=4.31818 tok/r | 55.4944 ms/r (draft=6.36574 verify=49.098 [ACE overlap])",
+        "Prefill: 134 tok in 373.484 ms (358.783 tok/s)",
+        "Decode : 95 tok in 1220.89 ms (77.8122 tok/s, 12.8514 ms/tok)",
+        "Token IDs: 954 9329 7113 1632 8988 1090 440 15865 30642 373 10786 26 1573 2036 446 1632 8988 1090 5475 15865 30642 1574 442 17375",
+        "Finish : length"
+      ],
+      "output_sha256": "3b5abce4084a14ab597624be0b48b288906e0c70c084f193722931e131b37311"
+    },
+    {
+      "run": "fast-tree-5",
+      "prompt": "A 240 metre train takes 30 seconds to pass a pole and 55 seconds to cross a bridge. How long is the bridge? Show your work.",
+      "stats": [
+        "[TREE] branch hits=1 rounds=18 commit=0.0312685 ms/r",
+        "[KFD DFLASH2] rounds=18 (copy=1) | avg_accept=5.27778 tok/r | 53.6185 ms/r (draft=6.02712 verify=47.5589 [ACE overlap])",
+        "Prefill: 79 tok in 197.975 ms (399.041 tok/s)",
+        "Decode : 95 tok in 965.142 ms (98.4311 tok/s, 10.1594 ms/tok)",
+        "Token IDs: 442 21219 105693 22 27019 323 9394 319 220 10968 55319 198 22 6715 328 2107 262 21039 319 220 1028 9646 198 22",
+        "Finish : length"
+      ],
+      "output_sha256": "5849bc22183e7035be1f9bca3b2428cb92673f3559e513798a548862c11e0c78"
+    },
+    {
+      "run": "skip-tree-0",
+      "prompt": "次の一文を引用符も含めてそのまま一度だけ転記してください。\n「北側の窓を開け、19時07分に記録を再開した。」\n転記結果：",
+      "stats": [
+        "[TREE] branch hits=0 rounds=3 commit=0.029916 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=6.33333 tok/r | 50.8589 ms/r (draft=4.08504 verify=46.7402 [ACE overlap])",
+        "Prefill: 87 tok in 2316.88 ms (37.5505 tok/s)",
+        "Decode : 19 tok in 152.585 ms (124.521 tok/s, 8.03076 ms/tok)",
+        "Token IDs: 5659 7355 49190 1169 186979 144265 7702 942 656 5858 3022 2323 1872 105054 2130 9386 9883 5972 99091 200008",
+        "Finish : stop"
+      ],
+      "output_sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880"
+    },
+    {
+      "run": "skip-tree-1",
+      "prompt": "Change only the return expression to avoid sharing the default list.\n```python\ndef add(x, xs=None):\n    return xs + [x]\n```\nCorrected function:\n```python\n",
+      "stats": [
+        "[TREE] branch hits=0 rounds=3 commit=0.0294853 ms/r",
+        "[KFD DFLASH2] rounds=3 (copy=0) | avg_accept=7 tok/r | 52.7397 ms/r (draft=6.10859 verify=46.5965 [ACE overlap])",
+        "Prefill: 84 tok in 2233.37 ms (37.6112 tok/s)",
+        "Decode : 21 tok in 158.234 ms (132.715 tok/s, 7.53497 ms/tok)",
+        "Token IDs: 1488 14343 198 1251 1208 2595 24 24668 14139 1960 277 677 330 25068 537 97135 584 612 100 1149 1488 200008",
+        "Finish : stop"
+      ],
+      "output_sha256": "8efcd717d711c89236eac7cb79dcb41c1eff9edaf6b6c494f59cbdd6d4d8f2fa"
+    },
+    {
+      "run": "skip-tree-2",
+      "prompt": "A bag holds 4 red and 6 blue beads. Two beads are drawn without replacement. Give the probability of two red beads as a reduced fraction and explain.",
+      "stats": [
+        "[TREE] branch hits=6 rounds=21 commit=0.0294885 ms/r",
+        "[KFD DFLASH2] rounds=21 (copy=1) | avg_accept=4.52381 tok/r | 53.513 ms/r (draft=5.91742 verify=47.5647 [ACE overlap])",
+        "Prefill: 80 tok in 2125.01 ms (37.6468 tok/s)",
+        "Decode : 95 tok in 1123.79 ms (84.5354 tok/s, 11.8294 ms/tok)",
+        "Token IDs: 954 6833 323 20633 1472 4242 89986 3905 19585 373 4568 442 15203 4664 103 30 2668 859 5996 20762 442 80446 84275 6470",
+        "Finish : length"
+      ],
+      "output_sha256": "cbfb0fc201065151b041b4f624ff9d2aa6e4683e0601a1cbdf14ce707b3a9503"
+    },
+    {
+      "run": "chat-off-0",
+      "prompt": "次の一文を引用符も含めてそのまま一度だけ転記してください。\n「北側の窓を開け、19時07分に記録を再開した。」\n転記結果：",
+      "stats": [
+        "Prefill: 87 tok in 2506.33 ms (34.7121 tok/s)",
+        "Decode : 19 tok in 554.996 ms (34.2345 tok/s, 29.2103 ms/tok)",
+        "Token IDs: 5659 7355 49190 1169 186979 144265 7702 942 656 5858 3022 2323 1872 105054 2130 9386 9883 5972 99091 200008",
+        "Finish : stop"
+      ],
+      "output_sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880"
+    },
+    {
+      "run": "fast-off-0",
+      "prompt": "次の一文を引用符も含めてそのまま一度だけ転記してください。\n「北側の窓を開け、19時07分に記録を再開した。」\n転記結果：",
+      "stats": [
+        "Prefill: 87 tok in 387.723 ms (224.387 tok/s)",
+        "Decode : 19 tok in 554.948 ms (34.2375 tok/s, 29.2078 ms/tok)",
+        "Token IDs: 5659 7355 49190 1169 186979 144265 7702 942 656 5858 3022 2323 1872 105054 2130 9386 9883 5972 99091 200008",
+        "Finish : stop"
+      ],
+      "output_sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880"
+    },
+    {
+      "run": "chat-on-0",
+      "prompt": "次の一文を引用符も含めてそのまま一度だけ転記してください。\n「北側の窓を開け、19時07分に記録を再開した。」\n転記結果：",
+      "stats": [
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=6.33333 tok/r | 50.684 ms/r (draft=4.05307 verify=46.6296 [ACE overlap])",
+        "Prefill: 87 tok in 2552.36 ms (34.0861 tok/s)",
+        "Decode : 19 tok in 152.066 ms (124.946 tok/s, 8.00348 ms/tok)",
+        "Token IDs: 5659 7355 49190 1169 186979 144265 7702 942 656 5858 3022 2323 1872 105054 2130 9386 9883 5972 99091 200008",
+        "Finish : stop"
+      ],
+      "output_sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880"
+    },
+    {
+      "run": "fast-on-0",
+      "prompt": "次の一文を引用符も含めてそのまま一度だけ転記してください。\n「北側の窓を開け、19時07分に記録を再開した。」\n転記結果：",
+      "stats": [
+        "[KFD DFLASH2] rounds=3 (copy=1) | avg_accept=6.33333 tok/r | 50.5465 ms/r (draft=4.07007 verify=46.4751 [ACE overlap])",
+        "Prefill: 87 tok in 385.822 ms (225.493 tok/s)",
+        "Decode : 19 tok in 151.656 ms (125.284 tok/s, 7.98188 ms/tok)",
+        "Token IDs: 5659 7355 49190 1169 186979 144265 7702 942 656 5858 3022 2323 1872 105054 2130 9386 9883 5972 99091 200008",
+        "Finish : stop"
+      ],
+      "output_sha256": "8e7adf954bb7c81649a8a5d01fe9616ef9406c0b282ab03484ecc09351e33880"
+    }
+  ],
+  "quality": [
+    {
+      "case": "0",
+      "forced": [
+        5659,
+        7355,
+        49190,
+        1169,
+        186979,
+        144265,
+        7702,
+        942,
+        656,
+        5858,
+        3022,
+        2323,
+        1872,
+        105054,
+        2130,
+        9386
+      ],
+      "skip": {
+        "identical": 17,
+        "argmax": 17,
+        "mean": 0.0,
+        "peak": 0.0
+      },
+      "fast": {
+        "identical": 0,
+        "argmax": 17,
+        "mean": 1.8752730369107742e-07,
+        "peak": 2.087014608574397e-06
+      }
+    },
+    {
+      "case": "1",
+      "forced": [
+        1488,
+        14343,
+        198,
+        1251,
+        1208,
+        2595,
+        24,
+        24668,
+        14139,
+        1960,
+        277,
+        677,
+        330,
+        25068,
+        537,
+        97135
+      ],
+      "skip": {
+        "identical": 17,
+        "argmax": 17,
+        "mean": 0.0,
+        "peak": 0.0
+      },
+      "fast": {
+        "identical": 0,
+        "argmax": 17,
+        "mean": 0.000156299982828177,
+        "peak": 0.0025803986521396025
+      }
+    },
+    {
+      "case": "2",
+      "forced": [
+        954,
+        6833,
+        323,
+        20633,
+        1472,
+        4242,
+        89986,
+        3905,
+        19585,
+        373,
+        4568,
+        442,
+        15203,
+        4664,
+        103,
+        30
+      ],
+      "skip": {
+        "identical": 17,
+        "argmax": 17,
+        "mean": 0.0,
+        "peak": 0.0
+      },
+      "fast": {
+        "identical": 0,
+        "argmax": 17,
+        "mean": 0.00023971554557618342,
+        "peak": 0.003841125374877734
+      }
+    },
+    {
+      "case": "3",
+      "forced": [
+        3208,
+        42640,
+        4556,
+        87911,
+        64491,
+        177604,
+        31,
+        5858,
+        942,
+        7355,
+        50697,
+        1169,
+        4838,
+        30,
+        92743,
+        16612
+      ],
+      "skip": {
+        "identical": 17,
+        "argmax": 17,
+        "mean": 0.0,
+        "peak": 0.0
+      },
+      "fast": {
+        "identical": 0,
+        "argmax": 17,
+        "mean": 0.00031706492787634286,
+        "peak": 0.0046100414035925245
+      }
+    },
+    {
+      "case": "4",
+      "forced": [
+        954,
+        9329,
+        7113,
+        1632,
+        8988,
+        1090,
+        440,
+        15865,
+        30642,
+        373,
+        10786,
+        26,
+        1573,
+        2036,
+        446,
+        1632
+      ],
+      "skip": {
+        "identical": 17,
+        "argmax": 17,
+        "mean": 0.0,
+        "peak": 0.0
+      },
+      "fast": {
+        "identical": 0,
+        "argmax": 17,
+        "mean": 0.00788705552887381,
+        "peak": 0.06935719473193765
+      }
+    },
+    {
+      "case": "5",
+      "forced": [
+        442,
+        21219,
+        105693,
+        22,
+        27019,
+        323,
+        9394,
+        319,
+        220,
+        10968,
+        55319,
+        198,
+        22,
+        6715,
+        328,
+        2107
+      ],
+      "skip": {
+        "identical": 17,
+        "argmax": 17,
+        "mean": 0.0,
+        "peak": 0.0
+      },
+      "fast": {
+        "identical": 0,
+        "argmax": 17,
+        "mean": 0.00024064378834337292,
+        "peak": 0.0030749940407745788
+      }
+    },
+    {
+      "case": "needle_early",
+      "found": true,
+      "stats": [
+        "Prefill: 365 tok in 1048.67 ms (348.059 tok/s)",
+        "Decode : 10 tok in 178.936 ms (55.8859 tok/s, 17.8936 ms/tok)",
+        "Finish : stop"
+      ]
+    },
+    {
+      "case": "needle_middle",
+      "found": true,
+      "stats": [
+        "Prefill: 699 tok in 2224.22 ms (314.268 tok/s)",
+        "Decode : 8 tok in 72.7485 ms (109.968 tok/s, 9.09356 ms/tok)",
+        "Finish : stop"
+      ]
+    },
+    {
+      "case": "needle_late",
+      "found": true,
+      "stats": [
+        "Prefill: 567 tok in 1755.23 ms (323.034 tok/s)",
+        "Decode : 8 tok in 197.646 ms (40.4764 tok/s, 24.7058 ms/tok)",
+        "Finish : stop"
+      ]
+    },
+    {
+      "case": "needle_early",
+      "variant": "skip",
+      "peak_bytes": [
+        15849766912,
+        24895488,
+        14432452608
+      ],
+      "found": true,
+      "stats": [
+        "Prefill: 365 tok in 10107.5 ms (36.1117 tok/s)",
+        "Decode : 10 tok in 178.852 ms (55.9123 tok/s, 17.8852 ms/tok)",
+        "Finish : stop"
+      ]
+    },
+    {
+      "case": "needle_middle",
+      "variant": "skip",
+      "peak_bytes": [
+        15849766912,
+        24895488,
+        14432464896
+      ],
+      "found": true,
+      "stats": [
+        "Prefill: 699 tok in 20370.9 ms (34.3136 tok/s)",
+        "Decode : 8 tok in 72.8798 ms (109.77 tok/s, 9.10998 ms/tok)",
+        "Finish : stop"
+      ]
+    },
+    {
+      "case": "needle_late",
+      "variant": "skip",
+      "peak_bytes": [
+        15849766912,
+        24895488,
+        14432477184
+      ],
+      "found": true,
+      "stats": [
+        "Prefill: 567 tok in 16236.6 ms (34.9212 tok/s)",
+        "Decode : 8 tok in 199.646 ms (40.0709 tok/s, 24.9558 ms/tok)",
+        "Finish : stop"
+      ]
+    }
+  ],
+  "raw_replay": [
+    {
+      "run": "skip-0-a",
+      "prompt": "次の案内を、日時と場所を変えずに自然な敬語に直してください。来週水曜の午後3時、北館の第2会議室で資料を渡すから、10分前に来て。",
+      "peak_bytes": [
+        15849766912,
+        24895488,
+        14081069056
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "fe5b01a5ac5b8a25810dbe8ab2d10714c8f41dda9d8c6bbc84af77cbd1b494c1",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=1 rounds=17 commit=0.0315067 ms/r",
+        "[KFD DFLASH2] rounds=17 (copy=8) | avg_accept=7.52941 tok/r | 50.1924 ms/r (draft=3.22159 verify=46.9378 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=46.2632 ms)",
+        "[VERIFY16] 11 rounds: median=46.5415 ms/r | min=46.3552 ms/r | max=46.9905 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 51 tok in 1355.71 ms (37.6186 tok/s)",
+        "Decode : 128 tok in 853.288 ms (150.008 tok/s, 6.66631 ms/tok)"
+      ]
+    },
+    {
+      "run": "skip-1-a",
+      "prompt": "Fix only the loop condition in this Python binary search. Explain why the last item is missed.\ndef find(a,x):\n    lo, hi = 0, len(a)-1\n    while lo < hi:\n        m=(lo+hi)//2\n        if a[m]==x: return m\n        if a[m]<x: lo=m+1\n        else: hi=m-1\n    return -1\n",
+      "peak_bytes": [
+        15849766912,
+        24895488,
+        14432464896
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "458bb7e5fe581e6166452d048e2150c7b00151c7e7d8b96d62b95b7a4b396bbd",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=6 rounds=25 commit=0.0310234 ms/r",
+        "[KFD DFLASH2] rounds=25 (copy=4) | avg_accept=5.12 tok/r | 53.6187 ms/r (draft=5.41614 verify=48.17 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=47.2523 ms)",
+        "[VERIFY16] 11 rounds: median=47.4663 ms/r | min=47.2212 ms/r | max=47.8304 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 88 tok in 2351.89 ms (37.4168 tok/s)",
+        "Decode : 128 tok in 1340.48 ms (95.4878 tok/s, 10.4725 ms/tok)"
+      ]
+    },
+    {
+      "run": "skip-2-a",
+      "prompt": "A 240 metre train takes 30 seconds to pass a pole and 55 seconds to cross a bridge. How long is the bridge? Show your work.",
+      "peak_bytes": [
+        15938695168,
+        24895488,
+        14337724416
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "305608bad1264b128385c358667b79552889b19ddd8da816da777b32f65926e8",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=4 rounds=29 commit=0.0301761 ms/r",
+        "[KFD DFLASH2] rounds=29 (copy=0) | avg_accept=4.41379 tok/r | 53.0519 ms/r (draft=6.15494 verify=46.8655 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.6838 ms)",
+        "[VERIFY16] 11 rounds: median=45.915 ms/r | min=45.7216 ms/r | max=46.1398 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 33 tok in 874.723 ms (37.7262 tok/s)",
+        "Decode : 128 tok in 1538.52 ms (83.1968 tok/s, 12.0197 ms/tok)"
+      ]
+    },
+    {
+      "run": "skip-3-a",
+      "prompt": "Continue this CSV for twenty more days. Output CSV only.\ndate,site,reading\n2026-03-01,north,17\n2026-03-02,north,17\n2026-03-03,north,17\n2026-03-04,north,17\n",
+      "peak_bytes": [
+        15938695168,
+        24895488,
+        14348189696
+      ],
+      "swap": [
+        "pswpin 0",
+        "pswpout 0"
+      ],
+      "output_sha256": "82293b9612ad002a0afcd805a1bfc7a380110a9228c31c691ffc4845fd36f82d",
+      "stats": [
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=0 rounds=24 commit=0.0303691 ms/r",
+        "[KFD DFLASH2] rounds=24 (copy=12) | avg_accept=5.33333 tok/r | 51.3097 ms/r (draft=3.14004 verify=48.1381 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=46.7951 ms)",
+        "[VERIFY16] 11 rounds: median=46.7774 ms/r | min=46.5411 ms/r | max=47.0069 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 63 tok in 1679.41 ms (37.5131 tok/s)",
+        "Decode : 128 tok in 1231.45 ms (103.942 tok/s, 9.6207 ms/tok)"
+      ]
+    }
+  ]
+}

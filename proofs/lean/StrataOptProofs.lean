@@ -2181,8 +2181,8 @@ theorem glimmer_wave3_iq3xxs_fdot2_lut_sound :
   - Mapping `lane < 32` to `(kb_off = lane / 8, ib32 = lane % 8)` is a strict bijection
     `{0..3} × {0..7} ↔ {0..31}`, covering `4` `block_iq3_xxs` (`1,024` weights) per Wave32 iteration.
   - For all 4-bit sign masks `s4 < 16`, `ones = (s4 * 0x00204081) &&& 0x01010101` places bit `j`
-    of `s4` into byte `j` bit `0` (`j ∈ {0,1,2,3}`), and for any nonzero byte `g_j ∈ [1..15]`,
-    `((g_j ^^^ 0xFF) + 1) = 256 - g_j ∈ [241..255] ≤ 255` produces ZERO inter-byte carry,
+    of `s4` into byte `j` bit `0` (`j ∈ {0,1,2,3}`), and for any nonzero byte `g_j ∈ [1..127]`,
+    `((g_j ^^^ 0xFF) + 1) = 256 - g_j ∈ [129..255] ≤ 255` produces ZERO inter-byte carry,
     making `(g ^^^ (ones * 0xFF)) + ones` an exact 3-op branchless 4-byte 2's-complement negation.
 -/
 theorem glimmer_wave4_swar_sign_negate_exact :
@@ -2192,7 +2192,7 @@ theorem glimmer_wave4_swar_sign_negate_exact :
       ((ones >>> 8) &&& 0xFF) = ((s4.val >>> 1) &&& 1) ∧
       ((ones >>> 16) &&& 0xFF) = ((s4.val >>> 2) &&& 1) ∧
       ((ones >>> 24) &&& 0xFF) = ((s4.val >>> 3) &&& 1)) ∧
-    (∀ g : Fin 15,
+    (∀ g : Fin 127,
       let v := g.val + 1
       let neg := (v ^^^ 0xFF) + 1
       neg = 256 - v ∧ neg ≤ 255) := by

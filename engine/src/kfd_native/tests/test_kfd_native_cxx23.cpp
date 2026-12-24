@@ -1,4 +1,6 @@
 #include "glimmer_kfd_pipeline.hpp"
+#include "kfd_tree.hpp"
+#include "../glimmer/glimmer_chat_template.hpp"
 #include "hsaco_elf_loader.hpp"
 #include "kfd_driver.hpp"
 #include "kfd_ioctl_abi.hpp"
@@ -168,7 +170,93 @@ static void test_pm4_ib_and_sdma6_packets() {
     assert(fill_mem[4] == 4095u);
 }
 
+static void test_tree16() {
+    using namespace strata::glimmer::df2_tree;
+    int32_t ids[15][16]{}, primary[15]{}, target[16]{};
+    float scores[15][16]{};
+    for (int i = 0; i < 15; ++i) {
+        for (int j = 0; j < 16; ++j) {
+            ids[i][j] = 100 * (i + 1) + j;
+            scores[i][j] = -50.f * static_cast<float>(j);
+        }
+        primary[i] = ids[i][0];
+        target[i] = primary[i];
+    }
+    auto chain = build_draft_tree(9, primary, ids, scores, 6.f);
+    KFD_CHECK(validate_tree_invariants(chain));
+    KFD_CHECK(chain.tokens == build_chain_tree16(9, primary).tokens);
+    KFD_CHECK(verify_zero_entropy_tree16_greedy(chain, target).accepted_len == 16);
+    scores[0][1] = 0.f;
+    KFD_CHECK(build_draft_tree(9, primary, ids, scores, 5.f).tokens == chain.tokens);
+    const auto tree = build_draft_tree(9, primary, ids, scores, 2.f);
+    KFD_CHECK(validate_tree_invariants(tree));
+    KFD_CHECK(tree.num_nodes == 16);
+    for (int i = 0; i < 16; ++i) target[i] = 100 * (tree.depth[i] + 1);
+    target[0] = 101;
+    const auto path = verify_zero_entropy_tree16_greedy(tree, target);
+    KFD_CHECK(path.accepted_len >= 3);
+    KFD_CHECK(path.accepted_tokens[0] == 101);
+    KFD_CHECK(path.accepted_node_indices[1] > 1);
+    for (unsigned i = 1; i < path.accepted_len; ++i)
+        KFD_CHECK(tree.parent[path.accepted_node_indices[i]] == path.accepted_node_indices[i-1]);
+    target[0] = 777;
+    KFD_CHECK(verify_zero_entropy_tree16_greedy(tree, target).accepted_len == 1);
+}
+
+// Model the physical write-before-attention ordering, including padding.
+// Every visible key must still name its absolute position after a wrap.
+static void test_prompt_ring() {
+    constexpr int window = 2048;
+    for (bool tree : {false, true}) {
+        for (int n : {2047, 2048, 2049, 2056, 2063, 2064, 2065, 4133}) {
+            for (int spare : {0, 16}) {
+                const int ctx = n + spare;
+                std::vector<int> ring(prompt_kv_capacity(window, ctx), -1);
+                const auto cap = static_cast<int>(ring.size());
+                for (int pos = 0; pos < n;) {
+                    const int live = parallel_prompt_rows(n - pos, ctx - pos, tree);
+                    const int width = live == 1 ? 1 : prompt_tile_width(live);
+                    KFD_CHECK(live > 0 && live <= width && pos + width <= ctx);
+                    KFD_CHECK(live == width || (tree && pos + live == n));
+                    for (int j = 0; j < width; ++j) ring[(pos + j) % cap] = pos + j;
+                    for (int key = std::max(0, pos + 1 - window); key < pos + live; ++key)
+                        KFD_CHECK(ring[key % cap] == key);
+                    pos += live;
+                }
+            }
+        }
+    }
+}
+
 int main() {
+    test_prompt_ring();
+    using T = strata::glimmer::SpecialTokens;
+    constexpr int32_t reply[]{12, T::kEom, 13, T::kEot, 14, T::kEos};
+    static_assert(T::through_stop(reply) == 4);
+    static_assert(T::through_stop(std::span(reply).first(3)) == 3);
+    static_assert(T::through_stop(std::span(reply).last(1)) == 1);
+    static_assert(T::through_stop({}) == 0);
+    // Linear KV stores must never wrap over the prefix needed by row zero.
+    static_assert(prefill_rows(16, 2032, 2048, false) == 16);
+    static_assert(prefill_rows(16, 2033, 2048, false) == 1);
+    static_assert(prefill_rows(15, 0, 2048, false) == 1);
+    static_assert(prefill_rows(17, 2048, 2048, true) == 16);
+    static_assert(prefill_rows(7, 2048, 2048, true) == 7);
+    static_assert(prefill_rows(1, 0, 2048, true) == 1);
+    static_assert(parallel_prompt_rows(32, 32, false) == 16);
+    static_assert(parallel_prompt_rows(16, 16, true) == 16);
+    static_assert(parallel_prompt_rows(15, 15, true) == 1);
+    static_assert(parallel_prompt_rows(15, 16, true) == 15);
+    static_assert(parallel_prompt_rows(15, 16, false) == 1);
+    static_assert(parallel_prompt_rows(3, 16, true) == 1);
+    static_assert(parallel_prompt_rows(7, 8, true) == 7);
+    static_assert(parallel_prompt_rows(7, 7, true) == 1);
+    static_assert(parallel_prompt_rows(9, 15, true) == 1);
+    static_assert(prompt_tile_width(4) == 8 && prompt_tile_width(8) == 8);
+    static_assert(prompt_tile_width(9) == 16 && prompt_tile_width(16) == 16);
+    static_assert(prompt_kv_capacity(2048, 2048) == 2048);
+    static_assert(prompt_kv_capacity(2048, 4096) >= 2048 + 15);
+    test_tree16();
     test_cwsr_rx7800xt();
     test_vram_arena_zero_swap_cap();
     test_elf64_loader_and_relocations();

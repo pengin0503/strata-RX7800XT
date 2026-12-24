@@ -45,6 +45,14 @@ struct SpecialTokens {
   [[nodiscard]] static constexpr bool is_stop_token(int32_t id) noexcept {
     return id == kEos || id == kEot;
   }
+
+  // Keep the first stop ID for accounting, discard the rest of a verified block.
+  [[nodiscard]] static constexpr size_t through_stop(std::span<const int32_t> ids) noexcept {
+    for (size_t i = 0; i < ids.size(); ++i) {
+      if (is_stop_token(ids[i])) return i + 1;
+    }
+    return ids.size();
+  }
 };
 
 struct SamplingDefaults {

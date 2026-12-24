@@ -1,12 +1,61 @@
 # RX 7800 XT (`gfx1101`) Measured Optimization Ledger (Wins, Failures & Traps)
 
-**Last Updated:** 2026-12-17 (Session 6 — Ubuntu 24.04.5 LTS ROCm 10.2 `gfx1101`)  
+**Last Updated:** 2026-12-24 (KFD row prefill — Ubuntu 24.04.5 LTS ROCm 10.2 `gfx1101`)
 **Active Consolidated Branch:** `rx7800xt-opt`  
 **Active Target Machine (Stock-Clocked, No OC):** Ubuntu 24.04.5 LTS · Ryzen 7 9700X (8C/16T Zen 5 AVX-512) · 32 GB DDR5-5600 · Radeon RX 7800 XT (`gfx1101`, 60 CUs, 16 GB VRAM, Display `15360 MiB` / Headless `15872 MiB`; historical Win11 `14848 MiB` preserved below as separate reference)
 
 > **Purpose:** Single source of truth for `agy` and future optimization sessions. Every entry below is backed by real silicon measurements on the target PC or verified upstream data. **Update this ledger after every real-hardware run (both wins and failures).**
 
 ---
+
+<a id="kfd-row"></a>
+
+## 2026-12-24 — KFD packed row prefill on headless gfx1101
+
+[Results](bench-results/kfd-row-prefill-20261224/results.json) · [reproduction](bench-results/kfd-row-prefill-20261224/README.md) · [external techniques](research/RX7800XT_RDNA3_PORTS_2026_12_24.md). Same Muse Glimmer GGUFs as below. Single process, greedy tree, ctx 4096 and shortlist 65536. Scalar baseline from the preceding KV-cut session. Fixed and chat sets are separate.
+
+- **Diagnosis** — The previous WMMA path gave KL 0.00000458 at the first prediction but 0.069357 on forced continuation row 11 of binary search. A scalar final token worsened the peak to 0.077329. A 16-token scalar prefix reached 0.003852 on this input only. No per-prompt dispatch adopted.
+- **Architecture** — Keep independent M=1 arithmetic and interleave IQ3 rows inside a weight tile. For the 301-token subset, 1/4/8/16 rows per group gave 72.11/122.08/139.27/134.19 tok/s with full tiles and scalar tails. Staging partial tails raised the eight-row choice to 150.09. Adding an eight-row tail command stream reached 156.85 and the final rebuild measured 156.63. No scratch in the new GEMV specializations. Physical SWA slack of 16 slots costs 624 KiB across 39 layers at ctx 4096. Logical window unchanged.
+- **Adopted** — Four raw prompts, 235 prompt and 512 decode tokens. Prefill 37.53 → 148.76 tok/s, decode 103.15 → 103.59 tok/s, summed 11225.47 → 6522.40 ms. All decoded hashes matched. Three paired chats at 251 prompt tokens measured 37.60 → 155.57 tok/s. Six chats reached 155.59 over 561 prompt tokens. All 102 forced logit rows identical versus scalar. Short Needle 3/3. Peak sampled VRAM/GTT 15201.09/23.75 MiB. Swap in/out zero. No independent spill trace. No statistically significant decode claim.
+- **Fresh holdouts** — Same final binary, alternate order, 3 chats, 242 prompt tokens, 38.29 → 155.98 tok/s. All decoded hashes matched. The transcription and Python edit succeeded. The age question did not return just two integers within the 64-token budget.
+- **Limits** — 2132-token SWA crossing on the width candidate, 73.33 → 15.23 s. Both scalar and candidate generated STONE-40 instead of STONE-4057. Execution agreement only. Earlier full-tile, one-wave and terminal-row alternatives are tabulated in the port notes. No RTX 5090 measurement.
+
+<a id="kfd-prompt"></a>
+
+## 2026-12-24 — KFD prompt execution, stop handling and primary depth
+
+[Per-input records](bench-results/kfd-depth-20261224/results.json) · [Reproduction](bench-results/kfd-depth-20261224/README.md). Same machine, GGUFs, HSACOs, ctx 4096 and shortlist as Wave A/C below. Throughputs are summed tokens divided by summed stage time. Load and repack excluded.
+
+- **Tree depth, neutral** — Four fresh fixed-length prompts in both orders, 1024 decoded tokens per variant. 104.1445 → 104.1727 tok/s, 190 → 190 rounds, identical output hashes. Removed the predictor and retained the experiment patch. Peak sampled device VRAM/GTT 15200.33/23.75 MiB, RSS 13763.86 MiB rounded up.
+- **Single-turn chat** — Shared low-effort direct answer template with one BOS, escaped content and stop at EOS or EOT. Raw mode keeps its fixed token count. The Japanese quote appeared once in AR, linear and tree. The Python edit changed the return expression only. The probability answer gave 2/15 but the explanation was cut off. Three of six responses hit 96 tokens. This is a prompt and stopping change, no model retraining or broad quality claim.
+- **Default M=1 prefill** — Aligned PM4 command prefixes end at final-layer KV storage on intermediate rows, eliminating the remaining attention, output projection, FFN and vocabulary head. Three paired chat prompts (251 tokens) took 7349.52 → 6675.26 ms, 34.15 → 37.60 tok/s (+10.1%). All six first predictions plus 16 teacher-forced rows per input matched exactly across 202048 logits (102/102 rows, peak KL 0).
+- **Fixed-length replay** — Four matched raw prompts, 235 input and 512 decoded tokens. Identical decoded hashes, 16/16 on each. Prefill 34.33 → 37.53 tok/s. Decode 104.57 → 103.15 tok/s on single runs. Combined stage time 11741.1 → 11225.5 ms. Both prefill methods found all three short Needle codes at 365/699/567 prompt tokens. No swap I/O. Sampled default peak VRAM 15200.33 MiB across raw replay and Needle. No dedicated SSD spill tracing or long-context qualification.
+- **Experimental M=16 prefill, rejected for default** — Reuses causal verification and ACE context projection. Tree staging commits only live rows including partial tails. Six paired short chat prompts (561 tokens) took 16473.48 → 1520.775 ms, 34.05 → 368.89 tok/s (10.83×). Single timing per prompt. Five decoded outputs matched. The binary search example changed a preposition. The first 17 argmax IDs matched on all six inputs, yet peak KL was 0.069357 on that code case. Other five peaks were below 0.006. No long-context or cross-GPU speed claim.
+
+<a id="kfd-ac"></a>
+
+## 2026-12-24 — Native KFD Wave A replay and Wave C tree (experimental)
+
+[Inputs and measurements](bench-results/kfd-wave-ac-20261224/results.json) · [Reproduction and logit probe](bench-results/kfd-wave-ac-20261224/README.md). Headless gfx1101, Muse Glimmer 1.5 KLDQ-v4 MCKP IQ3_S, INT4 draft, ctx 4096, shortlist 65536.
+
+- Wave A rejected the compact IQ3_XXS FFN grid (248/268 B scratch). Japanese verify16 medians in ms across 11 rounds were 44.2634 and 44.3924 baseline, 45.0566 compact projection, 45.0183 projection ping-pong and 44.724 IQ3_S ping-pong. These early trials had fixed verification IDs but potentially unstable prompt KV.
+- Identical BOS replay changed all 6656 residual elements at the first layer. M=1 fused FFN overwrote quantized input and scales before other workgroups finished reading. Redirecting outputs into existing gate/up scratch stabilized replay. Three prompts × two modes × two processes passed 16/16 before tree integration.
+- Wave C uses 16 nodes, ancestor masks, temporary target KV (832 KiB), accepted-path compaction and overlapped draft context projection. The initial row-dependent FP16 K order caused a 15/16 bicycle check and peak KL 0.006079 over 253 aligned rows. Rejected. Fixed low-then-high K order across row halves also affects linear execution. Japanese verify median rose to 45.35 ms. Shared HIP and prefill effects remain unverified.
+
+| Input | Ordered linear tok/s | Ordered tree tok/s |
+|---|---:|---:|
+| Japanese binary search | 39.90 | 44.86 |
+| Clamp repair | 86.00 | 91.38 |
+| Train arithmetic | 142.74 | 136.05 |
+| Bicycle explanation | 45.30 | 52.39 |
+| Fresh transcription | 194.15 | 192.77 |
+| Fresh Python repair | 82.40 | 86.38 |
+| Fresh probability | 72.78 | 72.67 |
+
+Total tokens divided by summed decode time gives 60.81 → 67.03 tok/s for 4 × 159 and 96.69 → 98.28 for 3 × 95. Single pairs, no confidence interval. Pre-order repaired linear reached 65.49 on the first set with different text. No direct gain inferred against that run.
+
+All seven ordered pairs matched decoded hashes and 16/16 checks. All 448 compared full-vocabulary rows were numerically equal (KL 0, PASS). Against pre-order repaired linear, 376 prefix-aligned rows gave peak KL 0.005522 (WARN_PASS). Short Needle substrings 3/3 at 319/653/521 tokens. Both modes repeated the quote, edited outside the requested expression and failed to finish the probability answer within budget. No task-quality gain established. Swap counters remained zero with swap configured. Peak VRAM/GTT, unintended SSD spill, long-context Needle and SWA wrap still require validation. Leave tree opt-in.
+
 
 ### 2026-12-23 — W20 Dedicated M=1 Tile16 GEMV (`+42.2%` AR Decode) + 10-Flag Default-ON Promotion + W21/W22 Empirical Laws
 

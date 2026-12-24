@@ -81,6 +81,10 @@ if(STRATA_BUILD_OFFLINE_HSACO)
   foreach(_src IN LISTS _hip_sources)
     get_filename_component(_stem "${_src}" NAME_WE)
     set(_out "${_hsaco_dir}/${_stem}.gfx1101.hsaco")
+    set(_verify_headers "")
+    if(_stem STREQUAL "glimmer_dflash2_gfx1101")
+      list(APPEND _verify_headers "${_glimmer_dir}/hip/glimmer_verify_w2_gfx1101.hpp")
+    endif()
     add_custom_command(
       OUTPUT "${_out}"
       COMMAND "${STRATA_OFFLINE_HIPCLANG}"
@@ -94,7 +98,7 @@ if(STRATA_BUILD_OFFLINE_HSACO)
         "-I${_glimmer_dir}" "-I${_glimmer_dir}/hip"
         "-I${CMAKE_CURRENT_SOURCE_DIR}/.." "-I${CMAKE_CURRENT_SOURCE_DIR}/../../include"
         -o "${_out}" "${_src}"
-      DEPENDS "${_src}"
+      DEPENDS "${_src}" ${_verify_headers}
       COMMENT "Compiling offline gfx1101 .hsaco: ${_stem}.gfx1101.hsaco"
       VERBATIM
     )

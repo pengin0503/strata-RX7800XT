@@ -1,5 +1,27 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
+## 2026-12-24 — Row-parallel KFD prefill is the default
+
+- [Measurements](RX7800XT_MEASURED_LEDGER.md#kfd-row) · [reproduction](bench-results/kfd-row-prefill-20261224/README.md) · [RDNA3 and CUDA port decisions](research/RX7800XT_RDNA3_PORTS_2026_12_24.md). Rebuild the KFD executable and HSACOs together. Use `--prefill1` for the scalar reference. The older `--prefill16` is still an explicit, rejected WMMA experiment.
+- **Retain** — Packed IQ3 projections reuse one weight tile across eight prompt rows and preserve scalar accumulation order. 37.53 → 148.76 tok/s fixed prefill. KL 0 on 102 forced rows. This resolves the prior default-path choice. It does not repair the original WMMA arithmetic.
+- **Next** — Separate long-context task quality from execution drift. Investigate the 2132-token passphrase miss shared by both implementations. Measure attention and draft time across wrap, including 2047/2048/2049 and multiple cycles. Test shared K/V tiles and absolute-key partitions against the scalar oracle before widening batches.
+- Profile verified work per committed token. Use the port notes for the hybrid history/draft experiment. Reopen single-wave Q4_K only for Q4_K-heavy loads. Keep the unused-output CUDA trial out of the default.
+
+## 2026-12-24 — KFD prompt execution and practical quality
+
+- [Measurements](RX7800XT_MEASURED_LEDGER.md#kfd-prompt) · [Reproduction](bench-results/kfd-depth-20261224/README.md). Supersedes the next-step line in the A/C entry.
+- Keep the default nonterminal KV-only cut. Use `--chat` for single-turn direct answers. Keep raw fixed-token runs for speed. The primary-depth reservation was removed after 190 → 190 verification rounds.
+- **Next** — Isolate M=16 drift with the saved forced rows, comparing the first prediction separately from cached-prefix effects. Check K/V split-K, GEMV versus WMMA accumulation and attention quantization against M=1 layer by layer. `--prefill16` is experimental, peak KL 0.069357. Recheck long-context SWA wrap, stability and spill before any promotion or widening to PF64.
+- Revisit branching using the actual first missed successor and measure missed opportunities before changing the node budget again. Keep comparisons against other GPUs conditional on identical model, prompts, token budgets and quality gates.
+
+## 2026-12-24 — Wave A replay fix and Wave C tree integration
+
+- [Measured ledger](RX7800XT_MEASURED_LEDGER.md#kfd-ac) · [inputs, timings and replay evidence](bench-results/kfd-wave-ac-20261224/results.json). This entry supersedes the unmeasured Wave A/C projections below.
+- **A** — Keep the signed LDS grid and single buffer. The 1 KiB and ping-pong trials lost time or spilled. Reuse separate gate/up scratch for M=1 fused INT8 outputs to eliminate inter-CTA input corruption. Run `--bench-verify16` to check repeated BOS residuals and repeated verification.
+- **C** — `--dflash2 tree-chain` checks linear masks on the tree path. `--dflash2 tree` branches with a fixed 16-node budget. `--dflash2 on` remains linear. Rebuild both KFD and HSACO after this ABI change. Keep the same FP16 accumulation order for even and odd rows when evaluating tree placement.
+- **Measured** — Ordered linear → tree 60.81 → 67.03 tok/s on four inputs and 96.69 → 98.28 on three fresh inputs. KL 0 across 448 rows between ordered modes. Pre-order comparison WARN_PASS. Transcription repetition and edit scope remain unresolved.
+- **Next** — Repeat interleaved trials on new inputs, profile the WMMA cost and test branching based on observed acceptance. Check raw completion versus chat formatting and stop handling before scoring practical quality. Exercise SWA wrap and full-context quality separately. Wave B follows the tree validation. Wave D prefill was inspected only.
+
 ## 2026-12-24 — 0-HIP / 0-ROCr KFD Native DFlash-2 Speculative Decode Beats HIP + Wave A–D Deep Design
 
 - **Landed & verified on headless RX 7800 XT (`15872 MiB`, iGPU `gfx1036` display, `SWAP=(0,0)`, `0-scratch`, `LEAN4_PASS`, commits `bcb4deb` / `84339da`):**

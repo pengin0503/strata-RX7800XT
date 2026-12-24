@@ -1,0 +1,59 @@
+--- runner.cpp
++++ runner.cpp
+@@ -724,7 +724,7 @@
+     auto d_proj_out  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * H * 4, false);
+     auto d_ffn_gate  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * I * 4, false);
+     auto d_ffn_up    = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * I * 4, false);
+-    auto d_part_val  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * lm_tiles * 4, false);
++    auto d_part_val  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * (lm_tiles + V) * 4, true);
+     auto d_part_idx  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * lm_tiles * 4, false);
+     auto d_btaps_f16 = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * 5 * H * 2, false);
+     auto gtt_buf     = drv.alloc_buffer(MemoryDomain::GttCoherent, 4096, true);
+@@ -1542,12 +1542,16 @@
+     const int prompt_n = static_cast<int>(prompt_ids.size());
+     uint32_t tap_seq = slot->seq_tap_done;
+     int blocks = 0;
++    auto dump = [&](int row, int tiles) {
++        const auto* ptr=static_cast<const float*>(d_part_val->host_ptr)+16*tiles+row*V;
++        std::fwrite(ptr,sizeof(float),V,stderr);
++    };
+     while (pos < prompt_n) {
+         const int rows = row_prefill ? parallel_prompt_rows(prompt_n - pos, ctx_len - pos, tree_mode) :
+                          prefill16 ? prefill_rows(prompt_n - pos, pos, swa_ar, tree_mode) : 1;
+         const bool last = pos + rows == prompt_n;
+         if (rows == 1) {
+-            next_tok = run_step(prompt_ids[pos], pos, last);
++            next_tok = run_step(prompt_ids[pos], pos, last || std::getenv("FULL_HEAD"));
+             if (next_tok < 0 || (dflash2_on && !df2_engine.commit_ctx1(pos))) {
+                 std::cerr << "[FAIL] Prefill step at pos=" << pos << "\n";
+                 return 1;
+@@ -1611,8 +1615,18 @@
+             if (last) next_tok = slot->argmax[rows - 1];
+             ++blocks;
+         }
++        if (last) dump(rows-1, rows == 1 || row_prefill ? lm_tiles : lm_tiles_4);
+         pos += rows;
+     }
++    int32_t seq[16];
++    if (std::fread(seq, sizeof(int32_t), 16, stdin) != 16) return 1;
++    publish_tree(df2_tree::build_chain_tree16(seq[0], seq+1));
++    slot->pos = pos;
++    std::atomic_thread_fence(std::memory_order_release);
++    cq_ring.submit_ib_step(ib_pre, tap_fva, ++tap_seq, false, 0u, false);
++    cq_ring.submit_ib_step(ib_post, fence_va, ++step_seq, false);
++    if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) return 1;
++    for (int i=0;i<16;++i) dump(i,lm_tiles_4);
+     auto tp1 = std::chrono::steady_clock::now();
+ 
+     if (row_prefill) std::cout << "  [ROW PREFILL] full_kernels=" << row_dispatches
+--- df2.hip
++++ df2.hip
+@@ -13555,6 +13555,8 @@
+   for (int vg = 0; vg < 8; ++vg) {
+     const int gm = vg * 2 + is_hi;
+     float bv = (n_row < V && gm < M) ? (acc[vg] * sign_mul) : -INFINITY;
++    if (gm < M && n_row < V)
++      part_val[16 * num_tiles + gm * V + n_row] = acc[vg] * output_mult;
+     int32_t bi = (n_row < V && gm < M) ? n_row : -1;
+ #pragma unroll
+     for (int off = 8; off >= 1; off >>= 1) {

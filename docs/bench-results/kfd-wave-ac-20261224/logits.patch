@@ -1,0 +1,49 @@
+--- runner.cpp
++++ runner.cpp
+@@ -707,7 +707,7 @@
+     auto d_proj_out  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * H * 4, false);
+     auto d_ffn_gate  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * I * 4, false);
+     auto d_ffn_up    = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * I * 4, false);
+-    auto d_part_val  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * lm_tiles * 4, false);
++    auto d_part_val  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * (lm_tiles + V) * 4, true);
+     auto d_part_idx  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * lm_tiles * 4, false);
+     auto d_btaps_f16 = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * 5 * H * 2, false);
+     auto gtt_buf     = drv.alloc_buffer(MemoryDomain::GttCoherent, 4096, true);
+@@ -1476,6 +1476,10 @@
+     gen_ids.reserve(static_cast<size_t>(max_tokens + 16));
+     gen_ids.push_back(next_tok);
+ 
++    auto dump = [&](int row, int tiles) {
++        auto ptr=static_cast<const float*>(d_part_val->host_ptr)+16*tiles+row*V;
++        std::fwrite(ptr,sizeof(float),V,stderr);
++    };
+     auto td0 = std::chrono::steady_clock::now();
+     if (dflash2_on) {
+         // Pure 0-HIP / 0-ROCr DFlash-2 Speculative Decode with Hardware ACE Context Overlap + N-Gram History Copy!
+@@ -1597,6 +1601,7 @@
+             }
+             acc = std::min(acc, max_tokens - static_cast<int>(gen_ids.size()));
+             for (int m = 0; m < acc; ++m) {
++                dump(tree_mode ? slot->accepted[m] : m, lm_tiles_4);
+                 gen_ids.push_back(output[m]);
+                 history.push_back(output[m]);
+             }
+@@ -1619,6 +1624,7 @@
+         for (int g = 1; g < max_tokens; ++g) {
+             next_tok = run_step(next_tok, pos++);
+             if (next_tok < 0) return 1;
++            dump(0,lm_tiles);
+             gen_ids.push_back(next_tok);
+         }
+     }
+--- df2.hip
++++ df2.hip
+@@ -13500,6 +13500,8 @@
+   for (int vg = 0; vg < 8; ++vg) {
+     const int gm = vg * 2 + is_hi;
+     float bv = (n_row < V && gm < M) ? (acc[vg] * sign_mul) : -INFINITY;
++    if (gm < M && n_row < V)
++      part_val[16 * num_tiles + gm * V + n_row] = acc[vg] * output_mult;
+     int32_t bi = (n_row < V && gm < M) ? n_row : -1;
+ #pragma unroll
+     for (int off = 8; off >= 1; off >>= 1) {

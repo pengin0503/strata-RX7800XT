@@ -1,0 +1,86 @@
+--- a/engine/src/kfd_native/kfd_tree.hpp
++++ b/engine/src/kfd_native/kfd_tree.hpp
+@@ -4,13 +4,33 @@
+ 
+ namespace strata::kfd {
+ 
++// Count only consecutive primary matches. A single lucky long run must
++// not displace the alternatives. Probe two more positions beyond the
++// second-longest recent match, including when the tree ran out of depth.
++class PrimaryDepth {
++    std::array<unsigned, 8> recent_{};
++    unsigned cursor_ = 0;
++public:
++    void observe(unsigned matched) noexcept {
++        recent_[cursor_++ % recent_.size()] = matched;
++    }
++    unsigned reserve() const noexcept {
++        unsigned first = 0, second = 0;
++        for (unsigned length : recent_) {
++            second = std::max(second, std::min(first, length));
++            first = std::max(first, length);
++        }
++        return std::min(15u, second + 2);
++    }
++};
++
+ // One frontier entry per parent. Only its best unused child can win the
+ // next expansion. At most 15 entries are live, so scan instead of allocating.
+ inline glimmer::df2_tree::TreeSpec16 build_draft_tree(
+     int32_t anchor, const int32_t* primary, const int32_t (&ids)[15][16],
+-    const float (&scores)[15][16], float ema) noexcept {
++    const float (&scores)[15][16], float ema, unsigned reserved = 0) noexcept {
+     using namespace glimmer::df2_tree;
+-    if (ema >= 5.f) return build_chain_tree16(anchor, primary);
++    if (ema >= 5.f || reserved >= 15) return build_chain_tree16(anchor, primary);
+     TreeSpec16 tree{};
+     tree.tokens[0] = anchor;
+     tree.ancestor_mask[0] = 1;
+@@ -25,7 +45,7 @@
+     for (unsigned n = 1; n < kMaxTreeNodes; ++n) {
+         unsigned winner = 0;
+         float best = -INFINITY;
+-        for (unsigned p = 0; p < n; ++p) {
++        for (unsigned p = n <= reserved ? n - 1 : 0; p < n; ++p) {
+             const unsigned d = tree.depth[p];
+             if (!count[d]) {
+                 auto& row = choices[d];
+--- a/engine/src/kfd_native/strata_glimmer_kfd.cpp
++++ b/engine/src/kfd_native/strata_glimmer_kfd.cpp
+@@ -1513,6 +1513,7 @@
+         int rounds = 0;
+         int copy_rounds = 0;
+         int branch_hits = 0;
++        PrimaryDepth depth_history;
+         float ema = 3.f;
+         double sum_draft_ms = 0.0;
+         double sum_verify_ms = 0.0;
+@@ -1537,7 +1538,7 @@
+             if (tree_mode) {
+                 tree = copied || linear_tree
+                     ? df2_tree::build_chain_tree16(anchor_tok, slot->btoks + 1)
+-                    : build_draft_tree(anchor_tok, slot->draft_toks + 1, slot->top_ids, slot->top_scores, ema);
++                    : build_draft_tree(anchor_tok, slot->draft_toks + 1, slot->top_ids, slot->top_scores, ema, depth_history.reserve());
+                 publish_tree(tree);
+             }
+ 
+@@ -1572,13 +1573,12 @@
+                 if (!copied) ema += 0.125f * (static_cast<float>(acc) - ema);
+                 for (int i = 0; i < acc; ++i)
+                     slot->accepted[i] = path.accepted_node_indices[static_cast<size_t>(i)];
+-                if (!copied) {
+-                    for (int i = 1; i < acc; ++i) {
+-                        if (tree.tokens[slot->accepted[i]] != slot->draft_toks[i]) {
+-                            ++branch_hits;
+-                            break;
+-                        }
+-                    }
++                if (!copied && !linear_tree) {
++                    int matched = 0;
++                    while (matched + 1 < acc &&
++                           output[matched] == slot->draft_toks[matched + 1]) ++matched;
++                    if (matched + 1 < acc) ++branch_hits;
++                    depth_history.observe(static_cast<unsigned>(matched));
+                 }
+                 const auto commit_start = std::chrono::steady_clock::now();
+                 if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;

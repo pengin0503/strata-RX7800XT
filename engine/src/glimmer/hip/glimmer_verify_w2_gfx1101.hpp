@@ -396,7 +396,8 @@ inline void launch_gemm_wmma_q8_0_kv_pair(
 //    128-bit uint4 (8x FP16) coalesced KV ring loads, 16-lane online softmax,
 //    branchless exact ring wrap modulo kv_cap, LDS: 0 B, SCR: 0 B.
 // ============================================================================
-__global__ void __launch_bounds__(32) gqa16_swa_verify_vec4_kernel(
+template<bool Tree>
+__device__ __forceinline__ void verify_vec4_attention(
     const float* __restrict__ Q,
     const float* __restrict__ Gate,
     const uint16_t* __restrict__ k_cache,
@@ -407,7 +408,9 @@ __global__ void __launch_bounds__(32) gqa16_swa_verify_vec4_kernel(
     int is_swa,
     int swa_window,
     int kv_cap,
-    const int32_t* __restrict__ d_pos_ptr) {
+    const int32_t* __restrict__ d_pos_ptr,
+    const uint16_t* tree_k, const uint16_t* tree_v,
+    const int32_t* depth, const uint16_t* masks) {
   const int lane = threadIdx.x;                  // 0..31
   const int sub_lane = lane & 15;                // 0..15 (8 fp16/lane -> 128 dims)
   const int qh = verify_w2_q_head_from_wave(blockIdx.x, lane);  // 0..31
@@ -415,7 +418,8 @@ __global__ void __launch_bounds__(32) gqa16_swa_verify_vec4_kernel(
   const int m = blockIdx.y;                      // 0..M-1
 
   if (kv_cap <= 0 || (is_swa && swa_window <= 0)) return;
-  int pos = (d_pos_ptr ? *d_pos_ptr : start_pos) + m;
+  const int base = d_pos_ptr ? *d_pos_ptr : start_pos;
+  int pos = base + (Tree ? depth[m] : m);
   if (!is_swa && pos >= kv_cap) pos = kv_cap - 1;
   const int k_start = verify_w2_swa_k_start(pos, is_swa, swa_window);
 
@@ -436,9 +440,20 @@ __global__ void __launch_bounds__(32) gqa16_swa_verify_vec4_kernel(
   float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
   int slot = verify_w2_ring_slot(k_start, is_swa, kv_cap);
+  unsigned active = Tree ? masks[m] : 0u;
   for (int kp = k_start; kp <= pos; ++kp) {
+    const uint16_t* keys = k_cache;
+    const uint16_t* values = v_cache;
+    if constexpr (Tree) {
+      if (kp >= base) {
+        slot = __ffs(active) - 1;
+        active &= active - 1;
+        keys = tree_k;
+        values = tree_v;
+      }
+    }
     const std::size_t kv_off = verify_w2_kv_vec4_offset(slot, kvh, sub_lane);
-    const uint4 k8 = *reinterpret_cast<const uint4*>(k_cache + kv_off);
+    const uint4 k8 = *reinterpret_cast<const uint4*>(keys + kv_off);
     float dot = detail::vw2_dot_f32_h2x4(q, k8);
     dot = detail::vw2_warp_sum16(dot);
 
@@ -456,7 +471,7 @@ __global__ void __launch_bounds__(32) gqa16_swa_verify_vec4_kernel(
       }
       m_max = new_max;
 
-      const uint4 v8 = *reinterpret_cast<const uint4*>(v_cache + kv_off);
+      const uint4 v8 = *reinterpret_cast<const uint4*>(values + kv_off);
       detail::vw2_axpy_p_h2x4(p, v8, o);
     }
 
@@ -474,6 +489,22 @@ __global__ void __launch_bounds__(32) gqa16_swa_verify_vec4_kernel(
     if (out_f32) out_f32[q_off + j] = y;
     if (out_f16) out_f16[q_off + j] = __half_as_ushort(__float2half(y));
   }
+}
+
+__global__ void __launch_bounds__(32) gqa16_swa_verify_vec4_kernel(
+    const float* __restrict__ Q,
+    const float* __restrict__ Gate,
+    const uint16_t* __restrict__ k_cache,
+    const uint16_t* __restrict__ v_cache,
+    float* __restrict__ out_f32,
+    uint16_t* __restrict__ out_f16,
+    int start_pos,
+    int is_swa,
+    int swa_window,
+    int kv_cap,
+    const int32_t* __restrict__ d_pos_ptr) {
+  verify_vec4_attention<false>(Q, Gate, k_cache, v_cache, out_f32, out_f16,
+      start_pos, is_swa, swa_window, kv_cap, d_pos_ptr, nullptr, nullptr, nullptr, nullptr);
 }
 
 inline void launch_gqa16_swa_verify_vec4(

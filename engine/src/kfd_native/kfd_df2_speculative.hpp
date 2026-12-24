@@ -345,7 +345,8 @@ public:
         return true;
     }
 
-    bool build_ibs(HsacoRegistry& reg, KernargArena& arena, int32_t draft_vocab_limit = 0) {
+    bool build_ibs(HsacoRegistry& reg, KernargArena& arena, int32_t draft_vocab_limit = 0,
+                   pm4::StaticIB* tree_commit = nullptr) {
         KfdDriver& drv = *drv_;
         const int32_t V = V_;
         const int32_t V_draft = (draft_vocab_limit >= 1024 && draft_vocab_limit < V)
@@ -418,10 +419,15 @@ public:
         const uint64_t d_sel_gate  = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kSelectorRank * 4);
         const uint64_t d_part_v    = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
         const uint64_t d_part_i    = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
-        const uint64_t d_top16_v   = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * 16 * 4, /*map=*/true);
-        const uint64_t d_top16_i   = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * 16 * 4, /*map=*/true);
-        top16_v_host_ = static_cast<const float*>(scratch_bufs_[scratch_bufs_.size() - 2].host_ptr);
-        top16_i_host_ = static_cast<const int32_t*>(scratch_bufs_[scratch_bufs_.size() - 1].host_ptr);
+        const uint64_t d_top16_v = tree_commit ? gtt_va_ + offsetof(GttControlSlot, top_scores)
+            : alloc_v(sizeof(slot_->top_scores), true);
+        const uint64_t d_top16_i = tree_commit ? gtt_va_ + offsetof(GttControlSlot, top_ids)
+            : alloc_v(sizeof(slot_->top_ids), true);
+        if (!d_top16_v || !d_top16_i) return false;
+        top16_v_host_ = tree_commit ? slot_->top_scores[0]
+            : static_cast<const float*>(scratch_bufs_[scratch_bufs_.size() - 2].host_ptr);
+        top16_i_host_ = tree_commit ? slot_->top_ids[0]
+            : static_cast<const int32_t*>(scratch_bufs_.back().host_ptr);
 
         auto b_ctx1   = drv.alloc_buffer(MemoryDomain::VramData, 64u << 10, true, abi::kGpuPageSize, true);
         auto b_ctx16  = drv.alloc_buffer(MemoryDomain::VramData, 64u << 10, true, abi::kGpuPageSize, true);
@@ -478,6 +484,27 @@ public:
                 pod.v_ring[l] = lv.v_ring;
             }
             ib.emit_intra_chain_barrier();
+
+            if (tree_commit && L == kBlockSize) {
+                // ACE stops after projection. The main queue injects the path
+                // once both the projections and target argmax are available.
+                ib.finalize();
+                const auto* inject = reg.find("27df2_inject_tree_path_kernel");
+                if (!inject) return false;
+                struct InjectPath {
+                    Df2KvInject5Pod layers;
+                    uint64_t pos, nodes, count;
+                    int32_t cap;
+                    float theta, eps;
+                };
+                static_assert(offsetof(InjectPath, eps) + 4 == 236);
+                return HsacoRegistry::emit_kernel(*tree_commit, arena, drv, *inject,
+                    8u, 16u, 5u, 64u, 1u, 1u,
+                    InjectPath{pod, gtt_va_ + offsetof(GttControlSlot, pos),
+                        gtt_va_ + offsetof(GttControlSlot, accepted),
+                        gtt_va_ + offsetof(GttControlSlot, accepted_len),
+                        kKvCap, neg_log2_theta_div64, kEps}).has_value();
+            }
 
             // Single 5-layer KV inject kernel; save host pointer to start_pos in GTT KernargArena!
             uint8_t* karg_base = arena.peek_next_host_ptr();
@@ -657,7 +684,7 @@ public:
 
     // Asynchronous L=16 context commit on ACE queue (hardware-waits for tap50 on cq_ring!)
     uint32_t launch_ctx16_async(uint32_t wait_tap_seq, int32_t start_pos) {
-        *p_ctx16_start_pos_ = start_pos;
+        if (p_ctx16_start_pos_) *p_ctx16_start_pos_ = start_pos;
         std::atomic_thread_fence(std::memory_order_release);
         const uint32_t target = ++ctx_seq_;
         const uint64_t tap_fva = gtt_va_ + offsetof(GttControlSlot, seq_tap_done);

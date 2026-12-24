@@ -29,7 +29,17 @@ struct alignas(64) GttControlSlot {
     uint32_t seq_ctx_done{0};    // RELEASE_MEM from ACE queue (replaces ev_ctx_done_)
     uint32_t seq_draft_done{0};  // RELEASE_MEM after draft head (replaces ev_draft_retire_)
     uint32_t seq_verify_done{0}; // RELEASE_MEM after final argmax (L2-flushed)
+    alignas(64) int32_t depth[16]{};
+    uint16_t masks[16]{};
+    int32_t accepted[16]{};
+    int32_t accepted_len{0};
+    alignas(64) int32_t top_ids[15][16]{};
+    float top_scores[15][16]{};
+    struct PromptState { int32_t token_id, pos; };
+    static_assert(sizeof(PromptState) == 8);
+    PromptState prompt_states[16]{};
 };
+static_assert(sizeof(GttControlSlot) <= 4096);
 static_assert(alignof(GttControlSlot) == 64);
 static_assert(sizeof(GttControlSlot) % 64 == 0);
 

@@ -1,0 +1,699 @@
+{
+  "base": "3d30a8817",
+  "platform": "Ubuntu headless gfx1101",
+  "prompts": [
+    "日本語で、二分探索が成立する条件と境界値の注意点を例とともに説明してください。",
+    "def clamp(x, lo, hi):\n    return min(x, hi)\nFix the lower bound and give two tests.\n",
+    "A train leaves at 08:45 and arrives 95 minutes later. What time does it arrive? Show the calculation.",
+    "Explain how bicycle gears affect the force you need when climbing a hill. Include a numerical example and a common misconception.",
+    "次の一文を引用符も含めてそのまま一度だけ転記してください。\n「北側の窓を開け、19時07分に記録を再開した。」\n転記結果：",
+    "Change only the return expression to avoid sharing the default list.\n```python\ndef add(x, xs=None):\n    return xs + [x]\n```\nCorrected function:\n```python\n",
+    "A bag holds 4 red and 6 blue beads. Two beads are drawn without replacement. Give the probability of two red beads as a reduced fraction and explain."
+  ],
+  "ar_bos_replay": {
+    "original": [
+      "cut=52 r=0 diff=0 max=0 id=15 hash=17789917152691338825",
+      "cut=52 r=1 diff=6656 max=16.439 id=15 hash=4959057695049964229",
+      "cut=52 r=2 diff=6656 max=18.7352 id=15 hash=4011180222926317294",
+      "cut=52 r=3 diff=6656 max=15.5349 id=15 hash=16472070698544516710",
+      "cut=52 r=4 diff=6656 max=20.121 id=15 hash=9710787195250913",
+      "cut=52 r=5 diff=6656 max=17.0103 id=15 hash=13069752749944258008",
+      "cut=0 r=0 diff=0 max=0 id=15 hash=4412203524639641185",
+      "cut=0 r=1 diff=0 max=0 id=15 hash=4412203524639641185",
+      "cut=0 r=2 diff=0 max=0 id=15 hash=4412203524639641185",
+      "cut=0 r=3 diff=0 max=0 id=15 hash=4412203524639641185",
+      "cut=0 r=4 diff=0 max=0 id=15 hash=4412203524639641185",
+      "cut=0 r=5 diff=0 max=0 id=15 hash=4412203524639641185",
+      "cut=1 r=0 diff=0 max=0 id=15 hash=4414658424009443159",
+      "cut=1 r=1 diff=6656 max=0.177513 id=15 hash=4185480802577796897",
+      "cut=1 r=2 diff=6656 max=0.164606 id=15 hash=884389633762460400",
+      "cut=1 r=3 diff=6656 max=0.20867 id=15 hash=11724255671791954920",
+      "cut=1 r=4 diff=6656 max=0.174964 id=15 hash=18325775660402260834",
+      "cut=1 r=5 diff=6656 max=0.208931 id=15 hash=2191995460467727235",
+      "cut=2 r=0 diff=0 max=0 id=15 hash=12458719704483955809",
+      "cut=2 r=1 diff=6656 max=0.363702 id=15 hash=14250447183045985529",
+      "cut=2 r=2 diff=6656 max=0.600952 id=15 hash=2066434855023370596",
+      "cut=2 r=3 diff=6656 max=0.877747 id=15 hash=7892927665993922669",
+      "cut=2 r=4 diff=6656 max=0.481224 id=15 hash=2383344867294670171",
+      "cut=2 r=5 diff=6656 max=0.503166 id=15 hash=16632786045289179146",
+      "cut=4 r=0 diff=0 max=0 id=15 hash=13203216961795475914",
+      "cut=4 r=1 diff=6656 max=0.336426 id=15 hash=11390381976461723734",
+      "cut=4 r=2 diff=6656 max=0.274605 id=15 hash=18345105306925817302",
+      "cut=4 r=3 diff=6656 max=0.251254 id=15 hash=12651507522350209027",
+      "cut=4 r=4 diff=6656 max=0.375588 id=15 hash=1894030555754621783",
+      "cut=4 r=5 diff=6656 max=0.289062 id=15 hash=15541494705706158428",
+      "cut=8 r=0 diff=0 max=0 id=15 hash=14674005515869489013",
+      "cut=8 r=1 diff=6656 max=3.88397 id=15 hash=14101277546961844368",
+      "cut=8 r=2 diff=6656 max=3.63666 id=15 hash=13936766221151797354",
+      "cut=8 r=3 diff=6656 max=2.48108 id=15 hash=12750075398497985964",
+      "cut=8 r=4 diff=6656 max=1.31659 id=15 hash=9453756032757836047",
+      "cut=8 r=5 diff=6656 max=3.35242 id=15 hash=14818164862441956928",
+      "cut=16 r=0 diff=0 max=0 id=15 hash=16883562685209876939",
+      "cut=16 r=1 diff=6656 max=3.85967 id=15 hash=6205857445069036296",
+      "cut=16 r=2 diff=6656 max=5.80094 id=15 hash=876805676102987000",
+      "cut=16 r=3 diff=6656 max=4.39953 id=15 hash=13100482600846390144",
+      "cut=16 r=4 diff=6656 max=5.94398 id=15 hash=17570281297999514152",
+      "cut=16 r=5 diff=6656 max=4.51011 id=15 hash=18281265072036969877",
+      "cut=32 r=0 diff=0 max=0 id=15 hash=13793581960834811677",
+      "cut=32 r=1 diff=6656 max=11.0067 id=15 hash=2113934759233028346",
+      "cut=32 r=2 diff=6656 max=6.63666 id=15 hash=2695849745828594136",
+      "cut=32 r=3 diff=6656 max=12.3857 id=15 hash=2626768394259251078",
+      "cut=32 r=4 diff=6656 max=5.8709 id=15 hash=8693980456192557771",
+      "cut=32 r=5 diff=6656 max=19.2858 id=15 hash=207185038289842529"
+    ],
+    "disjoint": [
+      "cut=52 r=0 diff=0 max=0 id=15 hash=8015724256101598612",
+      "cut=52 r=1 diff=0 max=0 id=15 hash=8015724256101598612",
+      "cut=52 r=2 diff=0 max=0 id=15 hash=8015724256101598612",
+      "cut=52 r=3 diff=0 max=0 id=15 hash=8015724256101598612",
+      "cut=52 r=4 diff=0 max=0 id=15 hash=8015724256101598612",
+      "cut=52 r=5 diff=0 max=0 id=15 hash=8015724256101598612",
+      "cut=0 r=0 diff=0 max=0 id=15 hash=4412203524639641185",
+      "cut=0 r=1 diff=0 max=0 id=15 hash=4412203524639641185",
+      "cut=0 r=2 diff=0 max=0 id=15 hash=4412203524639641185",
+      "cut=0 r=3 diff=0 max=0 id=15 hash=4412203524639641185",
+      "cut=0 r=4 diff=0 max=0 id=15 hash=4412203524639641185",
+      "cut=0 r=5 diff=0 max=0 id=15 hash=4412203524639641185",
+      "cut=1 r=0 diff=0 max=0 id=15 hash=16055563199715942015",
+      "cut=1 r=1 diff=0 max=0 id=15 hash=16055563199715942015",
+      "cut=1 r=2 diff=0 max=0 id=15 hash=16055563199715942015",
+      "cut=1 r=3 diff=0 max=0 id=15 hash=16055563199715942015",
+      "cut=1 r=4 diff=0 max=0 id=15 hash=16055563199715942015",
+      "cut=1 r=5 diff=0 max=0 id=15 hash=16055563199715942015",
+      "cut=2 r=0 diff=0 max=0 id=15 hash=13082838037637063916",
+      "cut=2 r=1 diff=0 max=0 id=15 hash=13082838037637063916",
+      "cut=2 r=2 diff=0 max=0 id=15 hash=13082838037637063916",
+      "cut=2 r=3 diff=0 max=0 id=15 hash=13082838037637063916",
+      "cut=2 r=4 diff=0 max=0 id=15 hash=13082838037637063916",
+      "cut=2 r=5 diff=0 max=0 id=15 hash=13082838037637063916",
+      "cut=4 r=0 diff=0 max=0 id=15 hash=981342313311111678",
+      "cut=4 r=1 diff=0 max=0 id=15 hash=981342313311111678",
+      "cut=4 r=2 diff=0 max=0 id=15 hash=981342313311111678",
+      "cut=4 r=3 diff=0 max=0 id=15 hash=981342313311111678",
+      "cut=4 r=4 diff=0 max=0 id=15 hash=981342313311111678",
+      "cut=4 r=5 diff=0 max=0 id=15 hash=981342313311111678",
+      "cut=8 r=0 diff=0 max=0 id=15 hash=3325300399143451774",
+      "cut=8 r=1 diff=0 max=0 id=15 hash=3325300399143451774",
+      "cut=8 r=2 diff=0 max=0 id=15 hash=3325300399143451774",
+      "cut=8 r=3 diff=0 max=0 id=15 hash=3325300399143451774",
+      "cut=8 r=4 diff=0 max=0 id=15 hash=3325300399143451774",
+      "cut=8 r=5 diff=0 max=0 id=15 hash=3325300399143451774",
+      "cut=16 r=0 diff=0 max=0 id=15 hash=16479167114229740992",
+      "cut=16 r=1 diff=0 max=0 id=15 hash=16479167114229740992",
+      "cut=16 r=2 diff=0 max=0 id=15 hash=16479167114229740992",
+      "cut=16 r=3 diff=0 max=0 id=15 hash=16479167114229740992",
+      "cut=16 r=4 diff=0 max=0 id=15 hash=16479167114229740992",
+      "cut=16 r=5 diff=0 max=0 id=15 hash=16479167114229740992",
+      "cut=32 r=0 diff=0 max=0 id=15 hash=13295177346322493705",
+      "cut=32 r=1 diff=0 max=0 id=15 hash=13295177346322493705",
+      "cut=32 r=2 diff=0 max=0 id=15 hash=13295177346322493705",
+      "cut=32 r=3 diff=0 max=0 id=15 hash=13295177346322493705",
+      "cut=32 r=4 diff=0 max=0 id=15 hash=13295177346322493705",
+      "cut=32 r=5 diff=0 max=0 id=15 hash=13295177346322493705"
+    ]
+  },
+  "forced_verify": {
+    "base": [
+      "  [VERIFY16] Bit-exact vs M=1 AR: 13/16 (first=44.1535 ms)",
+      "    ref : 220 86521 159025 43943 29617 942 6636 21349 49703 193700 17426 693 430 220 149554 5845",
+      "    got : 220 48827 159025 48926 29617 942 6636 21349 49703 193700 17426 693 430 220 86521 5845",
+      "  [VERIFY16] 11 rounds: median=44.2634 ms/r | min=44.1463 ms/r | max=44.6977 ms/r (HIP baseline=46.17 ms/r)",
+      "  [VERIFY16] Bit-exact vs M=1 AR: 14/16 (first=44.0815 ms)",
+      "    ref : 220 48827 159025 61890 29617 942 6636 21349 49703 193700 17426 693 430 220 86521 5845",
+      "    got : 220 48827 159025 48926 29617 942 4310 21349 49703 193700 17426 693 430 220 86521 5845",
+      "  [VERIFY16] 11 rounds: median=44.3924 ms/r | min=44.0416 ms/r | max=44.5622 ms/r (HIP baseline=46.17 ms/r)"
+    ],
+    "dual": [
+      "  [VERIFY16] Bit-exact vs M=1 AR: 12/16 (first=44.6152 ms)",
+      "    ref : 220 48827 1685 43943 29617 942 6636 21349 49703 193700 17426 693 430 220 90226 5845",
+      "    got : 220 48827 159025 48926 29617 942 4310 21349 49703 193700 17426 693 430 220 86521 5845",
+      "  [VERIFY16] 11 rounds: median=45.0183 ms/r | min=44.7762 ms/r | max=45.2117 ms/r (HIP baseline=46.17 ms/r)"
+    ],
+    "proj": [
+      "  [VERIFY16] Bit-exact vs M=1 AR: 12/16 (first=44.9244 ms)",
+      "    ref : 220 48827 159025 43943 29617 942 6636 21349 49703 193700 17426 693 430 220 90226 5845",
+      "    got : 220 86521 159025 48926 29617 942 4310 21349 49703 193700 17426 693 430 220 86521 5845",
+      "  [VERIFY16] 11 rounds: median=45.0566 ms/r | min=44.8617 ms/r | max=46.9804 ms/r (HIP baseline=46.17 ms/r)"
+    ],
+    "iqs": [
+      "  [VERIFY16] Bit-exact vs M=1 AR: 15/16 (first=44.3781 ms)",
+      "    ref : 220 48827 159025 43943 29617 942 6636 21349 49703 193700 17426 693 430 220 86521 5845",
+      "    got : 220 48827 159025 48926 29617 942 6636 21349 49703 193700 17426 693 430 220 86521 5845",
+      "  [VERIFY16] 11 rounds: median=44.724 ms/r | min=44.5372 ms/r | max=45.0342 ms/r (HIP baseline=46.17 ms/r)"
+    ]
+  },
+  "independent_checks": {
+    "check-0-off": {
+      "lines": [
+        "Prompt IDs (23): 200000 21764 16728 2164 142094 2323 47756 2486 57454 5378 18298 2202 140052 27082 1169 15121 178383 7986 2202 137218 67997 60928 693",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[VERIFY16] Argmax vs M=1 AR: 16/16 (first=43.9686 ms)",
+        "[VERIFY16] 11 rounds: median=44.4296 ms/r | min=44.2226 ms/r | max=44.7691 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 23 tok in 648.705 ms (35.4552 tok/s)",
+        "Decode : 47 tok in 1342.51 ms (35.0091 tok/s, 28.564 ms/tok)",
+        "Token IDs: 430 220 48827 721 333 30752 53 12133 198 21764 16728 2164 142094 2323 47756 2486 57454 5378 18298 2202 140052 27082 1169 15121"
+      ],
+      "decoded_sha256": "577506b64bf5e607895eaaab686517d541d92f20f2a25c8935302f34c7f4ac3c"
+    },
+    "check-0-on": {
+      "lines": [
+        "Prompt IDs (23): 200000 21764 16728 2164 142094 2323 47756 2486 57454 5378 18298 2202 140052 27082 1169 15121 178383 7986 2202 137218 67997 60928 693",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[KFD DFLASH2] rounds=13 (copy=3) | avg_accept=3.61538 tok/r | 48.7452 ms/r (draft=4.43722 verify=44.3075 ctx=0.00 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=44.3421 ms)",
+        "[VERIFY16] 11 rounds: median=44.5055 ms/r | min=44.2182 ms/r | max=44.8013 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 23 tok in 657.586 ms (34.9764 tok/s)",
+        "Decode : 47 tok in 633.703 ms (74.1672 tok/s, 13.483 ms/tok)",
+        "Token IDs: 430 220 48827 721 333 30752 53 12133 198 21764 16728 2164 142094 2323 47756 2486 57454 5378 18298 2202 140052 27082 1169 15121"
+      ],
+      "decoded_sha256": "2622494a2b05464de1292f00e9251dcfa5f8efd822476eaf09e5f8b026f75565"
+    },
+    "check-1-off": {
+      "lines": [
+        "Prompt IDs (25): 200000 1251 85697 2595 24 1090 24 15865 1960 257 1319 1369 2595 24 15865 402 37903 290 5981 6344 341 5290 1472 9144 335",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[VERIFY16] Argmax vs M=1 AR: 16/16 (first=44.3491 ms)",
+        "[VERIFY16] 11 rounds: median=44.6624 ms/r | min=44.2595 ms/r | max=44.8297 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 25 tok in 706.761 ms (35.3726 tok/s)",
+        "Decode : 47 tok in 1346.26 ms (34.9116 tok/s, 28.6438 ms/tok)",
+        "Token IDs: 1251 85697 2595 24 1090 24 15865 1960 277 677 2500 20 821 24 1369 2595 24 15865 2222 3229 220 29 38 85697"
+      ],
+      "decoded_sha256": "9b7b7b16d1a39775165533da716a6b2a6ea5c5d43824f614b3181e690e6a0553"
+    },
+    "check-1-on": {
+      "lines": [
+        "Prompt IDs (25): 200000 1251 85697 2595 24 1090 24 15865 1960 257 1319 1369 2595 24 15865 402 37903 290 5981 6344 341 5290 1472 9144 335",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[KFD DFLASH2] rounds=9 (copy=0) | avg_accept=5.22222 tok/r | 50.4028 ms/r (draft=5.80729 verify=44.5948 ctx=0.00 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=44.5931 ms)",
+        "[VERIFY16] 11 rounds: median=44.5834 ms/r | min=44.4248 ms/r | max=44.8019 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 25 tok in 715.803 ms (34.9258 tok/s)",
+        "Decode : 47 tok in 453.64 ms (103.606 tok/s, 9.65192 ms/tok)",
+        "Token IDs: 1251 85697 2595 24 1090 24 15865 1960 277 677 2500 20 821 24 1369 2595 24 15865 2222 3229 220 29 38 85697"
+      ],
+      "decoded_sha256": "ba3cb13c1bb5fcab0e3417b1c430706a728225df0a8d4691b2512422a29926cd"
+    },
+    "check-2-off": {
+      "lines": [
+        "Prompt IDs (26): 200000 45 9394 18539 552 220 2834 38 2127 341 65120 220 3461 6231 6650 26 2473 1232 2406 536 27711 43 9615 290 12398 26",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[VERIFY16] Argmax vs M=1 AR: 16/16 (first=44.2975 ms)",
+        "[VERIFY16] 11 rounds: median=44.7145 ms/r | min=44.3569 ms/r | max=44.9734 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 26 tok in 734.243 ms (35.4106 tok/s)",
+        "Decode : 47 tok in 1345.73 ms (34.9254 tok/s, 28.6325 ms/tok)",
+        "Token IDs: 200007 200022 140680 328 76976 200023 954 9394 18539 552 3721 2834 38 2127 93578 3461 6231 319 220 29 6711 220 2080 6231"
+      ],
+      "decoded_sha256": "11595cc580f578c412be806c27a0aa8c552b987b43fbc9a26ea01486c8984dc3"
+    },
+    "check-2-on": {
+      "lines": [
+        "Prompt IDs (26): 200000 45 9394 18539 552 220 2834 38 2127 341 65120 220 3461 6231 6650 26 2473 1232 2406 536 27711 43 9615 290 12398 26",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[KFD DFLASH2] rounds=12 (copy=0) | avg_accept=3.91667 tok/r | 50.1006 ms/r (draft=5.78851 verify=44.3116 ctx=0.00 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=44.5582 ms)",
+        "[VERIFY16] 11 rounds: median=44.4441 ms/r | min=44.2846 ms/r | max=44.7338 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 26 tok in 744.825 ms (34.9075 tok/s)",
+        "Decode : 47 tok in 601.221 ms (78.1742 tok/s, 12.7919 ms/tok)",
+        "Token IDs: 200007 200022 140680 328 76976 200023 954 9394 18539 552 3721 2834 38 2127 93578 3461 6231 319 220 29 6711 220 2080 6231"
+      ],
+      "decoded_sha256": "2668b9da77885547ba67a6408bf8feb93ff6f82c2af26cadb8e2dddf03168e04"
+    }
+  },
+  "pre_order_results": {
+    "v3-0-on": {
+      "lines": [
+        "Prompt IDs (23): 200000 21764 16728 2164 142094 2323 47756 2486 57454 5378 18298 2202 140052 27082 1169 15121 178383 7986 2202 137218 67997 60928 693",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[KFD DFLASH2] rounds=75 (copy=3) | avg_accept=2.12 tok/r | 52.2344 ms/r (draft=5.71956 verify=46.5146 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=44.3748 ms)",
+        "[VERIFY16] 11 rounds: median=44.8316 ms/r | min=44.592 ms/r | max=45.1298 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 23 tok in 660.184 ms (34.8388 tok/s)",
+        "Decode : 159 tok in 3917.6 ms (40.5861 tok/s, 24.639 ms/tok)",
+        "Token IDs: 430 220 48827 721 333 30752 53 12133 198 21764 16728 2164 142094 2323 47756 2486 57454 5378 18298 2202 140052 27082 1169 15121"
+      ],
+      "decoded_sha256": "8ad3d32a31c6f2935e56a0899208db6c846f247b70af454d33fc97fa8e555bcf"
+    },
+    "v3-0-tree": {
+      "lines": [
+        "Prompt IDs (23): 200000 21764 16728 2164 142094 2323 47756 2486 57454 5378 18298 2202 140052 27082 1169 15121 178383 7986 2202 137218 67997 60928 693",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=11 rounds=67 commit=0.0297784 ms/r",
+        "[KFD DFLASH2] rounds=67 (copy=3) | avg_accept=2.37313 tok/r | 52.1745 ms/r (draft=5.71833 verify=46.4254 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=44.8941 ms)",
+        "[VERIFY16] 11 rounds: median=44.8192 ms/r | min=44.4581 ms/r | max=45.1782 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 23 tok in 660.221 ms (34.8368 tok/s)",
+        "Decode : 159 tok in 3495.71 ms (45.4843 tok/s, 21.9856 ms/tok)",
+        "Token IDs: 430 220 48827 721 333 30752 53 12133 198 21764 16728 2164 142094 2323 47756 2486 57454 5378 18298 2202 140052 27082 1169 15121"
+      ],
+      "decoded_sha256": "8ad3d32a31c6f2935e56a0899208db6c846f247b70af454d33fc97fa8e555bcf"
+    },
+    "v3-1-on": {
+      "lines": [
+        "Prompt IDs (25): 200000 1251 85697 2595 24 1090 24 15865 1960 257 1319 1369 2595 24 15865 402 37903 290 5981 6344 341 5290 1472 9144 335",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[KFD DFLASH2] rounds=29 (copy=0) | avg_accept=5.48276 tok/r | 52.248 ms/r (draft=5.94848 verify=46.2991 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=44.244 ms)",
+        "[VERIFY16] 11 rounds: median=44.8438 ms/r | min=44.5103 ms/r | max=45.1396 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 25 tok in 719.105 ms (34.7654 tok/s)",
+        "Decode : 159 tok in 1515.21 ms (104.936 tok/s, 9.52959 ms/tok)",
+        "Token IDs: 1251 85697 2595 24 1090 24 15865 1960 277 677 2500 20 821 24 1369 2595 24 15865 2222 3229 220 29 38 85697"
+      ],
+      "decoded_sha256": "8c951cbf6514b8df9611ef4cbcc460b821591c313cf009a859e794f86bec7eca"
+    },
+    "v3-1-tree": {
+      "lines": [
+        "Prompt IDs (25): 200000 1251 85697 2595 24 1090 24 15865 1960 257 1319 1369 2595 24 15865 402 37903 290 5981 6344 341 5290 1472 9144 335",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=1 rounds=30 commit=0.0298618 ms/r",
+        "[KFD DFLASH2] rounds=30 (copy=1) | avg_accept=5.3 tok/r | 52.236 ms/r (draft=5.76667 verify=46.4382 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=44.404 ms)",
+        "[VERIFY16] 11 rounds: median=44.7007 ms/r | min=44.5378 ms/r | max=45.25 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 25 tok in 719.24 ms (34.7589 tok/s)",
+        "Decode : 159 tok in 1567.1 ms (101.462 tok/s, 9.85595 ms/tok)",
+        "Token IDs: 1251 85697 2595 24 1090 24 15865 1960 277 677 2500 20 821 24 1369 2595 24 15865 2222 3229 220 29 38 85697"
+      ],
+      "decoded_sha256": "9b6b578330dcd974318de46cd954c7fa3b6b7a3f94b5b8a64fec3262164819d0"
+    },
+    "v3-2-on": {
+      "lines": [
+        "Prompt IDs (26): 200000 45 9394 18539 552 220 2834 38 2127 341 65120 220 3461 6231 6650 26 2473 1232 2406 536 27711 43 9615 290 12398 26",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[KFD DFLASH2] rounds=22 (copy=6) | avg_accept=7.22727 tok/r | 49.783 ms/r (draft=4.23487 verify=45.5477 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=44.6863 ms)",
+        "[VERIFY16] 11 rounds: median=44.8272 ms/r | min=44.4665 ms/r | max=45.095 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 26 tok in 748.903 ms (34.7174 tok/s)",
+        "Decode : 159 tok in 1095.24 ms (145.174 tok/s, 6.88831 ms/tok)",
+        "Token IDs: 200007 200022 140680 328 76976 200023 954 9394 18539 552 3721 2834 38 2127 93578 3461 6231 319 220 29 6711 220 2080 6231"
+      ],
+      "decoded_sha256": "f8501b0c1b13b50ad2e46ba68252e6bbde8d4a4036ce7f8be5e4c4a6b429a5e2"
+    },
+    "v3-2-tree": {
+      "lines": [
+        "Prompt IDs (26): 200000 45 9394 18539 552 220 2834 38 2127 341 65120 220 3461 6231 6650 26 2473 1232 2406 536 27711 43 9615 290 12398 26",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=1 rounds=23 commit=0.0306203 ms/r",
+        "[KFD DFLASH2] rounds=23 (copy=6) | avg_accept=6.91304 tok/r | 50.031 ms/r (draft=4.33292 verify=45.6661 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=44.9989 ms)",
+        "[VERIFY16] 11 rounds: median=44.868 ms/r | min=44.6849 ms/r | max=45.2256 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 26 tok in 748.466 ms (34.7377 tok/s)",
+        "Decode : 159 tok in 1150.73 ms (138.174 tok/s, 7.23727 ms/tok)",
+        "Token IDs: 200007 200022 140680 328 76976 200023 954 9394 18539 552 3721 2834 38 2127 93578 3461 6231 319 220 29 6711 220 2080 6231"
+      ],
+      "decoded_sha256": "f8501b0c1b13b50ad2e46ba68252e6bbde8d4a4036ce7f8be5e4c4a6b429a5e2"
+    },
+    "v3-3-on": {
+      "lines": [
+        "Prompt IDs (25): 200000 51015 1659 67921 85012 7307 290 5581 650 1657 1435 71000 262 45364 26 37442 262 13591 3234 341 262 4595 122204 1604 26",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[KFD DFLASH2] rounds=61 (copy=0) | avg_accept=2.60656 tok/r | 52.1957 ms/r (draft=5.94523 verify=46.25 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 15/16 (first=44.842 ms)",
+        "ref : 36606 368 59211 191105 477 42387 198 46 291 6630 85012 583 262 1829 323 12040",
+        "got : 36606 256 59211 191105 477 42387 198 46 291 6630 85012 583 262 1829 323 12040",
+        "[VERIFY16] 11 rounds: median=44.9113 ms/r | min=44.5412 ms/r | max=45.5761 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 25 tok in 719.813 ms (34.7312 tok/s)",
+        "Decode : 159 tok in 3183.95 ms (49.9379 tok/s, 20.0249 ms/tok)",
+        "Token IDs: 1761 36606 368 59211 191105 477 42387 198 46 291 6630 85012 583 262 1829 323 12040 149262 341 271 49496 511 4921 290"
+      ],
+      "decoded_sha256": "d84d8132ff0b8f8dda2b84ec1940553597cdd7c435c9803775e70a18b4c0684a"
+    },
+    "v3-3-tree": {
+      "lines": [
+        "Prompt IDs (25): 200000 51015 1659 67921 85012 7307 290 5581 650 1657 1435 71000 262 45364 26 37442 262 13591 3234 341 262 4595 122204 1604 26",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=13 rounds=56 commit=0.0304877 ms/r",
+        "[KFD DFLASH2] rounds=56 (copy=0) | avg_accept=2.83929 tok/r | 52.2846 ms/r (draft=5.97073 verify=46.282 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 15/16 (first=44.8885 ms)",
+        "ref : 36606 368 59211 191105 477 42387 198 46 291 6630 85012 583 262 1829 323 12040",
+        "got : 36606 256 59211 191105 477 42387 198 46 291 6630 85012 583 262 1829 323 12040",
+        "[VERIFY16] 11 rounds: median=45.0589 ms/r | min=44.7109 ms/r | max=45.329 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 25 tok in 718.784 ms (34.781 tok/s)",
+        "Decode : 159 tok in 2927.95 ms (54.3042 tok/s, 18.4148 ms/tok)",
+        "Token IDs: 1761 36606 368 59211 191105 477 42387 198 46 291 6630 85012 583 262 1829 323 12040 149262 341 271 49496 511 4921 290"
+      ],
+      "decoded_sha256": "3061daf973e6dae67d74f26c6bf0ee00e45309e2d3d4d62e2e2ca144355949a5"
+    }
+  },
+  "pre_order_kld": [
+    {
+      "prompt": 0,
+      "aligned_rows": 64,
+      "mean_kl": 2.56543845103513e-07,
+      "peak_kl": 1.6418806086624832e-05,
+      "identical_rows": 63
+    },
+    {
+      "prompt": 1,
+      "aligned_rows": 61,
+      "mean_kl": 0.00018945346649331635,
+      "peak_kl": 0.004671530525053667,
+      "identical_rows": 12
+    },
+    {
+      "prompt": 2,
+      "aligned_rows": 64,
+      "mean_kl": 3.9491101415533596e-05,
+      "peak_kl": 0.00224089094369268,
+      "identical_rows": 25
+    },
+    {
+      "prompt": 3,
+      "aligned_rows": 64,
+      "mean_kl": 0.0003952908740023434,
+      "peak_kl": 0.0060787936986399175,
+      "identical_rows": 13
+    }
+  ],
+  "pre_order_sha256": {
+    "Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf": "ba47aae11691b819069a15b79110d75e0d8444dddf0fa4d62d2155dbea3a4e50",
+    "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+    "strata-glimmer-kfd": "174b56e4dac90416cea37a16cf6aeb0b8a32e41710cf691349894a82ec04b070",
+    "glimmer_dflash2_gfx1101.gfx1101.hsaco": "0132145e8978ff2bdb07888e022b72ee221e191157fc604dcc8a6c7b4ba4a2d7",
+    "glimmer_e2e_gfx1101.gfx1101.hsaco": "2df758babc899f1e1965d7899b8080689e7bfa2319534bc51c1658327169f9f0"
+  },
+  "pre_order_needles": {
+    "needle_early": {
+      "found": true,
+      "tokens": 319
+    },
+    "needle_middle": {
+      "found": true,
+      "tokens": 653
+    },
+    "needle_late": {
+      "found": true,
+      "tokens": 521
+    }
+  },
+  "sha256": {
+    "Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf": "ba47aae11691b819069a15b79110d75e0d8444dddf0fa4d62d2155dbea3a4e50",
+    "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+    "strata-glimmer-kfd": "174b56e4dac90416cea37a16cf6aeb0b8a32e41710cf691349894a82ec04b070",
+    "glimmer_dflash2_gfx1101.gfx1101.hsaco": "c3adf619d79f490bd1af6fe8c2a27fac7b31681cdc48955f09fc392f8bca1240",
+    "glimmer_e2e_gfx1101.gfx1101.hsaco": "2df758babc899f1e1965d7899b8080689e7bfa2319534bc51c1658327169f9f0"
+  },
+  "results": {
+    "ord-0-on": {
+      "lines": [
+        "Prompt IDs (23): 200000 21764 16728 2164 142094 2323 47756 2486 57454 5378 18298 2202 140052 27082 1169 15121 178383 7986 2202 137218 67997 60928 693",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[KFD DFLASH2] rounds=75 (copy=3) | avg_accept=2.12 tok/r | 53.1393 ms/r (draft=5.92162 verify=47.2173 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.2606 ms)",
+        "[VERIFY16] 11 rounds: median=45.3525 ms/r | min=45.0758 ms/r | max=45.8589 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 23 tok in 666.611 ms (34.5029 tok/s)",
+        "Decode : 159 tok in 3985.47 ms (39.895 tok/s, 25.0658 ms/tok)",
+        "Token IDs: 430 220 48827 721 333 30752 53 12133 198 21764 16728 2164 142094 2323 47756 2486 57454 5378 18298 2202 140052 27082 1169 15121"
+      ],
+      "decoded_sha256": "8ad3d32a31c6f2935e56a0899208db6c846f247b70af454d33fc97fa8e555bcf"
+    },
+    "ord-0-tree": {
+      "lines": [
+        "Prompt IDs (23): 200000 21764 16728 2164 142094 2323 47756 2486 57454 5378 18298 2202 140052 27082 1169 15121 178383 7986 2202 137218 67997 60928 693",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=11 rounds=67 commit=0.0300405 ms/r",
+        "[KFD DFLASH2] rounds=67 (copy=3) | avg_accept=2.37313 tok/r | 52.9021 ms/r (draft=5.90541 verify=46.9653 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.2879 ms)",
+        "[VERIFY16] 11 rounds: median=45.3705 ms/r | min=45.0999 ms/r | max=45.618 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 23 tok in 666.006 ms (34.5342 tok/s)",
+        "Decode : 159 tok in 3544.46 ms (44.8587 tok/s, 22.2922 ms/tok)",
+        "Token IDs: 430 220 48827 721 333 30752 53 12133 198 21764 16728 2164 142094 2323 47756 2486 57454 5378 18298 2202 140052 27082 1169 15121"
+      ],
+      "decoded_sha256": "8ad3d32a31c6f2935e56a0899208db6c846f247b70af454d33fc97fa8e555bcf"
+    },
+    "ord-1-on": {
+      "lines": [
+        "Prompt IDs (25): 200000 1251 85697 2595 24 1090 24 15865 1960 257 1319 1369 2595 24 15865 402 37903 290 5981 6344 341 5290 1472 9144 335",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[KFD DFLASH2] rounds=35 (copy=2) | avg_accept=4.54286 tok/r | 52.8223 ms/r (draft=5.78987 verify=47.032 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.4132 ms)",
+        "[VERIFY16] 11 rounds: median=45.4741 ms/r | min=45.1272 ms/r | max=45.6946 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 25 tok in 725.749 ms (34.4472 tok/s)",
+        "Decode : 159 tok in 1848.8 ms (86.002 tok/s, 11.6276 ms/tok)",
+        "Token IDs: 1251 85697 2595 24 1090 24 15865 1960 277 677 2500 20 821 24 1369 2595 24 15865 2222 26992 600 25 85697 20"
+      ],
+      "decoded_sha256": "6f983148f31c4c52cbd1d414ff509dcf7b09baf724d429e61b5c6bfff595b10d"
+    },
+    "ord-1-tree": {
+      "lines": [
+        "Prompt IDs (25): 200000 1251 85697 2595 24 1090 24 15865 1960 257 1319 1369 2595 24 15865 402 37903 290 5981 6344 341 5290 1472 9144 335",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=6 rounds=33 commit=0.0299995 ms/r",
+        "[KFD DFLASH2] rounds=33 (copy=3) | avg_accept=4.81818 tok/r | 52.727 ms/r (draft=5.59321 verify=47.1025 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.1888 ms)",
+        "[VERIFY16] 11 rounds: median=45.4075 ms/r | min=45.1745 ms/r | max=45.7614 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 25 tok in 726.198 ms (34.4259 tok/s)",
+        "Decode : 159 tok in 1740.01 ms (91.3789 tok/s, 10.9434 ms/tok)",
+        "Token IDs: 1251 85697 2595 24 1090 24 15865 1960 277 677 2500 20 821 24 1369 2595 24 15865 2222 26992 600 25 85697 20"
+      ],
+      "decoded_sha256": "6f983148f31c4c52cbd1d414ff509dcf7b09baf724d429e61b5c6bfff595b10d"
+    },
+    "ord-2-on": {
+      "lines": [
+        "Prompt IDs (26): 200000 45 9394 18539 552 220 2834 38 2127 341 65120 220 3461 6231 6650 26 2473 1232 2406 536 27711 43 9615 290 12398 26",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[KFD DFLASH2] rounds=22 (copy=6) | avg_accept=7.22727 tok/r | 50.6331 ms/r (draft=4.38368 verify=46.2489 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.3237 ms)",
+        "[VERIFY16] 11 rounds: median=45.4814 ms/r | min=45.2042 ms/r | max=45.7403 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 26 tok in 754.864 ms (34.4433 tok/s)",
+        "Decode : 159 tok in 1113.94 ms (142.736 tok/s, 7.00594 ms/tok)",
+        "Token IDs: 200007 200022 140680 328 76976 200023 954 9394 18539 552 3721 2834 38 2127 93578 3461 6231 319 220 29 6711 220 2080 6231"
+      ],
+      "decoded_sha256": "f8501b0c1b13b50ad2e46ba68252e6bbde8d4a4036ce7f8be5e4c4a6b429a5e2"
+    },
+    "ord-2-tree": {
+      "lines": [
+        "Prompt IDs (26): 200000 45 9394 18539 552 220 2834 38 2127 341 65120 220 3461 6231 6650 26 2473 1232 2406 536 27711 43 9615 290 12398 26",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=1 rounds=23 commit=0.0301131 ms/r",
+        "[KFD DFLASH2] rounds=23 (copy=6) | avg_accept=6.91304 tok/r | 50.8124 ms/r (draft=4.47615 verify=46.3048 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.2958 ms)",
+        "[VERIFY16] 11 rounds: median=45.5774 ms/r | min=45.2476 ms/r | max=46.0561 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 26 tok in 755.17 ms (34.4293 tok/s)",
+        "Decode : 159 tok in 1168.7 ms (136.049 tok/s, 7.35031 ms/tok)",
+        "Token IDs: 200007 200022 140680 328 76976 200023 954 9394 18539 552 3721 2834 38 2127 93578 3461 6231 319 220 29 6711 220 2080 6231"
+      ],
+      "decoded_sha256": "f8501b0c1b13b50ad2e46ba68252e6bbde8d4a4036ce7f8be5e4c4a6b429a5e2"
+    },
+    "ord-3-on": {
+      "lines": [
+        "Prompt IDs (25): 200000 51015 1659 67921 85012 7307 290 5581 650 1657 1435 71000 262 45364 26 37442 262 13591 3234 341 262 4595 122204 1604 26",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[KFD DFLASH2] rounds=66 (copy=0) | avg_accept=2.40909 tok/r | 53.1801 ms/r (draft=6.14638 verify=47.0333 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.3859 ms)",
+        "[VERIFY16] 11 rounds: median=45.5355 ms/r | min=45.3334 ms/r | max=45.7773 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 25 tok in 726.177 ms (34.4268 tok/s)",
+        "Decode : 159 tok in 3509.9 ms (45.3004 tok/s, 22.0748 ms/tok)",
+        "Token IDs: 1761 36606 368 59211 191105 477 42387 198 46 291 6630 85012 583 262 1829 323 12040 149262 341 271 49496 511 4921 290"
+      ],
+      "decoded_sha256": "f090e9552888d29dbaa717770456fd43a77490d7706b0bc52c92d4627b929fdc"
+    },
+    "ord-3-tree": {
+      "lines": [
+        "Prompt IDs (25): 200000 51015 1659 67921 85012 7307 290 5581 650 1657 1435 71000 262 45364 26 37442 262 13591 3234 341 262 4595 122204 1604 26",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=13 rounds=57 commit=0.0302321 ms/r",
+        "[KFD DFLASH2] rounds=57 (copy=0) | avg_accept=2.78947 tok/r | 53.2397 ms/r (draft=6.18869 verify=47.0196 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.5572 ms)",
+        "[VERIFY16] 11 rounds: median=45.6337 ms/r | min=45.3504 ms/r | max=46.1654 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 25 tok in 726.371 ms (34.4177 tok/s)",
+        "Decode : 159 tok in 3034.68 ms (52.3944 tok/s, 19.086 ms/tok)",
+        "Token IDs: 1761 36606 368 59211 191105 477 42387 198 46 291 6630 85012 583 262 1829 323 12040 149262 341 271 49496 511 4921 290"
+      ],
+      "decoded_sha256": "f090e9552888d29dbaa717770456fd43a77490d7706b0bc52c92d4627b929fdc"
+    },
+    "fresh-4-on": {
+      "lines": [
+        "Prompt IDs (41): 200000 5549 67246 2903 2130 51440 12646 4531 11654 51747 16522 104559 121396 31958 41769 14698 60928 2053 5659 7355 49190 1169 186979 144265 7702 942 656 5858 3022 2323 1872 105054 2130 9386 9883 5972 143122 41769 14698 41824 2109",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[KFD DFLASH2] rounds=10 (copy=6) | avg_accept=9.5 tok/r | 48.9288 ms/r (draft=2.41852 verify=46.5099 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.9296 ms)",
+        "[VERIFY16] 11 rounds: median=46.1068 ms/r | min=45.7187 ms/r | max=46.5897 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 41 tok in 1196.37 ms (34.2704 tok/s)",
+        "Decode : 95 tok in 489.304 ms (194.153 tok/s, 5.15057 ms/tok)",
+        "Token IDs: 368 5659 7355 49190 1169 186979 144265 7702 942 656 5858 3022 2323 1872 105054 2130 9386 9883 5972 99091 368 5659 7355 49190"
+      ],
+      "decoded_sha256": "f96aeecc6684de2579096fba79333fa332ae00a88100e00b615adc83dffbc1de"
+    },
+    "fresh-4-tree": {
+      "lines": [
+        "Prompt IDs (41): 200000 5549 67246 2903 2130 51440 12646 4531 11654 51747 16522 104559 121396 31958 41769 14698 60928 2053 5659 7355 49190 1169 186979 144265 7702 942 656 5858 3022 2323 1872 105054 2130 9386 9883 5972 143122 41769 14698 41824 2109",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=0 rounds=10 commit=0.0299392 ms/r",
+        "[KFD DFLASH2] rounds=10 (copy=6) | avg_accept=9.5 tok/r | 49.2804 ms/r (draft=2.41398 verify=46.8349 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.7937 ms)",
+        "[VERIFY16] 11 rounds: median=46.2274 ms/r | min=45.9631 ms/r | max=46.5096 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 41 tok in 1195.34 ms (34.2999 tok/s)",
+        "Decode : 95 tok in 492.82 ms (192.768 tok/s, 5.18758 ms/tok)",
+        "Token IDs: 368 5659 7355 49190 1169 186979 144265 7702 942 656 5858 3022 2323 1872 105054 2130 9386 9883 5972 99091 368 5659 7355 49190"
+      ],
+      "decoded_sha256": "f96aeecc6684de2579096fba79333fa332ae00a88100e00b615adc83dffbc1de"
+    },
+    "fresh-5-on": {
+      "lines": [
+        "Prompt IDs (38): 200000 5389 1809 290 677 7073 328 9412 21838 290 2618 1750 335 1488 14343 198 1251 1208 2595 24 24668 14139 1960 257 1319 24668 584 612 100 1149 2223 74510 4246 1023 600 1488 14343 198",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[KFD DFLASH2] rounds=22 (copy=2) | avg_accept=4.31818 tok/r | 52.4037 ms/r (draft=5.58256 verify=46.8208 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.8109 ms)",
+        "[VERIFY16] 11 rounds: median=45.9295 ms/r | min=45.8088 ms/r | max=46.2061 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 38 tok in 1107.62 ms (34.3078 tok/s)",
+        "Decode : 95 tok in 1152.9 ms (82.4012 tok/s, 12.1357 ms/tok)",
+        "Token IDs: 1251 1208 2595 24 24668 14139 1960 277 563 24668 373 4748 600 322 24668 319 9440 277 677 24668 584 612 100 1149"
+      ],
+      "decoded_sha256": "afb671e2cf120f9260cb21c768e4a7cae41619f9ba28345fd121efdcd0bf098d"
+    },
+    "fresh-5-tree": {
+      "lines": [
+        "Prompt IDs (38): 200000 5389 1809 290 677 7073 328 9412 21838 290 2618 1750 335 1488 14343 198 1251 1208 2595 24 24668 14139 1960 257 1319 24668 584 612 100 1149 2223 74510 4246 1023 600 1488 14343 198",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=2 rounds=21 commit=0.030125 ms/r",
+        "[KFD DFLASH2] rounds=21 (copy=2) | avg_accept=4.52381 tok/r | 52.372 ms/r (draft=5.5888 verify=46.7515 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=46.1382 ms)",
+        "[VERIFY16] 11 rounds: median=46.1001 ms/r | min=45.7935 ms/r | max=46.503 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 38 tok in 1108.7 ms (34.2745 tok/s)",
+        "Decode : 95 tok in 1099.83 ms (86.3771 tok/s, 11.5771 ms/tok)",
+        "Token IDs: 1251 1208 2595 24 24668 14139 1960 277 563 24668 373 4748 600 322 24668 319 9440 277 677 24668 584 612 100 1149"
+      ],
+      "decoded_sha256": "afb671e2cf120f9260cb21c768e4a7cae41619f9ba28345fd121efdcd0bf098d"
+    },
+    "fresh-6-on": {
+      "lines": [
+        "Prompt IDs (34): 200000 45 8297 17369 220 32 4242 341 220 34 10950 89986 26 10255 89986 583 20703 3905 19585 26 22609 290 6833 323 1472 4242 89986 486 262 12904 8827 341 11341 26",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[KFD DFLASH2] rounds=25 (copy=1) | avg_accept=3.8 tok/r | 52.2117 ms/r (draft=5.84662 verify=46.3647 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.7482 ms)",
+        "[VERIFY16] 11 rounds: median=45.8819 ms/r | min=45.4356 ms/r | max=46.0674 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 34 tok in 989.907 ms (34.3467 tok/s)",
+        "Decode : 95 tok in 1305.31 ms (72.7798 tok/s, 13.7401 ms/tok)",
+        "Token IDs: 200007 200022 140680 328 76976 200023 954 6833 323 20633 1472 4242 89986 3905 19585 373 9135 310 1472 26520 1574 8136 24 290"
+      ],
+      "decoded_sha256": "2d3646449b76d01f33bea26c6d9157832f30fe1f96937867fc7b046ce96692da"
+    },
+    "fresh-6-tree": {
+      "lines": [
+        "Prompt IDs (34): 200000 45 8297 17369 220 32 4242 341 220 34 10950 89986 26 10255 89986 583 20703 3905 19585 26 22609 290 6833 323 1472 4242 89986 486 262 12904 8827 341 11341 26",
+        "[REPLAY] M=1 BOS residual and argmax stable (3/3)",
+        "[TREE] branch hits=0 rounds=25 commit=0.0304656 ms/r",
+        "[KFD DFLASH2] rounds=25 (copy=1) | avg_accept=3.8 tok/r | 52.2927 ms/r (draft=5.86897 verify=46.3919 [ACE overlap])",
+        "[VERIFY16] Argmax vs DFlash2: 16/16 (first=45.7279 ms)",
+        "[VERIFY16] 11 rounds: median=45.9748 ms/r | min=45.7841 ms/r | max=46.1053 ms/r (HIP baseline=46.17 ms/r)",
+        "Prefill: 34 tok in 990.63 ms (34.3216 tok/s)",
+        "Decode : 95 tok in 1307.33 ms (72.6673 tok/s, 13.7613 ms/tok)",
+        "Token IDs: 200007 200022 140680 328 76976 200023 954 6833 323 20633 1472 4242 89986 3905 19585 373 9135 310 1472 26520 1574 8136 24 290"
+      ],
+      "decoded_sha256": "2d3646449b76d01f33bea26c6d9157832f30fe1f96937867fc7b046ce96692da"
+    }
+  },
+  "needles": {
+    "needle_early": {
+      "found": true,
+      "tokens": 319
+    },
+    "needle_middle": {
+      "found": true,
+      "tokens": 653
+    },
+    "needle_late": {
+      "found": true,
+      "tokens": 521
+    }
+  },
+  "kld": {
+    "3": {
+      "ordered_linear_vs_tree": {
+        "aligned_rows": 64,
+        "mean_kl": 0.0,
+        "peak_kl": 0.0,
+        "identical_rows": 64
+      },
+      "pre_order_linear_vs_ordered_tree": {
+        "aligned_rows": 37,
+        "mean_kl": 0.00035071438302099563,
+        "peak_kl": 0.002276125492588944,
+        "identical_rows": 5
+      }
+    },
+    "1": {
+      "ordered_linear_vs_tree": {
+        "aligned_rows": 64,
+        "mean_kl": 0.0,
+        "peak_kl": 0.0,
+        "identical_rows": 64
+      },
+      "pre_order_linear_vs_ordered_tree": {
+        "aligned_rows": 19,
+        "mean_kl": 0.0002195516027165592,
+        "peak_kl": 0.0036622978390768233,
+        "identical_rows": 2
+      }
+    },
+    "0": {
+      "ordered_linear_vs_tree": {
+        "aligned_rows": 64,
+        "mean_kl": 0.0,
+        "peak_kl": 0.0,
+        "identical_rows": 64
+      },
+      "pre_order_linear_vs_ordered_tree": {
+        "aligned_rows": 64,
+        "mean_kl": 0.00029863347479313875,
+        "peak_kl": 0.0032231059968510565,
+        "identical_rows": 1
+      }
+    },
+    "2": {
+      "ordered_linear_vs_tree": {
+        "aligned_rows": 64,
+        "mean_kl": 0.0,
+        "peak_kl": 0.0,
+        "identical_rows": 64
+      },
+      "pre_order_linear_vs_ordered_tree": {
+        "aligned_rows": 64,
+        "mean_kl": 0.00010421081470381088,
+        "peak_kl": 0.00552159760779451,
+        "identical_rows": 3
+      }
+    },
+    "4": {
+      "ordered_linear_vs_tree": {
+        "aligned_rows": 64,
+        "mean_kl": 0.0,
+        "peak_kl": 0.0,
+        "identical_rows": 64
+      },
+      "pre_order_linear_vs_ordered_tree": {
+        "aligned_rows": 64,
+        "mean_kl": 7.356800701036258e-05,
+        "peak_kl": 0.0034486588113481088,
+        "identical_rows": 2
+      }
+    },
+    "5": {
+      "ordered_linear_vs_tree": {
+        "aligned_rows": 64,
+        "mean_kl": 0.0,
+        "peak_kl": 0.0,
+        "identical_rows": 64
+      },
+      "pre_order_linear_vs_ordered_tree": {
+        "aligned_rows": 64,
+        "mean_kl": 0.00013230095726739978,
+        "peak_kl": 0.002203577830410847,
+        "identical_rows": 1
+      }
+    },
+    "6": {
+      "ordered_linear_vs_tree": {
+        "aligned_rows": 64,
+        "mean_kl": 0.0,
+        "peak_kl": 0.0,
+        "identical_rows": 64
+      },
+      "pre_order_linear_vs_ordered_tree": {
+        "aligned_rows": 64,
+        "mean_kl": 0.0002319573810801364,
+        "peak_kl": 0.004158664825738396,
+        "identical_rows": 3
+      }
+    }
+  }
+}

@@ -594,7 +594,7 @@ inline void swift_w7_gr_hc_down_scalar_ref_host(
 // ---------------------------------------------------------------------------
 #if defined(__HIPCC__)
 
-__global__ __launch_bounds__(kBlockThreads)
+static __global__ __launch_bounds__(kBlockThreads)
 void swift_w7_kq_q4k_4row_kernel(
     const BlockQ4K* __restrict__ w,
     const BlockQ8_1* __restrict__ x,
@@ -703,7 +703,7 @@ void swift_w7_kq_q4k_4row_kernel(
     }
 }
 
-__global__ __launch_bounds__(kBlockThreads)
+static __global__ __launch_bounds__(kBlockThreads)
 void swift_w7_gr_hc_down_4row_kernel(
     const uint16_t* __restrict__ w_bf16,
     const float* __restrict__ x,

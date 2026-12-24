@@ -162,15 +162,9 @@ STRATA_W6_GDN_HD float rdna3_gdn_sigmoid_rcp_f32(float x) noexcept {
 STRATA_W6_GDN_HD void rdna3_vopd_dual_mul_f32(
     float& out0, float a0, float b0,
     float& out1, float a1, float b1) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile(
-        "v_dual_mul_f32 %0, %2, %3 :: v_dual_mul_f32 %1, %4, %5"
-        : "=v"(out0), "=v"(out1)
-        : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
-#else
+    // Let LLVM emit bank-legal VOPD v_dual_mul_f32 on gfx1101.
     out0 = a0 * b0;
     out1 = a1 * b1;
-#endif
 }
 
 /// Dual-issue fused multiply-accumulate:
@@ -354,7 +348,7 @@ inline void swift_gdn_state_asm_w6_host_ref(
 //      gridDim  = (D / 2, num_heads, 1)
 // ============================================================================
 #if defined(__HIPCC__)
-__global__ __launch_bounds__(kWaveSize)
+static __global__ __launch_bounds__(kWaveSize)
 void swift_gdn_state_asm_w6_kernel(
     float* __restrict__ state,               // [num_heads, D, D]
     const float* __restrict__ q,             // [num_steps, num_heads, D]

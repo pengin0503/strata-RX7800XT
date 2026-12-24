@@ -726,9 +726,13 @@ static bool sm70_default_on(int major, int minor) {
 
 bool scores_thread_on() {
     const int env = env_tristate("STRATA_SCORES_THREAD");
+#if defined(__HIPCC__)
+    return env > 0;
+#else
     if (env >= 0) return env != 0;
     const QsaDeviceProps* p = qsa_current_device_props();
     return p != nullptr && (strata::sm75_default(p->major, p->minor) || sm70_default_on(p->major, p->minor));
+#endif
 }
 
 bool scores_halve_on() {

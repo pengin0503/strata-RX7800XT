@@ -38,6 +38,9 @@
 #include "strata/prefill/h11p_pair_prefix.hpp"
 #include "moe_f16_common.cuh"
 #include "moe_f16_kq.hpp"
+#include "moe_fused_iq_h11p_wave2.hpp"
+#include "h11p_boverlap_qsa_scan_w3_gfx1101.hpp"
+#include "swift_w7_prefill_callsite_bridge_gfx1101.hpp"
 #include "moe_p1a.hpp"
 #endif
 

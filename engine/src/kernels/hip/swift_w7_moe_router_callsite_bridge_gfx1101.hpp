@@ -360,7 +360,7 @@ inline void moe_down_top8_weighted_reduce_w7_emulate_host(
 /// Launch geometry:
 ///   grid  = dim3(n_cols, 1, 1)
 ///   block = dim3(kWaveSize, 1, 1)   // 1 Wave32 per output column
-__global__ __launch_bounds__(kWaveSize)
+static __global__ __launch_bounds__(kWaveSize)
 inline void swift_moe_down_top8_reduce_w7_kernel(
     const float* __restrict__ expert_out_8xN,
     const float* __restrict__ router_w_8,

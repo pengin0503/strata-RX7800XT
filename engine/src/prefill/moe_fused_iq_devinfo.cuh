@@ -226,12 +226,12 @@ void init_dev_info(int dev, DevInfo& d) {
         cudaDeviceProp prop;
         hipFuncAttributes fa{};
         const bool props = cudaGetDeviceProperties(&prop, dev) == cudaSuccess;
-        d.w12 = props && strata::kernels::gfx_arch_is_gfx12_wmma(prop.gcnArchName);
-        d.g1151 = props && strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName);
-        d.g11_wmma = props && strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName);
-        d.g11 = props && strata::kernels::gfx_arch_is_discrete_rdna3(prop.gcnArchName);
-        d.g1101 = props && prop.warpSize == 32 && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
-        d.g1103 = props && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1103");
+        d.w12 = props && ::strata::kernels::gfx_arch_is_gfx12_wmma(prop.gcnArchName);
+        d.g1151 = props && ::strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName);
+        d.g11_wmma = props && ::strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName);
+        d.g11 = props && ::strata::kernels::gfx_arch_is_discrete_rdna3(prop.gcnArchName);
+        d.g1101 = props && prop.warpSize == 32 && ::strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
+        d.g1103 = props && ::strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1103");
         // the arch lists of STRATA_NAT_W11 / STRATA_NAT_W12 (gfx_arch.hpp: never a prefix - another gfx11 / gfx12 part
         // has the trapping body, which hipFuncGetAttributes and the occupancy query still accept).  And the body this
         // build loaded for the device is the real one: the __builtin_trap() stub (a gfx11-generic / gfx12-generic or

@@ -179,17 +179,12 @@ STRATA_W7_DF2_HD int32_t rdna3_q6k_dot4_iu8(
 STRATA_W7_DF2_D float rdna3_wave32_dpp_row_shr_bcast_sum_f32(float v) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     float sum = v;
-    asm volatile(
-        "v_add_f32_dpp %0, %0, %0 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
-        "v_add_f32_dpp %0, %0, %0 row_shr:2 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
-        "v_add_f32_dpp %0, %0, %0 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
-        "v_add_f32_dpp %0, %0, %0 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
-        "v_add_f32_dpp %0, %0, %0 row_bcast:15 row_mask:0xa bank_mask:0xf bound_ctrl:1\n\t"
-        "v_add_f32_dpp %0, %0, %0 row_bcast:31 row_mask:0xc bank_mask:0xf bound_ctrl:1"
-        : "+v"(sum));
-    float bcast = 0.0f;
-    asm volatile("v_readlane_b32 %0, %1, 31" : "=s"(bcast) : "v"(sum));
-    return bcast;
+    sum += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(sum), __float_as_int(sum), 0x76543210u, 0xfedcba98u, false, false));
+    sum += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(sum), 0x168, 0xF, 0xF, true));
+    sum += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(sum), 0x164, 0xF, 0xF, true));
+    sum += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(sum), 0x162, 0xF, 0xF, true));
+    sum += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(sum), 0x161, 0xF, 0xF, true));
+    return sum;
 #else
     return v;
 #endif
@@ -413,7 +408,7 @@ inline void swift_df2_other_conv_rms_silu_w7_host(
 /// Zero-LDS (0 B), zero-scratch (SCR = 0 B) Wave32 Q6_K head kernel for gfx1101.
 /// Each Wave32 computes one output row's logit using `v_bfe_u32` + `v_lshl_or_b32`
 /// + `v_dot4_i32_iu8` and `row_shr:1/2/4/8` + `row_bcast:15/31` DPP reduction.
-__global__ __launch_bounds__(kWaveSize, 8)
+static __global__ __launch_bounds__(kWaveSize, 8)
 void swift_df2_head_q6k_w7_kernel(
     const uint8_t* __restrict__ w_q6k,   // [n_out][nb][210]
     const int8_t* __restrict__ x_q8,     // [n_in]
@@ -434,7 +429,7 @@ void swift_df2_head_q6k_w7_kernel(
         const int8_t* sc = reinterpret_cast<const int8_t*>(blk + kQ6KQlBytes + kQ6KQhBytes);
         uint16_t d_bits = 0u;
         d_bits = static_cast<uint16_t>(blk[208]) | (static_cast<uint16_t>(blk[209]) << 8u);
-        const float d = __half2float(__ushort_as_half(d_bits));
+        const float d = static_cast<float>(*reinterpret_cast<const _Float16*>(&d_bits));
         const int8_t* xb = x_q8 + static_cast<std::size_t>(b) * kQ6KBlockElems;
         const float xd = x_scales[b];
 
@@ -474,7 +469,7 @@ void swift_df2_head_q6k_w7_kernel(
 
 /// Fused `df2_other` Conv1d + RMSNorm + SiLU kernel for gfx1101 with VOPD dual-issue.
 /// Zero LDS (0 B), zero scratch (SCR = 0 B), Wave32 per row.
-__global__ __launch_bounds__(kWaveSize, 8)
+static __global__ __launch_bounds__(kWaveSize, 8)
 void swift_df2_other_conv_rms_silu_w7_kernel(
     const float* __restrict__ x,
     const float* __restrict__ dyn,

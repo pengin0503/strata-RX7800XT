@@ -103,15 +103,9 @@ STRATA_W5_GR_HC_HD void rdna3_vopd_dual_fmac_f32(
 STRATA_W5_GR_HC_HD void rdna3_vopd_dual_mul_f32(
     float& out0, float a0, float b0,
     float& out1, float a1, float b1) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    asm volatile(
-        "v_dual_mul_f32 %0, %2, %3 :: v_dual_mul_f32 %1, %4, %5"
-        : "=v"(out0), "=v"(out1)
-        : "v"(a0), "v"(b0), "v"(a1), "v"(b1));
-#else
+    // Let LLVM emit bank-legal VOPD v_dual_mul_f32 on gfx1101 without hardcoded VGPR bank conflicts.
     out0 = a0 * b0;
     out1 = a1 * b1;
-#endif
 }
 
 // ============================================================================
@@ -266,7 +260,7 @@ inline void swift_gr_hc_4stream_vopd_w5_host(
 /// Single-wave (32-thread) fused 4-stream Hyper-Connection residual mix + RMSNorm
 /// kernel for gfx1101. Zero LDS (0 B), zero scratch (SCR = 0 B), target VGPR <= 64.
 /// One Wave32 processes one token row of shape [4][dim].
-__global__ __launch_bounds__(kWaveSize, 8)
+static __global__ __launch_bounds__(kWaveSize, 8)
 void swift_gr_hc_4stream_vopd_w5_kernel(
     const float* __restrict__ residual,     // [tokens][4][dim]
     const float* __restrict__ branch,       // [tokens][4][dim]

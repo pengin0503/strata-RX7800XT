@@ -602,8 +602,7 @@ void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
                  void* stream) {
     if (iq_only(ggml_type)) {
         if (blocks == nullptr || out == nullptr || row0 < 0 || rows <= 0 || cols <= 0) {
-            std::fprintf(stderr, "dequant_f16: invalid arguments
-");
+            std::fprintf(stderr, "dequant_f16: invalid arguments\n");
             std::exit(1);
         }
         iq_dequant_f16(ggml_type, (const uint8_t*) blocks + (size_t) row0 * iq_row_bytes(ggml_type, cols), rows * cols,
@@ -625,8 +624,7 @@ bool dequant_f16_ld(int ggml_type, const void* blocks, int64_t row0, int64_t row
 void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, float* out, void* stream) {
     if (iq_only(ggml_type)) {
         if (blocks == nullptr || out == nullptr || row0 < 0 || rows <= 0 || cols <= 0) {
-            std::fprintf(stderr, "dequant_f32: invalid arguments
-");
+            std::fprintf(stderr, "dequant_f32: invalid arguments\n");
             std::exit(1);
         }
         iq_dequant_f32(ggml_type, (const uint8_t*) blocks + (size_t) row0 * iq_row_bytes(ggml_type, cols), rows * cols,

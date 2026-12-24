@@ -44,14 +44,15 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
 void rdna_gr_init();
 }  // namespace strata::kernels
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../hip/gfx1101_fused_gr_wmma.cuh"
+#endif
+
 namespace strata::kernels {
 #include "fused_gr_base.cuh"
 #include "fused_gr_split_amd.cuh"
 #include "fused_gr_q8_part1.cuh"
 #include "fused_gr_q8_part2.cuh"
-#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
-#include "../hip/gfx1101_fused_gr_wmma.cuh"
-#endif
 
 static void check_fgr_launch(const char* tag) {
     const cudaError_t e = cudaGetLastError();
@@ -234,7 +235,7 @@ static int gr_variant_for(GrReadDevice device) {
 static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                                       unsigned long long* stamp_buf, int stamp_i0, int window_rows, bool* fold_once = nullptr,
                                       HcInputStage* input = nullptr
-#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#if defined(__HIP_PLATFORM_AMD__)
                                       , const hip::wmma_gr::FusedGrWmmaWorkspace* wmma_ws = nullptr
 #endif
                                       ) {
@@ -303,7 +304,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     m.T = n_tok;
     m.vec4_sum = q8 && mmvq_env_flag("STRATA_Q81_VEC4", true);
     cudaStream_t st = (cudaStream_t) stream;
-#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#if defined(__HIP_PLATFORM_AMD__)
     // Opt-in RDNA3 (gfx1101) Wave32 WMMA BF16 HC write/norm/down/up path (default 0).
     // Strictly caller-owned workspace (SCR = 0 B, zero static float* s_scratch, zero hipMalloc in graph capture).
     if (wmma_ws != nullptr && fgr_env_bool_tri("STRATA_GR_WMMA") == 1 && n_tok >= 16 &&
@@ -441,7 +442,6 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     if (split > 0) {   // 2 kernels; scratch = partials + sums of squares
         float* part = xn_scratch;
         float* ssg = xn_scratch + (size_t) n_tok * HC * 2 * PR;   // room for S = 2
-        strata::dispatch::kernel(strata::dispatch::kHc, 20 + split, 0, N, LR, n_tok);   // BW-MEASURE: the stream-split (v3) bf16 read; it declines Q8 weights (s_down set)
         const size_t sm = (size_t) n_tok * (N / split) * sizeof(float);
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
         const int forced_pf = g_v3_pf_force.load(std::memory_order_relaxed);
@@ -597,7 +597,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     return q8;
 }
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#if defined(__HIP_PLATFORM_AMD__)
 // Caller-owned WMMA entry point (no edit to engine/include/strata/kernels/fused_gr.hpp).
 // Dispatches HcWriteWm -> FusedGrDownSiluWm -> FusedGrUpMixWm directly for any T >= 1
 // (no kFusedGrMaxT=8 ceiling) when STRATA_GR_WMMA=1 and workspace/alignment/contiguity pass;
@@ -760,7 +760,6 @@ void hc_exact_q8_to_bf16(const uint8_t* planar, uint16_t* out, size_t count, voi
         reinterpret_cast<const uint2*>(planar), reinterpret_cast<const uint16_t*>(planar + h::kElements),
         reinterpret_cast<uint4*>(out));
     check_fgr_launch("hc_exact_q8_to_bf16");
-    strata::dispatch::kernel(strata::dispatch::kHc, 47, 1, h::kInput, h::kOutput, 1);
 #else
     (void) planar; (void) out; (void) count; (void) stream;
     std::fprintf(stderr, "hc_exact_q8_to_bf16: requires HIP\n");

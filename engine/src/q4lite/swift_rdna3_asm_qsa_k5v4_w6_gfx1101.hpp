@@ -171,44 +171,11 @@ STRATA_W6_T2_HD void rdna3_vopd_dual_fmac_f32(
 STRATA_W6_T2_D float rdna3_fwht32_ds_swizzle(float x, int lane) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     float v = x;
-    uint32_t partner_u = 0u;
-    float partner = 0.0f;
-
-    // Stage 0: XOR 1
-    asm volatile("ds_swizzle_b32 %0, %1 offset:swizzle(BITMODE,31,0,1)"
-                 : "=v"(partner_u) : "v"(std::bit_cast<uint32_t>(v)));
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-    partner = std::bit_cast<float>(partner_u);
-    v = ((lane & 1) == 0) ? (v + partner) : (partner - v);
-
-    // Stage 1: XOR 2
-    asm volatile("ds_swizzle_b32 %0, %1 offset:swizzle(BITMODE,31,0,2)"
-                 : "=v"(partner_u) : "v"(std::bit_cast<uint32_t>(v)));
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-    partner = std::bit_cast<float>(partner_u);
-    v = ((lane & 2) == 0) ? (v + partner) : (partner - v);
-
-    // Stage 2: XOR 4
-    asm volatile("ds_swizzle_b32 %0, %1 offset:swizzle(BITMODE,31,0,4)"
-                 : "=v"(partner_u) : "v"(std::bit_cast<uint32_t>(v)));
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-    partner = std::bit_cast<float>(partner_u);
-    v = ((lane & 4) == 0) ? (v + partner) : (partner - v);
-
-    // Stage 3: XOR 8
-    asm volatile("ds_swizzle_b32 %0, %1 offset:swizzle(BITMODE,31,0,8)"
-                 : "=v"(partner_u) : "v"(std::bit_cast<uint32_t>(v)));
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-    partner = std::bit_cast<float>(partner_u);
-    v = ((lane & 8) == 0) ? (v + partner) : (partner - v);
-
-    // Stage 4: XOR 16
-    asm volatile("ds_swizzle_b32 %0, %1 offset:swizzle(BITMODE,31,0,16)"
-                 : "=v"(partner_u) : "v"(std::bit_cast<uint32_t>(v)));
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-    partner = std::bit_cast<float>(partner_u);
-    v = ((lane & 16) == 0) ? (v + partner) : (partner - v);
-
+    #pragma unroll
+    for (int mask = 1; mask < 32; mask <<= 1) {
+        const float partner = __shfl_xor(v, mask);
+        v = ((lane & mask) == 0) ? (v + partner) : (partner - v);
+    }
     return v * kInvSqrt32;
 #else
     (void)lane;
@@ -338,7 +305,7 @@ STRATA_W6_T2_HD int32_t pack_i8x4(
 // 4. Swift QSA Sparse Attention + Asymmetric K5/V4 kernel (0 B LDS, SCR = 0 B)
 // ---------------------------------------------------------------------------
 #if defined(__HIPCC__)
-__global__ void swift_qsa_k5v4_asm_w6_kernel(
+static __global__ void swift_qsa_k5v4_asm_w6_kernel(
     const float* __restrict__ q_f32,          // [32] query vector
     const uint32_t* __restrict__ k_packed,    // [n_tokens * kK5Words]
     const uint32_t* __restrict__ v_packed,    // [n_tokens * kV4Words]
@@ -379,16 +346,7 @@ __global__ void swift_qsa_k5v4_asm_w6_kernel(
         // Wave32 butterfly sum reduction via ds_swizzle_b32 (0 B LDS).
         #pragma unroll
         for (int s = 1; s < 32; s <<= 1) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-            uint32_t p_u = 0u;
-            asm volatile("ds_swizzle_b32 %0, %1 offset:swizzle(BITMODE,31,0,%2)"
-                         : "=v"(p_u)
-                         : "v"(std::bit_cast<uint32_t>(score)), "n"(s));
-            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-            score += std::bit_cast<float>(p_u);
-#else
             score += __shfl_xor(score, s);
-#endif
         }
 
         const float new_max = fmaxf(running_max, score);

@@ -201,17 +201,11 @@ STRATA_W7_HD constexpr int w7_pingpong_stage_idx(int step) noexcept {
 STRATA_W7_HD W7B128Packet w7_ds_read_b128_lds(const void* lds_ptr) noexcept {
     W7B128Packet pkt{};
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    const uint32_t addr = static_cast<uint32_t>(
-        __cvta_generic_to_shared(lds_ptr));
-    uint32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
-    asm volatile(
-        "ds_read_b128 {%0, %1, %2, %3}, %4\n"
-        : "=v"(r0), "=v"(r1), "=v"(r2), "=v"(r3)
-        : "v"(addr));
-    pkt.w[0] = r0;
-    pkt.w[1] = r1;
-    pkt.w[2] = r2;
-    pkt.w[3] = r3;
+    const uint4 v = *reinterpret_cast<const uint4*>(lds_ptr);
+    pkt.w[0] = v.x;
+    pkt.w[1] = v.y;
+    pkt.w[2] = v.z;
+    pkt.w[3] = v.w;
 #else
     std::memcpy(pkt.w.data(), lds_ptr, kW7DsReadB128Bytes);
 #endif

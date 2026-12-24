@@ -418,7 +418,7 @@ inline void swift_moe_iq3s_asm_w5_host_ref(
 #if defined(__HIPCC__)
 // 1 Wave32 (32 threads) per 32-element SwiGLU -> Q8_1 block + IQ3_S dot epilogue.
 // Zero LDS (0 B), SCR = 0 B, zero dynamic allocations.
-__global__ __launch_bounds__(32)
+static __global__ __launch_bounds__(32)
 inline void swift_moe_iq3s_asm_w5_kernel(
     const float* __restrict__ gate,
     const float* __restrict__ up,

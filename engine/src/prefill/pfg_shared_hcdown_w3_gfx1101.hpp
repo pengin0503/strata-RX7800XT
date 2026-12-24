@@ -166,7 +166,7 @@ STRATA_PFG_W3_HD void pfg_hcdown_silu_w3_tile_ref(
 // gfx1101 HIP kernel: BK=64 vectorized uint4 loads with XOR-swizzled LDS (16 KiB, 0 B pad)
 // and register-bounded SiLU epilogue (target VGPR <= 192..209, SCR = 0 B).
 // Note: intentionally avoids holding a second b_nxt register tile (Session 10 line 1279 trap).
-__global__ void __launch_bounds__(256, 2) pfg_hcdown_silu_w3_kernel(
+static __global__ void __launch_bounds__(256, 2) pfg_hcdown_silu_w3_kernel(
     const uint16_t* __restrict__ X, int ldx,
     const uint16_t* __restrict__ Wd,
     const uint16_t* __restrict__ Wi, int nd, int ni,

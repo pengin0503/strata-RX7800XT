@@ -352,6 +352,60 @@ struct alignas(8) GemmWmmaTile16Args {
     int32_t  K;
 };
 
+struct alignas(8) GemmWmmaPairPf64Args {
+    uint64_t d_w0;
+    uint64_t d_w1;
+    uint64_t d_x_f16;
+    uint64_t d_y0_f32;
+    uint64_t d_y1_f32;
+    int32_t  M;
+    int32_t  N;
+    int32_t  K;
+};
+
+struct alignas(8) GemmWmmaFusedGuPf64Args {
+    uint64_t d_wg;
+    uint64_t d_wu;
+    uint64_t d_x_f16;
+    uint64_t d_out_f32;
+    uint64_t d_out_f16;
+    int32_t  M;
+    int32_t  N;
+    int32_t  K;
+};
+
+struct alignas(8) GemmWmmaQ4kPfArgs {
+    uint64_t d_w;
+    uint64_t d_x_f16;
+    uint64_t d_y_f32;
+    int32_t  M;
+    int32_t  N;
+    int32_t  K;
+    float    output_mult;
+    float    softcap;
+};
+
+struct alignas(8) W12GqaAttnPrefillArgs {
+    uint64_t d_q;
+    uint64_t d_gate;
+    uint64_t d_k_f16;
+    uint64_t d_v_f16;
+    uint64_t d_k_q8;
+    uint64_t d_v_q8;
+    uint64_t d_out_f32;
+    uint64_t d_out_f16;
+    int32_t  M;
+    int32_t  start_pos;
+    int32_t  is_swa;
+    int32_t  swa_window;
+    int32_t  kv_cap;
+    int32_t  pad0;
+    uint64_t d_pos_ptr;
+    uint64_t d_out_q8;
+    uint64_t d_out_q8_scale;
+};
+static_assert(sizeof(W12GqaAttnPrefillArgs) == 112);
+
 struct alignas(8) GemvTile16KQuantArgs {
     uint64_t d_w;
     uint64_t d_x_f16;
@@ -498,7 +552,7 @@ int main(int argc, char** argv) {
     int df2_shortlist      = Df2ShortlistTable::kTotalRows; // Dynamic 48K shortlist (32K fixed + 16K dynamic = 49,152; 0 = full 202K)
     int max_tokens         = 64;
     int ctx_len            = 4096;
-    int32_t max_prefill_m  = 16;
+    int32_t max_prefill_m  = 0; // 0 = auto (512 for ctx<=32K, 128 for >32K, 16 for kv-2bit)
     bool kv_2bit           = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -523,6 +577,9 @@ int main(int argc, char** argv) {
         else if (a == "--prefill16") prefill16 = true;
         else if (a == "--prefill32") max_prefill_m = 32;
         else if (a == "--prefill64") max_prefill_m = 64;
+        else if (a == "--prefill128") max_prefill_m = 128;
+        else if (a == "--prefill256") max_prefill_m = 256;
+        else if (a == "--prefill512") max_prefill_m = 512;
         else if (a == "--kv-2bit") kv_2bit = true;
         else if (a == "--chat") chat = true;
         else if (a == "--bench-verify16") bench_v16 = true;
@@ -534,6 +591,9 @@ int main(int argc, char** argv) {
     }
 
     const bool row_prefill = !scalar_prefill && !prefill16;
+    if (max_prefill_m == 0) {
+        max_prefill_m = kv_2bit ? 16 : (ctx_len <= 32768 ? 512 : 128);
+    }
     if (scalar_prefill && prefill16) {
         std::cerr << "[FAIL] Choose one prefill mode\n";
         return 1;
@@ -584,6 +644,22 @@ int main(int argc, char** argv) {
     const auto* k_pf64_rmsnorm = reg.find("glimmer_pf64_batched_rmsnorm_kernel");
     const auto* k_pf64_qknorm  = reg.find("glimmer_pf64_batched_qknorm_rope_kernel");
     const auto* k_pf64_gqa16   = reg.find("glimmer_pf64_batched_gqa16_kernel");
+    const auto* k_w12_attn_f16 = reg.find("27w12_gqa_attn_prefill_kernelILb0E");
+    const auto* k_wmma_iq3s_pf64     = reg.find("40gemm_wmma_iq3s_tile16_f16_prefill_kernelILi64ELi128E");
+    const auto* k_wmma_iq3s_pf128_128= reg.find("40gemm_wmma_iq3s_tile16_f16_prefill_kernelILi128ELi128E");
+    const auto* k_wmma_iq3s_pf128_256= reg.find("40gemm_wmma_iq3s_tile16_f16_prefill_kernelILi128ELi256E");
+    const auto* k_wmma_xxs_pf64      = reg.find("31gemm_wmma_iq3xxs_pf64_w2_kernelILi64ELb1ELb0ELb0E");
+    const auto* k_wmma_xxs_pair64    = reg.find("36gemm_wmma_iq3xxs_pair_pf64_w2_kernelILi64ELb1ELb0ELb0E");
+    const auto* k_wmma_xxs_gu64      = reg.find("45gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernelILi64ELb1ELb0ELb0E");
+    const auto* k_wmma_xxs_xor128_128= reg.find("28gemm_wmma_iq3xxs_pf64_kernelILb1ELb0ELi128ELb1ELi128E");
+    const auto* k_wmma_xxs_xor128_256= reg.find("28gemm_wmma_iq3xxs_pf64_kernelILb1ELb0ELi128ELb1ELi256E");
+    const auto* k_wmma_q4k_pf        = reg.find("20gemm_wmma_q4k_kernelILi2ELb1ELb0ELb0ELi128E");
+    const auto* k_wmma_q4k_xor256    = reg.find("20gemm_wmma_q4k_kernelILi2ELb1ELb0ELb1ELi256E");
+    const auto* k_wmma_q5k_pf        = reg.find("31gemm_wmma_q5k_tile16_f16_kernelILi2E");
+    const auto* k_wmma_q6k_pf        = reg.find("31gemm_wmma_q6k_tile16_f16_kernelILi2E");
+    const bool has_wmma_pf_kernels =
+        k_w12_attn_f16 && k_wmma_iq3s_pf64 && k_wmma_xxs_pf64 && k_wmma_xxs_pair64 &&
+        k_wmma_xxs_gu64 && k_wmma_q4k_pf && k_wmma_q5k_pf && k_wmma_q6k_pf && k_pf64_qknorm;
     const auto* k_sr_split = has_attn_hsaco ? reg.find("glimmer_shared_row_attn_split64_f16_kernel") : nullptr;
     const auto* k_sr_combine = has_attn_hsaco ? reg.find("glimmer_shared_row_attn_combine_gate_kernel") : nullptr;
     const bool has_shared_row_kernels =
@@ -935,7 +1011,8 @@ int main(int argc, char** argv) {
     auto d_part_idx  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * lm_tiles * 4, false);
     auto d_btaps_f16 = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * 5 * H * 2, false);
     auto ib_decode   = drv.alloc_buffer(MemoryDomain::VramData, 1u << 20, true, abi::kGpuPageSize, true);
-    auto ib_prefill  = drv.alloc_buffer(MemoryDomain::VramData, estimate_pf64_budget(max_prefill_m).ib_pool_bytes, true, abi::kGpuPageSize, true);
+    auto ib_prefill  = drv.alloc_buffer(MemoryDomain::VramData, (max_prefill_m > 128) ? (4ull << 20) : estimate_pf64_budget(max_prefill_m).ib_pool_bytes, true, abi::kGpuPageSize, true);
+    auto d_pf_btoks  = drv.alloc_buffer(MemoryDomain::GttCoherent, 4096ull, true, abi::kGpuPageSize, true);
     auto ib_v16_pre  = drv.alloc_buffer(MemoryDomain::VramData, 1u << 20, true, abi::kGpuPageSize, true);
     auto ib_v16_post = drv.alloc_buffer(MemoryDomain::VramData, 256u << 10, true, abi::kGpuPageSize, true);
     auto ib_repack   = drv.alloc_buffer(MemoryDomain::GttCoherent, 256u << 10, true, abi::kGpuPageSize, true);
@@ -1147,7 +1224,8 @@ int main(int argc, char** argv) {
         prefix = full;
     };
     const uint64_t btoks_va   = gtt_buf->gpu_va + offsetof(GttControlSlot, btoks);
-    const uint64_t pf64_bt_va = gtt_buf->gpu_va + offsetof(GttControlSlot, pf64_btoks);
+    const uint64_t pf64_bt_va = d_pf_btoks ? d_pf_btoks->gpu_va : (gtt_buf->gpu_va + offsetof(GttControlSlot, pf64_btoks));
+    int32_t* const pf_btoks_host = d_pf_btoks ? static_cast<int32_t*>(d_pf_btoks->host_ptr) : slot->pf64_btoks;
     const uint64_t pf64_am_va = gtt_buf->gpu_va + offsetof(GttControlSlot, pf64_argmax);
     const uint64_t states_va  = gtt_buf->gpu_va + offsetof(GttControlSlot, prompt_states);
     const uint64_t pos_va_top = gtt_buf->gpu_va + offsetof(GttControlSlot, pos);
@@ -1160,7 +1238,10 @@ int main(int argc, char** argv) {
     auto* pf_cpu = static_cast<uint32_t*>(ib_prefill->host_ptr);
     pm4::StaticIB row_ib64{pf_cpu + 0 * pf_slice_dw, ib_prefill->gpu_va + 0ull * (512ull << 10), 0u, pf_slice_dw};
     pm4::StaticIB row_ib32{pf_cpu + 1 * pf_slice_dw, ib_prefill->gpu_va + 1ull * (512ull << 10), 0u, pf_slice_dw};
-    pm4::StaticIB row_kv{}, row_kv32{}, row_kv64{};
+    pm4::StaticIB row_ib128{pf_cpu + 2 * pf_slice_dw, ib_prefill->gpu_va + 2ull * (512ull << 10), 0u, pf_slice_dw};
+    pm4::StaticIB row_ib256{pf_cpu + 3 * pf_slice_dw, ib_prefill->gpu_va + 3ull * (512ull << 10), 0u, pf_slice_dw};
+    pm4::StaticIB row_ib512{pf_cpu + 4 * pf_slice_dw, ib_prefill->gpu_va + 4ull * (512ull << 10), 0u, pf_slice_dw};
+    pm4::StaticIB row_kv{}, row_kv32{}, row_kv64{}, row_kv128{}, row_kv256{}, row_kv512{};
     struct Kv2BitAttnPatch {
         uint32_t* sink_len{nullptr};
         uint32_t* cold_blocks{nullptr};
@@ -1514,12 +1595,214 @@ int main(int argc, char** argv) {
         ib.finalize();
         return 0;
     };
-    uint32_t row_dispatches = 0, tail_dispatches = 0, d32 = 0, d64 = 0;
+    // High-throughput FP16 WMMA PF64/PF128 + W12 FlashAttention-2 prefill StaticIB
+    auto build_wmma_prefill = [&](pm4::StaticIB& ib, uint32_t rows, pm4::StaticIB* kv_out, uint32_t& dispatches) -> int {
+        const int m = static_cast<int>(rows);
+        const uint32_t gy64 = (rows + 63u) / 64u;
+        const uint32_t gy32 = (rows + 31u) / 32u;
+        auto emit_wmma_proj = [&](uint64_t w_va, uint32_t qt, uint64_t x_f16_va, uint64_t y_f32_va, int32_t N, int32_t K) -> bool {
+            Result<void> r{};
+            const uint32_t gx64  = static_cast<uint32_t>((N + 63) / 64);
+            const uint32_t gx128 = static_cast<uint32_t>((N + 127) / 128);
+            const bool use_bn128 = (rows >= 512u) || (N >= 16384 && rows >= 128u);
+            if (qt == 21u) {
+                if (rows >= 128u && (rows % 128u == 0u) && N >= 4096) {
+                    if (use_bn128 && k_wmma_iq3s_pf128_256) {
+                        r = HsacoRegistry::emit_kernel(
+                            ib, arena, drv, *k_wmma_iq3s_pf128_256, gx128, rows / 128u, 1u, 256u, 1u, 1u,
+                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
+                    } else if (k_wmma_iq3s_pf128_128) {
+                        r = HsacoRegistry::emit_kernel(
+                            ib, arena, drv, *k_wmma_iq3s_pf128_128, gx64, rows / 128u, 1u, 128u, 1u, 1u,
+                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
+                    } else {
+                        r = HsacoRegistry::emit_kernel(
+                            ib, arena, drv, *k_wmma_iq3s_pf64, gx64, gy64, 1u, 128u, 1u, 1u,
+                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
+                    }
+                } else {
+                    r = HsacoRegistry::emit_kernel(
+                        ib, arena, drv, *k_wmma_iq3s_pf64, gx64, gy64, 1u, 128u, 1u, 1u,
+                        GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
+                }
+            } else if (qt == 18u) {
+                if (rows >= 256u && (rows % 128u == 0u) && N >= 4096 && (use_bn128 ? k_wmma_xxs_xor128_256 : k_wmma_xxs_xor128_128)) {
+                    if (use_bn128 && k_wmma_xxs_xor128_256) {
+                        r = HsacoRegistry::emit_kernel(
+                            ib, arena, drv, *k_wmma_xxs_xor128_256, gx128, rows / 128u, 1u, 256u, 1u, 1u,
+                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
+                    } else {
+                        r = HsacoRegistry::emit_kernel(
+                            ib, arena, drv, *k_wmma_xxs_xor128_128, gx64, rows / 128u, 1u, 128u, 1u, 1u,
+                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
+                    }
+                } else {
+                    r = HsacoRegistry::emit_kernel(
+                        ib, arena, drv, *k_wmma_xxs_pf64, gx64, gy64, 1u, 128u, 1u, 1u,
+                        GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
+                }
+            } else if (qt == 12u) {
+                if (use_bn128 && N >= 4096 && k_wmma_q4k_xor256) {
+                    r = HsacoRegistry::emit_kernel(
+                        ib, arena, drv, *k_wmma_q4k_xor256, gx128, gy32, 1u, 256u, 1u, 1u,
+                        GemmWmmaQ4kPfArgs{w_va, x_f16_va, y_f32_va, m, N, K, 1.0f, 0.0f});
+                } else {
+                    r = HsacoRegistry::emit_kernel(
+                        ib, arena, drv, *k_wmma_q4k_pf, gx64, gy32, 1u, 128u, 1u, 1u,
+                        GemmWmmaQ4kPfArgs{w_va, x_f16_va, y_f32_va, m, N, K, 1.0f, 0.0f});
+                }
+            } else if (qt == 13u) {
+                r = HsacoRegistry::emit_kernel(
+                    ib, arena, drv, *k_wmma_q5k_pf, gx64, gy32, 1u, 128u, 1u, 1u,
+                    GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
+            } else if (qt == 14u) {
+                r = HsacoRegistry::emit_kernel(
+                    ib, arena, drv, *k_wmma_q6k_pf, gx64, gy32, 1u, 128u, 1u, 1u,
+                    GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
+            } else {
+                std::cerr << "[FAIL] Unsupported WMMA prefill qtype=" << qt << "\n";
+                return false;
+            }
+            if (!r) { std::cerr << "[FAIL] emit_wmma_proj: " << r.error().message << "\n"; return false; }
+            ++dispatches;
+            return true;
+        };
+
+        ib.emit_intra_chain_barrier();
+        if (!HsacoRegistry::emit_kernel(
+            ib, arena, drv, *k_embd_iq3s, rows, 1u, 1u, 256u, 1u, 1u,
+            EmbdIq3sBatchedArgs{tok_embd_buf->gpu_va, pf64_bt_va, 0, 0, d_x->gpu_va, m, H, 1, eps_pre})) return 1;
+        ++dispatches;
+        ib.emit_intra_chain_barrier();
+        if (!HsacoRegistry::emit_kernel(
+            ib, arena, drv, *k_rms_b_f16, rows, 1u, 1u, 256u, 1u, 1u,
+            RmsNormBatchedF16Args{d_x->gpu_va, layers[0].attn_norm, 0ull, d_xf16->gpu_va, H, eps_pre})) return 1;
+        ++dispatches;
+        ib.emit_intra_chain_barrier();
+
+        int tap_idx = 0;
+        for (uint32_t l = 0; l < L; ++l) {
+            if (dflash2_on && tap_idx < 5 && l == kTapLayers[static_cast<size_t>(tap_idx)]) {
+                const uint32_t tb = static_cast<uint32_t>((m * H + 255) / 256);
+                if (!HsacoRegistry::emit_kernel(
+                    ib, arena, drv, *k_pack_tap, tb, 1u, 1u, 256u, 1u, 1u,
+                    Df2PackTapF16Args{d_x->gpu_va, d_btaps_f16->gpu_va, tap_idx, m, H})) return 1;
+                ++dispatches;
+                ++tap_idx;
+            }
+            const auto& lv = layers[l];
+            const bool is_global = GlimmerConfig::is_global_layer(l);
+            const int32_t is_swa = is_global ? 0 : 1;
+            const int32_t cap    = is_global ? ctx_len : swa_cap;
+
+            if (lv.qt_q == 18u && lv.qt_gate == 18u && rows < 256u) {
+                const uint32_t gx = static_cast<uint32_t>((Q + 63) / 64);
+                if (!HsacoRegistry::emit_kernel(
+                    ib, arena, drv, *k_wmma_xxs_pair64, gx * 2u, gy64, 1u, 128u, 1u, 1u,
+                    GemmWmmaPairPf64Args{lv.w_q, lv.w_gate, d_xf16->gpu_va, d_q->gpu_va, d_gate->gpu_va, m, Q, H})) return 1;
+                ++dispatches;
+            } else {
+                if (!emit_wmma_proj(lv.w_q, lv.qt_q, d_xf16->gpu_va, d_q->gpu_va, Q, H)) return 1;
+                if (!emit_wmma_proj(lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_gate->gpu_va, Q, H)) return 1;
+            }
+            if (!emit_wmma_proj(lv.w_k, lv.qt_k, d_xf16->gpu_va, d_k->gpu_va, KV, H)) return 1;
+            if (!emit_wmma_proj(lv.w_v, lv.qt_v, d_xf16->gpu_va, d_v->gpu_va, KV, H)) return 1;
+            ib.emit_intra_chain_barrier();
+
+            if (!HsacoRegistry::emit_kernel(
+                ib, arena, drv, *k_pf64_qknorm, 34u, rows, 1u, 64u, 1u, 1u,
+                Pf64BatchedQkNormRopeArgs{
+                    d_q->gpu_va, d_k->gpu_va, d_v->gpu_va, lv.attn_q_norm, lv.attn_k_norm,
+                    lv.k_cache, lv.v_cache, pos_va_top, m, is_swa, cap,
+                    is_swa ? neg_log2_theta_div64 : 0.0f, eps_pre})) return 1;
+            ++dispatches;
+            ib.emit_intra_chain_barrier();
+
+            if (l + 1 == L && kv_out != nullptr) cut_after_kv(ib, *kv_out);
+
+            // W12 WMMA FlashAttention-2 -> writes FP16 directly to d_xf16 (0 f32->f16 launch!)
+            if (!HsacoRegistry::emit_kernel(
+                ib, arena, drv, *k_w12_attn_f16, 8u, (rows + 15u) / 16u, 1u, 128u, 1u, 1u,
+                W12GqaAttnPrefillArgs{
+                    d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache, 0ull, 0ull,
+                    0ull, d_xf16->gpu_va, m, 0, is_swa, swa_ar, cap, 0,
+                    pos_va_top, 0ull, 0ull})) return 1;
+            ++dispatches;
+            ib.emit_intra_chain_barrier();
+
+            if (!emit_wmma_proj(lv.w_o, lv.qt_o, d_xf16->gpu_va, d_proj_out->gpu_va, H, Q)) return 1;
+            ib.emit_intra_chain_barrier();
+
+            if (!HsacoRegistry::emit_kernel(
+                ib, arena, drv, *k_post_f16_i8, rows, 1u, 1u, 1024u, 1u, 1u,
+                PostNormResNextNormF16I8Args{
+                    d_x->gpu_va, d_proj_out->gpu_va, lv.post_attn_norm, lv.ffn_norm,
+                    0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
+                    m, H, eps_post, eps_pre})) return 1;
+            ++dispatches;
+            ib.emit_intra_chain_barrier();
+
+            uint64_t down_x_f16_va = d_xf16->gpu_va;
+            if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u) {
+                const uint32_t gx = static_cast<uint32_t>((I + 63) / 64);
+                down_x_f16_va = d_ffn_gate->gpu_va;
+                if (!HsacoRegistry::emit_kernel(
+                    ib, arena, drv, *k_wmma_xxs_gu64, gx, gy64, 1u, 128u, 1u, 1u,
+                    GemmWmmaFusedGuPf64Args{
+                        lv.w_ffn_gate, lv.w_ffn_up, d_xf16->gpu_va, 0ull, down_x_f16_va, m, I, H})) return 1;
+                ++dispatches;
+                ib.emit_intra_chain_barrier();
+            } else {
+                if (!emit_wmma_proj(lv.w_ffn_gate, lv.qt_ffn_gate, d_xf16->gpu_va, d_ffn_gate->gpu_va, I, H)) return 1;
+                if (!emit_wmma_proj(lv.w_ffn_up, lv.qt_ffn_up, d_xf16->gpu_va, d_ffn_up->gpu_va, I, H)) return 1;
+                ib.emit_intra_chain_barrier();
+                if (!HsacoRegistry::emit_kernel(
+                    ib, arena, drv, *k_silu_b_f16, static_cast<uint32_t>((m * I + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                    SiluMulBatchedF16Args{d_ffn_gate->gpu_va, d_ffn_up->gpu_va, 0ull, d_xf16->gpu_va, m * I})) return 1;
+                ++dispatches;
+                ib.emit_intra_chain_barrier();
+            }
+
+            if (!emit_wmma_proj(lv.w_ffn_down, lv.qt_ffn_down, down_x_f16_va, d_proj_out->gpu_va, H, I)) return 1;
+            ib.emit_intra_chain_barrier();
+
+            const uint64_t next_norm_va = (l + 1u < L) ? layers[l + 1u].attn_norm : out_norm_buf->gpu_va;
+            if (!HsacoRegistry::emit_kernel(
+                ib, arena, drv, *k_post_f16_i8, rows, 1u, 1u, 1024u, 1u, 1u,
+                PostNormResNextNormF16I8Args{
+                    d_x->gpu_va, d_proj_out->gpu_va, lv.post_ffw_norm, next_norm_va,
+                    0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
+                    m, H, eps_post, eps_pre})) return 1;
+            ++dispatches;
+            ib.emit_intra_chain_barrier();
+        }
+
+        // Only evaluate LM-Head on the single final row (rows - 1) -> pf64_argmax[0]
+        const uint64_t last_x_f16_va = d_xf16->gpu_va + static_cast<uint64_t>(rows - 1u) * static_cast<uint64_t>(H) * 2ull;
+        if (!HsacoRegistry::emit_kernel(
+            ib, arena, drv, *k_lm_q6k, static_cast<uint32_t>(lm_tiles), 1u, 1u, 64u, 1u, 1u,
+            LmHeadQ6kArgmaxArgs{
+                out_w_buf->gpu_va, last_x_f16_va, d_part_val->gpu_va, d_part_idx->gpu_va,
+                1, V, H, lm_tiles, out_mult})) return 1;
+        ++dispatches;
+        ib.emit_intra_chain_barrier();
+        if (!HsacoRegistry::emit_kernel(
+            ib, arena, drv, *k_lm_red, 1u, 1u, 1u, 256u, 1u, 1u,
+            ReduceLmHeadArgmaxArgs{d_part_val->gpu_va, d_part_idx->gpu_va, lm_tiles, 0, pf64_am_va})) return 1;
+        ++dispatches;
+        ib.finalize();
+        return 0;
+    };
+
+    uint32_t row_dispatches = 0, tail_dispatches = 0, d32 = 0, d64 = 0, d128 = 0, d256 = 0, d512 = 0;
     if (build_rows(ib, 1, &kv1, total_kernels) ||
         (row_prefill && tree_mode && build_rows(tail_ib, 8, nullptr, tail_dispatches)) ||
         (row_prefill && build_rows(row_ib, 16, &row_kv, row_dispatches)) ||
         (row_prefill && max_prefill_m >= 32 && build_rows(row_ib32, 32, &row_kv32, d32)) ||
-        (row_prefill && max_prefill_m >= 64 && build_rows(row_ib64, 64, &row_kv64, d64))) return 1;
+        (row_prefill && max_prefill_m >= 64 && (has_wmma_pf_kernels ? build_wmma_prefill(row_ib64, 64, &row_kv64, d64) : build_rows(row_ib64, 64, &row_kv64, d64))) ||
+        (row_prefill && max_prefill_m >= 128 && has_wmma_pf_kernels && build_wmma_prefill(row_ib128, 128, &row_kv128, d128)) ||
+        (row_prefill && max_prefill_m >= 256 && has_wmma_pf_kernels && build_wmma_prefill(row_ib256, 256, &row_kv256, d256)) ||
+        (row_prefill && max_prefill_m >= 512 && has_wmma_pf_kernels && build_wmma_prefill(row_ib512, 512, &row_kv512, d512))) return 1;
     // Flush CPU Write-Combining buffers to VRAM (ReBAR) before first GPU fetch of StaticIB
     std::atomic_thread_fence(std::memory_order_seq_cst);
     (void)*reinterpret_cast<const volatile uint32_t*>(ib_decode->host_ptr);
@@ -2003,32 +2286,57 @@ int main(int argc, char** argv) {
                 }
             } else {
                 for (int i = 0; i < tile; ++i) {
-                    slot->pf64_btoks[i] = i < rows ? prompt_ids[pos + i] : 0;
+                    pf_btoks_host[i] = i < rows ? prompt_ids[pos + i] : 0;
                 }
             }
             slot->accepted_len = rows;
             slot->pos = pos;
             std::atomic_thread_fence(std::memory_order_release);
             const auto& stream =
-                !last      ? (tile == 64 ? row_kv64 : tile == 32 ? row_kv32 : row_kv) :
+                !last      ? (tile == 512 ? row_kv512 : tile == 256 ? row_kv256 : tile == 128 ? row_kv128 : tile == 64 ? row_kv64 : tile == 32 ? row_kv32 : row_kv) :
+                tile == 512 ? row_ib512 :
+                tile == 256 ? row_ib256 :
+                tile == 128 ? row_ib128 :
                 tile == 64 ? row_ib64 :
                 tile == 32 ? row_ib32 :
                 tile == 16 ? row_ib : tail_ib;
             cq_ring.submit_ib_step(stream, tap_fva, ++tap_seq, false);
-            const auto ctx = (dflash2_on && tile <= 16) ? df2_engine.launch_ctx16_async(tap_seq, pos) : 0u;
+            const auto ctx = (dflash2_on && tile <= 16) ? df2_engine.launch_ctx16_async(tap_seq, pos, 0ull) : 0u;
             if (!spin_wait_gtt_seq(&slot->seq_tap_done, tap_seq, 500'000'000u) ||
                 (dflash2_on && tile <= 16 && !df2_engine.wait_ctx_done(ctx))) {
                 std::cerr << "[FAIL] Row prefill timeout at pos=" << pos << "\n";
                 return 1;
             }
-            if (tree_mode && tile <= 16) {
+            if (dflash2_on && tile > 16) {
+                for (int sub = 0; sub < rows; sub += 16) {
+                    const uint64_t tap_off = static_cast<uint64_t>(sub) * 5ull * static_cast<uint64_t>(H) * 2ull;
+                    const auto sub_ctx = df2_engine.launch_ctx16_async(tap_seq, pos + sub, tap_off);
+                    if (!df2_engine.wait_ctx_done(sub_ctx)) {
+                        std::cerr << "[FAIL] Row prefill DF2 ctx16 timeout at pos=" << (pos + sub) << "\n";
+                        return 1;
+                    }
+                    if (tree_mode) {
+                        const int sub_n = std::min(16, rows - sub);
+                        for (int i = 0; i < sub_n; ++i) slot->accepted[i] = i;
+                        slot->accepted_len = sub_n;
+                        slot->pos = pos + sub;
+                        std::atomic_thread_fence(std::memory_order_release);
+                        cq_ring.submit_ib_step(inject_rows, fence_va, ++step_seq, false);
+                        if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
+                            std::cerr << "[FAIL] Row prefill DF2 inject timeout at pos=" << (pos + sub) << "\n";
+                            return 1;
+                        }
+                    }
+                }
+            } else if (tree_mode && tile <= 16) {
                 cq_ring.submit_ib_step(inject_rows, fence_va, ++step_seq, false);
                 if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
                     std::cerr << "[FAIL] Row context injection timeout\n";
                     return 1;
                 }
             }
-            if (last) next_tok = (tile <= 16) ? slot->argmax[rows - 1] : slot->pf64_argmax[rows - 1];
+            if (last) next_tok = (tile <= 16) ? slot->argmax[rows - 1]
+                                              : ((tile >= 64 && has_wmma_pf_kernels) ? slot->pf64_argmax[0] : slot->pf64_argmax[rows - 1]);
             ++blocks;
         } else {
             // Pad only the temporary tree. Causality isolates earlier rows.

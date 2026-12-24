@@ -100,7 +100,7 @@ __device__ __forceinline__ void w3_sleep_units(uint32_t units) {
 
 /// Single-lane flag poll kernel with bounded exponential backoff (SCR = 0 B).
 /// Replaces tight spinning in wait_flag_ge_kernel when STRATA_SWIFT_DF2_OVERLAP_W3=1.
-__global__ void __launch_bounds__(1)
+static __global__ void __launch_bounds__(1)
 wait_flag_backoff_w3_kernel(const volatile uint32_t* flag,
                             uint32_t value,
                             uint32_t max_sleep_units = WaitFlagBackoffPolicy::kMaxSleepUnits) {
@@ -399,7 +399,7 @@ inline bool df2_rescore_topk16_fused_w32(const float* top_scores,
     return true;
 }
 
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIPCC__)
 inline bool launch_wait_flag_backoff_w3(const uint32_t* flag,
                                         uint32_t value,
                                         void* stream,
@@ -423,9 +423,9 @@ inline bool launch_df2_rescore_topk16_fused_w32(const float* top_scores,
     auto cs = static_cast<hipStream_t>(stream);
     const unsigned gx = static_cast<unsigned>(plan.grid_x());
     const unsigned bx = static_cast<unsigned>(plan.block_x());
-    if (plan.items_per_lane == 2) {
+    if (plan.items_per_lane() == 2) {
         df2_rescore_topk16_fused_w32_kernel<2><<<gx, bx, 0, cs>>>(top_scores, top_ids, out_val, out_tok, plan.top_k);
-    } else if (plan.items_per_lane == 4) {
+    } else if (plan.items_per_lane() == 4) {
         df2_rescore_topk16_fused_w32_kernel<4><<<gx, bx, 0, cs>>>(top_scores, top_ids, out_val, out_tok, plan.top_k);
     } else {
         df2_rescore_topk16_fused_w32_kernel<8><<<gx, bx, 0, cs>>>(top_scores, top_ids, out_val, out_tok, plan.top_k);

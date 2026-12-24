@@ -33,6 +33,14 @@
 #include <cstdio>
 #include "mmvq_env.hpp"
 
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#include "../hip/rdna_gr_t26_lowvgpr_gfx1101.hpp"
+#if defined(__gfx1101__)
+#include "../hip/swift_w7_kq_gr_callsite_bridge_gfx1101.hpp"
+#include "../hip/swift_w8_to_w11_unified_bridge_gfx1101.hpp"
+#endif
+#endif
+
 namespace strata::kernels {
 
 bool rdna_gr_enabled();
@@ -42,11 +50,6 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
 void rdna_gr_init();
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-#include "../hip/rdna_gr_t26_lowvgpr_gfx1101.hpp"
-#if defined(__gfx1101__)
-#include "../hip/swift_w7_kq_gr_callsite_bridge_gfx1101.hpp"
-#include "../hip/swift_w8_to_w11_unified_bridge_gfx1101.hpp"
-#endif
 namespace {
 
 constexpr int N = (int) strata::core::kCompiledGeometry.n_embd;

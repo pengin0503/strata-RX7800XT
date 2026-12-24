@@ -92,7 +92,7 @@ __device__ __forceinline__ wf8 wmma_bf16(wb8 a, wb8 b, wf8 c) {
 }
 
 __device__ __forceinline__ short f32_to_bf16_s(float f) {
-    return static_cast<short>(strata::kernels::rdna3_bf16_fa::f32_to_bf16_rne(f));
+    return static_cast<short>(::strata::kernels::rdna3_bf16_fa::f32_to_bf16_rne(f));
 }
 
 __device__ __forceinline__ wb8 i8_to_b(const uint32_t* x) {   // PA_KL int8 codes -> exact BF16 (|code| <= 128)
@@ -1053,7 +1053,7 @@ bool rdna3_bf16_fa_on() {
     static std::atomic<int> cached{-1};
     int v = cached.load(std::memory_order_acquire);
     if (v < 0) {
-        v = strata::kernels::rdna3_bf16_fa::bf16_fa_env_enabled() ? 1 : 0;
+        v = ::strata::kernels::rdna3_bf16_fa::bf16_fa_env_enabled() ? 1 : 0;
         cached.store(v, std::memory_order_release);
     }
     return v != 0;
@@ -1309,7 +1309,7 @@ __device__ __forceinline__ void hip_fwht128_wave32_vec4(float (&v)[4]) {
         const bool hi = (lane & offset) != 0;
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            const float p = __shfl_xor_sync(kQsaWarpFullMask, v[c], offset);
+            const float p = __shfl_xor_sync(0xffffffffu, v[c], offset);
             v[c] = hi ? (p - v[c]) : (v[c] + p);
         }
     };
@@ -1387,7 +1387,7 @@ __device__ __forceinline__ void hip_wmma_epi2_store(
                                fmaxf(fabsf(vh[2]), fabsf(vh[3])));
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1)
-                amax = fmaxf(amax, __shfl_xor_sync(kQsaWarpFullMask, amax, o));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
             const float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : (zero_empty ? 0.0f : 1.0f);
             const float inv_s = (amax > 0.0f) ? (1.0f / sc) : 0.0f;
             auto q_u8 = [](float x) -> uint32_t {

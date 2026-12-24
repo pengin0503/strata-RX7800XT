@@ -158,7 +158,7 @@ __device__ __forceinline__ float4 load_float4_aligned_safe(const float* p) {
 
 __device__ __forceinline__ uint2 load_uint2_aligned_safe(const void* p) {
     if ((reinterpret_cast<std::uintptr_t>(p) & 7u) == 0u) {
-        return nt_ld(reinterpret_cast<const uint2*>(p));
+        return *reinterpret_cast<const uint2*>(p);
     }
     uint2 out{};
     __builtin_memcpy(&out, p, sizeof(uint2));

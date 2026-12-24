@@ -126,7 +126,7 @@ STRATA_W6_PERSIST_HD constexpr std::size_t align_up(std::size_t value,
 // ============================================================================
 
 /// Wait for all outstanding vector memory operations (`s_waitcnt vmcnt(0)`).
-STRATA_W6_PERSIST_D void rdna3_stage_wait_vmcnt0() noexcept {
+STRATA_W6_PERSIST_HD void rdna3_stage_wait_vmcnt0() noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
 #else
@@ -136,7 +136,7 @@ STRATA_W6_PERSIST_D void rdna3_stage_wait_vmcnt0() noexcept {
 
 /// Invalidate L0 vector cache (`buffer_gl0_inv`) so subsequent loads observe
 /// cross-CU stage outputs without a kernel launch boundary.
-STRATA_W6_PERSIST_D void rdna3_stage_buffer_gl0_inv() noexcept {
+STRATA_W6_PERSIST_HD void rdna3_stage_buffer_gl0_inv() noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     strata::rdna3::gl0_inv();
 #else
@@ -146,7 +146,7 @@ STRATA_W6_PERSIST_D void rdna3_stage_buffer_gl0_inv() noexcept {
 
 /// Low-power polling backoff (`s_sleep 1`) to reduce memory-bus contention
 /// while waiting for peer CUs to complete the active stage.
-STRATA_W6_PERSIST_D void rdna3_stage_sleep_backoff(uint32_t sleep_units = 1u) noexcept {
+STRATA_W6_PERSIST_HD void rdna3_stage_sleep_backoff(uint32_t sleep_units = 1u) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     if (sleep_units <= 1u) {
         strata::rdna3::sleep_wave();
@@ -165,7 +165,7 @@ STRATA_W6_PERSIST_D void rdna3_stage_sleep_backoff(uint32_t sleep_units = 1u) no
 
 /// Combined barrier-free stage handoff: wait for VMEM completion, invalidate
 /// GL0, and optionally sleep between completion polls.
-STRATA_W6_PERSIST_D void rdna3_stage_handoff_barrier_free(bool with_backoff = false,
+STRATA_W6_PERSIST_HD void rdna3_stage_handoff_barrier_free(bool with_backoff = false,
                                                           uint32_t sleep_units = 1u) noexcept {
     rdna3_stage_wait_vmcnt0();
     rdna3_stage_buffer_gl0_inv();

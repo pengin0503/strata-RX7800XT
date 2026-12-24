@@ -348,7 +348,7 @@ __device__ __forceinline__ float gdn_wave32_inclusive_scan(float val) {
 }
 
 // One Wave32 per (head, chunk) executes 2-pass 32-token prefix scan in registers.
-__global__ void gdn_chunk_prefix_w4_kernel(
+static __global__ void gdn_chunk_prefix_w4_kernel(
     const float* __restrict__ g_in,
     float* __restrict__ g_cumsum_out,
     int n_chunks,
@@ -534,7 +534,7 @@ inline bool fused_qknorm_rope_kvq8_w4(
 
 #if defined(__HIPCC__)
 // Vectorized float4 device store helper (gfx1101 / RDNA3).
-__global__ void fused_qknorm_rope_kvq8_w4_kernel(
+static __global__ void fused_qknorm_rope_kvq8_w4_kernel(
     const float* __restrict__ q_in,
     const float* __restrict__ k_in,
     const float* __restrict__ v_in,

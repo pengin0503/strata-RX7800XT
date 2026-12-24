@@ -547,7 +547,7 @@ inline bool fused_gdn_dec_inplace_step(
 // Device Kernel: Single-CTA-per-value-head (512 threads = 16 Wave32 waves)
 //   __launch_bounds__(512, 1), SCR = 0 B, zero capture-time allocation.
 // ============================================================================
-__global__ STRATA_W11_LB_512_1 void gdn_dec_inplace_w11_kernel(
+static __global__ STRATA_W11_LB_512_1 void gdn_dec_inplace_w11_kernel(
     int              num_k_heads,
     int              num_v_heads,
     int              head_k_dim,

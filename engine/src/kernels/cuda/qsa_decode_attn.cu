@@ -37,7 +37,7 @@ inline bool w5_prefer_wide_decode_gfx1101(int64_t n_q) noexcept {
         /*gqa_opt=*/true, /*has_mask=*/false);
 }
 
-inline uint64_t w5_pool_tag_hash(const QsaAttnPools& p) noexcept {
+inline uint64_t w5_pool_tag_hash(const ::strata::kernels::QsaAttnPools& p) noexcept {
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p.page_table)) ^
            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p.k_q)) << 1) ^
            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p.v_q4)) << 2);
@@ -494,13 +494,13 @@ int attn_kv_mode(const QsaAttnPools& p) {
 // Kernel specialization mode: promotes FP8 E4M3 pools in mode 1 to kKvModeFp8 so INT8/K8V4 stay FP8-free.
 int attn_kernel_mode_with_tq4(const QsaAttnPools& p, bool tq4) {
     const int m = attn_kv_mode_with_tq4(p, tq4);
+#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (p.fp8 && (qsa_hip_dev_caps() & 16u) != 0u) {
         std::fprintf(stderr, "qsa_decode_attn: FP8 KV is strictly forbidden on gfx1101\n");
         std::exit(1);
     }
 #endif
-#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
     if (p.fp8) {
         if (m == 1) return kKvModeFp8;
         if (m == 3 || m == 4) {

@@ -1,0 +1,14 @@
+{
+  "ts_iso": "2026-12-12T18:53:49+09:00",
+  "total_elapsed_s": 8,
+  "git_branch": "feat/phase-c-track1-4-hardware-free-pack",
+  "git_head": "d8514e699",
+  "bin_path": "NOT_FOUND",
+  "model_path": "/home/pengin0503/models/qwen4-mix-s/Qwen4-35B-A3B-mix-s.mix",
+  "cpu_model": "",
+  "gpu_info": "GPU: 0 ASIC: MARKET_NAME: AMD Radeon RX 7800 XT VENDOR_ID: 0x1002 VENDOR_NAME: Advanced Micro Devices Inc. [AMD/ATI] SUBVENDOR_ID: 0x1da2 ",
+  "nv_info": "none",
+  "swap_start_mib": "0.0",
+  "swap_end_mib": "0.0",
+  "zero_ssd_status": "PASS"
+}

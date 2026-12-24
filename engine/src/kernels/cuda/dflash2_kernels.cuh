@@ -1070,6 +1070,6 @@ __global__ void __launch_bounds__(64) swift_iota_rope_kernel(
         int32_t* __restrict__ pos, int32_t pos0, const double* __restrict__ inv, float* __restrict__ table) {
     const int row = blockIdx.x, i = threadIdx.x, p = pos0 + row;
     if (!i) pos[row] = p;
-    df2_rope_write_cos_sin(inv[i], p, table, row, i);
+    df2_rope_write_cos_sin_f32(inv[i], p, table, row, i);
 }
 #endif

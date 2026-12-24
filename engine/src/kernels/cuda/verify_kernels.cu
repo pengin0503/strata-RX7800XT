@@ -1194,19 +1194,6 @@ bool gfx1101_build_verify_dedup_plan(const int32_t* expert_ids, int n_tokens, in
     return strata::gfx1101::cuh_bridge_a::build_verify_expert_dedup_plan(
         expert_ids, n_tokens, k_per_token, out_plan);
 }
-
-int gfx1101_launch_fused_gdp_verify(const float* fused_in, int T,
-                                    float* q_state, const float* q_weight,
-                                    float* k_state, const float* k_weight,
-                                    float* v_state, const float* v_weight,
-                                    const float* A_log, const float* dt_bias,
-                                    float* ssm_state, const float* o_norm_w,
-                                    float* out, int H,
-                                    float decay_lower_bound, float eps) {
-    return strata::gfx1101::cuh_bridge_a::launch_fused_gdp_t1_to_8_wave32(
-        fused_in, T, q_state, q_weight, k_state, k_weight, v_state, v_weight,
-        A_log, dt_bias, ssm_state, o_norm_w, out, H, decay_lower_bound, eps);
-}
 #endif
 
 void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* index, int64_t n, void* stream) {

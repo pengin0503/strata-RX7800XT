@@ -56,8 +56,8 @@
                     cudaDeviceCanAccessPeer(&can10, next_->impl_->device, m.device) == cudaSuccess && can01 && can10) {
                     int prevd = 0;
                     const bool have_prev = cudaGetDevice(&prevd) == cudaSuccess;
-                    cudaError_t pe0 = cudaErrorUnknown;
-                    cudaError_t pe1 = cudaErrorUnknown;
+                    cudaError_t pe0 = hipErrorUnknown;
+                    cudaError_t pe1 = hipErrorUnknown;
                     if (cudaSetDevice(m.device) == cudaSuccess) {
                         pe0 = cudaDeviceEnablePeerAccess(next_->impl_->device, 0);
                         if (pe0 != cudaSuccess) (void) cudaGetLastError();

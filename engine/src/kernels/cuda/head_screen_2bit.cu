@@ -673,7 +673,7 @@ __device__ __forceinline__ head_screen::Winner screen_wave_max_step(head_screen:
     const head_screen::Winner b = {
         __int_as_float(screen_xor_i32<Delta>(__float_as_int(a.score))),
         screen_xor_i32<Delta>(a.id),
-        screen_xor_i32<Delta>(a.bad)};
+        static_cast<uint32_t>(screen_xor_i32<Delta>(static_cast<int>(a.bad)))};
     return head_screen::combine(a, b);
 }
 

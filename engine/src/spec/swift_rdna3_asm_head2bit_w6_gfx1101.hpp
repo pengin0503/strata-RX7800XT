@@ -427,7 +427,7 @@ __device__ __forceinline__ void wait_flag_backoff_w6_poll(
 /// For each candidate c in [0, top_k), if w2bit_packed != nullptr and act_i8x4 != nullptr,
 /// scores n_words_per_cand packed 32-bit weight words (16 x 2-bit weights each) against
 /// Q8_1 activations using rdna3_unpack_2bit_16x_dot4_iu8; otherwise consumes pre_scores.
-__global__ void __launch_bounds__(32, 1)
+static __global__ void __launch_bounds__(32, 1)
 swift_head2bit_screen_asm_w6_kernel(
     const volatile uint32_t* __restrict__ ready_flag,
     uint32_t ready_value,

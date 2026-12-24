@@ -16,11 +16,7 @@
 #ifndef STRATA_NH_WPE
 #define STRATA_NH_WPE 1
 #endif
-#include "moe_fused_iq_h11p_wave2.hpp"
-#include "h11p_boverlap_qsa_scan_w3_gfx1101.hpp"
-#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
-#include "swift_w7_prefill_callsite_bridge_gfx1101.hpp"
-#endif
+// (Wave 2/3/7 headers included at top-level of moe_fused_iq.cu)
 // The HIP host pass has no __gfx*__ target macros. Check every device pass.
 #if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
 static_assert(STRATA_NAT_W11 != 0, "RX 7800 XT (gfx1101) requires STRATA_NAT_W11=1");

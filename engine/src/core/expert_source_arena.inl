@@ -416,10 +416,10 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     // fallback after the load) with identical output; the start-time gain does not pay for that.
 #ifdef _WIN32
     const char* defer_env = std::getenv("STRATA_DEFERRED_REGISTER");
-    const bool deferred = !by_need && max_pinned_bytes == 0 && arena_pin_cap_gib() == -1 && shared_arena_file.empty() &&
+    bool deferred = !by_need && max_pinned_bytes == 0 && arena_pin_cap_gib() == -1 && shared_arena_file.empty() &&
                           (defer_env != nullptr && defer_env[0] != 0 && defer_env[0] != '0');
 #else
-    const bool deferred = false;
+    bool deferred = false;
 #endif
     PinnedArena* a = by_need ? new PinnedArena(reserve_bytes, PinnedArena::ByNeed{}, need_ranges,
                                                max_pinned_bytes, shared_arena_file, pack_hash)

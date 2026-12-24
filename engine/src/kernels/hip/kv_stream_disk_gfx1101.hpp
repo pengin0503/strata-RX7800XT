@@ -237,12 +237,10 @@ STRATA_KVD_DEV void kv_disk_fence_system() noexcept {
 //   - CUDA: %globaltimer (1 ns/tick).
 STRATA_KVD_DEV unsigned long long kv_disk_clock_ticks() noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
-#if defined(__has_builtin) && __has_builtin(__builtin_amdgcn_s_memrealtime)
+#if defined(__gfx1101__)
+    return static_cast<unsigned long long>(wall_clock64());
+#elif defined(__has_builtin) && __has_builtin(__builtin_amdgcn_s_memrealtime)
     return static_cast<unsigned long long>(__builtin_amdgcn_s_memrealtime());
-#elif defined(__gfx1101__)
-    unsigned long long t = 0;
-    asm volatile("s_memrealtime %0" : "=s"(t) : : "memory");
-    return t;
 #else
     return static_cast<unsigned long long>(clock64());
 #endif
@@ -327,7 +325,7 @@ STRATA_KVD_DEV void kv_disk_copy_vec16(void* dst, const void* src, int bytes, in
 // 1) Partition CLOCK misses into disk-backed (blk < flushed) vs circular ring (blk >= flushed).
 //    Zero-miss fast path skips host doorbell writes and __threadfence_system().
 //    Rings doorbell->req_seq ONLY when disk_count > 0.
-__global__ void kv_disk_prepare_kernel(KvStreamMap m, KvDiskDev d, int layer) {
+static __global__ void kv_disk_prepare_kernel(KvStreamMap m, KvDiskDev d, int layer) {
     __shared__ int s_placed, s_overflow, s_disk_n, s_ring_n, s_invalid, s_already_failed;
     __shared__ int64_t s_flushed;
     if (threadIdx.x == 0) {
@@ -416,7 +414,7 @@ __global__ void kv_disk_prepare_kernel(KvStreamMap m, KvDiskDev d, int layer) {
 }
 
 // 2) Copy un-flushed recent blocks from circular pinned host ring (blk % ring_capacity) into VRAM slots.
-__global__ void kv_disk_copy_ring_kernel(KvStreamMap m, QsaAttnPools slots, KvHostPools host, KvDiskDev d) {
+static __global__ void kv_disk_copy_ring_kernel(KvStreamMap m, QsaAttnPools slots, KvHostPools host, KvDiskDev d) {
     if (m.ctl[2] <= 0 || m.ctl[3] != 0) return;
     __shared__ int s_n_ring;
     if (threadIdx.x == 0) {
@@ -447,7 +445,7 @@ __global__ void kv_disk_copy_ring_kernel(KvStreamMap m, QsaAttnPools slots, KvHo
 }
 
 // 3) Bounded wait on host DirectFile read completion with fail-closed timeout latching.
-__global__ void kv_disk_wait_kernel(KvStreamMap m, KvDiskDoorbell* doorbell,
+static __global__ void kv_disk_wait_kernel(KvStreamMap m, KvDiskDoorbell* doorbell,
                                     unsigned long long* abort_word,
                                     unsigned long long timeout_ns) {
     if (m.ctl[2] <= 0 && m.ctl[3] == 0) return;
@@ -489,7 +487,7 @@ __global__ void kv_disk_wait_kernel(KvStreamMap m, KvDiskDoorbell* doorbell,
 }
 
 // 4) Copy completed disk-read blocks from mapped staging buffers into VRAM slots.
-__global__ void kv_disk_copy_staging_kernel(KvStreamMap m, QsaAttnPools slots, KvDiskDev d) {
+static __global__ void kv_disk_copy_staging_kernel(KvStreamMap m, QsaAttnPools slots, KvDiskDev d) {
     if (m.ctl[2] <= 0 || m.ctl[3] != 0) return;
     __shared__ int s_n_disk;
     if (threadIdx.x == 0) {
@@ -520,7 +518,7 @@ __global__ void kv_disk_copy_staging_kernel(KvStreamMap m, QsaAttnPools slots, K
 }
 
 // Pack K+V INT8 codes and scales from VRAM staging pool into 4096-byte page staging buffer.
-__global__ void kv_disk_pack_stage_kernel(QsaAttnPools stage, int64_t stage_off, int64_t count, KvDiskDev d) {
+static __global__ void kv_disk_pack_stage_kernel(QsaAttnPools stage, int64_t stage_off, int64_t count, KvDiskDev d) {
     const int half_scale_elems = d.half_scale_bytes / static_cast<int>(sizeof(uint16_t));
     for (int64_t idx = static_cast<int64_t>(blockIdx.x); idx < count; idx += static_cast<int64_t>(gridDim.x)) {
         const int64_t sslot = stage_off + idx;
@@ -542,7 +540,7 @@ __global__ void kv_disk_pack_stage_kernel(QsaAttnPools stage, int64_t stage_off,
 }
 
 // Unpack K+V INT8 codes and scales from 4096-byte page staging buffer into VRAM staging pool.
-__global__ void kv_disk_unpack_stage_kernel(QsaAttnPools stage, int64_t stage_off, int64_t count, KvDiskDev d) {
+static __global__ void kv_disk_unpack_stage_kernel(QsaAttnPools stage, int64_t stage_off, int64_t count, KvDiskDev d) {
     const int half_scale_elems = d.half_scale_bytes / static_cast<int>(sizeof(uint16_t));
     for (int64_t idx = static_cast<int64_t>(blockIdx.x); idx < count; idx += static_cast<int64_t>(gridDim.x)) {
         const int64_t sslot = stage_off + idx;

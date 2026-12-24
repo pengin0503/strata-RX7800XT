@@ -377,7 +377,7 @@ __device__ __forceinline__ OnlineSoftmaxPartial qsa_decode_dpp_reduce_w32(Online
 // State S is read ONCE via global_load_b128 into 4 x float4 (16 VGPRs/lane), updated across
 // all n = (n_keep ? *n_keep : T) tokens entirely in registers, and written back ONCE via
 // global_store_b128 when write_state != 0.
-__global__ void __launch_bounds__(kWave32, 8)
+static __global__ void __launch_bounds__(kWave32, 8)
 gdn_decode_t26_vec4_state_kernel(
     float* __restrict__ state,
     const float* __restrict__ hbuf,

@@ -442,7 +442,7 @@ inline SwiGLUDownScaleResult hip_i8row_swiglu_down_scale(
 // Device Kernel Entries (HIP / gfx1101) — zero dynamic allocations on capture
 // ============================================================================
 #if defined(__HIPCC__)
-__global__ __launch_bounds__(kWaveSize, 1) void
+static __global__ __launch_bounds__(kWaveSize, 1) void
 route_plan1_q8_kernel(
     const float* __restrict__  post_hc_act,
     BlockQ8_1* __restrict__    nat_xq_out,
@@ -475,7 +475,7 @@ route_plan1_q8_kernel(
     }
 }
 
-__global__ __launch_bounds__(kWaveSize, 1) void
+static __global__ __launch_bounds__(kWaveSize, 1) void
 hip_i8row_swiglu_down_scale_kernel(
     const float* __restrict__        gate,
     const float* __restrict__        up,

@@ -344,7 +344,7 @@ inline uint32_t allocate_layer_vram_slots_by_density(
 /// Routes each expert's token count into full M_128 chunks plus one tight tail bucket
 /// from {M_16, M_32, M_64, M_96, M_128}. Zero host sync, zero global scratch beyond
 /// caller-provided output arrays. Static LDS = 3 * 512 * 4 B = 6 KiB (<< 32 KiB).
-__global__ void __launch_bounds__(1024) k_group_pairs_bucket_gfx1101(
+static __global__ void __launch_bounds__(1024) k_group_pairs_bucket_gfx1101(
     const int* __restrict__ ids,
     const int* __restrict__ pl,
     int np,

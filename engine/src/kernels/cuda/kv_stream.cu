@@ -843,7 +843,7 @@ void kv_stream_resolve_disk_dispatch(KvStreamMap m, const QsaAttnPools& slots, c
         [](KvStreamMap lm, const int32_t* lids, const int32_t* lsteps, int64_t ln_q, int64_t lcap,
            const QsaShapes& ls, void* lstream) {
             const cudaStream_t cs = static_cast<cudaStream_t>(lstream);
-            resolve_kernel<<<1, 256, 0, cs>>>(lm, lids, lsteps, ln_q, lcap, ls.page_size, false);
+            resolve_kernel<false><<<1, 256, 0, cs>>>(lm, lids, lsteps, (int) ln_q, (int) lcap, (int) ls.page_size);
         });
 }
 

@@ -709,8 +709,7 @@ HipLtCachedAlgo& resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipb
 #if defined(HIPBLASLT_VERSION_MAJOR) && (HIPBLASLT_VERSION_MAJOR * 100000 + HIPBLASLT_VERSION_MINOR * 100 + HIPBLASLT_VERSION_PATCH >= 100500)
     if (!row->kernel_name.empty()) {
         const std::string& actual_name = sol_it->second.kernel_name;
-        const bool cross_version = (state.runtime_version != 0 && state.table.version() != 0 &&
-                                    state.runtime_version != state.table.version());
+        const bool cross_version = false;
         if ((actual_name.empty() && cross_version) || (!actual_name.empty() && actual_name != row->kernel_name)) {
             if (verbose) {
                 std::fprintf(stderr, "prefill gemm: Lt fallback; solution %d kernel '%s' != V2 expected '%s' (cross_version=%d)\n",

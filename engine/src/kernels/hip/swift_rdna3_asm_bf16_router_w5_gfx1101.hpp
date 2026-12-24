@@ -381,7 +381,7 @@ STRATA_W5_T4_HD float safe_renorm_denom_f32(float s) noexcept {
 ///   grid  = dim3(n_out * kWavesPerRow, 1, 1)   // 2,048 Wave32 blocks for 256 rows
 ///   block = dim3(kWaveSize, 1, 1)              // 1 Wave32/block -> 0 B LDS, SCR = 0 B
 /// Caller must zero-initialize `y` prior to launch.
-__global__ void swift_bf16_dot2_w5_kernel(
+static __global__ void swift_bf16_dot2_w5_kernel(
     const uint32_t* __restrict__ x_bf16x2, int64_t ldx_pairs,
     const uint32_t* __restrict__ w_bf16x2, int64_t ldw_pairs,
     float* __restrict__ y, int64_t ldy,

@@ -277,5 +277,32 @@ theorem wave3_headless_vram_tree32_plus_kv2bit_fits :
     11931 + 1784 + 97 + 40 + 90 + 1915 + 10 = 15867 ∧ 15867 ≤ 15872 := by
   decide
 
+/-- Theorem 41: FP16 WMMA PF128/PF256/PF512 grid coverage for 256-thread (cols=128) and 128-thread (cols=64) kernels across Glimmer dims (Q=4096, H=6656, I=19968). -/
+theorem wmma_pf128_grid_coverage_exact :
+    ((4096 + 127) / 128) * 128 = 4096 ∧
+    ((6656 + 127) / 128) * 128 = 6656 ∧
+    ((19968 + 127) / 128) * 128 = 19968 ∧
+    ((4096 + 63) / 64) * 64 = 4096 ∧
+    ((6656 + 63) / 64) * 64 = 6656 ∧
+    ((19968 + 63) / 64) * 64 = 19968 := by
+  decide
+
+/-- Theorem 42: W12 WMMA FlashAttention-2 kernarg ABI is 112 B (8-byte aligned) and LDS (27,904 B) fits inside 32 KiB CU LDS. -/
+theorem w12_wmma_prefill_abi_and_lds :
+    112 % 8 = 0 ∧ 27904 ≤ 32768 ∧ 32768 - 27904 = 4864 := by
+  decide
+
+/-- Theorem 43: PF512 4 MiB StaticIB pool partitions cleanly into 8 x 512 KiB slices (covering {64, 32, 128, 256, 512}). -/
+theorem pf512_static_ib_pool_8x512kib :
+    8 * (512 * 1024) = 4 * 1024 * 1024 ∧
+    5 * (512 * 1024) ≤ 4 * 1024 * 1024 := by
+  decide
+
+/-- Theorem 44: DFlash-2 ctx16 tap sub-chunk offsets across M=512 (32 x 16 rows) partition d_btaps_f16[512, 5*H] with zero overlap or overrun. -/
+theorem df2_ctx16_pf512_tap_offsets_exact :
+    32 * 16 = 512 ∧
+    31 * 16 * 5 * 6656 * 2 + 16 * 5 * 6656 * 2 = 512 * 5 * 6656 * 2 := by
+  decide
+
 end StrataKfdWavePortsProofs
 

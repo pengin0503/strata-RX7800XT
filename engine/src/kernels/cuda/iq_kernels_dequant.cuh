@@ -576,7 +576,8 @@ bool env_on(const char* name) {
 }
 // Wave s11p68: delegate to strata::src_common::env_starts1 (preserves v[0]=='1' semantics).
 bool env_eq1(const char* name) {
-    return ::strata::src_common::env_starts1(name);
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '1';
 }
 // STRATA_OLD_IQ_MMVQ=1 keeps the per-column kernels (bitwise equal to the new ones; kept for A/B timing)
 bool g_old_kernels = env_on("STRATA_OLD_IQ_MMVQ");

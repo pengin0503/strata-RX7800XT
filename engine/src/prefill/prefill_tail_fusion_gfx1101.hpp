@@ -18,6 +18,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#if defined(__HIPCC__)
+#include <hip/hip_fp16.h>
+#endif
 
 namespace strata::prefill::tail_vec4 {
 
@@ -343,24 +346,16 @@ __device__ __forceinline__ float dev_silu(float x) {
 }
 
 __device__ __forceinline__ uint4 dev_nt_load_u4(const uint4* ptr) {
-#if defined(__clang__)
-    return __builtin_nontemporal_load(ptr);
-#else
     return *ptr;
-#endif
 }
 
 __device__ __forceinline__ void dev_nt_store_f4(float4* ptr, float4 val) {
-#if defined(__clang__)
-    __builtin_nontemporal_store(val, ptr);
-#else
     *ptr = val;
-#endif
 }
 
 /// 128-bit uint4 (8x FP16) vectorized moe_combine16 kernel with NT streaming.
 /// 0 B LDS, SCR = 0 B, scalar tail safe for arbitrary D (including odd D=2053).
-__global__ void __launch_bounds__(256, 4) moe_combine16_vec4_kernel(
+static __global__ void __launch_bounds__(256, 4) moe_combine16_vec4_kernel(
     const std::uint16_t* __restrict__ Dm16,
     const std::int32_t* __restrict__ slot,
     const float* __restrict__ w,
@@ -449,7 +444,7 @@ __global__ void __launch_bounds__(256, 4) moe_combine16_vec4_kernel(
 /// 4-channel-per-thread causal depthwise conv1d (width 4) + SiLU + register-fused L2 norm.
 /// Grid: (C / 128, ceil(T / 64)), Block: 32 threads (1 wave32 per 128-channel head -> 0 B LDS reduction!).
 /// Eliminates redundant global intermediate read/write AND eliminates cross-warp LDS barriers!
-__global__ void __launch_bounds__(32) gdn_conv_l2_h16_vec4_kernel(
+static __global__ void __launch_bounds__(32) gdn_conv_l2_h16_vec4_kernel(
     const float* __restrict__ hist,
     const float* __restrict__ qkv,
     const float* __restrict__ conv_w,

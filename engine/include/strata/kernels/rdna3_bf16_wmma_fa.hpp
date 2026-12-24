@@ -290,7 +290,7 @@ flash_attn_bf16_wmma_w32_kernel(
     float* o_base          = O + static_cast<std::size_t>(q_head) * seq_q * kHeadDim;
 
     // LDS staging buffers (with +8 padding on inner dim where helpful to minimize bank conflicts).
-    extern __shared__ alignas(16) uint16_t lds_mem[];
+    extern __shared__ __align__(16) uint16_t lds_mem[];
     uint16_t* s_q = lds_mem;                                  // [16][kHeadDim]
     uint16_t* s_k = s_q + kWmmaM * kHeadDim;                  // [16][kHeadDim]
     uint16_t* s_p = s_k + kWmmaN * kHeadDim;                  // [16][16]

@@ -213,7 +213,7 @@ STRATA_W3_D void swiglu_q81_epilogue_w32(
 
 // Standalone Wave32-per-block kernel wrapper (1 warp = 1 Q8_1 block of 32 elements).
 // Used for isolated microbenchmarking or when epilogue runs on pre-produced gate/up vectors.
-__global__ __launch_bounds__(256) void swiglu_q81_epilogue_w32_kernel(
+static __global__ __launch_bounds__(256) void swiglu_q81_epilogue_w32_kernel(
     const float* __restrict__ gate,
     const float* __restrict__ up,
     BlockQ8_1W3* __restrict__ out_blocks,

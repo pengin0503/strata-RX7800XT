@@ -598,7 +598,7 @@ STRATA_GDN_KVQ_W6_HD void q8_0_dequantize_group32_w6(
     }
 }
 
-inline void rmsnorm_w6_inplace(
+STRATA_GDN_KVQ_W6_HD void rmsnorm_w6_inplace(
     float* vec,
     const float* weight,
     int dim,
@@ -618,7 +618,7 @@ inline void rmsnorm_w6_inplace(
     }
 }
 
-inline void rope_vopd_w6_inplace(
+STRATA_GDN_KVQ_W6_HD void rope_vopd_w6_inplace(
     float* vec,
     int head_dim,
     int pos,
@@ -769,7 +769,7 @@ constexpr KvqHbmTrafficReportW6 compute_kvq_hbm_traffic_w6(
 // Guarded under `#ifdef __HIPCC__`. Strictly 0 B extra LDS, SCR = 0 B.
 // ============================================================================
 #ifdef __HIPCC__
-__global__ void swift_pf_gdn_kvq_asm_w6_kernel(
+static __global__ void swift_pf_gdn_kvq_asm_w6_kernel(
     const float* __restrict__ q_in,
     const float* __restrict__ k_in,
     const float* __restrict__ v_in,

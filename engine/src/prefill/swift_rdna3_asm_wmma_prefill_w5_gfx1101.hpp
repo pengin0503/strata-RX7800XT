@@ -259,9 +259,10 @@ __device__ __forceinline__ WmmaV8F32 rdna3_wmma_f32_16x16x16_f16_w32(
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 }
 
+template <bool ASigned = true, bool BSigned = true, bool Clamp = false>
 __device__ __forceinline__ WmmaV8I32 rdna3_wmma_i32_16x16x16_iu8_w32(
-    bool a_signed, WmmaV4I32 a, bool b_signed, WmmaV4I32 b, WmmaV8I32 c, bool clamp) noexcept {
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(a_signed, a, b_signed, b, c, clamp);
+    WmmaV4I32 a, WmmaV4I32 b, WmmaV8I32 c) noexcept {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(ASigned, a, BSigned, b, c, Clamp);
 }
 #endif
 

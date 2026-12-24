@@ -19,7 +19,7 @@
 //   - Accumulator C/D row mapping: row_of(hi, e) = 2 * e + hi (even/odd interleaved; NOT 8 * hi + e).
 #pragma once
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#if defined(__HIP_PLATFORM_AMD__)
 
 #include <hip/hip_runtime.h>
 

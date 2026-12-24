@@ -375,7 +375,7 @@ inline FusedSwiGLUQ8TrafficStats swift_fused_swiglu_q8_epilogue_w10(
 // Device Kernel Entry (HIP / gfx1101): 1 Wave32 per Q8_0 Block (0 B LDS)
 // ============================================================================
 #if defined(__HIPCC__)
-__global__ __launch_bounds__(kWaveSize, 1) void
+static __global__ __launch_bounds__(kWaveSize, 1) void
 swift_fused_swiglu_q8_epilogue_w10_kernel(
     const float* __restrict__ gate,
     const float* __restrict__ up,

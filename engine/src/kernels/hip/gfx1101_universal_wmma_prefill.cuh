@@ -498,8 +498,8 @@ __global__ void STRATA_UWMMA_LAUNCH_BOUNDS universal_wmma_prefill_kernel(
     if (num_m <= kSwizzleGroupM) {
         const auto tc = ::strata::gfx1101::ext_wave3::remap_n_major_2d_tile(
             static_cast<uint32_t>(bid), static_cast<uint32_t>(num_m), static_cast<uint32_t>(num_n));
-        m0 = static_cast<int>(tc.m) * kTileM;
-        n0 = static_cast<int>(tc.n) * kTileN;
+        m0 = static_cast<int>(tc.m_idx) * kTileM;
+        n0 = static_cast<int>(tc.n_idx) * kTileN;
     } else {
         const int grp_tiles = kSwizzleGroupM * num_n;
         const int grp = bid / grp_tiles;

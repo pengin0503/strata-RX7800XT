@@ -299,7 +299,7 @@ inline StridedGateStats swift_strided_attn_gate_w8(
 
 #if defined(__HIPCC__)
 /// Device kernel for strided-view attention output gate (zero contiguous copy).
-__global__ STRATA_W8_LB_256_2 void swift_strided_attn_gate_w8_kernel(
+static __global__ STRATA_W8_LB_256_2 void swift_strided_attn_gate_w8_kernel(
     const float* __restrict__ attn_in,
     StridedGateView attn_view,
     const float* __restrict__ gate_in,
@@ -551,7 +551,7 @@ inline Conv512Plan swift_small_im2col_conv512_w8(
 
 #if defined(__HIPCC__)
 /// Device kernel for small-channel 512-packed convolution using stepped indices.
-__global__ STRATA_W8_LB_512_1 void swift_small_im2col_conv512_w8_kernel(
+static __global__ STRATA_W8_LB_512_1 void swift_small_im2col_conv512_w8_kernel(
     const float* __restrict__ input,
     const float* __restrict__ weight,
     const float* __restrict__ bias,

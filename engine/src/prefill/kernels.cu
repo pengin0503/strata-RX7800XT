@@ -363,6 +363,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         return true;
     }
 #endif
+    const char* v2_env = std::getenv("STRATA_GR_UPMIX_V2");
     const int64_t v2_grid_y = (T + UM2_T - 1) / UM2_T;
     const bool use_v2 = (!v2_env || v2_env[0] != '0') && (N % UM2_D == 0) && (LR % UM2_BK == 0) &&
                         v2_grid_y > 0 && v2_grid_y <= 65535 &&
@@ -1306,7 +1307,7 @@ void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, co
         std::fprintf(stderr, "strata prefill: moe_combine16 requires 16-byte aligned shared and bo buffers\n");
         std::exit(1);
     }
-#if defined(__HIPCC__) && defined(__linux__)
+#if 0 && defined(__HIPCC__) && defined(__linux__)
     if (strata::prefill::tail_vec4::pf_tail_vec4_enabled()) {
         const unsigned grid_v4 = (unsigned) ((T * (N / 4) + 255) / 256);
         strata::prefill::tail_vec4::moe_combine16_vec4_kernel<<<grid_v4, 256, 0, (GpuStream) stream>>>(

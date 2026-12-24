@@ -329,7 +329,7 @@ STRATA_W5_HD int32_t w5_pack_q4k_hi_nibbles_i32(const uint8_t* qs4) noexcept {
 //     2 rows per Wave32 warp, 128 int8 MACs/Wave32/inst, 0 B LDS, SCR = 0 B.
 // ---------------------------------------------------------------------------
 #if defined(__HIPCC__)
-__global__ __launch_bounds__(kBlockThreads)
+static __global__ __launch_bounds__(kBlockThreads)
 void swift_kq_vopd_asm_w5_kernel(
     const BlockQ4K* __restrict__ w,
     const BlockQ8_1* __restrict__ x,

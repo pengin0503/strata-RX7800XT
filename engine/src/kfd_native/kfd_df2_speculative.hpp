@@ -474,6 +474,10 @@ public:
         auto build_ctx_ib = [&](pm4::StaticIB& ib, int32_t L, int32_t*& out_start_pos_ptr) -> bool {
             ib.emit_intra_chain_barrier();
             // fc.weight: [H, 5*H] Q4_K * d_btaps_f16[L, 5*H] -> d_g_f32[L, H]
+            if (L == kBlockSize) {
+                uint8_t* kp = arena.peek_next_host_ptr();
+                p_ctx16_btaps_va_ = reinterpret_cast<uint64_t*>(kp + 8u);
+            }
             (void)HsacoRegistry::emit_kernel(
                 ib, arena, drv, *k_q4k, static_cast<uint32_t>((H + 63) / 64), 1u, 1u, 128u, 1u, 1u,
                 Df2GemmWmmaQ4kArgs{w_fc_, d_btaps_f16_va, d_g_f32, L, H, 5 * H, 1.0f, 0.0f});
@@ -739,8 +743,9 @@ public:
     }
 
     // Asynchronous L=16 context commit on ACE queue (hardware-waits for tap50 on cq_ring!)
-    uint32_t launch_ctx16_async(uint32_t wait_tap_seq, int32_t start_pos) {
+    uint32_t launch_ctx16_async(uint32_t wait_tap_seq, int32_t start_pos, uint64_t btaps_byte_offset = 0ull) {
         if (p_ctx16_start_pos_) *p_ctx16_start_pos_ = start_pos;
+        if (p_ctx16_btaps_va_) *p_ctx16_btaps_va_ = d_btaps_f16_va_ + btaps_byte_offset;
         std::atomic_thread_fence(std::memory_order_release);
         const uint32_t target = ++ctx_seq_;
         const uint64_t tap_fva = gtt_va_ + offsetof(GttControlSlot, seq_tap_done);
@@ -839,6 +844,7 @@ private:
 
     int32_t* p_ctx1_start_pos_{nullptr};
     int32_t* p_ctx16_start_pos_{nullptr};
+    uint64_t* p_ctx16_btaps_va_{nullptr};
     const float* top16_v_host_{nullptr};
     const int32_t* top16_i_host_{nullptr};
     uint32_t ctx_seq_{0};

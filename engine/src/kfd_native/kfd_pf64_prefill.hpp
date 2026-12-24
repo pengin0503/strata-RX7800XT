@@ -30,17 +30,23 @@ struct Pf64PrefillConfig {
     return window + ((context > window) ? max_tile : 0);
 }
 
-// Snap live tail rows to the smallest pre-built StaticIB width in {8, 16, 32, 64}.
+// Snap live tail rows to the smallest pre-built StaticIB width in {8, 16, 32, 64, 128, 256, 512}.
 [[nodiscard]] constexpr int32_t pf64_tile_width(int32_t live, int32_t max_prefill_m = 64) noexcept {
     if (live <= 8) return 8;
     if (live <= 16 || max_prefill_m <= 16) return 16;
     if (live <= 32 || max_prefill_m <= 32) return 32;
-    return 64;
+    if (live <= 64 || max_prefill_m <= 64) return 64;
+    if (live <= 128 || max_prefill_m <= 128) return 128;
+    if (live <= 256 || max_prefill_m <= 256) return 256;
+    return 512;
 }
 
-// Multi-tier tail selector for {64, 32, 16, 8, 1} KFD StaticIB dispatch.
+// Multi-tier tail selector for {512, 256, 128, 64, 32, 16, 8, 1} KFD StaticIB dispatch.
 [[nodiscard]] constexpr int32_t select_pf64_prefill_rows(
     int32_t remaining, int32_t capacity, int32_t max_prefill_m, bool tree) noexcept {
+    if (max_prefill_m >= 512 && remaining >= 512 && capacity >= 512) return 512;
+    if (max_prefill_m >= 256 && remaining >= 256 && capacity >= 256) return 256;
+    if (max_prefill_m >= 128 && remaining >= 128 && capacity >= 128) return 128;
     if (max_prefill_m >= 64 && remaining >= 64 && capacity >= 64) return 64;
     if (max_prefill_m >= 32 && remaining >= 32 && capacity >= 32) return 32;
     if (remaining >= 16 && capacity >= 16) return 16;

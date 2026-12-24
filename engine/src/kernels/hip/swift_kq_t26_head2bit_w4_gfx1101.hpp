@@ -764,7 +764,7 @@ __global__ void __launch_bounds__(kBlockThreads, 2) swift_kq_t26_reuse_kernel(
 // - Each lane computes 1 head's packed dot score against `q_words`.
 // - Uses __ballot_sync + __popc to emit a 32-bit pass mask word per wave.
 // - 0 B LDS (0 bank conflicts), SCR = 0 B.
-__global__ void __launch_bounds__(kBlockThreads, 2) swift_head2bit_screen_w32_kernel(
+static __global__ void __launch_bounds__(kBlockThreads, 2) swift_head2bit_screen_w32_kernel(
     const uint32_t* __restrict__ q_words,
     const uint32_t* __restrict__ k_words,
     int n_heads,

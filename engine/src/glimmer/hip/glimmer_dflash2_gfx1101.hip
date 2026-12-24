@@ -13191,6 +13191,161 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 3) gemm_wmma_iq3
   }
 }
 
+// Fused IQ3_S Gate + Up + SiLU -> FP16 WMMA Prefill (Rows=64, 18,432 B LDS, 0 B scratch):
+// Shares s_X[64][128] once across both Wg and Wu and eliminates 160 MiB/layer of FP32 HBM traffic.
+template<int Rows = 64, int Threads = 128>
+__global__ void __launch_bounds__(Threads, 1) gemm_wmma_iq3s_fused_gu_silu_pf64_kernel(
+    const uint8_t* __restrict__ Wg,
+    const uint8_t* __restrict__ Wu,
+    const uint16_t* __restrict__ X,
+    float* __restrict__ out_f32,
+    uint16_t* __restrict__ out_f16,
+    int M, int N, int K) {
+  static_assert(Rows == 64);
+  constexpr int MT = Rows / 16;
+  constexpr int KT = 16384 / (2 * Rows); // 128
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int lane16 = lane & 15;
+  const int is_hi = lane >> 4;
+  const int m_base = static_cast<int>(blockIdx.y) * Rows;
+  const int grp = static_cast<int>(blockIdx.x) * (Threads / 32) + wave;
+  const int n_row = grp * 16 + lane16;
+  const bool grp_valid = (grp * 16 < N);
+  const int nb = K >> 8;
+
+  __shared__ __align__(16) uint32_t s_grid[512];
+  __shared__ __align__(16) _Float16 s_X[Rows][KT];
+#pragma unroll
+  for (int i = tid; i < 512; i += Threads) s_grid[i] = iq3s_grid[i];
+
+  float8_t acc_g[MT];
+  float8_t acc_u[MT];
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+    acc_g[mt] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    acc_u[mt] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  }
+
+  const uint8_t* wg_grp = grp_valid ? (Wg + static_cast<size_t>(grp) * nb * 1760ULL) : nullptr;
+  const uint8_t* wu_grp = grp_valid ? (Wu + static_cast<size_t>(grp) * nb * 1760ULL) : nullptr;
+
+  for (int kb = 0; kb < nb; ++kb) {
+    const uint8_t* tg = grp_valid ? (wg_grp + static_cast<size_t>(kb) * 1760ULL) : nullptr;
+    const uint8_t* tu = grp_valid ? (wu_grp + static_cast<size_t>(kb) * 1760ULL) : nullptr;
+    float dg = 0.0f, du = 0.0f;
+    uint32_t scg = 0u, qhg_lo = 0u, qhg_hi = 0u;
+    uint32_t scu = 0u, qhu_lo = 0u, qhu_hi = 0u;
+    const uint32_t* qsg_arr = nullptr;
+    const uint16_t* sgg_arr = nullptr;
+    const uint32_t* qsu_arr = nullptr;
+    const uint16_t* sgu_arr = nullptr;
+    if (grp_valid) {
+      dg = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(tg)[lane16]));
+      scg = reinterpret_cast<const uint32_t*>(tg + 32)[lane16];
+      const uint32_t* qhg = reinterpret_cast<const uint32_t*>(tg + 96);
+      qhg_lo = qhg[lane16]; qhg_hi = qhg[16 + lane16];
+      qsg_arr = reinterpret_cast<const uint32_t*>(tg + 224);
+      sgg_arr = reinterpret_cast<const uint16_t*>(tg + 1248);
+
+      du = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(tu)[lane16]));
+      scu = reinterpret_cast<const uint32_t*>(tu + 32)[lane16];
+      const uint32_t* qhu = reinterpret_cast<const uint32_t*>(tu + 96);
+      qhu_lo = qhu[lane16]; qhu_hi = qhu[16 + lane16];
+      qsu_arr = reinterpret_cast<const uint32_t*>(tu + 224);
+      sgu_arr = reinterpret_cast<const uint16_t*>(tu + 1248);
+    }
+
+#pragma unroll
+    for (int part = 0; part < 256 / KT; ++part) {
+      const int k_part_base = kb * 256 + part * KT;
+      stage_prefill_x<true, Threads>(s_X, X, tid, m_base, k_part_base, M, K);
+
+      if (grp_valid) {
+#pragma unroll
+        for (int ib_sub = 0; ib_sub < KT / 32; ++ib_sub) {
+          const int ib32 = part * (KT / 32) + ib_sub;
+          const int kc0 = (ib_sub * 32 + (is_hi ? 16 : 0)) >> 3;
+          const int kc1 = (ib_sub * 32 + (is_hi ? 0 : 16)) >> 3;
+          // Gate projection
+          {
+            const uint32_t qh_w = ib32 < 4 ? qhg_lo : qhg_hi;
+            const uint32_t qw = qsg_arr[ib32 * 32 + lane];
+            const uint16_t sgw = sgg_arr[ib32 * 32 + lane];
+            const uint32_t qh_b = (qh_w >> ((ib32 % 4) * 8)) & 0xFFu;
+            const int sc_nib = static_cast<int>((scg >> (ib32 * 4)) & 0xFu);
+            const float db = dg * static_cast<float>(1 + 2 * sc_nib);
+            union { iq3_i8x16_t v; int8_t b[16]; } bu;
+            bu.v = iq3s_i8_decode_fragment(qw, sgw, qh_b, is_hi, s_grid);
+            half16_t b_own;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) b_own[j] = static_cast<_Float16>(db * static_cast<float>(bu.b[j]));
+            const half16_t b_oth = shfl_xor16_half16(b_own);
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+              const int mr = mt * 16 + lane16;
+              const half16_t a0 = load_prefill_x(s_X[mr], mr, kc0);
+              acc_g[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_own, acc_g[mt]);
+              const half16_t a1 = load_prefill_x(s_X[mr], mr, kc1);
+              acc_g[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc_g[mt]);
+            }
+          }
+          // Up projection (reuses staged s_X!)
+          {
+            const uint32_t qh_w = ib32 < 4 ? qhu_lo : qhu_hi;
+            const uint32_t qw = qsu_arr[ib32 * 32 + lane];
+            const uint16_t sgw = sgu_arr[ib32 * 32 + lane];
+            const uint32_t qh_b = (qh_w >> ((ib32 % 4) * 8)) & 0xFFu;
+            const int sc_nib = static_cast<int>((scu >> (ib32 * 4)) & 0xFu);
+            const float db = du * static_cast<float>(1 + 2 * sc_nib);
+            union { iq3_i8x16_t v; int8_t b[16]; } bu;
+            bu.v = iq3s_i8_decode_fragment(qw, sgw, qh_b, is_hi, s_grid);
+            half16_t b_own;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) b_own[j] = static_cast<_Float16>(db * static_cast<float>(bu.b[j]));
+            const half16_t b_oth = shfl_xor16_half16(b_own);
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+              const int mr = mt * 16 + lane16;
+              const half16_t a0 = load_prefill_x(s_X[mr], mr, kc0);
+              acc_u[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_own, acc_u[mt]);
+              const half16_t a1 = load_prefill_x(s_X[mr], mr, kc1);
+              acc_u[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_oth, acc_u[mt]);
+            }
+          }
+        }
+      }
+      if (part + 1 < 256 / KT || kb + 1 < nb) __syncthreads();
+    }
+  }
+
+  if (n_row < N) {
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+      for (int vg = 0; vg < 8; ++vg) {
+        const int gm = m_base + mt * 16 + vg * 2 + is_hi;
+        if (gm < M) {
+          const float g = acc_g[mt][vg];
+          const float u = acc_u[mt][vg];
+          const float sg = g / (1.0f + __expf(-g));
+          const float v = sg * u;
+          const float clean = isfinite(v) ? v : 0.0f;
+          const size_t idx = static_cast<size_t>(gm) * N + n_row;
+          if (out_f32) out_f32[idx] = clean;
+          if (out_f16) out_f16[idx] = __half_as_ushort(__float2half(fminf(fmaxf(clean, -65504.0f), 65504.0f)));
+        }
+      }
+    }
+  }
+}
+
+template __global__ void gemm_wmma_iq3s_fused_gu_silu_pf64_kernel<64, 128>(
+    const uint8_t*, const uint8_t*, const uint16_t*, float*, uint16_t*, int, int, int);
+template __global__ void gemm_wmma_iq3s_fused_gu_silu_pf64_kernel<64, 256>(
+    const uint8_t*, const uint8_t*, const uint16_t*, float*, uint16_t*, int, int, int);
+
 void launch_gemm_wmma_iq3s_tile16_f16(
     const uint8_t* d_w, const uint16_t* d_x_f16,
     float* d_y_f32, int M, int N, int K, hipStream_t stream) {

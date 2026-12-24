@@ -284,6 +284,34 @@ void warn_if_gfx1101_vram_cap_exceeds(std::uint64_t safe_cap_mib, const char* ca
 }
 
 bool linux_display_active() noexcept {
+#if defined(__linux__)
+    // Check if the discrete RX 7800 XT (PCI device 0x747e) actually has a connected display.
+    // When display is offloaded to Ryzen 7 9700X iGPU (gfx1036), DISPLAY/WAYLAND_DISPLAY are set
+    // even though the dGPU is 100% headless (safe cap = 15872 MiB).
+    for (int card = 0; card < 8; ++card) {
+        char dev_path[128];
+        std::snprintf(dev_path, sizeof dev_path, "/sys/class/drm/card%d/device/device", card);
+        FILE* f = std::fopen(dev_path, "r");
+        if (!f) continue;
+        char id[32]{};
+        const bool got = (std::fgets(id, sizeof id, f) != nullptr);
+        std::fclose(f);
+        if (!got || std::strstr(id, "747e") == nullptr) continue;
+        // Found RX 7800 XT cardN: check if any connector on cardN is connected.
+        const char* conns[] = {"DP-1", "DP-2", "DP-3", "DP-4", "HDMI-A-1", "HDMI-A-2"};
+        for (const char* c : conns) {
+            char st_path[128];
+            std::snprintf(st_path, sizeof st_path, "/sys/class/drm/card%d-%s/status", card, c);
+            FILE* sf = std::fopen(st_path, "r");
+            if (!sf) continue;
+            char st[32]{};
+            const bool sg = (std::fgets(st, sizeof st, sf) != nullptr);
+            std::fclose(sf);
+            if (sg && std::strncmp(st, "connected", 9) == 0) return true;
+        }
+        return false; // RX 7800 XT has 0 connected displays -> true headless!
+    }
+#endif
     return env_is_nonempty("DISPLAY") || env_is_nonempty("WAYLAND_DISPLAY");
 }
 
@@ -335,7 +363,9 @@ void apply_gfx1101_linux_rocm_guard(const char* gcn_arch, bool integrated, bool 
     }
     // Maximize async SDMA / 64 MiB MALL / GDDR6 VRAM residency on Ubuntu 24.04.5 + ROCm 10.2 (user overrides win).
     // GPU_MAX_HW_QUEUES is intentionally NEVER set here.
-    set_default_cstr("STRATA_VRAM_CAP_MIB", display_active ? "15360" : "15872");
+    if (!env_is_nonempty("STRATA_HIP_SAFE_CAP_MIB")) {
+        set_default_cstr("STRATA_VRAM_CAP_MIB", display_active ? "15360" : "15872");
+    }
     set_default_cstr("HSA_ENABLE_SDMA", "1");
     set_default_cstr("HSA_ENABLE_SDMA_GPU_POLL", "1");
     set_default_cstr("GPU_STREAMOPS_CP_WAIT", "1");

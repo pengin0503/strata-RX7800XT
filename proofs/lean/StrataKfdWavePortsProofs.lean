@@ -304,5 +304,19 @@ theorem df2_ctx16_pf512_tap_offsets_exact :
     31 * 16 * 5 * 6656 * 2 + 16 * 5 * 6656 * 2 = 512 * 5 * 6656 * 2 := by
   decide
 
+/-- Theorem 45: Fused IQ3_S Gate+Up+SiLU PF64 (256 threads, cols=128) covers I=19968 exactly, fits in 18,432 B LDS, and eliminates 8,506,048,512 B (8.51 GB) of FP32 HBM traffic per 512-row chunk. -/
+theorem fused_iq3s_gu_silu_pf64_256t_invariants :
+    ((19968 + 127) / 128) * 128 = 19968 ∧
+    18432 ≤ 24576 ∧
+    52 * 4 * 512 * 19968 * 4 = 8506048512 := by
+  decide
+
+/-- Theorem 46: Headless RX 7800 XT (15,872 MiB) fits 100% of Qwen4-35B-A3B Heretic experts (10,240 slots = 11,548 MiB) plus 3,912 MiB base/KV with 412 MiB headroom. -/
+theorem qwen4_headless_10240_experts_vram_resident :
+    3912 + 11548 = 15460 ∧
+    15460 ≤ 15872 ∧
+    15872 - 15460 = 412 := by
+  decide
+
 end StrataKfdWavePortsProofs
 

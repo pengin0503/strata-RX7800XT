@@ -184,8 +184,8 @@ bool hip_device_is_16g_discrete(uint64_t* total_b_out = nullptr) noexcept {
 
 // Safe HIP VRAM cap guard (default-ON on discrete <= 16.5 GiB HIP GPUs via rdna3_v0238).
 uint64_t safe_hip_cap_bytes_if_enabled() noexcept {
-    const char* cap_env = std::getenv("STRATA_VRAM_CAP_MIB");
-    if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
+    const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
+    if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_VRAM_CAP_MIB");
     if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB");
     if (cap_env != nullptr && cap_env[0] != '\0' && cap_env[0] != '-') {
         char* end = nullptr;

@@ -385,6 +385,18 @@ struct alignas(8) GemmWmmaQ4kPfArgs {
     float    softcap;
 };
 
+struct alignas(8) PostNormResNextNormBatchedF16Args {
+    uint64_t d_res;
+    uint64_t d_sub;
+    uint64_t d_w_post;
+    uint64_t d_w_next;
+    uint64_t d_norm_f32;
+    uint64_t d_norm_f16;
+    int32_t  H;
+    float    eps_post;
+    float    eps_next;
+};
+
 struct alignas(8) W12GqaAttnPrefillArgs {
     uint64_t d_q;
     uint64_t d_gate;
@@ -648,6 +660,9 @@ int main(int argc, char** argv) {
     const auto* k_wmma_iq3s_pf64     = reg.find("40gemm_wmma_iq3s_tile16_f16_prefill_kernelILi64ELi128E");
     const auto* k_wmma_iq3s_pf128_128= reg.find("40gemm_wmma_iq3s_tile16_f16_prefill_kernelILi128ELi128E");
     const auto* k_wmma_iq3s_pf128_256= reg.find("40gemm_wmma_iq3s_tile16_f16_prefill_kernelILi128ELi256E");
+    const auto* k_wmma_iq3s_gu64     = reg.find("40gemm_wmma_iq3s_fused_gu_silu_pf64_kernelILi64ELi128E");
+    const auto* k_wmma_iq3s_gu64_256 = reg.find("40gemm_wmma_iq3s_fused_gu_silu_pf64_kernelILi64ELi256E");
+    const auto* k_post_b_f16         = reg.find("42post_norm_res_next_norm_batched_f16_kernelEPfPKfS5_S5_S3_Ptiff.kd");
     const auto* k_wmma_xxs_pf64      = reg.find("31gemm_wmma_iq3xxs_pf64_w2_kernelILi64ELb1ELb0ELb0E");
     const auto* k_wmma_xxs_pair64    = reg.find("36gemm_wmma_iq3xxs_pair_pf64_w2_kernelILi64ELb1ELb0ELb0E");
     const auto* k_wmma_xxs_gu64      = reg.find("45gemm_wmma_iq3xxs_fused_gu_silu_pf64_w2_kernelILi64ELb1ELb0ELb0E");
@@ -1733,12 +1748,20 @@ int main(int argc, char** argv) {
             if (!emit_wmma_proj(lv.w_o, lv.qt_o, d_xf16->gpu_va, d_proj_out->gpu_va, H, Q)) return 1;
             ib.emit_intra_chain_barrier();
 
-            if (!HsacoRegistry::emit_kernel(
-                ib, arena, drv, *k_post_f16_i8, rows, 1u, 1u, 1024u, 1u, 1u,
-                PostNormResNextNormF16I8Args{
-                    d_x->gpu_va, d_proj_out->gpu_va, lv.post_attn_norm, lv.ffn_norm,
-                    0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
-                    m, H, eps_post, eps_pre})) return 1;
+            if (k_post_b_f16) {
+                if (!HsacoRegistry::emit_kernel(
+                    ib, arena, drv, *k_post_b_f16, rows, 1u, 1u, 256u, 1u, 1u,
+                    PostNormResNextNormBatchedF16Args{
+                        d_x->gpu_va, d_proj_out->gpu_va, lv.post_attn_norm, lv.ffn_norm,
+                        0ull, d_xf16->gpu_va, H, eps_post, eps_pre})) return 1;
+            } else {
+                if (!HsacoRegistry::emit_kernel(
+                    ib, arena, drv, *k_post_f16_i8, rows, 1u, 1u, 1024u, 1u, 1u,
+                    PostNormResNextNormF16I8Args{
+                        d_x->gpu_va, d_proj_out->gpu_va, lv.post_attn_norm, lv.ffn_norm,
+                        0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
+                        m, H, eps_post, eps_pre})) return 1;
+            }
             ++dispatches;
             ib.emit_intra_chain_barrier();
 
@@ -1750,6 +1773,23 @@ int main(int argc, char** argv) {
                     ib, arena, drv, *k_wmma_xxs_gu64, gx, gy64, 1u, 128u, 1u, 1u,
                     GemmWmmaFusedGuPf64Args{
                         lv.w_ffn_gate, lv.w_ffn_up, d_xf16->gpu_va, 0ull, down_x_f16_va, m, I, H})) return 1;
+                ++dispatches;
+                ib.emit_intra_chain_barrier();
+            } else if (lv.qt_ffn_gate == 21u && lv.qt_ffn_up == 21u && (k_wmma_iq3s_gu64_256 || k_wmma_iq3s_gu64)) {
+                down_x_f16_va = d_ffn_gate->gpu_va;
+                if (k_wmma_iq3s_gu64_256 && rows >= 128u) {
+                    const uint32_t gx128 = static_cast<uint32_t>((I + 127) / 128);
+                    if (!HsacoRegistry::emit_kernel(
+                        ib, arena, drv, *k_wmma_iq3s_gu64_256, gx128, gy64, 1u, 256u, 1u, 1u,
+                        GemmWmmaFusedGuPf64Args{
+                            lv.w_ffn_gate, lv.w_ffn_up, d_xf16->gpu_va, 0ull, down_x_f16_va, m, I, H})) return 1;
+                } else {
+                    const uint32_t gx = static_cast<uint32_t>((I + 63) / 64);
+                    if (!HsacoRegistry::emit_kernel(
+                        ib, arena, drv, *k_wmma_iq3s_gu64, gx, gy64, 1u, 128u, 1u, 1u,
+                        GemmWmmaFusedGuPf64Args{
+                            lv.w_ffn_gate, lv.w_ffn_up, d_xf16->gpu_va, 0ull, down_x_f16_va, m, I, H})) return 1;
+                }
                 ++dispatches;
                 ib.emit_intra_chain_barrier();
             } else {
@@ -1767,12 +1807,20 @@ int main(int argc, char** argv) {
             ib.emit_intra_chain_barrier();
 
             const uint64_t next_norm_va = (l + 1u < L) ? layers[l + 1u].attn_norm : out_norm_buf->gpu_va;
-            if (!HsacoRegistry::emit_kernel(
-                ib, arena, drv, *k_post_f16_i8, rows, 1u, 1u, 1024u, 1u, 1u,
-                PostNormResNextNormF16I8Args{
-                    d_x->gpu_va, d_proj_out->gpu_va, lv.post_ffw_norm, next_norm_va,
-                    0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
-                    m, H, eps_post, eps_pre})) return 1;
+            if (k_post_b_f16) {
+                if (!HsacoRegistry::emit_kernel(
+                    ib, arena, drv, *k_post_b_f16, rows, 1u, 1u, 256u, 1u, 1u,
+                    PostNormResNextNormBatchedF16Args{
+                        d_x->gpu_va, d_proj_out->gpu_va, lv.post_ffw_norm, next_norm_va,
+                        0ull, d_xf16->gpu_va, H, eps_post, eps_pre})) return 1;
+            } else {
+                if (!HsacoRegistry::emit_kernel(
+                    ib, arena, drv, *k_post_f16_i8, rows, 1u, 1u, 1024u, 1u, 1u,
+                    PostNormResNextNormF16I8Args{
+                        d_x->gpu_va, d_proj_out->gpu_va, lv.post_ffw_norm, next_norm_va,
+                        0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
+                        m, H, eps_post, eps_pre})) return 1;
+            }
             ++dispatches;
             ib.emit_intra_chain_barrier();
         }

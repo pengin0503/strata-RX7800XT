@@ -259,7 +259,9 @@ void test_wave_d_2bit_global_kv() {
     // Verify planar VA initialization and disjointness
     const auto layout = init_global_kv_2bit_layout(0x100000000ull);
     KFD_CHECK(layout.k_desc[0].sink_fp16_va == 0x100000000ull);
-    KFD_CHECK(layout.v_desc[12].recent_fp16_va + GlobalKvPool2BitLayout::kRecentBytes ==
+    KFD_CHECK(layout.k_desc[0].sink_fp16_va + GlobalKvPool2BitLayout::kSinkBytes ==
+              layout.k_desc[0].recent_fp16_va);
+    KFD_CHECK(layout.v_desc[12].cold_scale_va + GlobalKvPool2BitLayout::kColdSBytes ==
               0x100000000ull + GlobalKvPool2BitLayout::kTotal13LBytes);
 
     // Verify FWHT-128 preserves inner products: <Hq, Hk> == <q, k>

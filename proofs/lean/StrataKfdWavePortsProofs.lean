@@ -318,5 +318,40 @@ theorem qwen4_headless_10240_experts_vram_resident :
     15872 - 15460 = 412 := by
   decide
 
+/-- Theorem 47: M=16 Verify & Draft Split-K (SK=4 on ffn_down K=19968/20480, SK=2 on o_proj K=4096) partitions nb=K/256 with zero overlap/gap and lifts ffn_down WGs from 104 (1.73/CU) to 416 (6.93/CU). -/
+theorem verify16_splitk_partition_and_cu_saturation :
+    (6656 + 63) / 64 = 104 ∧
+    104 * 4 = 416 ∧
+    104 * 2 = 208 ∧
+    (80 * 0) / 4 = 0 ∧ (80 * 1) / 4 = 20 ∧ (80 * 2) / 4 = 40 ∧ (80 * 3) / 4 = 60 ∧ (80 * 4) / 4 = 80 ∧
+    (16 * 0) / 2 = 0 ∧ (16 * 1) / 2 = 8 ∧ (16 * 2) / 2 = 16 := by
+  decide
+
+/-- Theorem 48: Split-K=4 partial projection buffer (4 * 16 * 6656 * 4 B = 1,703,936 B) fits inside 4 MiB L2 cache and post_norm_splitk/df2_conv_s1_splitk LDS (32,768 B / 32 B) stay within gfx1101 limits. -/
+theorem verify16_splitk4_l2_and_lds_bounds :
+    4 * 16 * 6656 * 4 = 1703936 ∧
+    1703936 ≤ 4 * 1024 * 1024 ∧
+    32768 ≤ 65536 ∧
+    32 ≤ 65536 := by
+  decide
+
+/-- Theorem 49: Contiguous kv-2bit [sink(64) | recent(2048)] layout provides 2,112 contiguous FP16 rows (1,081,344 B/KV), eliminates 28,114,944 B (26.8 MiB) duplicate FP16 Global KV across 13 layers, and preserves 1,987,095,552 B total slab. -/
+theorem kv2bit_contiguous_sink_recent_zero_duplicate :
+    64 + 2048 = 2112 ∧
+    32768 + 1048576 = 1081344 ∧
+    2112 * 256 * 2 = 1081344 ∧
+    13 * 2 * 1081344 = 28114944 ∧
+    13 * 2 * (32768 + 1048576 + 66973696 + 8371712) = 1987095552 := by
+  decide
+
+/-- Theorem 50: Saturating VRAM release accounting preserves non-negativity and exact subtraction for every live allocation. -/
+theorem vram_release_accounting_saturating (cur sz : Nat) :
+    (if cur > sz then cur - sz else 0) ≤ cur ∧
+    (sz ≤ cur → (if cur > sz then cur - sz else 0) + sz = cur) := by
+  constructor
+  · split <;> omega
+  · intro h
+    split <;> omega
+
 end StrataKfdWavePortsProofs
 

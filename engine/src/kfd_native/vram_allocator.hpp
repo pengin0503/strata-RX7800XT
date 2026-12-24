@@ -125,6 +125,15 @@ public:
         return scratch_.bump_alloc(sz, align);
     }
 
+    void release_vram_accounting(uint64_t bytes) noexcept {
+        const uint64_t sz = abi::align_up(bytes, abi::kGpuPageSize);
+        uint64_t cur = vram_used_bytes_.load(std::memory_order_acquire);
+        while (cur > 0) {
+            const uint64_t next = (cur > sz) ? (cur - sz) : 0ull;
+            if (vram_used_bytes_.compare_exchange_weak(cur, next, std::memory_order_acq_rel)) break;
+        }
+    }
+
     [[nodiscard]] uint64_t vram_used_bytes() const noexcept {
         return vram_used_bytes_.load(std::memory_order_acquire);
     }

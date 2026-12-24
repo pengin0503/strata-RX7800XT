@@ -348,6 +348,9 @@ public:
         alloc.gpu_id  = topo_.gpu_id;
         alloc.flags   = flags;
         if (::ioctl(kfd_fd_.get(), AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &alloc) != 0) {
+            if (domain == MemoryDomain::VramData) {
+                arena_.release_vram_accounting(sz);
+            }
             return make_error(KfdErrc::IoctlFailed, errno, "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU failed");
         }
 
@@ -413,6 +416,9 @@ public:
             fr.handle = buf.handle;
             (void)::ioctl(kfd_fd_.get(), AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
             buf.handle = 0;
+            if (buf.domain == MemoryDomain::VramData && buf.size != 0) {
+                arena_.release_vram_accounting(buf.size);
+            }
         }
     }
 

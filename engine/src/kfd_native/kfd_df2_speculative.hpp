@@ -372,6 +372,8 @@ public:
         const auto* k_q6k       = reg.find("31gemm_wmma_q6k_tile16_f16_kernelILi1E");
         const auto* k_conv_s0   = reg.find("27df2_conv_s0_vec4_f16_kernelEPKfS3_S3_Ptii.kd");
         const auto* k_conv_s1   = reg.find("34df2_conv_s1_res_rmsnorm_f16_kernelEPKfS3_S3_PfS3_S4_Ptiif.kd");
+        const auto* k_conv_s1_sk2 = reg.find("41df2_conv_s1_res_rmsnorm_f16_splitk_kernelILi2E");
+        const auto* k_conv_s1_sk4 = reg.find("41df2_conv_s1_res_rmsnorm_f16_splitk_kernelILi4E");
         const auto* k_inj5      = reg.find("28df2_inject_kv_5layers_kernelENS1_16Df2KvInject5ArgsEiiiff.kd");
         const auto* k_qk_b      = reg.find("34qknorm_rope_kvstore_batched_kernelEPfS3_PKfS5_S5_PtS6_iiiiiiffPKiS5_S5_i.kd");
         const auto* k_bidir     = reg.find("26df2_bidir_attn_gqa4_kernelEPKfS4_S4_PKtS6_PtiiiiPKi.kd");
@@ -429,7 +431,7 @@ public:
         const uint64_t d_k         = alloc_v(static_cast<uint64_t>(kBlockSize) * 1024 * 4);
         const uint64_t d_v         = alloc_v(static_cast<uint64_t>(kBlockSize) * 1024 * 4);
         const uint64_t d_attn_f16  = alloc_v(static_cast<uint64_t>(kBlockSize) * 4096 * 2);
-        const uint64_t d_proj      = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 4);
+        const uint64_t d_proj      = alloc_v(4ull * static_cast<uint64_t>(kBlockSize) * H * 4);
         const uint64_t d_ffn_f16   = alloc_v(static_cast<uint64_t>(kBlockSize) * kFfnInter * 2);
         constexpr int32_t kWaveBShortlistTiles = 30;  // 30 CU blocks for RX 7800 XT
         const uint64_t d_logits    = use_wave_b_top2
@@ -618,13 +620,14 @@ public:
                     kBlockSize, 0, kSwaWindow, kKvCap, pos_va});
             ib_draft_.emit_intra_chain_barrier();
 
-            // O-proj (Q4_K) + fused conv_s1 + residual + ffn_norm
+            // O-proj (Q4_K, Split-K=2 -> 208 WGs) + fused conv_s1 + residual + ffn_norm
+            const uint32_t df2_sk_o = k_conv_s1_sk2 ? 2u : 1u;
             (void)HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *k_q4k, static_cast<uint32_t>((H + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+                ib_draft_, arena, drv, *k_q4k, static_cast<uint32_t>((H + 63) / 64), 1u, df2_sk_o, 128u, 1u, 1u,
                 Df2GemmWmmaQ4kArgs{lv.wo, d_attn_f16, d_proj, kBlockSize, H, 4096, 1.0f, 0.0f});
             ib_draft_.emit_intra_chain_barrier();
             (void)HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *k_conv_s1, kBlockSize, 1u, 1u, 256u, 1u, 1u,
+                ib_draft_, arena, drv, *(df2_sk_o == 2u ? k_conv_s1_sk2 : k_conv_s1), kBlockSize, 1u, 1u, 256u, 1u, 1u,
                 Df2ConvS1ResRmsNormArgs{
                     d_proj, d_dyn, lv.attn_conv_base, d_h, lv.ffn_norm, d_norm, d_norm_f16,
                     kBlockSize, H, kEps});
@@ -647,16 +650,17 @@ public:
                     lv.ffn_gate, lv.ffn_up, d_conv_f16, d_ffn_f16, kBlockSize, kFfnInter, H});
             ib_draft_.emit_intra_chain_barrier();
 
-            // FFN Down (Q4_K) + fused conv_s1 + residual + next layer norm (or output_norm)
+            // FFN Down (Q4_K, Split-K=4 -> 416 WGs) + fused conv_s1 + residual + next layer norm (or output_norm)
+            const uint32_t df2_sk_dn = k_conv_s1_sk4 ? 4u : 1u;
             (void)HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *k_q4k, static_cast<uint32_t>((H + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+                ib_draft_, arena, drv, *k_q4k, static_cast<uint32_t>((H + 63) / 64), 1u, df2_sk_dn, 128u, 1u, 1u,
                 Df2GemmWmmaQ4kArgs{lv.ffn_down, d_ffn_f16, d_proj, kBlockSize, H, kFfnInter, 1.0f, 0.0f});
             ib_draft_.emit_intra_chain_barrier();
             const bool has_next = (l + 1 < kNumLayers);
             const uint64_t next_norm_va = has_next ? layers_[static_cast<size_t>(l + 1)].attn_norm : w_out_norm_;
             const uint64_t next_norm_f32 = has_next ? d_norm : 0ull;
             (void)HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *k_conv_s1, kBlockSize, 1u, 1u, 256u, 1u, 1u,
+                ib_draft_, arena, drv, *(df2_sk_dn == 4u ? k_conv_s1_sk4 : k_conv_s1), kBlockSize, 1u, 1u, 256u, 1u, 1u,
                 Df2ConvS1ResRmsNormArgs{
                     d_proj, d_dyn, lv.ffn_conv_base, d_h, next_norm_va, next_norm_f32, d_norm_f16,
                     kBlockSize, H, kEps});

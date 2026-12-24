@@ -553,6 +553,141 @@ __global__ void __launch_bounds__(256) df2_conv_s1_res_rmsnorm_f16_kernel(
   }
 }
 
+template <int SplitK>
+__global__ void __launch_bounds__(256) df2_conv_s1_res_rmsnorm_f16_splitk_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ dyn,
+    const float* __restrict__ base,
+    float* __restrict__ res_f32,
+    const float* __restrict__ w_next,
+    float* __restrict__ out_f32,
+    uint16_t* __restrict__ out_f16,
+    int M, int H, float eps) {
+  const int b = blockIdx.x;
+  if (b >= M) return;
+  const int tid = threadIdx.x;
+  if (H <= 0 || (H >> 4) <= 0) return;
+
+  const int n_groups = H >> 4;
+  const float* d_row = dyn + static_cast<size_t>(b) * (4 * n_groups) + 2 * n_groups;
+  const float* b_side = base + static_cast<size_t>(2 * H);
+  const size_t row_off = static_cast<size_t>(b) * H;
+  const size_t prev_off = (b > 0) ? (static_cast<size_t>(b - 1) * H) : 0;
+  const size_t split_stride = static_cast<size_t>(M) * static_cast<size_t>(H);
+  float* r_row = res_f32 + row_off;
+
+  const bool vec4_ok = ((H & 3) == 0) &&
+      ((reinterpret_cast<uintptr_t>(x) & 15ULL) == 0ULL) &&
+      ((reinterpret_cast<uintptr_t>(b_side) & 15ULL) == 0ULL) &&
+      ((reinterpret_cast<uintptr_t>(r_row) & 15ULL) == 0ULL) &&
+      ((reinterpret_cast<uintptr_t>(w_next) & 15ULL) == 0ULL) &&
+      (out_f32 == nullptr || ((reinterpret_cast<uintptr_t>(out_f32 + row_off) & 15ULL) == 0ULL)) &&
+      (out_f16 == nullptr || ((reinterpret_cast<uintptr_t>(out_f16 + row_off) & 7ULL) == 0ULL));
+  const int H4 = vec4_ok ? (H & ~3) : 0;
+  float ss = 0.0f;
+
+  for (int c = tid * 4; c < H4; c += 256 * 4) {
+    const int g_raw = c >> 4;
+    const int g = (g_raw < n_groups) ? g_raw : (n_groups - 1);
+    const float d0 = d_row[g];
+    float4 xv = *reinterpret_cast<const float4*>(x + row_off + c);
+#pragma unroll
+    for (int sk = 1; sk < SplitK; ++sk) {
+      const float4 a = *reinterpret_cast<const float4*>(x + static_cast<size_t>(sk) * split_stride + row_off + c);
+      xv.x += a.x; xv.y += a.y; xv.z += a.z; xv.w += a.w;
+    }
+    const float4 b0 = *reinterpret_cast<const float4*>(b_side + c);
+    float4 acc;
+    acc.x = (b0.x + d0) * xv.x;
+    acc.y = (b0.y + d0) * xv.y;
+    acc.z = (b0.z + d0) * xv.z;
+    acc.w = (b0.w + d0) * xv.w;
+    if (b > 0) {
+      const float d1 = d_row[n_groups + g];
+      float4 xp = *reinterpret_cast<const float4*>(x + prev_off + c);
+#pragma unroll
+      for (int sk = 1; sk < SplitK; ++sk) {
+        const float4 a = *reinterpret_cast<const float4*>(x + static_cast<size_t>(sk) * split_stride + prev_off + c);
+        xp.x += a.x; xp.y += a.y; xp.z += a.z; xp.w += a.w;
+      }
+      const float4 b1 = *reinterpret_cast<const float4*>(b_side + H + c);
+      acc.x = fmaf(b1.x + d1, xp.x, acc.x);
+      acc.y = fmaf(b1.y + d1, xp.y, acc.y);
+      acc.z = fmaf(b1.z + d1, xp.z, acc.z);
+      acc.w = fmaf(b1.w + d1, xp.w, acc.w);
+    }
+    float4 rv = *reinterpret_cast<const float4*>(r_row + c);
+    rv.x += acc.x;
+    rv.y += acc.y;
+    rv.z += acc.z;
+    rv.w += acc.w;
+    *reinterpret_cast<float4*>(r_row + c) = rv;
+    ss = fmaf(rv.x, rv.x, ss);
+    ss = fmaf(rv.y, rv.y, ss);
+    ss = fmaf(rv.z, rv.z, ss);
+    ss = fmaf(rv.w, rv.w, ss);
+  }
+  for (int c = H4 + tid; c < H; c += 256) {
+    const int g_raw = c >> 4;
+    const int g = (g_raw < n_groups) ? g_raw : (n_groups - 1);
+    float xv = x[row_off + c];
+#pragma unroll
+    for (int sk = 1; sk < SplitK; ++sk) xv += x[static_cast<size_t>(sk) * split_stride + row_off + c];
+    float acc = (b_side[c] + d_row[g]) * xv;
+    if (b > 0) {
+      float xp = x[prev_off + c];
+#pragma unroll
+      for (int sk = 1; sk < SplitK; ++sk) xp += x[static_cast<size_t>(sk) * split_stride + prev_off + c];
+      acc = fmaf(b_side[H + c] + d_row[n_groups + g], xp, acc);
+    }
+    const float h = r_row[c] + acc;
+    r_row[c] = h;
+    ss = fmaf(h, h, ss);
+  }
+
+  __shared__ float s_red[8];
+  ss = df2_draft_fuse_detail::warp_sum32_fused(ss);
+  if ((tid & 31) == 0) s_red[tid >> 5] = ss;
+  __syncthreads();
+  float tot = (tid < 8) ? s_red[tid] : 0.0f;
+  if (tid < 32) tot = df2_draft_fuse_detail::warp_sum32_fused(tot);
+  if (tid == 0) {
+    const float raw = tot / static_cast<float>(H) + eps;
+    s_red[0] = isfinite(raw) ? rsqrtf(fmaxf(raw, 1.0e-12f)) : 0.0f;
+  }
+  __syncthreads();
+  const float inv = s_red[0];
+
+  float* dst32 = out_f32 ? (out_f32 + row_off) : nullptr;
+  uint16_t* dst16 = out_f16 ? (out_f16 + row_off) : nullptr;
+  for (int c = tid * 4; c < H4; c += 256 * 4) {
+    const float4 rv = *reinterpret_cast<const float4*>(r_row + c);
+    const float4 wv = w_next ? *reinterpret_cast<const float4*>(w_next + c)
+                             : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    const float4 y = make_float4(
+        rv.x * inv * wv.x, rv.y * inv * wv.y, rv.z * inv * wv.z, rv.w * inv * wv.w);
+    if (dst32) *reinterpret_cast<float4*>(dst32 + c) = y;
+    if (dst16) {
+      ushort4 o4;
+      o4.x = __half_as_ushort(__float2half(y.x));
+      o4.y = __half_as_ushort(__float2half(y.y));
+      o4.z = __half_as_ushort(__float2half(y.z));
+      o4.w = __half_as_ushort(__float2half(y.w));
+      *reinterpret_cast<ushort4*>(dst16 + c) = o4;
+    }
+  }
+  for (int c = H4 + tid; c < H; c += 256) {
+    const float y = r_row[c] * inv * (w_next ? w_next[c] : 1.0f);
+    if (dst32) dst32[c] = y;
+    if (dst16) dst16[c] = __half_as_ushort(__float2half(y));
+  }
+}
+
+template __global__ void df2_conv_s1_res_rmsnorm_f16_splitk_kernel<2>(
+    const float*, const float*, const float*, float*, const float*, float*, uint16_t*, int, int, float);
+template __global__ void df2_conv_s1_res_rmsnorm_f16_splitk_kernel<4>(
+    const float*, const float*, const float*, float*, const float*, float*, uint16_t*, int, int, float);
+
 // ============================================================================
 // 2. Direct-A Q4_K M<=16 Drafter Projection Fast-Path (0 B LDS, 0 barriers)
 //    Replaces s_X[16][264] (8,448 B LDS, 2x __syncthreads()/kb) for the

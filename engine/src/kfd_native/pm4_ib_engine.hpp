@@ -163,6 +163,18 @@ struct alignas(64) StaticIB {
         emit(int_ctxid);
     }
 
+    // Hardware GPU clock timestamp written at EOP into GTT (8B aligned, 0 CPU overhead)
+    constexpr void emit_gpu_timestamp(uint64_t dst_va) noexcept {
+        emit(pkt3(OP_RELEASE_MEM, 7u, 0x00u));
+        emit((EV_IDX_EOP << 8) | EV_BOTTOM_OF_PIPE_TS);
+        emit(rel_w2(REL_DATA_GPU_CLK, REL_INT_NONE, 1u));
+        emit(static_cast<uint32_t>(dst_va) & ~7u);
+        emit(static_cast<uint32_t>(dst_va >> 32));
+        emit(0u);
+        emit(0u);
+        emit(0u);
+    }
+
     constexpr void emit_dispatch(const KernelDispatchDesc& k,
                                  uint32_t gx, uint32_t gy, uint32_t gz,
                                  uint32_t bx, uint32_t by, uint32_t bz,

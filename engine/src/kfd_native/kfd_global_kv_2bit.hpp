@@ -105,10 +105,12 @@ struct alignas(64) GlobalKvPool2BitLayout {
     layout.slab_bytes = GlobalKvPool2BitLayout::kTotal13LBytes;
     uint64_t off = slab_base_va;
     auto bind_one = [&](GlobalKvLayer2BitDesc& d) noexcept {
+        // Place sink [0..63] and recent [64..2111] contiguously so Global layers can
+        // alias layers[l].k_cache / v_cache directly onto sink_fp16_va (0 duplicate FP16 KV).
         d.sink_fp16_va   = off; off += GlobalKvPool2BitLayout::kSinkBytes;
+        d.recent_fp16_va = off; off += GlobalKvPool2BitLayout::kRecentBytes;
         d.cold_q_va      = off; off += GlobalKvPool2BitLayout::kColdQBytes;
         d.cold_scale_va  = off; off += GlobalKvPool2BitLayout::kColdSBytes;
-        d.recent_fp16_va = off; off += GlobalKvPool2BitLayout::kRecentBytes;
         d.cold_blocks_valid = 0;
         d.recent_head = 0;
         d.recent_count = 0;

@@ -557,6 +557,7 @@ int main(int argc, char** argv) {
     bool prefill16 = false;
     bool chat = false;
     bool bench_v16 = false;
+    bool profile_v16 = false;
     bool tree_mode = false;
     bool tree32_mode = false;
     bool linear_tree = false;
@@ -566,6 +567,8 @@ int main(int argc, char** argv) {
     int ctx_len            = 4096;
     int32_t max_prefill_m  = 0; // 0 = auto (512 for ctx<=32K, 128 for >32K, 16 for kv-2bit)
     bool kv_2bit           = false;
+    uint32_t v16_sk_down   = 4u;
+    uint32_t v16_sk_o      = 2u;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view a(argv[i]);
@@ -595,6 +598,9 @@ int main(int argc, char** argv) {
         else if (a == "--kv-2bit") kv_2bit = true;
         else if (a == "--chat") chat = true;
         else if (a == "--bench-verify16") bench_v16 = true;
+        else if (a == "--profile-v16") { profile_v16 = true; bench_v16 = true; }
+        else if (a == "--v16-sk-down" && i + 1 < argc) v16_sk_down = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--v16-sk-o" && i + 1 < argc) v16_sk_o = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
         else if (a == "--hsaco-dir" && i + 1 < argc) hsaco_dir = argv[++i];
         else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
@@ -617,7 +623,7 @@ int main(int argc, char** argv) {
     auto t_start = std::chrono::steady_clock::now();
 #if !STRATA_HAS_LINUX_KFD_IOCTL_H
     (void)t_start; (void)row_prefill; (void)max_prefill_m; (void)kv_2bit;
-    (void)chat; (void)bench_v16; (void)tree_mode; (void)tree32_mode; (void)linear_tree;
+    (void)chat; (void)bench_v16; (void)profile_v16; (void)v16_sk_down; (void)v16_sk_o; (void)tree_mode; (void)tree32_mode; (void)linear_tree;
     (void)dflash2_on; (void)df2_shortlist; (void)model_path; (void)df2_path;
     (void)hsaco_dir; (void)prompt;
     std::cerr << "[SKIP] Built without Linux KFD ioctl headers (CPU-only CI build)\n";
@@ -695,6 +701,8 @@ int main(int argc, char** argv) {
     const auto* k_rep_q6k    = reg.find("28repack_q6k_tile16_soa_kernel");
 
     const auto* k_post_f16_i8 = reg.find("55post_norm_res_next_norm_batched_f16_i8_vec4_1024_kernel");
+    const auto* k_post_f16_i8_sk2 = reg.find("52post_norm_res_next_norm_batched_f16_i8_splitk_kernelILi2E");
+    const auto* k_post_f16_i8_sk4 = reg.find("52post_norm_res_next_norm_batched_f16_i8_splitk_kernelILi4E");
     const auto* k_quant_i8    = reg.find("40glimmer_quantize_f16_to_i8_packed_kernel");
     const auto* k_gemv_xxs_single    = reg.find("33glimmer_gemv_tile16_iq3_i8_kernelILb1ELb0ELi1ELi1E");
     const auto* k_gemv_xxs_p_single  = reg.find("33glimmer_gemv_tile16_iq3_i8_kernelILb1ELb1ELi1ELi1E");
@@ -942,7 +950,7 @@ int main(int argc, char** argv) {
               kv2bit::OskarKivi2BitConfig::kSinkTokens + kv2bit::OskarKivi2BitConfig::kRecentTokens))
         : ctx_len;
     const uint64_t swa_kv_bytes  = static_cast<uint64_t>(swa_cap) * KV * sizeof(uint16_t);
-    const uint64_t glob_kv_bytes = static_cast<uint64_t>(glob_fp16_cap) * KV * sizeof(uint16_t);
+    const uint64_t glob_kv_bytes = kv_2bit ? 0ull : (static_cast<uint64_t>(glob_fp16_cap) * KV * sizeof(uint16_t));
     uint64_t total_kv_bytes = 0;
     for (uint32_t l = 0; l < L; ++l) {
         const uint64_t per = GlimmerConfig::is_global_layer(l) ? glob_kv_bytes : swa_kv_bytes;
@@ -956,6 +964,7 @@ int main(int argc, char** argv) {
     {
         uint64_t ko = 0;
         for (uint32_t l = 0; l < L; ++l) {
+            if (kv_2bit && GlimmerConfig::is_global_layer(l)) continue;
             const uint64_t per = abi::align_up(GlimmerConfig::is_global_layer(l) ? glob_kv_bytes : swa_kv_bytes, 256ull);
             layers[l].k_cache = kv_slab->gpu_va + ko; ko += per;
             layers[l].v_cache = kv_slab->gpu_va + ko; ko += per;
@@ -965,6 +974,7 @@ int main(int argc, char** argv) {
     kv2bit::GlobalKvPool2BitLayout kv2bit_layout{};
     KfdBuffer kv2bit_slab{};
     GlobalKv2BitSlabSpec kv2bit_spec{};
+    KfdBuffer ib_kv2b_evict_buf{};
     if (kv_2bit) {
         if (!kv2bit_spec.fits_headless_budget()) {
             std::cerr << "[FAIL] GlobalKv2BitSlabSpec exceeds 15,872 MiB headless VRAM budget\n";
@@ -974,16 +984,6 @@ int main(int argc, char** argv) {
             std::cerr << "[FAIL] --kv-2bit supports --ctx <= " << kv2bit::OskarKivi2BitConfig::kMaxCtx << "\n";
             return 1;
         }
-        auto s_res = drv.alloc_buffer(MemoryDomain::VramData, kv2bit_spec.slab_bytes, false);
-        if (!s_res) {
-            std::cerr << "[FAIL] Global 2-bit KV slab alloc failed\n";
-            return 1;
-        }
-        kv2bit_slab = *s_res;
-        kv2bit_layout = kv2bit::init_global_kv_2bit_layout(kv2bit_slab.gpu_va);
-    }
-    KfdBuffer ib_kv2b_evict_buf{};
-    if (kv_2bit) {
         auto ev_res = drv.alloc_buffer(MemoryDomain::VramData, 64u << 10, true, abi::kGpuPageSize, true);
         if (!ev_res) {
             std::cerr << "[FAIL] Global 2-bit KV eviction IB alloc failed\n";
@@ -1019,7 +1019,8 @@ int main(int argc, char** argv) {
     auto d_v_part    = drv.alloc_buffer(MemoryDomain::VramData, 4ull * static_cast<uint64_t>(kMaxM) * KV * 4, false);
     auto d_gate      = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * Q * 4, false);
     auto d_attn_out  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * Q * 4, false);
-    auto d_proj_out  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * H * 4, false);
+    const int32_t proj_out_rows = std::max(kMaxM, 4 * (tree32_mode ? 32 : 16));
+    auto d_proj_out  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(proj_out_rows) * H * 4, false);
     auto d_ffn_gate  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * I * 4, false);
     auto d_ffn_up    = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * I * 4, false);
     auto d_part_val  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * lm_tiles * 4, false);
@@ -1175,6 +1176,26 @@ int main(int argc, char** argv) {
             std::cerr << "[FAIL] init_iq3_signed_grid timeout\n";
             return 1;
         }
+    }
+
+    // Allocate 1M 2-bit Global KV slab AFTER tmp_rp (~90 MiB) is freed so peak VRAM stays <= 15,872 MiB!
+    if (kv_2bit) {
+        auto s_res = drv.alloc_buffer(MemoryDomain::VramData, kv2bit_spec.slab_bytes, false);
+        if (!s_res) {
+            std::cerr << "[FAIL] Global 2-bit KV slab alloc failed (used="
+                      << (drv.vram_used_bytes() >> 20) << " MiB)\n";
+            return 1;
+        }
+        kv2bit_slab = *s_res;
+        kv2bit_layout = kv2bit::init_global_kv_2bit_layout(kv2bit_slab.gpu_va);
+        for (uint32_t l = 0; l < L; ++l) {
+            if (GlimmerConfig::is_global_layer(l)) {
+                const uint32_t g_idx = l / 4u;
+                layers[l].k_cache = kv2bit_layout.k_desc[g_idx].sink_fp16_va;
+                layers[l].v_cache = kv2bit_layout.v_desc[g_idx].sink_fp16_va;
+            }
+        }
+        total_kv_bytes += kv2bit_spec.slab_bytes;
     }
 
     // 8. Build the single-token and row-parallel command streams.
@@ -1862,6 +1883,29 @@ int main(int argc, char** argv) {
     pm4::StaticIB ib_post{static_cast<uint32_t*>(ib_v16_post->host_ptr), ib_v16_post->gpu_va, 0u, (256u << 10) / 4u};
     uint32_t v16_kernels = 0;
 
+    // Optional --profile-v16 per-stage GPU clock profiler (0 overhead when OFF)
+    KfdBuffer prof_ts_buf{};
+    uint64_t* prof_ts_host = nullptr;
+    struct ProfSpan { const char* name; uint32_t idx0; uint32_t idx1; };
+    std::vector<ProfSpan> prof_spans;
+    uint32_t prof_slot = 0u;
+    if (profile_v16) {
+        auto pres = drv.alloc_buffer(MemoryDomain::GttCoherent, 16u << 10, true);
+        if (!pres) { std::cerr << "[FAIL] profile_v16 GTT alloc failed\n"; return 1; }
+        prof_ts_buf = *pres;
+        prof_ts_host = static_cast<uint64_t*>(prof_ts_buf.host_ptr);
+        std::memset(prof_ts_host, 0, 16u << 10);
+    }
+    auto prof_mark = [&](pm4::StaticIB& dst_ib) -> uint32_t {
+        if (!profile_v16 || prof_slot >= 2040u) return 0u;
+        const uint32_t s = prof_slot++;
+        dst_ib.emit_gpu_timestamp(prof_ts_buf.gpu_va + static_cast<uint64_t>(s) * 8ull);
+        return s;
+    };
+    auto prof_rec = [&](const char* name, uint32_t i0, uint32_t i1) {
+        if (profile_v16) prof_spans.push_back({name, i0, i1});
+    };
+
     const int32_t verify_m = tree32_mode ? 32 : 16;
     const uint32_t verify_mu = static_cast<uint32_t>(verify_m);
     const uint64_t verify_btoks_va = tree32_mode ? (gtt_tree32_buf.gpu_va + offsetof(GttTreeControl32, btoks)) : btoks_va;
@@ -1869,25 +1913,26 @@ int main(int argc, char** argv) {
 
     auto emit_proj_m16 = [&](pm4::StaticIB& dst_ib, uint64_t w_va, uint32_t qt,
                              uint64_t x_f16_va, uint64_t x_i8_va, uint64_t x_sc_va,
-                             uint64_t y_f32_va, int32_t N, int32_t K, int32_t M = 16) -> bool {
+                             uint64_t y_f32_va, int32_t N, int32_t K, int32_t M = 16, uint32_t sk = 1u) -> bool {
         Result<void> r{};
         const uint32_t gx = static_cast<uint32_t>((N + 63) / 64);
+        const uint32_t gz = (sk == 2u || sk == 4u) ? sk : 1u;
         if (qt == 18u) {
             r = HsacoRegistry::emit_kernel(
-                dst_ib, arena, drv, *k_wmma_xxs_i8, gx, 1u, 1u, 128u, 1u, 1u,
+                dst_ib, arena, drv, *k_wmma_xxs_i8, gx, 1u, gz, 128u, 1u, 1u,
                 WmmaIq3xxsI8Args{w_va, x_i8_va, x_sc_va, 0ull, y_f32_va, M, N, K},
                 /*dynamic_lds_bytes=*/4096u * 4u);
         } else if (qt == 21u) {
             r = HsacoRegistry::emit_kernel(
-                dst_ib, arena, drv, *k_wmma_iq3s_i8, gx, 1u, 1u, 128u, 1u, 1u,
+                dst_ib, arena, drv, *k_wmma_iq3s_i8, gx, 1u, gz, 128u, 1u, 1u,
                 WmmaIq3sI8Args{w_va, x_i8_va, x_sc_va, y_f32_va, M, N, K});
         } else if (qt == 12u) {
             r = HsacoRegistry::emit_kernel(
-                dst_ib, arena, drv, *k_wmma_q4k, gx, 1u, 1u, 128u, 1u, 1u,
+                dst_ib, arena, drv, *k_wmma_q4k, gx, 1u, gz, 128u, 1u, 1u,
                 GemmWmmaQ4kArgs{w_va, x_f16_va, y_f32_va, M, N, K, 1.0f, 0.0f});
         } else if (qt == 13u) {
             r = HsacoRegistry::emit_kernel(
-                dst_ib, arena, drv, *k_wmma_q5k, gx, 1u, 1u, 128u, 1u, 1u,
+                dst_ib, arena, drv, *k_wmma_q5k, gx, 1u, gz, 128u, 1u, 1u,
                 GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, M, N, K});
         } else if (qt == 14u) {
             r = HsacoRegistry::emit_kernel(
@@ -1944,6 +1989,7 @@ int main(int argc, char** argv) {
 
     // Pre-tap StaticIB: embed M=16 + weightless norm + layer 0 norm (f16+i8) + layers 0..48 + tap[4] at entry of layer 49
     ib_pre.emit_intra_chain_barrier();
+    const uint32_t prof_t_start = prof_mark(ib_pre);
     (void)HsacoRegistry::emit_kernel(
         ib_pre, arena, drv, *k_embd_iq3s, verify_mu, 1u, 1u, 256u, 1u, 1u,
         EmbdIq3sBatchedArgs{tok_embd_buf->gpu_va, verify_btoks_va, 0, 0, d_x->gpu_va, verify_m, H, 1, eps_pre});
@@ -1956,6 +2002,7 @@ int main(int argc, char** argv) {
             verify_m, H, eps_pre});
     ++v16_kernels;
     ib_pre.emit_intra_chain_barrier();
+    prof_rec("embed+norm0", prof_t_start, prof_mark(ib_pre));
 
     int tap_idx = 0;
     for (uint32_t l = 0; l < L; ++l) {
@@ -1984,6 +2031,7 @@ int main(int argc, char** argv) {
         const int32_t is_swa = is_global ? 0 : 1;
         const int32_t cap    = is_global ? ctx_len : swa_cap;
 
+        const uint32_t ps_qkv0 = prof_mark(cur_ib);
         if (lv.qt_q == 18u && lv.qt_gate == 18u) {
             const uint32_t nb_n = static_cast<uint32_t>((Q + 63) / 64);
             (void)HsacoRegistry::emit_kernel(
@@ -2014,6 +2062,8 @@ int main(int argc, char** argv) {
             if (!emit_proj_m16(cur_ib, lv.w_v, lv.qt_v, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_v->gpu_va, KV, H, verify_m)) return 1;
         }
         cur_ib.emit_intra_chain_barrier();
+        const uint32_t ps_qkv1 = prof_mark(cur_ib);
+        prof_rec((lv.qt_q == 18u && lv.qt_gate == 18u) ? "qkv_xxs_pair+kv" : "qkv_iq3s_sep+kv", ps_qkv0, ps_qkv1);
 
         if (tree_mode) {
             const auto tk = tree_kv.gpu_va + 2 * l * tree_stride;
@@ -2097,24 +2147,35 @@ int main(int argc, char** argv) {
 
         }
 
-        if (!emit_proj_m16(cur_ib, lv.w_o, lv.qt_o, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_proj_out->gpu_va, H, Q, verify_m)) return 1;
+        const uint32_t ps_o0 = prof_mark(cur_ib);
+        prof_rec("qknorm+attn", ps_qkv1, ps_o0);
+        const uint32_t sk_o = (lv.qt_o != 14u && ((v16_sk_o == 2u && k_post_f16_i8_sk2) || (v16_sk_o == 4u && k_post_f16_i8_sk4)))
+                                  ? v16_sk_o : 1u;
+        if (!emit_proj_m16(cur_ib, lv.w_o, lv.qt_o, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_proj_out->gpu_va, H, Q, verify_m, sk_o)) return 1;
         cur_ib.emit_intra_chain_barrier();
+        const uint32_t ps_o1 = prof_mark(cur_ib);
+        prof_rec(lv.qt_o == 12u ? "o_proj_q4k" : (lv.qt_o == 21u ? "o_proj_iq3s" : "o_proj_other"), ps_o0, ps_o1);
 
+        const auto* k_post_o = (sk_o == 4u) ? k_post_f16_i8_sk4 : ((sk_o == 2u) ? k_post_f16_i8_sk2 : k_post_f16_i8);
         (void)HsacoRegistry::emit_kernel(
-            cur_ib, arena, drv, *k_post_f16_i8, verify_mu, 1u, 1u, 1024u, 1u, 1u,
+            cur_ib, arena, drv, *k_post_o, verify_mu, 1u, 1u, 1024u, 1u, 1u,
             PostNormResNextNormF16I8Args{
                 d_x->gpu_va, d_proj_out->gpu_va, lv.post_attn_norm, lv.ffn_norm,
                 0ull, 0ull, d_xi8->gpu_va, d_xscale->gpu_va, verify_m, H, eps_post, eps_pre});
         ++v16_kernels;
         cur_ib.emit_intra_chain_barrier();
+        const uint32_t ps_gu0 = prof_mark(cur_ib);
+        prof_rec("post_attn_norm", ps_o1, ps_gu0);
 
         // Fused FFN Gate + Up + SiLU + int8 quantize (100% of 52 layers covered!)
         // Use d_ffn_gate as out_q8 and d_ffn_up as out_scale to avoid aliasing input d_xi8/d_xscale!
         // Emit out_f16 ONLY when ffn_down is FP16-input (Q4_K/Q5_K/Q6_K), otherwise 0ull!
+        const char* gu_tag = "ffn_gu_other";
         {
             const uint64_t gu_f16_va = (lv.qt_ffn_down == 18u || lv.qt_ffn_down == 21u) ? 0ull : d_xf16->gpu_va;
             const uint32_t gx_i = static_cast<uint32_t>((I + 63) / 64);
             if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u) {
+                gu_tag = "ffn_gu_xxs_xxs";
                 (void)HsacoRegistry::emit_kernel(
                     cur_ib, arena, drv, *k_wmma_gu_xx, gx_i, 1u, 1u, 128u, 1u, 1u,
                     WmmaIq3xxsI8FusedGuArgs{
@@ -2123,6 +2184,7 @@ int main(int argc, char** argv) {
                     /*dynamic_lds_bytes=*/4096u * 4u);
                 ++v16_kernels;
             } else if ((lv.qt_ffn_gate == 18u || lv.qt_ffn_gate == 21u) && lv.qt_ffn_up == 21u) {
+                gu_tag = (lv.qt_ffn_gate == 18u) ? "ffn_gu_xxs_iq3s" : "ffn_gu_iq3s_iq3s";
                 const auto* k_gu = (lv.qt_ffn_gate == 18u) ? k_wmma_gu_xs : k_wmma_gu_ss;
                 (void)HsacoRegistry::emit_kernel(
                     cur_ib, arena, drv, *k_gu, gx_i, 1u, 1u, 128u, 1u, 1u,
@@ -2141,20 +2203,31 @@ int main(int argc, char** argv) {
             }
         }
         cur_ib.emit_intra_chain_barrier();
+        const uint32_t ps_dn0 = prof_mark(cur_ib);
+        prof_rec(gu_tag, ps_gu0, ps_dn0);
 
-        if (!emit_proj_m16(cur_ib, lv.w_ffn_down, lv.qt_ffn_down, d_xf16->gpu_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va, d_proj_out->gpu_va, H, I, verify_m)) return 1;
+        const uint32_t sk_down = (lv.qt_ffn_down != 14u && ((v16_sk_down == 2u && k_post_f16_i8_sk2) || (v16_sk_down == 4u && k_post_f16_i8_sk4)))
+                                     ? v16_sk_down : 1u;
+        if (!emit_proj_m16(cur_ib, lv.w_ffn_down, lv.qt_ffn_down, d_xf16->gpu_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va, d_proj_out->gpu_va, H, I, verify_m, sk_down)) return 1;
         cur_ib.emit_intra_chain_barrier();
+        const uint32_t ps_dn1 = prof_mark(cur_ib);
+        prof_rec(lv.qt_ffn_down == 21u ? "ffn_down_iq3s"
+               : lv.qt_ffn_down == 18u ? "ffn_down_xxs"
+               : lv.qt_ffn_down == 12u ? "ffn_down_q4k" : "ffn_down_q5k", ps_dn0, ps_dn1);
 
         const uint64_t next_norm_va = (l + 1u < L) ? layers[l + 1u].attn_norm : out_norm_buf->gpu_va;
+        const auto* k_post_dn = (sk_down == 4u) ? k_post_f16_i8_sk4 : ((sk_down == 2u) ? k_post_f16_i8_sk2 : k_post_f16_i8);
         (void)HsacoRegistry::emit_kernel(
-            cur_ib, arena, drv, *k_post_f16_i8, verify_mu, 1u, 1u, 1024u, 1u, 1u,
+            cur_ib, arena, drv, *k_post_dn, verify_mu, 1u, 1u, 1024u, 1u, 1u,
             PostNormResNextNormF16I8Args{
                 d_x->gpu_va, d_proj_out->gpu_va, lv.post_ffw_norm, next_norm_va,
                 0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, verify_m, H, eps_post, eps_pre});
         ++v16_kernels;
         cur_ib.emit_intra_chain_barrier();
+        prof_rec("post_ffn_norm", ps_dn1, prof_mark(cur_ib));
     }
 
+    const uint32_t ps_lm0 = prof_mark(ib_post);
     const int32_t lm_tiles_4 = (V + 63) / 64;
     (void)HsacoRegistry::emit_kernel(
         ib_post, arena, drv, *k_lm_q6k_4, static_cast<uint32_t>(lm_tiles_4), 1u, 1u, 128u, 1u, 1u,
@@ -2167,6 +2240,8 @@ int main(int argc, char** argv) {
         ib_post, arena, drv, *k_lm_red, verify_mu, 1u, 1u, 256u, 1u, 1u,
         ReduceLmHeadArgmaxArgs{d_part_val->gpu_va, d_part_idx->gpu_va, lm_tiles_4, 0, verify_argmax_va});
     ++v16_kernels;
+    const uint32_t prof_t_end = prof_mark(ib_post);
+    prof_rec("lm_head_q6k+red", ps_lm0, prof_t_end);
     ib_post.finalize();
     std::atomic_thread_fence(std::memory_order_seq_cst);
     (void)*reinterpret_cast<const volatile uint32_t*>(ib_v16_pre->host_ptr);
@@ -2695,6 +2770,29 @@ int main(int argc, char** argv) {
         std::cout << "  [VERIFY16] 11 rounds: median=" << times[5]
                   << " ms/r | min=" << times.front() << " ms/r | max=" << times.back()
                   << " ms/r (HIP baseline=46.17 ms/r)\n";
+        if (profile_v16 && prof_ts_host && !prof_spans.empty()) {
+            const uint64_t total_ticks = prof_ts_host[prof_t_end] - prof_ts_host[prof_t_start];
+            const double ticks_per_ms = total_ticks > 0 ? (static_cast<double>(total_ticks) / times[5]) : 100000.0;
+            std::map<std::string, std::pair<uint64_t, int>> agg;
+            uint64_t sum_ticks = 0;
+            for (const auto& sp : prof_spans) {
+                const uint64_t dt = (prof_ts_host[sp.idx1] >= prof_ts_host[sp.idx0])
+                                        ? (prof_ts_host[sp.idx1] - prof_ts_host[sp.idx0]) : 0ull;
+                agg[sp.name].first += dt;
+                agg[sp.name].second += 1;
+                sum_ticks += dt;
+            }
+            std::vector<std::tuple<uint64_t, std::string, int>> rows;
+            for (const auto& [k, v] : agg) rows.emplace_back(v.first, k, v.second);
+            std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
+            std::cout << "  [PROFILE-V16] GPU clock=" << (ticks_per_ms / 1000.0) << " MHz | total="
+                      << times[5] << " ms (covered=" << (100.0 * static_cast<double>(sum_ticks) / static_cast<double>(std::max<uint64_t>(1, total_ticks))) << "%)\n";
+            for (const auto& [ticks, name, cnt] : rows) {
+                const double ms = static_cast<double>(ticks) / ticks_per_ms;
+                const double pct = 100.0 * static_cast<double>(ticks) / static_cast<double>(std::max<uint64_t>(1, total_ticks));
+                std::cout << "    " << name << " (x" << cnt << "): " << ms << " ms (" << pct << "%, " << (ms * 1000.0 / cnt) << " us/call)\n";
+            }
+        }
     }
 
     const double pre_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();

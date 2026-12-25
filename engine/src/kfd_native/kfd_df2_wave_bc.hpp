@@ -194,8 +194,16 @@ struct HistoryMatch {
     bool     found{false};
     uint32_t match_len{0};
     uint32_t avail_len{0};
+    uint32_t common_len{0};
     uint32_t recency_dist{0};
     int32_t  block[16]{};
+
+    // The sixteenth token is a bonus prediction beyond our proposal.
+    [[nodiscard]] uint32_t confirmed_by(std::span<const int32_t> committed) const noexcept {
+        const size_t n = std::min<size_t>(committed.size(), 15);
+        return n >= 4 && n <= common_len && std::equal(committed.begin(), committed.begin() + n, block + 1)
+            ? recency_dist : 0u;
+    }
 };
 
 struct ArbitratorConfig {
@@ -215,6 +223,9 @@ struct ArbitratorConfig {
 struct ArbitratorDecision {
     DraftMode    mode{DraftMode::NeuralOnly};
     HistoryMatch match{};
+    uint32_t     graft_len{0};
+    float        score{0.20f};
+    float        decay{0.70f};
     float        est_copy_tok_per_ms{0.0f};
     float        est_neural_tok_per_ms{0.0f};
     bool         used_cooldown{false};
@@ -293,9 +304,20 @@ public:
             uint32_t len = 0;
             while (len < std::min(end, cfg.max_match_len) &&
                    entries_[end - 1 - len].token == entries_[n - 1 - len].token) ++len;
-            if (len >= min_len && len > best.match_len) {
+            if (len < min_len || len < best.match_len) return;
+            const uint32_t available = std::min({15u, cfg.max_copy_horizon, n - end});
+            if (len > best.match_len) {
                 best.match_len = len;
                 best.recency_dist = n - end;
+                best.avail_len = best.common_len = available;
+            } else {
+                // Even when a preferred distance wins a tie, do not speculate
+                // past the first conflicting or unobserved successor.
+                const uint32_t limit = std::min(best.common_len, available);
+                uint32_t shared = 0;
+                while (shared < limit && entries_[end + shared].token ==
+                       entries_[n - best.recency_dist + shared].token) ++shared;
+                best.common_len = shared;
             }
         };
         if (preferred && preferred < n) consider(n - preferred);
@@ -303,13 +325,14 @@ public:
         // Identical boilerplate may hide a much longer match several hundred
         // records back. Cap traversal independent of the total context.
         constexpr unsigned kChainLimit = 512;
-        for (unsigned hop = 0; end && hop < kChainLimit && best.match_len < cfg.max_match_len; ++hop) {
+        for (unsigned hop = 0; end && hop < kChainLimit; ++hop) {
             consider(end);
+            if (!best.common_len && best.match_len == cfg.max_match_len) break;
             end = entries_[end - 1].prev;
         }
         if (best.match_len == 0) return best;
         best.found = true;
-        best.avail_len = std::min({15u, cfg.max_copy_horizon, best.recency_dist});
+        if (end) best.common_len = 0;
         best.block[0] = entries_.back().token;
         for (uint32_t i = 0; i < 15; ++i)
             best.block[i + 1] = i < best.avail_len
@@ -325,9 +348,13 @@ public:
     [[nodiscard]] ArbitratorDecision decide(const OnlineSuffixIndex& history) const noexcept {
         ArbitratorDecision dec{};
         dec.match = history.find(cfg_, confirmed_distance_);
-        if (!dec.match.found) {
-            dec.mode = DraftMode::NeuralOnly;
-            return dec;
+        if (!dec.match.common_len) return dec;
+        const bool strong = dec.match.match_len >= cfg_.strong_copy_match_len;
+        const bool confirmed = dec.match.recency_dist == confirmed_distance_;
+        dec.graft_len = dec.match.common_len;
+        if (strong) {
+            dec.score = 0.55f;
+            dec.decay = 0.90f;
         }
         const float t_vc = std::max(0.1f, stats_.ema_verify_ms + stats_.ema_commit_ms);
         const float pen = (stats_.consec_miscopies > 0u)
@@ -338,9 +365,7 @@ public:
 
         if (stats_.cooldown_remaining > 0u) {
             dec.used_cooldown = true;
-            dec.mode = (dec.match.match_len >= cfg_.strong_copy_match_len)
-                ? DraftMode::HybridMerge
-                : DraftMode::NeuralOnly;
+            if (strong) dec.mode = DraftMode::HybridMerge;
             return dec;
         }
 
@@ -351,15 +376,22 @@ public:
         // A winning graft supplies stronger local evidence than aggregate
         // draft agreement. Require a full block of matching history before
         // trusting it over the neural estimate, and always respect cooldown.
-        const bool continuing = dec.match.match_len >= 16u &&
-            dec.match.recency_dist == confirmed_distance_ && dec.match.avail_len == 15u;
+        const bool continuing = confirmed && dec.match.match_len >= 16u && dec.graft_len == 15u;
         const bool efficient = agree_rate >= cfg_.min_agreement_rate &&
             dec.est_copy_tok_per_ms >= dec.est_neural_tok_per_ms * (1.0f + cfg_.ev_margin_for_skip);
-        if (dec.match.match_len >= cfg_.strong_copy_match_len && dec.match.avail_len >= 4u &&
+        if (strong && dec.graft_len == 15u &&
             (continuing || efficient)) {
             dec.mode = DraftMode::CopyOnly;
         } else {
             dec.mode = DraftMode::HybridMerge;
+            // Protect productive neural paths. Where progress is low, a
+            // resolved match can compete for depth without bypassing draft.
+            if (dec.match.match_len >= 5u && (confirmed || stats_.ema_neural_accept <= 3.0f)) {
+                dec.score = 0.75f;
+                dec.decay = 0.95f;
+            } else if (!strong) {
+                dec.graft_len = std::min(dec.graft_len, dec.match.match_len);
+            }
         }
         return dec;
     }

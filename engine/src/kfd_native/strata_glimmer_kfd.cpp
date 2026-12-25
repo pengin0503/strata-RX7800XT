@@ -2866,12 +2866,11 @@ int main(int argc, char** argv) {
             } else {
                 auto& suffix = slot->suffix;
                 suffix.length = tree_mode && !linear_tree && !tree32_mode && dec.mode == DraftMode::HybridMerge
-                    ? dec.match.avail_len : 0u;
+                    ? dec.graft_len : 0u;
                 if (suffix.length) {
                     std::copy_n(dec.match.block + 1, suffix.length, suffix.tokens);
-                    const bool strong = dec.match.match_len >= 6u;
-                    suffix.score = strong ? 0.55f : 0.20f;
-                    suffix.decay = strong ? 0.90f : 0.70f;
+                    suffix.score = dec.score;
+                    suffix.decay = dec.decay;
                 }
                 const double d_ms = df2_engine.run_draft16(last_ctx_seq, pos, anchor_tok);
                 if (d_ms < 0.0) return 1;
@@ -2888,8 +2887,8 @@ int main(int argc, char** argv) {
             AdaptiveTreeSpec32 adaptive_tree32{};
             if (tree_mode) {
                 const std::span<const int32_t> copy_suffix =
-                    (dec.mode == DraftMode::HybridMerge && dec.match.avail_len > 0u)
-                        ? std::span<const int32_t>(dec.match.block + 1, dec.match.avail_len)
+                    (dec.mode == DraftMode::HybridMerge && dec.graft_len > 0u)
+                        ? std::span<const int32_t>(dec.match.block + 1, dec.graft_len)
                         : std::span<const int32_t>{};
                 if (tree32_mode) {
                     AdaptiveTreeConfig tcfg{};
@@ -3019,12 +3018,7 @@ int main(int argc, char** argv) {
             outcome.match_len = dec.match.match_len;
             outcome.accepted_len = acc;
             outcome.first_target_tok = output[0];
-            const int observed = std::min(acc, 15);
-            if ((followed_copy_branch || copy_only) && observed >= 4 &&
-                static_cast<uint32_t>(observed) <= dec.match.avail_len &&
-                std::equal(output, output + observed, dec.match.block + 1)) {
-                outcome.confirmed_distance = dec.match.recency_dist;
-            }
+            outcome.confirmed_distance = dec.match.confirmed_by(std::span(output, static_cast<size_t>(acc)));
             outcome.copy_next_tok = (dec.match.found && dec.match.avail_len > 0u) ? dec.match.block[1] : -1;
             outcome.neural_next_tok = copy_only ? -1 : slot->draft_toks[1];
             outcome.draft_ms = round_draft_ms;

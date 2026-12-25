@@ -154,6 +154,38 @@ void test_suffix_index() {
     KFD_CHECK(m.avail_len == 15 && m.block[15] == 18);
 }
 
+void test_history_consensus() {
+    OnlineSuffixIndex tied;
+    for (int t : {1,2,3,4,5,6,7,8,9, 1,2,3,4,5,6,7,8,10, 1,2,3,4,5,6})
+        tied.append(t);
+    auto m = tied.find({});
+    KFD_CHECK(m.common_len == 2 && m.avail_len == 9 && m.block[3] == 10);
+    KFD_CHECK(tied.find({}, 18).common_len == 2);
+    HybridDraftArbitrator arb;
+    const auto d = arb.decide(tied);
+    KFD_CHECK(d.mode == DraftMode::HybridMerge && d.graft_len == 2);
+    OnlineSuffixIndex fork;
+    for (int t : {1,2,3,4,5,6,7, 1,2,3,4,5,6,8, 1,2,3,4,5,6}) fork.append(t);
+    KFD_CHECK(arb.decide(fork).mode == DraftMode::NeuralOnly);
+    // Short overlaps and truncated buckets do not prove a full continuation.
+    OnlineSuffixIndex overlap;
+    for (int i = 0; i < 60; ++i) overlap.append(i % 2);
+    KFD_CHECK(overlap.find({}, 20).common_len == 2);
+    for (int i = 0; i < 1100; ++i) overlap.append(i % 2);
+    KFD_CHECK(overlap.find({}, 20).common_len == 0);
+    // Only the longest match votes. Candidate provenance is irrelevant when
+    // the target has committed the same tokens through the neural path.
+    OnlineSuffixIndex clean;
+    for (int t : {8,1,2,3,4,5,6,7,8,9,10,11, 9,1,2,3,4,6, 8,1,2,3,4}) clean.append(t);
+    m = clean.find({});
+    KFD_CHECK(m.match_len == 5 && m.common_len == 15);
+    const int32_t ok[] = {5,6,7,8};
+    const int32_t miss[] = {5,6,7,0};
+    KFD_CHECK(m.confirmed_by(ok) == m.recency_dist);
+    KFD_CHECK(m.confirmed_by(miss) == 0 && m.confirmed_by(std::span(ok, 3)) == 0);
+    KFD_CHECK(arb.decide(clean).mode == DraftMode::HybridMerge);
+}
+
 void test_affine_unpack() {
     using namespace strata::glimmer::df2_hip::verify_w2;
     for (unsigned plane = 0; plane < 8; ++plane) {
@@ -984,6 +1016,7 @@ int main() {
     test_repack_tiles();
     test_suffix_frontier();
     test_suffix_index();
+    test_history_consensus();
     test_affine_unpack();
     test_attention_split_ranges();
     test_shared_row_masked_v_64key_parity();
@@ -1003,6 +1036,6 @@ int main() {
     test_wave3_tree32_copy_branch_and_linear_guard();
     test_wave3_tree32_vram_budget();
     test_wave3_shared_row_lds_invariant();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (23/23, 0 HIP, 0 ROCr)\n";
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (24/24, 0 HIP, 0 ROCr)\n";
     return 0;
 }

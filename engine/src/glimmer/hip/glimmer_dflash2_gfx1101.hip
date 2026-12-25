@@ -7996,11 +7996,12 @@ __global__ void __launch_bounds__(256) df2_topk16_part_vec4_kernel(
 
 // Pass 2: merge 64 * 16 = 1024 candidates per slot (4 per thread in registers)
 // using double-buffered 8-wave reduction slots (192 B LDS, 16 barriers total).
-__global__ void __launch_bounds__(256) df2_topk16_merge_kernel(
+__global__ void __launch_bounds__(256) df2_topk16_merge_tiles_kernel(
     const float* __restrict__ part_val,
     const int32_t* __restrict__ part_idx,
     float* __restrict__ top16_val,
-    int32_t* __restrict__ top16_idx) {
+    int32_t* __restrict__ top16_idx,
+    const int32_t* __restrict__ tiles) {
   const int slot = blockIdx.x;
   const int tid = threadIdx.x;
   const int wave = tid >> 5;
@@ -8072,7 +8073,10 @@ __global__ void __launch_bounds__(256) df2_topk16_merge_kernel(
 
     if (tid == 0) {
       top16_val[slot * 16 + k] = v;
-      top16_idx[slot * 16 + k] = (p >= 0) ? ix : -1;
+      // Slices are sorted, so slot order already breaks ties by original ID.
+      // Translate just the winners before any codebook or tree sees them.
+      top16_idx[slot * 16 + k] = p < 0 ? -1 :
+          (tiles ? tiles[ix >> 4] * 16 + (ix & 15) : ix);
     }
 
     if (k + 1 < 16 && p >= 0 && (p & 255) == tid) {
@@ -11035,7 +11039,8 @@ void launch_df2_topk16_and_select(
       df2_topk16_part_kernel<16><<<part_grid, 256, 0, stream>>>(d_logits, V, d_part_val, d_part_idx);
     }
   }
-  df2_topk16_merge_kernel<<<M_slots, 256, 0, stream>>>(d_part_val, d_part_idx, d_top16_val, d_top16_idx);
+  df2_topk16_merge_tiles_kernel<<<M_slots, 256, 0, stream>>>(
+      d_part_val, d_part_idx, d_top16_val, d_top16_idx, nullptr);
   if (df2_draft_fuse_enabled()) {
     launch_df2_selector_walk_w32_vec8(
         d_top16_val, d_top16_idx, d_gate_f32, d_pred_cb_bf16, d_succ_cb_bf16,
@@ -14397,12 +14402,12 @@ template __global__ void gemm_wmma_q5k_tile16_pf128_kernel<128>(
 template __global__ void gemm_wmma_q5k_tile16_pf128_kernel<256>(
     const uint8_t*, const uint16_t*, float*, int, int, int);
 
-template <int MTILE = 1>
-__global__ void __launch_bounds__(128) gemm_wmma_q6k_tile16_f16_kernel(
+template <int MTILE>
+__device__ __forceinline__ void gemm_wmma_q6k_tile16_f16_body(
     const uint8_t* __restrict__ W,
     const uint16_t* __restrict__ X,
     float* __restrict__ Y,
-    int M, int N, int K) {
+    int M, int N, int K, const int32_t* __restrict__ tiles) {
   // Fixed low-K then high-K order on both half-waves. A verified token
   // can move between even and odd rows when a draft branches or is rejected.
   const int tid = static_cast<int>(threadIdx.x);
@@ -14425,7 +14430,8 @@ __global__ void __launch_bounds__(128) gemm_wmma_q6k_tile16_f16_kernel(
     acc[mt] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   }
 
-  const uint8_t* w_grp = grp_valid ? (W + static_cast<size_t>(grp) * nb * 3360ULL) : nullptr;
+  const int source = grp_valid && tiles ? tiles[grp] : grp;
+  const uint8_t* w_grp = grp_valid ? (W + static_cast<size_t>(source) * nb * 3360ULL) : nullptr;
 
   for (int kb = 0; kb < nb; ++kb) {
     const int k_base = kb * 256;
@@ -14511,6 +14517,18 @@ __global__ void __launch_bounds__(128) gemm_wmma_q6k_tile16_f16_kernel(
       }
     }
   }
+}
+
+template <int MTILE = 1>
+__global__ void __launch_bounds__(128) gemm_wmma_q6k_tile16_f16_kernel(
+    const uint8_t* W, const uint16_t* X, float* Y, int M, int N, int K) {
+  gemm_wmma_q6k_tile16_f16_body<MTILE>(W, X, Y, M, N, K, nullptr);
+}
+
+__global__ void __launch_bounds__(128) df2_q6k_sliced_kernel(
+    const uint8_t* W, const uint16_t* X, float* Y, int M, int N, int K,
+    const int32_t* tiles) {
+  gemm_wmma_q6k_tile16_f16_body<1>(W, X, Y, M, N, K, tiles);
 }
 
 template <int BN_WAVES = 4>

@@ -495,5 +495,25 @@ theorem repack_group_partition (rows batch idx : Nat) (h : idx < rows) (b : 0 < 
     batch * (idx / batch) + idx % batch < rows := by
   exact ⟨Nat.div_add_mod idx batch, Nat.mod_lt _ b, by rw [Nat.div_add_mod]; exact h⟩
 
+/-- Within the sorted Q6_K slice, ties by slot coincide with ties by the
+original vocabulary ID. The low four bits keep the lane inside its tile. -/
+theorem draft_tiles_order (a b i j : Nat) (lo : i < 16) (hi : j < 16)
+    (sorted : a < b ∨ (a = b ∧ i < j)) :
+    a * 16 + i < b * 16 + j := by
+  omega
+
+/-- Recover a valid original ID even at the very last selected group. -/
+theorem draft_tile_id (group slot groups : Nat) (bound : group < groups) :
+    let token := group * 16 + slot % 16
+    token < groups * 16 ∧ token / 16 = group ∧ token % 16 = slot % 16 := by
+  dsimp
+  omega
+
+/-- Certifying an equal successor prefix never reads beyond committed IDs. -/
+theorem history_consensus_bounds (n a b depth i : Nat)
+    (ha : depth ≤ n - a) (hb : depth ≤ n - b) (live : i < depth) :
+    a + i < n ∧ b + i < n := by
+  omega
+
 end StrataKfdWavePortsProofs
 

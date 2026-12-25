@@ -354,36 +354,37 @@ void test_pf64_prefill_planner() {
     KFD_CHECK(b64.total_extra_bytes > 0ull);
 }
 
-// 4. Wave B Dynamic 48K Shortlist O(1) dedup, ATEM preservation & prompt rollback
+// 4. Each sliced Q6_K tile holds sixteen consecutive original token IDs.
 void test_dynamic_48k_shortlist() {
-    static_assert(Df2ShortlistTable::kTotalRows == 49152);
-    static_assert(Df2ShortlistTable::kNumTiles64 == 768);
-    Df2ShortlistTable sl{};
-    sl.init(202752);
-    sl.build_base();
-    KFD_CHECK(sl.fixed_end == 32768);
-    KFD_CHECK(sl.find_slot(0) == 0u);
-    KFD_CHECK(sl.find_slot(32767) == 32767u);
-    KFD_CHECK(sl.find_slot(76976) != Df2ShortlistTable::kInvalidSlot);
-    KFD_CHECK(sl.find_slot(140680) != Df2ShortlistTable::kInvalidSlot);
-    KFD_CHECK(sl.find_slot(200000) != Df2ShortlistTable::kInvalidSlot);
-    KFD_CHECK(sl.find_slot(200031) != Df2ShortlistTable::kInvalidSlot);
-
-    const int32_t base_rows = sl.total_rows;
-    const std::array<int32_t, 5> prompt1{42, 76976, 150000, 150000, 180123};
-    sl.apply_prompt(prompt1);
-    KFD_CHECK(sl.total_rows == base_rows + 2); // 42 & 76976 already present; 150000 deduped
-    const uint16_t slot_150k = sl.find_slot(150000);
-    KFD_CHECK(slot_150k != Df2ShortlistTable::kInvalidSlot);
-    KFD_CHECK(sl.slot_to_tok[slot_150k] == 150000);
-
-    // Apply second prompt -> first prompt's dirty slots cleanly rolled back
-    const std::array<int32_t, 2> prompt2{190555, -1};
-    sl.apply_prompt(prompt2);
-    KFD_CHECK(sl.find_slot(150000) == Df2ShortlistTable::kInvalidSlot);
-    KFD_CHECK(sl.find_slot(180123) == Df2ShortlistTable::kInvalidSlot);
-    KFD_CHECK(sl.find_slot(190555) != Df2ShortlistTable::kInvalidSlot);
-    KFD_CHECK(sl.total_rows == base_rows + 1);
+    constexpr int32_t v = 202048;
+    constexpr int32_t rows = 49152;
+    const std::array<int32_t, 13> ids{200000, 42, 76976, 140680, 150000, 150000, 150004, 180123,
+                                      200000, 200031, v - 1, -1, v};
+    // Synthetic BOS preceding the real prompt provides no lexical evidence.
+    const std::array<int32_t, 3> bare{200000, 123, 456};
+    KFD_CHECK(draft_tiles(v, rows, bare).empty());
+    const auto map = draft_tiles(v, rows, ids);
+    KFD_CHECK(map.size() == rows / 16);
+    KFD_CHECK(std::is_sorted(map.begin(), map.end()));
+    KFD_CHECK(std::adjacent_find(map.begin(), map.end()) == map.end());
+    for (int t = 0; t < 32768; ++t) KFD_CHECK(map[t / 16] * 16 + t % 16 == t);
+    for (const auto id : ids) {
+        if (id < 0 || id >= v) continue;
+        auto it = std::lower_bound(map.begin(), map.end(), id / 16);
+        KFD_CHECK(it != map.end() && *it * 16 + id % 16 == id);
+    }
+    KFD_CHECK(map.back() * 16 + 15 == v - 1);
+    KFD_CHECK(draft_tiles(v, v, ids).empty());
+    KFD_CHECK(draft_tiles(v, 0, ids).empty());
+    KFD_CHECK(draft_tiles(v, rows, {}).empty());
+    KFD_CHECK(draft_tiles(v, rows, std::array{0,1,42,-1,v}).empty());
+    // Reserve the frequent prefix, prefer the latest tail and discard duplicates.
+    std::vector<int32_t> many{200000};
+    for (int id = 100000; id < 135000; id += 16) many.push_back(id);
+    auto saturated = draft_tiles(v, rows, many);
+    KFD_CHECK(saturated.size() == rows / 16 && saturated[2047] == 2047);
+    KFD_CHECK(saturated.back() == many.back() / 16 && saturated[2048] == many.back() / 16 - 1023);
+    KFD_CHECK(draft_tiles(v, rows, ids) == map);
 }
 
 // 5. Wave C Adaptive Tree 16/32-node + Hybrid HistoryCopy/Neural Arbitrator

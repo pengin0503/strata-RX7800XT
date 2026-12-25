@@ -95,14 +95,17 @@ struct alignas(8) Df2GemmWmmaBf16Args {
     int32_t  K;
 };
 
-struct alignas(8) Df2GemmWmmaQ6kTile16Args {
+struct alignas(8) Df2SlicedHeadArgs {
     uint64_t d_w;
     uint64_t d_x_f16;
     uint64_t d_y_f32;
     int32_t  M;
     int32_t  N;
     int32_t  K;
+    int32_t  pad;
+    uint64_t d_tiles;
 };
+static_assert(sizeof(Df2SlicedHeadArgs) == 48 && offsetof(Df2SlicedHeadArgs, d_tiles) == 40);
 
 struct alignas(8) Df2ConvS0Vec4Args {
     uint64_t d_x_f32;
@@ -204,7 +207,9 @@ struct alignas(8) Df2TopK16MergeArgs {
     uint64_t d_part_idx;
     uint64_t d_top16_val;
     uint64_t d_top16_idx;
+    uint64_t d_tiles;
 };
+static_assert(sizeof(Df2TopK16MergeArgs) == 40 && offsetof(Df2TopK16MergeArgs, d_tiles) == 32);
 
 struct alignas(8) Df2SelectorWalkArgs {
     uint64_t d_top16_val;
@@ -383,13 +388,13 @@ public:
     }
 
     bool build_ibs(HsacoRegistry& reg, KernargArena& arena, unsigned attn_threads,
-                   int32_t draft_vocab_limit = 0,
+                   int32_t draft_vocab_limit, std::span<const int32_t> prompt_ids,
                    pm4::StaticIB* tree_commit = nullptr,
                    bool profile_df2 = false, bool host_tree32 = false) {
         KfdDriver& drv = *drv_;
         const int32_t V = V_;
         const int32_t V_draft = (draft_vocab_limit >= 1024 && draft_vocab_limit < V)
-                                    ? ((draft_vocab_limit + 63) & ~63)
+                                    ? std::min(V, (draft_vocab_limit + 63) & ~63)
                                     : V;
         const int32_t H = H_;
         const uint64_t target_out_w_va = target_out_w_va_;
@@ -405,7 +410,7 @@ public:
         const auto* k_q4k_qkv2  = reg.find("28gemm_wmma_q4k_qkv_m16_kernelILb1ELi2ELb0ELb0EEEv");
         const auto* k_q4k_gu    = reg.find("34gemm_wmma_q4k_fused_gu_silu_kernelILb1ELb0EEEv");
         const auto* k_bf16      = reg.find("21gemm_wmma_bf16_kernelEPKtS4_Pfiii.kd");
-        const auto* k_q6k       = reg.find("31gemm_wmma_q6k_tile16_f16_kernelILi1E");
+        const auto* k_q6k       = reg.find("df2_q6k_sliced_kernel");
         const auto* k_conv_s0   = reg.find("27df2_conv_s0_vec4_f16_kernelEPKfS3_S3_Ptii.kd");
         const auto* k_conv_s0_sk4 = reg.find("34df2_conv_s0_vec4_f16_splitk_kernelILi4E");
         const auto* k_conv_s1   = reg.find("34df2_conv_s1_res_rmsnorm_f16_kernelEPKfS3_S3_PfS3_S4_Ptiif.kd");
@@ -418,19 +423,13 @@ public:
         const auto* k_topk_p8   = reg.find("27df2_topk16_part_vec4_kernelILi8EEEv");
         const auto* k_topk_p13  = reg.find("27df2_topk16_part_vec4_kernelILi13EEEv");
         const auto* k_topk_p16  = reg.find("27df2_topk16_part_vec4_kernelILi16EEEv");
-        const auto* k_topk_mrg  = reg.find("23df2_topk16_merge_kernelEPKfPKiPfPi.kd");
+        const auto* k_topk_mrg  = reg.find("df2_topk16_merge_tiles_kernel");
         const auto* k_sel_w32   = reg.find("33df2_selector_walk_w32_vec8_kernelEPKfPKiS3_PKtS7_iiiiPiS5_.kd");
         const auto* k_adapt_t16 = reg.find("df2_adaptive_tree16_suffix_kernel");
         if (tree_commit && (!k_adapt_t16 || k_adapt_t16->private_segment_fixed_size != 0u)) {
             std::cerr << "[FAIL] Rebuild glimmer_hsaco_offline for the suffix-aware tree ABI\n";
             return false;
         }
-        // Optional Wave B Top-2 shortlist + Q4_K INT8 kernels:
-        // Disabled by default until single-pass M=16 weight reuse lands
-        // (4-pass Top-2 + grid.y=16 Q4_K regressed draft 5.77ms -> 16.5ms).
-        const auto* k_q6k_top2  = reg.find("gemm_wmma_q6k_df2_top2_shortlist_kernel");
-        const auto* k_top2_mrg  = reg.find("df2_top2_merge_kernel");
-        const bool use_wave_b_top2 = false && (k_q6k_top2 != nullptr && k_top2_mrg != nullptr);
         const auto* k_conv_s0_i8 = reg.find("df2_conv_s0_vec4_i8_kernel");
         const auto* k_q4k_i8     = reg.find("gemm_wmma_q4k_i8_kernel");
         const bool use_wave_b_i8 = false && (k_conv_s0_i8 != nullptr && k_q4k_i8 != nullptr &&
@@ -477,10 +476,20 @@ public:
         const uint64_t d_attn_f16  = alloc_v(static_cast<uint64_t>(kBlockSize) * 4096 * 2);
         const uint64_t d_proj      = alloc_v(4ull * static_cast<uint64_t>(kBlockSize) * H * 4);
         const uint64_t d_ffn_f16   = alloc_v(static_cast<uint64_t>(kBlockSize) * kFfnInter * 2);
-        constexpr int32_t kWaveBShortlistTiles = 30;  // 30 CU blocks for RX 7800 XT
-        const uint64_t d_logits    = use_wave_b_top2
-            ? 0ull
-            : alloc_v(static_cast<uint64_t>(kBlockSize - 1) * V * 4);
+        // The prefix and the dynamic tail use the same resident Q6_K weights.
+        // Upload only the tile indices once, before sealing this request's IB.
+        const auto tiles = draft_tiles(V, V_draft, prompt_ids);
+        uint64_t d_tiles = 0;
+        if (!tiles.empty()) {
+            const auto bytes = tiles.size() * sizeof(int32_t);
+            d_tiles = alloc_v(bytes, true);
+            if (!d_tiles) return false;
+            auto* dst = scratch_bufs_.back().host_ptr;
+            std::memcpy(dst, tiles.data(), bytes);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            (void)*static_cast<const volatile int32_t*>(dst);
+        }
+        const uint64_t d_logits = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * V_draft * 4);
         const uint64_t d_sel_gate  = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kSelectorRank * 4);
         const uint64_t d_part_v    = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
         const uint64_t d_part_i    = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
@@ -495,7 +504,8 @@ public:
         auto b_ctx1   = drv.alloc_buffer(MemoryDomain::VramData, 64u << 10, true, abi::kGpuPageSize, true);
         auto b_ctx16  = drv.alloc_buffer(MemoryDomain::VramData, 64u << 10, true, abi::kGpuPageSize, true);
         auto b_draft  = drv.alloc_buffer(MemoryDomain::VramData, 256u << 10, true, abi::kGpuPageSize, true);
-        if (!d_g_f32 || (use_wave_b_i8 && (!d_conv_q8 || !d_conv_sc)) || (!use_wave_b_top2 && !d_logits) || !d_top16_i || !b_ctx1 || !b_ctx16 || !b_draft) {
+        if (!d_g_f32 || (use_wave_b_i8 && (!d_conv_q8 || !d_conv_sc)) || !d_logits ||
+            !d_sel_gate || !d_part_v || !d_part_i || !d_top16_i || !b_ctx1 || !b_ctx16 || !b_draft) {
             std::cerr << "[FAIL] Df2 scratch/IB VRAM alloc failed\n";
             return false;
         }
@@ -756,32 +766,12 @@ public:
         }
 
         // Draft Head: M_slots = 15 (slots 1..15 at d_norm_f16 + H*2)
-        // Optional FR-Spec BPE-frequency prefix shortlist (V_draft <= V, 0 extra VRAM, exact Target Verify!)
         constexpr int32_t kMSlots = kBlockSize - 1;
         const uint64_t slots_f16_va = d_norm_f16 + static_cast<uint64_t>(H) * 2ull;
-        if (use_wave_b_top2) {
-            // Wave B: Q6_K Top-2 shortlist per CU block (0 B d_logits) + selector hidden gate
-            (void)HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *k_q6k_top2,
-                static_cast<uint32_t>(kWaveBShortlistTiles), 1u, 1u, 128u, 1u, 1u,
-                Df2Q6kTop2ShortlistArgs{
-                    target_out_w_va, slots_f16_va, 0ull, d_part_v, d_part_i,
-                    kMSlots, V_draft, H, kWaveBShortlistTiles, 1.0f, /*use_remap=*/0});
-            (void)HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((kSelectorRank + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-                Df2GemmWmmaBf16Args{w_sel_hidden_, slots_f16_va, d_sel_gate, kMSlots, kSelectorRank, H});
-            ib_draft_.emit_intra_chain_barrier();
-
-            // Merge 30 CU blocks -> top-2 + stride-16 buffer for k_sel_w32
-            (void)HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *k_top2_mrg, kMSlots, 1u, 1u, 32u, 1u, 1u,
-                Df2Top2MergeArgs{d_part_v, d_part_i, d_top16_v, d_top16_i, kMSlots, kWaveBShortlistTiles, 16, 0});
-            ib_draft_.emit_intra_chain_barrier();
-        } else {
-            // Fallback: 1) Shared Target Q6_K LM-Head -> d_logits[15, V_draft]
-            (void)HsacoRegistry::emit_kernel(
+        {
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_q6k, static_cast<uint32_t>((V_draft + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-                Df2GemmWmmaQ6kTile16Args{target_out_w_va, slots_f16_va, d_logits, kMSlots, V_draft, H});
+                Df2SlicedHeadArgs{target_out_w_va, slots_f16_va, d_logits, kMSlots, V_draft, H, 0, d_tiles})) return false;
             // 2) Selector hidden gate (BF16) -> d_sel_gate[15, 256] (runs concurrently with LM-Head!)
             (void)HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((kSelectorRank + 63) / 64), 1u, 1u, 128u, 1u, 1u,
@@ -796,9 +786,9 @@ public:
                 ib_draft_, arena, drv, *k_topk_p, kMSlots, kTopKParts, 1u, 256u, 1u, 1u,
                 Df2TopK16PartArgs{d_logits, V_draft, 0, d_part_v, d_part_i});
             ib_draft_.emit_intra_chain_barrier();
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_topk_mrg, kMSlots, 1u, 1u, 256u, 1u, 1u,
-                Df2TopK16MergeArgs{d_part_v, d_part_i, d_top16_v, d_top16_i});
+                Df2TopK16MergeArgs{d_part_v, d_part_i, d_top16_v, d_top16_i, d_tiles})) return false;
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("topk_part+merge", dp_cur, t1); dp_cur = t1; }
         }
@@ -939,17 +929,6 @@ public:
         return spin_wait_gtt_seq(&slot_->seq_ctx_done, wait_ctx_seq, 500'000'000u);
     }
 
-    void update_shortlist_prompt(std::span<const int32_t> prompt_ids) {
-        if (V_ <= 0) return;
-        if (shortlist_.vocab_size != V_) {
-            shortlist_.init(V_);
-            shortlist_.build_base();
-        }
-        shortlist_.apply_prompt(prompt_ids);
-    }
-
-    [[nodiscard]] const Df2ShortlistTable& shortlist() const noexcept { return shortlist_; }
-
     void destroy() {
         if (!initialized_ || !drv_) return;
         if (df2_prof_buf_.size) drv_->free_buffer(df2_prof_buf_);
@@ -993,7 +972,6 @@ private:
     uint64_t* p_ctx16_btaps_va_{nullptr};
     uint32_t ctx_seq_{0};
     uint32_t draft_seq_{0};
-    Df2ShortlistTable shortlist_{};
 
     bool profile_df2_{false};
     KfdBuffer df2_prof_buf_{};

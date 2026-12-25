@@ -16,82 +16,45 @@ namespace strata::kfd {
 // ============================================================================
 // Wave B: Dynamic 48K Shortlist (32K Fixed + 16K Dynamic) & Fused Top-2 / INT8 ABI
 // ============================================================================
-struct alignas(64) Df2ShortlistTable {
-    static constexpr int32_t  kFixedRows   = 32768; // 512 x 64-row tiles
-    static constexpr int32_t  kDynRows     = 16384; // 256 x 64-row tiles
-    static constexpr int32_t  kTotalRows   = kFixedRows + kDynRows; // 49,152 (768 tiles)
-    static constexpr int32_t  kNumTiles64  = kTotalRows / 64;       // 768
-    static constexpr uint16_t kInvalidSlot = 0xFFFFu;
+inline constexpr int32_t kDraftRows = 49152;
 
-    int32_t  vocab_size{0};
-    int32_t  fixed_end{0};
-    int32_t  static_dyn_end{0};
-    int32_t  total_rows{0};
+// Logical tile -> original REPACK16 group. An empty table means identity.
+// Select recent prompt groups first and fill every other slot in vocabulary
+// order. Strictly increasing tile IDs preserve the top-k tie break.
+[[nodiscard]] inline std::vector<int32_t> draft_tiles(
+    int32_t vocab, int32_t rows, std::span<const int32_t> prompt_with_bos) {
+    if (rows <= 0 || rows >= vocab || rows % 16 || vocab % 16 || prompt_with_bos.empty()) return {};
+    // The runner prepends BOS even for raw text. It gives no evidence of
+    // which vocabulary the request needs. Later occurrences still count.
+    const auto prompt = prompt_with_bos.subspan(1);
+    if (std::none_of(prompt.begin(), prompt.end(), [=](int32_t id) {
+            return id >= rows && id < vocab;
+        })) return {};
 
-    std::array<int32_t, kTotalRows> slot_to_tok{};
-    std::vector<uint64_t> seen_bits;
-    std::vector<uint16_t> tok_to_slot;
-    std::vector<int32_t>  prompt_dirty_slots;
-
-    void init(int32_t V) {
-        vocab_size = V;
-        seen_bits.assign(static_cast<size_t>((V + 63) / 64), 0ull);
-        tok_to_slot.assign(static_cast<size_t>(V), kInvalidSlot);
-        prompt_dirty_slots.clear();
-        prompt_dirty_slots.reserve(kDynRows);
-        fixed_end = 0;
-        static_dyn_end = 0;
-        total_rows = 0;
-    }
-
-    [[nodiscard]] inline bool insert_unique(int32_t tok_id, bool is_prompt = false) noexcept {
-        if (tok_id < 0 || tok_id >= vocab_size) return false;
-        if (total_rows >= kTotalRows) return false;
-        const uint64_t mask = 1ull << (tok_id & 63);
-        uint64_t& word = seen_bits[static_cast<size_t>(tok_id >> 6)];
-        if (word & mask) return false;
-        word |= mask;
-        const int32_t slot = total_rows++;
-        slot_to_tok[static_cast<size_t>(slot)] = tok_id;
-        tok_to_slot[static_cast<size_t>(tok_id)] = static_cast<uint16_t>(slot);
-        if (is_prompt) prompt_dirty_slots.push_back(slot);
-        return true;
-    }
-
-    [[nodiscard]] inline uint16_t find_slot(int32_t tok_id) const noexcept {
-        if (tok_id < 0 || tok_id >= vocab_size) return kInvalidSlot;
-        return tok_to_slot[static_cast<size_t>(tok_id)];
-    }
-
-    void reset_prompt_tokens() noexcept {
-        for (int32_t slot : prompt_dirty_slots) {
-            const int32_t tok = slot_to_tok[static_cast<size_t>(slot)];
-            seen_bits[static_cast<size_t>(tok >> 6)] &= ~(1ull << (tok & 63));
-            tok_to_slot[static_cast<size_t>(tok)] = kInvalidSlot;
+    const int32_t count = rows / 16;
+    const int32_t fixed = count - count / 3;
+    std::vector<uint8_t> chosen(static_cast<size_t>(vocab / 16));
+    int32_t left = count - fixed;
+    for (auto it = prompt.rbegin(); it != prompt.rend() && left; ++it) {
+        if (*it < fixed * 16 || *it >= vocab) continue;
+        auto& selected = chosen[static_cast<size_t>(*it / 16)];
+        if (!selected) {
+            selected = 1;
+            --left;
         }
-        prompt_dirty_slots.clear();
-        total_rows = static_dyn_end;
     }
-
-    void build_base(std::span<const int32_t> atem_ids = {},
-                    std::span<const int32_t> jp_code_ids = {}) {
-        const int32_t lim = std::min(kFixedRows, vocab_size);
-        for (int32_t id = 0; id < lim; ++id) (void)insert_unique(id, false);
-        fixed_end = total_rows;
-        // Mandatory ATEM / chat-control tokens for Muse-Glimmer-1.5
-        (void)insert_unique(76976, false);
-        (void)insert_unique(140680, false);
-        for (int32_t id = 200000; id <= 200031; ++id) (void)insert_unique(id, false);
-        for (int32_t id : atem_ids)    (void)insert_unique(id, false);
-        for (int32_t id : jp_code_ids) (void)insert_unique(id, false);
-        static_dyn_end = total_rows;
+    std::vector<int32_t> tiles;
+    tiles.reserve(count);
+    for (int32_t i = 0; i < vocab / 16; ++i) {
+        if (i < fixed || chosen[i]) tiles.push_back(i);
+        else if (left) {
+            tiles.push_back(i);
+            --left;
+        }
     }
-
-    void apply_prompt(std::span<const int32_t> prompt_ids) {
-        reset_prompt_tokens();
-        for (int32_t id : prompt_ids) (void)insert_unique(id, true);
-    }
-};
+    if (tiles.back() == count - 1) return {};
+    return tiles;
+}
 
 struct alignas(8) Df2Q6kTop2ShortlistArgs {
     uint64_t d_w_q6k_rep16;

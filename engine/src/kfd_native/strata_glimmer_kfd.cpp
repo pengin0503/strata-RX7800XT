@@ -592,7 +592,7 @@ int main(int argc, char** argv) {
     bool tree32_mode = false;
     bool linear_tree = false;
     bool dflash2_on        = false;
-    int df2_shortlist      = Df2ShortlistTable::kTotalRows; // Dynamic 48K shortlist (32K fixed + 16K dynamic = 49,152; 0 = full 202K)
+    int df2_shortlist      = kDraftRows; // Dynamic 48K shortlist (32K fixed + 16K dynamic = 49,152; 0 = full 202K)
     int max_tokens         = 64;
     int ctx_len            = 4096;
     int32_t max_prefill_m  = 0; // 0 = auto (512 for ctx<=32K, 128 for >32K, 64 for kv-2bit)
@@ -2580,7 +2580,7 @@ int main(int argc, char** argv) {
             inject_rows.capacity_dw -= commit.size_dw;
             commit.emit_intra_chain_barrier();
         }
-        if (!df2_engine.build_ibs(reg, arena, attn_threads, df2_shortlist, tree_mode ? &commit : nullptr, profile_df2, tree32_mode)) return 1;
+        if (!df2_engine.build_ibs(reg, arena, attn_threads, df2_shortlist, prompt_ids, tree_mode ? &commit : nullptr, profile_df2, tree32_mode)) return 1;
         if (tree_mode) commit.finalize();
         if (tree_mode && row_prefill) inject_rows.size_dw = commit.size_dw - inject_rows.size_dw;
     }
@@ -2841,7 +2841,6 @@ int main(int argc, char** argv) {
     if (dflash2_on) {
         // Pure 0-HIP / 0-ROCr DFlash-2 Speculative Decode with Wave B Dynamic 48K Shortlist,
         // Wave C Adaptive Tree + Hybrid HistoryCopy/Neural Arbitrator, and ACE Context Overlap!
-        df2_engine.update_shortlist_prompt(prompt_ids);
         OnlineSuffixIndex history(prompt_ids.size() + static_cast<size_t>(max_tokens));
         for (int32_t t : prompt_ids) history.append(t);
         history.append(next_tok);

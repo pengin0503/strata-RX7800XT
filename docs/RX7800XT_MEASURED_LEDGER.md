@@ -8,6 +8,15 @@
 
 ---
 
+## 2026-12-25 — KFD tree16 history, draft vocabulary and logical attention
+
+[Linux-ROCm10.2-headless] **WIN for speculative decode on this GGUF pair** · [Measurements, answer checks and replay](bench-results/kfd-history-vocabulary-20261225/README.md) · [Rejected trials](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md#2026-12-25--tree16-draft-regressions)
+
+- Muse Glimmer 1.5 30B KLDQ-v4 MCKP IQ3_S + DFlash-2 INT4 Q4_K, `72cd6bfdf` with the shared assembler and chat fixes → `a3dc36e5e`. Two PF64 passes pooled. Fixed decode 129.321 → 131.935 tok/s (+2.02%), chat 90.932 → 98.623 (+8.46%). Prefill 192.396 → 191.527 and 342.230 → 340.905 tok/s respectively.
+- Auto-width decode on six new requests 117.285 → 156.190 tok/s (+33.17%, two passes in opposite order), 61 → 46 rounds. Eight existing requests 125.283 → 142.080 (+13.41%, one pass). No demonstrated answer accuracy gain. The long arithmetic response still reaches its budget.
+- 14/14 unified output hashes matched. Short Needle 3/3, max KL 0.002212113 against original `d354bb1b4`. All 753 logit rows matched the single-root tree16 control. The separate concurrent comparison reached 0.018429901 on the quotation, over 0.006 despite matching IDs. Owner selected the original and same-order control for acceptance.
+- Peak sampled board 15,008.582 of 15,872 MiB, swap 0 B. One earlier upload fault remains unexplained. Removing an unused KFD signal event resolved a separate free error. [Lifecycle checks](bench-results/kfd-history-vocabulary-20261225/lifecycle.md) passed 128 SDMA and 16 combined processes.
+
 ## 2026-12-25 — Packed affine and GPU history
 
 [Measurements and replay](bench-results/kfd-affine-history-20261225/README.md). [Linux-ROCm10.2-headless] PF64 fixed 125.218 → 129.032 tok/s, chat 91.290 → 90.742. Peak board 15749.27 → 14697.16 MiB. 14/14 matching hashes, short Needle 3/3, swap 0 B. Packed arithmetic separately matched 216/216 logit rows.

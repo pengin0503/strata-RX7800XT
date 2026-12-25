@@ -1,19 +1,19 @@
 # AGY Last Handoff
 
-- **Timestamp (UTC)**: `2026-12-24T12:29:21+00:00`
+- **Timestamp (UTC)**: `2026-12-25T10:40:37+00:00`
 - **Repository**: `/home/pengin0503/Strata`
 
 ## Git State
 - **Available**: `True`
 - **Branch**: `rx7800xt-opt`
-- **HEAD**: `30e1e14e5`
-- **Dirty Files**: `23`
+- **HEAD**: `a3dc36e5e`
+- **Dirty Files**: `6`
 - **Recent Commits**:
-  - `30e1e14e5 kfd(glimmer): fix --dflash2 tree32 M=32 tile dispatch, add full-rate SWAR IQ3_S decode & Lean 4 proofs`
-  - `c91124c11 kfd(glimmer): M=16 verify/draft Split-K (41.8ms/r, Chat 98.1 tok/s), PM4 GPU profiler & 1M kv-2bit exact parity`
-  - `40e91c5c0 perf(gfx1101): unlock 100% VRAM residency for Qwen4 (+46.9% decode) and add fused IQ3_S Gate+Up+SiLU PF64 256t (+4.73x Glimmer prefill)`
-  - `5b5e6b517 perf(gfx1101): wire FP16 WMMA PF64-PF512 + W12 FA2 in KFD Native (+4.5x prefill) and fix Qwen4 HIP build`
-  - `b58b85019 fix(kfd,desktop): fix Wave A-D strict-gfx1101/draft-16.5ms/1M-KV and add full local model options UI for Qwen4 Swift & Glimmer KLDQ-v4`
+  - `a3dc36e5e fix(gfx1101): split tree attention by logical key position before the wave reduction`
+  - `d9e16ef5a fix(kfd): avoid registering an unused signal page in polling-only queues`
+  - `50a05dcbc fix(kfd): keep direct chat replies out of the reasoning guard and commit pending IDs once`
+  - `878e876b6 Merge rx7800xt-opt Wave 27 into history and sliced-head work`
+  - `562239535 perf(gfx1101): select prompt-aware REPACK16 tiles for the Q6_K draft head`
 
 ## OS Profile
 - **Profile ID**: `linux-headless` (simulated: `True`)

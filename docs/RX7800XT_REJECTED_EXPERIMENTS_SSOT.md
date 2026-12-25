@@ -6,6 +6,14 @@
 
 ---
 
+## 2026-12-25 — Tree16 draft regressions
+
+[Linux-ROCm10.2-headless] OS-specific to this runner and GGUF pair. [Evidence and replay](bench-results/kfd-history-vocabulary-20261225/README.md).
+
+- **Regression** Including the synthetic BOS in prompt evidence raised raw CSV verification from 12 to 15 rounds. Fixed decode fell from 132.652 to 128.656 tok/s. [Replay patch](bench-results/kfd-history-vocabulary-20261225/include-bos.patch). Reopen if special tokens can be represented without evicting useful rows.
+- **Neutral** A fixed 40,960-row budget gave the same round counts as 49,152. Try adaptive coverage only with measured candidate recall on held-out prompts.
+- **Regression** Partitioning only committed KV before adding tree nodes gave maximum KL 0.0265502 against the concurrent reference on a long quotation. Changing the number of accepted tokens moved keys between partial softmax reductions. Reopen only with partition invariance or a proven numerical bound.
+
 ## 2026-12-25 — Packed affine and GPU history
 
 [Measurements and replay](bench-results/kfd-affine-history-20261225/README.md). INT8 peaked at KL 0.0104802 and changed two argmax rows. Down with draft reached 0.0074542. Reopen with improved scaling and clear gains over exact. Stronger history weighting recovered short quotes but cost an edit round. Reopen with better confidence estimates.

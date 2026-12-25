@@ -1,0 +1,62 @@
+{
+  "ja/202048": {
+    "exact_logits": 3030720,
+    "winners": 240,
+    "tail": 0,
+    "vram_bytes": 15412912128,
+    "gtt_bytes": 49618944,
+    "rss_bytes": 14236221440,
+    "pswpin_delta": 0,
+    "pswpout_delta": 0
+  },
+  "ja/49152": {
+    "exact_logits": 737280,
+    "winners": 240,
+    "tail": 14,
+    "vram_bytes": 15403732992,
+    "gtt_bytes": 49618944,
+    "rss_bytes": 14400745472,
+    "pswpin_delta": 0,
+    "pswpout_delta": 0
+  },
+  "ja/1024": {
+    "exact_logits": 15360,
+    "winners": 240,
+    "tail": 74,
+    "vram_bytes": 15400828928,
+    "gtt_bytes": 49618944,
+    "rss_bytes": 14432731136,
+    "pswpin_delta": 0,
+    "pswpout_delta": 0
+  },
+  "quote/202048": {
+    "exact_logits": 3030720,
+    "winners": 240,
+    "tail": 0,
+    "vram_bytes": 15412899840,
+    "gtt_bytes": 49618944,
+    "rss_bytes": 14196408320,
+    "pswpin_delta": 0,
+    "pswpout_delta": 0
+  },
+  "quote/49152": {
+    "exact_logits": 737280,
+    "winners": 240,
+    "tail": 7,
+    "vram_bytes": 15403737088,
+    "gtt_bytes": 49618944,
+    "rss_bytes": 14432706560,
+    "pswpin_delta": 0,
+    "pswpout_delta": 0
+  },
+  "quote/1024": {
+    "exact_logits": 15360,
+    "winners": 240,
+    "tail": 68,
+    "vram_bytes": 15400828928,
+    "gtt_bytes": 49618944,
+    "rss_bytes": 14046834688,
+    "pswpin_delta": 0,
+    "pswpout_delta": 0
+  }
+}

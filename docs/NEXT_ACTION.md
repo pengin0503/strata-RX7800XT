@@ -2,7 +2,15 @@
 
 > **Codex / AGY Sync Guard**: Before starting any experiment or benchmark, check [`docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md`](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) (do-not-repeat ledger) and run [`tools/kfd_unified_bench.py`](../tools/kfd_unified_bench.py) so both agents enforce identical GGUF SHA-256, identical prompts, individual+summed tok/s, KL=0, and 0-swap VRAM gates.
 
-## 2026-12-25 — Packed affine and GPU history
+## 2026-12-25 — Spend the remaining tree16 nodes on useful alternatives
+
+[History, sliced draft head and attention results](bench-results/kfd-history-vocabulary-20261225/README.md) · [Upstream survey](research/RX7800XT_KFD_UPSTREAM_PORTS_2026_12_25.md)
+
+1. Check KFD startup before timing. One embedding upload failed with a gfxhub fault on the earlier build. [Lifecycle tests](bench-results/kfd-history-vocabulary-20261225/lifecycle.md) isolated an unrelated event teardown error. If the upload failure returns, capture allocation, SDMA fence status and the kernel log before retrying.
+2. Profile useful tokens per verification pass on the current tree16 path. Across six new chats the round count fell from 61 to 46. Scheduling still took 15 rounds. Trace top alternatives and accepted depth without extra GPU synchronization. On held-out traces compare the current policy with a fixed 15-node budget using observed survival by depth. Preserve the strong main path and spend spare nodes on high-probability siblings. Use the traces to decide whether to implement this on device. Avoid prompt-specific decisions.
+3. Compare against the current build with matched models, fresh Japanese, code, reasoning, edits and quotes. Collect answer checks separately from token parity. Keep the original `d354bb1b4` KL check (≤ 0.006), root-only tree16 control, short Needle 3/3, 15,872 MiB and zero spill. Report the separate `72cd6bfdf` comparison. Investigate its long-quote divergence before claiming equivalence across revisions.
+
+## 2026-12-25 — Packed affine and GPU history (follow-up above)
 
 [Measurements and replay](bench-results/kfd-affine-history-20261225/README.md). Protect strong neural paths on ambiguous matches. Recheck edits and short Japanese quotes together before changing the skip threshold. Repeat timings and add multi-round KL. Rebuild both runner and HSACOs.
 

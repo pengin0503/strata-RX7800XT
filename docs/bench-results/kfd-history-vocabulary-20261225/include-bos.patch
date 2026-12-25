@@ -1,0 +1,12 @@
+diff --git a/engine/src/kfd_native/kfd_df2_wave_bc.hpp b/engine/src/kfd_native/kfd_df2_wave_bc.hpp
+--- a/engine/src/kfd_native/kfd_df2_wave_bc.hpp
++++ b/engine/src/kfd_native/kfd_df2_wave_bc.hpp
+@@ -26,7 +26,5 @@
+     if (rows <= 0 || rows >= vocab || rows % 16 || vocab % 16 || prompt_with_bos.empty()) return {};
+-    // The runner prepends BOS even for raw text. It gives no evidence of
+-    // which vocabulary the request needs. Later occurrences still count.
+-    const auto prompt = prompt_with_bos.subspan(1);
++    const auto prompt = prompt_with_bos;
+     if (std::none_of(prompt.begin(), prompt.end(), [=](int32_t id) {
+             return id >= rows && id < vocab;
+         })) return {};

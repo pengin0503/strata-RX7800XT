@@ -1,0 +1,98 @@
+{
+  "hashes": [
+    {
+      "runner": "30b976316c6efd643034f222be7314c6f171f18eba92dcd6029033eb01600e2d",
+      "glimmer_attention_gfx1101.gfx1101.hsaco": "74ad1392a0c9cb7c8f2699bdb8958b2f716da102eaf45fbf2c4aeb28e05b287e",
+      "glimmer_dflash2_gfx1101.gfx1101.hsaco": "c87db73d374ce48e83b39cbdf7b1281a14289975a168f9140d26e6dfaddfcc61",
+      "glimmer_e2e_gfx1101.gfx1101.hsaco": "66196f110cf8799c11c9fc787972d0f9b2d0b441d5fc4faa3f30e9a7f1c130dd",
+      "glimmer_mckp_q3k_iq3s_gfx1101.gfx1101.hsaco": "77a06f3925d4bb42f8b176679e9aeeeebb6aa73be80e4bbebe9c742082575eec",
+      "glimmer_qad_int4_gemm_gfx1101.gfx1101.hsaco": "7b3feb73d1299ddc0d6b22eb54ef2714f54c6a1ab97c36e804101c643da8c58e"
+    },
+    {
+      "runner": "bcd85d7af62403ef2af08abfe86932659bc495feb3862f3dc681e1c89300ca49",
+      "glimmer_attention_gfx1101.gfx1101.hsaco": "a473ff94bdf34300ac71b99eb8262518e96260479b049b72c251db9c21193baf",
+      "glimmer_dflash2_gfx1101.gfx1101.hsaco": "c96557e1e7b42cf502cf85721bb9391135025d0306562ff74fb613d7fcf8f50c",
+      "glimmer_e2e_gfx1101.gfx1101.hsaco": "34614b41a324cdf36deef9962b7295bf755f42374e92977f1ead234aeaa10784",
+      "glimmer_mckp_q3k_iq3s_gfx1101.gfx1101.hsaco": "f54f418599e42095722dfe64d857add31242159f319ed76e0e692e955470e36c",
+      "glimmer_qad_int4_gemm_gfx1101.gfx1101.hsaco": "ee3f9071c2d76f8c49cd380587459c43d8cddd539ba1d15c3a38be06e365bc9f"
+    }
+  ],
+  "screen": false,
+  "pairs": {
+    "c2": {
+      "rows": 90,
+      "exact": 90,
+      "argmax": 90,
+      "forced": [
+        [
+          64,
+          200007
+        ],
+        [
+          65,
+          200022
+        ],
+        [
+          66,
+          140680
+        ],
+        [
+          67,
+          328
+        ],
+        [
+          68,
+          76976
+        ],
+        [
+          69,
+          200023
+        ]
+      ],
+      "max_kl": 0.0,
+      "rounds": [
+        19,
+        18
+      ],
+      "ids_sha256": "9d616aba3e12d48b1b6edf131c0bcada9f600266caa61809daf2111fee0e8958"
+    },
+    "math": {
+      "rows": 138,
+      "exact": 138,
+      "argmax": 138,
+      "forced": [
+        [
+          108,
+          200007
+        ],
+        [
+          109,
+          200022
+        ],
+        [
+          110,
+          140680
+        ],
+        [
+          111,
+          328
+        ],
+        [
+          112,
+          76976
+        ],
+        [
+          113,
+          200023
+        ]
+      ],
+      "max_kl": 0.0,
+      "rounds": [
+        30,
+        28
+      ],
+      "ids_sha256": "2bf36db449a2aecafe3e1c303c18ce4a7dc98154759c3737dc60389e5144c1b3"
+    }
+  },
+  "swap_ok": true
+}

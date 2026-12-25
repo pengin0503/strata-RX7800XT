@@ -265,8 +265,32 @@ class OnlineSuffixIndex {
     std::vector<uint32_t> heads_;
 
 public:
+    static constexpr size_t kMaxBuckets = 1u << 20; // 4 MiB host RAM cap at 1M ctx
+
+    [[nodiscard]] uint32_t hash4(uint32_t end) const noexcept {
+        uint32_t h = 2166136261u;
+        for (uint32_t i = end - 4u; i < end; ++i) {
+            h = (h ^ static_cast<uint32_t>(entries_[i].token)) * 16777619u;
+        }
+        h ^= h >> 16;
+        h *= 0x85ebca6bu;
+        h ^= h >> 13;
+        return h;
+    }
+
+    void rehash(size_t new_buckets) {
+        heads_.assign(new_buckets, 0u);
+        const uint32_t mask = static_cast<uint32_t>(new_buckets - 1u);
+        const uint32_t n = static_cast<uint32_t>(entries_.size());
+        for (uint32_t end = 4u; end <= n; ++end) {
+            auto& head = heads_[hash4(end) & mask];
+            entries_[end - 1u].prev = head;
+            head = end;
+        }
+    }
+
     explicit OnlineSuffixIndex(size_t capacity = 0)
-        : heads_(std::bit_ceil(std::clamp<size_t>(capacity, 1024, 65536))) {
+        : heads_(std::bit_ceil(std::clamp<size_t>(capacity, 1024u, kMaxBuckets))) {
         entries_.reserve(capacity);
     }
 
@@ -274,10 +298,11 @@ public:
         entries_.push_back({token, 0});
         const auto n = static_cast<uint32_t>(entries_.size());
         if (n < 4u) return;
-        uint32_t key = 0;
-        for (uint32_t i = n - 4; i < n; ++i)
-            key = (key ^ static_cast<uint32_t>(entries_[i].token)) * 16777619u;
-        auto& head = heads_[(key ^ (key >> 16)) & (heads_.size() - 1u)];
+        if (n > heads_.size() && heads_.size() < kMaxBuckets) {
+            rehash(std::min(heads_.size() * 2u, kMaxBuckets));
+            return;
+        }
+        auto& head = heads_[hash4(n) & static_cast<uint32_t>(heads_.size() - 1u)];
         entries_.back().prev = head;
         head = n;
     }
@@ -287,12 +312,15 @@ public:
         const auto n = static_cast<uint32_t>(entries_.size());
         if (n < 5) return best;
         const uint32_t min_len = std::max(4u, cfg.min_match_len);
+        const int32_t last_tok = entries_[n - 1u].token;
         // Recheck the last verified continuation even if a repeated phrase
         // has pushed it out of the bounded chain. Prefer it on equal length.
         auto consider = [&](uint32_t end) {
-            uint32_t len = 0;
-            while (len < std::min(end, cfg.max_match_len) &&
-                   entries_[end - 1 - len].token == entries_[n - 1 - len].token) ++len;
+            if (entries_[end - 1u].token != last_tok) return;
+            uint32_t len = 1u;
+            const uint32_t lim = std::min(end, cfg.max_match_len);
+            while (len < lim &&
+                   entries_[end - 1u - len].token == entries_[n - 1u - len].token) ++len;
             if (len >= min_len && len > best.match_len) {
                 best.match_len = len;
                 best.recency_dist = n - end;
@@ -407,7 +435,13 @@ public:
         } else {
             if (out.mode == DraftMode::HybridMerge) {
                 ++stats_.hybrid_rounds;
-                if (followed_copy_branch) ++stats_.hybrid_copy_wins;
+                if (followed_copy_branch) {
+                    ++stats_.hybrid_copy_wins;
+                    stats_.ema_copy_accept += a * (static_cast<float>(out.accepted_len) - stats_.ema_copy_accept);
+                    if (out.accepted_len >= 3 && stats_.consec_miscopies > 0u) {
+                        --stats_.consec_miscopies;
+                    }
+                }
             } else {
                 ++stats_.neural_only_rounds;
             }

@@ -674,9 +674,10 @@ static __global__ __launch_bounds__(32, 1) void glimmer_verify_qkv_fused_asm_w6_
       } else {
         v_reg = k_out[static_cast<std::size_t>(m) * n_k + (out_col - n_q)];
       }
+      // Both 16-lane halves hold identical v_reg, so Wave32 DPP sum is 2x the head sum-of-squares.
       const float ss = rdna3_wave32_dpp_sum_f32(v_reg * v_reg);
       const float inv_r = rdna3_v_rsq_f32_nr1(
-          ss * (1.0f / static_cast<float>(head_dim)) + eps);
+          ss * (0.5f / static_cast<float>(head_dim)) + eps);
       const float xn = rdna3_rmsnorm_scale_reg(v_reg, norm_w[hd_col], inv_r);
       const int p = hd_col >> 1;
       const float c = cos_row[p];

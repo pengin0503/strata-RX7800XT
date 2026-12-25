@@ -108,6 +108,9 @@ struct alignas(64) StaticIB {
     uint64_t  gpu_va{0};
     uint32_t  size_dw{0};
     uint32_t  capacity_dw{0};
+    bool      has_last_res_limits{false};
+    uint32_t  last_res_limits{0};
+    bool      has_zero_start_xyz{false};
 
     constexpr void emit(uint32_t dw) noexcept {
         assert(size_dw < capacity_dw);
@@ -187,12 +190,22 @@ struct alignas(64) StaticIB {
         const uint32_t rsrc3_w[1] = {k.rsrc3};
         const uint32_t lim_w[1]   = {k.res_limits};
         const uint32_t start_n[6] = {0u, 0u, 0u, bx, by, bz};
+        const uint32_t num_t[3]   = {bx, by, bz};
 
         emit_sh_reg(REG_COMPUTE_PGM_LO, pgm_w);
         emit_sh_reg(REG_COMPUTE_PGM_RSRC1, rsrc12);
         emit_sh_reg(REG_COMPUTE_PGM_RSRC3, rsrc3_w);
-        emit_sh_reg(REG_COMPUTE_RES_LIMITS, lim_w);
-        emit_sh_reg(REG_COMPUTE_START_X, start_n);
+        if (!has_last_res_limits || last_res_limits != k.res_limits) {
+            emit_sh_reg(REG_COMPUTE_RES_LIMITS, lim_w);
+            last_res_limits = k.res_limits;
+            has_last_res_limits = true;
+        }
+        if (!has_zero_start_xyz) {
+            emit_sh_reg(REG_COMPUTE_START_X, start_n);
+            has_zero_start_xyz = true;
+        } else {
+            emit_sh_reg(REG_COMPUTE_START_X + 3u, num_t);
+        }
         if (!user_sgprs.empty()) {
             emit_sh_reg(REG_COMPUTE_USER_DATA_0, user_sgprs);
         }
@@ -244,6 +257,38 @@ struct alignas(64) ComputeRing {
         push(fence_val);
         push(0u);
         push(int_ctxid);
+
+        std::atomic_thread_fence(std::memory_order_release);
+        *wptr_mem   = put_dw;
+        *doorbell64 = put_dw;
+    }
+
+    // Batched Split-Tap pair: IB_a + RELEASE_MEM_a + IB_b + RELEASE_MEM_b with a SINGLE release fence & doorbell!
+    void submit_ib_pair_step(const StaticIB& ib_a, uint64_t fence_va_a, uint32_t fence_val_a, bool flush_gl2_a,
+                             const StaticIB& ib_b, uint64_t fence_va_b, uint32_t fence_val_b, bool flush_gl2_b,
+                             bool send_irq_b = false, uint32_t int_ctxid = 0u) noexcept {
+        auto push = [&](uint32_t w) noexcept {
+            ring_dw[put_dw++ & ring_mask_dw] = w;
+        };
+        auto push_ib_rel = [&](const StaticIB& ib, uint64_t fva, uint32_t fval, bool flush_gl2, bool irq) noexcept {
+            push(pkt3(OP_INDIRECT_BUFFER, 3u, 0x00u));
+            push(static_cast<uint32_t>(ib.gpu_va) & ~3u);
+            push(static_cast<uint32_t>(ib.gpu_va >> 32));
+            push((ib.size_dw & IB_SIZE_MASK) | IB_VALID);
+
+            const uint32_t gcr = flush_gl2 ? REL_GCR_STEP_EXIT
+                                           : (REL_GCR_GLV_INV | REL_GCR_GL1_INV);
+            push(pkt3(OP_RELEASE_MEM, 7u, 0x00u));
+            push(gcr | (EV_IDX_EOP << 8) | EV_BOTTOM_OF_PIPE_TS);
+            push(rel_w2(REL_DATA_32, irq ? REL_INT_IRQ_WC : REL_INT_WC_NO_IRQ, 1u));
+            push(static_cast<uint32_t>(fva) & ~3u);
+            push(static_cast<uint32_t>(fva >> 32));
+            push(fval);
+            push(0u);
+            push(int_ctxid);
+        };
+        push_ib_rel(ib_a, fence_va_a, fence_val_a, flush_gl2_a, false);
+        push_ib_rel(ib_b, fence_va_b, fence_val_b, flush_gl2_b, send_irq_b);
 
         std::atomic_thread_fence(std::memory_order_release);
         *wptr_mem   = put_dw;

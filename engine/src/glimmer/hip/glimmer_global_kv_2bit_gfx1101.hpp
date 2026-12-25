@@ -161,14 +161,17 @@ void glimmer_gqa16_global_2bit_rows_kernel(
 
   // Prefill stores the whole tile before attention. Tree nodes are only
   // committed after verification and never contribute to prefix eviction.
+  if (base_pos == nullptr || *base_pos < 0) return;
   const uint32_t row = blockIdx.y;
-  const uint32_t base = *base_pos;
+  const uint32_t base = static_cast<uint32_t>(*base_pos);
   const uint32_t len = base + (masks ? 0u : row + 1u);
   const uint32_t stored = base + (masks ? 0u : gridDim.y);
   constexpr uint32_t hot = KV2B_SINK_TOKENS + KV2B_RECENT_TOKENS;
-  const uint32_t cold_blocks = stored > hot ? (stored - hot + 63u) / 64u : 0u;
+  const uint32_t cold_blocks_raw = stored > hot ? (stored - hot + 63u) / 64u : 0u;
+  const uint32_t cold_blocks = min(cold_blocks_raw, KV2B_MAX_COLD_BLKS);
   const uint32_t sink_len = min(len, KV2B_SINK_TOKENS);
-  const uint32_t recent_count = len - sink_len - cold_blocks * KV2B_GROUP_SIZE;
+  const uint32_t cold_tokens = cold_blocks * KV2B_GROUP_SIZE;
+  const uint32_t recent_count = (len > sink_len + cold_tokens) ? (len - sink_len - cold_tokens) : 0u;
   const uint32_t recent_head = (len - sink_len) & KV2B_RECENT_MASK;
   const __half* k_recent_fp16 = k_sink_fp16 + KV2B_SINK_TOKENS * KV2B_KV_WIDTH;
   const __half* v_recent_fp16 = v_sink_fp16 + KV2B_SINK_TOKENS * KV2B_KV_WIDTH;
@@ -670,7 +673,8 @@ void glimmer_kv_evict_fp16_to_rotg4_kernel(
     uint32_t recent_read_head,
     uint32_t cold_block_idx,
     int32_t  bits) {
-  if (recent_fp16 == nullptr || cold_q == nullptr) return;
+  constexpr uint32_t kRotG4MaxColdBlks = (458752u - KV2B_SINK_TOKENS - KV2B_RECENT_TOKENS) / KV2B_GROUP_SIZE; // 7135
+  if (recent_fp16 == nullptr || cold_q == nullptr || cold_block_idx >= kRotG4MaxColdBlks) return;
   const uint32_t kvh  = static_cast<uint32_t>(blockIdx.x);
   const uint32_t t    = static_cast<uint32_t>(blockIdx.y);
   const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
@@ -725,13 +729,17 @@ void glimmer_gqa16_global_rotg4_rows_kernel(
   const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
   if (qh >= KV2B_NUM_Q_HEADS || lane >= 32u) return;
 
+  if (base_pos == nullptr || *base_pos < 0) return;
+  constexpr uint32_t kRotG4MaxColdBlks = (458752u - KV2B_SINK_TOKENS - KV2B_RECENT_TOKENS) / KV2B_GROUP_SIZE; // 7135
   const uint32_t base = static_cast<uint32_t>(*base_pos);
   const uint32_t len = base + (masks ? 0u : row + 1u);
   const uint32_t stored = base + (masks ? 0u : static_cast<uint32_t>(gridDim.y));
   constexpr uint32_t hot = KV2B_SINK_TOKENS + KV2B_RECENT_TOKENS;
-  const uint32_t cold_blocks = stored > hot ? (stored - hot + 63u) / 64u : 0u;
+  const uint32_t cold_blocks_raw = stored > hot ? (stored - hot + 63u) / 64u : 0u;
+  const uint32_t cold_blocks = min(cold_blocks_raw, kRotG4MaxColdBlks);
   const uint32_t sink_len = min(len, KV2B_SINK_TOKENS);
-  const uint32_t recent_count = len - sink_len - cold_blocks * KV2B_GROUP_SIZE;
+  const uint32_t cold_tokens = cold_blocks * KV2B_GROUP_SIZE;
+  const uint32_t recent_count = (len > sink_len + cold_tokens) ? (len - sink_len - cold_tokens) : 0u;
   const uint32_t recent_head = (len - sink_len) & KV2B_RECENT_MASK;
   const __half* k_recent_fp16 = k_sink_fp16 + KV2B_SINK_TOKENS * KV2B_KV_WIDTH;
   const __half* v_recent_fp16 = v_sink_fp16 + KV2B_SINK_TOKENS * KV2B_KV_WIDTH;

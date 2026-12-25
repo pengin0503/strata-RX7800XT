@@ -162,13 +162,13 @@ static_assert(kLdsBytes == 0, "LDS must be 0 B");
                         (static_cast<uint32_t>(static_cast<uint8_t>(b1)) << 8U);
     const uint32_t w1 = static_cast<uint32_t>(static_cast<uint8_t>(b2)) |
                         (static_cast<uint32_t>(static_cast<uint8_t>(b3)) << 8U);
-    // v_perm_b32(src0, src1, sel): byte sel[i] selects from {src0[0..3], src1[4..7]}.
-    // Select src1[4], src1[5], src0[0], src0[1] -> bytes {b0, b1, b2, b3}.
+    // v_perm_b32(src0, src1, sel): byte sel[i] selects from {src1[0..3], src0[4..7]} (AMD RDNA3 ISA).
+    // With src0 = w0 (b0,b1) and src1 = w1 (b2,b3): sel 0x01000504 -> {w0[0], w0[1], w1[0], w1[1]} = {b0, b1, b2, b3}.
     constexpr uint32_t kSel = 0x01000504U;
     uint32_t packed = 0U;
-    asm volatile("v_perm_b32 %0, %1, %2, %3"
-                 : "=v"(packed)
-                 : "v"(w1), "v"(w0), "v"(kSel));
+    asm("v_perm_b32 %0, %1, %2, %3"
+        : "=v"(packed)
+        : "v"(w0), "v"(w1), "v"(kSel));
     return packed;
 #else
     return pack_4xi8(b0, b1, b2, b3);
@@ -188,7 +188,7 @@ static_assert(kLdsBytes == 0, "LDS must be 0 B");
         "v_permlanex16_b32 %1, %0, -1, -1\n\t"
         "v_max_f32 %0, %0, %1"
         : "+v"(m), "=v"(x));
-    return __shfl(m, 15, 32);
+    return __builtin_amdgcn_readlane(m, 15);
 #else
     return val;
 #endif

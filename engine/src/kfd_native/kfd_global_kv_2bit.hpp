@@ -210,16 +210,26 @@ static_assert(RotG4KvLayout::bytes_for(RotG4KvLayout::kMaxCtx) <= (uint64_t{Oska
 [[nodiscard]] inline uint16_t f32_to_f16_bits(float v) noexcept {
     const uint32_t u = std::bit_cast<uint32_t>(v);
     const uint32_t sign = (u >> 16) & 0x8000u;
-    const int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+    const uint32_t exp_raw = (u >> 23) & 0xFFu;
     uint32_t mant = u & 0x7FFFFFu;
+    if (exp_raw == 0xFFu) {
+        if (mant != 0u) return static_cast<uint16_t>(sign | 0x7E00u | (mant >> 13));
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    const int32_t exp = static_cast<int32_t>(exp_raw) - 127 + 15;
     if (exp <= 0) {
         if (exp < -10) return static_cast<uint16_t>(sign);
         mant |= 0x800000u;
         const uint32_t shift = static_cast<uint32_t>(14 - exp);
-        return static_cast<uint16_t>(sign | (mant >> shift));
+        const uint32_t half_bit = 1u << (shift - 1u);
+        const uint32_t round_bias = half_bit - 1u + ((mant >> shift) & 1u);
+        return static_cast<uint16_t>(sign | ((mant + round_bias) >> shift));
     }
     if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+    const uint32_t round_bias = 0xFFFu + ((mant >> 13) & 1u);
+    const uint32_t rounded = (static_cast<uint32_t>(exp) << 10) + ((mant + round_bias) >> 13);
+    if (rounded >= 0x7C00u) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | rounded);
 }
 
 [[nodiscard]] inline float f16_bits_to_f32(uint16_t h) noexcept {
@@ -266,14 +276,22 @@ inline void fwht_128_inplace(std::span<float, 128> x) noexcept {
 [[nodiscard]] inline KChannelGroup64 pack_2bit_group64(std::span<const float, 64> x) noexcept {
     KChannelGroup64 out{};
     float max_abs = 0.0f;
-    for (float v : x) max_abs = std::max(max_abs, std::fabs(v));
-    const float s = max_abs / 1.5f;
+    for (float v : x) {
+        if (std::isfinite(v)) max_abs = std::max(max_abs, std::fabs(v));
+    }
+    if (max_abs == 0.0f) {
+        out.scale_h = 0u;
+        for (uint32_t& w : out.q) w = 0xAAAAAAAAu;
+        return out;
+    }
+    const float s = std::min(max_abs / 1.5f, 65504.0f);
     out.scale_h = f32_to_f16_bits(s);
     const float s_q = f16_bits_to_f32(out.scale_h);
     const float inv_s = (s_q > 0.0f) ? (1.0f / s_q) : 0.0f;
     for (uint32_t i = 0; i < 64u; ++i) {
+        const float xv = std::isfinite(x[i]) ? x[i] : 0.0f;
         const int qi = (s_q > 0.0f)
-            ? std::clamp(static_cast<int>(std::lrintf(x[i] * inv_s + 1.5f)), 0, 3)
+            ? std::clamp(static_cast<int>(std::lrintf(xv * inv_s + 1.5f)), 0, 3)
             : 2;
         out.q[i >> 4] |= (static_cast<uint32_t>(qi) << (2u * (i & 15u)));
     }

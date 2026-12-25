@@ -180,6 +180,15 @@ GATE_WATCHED_PATHS: dict[str, tuple[str, ...]] = {
         "proofs/lean/StrataSpeedQualityS11P59Proofs.lean",
         "tools/ci_hardware_free_all.py",
     ),
+    "nextgen_static_parity": (
+        "engine/src/glimmer/hip/glimmer_mx_q8k_gfx1101.hpp",
+        "engine/src/glimmer/hip/glimmer_pf64_fa2_cuboid_gfx1101.hpp",
+        "engine/src/glimmer/hip/glimmer_tree32_lockstep_gfx1101.hpp",
+        "engine/src/glimmer/hip/glimmer_wmma_gqa16_verify_gfx1101.hpp",
+        "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip",
+        "engine/src/kfd_native/kfd_reasoning_guard.hpp",
+        "engine/src/kfd_native/strata_glimmer_kfd.cpp",
+    ),
     "node_esm_tests": (
         "tests/",
         "app/",
@@ -1650,6 +1659,68 @@ def run_kfd_wave_ports_lean_proofs_gate(
     )
 
 
+def run_nextgen_static_parity_gate(
+    repo_root: Path, *, strict: bool = False, timeout_sec: int = 30
+) -> GateResult:
+    """Verify Next-Gen HIP headers (LDS <= 32768 B), launch_nextgen_* wiring, and MuseReasoningGuard parity."""
+    gate_id, name = "nextgen_static_parity", "Next-Gen HIP & MuseReasoningGuard Static Parity"
+    t0 = time.perf_counter()
+    errors: list[str] = []
+    headers: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("engine/src/glimmer/hip/glimmer_mx_q8k_gfx1101.hpp", ("sizeof(MxQ8KBlock256) == 272",)),
+        ("engine/src/glimmer/hip/glimmer_pf64_fa2_cuboid_gfx1101.hpp", ("kFa2LdsTotalBytes <= 32768u",)),
+        ("engine/src/glimmer/hip/glimmer_tree32_lockstep_gfx1101.hpp", ("kLdsIq3sTotalBytes <= 32768u", "kLdsIq3xxsTotalBytes <= 32768u")),
+        ("engine/src/glimmer/hip/glimmer_wmma_gqa16_verify_gfx1101.hpp", ("kTotalLdsBytes <= 32768u",)),
+    )
+    for rel, required_asserts in headers:
+        p = repo_root / rel
+        if not p.is_file():
+            errors.append(f"Missing Next-Gen header: {rel}")
+            continue
+        code = _strip_cpp_comments(p.read_text(encoding="utf-8", errors="replace"), strip_strings=True)
+        if code.count("{") != code.count("}") or code.count("(") != code.count(")"):
+            errors.append(f"{rel}: unbalanced braces/parens")
+        for needle in required_asserts:
+            if needle not in code:
+                errors.append(f"{rel}: missing static_assert guard `{needle}`")
+
+    hip_path = repo_root / "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip"
+    required_launchers = (
+        "launch_nextgen_mx_q8k_quantize_f32",
+        "launch_nextgen_wmma_gqa16_verify",
+        "launch_nextgen_build_cuboid_pages16",
+        "launch_nextgen_pf64_fa2_cuboid_prefill",
+        "launch_nextgen_tree32_lockstep_splitrow_f16",
+    )
+    if not hip_path.is_file():
+        errors.append(f"Missing HIP file: {hip_path.relative_to(repo_root)}")
+    else:
+        hip_code = hip_path.read_text(encoding="utf-8", errors="replace")
+        for sym in required_launchers:
+            if f"void {sym}(" not in hip_code:
+                errors.append(f"glimmer_dflash2_gfx1101.hip: missing launcher `{sym}`")
+
+    rg_path = repo_root / "engine/src/kfd_native/kfd_reasoning_guard.hpp"
+    kfd_cpp = repo_root / "engine/src/kfd_native/strata_glimmer_kfd.cpp"
+    if not rg_path.is_file():
+        errors.append("Missing engine/src/kfd_native/kfd_reasoning_guard.hpp")
+    else:
+        rg_text = rg_path.read_text(encoding="utf-8", errors="replace")
+        for needle in ("reserve_tokens = 384", "std::array<int32_t, 6> kNormalBridge", "std::array<int32_t, 4> kToolBridge"):
+            if needle not in rg_text:
+                errors.append(f"kfd_reasoning_guard.hpp: missing `{needle}`")
+    if not kfd_cpp.is_file() or "MuseReasoningGuard reasoning_guard" not in kfd_cpp.read_text(encoding="utf-8", errors="replace"):
+        errors.append("strata_glimmer_kfd.cpp: MuseReasoningGuard not wired")
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return _finalize_gate(
+        gate_id, name, 0 if not errors else 1, elapsed_ms, [],
+        "4/4 Next-Gen headers (LDS<=32768 B), 5/5 launchers, MuseReasoningGuard parity PASS",
+        {"headers_checked": len(headers), "launchers_checked": len(required_launchers)},
+        errors, fail_error_code="NEXTGEN_PARITY_VIOLATION",
+    )
+
+
 def run_streaming_gap_gate(
     repo_root: Path, *, strict: bool = False, timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC
 ) -> GateResult:
@@ -2126,6 +2197,7 @@ def run_all_gates(
         ("rdna3_elf_scr_audit_gate", "RDNA3 ELF/ASM SCR=0B Static Auditor Gate", lambda: run_rdna3_elf_scr_audit_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("kfd_wave_abcd_ports_cpp", "KFD Wave A-D Ports C++23 Suite", lambda: run_kfd_wave_abcd_ports_cpp_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("kfd_wave_ports_lean_proofs", "KFD Wave A-D Lean 4 Proofs", lambda: run_kfd_wave_ports_lean_proofs_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
+        ("nextgen_static_parity", "Next-Gen HIP & MuseReasoningGuard Static Parity", lambda: run_nextgen_static_parity_gate(resolved_root, strict=strict)),
         ("kfd_unified_bench_self_test", "KFD Unified Bench Self-Test", lambda: run_kfd_unified_bench_self_test_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("gen_hsaco_metadata_self_test", "HSACO Metadata Strict-gfx1101 Self-Test", lambda: run_gen_hsaco_metadata_self_test_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("python_unittests", "Python Unittest Suite", lambda: run_python_unittests_gate(resolved_root, quick=quick, strict=strict, jobs=effective_jobs, timeout_sec=test_timeout_sec)),

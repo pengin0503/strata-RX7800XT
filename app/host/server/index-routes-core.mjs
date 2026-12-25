@@ -113,7 +113,7 @@ export function createCoreApiRoutes(ctx) {
     shutdown,
     state,
   } = ctx;
-  const glimmerLauncher = createGlimmerLauncher({ rootDir: resolve(ROOT, '..', '..'), modelProviders });
+  const glimmerLauncher = createGlimmerLauncher({ rootDir: typeof ROOT === 'string' && ROOT ? resolve(ROOT, '..', '..') : process.cwd(), modelProviders });
 
   const resolvedDefaultWorkspace = resolve(WORKSPACE);
 
@@ -336,7 +336,11 @@ export function createCoreApiRoutes(ctx) {
     ['POST /api/glimmer/lora', async (req, res) => {
       try {
         const body = await readJsonObject(req);
-        return json(res, 200, await glimmerLauncher.updateLoraScale(Number(body.index ?? 0), Number(body.scale ?? 1.0)));
+        const index = Number(body.index ?? 0);
+        const scale = Number(body.scale ?? 1.0);
+        if (!Number.isInteger(index) || index < 0) return error(res, 400, 'LoRA index must be a non-negative integer.');
+        if (!Number.isFinite(scale) || scale < 0 || scale > 2) return error(res, 400, 'LoRA scale must be between 0 and 2.');
+        return json(res, 200, await glimmerLauncher.updateLoraScale(index, scale));
       } catch (err) { return error(res, 400, err?.message ?? 'Failed to update LoRA scale.'); }
     }],
     ['POST /api/artifacts/open', async (req, res) => {

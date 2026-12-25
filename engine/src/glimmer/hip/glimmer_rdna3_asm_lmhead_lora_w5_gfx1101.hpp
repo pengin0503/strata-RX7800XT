@@ -103,14 +103,14 @@ inline constexpr std::size_t kScratchBytes = 0u;
     const float neg40 = kSoftcap20Neg40;
     const float pos20 = kSoftcap20Limit;
     // Exact 5-instruction identity: v_mul_f32, v_exp_f32, v_add_f32, v_rcp_f32, v_fma_f32
-    asm volatile(
+    asm(
         "v_mul_f32 %0, %1, %2\n\t"
         "v_exp_f32 %0, %0\n\t"
         "v_add_f32 %0, %0, 1.0\n\t"
         "v_rcp_f32 %0, %0\n\t"
         "v_fma_f32 %0, %0, %3, %4\n\t"
         : "=&v"(tmp)
-        : "v"(xc), "v"(log2e_over_10), "v"(neg40), "v"(pos20)
+        : "v"(xc), "s"(log2e_over_10), "s"(neg40), "s"(pos20)
     );
     return tmp;
 #else
@@ -311,7 +311,7 @@ struct ArgmaxPair {
     uint32_t a, uint32_t b, uint32_t c) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     uint32_t dst = 0u;
-    asm volatile(
+    asm(
         "v_pk_fma_f16 %0, %1, %2, %3\n\t"
         : "=v"(dst)
         : "v"(a), "v"(b), "v"(c)

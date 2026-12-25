@@ -94,6 +94,7 @@ public:
     GpuVaArena& operator=(const GpuVaArena&) = delete;
 
     Result<void> reserve(uint64_t vram_cap_bytes = abi::kVramCapHeadlessMiB << 20) {
+        release();
         // Reserve 2 MiB-aligned 48-bit VA range via PROT_NONE MAP_NORESERVE
         void* raw = ::mmap(nullptr, kTotalArenaSize + abi::kHugePage2MiB, PROT_NONE,
                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -155,6 +156,11 @@ public:
             raw_mmap_ = nullptr;
             raw_size_ = 0;
         }
+        vram_used_bytes_.store(0, std::memory_order_relaxed);
+        vram_ = {};
+        gtt_ = {};
+        exec_ = {};
+        scratch_ = {};
     }
 
 private:

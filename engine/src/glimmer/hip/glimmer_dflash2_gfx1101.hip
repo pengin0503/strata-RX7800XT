@@ -8892,7 +8892,7 @@ void launch_gemm_wmma_q4k_fused_gate_up_silu(
     const uint8_t* d_w_gate_q4k, const uint8_t* d_w_up_q4k,
     const uint16_t* d_x_f16, uint16_t* d_out_f16,
     int M, int N, int K, hipStream_t stream, bool repacked16) {
-  static const bool s_gu_direct_a = read_env_bool("STRATA_GLIMMER_DF2_GU_DIRECT_A", false);
+  static const bool s_gu_direct_a = read_env_bool("STRATA_GLIMMER_DF2_GU_DIRECT_A", true);
   static const bool s_q4k_nt_stagger = read_env_bool("STRATA_GLIMMER_Q4K_NT_STAGGER", false);
   if (s_gu_direct_a && M > 0 && M <= 16 && (K & 255) == 0) {
     dim3 grid((N + 63) / 64, 1);
@@ -11433,7 +11433,7 @@ __device__ __forceinline__ void stage_iq3_signed_grid(void* dst, int tid) {
 // Eliminates 16 KiB per-CTA LDS grid copy (21,248 B -> 4,864 B LDS/CTA, >526 MiB/round saved).
 static inline bool glimmer_iq3_i8_grid_const_enabled() {
   static const bool s_grid_const =
-      read_env_bool("STRATA_GLIMMER_IQ3_I8_GRID_CONST", false);
+      read_env_bool("STRATA_GLIMMER_IQ3_I8_GRID_CONST", true);
   return s_grid_const;
 }
 
@@ -15197,6 +15197,70 @@ bool launch_gemm_wmma_tile16_f16_splitk_1wave(
     return true;
   }
   return false;
+}
+
+// Next-Gen RX 7800 XT (gfx1101) Tracks #1, #3, #6, #7 live launchers
+void launch_nextgen_mx_q8k_quantize_f32(
+    const float* d_x_f32,
+    strata::glimmer::nextgen::mx_q8k::MxQ8KBlock256* d_out_blocks,
+    int M, int K, hipStream_t stream) noexcept {
+  if (!d_x_f32 || !d_out_blocks || M <= 0 || K <= 0 || (K & 255) != 0) return;
+  const dim3 grid(static_cast<unsigned int>(K / 256), static_cast<unsigned int>(M), 1u);
+  strata::glimmer::nextgen::mx_q8k::glimmer_mx_q8k_quantize_f32_kernel<<<grid, 32, 0, stream>>>(
+      d_x_f32, d_out_blocks, M, K);
+}
+
+void launch_nextgen_wmma_gqa16_verify(
+    const _Float16* d_q_f16,
+    const _Float16* d_k_cache,
+    const _Float16* d_v_cache,
+    const uint32_t* d_tree_mask,
+    float* d_out_f32,
+    int M, int kv_len, int kv_cap, int kv_base_pos, float attn_scale,
+    hipStream_t stream) noexcept {
+  if (!d_q_f16 || !d_k_cache || !d_v_cache || !d_out_f32 || M <= 0 || kv_len <= 0 || kv_cap <= 0) return;
+  const dim3 grid(2u, static_cast<unsigned int>((M + 7) / 8), 1u);
+  strata::glimmer::nextgen::wmma_gqa16::glimmer_wmma_gqa16_verify_attn_kernel<<<grid, 256, 0, stream>>>(
+      d_q_f16, d_k_cache, d_v_cache, d_tree_mask, d_out_f32,
+      M, kv_len, kv_cap, kv_base_pos, attn_scale);
+}
+
+void launch_nextgen_build_cuboid_pages16(
+    const _Float16* d_k_cache,
+    strata::glimmer::nextgen::pf64_cuboid::Fp8CuboidPage16* d_pages,
+    float* d_page_scales,
+    int kv_len, hipStream_t stream) noexcept {
+  if (!d_k_cache || !d_pages || !d_page_scales || kv_len <= 0) return;
+  const dim3 grid(static_cast<unsigned int>((kv_len + 15) / 16), 2u, 1u);
+  strata::glimmer::nextgen::pf64_cuboid::glimmer_build_cuboid_pages16_kernel<<<grid, 128, 0, stream>>>(
+      d_k_cache, d_pages, d_page_scales, kv_len);
+}
+
+void launch_nextgen_pf64_fa2_cuboid_prefill(
+    const _Float16* d_q_f16,
+    const _Float16* d_k_cache,
+    const _Float16* d_v_cache,
+    const strata::glimmer::nextgen::pf64_cuboid::Fp8CuboidPage16* d_pages,
+    const float* d_page_scales,
+    float* d_out_f32,
+    int M, int kv_len, int q_base_pos, float attn_scale, float prune_tau,
+    hipStream_t stream) noexcept {
+  if (!d_q_f16 || !d_k_cache || !d_v_cache || !d_out_f32 || M <= 0 || kv_len <= 0) return;
+  const dim3 grid(32u, static_cast<unsigned int>((M + 63) / 64), 1u);
+  strata::glimmer::nextgen::pf64_cuboid::glimmer_pf64_fa2_cuboid_prefill_kernel<<<grid, 128, 0, stream>>>(
+      d_q_f16, d_k_cache, d_v_cache, d_pages, d_page_scales, d_out_f32,
+      M, kv_len, q_base_pos, attn_scale, prune_tau);
+}
+
+void launch_nextgen_tree32_lockstep_splitrow_f16(
+    const _Float16* d_x_f16,
+    const _Float16* d_w_f16,
+    float* d_y_f32,
+    int M, int N, int K, hipStream_t stream) noexcept {
+  if (!d_x_f16 || !d_w_f16 || !d_y_f32 || M <= 0 || M > 32 || N <= 0 || K <= 0) return;
+  const dim3 grid(static_cast<unsigned int>((N + 63) / 64), 1u, 1u);
+  strata::glimmer::nextgen::tree32_lockstep::glimmer_tree32_lockstep_splitrow_f16_kernel<<<grid, 256, 0, stream>>>(
+      d_x_f16, d_w_f16, d_y_f32, M, N, K);
 }
 
 #if defined(STRATA_NATIVE_KFD_ONLY)

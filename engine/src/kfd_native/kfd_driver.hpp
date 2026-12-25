@@ -104,8 +104,10 @@ inline Result<abi::GpuTopology> discover_gfx1101_topology(
 // - Long prefill: interrupt-driven AMDKFD_IOC_WAIT_EVENTS sleep (0% CPU burn during ms chunks).
 inline bool spin_wait_gtt_seq(const volatile uint32_t* seq_ptr, uint32_t target_seq,
                               uint32_t max_spins) noexcept {
-    for (uint32_t i = 0; i < max_spins; ++i) {
-        if (*seq_ptr >= target_seq) {
+    constexpr uint32_t kFastSpinCap = 8192u;
+    const uint32_t fast_spins = max_spins < kFastSpinCap ? max_spins : kFastSpinCap;
+    for (uint32_t i = 0; i < fast_spins; ++i) {
+        if (static_cast<int32_t>(*seq_ptr - target_seq) >= 0) {
             std::atomic_thread_fence(std::memory_order_acquire);
             return true;
         }
@@ -113,7 +115,21 @@ inline bool spin_wait_gtt_seq(const volatile uint32_t* seq_ptr, uint32_t target_
         __builtin_ia32_pause();
 #endif
     }
-    return (*seq_ptr >= target_seq);
+    if (max_spins > fast_spins) {
+        const uint32_t sleep_iters = (max_spins - fast_spins) / 1024u + 1u;
+        for (uint32_t i = 0; i < sleep_iters; ++i) {
+            if (static_cast<int32_t>(*seq_ptr - target_seq) >= 0) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                return true;
+            }
+            ::usleep(50u);
+        }
+    }
+    if (static_cast<int32_t>(*seq_ptr - target_seq) >= 0) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return true;
+    }
+    return false;
 }
 
 #if STRATA_HAS_LINUX_KFD_IOCTL_H

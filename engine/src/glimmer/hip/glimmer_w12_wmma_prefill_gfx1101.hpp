@@ -392,3 +392,8 @@ __global__ void __launch_bounds__(128, 2) w12_gqa_attn_prefill_kernel(
 }
 
 }  // namespace strata::glimmer::df2_hip::w12
+
+// Next-Gen RX 7800 XT Tracks #1 (MX-Q8_K), #3 (tree32 lockstep), #6 (WMMA GQA-16 verify)
+#include "glimmer_mx_q8k_gfx1101.hpp"
+#include "glimmer_wmma_gqa16_verify_gfx1101.hpp"
+#include "glimmer_tree32_lockstep_gfx1101.hpp"

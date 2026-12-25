@@ -64,14 +64,6 @@ const CONTEXT_OPTIONS = [
     { value: '524288', label: '512K (524,288 · 単一ストリーム)' },
 ];
 
-const KV_OPTIONS = [
-    { value: 'k5v4', label: 'k5v4 (RX 7800 XT 推奨 · 262K 1.52 GiB)' },
-    { value: 'k8v4', label: 'k8v4 (高精度省VRAM)' },
-    { value: 'q8_0', label: 'q8_0 (Glimmer 256K 推奨)' },
-    { value: 'int8', label: 'int8 (標準)' },
-    { value: 'fp16', label: 'fp16 (短文・最高精度)' },
-];
-
 const DRAFTER_OPTIONS = [
     { value: 'auto', label: '自動 (auto)' },
     { value: 'hybrid-dmtp', label: 'Hybrid DMTP (Qwen4 推奨)' },
@@ -292,8 +284,9 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
                     ...(isCustom ? { custom_label: customName } : {}),
                     ...(ownDataFolder && !isCustom ? { data_dir: ownDataFolder } : {}),
                     context: isInkling ? Math.min(contextLen, 32768) : contextLen,
-                    vision: ownFilesVision(checked.preview.projectors, native?.visionReader, native?.installed?.models, selection.family),
-                    ...(visionChoice !== 'auto' ? { vision: visionChoice } : {}),
+                    vision: visionChoice === 'auto'
+                        ? ownFilesVision(checked.preview.projectors, native?.visionReader, native?.installed?.models, selection.family)
+                        : visionChoice,
                     kv: kvFormat,
                     drafting: resolvedDrafting,
                     ...(pleIo && pleIo !== 'none' ? { ple_io: pleIo } : {}),
@@ -398,10 +391,6 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
       <label className="input-field">
        <span>コンテキスト長</span>
        <Select ariaLabel="コンテキスト長" value={String(contextLen)} options={CONTEXT_OPTIONS} onChange={v => setContextLen(Number(v))} />
-      </label>
-      <label className="input-field">
-       <span>KV キャッシュ形式 (FP8 禁止)</span>
-       <Select ariaLabel="KV キャッシュ形式" value={kvFormat} options={KV_OPTIONS} onChange={setKvFormat} />
       </label>
       <label className="input-field">
        <span>投機デコード (ドラフター)</span>

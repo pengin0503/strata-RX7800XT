@@ -233,11 +233,11 @@ template <int Shift>
 // ----------------------------------------------------------------------------
 [[nodiscard]] GLIMMER_RDNA3_DPP_INLINE float rdna3_cross_half_xor16_f32(float val) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    float res = val;
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x401f\n\ts_waitcnt lgkmcnt(0)"
-                 : "=v"(res)
-                 : "v"(val));
-    return res;
+    // The two distinct identity masks cannot both be literal operands.
+    // Let Clang place them in legal registers for v_permlanex16_b32.
+    const auto bits = __builtin_amdgcn_permlanex16(
+        0u, std::bit_cast<uint32_t>(val), 0x76543210u, 0xfedcba98u, false, false);
+    return std::bit_cast<float>(bits);
 #else
     return val;
 #endif
@@ -253,16 +253,24 @@ template <int Shift>
 //     Broadcast lane 31 on device so every lane receives the exact Wave32 max.
 // ----------------------------------------------------------------------------
 [[nodiscard]] GLIMMER_RDNA3_DPP_INLINE float rdna3_wave32_dpp_reduce_max_f32(float val) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+    float m = val;
+    asm("v_max_f32_dpp %0, %0, %0 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
+        "v_max_f32_dpp %0, %0, %0 row_shr:2 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
+        "v_max_f32_dpp %0, %0, %0 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1\n\t"
+        "v_max_f32_dpp %0, %0, %0 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1"
+        : "+v"(m));
+    m = std::fmaxf(m, rdna3_cross_half_xor16_f32(m));
+    return __builtin_amdgcn_readlane(m, 31);
+#else
     float m = val;
     m = std::fmaxf(m, rdna3_dpp_row_shr_f32<1>(m));
     m = std::fmaxf(m, rdna3_dpp_row_shr_f32<2>(m));
     m = std::fmaxf(m, rdna3_dpp_row_shr_f32<4>(m));
     m = std::fmaxf(m, rdna3_dpp_row_shr_f32<8>(m));
     m = std::fmaxf(m, rdna3_cross_half_xor16_f32(m));
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    m = __builtin_amdgcn_readlane(m, 31);
-#endif
     return m;
+#endif
 }
 
 // ============================================================================

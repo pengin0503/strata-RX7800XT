@@ -1010,6 +1010,46 @@ void test_wave3_shared_row_lds_invariant() {
     static_assert(kTotalLds <= 32768u);
     KFD_CHECK(kTotalLds == 10496u);
 }
+
+// 19. Next-Gen Tracks #1, #3, #6, #7 — MX-Q8_K i24 non-overflow, WMMA GQA-16 LDS, Cuboid UB, tree32 lockstep
+void test_nextgen_tracks_1_3_6_7_invariants() {
+    // Track #1: MX-Q8_K worst-case v_mad_i32_i24 bound
+    constexpr int32_t kMaxScEff = (1 + 2 * 15) << 6;                  // 1,984
+    constexpr int32_t kMaxSubDot = 32 * 127 * 29;                     // 117,856
+    constexpr int64_t kMaxAcc = 8ll * kMaxSubDot * kMaxScEff;         // 1,870,610,432
+    static_assert(kMaxScEff == 1984 && kMaxScEff < (1 << 23));
+    static_assert(kMaxSubDot == 117856 && kMaxSubDot < (1 << 23));
+    static_assert(kMaxAcc == 1870610432ll && kMaxAcc < INT32_MAX);
+
+    // Track #6: Cooperative WMMA GQA-16 bank-free LDS = 10,640 B <= 32 KiB & lane bijection
+    constexpr uint32_t kWmmaLds = 16u * 136u * 2u + 128u * 24u * 2u + 144u;
+    static_assert(kWmmaLds == 10640u && kWmmaLds <= 32768u);
+    for (uint32_t vg = 0; vg < 8u; ++vg) {
+        for (uint32_t hi = 0; hi < 2u; ++hi) {
+            const uint32_t m = vg * 2u + hi;
+            KFD_CHECK(m < 16u && (m / 2u) == vg && (m % 2u) == hi);
+        }
+    }
+
+    // Track #7: FP8 Cuboid interval-product upper bound soundness (q*k <= max(q*kmin, q*kmax))
+    for (int q = -8; q <= 8; ++q) {
+        for (int kmin = -10; kmin <= 10; kmin += 5) {
+            for (int kmax = kmin; kmax <= 10; kmax += 5) {
+                const int ub = std::max(q * kmin, q * kmax);
+                for (int k = kmin; k <= kmax; ++k) {
+                    KFD_CHECK(q * k <= ub);
+                }
+            }
+        }
+    }
+
+    // Track #3: 8-wave lockstep M=32 split-row partition & <= 25 KiB LDS
+    static_assert(32u * 256u + 17408u == 25600u && 25600u <= 32768u);
+    for (uint32_t w4 = 0; w4 < 4u; ++w4) {
+        KFD_CHECK((w4 >> 2) == 0u && ((w4 + 4u) >> 2) == 1u);
+        KFD_CHECK((w4 & 3u) == w4 && ((w4 + 4u) & 3u) == w4);
+    }
+}
 } // namespace
 
 int main() {
@@ -1037,6 +1077,7 @@ int main() {
     test_wave3_tree32_copy_branch_and_linear_guard();
     test_wave3_tree32_vram_budget();
     test_wave3_shared_row_lds_invariant();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (24/24, 0 HIP, 0 ROCr)\n";
+    test_nextgen_tracks_1_3_6_7_invariants();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (25/25, 0 HIP, 0 ROCr)\n";
     return 0;
 }

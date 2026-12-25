@@ -1160,7 +1160,6 @@ void post_norm_res_next_norm_q8_1_kernel(
   __syncthreads();
   float tot1 = (lane < 8) ? s_sum1[lane] : 0.0f;
   tot1 = wave32_sum(tot1);
-  if (H <= 0) return;
   const float rms1_raw = tot1 / static_cast<float>(H) + eps_post;
   const float inv_rms1 = isfinite(rms1_raw) ? rsqrtf(fmaxf(rms1_raw, 1.0e-12f)) : 0.0f;
 
@@ -1195,19 +1194,6 @@ void post_norm_res_next_norm_q8_1_kernel(
     if (norm_f32 != nullptr) norm_f32[idx] = v;
     if (norm_q8 != nullptr) wave32_quantize_q8_1_store(v, lane, norm_q8 + b);
   }
-}
-
-// Fast 4-byte sign-apply + sudot4 helper for IQ3_XXS
-__device__ __forceinline__ int32_t apply_4signs_pack_i8x4(const int8_t* xp, uint8_t signs_4bit) {
-  const int8_t x0 = (signs_4bit & 1U) ? -xp[0] : xp[0];
-  const int8_t x1 = (signs_4bit & 2U) ? -xp[1] : xp[1];
-  const int8_t x2 = (signs_4bit & 4U) ? -xp[2] : xp[2];
-  const int8_t x3 = (signs_4bit & 8U) ? -xp[3] : xp[3];
-  return static_cast<int32_t>(
-      static_cast<uint32_t>(static_cast<uint8_t>(x0)) |
-      (static_cast<uint32_t>(static_cast<uint8_t>(x1)) << 8U) |
-      (static_cast<uint32_t>(static_cast<uint8_t>(x2)) << 16U) |
-      (static_cast<uint32_t>(static_cast<uint8_t>(x3)) << 24U));
 }
 
 // Wave s11p67: swar_sign_negate_i8x4 imported from glimmer_device_common.cuh.
@@ -1571,7 +1557,6 @@ void post_norm_res_next_norm_f32_kernel(
   __syncthreads();
   float tot1 = (lane < 8) ? s_sum1[lane] : 0.0f;
   tot1 = wave32_sum(tot1);
-  if (H <= 0) return;
   const float rms1_raw = tot1 / static_cast<float>(H) + eps_post;
   const float inv_rms1 = isfinite(rms1_raw) ? rsqrtf(fmaxf(rms1_raw, 1.0e-12f)) : 0.0f;
 
@@ -1730,7 +1715,6 @@ void post_norm_res_next_norm_f16_kernel(
   __syncthreads();
   float tot1 = (lane < 8) ? s_sum1[lane] : 0.0f;
   tot1 = wave32_sum(tot1);
-  if (H <= 0) return;
   const float rms1_raw = tot1 / static_cast<float>(H) + eps_post;
   const float inv_rms1 = isfinite(rms1_raw) ? rsqrtf(fmaxf(rms1_raw, 1.0e-12f)) : 0.0f;
 

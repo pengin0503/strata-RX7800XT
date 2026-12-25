@@ -1,5 +1,6 @@
 #include "kfd_driver.hpp"
 #include "kfd_tree.hpp"
+#include "kfd_reasoning_guard.hpp"
 #include "kfd_shared_row_attn.hpp"
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_global_kv_2bit.hpp"
@@ -584,6 +585,9 @@ int main(int argc, char** argv) {
     bool scalar_prefill = false;
     bool prefill16 = false;
     bool chat = false;
+    bool no_reasoning_guard = false;
+    bool reasoning_guard_tools = false;
+    int32_t reasoning_guard_reserve = 384;
     bool bench_v16 = false;
     bool profile_v16 = false;
     bool profile_pf = false;
@@ -631,6 +635,9 @@ int main(int argc, char** argv) {
         else if (a == "--no-head-screen") disable_head_screen = true;
         else if (a == "--hs-hot" && i + 1 < argc) hs_hot = std::max(1, std::atoi(argv[++i]));
         else if (a == "--chat") chat = true;
+        else if (a == "--no-reasoning-guard") no_reasoning_guard = true;
+        else if (a == "--reasoning-guard-tools") reasoning_guard_tools = true;
+        else if (a == "--reasoning-guard-reserve" && i + 1 < argc) reasoning_guard_reserve = std::max(0, std::atoi(argv[++i]));
         else if (a == "--bench-verify16") bench_v16 = true;
         else if (a == "--profile-v16") { profile_v16 = true; bench_v16 = true; }
         else if (a == "--profile-pf") { profile_pf = true; }
@@ -659,6 +666,7 @@ int main(int argc, char** argv) {
     auto t_start = std::chrono::steady_clock::now();
 #if !STRATA_HAS_LINUX_KFD_IOCTL_H
     (void)t_start; (void)row_prefill; (void)max_prefill_m; (void)kv_2bit; (void)disable_head_screen; (void)hs_hot;
+    (void)no_reasoning_guard; (void)reasoning_guard_tools; (void)reasoning_guard_reserve;
     (void)chat; (void)bench_v16; (void)profile_v16; (void)profile_pf; (void)profile_df2; (void)v16_sk_down; (void)v16_sk_o; (void)tree_mode; (void)tree32_mode; (void)linear_tree;
     (void)dflash2_on; (void)df2_shortlist; (void)model_path; (void)df2_path;
     (void)hsaco_dir; (void)prompt;
@@ -2805,8 +2813,9 @@ int main(int argc, char** argv) {
             }
             slot->pos = pos;
             std::atomic_thread_fence(std::memory_order_release);
-            cq_ring.submit_ib_step(ib_pre, tap_fva, ++tap_seq, false, 0u, false);
-            cq_ring.submit_ib_step(last ? ib_post : kv16_post, fence_va, ++step_seq, false);
+            cq_ring.submit_ib_pair_step(
+                ib_pre, tap_fva, ++tap_seq, false,
+                last ? ib_post : kv16_post, fence_va, ++step_seq, true);
             const auto ctx = dflash2_on ? df2_engine.launch_ctx16_async(tap_seq, pos) : 0u;
             if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u) ||
                 (dflash2_on && !df2_engine.wait_ctx_done(ctx))) {
@@ -2835,6 +2844,16 @@ int main(int argc, char** argv) {
     gen_ids.reserve(static_cast<size_t>(max_tokens + 16));
     gen_ids.push_back(next_tok);
     const auto finished = [&]() { return chat && SpecialTokens::is_stop_token(gen_ids.back()); };
+    MuseReasoningGuardConfig rg_cfg{};
+    rg_cfg.enabled = chat && !no_reasoning_guard;
+    rg_cfg.tool_enabled = reasoning_guard_tools;
+    rg_cfg.start_in_thinking = true;
+    rg_cfg.max_tokens = max_tokens;
+    rg_cfg.reserve_tokens = reasoning_guard_reserve;
+    MuseReasoningGuard reasoning_guard(rg_cfg);
+    if (reasoning_guard.enabled()) {
+        (void)reasoning_guard.ingest_token(next_tok);
+    }
 
     if (cold) std::cout << "  Global KV cold blocks after prompt=" << kv2b_cold_blocks << "\n";
     auto td0 = std::chrono::steady_clock::now();
@@ -2924,8 +2943,9 @@ int main(int argc, char** argv) {
             const uint32_t t_tap = ++tap_seq;
             const uint32_t t_ver = ++step_seq;
             auto tv0 = std::chrono::steady_clock::now();
-            cq_ring.submit_ib_step(ib_pre, tap_fva, t_tap, /*send_irq=*/false, 0u, /*flush_gl2=*/false);
-            cq_ring.submit_ib_step(ib_post, fence_va, t_ver, /*send_irq=*/false, 0u, /*flush_gl2=*/true);
+            cq_ring.submit_ib_pair_step(
+                ib_pre, tap_fva, t_tap, /*flush_gl2_a=*/false,
+                ib_post, fence_va, t_ver, /*flush_gl2_b=*/true);
             // Fire ACE async context commit IMMEDIATELY (hardware waits for tap50, overlaps ib_post!)
             last_ctx_seq = df2_engine.launch_ctx16_async(t_tap, pos);
 
@@ -2993,6 +3013,13 @@ int main(int argc, char** argv) {
                         if (round_branch_hit) ++branch_hits;
                     }
                 }
+                if (reasoning_guard.enabled() && acc > 0) {
+                    const auto rg_dec = reasoning_guard.evaluate_speculative_batch(
+                        std::span<const int32_t>(output, static_cast<size_t>(acc)));
+                    if (rg_dec.triggered && rg_dec.commit_k > 0 && rg_dec.commit_k < acc) {
+                        acc = rg_dec.commit_k;
+                    }
+                }
                 const auto commit_start = std::chrono::steady_clock::now();
                 if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
                 last_ctx_seq = 0;
@@ -3011,6 +3038,13 @@ int main(int argc, char** argv) {
             } else {
                 while (acc < 16 && slot->argmax[acc - 1] == slot->btoks[acc]) ++acc;
                 acc = committed_count(acc);
+                if (reasoning_guard.enabled() && acc > 0) {
+                    const auto rg_dec_lin = reasoning_guard.evaluate_speculative_batch(
+                        std::span<const int32_t>(output, static_cast<size_t>(acc)));
+                    if (rg_dec_lin.triggered && rg_dec_lin.commit_k > 0 && rg_dec_lin.commit_k < acc) {
+                        acc = rg_dec_lin.commit_k;
+                    }
+                }
             }
             RoundOutcome outcome{};
             outcome.mode = dec.mode;
@@ -3032,6 +3066,19 @@ int main(int argc, char** argv) {
             }
             pos += acc;
             anchor_tok = output[acc - 1];
+            if (reasoning_guard.has_forced_tokens() && !finished()) {
+                if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
+                last_ctx_seq = 0u;
+                while (reasoning_guard.has_forced_tokens() && static_cast<int>(gen_ids.size()) < max_tokens && !finished()) {
+                    const int32_t btok = reasoning_guard.pop_forced_token();
+                    if (btok < 0) break;
+                    const int32_t step_out = run_step(btok, pos++, /*logits=*/false);
+                    if (step_out < 0 || !df2_engine.commit_ctx1(pos - 1)) return 1;
+                    gen_ids.push_back(btok);
+                    history.append(btok);
+                    anchor_tok = btok;
+                }
+            }
         }
         if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
         auto td1_sp = std::chrono::steady_clock::now();
@@ -3050,10 +3097,34 @@ int main(int argc, char** argv) {
                   << " verify=" << (sum_verify_ms / std::max(1, rounds))
                   << " [ACE overlap])\n";
     } else {
-        for (int g = 1; g < max_tokens && !finished(); ++g) {
+        while (static_cast<int>(gen_ids.size()) < max_tokens && !finished()) {
+            if (reasoning_guard.has_forced_tokens()) {
+                const int32_t btok = reasoning_guard.pop_forced_token();
+                if (btok >= 0) {
+                    const bool need_logits = !reasoning_guard.has_forced_tokens();
+                    const int32_t step_out = run_step(btok, pos++, /*logits=*/need_logits);
+                    if (step_out < 0) return 1;
+                    gen_ids.push_back(btok);
+                    if (need_logits) {
+                        next_tok = step_out;
+                        if (static_cast<int>(gen_ids.size()) < max_tokens) {
+                            gen_ids.push_back(next_tok);
+                            if (reasoning_guard.enabled()) {
+                                (void)reasoning_guard.ingest_token(next_tok);
+                            }
+                        }
+                    } else {
+                        next_tok = btok;
+                    }
+                    continue;
+                }
+            }
             next_tok = run_step(next_tok, pos++);
             if (next_tok < 0) return 1;
             gen_ids.push_back(next_tok);
+            if (reasoning_guard.enabled()) {
+                (void)reasoning_guard.ingest_token(next_tok);
+            }
         }
     }
     auto td1 = std::chrono::steady_clock::now();
@@ -3069,8 +3140,9 @@ int main(int argc, char** argv) {
             const uint32_t t_tap = ++tap_seq;
             const uint32_t t_ver = ++step_seq;
             auto tv0 = std::chrono::steady_clock::now();
-            cq_ring.submit_ib_step(ib_pre, tap_fva, t_tap, /*send_irq=*/false, 0u, /*flush_gl2=*/false);
-            cq_ring.submit_ib_step(ib_post, fence_va, t_ver, /*send_irq=*/false, 0u, /*flush_gl2=*/true);
+            cq_ring.submit_ib_pair_step(
+                ib_pre, tap_fva, t_tap, /*flush_gl2_a=*/false,
+                ib_post, fence_va, t_ver, /*flush_gl2_b=*/true);
             if (!spin_wait_gtt_seq(&slot->seq_verify_done, t_ver, 500'000'000u)) {
                 std::cerr << "[FAIL] Verify16 timeout (tap=" << slot->seq_tap_done
                           << "/" << t_tap << " ver=" << slot->seq_verify_done << "/" << t_ver << ")\n";

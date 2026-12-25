@@ -1,3 +1,4 @@
+#include "kfd_reasoning_guard.hpp"
 #include "glimmer_kfd_pipeline.hpp"
 #include "kfd_tree.hpp"
 #include "../glimmer/glimmer_chat_template.hpp"
@@ -228,6 +229,86 @@ static void test_prompt_ring() {
     }
 }
 
+
+static void test_muse_reasoning_guard() {
+    using RG = strata::kfd::MuseReasoningGuard;
+    // Compile-time reserve & hard_cap monotonicity checks (Theorem 69)
+    static_assert(RG::compute_effective_reserve(2048, 384) == 384);
+    static_assert(RG::compute_effective_reserve(1024, 384) == 256);
+    static_assert(RG::compute_effective_reserve(64, 384) == 32);
+    static_assert(RG::compute_hard_cap(2048, 384) == 1664);
+    static_assert(RG::compute_hard_cap(1024, 256) == 768);
+
+    // 1. Inert when disabled (raw fixed-length prompt parity)
+    {
+        strata::kfd::MuseReasoningGuardConfig cfg{};
+        cfg.enabled = false;
+        cfg.max_tokens = 128;
+        RG g(cfg);
+        constexpr int32_t batch[4] = {10, 20, 30, 40};
+        const auto dec = g.evaluate_speculative_batch(batch);
+        KFD_CHECK(!dec.triggered && dec.commit_k == 4 && !g.has_forced_tokens());
+    }
+
+    // 2. HardCap triggers mid-speculative-batch and truncates commit_k = i* + 1 <= k
+    {
+        strata::kfd::MuseReasoningGuardConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_tokens = 100; // reserve=32, hard_cap=min(85, 68)=68
+        cfg.reserve_tokens = 384;
+        RG g(cfg);
+        KFD_CHECK(g.effective_reserve() == 32);
+        KFD_CHECK(g.hard_cap() == 68);
+        for (int i = 0; i < 65; ++i) {
+            KFD_CHECK(g.ingest_token(1000 + i) == strata::kfd::ReasoningGuardTrigger::None);
+        }
+        constexpr int32_t batch[6] = {1, 2, 3, 4, 5, 6}; // triggers on index 2 (total=68)
+        const auto dec = g.evaluate_speculative_batch(batch);
+        KFD_CHECK(dec.triggered);
+        KFD_CHECK(dec.trigger == strata::kfd::ReasoningGuardTrigger::HardCap);
+        KFD_CHECK(dec.commit_k == 3);
+        KFD_CHECK(g.has_forced_tokens());
+        int bridge_cnt = 0;
+        while (g.has_forced_tokens()) {
+            const int32_t tok = g.pop_forced_token();
+            KFD_CHECK(tok == RG::kNormalBridge[static_cast<size_t>(bridge_cnt)]);
+            ++bridge_cnt;
+        }
+        KFD_CHECK(bridge_cnt == 6);
+        KFD_CHECK(g.state() == strata::kfd::ReasoningChannelState::Answered);
+    }
+
+    // 3. Repeat-8-gram loop detection + tool-enabled 4-token bridge
+    {
+        strata::kfd::MuseReasoningGuardConfig cfg{};
+        cfg.enabled = true;
+        cfg.tool_enabled = true;
+        cfg.max_tokens = 512; // min_t_ratio*512 = 128, min_think_steps = 128
+        RG g(cfg);
+        // Feed 120 unique tokens first
+        for (int i = 0; i < 120; ++i) {
+            KFD_CHECK(g.ingest_token(5000 + i) == strata::kfd::ReasoningGuardTrigger::None);
+        }
+        // Now repeat an 8-gram 4 times (32 tokens -> total 152 >= 128)
+        bool fired = false;
+        for (int rep = 0; rep < 4 && !fired; ++rep) {
+            for (int k = 0; k < 8 && !fired; ++k) {
+                const auto trig = g.ingest_token(9000 + k);
+                if (trig == strata::kfd::ReasoningGuardTrigger::Repeat8Gram) fired = true;
+            }
+        }
+        KFD_CHECK(fired);
+        int bridge_cnt = 0;
+        while (g.has_forced_tokens()) {
+            const int32_t tok = g.pop_forced_token();
+            KFD_CHECK(tok == RG::kToolBridge[static_cast<size_t>(bridge_cnt)]);
+            ++bridge_cnt;
+        }
+        KFD_CHECK(bridge_cnt == 4);
+        KFD_CHECK(g.ban_eq_self_next_step());
+    }
+}
+
 int main() {
     test_prompt_ring();
     using T = strata::glimmer::SpecialTokens;
@@ -261,6 +342,7 @@ int main() {
     test_vram_arena_zero_swap_cap();
     test_elf64_loader_and_relocations();
     test_pm4_ib_and_sdma6_packets();
+    test_muse_reasoning_guard();
     std::cout << "[PASS] strata_kfd_native C++23 verification suite (0 HIP, 0 ROCr)\n";
     return 0;
 }

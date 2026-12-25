@@ -22,6 +22,9 @@ export const RX7800XT_LINUX_GLIMMER_ENV_DEFAULTS = Object.freeze({
   STRATA_GLIMMER_FUSED_LORA16: '1',
   STRATA_GLIMMER_IQ3_NOBANK: '1',
   STRATA_GLIMMER_LMHEAD_BN: '64',
+  STRATA_GLIMMER_KV_ROTG4: '1',
+  STRATA_REASONING_GUARD: '1',
+  STRATA_REASONING_GUARD_RESERVE: '384',
 });
 
 /**
@@ -216,6 +219,11 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     const port = Number.isInteger(opts.port) && opts.port > 0 ? opts.port : DEFAULT_PORT;
     const ctx = Number.isInteger(opts.ctx) && opts.ctx >= 4096 ? opts.ctx : DEFAULT_CTX;
     const useDflash2 = opts.dflash2 !== false;
+    const useReasoningGuard = opts.reasoningGuard !== false;
+    const reasoningGuardReserve =
+      Number.isInteger(opts.reasoningGuardReserve) && opts.reasoningGuardReserve >= 32
+        ? opts.reasoningGuardReserve
+        : 384;
     const dflashPath = useDflash2 ? (opts.dflashModelPath || assets.dflashModel) : '';
     const loras = Array.isArray(opts.loras) ? opts.loras : [];
 
@@ -223,6 +231,11 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     await stop();
 
     const args = ['--serve', '--host', DEFAULT_HOST, '--port', String(port), '--ctx', String(ctx), '--model', modelPath];
+    if (!useReasoningGuard) {
+      args.push('--no-reasoning-guard');
+    } else if (reasoningGuardReserve !== 384) {
+      args.push('--reasoning-guard-reserve', String(reasoningGuardReserve));
+    }
     if (dflashPath && existsSync(dflashPath)) {
       args.push('--dflash-model', dflashPath);
     }
@@ -238,6 +251,11 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       platform: opts.platform ?? process.platform,
       autoOpt: opts.autoOpt !== false,
     });
+    if (!useReasoningGuard) {
+      env.STRATA_REASONING_GUARD = '0';
+    } else {
+      env.STRATA_REASONING_GUARD_RESERVE = String(reasoningGuardReserve);
+    }
 
     lastError = '';
     activeConfig = { port, ctx, modelPath, dflashPath, loras: loras.map(l => (typeof l === 'string' ? { path: l, scale: 1.0 } : l)) };

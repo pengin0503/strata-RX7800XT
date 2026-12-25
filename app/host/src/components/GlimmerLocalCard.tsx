@@ -56,6 +56,7 @@ export function GlimmerLocalCard() {
   const [err, setErr] = useState('');
   const [ctx, setCtx] = useState(262144);
   const [dflash2, setDflash2] = useState(true);
+  const [reasoningGuard, setReasoningGuard] = useState(true);
   const [selectedLoras, setSelectedLoras] = useState<Record<string, number>>({});
 
   async function refresh() {
@@ -93,6 +94,7 @@ export function GlimmerLocalCard() {
       const data = await api.post<GlimmerStatusPayload>('/api/glimmer/start', {
         ctx,
         dflash2,
+        reasoningGuard,
         loras,
       });
       setSt(data);
@@ -145,7 +147,7 @@ export function GlimmerLocalCard() {
           <p className="xs muted" style={{ margin: '2px 0 0' }}>
             {st.running && st.live
               ? `Running on ${st.baseUrl} · DFlash-2 ${st.live.dflash2 ? 'ON' : 'OFF'} · Ctx ${Math.round(st.live.max_ctx / 1024)}K · VRAM free ${st.live.vram_free_mib} MiB`
-              : `Stopped · Ready to launch with DFlash-2 + 256K Q8_0 Global KV + LoRA stacking`}
+              : `Stopped · Ready to launch with DFlash-2 + RotG4/Q8_0 256K KV + MuseReasoningGuard + LoRA stacking`}
           </p>
         </div>
         <div style={{ display: 'flex', gap: '8px' }}>
@@ -185,6 +187,10 @@ export function GlimmerLocalCard() {
             <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
               <input type="checkbox" checked={dflash2} onChange={e => setDflash2(e.target.checked)} />
               <span>DFlash-2 Speculative Drafter (2× decode)</span>
+            </label>
+            <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+              <input type="checkbox" checked={reasoningGuard} onChange={e => setReasoningGuard(e.target.checked)} />
+              <span>MuseReasoningGuard (reserve=384 · StopToAnswer + Repeat-8-gram)</span>
             </label>
           </div>
           {st.assets.loras.length > 0 ? (

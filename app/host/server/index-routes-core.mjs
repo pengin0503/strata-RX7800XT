@@ -113,7 +113,7 @@ export function createCoreApiRoutes(ctx) {
     shutdown,
     state,
   } = ctx;
-  const glimmerLauncher = createGlimmerLauncher({ rootDir: resolve(ROOT, '..', '..'), modelProviders });
+  const glimmerLauncher = createGlimmerLauncher({ rootDir: typeof ROOT === 'string' && ROOT ? resolve(ROOT, '..', '..') : process.cwd(), modelProviders });
 
   const resolvedDefaultWorkspace = resolve(WORKSPACE);
 

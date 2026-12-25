@@ -68,11 +68,13 @@ void glimmer_mx_q8k_quantize_f32_kernel(
   const float* row = x_f32 + static_cast<size_t>(m) * static_cast<size_t>(K)
                    + static_cast<size_t>(kb) * kSuperBlockK;
 
+  float val[kSubBlocks];
   float sub_amax[kSubBlocks];
   float super_amax = 0.0f;
   #pragma unroll
   for (int ib = 0; ib < kSubBlocks; ++ib) {
-    const float v = fabsf(row[ib * kSubBlockK + lane]);
+    val[ib] = row[ib * kSubBlockK + lane];
+    const float v = fabsf(val[ib]);
     float am = v;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -101,7 +103,7 @@ void glimmer_mx_q8k_quantize_f32_kernel(
     exp_nibbles |= (p << (ib * 4));
     const float sub_scale = d_256 * static_cast<float>(1u << p);
     const float inv_scale = (sub_scale > 0.0f) ? (1.0f / sub_scale) : 0.0f;
-    const float qf = rintf(row[ib * kSubBlockK + lane] * inv_scale);
+    const float qf = rintf(val[ib] * inv_scale);
     const int qi = static_cast<int>(fminf(127.0f, fmaxf(-127.0f, qf)));
     dst.qs[ib * kSubBlockK + lane] = static_cast<int8_t>(qi);
   }

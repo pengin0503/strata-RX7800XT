@@ -80,7 +80,8 @@ public:
         const int32_t quarter = max_tokens / 4;
         const int32_t floor_reserve = quarter > 32 ? quarter : 32;
         const int32_t capped = requested_reserve < floor_reserve ? requested_reserve : floor_reserve;
-        return capped < max_tokens ? capped : max_tokens;
+        const int32_t max_allowed = max_tokens > 1 ? (max_tokens - 1) : 0;
+        return capped < max_allowed ? capped : max_allowed;
     }
 
     [[nodiscard]] static constexpr int32_t compute_hard_cap(

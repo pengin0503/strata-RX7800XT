@@ -77,13 +77,18 @@ void glimmer_wmma_gqa16_verify_attn_kernel(
   const uint32_t mask_bits = (row_active && tree_mask != nullptr) ? tree_mask[m_row] : 0xFFFFFFFFu;
   const int q_pos = kv_base_pos + m_row;
 
-  // Per-lane online softmax state for 16 GQA heads mapped across lane16 (head h = kv_h*16 + lane16)
-  float row_max = -1e30f;
-  float row_sum = 0.0f;
-  // Accumulate 8 output coordinates per lane (wave32 x 4 = 128 dims via split halves)
-  float acc_o[8];
+  // Per-head online softmax state: lane owns heads h_local = vg * 2 + is_hi (vg in 0..7)
+  float row_max[8];
+  float row_sum[8];
+  // Lane owns (head = vg * 2 + is_hi, dim = d_blk * 16 + lane16) -> 64 floats/lane, all 16x128 covered
+  float acc_o[8][8];
   #pragma unroll
-  for (int i = 0; i < 8; ++i) acc_o[i] = 0.0f;
+  for (int vg = 0; vg < 8; ++vg) {
+    row_max[vg] = -1e30f;
+    row_sum[vg] = 0.0f;
+    #pragma unroll
+    for (int d_blk = 0; d_blk < 8; ++d_blk) acc_o[vg][d_blk] = 0.0f;
+  }
 
   // Preload query head vector into registers for this wave's query row
   fp16x16_t q_frag[8];
@@ -143,74 +148,77 @@ void glimmer_wmma_gqa16_verify_attn_kernel(
 #else
         #pragma unroll
         for (int vg = 0; vg < 8; ++vg) {
+          const int h_local = vg * 2 + is_hi;
           float sum = 0.0f;
           #pragma unroll
-          for (int j = 0; j < 16; ++j) sum += static_cast<float>(q_frag[k_blk][j]) * static_cast<float>(k_frag[j]);
+          for (int j = 0; j < 16; ++j) {
+            const float qv = __shfl(static_cast<float>(q_frag[k_blk][j]), h_local, 32);
+            sum += qv * static_cast<float>(k_frag[j]);
+          }
           s_acc[vg] += sum;
         }
 #endif
       }
 
-      // Apply causal / tree ancestor mask and compute tile max
-      float tile_max = -1e30f;
+      // Key index is lane16 (WMMA C column); head index is vg * 2 + is_hi (WMMA C row)
+      const int k_pos = s_pos[lane16];
+      bool allowed = (s_ok[lane16] != 0u) && (k_pos <= q_pos);
+      if (allowed && k_pos >= kv_base_pos && (k_pos - kv_base_pos) < 32) {
+        allowed = ((mask_bits >> (k_pos - kv_base_pos)) & 1u) != 0u;
+      }
+
       #pragma unroll
       for (int vg = 0; vg < 8; ++vg) {
-        const int tk = vg * 2 + is_hi;
-        const int k_pos = s_pos[tk];
-        bool allowed = (s_ok[tk] != 0u) && (k_pos <= q_pos);
-        if (allowed && k_pos >= kv_base_pos && (k_pos - kv_base_pos) < 32) {
-          allowed = ((mask_bits >> (k_pos - kv_base_pos)) & 1u) != 0u;
-        }
         const float sc = allowed ? (s_acc[vg] * attn_scale) : -1e30f;
-        s_acc[vg] = sc;
-        tile_max = fmaxf(tile_max, sc);
-      }
-      // Reduce tile_max between is_hi=0 and is_hi=1 lanes for the same GQA head (lane16)
-      tile_max = fmaxf(tile_max, __shfl_xor(tile_max, 16, 32));
-
-      const float new_max = fmaxf(row_max, tile_max);
-      const float rescale = (row_sum > 0.0f) ? expf(row_max - new_max) : 0.0f;
-      row_sum *= rescale;
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) acc_o[i] *= rescale;
-
-      // Compute P weights and 4x __shfl_xor(..., 16, 32) repack into 16-key P-fragment
-      fp16x16_t p_frag;
-      float local_sum = 0.0f;
-      #pragma unroll
-      for (int vg = 0; vg < 8; ++vg) {
-        const float w = (s_acc[vg] > -1e20f) ? expf(s_acc[vg] - new_max) : 0.0f;
-        local_sum += w;
-        const float peer_w = __shfl_xor(w, 16, 32);
-        p_frag[vg * 2 + 0] = static_cast<_Float16>(is_hi ? peer_w : w);
-        p_frag[vg * 2 + 1] = static_cast<_Float16>(is_hi ? w : peer_w);
-      }
-      row_sum += local_sum + __shfl_xor(local_sum, 16, 32);
-      row_max = new_max;
-
-      // PV accumulation over 8 head-dim chunks using bank-free s_v[d][tk]
-      #pragma unroll
-      for (int d_blk = 0; d_blk < 8; ++d_blk) {
-        const int d = d_blk * 16 + (is_hi * 8);
-        float pv = 0.0f;
+        float tile_max = sc;
         #pragma unroll
-        for (int tk = 0; tk < 16; ++tk) {
-          const float vf = static_cast<float>(*reinterpret_cast<const _Float16*>(&s_v[d + (lane16 & 7)][tk]));
-          pv += static_cast<float>(p_frag[tk]) * vf;
+        for (int off = 8; off > 0; off >>= 1) {
+          tile_max = fmaxf(tile_max, __shfl_xor(tile_max, off, 32));
         }
-        acc_o[d_blk] += pv;
+
+        const float new_max = fmaxf(row_max[vg], tile_max);
+        const float rescale = (row_sum[vg] > 0.0f) ? expf(row_max[vg] - new_max) : 0.0f;
+        row_sum[vg] *= rescale;
+        #pragma unroll
+        for (int d_blk = 0; d_blk < 8; ++d_blk) acc_o[vg][d_blk] *= rescale;
+
+        const float w = (sc > -1e20f) ? expf(sc - new_max) : 0.0f;
+        float tile_sum = w;
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+          tile_sum += __shfl_xor(tile_sum, off, 32);
+        }
+        row_sum[vg] += tile_sum;
+        row_max[vg] = new_max;
+
+        if (tile_sum > 0.0f) {
+          #pragma unroll
+          for (int tk = 0; tk < 16; ++tk) {
+            const float p_tk = __shfl(w, (is_hi << 4) | tk, 32);
+            #pragma unroll
+            for (int d_blk = 0; d_blk < 8; ++d_blk) {
+              const int d = d_blk * 16 + lane16;
+              const float vf = static_cast<float>(*reinterpret_cast<const _Float16*>(&s_v[d][tk]));
+              acc_o[vg][d_blk] += p_tk * vf;
+            }
+          }
+        }
       }
     }
     __syncthreads();
   }
 
-  if (row_active && row_sum > 0.0f) {
-    const float inv_l = 1.0f / row_sum;
-    const size_t out_base = (static_cast<size_t>(m_row) * 32u + static_cast<size_t>(q_head_base + lane16)) * 128u;
+  if (row_active) {
     #pragma unroll
-    for (int d_blk = 0; d_blk < 8; ++d_blk) {
-      const int d = d_blk * 16 + is_hi * 8 + (lane16 & 7);
-      out_f32[out_base + static_cast<size_t>(d)] = acc_o[d_blk] * inv_l;
+    for (int vg = 0; vg < 8; ++vg) {
+      const int h_local = vg * 2 + is_hi;
+      const float inv_l = (row_sum[vg] > 0.0f) ? (1.0f / row_sum[vg]) : 0.0f;
+      const size_t out_base = (static_cast<size_t>(m_row) * 32u + static_cast<size_t>(q_head_base + h_local)) * 128u;
+      #pragma unroll
+      for (int d_blk = 0; d_blk < 8; ++d_blk) {
+        const int d = d_blk * 16 + lane16;
+        out_f32[out_base + static_cast<size_t>(d)] = acc_o[vg][d_blk] * inv_l;
+      }
     }
   }
 }

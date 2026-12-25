@@ -62,8 +62,8 @@ void glimmer_tree32_lockstep_splitrow_f16_kernel(
   const int row_base = m_half * kHalfRows;
 
   // Stage 32 x 16 activation slice + 64 x 16 weight slice in compact LDS (3,072 B << 32 KiB)
-  __shared__ uint16_t s_x[kTree32MaxM][16];        // 1,024 B
-  __shared__ uint16_t s_w[kGroupsPerWg * 16][16];  // 2,048 B
+  __shared__ uint16_t s_x[kTree32MaxM][18];        // 1,152 B (9-bank stride, conflict-free)
+  __shared__ uint16_t s_w[kGroupsPerWg * 16][18];  // 2,304 B (9-bank stride, conflict-free)
 
   fp32x8_t acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 

@@ -401,14 +401,15 @@ theorem w25_fused_gu128_all3_lds_and_traffic :
 
 /-- Theorem 56: Packed FP16 `dequant_iq3s_16_h2` sign-bit partitioning (`sgw & 0xFF` for indices 0..1, `(sgw >>> 8) & 0xFF` for indices 2..3) matches the 4-bit nibble decomposition `(sgw >>> (4*k)) & 0xF` for all 16-bit sign masks, and 1-pass `post_norm` covers `H=6656` (`H4=1664 <= 2048 = 8 * 256`) in 8 `float4` registers per thread. -/
 theorem w25_iq3s_h2_sign_split_and_postnorm_reg_bound (sgw : BitVec 16) :
-    let lo : BitVec 8 := sgw.truncate 8
-    let hi : BitVec 8 := (sgw >>> 8).truncate 8
-    (lo.truncate 4 = sgw.truncate 4) ∧
-    ((lo >>> 4).truncate 4 = (sgw >>> 4).truncate 4) ∧
-    (hi.truncate 4 = (sgw >>> 8).truncate 4) ∧
-    ((hi >>> 4).truncate 4 = (sgw >>> 12).truncate 4) ∧
+    let lo : BitVec 8 := sgw.setWidth 8
+    let hi : BitVec 8 := (sgw >>> 8).setWidth 8
+    (lo.setWidth 4 = sgw.setWidth 4) ∧
+    ((lo >>> 4).setWidth 4 = (sgw >>> 4).setWidth 4) ∧
+    (hi.setWidth 4 = (sgw >>> 8).setWidth 4) ∧
+    ((hi >>> 4).setWidth 4 = (sgw >>> 12).setWidth 4) ∧
     (6656 / 4 = 1664 ∧ 1664 ≤ 8 * 256) := by
-  refine ⟨?_, ?_, ?_, ?_, by decide⟩ <;> (apply BitVec.eq_of_toNat_eq; simp; try omega)
+  refine ⟨?_, ?_, ?_, ?_, by decide⟩ <;>
+    (apply BitVec.eq_of_toNat_eq; simp [Nat.shiftRight_eq_div_pow]; omega)
 
 /-- Theorem 57 (Track 2A): DFlash-2 Draft BF16 Split-K=4 lifts WGs from 26 to 104 across 60 CUs, partitions `nb=26` (`K=6656`) with zero overlap/gap, fits its partial buffer inside 4 MiB L2, and establishes a 1:1 thread bijection (`H/4 = 4*(H/16) = 1664`) in `df2_conv_s0_vec4_f16_splitk_kernel<4>`. -/
 theorem w26_df2_bf16_splitk4_partition_and_bijection :
@@ -497,13 +498,19 @@ theorem repack_group_partition (rows batch idx : Nat) (h : idx < rows) (b : 0 < 
 
 /-- Theorem 62 (Track #2): Q4_K/Q5_K SWAR nibble unpack recovers exact low/high 4-bit nibbles from every byte, and the affine dequantized dot product satisfies `(scale*q0 - mn)*x0 + (scale*q1 - mn)*x1 = scale*(q0*x0 + q1*x1) - mn*(x0 + x1)`. -/
 theorem w27_q4k_q5k_swar_unpack_and_affine_dot (b : BitVec 8) (scale mn q0 q1 x0 x1 : Int) :
-    ((b &&& 0x0F#8).truncate 4 = b.truncate 4) ∧
-    (((b >>> 4) &&& 0x0F#8).truncate 4 = (b >>> 4).truncate 4) ∧
+    ((b &&& 0x0F#8).setWidth 4 = b.setWidth 4) ∧
+    (((b >>> 4) &&& 0x0F#8).setWidth 4 = (b >>> 4).setWidth 4) ∧
     ((scale * q0 - mn) * x0 + (scale * q1 - mn) * x1 =
       scale * (q0 * x0 + q1 * x1) - mn * (x0 + x1)) := by
   refine ⟨?_, ?_, ?_⟩
-  · apply BitVec.eq_of_toNat_eq; simp; omega
-  · apply BitVec.eq_of_toNat_eq; simp; omega
+  · apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_setWidth, BitVec.toNat_and, BitVec.toNat_ofNat]
+    rw [show (15 : Nat) = 2 ^ 4 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+    omega
+  · apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_setWidth, BitVec.toNat_and, BitVec.toNat_ofNat, BitVec.toNat_ushiftRight]
+    rw [show (15 : Nat) = 2 ^ 4 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+    omega
   · simp only [Int.sub_mul, Int.mul_add, Int.mul_assoc]; omega
 
 /-- Theorem 63 (Track #1): MX-Q8_K E3M0 3-bit micro-exponent (`p ∈ {0..6}`) keeps effective scales `sc_eff = (1 + 2*sc_nib) << p ≤ 1,984 < 2^23`, sub-block dots `|iv| ≤ 117,856 < 2^23`, and the 8-sub-block `v_mad_i32_i24` accumulator `|acc_i32| ≤ 1,870,610,432 < 2^31 - 1` strictly free of signed 32-bit overflow. -/
@@ -555,13 +562,13 @@ theorem w27_fp8_cuboid_interval_upper_bound_sound (q k kmin kmax : Int)
     q * k ≤ max (q * kmin) (q * kmax) := by
   by_cases hq : 0 ≤ q
   · have h1 : q * k ≤ q * kmax := Int.mul_le_mul_of_nonneg_left hhi hq
-    exact Int.le_trans h1 (Int.le_max_right _ _)
+    omega
   · have hnq : 0 ≤ -q := by omega
     have h1 : (-q) * kmin ≤ (-q) * k := Int.mul_le_mul_of_nonneg_left hlo hnq
     have h2 : q * k ≤ q * kmin := by
       rw [Int.neg_mul, Int.neg_mul] at h1
       omega
-    exact Int.le_trans h2 (Int.le_max_left _ _)
+    omega
 
 /-- Theorem 68 (Track #7): `Q_rows=64` FA2 Prefill partitions a 512-token prompt into 8 tiles with `8,704 B ≤ 32 KiB` LDS, and 256K Cuboid page metadata (`104 MiB` across 13 global layers × 2 KV heads) stays within the `15,872 MiB` headless RX 7800 XT VRAM cap. -/
 theorem w27_pf64_tile_partition_and_256k_cuboid_vram :
@@ -585,6 +592,7 @@ theorem w27_muse_reasoning_guard_invariants (max_tokens kv_pos k commit_k : Nat)
     6 ≤ reserve ∧ 4 ≤ reserve ∧
     kv_pos + commit_k ≤ kv_pos + k ∧
     commit_k ≤ 32 := by
+  dsimp only
   omega
 
 /-- Theorem 70 (Track #8/#5): `.sfkvbank` `4,160 B/tok` record layout is 64-byte aligned, zero-trigger fallback guarantees `KL = 0`, and Online LoRA (`rank=8`, `640 KiB`) fits within the `15,872 MiB` RX 7800 XT VRAM cap. -/

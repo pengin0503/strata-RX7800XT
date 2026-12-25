@@ -4,7 +4,7 @@
 // Target: AMD Radeon RX 7800 XT (gfx1101, Wave32, 64 MiB MALL, 0 B scratch, <= 32 KiB LDS)
 //
 // Lean 4 Verified Invariants: Theorems 67 & 68 in proofs/lean/StrataKfdWavePortsProofs.lean
-//   - Q_rows = 64 FA2 Prefill: 4 Wave32 waves share a 16-tok KV tile in 8,960 B (~8.75 KiB) LDS;
+//   - Q_rows = 64 FA2 Prefill: 4 Wave32 waves share a 16-tok KV tile in 8,704 B (~8.5 KiB) LDS;
 //     512-tok prompt partitions cleanly into 512 / 64 = 8 tiles.
 //   - SLC Non-Temporal FFN Load: `__builtin_nontemporal_load` streams PF128 FFN weights without
 //     thrashing the 64 MiB MALL cache needed by KV and activations.
@@ -72,16 +72,18 @@ void glimmer_build_cuboid_pages16_kernel(
   const int kv_h = static_cast<int>(blockIdx.y);
   const int d = static_cast<int>(threadIdx.x);
   const int t_start = page_idx * kPageTokens;
-  if (t_start >= kv_len || d >= kHeadDim) return;
+  if (t_start >= kv_len) return;
 
   float mn = 1e30f;
   float mx = -1e30f;
   const int t_end = (t_start + kPageTokens < kv_len) ? (t_start + kPageTokens) : kv_len;
-  for (int t = t_start; t < t_end; ++t) {
-    const size_t off = (static_cast<size_t>(t) * 2u + static_cast<size_t>(kv_h)) * kHeadDim + d;
-    const float v = static_cast<float>(k_cache[off]);
-    mn = fminf(mn, v);
-    mx = fmaxf(mx, v);
+  if (d < kHeadDim) {
+    for (int t = t_start; t < t_end; ++t) {
+      const size_t off = (static_cast<size_t>(t) * 2u + static_cast<size_t>(kv_h)) * kHeadDim + d;
+      const float v = static_cast<float>(k_cache[off]);
+      mn = fminf(mn, v);
+      mx = fmaxf(mx, v);
+    }
   }
 
   // Block-wide amax reduction across 128 dims via 4-wave LDS reduction
@@ -91,6 +93,7 @@ void glimmer_build_cuboid_pages16_kernel(
   for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor(am, off, 32));
   if ((d & 31) == 0) s_amax[d >> 5] = am;
   __syncthreads();
+  if (d >= kHeadDim) return;
   float page_am = fmaxf(fmaxf(s_amax[0], s_amax[1]), fmaxf(s_amax[2], s_amax[3]));
 
   const float scale = (page_am > 0.0f) ? (page_am / 127.0f) : 1.0f;
@@ -183,6 +186,7 @@ void glimmer_pf64_fa2_cuboid_prefill_kernel(
           wave_needs_page = false;
         }
       }
+      if (!__syncthreads_or(wave_needs_page ? 1 : 0)) continue;
 
       // Cooperative load of 16x128 K and V into 8,704 B bank-free LDS
       for (int idx = tid; idx < kPageTokens * kHeadDim; idx += kFa2Threads) {
@@ -229,8 +233,8 @@ void glimmer_pf64_fa2_cuboid_prefill_kernel(
       __syncthreads();
     }
 
-    if (active && l_row > 0.0f) {
-      const float inv_l = 1.0f / l_row;
+    if (active) {
+      const float inv_l = (l_row > 0.0f) ? (1.0f / l_row) : 0.0f;
       const size_t o_off = (static_cast<size_t>(m) * 32u + static_cast<size_t>(q_h)) * kHeadDim + lane * 4;
       #pragma unroll
       for (int i = 0; i < 4; ++i) out_f32[o_off + i] = o_reg[i] * inv_l;

@@ -2,6 +2,10 @@
 
 > **Codex / AGY Sync Guard**: Before starting any experiment or benchmark, check [`docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md`](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) (do-not-repeat ledger) and run [`tools/kfd_unified_bench.py`](../tools/kfd_unified_bench.py) so both agents enforce identical GGUF SHA-256, identical prompts, individual+summed tok/s, KL=0, and 0-swap VRAM gates.
 
+## 2026-12-25 — Packed affine and GPU history
+
+[Measurements and replay](bench-results/kfd-affine-history-20261225/README.md). Protect strong neural paths on ambiguous matches. Recheck edits and short Japanese quotes together before changing the skip threshold. Repeat timings and add multi-round KL. Rebuild both runner and HSACOs.
+
 ## 2026-12-25 — Track 1 PF128 + Track 2A BF16 Split-K=4 + `kusuriya-labs/shelf` RDNA3 Ports (`RotG4:k5v4`, Adaptive Tree w256, 3-bit `head_screen`)
 
 [Measured ledger](RX7800XT_MEASURED_LEDGER.md#shelf-rdna3-ports-20261225) · [Rejected SSOT](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) · [**Detailed Next-Gen Spec (Tracks #1–#10, Adversarially Reviewed)**](research/RX7800XT_NEXT_GEN_DETAILED_DESIGN_2026_12_25.md).

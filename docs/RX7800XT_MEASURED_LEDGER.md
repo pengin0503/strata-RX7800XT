@@ -8,6 +8,10 @@
 
 ---
 
+## 2026-12-25 — Packed affine and GPU history
+
+[Measurements and replay](bench-results/kfd-affine-history-20261225/README.md). [Linux-ROCm10.2-headless] PF64 fixed 125.218 → 129.032 tok/s, chat 91.290 → 90.742. Peak board 15749.27 → 14697.16 MiB. 14/14 matching hashes, short Needle 3/3, swap 0 B. Packed arithmetic separately matched 216/216 logit rows.
+
 <a id="shelf-rdna3-ports-20261225"></a>
 
 ## 2026-12-25 — Track 1 PF128 + Track 2A BF16 Split-K=4 + `kusuriya-labs/shelf` RDNA3 Ports (`RotG4:k5v4`, Adaptive Tree w256, 3-bit `head_screen`) [Linux-ROCm10.2-headless]

@@ -202,6 +202,11 @@ _RE_ASAN_COMPILE = re.compile(r"-fsanitize=(?:address|undefined)")
 _RE_SUBPROCESS_TEST = re.compile(r"\bsubprocess\b")
 _RE_GLIMMER_VDOT4 = re.compile(r"\bv_dot4_i32_i8\b")
 _RE_GLIMMER_INLINE_ASM = re.compile(r"\b(?:__asm__|asm)\b")
+# An empty template pins a value to a VGPR without emitting ISA. Match before
+# stripping strings so a real instruction, extra operands or clobbers still fail.
+_RE_GLIMMER_VGPR_BARRIER = re.compile(
+    r'^[ \t]*asm\(""[ \t]*:[ \t]*"\+v"\([A-Za-z_]\w*\)\);[ \t]*$', re.MULTILINE
+)
 _RE_GLIMMER_STATIC_SCRATCH = re.compile(r"\bstatic\s+float\s*\*\s*s_scratch\b")
 _RE_GLIMMER_SPLICE_MARKER = re.compile(r"(?:\bSECTION\s+[0-9]+:|^\s*#\s*PART\s+D:)", re.MULTILINE)
 _RE_LEAN_SORRY = re.compile(r"\b(?:sorry|admit|axiom)\b")
@@ -1167,7 +1172,7 @@ def run_glimmer_static_boundaries_gate(
             continue
         raw = path.read_text(encoding="utf-8", errors="replace")
         no_comments = _strip_cpp_comments(raw, strip_strings=False)
-        code_only = _strip_cpp_comments(raw, strip_strings=True)
+        code_only = _strip_cpp_comments(_RE_GLIMMER_VGPR_BARRIER.sub("", raw), strip_strings=True)
 
         vdot4_hits = len(_RE_GLIMMER_VDOT4.findall(no_comments))
         asm_hits = len(_RE_GLIMMER_INLINE_ASM.findall(code_only))

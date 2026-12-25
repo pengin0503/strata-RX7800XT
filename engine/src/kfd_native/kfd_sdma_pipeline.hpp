@@ -12,6 +12,16 @@
 
 namespace strata::kfd {
 
+// A REPACK16 tile covers 16 complete rows in both layouts. Never split
+// a tile across copy-back commands or allocate a full vocabulary matrix.
+inline constexpr uint64_t kRepackBytes = 128ull << 20;
+
+constexpr uint32_t repack_batch_rows(uint64_t bytes, uint32_t rows) noexcept {
+    if (!bytes || !rows || rows % 16 || bytes % rows) return 0;
+    const uint64_t fit = kRepackBytes / (bytes / rows);
+    return static_cast<uint32_t>(std::min<uint64_t>(fit, rows)) & ~15u;
+}
+
 struct SdmaTelemetrySnapshot {
     uint64_t bytes_copied{0};
     uint64_t copy_packets{0};

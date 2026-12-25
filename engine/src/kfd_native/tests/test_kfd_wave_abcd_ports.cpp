@@ -2,6 +2,7 @@
 // Zero HIP, Zero ROCr linkage — tests production headers directly on CPU-only Linux hosts.
 
 #include "../glimmer/hip/glimmer_verify_w2_gfx1101.hpp"
+#include "../glimmer/hip/glimmer_suffix_frontier.hpp"
 #include "kfd_df2_wave_bc.hpp"
 #include "kfd_global_kv_2bit.hpp"
 #include "kfd_pf64_prefill.hpp"
@@ -56,6 +57,118 @@ void test_swa_2048_wrap_boundaries() {
         // Row 0's entire [k_start, pos0] window MUST remain intact (zero clobber)
         for (int kp = k_start; kp <= pos0; ++kp) {
             KFD_CHECK(ring[static_cast<size_t>(kp % swa_cap)] == kp);
+        }
+    }
+}
+
+void test_repack_tiles() {
+    constexpr uint64_t head_row = 26u * 210u;
+    constexpr uint64_t head = head_row * 202048;
+    const auto batch = repack_batch_rows(head, 202048);
+    KFD_CHECK(batch > 0 && batch % 16 == 0 && batch < 202048);
+    KFD_CHECK(batch * head_row <= kRepackBytes);
+    KFD_CHECK((batch + 16) * head_row > kRepackBytes);
+    KFD_CHECK(repack_batch_rows(16*head_row, 16) == 16);
+    KFD_CHECK(!repack_batch_rows(head - 1, 202048));
+    KFD_CHECK(!repack_batch_rows(0, 0));
+    KFD_CHECK(!repack_batch_rows(head_row * 17, 17));
+    KFD_CHECK(!repack_batch_rows(kRepackBytes * 2, 16));
+}
+
+void test_suffix_frontier() {
+    using namespace strata::glimmer::df2_hip;
+    // First token shared with a neural alternative. Same token under another
+    // parent is unrelated. A losing copy stays eligible in the next step.
+    const uint8_t parent[] = {0, 0, 1, 2};
+    const int32_t tok[] = {11, 12, 13, 14};
+    const uint8_t used[] = {0, 0, 0, 0};
+    const int32_t suffix[] = {12, 13, 14};
+    SuffixFrontier f{3, 0.5f, 0.75f};
+    KFD_CHECK(f.pick(0, 0.9f, 4, parent, tok, used, suffix) == 0);
+    KFD_CHECK(!f.accept(1, 0, 11, suffix));
+    KFD_CHECK(f.pick(0, 0.4f, 4, parent, tok, used, suffix) == 1);
+    KFD_CHECK(f.accept(2, 0, 12, suffix));
+    KFD_CHECK(!f.accept(3, 1, 13, suffix));
+    KFD_CHECK(f.pick(2, 0.1f, 4, parent, tok, used, suffix) == SuffixFrontier::inject);
+    KFD_CHECK(f.accept(4, 2, 13, suffix));
+    KFD_CHECK(f.accept(5, 4, 14, suffix));
+    KFD_CHECK(f.pick(2, 0.0f, 4, parent, tok, used, suffix) == 2);
+    KFD_CHECK(!f.accept(6, 5, 15, suffix));
+    // Discovery order root, copy, primary, copy, primary.
+    uint8_t parents[] = {0, 0, 0, 1, 2};
+    uint8_t primary[] = {1, 0, 1, 0, 1};
+    uint8_t order[5]{}, inverse[5]{};
+    uint16_t masks[5]{};
+    auto layout = suffix_layout(5, parents, primary, 0x0a, order, inverse, masks);
+    KFD_CHECK(layout.primary == 2 && layout.injected == 0x18);
+    const uint16_t expected[] = {1, 3, 7, 9, 25};
+    for (unsigned i = 0; i < 5; ++i) {
+        KFD_CHECK(masks[i] == expected[i]);
+        KFD_CHECK(inverse[order[i]] == i);
+    }
+    SuffixFrontier empty{0, 1.0f, 1.0f};
+    KFD_CHECK(empty.pick(0, 0.1f, 4, parent, tok, used, nullptr) == 0);
+    KFD_CHECK(!empty.accept(1, 0, 11, nullptr));
+}
+
+void test_suffix_index() {
+    OnlineSuffixIndex index;
+    auto feed = [&](std::initializer_list<int32_t> ids) {
+        for (auto t : ids) index.append(t);
+    };
+    feed({1, 2, 3, 4});
+    KFD_CHECK(!index.find({}).found);
+    feed({90, 1, 2, 3, 4});
+    auto m = index.find({});
+    KFD_CHECK(m.match_len == 4 && m.block[0] == 4 && m.block[1] == 90);
+    feed({77, 1, 2, 3, 4});
+    m = index.find({});
+    KFD_CHECK(m.match_len == 4 && m.block[1] == 77);
+    feed({55, 90, 1, 2, 3, 4});
+    m = index.find({});
+    KFD_CHECK(m.match_len == 5 && m.block[1] == 77 && m.recency_dist == 11);
+    feed({1, 2, 3, 4, 1, 2, 3, 4});
+    m = index.find({});
+    KFD_CHECK(m.recency_dist == 4 && m.avail_len == 4 && m.block[1] == 1 && m.block[4] == 4);
+    KFD_CHECK(m.block[5] == ArbitratorConfig{}.mask_token_id);
+    OnlineSuffixIndex repeating;
+    for (int i = 0; i < 40; ++i) repeating.append(9);
+    KFD_CHECK(repeating.find({}).match_len == 32 && repeating.find({}).avail_len == 1);
+    // A common header across many records must not hide the matching ID.
+    OnlineSuffixIndex documents(4096);
+    for (int id = 100; id < 190; ++id)
+        for (int token : {id, 7, 8, 9, 10, 11, id + 500}) documents.append(token);
+    for (int token : {111, 7, 8, 9, 10, 11}) documents.append(token);
+    auto doc = documents.find({});
+    KFD_CHECK(doc.match_len == 6 && doc.block[1] == 611);
+    // Every 4-gram is unique. More windows than buckets guarantees hash collisions.
+    OnlineSuffixIndex unique(70004);
+    for (int i = 0; i < 70000; ++i) {
+        unique.append(i);
+        KFD_CHECK(!unique.find({}).found);
+    }
+    for (int i = 0; i < 4; ++i) unique.append(i);
+    ArbitratorConfig cfg{};
+    cfg.max_copy_horizon = 128;
+    m = unique.find(cfg);
+    KFD_CHECK(m.avail_len == 15 && m.block[15] == 18);
+}
+
+void test_affine_unpack() {
+    using namespace strata::glimmer::df2_hip::verify_w2;
+    for (unsigned plane = 0; plane < 8; ++plane) {
+        for (unsigned v = 0; v < 256; ++v) {
+            const uint32_t lo = v * 0x01010101u ^ 0xf0961ab7u;
+            const uint32_t hi = (255u - v) * 0x01010101u ^ 0x668804ffu;
+            const uint32_t q4 = affine_bytes<false>(lo, hi, plane);
+            const uint32_t q5 = affine_bytes<true>(lo, hi, plane);
+            for (unsigned j = 0; j < 4; ++j) {
+                unsigned byte = static_cast<uint8_t>(lo >> (8*j));
+                unsigned q = (plane % 2) ? byte / 16u : byte % 16u;
+                unsigned extra = ((hi >> (8*j)) & (1u << plane)) ? 16u : 0u;
+                KFD_CHECK(static_cast<uint8_t>(q4 >> (8*j)) == q);
+                KFD_CHECK(static_cast<uint8_t>(q5 >> (8*j)) == q + extra);
+            }
         }
     }
 }
@@ -279,15 +392,47 @@ void test_wave_c_adaptive_tree_and_arbitrator() {
 
     // HybridDraftArbitrator: match detection, agreement, mis-copy exponential cooldown
     HybridDraftArbitrator arb{};
-    std::vector<int32_t> short_hist{1, 2, 3};
-    KFD_CHECK(arb.decide(short_hist, 3).mode == DraftMode::NeuralOnly);
+    OnlineSuffixIndex short_hist;
+    for (int token : {1, 2, 3}) short_hist.append(token);
+    KFD_CHECK(arb.decide(short_hist).mode == DraftMode::NeuralOnly);
 
-    std::vector<int32_t> rep_hist{10, 20, 30, 40, 50, 60, 70, 80, 10, 20, 30, 40};
-    const auto dec1 = arb.decide(rep_hist, 40);
+    OnlineSuffixIndex rep_hist;
+    for (int t : {10, 20, 30, 40, 50, 60, 70, 80, 10, 20, 30, 40}) rep_hist.append(t);
+    const auto dec1 = arb.decide(rep_hist);
     KFD_CHECK(dec1.match.found);
     KFD_CHECK(dec1.match.match_len == 4u);
     KFD_CHECK(dec1.match.block[1] == 50);
-    KFD_CHECK(dec1.mode == DraftMode::CopyOnly);
+    KFD_CHECK(dec1.mode == DraftMode::HybridMerge);
+    OnlineSuffixIndex strong;
+    for (int t : {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,1,2,3,4,5,6})
+        strong.append(t);
+    const auto proposed = arb.decide(strong);
+    KFD_CHECK(proposed.match.match_len == 6 && proposed.match.avail_len == 15);
+    KFD_CHECK(proposed.mode == DraftMode::CopyOnly);
+    HybridDraftArbitrator disagree;
+    KFD_CHECK(disagree.observe_agreement(proposed.match, 7));
+    KFD_CHECK(!disagree.observe_agreement(proposed.match, 8));
+    KFD_CHECK(disagree.decide(strong).mode == DraftMode::HybridMerge);
+    OnlineSuffixIndex short_copy;
+    for (int t : {1,2,3,1,2,3,1,2,3}) short_copy.append(t);
+    KFD_CHECK(arb.decide(short_copy).match.match_len == 6);
+    KFD_CHECK(arb.decide(short_copy).mode == DraftMode::HybridMerge);
+
+    // Strong continuation after a hybrid win can skip a draft even when
+    // earlier, unrelated neural rounds had high acceptance.
+    RoundOutcome fast{};
+    fast.accepted_len = 15;
+    for (int i = 0; i < 8; ++i) disagree.record_outcome(fast);
+    for (int t = 7; t <= 21; ++t) strong.append(t);
+    KFD_CHECK(disagree.decide(strong).mode == DraftMode::HybridMerge);
+    fast.mode = DraftMode::HybridMerge;
+    fast.match_len = 6;
+    fast.confirmed_distance = 22;
+    disagree.record_outcome(fast, true);
+    KFD_CHECK(disagree.decide(strong).mode == DraftMode::CopyOnly);
+    fast.confirmed_distance = 0;
+    disagree.record_outcome(fast, false);
+    KFD_CHECK(disagree.decide(strong).mode == DraftMode::HybridMerge);
 
     // Simulate a mis-copy (accepted_len == 1) -> triggers cooldown
     RoundOutcome mis{};
@@ -300,7 +445,7 @@ void test_wave_c_adaptive_tree_and_arbitrator() {
     arb.record_outcome(mis);
     KFD_CHECK(arb.stats().miscopy_rounds == 1u);
     KFD_CHECK(arb.stats().cooldown_remaining >= 2u);
-    const auto dec2 = arb.decide(rep_hist, 40);
+    const auto dec2 = arb.decide(rep_hist);
     KFD_CHECK(dec2.used_cooldown);
     KFD_CHECK(dec2.mode == DraftMode::NeuralOnly); // 4-tok match suppressed during cooldown
 }
@@ -836,6 +981,10 @@ void test_wave3_shared_row_lds_invariant() {
 
 int main() {
     test_swa_2048_wrap_boundaries();
+    test_repack_tiles();
+    test_suffix_frontier();
+    test_suffix_index();
+    test_affine_unpack();
     test_attention_split_ranges();
     test_shared_row_masked_v_64key_parity();
     test_pf64_prefill_planner();
@@ -854,6 +1003,6 @@ int main() {
     test_wave3_tree32_copy_branch_and_linear_guard();
     test_wave3_tree32_vram_budget();
     test_wave3_shared_row_lds_invariant();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (19/19, 0 HIP, 0 ROCr)\n";
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (23/23, 0 HIP, 0 ROCr)\n";
     return 0;
 }

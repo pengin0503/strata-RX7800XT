@@ -6,6 +6,10 @@
 
 ---
 
+## 2026-12-25 — Packed affine and GPU history
+
+[Measurements and replay](bench-results/kfd-affine-history-20261225/README.md). INT8 peaked at KL 0.0104802 and changed two argmax rows. Down with draft reached 0.0074542. Reopen with improved scaling and clear gains over exact. Stronger history weighting recovered short quotes but cost an edit round. Reopen with better confidence estimates.
+
 ## KFD eight-wave tree attention (2026-12-24)
 
 Eight waves on the committed FP16 prefix passed all 14 text hashes but the inventory calculation peaked at KL 0.00782753. Separate compiled entry points reproduced the same drift. Four waves with short-prompt gating peaked at 0.00349090 across the same forced inputs. Reopen eight waves with a different accumulation/merge strategy and new unseen continuations. Unconditional four-wave dispatch also changed two short chats. [Evidence](bench-results/kfd-split-attention-20261224/README.md)

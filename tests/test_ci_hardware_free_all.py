@@ -156,6 +156,24 @@ class TestCiHardwareFreeAll(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.mod = _load_orchestrator_module()
 
+    def test_glimmer_empty_register_constraint_emits_no_instruction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_stub_passing_repo(root)
+            rel = self.mod.GLIMMER_STATIC_TARGET_FILES[0]
+            path = root / rel
+            for code, ok in (
+                ('asm("" : "+v"(packed));', True),
+                ('asm("s_nop 0" : "+v"(packed));', False),
+                ('asm("" "s_nop 0" : "+v"(packed));', False),
+                ('asm("" : "+v"(packed) : : "memory");', False),
+                ('asm("" : "+v"(packed));\nasm("s_nop 0");', False),
+            ):
+                with self.subTest(code=code):
+                    path.write_text(code + "\n", encoding="utf-8")
+                    gate = self.mod.run_glimmer_static_boundaries_gate(root)
+                    self.assertEqual(gate.metrics["file_stats"][rel]["inline_asm"] == 0, ok)
+
     def test_invalid_numeric_and_ambiguous_json_fail_closed(self):
         for s in ('{"x": NaN}', '{"x": 1e400}', '{"x": -Infinity}',
                   '{"status":"FAIL","status":"PASS"}', '{"v":{"x":1,"x":2}}',

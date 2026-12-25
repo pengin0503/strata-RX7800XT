@@ -52,6 +52,13 @@
 
 namespace strata::glimmer::df2_hip::verify_w2 {
 
+template<bool Five>
+VW2_HD constexpr uint32_t affine_bytes(uint32_t q, uint32_t hi, unsigned plane) {
+  const uint32_t lo = (q >> ((plane & 1) * 4)) & 0x0f0f0f0fu;
+  if constexpr (Five) return lo | (((hi >> plane) & 0x01010101u) << 4);
+  return lo;
+}
+
 // --- Opt-in Env Selector: STRATA_GLIMMER_VERIFY_W2=0|1 (default: 0) ---
 inline bool verify_w2_parse_env(const char* val) noexcept {
   if (val == nullptr || val[0] == '\0') return false;

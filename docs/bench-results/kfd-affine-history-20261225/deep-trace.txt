@@ -1,0 +1,68 @@
+c0
+trace 1 0 len=0 dist=0 shared=0 accepted=2 graft=0
+trace 2 0 len=0 dist=0 shared=0 accepted=2 graft=0
+trace 3 2 len=5 dist=29 shared=1 accepted=1 graft=0
+trace 4 2 len=6 dist=29 shared=9 accepted=9 graft=32768
+trace 5 2 len=15 dist=29 shared=3 accepted=4 graft=31616
+trace 6 0 len=0 dist=0 shared=0 accepted=1 graft=0
+  [KFD DFLASH2] rounds=6 (copy=0 hybrid=3 miscopy=0 saved=0ms) | avg_accept=3.16667 tok/r | 47.2982 ms/r (draft=5.03076 verify=42.2236 [ACE overlap])
+c4
+trace 1 0 len=0 dist=0 shared=0 accepted=3 graft=0
+trace 2 0 len=0 dist=0 shared=0 accepted=4 graft=0
+trace 3 2 len=4 dist=59 shared=0 accepted=3 graft=19200
+trace 4 0 len=0 dist=0 shared=0 accepted=3 graft=0
+trace 5 0 len=0 dist=0 shared=0 accepted=8 graft=0
+trace 6 0 len=0 dist=0 shared=0 accepted=5 graft=0
+trace 7 0 len=0 dist=0 shared=0 accepted=3 graft=0
+trace 8 0 len=0 dist=0 shared=0 accepted=4 graft=0
+trace 9 0 len=0 dist=0 shared=0 accepted=5 graft=0
+trace 10 0 len=0 dist=0 shared=0 accepted=2 graft=0
+trace 11 0 len=0 dist=0 shared=0 accepted=6 graft=0
+trace 12 0 len=0 dist=0 shared=0 accepted=5 graft=0
+trace 13 0 len=0 dist=0 shared=0 accepted=5 graft=0
+trace 14 0 len=0 dist=0 shared=0 accepted=5 graft=0
+trace 15 0 len=0 dist=0 shared=0 accepted=5 graft=0
+trace 16 0 len=0 dist=0 shared=0 accepted=4 graft=0
+trace 17 0 len=0 dist=0 shared=0 accepted=5 graft=0
+trace 18 0 len=0 dist=0 shared=0 accepted=1 graft=0
+trace 19 0 len=0 dist=0 shared=0 accepted=5 graft=0
+trace 20 0 len=0 dist=0 shared=0 accepted=3 graft=0
+trace 21 0 len=0 dist=0 shared=0 accepted=3 graft=0
+trace 22 0 len=0 dist=0 shared=0 accepted=4 graft=0
+trace 23 0 len=0 dist=0 shared=0 accepted=4 graft=0
+  [KFD DFLASH2] rounds=23 (copy=0 hybrid=1 miscopy=0 saved=0ms) | avg_accept=4.13043 tok/r | 48.6089 ms/r (draft=5.08495 verify=43.4868 [ACE overlap])
+ja
+trace 1 0 len=0 dist=0 shared=0 accepted=3 graft=0
+trace 2 2 len=4 dist=36 shared=4 accepted=4 graft=8704
+trace 3 1 len=8 dist=36 shared=10 accepted=11 graft=0
+trace 4 0 len=0 dist=0 shared=0 accepted=1 graft=0
+trace 5 0 len=0 dist=0 shared=0 accepted=1 graft=0
+trace 6 0 len=0 dist=0 shared=0 accepted=4 graft=0
+trace 7 0 len=0 dist=0 shared=0 accepted=1 graft=0
+trace 8 2 len=4 dist=38 shared=1 accepted=2 graft=4768
+trace 9 0 len=0 dist=0 shared=0 accepted=2 graft=0
+trace 10 0 len=0 dist=0 shared=0 accepted=1 graft=0
+trace 11 0 len=0 dist=0 shared=0 accepted=1 graft=0
+trace 12 0 len=0 dist=0 shared=0 accepted=1 graft=0
+trace 13 0 len=0 dist=0 shared=0 accepted=1 graft=0
+trace 14 0 len=0 dist=0 shared=0 accepted=2 graft=0
+trace 15 0 len=0 dist=0 shared=0 accepted=2 graft=0
+  [KFD DFLASH2] rounds=15 (copy=1 hybrid=2 miscopy=0 saved=5.00657ms) | avg_accept=2.46667 tok/r | 47.15 ms/r (draft=4.73227 verify=42.3799 [ACE overlap])
+transcript
+trace 1 0 len=0 dist=0 shared=0 accepted=15 graft=0
+trace 2 2 len=16 dist=1019 shared=2 accepted=2 graft=0
+trace 3 2 len=18 dist=1019 shared=15 accepted=16 graft=0
+trace 4 2 len=32 dist=1019 shared=11 accepted=11 graft=65024
+trace 5 1 len=32 dist=1019 shared=15 accepted=16 graft=0
+trace 6 1 len=32 dist=1019 shared=15 accepted=16 graft=0
+trace 7 1 len=32 dist=1019 shared=10 accepted=11 graft=0
+trace 8 0 len=0 dist=0 shared=0 accepted=1 graft=0
+  [KFD DFLASH2] rounds=8 (copy=3 hybrid=3 miscopy=0 saved=17.2919ms) | avg_accept=11 tok/r | 55.9843 ms/r (draft=3.9234 verify=52.0187 [ACE overlap])
+waybill
+trace 1 0 len=0 dist=0 shared=0 accepted=4 graft=0
+trace 2 2 len=5 dist=5511 shared=6 accepted=6 graft=49152
+trace 3 2 len=11 dist=5511 shared=10 accepted=10 graft=44800
+trace 4 1 len=21 dist=5511 shared=15 accepted=16 graft=0
+trace 5 1 len=32 dist=5511 shared=4 accepted=5 graft=0
+trace 6 0 len=0 dist=0 shared=0 accepted=1 graft=0
+  [KFD DFLASH2] rounds=6 (copy=2 hybrid=2 miscopy=0 saved=11.2142ms) | avg_accept=7 tok/r | 65.6484 ms/r (draft=4.16874 verify=61.4305 [ACE overlap])

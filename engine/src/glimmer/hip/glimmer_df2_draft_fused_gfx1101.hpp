@@ -34,6 +34,7 @@
 #include <cstring>
 
 #include "../rdna3_vgpr_audit.hpp"
+#include "glimmer_suffix_frontier.hpp"
 
 #ifdef STRATA_ENABLE_HIP
 #include <hip/hip_fp16.h>
@@ -1140,7 +1141,7 @@ __device__ __forceinline__ void df2_adaptive_score_row_256(
   __syncthreads();
 }
 
-extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_w256_kernel(
+extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_kernel(
     const float* __restrict__ top16_val,
     const int32_t* __restrict__ top16_idx,
     const float* __restrict__ gate,
@@ -1153,6 +1154,7 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_w256_kerne
     int32_t* __restrict__ out_tree_depth,
     uint16_t* __restrict__ out_tree_masks,
     uint32_t* __restrict__ out_tree_meta,
+    const SuffixProposal* __restrict__ proposal,
     int M_slots,
     int rank,
     float p_lock,
@@ -1209,6 +1211,12 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_w256_kerne
                                   ? static_cast<uint32_t>(M_slots) : kMaxDrafts;
   const uint32_t target_nodes = draft_rows + 1u;
 
+  // Coalesce the optional history read, then leave GTT alone during expansion.
+  __shared__ int32_t suffix[kMaxDrafts];
+  const uint32_t suffix_len = proposal->length <= kMaxDrafts ? proposal->length : 0u;
+  if (tid < static_cast<int>(suffix_len)) suffix[tid] = proposal->tokens[tid];
+  SuffixFrontier path{suffix_len, proposal->score, proposal->decay};
+  uint32_t injected = 0u;
   if (tid == 0) out_draft_toks[0] = anchor;
 
   // 1. Score primary chain [0..draft_rows-1] via Markov codebook
@@ -1240,7 +1248,7 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_w256_kerne
 
   // 2. High-confidence fast path: prod4 >= p_lock -> pure 1+15 linear chain
   if (tid == 0) {
-    s_use_chain = (any_invalid || draft_rows < 4u || prod4 >= p_lock) ? 1u : 0u;
+    s_use_chain = (any_invalid || draft_rows < 4u || (suffix_len == 0u && prod4 >= p_lock)) ? 1u : 0u;
   }
   __syncthreads();
   if (s_use_chain != 0u) {
@@ -1307,7 +1315,16 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_w256_kerne
         }
       }
       s_recomp_flag = 0u;
-      if (best_c == kPoolCap) {
+      best_c = path.pick(best_c, best_r, ps, pool_parent, pool_token, pool_used, suffix);
+      if (best_c == SuffixFrontier::inject) {
+        const uint32_t nid = s_num_nodes++;
+        node_token[nid] = suffix[path.depth];
+        node_parent[nid] = static_cast<uint8_t>(path.parent);
+        node_depth[nid] = static_cast<uint8_t>(path.depth + 1u);
+        node_is_primary[nid] = 0u;
+        injected |= 1u << nid;
+        path.accept(nid, node_parent[nid], node_token[nid], suffix);
+      } else if (best_c == kPoolCap) {
         s_done = 1u;
       } else {
         pool_used[best_c] = 1u;
@@ -1319,6 +1336,8 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_w256_kerne
         node_is_primary[nid] = pool_is_primary[best_c];
         node_ext_steps[nid] = pool_ext_steps[best_c];
 
+        // Advance along a matching neural edge even if it won on its own score.
+        path.accept(nid, node_parent[nid], node_token[nid], suffix);
         const uint32_t next_row = node_depth[nid];
         if (next_row < draft_rows && step + 1u < target_nodes) {
           if (node_is_primary[nid] != 0u) {
@@ -1370,43 +1389,27 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_w256_kerne
         }
         s_pool_size = pcur;
       }
-      __syncthreads();
     }
+    // All waves must consume the flags before lane zero starts the next step.
+    __syncthreads();
   }
 
-  // 4. Primary-chain-first physical ordering + 16-bit ancestor masks
   if (tid == 0) {
     const uint32_t n = s_num_nodes;
-    uint32_t cursor = 0u;
-    uint32_t prim_len = 0u;
-    for (uint32_t u = 0u; u < n; ++u) {
-      if (node_is_primary[u] != 0u) {
-        s_order_old[cursor] = static_cast<uint8_t>(u);
-        s_old_to_new[u] = static_cast<uint8_t>(cursor);
-        if (u > 0u) ++prim_len;
-        ++cursor;
-      }
-    }
-    for (uint32_t u = 0u; u < n; ++u) {
-      if (node_is_primary[u] == 0u) {
-        s_order_old[cursor] = static_cast<uint8_t>(u);
-        s_old_to_new[u] = static_cast<uint8_t>(cursor);
-        ++cursor;
-      }
-    }
-    for (uint32_t i = 0u; i < n; ++i) {
+    const auto layout = suffix_layout(n, node_parent, node_is_primary, injected,
+                                      s_order_old, s_old_to_new, s_masks);
+    for (uint32_t i = 0; i < n; ++i) {
       const uint32_t u = s_order_old[i];
       const uint8_t np = (i == 0u) ? 0u : s_old_to_new[node_parent[u]];
       out_tree_tokens[i] = node_token[u];
       out_tree_parent[i] = np;
       out_tree_depth[i]  = static_cast<int32_t>(node_depth[u]);
-      s_masks[i] = (i == 0u) ? 1u : static_cast<uint16_t>(s_masks[np] | (1u << i));
       out_tree_masks[i]  = s_masks[i];
     }
     out_tree_meta[0] = n;
-    out_tree_meta[1] = prim_len;
-    out_tree_meta[2] = (prim_len + 1u < n) ? 1u : 0u;
-    out_tree_meta[3] = 0u;
+    out_tree_meta[1] = layout.primary;
+    out_tree_meta[2] = (layout.primary + 1u < n) ? 1u : 0u;
+    out_tree_meta[3] = layout.injected;
   }
 }
 

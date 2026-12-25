@@ -1,0 +1,120 @@
+diff --git a/engine/src/kfd_native/strata_glimmer_kfd.cpp b/engine/src/kfd_native/strata_glimmer_kfd.cpp
+index 516fc5062..523e59bee 100644
+--- a/engine/src/kfd_native/strata_glimmer_kfd.cpp
++++ b/engine/src/kfd_native/strata_glimmer_kfd.cpp
+@@ -921,7 +921,6 @@ int main(int argc, char** argv) {
+     // 4. Upload all 52 layers + output_norm + output.weight directly to RX 7800 XT VRAM via ReBAR
+     std::vector<LayerVram> layers(L);
+     uint64_t total_weight_bytes = tok_embd_buf->size;
+-    uint64_t max_repack_bytes = 0;
+ 
+     auto require_tv = [&](const std::string& name) -> const loader::LoadedTensorView* {
+         const auto* tv = wmap.find(name);
+@@ -993,8 +992,6 @@ int main(int argc, char** argv) {
+         lv.w_ffn_up   = slab->gpu_va + o_fu; lv.qt_ffn_up   = static_cast<uint32_t>(t_fu->ggml_type); lv.sz_ffn_up   = t_fu->byte_size;
+         lv.w_ffn_down = slab->gpu_va + o_fd; lv.qt_ffn_down = static_cast<uint32_t>(t_fd->ggml_type); lv.sz_ffn_down = t_fd->byte_size;
+ 
+-        max_repack_bytes = std::max({max_repack_bytes, lv.sz_q, lv.sz_k, lv.sz_v, lv.sz_gate,
+-                                     lv.sz_o, lv.sz_ffn_gate, lv.sz_ffn_up, lv.sz_ffn_down});
+         total_weight_bytes += slab->size;
+     }
+ 
+@@ -1020,7 +1017,6 @@ int main(int argc, char** argv) {
+               << " packets=" << sdma_snap.copy_packets
+               << " stalls=" << sdma_snap.ring_stalls
+               << " peak_staging=" << (sdma_snap.peak_staging_bytes >> 20) << " MiB\n";
+-    max_repack_bytes = std::max(max_repack_bytes, t_out_w->byte_size);
+     total_weight_bytes += out_norm_buf->size + out_w_buf->size;
+ 
+     // 5. Allocate KV caches (FP16 for both SWA [ar=2048] and Global [ctx_len])
+@@ -1171,9 +1167,9 @@ int main(int argc, char** argv) {
+     }();
+     if (!skip_repack) {
+         auto t_rp0 = std::chrono::steady_clock::now();
+-        auto tmp_rp = drv.alloc_buffer(MemoryDomain::VramData, max_repack_bytes, false);
++        auto tmp_rp = drv.alloc_buffer(MemoryDomain::VramData, kRepackBytes, false);
+         if (!tmp_rp) {
+-            std::cerr << "[FAIL] Temp repack VRAM alloc failed (" << (max_repack_bytes >> 20) << " MiB)\n";
++            std::cerr << "[FAIL] Temp repack VRAM alloc failed (" << (kRepackBytes >> 20) << " MiB)\n";
+             return 1;
+         }
+         uint32_t rp_seq = 0, sdma_seq = staging.last_submitted_seq();
+@@ -1188,32 +1184,32 @@ int main(int argc, char** argv) {
+             else if (qt == 14u) rk = k_rep_q6k;
+             else return true;
+ 
+-            arena.reset();
+-            rp_ib.size_dw = 0u;
+-            rp_ib.emit_intra_chain_barrier(); // Invalidate GLK/GLV before reading freshly packed kernarg
+-            const uint32_t ng = static_cast<uint32_t>((N + 15) / 16);
+-            const uint32_t nb = static_cast<uint32_t>(K >> 8);
+-            auto er = HsacoRegistry::emit_kernel(
+-                rp_ib, arena, drv, *rk, ng, nb, 1u, 16u, 1u, 1u,
+-                RepackTile16Args{w_va, tmp_rp->gpu_va, N, static_cast<int32_t>(nb)});
+-            if (!er) return false;
+-            rp_ib.finalize();
+-            cq_ring.submit_ib_step(rp_ib, fence_va, ++rp_seq, false);
+-            if (!spin_wait_gtt_seq(&slot->seq_verify_done, rp_seq, 50'000'000u)) return false;
+-
+-            // Copy repacked weight back in-place using SDMA v6 (chunked <= 512 MiB)
+-            uint32_t spkts[64]{};
+-            sdma6::CommandWriter sw{spkts, 64, 0};
+-            uint64_t rem = bytes, cur = 0;
+-            while (rem > 0) {
+-                const uint32_t chunk = static_cast<uint32_t>(std::min<uint64_t>(rem, 256ull << 20));
+-                sw.copy_linear(tmp_rp->gpu_va + cur, w_va + cur, chunk);
+-                cur += chunk;
+-                rem -= chunk;
++            const uint32_t batch = repack_batch_rows(bytes, N);
++            if (N <= 0 || !batch || K <= 0 || K % 256) return false;
++            const auto nb = static_cast<uint32_t>(K / 256);
++            const uint64_t row_bytes = bytes / N;
++            for (uint32_t row = 0; row < static_cast<uint32_t>(N); row += batch) {
++                const auto rows = std::min(batch, static_cast<uint32_t>(N) - row);
++                const uint64_t start = w_va + row * row_bytes;
++                arena.reset();
++                rp_ib.size_dw = 0u;
++                rp_ib.emit_intra_chain_barrier();
++                if (!HsacoRegistry::emit_kernel(
++                        rp_ib, arena, drv, *rk, rows / 16, nb, 1u, 16u, 1u, 1u,
++                        RepackTile16Args{start, tmp_rp->gpu_va, static_cast<int32_t>(rows), static_cast<int32_t>(nb)}))
++                    return false;
++                rp_ib.finalize();
++                cq_ring.submit_ib_step(rp_ib, fence_va, ++rp_seq, false);
++                if (!spin_wait_gtt_seq(&slot->seq_verify_done, rp_seq, 50'000'000u)) return false;
++
++                uint32_t spkts[16]{};
++                sdma6::CommandWriter sw{spkts, 16, 0};
++                sw.copy_linear(tmp_rp->gpu_va, start, static_cast<uint32_t>(rows * row_bytes));
++                sw.fence32(sdma_fva, ++sdma_seq);
++                sdma_ring.submit_dwords(spkts, sw.count_dw);
++                if (!spin_wait_gtt_seq(&slot->seq_ctx_done, sdma_seq, 50'000'000u)) return false;
+             }
+-            sw.fence32(sdma_fva, ++sdma_seq);
+-            sdma_ring.submit_dwords(spkts, sw.count_dw);
+-            return spin_wait_gtt_seq(&slot->seq_ctx_done, sdma_seq, 50'000'000u);
++            return true;
+         };
+ 
+         for (uint32_t l = 0; l < L; ++l) {
+diff --git a/engine/src/kfd_native/kfd_sdma_pipeline.hpp b/engine/src/kfd_native/kfd_sdma_pipeline.hpp
+index 827b2a0f7..938dc5f97 100644
+--- a/engine/src/kfd_native/kfd_sdma_pipeline.hpp
++++ b/engine/src/kfd_native/kfd_sdma_pipeline.hpp
+@@ -12,6 +12,16 @@
+ 
+ namespace strata::kfd {
+ 
++// A REPACK16 tile covers 16 complete rows in both layouts. Never split
++// a tile across copy-back commands or allocate a full vocabulary matrix.
++inline constexpr uint64_t kRepackBytes = 128ull << 20;
++
++constexpr uint32_t repack_batch_rows(uint64_t bytes, uint32_t rows) noexcept {
++    if (!bytes || !rows || rows % 16 || bytes % rows) return 0;
++    const uint64_t fit = kRepackBytes / (bytes / rows);
++    return static_cast<uint32_t>(std::min<uint64_t>(fit, rows)) & ~15u;
++}
++
+ struct SdmaTelemetrySnapshot {
+     uint64_t bytes_copied{0};
+     uint64_t copy_packets{0};

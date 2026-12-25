@@ -450,10 +450,10 @@ theorem w26_rht128_butterfly_orthogonality_and_linearity (a b c d w1 w2 v1a v1b 
   refine ⟨?_, by omega, by omega, ?_, ?_⟩ <;>
     simp only [Int.add_mul, Int.mul_add, Int.sub_mul, Int.mul_sub] <;> omega
 
-/-- Theorem 60 (Shelf Port #2): `df2_adaptive_tree16_w256_kernel` assigns 16 threads to each of 16 candidates across `rank=256`, fits LDS (`2,776 B <= 32 KiB`), and maintains strict topological order (`parent[i] < i`) and reflexive ancestor bitmasks on the 16-node fast path. -/
+/-- Theorem 60 (Shelf Port #2): `df2_adaptive_tree16_suffix_kernel` assigns 16 threads to each of 16 candidates across `rank=256`, fits LDS (`2,836 B <= 32 KiB`), and maintains strict topological order (`parent[i] < i`) and reflexive ancestor bitmasks on the 16-node fast path. -/
 theorem w26_df2_adaptive_tree16_w256_invariants :
     16 * 16 = 256 ∧
-    2776 ≤ 32768 ∧
+    2836 ≤ 32768 ∧
     (∀ i : Fin 16,
       let mask : BitVec 16 := (1#16 <<< (i.val + 1)) - 1#16
       ((mask >>> i.val) &&& 1#16) = 1#16 ∧
@@ -488,6 +488,12 @@ theorem w26_head_screen_3bit_swar_exact_and_vram_guard :
     14006 + 502 + 128 ≤ 15872 ∧
     14965 + 502 + 128 ≤ 15872 := by
   decide
+
+/-- REPACK16 batches partition the rows in disjoint complete groups. -/
+theorem repack_group_partition (rows batch idx : Nat) (h : idx < rows) (b : 0 < batch) :
+    batch * (idx / batch) + idx % batch = idx ∧ idx % batch < batch ∧
+    batch * (idx / batch) + idx % batch < rows := by
+  exact ⟨Nat.div_add_mod idx batch, Nat.mod_lt _ b, by rw [Nat.div_add_mod]; exact h⟩
 
 end StrataKfdWavePortsProofs
 

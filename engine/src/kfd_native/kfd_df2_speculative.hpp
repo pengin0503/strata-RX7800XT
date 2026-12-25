@@ -233,12 +233,13 @@ struct alignas(8) Df2AdaptiveTree16Args {
     uint64_t d_tree_depth;
     uint64_t d_tree_masks;
     uint64_t d_tree_meta;
+    uint64_t d_suffix;
     int32_t  M_slots;
     int32_t  rank;
     float    p_lock;
     float    ext_gamma;
 };
-static_assert(sizeof(Df2AdaptiveTree16Args) == 112);
+static_assert(sizeof(Df2AdaptiveTree16Args) == 120);
 
 
 class Df2KfdEngine {
@@ -384,7 +385,7 @@ public:
     bool build_ibs(HsacoRegistry& reg, KernargArena& arena, unsigned attn_threads,
                    int32_t draft_vocab_limit = 0,
                    pm4::StaticIB* tree_commit = nullptr,
-                   bool profile_df2 = false) {
+                   bool profile_df2 = false, bool host_tree32 = false) {
         KfdDriver& drv = *drv_;
         const int32_t V = V_;
         const int32_t V_draft = (draft_vocab_limit >= 1024 && draft_vocab_limit < V)
@@ -419,9 +420,11 @@ public:
         const auto* k_topk_p16  = reg.find("27df2_topk16_part_vec4_kernelILi16EEEv");
         const auto* k_topk_mrg  = reg.find("23df2_topk16_merge_kernelEPKfPKiPfPi.kd");
         const auto* k_sel_w32   = reg.find("33df2_selector_walk_w32_vec8_kernelEPKfPKiS3_PKtS7_iiiiPiS5_.kd");
-        const auto* k_adapt_t16 = reg.find("df2_adaptive_tree16_w256_kernel");
-        use_gpu_adaptive_tree_ = (tree_commit != nullptr && k_adapt_t16 != nullptr &&
-                                  k_adapt_t16->private_segment_fixed_size == 0u);
+        const auto* k_adapt_t16 = reg.find("df2_adaptive_tree16_suffix_kernel");
+        if (tree_commit && (!k_adapt_t16 || k_adapt_t16->private_segment_fixed_size != 0u)) {
+            std::cerr << "[FAIL] Rebuild glimmer_hsaco_offline for the suffix-aware tree ABI\n";
+            return false;
+        }
         // Optional Wave B Top-2 shortlist + Q4_K INT8 kernels:
         // Disabled by default until single-pass M=16 weight reuse lands
         // (4-pass Top-2 + grid.y=16 Q4_K regressed draft 5.77ms -> 16.5ms).
@@ -481,15 +484,13 @@ public:
         const uint64_t d_sel_gate  = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kSelectorRank * 4);
         const uint64_t d_part_v    = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
         const uint64_t d_part_i    = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
-        const uint64_t d_top16_v = tree_commit ? gtt_va_ + offsetof(GttControlSlot, top_scores)
-            : alloc_v(sizeof(slot_->top_scores), true);
-        const uint64_t d_top16_i = tree_commit ? gtt_va_ + offsetof(GttControlSlot, top_ids)
-            : alloc_v(sizeof(slot_->top_ids), true);
-        if (!d_top16_v || !d_top16_i) return false;
-        top16_v_host_ = tree_commit ? slot_->top_scores[0]
-            : static_cast<const float*>(scratch_bufs_[scratch_bufs_.size() - 2].host_ptr);
-        top16_i_host_ = tree_commit ? slot_->top_ids[0]
-            : static_cast<const int32_t*>(scratch_bufs_.back().host_ptr);
+        // Only tree32 consumes raw top-16 on the host. Reuse the dead norm
+        // scratch for the on-device merge and selector after the final FFN.
+        if (!d_norm || kBlockSize * H * sizeof(float) < sizeof(slot_->top_scores) + sizeof(slot_->top_ids))
+            return false;
+        const uint64_t d_top16_v = host_tree32 ? gtt_va_ + offsetof(GttControlSlot, top_scores) : d_norm;
+        const uint64_t d_top16_i = host_tree32 ? gtt_va_ + offsetof(GttControlSlot, top_ids)
+                                               : d_norm + sizeof(slot_->top_scores);
 
         auto b_ctx1   = drv.alloc_buffer(MemoryDomain::VramData, 64u << 10, true, abi::kGpuPageSize, true);
         auto b_ctx16  = drv.alloc_buffer(MemoryDomain::VramData, 64u << 10, true, abi::kGpuPageSize, true);
@@ -801,8 +802,8 @@ public:
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("topk_part+merge", dp_cur, t1); dp_cur = t1; }
         }
-        if (use_gpu_adaptive_tree_) {
-            (void)HsacoRegistry::emit_kernel(
+        if (tree_commit) {
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_adapt_t16, 1u, 1u, 1u, 256u, 1u, 1u,
                 Df2AdaptiveTree16Args{
                     d_top16_v, d_top16_i, d_sel_gate, w_sel_pred_, w_sel_succ_,
@@ -812,7 +813,8 @@ public:
                     gtt_va_ + offsetof(GttControlSlot, gpu_tree_depth),
                     gtt_va_ + offsetof(GttControlSlot, gpu_tree_masks),
                     gtt_va_ + offsetof(GttControlSlot, gpu_tree_meta),
-                    kMSlots, kSelectorRank, /*p_lock=*/0.85f, /*ext_gamma=*/0.75f});
+                    gtt_va_ + offsetof(GttControlSlot, suffix),
+                    kMSlots, kSelectorRank, /*p_lock=*/0.85f, /*ext_gamma=*/0.75f})) return false;
         } else {
             (void)HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_sel_w32, 1u, 1u, 1u, 32u, 1u, 1u,
@@ -937,13 +939,6 @@ public:
         return spin_wait_gtt_seq(&slot_->seq_ctx_done, wait_ctx_seq, 500'000'000u);
     }
 
-    void debug_print_top16() const {
-        if (!top16_v_host_ || !top16_i_host_) return;
-        std::cout << "  [DBG top16 slot0]";
-        for (int k = 0; k < 4; ++k) std::cout << " " << top16_i_host_[k] << "(" << top16_v_host_[k] << ")";
-        std::cout << "\n";
-    }
-
     void update_shortlist_prompt(std::span<const int32_t> prompt_ids) {
         if (V_ <= 0) return;
         if (shortlist_.vocab_size != V_) {
@@ -954,7 +949,6 @@ public:
     }
 
     [[nodiscard]] const Df2ShortlistTable& shortlist() const noexcept { return shortlist_; }
-    [[nodiscard]] bool uses_gpu_adaptive_tree() const noexcept { return use_gpu_adaptive_tree_; }
 
     void destroy() {
         if (!initialized_ || !drv_) return;
@@ -976,7 +970,6 @@ private:
     int32_t          V_{0};
     int32_t          H_{0};
     bool             initialized_{false};
-    bool             use_gpu_adaptive_tree_{false};
 
     KfdBuffer weight_slab_{};
     KfdBuffer kv_slab_{};
@@ -998,8 +991,6 @@ private:
     int32_t* p_ctx1_start_pos_{nullptr};
     int32_t* p_ctx16_start_pos_{nullptr};
     uint64_t* p_ctx16_btaps_va_{nullptr};
-    const float* top16_v_host_{nullptr};
-    const int32_t* top16_i_host_{nullptr};
     uint32_t ctx_seq_{0};
     uint32_t draft_seq_{0};
     Df2ShortlistTable shortlist_{};

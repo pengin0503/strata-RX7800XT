@@ -1,0 +1,216 @@
+diff --git a/engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip b/engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip
+index e24be155d..2e7052730 100644
+--- a/engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip
++++ b/engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip
+@@ -12458,6 +12458,81 @@ __device__ __forceinline__ iq3_i8x16_t iq3s_i8_decode_fragment(
+   return out.v;
+ }
+ 
++// Per-32 activation quantization. Each workgroup shares 16 rows across
++// 64 outputs. Fold the affine intercept into an activation sum in LDS.
++template<bool Five>
++__global__ void __launch_bounds__(128, 3) affine_m16_kernel(
++    const uint8_t* __restrict__ W, const int8_t* __restrict__ Xq,
++    const float* __restrict__ Xs, float* __restrict__ Y, int M, int N, int K) {
++  __shared__ __align__(16) int8_t sx[16][256];
++  __shared__ __align__(16) float dx[8][2][8], sums[8][2][8];
++  const int tid = threadIdx.x, lane = tid & 31, col = lane & 15, half_wave = lane >> 4;
++  const int grp = blockIdx.x * 4 + tid / 32, n = grp * 16 + col;
++  const int m0 = blockIdx.y * 16, nb = K / 256, sk = blockIdx.z;
++  const int end = nb * (sk + 1) / gridDim.z;
++  constexpr int stride = Five ? 2816 : 2304;
++  float8_t acc{};
++  for (int kb = nb * sk / gridDim.z; kb < end; ++kb) {
++    const int m = tid / 8, b = tid % 8;
++    const auto* src = reinterpret_cast<const uint4*>(Xq + (m0 + m) * K + kb * 256 + b * 32);
++    int sum = 0;
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++      const uint4 x = src[i];
++      *reinterpret_cast<uint4*>(&sx[m][((2*b + i) ^ m) * 16]) = x;
++      sum = sudot4_ss_df2(x.x, 0x01010101, sum);
++      sum = sudot4_ss_df2(x.y, 0x01010101, sum);
++      sum = sudot4_ss_df2(x.z, 0x01010101, sum);
++      sum = sudot4_ss_df2(x.w, 0x01010101, sum);
++    }
++    const int row = tid & 15, ib = tid >> 4;
++    const float scale = Xs[(kb * 8 + ib) * M + m0 + row];
++    dx[ib][row & 1][row >> 1] = scale;
++    sums[b][m & 1][m >> 1] = static_cast<float>(sum);
++    __syncthreads();
++
++    if (grp * 16 < N) {
++      const uint8_t* tile = W + (static_cast<size_t>(grp) * nb + kb) * stride;
++      const __half2 dm = reinterpret_cast<const __half2*>(tile)[col];
++      const float d = __half2float(__low2half(dm)), dmin = __half2float(__high2half(dm));
++      const auto* scales = reinterpret_cast<const uint32_t*>(tile + 64) + col;
++      const uint32_t sc[3] = {scales[0], scales[16], scales[32]};
++      const auto* qs = reinterpret_cast<const uint4*>(tile + (Five ? 768 : 256));
++      union Frag { uint4 v; uint32_t u[4]; iq3_i8x16_t i; };
++      Frag high{};
++      if constexpr (Five) high.v = reinterpret_cast<const uint4*>(tile + 256)[lane];
++#pragma unroll
++      for (int j = 0; j < 8; ++j) {
++        Frag low, w;
++        low.v = qs[(j / 2) * 32 + lane];
++#pragma unroll
++        for (int i = 0; i < 4; ++i)
++          w.u[i] = verify_w2::affine_bytes<Five>(low.u[i], high.u[i], j);
++        uint8_t s, mm;
++        get_scale_min_k4(j, reinterpret_cast<const uint8_t*>(sc), s, mm);
++        const float ds = d * s, intercept = dmin * mm;
++        iq3_i8x16_t a0, a1;
++        iq3_i8_load_x_xor(sx, col, j, half_wave, a0, a1);
++        iq3_i32x8_t iv{};
++        iv = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, false, w.i, iv, false);
++        iv = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, false, iq3_i8_shfl_xor16(w.i), iv, false);
++#pragma unroll
++        for (int v = 0; v < 8; ++v)
++          acc[v] = fmaf(fmaf(ds, float(iv[v]), -intercept * sums[j][half_wave][v]),
++                        dx[j][half_wave][v], acc[v]);
++      }
++    }
++    if (kb + 1 < end) __syncthreads();
++  }
++  if (n < N) {
++#pragma unroll
++    for (int v = 0; v < 8; ++v)
++      Y[(sk * M + m0 + v * 2 + half_wave) * N + n] = acc[v];
++  }
++}
++template __global__ void affine_m16_kernel<false>(const uint8_t*, const int8_t*, const float*, float*, int, int, int);
++template __global__ void affine_m16_kernel<true>(const uint8_t*, const int8_t*, const float*, float*, int, int, int);
++
+ __global__ void __launch_bounds__(128, 3)
+ glimmer_wmma_iq3s_i8_kernel(
+     const uint8_t* __restrict__ W,
+diff --git a/engine/src/glimmer/hip/glimmer_verify_w2_gfx1101.hpp b/engine/src/glimmer/hip/glimmer_verify_w2_gfx1101.hpp
+index c5622168b..cb740389e 100644
+--- a/engine/src/glimmer/hip/glimmer_verify_w2_gfx1101.hpp
++++ b/engine/src/glimmer/hip/glimmer_verify_w2_gfx1101.hpp
+@@ -52,6 +52,13 @@
+ 
+ namespace strata::glimmer::df2_hip::verify_w2 {
+ 
++template<bool Five>
++VW2_HD constexpr uint32_t affine_bytes(uint32_t q, uint32_t hi, unsigned plane) {
++  const uint32_t lo = (q >> ((plane & 1) * 4)) & 0x0f0f0f0fu;
++  if constexpr (Five) return lo | (((hi >> plane) & 0x01010101u) << 4);
++  return lo;
++}
++
+ // --- Opt-in Env Selector: STRATA_GLIMMER_VERIFY_W2=0|1 (default: 0) ---
+ inline bool verify_w2_parse_env(const char* val) noexcept {
+   if (val == nullptr || val[0] == '\0') return false;
+diff --git a/engine/src/kfd_native/strata_glimmer_kfd.cpp b/engine/src/kfd_native/strata_glimmer_kfd.cpp
+index 516fc5062..324537a55 100644
+--- a/engine/src/kfd_native/strata_glimmer_kfd.cpp
++++ b/engine/src/kfd_native/strata_glimmer_kfd.cpp
+@@ -769,6 +769,9 @@ int main(int argc, char** argv) {
+     const auto* k_silu_b_f16  = reg.find("27silu_mul_batched_f16_kernelEPKfS4_PfPti.kd");
+     const auto* k_pack_tap    = reg.find("23df2_pack_tap_f16_kernelEPKfPtiii.kd");
+     const auto* k_qk_batched  = reg.find("34qknorm_rope_kvstore_batched_kernelEPfS3_PKfS5_S5_PtS6_iiiiiiffPKiS5_S5_i.kd");
++    const auto* k_aff4 = reg.find("affine_m16_kernelILb0E");
++    const auto* k_aff5 = reg.find("affine_m16_kernelILb1E");
++    if (!k_aff4 || !k_aff5) return 1;
+     const auto* k_wmma_q4k    = reg.find("20gemm_wmma_q4k_kernelILi1ELb1ELb0ELb1ELi128E");
+     const auto* k_wmma_q5k    = reg.find("31gemm_wmma_q5k_tile16_f16_kernelILi1E");
+     const auto* k_gemv_q4k_single   = reg.find("37glimmer_gemv_tile16_kquant_f16_kernelILi12ELi1E");
+@@ -2177,6 +2180,10 @@ int main(int argc, char** argv) {
+             r = HsacoRegistry::emit_kernel(
+                 dst_ib, arena, drv, *k_wmma_iq3s_i8, gx, gy, gz, 128u, 1u, 1u,
+                 WmmaIq3sI8Args{w_va, x_i8_va, x_sc_va, y_f32_va, M, N, K});
++        } else if ((qt == 12u || qt == 13u) && (K == Q || K == I)) {
++            r = HsacoRegistry::emit_kernel(
++                dst_ib, arena, drv, *(qt == 12u ? k_aff4 : k_aff5), gx, gy, gz, 128u, 1u, 1u,
++                WmmaIq3sI8Args{w_va, x_i8_va, x_sc_va, y_f32_va, M, N, K});
+         } else if (qt == 12u) {
+             r = HsacoRegistry::emit_kernel(
+                 dst_ib, arena, drv, *k_wmma_q4k, gx, gy, gz, 128u, 1u, 1u,
+@@ -2324,7 +2331,7 @@ int main(int argc, char** argv) {
+         if (tree_mode) {
+             const auto tk = tree_kv.gpu_va + 2 * l * tree_stride;
+             const auto tv = tk + tree_stride;
+-            const bool packed = lv.qt_o == 18u || lv.qt_o == 21u;
++            const bool packed = lv.qt_o != 14u;
+             if (tree32_mode) {
+                 if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree32_norm, 34u, 32u, 1u, 32u, 1u, 1u,
+                         TreeNorm32Args{d_q->gpu_va, d_k->gpu_va, d_v->gpu_va, lv.attn_q_norm, lv.attn_k_norm,
+@@ -2396,7 +2403,7 @@ int main(int argc, char** argv) {
+ 
+             if (l + 1 == L) cut_after_kv(cur_ib, kv16_post);
+             // Fused GQA-16 + Sigmoid Gate + packed INT8 quantize (0 k_quant_i8 launches, -52 barriers!)
+-            if (lv.qt_o == 18u || lv.qt_o == 21u) {
++            if (lv.qt_o != 14u) {
+                 (void)HsacoRegistry::emit_kernel(
+                     cur_ib, arena, drv, *k_gqa_fused, 32u, 16u, 1u, 32u, 1u, 1u,
+                     GqaAttnCausalGatedBatchedArgs{
+@@ -2442,7 +2449,7 @@ int main(int argc, char** argv) {
+         // Emit out_f16 ONLY when ffn_down is FP16-input (Q4_K/Q5_K/Q6_K), otherwise 0ull!
+         const char* gu_tag = "ffn_gu_other";
+         {
+-            const uint64_t gu_f16_va = (lv.qt_ffn_down == 18u || lv.qt_ffn_down == 21u) ? 0ull : d_xf16->gpu_va;
++            const uint64_t gu_f16_va = (lv.qt_ffn_down != 14u) ? 0ull : d_xf16->gpu_va;
+             const uint32_t gx_i = static_cast<uint32_t>((I + 63) / 64);
+             if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u) {
+                 gu_tag = "ffn_gu_xxs_xxs";
+@@ -2469,6 +2476,13 @@ int main(int argc, char** argv) {
+                 (void)HsacoRegistry::emit_kernel(
+                     cur_ib, arena, drv, *k_silu_b_f16, static_cast<uint32_t>((verify_m * I + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                     SiluMulBatchedF16Args{d_ffn_gate->gpu_va, d_ffn_up->gpu_va, 0ull, d_xf16->gpu_va, verify_m * I});
++                if (lv.qt_ffn_down != 14u) {
++                    cur_ib.emit_intra_chain_barrier();
++                    if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *k_quant_i8,
++                        (I + 127) / 128, verify_mu, 1, 32, 4, 1,
++                        QuantizeF16ToI8Args{d_xf16->gpu_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va, verify_m, I})) return 1;
++                    ++v16_kernels;
++                }
+                 ++v16_kernels;
+             }
+         }
+diff --git a/engine/src/kfd_native/tests/test_kfd_wave_abcd_ports.cpp b/engine/src/kfd_native/tests/test_kfd_wave_abcd_ports.cpp
+index 1df1b2b1f..f01a000db 100644
+--- a/engine/src/kfd_native/tests/test_kfd_wave_abcd_ports.cpp
++++ b/engine/src/kfd_native/tests/test_kfd_wave_abcd_ports.cpp
+@@ -60,6 +60,25 @@ void test_swa_2048_wrap_boundaries() {
+     }
+ }
+ 
++void test_affine_unpack() {
++    using namespace strata::glimmer::df2_hip::verify_w2;
++    for (unsigned plane = 0; plane < 8; ++plane) {
++        for (unsigned v = 0; v < 256; ++v) {
++            const uint32_t lo = v * 0x01010101u ^ 0xf0961ab7u;
++            const uint32_t hi = (255u - v) * 0x01010101u ^ 0x668804ffu;
++            const uint32_t q4 = affine_bytes<false>(lo, hi, plane);
++            const uint32_t q5 = affine_bytes<true>(lo, hi, plane);
++            for (unsigned j = 0; j < 4; ++j) {
++                unsigned byte = static_cast<uint8_t>(lo >> (8*j));
++                unsigned q = (plane % 2) ? byte / 16u : byte % 16u;
++                unsigned extra = ((hi >> (8*j)) & (1u << plane)) ? 16u : 0u;
++                KFD_CHECK(static_cast<uint8_t>(q4 >> (8*j)) == q);
++                KFD_CHECK(static_cast<uint8_t>(q5 >> (8*j)) == q + extra);
++            }
++        }
++    }
++}
++
+ void test_attention_split_ranges() {
+     using namespace strata::glimmer::df2_hip::verify_w2;
+     static_assert(attention_threads(511) == 32);
+@@ -836,6 +855,7 @@ void test_wave3_shared_row_lds_invariant() {
+ 
+ int main() {
+     test_swa_2048_wrap_boundaries();
++    test_affine_unpack();
+     test_attention_split_ranges();
+     test_shared_row_masked_v_64key_parity();
+     test_pf64_prefill_planner();
+@@ -854,6 +874,6 @@ int main() {
+     test_wave3_tree32_copy_branch_and_linear_guard();
+     test_wave3_tree32_vram_budget();
+     test_wave3_shared_row_lds_invariant();
+-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (19/19, 0 HIP, 0 ROCr)\n";
++    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (20/20, 0 HIP, 0 ROCr)\n";
+     return 0;
+ }

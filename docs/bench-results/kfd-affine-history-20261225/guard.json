@@ -1,0 +1,19 @@
+{
+  "verdict": "PASS",
+  "records": [
+    {
+      "verdict": "PASS",
+      "reasons": [
+        "All KLD, Needle, and 0-SSD gates passed"
+      ],
+      "kld": 0.0,
+      "needle_passed": 3,
+      "needle_total": 3,
+      "ppl_delta_pct": null,
+      "swap_in_delta": 0,
+      "swap_out_delta": 0,
+      "os_tag": "Linux-ROCm10.2-headless",
+      "context_len": "4096"
+    }
+  ]
+}

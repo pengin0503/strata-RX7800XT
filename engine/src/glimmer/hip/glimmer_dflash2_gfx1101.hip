@@ -143,22 +143,31 @@ __device__ __forceinline__ half16_t dequant_q4k_16(
   return b;
 }
 
-// Helper: dequantize 16 Q4_K weights from preloaded uint4 (0 global loads!)
-__device__ __forceinline__ half16_t dequant_q4k_16_u4(
-    uint4 q16, float d_sc, float dm_m, int hi_nibble) {
-  half16_t b;
+// Unpack four quant codes at once. Preserve the FP32 affine FMA and
+// the single final round-to-nearest used by both target and draft.
+template<bool Five>
+__device__ __forceinline__ half16_t dequant_affine_16(
+    uint4 q16, uint4 hi, float ds, float dm, unsigned plane) {
   const uint32_t words[4] = {q16.x, q16.y, q16.z, q16.w};
+  const uint32_t highs[4] = {hi.x, hi.y, hi.z, hi.w};
+  half16_t out;
 #pragma unroll
   for (int w = 0; w < 4; ++w) {
-    uint32_t q4 = words[w];
-    if (hi_nibble) q4 >>= 4;
+    uint32_t packed = verify_w2::affine_bytes<Five>(words[w], highs[w], plane);
+    // Prevent LLVM from sinking the mask into four independent bit extracts.
+    asm("" : "+v"(packed));
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const float qv = static_cast<float>((q4 >> (8 * j)) & 0x0FU);
-      b[w * 4 + j] = static_cast<_Float16>(fmaf(d_sc, qv, -dm_m));
+      const float q = static_cast<float>(static_cast<uint8_t>(packed >> (8 * j)));
+      out[4*w + j] = static_cast<_Float16>(fmaf(ds, q, -dm));
     }
   }
-  return b;
+  return out;
+}
+
+__device__ __forceinline__ half16_t dequant_q4k_16_u4(
+    uint4 q16, float d_sc, float dm_m, int hi_nibble) {
+  return dequant_affine_16<false>(q16, {}, d_sc, dm_m, hi_nibble);
 }
 
 // S11P43 Track 4: Packed FP16x2 Q4_K dequant from preloaded uint4 (0 global loads).
@@ -13957,22 +13966,6 @@ void launch_gemm_wmma_iq3s_tile16_f16(
 // (Lean Theorems 205, 206, 207 — 0 B extra VRAM, 100% coalesced uint4 loads)
 // ============================================================================
 
-__device__ __forceinline__ half16_t dequant_q5k_16_u4(
-    uint4 q16, uint4 qh16, float ds, float dm, int sub32, uint8_t hm_bit) {
-  union { uint4 u; uint8_t b[16]; } qu, hu;
-  qu.u = q16;
-  hu.u = qh16;
-  half16_t out;
-#pragma unroll
-  for (int i = 0; i < 16; ++i) {
-    const uint32_t ql = sub32 ? (static_cast<uint32_t>(qu.b[i]) >> 4)
-                              : (static_cast<uint32_t>(qu.b[i]) & 0x0FU);
-    const uint32_t q5 = ql | ((hu.b[i] & hm_bit) ? 16U : 0U);
-    out[i] = static_cast<_Float16>(fmaf(ds, static_cast<float>(q5), -dm));
-  }
-  return out;
-}
-
 __device__ __forceinline__ half16_t dequant_q6k_16_u4(
     uint4 ql16, uint4 qh16, float ds, int ql_shift, int qh_shift) {
   union { uint4 u; uint8_t b[16]; } lu, hu;
@@ -14063,8 +14056,8 @@ __global__ void __launch_bounds__(128) gemm_wmma_q5k_tile16_f16_kernel(
         get_scale_min_k4(2 * j64 + 1, sc_ptr, sc1, m1);
 
         {
-          const half16_t b_own = dequant_q5k_16_u4(
-              q16, qh_u4, d * sc0, dmin * m0, 0, static_cast<uint8_t>(1U << (2 * j64)));
+          const half16_t b_own = dequant_affine_16<true>(
+              q16, qh_u4, d * sc0, dmin * m0, 2 * j64);
           const half16_t b_oth = shfl_xor16_half16(b_own);
           if constexpr (kStageX) {
             const int kc0 = (j64 * 64) >> 3;
@@ -14089,8 +14082,8 @@ __global__ void __launch_bounds__(128) gemm_wmma_q5k_tile16_f16_kernel(
           }
         }
         {
-          const half16_t b_own = dequant_q5k_16_u4(
-              q16, qh_u4, d * sc1, dmin * m1, 1, static_cast<uint8_t>(1U << (2 * j64 + 1)));
+          const half16_t b_own = dequant_affine_16<true>(
+              q16, qh_u4, d * sc1, dmin * m1, 2 * j64 + 1);
           const half16_t b_oth = shfl_xor16_half16(b_own);
           if constexpr (kStageX) {
             const int kc0 = (j64 * 64 + 32) >> 3;
@@ -14345,8 +14338,8 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q5k
           const uint8_t m0  = static_cast<uint8_t>((m_w >> sh) & 0xFFu);
           const uint8_t m1  = static_cast<uint8_t>((m_w >> (sh + 8)) & 0xFFu);
           {
-            const half16_t b_own = dequant_q5k_16_u4(
-                q16, qh_u4, d * sc0, dmin * m0, 0, static_cast<uint8_t>(1U << (2 * j64)));
+            const half16_t b_own = dequant_affine_16<true>(
+                q16, qh_u4, d * sc0, dmin * m0, 2 * j64);
             const half16_t b_oth = shfl_xor16_half16(b_own);
             const half16_t b0 = is_hi ? b_oth : b_own;
             const half16_t b1 = is_hi ? b_own : b_oth;
@@ -14360,8 +14353,8 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q5k
             }
           }
           {
-            const half16_t b_own = dequant_q5k_16_u4(
-                q16, qh_u4, d * sc1, dmin * m1, 1, static_cast<uint8_t>(1U << (2 * j64 + 1)));
+            const half16_t b_own = dequant_affine_16<true>(
+                q16, qh_u4, d * sc1, dmin * m1, 2 * j64 + 1);
             const half16_t b_oth = shfl_xor16_half16(b_own);
             const half16_t b0 = is_hi ? b_oth : b_own;
             const half16_t b1 = is_hi ? b_own : b_oth;
@@ -14718,11 +14711,11 @@ glimmer_gemv_tile16_kquant_f16_kernel(
         uint8_t sc0, m0, sc1, m1;
         get_scale_min_k4(2 * j64, sc_ptr, sc0, m0);
         get_scale_min_k4(2 * j64 + 1, sc_ptr, sc1, m1);
-        const half16_t w0 = dequant_q5k_16_u4(
-            q16, qh_u4, d * sc0, dmin * m0, 0, static_cast<uint8_t>(1U << (2 * j64)));
+        const half16_t w0 = dequant_affine_16<true>(
+            q16, qh_u4, d * sc0, dmin * m0, 2 * j64);
         acc = fdot2_h16_ptr(w0, X + k_base + j64 * 64 + k_off, acc);
-        const half16_t w1 = dequant_q5k_16_u4(
-            q16, qh_u4, d * sc1, dmin * m1, 1, static_cast<uint8_t>(1U << (2 * j64 + 1)));
+        const half16_t w1 = dequant_affine_16<true>(
+            q16, qh_u4, d * sc1, dmin * m1, 2 * j64 + 1);
         acc = fdot2_h16_ptr(w1, X + k_base + j64 * 64 + 32 + k_off, acc);
       }
     }
@@ -14975,8 +14968,8 @@ __device__ __forceinline__ float8_t gemm_wmma_tile16_f16_splitk_1wave_accum(
           get_scale_min_k4(2 * j64, sc_ptr, sc0, m0);
           get_scale_min_k4(2 * j64 + 1, sc_ptr, sc1, m1);
           {
-            const half16_t b_own = dequant_q5k_16_u4(
-                q16, qh_u4, d * sc0, dmin * m0, 0, static_cast<uint8_t>(1U << (2 * j64)));
+            const half16_t b_own = dequant_affine_16<true>(
+                q16, qh_u4, d * sc0, dmin * m0, 2 * j64);
             const half16_t b_oth = shfl_xor16_half16(b_own);
             const int k_sub = k_base + j64 * 64;
             const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_sub);
@@ -14985,8 +14978,8 @@ __device__ __forceinline__ float8_t gemm_wmma_tile16_f16_splitk_1wave_accum(
             acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, is_hi ? b_own : b_oth, acc);
           }
           {
-            const half16_t b_own = dequant_q5k_16_u4(
-                q16, qh_u4, d * sc1, dmin * m1, 1, static_cast<uint8_t>(1U << (2 * j64 + 1)));
+            const half16_t b_own = dequant_affine_16<true>(
+                q16, qh_u4, d * sc1, dmin * m1, 2 * j64 + 1);
             const half16_t b_oth = shfl_xor16_half16(b_own);
             const int k_sub = k_base + j64 * 64 + 32;
             const half16_t a0 = load_a_frag_global(X, lane16, M, K, k_sub);

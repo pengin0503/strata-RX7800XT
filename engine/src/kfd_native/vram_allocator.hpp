@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../glimmer/hip/glimmer_suffix_frontier.hpp"
 #include "kfd_error.hpp"
 #include "kfd_ioctl_abi.hpp"
 
@@ -46,7 +47,8 @@ struct alignas(64) GttControlSlot {
     int32_t  gpu_tree_depth[16]{};
     uint16_t gpu_tree_masks[16]{};
     uint8_t  gpu_tree_parent[16]{};
-    uint32_t gpu_tree_meta[4]{}; // [num_nodes, primary_len, has_tree_mask, reserved]
+    uint32_t gpu_tree_meta[4]{}; // [num_nodes, primary_len, has_tree_mask, injected node mask]
+    glimmer::df2_hip::SuffixProposal suffix{};
 };
 static_assert(sizeof(GttControlSlot) <= 4096);
 static_assert(alignof(GttControlSlot) == 64);

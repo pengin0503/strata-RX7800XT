@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -199,7 +200,7 @@ struct HistoryMatch {
 
 struct ArbitratorConfig {
     uint32_t min_match_len{4u};
-    uint32_t max_match_len{12u};
+    uint32_t max_match_len{32u};
     uint32_t max_copy_horizon{15u};
     int32_t  mask_token_id{201818};
     float    ema_alpha{0.20f};
@@ -207,7 +208,7 @@ struct ArbitratorConfig {
     uint32_t base_cooldown_rounds{2u};
     uint32_t max_cooldown_rounds{8u};
     uint32_t strong_copy_match_len{6u};
-    float    min_agreement_rate{0.50f};
+    float    min_agreement_rate{0.60f};
     float    ev_margin_for_skip{0.05f};
 };
 
@@ -223,6 +224,7 @@ struct RoundOutcome {
     DraftMode mode{DraftMode::NeuralOnly};
     uint32_t  match_len{0};
     int32_t   accepted_len{1};
+    uint32_t  confirmed_distance{0};
     int32_t   first_target_tok{0};
     int32_t   copy_next_tok{-1};
     int32_t   neural_next_tok{-1};
@@ -255,43 +257,74 @@ struct ArbitratorStats {
     uint32_t cooldown_remaining{0};
 };
 
+// One link per committed token. Store one-based end positions so zero is
+// an empty bucket and the match's successor starts at exactly 'end'.
+class OnlineSuffixIndex {
+    struct Entry { int32_t token; uint32_t prev; };
+    std::vector<Entry> entries_;
+    std::vector<uint32_t> heads_;
+
+public:
+    explicit OnlineSuffixIndex(size_t capacity = 0)
+        : heads_(std::bit_ceil(std::clamp<size_t>(capacity, 1024, 65536))) {
+        entries_.reserve(capacity);
+    }
+
+    void append(int32_t token) {
+        entries_.push_back({token, 0});
+        const auto n = static_cast<uint32_t>(entries_.size());
+        if (n < 4u) return;
+        uint32_t key = 0;
+        for (uint32_t i = n - 4; i < n; ++i)
+            key = (key ^ static_cast<uint32_t>(entries_[i].token)) * 16777619u;
+        auto& head = heads_[(key ^ (key >> 16)) & (heads_.size() - 1u)];
+        entries_.back().prev = head;
+        head = n;
+    }
+
+    [[nodiscard]] HistoryMatch find(const ArbitratorConfig& cfg, uint32_t preferred = 0) const noexcept {
+        HistoryMatch best{};
+        const auto n = static_cast<uint32_t>(entries_.size());
+        if (n < 5) return best;
+        const uint32_t min_len = std::max(4u, cfg.min_match_len);
+        // Recheck the last verified continuation even if a repeated phrase
+        // has pushed it out of the bounded chain. Prefer it on equal length.
+        auto consider = [&](uint32_t end) {
+            uint32_t len = 0;
+            while (len < std::min(end, cfg.max_match_len) &&
+                   entries_[end - 1 - len].token == entries_[n - 1 - len].token) ++len;
+            if (len >= min_len && len > best.match_len) {
+                best.match_len = len;
+                best.recency_dist = n - end;
+            }
+        };
+        if (preferred && preferred < n) consider(n - preferred);
+        uint32_t end = entries_.back().prev;
+        // Identical boilerplate may hide a much longer match several hundred
+        // records back. Cap traversal independent of the total context.
+        constexpr unsigned kChainLimit = 512;
+        for (unsigned hop = 0; end && hop < kChainLimit && best.match_len < cfg.max_match_len; ++hop) {
+            consider(end);
+            end = entries_[end - 1].prev;
+        }
+        if (best.match_len == 0) return best;
+        best.found = true;
+        best.avail_len = std::min({15u, cfg.max_copy_horizon, best.recency_dist});
+        best.block[0] = entries_.back().token;
+        for (uint32_t i = 0; i < 15; ++i)
+            best.block[i + 1] = i < best.avail_len
+                ? entries_[n - best.recency_dist + i].token : cfg.mask_token_id;
+        return best;
+    }
+};
+
 class HybridDraftArbitrator {
 public:
     explicit HybridDraftArbitrator(ArbitratorConfig cfg = {}) noexcept : cfg_(cfg) {}
 
-    [[nodiscard]] HistoryMatch find_best_match(
-        std::span<const int32_t> history, int32_t anchor_tok) const noexcept {
-        HistoryMatch best{};
-        const size_t n = history.size();
-        if (n < static_cast<size_t>(cfg_.min_match_len) + 2u) return best;
-        const uint32_t max_k = std::min<uint32_t>(cfg_.max_match_len, static_cast<uint32_t>(n - 2u));
-        for (uint32_t k = max_k; k >= cfg_.min_match_len; --k) {
-            for (size_t i = n - static_cast<size_t>(k) - 1u; i-- > 0u; ) {
-                bool eq = true;
-                for (uint32_t j = 0u; j < k; ++j) {
-                    if (history[i + j] != history[n - k + j]) { eq = false; break; }
-                }
-                if (eq && i + k < n) {
-                    best.found = true;
-                    best.match_len = k;
-                    const size_t avail = std::min<size_t>(cfg_.max_copy_horizon, n - (i + k));
-                    best.avail_len = static_cast<uint32_t>(avail);
-                    best.recency_dist = static_cast<uint32_t>(n - (i + k));
-                    best.block[0] = anchor_tok;
-                    for (size_t m = 0u; m < avail; ++m) best.block[1u + m] = history[i + k + m];
-                    for (size_t m = avail; m < 15u; ++m) best.block[1u + m] = cfg_.mask_token_id;
-                    return best;
-                }
-            }
-            if (k == cfg_.min_match_len) break;
-        }
-        return best;
-    }
-
-    [[nodiscard]] ArbitratorDecision decide(
-        std::span<const int32_t> history, int32_t anchor_tok) const noexcept {
+    [[nodiscard]] ArbitratorDecision decide(const OnlineSuffixIndex& history) const noexcept {
         ArbitratorDecision dec{};
-        dec.match = find_best_match(history, anchor_tok);
+        dec.match = history.find(cfg_, confirmed_distance_);
         if (!dec.match.found) {
             dec.mode = DraftMode::NeuralOnly;
             return dec;
@@ -315,9 +348,15 @@ public:
             ? (static_cast<float>(stats_.next_tok_agree_cnt) / static_cast<float>(stats_.next_tok_agree_total))
             : 1.0f;
 
-        if (dec.match.avail_len >= 2u &&
-            agree_rate >= cfg_.min_agreement_rate &&
-            dec.est_copy_tok_per_ms >= dec.est_neural_tok_per_ms * (1.0f + cfg_.ev_margin_for_skip)) {
+        // A winning graft supplies stronger local evidence than aggregate
+        // draft agreement. Require a full block of matching history before
+        // trusting it over the neural estimate, and always respect cooldown.
+        const bool continuing = dec.match.match_len >= 16u &&
+            dec.match.recency_dist == confirmed_distance_ && dec.match.avail_len == 15u;
+        const bool efficient = agree_rate >= cfg_.min_agreement_rate &&
+            dec.est_copy_tok_per_ms >= dec.est_neural_tok_per_ms * (1.0f + cfg_.ev_margin_for_skip);
+        if (dec.match.match_len >= cfg_.strong_copy_match_len && dec.match.avail_len >= 4u &&
+            (continuing || efficient)) {
             dec.mode = DraftMode::CopyOnly;
         } else {
             dec.mode = DraftMode::HybridMerge;
@@ -335,6 +374,7 @@ public:
 
     void record_outcome(const RoundOutcome& out, bool followed_copy_branch = false) noexcept {
         const float a = cfg_.ema_alpha;
+        confirmed_distance_ = out.confirmed_distance;
         ++stats_.total_rounds;
         if (out.match_len > 0u) {
             stats_.sum_match_len += out.match_len;
@@ -385,6 +425,7 @@ public:
 private:
     ArbitratorConfig cfg_{};
     ArbitratorStats  stats_{};
+    uint32_t confirmed_distance_{};
 };
 
 } // namespace strata::kfd

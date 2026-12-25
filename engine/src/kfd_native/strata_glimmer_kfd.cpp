@@ -921,7 +921,6 @@ int main(int argc, char** argv) {
     // 4. Upload all 52 layers + output_norm + output.weight directly to RX 7800 XT VRAM via ReBAR
     std::vector<LayerVram> layers(L);
     uint64_t total_weight_bytes = tok_embd_buf->size;
-    uint64_t max_repack_bytes = 0;
 
     auto require_tv = [&](const std::string& name) -> const loader::LoadedTensorView* {
         const auto* tv = wmap.find(name);
@@ -993,8 +992,6 @@ int main(int argc, char** argv) {
         lv.w_ffn_up   = slab->gpu_va + o_fu; lv.qt_ffn_up   = static_cast<uint32_t>(t_fu->ggml_type); lv.sz_ffn_up   = t_fu->byte_size;
         lv.w_ffn_down = slab->gpu_va + o_fd; lv.qt_ffn_down = static_cast<uint32_t>(t_fd->ggml_type); lv.sz_ffn_down = t_fd->byte_size;
 
-        max_repack_bytes = std::max({max_repack_bytes, lv.sz_q, lv.sz_k, lv.sz_v, lv.sz_gate,
-                                     lv.sz_o, lv.sz_ffn_gate, lv.sz_ffn_up, lv.sz_ffn_down});
         total_weight_bytes += slab->size;
     }
 
@@ -1020,7 +1017,6 @@ int main(int argc, char** argv) {
               << " packets=" << sdma_snap.copy_packets
               << " stalls=" << sdma_snap.ring_stalls
               << " peak_staging=" << (sdma_snap.peak_staging_bytes >> 20) << " MiB\n";
-    max_repack_bytes = std::max(max_repack_bytes, t_out_w->byte_size);
     total_weight_bytes += out_norm_buf->size + out_w_buf->size;
 
     // 5. Allocate KV caches (FP16 for both SWA [ar=2048] and Global [ctx_len])
@@ -1171,9 +1167,9 @@ int main(int argc, char** argv) {
     }();
     if (!skip_repack) {
         auto t_rp0 = std::chrono::steady_clock::now();
-        auto tmp_rp = drv.alloc_buffer(MemoryDomain::VramData, max_repack_bytes, false);
+        auto tmp_rp = drv.alloc_buffer(MemoryDomain::VramData, kRepackBytes, false);
         if (!tmp_rp) {
-            std::cerr << "[FAIL] Temp repack VRAM alloc failed (" << (max_repack_bytes >> 20) << " MiB)\n";
+            std::cerr << "[FAIL] Temp repack VRAM alloc failed (" << (kRepackBytes >> 20) << " MiB)\n";
             return 1;
         }
         uint32_t rp_seq = 0, sdma_seq = staging.last_submitted_seq();
@@ -1188,32 +1184,32 @@ int main(int argc, char** argv) {
             else if (qt == 14u) rk = k_rep_q6k;
             else return true;
 
-            arena.reset();
-            rp_ib.size_dw = 0u;
-            rp_ib.emit_intra_chain_barrier(); // Invalidate GLK/GLV before reading freshly packed kernarg
-            const uint32_t ng = static_cast<uint32_t>((N + 15) / 16);
-            const uint32_t nb = static_cast<uint32_t>(K >> 8);
-            auto er = HsacoRegistry::emit_kernel(
-                rp_ib, arena, drv, *rk, ng, nb, 1u, 16u, 1u, 1u,
-                RepackTile16Args{w_va, tmp_rp->gpu_va, N, static_cast<int32_t>(nb)});
-            if (!er) return false;
-            rp_ib.finalize();
-            cq_ring.submit_ib_step(rp_ib, fence_va, ++rp_seq, false);
-            if (!spin_wait_gtt_seq(&slot->seq_verify_done, rp_seq, 50'000'000u)) return false;
+            const uint32_t batch = repack_batch_rows(bytes, N);
+            if (N <= 0 || !batch || K <= 0 || K % 256) return false;
+            const auto nb = static_cast<uint32_t>(K / 256);
+            const uint64_t row_bytes = bytes / N;
+            for (uint32_t row = 0; row < static_cast<uint32_t>(N); row += batch) {
+                const auto rows = std::min(batch, static_cast<uint32_t>(N) - row);
+                const uint64_t start = w_va + row * row_bytes;
+                arena.reset();
+                rp_ib.size_dw = 0u;
+                rp_ib.emit_intra_chain_barrier();
+                if (!HsacoRegistry::emit_kernel(
+                        rp_ib, arena, drv, *rk, rows / 16, nb, 1u, 16u, 1u, 1u,
+                        RepackTile16Args{start, tmp_rp->gpu_va, static_cast<int32_t>(rows), static_cast<int32_t>(nb)}))
+                    return false;
+                rp_ib.finalize();
+                cq_ring.submit_ib_step(rp_ib, fence_va, ++rp_seq, false);
+                if (!spin_wait_gtt_seq(&slot->seq_verify_done, rp_seq, 50'000'000u)) return false;
 
-            // Copy repacked weight back in-place using SDMA v6 (chunked <= 512 MiB)
-            uint32_t spkts[64]{};
-            sdma6::CommandWriter sw{spkts, 64, 0};
-            uint64_t rem = bytes, cur = 0;
-            while (rem > 0) {
-                const uint32_t chunk = static_cast<uint32_t>(std::min<uint64_t>(rem, 256ull << 20));
-                sw.copy_linear(tmp_rp->gpu_va + cur, w_va + cur, chunk);
-                cur += chunk;
-                rem -= chunk;
+                uint32_t spkts[16]{};
+                sdma6::CommandWriter sw{spkts, 16, 0};
+                sw.copy_linear(tmp_rp->gpu_va, start, static_cast<uint32_t>(rows * row_bytes));
+                sw.fence32(sdma_fva, ++sdma_seq);
+                sdma_ring.submit_dwords(spkts, sw.count_dw);
+                if (!spin_wait_gtt_seq(&slot->seq_ctx_done, sdma_seq, 50'000'000u)) return false;
             }
-            sw.fence32(sdma_fva, ++sdma_seq);
-            sdma_ring.submit_dwords(spkts, sw.count_dw);
-            return spin_wait_gtt_seq(&slot->seq_ctx_done, sdma_seq, 50'000'000u);
+            return true;
         };
 
         for (uint32_t l = 0; l < L; ++l) {
@@ -2584,7 +2580,7 @@ int main(int argc, char** argv) {
             inject_rows.capacity_dw -= commit.size_dw;
             commit.emit_intra_chain_barrier();
         }
-        if (!df2_engine.build_ibs(reg, arena, attn_threads, df2_shortlist, tree_mode ? &commit : nullptr, profile_df2)) return 1;
+        if (!df2_engine.build_ibs(reg, arena, attn_threads, df2_shortlist, tree_mode ? &commit : nullptr, profile_df2, tree32_mode)) return 1;
         if (tree_mode) commit.finalize();
         if (tree_mode && row_prefill) inject_rows.size_dw = commit.size_dw - inject_rows.size_dw;
     }
@@ -2846,10 +2842,9 @@ int main(int argc, char** argv) {
         // Pure 0-HIP / 0-ROCr DFlash-2 Speculative Decode with Wave B Dynamic 48K Shortlist,
         // Wave C Adaptive Tree + Hybrid HistoryCopy/Neural Arbitrator, and ACE Context Overlap!
         df2_engine.update_shortlist_prompt(prompt_ids);
-        std::vector<int32_t> history;
-        history.reserve(prompt_ids.size() + static_cast<size_t>(max_tokens) + 16);
-        history.insert(history.end(), prompt_ids.begin(), prompt_ids.end());
-        history.push_back(next_tok);
+        OnlineSuffixIndex history(prompt_ids.size() + static_cast<size_t>(max_tokens));
+        for (int32_t t : prompt_ids) history.append(t);
+        history.append(next_tok);
 
         HybridDraftArbitrator arb{};
         uint32_t last_ctx_seq = 0u; // prefill already committed synchronously
@@ -2862,13 +2857,22 @@ int main(int argc, char** argv) {
 
         while (static_cast<int>(gen_ids.size()) < max_tokens && !finished()) {
             // 1. Wave C Hybrid Arbitration (CopyOnly / HybridMerge / NeuralOnly, zero input-name checks)
-            const ArbitratorDecision dec = arb.decide(history, anchor_tok);
+            const ArbitratorDecision dec = arb.decide(history);
             const bool copy_only = (dec.mode == DraftMode::CopyOnly);
             double round_draft_ms = 0.0;
             if (copy_only) {
                 if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
                 for (int m = 0; m < 16; ++m) slot->btoks[m] = dec.match.block[m];
             } else {
+                auto& suffix = slot->suffix;
+                suffix.length = tree_mode && !linear_tree && !tree32_mode && dec.mode == DraftMode::HybridMerge
+                    ? dec.match.avail_len : 0u;
+                if (suffix.length) {
+                    std::copy_n(dec.match.block + 1, suffix.length, suffix.tokens);
+                    const bool strong = dec.match.match_len >= 6u;
+                    suffix.score = strong ? 0.55f : 0.20f;
+                    suffix.decay = strong ? 0.90f : 0.70f;
+                }
                 const double d_ms = df2_engine.run_draft16(last_ctx_seq, pos, anchor_tok);
                 if (d_ms < 0.0) return 1;
                 round_draft_ms = d_ms;
@@ -2880,7 +2884,7 @@ int main(int argc, char** argv) {
             }
 
             df2_tree::TreeSpec16 tree{};
-            AdaptiveTreeSpec16 adaptive_tree{};
+            uint32_t injected_mask = 0;
             AdaptiveTreeSpec32 adaptive_tree32{};
             if (tree_mode) {
                 const std::span<const int32_t> copy_suffix =
@@ -2898,8 +2902,12 @@ int main(int argc, char** argv) {
                 } else if (copy_only || linear_tree) {
                     tree = df2_tree::build_chain_tree16(anchor_tok, slot->btoks + 1);
                     publish_tree(tree);
-                } else if (df2_engine.uses_gpu_adaptive_tree() && copy_suffix.empty() &&
-                           slot->gpu_tree_meta[0] >= 1u && slot->gpu_tree_meta[0] <= df2_tree::kMaxTreeNodes) {
+                } else {
+                    if (!slot->gpu_tree_meta[0] || slot->gpu_tree_meta[0] > df2_tree::kMaxTreeNodes) {
+                        std::cerr << "[FAIL] Invalid GPU tree size\n";
+                        return 1;
+                    }
+                    injected_mask = slot->gpu_tree_meta[3];
                     tree.num_nodes = slot->gpu_tree_meta[0];
                     for (uint32_t i = 0u; i < tree.num_nodes; ++i) {
                         tree.tokens[i] = slot->gpu_tree_tokens[i];
@@ -2907,15 +2915,6 @@ int main(int argc, char** argv) {
                         tree.depth[i]  = static_cast<uint8_t>(slot->gpu_tree_depth[i]);
                         tree.ancestor_mask[i] = slot->gpu_tree_masks[i];
                     }
-                    publish_tree(tree);
-                } else {
-                    AdaptiveTreeConfig tcfg{};
-                    tcfg.node_budget = df2_tree::kMaxTreeNodes;
-                    tcfg.chain_ema_threshold = 5.0f;
-                    adaptive_tree = build_adaptive_tree<16u>(
-                        anchor_tok, std::span<const int32_t>(slot->draft_toks + 1, 15u),
-                        slot->top_ids, slot->top_scores, 15u, arb.neural_accept_ema(), tcfg, copy_suffix);
-                    tree = to_legacy_tree16(adaptive_tree);
                     publish_tree(tree);
                 }
             }
@@ -2949,12 +2948,17 @@ int main(int argc, char** argv) {
             bool round_branch_hit = false;
             bool followed_copy_branch = false;
             double round_commit_ms = 0.0;
+            const auto committed_count = [&](int count) {
+                count = std::min(count, max_tokens - static_cast<int>(gen_ids.size()));
+                return chat ? static_cast<int>(SpecialTokens::through_stop(
+                    std::span(output, static_cast<size_t>(count)))) : count;
+            };
             if (tree_mode) {
                 if (tree32_mode) {
                     path32 = verify_adaptive_tree32_greedy(
                         adaptive_tree32, std::span<const int32_t>(tree32_slot->argmax, 32u));
-                    acc = static_cast<int>(path32.accepted_len);
                     output = path32.accepted_tokens.data();
+                    acc = committed_count(static_cast<int>(path32.accepted_len));
                     for (int i = 0; i < acc; ++i) {
                         const uint8_t nid = path32.accepted_node_indices[static_cast<size_t>(i)];
                         tree32_slot->accepted_node_indices[static_cast<size_t>(i)] = nid;
@@ -2974,8 +2978,8 @@ int main(int argc, char** argv) {
                     }
                 } else {
                     path = df2_tree::verify_zero_entropy_tree16_greedy(tree, slot->argmax);
-                    acc = static_cast<int>(path.accepted_len);
                     output = path.accepted_tokens.data();
+                    acc = committed_count(static_cast<int>(path.accepted_len));
                     for (int i = 0; i < acc; ++i)
                         slot->accepted[i] = path.accepted_node_indices[static_cast<size_t>(i)];
                     if (!copy_only) {
@@ -2984,22 +2988,19 @@ int main(int argc, char** argv) {
                             if (tree.tokens[nid] != slot->draft_toks[i]) {
                                 round_branch_hit = true;
                             }
-                            if (nid < adaptive_tree.num_nodes && adaptive_tree.is_copy_branch[nid]) {
+                            if ((injected_mask >> nid) & 1u) {
                                 followed_copy_branch = true;
                             }
                         }
                         if (round_branch_hit) ++branch_hits;
                     }
                 }
-                if (chat) acc = static_cast<int>(SpecialTokens::through_stop(
-                    std::span(output, static_cast<size_t>(acc))));
                 const auto commit_start = std::chrono::steady_clock::now();
                 if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
                 last_ctx_seq = 0;
-                const int32_t capped_acc = std::min(acc, max_tokens - static_cast<int>(gen_ids.size()));
-                if (cold && !evict_before_store(pos + capped_acc)) return 1;
-                slot->accepted_len = capped_acc;
-                if (tree32_mode) tree32_slot->accepted_len = capped_acc;
+                if (cold && !evict_before_store(pos + acc)) return 1;
+                slot->accepted_len = acc;
+                if (tree32_mode) tree32_slot->accepted_len = acc;
                 std::atomic_thread_fence(std::memory_order_release);
                 cq_ring.submit_ib_step(commit, fence_va, ++step_seq, false);
                 if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
@@ -3011,14 +3012,19 @@ int main(int argc, char** argv) {
                 sum_commit_ms += round_commit_ms;
             } else {
                 while (acc < 16 && slot->argmax[acc - 1] == slot->btoks[acc]) ++acc;
-                if (chat) acc = static_cast<int>(SpecialTokens::through_stop(
-                    std::span(output, static_cast<size_t>(acc))));
+                acc = committed_count(acc);
             }
             RoundOutcome outcome{};
             outcome.mode = dec.mode;
             outcome.match_len = dec.match.match_len;
             outcome.accepted_len = acc;
-            outcome.first_target_tok = slot->argmax[0];
+            outcome.first_target_tok = output[0];
+            const int observed = std::min(acc, 15);
+            if ((followed_copy_branch || copy_only) && observed >= 4 &&
+                static_cast<uint32_t>(observed) <= dec.match.avail_len &&
+                std::equal(output, output + observed, dec.match.block + 1)) {
+                outcome.confirmed_distance = dec.match.recency_dist;
+            }
             outcome.copy_next_tok = (dec.match.found && dec.match.avail_len > 0u) ? dec.match.block[1] : -1;
             outcome.neural_next_tok = copy_only ? -1 : slot->draft_toks[1];
             outcome.draft_ms = round_draft_ms;
@@ -3027,10 +3033,9 @@ int main(int argc, char** argv) {
             outcome.branch_hit = round_branch_hit;
             arb.record_outcome(outcome, followed_copy_branch);
 
-            acc = std::min(acc, max_tokens - static_cast<int>(gen_ids.size()));
             for (int m = 0; m < acc; ++m) {
                 gen_ids.push_back(output[m]);
-                history.push_back(output[m]);
+                history.append(output[m]);
             }
             pos += acc;
             anchor_tok = output[acc - 1];

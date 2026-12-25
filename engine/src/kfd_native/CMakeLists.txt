@@ -90,22 +90,7 @@ if(STRATA_BUILD_OFFLINE_HSACO)
   foreach(_src IN LISTS _hip_sources)
     get_filename_component(_stem "${_src}" NAME_WE)
     set(_out "${_hsaco_dir}/${_stem}.gfx1101.hsaco")
-    set(_verify_headers "")
-    if(_stem MATCHES "^glimmer_(dflash2|e2e)_gfx1101$")
-      list(APPEND _verify_headers "${_glimmer_dir}/hip/glimmer_device_common.cuh")
-    endif()
-    if(_stem STREQUAL "glimmer_dflash2_gfx1101")
-      list(APPEND _verify_headers
-        "${_glimmer_dir}/hip/glimmer_rdna3_isa_asm_gfx1101.hpp"
-        "${_glimmer_dir}/hip/glimmer_verify_w2_gfx1101.hpp"
-        "${_glimmer_dir}/hip/glimmer_pf64_batch_gfx1101.hpp"
-        "${_glimmer_dir}/hip/glimmer_df2_wave_b_gfx1101.hpp")
-    elseif(_stem STREQUAL "glimmer_attention_gfx1101")
-      list(APPEND _verify_headers
-        "${_glimmer_dir}/hip/glimmer_shared_row_attn_gfx1101.hpp"
-        "${_glimmer_dir}/hip/glimmer_global_kv_2bit_gfx1101.hpp"
-        "${_glimmer_dir}/hip/glimmer_tree32_gfx1101.hpp")
-    endif()
+    # In HIP device-only mode the driver ignores -MF. Ask the device frontend directly.
     add_custom_command(
       OUTPUT "${_out}"
       COMMAND "${STRATA_OFFLINE_HIPCLANG}"
@@ -118,8 +103,10 @@ if(STRATA_BUILD_OFFLINE_HSACO)
         -DSTRATA_NATIVE_KFD_ONLY=1 -D__HIP_PLATFORM_AMD__=1
         "-I${_glimmer_dir}" "-I${_glimmer_dir}/hip"
         "-I${CMAKE_CURRENT_SOURCE_DIR}/.." "-I${CMAKE_CURRENT_SOURCE_DIR}/../../include"
+        -Xclang -dependency-file -Xclang "${_out}.d" -Xclang -MT -Xclang "${_out}"
         -o "${_out}" "${_src}"
-      DEPENDS "${_src}" ${_verify_headers}
+      DEPENDS "${_src}"
+      DEPFILE "${_out}.d"
       COMMENT "Compiling offline gfx1101 .hsaco: ${_stem}.gfx1101.hsaco"
       VERBATIM
     )

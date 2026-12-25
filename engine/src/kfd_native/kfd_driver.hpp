@@ -101,7 +101,7 @@ inline Result<abi::GpuTopology> discover_gfx1101_topology(
 
 // Hybrid adaptive waiter:
 // - Decode / short verify: short user-space spin on coherent GTT seq word (0 syscall, ~1-2 us).
-// - Long prefill: interrupt-driven AMDKFD_IOC_WAIT_EVENTS sleep (0% CPU burn during ms chunks).
+// - Long prefill: sleep between sequence checks. No KFD signal event is used.
 inline bool spin_wait_gtt_seq(const volatile uint32_t* seq_ptr, uint32_t target_seq,
                               uint32_t max_spins) noexcept {
     constexpr uint32_t kFastSpinCap = 8192u;
@@ -215,9 +215,6 @@ struct ProcessApertures {
 class KfdDriver {
 public:
     KfdDriver() = default;
-    ~KfdDriver() {
-        free_buffer(event_page_);
-    }
     KfdDriver(const KfdDriver&) = delete;
     KfdDriver& operator=(const KfdDriver&) = delete;
 
@@ -312,15 +309,6 @@ public:
             rte.mode_mask = 1u;
             (void)::ioctl(drv->kfd_fd_.get(), AMDKFD_IOC_RUNTIME_ENABLE, &rte);
         }
-
-        // Initialize KFD event page (matches ROCr & tinygrad KFDIface)
-        auto ev_page = drv->alloc_buffer(MemoryDomain::GttCoherent, 0x8000u, true);
-        if (!ev_page) return Unexpected(ev_page.error());
-        drv->event_page_ = *ev_page;
-        kfd_ioctl_create_event_args ev_init{};
-        ev_init.event_page_offset = drv->event_page_.handle;
-        ev_init.event_type        = abi::kEventTypeSignal;
-        (void)::ioctl(drv->kfd_fd_.get(), AMDKFD_IOC_CREATE_EVENT, &ev_init);
 
         return drv;
     }
@@ -571,7 +559,6 @@ private:
     UniqueFd         kfd_fd_{};
     UniqueFd         drm_fd_{};
     GpuVaArena       arena_{};
-    KfdBuffer        event_page_{};
     uint32_t         kfd_major_{0};
     uint32_t         kfd_minor_{0};
 };

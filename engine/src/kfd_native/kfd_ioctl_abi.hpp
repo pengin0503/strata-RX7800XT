@@ -43,7 +43,6 @@ inline constexpr uint32_t kQueueTypeSdma        = 1u;
 inline constexpr uint32_t kQueueTypeSdmaByEngId = 4u;
 
 // Event types
-inline constexpr uint32_t kEventTypeSignal      = 0u;
 inline constexpr uint32_t kEventTypeHwException = 3u;
 inline constexpr uint32_t kEventTypeMemory      = 8u;
 

@@ -4,7 +4,7 @@
 
 ## 2026-12-25 — Track 1 PF128 + Track 2A BF16 Split-K=4 + `kusuriya-labs/shelf` RDNA3 Ports (`RotG4:k5v4`, Adaptive Tree w256, 3-bit `head_screen`)
 
-[Measured ledger](RX7800XT_MEASURED_LEDGER.md#shelf-rdna3-ports-20261225) · [Rejected SSOT](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md).
+[Measured ledger](RX7800XT_MEASURED_LEDGER.md#shelf-rdna3-ports-20261225) · [Rejected SSOT](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) · [**Detailed Next-Gen Spec (Tracks #1–#10, Adversarially Reviewed)**](research/RX7800XT_NEXT_GEN_DETAILED_DESIGN_2026_12_25.md).
 
 - **Landed & verified on headless RX 7800 XT (`15,872 MiB`, `gfx1036` iGPU, `0-HIP / 0-ROCr`, `0 B` scratch, `SWAP=(0,0)`, Lean 4 Theorems 54–61 `LEAN4_PASS`, `test_kfd_wave_abcd_ports` 19/19, `test_kfd_native_cxx23` PASS):**
   - **Prefill (`+8.38%` 8K):** `Q4_K`/`Q5_K` PF128 + all-52-layer fused 128-row IQ3 Gate+Up+SiLU + exact packed FP16 `IQ3_S` dequant + 1-pass register-cached `post_norm` (`709.63 → 769.13 tok/s` 8K, `812.6 → 901.25 tok/s` PF512).

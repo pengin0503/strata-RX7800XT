@@ -631,4 +631,14 @@ theorem w27_cats_tile16_block_sparse_bijection (t r : Nat) (ht : t < 1248) (hr :
     (t * 16 + r) % 16 = r := by
   omega
 
+/-- All live tree nodes fit in wave 3. Moving keys between the ring and
+the tree therefore preserves the start and end of the final interval. -/
+theorem attention_last_wave_fits_tree (past tail : Nat)
+    (split : 512 ≤ past + tail) (depth : tail ≤ 16) :
+    let beginLast := 3 * (past + tail) / 4
+    beginLast ≤ past ∧
+    beginLast + (past - beginLast) + tail = past + tail := by
+  dsimp only
+  omega
+
 end StrataKfdWavePortsProofs

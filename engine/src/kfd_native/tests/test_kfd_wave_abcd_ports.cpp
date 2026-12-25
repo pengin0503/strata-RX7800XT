@@ -210,6 +210,19 @@ void test_attention_split_ranges() {
     static_assert(attention_threads(511) == 32);
     static_assert(attention_threads(512) == 128);
     static_assert(attention_threads(1048576) == 32 * kAttentionWaves);
+    // Moving any suffix of a row into the tree must keep logical keys
+    // on the same wave, including the first row that uses a split.
+    for (int visible : {17, 511, 512, 513, 2047, 2048, 8193, 1048576}) {
+        const int waves = visible < kSplitMinKeys ? 1 : kAttentionWaves;
+        for (int tail = 0; tail <= 16; ++tail) {
+            for (int w = 0; w < waves; ++w) {
+                const auto all = attention_partition(visible, w, waves);
+                const auto prefix = attention_prefix_partition(visible - tail, tail, w, waves);
+                KFD_CHECK(prefix.begin == all.begin && prefix.count >= 0);
+                KFD_CHECK(prefix.count + (w == waves - 1 ? tail : 0) == all.count);
+            }
+        }
+    }
     for (int count : {0, 1, 7, 8, 511, 512, 513, 2047, 2048, 2060, 1048575}) {
         for (int waves : {1, kAttentionWaves}) {
             int cursor = 0;

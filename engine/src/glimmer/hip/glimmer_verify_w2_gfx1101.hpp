@@ -136,6 +136,16 @@ VW2_HD inline constexpr AttentionRange attention_partition(int count, int wave, 
   return {begin, (wave + 1) * count / waves - begin};
 }
 
+// Partition logical positions, independent of which round produced the KV.
+// The final wave owns the entire tree suffix (<=16 keys). It processes those
+// nodes immediately after its committed keys, before the cross-wave merge.
+static_assert(kSplitMinKeys / kAttentionWaves >= 16);
+VW2_HD inline constexpr AttentionRange attention_prefix_partition(
+    int prefix, int suffix, int wave, int waves) noexcept {
+  const auto full = attention_partition(prefix + suffix, wave, waves);
+  return {full.begin, full.count - (wave == waves - 1 ? suffix : 0)};
+}
+
 // Split at the physical ring boundary, then compute independent scores
 // and load values ahead of the serial softmax. No reassociation of keys.
 // A zero capacity denotes a linear, contiguous global prefix.
@@ -450,7 +460,7 @@ inline void launch_gemm_wmma_q8_0_kv_pair(
 //    One wave handles short prefixes without LDS. Long tree requests use
 //    four waves with LDS for the merge. Both use 128-bit vector loads.
 // ============================================================================
-// Merge unnormalized wave-local softmax states before processing the suffix.
+// Merge after the last wave has consumed its tree suffix.
 // The packed path uses base-2 scores and the two-head path uses natural scores.
 // All waves enter the barrier. Only wave zero consumes LDS and writes outputs.
 template<int Channels>
@@ -553,22 +563,24 @@ __device__ __forceinline__ void verify_vec4_attention(
     }
   };
   const int count = (Tree ? base : pos + 1) - k_start;
-  const bool split = CanSplit && count >= kSplitMinKeys;
+  const int suffix = Tree ? pos + 1 - base : 0;
+  const bool split = CanSplit && count + suffix >= kSplitMinKeys;
   const int wave = CanSplit ? threadIdx.x >> 5 : 0;
   if (!split && wave) return;
-  const auto part = attention_partition(count, wave, split ? kAttentionWaves : 1);
+  const int waves = split ? kAttentionWaves : 1;
+  const auto part = attention_prefix_partition(count, suffix, wave, waves);
   ordered_kv_prefix<8, uint4>(k_start + part.begin, part.count, is_swa ? kv_cap : 0,
       [&](int slot) { return score(read(k_cache, slot)); },
       [&](int slot) { return read(v_cache, slot); }, update);
   if constexpr (Tree) {
-    if (split && !merge_attention(m_max, l_sum, o)) return;
     const unsigned node_mask = gridDim.y >= 32 ? ~0u : (1u << gridDim.y) - 1u;
-    unsigned active = masks[m] & node_mask;
+    unsigned active = wave == waves - 1 ? masks[m] & node_mask : 0;
     for (int kp = base; active && kp <= pos; ++kp) {
       const int node = __ffs(active) - 1;
       active &= active - 1;
       update(score(read(tree_k, node)), read(tree_v, node));
     }
+    if (split && !merge_attention(m_max, l_sum, o)) return;
   }
 
   constexpr float kW2Log2E = 1.4426950408889634f;

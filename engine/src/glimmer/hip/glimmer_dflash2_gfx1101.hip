@@ -3855,22 +3855,25 @@ __device__ __forceinline__ void ordered_attention4(
     o2 = fmaf(p, __half2float(__low2half(vh1)), o2);
     o3 = fmaf(p, __half2float(__high2half(vh1)), o3);
   };
-  const bool split = CanSplit && count >= verify_w2::kSplitMinKeys;
+  const int suffix = Draft ? 0 : __builtin_popcount(active);
+  const bool split = CanSplit && count + suffix >= verify_w2::kSplitMinKeys;
   const int wave = CanSplit ? threadIdx.x >> 5 : 0;
   if (!split && wave) return;
-  const auto part = verify_w2::attention_partition(count, wave, split ? verify_w2::kAttentionWaves : 1);
+  const int waves = split ? verify_w2::kAttentionWaves : 1;
+  const auto part = verify_w2::attention_prefix_partition(count, suffix, wave, waves);
   verify_w2::ordered_kv_prefix<8, uint2>(start + part.begin, part.count, capacity,
       [&](int slot) { return score(read(keys, slot)); },
       [&](int slot) { return read(values, slot); }, update);
-  if (split) {
-    float out[4] = {o0, o1, o2, o3};
-    if (!verify_w2::merge_attention(m_max, l_sum, out)) return;
-    o0 = out[0]; o1 = out[1]; o2 = out[2]; o3 = out[3];
-  }
+  if (wave != waves - 1) active = 0;
   while (active) {
     const int node = tree_base + __ffs(active) - 1;
     active &= active - 1;
     update(score(read(tree_k, node)), read(tree_v, node));
+  }
+  if (split) {
+    float out[4] = {o0, o1, o2, o3};
+    if (!verify_w2::merge_attention(m_max, l_sum, out)) return;
+    o0 = out[0]; o1 = out[1]; o2 = out[2]; o3 = out[3];
   }
 }
 

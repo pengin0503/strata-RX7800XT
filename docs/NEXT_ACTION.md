@@ -2,6 +2,22 @@
 
 > **Codex / AGY Sync Guard**: Before starting any experiment or benchmark, check [`docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md`](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) (do-not-repeat ledger) and run [`tools/kfd_unified_bench.py`](../tools/kfd_unified_bench.py) so both agents enforce identical GGUF SHA-256, identical prompts, individual+summed tok/s, KL=0, and 0-swap VRAM gates.
 
+## 2026-12-25 — Track 1 PF128 + Track 2A BF16 Split-K=4 + `kusuriya-labs/shelf` RDNA3 Ports (`RotG4:k5v4`, Adaptive Tree w256, 3-bit `head_screen`)
+
+[Measured ledger](RX7800XT_MEASURED_LEDGER.md#shelf-rdna3-ports-20261225) · [Rejected SSOT](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md).
+
+- **Landed & verified on headless RX 7800 XT (`15,872 MiB`, `gfx1036` iGPU, `0-HIP / 0-ROCr`, `0 B` scratch, `SWAP=(0,0)`, Lean 4 Theorems 54–61 `LEAN4_PASS`, `test_kfd_wave_abcd_ports` 19/19, `test_kfd_native_cxx23` PASS):**
+  - **Prefill (`+8.38%` 8K):** `Q4_K`/`Q5_K` PF128 + all-52-layer fused 128-row IQ3 Gate+Up+SiLU + exact packed FP16 `IQ3_S` dequant + 1-pass register-cached `post_norm` (`709.63 → 769.13 tok/s` 8K, `812.6 → 901.25 tok/s` PF512).
+  - **Draft (`-6.4%`):** BF16 Split-K=4 (`conv_proj_bf16 0.848 → 0.502 ms/r`) + `df2_adaptive_tree16_w256_kernel` (`+13.6%` on prose `51.90 → 58.94 tok/s`, bit-identical output, `sel_walk 249 → 174 µs/r`).
+  - **Verify16 LM-Head (`-26.4%`, `-0.601 ms/r`):** 2-stage 3-bit signed `head_screen` (`501.15 MiB` VRAM-budget gated, `5.31 ms` startup build, full-rate 5-op SWAR decoder + per-128-K INT32 accumulation + 16-CU Wave32 LDS `pick_rows` + exact Q6_K refine) cut `lm_head_q6k+red` `2.281 → 1.680 ms/r` and Verify16 `41.89 → 41.02 ms/r` (`min=40.62`, `Argmax 16/16` exact).
+  - **256K `RotG4:k5v4` Global KV:** `replay.py --force-cold` PASS (**18.7× / 43.3× KL reduction**: `0.0315 → 0.001684` at 1 eviction, `0.1670 → 0.003855` at 2 evictions `<= 0.006`), `1,058.43 MiB` slab at 256K, fits alongside `head_screen` (`501.15 MiB`) inside `15,872 MiB` with `SWAP=(0,0)`.
+  - **Unified (`kfd_unified_bench.py --variant prefill64 --include-wrap`):** Fixed `120.924 → 124.998 tok/s` (`+3.37%`), Chat `88.705 → 91.321 tok/s` (`+2.95%`), `14/14` exact hashes (`KL=0`), `needle_ok=true`, `vram_ok=true`, `swap_ok=true`.
+- **Next (priority order toward theoretical-limit spec):**
+  1. **Verify16 IQ3/Q4K/Q5K HBM+VALU Breakthrough (`41.02 → < 35 ms/r`):** `ffn_gu` (18.7 ms) + `ffn_down` (10.1 ms) + `qkv` (4.9 ms) + `o_proj` (2.8 ms) account for `89%` of Verify16. Do NOT retry unguarded Per-64 (`max_kl = 0.0161`) or `acc_kb` (`+0.42 ms`). Explore outlier-channel-split `Q8_K`/`v_mad_i32_i24` (preserving `KL <= 0.006`), `o_proj_q4k`/`ffn_down_q4k/q5k` INT8 WMMA or faster dequant (`5.05 ms` combined), and fused `M_TILES=2` for `tree32` (single HBM weight read for 32 rows).
+  2. **Online Suffix N-gram + Adaptive Tree Synergy:** Graft `HybridDraftArbitrator` / online suffix automaton matches directly into unused branches of `df2_adaptive_tree16_w256_kernel` so code/editing/structured prompts combine neural tree branches with zero-cost history copy in the same 16-node verify pass.
+  3. **256K End-to-End Needle 3/3 + Long-Context Prefill (`769 → 1,500+ tok/s`):** Run full 96K/192K/256K Needle 3/3 on `RotG4:k5v4` and profile PF512 attention + IQ3_S/XXS dequant with `--profile-pf` to push fresh 8K prefill well beyond `769 tok/s`.
+  4. **Coequal Practical Quality Track:** Run fresh reasoning/coding/Japanese/long-context benchmarks and evaluate target LoRA / precision recovery on `KLDQ-v4` without regressing throughput.
+
 ## 2026-12-24 — Four-wave Split-K and wide FFN prefill
 
 [Measured ledger](RX7800XT_MEASURED_LEDGER.md#split-ffn) · [A/B, forced logits and replay](bench-results/kfd-split-attention-20261224/README.md). Supersedes the ordered-attention decision below. Rebuild both strata-glimmer-kfd and glimmer_hsaco_offline. The new runner resolves separate one-wave and four-wave kernels. Short prompts retain one wave. 512+ prompt tokens select four waves, with an ordered fallback for live prefixes shorter than 512. Auto prefill uses wide Gate and Up projections at 256/512 rows. No new user flags.

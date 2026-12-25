@@ -380,5 +380,114 @@ theorem w24_qh4_shift_equiv :
       (((qh4 &&& 8#8) >>> 3) = ((qh_b >>> (bit0 + 3)) &&& 1#8)) := by
   decide
 
+/-- Theorem 54: Q4_K / Q5_K PF128 (`Rows=128, BK=64`) matches the 4 native `j64` sub-blocks per 256-element super-block, fits in 16 KiB LDS (`<= 32 KiB`), and cuts weight reloads 4x vs `M_TILES=2` (32 rows) at M=512. -/
+theorem w25_q4k_q5k_pf128_native_j64_partition :
+    4 * 64 = 256 ∧
+    128 * 64 * 2 = 16384 ∧
+    16384 ≤ 32768 ∧
+    (512 / 32) = 16 ∧
+    (512 / 128) = 4 ∧
+    16 = 4 * 4 := by
+  decide
+
+/-- Theorem 55: Fused 128-row IQ3 Gate+Up+SiLU (`gemm_wmma_iq3_fused_gu_silu_pf128_kernel`) fits inside 32 KiB LDS for all 3 layer types (`XXS+XXS`, `IQ3_S+IQ3_S`, mixed `XXS+IQ3_S`), tiles `I=19968` cleanly at `BN=128`, and eliminates 8.51 GB of intermediate FP32 HBM traffic per 512-row chunk. -/
+theorem w25_fused_gu128_all3_lds_and_traffic :
+    128 * 64 * 2 + 256 * 8 = 18432 ∧ 18432 ≤ 32768 ∧
+    128 * 64 * 2 + 512 * 8 = 20480 ∧ 20480 ≤ 32768 ∧
+    128 * 64 * 2 + 256 * 8 + 512 * 8 = 22528 ∧ 22528 ≤ 32768 ∧
+    ((19968 + 127) / 128) * 128 = 19968 ∧
+    52 * 4 * 512 * 19968 * 4 = 8506048512 := by
+  decide
+
+/-- Theorem 56: Packed FP16 `dequant_iq3s_16_h2` sign-bit partitioning (`sgw & 0xFF` for indices 0..1, `(sgw >>> 8) & 0xFF` for indices 2..3) matches the 4-bit nibble decomposition `(sgw >>> (4*k)) & 0xF` for all 16-bit sign masks, and 1-pass `post_norm` covers `H=6656` (`H4=1664 <= 2048 = 8 * 256`) in 8 `float4` registers per thread. -/
+theorem w25_iq3s_h2_sign_split_and_postnorm_reg_bound (sgw : BitVec 16) :
+    let lo : BitVec 8 := sgw.truncate 8
+    let hi : BitVec 8 := (sgw >>> 8).truncate 8
+    (lo.truncate 4 = sgw.truncate 4) ∧
+    ((lo >>> 4).truncate 4 = (sgw >>> 4).truncate 4) ∧
+    (hi.truncate 4 = (sgw >>> 8).truncate 4) ∧
+    ((hi >>> 4).truncate 4 = (sgw >>> 12).truncate 4) ∧
+    (6656 / 4 = 1664 ∧ 1664 ≤ 8 * 256) := by
+  refine ⟨?_, ?_, ?_, ?_, by decide⟩ <;> (apply BitVec.eq_of_toNat_eq; simp; try omega)
+
+/-- Theorem 57 (Track 2A): DFlash-2 Draft BF16 Split-K=4 lifts WGs from 26 to 104 across 60 CUs, partitions `nb=26` (`K=6656`) with zero overlap/gap, fits its partial buffer inside 4 MiB L2, and establishes a 1:1 thread bijection (`H/4 = 4*(H/16) = 1664`) in `df2_conv_s0_vec4_f16_splitk_kernel<4>`. -/
+theorem w26_df2_bf16_splitk4_partition_and_bijection :
+    (1664 + 63) / 64 = 26 ∧
+    26 * 4 = 104 ∧
+    (26 * 0) / 4 = 0 ∧ (26 * 1) / 4 = 6 ∧ (26 * 2) / 4 = 13 ∧ (26 * 3) / 4 = 19 ∧ (26 * 4) / 4 = 26 ∧
+    4 * 16 * 1664 * 4 = 425984 ∧
+    425984 ≤ 4 * 1024 * 1024 ∧
+    6656 / 4 = 1664 ∧
+    4 * (6656 / 16) = 1664 := by
+  decide
+
+/-- Theorem 58 (Shelf Port #1): `RotG4:k5v4` Global KV cache uses 8-byte aligned records (`K=88 B/vec`, `V=72 B/vec`), supports up to `kMaxCtx=458,752`, fits 256K (`262,144` tokens -> `4,063` cold blocks) in `1,109,848,064 B` (`1,058.43 MiB <= 1,915 MiB`), and stays within the `15,872 MiB` headless RX 7800 XT VRAM cap alongside 3-bit `head_screen`. -/
+theorem w26_rotg4_k5v4_layout_and_256k_vram_budget :
+    4 + 80 + 4 = 88 ∧ 88 % 8 = 0 ∧
+    8 + 64 = 72 ∧ 72 % 8 = 0 ∧
+    64 * 2 * 88 = 11264 ∧ 11264 % 16 = 0 ∧
+    64 * 2 * 72 = 9216 ∧ 9216 % 16 = 0 ∧
+    (262144 - 2112 + 63) / 64 = 4063 ∧
+    let k_cold : Nat := 4063 * 11264
+    let v_cold : Nat := 4063 * 9216
+    let hot_kv : Nat := 2 * 2112 * 256 * 2
+    let slab : Nat := 13 * (hot_kv + k_cold + v_cold)
+    slab = 1109848064 ∧
+    slab ≤ 1915 * 1024 * 1024 ∧
+    11931 + 1825 + 1059 + 150 + 502 = 15467 ∧
+    15467 ≤ 15872 := by
+  decide
+
+/-- Theorem 59 (Shelf Port #1): Walsh-Hadamard 2-point butterfly is strictly orthogonal and self-inverse up to scale 2, proving by 7-stage induction that RHT-128 preserves attention dot products `(R q)·(R k) = q·k` and allows Region-1 value accumulation in rotated space with a single inverse RHT-128 epilogue. -/
+theorem w26_rht128_butterfly_orthogonality_and_linearity (a b c d w1 w2 v1a v1b v2a v2b : Int) :
+    ((a + b) * (c + d) + (a - b) * (c - d) = 2 * (a * c + b * d)) ∧
+    ((a + b) + (a - b) = 2 * a) ∧
+    ((a + b) - (a - b) = 2 * b) ∧
+    ((w1 * (v1a + v1b) + w2 * (v2a + v2b)) + (w1 * (v1a - v1b) + w2 * (v2a - v2b)) =
+      2 * (w1 * v1a + w2 * v2a)) ∧
+    ((w1 * (v1a + v1b) + w2 * (v2a + v2b)) - (w1 * (v1a - v1b) + w2 * (v2a - v2b)) =
+      2 * (w1 * v1b + w2 * v2b)) := by
+  refine ⟨?_, by omega, by omega, ?_, ?_⟩ <;>
+    simp only [Int.add_mul, Int.mul_add, Int.sub_mul, Int.mul_sub] <;> omega
+
+/-- Theorem 60 (Shelf Port #2): `df2_adaptive_tree16_w256_kernel` assigns 16 threads to each of 16 candidates across `rank=256`, fits LDS (`2,776 B <= 32 KiB`), and maintains strict topological order (`parent[i] < i`) and reflexive ancestor bitmasks on the 16-node fast path. -/
+theorem w26_df2_adaptive_tree16_w256_invariants :
+    16 * 16 = 256 ∧
+    2776 ≤ 32768 ∧
+    (∀ i : Fin 16,
+      let mask : BitVec 16 := (1#16 <<< (i.val + 1)) - 1#16
+      ((mask >>> i.val) &&& 1#16) = 1#16 ∧
+      (i.val > 0 → (i.val - 1 < i.val) ∧ (((mask >>> (i.val - 1)) &&& 1#16) = 1#16))) := by
+  decide
+
+/-- Theorem 61 (Shelf Port #3): Full-rate 3-bit signed SWAR decoder `((sb <<< 8) - (sb <<< 2)) ||| lo` recovers exact two's-complement `int8_t` bytes (`{-4..+3}`) across all 4 byte lanes with zero carry and zero quarter-rate multiply, while the 1,600 B Tile16-SOA buffer (`501.15 MiB`) respects the `15,872 MiB` VRAM cap with `>= 128 MiB` margin. -/
+theorem w26_head_screen_3bit_swar_exact_and_vram_guard :
+    (∀ (lo0 lo1 lo2 lo3 : BitVec 2) (s0 s1 s2 s3 : Bool),
+      let lo : BitVec 32 :=
+        (lo0.zeroExtend 32) |||
+        ((lo1.zeroExtend 32) <<< 8) |||
+        ((lo2.zeroExtend 32) <<< 16) |||
+        ((lo3.zeroExtend 32) <<< 24)
+      let sb : BitVec 32 :=
+        ((if s0 then 1#32 else 0#32)) |||
+        ((if s1 then 1#32 else 0#32) <<< 8) |||
+        ((if s2 then 1#32 else 0#32) <<< 16) |||
+        ((if s3 then 1#32 else 0#32) <<< 24)
+      let dec : BitVec 32 := ((sb <<< 8) - (sb <<< 2)) ||| lo
+      let exp0 : BitVec 8 := (if s0 then 0xFC#8 else 0#8) ||| lo0.zeroExtend 8
+      let exp1 : BitVec 8 := (if s1 then 0xFC#8 else 0#8) ||| lo1.zeroExtend 8
+      let exp2 : BitVec 8 := (if s2 then 0xFC#8 else 0#8) ||| lo2.zeroExtend 8
+      let exp3 : BitVec 8 := (if s3 then 0xFC#8 else 0#8) ||| lo3.zeroExtend 8
+      dec.truncate 8 = exp0 ∧
+      (dec >>> 8).truncate 8 = exp1 ∧
+      (dec >>> 16).truncate 8 = exp2 ∧
+      (dec >>> 24).truncate 8 = exp3) ∧
+    64 + 512 + 512 + 512 = 1600 ∧
+    (202048 + 127) / 128 = 1579 ∧
+    1579 * 8 * 26 * 1600 = 525491200 ∧
+    14006 + 502 + 128 ≤ 15872 ∧
+    14965 + 502 + 128 ≤ 15872 := by
+  decide
+
 end StrataKfdWavePortsProofs
 

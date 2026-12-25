@@ -7,8 +7,11 @@
 #include "vram_allocator.hpp"
 #include "glimmer_weight_loader.hpp"
 
+#include <algorithm>
 #include <array>
+#include <map>
 #include <span>
+#include <tuple>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -104,6 +107,16 @@ struct alignas(8) Df2GemmWmmaQ6kTile16Args {
 struct alignas(8) Df2ConvS0Vec4Args {
     uint64_t d_x_f32;
     uint64_t d_dyn_f32;
+    uint64_t d_base_f32;
+    uint64_t d_out_f16;
+    int32_t  M;
+    int32_t  H;
+};
+
+struct alignas(8) Df2ConvS0Vec4SplitKArgs {
+    uint64_t d_x_f32;
+    uint64_t d_dyn_part_f32;
+    uint64_t d_dyn_out_f32;
     uint64_t d_base_f32;
     uint64_t d_out_f16;
     int32_t  M;
@@ -206,6 +219,26 @@ struct alignas(8) Df2SelectorWalkArgs {
     uint64_t d_out_draft_toks;
     uint64_t d_anchor_ptr;
 };
+
+struct alignas(8) Df2AdaptiveTree16Args {
+    uint64_t d_top16_val;
+    uint64_t d_top16_idx;
+    uint64_t d_gate_f32;
+    uint64_t d_pred_cb_bf16;
+    uint64_t d_succ_cb_bf16;
+    uint64_t d_anchor_ptr;
+    uint64_t d_out_draft_toks;
+    uint64_t d_tree_tokens;
+    uint64_t d_tree_parent;
+    uint64_t d_tree_depth;
+    uint64_t d_tree_masks;
+    uint64_t d_tree_meta;
+    int32_t  M_slots;
+    int32_t  rank;
+    float    p_lock;
+    float    ext_gamma;
+};
+static_assert(sizeof(Df2AdaptiveTree16Args) == 112);
 
 
 class Df2KfdEngine {
@@ -350,7 +383,8 @@ public:
 
     bool build_ibs(HsacoRegistry& reg, KernargArena& arena, unsigned attn_threads,
                    int32_t draft_vocab_limit = 0,
-                   pm4::StaticIB* tree_commit = nullptr) {
+                   pm4::StaticIB* tree_commit = nullptr,
+                   bool profile_df2 = false) {
         KfdDriver& drv = *drv_;
         const int32_t V = V_;
         const int32_t V_draft = (draft_vocab_limit >= 1024 && draft_vocab_limit < V)
@@ -372,6 +406,7 @@ public:
         const auto* k_bf16      = reg.find("21gemm_wmma_bf16_kernelEPKtS4_Pfiii.kd");
         const auto* k_q6k       = reg.find("31gemm_wmma_q6k_tile16_f16_kernelILi1E");
         const auto* k_conv_s0   = reg.find("27df2_conv_s0_vec4_f16_kernelEPKfS3_S3_Ptii.kd");
+        const auto* k_conv_s0_sk4 = reg.find("34df2_conv_s0_vec4_f16_splitk_kernelILi4E");
         const auto* k_conv_s1   = reg.find("34df2_conv_s1_res_rmsnorm_f16_kernelEPKfS3_S3_PfS3_S4_Ptiif.kd");
         const auto* k_conv_s1_sk2 = reg.find("41df2_conv_s1_res_rmsnorm_f16_splitk_kernelILi2E");
         const auto* k_conv_s1_sk4 = reg.find("41df2_conv_s1_res_rmsnorm_f16_splitk_kernelILi4E");
@@ -384,6 +419,9 @@ public:
         const auto* k_topk_p16  = reg.find("27df2_topk16_part_vec4_kernelILi16EEEv");
         const auto* k_topk_mrg  = reg.find("23df2_topk16_merge_kernelEPKfPKiPfPi.kd");
         const auto* k_sel_w32   = reg.find("33df2_selector_walk_w32_vec8_kernelEPKfPKiS3_PKtS7_iiiiPiS5_.kd");
+        const auto* k_adapt_t16 = reg.find("df2_adaptive_tree16_w256_kernel");
+        use_gpu_adaptive_tree_ = (tree_commit != nullptr && k_adapt_t16 != nullptr &&
+                                  k_adapt_t16->private_segment_fixed_size == 0u);
         // Optional Wave B Top-2 shortlist + Q4_K INT8 kernels:
         // Disabled by default until single-pass M=16 weight reuse lands
         // (4-pass Top-2 + grid.y=16 Q4_K regressed draft 5.77ms -> 16.5ms).
@@ -426,6 +464,7 @@ public:
         const uint64_t d_norm      = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 4);
         const uint64_t d_norm_f16  = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 2);
         const uint64_t d_dyn       = alloc_v(static_cast<uint64_t>(kBlockSize) * 1664 * 4);
+        const uint64_t d_dyn_part  = alloc_v(4ull * static_cast<uint64_t>(kBlockSize) * 1664 * 4);
         const uint64_t d_conv_f16  = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 2);
         const uint64_t d_conv_q8   = use_wave_b_i8 ? alloc_v(static_cast<uint64_t>(kBlockSize) * H) : 0ull;
         const uint64_t d_conv_sc   = use_wave_b_i8 ? alloc_v(static_cast<uint64_t>(kBlockSize) * (H >> 5) * 4) : 0ull;
@@ -549,6 +588,24 @@ public:
             !build_ctx_ib(ib_ctx16_, kBlockSize, p_ctx16_start_pos_)) return false;
 
         // 7. Build ib_draft16 (5-layer DFlash-2 Draft + Q6_K LM-Head + Top16 + Selector Walk)
+        profile_df2_ = profile_df2;
+        if (profile_df2_) {
+            auto pres = drv.alloc_buffer(MemoryDomain::GttCoherent, 8u << 10, true);
+            if (!pres) return false;
+            df2_prof_buf_ = *pres;
+            df2_prof_host_ = static_cast<uint64_t*>(df2_prof_buf_.host_ptr);
+            std::memset(df2_prof_host_, 0, 8u << 10);
+        }
+        auto dp_mark = [&]() -> uint32_t {
+            if (!profile_df2_ || df2_prof_slot_ >= 1020u) return 0u;
+            const uint32_t s = df2_prof_slot_++;
+            ib_draft_.emit_gpu_timestamp(df2_prof_buf_.gpu_va + static_cast<uint64_t>(s) * 8ull);
+            return s;
+        };
+        auto dp_rec = [&](const char* name, uint32_t i0, uint32_t i1) {
+            if (profile_df2_) df2_prof_spans_.push_back({name, i0, i1});
+        };
+
         ib_draft_ = pm4::StaticIB{static_cast<uint32_t*>(ib_draft_buf_.host_ptr), ib_draft_buf_.gpu_va, 0u, (256u << 10) / 4u};
         const uint64_t btoks_va      = gtt_va_ + offsetof(GttControlSlot, btoks);
         const uint64_t draft_toks_va = gtt_va_ + offsetof(GttControlSlot, draft_toks);
@@ -556,6 +613,8 @@ public:
         const uint64_t anchor_va     = gtt_va_ + offsetof(GttControlSlot, token_id);
 
         ib_draft_.emit_intra_chain_barrier();
+        df2_prof_t0_ = dp_mark();
+        uint32_t dp_cur = df2_prof_t0_;
         // Embed M=16 ([anchor, mask..mask]) using Target's IQ3_S token_embd (NO weightless norm for DFlash-2!)
         (void)HsacoRegistry::emit_kernel(
             ib_draft_, arena, drv, *k_embd, kBlockSize, 1u, 1u, 256u, 1u, 1u,
@@ -566,16 +625,19 @@ public:
             ib_draft_, arena, drv, *k_rms_f16, kBlockSize, 1u, 1u, 256u, 1u, 1u,
             Df2RmsNormBatchedF16Args{d_h, layers_[0].attn_norm, d_norm, d_norm_f16, H, kEps});
         ib_draft_.emit_intra_chain_barrier();
+        { uint32_t t1 = dp_mark(); dp_rec("embd+norm0", dp_cur, t1); dp_cur = t1; }
 
         const uint32_t conv_s0_gx = static_cast<uint32_t>((((H + 3) / 4) + 255) / 256);
         const uint32_t qkv_gx = ((4096u + 63u) / 64u) + ((1024u + 63u) / 64u) + ((1024u + 63u) / 64u);
+        const uint32_t bf16_sk = k_conv_s0_sk4 ? 4u : 1u;
         for (int l = 0; l < kNumLayers; ++l) {
             const auto& lv = layers_[static_cast<size_t>(l)];
-            // Attn conv_proj (BF16) + conv_s0 -> d_conv_f16
+            // Attn conv_proj (BF16: Split-K=4 -> 104 WGs with 4-wave s_X LDS) + fused conv_s0_splitk
             (void)HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((1664 + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-                Df2GemmWmmaBf16Args{lv.attn_conv_proj, d_norm_f16, d_dyn, kBlockSize, 1664, H});
+                ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((1664 + 63) / 64), 1u, bf16_sk, 128u, 1u, 1u,
+                Df2GemmWmmaBf16Args{lv.attn_conv_proj, d_norm_f16, (bf16_sk > 1u ? d_dyn_part : d_dyn), kBlockSize, 1664, H});
             ib_draft_.emit_intra_chain_barrier();
+            { uint32_t t1 = dp_mark(); dp_rec("conv_proj_bf16", dp_cur, t1); dp_cur = t1; }
             if (use_wave_b_i8) {
                 (void)HsacoRegistry::emit_kernel(
                     ib_draft_, arena, drv, *k_conv_s0_i8, static_cast<uint32_t>((H + 127) / 128), kBlockSize, 1u, 32u, 1u, 1u,
@@ -592,18 +654,26 @@ public:
                     ib_draft_, arena, drv, *k_q4k_i8, static_cast<uint32_t>((1024 + 63) / 64), kBlockSize, 1u, 128u, 1u, 1u,
                     Df2GemmWmmaQ4kI8Args{lv.wv, d_conv_q8, d_conv_sc, d_v, kBlockSize, 1024, H, 1.0f});
             } else {
-                (void)HsacoRegistry::emit_kernel(
-                    ib_draft_, arena, drv, *k_conv_s0, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
-                    Df2ConvS0Vec4Args{d_norm, d_dyn, lv.attn_conv_base, d_conv_f16, kBlockSize, H});
+                if (bf16_sk > 1u) {
+                    (void)HsacoRegistry::emit_kernel(
+                        ib_draft_, arena, drv, *k_conv_s0_sk4, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
+                        Df2ConvS0Vec4SplitKArgs{d_norm, d_dyn_part, d_dyn, lv.attn_conv_base, d_conv_f16, kBlockSize, H});
+                } else {
+                    (void)HsacoRegistry::emit_kernel(
+                        ib_draft_, arena, drv, *k_conv_s0, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
+                        Df2ConvS0Vec4Args{d_norm, d_dyn, lv.attn_conv_base, d_conv_f16, kBlockSize, H});
+                }
                 ib_draft_.emit_intra_chain_barrier();
+                { uint32_t t1 = dp_mark(); dp_rec("conv_s0", dp_cur, t1); dp_cur = t1; }
 
-                // Fused Q+K+V Q4_K WMMA
+                // Fused Q+K+V Q4_K WMMA (4-wave 128t s_X LDS)
                 (void)HsacoRegistry::emit_kernel(
                     ib_draft_, arena, drv, *k_q4k_qkv4, qkv_gx, 1u, 1u, 128u, 1u, 1u,
                     Df2GemmWmmaQ4kQkvM16Args{
                         lv.wq, lv.wk, lv.wv, d_conv_f16, d_q, d_k, d_v, kBlockSize, 4096, 1024, 1024, H});
             }
             ib_draft_.emit_intra_chain_barrier();
+            { uint32_t t1 = dp_mark(); dp_rec("qkv_q4k", dp_cur, t1); dp_cur = t1; }
 
             // QK-Norm + NeoX RoPE (32 Q + 8 KV = 40 heads, pos from GttControlSlot::pos)
             (void)HsacoRegistry::emit_kernel(
@@ -613,6 +683,7 @@ public:
                     0, 32, 8, kKvCap, /*apply_rope=*/1, /*is_neox=*/1,
                     neg_log2_theta_div64, kEps, pos_va, 0ull, 0ull, 0});
             ib_draft_.emit_intra_chain_barrier();
+            { uint32_t t1 = dp_mark(); dp_rec("qk_rope", dp_cur, t1); dp_cur = t1; }
 
             // Bidirectional GQA-4 Attention over [ctx_ring(0..pos-1) | block(0..15)]
             if (!HsacoRegistry::emit_kernel(
@@ -621,6 +692,7 @@ public:
                     d_q, d_k, d_v, lv.k_ring, lv.v_ring, d_attn_f16,
                     kBlockSize, 0, kSwaWindow, kKvCap, pos_va})) return false;
             ib_draft_.emit_intra_chain_barrier();
+            { uint32_t t1 = dp_mark(); dp_rec("bidir_attn", dp_cur, t1); dp_cur = t1; }
 
             // O-proj (Q4_K, Split-K=2 -> 208 WGs) + fused conv_s1 + residual + ffn_norm
             const uint32_t df2_sk_o = k_conv_s1_sk2 ? 2u : 1u;
@@ -628,29 +700,40 @@ public:
                 ib_draft_, arena, drv, *k_q4k, static_cast<uint32_t>((H + 63) / 64), 1u, df2_sk_o, 128u, 1u, 1u,
                 Df2GemmWmmaQ4kArgs{lv.wo, d_attn_f16, d_proj, kBlockSize, H, 4096, 1.0f, 0.0f});
             ib_draft_.emit_intra_chain_barrier();
+            { uint32_t t1 = dp_mark(); dp_rec("o_proj_q4k", dp_cur, t1); dp_cur = t1; }
             (void)HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *(df2_sk_o == 2u ? k_conv_s1_sk2 : k_conv_s1), kBlockSize, 1u, 1u, 256u, 1u, 1u,
                 Df2ConvS1ResRmsNormArgs{
                     d_proj, d_dyn, lv.attn_conv_base, d_h, lv.ffn_norm, d_norm, d_norm_f16,
                     kBlockSize, H, kEps});
             ib_draft_.emit_intra_chain_barrier();
+            { uint32_t t1 = dp_mark(); dp_rec("conv_s1", dp_cur, t1); dp_cur = t1; }
 
-            // FFN conv_proj (BF16) + conv_s0 -> d_conv_f16
+            // FFN conv_proj (BF16: Split-K=4 -> 104 WGs with 4-wave s_X LDS) + fused conv_s0_splitk
             (void)HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((1664 + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-                Df2GemmWmmaBf16Args{lv.ffn_conv_proj, d_norm_f16, d_dyn, kBlockSize, 1664, H});
+                ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((1664 + 63) / 64), 1u, bf16_sk, 128u, 1u, 1u,
+                Df2GemmWmmaBf16Args{lv.ffn_conv_proj, d_norm_f16, (bf16_sk > 1u ? d_dyn_part : d_dyn), kBlockSize, 1664, H});
             ib_draft_.emit_intra_chain_barrier();
-            (void)HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *k_conv_s0, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
-                Df2ConvS0Vec4Args{d_norm, d_dyn, lv.ffn_conv_base, d_conv_f16, kBlockSize, H});
+            { uint32_t t1 = dp_mark(); dp_rec("conv_proj_bf16", dp_cur, t1); dp_cur = t1; }
+            if (bf16_sk > 1u) {
+                (void)HsacoRegistry::emit_kernel(
+                    ib_draft_, arena, drv, *k_conv_s0_sk4, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
+                    Df2ConvS0Vec4SplitKArgs{d_norm, d_dyn_part, d_dyn, lv.ffn_conv_base, d_conv_f16, kBlockSize, H});
+            } else {
+                (void)HsacoRegistry::emit_kernel(
+                    ib_draft_, arena, drv, *k_conv_s0, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
+                    Df2ConvS0Vec4Args{d_norm, d_dyn, lv.ffn_conv_base, d_conv_f16, kBlockSize, H});
+            }
             ib_draft_.emit_intra_chain_barrier();
+            { uint32_t t1 = dp_mark(); dp_rec("conv_s0", dp_cur, t1); dp_cur = t1; }
 
-            // Fused FFN Gate+Up+SiLU (Q4_K) -> d_ffn_f16
+            // Fused FFN Gate+Up+SiLU (Q4_K: 4-wave s_X LDS) -> d_ffn_f16
             (void)HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_q4k_gu, static_cast<uint32_t>((kFfnInter + 63) / 64), 1u, 1u, 128u, 1u, 1u,
                 Df2GemmWmmaQ4kFusedGuSiluArgs{
                     lv.ffn_gate, lv.ffn_up, d_conv_f16, d_ffn_f16, kBlockSize, kFfnInter, H});
             ib_draft_.emit_intra_chain_barrier();
+            { uint32_t t1 = dp_mark(); dp_rec("ffn_gu_q4k", dp_cur, t1); dp_cur = t1; }
 
             // FFN Down (Q4_K, Split-K=4 -> 416 WGs) + fused conv_s1 + residual + next layer norm (or output_norm)
             const uint32_t df2_sk_dn = k_conv_s1_sk4 ? 4u : 1u;
@@ -658,6 +741,7 @@ public:
                 ib_draft_, arena, drv, *k_q4k, static_cast<uint32_t>((H + 63) / 64), 1u, df2_sk_dn, 128u, 1u, 1u,
                 Df2GemmWmmaQ4kArgs{lv.ffn_down, d_ffn_f16, d_proj, kBlockSize, H, kFfnInter, 1.0f, 0.0f});
             ib_draft_.emit_intra_chain_barrier();
+            { uint32_t t1 = dp_mark(); dp_rec("ffn_down_q4k", dp_cur, t1); dp_cur = t1; }
             const bool has_next = (l + 1 < kNumLayers);
             const uint64_t next_norm_va = has_next ? layers_[static_cast<size_t>(l + 1)].attn_norm : w_out_norm_;
             const uint64_t next_norm_f32 = has_next ? d_norm : 0ull;
@@ -667,6 +751,7 @@ public:
                     d_proj, d_dyn, lv.ffn_conv_base, d_h, next_norm_va, next_norm_f32, d_norm_f16,
                     kBlockSize, H, kEps});
             ib_draft_.emit_intra_chain_barrier();
+            { uint32_t t1 = dp_mark(); dp_rec("conv_s1", dp_cur, t1); dp_cur = t1; }
         }
 
         // Draft Head: M_slots = 15 (slots 1..15 at d_norm_f16 + H*2)
@@ -701,6 +786,7 @@ public:
                 ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((kSelectorRank + 63) / 64), 1u, 1u, 128u, 1u, 1u,
                 Df2GemmWmmaBf16Args{w_sel_hidden_, slots_f16_va, d_sel_gate, kMSlots, kSelectorRank, H});
             ib_draft_.emit_intra_chain_barrier();
+            { uint32_t t1 = dp_mark(); dp_rec("lm_head_q6k+sel", dp_cur, t1); dp_cur = t1; }
 
             // 3) Top-16 part + merge
             const int32_t chunk = (V_draft + kTopKParts - 1) / kTopKParts;
@@ -713,12 +799,29 @@ public:
                 ib_draft_, arena, drv, *k_topk_mrg, kMSlots, 1u, 1u, 256u, 1u, 1u,
                 Df2TopK16MergeArgs{d_part_v, d_part_i, d_top16_v, d_top16_i});
             ib_draft_.emit_intra_chain_barrier();
+            { uint32_t t1 = dp_mark(); dp_rec("topk_part+merge", dp_cur, t1); dp_cur = t1; }
         }
-        (void)HsacoRegistry::emit_kernel(
-            ib_draft_, arena, drv, *k_sel_w32, 1u, 1u, 1u, 32u, 1u, 1u,
-            Df2SelectorWalkArgs{
-                d_top16_v, d_top16_i, d_sel_gate, w_sel_pred_, w_sel_succ_,
-                0, kMSlots, kSelectorRank, /*use_selector=*/1, draft_toks_va, anchor_va});
+        if (use_gpu_adaptive_tree_) {
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_adapt_t16, 1u, 1u, 1u, 256u, 1u, 1u,
+                Df2AdaptiveTree16Args{
+                    d_top16_v, d_top16_i, d_sel_gate, w_sel_pred_, w_sel_succ_,
+                    anchor_va, draft_toks_va,
+                    gtt_va_ + offsetof(GttControlSlot, gpu_tree_tokens),
+                    gtt_va_ + offsetof(GttControlSlot, gpu_tree_parent),
+                    gtt_va_ + offsetof(GttControlSlot, gpu_tree_depth),
+                    gtt_va_ + offsetof(GttControlSlot, gpu_tree_masks),
+                    gtt_va_ + offsetof(GttControlSlot, gpu_tree_meta),
+                    kMSlots, kSelectorRank, /*p_lock=*/0.85f, /*ext_gamma=*/0.75f});
+        } else {
+            (void)HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_sel_w32, 1u, 1u, 1u, 32u, 1u, 1u,
+                Df2SelectorWalkArgs{
+                    d_top16_v, d_top16_i, d_sel_gate, w_sel_pred_, w_sel_succ_,
+                    0, kMSlots, kSelectorRank, /*use_selector=*/1, draft_toks_va, anchor_va});
+        }
+        ib_draft_.emit_intra_chain_barrier();
+        { uint32_t t1 = dp_mark(); dp_rec("sel_walk", dp_cur, t1); df2_prof_t1_ = t1; }
         ib_draft_.finalize();
 
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -784,7 +887,48 @@ public:
             return -1.0;
         }
         auto t1 = std::chrono::steady_clock::now();
-        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (profile_df2_ && df2_prof_host_ && !df2_prof_spans_.empty()) {
+            const uint64_t total_ticks = (df2_prof_host_[df2_prof_t1_] > df2_prof_host_[df2_prof_t0_])
+                                             ? (df2_prof_host_[df2_prof_t1_] - df2_prof_host_[df2_prof_t0_]) : 0ull;
+            if (total_ticks > 0ull) {
+                ++df2_prof_rounds_;
+                df2_prof_wall_ms_ += ms;
+                df2_prof_total_ticks_ += total_ticks;
+                for (const auto& sp : df2_prof_spans_) {
+                    const uint64_t a = df2_prof_host_[sp.idx0];
+                    const uint64_t b = df2_prof_host_[sp.idx1];
+                    if (b >= a) {
+                        df2_prof_agg_[sp.name].first += (b - a);
+                        df2_prof_agg_[sp.name].second += 1;
+                    }
+                }
+            }
+        }
+        return ms;
+    }
+
+    void print_draft_profile() const {
+        if (!profile_df2_ || df2_prof_rounds_ == 0 || df2_prof_total_ticks_ == 0ull) return;
+        const double avg_ms = df2_prof_wall_ms_ / static_cast<double>(df2_prof_rounds_);
+        const double ticks_per_ms = static_cast<double>(df2_prof_total_ticks_) / df2_prof_wall_ms_;
+        std::vector<std::tuple<uint64_t, std::string, int>> rows;
+        uint64_t sum_ticks = 0;
+        for (const auto& [k, v] : df2_prof_agg_) {
+            rows.emplace_back(v.first, k, v.second);
+            sum_ticks += v.first;
+        }
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
+        std::cout << "  [PROFILE-DF2] rounds=" << df2_prof_rounds_ << " | GPU clock=" << (ticks_per_ms / 1000.0)
+                  << " MHz | avg=" << avg_ms << " ms/r (covered="
+                  << (100.0 * static_cast<double>(sum_ticks) / static_cast<double>(df2_prof_total_ticks_)) << "%)\n";
+        for (const auto& [ticks, name, cnt] : rows) {
+            const double ms_r = static_cast<double>(ticks) / ticks_per_ms / static_cast<double>(df2_prof_rounds_);
+            const double pct = 100.0 * static_cast<double>(ticks) / static_cast<double>(df2_prof_total_ticks_);
+            const int calls_r = cnt / df2_prof_rounds_;
+            std::cout << "    " << name << " (x" << calls_r << "): " << ms_r << " ms/r (" << pct << "%, "
+                      << (calls_r > 0 ? ms_r * 1000.0 / calls_r : 0.0) << " us/call)\n";
+        }
     }
 
     // Wait for ACE async context commit when Draft IB is skipped (e.g. N-gram HistoryProposal copy hit)
@@ -810,9 +954,11 @@ public:
     }
 
     [[nodiscard]] const Df2ShortlistTable& shortlist() const noexcept { return shortlist_; }
+    [[nodiscard]] bool uses_gpu_adaptive_tree() const noexcept { return use_gpu_adaptive_tree_; }
 
     void destroy() {
         if (!initialized_ || !drv_) return;
+        if (df2_prof_buf_.size) drv_->free_buffer(df2_prof_buf_);
         drv_->destroy_queue(ace_q_);
         initialized_ = false;
     }
@@ -830,6 +976,7 @@ private:
     int32_t          V_{0};
     int32_t          H_{0};
     bool             initialized_{false};
+    bool             use_gpu_adaptive_tree_{false};
 
     KfdBuffer weight_slab_{};
     KfdBuffer kv_slab_{};
@@ -856,6 +1003,18 @@ private:
     uint32_t ctx_seq_{0};
     uint32_t draft_seq_{0};
     Df2ShortlistTable shortlist_{};
+
+    bool profile_df2_{false};
+    KfdBuffer df2_prof_buf_{};
+    uint64_t* df2_prof_host_{nullptr};
+    struct Df2ProfSpan { const char* name; uint32_t idx0; uint32_t idx1; };
+    std::vector<Df2ProfSpan> df2_prof_spans_;
+    uint32_t df2_prof_slot_{0};
+    uint32_t df2_prof_t0_{0}, df2_prof_t1_{0};
+    int df2_prof_rounds_{0};
+    double df2_prof_wall_ms_{0.0};
+    uint64_t df2_prof_total_ticks_{0};
+    std::map<std::string, std::pair<uint64_t, int>> df2_prof_agg_;
 };
 
 } // namespace strata::kfd

@@ -1,12 +1,32 @@
 # RX 7800 XT (`gfx1101`) Measured Optimization Ledger (Wins, Failures & Traps)
 
-**Last Updated:** 2026-12-24 (KFD Split-K and wide FFN — Ubuntu 24.04.5 LTS ROCm 10.2 `gfx1101`)
+**Last Updated:** 2026-12-25 (PF128 Overhaul + DF2 BF16 Split-K=4 + Shelf RDNA3 Ports: RotG4:k5v4, Adaptive Tree w256, 3-bit Head-Screen — Ubuntu 24.04.5 LTS ROCm 10.2 `gfx1101`)
 **Active Consolidated Branch:** `rx7800xt-opt`  
 **Active Target Machine (Stock-Clocked, No OC):** Ubuntu 24.04.5 LTS · Ryzen 7 9700X (8C/16T Zen 5 AVX-512) · 32 GB DDR5-5600 · Radeon RX 7800 XT (`gfx1101`, 60 CUs, 16 GB VRAM, Display `15360 MiB` / Headless `15872 MiB`; historical Win11 `14848 MiB` preserved below as separate reference)
 
 > **Purpose:** Single source of truth for `agy` and future optimization sessions. Every entry below is backed by real silicon measurements on the target PC or verified upstream data. **Update this ledger after every real-hardware run (both wins and failures).**
 
 ---
+
+<a id="shelf-rdna3-ports-20261225"></a>
+
+## 2026-12-25 — Track 1 PF128 + Track 2A BF16 Split-K=4 + `kusuriya-labs/shelf` RDNA3 Ports (`RotG4:k5v4`, Adaptive Tree w256, 3-bit `head_screen`) [Linux-ROCm10.2-headless]
+
+Target: Headless RX 7800 XT (`gfx1101`, `15,872 MiB` safe cap, `gfx1036` iGPU display), `0-HIP / 0-ROCr` KFD Native (`strata-glimmer-kfd`), GGUF `Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf` + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (49,152 shortlist). All adopted kernels pass `--strict-gfx1101` (`0 B` private scratch), `test_kfd_wave_abcd_ports` (19/19), `test_kfd_native_cxx23`, `SWAP=(0,0)`, and **Lean 4 Theorems 54–61 (`LEAN4_PASS`, 61/61 theorems, 0 sorry / 0 warnings)**.
+
+- **Track 1 — Prefill FFN 128-Row Overhaul:** Added permanent `--profile-pf` PM4 profiler, `Q4_K`/`Q5_K` PF128 kernels (`BK=64`, 16 KiB LDS), all-52-layer fused 128-row IQ3 Gate+Up+SiLU (`gemm_wmma_iq3_fused_gu_silu_pf128_kernel<GateXxs, UpXxs, 256>`), bit-exact packed FP16 `IQ3_S` prefill dequant (`dequant_iq3s_8_h2_exact` / `dequant_iq3s_16_h2`), and 1-pass register-cached `post_norm_res_next_norm_batched_f16_kernel`.
+  - **Measured:** 8K prefill **`709.63 → 769.13 tok/s` (`+8.38%`)**, PF512 tile **`812.6 → 901.25 tok/s` (`+10.9%`)**, 14/14 exact hashes, Needle 3/3.
+- **Track 2A — DFlash-2 Draft BF16 Split-K=4 + `conv_s0_splitk<4>`:** Added permanent `--profile-df2` PM4 profiler, BF16 Split-K=4 (`26 → 104` WGs) + `df2_conv_s0_vec4_f16_splitk_kernel<4>`.
+  - **Measured:** `conv_proj_bf16 (x10)` **`0.848 → 0.502 ms/r` (`-40.8%`)**, Draft total **`5.430 → 5.084 ms/r` (`-6.4%`)**, 14/14 exact hashes.
+- **Shelf Port #1 — `RotG4:k5v4` 256K Global KV Cache (`glimmer_global_kv_2bit_gfx1101.hpp`, `kfd_global_kv_2bit.hpp`):** Ported RHT-128 orthogonal rotation + `K` 5-bit Gauss5 Lloyd-Max (`88 B/vec`) + `V` 4-bit Adaptive Gauss4/MidRise16 (`72 B/vec`) + Sink-64/Recent-2048 FP16 (`kMaxCtx = 458,752`; 256K = `1,058.43 MiB <= 1,915 MiB` budget; single inverse RHT-128 at end of Region 1; `VGPR=42/52, LDS=0 B, SCR=0 B`).
+  - **Measured (`replay.py --force-cold`, EXIT 0 PASS):** Case 6 (1 eviction, 64 cold tok) max KL **`0.031500 → 0.001684` (18.7× reduction)**; Case 7 (2 evictions, 128 cold tok) max KL **`0.167000 → 0.003855` (43.3× reduction)**; Case 8 (0 evictions) max KL **`0.005344 → 0.003436`** (prefill KL `0.000000`).
+- **Shelf Port #2 — `DFlash-2 Adaptive Mini-Tree` (`df2_adaptive_tree16_w256_kernel`):** Ported parent-conditioned Markov-selector best-first adaptive tree expansion with 256 threads (`16 threads × 16 candidates`, `LDS=2,776 B, VGPR=63, SGPR=73, SCR=0 B`) and `p_lock=0.85` linear fast path.
+  - **Measured:** Prose prompt (`mutex/spinlock/semaphore`) vs `tree-chain`: **`51.90 → 58.94 tok/s` (`+13.6%`, bit-identical output, `avg_accept 2.49 → 2.82`, `branch hits=9/45`, `sel_walk 249 → 174 µs/r`)**; unified Fixed `122.256 → 122.972 tok/s`, 14/14 exact hashes.
+- **Shelf Port #3 — 2-Stage 3-Bit Signed `head_screen` for Verify16/32 Q6_K LM-Head (`glimmer_lmhead_screen_gfx1101.hpp`):** VRAM-budget-gated (`+501.15 MiB`, `>= 128 MiB` margin, `5.31 ms` startup build) Stage 1 per-128-K INT8 WMMA with full-rate 5-op SWAR 3-bit signed decode `((sb << 8) - (sb << 2)) | lo` (proved bit-exact in Lean 4 Theorem 61) + Stage 2a 16-CU Wave32 LDS `pick_rows` (`VGPR=14, 0 barriers`) + `dedup_hot` (`VGPR=7`) + Stage 2b exact Q6_K refine (`hs_hot=16`, `max_unique=256`).
+  - **Measured:** `lm_head_q6k+red` **`2.281 → 1.680 ms/r` (`-0.601 ms/r`, `-26.4%`)**, Verify16 **`41.89 → 41.02 ms/r` (`min=40.62`, `first=40.33`, `Argmax 16/16` EXACT)**.
+  - **Combined `kfd_unified_bench.py --variant prefill64 --include-wrap`:** Fixed decode **`120.924 → 124.998 tok/s` (`+3.37%`)**, Chat decode **`88.705 → 91.321 tok/s` (`+2.95%`)**, `vram_ok=true`, `swap_ok=true`, **`hash_parity_ok=true` (14/14 EXACT, `KL = 0.000000`)**, `needle_ok=true`. `--ctx 262144 --kv-2bit --dflash2 tree` verified with `head_screen` ON (`draft=4.913 ms/r, verify=41.064 ms/r`, `46.01 ms/r`, `SWAP=(0,0)`).
+- **Shelf Port #4 (Evaluated):** Direct `/dev/kfd` PM4 `StaticIB` already emits minimal `CS_PARTIAL_FLUSH + ACQUIRE_MEM(GLV_INV|GLK_INV)` with zero `GL2_WB|GL2_INV` (~0.7 µs/barrier vs AQL ~5 µs) and zero redundant barriers in `ib_draft_`; AQL `mcu_chain.h` spin-wait is unnecessary on KFD PM4.
+- **Rejected (recorded in SSOT):** Track 2B Per-64 `v_mad_i32_i24` on IQ3 M=16 Verify (`41.73 → 40.14 ms/r`, failed KL gate `max_kl = 0.016147 > 0.006`), exact Per-32 + `__mul24` + `acc_kb` (`+0.42 ms/r` VGPR regression), and 6 additional PF128/Draft trials cleanly reverted.
 
 <a id="split-ffn"></a>
 

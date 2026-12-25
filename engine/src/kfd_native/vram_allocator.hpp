@@ -41,6 +41,12 @@ struct alignas(64) GttControlSlot {
     // PF64/PF128 batched prefill token & argmax slots (+1024 B, total stays <= 4096 B)
     int32_t pf64_btoks[128]{};
     int32_t pf64_argmax[128]{};
+    // Shelf-ported GPU Adaptive Tree16 output (+192 B, total stays <= 4096 B)
+    alignas(64) int32_t gpu_tree_tokens[16]{};
+    int32_t  gpu_tree_depth[16]{};
+    uint16_t gpu_tree_masks[16]{};
+    uint8_t  gpu_tree_parent[16]{};
+    uint32_t gpu_tree_meta[4]{}; // [num_nodes, primary_len, has_tree_mask, reserved]
 };
 static_assert(sizeof(GttControlSlot) <= 4096);
 static_assert(alignof(GttControlSlot) == 64);

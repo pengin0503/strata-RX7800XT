@@ -316,4 +316,551 @@ void glimmer_gqa16_global_2bit_rows_kernel(
   }
 }
 
+// ============================================================================
+// Shelf-ported RotG4:k5v4 Global KV Kernels for RX 7800 XT (gfx1101 Wave32)
+//   - RHT-128 orthogonal transform (0 B LDS, pure Wave32 __shfl_xor)
+//   - K: 5-bit Gauss5 Lloyd-Max + g=32 6-bit hierarchical scales (88 B/head)
+//   - V: 4-bit Adaptive Gauss4/MidRise16 + g=32 6-bit scales (72 B/head)
+//   - Zero-eviction exact FP16 lane parity (lane*4 + 0..3) with verify_gated_attention
+// ============================================================================
+namespace rotg4 {
+
+static constexpr uint32_t kSaltKQ = 11u;
+static constexpr uint32_t kSaltVO = 29u;
+static constexpr float kInvSqrt128 = 0.08838834764831844f;
+static constexpr float kInv55 = 1.0f / 5.5f;
+static constexpr float kInv63 = 1.0f / 63.0f;
+static constexpr float kMidRiseMaxF32 = 15.0f / 5.5f;
+
+__device__ __constant__ inline float kG4F32[16] = {
+    -2.7325895f, -2.0690172f, -1.6180464f, -1.2562312f,
+    -0.9423404f, -0.6567591f, -0.3880483f, -0.1283950f,
+     0.1283950f,  0.3880483f,  0.6567591f,  0.9423404f,
+     1.2562312f,  1.6180464f,  2.0690172f,  2.7325895f,
+};
+
+__device__ __constant__ inline float kG5F32[32] = {
+    -3.2607324f, -2.6911197f, -2.3177395f, -2.0287285f,
+    -1.7872332f, -1.5762280f, -1.3863404f, -1.2118044f,
+    -1.0487833f, -0.8945651f, -0.7471357f, -0.6049336f,
+    -0.4666995f, -0.3313783f, -0.1980518f, -0.0658897f,
+     0.0658897f,  0.1980518f,  0.3313783f,  0.4666995f,
+     0.6049336f,  0.7471357f,  0.8945651f,  1.0487833f,
+     1.2118044f,  1.3863404f,  1.5762280f,  1.7872332f,
+     2.0287285f,  2.3177395f,  2.6911197f,  3.2607324f,
+};
+
+__device__ __forceinline__ float sign_of(uint32_t index, uint32_t salt) {
+  uint32_t x = index * 2654435761u + salt * 40503u + 12345u;
+  x ^= x >> 16;
+  x *= 0x7feb352du;
+  x ^= x >> 15;
+  x *= 0x846ca68bu;
+  x ^= x >> 16;
+  return (x & 1u) != 0u ? -1.0f : 1.0f;
+}
+
+__device__ __forceinline__ void wht128_warp(float (&v)[4], uint32_t lane) {
+  const float a0 = v[0] + v[1], a1 = v[0] - v[1];
+  const float a2 = v[2] + v[3], a3 = v[2] - v[3];
+  v[0] = a0 + a2;
+  v[1] = a1 + a3;
+  v[2] = a0 - a2;
+  v[3] = a1 - a3;
+#pragma unroll
+  for (uint32_t d = 1u; d <= 16u; d <<= 1u) {
+    const bool hi = (lane & d) != 0u;
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+      const float other = __shfl_xor(v[j], static_cast<int>(d), 32);
+      v[j] = hi ? (other - v[j]) : (v[j] + other);
+    }
+  }
+#pragma unroll
+  for (uint32_t j = 0u; j < 4u; ++j) v[j] *= kInvSqrt128;
+}
+
+__device__ __forceinline__ float sub8_sum(float v) {
+  v += __shfl_xor(v, 1, 32);
+  v += __shfl_xor(v, 2, 32);
+  v += __shfl_xor(v, 4, 32);
+  return v;
+}
+
+__device__ __forceinline__ float sub8_max(float v) {
+  v = fmaxf(v, __shfl_xor(v, 1, 32));
+  v = fmaxf(v, __shfl_xor(v, 2, 32));
+  v = fmaxf(v, __shfl_xor(v, 4, 32));
+  return v;
+}
+
+__device__ __forceinline__ float groups4_sum(float v) {
+  v += __shfl_xor(v, 8, 32);
+  v += __shfl_xor(v, 16, 32);
+  return v;
+}
+
+__device__ __forceinline__ float groups4_max(float v) {
+  v = fmaxf(v, __shfl_xor(v, 8, 32));
+  v = fmaxf(v, __shfl_xor(v, 16, 32));
+  return v;
+}
+
+__device__ __forceinline__ uint32_t nearest_g4(float u) {
+  const float a = fabsf(u);
+  const uint32_t pos =
+      static_cast<uint32_t>(a > 0.2582216f) + static_cast<uint32_t>(a > 0.5224037f) +
+      static_cast<uint32_t>(a > 0.7995498f) + static_cast<uint32_t>(a > 1.0992858f) +
+      static_cast<uint32_t>(a > 1.4371388f) + static_cast<uint32_t>(a > 1.8435318f) +
+      static_cast<uint32_t>(a > 2.4008034f);
+  return (u < 0.0f) ? (7u - pos) : (8u + pos);
+}
+
+__device__ __forceinline__ uint32_t nearest_m4(float z_odd) {
+  const int idx = static_cast<int>(lrintf((z_odd + 15.0f) * 0.5f));
+  return static_cast<uint32_t>(idx < 0 ? 0 : (idx > 15 ? 15 : idx));
+}
+
+__device__ __forceinline__ uint32_t nearest_g5(float u) {
+  const float a = fabsf(u);
+  const uint32_t pos =
+      static_cast<uint32_t>(a > 0.1319707f) + static_cast<uint32_t>(a > 0.2647151f) +
+      static_cast<uint32_t>(a > 0.3990389f) + static_cast<uint32_t>(a > 0.5358166f) +
+      static_cast<uint32_t>(a > 0.6760347f) + static_cast<uint32_t>(a > 0.8208504f) +
+      static_cast<uint32_t>(a > 0.9716742f) + static_cast<uint32_t>(a > 1.1302938f) +
+      static_cast<uint32_t>(a > 1.2990724f) + static_cast<uint32_t>(a > 1.4812841f) +
+      static_cast<uint32_t>(a > 1.6817306f) + static_cast<uint32_t>(a > 1.9079809f) +
+      static_cast<uint32_t>(a > 2.1732340f) + static_cast<uint32_t>(a > 2.5044296f) +
+      static_cast<uint32_t>(a > 2.9759259f);
+  return (u < 0.0f) ? (15u - pos) : (16u + pos);
+}
+
+__device__ __forceinline__ uint64_t load_hdr(const uint8_t* slot_ptr, uint32_t slot_bytes) {
+  const uint32_t* p = reinterpret_cast<const uint32_t*>(slot_ptr + slot_bytes - 8u);
+  return static_cast<uint64_t>(p[0]) | (static_cast<uint64_t>(p[1]) << 32u);
+}
+
+__device__ __forceinline__ void store_hdr(uint8_t* slot_ptr, uint32_t slot_bytes, uint64_t hdr) {
+  uint32_t* p = reinterpret_cast<uint32_t*>(slot_ptr + slot_bytes - 8u);
+  p[0] = static_cast<uint32_t>(hdr & 0xFFFFFFFFull);
+  p[1] = static_cast<uint32_t>(hdr >> 32u);
+}
+
+template <uint32_t kBits>
+__device__ __forceinline__ void encode_128_warp(const float (&x)[4], uint32_t lane, uint8_t* slot_ptr) {
+  const uint32_t g = lane >> 3u;
+  const uint32_t sub = lane & 7u;
+  float sq = 0.0f, amax = 0.0f;
+#pragma unroll
+  for (uint32_t j = 0u; j < 4u; ++j) {
+    sq += x[j] * x[j];
+    amax = fmaxf(amax, fabsf(x[j]));
+  }
+  const float rms_g = sqrtf(sub8_sum(sq) * (1.0f / 32.0f) + 1e-12f);
+  const float amax_g = sub8_max(amax);
+
+  uint32_t final_c[4];
+  uint32_t final_rg = 0u;
+  uint16_t final_h16 = 0u;
+  uint32_t final_mode = 0u;
+  constexpr float kGaussCands[4] = {0.84f, 0.96f, 1.09f, 1.22f};
+
+  if constexpr (kBits == 5u) {
+    float best_s = rms_g, best_score = -1.0f;
+    if (amax_g > 0.0f) {
+#pragma unroll
+      for (int ci = 0; ci < 4; ++ci) {
+        const float s0 = kGaussCands[ci] * rms_g;
+        const float inv_s = 1.0f / fmaxf(s0, 1e-12f);
+        float xc = 0.0f, cc = 0.0f;
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+          const float q = kG5F32[nearest_g5(x[j] * inv_s)];
+          xc += x[j] * q;
+          cc += q * q;
+        }
+        xc = sub8_sum(xc);
+        cc = sub8_sum(cc);
+        const float s1 = (cc > 0.0f && xc > 0.0f) ? (xc / cc) : s0;
+        const float score = cc > 0.0f ? (xc * xc) / cc : 0.0f;
+        if (score > best_score) { best_score = score; best_s = s1; }
+      }
+    } else {
+      best_s = 0.0f;
+    }
+    const float s_vec = groups4_max(best_s);
+    const __half h_vec = __float2half(fminf(s_vec, 65504.0f));
+    const float s_vec_q = __half2float(h_vec);
+    if (s_vec_q > 0.0f) {
+      const int r = static_cast<int>(lrintf(63.0f * (best_s / s_vec_q)));
+      final_rg = static_cast<uint32_t>(r < 0 ? 0 : (r > 63 ? 63 : r));
+    }
+    const float inv_sq = 1.0f / fmaxf(s_vec_q * (static_cast<float>(final_rg) * kInv63), 1e-12f);
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) final_c[j] = nearest_g5(x[j] * inv_sq);
+    final_h16 = static_cast<uint16_t>(__half_as_ushort(h_vec) & 0x7FFFu);
+    final_mode = 0u;
+  } else {
+    float best_s0 = rms_g, best_score0 = -1.0f;
+    if (amax_g > 0.0f) {
+#pragma unroll
+      for (int ci = 0; ci < 4; ++ci) {
+        const float s0 = kGaussCands[ci] * rms_g;
+        const float inv_s = 1.0f / fmaxf(s0, 1e-12f);
+        float xc = 0.0f, cc = 0.0f;
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+          const float q = kG4F32[nearest_g4(x[j] * inv_s)];
+          xc += x[j] * q;
+          cc += q * q;
+        }
+        xc = sub8_sum(xc);
+        cc = sub8_sum(cc);
+        const float s1 = (cc > 0.0f && xc > 0.0f) ? (xc / cc) : s0;
+        const float score = cc > 0.0f ? (xc * xc) / cc : 0.0f;
+        if (score > best_score0) { best_score0 = score; best_s0 = s1; }
+      }
+    } else {
+      best_s0 = 0.0f;
+    }
+    const float s_vec0 = groups4_max(best_s0);
+    const __half h_vec0 = __float2half(fminf(s_vec0, 65504.0f));
+    const float s_vec0_q = __half2float(h_vec0);
+    uint32_t rg0 = 0u;
+    if (s_vec0_q > 0.0f) {
+      const int r = static_cast<int>(lrintf(63.0f * (best_s0 / s_vec0_q)));
+      rg0 = static_cast<uint32_t>(r < 0 ? 0 : (r > 63 ? 63 : r));
+    }
+    const float s_qg0 = s_vec0_q * (static_cast<float>(rg0) * kInv63);
+    const float inv_sq0 = 1.0f / fmaxf(s_qg0, 1e-12f);
+    uint32_t c0[4];
+    float mse0 = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+      const uint32_t code = nearest_g4(x[j] * inv_sq0);
+      c0[j] = code;
+      const float diff = x[j] - s_qg0 * kG4F32[code];
+      mse0 += diff * diff;
+    }
+    const float e0 = groups4_sum(sub8_sum(mse0));
+
+    constexpr float kMidCands[2] = {0.92f, 1.02f};
+    float best_s1 = amax_g / kMidRiseMaxF32, best_score1 = -1.0f;
+    if (amax_g > 0.0f) {
+#pragma unroll
+      for (int ci = 0; ci < 2; ++ci) {
+        const float sm0 = kMidCands[ci] * (amax_g / kMidRiseMaxF32);
+        const float inv_odd = sm0 > 1e-12f ? (5.5f / sm0) : 0.0f;
+        float xc = 0.0f, cc = 0.0f;
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+          const float odd = static_cast<float>(static_cast<int>(nearest_m4(x[j] * inv_odd)) * 2 - 15);
+          xc += x[j] * odd;
+          cc += odd * odd;
+        }
+        xc = sub8_sum(xc);
+        cc = sub8_sum(cc);
+        const float sm1 = (cc > 0.0f && xc > 0.0f) ? ((xc * 5.5f) / cc) : sm0;
+        const float score = cc > 0.0f ? (xc * xc) / cc : 0.0f;
+        if (score > best_score1) { best_score1 = score; best_s1 = sm1; }
+      }
+    } else {
+      best_s1 = 0.0f;
+    }
+    const float s_vec1 = groups4_max(best_s1);
+    const __half h_vec1 = __float2half(fminf(s_vec1, 65504.0f));
+    const float s_vec1_q = __half2float(h_vec1);
+    uint32_t rg1 = 0u;
+    if (s_vec1_q > 0.0f) {
+      const int r = static_cast<int>(lrintf(63.0f * (best_s1 / s_vec1_q)));
+      rg1 = static_cast<uint32_t>(r < 0 ? 0 : (r > 63 ? 63 : r));
+    }
+    const float s_qg1 = s_vec1_q * (static_cast<float>(rg1) * kInv63);
+    const float inv_odd_q = s_qg1 > 1e-12f ? (5.5f / s_qg1) : 0.0f;
+    uint32_t c1[4];
+    float mse1 = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+      const uint32_t code = nearest_m4(x[j] * inv_odd_q);
+      c1[j] = code;
+      const float odd = static_cast<float>(static_cast<int>(code) * 2 - 15);
+      const float diff = x[j] - s_qg1 * (odd * kInv55);
+      mse1 += diff * diff;
+    }
+    const float e1 = groups4_sum(sub8_sum(mse1));
+
+    const bool use_midrise = (e1 < e0);
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) final_c[j] = use_midrise ? c1[j] : c0[j];
+    final_rg = use_midrise ? rg1 : rg0;
+    final_h16 = static_cast<uint16_t>(__half_as_ushort(use_midrise ? h_vec1 : h_vec0) & 0x7FFFu);
+    final_mode = use_midrise ? 1u : 0u;
+  }
+
+  uint16_t packed2 = 0u;
+#pragma unroll
+  for (uint32_t j = 0u; j < 4u; ++j) packed2 |= static_cast<uint16_t>((final_c[j] & 0xFu) << (j * 4u));
+  reinterpret_cast<uint16_t*>(slot_ptr)[lane] = packed2;
+
+  if constexpr (kBits == 5u) {
+    uint32_t msb4 = 0u;
+#pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) msb4 |= ((final_c[j] >> 4u) & 1u) << j;
+    uint32_t msb_word = msb4 << (sub * 4u);
+    msb_word |= __shfl_xor(msb_word, 1, 32);
+    msb_word |= __shfl_xor(msb_word, 2, 32);
+    msb_word |= __shfl_xor(msb_word, 4, 32);
+    if (sub == 0u) reinterpret_cast<uint32_t*>(slot_ptr + 64u)[g] = msb_word;
+  }
+
+  uint32_t r_lo = (sub == 0u) ? ((final_rg & 0x3Fu) << (g * 6u)) : 0u;
+  r_lo |= __shfl_xor(r_lo, 8, 32);
+  r_lo |= __shfl_xor(r_lo, 16, 32);
+  if (lane == 0u) {
+    const uint64_t hdr = static_cast<uint64_t>(final_h16) |
+                         (static_cast<uint64_t>(final_mode & 1u) << 15u) |
+                         (static_cast<uint64_t>(r_lo) << 16u);
+    store_hdr(slot_ptr, (kBits == 5u) ? 88u : 72u, hdr);
+  }
+}
+
+template <uint32_t kBits>
+__device__ __forceinline__ void decode_128_rot4(const uint8_t* slot_ptr, uint32_t lane, float (&out)[4]) {
+  constexpr uint32_t kSlotBytes = (kBits == 5u) ? 88u : 72u;
+  const uint64_t hdr = load_hdr(slot_ptr, kSlotBytes);
+  const uint32_t mode = static_cast<uint32_t>((hdr >> 15u) & 1ull);
+  const uint32_t g = lane >> 3u;
+  const uint32_t rg = static_cast<uint32_t>((hdr >> (16u + g * 6u)) & 0x3Full);
+  const float svec = __half2float(__ushort_as_half(static_cast<uint16_t>(hdr & 0x7FFFull)));
+  const float group_scale = (mode != 0u) ? (svec * (kInv55 * kInv63) * static_cast<float>(rg))
+                                         : (svec * (static_cast<float>(rg) * kInv63));
+  const uint32_t w2 = reinterpret_cast<const uint16_t*>(slot_ptr)[lane];
+  if constexpr (kBits == 5u) {
+    const uint32_t msb_w = reinterpret_cast<const uint32_t*>(slot_ptr + 64u)[g];
+    const uint32_t msb4 = (msb_w >> ((lane & 7u) * 4u)) & 0xFu;
+#pragma unroll
+    for (uint32_t e = 0u; e < 4u; ++e) {
+      const uint32_t code5 = ((w2 >> (e * 4u)) & 0xFu) | (((msb4 >> e) & 1u) << 4u);
+      out[e] = kG5F32[code5] * group_scale;
+    }
+  } else {
+    if (mode != 0u) {
+#pragma unroll
+      for (uint32_t e = 0u; e < 4u; ++e) {
+        out[e] = static_cast<float>(static_cast<int>((w2 >> (e * 4u)) & 0xFu) * 2 - 15) * group_scale;
+      }
+    } else {
+#pragma unroll
+      for (uint32_t e = 0u; e < 4u; ++e) {
+        out[e] = kG4F32[(w2 >> (e * 4u)) & 0xFu] * group_scale;
+      }
+    }
+  }
+}
+
+}  // namespace rotg4
+
+// Evict 64 contiguous FP16 tokens from recent ring into 1 RotG4 cold block (0 B LDS, 0 B scratch).
+// Grid: (2, 64, 1), Block: (32, 1, 1). bits=5 (K, 88 B/vec) or bits=4 (V, 72 B/vec).
+extern "C" __global__ __launch_bounds__(32)
+void glimmer_kv_evict_fp16_to_rotg4_kernel(
+    const __half* __restrict__ recent_fp16,
+    uint32_t* __restrict__ cold_q,
+    uint16_t* __restrict__ /*cold_scale_unused*/,
+    uint32_t recent_read_head,
+    uint32_t cold_block_idx,
+    int32_t  bits) {
+  if (recent_fp16 == nullptr || cold_q == nullptr) return;
+  const uint32_t kvh  = static_cast<uint32_t>(blockIdx.x);
+  const uint32_t t    = static_cast<uint32_t>(blockIdx.y);
+  const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+  if (kvh >= KV2B_NUM_KV_HEADS || t >= KV2B_GROUP_SIZE || lane >= 32u) return;
+
+  const uint32_t slot = (recent_read_head + t) & KV2B_RECENT_MASK;
+  const size_t src_off = static_cast<size_t>(slot) * KV2B_KV_WIDTH +
+                         static_cast<size_t>(kvh) * KV2B_HEAD_DIM + static_cast<size_t>(lane) * 4ULL;
+  const uint2 h4 = *reinterpret_cast<const uint2*>(recent_fp16 + src_off);
+  const __half2 h0 = *reinterpret_cast<const __half2*>(&h4.x);
+  const __half2 h1 = *reinterpret_cast<const __half2*>(&h4.y);
+  const uint32_t salt = (bits == 5) ? rotg4::kSaltKQ : rotg4::kSaltVO;
+  float x[4] = {
+      strata::gfx1101::math::sanitize_finite_f32(__half2float(__low2half(h0)))  * rotg4::sign_of(lane * 4u + 0u, salt),
+      strata::gfx1101::math::sanitize_finite_f32(__half2float(__high2half(h0))) * rotg4::sign_of(lane * 4u + 1u, salt),
+      strata::gfx1101::math::sanitize_finite_f32(__half2float(__low2half(h1)))  * rotg4::sign_of(lane * 4u + 2u, salt),
+      strata::gfx1101::math::sanitize_finite_f32(__half2float(__high2half(h1))) * rotg4::sign_of(lane * 4u + 3u, salt),
+  };
+  rotg4::wht128_warp(x, lane);
+
+  const uint64_t vec_idx = (static_cast<uint64_t>(cold_block_idx) * KV2B_GROUP_SIZE + t) * KV2B_NUM_KV_HEADS + kvh;
+  uint8_t* dst_base = reinterpret_cast<uint8_t*>(cold_q);
+  if (bits == 5) {
+    rotg4::encode_128_warp<5u>(x, lane, dst_base + vec_idx * 88ULL);
+  } else {
+    rotg4::encode_128_warp<4u>(x, lane, dst_base + vec_idx * 72ULL);
+  }
+}
+
+// 3-Region GQA-16 Online-Softmax Attention over Global RotG4:k5v4 KV (0 B LDS, 0 B scratch).
+// Contiguous lane*4+0..3 layout matches verify_gated_attention bit-for-bit when cold_blocks == 0.
+// Grid: (32, rows, 1), Block: (32, 1, 1).
+extern "C" __global__ __launch_bounds__(32)
+void glimmer_gqa16_global_rotg4_rows_kernel(
+    const float* __restrict__ q_in,
+    const float* __restrict__ gate_in,
+    const __half* __restrict__ k_sink_fp16,
+    const __half* __restrict__ v_sink_fp16,
+    const uint32_t* __restrict__ k_cold_q,
+    const uint16_t* __restrict__ /*k_cold_scale_unused*/,
+    const uint32_t* __restrict__ v_cold_q,
+    const uint16_t* __restrict__ /*v_cold_scale_unused*/,
+    float* __restrict__ out_f32,
+    const int32_t* base_pos,
+    const __half* __restrict__ tree_k,
+    const __half* __restrict__ tree_v,
+    const uint16_t* __restrict__ masks,
+    float    attn_scale) {
+  if (q_in == nullptr || out_f32 == nullptr) return;
+  const uint32_t qh   = static_cast<uint32_t>(blockIdx.x);
+  const uint32_t row  = static_cast<uint32_t>(blockIdx.y);
+  const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+  if (qh >= KV2B_NUM_Q_HEADS || lane >= 32u) return;
+
+  const uint32_t base = static_cast<uint32_t>(*base_pos);
+  const uint32_t len = base + (masks ? 0u : row + 1u);
+  const uint32_t stored = base + (masks ? 0u : static_cast<uint32_t>(gridDim.y));
+  constexpr uint32_t hot = KV2B_SINK_TOKENS + KV2B_RECENT_TOKENS;
+  const uint32_t cold_blocks = stored > hot ? (stored - hot + 63u) / 64u : 0u;
+  const uint32_t sink_len = min(len, KV2B_SINK_TOKENS);
+  const uint32_t recent_count = len - sink_len - cold_blocks * KV2B_GROUP_SIZE;
+  const uint32_t recent_head = (len - sink_len) & KV2B_RECENT_MASK;
+  const __half* k_recent_fp16 = k_sink_fp16 + KV2B_SINK_TOKENS * KV2B_KV_WIDTH;
+  const __half* v_recent_fp16 = v_sink_fp16 + KV2B_SINK_TOKENS * KV2B_KV_WIDTH;
+
+  const size_t q_off = (static_cast<size_t>(row) * KV2B_NUM_Q_HEADS + qh) * KV2B_HEAD_DIM + static_cast<size_t>(lane) * 4ULL;
+  const uint32_t kvh = qh >> 4u;
+  const size_t kv_lane_off = static_cast<size_t>(kvh) * KV2B_HEAD_DIM + static_cast<size_t>(lane) * 4ULL;
+
+  constexpr float kRcpLn2 = 1.44269504088896340736f;
+  const float scale_log2 = attn_scale * kRcpLn2;
+  const float q0 = q_in[q_off + 0] * scale_log2;
+  const float q1 = q_in[q_off + 1] * scale_log2;
+  const float q2 = q_in[q_off + 2] * scale_log2;
+  const float q3 = q_in[q_off + 3] * scale_log2;
+
+  float m_max = -1e30f;
+  float l_sum = 0.0f;
+  float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+  auto update_fp16 = [&](const __half* kp_base, const __half* vp_base) {
+    const uint2 k4 = *reinterpret_cast<const uint2*>(kp_base);
+    const __half2 kh0 = *reinterpret_cast<const __half2*>(&k4.x);
+    const __half2 kh1 = *reinterpret_cast<const __half2*>(&k4.y);
+    float dot = q0 * __half2float(__low2half(kh0)) + q1 * __half2float(__high2half(kh0)) +
+                q2 * __half2float(__low2half(kh1)) + q3 * __half2float(__high2half(kh1));
+    dot = strata::gfx1101::wave32::reduce_sum_f32(dot);
+    const float m_new = fmaxf(m_max, dot);
+    const float alpha = exp2f(m_max - m_new);
+    const float p = exp2f(dot - m_new);
+    l_sum = l_sum * alpha + p;
+    o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+    m_max = m_new;
+    const uint2 v4 = *reinterpret_cast<const uint2*>(vp_base);
+    const __half2 vh0 = *reinterpret_cast<const __half2*>(&v4.x);
+    const __half2 vh1 = *reinterpret_cast<const __half2*>(&v4.y);
+    o0 = fmaf(p, __half2float(__low2half(vh0)), o0);
+    o1 = fmaf(p, __half2float(__high2half(vh0)), o1);
+    o2 = fmaf(p, __half2float(__low2half(vh1)), o2);
+    o3 = fmaf(p, __half2float(__high2half(vh1)), o3);
+  };
+
+  // Region 0: Sink-64 FP16
+  if (sink_len > 0u && k_sink_fp16 != nullptr && v_sink_fp16 != nullptr) {
+    for (uint32_t t = 0u; t < sink_len; ++t) {
+      const size_t off = static_cast<size_t>(t) * KV2B_KV_WIDTH + kv_lane_off;
+      update_fp16(k_sink_fp16 + off, v_sink_fp16 + off);
+    }
+  }
+
+  // Region 1: Cold RotG4:k5v4 (accumulate in rotated space -> single inverse RHT-128)
+  if (cold_blocks > 0u && k_cold_q != nullptr && v_cold_q != nullptr) {
+    float q_rot[4] = {
+        q0 * rotg4::sign_of(lane * 4u + 0u, rotg4::kSaltKQ),
+        q1 * rotg4::sign_of(lane * 4u + 1u, rotg4::kSaltKQ),
+        q2 * rotg4::sign_of(lane * 4u + 2u, rotg4::kSaltKQ),
+        q3 * rotg4::sign_of(lane * 4u + 3u, rotg4::kSaltKQ),
+    };
+    rotg4::wht128_warp(q_rot, lane);
+
+    float m_rot = -1e30f;
+    float l_rot = 0.0f;
+    float a_rot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint8_t* k_u8 = reinterpret_cast<const uint8_t*>(k_cold_q);
+    const uint8_t* v_u8 = reinterpret_cast<const uint8_t*>(v_cold_q);
+    const uint32_t cold_toks = cold_blocks * KV2B_GROUP_SIZE;
+
+    for (uint32_t t = 0u; t < cold_toks; ++t) {
+      const uint64_t vidx = static_cast<uint64_t>(t) * KV2B_NUM_KV_HEADS + kvh;
+      float k_rot[4], v_rot[4];
+      rotg4::decode_128_rot4<5u>(k_u8 + vidx * 88ULL, lane, k_rot);
+      float dot = q_rot[0] * k_rot[0] + q_rot[1] * k_rot[1] +
+                  q_rot[2] * k_rot[2] + q_rot[3] * k_rot[3];
+      dot = strata::gfx1101::wave32::reduce_sum_f32(dot);
+      rotg4::decode_128_rot4<4u>(v_u8 + vidx * 72ULL, lane, v_rot);
+      const float m_new = fmaxf(m_rot, dot);
+      const float alpha = exp2f(m_rot - m_new);
+      const float p = exp2f(dot - m_new);
+      l_rot = l_rot * alpha + p;
+      a_rot[0] = fmaf(p, v_rot[0], a_rot[0] * alpha);
+      a_rot[1] = fmaf(p, v_rot[1], a_rot[1] * alpha);
+      a_rot[2] = fmaf(p, v_rot[2], a_rot[2] * alpha);
+      a_rot[3] = fmaf(p, v_rot[3], a_rot[3] * alpha);
+      m_rot = m_new;
+    }
+
+    // Single inverse RHT-128 on accumulated rotated V output, then merge into online softmax
+    rotg4::wht128_warp(a_rot, lane);
+    a_rot[0] *= rotg4::sign_of(lane * 4u + 0u, rotg4::kSaltVO);
+    a_rot[1] *= rotg4::sign_of(lane * 4u + 1u, rotg4::kSaltVO);
+    a_rot[2] *= rotg4::sign_of(lane * 4u + 2u, rotg4::kSaltVO);
+    a_rot[3] *= rotg4::sign_of(lane * 4u + 3u, rotg4::kSaltVO);
+
+    const float m_new = fmaxf(m_max, m_rot);
+    const float a_hot = exp2f(m_max - m_new);
+    const float a_cld = exp2f(m_rot - m_new);
+    l_sum = l_sum * a_hot + l_rot * a_cld;
+    o0 = fmaf(a_rot[0], a_cld, o0 * a_hot);
+    o1 = fmaf(a_rot[1], a_cld, o1 * a_hot);
+    o2 = fmaf(a_rot[2], a_cld, o2 * a_hot);
+    o3 = fmaf(a_rot[3], a_cld, o3 * a_hot);
+    m_max = m_new;
+  }
+
+  // Region 2: Recent-2048 FP16 ring + Tree suffix nodes
+  {
+    uint32_t active = masks ? masks[row] : 0u;
+    const uint32_t r_start = (recent_head + KV2B_RECENT_TOKENS - recent_count) & KV2B_RECENT_MASK;
+    for (uint32_t t = 0u; t < recent_count || active; ++t) {
+      const bool suffix = t >= recent_count;
+      const uint32_t slot = suffix ? static_cast<uint32_t>(__ffs(active) - 1) : ((r_start + t) & KV2B_RECENT_MASK);
+      if (suffix) active &= active - 1u;
+      const size_t off = static_cast<size_t>(slot) * KV2B_KV_WIDTH + kv_lane_off;
+      update_fp16((suffix ? tree_k : k_recent_fp16) + off, (suffix ? tree_v : v_recent_fp16) + off);
+    }
+  }
+
+  const float inv_l = (l_sum > 0.0f && isfinite(l_sum)) ? (1.0f / l_sum) : 0.0f;
+  const float vals[4] = {o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l};
+  if (gate_in != nullptr) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float g = gate_in[q_off + j];
+      const float sig = 1.0f / (1.0f + exp2f(-g * kRcpLn2));
+      out_f32[q_off + j] = vals[j] * sig;
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) out_f32[q_off + j] = vals[j];
+  }
+}
+
 }  // namespace strata::glimmer::hip_kernels

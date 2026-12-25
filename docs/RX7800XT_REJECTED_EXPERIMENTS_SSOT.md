@@ -1,6 +1,6 @@
 # RX 7800 XT (`gfx1101`) Rejected & Neutral Experiments — SSOT Do-Not-Repeat Ledger
 
-**Branch:** `rx7800xt-opt` | **Base HEAD:** `59f494b45c4131ad78502c4d677f8feb3087335a` | **Updated:** 2026-12-24
+**Branch:** `rx7800xt-opt` | **Base HEAD:** `377442e82`+ | **Updated:** 2026-12-25
 **Scope:** Canonical do-not-repeat ledger shared by Codex and AGY covering **W12–W22** and **Wave A–D** (plus pre-W12 critical traps from `docs/RX7800XT_MEASURED_LEDGER.md`).
 **Rule:** Do **not** re-enable, re-implement, or re-benchmark any entry below unless its **Reopen Condition** is explicitly met. Every figure traces to `docs/RX7800XT_MEASURED_LEDGER.md`, `docs/research/RX7800XT_RDNA3_PORTS_2026_12_24.md`, or `docs/bench-results/kfd-*/results.json`.
 
@@ -10,9 +10,23 @@
 
 Eight waves on the committed FP16 prefix passed all 14 text hashes but the inventory calculation peaked at KL 0.00782753. Separate compiled entry points reproduced the same drift. Four waves with short-prompt gating peaked at 0.00349090 across the same forced inputs. Reopen eight waves with a different accumulation/merge strategy and new unseen continuations. Unconditional four-wave dispatch also changed two short chats. [Evidence](bench-results/kfd-split-attention-20261224/README.md)
 
-## KFD global KV accuracy (2026-12-24)
+## KFD global KV accuracy (2026-12-24; superseded at `ctx <= 458,752` by `RotG4:k5v4` on 2026-12-25)
 
-Early 2-bit eviction plus the changed global attention path exceeded KL 0.006. Peak 0.166570 on forced rows at 2182 prompt tokens, despite identical decoded text. Keep this experimental. Reopen for measured improvements in attention parity, protected outlier channels or mixed precision. Compare zero, one and two evictions separately. [Evidence](bench-results/kfd-kv-budget-20261224/README.md)
+Early 2-bit eviction plus the changed global attention path exceeded KL 0.006. Peak 0.166570 on forced rows at 2182 prompt tokens, despite identical decoded text. Keep the raw 2-bit path experimental (`ctx > 458,752`); `RotG4:k5v4` (`2026-12-25`) passed `replay.py --force-cold` with `max_kl = 0.001684` (1 eviction) and `0.003855` (2 evictions, `<= 0.006`). [Evidence](bench-results/kfd-kv-budget-20261224/README.md)
+
+## 2026-12-25 — Track 1 / Track 2A / Track 2B / Head-Screen Rejected Experiments (`gfx1101` Headless `15,872 MiB`)
+
+| Track | Experiment / Variant | Date | Measured Regression / KL | Root Cause | Status | Reopen Condition |
+|---|---|---|---|---|---|---|
+| **Track 1** | `use_bn128 = (N >= 16384 && rows >= 128u)` (`128t` on `N=4096/6656` at `rows=512`) | 2026-12-25 | `ffn_down_iq3s` regressed **`+47.3%`** | Halved N-tiles / wave starvation on medium `N` | **REJECTED / REVERTED** | Keep `BN=128` gated to wide `N >= 16384` |
+| **Track 1** | `gemm_wmma_iq3_pair_pf128_kernel` (128-row fused `Q+Gate`) | 2026-12-25 | `qkv_proj` regressed **`+6.3 ms`** | Register/LDS pressure on `Q=4096` fused pair at 128 rows | **REJECTED / REVERTED** | Keep 64-row/separate wide tiles for QKV |
+| **Track 1** | `Q4_K`/`Q5_K` PF128 with `BK=128` (`32 KiB` LDS) | 2026-12-25 | Regressed **`+1.0 ms`** vs `BK=64` (`16 KiB` LDS) | 32 KiB LDS halved CU occupancy vs native `j64` `BK=64` | **REJECTED / REVERTED** | Keep `BK=64` matching native `j64` super-block |
+| **Track 1** | `iq3s_i8_decode_fragment_fast` inline asm in `glimmer_wmma_iq3s_i8_kernel` | 2026-12-25 | Regressed **`+0.34 ms`** | Inline asm blocked LLVM dual-issue / instruction scheduling | **REJECTED / REVERTED** | Let LLVM schedule full-rate C++ SWAR intrinsics |
+| **Track 2A** | Draft Direct-A / 1-wave / 2-wave (`df2_gemm_wmma_q4k_fused_gu_silu_m16_direct_a_kernel`, `gemm_wmma_bf16_m16_1wave_kernel`, `k_q4k_qkv2`) | 2026-12-25 | All regressed Draft round time | Lost 4-wave `s_X` LDS reuse / occupancy balance | **REJECTED / REVERTED** | Keep 4-wave 128t `s_X` LDS + Split-K=4 |
+| **Track 2A** | Draft `dequant_q4k_16_u4_h2` / `DB_H2` on `Q4_K` | 2026-12-25 | Collapsed `avg_accept` **`5.08 → 1.63`** | FP16 scale/min rounding corrupted Q4_K draft logits | **REJECTED / REVERTED** | Keep FP32 `ds`/`dm` in Q4_K dequant |
+| **Track 2B** | Full Per-64 `v_mad_i32_i24` on IQ3 M=16 Verify (`41.73 → 40.14 ms/r`) | 2026-12-25 | Full-vocab forced probe **`max_kl = 0.016147 > 0.006`** (cases 2/4/6/8: `0.0076/0.0090/0.0120/0.0161`), `r0` accept `6.10 → 2.61` (`131.09 → 56.56 tok/s`) | RMSNorm outlier spikes inside one 32-elem half crush precision of adjacent 32-elem half | **REJECTED / REVERTED** | Reopen only with explicit outlier-channel split/protection + full-vocab `max_kl <= 0.006` |
+| **Track 2B** | Exact Per-32 + `__mul24` + hoisted `d_blk` (`acc_kb`) | 2026-12-25 | Verify16 regressed **`41.73 → 42.15 ms/r`** (`+0.42 ms/r`) | Extra VGPR pressure from hoisting `acc_kb` | **REJECTED / REVERTED** | Keep direct per-`ib32` `fmaf` without `acc_kb` |
+| **Shelf #3** | Removing `s_X[16][256]` LDS + software prefetch from `lm_head_3bit_screen_m16_kernel` | 2026-12-25 | `lm_hs_screen3b` regressed **`1.389 → 1.655 ms`** (`+0.266 ms`) | Lost 8-wave `s_X` sharing & HBM prefetch latency hiding | **REJECTED / REVERTED** | Keep XOR `s_X[16][256]` + tile prefetch + per-128-K INT32 accumulation (`1.139 ms`) |
 
 ## 1. W12–W22 Rejected & Neutral Experiments (HIP / ROCm 10.2 Display `15,360 MiB`)
 

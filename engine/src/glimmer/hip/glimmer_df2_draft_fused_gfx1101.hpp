@@ -434,6 +434,90 @@ __global__ void __launch_bounds__(256) df2_conv_s0_vec4_f16_kernel(
   }
 }
 
+// Wave 25: Fused Split-K reduction of BF16 conv_proj partial sums + side=0 grouped dynamic conv.
+// Reduces dyn_part[SplitK, M, 4*n_groups] -> dyn_out[M, 4*n_groups] (for downstream conv_s1)
+// in 1:1 thread correspondence (H/4 == 4*(H/16) = 1664 threads/row) with 0 extra launches.
+template <int SplitK>
+__global__ void __launch_bounds__(256) df2_conv_s0_vec4_f16_splitk_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ dyn_part,
+    float* __restrict__ dyn_out,
+    const float* __restrict__ base,
+    uint16_t* __restrict__ out_f16,
+    int M, int H) {
+  const int b = blockIdx.y;
+  if (b >= M) return;
+  const int tid_g = blockIdx.x * blockDim.x + threadIdx.x;
+  const int c4 = tid_g << 2;
+  if (c4 >= H) return;
+
+  const int n_groups = H >> 4;
+  if (n_groups <= 0) return;
+  const int dyn_cols = 4 * n_groups;
+  const size_t part_stride = static_cast<size_t>(M) * static_cast<size_t>(dyn_cols);
+  const size_t row_dyn_off = static_cast<size_t>(b) * static_cast<size_t>(dyn_cols);
+
+  if (tid_g < dyn_cols) {
+    float s = 0.0f;
+#pragma unroll
+    for (int sk = 0; sk < SplitK; ++sk) {
+      s += dyn_part[static_cast<size_t>(sk) * part_stride + row_dyn_off + tid_g];
+    }
+    dyn_out[row_dyn_off + tid_g] = s;
+  }
+
+  const int g = (c4 >> 4) < n_groups ? (c4 >> 4) : (n_groups - 1);
+  float d0 = 0.0f;
+  float d1 = 0.0f;
+#pragma unroll
+  for (int sk = 0; sk < SplitK; ++sk) {
+    const float* p_row = dyn_part + static_cast<size_t>(sk) * part_stride + row_dyn_off;
+    d0 += p_row[g];
+    if (b > 0) d1 += p_row[n_groups + g];
+  }
+
+  const size_t row_off = static_cast<size_t>(b) * H;
+  const bool vec4_ok = ((H & 3) == 0) &&
+                       ((reinterpret_cast<uintptr_t>(x) & 15ULL) == 0ULL) &&
+                       ((reinterpret_cast<uintptr_t>(base) & 15ULL) == 0ULL) &&
+                       ((reinterpret_cast<uintptr_t>(out_f16) & 7ULL) == 0ULL);
+  if (vec4_ok && c4 + 3 < H) {
+    const float4 xv = *reinterpret_cast<const float4*>(x + row_off + c4);
+    const float4 b0 = *reinterpret_cast<const float4*>(base + c4);
+    float4 acc;
+    acc.x = (b0.x + d0) * xv.x;
+    acc.y = (b0.y + d0) * xv.y;
+    acc.z = (b0.z + d0) * xv.z;
+    acc.w = (b0.w + d0) * xv.w;
+    if (b > 0) {
+      const float4 xp = *reinterpret_cast<const float4*>(x + static_cast<size_t>(b - 1) * H + c4);
+      const float4 b1 = *reinterpret_cast<const float4*>(base + H + c4);
+      acc.x = fmaf(b1.x + d1, xp.x, acc.x);
+      acc.y = fmaf(b1.y + d1, xp.y, acc.y);
+      acc.z = fmaf(b1.z + d1, xp.z, acc.z);
+      acc.w = fmaf(b1.w + d1, xp.w, acc.w);
+    }
+    ushort4 out4;
+    out4.x = __half_as_ushort(__float2half(acc.x));
+    out4.y = __half_as_ushort(__float2half(acc.y));
+    out4.z = __half_as_ushort(__float2half(acc.z));
+    out4.w = __half_as_ushort(__float2half(acc.w));
+    *reinterpret_cast<ushort4*>(out_f16 + row_off + c4) = out4;
+  } else {
+    for (int c = c4; c < H; ++c) {
+      const float w0 = base[c] + d0;
+      float acc = w0 * x[row_off + c];
+      if (b > 0) {
+        acc = fmaf(base[H + c] + d1, x[static_cast<size_t>(b - 1) * H + c], acc);
+      }
+      out_f16[row_off + c] = __half_as_ushort(__float2half(acc));
+    }
+  }
+}
+
+template __global__ void df2_conv_s0_vec4_f16_splitk_kernel<4>(
+    const float*, const float*, float*, const float*, uint16_t*, int, int);
+
 // ============================================================================
 // 1b. Fused side=1 grouped dynamic conv + residual add + next RMSNorm
 //     Eliminates 10 launches/round and 10x M*H*4 global round-trips on d_h.
@@ -929,6 +1013,400 @@ __global__ void __launch_bounds__(32) df2_selector_walk_w32_vec8_kernel(
       out_draft_toks[slot + 1] = chosen;
     }
     pred = __shfl(chosen, 0, 32);
+  }
+}
+
+// ============================================================================
+// 4. Shelf-ported GPU-resident DFlash-2 Adaptive Mini-Tree Builder (256 threads)
+//    - 1 WGP (256 threads = 8 Wave32s, 16 threads/candidate x 16 parallel cands)
+//    - ~2.8 KiB LDS, 0 B scratch -> ~10x faster than serial Wave32 (~25 us/r)
+//    - Scores all 15 primary slots via Markov BF16 codebook (exact softmax top-4)
+//    - Per-round confidence lock: prod4 >= p_lock (0.85) -> pure 1+15 chain
+//    - Otherwise: greedy reach expansion + parent-conditioned codebook re-scoring
+//      for shallow non-primary branches (depth <= 3, ext_steps < 2, ext_gamma=0.75)
+//    - Primary-chain-first physical layout (topologically valid: parent[i] < i)
+// ============================================================================
+__device__ __forceinline__ void df2_adaptive_score_row_256(
+    const float* __restrict__ top16_val,
+    const int32_t* __restrict__ top16_idx,
+    const float* __restrict__ gate,
+    const uint16_t* __restrict__ pred_cb,
+    const uint16_t* __restrict__ succ_cb,
+    int slot,
+    int32_t pred,
+    int rank,
+    int tid,
+    float* s_pred_h,
+    float* cand_scores,
+    int32_t* cand_ids,
+    int32_t* out_ids,
+    float* out_probs,
+    uint32_t* out_count) {
+  const int cand_idx = tid >> 4;   // 0..15 (16 candidates in parallel!)
+  const int clane    = tid & 15;   // 0..15 (16 threads per candidate)
+
+  if (pred >= 0) {
+    for (int r = tid; r < rank; r += 256) {
+      const float pv = df2_draft_fuse_detail::bf16_to_f32_fused(
+          pred_cb[static_cast<size_t>(pred) * static_cast<size_t>(rank) + r]);
+      s_pred_h[r] = pv * gate[static_cast<size_t>(slot) * static_cast<size_t>(rank) + r];
+    }
+  }
+  __syncthreads();
+
+  const int32_t cand = top16_idx[slot * 16 + cand_idx];
+  float acc = 0.0f;
+  if (cand >= 0 && pred >= 0) {
+    if (rank == 256) {
+      const int r0 = clane * 16;
+      const uint4 u0 = *reinterpret_cast<const uint4*>(
+          succ_cb + static_cast<size_t>(cand) * 256ULL + r0);
+      const uint4 u1 = *reinterpret_cast<const uint4*>(
+          succ_cb + static_cast<size_t>(cand) * 256ULL + r0 + 8);
+      const uint16_t* h0 = reinterpret_cast<const uint16_t*>(&u0);
+      const uint16_t* h1 = reinterpret_cast<const uint16_t*>(&u1);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        acc = fmaf(s_pred_h[r0 + j], df2_draft_fuse_detail::bf16_to_f32_fused(h0[j]), acc);
+      }
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        acc = fmaf(s_pred_h[r0 + 8 + j], df2_draft_fuse_detail::bf16_to_f32_fused(h1[j]), acc);
+      }
+    } else {
+      const uint16_t* sc_row = succ_cb + static_cast<size_t>(cand) * static_cast<size_t>(rank);
+      for (int r = clane; r < rank; r += 16) {
+        acc = fmaf(s_pred_h[r], df2_draft_fuse_detail::bf16_to_f32_fused(sc_row[r]), acc);
+      }
+    }
+  }
+  acc += __shfl_xor(acc, 8, 16);
+  acc += __shfl_xor(acc, 4, 16);
+  acc += __shfl_xor(acc, 2, 16);
+  acc += __shfl_xor(acc, 1, 16);
+
+  if (clane == 0) {
+    cand_ids[cand_idx] = cand;
+    cand_scores[cand_idx] = (cand >= 0) ? (top16_val[slot * 16 + cand_idx] + acc) : -INFINITY;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    float max_s = -INFINITY;
+    for (int k = 0; k < 16; ++k) {
+      if (cand_ids[k] >= 0 && isfinite(cand_scores[k]) && cand_scores[k] > max_s) {
+        max_s = cand_scores[k];
+      }
+    }
+    float sum_exp = 0.0f;
+    uint32_t valid = 0u;
+    if (isfinite(max_s)) {
+      for (int k = 0; k < 16; ++k) {
+        if (cand_ids[k] >= 0 && isfinite(cand_scores[k])) {
+          const float d = cand_scores[k] - max_s;
+          sum_exp += (d > -80.0f) ? expf(d) : 0.0f;
+          ++valid;
+        }
+      }
+    }
+    const float inv_sum = (sum_exp > 0.0f && isfinite(sum_exp)) ? (1.0f / sum_exp) : 0.0f;
+    uint32_t used_mask = 0u;
+    uint32_t keep = 0u;
+    const uint32_t limit = (valid < 4u) ? valid : 4u;
+    for (uint32_t r = 0u; r < limit; ++r) {
+      int best_k = -1;
+      float best_s = -INFINITY;
+      for (int k = 0; k < 16; ++k) {
+        if ((used_mask & (1u << k)) != 0u) continue;
+        if (cand_ids[k] < 0 || !isfinite(cand_scores[k])) continue;
+        if (best_k < 0 || cand_scores[k] > best_s) {
+          best_k = k;
+          best_s = cand_scores[k];
+        }
+      }
+      if (best_k < 0) break;
+      used_mask |= (1u << best_k);
+      out_ids[keep] = cand_ids[best_k];
+      const float d = best_s - max_s;
+      out_probs[keep] = (d > -80.0f) ? (expf(d) * inv_sum) : 0.0f;
+      ++keep;
+    }
+    for (uint32_t r = keep; r < 4u; ++r) {
+      out_ids[r] = -1;
+      out_probs[r] = 0.0f;
+    }
+    *out_count = keep;
+  }
+  __syncthreads();
+}
+
+extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_w256_kernel(
+    const float* __restrict__ top16_val,
+    const int32_t* __restrict__ top16_idx,
+    const float* __restrict__ gate,
+    const uint16_t* __restrict__ pred_cb,
+    const uint16_t* __restrict__ succ_cb,
+    const int32_t* __restrict__ d_anchor_ptr,
+    int32_t* __restrict__ out_draft_toks,
+    int32_t* __restrict__ out_tree_tokens,
+    uint8_t* __restrict__ out_tree_parent,
+    int32_t* __restrict__ out_tree_depth,
+    uint16_t* __restrict__ out_tree_masks,
+    uint32_t* __restrict__ out_tree_meta,
+    int M_slots,
+    int rank,
+    float p_lock,
+    float ext_gamma) {
+  constexpr uint32_t kMaxNodes = 16u;
+  constexpr uint32_t kMaxDrafts = 15u;
+  constexpr uint32_t kRet = 4u;
+  constexpr uint32_t kPoolCap = 64u;
+
+  __shared__ alignas(16) float s_pred_h[256];
+  __shared__ int32_t  prim_ids[kMaxDrafts][kRet];
+  __shared__ float    prim_probs[kMaxDrafts][kRet];
+  __shared__ uint32_t prim_count[kMaxDrafts];
+
+  __shared__ int32_t  node_token[kMaxNodes];
+  __shared__ uint8_t  node_parent[kMaxNodes];
+  __shared__ uint8_t  node_depth[kMaxNodes];
+  __shared__ float    node_reach[kMaxNodes];
+  __shared__ uint8_t  node_is_primary[kMaxNodes];
+  __shared__ uint8_t  node_ext_steps[kMaxNodes];
+
+  __shared__ uint8_t  pool_parent[kPoolCap];
+  __shared__ int32_t  pool_token[kPoolCap];
+  __shared__ uint8_t  pool_depth[kPoolCap];
+  __shared__ float    pool_reach[kPoolCap];
+  __shared__ uint8_t  pool_is_primary[kPoolCap];
+  __shared__ uint8_t  pool_ext_steps[kPoolCap];
+  __shared__ uint8_t  pool_used[kPoolCap];
+
+  __shared__ int32_t  recomp_ids[kRet];
+  __shared__ float    recomp_probs[kRet];
+  __shared__ uint32_t recomp_valid;
+  __shared__ float    s_cand_scores[kMaxNodes];
+  __shared__ int32_t  s_cand_ids[kMaxNodes];
+  __shared__ uint8_t  s_order_old[kMaxNodes];
+  __shared__ uint8_t  s_old_to_new[kMaxNodes];
+  __shared__ uint16_t s_masks[kMaxNodes];
+
+  __shared__ int32_t  s_next_pred;
+  __shared__ uint32_t s_use_chain;
+  __shared__ uint32_t s_done;
+  __shared__ uint32_t s_recomp_flag;
+  __shared__ int      s_recomp_row;
+  __shared__ int32_t  s_recomp_pred;
+  __shared__ uint8_t  s_recomp_parent;
+  __shared__ float    s_recomp_reach;
+  __shared__ uint8_t  s_recomp_ext;
+  __shared__ uint32_t s_num_nodes;
+  __shared__ uint32_t s_pool_size;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int32_t anchor = d_anchor_ptr ? *d_anchor_ptr : 0;
+  const uint32_t draft_rows = (M_slots > 0 && M_slots <= static_cast<int>(kMaxDrafts))
+                                  ? static_cast<uint32_t>(M_slots) : kMaxDrafts;
+  const uint32_t target_nodes = draft_rows + 1u;
+
+  if (tid == 0) out_draft_toks[0] = anchor;
+
+  // 1. Score primary chain [0..draft_rows-1] via Markov codebook
+  int32_t pred = anchor;
+  float prod4 = 1.0f;
+  bool any_invalid = false;
+  for (uint32_t row = 0u; row < draft_rows; ++row) {
+    df2_adaptive_score_row_256(
+        top16_val, top16_idx, gate, pred_cb, succ_cb,
+        static_cast<int>(row), pred, rank, tid,
+        s_pred_h, s_cand_scores, s_cand_ids,
+        prim_ids[row], prim_probs[row], &prim_count[row]);
+    if (tid == 0) {
+      int32_t next_p = -1;
+      if (prim_count[row] > 0u) {
+        next_p = prim_ids[row][0];
+      } else {
+        next_p = top16_idx[row * 16u];
+        any_invalid = true;
+      }
+      out_draft_toks[row + 1u] = next_p;
+      if (row < 4u) prod4 *= (prim_count[row] > 0u) ? prim_probs[row][0] : 0.0f;
+      s_next_pred = next_p;
+    }
+    __syncthreads();
+    pred = s_next_pred;
+    __syncthreads();
+  }
+
+  // 2. High-confidence fast path: prod4 >= p_lock -> pure 1+15 linear chain
+  if (tid == 0) {
+    s_use_chain = (any_invalid || draft_rows < 4u || prod4 >= p_lock) ? 1u : 0u;
+  }
+  __syncthreads();
+  if (s_use_chain != 0u) {
+    if (tid < static_cast<int>(target_nodes)) {
+      out_tree_tokens[tid] = (tid == 0) ? anchor : out_draft_toks[tid];
+      out_tree_parent[tid] = (tid == 0) ? 0u : static_cast<uint8_t>(tid - 1);
+      out_tree_depth[tid]  = tid;
+      out_tree_masks[tid]  = static_cast<uint16_t>((1u << (tid + 1)) - 1u);
+    }
+    if (tid == 0) {
+      out_tree_meta[0] = target_nodes;
+      out_tree_meta[1] = draft_rows;
+      out_tree_meta[2] = 0u;
+      out_tree_meta[3] = 0u;
+    }
+    return;
+  }
+
+  // 3. Best-first reach expansion with parent-conditioned branch re-scoring
+  if (tid == 0) {
+    node_token[0] = anchor;
+    node_parent[0] = 0u;
+    node_depth[0] = 0u;
+    node_reach[0] = 1.0f;
+    node_is_primary[0] = 1u;
+    node_ext_steps[0] = 0u;
+    s_num_nodes = 1u;
+    uint32_t ps = 0u;
+    const uint32_t c0 = prim_count[0];
+    for (uint32_t j = 0u; j < c0 && ps < kPoolCap; ++j) {
+      pool_parent[ps] = 0u;
+      pool_token[ps] = prim_ids[0][j];
+      pool_depth[ps] = 1u;
+      pool_reach[ps] = prim_probs[0][j];
+      pool_is_primary[ps] = (j == 0u) ? 1u : 0u;
+      pool_ext_steps[ps] = 0u;
+      pool_used[ps] = 0u;
+      ++ps;
+    }
+    s_pool_size = ps;
+    s_done = 0u;
+  }
+  __syncthreads();
+
+  for (uint32_t step = 1u; step < target_nodes; ++step) {
+    if (tid == 0) {
+      uint32_t best_c = kPoolCap;
+      float best_r = -1.0f;
+      const uint32_t ps = s_pool_size;
+      for (uint32_t c = 0u; c < ps; ++c) {
+        if (pool_used[c] != 0u) continue;
+        const float r = pool_reach[c];
+        bool better = (best_c == kPoolCap || r > best_r);
+        if (!better && r == best_r) {
+          if (pool_is_primary[c] != pool_is_primary[best_c]) {
+            better = pool_is_primary[c] > pool_is_primary[best_c];
+          } else if (pool_depth[c] != pool_depth[best_c]) {
+            better = pool_depth[c] < pool_depth[best_c];
+          }
+        }
+        if (better) {
+          best_c = c;
+          best_r = r;
+        }
+      }
+      s_recomp_flag = 0u;
+      if (best_c == kPoolCap) {
+        s_done = 1u;
+      } else {
+        pool_used[best_c] = 1u;
+        const uint32_t nid = s_num_nodes++;
+        node_token[nid] = pool_token[best_c];
+        node_parent[nid] = pool_parent[best_c];
+        node_depth[nid] = pool_depth[best_c];
+        node_reach[nid] = pool_reach[best_c];
+        node_is_primary[nid] = pool_is_primary[best_c];
+        node_ext_steps[nid] = pool_ext_steps[best_c];
+
+        const uint32_t next_row = node_depth[nid];
+        if (next_row < draft_rows && step + 1u < target_nodes) {
+          if (node_is_primary[nid] != 0u) {
+            const uint32_t cn = prim_count[next_row];
+            uint32_t pcur = s_pool_size;
+            for (uint32_t j = 0u; j < cn && pcur < kPoolCap; ++j) {
+              pool_parent[pcur] = static_cast<uint8_t>(nid);
+              pool_token[pcur] = prim_ids[next_row][j];
+              pool_depth[pcur] = static_cast<uint8_t>(next_row + 1u);
+              pool_reach[pcur] = node_reach[nid] * prim_probs[next_row][j];
+              pool_is_primary[pcur] = (j == 0u) ? 1u : 0u;
+              pool_ext_steps[pcur] = 0u;
+              pool_used[pcur] = 0u;
+              ++pcur;
+            }
+            s_pool_size = pcur;
+          } else if (node_depth[nid] <= 3u && node_ext_steps[nid] < 2u) {
+            s_recomp_flag = 1u;
+            s_recomp_row = static_cast<int>(next_row);
+            s_recomp_pred = node_token[nid];
+            s_recomp_parent = static_cast<uint8_t>(nid);
+            s_recomp_reach = node_reach[nid];
+            s_recomp_ext = static_cast<uint8_t>(node_ext_steps[nid] + 1u);
+          }
+        }
+      }
+    }
+    __syncthreads();
+    if (s_done != 0u) break;
+
+    if (s_recomp_flag != 0u) {
+      df2_adaptive_score_row_256(
+          top16_val, top16_idx, gate, pred_cb, succ_cb,
+          s_recomp_row, s_recomp_pred, rank, tid,
+          s_pred_h, s_cand_scores, s_cand_ids,
+          recomp_ids, recomp_probs, &recomp_valid);
+      if (tid == 0) {
+        const uint32_t push_n = (recomp_valid < 2u) ? recomp_valid : 2u;
+        uint32_t pcur = s_pool_size;
+        for (uint32_t j = 0u; j < push_n && pcur < kPoolCap; ++j) {
+          pool_parent[pcur] = s_recomp_parent;
+          pool_token[pcur] = recomp_ids[j];
+          pool_depth[pcur] = static_cast<uint8_t>(s_recomp_row + 1);
+          pool_reach[pcur] = s_recomp_reach * recomp_probs[j] * ext_gamma;
+          pool_is_primary[pcur] = 0u;
+          pool_ext_steps[pcur] = s_recomp_ext;
+          pool_used[pcur] = 0u;
+          ++pcur;
+        }
+        s_pool_size = pcur;
+      }
+      __syncthreads();
+    }
+  }
+
+  // 4. Primary-chain-first physical ordering + 16-bit ancestor masks
+  if (tid == 0) {
+    const uint32_t n = s_num_nodes;
+    uint32_t cursor = 0u;
+    uint32_t prim_len = 0u;
+    for (uint32_t u = 0u; u < n; ++u) {
+      if (node_is_primary[u] != 0u) {
+        s_order_old[cursor] = static_cast<uint8_t>(u);
+        s_old_to_new[u] = static_cast<uint8_t>(cursor);
+        if (u > 0u) ++prim_len;
+        ++cursor;
+      }
+    }
+    for (uint32_t u = 0u; u < n; ++u) {
+      if (node_is_primary[u] == 0u) {
+        s_order_old[cursor] = static_cast<uint8_t>(u);
+        s_old_to_new[u] = static_cast<uint8_t>(cursor);
+        ++cursor;
+      }
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+      const uint32_t u = s_order_old[i];
+      const uint8_t np = (i == 0u) ? 0u : s_old_to_new[node_parent[u]];
+      out_tree_tokens[i] = node_token[u];
+      out_tree_parent[i] = np;
+      out_tree_depth[i]  = static_cast<int32_t>(node_depth[u]);
+      s_masks[i] = (i == 0u) ? 1u : static_cast<uint16_t>(s_masks[np] | (1u << i));
+      out_tree_masks[i]  = s_masks[i];
+    }
+    out_tree_meta[0] = n;
+    out_tree_meta[1] = prim_len;
+    out_tree_meta[2] = (prim_len + 1u < n) ? 1u : 0u;
+    out_tree_meta[3] = 0u;
   }
 }
 

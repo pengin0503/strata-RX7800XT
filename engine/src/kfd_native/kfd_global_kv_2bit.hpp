@@ -146,6 +146,66 @@ struct alignas(64) GlobalKvPool2BitLayout {
     return layout;
 }
 
+// ============================================================================
+// Shelf-ported RotG4:k5v4 Global KV Layout (RHT-128 + g=32 hierarchical scales)
+// K = 5-bit Gauss5 (88 B/head), V = 4-bit Adaptive Gauss4/MidRise16 (72 B/head)
+// 256K (262,144 tok) = 1,058.4 MiB <= 1,915 MiB budget; max 458,752 tok (1,838 MiB)
+// ============================================================================
+struct RotG4KvLayout {
+    using Config = OskarKivi2BitConfig;
+    static constexpr uint32_t kKSlotBytes  = 88u;  // 64B nibbles + 16B MSB + 8B hdr
+    static constexpr uint32_t kVSlotBytes  = 72u;  // 64B nibbles + 8B hdr
+    static constexpr uint32_t kHot         = Config::kSinkTokens + Config::kRecentTokens; // 2112
+    static constexpr uint32_t kMaxCtx      = 458752u; // 448 KiB tokens (~1,838.4 MiB <= 1,915 MiB)
+    static constexpr uint64_t kSinkBytes   = GlobalKvPool2BitLayout::kSinkBytes;
+    static constexpr uint64_t kRecentBytes = GlobalKvPool2BitLayout::kRecentBytes;
+    static constexpr uint64_t kKBlockBytes = uint64_t{Config::kGroupSize} * Config::kNumKvHeads * kKSlotBytes; // 11,264 B
+    static constexpr uint64_t kVBlockBytes = uint64_t{Config::kGroupSize} * Config::kNumKvHeads * kVSlotBytes; //  9,216 B
+
+    static constexpr uint32_t blocks_for(uint32_t ctx) noexcept {
+        return ctx <= kHot ? 0u : 1u + (ctx - kHot - 1u) / Config::kGroupSize;
+    }
+    static constexpr uint64_t bytes_for(uint32_t ctx) noexcept {
+        if (!ctx || ctx > kMaxCtx) return 0ull;
+        const uint64_t blks = blocks_for(ctx);
+        const uint64_t per_k = (kSinkBytes + kRecentBytes + blks * kKBlockBytes + 255ull) & ~255ull;
+        const uint64_t per_v = (kSinkBytes + kRecentBytes + blks * kVBlockBytes + 255ull) & ~255ull;
+        return (per_k + per_v) * Config::kNumGlobalLayers;
+    }
+
+    static_assert(kKBlockBytes == 11264ull && (kKBlockBytes % 16ull == 0ull));
+    static_assert(kVBlockBytes == 9216ull && (kVBlockBytes % 16ull == 0ull));
+};
+static_assert(RotG4KvLayout::bytes_for(262144u) <= (uint64_t{OskarKivi2BitConfig::kGlobalKvCapMiB} << 20));
+static_assert(RotG4KvLayout::bytes_for(RotG4KvLayout::kMaxCtx) <= (uint64_t{OskarKivi2BitConfig::kGlobalKvCapMiB} << 20));
+
+[[nodiscard]] inline GlobalKvPool2BitLayout init_global_kv_rotg4_layout(
+    uint64_t slab_base_va, uint32_t ctx) noexcept {
+    GlobalKvPool2BitLayout layout{};
+    layout.slab_base_va = slab_base_va;
+    layout.slab_bytes = RotG4KvLayout::bytes_for(ctx);
+    if (!layout.slab_bytes) return layout;
+    const uint64_t blocks = RotG4KvLayout::blocks_for(ctx);
+    uint64_t off = slab_base_va;
+    auto bind_kv = [&](GlobalKvLayer2BitDesc& d, uint64_t blk_bytes) noexcept {
+        const uint64_t start = off;
+        d.sink_fp16_va   = off; off += RotG4KvLayout::kSinkBytes;
+        d.recent_fp16_va = off; off += RotG4KvLayout::kRecentBytes;
+        d.cold_q_va      = off; off += blocks * blk_bytes;
+        d.cold_scale_va  = 0ull;
+        off = start + (((off - start) + 255ull) & ~255ull);
+        d.cold_blocks_valid = 0;
+        d.recent_head = 0;
+        d.recent_count = 0;
+        d.total_len = 0;
+    };
+    for (uint32_t l = 0; l < OskarKivi2BitConfig::kNumGlobalLayers; ++l) {
+        bind_kv(layout.k_desc[l], RotG4KvLayout::kKBlockBytes);
+        bind_kv(layout.v_desc[l], RotG4KvLayout::kVBlockBytes);
+    }
+    return layout;
+}
+
 // IEEE-754 float32 <-> float16 helpers (hardware-free C++23)
 [[nodiscard]] inline uint16_t f32_to_f16_bits(float v) noexcept {
     const uint32_t u = std::bit_cast<uint32_t>(v);

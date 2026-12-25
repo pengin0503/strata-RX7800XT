@@ -284,8 +284,9 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
                     ...(isCustom ? { custom_label: customName } : {}),
                     ...(ownDataFolder && !isCustom ? { data_dir: ownDataFolder } : {}),
                     context: isInkling ? Math.min(contextLen, 32768) : contextLen,
-                    vision: ownFilesVision(checked.preview.projectors, native?.visionReader, native?.installed?.models, selection.family),
-                    ...(visionChoice !== 'auto' ? { vision: visionChoice } : {}),
+                    vision: visionChoice === 'auto'
+                        ? ownFilesVision(checked.preview.projectors, native?.visionReader, native?.installed?.models, selection.family)
+                        : visionChoice,
                     kv: kvFormat,
                     drafting: resolvedDrafting,
                     ...(pleIo && pleIo !== 'none' ? { ple_io: pleIo } : {}),

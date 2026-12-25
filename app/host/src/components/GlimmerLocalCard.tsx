@@ -23,6 +23,10 @@ interface GlimmerLiveStatus {
   glob_kv_cap: number;
   vram_free_mib: number;
   vram_total_mib: number;
+  prefix_hit_rate?: number;
+  tok_s?: number;
+  dflash2_accept_rate?: number;
+  accept_rate?: number;
   loras: GlimmerLiveLora[];
 }
 
@@ -31,6 +35,8 @@ interface GlimmerStatusPayload {
   managedPid: number | null;
   binPath: string;
   binExists: boolean;
+  binKind?: 'hip' | 'kfd';
+  kfdBinExists?: boolean;
   port: number;
   baseUrl: string;
   assets: {
@@ -72,6 +78,12 @@ export function GlimmerLocalCard() {
   useEffect(() => {
     void refresh();
   }, []);
+
+  useEffect(() => {
+    if (!st?.running) return;
+    const id = window.setInterval(() => void refresh(), 3000);
+    return () => window.clearInterval(id);
+  }, [st?.running]);
 
   if (!st || (!st.binExists && !st.assets.baseModel && !st.running)) {
     return null;
@@ -145,9 +157,21 @@ export function GlimmerLocalCard() {
         <div>
           <strong style={{ fontSize: '15px' }}>Muse Glimmer 1.5-30B (Local RX 7800 XT)</strong>
           <p className="xs muted" style={{ margin: '2px 0 0' }}>
-            {st.running && st.live
-              ? `Running on ${st.baseUrl} · DFlash-2 ${st.live.dflash2 ? 'ON' : 'OFF'} · Ctx ${Math.round(st.live.max_ctx / 1024)}K · VRAM free ${st.live.vram_free_mib} MiB`
-              : `Stopped · Ready to launch with DFlash-2 + RotG4/Q8_0 256K KV + MuseReasoningGuard + LoRA stacking`}
+            {st.running && st.live ? (() => {
+              const usedMib = Math.max(0, st.live.vram_total_mib - st.live.vram_free_mib);
+              const parts = [
+                `Running on ${st.baseUrl}`,
+                `DFlash-2 ${st.live.dflash2 ? 'ON' : 'OFF'}`,
+                `Ctx ${Math.round(st.live.max_ctx / 1024)}K`,
+                `VRAM ${usedMib}/${st.live.vram_total_mib} MiB (free ${st.live.vram_free_mib} MiB)`,
+              ];
+              if (typeof st.live.tok_s === 'number' && Number.isFinite(st.live.tok_s)) parts.push(`${st.live.tok_s.toFixed(1)} tok/s`);
+              const acc = st.live.dflash2_accept_rate ?? st.live.accept_rate;
+              if (typeof acc === 'number' && Number.isFinite(acc)) parts.push(`Accept ${(acc * 100).toFixed(0)}%`);
+              if (typeof st.live.prefix_hit_rate === 'number' && Number.isFinite(st.live.prefix_hit_rate)) parts.push(`Prefix hit ${(st.live.prefix_hit_rate * 100).toFixed(0)}%`);
+              return parts.join(' · ');
+            })()
+              : `Stopped · Ready to launch (DFlash-2 + Q8_0 KV + LoRA stacking${st.kfdBinExists ? ' · KFD binary detected' : ''})`}
           </p>
         </div>
         <div style={{ display: 'flex', gap: '8px' }}>
@@ -157,7 +181,7 @@ export function GlimmerLocalCard() {
             </Btn>
           ) : (
             <Btn size="sm" variant="primary" disabled={busy || !st.binExists || !st.assets.baseModel} onClick={() => void handleStart()}>
-              {busy ? 'Starting…' : 'Start Glimmer (256K)'}
+              {busy ? 'Starting…' : `Start Glimmer (${Math.round(ctx / 1024)}K)`}
             </Btn>
           )}
         </div>

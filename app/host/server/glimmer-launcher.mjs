@@ -57,13 +57,26 @@ export function buildGlimmerLinuxLaunchEnv(
   return env;
 }
 
-function findGlimmerBinary(repoRoot) {
+export function findGlimmerBinary(repoRoot) {
   const envBin = process.env.STRATA_GLIMMER_BIN;
   if (envBin && existsSync(envBin)) return envBin;
   const candidates = [
     join(repoRoot, 'build-glimmer-ninja', 'strata-glimmer'),
     join(repoRoot, 'build-linux-hip', 'engine', 'src', 'glimmer', 'strata-glimmer'),
     join(homedir(), 'Strata', 'build-glimmer-ninja', 'strata-glimmer'),
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return candidates[0];
+}
+
+export function findGlimmerKfdBinary(repoRoot) {
+  const envBin = process.env.STRATA_GLIMMER_KFD_BIN;
+  if (envBin && existsSync(envBin)) return envBin;
+  const candidates = [
+    join(repoRoot, 'build-kfd-native', 'strata-glimmer-kfd'),
+    join(homedir(), 'Strata', 'build-kfd-native', 'strata-glimmer-kfd'),
   ];
   for (const p of candidates) {
     if (existsSync(p)) return p;
@@ -189,6 +202,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
 
   async function status() {
     const binPath = findGlimmerBinary(repoRoot);
+    const kfdBinPath = findGlimmerKfdBinary(repoRoot);
     const assets = discoverAssets(findModelDir());
     const port = activeConfig?.port ?? DEFAULT_PORT;
     const live = await probeLive(port);
@@ -197,6 +211,9 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       managedPid: child && !child.killed ? child.pid : null,
       binPath,
       binExists: existsSync(binPath),
+      binKind: /strata-glimmer-kfd$/.test(binPath) ? 'kfd' : 'hip',
+      kfdBinPath,
+      kfdBinExists: existsSync(kfdBinPath),
       port,
       baseUrl: `${baseUrlOf(port)}/v1`,
       assets,
@@ -231,10 +248,14 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     await stop();
 
     const args = ['--serve', '--host', DEFAULT_HOST, '--port', String(port), '--ctx', String(ctx), '--model', modelPath];
-    if (!useReasoningGuard) {
-      args.push('--no-reasoning-guard');
-    } else if (reasoningGuardReserve !== 384) {
-      args.push('--reasoning-guard-reserve', String(reasoningGuardReserve));
+    // Only strata-glimmer-kfd parses --no-reasoning-guard / --reasoning-guard-reserve;
+    // passing them to strata-glimmer triggers unknown-argument exit in glimmer_main.cpp:672.
+    const isKfdBin = /strata-glimmer-kfd$/.test(binPath);
+    if (isKfdBin) {
+      if (!useReasoningGuard) args.push('--no-reasoning-guard');
+      else if (reasoningGuardReserve !== 384) {
+        args.push('--reasoning-guard-reserve', String(reasoningGuardReserve));
+      }
     }
     if (dflashPath && existsSync(dflashPath)) {
       args.push('--dflash-model', dflashPath);
@@ -258,7 +279,16 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     }
 
     lastError = '';
-    activeConfig = { port, ctx, modelPath, dflashPath, loras: loras.map(l => (typeof l === 'string' ? { path: l, scale: 1.0 } : l)) };
+    activeConfig = {
+      port,
+      ctx,
+      modelPath,
+      dflashPath,
+      dflash2: useDflash2,
+      reasoningGuard: useReasoningGuard,
+      reasoningGuardReserve,
+      loras: loras.map(l => (typeof l === 'string' ? { path: l, scale: 1.0 } : l)),
+    };
     const proc = spawn(binPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     child = proc;
 

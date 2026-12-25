@@ -250,10 +250,48 @@ static void test_muse_reasoning_guard() {
         KFD_CHECK(!dec.triggered && dec.commit_k == 4 && !g.has_forced_tokens());
     }
 
+    // The direct-answer template ends in "assistant to=user". Neither a
+    // short budget nor a repeated span may restart a visible answer.
+    for (int budget : {24, 96, 512}) {
+        strata::kfd::MuseReasoningGuardConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_tokens = budget;
+        RG g(cfg);
+        for (int i = 0; i < budget; ++i) {
+            KFD_CHECK(g.ingest_token(100 + i % 8) == strata::kfd::ReasoningGuardTrigger::None);
+        }
+        KFD_CHECK(!g.has_forced_tokens() && g.think_steps() == 0);
+    }
+
+    // If a self channel opens, commit the last prediction before the
+    // bridge. Its last token remains pending for the next decode.
+    {
+        strata::kfd::MuseReasoningGuardConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_tokens = 24;
+        RG g(cfg);
+        constexpr int32_t batch[] = {RG::kTokStart, RG::kTokAssistant,
+            RG::kTokSpaceTo, RG::kTokEqSelf, RG::kTokMessage, 42};
+        const auto dec = g.evaluate_speculative_batch(batch);
+        KFD_CHECK(dec.triggered && dec.commit_k == 5);
+        int32_t anchor = batch[dec.commit_k - 1];
+        KFD_CHECK(!g.advance_forced(anchor, [](int32_t) { return false; }));
+        for (size_t i = 0; i < RG::kNormalBridge.size(); ++i) {
+            const int32_t expected = i ? RG::kNormalBridge[i - 1] : RG::kTokMessage;
+            KFD_CHECK(g.advance_forced(anchor, [&](int32_t in) { return in == expected; }));
+            KFD_CHECK(anchor == RG::kNormalBridge[i]);
+        }
+        KFD_CHECK(!g.has_forced_tokens());
+        cfg.max_tokens = 10;
+        RG short_run(cfg);
+        KFD_CHECK(!short_run.evaluate_speculative_batch(batch).triggered);
+    }
+
     // 2. HardCap triggers mid-speculative-batch and truncates commit_k = i* + 1 <= k
     {
         strata::kfd::MuseReasoningGuardConfig cfg{};
         cfg.enabled = true;
+        cfg.start_in_thinking = true;
         cfg.max_tokens = 100; // reserve=32, hard_cap=min(85, 68)=68
         cfg.reserve_tokens = 384;
         RG g(cfg);
@@ -282,6 +320,7 @@ static void test_muse_reasoning_guard() {
     {
         strata::kfd::MuseReasoningGuardConfig cfg{};
         cfg.enabled = true;
+        cfg.start_in_thinking = true;
         cfg.tool_enabled = true;
         cfg.max_tokens = 512; // min_t_ratio*512 = 128, min_think_steps = 128
         RG g(cfg);

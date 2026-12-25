@@ -14,7 +14,9 @@ namespace strata::kfd {
 struct MuseReasoningGuardConfig {
     bool enabled = false;
     bool tool_enabled = false;
-    bool start_in_thinking = true;
+    // The native chat template starts a direct reply. A generated
+    // "assistant to=self" header can still open a thinking channel.
+    bool start_in_thinking = false;
     int32_t max_tokens = 2048;
     int32_t reserve_tokens = 384;
     int32_t min_think_steps = 128;
@@ -118,6 +120,15 @@ public:
         return tok;
     }
 
+    // The last generated ID is the next input, one position ahead of KV.
+    // Consume that input exactly once before replacing it with a forced ID.
+    template<class Commit>
+    [[nodiscard]] constexpr bool advance_forced(int32_t& pending, Commit&& commit) {
+        if (!has_forced_tokens() || !commit(pending)) return false;
+        pending = pop_forced_token();
+        return true;
+    }
+
     // Ingest a single committed token. Returns the trigger reason if StopToAnswer fired on this token.
     constexpr ReasoningGuardTrigger ingest_token(int32_t tok) noexcept {
         if (!cfg_.enabled) return ReasoningGuardTrigger::None;
@@ -130,6 +141,11 @@ public:
         }
 
         ++think_steps_;
+        // Never emit a partial header or a header with no room for an answer.
+        const auto bridge = cfg_.tool_enabled ? kToolBridge.size() : kNormalBridge.size();
+        if (cfg_.max_tokens - total_generated_ <= static_cast<int32_t>(bridge)) {
+            return ReasoningGuardTrigger::None;
+        }
         const int32_t ngram_hits = push_think_token_and_count_8gram(tok);
 
         if (total_generated_ >= hard_cap_) {

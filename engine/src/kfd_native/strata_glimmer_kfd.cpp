@@ -2847,13 +2847,18 @@ int main(int argc, char** argv) {
     MuseReasoningGuardConfig rg_cfg{};
     rg_cfg.enabled = chat && !no_reasoning_guard;
     rg_cfg.tool_enabled = reasoning_guard_tools;
-    rg_cfg.start_in_thinking = true;
     rg_cfg.max_tokens = max_tokens;
     rg_cfg.reserve_tokens = reasoning_guard_reserve;
     MuseReasoningGuard reasoning_guard(rg_cfg);
     if (reasoning_guard.enabled()) {
         (void)reasoning_guard.ingest_token(next_tok);
     }
+    auto commit_pending = [&](int32_t token) {
+        if (run_step(token, pos, /*logits=*/false) < 0) return false;
+        if (dflash2_on && !df2_engine.commit_ctx1(pos)) return false;
+        ++pos;
+        return true;
+    };
 
     if (cold) std::cout << "  Global KV cold blocks after prompt=" << kv2b_cold_blocks << "\n";
     auto td0 = std::chrono::steady_clock::now();
@@ -2874,6 +2879,14 @@ int main(int argc, char** argv) {
         double sum_commit_ms = 0.0;
 
         while (static_cast<int>(gen_ids.size()) < max_tokens && !finished()) {
+            if (reasoning_guard.has_forced_tokens()) {
+                if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
+                last_ctx_seq = 0u;
+                if (!reasoning_guard.advance_forced(anchor_tok, commit_pending)) return 1;
+                gen_ids.push_back(anchor_tok);
+                history.append(anchor_tok);
+                continue;
+            }
             // 1. Wave C Hybrid Arbitration (CopyOnly / HybridMerge / NeuralOnly, zero input-name checks)
             const ArbitratorDecision dec = arb.decide(history);
             const bool copy_only = (dec.mode == DraftMode::CopyOnly);
@@ -3066,19 +3079,6 @@ int main(int argc, char** argv) {
             }
             pos += acc;
             anchor_tok = output[acc - 1];
-            if (reasoning_guard.has_forced_tokens() && !finished()) {
-                if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
-                last_ctx_seq = 0u;
-                while (reasoning_guard.has_forced_tokens() && static_cast<int>(gen_ids.size()) < max_tokens && !finished()) {
-                    const int32_t btok = reasoning_guard.pop_forced_token();
-                    if (btok < 0) break;
-                    const int32_t step_out = run_step(btok, pos++, /*logits=*/false);
-                    if (step_out < 0 || !df2_engine.commit_ctx1(pos - 1)) return 1;
-                    gen_ids.push_back(btok);
-                    history.append(btok);
-                    anchor_tok = btok;
-                }
-            }
         }
         if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
         auto td1_sp = std::chrono::steady_clock::now();
@@ -3099,25 +3099,9 @@ int main(int argc, char** argv) {
     } else {
         while (static_cast<int>(gen_ids.size()) < max_tokens && !finished()) {
             if (reasoning_guard.has_forced_tokens()) {
-                const int32_t btok = reasoning_guard.pop_forced_token();
-                if (btok >= 0) {
-                    const bool need_logits = !reasoning_guard.has_forced_tokens();
-                    const int32_t step_out = run_step(btok, pos++, /*logits=*/need_logits);
-                    if (step_out < 0) return 1;
-                    gen_ids.push_back(btok);
-                    if (need_logits) {
-                        next_tok = step_out;
-                        if (static_cast<int>(gen_ids.size()) < max_tokens) {
-                            gen_ids.push_back(next_tok);
-                            if (reasoning_guard.enabled()) {
-                                (void)reasoning_guard.ingest_token(next_tok);
-                            }
-                        }
-                    } else {
-                        next_tok = btok;
-                    }
-                    continue;
-                }
+                if (!reasoning_guard.advance_forced(next_tok, commit_pending)) return 1;
+                gen_ids.push_back(next_tok);
+                continue;
             }
             next_tok = run_step(next_tok, pos++);
             if (next_tok < 0) return 1;

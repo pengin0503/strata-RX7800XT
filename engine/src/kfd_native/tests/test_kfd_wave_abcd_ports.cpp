@@ -7,6 +7,7 @@
 #include "kfd_global_kv_2bit.hpp"
 #include "kfd_hetero_2gpu.hpp"
 #include "kfd_http_server.hpp"
+#include "kfd_model_contract.hpp"
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_sdma_pipeline.hpp"
 #include "kfd_shared_row_attn.hpp"
@@ -65,6 +66,14 @@ void test_swa_2048_wrap_boundaries() {
 }
 
 void test_repack_tiles() {
+    constexpr uint64_t matrix[]{6656, 202048}, wrong_width[]{6400, 202048};
+    constexpr uint64_t short_head[]{6656, 202032}, tiny[]{6656, 1024};
+    KFD_CHECK(valid_vocab_layout(matrix, matrix, 202048, true));
+    KFD_CHECK(!valid_vocab_layout(matrix, matrix, 202049, true));
+    KFD_CHECK(!valid_vocab_layout(wrong_width, matrix, 202048, false));
+    KFD_CHECK(!valid_vocab_layout(matrix, short_head, 202048, false));
+    KFD_CHECK(!valid_vocab_layout(tiny, tiny, 1024, false));
+    KFD_CHECK(!valid_vocab_layout({}, matrix, 202048, false));
     constexpr uint64_t head_row = 26u * 210u;
     constexpr uint64_t head = head_row * 202048;
     const auto batch = repack_batch_rows(head, 202048);
@@ -115,6 +124,38 @@ void test_suffix_frontier() {
 }
 
 void test_suffix_index() {
+    // Alternating continuation, rollback, capacity change and a stale reuse hint
+    // must give the same proposals as a fresh index, including tie provenance.
+    OnlineSuffixIndex warm;
+    std::vector<int32_t> prompt(1500);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int32_t>(i % 37);
+    auto verify = [&](size_t hint, size_t expected) {
+        const size_t capacity = prompt.size() + 64;
+        KFD_CHECK(warm.prepare_prompt(prompt, capacity, hint) == expected);
+        OnlineSuffixIndex fresh(capacity);
+        for (auto t : prompt) fresh.append(t);
+        for (int32_t t : {20, 21, 22, 23, 24, 25, 26, 27}) {
+            warm.append(t);
+            fresh.append(t);
+            const auto a = warm.find({}, 37), b = fresh.find({}, 37);
+            KFD_CHECK(a.found == b.found && a.match_len == b.match_len && a.avail_len == b.avail_len);
+            KFD_CHECK(a.common_len == b.common_len && a.recency_dist == b.recency_dist);
+            KFD_CHECK(std::equal(std::begin(a.block), std::end(a.block), std::begin(b.block)));
+        }
+    };
+    verify(0, 0);
+    prompt.push_back(20);
+    prompt.push_back(42);
+    verify(1501, 1501);
+    prompt.resize(1490);
+    verify(1489, 1489);
+    prompt[100] = 9000;
+    verify(1489, 0);
+    prompt.resize(4000, 7);
+    verify(1490, 0);
+    verify(0, 0);
+
+
     OnlineSuffixIndex index;
     auto feed = [&](std::initializer_list<int32_t> ids) {
         for (auto t : ids) index.append(t);
@@ -1301,6 +1342,54 @@ void test_q8_0_tile16_soa_and_suffix_neural_agree() {
 //     /v1/models, OPTIONS CORS, /v1/chat/completions non-stream + stop + SSE stream,
 //     /v1/completions, and multi-turn PrefixKvCacheState strict-append reuse).
 void test_kfd_http_server_loopback_and_prefix_reuse() {
+    {
+        strata::glimmer::serve_prefix::PrefixKvCacheState cache{};
+        cache.cached_tokens.assign(4096, 7);
+        cache.cached_tokens.reserve(4200);
+        auto prompt = cache.cached_tokens;
+        prompt.push_back(8);
+        for (size_t pos : {0u, 1023u, 1024u, 4095u}) {
+            prompt[pos] = -1;
+            const auto miss = cache.plan_reuse(prompt, 0);
+            KFD_CHECK(miss.lcp == pos && miss.invalidated_by_swa_wrap);
+            prompt[pos] = 7;
+        }
+        const auto* storage = cache.cached_tokens.data();
+        const auto hit = cache.plan_reuse(prompt, 0);
+        cache.record_turn_completion(prompt, {9}, hit, 0);
+        prompt.push_back(9);
+        KFD_CHECK(cache.cached_tokens == prompt && cache.cached_tokens.data() == storage);
+        prompt[0] = 42; // A stale reuse hint must never preserve mismatched tokens.
+        cache.record_turn_completion(prompt, {}, prompt.size(), 0);
+        KFD_CHECK(cache.cached_tokens == prompt);
+        cache.max_cached_tokens = prompt.size();
+        cache.record_turn_completion(cache.cached_tokens, {10}, prompt.size(), 0);
+        KFD_CHECK(cache.cached_tokens.empty() && cache.total_requests == 3);
+        KFD_CHECK(cache.total_prompt_tokens == 4097 + 4098 * 2);
+    }
+
+    {
+        http_serve::ParsedChatReq chat;
+        http_serve::ParsedCompletionReq raw;
+        http_serve::BatchPromptItem item;
+        KFD_CHECK(!http_serve::parse_openai_chat_request(
+            R"({"messages":[{"role":"user","content":"truncated"})", chat));
+        KFD_CHECK(!http_serve::parse_openai_completion_request(R"({"prompt":"ok"} trailing)", raw));
+        KFD_CHECK(!http_serve::parse_batch_prompt_jsonl_line(R"({"prompt":"ok","max_tokens":12x})", item));
+        KFD_CHECK(http_serve::parse_openai_chat_request(
+            R"({"meta":{"stream":false,"stop":"bad"},"messages":[{"content":[{"text":"a}b"},{"text":"\ud83d\ude80"}],"role":"user"}],"max_completion_tokens":17,"max_tokens":8,"str\u0065am":true,"stream_options":{"include_usage":true},"stop":["end"]})", chat));
+        KFD_CHECK(chat.max_tokens == 17 && chat.stream && chat.include_usage);
+        KFD_CHECK(chat.messages.size() == 1 && chat.messages[0].second == "a}b\n🚀");
+        KFD_CHECK(chat.stop.sequences == std::vector<std::string>{"end"});
+        KFD_CHECK(!http_serve::parse_openai_chat_request(R"({"messages":[{"role":"user"}]})", chat));
+        KFD_CHECK(http_serve::parse_openai_chat_request(
+            R"({"messages":[{"role":"assistant","tool_calls":[{"id":"call_1"}]}]})", chat));
+        KFD_CHECK(chat.messages[0].first == "assistant" && chat.messages[0].second.empty());
+        KFD_CHECK(http_serve::parse_openai_completion_request(
+            R"({"prompt":"\"stream\":false","prompt":"ignored","stream":true})", raw));
+        KFD_CHECK(raw.prompt == "\"stream\":false" && raw.stream);
+    }
+
     auto http_exchange = [](uint16_t port, std::string_view req) -> std::string {
         const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
         KFD_CHECK(fd >= 0);

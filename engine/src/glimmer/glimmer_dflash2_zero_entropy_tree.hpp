@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -70,45 +71,32 @@ inline TreeSpec16 build_zero_entropy_tree16(
     return build_chain_tree16(anchor_token, top1);
   }
 
-  struct Candidate {
-    uint8_t pos;
-    float margin_val;
-  };
-
-  std::array<Candidate, kNumDraftPositions> candidates{};
+  // At most 15 positions. Insert only indices in margin order, keeping
+  // earlier positions first on equal margins.
+  std::array<uint8_t, kNumDraftPositions> candidates{};
   uint32_t num_candidates = 0;
   for (uint32_t p = 0; p < kNumDraftPositions; ++p) {
     if (std::isfinite(margin[p]) && margin[p] < margin_threshold &&
         top2[p] >= 0 && top2[p] != top1[p]) {
-      candidates[num_candidates++] =
-          Candidate{static_cast<uint8_t>(p), margin[p]};
+      uint32_t i = num_candidates++;
+      while (i > 0 && margin[p] < margin[candidates[i - 1]]) {
+        candidates[i] = candidates[i - 1];
+        --i;
+      }
+      candidates[i] = static_cast<uint8_t>(p);
     }
   }
-
-  if (num_candidates == 0) {
-    return build_chain_tree16(anchor_token, top1);
-  }
-
-  // Sort by lowest margin first; tie-break toward earlier draft positions.
-  std::sort(candidates.begin(),
-            candidates.begin() + static_cast<std::ptrdiff_t>(num_candidates),
-            [](const Candidate& a, const Candidate& b) {
-              if (a.margin_val != b.margin_val) {
-                return a.margin_val < b.margin_val;
-              }
-              return a.pos < b.pos;
-            });
 
   // Allocate branch nodes while keeping every branch's parent inside the
   // remaining primary chain and preserving its primary sibling (p + 1 <= primary_draft_len).
   const uint32_t branch_cap = std::min(max_branches, kNumDraftPositions - 1);
-  std::array<uint8_t, kNumDraftPositions> selected_pos{};
+  uint32_t selected = 0;
   uint32_t num_branches = 0;
   uint32_t primary_draft_len = kNumDraftPositions;
   uint32_t max_selected_parent = 0;
 
   for (uint32_t i = 0; i < num_candidates && num_branches < branch_cap; ++i) {
-    const uint32_t p = candidates[i].pos;
+    const uint32_t p = candidates[i];
     if (primary_draft_len <= 1) {
       break;
     }
@@ -116,7 +104,8 @@ inline TreeSpec16 build_zero_entropy_tree16(
     const uint32_t needed_max_parent =
         (num_branches == 0) ? p : std::max(max_selected_parent, p);
     if (needed_max_parent < new_primary_len) {
-      selected_pos[num_branches++] = static_cast<uint8_t>(p);
+      selected |= 1u << p;
+      ++num_branches;
       max_selected_parent = needed_max_parent;
       primary_draft_len = new_primary_len;
     }
@@ -125,10 +114,6 @@ inline TreeSpec16 build_zero_entropy_tree16(
   if (num_branches == 0) {
     return build_chain_tree16(anchor_token, top1);
   }
-
-  // Order selected branch positions deterministically from shallowest to deepest.
-  std::sort(selected_pos.begin(),
-            selected_pos.begin() + static_cast<std::ptrdiff_t>(num_branches));
 
   TreeSpec16 tree{};
   tree.num_nodes = kMaxTreeNodes;
@@ -150,8 +135,10 @@ inline TreeSpec16 build_zero_entropy_tree16(
 
   // Alternative (top2) branch nodes: nodes primary_draft_len+1 .. 15
   uint32_t next_idx = primary_draft_len + 1;
-  for (uint32_t b = 0; b < num_branches; ++b) {
-    const uint8_t p = selected_pos[b];
+  // Read set bits shallowest first without a second sort.
+  while (selected) {
+    const auto p = static_cast<uint8_t>(std::countr_zero(selected));
+    selected &= selected - 1u;
     tree.tokens[next_idx] = top2[p];
     tree.parent[next_idx] = p;
     tree.depth[next_idx] = static_cast<uint8_t>(p + 1);

@@ -29,7 +29,8 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include <queue>
+#include <memory>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -38,7 +39,6 @@
 #include <vector>
 
 #ifdef GLIMMER_HAVE_PCRE2
-#include <memory>
 #ifndef PCRE2_CODE_UNIT_WIDTH
 #define PCRE2_CODE_UNIT_WIDTH 8
 #endif
@@ -352,39 +352,28 @@ class GlimmerBpeTokenizer {
     eos_id_ = eos_id;
     limits_ = limits;
 
-    token_to_id_.clear();
-    token_to_id_.reserve(vocab_.size());
     for (auto& bucket : special_buckets_) bucket.clear();
-    special_ids_.clear();
+    ByteUnicodeTable bytes;
+    build_merge_tables(merges, bytes);
 
+    // Encoding now uses integer IDs only. Keep the raw bytes for decoding in
+    // place of the GPT-2 spelling. Special tokens retain their literal spelling.
+    std::string raw;
     for (size_t i = 0; i < vocab_.size(); ++i) {
-      const int32_t id = static_cast<int32_t>(i);
-      token_to_id_.emplace(vocab_[i], id);
-      // GGUF token_type: 3 = CONTROL, 4 = USER_DEFINED
-      if ((token_types_[i] == 3 || token_types_[i] == 4) && !vocab_[i].empty()) {
-        special_ids_[id] = true;
-        special_buckets_[static_cast<uint8_t>(vocab_[i][0])].emplace_back(vocab_[i], id);
+      if (is_special(i)) {
+        if (!vocab_[i].empty()) {
+          special_buckets_[static_cast<uint8_t>(vocab_[i][0])].emplace_back(
+              vocab_[i], static_cast<int32_t>(i));
+        }
+      } else {
+        (void)bytes.utf8_to_bytes(vocab_[i], raw);
+        vocab_[i].assign(raw);
       }
     }
     for (auto& bucket : special_buckets_) {
       std::sort(bucket.begin(), bucket.end(), [](const auto& a, const auto& b) {
         return a.first.size() > b.first.size();  // longest-match first
       });
-    }
-
-    merge_ranks_.clear();
-    merge_ranks_.reserve(merges.size());
-    for (size_t r = 0; r < merges.size(); ++r) {
-      const auto& m = merges[r];
-      if (m.size() > limits.max_merge_bytes) continue;
-      const size_t sp = m.find(' ');
-      if (sp == std::string::npos || sp == 0U || sp + 1U >= m.size()) continue;
-      const auto it_l = token_to_id_.find(m.substr(0U, sp));
-      const auto it_r = token_to_id_.find(m.substr(sp + 1U));
-      if (it_l == token_to_id_.end() || it_r == token_to_id_.end()) continue;
-      const uint64_t key = pack_pair(static_cast<uint32_t>(it_l->second),
-                                     static_cast<uint32_t>(it_r->second));
-      merge_ranks_.emplace(key, static_cast<uint32_t>(r));
     }
 
     loaded_ = true;
@@ -505,52 +494,49 @@ class GlimmerBpeTokenizer {
       return false;
     }
 
+    auto append_segment = [&](std::string_view segment) {
+      if (encode_bpe_segment(segment, out_ids)) return true;
+      out_ids.clear();
+      if (err) *err = "vocabulary lacks an ordinary token for an input byte";
+      return false;
+    };
     size_t pos = 0U;
     size_t seg_start = 0U;
-    while (pos < text.size()) {
-      if (allow_special) {
-        const auto& bucket = special_buckets_[static_cast<uint8_t>(text[pos])];
-        int32_t matched_id = -1;
-        size_t matched_len = 0U;
-        for (const auto& [sp_str, sp_id] : bucket) {
-          if (text.size() - pos >= sp_str.size() &&
-              std::memcmp(text.data() + pos, sp_str.data(), sp_str.size()) == 0) {
-            matched_id = sp_id;
-            matched_len = sp_str.size();
-            break;
-          }
+    while (allow_special && pos < text.size()) {
+      const auto& bucket = special_buckets_[static_cast<uint8_t>(text[pos])];
+      int32_t matched_id = -1;
+      size_t matched_len = 0U;
+      for (const auto& [sp_str, sp_id] : bucket) {
+        if (text.size() - pos >= sp_str.size() &&
+            std::memcmp(text.data() + pos, sp_str.data(), sp_str.size()) == 0) {
+          matched_id = sp_id;
+          matched_len = sp_str.size();
+          break;
         }
-        if (matched_id >= 0) {
-          if (pos > seg_start) {
-            encode_bpe_segment(text.substr(seg_start, pos - seg_start), out_ids);
-          }
-          out_ids.push_back(matched_id);
-          pos += matched_len;
-          seg_start = pos;
-          continue;
-        }
+      }
+      if (matched_id >= 0) {
+        if (pos > seg_start && !append_segment(text.substr(seg_start, pos - seg_start))) return false;
+        out_ids.push_back(matched_id);
+        pos += matched_len;
+        seg_start = pos;
+        continue;
       }
       ++pos;
     }
-    if (seg_start < text.size()) {
-      encode_bpe_segment(text.substr(seg_start), out_ids);
-    }
-    return true;
+    return seg_start == text.size() || append_segment(text.substr(seg_start));
   }
 
   // Decodes a single token ID into raw UTF-8 bytes (control tokens omitted unless include_special).
   [[nodiscard]] std::string decode_token_bytes(int32_t token_id,
                                                bool include_special = false) const {
-    if (!loaded_ || token_id < 0 || static_cast<size_t>(token_id) >= vocab_.size()) {
-      return {};
-    }
-    const auto it = special_ids_.find(token_id);
-    if (it != special_ids_.end() && it->second) {
-      return include_special ? vocab_[static_cast<size_t>(token_id)] : std::string{};
-    }
-    std::string raw;
-    (void)byte_table_.utf8_to_bytes(vocab_[static_cast<size_t>(token_id)], raw);
-    return raw;
+    return std::string(token_bytes(token_id, include_special));
+  }
+
+  // Valid until the tokenizer is reloaded or destroyed.
+  [[nodiscard]] std::string_view token_bytes(int32_t token_id, bool include_special = false) const noexcept {
+    const size_t idx = static_cast<size_t>(token_id);
+    if (!loaded_ || idx >= vocab_.size() || (!include_special && is_special(idx))) return {};
+    return vocab_[idx];
   }
 
   [[nodiscard]] std::string decode(std::span<const int32_t> ids,
@@ -558,7 +544,7 @@ class GlimmerBpeTokenizer {
     Utf8StreamDecoder dec;
     std::string out;
     for (int32_t id : ids) {
-      out += dec.feed(decode_token_bytes(id, include_special));
+      out += dec.feed(token_bytes(id, include_special));
     }
     out += dec.flush();
     return out;
@@ -667,118 +653,134 @@ class GlimmerBpeTokenizer {
     return true;
   }
 
-  struct SymbolNode {
-    int32_t id = -1;
-    int32_t prev = -1;
-    int32_t next = -1;
-    uint32_t ver = 0U;
-    bool alive = true;
+  bool is_special(size_t id) const noexcept {
+    return token_types_[id] == 3 || token_types_[id] == 4;
+  }
+
+  struct MergeRule {
+    int32_t left, right, result;
   };
 
-  struct MergeCand {
-    uint32_t rank = 0U;
-    int32_t left_idx = 0;
-    uint32_t left_ver = 0U;
-    uint32_t right_ver = 0U;
-    bool operator>(const MergeCand& o) const noexcept {
-      if (rank != o.rank) return rank > o.rank;
-      return left_idx > o.left_idx;
+  void build_merge_tables(const std::vector<std::string>& merges, const ByteUnicodeTable& bytes) {
+    // Views live only during construction, before vocab_ is decoded in place.
+    std::unordered_map<std::string_view, int32_t> ids;
+    ids.reserve(vocab_.size());
+    // Only the explicit longest-match splitter may emit a control ID.
+    for (size_t i = 0; i < vocab_.size(); ++i) {
+      if (!is_special(i)) ids.emplace(vocab_[i], static_cast<int32_t>(i));
     }
+
+    for (size_t b = 0; b < byte_ids_.size(); ++b) {
+      const auto it = ids.find(bytes.byte_to_utf8(static_cast<uint8_t>(b)));
+      byte_ids_[b] = it == ids.end() ? -1 : it->second;
+    }
+
+    rules_.clear();
+    rules_.reserve(merges.size());
+    merge_ranks_.clear();
+    merge_ranks_.reserve(merges.size());
+    std::string joined;
+    for (std::string_view m : merges) {
+      if (m.size() > limits_.max_merge_bytes) continue;
+      const size_t sp = m.find(' ');
+      if (sp == std::string_view::npos || sp == 0U || sp + 1U >= m.size()) continue;
+      const auto left = ids.find(m.substr(0U, sp));
+      const auto right = ids.find(m.substr(sp + 1U));
+      if (left == ids.end() || right == ids.end()) continue;
+      joined.assign(left->first);
+      joined.append(right->first);
+      const auto result = ids.find(joined);
+      if (result == ids.end()) continue;
+      const uint64_t key = pack_pair(left->second, right->second);
+      if (merge_ranks_.emplace(key, static_cast<uint32_t>(rules_.size())).second) {
+        rules_.push_back({left->second, right->second, result->second});
+      }
+    }
+  }
+
+  struct SymbolNode {
+    int32_t id, prev, next;
   };
 
 #ifdef GLIMMER_HAVE_PCRE2
   bool llama4_split_ = false;
 #endif
-  void encode_bpe_segment(std::string_view seg, std::vector<int32_t>& out_ids) const {
+  bool encode_bpe_segment(std::string_view seg, std::vector<int32_t>& out_ids) const {
 #ifdef GLIMMER_HAVE_PCRE2
     if (llama4_split_) {
       const size_t start = out_ids.size();
-      if (split_llama4(seg, [&](std::string_view piece) { merge_bpe_piece(piece, out_ids); })) return;
+      bool ok = true;
+      if (split_llama4(seg, [&](std::string_view piece) {
+            if (ok) ok = merge_bpe_piece(piece, out_ids);
+          })) return ok;
       out_ids.resize(start);  // Preserve the original byte path on invalid UTF-8 or a match error.
     }
 #endif
-    merge_bpe_piece(seg, out_ids);
+    return merge_bpe_piece(seg, out_ids);
   }
 
-  void merge_bpe_piece(std::string_view seg, std::vector<int32_t>& out_ids) const {
-    if (seg.empty()) return;
+  bool merge_bpe_piece(std::string_view seg, std::vector<int32_t>& out_ids) const {
+    if (seg.empty()) return true;
     std::vector<SymbolNode> nodes;
     nodes.reserve(seg.size());
-    for (size_t i = 0; i < seg.size(); ++i) {
-      const std::string& sym = byte_table_.byte_to_utf8(static_cast<uint8_t>(seg[i]));
-      const auto it = token_to_id_.find(sym);
-      if (it == token_to_id_.end()) continue;
-      const int32_t idx = static_cast<int32_t>(nodes.size());
-      SymbolNode node{};
-      node.id = it->second;
-      node.prev = idx - 1;
-      node.next = -1;
-      if (idx > 0) nodes[static_cast<size_t>(idx - 1)].next = idx;
-      nodes.push_back(node);
+    for (unsigned char b : seg) {
+      const int32_t id = byte_ids_[b];
+      if (id < 0) return false;
+      const auto i = static_cast<int32_t>(nodes.size());
+      nodes.push_back({id, i - 1, i + 1});
     }
-    if (nodes.empty()) return;
+    nodes.back().next = -1;
 
-    std::priority_queue<MergeCand, std::vector<MergeCand>, std::greater<MergeCand>> pq;
-    auto push_if_mergeable = [&](int32_t left_idx) {
-      if (left_idx < 0) return;
-      const auto& ln = nodes[static_cast<size_t>(left_idx)];
-      if (!ln.alive || ln.next < 0) return;
-      const auto& rn = nodes[static_cast<size_t>(ln.next)];
-      if (!rn.alive) return;
-      const uint64_t key = pack_pair(static_cast<uint32_t>(ln.id), static_cast<uint32_t>(rn.id));
+    // Packed (rank, left index) orders equal ranks left-to-right. Heapify
+    // the initial candidates in one pass, then update only adjacent pairs.
+    std::vector<uint64_t> heap;
+    const auto add_pair = [&](int32_t i) {
+      if (i < 0 || nodes[i].next < 0) return;
+      const auto key = pack_pair(nodes[i].id, nodes[nodes[i].next].id);
       const auto it = merge_ranks_.find(key);
-      if (it != merge_ranks_.end()) {
-        pq.push(MergeCand{it->second, left_idx, ln.ver, rn.ver});
-      }
+      if (it != merge_ranks_.end()) heap.push_back(pack_pair(it->second, i));
     };
-
-    for (size_t i = 0; i + 1U < nodes.size(); ++i) {
-      push_if_mergeable(static_cast<int32_t>(i));
+    for (int32_t i = 0; i < static_cast<int32_t>(nodes.size()) - 1; ++i) add_pair(i);
+    constexpr std::greater<uint64_t> earlier{};
+    std::make_heap(heap.begin(), heap.end(), earlier);
+    const auto enqueue = [&](int32_t i) {
+      const size_t before = heap.size();
+      add_pair(i);
+      if (heap.size() > before) std::push_heap(heap.begin(), heap.end(), earlier);
+    };
+    while (!heap.empty()) {
+      std::pop_heap(heap.begin(), heap.end(), earlier);
+      const uint64_t item = heap.back();
+      heap.pop_back();
+      const auto& rule = rules_[item >> 32U];
+      const auto i = static_cast<int32_t>(item);
+      auto& left = nodes[i];
+      // Each merge strictly increases the spelling length. A node cannot
+      // regain its old ID, so testing the two operands rejects stale pairs.
+      if (left.id != rule.left || left.next < 0) continue;
+      auto& right = nodes[left.next];
+      if (right.id != rule.right) continue;
+      left.id = rule.result;
+      left.next = right.next;
+      right.id = -1;
+      if (left.next >= 0) nodes[left.next].prev = i;
+      enqueue(left.prev);
+      enqueue(i);
     }
 
-    while (!pq.empty()) {
-      const MergeCand cand = pq.top();
-      pq.pop();
-      auto& ln = nodes[static_cast<size_t>(cand.left_idx)];
-      if (!ln.alive || ln.ver != cand.left_ver || ln.next < 0) continue;
-      const int32_t right_idx = ln.next;
-      auto& rn = nodes[static_cast<size_t>(right_idx)];
-      if (!rn.alive || rn.ver != cand.right_ver) continue;
-
-      std::string merged = vocab_[static_cast<size_t>(ln.id)] + vocab_[static_cast<size_t>(rn.id)];
-      const auto it_merged = token_to_id_.find(merged);
-      if (it_merged == token_to_id_.end()) continue;
-
-      ln.id = it_merged->second;
-      ++ln.ver;
-      ln.next = rn.next;
-      rn.alive = false;
-      if (ln.next >= 0) {
-        nodes[static_cast<size_t>(ln.next)].prev = cand.left_idx;
-      }
-      push_if_mergeable(ln.prev);
-      push_if_mergeable(cand.left_idx);
-    }
-
-    int32_t cur = 0;
-    while (cur >= 0) {
-      if (nodes[static_cast<size_t>(cur)].alive) {
-        out_ids.push_back(nodes[static_cast<size_t>(cur)].id);
-      }
-      cur = nodes[static_cast<size_t>(cur)].next;
-    }
+    for (int32_t i = 0; i >= 0; i = nodes[i].next) out_ids.push_back(nodes[i].id);
+    return true;
   }
 
   bool loaded_ = false;
   int32_t bos_id_ = GlimmerConfig::kBosTokenId;
   int32_t eos_id_ = GlimmerConfig::kEosTokenId;
   TokenizerLimits limits_{};
-  ByteUnicodeTable byte_table_{};
+  std::array<int32_t, 256> byte_ids_{};
   std::vector<std::string> vocab_;
   std::vector<int32_t> token_types_;
-  std::unordered_map<std::string, int32_t> token_to_id_;
+  std::vector<MergeRule> rules_;
   std::unordered_map<uint64_t, uint32_t> merge_ranks_;
-  std::unordered_map<int32_t, bool> special_ids_;
   std::array<std::vector<std::pair<std::string, int32_t>>, 256> special_buckets_{};
 };
 

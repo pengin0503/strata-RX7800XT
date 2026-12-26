@@ -4,6 +4,23 @@
 
 > **External references**: Performance-first external repository list (multi-GPU + RDNA3, incl. previously surveyed known references) is in [`docs/EXTERNAL_REFERENCES.md`](EXTERNAL_REFERENCES.md). Check it before surveying new external engines or kernels.
 
+## 2026-12-26 — Host input and multi-turn reuse (RX 7800 XT A/B pending)
+
+- **Changes since `7f601e19c`** — Glimmer and KFD share request parsing and chat prompt assembly. BPE uses precomputed token IDs. Multi-turn requests reuse matching chat tokens, KV prefixes and suffix index entries. KFD checks model dimensions before inference.
+- **CPU evidence** — Five alternating runs pinned to one Xeon 8573C core, GCC 14.2 `-O3 -march=native`, synthetic 256 KiB mixed input and 268-token vocabulary. Median encode fell from 13.74 to 8.67 ms, decode from 8.18 to 4.66 ms, and chat JSON parsing from 3.20 to 0.94 ms. GPU throughput and end-to-end latency remain unmeasured.
+- **Checks** — Glimmer 130/130, KFD Wave A–D 30/30, quick CI 19 passed and 2 skipped. Full CI still reports Python and Node failures. The baseline also reproduced 76 Python failures, 5 Python errors and 7 Node failures. Recheck full CI on a clean checkout with `python3 tools/ci_hardware_free_all.py -j 3`.
+- **Next on hardware** — Confirm the target GGUF has equal tokenizer, embedding and output row counts, a vocabulary divisible by 16 and a Q6_K output tensor. With matching HSACOs and the same model hashes, compare the baseline and this revision on headless RX 7800 XT at 15,872 MiB. Record TTFT, ITL, committed tok/s, quality and zero-swap checks. Use distinct output paths for both runs.
+
+  ```bash
+  cmake -S engine/src/kfd_native -B build-kfd-native -DCMAKE_BUILD_TYPE=Release
+  cmake --build build-kfd-native --target bench_host_pipeline bench_prefix_reuse strata-glimmer-kfd -j4
+  ./build-kfd-native/bench_host_pipeline
+  ./build-kfd-native/bench_prefix_reuse
+  # Run on both revisions after rebuilding the KFD binary. The host benchmarks above are new.
+  python3 tools/kfd_unified_bench.py --model "$MODEL" --draft-model "$DRAFT" --gpu2 off \
+    --dflash2 tree --serve-bench --output "/tmp/host-reuse-$(git rev-parse --short HEAD).json"
+  ```
+
 ## 2026-12-26 (Late) — Hardware-Free 4-Track Optimization Batch (Real-HW A/B Pending)
 
 [Lean 4 Proofs](../proofs/lean/StrataHetero2GpuProofs.lean) (`44/44` theorems, `0 sorry/admit/axiom`) · [KFD C++23 Tests](../engine/src/kfd_native/tests/test_kfd_wave_abcd_ports.cpp) (`29/29` PASS) · [Desktop Launcher Tests](../app/host/tests/glimmer-launcher-rx7800xt.test.mjs) (`10/10` PASS) · [28 GB Packer Tests](../tools/test_universal_rx7800xt_packer.py) (`19/19` PASS)

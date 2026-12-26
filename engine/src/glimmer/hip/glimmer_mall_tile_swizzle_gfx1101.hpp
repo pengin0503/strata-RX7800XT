@@ -229,4 +229,6 @@ lds_epilogue_row_stride_bytes(uint32_t row_bytes) noexcept {
 }  // namespace strata::glimmer::mall_swizzle
 
 // Next-Gen RX 7800 XT Track #7 (Q_rows=64 FA2 Prefill + SLC Non-Temporal FFN + FP8 Cuboid)
+#if defined(__HIPCC__)
 #include "glimmer_pf64_fa2_cuboid_gfx1101.hpp"
+#endif

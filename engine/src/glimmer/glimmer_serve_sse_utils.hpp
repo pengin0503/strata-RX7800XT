@@ -266,9 +266,8 @@ struct StopSequenceConfig {
 
 // Parses OpenAI `"stop": "..."` or `"stop": ["...", "..."]` (up to 4 unique strings).
 // Absent or `null` leaves `out.sequences` empty and returns true.
-inline bool parse_openai_stop_sequences(std::string_view json_body, StopSequenceConfig& out) {
+inline bool parse_stop_sequences_at(std::string_view json_body, size_t p, StopSequenceConfig& out) {
   out.sequences.clear();
-  size_t p = find_top_level_key(json_body, "stop");
   if (p == std::string_view::npos) return true;
   if (p >= json_body.size()) return false;
 
@@ -316,9 +315,12 @@ inline bool parse_openai_stop_sequences(std::string_view json_body, StopSequence
   return false;
 }
 
+inline bool parse_openai_stop_sequences(std::string_view body, StopSequenceConfig& out) {
+  return parse_stop_sequences_at(body, find_top_level_key(body, "stop"), out);
+}
+
 // Parses OpenAI `"stream_options": {"include_usage": true|false}`.
-inline bool parse_openai_include_usage(std::string_view json_body) {
-  size_t p = find_top_level_key(json_body, "stream_options");
+inline bool parse_include_usage_at(std::string_view json_body, size_t p) {
   if (p == std::string_view::npos || p >= json_body.size() || json_body[p] != '{') {
     return false;
   }
@@ -344,6 +346,10 @@ inline bool parse_openai_include_usage(std::string_view json_body) {
   const size_t up = find_top_level_key(sub, "include_usage");
   if (up == std::string_view::npos) return false;
   return match_json_literal(sub, up, "true");
+}
+
+inline bool parse_openai_include_usage(std::string_view body) {
+  return parse_include_usage_at(body, find_top_level_key(body, "stream_options"));
 }
 
 // Returns the largest prefix length of `s` that does not end mid-UTF-8 codepoint.

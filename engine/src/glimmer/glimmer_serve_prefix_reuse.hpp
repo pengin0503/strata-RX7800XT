@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -81,6 +82,13 @@ struct PrefixKvCacheState {
     // Compute longest common prefix (LCP)
     const size_t min_len = std::min(cached_tokens.size(), new_prompt.size());
     size_t lcp = 0U;
+    // Compare long matching runs in blocks, then locate the exact divergent token.
+    constexpr size_t block = 1024;
+    while (min_len - lcp >= block &&
+           std::memcmp(cached_tokens.data() + lcp, new_prompt.data() + lcp,
+                       block * sizeof(int32_t)) == 0) {
+      lcp += block;
+    }
     while (lcp < min_len && cached_tokens[lcp] == new_prompt[lcp]) {
       ++lcp;
     }
@@ -132,24 +140,38 @@ struct PrefixKvCacheState {
     if (generated_tokens.size() > std::numeric_limits<size_t>::max() - prompt_tokens.size()) {
       return;
     }
-    std::vector<int32_t> next_tokens;
-    next_tokens.reserve(prompt_tokens.size() + generated_tokens.size());
-    next_tokens.insert(next_tokens.end(), prompt_tokens.begin(), prompt_tokens.end());
-    next_tokens.insert(next_tokens.end(), generated_tokens.begin(), generated_tokens.end());
+    const size_t prompt_size = prompt_tokens.size();
+    const size_t total = prompt_size + generated_tokens.size();
+    const size_t kept = cached_tokens.size();
+    if (max_cached_tokens && total > max_cached_tokens) {
+      // Never retain a truncated view of live KV state.
+      cached_tokens.clear();
+    } else if (kept && reused_tokens == kept && kept <= prompt_size &&
+               &prompt_tokens != &cached_tokens && &generated_tokens != &cached_tokens &&
+               std::memcmp(cached_tokens.data(), prompt_tokens.data(), kept * sizeof(int32_t)) == 0) {
+      // Recheck the public caller's reuse hint. Reserve both tails before mutation.
+      if (total > cached_tokens.capacity()) {
+        const size_t limit = max_cached_tokens ? max_cached_tokens : cached_tokens.max_size();
+        cached_tokens.reserve(std::max(total, std::min(limit, kept + kept / 2)));
+      }
+      cached_tokens.insert(cached_tokens.end(), prompt_tokens.begin() + kept, prompt_tokens.end());
+      cached_tokens.insert(cached_tokens.end(), generated_tokens.begin(), generated_tokens.end());
+    } else {
+      std::vector<int32_t> next_tokens;
+      next_tokens.reserve(total);
+      next_tokens.insert(next_tokens.end(), prompt_tokens.begin(), prompt_tokens.end());
+      next_tokens.insert(next_tokens.end(), generated_tokens.begin(), generated_tokens.end());
+      cached_tokens.swap(next_tokens);
+    }
 
     ++total_requests;
-    total_prompt_tokens += static_cast<uint64_t>(prompt_tokens.size());
-    const size_t clamped_reused = std::min(reused_tokens, prompt_tokens.size());
+    total_prompt_tokens += static_cast<uint64_t>(prompt_size);
+    const size_t clamped_reused = std::min(reused_tokens, prompt_size);
     total_reused_tokens += static_cast<uint64_t>(clamped_reused);
     if (clamped_reused > 0U) {
       ++prefix_hits;
     }
 
-    if (max_cached_tokens > 0U && next_tokens.size() > max_cached_tokens) {
-      // Never truncate cached token tracking below live KV state length.
-      next_tokens.clear();
-    }
-    cached_tokens.swap(next_tokens);
     lora_epoch = current_lora_epoch;
     ++cache_generation;
   }

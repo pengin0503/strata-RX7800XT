@@ -15,7 +15,8 @@
 #include "glimmer_quant_dequant.hpp"
 #include "strata/quant/fp16.hpp"
 #include "glimmer_tokenizer.hpp"
-#include "glimmer_chat_template.hpp"
+#include "glimmer_chat_prompt.hpp"
+#include "glimmer_openai_request.hpp"
 #include "hip/glimmer_dflash2_gfx1101.hpp"
 #include "hip/glimmer_e2e_gfx1101.hpp"
 #include "glimmer_runner_w2_wiring.hpp"
@@ -4270,28 +4271,8 @@ class GlimmerE2EGpuRunner {
     return true;
   }
 
-  // Format OpenAI chat messages using Muse Glimmer 1.5 ATEM special tokens
-  std::vector<int32_t> encode_chat_messages(const std::vector<std::pair<std::string, std::string>>& messages) const {
-    std::vector<int32_t> ids;
-    ids.push_back(GlimmerConfig::kBosTokenId);  // 200000
-    auto append_text = [&](const std::string& s) {
-      if (!tokenizer_loaded_ || s.empty()) return;
-      std::vector<int32_t> enc;
-      if (tokenizer_.encode(s, enc, false)) {
-        ids.insert(ids.end(), enc.begin(), enc.end());
-      }
-    };
-    for (const auto& [role, content] : messages) {
-      ids.push_back(GlimmerConfig::kStartTokenId);    // 200022 (<|start|>)
-      append_text(role);
-      ids.push_back(GlimmerConfig::kMessageTokenId);  // 200023 (<|message|>)
-      append_text(content);
-      ids.push_back(GlimmerConfig::kEotTokenId);      // 200008 (<|eot|>)
-    }
-    ids.push_back(GlimmerConfig::kStartTokenId);      // 200022
-    append_text("assistant");
-    ids.push_back(GlimmerConfig::kMessageTokenId);    // 200023
-    return ids;
+  [[nodiscard]] ChatPromptCache make_chat_cache() const {
+    return ChatPromptCache(tokenizer_);
   }
 
   std::string decode_tokens(const std::vector<int32_t>& ids) const {
@@ -4305,7 +4286,7 @@ class GlimmerE2EGpuRunner {
     if (!tokenizer_loaded_ || chunk.empty()) return "";
     std::string out;
     for (int32_t id : chunk) {
-      out += dec.feed(tokenizer_.decode_token_bytes(id, false));
+      out += dec.feed(tokenizer_.token_bytes(id));
     }
     return out;
   }
@@ -5062,109 +5043,6 @@ inline bool serve_send_all(int fd, std::string_view data) noexcept {
 }
 
 
-struct ParsedChatReq {
-  std::vector<std::pair<std::string, std::string>> messages;
-  uint32_t max_tokens = 1024U;
-  bool stream = false;
-  std::string model = "muse-glimmer-1.5-30b";
-  serve_sse::StopSequenceConfig stop{};
-  bool include_usage = false;
-};
-
-[[maybe_unused]] bool parse_openai_chat_request(const std::string& body, ParsedChatReq& out) {
-  if (!serve_sse::parse_openai_stop_sequences(body, out.stop)) return false;
-  out.include_usage = serve_sse::parse_openai_include_usage(body);
-  // Parse "stream": true/false
-  auto find_key = [&](const std::string& key) -> size_t {
-    return serve_sse::find_top_level_key(body, key);
-  };
-
-  if (size_t p = find_key("stream"); p != std::string::npos) {
-    out.stream = (body.compare(p, 4, "true") == 0);
-  }
-  for (const char* k : {"max_completion_tokens", "max_tokens"}) {
-    if (size_t p = find_key(k); p != std::string::npos) {
-      long v = std::strtol(body.c_str() + p, nullptr, 10);
-      if (v > 0 && v <= 131072) {
-        out.max_tokens = static_cast<uint32_t>(v);
-        break;
-      }
-    }
-  }
-  if (size_t p = find_key("model"); p != std::string::npos && body[p] == '"') {
-    std::string m;
-    if (serve_sse::parse_json_string(body, p, m) && !m.empty()) out.model = m;
-  }
-
-  // Parse "messages": [ { "role": "...", "content": "..." | [{"type":"text","text":"..."}] }, ... ]
-  size_t mp = find_key("messages");
-  if (mp == std::string::npos || mp >= body.size() || body[mp] != '[') return false;
-  ++mp;
-  while (mp < body.size()) {
-    size_t obj_start = body.find('{', mp);
-    size_t arr_end = body.find(']', mp);
-    if (obj_start == std::string::npos || (arr_end != std::string::npos && arr_end < obj_start)) break;
-    // Find matching '}' tracking strings & nested braces
-    int depth = 0;
-    bool in_str = false;
-    size_t pos = obj_start;
-    for (; pos < body.size(); ++pos) {
-      char c = body[pos];
-      if (in_str) {
-        if (c == '\\') ++pos;
-        else if (c == '"') in_str = false;
-      } else {
-        if (c == '"') in_str = true;
-        else if (c == '{') ++depth;
-        else if (c == '}') {
-          --depth;
-          if (depth == 0) break;
-        }
-      }
-    }
-    if (pos >= body.size()) break;
-    const std::string obj = body.substr(obj_start, pos - obj_start + 1);
-    std::string role = "user";
-    std::string content;
-    size_t rp = obj.find("\"role\"");
-    if (rp != std::string::npos) {
-      rp = obj.find(':', rp + 6);
-      if (rp != std::string::npos) {
-        rp = obj.find('"', rp + 1);
-        if (rp != std::string::npos) (void)serve_sse::parse_json_string(obj, rp, role);
-      }
-    }
-    size_t cp = obj.find("\"content\"");
-    if (cp != std::string::npos) {
-      cp = obj.find(':', cp + 9);
-      if (cp != std::string::npos) {
-        ++cp;
-        while (cp < obj.size() && (obj[cp] == ' ' || obj[cp] == '\t' || obj[cp] == '\r' || obj[cp] == '\n')) ++cp;
-        if (cp < obj.size() && obj[cp] == '"') {
-          (void)serve_sse::parse_json_string(obj, cp, content);
-        } else if (cp < obj.size() && obj[cp] == '[') {
-          // Multi-part OpenAI content array: concatenate all "text": "..." parts
-          size_t tp = cp;
-          while ((tp = obj.find("\"text\"", tp)) != std::string::npos) {
-            tp = obj.find(':', tp + 6);
-            if (tp == std::string::npos) break;
-            tp = obj.find('"', tp + 1);
-            if (tp == std::string::npos) break;
-            std::string part;
-            if (serve_sse::parse_json_string(obj, tp, part)) {
-              if (!content.empty()) content += "\n";
-              content += part;
-            }
-          }
-        }
-      }
-    }
-    out.messages.emplace_back(std::move(role), std::move(content));
-    mp = pos + 1;
-  }
-  return !out.messages.empty();
-}
-
 }  // namespace
 
 int run_e2e_gpu_serve(const E2EServeRequest& req) {
@@ -5221,6 +5099,7 @@ int run_e2e_gpu_serve(const E2EServeRequest& req) {
   std::cout << "[GLIMMER-SERVE] Listening on http://" << req.host << ":" << req.port
             << " | status=" << runner.status_json() << "\n" << std::flush;
 
+  auto chat_prompts = runner.make_chat_cache();
   uint64_t req_seq = 0;
   while (g_stop == 0) {
     pollfd pfd{};
@@ -5409,12 +5288,17 @@ int run_e2e_gpu_serve(const E2EServeRequest& req) {
         serve_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Expected index and scale\"}}");
       }
     } else if (method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions")) {
-      ParsedChatReq chat_req;
-      if (!parse_openai_chat_request(body, chat_req)) {
+      openai::ParsedChatReq chat_req;
+      if (!openai::parse_openai_chat_request(body, chat_req, {1024, 131072})) {
         serve_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid messages payload\"}}");
       } else {
         const std::string cid = "chatcmpl-glimmer-" + std::to_string(++req_seq);
-        const auto prompt_ids = runner.encode_chat_messages(chat_req.messages);
+        const auto& prompt_ids = chat_prompts.encode(chat_req.messages);
+        if (prompt_ids.empty()) {
+          serve_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Cannot tokenize chat messages\"}}");
+          ::close(cfd);
+          continue;
+        }
         uint32_t gen_count = 0;
 
         serve_sse::StreamMetrics metrics;

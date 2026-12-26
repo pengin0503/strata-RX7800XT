@@ -27,6 +27,15 @@ set_target_properties(test_kfd_wave_abcd_ports PROPERTIES
 )
 target_link_libraries(test_kfd_wave_abcd_ports PRIVATE strata_kfd_native)
 
+# Host-only request preparation and long-context cache benchmarks.
+foreach(bench IN ITEMS bench_host_pipeline bench_prefix_reuse)
+  add_executable(${bench} EXCLUDE_FROM_ALL bench/${bench}.cpp)
+  target_link_libraries(${bench} PRIVATE strata_kfd_native)
+  target_include_directories(${bench} PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../glimmer"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
+endforeach()
+
 # Real RX 7800 XT hardware benchmark binary (4-chain PM4 IB microsecond latency probe)
 add_executable(bench_kfd_4chain_gfx1101 bench/bench_kfd_4chain_gfx1101.cpp)
 set_target_properties(bench_kfd_4chain_gfx1101 PROPERTIES

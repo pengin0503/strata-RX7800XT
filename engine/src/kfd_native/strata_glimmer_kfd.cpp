@@ -1,4 +1,5 @@
 #include "kfd_driver.hpp"
+#include "kfd_model_contract.hpp"
 #include "kfd_tree.hpp"
 #include "kfd_reasoning_guard.hpp"
 #include "kfd_shared_row_attn.hpp"
@@ -14,7 +15,7 @@
 
 #include "glimmer_config.hpp"
 #include "hip/glimmer_verify_w2_gfx1101.hpp"
-#include "glimmer_chat_template.hpp"
+#include "glimmer_chat_prompt.hpp"
 #include "glimmer_cpu_embd_lookup.hpp"
 #include "glimmer_tokenizer.hpp"
 #include "glimmer_weight_loader.hpp"
@@ -31,6 +32,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -993,7 +995,15 @@ int main(int argc, char** argv) {
                   << " (supported: IQ3_S=21, Q4_K=12)\n";
         return 1;
     }
-    const int32_t V = static_cast<int32_t>(embd_tv->dims.size() >= 2 ? embd_tv->dims[1] : GlimmerConfig::kVocabSize);
+    const auto* t_out_w = wmap.find("output.weight");
+    if (!t_out_w || t_out_w->ggml_type != mckp::GgmlType::kQ6_K ||
+        !valid_vocab_layout(embd_tv->dims, t_out_w->dims, tok.vocab_size(), dflash2_on)) {
+        std::cerr << "[FAIL] Expected matching token_embd.weight and Q6_K output.weight "
+                  << "with hidden=" << H << ", vocab=" << tok.vocab_size()
+                  << " and addressable Glimmer special tokens\n";
+        return 1;
+    }
+    const int32_t V = static_cast<int32_t>(tok.vocab_size());
     const uint32_t L = GlimmerConfig::kNumLayers;
     const float eps_pre  = GlimmerConfig::kPreNormEps;
     const float eps_post = GlimmerConfig::kPostNormEps;
@@ -1253,8 +1263,7 @@ int main(int argc, char** argv) {
 #endif
 
     const auto* t_out_norm = require_tv("output_norm.weight");
-    const auto* t_out_w    = require_tv("output.weight");
-    if (!t_out_norm || !t_out_w) return 1;
+    if (!t_out_norm) return 1;
     auto out_norm_buf = drv.alloc_buffer(MemoryDomain::VramData, t_out_norm->byte_size, false);
     auto out_w_buf    = drv.alloc_buffer(MemoryDomain::VramData, t_out_w->byte_size, false);
     if (!out_norm_buf || !out_w_buf) {
@@ -3178,6 +3187,7 @@ int main(int argc, char** argv) {
         bool ok{false};
     };
 
+    std::optional<OnlineSuffixIndex> draft_history;
     auto run_generation = [&](const std::vector<int32_t>& req_prompt_ids,
                               int32_t req_max_tokens,
                               bool req_chat,
@@ -3391,7 +3401,7 @@ int main(int argc, char** argv) {
         auto emit_token_delta = [&](int32_t tok_id) -> bool {
             if (!on_delta || stream_cancelled) return !stream_cancelled;
             if (req_chat && SpecialTokens::is_stop_token(tok_id)) return true;
-            const std::string piece = utf8_dec.feed(tok.decode_token_bytes(tok_id, /*include_special=*/false));
+            const std::string piece = utf8_dec.feed(tok.token_bytes(tok_id));
             if (!piece.empty() && !on_delta(piece)) {
                 stream_cancelled = true;
                 return false;
@@ -3422,11 +3432,13 @@ int main(int argc, char** argv) {
 
         if (verbose_cli && cold) std::cout << "  Global KV cold blocks after prompt=" << kv2b_cold_blocks << "\n";
         const auto td0 = std::chrono::steady_clock::now();
-        if (dflash2_on) {
+        if (dflash2_on && req_max_tokens > 1 && !finished()) {
             // Pure 0-HIP / 0-ROCr DFlash-2 Speculative Decode with Wave B Dynamic 48K Shortlist,
             // Wave C Adaptive Tree + Hybrid HistoryCopy/Neural Arbitrator, and ACE Context Overlap!
-            OnlineSuffixIndex history(req_prompt_ids.size() + static_cast<size_t>(req_max_tokens));
-            for (int32_t t : req_prompt_ids) history.append(t);
+            if (!draft_history) draft_history.emplace();
+            auto& history = *draft_history;
+            history.prepare_prompt(req_prompt_ids, req_prompt_ids.size() + static_cast<size_t>(req_max_tokens),
+                                   reuse_len);
             history.append(next_tok);
 
             HybridDraftArbitrator arb{};
@@ -3719,29 +3731,7 @@ int main(int argc, char** argv) {
         double last_tok_s = 0.0;
         double last_accept_rate = 0.0;
 
-        auto encode_chat_messages = [&](const std::vector<std::pair<std::string, std::string>>& messages,
-                                        std::vector<int32_t>& out_ids) -> bool {
-            out_ids.clear();
-            out_ids.push_back(SpecialTokens::kBos);
-            std::string enc_err;
-            auto append_enc = [&](std::string_view text) -> bool {
-                std::vector<int32_t> tmp;
-                if (!tok.encode(text, tmp, /*allow_special=*/false, &enc_err)) return false;
-                out_ids.insert(out_ids.end(), tmp.begin(), tmp.end());
-                return true;
-            };
-            for (const auto& [role, content] : messages) {
-                out_ids.push_back(SpecialTokens::kStart);
-                if (!append_enc(role.empty() ? std::string_view("user") : std::string_view(role))) return false;
-                out_ids.push_back(SpecialTokens::kMessage);
-                if (!append_enc(content)) return false;
-                out_ids.push_back(SpecialTokens::kEot);
-            }
-            out_ids.push_back(SpecialTokens::kStart);
-            if (!append_enc("assistant")) return false;
-            out_ids.push_back(SpecialTokens::kMessage);
-            return true;
-        };
+        ChatPromptCache chat_prompts(tok, "user");
 
         http_serve::ServerCallbacks cb{};
         cb.get_status = [&]() -> http_serve::KfdServeStatus {
@@ -3784,16 +3774,15 @@ int main(int argc, char** argv) {
                           int32_t req_max_tokens,
                           const std::function<bool(std::string_view)>& on_text_delta,
                           serve_sse::StreamMetrics& metrics) -> std::string {
-            std::vector<int32_t> req_ids;
-            if (is_chat) {
-                if (!encode_chat_messages(messages, req_ids)) return "error";
-            } else {
-                std::string enc_err;
-                if (!tok.encode(raw_prompt, req_ids, /*allow_special=*/false, &enc_err)) return "error";
-                req_ids.insert(req_ids.begin(), SpecialTokens::kBos);
+            std::vector<int32_t> raw_ids;
+            if (!is_chat) {
+                if (!tok.encode(raw_prompt, raw_ids, /*allow_special=*/false)) return "error";
+                raw_ids.insert(raw_ids.begin(), SpecialTokens::kBos);
             }
+            const auto& req_ids = is_chat ? chat_prompts.encode(messages) : raw_ids;
+            if (req_ids.empty()) return "error";
             const size_t lin_reserve = (dflash2_on && !tree_mode) ? 15u : 0u;
-            if (req_ids.empty() || req_ids.size() + 1u + lin_reserve > static_cast<size_t>(ctx_len)) {
+            if (req_ids.size() + 1u + lin_reserve > static_cast<size_t>(ctx_len)) {
                 return "length";
             }
             const int32_t avail_gen = static_cast<int32_t>(

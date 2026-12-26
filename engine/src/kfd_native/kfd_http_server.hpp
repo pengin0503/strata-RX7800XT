@@ -11,6 +11,7 @@
 //   - POST /v1/completions               (raw completion streaming SSE + non-streaming JSON)
 //   - OPTIONS *                          (CORS preflight)
 
+#include "../glimmer/glimmer_openai_request.hpp"
 #include "../glimmer/glimmer_serve_prefix_reuse.hpp"
 #include "../glimmer/glimmer_serve_sse_utils.hpp"
 
@@ -112,184 +113,11 @@ struct KfdServeStatus {
     }
 };
 
-struct ParsedChatReq {
-    std::string model{"muse-glimmer-1.5-30b"};
-    std::vector<std::pair<std::string, std::string>> messages;
-    int32_t max_tokens{512};
-    bool stream{false};
-    bool include_usage{false};
-    serve_sse::StopSequenceConfig stop{};
-};
-
-struct ParsedCompletionReq {
-    std::string model{"muse-glimmer-1.5-30b"};
-    std::string prompt;
-    int32_t max_tokens{512};
-    bool stream{false};
-    bool include_usage{false};
-    serve_sse::StopSequenceConfig stop{};
-};
-
-inline bool parse_int_at(std::string_view src, size_t pos, int32_t& out) noexcept {
-    while (pos < src.size() && serve_sse::is_json_ws(src[pos])) ++pos;
-    if (pos >= src.size()) return false;
-    char* end = nullptr;
-    errno = 0;
-    const std::string tmp(src.substr(pos, std::min<size_t>(32u, src.size() - pos)));
-    const long v = std::strtol(tmp.c_str(), &end, 10);
-    if (errno == ERANGE || end == tmp.c_str()) return false;
-    if (v < 0 || v > 1048576) return false;
-    out = static_cast<int32_t>(v);
-    return true;
-}
-
-inline bool parse_bool_at(std::string_view src, size_t pos, bool& out) noexcept {
-    while (pos < src.size() && serve_sse::is_json_ws(src[pos])) ++pos;
-    if (serve_sse::match_json_literal(src, pos, "true")) { out = true; return true; }
-    if (serve_sse::match_json_literal(src, pos, "false")) { out = false; return true; }
-    return false;
-}
-
-// Parse OpenAI-style `content`: either a JSON string or an array of `{type:"text", text:"..."}` objects.
-inline bool parse_message_content(std::string_view src, size_t& pos, std::string& out) {
-    while (pos < src.size() && serve_sse::is_json_ws(src[pos])) ++pos;
-    if (pos >= src.size()) return false;
-    if (src[pos] == '"') {
-        return serve_sse::parse_json_string(src, pos, out);
-    }
-    if (serve_sse::match_json_literal(src, pos, "null")) {
-        pos += 4u;
-        out.clear();
-        return true;
-    }
-    if (src[pos] != '[') return false;
-    ++pos;
-    out.clear();
-    while (pos < src.size()) {
-        while (pos < src.size() && (serve_sse::is_json_ws(src[pos]) || src[pos] == ',')) ++pos;
-        if (pos < src.size() && src[pos] == ']') { ++pos; return true; }
-        if (pos >= src.size() || src[pos] != '{') return false;
-        const size_t obj_start = pos;
-        int depth = 0;
-        bool in_str = false, esc = false;
-        while (pos < src.size()) {
-            const char c = src[pos++];
-            if (in_str) {
-                if (esc) esc = false;
-                else if (c == '\\') esc = true;
-                else if (c == '"') in_str = false;
-                continue;
-            }
-            if (c == '"') in_str = true;
-            else if (c == '{') ++depth;
-            else if (c == '}') { if (--depth == 0) break; }
-        }
-        if (depth != 0) return false;
-        const std::string_view part = src.substr(obj_start, pos - obj_start);
-        const size_t tp = serve_sse::find_top_level_key(part, "text");
-        if (tp != std::string::npos) {
-            size_t tcur = tp;
-            while (tcur < part.size() && serve_sse::is_json_ws(part[tcur])) ++tcur;
-            std::string piece;
-            if (serve_sse::parse_json_string(part, tcur, piece)) {
-                if (!out.empty() && !piece.empty()) out.push_back('\n');
-                out += piece;
-            }
-        }
-    }
-    return false;
-}
-
-inline bool parse_openai_chat_request(std::string_view body, ParsedChatReq& out) {
-    out = ParsedChatReq{};
-    const size_t mp = serve_sse::find_top_level_key(body, "model");
-    if (mp != std::string::npos) {
-        size_t c = mp;
-        while (c < body.size() && serve_sse::is_json_ws(body[c])) ++c;
-        std::string m;
-        if (serve_sse::parse_json_string(body, c, m) && !m.empty()) out.model = std::move(m);
-    }
-    const size_t mtp = serve_sse::find_top_level_key(body, "max_tokens");
-    if (mtp != std::string::npos) {
-        int32_t v = 0;
-        if (parse_int_at(body, mtp, v) && v > 0) out.max_tokens = v;
-    }
-    const size_t mctp = serve_sse::find_top_level_key(body, "max_completion_tokens");
-    if (mctp != std::string::npos) {
-        int32_t v = 0;
-        if (parse_int_at(body, mctp, v) && v > 0) out.max_tokens = v;
-    }
-    const size_t sp = serve_sse::find_top_level_key(body, "stream");
-    if (sp != std::string::npos) (void)parse_bool_at(body, sp, out.stream);
-    out.include_usage = serve_sse::parse_openai_include_usage(body);
-    if (!serve_sse::parse_openai_stop_sequences(body, out.stop)) return false;
-
-    const size_t msg_pos = serve_sse::find_top_level_key(body, "messages");
-    if (msg_pos == std::string::npos) return false;
-    size_t pos = msg_pos;
-    while (pos < body.size() && serve_sse::is_json_ws(body[pos])) ++pos;
-    if (pos >= body.size() || body[pos] != '[') return false;
-    ++pos;
-    while (pos < body.size()) {
-        while (pos < body.size() && (serve_sse::is_json_ws(body[pos]) || body[pos] == ',')) ++pos;
-        if (pos < body.size() && body[pos] == ']') break;
-        if (pos >= body.size() || body[pos] != '{') return false;
-        const size_t obj_start = pos;
-        int depth = 0;
-        bool in_str = false, esc = false;
-        while (pos < body.size()) {
-            const char c = body[pos++];
-            if (in_str) {
-                if (esc) esc = false;
-                else if (c == '\\') esc = true;
-                else if (c == '"') in_str = false;
-                continue;
-            }
-            if (c == '"') in_str = true;
-            else if (c == '{') ++depth;
-            else if (c == '}') { if (--depth == 0) break; }
-        }
-        if (depth != 0) return false;
-        const std::string_view obj = body.substr(obj_start, pos - obj_start);
-        const size_t rp = serve_sse::find_top_level_key(obj, "role");
-        const size_t cp = serve_sse::find_top_level_key(obj, "content");
-        if (rp == std::string::npos || cp == std::string::npos) return false;
-        size_t rcur = rp;
-        while (rcur < obj.size() && serve_sse::is_json_ws(obj[rcur])) ++rcur;
-        std::string role, content;
-        if (!serve_sse::parse_json_string(obj, rcur, role)) return false;
-        size_t ccur = cp;
-        if (!parse_message_content(obj, ccur, content)) return false;
-        out.messages.emplace_back(std::move(role), std::move(content));
-    }
-    return !out.messages.empty();
-}
-
-inline bool parse_openai_completion_request(std::string_view body, ParsedCompletionReq& out) {
-    out = ParsedCompletionReq{};
-    const size_t mp = serve_sse::find_top_level_key(body, "model");
-    if (mp != std::string::npos) {
-        size_t c = mp;
-        while (c < body.size() && serve_sse::is_json_ws(body[c])) ++c;
-        std::string m;
-        if (serve_sse::parse_json_string(body, c, m) && !m.empty()) out.model = std::move(m);
-    }
-    const size_t pp = serve_sse::find_top_level_key(body, "prompt");
-    if (pp == std::string::npos) return false;
-    size_t pcur = pp;
-    while (pcur < body.size() && serve_sse::is_json_ws(body[pcur])) ++pcur;
-    if (!serve_sse::parse_json_string(body, pcur, out.prompt)) return false;
-    const size_t mtp = serve_sse::find_top_level_key(body, "max_tokens");
-    if (mtp != std::string::npos) {
-        int32_t v = 0;
-        if (parse_int_at(body, mtp, v) && v > 0) out.max_tokens = v;
-    }
-    const size_t sp = serve_sse::find_top_level_key(body, "stream");
-    if (sp != std::string::npos) (void)parse_bool_at(body, sp, out.stream);
-    out.include_usage = serve_sse::parse_openai_include_usage(body);
-    if (!serve_sse::parse_openai_stop_sequences(body, out.stop)) return false;
-    return true;
-}
+namespace openai = strata::glimmer::openai;
+using openai::ParsedChatReq;
+using openai::ParsedCompletionReq;
+using openai::parse_openai_chat_request;
+using openai::parse_openai_completion_request;
 
 inline bool send_all(int fd, std::string_view data) noexcept {
     return serve_sse::send_all(fd, data);
@@ -735,30 +563,11 @@ struct BatchResultRecord {
 
 inline bool parse_batch_prompt_jsonl_line(std::string_view line, BatchPromptItem& out) {
     out = BatchPromptItem{};
-    while (!line.empty() && serve_sse::is_json_ws(line.front())) line.remove_prefix(1u);
-    while (!line.empty() && serve_sse::is_json_ws(line.back())) line.remove_suffix(1u);
-    if (line.empty() || line.front() != '{') return false;
-
-    const size_t pp = serve_sse::find_top_level_key(line, "prompt");
-    if (pp == std::string::npos) return false;
-    size_t pcur = pp;
-    while (pcur < line.size() && serve_sse::is_json_ws(line[pcur])) ++pcur;
-    if (!serve_sse::parse_json_string(line, pcur, out.prompt)) return false;
-
-    const size_t ip = serve_sse::find_top_level_key(line, "id");
-    if (ip != std::string::npos) {
-        size_t icur = ip;
-        while (icur < line.size() && serve_sse::is_json_ws(line[icur])) ++icur;
-        (void)serve_sse::parse_json_string(line, icur, out.id);
-    }
-    const size_t cp = serve_sse::find_top_level_key(line, "chat");
-    if (cp != std::string::npos) (void)parse_bool_at(line, cp, out.chat);
-    const size_t mp = serve_sse::find_top_level_key(line, "max_tokens");
-    if (mp != std::string::npos) {
-        int32_t v = 0;
-        if (parse_int_at(line, mp, v) && v > 0) out.max_tokens = v;
-    }
-    return true;
+    std::string_view prompt, id, chat, limit;
+    if (!openai::read_request(line, {{"prompt", prompt}, {"id", id}, {"chat", chat}, {"max_tokens", limit}})) return false;
+    if (id.starts_with('"') && !openai::read_string(id, out.id)) return false;
+    if (!chat.empty()) out.chat = chat == "true";
+    return openai::read_string(prompt, out.prompt) && openai::read_limit(limit, out.max_tokens);
 }
 
 inline std::string format_batch_result_jsonl(const BatchResultRecord& r) {

@@ -715,6 +715,8 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
 
 
     def test_s11p56_wiring_and_safety_invariants(self) -> None:
+        reuse = _strip_cpp_comments(_read("engine/src/glimmer/glimmer_serve_prefix_reuse.hpp"))
+        self.assertRegex(reuse, r"total\s*>\s*max_cached_tokens\s*\)\s*\{\s*cached_tokens\.clear\(\);")
         checks = (
             ("engine/src/glimmer/hip/glimmer_w9_gpu_direct_taps_gfx1101.hpp", "if (!binding.is_valid() || drafter_input == nullptr)"),
             ("engine/src/glimmer/hip/glimmer_df2_draft_fused_gfx1101.hpp", "(g_raw < n_groups) ? g_raw : (n_groups - 1)"),
@@ -723,7 +725,6 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
             ("engine/src/glimmer/glimmer_radix_topk_safe_sample.hpp", "kNonFiniteFloor"),
             ("engine/src/glimmer/glimmer_chunked_prefill_scheduler.hpp", "sat_mul_sz"),
             ("engine/src/glimmer/glimmer_layer_offload_prefetch.hpp", "safe_alpha"),
-            ("engine/src/glimmer/glimmer_serve_prefix_reuse.hpp", "next_tokens.clear()"),
             ("engine/src/glimmer/glimmer_control_vector.hpp", "std::vector<float> staged(kHiddenSize)"),
             ("engine/src/glimmer/glimmer_kv_page_compactor.hpp", "pool_.free(phys)"),
             ("engine/src/glimmer/glimmer_dflash2_speculative.hpp", "!std::isfinite(temperature)"),

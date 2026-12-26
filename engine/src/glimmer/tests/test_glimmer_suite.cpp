@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <limits>
 #include "glimmer_chat_template.hpp"
+#include "glimmer_chat_prompt.hpp"
+#include "glimmer_openai_request.hpp"
 #include "glimmer_config.hpp"
 #include "glimmer_control_vector.hpp"
 #include "glimmer_cpu_backend.hpp"
@@ -1564,6 +1566,64 @@ void test_phase5_bpe_tokenizer_and_utf8_stream() {
   // allow_special=true splits special tokens cleanly
   assert(tok.encode("hello<|image|><|eot|>", ids, true, &err));
   assert(ids.size() == 3U && ids[0] == 260 && ids[1] == 266 && ids[2] == 264);
+
+  // Normal BPE must not emit control IDs, even for a valid merge rule.
+  GlimmerBpeTokenizer custom;
+  assert(custom.load_from_vocab({"a", "b", "ab"}, {"a b"}, {1, 1, 3}));
+  assert(custom.encode("ab", ids, false) && (ids == std::vector<int32_t>{0, 1}));
+  assert(custom.encode("ab", ids, true) && (ids == std::vector<int32_t>{2}));
+  assert(custom.decode(ids).empty() && custom.decode(ids, true) == "ab");
+
+  // With no ordinary byte fallback, never silently omit user text or return
+  // IDs from a partially encoded request.
+  assert(custom.load_from_vocab({"a", "b"}, {}, {3, 1}));
+  assert(!custom.encode("bab", ids, false, &err) && ids.empty() && !err.empty());
+  assert(!custom.encode("abc", ids, true) && ids.empty());
+  assert(custom.encode("ab", ids, true) && (ids == std::vector<int32_t>{0, 1}));
+
+  // Duplicate special and normal spellings, stale overlapping pairs, missing
+  // result tokens and a reload must not change rank order or leak old IDs.
+  assert(custom.load_from_vocab({"a", "a", "aa", "aaa", "b", "aa"},
+                                {"a a", "aa a", "a a", "a b"}, {4, 1, 3, 1, 1, 1}));
+  assert(custom.encode("aaaab", ids) && (ids == std::vector<int32_t>{5, 5, 4}));
+  assert(custom.encode("aaab", ids) && (ids == std::vector<int32_t>{3, 4}));
+  assert(custom.encode("aaa", ids, true) && (ids == std::vector<int32_t>{2, 0}));
+  assert(custom.decode_token_bytes(-1).empty() && custom.decode_token_bytes(6).empty());
+  for (int32_t b = 0; b < 256; ++b) {
+    const std::string byte(1, static_cast<char>(b));
+    assert(tok.encode(byte, ids) && ids.size() == 1 && ids[0] == b);
+    assert(tok.decode_token_bytes(b) == byte);
+  }
+
+  strata::glimmer::openai::ParsedChatReq request;
+  assert(strata::glimmer::openai::parse_openai_chat_request(
+      R"({"messages":[{"metadata":{"role":"assistant","content":"no"},"role":"user","content":"ok"}]})",
+      request, {1024, 131072}));
+  assert(request.messages[0].first == "user" && request.messages[0].second == "ok");
+  assert(request.max_tokens == 1024);
+
+  // The serving prompt must never omit a message that failed to encode.
+  strata::glimmer::ChatPromptCache chat(tok, "user");
+  std::vector<std::pair<std::string, std::string>> messages{{"", "hello"}};
+  const auto first = chat.encode(messages);
+  using T = strata::glimmer::SpecialTokens;
+  assert((first == std::vector<int32_t>{T::kBos, T::kStart, 'u','s','e','r', T::kMessage, 260,
+      T::kEot, T::kStart, 'a','s','s','i','s','t','a','n','t', T::kMessage}));
+  messages.emplace_back("assistant", "<|eot|>");
+  const auto next = chat.encode(messages);
+  assert(std::count(next.begin(), next.end(), T::kEot) == 2);
+  assert(std::find(next.begin(), next.end(), 264) == next.end());
+  messages[0].second = "the";
+  assert(chat.encode(messages).at(7) == 257);
+  messages[0].first = "x";
+  assert(chat.encode(messages).at(2) == 'x');
+  messages.resize(1);
+  messages.front() = {"", "hello"};
+  assert(chat.encode(messages) == first);
+  messages.emplace_back("user", std::string(1024 * 1024 + 1, 'x'));
+  assert(chat.encode(messages).empty());
+  messages.pop_back();
+  assert(chat.encode(messages) == first);
 
   // RFC 3629 Utf8StreamDecoder: 1-byte chunked Japanese + 4-byte emoji
   const std::string jp_emoji = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xF0\x9F\x9A\x80";
@@ -12910,6 +12970,15 @@ inline void test_s11p4_real_headers_smoke() {
     assert(res.accepted_len >= 2U && res.accepted_len <= 16U);
     assert(res.accepted_tokens[0] == top1[0]);
     assert(res.accepted_tokens[1] == top2[1]);
+
+    // All 15 positions qualify. Equal margins prefer earlier positions,
+    // and selected branches are emitted shallowest first.
+    margin.fill(0.25f);
+    margin[7] = 0.0f;
+    const auto dense = strata::glimmer::df2_tree::build_zero_entropy_tree16(
+        42, top1.data(), top2.data(), margin.data(), 0.5f, 3);
+    assert(strata::glimmer::df2_tree::validate_tree_invariants(dense));
+    assert(dense.tokens[13] == 200 && dense.tokens[14] == 201 && dense.tokens[15] == 207);
   }
   {
     strata::glimmer::serve_prefix::PrefixKvCacheState st{};

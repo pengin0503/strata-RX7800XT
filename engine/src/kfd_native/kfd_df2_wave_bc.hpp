@@ -270,9 +270,37 @@ public:
         }
     }
 
+    static constexpr size_t bucket_count(size_t capacity) noexcept {
+        return std::bit_ceil(std::clamp<size_t>(capacity, 1024u, kMaxBuckets));
+    }
+
     explicit OnlineSuffixIndex(size_t capacity = 0)
-        : heads_(std::bit_ceil(std::clamp<size_t>(capacity, 1024u, kMaxBuckets))) {
+        : heads_(bucket_count(capacity)) {
         entries_.reserve(capacity);
+    }
+
+    // A server request may discard the last predicted token or edit earlier
+    // messages. Rewind links newest-first, only after validating the prefix.
+    // Bucket count affects bounded searches, so match a fresh index exactly.
+    size_t prepare_prompt(std::span<const int32_t> prompt, size_t capacity, size_t reuse_hint) {
+        const size_t buckets = bucket_count(capacity);
+        size_t keep = std::min({reuse_hint, prompt.size(), entries_.size()});
+        if (!keep || buckets != heads_.size() || keep < entries_.size() / 2 ||
+            !std::equal(prompt.begin(), prompt.begin() + keep, entries_.begin(),
+                        [](int32_t t, const Entry& e) { return t == e.token; })) {
+            keep = 0;
+            entries_.clear();
+            heads_.assign(buckets, 0u);
+        } else {
+            while (entries_.size() > keep) {
+                const auto n = static_cast<uint32_t>(entries_.size());
+                if (n >= 4u) heads_[hash4(n) & (buckets - 1)] = entries_.back().prev;
+                entries_.pop_back();
+            }
+        }
+        entries_.reserve(std::max(buckets, capacity));
+        for (auto t : prompt.subspan(keep)) append(t);
+        return keep;
     }
 
     void append(int32_t token) {

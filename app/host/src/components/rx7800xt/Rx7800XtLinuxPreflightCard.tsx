@@ -417,9 +417,7 @@ export const Rx7800XtLinuxPreflightCard = memo(function Rx7800XtLinuxPreflightCa
   const vramLabel = formatGib(vramTotalGib) ?? '16.00 GiB';
 
   const kvFp8Ok =
-    data.kvFp8Disabled === true ||
-    data.env?.STRATA_KV_FP8 === '0' ||
-    (data.kvFp8Disabled !== false && data.env?.STRATA_KV_FP8 !== '1');
+    data.kvFp8Disabled === true || data.env?.STRATA_KV_FP8 === '0';
 
   const cpuVisionGib =
     typeof data.cpuVisionVramGib === 'number' && Number.isFinite(data.cpuVisionVramGib)

@@ -574,7 +574,7 @@ OS_PROFILES: dict[str, OSProfile] = {
     "ubuntu_2404_headless": OSProfile(
         name="ubuntu_2404_headless",
         vram_cap_mib=15872,
-        vram_safe_mib=15360,
+        vram_safe_mib=15872,
         ram_total_gib=32.0,
         ram_os_reserve_gib=3.0,
         notes="Ubuntu 24.04.5 LTS with display cable on motherboard iGPU (+512 MiB VRAM).",
@@ -855,7 +855,7 @@ def _get_os_profile(name: str) -> OSProfile:
 
 
 def plan_swift_q4lite_budget(
-    os_profile_name: str = "ubuntu_2404_display",
+    os_profile_name: str = "ubuntu_2404_headless",
     *,
     vram_weights_gib: float = 14.47,
     ple_ram_cache_gib: float = 4.0,
@@ -920,7 +920,7 @@ def evaluate_swift_round6_gates(
     candidate_env: Mapping[str, Any],
     metrics: Mapping[str, Any],
     *,
-    vram_cap_mib: int = SWIFT_DISPLAY_CAP_MIB,
+    vram_cap_mib: int = SWIFT_HEADLESS_CAP_MIB,
 ) -> tuple[bool, list[str]]:
     """Enforce hard Swift Q4Lite Round-6 quality, memory, MALL, and env invariants."""
     errors = _validate_common_swift_gate(candidate_env, metrics, cap_mib=vram_cap_mib)
@@ -928,7 +928,7 @@ def evaluate_swift_round6_gates(
 
 
 def generate_swift_q4lite_search_profile(
-    os_profile_name: str = "ubuntu_2404_display",
+    os_profile_name: str = "ubuntu_2404_headless",
     *,
     mall_mib: int = SWIFT_MALL_SAFE_CAP_MIB,
     dry_run: bool = True,
@@ -1011,7 +1011,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_sw.add_argument(
         "--os",
         type=str,
-        default="ubuntu_2404_display",
+        default="ubuntu_2404_headless",
         choices=["ubuntu_2404_display", "ubuntu_2404_headless"],
     )
     p_sw.add_argument("--mall-mib", type=int, default=SWIFT_MALL_SAFE_CAP_MIB)

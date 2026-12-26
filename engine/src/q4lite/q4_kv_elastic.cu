@@ -33,16 +33,14 @@ static inline void kv_elastic_gfx1101_hook_once(int64_t cells) noexcept {
     static_assert(fd::kWaveSize == 32 && k8::kWaveSize == 32, "gfx1101 KV headers require Wave32");
     static bool s_logged = false;
     if (s_logged) return;
-    const bool qsa_on = qsa::swift_rdna3_asm_qsa_k5v4_w6_enabled();
-    const int k8_splits = k8::compute_gfx1101_splits(static_cast<int>(cells > 0 ? cells : 1), 32);
+    s_logged = true;
     if (env_is_one("STRATA_SWIFT_TELEMETRY")) {
-        s_logged = true;
+        const bool qsa_on = qsa::swift_rdna3_asm_qsa_k5v4_w6_enabled();
+        const int k8_splits = k8::compute_gfx1101_splits(static_cast<int>(cells > 0 ? cells : 1), 32);
         std::fprintf(stderr,
                      "[q4_kv_elastic] k5v4_sink=%d k8v4_splits=%d qsa_k5v4_w6=%d SCR=0B STRATA_KV_FP8=0\n",
                      fd::kDefaultSinkTokens, k8_splits, qsa_on ? 1 : 0);
     }
-    (void)k8_splits;
-    (void)qsa_on;
 }
 #endif
 }
@@ -139,7 +137,10 @@ bool KvElastic::init(const std::vector<Pool>& pools, int64_t init_cells, std::st
         auto q = std::make_unique<Impl::P>();
         q->per_cell = sp.per_cell;
         q->full = sp.full;
-        q->total_chunks = static_cast<int64_t>((sp.full + I.gran - 1) / I.gran);
+        const uint64_t full_chunks = (sp.full > std::numeric_limits<uint64_t>::max() - (I.gran - 1))
+                                         ? (sp.full / I.gran + 1ULL)
+                                         : ((sp.full + I.gran - 1) / I.gran);
+        q->total_chunks = static_cast<int64_t>(std::min<uint64_t>(full_chunks, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
         if (!q->range.reserve(static_cast<uint64_t>(q->total_chunks) * I.gran)) { err = "could not reserve a KV address range"; I.pools.clear(); I.recompute_stats(); return false; }
         q->init_chunks = std::max<int64_t>(1, q->chunks_for(init_cells, I.gran));
         I.pools.push_back(std::move(q));
@@ -217,23 +218,38 @@ bool KvElastic::ensure(int64_t cells, std::string& err) {
             h.push_back(c);
         }
     }
+    std::vector<int64_t> prev_mapped;
+    prev_mapped.reserve(I.pools.size());
+    for (const auto& q : I.pools) prev_mapped.push_back(q->mapped);
+    auto return_chunk = [&](unsigned long long ch, size_t idx) {
+        if (src_ && idx >= static_cast<size_t>(from_driver)) {
+            src_->give(ch);
+        } else {
+            core::vmm_chunk_free(ch);
+        }
+    };
     size_t k = 0;
-    for (auto& q : I.pools) {
+    for (size_t pi = 0; pi < I.pools.size(); ++pi) {
+        auto& q = I.pools[pi];
         const int64_t need = q->chunks_for(cells, I.gran);
         if (need <= q->mapped) continue;
-        const size_t k_before = k;
         if (!q->range.map_range(q->mapped, need, [&] { return k < h.size() ? h[k++] : 0ull; })) {
-            std::vector<unsigned long long> freed;
-            for (int64_t i = q->mapped; i < need; ++i) {
-                if (const unsigned long long uh = q->range.unmap(i)) {
-                    freed.push_back(uh);
-                    core::vmm_chunk_free(uh);
+            std::vector<unsigned long long> reclaimed;
+            // Roll back current pool and all earlier pools mapped in this ensure() call.
+            for (size_t r = 0; r <= pi; ++r) {
+                auto& rq = I.pools[r];
+                const int64_t end_i = (r == pi) ? need : rq->mapped;
+                for (int64_t i = prev_mapped[r]; i < end_i; ++i) {
+                    if (const unsigned long long uh = rq->range.unmap(i)) {
+                        reclaimed.push_back(uh);
+                    }
                 }
+                rq->mapped = prev_mapped[r];
             }
-            for (size_t j = k_before; j < k; ++j) {
-                if (std::find(freed.begin(), freed.end(), h[j]) == freed.end()) core::vmm_chunk_free(h[j]);
+            (void)reclaimed;
+            for (size_t j = 0; j < h.size(); ++j) {
+                return_chunk(h[j], j);
             }
-            for (size_t j = k; j < h.size(); ++j) core::vmm_chunk_free(h[j]);   // the chunks not handed to a range yet
             h.clear();
             I.recompute_stats();
             err = "the KV could not map its chunks";

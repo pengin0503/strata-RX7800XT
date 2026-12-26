@@ -109,14 +109,20 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     auto capture = [&](int il, const char* tag, const float* d, int width) {
         if (!opt.capture) return;
         std::vector<float> v(static_cast<size_t>(N) * width);
-        cudaMemcpyAsync(v.data(), d, v.size() * sizeof(float), cudaMemcpyDeviceToHost, s);
-        cudaStreamSynchronize(s);
+        const cudaError_t me = cudaMemcpyAsync(v.data(), d, v.size() * sizeof(float), cudaMemcpyDeviceToHost, s);
+        const cudaError_t se = (me == cudaSuccess) ? cudaStreamSynchronize(s) : me;
+        if (se != cudaSuccess) {
+            std::fprintf(stderr, "q4lite: capture L%d.%s failed: %s\n", il, tag, cudaGetErrorString(se));
+            return;
+        }
         cap_["L" + std::to_string(il) + "." + tag] = std::move(v);
     };
     auto tprev = opt.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto sec = [&](const char* name) {
         if (!opt.profile) return;
-        cudaStreamSynchronize(s);
+        if (const cudaError_t se = cudaStreamSynchronize(s); se != cudaSuccess) {
+            std::fprintf(stderr, "q4lite: profile sync %s failed: %s\n", name, cudaGetErrorString(se));
+        }
         const auto t = std::chrono::steady_clock::now();
         prof_ms_[name] += std::chrono::duration<double, std::milli>(t - tprev).count();
         tprev = std::chrono::steady_clock::now();
@@ -208,7 +214,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         // the shared expert on a second stream (fork / join with events: also inside a captured graph) beside the router and the routed experts
         const bool two = !opt.profile && I.s2 && !one_stream_env;
         cudaStream_t s2 = two ? I.s2 : st;
-        if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
+        if (two) {
+            cudaError_t ce = cudaEventRecord(I.ev_fork, st);
+            if (ce == cudaSuccess) ce = cudaStreamWaitEvent(s2, I.ev_fork, 0);
+            if (ce != cudaSuccess && stage_err.empty()) stage_err = cudaGetErrorString(ce);
+        }
         const bool sh_min = gpu::g_pf_i8_dense > 0 && N >= 32;   // ROCm/HIP gfx1101: shared expert uses int8 WMMA GEMM at N >= 32; trunk stays on fp16 WMMA GEMM
         const bool sh_tc = N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
                            gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
@@ -225,7 +235,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
         const bool fused_router = !no_fuse && gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || I.win_mode);   // 5..16 rows only in a verify window (prompt chunks and batched steps keep their path)
         if (!fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
-        if (two) cudaEventRecord(I.ev_join, s2);
+        if (two) {
+            const cudaError_t ce = cudaEventRecord(I.ev_join, s2);
+            if (ce != cudaSuccess && stage_err.empty()) stage_err = cudaGetErrorString(ce);
+        }
         if (fused_router) {
             gpu::router_fused(e.gate, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st, nullptr, d_router_env, router_n_env);   // router + shared-expert gate dot + softmax/top-k in one launch
         } else {
@@ -237,7 +250,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (m_->stager && !m_->stager->stage(il, N * c.top_k, I.ridx, st, stage_err) && stage_err.empty()) stage_err = "expert staging failed";   // the SSD tier: the selected experts become addressable
         moe_routed(*m_, I.moe, I.win_mode ? 0 : opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, q4_fused_env, q4_fused_blk);
         if (opt.profile) sec("moe_routed");
-        if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
+        if (two) {
+            const cudaError_t ce = cudaStreamWaitEvent(st, I.ev_join, 0);
+            if (ce != cudaSuccess && stage_err.empty()) stage_err = cudaGetErrorString(ce);
+        }
         if (fuse_inject) gpu::moe_merge_inject(I.ye, I.rw, I.sh_y, I.sg, I.raw, N, c.top_k, D, c.hc, I.h, st);   // decode graph, one token: h += y * inject weights directly
         else gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
     };
@@ -259,7 +275,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     L::fwht128(I.xr, I.xlast, n_logits, D, st);
                 }
             } else {
-                for (int j = 0; j < n_logits; ++j) cudaMemcpyAsync(I.xr + static_cast<size_t>(j) * D, I.x + static_cast<size_t>(I.sg_lrow[j]) * D, static_cast<size_t>(D) * sizeof(float), cudaMemcpyDeviceToDevice, st);
+                for (int j = 0; j < n_logits; ++j) {
+                    if (const cudaError_t me = cudaMemcpyAsync(I.xr + static_cast<size_t>(j) * D, I.x + static_cast<size_t>(I.sg_lrow[j]) * D, static_cast<size_t>(D) * sizeof(float), cudaMemcpyDeviceToDevice, st); me != cudaSuccess) {
+                        std::fprintf(stderr, "q4lite: legacy seg gather memcpy failed: %s\n", cudaGetErrorString(me));
+                        break;
+                    }
+                }
                 L::fwht128(I.xr, I.xlast, n_logits, D, st);
             }
             gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
@@ -631,9 +652,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             capture(il, "moe_y", I.y, D);
             std::vector<int> ri(static_cast<size_t>(N) * c.top_k);
             std::vector<float> rwv(ri.size());
-            cudaMemcpyAsync(ri.data(), I.ridx, ri.size() * sizeof(int), cudaMemcpyDeviceToHost, s);
-            cudaMemcpyAsync(rwv.data(), I.rw, rwv.size() * sizeof(float), cudaMemcpyDeviceToHost, s);
-            cudaStreamSynchronize(s);
+            cudaError_t ce = cudaMemcpyAsync(ri.data(), I.ridx, ri.size() * sizeof(int), cudaMemcpyDeviceToHost, s);
+            if (ce == cudaSuccess) ce = cudaMemcpyAsync(rwv.data(), I.rw, rwv.size() * sizeof(float), cudaMemcpyDeviceToHost, s);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(s);
+            if (ce != cudaSuccess) { err = std::string("capture route dump failed: ") + cudaGetErrorString(ce); return false; }
             std::vector<float> rf(ri.begin(), ri.end());
             cap_["L" + std::to_string(il) + ".route_idx"] = std::move(rf);
             cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);
@@ -652,18 +674,18 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         LA.set_flags(ids, N, pos_, s);
         for (int il = 0; il < LA.core_end(); ++il) {
             if (!run_layer(il)) return false;
-            if (il == LA.core_start() - 1) cudaMemcpyAsync(I.loop_anchor, I.h, hb, cudaMemcpyDeviceToDevice, s);
+            if (il == LA.core_start() - 1 && !cu_ok(cudaMemcpyAsync(I.loop_anchor, I.h, hb, cudaMemcpyDeviceToDevice, s), "loop anchor D2D", err)) return false;
         }
-        cudaMemcpyAsync(I.loop_mprev, I.h, hb, cudaMemcpyDeviceToDevice, s);
+        if (!cu_ok(cudaMemcpyAsync(I.loop_mprev, I.h, hb, cudaMemcpyDeviceToDevice, s), "loop mprev D2D", err)) return false;
         for (int p = 1; p < LA.passes(); ++p) {
             loop_pass = p;
             I.mix->set_pass(p);
-            cudaMemcpyAsync(I.h, I.loop_anchor, hb, cudaMemcpyDeviceToDevice, s);
+            if (!cu_ok(cudaMemcpyAsync(I.h, I.loop_anchor, hb, cudaMemcpyDeviceToDevice, s), "loop restore D2D", err)) { I.mix->set_pass(0); return false; }
             for (int il = LA.core_start(); il < LA.core_end(); ++il) {
                 LA.mixer(il, I.h, I.loop_mprev, N, s);
                 if (!run_layer(il)) { I.mix->set_pass(0); return false; }
             }
-            cudaMemcpyAsync(I.loop_mprev, I.h, hb, cudaMemcpyDeviceToDevice, s);
+            if (!cu_ok(cudaMemcpyAsync(I.loop_mprev, I.h, hb, cudaMemcpyDeviceToDevice, s), "loop mprev D2D", err)) { I.mix->set_pass(0); return false; }
         }
         loop_pass = 0;
         I.mix->set_pass(0);
@@ -866,7 +888,8 @@ bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string&
         I.ple_ctx[0] = I.ple_ctx_save[0];
         I.ple_ctx[1] = I.ple_ctx_save[1];
         if (hist_bytes) {
-            (void) cudaMemcpyAsync(I.ple_hist, I.ple_snap, hist_bytes, cudaMemcpyDeviceToDevice, I.s);
+            const cudaError_t ce = cudaMemcpyAsync(I.ple_hist, I.ple_snap, hist_bytes, cudaMemcpyDeviceToDevice, I.s);
+            if (ce != cudaSuccess) err = std::string("rollback ple_hist failed: ") + cudaGetErrorString(ce);
         }
         pos_ = I.spec_pos0;
         return false;

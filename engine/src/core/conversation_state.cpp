@@ -145,8 +145,11 @@ void set_ple_prev_from_ids(SessionState& ss, const std::vector<int32_t>& ids) {
 }
 
 bool park_trace_on() {
-    const char* v = std::getenv("STRATA_PARK_TRACE");
-    return v != nullptr && v[0] != '\0' && v[0] != '0';
+    static const bool cached = []() noexcept {
+        const char* v = std::getenv("STRATA_PARK_TRACE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return cached;
 }
 
 double elapsed_ms(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
@@ -245,7 +248,8 @@ int parse_env_int_clamped(const char* name, int fallback, int lo, int hi) {
     return static_cast<int>(parsed);
 }
 int vram_slots_n() {
-    return parse_env_int_clamped("STRATA_CKPT_VRAM_SLOTS", 0, 0, 16);
+    static const int cached = parse_env_int_clamped("STRATA_CKPT_VRAM_SLOTS", 0, 0, 16);
+    return cached;
 }
 // a slot for `n` bytes on `dev`: a free one, a new one if VRAM allows, else the least recently used (nullptr: none)
 VramSlot* vram_slot_for(size_t n, int dev) {
@@ -268,8 +272,11 @@ VramSlot* vram_slot_for(size_t n, int dev) {
     return best;
 }
 bool ckpt_async_on() {
-    const char* v = std::getenv("STRATA_CKPT_ASYNC");
-    return v != nullptr && v[0] == '1';
+    static const bool cached = []() noexcept {
+        const char* v = std::getenv("STRATA_CKPT_ASYNC");
+        return v != nullptr && v[0] == '1';
+    }();
+    return cached;
 }
 // STRATA_CKPT_GATHER=1 (CUDA, opt-in): the small running-state vectors (ple, then each layer's indexer tail, dead row
 // and block position: 1 + 3 x layers pieces) are gathered device to device into one buffer, allocated once, and

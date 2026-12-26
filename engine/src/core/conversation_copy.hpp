@@ -142,12 +142,15 @@ inline bool copy_stream_ready(int dev) {
 /// STRATA_TEST_COPY_FAIL_AT=N (tests only, #3350): the N-th snapshot / checkpoint copy of the process fails with
 /// cudaErrorMemoryAllocation, as when a card has no memory left for the copy.  Unset: nothing.
 inline long test_copy_fail_at() {
-    const char* e = std::getenv("STRATA_TEST_COPY_FAIL_AT");
-    if (e == nullptr || e[0] == '\0') return 0L;
-    char* end = nullptr;
-    errno = 0;
-    const long v = std::strtol(e, &end, 10);
-    return (errno != ERANGE && end != e && *end == '\0') ? v : 0L;
+    static const long cached = []() noexcept -> long {
+        const char* e = std::getenv("STRATA_TEST_COPY_FAIL_AT");
+        if (e == nullptr || e[0] == '\0') return 0L;
+        char* end = nullptr;
+        errno = 0;
+        const long v = std::strtol(e, &end, 10);
+        return (errno != ERANGE && end != e && *end == '\0') ? v : 0L;
+    }();
+    return cached;
 }
 
 /// First thing a background copy thread does (STRATA_CKPT_ASYNC, STRATA_PARK_ASYNC): a thread the host creates
@@ -260,12 +263,15 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
 /// STRATA_TEST_SLOW_COPY_US=N (tests only): every 1 MiB slice of a checkpoint copy takes N microseconds more, as when
 /// the OS has paged the checkpoints out and each slice is read back from the drive.  Unset: no delay.
 inline long test_slow_copy_us() {
-    const char* e = std::getenv("STRATA_TEST_SLOW_COPY_US");
-    if (e == nullptr || e[0] == '\0') return 0L;
-    char* end = nullptr;
-    errno = 0;
-    const long v = std::strtol(e, &end, 10);
-    return (errno != ERANGE && end != e && *end == '\0') ? v : 0L;
+    static const long cached = []() noexcept -> long {
+        const char* e = std::getenv("STRATA_TEST_SLOW_COPY_US");
+        if (e == nullptr || e[0] == '\0') return 0L;
+        char* end = nullptr;
+        errno = 0;
+        const long v = std::strtol(e, &end, 10);
+        return (errno != ERANGE && end != e && *end == '\0') ? v : 0L;
+    }();
+    return cached;
 }
 
 /// copy_beating into `out`'s storage (its capacity kept: a vector whose pages are in takes the copy without faults)

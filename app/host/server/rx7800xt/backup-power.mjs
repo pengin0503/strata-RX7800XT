@@ -35,6 +35,8 @@ const SENSITIVE_PATTERNS = Object.freeze([
 
 const LARGE_MODEL_OR_CACHE_PATTERNS = Object.freeze([
   /\.gguf$/i,
+  /\.mix1$/i,
+  /\.df2p$/i,
   /\.strata$/i,
   /\.strata-snap$/i,
   /\.safetensors$/i,

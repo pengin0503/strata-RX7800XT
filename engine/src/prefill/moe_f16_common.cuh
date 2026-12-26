@@ -65,15 +65,17 @@ inline bool requested() {
 /// 4.76 / 4.59, 16384 9.19 / 8.46; Q5_1 down 2048 1.02 / 1.04, 4096 1.61 / 1.48, 16384 5.29 / 4.83.
 /// STRATA_PF_F16_BN=64|128 forces one.
 inline int pick_bn(int64_t n, int n_expert) {
-    const char* v = std::getenv("STRATA_PF_F16_BN");
-    int t = 0;
-    if (v != nullptr && v[0] != '\0') {
-        errno = 0;
-        char* end = nullptr;
-        const long parsed = std::strtol(v, &end, 10);
-        if (errno != ERANGE && end != v && *end == '\0' && parsed >= INT_MIN && parsed <= INT_MAX) t = (int) parsed;
-    }
-    const int forced = (t == kTileRows || t == 2 * kTileRows) ? t : 0;
+    static const int forced = []() noexcept {
+        const char* v = std::getenv("STRATA_PF_F16_BN");
+        int t = 0;
+        if (v != nullptr && v[0] != '\0') {
+            errno = 0;
+            char* end = nullptr;
+            const long parsed = std::strtol(v, &end, 10);
+            if (errno != ERANGE && end != v && *end == '\0' && parsed >= INT_MIN && parsed <= INT_MAX) t = (int) parsed;
+        }
+        return (t == kTileRows || t == 2 * kTileRows) ? t : 0;
+    }();
     if (forced) return forced;
     return (double) n / (n_expert > 0 ? n_expert : 1) >= kTileRows ? 2 * kTileRows : kTileRows;
 }

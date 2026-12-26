@@ -47,11 +47,14 @@ inline constexpr uint64_t kDefaultReplayChunkBytes = 4ULL * 1024ULL * 1024ULL;
 
 // Default-ON kill-switch: returns true unless env == "0".
 [[nodiscard]] inline bool env_w11_qsa_gen_skip_fadvise_enabled() noexcept {
-  const char* val = std::getenv(kEnvQsaGenSkipFadvise);
-  if (val == nullptr || val[0] == '\0') {
-    return true;
-  }
-  return !(val[0] == '0' && val[1] == '\0');
+  static const bool enabled = []() noexcept {
+    const char* val = std::getenv(kEnvQsaGenSkipFadvise);
+    if (val == nullptr || val[0] == '\0') {
+      return true;
+    }
+    return !(val[0] == '0' && val[1] == '\0');
+  }();
+  return enabled;
 }
 
 // Bit-field extract helper for fixed-LDS bucket decoding.
@@ -529,14 +532,14 @@ class ZeroSwapStateReplayReader {
     ReplayStats stats{};
 #ifdef __linux__
     stats.fadvise_supported = true;
-    const int fd = ::open(path.c_str(), O_RDONLY);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
       stats.io_error = true;
       return stats;
     }
 
     struct stat st {};
-    if (::fstat(fd, &st) != 0) {
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
       ::close(fd);
       stats.io_error = true;
       return stats;

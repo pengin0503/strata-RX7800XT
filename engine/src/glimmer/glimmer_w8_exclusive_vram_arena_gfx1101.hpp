@@ -43,11 +43,14 @@ inline constexpr const char* kEnvExclusiveArena = "STRATA_GLIMMER_W8_EXCLUSIVE_A
 
 // Default-ON kill-switch: returns true unless STRATA_GLIMMER_W8_EXCLUSIVE_ARENA == "0".
 [[nodiscard]] inline bool env_exclusive_arena_enabled() noexcept {
-  const char* val = std::getenv(kEnvExclusiveArena);
-  if (val == nullptr || val[0] == '\0') {
-    return true;
-  }
-  return !(val[0] == '0' && val[1] == '\0');
+  static const bool enabled = []() noexcept {
+    const char* val = std::getenv(kEnvExclusiveArena);
+    if (val == nullptr || val[0] == '\0') {
+      return true;
+    }
+    return !(val[0] == '0' && val[1] == '\0');
+  }();
+  return enabled;
 }
 
 [[nodiscard]] constexpr uint64_t align_up_mall(uint64_t bytes) noexcept {

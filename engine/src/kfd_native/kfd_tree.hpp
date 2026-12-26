@@ -30,7 +30,7 @@ constexpr int prompt_tile_width(int live) noexcept {
 // Keep 1..3 tokens scalar. Padding must fit the global KV allocation.
 // Only the tree draft path can inject a partial block into its history.
 constexpr int parallel_prompt_rows(int remaining, int capacity, bool tree) noexcept {
-    if (remaining >= 16) return 16;
+    if (remaining >= 16 && capacity >= 16) return 16;
     return tree && capacity >= prompt_tile_width(remaining) && remaining >= 4 ? remaining : 1;
 }
 
@@ -198,7 +198,7 @@ template <uint32_t MaxNodes>
                 auto& row = choices[d];
                 row[0] = {primary[d], 0.0f, 0u};
                 count[d] = 1u;
-                float sum = 1.0f;
+                float max_lp = 0.0f;
                 if (ids && scores) {
                     for (uint32_t j = 0u; j < 4u && count[d] < max_cands; ++j) {
                         const int32_t tok = ids[d][j];
@@ -209,7 +209,7 @@ template <uint32_t MaxNodes>
                         const float delta = (scores[d][j] - scores[d][0]) * sharpness;
                         if (!std::isfinite(delta) || delta < cfg.min_branch_logp_rel) continue;
                         row[count[d]++] = {tok, delta, 0u};
-                        sum += std::exp(delta);
+                        max_lp = std::max(max_lp, delta);
                     }
                 }
                 // Optional competing HistoryCopy branch injection inside the same node budget
@@ -224,12 +224,15 @@ template <uint32_t MaxNodes>
                         }
                     }
                     if (!seen) {
-                        const float cdelta = cfg.copy_branch_logp_bonus;
+                        const float cdelta = std::isfinite(cfg.copy_branch_logp_bonus)
+                                                 ? cfg.copy_branch_logp_bonus : 0.0f;
                         row[count[d]++] = {ctok, cdelta, 1u};
-                        sum += std::exp(cdelta);
+                        max_lp = std::max(max_lp, cdelta);
                     }
                 }
-                const float z = std::log(sum);
+                float sum = 0.0f;
+                for (uint32_t i = 0u; i < count[d]; ++i) sum += std::exp(row[i].logp - max_lp);
+                const float z = max_lp + std::log(sum);
                 for (uint32_t i = 0u; i < count[d]; ++i) row[i].logp -= z;
                 // Keep choices descending by logp while preserving primary at index 0 if tied
                 std::sort(row.begin() + 1, row.begin() + static_cast<std::ptrdiff_t>(count[d]),
@@ -289,8 +292,9 @@ inline glimmer::df2_tree::TreeSpec16 build_draft_tree(
     cfg.node_budget = glimmer::df2_tree::kMaxTreeNodes;
     cfg.chain_ema_threshold = 5.0f;
     cfg.early_fork_margin = 0.0f;
+    const auto primary_span = primary ? std::span<const int32_t>(primary, 15u) : std::span<const int32_t>{};
     return to_legacy_tree16(build_adaptive_tree<16u>(
-        anchor, std::span<const int32_t>(primary, 15u), ids, scores, 15u, ema, cfg, copy_suffix, out_stats));
+        anchor, primary_span, ids, scores, primary ? 15u : 0u, ema, cfg, copy_suffix, out_stats));
 }
 
 struct alignas(8) TreeNormArgs {

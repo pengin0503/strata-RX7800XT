@@ -31,8 +31,10 @@ function candidateReserve(config,values={},legacyDefaults=new Set()){
 export function defaultReserves(config,hardware,baselineReserve=0){
  const cfg=config&&typeof config==='object'?config:{};
  const safeBaseline=wholeMib(baselineReserve)??0;
- const placement=Array.isArray(cfg.gpu)?cfg.gpu:[cfg.gpu??0];
- const placed=(Array.isArray(hardware?.gpus)?hardware.gpus:[]).filter(g=>g&&typeof g==='object'&&placement.includes(g.index)),gpuMemory=placed.map(g=>Number(g.vram_gb)).filter(n=>Number.isFinite(n)&&n>0);
+ const allGpus=(Array.isArray(hardware?.gpus)?hardware.gpus:[]).filter(g=>g&&typeof g==='object');
+ const defaultGpuIdx=(()=>{const d=allGpus.filter(g=>g.uma!==true&&g.unified!==true&&Number.isFinite(Number(g.vram_gb))&&Number(g.vram_gb)>0).sort((a,b)=>Number(b.vram_gb)-Number(a.vram_gb))[0];return d?d.index:0;})();
+ const placement=Array.isArray(cfg.gpu)?cfg.gpu:[cfg.gpu??defaultGpuIdx];
+ const placed=allGpus.filter(g=>placement.includes(g.index)),gpuMemory=placed.map(g=>Number(g.vram_gb)).filter(n=>Number.isFinite(n)&&n>0);
  const minVram=gpuMemory.length?Math.min(...gpuMemory):0;
  const headless=placed.length>0&&placed.every(computeOnly);   // no display on the card (the desktop is on an integrated GPU): no desktop to keep room for
  /* Only a picture reader that runs on the GPU needs VRAM of its own: the CPU reader (vision.gpu false) took the same 2048 floor and cost a 12 GB card a quarter of its expert cache (0.2.3 tuning, notes-023-tune.md). */

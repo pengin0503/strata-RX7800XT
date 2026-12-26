@@ -54,6 +54,9 @@ static void test_vram_arena_zero_swap_cap() {
     auto a1 = arena.alloc_va(MemoryDomain::VramData, 32ull << 20);
     assert(a1.has_value());
     assert((*a1 & (abi::kGpuPageSize - 1ull)) == 0);
+    const auto busy = arena.reserve(2 * cap);
+    KFD_CHECK(!busy && busy.error().code == KfdErrc::ArenaBusy && busy.error().sys_errno == EBUSY);
+    KFD_CHECK(arena.vram_cap_bytes() == cap && arena.vram_used_bytes() == (32ull << 20));
 
     auto a2 = arena.alloc_va(MemoryDomain::VramData, 40ull << 20);
     assert(!a2.has_value());
@@ -148,6 +151,25 @@ static void test_pm4_ib_and_sdma6_packets() {
     assert(wptr == 12ull && db == 12ull); // 4 DW IB + 8 DW RELEASE_MEM
     assert(ring_mem[0] == pm4::pkt3(pm4::OP_INDIRECT_BUFFER, 3u, 0x00u));
     assert((ring_mem[3] & pm4::IB_VALID) != 0u);
+
+    // A split-tap submission must fit in full, even when it straddles a wrap.
+    volatile uint64_t read_dw = 6;
+    KfdQueue q{};
+    q.ring_buf.host_ptr = ring_mem.data();
+    q.ring_size_bytes = sizeof(ring_mem);
+    q.wptr = &wptr;
+    q.rptr = &read_dw;
+    q.doorbell64 = &db;
+    auto paired = q.as_compute_ring();
+    paired.put_dw = 64 + 52;
+    const auto untouched = ring_mem;
+    KFD_CHECK(!paired.submit_ib_pair_step(ib, 0, 1, false, ib, 4, 2, true));
+    KFD_CHECK(paired.put_dw == 116 && wptr == 12 && db == 12 && ring_mem == untouched);
+    read_dw = 52;
+    KFD_CHECK(paired.submit_ib_pair_step(ib, 0, 1, false, ib, 4, 2, true));
+    KFD_CHECK(paired.put_dw == 140 && wptr == 140 && db == 140);
+    KFD_CHECK(ring_mem[52] == pm4::pkt3(pm4::OP_INDIRECT_BUFFER, 3u, 0u));
+    KFD_CHECK(ring_mem[0] == ring_mem[52]);
 
     // Verify SDMA v6 decode step sequence (COPY + FENCE64 + POLL + COPY + FENCE64 + TRAP)
     std::array<uint32_t, 64> sdma_mem{};

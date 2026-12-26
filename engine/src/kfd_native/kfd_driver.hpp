@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -104,11 +105,14 @@ inline Result<abi::GpuTopology> discover_gfx1101_topology(
 // - Long prefill: sleep between sequence checks. No KFD signal event is used.
 inline bool spin_wait_gtt_seq(const volatile uint32_t* seq_ptr, uint32_t target_seq,
                               uint32_t max_spins) noexcept {
+    if (seq_ptr == nullptr) return false;
+    auto load_seq = [&]() noexcept -> uint32_t {
+        return __atomic_load_n(const_cast<const uint32_t*>(seq_ptr), __ATOMIC_ACQUIRE);
+    };
     constexpr uint32_t kFastSpinCap = 8192u;
     const uint32_t fast_spins = max_spins < kFastSpinCap ? max_spins : kFastSpinCap;
     for (uint32_t i = 0; i < fast_spins; ++i) {
-        if (static_cast<int32_t>(*seq_ptr - target_seq) >= 0) {
-            std::atomic_thread_fence(std::memory_order_acquire);
+        if (static_cast<int32_t>(load_seq() - target_seq) >= 0) {
             return true;
         }
 #if defined(__x86_64__)
@@ -116,20 +120,20 @@ inline bool spin_wait_gtt_seq(const volatile uint32_t* seq_ptr, uint32_t target_
 #endif
     }
     if (max_spins > fast_spins) {
+        // Wall-clock bounded sleep (cap at 5s) so huge max_spins never hangs for 24-48s.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         const uint32_t sleep_iters = (max_spins - fast_spins) / 1024u + 1u;
         for (uint32_t i = 0; i < sleep_iters; ++i) {
-            if (static_cast<int32_t>(*seq_ptr - target_seq) >= 0) {
-                std::atomic_thread_fence(std::memory_order_acquire);
+            if (static_cast<int32_t>(load_seq() - target_seq) >= 0) {
                 return true;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                break;
             }
             ::usleep(50u);
         }
     }
-    if (static_cast<int32_t>(*seq_ptr - target_seq) >= 0) {
-        std::atomic_thread_fence(std::memory_order_acquire);
-        return true;
-    }
-    return false;
+    return static_cast<int32_t>(load_seq() - target_seq) >= 0;
 }
 
 #if STRATA_HAS_LINUX_KFD_IOCTL_H
@@ -161,6 +165,11 @@ struct SdmaRing {
         const uint64_t put_bytes = put_dw * 4ull;
         std::atomic_thread_fence(std::memory_order_release);
         *wptr_mem   = put_bytes;
+#if defined(__x86_64__)
+        __builtin_ia32_sfence();
+#else
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
         *doorbell64 = put_bytes;
     }
 };
@@ -188,6 +197,7 @@ struct KfdQueue {
             .wptr_mem     = wptr,
             .doorbell64   = doorbell64,
             .put_dw       = 0ull,
+            .rptr_mem     = rptr,
         };
     }
 
@@ -219,7 +229,7 @@ public:
     KfdDriver& operator=(const KfdDriver&) = delete;
 
     static Result<std::unique_ptr<KfdDriver>> open(
-        uint64_t vram_cap_bytes = abi::kVramCapDisplayMiB << 20) {
+        uint64_t vram_cap_bytes = abi::kVramCapHeadlessMiB << 20) {
         auto topo = discover_gfx1101_topology();
         if (!topo) return Unexpected(topo.error());
 
@@ -307,7 +317,9 @@ public:
         if (drv->kfd_major_ > 1u || (drv->kfd_major_ == 1u && drv->kfd_minor_ >= 14u)) {
             kfd_ioctl_runtime_enable_args rte{};
             rte.mode_mask = 1u;
-            (void)::ioctl(drv->kfd_fd_.get(), AMDKFD_IOC_RUNTIME_ENABLE, &rte);
+            if (::ioctl(drv->kfd_fd_.get(), AMDKFD_IOC_RUNTIME_ENABLE, &rte) != 0) {
+                return make_error(KfdErrc::IoctlFailed, errno, "AMDKFD_IOC_RUNTIME_ENABLE failed");
+            }
         }
 
         return drv;
@@ -428,6 +440,9 @@ public:
 
     Result<KfdQueue> create_compute_queue(uint32_t ring_size_bytes = 65536u,
                                           uint32_t priority = 7u) {
+        if (ring_size_bytes < abi::kGpuPageSize || (ring_size_bytes & (ring_size_bytes - 1u)) != 0u) {
+            return make_error(KfdErrc::IoctlFailed, EINVAL, "Compute ring_size_bytes must be power-of-2 >= 4096");
+        }
         KfdQueue q{};
         q.queue_type      = abi::kQueueTypeCompute;
         q.ring_size_bytes = ring_size_bytes;
@@ -481,6 +496,9 @@ public:
     }
 
     Result<KfdQueue> create_sdma_queue(uint32_t ring_size_bytes = 65536u) {
+        if (ring_size_bytes < abi::kGpuPageSize || (ring_size_bytes & (ring_size_bytes - 1u)) != 0u) {
+            return make_error(KfdErrc::IoctlFailed, EINVAL, "SDMA ring_size_bytes must be power-of-2 >= 4096");
+        }
         KfdQueue q{};
         q.queue_type      = abi::kQueueTypeSdma;
         q.ring_size_bytes = ring_size_bytes;

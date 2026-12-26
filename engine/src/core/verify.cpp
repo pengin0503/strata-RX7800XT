@@ -197,8 +197,14 @@ struct VerifierWave5State {
 };
 
 inline VerifierWave5State& verify_wave5_state(const Verifier* self) noexcept {
+    thread_local const Verifier* last_key = nullptr;
+    thread_local VerifierWave5State* last_val = nullptr;
+    if (self == last_key && last_val != nullptr) return *last_val;
     thread_local std::map<const Verifier*, VerifierWave5State> states;
-    return states[self];
+    VerifierWave5State& ref = states[self];
+    last_key = self;
+    last_val = &ref;
+    return ref;
 }
 
 inline void verify_wave5_presize_post_verify_pool(
@@ -365,10 +371,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const uint64_t w5_cycle_key = verify_wave5_cycle_key(pos0, T, tokens);
     const bool own_window_inputs = !pre && !staged_;
     if (own_window_inputs) {
-        if (w5.meta_gate.should_stage(w5_cycle_key)) {
-            stage_inputs(T, tokens, pos0);
-            w5.meta_gate.mark_staged(w5_cycle_key);
-        }
+        // Always stage when we own the window inputs: thread_local Verifier* reuse or
+        // external buffer mutation can make meta_gate.should_stage() stale.
+        stage_inputs(T, tokens, pos0);
+        w5.meta_gate.mark_staged(w5_cycle_key);
     } else {
         w5.meta_gate.mark_staged(w5_cycle_key);
     }
@@ -935,8 +941,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // the same place STRATA_DBG_NAN copies from).  One record is
     // {int32 magic, int32 T, int32 n_vocab, int32 record, int64 position}, then T * n_vocab FP32 rows; row 0 is
     // the window's first position (the last prompt token of a prefill), which is what a KL comparison wants.
-    const char* const logits_path = std::getenv("STRATA_LOGITS_DUMP");
-    const char* const range = std::getenv("STRATA_LOGITS_DUMP_RANGE");
+    static const char* const logits_path = std::getenv("STRATA_LOGITS_DUMP");
+    static const char* const range = std::getenv("STRATA_LOGITS_DUMP_RANGE");
     if (logits_path != nullptr && logits_path[0] != '\0') {
         if (range != nullptr) {
             bool captured = false;

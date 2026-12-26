@@ -368,7 +368,7 @@ lm_head_3bit_pick_rows_w32_kernel(
   const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
   const uint32_t nb   = static_cast<uint32_t>(nb_v);
   const uint32_t hot  = (static_cast<uint32_t>(hs_hot) < nb) ? static_cast<uint32_t>(hs_hot) : nb;
-  if (m >= static_cast<uint32_t>(M)) return;
+  if (m >= static_cast<uint32_t>(M) || nb == 0u || nb > head_screen::kMaxBlocks) return;
 
   const float* bm = hs_bmax + static_cast<size_t>(m) * nb;
   float lo = 3.402823466e+38f;
@@ -381,6 +381,10 @@ lm_head_3bit_pick_rows_w32_kernel(
   }
   float lo_t = -head_screen::hs_wave32_max(-lo);
   float hi_t =  head_screen::hs_wave32_max(hi);
+  if (!isfinite(lo_t) || !isfinite(hi_t)) {
+    lo_t = 0.0f;
+    hi_t = 0.0f;
+  }
 
 #pragma unroll
   for (int it = 0; it < 16; ++it) {
@@ -450,6 +454,10 @@ lm_head_3bit_dedup_hot_kernel(
   __shared__ uint32_t s_cnt;
   const uint32_t t  = static_cast<uint32_t>(threadIdx.x);
   const uint32_t nb = static_cast<uint32_t>(nb_v);
+  if (nb == 0u || nb > head_screen::kMaxBlocks) {
+    if (t == 0u && unique_count != nullptr) *unique_count = 0u;
+    return;
+  }
   for (uint32_t g = t; g < nb; g += 256u) s_seen[g] = 0u;
   if (t == 0u) s_cnt = 0u;
   __syncthreads();

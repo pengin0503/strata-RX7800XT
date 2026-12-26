@@ -192,20 +192,17 @@ struct alignas(64) StaticIB {
         const uint32_t start_n[6] = {0u, 0u, 0u, bx, by, bz};
         const uint32_t num_t[3]   = {bx, by, bz};
 
+        (void)num_t;
         emit_sh_reg(REG_COMPUTE_PGM_LO, pgm_w);
         emit_sh_reg(REG_COMPUTE_PGM_RSRC1, rsrc12);
         emit_sh_reg(REG_COMPUTE_PGM_RSRC3, rsrc3_w);
-        if (!has_last_res_limits || last_res_limits != k.res_limits) {
-            emit_sh_reg(REG_COMPUTE_RES_LIMITS, lim_w);
-            last_res_limits = k.res_limits;
-            has_last_res_limits = true;
-        }
-        if (!has_zero_start_xyz) {
-            emit_sh_reg(REG_COMPUTE_START_X, start_n);
-            has_zero_start_xyz = true;
-        } else {
-            emit_sh_reg(REG_COMPUTE_START_X + 3u, num_t);
-        }
+        // Always emit RES_LIMITS and START_{X,Y,Z} unconditionally so interleaved/reused
+        // StaticIBs never inherit stale SH register state from a prior IB on the same queue.
+        emit_sh_reg(REG_COMPUTE_RES_LIMITS, lim_w);
+        last_res_limits = k.res_limits;
+        has_last_res_limits = true;
+        emit_sh_reg(REG_COMPUTE_START_X, start_n);
+        has_zero_start_xyz = true;
         if (!user_sgprs.empty()) {
             emit_sh_reg(REG_COMPUTE_USER_DATA_0, user_sgprs);
         }
@@ -234,6 +231,7 @@ struct alignas(64) ComputeRing {
     volatile uint64_t* wptr_mem{nullptr};
     volatile uint64_t* doorbell64{nullptr};
     uint64_t           put_dw{0};
+    const volatile uint64_t* rptr_mem{nullptr};
 
     // Single 4-DWORD IB push + single step-exit RELEASE_MEM (32-bit seq) + single 64-bit doorbell write
     void submit_ib_step(const StaticIB& ib, uint64_t fence_va, uint32_t fence_val,
@@ -264,9 +262,22 @@ struct alignas(64) ComputeRing {
     }
 
     // Batched Split-Tap pair: IB_a + RELEASE_MEM_a + IB_b + RELEASE_MEM_b with a SINGLE release fence & doorbell!
-    void submit_ib_pair_step(const StaticIB& ib_a, uint64_t fence_va_a, uint32_t fence_val_a, bool flush_gl2_a,
+    [[nodiscard]] bool submit_ib_pair_step(const StaticIB& ib_a, uint64_t fence_va_a, uint32_t fence_val_a, bool flush_gl2_a,
                              const StaticIB& ib_b, uint64_t fence_va_b, uint32_t fence_val_b, bool flush_gl2_b,
                              bool send_irq_b = false, uint32_t int_ctxid = 0u) noexcept {
+        assert(ib_a.size_dw > 0u && ib_a.size_dw <= IB_SIZE_MASK);
+        assert(ib_b.size_dw > 0u && ib_b.size_dw <= IB_SIZE_MASK);
+        if (ib_a.size_dw == 0u || ib_a.size_dw > IB_SIZE_MASK ||
+            ib_b.size_dw == 0u || ib_b.size_dw > IB_SIZE_MASK) {
+            return false;
+        }
+        // Compare positions modulo the ring. Reserve one DW to keep full and
+        // empty distinct. A failed pair must never enqueue the ACE wait.
+        if (rptr_mem != nullptr) {
+            const auto read_dw = __atomic_load_n(rptr_mem, __ATOMIC_ACQUIRE);
+            const auto used_dw = (put_dw - read_dw) & ring_mask_dw;
+            if (used_dw + 24u > ring_mask_dw) return false;
+        }
         auto push = [&](uint32_t w) noexcept {
             ring_dw[put_dw++ & ring_mask_dw] = w;
         };
@@ -293,6 +304,7 @@ struct alignas(64) ComputeRing {
         std::atomic_thread_fence(std::memory_order_release);
         *wptr_mem   = put_dw;
         *doorbell64 = put_dw;
+        return true;
     }
 
     // Hardware cross-queue WAIT_REG_MEM(wait_va >= wait_val) + IB + RELEASE_MEM + 1 doorbell!

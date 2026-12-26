@@ -39,12 +39,14 @@ inline int32_t argmax_f32_scalar(const float* logits, size_t n) {
     if (n == 0) {
         return -1;
     }
-    float best_val = logits[0];
+    float best_val = -std::numeric_limits<float>::infinity();
     int32_t best_idx = 0;
-    for (size_t i = 1; i < n; ++i) {
-        if (logits[i] > best_val) {
+    bool has_finite = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::isfinite(logits[i]) && (!has_finite || logits[i] > best_val)) {
             best_val = logits[i];
             best_idx = static_cast<int32_t>(i);
+            has_finite = true;
         }
     }
     return best_idx;

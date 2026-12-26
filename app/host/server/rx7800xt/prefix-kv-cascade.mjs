@@ -51,7 +51,7 @@ export const CODECS = Object.freeze({
 
 export const RX7800XT_DEFAULTS = Object.freeze({
   gpuArch: 'gfx1101',
-  vramCapGiB: 14.5,
+  vramCapGiB: 15.5,
   vramNosiMiB: 256,
   hostRamTotalGiB: 32.0,
   minFreeRamGiB: 6.5,

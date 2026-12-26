@@ -93,7 +93,11 @@ public:
     GpuVaArena(const GpuVaArena&) = delete;
     GpuVaArena& operator=(const GpuVaArena&) = delete;
 
-    Result<void> reserve(uint64_t vram_cap_bytes = abi::kVramCapHeadlessMiB << 20) {
+    Result<void> reserve(uint64_t vram_cap_bytes = uint64_t{abi::kVramCapHeadlessMiB} << 20) {
+        if (raw_mmap_ != nullptr && vram_used_bytes_.load(std::memory_order_acquire) != 0u) {
+            return make_error(KfdErrc::ArenaBusy, EBUSY,
+                              "Cannot re-reserve GPU VA arena while VRAM allocations are live");
+        }
         release();
         // Reserve 2 MiB-aligned 48-bit VA range via PROT_NONE MAP_NORESERVE
         void* raw = ::mmap(nullptr, kTotalArenaSize + abi::kHugePage2MiB, PROT_NONE,
@@ -166,7 +170,7 @@ public:
 private:
     void* raw_mmap_{nullptr};
     size_t raw_size_{0};
-    uint64_t vram_cap_bytes_{abi::kVramCapHeadlessMiB << 20};
+    uint64_t vram_cap_bytes_{uint64_t{abi::kVramCapHeadlessMiB} << 20};
     std::atomic<uint64_t> vram_used_bytes_{0};
     VaArenaPartition vram_{};
     VaArenaPartition gtt_{};

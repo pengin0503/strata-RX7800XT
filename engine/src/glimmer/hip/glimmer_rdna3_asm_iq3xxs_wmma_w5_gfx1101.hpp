@@ -82,7 +82,8 @@ inline bool asm_iq3xxs_w5_parse_env(const char* val) noexcept {
 }
 
 inline bool asm_iq3xxs_w5_enabled() noexcept {
-  return asm_iq3xxs_w5_parse_env(std::getenv("STRATA_GLIMMER_ASM_IQ3XXS_W5"));
+  static const bool s_enabled = asm_iq3xxs_w5_parse_env(std::getenv("STRATA_GLIMMER_ASM_IQ3XXS_W5"));
+  return s_enabled;
 }
 
 // ============================================================================
@@ -146,9 +147,9 @@ IQ3W5_HD inline constexpr bool verify_w5_eligible(
 IQ3W5_INLINE uint32_t rdna3_v_bfe_u32(uint32_t src, uint32_t offset, uint32_t width) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
   uint32_t out = 0U;
-  asm volatile("v_bfe_u32 %0, %1, %2, %3"
-               : "=v"(out)
-               : "v"(src), "v"(offset), "v"(width));
+  asm("v_bfe_u32 %0, %1, %2, %3"
+      : "=v"(out)
+      : "v"(src), "v"(offset), "sv"(width));
   return out;
 #else
   const uint32_t sh = offset & 31U;
@@ -167,9 +168,9 @@ IQ3W5_INLINE uint32_t rdna3_v_bfe_u32(uint32_t src, uint32_t offset, uint32_t wi
 IQ3W5_INLINE uint32_t rdna3_v_perm_b32(uint32_t src_hi, uint32_t src_lo, uint32_t sel) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
   uint32_t out = 0U;
-  asm volatile("v_perm_b32 %0, %1, %2, %3"
-               : "=v"(out)
-               : "v"(src_hi), "v"(src_lo), "v"(sel));
+  asm("v_perm_b32 %0, %1, %2, %3"
+      : "=v"(out)
+      : "v"(src_hi), "v"(src_lo), "s"(sel));
   return out;
 #else
   const uint64_t combined = (static_cast<uint64_t>(src_hi) << 32U) |

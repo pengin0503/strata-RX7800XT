@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 # ---------------------------------------------------------------------------
 
 VRAM_TOTAL_MIB: float = 16384.0
-VRAM_WDDM_CAP_MIB: float = 14848.0  # 14.50 GiB hard WDDM cap
+VRAM_WDDM_CAP_MIB: float = 15872.0  # 15.50 GiB headless ROCm 10.2 cap
 HOST_RAM_TOTAL_GIB: float = 32.0
 HOST_RAM_LIGHT_CAP_GIB: float = 25.50  # => free_ram >= 6.50 GiB
 HOST_RAM_HEAVY_CAP_GIB: float = 23.50
@@ -79,7 +79,7 @@ CONTEXT_PROFILES: Dict[int, ContextProfile] = {
         kv_cache_vram_mib=512.0,
         dense_weights_vram_mib=2450.0,
         runtime_scratch_vram_mib=1150.0,
-        vram_moe_pin_budget_mib=10500.0,  # Total VRAM <= 14,612 MiB <= 14,848 MiB
+        vram_moe_pin_budget_mib=11524.0,  # Total VRAM <= 15,636 MiB <= 15,872 MiB
         os_and_runtime_ram_gib=5.20,
         gdn_attn_compute_ms=0.19,
         qsa_attn_compute_ms=0.28,
@@ -91,7 +91,7 @@ CONTEXT_PROFILES: Dict[int, ContextProfile] = {
         kv_cache_vram_mib=2560.0,
         dense_weights_vram_mib=2450.0,
         runtime_scratch_vram_mib=1150.0,
-        vram_moe_pin_budget_mib=8450.0,  # Total VRAM <= 14,610 MiB <= 14,848 MiB
+        vram_moe_pin_budget_mib=9474.0,  # Total VRAM <= 15,634 MiB <= 15,872 MiB
         os_and_runtime_ram_gib=5.20,
         gdn_attn_compute_ms=0.19,
         qsa_attn_compute_ms=0.58,
@@ -103,7 +103,7 @@ CONTEXT_PROFILES: Dict[int, ContextProfile] = {
         kv_cache_vram_mib=4608.0,
         dense_weights_vram_mib=2450.0,
         runtime_scratch_vram_mib=1150.0,
-        vram_moe_pin_budget_mib=6400.0,  # Total VRAM <= 14,608 MiB <= 14,848 MiB
+        vram_moe_pin_budget_mib=7424.0,  # Total VRAM <= 15,632 MiB <= 15,872 MiB
         os_and_runtime_ram_gib=5.20,
         gdn_attn_compute_ms=0.19,
         qsa_attn_compute_ms=0.92,
@@ -175,7 +175,7 @@ def compute_layer_pin_allocation(
     profile: ContextProfile,
     nonuniform_l0_2_pin: bool,
 ) -> MemoryBudgetReport:
-    """Allocate VRAM-pinned MoE experts across 40 layers under the 14,848 MiB WDDM cap.
+    """Allocate VRAM-pinned MoE experts across 40 layers under the 15,872 MiB headless ROCm 10.2 cap.
 
     Under PM-BAPP (`nonuniform_l0_2_pin=True`):
       - Layers 0-2 are 100% VRAM-pinned (0 cold MoE misses -> early-layer bus blackout).

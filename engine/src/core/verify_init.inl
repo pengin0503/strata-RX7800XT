@@ -171,6 +171,10 @@ Verifier::~Verifier() {
     const OnDevice on_device(device_);
     const bool main_ok = !cs_ || verify_init_sync_stream(cs_) == cudaSuccess;
     const bool side_ok = !sh_cs_ || verify_init_sync_stream(sh_cs_) == cudaSuccess;
+    for (cudaStream_t s : {copy_, tap_cs_, side_, side2_})
+        if (s) (void) verify_init_sync_stream(s);
+    for (cudaStream_t s : df_side_)
+        if (s) (void) verify_init_sync_stream(s);
     if (mall_stats_) {
         namespace mall = strata::kernels::swift_mall;
         unsigned long long counts[mall::count]{};

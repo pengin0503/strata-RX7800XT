@@ -32,6 +32,7 @@ enum class KfdErrc : int32_t {
     WaitFailed,
     RingOverflow,
     ParityMismatch,
+    ArenaBusy,
 };
 
 struct KfdError {

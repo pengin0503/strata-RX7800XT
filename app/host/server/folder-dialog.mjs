@@ -249,6 +249,6 @@ export async function typedFolder(value, options = {}) {
   let info;
   try { info = await stat(text); } catch { throw new Error(fileType ? 'That folder or file does not exist.' : 'That folder does not exist.'); }
   if (info.isFile() && fileType?.test(text)) return text;
-  if (!info.isDirectory()) throw new Error(fileType ? 'Choose a folder, or a .gguf file.' : 'Choose a folder, not a file.');
+  if (!info.isDirectory()) throw new Error(fileType ? 'Choose a folder, or a .gguf / .mix1 / .strata file.' : 'Choose a folder, not a file.');
   return cleanChosenPath(text);
 }

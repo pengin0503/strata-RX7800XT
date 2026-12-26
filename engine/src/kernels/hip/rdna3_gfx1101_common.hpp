@@ -173,10 +173,10 @@ STRATA_RDNA3_HD inline uint32_t bfe_u32(uint32_t src, uint32_t offset, uint32_t 
 
 STRATA_RDNA3_HD inline int32_t dot4_iu8(uint32_t a_i8x4, uint32_t b_u8x4, int32_t acc) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    int32_t dst = acc;
-    asm("v_dot4_i32_iu8 %0, %1, %2, %0"
-        : "+v"(dst) : "v"(a_i8x4), "v"(b_u8x4));
-    return dst;
+    return __builtin_amdgcn_sudot4(
+        true, static_cast<int32_t>(a_i8x4),
+        false, static_cast<int32_t>(b_u8x4),
+        acc, false);
 #else
     // The unclamped hardware accumulator wraps modulo 2^32. Unsigned
     // accumulation models this even at INT32_MAX/MIN without C++ signed UB.

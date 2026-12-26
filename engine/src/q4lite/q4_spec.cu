@@ -78,7 +78,13 @@ __global__ void __launch_bounds__(32, 1) accept_kernel(const int* __restrict__ a
         }
     }
 }
-__device__ __forceinline__ float siluf2(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float siluf2(float x) {
+    if (isnan(x)) return 0.0f;
+    if (!isfinite(x)) return x > 0.0f ? x : 0.0f;
+    if (x >= 88.0f) return x;
+    if (x <= -88.0f) return 0.0f;
+    return x / (1.0f + expf(-x));
+}
 
 // grid (ceil(ch/256), N): element (t, ch); identical to ple_conv_kernel of q4_glue.cu
 __global__ void __launch_bounds__(256, 4) ple_conv_only_kernel(float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w, const float* __restrict__ hist,

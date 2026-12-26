@@ -712,6 +712,7 @@ struct Ws {
     float* gcum = nullptr;   // [SEG*CH][HV]
     size_t cap = 0;          // in chunks
     void ensure(size_t chunks, cudaStream_t cs) {
+        last_cs = cs;
         if (chunks <= cap) return;
         constexpr size_t kChunkMatElems = (size_t) HV * CH * CH;
         if (chunks > (SIZE_MAX / sizeof(float)) / kChunkMatElems) {
@@ -742,7 +743,10 @@ struct Ws {
         }
         cap = chunks;
     }
+    cudaStream_t last_cs = nullptr;
     ~Ws() {
+        if ((A || P || gcum) && last_cs && cudaStreamQuery(last_cs) == cudaErrorNotReady)
+            (void) cudaStreamSynchronize(last_cs);
         if (A) cudaFree(A);
         if (P) cudaFree(P);
         if (gcum) cudaFree(gcum);

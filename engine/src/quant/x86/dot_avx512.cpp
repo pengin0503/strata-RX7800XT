@@ -738,10 +738,13 @@ void dot_q8_0_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
         const __m512i qy = zmm_concat_i256(_mm256_loadu_si256((const __m256i*) y[ib + 0].qs),
                                            _mm256_loadu_si256((const __m256i*) y[ib + 1].qs));
 
+        const __m512i c80 = _mm512_set1_epi8((char) 0x80);
+        const __m512i bias512 = _mm512_dpbusd_epi32(zero512, c80, qy);
         for (int r = 0; r < 4; ++r) {
             const __m512i qx = zmm_concat_i256(_mm256_loadu_si256((const __m256i*) rows[r][ib + 0].qs),
                                                _mm256_loadu_si256((const __m256i*) rows[r][ib + 1].qs));
-            const __m512 pf = _mm512_cvtepi32_ps(vnni_dot_i8_512(zero512, qx, qy));
+            const __m512i prod = _mm512_dpbusd_epi32(zero512, _mm512_xor_si512(qx, c80), qy);
+            const __m512 pf = _mm512_cvtepi32_ps(_mm512_sub_epi32(prod, bias512));
             acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(h2f(rows[r][ib + 0].d) * dy0),
                                      _mm512_castps512_ps256(pf), acc[r]);
             acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(h2f(rows[r][ib + 1].d) * dy1),

@@ -489,13 +489,19 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_dp4a_mmvq_r2_kernel(
 }
 
 static inline bool dp4a_r2_on() {
-    const char* e = std::getenv("STRATA_DP4A_R2");
-    return e != nullptr && e[0] == '1';
+    static const bool cached = []() noexcept {
+        const char* e = std::getenv("STRATA_DP4A_R2");
+        return e != nullptr && e[0] == '1';
+    }();
+    return cached;
 }
 
 static inline bool dp4a_k_dsy_on() {
-    const char* e = std::getenv("STRATA_DP4A_K_USE_DSY");
-    return e != nullptr && e[0] == '1';
+    static const bool cached = []() noexcept {
+        const char* e = std::getenv("STRATA_DP4A_K_USE_DSY");
+        return e != nullptr && e[0] == '1';
+    }();
+    return cached;
 }
 
 template <int TY, bool USE_DSY>
@@ -654,7 +660,8 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_exp8_gu_fused_kernel(
             if (warp < cn) {
                 const float gg = (TG == 40) ? (res[warp][lane] * s_gate) : res[warp][lane];
                 const float uu = (TG == 40) ? (res[warp][32 + lane] * s_up) : res[warp][32 + lane];
-                const float xi = (gg / (1.0f + __expf(-gg))) * uu;
+                const float gg_clamped = isfinite(gg) ? fminf(fmaxf(gg, -88.0f), 88.0f) : 0.0f;
+                const float xi = isfinite(gg) && isfinite(uu) ? (gg / (1.0f + __expf(-gg_clamped))) * uu : 0.0f;
                 const float amax = hip_wmax32(fabsf(xi));
                 const float sum = hip_wsum32(xi);
                 const float d = hip_q8_1_finite(amax / 127.0f);
@@ -843,7 +850,7 @@ bool hip_unsloth_exp8_gu_fused(const HipExpertLayout& L, const unsigned long lon
     if (L.had_block != 0) return false;
     if (cap_groups <= 0 || L.n_embd <= 0 || (L.n_embd % 32) != 0 || L.n_ff <= 0 || (L.n_ff % 32) != 0) return false;
     const std::size_t gu_expected = hip_quant_row_bytes(L.gu_type, L.n_embd);
-    if (gu_expected == 0u || L.gu_row < gu_expected) return false;
+    if (gu_expected == 0u || L.gu_row < gu_expected || (L.tail_off & 3u) != 0u) return false;
     if (!grp_ptr || !grp_start || !n_groups || !ent_tok || !x_q8_1 || !h_q8_1) return false;
 
     const unsigned gy = static_cast<unsigned>(std::min<int64_t>(cap_groups, kMaxGridY));
@@ -851,11 +858,13 @@ bool hip_unsloth_exp8_gu_fused(const HipExpertLayout& L, const unsigned long lon
     const std::size_t sh = static_cast<std::size_t>(kLdsNt) * static_cast<std::size_t>(L.n_embd / 32) * sizeof(block_q8_1);
     // Keep total LDS (dynamic + static res + optional sgrid) within 64 KiB RDNA limit.
     // STRATA_DP4A_LDS_PAD=1 (Wave 10 opt-in, default OFF): pad res[kLdsNt][64] -> [68] to eliminate RDNA3 LDS bank conflicts.
-    if (sh + kLdsNt * 64u * sizeof(float) + 1024u > 65536u) return false;
-    const char* lds_pad_env = std::getenv("STRATA_DP4A_LDS_PAD");
-    const bool lds_pad = lds_pad_env != nullptr && lds_pad_env[0] == '1';
+    if (sh + kLdsNt * 64u * sizeof(float) + 1024u > 32768u) return false;
+    static const bool lds_pad = []() noexcept {
+        const char* lds_pad_env = std::getenv("STRATA_DP4A_LDS_PAD");
+        return lds_pad_env != nullptr && lds_pad_env[0] == '1';
+    }();
     const std::size_t res_stride = lds_pad ? 68u : 64u;
-    if (lds_pad && sh + kLdsNt * res_stride * sizeof(float) + 1024u > 65536u) return false;
+    if (lds_pad && sh + kLdsNt * res_stride * sizeof(float) + 1024u > 32768u) return false;
 
     hipStream_t s = static_cast<hipStream_t>(stream);
     const auto* xq = static_cast<const block_q8_1*>(x_q8_1);
@@ -886,13 +895,13 @@ bool hip_unsloth_down_lds(const HipExpertLayout& L, const unsigned long long* gr
                           const void* h_q8_1, float* out, void* stream) {
     if (cap_groups <= 0 || L.n_embd <= 0 || L.n_ff <= 0 || (L.n_ff % 32) != 0) return false;
     const std::size_t d_expected = hip_quant_row_bytes(L.d_type, L.n_ff);
-    if (d_expected == 0u || L.d_row < d_expected) return false;
+    if (d_expected == 0u || L.d_row < d_expected || (L.tail_off & 3u) != 0u) return false;
     if (!grp_ptr || !grp_start || !n_groups || !ent_dst || !h_q8_1 || !out) return false;
 
     const unsigned gy = static_cast<unsigned>(std::min<int64_t>(cap_groups, kMaxGridY));
     const dim3 grid(static_cast<unsigned>((L.n_embd + kLdsRb - 1) / kLdsRb), gy, 1);
     const std::size_t sh = static_cast<std::size_t>(kLdsNt) * static_cast<std::size_t>(L.n_ff / 32) * sizeof(block_q8_1);
-    if (sh + 1024u > 65536u) return false;
+    if (sh + 1024u > 32768u) return false;
 
     hipStream_t s = static_cast<hipStream_t>(stream);
     const auto* hq = static_cast<const block_q8_1*>(h_q8_1);

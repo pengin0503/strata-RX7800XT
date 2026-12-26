@@ -296,9 +296,8 @@ class RadixPrefixTree {
         const int32_t first_child_tok = child.edge_tokens[0];
         mid.children[first_child_tok] = child_id;
         nodes_[curr].children[first_mid_tok] = mid_id;
-        maybe_update_lru_membership(child_id);
-
         if (!need_new_sibling) {
+          maybe_update_lru_membership(child_id);
           if (pinned) mid.pinned = true;
           res.ok = true;
           res.inserted_tokens = 0U;
@@ -307,7 +306,9 @@ class RadixPrefixTree {
           return res;
         }
 
+        // Keep child_id out of LRU until sib_id allocation completes so it cannot be self-evicted.
         NodeId sib_id = allocate_node(res.evicted_any);
+        maybe_update_lru_membership(child_id);
         if (sib_id == kInvalidNode) {
           // mid_id remains a valid split node preserving existing data.
           return res;

@@ -70,20 +70,26 @@ inline float logits_lse_f32_scalar(const float* logits,
     }
     return 0.0f;
   }
-  float m = logits[0];
-  for (size_t i = 1U; i < vocab_size; ++i) {
-    if (logits[i] > m) {
+  float m = -std::numeric_limits<float>::infinity();
+  for (size_t i = 0U; i < vocab_size; ++i) {
+    if (std::isfinite(logits[i]) && logits[i] > m) {
       m = logits[i];
     }
+  }
+  if (!std::isfinite(m)) {
+    if (out_max) *out_max = -std::numeric_limits<float>::infinity();
+    return 0.0f;
   }
   if (out_max) {
     *out_max = m;
   }
   double sum_exp = 0.0;
   for (size_t i = 0U; i < vocab_size; ++i) {
-    sum_exp += std::exp(static_cast<double>(logits[i] - m));
+    if (std::isfinite(logits[i])) {
+      sum_exp += std::exp(static_cast<double>(logits[i] - m));
+    }
   }
-  return static_cast<float>(sum_exp);
+  return std::isfinite(sum_exp) ? static_cast<float>(sum_exp) : 0.0f;
 }
 
 }  // namespace strata::glimmer::x86_asm512_p17

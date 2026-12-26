@@ -1445,7 +1445,12 @@ __global__ void __launch_bounds__(32) gemm_wmma_q4k_m16_kernel(
       const int gm = vg * 2 + is_hi;
       if (gm < M) {
         float v = acc[vg] * output_mult;
-        if (isfinite(softcap) && softcap > 0.0f) v = softcap * tanhf(v / softcap);
+        if (isfinite(softcap) && softcap > 0.0f) {
+          const float z = v / softcap;
+          const float az = fabsf(z);
+          const float t = exp2f(-2.8853900817779268f * az);
+          v = softcap * ((az < 0.004f) ? z : copysignf((1.0f - t) / (1.0f + t), z));
+        }
         Y[static_cast<size_t>(gm) * N + n_row] = v;
       }
     }
@@ -1628,7 +1633,10 @@ __global__ void __launch_bounds__(Threads) gemm_wmma_q4k_kernel(
         if (gm < M) {
           float v = acc[mt][vg] * output_mult;
           if (isfinite(softcap) && softcap > 0.0f) {
-            v = softcap * tanhf(v / softcap);
+            const float z = v / softcap;
+            const float az = fabsf(z);
+            const float t = exp2f(-2.8853900817779268f * az);
+            v = softcap * ((az < 0.004f) ? z : copysignf((1.0f - t) / (1.0f + t), z));
           }
           Y[(static_cast<size_t>(sk) * static_cast<size_t>(M) + static_cast<size_t>(gm)) * N + n_row] = v;
         }
@@ -3369,7 +3377,7 @@ post_norm_res_next_norm_batched_f16_i8_vec4_1024_kernel(
 
   const int H4 = H >> 2;  // <= 2040 -> at most 2 float4 per thread for 1024 threads!
   __shared__ float s_red[32];
-  __shared__ float s_nr[8160];
+  __shared__ alignas(16) float s_nr[8160];
   float4* s_nr4 = reinterpret_cast<float4*>(s_nr);
 
   // Pass 1: Read sub once into registers (2 float4/thread max) and compute sum-of-squares.
@@ -3485,7 +3493,7 @@ post_norm_res_next_norm_batched_f16_i8_splitk_kernel(
   const int H4 = H >> 2;
   const size_t split_stride4 = (static_cast<size_t>(M) * static_cast<size_t>(H)) >> 2;
   __shared__ float s_red[32];
-  __shared__ float s_nr[8160];
+  __shared__ alignas(16) float s_nr[8160];
   float4* s_nr4 = reinterpret_cast<float4*>(s_nr);
 
   float4 sv0 = {0.f, 0.f, 0.f, 0.f};
@@ -9091,8 +9099,9 @@ void launch_post_norm_res_next_norm_batched_f16_i8(
     int8_t* d_norm_q8, float* d_norm_scale,
     int M, int H, float eps_post, float eps_next, hipStream_t stream) {
   static const bool s_norm_i8_vec4 = read_env_bool("STRATA_GLIMMER_NORM_I8_VEC4", true);
+  if (M <= 0 || H <= 0) return;
   if (s_norm_i8_vec4 && (H & 31) == 0) {
-    if (H <= 8192) {
+    if (H <= 8160) {
       post_norm_res_next_norm_batched_f16_i8_vec4_1024_kernel<<<M, 1024, 0, stream>>>(
           d_res_f32, d_sub_f32, d_w_post, d_w_next, d_norm_f32, d_norm_f16, d_norm_q8, d_norm_scale,
           M, H, eps_post, eps_next);
@@ -10516,7 +10525,10 @@ __global__ void __launch_bounds__(BN_WAVES * 32) gemm_wmma_q4k_direct_a_kernel(
         float v = acc[vg] * output_mult;
         if constexpr (HAS_SOFTCAP) {
           if (isfinite(softcap) && softcap > 0.0f) {
-            v = softcap * tanhf(v / softcap);
+            const float z = v / softcap;
+            const float az = fabsf(z);
+            const float t = exp2f(-2.8853900817779268f * az);
+            v = softcap * ((az < 0.004f) ? z : copysignf((1.0f - t) / (1.0f + t), z));
           }
         }
         Y[static_cast<size_t>(gm) * N + n_row] = v;
@@ -11426,6 +11438,9 @@ inline bool dispatch_df2_draft_head_int4_g16_runtime(
 __device__ __align__(16) uint32_t g_iq3_signed_grid[4096];
 
 // All callers use four Wave32s and synchronize before the first lookup.
+inline constexpr size_t kGlimmerGfx1101MaxLdsBytes = 32768ULL;
+inline constexpr size_t kGlimmerIq3SignedGridLdsBytes = 4096ULL * sizeof(uint32_t);
+
 __device__ __forceinline__ void stage_iq3_signed_grid(void* dst, int tid) {
   const auto* src = reinterpret_cast<const uint4*>(g_iq3_signed_grid);
   auto* out = static_cast<uint4*>(dst);
@@ -11554,6 +11569,9 @@ glimmer_wmma_iq3xxs_i8_fused_gu_silu_kernel(
     float dx[8][2][8];
     float amax[4][16];
   } s_aux;
+  static_assert((sizeof(s_X) + sizeof(s_aux) + (GRID_LDS ? kGlimmerIq3SignedGridLdsBytes : 0ULL)) <=
+                    kGlimmerGfx1101MaxLdsBytes,
+                "glimmer_wmma_iq3xxs_i8_fused_gu_silu_kernel exceeds 32,768 B LDS limit");
   const int tid = static_cast<int>(threadIdx.x);
   const int wave = tid >> 5;
   const int lane = tid & 31;
@@ -11776,6 +11794,9 @@ glimmer_wmma_iq3xxs_i8_pf64_kernel(
   extern __shared__ __align__(16) uint8_t s_grid_dyn[];
   __shared__ __align__(16) int8_t s_X[64][136];
   __shared__ __align__(16) float s_dx[4][4][2][8];
+  static_assert((sizeof(s_X) + sizeof(s_dx) + (GRID_LDS ? kGlimmerIq3SignedGridLdsBytes : 0ULL)) <=
+                    kGlimmerGfx1101MaxLdsBytes,
+                "glimmer_wmma_iq3xxs_i8_pf64_kernel exceeds 32,768 B LDS limit");
 
   const int tid = static_cast<int>(threadIdx.x);
   const int wave = tid >> 5;
@@ -11908,6 +11929,9 @@ glimmer_wmma_iq3xxs_i8_fused_gu_silu_pf64_kernel(
     float amax[4][64];
   } s_buf;
   __shared__ __align__(16) float s_dx[4][4][2][8];
+  static_assert((sizeof(s_buf) + sizeof(s_dx) + (GRID_LDS ? kGlimmerIq3SignedGridLdsBytes : 0ULL)) <=
+                    kGlimmerGfx1101MaxLdsBytes,
+                "glimmer_wmma_iq3xxs_i8_fused_gu_silu_pf64_kernel exceeds 32,768 B LDS limit");
 
   const int tid = static_cast<int>(threadIdx.x);
   const int wave = tid >> 5;
@@ -12131,6 +12155,10 @@ void launch_gemm_wmma_iq3xxs_i8_fused_gate_up_silu(
     float* d_out_f32, uint16_t* d_out_f16,
     int M, int N, int K, hipStream_t stream,
     int8_t* d_out_q8, float* d_out_scale) {
+  if (d_w_gate == nullptr || d_w_up == nullptr || d_xq8 == nullptr || d_xscale == nullptr ||
+      M <= 0 || N <= 0 || K <= 0 || (K & 255) != 0) {
+    return;
+  }
   if (M == 1 && glimmer_m1_tile16_gemv_enabled()) {
     dim3 grid((N + 31) / 32, 1);
     glimmer_gemv_tile16_iq3_i8_fused_gu_silu_kernel<true, true><<<grid, 64, 0, stream>>>(
@@ -12146,7 +12174,7 @@ void launch_gemm_wmma_iq3xxs_i8_fused_gate_up_silu(
           d_w_gate, d_w_up, d_xq8, d_xscale, g_grid, d_out_f32, d_out_f16,
           d_out_q8, d_out_scale, M, N, K);
     } else {
-      glimmer_wmma_iq3xxs_i8_fused_gu_silu_pf64_kernel<true><<<grid, 128, 4096 * sizeof(uint32_t), stream>>>(
+      glimmer_wmma_iq3xxs_i8_fused_gu_silu_pf64_kernel<true><<<grid, 128, kGlimmerIq3SignedGridLdsBytes, stream>>>(
           d_w_gate, d_w_up, d_xq8, d_xscale, g_grid, d_out_f32, d_out_f16,
           d_out_q8, d_out_scale, M, N, K);
     }
@@ -12159,12 +12187,12 @@ void launch_gemm_wmma_iq3xxs_i8_fused_gate_up_silu(
         d_w_gate, d_w_up, d_xq8, d_xscale, g_grid, d_out_f32, d_out_f16,
         d_out_q8, d_out_scale, M, N, K);
   } else {
-    glimmer_wmma_iq3xxs_i8_fused_gu_silu_kernel<true><<<grid, 128, 4096 * sizeof(uint32_t), stream>>>(
+    glimmer_wmma_iq3xxs_i8_fused_gu_silu_kernel<true><<<grid, 128, kGlimmerIq3SignedGridLdsBytes, stream>>>(
         d_w_gate, d_w_up, d_xq8, d_xscale, g_grid, d_out_f32, d_out_f16,
         d_out_q8, d_out_scale, M, N, K);
   }
 #else
-  glimmer_wmma_iq3xxs_i8_fused_gu_silu_kernel<true><<<grid, 128, 4096 * sizeof(uint32_t), stream>>>(
+  glimmer_wmma_iq3xxs_i8_fused_gu_silu_kernel<true><<<grid, 128, kGlimmerIq3SignedGridLdsBytes, stream>>>(
       d_w_gate, d_w_up, d_xq8, d_xscale, g_grid, d_out_f32, d_out_f16,
       d_out_q8, d_out_scale, M, N, K);
 #endif
@@ -12185,6 +12213,9 @@ glimmer_wmma_iq3xxs_i8_kernel(
   extern __shared__ __align__(16) uint8_t s_grid_dyn[];
   __shared__ __align__(16) int8_t s_X[16][256];
   __shared__ __align__(16) float s_dx[8][2][8];
+  static_assert(
+      (GRID_LDS ? kGlimmerIq3SignedGridLdsBytes : 0ULL) + sizeof(s_X) + sizeof(s_dx) <= kGlimmerGfx1101MaxLdsBytes,
+      "glimmer_wmma_iq3xxs_i8_kernel LDS exceeds gfx1101 32 KiB cap");
   const int tid = static_cast<int>(threadIdx.x);
   const int wave = tid >> 5;
   const int lane = tid & 31;
@@ -12284,6 +12315,9 @@ glimmer_wmma_iq3xxs_i8_pair_kernel(
   extern __shared__ __align__(16) uint8_t s_grid_dyn[];
   __shared__ __align__(16) int8_t s_X[16][256];
   __shared__ __align__(16) float s_dx[8][2][8];
+  static_assert(
+      (GRID_LDS ? kGlimmerIq3SignedGridLdsBytes : 0ULL) + sizeof(s_X) + sizeof(s_dx) <= kGlimmerGfx1101MaxLdsBytes,
+      "glimmer_wmma_iq3xxs_i8_pair_kernel LDS exceeds gfx1101 32 KiB cap");
   const int tid = static_cast<int>(threadIdx.x);
   const int wave = tid >> 5;
   const int lane = tid & 31;
@@ -12369,6 +12403,10 @@ glimmer_wmma_iq3xxs_i8_pair_kernel(
 void launch_gemm_wmma_iq3xxs_i8(
     const uint8_t* d_w, const int8_t* d_xq8, const float* d_xscale,
     float* d_y_f32, int M, int N, int K, hipStream_t stream) {
+  if (d_w == nullptr || d_xq8 == nullptr || d_xscale == nullptr || d_y_f32 == nullptr ||
+      M <= 0 || N <= 0 || K <= 0 || (K & 255) != 0) {
+    return;
+  }
   if (M == 1 && glimmer_m1_tile16_gemv_enabled()) {
     dim3 grid((N + 31) / 32, 1);
     glimmer_gemv_tile16_iq3_i8_kernel<true, false><<<grid, 64, 0, stream>>>(
@@ -12382,7 +12420,7 @@ void launch_gemm_wmma_iq3xxs_i8(
       glimmer_wmma_iq3xxs_i8_pf64_kernel<false><<<grid, 128, 0, stream>>>(
           d_w, d_xq8, d_xscale, g_grid, d_y_f32, M, N, K);
     } else {
-      glimmer_wmma_iq3xxs_i8_pf64_kernel<true><<<grid, 128, 4096 * sizeof(uint32_t), stream>>>(
+      glimmer_wmma_iq3xxs_i8_pf64_kernel<true><<<grid, 128, kGlimmerIq3SignedGridLdsBytes, stream>>>(
           d_w, d_xq8, d_xscale, g_grid, d_y_f32, M, N, K);
     }
     return;
@@ -12392,7 +12430,7 @@ void launch_gemm_wmma_iq3xxs_i8(
     glimmer_wmma_iq3xxs_i8_kernel<false><<<grid, 128, 0, stream>>>(
         d_w, d_xq8, d_xscale, g_grid, d_y_f32, M, N, K);
   } else {
-    glimmer_wmma_iq3xxs_i8_kernel<true><<<grid, 128, 4096 * sizeof(uint32_t), stream>>>(
+    glimmer_wmma_iq3xxs_i8_kernel<true><<<grid, 128, kGlimmerIq3SignedGridLdsBytes, stream>>>(
         d_w, d_xq8, d_xscale, g_grid, d_y_f32, M, N, K);
   }
 }
@@ -12401,6 +12439,10 @@ void launch_gemm_wmma_iq3xxs_i8_pair(
     const uint8_t* d_w0, const uint8_t* d_w1,
     const int8_t* d_xq8, const float* d_xscale,
     float* d_y0, float* d_y1, int M, int N, int K, hipStream_t stream) {
+  if (d_w0 == nullptr || d_w1 == nullptr || d_xq8 == nullptr || d_xscale == nullptr ||
+      d_y0 == nullptr || d_y1 == nullptr || M <= 0 || N <= 0 || K <= 0 || (K & 255) != 0) {
+    return;
+  }
   if (M == 1 && glimmer_m1_tile16_gemv_enabled()) {
     const int nb_n = (N + 31) / 32;
     dim3 grid(nb_n * 2, 1);
@@ -12420,7 +12462,7 @@ void launch_gemm_wmma_iq3xxs_i8_pair(
     glimmer_wmma_iq3xxs_i8_pair_kernel<false><<<grid, 128, 0, stream>>>(
         d_w0, d_w1, d_xq8, d_xscale, g_grid, d_y0, d_y1, M, N, K);
   } else {
-    glimmer_wmma_iq3xxs_i8_pair_kernel<true><<<grid, 128, 4096 * sizeof(uint32_t), stream>>>(
+    glimmer_wmma_iq3xxs_i8_pair_kernel<true><<<grid, 128, kGlimmerIq3SignedGridLdsBytes, stream>>>(
         d_w0, d_w1, d_xq8, d_xscale, g_grid, d_y0, d_y1, M, N, K);
   }
 }
@@ -13679,9 +13721,11 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_iq3s_fused_gu_silu_pf64_
       for (int vg = 0; vg < 8; ++vg) {
         const int gm = m_base + mt * 16 + vg * 2 + is_hi;
         if (gm < M) {
+          constexpr float kLog2E = 1.44269504088896340736f;
           const float g = acc_g[mt][vg];
           const float u = acc_u[mt][vg];
-          const float sg = g / (1.0f + __expf(-g));
+          const float sg = (g < -88.0f) ? 0.0f
+                         : ((g > 88.0f) ? g : (g / (1.0f + exp2f(-g * kLog2E))));
           const float v = sg * u;
           const float clean = isfinite(v) ? v : 0.0f;
           const size_t idx = static_cast<size_t>(gm) * N + n_row;
@@ -14744,7 +14788,12 @@ glimmer_gemv_tile16_kquant_f16_kernel(
   acc += __shfl_xor(acc, 16, 32);
   if (is_hi == 0 && n_row < N) {
     float v = acc * output_mult;
-    if (softcap > 0.0f) v = tanhf(v / softcap) * softcap;
+    if (isfinite(softcap) && softcap > 0.0f) {
+      const float z = v / softcap;
+      const float az = fabsf(z);
+      const float t = exp2f(-2.8853900817779268f * az);
+      v = softcap * ((az < 0.004f) ? z : copysignf((1.0f - t) / (1.0f + t), z));
+    }
     Y[n_row] = v;
   }
 }

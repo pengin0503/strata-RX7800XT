@@ -30,8 +30,6 @@ namespace strata::core {
 
 namespace {
 
-constexpr std::uint64_t kGfx1101Win11SafeHipCapMiB = 14848;         // 14.50 GiB of 16 GiB GDDR6 (1536 MiB WDDM reserve)
-constexpr std::uint64_t kGfx1101LinuxDisplaySafeHipCapMiB = 15360;  // 15.00 GiB of 16 GiB GDDR6 (1024 MiB display + ROCm reserve)
 constexpr std::uint64_t kGfx1101LinuxHeadlessSafeHipCapMiB = 15872; // 15.50 GiB of 16 GiB GDDR6 (512 MiB ROCm KFD reserve)
 
 struct EnvKV {
@@ -324,13 +322,10 @@ void apply_gfx1101_linux_rocm_guard(const char* gcn_arch, bool integrated, bool 
     if (windows || integrated || !strata::kernels::gfx_arch_is(gcn_arch, "gfx1101")) {
         return;
     }
-    const bool display_active = linux_display_active();
-    const std::uint64_t safe_cap_mib =
-        display_active ? kGfx1101LinuxDisplaySafeHipCapMiB : kGfx1101LinuxHeadlessSafeHipCapMiB;
+    const std::uint64_t safe_cap_mib = kGfx1101LinuxHeadlessSafeHipCapMiB;
     warn_if_gfx1101_vram_cap_exceeds(
         safe_cap_mib,
-        display_active ? "Linux ROCm display-active safe HIP cap (15.00 GiB)"
-                       : "Linux ROCm headless safe HIP cap (15.50 GiB)",
+        "Linux ROCm headless safe HIP cap (15.50 GiB)",
         "GTT eviction");
     if (const char* dt = std::getenv("STRATA_DRIVE_TEMP"); dt != nullptr && dt[0] != '\0') {
         std::fprintf(stderr,
@@ -364,7 +359,7 @@ void apply_gfx1101_linux_rocm_guard(const char* gcn_arch, bool integrated, bool 
     // Maximize async SDMA / 64 MiB MALL / GDDR6 VRAM residency on Ubuntu 24.04.5 + ROCm 10.2 (user overrides win).
     // GPU_MAX_HW_QUEUES is intentionally NEVER set here.
     if (!env_is_nonempty("STRATA_HIP_SAFE_CAP_MIB")) {
-        set_default_cstr("STRATA_VRAM_CAP_MIB", display_active ? "15360" : "15872");
+        set_default_cstr("STRATA_VRAM_CAP_MIB", "15872");
     }
     set_default_cstr("HSA_ENABLE_SDMA", "1");
     set_default_cstr("HSA_ENABLE_SDMA_GPU_POLL", "1");

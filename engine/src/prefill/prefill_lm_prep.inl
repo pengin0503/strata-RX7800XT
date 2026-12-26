@@ -19,50 +19,68 @@
 // the super-chunk's end, layer_major_mid() is true (the session state is the super-chunk's end: no checkpoint).
 namespace {
 const char* lm_env_text() {   // STRATA_PREFILL_LAYER_MAJOR as set (nullptr: unset); the rule for unset is strata::prefill_layer_major_default
-    return std::getenv("STRATA_PREFILL_LAYER_MAJOR");
+    static const char* const v = std::getenv("STRATA_PREFILL_LAYER_MAJOR");
+    return v;
 }
 bool lm_env_explicit() { const char* e = lm_env_text(); return e != nullptr && e[0] != '\0'; }
 
 bool lm_force_env() {   // STRATA_PREFILL_LM_FORCE=1 (research): the layer-major walk even for a prompt under two chunks (the identity reference of a multi-prompt read)
-    const char* e = std::getenv("STRATA_PREFILL_LM_FORCE");
-    return e != nullptr && e[0] == '1';
+    static const bool v = []() {
+        const char* e = std::getenv("STRATA_PREFILL_LM_FORCE");
+        return e != nullptr && e[0] == '1';
+    }();
+    return v;
 }
 
 bool lm_even_env() {   // even super-chunks (STRATA_PREFILL_LM_EVEN=0: the largest that fits, then the rest)
-    const char* e = std::getenv("STRATA_PREFILL_LM_EVEN");
-    return !(e && e[0] == '0');
+    static const bool v = []() {
+        const char* e = std::getenv("STRATA_PREFILL_LM_EVEN");
+        return !(e && e[0] == '0');
+    }();
+    return v;
 }
 
 int64_t lm_tokens_env() {   // the super-chunk's target size (0: the default)
-    const char* e = std::getenv("STRATA_PREFILL_LM_TOKENS");
-    if (e == nullptr || e[0] == '\0') return 0;
-    errno = 0;
-    char* end = nullptr;
-    const long long v = std::strtoll(e, &end, 10);
-    if (end == e || *end != '\0' || errno == ERANGE) return 0;
-    return (int64_t) v;
+    static const int64_t cached = []() -> int64_t {
+        const char* e = std::getenv("STRATA_PREFILL_LM_TOKENS");
+        if (e == nullptr || e[0] == '\0') return 0;
+        errno = 0;
+        char* end = nullptr;
+        const long long v = std::strtoll(e, &end, 10);
+        if (end == e || *end != '\0' || errno == ERANGE) return 0;
+        return (int64_t) v;
+    }();
+    return cached;
 }
 int lm_r_env() {            // 0 auto, 1 vram, 2 host
-    const char* e = std::getenv("STRATA_PREFILL_LM_R");
-    if (!e) return 0;
-    const std::string s(e);
-    return s == "vram" ? 1 : s == "host" ? 2 : 0;
+    static const int cached = []() -> int {
+        const char* e = std::getenv("STRATA_PREFILL_LM_R");
+        if (!e) return 0;
+        if (std::strcmp(e, "vram") == 0) return 1;
+        if (std::strcmp(e, "host") == 0) return 2;
+        return 0;
+    }();
+    return cached;
 }
 // VRAM left free while a prompt runs (the verify windows, the driver): 96 MiB when STRATA_PREFILL_LAYER_MAJOR=1 asked for the walk, 512 MiB when
 // it is on by default (a user who set nothing gets the wider margin)
 int64_t lm_margin_bytes(bool by_default) {
-    const char* e = std::getenv("STRATA_PREFILL_LM_MARGIN_MIB");
-    if (e != nullptr && e[0] != '\0') {
-        errno = 0;
-        char* end = nullptr;
-        const long long parsed = std::strtoll(e, &end, 10);
-        if (end != e && *end == '\0' && errno != ERANGE && parsed >= 0) {
-            const int64_t mib = (int64_t) parsed;
-            constexpr int64_t kMaxMib = (INT64_MAX >> 20);
-            const int64_t clamped = mib > kMaxMib ? kMaxMib : mib;
-            return clamped << 20;
+    static const int64_t override_bytes = []() -> int64_t {
+        const char* e = std::getenv("STRATA_PREFILL_LM_MARGIN_MIB");
+        if (e != nullptr && e[0] != '\0') {
+            errno = 0;
+            char* end = nullptr;
+            const long long parsed = std::strtoll(e, &end, 10);
+            if (end != e && *end == '\0' && errno != ERANGE && parsed >= 0) {
+                const int64_t mib = (int64_t) parsed;
+                constexpr int64_t kMaxMib = (INT64_MAX >> 20);
+                const int64_t clamped = mib > kMaxMib ? kMaxMib : mib;
+                return clamped << 20;
+            }
         }
-    }
+        return -1;
+    }();
+    if (override_bytes >= 0) return override_bytes;
 #if defined(__HIP_PLATFORM_AMD__)
     // Enforce >= 256 MiB floor on HIP even when STRATA_PREFILL_LAYER_MAJOR=1 (by_default == false)
     // so hipBLASLt 1.5.0 / GDN probes do not hit hipErrorOutOfMemory under tight 16 GiB budgets.
@@ -132,8 +150,10 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     // only NVIDIA CUDA has run this path by default; on an AMD build the prompt stays on the chunk-major path unless
     // STRATA_LM_HIP=1 (opt-in, PAR-A 2026-10-30: gfx1201 is being qualified)
     {
-        const char* v = std::getenv("STRATA_LM_HIP");
-        const bool lm_hip = (v != nullptr && v[0] == '1');
+        static const bool lm_hip = []() {
+            const char* v = std::getenv("STRATA_LM_HIP");
+            return v != nullptr && v[0] == '1';
+        }();
         if (!lm_hip) {
             why = "layer-major prefill has only been run on NVIDIA CUDA";
             return 0;
@@ -217,18 +237,19 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     for (int64_t l = 0; l < g.n_layers && !fz; ++l) fz = lm_fused_layer(l, m.group_cap > 0);
     bool qsa_steps_probe = false, qsa_steps_reuse = false;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-    if (const char* v = std::getenv("STRATA_PF_LM_QSA_STEPS"); v &&
-        (v[0] == '0' || v[0] == '1') && v[1] == '\0' && !split && g.n_qsa_layers() > 1) {
+    static const char* const qsa_steps_env = std::getenv("STRATA_PF_LM_QSA_STEPS");
+    if (qsa_steps_env &&
+        (qsa_steps_env[0] == '0' || qsa_steps_env[0] == '1') && qsa_steps_env[1] == '\0' && !split && g.n_qsa_layers() > 1) {
         cudaDeviceProp prop{};
         qsa_steps_probe = cached_device_properties(m.device, prop) && prop.warpSize == 32 &&
             strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1101");
-        qsa_steps_reuse = qsa_steps_probe && v[0] == '1';
+        qsa_steps_reuse = qsa_steps_probe && qsa_steps_env[0] == '1';
     }
 #endif
     int swift_mix_mode = -1, residual_slots_mode = -1;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-    const int request_mix = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_MIXED_IMAGES"));
-    const int request_slots = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_LM_RESIDUAL_SLOTS"));
+    static const int request_mix = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_MIXED_IMAGES"));
+    static const int request_slots = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_LM_RESIDUAL_SLOTS"));
     if ((request_mix >= 0 || request_slots >= 0) && !split && N == 2048 && K == 8 && kFF == 512 &&
         moe_metadata_gfx1101() &&
         strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g)) {
@@ -304,7 +325,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     const size_t idsw = (size_t) (2 * s_use * K), tab = (size_t) lm_table_ints(s_use * K, G);
     bool routed_host_ready = false;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-    if (!split && swift_lm_router_mode(std::getenv("STRATA_PF_SWIFT_LM_ROUTER_MAP")) > 0 &&
+    static const int router_map_mode = swift_lm_router_mode(std::getenv("STRATA_PF_SWIFT_LM_ROUTER_MAP"));
+    if (!split && router_map_mode > 0 &&
         N == 2048 && K == 8 && !m.pp && moe_metadata_gfx1101() &&
         strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g)) {
         // Same host capacity as the existing readback. If a mapped
@@ -329,7 +351,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     constexpr uint64_t hc_view_elements = uint64_t(D) * LR;
     int hc_views_mode = -1;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-    const int requested_hc_views = strata::prefill::lm_hc_up_view_mode(std::getenv("STRATA_PF_LM_HC_UP_VIEWS"));
+    static const int requested_hc_views = strata::prefill::lm_hc_up_view_mode(std::getenv("STRATA_PF_LM_HC_UP_VIEWS"));
     if (requested_hc_views >= 0 && !split && m.hc_fp16_up && m.wt->report().hc_compact_up_elements &&
         m.ss->hc_fp16_view_elements == hc_view_elements) {
         cudaDeviceProp prop{};
@@ -342,8 +364,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         hc_view_bytes, bytes, uint64_t(room));
     int rope_mode = -1;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-    const int asked_rope = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_LM_QSA_ROPE"));
-    const char* pair_reload = std::getenv("STRATA_PF_QSA_PAIR_RELOAD");
+    static const int asked_rope = moe_metadata_mode(std::getenv("STRATA_PF_SWIFT_LM_QSA_ROPE"));
+    static const char* const pair_reload = std::getenv("STRATA_PF_QSA_PAIR_RELOAD");
     if (asked_rope >= 0 && !split && !lm_force_ && !m.pp && !m.kv_paged && qsa_fuse_nr() &&
         (!pair_reload || std::strcmp(pair_reload, "1")) && !strata::kernels::mrope_table() &&
         !strata::kernels::rope_table_for(strata::kernels::rope_scaling()).cos &&

@@ -144,7 +144,8 @@ inline uint32_t deterministic_radix_topk_11_11_10(const float* scores,
                                                   uint32_t n,
                                                   uint32_t k,
                                                   uint32_t* out_indices,
-                                                  float* out_values) {
+                                                  float* out_values,
+                                                  size_t* out_sanitized_count = nullptr) {
     if (scores == nullptr || out_indices == nullptr || n == 0U || k == 0U) {
         return 0U;
     }
@@ -167,13 +168,35 @@ inline uint32_t deterministic_radix_topk_11_11_10(const float* scores,
     uint32_t prefix_mask = 0U;
     uint32_t remaining = out_k;
 
-    for (const RadixPass& pass : kPasses) {
+    size_t nonfinite_count = 0U;
+    for (size_t pass_idx = 0U; pass_idx < kPasses.size(); ++pass_idx) {
+        const RadixPass& pass = kPasses[pass_idx];
         std::fill_n(hist.data(), pass.bins, 0U);
-        for (uint32_t i = 0U; i < n; ++i) {
-            const uint32_t key = float_to_ordered_u32(scores[i]);
-            if ((key & prefix_mask) == prefix) {
+        if (pass_idx == 0U && out_sanitized_count != nullptr) {
+            for (uint32_t i = 0U; i < n; ++i) {
+                uint32_t raw_u = 0U;
+                std::memcpy(&raw_u, &scores[i], sizeof(raw_u));
+                const bool is_nonfin = (raw_u & 0x7F800000U) == 0x7F800000U;
+                nonfinite_count += static_cast<size_t>(is_nonfin);
+                const uint32_t key = float_to_ordered_u32(scores[i]);
                 const uint32_t bin = (key >> pass.shift) & pass.mask;
                 ++hist[bin];
+            }
+            *out_sanitized_count = nonfinite_count;
+            if (nonfinite_count == static_cast<size_t>(n)) {
+                for (uint32_t i = 0U; i < out_k; ++i) {
+                    out_indices[i] = i;
+                    if (out_values != nullptr) out_values[i] = 0.0f;
+                }
+                return out_k;
+            }
+        } else {
+            for (uint32_t i = 0U; i < n; ++i) {
+                const uint32_t key = float_to_ordered_u32(scores[i]);
+                if ((key & prefix_mask) == prefix) {
+                    const uint32_t bin = (key >> pass.shift) & pass.mask;
+                    ++hist[bin];
+                }
             }
         }
 
@@ -294,30 +317,17 @@ inline SafeSampleDistribution safe_topk_topp_normalize(const float* logits,
         return out;
     }
 
-    // Wave s11p38: zero-copy non-finite count (eliminates 808 KiB/step safe_logits heap alloc).
+    // Wave 6: fuse non-finite count into radix pass 0 (eliminates extra full-vocab O(V) pass).
     const uint32_t n32 = static_cast<uint32_t>(n);
-    size_t sanitized = 0U;
-    for (size_t i = 0U; i < n; ++i) {
-        uint32_t u = 0U;
-        std::memcpy(&u, &logits[i], sizeof(u));
-        sanitized += static_cast<size_t>((u & 0x7F800000U) == 0x7F800000U);
-    }
-    out.sanitized_count = sanitized;
-    out.all_nonfinite_fallback = (sanitized == n);
-
     const uint32_t k = (top_k == 0U || top_k > n32) ? n32 : top_k;
     out.indices.resize(k);
     std::vector<float> cand_vals(k);
-    uint32_t m = 0U;
-    if (out.all_nonfinite_fallback) {
-        m = k;
-        for (uint32_t i = 0U; i < m; ++i) {
-            out.indices[i] = i;
-            cand_vals[i] = 0.0f;
-        }
-    } else {
-        m = deterministic_radix_topk_11_11_10(
-            logits, n32, k, out.indices.data(), cand_vals.data());
+    size_t sanitized = 0U;
+    const uint32_t m = deterministic_radix_topk_11_11_10(
+        logits, n32, k, out.indices.data(), cand_vals.data(), &sanitized);
+    out.sanitized_count = sanitized;
+    out.all_nonfinite_fallback = (sanitized == n);
+    if (!out.all_nonfinite_fallback && sanitized > 0U) {
         for (uint32_t i = 0U; i < m; ++i) {
             if (!std::isfinite(logits[out.indices[i]])) {
                 cand_vals[i] = -std::numeric_limits<float>::max();

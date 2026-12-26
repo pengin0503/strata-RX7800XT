@@ -224,7 +224,14 @@ class PagedKvBlockTable {
         }
         const uint32_t new_page = pop_free_page_unchecked();
         // Copy existing page contents from shared src to private dst.
-        copy_fn(tail_page, new_page);
+        try {
+          copy_fn(tail_page, new_page);
+        } catch (...) {
+          ref_counts_[new_page] = 0U;
+          --used_pages_;
+          free_list_.push_back(new_page);
+          throw;
+        }
         --ref_counts_[tail_page];
         state.pages.back() = new_page;
         target_page = new_page;

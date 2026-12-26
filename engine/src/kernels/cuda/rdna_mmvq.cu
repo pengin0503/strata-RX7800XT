@@ -964,7 +964,14 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
 #endif
     if (use_nt && !use_head_w32 && !use_v2 && n_out >= 65536 && (arch_flags & 8u)) {
         namespace qr = q6_head_reduce;
-        const char* mode = std::getenv("STRATA_RDNA3_Q6K_HEAD_WIDE");
+        static const char* const mode = []() -> const char* {
+            const char* m = std::getenv("STRATA_RDNA3_Q6K_HEAD_WIDE");
+            if (!m || m[1] != '\0') return nullptr;
+            if (m[0] == '0') return "0";
+            if (m[0] == '1') return "1";
+            if (m[0] == '2') return "2";
+            return nullptr;
+        }();
         const int rows = qr::wide_rows(mode, n_in, n_out, ncols);
         if (rows) {
             strata::dispatch::kernel(strata::dispatch::kHead, 55 + rows, 14, n_in, n_out, ncols);

@@ -253,14 +253,26 @@ void glimmer_gqa16_global_2bit_rows_kernel(
         vs[i] = strata::gfx1101::math::sanitize_finite_f32(
             strata::gfx1101::cvt::f16_to_f32(v_cold_scale[s_idx]));
       }
-      for (uint32_t w = 0u; w < 4u; ++w) {
-        uint32_t kqw[4], vqw[4];
+      uint4 kq4[4], vq4[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const size_t q_idx = (blk_ch_base + lane + static_cast<size_t>(i * 32)) * 4ULL + w;
-          kqw[i] = k_cold_q[q_idx];
-          vqw[i] = v_cold_q[q_idx];
-        }
+      for (int i = 0; i < 4; ++i) {
+        const size_t q_base = (blk_ch_base + lane + static_cast<size_t>(i * 32)) * 4ULL;
+        kq4[i] = *reinterpret_cast<const uint4*>(k_cold_q + q_base);
+        vq4[i] = *reinterpret_cast<const uint4*>(v_cold_q + q_base);
+      }
+      for (uint32_t w = 0u; w < 4u; ++w) {
+        const uint32_t kqw[4] = {
+            (w == 0u) ? kq4[0].x : (w == 1u) ? kq4[0].y : (w == 2u) ? kq4[0].z : kq4[0].w,
+            (w == 0u) ? kq4[1].x : (w == 1u) ? kq4[1].y : (w == 2u) ? kq4[1].z : kq4[1].w,
+            (w == 0u) ? kq4[2].x : (w == 1u) ? kq4[2].y : (w == 2u) ? kq4[2].z : kq4[2].w,
+            (w == 0u) ? kq4[3].x : (w == 1u) ? kq4[3].y : (w == 2u) ? kq4[3].z : kq4[3].w,
+        };
+        const uint32_t vqw[4] = {
+            (w == 0u) ? vq4[0].x : (w == 1u) ? vq4[0].y : (w == 2u) ? vq4[0].z : vq4[0].w,
+            (w == 0u) ? vq4[1].x : (w == 1u) ? vq4[1].y : (w == 2u) ? vq4[1].z : vq4[1].w,
+            (w == 0u) ? vq4[2].x : (w == 1u) ? vq4[2].y : (w == 2u) ? vq4[2].z : vq4[2].w,
+            (w == 0u) ? vq4[3].x : (w == 1u) ? vq4[3].y : (w == 2u) ? vq4[3].z : vq4[3].w,
+        };
         for (uint32_t j = 0u; j < 16u; ++j) {
           const uint32_t sh = 2u * j;
           const float dot =
@@ -766,6 +778,7 @@ void glimmer_gqa16_global_rotg4_rows_kernel(
     float dot = q0 * __half2float(__low2half(kh0)) + q1 * __half2float(__high2half(kh0)) +
                 q2 * __half2float(__low2half(kh1)) + q3 * __half2float(__high2half(kh1));
     dot = strata::gfx1101::wave32::reduce_sum_f32(dot);
+    if (!isfinite(dot)) return;
     const float m_new = fmaxf(m_max, dot);
     const float alpha = exp2f(m_max - m_new);
     const float p = exp2f(dot - m_new);

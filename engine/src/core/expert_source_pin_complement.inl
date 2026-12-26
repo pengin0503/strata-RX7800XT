@@ -645,7 +645,7 @@ bool FileExpertSource::pin_cache_complement(
                         const uint64_t* const row = off_data + (size_t) l * (size_t) n_expert_;
                         for (int64_t e = 0; e < n_expert_; ++e) {
                             const uint64_t off = row[(size_t) e];
-                            if (off != kNoComplement && off < limit && off + b > limit) return off;
+                            if (off != kNoComplement && off < limit && b > limit - off) return off;
                         }
                     }
                     return limit;

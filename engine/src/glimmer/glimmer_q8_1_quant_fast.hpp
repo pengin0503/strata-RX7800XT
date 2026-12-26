@@ -24,7 +24,7 @@
 #include <limits>
 #include <span>
 
-#if defined(__AVX2__)
+#if defined(__AVX2__) || defined(__AVX512F__)
 #include <immintrin.h>
 #endif
 
@@ -252,8 +252,57 @@ inline void quantize_block_q8_1_avx2(const float* src, uint8_t* dst_blk) noexcep
 }
 #endif
 
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+inline __m512 sanitize_f32_avx512(__m512 x) noexcept {
+  const __m512i exp_mask = _mm512_set1_epi32(0x7F800000);
+  const __mmask16 finite_mask = _mm512_cmpneq_epi32_mask(
+      _mm512_and_si512(_mm512_castps_si512(x), exp_mask), exp_mask);
+  return _mm512_maskz_mov_ps(finite_mask, x);
+}
+
+inline void quantize_block_q8_1_avx512(const float* src, uint8_t* dst_blk) noexcept {
+  const __m512 v0 = sanitize_f32_avx512(_mm512_loadu_ps(src + 0));
+  const __m512 v1 = sanitize_f32_avx512(_mm512_loadu_ps(src + 16));
+
+  const __m512 abs_max = _mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1));
+  const float amax = _mm512_reduce_max_ps(abs_max);
+
+  const float d_raw = std::min(amax * (1.0f / 127.0f), kFp16Max);
+  const uint16_t d_bits = fp32_to_fp16_rne_safe(d_raw);
+  const float d_q = fp16_to_fp32_safe(d_bits);
+  const float inv_d = (d_q > 0.0f) ? (1.0f / d_q) : 0.0f;
+
+  const __m512 vinv = _mm512_set1_ps(inv_d);
+  const __m512 vmin = _mm512_set1_ps(-127.0f);
+  const __m512 vmax = _mm512_set1_ps(127.0f);
+
+  const __m512i q0 = _mm512_cvtps_epi32(
+      _mm512_max_ps(vmin, _mm512_min_ps(vmax, _mm512_mul_ps(v0, vinv))));
+  const __m512i q1 = _mm512_cvtps_epi32(
+      _mm512_max_ps(vmin, _mm512_min_ps(vmax, _mm512_mul_ps(v1, vinv))));
+
+  const int32_t sum_qs = _mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1));
+
+  // Narrow 2x16 int32 (clamped to [-127, 127]) -> 32 int8 with zero cross-lane permutes.
+  const __m128i b0 = _mm512_cvtepi32_epi8(q0);
+  const __m128i b1 = _mm512_cvtepi32_epi8(q1);
+
+  const float s = static_cast<float>(std::clamp(
+      static_cast<double>(d_q) * static_cast<double>(sum_qs),
+      -static_cast<double>(kFp16Max), static_cast<double>(kFp16Max)));
+  const uint16_t s_bits = fp32_to_fp16_rne_safe(s);
+
+  write_le_u16(dst_blk, d_bits);
+  write_le_u16(dst_blk + 2U, s_bits);
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_blk + 4U), b0);
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_blk + 20U), b1);
+}
+#endif
+
 inline void quantize_block_q8_1(const float* src, uint8_t* dst_blk) noexcept {
-#if defined(__AVX2__)
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+  quantize_block_q8_1_avx512(src, dst_blk);
+#elif defined(__AVX2__)
   quantize_block_q8_1_avx2(src, dst_blk);
 #else
   quantize_block_q8_1_scalar(src, dst_blk);
@@ -288,6 +337,17 @@ inline void dequantize_block_q8_1_avx2(const uint8_t* src_blk, float* dst) noexc
   _mm256_storeu_ps(dst + 8, f1);
   _mm256_storeu_ps(dst + 16, f2);
   _mm256_storeu_ps(dst + 24, f3);
+}
+#endif
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+inline void dequantize_block_q8_1_avx512(const uint8_t* src_blk, float* dst) noexcept {
+  const float d = fp16_to_fp32_safe(read_le_u16(src_blk));
+  const __m512 vd = _mm512_set1_ps(d);
+  const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_blk + 4U));
+  const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_blk + 20U));
+  _mm512_storeu_ps(dst + 0, _mm512_mul_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b0))));
+  _mm512_storeu_ps(dst + 16, _mm512_mul_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b1))));
 }
 #endif
 
@@ -346,7 +406,9 @@ inline void dequantize_block_q8_1_avx2(const uint8_t* src_blk, float* dst) noexc
   const uint8_t* s_ptr = src_bytes.data();
   float* d_ptr = dst.data();
   for (size_t b = 0U; b < nb; ++b) {
-#if defined(__AVX2__)
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    detail::dequantize_block_q8_1_avx512(s_ptr + b * kBlockBytes, d_ptr + b * kBlockSize);
+#elif defined(__AVX2__)
     detail::dequantize_block_q8_1_avx2(s_ptr + b * kBlockBytes, d_ptr + b * kBlockSize);
 #else
     detail::dequantize_block_q8_1_scalar(s_ptr + b * kBlockBytes, d_ptr + b * kBlockSize);
@@ -458,7 +520,20 @@ struct Q8_1ErrorMetrics {
 
   double sum_sq = 0.0;
   const float* x_ptr = x.data();
-  for (size_t i = 0U; i < n; ++i) {
+  size_t i = 0U;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+  __m512d acc0 = _mm512_setzero_pd();
+  __m512d acc1 = _mm512_setzero_pd();
+  for (; i + 16U <= n; i += 16U) {
+    const __m512 vx = detail::sanitize_f32_avx512(_mm512_loadu_ps(x_ptr + i));
+    const __m512d lo = _mm512_cvtps_pd(_mm512_castps512_ps256(vx));
+    const __m512d hi = _mm512_cvtps_pd(_mm512_extractf32x8_ps(vx, 1));
+    acc0 = _mm512_fmadd_pd(lo, lo, acc0);
+    acc1 = _mm512_fmadd_pd(hi, hi, acc1);
+  }
+  sum_sq = _mm512_reduce_add_pd(_mm512_add_pd(acc0, acc1));
+#endif
+  for (; i < n; ++i) {
     const double v = static_cast<double>(sanitize_f32(x_ptr[i]));
     sum_sq += v * v;
   }
@@ -467,10 +542,28 @@ struct Q8_1ErrorMetrics {
   const double denom = mean_sq + static_cast<double>(safe_eps);
   const float inv_rms = (denom > 0.0) ? static_cast<float>(1.0 / std::sqrt(denom)) : 0.0f;
 
-  alignas(32) float buf[kBlockSize];
+  alignas(64) float buf[kBlockSize];
   const float* w_ptr = w_norm.data();
   uint8_t* d_ptr = dst_bytes.data();
   const size_t nb = n / kBlockSize;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+  const __m512 v_inv = _mm512_set1_ps(inv_rms);
+  const __m512 v_one = _mm512_set1_ps(1.0f);
+  for (size_t b = 0U; b < nb; ++b) {
+    const size_t base = b * kBlockSize;
+    const __m512 x0 = detail::sanitize_f32_avx512(_mm512_loadu_ps(x_ptr + base));
+    const __m512 w0 = detail::sanitize_f32_avx512(_mm512_loadu_ps(w_ptr + base));
+    const __m512 x1 = detail::sanitize_f32_avx512(_mm512_loadu_ps(x_ptr + base + 16U));
+    const __m512 w1 = detail::sanitize_f32_avx512(_mm512_loadu_ps(w_ptr + base + 16U));
+    const __m512 y0 = detail::sanitize_f32_avx512(
+        _mm512_mul_ps(_mm512_mul_ps(x0, v_inv), _mm512_add_ps(v_one, w0)));
+    const __m512 y1 = detail::sanitize_f32_avx512(
+        _mm512_mul_ps(_mm512_mul_ps(x1, v_inv), _mm512_add_ps(v_one, w1)));
+    _mm512_store_ps(buf, y0);
+    _mm512_store_ps(buf + 16U, y1);
+    detail::quantize_block_q8_1_avx512(buf, d_ptr + b * kBlockBytes);
+  }
+#else
   for (size_t b = 0U; b < nb; ++b) {
     const size_t base = b * kBlockSize;
     for (size_t j = 0U; j < kBlockSize; ++j) {
@@ -480,6 +573,7 @@ struct Q8_1ErrorMetrics {
     }
     detail::quantize_block_q8_1(buf, d_ptr + b * kBlockBytes);
   }
+#endif
   return true;
 }
 

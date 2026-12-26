@@ -20,10 +20,10 @@ import math
 import sys
 from typing import Dict, List, Optional
 
-WDDM_BUDGET_MIB = 15408
-SAFE_HIP_CAP_MIB = 14848
+WDDM_BUDGET_MIB = 15872
+SAFE_HIP_CAP_MIB = 15872
 WDDM_BUDGET_GIB = WDDM_BUDGET_MIB / 1024.0
-SAFE_HIP_CAP_GIB = SAFE_HIP_CAP_MIB / 1024.0  # 14.50 GiB
+SAFE_HIP_CAP_GIB = SAFE_HIP_CAP_MIB / 1024.0  # 15.50 GiB headless Linux
 PARTIAL_PIN_CAP_GIB = 13.42                  # STRATA_PARTIAL_PIN_GIB
 USABLE_RAM_GIB = 25.50                       # 31.19 GiB usable minus Windows 11
 EFFECTIVE_BW_GBS = 510.0                     # ~82% of 624 GB/s GDDR6

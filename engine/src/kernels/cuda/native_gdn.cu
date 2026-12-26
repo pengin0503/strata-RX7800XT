@@ -207,10 +207,14 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
             throw std::invalid_argument("native GDN requires aligned input spans disjoint from state and output");
     }
     const float scale = 1.0f / sqrtf(float(S));
-    const char* ng_env = std::getenv("STRATA_GDN_NAN_GUARD");
-    const bool nan_guard = (ng_env == nullptr || ng_env[0] != '0' || ng_env[1] != '\0');
-    const char* ro_env = std::getenv("STRATA_GDN_READONLY");
-    const bool readonly = (ro_env != nullptr && ro_env[0] == '1' && ro_env[1] == '\0');
+    static const bool nan_guard = [] {
+        const char* ng_env = std::getenv("STRATA_GDN_NAN_GUARD");
+        return ng_env == nullptr || ng_env[0] != '0' || ng_env[1] != '\0';
+    }();
+    static const bool readonly = [] {
+        const char* ro_env = std::getenv("STRATA_GDN_READONLY");
+        return ro_env != nullptr && ro_env[0] == '1' && ro_env[1] == '\0';
+    }();
     const dim3 grid(unsigned(shape.h_v), 1, S / kGdnTileCols);
     const dim3 block(32, kGdnBlockWarps);
     cudaStream_t cs = static_cast<cudaStream_t>(stream);

@@ -38,7 +38,7 @@ struct Pf64PrefillConfig {
 
 // Snap live tail rows to the smallest pre-built StaticIB width in {8, 16, 32, 64, 128, 256, 512}.
 [[nodiscard]] constexpr int32_t pf64_tile_width(int32_t live, int32_t max_prefill_m = 64) noexcept {
-    if (live <= 8) return 8;
+    if (live <= 8 || max_prefill_m <= 8) return 8;
     if (live <= 16 || max_prefill_m <= 16) return 16;
     if (live <= 32 || max_prefill_m <= 32) return 32;
     if (live <= 64 || max_prefill_m <= 64) return 64;
@@ -55,8 +55,9 @@ struct Pf64PrefillConfig {
     if (max_prefill_m >= 128 && remaining >= 128 && capacity >= 128) return 128;
     if (max_prefill_m >= 64 && remaining >= 64 && capacity >= 64) return 64;
     if (max_prefill_m >= 32 && remaining >= 32 && capacity >= 32) return 32;
-    if (remaining >= 16 && capacity >= 16) return 16;
-    if (tree && remaining >= 4 && capacity >= pf64_tile_width(remaining, max_prefill_m)) {
+    if (max_prefill_m >= 16 && remaining >= 16 && capacity >= 16) return 16;
+    if (tree && remaining >= 4 && remaining <= max_prefill_m &&
+        capacity >= pf64_tile_width(remaining, max_prefill_m)) {
         return remaining; // dispatched via 8-row or 16-row staged tail IB
     }
     return 1;
@@ -64,7 +65,10 @@ struct Pf64PrefillConfig {
 
 // Exact IQ3 group count for Path A (Pack=8) without exceeding VGPR budget.
 [[nodiscard]] constexpr uint32_t pf64_iq3_groups(int32_t rows, int32_t pack = 8) noexcept {
-    return static_cast<uint32_t>((rows + pack - 1) / pack);
+    if (rows <= 0 || pack <= 0) return 0u;
+    const uint64_t r = static_cast<uint64_t>(rows);
+    const uint64_t p = static_cast<uint64_t>(pack);
+    return static_cast<uint32_t>((r + p - 1ull) / p);
 }
 
 // StaticIB & activation VRAM budget estimator for PF64/PF128 scaling.
@@ -77,6 +81,7 @@ struct Pf64BufferBudget {
 
 [[nodiscard]] constexpr Pf64BufferBudget estimate_pf64_budget(
     int32_t max_prefill_m, int32_t num_swa_layers = 39, int32_t kv_width = 256) noexcept {
+    if (max_prefill_m <= 0 || num_swa_layers < 0 || kv_width < 0) return Pf64BufferBudget{};
     // Baseline M=16 activation scratch is ~28 MiB; scales linearly with max_prefill_m.
     const uint64_t act_bytes = (static_cast<uint64_t>(max_prefill_m) * (28ull << 20)) / 16ull;
     // SWA slack across 39 SWA layers (K + V, FP16)

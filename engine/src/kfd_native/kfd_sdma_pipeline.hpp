@@ -193,6 +193,7 @@ public:
 
     [[nodiscard]] bool upload_tensor(const void* src, uint64_t dst_vram_va, uint64_t bytes) {
         if (bytes == 0ull) return true;
+        if (!src || !fence_ptr_ || plan_.max_chunk_bytes() == 0ull) return false;
         const auto* src_bytes = static_cast<const uint8_t*>(src);
         uint64_t offset = 0ull;
         uint64_t rem    = bytes;
@@ -200,6 +201,7 @@ public:
         while (rem > 0ull) {
             const uint32_t target_slot = plan_.current_slot;
             uint32_t observed = *fence_ptr_;
+            std::atomic_thread_fence(std::memory_order_acquire);
             plan_.mark_completed(observed);
 
             if (plan_.slot_needs_wait(target_slot, observed)) {
@@ -207,6 +209,7 @@ public:
                 if (telemetry_) telemetry_->record_stall();
                 if (!wait_fn_(wait_seq)) return false;
                 observed = *fence_ptr_;
+                std::atomic_thread_fence(std::memory_order_acquire);
                 plan_.mark_completed(observed);
             }
 

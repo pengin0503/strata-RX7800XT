@@ -133,23 +133,11 @@ namespace {
 }
 
 #if defined(STRATA_USE_HIP)
-constexpr uint64_t kRx7800XtWin32SafeHipCapBytes = 14848ULL * 1024ULL * 1024ULL;
-constexpr uint64_t kRx7800XtLinuxDisplaySafeHipCapBytes = 15360ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kRx7800XtLinuxHeadlessSafeHipCapBytes = 15872ULL * 1024ULL * 1024ULL;
 
 uint64_t rx7800xt_default_safe_hip_cap_bytes() noexcept {
-#if defined(_WIN32)
-    return std::min<uint64_t>(kRx7800XtWin32SafeHipCapBytes,
+    return std::min<uint64_t>(kRx7800XtLinuxHeadlessSafeHipCapBytes,
                               ::strata::core::rdna3_v0238::kRx7800XtVramBytes);
-#else
-    const char* disp = std::getenv("DISPLAY");
-    const char* wayland = std::getenv("WAYLAND_DISPLAY");
-    const bool display_active = (disp != nullptr && disp[0] != '\0') ||
-                                (wayland != nullptr && wayland[0] != '\0');
-    const uint64_t cap = display_active ? kRx7800XtLinuxDisplaySafeHipCapBytes
-                                        : kRx7800XtLinuxHeadlessSafeHipCapBytes;
-    return std::min<uint64_t>(cap, ::strata::core::rdna3_v0238::kRx7800XtVramBytes);
-#endif
 }
 
 bool pr18_pack_active_env() noexcept {
@@ -193,11 +181,7 @@ uint64_t safe_hip_cap_bytes_if_enabled() noexcept {
         const unsigned long long mib = std::strtoull(cap_env, &end, 10);
         if (errno == 0 && end != cap_env && *end == '\0' && mib > 0 && mib <= 1048576ULL) {
             const uint64_t req = mib * 1024ULL * 1024ULL;
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-            return req < kRx7800XtWin32SafeHipCapBytes ? req : kRx7800XtWin32SafeHipCapBytes;
-#else
             return req;
-#endif
         }
     }
 #if defined(STRATA_USE_HIP)
@@ -718,7 +702,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 bool ExpertCache::open_storage(uint64_t want, int64_t n_slots, int64_t n_layers, int64_t n_expert,
                                int64_t blob_bytes, std::vector<uint64_t> offsets, int64_t guard,
                                std::string& err) {
-    // Opt-in RX 7800 XT Safe HIP Cap (14848 MiB) guard: prevents WDDM shared-VRAM spill.
+    // RX 7800 XT Safe HIP Cap (15872 MiB) guard: prevents Linux ROCm GTT spill.
     const uint64_t safe_cap_b = safe_hip_cap_bytes_if_enabled();
     if (safe_cap_b > 0 && want > safe_cap_b) {
         char buf[256];
@@ -1003,15 +987,20 @@ int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
         static_cast<uint64_t>(expert) >= static_cast<uint64_t>(n_expert_)) return kNotResident;
     const size_t at = static_cast<size_t>(layer) * static_cast<size_t>(n_expert_) + static_cast<size_t>(expert);
     if (at >= residency_.size()) return kNotResident;
+    auto& reg = lfu_guard_registry();
+    if (reg.any_active.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(reg.mu);
+        const int32_t slot = residency_[at];
+        if (live_slots_ <= 0 || static_cast<uint64_t>(static_cast<int64_t>(slot)) >= static_cast<uint64_t>(live_slots_)) {
+            return kNotResident;
+        }
+        if (auto* st = reg.find_locked(this)) st->record_hit(at, slot);
+        return slot;
+    }
     const int32_t slot = residency_[at];
     // Deterministic eviction guard: a slot outside [0, live_slots_) is never treated as resident.
     if (live_slots_ <= 0 || static_cast<uint64_t>(static_cast<int64_t>(slot)) >= static_cast<uint64_t>(live_slots_)) {
         return kNotResident;
-    }
-    auto& reg = lfu_guard_registry();
-    if (reg.any_active.load(std::memory_order_relaxed)) {
-        std::lock_guard<std::mutex> lk(reg.mu);
-        if (auto* st = reg.find_locked(this)) st->record_hit(at, slot);
     }
     return slot;
 }

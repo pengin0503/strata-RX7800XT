@@ -662,11 +662,11 @@ STRATA_W4_HD void head2bit_unpack16(uint32_t packed, int32_t out[kHead2BitCodesP
 #ifdef __HIPCC__
 
 STRATA_W4_D float wsum32_dev(float v) {
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xFEDCBA98u, false, false));
     return v;
 }
 

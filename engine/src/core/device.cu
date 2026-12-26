@@ -231,7 +231,7 @@ int resolve_ordinal(int ordinal) noexcept {
     return primary_device();
 }
 
-struct DeviceEventBucket {
+struct alignas(64) DeviceEventBucket {
     std::mutex mu;
     std::vector<void*> free_events;
 };
@@ -751,7 +751,15 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
 }
 
 DeviceArena::~DeviceArena() {
-    if (base_) cudaFree(base_);          // best effort: a destructor must not throw
+    if (base_) {
+        int cur = -1;
+        const bool have_cur = cudaGetDevice(&cur) == cudaSuccess;
+        if (have_cur && ordinal_ >= 0 && cur != ordinal_) (void) cudaSetDevice(ordinal_);
+        (void) cudaFree(base_);          // best effort: a destructor must not throw
+        if (have_cur && ordinal_ >= 0 && cur != ordinal_) (void) cudaSetDevice(cur);
+        (void) cudaGetLastError();
+        base_ = nullptr;
+    }
 }
 
 void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {

@@ -33,7 +33,8 @@ struct GlimmerNativePipeline {
     // AR Decode M=1: 0 hipMemcpyAsync, 0 hipStreamSynchronize, 1 doorbell ring.
     [[nodiscard]] int32_t run_decode_m1_step(int32_t token_id, int32_t pos,
                                              uint32_t spin_budget = 200000u) noexcept {
-        const uint32_t seq = ++seq_counter;
+        uint32_t seq = ++seq_counter;
+        if (seq == 0u) seq = ++seq_counter;
         gtt_slot->token_id = token_id;
         gtt_slot->pos      = pos;
         gtt_slot->seq_in   = seq;
@@ -42,7 +43,9 @@ struct GlimmerNativePipeline {
         const uint64_t fence_va = gtt_slot_gpu_va + offsetof(GttControlSlot, seq_verify_done);
         gfx_ring.submit_ib_step(ib_decode_m1, fence_va, seq, /*send_irq=*/false);
 
-        (void)spin_wait_gtt_seq(&gtt_slot->seq_verify_done, seq, spin_budget);
+        if (!spin_wait_gtt_seq(&gtt_slot->seq_verify_done, seq, spin_budget)) {
+            return -1;
+        }
         return gtt_slot->argmax[0];
     }
 };

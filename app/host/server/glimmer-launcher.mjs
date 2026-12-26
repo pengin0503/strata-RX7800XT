@@ -60,6 +60,10 @@ export function buildGlimmerLinuxLaunchEnv(
 export function findGlimmerBinary(repoRoot) {
   const envBin = process.env.STRATA_GLIMMER_BIN;
   if (envBin && existsSync(envBin)) return envBin;
+  if (process.platform === 'linux' && process.env.STRATA_GLIMMER_FORCE_HIP !== '1') {
+    const kfdBin = findGlimmerKfdBinary(repoRoot);
+    if (kfdBin && existsSync(kfdBin)) return kfdBin;
+  }
   const candidates = [
     join(repoRoot, 'build-glimmer-ninja', 'strata-glimmer'),
     join(repoRoot, 'build-linux-hip', 'engine', 'src', 'glimmer', 'strata-glimmer'),
@@ -156,15 +160,20 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
   const baseUrlOf = (port = DEFAULT_PORT) => `http://${DEFAULT_HOST}:${port}`;
 
   async function probeLive(port = DEFAULT_PORT) {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 1500);
+    t.unref?.();
     try {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 1500);
       const res = await fetch(`${baseUrlOf(port)}/v1/status`, { signal: ctrl.signal });
-      clearTimeout(t);
-      if (!res.ok) return null;
+      if (!res.ok) {
+        await res.body?.cancel?.().catch(() => {});
+        return null;
+      }
       return await res.json();
     } catch {
       return null;
+    } finally {
+      clearTimeout(t);
     }
   }
 
@@ -224,7 +233,9 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
   }
 
   async function start(opts = {}) {
-    const binPath = findGlimmerBinary(repoRoot);
+    const binPath = opts.backend === 'kfd'
+      ? (findGlimmerKfdBinary(repoRoot) || findGlimmerBinary(repoRoot))
+      : findGlimmerBinary(repoRoot);
     if (!existsSync(binPath)) {
       throw new Error(`strata-glimmer binary not found at ${binPath}. Build with tools/FAST-BUILD-GLIMMER-LINUX.sh.`);
     }
@@ -289,12 +300,18 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       reasoningGuardReserve,
       loras: loras.map(l => (typeof l === 'string' ? { path: l, scale: 1.0 } : l)),
     };
-    const proc = spawn(binPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(binPath, args, { env, stdio: ['ignore', 'ignore', 'pipe'] });
     child = proc;
 
     let stderrTail = '';
+    let spawnErr = null;
     proc.stderr?.on('data', chunk => {
       stderrTail = (stderrTail + String(chunk)).slice(-2000);
+    });
+    proc.on('error', err => {
+      spawnErr = err;
+      if (child === proc) child = null;
+      lastError = err?.message || String(err);
     });
     proc.on('exit', code => {
       if (child === proc) child = null;
@@ -304,6 +321,13 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     // Wait up to 30s for /v1/status to report ok
     const deadline = Date.now() + 30000;
     while (Date.now() < deadline) {
+      if (spawnErr) {
+        throw new Error(`Failed to spawn strata-glimmer: ${spawnErr.message || spawnErr}`);
+      }
+      if (child !== proc) {
+        try { proc.kill('SIGTERM'); } catch {}
+        throw new Error('strata-glimmer startup was superseded');
+      }
       if (proc.exitCode !== null) {
         throw new Error(stderrTail.trim() || `strata-glimmer exited early (code ${proc.exitCode})`);
       }
@@ -314,6 +338,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       }
       await new Promise(r => setTimeout(r, 250));
     }
+    await stop();
     throw new Error(`Timed out waiting for strata-glimmer on port ${port}`);
   }
 
@@ -321,12 +346,30 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     if (!child) return await status();
     const proc = child;
     child = null;
+    const exited = new Promise(resolve => {
+      if (proc.exitCode !== null || proc.killed) return resolve();
+      proc.once('exit', () => resolve());
+      proc.once('error', () => resolve());
+    });
     try {
       proc.kill('SIGTERM');
     } catch {
       // ignore
     }
-    await new Promise(r => setTimeout(r, 400));
+    let timer = null;
+    await Promise.race([
+      exited,
+      new Promise(r => { timer = setTimeout(r, 2000); }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (proc.exitCode === null) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      await Promise.race([exited, new Promise(r => setTimeout(r, 500))]);
+    }
     return await status();
   }
 

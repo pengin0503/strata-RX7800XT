@@ -36,7 +36,7 @@ export function browseLocalModels(input) {
       try {
         const path = join(directory, e.name), s = statSync(path);
         if (s.isDirectory()) return { name: e.name, path, kind: 'folder' };
-        if (s.isFile() && ['.gguf', '.strata', '.mix'].includes(extname(e.name).toLowerCase())) {
+        if (s.isFile() && ['.gguf', '.strata', '.mix', '.mix1'].includes(extname(e.name).toLowerCase())) {
           return { name: e.name, path, kind: 'model', bytes: s.size };
         }
       } catch {}
@@ -51,8 +51,8 @@ export function inspectLocalModel(input) {
   let file = fullPath(input);
   const ext = extname(file).toLowerCase();
   if (ext === '.strata') return inspectStrataFile(file);
-  if (ext === '.mix') return inspectMixFile(file);
-  if (ext !== '.gguf') throw new Error('Select a .strata, .mix, or .gguf model file. Folders and adapters cannot be loaded as a chat model.');
+  if (ext === '.mix' || ext === '.mix1') return inspectMixFile(file);
+  if (ext !== '.gguf') throw new Error('Select a .strata, .mix, .mix1, or .gguf model file. Folders and adapters cannot be loaded as a chat model.');
   if (/^mmproj/i.test(basename(file))) throw new Error('This is a picture reader (mmproj), not a model. Choose the model’s own .gguf file; a model that reads pictures needs its reader in the same folder.');
   if (!statSync(file).isFile()) throw new Error('Select the model’s .gguf file, rather than its folder.');
   accessSync(file, constants.R_OK);
@@ -195,7 +195,7 @@ function inspectMixFile(file) {
   if (/vision|engram/i.test(basename(file))) throw new Error('This is a picture reader or helper shard, not a model. Choose the model’s own .mix file; Strata finds helper files next to it.');
   accessSync(file, constants.R_OK);
   if (stat.size < MIX_MIN_BYTES) throw new Error('This .mix file is empty or cut short.');
-  const name = cleanLabel(basename(file).replace(/\.mix$/i, '')) || 'Local model';
+  const name = cleanLabel(basename(file).replace(/\.mix1?$/i, '')) || 'Local model';
   const id = `local-${createHash('sha256').update(file).digest('hex').slice(0, 24)}`;
   const gb = stat.size / 1024 ** 3;
   const local = { path: file, files: [{ path: file, bytes: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs }], architecture: 'mix', hasChatTemplate: false, contextLength: 32768, shards: 1, metadataSignature: createHash('sha256').update(`${stat.size}:${basename(file)}`).digest('hex') };

@@ -147,16 +147,28 @@ void act_quant_q8_1(const float* x, int n, ActQ& a) {
 #endif
     for (int k = 0; k < a.nchunks; ++k) {
         const float* xb = x + k * QKA;
-        float amax = 0.f;
-        for (int j = 0; j < QKA; ++j) amax = std::fmax(amax, std::fabs(xb[j]));
-        const float s = amax > 0.f ? amax / 127.f : 0.f;
-        const float inv = s > 0.f ? 1.f / s : 0.f;
-        int32_t sum = 0;
         int8_t* q = a.q + k * QKA;
+        float amax = 0.f;
+        bool nonfinite = false;
+        for (int j = 0; j < QKA; ++j) {
+            const float ax = std::fabs(xb[j]);
+            if (!std::isfinite(ax)) { nonfinite = true; break; }
+            if (ax > amax) amax = ax;
+        }
+        const float s = (!nonfinite && amax > 0.f) ? amax / 127.f : 0.f;
+        const float inv = s > 0.f ? 1.f / s : 0.f;
+        if (nonfinite || !std::isfinite(inv) || inv == 0.f) {
+            std::memset(q, 0, QKA);
+            a.scale[k] = 0.f;
+            a.sum[k] = 0;
+            a.hx[k] = 0.f;
+            continue;
+        }
+        int32_t sum = 0;
         for (int j = 0; j < QKA; ++j) {
             const float t = xb[j] * inv;
             const float r = t + (t >= 0.f ? 0.5f : -0.5f);
-            int v = std::isfinite(r) ? (int) r : -127;
+            int v = std::isfinite(r) ? (int) r : 0;
             v = v < -127 ? -127 : (v > 127 ? 127 : v);
             q[j] = (int8_t) v;
             sum += v;

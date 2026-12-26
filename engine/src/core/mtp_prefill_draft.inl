@@ -37,7 +37,8 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
     return true;
 }
 
-bool ensure_pf_dev_buf(int32_t*& pf_dev, int64_t& pf_cap, int64_t rows, int64_t per_row, std::string& err) {
+bool ensure_pf_dev_buf(int32_t*& pf_dev, int64_t& pf_cap, int64_t rows, int64_t per_row,
+                       cudaStream_t cs, std::string& err) {
     if (rows < 0 || per_row <= 0 ||
         (uint64_t) rows > (uint64_t) (std::numeric_limits<size_t>::max() / sizeof(int32_t)) / (uint64_t) per_row ||
         rows > std::numeric_limits<int64_t>::max() / per_row) {
@@ -46,10 +47,17 @@ bool ensure_pf_dev_buf(int32_t*& pf_dev, int64_t& pf_cap, int64_t rows, int64_t 
     }
     const int64_t need = rows * per_row;
     if (need == 0 || pf_cap >= need) return true;
-    if (pf_dev) cudaFree(pf_dev);
-    pf_dev = nullptr;
-    pf_cap = 0;
+    if (pf_dev) {
+        if (!mtp_stream_sync(cs)) {
+            err = "mtp prefill: stream sync failed before input buffer growth";
+            return false;
+        }
+        (void) cudaFree(pf_dev);
+        pf_dev = nullptr;
+        pf_cap = 0;
+    }
     if (cudaMalloc((void**) &pf_dev, (size_t) need * sizeof(int32_t)) != cudaSuccess) {
+        (void) cudaGetLastError();
         err = "mtp prefill: the input records do not fit";
         return false;
     }
@@ -155,8 +163,12 @@ bool MtpDrafter::capture_fixed_pair(int T, std::string& err) {
 // The production flag still works outside measurement. Only these
 // ordinary serial round/step graphs may contribute to the A/B receipt.
 static MtpFrontTrial mtp_live_attention_probe() {
-    return env_flag_1("STRATA_AB_DECODE_PROBE")
-        ? mtp_front_trial(std::getenv("STRATA_MTP_ATTN_LIVE_CHUNKS")) : MtpFrontTrial::None;
+    static const MtpFrontTrial cached = []() noexcept {
+        return env_flag_1("STRATA_AB_DECODE_PROBE")
+            ? mtp_front_trial(std::getenv("STRATA_MTP_ATTN_LIVE_CHUNKS"))
+            : MtpFrontTrial::None;
+    }();
+    return cached;
 }
 
 bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
@@ -365,7 +377,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     if (!per_group_sync) {
         const int64_t live = n - first;
         if (live > 0 && !ensure_pf_dev_buf(pf_dev_, pf_cap_, compact ? packet.words(live) : live,
-                                          compact ? 1 : per_row, err)) return false;
+                                          compact ? 1 : per_row, cs_, err)) return false;
         // Reusable thread-local staging vector avoids per-prefill heap allocation.
         thread_local std::vector<int32_t> rec;
         if (live > 0) {
@@ -697,13 +709,19 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     bool joined_pair = false;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     const MtpRowFlow route{direct_rows_ && !cp, T};
-    joined_pair = route.pair_eligible(std::getenv("STRATA_MTP_ROUND_CHAIN"), max_steps, min_p,
+    static const char* const kRoundChainEnv = std::getenv("STRATA_MTP_ROUND_CHAIN");
+    static const bool kPairEnvBlocked =
+        top2_env() ||
+        env_flag_1("STRATA_QWEN4_DRAFT_HEAD2") ||
+        env_flag_1("STRATA_MTP_PROFILE") ||
+        env_flag_1("STRATA_DRAFT_TIMING") ||
+        env_flag_1("STRATA_MTP_ID_ONLY") ||
+        env_flag_1("STRATA_MTP_TAIL_RELAY");
+    joined_pair = !kPairEnvBlocked &&
+                  route.pair_eligible(kRoundChainEnv, max_steps, min_p,
                                       !!chain_rule_, p, st_.max_cells) &&
                   probs && !distill_cap && !force_on_ && !catchup_all && !eager_mode &&
-                  dhead_ && dvocab_ && !dhead_q4_packed_ && !top2_env() &&
-                  !env_flag_1("STRATA_QWEN4_DRAFT_HEAD2") && !env_flag_1("STRATA_MTP_PROFILE") &&
-                  !env_flag_1("STRATA_DRAFT_TIMING") && !env_flag_1("STRATA_MTP_ID_ONLY") &&
-                  !env_flag_1("STRATA_MTP_TAIL_RELAY") && strata::kernels::multi_block_head_ops();
+                  dhead_ && dvocab_ && !dhead_q4_packed_ && strata::kernels::multi_block_head_ops();
     if (joined_pair) {
         if (!capture_fixed_pair(T, err)) return false;
     } else

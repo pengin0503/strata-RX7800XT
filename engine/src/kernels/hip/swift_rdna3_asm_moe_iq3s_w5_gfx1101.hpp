@@ -98,7 +98,8 @@ static_assert(kQ81BlockBytes == 36u, "Q8_1 block byte size must be 36");
 }
 
 [[nodiscard]] inline bool swift_asm_moe_iq3s_w5_enabled() noexcept {
-    return env_flag_default_on(std::getenv("STRATA_SWIFT_ASM_MOE_IQ3S_W5"));
+    static const bool cached = env_flag_default_on(std::getenv("STRATA_SWIFT_ASM_MOE_IQ3S_W5"));
+    return cached;
 }
 
 // ---------------------------------------------------------------------------
@@ -153,6 +154,7 @@ static_assert(offsetof(BlockQ8_1W5, qs) == 4u, "qs must be at offset 4");
 //                        + v_rcp_f32 (x / (1 + exp(-x)))
 // ---------------------------------------------------------------------------
 [[nodiscard]] STRATA_W5_T3_HD float rdna3_fast_silu_f32(float x) noexcept {
+    if (!std::isfinite(x)) return 0.0f;
     float xc = x;
     if (xc > kSiluClampMax) xc = kSiluClampMax;
     if (xc < kSiluClampMin) xc = kSiluClampMin;
@@ -164,12 +166,12 @@ static_assert(offsetof(BlockQ8_1W5, qs) == 4u, "qs must be at offset 4");
     const float denom = 1.0f + e;
     float inv_denom;
     asm("v_rcp_f32 %0, %1" : "=v"(inv_denom) : "v"(denom));
-    return x * inv_denom;
+    return xc * inv_denom;
 #else
     const float e = std::exp2(exp2_arg);
     const float denom = 1.0f + e;
     const float inv_denom = 1.0f / denom;
-    return x * inv_denom;
+    return xc * inv_denom;
 #endif
 }
 

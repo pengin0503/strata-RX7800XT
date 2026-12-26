@@ -11,11 +11,7 @@
 namespace strata::core {
 namespace {
 
-#if defined(_WIN32)
-constexpr uint64_t kRx7800XtSafeHipCapBytes = 14848ULL << 20;  // 14.50 GiB Safe HIP Cap (Win11 WDDM)
-#else
 constexpr uint64_t kRx7800XtSafeHipCapBytes = 15872ULL << 20;  // 15.50 GiB Safe HIP Cap (Linux ROCm KFD)
-#endif
 
 enum class Family : uint8_t { All = 0, Qsa = 1, Gdn = 2 };
 

@@ -17,10 +17,10 @@ import universal_rx7800xt_packer as packer
 
 
 class TestHardwareAndRooflineInvariants(unittest.TestCase):
-    def test_win11_rx7800xt_budget_constants(self) -> None:
+    def test_headless_rx7800xt_budget_constants(self) -> None:
         hw = packer.DEFAULT_HW
-        self.assertAlmostEqual(hw.vram_cap_gib, 14.50, places=6)
-        self.assertAlmostEqual(hw.vram_cap_mib, 14848.0, places=6)
+        self.assertAlmostEqual(hw.vram_cap_gib, 15.50, places=6)
+        self.assertAlmostEqual(hw.vram_cap_mib, 15872.0, places=6)
         self.assertAlmostEqual(hw.ram_cap_gib, 25.50, places=6)
         self.assertAlmostEqual(hw.vram_peak_bw_gbs, 624.0, places=6)
         self.assertAlmostEqual(hw.ram_bw_gbs, 55.0, places=6)
@@ -106,13 +106,15 @@ class TestGemma4Packing(unittest.TestCase):
 
     def test_gemma4_26b_a4b_moe_hybrid_zero_ssd(self) -> None:
         spec = packer.MODEL_CATALOG["gemma4-26b-a4b"]
-        v_q4 = packer.pack_model(spec, "Q4_0", 262144, kv_format="q8_0")
-        self.assertEqual(v_q4.verdict, "PASS")
-        self.assertEqual(v_q4.placement_mode, "MOE_HYBRID_VRAM_HOT_EXPERTS")
-        self.assertLessEqual(v_q4.vram_used_gib, 14.50)
-        self.assertLessEqual(v_q4.ram_used_gib, 25.50)
-        # Gemma 4 K=V global attention keeps 256K q8_0 KV compact (< 2 GiB)
-        self.assertLess(v_q4.kv.total_kv_mib / 1024.0, 2.0)
+        for cap in (14.50, 15.00, 15.50):
+            with self.subTest(vram_cap_gib=cap):
+                hw = packer.HardwareBudget(vram_cap_gib=cap)
+                v_q4 = packer.pack_model(spec, "Q4_0", 262144, kv_format="q8_0", hw=hw)
+                self.assertEqual(v_q4.verdict, "PASS")
+                self.assertEqual(v_q4.placement_mode, "MOE_HYBRID_VRAM_HOT_EXPERTS")
+                self.assertLessEqual(v_q4.vram_used_gib, cap)
+                self.assertLessEqual(v_q4.ram_used_gib, 25.50)
+                self.assertLess(v_q4.kv.total_kv_mib / 1024.0, 2.0)
 
         v_q8 = packer.pack_model(spec, "Q8_0", 131072, kv_format="q8_0")
         self.assertEqual(v_q8.verdict, "PASS")
@@ -120,7 +122,8 @@ class TestGemma4Packing(unittest.TestCase):
 
     def test_gemma4_31b_dense_tiers(self) -> None:
         spec = packer.MODEL_CATALOG["gemma4-31b-dense"]
-        v_iq3 = packer.pack_model(spec, "IQ3_S", 131072, kv_format="k8v4")
+        low = packer.HardwareBudget(vram_cap_gib=14.50)
+        v_iq3 = packer.pack_model(spec, "IQ3_S", 131072, kv_format="k8v4", hw=low)
         self.assertEqual(v_iq3.verdict, "PASS")
         self.assertLessEqual(v_iq3.vram_used_gib, 14.50)
 
@@ -130,10 +133,14 @@ class TestGemma4Packing(unittest.TestCase):
         self.assertEqual(v_q4.roofline.decode_bottleneck, "RAM_BW")
         self.assertLess(v_q4.roofline.decode_toks_sustained, v_iq3.roofline.decode_toks_sustained)
 
-        # Q8_0 (30.50 GiB) + OS baseline overflows 14.50 VRAM + 25.50 RAM -> FAIL
-        v_q8 = packer.pack_model(spec, "Q8_0", 262144, kv_format="q8_0")
-        self.assertEqual(v_q8.verdict, "FAIL")
-        self.assertFalse(v_q8.zero_ssd_ok)
+        # The 256K Q8_0 request needs the extra half GiB on the headless card.
+        for cap in (14.50, 15.00, 15.50):
+            with self.subTest(vram_cap_gib=cap):
+                v_q8 = packer.pack_model(spec, "Q8_0", 262144, kv_format="q8_0",
+                                         hw=packer.HardwareBudget(vram_cap_gib=cap))
+                self.assertEqual(v_q8.verdict, "PASS" if cap == 15.50 else "FAIL")
+                self.assertEqual(v_q8.zero_ssd_ok, cap == 15.50)
+                self.assertLessEqual(v_q8.vram_used_gib, cap)
 
 
 class TestGemma5MoeTemplate(unittest.TestCase):
@@ -200,6 +207,7 @@ class TestCliInterface(unittest.TestCase):
                 "--gemma5-active-b", "3.5",
                 "--gemma5-kv-mode", "hybrid_swa",
                 "--gemma5-ple-b", "12",
+                "--vram-cap-gib", "14.50",
                 "--quant", "IQ3_XXS",
                 "--ple", "Q5_1",
                 "--ctx", "512K",
@@ -211,10 +219,11 @@ class TestCliInterface(unittest.TestCase):
         self.assertLessEqual(payload_g5["vram_used_gib"], 14.50)
         self.assertLessEqual(payload_g5["ram_used_gib"], 25.50)
 
-        # Infeasible config returns exit code 2
+        # With the GPU driving the display, this config returns exit code 2.
         buf_fail = io.StringIO()
         with redirect_stdout(buf_fail):
-            rc_fail = packer.main(["--model", "gemma4-31b-dense", "--quant", "Q8_0", "--ctx", "256K", "--json"])
+            rc_fail = packer.main(["--model", "gemma4-31b-dense", "--quant", "Q8_0", "--ctx", "256K",
+                                   "--vram-cap-gib", "15", "--json"])
         self.assertEqual(rc_fail, 2)
 
 

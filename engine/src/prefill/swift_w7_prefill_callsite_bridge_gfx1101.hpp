@@ -230,9 +230,19 @@ STRATA_W7_HD void w7_ds_read_b128_f16x16_stage(
 // ============================================================================
 // Live Callsite Predicate Helpers
 // ============================================================================
+inline bool w7_wmma_pf_w5_cached_enabled() noexcept {
+    static const bool enabled = w5::swift_asm_wmma_pf_w5_enabled_uncached();
+    return enabled;
+}
+
+inline bool w7_gdn_kvq_w6_cached_enabled() noexcept {
+    static const bool enabled = w6::swift_asm_pf_gdn_kvq_w6_enabled_uncached();
+    return enabled;
+}
+
 inline bool w7_should_use_wmma_prefill_w5(
     int m, int n, int k, bool wire_on = swift_w7_prefill_wire_enabled()) noexcept {
-    if (!wire_on || !w5::swift_asm_wmma_pf_w5_enabled_uncached()) {
+    if (!wire_on || !w7_wmma_pf_w5_cached_enabled()) {
         return false;
     }
     return m >= kW7WmmaM && n >= kW7WmmaN && k >= kW7WmmaK && (k % kW7WmmaK) == 0;
@@ -240,7 +250,7 @@ inline bool w7_should_use_wmma_prefill_w5(
 
 inline bool w7_should_use_gdn_chunk64_w6(
     int64_t t, int dim_k, int dim_v, bool wire_on = swift_w7_prefill_wire_enabled()) noexcept {
-    if (!wire_on || !w6::swift_asm_pf_gdn_kvq_w6_enabled_uncached()) {
+    if (!wire_on || !w7_gdn_kvq_w6_cached_enabled()) {
         return false;
     }
     return t >= 1 && t <= kW7ChunkTokens && dim_k > 0 && dim_v > 0;
@@ -248,7 +258,7 @@ inline bool w7_should_use_gdn_chunk64_w6(
 
 inline bool w7_should_use_fused_kvq8_w6(
     int n_tokens, int head_dim, bool wire_on = swift_w7_prefill_wire_enabled()) noexcept {
-    if (!wire_on || !w6::swift_asm_pf_gdn_kvq_w6_enabled_uncached()) {
+    if (!wire_on || !w7_gdn_kvq_w6_cached_enabled()) {
         return false;
     }
     return n_tokens > 0 && head_dim > 0 && head_dim <= w6::kMaxHeadDim &&
@@ -279,7 +289,7 @@ inline bool w7_wmma_prefill_tile_dispatch(
     bool b_col_major = false,
     int pingpong_step = 0,
     bool wire_on = swift_w7_prefill_wire_enabled()) noexcept {
-    if (!a || !b || !c || !wire_on || !w5::swift_asm_wmma_pf_w5_enabled_uncached()) {
+    if (!a || !b || !c || !wire_on || !w7_wmma_pf_w5_cached_enabled()) {
         return false;
     }
     (void)w7_pingpong_stage_idx(pingpong_step);

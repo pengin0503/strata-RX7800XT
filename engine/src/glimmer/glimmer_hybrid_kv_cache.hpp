@@ -404,7 +404,7 @@ class HybridKvCacheManager {
     uint32_t matched_pages = 0;
     for (size_t p = 0; p < full_pages; ++p) {
       const auto chunk = prompt_tokens.subspan(p * kGlobalPageTokens, kGlobalPageTokens);
-      h = hash_page_tokens(h, chunk, cfg_.global_dtype);
+      h = hash_page_tokens(h, chunk, cfg_.global_dtype, lora_epoch_);
       auto it = prefix_index_.find(h);
       if (it == prefix_index_.end()) break;
       const BlockId bid = it->second;
@@ -646,12 +646,20 @@ class HybridKvCacheManager {
   [[nodiscard]] const MallResidencyBudget& mall_budget() const noexcept { return mall_budget_; }
   [[nodiscard]] size_t free_vram_blocks() const noexcept { return free_vram_.size(); }
   [[nodiscard]] size_t free_host_blocks() const noexcept { return free_host_.size(); }
+  void set_lora_epoch(uint64_t epoch) noexcept { lora_epoch_ = epoch; }
+  [[nodiscard]] uint64_t lora_epoch() const noexcept { return lora_epoch_; }
+
   [[nodiscard]] CachePolicyHint cache_hint(BlockId bid) const noexcept {
     return (bid < blocks_.size()) ? blocks_[bid].cache_hint : CachePolicyHint::kStreamingNt;
   }
 
  private:
+  uint64_t lora_epoch_ = 0ULL;
+
   BlockId allocate_block(BlockState state) {
+    if (free_vram_.empty() && free_host_.empty()) {
+      (void)evict_oldest_prefix_page();
+    }
     BlockId bid = kInvalidBlock;
     if (!free_vram_.empty()) {
       bid = free_vram_.back();
@@ -700,7 +708,7 @@ class HybridKvCacheManager {
   void seal_tail_page(PhysicalBlockMeta& meta) {
     if (!tail_hash_dirty_ && tail_tokens_buf_.size() == kGlobalPageTokens &&
         cfg_.enable_prefix_cache) {
-      const PrefixHash h = hash_page_tokens(last_sealed_hash_, tail_tokens_buf_, cfg_.global_dtype);
+      const PrefixHash h = hash_page_tokens(last_sealed_hash_, tail_tokens_buf_, cfg_.global_dtype, lora_epoch_);
       if (prefix_index_.find(h) == prefix_index_.end()) {
         meta.prefix_hash = h;
         meta.state = BlockState::kSealedShared;

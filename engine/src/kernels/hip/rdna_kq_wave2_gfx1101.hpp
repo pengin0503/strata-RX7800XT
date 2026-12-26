@@ -67,7 +67,8 @@ inline bool env_enabled_value(const char* v) noexcept {
 }
 
 inline bool kq_w2_enabled() noexcept {
-    return env_enabled_value(std::getenv("STRATA_RDNA_KQ_W2"));
+    static const bool cached = env_enabled_value(std::getenv("STRATA_RDNA_KQ_W2"));
+    return cached;
 }
 
 // ---------------------------------------------------------------------------

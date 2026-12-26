@@ -364,7 +364,10 @@ static __global__ void __launch_bounds__(1024) k_group_pairs_bucket_gfx1101(
     }
     __syncthreads();
     for (int i = tid; i < np; i += static_cast<int>(blockDim.x)) {
-        atomicAdd(&cnt[ids[pl ? pl[i] : i]], 1);
+        const int e = ids[pl ? pl[i] : i];
+        if (e >= 0 && e < 512) {
+            atomicAdd(&cnt[e], 1);
+        }
     }
     __syncthreads();
     if (tid == 0) {
@@ -400,7 +403,9 @@ static __global__ void __launch_bounds__(1024) k_group_pairs_bucket_gfx1101(
     for (int i = tid; i < np; i += static_cast<int>(blockDim.x)) {
         const int p = pl ? pl[i] : i;
         const int e = ids[p];
-        order[start[e] + atomicAdd(&fill[e], 1)] = p;
+        if (e >= 0 && e < 512) {
+            order[start[e] + atomicAdd(&fill[e], 1)] = p;
+        }
     }
 }
 

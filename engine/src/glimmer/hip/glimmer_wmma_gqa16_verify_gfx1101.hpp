@@ -177,12 +177,13 @@ void glimmer_wmma_gqa16_verify_attn_kernel(
         }
 
         const float new_max = fmaxf(row_max[vg], tile_max);
-        const float rescale = (row_sum[vg] > 0.0f) ? expf(row_max[vg] - new_max) : 0.0f;
+        constexpr float kLog2E = 1.44269504088896340736f;
+        const float rescale = (row_sum[vg] > 0.0f) ? exp2f((row_max[vg] - new_max) * kLog2E) : 0.0f;
         row_sum[vg] *= rescale;
         #pragma unroll
         for (int d_blk = 0; d_blk < 8; ++d_blk) acc_o[vg][d_blk] *= rescale;
 
-        const float w = (sc > -1e20f) ? expf(sc - new_max) : 0.0f;
+        const float w = (sc > -1e20f) ? exp2f((sc - new_max) * kLog2E) : 0.0f;
         float tile_sum = w;
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) {

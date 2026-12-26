@@ -287,9 +287,17 @@ glimmer_asm_causal_mask_softmax_f32_avx512:
     vshufps $0x01, %xmm0, %xmm0, %xmm1
     vaddps  %xmm1, %xmm0, %xmm0
 
-    # inv_sum = 1.0f / sum (exact FP32 divide)
+    # inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f
+    vxorps  %xmm2, %xmm2, %xmm2
+    vucomiss %xmm2, %xmm0
+    jbe     .Lcms_inv_zero
+    jp      .Lcms_inv_zero
     vmovss  .Lc_one(%rip), %xmm1
     vdivss  %xmm0, %xmm1, %xmm0
+    jmp     .Lcms_inv_bcast
+.Lcms_inv_zero:
+    vxorps  %xmm0, %xmm0, %xmm0
+.Lcms_inv_bcast:
     vbroadcastss %xmm0, %zmm16          # zmm16 = inv_sum
 
     # -------------------------------------------------------------------------

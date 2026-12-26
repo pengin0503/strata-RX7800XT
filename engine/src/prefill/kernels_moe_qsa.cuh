@@ -31,9 +31,10 @@ __global__ void __launch_bounds__(256) route_kernel(const float* __restrict__ lo
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < REG; ++i) { v[i] = expf(v[i] - mx); sum += v[i]; }
-    const float rcp = 1.0f / warp_sum(sum);
+    const float wsum = warp_sum(sum);
+    const float rcp = (isfinite(wsum) && wsum > 0.0f) ? (1.0f / wsum) : 0.0f;
 #pragma unroll
-    for (int i = 0; i < REG; ++i) { v[i] *= rcp; if (isnan(v[i])) v[i] = -FLT_MAX; }
+    for (int i = 0; i < REG; ++i) { v[i] *= rcp; if (!isfinite(v[i])) v[i] = -FLT_MAX; }
     float selected = 0.0f, selected_sum = 0.0f;
     if constexpr (Wave8) {
         // Split the lexicographic reduction into a probability maximum

@@ -258,9 +258,7 @@ export const Rx7800XtActiveOptStrip = memo(function Rx7800XtActiveOptStrip({
 
   const envFp8 = preflightData?.env?.STRATA_KV_FP8 ?? activeConfig?.env?.STRATA_KV_FP8;
   const kvFp8Disabled =
-    preflightData?.kvFp8Disabled === true ||
-    envFp8 === '0' ||
-    (preflightData?.kvFp8Disabled !== false && envFp8 !== '1');
+    preflightData?.kvFp8Disabled === true || envFp8 === '0';
 
   const ttmPct = isFiniteNumber(preflightData?.ttmPinnedPct)
     ? preflightData.ttmPinnedPct

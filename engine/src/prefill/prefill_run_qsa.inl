@@ -283,6 +283,7 @@
                                     if (own_sc) m.owned.push_back(own_sc);
                                     if (own_ids) m.owned.push_back(own_ids);
                                     if (!ok) {
+                                        (void) cudaGetLastError();
                                         err = "STRATA_SELECT_TWO_PASS_CHECK: no room for its buffers";
                                         return false;
                                     }
@@ -340,9 +341,14 @@
                         const size_t need_pooled = (size_t) rows * (size_t) s.idx_dim * 4u;
                         const size_t need_dead = (size_t) s.idx_dim * 4u;
                         const size_t need_ids = (size_t) std::max<int64_t>(m.T, T) * (size_t) m.cap * 4u;
-                        auto ensure_buf = [](void** ptr, size_t& cap, size_t need) -> bool {
+                        auto ensure_buf = [&](void** ptr, size_t& cap, size_t need) -> bool {
                             if (*ptr != nullptr && cap >= need) return true;
-                            if (*ptr != nullptr) { (void) cudaFree(*ptr); *ptr = nullptr; cap = 0; }
+                            if (*ptr != nullptr) {
+                                (void) cudaStreamSynchronize(m.cs);
+                                (void) cudaFree(*ptr);
+                                *ptr = nullptr;
+                                cap = 0;
+                            }
                             if (cudaMalloc(ptr, need) != cudaSuccess) { (void) cudaGetLastError(); *ptr = nullptr; return false; }
                             cap = need;
                             return true;

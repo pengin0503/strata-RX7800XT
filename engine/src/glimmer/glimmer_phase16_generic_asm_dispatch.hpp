@@ -361,19 +361,23 @@ inline void scalar_causal_mask_softmax_f32(float* scores,
   for (size_t i = 0U; i < valid; ++i) {
     const float v = scores[i] * scale;
     scores[i] = v;
-    if (v > max_val) {
+    if (std::isfinite(v) && v > max_val) {
       max_val = v;
     }
+  }
+  if (!std::isfinite(max_val)) {
+    std::fill_n(scores, seq_len, 0.0f);
+    return;
   }
 
   float sum = 0.0f;
   for (size_t i = 0U; i < valid; ++i) {
-    const float e = std::exp(scores[i] - max_val);
-    scores[i] = e;
-    sum += e;
+    const float e = std::isfinite(scores[i]) ? std::exp(scores[i] - max_val) : 0.0f;
+    scores[i] = std::isfinite(e) ? e : 0.0f;
+    sum += scores[i];
   }
 
-  const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+  const float inv_sum = (sum > 0.0f && std::isfinite(sum)) ? (1.0f / sum) : 0.0f;
   for (size_t i = 0U; i < valid; ++i) {
     scores[i] *= inv_sum;
   }

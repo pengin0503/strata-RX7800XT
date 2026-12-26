@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Model-Agnostic 14.50 GiB VRAM / 25.50 GiB RAM 0-SSD Auto-Packer for RX 7800 XT.
+"""Model-agnostic 0-SSD auto-packer for RX 7800 XT.
 
 Plans and estimates rooflines on AMD Radeon RX 7800 XT (gfx1101, 16 GiB GDDR6,
 624 GB/s, 74.6 TFLOPS FP16 WMMA) + Ryzen 7 9700X (32 GiB DDR5-5600, 55 GB/s)
-under strict 0-SSD caps (VRAM <= 14.50 GiB, RAM <= 25.50 GiB). Stdlib only.
+with headless defaults of 15.50 GiB VRAM and 25.50 GiB RAM.
+Use --vram-cap-gib 15 when the card drives the display. Stdlib only.
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ from typing import Any, Mapping, Sequence
 MIB_PER_GIB: float = 1024.0
 GIB_TO_GB: float = (1024.0 ** 3) / 1e9
 
-VRAM_HARD_CAP_GIB: float = 14.50
+VRAM_HARD_CAP_GIB: float = 15.50
 VRAM_HARD_CAP_MIB: float = VRAM_HARD_CAP_GIB * MIB_PER_GIB
 TOTAL_SYSTEM_RAM_GIB: float = 32.00
 RAM_HARD_CAP_GIB: float = 25.50
@@ -577,7 +578,7 @@ def pack_model(
     strip_unused_embd: bool = True, q6_q8_packed: bool = False, statetier_int8: bool = True,
     fr_spec_48k: bool = True, checkpoints: int = DEFAULT_CHECKPOINTS, strict_kld_gate: bool = False,
 ) -> PackVerdict:
-    """Pack any dense or MoE model into RX 7800 XT VRAM (<=14.50 GiB) + RAM (<=25.50 GiB)."""
+    """Place a dense or MoE model within the specified VRAM and RAM limits."""
     if not isinstance(quant, str) or not quant.strip():
         raise ValueError(f"Unknown quant {quant!r} for {spec.key}. Available: {sorted(spec.quants)}")
     if isinstance(ctx_tokens, bool) or ctx_tokens <= 0:
@@ -686,7 +687,7 @@ def pack_model(
     vram_ok = vram_used_gib <= hw.vram_cap_gib + 1e-6
     if spec.is_moe and moe_pin.pinned_slots == 0:
         vram_ok = False
-        violations.append("ZERO_MOE_EXPERTS_IN_VRAM: Non-expert core + runtime exceeds 14.50 GiB VRAM cap.")
+        violations.append(f"ZERO_MOE_EXPERTS_IN_VRAM: No expert fits within the {hw.vram_cap_gib:.2f} GiB VRAM cap.")
     if not vram_ok:
         violations.append(f"VRAM_CAP_EXCEEDED: {vram_used_gib:.2f} GiB > {hw.vram_cap_gib:.2f} GiB cap.")
     ram_ok = ram_used_gib <= hw.ram_cap_gib + 1e-6
@@ -776,7 +777,7 @@ def _format_human(v: PackVerdict) -> str:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Model-Agnostic 14.50 GiB VRAM / 25.50 GiB RAM 0-SSD Auto-Packer for RX 7800 XT")
+    p = argparse.ArgumentParser(description="RX 7800 XT 0-SSD auto-packer. Use --vram-cap-gib 15 for display mode.")
     p.add_argument("--model", choices=sorted(MODEL_CATALOG), default="qwen4-35b-a3b")
     p.add_argument("--quant", default=None, help="Model quant (omit with --matrix to sweep all quants)")
     p.add_argument("--ple", default=None, help="PLE quant (Q4, Q5_1, Q8_0, or none)")

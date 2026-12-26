@@ -104,6 +104,7 @@ verify_greedy_fused_w32_kernel(const float* __restrict__ logits,
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
+    if (!logits || !win_ids || !out || V <= 0 || N <= 0 || N > kMaxSmallBatchN) return;
     const int V4   = V >> 2;
 
     for (int r = 0; r < N; ++r) {
@@ -227,6 +228,8 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
     __shared__ int32_t sh_mask;
     __shared__ int32_t sh_done;
 
+    if (!target_logits || !win_ids || !out || V <= 0 || N <= 0 || N > kMaxSmallBatchN) return;
+    if (!isfinite(sp.temperature) || sp.temperature <= 0.0f) return;
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;

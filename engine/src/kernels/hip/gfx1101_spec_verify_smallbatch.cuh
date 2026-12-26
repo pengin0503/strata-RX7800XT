@@ -68,36 +68,56 @@ struct GuardrailStatus {
 /// probability gating is active so `STRATA_SPEC_PROB_GATE=top` is verified.
 inline GuardrailStatus check_guardrails(float tau = 0.0f) noexcept {
     GuardrailStatus st{};
-    const char* opt = std::getenv("STRATA_HIP_GFX1101_SPEC_VERIFY_SB");
-    const bool force_w32 = (opt != nullptr && std::strcmp(opt, "force") == 0);
-    if (!force_w32 && !(opt != nullptr && opt[0] == '1' && opt[1] == '\0')) {
+    struct GuardEnvCache {
+        bool enabled;
+        bool force_w32;
+        bool cond_graph;
+        bool dual_stream;
+        bool fast_prob;
+        bool async_launch;
+        bool bad_prob_gate;
+    };
+    static const GuardEnvCache kEnv = []() noexcept {
+        const char* opt = std::getenv("STRATA_HIP_GFX1101_SPEC_VERIFY_SB");
+        const bool fw = (opt != nullptr && std::strcmp(opt, "force") == 0);
+        const bool en = fw || (opt != nullptr && opt[0] == '1' && opt[1] == '\0');
+        const char* gate = std::getenv("STRATA_SPEC_PROB_GATE");
+        const bool bad_gate = (gate != nullptr && gate[0] != '\0' && std::strcmp(gate, "top") != 0);
+        return GuardEnvCache{
+            en, fw,
+            env_is_nonzero("STRATA_MTP_COND_GRAPH"),
+            env_is_nonzero("STRATA_MTP_DUAL_STREAM"),
+            env_is_nonzero("STRATA_MTP_FAST_PROB_SAMPLE"),
+            env_is_nonzero("STRATA_VERIFY_ASYNC_LAUNCH"),
+            bad_gate,
+        };
+    }();
+    const bool force_w32 = kEnv.force_w32;
+    if (!kEnv.enabled) {
         st.reason = "STRATA_HIP_GFX1101_SPEC_VERIFY_SB is OFF (default)";
         return st;
     }
 
     // PR #8737 hard prohibitions on Win11 HIP:
-    if (env_is_nonzero("STRATA_MTP_COND_GRAPH")) {
+    if (kEnv.cond_graph) {
         st.reason = "blocked: STRATA_MTP_COND_GRAPH forbidden on Win11 HIP (PR #8737)";
         return st;
     }
-    if (env_is_nonzero("STRATA_MTP_DUAL_STREAM")) {
+    if (kEnv.dual_stream) {
         st.reason = "blocked: STRATA_MTP_DUAL_STREAM forbidden on Win11 HIP (PR #8737)";
         return st;
     }
-    if (env_is_nonzero("STRATA_MTP_FAST_PROB_SAMPLE")) {
+    if (kEnv.fast_prob) {
         st.reason = "blocked: STRATA_MTP_FAST_PROB_SAMPLE CUDA-only path forbidden (PR #8737)";
         return st;
     }
-    if (env_is_nonzero("STRATA_VERIFY_ASYNC_LAUNCH")) {
+    if (kEnv.async_launch) {
         st.reason = "blocked: STRATA_VERIFY_ASYNC_LAUNCH must be 0 on Win11 HIP (PR #8737)";
         return st;
     }
-    if (tau > 0.0f) {
-        const char* gate = std::getenv("STRATA_SPEC_PROB_GATE");
-        if (gate != nullptr && gate[0] != '\0' && std::strcmp(gate, "top") != 0) {
-            st.reason = "blocked: STRATA_SPEC_PROB_GATE must be 'top' when tau > 0 (PR #8737)";
-            return st;
-        }
+    if (tau > 0.0f && kEnv.bad_prob_gate) {
+        st.reason = "blocked: STRATA_SPEC_PROB_GATE must be 'top' when tau > 0 (PR #8737)";
+        return st;
     }
     st.guardrails_ok = true;
 
@@ -161,18 +181,24 @@ inline bool smallbatch_verify_enabled(float tau = 0.0f) noexcept {
 }
 
 inline bool swift_tree_spec_enabled() noexcept {
-    const char* v = std::getenv("STRATA_SWIFT_TREE_SPEC");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    static const bool cached = []() noexcept {
+        const char* v = std::getenv("STRATA_SWIFT_TREE_SPEC");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return cached;
 }
 
 inline int swift_tree_max_nodes(int fallback = 16) noexcept {
-    const int fb = (fallback < 1) ? 1 : (fallback > 64 ? 64 : fallback);
-    const char* v = std::getenv("STRATA_SWIFT_TREE_MAX_NODES");
-    if (v == nullptr || v[0] == '\0') return fb;
-    char* end = nullptr;
-    const long long parsed = std::strtoll(v, &end, 10);
-    if (end == v || *end != '\0' || parsed <= 0) return fb;
-    return (parsed > 64) ? 64 : static_cast<int>(parsed);
+    static const int kParsed = []() noexcept {
+        const char* v = std::getenv("STRATA_SWIFT_TREE_MAX_NODES");
+        if (v == nullptr || v[0] == '\0') return -1;
+        char* end = nullptr;
+        const long long parsed = std::strtoll(v, &end, 10);
+        if (end == v || *end != '\0' || parsed <= 0) return -1;
+        return (parsed > 64) ? 64 : static_cast<int>(parsed);
+    }();
+    if (kParsed > 0) return kParsed;
+    return (fallback < 1) ? 1 : (fallback > 64 ? 64 : fallback);
 }
 
 // ============================================================================

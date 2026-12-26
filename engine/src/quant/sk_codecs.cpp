@@ -469,7 +469,8 @@ struct SkHeader {
 inline SkHeader load_sk_header(const uint8_t* blk) noexcept {
     uint16_t d_bits = 0;
     std::memcpy(&d_bits, blk, 2);
-    return SkHeader{fp16_to_fp32(d_bits), blk + 2, blk + 6};
+    const float d = fp16_to_fp32(d_bits);
+    return SkHeader{std::isfinite(d) ? d : 0.0f, blk + 2, blk + 6};
 }
 
 inline bool is_signed_sk(SkCode code) noexcept {

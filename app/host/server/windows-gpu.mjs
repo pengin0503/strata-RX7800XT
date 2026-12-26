@@ -45,7 +45,7 @@ export function isRx7800Xt(nameOrDevice) {
  * and returns 15872 MiB (headless) or 15360 MiB (display) when platform === 'linux'.
  */
 export function rx7800xtSafeHipCapMib({ platform, displayAttachedOnDgpu, env } = {}) {
-  if (String(platform ?? '').trim().toLowerCase() !== 'linux') {
+  if (String(platform ?? process.platform).trim().toLowerCase() !== 'linux') {
     return RX_7800_XT_SAFE_HIP_CAP_MIB;
   }
   if (typeof displayAttachedOnDgpu === 'boolean') {
@@ -58,16 +58,8 @@ export function rx7800xtSafeHipCapMib({ platform, displayAttachedOnDgpu, env } =
   if (dgpuDisplay === '1' || dgpuDisplay === 'true' || dgpuDisplay === 'yes' || dgpuDisplay === 'on') {
     return RX_7800_XT_LINUX_DISPLAY_SAFE_HIP_CAP_MIB;
   }
-  if (dgpuDisplay === '0' || dgpuDisplay === 'false' || dgpuDisplay === 'no' || dgpuDisplay === 'off') {
-    return RX_7800_XT_LINUX_HEADLESS_SAFE_HIP_CAP_MIB;
-  }
-  const hasDisplay = Boolean(
-    (safeEnv.DISPLAY !== undefined && safeEnv.DISPLAY !== null && String(safeEnv.DISPLAY).trim() !== '') ||
-    (safeEnv.WAYLAND_DISPLAY !== undefined && safeEnv.WAYLAND_DISPLAY !== null && String(safeEnv.WAYLAND_DISPLAY).trim() !== ''),
-  );
-  return hasDisplay
-    ? RX_7800_XT_LINUX_DISPLAY_SAFE_HIP_CAP_MIB
-    : RX_7800_XT_LINUX_HEADLESS_SAFE_HIP_CAP_MIB;
+  // Display runs on the iGPU on headless RX 7800 XT compute hosts; DISPLAY/WAYLAND_DISPLAY alone does not mean dGPU display output.
+  return RX_7800_XT_LINUX_HEADLESS_SAFE_HIP_CAP_MIB;
 }
 
 /**

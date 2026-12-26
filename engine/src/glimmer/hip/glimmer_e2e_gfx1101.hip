@@ -502,6 +502,11 @@ void qknorm_rope_kvstore_kernel(
     int apply_rope,
     float neg_log2_theta_div64,
     float eps) {
+  if (q == nullptr || k == nullptr || v == nullptr ||
+      q_norm == nullptr || k_norm == nullptr ||
+      k_cache == nullptr || v_cache == nullptr || kv_slot < 0) {
+    return;
+  }
   __shared__ float s_w[2];
   const int b = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);  // 0..63
@@ -513,9 +518,10 @@ void qknorm_rope_kvstore_kernel(
   float* vec = is_q ? (q + h * 128) : (k + h * 128);
   const float* nw = is_q ? q_norm : k_norm;
 
-  // Interleaved (GGML mode 0) pairs: (2*tid, 2*tid + 1)
+  // Target Q/K shares the KV cache with batched prefill and tree verification
+  // (is_neox=0). The draft has its own cache and a separate RoPE layout.
   const int d0 = tid * 2;
-  const int d1 = tid * 2 + 1;
+  const int d1 = d0 + 1;
   const float x0 = vec[d0];
   const float x1 = vec[d1];
   float ss = x0 * x0 + x1 * x1;
@@ -589,11 +595,15 @@ void gqa16_attn_gated_kernel(
   float l_loc = 0.0f;
   float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 
+  const int global_cap = (!is_swa && swa_cap < 0) ? -swa_cap : 0;
+  const int eff_t_end = (global_cap > 0 && t_end > global_cap) ? global_cap : t_end;
   int slot = t_start + warp;
   if (is_swa) {
     slot = swa_pow2 ? (slot & (swa_cap - 1)) : (slot % swa_cap);
+  } else if (global_cap > 0) {
+    slot = glimmer_global_store_slot(t_start + warp, swa_cap);
   }
-  for (int t = t_start + warp; t < t_end; t += 4) {
+  for (int t = t_start + warp; t < eff_t_end; t += 4) {
     const size_t base = (static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(kvh)) * 128ULL;
     const uint16_t* kc = k_cache + base;
     const uint16_t* vc = v_cache + base;
@@ -740,16 +750,26 @@ void lmhead_q4k_softcap_kernel(
     sum1 += b1;
   }
 
+  auto fast_softcap = [](float sc, float cap) __device__ -> float {
+    if (cap <= 0.0f) return sc;
+    const float u = sc / cap;
+    if (u >= 10.0f) return cap;
+    if (u <= -10.0f) return -cap;
+    const float e = strata::gfx1101::math::exp2_f32(-2.0f * u * 1.4426950408889634f);
+    return cap * (2.0f / (1.0f + e) - 1.0f);
+  };
   sum0 = wave32_sum(sum0);
   if (lane == 0) {
-    const float sc = sum0 * output_mult;
-    logits[row0] = (softcap > 0.0f) ? (softcap * tanhf(sc / softcap)) : sc;
+    const float sc_raw = sum0 * output_mult;
+    const float sc = isfinite(sc_raw) ? sc_raw : 0.0f;
+    logits[row0] = fast_softcap(sc, softcap);
   }
   if (has1) {
     sum1 = wave32_sum(sum1);
     if (lane == 0) {
-      const float sc = sum1 * output_mult;
-      logits[row1] = (softcap > 0.0f) ? (softcap * tanhf(sc / softcap)) : sc;
+      const float sc_raw = sum1 * output_mult;
+      const float sc = isfinite(sc_raw) ? sc_raw : 0.0f;
+      logits[row1] = fast_softcap(sc, softcap);
     }
   }
 }
@@ -919,6 +939,7 @@ void silu_mul_kernel(
 
 void launch_embd_q4k(
     const uint8_t* d_tok_embd_q4k, int32_t token_id, float* d_out, int H, hipStream_t stream) {
+  if (d_tok_embd_q4k == nullptr || d_out == nullptr || token_id < 0 || H <= 0 || ((H & 255) != 0)) return;
   hipLaunchKernelGGL(embd_q4k_kernel, dim3(1), dim3(256), 0, stream, d_tok_embd_q4k, token_id, d_out, H);
 }
 
@@ -946,7 +967,9 @@ void launch_embd_q8_0(
 
 void launch_lora_embd_f32(
     const float* d_lora_a, const float* d_lora_b, int32_t token_id, float scale,
-    float* d_out, int H, int /*V*/, int rank, hipStream_t stream) {
+    float* d_out, int H, int V, int rank, hipStream_t stream) {
+  if (d_lora_a == nullptr || d_lora_b == nullptr || d_out == nullptr ||
+      H <= 0 || rank <= 0 || token_id < 0 || (V > 0 && token_id >= V)) return;
   const int blocks = (H + 255) / 256;
   hipLaunchKernelGGL(lora_embd_f32_kernel, dim3(blocks), dim3(256), 0, stream,
                      d_lora_a, d_lora_b, token_id, scale, d_out, H, rank);
@@ -1005,6 +1028,7 @@ void launch_gqa16_attn_gated(
 void launch_lmhead_q4k_softcap(
     const uint8_t* d_w_q4k, const float* d_x, float* d_logits, int V, int K,
     float output_mult, float softcap, hipStream_t stream) {
+  if (V <= 0 || K <= 0 || d_w_q4k == nullptr || d_x == nullptr || d_logits == nullptr) return;
   const int blocks = (V + 7) / 8;
   hipLaunchKernelGGL(lmhead_q4k_softcap_kernel, dim3(blocks), dim3(128), 0, stream,
                      d_w_q4k, d_x, d_logits, V, K, output_mult, softcap);
@@ -1018,6 +1042,10 @@ void launch_argmax_f32(
 void launch_lora_add_f32(
     const float* d_a, const float* d_b, const float* d_x, float* d_tmp, float* d_y,
     int in_dim, int out_dim, int rank, float scale, hipStream_t stream) {
+  if (in_dim <= 0 || out_dim <= 0 || rank <= 0 ||
+      d_a == nullptr || d_b == nullptr || d_x == nullptr || d_tmp == nullptr || d_y == nullptr) {
+    return;
+  }
   hipLaunchKernelGGL(lora_stage1_f32_kernel, dim3(rank), dim3(256), 0, stream, d_a, d_x, d_tmp, in_dim, rank);
   const int blocks = (out_dim + 255) / 256;
   hipLaunchKernelGGL(lora_stage2_f32_kernel, dim3(blocks), dim3(256), 0, stream, d_b, d_tmp, d_y, out_dim, rank, scale);
@@ -1026,6 +1054,10 @@ void launch_lora_add_f32(
 void launch_lora_add_f16(
     const uint16_t* d_a, const uint16_t* d_b, const float* d_x, float* d_tmp, float* d_y,
     int in_dim, int out_dim, int rank, float scale, hipStream_t stream) {
+  if (in_dim <= 0 || out_dim <= 0 || rank <= 0 ||
+      d_a == nullptr || d_b == nullptr || d_x == nullptr || d_tmp == nullptr || d_y == nullptr) {
+    return;
+  }
   hipLaunchKernelGGL(lora_stage1_f16_kernel, dim3(rank), dim3(256), 0, stream, d_a, d_x, d_tmp, in_dim, rank);
   const int blocks = (out_dim + 255) / 256;
   hipLaunchKernelGGL(lora_stage2_f16_kernel, dim3(blocks), dim3(256), 0, stream, d_b, d_tmp, d_y, out_dim, rank, scale);
@@ -1407,7 +1439,8 @@ __device__ __forceinline__ float q4k_w5_sub32_lane(
   } else {
 #pragma unroll
     for (int q = 0; q < 8; ++q) {
-      const uint32_t q4 = fast_ld_u32_align4(qp + q * 4);
+      uint32_t q4 = 0U;
+      __builtin_memcpy(&q4, qp + q * 4, sizeof(uint32_t));
       const uint32_t w4 = is_hi ? ((q4 >> 4U) & 0x0F0F0F0FU) : (q4 & 0x0F0F0F0FU);
       sumi = rdna3_sudot4_su(x_qs[q], w4, sumi);
     }
@@ -1454,16 +1487,26 @@ void lmhead_q4k_q8_1_softcap_kernel(
     }
   }
 
+  auto fast_softcap = [](float sc, float cap) __device__ -> float {
+    if (cap <= 0.0f) return sc;
+    const float u = sc / cap;
+    if (u >= 10.0f) return cap;
+    if (u <= -10.0f) return -cap;
+    const float e = strata::gfx1101::math::exp2_f32(-2.0f * u * 1.4426950408889634f);
+    return cap * (2.0f / (1.0f + e) - 1.0f);
+  };
   sum0 = wave32_sum(sum0);
   if (lane == 0) {
-    const float sc = sum0 * output_mult;
-    logits[row0] = (softcap > 0.0f) ? (softcap * tanhf(sc / softcap)) : sc;
+    const float sc_raw = sum0 * output_mult;
+    const float sc = isfinite(sc_raw) ? sc_raw : 0.0f;
+    logits[row0] = fast_softcap(sc, softcap);
   }
   if (has1) {
     sum1 = wave32_sum(sum1);
     if (lane == 0) {
-      const float sc = sum1 * output_mult;
-      logits[row1] = (softcap > 0.0f) ? (softcap * tanhf(sc / softcap)) : sc;
+      const float sc_raw = sum1 * output_mult;
+      const float sc = isfinite(sc_raw) ? sc_raw : 0.0f;
+      logits[row1] = fast_softcap(sc, softcap);
     }
   }
 }
@@ -1482,6 +1525,7 @@ void launch_quantize_f32_to_q8_1(
 void launch_rmsnorm_q8_1(
     const float* d_in, const float* d_w, float* d_out_f32, uint8_t* d_out_q8_1,
     int H, float eps, hipStream_t stream) {
+  if (!d_in || !d_w || (!d_out_f32 && !d_out_q8_1) || H <= 0) return;
   hipLaunchKernelGGL(rmsnorm_q8_1_kernel, dim3(1), dim3(256), 0, stream,
                      d_in, d_w, d_out_f32, reinterpret_cast<block_q8_1_e2e*>(d_out_q8_1), H, eps);
 }
@@ -1489,6 +1533,7 @@ void launch_rmsnorm_q8_1(
 void launch_post_norm_res_next_norm_q8_1(
     float* d_res, const float* d_sub, const float* d_w_post, const float* d_w_next,
     float* d_norm_f32, uint8_t* d_norm_q8_1, int H, float eps_post, float eps_next, hipStream_t stream) {
+  if (!d_res || !d_sub || !d_w_post || !d_w_next || H <= 0) return;
   hipLaunchKernelGGL(post_norm_res_next_norm_q8_1_kernel, dim3(1), dim3(256), 0, stream,
                      d_res, d_sub, d_w_post, d_w_next, d_norm_f32,
                      reinterpret_cast<block_q8_1_e2e*>(d_norm_q8_1), H, eps_post, eps_next);
@@ -1496,6 +1541,7 @@ void launch_post_norm_res_next_norm_q8_1(
 
 void launch_gemv_iq3xxs_q8_1(
     const uint8_t* d_w_iq3xxs, const uint8_t* d_xq8_1, float* d_y, int N, int K, hipStream_t stream) {
+  if (N <= 0 || K <= 0 || d_w_iq3xxs == nullptr || d_xq8_1 == nullptr || d_y == nullptr) return;
   const int blocks = (N + 7) / 8;
   hipLaunchKernelGGL(gemv_iq3xxs_q8_1_kernel, dim3(blocks), dim3(128), 0, stream,
                      d_w_iq3xxs, reinterpret_cast<const block_q8_1_e2e*>(d_xq8_1), d_y, N, K);
@@ -1504,6 +1550,10 @@ void launch_gemv_iq3xxs_q8_1(
 void launch_gemv_iq3xxs_q8_1_fused_gate_up_silu(
     const uint8_t* d_w_gate_iq3xxs, const uint8_t* d_w_up_iq3xxs,
     const uint8_t* d_xq8_1, float* d_out_f32, uint8_t* d_out_q8_1, int N, int K, hipStream_t stream) {
+  if (N <= 0 || K <= 0 || d_w_gate_iq3xxs == nullptr || d_w_up_iq3xxs == nullptr ||
+      d_xq8_1 == nullptr || d_out_f32 == nullptr) {
+    return;
+  }
   const int blocks = (N + 3) / 4;
   hipLaunchKernelGGL(gemv_iq3xxs_q8_1_fused_gate_up_silu_kernel, dim3(blocks), dim3(128), 0, stream,
                      d_w_gate_iq3xxs, d_w_up_iq3xxs, reinterpret_cast<const block_q8_1_e2e*>(d_xq8_1),
@@ -1516,6 +1566,10 @@ void launch_gemv_iq3xxs_q8_1_fused_gate_up_silu(
 void launch_gemv_q8_0_q8_1_fused_kv(
     const uint8_t* d_wk_q8_0, const uint8_t* d_wv_q8_0, const uint8_t* d_xq8_1,
     float* d_k, float* d_v, int N_kv, int K, hipStream_t stream) {
+  if (N_kv <= 0 || K <= 0 || d_wk_q8_0 == nullptr || d_wv_q8_0 == nullptr ||
+      d_xq8_1 == nullptr || d_k == nullptr || d_v == nullptr) {
+    return;
+  }
   hipLaunchKernelGGL(gemv_q8_0_q8_1_fused_kv_kernel, dim3(N_kv * 2), dim3(128), 0, stream,
                      d_wk_q8_0, d_wv_q8_0, reinterpret_cast<const block_q8_1_e2e*>(d_xq8_1),
                      d_k, d_v, N_kv, K);
@@ -1632,6 +1686,7 @@ void gemv_q8_0_fused_kv_f32_kernel(
 void launch_post_norm_res_next_norm_f32(
     float* d_res, const float* d_sub, const float* d_w_post, const float* d_w_next,
     float* d_norm_out, int H, float eps_post, float eps_next, hipStream_t stream) {
+  if (!d_res || !d_sub || !d_w_post || !d_w_next || !d_norm_out || H <= 0 || H > 6656) return;
   hipLaunchKernelGGL(post_norm_res_next_norm_f32_kernel, dim3(1), dim3(256), 0, stream,
                      d_res, d_sub, d_w_post, d_w_next, d_norm_out, H, eps_post, eps_next);
 }
@@ -1639,6 +1694,7 @@ void launch_post_norm_res_next_norm_f32(
 void launch_gemv_q8_0_fused_kv_f32(
     const uint8_t* d_wk_q8_0, const uint8_t* d_wv_q8_0, const float* d_x,
     float* d_k, float* d_v, int N_kv, int K, hipStream_t stream) {
+  if (!d_wk_q8_0 || !d_wv_q8_0 || !d_x || !d_k || !d_v || N_kv <= 0 || K <= 0) return;
   hipLaunchKernelGGL(gemv_q8_0_fused_kv_f32_kernel, dim3(N_kv * 2), dim3(128), 0, stream,
                      d_wk_q8_0, d_wv_q8_0, d_x, d_k, d_v, N_kv, K);
 }
@@ -1646,6 +1702,7 @@ void launch_gemv_q8_0_fused_kv_f32(
 void launch_lmhead_q4k_q8_1_softcap(
     const uint8_t* d_w_q4k, const uint8_t* d_xq8_1, float* d_logits, int V, int K,
     float output_mult, float softcap, hipStream_t stream) {
+  if (!d_w_q4k || !d_xq8_1 || !d_logits || V <= 0 || K <= 0) return;
   const int blocks = (V + 7) / 8;
   hipLaunchKernelGGL(lmhead_q4k_q8_1_softcap_kernel, dim3(blocks), dim3(128), 0, stream,
                      d_w_q4k, reinterpret_cast<const block_q8_1_e2e*>(d_xq8_1),
@@ -1901,7 +1958,7 @@ void gemv_iq3xxs_fdot2_fused_gate_up_silu_kernel(
 }  // namespace
 
 void launch_f32_to_f16(const float* d_in, uint16_t* d_out, int N, hipStream_t stream) {
-  if (N <= 0) return;
+  if (!d_in || !d_out || N <= 0) return;
   const int pairs = (N + 1) / 2;
   const int blocks = (pairs + 255) / 256;
   hipLaunchKernelGGL(f32_to_f16_kernel, dim3(blocks), dim3(256), 0, stream, d_in, d_out, N);
@@ -1910,6 +1967,7 @@ void launch_f32_to_f16(const float* d_in, uint16_t* d_out, int N, hipStream_t st
 void launch_post_norm_res_next_norm_f16(
     float* d_res, const float* d_sub, const float* d_w_post, const float* d_w_next,
     float* d_norm_f32, uint16_t* d_norm_f16, int H, float eps_post, float eps_next, hipStream_t stream) {
+  if (!d_res || !d_sub || !d_w_post || !d_w_next || H <= 0 || H > 6656) return;
   hipLaunchKernelGGL(post_norm_res_next_norm_f16_kernel, dim3(1), dim3(256), 0, stream,
                      d_res, d_sub, d_w_post, d_w_next, d_norm_f32, d_norm_f16, H, eps_post, eps_next);
 }
@@ -2083,8 +2141,9 @@ void qknorm_rope_kvstore_indirect_kernel(
   float* vec = is_q ? (q + h * 128) : (k + h * 128);
   const float* nw = is_q ? q_norm : k_norm;
 
+  // A scalar tail must continue the same interleaved target cache as PF64.
   const int d0 = tid * 2;
-  const int d1 = tid * 2 + 1;
+  const int d1 = d0 + 1;
   const float x0 = vec[d0];
   const float x1 = vec[d1];
   float ss = x0 * x0 + x1 * x1;
@@ -2155,12 +2214,16 @@ void gqa16_attn_gated_indirect_kernel(
   float l_loc = 0.0f;
   float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 
+  const bool is_global_ring = (!is_swa && swa_cap < 0);
+  const int global_ring_cap = is_global_ring ? (-swa_cap) : 0;
+  const int eff_t_end = (is_global_ring && t_end > global_ring_cap) ? global_ring_cap : t_end;
   int slot = t_start + warp;
   if (is_swa) {
     slot = swa_pow2 ? (slot & (swa_cap - 1)) : (slot % swa_cap);
   }
-  for (int t = t_start + warp; t < t_end; t += 4) {
-    const size_t base = (static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(kvh)) * 128ULL;
+  for (int t = t_start + warp; t < eff_t_end; t += 4) {
+    const int cur_slot = is_global_ring ? glimmer_global_store_slot(t, swa_cap) : slot;
+    const size_t base = (static_cast<size_t>(cur_slot) * 2ULL + static_cast<size_t>(kvh)) * 128ULL;
     const uint16_t* kc = k_cache + base;
     const uint16_t* vc = v_cache + base;
 
@@ -2244,6 +2307,8 @@ void gqa16_attn_gated_indirect_kernel(
 
 void launch_embd_q4k_indirect(
     const uint8_t* d_tok_embd_q4k, const StepStateDev* d_state, float* d_out, int H, hipStream_t stream) {
+  if (d_tok_embd_q4k == nullptr || d_state == nullptr || d_out == nullptr ||
+      H <= 0 || ((H & 255) != 0)) return;
   hipLaunchKernelGGL(embd_q4k_indirect_kernel, dim3(1), dim3(256), 0, stream, d_tok_embd_q4k, d_state, d_out, H);
 }
 
@@ -2273,6 +2338,8 @@ void launch_embd_q8_0_indirect(
 void launch_lora_embd_f32_indirect(
     const float* d_lora_a, const float* d_lora_b, const StepStateDev* d_state, float scale,
     float* d_out, int H, int /*V*/, int rank, hipStream_t stream) {
+  if (d_lora_a == nullptr || d_lora_b == nullptr || d_state == nullptr || d_out == nullptr ||
+      H <= 0 || rank <= 0) return;
   const int blocks = (H + 255) / 256;
   hipLaunchKernelGGL(lora_embd_f32_indirect_kernel, dim3(blocks), dim3(256), 0, stream,
                      d_lora_a, d_lora_b, d_state, scale, d_out, H, rank);
@@ -2282,6 +2349,8 @@ void launch_qknorm_rope_kvstore_indirect(
     float* d_q, float* d_k, const float* d_v, const float* d_q_norm, const float* d_k_norm,
     uint16_t* d_k_cache, uint16_t* d_v_cache, const StepStateDev* d_state,
     int is_swa, int swa_cap, float rope_theta, float eps, hipStream_t stream) {
+  if (!d_q || !d_k || !d_v || !d_q_norm || !d_k_norm || !d_k_cache || !d_v_cache || !d_state ||
+      (is_swa && swa_cap <= 0)) return;
   const float neg_log2_theta_div64 = (is_swa && rope_theta > 0.0f) ? (-log2f(rope_theta) * (1.0f / 64.0f)) : 0.0f;
   hipLaunchKernelGGL(qknorm_rope_kvstore_indirect_kernel, dim3(34), dim3(64), 0, stream,
                      d_q, d_k, d_v, d_q_norm, d_k_norm, d_k_cache, d_v_cache,
@@ -2291,6 +2360,8 @@ void launch_qknorm_rope_kvstore_indirect(
 void launch_gqa16_attn_gated_indirect(
     const float* d_q, const float* d_gate, const uint16_t* d_k_cache, const uint16_t* d_v_cache,
     float* d_out, const StepStateDev* d_state, int is_swa, int swa_window, int swa_cap, hipStream_t stream) {
+  if (!d_q || !d_gate || !d_k_cache || !d_v_cache || !d_out || !d_state ||
+      (is_swa && (swa_window <= 0 || swa_cap < swa_window))) return;
   hipLaunchKernelGGL(gqa16_attn_gated_indirect_kernel, dim3(32), dim3(128), 0, stream,
                      d_q, d_gate, d_k_cache, d_v_cache, d_out, d_state, is_swa, swa_window, swa_cap);
 }

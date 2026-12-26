@@ -79,7 +79,8 @@ MtpProf g_mp;
 // STRATA_VERIFY_NODES=1 also lists the draft graphs' nodes (kernel names on ROCm HIP Linux and CUDA)
 void mtp_list_nodes(cudaGraph_t graph, const char* what) {
 #if defined(STRATA_USE_HIP)
-    if (std::getenv("STRATA_VERIFY_NODES") == nullptr || graph == nullptr) return;
+    static const bool list_nodes = std::getenv("STRATA_VERIFY_NODES") != nullptr;
+    if (!list_nodes || graph == nullptr) return;
     size_t nn = 0;
     if (hipGraphGetNodes(graph, nullptr, &nn) != hipSuccess) return;
     std::vector<hipGraphNode_t> nodes(nn);
@@ -105,7 +106,8 @@ void mtp_list_nodes(cudaGraph_t graph, const char* what) {
     for (auto& k : kinds) std::fprintf(stderr, "\n %4d x %.110s", k.second, k.first.c_str());
     std::fprintf(stderr, "\n");
 #elif !defined(STRATA_GPU_METAL)
-    if (std::getenv("STRATA_VERIFY_NODES") == nullptr || graph == nullptr) return;
+    static const bool list_nodes = std::getenv("STRATA_VERIFY_NODES") != nullptr;
+    if (!list_nodes || graph == nullptr) return;
     size_t nn = 0;
     if (cudaGraphGetNodes(graph, nullptr, &nn) != cudaSuccess) return;
     std::vector<cudaGraphNode_t> nodes(nn);
@@ -529,7 +531,7 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
             // The native routed path already quantized this exact mixed_
             // vector. Its read-only input is live on this stream; an early
             // side-branch must never consume this step's not-yet-made input.
-            const char* mode = std::getenv("STRATA_MTP_SHARE_Q81");
+            static const char* const mode = std::getenv("STRATA_MTP_SHARE_Q81");
             if (flow.reuse_q8(native_experts_, branch_on)) nsw.x_q8_1 = hit_xq_;
             else if (mtp_reuse_routed_q81(mode, native_experts_, q8_mlp, branch_on)) {
                 nsw.x_q8_1 = hit_xq_;
@@ -605,7 +607,7 @@ bool MtpDrafter::record_rest(int step_row, MtpRowFlow flow, cudaStream_t cs, std
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
 #if defined(STRATA_USE_HIP)
         if (dhead_q4_packed_ && !coupled_rec_ && !top2_env() && mtp_q4_fused_argmax_on()) {
-            const char* order_flag = std::getenv("STRATA_MTP_Q4_ORDERED");
+            static const char* const order_flag = std::getenv("STRATA_MTP_Q4_ORDERED");
             const bool only_ids = draft_ids_only();
             const bool ordered = !only_ids && sub && dvocab_ != nullptr && mtp_q4_packed::ordered_eligible(order_flag, (int) nv, T);
             if (ordered) {

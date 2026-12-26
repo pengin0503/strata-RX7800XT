@@ -71,7 +71,8 @@ static_assert(kLdsBytes == 0U, "LDS must be 0 B");
 }
 
 [[nodiscard]] inline bool is_asm_df2_draft_w6_enabled() noexcept {
-    return parse_asm_df2_draft_w6_env(std::getenv("STRATA_GLIMMER_ASM_DF2_DRAFT_W6"));
+    static const bool s_enabled = parse_asm_df2_draft_w6_env(std::getenv("STRATA_GLIMMER_ASM_DF2_DRAFT_W6"));
+    return s_enabled;
 }
 
 // ============================================================================
@@ -206,7 +207,7 @@ GLIMMER_W6_DF2_INLINE void rdna3_vopd_rope_pair_f32(
         "v_dot4_i32_iu8 %5, %11, %4, %5"
         : "=&v"(shifted), "=&v"(even_b), "=&v"(odd_b),
           "=&v"(w_lo), "=&v"(w_hi), "+v"(acc)
-        : "v"(q_nibbles), "v"(mask), "v"(sel_lo), "v"(sel_hi),
+        : "v"(q_nibbles), "s"(mask), "s"(sel_lo), "s"(sel_hi),
           "v"(act_lo_i8x4), "v"(act_hi_i8x4));
     return acc;
 #else

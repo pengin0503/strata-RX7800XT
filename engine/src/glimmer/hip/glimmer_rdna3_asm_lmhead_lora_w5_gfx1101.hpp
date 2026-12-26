@@ -80,7 +80,9 @@ inline constexpr std::size_t kScratchBytes = 0u;
 }
 
 [[nodiscard]] inline bool asm_lmhead_lora_w5_enabled() noexcept {
-    return parse_asm_lmhead_lora_w5_env(std::getenv("STRATA_GLIMMER_ASM_LMHEAD_LORA_W5"));
+    static const bool cached =
+        parse_asm_lmhead_lora_w5_env(std::getenv("STRATA_GLIMMER_ASM_LMHEAD_LORA_W5"));
+    return cached;
 }
 
 // ============================================================================
@@ -110,7 +112,7 @@ inline constexpr std::size_t kScratchBytes = 0u;
         "v_rcp_f32 %0, %0\n\t"
         "v_fma_f32 %0, %0, %3, %4\n\t"
         : "=&v"(tmp)
-        : "v"(xc), "s"(log2e_over_10), "s"(neg40), "s"(pos20)
+        : "v"(xc), "s"(log2e_over_10), "s"(neg40), "v"(pos20)
     );
     return tmp;
 #else

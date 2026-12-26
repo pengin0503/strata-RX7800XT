@@ -43,7 +43,7 @@ SCALAR_FMT = {
 
 GGML_TYPE_FP8_E4M3 = 38
 GGML_TYPE_FP8_E5M2 = 39
-SAFE_HIP_CAP_GIB = 14.50
+SAFE_HIP_CAP_GIB = 15.50
 USABLE_RAM_GIB = 25.50
 GDN_STATE_27B_GIB = 0.146
 RUNTIME_SCRATCH_GIB = 0.700
@@ -393,7 +393,7 @@ def plan_qwen4_27b_vram(
         ram_used = 1.50 + kv_size + plamo_ram
     else:
         mode = "PARTIAL_LAYER_SPLIT_DDR5_ZERO_SSD"
-        vram_used = min(SAFE_HIP_CAP_GIB, 13.42)
+        vram_used = min(SAFE_HIP_CAP_GIB, 14.42)
         ram_used = 1.50 + (weights_gib + fixed_vram - vram_used) + kv_size + plamo_ram
 
     zero_ssd = (vram_used <= SAFE_HIP_CAP_GIB) and (ram_used <= USABLE_RAM_GIB)

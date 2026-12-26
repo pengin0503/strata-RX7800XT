@@ -17,6 +17,7 @@
 // ============================================================================
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -40,23 +41,37 @@ inline constexpr uint64_t kMaxPcacheBudgetBytes = 8ULL * kGiB;  // Wave s11p65: 
 
 // Default-ON kill-switch: returns true unless STRATA_GLIMMER_W9_SSE_PCACHE_4G == "0".
 [[nodiscard]] inline bool env_sse_pcache_4g_enabled() noexcept {
-  const char* val = std::getenv(kEnvSsePcache4G);
-  if (val == nullptr || val[0] == '\0') {
-    return true;
-  }
-  return !(val[0] == '0' && val[1] == '\0');
+  static const bool enabled = []() noexcept {
+    const char* val = std::getenv(kEnvSsePcache4G);
+    if (val == nullptr || val[0] == '\0') {
+      return true;
+    }
+    return !(val[0] == '0' && val[1] == '\0');
+  }();
+  return enabled;
 }
 
 // Wave s11p65: Configurable DDR5 prompt/radix cache budget clamped to [1 GiB, 8 GiB] for 32 GiB RAM.
 [[nodiscard]] inline uint64_t env_pcache_budget_bytes() noexcept {
-  const char* val = std::getenv(kEnvPcacheBudgetMib);
-  if (val == nullptr || val[0] == '\0') {
-    return env_sse_pcache_4g_enabled() ? kDefaultPcacheBudgetBytes : kMinPcacheBudgetBytes;
-  }
-  const long long mib = std::atoll(val);
-  if (mib <= 0) return kDefaultPcacheBudgetBytes;
-  const uint64_t bytes = static_cast<uint64_t>(mib) * kMiB;
-  return std::clamp<uint64_t>(bytes, kMinPcacheBudgetBytes, kMaxPcacheBudgetBytes);
+  static const uint64_t budget = []() noexcept {
+    const char* val = std::getenv(kEnvPcacheBudgetMib);
+    if (val == nullptr || val[0] == '\0' || val[0] == '-') {
+      return env_sse_pcache_4g_enabled() ? kDefaultPcacheBudgetBytes : kMinPcacheBudgetBytes;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long mib = std::strtoull(val, &end, 10);
+    if (errno == ERANGE) return kMaxPcacheBudgetBytes;
+    if (end == val || (end != nullptr && *end != '\0') || mib == 0ULL) {
+      return kDefaultPcacheBudgetBytes;
+    }
+    if (mib > std::numeric_limits<uint64_t>::max() / kMiB) {
+      return kMaxPcacheBudgetBytes;
+    }
+    const uint64_t bytes = static_cast<uint64_t>(mib) * kMiB;
+    return std::clamp<uint64_t>(bytes, kMinPcacheBudgetBytes, kMaxPcacheBudgetBytes);
+  }();
+  return budget;
 }
 
 // ============================================================================

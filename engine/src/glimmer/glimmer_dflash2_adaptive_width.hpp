@@ -37,8 +37,11 @@ struct AdaptiveWidthConfig {
 };
 
 [[nodiscard]] inline bool env_enabled() noexcept {
-  const char* e = std::getenv("STRATA_GLIMMER_ADAPTIVE_DRAFT_WIDTH");
-  return (e != nullptr && e[0] == '1' && e[1] == '\0');
+  static const bool cached = []() noexcept {
+    const char* e = std::getenv("STRATA_GLIMMER_ADAPTIVE_DRAFT_WIDTH");
+    return (e != nullptr && e[0] == '1' && e[1] == '\0');
+  }();
+  return cached;
 }
 
 [[nodiscard]] constexpr AdaptiveWidthConfig make_default_config(bool enabled = false) noexcept {

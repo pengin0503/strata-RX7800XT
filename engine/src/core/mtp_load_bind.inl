@@ -400,7 +400,14 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         const bool paired = pipeline && stage.init();
         // The Q4 projection converter still consumes all nine live Q8
         // matrices. Keep their full (possibly rebased) image in that case.
-        std::unique_ptr<uint8_t[]> blob(bounded_dense || pipeline ? nullptr : new uint8_t[(size_t) dense_bytes]);
+        std::unique_ptr<uint8_t[]> blob(bounded_dense || pipeline ? nullptr : new (std::nothrow) uint8_t[(size_t) dense_bytes]);
+        if (!bounded_dense && !pipeline && !blob) {
+            (void) cudaFree(dense_);
+            dense_ = nullptr;
+            dense_bytes_ = 0;
+            err = "mtp: dense staging allocation failed";
+            return false;
+        }
 #if !defined(_WIN32)
         uint64_t hint = bounded_dense || pipeline ? std::min<uint64_t>(dense_bytes, mtp_dense_io::kWindowBytes)
                                                  : dense_bytes;
@@ -504,7 +511,13 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             stage.release();  // free the pin budget before the draft KV window
         } else {
             const size_t cap = std::min<size_t>(bytes, 2 * mtp_dense_io::kWindowBytes);
-            std::unique_ptr<uint8_t[]> chunk(new uint8_t[cap]);
+            std::unique_ptr<uint8_t[]> chunk(new (std::nothrow) uint8_t[cap]);
+            if (!chunk) {
+                (void) cudaFree(experts_);
+                experts_ = nullptr;
+                err = "mtp: experts staging allocation failed";
+                return false;
+            }
             mtp_dense_io::Reader reader(f, nullptr);
             for (size_t off = 0; off < bytes;) {
                 const size_t n = (std::min)(cap, size_t(bytes - off));
@@ -1189,6 +1202,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             }
             dvocab_host_ = std::move(ids);   // retain upload source through every failure path
             auto rollback_draft_head = [&]() {
+                (void) mtp_stream_sync(cs_);
                 (void) cudaGetLastError();
                 if (dhead_) (void) cudaFree(dhead_);
                 if (dvocab_) (void) cudaFree(dvocab_);

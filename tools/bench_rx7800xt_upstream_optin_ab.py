@@ -735,7 +735,7 @@ def build_engine_command(
     extra_args: Sequence[str] = (),
 ) -> Tuple[str, ...]:
     """Construct the deterministic engine command line."""
-    is_mix = "mix" in Path(engine_path).name.lower() or model_path.lower().endswith(".mix")
+    is_mix = "mix" in Path(engine_path).name.lower() or model_path.lower().endswith((".mix", ".mix1"))
     cmd: List[str] = [engine_path]
     if is_mix:
         cmd.extend(["--mix", model_path])

@@ -76,7 +76,7 @@ struct LoaderImpl {
         buf = 0;
 #if defined(__linux__)
         if (!f.path().empty()) {
-            advise_fd = ::open(f.path().c_str(), O_RDONLY);
+            advise_fd = ::open(f.path().c_str(), O_RDONLY | O_CLOEXEC);
         }
 #endif
         return true;
@@ -522,25 +522,11 @@ static inline bool q4_model_swift_contracts_active_gfx1101(size_t num_layers) {
     static_assert(ps_w6::kScratchBytes == 0u && ps_w6::kLdsBytes == 0u && ps_w6::kWaveSize == 32u, "W6 persistent contract");
     static_assert(dm_w11::kScratchBytes == 0u && dm_w11::kLdsBytes == 0u && dm_w11::kWaveSize == 32, "W11 deferred MoE contract");
     static_assert(ge_w9::kScratchBytes == 0u && ge_w9::kExtraLdsBytes == 0u && ge_w9::kWaveSize == 32, "W9 GELU/fastmod contract");
-    const bool hg_on = hg_w4::swift_graph_guard_w4_enabled();
-    const bool ps_on = ps_w6::env_enabled();
-    const auto ps_layout = ps_w6::compute_single_slab_layout();
-    const bool dm_on = dm_w11::env_enabled();
-    const auto dm_stats = dm_w11::compute_deferred_moe_launch_stats(num_layers > 0 ? num_layers : dm_w11::kA3bLayers, dm_w11::kA3bHiddenDim, dm_on);
-    const bool ge_on = ge_w9::env_enabled();
-    const float ge_probe = ge_w9::rdna3_gelu_exact_w9(-6.0f, ge_on);
-    (void) ps_layout;
-    (void) dm_stats;
-    (void) ge_probe;
-    return hg_on || ps_on || dm_on || ge_on;
+    return hg_w4::swift_graph_guard_w4_enabled() || ps_w6::env_enabled() || dm_w11::env_enabled() || ge_w9::env_enabled();
 }
 #endif
 
 std::string GpuModel::report() const {
-#if defined(__HIP_PLATFORM_AMD__)
-    const bool swift_contracts_on = q4_model_swift_contracts_active_gfx1101(layers.size());
-    (void) swift_contracts_on;
-#endif
     char b[256];
     std::snprintf(b, sizeof b, "q4lite: trunk %.2f GiB, experts %.2f GiB, %zu layers, load %.1f s", trunk_bytes / 1073741824.0, expert_bytes / 1073741824.0, layers.size(), load_seconds);
     return b;

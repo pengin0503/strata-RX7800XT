@@ -321,10 +321,15 @@ struct ResidencyPlan {
       (req.lora == Residency::kGpuVram ? req.lora_bytes : 0ULL),
       (req.control_vector == Residency::kGpuVram ? req.control_vector_bytes : 0ULL));
 
-  // KLDQ-v4 already includes the IQ3_S embedding. Separate it before
-  // placing it or charging a user-selected replacement format.
+  // Most measured file sizes already cover the embedding. Only GSQ-RCO
+  // reports transformer bytes alone. KLDQ-v4 IQ3_S has a known included
+  // embedding, so it can be subtracted and placed independently.
   const uint64_t included = req.quant == WeightQuant::kKldqIq3S ? ModelParams::kEmbedIq3SBytes : 0ULL;
-  p.resolved_token_embd_bytes = req.token_embd_bytes ? req.token_embd_bytes : included;
+  const bool separate = req.quant == WeightQuant::kGsqRcoIq3Xxs ||
+                        req.quant == WeightQuant::kGsqRcoIq3S ||
+                        req.quant == WeightQuant::kGsqRcoIq2S;
+  const uint64_t default_embd = separate ? ModelParams::kEmbedBf16Bytes : included;
+  p.resolved_token_embd_bytes = req.token_embd_bytes ? req.token_embd_bytes : default_embd;
   const uint64_t total_weights = spec.measured_file_bytes - included;
   // Wave s11p62: usable_vram already subtracted hw.vram_reserve_bytes; only enforce an extra
   // safety_floor on kAuto when explicitly requested (> 0) to avoid double-counting hw.vram_reserve_bytes.
@@ -340,8 +345,11 @@ struct ResidencyPlan {
   if (req.global_kv == Residency::kAuto) {
     const uint64_t fixed_weights = req.token_embd == Residency::kGpuVram
         ? sat_add_u64(total_weights, p.resolved_token_embd_bytes) : total_weights;
-    const uint64_t needed_with_gpu_kv =
-        sat_add_u64(sat_add_u64(vram_base_no_glob_kv, p.kv_glob_bytes), fixed_weights);
+    const uint64_t fixed_vision =
+        req.vision == Residency::kGpuVram ? req.vision_bytes : 0ULL;
+    const uint64_t needed_with_gpu_kv = sat_add_u64(
+        sat_add_u64(sat_add_u64(vram_base_no_glob_kv, p.kv_glob_bytes), fixed_weights),
+        fixed_vision);
     if (needed_with_gpu_kv <= usable_vram &&
         (usable_vram - needed_with_gpu_kv) >= auto_floor) {
       eff_global_kv = Residency::kGpuVram;
@@ -614,6 +622,10 @@ struct AutoTuneProfile {
 }
 
 // Compile-time invariants (Phase 1 + Phase 2 + Phase 3 RX 7800 XT + RTX 3060 preserved)
+static_assert(plan_0ssd(kRx7800XtDesktop, PlanRequest{.quant = WeightQuant::kGsqRcoIq3S})
+                  .resolved_token_embd_bytes == ModelParams::kEmbedBf16Bytes);
+static_assert(plan_0ssd(kRx7800XtDesktop, PlanRequest{.quant = WeightQuant::kMagnitudeIq3Xxs})
+                  .resolved_token_embd_bytes == 0);
 static_assert(kv_bytes(39, 2048, KvFormat::kFp16) == 81788928ULL,
               "39 SWA layers x 2048 tokens FP16 must equal 78.00 MiB");
 static_assert(kv_bytes(39, 2048, KvFormat::kFp16) + kv_bytes(13, 32768, KvFormat::kQ8_0) == 299ULL * kMiB);

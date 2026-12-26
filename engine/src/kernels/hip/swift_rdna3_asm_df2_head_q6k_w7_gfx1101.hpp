@@ -74,9 +74,12 @@ inline constexpr float kLog2e = 1.44269504088896340736f;
 //   - "0" -> disabled.
 // ============================================================================
 inline bool env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_SWIFT_ASM_DF2_HEAD_W7");
-    if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '0' && v[1] == '\0');
+    static const bool cached = []() noexcept {
+        const char* v = std::getenv("STRATA_SWIFT_ASM_DF2_HEAD_W7");
+        if (v == nullptr || v[0] == '\0') return true;
+        return !(v[0] == '0' && v[1] == '\0');
+    }();
+    return cached;
 }
 
 // ============================================================================
@@ -305,6 +308,7 @@ STRATA_W7_DF2_HD void rdna3_vopd_dual_fmac_f32(
 /// in cancellation-safe FMA form:
 ///   y1 = y0 + 0.5 * y0 * (1 - (x * y0) * y0)
 STRATA_W7_DF2_HD float rdna3_rsq_f32_nr1(float x) noexcept {
+    if (!(x > 0.0f) || !std::isfinite(x)) return 0.0f;
     float y = 0.0f;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     asm volatile("v_rsq_f32 %0, %1" : "=v"(y) : "v"(x));
@@ -320,7 +324,8 @@ STRATA_W7_DF2_HD float rdna3_rsq_f32_nr1(float x) noexcept {
 /// `v_rcp_f32` on gfx1101 device.
 STRATA_W7_DF2_HD float rdna3_silu_f32(float x) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    const float scaled = -x * kLog2e;
+    if (!isfinite(x)) return 0.0f;
+    const float scaled = fminf(fmaxf(-x * kLog2e, -126.0f), 126.0f);
     float e = 0.0f;
     float r = 0.0f;
     asm volatile("v_exp_f32 %0, %1" : "=v"(e) : "v"(scaled));
@@ -328,7 +333,9 @@ STRATA_W7_DF2_HD float rdna3_silu_f32(float x) noexcept {
     asm volatile("v_rcp_f32 %0, %1" : "=v"(r) : "v"(denom));
     return x * r;
 #else
-    return x / (1.0f + std::exp(-x));
+    if (!std::isfinite(x)) return 0.0f;
+    const float neg_x = -x < -88.0f ? -88.0f : (-x > 88.0f ? 88.0f : -x);
+    return x / (1.0f + std::exp(neg_x));
 #endif
 }
 

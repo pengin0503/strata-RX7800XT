@@ -251,7 +251,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
 #if defined(__HIPCC__)
     // AMD: the gfx12 (RDNA4) WMMA scorer, opt-in (STRATA_SELECT_WMMA=1): it selects slightly differently from the warp
     // kernel (254/256 queries the same), so the default keeps the warp kernel; every other target keeps it too (false)
-    const bool wmma_on = [] {
+    static const bool wmma_on = [] {
         const char* v = std::getenv("STRATA_SELECT_WMMA");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
@@ -261,7 +261,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     // bits as =1), as on CUDA.  RX 6900 XT, 2x, 32K / 128K prompt: +1% over =1 (E457)
     // unset: -1.  The community switch (strata/core/amd_community.hpp, STRATA_AMD_COMMUNITY_TUNING, on by default) makes mode 2
     // the default on gfx103x only (RX 6000, where #3073's contributor measured it: 119K prompt -6.5%); any value of the variable wins.
-    const int simt_env = [] {
+    static const int simt_env = [] {
         const char* v = std::getenv("STRATA_SELECT_SIMT");
         return v == nullptr ? -1 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
     }();
@@ -272,7 +272,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     // there, so the gfx12 default sets it (arch_defaults.cpp); the community simt2 default of gfx103x starts at 28,672 tokens, just under the
     // 31K its contributor measured.  Unset: no limit for a scorer the user asked for.
     if (simt_v != 0 || wmma_on) {
-        const int64_t alt_min_env = [] {
+        static const int64_t alt_min_env = [] {
             const char* v = std::getenv("STRATA_SELECT_ALT_MIN_TOKENS");
             if (v == nullptr || v[0] == '\0') return (int64_t) -1;
             char* end = nullptr;

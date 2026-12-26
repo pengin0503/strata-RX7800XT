@@ -1599,10 +1599,10 @@ export function createLinuxRocmTelemetryReader({
     const [displayInfo, sysfsMetrics] = card
       ? await Promise.all([detectDisplayProfile(card.cardName, sysRoot, drmScan.entries), readSysfsGpuMetrics(card.deviceDir)])
       : [{
-          profile: LINUX_ROCM_PROFILES.linux_rocm_display.id,
-          displayAttached: true,
-          vramCapMiB: LINUX_ROCM_PROFILES.linux_rocm_display.vramCapMiB,
-          vramCapGiB: LINUX_ROCM_PROFILES.linux_rocm_display.vramCapGiB,
+          profile: LINUX_ROCM_PROFILES.linux_rocm_headless.id,
+          displayAttached: false,
+          vramCapMiB: LINUX_ROCM_PROFILES.linux_rocm_headless.vramCapMiB,
+          vramCapGiB: LINUX_ROCM_PROFILES.linux_rocm_headless.vramCapGiB,
           connectedConnectors: [],
           connectors: [],
         }, null];

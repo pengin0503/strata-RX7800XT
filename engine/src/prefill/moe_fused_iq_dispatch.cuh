@@ -64,14 +64,24 @@ bool d_covered(int t) {
 }
 
 // Q8_0 down on gfx1101 (RX 7800 XT) takes the F16 matrix-core kernel by default (STRATA_GFX11_DEFAULTS=0 or STRATA_PF_Q8D_F16=0 turns it off).
+#if defined(__HIPCC__)
+static bool pf_disp_gfx11_defaults_off() {
+    static const bool off = [] {
+        const char* v = std::getenv("STRATA_GFX11_DEFAULTS");
+        return v != nullptr && v[0] == '0';
+    }();
+    return off;
+}
+#endif
+
 bool q8d_f16_default(const DevInfo& d) {
 #if defined(__HIPCC__)
     if (d.w12 || !(d.g1151 || d.g11)) return false;
-    if (d.g11) {
-        const bool off11 = [] { const char* v = std::getenv("STRATA_GFX11_DEFAULTS"); return v != nullptr && v[0] == '0'; }();
-        if (off11) return false;
-    }
-    const bool off = [] { const char* v = std::getenv("STRATA_PF_Q8D_F16"); return v != nullptr && v[0] == '0'; }();
+    if (d.g11 && pf_disp_gfx11_defaults_off()) return false;
+    static const bool off = [] {
+        const char* v = std::getenv("STRATA_PF_Q8D_F16");
+        return v != nullptr && v[0] == '0';
+    }();
     return !off;
 #else
     (void) d;
@@ -83,19 +93,14 @@ bool q8d_f16_default(const DevInfo& d) {
 bool q50_on(const DevInfo& d) {
 #if defined(__HIPCC__)
     if (!d.w12 && !d.g1151 && !d.g11) return false;
-    const int env = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q50"); return v == nullptr || v[0] == '\0' ? -1 : (v[0] == '1' ? 1 : 0); }();
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_PF_FUSED_Q50");
+        return (v == nullptr || v[0] == '\0') ? -1 : (v[0] == '1' ? 1 : 0);
+    }();
     if (env >= 0) return env == 1;
     if (d.w12) return strata::core::kGfx12PromptDefaultsOn;
-    if (d.g11) {
-        const bool off11 = [] { const char* v = std::getenv("STRATA_GFX11_DEFAULTS"); return v != nullptr && v[0] == '0'; }();
-        return !off11;
-    }
-#if defined(_WIN32)
-    const bool off1151 = [] { const char* v = std::getenv("STRATA_GFX1151_DEFAULTS"); return v != nullptr && v[0] == '0'; }();
-    return !off1151;
-#else
+    if (d.g11) return !pf_disp_gfx11_defaults_off();
     return false;
-#endif
 #else
     (void) d;
     return false;
@@ -104,21 +109,31 @@ bool q50_on(const DevInfo& d) {
 
 #if defined(__HIPCC__)
 bool q8d_hip_requested() {
-    const char* v = std::getenv("STRATA_PF_FUSED_Q8D");
-    return v != nullptr && v[0] == '1';
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_FUSED_Q8D");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
 }
 
 bool tq_hip_requested() {
-    const char* v = std::getenv("STRATA_PF_FUSED_TQ");
-    return v != nullptr && v[0] == '1';
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_FUSED_TQ");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
 }
 
 static int tq_g1151_switch() {
-    return strata::prefill::fused_tq_hip::parse_switch(std::getenv("STRATA_PF_TQ_G1151"));
+    static const int sw = strata::prefill::fused_tq_hip::parse_switch(std::getenv("STRATA_PF_TQ_G1151"));
+    return sw;
 }
 static bool tq_g1151_defaults_off() {
-    const char* v = std::getenv("STRATA_GFX1151_DEFAULTS");
-    return v != nullptr && v[0] == '0';
+    static const bool off = [] {
+        const char* v = std::getenv("STRATA_GFX1151_DEFAULTS");
+        return v != nullptr && v[0] == '0';
+    }();
+    return off;
 }
 #if defined(_WIN32)
 constexpr bool kTqWin = true;
@@ -127,7 +142,8 @@ constexpr bool kTqWin = false;
 #endif
 
 static int tq_g11_switch() {
-    return strata::prefill::fused_tq_hip::parse_switch(std::getenv("STRATA_PF_TQ_G11"));
+    static const int sw = strata::prefill::fused_tq_hip::parse_switch(std::getenv("STRATA_PF_TQ_G11"));
+    return sw;
 }
 static bool tq_g11_with(const DevInfo& d, bool tq_req) {
     if (!d.g11 && !d.g1103) return false;
@@ -148,13 +164,19 @@ static bool tq_hip_pair(const DevInfo& d, bool gyro_s, bool gyro_m) {
 }
 
 bool q8gu_hip_requested() {
-    const char* v = std::getenv("STRATA_PF_FUSED_Q8GU");
-    return v != nullptr && v[0] == '1';
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_FUSED_Q8GU");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
 }
 
 bool q6k_hip_requested() {
-    const char* v = std::getenv("STRATA_PF_FUSED_Q6K");
-    return v != nullptr && v[0] == '1';
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_FUSED_Q6K");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
 }
 
 bool h11p_w2_on() {

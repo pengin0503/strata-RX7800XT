@@ -101,7 +101,9 @@ export function createDesktopEngineReloadHook({
     } catch { /* logging must never crash host */ }
   };
 
-  return async function desktopEngineReloadHook({ reason = 'optimized_preset_apply', flags = {} } = {}) {
+  let inFlight = Promise.resolve();
+  return function desktopEngineReloadHook({ reason = 'optimized_preset_apply', flags = {} } = {}) {
+    const run = async () => {
     const safeFlags = flags && typeof flags === 'object' && !Array.isArray(flags) ? flags : {};
 
     if (typeof onPresetUpdated === 'function') {
@@ -151,5 +153,9 @@ export function createDesktopEngineReloadHook({
         error: message,
       };
     }
+    };
+    const next = inFlight.then(run, run);
+    inFlight = next.catch(() => {});
+    return next;
   };
 }

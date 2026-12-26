@@ -80,17 +80,30 @@ swizzle_mall_tile_2d(uint32_t linear_id,
 
     const uint64_t num_in_group =
         static_cast<uint64_t>(group_m) * static_cast<uint64_t>(tiles_n);
-    const uint64_t lid = static_cast<uint64_t>(linear_id);
-    const uint32_t group_id = static_cast<uint32_t>(lid / num_in_group);
+    uint32_t group_id = 0U;
+    uint32_t local_id = 0U;
+    if (num_in_group <= 0xFFFFFFFFULL) {
+        const uint32_t nig = static_cast<uint32_t>(num_in_group);
+        group_id = linear_id / nig;
+        local_id = linear_id - group_id * nig;
+    } else {
+        const uint64_t lid = static_cast<uint64_t>(linear_id);
+        group_id = static_cast<uint32_t>(lid / num_in_group);
+        local_id = static_cast<uint32_t>(lid - static_cast<uint64_t>(group_id) * num_in_group);
+    }
     const uint32_t first_pid_m = group_id * group_m;
+    if (first_pid_m >= tiles_m) {
+        return MallTileCoord{0U, 0U};
+    }
     const uint32_t remaining_m = tiles_m - first_pid_m;
     const uint32_t group_size_m =
         (remaining_m < group_m) ? remaining_m : group_m;
-    const uint32_t local_id = static_cast<uint32_t>(lid % num_in_group);
+    const uint32_t tile_n = local_id / group_size_m;
+    const uint32_t m_in_group = local_id - tile_n * group_size_m;
 
     return MallTileCoord{
-        first_pid_m + (local_id % group_size_m),
-        local_id / group_size_m,
+        first_pid_m + m_in_group,
+        tile_n,
     };
 }
 

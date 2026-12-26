@@ -213,7 +213,8 @@ public:
         void* dp = nullptr;
         e = cudaHostGetDevicePointer(&dp, raw, 0);
         if (e != cudaSuccess || dp == nullptr) {
-            err = cuda_err(e, "RO SSD tier: cudaHostGetDevicePointer");
+            err = (e != cudaSuccess) ? cuda_err(e, "RO SSD tier: cudaHostGetDevicePointer")
+                                     : "RO SSD tier: cudaHostGetDevicePointer returned null device pointer";
             cudaFreeHost(raw);
             release();
             return false;
@@ -323,7 +324,22 @@ public:
                 }
             }
             if (slot < 0) { err = "RO SSD tier: more cold experts selected in one layer than ring slots"; return false; }
+            const uint64_t read_len = (static_cast<uint64_t>(body_bytes_[k]) + align_ - 1) & ~static_cast<uint64_t>(align_ - 1);
+            if (read_len > stride_ || read_len > std::numeric_limits<uint32_t>::max()) {
+                err = "RO SSD tier: read length exceeds ring slot stride";
+                return false;
+            }
             const int32_t old = slot_owner_[static_cast<size_t>(slot)];
+            const int64_t old_stamp = slot_stamp_[static_cast<size_t>(slot)];
+            uint8_t* dst_host = ring_host_ + static_cast<size_t>(slot) * stride_;
+            const uint8_t* dst_dev = ring_dev_ + static_cast<size_t>(slot) * stride_;
+            std::string serr;
+            if (!df_.submit(file_base_ + file_off_[k], dst_host, static_cast<uint32_t>(read_len), static_cast<uint64_t>(slot), serr)) {
+                slot_owner_[static_cast<size_t>(slot)] = old;
+                slot_stamp_[static_cast<size_t>(slot)] = old_stamp;
+                err = serr.empty() ? "RO SSD tier: direct read submit failed" : ("RO SSD tier: " + serr);
+                return false;
+            }
             if (old >= 0) {
                 const size_t oz = static_cast<size_t>(old);
                 slot_of_[oz] = -1;
@@ -333,20 +349,8 @@ public:
             slot_owner_[static_cast<size_t>(slot)] = static_cast<int32_t>(k);
             slot_of_[k] = slot;
             slot_stamp_[static_cast<size_t>(slot)] = tick_;
-            uint8_t* dst_host = ring_host_ + static_cast<size_t>(slot) * stride_;
-            const uint8_t* dst_dev = ring_dev_ + static_cast<size_t>(slot) * stride_;
             h_tab_ptr[k] = dst_dev;
             changed_.push_back(k);
-            const uint64_t read_len = (static_cast<uint64_t>(body_bytes_[k]) + align_ - 1) & ~static_cast<uint64_t>(align_ - 1);
-            std::string serr;
-            if (read_len > stride_ || read_len > std::numeric_limits<uint32_t>::max() ||
-                !df_.submit(file_base_ + file_off_[k], dst_host, static_cast<uint32_t>(read_len), static_cast<uint64_t>(slot), serr)) {
-                slot_owner_[static_cast<size_t>(slot)] = -1;
-                slot_of_[k] = -1;
-                h_tab_ptr[k] = nullptr;
-                err = serr.empty() ? "RO SSD tier: read length exceeds ring slot stride" : ("RO SSD tier: " + serr);
-                return false;
-            }
         }
 
         size_t done = 0;
@@ -797,12 +801,7 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
         static_assert(w10_sdma::kScratchBytes == 0u && w10_sdma::kCaptureAllocBytes == 0u &&
                       w10_sdma::kExtraLdsBytes == 0u && w10_sdma::kWaveSize == 32,
                       "gfx1101 W10 SDMA flag-sync invariant violated");
-        const bool w10_sdma_on = w10_sdma::env_enabled();
-        const uint32_t w10_init_slot = w10_sdma::SdmaQ8OverlapPlan::ring_slot_for_chunk(0u);
-        const uint32_t w10_init_buf = w10_sdma::SdmaQ8OverlapPlan::buffer_idx_for_chunk(0u);
-        (void) w10_sdma_on;
-        (void) w10_init_slot;
-        (void) w10_init_buf;
+        // Removed dead W10 SDMA bridge probe.
 #endif
         size_t i = 0;
         bool ok = true;
@@ -901,14 +900,22 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
 
     d_slab_ptrs = slab_tab_;
     d_sec4 = sec4_ ? sec4_ : (h_dev ? h_dev : reinterpret_cast<const uint8_t*>(slab_tab_));   // kernels address slabs through slab_ptrs; this only has to be non-null
+    e = cudaStreamSynchronize(xfer_stream);
+    destroy_xfer(false);
+    if (e != cudaSuccess) {
+        rollback_pools();
+        expert_bytes = expert_vram_bytes = expert_host_bytes = 0;
+        experts_vram = experts_host = 0;
+        expert_in_vram.clear();
+        experts.clear();
+        err = cuda_err(e, "cudaStreamSynchronize (load_experts)");
+        return false;
+    }
     expert_bytes = total;
     expert_vram_bytes = vram_bytes;
     expert_host_bytes = host_bytes;
     experts_vram = placement.vram_count;
     experts_host = static_cast<int>(n) - experts_vram;
-    e = cudaStreamSynchronize(xfer_stream);
-    destroy_xfer(false);
-    if (e != cudaSuccess) { rollback_pools(); err = cuda_err(e, "cudaStreamSynchronize (load_experts)"); return false; }
 
     TierResidencyRecord rec;
     rec.file_path = f.path();

@@ -777,7 +777,7 @@ void VmmRange::unmap_and_free_run(int64_t lo, int64_t hi) {
         if (h != 0) {
             const hipError_t re = hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h);
             if (re != hipSuccess) fail("hipMemRelease", re);
-            ++freed_chunks;
+            else ++freed_chunks;
         }
     }
     if (freed_chunks > 0) release_live_bytes(freed_chunks * gran);

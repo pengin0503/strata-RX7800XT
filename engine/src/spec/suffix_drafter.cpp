@@ -13,6 +13,9 @@
 #include <cstdio>
 #include <limits>
 #include <vector>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 
 namespace strata::spec {
 
@@ -163,6 +166,14 @@ int match_plain(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
             const int32_t* const hp = history + p;
             const int32_t* const hc = history + cur;
             int len = 1;
+#if defined(__AVX512F__)
+            while (len + 16 <= limit) {
+                const __m512i vp512 = _mm512_loadu_si512(reinterpret_cast<const void*>(hp - len - 15));
+                const __m512i vc512 = _mm512_loadu_si512(reinterpret_cast<const void*>(hc - len - 15));
+                if (_mm512_cmpeq_epi32_mask(vp512, vc512) != 0xFFFFu) break;
+                len += 16;
+            }
+#endif
             while (len + 2 <= limit) {
                 uint64_t vp = 0, vc = 0;
                 std::memcpy(&vp, hp - len - 1, sizeof(uint64_t));

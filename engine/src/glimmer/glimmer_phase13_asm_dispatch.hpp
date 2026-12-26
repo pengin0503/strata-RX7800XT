@@ -416,19 +416,23 @@ inline void scalar_softmax_inplace(float* x, size_t n) noexcept {
   if (x == nullptr || n == 0U) {
     return;
   }
-  float max_v = x[0];
-  for (size_t i = 1U; i < n; ++i) {
-    if (x[i] > max_v) {
+  float max_v = -std::numeric_limits<float>::infinity();
+  for (size_t i = 0U; i < n; ++i) {
+    if (std::isfinite(x[i]) && x[i] > max_v) {
       max_v = x[i];
     }
   }
+  if (!std::isfinite(max_v)) {
+    std::fill_n(x, n, 0.0f);
+    return;
+  }
   double sum = 0.0;
   for (size_t i = 0U; i < n; ++i) {
-    const float e = std::exp(x[i] - max_v);
-    x[i] = e;
-    sum += static_cast<double>(e);
+    const float e = std::isfinite(x[i]) ? std::exp(x[i] - max_v) : 0.0f;
+    x[i] = std::isfinite(e) ? e : 0.0f;
+    sum += static_cast<double>(x[i]);
   }
-  const double inv_sum = (sum > 0.0) ? (1.0 / sum) : 0.0;
+  const double inv_sum = (sum > 0.0 && std::isfinite(sum)) ? (1.0 / sum) : 0.0;
   for (size_t i = 0U; i < n; ++i) {
     x[i] = static_cast<float>(static_cast<double>(x[i]) * inv_sum);
   }

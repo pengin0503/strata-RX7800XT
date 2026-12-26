@@ -652,6 +652,7 @@ constexpr size_t tc_smem_bytes(int mode, int tn, size_t vx) {
 #endif
 }
 #if defined(STRATA_USE_HIP)
+static_assert(tc_smem_bytes<7>(1, 32, 0) <= 32768u, "tc_smem_bytes(tn=32) exceeds RDNA3 32 KiB LDS budget");
 static_assert(tc_smem_bytes<7>(1, 64, 0) <= 65536u, "tc_smem_bytes exceeds RDNA3 64 KiB LDS");
 #endif
 

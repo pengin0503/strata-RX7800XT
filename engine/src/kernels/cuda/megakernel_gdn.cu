@@ -176,7 +176,7 @@ __device__ __forceinline__ void conv_body(float* part, int bx, int by, const flo
     const float v0 = win[0], v1 = win[1], v2 = win[2], x = __ldg(qkv + (size_t) t * C + c);
     const float4 wv = __ldg(reinterpret_cast<const float4*>(w) + c);
     const float sum = fmaf(v0, wv.x, fmaf(v1, wv.y, fmaf(v2, wv.z, x * wv.w)));
-    float y = sum / (1.0f + __expf(-sum));
+    float y = sum / (1.0f + exp2f(-sum * 1.4426950408889634074f));
     if (bx < qk_heads) {
         const float sq = warp_sum(y * y);
         if ((vtid & 31) == 0) part[vtid >> 5] = sq;
@@ -226,10 +226,10 @@ __device__ __forceinline__ void ab_body(int bx, const float* __restrict__ x, con
         const float a = warp_sum(acc[t]);
         if (lane != 0) continue;
         if (is_beta) {
-            beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
+            beta[(size_t) t * h_v + r] = 1.0f / (1.0f + exp2f(-a * 1.4426950408889634074f));
         } else {
             const float v = a + __ldg(dt + r);
-            const float sp = v > 20.0f ? v : log1pf(__expf(v));
+            const float sp = v > 20.0f ? v : log1pf(exp2f(v * 1.4426950408889634074f));
             gate[(size_t) t * h_v + r] = sp * __ldg(ssm_a + r);
         }
     }
@@ -297,7 +297,7 @@ __device__ __forceinline__ void step_body(StepShared& sh, int head, const float*
             if (rg0 == 0) sh.sk[nxt][col] = __ldg(ht_next + qk + qh * S + col);
             else if (rg0 == 1) sh.sq[nxt][col] = __ldg(ht_next + qh * S + col);
         }
-        const float g = __expf(__ldg(gate + (size_t) t * h_v + head));
+        const float g = exp2f(__ldg(gate + (size_t) t * h_v + head) * 1.4426950408889634074f);
 #pragma unroll
         for (int j = 0; j < RPT; ++j) {
             const int rg = rg0 + j * RGT;
@@ -332,7 +332,7 @@ __device__ __forceinline__ void step_body(StepShared& sh, int head, const float*
             const float ss = sh.wsum[0] + sh.wsum[1] + sh.wsum[2] + sh.wsum[3];
             const float scale = rsqrtf(ss / (float) S + eps);
             const float zz = __ldg(z + (size_t) t * value_dim + head * S + col);
-            const float yv = oc * scale * gam * (1.0f / (1.0f + __expf(-zz)));
+            const float yv = oc * scale * gam * (1.0f / (1.0f + exp2f(-zz * 1.4426950408889634074f)));
             y[(size_t) t * value_dim + head * S + col] = yv;
             gdn_q8_1_store(xq, (size_t) t * value_dim + head * S + col, yv);
         }

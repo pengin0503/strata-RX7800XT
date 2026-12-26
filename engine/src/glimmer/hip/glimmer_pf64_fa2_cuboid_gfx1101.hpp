@@ -219,8 +219,9 @@ void glimmer_pf64_fa2_cuboid_prefill_kernel(
           for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
           const float s = dot * attn_scale;
           const float m_new = fmaxf(m_row, s);
-          const float alpha = (l_row > 0.0f) ? expf(m_row - m_new) : 0.0f;
-          const float w = expf(s - m_new);
+          constexpr float kLog2E = 1.44269504088896340736f;
+          const float alpha = (l_row > 0.0f) ? exp2f((m_row - m_new) * kLog2E) : 0.0f;
+          const float w = exp2f((s - m_new) * kLog2E);
           l_row = l_row * alpha + w;
           #pragma unroll
           for (int i = 0; i < 4; ++i) {

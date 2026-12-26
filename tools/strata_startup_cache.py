@@ -7,7 +7,7 @@ Caches (standard-library only, Python 3.8+):
   2. Streaming SHA-256 verification digests keyed by (canonical_file_path, file_size, mtime_ns).
   3. TTL-based GPU probe (rocminfo / hipInfo) results.
 
-Hardware guardrails: RX 7800 XT (gfx1101) Safe HIP Cap = 14848 MiB, IQ2 blocked, 0-SSD wear.
+Hardware guardrails: RX 7800 XT (gfx1101) Safe HIP Cap = 15872 MiB (headless ROCm 10.2), IQ2 blocked, 0-SSD wear.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 CACHE_SCHEMA_VERSION = 1
 DEFAULT_GPU_PROBE_TTL_S = 3600.0
-SAFE_HIP_CAP_MIB = 14848
+SAFE_HIP_CAP_MIB = 15872
 
 # GGUF value type enum
 GGUF_TYPE_UINT8, GGUF_TYPE_INT8 = 0, 1
@@ -418,7 +418,7 @@ def run_self_test(json_only: bool = False) -> int:
         assert not h3 and probe_calls["n"] == 2 and g3["gpus"] == ["gfx1101"]
 
         # 6. Hardware & KLD policy invariants
-        assert SAFE_HIP_CAP_MIB == 14848
+        assert SAFE_HIP_CAP_MIB == 15872
         assert is_iq2_blocked("UD-IQ2_XXS.gguf") and not is_iq2_blocked("IQ3_S-GSQ.gguf")
 
         summary = {
@@ -441,7 +441,7 @@ def run_self_test(json_only: bool = False) -> int:
             print("[PASS] GGUF invalidation: mtime_ns + file_size verified")
             print(f"[PASS] SHA-256 cache speedup: cold={sha_cold_ms:.3f}ms warm={sha_warm_ms:.3f}ms ({sha_speedup:.1f}x)")
             print("[PASS] GPU probe TTL cache: cold=miss -> +30s=hit -> +61s=miss (calls=2)")
-            print("[PASS] Invariants: safe_hip_cap_mib=14848, iq2_blocked=True")
+            print("[PASS] Invariants: safe_hip_cap_mib=15872, iq2_blocked=True")
             print("ALL strata_startup_cache.py SELF-TESTS PASSED")
         return 0
 

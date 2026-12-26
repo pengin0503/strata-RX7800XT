@@ -63,10 +63,10 @@ function inferTier(tier, modelPath) {
 function inferModelFormat(modelFormat, modelPath) {
   const explicit = typeof modelFormat === 'string' ? modelFormat.trim().toLowerCase() : '';
   if (explicit === 'gguf' || explicit === '.gguf') return 'gguf';
-  if (explicit === 'strata' || explicit === '.strata') return 'strata';
+  if (explicit === 'strata' || explicit === '.strata' || explicit === 'mix1' || explicit === '.mix1') return 'strata';
   const pathStr = typeof modelPath === 'string' ? modelPath.trim().toLowerCase() : '';
   if (pathStr.endsWith('.gguf')) return 'gguf';
-  if (pathStr.endsWith('.strata')) return 'strata';
+  if (pathStr.endsWith('.strata') || pathStr.endsWith('.mix1')) return 'strata';
   return 'strata';
 }
 

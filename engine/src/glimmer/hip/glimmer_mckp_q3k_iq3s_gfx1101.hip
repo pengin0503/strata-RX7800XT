@@ -1798,6 +1798,8 @@ void glimmer_fused_lmhead_tiled_topk_q6k_gfx1101(
   const int warp_id = tid >> 5;
   const int lane = tid & 31;
 
+  static_assert(Q8_PER_ROW * sizeof(block_q8_1) + 32U <= 32768U,
+                "LDS exceeds 32 KiB limit on gfx1101");
   __shared__ block_q8_1 s_x[Q8_PER_ROW];
   __shared__ float s_best_val[4];
   __shared__ int32_t s_best_idx[4];
@@ -1880,9 +1882,12 @@ void glimmer_fused_lmhead_tiled_topk_q6k_gfx1101(
 
     acc = strata::gfx1101::wave32::reduce_sum_f32(acc);
     if (lane == 0) {
-      float logit = strata::gfx1101::math::sanitize_finite_f32(acc * safe_mult);
-      if (use_softcap) {
-        logit = strata::gfx1101::math::sanitize_finite_f32(softcap * tanhf(logit * inv_softcap));
+      float logit = strata::gfx1101::math::sanitize_finite_f32(acc * safe_mult, -INFINITY);
+      if (use_softcap && isfinite(logit)) {
+        const float z = logit * inv_softcap;
+        const float t = exp2f(-2.8853900817779268f * fabsf(z));
+        logit = strata::gfx1101::math::sanitize_finite_f32(
+            softcap * copysignf((1.0f - t) / (1.0f + t), z), -INFINITY);
       }
       // Deterministic lowest-index tie-breaking
       if (local_best_idx < 0 || logit > local_best_val ||
@@ -3162,15 +3167,16 @@ void glimmer_rdna3_dpp_online_softmax_gfx1101(
     float new_m1 = m1;
     rdna3_dpp::rdna3_vopd_dual_max_f32(new_m0, m0, v0, new_m1, m1, v1);
 
+    constexpr float kLog2E = 1.44269504088896340736f;
     if (isfinite(new_m0)) {
-      const float scale0 = isfinite(m0) ? __expf(m0 - new_m0) : 0.0f;
-      const float add0 = isfinite(v0) ? __expf(v0 - new_m0) : 0.0f;
+      const float scale0 = isfinite(m0) ? exp2f((m0 - new_m0) * kLog2E) : 0.0f;
+      const float add0 = isfinite(v0) ? exp2f((v0 - new_m0) * kLog2E) : 0.0f;
       s0 = fmaf(s0, scale0, add0);
       m0 = new_m0;
     }
     if (isfinite(new_m1)) {
-      const float scale1 = isfinite(m1) ? __expf(m1 - new_m1) : 0.0f;
-      const float add1 = isfinite(v1) ? __expf(v1 - new_m1) : 0.0f;
+      const float scale1 = isfinite(m1) ? exp2f((m1 - new_m1) * kLog2E) : 0.0f;
+      const float add1 = isfinite(v1) ? exp2f((v1 - new_m1) * kLog2E) : 0.0f;
       s1 = fmaf(s1, scale1, add1);
       m1 = new_m1;
     }
@@ -3182,9 +3188,10 @@ void glimmer_rdna3_dpp_online_softmax_gfx1101(
   rdna3_dpp::rdna3_vopd_dual_max_f32(lane_max, m0, m1, dummy_max, m0, m1);
 
   float lane_sum = 0.0f;
+  constexpr float kLog2E_merge = 1.44269504088896340736f;
   if (isfinite(lane_max)) {
-    const float e0 = isfinite(m0) ? (s0 * __expf(m0 - lane_max)) : 0.0f;
-    const float e1 = isfinite(m1) ? (s1 * __expf(m1 - lane_max)) : 0.0f;
+    const float e0 = isfinite(m0) ? (s0 * exp2f((m0 - lane_max) * kLog2E_merge)) : 0.0f;
+    const float e1 = isfinite(m1) ? (s1 * exp2f((m1 - lane_max) * kLog2E_merge)) : 0.0f;
     lane_sum = strata::gfx1101::math::sanitize_finite_f32(e0 + e1);
   }
 
@@ -3196,7 +3203,7 @@ void glimmer_rdna3_dpp_online_softmax_gfx1101(
   float rescaled_sum = 0.0f;
   if (isfinite(safe_wave_max) && isfinite(lane_max)) {
     rescaled_sum = strata::gfx1101::math::sanitize_finite_f32(
-        lane_sum * __expf(lane_max - safe_wave_max));
+        lane_sum * exp2f((lane_max - safe_wave_max) * kLog2E_merge));
   }
   const float wave_sum = strata::gfx1101::math::sanitize_finite_f32(
       rdna3_isa::rdna3_wave32_swizzle_reduce_sum_f32(rescaled_sum));
@@ -3220,7 +3227,8 @@ void glimmer_rdna3_dpp_online_softmax_gfx1101(
       const float raw = row_logits[col];
       float p = 0.0f;
       if (isfinite(raw) && isfinite(safe_wave_max) && inv_sum > 0.0f) {
-        p = strata::gfx1101::math::sanitize_finite_f32(__expf(raw - safe_wave_max) * inv_sum);
+        p = strata::gfx1101::math::sanitize_finite_f32(
+            exp2f((raw - safe_wave_max) * kLog2E_merge) * inv_sum);
       }
       row_probs[col] = p;
     }
@@ -4027,7 +4035,12 @@ void glimmer_rdna3_dpp_layernorm_gelu_gfx1101(
                         : 0.0f;
     const float z = ((x - mean) * inv_std) * w + b;
     const float inner = kSqrt2OverPi * (z + kGeluCoeff * z * z * z);
-    const float y = 0.5f * z * (1.0f + tanhf(inner));
+    const float a_in = fabsf(inner);
+    const float t_in = exp2f(-2.8853900817779268f * a_in);
+    const float th = (a_in < 0.004f)
+                         ? inner
+                         : copysignf((1.0f - t_in) / (1.0f + t_in), inner);
+    const float y = 0.5f * z * (1.0f + th);
     y_row[idx] = strata::gfx1101::math::sanitize_finite_f32(y);
   }
 }

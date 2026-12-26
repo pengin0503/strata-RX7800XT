@@ -59,15 +59,11 @@ constexpr uint64_t kFnvOffset = 14695981039346656037ull, kFnvPrime = 10995116282
 constexpr size_t kStreamBufBytes = 1024u * 1024u;
 
 const char* env_drive_temp() noexcept {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    const char* v = std::getenv("STRATA_DRIVE_TEMP");
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-    return (v != nullptr && v[0] != '\0') ? v : nullptr;
+    static const char* const cached = []() noexcept -> const char* {
+        const char* v = std::getenv("STRATA_DRIVE_TEMP");
+        return (v != nullptr && v[0] != '\0') ? v : nullptr;
+    }();
+    return cached;
 }
 
 bool conversation_keeps_images(const ConversationCheckpoint& old, const std::vector<int32_t>& ids,
@@ -1877,7 +1873,14 @@ void ConversationDisk::writer_loop() {
         size_t written = 0;
         fs::path published;
         std::string err;
-        const bool ok = save_impl(job.image, /*background=*/true, written, &published, err);
+        bool ok = false;
+        try {
+            ok = save_impl(job.image, /*background=*/true, written, &published, err);
+        } catch (const std::exception& ex) {
+            err = ex.what();
+        } catch (...) {
+            err = "conversation_disk: unexpected exception in background writer";
+        }
         const size_t tokens = job.meta.live.ids.size();
         const size_t bytes = job.meta.bytes;
         const uint64_t job_id = job.meta.job_id;

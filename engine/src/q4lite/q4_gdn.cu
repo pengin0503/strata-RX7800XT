@@ -41,9 +41,8 @@ static inline void swift_gdn_runtime_hook_once(int n_tokens, int conv_dim, int c
     static_assert(w6::kScratchBytes == 0u && w6::kLdsBytes == 0u, "w6 gdn state must be 0 B scratch/LDS");
     static_assert(w11::kScratchBytes == 0u && w11::kNoCaptureAlloc, "w11 gdn dec inplace must be 0 B scratch");
     static_assert(w8::kScratchBytes == 0u && w8::kLdsBytes == 0u, "w8 strided gate conv512 must be 0 B scratch/LDS");
-    static bool s_logged = false;
-    if (s_logged) return;
-    s_logged = true;  // Wave s11p37: hoist one-shot latch before getenv so off-path never rescans env per layer.
+    static std::atomic<bool> s_logged{false};
+    if (s_logged.exchange(true, std::memory_order_relaxed)) return;
     const bool w6_on = w6::env_enabled();
     const bool w11_on = w11::env_enabled();
     const bool w8_on = w8::env_enabled();
@@ -427,7 +426,8 @@ struct GdnStepSplitT1W32Kernel {
         }
         __syncthreads();
         const float g = q4_safe_decay_exp(gate[head]);
-        const float bt = beta[head];
+        const float bt_raw = beta[head];
+        const float bt = isfinite(bt_raw) ? fminf(fmaxf(bt_raw, 0.0f), 1.0f) : 0.0f;
         const float* kt = sk + rg * kRpg;
         const float* qt = sq + rg * kRpg;
         float kv = 0.0f;
@@ -438,7 +438,8 @@ struct GdnStepSplitT1W32Kernel {
         const float kv_col =
             ((redk[lc] + redk[kGsCols + lc]) + (redk[2 * kGsCols + lc] + redk[3 * kGsCols + lc])) +
             ((redk[4 * kGsCols + lc] + redk[5 * kGsCols + lc]) + (redk[6 * kGsCols + lc] + redk[7 * kGsCols + lc]));
-        const float delta = (sv[lc] - g * kv_col) * bt;
+        const float raw_delta = (sv[lc] - g * kv_col) * bt;
+        const float delta = isfinite(raw_delta) ? raw_delta : 0.0f;
         float o = 0.0f;
 #pragma unroll
         for (int r = 0; r < kRpg; ++r) {
@@ -537,6 +538,9 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
              int N, float* y, cudaStream_t stream, std::string& err) {
     if (!shape_ok(s, err)) return false;
     if (N < 1 || N > sc.max_n) return fail(err, "gdn_run: N out of range of the scratch");
+    if (N > 1 && gdn_env().state_bf16) {
+        return fail(err, "gdn_run: STRATA_Q4_GDN_STATE_BF16=1 is decode-only (N==1); N>1 would overflow BF16 state buffer as FP32");
+    }
     const int C = s.conv_dim(), qk_heads = 2 * s.hk;
 #if defined(__HIP_PLATFORM_AMD__)
     swift_gdn_runtime_hook_once(N, C, s.conv_k);
@@ -665,16 +669,21 @@ bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
                 const float* b, int N, float* y, cudaStream_t stream, std::string& err) {
     if (!shape_ok(s, err)) return false;
     if (N < 1 || N > kGdnVerifyMax) return fail(err, "gdn_verify: N out of range");
+    if (gdn_env().state_bf16) {
+        return fail(err, "gdn_verify: STRATA_Q4_GDN_STATE_BF16=1 is unsupported on FP32 verify kernel");
+    }
     const int C = s.conv_dim(), qk_heads = 2 * s.hk;
     namespace K = strata::kernels;
     gates(s, w, a, b, vb.gate, vb.beta, N, stream);
     // Wave 10: skip 30x per-step D2D copy when caller already wrote QKV directly into vb.qkv (qkv == vb.qkv).
     if (qkv != vb.qkv) {
-        cudaMemcpyAsync(vb.qkv, qkv, (size_t) N * C * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+        const cudaError_t e = cudaMemcpyAsync(vb.qkv, qkv, (size_t) N * C * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+        if (e != cudaSuccess) { err = std::string("gdn_verify(qkv copy): ") + cudaGetErrorString(e); return false; }
     }
     // State-only commit (t_out_begin=n) never reads vb.z; skip 30x per-step D2D copy unless legacy output commit is forced.
     if (!gdn_env().commit_state_only && z != vb.z) {
-        cudaMemcpyAsync(vb.z, z, (size_t) N * s.val_dim() * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+        const cudaError_t e = cudaMemcpyAsync(vb.z, z, (size_t) N * s.val_dim() * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+        if (e != cudaSuccess) { err = std::string("gdn_verify(z copy): ") + cudaGetErrorString(e); return false; }
     }
     K::gdn_conv_l2_multi(st.hist, qkv, w.conv, vb.h, C, qk_heads, kEps, N, stream);     // history NOT written
     K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, z, w.norm, kEps, y, s.hk, s.hv, N, nullptr, stream);   // state NOT written
@@ -688,6 +697,9 @@ bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, 
                     std::string& err) {
     if (!shape_ok(s, err)) return false;
     if (n < 1 || n > kGdnVerifyMax) return fail(err, "gdn_commit_dev: n out of range");
+    if (gdn_env().state_bf16) {
+        return fail(err, "gdn_commit_dev: STRATA_Q4_GDN_STATE_BF16=1 is unsupported on FP32 commit kernel");
+    }
     namespace K = strata::kernels;
     const int C = s.conv_dim();
     K::gdn_conv_commit(st.hist, vb.qkv, C, keep_dev, stream);
@@ -699,6 +711,9 @@ bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, 
 bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, GdnVerifyBuf& vb, int n_keep, cudaStream_t stream, std::string& err, bool write_keep) {
     if (!shape_ok(s, err)) return false;
     if (n_keep < 0 || n_keep > vb.n) return fail(err, "gdn_commit: n_keep out of range");
+    if (gdn_env().state_bf16) {
+        return fail(err, "gdn_commit: STRATA_Q4_GDN_STATE_BF16=1 is unsupported on FP32 commit kernel");
+    }
     if (n_keep == 0) { vb.n = 0; return true; }
     namespace K = strata::kernels;
     const int C = s.conv_dim();

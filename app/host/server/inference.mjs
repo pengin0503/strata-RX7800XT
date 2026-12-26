@@ -127,7 +127,7 @@ function workerProbe(baseUrl, force) {
 async function probeStrata(baseUrl) {
   try {
     const status = await probeJson(`${baseUrl}/status`, 900);
-    if (status?.service !== 'strata') return null;
+    if (status?.service !== 'strata' && status?.status !== 'ok') return null;
     const models = await probeJson(`${baseUrl}/models`, 900).catch(() => null);
     return {
       kind: 'strata',
@@ -362,7 +362,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   // A desktop override (including greedy 0) beats Expert. Preserve the
   // existing desktop fallback for an explicit but invalid hint only.
   // Top-level request fields still win via ...safeExtra below.
-  const tune = safeExtra.rx7800xtAutoTune;
+  const { rx7800xtAutoTune: tune, ...wireExtra } = safeExtra;
   if (tune && Object.hasOwn(tune, 'temperature')) {
     sampling.temperature = Number.isFinite(tune.temperature)
       ? Math.min(2, Math.max(0, tune.temperature)) : sampling.temperature ?? 0.6;
@@ -384,7 +384,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
       stream: true,
       stream_options: { include_usage: true },
       ...sampling,
-      ...safeExtra,
+      ...wireExtra,
       messages,
     }),
   });

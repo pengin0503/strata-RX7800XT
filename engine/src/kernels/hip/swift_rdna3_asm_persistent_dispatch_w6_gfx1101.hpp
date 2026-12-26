@@ -83,9 +83,12 @@ inline constexpr uint32_t kMaxTilesPerStage = 2048u;
 //   - "0" -> disabled.
 // ============================================================================
 inline bool env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_SWIFT_ASM_PERSISTENT_W6");
-    if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '0' && v[1] == '\0');
+    static const bool cached = []() noexcept {
+        const char* v = std::getenv("STRATA_SWIFT_ASM_PERSISTENT_W6");
+        if (v == nullptr || v[0] == '\0') return true;
+        return !(v[0] == '0' && v[1] == '\0');
+    }();
+    return cached;
 }
 
 // ============================================================================

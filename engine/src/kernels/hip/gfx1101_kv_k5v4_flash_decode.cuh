@@ -242,10 +242,15 @@ STRATA_FD_DEV void k5v4_dequant_v_wave32(const K5v4Pools& pools,
     const float s_vec = f16_bits_to_f32(static_cast<uint16_t>(hdr & 0x7FFFu));
     const uint32_t r_g = static_cast<uint32_t>((hdr >> (16 + 6 * (dd >> 5))) & 0x3Fu);
     const float s_g = s_vec * (static_cast<float>(r_g) * (1.0f / 63.0f));
+    uint32_t packed_v = 0u;
+    if constexpr (VPL == 8) {
+        __builtin_memcpy(&packed_v, r + (dd >> 1), sizeof(uint32_t));
+    }
     #pragma unroll
     for (int k = 0; k < VPL; ++k) {
-        const int d = dd + k;
-        const uint32_t u = (static_cast<uint32_t>(r[d >> 1]) >> ((d & 1) * 4)) & 0x0Fu;
+        const uint32_t u = (VPL == 8)
+            ? ((packed_v >> (k * 4)) & 0x0Fu)
+            : ((static_cast<uint32_t>(r[(dd + k) >> 1]) >> (((dd + k) & 1) * 4)) & 0x0Fu);
         v_out[k] = k5v4_level(4, mode, static_cast<int>(u)) * s_g;
     }
 }
@@ -321,8 +326,10 @@ k5v4_flash_decode_stage1_kernel(K5v4Pools pools,
 
     // Strided loop over this split's KV positions (exact Sink-16 bypass + k5v4 dequant).
     for (int64_t pos = pos_begin + wave_id; pos < pos_end; pos += WavesPerBlock) {
+        if (pos >= pools.sink_len && k5v4_pool_row(pools, pos) < 0) continue;
         const float dot = k5v4_decode_qk_dot_wave32<HD>(q_rot, pools, pos, kvh, n_kv_heads, lane);
         const float score = dot * sm_scale;
+        if (!isfinite(score)) continue;
 
         const float m_new = fmaxf(m_acc, score);
         const float alpha = (l_acc == 0.0f) ? 0.0f : fast_exp2_f32((m_acc - m_new) * kLog2E);
@@ -523,11 +530,11 @@ inline HostK5v4Cache build_k5v4_cache_host(const float* k_unrot,
             const int64_t row = pos * n_kv_heads + kvh;
             const float* ks = k_unrot + row * head_dim;
             const float* vs = v_unrot + row * head_dim;
-            if (head_dim == 256) {
-                fwht256_encode_host(ks, k_rot);
-                fwht256_encode_host(vs, v_rot);
-                quantize_k5_host(k_rot, cache.k_k5.data() + static_cast<std::size_t>(row) * k_rb);
-                quantize_v4_host(v_rot, cache.v_k4.data() + static_cast<std::size_t>(row) * v_rb);
+            if (k5v4_hd_ok(head_dim)) {
+                fwht_encode_host(ks, k_rot, head_dim);
+                fwht_encode_host(vs, v_rot, head_dim);
+                quantize_k5v4_row_host_hd(k_rot, head_dim, false, cache.k_k5.data() + static_cast<std::size_t>(row) * k_rb);
+                quantize_k5v4_row_host_hd(v_rot, head_dim, true, cache.v_k4.data() + static_cast<std::size_t>(row) * v_rb);
                 if (kv_is_sink_pos(pos, cache.kv_sink_tokens)) {
                     store_sink_bf16_row_host(cache.k_sink.data(), pos, kvh, n_kv_heads, head_dim, k_rot);
                     store_sink_bf16_row_host(cache.v_sink.data(), pos, kvh, n_kv_heads, head_dim, v_rot);
@@ -571,7 +578,7 @@ inline void k5v4_flash_decode_stage1_host(const HostK5v4Cache& cache,
     float v_rot[256] = {};
     float o_acc[256] = {};
 
-    fwht256_encode_host(q_unrot + static_cast<std::size_t>(qh) * hd, q_rot);
+    fwht_encode_host(q_unrot + static_cast<std::size_t>(qh) * hd, q_rot, hd);
 
     float m_acc = neg_inf_f32();
     float l_acc = 0.0f;
@@ -582,8 +589,8 @@ inline void k5v4_flash_decode_stage1_host(const HostK5v4Cache& cache,
             load_sink_bf16_row_host(cache.k_sink.data(), pos, kvh, n_kv_heads, hd, k_rot);
             load_sink_bf16_row_host(cache.v_sink.data(), pos, kvh, n_kv_heads, hd, v_rot);
         } else {
-            dequantize_k5_host(cache.k_k5.data() + static_cast<std::size_t>(row) * k_rb, k_rot);
-            dequantize_v4_host(cache.v_k4.data() + static_cast<std::size_t>(row) * v_rb, v_rot);
+            dequantize_k5v4_row_host_hd(cache.k_k5.data() + static_cast<std::size_t>(row) * k_rb, hd, false, k_rot);
+            dequantize_k5v4_row_host_hd(cache.v_k4.data() + static_cast<std::size_t>(row) * v_rb, hd, true, v_rot);
         }
 
         float dot = 0.0f;
@@ -650,7 +657,7 @@ inline void k5v4_flash_decode_combine_host(const float* partial_o,
             }
         }
 
-        fwht256_decode_host(o_rot, o_dec);
+        fwht_decode_host(o_rot, o_dec, head_dim);
         std::memcpy(out + static_cast<std::size_t>(qh) * head_dim,
                     o_dec,
                     static_cast<std::size_t>(head_dim) * sizeof(float));

@@ -199,7 +199,11 @@ __global__ void __launch_bounds__(kTG) k_proj_a(const float* __restrict__ x, con
     }
     s = block_sum(s, sm);
     if (threadIdx.x == 0) {
-        if constexpr (APPLY_SILU) s = s / (1.0f + expf(-s));
+        if constexpr (APPLY_SILU) {
+            if (!isfinite(s)) s = (s > 0.0f) ? s : 0.0f;
+            else if (s <= -88.0f) s = 0.0f;
+            else if (s < 88.0f) s = s / (1.0f + expf(-s));
+        }
         tmp[static_cast<size_t>(t) * rank + r] = s;
     }
 }

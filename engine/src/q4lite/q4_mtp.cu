@@ -107,7 +107,7 @@ bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
     cudaStream_t s = I.s;
     const int run_k = std::max(1, std::min(I.K, I.max_ctx - pn + 1));
     if (run_k > 1 && !I.ensure_kv(pn + run_k - 1, err)) return false;
-    const bool legacy_scalar_h2d = env_starts_one("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D");
+    static const bool legacy_scalar_h2d = env_starts_one("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D");
     if (!legacy_scalar_h2d) {
         // Wave 8: coalesce 3 tiny stack-sourced 4B H2D DMA copies into 1 kernarg launch (bit-identical)
         gpu::spec_prime_init(I.d_conf, I.d_pn, I.d_dr, 1.0f, pn, d1, s);
@@ -230,8 +230,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
     gpu::pack_report(sd.keep, sd.am, I.d_dr, I.d_conf, I.d_report, s);
     if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 40 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec round", err)) return false;
     I.h_ids_inflight = false;
-    const uint32_t keep_u = I.h_report[0] > 0 ? static_cast<uint32_t>(I.h_report[0]) : 0u;
-    (void)strata::spec::unified_dispatch::Spec0236Context::should_skip_rollback(keep_u, static_cast<uint32_t>(N));
+    // Removed dead Spec0236Context::should_skip_rollback probe.
     std::memcpy(rep, I.h_report, 40 * sizeof(int));
     return true;
 }

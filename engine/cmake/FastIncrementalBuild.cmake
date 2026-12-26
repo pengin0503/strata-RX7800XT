@@ -150,13 +150,21 @@ if(STRATA_FAST_CCACHE)
       set(_strata_fib_hip_safe TRUE)
       set(_strata_fib_hip_skip_reason "")
 
-      # Safety check A: relocatable device code (-fgpu-rdc) breaks compiler-cache device object bundling.
-      # Check both CMAKE_HIP_FLAGS and ENV{HIPFLAGS} because enable_language(HIP) runs after this hook.
+      # Safety check A: relocatable device code (-fgpu-rdc / separable compilation) breaks compiler-cache device object bundling.
+      # Check CMAKE_HIP_FLAGS, per-config CMAKE_HIP_FLAGS_*, and ENV{HIPFLAGS} because enable_language(HIP) runs after this hook.
       set(_strata_fib_hip_flags_all "${CMAKE_HIP_FLAGS}")
+      foreach(_cfg IN ITEMS DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+        if(DEFINED CMAKE_HIP_FLAGS_${_cfg} AND NOT "${CMAKE_HIP_FLAGS_${_cfg}}" STREQUAL "")
+          string(APPEND _strata_fib_hip_flags_all " ${CMAKE_HIP_FLAGS_${_cfg}}")
+        endif()
+      endforeach()
       if(DEFINED ENV{HIPFLAGS} AND NOT "$ENV{HIPFLAGS}" STREQUAL "")
-        set(_strata_fib_hip_flags_all "${_strata_fib_hip_flags_all} $ENV{HIPFLAGS}")
+        string(APPEND _strata_fib_hip_flags_all " $ENV{HIPFLAGS}")
       endif()
-      if(_strata_fib_hip_flags_all MATCHES "(^|[ \t])-fgpu-rdc([ \t]|$)")
+      if(CMAKE_HIP_SEPARABLE_COMPILATION)
+        set(_strata_fib_hip_safe FALSE)
+        set(_strata_fib_hip_skip_reason "CMAKE_HIP_SEPARABLE_COMPILATION active")
+      elseif(_strata_fib_hip_flags_all MATCHES "(^|[ \t])-fgpu-rdc([ \t]|$)")
         set(_strata_fib_hip_safe FALSE)
         set(_strata_fib_hip_skip_reason "-fgpu-rdc active")
       endif()

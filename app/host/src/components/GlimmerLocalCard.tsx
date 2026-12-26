@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/client';
 import { Btn, ErrorNotice } from './ui';
 
@@ -65,25 +65,49 @@ export function GlimmerLocalCard() {
   const [reasoningGuard, setReasoningGuard] = useState(true);
   const [selectedLoras, setSelectedLoras] = useState<Record<string, number>>({});
 
-  async function refresh() {
+  const mountedRef = useRef(true);
+  const pollControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      pollControllerRef.current?.abort();
+      pollControllerRef.current = null;
+    };
+  }, []);
+
+  const refresh = useCallback(async (signal?: AbortSignal) => {
     try {
-      const data = await api.get<GlimmerStatusPayload>('/api/glimmer/status');
+      const data = await api.get<GlimmerStatusPayload>('/api/glimmer/status', signal);
+      if (!mountedRef.current || signal?.aborted) return;
       setSt(data);
       if (data.lastError) setErr(data.lastError);
     } catch {
       // ignore when endpoint is unavailable in isolated unit tests
     }
-  }
-
-  useEffect(() => {
-    void refresh();
   }, []);
 
   useEffect(() => {
+    const ac = new AbortController();
+    void refresh(ac.signal);
+    return () => ac.abort();
+  }, [refresh]);
+
+  useEffect(() => {
     if (!st?.running) return;
-    const id = window.setInterval(() => void refresh(), 3000);
-    return () => window.clearInterval(id);
-  }, [st?.running]);
+    const id = window.setInterval(() => {
+      pollControllerRef.current?.abort();
+      const ac = new AbortController();
+      pollControllerRef.current = ac;
+      void refresh(ac.signal);
+    }, 3000);
+    return () => {
+      window.clearInterval(id);
+      pollControllerRef.current?.abort();
+      pollControllerRef.current = null;
+    };
+  }, [st?.running, refresh]);
 
   if (!st || (!st.binExists && !st.assets.baseModel && !st.running)) {
     return null;
@@ -158,12 +182,15 @@ export function GlimmerLocalCard() {
           <strong style={{ fontSize: '15px' }}>Muse Glimmer 1.5-30B (Local RX 7800 XT)</strong>
           <p className="xs muted" style={{ margin: '2px 0 0' }}>
             {st.running && st.live ? (() => {
-              const usedMib = Math.max(0, st.live.vram_total_mib - st.live.vram_free_mib);
+              const hasVram = Number.isFinite(st.live.vram_total_mib) && Number.isFinite(st.live.vram_free_mib);
+              const usedMib = hasVram ? Math.max(0, st.live.vram_total_mib - st.live.vram_free_mib) : null;
               const parts = [
                 `Running on ${st.baseUrl}`,
                 `DFlash-2 ${st.live.dflash2 ? 'ON' : 'OFF'}`,
                 `Ctx ${Math.round(st.live.max_ctx / 1024)}K`,
-                `VRAM ${usedMib}/${st.live.vram_total_mib} MiB (free ${st.live.vram_free_mib} MiB)`,
+                ...(hasVram && usedMib !== null
+                  ? [`VRAM ${usedMib}/${st.live.vram_total_mib} MiB (free ${st.live.vram_free_mib} MiB)`]
+                  : []),
               ];
               if (typeof st.live.tok_s === 'number' && Number.isFinite(st.live.tok_s)) parts.push(`${st.live.tok_s.toFixed(1)} tok/s`);
               const acc = st.live.dflash2_accept_rate ?? st.live.accept_rate;

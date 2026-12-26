@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #if defined(__x86_64__) && (defined(__AVX2__) || defined(__FMA__))
@@ -19,7 +20,15 @@ inline constexpr float kPerceptionEmbNormEps = 1e-6f;
 inline float dot_row_f32(const float* a, const float* b, int n) noexcept {
   int i = 0;
   float sum = 0.0f;
-#if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
+#if defined(__x86_64__) && defined(__AVX512F__)
+  __m512 acc512 = _mm512_setzero_ps();
+  for (; i + 16 <= n; i += 16) {
+    __m512 va = _mm512_loadu_ps(a + i);
+    __m512 vb = _mm512_loadu_ps(b + i);
+    acc512 = _mm512_fmadd_ps(va, vb, acc512);
+  }
+  sum = _mm512_reduce_add_ps(acc512);
+#elif defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
   __m256 acc = _mm256_setzero_ps();
   for (; i + 8 <= n; i += 8) {
     __m256 va = _mm256_loadu_ps(a + i);
@@ -43,24 +52,33 @@ inline void rms_norm_inplace_no_weight(float* x, int n, float eps = kPerceptionE
   if (!x || n <= 0) return;
   double ss = 0.0;
   for (int i = 0; i < n; ++i) ss += static_cast<double>(x[i]) * static_cast<double>(x[i]);
-  const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(n)) + eps);
+  const float safe_eps = (std::isfinite(eps) && eps > 1e-12f) ? eps : 1e-12f;
+  const float denom = static_cast<float>(ss / static_cast<double>(n)) + safe_eps;
+  const float inv = (std::isfinite(denom) && denom > 0.0f) ? (1.0f / std::sqrt(denom)) : 0.0f;
   for (int i = 0; i < n; ++i) x[i] *= inv;
 }
 
 /// 2x2 spatial token merge: [H, W, C] -> [H/2, W/2, 4*C] in row-major order.
 inline bool spatial_merge_2x2(const float* src, int h, int w, int c, std::vector<float>& dst) {
   if (!src || h <= 0 || w <= 0 || c <= 0 || (h % 2) != 0 || (w % 2) != 0) return false;
-  const int oh = h / 2;
-  const int ow = w / 2;
-  dst.resize(static_cast<size_t>(oh) * static_cast<size_t>(ow) * static_cast<size_t>(4 * c));
-  for (int y = 0; y < oh; ++y) {
-    for (int x = 0; x < ow; ++x) {
-      float* out = dst.data() + (static_cast<size_t>(y) * ow + x) * (4 * c);
-      const int ys[4] = {2 * y, 2 * y, 2 * y + 1, 2 * y + 1};
-      const int xs[4] = {2 * x, 2 * x + 1, 2 * x, 2 * x + 1};
-      for (int q = 0; q < 4; ++q) {
-        const float* in = src + (static_cast<size_t>(ys[q]) * w + xs[q]) * c;
-        for (int k = 0; k < c; ++k) out[q * c + k] = in[k];
+  const size_t oh = static_cast<size_t>(h / 2);
+  const size_t ow = static_cast<size_t>(w / 2);
+  const size_t ch = static_cast<size_t>(c);
+  if (ch > std::numeric_limits<size_t>::max() / 4U) return false;
+  const size_t out_ch = ch * 4U;
+  if (oh > std::numeric_limits<size_t>::max() / ow) return false;
+  const size_t spatial = oh * ow;
+  if (spatial > std::numeric_limits<size_t>::max() / out_ch) return false;
+  dst.resize(spatial * out_ch);
+  const size_t ws = static_cast<size_t>(w);
+  for (size_t y = 0; y < oh; ++y) {
+    for (size_t x = 0; x < ow; ++x) {
+      float* out = dst.data() + (y * ow + x) * out_ch;
+      const size_t ys[4] = {2U * y, 2U * y, 2U * y + 1U, 2U * y + 1U};
+      const size_t xs[4] = {2U * x, 2U * x + 1U, 2U * x, 2U * x + 1U};
+      for (size_t q = 0; q < 4U; ++q) {
+        const float* in = src + (ys[q] * ws + xs[q]) * ch;
+        for (size_t k = 0; k < ch; ++k) out[q * ch + k] = in[k];
       }
     }
   }

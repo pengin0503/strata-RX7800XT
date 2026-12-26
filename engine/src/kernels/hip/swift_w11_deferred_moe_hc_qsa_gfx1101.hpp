@@ -114,24 +114,14 @@ STRATA_W11_T5_D float rdna3_swizzle_xor_f32(float v, std::uint32_t offset_imm) n
     std::uint32_t in_bits = 0u;
     std::uint32_t out_bits = 0u;
     std::memcpy(&in_bits, &v, sizeof(in_bits));
-    // Wave s11p34: AMDGCN bitmode XOR requires bit 15 (0x8000 | (xor_mask << 10) | 0x1F);
-    // removed dead overwritten QUAD_PERM op.
-    if (offset_imm == 16u) {
-        asm volatile("ds_swizzle_b32 %0, %1 offset:0xc01f"
-                     : "=v"(out_bits) : "v"(in_bits));
-    } else if (offset_imm == 8u) {
-        asm volatile("ds_swizzle_b32 %0, %1 offset:0xa01f"
-                     : "=v"(out_bits) : "v"(in_bits));
-    } else if (offset_imm == 4u) {
-        asm volatile("ds_swizzle_b32 %0, %1 offset:0x901f"
-                     : "=v"(out_bits) : "v"(in_bits));
-    } else if (offset_imm == 2u) {
-        asm volatile("ds_swizzle_b32 %0, %1 offset:0x881f"
-                     : "=v"(out_bits) : "v"(in_bits));
-    } else {
-        asm volatile("ds_swizzle_b32 %0, %1 offset:0x841f"
-                     : "=v"(out_bits) : "v"(in_bits));
-    }
+    // AMD RDNA3 ds_swizzle_b32 BitMode (QDMode=0): bit 15 MUST be 0: (xor_mask << 10) | 0x1F.
+    const int pattern =
+        (offset_imm == 16u) ? 0x401f :
+        (offset_imm == 8u)  ? 0x201f :
+        (offset_imm == 4u)  ? 0x101f :
+        (offset_imm == 2u)  ? 0x081f : 0x041f;
+    out_bits = static_cast<std::uint32_t>(
+        __builtin_amdgcn_ds_swizzle(static_cast<int>(in_bits), pattern));
     float out = 0.0f;
     std::memcpy(&out, &out_bits, sizeof(out));
     return out;
@@ -491,7 +481,7 @@ STRATA_W11_T5_HD AttnMergeGateQ8Stats attn_merge_gate_q8(
         }
 
         BlockQ8_1& blk = q8_out[b];
-        if (amax == 0.0f) {
+        if (!std::isfinite(amax) || amax == 0.0f) {
             blk.d_bits = 0u;
             blk.s_bits = 0u;
             std::memset(blk.qs, 0, sizeof(blk.qs));

@@ -577,7 +577,7 @@ class GlimmerPosixHttpServer {
         std::atomic<bool>& done;
         std::condition_variable& cv;
         std::thread& th;
-        ~KeepaliveJoinGuard() {
+        void stop_and_join() {
           {
             std::lock_guard<std::mutex> lk(mu);
             done.store(true, std::memory_order_release);
@@ -585,10 +585,12 @@ class GlimmerPosixHttpServer {
           cv.notify_all();
           if (th.joinable()) th.join();
         }
+        ~KeepaliveJoinGuard() { stop_and_join(); }
       } ka_guard{send_mu, stream_done, ka_cv, ka_thread};
-      const bool completed = router_.handle_chat_completions_stream(body, send_chunk);
-      (void)ka_guard;
-      if (completed && client_alive.load(std::memory_order_relaxed)) {
+      (void)router_.handle_chat_completions_stream(body, send_chunk);
+      // Join keepalive thread BEFORE emitting final HTTP/1.1 chunk terminator to prevent framing race.
+      ka_guard.stop_and_join();
+      if (client_alive.load(std::memory_order_relaxed)) {
         (void)send_all(fd, "0\r\n\r\n");
       }
       return;

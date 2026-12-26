@@ -391,7 +391,7 @@ inline uint32_t attn_env_bits() {
 inline bool attn_tail_legacy_copy_enabled() { return (attn_env_bits() & kAttnEnvTailLegacy) != 0u; }
 inline bool attn_raw_legacy_copy_enabled() { return (attn_env_bits() & kAttnEnvRawLegacy) != 0u; }
 
-bool assign_indexer_state(const AttnShape& s, size_t pages, uint8_t* p, AttnState& o) {
+bool assign_indexer_state(const AttnShape& s, size_t pages, uint8_t* p, AttnState& o, cudaStream_t stream = nullptr) {
     if (!p || pages == 0) return false;
     o.page_table = (int32_t*) p; p += al16(pages * 4);
     o.ix_tail = (float*) p;      p += al16((size_t) kTail * s.ixd * 4);
@@ -401,9 +401,9 @@ bool assign_indexer_state(const AttnShape& s, size_t pages, uint8_t* p, AttnStat
     const int np = static_cast<int>(pages);
     if ((np & 3) == 0 && is_aligned16(o.page_table)) {
         const int np4 = np >> 2;
-        init_page_table_vec4_kernel<<<(np4 + 255) / 256, 256>>>(o.page_table, np4);
+        init_page_table_vec4_kernel<<<(np4 + 255) / 256, 256, 0, stream>>>(o.page_table, np4);
     } else {
-        init_page_table_kernel<<<(np + 255) / 256, 256>>>(o.page_table, np);
+        init_page_table_kernel<<<(np + 255) / 256, 256, 0, stream>>>(o.page_table, np);
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -664,8 +664,9 @@ bool attn_global_init(const AttnShape& s, int max_pos, std::string& err) {
 
 void attn_global_release() {
     if (g_cos) K::rope_table_release(g_cos);
-    cudaFree(g_cos);
-    cudaFree(g_sin);
+    if (g_cos || g_sin) (void) cudaDeviceSynchronize();
+    if (g_cos) cudaFree(g_cos);
+    if (g_sin) cudaFree(g_sin);
     g_cos = g_sin = nullptr;
 }
 
@@ -766,10 +767,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         if (!done) {
             for (int t0 = 0; t0 < N; t0 += sc.attn_batch) {
                 const int nb = std::min(sc.attn_batch, N - t0);
-#if defined(__HIP_PLATFORM_AMD__)
-                const bool k5v4_fd_ok = k5v4_flash_decode_sink_eligible(s, st, nb);
-                (void)k5v4_fd_ok;
-#endif
+                // Removed dead k5v4_flash_decode_sink_eligible call.
                 K::qsa_decode_attn_batch(sc.q + (size_t) t0 * s.q_width(), pools, sc.sel_ids + (size_t) t0 * sc.cap, sc.steps + (size_t) t0 * K::kStepCount, sc.cap,
                                          q, sc.attn_scratch, sc.attn + (size_t) t0 * s.q_width(), nb, stream);
             }
@@ -829,7 +827,7 @@ void attn_decode_set_pos(const AttnShape& s, const AttnDecodeDev& d, int pos, cu
 
 void attn_decode_inc_pos(const AttnShape& s, const AttnDecodeDev& d, cudaStream_t stream) {
     if (!d.pos || !d.steps || s.ixb <= 0) return;
-    decode_pos_inc_kernel<<<1, 1, 0, stream>>>(d.pos, d.steps, s.ix_budget, s.ixb);
+    decode_pos_inc_kernel<<<1, 32, 0, stream>>>(d.pos, d.steps, s.ix_budget, s.ixb);
 }
 
 bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnDecodeDev& d, const float* q_proj, const float* k_proj,
@@ -961,7 +959,9 @@ void attn_win_set_pos(const AttnShape& s, const AttnWinDev& d, int pos0, int n, 
 // the same with the first position in DEVICE memory: *pos0_dev + add (MTP drafter: the position depends on the accepted count of the window before)
 namespace {
 __global__ void __launch_bounds__(256, 2) win_pos_dev_kernel(const AttnShape s, int32_t* pos_q, int32_t* pos_k, int32_t* pos_i, int32_t* steps, const int32_t* pos0p, int add, int n) {
-    fill_win_pos_impl(s, pos_q, pos_k, pos_i, steps, *pos0p + add, n);
+    const int64_t pos0_raw = static_cast<int64_t>(*pos0p) + static_cast<int64_t>(add);
+    const int pos0 = pos0_raw < 0 ? 0 : static_cast<int>(pos0_raw);
+    fill_win_pos_impl(s, pos_q, pos_k, pos_i, steps, pos0, n);
 }
 }  // namespace
 void attn_win_set_pos_dev(const AttnShape& s, const AttnWinDev& d, const int32_t* pos0_dev, int add, int n, cudaStream_t stream) {
@@ -1001,10 +1001,7 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         K::native_qsa_indexer_append_steps(raw_dst, d.steps + K::kStepPos, K::kStepCount, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
         K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, q, sc.sel_scores, stream);             // capacity grid (active = -1)
         K::qsa_block_topk(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
-#if defined(__HIP_PLATFORM_AMD__)
-        const bool k5v4_fd_ok = k5v4_flash_decode_sink_eligible(s, st, n);
-        (void)k5v4_fd_ok;
-#endif
+        // Removed dead k5v4_flash_decode_sink_eligible call.
         K::qsa_decode_attn_batch(sc.q, pools_of(st), sc.sel_ids, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, n, stream);
         if (st.kv_fmt == kKvK8V4 || st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) n * s.nh, stream);   // the values are stored rotated: rotate the mix back
         K::native_qsa_gate_apply(sc.attn, q_proj, out, n * s.nh, s.hd, stream);
@@ -1022,7 +1019,8 @@ bool attn_window_commit_dev(const AttnShape& s, const AttnWeights& w, const Attn
     const K::QsaShapes q = qshapes(s);
     try {
         if (!tail_preserved || attn_tail_legacy_copy_enabled()) {
-            cudaMemcpyAsync(st.ix_tail, vb.tail_save, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+            const cudaError_t ce = cudaMemcpyAsync(st.ix_tail, vb.tail_save, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+            if (ce != cudaSuccess) { err = std::string("attn_window_commit_dev(tail copy): ") + cudaGetErrorString(ce); return false; }
         }
         commit_pos_kernel<<<1, 32, 0, stream>>>(d.posc, d.steps, keep_dev, n);
         const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};

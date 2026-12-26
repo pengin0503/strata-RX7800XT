@@ -263,8 +263,11 @@ bool cached_hip_dev_arch(int device, std::string& arch_base_out, char* arch_raw_
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
 inline bool hipblaslt_verbose() {
-    const char* v = std::getenv("STRATA_HIPBLASLT_VERBOSE");
-    return v != nullptr && v[0] != '\0' && v[0] != '0';
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HIPBLASLT_VERBOSE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
 }
 
 struct HipLtCallKey {
@@ -412,6 +415,7 @@ struct HipLtState {
     strata::core::HipblasLtWorkspace owned_workspace;
     bool geometric_workspace = false;
     int workspace_device = -1;
+    int runtime_version = 0;
     strata::prefill::hipblaslt::TuningTable table;
     strata::prefill::hipblaslt::SwiftWarm swift;
     static constexpr size_t kFastCacheSize = 16;
@@ -633,6 +637,7 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
         std::fprintf(stderr, "prefill gemm: %s; using hipBLASEx\n", error.c_str());
         return nullptr;
     }
+    state->runtime_version = version;
     state->swift.configure(arch, version, state->table, std::getenv("STRATA_SWIFT_HIPBLASLT_WARM"),
                            std::getenv("STRATA_SWIFT_HIPBLASLT_PROBE"));
     std::fprintf(stderr, "prefill gemm: hipBLASLt tuning enabled (%zu rows, %s, version %d)\n",
@@ -709,7 +714,9 @@ HipLtCachedAlgo& resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipb
 #if defined(HIPBLASLT_VERSION_MAJOR) && (HIPBLASLT_VERSION_MAJOR * 100000 + HIPBLASLT_VERSION_MINOR * 100 + HIPBLASLT_VERSION_PATCH >= 100500)
     if (!row->kernel_name.empty()) {
         const std::string& actual_name = sol_it->second.kernel_name;
-        const bool cross_version = false;
+        const bool cross_version =
+            (state.table.format_version() == 2 && state.runtime_version != 0 &&
+             state.table.version() != state.runtime_version);
         if ((actual_name.empty() && cross_version) || (!actual_name.empty() && actual_name != row->kernel_name)) {
             if (verbose) {
                 std::fprintf(stderr, "prefill gemm: Lt fallback; solution %d kernel '%s' != V2 expected '%s' (cross_version=%d)\n",
@@ -819,7 +826,7 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
 
 #if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
 inline bool rocblas_verbose() {
-    const bool on = std::getenv("STRATA_ROCBLAS_VERBOSE") != nullptr;
+    static const bool on = std::getenv("STRATA_ROCBLAS_VERBOSE") != nullptr;
     return on;
 }
 
@@ -876,7 +883,10 @@ std::unique_ptr<RocBlasState> create_rocblas_state(void* stream, void* workspace
         std::fprintf(stderr, "prefill gemm: rocBLAS handle creation failed; its default kernels run\n");
         return nullptr;
     }
-    rocblas_set_stream(state->handle, (hipStream_t) stream);
+    if (rocblas_set_stream(state->handle, (hipStream_t) stream) != rocblas_status_success) {
+        std::fprintf(stderr, "prefill gemm: rocBLAS set_stream failed; its default kernels run\n");
+        return nullptr;
+    }
     char version[128] = {0};
     if (rocblas_get_version_string(version, sizeof version) != rocblas_status_success) {
         std::fprintf(stderr, "prefill gemm: rocBLAS version query failed; its default kernels run\n");
@@ -1153,7 +1163,14 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     scratch_elems_ = scratch_ != nullptr ? std::max<int64_t>(0, scratch_elems) : 0;
     workspace_ = workspace;
     ws_bytes_ = workspace_ != nullptr ? ws_bytes : 0;
-    if (handle_) cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes_);
+    if (handle_) {
+        const cublasStatus_t ws_st = cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes_);
+        if (ws_st != CUBLAS_STATUS_SUCCESS) {
+            (void) cudaGetLastError();
+            workspace_ = nullptr;
+            ws_bytes_ = 0;
+        }
+    }
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (hipblaslt_state_) {
         auto* state = static_cast<HipLtState*>(hipblaslt_state_);

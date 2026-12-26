@@ -157,26 +157,27 @@ void NativeHead::unload() {
     if (head_screen_2bit_) { strata::kernels::head_screen_2bit_destroy(head_screen_2bit_); head_screen_2bit_ = nullptr; }
     if (peer_device_ >= 0) {
         ScopedDev on1(peer_device_);
-        if (ev_done_) cudaEventDestroy((cudaEvent_t) ev_done_);
-        if (peer_stream_) cudaStreamDestroy((cudaStream_t) peer_stream_);
-        if (peer_weights_) cudaFree(peer_weights_);
-        if (peer_xq_) cudaFree(peer_xq_);
-        if (peer_xil_) cudaFree(peer_xil_);
-        if (peer_logits_) cudaFree(peer_logits_);
-        if (peer_arg_scratch_) cudaFree(peer_arg_scratch_);
-        if (peer_max_val_) cudaFree(peer_max_val_);
-        if (peer_max_idx_) cudaFree(peer_max_idx_);
-        if (peer_nf_) cudaFree(peer_nf_);
+        if (peer_stream_) (void) cudaStreamSynchronize((cudaStream_t) peer_stream_);
+        if (ev_done_) { cudaEventDestroy((cudaEvent_t) ev_done_); ev_done_ = nullptr; }
+        if (peer_stream_) { cudaStreamDestroy((cudaStream_t) peer_stream_); peer_stream_ = nullptr; }
+        if (peer_weights_) { cudaFree(peer_weights_); peer_weights_ = nullptr; }
+        if (peer_xq_) { cudaFree(peer_xq_); peer_xq_ = nullptr; }
+        if (peer_xil_) { cudaFree(peer_xil_); peer_xil_ = nullptr; }
+        if (peer_logits_) { cudaFree(peer_logits_); peer_logits_ = nullptr; }
+        if (peer_arg_scratch_) { cudaFree(peer_arg_scratch_); peer_arg_scratch_ = nullptr; }
+        if (peer_max_val_) { cudaFree(peer_max_val_); peer_max_val_ = nullptr; }
+        if (peer_max_idx_) { cudaFree(peer_max_idx_); peer_max_idx_ = nullptr; }
+        if (peer_nf_) { cudaFree(peer_nf_); peer_nf_ = nullptr; }
         (void) cudaGetLastError();
     }
     {
         ScopedDev on0(device_);  // no-op when device_ < 0
-        if (ev_in_) cudaEventDestroy((cudaEvent_t) ev_in_);
-        if (max_val0_) cudaFree(max_val0_);
-        if (max_idx0_) cudaFree(max_idx0_);
-        if (max_val1_) cudaFree(max_val1_);
-        if (max_idx1_) cudaFree(max_idx1_);
-        if (nf1_) cudaFree(nf1_);
+        if (ev_in_) { cudaEventDestroy((cudaEvent_t) ev_in_); ev_in_ = nullptr; }
+        if (max_val0_) { cudaFree(max_val0_); max_val0_ = nullptr; }
+        if (max_idx0_) { cudaFree(max_idx0_); max_idx0_ = nullptr; }
+        if (max_val1_) { cudaFree(max_val1_); max_val1_ = nullptr; }
+        if (max_idx1_) { cudaFree(max_idx1_); max_idx1_ = nullptr; }
+        if (nf1_) { cudaFree(nf1_); nf1_ = nullptr; }
         if (weights_) {
             strata::kernels::native_q6_k_unpack(weights_);
             strata::kernels::native_q8_0_sm60_release(weights_);

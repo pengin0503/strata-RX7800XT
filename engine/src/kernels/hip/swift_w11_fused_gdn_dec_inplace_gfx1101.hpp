@@ -147,23 +147,23 @@ STRATA_W11_D float rdna3_ds_swizzle_xor_f32(float x, int xor_mask) noexcept {
     std::memcpy(&ix, &x, sizeof(ix));
     switch (xor_mask) {
         case 1:
-            asm volatile("ds_swizzle_b32 %0, %1 offset:0x003f\n\ts_waitcnt lgkmcnt(0)"
+            asm volatile("ds_swizzle_b32 %0, %1 offset:0x841f\n\ts_waitcnt lgkmcnt(0)"
                          : "=v"(oy) : "v"(ix));
             break;
         case 2:
-            asm volatile("ds_swizzle_b32 %0, %1 offset:0x005f\n\ts_waitcnt lgkmcnt(0)"
+            asm volatile("ds_swizzle_b32 %0, %1 offset:0x881f\n\ts_waitcnt lgkmcnt(0)"
                          : "=v"(oy) : "v"(ix));
             break;
         case 4:
-            asm volatile("ds_swizzle_b32 %0, %1 offset:0x009f\n\ts_waitcnt lgkmcnt(0)"
+            asm volatile("ds_swizzle_b32 %0, %1 offset:0x901f\n\ts_waitcnt lgkmcnt(0)"
                          : "=v"(oy) : "v"(ix));
             break;
         case 8:
-            asm volatile("ds_swizzle_b32 %0, %1 offset:0x011f\n\ts_waitcnt lgkmcnt(0)"
+            asm volatile("ds_swizzle_b32 %0, %1 offset:0xa01f\n\ts_waitcnt lgkmcnt(0)"
                          : "=v"(oy) : "v"(ix));
             break;
         case 16:
-            asm volatile("ds_swizzle_b32 %0, %1 offset:0x021f\n\ts_waitcnt lgkmcnt(0)"
+            asm volatile("ds_swizzle_b32 %0, %1 offset:0xc01f\n\ts_waitcnt lgkmcnt(0)"
                          : "=v"(oy) : "v"(ix));
             break;
         default:

@@ -874,7 +874,12 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
             for (const auto& sw : I.active_swaps) {
                 I.h_tab[sw.B] = I.range.base() + sw.offA;
                 I.m->expert_in_vram[sw.B] = 1;
-                (void) cudaMemcpy(I.d_tab + sw.B, I.h_tab + sw.B, sizeof(void*), cudaMemcpyHostToDevice);
+                const cudaError_t ce = cudaMemcpy(I.d_tab + sw.B, I.h_tab + sw.B, sizeof(void*), cudaMemcpyHostToDevice);
+                if (ce != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "q4lite elastic: d_tab update failed (%s) before KV take\n", cudaGetErrorString(ce));
+                    return false;
+                }
             }
             I.async_st = Impl::AsyncState::FinalizeA;
         }
@@ -885,7 +890,12 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
                 std::swap(I.off[sw.A], I.off[sw.B]);
                 std::swap(I.end[sw.A], I.end[sw.B]);
                 I.h_tab[sw.A] = I.ap(I.off[sw.A]);
-                (void) cudaMemcpy(I.d_tab + sw.A, I.h_tab + sw.A, sizeof(void*), cudaMemcpyHostToDevice);
+                const cudaError_t ce = cudaMemcpy(I.d_tab + sw.A, I.h_tab + sw.A, sizeof(void*), cudaMemcpyHostToDevice);
+                if (ce != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "q4lite elastic: d_tab update failed (%s) before KV take\n", cudaGetErrorString(ce));
+                    return false;
+                }
             }
             I.swaps += static_cast<uint64_t>(I.active_swaps.size());
         }
@@ -930,7 +940,12 @@ void ElasticExperts::give(const std::vector<unsigned long long>& chunks) {
             for (const auto& sw : I.active_swaps) {
                 I.h_tab[sw.B] = I.range.base() + sw.offA;
                 I.m->expert_in_vram[sw.B] = 1;
-                (void) cudaMemcpy(I.d_tab + sw.B, I.h_tab + sw.B, sizeof(void*), cudaMemcpyHostToDevice);
+                const cudaError_t ce = cudaMemcpy(I.d_tab + sw.B, I.h_tab + sw.B, sizeof(void*), cudaMemcpyHostToDevice);
+                if (ce != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "q4lite elastic: d_tab update failed (%s) in KV give\n", cudaGetErrorString(ce));
+                    return;
+                }
             }
             I.async_st = Impl::AsyncState::FinalizeA;
         }
@@ -941,7 +956,12 @@ void ElasticExperts::give(const std::vector<unsigned long long>& chunks) {
                 std::swap(I.off[sw.A], I.off[sw.B]);
                 std::swap(I.end[sw.A], I.end[sw.B]);
                 I.h_tab[sw.A] = I.ap(I.off[sw.A]);
-                (void) cudaMemcpy(I.d_tab + sw.A, I.h_tab + sw.A, sizeof(void*), cudaMemcpyHostToDevice);
+                const cudaError_t ce = cudaMemcpy(I.d_tab + sw.A, I.h_tab + sw.A, sizeof(void*), cudaMemcpyHostToDevice);
+                if (ce != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "q4lite elastic: d_tab update failed (%s) in KV give\n", cudaGetErrorString(ce));
+                    return;
+                }
             }
             I.swaps += static_cast<uint64_t>(I.active_swaps.size());
         }

@@ -29,8 +29,8 @@ const GIB = 1024 ** 3;
 export const TOTAL_DDR5_GIB = 32.00;
 export const DEFAULT_RESERVED_FREE_RAM_GIB = 6.50;
 export const HEAVY_DEV_RESERVED_FREE_RAM_GIB = 8.50;
-export const VRAM_CAP_GIB = 14.50;
-export const VRAM_CAP_MIB = 14848;
+export const VRAM_CAP_GIB = 15.50;
+export const VRAM_CAP_MIB = 15872;
 export const PAGEFILE_CAP_GIB = 0;
 export const IO_READ_CAP_MBPS = 0;
 
@@ -70,11 +70,11 @@ export const HYSTERESIS_BANDS_GIB = Object.freeze({
   CRITICAL_EXIT_MARGIN: -0.50,
   DEGRADED_EXIT_MARGIN: 0.75,
   GUARDED_EXIT_MARGIN: 2.25,
-  // VRAM approach / recovery thresholds (strict hard cap is always 14.50 GiB)
-  VRAM_DEGRADED_ENTER: 14.00,
-  VRAM_CRITICAL_EXIT: 14.25,
-  VRAM_DEGRADED_EXIT: 13.75,
-  VRAM_GUARDED_EXIT: 13.50,
+  // VRAM approach / recovery thresholds (strict hard cap is always 15.50 GiB)
+  VRAM_DEGRADED_ENTER: 15.00,
+  VRAM_CRITICAL_EXIT: 15.25,
+  VRAM_DEGRADED_EXIT: 14.75,
+  VRAM_GUARDED_EXIT: 14.50,
   // Foreground RAM spike threshold for early guarded reaction
   FOREGROUND_SPIKE_DELTA_GIB: 0.75,
 });

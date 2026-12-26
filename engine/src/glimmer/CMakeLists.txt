@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   set(_glimmer_standalone ON)
   project(strata_glimmer LANGUAGES CXX)
-  set(CMAKE_CXX_STANDARD 20)
+  set(CMAKE_CXX_STANDARD 23)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
   set(CMAKE_CXX_EXTENSIONS OFF)
   set(_glimmer_hip_default OFF)
@@ -20,7 +20,7 @@ else()
 endif()
 
 option(GLIMMER_ENABLE_HIP "Enable ROCm HIP gfx1101 kernels for Muse Glimmer 1.5 30B" ${_glimmer_hip_default})
-option(GLIMMER_ENABLE_ZEN5_AVX512 "Enable Zen 5 AVX-512F/BW/VL/VBMI/VNNI codegen" OFF)
+option(GLIMMER_ENABLE_ZEN5_AVX512 "Enable Zen 5 AVX-512F/BW/VL/VBMI/VNNI codegen" ON)
 option(GLIMMER_BUILD_CLI "Build strata-glimmer standalone CLI/server binary" ON)
 option(GLIMMER_BUILD_TESTS "Build Muse Glimmer 1.5 C++20 verification tests" ${_glimmer_tests_default})
 
@@ -84,10 +84,11 @@ if(PkgConfig_FOUND)
   endif()
 endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(glimmer_runtime PRIVATE -Wall -Wextra -Wconversion $<$<BOOL:${_glimmer_werror}>:-Werror>)
+  target_compile_options(glimmer_runtime PRIVATE -O3 -Wall -Wextra -Wconversion $<$<BOOL:${_glimmer_werror}>:-Werror>)
   if(GLIMMER_ENABLE_ZEN5_AVX512 AND NOT STRATA_HOST_ZEN5)
     target_compile_options(glimmer_headers INTERFACE
-      $<$<COMPILE_LANGUAGE:CXX>:-mavx512f;-mavx512bw;-mavx512vl;-mavx512vbmi;-mavx512vnni>)
+      $<$<COMPILE_LANGUAGE:CXX>:-O3;-march=znver5;-mtune=znver5;-mavx512f;-mavx512dq;-mavx512bw;-mavx512vl;-mavx512vbmi;-mavx512vnni;-mavx512bf16;-mf16c;-mfma;-mbmi2;-mprefer-vector-width=512>
+      $<$<COMPILE_LANGUAGE:HIP>:-Xarch_host;-march=znver5;-Xarch_host;-O3>)
   endif()
 endif()
 
@@ -106,7 +107,7 @@ if(GLIMMER_ENABLE_HIP)
     hip/glimmer_dflash2_gfx1101.hip
   )
   set_target_properties(glimmer_hip PROPERTIES
-    HIP_STANDARD 20
+    HIP_STANDARD 23
     HIP_STANDARD_REQUIRED ON
     HIP_EXTENSIONS OFF
     POSITION_INDEPENDENT_CODE ON
@@ -122,7 +123,7 @@ if(GLIMMER_BUILD_CLI)
   if(GLIMMER_ENABLE_HIP)
     target_link_libraries(strata-glimmer PRIVATE glimmer_hip)
     set_target_properties(strata-glimmer PROPERTIES
-      BUILD_RPATH "/opt/rocm/lib;/opt/rocm/core-10.2/lib"
+      BUILD_RPATH "$ORIGIN;/opt/rocm/lib;/opt/rocm-10.2/lib;/opt/rocm/core-10.2/lib"
     )
   endif()
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -156,11 +157,11 @@ if(GLIMMER_BUILD_TESTS)
     add_test(NAME glimmer_suffix_test COMMAND glimmer_suffix_test)
 
 add_executable(glimmer_vision_cpu_kernels_test tests/glimmer_vision_cpu_kernels_test.cpp)
-target_include_directories(glimmer_vision_cpu_kernels_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/engine/include)
+target_link_libraries(glimmer_vision_cpu_kernels_test PRIVATE glimmer_headers)
 add_test(NAME glimmer_vision_cpu_kernels_test COMMAND glimmer_vision_cpu_kernels_test)
   if(GLIMMER_ENABLE_HIP)
     add_executable(glimmer_swa_test EXCLUDE_FROM_ALL tests/test_swa_prefill.cpp)
     target_link_libraries(glimmer_swa_test PRIVATE glimmer_hip)
-    set_target_properties(glimmer_swa_test PROPERTIES BUILD_RPATH "/opt/rocm/lib;/opt/rocm/core-10.2/lib")
+    set_target_properties(glimmer_swa_test PROPERTIES BUILD_RPATH "$ORIGIN;/opt/rocm/lib;/opt/rocm-10.2/lib;/opt/rocm/core-10.2/lib")
   endif()
 endif()

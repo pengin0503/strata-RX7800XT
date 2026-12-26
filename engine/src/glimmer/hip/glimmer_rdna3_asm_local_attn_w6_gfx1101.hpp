@@ -168,7 +168,7 @@ static_assert(kLdsBytes == 0, "LDS must be 0 B");
     uint32_t packed = 0U;
     asm("v_perm_b32 %0, %1, %2, %3"
         : "=v"(packed)
-        : "v"(w0), "v"(w1), "v"(kSel));
+        : "v"(w0), "v"(w1), "s"(kSel));
     return packed;
 #else
     return pack_4xi8(b0, b1, b2, b3);
@@ -481,11 +481,83 @@ inline void local_attn_q8_verify_m16_host_w6(
 //    Fused Q8_0 KV ring append + GQA-16 M=16 verify sliding-window attention.
 // ============================================================================
 #if defined(__HIPCC__)
+// Phase 1 split into its own kernel so all KV ring writes commit before any CTA reads (eliminates inter-CTA race).
+template <int kHeadDim = kDefaultHeadDim>
+static __global__ void __launch_bounds__(32) glimmer_local_attn_q8_ring_append_w6_kernel(
+    const float* __restrict__ new_k_f32,   // [verify_m, num_kv_heads, kHeadDim]
+    const float* __restrict__ new_v_f32,   // [verify_m, num_kv_heads, kHeadDim]
+    int8_t* __restrict__ k_ring_q8,        // [num_kv_heads, window, kHeadDim]
+    float* __restrict__ k_ring_scale,      // [num_kv_heads, window]
+    int8_t* __restrict__ v_ring_q8,        // [num_kv_heads, window, kHeadDim]
+    float* __restrict__ v_ring_scale,      // [num_kv_heads, window]
+    int base_pos,
+    int verify_m,
+    int num_kv_heads,
+    int window) {
+    static_assert(kHeadDim == 128, "Wave32 4-elem/lane layout expects kHeadDim == 128");
+    const int lane = static_cast<int>(threadIdx.x);
+    const int kvh = static_cast<int>(blockIdx.x);
+    const int m = static_cast<int>(blockIdx.y);
+    if (kvh >= num_kv_heads || m >= verify_m || !new_k_f32 || !new_v_f32) {
+        return;
+    }
+    const int q_pos = base_pos + m;
+    const int d0 = lane * 4;
+    const std::size_t kv_ring_stride =
+        static_cast<std::size_t>(window) * static_cast<std::size_t>(kHeadDim);
+    const std::size_t src_off =
+        (static_cast<std::size_t>(m) * static_cast<std::size_t>(num_kv_heads) +
+         static_cast<std::size_t>(kvh)) * static_cast<std::size_t>(kHeadDim);
+    const int slot = ring_slot_idx(q_pos, window);
+
+    float k0 = new_k_f32[src_off + d0 + 0];
+    float k1 = new_k_f32[src_off + d0 + 1];
+    float k2 = new_k_f32[src_off + d0 + 2];
+    float k3 = new_k_f32[src_off + d0 + 3];
+    float k_max = fmaxf(fmaxf(fabsf(k0), fabsf(k1)), fmaxf(fabsf(k2), fabsf(k3)));
+    k_max = rdna3_wave32_max_dpp_permlane_f32(k_max);
+    const float k_scale = (k_max > 0.0f) ? (k_max / kQ8QuantMax) : 0.0f;
+    const float k_inv = (k_scale > 0.0f) ? rdna3_rcp_f32(k_scale) : 0.0f;
+    const uint32_t k_pk = rdna3_perm_b32_pack4xi8(
+        quantize_f32_to_i8_clamped(k0, k_inv),
+        quantize_f32_to_i8_clamped(k1, k_inv),
+        quantize_f32_to_i8_clamped(k2, k_inv),
+        quantize_f32_to_i8_clamped(k3, k_inv));
+    reinterpret_cast<uint32_t*>(
+        k_ring_q8 + static_cast<std::size_t>(kvh) * kv_ring_stride +
+        static_cast<std::size_t>(slot) * static_cast<std::size_t>(kHeadDim))[lane] = k_pk;
+    if (lane == 0) {
+        k_ring_scale[static_cast<std::size_t>(kvh) * static_cast<std::size_t>(window) + slot] =
+            k_scale;
+    }
+
+    float v0 = new_v_f32[src_off + d0 + 0];
+    float v1 = new_v_f32[src_off + d0 + 1];
+    float v2 = new_v_f32[src_off + d0 + 2];
+    float v3 = new_v_f32[src_off + d0 + 3];
+    float v_max = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    v_max = rdna3_wave32_max_dpp_permlane_f32(v_max);
+    const float v_scale = (v_max > 0.0f) ? (v_max / kQ8QuantMax) : 0.0f;
+    const float v_inv = (v_scale > 0.0f) ? rdna3_rcp_f32(v_scale) : 0.0f;
+    const uint32_t v_pk = rdna3_perm_b32_pack4xi8(
+        quantize_f32_to_i8_clamped(v0, v_inv),
+        quantize_f32_to_i8_clamped(v1, v_inv),
+        quantize_f32_to_i8_clamped(v2, v_inv),
+        quantize_f32_to_i8_clamped(v3, v_inv));
+    reinterpret_cast<uint32_t*>(
+        v_ring_q8 + static_cast<std::size_t>(kvh) * kv_ring_stride +
+        static_cast<std::size_t>(slot) * static_cast<std::size_t>(kHeadDim))[lane] = v_pk;
+    if (lane == 0) {
+        v_ring_scale[static_cast<std::size_t>(kvh) * static_cast<std::size_t>(window) + slot] =
+            v_scale;
+    }
+}
+
 template <int kHeadDim = kDefaultHeadDim>
 static __global__ void __launch_bounds__(32) glimmer_local_attn_q8_asm_w6_kernel(
     const float* __restrict__ q_f32,       // [verify_m, num_q_heads, kHeadDim]
-    const float* __restrict__ new_k_f32,   // [verify_m, num_kv_heads, kHeadDim]
-    const float* __restrict__ new_v_f32,   // [verify_m, num_kv_heads, kHeadDim]
+    const float* __restrict__ new_k_f32,   // unused (appended by ring_append kernel)
+    const float* __restrict__ new_v_f32,   // unused (appended by ring_append kernel)
     int8_t* __restrict__ k_ring_q8,        // [num_kv_heads, window, kHeadDim]
     float* __restrict__ k_ring_scale,      // [num_kv_heads, window]
     int8_t* __restrict__ v_ring_q8,        // [num_kv_heads, window, kHeadDim]
@@ -498,6 +570,8 @@ static __global__ void __launch_bounds__(32) glimmer_local_attn_q8_asm_w6_kernel
     int window,
     float attn_scale) {
     static_assert(kHeadDim == 128, "Wave32 4-elem/lane layout expects kHeadDim == 128");
+    (void)new_k_f32;
+    (void)new_v_f32;
 
     const int lane = static_cast<int>(threadIdx.x);
     const int qh = static_cast<int>(blockIdx.x);
@@ -512,59 +586,6 @@ static __global__ void __launch_bounds__(32) glimmer_local_attn_q8_asm_w6_kernel
     const int d0 = lane * 4;
     const std::size_t kv_ring_stride =
         static_cast<std::size_t>(window) * static_cast<std::size_t>(kHeadDim);
-
-    // Phase 1: First Q head in each GQA group appends K/V for token (base_pos + m)
-    // using v_max_f32_dpp + v_rcp_f32 + v_perm_b32 4xi8 packing.
-    if ((qh % gqa_ratio) == 0 && new_k_f32 != nullptr && new_v_f32 != nullptr) {
-        const std::size_t src_off =
-            (static_cast<std::size_t>(m) * static_cast<std::size_t>(num_kv_heads) +
-             static_cast<std::size_t>(kvh)) * static_cast<std::size_t>(kHeadDim);
-        const int slot = ring_slot_idx(q_pos, window);
-
-        // Append K
-        float k0 = new_k_f32[src_off + d0 + 0];
-        float k1 = new_k_f32[src_off + d0 + 1];
-        float k2 = new_k_f32[src_off + d0 + 2];
-        float k3 = new_k_f32[src_off + d0 + 3];
-        float k_max = fmaxf(fmaxf(fabsf(k0), fabsf(k1)), fmaxf(fabsf(k2), fabsf(k3)));
-        k_max = rdna3_wave32_max_dpp_permlane_f32(k_max);
-        const float k_scale = (k_max > 0.0f) ? (k_max / kQ8QuantMax) : 0.0f;
-        const float k_inv = (k_scale > 0.0f) ? rdna3_rcp_f32(k_scale) : 0.0f;
-        const uint32_t k_pk = rdna3_perm_b32_pack4xi8(
-            quantize_f32_to_i8_clamped(k0, k_inv),
-            quantize_f32_to_i8_clamped(k1, k_inv),
-            quantize_f32_to_i8_clamped(k2, k_inv),
-            quantize_f32_to_i8_clamped(k3, k_inv));
-        reinterpret_cast<uint32_t*>(
-            k_ring_q8 + static_cast<std::size_t>(kvh) * kv_ring_stride +
-            static_cast<std::size_t>(slot) * static_cast<std::size_t>(kHeadDim))[lane] = k_pk;
-        if (lane == 0) {
-            k_ring_scale[static_cast<std::size_t>(kvh) * static_cast<std::size_t>(window) + slot] =
-                k_scale;
-        }
-
-        // Append V
-        float v0 = new_v_f32[src_off + d0 + 0];
-        float v1 = new_v_f32[src_off + d0 + 1];
-        float v2 = new_v_f32[src_off + d0 + 2];
-        float v3 = new_v_f32[src_off + d0 + 3];
-        float v_max = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-        v_max = rdna3_wave32_max_dpp_permlane_f32(v_max);
-        const float v_scale = (v_max > 0.0f) ? (v_max / kQ8QuantMax) : 0.0f;
-        const float v_inv = (v_scale > 0.0f) ? rdna3_rcp_f32(v_scale) : 0.0f;
-        const uint32_t v_pk = rdna3_perm_b32_pack4xi8(
-            quantize_f32_to_i8_clamped(v0, v_inv),
-            quantize_f32_to_i8_clamped(v1, v_inv),
-            quantize_f32_to_i8_clamped(v2, v_inv),
-            quantize_f32_to_i8_clamped(v3, v_inv));
-        reinterpret_cast<uint32_t*>(
-            v_ring_q8 + static_cast<std::size_t>(kvh) * kv_ring_stride +
-            static_cast<std::size_t>(slot) * static_cast<std::size_t>(kHeadDim))[lane] = v_pk;
-        if (lane == 0) {
-            v_ring_scale[static_cast<std::size_t>(kvh) * static_cast<std::size_t>(window) + slot] =
-                v_scale;
-        }
-    }
 
     // Phase 2: Quantize Q row (4 elems/lane across 32 lanes) & compute q_sum.
     const std::size_t q_off =

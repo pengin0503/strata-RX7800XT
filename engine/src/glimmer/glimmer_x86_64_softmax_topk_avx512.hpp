@@ -24,18 +24,32 @@ inline void softmax_inplace_scalar_ref(float* logits, size_t n) {
   if (n == 0) {
     return;
   }
-  float max_val = logits[0];
-  for (size_t i = 1; i < n; ++i) {
-    if (logits[i] > max_val) {
+  float max_val = -std::numeric_limits<float>::infinity();
+  for (size_t i = 0; i < n; ++i) {
+    if (std::isfinite(logits[i]) && logits[i] > max_val) {
       max_val = logits[i];
     }
   }
+  if (!std::isfinite(max_val)) {
+    const float unif = 1.0f / static_cast<float>(n);
+    std::fill_n(logits, n, unif);
+    return;
+  }
   double sum = 0.0;
   for (size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(logits[i])) {
+      logits[i] = 0.0f;
+      continue;
+    }
     const float d = std::clamp(logits[i] - max_val, -86.0f, 0.0f);
     const float e = std::exp(d);
-    logits[i] = e;
-    sum += static_cast<double>(e);
+    logits[i] = std::isfinite(e) ? e : 0.0f;
+    sum += static_cast<double>(logits[i]);
+  }
+  if (!(sum > 0.0) || !std::isfinite(sum)) {
+    const float unif = 1.0f / static_cast<float>(n);
+    std::fill_n(logits, n, unif);
+    return;
   }
   const float inv_sum = static_cast<float>(1.0 / sum);
   for (size_t i = 0; i < n; ++i) {

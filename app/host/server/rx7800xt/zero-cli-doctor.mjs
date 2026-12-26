@@ -10,8 +10,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const DEFAULT_REPAIR_PRESET_ID = 'qwen4_35b_k5v4_262k_0ssd';
-export const DEFAULT_OS_PROFILE = 'ubuntu_2404_display';
+export const DEFAULT_REPAIR_PRESET_ID = 'qwen4_35b_k5v4_262k';
+export const DEFAULT_OS_PROFILE = 'ubuntu_2404_headless';
 export const DEFAULT_MODEL_MOUNT_DIR = '/mnt/k-drive/Models';
 export const VISION_GPU_THRESHOLD_GIB = 22;
 

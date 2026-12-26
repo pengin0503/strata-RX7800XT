@@ -57,7 +57,8 @@ inline bool verify_w3_iq3_parse_env(const char* val) noexcept {
 }
 
 inline bool verify_w3_iq3_enabled() noexcept {
-  return verify_w3_iq3_parse_env(std::getenv("STRATA_GLIMMER_VERIFY_W3_IQ3"));
+  static const bool s_enabled = verify_w3_iq3_parse_env(std::getenv("STRATA_GLIMMER_VERIFY_W3_IQ3"));
+  return s_enabled;
 }
 
 // --- Architectural & Sizing Constants ---

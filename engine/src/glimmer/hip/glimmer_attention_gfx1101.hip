@@ -470,8 +470,11 @@ void glimmer_swa_decode_w32_kernel(
   float l_sum = 0.0f;
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
+  int cur_slot = static_cast<int>(static_cast<int64_t>(window_start_slot) % SWA_RING_CAP);
+  if (cur_slot < 0) cur_slot += SWA_RING_CAP;
   for (int t = 0; t < window_len; ++t) {
-    const int slot = static_cast<int>((static_cast<int64_t>(window_start_slot) + t) % SWA_RING_CAP);
+    const int slot = cur_slot;
+    if (++cur_slot == SWA_RING_CAP) cur_slot = 0;
     const size_t off = (static_cast<size_t>(slot) * NUM_KV_HEADS + static_cast<size_t>(kvh)) * HEAD_DIM;
     const __half* kp = k_ring + off;
     const __half* vp = v_ring + off;
@@ -705,7 +708,15 @@ void glimmer_final_logit_softcap_kernel(
   if (idx >= vocab_size) return;
   const float x = strata::gfx1101::math::sanitize_finite_f32(logits[idx]);
   constexpr float kPreFoldedSoftcapScale = OUTPUT_MULTIPLIER / FINAL_LOGIT_CAP;
-  logits[idx] = FINAL_LOGIT_CAP * tanhf(x * kPreFoldedSoftcapScale);
+  const float u = x * kPreFoldedSoftcapScale;
+  if (u >= 10.0f) {
+    logits[idx] = FINAL_LOGIT_CAP;
+  } else if (u <= -10.0f) {
+    logits[idx] = -FINAL_LOGIT_CAP;
+  } else {
+    const float e = strata::gfx1101::math::exp2_f32(-2.0f * u * 1.4426950408889634f);
+    logits[idx] = FINAL_LOGIT_CAP * (2.0f / (1.0f + e) - 1.0f);
+  }
 }
 
 // ============================================================================
@@ -875,7 +886,9 @@ void glimmer_global_flashdecode_kvstat_splitk_t(
           }
         }
       }
-      __syncthreads();
+      if (tile_base + TILE_T < t_end) {
+        __syncthreads();
+      }
       cur_buf = next_buf;
     }
   }
@@ -1125,7 +1138,7 @@ void glimmer_swa_ring_flashdecode_gfx1101(
   po[lane + 64] = acc2 * inv_l;
   po[lane + 96] = acc3 * inv_l;
   if (lane == 0) {
-    const float lse = m_max * kLn2 + logf(l_sum);
+    const float lse = (l_sum > 0.0f) ? (m_max * kLn2 + logf(l_sum)) : -1e30f;
     partial_lse[sh] = (l_sum > 0.0f && isfinite(lse)) ? lse : -1e30f;
   }
 }
@@ -1290,7 +1303,7 @@ void glimmer_global_flashdecode_turbo3_gfx1101(
   po[lane + 64] = strata::gfx1101::math::sanitize_finite_f32(acc[2] * inv_l);
   po[lane + 96] = strata::gfx1101::math::sanitize_finite_f32(acc[3] * inv_l);
   if (lane == 0) {
-    const float lse = m_max + logf(l_sum);
+    const float lse = (l_sum > 0.0f) ? (m_max + logf(l_sum)) : -1e30f;
     partial_lse[sh] = (l_sum > 0.0f && isfinite(lse)) ? lse : -1e30f;
   }
 }

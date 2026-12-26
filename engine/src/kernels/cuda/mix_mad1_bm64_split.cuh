@@ -234,8 +234,15 @@ struct MixBm64BucketBuf {
     Mix1PrefillTask* d_buf = nullptr;
     int32_t* d_cnts = nullptr;
     int cap_per_bucket = 0;
-    bool ensure(int n_tasks) {
+    bool ensure(int n_tasks, hipStream_t s) {
         if (n_tasks <= cap_per_bucket && d_buf && d_cnts) return true;
+        if (d_buf || d_cnts) {
+            hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+            if (hipStreamIsCapturing(s, &cap) == hipSuccess && cap != hipStreamCaptureStatusNone) {
+                return false;
+            }
+            (void)hipStreamSynchronize(s);
+        }
         if (d_buf) { (void)hipFree(d_buf); d_buf = nullptr; }
         if (d_cnts) { (void)hipFree(d_cnts); d_cnts = nullptr; }
         cap_per_bucket = (n_tasks < 1024) ? 1024 : n_tasks;
@@ -266,10 +273,10 @@ inline void launch_mix_mad1_moe_prefill_wmma_bm64_split(
         !d_table || !d_tasks || !d_x_f16 || !d_out_f32) return;
     static MixBm64BucketBuf g_bkt;
     const dim3 grid(static_cast<unsigned>((N_out + 63) / 64), static_cast<unsigned>(n_tasks));
-    if (g_bkt.ensure(n_tasks)) {
+    if (g_bkt.ensure(n_tasks, s)) {
         Mix1PrefillTask* b2 = g_bkt.d_buf;
-        Mix1PrefillTask* b3 = g_bkt.d_buf + g_bkt.cap_per_bucket;
-        Mix1PrefillTask* b4 = g_bkt.d_buf + 2 * g_bkt.cap_per_bucket;
+        Mix1PrefillTask* b3 = g_bkt.d_buf + static_cast<size_t>(g_bkt.cap_per_bucket);
+        Mix1PrefillTask* b4 = g_bkt.d_buf + static_cast<size_t>(g_bkt.cap_per_bucket) * 2u;
         hipLaunchKernelGGL(
             mix_bucket_prefill_tasks_kernel,
             dim3(1), dim3(256), 0, s,

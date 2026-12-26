@@ -295,14 +295,17 @@ __global__ void __launch_bounds__(128, 2) w12_gqa_attn_prefill_kernel(
       uint32_t u[8];
     } pf;
     uint32_t own_w[4];
+    uint32_t peer_w[4];
 #pragma unroll
-    for (int w = 0; w < 4; ++w) own_w[w] = pack_half2_bits(p[2 * w], p[2 * w + 1]);
+    for (int w = 0; w < 4; ++w) {
+      own_w[w] = pack_half2_bits(p[2 * w], p[2 * w + 1]);
+      peer_w[w] = strata::core::wave32_shfl_xor_u32<16>(own_w[w]);
+    }
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
       const uint32_t own_pair = own_w[e >> 1];
       const uint32_t own_half = (e & 1) ? (own_pair >> 16) : (own_pair & 0xFFFFU);
-      const uint32_t peer_pair =
-          strata::core::wave32_shfl_xor_u32<16>(own_w[e >> 1]);
+      const uint32_t peer_pair = peer_w[e >> 1];
       const uint32_t peer_half = (e & 1) ? (peer_pair >> 16) : (peer_pair & 0xFFFFU);
       pf.u[e] = (hi == 0) ? (own_half | (peer_half << 16))
                           : (peer_half | (own_half << 16));
@@ -344,11 +347,24 @@ __global__ void __launch_bounds__(128, 2) w12_gqa_attn_prefill_kernel(
           static_cast<size_t>(d0);
       const float* so = &s_out[(wave * 16 + row) * 36 + seg * 16];
       float y[16];
+      if (Gate != nullptr) {
+        const float4* g4p = reinterpret_cast<const float4*>(Gate + q_off);
 #pragma unroll
-      for (int t = 0; t < 16; ++t) {
-        const float g = Gate[q_off + t];
-        const float sig = 1.0f / (1.0f + exp2f(-g * kW12Log2E));
-        y[t] = so[t] * sig;
+        for (int k = 0; k < 4; ++k) {
+          const float4 g4 = g4p[k];
+          const float gs[4] = {g4.x, g4.y, g4.z, g4.w};
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const int t = k * 4 + j;
+            const float sig = 1.0f / (1.0f + exp2f(-gs[j] * kW12Log2E));
+            y[t] = so[t] * sig;
+          }
+        }
+      } else {
+#pragma unroll
+        for (int t = 0; t < 16; ++t) {
+          y[t] = so[t];
+        }
       }
       if (out_f32) {
         float* dst = out_f32 + q_off;

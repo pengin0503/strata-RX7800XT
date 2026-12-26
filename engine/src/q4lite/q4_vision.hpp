@@ -147,7 +147,8 @@ public:
 private:
     // strata-vision's record: int32 'SVE1', n, nx, ny, n_embd, then float32 [n][n_embd] (the grid is ny x nx merged tokens = a 2ny x 2nx patch grid)
     static bool load_sve(const std::string& path, std::vector<float>& rows, ling32::PreparedImage& im, std::string& err) {
-        std::FILE* f = std::fopen(path.c_str(), "rb");
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> fp(std::fopen(path.c_str(), "rb"), &std::fclose);
+        std::FILE* f = fp.get();
         if (!f) { err = "cannot read " + path; return false; }
         int32_t h[5];
         bool ok = std::fread(h, sizeof(int32_t), 5, f) == 5 && h[0] == 0x31455653 && h[1] > 0 && h[2] > 0 && h[3] > 0 && h[2] <= INT_MAX / 2 && h[3] <= INT_MAX / 2 && static_cast<int64_t>(h[2]) * h[3] == h[1] && h[4] > 0;
@@ -161,7 +162,7 @@ private:
                 ok = std::fread(rows.data(), sizeof(float), rows.size(), f) == rows.size();
             }
         }
-        std::fclose(f);
+        fp.reset();
         if (!ok) { err = path + " is not a picture record"; return false; }
         im.gh = 2 * h[3];
         im.gw = 2 * h[2];

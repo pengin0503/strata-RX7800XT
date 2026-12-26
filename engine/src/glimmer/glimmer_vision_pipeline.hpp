@@ -23,6 +23,7 @@
 #include "glimmer_rx7800xt_guard.hpp"
 
 #include "strata/common/checked_io.hpp"
+#include <cstdlib>
 #include "strata/core/vision_preprocess.hpp"
 
 #include <algorithm>
@@ -235,8 +236,11 @@ class IVisionEncoderBackend {
 };
 
 [[nodiscard]] inline bool vision_dynamic_offload_enabled() noexcept {
-  const char* v = std::getenv("STRATA_GLIMMER_VISION_DYNAMIC_OFFLOAD");
-  return v != nullptr && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+  static const bool enabled = []() noexcept {
+    const char* v = std::getenv("STRATA_GLIMMER_VISION_DYNAMIC_OFFLOAD");
+    return v != nullptr && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+  }();
+  return enabled;
 }
 
 class SyntheticCpuVisionBackend final : public IVisionEncoderBackend {
@@ -307,6 +311,10 @@ class SyntheticCpuVisionBackend final : public IVisionEncoderBackend {
                            static_cast<size_t>(tile.canvas_size.h);
       const size_t patch_px = static_cast<size_t>(img.align_px);
 
+      if (coords.size() > static_cast<size_t>(img.total_tokens) - tok_cursor) {
+        if (err) *err = "tile token count exceeds PreprocessedImage::total_tokens";
+        return false;
+      }
       for (size_t idx = 0; idx < coords.size(); ++idx) {
         const auto c = coords[idx];
         double sum_r = 0.0, sum_g = 0.0, sum_b = 0.0;
@@ -649,8 +657,8 @@ class GlimmerVisionPipeline {
     }
 
     if (active_mode_ == vision::VisionMode::kGpu && preferred_gpu_backend != nullptr) {
-      (void)ensure_loaded_for_image_turn(preferred_gpu_backend, err);
-      if (preferred_gpu_backend->encode_and_project(prep, cfg_, out, stats_, err)) {
+      if (ensure_loaded_for_image_turn(preferred_gpu_backend, err) &&
+          preferred_gpu_backend->encode_and_project(prep, cfg_, out, stats_, err)) {
         return VisionPipelineStatus::kOk;
       }
       ++stats_.gpu_fallback_to_cpu_count;

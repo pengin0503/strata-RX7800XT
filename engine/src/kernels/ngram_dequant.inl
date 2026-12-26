@@ -316,8 +316,8 @@ void q5_1_dequant_row_simd(const uint8_t* row, float* out160) {
         const __m512i x_lo = _mm512_mask_or_epi32(lo4, static_cast<__mmask16>(h & 0xFFFFu), lo4, bit4);
         const __m512i x_hi = _mm512_mask_or_epi32(hi4, static_cast<__mmask16>(h >> 16), hi4, bit4);
         float* dst = out160 + b * 32;
-        _mm512_storeu_ps(dst, _mm512_add_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(x_lo), vd), vm));
-        _mm512_storeu_ps(dst + 16, _mm512_add_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(x_hi), vd), vm));
+        _mm512_storeu_ps(dst, _mm512_fmadd_ps(_mm512_cvtepi32_ps(x_lo), vd, vm));
+        _mm512_storeu_ps(dst + 16, _mm512_fmadd_ps(_mm512_cvtepi32_ps(x_hi), vd, vm));
     }
 #elif defined(__AVX2__)
     const __m256i mask_nibble = _mm256_set1_epi32(0x0F);
@@ -354,19 +354,19 @@ void q5_1_dequant_row_simd(const uint8_t* row, float* out160) {
 }
 
 void dequant_q5_1(const uint8_t* row, float scale, float* out160) {
-    bool simd_on = false;
-    if (const char* v = std::getenv("STRATA_PLE_Q5_1_SIMD"); v != nullptr && v[0] != '\0') {
-        char* end = nullptr;
-        const long parsed = std::strtol(v, &end, 10);
-        simd_on = (end != v && parsed != 0);
-    } else {
+    static const bool kSimdOn = []() noexcept {
+        if (const char* v = std::getenv("STRATA_PLE_Q5_1_SIMD"); v != nullptr && v[0] != '\0') {
+            char* end = nullptr;
+            const long parsed = std::strtol(v, &end, 10);
+            return (end != v && parsed != 0);
+        }
 #if defined(__AVX512F__) || defined(__AVX2__)
-        simd_on = true;
+        return true;
 #else
-        simd_on = false;
+        return false;
 #endif
-    }
-    if (simd_on && scale == 1.0f) {
+    }();
+    if (kSimdOn && scale == 1.0f) {
         q5_1_dequant_row_simd(row, out160);
         return;
     }

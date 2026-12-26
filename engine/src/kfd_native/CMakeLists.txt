@@ -6,7 +6,8 @@ project(strata_kfd_native LANGUAGES CXX)
 add_library(strata_kfd_native INTERFACE)
 target_include_directories(strata_kfd_native INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(strata_kfd_native INTERFACE cxx_std_23)
-target_compile_options(strata_kfd_native INTERFACE -Wall -Wextra -Wconversion)
+# Ubuntu 24.04 GCC 13 detects the 9700X with -march=native but has no znver5 flag.
+target_compile_options(strata_kfd_native INTERFACE -O3 -march=native -Wall -Wextra -Wconversion)
 
 # Hardware-free C++23 verification test binary (links ONLY libc + libpthread/libstdc++)
 add_executable(test_kfd_native_cxx23 tests/test_kfd_native_cxx23.cpp)
@@ -71,9 +72,9 @@ target_link_libraries(strata-glimmer-kfd PRIVATE strata_kfd_native)
 option(STRATA_BUILD_OFFLINE_HSACO "Compile Glimmer gfx1101 .hip kernels offline to standalone .hsaco ELFs" OFF)
 if(STRATA_BUILD_OFFLINE_HSACO)
   find_program(STRATA_OFFLINE_HIPCLANG NAMES amdclang++ clang++
-    HINTS "$ENV{ROCM_PATH}/llvm/bin" "$ENV{ROCM_PATH}/bin" "/opt/rocm/llvm/bin" "/opt/rocm/bin" REQUIRED)
+    HINTS "$ENV{ROCM_PATH}/llvm/bin" "$ENV{ROCM_PATH}/bin" "/opt/rocm/llvm/bin" "/opt/rocm/bin" "/opt/rocm-10.2/llvm/bin" "/opt/rocm-10.2/bin" REQUIRED)
   find_program(STRATA_LLVM_READOBJ NAMES llvm-readobj
-    HINTS "$ENV{ROCM_PATH}/llvm/bin" "$ENV{ROCM_PATH}/bin" "/opt/rocm/llvm/bin" "/opt/rocm/bin" REQUIRED)
+    HINTS "$ENV{ROCM_PATH}/llvm/bin" "$ENV{ROCM_PATH}/bin" "/opt/rocm/llvm/bin" "/opt/rocm/bin" "/opt/rocm-10.2/llvm/bin" "/opt/rocm-10.2/bin" REQUIRED)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
   set(_glimmer_dir "${CMAKE_CURRENT_SOURCE_DIR}/../glimmer")
@@ -98,7 +99,7 @@ if(STRATA_BUILD_OFFLINE_HSACO)
         --offload-arch=gfx1101
         -mno-wavefrontsize64
         -mcode-object-version=5
-        -fno-gpu-rdc -O3 -std=c++20
+        -fno-gpu-rdc -O3 -std=c++23
         -DSTRATA_ENABLE_HIP=1 -DSTRATA_WMMA_GFX11=1
         -DSTRATA_NATIVE_KFD_ONLY=1 -D__HIP_PLATFORM_AMD__=1
         "-I${_glimmer_dir}" "-I${_glimmer_dir}/hip"

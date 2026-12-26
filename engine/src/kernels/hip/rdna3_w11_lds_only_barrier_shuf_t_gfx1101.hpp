@@ -204,7 +204,8 @@ STRATA_W11_LOB_HD float direct_q8_kv_expand_elem(
 // For pure XOR swap by `xor_mask` in [0, 31]:
 //   and_mask = 0x1F, or_mask = 0x00, offset = and_mask | (or_mask << 5) | (xor_mask << 10).
 STRATA_W11_LOB_HD constexpr uint16_t encode_ds_swizzle_xor_offset(uint16_t xor_mask) noexcept {
-    return static_cast<uint16_t>(0x001Fu | ((xor_mask & 0x1Fu) << 10u));
+    // RDNA3 ds_swizzle_b32 bit-masked mode requires bit 15 = 1 (0x8000).
+    return static_cast<uint16_t>(0x801Fu | ((xor_mask & 0x1Fu) << 10u));
 }
 
 STRATA_W11_LOB_HD uint32_t rdna3_ds_swizzle_xor_b32(uint32_t val, uint16_t xor_mask) noexcept {

@@ -100,7 +100,8 @@ static_assert(sizeof(Float4W3) == 16u, "Float4W3 must be 16 bytes");
 }
 
 [[nodiscard]] inline bool swift_moe_dec_w3_enabled() noexcept {
-    return env_enabled_value(std::getenv("STRATA_SWIFT_MOE_DEC_W3"));
+    static const bool cached = env_enabled_value(std::getenv("STRATA_SWIFT_MOE_DEC_W3"));
+    return cached;
 }
 
 // ---------------------------------------------------------------------------
@@ -173,20 +174,20 @@ static_assert(sizeof(Float4W3) == 16u, "Float4W3 must be 16 bytes");
 #if defined(__HIPCC__)
 
 STRATA_W3_D float wave32_shfl_xor_max_f32(float v) noexcept {
-    v = fmaxf(v, __shfl_xor(v, 16, kWaveSize));
-    v = fmaxf(v, __shfl_xor(v, 8,  kWaveSize));
-    v = fmaxf(v, __shfl_xor(v, 4,  kWaveSize));
-    v = fmaxf(v, __shfl_xor(v, 2,  kWaveSize));
-    v = fmaxf(v, __shfl_xor(v, 1,  kWaveSize));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xFEDCBA98u, false, false)));
     return v;
 }
 
 STRATA_W3_D int32_t wave32_shfl_xor_sum_i32(int32_t v) noexcept {
-    v += __shfl_xor(v, 16, kWaveSize);
-    v += __shfl_xor(v, 8,  kWaveSize);
-    v += __shfl_xor(v, 4,  kWaveSize);
-    v += __shfl_xor(v, 2,  kWaveSize);
-    v += __shfl_xor(v, 1,  kWaveSize);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x168, 0xF, 0xF, true);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x164, 0xF, 0xF, true);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x162, 0xF, 0xF, true);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x161, 0xF, 0xF, true);
+    v += __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xFEDCBA98u, false, false);
     return v;
 }
 
@@ -330,8 +331,11 @@ __global__ __launch_bounds__(256) void moe_down_vec4_scatter_w3_kernel(
     const int tok  = static_cast<int>(blockIdx.y);
     if (tok >= n_tokens || vidx >= n_embd_vec4) return;
 
-    const float4* __restrict__ exp4 = reinterpret_cast<const float4*>(expert_out);
-    float4* __restrict__ out4       = reinterpret_cast<float4*>(token_out);
+    if (!expert_out || !tok_slots || !tok_weights || !token_out) return;
+    const bool aligned16 = (((reinterpret_cast<uintptr_t>(expert_out) |
+                              reinterpret_cast<uintptr_t>(token_out)) & 15u) == 0u);
+    const float4* __restrict__ exp4 = aligned16 ? reinterpret_cast<const float4*>(expert_out) : nullptr;
+    float4* __restrict__ out4       = aligned16 ? reinterpret_cast<float4*>(token_out) : nullptr;
 
     const int base_slot = tok * top_k;
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -345,8 +349,20 @@ __global__ __launch_bounds__(256) void moe_down_vec4_scatter_w3_kernel(
         for (int j = 0; j < CN; ++j) {
             if (j < chunk) {
                 const int slot = tok_slots[base_slot + k0 + j];
-                reg_w[j] = tok_weights[base_slot + k0 + j];
-                reg_v[j] = exp4[static_cast<std::size_t>(slot) * static_cast<std::size_t>(n_embd_vec4) + static_cast<std::size_t>(vidx)];
+                if (slot >= 0) {
+                    reg_w[j] = tok_weights[base_slot + k0 + j];
+                    const std::size_t off = static_cast<std::size_t>(slot) * static_cast<std::size_t>(n_embd_vec4) +
+                                            static_cast<std::size_t>(vidx);
+                    if (aligned16) {
+                        reg_v[j] = exp4[off];
+                    } else {
+                        const float* p = expert_out + off * 4u;
+                        reg_v[j] = make_float4(p[0], p[1], p[2], p[3]);
+                    }
+                } else {
+                    reg_w[j] = 0.0f;
+                    reg_v[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
             } else {
                 reg_w[j] = 0.0f;
                 reg_v[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -363,7 +379,13 @@ __global__ __launch_bounds__(256) void moe_down_vec4_scatter_w3_kernel(
         }
     }
 
-    out4[static_cast<std::size_t>(tok) * static_cast<std::size_t>(n_embd_vec4) + static_cast<std::size_t>(vidx)] = acc;
+    const std::size_t out_off = static_cast<std::size_t>(tok) * static_cast<std::size_t>(n_embd_vec4) + static_cast<std::size_t>(vidx);
+    if (aligned16) {
+        out4[out_off] = acc;
+    } else {
+        float* dst = token_out + out_off * 4u;
+        dst[0] = acc.x; dst[1] = acc.y; dst[2] = acc.z; dst[3] = acc.w;
+    }
 }
 
 inline void launch_moe_down_vec4_scatter_w3(

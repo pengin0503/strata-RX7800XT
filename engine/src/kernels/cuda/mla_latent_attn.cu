@@ -129,8 +129,10 @@ int ceil_div(int a, int b) { return (a + b - 1) / b; }
 struct Chosen { int variant, rm, n_split, split_len; };
 
 bool mma_allowed(const MlaLatentArgs& a) {
-    const char* e = std::getenv("STRATA_MLA_MMA");
-    const bool env_off = (e != nullptr && e[0] == '0');
+    static const bool env_off = []() {
+        const char* e = std::getenv("STRATA_MLA_MMA");
+        return e != nullptr && e[0] == '0';
+    }();
     return a.allow_mma && !env_off;
 }
 
@@ -160,20 +162,24 @@ Chosen choose(const MlaLatentArgs& a) {
         if (d.smem_optin >= static_cast<int>(fast_smem_bytes(16))) { c.variant = kVarFast16; c.rm = 16; }
         else if (d.smem_optin >= static_cast<int>(fast_smem_bytes(8))) { c.variant = kVarFast8; c.rm = 8; }
         // STRATA_MLA_FORCE=rm8|generic: test hooks that run the small-shared-memory (sm_75) variant or the generic kernel on any device
-        const char* force_env = std::getenv("STRATA_MLA_FORCE");
-        const int force = !force_env ? 0 : !std::strcmp(force_env, "rm8") ? 1 : !std::strcmp(force_env, "generic") ? 2 : 0;
+        static const int force = []() {
+            const char* force_env = std::getenv("STRATA_MLA_FORCE");
+            return !force_env ? 0 : !std::strcmp(force_env, "rm8") ? 1 : !std::strcmp(force_env, "generic") ? 2 : 0;
+        }();
         if (force == 1 && d.smem_optin >= static_cast<int>(fast_smem_bytes(8))) { c.variant = kVarFast8; c.rm = 8; }
         if (force == 2) { c.variant = kVarGeneric; c.rm = 1; }
         const bool want_tc = a.precision == MlaPrecision::kTcFast || a.precision == MlaPrecision::kTcSplit || (a.precision == MlaPrecision::kAuto && tc_by_default(a, d));
         if (force == 0 && want_tc && mma_allowed(a) && kTcCompiled && d.cc >= 75 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, false))) {
             c.variant = (a.precision == MlaPrecision::kTcFast) ? kVarTcFast : kVarTcSplit;
-            const char* mt_env = std::getenv("STRATA_MLA_SPLIT_MT");
-            int split_mt2 = 2;
-            if (mt_env != nullptr && mt_env[0] != '\0') {
-                char* end = nullptr;
-                const long parsed = std::strtol(mt_env, &end, 10);
-                if (end != mt_env) split_mt2 = static_cast<int>(parsed);
-            }
+            static const int split_mt2 = []() {
+                const char* mt_env = std::getenv("STRATA_MLA_SPLIT_MT");
+                if (mt_env != nullptr && mt_env[0] != '\0') {
+                    char* end = nullptr;
+                    const long parsed = std::strtol(mt_env, &end, 10);
+                    if (end != mt_env) return static_cast<int>(parsed);
+                }
+                return 2;
+            }();
             c.rm = (c.variant == kVarTcSplit && split_mt2 == 2 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, true)) && a.n_head % 32 == 0 && a.n_tok >= 16 && !a.bit_exact_per_query) ? 32 : (c.variant == kVarTcFast && a.n_head % 32 == 0 && (static_cast<long>(a.n_tok) * (a.n_head / 32) >= 16 || (a.type == MlaCacheType::kQ8_0 && a.n_head >= 128 && d.sm >= 96)) && !a.bit_exact_per_query) ? 32 : 16;
         }
     }

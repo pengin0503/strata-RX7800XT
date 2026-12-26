@@ -292,13 +292,14 @@ STRATA_K5V4_HD int k5v4_nearest_code(int bits, int mode, float z) noexcept {
 //   Forward: y = H D x / sqrt(256) = H D x / 16
 //   Inverse: x = D H y / sqrt(256) = D H y / 16
 // -----------------------------------------------------------------------------
-inline void fwht256_encode_host(const float in[256], float out[256]) noexcept {
-    constexpr float kInvSqrt256 = 0.0625f;
-    for (int d = 0; d < 256; ++d) {
-        out[d] = (k5v4_sign_flip(d) ? -in[d] : in[d]) * kInvSqrt256;
+inline void fwht_encode_host(const float* in, float* out, int hd) noexcept {
+    if (!k5v4_hd_ok(hd)) return;
+    const float inv_sqrt_hd = (hd == 256) ? 0.0625f : ((hd == 128) ? 0.08838834764831845f : 0.125f);
+    for (int d = 0; d < hd; ++d) {
+        out[d] = (k5v4_sign_flip(d) ? -in[d] : in[d]) * inv_sqrt_hd;
     }
-    for (int len = 1; len < 256; len <<= 1) {
-        for (int i = 0; i < 256; i += (len << 1)) {
+    for (int len = 1; len < hd; len <<= 1) {
+        for (int i = 0; i < hd; i += (len << 1)) {
             for (int j = 0; j < len; ++j) {
                 const float u = out[i + j];
                 const float v = out[i + j + len];
@@ -309,13 +310,14 @@ inline void fwht256_encode_host(const float in[256], float out[256]) noexcept {
     }
 }
 
-inline void fwht256_decode_host(const float in[256], float out[256]) noexcept {
-    constexpr float kInvSqrt256 = 0.0625f;
-    for (int d = 0; d < 256; ++d) {
-        out[d] = in[d] * kInvSqrt256;
+inline void fwht_decode_host(const float* in, float* out, int hd) noexcept {
+    if (!k5v4_hd_ok(hd)) return;
+    const float inv_sqrt_hd = (hd == 256) ? 0.0625f : ((hd == 128) ? 0.08838834764831845f : 0.125f);
+    for (int d = 0; d < hd; ++d) {
+        out[d] = in[d] * inv_sqrt_hd;
     }
-    for (int len = 1; len < 256; len <<= 1) {
-        for (int i = 0; i < 256; i += (len << 1)) {
+    for (int len = 1; len < hd; len <<= 1) {
+        for (int i = 0; i < hd; i += (len << 1)) {
             for (int j = 0; j < len; ++j) {
                 const float u = out[i + j];
                 const float v = out[i + j + len];
@@ -324,25 +326,33 @@ inline void fwht256_decode_host(const float in[256], float out[256]) noexcept {
             }
         }
     }
-    for (int d = 0; d < 256; ++d) {
+    for (int d = 0; d < hd; ++d) {
         if (k5v4_sign_flip(d)) out[d] = -out[d];
     }
+}
+
+inline void fwht256_encode_host(const float in[256], float out[256]) noexcept {
+    fwht_encode_host(in, out, 256);
+}
+
+inline void fwht256_decode_host(const float in[256], float out[256]) noexcept {
+    fwht_decode_host(in, out, 256);
 }
 
 // -----------------------------------------------------------------------------
 // Host Row Quantize / Dequantize (K 5-bit = 168 B, V 4-bit = 136 B @ HD=256)
 // -----------------------------------------------------------------------------
-inline void quantize_k5v4_row_host(const float y[256], bool is_v, uint8_t* dst) noexcept {
-    constexpr int HD = 256;
-    constexpr int NGRP = HD / kK5v4GroupSize; // 8
+inline void quantize_k5v4_row_host_hd(const float* y, int hd, bool is_v, uint8_t* dst) noexcept {
+    if (!k5v4_hd_ok(hd)) return;
+    const int ngrp = hd / kK5v4GroupSize;
     const int cbits = is_v ? 4 : 5;
-    const int row_bytes = is_v ? k5v4_v_row_bytes(HD) : k5v4_k_row_bytes(HD);
-    const int hdr_off = k5v4_hdr_offset(HD, is_v);
+    const int row_bytes = is_v ? k5v4_v_row_bytes(hd) : k5v4_k_row_bytes(hd);
+    const int hdr_off = k5v4_hdr_offset(hd, is_v);
 
     std::memset(dst, 0, static_cast<size_t>(row_bytes));
-    float am_g[NGRP] = {0};
+    float am_g[8] = {0};
     float am_vec = 0.0f;
-    for (int g = 0; g < NGRP; ++g) {
+    for (int g = 0; g < ngrp; ++g) {
         float m = 0.0f;
         for (int j = 0; j < kK5v4GroupSize; ++j) {
             const float a = std::fabs(y[g * kK5v4GroupSize + j]);
@@ -353,8 +363,8 @@ inline void quantize_k5v4_row_host(const float y[256], bool is_v, uint8_t* dst) 
     }
     if (am_vec <= 0.0f) return;
 
-    uint8_t r_g[NGRP] = {0};
-    for (int g = 0; g < NGRP; ++g) {
+    uint8_t r_g[8] = {0};
+    for (int g = 0; g < ngrp; ++g) {
         if (am_g[g] <= 0.0f) {
             r_g[g] = 0;
         } else {
@@ -372,7 +382,7 @@ inline void quantize_k5v4_row_host(const float y[256], bool is_v, uint8_t* dst) 
             const uint16_t sh = f32_to_f16_bits(std::min(am_vec * clips[cj], 65504.0f)) & 0x7FFFu;
             const float s_vec = f16_bits_to_f32(sh);
             float err = 0.0f;
-            for (int g = 0; g < NGRP; ++g) {
+            for (int g = 0; g < ngrp; ++g) {
                 const float s_g = s_vec * (static_cast<float>(r_g[g]) * (1.0f / 63.0f));
                 const float inv = (s_g > 0.0f) ? (1.0f / s_g) : 0.0f;
                 for (int j = 0; j < kK5v4GroupSize; ++j) {
@@ -392,37 +402,45 @@ inline void quantize_k5v4_row_host(const float y[256], bool is_v, uint8_t* dst) 
     }
 
     const float s_vec = f16_bits_to_f32(best_sh);
-    for (int d = 0; d < HD; ++d) {
+    for (int d = 0; d < hd; ++d) {
         const int g = d >> 5;
         const float s_g = s_vec * (static_cast<float>(r_g[g]) * (1.0f / 63.0f));
         const float inv = (s_g > 0.0f) ? (1.0f / s_g) : 0.0f;
         const int u = k5v4_nearest_code(cbits, best_mode, y[d] * inv);
         dst[d >> 1] |= static_cast<uint8_t>((u & 0x0Fu) << ((d & 1) * 4));
         if (!is_v && (u & 0x10) != 0) {
-            dst[HD / 2 + (d >> 3)] |= static_cast<uint8_t>(1u << (d & 7));
+            dst[hd / 2 + (d >> 3)] |= static_cast<uint8_t>(1u << (d & 7));
         }
     }
-    const uint64_t hdr = pack_k5v4_hdr(best_sh, static_cast<uint8_t>(best_mode), r_g, NGRP);
+    const uint64_t hdr = pack_k5v4_hdr(best_sh, static_cast<uint8_t>(best_mode), r_g, ngrp);
     std::memcpy(dst + hdr_off, &hdr, sizeof(hdr));
 }
 
-inline void dequantize_k5v4_row_host(const uint8_t* src, bool is_v, float out[256]) noexcept {
-    constexpr int HD = 256;
-    constexpr int NGRP = HD / kK5v4GroupSize;
+inline void quantize_k5v4_row_host(const float y[256], bool is_v, uint8_t* dst) noexcept {
+    quantize_k5v4_row_host_hd(y, 256, is_v, dst);
+}
+
+inline void dequantize_k5v4_row_host_hd(const uint8_t* src, int hd, bool is_v, float* out) noexcept {
+    if (!k5v4_hd_ok(hd)) return;
+    const int ngrp = hd / kK5v4GroupSize;
     const int cbits = is_v ? 4 : 5;
     uint64_t hdr_raw = 0;
-    std::memcpy(&hdr_raw, src + k5v4_hdr_offset(HD, is_v), sizeof(hdr_raw));
-    const K5v4Header hdr = unpack_k5v4_hdr(hdr_raw, NGRP);
+    std::memcpy(&hdr_raw, src + k5v4_hdr_offset(hd, is_v), sizeof(hdr_raw));
+    const K5v4Header hdr = unpack_k5v4_hdr(hdr_raw, ngrp);
     const float s_vec = f16_bits_to_f32(hdr.s_vec_f16);
-    for (int d = 0; d < HD; ++d) {
+    for (int d = 0; d < hd; ++d) {
         const int g = d >> 5;
         const float s_g = s_vec * (static_cast<float>(hdr.r_g[g]) * (1.0f / 63.0f));
         uint32_t u = (static_cast<uint32_t>(src[d >> 1]) >> ((d & 1) * 4)) & 0x0Fu;
         if (!is_v) {
-            u |= ((static_cast<uint32_t>(src[HD / 2 + (d >> 3)]) >> (d & 7)) & 1u) << 4;
+            u |= ((static_cast<uint32_t>(src[hd / 2 + (d >> 3)]) >> (d & 7)) & 1u) << 4;
         }
         out[d] = k5v4_level(cbits, static_cast<int>(hdr.mode), static_cast<int>(u)) * s_g;
     }
+}
+
+inline void dequantize_k5v4_row_host(const uint8_t* src, bool is_v, float out[256]) noexcept {
+    dequantize_k5v4_row_host_hd(src, 256, is_v, out);
 }
 
 // Convenience aliases matching Track 6 spec
@@ -695,11 +713,22 @@ STRATA_K5V4_DEV float k5v4_decode_qk_dot_wave32(const float (&q_rot)[HD / 32], c
     const int dd = lane * VPL;
     const uint32_t r_g = static_cast<uint32_t>((hdr >> (16 + 6 * (dd >> 5))) & 0x3Fu);
     const float s_g = s_vec * (static_cast<float>(r_g) * (1.0f / 63.0f));
+    uint32_t packed_lo = 0u;
+    uint32_t msb_byte = 0u;
+    if constexpr (VPL == 8) {
+        __builtin_memcpy(&packed_lo, r + (dd >> 1), sizeof(uint32_t));
+        msb_byte = static_cast<uint32_t>(r[HD / 2 + (dd >> 3)]);
+    }
     #pragma unroll
     for (int k = 0; k < VPL; ++k) {
-        const int d = dd + k;
-        uint32_t u = (static_cast<uint32_t>(r[d >> 1]) >> ((d & 1) * 4)) & 0x0Fu;
-        u |= ((static_cast<uint32_t>(r[HD / 2 + (d >> 3)]) >> (d & 7)) & 1u) << 4;
+        uint32_t u;
+        if constexpr (VPL == 8) {
+            u = ((packed_lo >> (k * 4)) & 0x0Fu) | (((msb_byte >> k) & 1u) << 4);
+        } else {
+            const int d = dd + k;
+            u = (static_cast<uint32_t>(r[d >> 1]) >> ((d & 1) * 4)) & 0x0Fu;
+            u |= ((static_cast<uint32_t>(r[HD / 2 + (d >> 3)]) >> (d & 7)) & 1u) << 4;
+        }
         acc = fmaf(q_rot[k], k5v4_level(5, mode, static_cast<int>(u)) * s_g, acc);
     }
     return k5v4_wave_sum(acc, 32);

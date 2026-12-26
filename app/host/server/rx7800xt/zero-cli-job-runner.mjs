@@ -521,6 +521,7 @@ export function createZeroCliJobRunner({
     const child = spawnImpl(spec.command, spec.args, {
       cwd: spec.cwd,
       shell: false,
+      detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, ...spec.envOverrides },
     });
@@ -593,11 +594,18 @@ export function createZeroCliJobRunner({
       const proc = activeProcs.get(id);
       activeProcs.delete(id);
       if (proc && typeof proc.kill === 'function') {
-        try {
-          proc.kill('SIGTERM');
-        } catch {
-          // Process may have already exited.
-        }
+        const killGroup = (sig) => {
+          if (process.platform !== 'win32' && Number.isInteger(proc.pid) && proc.pid > 0) {
+            try { process.kill(-proc.pid, sig); return; } catch {}
+          }
+          try { proc.kill(sig); } catch {}
+        };
+        killGroup('SIGTERM');
+        const forceTimer = setTimeout(() => {
+          if (proc.exitCode === null) killGroup('SIGKILL');
+        }, 3000);
+        forceTimer.unref?.();
+        proc.once?.('exit', () => clearTimeout(forceTimer));
       }
     }
     return toSnapshot(job);

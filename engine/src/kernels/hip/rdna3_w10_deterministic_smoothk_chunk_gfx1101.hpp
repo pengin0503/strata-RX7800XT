@@ -89,11 +89,12 @@ STRATA_W10_DSK_HD std::size_t tensor_offset(TensorLayout layout,
 // Device-Guarded RDNA3 Primitives (`v_rcp_f32`, `ds_swizzle_b32`, `v_perm_b32`)
 // ============================================================================
 STRATA_W10_DSK_HD float rdna3_rcp_f32(float x) noexcept {
+    if (x == 0.0f) return 0.0f;
     float out = 0.0f;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     asm volatile("v_rcp_f32 %0, %1" : "=v"(out) : "v"(x));
 #else
-    out = (x != 0.0f) ? (1.0f / x) : 0.0f;
+    out = 1.0f / x;
 #endif
     return out;
 }
@@ -102,14 +103,9 @@ template <uint16_t XorMask>
 STRATA_W10_DSK_HD uint32_t rdna3_ds_swizzle_xor_b32(uint32_t val) noexcept {
     static_assert(XorMask < 32u, "Wave32 XOR mask must be in [0, 31]");
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    // AMD GCN/RDNA3 ds_swizzle_b32 QDMode=0 bitfield:
-    //   [15] = 1, [14:10] = xor_mask, [9:5] = or_mask (0), [4:0] = and_mask (0x1f)
-    constexpr uint16_t kSwizzleOffset = static_cast<uint16_t>(0x8000u | (XorMask << 10) | 0x1fu);
-    uint32_t out = 0u;
-    asm volatile("ds_swizzle_b32 %0, %1 offset:%2"
-                 : "=v"(out)
-                 : "v"(val), "i"(kSwizzleOffset));
-    return out;
+    // AMD GCN/RDNA3 ds_swizzle_b32 BitMode (QDMode=0): bit 15 MUST be 0.
+    constexpr uint16_t kSwizzleOffset = static_cast<uint16_t>((XorMask << 10) | 0x1fu);
+    return static_cast<uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(val), kSwizzleOffset));
 #else
     return val;
 #endif

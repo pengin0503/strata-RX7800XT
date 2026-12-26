@@ -898,8 +898,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     err = "native dense (STRATA_HC_Q8): scratch size overflow"; return false;
                 }
                 const size_t stride = ((size_t)elems * 2 + 255) & ~size_t{255};
-                if (g_hc_stride[dev]) {
-                    if (g_hc_stride[dev] < stride) {
+                size_t existing_stride = 0;
+                {
+                    std::lock_guard<std::mutex> lock(g_hc_mu);
+                    existing_stride = g_hc_stride[dev];
+                }
+                if (existing_stride) {
+                    if (existing_stride < stride) {
                         err = "native dense (STRATA_HC_Q8): existing scratch is too small"; return false;
                     }
                 } else {
@@ -966,22 +971,28 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         }
         tensor_count_ = pending.size() + hc_refs_written.size();
         if (materialize) {
-            auto* base = static_cast<uint8_t*>(materialize.release());
             const int dev = materialize_device;
+            uint8_t* published = nullptr;
             {
                 std::lock_guard<std::mutex> lock(g_hc_mu);
-                for (int cls = 0; cls < 2; ++cls)
-                    for (int slot = 0; slot < 2; ++slot)
-                        g_hc_scratch[dev][cls][slot] = base + (cls * 2 + slot) * materialize_stride;
-                for (int slot = 0; slot < 2; ++slot) {
-                    g_hc_ev[dev][slot] = hc_events.events[slot];
-                    g_hc_ev_set[dev][slot] = false;
-                    hc_events.events[slot] = nullptr;
+                if (g_hc_stride[dev] == 0) {
+                    auto* base = static_cast<uint8_t*>(materialize.release());
+                    for (int cls = 0; cls < 2; ++cls)
+                        for (int slot = 0; slot < 2; ++slot)
+                            g_hc_scratch[dev][cls][slot] = base + (cls * 2 + slot) * materialize_stride;
+                    for (int slot = 0; slot < 2; ++slot) {
+                        g_hc_ev[dev][slot] = hc_events.events[slot];
+                        g_hc_ev_set[dev][slot] = false;
+                        hc_events.events[slot] = nullptr;
+                    }
+                    g_hc_stride[dev] = materialize_stride;
+                    published = base;
                 }
-                g_hc_stride[dev] = materialize_stride;
             }
-            hc_materialize_ = base;
-            hc_materialize_device_ = dev;
+            if (published) {
+                hc_materialize_ = published;
+                hc_materialize_device_ = dev;
+            }
         }
         if (packed_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",

@@ -1,16 +1,19 @@
 // Included inside namespace strata::core from conversation_state.cpp
 namespace {
 bool swap_env_disabled() noexcept {
-    static constexpr const char* kVars[] = {
-        "STRATA_PARK_ASYNC",
-        "STRATA_CKPT_ASYNC",
-        "STRATA_SNAPSHOT_VERIFY",
-        "STRATA_SNAPSHOT_FULL_CAPTURE",
-        "STRATA_CKPT_REREAD",
-    };
-    for (const char* name : kVars)
-        if (std::getenv(name) != nullptr) return true;
-    return false;
+    static const bool cached = []() noexcept {
+        static constexpr const char* kVars[] = {
+            "STRATA_PARK_ASYNC",
+            "STRATA_CKPT_ASYNC",
+            "STRATA_SNAPSHOT_VERIFY",
+            "STRATA_SNAPSHOT_FULL_CAPTURE",
+            "STRATA_CKPT_REREAD",
+        };
+        for (const char* name : kVars)
+            if (std::getenv(name) != nullptr) return true;
+        return false;
+    }();
+    return cached;
 }
 } // namespace
 

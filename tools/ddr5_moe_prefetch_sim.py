@@ -40,8 +40,8 @@ GPU_ARCH: str = "gfx1101"
 GPU_NAME: str = "AMD Radeon RX 7800 XT 16GB"
 CPU_NAME: str = "AMD Ryzen 7 9700X"
 
-DEFAULT_VRAM_CAP_GIB: float = 14.50
-DEFAULT_VRAM_CAP_MIB: float = 14848.0  # 14.50 GiB hard WDDM cap
+DEFAULT_VRAM_CAP_GIB: float = 15.50
+DEFAULT_VRAM_CAP_MIB: float = 15872.0  # 15.50 GiB headless ROCm 10.2 cap
 VRAM_PEAK_BW_GB_S: float = 624.0
 VRAM_SUSTAINED_BW_GB_S: float = 510.0
 PCIE_H2D_BW_GB_S: float = 25.0  # PCIe 4.0 x16 effective H2D SDMA
@@ -559,7 +559,7 @@ def simulate_prefetch(
     ple_spec = PLE_QUANTS[cfg.ple_quant]
     kv_spec = KV_FORMATS[kv_key]
 
-    # --- 1. VRAM non-expert + SDMA staging accounting (strictly <= 14,848 MiB) ---
+    # --- 1. VRAM non-expert + SDMA staging accounting (strictly <= 15,872 MiB) ---
     trunk_mib = model_spec.trunk_with_unused_embd_mib - (STRIP_UNUSED_EMBD_SAVE_MIB if cfg.strip_unused_embd else 0.0)
     packed_overhead = Q6_Q8_PACKED_OVERHEAD_MIB if cfg.q6_q8_packed else 0.0
 

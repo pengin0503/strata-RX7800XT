@@ -38,8 +38,8 @@ __device__ __forceinline__ float activation_f32(uint16_t x) { return f32_from_bf
 __device__ __forceinline__ void store_activation(float* dst, int i, float x) { dst[i] = x; }
 __device__ __forceinline__ void store_activation(uint16_t* dst, int i, float x) { dst[i] = bf16_from_f32(x); }
 
-__device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
-__device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float silu_f(float x) { return x / (1.0f + exp2f(-x * 1.4426950408889634f)); }
+__device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + exp2f(-x * 1.4426950408889634f)); }
 
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && \
     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
@@ -338,8 +338,11 @@ void launch_gr_read_fallback(const float* R, const float* w_norm, const uint16_t
 inline bool no_multi_gr() {
     const int state = strata::common::detail::env_flag_tristate("STRATA_NO_MULTI_GR");
     if (state >= 0) return state == 1;
-    const char* v = std::getenv("STRATA_NO_MULTI_GR");
-    return (v != nullptr && v[0] != '\0') ? (std::strtol(v, nullptr, 10) != 0) : false;
+    static const bool fallback = []() {
+        const char* v = std::getenv("STRATA_NO_MULTI_GR");
+        return (v != nullptr && v[0] != '\0') ? (std::strtol(v, nullptr, 10) != 0) : false;
+    }();
+    return fallback;
 }
 
 }  // namespace
@@ -450,8 +453,14 @@ void gr_write(const float* R, const float* block_out, const float* inject, const
         native_gr_post(R, block_out, inject, R_out, (int) s.n_embd, (int) s.hc, stream);
     } else {
         const size_t smem_bytes = (size_t) s.hc * sizeof(float);
-        if (smem_bytes > 49152u) {
-            std::fprintf(stderr, "gr_write: hc=%lld exceeds 48KB shared memory limit\n", (long long) s.hc);
+        constexpr size_t kMaxGrWriteSmem =
+#if defined(__HIPCC__)
+            32768u;
+#else
+            49152u;
+#endif
+        if (smem_bytes > kMaxGrWriteSmem) {
+            std::fprintf(stderr, "gr_write: hc=%lld exceeds %zuB shared memory limit\n", (long long) s.hc, kMaxGrWriteSmem);
             std::exit(1);
         }
         const long long n = (long long) s.hc * s.n_embd;

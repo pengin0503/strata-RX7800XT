@@ -5,7 +5,7 @@
 #endif
 constexpr int GW_CK = 16;          // tokens per chunk (a WMMA tile)
 constexpr int GW_SA_LD = GW_CK + 1;
-constexpr int GW_SKT_LD = GW_CK + 8;
+constexpr int GW_SKT_LD = GW_CK;   // Keeps gdn_wmma_scan_kernel static LDS at 31,360 B (<= 32,768 B RDNA3 2-WG/CU budget)
 constexpr int GW_NW = S / 16;      // the scan's waves per block: one per 16 value columns
 constexpr int GW_VPK = HV / HK;    // value heads per key head: the prep's waves per block
 constexpr int GW_KP = S + 8;       // the scan's padded FP16 k / q rows

@@ -711,4 +711,80 @@ private:
     uint64_t req_seq_{0};
 };
 
+// Single-load multi-prompt JSONL benchmark contract (`strata-glimmer-kfd --batch-jsonl`).
+struct BatchPromptItem {
+    std::string id;
+    std::string prompt;
+    bool        chat{false};
+    int32_t     max_tokens{128};
+};
+
+struct BatchResultRecord {
+    std::string id;
+    int32_t     prefill_tok{0};
+    double      prefill_ms{0.0};
+    int32_t     decode_tok{0};
+    double      decode_ms{0.0};
+    double      avg_accept{0.0};
+    int32_t     rounds{0};
+    double      amd_vram_mib{0.0};
+    double      nv_vram_mib{0.0};
+    std::string finish_reason{"length"};
+    std::string output_text;
+};
+
+inline bool parse_batch_prompt_jsonl_line(std::string_view line, BatchPromptItem& out) {
+    out = BatchPromptItem{};
+    while (!line.empty() && serve_sse::is_json_ws(line.front())) line.remove_prefix(1u);
+    while (!line.empty() && serve_sse::is_json_ws(line.back())) line.remove_suffix(1u);
+    if (line.empty() || line.front() != '{') return false;
+
+    const size_t pp = serve_sse::find_top_level_key(line, "prompt");
+    if (pp == std::string::npos) return false;
+    size_t pcur = pp;
+    while (pcur < line.size() && serve_sse::is_json_ws(line[pcur])) ++pcur;
+    if (!serve_sse::parse_json_string(line, pcur, out.prompt)) return false;
+
+    const size_t ip = serve_sse::find_top_level_key(line, "id");
+    if (ip != std::string::npos) {
+        size_t icur = ip;
+        while (icur < line.size() && serve_sse::is_json_ws(line[icur])) ++icur;
+        (void)serve_sse::parse_json_string(line, icur, out.id);
+    }
+    const size_t cp = serve_sse::find_top_level_key(line, "chat");
+    if (cp != std::string::npos) (void)parse_bool_at(line, cp, out.chat);
+    const size_t mp = serve_sse::find_top_level_key(line, "max_tokens");
+    if (mp != std::string::npos) {
+        int32_t v = 0;
+        if (parse_int_at(line, mp, v) && v > 0) out.max_tokens = v;
+    }
+    return true;
+}
+
+inline std::string format_batch_result_jsonl(const BatchResultRecord& r) {
+    const double pf_tps = (r.prefill_ms > 0.0) ? (static_cast<double>(r.prefill_tok) * 1000.0 / r.prefill_ms) : 0.0;
+    const double dc_tps = (r.decode_ms > 0.0) ? (static_cast<double>(r.decode_tok) * 1000.0 / r.decode_ms) : 0.0;
+    const double r_ms   = (r.rounds > 0 && r.decode_ms > 0.0) ? (r.decode_ms / static_cast<double>(r.rounds)) : 0.0;
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss << std::fixed << std::setprecision(3);
+    oss << "{"
+        << "\"id\":\"" << serve_sse::json_escape(r.id) << "\","
+        << "\"prefill_tok\":" << r.prefill_tok << ","
+        << "\"prefill_ms\":" << serve_sse::finite_or_zero(r.prefill_ms) << ","
+        << "\"prefill_tok_s\":" << serve_sse::finite_or_zero(pf_tps) << ","
+        << "\"decode_tok\":" << r.decode_tok << ","
+        << "\"decode_ms\":" << serve_sse::finite_or_zero(r.decode_ms) << ","
+        << "\"decode_tok_s\":" << serve_sse::finite_or_zero(dc_tps) << ","
+        << "\"avg_accept\":" << serve_sse::finite_or_zero(r.avg_accept) << ","
+        << "\"rounds\":" << r.rounds << ","
+        << "\"round_ms\":" << serve_sse::finite_or_zero(r_ms) << ","
+        << "\"hetero_amd_vram_mib\":" << std::setprecision(2) << serve_sse::finite_or_zero(r.amd_vram_mib) << ","
+        << "\"hetero_nv_vram_mib\":" << serve_sse::finite_or_zero(r.nv_vram_mib) << ","
+        << "\"finish_reason\":\"" << serve_sse::json_escape(r.finish_reason) << "\","
+        << "\"output_text\":\"" << serve_sse::json_escape(r.output_text) << "\""
+        << "}";
+    return oss.str();
+}
+
 } // namespace strata::kfd::http_serve

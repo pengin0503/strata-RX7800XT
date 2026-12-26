@@ -13,26 +13,17 @@
   2. **`DFlash-2 Q8_0` (`2.76 GiB`) + Adaptive Tree × Suffix Synergy:** Added `repack_q8_0_tile16_soa_kernel` (`4,352 B`, `0 B` extra VRAM) + 4 Q8_0 Tile-16-SOA M<=16 WMMA draft kernels in `glimmer_dflash2_gfx1101.hip`, transparent Q8_0/Q4_K dispatch in `kfd_df2_speculative.hpp`, dynamic `df2_path` file-size VRAM budgeting in `strata_glimmer_kfd.cpp`, and gentler neural-agreement Bayesian decay (`0.5 * (1 + decay)`) + depth 4/5 sibling expansion in `glimmer_suffix_frontier.hpp` / `glimmer_df2_draft_fused_gfx1101.hpp`.
   3. **`strata-glimmer-kfd --serve` HTTP/1.1 + OpenAI SSE + Multi-Turn Prefix KV Reuse:** Added zero-HIP POSIX `kfd_http_server.hpp` (`/health`, `/v1/status` with AMD + RTX 3060 2-GPU + DFlash-2 + prefix-hit telemetry, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, CORS) wired into `strata_glimmer_kfd.cpp` with `PrefixKvCacheState` strict-append multi-turn reuse (verified via real loopback TCP Test 29).
   4. **Desktop Auto-Priority Quant + 28 GB Large-Model Packer:** `selectPreferredGlimmerModel` in `glimmer-launcher.mjs` & `GlimmerLocalCard.tsx` auto-prioritizes `Q4_K_M` when RTX 3060 2-GPU is active and `IQ3_S` on 1-GPU (or `gpu2=off`) while preserving manual quant & DFlash-2 drafter override selection; `tools/universal_rx7800xt_packer.py --gpu2 rtx3060` + Lean 4 Section 9 prove `Qwen4-35B-A3B` + `11.45 GiB` Q4 PLE 100% RTX 3060 VRAM residency (`0 B` DDR5 PLE / `0 B` swap), `Gemma 4 31B Q4_0`, and `Gemma 4 26B Q8_0`.
-- **Real-Hardware Rebuild & A/B Reproduction Commands (run in `~/Strata` on Ubuntu 24.04.5 LTS):**
+  5. **Real-HW Benchmark & CI Acceleration + Safe Repo Cleanup:** Added single-load `--batch-jsonl` / `--batch-out` to `strata-glimmer-kfd` (Test 30/30 PASS) and made single-load + stat-cached SHA-256 the default in `tools/kfd_unified_bench.py` (`--isolated` keeps legacy 14-process mode), added AMD+NV power/`tok/J`, `--serve-bench` (multi-turn SSE TTFT / ITL p50/p95 / Prefix KV Reuse), `--compare-ab` Markdown diff generator, 1-command `tools/RUN-KFD-2GPU-AB-LINUX.sh`, and `tools/ci_hardware_free_all.py --kfd-fast`; safely pruned 19 zero-reference legacy scripts/tests (`s11p15..22` + Windows `.bat`).
+- **Real-Hardware 1-Command Rebuild & A/B Reproduction (run in `~/Strata` on Ubuntu 24.04.5 LTS):**
   ```bash
-  # 1. Rebuild offline gfx1101 HSACOs + strata-glimmer-kfd (with CUDA sm_86)
-  cmake --build build-kfd-native-hsaco --target glimmer_hsaco_offline -j
-  cmake --build build-kfd-native --target strata-glimmer-kfd -j
+  # 1-Command incremental rebuild + paired A/B Markdown diff (single-load 14-prompt default):
+  bash tools/RUN-KFD-2GPU-AB-LINUX.sh --mode q4km-vs-iq3s   # 2-GPU Q4_K_M vs 1-GPU IQ3_S
+  bash tools/RUN-KFD-2GPU-AB-LINUX.sh --mode df2-q8-vs-q4   # DFlash-2 Q8_0 vs INT4-Q4_K
+  bash tools/RUN-KFD-2GPU-AB-LINUX.sh --mode serve-bench    # --serve Multi-Turn Prefix KV Reuse + SSE TTFT/ITL
+  bash tools/RUN-KFD-2GPU-AB-LINUX.sh --mode full           # Run all 3 suites + Markdown diff tables
 
-  # 2. A/B: Q4_K_M auto k=22 vs k=26 Verify16 & PF512 Fused Q4_K/Q5_K GU+SiLU (check Argmax 16/16, KLD<=0.006, SWAP=(0,0))
-  ./build-kfd-native/strata-glimmer-kfd -m ~/muse-glimmer-1.5/KLDQ-v4/Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-Q4_K_M.gguf \
-    --dflash2 tree --gpu2 cuda --bench-verify16 --profile-v16 --profile-pf --ctx 4096 --max-tokens 64
-
-  # 3. A/B: DFlash-2 Q8_0 vs INT4-Q4_K drafter acceptance & committed tok/s
-  ./build-kfd-native/strata-glimmer-kfd -m ~/muse-glimmer-1.5/KLDQ-v4/Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-Q4_K_M.gguf \
-    --dflash2 tree --dflash2-model ~/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
-    --gpu2 cuda --ctx 4096 --max-tokens 128
-
-  # 4. 14-prompt unified benchmark (1-GPU vs 2-GPU) + KFD --serve smoke check
-  python3 tools/kfd_unified_bench.py --gpu2 cuda
-  ./build-kfd-native/strata-glimmer-kfd --serve --host 127.0.0.1 --port 8088 --ctx 262144 --gpu2 auto \
-    -m ~/muse-glimmer-1.5/KLDQ-v4/Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-Q4_K_M.gguf \
-    --dflash-model ~/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+  # Fast hardware-free inner-loop CI (KFD / 2-GPU / Glimmer / Desktop / Lean):
+  python3 tools/ci_hardware_free_all.py --kfd-fast
   ```
 
 ## 2026-12-26 — Heterogeneous 28 GB 2-GPU (`RX 7800 XT` KFD + `RTX 3060` CUDA) & `Q4_K_M` (`15.77 GiB`) Status

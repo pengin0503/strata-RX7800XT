@@ -177,12 +177,11 @@ class TestAgyWorkspaceIntegrity(unittest.TestCase):
         self.assertTrue(agents_md.is_file())
         raw, text = _read_utf8_bytes_and_text(agents_md)
         self.assertLessEqual(len(raw), AGENTS_MD_MAX_BYTES, f"AGENTS.md is {len(raw)} bytes (> {AGENTS_MD_MAX_BYTES})")
-        self.assertRegex(text, re.compile(r"windows\s*11|win11", re.IGNORECASE))
-        self.assertIn("14848", text)
         self.assertRegex(text, re.compile(r"ubuntu\s*24\.04", re.IGNORECASE))
         self.assertRegex(text, re.compile(r"rocm\s*10\.2", re.IGNORECASE))
         self.assertTrue("15360" in text and "15872" in text)
         self.assertIn("amdrocm10.2-gfx1101", text)
+        self.assertIn("/dev/kfd", text)
         for ref in ("docs/NEXT_ACTION.md", "docs/RX7800XT_MEASURED_LEDGER.md", "tools/agy_context_pack.py"):
             self.assertIn(ref, text)
 
@@ -212,12 +211,11 @@ class TestAgyWorkspaceIntegrity(unittest.TestCase):
 
     def test_strict_dual_os_vram_cap_separation(self) -> None:
         _, invariants_text = _read_utf8_bytes_and_text(REPO_ROOT / ".agents" / "rules" / "dual-os-invariants.md")
-        for cap in ("14848", "15360", "15872"):
+        for cap in ("15360", "15872"):
             self.assertIn(cap, invariants_text)
-        # The Win11 live skill was retired. Check the remaining Windows
-        # launcher rather than requiring the removed file on the Linux branch.
-        _, win11_text = _read_utf8_bytes_and_text(REPO_ROOT / "tools" / "launch-strata-desktop-qwen4.bat")
-        self.assertNotRegex(win11_text, re.compile(r'(?im)^\s*set\s+"?STRATA_HIP_SAFE_CAP_MIB=15872\b'))
+        _, launcher_text = _read_utf8_bytes_and_text(REPO_ROOT / "tools" / "LAUNCH-STRATA-DESKTOP-LINUX.sh")
+        for cap in ("15360", "15872"):
+            self.assertIn(cap, launcher_text)
         _, linux_text = _read_utf8_bytes_and_text(REPO_ROOT / ".agents" / "skills" / "linux-bench" / "SKILL.md")
         self.assertEqual(_has_active_env_assignment(linux_text, "STRATA_HIP_SAFE_CAP_MIB", "14848"), [])
 

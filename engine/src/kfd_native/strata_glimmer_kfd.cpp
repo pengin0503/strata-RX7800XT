@@ -632,6 +632,8 @@ int main(int argc, char** argv) {
     uint32_t gpu2_split_blocks = 0u; // 0 = auto (speed-optimal or minimum for uncompressed FP16 KV)
     bool gpu2_fp16_d2h     = true;   // M>=16 verify/prefill D2H format (M=1 always uses exact FP32 D2H)
     std::string dump_logits_path;
+    std::string batch_jsonl_path;
+    std::string batch_out_path;
     bool serve_mode        = false;
     std::string serve_host = "127.0.0.1";
     uint16_t serve_port    = 8088u;
@@ -663,6 +665,10 @@ int main(int argc, char** argv) {
             const int p = std::atoi(argv[++i]);
             if (p < 1 || p > 65535) { std::cerr << "[FAIL] --port must be in 1..65535\n"; return 1; }
             serve_port = static_cast<uint16_t>(p);
+        } else if (a == "--batch-jsonl" && i + 1 < argc) {
+            batch_jsonl_path = argv[++i];
+        } else if (a == "--batch-out" && i + 1 < argc) {
+            batch_out_path = argv[++i];
         } else if (a == "--lora" && i + 1 < argc) {
             std::cerr << "[WARN] --lora is not yet wired on strata-glimmer-kfd; ignoring " << argv[++i] << "\n";
         }
@@ -714,6 +720,7 @@ int main(int argc, char** argv) {
         else if (a == "--ctx" && i + 1 < argc) ctx_len = std::stoi(argv[++i]);
     }
 
+    const bool multi_req_mode = serve_mode || !batch_jsonl_path.empty();
     if (serve_mode && dflash2_on && !dflash2_mode_explicit) {
         tree_mode = true; // Interactive server defaults to GPU Adaptive Tree + Suffix Hybrid
     }
@@ -744,6 +751,7 @@ int main(int argc, char** argv) {
     (void)dflash2_on; (void)df2_shortlist; (void)model_path; (void)df2_path;
     (void)gpu2_cuda; (void)gpu2_auto; (void)gpu2_split_blocks; (void)gpu2_fp16_d2h;
     (void)serve_mode; (void)serve_host; (void)serve_port; (void)dflash2_mode_explicit;
+    (void)batch_jsonl_path; (void)batch_out_path; (void)multi_req_mode;
     (void)hsaco_dir; (void)prompt;
     std::cerr << "[SKIP] Built without Linux KFD ioctl headers (CPU-only CI build)\n";
     return 0;
@@ -933,7 +941,7 @@ int main(int argc, char** argv) {
 
     // Size command streams from the maximum live prefix, including speculative stores.
     std::vector<int32_t> prompt_ids;
-    if (!serve_mode) {
+    if (!multi_req_mode) {
         if (chat) prompt = render_direct_answer_prompt(prompt, ReasoningEffort::kLow);
         if (!tok.encode(prompt, prompt_ids, chat, &err)) {
             std::cerr << "[FAIL] tokenize: " << err << "\n";
@@ -953,9 +961,9 @@ int main(int argc, char** argv) {
         }
     }
     using KvLayout = kv2bit::GlobalKvPool2BitLayout;
-    const size_t reserve = (!serve_mode && dflash2_on && !tree_mode && max_tokens > 1) ? 15u : 0u;
-    const size_t live_bound = serve_mode ? static_cast<size_t>(ctx_len)
-                                         : (prompt_ids.size() + static_cast<size_t>(max_tokens - 1) + reserve);
+    const size_t reserve = (!multi_req_mode && dflash2_on && !tree_mode && max_tokens > 1) ? 15u : 0u;
+    const size_t live_bound = multi_req_mode ? static_cast<size_t>(ctx_len)
+                                             : (prompt_ids.size() + static_cast<size_t>(max_tokens - 1) + reserve);
     const auto fp16_limit = kv_2bit ? KvLayout::fp16_capacity(ctx_len) : static_cast<uint32_t>(ctx_len);
     const bool cold = live_bound > fp16_limit;
     if (kv_2bit && !KvLayout::bytes_for(ctx_len)) {
@@ -2563,7 +2571,7 @@ int main(int argc, char** argv) {
 
     const auto* tree_norm = reg.find("31qknorm_rope_tree_batched_kernel");
     const auto attn_threads = df2_hip::verify_w2::attention_threads(
-        serve_mode ? static_cast<size_t>(ctx_len) : prompt_ids.size());
+        multi_req_mode ? static_cast<size_t>(ctx_len) : prompt_ids.size());
     // The symbol encodes the wave count. Fail lookup with stale one-wave HSACOs.
     static_assert(df2_hip::verify_w2::kAttentionWaves == 4);
     const auto* tree_attn = reg.find(attn_threads == 32 ? "34gqa_attn_tree_gated_batched_kernelILi1E"
@@ -3839,6 +3847,79 @@ int main(int argc, char** argv) {
         server.close_listener();
         std::cout << "[KFD SERVE] Shutdown complete (requests=" << prefix_cache.total_requests
                   << ", prefix_hit_rate=" << (prefix_cache.prefix_hit_rate() * 100.0) << "%)\n";
+    } else if (!batch_jsonl_path.empty()) {
+        std::ifstream bfs(batch_jsonl_path);
+        if (!bfs) {
+            std::cerr << "[FAIL] Cannot open --batch-jsonl input: " << batch_jsonl_path << "\n";
+            return 1;
+        }
+        std::ofstream bofs;
+        if (!batch_out_path.empty()) {
+            bofs.open(batch_out_path, std::ios::binary | std::ios::trunc);
+            if (!bofs) {
+                std::cerr << "[FAIL] Cannot open --batch-out output: " << batch_out_path << "\n";
+                return 1;
+            }
+        }
+        const double amd_vram_mib = static_cast<double>(drv.vram_used_bytes()) / (1024.0 * 1024.0);
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+        const double nv_vram_mib = hetero_on ? (static_cast<double>(hetero_rt.nv_vram_used_bytes()) / (1024.0 * 1024.0)) : 0.0;
+#else
+        const double nv_vram_mib = 0.0;
+#endif
+        std::string line;
+        size_t idx = 0u;
+        while (std::getline(bfs, line)) {
+            if (line.empty()) continue;
+            http_serve::BatchPromptItem item{};
+            if (!http_serve::parse_batch_prompt_jsonl_line(line, item)) {
+                std::cerr << "[FAIL] Invalid JSONL at line " << (idx + 1u) << "\n";
+                return 1;
+            }
+            if (item.id.empty()) item.id = "case_" + std::to_string(idx);
+            std::string formatted = item.chat ? render_direct_answer_prompt(item.prompt, ReasoningEffort::kLow) : item.prompt;
+            std::vector<int32_t> req_ids;
+            std::string enc_err;
+            if (!tok.encode(formatted, req_ids, item.chat, &enc_err)) {
+                std::cerr << "[FAIL] Batch tokenize failed (" << item.id << "): " << enc_err << "\n";
+                return 1;
+            }
+            req_ids.insert(req_ids.begin(), SpecialTokens::kBos);
+            const size_t lin_res = (dflash2_on && !tree_mode && item.max_tokens > 1) ? 15u : 0u;
+            if (req_ids.size() + static_cast<size_t>(item.max_tokens - 1) + lin_res > static_cast<size_t>(ctx_len)) {
+                std::cerr << "[FAIL] Insufficient --ctx=" << ctx_len << " for batch item " << item.id << "\n";
+                return 1;
+            }
+            const auto gen = run_generation(req_ids, item.max_tokens, item.chat, /*reuse_len=*/0u,
+                                            /*verbose_cli=*/false, {});
+            if (!gen.ok) return 1;
+            http_serve::BatchResultRecord rec{};
+            rec.id            = item.id;
+            rec.prefill_tok   = static_cast<int32_t>(req_ids.size());
+            rec.prefill_ms    = gen.pre_ms;
+            rec.decode_tok    = std::max(0, static_cast<int32_t>(gen.gen_ids.size()) - 1);
+            rec.decode_ms     = gen.dec_ms;
+            rec.avg_accept    = gen.avg_accept;
+            rec.rounds        = gen.rounds;
+            rec.amd_vram_mib  = amd_vram_mib;
+            rec.nv_vram_mib   = nv_vram_mib;
+            rec.finish_reason = gen.stopped_eos ? "stop" : "length";
+            rec.output_text   = tok.decode(gen.gen_ids, /*include_special=*/false);
+            const std::string jline = http_serve::format_batch_result_jsonl(rec);
+            if (bofs.is_open()) {
+                bofs << jline << "\n" << std::flush;
+            } else {
+                std::cout << "[KFD BATCH JSON] " << jline << "\n" << std::flush;
+            }
+            std::cout << "  [BATCH " << (idx + 1u) << "] " << rec.id
+                      << " | prefill=" << rec.prefill_tok << " tok (" << rec.prefill_ms << " ms)"
+                      << " | decode=" << rec.decode_tok << " tok (" << rec.decode_ms << " ms, "
+                      << (rec.decode_ms > 0.0 ? (static_cast<double>(rec.decode_tok) * 1000.0 / rec.decode_ms) : 0.0)
+                      << " tok/s" << (dflash2_on ? (", acc=" + std::to_string(rec.avg_accept)) : "") << ")\n"
+                      << std::flush;
+            ++idx;
+        }
+        std::cout << "[KFD BATCH] Completed " << idx << " prompts in single model load\n";
     } else {
         const auto gen = run_generation(prompt_ids, max_tokens, chat, /*reuse_len=*/0u,
                                         /*verbose_cli=*/true, {});

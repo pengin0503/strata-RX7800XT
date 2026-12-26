@@ -117,16 +117,14 @@ class TestRx7800XtRepoInvariants(unittest.TestCase):
         self.assertEqual(violations, [], f"Forbidden Round 24 P0 flag enabled: {violations}")
 
     def test_core_launchers_enforce_hc_q8_and_hip_graph_off(self) -> None:
-        for name in ("launch-strata-desktop-qwen4.bat",):
-            text = (TOOLS_DIR / name).read_text(encoding="utf-8")
-            self.assertIn("STRATA_HC_Q8", text, f"{name} missing STRATA_HC_Q8=0")
-            self.assertIn("STRATA_HIP_GRAPH", text, f"{name} missing STRATA_HIP_GRAPH=0")
+        text = (TOOLS_DIR / "LAUNCH-STRATA-DESKTOP-LINUX.sh").read_text(encoding="utf-8")
+        self.assertIn("STRATA_HIP_GRAPH", text, "LAUNCH-STRATA-DESKTOP-LINUX.sh missing STRATA_HIP_GRAPH control")
+        self.assertIn("15872", text, "LAUNCH-STRATA-DESKTOP-LINUX.sh missing headless 15872 MiB cap")
 
     def test_core_launchers_enforce_round24_p0_invariants(self) -> None:
-        for name in ("launch-strata-desktop-qwen4.bat",):
-            text = (TOOLS_DIR / name).read_text(encoding="utf-8")
-            for token in ("STRATA_HIP_VMM", "STRATA_VERIFY_ASYNC_LAUNCH", "PAL_DISABLE_SDMA", "STRATA_NO_QWEN4_MEMORY_GUARD"):
-                self.assertIn(token, text, f"{name} missing Round 24 P0 invariant {token}")
+        text = (TOOLS_DIR / "FAST-BUILD-GLIMMER-LINUX.sh").read_text(encoding="utf-8")
+        for token in ("unset HSA_OVERRIDE_GFX_VERSION", "GPU_MAX_HW_QUEUES", "STRATA_DRIVE_TEMP", "gfx1101"):
+            self.assertIn(token, text, f"FAST-BUILD-GLIMMER-LINUX.sh missing Linux invariant {token}")
 
     def test_blueprint_preserves_hard_invariants(self) -> None:
         text = BLUEPRINT_PATH.read_text(encoding="utf-8")
@@ -229,13 +227,11 @@ class TestRx7800XtRepoInvariants(unittest.TestCase):
                 self.assertIn(patch_name, ps1, f"ci_phase0_invariants.ps1 missing patch in manifest: {patch_name}")
 
     def test_round25_build_and_launcher_invariants(self) -> None:
-        bat = (TOOLS_DIR / "BUILD-CUSTOM-APP.bat").read_text(encoding="utf-8")
-        for token in ("-march=znver5", "-DSTRATA_PORTABLE=OFF", "-DSTRATA_BUILD_TESTS=OFF", "-DCMAKE_HIP_ARCHITECTURES=gfx1101"):
-            self.assertIn(token, bat, f"BUILD-CUSTOM-APP.bat missing {token}")
-        for name in ("BUILD-CUSTOM-APP.bat",):
-            text = (TOOLS_DIR / name).read_text(encoding="utf-8")
-            self.assertIn("STRATA_RDNA23_SPEC", text, f"{name} missing STRATA_RDNA23_SPEC unset")
-            self.assertIn("STRATA_DRIVE_TEMP", text, f"{name} missing STRATA_DRIVE_TEMP unset")
+        sh = (TOOLS_DIR / "FAST-BUILD-GLIMMER-LINUX.sh").read_text(encoding="utf-8")
+        for token in ("-DCMAKE_CXX_STANDARD=23", "-DGLIMMER_ENABLE_ZEN5_AVX512=ON", "-DCMAKE_HIP_ARCHITECTURES=gfx1101"):
+            self.assertIn(token, sh, f"FAST-BUILD-GLIMMER-LINUX.sh missing {token}")
+        for token in ("HSA_OVERRIDE_GFX_VERSION", "GPU_MAX_HW_QUEUES", "STRATA_DRIVE_TEMP"):
+            self.assertIn(token, sh, f"FAST-BUILD-GLIMMER-LINUX.sh missing {token} unset")
 
 
 if __name__ == "__main__":

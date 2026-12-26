@@ -1474,6 +1474,41 @@ void test_kfd_http_server_loopback_and_prefix_reuse() {
     server_thr.join();
     srv.close_listener();
 }
+
+// 30. Single-load --batch-jsonl request parser & result JSONL formatter contract
+void test_batch_jsonl_contract() {
+    http_serve::BatchPromptItem item{};
+    KFD_CHECK(http_serve::parse_batch_prompt_jsonl_line(
+        "{\"id\":\"needle_0\",\"prompt\":\"Remember \\\"ALPHA-9\\\"\\nAnswer now.\",\"chat\":true,\"max_tokens\":64}",
+        item));
+    KFD_CHECK(item.id == "needle_0");
+    KFD_CHECK(item.chat == true);
+    KFD_CHECK(item.max_tokens == 64);
+    KFD_CHECK(item.prompt == "Remember \"ALPHA-9\"\nAnswer now.");
+
+    http_serve::BatchPromptItem bad{};
+    KFD_CHECK(!http_serve::parse_batch_prompt_jsonl_line("{\"id\":\"missing_prompt\"}", bad));
+
+    http_serve::BatchResultRecord rec{};
+    rec.id = "r0";
+    rec.prefill_tok = 128;
+    rec.prefill_ms = 200.0;
+    rec.decode_tok = 128;
+    rec.decode_ms = 800.0;
+    rec.avg_accept = 4.0;
+    rec.rounds = 32;
+    rec.amd_vram_mib = 15484.3;
+    rec.nv_vram_mib = 3336.0;
+    rec.finish_reason = "length";
+    rec.output_text = "ok\nline2";
+    const std::string j = http_serve::format_batch_result_jsonl(rec);
+    KFD_CHECK(j.find("\"id\":\"r0\"") != std::string::npos);
+    KFD_CHECK(j.find("\"prefill_tok_s\":640.000") != std::string::npos);
+    KFD_CHECK(j.find("\"decode_tok_s\":160.000") != std::string::npos);
+    KFD_CHECK(j.find("\"round_ms\":25.000") != std::string::npos);
+    KFD_CHECK(j.find("\"hetero_amd_vram_mib\":15484.30") != std::string::npos);
+    KFD_CHECK(j.find("\"output_text\":\"ok\\nline2\"") != std::string::npos);
+}
 } // namespace
 
 int main() {
@@ -1506,6 +1541,7 @@ int main() {
     test_hetero_2gpu_q4km_quant_aware_split();
     test_q8_0_tile16_soa_and_suffix_neural_agree();
     test_kfd_http_server_loopback_and_prefix_reuse();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (29/29, 0 HIP, 0 ROCr)\n";
+    test_batch_jsonl_contract();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (30/30, 0 HIP, 0 ROCr)\n";
     return 0;
 }

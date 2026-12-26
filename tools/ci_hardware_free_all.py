@@ -97,6 +97,19 @@ DEFAULT_TEST_TIMEOUT_SEC: int = 300
 MAX_SUBPROCESS_OUTPUT_BYTES: int = 4 * 1024 * 1024
 
 ALWAYS_RUN_GATE_IDS: frozenset[str] = frozenset({"untouched_dirs", "glimmer_static_boundaries"})
+KFD_FAST_GATE_IDS: frozenset[str] = frozenset({
+    "untouched_dirs",
+    "glimmer_static_boundaries",
+    "nextgen_static_parity",
+    "kfd_wave_abcd_ports_cpp",
+    "kfd_wave_ports_lean_proofs",
+    "dual_gpu_hetero_lean_proofs",
+    "hetero_2gpu_lean_proofs",
+    "kfd_unified_bench_self_test",
+    "gen_hsaco_metadata_self_test",
+    "universal_packer_tests",
+    "desktop_launcher_tests",
+})
 GATE_WATCHED_PATHS: dict[str, tuple[str, ...]] = {
     "hip_prototypes": (
         "tools/verify_hip_prototypes.py",
@@ -2168,6 +2181,54 @@ def run_node_esm_tests_gate(
     )
 
 
+def run_desktop_launcher_tests_gate(
+    repo_root: Path,
+    *,
+    strict: bool = False,
+    timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC,
+) -> GateResult:
+    gate_id, name = "desktop_launcher_tests", "Desktop Glimmer Launcher Node Tests"
+    test_file = repo_root / "app" / "host" / "tests" / "glimmer-launcher-rx7800xt.test.mjs"
+    if not test_file.is_file():
+        return _missing_test_suite_result(
+            gate_id, name, f"Missing desktop launcher test file: {test_file}", strict, {"test_files": 0}
+        )
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        msg = "Node.js executable ('node') not found on PATH"
+        return GateResult(
+            id=gate_id, name=name, required=True, status="FAIL", ok=False,
+            error_code="RUNTIME_NOT_FOUND", returncode=127, message=msg,
+            metrics={"test_files": 1}, errors=[msg],
+        )
+    cmd = [node_bin, "--test", "--test-reporter=tap", str(test_file)]
+    rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
+    if err_code is not None:
+        return _exec_fail(gate_id, name, err_code, rc, elapsed_ms, cmd, stderr, {"test_files": 1})
+    tap_counts = _parse_node_tap_counts(stdout)
+    metrics: dict[str, Any] = {"test_files": 1}
+    if tap_counts is not None:
+        metrics.update({
+            "tests_ran": tap_counts["tests"],
+            "passed": tap_counts["pass"],
+            "failures": tap_counts["fail"] + tap_counts["cancelled"],
+            "skipped": tap_counts["skipped"],
+        })
+    tail = _summarize_failure_tail(stderr, stdout)
+    pass_detail = (
+        f"Ran {tap_counts['tests']} Desktop launcher Node test(s): PASS"
+        if tap_counts is not None
+        else "Desktop launcher Node tests: PASS"
+    )
+    ok = rc == 0 and (tap_counts is None or (tap_counts["fail"] == 0 and tap_counts["cancelled"] == 0 and tap_counts["pass"] > 0))
+    return _finalize_gate(
+        gate_id, name, 0 if ok else (rc or 1), elapsed_ms, cmd,
+        pass_detail, metrics, [] if ok else [tail],
+        fail_error_code="NONZERO_EXIT",
+        fail_message=f"Desktop launcher tests failed (rc={rc}): {tail}",
+    )
+
+
 def _detect_changed_paths(repo_root: Path, *, timeout_sec: int = 30) -> set[str] | None:
     """Return normalized POSIX paths changed in git working tree/index, or None if unavailable."""
     if not (repo_root / ".git").exists():
@@ -2216,6 +2277,7 @@ def run_all_gates(
     repo_root: Path,
     *,
     quick: bool = False,
+    kfd_fast: bool = False,
     strict: bool = False,
     jobs: int | None = None,
     changed_only: bool = False,
@@ -2257,11 +2319,24 @@ def run_all_gates(
         ("python_unittests", "Python Unittest Suite", lambda: run_python_unittests_gate(resolved_root, quick=quick, strict=strict, jobs=effective_jobs, timeout_sec=test_timeout_sec)),
         ("node_esm_tests", "Node ESM Test Suite", lambda: run_node_esm_tests_gate(resolved_root, quick=quick, strict=strict, jobs=effective_jobs, timeout_sec=test_timeout_sec)),
     ]
+    if kfd_fast:
+        gate_specs.append((
+            "desktop_launcher_tests",
+            "Desktop Glimmer Launcher Node Tests",
+            lambda: run_desktop_launcher_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec),
+        ))
 
     results_by_idx: list[GateResult | None] = [None] * len(gate_specs)
     runnable: list[tuple[int, Any]] = []
     for idx, (gate_id, gate_name, fn) in enumerate(gate_specs):
-        if changed_paths is not None and not _gate_matches_changed_paths(gate_id, changed_paths):
+        if kfd_fast and gate_id not in KFD_FAST_GATE_IDS:
+            results_by_idx[idx] = _skipped_gate(
+                gate_id,
+                gate_name,
+                "Skipped (--kfd-fast)",
+                metrics={"skipped_reason": "kfd_fast"},
+            )
+        elif changed_paths is not None and not _gate_matches_changed_paths(gate_id, changed_paths):
             results_by_idx[idx] = _skipped_gate(
                 gate_id,
                 gate_name,
@@ -2302,6 +2377,7 @@ def run_all_gates(
         "repo_root": str(resolved_root),
         "mode": {
             "quick": quick,
+            "kfd_fast": kfd_fast,
             "strict": strict,
             "jobs": effective_jobs,
             "changed_only": changed_only,
@@ -2324,7 +2400,9 @@ def format_human_report(report: Mapping[str, Any]) -> str:
         "=== RX 7800 XT (gfx1101) Unified Hardware-Free CI Verification ===",
         (
             f"Repo: {report['repo_root']} | Status: {report['status']} | "
-            f"Mode: quick={'ON' if mode['quick'] else 'OFF'}, strict={'ON' if mode['strict'] else 'OFF'} | "
+            f"Mode: quick={'ON' if mode['quick'] else 'OFF'}, "
+            f"kfd_fast={'ON' if mode.get('kfd_fast') else 'OFF'}, "
+            f"strict={'ON' if mode['strict'] else 'OFF'} | "
             f"Elapsed: {report['elapsed_ms']:.1f} ms"
         ),
         (
@@ -2375,6 +2453,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json-out", type=Path, default=None, help="Write the structured JSON CI report to PATH")
     parser.add_argument("--quick", action="store_true", help="Skip full Python unittest and Node ESM test suites")
     parser.add_argument(
+        "--kfd-fast",
+        action="store_true",
+        help="Run only the active KFD / 2-GPU / Glimmer / Desktop / Lean hardware-free gates (fast inner loop)",
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
         help="Enable strict enforcement (require all 9 HIP prototypes, enforce Tier S/A/B metadata, fail on P1, require dominate-all, require Round 32 tool unittests)",
@@ -2409,6 +2492,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "repo_root": str(repo_root),
             "mode": {
                 "quick": args.quick,
+                "kfd_fast": args.kfd_fast,
                 "strict": args.strict,
                 "jobs": effective_jobs,
                 "changed_only": args.changed_only,
@@ -2429,6 +2513,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = run_all_gates(
         repo_root,
         quick=args.quick,
+        kfd_fast=args.kfd_fast,
         strict=args.strict,
         jobs=args.jobs,
         changed_only=args.changed_only,

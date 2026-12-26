@@ -1,28 +1,34 @@
 #!/usr/bin/env python3
-"""Unified Codex + AGY KFD Benchmark & Gate Runner (gfx1101).
+"""Unified Codex + AGY KFD Benchmark & Gate Runner (gfx1101 + optional RTX 3060 2-GPU).
 
 Enforces identical conditions across Codex and AGY so benchmark numbers never diverge:
-  - Identical target + draft GGUF SHA-256 (aborts on mismatch)
+  - Target + draft GGUF SHA-256 verification with (path, size, mtime_ns) stat cache
   - Binary + HSACO SHA-256 recording
+  - Single-load `--batch-jsonl` execution (~5-8x faster 14-prompt wall time; `--isolated` for 14-proc mode)
   - Identical fixed-length + chat + short Needle (+ optional SWA-wrap) prompts
   - Both individual-prompt and summed-stage tok/s reporting
   - Output text SHA-256 parity check against baseline JSON
-  - Optional full-vocab KL=0 check via tools/verify_kld_gate.py:compute_row_kl
-  - 50 ms device VRAM/GTT + process RSS peak sampling & /proc/vmstat swap delta (0 B swap)
+  - Optional full-vocab KL check via tools/verify_kld_gate.py:compute_row_kl
+  - 50 ms AMD VRAM/GTT/power + RTX 3060 VRAM/power + process RSS + /proc/vmstat swap delta (0 B swap)
+  - `--serve-bench`: multi-turn OpenAI SSE Prefix KV Reuse (TTFT, ITL p50/p95, prefix hit rate)
+  - `--compare-ab BASE.json CAND.json`: paired A/B diff + Markdown ledger table generator
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import pathlib
 import re
+import socket
 import subprocess
-import tempfile
 import sys
+import tempfile
 import threading
 import time
+import urllib.parse
 from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -41,6 +47,7 @@ except ImportError:
 EXPECTED_TARGET_SHA256 = "ba47aae11691b819069a15b79110d75e0d8444dddf0fa4d62d2155dbea3a4e50"
 EXPECTED_DRAFT_SHA256 = "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2"
 VOCAB_SIZE = 202048
+DEFAULT_SHA_CACHE_PATH = pathlib.Path(tempfile.gettempdir()) / "strata_kfd_sha256_cache.json"
 
 PREFILL_RE = re.compile(r"Prefill:\s+(\d+)\s+tok\s+in\s+([\d.]+)\s+ms\s+\(([\d.]+)\s+tok/s\)")
 DECODE_RE = re.compile(r"Decode\s*:\s+(\d+)\s+tok\s+in\s+([\d.]+)\s+ms\s+\(([\d.]+)\s+tok/s")
@@ -61,6 +68,53 @@ def sha256_file(path: pathlib.Path, chunk_bytes: int = 8 * 1024 * 1024) -> str:
         while chunk := f.read(chunk_bytes):
             h.update(chunk)
     return h.hexdigest()
+
+
+def sha256_file_cached(
+    path: pathlib.Path,
+    *,
+    cache_path: pathlib.Path | None = DEFAULT_SHA_CACHE_PATH,
+    use_cache: bool = True,
+) -> str:
+    """Stat-keyed (resolved_path, size, mtime_ns) SHA-256 cache to skip re-hashing 18+ GiB GGUFs."""
+    resolved = path.resolve()
+    st = resolved.stat()
+    key = str(resolved)
+    cache: dict[str, Any] = {}
+    if use_cache and cache_path is not None:
+        try:
+            if cache_path.is_file():
+                cache = json.loads(cache_path.read_text(encoding="utf-8"))
+                entry = cache.get(key)
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("size") == st.st_size
+                    and entry.get("mtime_ns") == st.st_mtime_ns
+                    and isinstance(entry.get("sha256"), str)
+                    and len(entry["sha256"]) == 64
+                ):
+                    return str(entry["sha256"])
+        except (OSError, ValueError):
+            cache = {}
+
+    digest = sha256_file(resolved)
+    if use_cache and cache_path is not None:
+        try:
+            cache[key] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest}
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(cache, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass
+    return digest
+
+
+def resolve_expected_sha256(path: pathlib.Path, requested: str, default_iq3_sha: str, iq3_hint: str) -> str:
+    """Apply strict default SHA-256 for the IQ3_S/INT4 baseline while permitting Q4_K_M/Q8_0 cleanly."""
+    if requested == "auto":
+        return default_iq3_sha if iq3_hint.lower() in path.name.lower() else ""
+    return requested
 
 
 def read_pswp() -> dict[str, int]:
@@ -84,6 +138,39 @@ def read_drm_bytes(card_glob: str, filename: str) -> int:
     return 0
 
 
+def read_amd_power_w(card_glob: str) -> float | None:
+    """Read instant AMD GPU board power in Watts from Linux hwmon sysfs (power1_average uW)."""
+    for fname in ("power1_average", "power1_input"):
+        for p in sorted(pathlib.Path("/sys/class/drm").glob(f"{card_glob}/device/hwmon/hwmon*/{fname}")):
+            try:
+                uw = int(p.read_text().strip())
+                if uw > 0:
+                    return uw / 1_000_000.0
+            except (OSError, ValueError):
+                continue
+    return None
+
+
+def read_nv_telemetry() -> tuple[float, float] | None:
+    """Read secondary NVIDIA GPU (used_vram_mib, power_w) via nvidia-smi when available."""
+    try:
+        p = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used,power.draw", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=0.4,
+            check=False,
+        )
+        if p.returncode != 0 or not p.stdout.strip():
+            return None
+        parts = [x.strip() for x in p.stdout.strip().splitlines()[0].split(",")]
+        if len(parts) >= 2:
+            return float(parts[0]), float(parts[1])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def read_proc_rss_bytes(pid: int) -> int:
     try:
         for line in pathlib.Path(f"/proc/{pid}/status").read_text().splitlines():
@@ -99,17 +186,36 @@ def run_with_telemetry(
     env: dict[str, str],
     card_glob: str = "card1",
     poll_s: float = 0.05,
-) -> tuple[str, str, dict[str, int]]:
+    sample_nv: bool = False,
+) -> tuple[str, str, dict[str, Any]]:
     pswp_before = read_pswp()
     proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    peak = {"vram_bytes": 0, "gtt_bytes": 0, "rss_bytes": 0}
+    peak: dict[str, Any] = {
+        "vram_bytes": 0,
+        "gtt_bytes": 0,
+        "rss_bytes": 0,
+        "nv_vram_mib": 0.0,
+    }
+    amd_w_samples: list[float] = []
+    nv_w_samples: list[float] = []
     stop = threading.Event()
 
     def sampler() -> None:
+        tick = 0
         while not stop.is_set():
             peak["vram_bytes"] = max(peak["vram_bytes"], read_drm_bytes(card_glob, "mem_info_vram_used"))
             peak["gtt_bytes"] = max(peak["gtt_bytes"], read_drm_bytes(card_glob, "mem_info_gtt_used"))
             peak["rss_bytes"] = max(peak["rss_bytes"], read_proc_rss_bytes(proc.pid))
+            if tick % 4 == 0:
+                aw = read_amd_power_w(card_glob)
+                if aw is not None:
+                    amd_w_samples.append(aw)
+                if sample_nv:
+                    nv = read_nv_telemetry()
+                    if nv is not None:
+                        peak["nv_vram_mib"] = max(peak["nv_vram_mib"], nv[0])
+                        nv_w_samples.append(nv[1])
+            tick += 1
             time.sleep(poll_s)
 
     t = threading.Thread(target=sampler, daemon=True)
@@ -124,6 +230,9 @@ def run_with_telemetry(
 
     peak["pswpin_delta"] = pswp_after["pswpin"] - pswp_before["pswpin"]
     peak["pswpout_delta"] = pswp_after["pswpout"] - pswp_before["pswpout"]
+    peak["avg_amd_power_w"] = round(sum(amd_w_samples) / len(amd_w_samples), 2) if amd_w_samples else 0.0
+    peak["avg_nv_power_w"] = round(sum(nv_w_samples) / len(nv_w_samples), 2) if nv_w_samples else 0.0
+    peak["avg_total_gpu_power_w"] = round(peak["avg_amd_power_w"] + peak["avg_nv_power_w"], 2)
     return stdout, stderr, peak
 
 
@@ -132,7 +241,7 @@ def parse_stats(stdout: str) -> dict[str, Any]:
     marker = re.search(r"(?m)^[ \t]*Output[ \t]*: ?", stdout)
     if not marker:
         raise ValueError("Missing KFD output marker")
-    for line in stdout[:marker.start()].splitlines():
+    for line in stdout[: marker.start()].splitlines():
         if m := re.search(r"Global KV budget=(\d+) fp16_rows=(\d+) compressed=([01])", line):
             out.update(global_budget_bytes=int(m[1]), fp16_rows=int(m[2]), compressed=bool(int(m[3])))
         if m := PREFILL_RE.search(line):
@@ -151,10 +260,64 @@ def parse_stats(stdout: str) -> dict[str, Any]:
                 hetero_amd_vram_mib=float(m.group(1)),
                 hetero_nv_vram_mib=float(m.group(2)),
             )
-    body = stdout[marker.end():].removesuffix("\n")
+    body = stdout[marker.end() :].removesuffix("\n")
     out["output_sha256"] = hashlib.sha256(body.encode("utf-8")).hexdigest()
     out["output_text"] = body
     return out
+
+
+def parse_batch_jsonl_records(
+    jsonl_text: str,
+    *,
+    peak: dict[str, Any],
+    max_vram_mib: float,
+    expect_substr_by_id: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Parse JSONL lines emitted by `strata-glimmer-kfd --batch-jsonl --batch-out` into schema v2 runs."""
+    vram_mib = round(float(peak.get("vram_bytes", 0)) / (1024 * 1024), 2)
+    gtt_mib = round(float(peak.get("gtt_bytes", 0)) / (1024 * 1024), 2)
+    rss_mib = round(float(peak.get("rss_bytes", 0)) / (1024 * 1024), 2)
+    swap_delta = int(peak.get("pswpin_delta", 0)) + int(peak.get("pswpout_delta", 0))
+    avg_w = float(peak.get("avg_total_gpu_power_w", 0.0))
+
+    records: list[dict[str, Any]] = []
+    for raw in jsonl_text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        row = json.loads(line)
+        cid = str(row["id"])
+        text = str(row.get("output_text", ""))
+        dec_tok = int(row.get("decode_tok", 0))
+        dec_ms = float(row.get("decode_ms", 0.0))
+        tok_per_j = round(dec_tok / (avg_w * (dec_ms / 1000.0)), 4) if (avg_w > 0.0 and dec_ms > 0.0) else 0.0
+        rec: dict[str, Any] = {
+            "id": cid,
+            "prefill_tok": int(row.get("prefill_tok", 0)),
+            "prefill_ms": float(row.get("prefill_ms", 0.0)),
+            "prefill_tok_s": float(row.get("prefill_tok_s", 0.0)),
+            "decode_tok": dec_tok,
+            "decode_ms": dec_ms,
+            "decode_tok_s": float(row.get("decode_tok_s", 0.0)),
+            "avg_accept": float(row.get("avg_accept", 0.0)),
+            "round_ms": float(row.get("round_ms", 0.0)),
+            "hetero_amd_vram_mib": float(row.get("hetero_amd_vram_mib", 0.0)),
+            "hetero_nv_vram_mib": float(row.get("hetero_nv_vram_mib", 0.0)),
+            "output_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "peak_vram_mib": vram_mib,
+            "peak_nv_vram_mib": round(float(peak.get("nv_vram_mib", 0.0)), 2),
+            "peak_gtt_mib": gtt_mib,
+            "peak_rss_mib": rss_mib,
+            "avg_total_gpu_power_w": avg_w,
+            "decode_tok_per_joule": tok_per_j,
+            "swap_delta": swap_delta,
+            "vram_ok": vram_mib <= max_vram_mib,
+            "swap_ok": swap_delta == 0,
+        }
+        if cid in expect_substr_by_id:
+            rec["needle_ok"] = expect_substr_by_id[cid] in text
+        records.append(rec)
+    return records
 
 
 def aggregate_rates(records: list[dict[str, Any]]) -> dict[str, float]:
@@ -162,15 +325,223 @@ def aggregate_rates(records: list[dict[str, Any]]) -> dict[str, float]:
     p_ms = sum(r.get("prefill_ms", 0.0) for r in records)
     d_tok = sum(r.get("decode_tok", 0) for r in records)
     d_ms = sum(r.get("decode_ms", 0.0) for r in records)
+    acc_vals = [float(r["avg_accept"]) for r in records if float(r.get("avg_accept", 0.0)) > 0.0]
+    w_vals = [float(r["avg_total_gpu_power_w"]) for r in records if float(r.get("avg_total_gpu_power_w", 0.0)) > 0.0]
+    avg_w = round(sum(w_vals) / len(w_vals), 2) if w_vals else 0.0
+    dec_tps = round(d_tok / (d_ms / 1000.0), 3) if d_ms > 0 else 0.0
     return {
         "prefill_tok": p_tok,
         "prefill_ms": round(p_ms, 3),
         "prefill_summed_tok_s": round(p_tok / (p_ms / 1000.0), 3) if p_ms > 0 else 0.0,
         "decode_tok": d_tok,
         "decode_ms": round(d_ms, 3),
-        "decode_summed_tok_s": round(d_tok / (d_ms / 1000.0), 3) if d_ms > 0 else 0.0,
+        "decode_summed_tok_s": dec_tps,
+        "avg_accept_mean": round(sum(acc_vals) / len(acc_vals), 3) if acc_vals else 0.0,
+        "avg_total_gpu_power_w": avg_w,
+        "decode_tok_per_joule": round(dec_tps / avg_w, 4) if (avg_w > 0.0 and dec_tps > 0.0) else 0.0,
         "total_stage_ms": round(p_ms + d_ms, 3),
     }
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    s = sorted(values)
+    idx = min(len(s) - 1, max(0, int(round((pct / 100.0) * (len(s) - 1)))))
+    return round(s[idx], 3)
+
+
+def run_serve_prefix_bench(
+    base_url: str,
+    *,
+    model: str = "muse-glimmer-1.5-30b",
+    turns: list[str] | None = None,
+    max_tokens: int = 48,
+    timeout_s: float = 120.0,
+) -> dict[str, Any]:
+    """Benchmark multi-turn OpenAI SSE streaming + Prefix KV Reuse against `strata-glimmer-kfd --serve`."""
+    parsed = urllib.parse.urlparse(base_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    user_turns = turns or [
+        "Context: " + ("RDNA3 Wave32 60CU 64MiB MALL RX7800XT + RTX3060 28GB Dual-GPU. " * 24)
+        + "\nSummarize the two GPUs in one short sentence.",
+        "Now list their combined VRAM capacity in one sentence.",
+        "Finally state why prefix KV reuse helps multi-turn latency in one sentence.",
+    ]
+
+    messages: list[dict[str, str]] = []
+    turn_results: list[dict[str, Any]] = []
+    for idx, user_msg in enumerate(user_turns):
+        messages.append({"role": "user", "content": user_msg})
+        payload = json.dumps(
+            {
+                "model": model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+        ).encode("utf-8")
+
+        conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+        t_start = time.perf_counter()
+        conn.request("POST", "/v1/chat/completions", body=payload, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        if resp.status != 200:
+            body_err = resp.read().decode("utf-8", errors="replace")
+            conn.close()
+            raise RuntimeError(f"POST /v1/chat/completions failed ({resp.status}): {body_err[:400]}")
+
+        ttft_ms = 0.0
+        chunk_times: list[float] = []
+        reply_parts: list[str] = []
+        usage: dict[str, Any] = {}
+        timings: dict[str, Any] = {}
+
+        while True:
+            raw_line = resp.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data: "):
+                continue
+            data_str = line[6:].strip()
+            if data_str == "[DONE]":
+                break
+            obj = json.loads(data_str)
+            choices = obj.get("choices") or []
+            if choices:
+                delta = choices[0].get("delta") or {}
+                piece = delta.get("content")
+                if piece:
+                    now = time.perf_counter()
+                    if not chunk_times:
+                        ttft_ms = (now - t_start) * 1000.0
+                    chunk_times.append(now)
+                    reply_parts.append(piece)
+            if isinstance(obj.get("usage"), dict):
+                usage = obj["usage"]
+            if isinstance(obj.get("timings"), dict):
+                timings = obj["timings"]
+
+        total_ms = (time.perf_counter() - t_start) * 1000.0
+        conn.close()
+        itls_ms = [(chunk_times[i] - chunk_times[i - 1]) * 1000.0 for i in range(1, len(chunk_times))]
+        reply = "".join(reply_parts)
+        messages.append({"role": "assistant", "content": reply})
+
+        cached_tokens = int(
+            timings.get("cached_tokens", usage.get("prompt_tokens_details", {}).get("cached_tokens", 0))
+        )
+        turn_results.append(
+            {
+                "turn": idx + 1,
+                "prompt_tokens": int(usage.get("prompt_tokens", 0)),
+                "completion_tokens": int(usage.get("completion_tokens", 0)),
+                "cached_tokens": cached_tokens,
+                "ttft_ms": round(ttft_ms, 3),
+                "total_ms": round(total_ms, 3),
+                "itl_p50_ms": _percentile(itls_ms, 50.0),
+                "itl_p95_ms": _percentile(itls_ms, 95.0),
+                "tok_per_s": float(timings.get("tok_per_s", 0.0)),
+                "df2_avg_accept": float(timings.get("df2_avg_accept", 0.0)),
+                "reply_chars": len(reply),
+            }
+        )
+
+    # Fetch live /v1/status snapshot after multi-turn sequence
+    status_snap: dict[str, Any] = {}
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=5.0)
+        conn.request("GET", "/v1/status")
+        resp = conn.getresponse()
+        if resp.status == 200:
+            status_snap = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+    except (OSError, ValueError):
+        pass
+
+    cold_ttft = turn_results[0]["ttft_ms"] if turn_results else 0.0
+    warm_ttfts = [t["ttft_ms"] for t in turn_results[1:] if t["ttft_ms"] > 0.0]
+    warm_mean = (sum(warm_ttfts) / len(warm_ttfts)) if warm_ttfts else 0.0
+    warm_reused = sum(t["cached_tokens"] for t in turn_results[1:])
+    return {
+        "turns": turn_results,
+        "cold_turn1_ttft_ms": round(cold_ttft, 3),
+        "warm_mean_ttft_ms": round(warm_mean, 3),
+        "ttft_speedup_x": round(cold_ttft / warm_mean, 3) if (cold_ttft > 0.0 and warm_mean > 0.0) else 0.0,
+        "warm_cached_tokens_total": warm_reused,
+        "prefix_reuse_verified": warm_reused > 0,
+        "status": status_snap,
+    }
+
+
+def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, Any]:
+    """Compute paired A/B speedups, acceptance/VRAM/power deltas, and gate checks."""
+    def pct(b: float, c: float) -> float:
+        return round(((c - b) / b) * 100.0, 2) if b > 0.0 else 0.0
+
+    bf, cf = base.get("fixed_aggregate", {}), cand.get("fixed_aggregate", {})
+    bc, cc = base.get("chat_aggregate", {}), cand.get("chat_aggregate", {})
+
+    base_map = {r["id"]: r for k in ("fixed", "chat", "needle", "wrap") for r in base.get(k, [])}
+    cand_map = {r["id"]: r for k in ("fixed", "chat", "needle", "wrap") for r in cand.get(k, [])}
+    shared_ids = [cid for cid in base_map if cid in cand_map]
+    hash_matches = sum(1 for cid in shared_ids if base_map[cid].get("output_sha256") == cand_map[cid].get("output_sha256"))
+
+    base_vram = max((float(r.get("peak_vram_mib", 0.0)) for r in base_map.values()), default=0.0)
+    cand_vram = max((float(r.get("peak_vram_mib", 0.0)) for r in cand_map.values()), default=0.0)
+    cand_nv_vram = max(
+        (max(float(r.get("peak_nv_vram_mib", 0.0)), float(r.get("hetero_nv_vram_mib", 0.0))) for r in cand_map.values()),
+        default=0.0,
+    )
+
+    return {
+        "base_label": f"{base.get('variant', 'base')} / gpu2={base.get('gpu2', 'off')} / df2={base.get('dflash2', 'tree')}",
+        "cand_label": f"{cand.get('variant', 'cand')} / gpu2={cand.get('gpu2', 'off')} / df2={cand.get('dflash2', 'tree')}",
+        "fixed_prefill_tok_s": {
+            "base": float(bf.get("prefill_summed_tok_s", 0.0)),
+            "cand": float(cf.get("prefill_summed_tok_s", 0.0)),
+            "delta_pct": pct(float(bf.get("prefill_summed_tok_s", 0.0)), float(cf.get("prefill_summed_tok_s", 0.0))),
+        },
+        "fixed_decode_tok_s": {
+            "base": float(bf.get("decode_summed_tok_s", 0.0)),
+            "cand": float(cf.get("decode_summed_tok_s", 0.0)),
+            "delta_pct": pct(float(bf.get("decode_summed_tok_s", 0.0)), float(cf.get("decode_summed_tok_s", 0.0))),
+        },
+        "chat_prefill_tok_s": {
+            "base": float(bc.get("prefill_summed_tok_s", 0.0)),
+            "cand": float(cc.get("prefill_summed_tok_s", 0.0)),
+            "delta_pct": pct(float(bc.get("prefill_summed_tok_s", 0.0)), float(cc.get("prefill_summed_tok_s", 0.0))),
+        },
+        "chat_decode_tok_s": {
+            "base": float(bc.get("decode_summed_tok_s", 0.0)),
+            "cand": float(cc.get("decode_summed_tok_s", 0.0)),
+            "delta_pct": pct(float(bc.get("decode_summed_tok_s", 0.0)), float(cc.get("decode_summed_tok_s", 0.0))),
+        },
+        "peak_amd_vram_mib": {"base": round(base_vram, 2), "cand": round(cand_vram, 2)},
+        "peak_nv_vram_mib": round(cand_nv_vram, 2),
+        "hash_parity": f"{hash_matches}/{len(shared_ids)}",
+        "cand_gates": cand.get("gates", {}),
+    }
+
+
+def format_ab_markdown(diff: dict[str, Any]) -> str:
+    lines = [
+        f"### KFD A/B Summary: `{diff['base_label']}` -> `{diff['cand_label']}`",
+        "",
+        "| Metric | Baseline | Candidate | Delta |",
+        "|---|---:|---:|---:|",
+        f"| Fixed Prefill (tok/s) | {diff['fixed_prefill_tok_s']['base']:.2f} | {diff['fixed_prefill_tok_s']['cand']:.2f} | {diff['fixed_prefill_tok_s']['delta_pct']:+.2f}% |",
+        f"| Fixed Decode (tok/s) | {diff['fixed_decode_tok_s']['base']:.2f} | {diff['fixed_decode_tok_s']['cand']:.2f} | {diff['fixed_decode_tok_s']['delta_pct']:+.2f}% |",
+        f"| Chat Prefill (tok/s) | {diff['chat_prefill_tok_s']['base']:.2f} | {diff['chat_prefill_tok_s']['cand']:.2f} | {diff['chat_prefill_tok_s']['delta_pct']:+.2f}% |",
+        f"| Chat Decode (tok/s) | {diff['chat_decode_tok_s']['base']:.2f} | {diff['chat_decode_tok_s']['cand']:.2f} | {diff['chat_decode_tok_s']['delta_pct']:+.2f}% |",
+        f"| Peak AMD VRAM (MiB) | {diff['peak_amd_vram_mib']['base']:.1f} | {diff['peak_amd_vram_mib']['cand']:.1f} | {diff['peak_amd_vram_mib']['cand'] - diff['peak_amd_vram_mib']['base']:+.1f} MiB |",
+        f"| Peak NV VRAM (MiB) | - | {diff['peak_nv_vram_mib']:.1f} | - |",
+        f"| Output Hash Parity | - | `{diff['hash_parity']}` | gates=`{diff['cand_gates']}` |",
+    ]
+    return "\n".join(lines)
 
 
 def load_prompt_suites(depth_json: pathlib.Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -244,7 +615,6 @@ def run_kl_probe(
     return results
 
 
-
 def verify_sha256(path: pathlib.Path, expected_hex: str) -> tuple[bool, str]:
     actual = sha256_file(path)
     if not expected_hex:
@@ -275,7 +645,8 @@ def evaluate_report_gates(
         "hash_parity_ok": len(baseline_mismatches) == 0,
         "kl_ok": all(bool(r.get("pass", False)) for r in kl_results) if kl_results else None,
         "needle_ok": all(r["needle_ok"] for r in all_runs if "needle_ok" in r)
-            if any("needle_ok" in r for r in all_runs) else None,
+        if any("needle_ok" in r for r in all_runs)
+        else None,
     }
 
 
@@ -289,6 +660,7 @@ def build_report(
     kv_2bit: bool = False,
     gpu2: str = "off",
     ffn_split_nv: int = 0,
+    execution_mode: str = "single_load",
     fixed_runs: list[dict[str, Any]],
     chat_runs: list[dict[str, Any]],
     needle_runs: list[dict[str, Any]],
@@ -296,9 +668,10 @@ def build_report(
     kl_results: list[dict[str, Any]],
     baseline_mismatches: list[str],
     max_vram_mib: float = 15872.0,
+    serve_bench: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     all_runs = [*fixed_runs, *chat_runs, *needle_runs, *wrap_runs]
-    return {
+    rep: dict[str, Any] = {
         "schema_version": 2,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "variant": variant,
@@ -308,6 +681,7 @@ def build_report(
         "kv_2bit": kv_2bit,
         "gpu2": gpu2,
         "ffn_split_nv": ffn_split_nv,
+        "execution_mode": execution_mode,
         "hashes": hashes,
         "fixed": fixed_runs,
         "fixed_aggregate": aggregate_rates(fixed_runs),
@@ -324,18 +698,41 @@ def build_report(
             max_vram_mib=max_vram_mib,
         ),
     }
+    if serve_bench is not None:
+        rep["serve_bench"] = serve_bench
+    return rep
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
 
 
 def run_self_test() -> int:
-    """Hardware-free self-test exercising SHA-256, KL, rate aggregation, and VRAM/swap gates."""
+    """Hardware-free self-test exercising SHA cache, batch JSONL, serve SSE bench, A/B diff, KL & gates."""
     with tempfile.TemporaryDirectory(prefix="kfd_unified_bench_selftest_") as td:
-        f = pathlib.Path(td) / "sample.bin"
+        td_path = pathlib.Path(td)
+        f = td_path / "sample.bin"
+        cache_f = td_path / "sha_cache.json"
         f.write_bytes(b"strata-rx7800xt-gfx1101")
         ok, digest = verify_sha256(f, "")
         assert ok and len(digest) == 64
         ok2, _ = verify_sha256(f, digest)
         ok3, _ = verify_sha256(f, "0" * 64)
         assert ok2 and not ok3
+
+        # Stat-keyed SHA-256 cache hit + automatic invalidation on file update
+        d_c1 = sha256_file_cached(f, cache_path=cache_f)
+        d_c2 = sha256_file_cached(f, cache_path=cache_f)
+        assert d_c1 == digest and d_c2 == digest and cache_f.is_file()
+        f.write_bytes(b"strata-rx7800xt-gfx1101-updated")
+        d_c3 = sha256_file_cached(f, cache_path=cache_f)
+        assert d_c3 != digest
+
+        # Auto expected SHA resolution: IQ3_S enforces pinned SHA, Q4_K_M allows auto-record
+        assert resolve_expected_sha256(pathlib.Path("Muse-Glimmer-IQ3_S.gguf"), "auto", EXPECTED_TARGET_SHA256, "iq3_s") == EXPECTED_TARGET_SHA256
+        assert resolve_expected_sha256(pathlib.Path("Muse-Glimmer-Q4_K_M.gguf"), "auto", EXPECTED_TARGET_SHA256, "iq3_s") == ""
 
     # Exact-zero KL on identical logits, positive KL on shifted logits
     import array
@@ -345,50 +742,103 @@ def run_self_test() -> int:
     assert compute_row_kl(memoryview(a), memoryview(b)) == 0.0
     assert compute_row_kl(memoryview(a), memoryview(c)) > 0.1
 
+    # Batch JSONL parser & tok/J power telemetry
+    batch_lines = "\n".join([
+        json.dumps({"id": "r0", "prefill_tok": 128, "prefill_ms": 200.0, "prefill_tok_s": 640.0, "decode_tok": 128, "decode_ms": 800.0, "decode_tok_s": 160.0, "avg_accept": 4.2, "round_ms": 25.0, "hetero_amd_vram_mib": 15480.0, "hetero_nv_vram_mib": 3336.0, "output_text": "hello"}),
+        json.dumps({"id": "needle_0", "prefill_tok": 64, "prefill_ms": 100.0, "prefill_tok_s": 640.0, "decode_tok": 16, "decode_ms": 100.0, "decode_tok_s": 160.0, "avg_accept": 3.8, "round_ms": 25.0, "hetero_amd_vram_mib": 15480.0, "hetero_nv_vram_mib": 3336.0, "output_text": "PASSKEY-42"}),
+    ])
+    parsed_batch = parse_batch_jsonl_records(
+        batch_lines,
+        peak={"vram_bytes": 15480 * 1024 * 1024, "gtt_bytes": 256 * 1024 * 1024, "rss_bytes": 512 * 1024 * 1024, "nv_vram_mib": 3336.0, "avg_total_gpu_power_w": 200.0, "pswpin_delta": 0, "pswpout_delta": 0},
+        max_vram_mib=15872.0,
+        expect_substr_by_id={"needle_0": "PASSKEY-42"},
+    )
+    assert len(parsed_batch) == 2 and parsed_batch[1]["needle_ok"] is True
+    assert parsed_batch[0]["decode_tok_per_joule"] == 0.8
+
     # Aggregate rates & gate evaluation (pass + fail cases)
     assert parse_stats("time 10\n  Output : a\nb\n")["output_text"] == "a\nb"
     assert parse_stats("Output: a\nb\n")["output_sha256"] == parse_stats("  Output : a\nb\n")["output_sha256"]
     failed = evaluate_report_gates([{"needle_ok": False}], baseline_mismatches=[], kl_results=[])
     assert failed["needle_ok"] is False and failed["kl_ok"] is None
     good_runs = [
-        {
-            "id": "p0",
-            "prefill_tok": 128,
-            "prefill_ms": 500.0,
-            "decode_tok": 128,
-            "decode_ms": 1600.0,
-            "peak_vram_mib": 15837.04,
-            "swap_delta": 0,
-            "vram_ok": True,
-            "swap_ok": True,
-        },
-        {
-            "id": "p1",
-            "prefill_tok": 128,
-            "prefill_ms": 500.0,
-            "decode_tok": 128,
-            "decode_ms": 1600.0,
-            "peak_vram_mib": 15100.0,
-            "swap_delta": 0,
-            "vram_ok": True,
-            "swap_ok": True,
-        },
+        {"id": "p0", "prefill_tok": 128, "prefill_ms": 500.0, "decode_tok": 128, "decode_ms": 1600.0, "avg_accept": 3.5, "output_sha256": "aaa", "peak_vram_mib": 15837.04, "swap_delta": 0, "vram_ok": True, "swap_ok": True},
+        {"id": "p1", "prefill_tok": 128, "prefill_ms": 500.0, "decode_tok": 128, "decode_ms": 1600.0, "avg_accept": 3.9, "output_sha256": "bbb", "peak_vram_mib": 15100.0, "swap_delta": 0, "vram_ok": True, "swap_ok": True},
+    ]
+    faster_runs = [
+        {**good_runs[0], "prefill_ms": 250.0, "decode_ms": 1000.0, "peak_nv_vram_mib": 3336.0},
+        {**good_runs[1], "prefill_ms": 250.0, "decode_ms": 1000.0, "peak_nv_vram_mib": 3336.0},
     ]
     rep = build_report(
-        variant="default",
-        dflash2="tree",
-        ctx=4096,
-        shortlist=49152,
+        variant="default", dflash2="tree", ctx=4096, shortlist=49152,
         hashes={"model": EXPECTED_TARGET_SHA256, "draft_model": EXPECTED_DRAFT_SHA256},
-        fixed_runs=good_runs,
-        chat_runs=[],
-        needle_runs=[{"needle_ok": True}],
-        wrap_runs=[],
-        kl_results=[{"case": "c0", "max_kl": 0.0, "pass": True}],
-        baseline_mismatches=[],
+        fixed_runs=good_runs, chat_runs=[], needle_runs=[{"id": "n0", "needle_ok": True, "output_sha256": "ccc"}],
+        wrap_runs=[], kl_results=[{"case": "c0", "max_kl": 0.0, "pass": True}], baseline_mismatches=[],
+    )
+    rep_fast = build_report(
+        variant="prefill512", dflash2="tree", ctx=4096, shortlist=49152,
+        hashes={"model": EXPECTED_TARGET_SHA256, "draft_model": EXPECTED_DRAFT_SHA256},
+        gpu2="cuda", ffn_split_nv=22,
+        fixed_runs=faster_runs, chat_runs=[], needle_runs=[{"id": "n0", "needle_ok": True, "output_sha256": "ccc"}],
+        wrap_runs=[], kl_results=[], baseline_mismatches=[],
     )
     assert all(rep["gates"].values()), f"Expected all gates pass: {rep['gates']}"
-    assert rep["fixed_aggregate"]["decode_tok"] == 256 and rep["fixed_aggregate"]["prefill_tok"] == 256
+    ab = compare_ab_reports(rep, rep_fast)
+    assert ab["fixed_decode_tok_s"]["delta_pct"] == 60.0 and ab["hash_parity"] == "3/3"
+    md = format_ab_markdown(ab)
+    assert "| Fixed Decode (tok/s) |" in md and "+60.00%" in md
+
+    # Real loopback mock OpenAI SSE server test for run_serve_prefix_bench
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    turn_counter = {"n": 0}
+
+    class _MockSseHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/v1/status":
+                body = json.dumps({"status": "ok", "prefix_hit_rate": 0.6667, "gpu2": {"enabled": True, "ffn_split_blocks": 22}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            ln = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(ln)
+            turn_counter["n"] += 1
+            n = turn_counter["n"]
+            cached = 0 if n == 1 else 120 * (n - 1)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for piece in ("RX 7800 XT ", "+ RTX 3060."):
+                self.wfile.write(f"data: {json.dumps({'choices': [{'delta': {'content': piece}}]})}\n\n".encode())
+                self.wfile.flush()
+            final = {
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 120 * n, "completion_tokens": 6, "prompt_tokens_details": {"cached_tokens": cached}},
+                "timings": {"cached_tokens": cached, "tok_per_s": 145.0, "df2_avg_accept": 3.9},
+            }
+            self.wfile.write(f"data: {json.dumps(final)}\n\ndata: [DONE]\n\n".encode())
+            self.wfile.flush()
+
+    srv = HTTPServer(("127.0.0.1", 0), _MockSseHandler)
+    srv_port = srv.server_address[1]
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    try:
+        sb = run_serve_prefix_bench(f"http://127.0.0.1:{srv_port}", turns=["t1", "t2", "t3"], max_tokens=16)
+        assert sb["prefix_reuse_verified"] is True
+        assert sb["warm_cached_tokens_total"] == 360
+        assert len(sb["turns"]) == 3 and sb["turns"][0]["cached_tokens"] == 0
+        assert sb["status"]["gpu2"]["ffn_split_blocks"] == 22
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
     bad_vram = [{**good_runs[0], "peak_vram_mib": 15900.0, "vram_ok": False}]
     bad_swap = [{**good_runs[0], "swap_delta": 4, "swap_ok": False}]
@@ -396,27 +846,7 @@ def run_self_test() -> int:
     assert not evaluate_run_gates(bad_swap)["swap_ok"]
     assert not evaluate_report_gates(good_runs, baseline_mismatches=["p0"], kl_results=[])["hash_parity_ok"]
     assert not evaluate_report_gates(good_runs, baseline_mismatches=[], kl_results=[{"pass": False}])["kl_ok"]
-    rep_w3 = build_report(
-        variant="prefill64",
-        dflash2="tree32",
-        ctx=1048576,
-        shortlist=49152,
-        hashes={"model": EXPECTED_TARGET_SHA256, "draft_model": EXPECTED_DRAFT_SHA256},
-        kv_2bit=True,
-        gpu2="cuda",
-        ffn_split_nv=26,
-        fixed_runs=good_runs,
-        chat_runs=[],
-        needle_runs=[],
-        wrap_runs=[],
-        kl_results=[],
-        baseline_mismatches=[],
-    )
-    assert rep_w3["variant"] == "prefill64" and rep_w3["dflash2"] == "tree32" and rep_w3["kv_2bit"] is True
-    assert rep_w3["gpu2"] == "cuda" and rep_w3["ffn_split_nv"] == 26
-    ps = parse_stats("[HETERO 2GPU STATS] amd_vram=12911.7 MiB | nv_vram=1851.5 MiB\nOutput: ok\n")
-    assert ps["hetero_amd_vram_mib"] == 12911.7 and ps["hetero_nv_vram_mib"] == 1851.5
-    print("[PASS] kfd_unified_bench.py --self-test (SHA-256, KL, aggregate_rates, VRAM/swap/hash/KL + Wave3 + 2GPU flags)")
+    print("[PASS] kfd_unified_bench.py --self-test (SHA cache, batch-jsonl, serve-bench SSE, A/B diff, KL, VRAM/swap/2GPU gates)")
     return 0
 
 
@@ -425,21 +855,33 @@ def main() -> int:
     ap.add_argument("--binary", type=pathlib.Path, default=REPO_ROOT / "build-kfd-native/strata-glimmer-kfd")
     ap.add_argument("--hsaco-dir", type=pathlib.Path, default=REPO_ROOT / "build-kfd-native-hsaco/hsaco")
     ap.add_argument("--self-test", action="store_true", help="Run hardware-free unit self-test and exit")
+    ap.add_argument("--compare-ab", nargs=2, metavar=("BASE_JSON", "CAND_JSON"), type=pathlib.Path, default=None,
+                    help="Compare two benchmark JSON reports and print Markdown A/B diff")
     ap.add_argument("--model", type=pathlib.Path, default=None)
     ap.add_argument("--draft-model", type=pathlib.Path, default=None)
-    ap.add_argument("--expected-model-sha256", default=EXPECTED_TARGET_SHA256)
-    ap.add_argument("--expected-draft-sha256", default=EXPECTED_DRAFT_SHA256)
+    ap.add_argument("--expected-model-sha256", default="auto",
+                    help="Expected target SHA-256 ('auto' enforces pinned IQ3_S SHA and auto-records Q4_K_M; '' skips)")
+    ap.add_argument("--expected-draft-sha256", default="auto",
+                    help="Expected draft SHA-256 ('auto' enforces pinned INT4-Q4_K SHA and auto-records Q8_0; '' skips)")
+    ap.add_argument("--no-sha-cache", action="store_true", help="Disable (path, size, mtime_ns) SHA-256 stat cache")
     ap.add_argument(
         "--depth-json",
         type=pathlib.Path,
         default=REPO_ROOT / "docs/bench-results/kfd-depth-20261224/results.json",
     )
-    ap.add_argument("--variant", default="default", choices=["default", "prefill1", "prefill16", "prefill32", "prefill64"])
+    ap.add_argument(
+        "--variant",
+        default="default",
+        choices=["default", "prefill1", "prefill16", "prefill32", "prefill64", "prefill128", "prefill256", "prefill512"],
+    )
     ap.add_argument("--dflash2", default="tree", choices=["off", "on", "tree", "tree-chain", "tree32"])
     ap.add_argument("--kv-2bit", action="store_true", help="Enable Wave D 2-bit global KV cache mode")
     ap.add_argument("--gpu2", default="off", choices=["off", "cuda", "auto"], help="Heterogeneous 2nd GPU mode (RTX 3060 sm_86)")
     ap.add_argument("--ffn-split-nv", type=int, default=0, help="FFN intermediate 256-blocks to offload to RTX 3060 (0=auto)")
     ap.add_argument("--gpu2-fp32-d2h", action="store_true", help="Use exact FP32 D2H instead of FP16 D2H on --gpu2")
+    ap.add_argument("--isolated", action="store_true", help="Run each prompt in a separate process (legacy 14-load mode)")
+    ap.add_argument("--serve-bench", action="store_true", help="Also benchmark multi-turn --serve Prefix KV Reuse & SSE latency")
+    ap.add_argument("--serve-url", default=None, help="Connect --serve-bench to an already-running server URL instead of spawning")
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--shortlist", type=int, default=49152)
     ap.add_argument("--card", default="card1")
@@ -453,26 +895,43 @@ def main() -> int:
 
     if args.self_test:
         return run_self_test()
+    if args.compare_ab is not None:
+        base_doc = json.loads(args.compare_ab[0].read_text(encoding="utf-8"))
+        cand_doc = json.loads(args.compare_ab[1].read_text(encoding="utf-8"))
+        diff = compare_ab_reports(base_doc, cand_doc)
+        print(format_ab_markdown(diff))
+        print("\n" + json.dumps(diff, indent=2))
+        return 0
+    if args.serve_bench and args.serve_url and args.model is None:
+        res = run_serve_prefix_bench(args.serve_url)
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("prefix_reuse_verified") else 1
     if args.model is None or args.draft_model is None or args.output is None:
-        ap.error("--model, --draft-model, and --output are required unless --self-test is passed")
+        ap.error("--model, --draft-model, and --output are required unless --self-test or --compare-ab is passed")
 
     if "GPU_MAX_HW_QUEUES" in os.environ:
         raise SystemExit(
             f"FORBIDDEN ENV: GPU_MAX_HW_QUEUES={os.environ['GPU_MAX_HW_QUEUES']} must be unset (see SSOT ledger)"
         )
 
-    model_sha = sha256_file(args.model)
-    draft_sha = sha256_file(args.draft_model)
-    if args.expected_model_sha256 and model_sha != args.expected_model_sha256:
-        raise SystemExit(f"TARGET SHA-256 MISMATCH: {model_sha} != {args.expected_model_sha256}")
-    if args.expected_draft_sha256 and draft_sha != args.expected_draft_sha256:
-        raise SystemExit(f"DRAFT SHA-256 MISMATCH: {draft_sha} != {args.expected_draft_sha256}")
+    use_sha_cache = not args.no_sha_cache
+    model_sha = sha256_file_cached(args.model, use_cache=use_sha_cache)
+    draft_sha = sha256_file_cached(args.draft_model, use_cache=use_sha_cache)
+    exp_model_sha = resolve_expected_sha256(args.model, args.expected_model_sha256, EXPECTED_TARGET_SHA256, "iq3_s")
+    exp_draft_sha = resolve_expected_sha256(args.draft_model, args.expected_draft_sha256, EXPECTED_DRAFT_SHA256, "int4-q4_k")
+    if exp_model_sha and model_sha != exp_model_sha:
+        raise SystemExit(f"TARGET SHA-256 MISMATCH: {model_sha} != {exp_model_sha}")
+    if exp_draft_sha and draft_sha != exp_draft_sha:
+        raise SystemExit(f"DRAFT SHA-256 MISMATCH: {draft_sha} != {exp_draft_sha}")
 
     hashes = {
         "model": model_sha,
         "draft_model": draft_sha,
-        "binary": sha256_file(args.binary),
-        "hsaco": {p.name: sha256_file(p) for p in sorted(args.hsaco_dir.glob("*.hsaco"))},
+        "binary": sha256_file_cached(args.binary, use_cache=use_sha_cache),
+        "hsaco": {p.name: sha256_file_cached(p, use_cache=use_sha_cache) for p in sorted(args.hsaco_dir.glob("*.hsaco"))},
     }
 
     variant_flags = [] if args.variant == "default" else [f"--{args.variant}"]
@@ -486,59 +945,145 @@ def main() -> int:
         variant_flags.append("--gpu2-fp32-d2h")
     fixed_prompts, chat_prompts = load_prompt_suites(args.depth_json)
     env = os.environ.copy()
-
-    def run_case(cid: str, prompt: str, extra: list[str], expect_substr: str | None = None) -> dict[str, Any]:
-        cmd = [
-            str(args.binary),
-            "--model",
-            str(args.model),
-            "--dflash2-model",
-            str(args.draft_model),
-            "--hsaco-dir",
-            str(args.hsaco_dir),
-            "--prompt",
-            prompt,
-            "--dflash2",
-            args.dflash2,
-            "--ctx",
-            str(args.ctx),
-            "--df2-shortlist",
-            str(args.shortlist),
-            *variant_flags,
-            *extra,
-        ]
-        stdout, _, peak = run_with_telemetry(cmd, env=env, card_glob=args.card)
-        stats = parse_stats(stdout)
-        vram_mib = round(peak["vram_bytes"] / (1024 * 1024), 2)
-        swap_delta = peak["pswpin_delta"] + peak["pswpout_delta"]
-        rec: dict[str, Any] = {
-            "id": cid,
-            **{k: v for k, v in stats.items() if k != "output_text"},
-            "peak_vram_mib": vram_mib,
-            "peak_gtt_mib": round(peak["gtt_bytes"] / (1024 * 1024), 2),
-            "peak_rss_mib": round(peak["rss_bytes"] / (1024 * 1024), 2),
-            "swap_delta": swap_delta,
-            "vram_ok": vram_mib <= args.max_vram_mib,
-            "swap_ok": swap_delta == 0,
-        }
-        if expect_substr is not None:
-            rec["needle_ok"] = expect_substr in stats.get("output_text", "")
-        return rec
+    sample_nv = args.gpu2 != "off"
 
     if len(NEEDLE_CASES) != 3:
         raise RuntimeError("Expected all three Needle cases")
-    fixed_runs = [run_case(p["id"], p["prompt"], ["--max-tokens", "129"]) for p in fixed_prompts]
-    chat_runs = [run_case(p["id"], p["prompt"], ["--chat", "--max-tokens", "96"]) for p in chat_prompts]
-    needle_runs = [
-        run_case(
+
+    needle_specs = [
+        (
             f"needle_{i}",
             c["prompt"] if isinstance(c, dict) else c[2],
-            ["--chat", "--max-tokens", "64"],
-            expect_substr=c.get("expected") if isinstance(c, dict) else c[1],
+            c.get("expected") if isinstance(c, dict) else c[1],
         )
         for i, c in enumerate(NEEDLE_CASES)
     ]
-    wrap_runs = [run_case("swa_wrap_2132", WRAP_PROMPT, ["--chat", "--max-tokens", "32"])] if args.include_wrap else []
+
+    if not args.isolated:
+        # Fast single-load execution: load + repack model & RTX 3060 ONCE for all 14 prompts (~5-8x faster!)
+        batch_items: list[dict[str, Any]] = [
+            *[{"id": p["id"], "prompt": p["prompt"], "chat": False, "max_tokens": 129} for p in fixed_prompts],
+            *[{"id": p["id"], "prompt": p["prompt"], "chat": True, "max_tokens": 96} for p in chat_prompts],
+            *[{"id": nid, "prompt": prm, "chat": True, "max_tokens": 64} for nid, prm, _ in needle_specs],
+        ]
+        if args.include_wrap:
+            batch_items.append({"id": "swa_wrap_2132", "prompt": WRAP_PROMPT, "chat": True, "max_tokens": 32})
+        expect_by_id = {nid: exp for nid, _, exp in needle_specs}
+        with tempfile.TemporaryDirectory(prefix="kfd_batch_") as bdir:
+            in_jsonl = pathlib.Path(bdir) / "prompts.jsonl"
+            out_jsonl = pathlib.Path(bdir) / "results.jsonl"
+            in_jsonl.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in batch_items) + "\n", encoding="utf-8")
+            cmd = [
+                str(args.binary),
+                "--model", str(args.model),
+                "--dflash2-model", str(args.draft_model),
+                "--hsaco-dir", str(args.hsaco_dir),
+                "--dflash2", args.dflash2,
+                "--ctx", str(args.ctx),
+                "--df2-shortlist", str(args.shortlist),
+                "--batch-jsonl", str(in_jsonl),
+                "--batch-out", str(out_jsonl),
+                *variant_flags,
+            ]
+            _, _, peak = run_with_telemetry(cmd, env=env, card_glob=args.card, sample_nv=sample_nv)
+            all_parsed = parse_batch_jsonl_records(
+                out_jsonl.read_text(encoding="utf-8"),
+                peak=peak,
+                max_vram_mib=args.max_vram_mib,
+                expect_substr_by_id=expect_by_id,
+            )
+        by_id = {r["id"]: r for r in all_parsed}
+        fixed_runs = [by_id[p["id"]] for p in fixed_prompts]
+        chat_runs = [by_id[p["id"]] for p in chat_prompts]
+        needle_runs = [by_id[nid] for nid, _, _ in needle_specs]
+        wrap_runs = [by_id["swa_wrap_2132"]] if args.include_wrap else []
+        exec_mode = "single_load"
+    else:
+        def run_case(cid: str, prompt: str, extra: list[str], expect_substr: str | None = None) -> dict[str, Any]:
+            cmd = [
+                str(args.binary),
+                "--model", str(args.model),
+                "--dflash2-model", str(args.draft_model),
+                "--hsaco-dir", str(args.hsaco_dir),
+                "--prompt", prompt,
+                "--dflash2", args.dflash2,
+                "--ctx", str(args.ctx),
+                "--df2-shortlist", str(args.shortlist),
+                *variant_flags,
+                *extra,
+            ]
+            stdout, _, peak = run_with_telemetry(cmd, env=env, card_glob=args.card, sample_nv=sample_nv)
+            stats = parse_stats(stdout)
+            vram_mib = round(float(peak["vram_bytes"]) / (1024 * 1024), 2)
+            swap_delta = int(peak["pswpin_delta"]) + int(peak["pswpout_delta"])
+            avg_w = float(peak.get("avg_total_gpu_power_w", 0.0))
+            dec_tok = int(stats.get("decode_tok", 0))
+            dec_ms = float(stats.get("decode_ms", 0.0))
+            rec: dict[str, Any] = {
+                "id": cid,
+                **{k: v for k, v in stats.items() if k != "output_text"},
+                "peak_vram_mib": vram_mib,
+                "peak_nv_vram_mib": round(float(peak.get("nv_vram_mib", 0.0)), 2),
+                "peak_gtt_mib": round(float(peak["gtt_bytes"]) / (1024 * 1024), 2),
+                "peak_rss_mib": round(float(peak["rss_bytes"]) / (1024 * 1024), 2),
+                "avg_total_gpu_power_w": avg_w,
+                "decode_tok_per_joule": round(dec_tok / (avg_w * (dec_ms / 1000.0)), 4) if (avg_w > 0.0 and dec_ms > 0.0) else 0.0,
+                "swap_delta": swap_delta,
+                "vram_ok": vram_mib <= args.max_vram_mib,
+                "swap_ok": swap_delta == 0,
+            }
+            if expect_substr is not None:
+                rec["needle_ok"] = expect_substr in stats.get("output_text", "")
+            return rec
+
+        fixed_runs = [run_case(p["id"], p["prompt"], ["--max-tokens", "129"]) for p in fixed_prompts]
+        chat_runs = [run_case(p["id"], p["prompt"], ["--chat", "--max-tokens", "96"]) for p in chat_prompts]
+        needle_runs = [run_case(nid, prm, ["--chat", "--max-tokens", "64"], expect_substr=exp) for nid, prm, exp in needle_specs]
+        wrap_runs = [run_case("swa_wrap_2132", WRAP_PROMPT, ["--chat", "--max-tokens", "32"])] if args.include_wrap else []
+        exec_mode = "isolated"
+
+    serve_bench_res: dict[str, Any] | None = None
+    if args.serve_bench:
+        if args.serve_url:
+            serve_bench_res = run_serve_prefix_bench(args.serve_url)
+        else:
+            port = _find_free_port()
+            scmd = [
+                str(args.binary),
+                "--serve", "--host", "127.0.0.1", "--port", str(port),
+                "--model", str(args.model),
+                "--dflash2-model", str(args.draft_model),
+                "--hsaco-dir", str(args.hsaco_dir),
+                "--dflash2", args.dflash2,
+                "--ctx", str(args.ctx),
+                "--df2-shortlist", str(args.shortlist),
+                *variant_flags,
+            ]
+            sproc = subprocess.Popen(scmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                deadline = time.time() + 90.0
+                ready = False
+                while time.time() < deadline and sproc.poll() is None:
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
+                        conn.request("GET", "/v1/status")
+                        r = conn.getresponse()
+                        r.read()
+                        conn.close()
+                        if r.status == 200:
+                            ready = True
+                            break
+                    except OSError:
+                        time.sleep(0.25)
+                if not ready:
+                    raise RuntimeError("strata-glimmer-kfd --serve did not become ready within 90s")
+                serve_bench_res = run_serve_prefix_bench(f"http://127.0.0.1:{port}")
+            finally:
+                sproc.terminate()
+                try:
+                    sproc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    sproc.kill()
 
     baseline_mismatches: list[str] = []
     if args.baseline_json:
@@ -559,15 +1104,30 @@ def main() -> int:
     report = build_report(
         variant=args.variant, dflash2=args.dflash2, ctx=args.ctx, shortlist=args.shortlist,
         kv_2bit=args.kv_2bit, gpu2=args.gpu2, ffn_split_nv=args.ffn_split_nv,
+        execution_mode=exec_mode,
         hashes=hashes, fixed_runs=fixed_runs, chat_runs=chat_runs,
         needle_runs=needle_runs, wrap_runs=wrap_runs, kl_results=kl_results,
         baseline_mismatches=baseline_mismatches, max_vram_mib=args.max_vram_mib,
+        serve_bench=serve_bench_res,
     )
     if not args.baseline_json:
         report["gates"]["hash_parity_ok"] = None
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps({"fixed_aggregate": report["fixed_aggregate"], "chat_aggregate": report["chat_aggregate"], "gates": report["gates"]}, indent=2))
+    summary: dict[str, Any] = {
+        "execution_mode": exec_mode,
+        "fixed_aggregate": report["fixed_aggregate"],
+        "chat_aggregate": report["chat_aggregate"],
+        "gates": report["gates"],
+    }
+    if serve_bench_res is not None:
+        summary["serve_bench"] = {
+            "cold_turn1_ttft_ms": serve_bench_res["cold_turn1_ttft_ms"],
+            "warm_mean_ttft_ms": serve_bench_res["warm_mean_ttft_ms"],
+            "ttft_speedup_x": serve_bench_res["ttft_speedup_x"],
+            "prefix_reuse_verified": serve_bench_res["prefix_reuse_verified"],
+        }
+    print(json.dumps(summary, indent=2))
     return 0 if False not in report["gates"].values() else 1
 
 

@@ -72,34 +72,43 @@ enum class WeightFormat : int {
 
 /// Opt-in gate (default OFF -> Delta-KLD = 0.0 when unset or "0").
 inline bool universal_wmma_prefill_enabled() noexcept {
-    const char* v = std::getenv("STRATA_GFX1101_UNIVERSAL_WMMA_PREFILL");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    static const bool cached = []() noexcept {
+        const char* v = std::getenv("STRATA_GFX1101_UNIVERSAL_WMMA_PREFILL");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return cached;
 }
 
 /// Optional deterministic Split-K upper bound (default 4; 1 disables Split-K).
 inline int universal_wmma_splitk_max() noexcept {
-    const char* v = std::getenv("STRATA_GFX1101_UNIVERSAL_WMMA_SPLITK_MAX");
-    if (v == nullptr || v[0] == '\0') return 4;
-    char* end = nullptr;
-    const long n = std::strtol(v, &end, 10);
-    if (end == v || *end != '\0') return 4;
-    return n < 1 ? 1 : (n > 8 ? 8 : static_cast<int>(n));
+    static const int cached = []() noexcept {
+        const char* v = std::getenv("STRATA_GFX1101_UNIVERSAL_WMMA_SPLITK_MAX");
+        if (v == nullptr || v[0] == '\0') return 4;
+        char* end = nullptr;
+        const long n = std::strtol(v, &end, 10);
+        if (end == v || *end != '\0') return 4;
+        return n < 1 ? 1 : (n > 8 ? 8 : static_cast<int>(n));
+    }();
+    return cached;
 }
 
 /// Respects STRATA_PF_VRAM_CAP_MIB (default 2048 MiB ceiling when Split-K needs partials).
 inline std::size_t universal_wmma_splitk_budget_bytes() noexcept {
-    const char* v = std::getenv("STRATA_PF_VRAM_CAP_MIB");
-    if (v == nullptr || v[0] == '\0') {
-        // Conservative 64 MiB Split-K partial ceiling when STRATA_PF_VRAM_CAP_MIB is unset.
-        return 64ull << 20;
-    }
-    char* end = nullptr;
-    const long long mib = std::strtoll(v, &end, 10);
-    if (end == v || *end != '\0' || mib <= 0) return 64ull << 20;
-    // Allow at most 1/16 of STRATA_PF_VRAM_CAP_MIB (e.g. 128 MiB at 2048 MiB) for Split-K partials.
-    const std::size_t clamped_mib = static_cast<std::size_t>(mib > (1LL << 30) ? (1LL << 30) : mib);
-    const std::size_t budget = clamped_mib * 65536ull;
-    return budget < (16ull << 20) ? (16ull << 20) : budget;
+    static const std::size_t cached = []() noexcept {
+        const char* v = std::getenv("STRATA_PF_VRAM_CAP_MIB");
+        if (v == nullptr || v[0] == '\0') {
+            // Conservative 64 MiB Split-K partial ceiling when STRATA_PF_VRAM_CAP_MIB is unset.
+            return static_cast<std::size_t>(64ull << 20);
+        }
+        char* end = nullptr;
+        const long long mib = std::strtoll(v, &end, 10);
+        if (end == v || *end != '\0' || mib <= 0) return static_cast<std::size_t>(64ull << 20);
+        // Allow at most 1/16 of STRATA_PF_VRAM_CAP_MIB (e.g. 128 MiB at 2048 MiB) for Split-K partials.
+        const std::size_t clamped_mib = static_cast<std::size_t>(mib > (1LL << 30) ? (1LL << 30) : mib);
+        const std::size_t budget = clamped_mib * 65536ull;
+        return budget < (16ull << 20) ? static_cast<std::size_t>(16ull << 20) : budget;
+    }();
+    return cached;
 }
 
 #if defined(__HIPCC__)

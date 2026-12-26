@@ -66,12 +66,15 @@ __device__ __forceinline__ int32_t moe_pos_weight_atomic_max_key_dev(float non_n
 // Honors STRATA_MOE_BITMASK_CSR=0|1 strictly when set; falls back to legacy
 // STRATA_GFX1101_MOE_BITMASK_CSR only when STRATA_MOE_BITMASK_CSR is unset.
 inline bool moe_bitmask_csr_enabled() noexcept {
-    const char* v = std::getenv("STRATA_MOE_BITMASK_CSR");
-    if (v != nullptr) {
-        return v[0] != '\0' && v[0] != '0';
-    }
-    const char* legacy = std::getenv("STRATA_GFX1101_MOE_BITMASK_CSR");
-    return legacy != nullptr && legacy[0] != '\0' && legacy[0] != '0';
+    static const bool cached = []() noexcept {
+        const char* v = std::getenv("STRATA_MOE_BITMASK_CSR");
+        if (v != nullptr) {
+            return v[0] != '\0' && v[0] != '0';
+        }
+        const char* legacy = std::getenv("STRATA_GFX1101_MOE_BITMASK_CSR");
+        return legacy != nullptr && legacy[0] != '\0' && legacy[0] != '0';
+    }();
+    return cached;
 }
 
 constexpr int kMaxSmallBatch = 16;

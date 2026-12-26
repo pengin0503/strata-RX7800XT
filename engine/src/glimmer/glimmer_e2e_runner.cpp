@@ -148,29 +148,35 @@ struct GgufParsedFile {
     tensors.clear();
   }
 
-  static uint64_t tensor_nbytes(uint32_t qtype, uint64_t n_elem) {
+  static bool tensor_nbytes_checked(uint32_t qtype, uint64_t n_elem, uint64_t& out) {
+    uint64_t blk = 1ULL;
+    uint64_t bpb = 2ULL;
     switch (qtype) {
-      case 0:  return n_elem * 4ULL;              // F32
-      case 1:  return n_elem * 2ULL;              // F16
-      case 2:  return (n_elem / 32ULL) * 18ULL;   // Q4_0
-      case 8:  return (n_elem / 32ULL) * 34ULL;   // Q8_0
-      case 10: return (n_elem / 256ULL) * 84ULL;  // Q2_K
-      case 11: return (n_elem / 256ULL) * 110ULL; // Q3_K
-      case 12: return (n_elem / 256ULL) * 144ULL; // Q4_K
-      case 13: return (n_elem / 256ULL) * 176ULL; // Q5_K
-      case 14: return (n_elem / 256ULL) * 210ULL; // Q6_K
-      case 16: return (n_elem / 256ULL) * 66ULL;  // IQ2_XXS
-      case 17: return (n_elem / 256ULL) * 74ULL;  // IQ2_XS
-      case 18: return (n_elem / 256ULL) * 98ULL;  // IQ3_XXS
-      case 19: return (n_elem / 256ULL) * 50ULL;  // IQ1_S
-      case 21: return (n_elem / 256ULL) * 110ULL; // IQ3_S
-      case 22: return (n_elem / 256ULL) * 82ULL;  // IQ2_S
-      case 23: return (n_elem / 256ULL) * 136ULL; // IQ4_XS
-      case 29: return (n_elem / 256ULL) * 56ULL;  // IQ1_M
-      case 30: return n_elem * 2ULL;              // BF16
-      case 42: return (n_elem / 64ULL) * 18ULL;   // Q2_0 (GSQ-RCO)
-      default: return n_elem * 2ULL;
+      case 0:  blk = 1ULL;   bpb = 4ULL;   break; // F32
+      case 1:  blk = 1ULL;   bpb = 2ULL;   break; // F16
+      case 2:  blk = 32ULL;  bpb = 18ULL;  break; // Q4_0
+      case 8:  blk = 32ULL;  bpb = 34ULL;  break; // Q8_0
+      case 10: blk = 256ULL; bpb = 84ULL;  break; // Q2_K
+      case 11: blk = 256ULL; bpb = 110ULL; break; // Q3_K
+      case 12: blk = 256ULL; bpb = 144ULL; break; // Q4_K
+      case 13: blk = 256ULL; bpb = 176ULL; break; // Q5_K
+      case 14: blk = 256ULL; bpb = 210ULL; break; // Q6_K
+      case 16: blk = 256ULL; bpb = 66ULL;  break; // IQ2_XXS
+      case 17: blk = 256ULL; bpb = 74ULL;  break; // IQ2_XS
+      case 18: blk = 256ULL; bpb = 98ULL;  break; // IQ3_XXS
+      case 19: blk = 256ULL; bpb = 50ULL;  break; // IQ1_S
+      case 21: blk = 256ULL; bpb = 110ULL; break; // IQ3_S
+      case 22: blk = 256ULL; bpb = 82ULL;  break; // IQ2_S
+      case 23: blk = 256ULL; bpb = 136ULL; break; // IQ4_XS
+      case 29: blk = 256ULL; bpb = 56ULL;  break; // IQ1_M
+      case 30: blk = 1ULL;   bpb = 2ULL;   break; // BF16
+      case 42: blk = 64ULL;  bpb = 18ULL;  break; // Q2_0 (GSQ-RCO)
+      default: blk = 1ULL;   bpb = 2ULL;   break;
     }
+    const uint64_t n_blocks = n_elem / blk;
+    if (bpb != 0ULL && n_blocks > std::numeric_limits<uint64_t>::max() / bpb) return false;
+    out = n_blocks * bpb;
+    return true;
   }
 
   bool open(const std::string& path, std::string& err) {
@@ -178,9 +184,9 @@ struct GgufParsedFile {
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) { err = "cannot open: " + path; return false; }
     struct stat st{};
-    if (fstat(fd, &st) != 0 || st.st_size < 24) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 24) {
       ::close(fd);
-      err = "cannot stat: " + path;
+      err = "cannot stat regular file: " + path;
       return false;
     }
     file_size = static_cast<size_t>(st.st_size);
@@ -292,7 +298,10 @@ struct GgufParsedFile {
         --e.n_dims;
       }
       if (!rd_u32(e.qtype) || !rd_u64(e.offset)) return false;
-      e.n_bytes = tensor_nbytes(e.qtype, ne);
+      if (!tensor_nbytes_checked(e.qtype, ne, e.n_bytes)) {
+        err = "gguf tensor byte size overflow: " + e.name;
+        return false;
+      }
       tensors.emplace(e.name, std::move(e));
     }
     const uint64_t pos_u64 = static_cast<uint64_t>(pos);
@@ -3577,14 +3586,20 @@ class GlimmerE2EGpuRunner {
       return (emb_env != nullptr && emb_env[0] == '1') ? 1 : 0;
     }();
     if (embd_cpu_resident_) {
-      std::vector<int32_t> htoks(static_cast<size_t>(M));
-      (void)hipMemcpyAsync(htoks.data(), df2_.d_toks,
+      std::array<int32_t, 64> htoks_stack{};
+      std::vector<int32_t> htoks_heap;
+      int32_t* htoks_ptr = htoks_stack.data();
+      if (static_cast<size_t>(M) > htoks_stack.size()) {
+        htoks_heap.resize(static_cast<size_t>(M));
+        htoks_ptr = htoks_heap.data();
+      }
+      (void)hipMemcpyAsync(htoks_ptr, df2_.d_toks,
                            static_cast<size_t>(M) * sizeof(int32_t),
                            hipMemcpyDeviceToHost, stream_);
       (void)hipStreamSynchronize(stream_);
       h_bx_embd_.resize(static_cast<size_t>(M) * static_cast<size_t>(H));
       const auto lk = strata::glimmer::embd::lookup_embd_batch(
-          h_tok_embd_tbl_, std::span<const int32_t>(htoks.data(), htoks.size()),
+          h_tok_embd_tbl_, std::span<const int32_t>(htoks_ptr, static_cast<size_t>(M)),
           std::span<float>(h_bx_embd_.data(), h_bx_embd_.size()));
       if (lk != strata::glimmer::embd::LookupStatus::kOk) {
         std::fill(h_bx_embd_.begin(), h_bx_embd_.end(), 0.0f);
@@ -3601,7 +3616,7 @@ class GlimmerE2EGpuRunner {
                                 apply_emb_norm, df2_.eps, stream_);
     }
 
-    const int df2_neox = (std::getenv("STRATA_GLIMMER_DF2_ROPE_NORM") != nullptr) ? 0 : 1;
+    static const int df2_neox = (std::getenv("STRATA_GLIMMER_DF2_ROPE_NORM") != nullptr) ? 0 : 1;
     bool attn_norm_ready = false;
     for (int l = 0; l < df2_.num_layers; ++l) {
       const auto& lw = df2_.layers[static_cast<size_t>(l)];
@@ -4776,7 +4791,7 @@ class GlimmerE2EGpuRunner {
       df2_hip::launch_gemm_wmma_q6k_tile16_f16(d_w, d_x_f16, d_y_f32, M, N, K, stream_);
       return;
     }
-    if (std::getenv("STRATA_GLIMMER_GSQ_NO_WMMA") == nullptr &&
+    if (!use_gsq_no_wmma_ &&
         df2_hip::launch_gsq_rco_gemm_f16_wave32(
             static_cast<int32_t>(qtype), d_w, d_x_f16, d_y_f32, M, N, K, stream_)) {
       return;
@@ -5227,34 +5242,113 @@ int run_e2e_gpu_serve(const E2EServeRequest& req) {
     snd_tv.tv_usec = 0;
     (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
 
-    // Read full HTTP request (headers + Content-Length body)
+    // Read full HTTP request (strict line-by-line header parser, 16 KiB header cap, 10s deadline)
+    constexpr size_t kMaxHttpHeaderBytes = 16U * 1024U;
+    constexpr size_t kMaxHttpBodyBytes = 4U * 1024U * 1024U;
     std::string raw;
     raw.reserve(4096);
     char buf[4096];
     size_t header_end = std::string::npos;
     size_t content_len = 0;
-    while (raw.size() < 4U * 1024U * 1024U) {
+    bool hdr_too_large = false;
+    bool hdr_bad_req = false;
+    bool hdr_unsupported_te = false;
+    bool req_timed_out = false;
+    const auto req_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (raw.size() < kMaxHttpHeaderBytes + 4U + kMaxHttpBodyBytes) {
+      if (std::chrono::steady_clock::now() >= req_deadline) {
+        req_timed_out = true;
+        break;
+      }
       ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
       if (n < 0 && errno == EINTR) continue;
       if (n <= 0) break;
       raw.append(buf, static_cast<size_t>(n));
       if (header_end == std::string::npos) {
         header_end = raw.find("\r\n\r\n");
-        if (header_end != std::string::npos) {
-          std::string hdrs = raw.substr(0, header_end);
-          for (char& c : hdrs) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-          size_t cl = hdrs.find("content-length:");
-          if (cl != std::string::npos) {
-            content_len = static_cast<size_t>(std::strtoull(hdrs.c_str() + cl + 15, nullptr, 10));
+        if (header_end == std::string::npos) {
+          if (raw.size() > kMaxHttpHeaderBytes) {
+            hdr_too_large = true;
+            break;
           }
+          continue;
         }
+        if (header_end > kMaxHttpHeaderBytes) {
+          hdr_too_large = true;
+          break;
+        }
+        bool seen_cl = false;
+        size_t pos = raw.find("\r\n");
+        while (pos != std::string::npos && pos < header_end) {
+          pos += 2U;
+          if (pos >= header_end) break;
+          size_t next = raw.find("\r\n", pos);
+          if (next == std::string::npos || next > header_end) next = header_end;
+          const size_t colon = raw.find(':', pos);
+          if (colon == std::string::npos || colon >= next) {
+            hdr_bad_req = true;
+            break;
+          }
+          std::string hname = raw.substr(pos, colon - pos);
+          for (char& c : hname) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+          size_t vbeg = colon + 1U;
+          while (vbeg < next && (raw[vbeg] == ' ' || raw[vbeg] == '\t')) ++vbeg;
+          size_t vend = next;
+          while (vend > vbeg && (raw[vend - 1U] == ' ' || raw[vend - 1U] == '\t')) --vend;
+          if (hname == "transfer-encoding") {
+            hdr_unsupported_te = true;
+            break;
+          }
+          if (hname == "content-length") {
+            if (seen_cl || vbeg == vend) {
+              hdr_bad_req = true;
+              break;
+            }
+            size_t parsed_cl = 0;
+            for (size_t i = vbeg; i < vend; ++i) {
+              const unsigned char ch = static_cast<unsigned char>(raw[i]);
+              if (ch < '0' || ch > '9') {
+                hdr_bad_req = true;
+                break;
+              }
+              const size_t digit = static_cast<size_t>(ch - '0');
+              if (parsed_cl > (std::numeric_limits<size_t>::max() - digit) / 10U) {
+                parsed_cl = kMaxHttpBodyBytes + 1U;
+                break;
+              }
+              parsed_cl = parsed_cl * 10U + digit;
+            }
+            if (hdr_bad_req) break;
+            content_len = parsed_cl;
+            seen_cl = true;
+          }
+          pos = next;
+        }
+        if (hdr_bad_req || hdr_unsupported_te || content_len > kMaxHttpBodyBytes) break;
       }
-      constexpr size_t kMaxHttpBodyBytesLoop = 4U * 1024U * 1024U;
-      if (content_len > kMaxHttpBodyBytesLoop) break;
       if (header_end != std::string::npos && raw.size() >= header_end + 4U + content_len) break;
     }
 
-    constexpr size_t kMaxHttpBodyBytes = 4U * 1024U * 1024U;
+    if (req_timed_out) {
+      serve_send_json(cfd, 408, "Request Timeout", "{\"error\":{\"message\":\"Request read timed out\"}}");
+      ::close(cfd);
+      continue;
+    }
+    if (hdr_too_large) {
+      serve_send_json(cfd, 431, "Request Header Fields Too Large", "{\"error\":{\"message\":\"Request headers too large\"}}");
+      ::close(cfd);
+      continue;
+    }
+    if (hdr_unsupported_te) {
+      serve_send_json(cfd, 501, "Not Implemented", "{\"error\":{\"message\":\"Transfer-Encoding not supported\"}}");
+      ::close(cfd);
+      continue;
+    }
+    if (hdr_bad_req) {
+      serve_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Malformed HTTP headers\"}}");
+      ::close(cfd);
+      continue;
+    }
     if (header_end == std::string::npos) {
       ::close(cfd);
       continue;
@@ -5295,11 +5389,16 @@ int run_e2e_gpu_serve(const E2EServeRequest& req) {
       const size_t ip = serve_sse::find_top_level_key(body, "index");
       const size_t sp = serve_sse::find_top_level_key(body, "scale");
       if (ip != std::string::npos && sp != std::string::npos) {
+        const char* istr = body.c_str() + ip;
+        while (*istr == ' ' || *istr == '\t' || *istr == '\r' || *istr == '\n') ++istr;
         char* iend = nullptr;
         char* send = nullptr;
-        const unsigned long long idx_raw = std::strtoull(body.c_str() + ip, &iend, 10);
+        errno = 0;
+        const bool neg_idx = (*istr == '-');
+        const unsigned long long idx_raw = neg_idx ? 0ULL : std::strtoull(istr, &iend, 10);
+        const bool idx_erange = (errno == ERANGE);
         const float scale = std::strtof(body.c_str() + sp, &send);
-        if (iend == body.c_str() + ip || send == body.c_str() + sp || !std::isfinite(scale)) {
+        if (neg_idx || idx_erange || iend == istr || send == body.c_str() + sp || !std::isfinite(scale)) {
           serve_send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid index or scale\"}}");
         } else if (runner.set_lora_scale(static_cast<size_t>(idx_raw), scale)) {
           serve_send_json(cfd, 200, "OK", runner.status_json());

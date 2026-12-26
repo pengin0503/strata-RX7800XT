@@ -168,7 +168,7 @@ __device__ __forceinline__ void route_warp_impl(const float* __restrict__ logits
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < V; ++i) {
-        const float v = (isfinite(values[i]) && finite_max) ? expf(values[i] - maximum) : 0.0f;
+        const float v = (isfinite(values[i]) && finite_max) ? exp2f((values[i] - maximum) * 1.4426950408889634f) : 0.0f;
         values[i] = v;
         sum += v;
     }
@@ -251,8 +251,8 @@ inline void decoupled_env_params(int n_expert, int k, bool& active, int& k1, int
         if (end == s) return 0;
         return parsed > INT32_MAX ? INT32_MAX : (parsed < INT32_MIN ? INT32_MIN : static_cast<int>(parsed));
     };
-    const int env_k1 = parse_env_i32(std::getenv("STRATA_MOE_DECOUPLED_K1"));
-    const int env_k2 = parse_env_i32(std::getenv("STRATA_MOE_DECOUPLED_K2"));
+    static const int env_k1 = parse_env_i32(std::getenv("STRATA_MOE_DECOUPLED_K1"));
+    static const int env_k2 = parse_env_i32(std::getenv("STRATA_MOE_DECOUPLED_K2"));
     active = (env_k1 > 0 || env_k2 > 0);
     if (!active) return;
     k1 = (env_k1 > 0 && env_k1 <= k) ? env_k1 : k;
@@ -395,7 +395,7 @@ __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __re
             float ex[10], sum = 0.0f;
             for (int r = 0; r < 10; ++r) {
                 const float lv = (my[r] >= 0 && my[r] < 512) ? l[my[r]] : -INFINITY;
-                ex[r] = (isfinite(lv) && finite_m) ? expf(lv - m) : 0.0f;
+                ex[r] = (isfinite(lv) && finite_m) ? exp2f((lv - m) * 1.4426950408889634f) : 0.0f;
                 sum += ex[r];
             }
             const bool valid_sum = (sum > 0.0f && isfinite(sum));

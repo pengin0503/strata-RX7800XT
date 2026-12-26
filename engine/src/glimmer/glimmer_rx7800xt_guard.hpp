@@ -377,7 +377,7 @@ class GlimmerRuntimePacer {
  public:
   explicit GlimmerRuntimePacer(
       strata::common::PlatformKind platform = strata::common::detect_host_platform(),
-      uint64_t ceiling_mib = strata::common::kWddmDefaultCeilingMib,
+      uint64_t ceiling_mib = strata::common::kLinuxRocmVramCapMib,
       bool reserve_given = false,
       int cur_reserve_mib = 0,
       const strata::core::ThermalSustainConfig& thermal_cfg =

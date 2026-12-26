@@ -2,7 +2,7 @@
 """Strict 0-SSD 512K Context & Extreme VRAM/RAM Packer for RX 7800 XT (gfx1101).
 
 Target platform:
-  - GPU: AMD Radeon RX 7800 XT (gfx1101, 16 GB GDDR6, 14.50 GiB = 14,848 MiB hard WDDM cap)
+  - GPU: AMD Radeon RX 7800 XT (gfx1101, 16 GB GDDR6, 15.50 GiB = 15,872 MiB headless ROCm 10.2 cap)
   - CPU: AMD Ryzen 7 9700X (8C/16T Zen 5 AVX-512)
   - RAM: 32 GB DDR5 (32.00 GiB = 32,768 MiB, strict 0-SSD, 6.5-8.5+ GiB free RAM for multitasking)
   - Model: Qwen4-35B-A3B (40 MoE layers x 256 routed experts = 10,240 experts, 10 QSA KV layers, 30 GDN layers)
@@ -29,8 +29,8 @@ GPU_ARCH: str = "gfx1101"
 GPU_NAME: str = "AMD Radeon RX 7800 XT 16GB"
 CPU_NAME: str = "AMD Ryzen 7 9700X"
 
-DEFAULT_VRAM_CAP_GIB: float = 14.50
-DEFAULT_VRAM_CAP_MIB: float = 14848.0  # 14.50 GiB hard WDDM ceiling
+DEFAULT_VRAM_CAP_GIB: float = 15.50
+DEFAULT_VRAM_CAP_MIB: float = 15872.0  # 15.50 GiB headless ROCm 10.2 ceiling
 DEFAULT_TOTAL_RAM_GIB: float = 32.00
 DEFAULT_TOTAL_RAM_MIB: float = 32768.0
 DEFAULT_OS_BASELINE_RAM_GIB: float = 2.45  # Win11 25H2 + Adrenalin + Strata host base
@@ -497,8 +497,8 @@ def build_recommended_cli_args(
     safe_conv_cache_mib = (safe_conv_cache_mib // 512) * 512 or 1024
 
     args: list[str] = [
-        "--model", f"K:\\Strata\\models\\{model_spec.gguf_filename}",
-        "--ple-gguf", f"K:\\Strata\\models\\{ple_spec.ple_filename}",
+        "--model", f"models/{model_spec.gguf_filename}",
+        "--ple-gguf", f"models/{ple_spec.ple_filename}",
         "--host", "127.0.0.1",
         "--port", "8080",
         "--ctx-size", str(ctx_tokens),
@@ -517,7 +517,7 @@ def build_recommended_cli_args(
         "--conversation-cache-slots", str(profile.conversation_cache_slots),
         "--conversation-cache-min-tokens", "2048",
         "--conversation-cache-rewind-keep", "4096",
-        "--conversation-cache-swap-block-mib", "32",
+        "--conversation-cache-swap-block-mib", "0",
         "--embed-host", "off",
         "--mtp-vocab", "0",
         "--mtp-conf", "0.30",
@@ -525,7 +525,7 @@ def build_recommended_cli_args(
         "--spec-min-p", "0.40",
     ])
     if cfg.fr_spec_48k:
-        args.extend(["--mtp-draft-vocab", "K:\\Strata\\vocab\\draft_vocab_ja_code_48k.bin"])
+        args.extend(["--mtp-draft-vocab", "vocab/draft_vocab_ja_code_48k.bin"])
     if moe_pin.cold_slots > 0:
         args.extend(["--moe-pin-slots", str(moe_pin.pinned_slots)])
     return tuple(args)
@@ -877,7 +877,7 @@ def _evaluation_to_dict(ev: PackingEvaluation) -> dict[str, Any]:
     data = asdict(ev)
     data["moe_pin"]["layer_slots"] = list(ev.moe_pin.layer_slots)
     data["cli_args"] = list(ev.cli_args)
-    data["cli_command"] = "strata.exe " + " ".join(ev.cli_args)
+    data["cli_command"] = "./strata " + " ".join(ev.cli_args)
     data["unset_env_vars"] = list(ev.unset_env_vars)
     data["violations"] = list(ev.violations)
     data["preprocessing_notes"] = list(ev.preprocessing_notes)
@@ -926,7 +926,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ctx", default="512", help="Context size in K tokens (e.g. 256, 512, 1024, or 524288)")
     p.add_argument("--profile", choices=sorted(MULTITASK_PROFILES.keys()), default="multitask_heavy", help="Concurrent multitasking RAM profile")
     p.add_argument("--min-free-ram-gib", type=float, default=None, help="Optional override for minimum free RAM (GiB)")
-    p.add_argument("--vram-cap-mib", type=float, default=DEFAULT_VRAM_CAP_MIB, help="Hard VRAM cap in MiB (default 14848)")
+    p.add_argument("--vram-cap-mib", type=float, default=DEFAULT_VRAM_CAP_MIB, help="Hard VRAM cap in MiB (default 15872)")
     p.add_argument("--secondary-gpu-vram-mib", type=float, default=0.0, help="Optional secondary GPU safe VRAM cap in MiB (e.g. 11264 for RTX 3060 12 GiB CUDA sm_86)")
     p.add_argument("--secondary-gpu-preset", choices=sorted(SECONDARY_GPU_PRESETS.keys()), default="none", help="Optional secondary GPU preset (default: none; rtx3060_12g adds 11264 MiB safe CUDA cap)")
     p.add_argument("--total-ram-gib", type=float, default=DEFAULT_TOTAL_RAM_GIB, help="Total physical RAM in GiB (default 32.0)")

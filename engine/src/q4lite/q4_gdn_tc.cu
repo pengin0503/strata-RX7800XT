@@ -117,16 +117,13 @@ static inline void swift_gdn_tc_w10_hook_once(int64_t T) noexcept {
     static_assert(le::kScratchBytes == 0u && le::kExtraLdsBytes == 0u, "w10 lazy exp base must be 0 B extra scratch/LDS");
     static std::atomic<bool> s_logged{false};
     if (s_logged.exchange(true, std::memory_order_relaxed)) return;
-    const bool sk_on = sk::env_enabled();
-    const bool le_on = le::env_enabled();
     if (env_is_one("STRATA_SWIFT_TELEMETRY")) {
+        const bool sk_on = sk::env_enabled();
+        const bool le_on = le::env_enabled();
         std::fprintf(stderr,
                      "[q4_gdn_tc] w10_smoothk_chunk=%d w10_lazy_exp=%d T=%lld SCR=0B\n",
                      sk_on ? 1 : 0, le_on ? 1 : 0, static_cast<long long>(T));
     }
-    (void)sk_on;
-    (void)le_on;
-    (void)T;
 }
 }  // namespace
 #endif

@@ -5,7 +5,7 @@ AGY (Neon) JSON-First Fixed-Baseline KLD Gate, Hardware Safety & PR #19 Ledger.
 Enforces pengin0503/Strata's Fixed-Baseline KLD Policy for AMD Radeon RX 7800 XT (gfx1101):
   - Fixed-Baseline Non-Rebasing Rule: delta_kld = candidate_kld - fixed_baseline_kld
   - Tiers: GOLD_AUTO_ACCEPT (<= 0.001) | SILVER_ACCEPTABLE (<= 0.005) | REJECT (> 0.005) | IQ2 BLOCKED
-  - Hardware Safety: GPU_MAX_HW_QUEUES unset, Peak VRAM <= 14848 MiB, HIP Graphs OFF (STRATA_HIP_GRAPH=0)
+  - Hardware Safety: GPU_MAX_HW_QUEUES unset, Peak VRAM <= 15872 MiB, HIP Graphs OFF (STRATA_HIP_GRAPH=0)
   - PR #19 Audit & CTest Aggregation into flat agy_summary.json.
 
 Python 3.11+ stdlib-only.
@@ -29,7 +29,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 GOLD_MAX_DELTA_KLD: float = 0.001
 SILVER_MAX_DELTA_KLD: float = 0.005
-VRAM_SAFE_CAP_MIB: float = 14848.0  # 14.50 GiB (14.5 * 1024)
+VRAM_SAFE_CAP_MIB: float = 15872.0  # 15.50 GiB (15.5 * 1024) headless ROCm 10.2
 FORBIDDEN_ENV_VAR: str = "GPU_MAX_HW_QUEUES"
 HIP_GRAPH_ENV_VAR: str = "STRATA_HIP_GRAPH"
 HIP_GRAPH_ENABLE_ENV_VAR: str = "STRATA_ENABLE_HIP_GRAPHS"
@@ -346,7 +346,7 @@ def validate_hardware_safety(
     elif vram < 0.0:
         violations.append(f"peak_vram_mib={vram:.2f} MiB is negative (invalid measurement)")
     elif vram > VRAM_SAFE_CAP_MIB:
-        violations.append(f"peak_vram_mib={vram:.2f} MiB exceeds safe cap of {VRAM_SAFE_CAP_MIB:.0f} MiB (14.50 GiB)")
+        violations.append(f"peak_vram_mib={vram:.2f} MiB exceeds safe cap of {VRAM_SAFE_CAP_MIB:.0f} MiB (15.50 GiB)")
 
     violations.extend(detect_blocked_iq2(name=name, quant=quant, switches=switches))
     return (not violations), violations
@@ -586,7 +586,7 @@ def build_ledger_payload(
             },
             "hardware_safety": {
                 "forbidden_env": FORBIDDEN_ENV_VAR, "max_vram_mib": VRAM_SAFE_CAP_MIB,
-                "max_vram_gib": 14.50, "hip_graphs_off": True, "iq2_blocked": True,
+                "max_vram_gib": 15.50, "hip_graphs_off": True, "iq2_blocked": True,
             },
         },
         "fixed_baseline": baseline_eval.to_dict(),
@@ -614,7 +614,7 @@ def render_markdown_ledger(payload: Mapping[str, Any]) -> str:
         f"- **Fixed Baseline:** `{base['name']}` (Speed: `{base['tok_per_s']:.2f} tok/s`, KLD: `{base['candidate_kld']:.6f}`, Peak VRAM: `{base['peak_vram_mib']:.1f} MiB`)",
         "- **Policy:** `delta_kld = candidate_kld - fixed_baseline_kld` (NEVER rebased onto Wave N-1; IQ2 blocked)",
         f"- **Tiers:** `{TIER_GOLD}` (<= {GOLD_MAX_DELTA_KLD}) | `{TIER_SILVER}` (<= {SILVER_MAX_DELTA_KLD}) | `{TIER_REJECT}` (> {SILVER_MAX_DELTA_KLD})",
-        f"- **Hardware Safety:** `{FORBIDDEN_ENV_VAR}` MUST be unset | Peak VRAM <= `{VRAM_SAFE_CAP_MIB:.0f} MiB` (`14.50 GiB`) | HIP Graphs OFF (`{HIP_GRAPH_ENV_VAR}=0`)",
+        f"- **Hardware Safety:** `{FORBIDDEN_ENV_VAR}` MUST be unset | Peak VRAM <= `{VRAM_SAFE_CAP_MIB:.0f} MiB` (`15.50 GiB`) | HIP Graphs OFF (`{HIP_GRAPH_ENV_VAR}=0`)",
         "", "## Wave / Profile Evaluation (vs Fixed Baseline)", "",
         "| Wave | Profile | PR | Pack | Speed (tok/s) | Speedup vs Fixed | Fixed-Baseline delta_kld | Peak VRAM (MiB) | HW Safety | Verdict |",
         "| ---: | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- | :--- |",
@@ -772,11 +772,11 @@ def run_self_test() -> int:
         else:
             os.environ[FORBIDDEN_ENV_VAR] = saved_env
 
-    _assert(validate_hardware_safety(14848.0, env={})[0], "Exact 14848.0 MiB VRAM cap must pass")
-    ok_over, v_over = validate_hardware_safety(14848.1, env={})
-    _assert(not ok_over and any("14848" in m for m in v_over), "14848.1 MiB VRAM must fail")
+    _assert(validate_hardware_safety(15872.0, env={})[0], "Exact 15872.0 MiB VRAM cap must pass")
+    ok_over, v_over = validate_hardware_safety(15872.1, env={})
+    _assert(not ok_over and any("15872" in m for m in v_over), "15872.1 MiB VRAM must fail")
 
-    unsafe_cand = RunRecord("Unsafe_HW_Cand", 6, 52.0, 0.010000, 15000.0, "PR #18", {}, {"GPU_MAX_HW_QUEUES": "1"})
+    unsafe_cand = RunRecord("Unsafe_HW_Cand", 6, 52.0, 0.010000, 16000.0, "PR #18", {}, {"GPU_MAX_HW_QUEUES": "1"})
     _, [unsafe_ev] = evaluate_against_fixed_baseline(fixed_base, [unsafe_cand])
     _assert(unsafe_ev.kld_tier == TIER_GOLD and not unsafe_ev.safety_ok and len(unsafe_ev.safety_violations) == 2 and unsafe_ev.verdict == VERDICT_REJECT_HW_SAFETY, "Unsafe candidate mismatch")
 
@@ -798,7 +798,7 @@ def run_self_test() -> int:
     summary_obj = build_agy_summary(lmno_base_ev, lmno_evals)
     for req_key in AGY_SUMMARY_REQUIRED_KEYS:
         _assert(req_key in summary_obj, f"Missing key {req_key}")
-    _assert(summary_obj["ok"] and summary_obj["best_profile"] == "WaveO_GoldPack" and summary_obj["vram_safe_cap_mib"] == 14848, "Summary values mismatch")
+    _assert(summary_obj["ok"] and summary_obj["best_profile"] == "WaveO_GoldPack" and summary_obj["vram_safe_cap_mib"] == 15872, "Summary values mismatch")
 
     pr19_pass = {"exit_code": 0, "ok": True, "total": 10, "passed": 10, "failed": 0, "lanes": {l: True for l in PR19_CANONICAL_LANES}, "build_dir": "engine/build/hip-win11-gfx1101-zen5"}
     pr19_fail = {"exit_code": 1, "ok": False, "total": 10, "passed": 9, "failed": 1, "lanes": {l: (l != "lane04") for l in PR19_CANONICAL_LANES}}

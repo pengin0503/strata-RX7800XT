@@ -134,7 +134,10 @@
                                     std::fprintf(stderr, "strata: prompt experts on our own int8 dot-product kernels (STRATA_EXPERT_I8=1)\n");
                             }
                             if (m.fr_xq == nullptr || m.fr_xq_rows < T) {
-                                if (m.fr_xq) cudaFree(m.fr_xq);
+                                if (m.fr_xq) {
+                                    if (!pf_copy_ok(cudaStreamSynchronize(m.cs), err, "prefill: int8 experts: sync before realloc")) return false;
+                                    (void) cudaFree(m.fr_xq);
+                                }
                                 m.fr_xq = nullptr;
                                 m.fr_xq_rows = 0;
                                 const size_t n_blocks = ((size_t) N + 31u) / 32u;

@@ -41,7 +41,7 @@ const VISUAL_BROWSER_STAGE_RE = /^\/api\/visual-browser\/stage\/([a-f0-9]{16,64}
 const BEARER_PREFIX_RE = /^Bearer\s+/i;
 const DESKTOP_LOG_RE = /^desktop-.*\.log$/;
 const ISO_COLON_DOT_RE = /[:.]/g;
-const LOCAL_MODEL_EXT_RE = /\.(gguf|strata)$/i;
+const LOCAL_MODEL_EXT_RE = /\.(gguf|strata|mix1?)$/i;
 const TUNE_PRESET_RE = /^\/api\/native\/tune\/presets\/([0-9a-f]{8,32})\/(apply|rename|delete|undo)$/;
 const NATIVE_OP_CANCEL_RE = /^\/api\/native\/operations\/([a-z0-9-]+)\/cancel$/;
 const NATIVE_INSTANCE_RE = /^\/api\/native\/instances\/([a-z0-9-]+)\/(unload|default)$/;
@@ -657,7 +657,7 @@ export function createCoreApiRoutes(ctx) {
     }],
   ]);
 
-  return async function handleCoreApi(req, res, path, method, url) {
+  const handleCoreApi = async function handleCoreApi(req, res, path, method, url) {
     if (path === '/api/fonts' && method === 'GET') return json(res, 200, await systemFonts());
 
     // --- chats: one file each in the data folder -----------------------------
@@ -923,4 +923,6 @@ export function createCoreApiRoutes(ctx) {
 
     return false;
   };
+  handleCoreApi.stopGlimmer = () => glimmerLauncher.stop();
+  return handleCoreApi;
 }

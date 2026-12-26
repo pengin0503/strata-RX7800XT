@@ -488,7 +488,7 @@ export function validateOperation(kind, args, { packaged, snapshot, componentKin
 
 export async function waitForHealthReady({ fetcher, control, instance, key, job, adopted = false, startWait = 300, emit }) {
   const safeWait = Number.isFinite(Number(startWait)) && Number(startWait) > 0 ? Number(startWait) : 300;
-  const deadline = Date.now() + (adopted ? Math.max(300, safeWait) * 1000 : 300000);
+  const deadline = Date.now() + Math.max(300, safeWait) * 1000;
   let lastAsked = 0;
   while (Date.now() < deadline && job.state === 'running') {
     if (instance.status === 'error') throw new Error(instance.error);

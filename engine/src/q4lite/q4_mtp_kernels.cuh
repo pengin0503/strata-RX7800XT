@@ -168,8 +168,11 @@ __global__ void __launch_bounds__(256, 4) add_bcast_w32_kernel(const float* __re
 __global__ void __launch_bounds__(256, 2) clamp_ids_kernel(const int* __restrict__ ids, int limit, int n, int* __restrict__ out) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = (ids[i] >= 0 && ids[i] < limit) ? ids[i] : 0;
 }
-__global__ void __launch_bounds__(32, 1) gather_token_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int* __restrict__ out) {
-    if (threadIdx.x == 0) *out = ids[*idx];
+__global__ void __launch_bounds__(32, 1) gather_token_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int count, int* __restrict__ out) {
+    if (threadIdx.x == 0) {
+        const int i = *idx;
+        *out = (i >= 0 && i < count) ? ids[i] : 0;
+    }
 }
 __device__ __forceinline__ float mtp_safe_sigmoid(float x) {
     return strata::src_common::safe_sigmoid_88(x);
@@ -480,8 +483,9 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
         for (int e = 0; e < c.n_exp; ++e) {
             const auto& en = f.expert(0, e);
             const size_t gu_b = (static_cast<size_t>(2) * c.I_moe * c.D >> 8) * sk_bytes(en.gu_code_id), dn_b = (static_cast<size_t>(c.D) * c.I_moe >> 8) * sk_bytes(en.dn_code_id);
-            if (!sk_bytes(en.gu_code_id) || !sk_bytes(en.dn_code_id) || en.expert_id != static_cast<uint32_t>(e) || en.dn_offset < gu_b || en.dn_offset + dn_b > en.body_bytes ||
-                en.body_offset + en.body_bytes > tot) {
+            if (!sk_bytes(en.gu_code_id) || !sk_bytes(en.dn_code_id) || en.expert_id != static_cast<uint32_t>(e) || en.dn_offset < gu_b ||
+                dn_b > en.body_bytes || en.dn_offset > en.body_bytes - dn_b ||
+                en.body_bytes > tot || en.body_offset > tot - en.body_bytes) {
                 err = "MTP expert " + std::to_string(e) + ": unexpected directory entry";
                 return fail_load();
             }
@@ -599,6 +603,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         I.use_kv_el = true;
     }
     auto fail_init = [&]() {
+        if (I.s) (void) cudaStreamSynchronize(I.s); else (void) cudaDeviceSynchronize();
         kv_fmt_guard.restore();
         if (I.use_kv_el) { I.kv_el.release(); I.kv_el.set_source(nullptr); I.use_kv_el = false; }
         if (I.ev_ids_done) { cudaEventDestroy(I.ev_ids_done); I.ev_ids_done = nullptr; }
@@ -728,9 +733,13 @@ void Q4Mtp::reset() {
     Impl& I = *p_;
     if (!I.arena) return;
     attn_state_reset(I.as, I.ast, I.s);
-    cudaStreamSynchronize(I.s);
+    const cudaError_t se = cudaStreamSynchronize(I.s);
     I.h_ids_inflight = false;
-    if (I.use_kv_el) I.kv_el.shrink_to_initial();
+    if (se != cudaSuccess) {
+        std::fprintf(stderr, "q4lite: Q4Mtp::reset sync failed: %s\n", cudaGetErrorString(se));
+    } else if (I.use_kv_el) {
+        I.kv_el.shrink_to_initial();
+    }
     I.last_n = 0;
 }
 
@@ -865,7 +874,7 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
             gemv_dense(screen, xlast, 1, lg, screen_rows, s);
             if (conf_dst) gpu::top1_prob(lg, screen_rows, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, screen_rows, d_screen_idx, 2048, s);
-            gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
+            gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, screen_rows, d_tok_out);
         } else if (subset_active && head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
             // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
             gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
@@ -890,7 +899,9 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
     auto tprev = std::chrono::steady_clock::now();
     auto sec = [&](const char* name) {
         if (!profile) return;
-        cudaStreamSynchronize(s);
+        if (const cudaError_t se = cudaStreamSynchronize(s); se != cudaSuccess) {
+            std::fprintf(stderr, "q4lite: MTP profile sync %s failed: %s\n", name, cudaGetErrorString(se));
+        }
         const auto t = std::chrono::steady_clock::now();
         I.prof[name] += std::chrono::duration<double, std::milli>(t - tprev).count();
         tprev = std::chrono::steady_clock::now();

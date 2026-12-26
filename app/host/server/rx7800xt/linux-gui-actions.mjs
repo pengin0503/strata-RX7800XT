@@ -595,6 +595,7 @@ export function openFolderInFileManager({
       stdio: 'ignore',
       shell: false,
     });
+    child?.on?.('error', () => { /* ignore missing xdg-open so host never crashes */ });
     if (child && typeof child.unref === 'function') {
       child.unref();
     }

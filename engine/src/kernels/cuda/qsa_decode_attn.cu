@@ -673,8 +673,11 @@ void launch_merge(int v2, const float* part_acc, const float* part_m, const floa
         return;
     }
 #if defined(__HIPCC__) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
-    const char* opt = v2 == 1 ? std::getenv("STRATA_QSA_MERGE_OWNER") : nullptr;
-    const int observe = opt && (opt[0] == '0' || opt[0] == '1') && !opt[1] ? opt[0] - '0' : -1;
+    static const int s_observe = [] {
+        const char* opt = std::getenv("STRATA_QSA_MERGE_OWNER");
+        return opt && (opt[0] == '0' || opt[0] == '1') && !opt[1] ? opt[0] - '0' : -1;
+    }();
+    const int observe = (v2 == 1) ? s_observe : -1;
     const bool use = n_q == 1 && n_head == 16 && G == 8 && qsa_merge_owner_active(n_chunks) &&
                      (v2 == 2 || observe >= 0) && qsa_attn_gfx1101();
     if (use && observe >= 0) {

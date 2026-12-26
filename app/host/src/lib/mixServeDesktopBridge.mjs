@@ -7,6 +7,8 @@ export const DESKTOP_OS_CAPS_MIB = Object.freeze({
   windows_11_wddm: 14848,
   ubuntu_2404_display: 15360,
   ubuntu_2404_headless: 15872,
+  linux_rocm_display: 15360,
+  linux_rocm_headless: 15872,
 });
 
 export const DESKTOP_KV_MIB_PER_1K = Object.freeze({
@@ -822,11 +824,11 @@ function classifyLoraRole(path) {
   return "custom";
 }
 
-export function computeDesktopLoraSynergyScore(loras, osProfile = "ubuntu_2404_display") {
+export function computeDesktopLoraSynergyScore(loras, osProfile = "ubuntu_2404_headless") {
   const resolvedOs =
     osProfile && Object.prototype.hasOwnProperty.call(DESKTOP_OS_CAPS_MIB, osProfile)
       ? osProfile
-      : "windows_11_wddm";
+      : "ubuntu_2404_headless";
   const safeCapMib = resolveDesktopSafeCapMib(resolvedOs);
 
   const normalized = normalizeDesktopMixLoras(loras).filter(
@@ -1365,11 +1367,11 @@ export function formatThinkingSpeedSummary({
   };
 }
 
-export function resolveDesktopSafeCapMib(osProfile = "ubuntu_2404_display") {
+export function resolveDesktopSafeCapMib(osProfile = "ubuntu_2404_headless") {
   if (osProfile && Object.prototype.hasOwnProperty.call(DESKTOP_OS_CAPS_MIB, osProfile)) {
     return DESKTOP_OS_CAPS_MIB[osProfile];
   }
-  return DESKTOP_OS_CAPS_MIB.windows_11_wddm;
+  return DESKTOP_OS_CAPS_MIB.ubuntu_2404_headless;
 }
 
 export function selectDesktopKvFormat(nCtx, requested = "auto") {
@@ -1430,7 +1432,7 @@ export function computeDesktopMixVramBudget({
   return {
     osProfile: Object.prototype.hasOwnProperty.call(DESKTOP_OS_CAPS_MIB, osProfile)
       ? osProfile
-      : "windows_11_wddm",
+      : "ubuntu_2404_headless",
     safeCapMib,
     nCtx: safeCtx,
     kvFormat: resolvedKv,
@@ -1673,7 +1675,7 @@ export function getPresetLaunchArgs(presetId, paths = {}) {
     args.push("--mix", opts.mixPath.trim());
   } else if (typeof opts.modelPath === "string" && opts.modelPath.trim()) {
     const cleanModel = opts.modelPath.trim();
-    args.push(/\.mix$/i.test(cleanModel) ? "--mix" : "--model", cleanModel);
+    args.push(/\.mix1?$/i.test(cleanModel) ? "--mix" : "--model", cleanModel);
   }
 
   if (typeof opts.plePath === "string" && opts.plePath.trim()) {

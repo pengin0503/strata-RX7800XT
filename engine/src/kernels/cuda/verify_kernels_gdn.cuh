@@ -7,8 +7,11 @@ inline bool gdn_split_env() {
     return env_eq1("STRATA_GDN_SPLIT");
 }
 inline bool gdn_commit_split_env() {
-    const char* e = std::getenv("STRATA_GDN_COMMIT_SPLIT");
-    return !e || e[0] != '0' || e[1] != '\0';
+    static const bool s_on = [] {
+        const char* e = std::getenv("STRATA_GDN_COMMIT_SPLIT");
+        return !e || e[0] != '0' || e[1] != '\0';
+    }();
+    return s_on;
 }
 inline bool gdn_dbg_env() {
     return env_eq1("STRATA_DBG_GDN");

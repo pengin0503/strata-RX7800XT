@@ -870,7 +870,15 @@ void KvDiskBacking::worker_loop() {
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint32_t layer = h_doorbell_->layer;
         const uint32_t count = h_doorbell_->miss_count;
-        handle_read_batch(layer, count);
+        try {
+            handle_read_batch(layer, count);
+        } catch (...) {
+            error_latched_.store(true, std::memory_order_release);
+            if (h_doorbell_ != nullptr) {
+                h_doorbell_->failed = 1;
+                h_doorbell_->wait_abort = 1;
+            }
+        }
         handled_seq = req;
         std::atomic_thread_fence(std::memory_order_release);
         h_doorbell_->done_seq = req;

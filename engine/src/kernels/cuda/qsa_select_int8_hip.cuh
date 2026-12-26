@@ -72,10 +72,14 @@ struct QsaIdx8HipWorkspace {
 
     ~QsaIdx8HipWorkspace() { release(); }
 
-    bool ensure(int dev, int64_t need_blocks) {
+    bool ensure(int dev, int64_t need_blocks, cudaStream_t st = nullptr) {
         if (need_blocks <= 0) return false;
         if (device == dev && cap_blocks >= need_blocks && d_pooled_int8 != nullptr && d_q_int8 != nullptr) {
             return true;
+        }
+        if (d_pooled_int8 || d_q_int8 || d_eps || d_lower || d_upper ||
+            d_cand_ids || d_cand_count || d_cand_scores) {
+            (void)(st ? cudaStreamSynchronize(st) : cudaDeviceSynchronize());
         }
         release();
         const size_t nb = static_cast<size_t>(need_blocks);

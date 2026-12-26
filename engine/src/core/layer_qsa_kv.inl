@@ -120,10 +120,12 @@ uint8_t* kv_host_alloc(uint64_t bytes, bool* via_register_out = nullptr) {
         std::error_code ec;
         return std::filesystem::exists("/dev/dxg", ec);
     }();
-    const char* reg_env = std::getenv("STRATA_KV_HOST_REGISTER");
-    const bool register_first = (reg_env != nullptr && (reg_env[0] == '0' || reg_env[0] == '1'))
-                                    ? (reg_env[0] == '1')
-                                    : has_dxg;
+    static const bool register_first = [] {
+        const char* reg_env = std::getenv("STRATA_KV_HOST_REGISTER");
+        return (reg_env != nullptr && (reg_env[0] == '0' || reg_env[0] == '1'))
+                   ? (reg_env[0] == '1')
+                   : has_dxg;
+    }();
     auto register_anon = [](uint64_t n) -> uint8_t* {
 #ifndef _WIN32
         void* m = mmap(nullptr, (size_t) n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -284,8 +286,9 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     p.pooled_rows = max_cells / s.idx_block + 2;
     if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
-    if (ring_cells > 0 ? (std::getenv("STRATA_KV_RING_OFF") != nullptr)
-                       : (std::getenv("STRATA_KV_MAIN_OFF") != nullptr))
+    static const bool kv_ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
+    static const bool kv_main_off = std::getenv("STRATA_KV_MAIN_OFF") != nullptr;
+    if (ring_cells > 0 ? kv_ring_off : kv_main_off)
         return p;
     if (ring_cells > 0) {
         const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
@@ -315,12 +318,15 @@ void qsa_set_kv_cold_prompt(int64_t cells) { g_kv_cold_prompt = cells; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
 // The least KV window a streamed session keeps in VRAM (cells): 4096. STRATA_KV_RESIDENT_MIN=N overrides.
 int64_t qsa_kv_resident_min() {
-    const char* e = std::getenv("STRATA_KV_RESIDENT_MIN");
-    if (e == nullptr || e[0] == '\0') return 4096;
-    char* end = nullptr;
-    const long long n = std::strtoll(e, &end, 10);
-    if (end == e || *end != '\0' || n == (std::numeric_limits<long long>::max)()) return 4096;
-    return n >= 1024 ? (int64_t) n : (int64_t) 4096;
+    static const int64_t cached = []() -> int64_t {
+        const char* e = std::getenv("STRATA_KV_RESIDENT_MIN");
+        if (e == nullptr || e[0] == '\0') return 4096;
+        char* end = nullptr;
+        const long long n = std::strtoll(e, &end, 10);
+        if (end == e || *end != '\0' || n == (std::numeric_limits<long long>::max)()) return 4096;
+        return n >= 1024 ? (int64_t) n : (int64_t) 4096;
+    }();
+    return cached;
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 

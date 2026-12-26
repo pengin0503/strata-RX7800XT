@@ -166,7 +166,7 @@ export function normalizeTelemetrySnapshot(raw = null, options = {}) {
       ? raw.dxgi_budget_mib
       : Number.isFinite(raw?.vramBudgetMib) && raw.vramBudgetMib > 0
         ? raw.vramBudgetMib
-        : 14848;
+        : 15872;
   const tJunctionC =
     validTemp(raw?.t_junction_c) ??
     validTemp(raw?.t_junc_c) ??

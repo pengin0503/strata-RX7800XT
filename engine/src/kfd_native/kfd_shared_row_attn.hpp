@@ -114,6 +114,9 @@ struct SharedRowSplitBounds {
     const elf::ResolvedKernel& rk_combine,
     const SharedRowAttnSplitArgs& split_args,
     const SharedRowAttnCombineArgs& combine_args) noexcept {
+    if (split_args.m <= 0 || split_args.num_splits <= 0 || combine_args.m <= 0) {
+        return make_error(KfdErrc::ParityMismatch, EINVAL, "Shared-row attention dims must be > 0");
+    }
     const uint32_t gy = static_cast<uint32_t>((split_args.m + 15) / 16);
     const uint32_t ns = static_cast<uint32_t>(split_args.num_splits);
     if (auto r = HsacoRegistry::emit_kernel(

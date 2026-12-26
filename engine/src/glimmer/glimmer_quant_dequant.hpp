@@ -538,9 +538,12 @@ inline bool dequantize_row_iq3_s(const uint8_t* src, float* dst, size_t n) noexc
   const size_t h = out_h.size();
   const size_t rb = mckp::row_bytes(type, h);
   if (rb == 0U) return false;
-  const uint64_t off64 = static_cast<uint64_t>(token_id) * static_cast<uint64_t>(rb);
   const auto payload = emb_view.payload();
-  if (off64 > payload.size() || (payload.size() - static_cast<size_t>(off64)) < rb) {
+  if (static_cast<uint64_t>(token_id) > (static_cast<uint64_t>(payload.size()) / static_cast<uint64_t>(rb))) {
+    return false;
+  }
+  const uint64_t off64 = static_cast<uint64_t>(token_id) * static_cast<uint64_t>(rb);
+  if ((payload.size() - static_cast<size_t>(off64)) < rb) {
     return false;
   }
   return dequantize_row(type, payload.data() + static_cast<size_t>(off64), rb, out_h.data(), h);

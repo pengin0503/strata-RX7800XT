@@ -533,7 +533,7 @@ export function Rx7800XtDrawer({
   const [activeFlagsOpen, setActiveFlagsOpen] = useState(true);
   const [abModel, setAbModel] = useState('');
   const abModelPath = abModel.trim();
-  const abModelValid = /^\/.+\.mix$/i.test(abModelPath);
+  const abModelValid = /^\/.+\.mix1?$/i.test(abModelPath);
   const abTicket = useRef(0);
   const [abStatus, setAbStatus] = useState<OptinAbStatusResponse | null>(null);
 
@@ -727,7 +727,7 @@ export function Rx7800XtDrawer({
   const healthVramUsed = firstFin(health?.vramUsedGib, telemetryVramUsedGib);
   const healthVramBudget = isFin(health?.vramBudgetGib) && health.vramBudgetGib > 0
     ? health.vramBudgetGib
-    : telemetryBudgetGib ?? 14.5;
+    : telemetryBudgetGib ?? 15.5;
   const healthVramValue = isFin(healthVramUsed) && healthVramUsed >= 0
     ? `${healthVramUsed.toFixed(2)} / ${healthVramBudget.toFixed(2)} GiB`
     : '—';
@@ -766,7 +766,7 @@ export function Rx7800XtDrawer({
   );
   const ultraVramCapGib = isFin(ultraVram?.vramCapGib) && ultraVram.vramCapGib > 0
     ? ultraVram.vramCapGib
-    : telemetryBudgetGib ?? 14.5;
+    : telemetryBudgetGib ?? 15.5;
   const ultraVramPackingPct = firstFin(ultraVram?.packingPct, ultraTelemetry?.drawer?.vram_packing_pct);
   const computedPackingPct = isFin(ultraVramPackingPct)
     ? ultraVramPackingPct

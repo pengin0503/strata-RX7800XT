@@ -105,15 +105,23 @@ set(CMAKE_HIP_ARCHITECTURES "${_strata_hip_norm_clean}" CACHE STRING "Strata HIP
 # a binary carried to a card it has no code for stops at startup with a clear message instead of "invalid device function".
 string(REPLACE ";" "," STRATA_HIP_ARCHS "${STRATA_HIP_ARCH_LIST}")
 
-# Guard against accidental wave64 flags in user/environment CMAKE_HIP_FLAGS (Strata HIP kernels assume Wave32).
-if((DEFINED CMAKE_HIP_FLAGS AND CMAKE_HIP_FLAGS MATCHES "(^|[ \t])-mwavefrontsize64([ \t]|$)")
-   OR (DEFINED ENV{HIPFLAGS} AND "$ENV{HIPFLAGS}" MATCHES "(^|[ \t])-mwavefrontsize64([ \t]|$)"))
+# Guard against accidental wave64 flags in user/environment CMAKE_HIP_FLAGS* (Strata HIP kernels assume Wave32).
+set(_strata_hip_flags_guard "${CMAKE_HIP_FLAGS}")
+foreach(_cfg IN ITEMS DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+  if(DEFINED CMAKE_HIP_FLAGS_${_cfg})
+    string(APPEND _strata_hip_flags_guard " ${CMAKE_HIP_FLAGS_${_cfg}}")
+  endif()
+endforeach()
+if(DEFINED ENV{HIPFLAGS})
+  string(APPEND _strata_hip_flags_guard " $ENV{HIPFLAGS}")
+endif()
+if(_strata_hip_flags_guard MATCHES "(^|[ \t])-mwavefrontsize64([ \t]|$)")
   message(FATAL_ERROR
-    "Strata HIP requires Wave32 on RDNA targets (${STRATA_HIP_ARCHS}); remove -mwavefrontsize64 from CMAKE_HIP_FLAGS/HIPFLAGS.")
+    "Strata HIP requires Wave32 on RDNA targets (${STRATA_HIP_ARCHS}); remove -mwavefrontsize64 from CMAKE_HIP_FLAGS*/HIPFLAGS.")
 endif()
 
-if(NOT DEFINED CMAKE_HIP_STANDARD OR CMAKE_HIP_STANDARD LESS 20)
-  set(CMAKE_HIP_STANDARD 20)
+if(NOT DEFINED CMAKE_HIP_STANDARD OR CMAKE_HIP_STANDARD LESS 23)
+  set(CMAKE_HIP_STANDARD 23)
 endif()
 set(CMAKE_HIP_STANDARD_REQUIRED ON)
 set(CMAKE_HIP_EXTENSIONS OFF)

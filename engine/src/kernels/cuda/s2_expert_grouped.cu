@@ -92,17 +92,23 @@ std::atomic<int> g_last_path{-1};
 bool old_kernels() {
     const int s = g_select_old.load(std::memory_order_relaxed);
     if (s >= 0) return s != 0;
-    const char* e = std::getenv("STRATA_OLD_GROUPED");
-    return e != nullptr && e[0] == '1';
+    static const bool env_old = []() {
+        const char* e = std::getenv("STRATA_OLD_GROUPED");
+        return e != nullptr && e[0] == '1';
+    }();
+    return env_old;
 }
 
 long long pair_min_hits() {
     if (g_select_old.load(std::memory_order_relaxed) >= 0) return 0;
-    const char* e = std::getenv("STRATA_GROUPED_PAIR_MIN_HITS");
-    if (e == nullptr || e[0] == '\0') return 0LL;
-    char* end = nullptr;
-    const long long parsed = std::strtoll(e, &end, 10);
-    return end != e ? parsed : 0LL;
+    static const long long env_min = []() {
+        const char* e = std::getenv("STRATA_GROUPED_PAIR_MIN_HITS");
+        if (e == nullptr || e[0] == '\0') return 0LL;
+        char* end = nullptr;
+        const long long parsed = std::strtoll(e, &end, 10);
+        return end != e ? parsed : 0LL;
+    }();
+    return env_min;
 }
 
 bool new_grouped(const void* x_q8_0, const void* scratch) {
@@ -147,8 +153,11 @@ void launch_hit_gu(bool fast, const uint8_t* blob_base, const int32_t* slot_inde
 }
 
 bool swiglu_q8_on() {
-    const char* e = std::getenv("STRATA_S2_SWIGLU_Q8");
-    return e == nullptr || e[0] != '0';
+    static const bool v = []() {
+        const char* e = std::getenv("STRATA_S2_SWIGLU_Q8");
+        return e == nullptr || e[0] != '0';
+    }();
+    return v;
 }
 
 void launch_hit_swiglu_q8(bool fast, float* gate_up, uint8_t* h_q8_0, float* h_scales, long long cap,

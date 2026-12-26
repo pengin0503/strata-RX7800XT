@@ -229,14 +229,17 @@ inline bool select_long_on() {
 #if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
     // Reuse the length-keyed graph slot for the exact gfx1101 wide emit.
     // No change to scores or allocation of CUDA's multi-CTA scratch.
-    const int mode = strata::kernels::qsa_verify_masks_mode(std::getenv("STRATA_VERIFY_QSA_WIDE_MASKS"));
-    if (mode >= 0) return mode == 1 || env_opt_bool("STRATA_AB_DECODE_PROBE") == 1;
-    const char* v = std::getenv("STRATA_QSA_WIDE_MASKS");
-    return v != nullptr && std::strcmp(v, "1") == 0;
+    static const bool on = [] {
+        const int mode = strata::kernels::qsa_verify_masks_mode(std::getenv("STRATA_VERIFY_QSA_WIDE_MASKS"));
+        if (mode >= 0) return mode == 1 || env_opt_bool("STRATA_AB_DECODE_PROBE") == 1;
+        const char* v = std::getenv("STRATA_QSA_WIDE_MASKS");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return on;
 #elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
-    const bool on = [] {
+    static const bool on = [] {
         const char* v = std::getenv("STRATA_SELECT_LONG");
         if (v == nullptr || v[0] != '1') return false;
         if (strata::kernels::qsa_topk_multi_scratch_ints(1) <= 0) {
@@ -256,7 +259,8 @@ inline int64_t select_long_at() {
 #elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return (int64_t) 65536;
 #else
-    return verify_helper_parse_i64(std::getenv("STRATA_SELECT_LONG_AT"), (int64_t) 65536);
+    static const int64_t cached = verify_helper_parse_i64(std::getenv("STRATA_SELECT_LONG_AT"), (int64_t) 65536);
+    return cached;
 #endif
 }
 // QSA select variant for a single-slot window with contiguous positions: 2 when every visible cell is below the
@@ -322,8 +326,10 @@ inline cudaError_t prio_node_deps(cudaGraphNode_t node, cudaGraphNode_t* deps, s
 #endif
 // STRATA_SIDE_MIXER=1 / =2: mixer branch streams (default 0 on HIP/Metal; 2 on CUDA sm_120 unless STRATA_SM120_PERF=0).
 inline int g_side_mixer() {
-    const char* v_sm = std::getenv("STRATA_SIDE_MIXER");
-    const int env = v_sm != nullptr ? (std::max)(0, (std::min)(2, verify_helper_parse_int(v_sm, 0))) : -1;
+    static const int env = [] {
+        const char* v_sm = std::getenv("STRATA_SIDE_MIXER");
+        return v_sm != nullptr ? (std::max)(0, (std::min)(2, verify_helper_parse_int(v_sm, 0))) : -1;
+    }();
     if (env >= 0) return env;
 #if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
     return 0;
@@ -345,8 +351,11 @@ inline int g_side_mixer() {
 }
 // STRATA_ROUTE_PRIOR=lambda: residency-biased routing (read once).
 inline float g_route_prior() {
-    const char* const env_s = std::getenv("STRATA_ROUTE_PRIOR");
-    return strata::route_prior_resolve(env_s, false, false, 0.0);
+    static const float cached = [] {
+        const char* const env_s = std::getenv("STRATA_ROUTE_PRIOR");
+        return strata::route_prior_resolve(env_s, false, false, 0.0);
+    }();
+    return cached;
 }
 // STRATA_ROUTE_WIN=1: non-native router in one launch pair per layer (opt-in on gfx1101).
 inline bool route_window_on() {
@@ -360,7 +369,7 @@ inline bool route_window_on() {
 // (bf16_gemv_fp32_mmvf_multi + native_router_topk) in verify.cpp.
 // Default ON on HIP (gfx1101: -1.2 ms/round, +8.7% to +21.9% decode); opt-out via =0.
 inline bool native_router_256_on() {
-    const bool on = [] {
+    static const bool on = [] {
         const char* v = std::getenv("STRATA_NATIVE_ROUTER_256");
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
         return v == nullptr || v[0] != '0';

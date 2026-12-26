@@ -270,7 +270,7 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
         try {
             const isInkling = selection.family === 'inkling-2-mini';
             // A custom build is used from the very file that was picked (the folder can hold the official files too); it is saved under the name the person chose, never over the official build of the same size.
-            const localTarget = isCustom ? customTarget(checked.path, checked.preview.model_dir, true) : (isInkling || /\.mix$/i.test(checked.path)) && /\.(gguf|strata|mix)$/i.test(checked.path) ? checked.path : (checked.preview.model_dir ?? checked.path);
+            const localTarget = isCustom ? customTarget(checked.path, checked.preview.model_dir, true) : (isInkling || /\.mix1?$/i.test(checked.path)) && /\.(gguf|strata|mix1?)$/i.test(checked.path) ? checked.path : (checked.preview.model_dir ?? checked.path);
             const customName = isCustom ? cleanDisplayName(label) : '';
             if (isCustom && !customName)
                 throw new Error('Give this model a name.');

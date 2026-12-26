@@ -28,19 +28,24 @@ void advise_mapped_experts(void* view, size_t bytes, const std::string& path, in
     // Linux THP hint (MADV_HUGEPAGE) for multi-MiB mapped expert files: reduces Zen 5 dTLB misses on host expert reads
     // while honoring STRATA_NO_ARENA_THP=1 (e.g. iGPU UMA setups).
 #if defined(MADV_HUGEPAGE)
-    const char* no_thp = std::getenv("STRATA_NO_ARENA_THP");
-    const bool allow_thp = (no_thp == nullptr || no_thp[0] != '1');
+    static const bool allow_thp = [] {
+        const char* no_thp = std::getenv("STRATA_NO_ARENA_THP");
+        return no_thp == nullptr || no_thp[0] != '1';
+    }();
     if (allow_thp && bytes >= (2u << 20)) {
         (void) madvise(view, bytes, MADV_HUGEPAGE);
     }
 #endif
 #if defined(MADV_WILLNEED)
-    if (const char* wn = std::getenv("STRATA_EXPERTS_WILLNEED");
-        wn != nullptr && wn[0] == '1' && wn[1] == '\0') {
+    static const bool willneed = [] {
+        const char* wn = std::getenv("STRATA_EXPERTS_WILLNEED");
+        return wn != nullptr && wn[0] == '1' && wn[1] == '\0';
+    }();
+    if (willneed) {
         (void) madvise(view, bytes, MADV_WILLNEED);
     }
 #endif
-    const bool on = [] {
+    static const bool on = [] {
         const char* v = std::getenv("STRATA_EXPERTS_SEQ_READAHEAD");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
@@ -232,8 +237,11 @@ void io_dedup_erase(const FileExpertSource* owner) {
 }
 
 void refresh_io_pf_env_snapshots() noexcept {
-    const char* v = std::getenv("STRATA_IO_PF_SORT_CONF");
-    g_io_pf_sort_conf.store(v != nullptr && v[0] == '1' && v[1] == '\0', std::memory_order_relaxed);
+    static const bool sort_conf = [] {
+        const char* v = std::getenv("STRATA_IO_PF_SORT_CONF");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    g_io_pf_sort_conf.store(sort_conf, std::memory_order_relaxed);
     const size_t max_q = ple_predictive_prefetch_enabled()
                              ? static_cast<size_t>(ple_predictive_queue_depth(kPleDefaultQueueDepth, kPleMaxQueueDepth))
                              : 512u;

@@ -1231,12 +1231,14 @@ int main(int argc, char** argv) {
                 !repack_one(lv.w_ffn_up, lv.qt_ffn_up, lv.sz_ffn_up, I, H) ||
                 !repack_one(lv.w_ffn_down, lv.qt_ffn_down, lv.sz_ffn_down, H, I)) {
                 std::cerr << "[FAIL] Tile16 repack failed at layer " << l << "\n";
+                drv.free_buffer(*tmp_rp);
                 return 1;
             }
         }
         if (!repack_one(out_w_buf->gpu_va, static_cast<uint32_t>(t_out_w->ggml_type),
                         t_out_w->byte_size, V, H)) {
             std::cerr << "[FAIL] Output head Tile16 repack failed\n";
+            drv.free_buffer(*tmp_rp);
             return 1;
         }
         if (dflash2_on) {
@@ -1247,6 +1249,7 @@ int main(int argc, char** argv) {
                     drv, cq_ring, slot, gtt_buf->gpu_va,
                     out_w_buf->gpu_va, tok_embd_buf->gpu_va, d_btaps_f16->gpu_va,
                     V, H, df2_path, df2_rp)) {
+                drv.free_buffer(*tmp_rp);
                 return 1;
             }
         }
@@ -1260,7 +1263,10 @@ int main(int argc, char** argv) {
         pm4::StaticIB rib{static_cast<uint32_t*>(ib_repack->host_ptr), ib_repack->gpu_va, 0u, (256u << 10) / 4u};
         rib.emit_intra_chain_barrier();
         struct alignas(8) EmptyArgs { uint64_t dummy; };
-        (void)HsacoRegistry::emit_kernel(rib, arena, drv, *k_init_grid, 1u, 1u, 1u, 256u, 1u, 1u, EmptyArgs{0});
+        if (!HsacoRegistry::emit_kernel(rib, arena, drv, *k_init_grid, 1u, 1u, 1u, 256u, 1u, 1u, EmptyArgs{0})) {
+            std::cerr << "[FAIL] init_iq3_signed_grid emit_kernel failed\n";
+            return 1;
+        }
         rib.finalize();
         const uint32_t gseq = ++rp_seq;
         cq_ring.submit_ib_step(rib, fence_va, gseq, /*send_irq=*/false);
@@ -2139,23 +2145,30 @@ int main(int argc, char** argv) {
                 auto t_hs0 = std::chrono::steady_clock::now();
                 pm4::StaticIB hs_ib{static_cast<uint32_t*>(ib_repack->host_ptr), ib_repack->gpu_va, 0u, (256u << 10) / 4u};
                 hs_ib.emit_intra_chain_barrier();
-                (void)HsacoRegistry::emit_kernel(
-                    hs_ib, arena, drv, *k_hs_build,
-                    static_cast<uint32_t>(hs_nb_v * 8), static_cast<uint32_t>(H >> 8), 1u, 32u, 1u, 1u,
-                    LmHeadQ6kTo3BitArgs{out_w_buf->gpu_va, d_hs_w3.gpu_va, V, H});
-                hs_ib.finalize();
-                const uint32_t hs_seq = slot->seq_verify_done + 1u;
-                cq_ring.submit_ib_step(hs_ib, fence_va, hs_seq, /*send_irq=*/false);
-                if (spin_wait_gtt_seq(&slot->seq_verify_done, hs_seq, 100'000'000u)) {
-                    head_screen_on = true;
-                    auto t_hs1 = std::chrono::steady_clock::now();
-                    std::cout << "[KFD HEAD-SCREEN] 3-bit signed Tile16-SOA ready ("
-                              << (static_cast<double>(hs_w3_bytes) / (1024.0 * 1024.0)) << " MiB, hot="
-                              << hs_hot << ", max_u=" << hs_max_unique << ", build="
-                              << std::chrono::duration<double, std::milli>(t_hs1 - t_hs0).count() << " ms)\n";
+                if (!HsacoRegistry::emit_kernel(
+                        hs_ib, arena, drv, *k_hs_build,
+                        static_cast<uint32_t>(hs_nb_v * 8), static_cast<uint32_t>(H >> 8), 1u, 32u, 1u, 1u,
+                        LmHeadQ6kTo3BitArgs{out_w_buf->gpu_va, d_hs_w3.gpu_va, V, H})) {
+                    std::cerr << "[WARN] head_screen build emit_kernel failed; falling back to full Q6_K LM-Head\n";
                 } else {
-                    std::cerr << "[WARN] head_screen build timeout; falling back to full Q6_K LM-Head\n";
+                    hs_ib.finalize();
+                    const uint32_t hs_seq = slot->seq_verify_done + 1u;
+                    cq_ring.submit_ib_step(hs_ib, fence_va, hs_seq, /*send_irq=*/false);
+                    if (spin_wait_gtt_seq(&slot->seq_verify_done, hs_seq, 100'000'000u)) {
+                        head_screen_on = true;
+                        auto t_hs1 = std::chrono::steady_clock::now();
+                        std::cout << "[KFD HEAD-SCREEN] 3-bit signed Tile16-SOA ready ("
+                                  << (static_cast<double>(hs_w3_bytes) / (1024.0 * 1024.0)) << " MiB, hot="
+                                  << hs_hot << ", max_u=" << hs_max_unique << ", build="
+                                  << std::chrono::duration<double, std::milli>(t_hs1 - t_hs0).count() << " ms)\n";
+                    } else {
+                        std::cerr << "[WARN] head_screen build timeout; falling back to full Q6_K LM-Head\n";
+                    }
                 }
+            } else {
+                if (r_w3) drv.free_buffer(*r_w3);
+                if (r_bmax) drv.free_buffer(*r_bmax);
+                if (r_meta) drv.free_buffer(*r_meta);
             }
         }
     }
@@ -2249,16 +2262,16 @@ int main(int argc, char** argv) {
     // Pre-tap StaticIB: embed M=16 + weightless norm + layer 0 norm (f16+i8) + layers 0..48 + tap[4] at entry of layer 49
     ib_pre.emit_intra_chain_barrier();
     const uint32_t prof_t_start = prof_mark(ib_pre);
-    (void)HsacoRegistry::emit_kernel(
+    if (!HsacoRegistry::emit_kernel(
         ib_pre, arena, drv, *k_embd_iq3s, verify_mu, 1u, 1u, 256u, 1u, 1u,
-        EmbdIq3sBatchedArgs{tok_embd_buf->gpu_va, verify_btoks_va, 0, 0, d_x->gpu_va, verify_m, H, 1, eps_pre});
+        EmbdIq3sBatchedArgs{tok_embd_buf->gpu_va, verify_btoks_va, 0, 0, d_x->gpu_va, verify_m, H, 1, eps_pre})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
     ++v16_kernels;
     ib_pre.emit_intra_chain_barrier();
-    (void)HsacoRegistry::emit_kernel(
+    if (!HsacoRegistry::emit_kernel(
         ib_pre, arena, drv, *k_rms_b_i8, verify_mu, 1u, 1u, 256u, 1u, 1u,
         RmsNormBatchedF16I8Args{
             d_x->gpu_va, layers[0].attn_norm, 0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
-            verify_m, H, eps_pre});
+            verify_m, H, eps_pre})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
     ++v16_kernels;
     ib_pre.emit_intra_chain_barrier();
     prof_rec("embed+norm0", prof_t_start, prof_mark(ib_pre));
@@ -2270,18 +2283,18 @@ int main(int argc, char** argv) {
         if (l == kTapLayers[4]) {
             // Capture final tap[4] at layer 49 input at the end of ib_pre (before switching to ib_post!)
             const uint32_t tb = static_cast<uint32_t>((verify_m * H + 255) / 256);
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_pre, arena, drv, *k_pack_tap, tb, 1u, 1u, 256u, 1u, 1u,
-                Df2PackTapF16Args{d_x->gpu_va, d_btaps_f16->gpu_va, 4, verify_m, H});
+                Df2PackTapF16Args{d_x->gpu_va, d_btaps_f16->gpu_va, 4, verify_m, H})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
             ++v16_kernels;
             ib_pre.finalize();
             ib_post.emit_intra_chain_barrier();
             tap_idx = 5;
         } else if (tap_idx < 4 && l == kTapLayers[static_cast<size_t>(tap_idx)]) {
             const uint32_t tb = static_cast<uint32_t>((verify_m * H + 255) / 256);
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 cur_ib, arena, drv, *k_pack_tap, tb, 1u, 1u, 256u, 1u, 1u,
-                Df2PackTapF16Args{d_x->gpu_va, d_btaps_f16->gpu_va, tap_idx, verify_m, H});
+                Df2PackTapF16Args{d_x->gpu_va, d_btaps_f16->gpu_va, tap_idx, verify_m, H})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
             ++v16_kernels;
             ++tap_idx;
         }
@@ -2294,12 +2307,12 @@ int main(int argc, char** argv) {
         const uint32_t ps_qkv0 = prof_mark(cur_ib);
         if (lv.qt_q == 18u && lv.qt_gate == 18u) {
             const uint32_t nb_n = static_cast<uint32_t>((Q + 63) / 64);
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 cur_ib, arena, drv, *k_wmma_xxs_p, nb_n * 2u, verify_gy, 1u, 128u, 1u, 1u,
                 WmmaIq3xxsI8PairArgs{
                     lv.w_q, lv.w_gate, d_xi8->gpu_va, d_xscale->gpu_va, 0ull,
                     d_q->gpu_va, d_gate->gpu_va, verify_m, Q, H},
-                /*dynamic_lds_bytes=*/4096u * 4u);
+                /*dynamic_lds_bytes=*/4096u * 4u)) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
             ++v16_kernels;
         } else {
             if (!emit_proj_m16(cur_ib, lv.w_q, lv.qt_q, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_q->gpu_va, Q, H, verify_m)) return 1;
@@ -2313,9 +2326,9 @@ int main(int argc, char** argv) {
 
         const bool use_kv_sk = (!tree32_mode && k_kv_sk != nullptr && d_k_part && d_v_part);
         if (use_kv_sk) {
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 cur_ib, arena, drv, *k_kv_sk, static_cast<uint32_t>((KV + 15) / 16), 2u, 4u, 32u, 1u, 1u,
-                KvPairSplitk1WaveArgs{lv.w_k, lv.w_v, d_xf16->gpu_va, d_k_part->gpu_va, d_v_part->gpu_va, verify_m, KV, H});
+                KvPairSplitk1WaveArgs{lv.w_k, lv.w_v, d_xf16->gpu_va, d_k_part->gpu_va, d_v_part->gpu_va, verify_m, KV, H})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
             ++v16_kernels;
         } else {
             if (!emit_proj_m16(cur_ib, lv.w_k, lv.qt_k, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_k->gpu_va, KV, H, verify_m)) return 1;
@@ -2386,7 +2399,7 @@ int main(int argc, char** argv) {
                             gtt_buf->gpu_va + offsetof(GttControlSlot, accepted_len)})) return 1;
             }
         } else {
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 cur_ib, arena, drv, *k_qk_batched, 34u, 16u, 1u, 64u, 1u, 1u,
                 QkNormRopeKvStoreBatchedArgs{
                     d_q->gpu_va, d_k->gpu_va, d_v->gpu_va, lv.attn_q_norm, lv.attn_k_norm,
@@ -2394,27 +2407,27 @@ int main(int argc, char** argv) {
                     is_swa ? neg_log2_theta_div64 : 0.0f, eps_pre, pos_va,
                     use_kv_sk ? d_k_part->gpu_va : 0ull,
                     use_kv_sk ? d_v_part->gpu_va : 0ull,
-                    use_kv_sk ? (16 * KV) : 0});
+                    use_kv_sk ? (16 * KV) : 0})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
             ++v16_kernels;
             cur_ib.emit_intra_chain_barrier();
 
             if (l + 1 == L) cut_after_kv(cur_ib, kv16_post);
             // Fused GQA-16 + Sigmoid Gate + packed INT8 quantize (0 k_quant_i8 launches, -52 barriers!)
             if (lv.qt_o == 18u || lv.qt_o == 21u) {
-                (void)HsacoRegistry::emit_kernel(
+                if (!HsacoRegistry::emit_kernel(
                     cur_ib, arena, drv, *k_gqa_fused, 32u, 16u, 1u, 32u, 1u, 1u,
                     GqaAttnCausalGatedBatchedArgs{
                         d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache,
                         0ull, 0ull, 0, is_swa, swa_ar, cap, pos_va,
-                        d_xi8->gpu_va, d_xscale->gpu_va});
+                        d_xi8->gpu_va, d_xscale->gpu_va})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
                 ++v16_kernels;
                 cur_ib.emit_intra_chain_barrier();
             } else {
-                (void)HsacoRegistry::emit_kernel(
+                if (!HsacoRegistry::emit_kernel(
                     cur_ib, arena, drv, *k_gqa_vec4, 16u, 16u, 1u, 32u, 1u, 1u,
                     Gqa16SwaVerifyVec4Args{
                         d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache,
-                        0ull, d_xf16->gpu_va, 0, is_swa, swa_ar, cap, pos_va});
+                        0ull, d_xf16->gpu_va, 0, is_swa, swa_ar, cap, pos_va})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
                 ++v16_kernels;
                 cur_ib.emit_intra_chain_barrier();
             }
@@ -2431,11 +2444,11 @@ int main(int argc, char** argv) {
         prof_rec(lv.qt_o == 12u ? "o_proj_q4k" : (lv.qt_o == 21u ? "o_proj_iq3s" : "o_proj_other"), ps_o0, ps_o1);
 
         const auto* k_post_o = (sk_o == 4u) ? k_post_f16_i8_sk4 : ((sk_o == 2u) ? k_post_f16_i8_sk2 : k_post_f16_i8);
-        (void)HsacoRegistry::emit_kernel(
+        if (!HsacoRegistry::emit_kernel(
             cur_ib, arena, drv, *k_post_o, verify_mu, 1u, 1u, 1024u, 1u, 1u,
             PostNormResNextNormF16I8Args{
                 d_x->gpu_va, d_proj_out->gpu_va, lv.post_attn_norm, lv.ffn_norm,
-                0ull, 0ull, d_xi8->gpu_va, d_xscale->gpu_va, verify_m, H, eps_post, eps_pre});
+                0ull, 0ull, d_xi8->gpu_va, d_xscale->gpu_va, verify_m, H, eps_post, eps_pre})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
         ++v16_kernels;
         cur_ib.emit_intra_chain_barrier();
         const uint32_t ps_gu0 = prof_mark(cur_ib);
@@ -2450,29 +2463,29 @@ int main(int argc, char** argv) {
             const uint32_t gx_i = static_cast<uint32_t>((I + 63) / 64);
             if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u) {
                 gu_tag = "ffn_gu_xxs_xxs";
-                (void)HsacoRegistry::emit_kernel(
+                if (!HsacoRegistry::emit_kernel(
                     cur_ib, arena, drv, *k_wmma_gu_xx, gx_i, verify_gy, 1u, 128u, 1u, 1u,
                     WmmaIq3xxsI8FusedGuArgs{
                         lv.w_ffn_gate, lv.w_ffn_up, d_xi8->gpu_va, d_xscale->gpu_va, 0ull,
                         0ull, gu_f16_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va, verify_m, I, H},
-                    /*dynamic_lds_bytes=*/4096u * 4u);
+                    /*dynamic_lds_bytes=*/4096u * 4u)) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
                 ++v16_kernels;
             } else if ((lv.qt_ffn_gate == 18u || lv.qt_ffn_gate == 21u) && lv.qt_ffn_up == 21u) {
                 gu_tag = (lv.qt_ffn_gate == 18u) ? "ffn_gu_xxs_iq3s" : "ffn_gu_iq3s_iq3s";
                 const auto* k_gu = (lv.qt_ffn_gate == 18u) ? k_wmma_gu_xs : k_wmma_gu_ss;
-                (void)HsacoRegistry::emit_kernel(
+                if (!HsacoRegistry::emit_kernel(
                     cur_ib, arena, drv, *k_gu, gx_i, verify_gy, 1u, 128u, 1u, 1u,
                     WmmaIq3sI8FusedGuArgs{
                         lv.w_ffn_gate, lv.w_ffn_up, d_xi8->gpu_va, d_xscale->gpu_va,
-                        0ull, gu_f16_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va, verify_m, I, H});
+                        0ull, gu_f16_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va, verify_m, I, H})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
                 ++v16_kernels;
             } else {
                 if (!emit_proj_m16(cur_ib, lv.w_ffn_gate, lv.qt_ffn_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_gate->gpu_va, I, H, verify_m)) return 1;
                 if (!emit_proj_m16(cur_ib, lv.w_ffn_up, lv.qt_ffn_up, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_up->gpu_va, I, H, verify_m)) return 1;
                 cur_ib.emit_intra_chain_barrier();
-                (void)HsacoRegistry::emit_kernel(
+                if (!HsacoRegistry::emit_kernel(
                     cur_ib, arena, drv, *k_silu_b_f16, static_cast<uint32_t>((verify_m * I + 255) / 256), 1u, 1u, 256u, 1u, 1u,
-                    SiluMulBatchedF16Args{d_ffn_gate->gpu_va, d_ffn_up->gpu_va, 0ull, d_xf16->gpu_va, verify_m * I});
+                    SiluMulBatchedF16Args{d_ffn_gate->gpu_va, d_ffn_up->gpu_va, 0ull, d_xf16->gpu_va, verify_m * I})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
                 ++v16_kernels;
             }
         }
@@ -2491,11 +2504,11 @@ int main(int argc, char** argv) {
 
         const uint64_t next_norm_va = (l + 1u < L) ? layers[l + 1u].attn_norm : out_norm_buf->gpu_va;
         const auto* k_post_dn = (sk_down == 4u) ? k_post_f16_i8_sk4 : ((sk_down == 2u) ? k_post_f16_i8_sk2 : k_post_f16_i8);
-        (void)HsacoRegistry::emit_kernel(
+        if (!HsacoRegistry::emit_kernel(
             cur_ib, arena, drv, *k_post_dn, verify_mu, 1u, 1u, 1024u, 1u, 1u,
             PostNormResNextNormF16I8Args{
                 d_x->gpu_va, d_proj_out->gpu_va, lv.post_ffw_norm, next_norm_va,
-                0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, verify_m, H, eps_post, eps_pre});
+                0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, verify_m, H, eps_post, eps_pre})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
         ++v16_kernels;
         cur_ib.emit_intra_chain_barrier();
         prof_rec("post_ffn_norm", ps_dn1, prof_mark(cur_ib));
@@ -2507,66 +2520,66 @@ int main(int argc, char** argv) {
         const uint64_t hs_u_blocks_va  = d_hs_meta.gpu_va;
         const uint64_t hs_u_count_va   = d_hs_meta.gpu_va + 2048ull;
         const uint64_t hs_row_picks_va = d_hs_meta.gpu_va + 4096ull;
-        (void)HsacoRegistry::emit_kernel(
+        if (!HsacoRegistry::emit_kernel(
             ib_post, arena, drv, *k_hs_q128, static_cast<uint32_t>(H >> 7), verify_mu, 1u, 128u, 1u, 1u,
-            QuantizeF16ToI8Args{d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, verify_m, H});
+            QuantizeF16ToI8Args{d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, verify_m, H})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
         ++v16_kernels;
         ib_post.emit_intra_chain_barrier();
         const uint32_t ps_hs0 = prof_mark(ib_post);
         prof_rec("lm_hs_q128", ps_lm0, ps_hs0);
-        (void)HsacoRegistry::emit_kernel(
+        if (!HsacoRegistry::emit_kernel(
             ib_post, arena, drv, *k_hs_screen, static_cast<uint32_t>(hs_nb_v), verify_gy, 1u, 256u, 1u, 1u,
             LmHead3BitScreenArgs{
                 d_hs_w3.gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_hs_bmax.gpu_va,
-                verify_m, V, H, hs_nb_v, out_mult, 0});
+                verify_m, V, H, hs_nb_v, out_mult, 0})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
         ++v16_kernels;
         ib_post.emit_intra_chain_barrier();
         const uint32_t ps_hs1 = prof_mark(ib_post);
         prof_rec("lm_hs_screen3b", ps_hs0, ps_hs1);
-        (void)HsacoRegistry::emit_kernel(
+        if (!HsacoRegistry::emit_kernel(
             ib_post, arena, drv, *k_hs_pickr, verify_mu, 1u, 1u, 32u, 1u, 1u,
             LmHead3BitPickRowsArgs{
-                d_hs_bmax.gpu_va, hs_row_picks_va, verify_m, hs_nb_v, hs_hot, 0});
+                d_hs_bmax.gpu_va, hs_row_picks_va, verify_m, hs_nb_v, hs_hot, 0})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
         ++v16_kernels;
         ib_post.emit_intra_chain_barrier();
-        (void)HsacoRegistry::emit_kernel(
+        if (!HsacoRegistry::emit_kernel(
             ib_post, arena, drv, *k_hs_dedup, 1u, 1u, 1u, 256u, 1u, 1u,
             LmHead3BitDedupHotArgs{
                 hs_row_picks_va, hs_u_blocks_va, hs_u_count_va,
-                verify_m * hs_hot, hs_nb_v, hs_max_unique, 0});
+                verify_m * hs_hot, hs_nb_v, hs_max_unique, 0})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
         ++v16_kernels;
         ib_post.emit_intra_chain_barrier();
         const uint32_t ps_hs2 = prof_mark(ib_post);
         prof_rec("lm_hs_pick", ps_hs1, ps_hs2);
-        (void)HsacoRegistry::emit_kernel(
+        if (!HsacoRegistry::emit_kernel(
             ib_post, arena, drv, *k_hs_refine, static_cast<uint32_t>(hs_max_unique), verify_gy, 1u, 256u, 1u, 1u,
             LmHeadQ6kRefineArgmaxArgs{
                 out_w_buf->gpu_va, d_xf16->gpu_va, hs_u_blocks_va, hs_u_count_va,
                 d_part_val->gpu_va, d_part_idx->gpu_va,
-                verify_m, V, H, hs_max_unique, out_mult, 0});
+                verify_m, V, H, hs_max_unique, out_mult, 0})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
         ++v16_kernels;
         ib_post.emit_intra_chain_barrier();
         const uint32_t ps_hs3 = prof_mark(ib_post);
         prof_rec("lm_hs_refine6k", ps_hs2, ps_hs3);
-        (void)HsacoRegistry::emit_kernel(
+        if (!HsacoRegistry::emit_kernel(
             ib_post, arena, drv, *k_lm_red, verify_mu, 1u, 1u, 256u, 1u, 1u,
-            ReduceLmHeadArgmaxArgs{d_part_val->gpu_va, d_part_idx->gpu_va, hs_max_unique, 0, verify_argmax_va});
+            ReduceLmHeadArgmaxArgs{d_part_val->gpu_va, d_part_idx->gpu_va, hs_max_unique, 0, verify_argmax_va})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
         ++v16_kernels;
         prof_t_end = prof_mark(ib_post);
         prof_rec("lm_hs_red", ps_hs3, prof_t_end);
         prof_rec("lm_head_q6k+red", ps_lm0, prof_t_end);
     } else {
         const int32_t lm_tiles_4 = (V + 63) / 64;
-        (void)HsacoRegistry::emit_kernel(
+        if (!HsacoRegistry::emit_kernel(
             ib_post, arena, drv, *k_lm_q6k_4, static_cast<uint32_t>(lm_tiles_4), verify_gy, 1u, 128u, 1u, 1u,
             LmHeadQ6kArgmaxArgs{
                 out_w_buf->gpu_va, d_xf16->gpu_va, d_part_val->gpu_va, d_part_idx->gpu_va,
-                verify_m, V, H, lm_tiles_4, out_mult});
+                verify_m, V, H, lm_tiles_4, out_mult})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
         ++v16_kernels;
         ib_post.emit_intra_chain_barrier();
-        (void)HsacoRegistry::emit_kernel(
+        if (!HsacoRegistry::emit_kernel(
             ib_post, arena, drv, *k_lm_red, verify_mu, 1u, 1u, 256u, 1u, 1u,
-            ReduceLmHeadArgmaxArgs{d_part_val->gpu_va, d_part_idx->gpu_va, lm_tiles_4, 0, verify_argmax_va});
+            ReduceLmHeadArgmaxArgs{d_part_val->gpu_va, d_part_idx->gpu_va, lm_tiles_4, 0, verify_argmax_va})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
         ++v16_kernels;
         prof_t_end = prof_mark(ib_post);
         prof_rec("lm_head_q6k+red", ps_lm0, prof_t_end);
@@ -3047,6 +3060,7 @@ int main(int argc, char** argv) {
                         acc = rg_dec_lin.commit_k;
                     }
                 }
+                if (cold && !evict_before_store(pos + acc)) return 1;
             }
             RoundOutcome outcome{};
             outcome.mode = dec.mode;
@@ -3079,11 +3093,20 @@ int main(int argc, char** argv) {
                 while (reasoning_guard.has_forced_tokens() && static_cast<int>(gen_ids.size()) < max_tokens && !finished()) {
                     const int32_t btok = reasoning_guard.pop_forced_token();
                     if (btok < 0) break;
-                    const int32_t step_out = run_step(btok, pos++, /*logits=*/false);
+                    const bool need_logits = !reasoning_guard.has_forced_tokens();
+                    int32_t step_out = run_step(btok, pos++, /*logits=*/need_logits);
                     if (step_out < 0 || !df2_engine.commit_ctx1(pos - 1)) return 1;
                     gen_ids.push_back(btok);
                     history.append(btok);
-                    anchor_tok = btok;
+                    if (need_logits) {
+                        if (reasoning_guard.ban_eq_self_next_step() && step_out == kTokEqSelf) {
+                            step_out = kTokEqUser;
+                        }
+                        reasoning_guard.clear_ban_eq_self();
+                        anchor_tok = step_out;
+                    } else {
+                        anchor_tok = btok;
+                    }
                 }
             }
         }
@@ -3114,6 +3137,10 @@ int main(int argc, char** argv) {
                     gen_ids.push_back(btok);
                     if (need_logits) {
                         next_tok = step_out;
+                        if (reasoning_guard.ban_eq_self_next_step() && next_tok == kTokEqSelf) {
+                            next_tok = kTokEqUser;
+                        }
+                        reasoning_guard.clear_ban_eq_self();
                         if (static_cast<int>(gen_ids.size()) < max_tokens) {
                             gen_ids.push_back(next_tok);
                             if (reasoning_guard.enabled()) {
@@ -3236,6 +3263,9 @@ int main(int argc, char** argv) {
     const std::string decoded = tok.decode(gen_ids, /*include_special=*/false);
     std::cout << "  Output : " << decoded << "\n";
 
+    if (d_hs_meta.size) drv.free_buffer(d_hs_meta);
+    if (d_hs_bmax.size) drv.free_buffer(d_hs_bmax);
+    if (d_hs_w3.size) drv.free_buffer(d_hs_w3);
     if (sr_scratch.valid()) drv.free_buffer(sr_scratch.slab);
     if (kv2bit_slab.size) drv.free_buffer(kv2bit_slab);
     if (ib_kv2b_evict_buf.size) drv.free_buffer(ib_kv2b_evict_buf);

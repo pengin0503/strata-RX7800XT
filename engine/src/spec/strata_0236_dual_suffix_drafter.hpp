@@ -170,6 +170,7 @@ private:
             } else {
                 const auto* slot = T::find(index, history_.data(), tokens, order, key);
                 PosList positions;
+                if (!slot) return positions;
                 for (auto end = *slot; end && positions.count < kMaxSlots; end = index.previous[end])
                     positions.push(end);
                 return positions;

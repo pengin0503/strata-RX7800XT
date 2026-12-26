@@ -146,12 +146,8 @@ struct PrefixKvCacheState {
     }
 
     if (max_cached_tokens > 0U && next_tokens.size() > max_cached_tokens) {
-      // Wave s11p56: if SWA ring already wrapped, never truncate (which would mask wrap on next turn).
-      if (swa_window > 0 && next_tokens.size() > static_cast<size_t>(swa_window)) {
-        next_tokens.clear();
-      } else {
-        next_tokens.resize(max_cached_tokens);
-      }
+      // Never truncate cached token tracking below live KV state length.
+      next_tokens.clear();
     }
     cached_tokens.swap(next_tokens);
     lora_epoch = current_lora_epoch;

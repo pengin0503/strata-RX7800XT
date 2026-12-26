@@ -15,7 +15,7 @@ export const MAX_FILES = 10, MAX_BYTES = 25 * 1024 * 1024, KEEP_MS = 2 * 60_000;
 const MAX_HELD_FILES = 50;
 const MAX_HELD_BYTES = 100 * 1024 * 1024;
 
-export const LOCAL_MODEL_EXTS = new Set(['.gguf', '.strata', '.mix']);
+export const LOCAL_MODEL_EXTS = new Set(['.gguf', '.strata', '.mix', '.mix1']);
 
 function isValidAbsolutePath(filePath) {
   if (typeof filePath !== 'string' || !filePath || filePath.includes('\0')) return false;

@@ -361,8 +361,10 @@ __global__ void __launch_bounds__(WARPS * WARP) q2_0_warp_rows_kernel(const Q20B
 }
 bool q2_0_warp_rows_on() {
     static std::atomic<int> on[16]{};   // by device ordinal: 0 unknown, 1 yes, -1 no
-    const char* v_q2w = std::getenv("STRATA_Q2_WARP");
-    const int env = (v_q2w && v_q2w[0] != '\0') ? (mmvq_env_disabled(v_q2w) ? 0 : (mmvq_env_enabled(v_q2w) ? 1 : 0)) : -1;
+    static const int env = []() {
+        const char* v_q2w = std::getenv("STRATA_Q2_WARP");
+        return (v_q2w && v_q2w[0] != '\0') ? (mmvq_env_disabled(v_q2w) ? 0 : (mmvq_env_enabled(v_q2w) ? 1 : 0)) : -1;
+    }();
     if (env >= 0) return env == 1;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
@@ -720,8 +722,11 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 }
 
 static int dense_i8_tc_min_t() {
-    const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
-    return (e != nullptr && e[0] != '\0' && !mmvq_env_disabled(e)) ? std::max(1, mmvq_parse_env_int(e, 9)) : 9;
+    static const int v = []() {
+        const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
+        return (e != nullptr && e[0] != '\0' && !mmvq_env_disabled(e)) ? std::max(1, mmvq_parse_env_int(e, 9)) : 9;
+    }();
+    return v;
 }
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
@@ -735,7 +740,7 @@ bool try_q6_head_reduce(const void* w, const void* xq, float* scratch, int n_in,
     // native_mmvq. Fallback must happen before the first launch.
     if (!q6_head_reduce::shape_ok(n_in, n_out, t) || dense_i8_tc_min_t() <= 1 ||
         native_q6_k_packed_enabled() || q6_packed_registry().count(w) != 0) return false;
-    const auto layout = q6_head_reduce::layout(std::getenv("STRATA_Q6_HEAD_REDUCE_LAYOUT"));
+    static const auto layout = q6_head_reduce::layout(std::getenv("STRATA_Q6_HEAD_REDUCE_LAYOUT"));
     if (!rdna_q6_head_reduce(w, xq, scratch, out, flags, stream, layout.mode)) return false;
     launch_check();
     static std::atomic<bool> announced[q6_head_reduce::num_layouts]{};

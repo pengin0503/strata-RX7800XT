@@ -971,6 +971,7 @@ gfx1101_wave32_radix_sample_kernel(const float* __restrict__ logits,
         const bool topp_not_found = (sh_scalar_u32[13] != 0u);
         topp_pivot_key = prefix_key;
         const float  pivot_f = ordered_u32_to_float(topp_pivot_key);
+        const double inv_temp = (cfg.temperature > 0.0f) ? (1.0 / static_cast<double>(cfg.temperature)) : 1.0;
         const double w_pivot = exp_f64((static_cast<double>(pivot_f) - static_cast<double>(max_logit)) * inv_temp);
         uint32_t tie_budget_p = 1u;
         if (topp_not_found) {

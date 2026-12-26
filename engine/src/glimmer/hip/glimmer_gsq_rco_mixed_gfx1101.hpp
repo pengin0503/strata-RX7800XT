@@ -120,15 +120,21 @@ inline constexpr bool kDefaultGsqRcoFusedEnabled = false;
 }
 
 [[nodiscard]] inline bool gsq_rco_mixed_enabled() noexcept {
-  const char* v = std::getenv("STRATA_GLIMMER_GSQ_RCO_MIXED");
-  if (v == nullptr) return kDefaultGsqRcoMixedEnabled;
-  return parse_strict_opt_in_one(v);
+  static const bool s_enabled = []() noexcept {
+    const char* v = std::getenv("STRATA_GLIMMER_GSQ_RCO_MIXED");
+    if (v == nullptr) return kDefaultGsqRcoMixedEnabled;
+    return parse_strict_opt_in_one(v);
+  }();
+  return s_enabled;
 }
 
 [[nodiscard]] inline bool gsq_rco_fused_enabled() noexcept {
-  const char* v = std::getenv("STRATA_GLIMMER_GSQ_RCO_FUSED");
-  if (v == nullptr) return kDefaultGsqRcoFusedEnabled;
-  return parse_strict_opt_in_one(v);
+  static const bool s_enabled = []() noexcept {
+    const char* v = std::getenv("STRATA_GLIMMER_GSQ_RCO_FUSED");
+    if (v == nullptr) return kDefaultGsqRcoFusedEnabled;
+    return parse_strict_opt_in_one(v);
+  }();
+  return s_enabled;
 }
 
 // --- Route Classification for GSQ-RCO 14-Type Mixed Precision ---

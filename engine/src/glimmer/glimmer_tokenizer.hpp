@@ -21,6 +21,9 @@
 #include "strata/common/gguf_wire.hpp"
 
 #include <algorithm>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/stat.h>
+#endif
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -392,32 +395,42 @@ class GlimmerBpeTokenizer {
   [[nodiscard]] bool load_from_gguf_file(const std::string& path,
                                          const TokenizerLimits& limits = {},
                                          std::string* err = nullptr) {
-    std::FILE* fp = std::fopen(path.c_str(), "rb");
-    if (fp == nullptr) {
+    struct FileCloser {
+      void operator()(std::FILE* f) const noexcept { if (f) std::fclose(f); }
+    };
+    std::unique_ptr<std::FILE, FileCloser> fp(std::fopen(path.c_str(), "rb"));
+    if (!fp) {
       if (err) *err = "failed to open GGUF file for tokenizer";
       return false;
     }
-    if (std::fseek(fp, 0, SEEK_END) != 0) {
-      std::fclose(fp);
+#if defined(__unix__) || defined(__APPLE__)
+    struct stat st{};
+    if (::fstat(::fileno(fp.get()), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+      if (err) *err = "GGUF tokenizer path is not a non-empty regular file";
+      return false;
+    }
+    const uint64_t file_bytes = static_cast<uint64_t>(st.st_size);
+#else
+    if (std::fseek(fp.get(), 0, SEEK_END) != 0) {
       if (err) *err = "fseek failed on GGUF file";
       return false;
     }
-    const long sz = std::ftell(fp);
-    if (sz <= 0 || std::fseek(fp, 0, SEEK_SET) != 0) {
-      std::fclose(fp);
+    const long sz = std::ftell(fp.get());
+    if (sz <= 0 || std::fseek(fp.get(), 0, SEEK_SET) != 0) {
       if (err) *err = "invalid GGUF file size";
       return false;
     }
+    const uint64_t file_bytes = static_cast<uint64_t>(sz);
+#endif
 
     strata::common::GgufCursorLimits clim{};
     clim.max_string_bytes = 4ULL * 1024ULL * 1024ULL;
     clim.max_array_elements = std::max(limits.max_vocab_size, limits.max_merges);
     clim.max_total_kv_bytes = limits.max_total_kv_bytes;
 
-    strata::common::GgufCursor cursor(fp, static_cast<uint64_t>(sz), clim);
+    strata::common::GgufCursor cursor(fp.get(), file_bytes, clim);
     strata::common::GgufHeader hdr{};
     if (!cursor.read_header(hdr, err)) {
-      std::fclose(fp);
       return false;
     }
 
@@ -430,13 +443,11 @@ class GlimmerBpeTokenizer {
     for (uint64_t i = 0; i < hdr.kv_count; ++i) {
       std::string key;
       if (!cursor.read_string(key, true, err)) {
-        std::fclose(fp);
         return false;
       }
       uint32_t vtype_raw = 0U;
       if (!cursor.read_u32(vtype_raw, err) ||
           !strata::common::is_valid_gguf_value_type(vtype_raw)) {
-        std::fclose(fp);
         if (err) *err = "invalid GGUF KV value type";
         return false;
       }
@@ -444,36 +455,32 @@ class GlimmerBpeTokenizer {
 
       if (key == "tokenizer.ggml.tokens" && vtype == strata::common::GgufValueType::Array) {
         if (!read_string_array(cursor, limits.max_vocab_size, limits.max_token_bytes, tokens, err)) {
-          std::fclose(fp);
           return false;
         }
       } else if (key == "tokenizer.ggml.merges" && vtype == strata::common::GgufValueType::Array) {
         if (!read_string_array(cursor, limits.max_merges, limits.max_merge_bytes, merges, err)) {
-          std::fclose(fp);
           return false;
         }
       } else if (key == "tokenizer.ggml.token_type" && vtype == strata::common::GgufValueType::Array) {
         if (!read_i32_array(cursor, limits.max_vocab_size, token_types, err)) {
-          std::fclose(fp);
           return false;
         }
       } else if (key == "tokenizer.ggml.bos_token_id" && vtype == strata::common::GgufValueType::Uint32) {
         uint32_t v = 0U;
-        if (!cursor.read_u32(v, err)) { std::fclose(fp); return false; }
+        if (!cursor.read_u32(v, err)) { return false; }
         bos_id = static_cast<int32_t>(v);
       } else if (key == "tokenizer.ggml.eos_token_id" && vtype == strata::common::GgufValueType::Uint32) {
         uint32_t v = 0U;
-        if (!cursor.read_u32(v, err)) { std::fclose(fp); return false; }
+        if (!cursor.read_u32(v, err)) { return false; }
         eos_id = static_cast<int32_t>(v);
       } else {
         if (!cursor.skip_value(vtype_raw, 0U, err)) {
-          std::fclose(fp);
           return false;
         }
       }
     }
 
-    std::fclose(fp);
+    fp.reset();
     return load_from_vocab(std::move(tokens), std::move(merges), std::move(token_types),
                            bos_id, eos_id, limits, err);
   }

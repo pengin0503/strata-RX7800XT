@@ -58,7 +58,9 @@ export function nvidiaDriverVersion() {
     const text = readFileSync('/proc/driver/nvidia/version', 'utf8');
     const found = /Kernel Module\s+(\d+(?:\.\d+)+)/.exec(text);
     if (found) return found[1];
-  } catch { /* not Linux, or no NVIDIA driver */ }
+  } catch {
+    if (process.platform === 'linux') return null;
+  }
   try {
     const out = execFileSync('nvidia-smi', ['--query-gpu=driver_version', '--format=csv,noheader'], { encoding: 'utf8', timeout: 8000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     const versions = out.split(/\r?\n/).map(line => line.trim()).filter(line => /^\d+(\.\d+)+$/.test(line));

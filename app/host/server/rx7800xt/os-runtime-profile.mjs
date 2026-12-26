@@ -216,10 +216,8 @@ export function detectOsRuntimeProfile(options = {}) {
     return OS_RUNTIME_PROFILES.linux_rocm_headless;
   }
 
-  const hasDisplaySession = hasNonEmptyValue(safeEnv.DISPLAY) || hasNonEmptyValue(safeEnv.WAYLAND_DISPLAY);
-  return hasDisplaySession
-    ? OS_RUNTIME_PROFILES.linux_rocm_display
-    : OS_RUNTIME_PROFILES.linux_rocm_headless;
+  // Linux compute-only headless RX 7800 XT (display on iGPU): default to headless 15,872 MiB cap.
+  return OS_RUNTIME_PROFILES.linux_rocm_headless;
 }
 
 /** Alias for detectOsRuntimeProfile. */

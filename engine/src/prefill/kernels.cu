@@ -363,9 +363,12 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         return true;
     }
 #endif
-    const char* v2_env = std::getenv("STRATA_GR_UPMIX_V2");
+    static const bool v2_enabled = [] {
+        const char* v2_env = std::getenv("STRATA_GR_UPMIX_V2");
+        return !v2_env || v2_env[0] != '0';
+    }();
     const int64_t v2_grid_y = (T + UM2_T - 1) / UM2_T;
-    const bool use_v2 = (!v2_env || v2_env[0] != '0') && (N % UM2_D == 0) && (LR % UM2_BK == 0) &&
+    const bool use_v2 = v2_enabled && (N % UM2_D == 0) && (LR % UM2_BK == 0) &&
                         v2_grid_y > 0 && v2_grid_y <= 65535 &&
                         (((reinterpret_cast<uintptr_t>(lo16) | reinterpret_cast<uintptr_t>(w_up)) & 15u) == 0u);
     if (use_v2) {
@@ -845,8 +848,9 @@ int moe_route_wave8(const char* flag, const float* logits, int32_t* ids, float* 
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
     if (T <= 0 || n_expert <= 0 || !logits || !ids || !weights) return;
 #if defined(__HIPCC__) && defined(__linux__)
-    if (const char* mode = std::getenv("STRATA_PF_MOE_ROUTE_WAVE8")) {
-        const int picked = moe_route_wave8(mode, logits, ids, weights, T, n_expert, stream);
+    static const char* const wave8_mode = std::getenv("STRATA_PF_MOE_ROUTE_WAVE8");
+    if (wave8_mode) {
+        const int picked = moe_route_wave8(wave8_mode, logits, ids, weights, T, n_expert, stream);
         if (picked >= 0) {
             if (pf_env_kv_ab_probe())
                 std::fprintf(stderr, "strata prefill: gfx1101 MoE route wave8 mode=%d rows=%lld experts=256 topk=8\n",

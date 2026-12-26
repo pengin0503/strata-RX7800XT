@@ -60,14 +60,20 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
     const auto* cb = CtxBatch::ensure_ptrs(ctx_batch_, *this, err);
     if (!cb) return false;
     // One lookup per block, not one per operator per layer.
-    const char* omitted = std::getenv("STRATA_DF2_SKIP");
-    const auto skip = [omitted](const char* part) { return omitted && *omitted && std::strstr(omitted, part); };
-    const bool tiny = !skip("tiny"), small = !skip("small"), qkvo = !skip("qkvo");
-    const bool attention = !skip("attn"), mlp = !skip("mlp");
-    const char* mode_env = std::getenv("STRATA_DF2_ATTN_MODE");
-    const bool causal = dflash2_causal_attention(mode_env ? mode_env : "", kGeometryName);
+    static const char* const omitted = std::getenv("STRATA_DF2_SKIP");
+    static const bool skip_tiny = omitted && *omitted && std::strstr(omitted, "tiny");
+    static const bool skip_small = omitted && *omitted && std::strstr(omitted, "small");
+    static const bool skip_qkvo = omitted && *omitted && std::strstr(omitted, "qkvo");
+    static const bool skip_attn = omitted && *omitted && std::strstr(omitted, "attn");
+    static const bool skip_mlp = omitted && *omitted && std::strstr(omitted, "mlp");
+    const bool tiny = !skip_tiny, small = !skip_small, qkvo = !skip_qkvo;
+    const bool attention = !skip_attn, mlp = !skip_mlp;
+    static const bool causal = [] {
+        const char* mode_env = std::getenv("STRATA_DF2_ATTN_MODE");
+        return dflash2_causal_attention(mode_env ? mode_env : "", kGeometryName);
+    }();
     const bool complete = L_ > 0 && !(omitted && *omitted);
-    const bool dump_on = std::getenv("STRATA_DF2_DUMP") != nullptr;
+    static const bool dump_on = std::getenv("STRATA_DF2_DUMP") != nullptr;
     const bool prefix_ok = prefix_mode_ >= 0 && complete && !prof_ && !df2_hip_graph_disabled() && !dump_on;
     const auto admitted = df2_causal_prefix(prefix_mode_ >= 0, causal, prefix_ok, N_, ndraft_);
     const Df2CausalPrefix prefix = prefix_mode_ == 1 ? admitted : Df2CausalPrefix{};
@@ -544,8 +550,9 @@ bool Dflash2Drafter::context_impl(const float* taps, int64_t n, int64_t pos0, st
         const bool grid = swift_context_grid_enabled();
         int64_t fc_grids = 0, kv_grids = 0, fused_positions = 0;
         int64_t dropped_fc = 0, dropped_kv = 0, omitted_iota = 0;
-        const bool tail_eligible = context_tail_mode_ >= 0 && !std::getenv("STRATA_DF2_DUMP") &&
-                                   !std::getenv("STRATA_DF2_SKIP");
+        static const bool df2_env_clean =
+            !std::getenv("STRATA_DF2_DUMP") && !std::getenv("STRATA_DF2_SKIP");
+        const bool tail_eligible = context_tail_mode_ >= 0 && df2_env_clean;
         const bool tail = tail_eligible && context_tail_mode_ == 1;
         const int64_t first = df2_first_context_batch(log_on_, n, kRing, B);
         for (int64_t r0 = first; r0 < n; r0 += B) {

@@ -504,16 +504,7 @@ __global__ void __launch_bounds__(128, 4) k_fwht128_tile(
 void gemv2_swiglu_fwht128_s8(const uint8_t* Wg, const uint8_t* Wu, int rows, int K, const float* act, int N,
                              float* tmp, float* out, int out_stride, cudaStream_t s) {
     if (N <= 0 || rows <= 0) return;
-#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
-    const bool w9_split_gu_ok =
-        strata::kernels::swift_w9_split_gate_up_mmvq::env_enabled() &&
-        strata::kernels::swift_w9_split_gate_up_mmvq::should_split_gate_up_mmvq_w9(K, N);
-    const uint32_t w8_11_gemv_mask = strata::swift_bridge::w8_to_w11_active_mask();
-    const bool w11_vec4_combine_on =
-        (w8_11_gemv_mask & (1u << strata::swift_bridge::kW11Vec4MoeCombine)) != 0u;
-    (void) w9_split_gu_ok;
-    (void) w11_vec4_combine_on;
-#endif
+    // Removed dead W9/W11 bridge queries on per-projection gemv2_swiglu_fwht128_s8 hot path.
     const int tiles = rows >> 7;
     if (tiles <= 0 || (rows & 127) != 0) return;
     const int grid_y = (N <= 1) ? N : ((N <= 4) ? (N + 3) / 4 : (N + 7) / 8);

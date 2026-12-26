@@ -494,7 +494,7 @@ class GlimmerInferenceEngine {
   void set_drafter(std::shared_ptr<IDFlash2Drafter> drafter) noexcept {
     drafter_ = std::move(drafter);
   }
-  void set_adapter_epoch(uint64_t epoch) noexcept { adapter_epoch_ = epoch; }
+  void set_adapter_epoch(uint64_t epoch) noexcept { adapter_epoch_.store(epoch, std::memory_order_release); }
 
   [[nodiscard]] static bool is_stop_token(int32_t tok) noexcept {
     // 200001 (<|end_of_text|>) and 200008 (<|eot|>) STOP; 200007 (<|eom|>) NEVER stops.
@@ -559,7 +559,7 @@ class GlimmerInferenceEngine {
       g_in.is_dflash2_verify = (req.enable_dflash2 && drafter_ != nullptr);
       g_in.kv_seq_len = pos;
       g_in.pointer_signature = 0x51500001ULL;
-      const auto g_plan = graph_planner_.plan_step(g_in, adapter_epoch_);
+      const auto g_plan = graph_planner_.plan_step(g_in, adapter_epoch_.load(std::memory_order_acquire));
       if (g_plan.requires_state_upload) ++stats.hip_graph_state_uploads;
       if (g_plan.requires_recapture) ++stats.hip_graph_recaptures;
 
@@ -585,7 +585,7 @@ class GlimmerInferenceEngine {
           if (draft_valid) {
             const uint32_t base_pos = pos;
             auto& target_probs_flat = target_probs_flat_scratch;
-            target_probs_flat.assign(static_cast<size_t>(draft_len + 1U) * vocab_size_, 0.0f);
+            target_probs_flat.resize(static_cast<size_t>(draft_len + 1U) * vocab_size_);
             // Verify step 0 (next_tok) + draft_tokens[0..draft_len-1]
             if (!backend_->forward_token(next_tok, pos, logits, lora_stack_, cvec_rt_)) {
               return false;
@@ -686,7 +686,7 @@ class GlimmerInferenceEngine {
   const lora::LoraAdapterStack* lora_stack_ = nullptr;
   const cvec::ControlVectorRuntime* cvec_rt_ = nullptr;
   std::shared_ptr<IDFlash2Drafter> drafter_;
-  uint64_t adapter_epoch_ = 1ULL;
+  std::atomic<uint64_t> adapter_epoch_{1ULL};
   graph::GlimmerHipGraphPlanner graph_planner_;
   std::mutex gen_mu_;
 };

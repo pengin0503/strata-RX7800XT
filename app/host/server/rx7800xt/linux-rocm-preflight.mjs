@@ -136,7 +136,7 @@ function listDrmCards(fsApi) {
         return entries
           .map(entry => (typeof entry === 'string' ? entry : entry?.name))
           .filter(name => typeof name === 'string' && /^card\d+$/.test(name))
-          .sort();
+          .sort((a, b) => Number(a.slice(4)) - Number(b.slice(4)));
       }
     }
   } catch {

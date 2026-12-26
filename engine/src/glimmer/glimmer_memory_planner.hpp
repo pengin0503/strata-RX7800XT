@@ -322,9 +322,12 @@ struct ResidencyPlan {
       (req.control_vector == Residency::kGpuVram ? req.control_vector_bytes : 0ULL));
 
   // KLDQ-v4 already includes the IQ3_S embedding. Separate it before
-  // placing it or charging a user-selected replacement format.
+  // placing it or charging a user-selected replacement format. For non-KLDQ quants
+  // (e.g. GSQ-RCO), default to the BF16 embedding size rather than 0 B.
   const uint64_t included = req.quant == WeightQuant::kKldqIq3S ? ModelParams::kEmbedIq3SBytes : 0ULL;
-  p.resolved_token_embd_bytes = req.token_embd_bytes ? req.token_embd_bytes : included;
+  const uint64_t default_embd =
+      req.quant == WeightQuant::kKldqIq3S ? ModelParams::kEmbedIq3SBytes : ModelParams::kEmbedBf16Bytes;
+  p.resolved_token_embd_bytes = req.token_embd_bytes ? req.token_embd_bytes : default_embd;
   const uint64_t total_weights = spec.measured_file_bytes - included;
   // Wave s11p62: usable_vram already subtracted hw.vram_reserve_bytes; only enforce an extra
   // safety_floor on kAuto when explicitly requested (> 0) to avoid double-counting hw.vram_reserve_bytes.
@@ -340,8 +343,11 @@ struct ResidencyPlan {
   if (req.global_kv == Residency::kAuto) {
     const uint64_t fixed_weights = req.token_embd == Residency::kGpuVram
         ? sat_add_u64(total_weights, p.resolved_token_embd_bytes) : total_weights;
-    const uint64_t needed_with_gpu_kv =
-        sat_add_u64(sat_add_u64(vram_base_no_glob_kv, p.kv_glob_bytes), fixed_weights);
+    const uint64_t fixed_vision =
+        req.vision == Residency::kGpuVram ? req.vision_bytes : 0ULL;
+    const uint64_t needed_with_gpu_kv = sat_add_u64(
+        sat_add_u64(sat_add_u64(vram_base_no_glob_kv, p.kv_glob_bytes), fixed_weights),
+        fixed_vision);
     if (needed_with_gpu_kv <= usable_vram &&
         (usable_vram - needed_with_gpu_kv) >= auto_floor) {
       eff_global_kv = Residency::kGpuVram;

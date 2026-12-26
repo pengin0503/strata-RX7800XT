@@ -50,13 +50,13 @@ export function suggestedDisplayName(suggested: unknown, path: string): string {
   const fromCheck = cleanDisplayName(suggested);
   if (fromCheck) return fromCheck;
   const file = String(path ?? '').split(/[\\/]/).filter(Boolean).pop() ?? '';
-  return cleanDisplayName(file.replace(/-\d{5}-of-\d{5}(?=\.(?:gguf|strata|mix)$)/i, '').replace(/\.(gguf|strata|mix)$/i, ''));
+  return cleanDisplayName(file.replace(/-\d{5}-of-\d{5}(?=\.(?:gguf|strata|mix1?)$)/i, '').replace(/\.(gguf|strata|mix1?)$/i, ''));
 }
 
 /** The file to hand to the installer for a custom build: the picked file itself (a folder can hold the official files too), else the checked folder. */
 export function customTarget(picked: string, modelDir: string | undefined, isCustom: boolean): string {
   const p = typeof picked === 'string' ? picked : '';
-  return isCustom && /\.(gguf|strata|mix)$/i.test(p) ? p : (modelDir ?? p);
+  return isCustom && /\.(gguf|strata|mix1?)$/i.test(p) ? p : (modelDir ?? p);
 }
 
 const finite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;

@@ -140,14 +140,7 @@ STRATA_W5_HD float w5_f16_to_f32(uint16_t h) noexcept {
 // ---------------------------------------------------------------------------
 STRATA_W5_HD int32_t rdna3_sdot4_iu8(int32_t a, int32_t b, int32_t c) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    // Equivalent builtin: __builtin_amdgcn_sudot4(true, a, true, b, c, false)
-    // Inline RDNA3 gfx1101 ISA (`op_sel` selects signed byte lanes).
-    int32_t acc = c;
-    asm volatile(
-        "v_dot4_i32_iu8 %0, %1, %2, %0 neg_lo:[0,0,0] neg_hi:[0,0,0]"
-        : "+v"(acc)
-        : "v"(a), "v"(b));
-    return acc;
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #else
     const uint32_t ua = static_cast<uint32_t>(a);
     const uint32_t ub = static_cast<uint32_t>(b);
@@ -224,12 +217,9 @@ STRATA_W5_HD float rdna3_wave32_dpp_sum_f32(float v) noexcept {
                  : "+v"(sum));
     asm volatile("v_add_f32_dpp %0, %0, %0 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1"
                  : "+v"(sum));
-    uint32_t swapped_bits = 0u;
-    const uint32_t sum_bits = __float_as_uint(sum);
-    asm volatile("v_permlanex16_b32 %0, %1, 0xffffffff, 0xffffffff"
-                 : "=v"(swapped_bits)
-                 : "v"(sum_bits));
-    sum += __uint_as_float(swapped_bits);
+    const int sum_i = __float_as_int(sum);
+    const int swapped_i = __builtin_amdgcn_permlanex16(sum_i, sum_i, 0x76543210u, 0xfedcba98u, false, false);
+    sum += __int_as_float(swapped_i);
     float total = 0.0f;
     asm volatile("v_readlane_b32 %0, %1, 31"
                  : "=s"(total)

@@ -132,19 +132,31 @@ Result<LoadedHsaco> load_hsaco_pt_load(std::span<const uint8_t> elf_bytes, GpuAl
     uint64_t max_align = abi::kGpuPageSize;
 
     std::vector<Elf64_Phdr> loads;
+    if (ehdr.e_phnum > 0 && ehdr.e_phentsize < sizeof(Elf64_Phdr)) {
+        return make_error(KfdErrc::ElfInvalid, 0, "ELF64 e_phentsize too small");
+    }
     for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
-        const size_t ph_off = ehdr.e_phoff + static_cast<size_t>(i) * ehdr.e_phentsize;
-        if (ph_off + sizeof(Elf64_Phdr) > elf_bytes.size()) {
+        const size_t stride = static_cast<size_t>(ehdr.e_phentsize);
+        if (ehdr.e_phoff > elf_bytes.size() ||
+            static_cast<size_t>(i) > (elf_bytes.size() - ehdr.e_phoff) / stride) {
+            return make_error(KfdErrc::ElfInvalid, 0, "ELF64 program header out of bounds");
+        }
+        const size_t ph_off = static_cast<size_t>(ehdr.e_phoff) + static_cast<size_t>(i) * stride;
+        if (sizeof(Elf64_Phdr) > elf_bytes.size() - ph_off) {
             return make_error(KfdErrc::ElfInvalid, 0, "ELF64 program header out of bounds");
         }
         Elf64_Phdr ph{};
         std::memcpy(&ph, elf_bytes.data() + ph_off, sizeof(ph));
         if (ph.p_type != PT_LOAD) continue;
+        if (ph.p_filesz > ph.p_memsz || ph.p_vaddr > UINT64_MAX - ph.p_memsz) {
+            return make_error(KfdErrc::ElfInvalid, 0, "PT_LOAD size/vaddr overflow");
+        }
+        const uint64_t seg_end = static_cast<uint64_t>(ph.p_vaddr) + static_cast<uint64_t>(ph.p_memsz);
         loads.push_back(ph);
         min_vaddr = std::min(min_vaddr, static_cast<uint64_t>(ph.p_vaddr));
-        max_end   = std::max(max_end, static_cast<uint64_t>(ph.p_vaddr + ph.p_memsz));
+        max_end   = std::max(max_end, seg_end);
         if (ph.p_flags & PF_X) {
-            exec_end = std::max(exec_end, static_cast<uint64_t>(ph.p_vaddr + ph.p_memsz));
+            exec_end = std::max(exec_end, seg_end);
         }
         if (ph.p_align > max_align) max_align = ph.p_align;
     }
@@ -166,10 +178,16 @@ Result<LoadedHsaco> load_hsaco_pt_load(std::span<const uint8_t> elf_bytes, GpuAl
 
     std::memset(host_ptr, 0, alloc_size);
     for (const auto& ph : loads) {
-        if (ph.p_offset + ph.p_filesz > elf_bytes.size()) {
+        if (ph.p_offset > elf_bytes.size() || ph.p_filesz > elf_bytes.size() - ph.p_offset) {
             return make_error(KfdErrc::ElfInvalid, 0, "PT_LOAD segment exceeds ELF buffer");
         }
+        if (ph.p_vaddr < min_vaddr) {
+            return make_error(KfdErrc::ElfInvalid, 0, "PT_LOAD vaddr below min_vaddr");
+        }
         const uint64_t dst_off = ph.p_vaddr - min_vaddr;
+        if (dst_off > alloc_size || ph.p_filesz > alloc_size - dst_off) {
+            return make_error(KfdErrc::ElfInvalid, 0, "PT_LOAD destination exceeds image");
+        }
         std::memcpy(host_ptr + dst_off, elf_bytes.data() + ph.p_offset, ph.p_filesz);
     }
 
@@ -191,10 +209,13 @@ inline Result<void> apply_rela_entry(const LoadedHsaco& img,
     const uint64_t B    = img.load_bias;
     const int64_t  A    = rela.r_addend;
 
+    if (rela.r_offset < img.min_vaddr) {
+        return make_error(KfdErrc::RelocationUnsupported, 0, "Relocation offset below image base");
+    }
     const uint64_t off_in_img = rela.r_offset - img.min_vaddr;
     const size_t width = (type == kR_AMDGPU_ABS64 || type == kR_AMDGPU_REL64 ||
                           type == kR_AMDGPU_RELATIVE64) ? 8u : 4u;
-    if (off_in_img + width > img.alloc_size) {
+    if (off_in_img > img.alloc_size || width > img.alloc_size - off_in_img) {
         return make_error(KfdErrc::RelocationUnsupported, 0, "Relocation offset out of bounds");
     }
     uint8_t* slot = img.host_ptr + off_in_img;
@@ -237,7 +258,8 @@ inline Result<void> validate_gfx1101_descriptor(const AmdhsaKernelDescriptor& kd
     if (kd.private_segment_fixed_size != 0u) {
         return make_error(KfdErrc::ScratchNonZero, 0, "Kernel has non-zero scratch spill on gfx1101");
     }
-    if (kd.group_segment_fixed_size + dynamic_lds_bytes > abi::kGfx1101LdsMaxBytes) {
+    if (static_cast<uint64_t>(kd.group_segment_fixed_size) +
+        static_cast<uint64_t>(dynamic_lds_bytes) > abi::kGfx1101LdsMaxBytes) {
         return make_error(KfdErrc::LdsExceeded, 0, "Kernel LDS exceeds 64 KiB on gfx1101");
     }
     return {};
@@ -273,9 +295,11 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
     }
 
     auto read_shdr = [&](uint32_t idx, Elf64_Shdr& out) -> bool {
-        if (idx >= ehdr.e_shnum) return false;
-        const size_t off = ehdr.e_shoff + static_cast<size_t>(idx) * ehdr.e_shentsize;
-        if (off + sizeof(Elf64_Shdr) > elf_bytes.size()) return false;
+        if (idx >= ehdr.e_shnum || ehdr.e_shoff > elf_bytes.size() || ehdr.e_shentsize < sizeof(Elf64_Shdr)) return false;
+        const size_t stride = static_cast<size_t>(ehdr.e_shentsize);
+        if (static_cast<size_t>(idx) > (elf_bytes.size() - ehdr.e_shoff) / stride) return false;
+        const size_t off = static_cast<size_t>(ehdr.e_shoff) + static_cast<size_t>(idx) * stride;
+        if (sizeof(Elf64_Shdr) > elf_bytes.size() - off) return false;
         std::memcpy(&out, elf_bytes.data() + off, sizeof(out));
         return true;
     };
@@ -317,16 +341,24 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
         for (uint32_t i = 0; i < ehdr.e_shnum; ++i) {
             Elf64_Shdr sh{}, str_sh{};
             if (!read_shdr(i, sh) || sh.sh_type != target_type || sh.sh_entsize < sizeof(Elf64_Sym)) continue;
-            if (!read_shdr(sh.sh_link, str_sh) || str_sh.sh_offset + str_sh.sh_size > elf_bytes.size()) continue;
+            if (!read_shdr(sh.sh_link, str_sh) ||
+                str_sh.sh_offset > elf_bytes.size() ||
+                str_sh.sh_size > elf_bytes.size() - str_sh.sh_offset) continue;
             const char* strtab = reinterpret_cast<const char*>(elf_bytes.data() + str_sh.sh_offset);
             const size_t n_syms = sh.sh_size / sh.sh_entsize;
             for (size_t s = 0; s < n_syms; ++s) {
-                const size_t s_off = sh.sh_offset + s * sh.sh_entsize;
-                if (s_off + sizeof(Elf64_Sym) > elf_bytes.size()) continue;
+                if (sh.sh_offset > elf_bytes.size() ||
+                    s > (elf_bytes.size() - sh.sh_offset) / sh.sh_entsize) continue;
+                const size_t s_off = static_cast<size_t>(sh.sh_offset) + s * static_cast<size_t>(sh.sh_entsize);
+                if (sizeof(Elf64_Sym) > elf_bytes.size() - s_off) continue;
                 Elf64_Sym sym{};
                 std::memcpy(&sym, elf_bytes.data() + s_off, sizeof(sym));
                 if (sym.st_name >= str_sh.sh_size) continue;
-                const std::string_view name(strtab + sym.st_name);
+                const size_t max_len = static_cast<size_t>(str_sh.sh_size - sym.st_name);
+                const char* raw_name = strtab + sym.st_name;
+                const void* nul = std::memchr(raw_name, '\0', max_len);
+                if (!nul) continue;
+                const std::string_view name(raw_name, static_cast<size_t>(static_cast<const char*>(nul) - raw_name));
                 if (name.size() < 3 || name.substr(name.size() - 3) != ".kd") {
                     if ((sym.st_info & 0xFu) == 1u /*STT_OBJECT*/ && sym.st_value >= img.min_vaddr) {
                         img.objects.emplace_back(std::string(name), img.load_bias + sym.st_value);
@@ -334,8 +366,11 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
                     continue;
                 }
 
+                if (sym.st_value < img.min_vaddr) {
+                    return make_error(KfdErrc::ElfInvalid, 0, "Kernel descriptor below loaded image base");
+                }
                 const uint64_t kd_off = sym.st_value - img.min_vaddr;
-                if (kd_off + sizeof(AmdhsaKernelDescriptor) > img.alloc_size) {
+                if (kd_off > img.alloc_size || sizeof(AmdhsaKernelDescriptor) > img.alloc_size - kd_off) {
                     return make_error(KfdErrc::ElfInvalid, 0, "Kernel descriptor out of loaded image bounds");
                 }
                 AmdhsaKernelDescriptor kd{};

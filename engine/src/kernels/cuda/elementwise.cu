@@ -117,16 +117,19 @@ inline void finish_launch(const char* what, void* stream) {
 }
 
 inline bool universal_fused_act_enabled() {
-    const char* e = std::getenv("STRATA_UNIVERSAL_FUSED_ACT");
-    if (!e || !e[0]) return false;
-    auto eq_ci = [](const char* a, const char* b) {
-        for (; *a && *b; ++a, ++b) {
-            const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a + ('a' - 'A')) : *a;
-            if (ca != *b) return false;
-        }
-        return *a == '\0' && *b == '\0';
-    };
-    return eq_ci(e, "1") || eq_ci(e, "true") || eq_ci(e, "yes") || eq_ci(e, "on");
+    static const bool s_on = [] {
+        const char* e = std::getenv("STRATA_UNIVERSAL_FUSED_ACT");
+        if (!e || !e[0]) return false;
+        auto eq_ci = [](const char* a, const char* b) {
+            for (; *a && *b; ++a, ++b) {
+                const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a + ('a' - 'A')) : *a;
+                if (ca != *b) return false;
+            }
+            return *a == '\0' && *b == '\0';
+        };
+        return eq_ci(e, "1") || eq_ci(e, "true") || eq_ci(e, "yes") || eq_ci(e, "on");
+    }();
+    return s_on;
 }
 
 __global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
@@ -806,8 +809,11 @@ void copy_swift_verify_packet(int rows, int pitch, int32_t* tok, const int32_t* 
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
     if (n <= 0 || copies == nullptr) return;
     if (n > 8) { std::fprintf(stderr, "copy_from_mapped_multi: at most 8 copies\n"); std::exit(1); }
-    const char* multi_e = std::getenv("STRATA_MTP_MULTI_COPY");
-    if (multi_e != nullptr && multi_e[0] == '0') {
+    static const bool s_disable_multi = [] {
+        const char* multi_e = std::getenv("STRATA_MTP_MULTI_COPY");
+        return multi_e != nullptr && multi_e[0] == '0';
+    }();
+    if (s_disable_multi) {
         for (int i = 0; i < n; ++i) {
             const MappedCopy& c = copies[i];
             if (c.words > 1024 && is_aligned_f4(c.dst, c.src, c.words))
@@ -828,8 +834,11 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
         if (grid.total - start > widest) widest = grid.total - start;
     }
     if (!grid.total) return;
-    const char* packed = std::getenv("STRATA_MTP_MULTI_COPY_PACK_GRID");
-    if (packed && packed[0] == '1' && packed[1] == '\0') {
+    static const bool s_packed = [] {
+        const char* packed = std::getenv("STRATA_MTP_MULTI_COPY_PACK_GRID");
+        return packed != nullptr && packed[0] == '1' && packed[1] == '\0';
+    }();
+    if (s_packed) {
         int64_t most = 0;
         for (int i = 0; i < n; ++i)
             if (copies[i].words > most) most = copies[i].words;

@@ -139,7 +139,7 @@ const PATH_FIELD_SPECS: readonly PathFieldSpec[] = [
     flag: '--model',
     placeholder: '「ファイル選択...」で選択（手入力不要）',
     dialogTitle: 'モデルファイルを選択（.gguf / .mix）',
-    extensions: ['.gguf', '.mix', '.safetensors'],
+    extensions: ['.gguf', '.mix', '.mix1', '.safetensors'],
   },
   {
     key: 'mixPath',
@@ -148,7 +148,7 @@ const PATH_FIELD_SPECS: readonly PathFieldSpec[] = [
     flag: '--mix',
     placeholder: '「ファイル選択...」で選択（手入力不要）',
     dialogTitle: 'Mix ファイルを選択（.mix）',
-    extensions: ['.mix'],
+    extensions: ['.mix', '.mix1'],
   },
   {
     key: 'plePath',
@@ -166,7 +166,7 @@ const PATH_FIELD_SPECS: readonly PathFieldSpec[] = [
     flag: '--drafter',
     placeholder: '「ファイル選択...」で選択（任意）',
     dialogTitle: 'Drafter モデルファイルを選択',
-    extensions: ['.gguf', '.mix', '.bin'],
+    extensions: ['.gguf', '.mix', '.mix1', '.bin'],
   },
 ] as const;
 

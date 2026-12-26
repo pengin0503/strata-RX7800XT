@@ -96,7 +96,7 @@
                         const char* ovr_path = run_dbg_route_ovr_path;
                         if (feat_path != nullptr || ovr_path != nullptr) {
                             static std::FILE* ff = feat_path ? std::fopen(feat_path, "wb") : nullptr;
-                            const std::vector<bool> featl = [] {
+                            static const std::vector<bool> featl = [] {
                                 std::vector<bool> r(64, false);
                                 const char* e = std::getenv("STRATA_DBG_FEAT_LAYERS");
                                 std::string s = e ? e : "3,4,15,16,27,28,39,40";

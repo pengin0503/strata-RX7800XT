@@ -383,6 +383,9 @@ class RadixPrefixCache {
       return false;
     }
 
+    if (victim.edge_tokens.size() < cfg_.page_tokens) {
+      return false;
+    }
     lru_remove(victim_id);
     const NodeId parent_id = victim.parent;
     const uint64_t key =

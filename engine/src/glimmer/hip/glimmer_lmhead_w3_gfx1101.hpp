@@ -60,15 +60,20 @@ inline bool lmhead_w3_parse_env(const char* val) noexcept {
 }
 
 inline bool lmhead_w3_enabled() noexcept {
-  return lmhead_w3_parse_env(std::getenv("STRATA_GLIMMER_LMHEAD_W3"));
+  static const bool enabled =
+      lmhead_w3_parse_env(std::getenv("STRATA_GLIMMER_LMHEAD_W3"));
+  return enabled;
 }
 
 // Wave s11p53: opt-in non-temporal weight streaming for 750 MiB LM-Head (default: OFF).
 inline constexpr bool kDefaultLmheadW3NtWeights = false;
 inline bool lmhead_w3_nt_weights_enabled() noexcept {
-  const char* v = std::getenv("STRATA_GLIMMER_LMHEAD_W3_NT");
-  if (v == nullptr) return kDefaultLmheadW3NtWeights;
-  return lmhead_w3_parse_env(v);
+  static const bool enabled = []() noexcept {
+    const char* v = std::getenv("STRATA_GLIMMER_LMHEAD_W3_NT");
+    if (v == nullptr) return kDefaultLmheadW3NtWeights;
+    return lmhead_w3_parse_env(v);
+  }();
+  return enabled;
 }
 
 // --- Architectural / Sizing Constants ---
@@ -147,7 +152,14 @@ LMW3_HD inline float sanitize_logit_w3(float x) noexcept {
 LMW3_HD inline float apply_softcap_f32(float x, float softcap) noexcept {
   const float sx = sanitize_logit_w3(x);
   if (softcap > 0.0f && std::isfinite(softcap)) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float z = sx / softcap;
+    const float az = fabsf(z);
+    const float t = exp2f(-2.8853900817779268f * az);
+    return softcap * ((az < 0.004f) ? z : copysignf((1.0f - t) / (1.0f + t), z));
+#else
     return softcap * tanhf(sx / softcap);
+#endif
   }
   return sx;
 }

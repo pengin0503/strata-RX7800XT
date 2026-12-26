@@ -263,6 +263,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
                     up_err = m.up_ring.direct(m.ident_table, ident.data(), bytes, m.cs);
                 }
                 if (up_err != hipSuccess) {
+                    if (m.cs && hipStreamQuery(m.cs) == hipErrorNotReady)
+                        (void) hipStreamSynchronize(m.cs);
                     (void) hipFree(m.ident_table);
                     m.ident_table = nullptr;
                     (void) hipGetLastError();

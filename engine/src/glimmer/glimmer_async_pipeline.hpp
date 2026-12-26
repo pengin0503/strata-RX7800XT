@@ -564,6 +564,14 @@ class DualStreamAsyncPipeline {
   }
 
   void shutdown() noexcept {
+#ifdef STRATA_ENABLE_HIP
+    if (compute_stream_.get() != nullptr) {
+      (void)hipStreamSynchronize(compute_stream_.get());
+    }
+    if (dma_stream_.get() != nullptr) {
+      (void)hipStreamSynchronize(dma_stream_.get());
+    }
+#endif
     for (auto& s : lora_slots_) {
       s.ready_event.reset();
       s.consumed_event.reset();
@@ -765,6 +773,10 @@ class DualStreamAsyncPipeline {
 
 #ifdef STRATA_ENABLE_HIP
     if (slot.host_pinned.data() != nullptr && slot.device_state.data() != nullptr) {
+      if (slot.ready_event.is_recorded() &&
+          hipEventSynchronize(slot.ready_event.get()) != hipSuccess) {
+        return false;
+      }
       std::memcpy(slot.host_pinned.data(), &payload, sizeof(RingStatePayload));
       if (hipMemcpyAsync(slot.device_state.data(), slot.host_pinned.data(),
                          sizeof(RingStatePayload), hipMemcpyHostToDevice,

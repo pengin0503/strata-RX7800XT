@@ -43,23 +43,25 @@ struct OskarKivi2BitConfig {
     static_assert(kFixedSubtotalMiB + kGlobalKvCapMiB <= kHeadlessVramMiB);
 };
 
-// Option A (recommended): G=64 symmetric, FP16 scale, 2.25 bpw (18 B / 64 elems)
-struct alignas(4) KChannelGroup64 {
-    uint32_t q[4]{};   // 16 B: 64 x 2-bit codes (16 tokens/word x 4 words)
+// Option A (recommended): G=64 symmetric, FP16 scale, true 2.25 bpw (18 B / 64 elems, zero tail pad)
+struct alignas(2) KChannelGroup64 {
+    uint16_t q[8]{};    // 16 B: 64 x 2-bit codes (8 tokens/u16 x 8)
     uint16_t scale_h{}; //  2 B: IEEE-754 fp16 symmetric scale
 };
+static_assert(sizeof(KChannelGroup64) == 18u);
 
-struct alignas(4) VTokenGroup64 {
-    uint32_t q[4]{};   // 16 B: 64 x 2-bit codes (16 dims/word x 4 words)
+struct alignas(2) VTokenGroup64 {
+    uint16_t q[8]{};    // 16 B: 64 x 2-bit codes (8 dims/u16 x 8)
     uint16_t scale_h{}; //  2 B: IEEE-754 fp16 symmetric scale
 };
+static_assert(sizeof(VTokenGroup64) == 18u);
 
-// Option B: G=32 symmetric, FP8 (E4M3) scale, 2.25 bpw (9 B / 32 elems)
+// Option B: G=32 symmetric, FP8 (E4M3) scale, true 2.25 bpw (9 B / 32 elems, zero tail pad)
 struct KChannelGroup32Fp8 {
-    uint32_t q[2]{};   // 8 B: 32 x 2-bit codes
-    uint8_t  scale_e4{};
+    uint8_t q[8]{};     // 8 B: 32 x 2-bit codes (4 elems/byte x 8)
+    uint8_t scale_e4{};
 };
-static_assert(sizeof(KChannelGroup32Fp8) == 12 || sizeof(KChannelGroup32Fp8) == 9);
+static_assert(sizeof(KChannelGroup32Fp8) == 9u);
 
 // Planar VRAM descriptor for ONE global layer's K (or V) buffer (64 B aligned)
 struct alignas(64) GlobalKvLayer2BitDesc {
@@ -281,7 +283,7 @@ inline void fwht_128_inplace(std::span<float, 128> x) noexcept {
     }
     if (max_abs == 0.0f) {
         out.scale_h = 0u;
-        for (uint32_t& w : out.q) w = 0xAAAAAAAAu;
+        for (uint16_t& w : out.q) w = 0xAAAAu;
         return out;
     }
     const float s = std::min(max_abs / 1.5f, 65504.0f);
@@ -293,7 +295,7 @@ inline void fwht_128_inplace(std::span<float, 128> x) noexcept {
         const int qi = (s_q > 0.0f)
             ? std::clamp(static_cast<int>(std::lrintf(xv * inv_s + 1.5f)), 0, 3)
             : 2;
-        out.q[i >> 4] |= (static_cast<uint32_t>(qi) << (2u * (i & 15u)));
+        out.q[i >> 3] |= static_cast<uint16_t>(static_cast<uint32_t>(qi) << (2u * (i & 7u)));
     }
     return out;
 }
@@ -301,7 +303,7 @@ inline void fwht_128_inplace(std::span<float, 128> x) noexcept {
 inline void unpack_2bit_group64(const KChannelGroup64& grp, std::span<float, 64> out) noexcept {
     const float s = f16_bits_to_f32(grp.scale_h);
     for (uint32_t i = 0; i < 64u; ++i) {
-        const uint32_t q = (grp.q[i >> 4] >> (2u * (i & 15u))) & 0x3u;
+        const uint32_t q = (static_cast<uint32_t>(grp.q[i >> 3]) >> (2u * (i & 7u))) & 0x3u;
         out[i] = (static_cast<float>(q) - 1.5f) * s;
     }
 }

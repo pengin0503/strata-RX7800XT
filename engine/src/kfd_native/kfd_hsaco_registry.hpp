@@ -54,9 +54,15 @@ public:
             return make_error(KfdErrc::VaArenaExhausted, 0, "KernargArena exhausted");
         }
         auto* dst = static_cast<uint8_t*>(buf_.host_ptr) + off;
-        std::memset(dst, 0, total);
         std::memcpy(dst, &explicit_args, sizeof(ExplicitArgsT));
+        if (imp_off > sizeof(ExplicitArgsT)) {
+            std::memset(dst + sizeof(ExplicitArgsT), 0, imp_off - sizeof(ExplicitArgsT));
+        }
         std::memcpy(dst + imp_off, &implicit_args, sizeof(elf::Cov5ImplicitArgs));
+        const uint64_t end_off = imp_off + sizeof(elf::Cov5ImplicitArgs);
+        if (total > end_off) {
+            std::memset(dst + end_off, 0, total - end_off);
+        }
         cursor_ = off + total;
         return PackedArg{
             .gpu_va  = buf_.gpu_va + off,
@@ -90,7 +96,9 @@ public:
         }
         std::vector<uint8_t> elf_bytes(static_cast<size_t>(sz));
         ifs.seekg(0, std::ios::beg);
-        ifs.read(reinterpret_cast<char*>(elf_bytes.data()), sz);
+        if (!ifs.read(reinterpret_cast<char*>(elf_bytes.data()), sz) || ifs.gcount() != sz) {
+            return make_error(KfdErrc::ElfInvalid, errno, "Short read on .hsaco: " + hsaco_path);
+        }
 
         KfdBuffer code_buf{};
         auto loaded = elf::load_hsaco_pt_load(
@@ -101,7 +109,10 @@ public:
                 code_buf = *b;
                 return {code_buf.gpu_va, static_cast<uint8_t*>(code_buf.host_ptr)};
             });
-        if (!loaded) return Unexpected(loaded.error());
+        if (!loaded) {
+            if (code_buf.gpu_va != 0ull) drv.free_buffer(code_buf);
+            return Unexpected(loaded.error());
+        }
 
         auto kernels = elf::resolve_hsaco_kernels(
             elf_bytes, *loaded, drv.topology().requires_rsrc1_priv_workaround());
@@ -164,7 +175,7 @@ public:
         if (rk.private_segment_fixed_size != 0u) {
             return make_error(KfdErrc::ScratchNonZero, 0, "Refusing to dispatch kernel with non-zero scratch spill");
         }
-        if (rk.group_segment_fixed_size + dynamic_lds_bytes > abi::kGfx1101LdsMaxBytes) {
+        if (static_cast<uint64_t>(rk.group_segment_fixed_size) + static_cast<uint64_t>(dynamic_lds_bytes) > abi::kGfx1101LdsMaxBytes) {
             return make_error(KfdErrc::LdsExceeded, 0, "Dynamic + static LDS exceeds 64 KiB");
         }
         elf::Cov5ImplicitArgs imp{};

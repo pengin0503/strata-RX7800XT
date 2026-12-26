@@ -83,9 +83,11 @@ static_assert(kKvFp8Enabled == 0, "STRATA_KV_FP8 must remain 0");
 
 // --- Opt-in Runtime Flag (default 0) ----------------------------------------
 inline bool is_global_q8_w3_enabled() {
-  const char* env = std::getenv("STRATA_GLIMMER_GLOBAL_Q8_W3");
-  if (env == nullptr || env[0] == '\0') return false;
-  return std::strcmp(env, "1") == 0;
+  static const bool s_enabled = []() noexcept {
+    const char* env = std::getenv("STRATA_GLIMMER_GLOBAL_Q8_W3");
+    return (env != nullptr && env[0] == '1' && env[1] == '\0');
+  }();
+  return s_enabled;
 }
 
 // --- Pre-Allocated Workspace Sizing Helpers (zero hipMalloc) ----------------

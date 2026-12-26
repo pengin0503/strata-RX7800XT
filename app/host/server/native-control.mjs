@@ -414,7 +414,11 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     let mine = captureUserArgs(base0); const asked = cleared ? null : reserveChoice({ ...base0, [USER_KEY]: mine }, snapshot.hardware, values0).asked;
     if (asked !== null) mine = setUserFlag(mine, '--vram-reserve-mib', asked);
     const resources = args.resourceProfile ? resourceSettings({ ...base0, [USER_KEY]: mine, vision }, snapshot.hardware, args.resourceProfile, modelArena(args.model), values0) : null;
-    const cfg = { ...config, ...visionPreferences, ...(args.contextChosen===true?{ui_context_chosen:true}:{}), ...(resources ? { ...resources, ui_resource_profile: args.resourceProfile } : {}), host: '127.0.0.1', open_browser: false, ...validateNativeSettings(args.values ?? {}), vision };
+    const validated = validateNativeSettings(args.values ?? {});
+    const cfg = { ...config, ...visionPreferences, ...(args.contextChosen===true?{ui_context_chosen:true}:{}), ...(resources ? { ...resources, ui_resource_profile: args.resourceProfile } : {}), host: '127.0.0.1', open_browser: false, ...validated, vision };
+    if (Array.isArray(resources?.args) && Array.isArray(validated?.args)) {
+      cfg.args = mergeUserArgs(resources.args, validated.args);
+    }
     const nativeEp = isHy4(cfg)||isInkling(cfg);
     applyGpuSelection(cfg, args, config, snapshot, nativeEp);
     if (mine.length) { cfg.args = mergeUserArgs(cfg.args ?? [], mine); cfg[USER_KEY] = mine; } else delete cfg[USER_KEY];

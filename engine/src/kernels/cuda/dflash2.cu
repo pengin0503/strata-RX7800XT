@@ -51,22 +51,30 @@ inline int df2_parse_env_int(const char* name, int def) noexcept {
 }
 
 inline int df2_env_gemm4() noexcept {
-    return df2_parse_env_int("STRATA_DF2_GEMM4", 0);
+    static const int v = df2_parse_env_int("STRATA_DF2_GEMM4", 0);
+    return v;
 }
 
 inline int df2_env_gemm() noexcept {
-    return df2_parse_env_int("STRATA_DF2_GEMM", 1);
+    static const int v = df2_parse_env_int("STRATA_DF2_GEMM", 1);
+    return v;
 }
 
 #if !defined(__HIPCC__)
 inline bool df2_env_attn_tc_ok() noexcept {
-    const char* e = std::getenv("STRATA_DF2_ATTN_TC");
-    return !(e && e[0] == '0');
+    static const bool v = []() {
+        const char* e = std::getenv("STRATA_DF2_ATTN_TC");
+        return !(e && e[0] == '0');
+    }();
+    return v;
 }
 
 inline bool df2_env_gemm_tc_ok() noexcept {
-    const char* e = std::getenv("STRATA_DF2_GEMM_TC");
-    return e != nullptr && e[0] != '\0' && e[0] != '0';
+    static const bool v = []() {
+        const char* e = std::getenv("STRATA_DF2_GEMM_TC");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return v;
 }
 #endif
 
@@ -646,14 +654,15 @@ __global__ void __launch_bounds__(256) select_kernel(const float* __restrict__ h
             df2_topk_step<4>(bv, bj);
             df2_topk_step<2>(bv, bj);
             df2_topk_step<1>(bv, bj);
-            float z = tid < kDf2TopK ? __expf(sj - bv) : 0.0f;
+            float z = (tid < kDf2TopK && isfinite(sj) && isfinite(bv)) ? __expf(sj - bv) : 0.0f;
             z += df2_xmov_f32<8>(z);
             z += df2_xmov_f32<4>(z);
             z += df2_xmov_f32<2>(z);
             z += df2_xmov_f32<1>(z);
             if (tid == 0) {
-                out_tok[i] = tok[(size_t) i * kDf2TopK + bj];
-                out_prob[i] = 1.0f / z;
+                const int safe_bj = (bj >= 0 && bj < kDf2TopK) ? bj : 0;
+                out_tok[i] = tok[(size_t) i * kDf2TopK + safe_bj];
+                out_prob[i] = (z > 0.0f && isfinite(z)) ? (1.0f / z) : 0.0f;
                 prev = out_tok[i];
             }
         }

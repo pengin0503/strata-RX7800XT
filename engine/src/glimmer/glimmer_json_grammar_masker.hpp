@@ -114,13 +114,10 @@ struct VocabBitmask202k {
       return false;
     }
 #if STRATA_JSON_MASK_HAS_EXT_WAVE2
-    // Strict-aliasing-safe split from 64-bit words to 32-bit words for XGrammar 3-way mask apply.
-    std::array<uint32_t, kBitmaskWords * 2U> words32{};
+    // Little-endian x86_64 fast copy avoiding 25 KB zero-init + scalar split per token.
+    std::array<uint32_t, kBitmaskWords * 2U> words32;
     const size_t n_u64 = std::min<size_t>(kBitmaskWords, (n + 63U) >> 6U);
-    for (size_t wi = 0U; wi < n_u64; ++wi) {
-      words32[wi * 2U] = static_cast<uint32_t>(words[wi] & 0xFFFFFFFFULL);
-      words32[wi * 2U + 1U] = static_cast<uint32_t>(words[wi] >> 32U);
-    }
+    std::memcpy(words32.data(), words.data(), n_u64 * sizeof(uint64_t));
     strata::core::ext_wave2::apply_uint32_bitmask_3way(logits.data(), words32.data(), n);
     return true;
 #else

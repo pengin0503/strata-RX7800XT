@@ -93,7 +93,7 @@ struct GpuTopology {
     IpVersion nbif{};
 
     [[nodiscard]] constexpr uint32_t cu_count() const noexcept {
-        return simd_count / simd_per_cu / (num_xcc ? num_xcc : 1u);
+        return simd_count / (simd_per_cu ? simd_per_cu : 1u) / (num_xcc ? num_xcc : 1u);
     }
     [[nodiscard]] constexpr uint32_t waves_per_cu() const noexcept {
         return max_waves_per_simd * simd_per_cu;

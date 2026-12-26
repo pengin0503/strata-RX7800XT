@@ -243,22 +243,50 @@
                                 const int64_t fo0 = m.off[(size_t) e], fne = m.cnt[(size_t) e];
                                 if (fewrows_takes(fr_env, !use_mmq, lay.native, had_gu || had_d, fne)) {
                                     const auto& f = lay.fmt[(size_t) l];
-                                    if (m.fr_xq == nullptr || m.fr_rec == nullptr || m.fr_scr == nullptr || m.fr_xq_rows < T) {
-                                        if (m.fr_xq != nullptr) {
-                                            (void) cudaFree(m.fr_xq);
-                                            m.fr_xq = nullptr;
-                                        }
-                                        m.fr_xq_rows = 0;
+                                    const bool need_xq = (m.fr_xq == nullptr || m.fr_xq_rows < T);
+                                    const bool need_rec = (m.fr_rec == nullptr);
+                                    const bool need_scr = (m.fr_scr == nullptr);
+                                    if (need_xq || need_rec || need_scr) {
+                                        bool alloc_xq = false, alloc_rec = false, alloc_scr = false;
+                                        void* new_xq = m.fr_xq;
+                                        uint8_t* new_rec = m.fr_rec;
+                                        void* new_scr = m.fr_scr;
                                         const size_t xb = (size_t) T * (((size_t) N + 31u) / 32u) * 36u;
-                                        if (cudaMalloc(&m.fr_xq, xb) != cudaSuccess ||
-                                            (m.fr_rec == nullptr && cudaMalloc((void**) &m.fr_rec, (size_t) m.g->n_expert * kFewRowsRecBytes) != cudaSuccess) ||
-                                            (m.fr_scr == nullptr && cudaMalloc(&m.fr_scr, strata::kernels::native_expert_scratch_bytes(kFewRows, f.n_ff)) != cudaSuccess)) {
+                                        bool ok = true;
+                                        if (need_xq) {
+                                            new_xq = nullptr;
+                                            ok = (cudaMalloc(&new_xq, xb) == cudaSuccess);
+                                            alloc_xq = ok;
+                                        }
+                                        if (ok && need_rec) {
+                                            new_rec = nullptr;
+                                            ok = (cudaMalloc((void**) &new_rec, (size_t) m.g->n_expert * kFewRowsRecBytes) == cudaSuccess);
+                                            alloc_rec = ok;
+                                        }
+                                        if (ok && need_scr) {
+                                            new_scr = nullptr;
+                                            ok = (cudaMalloc(&new_scr, strata::kernels::native_expert_scratch_bytes(kFewRows, f.n_ff)) == cudaSuccess);
+                                            alloc_scr = ok;
+                                        }
+                                        if (!ok) {
                                             (void) cudaGetLastError();
+                                            if (alloc_xq) (void) cudaFree(new_xq);
+                                            if (alloc_rec) (void) cudaFree(new_rec);
+                                            if (alloc_scr) (void) cudaFree(new_scr);
                                             err = "prefill: few-row experts: no memory";
                                             return false;
                                         }
-                                        m.fr_xq_rows = T;
-                                        fr_q_done = false;
+                                        if (need_xq) {
+                                            if (m.fr_xq != nullptr) {
+                                                (void) cudaStreamSynchronize(m.cs);
+                                                (void) cudaFree(m.fr_xq);
+                                            }
+                                            m.fr_xq = new_xq;
+                                            m.fr_xq_rows = T;
+                                            fr_q_done = false;
+                                        }
+                                        if (need_rec) m.fr_rec = new_rec;
+                                        if (need_scr) m.fr_scr = new_scr;
                                     }
                                     if (!fr_q_done) {   // the layer's T rows as q8_1, once
                                         strata::kernels::quantize_q8_1_rows(m.mixed, T, N, m.fr_xq, m.cs);

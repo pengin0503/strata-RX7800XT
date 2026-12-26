@@ -347,6 +347,14 @@ class GlimmerHipBackend final : public runtime::IGlimmerBackend {
   }
 
   void release_resources() noexcept {
+#ifdef STRATA_ENABLE_HIP
+    if (compute_stream_ != nullptr) {
+      (void)hipStreamSynchronize(compute_stream_);
+    }
+    if (h2d_stream_ != nullptr) {
+      (void)hipStreamSynchronize(h2d_stream_);
+    }
+#endif
     destroy_graph_pool();
 #ifdef STRATA_ENABLE_HIP
     if (d_state_block_ != nullptr) {

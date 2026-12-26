@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Gemma 4 (26B-A4B MoE / 12B Unified / 31B Dense / E4B) & Gemma 5 Future-Proofing Profile Tool
-for AMD RX 7800 XT (gfx1101, 14.50 GiB safe HIP cap) + 32 GB DDR5 (Zero SSD I/O).
+for AMD RX 7800 XT (gfx1101, 15.50 GiB headless ROCm 10.2 cap) + 32 GB DDR5 (Zero SSD I/O).
 
 Provides:
   1. Exact per-layer SWA (512/1024) + Global (head_dim=512, K=V, p-RoPE=0.25) KV cache planner
@@ -21,8 +21,8 @@ import math
 from dataclasses import dataclass
 from typing import Dict, List, Sequence, Tuple
 
-SAFE_HIP_CAP_GIB = 14.50
-PARTIAL_PIN_GIB = 13.42
+SAFE_HIP_CAP_GIB = 15.50
+PARTIAL_PIN_GIB = 14.42
 USABLE_RAM_GIB = 25.50
 
 KV_BYTES_PER_ELEM: Dict[str, float] = {

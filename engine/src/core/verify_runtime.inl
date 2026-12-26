@@ -80,7 +80,7 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) { strata::core::flag_r
 void Verifier::raise_flag_b_ordered(uint32_t want, bool new_upload) {
     FlagSet& fs = flag_sets_[(want - 1) % (sizeof flag_sets_ / sizeof flag_sets_[0])];
 #if defined(__linux__) && defined(STRATA_USE_HIP)
-    const bool fast = verify_env_eq_one("STRATA_FLAG_B_COMPLETION");
+    static const bool fast = verify_env_eq_one("STRATA_FLAG_B_COMPLETION");
     auto* completion = fast ? &flag_completion_ : nullptr;
 #else
     auto* completion = static_cast<strata::core::FlagCompletion*>(nullptr);
@@ -233,7 +233,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
     // STRATA_FORCE_FAULT=<m>:<bias> (test only, off by default, no output): adds <bias> to the logit of every token id divisible by <m>
     // before the rows are scored, so the token-forcing checker (tools/force_check.py) can be shown to reject a faulty build
     {
-        const std::pair<int64_t, float> fault = [] {
+        static const std::pair<int64_t, float> fault = [] {
             const char* v = std::getenv("STRATA_FORCE_FAULT");
             long long m = 0;
             float b = 0.0f;
@@ -249,7 +249,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
                 }
     }
     // Read once per window. K=1 can reuse the argmax without a vocabulary sort.
-    const int topk = verify_env_int_clamped("STRATA_LOGPOS_TOPK", 0, 0, 256);
+    static const int topk = verify_env_int_clamped("STRATA_LOGPOS_TOPK", 0, 0, 256);
     return detail::write_logprob_rows(h, n_vocab_, targets, T, pos0, extra_id, topk, out, err);
 }
 
@@ -316,8 +316,9 @@ bool Verifier::commit(int n_keep, std::string& err) {
         };
         static std::mutex ct_mu;
         static std::map<int, CommitTiming> ct_by_dev;
+        static const bool commit_timing = verify_env_starts_with_one("STRATA_COMMIT_TIMING");
         cudaError_t le = cudaSuccess;
-        if (!verify_env_starts_with_one("STRATA_COMMIT_TIMING")) {
+        if (!commit_timing) {
             if (commit_exec_ == nullptr) { err = "verify: commit graph not captured"; return false; }
             le = cudaGraphLaunch(commit_exec_, cs_);
         } else {

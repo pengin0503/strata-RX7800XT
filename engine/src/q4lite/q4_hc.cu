@@ -102,7 +102,13 @@ void run_split2_w32(const int8_t* q_down, const float* e_down, int rank, const i
 
 }  // namespace
 
+namespace {
+std::atomic<uint32_t> g_hc_env_cache{0u};
+}  // namespace
+
 uint32_t hc_resolve_env_flags() {
+    const uint32_t cached = g_hc_env_cache.load(std::memory_order_acquire);
+    if ((cached & kHcEnvValid) != 0u) return cached;
     uint32_t flags = kHcEnvValid;
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     if (env_is_one("STRATA_Q4_HC_WAVE32_FUSE")) {
@@ -121,6 +127,7 @@ uint32_t hc_resolve_env_flags() {
         if (cudaGetDevice(&dev) != cudaSuccess || hc_dev_is_sm75_plus(dev)) flags |= kHcEnvTwoLaunch;
     }
 #endif
+    g_hc_env_cache.store(flags, std::memory_order_release);
     return flags;
 }
 
@@ -131,15 +138,7 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
     const uint32_t flags = (env_flags & kHcEnvValid) ? env_flags : hc_resolve_env_flags();
     const bool fuse_xr = (xr != nullptr) && ((D & 127) == 0);
     const float inv_hc = 1.0f / static_cast<float>(hc);
-#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
-    const bool w7_hc_eligible =
-        strata::kernels::swift_w7_kq_gr_bridge::w7_gr_hc_bridge_eligible(D, hc, rank, N);
-    const uint32_t w8_11_hc_mask = strata::swift_bridge::w8_to_w11_active_mask();
-    const bool w11_deferred_hc_on =
-        (w8_11_hc_mask & (1u << strata::swift_bridge::kW11DeferredMoeHcQsa)) != 0u;
-    (void) w7_hc_eligible;
-    (void) w11_deferred_hc_on;
-#endif
+    // Removed dead W7/W8-W11 bridge queries on per-layer hc_read_fused hot path.
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     if ((flags & kHcEnvWave32) && hc == 4 && D == 2048 && rank == 256 &&
         is_aligned16(h) && is_aligned16(norm_w) && is_aligned16(t) && is_aligned16(x) &&

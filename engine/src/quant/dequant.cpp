@@ -410,7 +410,8 @@ void dequant_iq2_xxs(const block_iq2_xxs* STRATA_RESTRICT x, float* STRATA_RESTR
     const uint8_t* aux8 = reinterpret_cast<const uint8_t*>(aux32);
 
     for (int64_t i = 0; i < nb; ++i) {
-        const float d = fp16_to_fp32(x[i].d);
+        const float d_raw = fp16_to_fp32(x[i].d);
+        const float d = std::isfinite(d_raw) ? d_raw : 0.0f;
         for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
             std::memcpy(aux32, x[i].qs + 4 * ib32, 2 * sizeof(uint32_t));
             const float db = d * (0.5f + (aux32[1] >> 28)) * 0.25f;
@@ -429,7 +430,8 @@ void dequant_iq2_xs(const block_iq2_xs* STRATA_RESTRICT x, float* STRATA_RESTRIC
 
     float db[2];
     for (int64_t i = 0; i < nb; ++i) {
-        const float d = fp16_to_fp32(x[i].d);
+        const float d_raw = fp16_to_fp32(x[i].d);
+        const float d = std::isfinite(d_raw) ? d_raw : 0.0f;
         for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
             db[0] = d * (0.5f + (x[i].scales[ib32] & 0xf)) * 0.25f;
             db[1] = d * (0.5f + (x[i].scales[ib32] >>  4)) * 0.25f;
@@ -448,7 +450,8 @@ void dequant_iq2_s(const block_iq2_s* STRATA_RESTRICT x, float* STRATA_RESTRICT 
 
     float db[2];
     for (int64_t i = 0; i < nb; ++i) {
-        const float d = fp16_to_fp32(x[i].d);
+        const float d_raw = fp16_to_fp32(x[i].d);
+        const float d = std::isfinite(d_raw) ? d_raw : 0.0f;
         const uint8_t* qs = x[i].qs;
         const uint8_t* qh = x[i].qh;
         const uint8_t* signs = qs + QK_K / 8;
@@ -534,7 +537,8 @@ void dequant_iq1_s(const block_iq1_s* STRATA_RESTRICT x, float* STRATA_RESTRICT 
     STRATA_DEQUANT_GUARD(QK_K);
 
     for (int64_t i = 0; i < nb; ++i) {
-        const float d = fp16_to_fp32(x[i].d);
+        const float d_raw = fp16_to_fp32(x[i].d);
+        const float d = std::isfinite(d_raw) ? d_raw : 0.0f;
         const uint8_t*  qs = x[i].qs;
         const uint16_t* qh = x[i].qh;
 
@@ -565,7 +569,8 @@ void dequant_iq1_m(const block_iq1_m* STRATA_RESTRICT x, float* STRATA_RESTRICT 
         const uint16_t scale_u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
         ggml_half scale_f16{};
         std::memcpy(&scale_f16, &scale_u16, sizeof(scale_f16));
-        const float d = fp16_to_fp32(scale_f16);
+        const float d_raw = fp16_to_fp32(scale_f16);
+        const float d = std::isfinite(d_raw) ? d_raw : 0.0f;
 
         const uint8_t* qs = x[i].qs;
         const uint8_t* qh = x[i].qh;

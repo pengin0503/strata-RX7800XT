@@ -238,9 +238,17 @@ glimmer_asm_softmax_inplace_avx512:
     vshufps xmm1, xmm0, xmm0, 0x11
     vaddss xmm0, xmm0, xmm1
 
-    # inv_sum = 1.0f / sum
+    # inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f
+    vxorps xmm2, xmm2, xmm2
+    vucomiss xmm0, xmm2
+    jbe .Lsm_inv_zero
+    jp .Lsm_inv_zero
     vmovss xmm1, dword ptr [rip + .Lconst_one]
     vdivss xmm0, xmm1, xmm0
+    jmp .Lsm_inv_bcast
+.Lsm_inv_zero:
+    vxorps xmm0, xmm0, xmm0
+.Lsm_inv_bcast:
     vbroadcastss zmm15, xmm0        # zmm15 = inv_sum
 
     # --- Pass 3: multiply in-place by inv_sum ---

@@ -40,7 +40,7 @@ export function safeReadJson(path, fallback = {}) {
   }
 }
 
-const RX7800XT_DISPLAY_CAP_MIB = 15360;
+const RX7800XT_DISPLAY_CAP_MIB = 15872;
 const CAP_KEYS = ['STRATA_VRAM_CAP_MIB', 'STRATA_HIP_SAFE_CAP_MIB', 'STRATA_SAFE_HIP_CAP_MIB'];
 const CAP_KEYS_SET = new Set(CAP_KEYS);
 
@@ -148,6 +148,7 @@ export function linuxRocmEnv(baseEnv, { backend = null } = {}) {
     }
   }
   let rocm = typeof next.ROCM_PATH === 'string' && next.ROCM_PATH.trim() ? next.ROCM_PATH.trim() : '';
+  if (!rocm && cachedDirExists('/opt/rocm/core-10.2')) rocm = '/opt/rocm/core-10.2';
   if (!rocm && cachedDirExists('/opt/rocm')) rocm = '/opt/rocm';
   let cuda0 = null;
   let cudaExtra = null;
@@ -187,11 +188,11 @@ export function linuxRocmEnv(baseEnv, { backend = null } = {}) {
       if (set.has(dir)) return;
       set.add(dir);
       const current = typeof next[key] === 'string' ? next[key] : '';
-      next[key] = current ? `${current}${delimiter}${dir}` : dir;
+      next[key] = current ? `${dir}${delimiter}${current}` : dir;
     };
     if (rocm) {
-      ensureList('LD_LIBRARY_PATH', join(rocm, 'lib'));
       ensureList('LD_LIBRARY_PATH', join(rocm, 'lib64'));
+      ensureList('LD_LIBRARY_PATH', join(rocm, 'lib'));
       ensureList('PATH', join(rocm, 'bin'));
     }
     if (cuda0 !== null) {
@@ -337,13 +338,11 @@ export function spawnProgramProcess(spawnProcess, job, append, emit, command, ar
       delete job.process;
       fn(value);
     };
-    const opt = applyRx7800xtLinuxOptimizations({
-      args,
-      env: linuxRocmEnv({ ...process.env, PYTHONUNBUFFERED: '1', PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' }),
-    });
-    const proc = spawnProcess(command, opt.args, {
+    // Maintenance/setup scripts (e.g. setup.py --update) must NOT receive inference engine CLI flags.
+    const env = linuxRocmEnv({ ...process.env, PYTHONUNBUFFERED: '1', PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' });
+    const proc = spawnProcess(command, args, {
       cwd, windowsHide: true, detached: process.platform !== 'win32',
-      stdio: ['ignore', 'pipe', 'pipe'], env: opt.env,
+      stdio: ['ignore', 'pipe', 'pipe'], env,
     });
     job.process = proc;
     for (const stream of [proc.stdout, proc.stderr]) {

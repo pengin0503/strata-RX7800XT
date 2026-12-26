@@ -136,7 +136,8 @@ using Contract512x1 = RDNA3NormLaunchBoundsContract::Validator<512, 1, 64, 0u>;
 /// on gfx1101 device; exact IEEE-754 float expression on host.
 STRATA_W8_HD float rdna3_sigmoid_f32(float x) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    const float scaled = -x * kLog2e;
+    if (!isfinite(x)) return x > 0.0f ? 1.0f : 0.0f;
+    const float scaled = fminf(fmaxf(-x * kLog2e, -126.0f), 126.0f);
     float e = 0.0f;
     float r = 0.0f;
     asm volatile("v_exp_f32 %0, %1" : "=v"(e) : "v"(scaled));
@@ -144,7 +145,9 @@ STRATA_W8_HD float rdna3_sigmoid_f32(float x) noexcept {
     asm volatile("v_rcp_f32 %0, %1" : "=v"(r) : "v"(denom));
     return r;
 #else
-    return 1.0f / (1.0f + std::exp(-x));
+    if (!std::isfinite(x)) return x > 0.0f ? 1.0f : 0.0f;
+    const float neg_x = -x < -88.0f ? -88.0f : (-x > 88.0f ? 88.0f : -x);
+    return 1.0f / (1.0f + std::exp(neg_x));
 #endif
 }
 
@@ -152,7 +155,8 @@ STRATA_W8_HD float rdna3_sigmoid_f32(float x) noexcept {
 /// on gfx1101 device; exact IEEE-754 float expression on host.
 STRATA_W8_HD float rdna3_silu_f32(float x) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    const float scaled = -x * kLog2e;
+    if (!isfinite(x)) return 0.0f;
+    const float scaled = fminf(fmaxf(-x * kLog2e, -126.0f), 126.0f);
     float e = 0.0f;
     float r = 0.0f;
     asm volatile("v_exp_f32 %0, %1" : "=v"(e) : "v"(scaled));
@@ -160,7 +164,9 @@ STRATA_W8_HD float rdna3_silu_f32(float x) noexcept {
     asm volatile("v_rcp_f32 %0, %1" : "=v"(r) : "v"(denom));
     return x * r;
 #else
-    return x / (1.0f + std::exp(-x));
+    if (!std::isfinite(x)) return 0.0f;
+    const float neg_x = -x < -88.0f ? -88.0f : (-x > 88.0f ? 88.0f : -x);
+    return x / (1.0f + std::exp(neg_x));
 #endif
 }
 

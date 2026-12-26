@@ -97,10 +97,10 @@ struct SafetyReport {
 };
 
 struct ResidencyEstimate {
-    DisplayMode display_mode = DisplayMode::Display15360;
+    DisplayMode display_mode = DisplayMode::Headless15872;
     Df2HeadMode head_mode = Df2HeadMode::M1_K256;
     std::uint64_t ctx_tokens = kCtx32K;
-    std::uint64_t vram_cap_mib = kDisplaySafeCapMiB;
+    std::uint64_t vram_cap_mib = kHeadlessSafeCapMiB;
     std::uint64_t head_tenths_mib = kDf2HeadM1TenthsMiB;
     std::int64_t reclaimed_vs_m0_mib = kDf2ReclaimM1MiB;
     std::int64_t headless_bonus_mib = 0;
@@ -117,7 +117,7 @@ struct ResidencyEstimate {
 };
 
 struct PlanResult {
-    DisplayMode display_mode = DisplayMode::Display15360;
+    DisplayMode display_mode = DisplayMode::Headless15872;
     Df2HeadMode selected_head_mode = Df2HeadMode::M1_K256;
     WorkloadKind workload = WorkloadKind::DFlash2Spec;
     std::uint64_t ctx_tokens = kCtx32K;

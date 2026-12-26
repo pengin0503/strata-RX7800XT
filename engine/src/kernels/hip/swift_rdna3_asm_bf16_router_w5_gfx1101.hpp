@@ -81,7 +81,8 @@ inline bool env_disabled_value(const char* v) noexcept {
 }
 
 inline bool swift_asm_bf16_router_w5_enabled() noexcept {
-    return !env_disabled_value(std::getenv("STRATA_SWIFT_ASM_BF16_ROUTER_W5"));
+    static const bool cached = !env_disabled_value(std::getenv("STRATA_SWIFT_ASM_BF16_ROUTER_W5"));
+    return cached;
 }
 
 // ---------------------------------------------------------------------------

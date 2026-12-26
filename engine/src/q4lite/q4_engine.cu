@@ -552,9 +552,13 @@ void Q4Engine::reset() {
     I.ple_ctx[0] = I.ple_ctx[1] = m_ ? m_->cfg.eos_id : 248044;
     I.pre_valid = false;
     I.hint.clear();
-    if (I.ple_hist) cudaMemsetAsync(I.ple_hist, 0, sizeof(float) * m_->cfg.hcD() * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram, I.s);
+    if (I.ple_hist) {
+        const cudaError_t ce = cudaMemsetAsync(I.ple_hist, 0, sizeof(float) * m_->cfg.hcD() * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram, I.s);
+        if (ce != cudaSuccess) std::fprintf(stderr, "[q4_engine] reset cudaMemsetAsync failed: %s\n", cudaGetErrorString(ce));
+    }
     if (I.mix) { if (I.nslots > 1) I.mix->reset_slot(I.cur); else I.mix->reset(); }   // with batch slots: the current slot only
-    cudaStreamSynchronize(I.s);
+    const cudaError_t se = cudaStreamSynchronize(I.s);
+    if (se != cudaSuccess) std::fprintf(stderr, "[q4_engine] reset cudaStreamSynchronize failed: %s\n", cudaGetErrorString(se));
 }
 
 bool Q4Engine::mm_enabled() const { return p_ && p_->d_mrope != nullptr; }

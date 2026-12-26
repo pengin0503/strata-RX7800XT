@@ -519,17 +519,19 @@ public:
             ib.emit_intra_chain_barrier();
             // fc.weight: [H, 5*H] Q4_K * d_btaps_f16[L, 5*H] -> d_g_f32[L, H]
             if (L == kBlockSize) {
+                static_assert(offsetof(Df2GemmWmmaQ4kArgs, d_x_f16) == 8u,
+                              "Df2GemmWmmaQ4kArgs::d_x_f16 layout mismatch");
                 uint8_t* kp = arena.peek_next_host_ptr();
-                p_ctx16_btaps_va_ = reinterpret_cast<uint64_t*>(kp + 8u);
+                p_ctx16_btaps_va_ = reinterpret_cast<uint64_t*>(kp + offsetof(Df2GemmWmmaQ4kArgs, d_x_f16));
             }
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib, arena, drv, *k_q4k, static_cast<uint32_t>((H + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-                Df2GemmWmmaQ4kArgs{w_fc_, d_btaps_f16_va, d_g_f32, L, H, 5 * H, 1.0f, 0.0f});
+                Df2GemmWmmaQ4kArgs{w_fc_, d_btaps_f16_va, d_g_f32, L, H, 5 * H, 1.0f, 0.0f})) return false;
             ib.emit_intra_chain_barrier();
             // enc.output_norm -> d_g_f16[L, H]
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib, arena, drv, *k_rms_f16, static_cast<uint32_t>(L), 1u, 1u, 256u, 1u, 1u,
-                Df2RmsNormBatchedF16Args{d_g_f32, w_enc_norm_, 0ull, d_g_f16, H, kEps});
+                Df2RmsNormBatchedF16Args{d_g_f32, w_enc_norm_, 0ull, d_g_f16, H, kEps})) return false;
             ib.emit_intra_chain_barrier();
 
             // 5-layer K+V projections (all Q4_K, fused K+V via q4k_qkv_m16_kernel<true, 2, true, true>)
@@ -540,10 +542,10 @@ public:
                 const auto& lv = layers_[static_cast<size_t>(l)];
                 const uint64_t kl = d_ctx_k + static_cast<uint64_t>(l) * kv_stride_bytes;
                 const uint64_t vl = d_ctx_v + static_cast<uint64_t>(l) * kv_stride_bytes;
-                (void)HsacoRegistry::emit_kernel(
+                if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_q4k_qkv2, kv_grid, 1u, 1u, 64u, 1u, 1u,
                     Df2GemmWmmaQ4kQkvM16Args{
-                        0ull, lv.wk, lv.wv, d_g_f16, 0ull, kl, vl, L, 0, 1024, 1024, H});
+                        0ull, lv.wk, lv.wv, d_g_f16, 0ull, kl, vl, L, 0, 1024, 1024, H})) return false;
                 pod.k_in[l]   = kl;
                 pod.v_in[l]   = vl;
                 pod.k_norm[l] = lv.k_norm;
@@ -576,9 +578,9 @@ public:
             // Single 5-layer KV inject kernel; save host pointer to start_pos in GTT KernargArena!
             uint8_t* karg_base = arena.peek_next_host_ptr();
             out_start_pos_ptr = reinterpret_cast<int32_t*>(karg_base + offsetof(Df2InjectKv5LayersArgs, start_pos));
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib, arena, drv, *k_inj5, 8u, static_cast<uint32_t>(L), 5u, 64u, 1u, 1u,
-                Df2InjectKv5LayersArgs{pod, 0, kKvCap, /*is_neox=*/1, neg_log2_theta_div64, kEps});
+                Df2InjectKv5LayersArgs{pod, 0, kKvCap, /*is_neox=*/1, neg_log2_theta_div64, kEps})) return false;
             ib.finalize();
             return true;
         };
@@ -617,14 +619,14 @@ public:
         df2_prof_t0_ = dp_mark();
         uint32_t dp_cur = df2_prof_t0_;
         // Embed M=16 ([anchor, mask..mask]) using Target's IQ3_S token_embd (NO weightless norm for DFlash-2!)
-        (void)HsacoRegistry::emit_kernel(
+        if (!HsacoRegistry::emit_kernel(
             ib_draft_, arena, drv, *k_embd, kBlockSize, 1u, 1u, 256u, 1u, 1u,
-            Df2EmbdIq3sBatchedArgs{target_tok_embd_va, btoks_va, 0, 0, d_h, kBlockSize, H, /*apply_embd_norm=*/0, kEps});
+            Df2EmbdIq3sBatchedArgs{target_tok_embd_va, btoks_va, 0, 0, d_h, kBlockSize, H, /*apply_embd_norm=*/0, kEps})) return false;
         ib_draft_.emit_intra_chain_barrier();
         // Layer 0 attn_norm -> d_norm, d_norm_f16
-        (void)HsacoRegistry::emit_kernel(
+        if (!HsacoRegistry::emit_kernel(
             ib_draft_, arena, drv, *k_rms_f16, kBlockSize, 1u, 1u, 256u, 1u, 1u,
-            Df2RmsNormBatchedF16Args{d_h, layers_[0].attn_norm, d_norm, d_norm_f16, H, kEps});
+            Df2RmsNormBatchedF16Args{d_h, layers_[0].attn_norm, d_norm, d_norm_f16, H, kEps})) return false;
         ib_draft_.emit_intra_chain_barrier();
         { uint32_t t1 = dp_mark(); dp_rec("embd+norm0", dp_cur, t1); dp_cur = t1; }
 
@@ -634,55 +636,55 @@ public:
         for (int l = 0; l < kNumLayers; ++l) {
             const auto& lv = layers_[static_cast<size_t>(l)];
             // Attn conv_proj (BF16: Split-K=4 -> 104 WGs with 4-wave s_X LDS) + fused conv_s0_splitk
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((1664 + 63) / 64), 1u, bf16_sk, 128u, 1u, 1u,
-                Df2GemmWmmaBf16Args{lv.attn_conv_proj, d_norm_f16, (bf16_sk > 1u ? d_dyn_part : d_dyn), kBlockSize, 1664, H});
+                Df2GemmWmmaBf16Args{lv.attn_conv_proj, d_norm_f16, (bf16_sk > 1u ? d_dyn_part : d_dyn), kBlockSize, 1664, H})) return false;
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("conv_proj_bf16", dp_cur, t1); dp_cur = t1; }
             if (use_wave_b_i8) {
-                (void)HsacoRegistry::emit_kernel(
+                if (!HsacoRegistry::emit_kernel(
                     ib_draft_, arena, drv, *k_conv_s0_i8, static_cast<uint32_t>((H + 127) / 128), kBlockSize, 1u, 32u, 1u, 1u,
-                    Df2ConvS0Vec4I8Args{d_norm, d_dyn, lv.attn_conv_base, d_conv_f16, d_conv_q8, d_conv_sc, kBlockSize, H});
+                    Df2ConvS0Vec4I8Args{d_norm, d_dyn, lv.attn_conv_base, d_conv_f16, d_conv_q8, d_conv_sc, kBlockSize, H})) return false;
                 ib_draft_.emit_intra_chain_barrier();
                 // Wave B Q4_K x INT8 Q/K/V projections (0-scratch Wave32)
-                (void)HsacoRegistry::emit_kernel(
+                if (!HsacoRegistry::emit_kernel(
                     ib_draft_, arena, drv, *k_q4k_i8, static_cast<uint32_t>((4096 + 63) / 64), kBlockSize, 1u, 128u, 1u, 1u,
-                    Df2GemmWmmaQ4kI8Args{lv.wq, d_conv_q8, d_conv_sc, d_q, kBlockSize, 4096, H, 1.0f});
-                (void)HsacoRegistry::emit_kernel(
+                    Df2GemmWmmaQ4kI8Args{lv.wq, d_conv_q8, d_conv_sc, d_q, kBlockSize, 4096, H, 1.0f})) return false;
+                if (!HsacoRegistry::emit_kernel(
                     ib_draft_, arena, drv, *k_q4k_i8, static_cast<uint32_t>((1024 + 63) / 64), kBlockSize, 1u, 128u, 1u, 1u,
-                    Df2GemmWmmaQ4kI8Args{lv.wk, d_conv_q8, d_conv_sc, d_k, kBlockSize, 1024, H, 1.0f});
-                (void)HsacoRegistry::emit_kernel(
+                    Df2GemmWmmaQ4kI8Args{lv.wk, d_conv_q8, d_conv_sc, d_k, kBlockSize, 1024, H, 1.0f})) return false;
+                if (!HsacoRegistry::emit_kernel(
                     ib_draft_, arena, drv, *k_q4k_i8, static_cast<uint32_t>((1024 + 63) / 64), kBlockSize, 1u, 128u, 1u, 1u,
-                    Df2GemmWmmaQ4kI8Args{lv.wv, d_conv_q8, d_conv_sc, d_v, kBlockSize, 1024, H, 1.0f});
+                    Df2GemmWmmaQ4kI8Args{lv.wv, d_conv_q8, d_conv_sc, d_v, kBlockSize, 1024, H, 1.0f})) return false;
             } else {
                 if (bf16_sk > 1u) {
-                    (void)HsacoRegistry::emit_kernel(
+                    if (!HsacoRegistry::emit_kernel(
                         ib_draft_, arena, drv, *k_conv_s0_sk4, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
-                        Df2ConvS0Vec4SplitKArgs{d_norm, d_dyn_part, d_dyn, lv.attn_conv_base, d_conv_f16, kBlockSize, H});
+                        Df2ConvS0Vec4SplitKArgs{d_norm, d_dyn_part, d_dyn, lv.attn_conv_base, d_conv_f16, kBlockSize, H})) return false;
                 } else {
-                    (void)HsacoRegistry::emit_kernel(
+                    if (!HsacoRegistry::emit_kernel(
                         ib_draft_, arena, drv, *k_conv_s0, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
-                        Df2ConvS0Vec4Args{d_norm, d_dyn, lv.attn_conv_base, d_conv_f16, kBlockSize, H});
+                        Df2ConvS0Vec4Args{d_norm, d_dyn, lv.attn_conv_base, d_conv_f16, kBlockSize, H})) return false;
                 }
                 ib_draft_.emit_intra_chain_barrier();
                 { uint32_t t1 = dp_mark(); dp_rec("conv_s0", dp_cur, t1); dp_cur = t1; }
 
                 // Fused Q+K+V Q4_K WMMA (4-wave 128t s_X LDS)
-                (void)HsacoRegistry::emit_kernel(
+                if (!HsacoRegistry::emit_kernel(
                     ib_draft_, arena, drv, *k_q4k_qkv4, qkv_gx, 1u, 1u, 128u, 1u, 1u,
                     Df2GemmWmmaQ4kQkvM16Args{
-                        lv.wq, lv.wk, lv.wv, d_conv_f16, d_q, d_k, d_v, kBlockSize, 4096, 1024, 1024, H});
+                        lv.wq, lv.wk, lv.wv, d_conv_f16, d_q, d_k, d_v, kBlockSize, 4096, 1024, 1024, H})) return false;
             }
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("qkv_q4k", dp_cur, t1); dp_cur = t1; }
 
             // QK-Norm + NeoX RoPE (32 Q + 8 KV = 40 heads, pos from GttControlSlot::pos)
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_qk_b, 40u, kBlockSize, 1u, 64u, 1u, 1u,
                 Df2QkNormRopeBatchedArgs{
                     d_q, d_k, d_v, lv.q_norm, lv.k_norm, 0ull, 0ull,
                     0, 32, 8, kKvCap, /*apply_rope=*/1, /*is_neox=*/1,
-                    neg_log2_theta_div64, kEps, pos_va, 0ull, 0ull, 0});
+                    neg_log2_theta_div64, kEps, pos_va, 0ull, 0ull, 0})) return false;
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("qk_rope", dp_cur, t1); dp_cur = t1; }
 
@@ -697,60 +699,60 @@ public:
 
             // O-proj (Q4_K, Split-K=2 -> 208 WGs) + fused conv_s1 + residual + ffn_norm
             const uint32_t df2_sk_o = k_conv_s1_sk2 ? 2u : 1u;
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_q4k, static_cast<uint32_t>((H + 63) / 64), 1u, df2_sk_o, 128u, 1u, 1u,
-                Df2GemmWmmaQ4kArgs{lv.wo, d_attn_f16, d_proj, kBlockSize, H, 4096, 1.0f, 0.0f});
+                Df2GemmWmmaQ4kArgs{lv.wo, d_attn_f16, d_proj, kBlockSize, H, 4096, 1.0f, 0.0f})) return false;
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("o_proj_q4k", dp_cur, t1); dp_cur = t1; }
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *(df2_sk_o == 2u ? k_conv_s1_sk2 : k_conv_s1), kBlockSize, 1u, 1u, 256u, 1u, 1u,
                 Df2ConvS1ResRmsNormArgs{
                     d_proj, d_dyn, lv.attn_conv_base, d_h, lv.ffn_norm, d_norm, d_norm_f16,
-                    kBlockSize, H, kEps});
+                    kBlockSize, H, kEps})) return false;
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("conv_s1", dp_cur, t1); dp_cur = t1; }
 
             // FFN conv_proj (BF16: Split-K=4 -> 104 WGs with 4-wave s_X LDS) + fused conv_s0_splitk
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((1664 + 63) / 64), 1u, bf16_sk, 128u, 1u, 1u,
-                Df2GemmWmmaBf16Args{lv.ffn_conv_proj, d_norm_f16, (bf16_sk > 1u ? d_dyn_part : d_dyn), kBlockSize, 1664, H});
+                Df2GemmWmmaBf16Args{lv.ffn_conv_proj, d_norm_f16, (bf16_sk > 1u ? d_dyn_part : d_dyn), kBlockSize, 1664, H})) return false;
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("conv_proj_bf16", dp_cur, t1); dp_cur = t1; }
             if (bf16_sk > 1u) {
-                (void)HsacoRegistry::emit_kernel(
+                if (!HsacoRegistry::emit_kernel(
                     ib_draft_, arena, drv, *k_conv_s0_sk4, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
-                    Df2ConvS0Vec4SplitKArgs{d_norm, d_dyn_part, d_dyn, lv.ffn_conv_base, d_conv_f16, kBlockSize, H});
+                    Df2ConvS0Vec4SplitKArgs{d_norm, d_dyn_part, d_dyn, lv.ffn_conv_base, d_conv_f16, kBlockSize, H})) return false;
             } else {
-                (void)HsacoRegistry::emit_kernel(
+                if (!HsacoRegistry::emit_kernel(
                     ib_draft_, arena, drv, *k_conv_s0, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
-                    Df2ConvS0Vec4Args{d_norm, d_dyn, lv.ffn_conv_base, d_conv_f16, kBlockSize, H});
+                    Df2ConvS0Vec4Args{d_norm, d_dyn, lv.ffn_conv_base, d_conv_f16, kBlockSize, H})) return false;
             }
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("conv_s0", dp_cur, t1); dp_cur = t1; }
 
             // Fused FFN Gate+Up+SiLU (Q4_K: 4-wave s_X LDS) -> d_ffn_f16
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_q4k_gu, static_cast<uint32_t>((kFfnInter + 63) / 64), 1u, 1u, 128u, 1u, 1u,
                 Df2GemmWmmaQ4kFusedGuSiluArgs{
-                    lv.ffn_gate, lv.ffn_up, d_conv_f16, d_ffn_f16, kBlockSize, kFfnInter, H});
+                    lv.ffn_gate, lv.ffn_up, d_conv_f16, d_ffn_f16, kBlockSize, kFfnInter, H})) return false;
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("ffn_gu_q4k", dp_cur, t1); dp_cur = t1; }
 
             // FFN Down (Q4_K, Split-K=4 -> 416 WGs) + fused conv_s1 + residual + next layer norm (or output_norm)
             const uint32_t df2_sk_dn = k_conv_s1_sk4 ? 4u : 1u;
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_q4k, static_cast<uint32_t>((H + 63) / 64), 1u, df2_sk_dn, 128u, 1u, 1u,
-                Df2GemmWmmaQ4kArgs{lv.ffn_down, d_ffn_f16, d_proj, kBlockSize, H, kFfnInter, 1.0f, 0.0f});
+                Df2GemmWmmaQ4kArgs{lv.ffn_down, d_ffn_f16, d_proj, kBlockSize, H, kFfnInter, 1.0f, 0.0f})) return false;
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("ffn_down_q4k", dp_cur, t1); dp_cur = t1; }
             const bool has_next = (l + 1 < kNumLayers);
             const uint64_t next_norm_va = has_next ? layers_[static_cast<size_t>(l + 1)].attn_norm : w_out_norm_;
             const uint64_t next_norm_f32 = has_next ? d_norm : 0ull;
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *(df2_sk_dn == 4u ? k_conv_s1_sk4 : k_conv_s1), kBlockSize, 1u, 1u, 256u, 1u, 1u,
                 Df2ConvS1ResRmsNormArgs{
                     d_proj, d_dyn, lv.ffn_conv_base, d_h, next_norm_va, next_norm_f32, d_norm_f16,
-                    kBlockSize, H, kEps});
+                    kBlockSize, H, kEps})) return false;
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("conv_s1", dp_cur, t1); dp_cur = t1; }
         }
@@ -761,44 +763,44 @@ public:
         const uint64_t slots_f16_va = d_norm_f16 + static_cast<uint64_t>(H) * 2ull;
         if (use_wave_b_top2) {
             // Wave B: Q6_K Top-2 shortlist per CU block (0 B d_logits) + selector hidden gate
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_q6k_top2,
                 static_cast<uint32_t>(kWaveBShortlistTiles), 1u, 1u, 128u, 1u, 1u,
                 Df2Q6kTop2ShortlistArgs{
                     target_out_w_va, slots_f16_va, 0ull, d_part_v, d_part_i,
-                    kMSlots, V_draft, H, kWaveBShortlistTiles, 1.0f, /*use_remap=*/0});
-            (void)HsacoRegistry::emit_kernel(
+                    kMSlots, V_draft, H, kWaveBShortlistTiles, 1.0f, /*use_remap=*/0})) return false;
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((kSelectorRank + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-                Df2GemmWmmaBf16Args{w_sel_hidden_, slots_f16_va, d_sel_gate, kMSlots, kSelectorRank, H});
+                Df2GemmWmmaBf16Args{w_sel_hidden_, slots_f16_va, d_sel_gate, kMSlots, kSelectorRank, H})) return false;
             ib_draft_.emit_intra_chain_barrier();
 
             // Merge 30 CU blocks -> top-2 + stride-16 buffer for k_sel_w32
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_top2_mrg, kMSlots, 1u, 1u, 32u, 1u, 1u,
-                Df2Top2MergeArgs{d_part_v, d_part_i, d_top16_v, d_top16_i, kMSlots, kWaveBShortlistTiles, 16, 0});
+                Df2Top2MergeArgs{d_part_v, d_part_i, d_top16_v, d_top16_i, kMSlots, kWaveBShortlistTiles, 16, 0})) return false;
             ib_draft_.emit_intra_chain_barrier();
         } else {
             // Fallback: 1) Shared Target Q6_K LM-Head -> d_logits[15, V_draft]
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_q6k, static_cast<uint32_t>((V_draft + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-                Df2GemmWmmaQ6kTile16Args{target_out_w_va, slots_f16_va, d_logits, kMSlots, V_draft, H});
+                Df2GemmWmmaQ6kTile16Args{target_out_w_va, slots_f16_va, d_logits, kMSlots, V_draft, H})) return false;
             // 2) Selector hidden gate (BF16) -> d_sel_gate[15, 256] (runs concurrently with LM-Head!)
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_bf16, static_cast<uint32_t>((kSelectorRank + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-                Df2GemmWmmaBf16Args{w_sel_hidden_, slots_f16_va, d_sel_gate, kMSlots, kSelectorRank, H});
+                Df2GemmWmmaBf16Args{w_sel_hidden_, slots_f16_va, d_sel_gate, kMSlots, kSelectorRank, H})) return false;
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("lm_head_q6k+sel", dp_cur, t1); dp_cur = t1; }
 
             // 3) Top-16 part + merge
             const int32_t chunk = (V_draft + kTopKParts - 1) / kTopKParts;
             const auto* k_topk_p = (chunk <= 2048) ? k_topk_p8 : ((chunk <= 3328) ? k_topk_p13 : k_topk_p16);
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_topk_p, kMSlots, kTopKParts, 1u, 256u, 1u, 1u,
-                Df2TopK16PartArgs{d_logits, V_draft, 0, d_part_v, d_part_i});
+                Df2TopK16PartArgs{d_logits, V_draft, 0, d_part_v, d_part_i})) return false;
             ib_draft_.emit_intra_chain_barrier();
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_topk_mrg, kMSlots, 1u, 1u, 256u, 1u, 1u,
-                Df2TopK16MergeArgs{d_part_v, d_part_i, d_top16_v, d_top16_i});
+                Df2TopK16MergeArgs{d_part_v, d_part_i, d_top16_v, d_top16_i})) return false;
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("topk_part+merge", dp_cur, t1); dp_cur = t1; }
         }
@@ -816,11 +818,11 @@ public:
                     gtt_va_ + offsetof(GttControlSlot, suffix),
                     kMSlots, kSelectorRank, /*p_lock=*/0.85f, /*ext_gamma=*/0.75f})) return false;
         } else {
-            (void)HsacoRegistry::emit_kernel(
+            if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_sel_w32, 1u, 1u, 1u, 32u, 1u, 1u,
                 Df2SelectorWalkArgs{
                     d_top16_v, d_top16_i, d_sel_gate, w_sel_pred_, w_sel_succ_,
-                    0, kMSlots, kSelectorRank, /*use_selector=*/1, draft_toks_va, anchor_va});
+                    0, kMSlots, kSelectorRank, /*use_selector=*/1, draft_toks_va, anchor_va})) return false;
         }
         ib_draft_.emit_intra_chain_barrier();
         { uint32_t t1 = dp_mark(); dp_rec("sel_walk", dp_cur, t1); df2_prof_t1_ = t1; }
@@ -953,6 +955,15 @@ public:
     void destroy() {
         if (!initialized_ || !drv_) return;
         if (df2_prof_buf_.size) drv_->free_buffer(df2_prof_buf_);
+        if (ib_draft_buf_.size) drv_->free_buffer(ib_draft_buf_);
+        if (ib_ctx16_buf_.size) drv_->free_buffer(ib_ctx16_buf_);
+        if (ib_ctx1_buf_.size) drv_->free_buffer(ib_ctx1_buf_);
+        for (auto& sb : scratch_bufs_) {
+            if (sb.size) drv_->free_buffer(sb);
+        }
+        scratch_bufs_.clear();
+        if (kv_slab_.size) drv_->free_buffer(kv_slab_);
+        if (weight_slab_.size) drv_->free_buffer(weight_slab_);
         drv_->destroy_queue(ace_q_);
         initialized_ = false;
     }

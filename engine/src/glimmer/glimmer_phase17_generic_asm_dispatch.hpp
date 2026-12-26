@@ -402,20 +402,26 @@ inline float scalar_logits_lse_f32(const float* logits,
     }
     return 0.0f;
   }
-  float max_logit = logits[0];
-  for (size_t i = 1U; i < vocab_size; ++i) {
-    if (logits[i] > max_logit) {
+  float max_logit = -std::numeric_limits<float>::infinity();
+  for (size_t i = 0U; i < vocab_size; ++i) {
+    if (std::isfinite(logits[i]) && logits[i] > max_logit) {
       max_logit = logits[i];
     }
+  }
+  if (!std::isfinite(max_logit)) {
+    if (out_max != nullptr) *out_max = -std::numeric_limits<float>::infinity();
+    return 0.0f;
   }
   if (out_max != nullptr) {
     *out_max = max_logit;
   }
   double sum_exp = 0.0;
   for (size_t i = 0U; i < vocab_size; ++i) {
-    sum_exp += static_cast<double>(std::exp(logits[i] - max_logit));
+    if (std::isfinite(logits[i])) {
+      sum_exp += static_cast<double>(std::exp(logits[i] - max_logit));
+    }
   }
-  return static_cast<float>(sum_exp);
+  return std::isfinite(sum_exp) ? static_cast<float>(sum_exp) : 0.0f;
 }
 
 inline void scalar_gqa4_scores_d128(const float* q4,

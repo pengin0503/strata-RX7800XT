@@ -226,7 +226,7 @@ public:
             return 0;
         }
         const int limit = std::min(n_drafts, max_depth);
-        const double safe_spent = spent_draft_ms > 0.0 ? spent_draft_ms : 0.0;
+        const double safe_spent = (std::isfinite(spent_draft_ms) && spent_draft_ms > 0.0) ? spent_draft_ms : 0.0;
         double e_tokens = 1.0;
         double survival = 1.0;
         double best_rate = 0.0;

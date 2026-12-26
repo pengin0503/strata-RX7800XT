@@ -77,9 +77,10 @@ public:
     [[nodiscard]] static constexpr int32_t compute_effective_reserve(
         int32_t max_tokens, int32_t requested_reserve = 384) noexcept {
         if (max_tokens <= 0) return 0;
+        const int32_t safe_req = requested_reserve > 0 ? requested_reserve : 0;
         const int32_t quarter = max_tokens / 4;
         const int32_t floor_reserve = quarter > 32 ? quarter : 32;
-        const int32_t capped = requested_reserve < floor_reserve ? requested_reserve : floor_reserve;
+        const int32_t capped = safe_req < floor_reserve ? safe_req : floor_reserve;
         const int32_t max_allowed = max_tokens > 1 ? (max_tokens - 1) : 0;
         return capped < max_allowed ? capped : max_allowed;
     }

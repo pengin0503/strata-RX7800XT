@@ -72,7 +72,11 @@ inline constexpr bool env_disabled_value(const char* env) noexcept {
 
 /// Aggressive default-ON switch: STRATA_SWIFT_ASM_HEAD2BIT_W6 (default 1; exact "0" disables).
 inline bool swift_asm_head2bit_w6_enabled() noexcept {
-    const char* v = std::getenv("STRATA_SWIFT_ASM_HEAD2BIT_W6"); return !(v && v[0] == '0' && v[1] == '\0');
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_SWIFT_ASM_HEAD2BIT_W6");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
 }
 
 inline constexpr bool is_supported_screen_k(int k) noexcept {

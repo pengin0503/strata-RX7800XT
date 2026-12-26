@@ -144,7 +144,8 @@ bool env_flag_nonzero(const char* name, bool default_val) noexcept {
 }
 // #783 PR-i: STRATA_MTP_CATCHUP_ALL=1 catches the drafter's K/V up for the whole verified window, rejected rows included
 bool mtp_catchup_all() noexcept {
-    return env_flag_nonempty_nonzero("STRATA_MTP_CATCHUP_ALL");
+    static const bool cached = env_flag_nonempty_nonzero("STRATA_MTP_CATCHUP_ALL");
+    return cached;
 }
 // STRATA_MTP_Q8_SM60=1 (opt-in, with STRATA_Q8_SM60=1): run the drafter's own Q8_0 matrices on the Pascal GEMV
 #if defined(STRATA_USE_HIP)
@@ -335,14 +336,16 @@ bool MtpDrafter::wait_tail(std::string* err) {
 namespace {
 #if defined(STRATA_USE_HIP)
 bool mtp_q4_fused_argmax_on() noexcept {
-    return env_flag_nonzero("STRATA_MTP_Q4_FUSED_ARGMAX", true);
+    static const bool cached = env_flag_nonzero("STRATA_MTP_Q4_FUSED_ARGMAX", true);
+    return cached;
 }
 #endif
 
 // Opt-in adaptive draft length with hysteresis (STRATA_MTP_ADAPTIVE_SPEC=1, Delta-KLD=0.0).
 // Tuned for JA (38-40% accept -> cap=1) vs Code/Needle (78% accept -> full max_steps).
 bool mtp_adaptive_spec_enabled() noexcept {
-    return env_flag_exact_1("STRATA_MTP_ADAPTIVE_SPEC");
+    static const bool cached = env_flag_exact_1("STRATA_MTP_ADAPTIVE_SPEC");
+    return cached;
 }
 float mtp_adaptive_env_f(const char* name, float def, float lo, float hi) noexcept {
     const char* v = std::getenv(name);
@@ -353,9 +356,9 @@ float mtp_adaptive_env_f(const char* name, float def, float lo, float hi) noexce
 }
 int mtp_adaptive_spec_cap_enabled(MtpAdaptiveSpec& st, int64_t p, int a, int max_steps) noexcept {
     if (max_steps <= 1) return max_steps;
-    const float lo = mtp_adaptive_env_f("STRATA_MTP_ADAPTIVE_LO", 0.45f, 0.05f, 0.90f);
-    const float hi_def = (std::max)(0.62f, (std::min)(0.98f, lo + 0.05f));
-    const float hi = mtp_adaptive_env_f("STRATA_MTP_ADAPTIVE_HI", hi_def, lo + 0.05f, 0.98f);
+    static const float lo = mtp_adaptive_env_f("STRATA_MTP_ADAPTIVE_LO", 0.45f, 0.05f, 0.90f);
+    static const float hi_def = (std::max)(0.62f, (std::min)(0.98f, lo + 0.05f));
+    static const float hi = mtp_adaptive_env_f("STRATA_MTP_ADAPTIVE_HI", hi_def, lo + 0.05f, 0.98f);
     return st.cap(p, a, max_steps, lo, hi);
 }
 }  // namespace

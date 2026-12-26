@@ -628,12 +628,13 @@ const rx7800xtReloadHook = createDesktopEngineReloadHook({
   logger: console,
   onPresetUpdated: ({ reason, flags }) => {
     const effectiveEnv = buildEffectiveDesktopOptEnv(process.env, { env: flags });
-    Object.assign(process.env, {
+    const appliedEnv = {
       STRATA_KV_FP8: effectiveEnv.STRATA_KV_FP8,
       STRATA_NO_ARENA_THP: effectiveEnv.STRATA_NO_ARENA_THP,
       STRATA_RX7800XT_AUTO_OPT: effectiveEnv.STRATA_RX7800XT_AUTO_OPT,
-    });
-    hub.send('rx7800xt-preset-updated', { reason, effectiveEnv });
+    };
+    Object.assign(process.env, appliedEnv);
+    hub.send('rx7800xt-preset-updated', { reason, effectiveEnv: appliedEnv });
   },
   getActiveRuntime: () => {
     const ready = native.readyInstances();
@@ -643,8 +644,13 @@ const rx7800xtReloadHook = createDesktopEngineReloadHook({
   },
   restartRuntime: async ({ active }) => {
     if (!active?.id) return;
+    const reloadPayload = active.loadArgs ?? (active.model ? { model: active.model } : null);
+    if (!reloadPayload) throw new Error('Active runtime is missing model reload arguments');
     await native.unload(active.id);
-    await native.operation('load', active.loadArgs ?? { model: active.model });
+    const res = await native.operation('load', reloadPayload);
+    if (res && res.ok === false) {
+      throw new Error(res.error || 'Failed to reload runtime after unload');
+    }
   },
 });
 const handleRx7800xtApi = createRx7800xtRouter({ workspaceRoot: WORKSPACE, engineReloadHook: rx7800xtReloadHook });
@@ -904,7 +910,7 @@ const shutdown = async () => {
   // #6661: drain any in-flight or queued chat saves to disk before tearing down sockets and exiting.
   await drainChatStore(chatStore, { inFlight: inFlightChatSaves, timeoutMs: CHAT_DRAIN_MS });
   server.closeAllConnections?.();
-  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close(),visualBrowser.close(),localRlhf.shutdown()]);
+  await Promise.allSettled([localShare.stop(),cloudflare.stop(),handleCoreApi.stopGlimmer?.(),native.close(),agent.close(),visualBrowser.close(),localRlhf.shutdown()]);
   cognitiveMemoryStore.close();
   workspaceIndexManager.close();
   await drainChatStore(chatStore, { timeoutMs: 1000 });

@@ -36,7 +36,7 @@ public:
     static constexpr size_t kTableMask = kTableSize - 1u;
     static constexpr size_t kMaxProbes = 4;
 
-    struct Slot {
+    struct alignas(64) Slot {
         uint64_t hash = 0;
         uint64_t seq = 0;
         std::array<int32_t, kOrder> key{};
@@ -194,8 +194,8 @@ private:
         seq_ = 0;
     }
 
-    mutable std::shared_mutex mu_;
-    std::vector<Slot> table_;
+    alignas(64) mutable std::shared_mutex mu_;
+    alignas(64) std::vector<Slot> table_;
     uint64_t seq_ = 0;
     uint64_t epoch_ = 0;
 };

@@ -77,14 +77,15 @@ __device__ __forceinline__ gfx_half16_t load_half16_lds(const _Float16* src) {
 // Align-safe & fast aligned little-endian loads
 // ----------------------------------------------------------------------------
 __device__ __forceinline__ uint16_t ld_u16_unaligned(const uint8_t* p) {
-  return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8U);
+  uint16_t v;
+  __builtin_memcpy(&v, p, sizeof(v));
+  return v;
 }
 
 __device__ __forceinline__ uint32_t ld_u32_unaligned(const uint8_t* p) {
-  return static_cast<uint32_t>(p[0]) |
-         (static_cast<uint32_t>(p[1]) << 8U) |
-         (static_cast<uint32_t>(p[2]) << 16U) |
-         (static_cast<uint32_t>(p[3]) << 24U);
+  uint32_t v;
+  __builtin_memcpy(&v, p, sizeof(v));
+  return v;
 }
 
 __device__ __forceinline__ uint16_t fast_ld_u16(const uint8_t* p) {

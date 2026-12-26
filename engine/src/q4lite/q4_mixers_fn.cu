@@ -249,10 +249,10 @@ public:
             int first = -1;
             for (int il = 0; il < nl && first < 0; ++il) if (c.is_full[il]) first = il;
             if (first >= 0) {
-                cudaMemsetAsync(pj_q_, 0, (size_t) 2 * c.q_dim() * 4, own_);
-                cudaMemsetAsync(pj_k_, 0, (size_t) c.kv_dim() * 4, own_);
-                cudaMemsetAsync(pj_v_, 0, (size_t) c.kv_dim() * 4, own_);
-                cudaMemsetAsync(pj_ix_, 0, (size_t) as_.ix_width() * 4, own_);
+                MX_CK(cudaMemsetAsync(pj_q_, 0, (size_t) 2 * c.q_dim() * 4, own_), err);
+                MX_CK(cudaMemsetAsync(pj_k_, 0, (size_t) c.kv_dim() * 4, own_), err);
+                MX_CK(cudaMemsetAsync(pj_v_, 0, (size_t) c.kv_dim() * 4, own_), err);
+                MX_CK(cudaMemsetAsync(pj_ix_, 0, (size_t) as_.ix_width() * 4, own_), err);
                 attn_decode_set_pos(as_, dec_, 0, own_);
                 if (!attn_decode_dev(as_, attn_[first].w, attn_[first].st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, err)) {
                     std::fprintf(stderr, "q4lite: graph-capturable attention decode unavailable (%s): attention layers stay eager\n", err.c_str());
@@ -266,12 +266,12 @@ public:
                 if (win_ok_) {
                     int gfirst = -1;
                     for (int il = 0; il < nl && gfirst < 0; ++il) if (!c.is_full[il]) gfirst = il;
-                    const int32_t one = 1;
-                    cudaMemcpyAsync(gsc_.keep, &one, 4, cudaMemcpyHostToDevice, own_);
-                    cudaMemsetAsync(pj_qkv_, 0, (size_t) 4 * c.conv_dim() * 4, own_);
-                    cudaMemsetAsync(pj_z_, 0, (size_t) 4 * c.val_dim() * 4, own_);
-                    cudaMemsetAsync(pj_a_, 0, (size_t) 4 * gs_.hv * 4, own_);
-                    cudaMemsetAsync(pj_b_, 0, (size_t) 4 * gs_.hv * 4, own_);
+                    static constexpr int32_t one = 1;
+                    MX_CK(cudaMemcpyAsync(gsc_.keep, &one, 4, cudaMemcpyHostToDevice, own_), err);
+                    MX_CK(cudaMemsetAsync(pj_qkv_, 0, (size_t) 4 * c.conv_dim() * 4, own_), err);
+                    MX_CK(cudaMemsetAsync(pj_z_, 0, (size_t) 4 * c.val_dim() * 4, own_), err);
+                    MX_CK(cudaMemsetAsync(pj_a_, 0, (size_t) 4 * gs_.hv * 4, own_), err);
+                    MX_CK(cudaMemsetAsync(pj_b_, 0, (size_t) 4 * gs_.hv * 4, own_), err);
                     for (int n = 2; n <= 4 && win_ok_; ++n) {
                         std::string e2;
                         attn_win_set_pos(as_, win_, 8, n, own_);
@@ -282,8 +282,10 @@ public:
                                  gdn_commit_dev(gs_, g.w, g.st, gsc_, g.vb, n, gsc_.keep, own_, e2);
                         }
                         if (ok) ok = attn_window_commit_dev(as_, attn_[first].w, attn_[first].st, win_, attn_[first].vb, n, gsc_.keep, own_, e2, /*tail_preserved=*/true);
-                        cudaStreamSynchronize(own_);
-                        if (!ok || cudaGetLastError() != cudaSuccess) {
+                        const cudaError_t se = cudaStreamSynchronize(own_);
+                        const cudaError_t le = cudaGetLastError();
+                        if (!ok || se != cudaSuccess || le != cudaSuccess) {
+                            if (e2.empty()) e2 = cudaGetErrorString(se != cudaSuccess ? se : le);
                             std::fprintf(stderr, "q4lite: graph-capturable verify windows unavailable (%s)\n", e2.c_str());
                             win_ok_ = false;
                         }
@@ -316,8 +318,12 @@ public:
             if (attn_state_present(attn_[il].st)) { attn_state_reset(as_, attn_[il].st, own_); attn_[il].vb.n = 0; }
             pos_[il] = 0;
         }
-        cudaStreamSynchronize(own_);
+        const cudaError_t se = cudaStreamSynchronize(own_);
         verify_mode_ = false;
+        if (se != cudaSuccess) {
+            std::fprintf(stderr, "q4lite: Q4Mixers::reset sync failed: %s\n", cudaGetErrorString(se));
+            return;
+        }
         for (KvElastic* k : kes_) if (k) k->shrink_to_initial();   // a new context: the KV chunks above the first cells go back to the experts
     }
 
@@ -332,8 +338,12 @@ public:
             if (attn_state_present(attn_[i].st)) { attn_state_reset(as_, attn_[i].st, own_); attn_[i].vb.n = 0; }
             pos_[i] = 0;
         }
-        cudaStreamSynchronize(own_);
+        const cudaError_t se = cudaStreamSynchronize(own_);
         if (k == 0) verify_mode_ = false;
+        if (se != cudaSuccess) {
+            std::fprintf(stderr, "q4lite: Q4Mixers::reset_slot(%d) sync failed: %s\n", k, cudaGetErrorString(se));
+            return;
+        }
         if (k < static_cast<int>(kes_.size()) && kes_[k]) kes_[k]->shrink_to_initial();
     }
     // one decode token per row r of x [B][D]: row r belongs to slot slots[r] at position pos[r].  The projections run once over the B rows (the weights are read once);
@@ -598,9 +608,11 @@ public:
     void checkpoint() override { verify_mode_ = true; }
 
     bool rollback(int pos0, int n_keep, std::string& err) override {
-        cudaDeviceSynchronize();   // the engine's stream is not ours: order the commit after its work (rollback has no stream argument)
+        cudaError_t ce = cudaDeviceSynchronize();   // the engine's stream is not ours: order the commit after its work (rollback has no stream argument)
+        if (ce != cudaSuccess) { err = std::string("rollback cudaDeviceSynchronize: ") + cudaGetErrorString(ce); return false; }
         if (!rollback_async(pos0, n_keep, own_, err)) return false;
-        cudaStreamSynchronize(own_);
+        ce = cudaStreamSynchronize(own_);
+        if (ce != cudaSuccess) { err = std::string("rollback cudaStreamSynchronize: ") + cudaGetErrorString(ce); return false; }
         return true;
     }
 
@@ -669,7 +681,7 @@ private:
         }
         pool_start();
         const int K = std::min(KW_, B);
-        fork_workers(B, s);
+        if (!fork_workers(B, s, err)) return false;
         // Wave 10: reuse preallocated worker error/status slots + raw thunk (eliminates 80+ heap allocs/token across 40 layers).
         for (int k = 0; k < K; ++k) {
             wok_[k] = 1;
@@ -679,7 +691,7 @@ private:
             for (int r = k; r < B; r += K)
                 if (!fn(r, k, wst_[k], werrs_[k])) { wok_[k] = 0; return; }
         });
-        join_workers(B, s);
+        if (!join_workers(B, s, err)) return false;
         for (int k = 0; k < K; ++k) if (!wok_[k]) { err = werrs_[k]; return false; }
         return true;
     }
@@ -688,11 +700,13 @@ private:
         pool_started_ = true;
         werrs_.resize(static_cast<size_t>(KW_));
         wok_.assign(static_cast<size_t>(KW_), 1);
-        int dev = 0;
-        cudaGetDevice(&dev);
+        int dev = dev_;
+        if (const cudaError_t ge = cudaGetDevice(&dev); ge != cudaSuccess) dev = dev_;
         for (int k = 1; k < KW_; ++k)
             pool_th_.emplace_back([this, k, dev] {
-                cudaSetDevice(dev);
+                if (const cudaError_t se = cudaSetDevice(dev); se != cudaSuccess) {
+                    std::fprintf(stderr, "q4lite: worker %d cudaSetDevice(%d) failed: %s\n", k, dev, cudaGetErrorString(se));
+                }
                 int seen = 0;
                 for (;;) {
                     std::unique_lock<std::mutex> lk(pm_);
@@ -749,12 +763,17 @@ private:
     int pgen_ = 0, pact_ = 0, ppend_ = 0;
     bool pstop_ = false, pool_started_ = false;
     // fork: the workers wait for everything queued on s so far; join: s waits for the workers
-    void fork_workers(int B, cudaStream_t s) {
-        cudaEventRecord(ev_fork_, s);
-        for (int k = 0; k < std::min(KW_, B); ++k) cudaStreamWaitEvent(wst_[k], ev_fork_, 0);
+    bool fork_workers(int B, cudaStream_t s, std::string& err) {
+        MX_CK(cudaEventRecord(ev_fork_, s), err);
+        for (int k = 0; k < std::min(KW_, B); ++k) MX_CK(cudaStreamWaitEvent(wst_[k], ev_fork_, 0), err);
+        return true;
     }
-    void join_workers(int B, cudaStream_t s) {
-        for (int k = 0; k < std::min(KW_, B); ++k) { cudaEventRecord(wev_[k], wst_[k]); cudaStreamWaitEvent(s, wev_[k], 0); }
+    bool join_workers(int B, cudaStream_t s, std::string& err) {
+        for (int k = 0; k < std::min(KW_, B); ++k) {
+            MX_CK(cudaEventRecord(wev_[k], wst_[k]), err);
+            MX_CK(cudaStreamWaitEvent(s, wev_[k], 0), err);
+        }
+        return true;
     }
     void refresh_env() {
         wave32_on_ = env_is_one("STRATA_Q4_MIXERS_WAVE32") && mixers_dev_is_warp32(dev_);
@@ -776,17 +795,7 @@ private:
         static_assert(sw4_q81::kScratchBytes == 0 && sw4_q81::kLdsBytes == 0 && sw4_q81::kWaveSize == 32, "W4 Q8_1 parity invariant");
         static_assert(sw5_br::kScratchBytes == 0 && sw5_gr::kScratchBytes == 0u && sw5_kq::kScratchBytes == 0 && sw5_iq::kScratchBytes == 0, "W5 scratch invariant");
         static_assert(sw9_gu::kScratchBytes == 0u && sw10_ep::kScratchBytes == 0u && sw11_v4::kScratchBytes == 0u, "W9-W11 scratch invariant");
-        const bool w3_br_on = sw3_br::swift_bf16_router_w3_enabled();
-        const bool w5_br_on = sw5_br::swift_asm_bf16_router_w5_enabled();
-        const bool w5_gr_on = sw5_gr::env_enabled();
-        const bool w5_iq_on = sw5_iq::swift_asm_moe_iq3s_w5_enabled();
-        const bool w9_gu_on = sw9_gu::env_enabled() && sw9_gu::should_split_gate_up_mmvq_w9(D_ > 0 ? D_ : 2048, 1);
-        const bool w10_ep_on = sw10_ep::env_enabled();
-        const bool w11_rf_on = sw11_rf::env_enabled();
-        const auto w11_sched = sw11_rf::build_shared_expert_schedule(std::max(1, nl_), w11_rf_on);
-        const bool w11_v4_on = sw11_v4::env_enabled();
-        (void) w3_br_on; (void) w5_br_on; (void) w5_gr_on; (void) w5_iq_on;
-        (void) w9_gu_on; (void) w10_ep_on; (void) w11_sched; (void) w11_v4_on;
+        // Removed dead Wave 3-11 bridge queries.
         (void) sw3_moe::kQ81BlockBytes; (void) sw4_q81::kQ81BlockBytes; (void) sw5_kq::kWaveSize;
 #endif
     }

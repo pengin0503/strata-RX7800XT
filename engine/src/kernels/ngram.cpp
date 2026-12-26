@@ -1465,10 +1465,13 @@ bool PleTable::gather_batch_impl(const uint32_t* rows, size_t n_tokens, void* ou
             bool used[Impl::kMaxPrefetch] = {};
             // Keep old and new I/O outstanding together for a partial hit.
             // A full store falls back to the existing miss-buffer path.
-            const char* extend = std::getenv("STRATA_PLE_PARTIAL_PREFETCH");
+            static const bool kExtendPartial = []() noexcept {
+                const char* e = std::getenv("STRATA_PLE_PARTIAL_PREFETCH");
+                return e != nullptr && std::strcmp(e, "1") == 0;
+            }();
             const size_t misses = impl_->prefetches.match_window(
                 *impl_, rows, n_tokens, impl_->rb,
-                extend && std::strcmp(extend, "1") == 0, matched, used);
+                kExtendPartial, matched, used);
             const size_t prefetched = impl_->prefetches.size();
             const bool swift = swift_ple_geometry(core::kCompiledGeometry) && impl_->window &&
                                (WireQ8 || !Impl::check_on()) && (misses || impl_->window->pending_saved || n_tokens > prefetched);
@@ -1568,8 +1571,11 @@ bool PleTable::gather_batch_impl(const uint32_t* rows, size_t n_tokens, void* ou
         // Both Direct gather arms share the same dequantization loop.
         // Diagnostic check_row mutates check_reports, so never run it in parallel.
         const bool do_check = !WireQ8 && Impl::check_on();
-        const char* parallel = WireQ8 ? nullptr : std::getenv("STRATA_PLE_DIRECT_PARALLEL_DECODE");
-        const bool use_parallel = parallel && std::strcmp(parallel, "1") == 0 &&
+        static const bool kDirectParallel = []() noexcept {
+            const char* e = std::getenv("STRATA_PLE_DIRECT_PARALLEL_DECODE");
+            return e != nullptr && std::strcmp(e, "1") == 0;
+        }();
+        const bool use_parallel = !WireQ8 && kDirectParallel &&
                                   !do_check && impl_->dequant != Impl::decode_cp2;
         auto decode_raw_rows = [&](size_t at, size_t count, const uint8_t* raw) {
             auto range = [&](size_t lo, size_t hi) {
@@ -1593,8 +1599,11 @@ bool PleTable::gather_batch_impl(const uint32_t* rows, size_t n_tokens, void* ou
         // Swift caller supplied a full packed-Q8 destination. In that
         // combination land bounded issues directly into the upload slab.
         constexpr size_t kStreamRows = 4096;
-        const char* streamed = WireQ8 ? nullptr : std::getenv("STRATA_PLE_STREAM_GATHER");
-        const bool use_stream = !WireQ8 && streamed && std::strcmp(streamed, "1") == 0 && n > kStreamRows &&
+        static const bool kStreamGather = []() noexcept {
+            const char* e = std::getenv("STRATA_PLE_STREAM_GATHER");
+            return e != nullptr && std::strcmp(e, "1") == 0;
+        }();
+        const bool use_stream = !WireQ8 && kStreamGather && n > kStreamRows &&
                                 n <= UINT32_MAX && !do_check && !impl_->reader.has_ram_table() &&
                                 impl_->dequant != Impl::decode_cp2;
         const bool stream_q8 = use_stream && direct_q8 && swift_ple_geometry(core::kCompiledGeometry);

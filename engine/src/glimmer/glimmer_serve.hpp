@@ -571,6 +571,12 @@ public:
           if (strata::spec::SharedNgram8Cache::enabled()) {
             strata::spec::SharedNgram8Cache::global().set_epoch(next_epoch);
           }
+          {
+            std::lock_guard<std::mutex> eng_lock(engine_mu_);
+            if (engine_ != nullptr) {
+              engine_->set_adapter_epoch(next_epoch);
+            }
+          }
           return {200, "application/json", serialize_adapters_locked()};
         }
       }
@@ -670,12 +676,6 @@ public:
   [[nodiscard]] bool handle_chat_completions_stream(std::string_view body,
                                                     const SseChunkSink& emit_frame) {
     if (!emit_frame || body.empty()) return false;
-    std::lock_guard<std::mutex> lock(engine_mu_);
-    if (engine_ == nullptr) {
-      const HttpResponse fallback = handle("POST", "/v1/chat/completions", body);
-      if (fallback.status_code != 200) return false;
-      return emit_frame(fallback.body);
-    }
 
     const auto max_comp_opt = detail::json_extract_u64(body, "max_completion_tokens");
     const auto max_tok_opt = max_comp_opt.has_value()
@@ -700,6 +700,7 @@ public:
     }
     greq.stop_on_eos_eot = true;
 
+    static const std::string kModelJson = strata::common::json_string(GlimmerConfig::kModelName);
     GlimmerStreamParser parser;
     bool client_alive = true;
     auto emit_events = [&](const std::vector<StreamEvent>& evs) -> bool {
@@ -720,7 +721,7 @@ public:
         }
         const std::string frame =
             "data: {\"id\":\"chatcmpl-glimmer-live\",\"object\":\"chat.completion.chunk\","
-            "\"model\":" + strata::common::json_string(GlimmerConfig::kModelName) +
+            "\"model\":" + kModelJson +
             ",\"choices\":[{\"index\":0,\"delta\":" + delta_json + ",\"finish_reason\":null}]}\n\n";
         if (!emit_frame(frame)) {
           client_alive = false;
@@ -731,31 +732,49 @@ public:
     };
 
     std::vector<int32_t> generated;
+    generated.reserve(greq.max_new_tokens);
+    std::vector<StreamEvent> evs;
+    evs.reserve(4U);
     runtime::GenerationStats gstats{};
-    const bool gen_ok = engine_->generate(
-        greq, generated, gstats,
-        [&](int32_t tok, uint32_t /*step*/) -> bool {
-          const std::string piece =
-              token_decoder_ ? token_decoder_(tok) : ("tok_" + std::to_string(tok) + " ");
-          std::vector<StreamEvent> evs;
-          if (engine_->vocab_size() > static_cast<uint32_t>(SpecialTokens::kEot)) {
-            parser.feed_token(tok, piece, evs);
-          } else {
-            parser.feed_text(piece, evs);
-          }
-          return emit_events(evs);
-        });
+    bool fallback_needed = false;
+    bool gen_ok = false;
+    {
+      std::lock_guard<std::mutex> lock(engine_mu_);
+      if (engine_ == nullptr) {
+        fallback_needed = true;
+      } else {
+        const bool use_special = engine_->vocab_size() > static_cast<uint32_t>(SpecialTokens::kEot);
+        gen_ok = engine_->generate(
+            greq, generated, gstats,
+            [&](int32_t tok, uint32_t /*step*/) -> bool {
+              const std::string piece =
+                  token_decoder_ ? token_decoder_(tok) : ("tok_" + std::to_string(tok) + " ");
+              evs.clear();
+              if (use_special) {
+                parser.feed_token(tok, piece, evs);
+              } else {
+                parser.feed_text(piece, evs);
+              }
+              return emit_events(evs);
+            });
+      }
+    }
+    if (fallback_needed) {
+      const HttpResponse fallback = handle("POST", "/v1/chat/completions", body);
+      if (fallback.status_code != 200) return false;
+      return emit_frame(fallback.body);
+    }
 
     if (client_alive) {
-      std::vector<StreamEvent> tail_evs;
-      parser.finish(tail_evs);
-      (void)emit_events(tail_evs);
+      evs.clear();
+      parser.finish(evs);
+      (void)emit_events(evs);
     }
     if (client_alive) {
       const char* finish_str = gen_ok ? "stop" : "error";
       const std::string done_chunk =
           std::string("data: {\"id\":\"chatcmpl-glimmer-live\",\"object\":\"chat.completion.chunk\",") +
-          "\"model\":" + strata::common::json_string(GlimmerConfig::kModelName) +
+          "\"model\":" + kModelJson +
           ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish_str + "\"}]}\n\n"
           "data: [DONE]\n\n";
       (void)emit_frame(done_chunk);

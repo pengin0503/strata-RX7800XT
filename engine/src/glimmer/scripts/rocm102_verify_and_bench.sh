@@ -24,12 +24,17 @@ if command -v rocm-smi >/dev/null 2>&1; then
 fi
 
 echo "=== [2/5] Configure & Build (gfx1101, Wave32, Release) ==="
-cmake -S "${REPO_ROOT}/engine" -B "${BUILD_DIR}" \
+ROCM_PATH="${ROCM_PATH:-/opt/rocm}"
+cmake -S "${REPO_ROOT}/engine" -B "${BUILD_DIR}" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_STANDARD=23 \
+  -DCMAKE_HIP_STANDARD=23 \
   -DSTRATA_BUILD_GLIMMER=ON \
+  -DSTRATA_HOST_ZEN5=ON \
   -DSTRATA_ENABLE_CUDA=OFF \
   -DSTRATA_ENABLE_HIP=ON \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1101
+  -DCMAKE_HIP_ARCHITECTURES=gfx1101 \
+  -DCMAKE_PREFIX_PATH="${ROCM_PATH}"
 
 cmake --build "${BUILD_DIR}" --target glimmer_test_suite strata-glimmer -j"$(nproc)"
 

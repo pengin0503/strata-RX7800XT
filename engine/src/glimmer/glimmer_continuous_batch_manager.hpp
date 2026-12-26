@@ -577,20 +577,20 @@ class ContinuousBatchManager {
     const auto ins = radix_cache_.insert_prefix(
         std::span<const int32_t>(req.prompt_tokens),
         std::span<const kv::BlockId>(req.kv_pages.data(), full_pages));
+    if (!ins.freed_page_ids.empty()) {
+      for (kv::BlockId pid : ins.freed_page_ids) {
+        if (pid < page_refcounts_.size() && page_refcounts_[pid] > 0U) {
+          release_page(pid);
+          ++stats_.evicted_idle_cache_pages;
+        }
+      }
+    }
     if (ins.ok && ins.leaf_node_id != radix::kInvalidNode) {
       // Retain refcounts for any pages now referenced by the cache leaf.
       if (ins.inserted_pages > 0U) {
         const size_t start_page = full_pages - ins.inserted_pages;
         for (size_t p = start_page; p < full_pages; ++p) {
           retain_page(req.kv_pages[p]);
-        }
-      }
-      if (!ins.freed_page_ids.empty()) {
-        for (kv::BlockId pid : ins.freed_page_ids) {
-          if (pid < page_refcounts_.size() && page_refcounts_[pid] > 0U) {
-            release_page(pid);
-            ++stats_.evicted_idle_cache_pages;
-          }
         }
       }
       req.radix_node_id = ins.leaf_node_id;

@@ -185,35 +185,43 @@ ForesightSwap::~ForesightSwap() {
 
 void ForesightSwap::fill_loop() {
     strata::platform::name_this_thread("strata-fill");
-    int cur_dev = -1;
-    std::vector<int64_t> batch;
-    batch.reserve(32);
-    for (;;) {
-        batch.clear();
-        {
-            std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
-            if (stop_) return;
-            while (!queue_.empty()) {
-                batch.push_back(queue_.front());
-                queue_.pop_front();
+    try {
+        int cur_dev = -1;
+        std::vector<int64_t> batch;
+        batch.reserve(32);
+        for (;;) {
+            batch.clear();
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+                if (stop_) return;
+                while (!queue_.empty()) {
+                    batch.push_back(queue_.front());
+                    queue_.pop_front();
+                }
+            }
+            for (const int64_t idx : batch) {
+                Slot& sl = slot[(size_t) idx];
+                const int64_t l = idx / slots;
+                const int dev = layer_dev[(size_t) l];
+                if (dev != cur_dev) { cudaSetDevice(dev); cur_dev = dev; }
+                cudaStream_t s = (cudaStream_t) card_stream[(size_t) layer_card[(size_t) l]];
+                const bool copy_ok = (sl.bytes == 0) ||
+                    (sl.src != nullptr && cudaMemcpyAsync((void*) sl.dptr, sl.src, sl.bytes, cudaMemcpyHostToDevice, s) == cudaSuccess);
+                if (!copy_ok || cudaEventRecord((cudaEvent_t) sl.ev, s) != cudaSuccess) {
+                    cudaGetLastError();
+                    if (!failed.exchange(true)) std::fprintf(stderr, "strata serve: foresight swap: a copy failed - swap space off\n");
+                    continue;   // never marked issued: the slot is never used
+                }
+                sl.issued.store(true, std::memory_order_release);
             }
         }
-        for (const int64_t idx : batch) {
-            Slot& sl = slot[(size_t) idx];
-            const int64_t l = idx / slots;
-            const int dev = layer_dev[(size_t) l];
-            if (dev != cur_dev) { cudaSetDevice(dev); cur_dev = dev; }
-            cudaStream_t s = (cudaStream_t) card_stream[(size_t) layer_card[(size_t) l]];
-            const bool copy_ok = (sl.bytes == 0) ||
-                (sl.src != nullptr && cudaMemcpyAsync((void*) sl.dptr, sl.src, sl.bytes, cudaMemcpyHostToDevice, s) == cudaSuccess);
-            if (!copy_ok || cudaEventRecord((cudaEvent_t) sl.ev, s) != cudaSuccess) {
-                cudaGetLastError();
-                if (!failed.exchange(true)) std::fprintf(stderr, "strata serve: foresight swap: a copy failed - swap space off\n");
-                continue;   // never marked issued: the slot is never used
-            }
-            sl.issued.store(true, std::memory_order_release);
-        }
+    } catch (const std::exception& e) {
+        if (!failed.exchange(true))
+            std::fprintf(stderr, "strata serve: foresight swap worker exception: %s\n", e.what());
+    } catch (...) {
+        if (!failed.exchange(true))
+            std::fprintf(stderr, "strata serve: foresight swap worker unknown exception\n");
     }
 }
 

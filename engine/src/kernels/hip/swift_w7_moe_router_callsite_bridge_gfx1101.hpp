@@ -94,7 +94,8 @@ static_assert(swift_w5::kScratchBytes == 0, "Wave 5 BF16/Router must use SCR = 0
 }
 
 [[nodiscard]] inline bool swift_w7_moe_router_wire_enabled() noexcept {
-    return env_flag_default_on(std::getenv("STRATA_SWIFT_W7_MOE_ROUTER_WIRE"));
+    static const bool cached = env_flag_default_on(std::getenv("STRATA_SWIFT_W7_MOE_ROUTER_WIRE"));
+    return cached;
 }
 
 // ---------------------------------------------------------------------------

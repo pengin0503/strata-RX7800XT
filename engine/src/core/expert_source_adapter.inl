@@ -504,14 +504,23 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // order (res 1 = resident in the GPU cache, 0 = a miss the CPU computes unless the PCIe share takes it, 2 = tail-skipped), for replaying placement
         // policies offline on the routing the engine really produced (round 0216 P3.1).
         if (!d.env.route_dump_env.empty()) {
-            static std::string route_dump_path;
-            static std::FILE* route_dump = nullptr;
-            if (route_dump == nullptr || route_dump_path != d.env.route_dump_env) {
-                if (route_dump != nullptr) { std::fclose(route_dump); route_dump = nullptr; }
-                route_dump_path = d.env.route_dump_env;
-                route_dump = std::fopen(route_dump_path.c_str(), "a");
+            struct RouteDump {
+                std::mutex mu;
+                std::string path;
+                std::FILE* f = nullptr;
+                ~RouteDump() {
+                    if (f != nullptr) { std::fclose(f); f = nullptr; }
+                }
+            };
+            static RouteDump dump;
+            std::lock_guard<std::mutex> lk(dump.mu);
+            if (dump.f == nullptr || dump.path != d.env.route_dump_env) {
+                if (dump.f != nullptr) { std::fclose(dump.f); dump.f = nullptr; }
+                dump.path = d.env.route_dump_env;
+                dump.f = std::fopen(dump.path.c_str(), "a");
             }
-            if (route_dump != nullptr) {
+            if (dump.f != nullptr) {
+                std::FILE* const route_dump = dump.f;
                 std::fprintf(route_dump, "%lld %lld %d %d |", (long long) d.layers, (long long) n_tok, nd, nmiss);
                 for (int q = 0; q < nd; ++q) {
                     const int32_t e = ids[distinct[q]];

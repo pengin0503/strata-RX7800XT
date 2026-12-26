@@ -189,11 +189,12 @@ STRATA_W10_HD float rdna3_silu_f32(float x) noexcept {
 /// Fast reciprocal 1/x via v_rcp_f32 on gfx1101 device; exact 1.0f/x on host.
 STRATA_W10_HD float rdna3_rcp_f32(float x) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+    if (!isfinite(x) || x == 0.0f) return 0.0f;
     float r = 0.0f;
     asm volatile("v_rcp_f32 %0, %1" : "=v"(r) : "v"(x));
     return r;
 #else
-    return 1.0f / x;
+    return (std::isfinite(x) && x != 0.0f) ? (1.0f / x) : 0.0f;
 #endif
 }
 
@@ -216,15 +217,15 @@ STRATA_W10_HD float rdna3_wave32_absmax_swizzle(float val) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     float m = fabsf(val);
     float peer = 0.0f;
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x401f" : "=v"(peer) : "v"(m));
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0xc01f" : "=v"(peer) : "v"(m));
     m = fmaxf(m, peer);
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x201f" : "=v"(peer) : "v"(m));
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0xa01f" : "=v"(peer) : "v"(m));
     m = fmaxf(m, peer);
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x101f" : "=v"(peer) : "v"(m));
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x901f" : "=v"(peer) : "v"(m));
     m = fmaxf(m, peer);
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x081f" : "=v"(peer) : "v"(m));
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x881f" : "=v"(peer) : "v"(m));
     m = fmaxf(m, peer);
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x041f" : "=v"(peer) : "v"(m));
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x841f" : "=v"(peer) : "v"(m));
     m = fmaxf(m, peer);
     return m;
 #else

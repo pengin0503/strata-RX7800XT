@@ -31,7 +31,8 @@ inline int token_graph_parse_nonneg_int(const char* raw, int default_val) noexce
 }
 
 inline int token_graph_flush_us_env() noexcept {
-    return token_graph_parse_nonneg_int(std::getenv("STRATA_TG_FLUSH_US"), 2000);
+    static const int cached = token_graph_parse_nonneg_int(std::getenv("STRATA_TG_FLUSH_US"), 2000);
+    return cached;
 }
 
 inline bool token_graph_strict_fence_env() noexcept {

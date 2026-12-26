@@ -1383,7 +1383,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                                    ? (((size_t) n_vocab + 31u) / 32u) * sizeof(unsigned) : 0u;
     constexpr size_t kMaxSamplerDynSmem =
 #if defined(__HIPCC__)
-        65536u - 2048u;
+        32768u - 2048u;
 #else
         99u * 1024u - 2048u;
 #endif

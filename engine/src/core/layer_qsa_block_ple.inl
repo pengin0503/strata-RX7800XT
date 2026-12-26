@@ -546,21 +546,27 @@ float* R = bb.R;
 namespace {
 
 inline bool ple_layer_predictive_prefetch_enabled() noexcept {
-    const char* v = std::getenv("STRATA_PLE_PREDICTIVE_PREFETCH");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    static const bool enabled = []() noexcept {
+        const char* v = std::getenv("STRATA_PLE_PREDICTIVE_PREFETCH");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return enabled;
 }
 
 inline uint64_t ple_layer_ram_cache_mib() noexcept {
-    constexpr uint64_t kDefaultMib = 512ull;
-    constexpr uint64_t kMaxMib = 8192ull;
-    const char* v = std::getenv("STRATA_PLE_RAM_CACHE_MIB");
-    if (v == nullptr || v[0] == '\0') return kDefaultMib;
-    char* end = nullptr;
-    const long long parsed = std::strtoll(v, &end, 10);
-    if (end == v || *end != '\0' || parsed < 0) return kDefaultMib;
-    if (parsed == 0) return 0ull;
-    const uint64_t u = static_cast<uint64_t>(parsed);
-    return u > kMaxMib ? kMaxMib : u;
+    static const uint64_t cached_mib = []() noexcept {
+        constexpr uint64_t kDefaultMib = 512ull;
+        constexpr uint64_t kMaxMib = 8192ull;
+        const char* v = std::getenv("STRATA_PLE_RAM_CACHE_MIB");
+        if (v == nullptr || v[0] == '\0') return kDefaultMib;
+        char* end = nullptr;
+        const long long parsed = std::strtoll(v, &end, 10);
+        if (end == v || *end != '\0' || parsed < 0) return kDefaultMib;
+        if (parsed == 0) return 0ull;
+        const uint64_t u = static_cast<uint64_t>(parsed);
+        return u > kMaxMib ? kMaxMib : u;
+    }();
+    return cached_mib;
 }
 
 struct PleLayerTokenKey {

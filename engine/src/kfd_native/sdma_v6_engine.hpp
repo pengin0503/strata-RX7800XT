@@ -87,9 +87,10 @@ struct CommandWriter {
         emit(seq);
     }
 
-    constexpr void fence64(uint64_t addr_va, uint64_t seq, uint32_t mtype = MTYPE_UC) noexcept {
-        fence32(addr_va, static_cast<uint32_t>(seq), mtype);
-        fence32(addr_va + 4ull, static_cast<uint32_t>(seq >> 32), mtype);
+    constexpr void fence64(uint64_t addr_va, uint64_t seq, uint32_t mtype = MTYPE_UC,
+                           bool sys = true, bool snp = true) noexcept {
+        fence32(addr_va, static_cast<uint32_t>(seq), mtype, sys, snp);
+        fence32(addr_va + 4ull, static_cast<uint32_t>(seq >> 32), mtype, sys, snp);
     }
 
     // 2 DWORDs (triggers KFD interrupt)

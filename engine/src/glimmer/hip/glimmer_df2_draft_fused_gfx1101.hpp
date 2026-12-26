@@ -54,7 +54,9 @@ inline bool df2_draft_fuse_parse_env(const char* val) noexcept {
 }
 
 inline bool df2_draft_fuse_enabled() noexcept {
-  return df2_draft_fuse_parse_env(std::getenv("STRATA_GLIMMER_DF2_DRAFT_FUSE"));
+  static const bool enabled =
+      df2_draft_fuse_parse_env(std::getenv("STRATA_GLIMMER_DF2_DRAFT_FUSE"));
+  return enabled;
 }
 
 // --- Architectural / Sizing Constants ---
@@ -893,7 +895,10 @@ __global__ void __launch_bounds__(BN_WAVES * 32) df2_gemm_wmma_q4k_m16_direct_a_
       if (gm < M) {
         float v = acc[vg] * output_mult;
         if (isfinite(softcap) && softcap > 0.0f) {
-          v = softcap * tanhf(v / softcap);
+          const float z = v / softcap;
+          const float az = fabsf(z);
+          const float t = exp2f(-2.8853900817779268f * az);
+          v = softcap * ((az < 0.004f) ? z : copysignf((1.0f - t) / (1.0f + t), z));
         }
         Y[static_cast<size_t>(gm) * N + n_row] = v;
       }
@@ -1046,8 +1051,9 @@ __device__ __forceinline__ void df2_adaptive_score_row_256(
   const int cand_idx = tid >> 4;   // 0..15 (16 candidates in parallel!)
   const int clane    = tid & 15;   // 0..15 (16 threads per candidate)
 
-  if (pred >= 0) {
-    for (int r = tid; r < rank; r += 256) {
+  if (pred >= 0 && rank > 0) {
+    const int safe_rank = (rank <= 256) ? rank : 256;
+    for (int r = tid; r < safe_rank; r += 256) {
       const float pv = df2_draft_fuse_detail::bf16_to_f32_fused(
           pred_cb[static_cast<size_t>(pred) * static_cast<size_t>(rank) + r]);
       s_pred_h[r] = pv * gate[static_cast<size_t>(slot) * static_cast<size_t>(rank) + r];
@@ -1105,7 +1111,7 @@ __device__ __forceinline__ void df2_adaptive_score_row_256(
       for (int k = 0; k < 16; ++k) {
         if (cand_ids[k] >= 0 && isfinite(cand_scores[k])) {
           const float d = cand_scores[k] - max_s;
-          sum_exp += (d > -80.0f) ? expf(d) : 0.0f;
+          sum_exp += (d > -80.0f) ? exp2f(d * 1.4426950408889634f) : 0.0f;
           ++valid;
         }
       }
@@ -1129,7 +1135,7 @@ __device__ __forceinline__ void df2_adaptive_score_row_256(
       used_mask |= (1u << best_k);
       out_ids[keep] = cand_ids[best_k];
       const float d = best_s - max_s;
-      out_probs[keep] = (d > -80.0f) ? (expf(d) * inv_sum) : 0.0f;
+      out_probs[keep] = (d > -80.0f) ? (exp2f(d * 1.4426950408889634f) * inv_sum) : 0.0f;
       ++keep;
     }
     for (uint32_t r = keep; r < 4u; ++r) {
@@ -1213,9 +1219,12 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
 
   // Coalesce the optional history read, then leave GTT alone during expansion.
   __shared__ int32_t suffix[kMaxDrafts];
-  const uint32_t suffix_len = proposal->length <= kMaxDrafts ? proposal->length : 0u;
-  if (tid < static_cast<int>(suffix_len)) suffix[tid] = proposal->tokens[tid];
-  SuffixFrontier path{suffix_len, proposal->score, proposal->decay};
+  const uint32_t suffix_len =
+      (proposal != nullptr && proposal->length <= kMaxDrafts) ? proposal->length : 0u;
+  if (proposal != nullptr && tid < static_cast<int>(suffix_len)) suffix[tid] = proposal->tokens[tid];
+  SuffixFrontier path{suffix_len,
+                      proposal != nullptr ? proposal->score : 0.0f,
+                      proposal != nullptr ? proposal->decay : 1.0f};
   uint32_t injected = 0u;
   if (tid == 0) out_draft_toks[0] = anchor;
 

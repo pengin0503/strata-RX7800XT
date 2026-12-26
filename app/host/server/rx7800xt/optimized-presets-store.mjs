@@ -17,7 +17,7 @@ export const LINUX_TTM_PINNED_CAP_NOTE =
   'Strata 0.2.36 caps pinned host allocations to 85% of Linux TTM pages_limit; keep STRATA_KV_FP8=0 invariant enabled.';
 
 const RE_UTF8_BOM = /^\uFEFF/;
-const DEFAULT_OS_PROFILE = 'ubuntu_2404_display';
+const DEFAULT_OS_PROFILE = 'ubuntu_2404_headless';
 
 export function resolveOptimizedPresetsStorePath(env = process.env) {
   const override = typeof env?.STRATA_RX7800XT_OPTIMIZED_PRESETS_FILE === 'string'

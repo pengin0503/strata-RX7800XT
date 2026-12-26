@@ -11,8 +11,13 @@ import os from 'node:os';
 
 const GIB = 1024 ** 3;
 
-export const VRAM_CAP_GIB = 14.50;
-export const VRAM_CAP_MIB = 14848;
+const _envVramCapMib = Number(process.env.STRATA_VRAM_CAP_MIB);
+const _defaultVramCapMib =
+  process.platform === 'linux' && Number.isFinite(_envVramCapMib) && _envVramCapMib >= 4096
+    ? Math.floor(_envVramCapMib)
+    : (process.platform === 'linux' ? 15872 : 14848);
+export const VRAM_CAP_MIB = _defaultVramCapMib;
+export const VRAM_CAP_GIB = Math.round((_defaultVramCapMib / 1024) * 100) / 100;
 export const SECONDARY_RTX3060_VRAM_CAP_GIB = 11.00;
 export const SECONDARY_RTX3060_VRAM_CAP_MIB = 11264;
 export const RAM_HARD_CAP_GIB = 25.50;

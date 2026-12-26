@@ -361,17 +361,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     int upmix_checks_done = 0, cvec_checks_done = 0;
     int64_t nan_reported = -1;
     struct IndexProbe {
+        cudaStream_t cs = nullptr;
         float *pooled = nullptr, *dead = nullptr;
         int32_t* ids = nullptr;
         size_t pooled_cap = 0, dead_cap = 0, ids_cap = 0;
         double shared = 0, cells = 0;
         long long queries = 0, same = 0, sel_queries = 0;
         ~IndexProbe() {
-            if (pooled) (void) cudaFree(pooled);
-            if (dead) (void) cudaFree(dead);
-            if (ids) (void) cudaFree(ids);
+            if (pooled || dead || ids) {
+                if (cs && cudaStreamQuery(cs) == cudaErrorNotReady)
+                    (void) pf_sync_stream_fast((hipStream_t) cs);
+                if (pooled) (void) cudaFree(pooled);
+                if (dead) (void) cudaFree(dead);
+                if (ids) (void) cudaFree(ids);
+            }
         }
-    } index_probe;
+    } index_probe{m.cs};
     // Drain even a partially submitted batch before local vectors die.
     auto finish_probe = [&](bool submitted, const char* name) {
         const auto rc = (cudaError_t) pf_sync_stream_fast((hipStream_t) m.cs);
@@ -458,7 +463,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
 
     int rope_share_mode = -1;
-    auto free_angles = [](QsaRopePair* p) { if (p) (void) cudaFree(p); };
+    auto free_angles = [cs = m.cs](QsaRopePair* p) {
+        if (!p) return;
+        if (cs && cudaStreamQuery(cs) == cudaErrorNotReady)
+            (void) pf_sync_stream_fast((hipStream_t) cs);
+        (void) cudaFree(p);
+    };
     std::unique_ptr<QsaRopePair, decltype(free_angles)> rope_pairs(nullptr, free_angles);
     int64_t rope_rows_cap = 0;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
@@ -961,6 +971,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         } else {
                             if (!pf_copy_ok(cudaMemcpyAsync(Rc, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, m.cs),
                                             err, "CVEC reference")) {
+                                (void) pf_sync_stream_fast((hipStream_t) m.cs);
                                 (void) cudaFree(Rc); (void) cudaFree(rc); (void) cudaFree(xc);
                                 return false;
                             }

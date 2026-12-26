@@ -38,7 +38,7 @@ namespace strata::kernels::hip_unsloth {
 
 namespace {
 
-constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
+constexpr std::size_t kGfx1101MaxLdsBytes = 32768u;
 
 #if STRATA_HIP_UNSLOTH_HAS_WMMA && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "hip_unsloth_wmma requires Wave32 on RDNA3/RDNA4");
@@ -272,11 +272,11 @@ __global__ void STRATA_WMMA_LAUNCH_BOUNDS(256, 1) hip_wmma_gemm_128x128_bk64(
     using Traits = WmmaWave32<ElemT>;
     using frag_t = typename Traits::frag_t;
 
-    constexpr int BM = 128, BN = 128, BK = 64, LDK = BK + 8, GM = 8;
+    constexpr int BM = 128, BN = 128, BK = 32, LDK = BK + 8, GM = 8;
     __shared__ ElemT sA[BM][LDK] __attribute__((aligned(16)));
     __shared__ ElemT sB[BN][LDK] __attribute__((aligned(16)));
     static_assert(sizeof(sA) + sizeof(sB) <= kGfx1101MaxLdsBytes,
-                  "hip_wmma_gemm_128x128_bk64 LDS exceeds gfx1101 64 KB/CU");
+                  "hip_wmma_gemm_128x128_bk64 LDS exceeds gfx1101 32 KB/CU");
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -299,8 +299,8 @@ __global__ void STRATA_WMMA_LAUNCH_BOUNDS(256, 1) hip_wmma_gemm_128x128_bk64(
     const int n0 = (rem / gsize) * BN;
     if (m0 >= M || n0 >= N) return;
 
-    const int sr = tid >> 3;  // 0..31
-    const int sq = tid & 7;   // 0..7 (8 x 8 = 64 elems)
+    const int sr = tid >> 2;  // 0..63
+    const int sq = tid & 3;   // 0..3 (4 x 8 = 32 elems)
 
     auto ldA = [&](int k0, int r) -> uint4 {
         const int row = m0 + r;
@@ -313,20 +313,16 @@ __global__ void STRATA_WMMA_LAUNCH_BOUNDS(256, 1) hip_wmma_gemm_128x128_bk64(
         return make_uint4(0, 0, 0, 0);
     };
 
-    uint4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3;
+    uint4 ra0, ra1, rb0, rb1;
     auto load_tile = [&](int k0) {
-        ra0 = ldA(k0, sr); ra1 = ldA(k0, sr + 32); ra2 = ldA(k0, sr + 64); ra3 = ldA(k0, sr + 96);
-        rb0 = ldB(k0, sr); rb1 = ldB(k0, sr + 32); rb2 = ldB(k0, sr + 64); rb3 = ldB(k0, sr + 96);
+        ra0 = ldA(k0, sr); ra1 = ldA(k0, sr + 64);
+        rb0 = ldB(k0, sr); rb1 = ldB(k0, sr + 64);
     };
     auto store_tile = [&]() {
         *reinterpret_cast<uint4*>(&sA[sr][8 * sq]) = ra0;
-        *reinterpret_cast<uint4*>(&sA[sr + 32][8 * sq]) = ra1;
-        *reinterpret_cast<uint4*>(&sA[sr + 64][8 * sq]) = ra2;
-        *reinterpret_cast<uint4*>(&sA[sr + 96][8 * sq]) = ra3;
+        *reinterpret_cast<uint4*>(&sA[sr + 64][8 * sq]) = ra1;
         *reinterpret_cast<uint4*>(&sB[sr][8 * sq]) = rb0;
-        *reinterpret_cast<uint4*>(&sB[sr + 32][8 * sq]) = rb1;
-        *reinterpret_cast<uint4*>(&sB[sr + 64][8 * sq]) = rb2;
-        *reinterpret_cast<uint4*>(&sB[sr + 96][8 * sq]) = rb3;
+        *reinterpret_cast<uint4*>(&sB[sr + 64][8 * sq]) = rb1;
     };
 
     f32x8_t acc[4][2];
@@ -410,14 +406,15 @@ bool dispatch_dense_wmma(const uint16_t* X, int64_t ldx, const uint16_t* W, int6
     if ((reinterpret_cast<uintptr_t>(X) & 15u) != 0u || (reinterpret_cast<uintptr_t>(W) & 15u) != 0u) return false;
 
 #if defined(__HIP_PLATFORM_AMD__)
-    (void) gfx1101_wmma_s11p29_dispatch_mask();
+    static const uint32_t s_dispatch_mask = gfx1101_wmma_s11p29_dispatch_mask();
+    (void) s_dispatch_mask;
 #endif
 
     hipStream_t s = static_cast<hipStream_t>(stream);
     const auto* Xe = reinterpret_cast<const ElemT*>(X);
     const auto* We = reinterpret_cast<const ElemT*>(W);
 
-    if (T >= 64 && N >= 128 && (K & 63) == 0) {
+    if (T >= 64 && N >= 128 && (K & 31) == 0) {
         const int64_t grid64 = ((T + 127) >> 7) * ((N + 127) >> 7);
         if (grid64 <= 0 || grid64 > static_cast<int64_t>(0x7fffffff)) return false;
         const unsigned grid = static_cast<unsigned>(grid64);
@@ -842,23 +839,42 @@ bool hip_wmma_device_available() {
 
 bool hip_exp8_auto_enabled(int dev) {
     if (dev < 0 || dev >= 64) return false;
-    auto env_is = [](const char* name, char ch) {
-        const char* v = std::getenv(name);
-        return v != nullptr && v[0] == ch;
+    struct Exp8EnvCache {
+        bool all_off;
+        bool all_on;
+        bool gfx12_off;
+        bool gfx1151_off;
+        bool gfx11_off;
+        bool gfx11_defaults_off;
+        bool gfx1030_on;
     };
-    const char* v_all = std::getenv("STRATA_HIP_EXP8");
-    if (v_all != nullptr && v_all[0] == '0') return false;
+    static const Exp8EnvCache kEnv = []() noexcept {
+        auto env_is = [](const char* name, char ch) noexcept {
+            const char* v = std::getenv(name);
+            return v != nullptr && v[0] == ch;
+        };
+        return Exp8EnvCache{
+            env_is("STRATA_HIP_EXP8", '0'),
+            env_is("STRATA_HIP_EXP8", '1'),
+            env_is("STRATA_GFX12_EXP8", '0'),
+            env_is("STRATA_GFX1151_EXP8", '0'),
+            env_is("STRATA_GFX11_EXP8", '0'),
+            env_is("STRATA_GFX11_DEFAULTS", '0'),
+            env_is("STRATA_GFX1030_EXP8", '1'),
+        };
+    }();
+    if (kEnv.all_off) return false;
 
     const uint32_t af = hip_device_arch_flags(dev);
     if (af & kArchFlagGfx12) {
-        return !env_is("STRATA_GFX12_EXP8", '0');
+        return !kEnv.gfx12_off;
     }
     if (af & (kArchFlagGfx1151 | kArchFlagGfx11)) {
-        if (env_is("STRATA_GFX1151_EXP8", '0') || env_is("STRATA_GFX11_EXP8", '0')) return false;
-        return (af & kArchFlagGfx1151) != 0u || !env_is("STRATA_GFX11_DEFAULTS", '0');
+        if (kEnv.gfx1151_off || kEnv.gfx11_off) return false;
+        return (af & kArchFlagGfx1151) != 0u || !kEnv.gfx11_defaults_off;
     }
     if (af & kArchFlagRdna2) {
-        return (v_all != nullptr && v_all[0] == '1') || env_is("STRATA_GFX1030_EXP8", '1');
+        return kEnv.all_on || kEnv.gfx1030_on;
     }
     return false;
 }
@@ -884,7 +900,8 @@ bool hip_unsloth_wmma_q80_mmvq(const void* W_q8_0, const void* X_q8_1, float* Y,
     if (!hip_wmma_device_available()) return false;
 
 #if defined(__HIP_PLATFORM_AMD__)
-    (void) gfx1101_wmma_s11p29_dispatch_mask();
+    static const uint32_t s_dispatch_mask_q80 = gfx1101_wmma_s11p29_dispatch_mask();
+    (void) s_dispatch_mask_q80;
     (void) strata::kernels::rdna3_w8_mmq_q8_repack::env_enabled();
     (void) strata::kernels::rdna3_w9_mmq_j32_nospill::get_default_budget();
 #endif
@@ -902,7 +919,8 @@ bool hip_unsloth_wmma_dequant_prefill(int ggml_type, const void* W_quant, const 
     if (!W_quant || !X_f16 || !Y || T <= 0 || N <= 0 || K <= 0 || T > (1LL << 30) || N > (1LL << 30) || K > (1LL << 30)) return false;
     if (!hip_wmma_device_available()) return false;
 #if defined(__HIP_PLATFORM_AMD__)
-    (void) gfx1101_wmma_s11p29_dispatch_mask();
+    static const uint32_t s_dispatch_mask_pf = gfx1101_wmma_s11p29_dispatch_mask();
+    (void) s_dispatch_mask_pf;
     (void) strata::kernels::w8_mul24_kquant_wmma::env_enabled();
     (void) strata::kernels::rdna3_w10_zero_repack_wmma::ZeroRepackWmmaAttn<128>::budget();
     (void) strata::kernels::w11_lds_only_barrier_shuf_t::q8_kv_wgs_per_cu(true);

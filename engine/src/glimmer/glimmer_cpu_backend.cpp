@@ -12,13 +12,41 @@
 #include "../common/device_math.cuh"
 #include <limits>
 #include <string>
-#if defined(__AVX2__) && defined(__FMA__)
+#if (defined(__AVX2__) && defined(__FMA__)) || defined(__AVX512F__)
 #include <immintrin.h>
 #endif
 
 namespace strata::glimmer::cpu {
 
 namespace {
+
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+[[nodiscard]] inline __m512 sanitize_finite_ps_512(__m512 v) noexcept {
+  const __m512i exp_mask = _mm512_set1_epi32(0x7F800000);
+  const __mmask16 finite_mask = _mm512_cmpneq_epi32_mask(
+      _mm512_and_si512(_mm512_castps_si512(v), exp_mask), exp_mask);
+  return _mm512_maskz_mov_ps(finite_mask, v);
+}
+
+[[nodiscard]] inline __m512 fast_exp_avx512(__m512 x) noexcept {
+  const __m512 log2e = _mm512_set1_ps(1.44269504088896341f);
+  const __m512 ln2_hi = _mm512_set1_ps(0.693145751953125f);
+  const __m512 ln2_lo = _mm512_set1_ps(1.428606765330187045e-6f);
+  x = _mm512_max_ps(_mm512_set1_ps(-87.33654475f), _mm512_min_ps(_mm512_set1_ps(88.72283905f), x));
+  const __m512 z = _mm512_roundscale_ps(_mm512_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m512 r = _mm512_fnmadd_ps(z, ln2_hi, x);
+  r = _mm512_fnmadd_ps(z, ln2_lo, r);
+  __m512 p = _mm512_set1_ps(1.0f / 720.0f);
+  p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 120.0f));
+  p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 24.0f));
+  p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 6.0f));
+  p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
+  p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+  p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+  const __m512i n = _mm512_slli_epi32(_mm512_add_epi32(_mm512_cvtps_epi32(z), _mm512_set1_epi32(127)), 23);
+  return _mm512_mul_ps(p, _mm512_castsi512_ps(n));
+}
+#endif
 
 #if defined(__AVX2__) && defined(__FMA__)
 [[nodiscard]] inline __m256 sanitize_finite_ps(__m256 v) noexcept {
@@ -267,7 +295,7 @@ void gated_gqa_decode_f32(std::span<const float> q_scaled,
           ? (seq_len - swa_window_or_zero)
           : 0U;
 
-  alignas(32) float stack_acc[256];
+  alignas(64) float stack_acc[256];
   std::vector<float> heap_acc;
   float* acc = stack_acc;
   if (head_dim > 256U) {
@@ -291,7 +319,17 @@ void gated_gqa_decode_f32(std::span<const float> q_scaled,
 
       float dot = 0.0f;
       uint32_t d = 0;
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+      __m512 d0 = _mm512_setzero_ps(), d1 = _mm512_setzero_ps();
+      for (; d + 32U <= head_dim; d += 32U) {
+        d0 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr + d), _mm512_loadu_ps(k_ptr + d), d0);
+        d1 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr + d + 16U), _mm512_loadu_ps(k_ptr + d + 16U), d1);
+      }
+      for (; d + 16U <= head_dim; d += 16U) {
+        d0 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr + d), _mm512_loadu_ps(k_ptr + d), d0);
+      }
+      dot = _mm512_reduce_add_ps(_mm512_add_ps(d0, d1));
+#elif defined(__AVX2__) && defined(__FMA__)
       __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
       for (; d + 16U <= head_dim; d += 16U) {
         d0 = _mm256_fmadd_ps(_mm256_loadu_ps(q_ptr + d), _mm256_loadu_ps(k_ptr + d), d0);
@@ -314,7 +352,13 @@ void gated_gqa_decode_f32(std::span<const float> q_scaled,
         l_run = l_run * alpha + 1.0f;
         m_run = dot;
         uint32_t dv = 0;
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+        const __m512 v_alpha = _mm512_set1_ps(alpha);
+        for (; dv + 16U <= head_dim; dv += 16U) {
+          const __m512 vv = sanitize_finite_ps_512(_mm512_loadu_ps(v_ptr + dv));
+          _mm512_storeu_ps(acc + dv, _mm512_fmadd_ps(_mm512_loadu_ps(acc + dv), v_alpha, vv));
+        }
+#elif defined(__AVX2__) && defined(__FMA__)
         const __m256 v_alpha = _mm256_set1_ps(alpha);
         for (; dv + 8U <= head_dim; dv += 8U) {
           const __m256 vv = sanitize_finite_ps(_mm256_loadu_ps(v_ptr + dv));
@@ -329,7 +373,13 @@ void gated_gqa_decode_f32(std::span<const float> q_scaled,
         const float beta = safe_exp_diff(dot, m_run);
         l_run += beta;
         uint32_t dv = 0;
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+        const __m512 v_beta = _mm512_set1_ps(beta);
+        for (; dv + 16U <= head_dim; dv += 16U) {
+          const __m512 vv = sanitize_finite_ps_512(_mm512_loadu_ps(v_ptr + dv));
+          _mm512_storeu_ps(acc + dv, _mm512_fmadd_ps(v_beta, vv, _mm512_loadu_ps(acc + dv)));
+        }
+#elif defined(__AVX2__) && defined(__FMA__)
         const __m256 v_beta = _mm256_set1_ps(beta);
         for (; dv + 8U <= head_dim; dv += 8U) {
           const __m256 vv = sanitize_finite_ps(_mm256_loadu_ps(v_ptr + dv));
@@ -347,7 +397,21 @@ void gated_gqa_decode_f32(std::span<const float> q_scaled,
     const float* g_ptr = gate_act.data() + static_cast<size_t>(qh) * head_dim;
     float* out_ptr = out.data() + static_cast<size_t>(qh) * head_dim;
     uint32_t d = 0;
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    const __m512 v_inv_l = _mm512_set1_ps(inv_l);
+    const __m512 v_one = _mm512_set1_ps(1.0f), v_zero = _mm512_setzero_ps();
+    const __m512 v_half = _mm512_set1_ps(0.5f);
+    const __m512 v_pos80 = _mm512_set1_ps(80.0f), v_neg80 = _mm512_set1_ps(-80.0f);
+    for (; d + 16U <= head_dim; d += 16U) {
+      const __m512 gx = _mm512_loadu_ps(g_ptr + d);
+      const __mmask16 nan_mask = _mm512_cmp_ps_mask(gx, gx, _CMP_UNORD_Q);
+      __m512 sig = _mm512_div_ps(v_one, _mm512_add_ps(v_one, fast_exp_avx512(_mm512_sub_ps(v_zero, gx))));
+      sig = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(gx, v_pos80, _CMP_GE_OQ), sig, v_one);
+      sig = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(gx, v_neg80, _CMP_LE_OQ), sig, v_zero);
+      sig = _mm512_mask_blend_ps(nan_mask, sig, v_half);
+      _mm512_storeu_ps(out_ptr + d, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(acc + d), v_inv_l), sig));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
     const __m256 v_inv_l = _mm256_set1_ps(inv_l);
     const __m256 v_one = _mm256_set1_ps(1.0f), v_zero = _mm256_setzero_ps();
     const __m256 v_half = _mm256_set1_ps(0.5f);
@@ -378,20 +442,31 @@ void swiglu_f32(std::span<const float> gate,
   const float* up_p = up.data();
   float* op = out.data();
   size_t i = 0;
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+  const __m512 v_one = _mm512_set1_ps(1.0f), v_zero = _mm512_setzero_ps();
+  const __m512 v_pos80 = _mm512_set1_ps(80.0f), v_neg80 = _mm512_set1_ps(-80.0f);
+  for (; i + 16U <= n; i += 16U) {
+    const __m512 g = _mm512_loadu_ps(gp + i);
+    const __m512 u = sanitize_finite_ps_512(_mm512_loadu_ps(up_p + i));
+    const __mmask16 nan_mask = _mm512_cmp_ps_mask(g, g, _CMP_UNORD_Q);
+    __m512 silu = _mm512_div_ps(g, _mm512_add_ps(v_one, fast_exp_avx512(_mm512_sub_ps(v_zero, g))));
+    silu = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(g, v_pos80, _CMP_GT_OQ), silu, g);
+    silu = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(g, v_neg80, _CMP_LT_OQ), silu, v_zero);
+    silu = _mm512_mask_blend_ps(nan_mask, silu, v_zero);
+    _mm512_storeu_ps(op + i, sanitize_finite_ps_512(_mm512_mul_ps(silu, u)));
+  }
+#elif defined(__AVX2__) && defined(__FMA__)
   const __m256 v_one = _mm256_set1_ps(1.0f), v_zero = _mm256_setzero_ps();
   const __m256 v_pos80 = _mm256_set1_ps(80.0f), v_neg80 = _mm256_set1_ps(-80.0f);
   for (; i + 8U <= n; i += 8U) {
     const __m256 g = _mm256_loadu_ps(gp + i);
-    __m256 u = _mm256_loadu_ps(up_p + i);
-    const __m256 u_inf_mask = _mm256_cmp_ps(_mm256_sub_ps(u, u), v_zero, _CMP_NEQ_UQ);
-    u = _mm256_blendv_ps(u, v_zero, u_inf_mask);
+    const __m256 u = sanitize_finite_ps(_mm256_loadu_ps(up_p + i));
     const __m256 nan_mask = _mm256_cmp_ps(g, g, _CMP_UNORD_Q);
     __m256 silu = _mm256_div_ps(g, _mm256_add_ps(v_one, fast_exp_avx2(_mm256_sub_ps(v_zero, g))));
     silu = _mm256_blendv_ps(silu, g, _mm256_cmp_ps(g, v_pos80, _CMP_GT_OQ));
     silu = _mm256_blendv_ps(silu, v_zero, _mm256_cmp_ps(g, v_neg80, _CMP_LT_OQ));
     silu = _mm256_blendv_ps(silu, v_zero, nan_mask);
-    _mm256_storeu_ps(op + i, _mm256_mul_ps(silu, u));
+    _mm256_storeu_ps(op + i, sanitize_finite_ps(_mm256_mul_ps(silu, u)));
   }
 #endif
   for (; i < n; ++i) {
@@ -445,7 +520,22 @@ void matmul_f32(std::span<const float> w_row_major,
     for (size_t o = o0; o < o_end; ++o) {
       const float* row = w_row_major.data() + o * in_dim;
       double acc = 0.0;
-      for (size_t k = 0; k < in_dim; ++k) {
+      size_t k = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+      __m512d a0 = _mm512_setzero_pd();
+      __m512d a1 = _mm512_setzero_pd();
+      const float* xp = x.data();
+      for (; k + 16U <= in_dim; k += 16U) {
+        const __m512 wv = sanitize_finite_ps_512(_mm512_loadu_ps(row + k));
+        const __m512 xv = sanitize_finite_ps_512(_mm512_loadu_ps(xp + k));
+        a0 = _mm512_fmadd_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(wv)),
+                             _mm512_cvtps_pd(_mm512_castps512_ps256(xv)), a0);
+        a1 = _mm512_fmadd_pd(_mm512_cvtps_pd(_mm512_extractf32x8_ps(wv, 1)),
+                             _mm512_cvtps_pd(_mm512_extractf32x8_ps(xv, 1)), a1);
+      }
+      acc = _mm512_reduce_add_pd(_mm512_add_pd(a0, a1));
+#endif
+      for (; k < in_dim; ++k) {
         const float wk = std::isfinite(row[k]) ? row[k] : 0.0f;
         const float xk = std::isfinite(x[k]) ? x[k] : 0.0f;
         acc += static_cast<double>(wk) * static_cast<double>(xk);
@@ -457,7 +547,17 @@ void matmul_f32(std::span<const float> w_row_major,
 
 void add_inplace_f32(std::span<float> dst, std::span<const float> src) noexcept {
   const size_t n = std::min(dst.size(), src.size());
-  for (size_t i = 0; i < n; ++i) {
+  size_t i = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+  float* dp = dst.data();
+  const float* sp = src.data();
+  for (; i + 16U <= n; i += 16U) {
+    const __m512 a = sanitize_finite_ps_512(_mm512_loadu_ps(dp + i));
+    const __m512 b = sanitize_finite_ps_512(_mm512_loadu_ps(sp + i));
+    _mm512_storeu_ps(dp + i, _mm512_add_ps(a, b));
+  }
+#endif
+  for (; i < n; ++i) {
     const float a = std::isfinite(dst[i]) ? dst[i] : 0.0f;
     const float b = std::isfinite(src[i]) ? src[i] : 0.0f;
     dst[i] = a + b;
@@ -532,9 +632,12 @@ int32_t sample_top_k_top_p(std::span<const float> logits,
   const float* pp = sc.probs.data();
   for (size_t i = 0; i < n; ++i) sc.idx[i] = static_cast<uint32_t>(i);
   const size_t k = (top_k > 0U && top_k < n) ? static_cast<size_t>(top_k) : n;
-  std::partial_sort(sc.idx.begin(), sc.idx.begin() + static_cast<std::ptrdiff_t>(k),
-                    sc.idx.begin() + static_cast<std::ptrdiff_t>(n),
-                    [pp](uint32_t a, uint32_t b) { return pp[a] > pp[b]; });
+  auto cmp_desc = [pp](uint32_t a, uint32_t b) { return pp[a] > pp[b]; };
+  if (k < n) {
+    std::nth_element(sc.idx.begin(), sc.idx.begin() + static_cast<std::ptrdiff_t>(k),
+                     sc.idx.begin() + static_cast<std::ptrdiff_t>(n), cmp_desc);
+  }
+  std::sort(sc.idx.begin(), sc.idx.begin() + static_cast<std::ptrdiff_t>(k), cmp_desc);
 
   const float clamped_p = std::isfinite(top_p) ? std::clamp(top_p, 0.01f, 1.0f) : 1.0f;
   double cum = 0.0;

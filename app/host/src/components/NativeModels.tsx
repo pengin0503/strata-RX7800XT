@@ -38,7 +38,7 @@ import { NativeTuneBadge } from './NativeTuneBadge';
 import { loadsAsIs } from '../lib/load-decision';
 import { commitWarning } from '../lib/commit-warning';
 import { nativeCatalogModels, catalogVersionLabel, fetchesPictures, hasKvChoice, HY4_FAMILY, INKLING_FAMILY } from '../lib/native-catalog';
-const LOCAL_MODEL_FILE_RE = /\.(gguf|strata|mix)$/i;
+const LOCAL_MODEL_FILE_RE = /\.(gguf|strata|mix1?)$/i;
 function isLocalModelFilePath(value: string): boolean {
     const trimmed = value.trim();
     if (!trimmed || trimmed.includes('\0')) return false;

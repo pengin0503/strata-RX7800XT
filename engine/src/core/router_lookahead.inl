@@ -51,7 +51,13 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
     thread_ = std::thread([this] {
         strata::platform::name_this_thread("strata-lookahead");
         strata::aux_cpus::pin_current_thread();
-        run();
+        try {
+            run();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata: router lookahead worker exception: %s\n", e.what());
+        } catch (...) {
+            std::fprintf(stderr, "strata: router lookahead worker unknown exception\n");
+        }
     });
     return true;
 }

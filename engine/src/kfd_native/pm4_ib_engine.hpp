@@ -192,20 +192,17 @@ struct alignas(64) StaticIB {
         const uint32_t start_n[6] = {0u, 0u, 0u, bx, by, bz};
         const uint32_t num_t[3]   = {bx, by, bz};
 
+        (void)num_t;
         emit_sh_reg(REG_COMPUTE_PGM_LO, pgm_w);
         emit_sh_reg(REG_COMPUTE_PGM_RSRC1, rsrc12);
         emit_sh_reg(REG_COMPUTE_PGM_RSRC3, rsrc3_w);
-        if (!has_last_res_limits || last_res_limits != k.res_limits) {
-            emit_sh_reg(REG_COMPUTE_RES_LIMITS, lim_w);
-            last_res_limits = k.res_limits;
-            has_last_res_limits = true;
-        }
-        if (!has_zero_start_xyz) {
-            emit_sh_reg(REG_COMPUTE_START_X, start_n);
-            has_zero_start_xyz = true;
-        } else {
-            emit_sh_reg(REG_COMPUTE_START_X + 3u, num_t);
-        }
+        // Always emit RES_LIMITS and START_{X,Y,Z} unconditionally so interleaved/reused
+        // StaticIBs never inherit stale SH register state from a prior IB on the same queue.
+        emit_sh_reg(REG_COMPUTE_RES_LIMITS, lim_w);
+        last_res_limits = k.res_limits;
+        has_last_res_limits = true;
+        emit_sh_reg(REG_COMPUTE_START_X, start_n);
+        has_zero_start_xyz = true;
         if (!user_sgprs.empty()) {
             emit_sh_reg(REG_COMPUTE_USER_DATA_0, user_sgprs);
         }
@@ -267,6 +264,21 @@ struct alignas(64) ComputeRing {
     void submit_ib_pair_step(const StaticIB& ib_a, uint64_t fence_va_a, uint32_t fence_val_a, bool flush_gl2_a,
                              const StaticIB& ib_b, uint64_t fence_va_b, uint32_t fence_val_b, bool flush_gl2_b,
                              bool send_irq_b = false, uint32_t int_ctxid = 0u) noexcept {
+        assert(ib_a.size_dw > 0u && ib_a.size_dw <= IB_SIZE_MASK);
+        assert(ib_b.size_dw > 0u && ib_b.size_dw <= IB_SIZE_MASK);
+        if (ib_a.size_dw == 0u || ib_a.size_dw > IB_SIZE_MASK ||
+            ib_b.size_dw == 0u || ib_b.size_dw > IB_SIZE_MASK) {
+            return;
+        }
+        // Guard against ring wraparound overwriting unconsumed PM4 packets (pair writes 24 DW).
+        if (rptr_mem != nullptr) {
+            const uint64_t ring_cap_dw = static_cast<uint64_t>(ring_mask_dw) + 1ull;
+            while ((put_dw - __atomic_load_n(rptr_mem, __ATOMIC_ACQUIRE)) + 24ull > ring_cap_dw) {
+#if defined(__x86_64__)
+                __builtin_ia32_pause();
+#endif
+            }
+        }
         auto push = [&](uint32_t w) noexcept {
             ring_dw[put_dw++ & ring_mask_dw] = w;
         };

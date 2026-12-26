@@ -494,6 +494,7 @@ class ChunkedPrefillScheduler {
               static_cast<uint32_t>(req.total_prompt_tokens), true);
           if (take == 0U) take = static_cast<uint32_t>(std::min<size_t>(rem, max_take));
         }
+        take = static_cast<uint32_t>(std::min<size_t>(take, std::min<size_t>(rem, max_take)));
 #endif
 
         PrefillSlice slice{};

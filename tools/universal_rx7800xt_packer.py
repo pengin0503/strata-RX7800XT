@@ -20,7 +20,7 @@ from typing import Any, Mapping, Sequence
 MIB_PER_GIB: float = 1024.0
 GIB_TO_GB: float = (1024.0 ** 3) / 1e9
 
-VRAM_HARD_CAP_GIB: float = 14.50
+VRAM_HARD_CAP_GIB: float = 15.50
 VRAM_HARD_CAP_MIB: float = VRAM_HARD_CAP_GIB * MIB_PER_GIB
 TOTAL_SYSTEM_RAM_GIB: float = 32.00
 RAM_HARD_CAP_GIB: float = 25.50

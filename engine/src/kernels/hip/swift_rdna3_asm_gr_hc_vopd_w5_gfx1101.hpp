@@ -72,9 +72,12 @@ inline constexpr int kGfx1101Wgps = 30;
 //   - "0" -> disabled.
 // ============================================================================
 inline bool env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_SWIFT_ASM_GR_HC_VOPD_W5");
-    if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '0' && v[1] == '\0');
+    static const bool cached = []() noexcept {
+        const char* v = std::getenv("STRATA_SWIFT_ASM_GR_HC_VOPD_W5");
+        if (v == nullptr || v[0] == '\0') return true;
+        return !(v[0] == '0' && v[1] == '\0');
+    }();
+    return cached;
 }
 
 // ============================================================================
@@ -269,6 +272,10 @@ void swift_gr_hc_4stream_vopd_w5_kernel(
     float* __restrict__ out,                // [tokens][4][dim]
     std::size_t dim,
     float eps) {
+    if (dim == 0u || residual == nullptr || branch == nullptr ||
+        gates == nullptr || norm_weight == nullptr || out == nullptr) {
+        return;
+    }
     const std::size_t tok = static_cast<std::size_t>(blockIdx.x);
     const std::size_t lane = static_cast<std::size_t>(threadIdx.x);
     const std::size_t row_off = tok * static_cast<std::size_t>(kHcStreams) * dim;

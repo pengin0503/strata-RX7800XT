@@ -24,8 +24,8 @@ export const KPI_TARGETS = Object.freeze({
   THINKING_REDUCTION_TARGET_RATE: 0.50,
   THINKING_REDUCTION_YELLOW_MIN_RATE: 0.30,
   THINKING_MAX_QUALITY_ALERTS: 0,
-  VRAM_CAP_GIB: 14.50,
-  VRAM_CAP_MIB: 14_848,
+  VRAM_CAP_GIB: 15.50,
+  VRAM_CAP_MIB: 15_872,
   VRAM_PACKING_GREEN_MIN_RATE: 0.75,
   VRAM_EXPERT_RESIDENCY_GREEN_MIN_RATE: 0.85,
   VRAM_EXPERT_RESIDENCY_YELLOW_MIN_RATE: 0.70,
@@ -763,10 +763,10 @@ export function evaluateVramPackingKpi(raw = {}, stats = null) {
     input.vramCapMib ?? input.dxgiBudgetMib,
     { min: 1, max: INPUT_LIMITS.MAX_SAFE_MIB, stats },
   );
-  // Enforce hard 14,848 MiB (14.50 GiB) ceiling for RX 7800 XT WDDM 1.50 GiB safety reserve
+  // Respect caller-provided OS profile cap (e.g. 15,872 MiB Linux headless), capped at physical 16,384 MiB
   const effectiveCapMib =
     requestedCapMib !== null
-      ? Math.min(requestedCapMib, KPI_TARGETS.VRAM_CAP_MIB)
+      ? Math.min(requestedCapMib, 16_384)
       : KPI_TARGETS.VRAM_CAP_MIB;
 
   const rawUsedMib = sanitizeFiniteNumber(

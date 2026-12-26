@@ -40,8 +40,11 @@ namespace strata::kernels::gfx1101 {
 // 0. Runtime Gate (Opt-In, Default OFF, gfx11* Architecture Guard)
 // ===========================================================================
 inline bool fused_gemv_env_enabled() noexcept {
-    const char* v = std::getenv("STRATA_GFX1101_FUSED_GEMV");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    static const bool cached = []() noexcept {
+        const char* v = std::getenv("STRATA_GFX1101_FUSED_GEMV");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return cached;
 }
 
 inline bool is_gfx11_wmma_arch(const char* gcn) noexcept {

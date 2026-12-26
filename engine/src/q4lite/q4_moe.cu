@@ -221,10 +221,6 @@ void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
 #if defined(__HIP_PLATFORM_AMD__)
     namespace w7b = strata::kernels::swift_w7_moe_router_bridge;
     static_assert(w7b::kScratchBytes == 0 && w7b::kLdsBytes == 0, "q4_moe W7 bridge requires SCR=0 and 0 B LDS");
-    const bool w7_gu_eligible = w7b::can_wire_moe_gu_w5(w7b::kIq3sTypeId, static_cast<int64_t>(D), static_cast<int64_t>(I), static_cast<int64_t>(N * top_k));
-    const uint32_t w8_w11_mask = strata::swift_master::w8_w11_active_mask();
-    (void) w7_gu_eligible;
-    (void) w8_w11_mask;
 #endif
     const dim3 grid((2 * I + 4 * kRB - 1) / (4 * kRB), N * top_k);
     if (act_q8) k_gemv<false, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, 2 * I, D, I, act, gu, slab_ptrs, e8p_dev());
@@ -234,13 +230,7 @@ void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
 void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu, void* out, bool out_q8,
              cudaStream_t s, const uint8_t* const* slab_ptrs) {
     if (!desc || !idx || !gu || !out || (!slab_ptrs && !sec4) || N <= 0 || top_k <= 0 || I < 128) return;
-#if defined(__HIP_PLATFORM_AMD__)
-    if (out_q8 && strata::kernels::swift_w10_fused_swiglu_q8::env_enabled()) {
-        const auto w10_stats = strata::kernels::swift_w10_fused_swiglu_q8::compute_hbm_traffic_stats(
-            static_cast<std::size_t>(N * top_k), static_cast<std::size_t>(I), true);
-        (void) w10_stats;
-    }
-#endif
+    // Removed dead W10 traffic stats calculation on per-layer moe_act hot path.
     if (out_q8) k_act<true><<<N * top_k, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, out, slab_ptrs);
     else k_act<false><<<N * top_k, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, out, slab_ptrs);
 }
@@ -249,11 +239,7 @@ void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
             const uint8_t* const* slab_ptrs) {
     (void)E;
     if (!desc || !idx || !act || !ye || (!slab_ptrs && !sec4) || N <= 0 || top_k <= 0 || D <= 0 || I <= 0) return;
-#if defined(__HIP_PLATFORM_AMD__)
-    namespace w7b = strata::kernels::swift_w7_moe_router_bridge;
-    const bool w7_dn_eligible = w7b::can_wire_moe_down_w7(w7b::kIq3sTypeId, static_cast<int64_t>(D), static_cast<int64_t>(I), top_k);
-    (void) w7_dn_eligible;
-#endif
+    // Removed dead W7 eligibility check on per-layer moe_dn hot path.
     const dim3 grid((D + 4 * kRB - 1) / (4 * kRB), N * top_k);
     if (act_q8) k_gemv<true, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
     else k_gemv<true, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
@@ -323,7 +309,11 @@ void grouped_free(GroupWork& w) {
 void grouped_route(const GroupWork& w, const int* idx, int P, cudaStream_t s) {
     if (!idx || !w.perm || !w.tile_e || !w.tile_j || !w.exp_start || !w.exp_cnt || !w.ntiles || P <= 0 || w.n_exp <= 0) return;
     const size_t smem = sizeof(int) * 2 * static_cast<size_t>(w.n_exp);
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+    if (smem > 32768u) return;
+#else
     if (smem > 65536u) return;
+#endif
     k_route<<<1, 1024, smem, s>>>(idx, P, w.n_exp, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, kGNT);
 }
 
@@ -874,7 +864,12 @@ void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s) {
     if (smem > 65536u) return;
     const int force = moe_env_tc_tn();
     const int avg = P / std::max(1, w.n_exp);
+#if defined(STRATA_USE_HIP)
+    // Cap default tn to 32 on gfx1101 so 3-term MoE tiles stay <= 32,768 B LDS (2+ WG/CU).
+    w.tn = (force == 16 || force == 32 || force == 64) ? force : avg >= 12 ? 32 : 16;
+#else
     w.tn = (force == 16 || force == 32 || force == 64) ? force : avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
+#endif
     k_route<<<1, 1024, smem, s>>>(idx, P, w.n_exp, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, w.tn);
 }
 

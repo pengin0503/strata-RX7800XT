@@ -94,7 +94,7 @@ const DEFAULT_STATUS: LocalRlhfStatus = {
   },
   vram: {
     enabled: false,
-    safeCapMiB: 14848,
+    safeCapMiB: 15872,
   },
 };
 
@@ -328,7 +328,7 @@ export function LocalRlhfSetting() {
   const rsdAcceptPct = clampPct(status.rsd?.acceptRate);
   const rsdSavingsPct = clampPct(status.rsd?.estimatedFlopsSavingsRatio);
   const rawCap = status.vram?.safeCapMiB;
-  const safeCapMiB = typeof rawCap === 'number' && Number.isFinite(rawCap) && rawCap > 0 ? Math.round(rawCap) : 14848;
+  const safeCapMiB = typeof rawCap === 'number' && Number.isFinite(rawCap) && rawCap > 0 ? Math.round(rawCap) : 15872;
   const rawHeadroom = status.vram?.headroom?.headroomMiB;
   const headroomMiB = typeof rawHeadroom === 'number' && Number.isFinite(rawHeadroom) ? Math.max(0, Math.round(rawHeadroom)) : undefined;
   const safePairCount = Number.isFinite(status.pairCount) && status.pairCount >= 0 ? Math.floor(status.pairCount) : 0;

@@ -1273,8 +1273,11 @@ inline bool rdna_gr_env_bool(const char* name, bool default_val) {
 }
 
 inline int gr_down_rw_requested() {
-    const int rw = rdna_gr_parse_int(std::getenv("STRATA_RDNA_GR_DOWN_RW"), 2);
-    return (rw == 1 || rw == 2) ? rw : 2;
+    static const int rw = []() {
+        const int v = rdna_gr_parse_int(std::getenv("STRATA_RDNA_GR_DOWN_RW"), 2);
+        return (v == 1 || v == 2) ? v : 2;
+    }();
+    return rw;
 }
 
 bool rdna_gr_is_gfx1101(int dev) {
@@ -1298,10 +1301,11 @@ bool rdna_gr_is_gfx1101(int dev) {
 template <int T>
 hc_up_exact_q8::Reader gr_reader() {
     constexpr bool swift = N == 2048 && HC == 4 && LR == 256;
-    return {rdna_gr_env_bool("STRATA_RDNA_GR_STREAM", false),
-            rdna_gr_env_bool("STRATA_RDNA_GR_FINE_UP", false),
-            swift && T <= 3 && rdna_gr_env_bool("STRATA_RDNA_GR_UP_PAIR", false),
-            swift && T == 1 && rdna_gr_env_bool("STRATA_RDNA_GR_DOWN_PAIR", false)};
+    static const bool s_stream = rdna_gr_env_bool("STRATA_RDNA_GR_STREAM", false);
+    static const bool s_fine_up = rdna_gr_env_bool("STRATA_RDNA_GR_FINE_UP", false);
+    static const bool s_up_pair = rdna_gr_env_bool("STRATA_RDNA_GR_UP_PAIR", false);
+    static const bool s_down_pair = rdna_gr_env_bool("STRATA_RDNA_GR_DOWN_PAIR", false);
+    return {s_stream, s_fine_up, swift && T <= 3 && s_up_pair, swift && T == 1 && s_down_pair};
 }
 
 // Separate cache: the canonical and dual-mirror kernels have different
@@ -1624,10 +1628,13 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
 }  // namespace
 
 bool rdna_gr_enabled() {
-    if (const char* v = std::getenv("STRATA_GR_RDNA"); v != nullptr && v[0] != '\0') {
-        return rdna_gr_parse_bool(v, false);
-    }
-    return rdna_gr_env_bool("STRATA_HIP_FAST_DEC", false);
+    static const bool enabled = []() {
+        if (const char* v = std::getenv("STRATA_GR_RDNA"); v != nullptr && v[0] != '\0') {
+            return rdna_gr_parse_bool(v, false);
+        }
+        return rdna_gr_env_bool("STRATA_HIP_FAST_DEC", false);
+    }();
+    return enabled;
 }
 
 bool rdna_gr_up_fp16_supported() {

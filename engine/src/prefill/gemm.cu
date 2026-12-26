@@ -163,8 +163,10 @@ int current_cc() {
 }
 // 0: cuBLAS's BF16 GEMM, 1: through FP16 (tensor cores), 2: through FP32 (Pascal)
 int bf16_path() {
-    const char* v = std::getenv("STRATA_BF16_TC");
-    const int forced = (v != nullptr && v[0] != '\0') ? parse_int_safe(v, 0) : -1;
+    static const int forced = []() {
+        const char* v = std::getenv("STRATA_BF16_TC");
+        return (v != nullptr && v[0] != '\0') ? parse_int_safe(v, 0) : -1;
+    }();
     const int cc = current_cc();
     if (forced == 2 && cc > 0) return 1;   // a test mode: the FP16 path on any card (gemm_bf16_parity on sm_80+)
     if (cc <= 0 || cc >= 80) return 0;
@@ -172,11 +174,14 @@ int bf16_path() {
     if (forced >= 0) return forced != 0 ? 1 : 0;
     return cc < 75 ? 1 : 0;
 }
-bool grow(uint16_t*& p, int64_t& have, int64_t want) {   // `have`, `want`: 2-byte elements
+bool grow(uint16_t*& p, int64_t& have, int64_t want, cudaStream_t stream = nullptr) {   // `have`, `want`: 2-byte elements
     if (want <= 0) return want == 0;
     if ((uint64_t) want > SIZE_MAX / sizeof(uint16_t)) return false;
     if (have >= want) return true;
-    if (p) (void) cudaFree(p);
+    if (p) {
+        if (stream) (void) sync_stream_query_first(stream);
+        (void) cudaFree(p);
+    }
     p = nullptr;
     have = 0;
     if (cudaMalloc((void**) &p, (size_t) want * sizeof(uint16_t)) != cudaSuccess) { (void) cudaGetLastError(); p = nullptr; return false; }
@@ -211,8 +216,10 @@ void f16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
 }
 int g_dense_f32 = -1;   // gemm_set_dense_f32 (the parity test: 0 / 1 on any card); -1 = STRATA_DENSE_F32
 bool dense_f32_on() {
-    const char* v = std::getenv("STRATA_DENSE_F32");
-    const bool env = (v != nullptr && parse_int_safe(v, 0) != 0);
+    static const bool env = []() {
+        const char* v = std::getenv("STRATA_DENSE_F32");
+        return v != nullptr && parse_int_safe(v, 0) != 0;
+    }();
     if (g_dense_f32 >= 0) return g_dense_f32 != 0;
     if (!env) return false;
     const int cc = current_cc();
@@ -296,9 +303,11 @@ void rdna2_widen(const uint16_t* in, float* out, int64_t n, bool bf16, cudaStrea
 }
 // whether this GEMM runs as an SGEMM (see above)
 bool rdna2_sgemm_on(int64_t N) {
-    const char* v_env = std::getenv("STRATA_RDNA2_SGEMM");
-    const int mode = (v_env == nullptr || v_env[0] == '\0') ? 0
-                   : (std::strcmp(v_env, "all") == 0 ? 2 : (parse_int_safe(v_env, 0) > 0 ? 1 : 0));
+    static const int mode = []() {
+        const char* v_env = std::getenv("STRATA_RDNA2_SGEMM");
+        return (v_env == nullptr || v_env[0] == '\0') ? 0
+             : (std::strcmp(v_env, "all") == 0 ? 2 : (parse_int_safe(v_env, 0) > 0 ? 1 : 0));
+    }();
     if (mode == 0 || N < 64) return false;
     if (mode == 2) return true;
     static std::atomic<int> arch[64] = {};   // per device: 0 not known, 1 gfx103x, 2 another architecture
@@ -466,26 +475,29 @@ struct WmmaEnvFlags {
     bool wmma_on;
     bool wmma_bf16_on;
 };
-// Dynamic per-run snapshot (or fresh std::getenv outside ScopedRunEnv; never static-cached).
+// Uses active ScopedRunEnv snapshot when present; caches fallback std::getenv once per process.
 WmmaEnvFlags wmma_gemm_flags() {
     if (const auto* snap = strata::prefill::env_cfg::active_run_env()) {
         return {snap->wmma_v2, snap->wmma_on, snap->wmma_bf16_on};
     }
-    const char* wmma_v = std::getenv("STRATA_WMMA_GEMM");
-    const bool explicit_off = (wmma_v && wmma_v[0] == '0' && wmma_v[1] == '\0');
-    const char* wmma_v2_env = std::getenv("STRATA_WMMA_GEMM_V2");
-    const bool v2 = (wmma_v2_env && parse_int_safe(wmma_v2_env, 0) > 0);
-    bool on = (wmma_v && wmma_v[0] != 0 && wmma_v[0] != '0') || v2;
-    if (!on && !explicit_off) {
-        const char* wmma_sw = std::getenv("STRATA_RDNA3_WMMA_SWIZZLE");
-        on = (wmma_sw && parse_int_safe(wmma_sw, 0) > 0);
-    }
-    bool bf16_on = true;
-    if (on) {
-        const char* bf16_v = std::getenv("STRATA_WMMA_BF16");
-        bf16_on = !bf16_v || (bf16_v[0] != 0 && bf16_v[0] != '0');
-    }
-    return {v2, on, bf16_on};
+    static const WmmaEnvFlags cached = []() -> WmmaEnvFlags {
+        const char* wmma_v = std::getenv("STRATA_WMMA_GEMM");
+        const bool explicit_off = (wmma_v && wmma_v[0] == '0' && wmma_v[1] == '\0');
+        const char* wmma_v2_env = std::getenv("STRATA_WMMA_GEMM_V2");
+        const bool v2 = (wmma_v2_env && parse_int_safe(wmma_v2_env, 0) > 0);
+        bool on = (wmma_v && wmma_v[0] != 0 && wmma_v[0] != '0') || v2;
+        if (!on && !explicit_off) {
+            const char* wmma_sw = std::getenv("STRATA_RDNA3_WMMA_SWIZZLE");
+            on = (wmma_sw && parse_int_safe(wmma_sw, 0) > 0);
+        }
+        bool bf16_on = true;
+        if (on) {
+            const char* bf16_v = std::getenv("STRATA_WMMA_BF16");
+            bf16_on = !bf16_v || (bf16_v[0] != 0 && bf16_v[0] != '0');
+        }
+        return {v2, on, bf16_on};
+    }();
+    return cached;
 }
 struct PfGemmEnv {
     bool pf_on;
@@ -496,10 +508,13 @@ PfGemmEnv pf_gemm_env() {
     if (const auto* snap = strata::prefill::env_cfg::active_run_env()) {
         return {snap->pf_gemm_on, snap->pf_pad_on, snap->pf_switch_min_t};
     }
-    const char* pf_v = std::getenv("STRATA_PF_GEMM");
-    const char* pad_v = std::getenv("STRATA_PF_PAD");
-    const char* min_v = std::getenv("STRATA_PF_SWITCH_MIN_T");
-    return {pf_v && pf_v[0] == '1', pad_v && pad_v[0] == '1', parse_i64_safe(min_v, 0)};
+    static const PfGemmEnv cached = []() -> PfGemmEnv {
+        const char* pf_v = std::getenv("STRATA_PF_GEMM");
+        const char* pad_v = std::getenv("STRATA_PF_PAD");
+        const char* min_v = std::getenv("STRATA_PF_SWITCH_MIN_T");
+        return {pf_v && pf_v[0] == '1', pad_v && pad_v[0] == '1', parse_i64_safe(min_v, 0)};
+    }();
+    return cached;
 }
 #endif
 #if defined(__HIPCC__)
@@ -612,8 +627,8 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         for (;;) {
             const int64_t max_rows = std::numeric_limits<int64_t>::max() / ((int64_t) mult * K);
             if (w_rows <= max_rows && x_rows <= max_rows &&
-                grow(tc_w_, tc_w_elems_, (int64_t) mult * w_rows * K) &&
-                grow(tc_x_, tc_x_elems_, (int64_t) mult * x_rows * K)) { fit = true; break; }
+                grow(tc_w_, tc_w_elems_, (int64_t) mult * w_rows * K, (cudaStream_t) stream_) &&
+                grow(tc_x_, tc_x_elems_, (int64_t) mult * x_rows * K, (cudaStream_t) stream_)) { fit = true; break; }
             if (w_rows <= 64 && x_rows <= 64) break;
             w_rows = std::max<int64_t>(std::min<int64_t>(w_rows, 64), w_rows / 2);
             x_rows = std::max<int64_t>(std::min<int64_t>(x_rows, 64), x_rows / 2);
@@ -661,7 +676,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #if !defined(__HIPCC__)
     if (x_f16) {   // not the tensor-core path after all (one output row, or no room): X back to BF16, a slice at a time
         const int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
-        if (!grow(tc_x_, tc_x_elems_, x_rows * K)) {
+        if (!grow(tc_x_, tc_x_elems_, x_rows * K, (cudaStream_t) stream_)) {
             std::fprintf(stderr, "prefill gemm: no GPU memory for converting an FP16 image back to BF16\n");
             std::exit(1);
         }
@@ -820,8 +835,11 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
     if (snap != nullptr) {
         enabled = snap->dense_mmq_on;
     } else {
-        const char* e_mmq = std::getenv("STRATA_DENSE_MMQ");
-        enabled = (e_mmq != nullptr && e_mmq[0] == '1');
+        static const bool cached = []() {
+            const char* e_mmq = std::getenv("STRATA_DENSE_MMQ");
+            return e_mmq != nullptr && e_mmq[0] == '1';
+        }();
+        enabled = cached;
     }
     if (!enabled || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
     // K must be a multiple of 256: llama.cpp's MMQ loads the weights in 256-value K chunks, and the
@@ -845,13 +863,22 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
     const size_t ids_rows = (size_t) mmq::mmq_ids_table_rows((uint64_t) kRows, (uint64_t) kRows);
     const size_t ident_off = up(mmq::q8_bytes(kRows, kMaxK));
     const size_t bounds_off = ident_off + up(ids_rows * 4);
-    if (!mmq_buf_) {
-        if (cudaMalloc(&mmq_buf_, bounds_off + 256) != cudaSuccess) {
-            cudaGetLastError();
+    if (!mmq_buf_ || !mmq_ctx_) {
+        if (!mmq_buf_ && cudaMalloc(&mmq_buf_, bounds_off + 256) != cudaSuccess) {
+            (void) cudaGetLastError();
             mmq_failed_ = true;
             return false;
         }
-        mmq_ctx_ = new mmq::Context();
+        if (!mmq_ctx_) {
+            mmq::Context* ctx_new = new (std::nothrow) mmq::Context();
+            if (!ctx_new) {
+                (void) cudaFree(mmq_buf_);
+                mmq_buf_ = nullptr;
+                mmq_failed_ = true;
+                return false;
+            }
+            mmq_ctx_ = ctx_new;
+        }
         mmq::iota((int32_t*) ((uint8_t*) mmq_buf_ + ident_off), (int64_t) ids_rows, stream_);
         std::fprintf(stderr, "prefill gemm: dense MMQ on (STRATA_DENSE_MMQ=1)\n");
     }
@@ -906,7 +933,8 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
            "cublasGemmEx f16 out");
     }
     const auto* snap = strata::prefill::env_cfg::active_run_env();
-    const bool dbg_nan = snap != nullptr ? snap->dbg_nan_set : (std::getenv("STRATA_DBG_NAN") != nullptr);
+    static const bool dbg_nan_fallback = (std::getenv("STRATA_DBG_NAN") != nullptr);
+    const bool dbg_nan = snap != nullptr ? snap->dbg_nan_set : dbg_nan_fallback;
     widen_rows_f16<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y, N, ldy, dbg_nan ? 1 : 0);
     if (dbg_nan) {   // debug only: a sync per GEMM
         unsigned long long bad = 0, zero_count = 0;
@@ -948,8 +976,11 @@ bool Gemm::native_shared_pfg(const uint16_t* x, const void* gate, const void* up
         if (snap != nullptr) {
             control = snap->shared_pfg_is_zero;
         } else {
-            const char* setting = std::getenv("STRATA_PF_SHARED_PFG");
-            control = setting != nullptr && std::strcmp(setting, "0") == 0;
+            static const bool cached = []() {
+                const char* setting = std::getenv("STRATA_PF_SHARED_PFG");
+                return setting != nullptr && std::strcmp(setting, "0") == 0;
+            }();
+            control = cached;
         }
     }
     if (t < shared_pfg::kMinTokens || (!enabled && !control)) return false;
@@ -962,8 +993,11 @@ bool Gemm::native_shared_pfg(const uint16_t* x, const void* gate, const void* up
     const bool cache_on = snap != nullptr
         ? (snap->w16_cache_set ? snap->w16_cache_nonzero : w16_auto_default_().load())
         : ([&]() {
-            const char* cache = std::getenv("STRATA_PF_W16_CACHE_MIB");
-            return cache != nullptr ? std::strcmp(cache, "0") != 0 : w16_auto_default_().load();
+            static const int cached = []() {
+                const char* cache = std::getenv("STRATA_PF_W16_CACHE_MIB");
+                return cache != nullptr ? (std::strcmp(cache, "0") != 0 ? 1 : 0) : -1;
+            }();
+            return cached >= 0 ? (cached != 0) : w16_auto_default_().load();
           }());
     if (w16_budget_ > 0 || cache_on) return false;
     if (!shared_pfg::shape(t, n, k, scratch_elems_, pf.pad_on) || !x || !gate || !up || !h || !scratch_ ||

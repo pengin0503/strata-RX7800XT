@@ -181,11 +181,15 @@ STRATA_W11_HD std::int32_t rdna3_dot4_i8_exact(
     std::int32_t a_packed,
     std::int32_t b_packed,
     std::int32_t acc) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+    return __builtin_amdgcn_sudot4(true, a_packed, true, b_packed, acc, false);
+#else
     const auto ua = static_cast<std::uint32_t>(a_packed);
     const std::uint32_t b_u8 = static_cast<std::uint32_t>(b_packed) ^ 0x80808080u;
     const std::int32_t dot_biased = strata::rdna3::dot4_iu8(ua, b_u8, acc);
     const std::int32_t sum_a = strata::rdna3::dot4_iu8(ua, 0x01010101u, 0);
     return dot_biased - (sum_a * 128);
+#endif
 }
 
 /// Wave32 butterfly absmax reduction via `ds_swizzle_b32` on gfx1101 (0 B LDS).
@@ -193,15 +197,15 @@ STRATA_W11_HD float rdna3_wave32_absmax_swizzle(float val) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     float m = fabsf(val);
     float peer = 0.0f;
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x401f" : "=v"(peer) : "v"(m));
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0xc01f" : "=v"(peer) : "v"(m));
     m = fmaxf(m, peer);
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x201f" : "=v"(peer) : "v"(m));
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0xa01f" : "=v"(peer) : "v"(m));
     m = fmaxf(m, peer);
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x101f" : "=v"(peer) : "v"(m));
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x901f" : "=v"(peer) : "v"(m));
     m = fmaxf(m, peer);
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x081f" : "=v"(peer) : "v"(m));
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x881f" : "=v"(peer) : "v"(m));
     m = fmaxf(m, peer);
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x041f" : "=v"(peer) : "v"(m));
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x841f" : "=v"(peer) : "v"(m));
     m = fmaxf(m, peer);
     return m;
 #else
@@ -214,15 +218,15 @@ STRATA_W11_HD float rdna3_wave32_sum_swizzle(float val) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     float s = val;
     float peer = 0.0f;
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x401f" : "=v"(peer) : "v"(s));
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0xc01f" : "=v"(peer) : "v"(s));
     s += peer;
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x201f" : "=v"(peer) : "v"(s));
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0xa01f" : "=v"(peer) : "v"(s));
     s += peer;
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x101f" : "=v"(peer) : "v"(s));
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x901f" : "=v"(peer) : "v"(s));
     s += peer;
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x081f" : "=v"(peer) : "v"(s));
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x881f" : "=v"(peer) : "v"(s));
     s += peer;
-    asm volatile("ds_swizzle_b32 %0, %1 offset:0x041f" : "=v"(peer) : "v"(s));
+    asm volatile("ds_swizzle_b32 %0, %1 offset:0x841f" : "=v"(peer) : "v"(s));
     s += peer;
     return s;
 #else

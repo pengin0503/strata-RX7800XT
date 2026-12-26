@@ -383,14 +383,19 @@ void FileExpertSource::ram_worker() {
             job->state = 3;
             continue;
         }
-        if (job->buf.size() != (size_t) bytes) job->buf.resize((size_t) bytes);
-        const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = copy_from_files(job->layer, job->in, job->buf.data());
-        file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
-                           std::memory_order_relaxed);
-        if (ok) {
-            file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
-            ram_staged_reads_.fetch_add(1, std::memory_order_relaxed);
+        bool ok = false;
+        try {
+            if (job->buf.size() != (size_t) bytes) job->buf.resize((size_t) bytes);
+            const auto t0 = std::chrono::steady_clock::now();
+            ok = copy_from_files(job->layer, job->in, job->buf.data());
+            file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                               std::memory_order_relaxed);
+            if (ok) {
+                file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+                ram_staged_reads_.fetch_add(1, std::memory_order_relaxed);
+            }
+        } catch (...) {
+            ok = false;
         }
         std::lock_guard<std::mutex> lk(ram_mu_);
         job->state = ok ? 2 : 3;

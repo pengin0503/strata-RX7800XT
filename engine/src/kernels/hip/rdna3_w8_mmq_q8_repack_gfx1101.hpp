@@ -167,10 +167,17 @@ STRATA_W8_MMQ_HD int32_t rdna3_dot4_s8x4_via_iu8(
     uint32_t a_s8x4,
     uint32_t b_s8x4,
     int32_t acc) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+    return __builtin_amdgcn_sudot4(
+        true, static_cast<int32_t>(a_s8x4),
+        true, static_cast<int32_t>(b_s8x4),
+        acc, false);
+#else
     const uint32_t a_biased = a_s8x4 ^ 0x80808080u;
     const int32_t biased_dot = rdna3_dot4_iu8(a_biased, b_s8x4, acc);
     const int32_t b_sum = rdna3_dot4_iu8(0x01010101u, b_s8x4, 0);
     return biased_dot - (b_sum * 128);
+#endif
 }
 
 /// Packs 4 signed int8 values into a single little-endian uint32_t word

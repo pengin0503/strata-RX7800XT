@@ -187,13 +187,19 @@ struct VramKv {
 };
 VramKv& vram_kv() { static VramKv v; return v; }
 size_t park_vram_budget() {
-    const int64_t mib = parse_env_i64("STRATA_PARK_VRAM_MIB", 0);
-    if (mib <= 0 || static_cast<uint64_t>(mib) > (std::numeric_limits<size_t>::max)() >> 20) return 0;
-    return static_cast<size_t>(mib) << 20;
+    static const size_t cached = []() noexcept -> size_t {
+        const int64_t mib = parse_env_i64("STRATA_PARK_VRAM_MIB", 0);
+        if (mib <= 0 || static_cast<uint64_t>(mib) > (std::numeric_limits<size_t>::max)() >> 20) return 0;
+        return static_cast<size_t>(mib) << 20;
+    }();
+    return cached;
 }
 bool park_trace() {
-    const char* v = std::getenv("STRATA_PARK_TRACE");
-    return v != nullptr && v[0] != '\0' && v[0] != '0';
+    static const bool cached = []() noexcept {
+        const char* v = std::getenv("STRATA_PARK_TRACE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return cached;
 }
 void vram_kv_unlink_layers(VramKvSlot& s) {
     auto& index = vram_kv().slot_by_layer_tag;
@@ -390,12 +396,11 @@ struct ParkAsync {
 ParkAsync& park_async() { static ParkAsync a; return a; }
 constexpr size_t kParkPiece = (size_t) 4 << 20;
 bool park_async_on() {
-#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
-    return false;
-#else
-    const char* v = std::getenv("STRATA_PARK_ASYNC");
-    return v != nullptr && v[0] == '1';
-#endif
+    static const bool cached = []() noexcept {
+        const char* v = std::getenv("STRATA_PARK_ASYNC");
+        return v != nullptr && v[0] == '1';
+    }();
+    return cached;
 }
 bool on_device(const void* p) {
 #if defined(STRATA_USE_HIP)

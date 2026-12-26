@@ -33,7 +33,7 @@ import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-DEFAULT_VRAM_LIMIT_MIB: float = 14848.0   # 14.50 GiB hard WDDM ceiling
+DEFAULT_VRAM_LIMIT_MIB: float = 15872.0   # 15.50 GiB headless Linux ceiling
 DEFAULT_RAM_LIMIT_MIB: float = 26112.0    # 25.50 GiB host RAM ceiling
 DEFAULT_SDMA_MIN_MBPS: float = 6000.0
 DEFAULT_MAX_VGPR: int = 128

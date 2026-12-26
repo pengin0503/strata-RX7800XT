@@ -136,7 +136,8 @@ inline bool df2_int4_g16_parse_env(const char* val) noexcept {
 }
 
 inline bool df2_int4_g16_enabled() noexcept {
-  return df2_int4_g16_parse_env(std::getenv("STRATA_GLIMMER_DF2_INT4_G16"));
+  static const bool s_enabled = df2_int4_g16_parse_env(std::getenv("STRATA_GLIMMER_DF2_INT4_G16"));
+  return s_enabled;
 }
 
 // --- TopK16 Chunking & Kernel Specialization Selector ---

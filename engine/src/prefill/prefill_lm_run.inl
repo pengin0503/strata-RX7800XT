@@ -54,16 +54,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                            ple_batch_budget_ok(m.region_bytes, ple_recompute && bf16x2(m.f16_io), ple_recompute);
     int ple_q8_mode = -1;
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-    if (const char* setting = std::getenv("STRATA_PF_SWIFT_LM_PLE_Q8");
-        setting && setting[0] >= '0' && setting[0] <= '2' && !setting[1] &&
+    static const char* const ple_q8_setting = std::getenv("STRATA_PF_SWIFT_LM_PLE_Q8");
+    if (ple_q8_setting && ple_q8_setting[0] >= '0' && ple_q8_setting[0] <= '2' && !ple_q8_setting[1] &&
         ple_batch && !multi && !m.pp && LB == 0 && LE == L && hand_in_ == nullptr && next_ == nullptr &&
         m.ss->ple.table->mode() == strata::kernels::PleIo::Direct &&
         std::strcmp(m.ss->ple.table->format(), "Q8_0") == 0 &&
         strata::kernels::cpu::is_swift_iq3_xxs(strata::kernels::cpu::expert_layout(), g) &&
-        moe_metadata_gfx1101()) ple_q8_mode = setting[0] - '0';
+        moe_metadata_gfx1101()) ple_q8_mode = ple_q8_setting[0] - '0';
 #endif
-    const bool ple_q8_probe = ple_q8_mode >= 0 &&
-        env_cfg::is_true_token(std::getenv("STRATA_PLE_TRANSFER_PROBE"));
+    static const bool ple_transfer_probe_env = env_cfg::is_true_token(std::getenv("STRATA_PLE_TRANSFER_PROBE"));
+    const bool ple_q8_probe = ple_q8_mode >= 0 && ple_transfer_probe_env;
     const int64_t S = m.lm.S;
     int64_t tsub = m.T;
     if (lm_force_)

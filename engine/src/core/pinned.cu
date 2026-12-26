@@ -1097,7 +1097,7 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
             const uint64_t L = next_layer.fetch_add(1, std::memory_order_relaxed);
             if (L >= layers) break;
             if (ready != nullptr && L < (uint64_t) (std::numeric_limits<int>::max)())      // the slice must be registered before its pages are touched
-                while (ready->load(std::memory_order_acquire) <= (int) L + 1) std::this_thread::yield();
+                while (ready->load(std::memory_order_acquire) <= (int) L) std::this_thread::yield();
             const uint64_t off = layer_off[(size_t) L];
             uint64_t remaining = layer_bytes[(size_t) L];
             uint64_t pos = 0;
@@ -1193,11 +1193,14 @@ constexpr uint64_t kPinnedZen5CacheLine = 64ULL;
 constexpr uint64_t kPinnedMallCapBytes = 52ULL * 1024ULL * 1024ULL;
 
 inline bool pinned_universal_async_prefetch_enabled() noexcept {
-    const char* v = std::getenv("STRATA_UNIVERSAL_ASYNC_PREFETCH");
-    if (!v || !*v) return false;
-    return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
-           std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
-           std::strcmp(v, "ON") == 0;
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_UNIVERSAL_ASYNC_PREFETCH");
+        if (!v || !*v) return false;
+        return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+               std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
+               std::strcmp(v, "ON") == 0;
+    }();
+    return enabled;
 }
 
 inline uint64_t align_down_zen5_cl(uint64_t n) {

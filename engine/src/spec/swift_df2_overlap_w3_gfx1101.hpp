@@ -36,7 +36,8 @@ namespace strata::spec {
 
 /// Opt-in environment gate: STRATA_SWIFT_DF2_OVERLAP_W3=0|1 (default 0 / false).
 inline bool swift_df2_overlap_w3_enabled() noexcept {
-    return strata::rdna3::env_enabled("STRATA_SWIFT_DF2_OVERLAP_W3", false);
+    static const bool cached = strata::rdna3::env_enabled("STRATA_SWIFT_DF2_OVERLAP_W3", false);
+    return cached;
 }
 
 /// Bounded exponential backoff policy for single-lane host-flag polling.

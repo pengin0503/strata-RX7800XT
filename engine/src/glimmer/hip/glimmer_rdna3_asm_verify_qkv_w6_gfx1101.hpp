@@ -89,7 +89,8 @@ inline bool asm_verify_qkv_w6_parse_env(const char* val) noexcept {
 }
 
 inline bool asm_verify_qkv_w6_enabled() noexcept {
-  return asm_verify_qkv_w6_parse_env(std::getenv("STRATA_GLIMMER_ASM_VERIFY_QKV_W6"));
+  static const bool s_enabled = asm_verify_qkv_w6_parse_env(std::getenv("STRATA_GLIMMER_ASM_VERIFY_QKV_W6"));
+  return s_enabled;
 }
 
 // ============================================================================
@@ -566,7 +567,7 @@ inline void verify_qkv_fused_m16_ref(
 //    with ZERO intermediate HBM writes.
 // ============================================================================
 #if defined(__HIPCC__)
-static __global__ __launch_bounds__(32, 1) void glimmer_verify_qkv_fused_asm_w6_kernel(
+static __global__ __launch_bounds__(32, 4) void glimmer_verify_qkv_fused_asm_w6_kernel(
     const float* __restrict__ x,          // [M, hidden]
     const float* __restrict__ rms_norm_w, // [hidden]
     const _Float16* __restrict__ w_qkv,   // [n_q + n_k + n_v, hidden]
@@ -660,8 +661,7 @@ static __global__ __launch_bounds__(32, 1) void glimmer_verify_qkv_fused_asm_w6_
 
   // Fused per-head QK-RMSNorm + VOPD v_dual_fmac_f32 RoPE epilogue in registers
   // when a tile covers a complete head.
-  if (out_col < n_q + n_k && head_dim >= 2 && (n_tile_base % head_dim) == 0 &&
-      head_dim <= kWmmaN) {
+  if (out_col < n_q + n_k && head_dim == kWmmaN && (n_tile_base % head_dim) == 0) {
     const bool is_q = (out_col < n_q);
     const float* norm_w = is_q ? q_norm_w : k_norm_w;
     for (int m = 0; m < M; ++m) {

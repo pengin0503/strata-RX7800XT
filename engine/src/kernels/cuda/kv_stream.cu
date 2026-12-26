@@ -576,8 +576,11 @@ static bool swift_clock_for(const KvStreamMap& m, const QsaShapes& s, int64_t ca
            s.idx_top_k == 2048 && s.idx_block == 4 && s.page_size == 4 && cap == 2051;
 }
 static void swift_clock_receipt(bool grouped) {
-    const char* flag = std::getenv("STRATA_SWIFT_KV_CLOCK_PROBE");
-    if (!flag || std::strcmp(flag, "1") != 0) return;
+    static const bool s_probe = []() {
+        const char* flag = std::getenv("STRATA_SWIFT_KV_CLOCK_PROBE");
+        return flag != nullptr && std::strcmp(flag, "1") == 0;
+    }();
+    if (!s_probe) return;
     static std::atomic<unsigned> seen{0};
     const unsigned bit = grouped ? 2u : 1u;
     if (!(seen.fetch_or(bit, std::memory_order_relaxed) & bit))

@@ -340,7 +340,10 @@ struct DispatchResult {
     float eps,
     hipStream_t stream) noexcept {
   constexpr W7RouteId kRoute = W7RouteId::kVerifyQkvRopeW6;
-  if (!verify_qkv_rope_w6_can_dispatch(M, hidden, n_q, n_k, n_v, head_dim)) {
+  if (!d_x || !d_rms_norm_w || !d_w_qkv || !d_q_norm_w || !d_k_norm_w ||
+      !d_cos_table || !d_sin_table || !d_q_out || !d_k_out || !d_v_out ||
+      head_dim != df2_hip::asm_verify_qkv_w6::kWmmaN ||
+      !verify_qkv_rope_w6_can_dispatch(M, hidden, n_q, n_k, n_v, head_dim)) {
     return DispatchResult{false, kRoute, "disabled_or_ineligible"};
   }
   const int n_total = n_q + n_k + n_v;
@@ -403,6 +406,9 @@ struct DispatchResult {
   constexpr W7RouteId kRoute = W7RouteId::kVerifyGlobalQ8W5;
   if (!route_enabled(kRoute) || num_q_heads <= 0) {
     return DispatchResult{false, kRoute, "disabled_or_ineligible"};
+  }
+  if (!d_part_m || !d_part_l || !d_part_o || !d_out_o) {
+    return DispatchResult{false, kRoute, "null_buffer"};
   }
   const dim3 grid(static_cast<unsigned int>(num_q_heads));
   rdna3_global_q8_w5::glimmer_global_q8_asm_w5_kernel<
@@ -481,16 +487,25 @@ struct DispatchResult {
     float attn_scale,
     hipStream_t stream) noexcept {
   constexpr W7RouteId kRoute = W7RouteId::kVerifyLocalAttnW6;
-  if (!verify_local_attn_w6_can_dispatch(
+  if (!d_q_f32 || !d_new_k_f32 || !d_new_v_f32 ||
+      !d_k_ring_q8 || !d_k_ring_scale || !d_v_ring_q8 || !d_v_ring_scale || !d_out_o ||
+      !verify_local_attn_w6_can_dispatch(
           verify_m, num_q_heads, num_kv_heads,
           rdna3_local_attn_w6::kDefaultHeadDim, window)) {
     return DispatchResult{false, kRoute, "disabled_or_ineligible"};
   }
+  const dim3 append_grid(static_cast<unsigned int>(num_kv_heads),
+                         static_cast<unsigned int>(verify_m));
+  rdna3_local_attn_w6::glimmer_local_attn_q8_ring_append_w6_kernel<
+      rdna3_local_attn_w6::kDefaultHeadDim><<<append_grid, 32, 0, stream>>>(
+      d_new_k_f32, d_new_v_f32,
+      d_k_ring_q8, d_k_ring_scale, d_v_ring_q8, d_v_ring_scale,
+      base_pos, verify_m, num_kv_heads, window);
   const dim3 grid(static_cast<unsigned int>(num_q_heads),
                   static_cast<unsigned int>(verify_m));
   rdna3_local_attn_w6::glimmer_local_attn_q8_asm_w6_kernel<
       rdna3_local_attn_w6::kDefaultHeadDim><<<grid, 32, 0, stream>>>(
-      d_q_f32, d_new_k_f32, d_new_v_f32,
+      d_q_f32, nullptr, nullptr,
       d_k_ring_q8, d_k_ring_scale, d_v_ring_q8, d_v_ring_scale,
       d_out_o, base_pos, verify_m, num_q_heads, num_kv_heads,
       window, attn_scale);

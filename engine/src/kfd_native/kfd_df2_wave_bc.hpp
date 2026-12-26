@@ -34,9 +34,10 @@ struct alignas(64) Df2ShortlistTable {
     std::vector<int32_t>  prompt_dirty_slots;
 
     void init(int32_t V) {
-        vocab_size = V;
-        seen_bits.assign(static_cast<size_t>((V + 63) / 64), 0ull);
-        tok_to_slot.assign(static_cast<size_t>(V), kInvalidSlot);
+        vocab_size = std::max<int32_t>(0, V);
+        const size_t vsz = static_cast<size_t>(vocab_size);
+        seen_bits.assign((vsz + 63u) / 64u, 0ull);
+        tok_to_slot.assign(vsz, kInvalidSlot);
         prompt_dirty_slots.clear();
         prompt_dirty_slots.reserve(kDynRows);
         fixed_end = 0;

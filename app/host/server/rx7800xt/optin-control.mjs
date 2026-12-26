@@ -724,10 +724,19 @@ export function createOptinAbRunner({
     };
   }
 
+  function cancel() {
+    if (!activeChild) return false;
+    try { activeChild.kill('SIGTERM'); } catch { /* already exited */ }
+    activeChild = null;
+    return true;
+  }
+
   return {
     getState,
     status: getState,
     start,
+    cancel,
+    dispose: cancel,
     applyWinners,
     waitForCompletion: () => activeDone,
     isRunning: () => activeChild !== null && state.status === 'running',

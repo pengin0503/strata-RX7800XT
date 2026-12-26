@@ -115,15 +115,15 @@ struct HeteroSplitPlan {
         const uint32_t total_blocks = static_cast<uint32_t>(I_total / 256);
         if (total_blocks < 8u) return plan;
 
-        // Compute minimum blocks needed on NV so AMD stays <= amd_vram_cap_bytes (with 256 MiB safety margin)
+        // Compute minimum blocks needed on NV so AMD stays <= amd_vram_cap_bytes (with 192 MiB safety margin)
         uint32_t min_blocks_for_vram = 1u;
-        const uint64_t safety = 256ull << 20;
+        const uint64_t safety = 192ull << 20;
         const uint64_t amd_total_no_split = amd_non_ffn_plus_kv_plus_overhead_bytes + total_ffn_bytes;
+        const uint64_t bytes_per_blk_floor = total_ffn_bytes / total_blocks;
         if (amd_total_no_split + safety > amd_vram_cap_bytes && total_ffn_bytes > 0) {
             const uint64_t need_offload = (amd_total_no_split + safety) - amd_vram_cap_bytes;
-            const uint64_t bytes_per_blk = total_ffn_bytes / total_blocks;
-            if (bytes_per_blk > 0) {
-                min_blocks_for_vram = static_cast<uint32_t>((need_offload + bytes_per_blk - 1ull) / bytes_per_blk);
+            if (bytes_per_blk_floor > 0) {
+                min_blocks_for_vram = static_cast<uint32_t>((need_offload + bytes_per_blk_floor - 1ull) / bytes_per_blk_floor);
             }
         }
 
@@ -144,11 +144,19 @@ struct HeteroSplitPlan {
         uint32_t chosen = requested_blocks;
         if (chosen == 0u) {
             if (min_blocks_for_vram > max_blocks_for_nv) return plan;
-            // Measured hardware balance points on RX 7800 XT + RTX 3060 (PCIe Gen3 x4):
-            //   M=16 Verify: 17 blocks (FP16 D2H, 0.05 ms wait, 35.70 ms/r, 70.22 tok/s DFlash2)
-            //                or 16 blocks (FP32 D2H, 68.44 tok/s DFlash2)
-            //   M=1  AR    : 26 blocks (33.3%, 257-272 GB/s on RTX 3060, 40.62 tok/s)
-            const uint32_t k_speed = dflash2_on ? (verify_fp16_d2h ? 17u : 16u) : 26u;
+            // Quant-aware hardware balance points on RX 7800 XT (624 GB/s) + RTX 3060 (360 GB/s, PCIe Gen3 x4):
+            //   Compact FFN (IQ3_XXS/IQ3_S, ~108 MiB/blk):
+            //     M=16 Verify: 17 blocks (FP16 D2H, 0.05 ms wait, 35.69 ms/r median, 34.00 ms min)
+            //                  or 16 blocks (FP32 D2H)
+            //     M=1  AR    : 26 blocks (33.3%, 39.77-40.62 tok/s)
+            //   Heavy FFN (Q4_K_M/Q5_K, >= 132 MiB/blk, ~151.6 MiB/blk):
+            //     M=16 Verify: 21 blocks (FP16 D2H) / 20 blocks (FP32 D2H) -> hides k=26's 5.94 ms/r hetero_wait_nv;
+            //                  clamped naturally by min_blocks_for_vram (e.g. k=22 at 4K w/ 236 MiB AMD headroom, k=43..44 at 256K FP16 KV)
+            //     M=1  AR    : 24 blocks (30.8%, balanced HBM+PCIe ratio for Q4_K_M)
+            const bool heavy_ffn = (bytes_per_blk_floor >= (132ull << 20));
+            const uint32_t k_speed = heavy_ffn
+                ? (dflash2_on ? (verify_fp16_d2h ? 21u : 20u) : 24u)
+                : (dflash2_on ? (verify_fp16_d2h ? 17u : 16u) : 26u);
             chosen = std::min(std::max(k_speed, min_blocks_for_vram), max_blocks_for_nv);
         }
         if (chosen < 1u || chosen > max_blocks_for_nv || chosen >= total_blocks) {

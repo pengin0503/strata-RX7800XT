@@ -1705,7 +1705,7 @@ def run_hetero_2gpu_lean_proofs_gate(
         return _exec_fail(gate_id, name, err_code, rc, elapsed_ms, cmd, stderr, {})
     return _finalize_gate(
         gate_id, name, rc, elapsed_ms, cmd,
-        "StrataHetero2GpuProofs.lean verified (34 theorems, 0 sorry/admit/axiom)" if rc == 0 else f"exit {rc}",
+        "StrataHetero2GpuProofs.lean verified (44 theorems, 0 sorry/admit/axiom)" if rc == 0 else f"exit {rc}",
         {}, [] if rc == 0 else [stderr.strip() or stdout.strip() or f"exit {rc}"],
         fail_error_code="LEAN_CHECK_FAILED",
     )

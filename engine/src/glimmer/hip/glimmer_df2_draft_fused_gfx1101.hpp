@@ -1330,9 +1330,11 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
         node_token[nid] = suffix[path.depth];
         node_parent[nid] = static_cast<uint8_t>(path.parent);
         node_depth[nid] = static_cast<uint8_t>(path.depth + 1u);
+        node_reach[nid] = path.score;
         node_is_primary[nid] = 0u;
+        node_ext_steps[nid] = 0u;
         injected |= 1u << nid;
-        path.accept(nid, node_parent[nid], node_token[nid], suffix);
+        path.accept(nid, node_parent[nid], node_token[nid], suffix, /*neural_agreed=*/false);
       } else if (best_c == kPoolCap) {
         s_done = 1u;
       } else {
@@ -1345,8 +1347,9 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
         node_is_primary[nid] = pool_is_primary[best_c];
         node_ext_steps[nid] = pool_ext_steps[best_c];
 
-        // Advance along a matching neural edge even if it won on its own score.
-        path.accept(nid, node_parent[nid], node_token[nid], suffix);
+        // Advance along a matching neural edge even if it won on its own score,
+        // applying gentler decay because neural and history independently agree.
+        path.accept(nid, node_parent[nid], node_token[nid], suffix, /*neural_agreed=*/true);
         const uint32_t next_row = node_depth[nid];
         if (next_row < draft_rows && step + 1u < target_nodes) {
           if (node_is_primary[nid] != 0u) {
@@ -1363,7 +1366,8 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
               ++pcur;
             }
             s_pool_size = pcur;
-          } else if (node_depth[nid] <= 3u && node_ext_steps[nid] < 2u) {
+          } else if (node_ext_steps[nid] < 2u &&
+                     (node_depth[nid] <= 3u || (node_depth[nid] <= 5u && node_reach[nid] >= 0.15f))) {
             s_recomp_flag = 1u;
             s_recomp_row = static_cast<int>(next_row);
             s_recomp_pred = node_token[nid];

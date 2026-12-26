@@ -39,11 +39,15 @@ struct SuffixFrontier {
     }
 
     STRATA_SUFFIX_HD bool accept(uint32_t node, uint32_t from, int32_t tok,
-                                 const int32_t* suffix) noexcept {
+                                 const int32_t* suffix,
+                                 bool neural_agreed = false) noexcept {
         if (depth >= length || parent != from || suffix[depth] != tok) return false;
         ++depth;
         parent = node;
-        score *= decay;
+        // When the neural drafter independently agrees with the history continuation,
+        // apply a gentler decay 0.5*(1 + decay) < 1 so post-agreement divergence keeps
+        // enough reach to graft onto spare tail nodes without overriding strong neural peaks.
+        score *= neural_agreed ? (0.5f * (1.0f + decay)) : decay;
         return true;
     }
 };

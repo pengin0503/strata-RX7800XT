@@ -325,6 +325,30 @@ MODEL_CATALOG: dict[str, ModelArchSpec] = {
             "Q4_K": QuantVariant("Q4_K", 52.00, 4.70, 11.80, 99.0, is_iq2_or_sub3=False),
         },
     ),
+    "muse-glimmer-1.5-30b": ModelArchSpec(
+        "muse-glimmer-1.5-30b",
+        "Muse Glimmer 1.5-30B Dense Hybrid (13 Global + 39 SWA-2048)",
+        "glimmer",
+        False,
+        30.0,
+        30.0,
+        52,
+        6656,
+        262144,
+        13,
+        2,
+        128,
+        swa_kv_layers=39,
+        swa_kv_heads=2,
+        swa_head_dim=128,
+        swa_window=2048,
+        runtime_scratch_mib=260.0,
+        mtp_head_mib=1825.0,
+        quants={
+            "IQ3_S": QuantVariant("IQ3_S", 11.49, 3.30, 11.49, 96.5),
+            "Q4_K_M": QuantVariant("Q4_K_M", 15.77, 4.53, 15.77, 99.2),
+        },
+    ),
 }
 
 
@@ -776,6 +800,231 @@ def _format_human(v: PackVerdict) -> str:
     return "\n".join(lines)
 
 
+RTX3060_SECONDARY_VRAM_CAP_MIB: float = 12157.0
+RTX3060_NV_SCRATCH_MIB: float = 160.0
+RTX3060_PEAK_BW_GBS: float = 360.0
+PCIE_GEN3_X4_EFF_BW_GBS: float = 3.2
+
+
+@dataclass(frozen=True)
+class DualGpuPackPlan:
+    model_key: str
+    model_name: str
+    quant: str
+    ple_quant: str | None
+    kv_format: str
+    ctx_tokens: int
+    strategy: str
+    verdict: str
+    zero_ssd_ok: bool
+    amd_vram_used_mib: float
+    amd_vram_cap_mib: float
+    amd_headroom_mib: float
+    nv_vram_used_mib: float
+    nv_vram_cap_mib: float
+    nv_headroom_mib: float
+    combined_vram_used_mib: float
+    combined_vram_cap_mib: float
+    ram_used_mib: float
+    ram_cap_mib: float
+    ssd_spill_mib: float
+    amd_weights_mib: float
+    nv_weights_mib: float
+    ram_weights_mib: float
+    ple_placement: str
+    ple_nv_vram_mib: float
+    ple_ram_mib: float
+    kv_vram_mib: float
+    kv_ram_mib: float
+    violations: tuple[str, ...]
+    notes: tuple[str, ...]
+
+
+def pack_model_dual_gpu(
+    spec: ModelArchSpec,
+    quant: str,
+    ctx_tokens: int,
+    *,
+    kv_format: str = "fp16",
+    ple_quant: str | None = None,
+    hw: HardwareBudget = DEFAULT_HW,
+    nv_vram_cap_mib: float = RTX3060_SECONDARY_VRAM_CAP_MIB,
+    amd_safety_margin_mib: float = 192.0,
+    strip_unused_embd: bool = True,
+    dflash2_override_mib: float | None = None,
+) -> DualGpuPackPlan:
+    """Plan 0-SSD 28 GB heterogeneous 2-GPU placement (RX 7800 XT + RTX 3060 12 GB).
+
+    Prioritizes:
+      1. PLE-enabled models (e.g. Qwen4-35B-A3B): place Q4/Q5_1 PLE directly in RTX 3060 VRAM
+         (360 GB/s GDDR6, freeing 11.45+ GiB of host DDR5 RAM for 1M KV / zero swap).
+      2. Dense & MoE models (e.g. Muse-Glimmer-1.5-30B Q4_K_M, Gemma 4 31B Q4_0, Gemma 4 26B Q8_0):
+         split FFN columns / cold MoE experts onto RTX 3060 VRAM so 100% of weights and
+         uncompressed KV fit across the combined 28,029 MiB VRAM pool with 0 B swap.
+    """
+    if isinstance(ctx_tokens, bool) or ctx_tokens <= 0:
+        raise ValueError(f"ctx_tokens must be > 0, got {ctx_tokens}")
+    if not (math.isfinite(nv_vram_cap_mib) and nv_vram_cap_mib > RTX3060_NV_SCRATCH_MIB):
+        raise ValueError(f"nv_vram_cap_mib must be > {RTX3060_NV_SCRATCH_MIB}, got {nv_vram_cap_mib}")
+
+    kv_key = normalize_kv_format(kv_format)
+    kv_spec = KV_FORMATS[kv_key]
+    qspec = _resolve_quant_variant(spec, quant)
+    violations: list[str] = []
+    notes: list[str] = []
+
+    if qspec.is_fp8 or "FP8" in quant.upper():
+        violations.append("REJECTED_ON_GFX1101: RDNA 3 lacks native FP8 WMMA; use Q8_0 instead.")
+
+    resolved_ple: str | None = None
+    ple_total_mib = 0.0
+    if spec.ple_params_b > 0.0:
+        if ple_quant is None:
+            resolved_ple = "Q4" if "Q4" in spec.ple_variants else next(iter(spec.ple_variants), None)
+        elif ple_quant.lower() != "none":
+            if ple_quant not in spec.ple_variants:
+                raise ValueError(f"Unknown PLE quant {ple_quant!r} for {spec.key}. Available: {sorted(spec.ple_variants)}")
+            resolved_ple = ple_quant
+        if resolved_ple is not None:
+            ple_total_mib = spec.ple_variants[resolved_ple].ram_gib * MIB_PER_GIB
+
+    _, _, total_kv_mib = compute_kv_mib(spec, ctx_tokens, kv_key)
+    strip_save = qspec.strip_embd_save_mib if (strip_unused_embd and qspec.supports_strip_embd) else 0.0
+    total_weights_mib = max(0.0, qspec.weights_gib * MIB_PER_GIB - strip_save)
+    drafter_mib = dflash2_override_mib if dflash2_override_mib is not None else spec.mtp_head_mib
+    head_screen_mib = 502.0 if spec.family == "glimmer" and drafter_mib > 0.0 else 0.0
+    amd_fixed_mib = (
+        spec.runtime_scratch_mib
+        + drafter_mib
+        + head_screen_mib
+        + (spec.gdn_active_vram_mib if spec.has_gdn else 0.0)
+        + (FR_SPEC_48K_VRAM_MIB if spec.has_fr_spec_48k else 0.0)
+    )
+
+    amd_cap_mib = hw.vram_cap_mib
+    nv_avail_mib = max(0.0, nv_vram_cap_mib - RTX3060_NV_SCRATCH_MIB)
+    ple_nv_mib = 0.0
+    ple_ram_mib = 0.0
+    ple_placement = "NONE"
+
+    if ple_total_mib > 0.0:
+        if ple_total_mib <= nv_avail_mib:
+            ple_nv_mib = ple_total_mib
+            ple_placement = "RTX3060_VRAM_100%_RESIDENT"
+            notes.append(
+                f"100% of {resolved_ple} PLE ({ple_total_mib / MIB_PER_GIB:.2f} GiB) resident in RTX 3060 GDDR6 "
+                f"(360 GB/s vs 55 GB/s DDR5, 0 GiB host RAM for PLE)."
+            )
+        else:
+            ple_nv_mib = nv_avail_mib
+            ple_ram_mib = ple_total_mib - ple_nv_mib
+            ple_placement = "RTX3060_VRAM_HOT_SPLIT_RAM"
+            notes.append(
+                f"Hot {ple_nv_mib / MIB_PER_GIB:.2f} GiB of {resolved_ple} PLE in RTX 3060 VRAM; "
+                f"{ple_ram_mib / MIB_PER_GIB:.2f} GiB cold tail in DDR5 RAM."
+            )
+
+    nv_free_for_weights = max(0.0, nv_avail_mib - ple_nv_mib)
+    amd_usable_mib = max(0.0, amd_cap_mib - amd_safety_margin_mib)
+
+    kv_vram_mib = total_kv_mib
+    kv_ram_mib = 0.0
+    kv_host_meta_mib = 0.0
+    if amd_fixed_mib + kv_vram_mib + total_weights_mib > amd_usable_mib + nv_free_for_weights:
+        # Demote KV to pinned DDR5 RAM if even combined 28 GB VRAM cannot hold weights + KV
+        kv_ram_mib = total_kv_mib
+        kv_vram_mib = 0.0
+        kv_host_meta_mib = kv_spec.host_meta_mib_per_256k * (ctx_tokens / 262144.0)
+        notes.append("KV demoted to pinned DDR5 RAM to keep maximum model weights in 28 GB VRAM.")
+
+    amd_wt_cap = max(0.0, amd_usable_mib - amd_fixed_mib - kv_vram_mib)
+    if total_weights_mib <= amd_wt_cap:
+        amd_weights_mib = total_weights_mib
+        nv_weights_mib = 0.0
+        ram_weights_mib = 0.0
+    else:
+        need_offload = total_weights_mib - amd_wt_cap
+        nv_weights_mib = min(need_offload, nv_free_for_weights)
+        amd_weights_mib = min(total_weights_mib - nv_weights_mib, amd_wt_cap)
+        ram_weights_mib = max(0.0, total_weights_mib - amd_weights_mib - nv_weights_mib)
+
+    if ple_nv_mib > 0.0 and nv_weights_mib == 0.0:
+        strategy = "PLE_RESIDENT_RTX3060"
+    elif spec.is_moe and nv_weights_mib > 0.0:
+        strategy = "MOE_EXPERT_SPLIT_2GPU"
+    elif nv_weights_mib > 0.0:
+        strategy = "FFN_COLUMN_SPLIT_2GPU"
+    else:
+        strategy = "SINGLE_AMD_SUFFICIENT"
+
+    amd_used_mib = amd_fixed_mib + kv_vram_mib + amd_weights_mib
+    nv_used_mib = (RTX3060_NV_SCRATCH_MIB + ple_nv_mib + nv_weights_mib) if (ple_nv_mib > 0.0 or nv_weights_mib > 0.0) else 0.0
+    ram_used_mib = hw.os_baseline_ram_gib * MIB_PER_GIB + ple_ram_mib + kv_ram_mib + kv_host_meta_mib + ram_weights_mib
+
+    amd_ok = amd_used_mib <= amd_cap_mib + 1e-6
+    nv_ok = nv_used_mib <= nv_vram_cap_mib + 1e-6
+    ram_ok = ram_used_mib <= hw.ram_cap_mib + 1e-6
+    if not amd_ok:
+        violations.append(f"AMD_VRAM_EXCEEDED: {amd_used_mib:.1f} MiB > {amd_cap_mib:.1f} MiB")
+    if not nv_ok:
+        violations.append(f"NV_VRAM_EXCEEDED: {nv_used_mib:.1f} MiB > {nv_vram_cap_mib:.1f} MiB")
+    if not ram_ok:
+        violations.append(f"RAM_CAP_EXCEEDED: {ram_used_mib:.1f} MiB > {hw.ram_cap_mib:.1f} MiB")
+
+    ssd_spill_mib = max(0.0, amd_used_mib - amd_cap_mib) + max(0.0, nv_used_mib - nv_vram_cap_mib) + max(0.0, ram_used_mib - hw.ram_cap_mib)
+    zero_ssd_ok = amd_ok and nv_ok and ram_ok and ssd_spill_mib <= 1e-6
+
+    return DualGpuPackPlan(
+        model_key=spec.key,
+        model_name=spec.name,
+        quant=quant,
+        ple_quant=resolved_ple,
+        kv_format=kv_key,
+        ctx_tokens=ctx_tokens,
+        strategy=strategy,
+        verdict="PASS" if (zero_ssd_ok and not violations) else "FAIL",
+        zero_ssd_ok=zero_ssd_ok,
+        amd_vram_used_mib=round(amd_used_mib, 2),
+        amd_vram_cap_mib=round(amd_cap_mib, 2),
+        amd_headroom_mib=round(amd_cap_mib - amd_used_mib, 2),
+        nv_vram_used_mib=round(nv_used_mib, 2),
+        nv_vram_cap_mib=round(nv_vram_cap_mib, 2),
+        nv_headroom_mib=round(nv_vram_cap_mib - nv_used_mib, 2),
+        combined_vram_used_mib=round(amd_used_mib + nv_used_mib, 2),
+        combined_vram_cap_mib=round(amd_cap_mib + nv_vram_cap_mib, 2),
+        ram_used_mib=round(ram_used_mib, 2),
+        ram_cap_mib=round(hw.ram_cap_mib, 2),
+        ssd_spill_mib=round(ssd_spill_mib, 2),
+        amd_weights_mib=round(amd_weights_mib, 2),
+        nv_weights_mib=round(nv_weights_mib, 2),
+        ram_weights_mib=round(ram_weights_mib, 2),
+        ple_placement=ple_placement,
+        ple_nv_vram_mib=round(ple_nv_mib, 2),
+        ple_ram_mib=round(ple_ram_mib, 2),
+        kv_vram_mib=round(kv_vram_mib, 2),
+        kv_ram_mib=round(kv_ram_mib, 2),
+        violations=tuple(violations),
+        notes=tuple(notes),
+    )
+
+
+def _format_dual_gpu_human(p: DualGpuPackPlan) -> str:
+    ple_str = f" + PLE {p.ple_quant} ({p.ple_placement})" if p.ple_quant else ""
+    lines = [
+        f"=== 28 GB Dual-GPU 0-SSD Packer (RX 7800 XT + RTX 3060) [{p.verdict}] ===",
+        f"Model    : {p.model_name} | Quant: {p.quant}{ple_str} | Ctx: {p.ctx_tokens:,} | KV: {p.kv_format}",
+        f"Strategy : {p.strategy}",
+        f"AMD VRAM : {p.amd_vram_used_mib:.1f} / {p.amd_vram_cap_mib:.1f} MiB (free {p.amd_headroom_mib:.1f} MiB)",
+        f"NV  VRAM : {p.nv_vram_used_mib:.1f} / {p.nv_vram_cap_mib:.1f} MiB (free {p.nv_headroom_mib:.1f} MiB)",
+        f"Combined : {p.combined_vram_used_mib:.1f} / {p.combined_vram_cap_mib:.1f} MiB | RAM: {p.ram_used_mib / MIB_PER_GIB:.2f} / {p.ram_cap_mib / MIB_PER_GIB:.2f} GiB | SSD spill: {p.ssd_spill_mib:.1f} MiB",
+    ]
+    if p.notes:
+        lines.append("Notes    : " + " | ".join(p.notes))
+    if p.violations:
+        lines.append("Violations: " + "; ".join(p.violations))
+    return "\n".join(lines)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="RX 7800 XT 0-SSD auto-packer. Use --vram-cap-gib 15 for display mode.")
     p.add_argument("--model", choices=sorted(MODEL_CATALOG), default="qwen4-35b-a3b")
@@ -783,6 +1032,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ple", default=None, help="PLE quant (Q4, Q5_1, Q8_0, or none)")
     p.add_argument("--ctx", default="256K", help="Context length (e.g. 128K, 256K, 512K, 1M, or token count)")
     p.add_argument("--kv", default="k8v4", help="KV cache format (fp16, q8_0, k8v4, q4_0, block_gtq_3.5b, octave_3b)")
+    p.add_argument("--gpu2", choices=["off", "rtx3060"], default="off", help="Enable 28 GB 2-GPU planner (RX 7800 XT + RTX 3060 12 GB)")
+    p.add_argument("--nv-vram-cap-mib", type=float, default=RTX3060_SECONDARY_VRAM_CAP_MIB)
     p.add_argument("--vram-cap-gib", type=float, default=VRAM_HARD_CAP_GIB)
     p.add_argument("--ram-cap-gib", type=float, default=RAM_HARD_CAP_GIB)
     p.add_argument("--strict-kld-gate", action="store_true", help="Fail sub-3-bit/IQ2 quants under KLD gate")
@@ -811,6 +1062,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             if args.model == "gemma5-moe-template" else MODEL_CATALOG[args.model]
         )
+        if args.gpu2 == "rtx3060":
+            q = args.quant or next(iter(spec.quants))
+            plan = pack_model_dual_gpu(
+                spec, q, ctx_tokens, kv_format=args.kv, ple_quant=args.ple,
+                hw=hw, nv_vram_cap_mib=args.nv_vram_cap_mib,
+            )
+            if args.json:
+                d = asdict(plan)
+                d["violations"] = list(plan.violations)
+                d["notes"] = list(plan.notes)
+                print(json.dumps(d, indent=2, ensure_ascii=False, allow_nan=False))
+            else:
+                print(_format_dual_gpu_human(plan))
+            return 0 if plan.verdict == "PASS" else 2
         if args.matrix or args.quant is None:
             results = plan_matrix(spec, ctx_tokens, kv_format=args.kv, hw=hw, strict_kld_gate=args.strict_kld_gate)
             if args.json:

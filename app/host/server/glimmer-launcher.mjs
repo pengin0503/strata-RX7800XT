@@ -129,12 +129,61 @@ function findModelDir() {
   return existsSync(homeDir) ? homeDir : '';
 }
 
+/**
+ * Select the recommended Muse Glimmer base model quant for the current GPU topology.
+ * - 2-GPU active (RX 7800 XT + RTX 3060, gpu2Mode !== 'off'): auto-prioritize Q4_K_M.
+ * - 1-GPU (RX 7800 XT only or gpu2Mode === 'off'): auto-prioritize IQ3_S (KLDQ-v4 MCKP).
+ * Callers can always override this choice with an explicit manual `modelPath`.
+ */
+export function selectPreferredGlimmerModel(
+  baseModels = [],
+  { secondaryGpu = null, gpu2Mode = 'auto', fallbackBaseModel = '' } = {},
+) {
+  const models = Array.isArray(baseModels) ? baseModels : [];
+  const dualGpuActive = Boolean(secondaryGpu?.available) && gpu2Mode !== 'off';
+  const matchQuant = re =>
+    models.find(m => re.test(String(m?.quant || '')) || re.test(String(m?.name || '')));
+
+  if (dualGpuActive) {
+    const q4km = matchQuant(/^Q4_K_M$|Q4_K_M/i) || matchQuant(/^Q4_K$|Q4_K/i);
+    if (q4km?.path) {
+      return {
+        path: q4km.path,
+        quant: q4km.quant || 'Q4_K_M',
+        reason: '2gpu_auto_q4_k_m',
+        dualGpuActive: true,
+      };
+    }
+  } else {
+    const iq3s =
+      models.find(m => /KLDQ-v4/i.test(String(m?.path || '')) && /IQ3_S/i.test(String(m?.quant || m?.name || ''))) ||
+      matchQuant(/^IQ3_S$|IQ3_S/i) ||
+      matchQuant(/^IQ3_XXS$|IQ3_XXS/i);
+    if (iq3s?.path) {
+      return {
+        path: iq3s.path,
+        quant: iq3s.quant || 'IQ3_S',
+        reason: '1gpu_auto_iq3_s',
+        dualGpuActive: false,
+      };
+    }
+  }
+  const fallback = models.find(m => m?.path === fallbackBaseModel) || models[0] || null;
+  return {
+    path: fallback?.path || fallbackBaseModel || '',
+    quant: fallback?.quant || 'GGUF',
+    reason: dualGpuActive ? '2gpu_fallback' : '1gpu_fallback',
+    dualGpuActive,
+  };
+}
+
 export function discoverGlimmerAssets(modelDir) {
   const assets = {
     modelDir,
     baseModel: '',
     baseModels: [],
     dflashModel: '',
+    dflashModels: [],
     loras: [],
   };
   if (!modelDir || !existsSync(modelDir)) return assets;
@@ -149,7 +198,7 @@ export function discoverGlimmerAssets(modelDir) {
     }
   }
   const seenBase = new Set();
-  const scanDirs = [join(modelDir, 'KLDQ-v4'), modelDir];
+  const scanDirs = [join(modelDir, 'KLDQ-v4'), join(modelDir, 'Q4_K_M'), modelDir];
   for (const dir of scanDirs) {
     if (!existsSync(dir)) continue;
     try {
@@ -184,8 +233,55 @@ export function discoverGlimmerAssets(modelDir) {
     if (b.path === assets.baseModel) return 1;
     return a.name.localeCompare(b.name);
   });
-  const dfCandidate = join(modelDir, 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf');
-  if (existsSync(dfCandidate)) assets.dflashModel = dfCandidate;
+  const dfPreferred = [
+    join(modelDir, 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf'),
+    join(modelDir, 'dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf'),
+  ];
+  const seenDf = new Set();
+  for (const dfCandidate of dfPreferred) {
+    if (existsSync(dfCandidate)) {
+      seenDf.add(dfCandidate);
+      if (!assets.dflashModel) assets.dflashModel = dfCandidate;
+      let sizeGib = 0;
+      try {
+        sizeGib = Math.round((statSync(dfCandidate).size / (1024 ** 3)) * 100) / 100;
+      } catch {
+        // ignore stat errors
+      }
+      const quantMatch = basename(dfCandidate).match(/(Q8_0|Q\d_K(?:_[MSL])?|INT4-Q4_K)/i);
+      assets.dflashModels.push({
+        name: basename(dfCandidate).replace(/\.gguf$/i, ''),
+        path: dfCandidate,
+        quant: quantMatch ? quantMatch[1].toUpperCase() : 'GGUF',
+        sizeGib,
+      });
+    }
+  }
+  try {
+    for (const entry of readdirSync(modelDir).sort()) {
+      if (/dflash/i.test(entry) && /\.gguf$/i.test(entry)) {
+        const full = join(modelDir, entry);
+        if (seenDf.has(full)) continue;
+        seenDf.add(full);
+        if (!assets.dflashModel) assets.dflashModel = full;
+        let sizeGib = 0;
+        try {
+          sizeGib = Math.round((statSync(full).size / (1024 ** 3)) * 100) / 100;
+        } catch {
+          // ignore
+        }
+        const quantMatch = entry.match(/(Q8_0|Q\d_K(?:_[MSL])?|INT4-Q4_K)/i);
+        assets.dflashModels.push({
+          name: entry.replace(/\.gguf$/i, ''),
+          path: full,
+          quant: quantMatch ? quantMatch[1].toUpperCase() : 'GGUF',
+          sizeGib,
+        });
+      }
+    }
+  } catch {
+    // ignore read errors
+  }
 
   try {
     for (const entry of readdirSync(modelDir)) {
@@ -272,6 +368,11 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       probeLive(port),
       probeSecondaryNvidiaGpu(),
     ]);
+    const recommendedModel = selectPreferredGlimmerModel(assets.baseModels, {
+      secondaryGpu,
+      gpu2Mode: activeConfig?.gpu2 ?? 'auto',
+      fallbackBaseModel: assets.baseModel,
+    });
     return {
       running: Boolean(live),
       managedPid: child && !child.killed ? child.pid : null,
@@ -283,6 +384,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       port,
       baseUrl: `${baseUrlOf(port)}/v1`,
       assets,
+      recommendedModel,
       secondaryGpu,
       live,
       activeConfig,
@@ -298,7 +400,19 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       throw new Error(`strata-glimmer binary not found at ${binPath}. Build with tools/FAST-BUILD-GLIMMER-LINUX.sh.`);
     }
     const assets = discoverAssets(findModelDir());
-    const modelPath = opts.modelPath || assets.baseModel;
+    const gpu2Mode = opts.gpu2 === 'cuda' || opts.gpu2 === 'off' || opts.gpu2 === 'auto'
+      ? opts.gpu2
+      : 'auto';
+    let modelPath = opts.modelPath && opts.modelPath !== 'auto' ? opts.modelPath : '';
+    if (!modelPath) {
+      const secondaryGpu = await probeSecondaryNvidiaGpu();
+      const preferred = selectPreferredGlimmerModel(assets.baseModels, {
+        secondaryGpu,
+        gpu2Mode,
+        fallbackBaseModel: assets.baseModel,
+      });
+      modelPath = preferred.path || assets.baseModel;
+    }
     if (!modelPath || !existsSync(modelPath)) {
       throw new Error(`Muse Glimmer GGUF model not found: ${modelPath || '(unset)'}`);
     }
@@ -312,9 +426,6 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
         : 384;
     const dflashPath = useDflash2 ? (opts.dflashModelPath || assets.dflashModel) : '';
     const loras = Array.isArray(opts.loras) ? opts.loras : [];
-    const gpu2Mode = opts.gpu2 === 'cuda' || opts.gpu2 === 'off' || opts.gpu2 === 'auto'
-      ? opts.gpu2
-      : 'auto';
     const ffnSplitNv = Number.isInteger(opts.ffnSplitNv) && opts.ffnSplitNv > 0 ? opts.ffnSplitNv : 0;
     const gpu2Fp32D2h = opts.gpu2Fp32D2h === true;
 

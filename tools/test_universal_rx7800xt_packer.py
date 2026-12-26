@@ -227,5 +227,61 @@ class TestCliInterface(unittest.TestCase):
         self.assertEqual(rc_fail, 2)
 
 
+class TestDualGpu28GbPacker(unittest.TestCase):
+    def test_qwen4_35b_a3b_q4_ple_100pct_rtx3060_vram_resident(self) -> None:
+        spec = packer.MODEL_CATALOG["qwen4-35b-a3b"]
+        plan = packer.pack_model_dual_gpu(spec, "IQ3_XXS", 262144, kv_format="k8v4", ple_quant="Q4")
+        self.assertEqual(plan.verdict, "PASS")
+        self.assertTrue(plan.zero_ssd_ok)
+        self.assertEqual(plan.ple_placement, "RTX3060_VRAM_100%_RESIDENT")
+        self.assertEqual(plan.ple_ram_mib, 0.0)
+        self.assertLessEqual(plan.amd_vram_used_mib, 15872.0)
+        self.assertLessEqual(plan.nv_vram_used_mib, 12157.0)
+        self.assertEqual(plan.ssd_spill_mib, 0.0)
+
+    def test_muse_glimmer_q4km_256k_fp16_kv_and_dflash2_q8_0(self) -> None:
+        spec = packer.MODEL_CATALOG["muse-glimmer-1.5-30b"]
+        # Q4_K_M + DFlash-2 INT4-Q4_K + 256K uncompressed FP16 KV
+        plan_q4 = packer.pack_model_dual_gpu(spec, "Q4_K_M", 262144, kv_format="fp16")
+        self.assertEqual(plan_q4.verdict, "PASS")
+        self.assertEqual(plan_q4.strategy, "FFN_COLUMN_SPLIT_2GPU")
+        self.assertEqual(plan_q4.ram_weights_mib, 0.0)
+        self.assertEqual(plan_q4.kv_ram_mib, 0.0)
+        self.assertGreater(plan_q4.nv_weights_mib, 5000.0)
+        # Q4_K_M + DFlash-2 Q8_0 (2891 MiB) + 256K uncompressed FP16 KV
+        plan_q8 = packer.pack_model_dual_gpu(spec, "Q4_K_M", 262144, kv_format="fp16", dflash2_override_mib=2891.0)
+        self.assertEqual(plan_q8.verdict, "PASS")
+        self.assertEqual(plan_q8.ram_weights_mib, 0.0)
+        self.assertLessEqual(plan_q8.nv_vram_used_mib, 12157.0)
+
+    def test_gemma4_31b_dense_q4_and_26b_q8_0_fit_28gb_vram(self) -> None:
+        p31 = packer.pack_model_dual_gpu(packer.MODEL_CATALOG["gemma4-31b-dense"], "Q4_0", 262144, kv_format="q8_0")
+        self.assertEqual(p31.verdict, "PASS")
+        self.assertEqual(p31.ram_weights_mib, 0.0)
+        self.assertEqual(p31.strategy, "FFN_COLUMN_SPLIT_2GPU")
+
+        p26 = packer.pack_model_dual_gpu(packer.MODEL_CATALOG["gemma4-26b-a4b"], "Q8_0", 131072, kv_format="q8_0")
+        self.assertEqual(p26.verdict, "PASS")
+        self.assertEqual(p26.ram_weights_mib, 0.0)
+        self.assertEqual(p26.strategy, "MOE_EXPERT_SPLIT_2GPU")
+
+    def test_cli_gpu2_rtx3060_json(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = packer.main([
+                "--model", "qwen4-35b-a3b",
+                "--quant", "IQ3_XXS",
+                "--ple", "Q4",
+                "--ctx", "256K",
+                "--kv", "k8v4",
+                "--gpu2", "rtx3060",
+                "--json",
+            ])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["verdict"], "PASS")
+        self.assertEqual(payload["ple_placement"], "RTX3060_VRAM_100%_RESIDENT")
+
+
 if __name__ == "__main__":
     unittest.main()

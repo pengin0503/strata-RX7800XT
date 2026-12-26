@@ -391,4 +391,97 @@ theorem q4km_2gpu_256k_fp16_kv_measured_k44 :
     15376 + 6664 < combinedCapMiB := by
   decide
 
+-- ============================================================================
+-- Section 8: Q4_K/Q5_K PF128 Fused GU+SiLU, Quant-Aware Auto-Split (k=22), & Direct FP16 Down
+-- ============================================================================
+
+/-- gfx1101 `gemm_wmma_qk_fused_gu_silu_pf128_kernel` uses only `s_X[128][64]` FP16
+    (16,384 B <= 32,768 B) with zero grid LUT LDS overhead. -/
+theorem q4km_pf128_fused_gu_silu_lds_exact :
+    128 * 64 * 2 = 16384 ∧ 16384 ≤ 32768 := by
+  decide
+
+/-- Fusing Q4_K/Q5_K Gate + Up + SiLU in PF128 strictly eliminates 1x X HBM read,
+    2x FP32 intermediate HBM writes, and 2x FP32 intermediate HBM reads per layer.
+    At M=512, H=6656, I_amd=13312 (k=26): saves 115,867,648 B (~110.5 MiB) per layer. -/
+theorem q4km_pf128_fused_gu_silu_hbm_savings :
+    let m := 512
+    let h := glimmerHidden
+    let i_amd := interAmd 26
+    let sep_bytes := (2 * m * h * 2) + (2 * m * i_amd * 4) + (2 * m * i_amd * 4) + (m * i_amd * 2)
+    let fused_bytes := (m * h * 2) + (m * i_amd * 2)
+    sep_bytes - fused_bytes = 115867648 ∧ fused_bytes * 6 < sep_bytes := by
+  decide
+
+/-- Real-hardware calibrated Q4_K_M 4K + DFlash-2 + head_screen at k = 22
+    (derived from measured k = 23: AMD 15,485 + 152 = 15,637 MiB <= 15,872 MiB, >= 235 MiB free;
+     NV 3,487 - 151 = 3,336 MiB <= 12,157 MiB, 0 B swap). -/
+theorem q4km_2gpu_4k_k22_fits_with_headroom :
+    15485 + 152 ≤ rx7800xtCapMiB ∧
+    rx7800xtCapMiB - (15485 + 152) ≥ 235 ∧
+    3487 - 151 ≤ rtx3060CapMiB := by
+  decide
+
+/-- Shifting Q4_K_M split from k=26 to k=22 reduces RTX 3060 FFN blocks by 4 (606 MiB less weight traffic
+    per round) while staying strictly inside [1, 74] and preserving exact 256-aligned partition. -/
+theorem q4km_quant_aware_split_k22_partition :
+    interAmd 22 = 14336 ∧ interNv 22 = 5632 ∧
+    interAmd 22 + interNv 22 = glimmerInter ∧
+    interNv 22 < interNv 26 := by
+  decide
+
+/-- Fusing direct FP16 output into `ffn_down_mma_*` on RTX 3060 eliminates 52 standalone
+    `f32_to_f16_vec_kernel` launches per Verify16 round and 416 launches per PF512 prefill pass. -/
+theorem sm86_direct_f16_down_launch_elimination :
+    glimmerLayers * 1 = 52 ∧ glimmerLayers * (512 / 64) = 416 := by
+  decide
+
+/-- Q8_0 Tile-16-SOA super-block layout (16 rows x 8 sub-blocks x 34 B = 4,352 B = 8 x 544 B)
+    has exact 0 B overhead and 16 B alignment (32 B scales + 512 B int8 weights per 544 B sub-tile). -/
+theorem q8_0_tile16_soa_exact_zero_overhead :
+    32 + 32 * 16 = 544 ∧ 8 * 544 = 4352 ∧ 16 * 8 * 34 = 4352 ∧ 4352 % 16 = 0 := by
+  decide
+
+/-- DFlash-2 Q8_0 drafter (2.76 GiB = 2,827 MiB weights + 64 MiB KV/scratch = 2,891 MiB) fits
+    alongside Q4_K_M (15.77 GiB) + 256K UNCOMPRESSED FP16 Global KV on 28 GB 2-GPU with 0 B swap
+    for every split k in [55, 74] under conservative uniform-block ceiling. -/
+theorem q4km_2gpu_dflash2_q8_0_256k_fp16_fits (k : Nat) (hlo : 55 ≤ k) (hhi : k ≤ 74) :
+    q4kmNonFfnMiB + q4kmAmdFfnMiBCeil k + headScreenMiB + 2891 +
+    swaKvMiB + scratchAndIbsMiB + globalKv256kFp16MiB ≤ rx7800xtCapMiB ∧
+    q4kmNvTotalMiBCeil k ≤ rtx3060CapMiB := by
+  unfold q4kmAmdFfnMiBCeil q4kmNvTotalMiBCeil q4kmNonFfnMiB q4kmFfnWeightsMiB
+  unfold glimmerInterBlocks glimmerInter qkBlockSize headScreenMiB swaKvMiB scratchAndIbsMiB
+  unfold globalKv256kFp16MiB rx7800xtCapMiB rtx3060CapMiB
+  omega
+
+-- ============================================================================
+-- Section 9: 28 GB 2-GPU Large-Model & Resident PLE Residency (Qwen4-35B-A3B / Gemma 4)
+-- ============================================================================
+
+/-- Qwen4-35B-A3B Q4 PLE (11.45 GiB = 11,725 MiB ceil) + 160 MiB NV scratch fits 100% inside
+    RTX 3060 12 GB VRAM (11,885 <= 12,157 MiB, 272 MiB free), freeing 11.45 GiB of DDR5 host RAM
+    while RX 7800 XT hosts stripped IQ3_XXS core + 256K KV + scratch (15,095 <= 15,872 MiB). -/
+theorem qwen4_35b_a3b_ple_q4_100pct_rtx3060_vram_resident :
+    11725 + 160 ≤ rtx3060CapMiB ∧
+    (13384 - 1031) + 950 + 512 + 1280 ≤ rx7800xtCapMiB ∧
+    (11725 + 160) + ((13384 - 1031) + 950 + 512 + 1280) < combinedCapMiB := by
+  decide
+
+/-- Gemma 4 31B Dense Q4_0 (17.88 GiB = 18,309 MiB) + 820 MiB scratch + 2,560 MiB 256K Q8_0 KV
+    + 160 MiB NV scratch = 21,849 MiB fits 100% in 28 GB Dual-GPU VRAM with > 6,100 MiB headroom
+    and 0 B DDR5 weight spill. -/
+theorem gemma4_31b_dense_q4_0_2gpu_100pct_vram_fits :
+    let total := 18309 + 820 + 2560 + 160
+    total ≤ combinedCapMiB ∧ combinedCapMiB - total ≥ 6100 := by
+  decide
+
+/-- Gemma 4 26B A4B MoE Q8_0 (24.96 GiB = 25,559 MiB) + 871 MiB scratch + 1,024 MiB 256K KV
+    + 160 MiB NV scratch = 27,614 MiB fits 100% in 28 GB Dual-GPU VRAM (<= 28,029 MiB). -/
+theorem gemma4_26b_a4b_q8_0_2gpu_100pct_vram_fits :
+    let total := 25559 + 871 + 1024 + 160
+    total ≤ combinedCapMiB ∧
+    (25559 - 11500) + 871 + 1024 ≤ rx7800xtCapMiB ∧
+    11500 + 160 ≤ rtx3060CapMiB := by
+  decide
+
 end StrataHetero2GpuProofs

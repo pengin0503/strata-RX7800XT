@@ -8,6 +8,7 @@ import {
   buildGlimmerLinuxLaunchEnv,
   createGlimmerLauncher,
   discoverGlimmerAssets,
+  selectPreferredGlimmerModel,
 } from '../server/glimmer-launcher.mjs';
 
 test('exports expected symbols and frozen RX7800XT_LINUX_GLIMMER_ENV_DEFAULTS', () => {
@@ -145,6 +146,58 @@ test('discoverGlimmerAssets prefers KLDQ-v4 MCKP-IQ3_S base model and v1.5 DFlas
     assert.equal(assets.dflashModel, dfPath);
     assert.equal(assets.loras.length, 1);
     assert.equal(assets.loras[0].path, loraPath);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('selectPreferredGlimmerModel auto-prioritizes Q4_K_M on 2-GPU and IQ3_S on 1-GPU or gpu2=off', () => {
+  const iq3Path = '/models/KLDQ-v4/Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf';
+  const q4Path = '/models/KLDQ-v4/Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-Q4_K_M.gguf';
+  const baseModels = [
+    { name: 'Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S', path: iq3Path, quant: 'IQ3_S', sizeGib: 11.49 },
+    { name: 'Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-Q4_K_M', path: q4Path, quant: 'Q4_K_M', sizeGib: 15.77 },
+  ];
+  const rtx3060 = { available: true, name: 'NVIDIA GeForce RTX 3060', totalMib: 12288, freeMib: 12157 };
+
+  // 2-GPU active (auto / cuda) -> auto-prioritize Q4_K_M
+  const p2Auto = selectPreferredGlimmerModel(baseModels, { secondaryGpu: rtx3060, gpu2Mode: 'auto' });
+  assert.equal(p2Auto.path, q4Path);
+  assert.equal(p2Auto.quant, 'Q4_K_M');
+  assert.equal(p2Auto.reason, '2gpu_auto_q4_k_m');
+  assert.equal(p2Auto.dualGpuActive, true);
+
+  const p2Cuda = selectPreferredGlimmerModel(baseModels, { secondaryGpu: rtx3060, gpu2Mode: 'cuda' });
+  assert.equal(p2Cuda.path, q4Path);
+  assert.equal(p2Cuda.dualGpuActive, true);
+
+  // User turns 2nd GPU off -> reverts to 1-GPU IQ3_S recommendation
+  const p2Off = selectPreferredGlimmerModel(baseModels, { secondaryGpu: rtx3060, gpu2Mode: 'off' });
+  assert.equal(p2Off.path, iq3Path);
+  assert.equal(p2Off.quant, 'IQ3_S');
+  assert.equal(p2Off.reason, '1gpu_auto_iq3_s');
+  assert.equal(p2Off.dualGpuActive, false);
+
+  // Single-GPU system (no secondary GPU) -> IQ3_S recommendation
+  const p1 = selectPreferredGlimmerModel(baseModels, { secondaryGpu: null, gpu2Mode: 'auto' });
+  assert.equal(p1.path, iq3Path);
+  assert.equal(p1.quant, 'IQ3_S');
+  assert.equal(p1.dualGpuActive, false);
+});
+
+test('discoverGlimmerAssets detects both INT4-Q4_K and Q8_0 DFlash-2 drafters', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-glimmer-df2-'));
+  try {
+    const dfQ4 = join(dir, 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf');
+    const dfQ8 = join(dir, 'dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf');
+    writeFileSync(dfQ4, 'q4');
+    writeFileSync(dfQ8, 'q8');
+    const assets = discoverGlimmerAssets(dir);
+    assert.equal(assets.dflashModel, dfQ4);
+    assert.equal(assets.dflashModels.length, 2);
+    assert.equal(assets.dflashModels[0].path, dfQ4);
+    assert.equal(assets.dflashModels[1].path, dfQ8);
+    assert.equal(assets.dflashModels[1].quant, 'Q8_0');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

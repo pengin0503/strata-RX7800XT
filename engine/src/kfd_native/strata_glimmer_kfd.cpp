@@ -10,6 +10,7 @@
 #include "vram_allocator.hpp"
 #include "kfd_sdma_pipeline.hpp"
 #include "kfd_hetero_2gpu.hpp"
+#include "kfd_http_server.hpp"
 
 #include "glimmer_config.hpp"
 #include "hip/glimmer_verify_w2_gfx1101.hpp"
@@ -20,17 +21,26 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace {
+
+std::atomic<bool> g_serve_stop{false};
+void handle_serve_signal(int) noexcept {
+    g_serve_stop.store(true, std::memory_order_release);
+}
 
 using namespace strata::kfd;
 using namespace strata::glimmer;
@@ -622,10 +632,15 @@ int main(int argc, char** argv) {
     uint32_t gpu2_split_blocks = 0u; // 0 = auto (speed-optimal or minimum for uncompressed FP16 KV)
     bool gpu2_fp16_d2h     = true;   // M>=16 verify/prefill D2H format (M=1 always uses exact FP32 D2H)
     std::string dump_logits_path;
+    bool serve_mode        = false;
+    std::string serve_host = "127.0.0.1";
+    uint16_t serve_port    = 8088u;
+    bool dflash2_mode_explicit = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view a(argv[i]);
         if (a == "--dflash2" && i + 1 < argc) {
+            dflash2_mode_explicit = true;
             const std::string_view mode(argv[++i]);
             linear_tree = mode == "tree-chain";
             tree32_mode = mode == "tree32";
@@ -635,11 +650,21 @@ int main(int argc, char** argv) {
                 std::cerr << "Expected --dflash2 off|on|tree-chain|tree|tree32\n";
                 return 1;
             }
-        } else if (a == "--dflash2-model" && i + 1 < argc) {
+        } else if ((a == "--dflash2-model" || a == "--dflash-model") && i + 1 < argc) {
             df2_path = argv[++i];
             dflash2_on = true;
         } else if (a == "--df2-shortlist" && i + 1 < argc) {
             df2_shortlist = std::atoi(argv[++i]);
+        } else if (a == "--serve") {
+            serve_mode = true;
+        } else if (a == "--host" && i + 1 < argc) {
+            serve_host = argv[++i];
+        } else if (a == "--port" && i + 1 < argc) {
+            const int p = std::atoi(argv[++i]);
+            if (p < 1 || p > 65535) { std::cerr << "[FAIL] --port must be in 1..65535\n"; return 1; }
+            serve_port = static_cast<uint16_t>(p);
+        } else if (a == "--lora" && i + 1 < argc) {
+            std::cerr << "[WARN] --lora is not yet wired on strata-glimmer-kfd; ignoring " << argv[++i] << "\n";
         }
         else if (a == "--prefill1") scalar_prefill = true;
         else if (a == "--prefill16") prefill16 = true;
@@ -689,6 +714,9 @@ int main(int argc, char** argv) {
         else if (a == "--ctx" && i + 1 < argc) ctx_len = std::stoi(argv[++i]);
     }
 
+    if (serve_mode && dflash2_on && !dflash2_mode_explicit) {
+        tree_mode = true; // Interactive server defaults to GPU Adaptive Tree + Suffix Hybrid
+    }
     const bool row_prefill = !scalar_prefill && !prefill16;
     if (max_prefill_m == 0) {
         max_prefill_m = kv_2bit ? 64 : (ctx_len <= 32768 ? 512 : 128);
@@ -715,6 +743,7 @@ int main(int argc, char** argv) {
     (void)chat; (void)bench_v16; (void)profile_v16; (void)profile_pf; (void)profile_df2; (void)v16_sk_down; (void)v16_sk_o; (void)tree_mode; (void)tree32_mode; (void)linear_tree;
     (void)dflash2_on; (void)df2_shortlist; (void)model_path; (void)df2_path;
     (void)gpu2_cuda; (void)gpu2_auto; (void)gpu2_split_blocks; (void)gpu2_fp16_d2h;
+    (void)serve_mode; (void)serve_host; (void)serve_port; (void)dflash2_mode_explicit;
     (void)hsaco_dir; (void)prompt;
     std::cerr << "[SKIP] Built without Linux KFD ioctl headers (CPU-only CI build)\n";
     return 0;
@@ -762,6 +791,10 @@ int main(int argc, char** argv) {
     const auto* k_wmma_gu128_xx_256  = reg.find("40gemm_wmma_iq3_fused_gu_silu_pf128_kernelILb1ELb1ELi256E");
     const auto* k_wmma_gu128_ss_256  = reg.find("40gemm_wmma_iq3_fused_gu_silu_pf128_kernelILb0ELb0ELi256E");
     const auto* k_wmma_gu128_xs_256  = reg.find("40gemm_wmma_iq3_fused_gu_silu_pf128_kernelILb1ELb0ELi256E");
+    const auto* k_wmma_gu128_q44_256 = reg.find("39gemm_wmma_qk_fused_gu_silu_pf128_kernelILb0ELb0ELi256E");
+    const auto* k_wmma_gu128_q55_256 = reg.find("39gemm_wmma_qk_fused_gu_silu_pf128_kernelILb1ELb1ELi256E");
+    const auto* k_wmma_gu128_q45_256 = reg.find("39gemm_wmma_qk_fused_gu_silu_pf128_kernelILb0ELb1ELi256E");
+    const auto* k_wmma_gu128_q54_256 = reg.find("39gemm_wmma_qk_fused_gu_silu_pf128_kernelILb1ELb0ELi256E");
     const auto* k_post_b_f16         = reg.find("42post_norm_res_next_norm_batched_f16_kernelEPfPKfS5_S5_S3_Ptiff.kd");
     const auto* k_wmma_xxs_pf64      = reg.find("31gemm_wmma_iq3xxs_pf64_w2_kernelILi64ELb1ELb0ELb0E");
     const auto* k_wmma_xxs_pair64    = reg.find("36gemm_wmma_iq3xxs_pair_pf64_w2_kernelILi64ELb1ELb0ELb0E");
@@ -801,6 +834,7 @@ int main(int argc, char** argv) {
     const auto* k_rep_iq3s   = reg.find("29repack_iq3s_tile16_soa_kernel");
     const auto* k_rep_q5k    = reg.find("28repack_q5k_tile16_soa_kernel");
     const auto* k_rep_q6k    = reg.find("28repack_q6k_tile16_soa_kernel");
+    const auto* k_rep_q8_0   = reg.find("29repack_q8_0_tile16_soa_kernel");
 
     const auto* k_post_f16_i8 = reg.find("55post_norm_res_next_norm_batched_f16_i8_vec4_1024_kernel");
     const auto* k_post_f16_i8_sk2 = reg.find("52post_norm_res_next_norm_batched_f16_i8_splitk_kernelILi2E");
@@ -899,25 +933,29 @@ int main(int argc, char** argv) {
 
     // Size command streams from the maximum live prefix, including speculative stores.
     std::vector<int32_t> prompt_ids;
-    if (chat) prompt = render_direct_answer_prompt(prompt, ReasoningEffort::kLow);
-    if (!tok.encode(prompt, prompt_ids, chat, &err)) {
-        std::cerr << "[FAIL] tokenize: " << err << "\n";
-        return 1;
-    }
-    prompt_ids.insert(prompt_ids.begin(), SpecialTokens::kBos); // BOS matching strata-glimmer
-    std::cout << "  Prompt IDs (" << prompt_ids.size() << "):";
-    for (int32_t id : prompt_ids) std::cout << " " << id;
-    std::cout << "\n";
+    if (!serve_mode) {
+        if (chat) prompt = render_direct_answer_prompt(prompt, ReasoningEffort::kLow);
+        if (!tok.encode(prompt, prompt_ids, chat, &err)) {
+            std::cerr << "[FAIL] tokenize: " << err << "\n";
+            return 1;
+        }
+        prompt_ids.insert(prompt_ids.begin(), SpecialTokens::kBos); // BOS matching strata-glimmer
+        std::cout << "  Prompt IDs (" << prompt_ids.size() << "):";
+        for (int32_t id : prompt_ids) std::cout << " " << id;
+        std::cout << "\n";
 
-    // The last linear verification may write another 15 speculative slots.
-    const size_t reserve = dflash2_on && !tree_mode && max_tokens > 1 ? 15 : 0;
-    if (prompt_ids.size() + static_cast<size_t>(max_tokens - 1) + reserve > static_cast<size_t>(ctx_len) ||
-        (bench_v16 && max_tokens >= 17 && prompt_ids.size() + 16 > static_cast<size_t>(ctx_len))) {
-        std::cerr << "[FAIL] Insufficient --ctx for prompt, decode and verification\n";
-        return 1;
+        // The last linear verification may write another 15 speculative slots.
+        const size_t reserve = dflash2_on && !tree_mode && max_tokens > 1 ? 15 : 0;
+        if (prompt_ids.size() + static_cast<size_t>(max_tokens - 1) + reserve > static_cast<size_t>(ctx_len) ||
+            (bench_v16 && max_tokens >= 17 && prompt_ids.size() + 16 > static_cast<size_t>(ctx_len))) {
+            std::cerr << "[FAIL] Insufficient --ctx for prompt, decode and verification\n";
+            return 1;
+        }
     }
     using KvLayout = kv2bit::GlobalKvPool2BitLayout;
-    const size_t live_bound = prompt_ids.size() + max_tokens - 1 + reserve;
+    const size_t reserve = (!serve_mode && dflash2_on && !tree_mode && max_tokens > 1) ? 15u : 0u;
+    const size_t live_bound = serve_mode ? static_cast<size_t>(ctx_len)
+                                         : (prompt_ids.size() + static_cast<size_t>(max_tokens - 1) + reserve);
     const auto fp16_limit = kv_2bit ? KvLayout::fp16_capacity(ctx_len) : static_cast<uint32_t>(ctx_len);
     const bool cold = live_bound > fp16_limit;
     if (kv_2bit && !KvLayout::bytes_for(ctx_len)) {
@@ -997,6 +1035,8 @@ int main(int argc, char** argv) {
     };
 
     hetero::HeteroSplitPlan hetero_plan{};
+    std::string nv_gpu_name;
+    uint64_t nv_vram_total_bytes = 0ull;
 #ifdef STRATA_KFD_HAS_CUDA_SM86
     hetero::Hetero2GpuRuntime hetero_rt{};
     if (gpu2_cuda) {
@@ -1017,6 +1057,8 @@ int main(int argc, char** argv) {
     }
     if (gpu2_cuda) {
         auto nv_dev = cuda_ffn::CudaFfnEngine::probe(0);
+        nv_gpu_name = nv_dev.name;
+        nv_vram_total_bytes = nv_dev.total_vram_bytes;
         uint64_t sum_ffn_bytes = 0;
         uint64_t sum_non_ffn_bytes = tok_embd_buf->size;
         for (uint32_t l = 0; l < L; ++l) {
@@ -1036,9 +1078,14 @@ int main(int argc, char** argv) {
         const uint64_t est_swa_kv = 39ull * 2ull * static_cast<uint64_t>(swa_ar + max_prefill_m) * static_cast<uint64_t>(KV) * 2ull;
         const uint64_t est_glob_kv = cold ? kv2bit::RotG4KvLayout::bytes_for(ctx_len)
                                           : (13ull * 2ull * static_cast<uint64_t>(ctx_len) * static_cast<uint64_t>(KV) * 2ull);
-        const uint64_t est_df2 = dflash2_on ? (1840ull << 20) : 0ull;
-        const uint64_t est_hs  = (!disable_head_screen && (dflash2_on || bench_v16)) ? (512ull << 20) : 0ull;
-        const uint64_t est_scratch = 320ull << 20;
+        uint64_t est_df2 = 0ull;
+        if (dflash2_on) {
+            std::error_code ec;
+            const uint64_t fsz = std::filesystem::file_size(df2_path, ec);
+            est_df2 = (!ec && fsz > 0ull) ? (fsz + (64ull << 20)) : (1825ull << 20);
+        }
+        const uint64_t est_hs  = (!disable_head_screen && (dflash2_on || bench_v16)) ? (502ull << 20) : 0ull;
+        const uint64_t est_scratch = 260ull << 20;
         const uint64_t amd_cap = uint64_t{abi::kVramCapHeadlessMiB} << 20;
         hetero_plan = hetero::HeteroSplitPlan::compute(
             I, gpu2_split_blocks, dflash2_on, sum_ffn_bytes,
@@ -1384,6 +1431,13 @@ int main(int argc, char** argv) {
             else if (qt == 21u) rk = k_rep_iq3s;
             else if (qt == 13u) rk = k_rep_q5k;
             else if (qt == 14u) rk = k_rep_q6k;
+            else if (qt == 8u) {
+                if (!k_rep_q8_0) {
+                    std::cerr << "[FAIL] Q8_0 tensor repack requires rebuilt glimmer_hsaco_offline (29repack_q8_0_tile16_soa_kernel)\n";
+                    return false;
+                }
+                rk = k_rep_q8_0;
+            }
             else return true;
 
             const uint32_t batch = repack_batch_rows(bytes, N);
@@ -2218,6 +2272,10 @@ int main(int argc, char** argv) {
                 if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u) return k_wmma_gu128_xx_256;
                 if (lv.qt_ffn_gate == 21u && lv.qt_ffn_up == 21u) return k_wmma_gu128_ss_256;
                 if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 21u) return k_wmma_gu128_xs_256;
+                if (lv.qt_ffn_gate == 12u && lv.qt_ffn_up == 12u) return k_wmma_gu128_q44_256;
+                if (lv.qt_ffn_gate == 13u && lv.qt_ffn_up == 13u) return k_wmma_gu128_q55_256;
+                if (lv.qt_ffn_gate == 12u && lv.qt_ffn_up == 13u) return k_wmma_gu128_q45_256;
+                if (lv.qt_ffn_gate == 13u && lv.qt_ffn_up == 12u) return k_wmma_gu128_q54_256;
                 return nullptr;
             }();
             if (k_gu128 != nullptr) {
@@ -2231,7 +2289,10 @@ int main(int argc, char** argv) {
                 ib.emit_intra_chain_barrier();
                 {
                     const char* lbl = (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u) ? "ffn_gu128_xx" :
-                                      (lv.qt_ffn_gate == 21u && lv.qt_ffn_up == 21u) ? "ffn_gu128_ss" : "ffn_gu128_xs";
+                                      (lv.qt_ffn_gate == 21u && lv.qt_ffn_up == 21u) ? "ffn_gu128_ss" :
+                                      (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 21u) ? "ffn_gu128_xs" :
+                                      (lv.qt_ffn_gate == 12u && lv.qt_ffn_up == 12u) ? "ffn_gu128_q44" :
+                                      (lv.qt_ffn_gate == 13u && lv.qt_ffn_up == 13u) ? "ffn_gu128_q55" : "ffn_gu128_q45";
                     uint32_t t1 = pf_mark(); pf_rec(lbl, pf_cur, t1); pf_cur = t1;
                 }
             } else if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u && !(wide_ffn && k_wmma_xxs_xor128_256)) {
@@ -2265,10 +2326,23 @@ int main(int argc, char** argv) {
                 { uint32_t t1 = pf_mark(); pf_rec("ffn_gu_iq3s_fused", pf_cur, t1); pf_cur = t1; }
             } else {
                 if (!emit_wmma_proj(lv.w_ffn_gate, lv.qt_ffn_gate, d_xf16->gpu_va, d_ffn_gate->gpu_va, I_amd, H)) return 1;
-                if (do_pf_prof) { ib.emit_intra_chain_barrier(); uint32_t t1 = pf_mark(); pf_rec(lv.qt_ffn_gate == 18u ? "ffn_gate_xxs" : "ffn_gate_iq3s", pf_cur, t1); pf_cur = t1; }
+                if (do_pf_prof) {
+                    ib.emit_intra_chain_barrier();
+                    const char* g_lbl = lv.qt_ffn_gate == 18u ? "ffn_gate_xxs" :
+                                        lv.qt_ffn_gate == 21u ? "ffn_gate_iq3s" :
+                                        lv.qt_ffn_gate == 12u ? "ffn_gate_q4k" :
+                                        lv.qt_ffn_gate == 13u ? "ffn_gate_q5k" : "ffn_gate_other";
+                    uint32_t t1 = pf_mark(); pf_rec(g_lbl, pf_cur, t1); pf_cur = t1;
+                }
                 if (!emit_wmma_proj(lv.w_ffn_up, lv.qt_ffn_up, d_xf16->gpu_va, d_ffn_up->gpu_va, I_amd, H)) return 1;
                 ib.emit_intra_chain_barrier();
-                { uint32_t t1 = pf_mark(); pf_rec(lv.qt_ffn_up == 18u ? "ffn_up_xxs" : "ffn_up_iq3s", pf_cur, t1); pf_cur = t1; }
+                {
+                    const char* u_lbl = lv.qt_ffn_up == 18u ? "ffn_up_xxs" :
+                                        lv.qt_ffn_up == 21u ? "ffn_up_iq3s" :
+                                        lv.qt_ffn_up == 12u ? "ffn_up_q4k" :
+                                        lv.qt_ffn_up == 13u ? "ffn_up_q5k" : "ffn_up_other";
+                    uint32_t t1 = pf_mark(); pf_rec(u_lbl, pf_cur, t1); pf_cur = t1;
+                }
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_silu_b_f16, static_cast<uint32_t>((m * I_amd + 255) / 256), 1u, 1u, 256u, 1u, 1u,
                     SiluMulBatchedF16Args{d_ffn_gate->gpu_va, d_ffn_up->gpu_va, 0ull, d_xf16->gpu_va, m * I_amd})) return 1;
@@ -2488,7 +2562,8 @@ int main(int argc, char** argv) {
     const uint64_t tap_fva  = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_tap_done);
 
     const auto* tree_norm = reg.find("31qknorm_rope_tree_batched_kernel");
-    const auto attn_threads = df2_hip::verify_w2::attention_threads(prompt_ids.size());
+    const auto attn_threads = df2_hip::verify_w2::attention_threads(
+        serve_mode ? static_cast<size_t>(ctx_len) : prompt_ids.size());
     // The symbol encodes the wave count. Fail lookup with stale one-wave HSACOs.
     static_assert(df2_hip::verify_w2::kAttentionWaves == 4);
     const auto* tree_attn = reg.find(attn_threads == 32 ? "34gqa_attn_tree_gated_batched_kernelILi1E"
@@ -3079,577 +3154,822 @@ int main(int argc, char** argv) {
         return true;
     };
 
-    auto tp0 = std::chrono::steady_clock::now();
-    int32_t next_tok = 0;
-    int32_t pos = 0;
-    int32_t last_pf_rows = 1;
-    const int prompt_n = static_cast<int>(prompt_ids.size());
     uint32_t tap_seq = slot->seq_tap_done;
-    int blocks = 0;
-    while (pos < prompt_n) {
-        const int rows = row_prefill ? select_pf64_prefill_rows(prompt_n - pos, (cold ? ctx_len : glob_fp16_cap) - pos, max_prefill_m, tree_mode) :
-                         prefill16 ? prefill_rows(prompt_n - pos, pos, swa_ar, tree_mode) : 1;
-        const bool last = pos + rows == prompt_n;
-        if (rows == 1) {
-            next_tok = run_step(prompt_ids[pos], pos, last);
-            if (next_tok < 0 || (dflash2_on && !df2_engine.commit_ctx1(pos))) {
-                std::cerr << "[FAIL] Prefill step at pos=" << pos << "\n";
-                return 1;
-            }
-        } else if (row_prefill) {
-            // Only live rows enter draft history. Unused target slots are
-            // outside the causal prefix and are overwritten before use.
-            const int tile = pf64_tile_width(rows, max_prefill_m);
-            // Tiles start on 16-token boundaries. Padding cannot advance a
-            // 64-token eviction past the last live row.
-            if (cold && (KvLayout::blocks_for(pos + tile) != KvLayout::blocks_for(pos + rows) ||
-                         !evict_before_store(pos + tile))) return 1;
-            if (tile <= 16) {
-                for (int i = 0; i < 16; ++i) {
-                    slot->btoks[i] = i < rows ? prompt_ids[pos + i] : 0;
-                    slot->prompt_states[i] = {slot->btoks[i], pos + i};
-                    slot->accepted[i] = i;
-                }
-            } else {
-                for (int i = 0; i < tile; ++i) {
-                    pf_btoks_host[i] = i < rows ? prompt_ids[pos + i] : 0;
-                }
-            }
-            slot->accepted_len = rows;
-            slot->pos = pos;
-            std::atomic_thread_fence(std::memory_order_release);
-            const bool hot_tile = split_hot && tile == 64 && pos + tile <= glob_fp16_cap;
-            const auto& stream =
-                hot_tile ? (last ? hot_ib64 : hot_kv64) :
-                !last      ? (tile == 512 ? row_kv512 : tile == 256 ? row_kv256 : tile == 128 ? row_kv128 : tile == 64 ? row_kv64 : tile == 32 ? row_kv32 : row_kv) :
-                tile == 512 ? row_ib512 :
-                tile == 256 ? row_ib256 :
-                tile == 128 ? row_ib128 :
-                tile == 64 ? row_ib64 :
-                tile == 32 ? row_ib32 :
-                tile == 16 ? row_ib : tail_ib;
-            const auto t_tile0 = profile_pf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            const bool tile_uses_wmma_pf = (tile >= 64 && has_wmma_pf_kernels);
-            const auto pf_hetero_mode = tile_uses_wmma_pf
-                ? (hetero_plan.verify_fp16_d2h ? hetero::HeteroStepMode::I8RM_F16 : hetero::HeteroStepMode::I8RM_F32)
-                : hetero::HeteroStepMode::I8_F32;
-            hetero_arm(pf_hetero_mode, tile, last ? L : (L - 1u));
-            cq_ring.submit_ib_step(stream, tap_fva, ++tap_seq, false);
-            const auto ctx = (dflash2_on && tile <= 16) ? df2_engine.launch_ctx16_async(tap_seq, pos, 0ull) : 0u;
-            if (!spin_wait_gtt_seq(&slot->seq_tap_done, tap_seq, 500'000'000u) ||
-                !hetero_wait() ||
-                (dflash2_on && tile <= 16 && !df2_engine.wait_ctx_done(ctx))) {
-                std::cerr << "[FAIL] Row prefill timeout at pos=" << pos << "\n";
-                return 1;
-            }
-            if (profile_pf && !pf_prof_printed && tile == max_prefill_m && pf_prof_ts_host && !pf_prof_spans.empty()) {
-                const double tile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_tile0).count();
-                uint64_t t_first = pf_prof_ts_host[pf_prof_t_start];
-                uint64_t t_last = 0ull;
-                for (const auto& sp : pf_prof_spans) {
-                    if (pf_prof_ts_host[sp.idx1] > t_last) t_last = pf_prof_ts_host[sp.idx1];
-                }
-                const uint64_t total_ticks = (t_last > t_first && t_first > 0ull) ? (t_last - t_first) : 0ull;
-                if (total_ticks > 0) {
-                    const double ticks_per_ms = static_cast<double>(total_ticks) / tile_ms;
-                    std::map<std::string, std::pair<uint64_t, int>> agg;
-                    uint64_t sum_ticks = 0;
-                    for (const auto& sp : pf_prof_spans) {
-                        const uint64_t t0 = pf_prof_ts_host[sp.idx0];
-                        const uint64_t t1 = pf_prof_ts_host[sp.idx1];
-                        if (t0 == 0ull || t1 == 0ull || t1 < t0) continue;
-                        const uint64_t dt = t1 - t0;
-                        agg[sp.name].first += dt;
-                        agg[sp.name].second += 1;
-                        sum_ticks += dt;
-                    }
-                    std::vector<std::tuple<uint64_t, std::string, int>> prows;
-                    for (const auto& [k, v] : agg) prows.emplace_back(v.first, k, v.second);
-                    std::sort(prows.begin(), prows.end(), [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
-                    std::cout << "  [PROFILE-PF" << tile << "] pos=" << pos << " | GPU clock=" << (ticks_per_ms / 1000.0)
-                              << " MHz | tile=" << tile_ms << " ms (" << (static_cast<double>(tile) * 1000.0 / tile_ms)
-                              << " tok/s, covered=" << (100.0 * static_cast<double>(sum_ticks) / static_cast<double>(total_ticks)) << "%)\n";
-                    for (const auto& [ticks, name, cnt] : prows) {
-                        const double ms = static_cast<double>(ticks) / ticks_per_ms;
-                        const double pct = 100.0 * static_cast<double>(ticks) / static_cast<double>(total_ticks);
-                        std::cout << "    " << name << " (x" << cnt << "): " << ms << " ms (" << pct << "%, " << (ms * 1000.0 / cnt) << " us/call)\n";
-                    }
-                    pf_prof_printed = true;
-                }
-            }
-            if (dflash2_on && tile > 16) {
-                for (int sub = 0; sub < rows; sub += 16) {
-                    const uint64_t tap_off = static_cast<uint64_t>(sub) * 5ull * static_cast<uint64_t>(H) * 2ull;
-                    const auto sub_ctx = df2_engine.launch_ctx16_async(tap_seq, pos + sub, tap_off);
-                    if (!df2_engine.wait_ctx_done(sub_ctx)) {
-                        std::cerr << "[FAIL] Row prefill DF2 ctx16 timeout at pos=" << (pos + sub) << "\n";
-                        return 1;
-                    }
-                    if (tree_mode) {
-                        const int sub_n = std::min(16, rows - sub);
-                        for (int i = 0; i < sub_n; ++i) slot->accepted[i] = i;
-                        slot->accepted_len = sub_n;
-                        slot->pos = pos + sub;
-                        std::atomic_thread_fence(std::memory_order_release);
-                        cq_ring.submit_ib_step(inject_rows, fence_va, ++step_seq, false);
-                        if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
-                            std::cerr << "[FAIL] Row prefill DF2 inject timeout at pos=" << (pos + sub) << "\n";
-                            return 1;
-                        }
-                    }
-                }
-            } else if (tree_mode && tile <= 16) {
-                cq_ring.submit_ib_step(inject_rows, fence_va, ++step_seq, false);
-                if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
-                    std::cerr << "[FAIL] Row context injection timeout\n";
-                    return 1;
-                }
-            }
-            if (last) next_tok = (tile <= 16) ? slot->argmax[rows - 1]
-                                              : slot->pf64_argmax[0];
-            ++blocks;
-        } else {
-            // Pad only the temporary tree. Causality isolates earlier rows.
-            int32_t tokens[16]{};
-            std::copy_n(prompt_ids.data() + pos, rows, tokens);
-            if (tree_mode) {
-                publish_tree(df2_tree::build_chain_tree16(tokens[0], tokens + 1));
-                for (int i = 0; i < rows; ++i) slot->accepted[i] = i;
-                slot->accepted_len = rows;
-            } else {
-                std::copy_n(tokens, 16, slot->btoks);
-            }
-            slot->pos = pos;
-            std::atomic_thread_fence(std::memory_order_release);
-            hetero_arm(verify_hetero_mode, verify_m, last ? L : (L - 1u));
-            if (!cq_ring.submit_ib_pair_step(
-                ib_pre, tap_fva, ++tap_seq, false,
-                last ? ib_post : kv16_post, fence_va, ++step_seq, true)) {
-                std::cerr << "[FAIL] Prefill PM4 pair rejected at pos=" << pos << "\n";
-                return 1;
-            }
-            const auto ctx = dflash2_on ? df2_engine.launch_ctx16_async(tap_seq, pos) : 0u;
-            if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u) ||
-                !hetero_wait() ||
-                (dflash2_on && !df2_engine.wait_ctx_done(ctx))) {
-                std::cerr << "[FAIL] Prefill block timeout at pos=" << pos << "\n";
-                return 1;
-            }
-            if (tree_mode) {
-                cq_ring.submit_ib_step(commit, fence_va, ++step_seq, false);
-                if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
-                    std::cerr << "[FAIL] Prefill KV commit timeout at pos=" << pos << "\n";
-                    return 1;
-                }
-            }
-            if (last) next_tok = slot->argmax[rows - 1];
-            ++blocks;
-        }
-        if (last) last_pf_rows = rows;
-        pos += rows;
-    }
-    auto tp1 = std::chrono::steady_clock::now();
-    if (!dump_logits_path.empty()) {
-        const uint64_t last_pf_xf16_va =
-            d_xf16->gpu_va + static_cast<uint64_t>(last_pf_rows - 1) * static_cast<uint64_t>(H) * 2ull;
-        if (!dump_logits_rows(last_pf_xf16_va, 1)) return 1;
-    }
 
-    if (row_prefill) std::cout << "  [ROW PREFILL] full_kernels=" << row_dispatches
-                               << " tail_kernels=" << tail_dispatches << " blocks=" << blocks << "\n";
-    if (prefill16) std::cout << "  [PREFILL16] blocks=" << blocks << "\n";
-    const int32_t verify_start_pos = pos;
-    std::vector<int32_t> gen_ids;
-    gen_ids.reserve(static_cast<size_t>(max_tokens + 16));
-    gen_ids.push_back(next_tok);
-    const auto finished = [&]() { return chat && SpecialTokens::is_stop_token(gen_ids.back()); };
-    MuseReasoningGuardConfig rg_cfg{};
-    rg_cfg.enabled = chat && !no_reasoning_guard;
-    rg_cfg.tool_enabled = reasoning_guard_tools;
-    rg_cfg.max_tokens = max_tokens;
-    rg_cfg.reserve_tokens = reasoning_guard_reserve;
-    MuseReasoningGuard reasoning_guard(rg_cfg);
-    if (reasoning_guard.enabled()) {
-        (void)reasoning_guard.ingest_token(next_tok);
-    }
-    auto commit_pending = [&](int32_t token) {
-        if (run_step(token, pos, /*logits=*/false) < 0) return false;
-        if (dflash2_on && !df2_engine.commit_ctx1(pos)) return false;
-        ++pos;
-        return true;
+    struct GenerationOutput {
+        std::vector<int32_t> gen_ids;
+        std::vector<int32_t> committed_gen_ids; // exact generated tokens written into KV (length == end_pos - prompt_n)
+        int32_t verify_start_pos{0};
+        int32_t last_pf_rows{1};
+        int blocks{0};
+        int rounds{0};
+        double pre_ms{0.0};
+        double dec_ms{0.0};
+        double avg_accept{0.0};
+        bool stopped_eos{false};
+        bool ok{false};
     };
 
-    if (cold) std::cout << "  Global KV cold blocks after prompt=" << kv2b_cold_blocks << "\n";
-    auto td0 = std::chrono::steady_clock::now();
-    if (dflash2_on) {
-        // Pure 0-HIP / 0-ROCr DFlash-2 Speculative Decode with Wave B Dynamic 48K Shortlist,
-        // Wave C Adaptive Tree + Hybrid HistoryCopy/Neural Arbitrator, and ACE Context Overlap!
-        OnlineSuffixIndex history(prompt_ids.size() + static_cast<size_t>(max_tokens));
-        for (int32_t t : prompt_ids) history.append(t);
-        history.append(next_tok);
+    auto run_generation = [&](const std::vector<int32_t>& req_prompt_ids,
+                              int32_t req_max_tokens,
+                              bool req_chat,
+                              size_t reuse_len,
+                              bool verbose_cli,
+                              const std::function<bool(std::string_view)>& on_delta) -> GenerationOutput {
+        GenerationOutput out{};
+        const int prompt_n = static_cast<int>(req_prompt_ids.size());
+        if (prompt_n <= 0 || static_cast<int>(reuse_len) >= prompt_n) {
+            std::cerr << "[FAIL] Invalid prompt_n=" << prompt_n << " / reuse_len=" << reuse_len << "\n";
+            return out;
+        }
+        if (cold && reuse_len == 0u) {
+            kv2b_cold_blocks = 0u;
+        }
 
-        HybridDraftArbitrator arb{};
-        uint32_t last_ctx_seq = 0u; // prefill already committed synchronously
-        int32_t anchor_tok = next_tok;
-        int rounds = 0;
-        int branch_hits = 0;
-        double sum_draft_ms = 0.0;
-        double sum_verify_ms = 0.0;
-        double sum_commit_ms = 0.0;
-
-        while (static_cast<int>(gen_ids.size()) < max_tokens && !finished()) {
-            if (reasoning_guard.has_forced_tokens()) {
-                if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
-                last_ctx_seq = 0u;
-                if (!reasoning_guard.advance_forced(anchor_tok, commit_pending)) return 1;
-                gen_ids.push_back(anchor_tok);
-                history.append(anchor_tok);
-                continue;
-            }
-            // 1. Wave C Hybrid Arbitration (CopyOnly / HybridMerge / NeuralOnly, zero input-name checks)
-            const ArbitratorDecision dec = arb.decide(history);
-            const bool copy_only = (dec.mode == DraftMode::CopyOnly);
-            double round_draft_ms = 0.0;
-            if (copy_only) {
-                if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
-                for (int m = 0; m < 16; ++m) slot->btoks[m] = dec.match.block[m];
-            } else {
-                auto& suffix = slot->suffix;
-                suffix.length = tree_mode && !linear_tree && !tree32_mode && dec.mode == DraftMode::HybridMerge
-                    ? dec.graft_len : 0u;
-                if (suffix.length) {
-                    std::copy_n(dec.match.block + 1, suffix.length, suffix.tokens);
-                    suffix.score = dec.score;
-                    suffix.decay = dec.decay;
-                }
-                const double d_ms = df2_engine.run_draft16(last_ctx_seq, pos, anchor_tok);
-                if (d_ms < 0.0) return 1;
-                round_draft_ms = d_ms;
-                sum_draft_ms += d_ms;
-                for (int m = 0; m < 16; ++m) slot->btoks[m] = slot->draft_toks[m];
-                if (dec.mode == DraftMode::HybridMerge) {
-                    (void)arb.observe_agreement(dec.match, slot->draft_toks[1]);
+        const auto tp0 = std::chrono::steady_clock::now();
+        int32_t next_tok = 0;
+        int32_t pos = static_cast<int32_t>(reuse_len);
+        int32_t last_pf_rows = 1;
+        int blocks = 0;
+        while (pos < prompt_n) {
+            int rows = row_prefill ? select_pf64_prefill_rows(prompt_n - pos, (cold ? ctx_len : glob_fp16_cap) - pos, max_prefill_m, tree_mode) :
+                       prefill16 ? prefill_rows(prompt_n - pos, pos, swa_ar, tree_mode) : 1;
+            if (rows > 1 && row_prefill && cold) {
+                const int tile_chk = pf64_tile_width(rows, max_prefill_m);
+                if (KvLayout::blocks_for(pos + tile_chk) != KvLayout::blocks_for(pos + rows)) {
+                    rows = 1; // Unaligned cold prefix reuse tail -> fall back safely to scalar step
                 }
             }
-
-            df2_tree::TreeSpec16 tree{};
-            uint32_t injected_mask = 0;
-            AdaptiveTreeSpec32 adaptive_tree32{};
-            if (tree_mode) {
-                const std::span<const int32_t> copy_suffix =
-                    (dec.mode == DraftMode::HybridMerge && dec.graft_len > 0u)
-                        ? std::span<const int32_t>(dec.match.block + 1, dec.graft_len)
-                        : std::span<const int32_t>{};
-                if (tree32_mode) {
-                    AdaptiveTreeConfig tcfg{};
-                    tcfg.node_budget = 32u;
-                    tcfg.chain_ema_threshold = 5.0f;
-                    adaptive_tree32 = build_adaptive_tree<32u>(
-                        anchor_tok, std::span<const int32_t>((copy_only ? slot->btoks : slot->draft_toks) + 1, 15u),
-                        slot->top_ids, slot->top_scores, 15u, copy_only ? 100.0f : arb.neural_accept_ema(), tcfg, copy_suffix);
-                    publish_tree32(adaptive_tree32);
-                } else if (copy_only || linear_tree) {
-                    tree = df2_tree::build_chain_tree16(anchor_tok, slot->btoks + 1);
-                    publish_tree(tree);
-                } else {
-                    if (!slot->gpu_tree_meta[0] || slot->gpu_tree_meta[0] > df2_tree::kMaxTreeNodes) {
-                        std::cerr << "[FAIL] Invalid GPU tree size\n";
-                        return 1;
-                    }
-                    injected_mask = slot->gpu_tree_meta[3];
-                    tree.num_nodes = slot->gpu_tree_meta[0];
-                    for (uint32_t i = 0u; i < tree.num_nodes; ++i) {
-                        tree.tokens[i] = slot->gpu_tree_tokens[i];
-                        tree.parent[i] = slot->gpu_tree_parent[i];
-                        tree.depth[i]  = static_cast<uint8_t>(slot->gpu_tree_depth[i]);
-                        tree.ancestor_mask[i] = slot->gpu_tree_masks[i];
-                    }
-                    publish_tree(tree);
+            const bool last = pos + rows == prompt_n;
+            if (rows == 1) {
+                next_tok = run_step(req_prompt_ids[static_cast<size_t>(pos)], pos, last);
+                if (next_tok < 0 || (dflash2_on && !df2_engine.commit_ctx1(pos))) {
+                    std::cerr << "[FAIL] Prefill step at pos=" << pos << "\n";
+                    return out;
                 }
-            }
-
-            // 2. Submit Split-Tap Verify + ACE Async Context Overlap!
-            slot->pos = pos;
-            std::atomic_thread_fence(std::memory_order_release);
-
-            const uint32_t t_tap = ++tap_seq;
-            const uint32_t t_ver = ++step_seq;
-            auto tv0 = std::chrono::steady_clock::now();
-            hetero_arm(verify_hetero_mode, verify_m, L);
-            if (!cq_ring.submit_ib_pair_step(
-                ib_pre, tap_fva, t_tap, /*flush_gl2_a=*/false,
-                ib_post, fence_va, t_ver, /*flush_gl2_b=*/true)) {
-                std::cerr << "[FAIL] DFlash2 PM4 pair rejected at round=" << rounds << "\n";
-                return 1;
-            }
-            // Fire ACE async context commit IMMEDIATELY (hardware waits for tap50, overlaps ib_post!)
-            last_ctx_seq = df2_engine.launch_ctx16_async(t_tap, pos);
-
-            if (!spin_wait_gtt_seq(&slot->seq_verify_done, t_ver, 500'000'000u) || !hetero_wait()) {
-                std::cerr << "[FAIL] DFlash2 verify timeout at round=" << rounds << "\n";
-                return 1;
-            }
-            auto tv1 = std::chrono::steady_clock::now();
-            const double round_verify_ms = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
-            sum_verify_ms += round_verify_ms;
-            ++rounds;
-
-            // 3. Greedy speculative accept (1..16 tokens)
-            int acc = 1;
-            const int32_t* output = slot->argmax;
-            df2_tree::TreeVerifyResult path{};
-            AdaptiveTreeVerifyResult32 path32{};
-            bool round_branch_hit = false;
-            bool followed_copy_branch = false;
-            double round_commit_ms = 0.0;
-            const auto committed_count = [&](int count) {
-                count = std::min(count, max_tokens - static_cast<int>(gen_ids.size()));
-                if (!chat) return count;
-                const auto ids = std::span(output, static_cast<size_t>(count));
-                const auto kept = reasoning_guard.accept_predictions(ids.first(SpecialTokens::through_stop(ids)));
-                output = kept.data();
-                return static_cast<int>(kept.size());
-            };
-            if (tree_mode) {
-                if (tree32_mode) {
-                    path32 = verify_adaptive_tree32_greedy(
-                        adaptive_tree32, std::span<const int32_t>(tree32_slot->argmax, 32u));
-                    output = path32.accepted_tokens.data();
-                    acc = committed_count(static_cast<int>(path32.accepted_len));
-                    for (int i = 0; i < acc; ++i) {
-                        const uint8_t nid = path32.accepted_node_indices[static_cast<size_t>(i)];
-                        tree32_slot->accepted_node_indices[static_cast<size_t>(i)] = nid;
-                        slot->accepted[i] = static_cast<int32_t>(nid);
-                    }
-                    if (!copy_only) {
-                        for (int i = 1; i < acc; ++i) {
-                            const uint32_t nid = static_cast<uint32_t>(tree32_slot->accepted_node_indices[static_cast<size_t>(i)]);
-                            if (i < 16 && adaptive_tree32.tokens[nid] != slot->draft_toks[i]) {
-                                round_branch_hit = true;
-                            }
-                            if (nid < adaptive_tree32.num_nodes && adaptive_tree32.is_copy_branch[nid]) {
-                                followed_copy_branch = true;
-                            }
-                        }
-                        if (round_branch_hit) ++branch_hits;
+            } else if (row_prefill) {
+                // Only live rows enter draft history. Unused target slots are
+                // outside the causal prefix and are overwritten before use.
+                const int tile = pf64_tile_width(rows, max_prefill_m);
+                if (cold && (KvLayout::blocks_for(pos + tile) != KvLayout::blocks_for(pos + rows) ||
+                             !evict_before_store(pos + tile))) return out;
+                if (tile <= 16) {
+                    for (int i = 0; i < 16; ++i) {
+                        slot->btoks[i] = i < rows ? req_prompt_ids[static_cast<size_t>(pos + i)] : 0;
+                        slot->prompt_states[i] = {slot->btoks[i], pos + i};
+                        slot->accepted[i] = i;
                     }
                 } else {
-                    path = df2_tree::verify_zero_entropy_tree16_greedy(tree, slot->argmax);
-                    output = path.accepted_tokens.data();
-                    acc = committed_count(static_cast<int>(path.accepted_len));
-                    for (int i = 0; i < acc; ++i)
-                        slot->accepted[i] = path.accepted_node_indices[static_cast<size_t>(i)];
-                    if (!copy_only) {
-                        for (int i = 1; i < acc; ++i) {
-                            const uint32_t nid = static_cast<uint32_t>(slot->accepted[i]);
-                            if (tree.tokens[nid] != slot->draft_toks[i]) {
-                                round_branch_hit = true;
-                            }
-                            if ((injected_mask >> nid) & 1u) {
-                                followed_copy_branch = true;
-                            }
-                        }
-                        if (round_branch_hit) ++branch_hits;
+                    for (int i = 0; i < tile; ++i) {
+                        pf_btoks_host[i] = i < rows ? req_prompt_ids[static_cast<size_t>(pos + i)] : 0;
                     }
                 }
-                const auto commit_start = std::chrono::steady_clock::now();
-                if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
-                last_ctx_seq = 0;
-                if (cold && !evict_before_store(pos + acc)) return 1;
-                slot->accepted_len = acc;
-                if (tree32_mode) tree32_slot->accepted_len = acc;
+                slot->accepted_len = rows;
+                slot->pos = pos;
                 std::atomic_thread_fence(std::memory_order_release);
-                cq_ring.submit_ib_step(commit, fence_va, ++step_seq, false);
-                if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
-                    std::cerr << "[FAIL] Tree KV commit timeout\n";
-                    return 1;
+                const bool hot_tile = split_hot && tile == 64 && pos + tile <= glob_fp16_cap;
+                const auto& stream =
+                    hot_tile ? (last ? hot_ib64 : hot_kv64) :
+                    !last      ? (tile == 512 ? row_kv512 : tile == 256 ? row_kv256 : tile == 128 ? row_kv128 : tile == 64 ? row_kv64 : tile == 32 ? row_kv32 : row_kv) :
+                    tile == 512 ? row_ib512 :
+                    tile == 256 ? row_ib256 :
+                    tile == 128 ? row_ib128 :
+                    tile == 64 ? row_ib64 :
+                    tile == 32 ? row_ib32 :
+                    tile == 16 ? row_ib : tail_ib;
+                const auto t_tile0 = profile_pf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const bool tile_uses_wmma_pf = (tile >= 64 && has_wmma_pf_kernels);
+                const auto pf_hetero_mode = tile_uses_wmma_pf
+                    ? (hetero_plan.verify_fp16_d2h ? hetero::HeteroStepMode::I8RM_F16 : hetero::HeteroStepMode::I8RM_F32)
+                    : hetero::HeteroStepMode::I8_F32;
+                hetero_arm(pf_hetero_mode, tile, last ? L : (L - 1u));
+                cq_ring.submit_ib_step(stream, tap_fva, ++tap_seq, false);
+                const auto ctx = (dflash2_on && tile <= 16) ? df2_engine.launch_ctx16_async(tap_seq, pos, 0ull) : 0u;
+                if (!spin_wait_gtt_seq(&slot->seq_tap_done, tap_seq, 500'000'000u) ||
+                    !hetero_wait() ||
+                    (dflash2_on && tile <= 16 && !df2_engine.wait_ctx_done(ctx))) {
+                    std::cerr << "[FAIL] Row prefill timeout at pos=" << pos << "\n";
+                    return out;
                 }
-                round_commit_ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - commit_start).count();
-                sum_commit_ms += round_commit_ms;
+                if (profile_pf && !pf_prof_printed && tile == max_prefill_m && pf_prof_ts_host && !pf_prof_spans.empty()) {
+                    const double tile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_tile0).count();
+                    uint64_t t_first = pf_prof_ts_host[pf_prof_t_start];
+                    uint64_t t_last = 0ull;
+                    for (const auto& sp : pf_prof_spans) {
+                        if (pf_prof_ts_host[sp.idx1] > t_last) t_last = pf_prof_ts_host[sp.idx1];
+                    }
+                    const uint64_t total_ticks = (t_last > t_first && t_first > 0ull) ? (t_last - t_first) : 0ull;
+                    if (total_ticks > 0) {
+                        const double ticks_per_ms = static_cast<double>(total_ticks) / tile_ms;
+                        std::map<std::string, std::pair<uint64_t, int>> agg;
+                        uint64_t sum_ticks = 0;
+                        for (const auto& sp : pf_prof_spans) {
+                            const uint64_t t0 = pf_prof_ts_host[sp.idx0];
+                            const uint64_t t1 = pf_prof_ts_host[sp.idx1];
+                            if (t0 == 0ull || t1 == 0ull || t1 < t0) continue;
+                            const uint64_t dt = t1 - t0;
+                            agg[sp.name].first += dt;
+                            agg[sp.name].second += 1;
+                            sum_ticks += dt;
+                        }
+                        std::vector<std::tuple<uint64_t, std::string, int>> prows;
+                        for (const auto& [k, v] : agg) prows.emplace_back(v.first, k, v.second);
+                        std::sort(prows.begin(), prows.end(), [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
+                        std::cout << "  [PROFILE-PF" << tile << "] pos=" << pos << " | GPU clock=" << (ticks_per_ms / 1000.0)
+                                  << " MHz | tile=" << tile_ms << " ms (" << (static_cast<double>(tile) * 1000.0 / tile_ms)
+                                  << " tok/s, covered=" << (100.0 * static_cast<double>(sum_ticks) / static_cast<double>(total_ticks)) << "%)\n";
+                        for (const auto& [ticks, name, cnt] : prows) {
+                            const double ms = static_cast<double>(ticks) / ticks_per_ms;
+                            const double pct = 100.0 * static_cast<double>(ticks) / static_cast<double>(total_ticks);
+                            std::cout << "    " << name << " (x" << cnt << "): " << ms << " ms (" << pct << "%, " << (ms * 1000.0 / cnt) << " us/call)\n";
+                        }
+                        pf_prof_printed = true;
+                    }
+                }
+                if (dflash2_on && tile > 16) {
+                    for (int sub = 0; sub < rows; sub += 16) {
+                        const uint64_t tap_off = static_cast<uint64_t>(sub) * 5ull * static_cast<uint64_t>(H) * 2ull;
+                        const auto sub_ctx = df2_engine.launch_ctx16_async(tap_seq, pos + sub, tap_off);
+                        if (!df2_engine.wait_ctx_done(sub_ctx)) {
+                            std::cerr << "[FAIL] Row prefill DF2 ctx16 timeout at pos=" << (pos + sub) << "\n";
+                            return out;
+                        }
+                        if (tree_mode) {
+                            const int sub_n = std::min(16, rows - sub);
+                            for (int i = 0; i < sub_n; ++i) slot->accepted[i] = i;
+                            slot->accepted_len = sub_n;
+                            slot->pos = pos + sub;
+                            std::atomic_thread_fence(std::memory_order_release);
+                            cq_ring.submit_ib_step(inject_rows, fence_va, ++step_seq, false);
+                            if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
+                                std::cerr << "[FAIL] Row prefill DF2 inject timeout at pos=" << (pos + sub) << "\n";
+                                return out;
+                            }
+                        }
+                    }
+                } else if (tree_mode && tile <= 16) {
+                    cq_ring.submit_ib_step(inject_rows, fence_va, ++step_seq, false);
+                    if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
+                        std::cerr << "[FAIL] Row context injection timeout\n";
+                        return out;
+                    }
+                }
+                if (last) next_tok = (tile <= 16) ? slot->argmax[rows - 1]
+                                                  : slot->pf64_argmax[0];
+                ++blocks;
             } else {
-                while (acc < 16 && slot->argmax[acc - 1] == slot->btoks[acc]) ++acc;
-                acc = committed_count(acc);
-                if (cold && !evict_before_store(pos + acc)) return 1;
+                // Pad only the temporary tree. Causality isolates earlier rows.
+                int32_t tokens[16]{};
+                std::copy_n(req_prompt_ids.data() + pos, rows, tokens);
+                if (tree_mode) {
+                    publish_tree(df2_tree::build_chain_tree16(tokens[0], tokens + 1));
+                    for (int i = 0; i < rows; ++i) slot->accepted[i] = i;
+                    slot->accepted_len = rows;
+                } else {
+                    std::copy_n(tokens, 16, slot->btoks);
+                }
+                slot->pos = pos;
+                std::atomic_thread_fence(std::memory_order_release);
+                hetero_arm(verify_hetero_mode, verify_m, last ? L : (L - 1u));
+                if (!cq_ring.submit_ib_pair_step(
+                    ib_pre, tap_fva, ++tap_seq, false,
+                    last ? ib_post : kv16_post, fence_va, ++step_seq, true)) {
+                    std::cerr << "[FAIL] Prefill PM4 pair rejected at pos=" << pos << "\n";
+                    return out;
+                }
+                const auto ctx = dflash2_on ? df2_engine.launch_ctx16_async(tap_seq, pos) : 0u;
+                if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u) ||
+                    !hetero_wait() ||
+                    (dflash2_on && !df2_engine.wait_ctx_done(ctx))) {
+                    std::cerr << "[FAIL] Prefill block timeout at pos=" << pos << "\n";
+                    return out;
+                }
+                if (tree_mode) {
+                    cq_ring.submit_ib_step(commit, fence_va, ++step_seq, false);
+                    if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
+                        std::cerr << "[FAIL] Prefill KV commit timeout at pos=" << pos << "\n";
+                        return out;
+                    }
+                }
+                if (last) next_tok = slot->argmax[rows - 1];
+                ++blocks;
             }
-            RoundOutcome outcome{};
-            outcome.mode = dec.mode;
-            outcome.match_len = dec.match.match_len;
-            outcome.accepted_len = acc;
-            outcome.first_target_tok = output[0];
-            outcome.confirmed_distance = dec.match.confirmed_by(std::span(output, static_cast<size_t>(acc)));
-            outcome.copy_next_tok = (dec.match.found && dec.match.avail_len > 0u) ? dec.match.block[1] : -1;
-            outcome.neural_next_tok = copy_only ? -1 : slot->draft_toks[1];
-            outcome.draft_ms = round_draft_ms;
-            outcome.verify_ms = round_verify_ms;
-            outcome.commit_ms = round_commit_ms;
-            outcome.branch_hit = round_branch_hit;
-            arb.record_outcome(outcome, followed_copy_branch);
-
-            for (int m = 0; m < acc; ++m) {
-                gen_ids.push_back(output[m]);
-                history.append(output[m]);
-            }
-            pos += acc;
-            anchor_tok = output[acc - 1];
+            if (last) last_pf_rows = rows;
+            pos += rows;
         }
-        if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
-        auto td1_sp = std::chrono::steady_clock::now();
-        const auto& as = arb.stats();
-        if (tree_mode) std::cout << "  [TREE] branch hits=" << branch_hits << " rounds=" << rounds
-                                << " commit=" << sum_commit_ms / std::max(1, rounds) << " ms/r"
-                                << " hybrid_copy_wins=" << as.hybrid_copy_wins << "\n";
-        const double sp_ms = std::chrono::duration<double, std::milli>(td1_sp - td0).count();
-        const int sp_n = static_cast<int>(gen_ids.size()) - 1;
-        std::cout << "  [KFD DFLASH2] rounds=" << rounds
-                  << " (copy=" << as.copy_only_rounds << " hybrid=" << as.hybrid_rounds
-                  << " miscopy=" << as.miscopy_rounds << " saved=" << as.est_saved_draft_ms << "ms)"
-                  << " | avg_accept=" << (static_cast<double>(sp_n) / std::max(1, rounds)) << " tok/r"
-                  << " | " << (sp_ms / std::max(1, rounds)) << " ms/r"
-                  << " (draft=" << (sum_draft_ms / std::max(1, rounds))
-                  << " verify=" << (sum_verify_ms / std::max(1, rounds))
-                  << " [ACE overlap])\n";
-    } else {
-        while (static_cast<int>(gen_ids.size()) < max_tokens && !finished()) {
-            if (reasoning_guard.has_forced_tokens()) {
-                if (!reasoning_guard.advance_forced(next_tok, commit_pending)) return 1;
-                gen_ids.push_back(next_tok);
-                continue;
-            }
-            next_tok = run_step(next_tok, pos++);
-            if (next_tok < 0) return 1;
-            if (!dump_logits_path.empty() && !dump_logits_rows(d_xf16->gpu_va, 1)) return 1;
-            next_tok = reasoning_guard.accept_predictions({&next_tok, 1}).front();
-            gen_ids.push_back(next_tok);
+        const auto tp1 = std::chrono::steady_clock::now();
+        out.pre_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+        out.last_pf_rows = last_pf_rows;
+        out.blocks = blocks;
+        out.verify_start_pos = pos;
+
+        if (verbose_cli && !dump_logits_path.empty()) {
+            const uint64_t last_pf_xf16_va =
+                d_xf16->gpu_va + static_cast<uint64_t>(last_pf_rows - 1) * static_cast<uint64_t>(H) * 2ull;
+            if (!dump_logits_rows(last_pf_xf16_va, 1)) return out;
         }
-    }
-    auto td1 = std::chrono::steady_clock::now();
+        if (verbose_cli && row_prefill) {
+            std::cout << "  [ROW PREFILL] full_kernels=" << row_dispatches
+                      << " tail_kernels=" << tail_dispatches << " blocks=" << blocks << "\n";
+        }
+        if (verbose_cli && prefill16) std::cout << "  [PREFILL16] blocks=" << blocks << "\n";
 
-    if (bench_v16 && gen_ids.size() >= 17) {
-        // Verify M=16 Split-Tap StaticIB (ib_pre + ib_post) against M=1 AR reference tokens!
-        for (int m = 0; m < 16; ++m) slot->btoks[m] = gen_ids[static_cast<size_t>(m)];
-        if (tree_mode) publish_tree(df2_tree::build_chain_tree16(gen_ids.front(), gen_ids.data() + 1));
-        slot->pos = verify_start_pos;
-        std::atomic_thread_fence(std::memory_order_release);
+        auto& gen_ids = out.gen_ids;
+        gen_ids.reserve(static_cast<size_t>(req_max_tokens + 16));
+        gen_ids.push_back(next_tok);
 
-        auto run_verify16 = [&]() -> double {
-            const uint32_t t_tap = ++tap_seq;
-            const uint32_t t_ver = ++step_seq;
-            auto tv0 = std::chrono::steady_clock::now();
-            hetero_arm(verify_hetero_mode, verify_m, L);
-            if (!cq_ring.submit_ib_pair_step(
-                ib_pre, tap_fva, t_tap, /*flush_gl2_a=*/false,
-                ib_post, fence_va, t_ver, /*flush_gl2_b=*/true)) return -1.0;
-            if (!spin_wait_gtt_seq(&slot->seq_verify_done, t_ver, 500'000'000u) || !hetero_wait()) {
-                std::cerr << "[FAIL] Verify16 timeout (tap=" << slot->seq_tap_done
-                          << "/" << t_tap << " ver=" << slot->seq_verify_done << "/" << t_ver << ")\n";
-                return -1.0;
+        tokenizer::Utf8StreamDecoder utf8_dec;
+        bool stream_cancelled = false;
+        auto emit_token_delta = [&](int32_t tok_id) -> bool {
+            if (!on_delta || stream_cancelled) return !stream_cancelled;
+            if (req_chat && SpecialTokens::is_stop_token(tok_id)) return true;
+            const std::string piece = utf8_dec.feed(tok.decode_token_bytes(tok_id, /*include_special=*/false));
+            if (!piece.empty() && !on_delta(piece)) {
+                stream_cancelled = true;
+                return false;
             }
-            auto tv1 = std::chrono::steady_clock::now();
-            return std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+            return true;
         };
 
-        // Correctness check (1st run)
-        const double first_ms = run_verify16();
-        if (first_ms < 0.0) return 1;
-        if (!dump_logits_path.empty() && !dump_logits_rows(d_xf16->gpu_va, 16)) return 1;
-        int exact_matches = 0;
-        for (int m = 0; m < 16; ++m) {
-            if (slot->argmax[m] == gen_ids[static_cast<size_t>(m + 1)]) ++exact_matches;
+        const auto finished = [&]() {
+            return stream_cancelled || (req_chat && SpecialTokens::is_stop_token(gen_ids.back()));
+        };
+        MuseReasoningGuardConfig rg_cfg{};
+        rg_cfg.enabled = req_chat && !no_reasoning_guard;
+        rg_cfg.tool_enabled = reasoning_guard_tools;
+        rg_cfg.max_tokens = req_max_tokens;
+        rg_cfg.reserve_tokens = reasoning_guard_reserve;
+        MuseReasoningGuard reasoning_guard(rg_cfg);
+        if (reasoning_guard.enabled()) {
+            (void)reasoning_guard.ingest_token(next_tok);
         }
-        std::cout << "  [VERIFY16] Argmax vs " << (dflash2_on ? "DFlash2" : "M=1 AR")
-                  << ": " << exact_matches << "/16"
-                  << " (first=" << first_ms << " ms)\n";
-        if (exact_matches < 16) {
-            std::cout << "    ref :";
-            for (int m = 0; m < 16; ++m) std::cout << " " << gen_ids[static_cast<size_t>(m + 1)];
-            std::cout << "\n    got :";
-            for (int m = 0; m < 16; ++m) std::cout << " " << slot->argmax[m];
-            std::cout << "\n";
-        }
+        (void)emit_token_delta(next_tok);
 
-        const auto first_ids = std::to_array(slot->argmax);
-        // Benchmark 11 rounds, report median & min
-        std::vector<double> times;
-        times.reserve(11);
-        for (int r = 0; r < 11; ++r) {
-            const double ms = run_verify16();
-            if (ms < 0.0) return 1;
-            if (!std::equal(first_ids.begin(), first_ids.end(), slot->argmax)) {
-                std::cerr << "[FAIL] M=16 replay changed argmax at repeat " << r + 1 << "\n";
-                return 1;
+        auto commit_pending = [&](int32_t token) {
+            if (run_step(token, pos, /*logits=*/false) < 0) return false;
+            if (dflash2_on && !df2_engine.commit_ctx1(pos)) return false;
+            ++pos;
+            return true;
+        };
+
+        if (verbose_cli && cold) std::cout << "  Global KV cold blocks after prompt=" << kv2b_cold_blocks << "\n";
+        const auto td0 = std::chrono::steady_clock::now();
+        if (dflash2_on) {
+            // Pure 0-HIP / 0-ROCr DFlash-2 Speculative Decode with Wave B Dynamic 48K Shortlist,
+            // Wave C Adaptive Tree + Hybrid HistoryCopy/Neural Arbitrator, and ACE Context Overlap!
+            OnlineSuffixIndex history(req_prompt_ids.size() + static_cast<size_t>(req_max_tokens));
+            for (int32_t t : req_prompt_ids) history.append(t);
+            history.append(next_tok);
+
+            HybridDraftArbitrator arb{};
+            uint32_t last_ctx_seq = 0u; // prefill already committed synchronously
+            int32_t anchor_tok = next_tok;
+            int rounds = 0;
+            int branch_hits = 0;
+            double sum_draft_ms = 0.0;
+            double sum_verify_ms = 0.0;
+            double sum_commit_ms = 0.0;
+
+            while (static_cast<int>(gen_ids.size()) < req_max_tokens && !finished()) {
+                if (pos + (tree_mode ? 1 : 16) > ctx_len) break;
+                if (reasoning_guard.has_forced_tokens()) {
+                    if (!df2_engine.wait_ctx_done(last_ctx_seq)) return out;
+                    last_ctx_seq = 0u;
+                    if (!reasoning_guard.advance_forced(anchor_tok, commit_pending)) return out;
+                    gen_ids.push_back(anchor_tok);
+                    history.append(anchor_tok);
+                    (void)emit_token_delta(anchor_tok);
+                    continue;
+                }
+                // 1. Wave C Hybrid Arbitration (CopyOnly / HybridMerge / NeuralOnly, zero input-name checks)
+                const ArbitratorDecision dec = arb.decide(history);
+                const bool copy_only = (dec.mode == DraftMode::CopyOnly);
+                double round_draft_ms = 0.0;
+                if (copy_only) {
+                    if (!df2_engine.wait_ctx_done(last_ctx_seq)) return out;
+                    for (int m = 0; m < 16; ++m) slot->btoks[m] = dec.match.block[m];
+                } else {
+                    auto& suffix = slot->suffix;
+                    suffix.length = tree_mode && !linear_tree && !tree32_mode && dec.mode == DraftMode::HybridMerge
+                        ? dec.graft_len : 0u;
+                    if (suffix.length) {
+                        std::copy_n(dec.match.block + 1, suffix.length, suffix.tokens);
+                        suffix.score = dec.score;
+                        suffix.decay = dec.decay;
+                    }
+                    const double d_ms = df2_engine.run_draft16(last_ctx_seq, pos, anchor_tok);
+                    if (d_ms < 0.0) return out;
+                    round_draft_ms = d_ms;
+                    sum_draft_ms += d_ms;
+                    for (int m = 0; m < 16; ++m) slot->btoks[m] = slot->draft_toks[m];
+                    if (dec.mode == DraftMode::HybridMerge) {
+                        (void)arb.observe_agreement(dec.match, slot->draft_toks[1]);
+                    }
+                }
+
+                df2_tree::TreeSpec16 tree{};
+                uint32_t injected_mask = 0;
+                AdaptiveTreeSpec32 adaptive_tree32{};
+                if (tree_mode) {
+                    const std::span<const int32_t> copy_suffix =
+                        (dec.mode == DraftMode::HybridMerge && dec.graft_len > 0u)
+                            ? std::span<const int32_t>(dec.match.block + 1, dec.graft_len)
+                            : std::span<const int32_t>{};
+                    if (tree32_mode) {
+                        AdaptiveTreeConfig tcfg{};
+                        tcfg.node_budget = 32u;
+                        tcfg.chain_ema_threshold = 5.0f;
+                        adaptive_tree32 = build_adaptive_tree<32u>(
+                            anchor_tok, std::span<const int32_t>((copy_only ? slot->btoks : slot->draft_toks) + 1, 15u),
+                            slot->top_ids, slot->top_scores, 15u, copy_only ? 100.0f : arb.neural_accept_ema(), tcfg, copy_suffix);
+                        publish_tree32(adaptive_tree32);
+                    } else if (copy_only || linear_tree) {
+                        tree = df2_tree::build_chain_tree16(anchor_tok, slot->btoks + 1);
+                        publish_tree(tree);
+                    } else {
+                        if (!slot->gpu_tree_meta[0] || slot->gpu_tree_meta[0] > df2_tree::kMaxTreeNodes) {
+                            std::cerr << "[FAIL] Invalid GPU tree size\n";
+                            return out;
+                        }
+                        injected_mask = slot->gpu_tree_meta[3];
+                        tree.num_nodes = slot->gpu_tree_meta[0];
+                        for (uint32_t i = 0u; i < tree.num_nodes; ++i) {
+                            tree.tokens[i] = slot->gpu_tree_tokens[i];
+                            tree.parent[i] = slot->gpu_tree_parent[i];
+                            tree.depth[i]  = static_cast<uint8_t>(slot->gpu_tree_depth[i]);
+                            tree.ancestor_mask[i] = slot->gpu_tree_masks[i];
+                        }
+                        publish_tree(tree);
+                    }
+                }
+
+                // 2. Submit Split-Tap Verify + ACE Async Context Overlap!
+                slot->pos = pos;
+                std::atomic_thread_fence(std::memory_order_release);
+
+                const uint32_t t_tap = ++tap_seq;
+                const uint32_t t_ver = ++step_seq;
+                auto tv0 = std::chrono::steady_clock::now();
+                hetero_arm(verify_hetero_mode, verify_m, L);
+                if (!cq_ring.submit_ib_pair_step(
+                    ib_pre, tap_fva, t_tap, /*flush_gl2_a=*/false,
+                    ib_post, fence_va, t_ver, /*flush_gl2_b=*/true)) {
+                    std::cerr << "[FAIL] DFlash2 PM4 pair rejected at round=" << rounds << "\n";
+                    return out;
+                }
+                // Fire ACE async context commit IMMEDIATELY (hardware waits for tap50, overlaps ib_post!)
+                last_ctx_seq = df2_engine.launch_ctx16_async(t_tap, pos);
+
+                if (!spin_wait_gtt_seq(&slot->seq_verify_done, t_ver, 500'000'000u) || !hetero_wait()) {
+                    std::cerr << "[FAIL] DFlash2 verify timeout at round=" << rounds << "\n";
+                    return out;
+                }
+                auto tv1 = std::chrono::steady_clock::now();
+                const double round_verify_ms = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+                sum_verify_ms += round_verify_ms;
+                ++rounds;
+
+                // 3. Greedy speculative accept (1..16 tokens)
+                int acc = 1;
+                const int32_t* output = slot->argmax;
+                df2_tree::TreeVerifyResult path{};
+                AdaptiveTreeVerifyResult32 path32{};
+                bool round_branch_hit = false;
+                bool followed_copy_branch = false;
+                double round_commit_ms = 0.0;
+                const auto committed_count = [&](int count) {
+                    count = std::min(count, req_max_tokens - static_cast<int>(gen_ids.size()));
+                    count = std::min(count, ctx_len - pos);
+                    if (count < 1) count = 1;
+                    if (!req_chat) return count;
+                    const auto ids = std::span(output, static_cast<size_t>(count));
+                    const auto kept = reasoning_guard.accept_predictions(ids.first(SpecialTokens::through_stop(ids)));
+                    output = kept.data();
+                    return static_cast<int>(kept.size());
+                };
+                if (tree_mode) {
+                    if (tree32_mode) {
+                        path32 = verify_adaptive_tree32_greedy(
+                            adaptive_tree32, std::span<const int32_t>(tree32_slot->argmax, 32u));
+                        output = path32.accepted_tokens.data();
+                        acc = committed_count(static_cast<int>(path32.accepted_len));
+                        for (int i = 0; i < acc; ++i) {
+                            const uint8_t nid = path32.accepted_node_indices[static_cast<size_t>(i)];
+                            tree32_slot->accepted_node_indices[static_cast<size_t>(i)] = nid;
+                            slot->accepted[i] = static_cast<int32_t>(nid);
+                        }
+                        if (!copy_only) {
+                            for (int i = 1; i < acc; ++i) {
+                                const uint32_t nid = static_cast<uint32_t>(tree32_slot->accepted_node_indices[static_cast<size_t>(i)]);
+                                if (i < 16 && adaptive_tree32.tokens[nid] != slot->draft_toks[i]) {
+                                    round_branch_hit = true;
+                                }
+                                if (nid < adaptive_tree32.num_nodes && adaptive_tree32.is_copy_branch[nid]) {
+                                    followed_copy_branch = true;
+                                }
+                            }
+                            if (round_branch_hit) ++branch_hits;
+                        }
+                    } else {
+                        path = df2_tree::verify_zero_entropy_tree16_greedy(tree, slot->argmax);
+                        output = path.accepted_tokens.data();
+                        acc = committed_count(static_cast<int>(path.accepted_len));
+                        for (int i = 0; i < acc; ++i)
+                            slot->accepted[i] = path.accepted_node_indices[static_cast<size_t>(i)];
+                        if (!copy_only) {
+                            for (int i = 1; i < acc; ++i) {
+                                const uint32_t nid = static_cast<uint32_t>(slot->accepted[i]);
+                                if (tree.tokens[nid] != slot->draft_toks[i]) {
+                                    round_branch_hit = true;
+                                }
+                                if ((injected_mask >> nid) & 1u) {
+                                    followed_copy_branch = true;
+                                }
+                            }
+                            if (round_branch_hit) ++branch_hits;
+                        }
+                    }
+                    const auto commit_start = std::chrono::steady_clock::now();
+                    if (!df2_engine.wait_ctx_done(last_ctx_seq)) return out;
+                    last_ctx_seq = 0;
+                    if (cold && !evict_before_store(pos + acc)) return out;
+                    slot->accepted_len = acc;
+                    if (tree32_mode) tree32_slot->accepted_len = acc;
+                    std::atomic_thread_fence(std::memory_order_release);
+                    cq_ring.submit_ib_step(commit, fence_va, ++step_seq, false);
+                    if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
+                        std::cerr << "[FAIL] Tree KV commit timeout\n";
+                        return out;
+                    }
+                    round_commit_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - commit_start).count();
+                    sum_commit_ms += round_commit_ms;
+                } else {
+                    while (acc < 16 && slot->argmax[acc - 1] == slot->btoks[acc]) ++acc;
+                    acc = committed_count(acc);
+                    if (cold && !evict_before_store(pos + acc)) return out;
+                }
+                RoundOutcome outcome{};
+                outcome.mode = dec.mode;
+                outcome.match_len = dec.match.match_len;
+                outcome.accepted_len = acc;
+                outcome.first_target_tok = output[0];
+                outcome.confirmed_distance = dec.match.confirmed_by(std::span(output, static_cast<size_t>(acc)));
+                outcome.copy_next_tok = (dec.match.found && dec.match.avail_len > 0u) ? dec.match.block[1] : -1;
+                outcome.neural_next_tok = copy_only ? -1 : slot->draft_toks[1];
+                outcome.draft_ms = round_draft_ms;
+                outcome.verify_ms = round_verify_ms;
+                outcome.commit_ms = round_commit_ms;
+                outcome.branch_hit = round_branch_hit;
+                arb.record_outcome(outcome, followed_copy_branch);
+
+                for (int m = 0; m < acc; ++m) {
+                    gen_ids.push_back(output[m]);
+                    history.append(output[m]);
+                    (void)emit_token_delta(output[m]);
+                }
+                pos += acc;
+                anchor_tok = output[acc - 1];
             }
-            times.push_back(ms);
-        }
-        std::sort(times.begin(), times.end());
-        std::cout << "  [VERIFY16] 11 rounds: median=" << times[5]
-                  << " ms/r | min=" << times.front() << " ms/r | max=" << times.back()
-                  << " ms/r (HIP baseline=46.17 ms/r)\n";
-        if (profile_v16 && prof_ts_host && !prof_spans.empty()) {
-            const uint64_t total_ticks = prof_ts_host[prof_t_end] - prof_ts_host[prof_t_start];
-            const double ticks_per_ms = total_ticks > 0 ? (static_cast<double>(total_ticks) / times[5]) : 100000.0;
-            std::map<std::string, std::pair<uint64_t, int>> agg;
-            uint64_t sum_ticks = 0;
-            for (const auto& sp : prof_spans) {
-                const uint64_t dt = (prof_ts_host[sp.idx1] >= prof_ts_host[sp.idx0])
-                                        ? (prof_ts_host[sp.idx1] - prof_ts_host[sp.idx0]) : 0ull;
-                agg[sp.name].first += dt;
-                agg[sp.name].second += 1;
-                sum_ticks += dt;
+            if (!df2_engine.wait_ctx_done(last_ctx_seq)) return out;
+            const auto td1_sp = std::chrono::steady_clock::now();
+            const auto& as = arb.stats();
+            const int sp_n = static_cast<int>(gen_ids.size()) - 1;
+            out.rounds = rounds;
+            out.avg_accept = (rounds > 0) ? (static_cast<double>(sp_n) / static_cast<double>(rounds)) : 0.0;
+            if (verbose_cli) {
+                if (tree_mode) std::cout << "  [TREE] branch hits=" << branch_hits << " rounds=" << rounds
+                                        << " commit=" << sum_commit_ms / std::max(1, rounds) << " ms/r"
+                                        << " hybrid_copy_wins=" << as.hybrid_copy_wins << "\n";
+                const double sp_ms = std::chrono::duration<double, std::milli>(td1_sp - td0).count();
+                std::cout << "  [KFD DFLASH2] rounds=" << rounds
+                          << " (copy=" << as.copy_only_rounds << " hybrid=" << as.hybrid_rounds
+                          << " miscopy=" << as.miscopy_rounds << " saved=" << as.est_saved_draft_ms << "ms)"
+                          << " | avg_accept=" << (static_cast<double>(sp_n) / std::max(1, rounds)) << " tok/r"
+                          << " | " << (sp_ms / std::max(1, rounds)) << " ms/r"
+                          << " (draft=" << (sum_draft_ms / std::max(1, rounds))
+                          << " verify=" << (sum_verify_ms / std::max(1, rounds))
+                          << " [ACE overlap])\n";
             }
-            std::vector<std::tuple<uint64_t, std::string, int>> rows;
-            for (const auto& [k, v] : agg) rows.emplace_back(v.first, k, v.second);
-            std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
-            std::cout << "  [PROFILE-V16] GPU clock=" << (ticks_per_ms / 1000.0) << " MHz | total="
-                      << times[5] << " ms (covered=" << (100.0 * static_cast<double>(sum_ticks) / static_cast<double>(std::max<uint64_t>(1, total_ticks))) << "%)\n";
-            for (const auto& [ticks, name, cnt] : rows) {
-                const double ms = static_cast<double>(ticks) / ticks_per_ms;
-                const double pct = 100.0 * static_cast<double>(ticks) / static_cast<double>(std::max<uint64_t>(1, total_ticks));
-                std::cout << "    " << name << " (x" << cnt << "): " << ms << " ms (" << pct << "%, " << (ms * 1000.0 / cnt) << " us/call)\n";
+        } else {
+            while (static_cast<int>(gen_ids.size()) < req_max_tokens && !finished()) {
+                if (pos >= ctx_len) break;
+                if (reasoning_guard.has_forced_tokens()) {
+                    if (!reasoning_guard.advance_forced(next_tok, commit_pending)) return out;
+                    gen_ids.push_back(next_tok);
+                    (void)emit_token_delta(next_tok);
+                    continue;
+                }
+                next_tok = run_step(next_tok, pos++);
+                if (next_tok < 0) return out;
+                if (verbose_cli && !dump_logits_path.empty() && !dump_logits_rows(d_xf16->gpu_va, 1)) return out;
+                next_tok = reasoning_guard.accept_predictions({&next_tok, 1}).front();
+                gen_ids.push_back(next_tok);
+                (void)emit_token_delta(next_tok);
             }
         }
-    }
+        const auto td1 = std::chrono::steady_clock::now();
+        if (on_delta && !stream_cancelled) {
+            const std::string tail = utf8_dec.flush();
+            if (!tail.empty()) (void)on_delta(tail);
+        }
+        out.dec_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+        out.stopped_eos = req_chat && !gen_ids.empty() && SpecialTokens::is_stop_token(gen_ids.back());
+        const size_t committed_gen_n = (pos > prompt_n)
+            ? std::min<size_t>(static_cast<size_t>(pos - prompt_n), gen_ids.size())
+            : 0u;
+        out.committed_gen_ids.assign(gen_ids.begin(), gen_ids.begin() + static_cast<std::ptrdiff_t>(committed_gen_n));
+        out.ok = true;
+        return out;
+    };
 
-    if (profile_df2 && dflash2_on) df2_engine.print_draft_profile();
-#ifdef STRATA_KFD_HAS_CUDA_SM86
-    if (hetero_on) {
-        const uint64_t nl = hetero_rt.total_layers_run();
-        std::cout << "  [HETERO 2GPU STATS] layers=" << nl
-                  << " | nv_avg=" << (nl ? hetero_rt.total_nv_ms() / static_cast<double>(nl) : 0.0) << " ms/layer"
-                  << " | wait_in_avg=" << (nl ? hetero_rt.total_wait_in_ms() / static_cast<double>(nl) : 0.0) << " ms/layer"
-                  << " | amd_vram=" << (static_cast<double>(drv.vram_used_bytes()) / (1024.0 * 1024.0)) << " MiB"
-                  << " | nv_vram=" << (static_cast<double>(hetero_rt.nv_vram_used_bytes()) / (1024.0 * 1024.0)) << " MiB\n";
-    }
-#endif
-    const double pre_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
-    const double dec_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
-    const int dec_n = static_cast<int>(gen_ids.size()) - 1;
-    std::cout << "  Prefill: " << prompt_ids.size() << " tok in " << pre_ms << " ms ("
-              << (static_cast<double>(prompt_ids.size()) * 1000.0 / pre_ms) << " tok/s)\n";
-    std::cout << "  Decode : " << dec_n << " tok in " << dec_ms << " ms ("
-              << (dec_ms > 0 ? static_cast<double>(dec_n) * 1000.0 / dec_ms : 0.0) << " tok/s, "
-              << (dec_n ? dec_ms / static_cast<double>(dec_n) : 0.0) << " ms/tok)\n";
-    std::cout << "  Token IDs:";
-    for (size_t i = 0; i < std::min<size_t>(gen_ids.size(), 24); ++i) std::cout << " " << gen_ids[i];
-    std::cout << "\n";
+    if (serve_mode) {
+        g_serve_stop.store(false, std::memory_order_release);
+        std::signal(SIGINT, handle_serve_signal);
+        std::signal(SIGTERM, handle_serve_signal);
+        std::signal(SIGPIPE, SIG_IGN);
 
-    if (chat) std::cout << "  Finish : " << (finished() ? "stop" : "length") << "\n";
-    const std::string decoded = tok.decode(gen_ids, /*include_special=*/false);
-    std::cout << "  Output : " << decoded << "\n";
-
-    if (!dump_logits_path.empty()) {
-        std::ofstream ofs(dump_logits_path, std::ios::binary | std::ios::trunc);
-        if (!ofs) {
-            std::cerr << "[FAIL] Cannot open --dump-logits output: " << dump_logits_path << "\n";
+        http_serve::KfdHttpServer server;
+        std::string bind_err;
+        if (!server.bind_and_listen(serve_host, serve_port, &bind_err)) {
+            std::cerr << "[FAIL] --serve bind " << serve_host << ":" << serve_port << ": " << bind_err << "\n";
             return 1;
         }
-        const int32_t hdr[2] = {V, dumped_rows};
-        ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
-        ofs.write(reinterpret_cast<const char*>(dumped_logits.data()),
-                  static_cast<std::streamsize>(dumped_logits.size() * sizeof(float)));
-        ofs.close();
-        std::cout << "  [DUMP-LOGITS] Wrote " << dumped_rows << " rows x " << V
-                  << " vocab to " << dump_logits_path << "\n";
+
+        const std::string model_id = [&]() {
+            const std::string stem = std::filesystem::path(model_path).stem().string();
+            return stem.empty() ? std::string("muse-glimmer-1.5-30b") : stem;
+        }();
+        const std::string df2_mode_str =
+            !dflash2_on ? "off" : (tree32_mode ? "tree32" : (tree_mode ? "tree" : "on"));
+
+        serve_prefix::PrefixKvCacheState prefix_cache{};
+        prefix_cache.swa_window = swa_ar;
+        prefix_cache.has_q8_global_kv = cold;
+        prefix_cache.max_cached_tokens = static_cast<size_t>(ctx_len);
+
+        double last_tok_s = 0.0;
+        double last_accept_rate = 0.0;
+
+        auto encode_chat_messages = [&](const std::vector<std::pair<std::string, std::string>>& messages,
+                                        std::vector<int32_t>& out_ids) -> bool {
+            out_ids.clear();
+            out_ids.push_back(SpecialTokens::kBos);
+            std::string enc_err;
+            auto append_enc = [&](std::string_view text) -> bool {
+                std::vector<int32_t> tmp;
+                if (!tok.encode(text, tmp, /*allow_special=*/false, &enc_err)) return false;
+                out_ids.insert(out_ids.end(), tmp.begin(), tmp.end());
+                return true;
+            };
+            for (const auto& [role, content] : messages) {
+                out_ids.push_back(SpecialTokens::kStart);
+                if (!append_enc(role.empty() ? std::string_view("user") : std::string_view(role))) return false;
+                out_ids.push_back(SpecialTokens::kMessage);
+                if (!append_enc(content)) return false;
+                out_ids.push_back(SpecialTokens::kEot);
+            }
+            out_ids.push_back(SpecialTokens::kStart);
+            if (!append_enc("assistant")) return false;
+            out_ids.push_back(SpecialTokens::kMessage);
+            return true;
+        };
+
+        http_serve::ServerCallbacks cb{};
+        cb.get_status = [&]() -> http_serve::KfdServeStatus {
+            http_serve::KfdServeStatus st{};
+            st.model_id = model_id;
+            st.model_path = model_path;
+            st.dflash2 = dflash2_on;
+            st.dflash2_mode = df2_mode_str;
+            st.repacked16 = true;
+            st.kv_global_q8 = cold;
+            st.kv_global_fp16 = !cold;
+            st.max_ctx = ctx_len;
+            st.glob_kv_cap = cold ? ctx_len : glob_fp16_cap;
+            const double amd_used = static_cast<double>(drv.vram_used_bytes()) / (1024.0 * 1024.0);
+            st.vram_total_mib = static_cast<double>(abi::kVramCapHeadlessMiB);
+            st.vram_free_mib = std::max(0.0, st.vram_total_mib - amd_used);
+            st.gpu2_enabled = hetero_on;
+            st.gpu2_name = nv_gpu_name;
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+            st.gpu2_vram_used_mib = hetero_on ? (static_cast<double>(hetero_rt.nv_vram_used_bytes()) / (1024.0 * 1024.0)) : 0.0;
+#else
+            st.gpu2_vram_used_mib = 0.0;
+#endif
+            st.gpu2_vram_total_mib = static_cast<double>(nv_vram_total_bytes) / (1024.0 * 1024.0);
+            st.gpu2_split_blocks = hetero_plan.split_blocks;
+            st.gpu2_i_amd = hetero_on ? hetero_plan.I_amd : I;
+            st.gpu2_i_nv = hetero_on ? hetero_plan.I_nv : 0;
+            st.gpu2_verify_d2h = hetero_plan.verify_fp16_d2h ? "fp16" : "fp32";
+            st.tok_s = last_tok_s;
+            st.dflash2_accept_rate = last_accept_rate;
+            st.prefix_hit_rate = prefix_cache.prefix_hit_rate();
+            st.prefix_reused_tokens = prefix_cache.total_reused_tokens;
+            st.total_requests = prefix_cache.total_requests;
+            return st;
+        };
+
+        cb.generate = [&](bool is_chat,
+                          const std::vector<std::pair<std::string, std::string>>& messages,
+                          const std::string& raw_prompt,
+                          int32_t req_max_tokens,
+                          const std::function<bool(std::string_view)>& on_text_delta,
+                          serve_sse::StreamMetrics& metrics) -> std::string {
+            std::vector<int32_t> req_ids;
+            if (is_chat) {
+                if (!encode_chat_messages(messages, req_ids)) return "error";
+            } else {
+                std::string enc_err;
+                if (!tok.encode(raw_prompt, req_ids, /*allow_special=*/false, &enc_err)) return "error";
+                req_ids.insert(req_ids.begin(), SpecialTokens::kBos);
+            }
+            const size_t lin_reserve = (dflash2_on && !tree_mode) ? 15u : 0u;
+            if (req_ids.empty() || req_ids.size() + 1u + lin_reserve > static_cast<size_t>(ctx_len)) {
+                return "length";
+            }
+            const int32_t avail_gen = static_cast<int32_t>(
+                static_cast<size_t>(ctx_len) - req_ids.size() - lin_reserve);
+            const int32_t eff_max_tokens = std::clamp(req_max_tokens, 1, std::max(1, avail_gen));
+
+            auto decision = prefix_cache.plan_reuse(req_ids, /*current_lora_epoch=*/0u);
+            if (cold && kv2b_cold_blocks > 0u && decision.lcp < prefix_cache.cached_tokens.size()) {
+                // Evicted cold global blocks cannot roll back mid-history; re-prefill cleanly from pos=0.
+                decision.reuse_len = 0u;
+                decision.prefill_len = req_ids.size();
+                decision.hit = false;
+                decision.reason = "cold_kv_divergence";
+            }
+
+            const auto gen = run_generation(req_ids, eff_max_tokens, is_chat, decision.reuse_len,
+                                            /*verbose_cli=*/false, on_text_delta);
+            if (!gen.ok) {
+                prefix_cache.invalidate(0u);
+                if (cold) kv2b_cold_blocks = 0u;
+                return "error";
+            }
+
+            prefix_cache.record_turn_completion(req_ids, gen.committed_gen_ids, decision, 0u);
+            const size_t comp_n = gen.gen_ids.size();
+            metrics.prompt_tokens = req_ids.size();
+            metrics.completion_tokens = comp_n;
+            metrics.cached_tokens = decision.reuse_len;
+            metrics.prefill_ms = gen.pre_ms;
+            metrics.decode_ms = gen.dec_ms;
+            metrics.df2_avg_accept = gen.avg_accept;
+            last_tok_s = metrics.tok_per_s();
+            last_accept_rate = gen.avg_accept;
+
+            std::cout << "[KFD SERVE] req#" << prefix_cache.total_requests
+                      << " prompt=" << req_ids.size() << " (reused=" << decision.reuse_len
+                      << ", " << decision.reason << ")"
+                      << " gen=" << comp_n << " prefill=" << gen.pre_ms << "ms"
+                      << " decode=" << gen.dec_ms << "ms (" << last_tok_s << " tok/s"
+                      << (dflash2_on ? (", accept=" + std::to_string(gen.avg_accept)) : "") << ")\n";
+            return gen.stopped_eos ? "stop" : "length";
+        };
+
+        std::cout << "[KFD SERVE] Listening on http://" << serve_host << ":" << server.bound_port()
+                  << " | model=" << model_id
+                  << " | ctx=" << ctx_len
+                  << " | dflash2=" << df2_mode_str
+                  << " | gpu2=" << (hetero_on ? (nv_gpu_name + " (" + std::to_string(hetero_plan.split_blocks) + "/78 blks)") : "off")
+                  << " | prefix-kv-reuse=on\n" << std::flush;
+        server.serve_loop(cb, g_serve_stop);
+        server.close_listener();
+        std::cout << "[KFD SERVE] Shutdown complete (requests=" << prefix_cache.total_requests
+                  << ", prefix_hit_rate=" << (prefix_cache.prefix_hit_rate() * 100.0) << "%)\n";
+    } else {
+        const auto gen = run_generation(prompt_ids, max_tokens, chat, /*reuse_len=*/0u,
+                                        /*verbose_cli=*/true, {});
+        if (!gen.ok) return 1;
+        const auto& gen_ids = gen.gen_ids;
+        const int32_t verify_start_pos = gen.verify_start_pos;
+
+        if (bench_v16 && gen_ids.size() >= 17) {
+            // Verify M=16 Split-Tap StaticIB (ib_pre + ib_post) against M=1 AR reference tokens!
+            for (int m = 0; m < 16; ++m) slot->btoks[m] = gen_ids[static_cast<size_t>(m)];
+            if (tree_mode) publish_tree(df2_tree::build_chain_tree16(gen_ids.front(), gen_ids.data() + 1));
+            slot->pos = verify_start_pos;
+            std::atomic_thread_fence(std::memory_order_release);
+
+            auto run_verify16 = [&]() -> double {
+                const uint32_t t_tap = ++tap_seq;
+                const uint32_t t_ver = ++step_seq;
+                auto tv0 = std::chrono::steady_clock::now();
+                hetero_arm(verify_hetero_mode, verify_m, L);
+                if (!cq_ring.submit_ib_pair_step(
+                    ib_pre, tap_fva, t_tap, /*flush_gl2_a=*/false,
+                    ib_post, fence_va, t_ver, /*flush_gl2_b=*/true)) return -1.0;
+                if (!spin_wait_gtt_seq(&slot->seq_verify_done, t_ver, 500'000'000u) || !hetero_wait()) {
+                    std::cerr << "[FAIL] Verify16 timeout (tap=" << slot->seq_tap_done
+                              << "/" << t_tap << " ver=" << slot->seq_verify_done << "/" << t_ver << ")\n";
+                    return -1.0;
+                }
+                auto tv1 = std::chrono::steady_clock::now();
+                return std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+            };
+
+            // Correctness check (1st run)
+            const double first_ms = run_verify16();
+            if (first_ms < 0.0) return 1;
+            if (!dump_logits_path.empty() && !dump_logits_rows(d_xf16->gpu_va, 16)) return 1;
+            int exact_matches = 0;
+            for (int m = 0; m < 16; ++m) {
+                if (slot->argmax[m] == gen_ids[static_cast<size_t>(m + 1)]) ++exact_matches;
+            }
+            std::cout << "  [VERIFY16] Argmax vs " << (dflash2_on ? "DFlash2" : "M=1 AR")
+                      << ": " << exact_matches << "/16"
+                      << " (first=" << first_ms << " ms)\n";
+            if (exact_matches < 16) {
+                std::cout << "    ref :";
+                for (int m = 0; m < 16; ++m) std::cout << " " << gen_ids[static_cast<size_t>(m + 1)];
+                std::cout << "\n    got :";
+                for (int m = 0; m < 16; ++m) std::cout << " " << slot->argmax[m];
+                std::cout << "\n";
+            }
+
+            const auto first_ids = std::to_array(slot->argmax);
+            // Benchmark 11 rounds, report median & min
+            std::vector<double> times;
+            times.reserve(11);
+            for (int r = 0; r < 11; ++r) {
+                const double ms = run_verify16();
+                if (ms < 0.0) return 1;
+                if (!std::equal(first_ids.begin(), first_ids.end(), slot->argmax)) {
+                    std::cerr << "[FAIL] M=16 replay changed argmax at repeat " << r + 1 << "\n";
+                    return 1;
+                }
+                times.push_back(ms);
+            }
+            std::sort(times.begin(), times.end());
+            std::cout << "  [VERIFY16] 11 rounds: median=" << times[5]
+                      << " ms/r | min=" << times.front() << " ms/r | max=" << times.back()
+                      << " ms/r (HIP baseline=46.17 ms/r)\n";
+            if (profile_v16 && prof_ts_host && !prof_spans.empty()) {
+                const uint64_t total_ticks = prof_ts_host[prof_t_end] - prof_ts_host[prof_t_start];
+                const double ticks_per_ms = total_ticks > 0 ? (static_cast<double>(total_ticks) / times[5]) : 100000.0;
+                std::map<std::string, std::pair<uint64_t, int>> agg;
+                uint64_t sum_ticks = 0;
+                for (const auto& sp : prof_spans) {
+                    const uint64_t dt = (prof_ts_host[sp.idx1] >= prof_ts_host[sp.idx0])
+                                            ? (prof_ts_host[sp.idx1] - prof_ts_host[sp.idx0]) : 0ull;
+                    agg[sp.name].first += dt;
+                    agg[sp.name].second += 1;
+                    sum_ticks += dt;
+                }
+                std::vector<std::tuple<uint64_t, std::string, int>> rows;
+                for (const auto& [k, v] : agg) rows.emplace_back(v.first, k, v.second);
+                std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
+                std::cout << "  [PROFILE-V16] GPU clock=" << (ticks_per_ms / 1000.0) << " MHz | total="
+                          << times[5] << " ms (covered=" << (100.0 * static_cast<double>(sum_ticks) / static_cast<double>(std::max<uint64_t>(1, total_ticks))) << "%)\n";
+                for (const auto& [ticks, name, cnt] : rows) {
+                    const double ms = static_cast<double>(ticks) / ticks_per_ms;
+                    const double pct = 100.0 * static_cast<double>(ticks) / static_cast<double>(std::max<uint64_t>(1, total_ticks));
+                    std::cout << "    " << name << " (x" << cnt << "): " << ms << " ms (" << pct << "%, " << (ms * 1000.0 / cnt) << " us/call)\n";
+                }
+            }
+        }
+
+        if (profile_df2 && dflash2_on) df2_engine.print_draft_profile();
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+        if (hetero_on) {
+            const uint64_t nl = hetero_rt.total_layers_run();
+            std::cout << "  [HETERO 2GPU STATS] layers=" << nl
+                      << " | nv_avg=" << (nl ? hetero_rt.total_nv_ms() / static_cast<double>(nl) : 0.0) << " ms/layer"
+                      << " | wait_in_avg=" << (nl ? hetero_rt.total_wait_in_ms() / static_cast<double>(nl) : 0.0) << " ms/layer"
+                      << " | amd_vram=" << (static_cast<double>(drv.vram_used_bytes()) / (1024.0 * 1024.0)) << " MiB"
+                      << " | nv_vram=" << (static_cast<double>(hetero_rt.nv_vram_used_bytes()) / (1024.0 * 1024.0)) << " MiB\n";
+        }
+#endif
+        const int dec_n = static_cast<int>(gen_ids.size()) - 1;
+        std::cout << "  Prefill: " << prompt_ids.size() << " tok in " << gen.pre_ms << " ms ("
+                  << (gen.pre_ms > 0.0 ? static_cast<double>(prompt_ids.size()) * 1000.0 / gen.pre_ms : 0.0) << " tok/s)\n";
+        std::cout << "  Decode : " << dec_n << " tok in " << gen.dec_ms << " ms ("
+                  << (gen.dec_ms > 0.0 ? static_cast<double>(dec_n) * 1000.0 / gen.dec_ms : 0.0) << " tok/s, "
+                  << (dec_n ? gen.dec_ms / static_cast<double>(dec_n) : 0.0) << " ms/tok)\n";
+        std::cout << "  Token IDs:";
+        for (size_t i = 0; i < std::min<size_t>(gen_ids.size(), 24); ++i) std::cout << " " << gen_ids[i];
+        std::cout << "\n";
+
+        if (chat) std::cout << "  Finish : " << (gen.stopped_eos ? "stop" : "length") << "\n";
+        const std::string decoded = tok.decode(gen_ids, /*include_special=*/false);
+        std::cout << "  Output : " << decoded << "\n";
+
+        if (!dump_logits_path.empty()) {
+            std::ofstream ofs(dump_logits_path, std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+                std::cerr << "[FAIL] Cannot open --dump-logits output: " << dump_logits_path << "\n";
+                return 1;
+            }
+            const int32_t hdr[2] = {V, dumped_rows};
+            ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+            ofs.write(reinterpret_cast<const char*>(dumped_logits.data()),
+                      static_cast<std::streamsize>(dumped_logits.size() * sizeof(float)));
+            ofs.close();
+            std::cout << "  [DUMP-LOGITS] Wrote " << dumped_rows << " rows x " << V
+                      << " vocab to " << dump_logits_path << "\n";
+        }
     }
 
     if (dump_logits_buf.size) drv.free_buffer(dump_logits_buf);

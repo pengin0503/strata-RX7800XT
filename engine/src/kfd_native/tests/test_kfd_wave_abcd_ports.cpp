@@ -6,6 +6,7 @@
 #include "kfd_df2_wave_bc.hpp"
 #include "kfd_global_kv_2bit.hpp"
 #include "kfd_hetero_2gpu.hpp"
+#include "kfd_http_server.hpp"
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_sdma_pipeline.hpp"
 #include "kfd_shared_row_attn.hpp"
@@ -19,6 +20,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <thread>
 #include <vector>
 
 #define KFD_CHECK(cond)                                                               \
@@ -1107,12 +1109,12 @@ void test_hetero_2gpu_ffn_split_and_sync() {
     const auto p_ar = HeteroSplitPlan::compute(19968, 0u, false, kFfnBytes, (3484ull + 150ull + 501ull + 128ull) << 20, kAmdCap, kNvFree, true);
     KFD_CHECK(p_ar.enabled && p_ar.split_blocks == 26u && p_ar.I_nv == 6656 && p_ar.I_amd == 13312);
 
-    // 256K uncompressed FP16 Global KV (~3,411 MiB) auto-bumps split_blocks so RX 7800 XT stays <= 15872 MiB - 256 MiB margin
+    // 256K uncompressed FP16 Global KV (~3,411 MiB) auto-bumps split_blocks so RX 7800 XT stays <= 15872 MiB - 192 MiB margin
     const uint64_t overhead_256k_df2 = (3484ull + 3411ull + 501ull + 1825ull + 384ull) << 20;
     const auto p_256k = HeteroSplitPlan::compute(19968, 0u, true, kFfnBytes, overhead_256k_df2, kAmdCap, kNvFree, true);
     KFD_CHECK(p_256k.enabled && p_256k.split_blocks > p_df2_fp16.split_blocks && p_256k.split_blocks <= 52u);
     const uint64_t amd_ffn_256k = (kFfnBytes * static_cast<uint64_t>(p_256k.I_amd)) / static_cast<uint64_t>(p_256k.I_total);
-    KFD_CHECK(overhead_256k_df2 + amd_ffn_256k + (256ull << 20) <= kAmdCap);
+    KFD_CHECK(overhead_256k_df2 + amd_ffn_256k + (192ull << 20) <= kAmdCap);
     KFD_CHECK((p_256k.I_amd % 256) == 0 && (p_256k.I_nv % 256) == 0);
 
     // Boundary & invalid input rejection
@@ -1184,6 +1186,294 @@ void test_hetero_2gpu_ffn_split_and_sync() {
     emit_pm4_wait_ffn_out_ready(ib, 0x200000ull, 5u);
     KFD_CHECK(ib.size_dw > after_sig);
 }
+
+// 27. Quant-aware HeteroSplitPlan for Q4_K_M (15.77 GiB, ~151.6 MiB/blk) vs IQ3_S (~108.3 MiB/blk)
+void test_hetero_2gpu_q4km_quant_aware_split() {
+    using namespace strata::kfd::hetero;
+
+    constexpr uint64_t kQ4kmFfnBytes = 11826ull << 20; // 151.6 MiB/blk across 78 blocks
+    constexpr uint64_t kAmdCap       = 15872ull << 20;
+    constexpr uint64_t kNvFree       = 12000ull << 20;
+
+    // Unconstrained speed balance for heavy Q4_K_M: k=21 (DFlash-2 FP16 D2H), k=20 (FP32 D2H), k=24 (M=1 AR)
+    const uint64_t light_ov = 4500ull << 20;
+    const auto q4_fp16 = HeteroSplitPlan::compute(19968, 0u, true,  kQ4kmFfnBytes, light_ov, kAmdCap, kNvFree, true);
+    const auto q4_fp32 = HeteroSplitPlan::compute(19968, 0u, true,  kQ4kmFfnBytes, light_ov, kAmdCap, kNvFree, false);
+    const auto q4_ar   = HeteroSplitPlan::compute(19968, 0u, false, kQ4kmFfnBytes, light_ov, kAmdCap, kNvFree, true);
+    KFD_CHECK(q4_fp16.enabled && q4_fp16.split_blocks == 21u);
+    KFD_CHECK(q4_fp32.enabled && q4_fp32.split_blocks == 20u);
+    KFD_CHECK(q4_ar.enabled   && q4_ar.split_blocks   == 24u);
+
+    // Real Muse-Glimmer Q4_K_M (15.77 GiB = 16,148 MiB total, ~4,322 MiB non-FFN + 11,826 MiB FFN)
+    // at 4K + DFlash-2 (1,825) + head_screen (502) + SWA (98) + 4K glob (52) + scratch (260) = 7,059 MiB non-FFN+overhead
+    const uint64_t q4_4k_ov = (4322ull + 98ull + 52ull + 1825ull + 502ull + 260ull) << 20;
+    const auto q4_4k = HeteroSplitPlan::compute(19968, 0u, true, kQ4kmFfnBytes, q4_4k_ov, kAmdCap, kNvFree, true);
+    KFD_CHECK(q4_4k.enabled && q4_4k.split_blocks == 22u);
+    KFD_CHECK(q4_4k.I_amd == 14336 && q4_4k.I_nv == 5632);
+
+    // Real Q4_K_M at 256K UNCOMPRESSED FP16 Global KV (3,328 MiB) -> auto-selects k=43..44 inside both VRAM caps
+    const uint64_t q4_256k_ov = (4322ull + 98ull + 3328ull + 1825ull + 502ull + 260ull) << 20;
+    const auto q4_256k = HeteroSplitPlan::compute(19968, 0u, true, kQ4kmFfnBytes, q4_256k_ov, kAmdCap, kNvFree, true);
+    KFD_CHECK(q4_256k.enabled && q4_256k.split_blocks >= 43u && q4_256k.split_blocks <= 46u);
+    const uint64_t amd_ffn_256k = (kQ4kmFfnBytes * static_cast<uint64_t>(q4_256k.I_amd)) / static_cast<uint64_t>(q4_256k.I_total);
+    const uint64_t nv_ffn_256k  = (kQ4kmFfnBytes * static_cast<uint64_t>(q4_256k.I_nv))  / static_cast<uint64_t>(q4_256k.I_total);
+    KFD_CHECK(q4_256k_ov + amd_ffn_256k + (192ull << 20) <= kAmdCap);
+    KFD_CHECK(nv_ffn_256k + (384ull << 20) <= kNvFree);
+}
+
+// 28. DFlash-2 Q8_0 Tile-16-SOA repack parity (0 B overhead) & SuffixFrontier neural-agreed synergy
+void test_q8_0_tile16_soa_and_suffix_neural_agree() {
+    // 1) Q8_0 Tile-16-SOA exact CPU simulation of repack_q8_0_tile16_soa_kernel + dequant_q8_0_16_u4
+    constexpr int N = 32;
+    constexpr int K = 512; // nb = 2 super-blocks = 16 Q8_0 blocks/row
+    constexpr int nb = K / 256;
+    constexpr size_t raw_bytes = static_cast<size_t>(N) * static_cast<size_t>(nb) * 272ull;
+    std::vector<uint8_t> raw(raw_bytes);
+    std::vector<uint8_t> rep(raw_bytes, 0u);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        raw[i] = static_cast<uint8_t>((i * 53u + 17u) & 0xFFu);
+    }
+
+    // Repack: exact mirror of repack_q8_0_tile16_soa_kernel
+    for (int grp = 0; grp < N / 16; ++grp) {
+        for (int kb = 0; kb < nb; ++kb) {
+            uint8_t* super_dst = rep.data() + (static_cast<size_t>(grp) * nb + kb) * 4352ull;
+            for (int lane16 = 0; lane16 < 16; ++lane16) {
+                const int row = grp * 16 + lane16;
+                const uint8_t* super_src = raw.data() + (static_cast<size_t>(row) * nb + kb) * 272ull;
+                for (int s = 0; s < 8; ++s) {
+                    const uint8_t* blk = super_src + static_cast<size_t>(s) * 34ull;
+                    uint8_t* sub = super_dst + static_cast<size_t>(s) * 544ull;
+                    std::memcpy(sub + static_cast<size_t>(lane16) * 2ull, blk, 2);
+                    std::memcpy(sub + 32ull + static_cast<size_t>(lane16) * 16ull, blk + 2, 16);
+                    std::memcpy(sub + 32ull + static_cast<size_t>(16 + lane16) * 16ull, blk + 18, 16);
+                }
+            }
+        }
+    }
+
+    // Verify bit-for-bit round-trip for every (row, kb, sub-block s, lane)
+    for (int grp = 0; grp < N / 16; ++grp) {
+        for (int kb = 0; kb < nb; ++kb) {
+            const uint8_t* super_dst = rep.data() + (static_cast<size_t>(grp) * nb + kb) * 4352ull;
+            for (int s = 0; s < 8; ++s) {
+                const uint8_t* sub = super_dst + static_cast<size_t>(s) * 544ull;
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int lane16 = lane & 15;
+                    const int is_hi  = lane >> 4;
+                    const int row = grp * 16 + lane16;
+                    const uint8_t* orig_blk = raw.data() + (static_cast<size_t>(row) * nb + kb) * 272ull + static_cast<size_t>(s) * 34ull;
+                    uint16_t d_orig = 0, d_rep = 0;
+                    std::memcpy(&d_orig, orig_blk, 2);
+                    std::memcpy(&d_rep, sub + static_cast<size_t>(lane16) * 2ull, 2);
+                    KFD_CHECK(d_orig == d_rep);
+                    for (int j = 0; j < 16; ++j) {
+                        const uint8_t q_orig = orig_blk[2 + is_hi * 16 + j];
+                        const uint8_t q_rep  = sub[32 + static_cast<size_t>(lane) * 16ull + static_cast<size_t>(j)];
+                        KFD_CHECK(q_orig == q_rep);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) SuffixFrontier neural_agreed gentler decay preserves post-agreement graft reach
+    //    while remaining strictly decaying (< 1.0) so strong primary neural nodes stay protected.
+    using strata::glimmer::df2_hip::SuffixFrontier;
+    const int32_t suffix[] = {101, 102, 103, 104};
+    SuffixFrontier f_inj{4, 0.55f, 0.70f};
+    SuffixFrontier f_agr{4, 0.55f, 0.70f};
+    KFD_CHECK(f_inj.accept(1, 0, 101, suffix, false));
+    KFD_CHECK(f_agr.accept(1, 0, 101, suffix, true));
+    KFD_CHECK(f_agr.score > f_inj.score);
+    KFD_CHECK(f_agr.score < 0.55f); // strictly decaying: never overrides high-confidence neural peak
+    KFD_CHECK(f_inj.accept(2, 1, 102, suffix, false));
+    KFD_CHECK(f_agr.accept(2, 1, 102, suffix, true));
+    // After 2 neural-agreed steps, score = 0.55 * 0.85^2 = 0.397375 > 0.30, whereas unagreed = 0.55 * 0.70^2 = 0.2695 < 0.30
+    const uint8_t parents[] = {0};
+    const int32_t tokens[]  = {999};
+    const uint8_t used[]    = {0};
+    KFD_CHECK(f_agr.pick(0, 0.30f, 1, parents, tokens, used, suffix) == SuffixFrontier::inject);
+    KFD_CHECK(f_inj.pick(0, 0.30f, 1, parents, tokens, used, suffix) == 0u);
+}
+
+// 29. Real loopback TCP verification of KfdHttpServer (/v1/status 2-GPU JSON,
+//     /v1/models, OPTIONS CORS, /v1/chat/completions non-stream + stop + SSE stream,
+//     /v1/completions, and multi-turn PrefixKvCacheState strict-append reuse).
+void test_kfd_http_server_loopback_and_prefix_reuse() {
+    auto http_exchange = [](uint16_t port, std::string_view req) -> std::string {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        KFD_CHECK(fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        KFD_CHECK(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+        KFD_CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        KFD_CHECK(http_serve::send_all(fd, req));
+        std::string resp;
+        char buf[2048];
+        for (;;) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            resp.append(buf, static_cast<size_t>(n));
+        }
+        ::close(fd);
+        return resp;
+    };
+
+    http_serve::KfdHttpServer srv;
+    std::string err;
+    KFD_CHECK(srv.bind_and_listen("127.0.0.1", 0u, &err));
+    const uint16_t port = srv.bound_port();
+    KFD_CHECK(port > 0u);
+
+    strata::glimmer::serve_prefix::PrefixKvCacheState prefix{};
+    prefix.swa_window = 2048;
+
+    http_serve::ServerCallbacks cb{};
+    cb.get_status = [&]() {
+        http_serve::KfdServeStatus st{};
+        st.model_id = "Muse-Glimmer-1.5-30B-Q4_K_M";
+        st.dflash2 = true;
+        st.dflash2_mode = "tree";
+        st.max_ctx = 262144;
+        st.glob_kv_cap = 262144;
+        st.vram_free_mib = 236.0;
+        st.vram_total_mib = 15872.0;
+        st.gpu2_enabled = true;
+        st.gpu2_name = "NVIDIA GeForce RTX 3060";
+        st.gpu2_vram_used_mib = 3780.0;
+        st.gpu2_vram_total_mib = 12157.0;
+        st.gpu2_split_blocks = 22u;
+        st.gpu2_i_amd = 14336;
+        st.gpu2_i_nv = 5632;
+        st.tok_s = 145.5;
+        st.dflash2_accept_rate = 3.85;
+        st.prefix_hit_rate = prefix.prefix_hit_rate();
+        st.prefix_reused_tokens = prefix.total_reused_tokens;
+        st.total_requests = prefix.total_requests;
+        return st;
+    };
+    cb.generate = [&](bool is_chat,
+                      const std::vector<std::pair<std::string, std::string>>& messages,
+                      const std::string& raw_prompt,
+                      int32_t /*max_tokens*/,
+                      const std::function<bool(std::string_view)>& on_delta,
+                      strata::glimmer::serve_sse::StreamMetrics& metrics) -> std::string {
+        // Deterministic byte-level token IDs so Turn 2 strictly extends Turn 1!
+        std::vector<int32_t> ids;
+        ids.push_back(200000);
+        if (is_chat) {
+            for (const auto& [role, content] : messages) {
+                ids.push_back(200022);
+                for (unsigned char c : role) ids.push_back(static_cast<int32_t>(c));
+                ids.push_back(200023);
+                for (unsigned char c : content) ids.push_back(static_cast<int32_t>(c));
+                ids.push_back(200008);
+            }
+            ids.push_back(200022);
+            for (unsigned char c : std::string_view("assistant")) ids.push_back(static_cast<int32_t>(c));
+            ids.push_back(200023);
+        } else {
+            for (unsigned char c : raw_prompt) ids.push_back(static_cast<int32_t>(c));
+        }
+        const auto dec = prefix.plan_reuse(ids, 0u);
+        const std::string reply = is_chat ? (messages.size() == 1 ? "Hello worldSTOPtrailing" : "Turn2 OK") : "RawOK";
+        std::vector<int32_t> gen_committed;
+        for (size_t i = 0; i < reply.size(); ++i) {
+            const std::string_view piece(reply.data() + i, 1u);
+            gen_committed.push_back(static_cast<int32_t>(static_cast<unsigned char>(reply[i])));
+            if (!on_delta(piece)) break;
+        }
+        // Only record committed tokens matching Turn 1's emitted assistant text ("Hello world")
+        if (is_chat && messages.size() == 1) {
+            gen_committed.clear();
+            for (unsigned char c : std::string_view("Hello world")) gen_committed.push_back(static_cast<int32_t>(c));
+        }
+        prefix.record_turn_completion(ids, gen_committed, dec, 0u);
+        metrics.prompt_tokens = ids.size();
+        metrics.completion_tokens = gen_committed.size();
+        metrics.cached_tokens = dec.reuse_len;
+        metrics.prefill_ms = 2.0;
+        metrics.decode_ms = 10.0;
+        metrics.df2_avg_accept = 3.8;
+        return "stop";
+    };
+
+    std::atomic<bool> stop{false};
+    std::thread server_thr([&]() { srv.serve_loop(cb, stop); });
+
+    // 1) OPTIONS CORS preflight
+    {
+        const auto r = http_exchange(port, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        KFD_CHECK(r.find("200 OK") != std::string::npos);
+        KFD_CHECK(r.find("Access-Control-Allow-Origin: *") != std::string::npos);
+    }
+    // 2) GET /v1/status (verify 2-GPU RTX 3060 + split blocks JSON)
+    {
+        const auto r = http_exchange(port, "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        KFD_CHECK(r.find("200 OK") != std::string::npos);
+        KFD_CHECK(r.find("\"backend\":\"kfd-native\"") != std::string::npos);
+        KFD_CHECK(r.find("\"NVIDIA GeForce RTX 3060\"") != std::string::npos);
+        KFD_CHECK(r.find("\"ffn_split_blocks\":22") != std::string::npos);
+    }
+    // 3) GET /v1/models
+    {
+        const auto r = http_exchange(port, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        KFD_CHECK(r.find("Muse-Glimmer-1.5-30B-Q4_K_M") != std::string::npos);
+    }
+    // 4) Turn 1: POST /v1/chat/completions non-streaming with stop=["STOP"]
+    {
+        const std::string body =
+            "{\"model\":\"Muse-Glimmer-1.5-30B-Q4_K_M\",\"stream\":false,\"stop\":[\"STOP\"],"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+        const std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\n\r\n" + body;
+        const auto r = http_exchange(port, req);
+        KFD_CHECK(r.find("200 OK") != std::string::npos);
+        KFD_CHECK(r.find("\"content\":\"Hello world\"") != std::string::npos);
+        KFD_CHECK(r.find("STOP") == std::string::npos);
+        KFD_CHECK(r.find("trailing") == std::string::npos);
+        KFD_CHECK(r.find("\"cached_tokens\":0") != std::string::npos);
+    }
+    // 5) Turn 2: POST /v1/chat/completions streaming SSE extending Turn 1 -> strict prefix KV reuse hit!
+    {
+        const std::string body =
+            "{\"model\":\"Muse-Glimmer-1.5-30B-Q4_K_M\",\"stream\":true,"
+            "\"stream_options\":{\"include_usage\":true},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},"
+            "{\"role\":\"assistant\",\"content\":\"Hello world\"},"
+            "{\"role\":\"user\",\"content\":\"Next?\"}]}";
+        const std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\n\r\n" + body;
+        const auto r = http_exchange(port, req);
+        KFD_CHECK(r.find("text/event-stream") != std::string::npos);
+        KFD_CHECK(r.find("data: [DONE]") != std::string::npos);
+        KFD_CHECK(r.find("\"cached_tokens\":0") == std::string::npos); // strictly > 0 reused tokens!
+    }
+    // 6) Verify /v1/status reflects multi-turn prefix reuse telemetry
+    {
+        const auto r = http_exchange(port, "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        KFD_CHECK(r.find("\"total_requests\":2") != std::string::npos);
+        KFD_CHECK(r.find("\"prefix_hit_rate\":0.5000") != std::string::npos);
+        KFD_CHECK(prefix.total_reused_tokens > 10u);
+    }
+    // 7) POST /v1/completions
+    {
+        const std::string body = "{\"model\":\"Muse-Glimmer-1.5-30B-Q4_K_M\",\"prompt\":\"abc\",\"stream\":false}";
+        const std::string req = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\n\r\n" + body;
+        const auto r = http_exchange(port, req);
+        KFD_CHECK(r.find("200 OK") != std::string::npos);
+        KFD_CHECK(r.find("\"object\":\"text_completion\"") != std::string::npos);
+        KFD_CHECK(r.find("\"text\":\"RawOK\"") != std::string::npos);
+    }
+
+    stop.store(true, std::memory_order_release);
+    server_thr.join();
+    srv.close_listener();
+}
 } // namespace
 
 int main() {
@@ -1213,6 +1503,9 @@ int main() {
     test_wave3_shared_row_lds_invariant();
     test_nextgen_tracks_1_3_6_7_invariants();
     test_hetero_2gpu_ffn_split_and_sync();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (26/26, 0 HIP, 0 ROCr)\n";
+    test_hetero_2gpu_q4km_quant_aware_split();
+    test_q8_0_tile16_soa_and_suffix_neural_agree();
+    test_kfd_http_server_loopback_and_prefix_reuse();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (29/29, 0 HIP, 0 ROCr)\n";
     return 0;
 }

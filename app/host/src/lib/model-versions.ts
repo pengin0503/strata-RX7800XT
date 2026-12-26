@@ -4,8 +4,10 @@ export type VersionFit = {zone:'fast'|'slower'|'too-big'|'unknown';needed:number
 export function versionFit(v:ModelVariant, hardware:Hardware|null, context=32768):VersionFit {
  const needed=v.diskGb+(v.kvKbPerToken??0)*context/1024**2+(v.experts?2.5:1.2);
  if(!hardware)return {zone:'unknown',needed,fastBudget:0,budget:0,over:0};
- const ram=Math.max(0,hardware.memory.totalGb),gpu=Math.max(0,hardware.accelerator.usableVramGb);
+ const ram=Math.max(0,hardware.memory.totalGb);
  const unified=hardware.accelerator.unified;
+ const combinedVram=typeof hardware.accelerator.combinedVramGb==='number'&&Number.isFinite(hardware.accelerator.combinedVramGb)&&hardware.accelerator.combinedVramGb>0?hardware.accelerator.combinedVramGb:0;
+ const gpu=Math.max(0,unified?hardware.accelerator.usableVramGb:Math.max(hardware.accelerator.usableVramGb,combinedVram));
  const fastBudget=unified?ram*.72:hardware.accelerator.backend==='cpu'?0:gpu*.92;
  const budget=unified?ram*.9:gpu+ram*.6;
  const zone=context>v.contextMax||needed>budget?'too-big':needed<=fastBudget?'fast':'slower';

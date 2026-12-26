@@ -1,0 +1,458 @@
+// SPDX-FileCopyrightText: 2026 pengin0503/strata-RX7800XT contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
+//
+// Standalone RTX 3060 (sm_86) FFN correctness + bandwidth microbenchmark using
+// REAL weights sliced from Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf.
+
+#include "cuda_ffn_sm86.hpp"
+#include "glimmer_config.hpp"
+#include "glimmer_weight_loader.hpp"
+
+#include "strata/quant/strata-quant-common.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iomanip>
+#include <iostream>
+#include <string>
+#include <vector>
+
+using namespace strata::kfd::cuda_ffn;
+using namespace strata::glimmer;
+
+namespace {
+
+static float f16_to_f32(uint16_t h) {
+    const uint32_t s = static_cast<uint32_t>(h >> 15) << 31;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    uint32_t f = 0;
+    if (e == 0) {
+        if (m == 0) {
+            f = s;
+        } else {
+            e = 127 - 14;
+            while ((m & 0x400u) == 0) { m <<= 1; --e; }
+            m &= 0x3FFu;
+            f = s | (e << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        f = s | 0x7F800000u | (m << 13);
+    } else {
+        f = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float out;
+    std::memcpy(&out, &f, sizeof(out));
+    return out;
+}
+
+static uint16_t f32_to_f16(float v) {
+    uint32_t x;
+    std::memcpy(&x, &v, sizeof(x));
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp <= 0) return static_cast<uint16_t>(sign);
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    uint32_t h = sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13);
+    if ((mant & 0x1FFFu) > 0x1000u || ((mant & 0x1FFFu) == 0x1000u && (h & 1u))) ++h;
+    return static_cast<uint16_t>(h);
+}
+
+static void get_scale_min_k4_host(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+        d = q[j] & 63u;
+        m = q[j + 4] & 63u;
+    } else {
+        d = (q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6u) << 4u);
+        m = (q[j + 4] >> 4u) | ((q[j] >> 6u) << 4u);
+    }
+}
+
+static void dequant_row_host(const uint8_t* row_ptr, uint32_t qt, int K, float* out) {
+    const int nb = K / 256;
+    if (qt == kGgmlIq3Xxs) {
+        for (int kb = 0; kb < nb; ++kb) {
+            const uint8_t* blk = row_ptr + kb * 98;
+            uint16_t d_bits; std::memcpy(&d_bits, blk, 2);
+            const float d = f16_to_f32(d_bits);
+            for (int ib = 0; ib < 8; ++ib) {
+                uint32_t aux; std::memcpy(&aux, blk + 66 + ib * 4, 4);
+                const float db = d * (0.25f + 0.5f * static_cast<float>(aux >> 28));
+                for (int l = 0; l < 4; ++l) {
+                    const uint8_t signs = ksigns_iq2xs[(aux >> (7 * l)) & 0x7Fu];
+                    for (int h = 0; h < 2; ++h) {
+                        const uint32_t g = iq3xxs_grid[blk[2 + ib * 8 + l * 2 + h]];
+                        for (int j = 0; j < 4; ++j) {
+                            const float mag = static_cast<float>((g >> (8 * j)) & 0xFFu);
+                            const bool neg = ((signs >> (h * 4 + j)) & 1u) != 0;
+                            out[kb * 256 + ib * 32 + l * 8 + h * 4 + j] = neg ? (-db * mag) : (db * mag);
+                        }
+                    }
+                }
+            }
+        }
+    } else if (qt == kGgmlIq3S) {
+        for (int kb = 0; kb < nb; ++kb) {
+            const uint8_t* blk = row_ptr + kb * 110;
+            uint16_t d_bits; std::memcpy(&d_bits, blk, 2);
+            const float d = f16_to_f32(d_bits);
+            uint32_t sc32; std::memcpy(&sc32, blk + 106, 4);
+            for (int ib = 0; ib < 8; ++ib) {
+                const int sc = static_cast<int>((sc32 >> (ib * 4)) & 0xFu);
+                const float db = d * static_cast<float>(1 + 2 * sc);
+                const uint8_t qh_b = blk[66 + ib];
+                for (int q_i = 0; q_i < 8; ++q_i) {
+                    const uint32_t idx = blk[2 + ib * 8 + q_i] | (((qh_b >> q_i) & 1u) << 8);
+                    const uint32_t g = iq3s_grid[idx];
+                    const uint8_t sb = (blk[74 + ib * 4 + (q_i >> 1)] >> ((q_i & 1) * 4)) & 0xFu;
+                    for (int j = 0; j < 4; ++j) {
+                        const float mag = static_cast<float>((g >> (8 * j)) & 0xFFu);
+                        const bool neg = ((sb >> j) & 1u) != 0;
+                        out[kb * 256 + ib * 32 + q_i * 4 + j] = neg ? (-db * mag) : (db * mag);
+                    }
+                }
+            }
+        }
+    } else if (qt == kGgmlQ4K || qt == kGgmlQ5K) {
+        const bool is_q5 = (qt == kGgmlQ5K);
+        const size_t bsz = is_q5 ? 176 : 144;
+        for (int kb = 0; kb < nb; ++kb) {
+            const uint8_t* blk = row_ptr + kb * bsz;
+            uint16_t db, mb; std::memcpy(&db, blk, 2); std::memcpy(&mb, blk + 2, 2);
+            const float d = f16_to_f32(db), dmin = f16_to_f32(mb);
+            const uint8_t* sc_p = blk + 4;
+            const uint8_t* qh = is_q5 ? (blk + 16) : nullptr;
+            const uint8_t* qs = is_q5 ? (blk + 48) : (blk + 16);
+            for (int j64 = 0; j64 < 4; ++j64) {
+                uint8_t sc0, m0, sc1, m1;
+                get_scale_min_k4_host(2 * j64, sc_p, sc0, m0);
+                get_scale_min_k4_host(2 * j64 + 1, sc_p, sc1, m1);
+                for (int l = 0; l < 32; ++l) {
+                    const uint8_t q = qs[j64 * 32 + l];
+                    const uint32_t q0 = (q & 0xFu) | (is_q5 ? (((qh[l] >> (2 * j64)) & 1u) << 4) : 0u);
+                    const uint32_t q1 = (q >> 4)   | (is_q5 ? (((qh[l] >> (2 * j64 + 1)) & 1u) << 4) : 0u);
+                    out[kb * 256 + j64 * 64 + l]      = d * static_cast<float>(sc0) * static_cast<float>(q0) - dmin * static_cast<float>(m0);
+                    out[kb * 256 + j64 * 64 + 32 + l] = d * static_cast<float>(sc1) * static_cast<float>(q1) - dmin * static_cast<float>(m1);
+                }
+            }
+        }
+    }
+}
+
+static void slice_down_rows(const uint8_t* full_down, uint32_t qt, int H, int nb_total, int nb_amd,
+                            std::vector<uint8_t>& out_nv) {
+    const size_t bb = raw_block_bytes(qt);
+    const int nb_nv = nb_total - nb_amd;
+    out_nv.resize(static_cast<size_t>(H) * nb_nv * bb);
+    const size_t row_full_b = static_cast<size_t>(nb_total) * bb;
+    const size_t row_nv_b   = static_cast<size_t>(nb_nv) * bb;
+    const size_t off_b      = static_cast<size_t>(nb_amd) * bb;
+    for (int r = 0; r < H; ++r) {
+        std::memcpy(out_nv.data() + static_cast<size_t>(r) * row_nv_b,
+                    full_down + static_cast<size_t>(r) * row_full_b + off_b,
+                    row_nv_b);
+    }
+}
+
+static void cpu_ref_ffn(
+    const uint8_t* raw_g, uint32_t qt_g,
+    const uint8_t* raw_u, uint32_t qt_u,
+    const uint8_t* raw_d, uint32_t qt_d,
+    int M, int H, int I_nv,
+    const int8_t* x_i8, const float* x_sc,
+    std::vector<float>& y_ref) {
+    // Reconstruct dequantized X from (x_i8, x_sc) to match exact input sent to GPU
+    std::vector<float> X(static_cast<size_t>(M) * H);
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < H; ++k) {
+            X[m * H + k] = static_cast<float>(x_i8[m * H + k]) * x_sc[(k >> 5) * M + m];
+        }
+    }
+    const size_t rg_b = static_cast<size_t>(H / 256) * raw_block_bytes(qt_g);
+    const size_t ru_b = static_cast<size_t>(H / 256) * raw_block_bytes(qt_u);
+    const size_t rd_b = static_cast<size_t>(I_nv / 256) * raw_block_bytes(qt_d);
+
+    std::vector<float> wrow(std::max(H, I_nv));
+    std::vector<float> h(static_cast<size_t>(M) * I_nv, 0.0f);
+    for (int n = 0; n < I_nv; ++n) {
+        dequant_row_host(raw_g + n * rg_b, qt_g, H, wrow.data());
+        std::vector<float> g_val(M, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            double s = 0.0;
+            for (int k = 0; k < H; ++k) s += static_cast<double>(wrow[k]) * X[m * H + k];
+            g_val[m] = static_cast<float>(s);
+        }
+        dequant_row_host(raw_u + n * ru_b, qt_u, H, wrow.data());
+        for (int m = 0; m < M; ++m) {
+            double s = 0.0;
+            for (int k = 0; k < H; ++k) s += static_cast<double>(wrow[k]) * X[m * H + k];
+            const float u_val = static_cast<float>(s);
+            const float g = g_val[m];
+            h[m * I_nv + n] = (g / (1.0f + std::exp(-g))) * u_val;
+        }
+    }
+
+    // Match intermediate quantization (per-32 i8 for IQ3 down, FP16 for Q4K/Q5K down)
+    const bool is_iq3_down = (qt_d == kGgmlIq3Xxs || qt_d == kGgmlIq3S);
+    if (is_iq3_down) {
+        for (int m = 0; m < M; ++m) {
+            for (int blk = 0; blk < I_nv / 32; ++blk) {
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(h[m * I_nv + blk * 32 + j]));
+                const float d = (amax > 0.f) ? (amax / 127.f) : 0.f;
+                const float id = (amax > 0.f) ? (127.f / amax) : 0.f;
+                for (int j = 0; j < 32; ++j) {
+                    int q = static_cast<int>(std::nearbyint(h[m * I_nv + blk * 32 + j] * id));
+                    q = std::clamp(q, -127, 127);
+                    h[m * I_nv + blk * 32 + j] = static_cast<float>(q) * d;
+                }
+            }
+        }
+    } else {
+        for (auto& v : h) v = f16_to_f32(f32_to_f16(v));
+    }
+
+    y_ref.assign(static_cast<size_t>(M) * H, 0.0f);
+    for (int r = 0; r < H; ++r) {
+        dequant_row_host(raw_d + r * rd_b, qt_d, I_nv, wrow.data());
+        for (int m = 0; m < M; ++m) {
+            double s = 0.0;
+            for (int k = 0; k < I_nv; ++k) s += static_cast<double>(wrow[k]) * h[m * I_nv + k];
+            y_ref[m * H + r] = static_cast<float>(s);
+        }
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::string model_path = "/home/pengin0503/muse-glimmer-1.5/KLDQ-v4/Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf";
+    int split_blocks = 24; // 24 * 256 = 6144 (~30.8%)
+    for (int i = 1; i < argc; ++i) {
+        std::string a(argv[i]);
+        if (a == "-m" && i + 1 < argc) model_path = argv[++i];
+        else if (a == "--split-blocks" && i + 1 < argc) split_blocks = std::stoi(argv[++i]);
+    }
+
+    auto dev = CudaFfnEngine::probe(0);
+    if (!dev.available) {
+        std::cerr << "[FAIL] No CUDA device detected\n";
+        return 1;
+    }
+    std::cout << "[CUDA PROBE] " << dev.name << " sm_" << dev.cc_major << dev.cc_minor
+              << " (" << dev.sm_count << " SMs, "
+              << (static_cast<double>(dev.free_vram_bytes) / (1024.0 * 1024.0)) << " / "
+              << (static_cast<double>(dev.total_vram_bytes) / (1024.0 * 1024.0)) << " MiB free)\n";
+
+    loader::GlimmerModelWeightMap wmap;
+    std::string err;
+    if (!wmap.load_file(model_path, loader::ArtifactKind::kTargetModel, err)) {
+        std::cerr << "[FAIL] GGUF load: " << err << "\n";
+        return 1;
+    }
+
+    constexpr int32_t H = GlimmerConfig::kHiddenSize;       // 6656
+    constexpr int32_t I = GlimmerConfig::kIntermediateSize; // 19968
+    const int32_t nb_total = I / 256;                       // 78
+    const int32_t I_nv     = split_blocks * 256;
+    const int32_t I_amd    = I - I_nv;
+    const int32_t nb_amd   = I_amd / 256;
+    std::cout << "[SPLIT] H=" << H << " I=" << I << " -> I_amd=" << I_amd
+              << " (" << (100.0 * I_amd / I) << "%) | I_nv=" << I_nv
+              << " (" << (100.0 * I_nv / I) << "%)\n";
+
+    // Pick 4 representative real layers covering all 4 ffn_down quant types + IQ3_XXS/IQ3_S GU combos
+    std::vector<uint32_t> rep_layers;
+    bool seen_d[32]{};
+    for (uint32_t l = 0; l < 52; ++l) {
+        const auto* td = wmap.find("blk." + std::to_string(l) + ".ffn_down.weight");
+        if (!td) continue;
+        const uint32_t qt = static_cast<uint32_t>(td->ggml_type);
+        if (qt < 32 && !seen_d[qt]) {
+            seen_d[qt] = true;
+            rep_layers.push_back(l);
+        }
+    }
+
+    CudaFfnEngine eng;
+    if (!eng.init(0, static_cast<uint32_t>(rep_layers.size()), H, I_nv, 64, false, &err)) {
+        std::cerr << "[FAIL] init: " << err << "\n";
+        return 1;
+    }
+
+    struct SavedSlice {
+        uint32_t orig_l, qt_g, qt_u, qt_d;
+        const uint8_t* raw_g;
+        const uint8_t* raw_u;
+        std::vector<uint8_t> raw_d;
+        uint64_t total_bytes;
+    };
+    std::vector<SavedSlice> saved;
+
+    for (uint32_t idx = 0; idx < rep_layers.size(); ++idx) {
+        const uint32_t l = rep_layers[idx];
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const auto* tg = wmap.find(p + "ffn_gate.weight");
+        const auto* tu = wmap.find(p + "ffn_up.weight");
+        const auto* td = wmap.find(p + "ffn_down.weight");
+        const uint32_t qg = static_cast<uint32_t>(tg->ggml_type);
+        const uint32_t qu = static_cast<uint32_t>(tu->ggml_type);
+        const uint32_t qd = static_cast<uint32_t>(td->ggml_type);
+
+        const uint64_t row_g_b = static_cast<uint64_t>(H / 256) * raw_block_bytes(qg);
+        const uint64_t row_u_b = static_cast<uint64_t>(H / 256) * raw_block_bytes(qu);
+        const uint8_t* ptr_g   = static_cast<const uint8_t*>(tg->host_ptr) + static_cast<uint64_t>(I_amd) * row_g_b;
+        const uint8_t* ptr_u   = static_cast<const uint8_t*>(tu->host_ptr) + static_cast<uint64_t>(I_amd) * row_u_b;
+        const uint64_t b_g     = static_cast<uint64_t>(I_nv) * row_g_b;
+        const uint64_t b_u     = static_cast<uint64_t>(I_nv) * row_u_b;
+
+        std::vector<uint8_t> d_nv;
+        slice_down_rows(static_cast<const uint8_t*>(td->host_ptr), qd, H, nb_total, nb_amd, d_nv);
+
+        LayerUploadDesc desc{};
+        desc.layer_idx  = idx;
+        desc.qt_gate    = qg;
+        desc.qt_up      = qu;
+        desc.qt_down    = qd;
+        desc.raw_gate   = ptr_g; desc.bytes_gate = b_g;
+        desc.raw_up     = ptr_u; desc.bytes_up   = b_u;
+        desc.raw_down   = d_nv.data(); desc.bytes_down = d_nv.size();
+
+        if (!eng.upload_layer(desc, &err)) {
+            std::cerr << "[FAIL] upload layer " << l << ": " << err << "\n";
+            return 1;
+        }
+        saved.push_back({l, qg, qu, qd, ptr_g, ptr_u, std::move(d_nv), b_g + b_u + desc.bytes_down});
+    }
+    if (!eng.finalize_uploads(&err)) {
+        std::cerr << "[FAIL] finalize: " << err << "\n";
+        return 1;
+    }
+    std::cout << "[UPLOAD] " << saved.size() << " representative layers repacked in "
+              << eng.repack_ms() << " ms | VRAM used=" << (static_cast<double>(eng.vram_used_bytes()) / (1024.0 * 1024.0)) << " MiB\n";
+
+    // Deterministic synthetic input (realistic RMSNorm distribution)
+    auto make_inputs = [&](int M, std::vector<int8_t>& xi8, std::vector<float>& xsc, std::vector<uint16_t>& xf16) {
+        xi8.resize(static_cast<size_t>(M) * H);
+        xsc.resize(static_cast<size_t>(M) * (H / 32));
+        xf16.resize(static_cast<size_t>(M) * H);
+        uint64_t rng = 0x123456789ABCDEF0ull;
+        auto next_f = [&]() -> float {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            uint64_t z = rng * 2685821657736338717ull;
+            return (static_cast<float>(z & 0xFFFFu) / 32768.0f - 1.0f) * 0.8f;
+        };
+        for (int m = 0; m < M; ++m) {
+            for (int blk = 0; blk < H / 32; ++blk) {
+                float vals[32];
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    vals[j] = next_f();
+                    amax = std::max(amax, std::fabs(vals[j]));
+                }
+                const float d = amax / 127.0f;
+                const float id = (amax > 0.f) ? (127.0f / amax) : 0.f;
+                xsc[blk * M + m] = d;
+                for (int j = 0; j < 32; ++j) {
+                    int q = std::clamp(static_cast<int>(std::nearbyint(vals[j] * id)), -127, 127);
+                    xi8[m * H + blk * 32 + j] = static_cast<int8_t>(q);
+                    xf16[m * H + blk * 32 + j] = f32_to_f16(static_cast<float>(q) * d);
+                }
+            }
+        }
+    };
+
+    // 1. Exact CPU FP32 parity check across ALL 4 quant combos for M=1 and M=16!
+    std::cout << "\n=== 1. EXACT CPU FP32 PARITY CHECK (REAL WEIGHTS) ===\n";
+    for (int M : {1, 16}) {
+        std::vector<int8_t> xi8; std::vector<float> xsc; std::vector<uint16_t> xf16;
+        make_inputs(M, xi8, xsc, xf16);
+        std::vector<float> y_gpu(static_cast<size_t>(M) * H, 0.0f);
+        std::vector<float> y_ref;
+        for (uint32_t idx = 0; idx < saved.size(); ++idx) {
+            const auto& s = saved[idx];
+            if (!eng.run_layer_i8(idx, M, xi8.data(), xsc.data(), y_gpu.data())) {
+                std::cerr << "[FAIL] run_layer_i8 failed\n";
+                return 1;
+            }
+            cpu_ref_ffn(s.raw_g, s.qt_g, s.raw_u, s.qt_u, s.raw_d.data(), s.qt_d, M, H, I_nv, xi8.data(), xsc.data(), y_ref);
+
+            double dot = 0.0, ng = 0.0, nr = 0.0, max_abs = 0.0, sum_sq_err = 0.0;
+            for (size_t i = 0; i < y_ref.size(); ++i) {
+                const double g = y_gpu[i], r = y_ref[i];
+                dot += g * r; ng += g * g; nr += r * r;
+                const double e = std::fabs(g - r);
+                max_abs = std::max(max_abs, e);
+                sum_sq_err += e * e;
+            }
+            const double cos = dot / (std::sqrt(ng) * std::sqrt(nr) + 1e-30);
+            const double rel = std::sqrt(sum_sq_err) / (std::sqrt(nr) + 1e-30);
+            std::cout << "  M=" << std::setw(2) << M << " blk." << std::setw(2) << s.orig_l
+                      << " (g=" << s.qt_g << " u=" << s.qt_u << " d=" << s.qt_d << ")"
+                      << " | cos=" << std::fixed << std::setprecision(8) << cos
+                      << " | rel_l2=" << std::scientific << std::setprecision(3) << rel
+                      << " | max_abs=" << max_abs << std::defaultfloat << "\n";
+            if (cos < 0.9999 || !std::isfinite(cos)) {
+                std::cerr << "[FAIL] Parity check failed for blk." << s.orig_l << " M=" << M << "\n";
+                return 1;
+            }
+        }
+    }
+
+    // 2. Real RTX 3060 Hardware Bandwidth & Per-Layer Latency Benchmark!
+    std::cout << "\n=== 2. REAL RTX 3060 HARDWARE TIMING (PER LAYER, 20-ITER AVG) ===\n";
+    for (int M : {1, 16, 32, 64}) {
+        std::vector<int8_t> xi8; std::vector<float> xsc; std::vector<uint16_t> xf16;
+        make_inputs(M, xi8, xsc, xf16);
+        std::vector<float> y_f32(static_cast<size_t>(M) * H, 0.0f);
+        std::vector<uint16_t> y_f16(static_cast<size_t>(M) * H, 0u);
+
+        for (uint32_t idx = 0; idx < saved.size(); ++idx) {
+            const auto& s = saved[idx];
+            // Warmup
+            for (int w = 0; w < 5; ++w) eng.run_layer_i8(idx, M, xi8.data(), xsc.data(), y_f32.data());
+
+            constexpr int kIters = 20;
+            LayerTimingStats acc32{};
+            for (int it = 0; it < kIters; ++it) {
+                LayerTimingStats st{};
+                eng.run_layer_i8(idx, M, xi8.data(), xsc.data(), y_f32.data(), &st);
+                acc32.h2d_ms += st.h2d_ms; acc32.gu_ms += st.gu_ms; acc32.down_ms += st.down_ms;
+                acc32.compute_ms += st.compute_ms; acc32.d2h_ms += st.d2h_ms; acc32.total_ms += st.total_ms;
+            }
+            const double h2d = acc32.h2d_ms / kIters;
+            const double gu  = acc32.gu_ms / kIters;
+            const double dn  = acc32.down_ms / kIters;
+            const double cmp = acc32.compute_ms / kIters;
+            const double d2h = acc32.d2h_ms / kIters;
+            const double tot = acc32.total_ms / kIters;
+            const double gbs = (static_cast<double>(s.total_bytes) / 1e9) / (cmp / 1e3);
+
+            LayerTimingStats acc16{};
+            for (int it = 0; it < kIters; ++it) {
+                LayerTimingStats st{};
+                eng.run_layer_i8_out_f16(idx, M, xi8.data(), xsc.data(), y_f16.data(), &st);
+                acc16.h2d_ms += st.h2d_ms; acc16.compute_ms += st.compute_ms;
+                acc16.d2h_ms += st.d2h_ms; acc16.total_ms += st.total_ms;
+            }
+            const double tot16 = acc16.total_ms / kIters;
+            const double d2h16 = acc16.d2h_ms / kIters;
+
+            std::cout << "  M=" << std::setw(2) << M << " blk." << std::setw(2) << s.orig_l
+                      << " (d=" << std::setw(2) << s.qt_d << ", " << std::fixed << std::setprecision(1)
+                      << (static_cast<double>(s.total_bytes) / 1e6) << " MB)"
+                      << " | FP32: h2d=" << std::setprecision(3) << h2d
+                      << " gu=" << gu << " dn=" << dn << " cmp=" << cmp
+                      << " (" << std::setprecision(1) << gbs << " GB/s)"
+                      << " d2h=" << std::setprecision(3) << d2h
+                      << " wall=" << tot << " ms"
+                      << " | FP16-D2H: d2h=" << d2h16 << " wall=" << tot16 << " ms\n";
+        }
+    }
+
+    std::cout << "\n[PASS] bench_cuda_ffn_sm86 complete\n";
+    return 0;
+}

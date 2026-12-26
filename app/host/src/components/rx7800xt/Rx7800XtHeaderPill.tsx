@@ -169,7 +169,8 @@ function findPresetMeta(
     return presets.find((p) => p && typeof p === 'object' && p.id === targetId) ?? null;
   }
   if (typeof presets === 'object') {
-    const entry = presets[targetId];
+    const presetMap = presets as Record<string, OptimizedPresetMeta>;
+    const entry = presetMap[targetId];
     return entry && typeof entry === 'object' ? entry : null;
   }
   return null;

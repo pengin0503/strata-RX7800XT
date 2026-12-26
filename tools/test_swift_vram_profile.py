@@ -81,6 +81,13 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(vram.detect(self.drm / "absent")["cap_mib"], 15360)
 
 
+    def test_granite_ridge_igpu_and_virtual_writeback_connector(self):
+        # Ryzen 7 9700X Granite Ridge iGPU (0x13c0) + Linux 6.8 virtual Writeback-1 (status=unknown)
+        (self.igpu / "device/device").write_text("0x13c0")
+        self.conn(self.rx, "Writeback-1", "unknown", "disabled")
+        self.conn(self.igpu, "Writeback-2", "unknown", "disabled")
+        self.assertEqual(self.profile(), 15872)
+
     def test_cap_constants_and_empty_hip_zero_returns_none(self):
         self.assertEqual(vram.DISPLAY_CAP_MIB, 15360)
         self.assertEqual(vram.HEADLESS_CAP_MIB, 15872)

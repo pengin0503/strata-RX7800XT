@@ -31,6 +31,8 @@ test('fit distinguishes unified and dedicated budgets and only recommends a fast
  const discrete={memory:{totalGb:32},accelerator:{usableVramGb:8,unified:false,backend:'cuda'}};
  assert.equal(versionFit(versions[0],discrete).zone,'fast');
  assert.equal(versionFit(versions[1],discrete).zone,'slower');
+ const dualHetero={memory:{totalGb:32},accelerator:{usableVramGb:16,combinedVramGb:28,heterogeneousMultiGpu:true,multiGpu:true,discreteGpuCount:2,unified:false,backend:'vulkan'}};
+ assert.equal(versionFit({id:'q5',diskGb:20,contextMax:262144,kvKbPerToken:12,experts:0},dualHetero).zone,'fast');
 });
 test('live usage, configured context and empty time-skip telemetry remain honest',()=>{
  const s={id:'s',tokensIn:100,tokensOut:20,statsAvailable:true,messages:[{role:'assistant',streaming:true,usageSource:'estimated',tokens:8,inputTokens:100,contextMax:128000,tps:12}]};

@@ -123,6 +123,30 @@ class TestAgyContextPack(unittest.TestCase):
             self.assertEqual(len(pack["skills"]), 1)
             self.assertEqual(pack["skills"][0]["name"], "demo-skill")
 
+    def test_linux_headless_drm_ignores_virtual_writeback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            drm = Path(tmpdir) / "drm"
+            drm.mkdir()
+            rx = drm / "card1"
+            (rx / "device").mkdir(parents=True)
+            (rx / "device" / "vendor").write_text("0x1002\n", encoding="ascii")
+            (rx / "device" / "device").write_text("0x747e\n", encoding="ascii")
+            for name, st in (("card1-DP-1", "disconnected"), ("card1-Writeback-1", "unknown")):
+                p = drm / name
+                p.mkdir()
+                (p / "status").write_text(st + "\n", encoding="ascii")
+            igpu = drm / "card3"
+            (igpu / "device").mkdir(parents=True)
+            (igpu / "device" / "vendor").write_text("0x1002\n", encoding="ascii")
+            (igpu / "device" / "device").write_text("0x13c0\n", encoding="ascii")
+            p = drm / "card3-DP-3"
+            p.mkdir()
+            (p / "status").write_text("connected\n", encoding="ascii")
+            self.assertTrue(acp._detect_linux_rx7800xt_headless(drm))
+            prof = acp.detect_os_profile("auto", drm_root=drm)
+            self.assertEqual(prof["profile_id"], "linux-headless")
+            self.assertEqual(prof["safe_cap_mib"], 15872)
+
     def test_graceful_fallback_when_docs_and_git_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             empty_repo = Path(tmpdir)

@@ -18,12 +18,24 @@ STRIPPED_ENV_KEYS = frozenset({
 _RX7800XT_NAME_RE = re.compile(rb"(?:AMD )?Radeon RX 7800 XT", re.I)
 _CARD_RE = re.compile(r"card[0-9]+")
 _PCI_BDF_RE = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
+_WRITEBACK_RE = re.compile(r"-writeback-[0-9]+$", re.I)
+_AMD_IGPU_DEVICE_IDS = frozenset({"0x164e", "0x13c0"})
+
+
+def _load_hip_lib():
+    last_err = None
+    for candidate in ("libamdhip64.so", "/opt/rocm/lib/libamdhip64.so"):
+        try:
+            return ctypes.CDLL(candidate)
+        except OSError as exc:
+            last_err = exc
+    raise last_err
 
 
 def _query_hip_zero():
     # Match strata's visible ordinal, not a DRM card number or a rocminfo agent
     # number. Stay out of the benchmark process: the HIP runtime can retain VRAM.
-    hip = ctypes.CDLL("libamdhip64.so")
+    hip = _load_hip_lib()
     hip.hipDeviceGetName.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
     hip.hipDeviceGetName.restype = ctypes.c_int
     hip.hipDeviceGetPCIBusId.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
@@ -52,9 +64,11 @@ def _read(path):
 def _ports(card):
     # In /sys/class/drm the card is a symlink and connectors appear both
     # beneath it and as sibling symlinks. A partial view must not hide a port.
+    # Ignore Linux DRM virtual Writeback-* connectors (always status="unknown").
     pattern = re.compile(re.escape(card.name) + r"-.+")
     paths = {p.resolve(strict=True) for root in (card, card.parent)
-             for p in root.iterdir() if pattern.fullmatch(p.name)}
+             for p in root.iterdir()
+             if pattern.fullmatch(p.name) and not _WRITEBACK_RE.search(p.name)}
     return [(_read(p / "status"), _read(p / "enabled")) for p in paths]
 
 
@@ -66,9 +80,9 @@ def detect(drm=Path("/sys/class/drm")):
         cards = [p for p in drm.iterdir() if _CARD_RE.fullmatch(p.name)
                  and _read(p / "device/vendor") == "0x1002"]
         rx = [p for p in cards if _read(p / "device/device") == "0x747e"]
-        igpu = [p for p in cards if _read(p / "device/device") == "0x164e"]
+        igpu = [p for p in cards if _read(p / "device/device") in _AMD_IGPU_DEVICE_IDS]
         if len(rx) != 1 or len(igpu) != 1:
-            return fallback("expected one Navi 32 and one Raphael iGPU")
+            return fallback("expected one Navi 32 and one Raphael/Granite-Ridge iGPU")
         dev = rx[0] / "device"
         if _read(dev / "boot_vga") != "0" or int(_read(dev / "mem_info_vram_total")) < (HEADLESS_CAP_MIB << 20):
             return fallback("boot VGA or insufficient VRAM")

@@ -145,7 +145,65 @@ def default_repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def detect_os_profile(simulate_os: str = "auto") -> dict[str, Any]:
+def _detect_linux_rx7800xt_headless(drm_root: Path = Path("/sys/class/drm")) -> bool | None:
+    """Detect whether an RX 7800 XT (0x1002:0x747e) is physically headless (display on iGPU).
+
+    Returns True if RX 7800 XT has >=1 physical connector, all physical connectors are
+    disconnected (ignoring Linux virtual Writeback-* connectors), and another DRM card has
+    an active connected display. Returns False if RX 7800 XT has a connected output, or None
+    when sysfs DRM information is absent/inconclusive.
+    """
+    if not drm_root.is_dir():
+        return None
+    try:
+        rx_card: Path | None = None
+        other_connected = False
+        entries = list(drm_root.iterdir())
+        for entry in entries:
+            if not re.fullmatch(r"card[0-9]+", entry.name):
+                continue
+            dev_dir = entry / "device"
+            vendor_p = dev_dir / "vendor"
+            device_p = dev_dir / "device"
+            if not (vendor_p.is_file() and device_p.is_file()):
+                continue
+            vendor = vendor_p.read_text(encoding="ascii", errors="ignore").strip().lower()
+            dev_id = device_p.read_text(encoding="ascii", errors="ignore").strip().lower()
+            if vendor == "0x1002" and dev_id == "0x747e":
+                rx_card = entry
+        if rx_card is None:
+            return None
+
+        rx_prefix = f"{rx_card.name}-"
+        rx_phys = []
+        for entry in entries:
+            name = entry.name
+            if not re.match(r"^card[0-9]+-", name):
+                continue
+            suffix = name.split("-", 1)[1]
+            if suffix.lower().startswith("writeback-"):
+                continue
+            status_p = entry / "status"
+            if not status_p.is_file():
+                continue
+            st = status_p.read_text(encoding="ascii", errors="ignore").strip().lower()
+            if name.startswith(rx_prefix):
+                rx_phys.append(st)
+            elif st == "connected":
+                other_connected = True
+
+        if not rx_phys:
+            return None
+        if any(st == "connected" for st in rx_phys):
+            return False
+        if all(st == "disconnected" for st in rx_phys) and other_connected:
+            return True
+        return None
+    except OSError:
+        return None
+
+
+def detect_os_profile(simulate_os: str = "auto", drm_root: Path = Path("/sys/class/drm")) -> dict[str, Any]:
     """Resolve the active OS numeric profile, honoring --simulate-os."""
     if simulate_os not in SIMULATE_OS_CHOICES:
         raise ValueError(f"Unsupported simulate_os value: {simulate_os!r}")
@@ -157,12 +215,18 @@ def detect_os_profile(simulate_os: str = "auto") -> dict[str, Any]:
     if os.name == "nt" or sys.platform.startswith("win"):
         profile_key = "win11"
     else:
-        has_display = bool(
-            os.environ.get("DISPLAY")
-            or os.environ.get("WAYLAND_DISPLAY")
-            or os.environ.get("XDG_SESSION_TYPE", "").lower() in {"x11", "wayland"}
-        )
-        profile_key = "linux-display" if has_display else "linux-headless"
+        drm_headless = _detect_linux_rx7800xt_headless(drm_root)
+        if drm_headless is True:
+            profile_key = "linux-headless"
+        elif drm_headless is False:
+            profile_key = "linux-display"
+        else:
+            has_display = bool(
+                os.environ.get("DISPLAY")
+                or os.environ.get("WAYLAND_DISPLAY")
+                or os.environ.get("XDG_SESSION_TYPE", "").lower() in {"x11", "wayland"}
+            )
+            profile_key = "linux-display" if has_display else "linux-headless"
 
     return OS_PROFILES[profile_key].to_dict(simulated=False, host_os=host_os)
 

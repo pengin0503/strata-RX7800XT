@@ -99,7 +99,12 @@ export function estimate(v: ModelVariant | undefined, hw: Hardware | null, confi
         const placementKnown = cpu || unified || ['Automatic', 'All layers'].includes(config.placement);
         const totalRamGb = hw?.memory?.totalGb;
         const usableVramGb = hw?.accelerator?.usableVramGb;
-        const rawBudget = !hw ? null : cpu || unified ? (typeof totalRamGb === 'number' && Number.isFinite(totalRamGb) ? totalRamGb * .72 : null) : (typeof usableVramGb === 'number' && Number.isFinite(usableVramGb) ? usableVramGb : null);
+        const combinedVramGb = hw?.accelerator?.combinedVramGb;
+        const discreteVramGb =
+            typeof combinedVramGb === 'number' && Number.isFinite(combinedVramGb) && combinedVramGb > 0
+                ? Math.max(typeof usableVramGb === 'number' && Number.isFinite(usableVramGb) ? usableVramGb : 0, combinedVramGb)
+                : usableVramGb;
+        const rawBudget = !hw ? null : cpu || unified ? (typeof totalRamGb === 'number' && Number.isFinite(totalRamGb) ? totalRamGb * .72 : null) : (typeof discreteVramGb === 'number' && Number.isFinite(discreteVramGb) ? discreteVramGb : null);
         const budget = rawBudget !== null && Number.isFinite(rawBudget) && rawBudget > 0 ? rawBudget : null;
         const diskGb = Number.isFinite(v.diskGb) && v.diskGb >= 0 ? v.diskGb : 0;
         const cache = v.kvKbPerToken * config.context / 1024 ** 2 * (config.kv === 'FP16' ? 2 : config.kv === 'Q4_0' ? .5 : 1);

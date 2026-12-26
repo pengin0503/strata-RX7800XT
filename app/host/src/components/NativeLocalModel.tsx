@@ -6,6 +6,7 @@ import { api } from '../lib/client';
 import { useImeKeys } from '../lib/ime-keys';
 import { parseLocation } from '../lib/router';
 import { nativeAction, useNative, type NativeJob } from '../lib/native';
+import { useStore } from '../lib/store';
 import { nativeCatalogModels, catalogVersionLabel } from '../lib/native-catalog';
 import { sizeGb } from '../lib/format';
 import { NativeProgress } from './NativeModels';
@@ -106,6 +107,7 @@ export function problem(issues: string[]): { message: string; next: string } {
  *  or downloading the model files. The same page layout and cards as the optimized models page. */
 export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     const native = useNative(), ime = useImeKeys();
+    const hostHardware = useStore(s => s.hardware);
     const [typed, setTyped] = useState(''), [checked, setChecked] = useState<Preview | null>(null), [pending, setPending] = useState(false), [error, setError] = useState(''), [jobId, setJobId] = useState('');
     const mountedRef = useRef(true);
     const checkSeqRef = useRef(0);
@@ -311,8 +313,27 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     const found = checked ? problem(checked.preview?.issues ?? []) : null;
     const totalBytes = typeof checked?.preview?.total_bytes === 'number' && Number.isFinite(checked.preview.total_bytes) && checked.preview.total_bytes >= 0 ? checked.preview.total_bytes : 0;
     const fileCount = typeof checked?.preview?.file_count === 'number' && Number.isFinite(checked.preview.file_count) && checked.preview.file_count >= 0 ? checked.preview.file_count : 0;
-    const ramGb = typeof native?.hardware?.ram_gb === 'number' && Number.isFinite(native.hardware.ram_gb) && native.hardware.ram_gb > 0 ? native.hardware.ram_gb : '—';
-    const gpus = native?.hardware?.gpus ?? [];
+    const ramGb = typeof native?.hardware?.ram_gb === 'number' && Number.isFinite(native.hardware.ram_gb) && native.hardware.ram_gb > 0
+        ? native.hardware.ram_gb
+        : (typeof hostHardware?.memory?.totalGb === 'number' && Number.isFinite(hostHardware.memory.totalGb) && hostHardware.memory.totalGb > 0 ? hostHardware.memory.totalGb : '—');
+    const nativeGpus = native?.hardware?.gpus ?? [];
+    const hostGpus = hostHardware?.gpus ?? [];
+    const gpus = (() => {
+        const merged = nativeGpus.map(g => ({ index: g.index, name: g.name, vram_gb: g.vram_gb }));
+        const normName = (n: string) => n.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const hasCard = (name: string, vramGb: number) => merged.some(m => {
+            const a = normName(m.name), b = normName(name);
+            return (a && b && (a.includes(b) || b.includes(a))) || (Math.abs((m.vram_gb ?? 0) - vramGb) < 0.25 && ((/7800|navi32|gfx1101/.test(a) && /7800|navi32|gfx1101/.test(b)) || (/3060|ga106|sm86/.test(a) && /3060|ga106|sm86/.test(b))));
+        });
+        for (const hg of hostGpus) {
+            if (!hg || hg.unified || hasCard(hg.name, hg.vramGb)) continue;
+            merged.push({ index: merged.length + 100 + hg.index, name: hg.arch ? `${hg.name} (${hg.arch})` : hg.name, vram_gb: hg.vramGb });
+        }
+        return merged;
+    })();
+    const combinedVramGb = hostHardware?.accelerator?.heterogeneousMultiGpu && typeof hostHardware.accelerator.combinedVramGb === 'number' && hostHardware.accelerator.combinedVramGb > 0
+        ? hostHardware.accelerator.combinedVramGb
+        : null;
     const presetList = Object.values(presets);
     return <Screen plainHeader title={tr("Models")} actions={<Btn onClick={onBack}>{tr("Back")}</Btn>}>
   <div className="native-model-layout">
@@ -480,7 +501,7 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     {tr(active ? <NativeProgress job={active}/> : job?.state === 'error' ? <ErrorNotice message={job.error ?? job.summary} detail={job.details}/> : job?.state === 'done' ? <p className="small" role="status"><Icon name="check" size={15}/> {tr(job.summary)}</p> : null)}
     {tr(error ? <ErrorNotice message={error}/> : null)}
    </div>
-   <aside className="stack stack--lg"><section className="st-card"><h2 className="h4">{tr("This computer")}</h2><p>{tr(ramGb)}{tr(" GB RAM")}</p>{tr(gpus.length ? gpus.map(g => <p className="small" key={g.index}>{tr(g.name)} · {tr(typeof g.vram_gb === 'number' && Number.isFinite(g.vram_gb) ? g.vram_gb : '—')}{tr(" GB")}</p>) : null)}</section></aside>
+   <aside className="stack stack--lg"><section className="st-card"><h2 className="h4">{tr("This computer")}</h2><p>{tr(ramGb)}{tr(" GB RAM")}</p>{combinedVramGb ? <p className="small"><strong>異種 2GPU 合計 VRAM: {combinedVramGb} GB</strong></p> : null}{tr(gpus.length ? gpus.map(g => <p className="small" key={g.index}>{tr(g.name)} · {tr(typeof g.vram_gb === 'number' && Number.isFinite(g.vram_gb) ? g.vram_gb : '—')}{tr(" GB")}</p>) : null)}</section></aside>
   </div>
  </Screen>;
 }

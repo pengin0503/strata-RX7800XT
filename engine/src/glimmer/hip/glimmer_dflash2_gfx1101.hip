@@ -3594,6 +3594,291 @@ template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<4>
     float*, const float*, const float*, const float*, float*, uint16_t*, int8_t*, float*,
     int, int, float, float);
 
+// Heterogeneous 2-GPU (RX 7800 XT + RTX 3060) fused post-norm + next-norm kernel:
+//   - Optional ext_sub_f32 / ext_sub_f16: adds RTX 3060 FFN partial sum from GttCoherent in registers.
+//   - Optional mirror_q8 / mirror_scale: mirrors quantized next-layer FFN input to GttCoherent in-pass.
+//   - Zero extra kernel launches, zero extra barriers, 0 B flat-scratch.
+template <int SplitK>
+__global__ void __launch_bounds__(1024, 1)
+post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel(
+    float* __restrict__ res,
+    const float* __restrict__ sub,
+    const float* __restrict__ ext_sub_f32,
+    const uint16_t* __restrict__ ext_sub_f16,
+    const float* __restrict__ w_post,
+    const float* __restrict__ w_next,
+    float* __restrict__ norm_f32,
+    uint16_t* __restrict__ norm_f16,
+    int8_t* __restrict__ norm_q8,
+    float* __restrict__ norm_scale,
+    int8_t* __restrict__ mirror_q8,
+    float* __restrict__ mirror_scale,
+    int M, int H, float eps_post, float eps_next) {
+  if (H <= 0 || H > 8160) return;
+  const int m = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const size_t row_off = static_cast<size_t>(m) * H;
+  float* r_row = res + row_off;
+  const float* s_row = sub + row_off;
+  float4* r4 = reinterpret_cast<float4*>(r_row);
+  const float4* s4 = reinterpret_cast<const float4*>(s_row);
+  const float4* ext32_4 = ext_sub_f32 ? reinterpret_cast<const float4*>(ext_sub_f32 + row_off) : nullptr;
+  const uint2*  ext16_2 = ext_sub_f16 ? reinterpret_cast<const uint2*>(ext_sub_f16 + row_off) : nullptr;
+  const float4* wp4 = w_post ? reinterpret_cast<const float4*>(w_post) : nullptr;
+  float* n32 = norm_f32 ? (norm_f32 + row_off) : nullptr;
+  uint16_t* n16 = norm_f16 ? (norm_f16 + row_off) : nullptr;
+  int8_t* nq8 = norm_q8 + row_off;
+  int8_t* mq8 = mirror_q8 ? (mirror_q8 + row_off) : nullptr;
+
+  const int H4 = H >> 2;
+  const size_t split_stride4 = (static_cast<size_t>(M) * static_cast<size_t>(H)) >> 2;
+  __shared__ float s_red[32];
+  __shared__ alignas(16) float s_nr[8160];
+  float4* s_nr4 = reinterpret_cast<float4*>(s_nr);
+
+  auto add_ext = [&](float4& sv, int i4) {
+    if (ext32_4) {
+      const float4 e = ext32_4[i4];
+      sv.x += e.x; sv.y += e.y; sv.z += e.z; sv.w += e.w;
+    } else if (ext16_2) {
+      const uint2 u = ext16_2[i4];
+      const __half2 h0 = *reinterpret_cast<const __half2*>(&u.x);
+      const __half2 h1 = *reinterpret_cast<const __half2*>(&u.y);
+      sv.x += __half2float(__low2half(h0));
+      sv.y += __half2float(__high2half(h0));
+      sv.z += __half2float(__low2half(h1));
+      sv.w += __half2float(__high2half(h1));
+    }
+  };
+
+  float4 sv0 = {0.f, 0.f, 0.f, 0.f};
+  float4 sv1 = {0.f, 0.f, 0.f, 0.f};
+  float ss1 = 0.0f;
+  if (tid < H4) {
+    sv0 = s4[tid];
+#pragma unroll
+    for (int sk = 1; sk < SplitK; ++sk) {
+      const float4 a = s4[static_cast<size_t>(sk) * split_stride4 + tid];
+      sv0.x += a.x; sv0.y += a.y; sv0.z += a.z; sv0.w += a.w;
+    }
+    add_ext(sv0, tid);
+    ss1 += sv0.x * sv0.x + sv0.y * sv0.y + sv0.z * sv0.z + sv0.w * sv0.w;
+  }
+  const int i1 = tid + 1024;
+  if (i1 < H4) {
+    sv1 = s4[i1];
+#pragma unroll
+    for (int sk = 1; sk < SplitK; ++sk) {
+      const float4 a = s4[static_cast<size_t>(sk) * split_stride4 + i1];
+      sv1.x += a.x; sv1.y += a.y; sv1.z += a.z; sv1.w += a.w;
+    }
+    add_ext(sv1, i1);
+    ss1 += sv1.x * sv1.x + sv1.y * sv1.y + sv1.z * sv1.z + sv1.w * sv1.w;
+  }
+  ss1 = warp_sum32(ss1);
+  if (lane == 0) s_red[warp] = ss1;
+  __syncthreads();
+  float tot1 = (tid < 32) ? s_red[tid] : 0.0f;
+  if (tid < 32) tot1 = warp_sum32(tot1);
+  if (tid == 0) {
+    const float ms = tot1 / static_cast<float>(H) + eps_post;
+    const float r = (isfinite(ms) && ms > 0.0f) ? rsqrtf(fmaxf(ms, 1.0e-12f)) : 0.0f;
+    s_red[0] = isfinite(r) ? r : 0.0f;
+  }
+  __syncthreads();
+  const float inv1 = s_red[0];
+  __syncthreads();
+
+  float ss2 = 0.0f;
+  if (tid < H4) {
+    const float4 rv = r4[tid];
+    const float4 wv = wp4 ? wp4[tid] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    const float4 nr = make_float4(
+        rv.x + sv0.x * inv1 * wv.x, rv.y + sv0.y * inv1 * wv.y,
+        rv.z + sv0.z * inv1 * wv.z, rv.w + sv0.w * inv1 * wv.w);
+    r4[tid] = nr;
+    s_nr4[tid] = nr;
+    ss2 += nr.x * nr.x + nr.y * nr.y + nr.z * nr.z + nr.w * nr.w;
+  }
+  if (i1 < H4) {
+    const float4 rv = r4[i1];
+    const float4 wv = wp4 ? wp4[i1] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    const float4 nr = make_float4(
+        rv.x + sv1.x * inv1 * wv.x, rv.y + sv1.y * inv1 * wv.y,
+        rv.z + sv1.z * inv1 * wv.z, rv.w + sv1.w * inv1 * wv.w);
+    r4[i1] = nr;
+    s_nr4[i1] = nr;
+    ss2 += nr.x * nr.x + nr.y * nr.y + nr.z * nr.z + nr.w * nr.w;
+  }
+  ss2 = warp_sum32(ss2);
+  if (lane == 0) s_red[warp] = ss2;
+  __syncthreads();
+  float tot2 = (tid < 32) ? s_red[tid] : 0.0f;
+  if (tid < 32) tot2 = warp_sum32(tot2);
+  if (tid == 0) {
+    const float ms = tot2 / static_cast<float>(H) + eps_next;
+    const float r = (isfinite(ms) && ms > 0.0f) ? rsqrtf(fmaxf(ms, 1.0e-12f)) : 0.0f;
+    s_red[0] = isfinite(r) ? r : 0.0f;
+  }
+  __syncthreads();
+  const float inv2 = s_red[0];
+
+  const int nb32 = H >> 5;
+  for (int blk = warp; blk < nb32; blk += 32) {
+    const int idx = blk * 32 + lane;
+    const float y = s_nr[idx] * inv2 * (w_next ? w_next[idx] : 1.0f);
+    if (n32) n32[idx] = y;
+    float yf = y;
+    if (n16) {
+      const __half yh = __float2half(y);
+      n16[idx] = __half_as_ushort(yh);
+      yf = __half2float(yh);
+    }
+    const float amax = warp_max32(fabsf(yf));
+    const float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(yf * id);
+    q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    const int8_t q8 = static_cast<int8_t>(q);
+    nq8[idx] = q8;
+    if (mq8) mq8[idx] = q8;
+    if (lane == 0) {
+      const size_t sc_idx = static_cast<size_t>(blk) * M + m;
+      norm_scale[sc_idx] = d;
+      if (mirror_scale) mirror_scale[sc_idx] = d;
+    }
+  }
+}
+
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<1>(
+    float*, const float*, const float*, const uint16_t*, const float*, const float*,
+    float*, uint16_t*, int8_t*, float*, int8_t*, float*, int, int, float, float);
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<2>(
+    float*, const float*, const float*, const uint16_t*, const float*, const float*,
+    float*, uint16_t*, int8_t*, float*, int8_t*, float*, int, int, float, float);
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<4>(
+    float*, const float*, const float*, const uint16_t*, const float*, const float*,
+    float*, uint16_t*, int8_t*, float*, int8_t*, float*, int, int, float, float);
+
+// Heterogeneous 2-GPU Batched Prefill FP16 post-norm + next-norm (256 threads, 0 B scratch)
+__global__ void __launch_bounds__(256)
+post_norm_res_next_norm_batched_f16_hetero_kernel(
+    float* __restrict__ res,
+    const float* __restrict__ sub,
+    const float* __restrict__ ext_sub_f32,
+    const float* __restrict__ w_post,
+    const float* __restrict__ w_next,
+    float* __restrict__ norm_f32,
+    uint16_t* __restrict__ norm_f16,
+    uint16_t* __restrict__ mirror_f16,
+    int H, float eps_post, float eps_next) {
+  if (H <= 0 || (H & 3) != 0 || (H >> 2) > 2048) return;
+  const int m = blockIdx.x;
+  const int tid = threadIdx.x;
+  const size_t row_off = static_cast<size_t>(m) * H;
+  float* r_row = res + row_off;
+  const float* s_row = sub + row_off;
+  const float4* s4 = reinterpret_cast<const float4*>(s_row);
+  const float4* ext4 = ext_sub_f32 ? reinterpret_cast<const float4*>(ext_sub_f32 + row_off) : nullptr;
+  float4* n32_4 = norm_f32 ? reinterpret_cast<float4*>(norm_f32 + row_off) : nullptr;
+  uint2*  n16_2 = norm_f16 ? reinterpret_cast<uint2*>(norm_f16 + row_off) : nullptr;
+  uint2*  m16_2 = mirror_f16 ? reinterpret_cast<uint2*>(mirror_f16 + row_off) : nullptr;
+
+  __shared__ float s_red[32];
+  const int H4 = H >> 2;
+  float4 reg[8];
+  float ss1 = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const int i = tid + k * 256;
+    if (i < H4) {
+      float4 v = s4[i];
+      if (ext4) {
+        const float4 e = ext4[i];
+        v.x += e.x; v.y += e.y; v.z += e.z; v.w += e.w;
+      }
+      reg[k] = v;
+      ss1 = fmaf(v.x, v.x, ss1);
+      ss1 = fmaf(v.y, v.y, ss1);
+      ss1 = fmaf(v.z, v.z, ss1);
+      ss1 = fmaf(v.w, v.w, ss1);
+    }
+  }
+  ss1 = warp_sum32(ss1);
+  if ((tid & 31) == 0) s_red[tid >> 5] = ss1;
+  __syncthreads();
+  float tot1 = (tid < 8) ? s_red[tid] : 0.0f;
+  if (tid < 32) tot1 = warp_sum32(tot1);
+  if (tid == 0) {
+    const float ms = tot1 / static_cast<float>(H) + eps_post;
+    const float r = (isfinite(ms) && ms > 0.0f) ? rsqrtf(fmaxf(ms, 1.0e-12f)) : 0.0f;
+    s_red[0] = isfinite(r) ? r : 0.0f;
+  }
+  __syncthreads();
+  const float inv1 = s_red[0];
+  __syncthreads();
+
+  float4* r4 = reinterpret_cast<float4*>(r_row);
+  const float4* wp4 = w_post ? reinterpret_cast<const float4*>(w_post) : nullptr;
+  float ss2 = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const int i = tid + k * 256;
+    if (i < H4) {
+      const float4 rv = r4[i];
+      const float4 sv = reg[k];
+      const float4 wp = wp4 ? wp4[i] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+      const float4 nr = make_float4(
+          fmaf(sv.x * inv1, wp.x, rv.x),
+          fmaf(sv.y * inv1, wp.y, rv.y),
+          fmaf(sv.z * inv1, wp.z, rv.z),
+          fmaf(sv.w * inv1, wp.w, rv.w));
+      r4[i] = nr;
+      reg[k] = nr;
+      ss2 = fmaf(nr.x, nr.x, ss2);
+      ss2 = fmaf(nr.y, nr.y, ss2);
+      ss2 = fmaf(nr.z, nr.z, ss2);
+      ss2 = fmaf(nr.w, nr.w, ss2);
+    }
+  }
+  ss2 = warp_sum32(ss2);
+  if ((tid & 31) == 0) s_red[tid >> 5] = ss2;
+  __syncthreads();
+  float tot2 = (tid < 8) ? s_red[tid] : 0.0f;
+  if (tid < 32) tot2 = warp_sum32(tot2);
+  if (tid == 0) {
+    const float ms = tot2 / static_cast<float>(H) + eps_next;
+    const float r = (isfinite(ms) && ms > 0.0f) ? rsqrtf(fmaxf(ms, 1.0e-12f)) : 0.0f;
+    s_red[0] = isfinite(r) ? r : 0.0f;
+  }
+  __syncthreads();
+  const float inv2 = s_red[0];
+
+  const float4* wn4 = w_next ? reinterpret_cast<const float4*>(w_next) : nullptr;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const int i = tid + k * 256;
+    if (i < H4) {
+      const float4 rv = reg[k];
+      const float4 wn = wn4 ? wn4[i] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+      const float4 y = make_float4(rv.x * inv2 * wn.x, rv.y * inv2 * wn.y,
+                                   rv.z * inv2 * wn.z, rv.w * inv2 * wn.w);
+      if (n32_4) n32_4[i] = y;
+      if (n16_2 || m16_2) {
+        const __half2 h0 = __floats2half2_rn(y.x, y.y);
+        const __half2 h1 = __floats2half2_rn(y.z, y.w);
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&h0);
+        u.y = *reinterpret_cast<const uint32_t*>(&h1);
+        if (n16_2) n16_2[i] = u;
+        if (m16_2) m16_2[i] = u;
+      }
+    }
+  }
+}
+
 __global__ void post_norm_res_next_norm_batched_f16_i8_vec4_kernel(
     float* __restrict__ res,
     const float* __restrict__ sub,

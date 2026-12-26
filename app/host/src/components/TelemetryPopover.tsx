@@ -55,6 +55,7 @@ function resolveSystemTelemetry(
         finPos(toGb(nhw?.gpu_mem_total)) ??
         finPos(hw?.vramTotalGb) ??
         (gpuMemTotal.length > 0 ? gpuMemTotal.reduce((a, b) => a + b, 0) : null) ??
+        finPos(hardware?.accelerator?.combinedVramGb) ??
         finPos(hardware?.accelerator?.usableVramGb) ??
         (hwGpusVram.length > 0 ? hwGpusVram.reduce((a, b) => a + b, 0) : 0);
     const ramUsedGb = toGb(nhw?.ram_used) ?? finNonNeg(hw?.ramUsedGb) ?? finNonNeg(hardware?.memory?.usedGb);

@@ -68,6 +68,47 @@ target_include_directories(strata-glimmer-kfd PRIVATE
 )
 target_link_libraries(strata-glimmer-kfd PRIVATE strata_kfd_native)
 
+# Optional Heterogeneous 2-GPU RTX 3060 (sm_86) CUDA FFN Backend
+option(STRATA_KFD_ENABLE_CUDA_SM86 "Enable heterogeneous RTX 3060 (sm_86) CUDA FFN slice engine" OFF)
+if(STRATA_KFD_ENABLE_CUDA_SM86)
+  enable_language(CUDA)
+  set(CMAKE_CUDA_ARCHITECTURES 86)
+  find_package(CUDAToolkit REQUIRED)
+
+  add_library(strata_cuda_ffn_sm86 STATIC cuda_ffn_sm86.cu)
+  set_target_properties(strata_cuda_ffn_sm86 PROPERTIES
+    CUDA_STANDARD 17
+    CUDA_STANDARD_REQUIRED ON
+    CUDA_SEPARABLE_COMPILATION OFF
+    CUDA_ARCHITECTURES 86
+  )
+  target_include_directories(strata_cuda_ffn_sm86 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
+  )
+  target_compile_options(strata_cuda_ffn_sm86 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3;--use_fast_math;-Xptxas=-v>
+  )
+  target_link_libraries(strata_cuda_ffn_sm86 PUBLIC CUDA::cudart)
+
+  target_compile_definitions(strata-glimmer-kfd PRIVATE STRATA_KFD_HAS_CUDA_SM86=1)
+  target_link_libraries(strata-glimmer-kfd PRIVATE strata_cuda_ffn_sm86)
+
+  add_executable(bench_cuda_ffn_sm86 bench/bench_cuda_ffn_sm86.cpp)
+  set_target_properties(bench_cuda_ffn_sm86 PROPERTIES
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+  )
+  target_include_directories(bench_cuda_ffn_sm86 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../glimmer"
+    "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
+  )
+  target_link_libraries(bench_cuda_ffn_sm86 PRIVATE strata_kfd_native strata_cuda_ffn_sm86)
+endif()
+
 # Offline .hsaco code object compilation pipeline (amdclang++ --cuda-device-only)
 option(STRATA_BUILD_OFFLINE_HSACO "Compile Glimmer gfx1101 .hip kernels offline to standalone .hsaco ELFs" OFF)
 if(STRATA_BUILD_OFFLINE_HSACO)

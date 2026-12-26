@@ -226,6 +226,7 @@ test('Display output auto-detection: all disconnected -> linux_rocm_headless (15
       'DP-1': 'disconnected',
       'DP-2': 'disconnected',
       'HDMI-A-1': 'disconnected',
+      'Writeback-1': 'unknown',
     },
   });
 

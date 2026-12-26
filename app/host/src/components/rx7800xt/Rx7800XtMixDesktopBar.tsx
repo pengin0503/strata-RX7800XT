@@ -1026,11 +1026,11 @@ export const Rx7800XtMixDesktopBar = memo(function Rx7800XtMixDesktopBar({
 
         if (mountedRef.current) {
           setLastAppliedId(preset.id);
-          setCompletedSteps((prev) => ({
-            ...prev,
-            2: true,
-            ...(reload ? { 3: true } : {}),
-          }));
+          setCompletedSteps((prev) => {
+            const next: Record<number, boolean> = { ...prev, 2: true };
+            if (reload) next[3] = true;
+            return next;
+          });
           onApplied?.(preset.id, nextConfig);
 
           const modelSuffix = pathsPayload ? '・モデルパス自動反映' : '';

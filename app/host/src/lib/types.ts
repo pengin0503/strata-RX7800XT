@@ -51,7 +51,31 @@ export interface Hardware {
   memory: { totalGb: number; freeGb: number; usedGb: number; pressure: 'low' | 'medium' | 'high' };
   disk: { path: string; totalGb: number; freeGb: number; modelsDir: string };
   gpus: GpuInfo[];
-  accelerator: { backend: string; label: string; usableVramGb: number; unified: boolean };
+  accelerator: {
+    backend: string;
+    label: string;
+    usableVramGb: number;
+    unified: boolean;
+    safeHipCapMib?: number;
+    safeHipCapGb?: number;
+    safeCudaCapMib?: number;
+    safeCudaCapGb?: number;
+    multiGpu?: boolean;
+    discreteGpuCount?: number;
+    combinedVramGb?: number;
+    backends?: string[];
+    heterogeneousMultiGpu?: boolean;
+    secondaryGpus?: Array<{
+      id?: string;
+      vendor?: string;
+      name: string;
+      vramGb: number;
+      backend?: string;
+      arch?: string;
+      safeCudaCapMib?: number;
+      safeCudaCapGb?: number;
+    }>;
+  };
   checks: HardwareCheck[];
   verdict: { ok: boolean; headline: string; detail: string };
   recommendedVariantId: string;

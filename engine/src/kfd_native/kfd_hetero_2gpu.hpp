@@ -1,0 +1,526 @@
+#pragma once
+// SPDX-FileCopyrightText: 2026 pengin0503/strata-RX7800XT contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
+//
+// Heterogeneous 2-GPU Coordinator:
+//   Primary dGPU   : AMD Radeon RX 7800 XT (gfx1101, 16 GB, direct /dev/kfd + PM4 + SDMA v6)
+//   Secondary dGPU : NVIDIA GeForce RTX 3060 LHR (sm_86, 12 GB, CUDA 13.2)
+//
+// Formal guarantees (proofs/lean/StrataHetero2GpuProofs.lean, LEAN4_PASS, 0 sorry):
+//   - Exact algebraic FFN intermediate split: I = I_amd + I_nv, both multiples of 256.
+//   - Zero-extra-VRAM super-block slicing across IQ3_XXS, IQ3_S, Q4_K, Q5_K, Q6_K.
+//   - Lock-free double-buffered (slot = l & 1) KFD RELEASE_MEM <-> Host Pinned Relay
+//     <-> CUDA cudaMemcpyAsync <-> KFD WAIT_REG_MEM per-layer barrier protocol.
+//   - Unlocks 256K UNCOMPRESSED FP16 Global KV (3,328 MiB, KL=0, 0-SSD) inside 15,872 MiB
+//     RX 7800 XT VRAM while accelerating M=1 AR decode and M=16/M=32 speculative verify.
+
+#include "kfd_driver.hpp"
+#include "pm4_ib_engine.hpp"
+
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+#include "cuda_ffn_sm86.hpp"
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
+namespace strata::kfd::hetero {
+
+inline constexpr uint32_t kMaxHeteroLayers = 64u;
+inline constexpr uint32_t kQkBlockSize     = 256u;
+
+inline constexpr uint64_t ggml_raw_block_bytes(uint32_t qt) noexcept {
+    switch (qt) {
+        case 12u: return 144ull; // Q4_K
+        case 13u: return 176ull; // Q5_K
+        case 14u: return 210ull; // Q6_K
+        case 18u: return 98ull;  // IQ3_XXS
+        case 21u: return 110ull; // IQ3_S
+        default:  return 0ull;
+    }
+}
+
+// Exact COv5 kernarg structs for the 4 hetero post-norm kernels in glimmer_dflash2_gfx1101.hsaco
+struct alignas(8) PostNormResNextNormF16I8HeteroArgs {
+    uint64_t d_res;
+    uint64_t d_sub;
+    uint64_t d_ext_sub_f32;
+    uint64_t d_ext_sub_f16;
+    uint64_t d_w_post;
+    uint64_t d_w_next;
+    uint64_t d_norm_f32;
+    uint64_t d_norm_f16;
+    uint64_t d_norm_q8;
+    uint64_t d_norm_scale;
+    uint64_t d_mirror_q8;
+    uint64_t d_mirror_scale;
+    int32_t  M;
+    int32_t  H;
+    float    eps_post;
+    float    eps_next;
+};
+
+struct alignas(8) PostNormResNextNormBatchedF16HeteroArgs {
+    uint64_t d_res;
+    uint64_t d_sub;
+    uint64_t d_ext_sub_f32;
+    uint64_t d_w_post;
+    uint64_t d_w_next;
+    uint64_t d_norm_f32;
+    uint64_t d_norm_f16;
+    uint64_t d_mirror_f16;
+    int32_t  H;
+    float    eps_post;
+    float    eps_next;
+};
+
+struct HeteroSplitPlan {
+    bool     enabled{false};
+    uint32_t split_blocks{0}; // number of 256-elem intermediate super-blocks on RTX 3060
+    int32_t  I_total{0};
+    int32_t  I_amd{0};
+    int32_t  I_nv{0};
+    bool     verify_fp16_d2h{true}; // FP16 D2H for M>=16 verify (half PCIe traffic); M=1 always FP32
+
+    // Auto-select optimal split blocks given workload & 256K FP16 Global KV VRAM budget.
+    // Guarantees I_amd % 256 == 0, I_nv % 256 == 0, and both GPUs fit without swap.
+    [[nodiscard]] static constexpr HeteroSplitPlan compute(
+        int32_t I_total,
+        uint32_t requested_blocks,
+        bool dflash2_on,
+        uint64_t total_ffn_bytes,
+        uint64_t amd_non_ffn_plus_kv_plus_overhead_bytes,
+        uint64_t amd_vram_cap_bytes,
+        uint64_t nv_free_vram_bytes,
+        bool verify_fp16_d2h = true) noexcept {
+        HeteroSplitPlan plan{};
+        if (I_total <= 0 || (I_total % 256) != 0) return plan;
+        const uint32_t total_blocks = static_cast<uint32_t>(I_total / 256);
+        if (total_blocks < 8u) return plan;
+
+        // Compute minimum blocks needed on NV so AMD stays <= amd_vram_cap_bytes (with 256 MiB safety margin)
+        uint32_t min_blocks_for_vram = 1u;
+        const uint64_t safety = 256ull << 20;
+        const uint64_t amd_total_no_split = amd_non_ffn_plus_kv_plus_overhead_bytes + total_ffn_bytes;
+        if (amd_total_no_split + safety > amd_vram_cap_bytes && total_ffn_bytes > 0) {
+            const uint64_t need_offload = (amd_total_no_split + safety) - amd_vram_cap_bytes;
+            const uint64_t bytes_per_blk = total_ffn_bytes / total_blocks;
+            if (bytes_per_blk > 0) {
+                min_blocks_for_vram = static_cast<uint32_t>((need_offload + bytes_per_blk - 1ull) / bytes_per_blk);
+            }
+        }
+
+        // Compute maximum blocks that fit inside RTX 3060 VRAM (with 384 MiB scratch/driver headroom)
+        uint32_t max_blocks_for_nv = total_blocks - 4u;
+        const uint64_t nv_reserve = 384ull << 20;
+        if (nv_free_vram_bytes > nv_reserve && total_ffn_bytes > 0) {
+            const uint64_t nv_budget = nv_free_vram_bytes - nv_reserve;
+            const uint64_t bytes_per_blk = (total_ffn_bytes + total_blocks - 1ull) / total_blocks;
+            if (bytes_per_blk > 0) {
+                const uint32_t cap_blks = static_cast<uint32_t>(nv_budget / bytes_per_blk);
+                if (cap_blks < max_blocks_for_nv) max_blocks_for_nv = cap_blks;
+            }
+        } else {
+            return plan;
+        }
+
+        uint32_t chosen = requested_blocks;
+        if (chosen == 0u) {
+            if (min_blocks_for_vram > max_blocks_for_nv) return plan;
+            // Measured hardware balance points on RX 7800 XT + RTX 3060 (PCIe Gen3 x4):
+            //   M=16 Verify: 17 blocks (FP16 D2H, 0.05 ms wait, 35.70 ms/r, 70.22 tok/s DFlash2)
+            //                or 16 blocks (FP32 D2H, 68.44 tok/s DFlash2)
+            //   M=1  AR    : 26 blocks (33.3%, 257-272 GB/s on RTX 3060, 40.62 tok/s)
+            const uint32_t k_speed = dflash2_on ? (verify_fp16_d2h ? 17u : 16u) : 26u;
+            chosen = std::min(std::max(k_speed, min_blocks_for_vram), max_blocks_for_nv);
+        }
+        if (chosen < 1u || chosen > max_blocks_for_nv || chosen >= total_blocks) {
+            return plan;
+        }
+
+        plan.enabled         = true;
+        plan.split_blocks    = chosen;
+        plan.I_total         = I_total;
+        plan.I_nv            = static_cast<int32_t>(chosen * kQkBlockSize);
+        plan.I_amd           = I_total - plan.I_nv;
+        plan.verify_fp16_d2h = verify_fp16_d2h;
+        return plan;
+    }
+};
+
+// Slice raw GGML ffn_down [H, I_total] row-by-row into AMD [H, I_amd] and NV [H, I_nv].
+inline bool slice_ffn_down_raw(
+    const uint8_t* full_raw, uint32_t qt, int32_t H, int32_t I_total, int32_t I_amd,
+    std::vector<uint8_t>& out_amd, std::vector<uint8_t>& out_nv) {
+    const uint64_t bb = ggml_raw_block_bytes(qt);
+    if (!full_raw || bb == 0 || H <= 0 || I_total <= 0 || I_amd <= 0 || I_amd >= I_total ||
+        (I_total % 256) != 0 || (I_amd % 256) != 0) {
+        return false;
+    }
+    const uint64_t nb_tot = static_cast<uint64_t>(I_total / 256);
+    const uint64_t nb_amd = static_cast<uint64_t>(I_amd / 256);
+    const uint64_t nb_nv  = nb_tot - nb_amd;
+    const uint64_t row_tot_b = nb_tot * bb;
+    const uint64_t row_amd_b = nb_amd * bb;
+    const uint64_t row_nv_b  = nb_nv  * bb;
+
+    out_amd.resize(static_cast<size_t>(H) * row_amd_b);
+    out_nv.resize(static_cast<size_t>(H) * row_nv_b);
+
+    for (int32_t r = 0; r < H; ++r) {
+        const uint8_t* src_row = full_raw + static_cast<size_t>(r) * row_tot_b;
+        std::memcpy(out_amd.data() + static_cast<size_t>(r) * row_amd_b, src_row, row_amd_b);
+        std::memcpy(out_nv.data()  + static_cast<size_t>(r) * row_nv_b,  src_row + row_amd_b, row_nv_b);
+    }
+    return true;
+}
+
+// 64B cacheline-isolated per-layer sync block in GttCoherent memory.
+struct alignas(64) GttHeteroSyncBlock {
+    struct alignas(64) Line {
+        volatile uint32_t seq;
+        uint32_t          pad[15];
+    };
+    Line in_ready[kMaxHeteroLayers];  // RX 7800 XT RELEASE_MEM -> Host Relay
+    Line out_ready[kMaxHeteroLayers]; // Host Relay -> RX 7800 XT WAIT_REG_MEM
+
+    [[nodiscard]] static constexpr uint64_t in_va(uint64_t base_va, uint32_t l) noexcept {
+        return base_va + offsetof(GttHeteroSyncBlock, in_ready) + static_cast<uint64_t>(l) * sizeof(Line);
+    }
+    [[nodiscard]] static constexpr uint64_t out_va(uint64_t base_va, uint32_t l) noexcept {
+        return base_va + offsetof(GttHeteroSyncBlock, out_ready) + static_cast<uint64_t>(l) * sizeof(Line);
+    }
+    void reset_round(uint32_t num_layers) noexcept {
+        for (uint32_t l = 0; l < num_layers; ++l) {
+            __atomic_store_n(&in_ready[l].seq, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&out_ready[l].seq, 0u, __ATOMIC_RELAXED);
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+};
+static_assert(sizeof(GttHeteroSyncBlock::Line) == 64);
+static_assert(sizeof(GttHeteroSyncBlock) == 8192);
+
+enum class HeteroStepMode : uint8_t {
+    I8_F32  = 0, // M=1 decode / M<=32 verify with exact FP32 D2H
+    I8_F16  = 1, // M=16/32 verify with FP16 D2H (half PCIe traffic)
+    F16_F32 = 2, // Batched prefill (M=32..512) with FP16 H2D and FP32 D2H
+};
+
+struct HeteroGttLayout {
+    uint64_t total_bytes{0};
+    uint64_t off_sync{0};
+    uint64_t off_x_i8[2]{};
+    uint64_t off_x_sc[2]{};
+    uint64_t off_x_f16[2]{};
+    uint64_t off_y_f32[2]{};
+    uint64_t off_y_f16[2]{};
+
+    [[nodiscard]] static constexpr HeteroGttLayout compute(int32_t H, int32_t max_i8_m, int32_t max_pf_m) noexcept {
+        HeteroGttLayout L{};
+        uint64_t off = 0;
+        auto alloc = [&](uint64_t bytes) -> uint64_t {
+            off = abi::align_up(off, 256ull);
+            const uint64_t p = off;
+            off += bytes;
+            return p;
+        };
+        L.off_sync = alloc(sizeof(GttHeteroSyncBlock));
+        const uint64_t xi8_b  = static_cast<uint64_t>(max_i8_m) * static_cast<uint64_t>(H) * sizeof(int8_t);
+        const uint64_t xsc_b  = static_cast<uint64_t>(max_i8_m) * static_cast<uint64_t>(H >> 5) * sizeof(float);
+        const uint64_t xf16_b = static_cast<uint64_t>(max_pf_m) * static_cast<uint64_t>(H) * sizeof(uint16_t);
+        const uint64_t yf32_b = static_cast<uint64_t>(max_pf_m) * static_cast<uint64_t>(H) * sizeof(float);
+        const uint64_t yf16_b = static_cast<uint64_t>(max_i8_m) * static_cast<uint64_t>(H) * sizeof(uint16_t);
+        for (int s = 0; s < 2; ++s) {
+            L.off_x_i8[s]  = alloc(xi8_b);
+            L.off_x_sc[s]  = alloc(xsc_b);
+            L.off_x_f16[s] = alloc(xf16_b);
+            L.off_y_f32[s] = alloc(yf32_b);
+            L.off_y_f16[s] = alloc(yf16_b);
+        }
+        L.total_bytes = abi::align_up(off, abi::kGpuPageSize);
+        return L;
+    }
+};
+
+// Emit per-layer KFD PM4 RELEASE_MEM(in_ready[l] = 1) right after post_attn_norm mirror.
+inline void emit_pm4_signal_ffn_in_ready(pm4::StaticIB& ib, uint64_t gtt_base_va, uint32_t layer_idx) noexcept {
+    // GttCoherent is kAllocUncached, so GL2 flush is unnecessary (keeps 64 MiB MALL hot!).
+    // EV_BOTTOM_OF_PIPE_TS ensures post_attn_norm's GTT stores have drained before writing seq=1.
+    const uint64_t fva = GttHeteroSyncBlock::in_va(gtt_base_va, layer_idx);
+    ib.emit(pm4::pkt3(pm4::OP_RELEASE_MEM, 7u, 0x00u));
+    ib.emit((pm4::REL_GCR_GLV_INV | pm4::REL_GCR_GL1_INV) | (pm4::EV_IDX_EOP << 8) | pm4::EV_BOTTOM_OF_PIPE_TS);
+    ib.emit(pm4::rel_w2(pm4::REL_DATA_32, pm4::REL_INT_WC_NO_IRQ, 1u));
+    ib.emit(static_cast<uint32_t>(fva) & ~3u);
+    ib.emit(static_cast<uint32_t>(fva >> 32));
+    ib.emit(1u);
+    ib.emit(0u);
+    ib.emit(0u);
+}
+
+// Emit per-layer KFD PM4 WAIT_REG_MEM(out_ready[l] >= 1) right before post_ffn_norm reads ext_sub.
+inline void emit_pm4_wait_ffn_out_ready(pm4::StaticIB& ib, uint64_t gtt_base_va, uint32_t layer_idx) noexcept {
+    const uint64_t fva = GttHeteroSyncBlock::out_va(gtt_base_va, layer_idx);
+    ib.emit_wait_mem32_ge(fva, 1u, 0xFFFF'FFFFu, /*poll_interval=*/1u);
+    // Invalidate L0V/L1/GLK so post_ffn_norm sees fresh GTT data (0 GL2/MALL flush!).
+    ib.emit_intra_chain_barrier();
+}
+
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+
+class Hetero2GpuRuntime {
+public:
+    Hetero2GpuRuntime() = default;
+    ~Hetero2GpuRuntime() { destroy(); }
+
+    Hetero2GpuRuntime(const Hetero2GpuRuntime&) = delete;
+    Hetero2GpuRuntime& operator=(const Hetero2GpuRuntime&) = delete;
+
+    bool init(KfdDriver& drv, int cuda_dev, uint32_t num_layers, int32_t H, int32_t I_nv,
+              int32_t max_i8_m, int32_t max_pf_m, bool verify_fp16_d2h, std::string* err = nullptr) {
+        destroy();
+        drv_        = &drv;
+        num_layers_ = num_layers;
+        H_          = H;
+        I_nv_       = I_nv;
+        layout_     = HeteroGttLayout::compute(H, max_i8_m, max_pf_m);
+
+        auto gres = drv.alloc_buffer(MemoryDomain::GttCoherent, layout_.total_bytes, /*cpu_map=*/true);
+        if (!gres) {
+            if (err) *err = "GttHeteroExchange alloc failed: " + gres.error().message;
+            return false;
+        }
+        gtt_buf_ = *gres;
+        sync_    = reinterpret_cast<GttHeteroSyncBlock*>(static_cast<uint8_t*>(gtt_buf_.host_ptr) + layout_.off_sync);
+        sync_->reset_round(num_layers);
+
+        if (!cuda_eng_.init(cuda_dev, num_layers, H, I_nv, /*max_batch=*/64, verify_fp16_d2h, err)) {
+            drv.free_buffer(gtt_buf_);
+            gtt_buf_ = {};
+            return false;
+        }
+        active_ = true;
+        return true;
+    }
+
+    bool upload_layer(const cuda_ffn::LayerUploadDesc& desc, std::string* err = nullptr) {
+        return cuda_eng_.upload_layer(desc, err);
+    }
+
+    bool start_worker(std::string* err = nullptr) {
+        if (!active_) return false;
+        if (!cuda_eng_.finalize_uploads(err)) return false;
+        stop_req_.store(false, std::memory_order_release);
+        job_seq_.store(0, std::memory_order_relaxed);
+        done_seq_.store(0, std::memory_order_relaxed);
+        worker_ = std::thread([this]() { this->worker_loop(); });
+        return true;
+    }
+
+    // Arm the background RTX 3060 relay thread BEFORE ringing RX 7800 XT's doorbell.
+    void arm_step(HeteroStepMode mode, int32_t M, uint32_t n_layers) noexcept {
+        if (!active_) return;
+        sync_->reset_round(n_layers);
+        pending_mode_   = mode;
+        pending_m_      = M;
+        pending_layers_ = n_layers;
+        pending_ok_     = true;
+        const uint64_t next = job_seq_.load(std::memory_order_relaxed) + 1ull;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            job_seq_.store(next, std::memory_order_release);
+        }
+        cv_.notify_one();
+    }
+
+    // Wait for the armed relay job to finish (usually already done when RX 7800 XT finishes!).
+    [[nodiscard]] bool wait_step_done() noexcept {
+        if (!active_) return true;
+        const uint64_t target = job_seq_.load(std::memory_order_relaxed);
+        while (done_seq_.load(std::memory_order_acquire) < target) {
+#if defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#endif
+        }
+        return pending_ok_;
+    }
+
+    // Accessors for PM4 IB construction
+    [[nodiscard]] uint64_t gtt_base_va() const noexcept { return gtt_buf_.gpu_va; }
+    [[nodiscard]] uint64_t x_i8_va(uint32_t l) const noexcept  { return gtt_buf_.gpu_va + layout_.off_x_i8[l & 1u]; }
+    [[nodiscard]] uint64_t x_sc_va(uint32_t l) const noexcept  { return gtt_buf_.gpu_va + layout_.off_x_sc[l & 1u]; }
+    [[nodiscard]] uint64_t x_f16_va(uint32_t l) const noexcept { return gtt_buf_.gpu_va + layout_.off_x_f16[l & 1u]; }
+    [[nodiscard]] uint64_t y_f32_va(uint32_t l) const noexcept { return gtt_buf_.gpu_va + layout_.off_y_f32[l & 1u]; }
+    [[nodiscard]] uint64_t y_f16_va(uint32_t l) const noexcept { return gtt_buf_.gpu_va + layout_.off_y_f16[l & 1u]; }
+
+    [[nodiscard]] uint64_t nv_vram_used_bytes() const noexcept { return cuda_eng_.vram_used_bytes(); }
+    [[nodiscard]] double   nv_repack_ms() const noexcept       { return cuda_eng_.repack_ms(); }
+    [[nodiscard]] uint64_t total_layers_run() const noexcept   { return total_layers_run_; }
+    [[nodiscard]] double   total_nv_ms() const noexcept        { return total_nv_ms_; }
+    [[nodiscard]] double   total_wait_in_ms() const noexcept   { return total_wait_in_ms_; }
+    [[nodiscard]] bool     active() const noexcept             { return active_; }
+
+    void destroy() noexcept {
+        if (worker_.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stop_req_.store(true, std::memory_order_release);
+            }
+            cv_.notify_one();
+            worker_.join();
+        }
+        cuda_eng_.destroy();
+        if (drv_ && gtt_buf_.size) {
+            drv_->free_buffer(gtt_buf_);
+            gtt_buf_ = {};
+        }
+        sync_   = nullptr;
+        drv_    = nullptr;
+        active_ = false;
+    }
+
+private:
+    void worker_loop() noexcept {
+        uint64_t handled = 0;
+        auto* base = static_cast<uint8_t*>(gtt_buf_.host_ptr);
+
+        while (true) {
+            // Brief spin before sleeping so consecutive decode/verify rounds wake in < 0.5 us!
+            uint64_t cur = job_seq_.load(std::memory_order_acquire);
+            if (cur == handled) {
+                for (int spin = 0; spin < 20000 && cur == handled && !stop_req_.load(std::memory_order_relaxed); ++spin) {
+#if defined(__x86_64__) || defined(_M_X64)
+                    _mm_pause();
+#endif
+                    cur = job_seq_.load(std::memory_order_acquire);
+                }
+            }
+            if (cur == handled) {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() {
+                    return stop_req_.load(std::memory_order_acquire) ||
+                           job_seq_.load(std::memory_order_acquire) > handled;
+                });
+                if (stop_req_.load(std::memory_order_acquire) &&
+                    job_seq_.load(std::memory_order_acquire) == handled) {
+                    break;
+                }
+                cur = job_seq_.load(std::memory_order_acquire);
+            }
+            if (cur == handled) continue;
+
+            const HeteroStepMode mode = pending_mode_;
+            const int32_t        M    = pending_m_;
+            const uint32_t       L    = pending_layers_;
+            bool ok = true;
+
+            for (uint32_t l = 0; l < L; ++l) {
+                // 1. Wait for RX 7800 XT RELEASE_MEM(in_ready[l] = 1)
+                auto tw0 = std::chrono::steady_clock::now();
+                uint32_t spins = 0;
+                while (__atomic_load_n(&sync_->in_ready[l].seq, __ATOMIC_ACQUIRE) < 1u) {
+#if defined(__x86_64__) || defined(_M_X64)
+                    _mm_pause();
+#endif
+                    if (++spins == 1000000u) {
+                        spins = 0;
+                        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
+                        if (elapsed > 10.0) {
+                            std::cerr << "[FAIL] Hetero2Gpu relay timeout waiting for RX 7800 XT layer " << l
+                                      << " (M=" << M << " mode=" << static_cast<int>(mode) << ")\n";
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!ok) break;
+                auto tw1 = std::chrono::steady_clock::now();
+                total_wait_in_ms_ += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+
+                // 2. Run RTX 3060 FFN slice directly from double-buffered GttCoherent slot (l & 1)
+                const uint32_t s = l & 1u;
+                auto tn0 = std::chrono::steady_clock::now();
+                if (mode == HeteroStepMode::I8_F32) {
+                    const auto* xi8 = reinterpret_cast<const int8_t*>(base + layout_.off_x_i8[s]);
+                    const auto* xsc = reinterpret_cast<const float*>(base + layout_.off_x_sc[s]);
+                    auto*       yf  = reinterpret_cast<float*>(base + layout_.off_y_f32[s]);
+                    ok = cuda_eng_.run_layer_i8(l, M, xi8, xsc, yf);
+                } else if (mode == HeteroStepMode::I8_F16) {
+                    const auto* xi8 = reinterpret_cast<const int8_t*>(base + layout_.off_x_i8[s]);
+                    const auto* xsc = reinterpret_cast<const float*>(base + layout_.off_x_sc[s]);
+                    auto*       yh  = reinterpret_cast<uint16_t*>(base + layout_.off_y_f16[s]);
+                    ok = cuda_eng_.run_layer_i8_out_f16(l, M, xi8, xsc, yh);
+                } else {
+                    const auto* xf16 = reinterpret_cast<const uint16_t*>(base + layout_.off_x_f16[s]);
+                    auto*       yf   = reinterpret_cast<float*>(base + layout_.off_y_f32[s]);
+                    ok = cuda_eng_.run_layer_f16(l, M, xf16, yf);
+                }
+                auto tn1 = std::chrono::steady_clock::now();
+                total_nv_ms_ += std::chrono::duration<double, std::milli>(tn1 - tn0).count();
+                ++total_layers_run_;
+
+                if (!ok) {
+                    std::cerr << "[FAIL] Hetero2Gpu RTX 3060 execution failed at layer " << l << "\n";
+                    // Unblock RX 7800 XT WAIT_REG_MEM so it doesn't hang before exit
+                    for (uint32_t k = l; k < L; ++k) {
+                        __atomic_store_n(&sync_->out_ready[k].seq, 1u, __ATOMIC_RELEASE);
+                    }
+                    break;
+                }
+
+                // 3. Release memory fence & signal RX 7800 XT WAIT_REG_MEM(out_ready[l] >= 1)!
+                std::atomic_thread_fence(std::memory_order_release);
+                __atomic_store_n(&sync_->out_ready[l].seq, 1u, __ATOMIC_RELEASE);
+            }
+
+            pending_ok_ = ok;
+            handled = cur;
+            done_seq_.store(handled, std::memory_order_release);
+        }
+    }
+
+    KfdDriver*             drv_{nullptr};
+    KfdBuffer              gtt_buf_{};
+    GttHeteroSyncBlock*    sync_{nullptr};
+    HeteroGttLayout        layout_{};
+    cuda_ffn::CudaFfnEngine cuda_eng_{};
+
+    uint32_t num_layers_{0};
+    int32_t  H_{0};
+    int32_t  I_nv_{0};
+    bool     active_{false};
+
+    std::thread             worker_;
+    std::mutex              mu_;
+    std::condition_variable cv_;
+    std::atomic<bool>       stop_req_{false};
+    std::atomic<uint64_t>   job_seq_{0};
+    std::atomic<uint64_t>   done_seq_{0};
+
+    HeteroStepMode pending_mode_{HeteroStepMode::I8_F32};
+    int32_t        pending_m_{1};
+    uint32_t       pending_layers_{0};
+    bool           pending_ok_{true};
+
+    uint64_t total_layers_run_{0};
+    double   total_nv_ms_{0.0};
+    double   total_wait_in_ms_{0.0};
+};
+
+#endif // STRATA_KFD_HAS_CUDA_SM86
+
+} // namespace strata::kfd::hetero

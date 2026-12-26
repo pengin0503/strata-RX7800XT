@@ -624,7 +624,11 @@ export async function detectDisplayProfile(cardName, sysRoot = '/sys', preloaded
 
   const connectorNames = [];
   for (let i = 0; i < entries.length; i += 1) {
-    if (entries[i].startsWith(prefix)) connectorNames.push(entries[i]);
+    const entry = entries[i];
+    if (!entry.startsWith(prefix)) continue;
+    // Linux 6.8+ exposes virtual DRM Writeback connectors (status="unknown") on headless cards.
+    if (/^writeback-/i.test(entry.slice(prefix.length))) continue;
+    connectorNames.push(entry);
   }
   if (connectorNames.length > 1) connectorNames.sort();
 

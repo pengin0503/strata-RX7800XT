@@ -163,11 +163,12 @@ function findActivePreset(resp: OptimizedPresetsStatusResponse | null): ActiveOp
   }
 
   if (typeof resp.presets === 'object') {
-    if (activeId && activeId in resp.presets) {
-      return resp.presets[activeId] ?? null;
+    const presetMap = resp.presets as Record<string, ActiveOptPresetEntry>;
+    if (activeId && activeId in presetMap) {
+      return presetMap[activeId] ?? null;
     }
-    const firstKey = Object.keys(resp.presets)[0];
-    return firstKey ? resp.presets[firstKey] ?? null : null;
+    const firstKey = Object.keys(presetMap)[0];
+    return firstKey ? presetMap[firstKey] ?? null : null;
   }
 
   return null;

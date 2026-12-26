@@ -5,6 +5,7 @@
 #include "../glimmer/hip/glimmer_suffix_frontier.hpp"
 #include "kfd_df2_wave_bc.hpp"
 #include "kfd_global_kv_2bit.hpp"
+#include "kfd_hetero_2gpu.hpp"
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_sdma_pipeline.hpp"
 #include "kfd_shared_row_attn.hpp"
@@ -1076,6 +1077,113 @@ void test_nextgen_tracks_1_3_6_7_invariants() {
         KFD_CHECK((w4 & 3u) == w4 && ((w4 + 4u) & 3u) == w4);
     }
 }
+
+// 26. Heterogeneous 2-GPU (RX 7800 XT + RTX 3060 sm_86) FFN split, slicing, sync & PM4 tests
+void test_hetero_2gpu_ffn_split_and_sync() {
+    using namespace strata::kfd::hetero;
+
+    // Raw block sizes for all 5 supported K-quant / IQ3 types + unsupported rejection
+    static_assert(ggml_raw_block_bytes(12u) == 144ull);
+    static_assert(ggml_raw_block_bytes(13u) == 176ull);
+    static_assert(ggml_raw_block_bytes(14u) == 210ull);
+    static_assert(ggml_raw_block_bytes(18u) == 98ull);
+    static_assert(ggml_raw_block_bytes(21u) == 110ull);
+    static_assert(ggml_raw_block_bytes(0u)  == 0ull);
+    static_assert(ggml_raw_block_bytes(99u) == 0ull);
+
+    constexpr uint64_t kFfnBytes   = 8448ull << 20;  // 8,448 MiB Muse-Glimmer-1.5-30B FFN
+    constexpr uint64_t kAmdCap     = 15872ull << 20; // Headless RX 7800 XT safe cap
+    constexpr uint64_t kNvFree     = 12000ull << 20; // Headless RTX 3060 12 GB free VRAM
+
+    // Default speed-optimal splits on Muse-Glimmer-1.5-30B (I=19968, 78 blocks)
+    const uint64_t overhead_4k_df2 = (3484ull + 150ull + 501ull + 1825ull + 128ull) << 20;
+    const auto p_df2_fp16 = HeteroSplitPlan::compute(19968, 0u, true,  kFfnBytes, overhead_4k_df2, kAmdCap, kNvFree, true);
+    KFD_CHECK(p_df2_fp16.enabled && p_df2_fp16.split_blocks == 17u);
+    KFD_CHECK(p_df2_fp16.I_amd == 15616 && p_df2_fp16.I_nv == 4352 && (p_df2_fp16.I_amd + p_df2_fp16.I_nv == 19968));
+
+    const auto p_df2_fp32 = HeteroSplitPlan::compute(19968, 0u, true,  kFfnBytes, overhead_4k_df2, kAmdCap, kNvFree, false);
+    KFD_CHECK(p_df2_fp32.enabled && p_df2_fp32.split_blocks == 16u && !p_df2_fp32.verify_fp16_d2h);
+
+    const auto p_ar = HeteroSplitPlan::compute(19968, 0u, false, kFfnBytes, (3484ull + 150ull + 501ull + 128ull) << 20, kAmdCap, kNvFree, true);
+    KFD_CHECK(p_ar.enabled && p_ar.split_blocks == 26u && p_ar.I_nv == 6656 && p_ar.I_amd == 13312);
+
+    // 256K uncompressed FP16 Global KV (~3,411 MiB) auto-bumps split_blocks so RX 7800 XT stays <= 15872 MiB - 256 MiB margin
+    const uint64_t overhead_256k_df2 = (3484ull + 3411ull + 501ull + 1825ull + 384ull) << 20;
+    const auto p_256k = HeteroSplitPlan::compute(19968, 0u, true, kFfnBytes, overhead_256k_df2, kAmdCap, kNvFree, true);
+    KFD_CHECK(p_256k.enabled && p_256k.split_blocks > p_df2_fp16.split_blocks && p_256k.split_blocks <= 52u);
+    const uint64_t amd_ffn_256k = (kFfnBytes * static_cast<uint64_t>(p_256k.I_amd)) / static_cast<uint64_t>(p_256k.I_total);
+    KFD_CHECK(overhead_256k_df2 + amd_ffn_256k + (256ull << 20) <= kAmdCap);
+    KFD_CHECK((p_256k.I_amd % 256) == 0 && (p_256k.I_nv % 256) == 0);
+
+    // Boundary & invalid input rejection
+    KFD_CHECK(!HeteroSplitPlan::compute(0,     0u, true, kFfnBytes, overhead_4k_df2, kAmdCap, kNvFree).enabled);
+    KFD_CHECK(!HeteroSplitPlan::compute(19900, 0u, true, kFfnBytes, overhead_4k_df2, kAmdCap, kNvFree).enabled); // not % 256
+    KFD_CHECK(!HeteroSplitPlan::compute(1024,  0u, true, kFfnBytes, overhead_4k_df2, kAmdCap, kNvFree).enabled); // < 8 blocks
+    KFD_CHECK(!HeteroSplitPlan::compute(19968, 0u, true, kFfnBytes, overhead_4k_df2, kAmdCap, 256ull << 20).enabled); // NV too small
+    KFD_CHECK(!HeteroSplitPlan::compute(19968, 78u, true, kFfnBytes, overhead_4k_df2, kAmdCap, kNvFree).enabled); // >= total_blocks
+    KFD_CHECK(!HeteroSplitPlan::compute(19968, 0u, true, kFfnBytes, 24000ull << 20, kAmdCap, kNvFree).enabled); // impossible even combined
+
+    // Smaller valid model clamps k_speed cleanly instead of spuriously disabling
+    const auto p_small = HeteroSplitPlan::compute(4096, 0u, false, 256ull << 20, 512ull << 20, kAmdCap, kNvFree, true);
+    KFD_CHECK(p_small.enabled && p_small.split_blocks == 12u && p_small.I_amd == 1024 && p_small.I_nv == 3072);
+
+    // slice_ffn_down_raw exact round-trip & byte conservation across all 5 quant types
+    constexpr uint32_t kQuants[5] = {12u, 13u, 14u, 18u, 21u};
+    for (uint32_t qt : kQuants) {
+        const uint64_t bb = ggml_raw_block_bytes(qt);
+        constexpr int32_t H = 8, I_tot = 1024, I_amd = 768;
+        std::vector<uint8_t> full(static_cast<size_t>(H) * (I_tot / 256) * bb);
+        for (size_t i = 0; i < full.size(); ++i) full[i] = static_cast<uint8_t>((i * 37u + qt) & 0xFFu);
+        std::vector<uint8_t> amd, nv;
+        KFD_CHECK(slice_ffn_down_raw(full.data(), qt, H, I_tot, I_amd, amd, nv));
+        KFD_CHECK(amd.size() + nv.size() == full.size());
+        const size_t row_amd = static_cast<size_t>(I_amd / 256) * bb;
+        const size_t row_nv  = static_cast<size_t>((I_tot - I_amd) / 256) * bb;
+        for (int32_t r = 0; r < H; ++r) {
+            const uint8_t* src = full.data() + static_cast<size_t>(r) * (row_amd + row_nv);
+            for (size_t b = 0; b < row_amd; ++b) KFD_CHECK(amd[static_cast<size_t>(r) * row_amd + b] == src[b]);
+            for (size_t b = 0; b < row_nv; ++b)  KFD_CHECK(nv[static_cast<size_t>(r) * row_nv + b]  == src[row_amd + b]);
+        }
+    }
+    // Invalid slice_ffn_down_raw arguments
+    {
+        std::vector<uint8_t> dummy(1024), a, n;
+        KFD_CHECK(!slice_ffn_down_raw(nullptr,      18u, 8, 1024, 768, a, n));
+        KFD_CHECK(!slice_ffn_down_raw(dummy.data(), 99u, 8, 1024, 768, a, n));
+        KFD_CHECK(!slice_ffn_down_raw(dummy.data(), 18u, 8, 1024,   0, a, n));
+        KFD_CHECK(!slice_ffn_down_raw(dummy.data(), 18u, 8, 1024, 1024, a, n));
+        KFD_CHECK(!slice_ffn_down_raw(dummy.data(), 18u, 8, 1024, 300, a, n));
+    }
+
+    // GttHeteroSyncBlock 64B cacheline separation + reset_round
+    GttHeteroSyncBlock sync{};
+    sync.in_ready[0].seq = 7u;
+    sync.out_ready[51].seq = 9u;
+    sync.reset_round(52u);
+    for (uint32_t l = 0; l < 52u; ++l) {
+        KFD_CHECK(sync.in_ready[l].seq == 0u && sync.out_ready[l].seq == 0u);
+        KFD_CHECK(GttHeteroSyncBlock::out_va(0x100000ull, l) - GttHeteroSyncBlock::in_va(0x100000ull, l) == 4096ull);
+    }
+
+    // HeteroGttLayout non-overlapping 256B-aligned double buffers
+    const auto lay = HeteroGttLayout::compute(4096, 32, 512);
+    KFD_CHECK(lay.off_sync == 0ull);
+    KFD_CHECK((lay.off_x_i8[0] & 255ull) == 0ull && (lay.off_x_i8[1] & 255ull) == 0ull);
+    KFD_CHECK(lay.off_x_i8[1] > lay.off_y_f16[0]);
+    KFD_CHECK(lay.off_y_f16[1] < lay.total_bytes);
+    KFD_CHECK((lay.total_bytes % abi::kGpuPageSize) == 0ull);
+
+    // PM4 signal/wait packet emission sanity (no GL2 flush!)
+    std::vector<uint32_t> ib_mem(128, 0u);
+    pm4::StaticIB ib{};
+    ib.cpu_ptr     = ib_mem.data();
+    ib.capacity_dw = static_cast<uint32_t>(ib_mem.size());
+    emit_pm4_signal_ffn_in_ready(ib, 0x200000ull, 5u);
+    const uint32_t after_sig = ib.size_dw;
+    KFD_CHECK(after_sig == 8u);
+    emit_pm4_wait_ffn_out_ready(ib, 0x200000ull, 5u);
+    KFD_CHECK(ib.size_dw > after_sig);
+}
 } // namespace
 
 int main() {
@@ -1104,6 +1212,7 @@ int main() {
     test_wave3_tree32_vram_budget();
     test_wave3_shared_row_lds_invariant();
     test_nextgen_tracks_1_3_6_7_invariants();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (25/25, 0 HIP, 0 ROCr)\n";
+    test_hetero_2gpu_ffn_split_and_sync();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (26/26, 0 HIP, 0 ROCr)\n";
     return 0;
 }

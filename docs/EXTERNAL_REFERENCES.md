@@ -34,3 +34,52 @@
 - Strata PR #313 (RDNA3 WMMA prefill) は calibrated hipBLASLt table 比 prefill +10-27%。
 - decode に WMMA を使うと長文脈で VEC/TILE に負ける実測あり。prefill は WMMA、decode は dot2/GEMV 系。
 - llama.cpp 系は評判のため候補の中心に置かない (pen 方針、2026-12-26)。
+
+## Known references (surveyed 2026-12-23..25)
+
+### RDNA3 / prefill
+
+- nicejunjie/Strata-rdna3 — fused FP16 prefill expert。7900 XTX で Qwen4 prefill 8K 6.8K tok/s、decode 365 tok/s 作者実測。
+- dzubakin/strata-scoria — RX 7800 XT 16GB 実機の Strata フォーク。約 90K prompt prefill 2,353 tok/s、decode 114-140 tok/s。
+- yassinsolim/caldera — native HIP/WMMA、RDNA3 adaptive BN=256 tiling。gfx1101 pp16384 3,603。
+- jesdga95/basalt — Caldera の移植元。RDNA 向け HIP エンジン。
+- Chromadera/nib — native HIP。262K q8_0 KV + MTP が 14.92-16.01 GiB、gfx1101 実測 97.9 tok/s、spill 0。
+- ROCm/aiter — AMD 公式カーネル群 (attention / MoE)。MI300 系中心、Radeon は backend 限定。
+- kusuriya-labs/shelf — RDNA3 ports (RotG4:k5v4、Adaptive Tree w256、3-bit head_screen)。取り込み済み分の出所。
+- stew675/llama-cpp-rdna-boosts — RDNA 向けブースト集 (ggml 系、参照のみ)。
+- nasone32/llama.cpp-RDNA3-7900xtx-opt — 7900 XTX 向け最適化 (ggml 系、参照のみ)。
+
+### Speculative decoding / draft
+
+- kdheeraj-p/bridgespec — RDNA3 HIP の MTP/DFlash sidecar、sliced-vocab draft head。
+- danexpo/chinook — 投機デコード系。
+- hzeng2000/Ocyroe — 投機デコード系。
+- fvliang/DART — 投機デコード系。
+- humanrouter/ddtree-mlx — draft tree 系。
+- sgl-project/SpecForge — 投機デコード学習・評価基盤。
+- hyx1999/SAM-Decoding — suffix automaton 投機。
+
+### KV cache / MoE placement
+
+- AlbertCodex/quinarylut — ROME-ADC 0-multiply KV 14.2 倍圧縮 + V4-Trellis 2.27bpw MoE。CUDA から Wave32/WMMA 移植価格 HIGH。
+- jy-yuan/KIVI — KV 量子化。
+- mit-han-lab/Quest — sparse attention / KV 選択。
+- microsoft/MInference — 長文脈 sparse attention。
+- LMCache/LMCache — KV cache 共有・階層化。
+- EfficientMoE/MoE-Infinity — MoE expert オフロード。
+- efeslab/fiddler — MoE CPU/GPU 配置。
+- OpenCPIL/prima.cpp — 異種デバイス層割り当て (Halda)、piped-ring parallelism (ggml 系、配置アルゴリズム材料)。
+
+### Formats / quantization / engines
+
+- hiruhiru2005/sync-strata — Sync trellis 量子化 (R1Q2/bih3)、expert 毎の混合 K。全体は本フォークより劣る。
+- Morrowmake/fitq — FITQ 2.0 形式・quantizer。LUT なし整数 decoder、block-128 A8、ROCm/HIP Wave32 quantizer。
+- lifeiteng/FTQ — 低 bit 量子化系。
+- SaschaOnTour/turboquant — KV/重み量子化系。
+- Lishu-Technologies/WarpBit — AGPL (再実装材料)。3060 証拠が最良。
+- Mikifrfr/qwengine-linux — Linux 向けエンジン。
+- NemoNobody/seppia-hip — HIP 系。
+- synchopate/llama-modchip — 量子化/形式系。
+- huawei-csl/MACaQ — 量子化系。
+- cleett/amda — 未改変 CUDA バイナリを ROCm なし /dev/kfd 直叩きで AMD 実行する shim ランタイム。gfx1101 は stall 再現・修正途中。
+- RustingStudio/RustingStrata — Rust 製 Strata 系。ライセンス非互換、prefix branch 追加。

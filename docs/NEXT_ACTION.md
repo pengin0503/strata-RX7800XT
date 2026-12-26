@@ -2,6 +2,8 @@
 
 > **Codex / AGY Sync Guard**: Before starting any experiment or benchmark, check [`docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md`](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) (do-not-repeat ledger) and run [`tools/kfd_unified_bench.py`](../tools/kfd_unified_bench.py) so both agents enforce identical GGUF SHA-256, identical prompts, individual+summed tok/s, KL=0, and 0-swap VRAM gates.
 
+> **External references**: Performance-first external repository list (multi-GPU + RDNA3, incl. previously surveyed known references) is in [`docs/EXTERNAL_REFERENCES.md`](EXTERNAL_REFERENCES.md). Check it before surveying new external engines or kernels.
+
 ## 2026-12-25 — Spend the remaining tree16 nodes on useful alternatives
 
 [History, sliced draft head and attention results](bench-results/kfd-history-vocabulary-20261225/README.md) · [Upstream survey](research/RX7800XT_KFD_UPSTREAM_PORTS_2026_12_25.md)

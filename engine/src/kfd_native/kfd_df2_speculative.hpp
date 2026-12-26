@@ -783,7 +783,8 @@ public:
 
             // 3) Top-16 part + merge
             const int32_t chunk = (V_draft + kTopKParts - 1) / kTopKParts;
-            const auto* k_topk_p = (chunk <= 2048) ? k_topk_p8 : ((chunk <= 3328) ? k_topk_p13 : k_topk_p16);
+            const auto values = draft_topk_values_per_thread(chunk);
+            const auto* k_topk_p = values == 8 ? k_topk_p8 : (values == 13 ? k_topk_p13 : k_topk_p16);
             if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_topk_p, kMSlots, kTopKParts, 1u, 256u, 1u, 1u,
                 Df2TopK16PartArgs{d_logits, V_draft, 0, d_part_v, d_part_i})) return false;

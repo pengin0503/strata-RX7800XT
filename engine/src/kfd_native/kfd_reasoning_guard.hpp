@@ -105,8 +105,6 @@ public:
     [[nodiscard]] constexpr bool has_forced_tokens() const noexcept { return forced_head_ < forced_len_; }
     [[nodiscard]] constexpr bool ban_eq_self_next_step() const noexcept { return ban_eq_self_next_; }
 
-    constexpr void clear_ban_eq_self() noexcept { ban_eq_self_next_ = false; }
-
     [[nodiscard]] constexpr int32_t pop_forced_token() noexcept {
         if (forced_head_ >= forced_len_) return -1;
         const int32_t tok = forced_queue_[forced_head_++];
@@ -184,6 +182,19 @@ public:
             }
         }
         return dec;
+    }
+
+    // Consume the tool bridge's one-prediction ban before committing KV.
+    // Descendants of a redirected root were conditioned on the wrong ID.
+    [[nodiscard]] constexpr std::span<const int32_t> accept_predictions(
+        std::span<const int32_t> predictions) noexcept {
+        if (!cfg_.enabled || predictions.empty()) return predictions;
+        if (ban_eq_self_next_) {
+            ban_eq_self_next_ = false;
+            if (predictions.front() == kTokEqSelf) predictions = {&kTokEqUser, 1};
+        }
+        const auto decision = evaluate_speculative_batch(predictions);
+        return predictions.first(static_cast<size_t>(decision.commit_k));
     }
 
 private:

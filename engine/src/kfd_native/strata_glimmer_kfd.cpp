@@ -659,6 +659,13 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] Choose one prefill mode\n";
         return 1;
     }
+    // These modes write a 16-row control slot. A tree32 IB reads a separate
+    // 32-row slot, so accepting either combination would consume stale IDs.
+    if (tree32_mode && (prefill16 || bench_v16)) {
+        std::cerr << "[FAIL] --dflash2 tree32 cannot use --prefill16, --bench-verify16 or --profile-v16. "
+                     "Use --dflash2 tree for the 16-row path.\n";
+        return 1;
+    }
     if (max_tokens < 1 || ctx_len < 1 || max_tokens > ctx_len) {
         std::cerr << "[FAIL] Require 1 <= --max-tokens <= --ctx\n";
         return 1;
@@ -3000,8 +3007,11 @@ int main(int argc, char** argv) {
             double round_commit_ms = 0.0;
             const auto committed_count = [&](int count) {
                 count = std::min(count, max_tokens - static_cast<int>(gen_ids.size()));
-                return chat ? static_cast<int>(SpecialTokens::through_stop(
-                    std::span(output, static_cast<size_t>(count)))) : count;
+                if (!chat) return count;
+                const auto ids = std::span(output, static_cast<size_t>(count));
+                const auto kept = reasoning_guard.accept_predictions(ids.first(SpecialTokens::through_stop(ids)));
+                output = kept.data();
+                return static_cast<int>(kept.size());
             };
             if (tree_mode) {
                 if (tree32_mode) {
@@ -3045,13 +3055,6 @@ int main(int argc, char** argv) {
                         if (round_branch_hit) ++branch_hits;
                     }
                 }
-                if (reasoning_guard.enabled() && acc > 0) {
-                    const auto rg_dec = reasoning_guard.evaluate_speculative_batch(
-                        std::span<const int32_t>(output, static_cast<size_t>(acc)));
-                    if (rg_dec.triggered && rg_dec.commit_k > 0 && rg_dec.commit_k < acc) {
-                        acc = rg_dec.commit_k;
-                    }
-                }
                 const auto commit_start = std::chrono::steady_clock::now();
                 if (!df2_engine.wait_ctx_done(last_ctx_seq)) return 1;
                 last_ctx_seq = 0;
@@ -3070,13 +3073,6 @@ int main(int argc, char** argv) {
             } else {
                 while (acc < 16 && slot->argmax[acc - 1] == slot->btoks[acc]) ++acc;
                 acc = committed_count(acc);
-                if (reasoning_guard.enabled() && acc > 0) {
-                    const auto rg_dec_lin = reasoning_guard.evaluate_speculative_batch(
-                        std::span<const int32_t>(output, static_cast<size_t>(acc)));
-                    if (rg_dec_lin.triggered && rg_dec_lin.commit_k > 0 && rg_dec_lin.commit_k < acc) {
-                        acc = rg_dec_lin.commit_k;
-                    }
-                }
                 if (cold && !evict_before_store(pos + acc)) return 1;
             }
             RoundOutcome outcome{};
@@ -3125,10 +3121,8 @@ int main(int argc, char** argv) {
             }
             next_tok = run_step(next_tok, pos++);
             if (next_tok < 0) return 1;
+            next_tok = reasoning_guard.accept_predictions({&next_tok, 1}).front();
             gen_ids.push_back(next_tok);
-            if (reasoning_guard.enabled()) {
-                (void)reasoning_guard.ingest_token(next_tok);
-            }
         }
     }
     auto td1 = std::chrono::steady_clock::now();

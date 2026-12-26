@@ -154,6 +154,7 @@ static void test_pm4_ib_and_sdma6_packets() {
 
     // A split-tap submission must fit in full, even when it straddles a wrap.
     volatile uint64_t read_dw = 6;
+#if STRATA_HAS_LINUX_KFD_IOCTL_H
     KfdQueue q{};
     q.ring_buf.host_ptr = ring_mem.data();
     q.ring_size_bytes = sizeof(ring_mem);
@@ -161,6 +162,9 @@ static void test_pm4_ib_and_sdma6_packets() {
     q.rptr = &read_dw;
     q.doorbell64 = &db;
     auto paired = q.as_compute_ring();
+#else
+    pm4::ComputeRing paired{ring_mem.data(), 63u, &wptr, &db, 0ull, &read_dw};
+#endif
     paired.put_dw = 64 + 52;
     const auto untouched = ring_mem;
     KFD_CHECK(!paired.submit_ib_pair_step(ib, 0, 1, false, ib, 4, 2, true));
@@ -367,6 +371,26 @@ static void test_muse_reasoning_guard() {
         }
         KFD_CHECK(bridge_cnt == 4);
         KFD_CHECK(g.ban_eq_self_next_step());
+
+        // The scalar and speculative paths share this acceptance operation.
+        // A different channel makes every prediction after the root stale.
+        const int before = g.total_generated();
+        constexpr int32_t wrong[] = {RG::kTokEqSelf, RG::kTokMessage, 12, 13};
+        constexpr int32_t allowed[] = {123, RG::kTokEqSelf, 17, 18};
+        for (size_t n : {1u, 4u}) {
+            auto blocked = g;
+            KFD_CHECK(blocked.accept_predictions({}).empty());
+            KFD_CHECK(blocked.ban_eq_self_next_step());
+            const auto out = blocked.accept_predictions(std::span(wrong).first(n));
+            KFD_CHECK(out.size() == 1 && out.front() == RG::kTokEqUser);
+            KFD_CHECK(!blocked.ban_eq_self_next_step() && blocked.total_generated() == before + 1);
+            KFD_CHECK(blocked.accept_predictions(wrong).front() == RG::kTokEqSelf);
+            auto pass = g;
+            const auto kept = pass.accept_predictions(std::span(allowed).first(n));
+            KFD_CHECK(kept.data() == allowed && kept.size() == n);
+            KFD_CHECK(!pass.ban_eq_self_next_step());
+            KFD_CHECK(pass.accept_predictions(wrong).front() == RG::kTokEqSelf);
+        }
     }
 }
 

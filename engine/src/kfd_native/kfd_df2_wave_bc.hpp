@@ -18,6 +18,13 @@ namespace strata::kfd {
 // ============================================================================
 inline constexpr int32_t kDraftRows = 49152;
 
+// Each 256-thread partition aligns its first float4 down. An unaligned
+// start can use three of the register slots before reaching the first ID.
+[[nodiscard]] inline constexpr int32_t draft_topk_values_per_thread(int32_t chunk) noexcept {
+    const int32_t needed = chunk + ((chunk & 3) ? 3 : 0);
+    return needed <= 2048 ? 8 : (needed <= 3328 ? 13 : 16);
+}
+
 // Logical tile -> original REPACK16 group. An empty table means identity.
 // Select recent prompt groups first and fill every other slot in vocabulary
 // order. Strictly increasing tile IDs preserve the top-k tie break.

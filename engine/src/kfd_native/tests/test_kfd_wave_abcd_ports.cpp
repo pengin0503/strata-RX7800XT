@@ -398,6 +398,19 @@ void test_dynamic_48k_shortlist() {
     KFD_CHECK(saturated.size() == rows / 16 && saturated[2047] == 2047);
     KFD_CHECK(saturated.back() == many.back() / 16 && saturated[2048] == many.back() / 16 - 1023);
     KFD_CHECK(draft_tiles(v, rows, ids) == map);
+    // Every float4 CTA starts at an aligned address. Its first load may
+    // spend up to three slots before the beginning of the partition.
+    for (int width = 1024; width <= v; width += 64) {
+        const int chunk = width / 64;
+        const int values = draft_topk_values_per_thread(chunk);
+        const int capacity = ((values + 3) / 4) * 4 * 256;
+        for (int block = 0; block < 64; ++block) {
+            KFD_CHECK(chunk + ((block * chunk) & 3) <= capacity);
+        }
+    }
+    KFD_CHECK(draft_topk_values_per_thread(2047) == 13);
+    KFD_CHECK(draft_topk_values_per_thread(2048) == 8);
+    KFD_CHECK(draft_topk_values_per_thread(rows / 64) == 8);
 }
 
 // 5. Wave C Adaptive Tree 16/32-node + Hybrid HistoryCopy/Neural Arbitrator

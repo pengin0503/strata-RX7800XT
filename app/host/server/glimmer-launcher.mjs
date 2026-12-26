@@ -3,10 +3,44 @@
  * Exposes start/stop/status/LoRA scale controls for the Strata Desktop App and registers
  * the running OpenAI-compatible SSE endpoint into `modelProviders`.
  */
-import { spawn } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
+
+let cachedSecondaryGpu = { ts: 0, value: null };
+
+export function probeSecondaryNvidiaGpu() {
+  const now = Date.now();
+  if (now - cachedSecondaryGpu.ts < 15000) return Promise.resolve(cachedSecondaryGpu.value);
+  return new Promise(resolveProbe => {
+    execFile(
+      'nvidia-smi',
+      ['--query-gpu=name,memory.total,memory.free', '--format=csv,noheader,nounits'],
+      { timeout: 1200 },
+      (err, stdout) => {
+        if (err || !stdout) {
+          cachedSecondaryGpu = { ts: Date.now(), value: null };
+          return resolveProbe(null);
+        }
+        const line = stdout.trim().split('\n')[0]?.trim();
+        if (!line) {
+          cachedSecondaryGpu = { ts: Date.now(), value: null };
+          return resolveProbe(null);
+        }
+        const parts = line.split(',').map(s => s.trim());
+        const name = parts[0] || 'NVIDIA GPU';
+        const totalMib = Number.parseFloat(parts[1] || '0');
+        const freeMib = Number.parseFloat(parts[2] || '0');
+        const info = Number.isFinite(totalMib) && totalMib > 0
+          ? { available: true, name, totalMib: Math.round(totalMib), freeMib: Math.round(freeMib) }
+          : null;
+        cachedSecondaryGpu = { ts: Date.now(), value: info };
+        resolveProbe(info);
+      },
+    );
+  });
+}
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 8088;
@@ -99,6 +133,7 @@ export function discoverGlimmerAssets(modelDir) {
   const assets = {
     modelDir,
     baseModel: '',
+    baseModels: [],
     dflashModel: '',
     loras: [],
   };
@@ -113,23 +148,42 @@ export function discoverGlimmerAssets(modelDir) {
       break;
     }
   }
-  if (!assets.baseModel) {
-    const scanDirs = [join(modelDir, 'KLDQ-v4'), modelDir];
-    for (const dir of scanDirs) {
-      if (!existsSync(dir)) continue;
-      try {
-        const match = readdirSync(dir)
-          .filter(e => /\.gguf$/i.test(e) && !/(?:dflash|lora|mmproj)/i.test(e))
-          .sort()[0];
-        if (match) {
-          assets.baseModel = join(dir, match);
-          break;
+  const seenBase = new Set();
+  const scanDirs = [join(modelDir, 'KLDQ-v4'), modelDir];
+  for (const dir of scanDirs) {
+    if (!existsSync(dir)) continue;
+    try {
+      const entries = readdirSync(dir)
+        .filter(e => /\.gguf$/i.test(e) && !/(?:dflash|lora|mmproj)/i.test(e))
+        .sort();
+      for (const entry of entries) {
+        const full = join(dir, entry);
+        if (seenBase.has(full)) continue;
+        seenBase.add(full);
+        let sizeGib = 0;
+        try {
+          sizeGib = Math.round((statSync(full).size / (1024 ** 3)) * 100) / 100;
+        } catch {
+          // ignore stat errors
         }
-      } catch {
-        // ignore read errors
+        const quantMatch = entry.match(/(IQ\d_[A-Z0-9]+|Q\d_K(?:_[MSL])?|Q8_0|BF16|F16)/i);
+        assets.baseModels.push({
+          name: entry.replace(/\.gguf$/i, ''),
+          path: full,
+          quant: quantMatch ? quantMatch[1].toUpperCase() : 'GGUF',
+          sizeGib,
+        });
+        if (!assets.baseModel) assets.baseModel = full;
       }
+    } catch {
+      // ignore read errors
     }
   }
+  assets.baseModels.sort((a, b) => {
+    if (a.path === assets.baseModel) return -1;
+    if (b.path === assets.baseModel) return 1;
+    return a.name.localeCompare(b.name);
+  });
   const dfCandidate = join(modelDir, 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf');
   if (existsSync(dfCandidate)) assets.dflashModel = dfCandidate;
 
@@ -214,7 +268,10 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     const kfdBinPath = findGlimmerKfdBinary(repoRoot);
     const assets = discoverAssets(findModelDir());
     const port = activeConfig?.port ?? DEFAULT_PORT;
-    const live = await probeLive(port);
+    const [live, secondaryGpu] = await Promise.all([
+      probeLive(port),
+      probeSecondaryNvidiaGpu(),
+    ]);
     return {
       running: Boolean(live),
       managedPid: child && !child.killed ? child.pid : null,
@@ -226,6 +283,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       port,
       baseUrl: `${baseUrlOf(port)}/v1`,
       assets,
+      secondaryGpu,
       live,
       activeConfig,
       lastError,
@@ -254,18 +312,28 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
         : 384;
     const dflashPath = useDflash2 ? (opts.dflashModelPath || assets.dflashModel) : '';
     const loras = Array.isArray(opts.loras) ? opts.loras : [];
+    const gpu2Mode = opts.gpu2 === 'cuda' || opts.gpu2 === 'off' || opts.gpu2 === 'auto'
+      ? opts.gpu2
+      : 'auto';
+    const ffnSplitNv = Number.isInteger(opts.ffnSplitNv) && opts.ffnSplitNv > 0 ? opts.ffnSplitNv : 0;
+    const gpu2Fp32D2h = opts.gpu2Fp32D2h === true;
 
     // Stop any previously managed instance first
     await stop();
 
     const args = ['--serve', '--host', DEFAULT_HOST, '--port', String(port), '--ctx', String(ctx), '--model', modelPath];
-    // Only strata-glimmer-kfd parses --no-reasoning-guard / --reasoning-guard-reserve;
+    // Only strata-glimmer-kfd parses --no-reasoning-guard / --reasoning-guard-reserve / --gpu2;
     // passing them to strata-glimmer triggers unknown-argument exit in glimmer_main.cpp:672.
     const isKfdBin = /strata-glimmer-kfd$/.test(binPath);
     if (isKfdBin) {
       if (!useReasoningGuard) args.push('--no-reasoning-guard');
       else if (reasoningGuardReserve !== 384) {
         args.push('--reasoning-guard-reserve', String(reasoningGuardReserve));
+      }
+      if (gpu2Mode !== 'off') {
+        args.push('--gpu2', gpu2Mode);
+        if (ffnSplitNv > 0) args.push('--ffn-split-nv', String(ffnSplitNv));
+        if (gpu2Fp32D2h) args.push('--gpu2-fp32-d2h');
       }
     }
     if (dflashPath && existsSync(dflashPath)) {
@@ -298,6 +366,9 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       dflash2: useDflash2,
       reasoningGuard: useReasoningGuard,
       reasoningGuardReserve,
+      gpu2: gpu2Mode,
+      ffnSplitNv,
+      gpu2Fp32D2h,
       loras: loras.map(l => (typeof l === 'string' ? { path: l, scale: 1.0 } : l)),
     };
     const proc = spawn(binPath, args, { env, stdio: ['ignore', 'ignore', 'pipe'] });

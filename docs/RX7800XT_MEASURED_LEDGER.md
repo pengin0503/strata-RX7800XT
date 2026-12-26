@@ -1,10 +1,50 @@
 # RX 7800 XT (`gfx1101`) Measured Optimization Ledger (Wins, Failures & Traps)
 
-**Last Updated:** 2026-12-25 (PF128 Overhaul + DF2 BF16 Split-K=4 + Shelf RDNA3 Ports: RotG4:k5v4, Adaptive Tree w256, 3-bit Head-Screen — Ubuntu 24.04.5 LTS ROCm 10.2 `gfx1101`)
+**Last Updated:** 2026-12-26 (Heterogeneous 28 GB 2-GPU RX 7800 XT KFD + RTX 3060 sm_86: 3-Stream I8RM_F16 Prefill +19.6%, Zero-Extra-LDS Coalesced Verify16 34.00 ms/r min, Q4_K_M 15.77 GiB + 256K Uncompressed FP16 KV + 34 Lean 4 Theorems — Ubuntu 24.04.5 LTS ROCm 10.2 `gfx1101` + CUDA 13.2 `sm_86`)
 **Active Consolidated Branch:** `rx7800xt-opt`  
 **Active Target Machine (Stock-Clocked, No OC):** Ubuntu 24.04.5 LTS · Ryzen 7 9700X (8C/16T Zen 5 AVX-512) · 32 GB DDR5-5600 · Radeon RX 7800 XT (`gfx1101`, 60 CUs, 16 GB VRAM, Display `15360 MiB` / Headless `15872 MiB`; historical Win11 `14848 MiB` preserved below as separate reference)
 
 > **Purpose:** Single source of truth for `agy` and future optimization sessions. Every entry below is backed by real silicon measurements on the target PC or verified upstream data. **Update this ledger after every real-hardware run (both wins and failures).**
+
+---
+
+<a id="hetero-2gpu-20261226"></a>
+
+## 2026-12-26 — Heterogeneous 28 GB 2-GPU (RX 7800 XT `gfx1101` KFD + RTX 3060 `sm_86` CUDA): 3-Stream `I8RM_F16` Prefill, Zero-Extra-LDS Coalesced Verify16, & `Q4_K_M` (`15.77 GiB`) + 256K Uncompressed FP16 KV [Linux-ROCm10.2-headless]
+
+Target: Headless AMD Radeon RX 7800 XT (`gfx1101`, `15,872 MiB`, `0-HIP / 0-ROCr` direct `/dev/kfd` + PM4 + SDMA v6, `gfx1036` iGPU display) + NVIDIA GeForce RTX 3060 LHR (`sm_86`, `12,157 MiB`, ClosedRM `595.112.07`, `NVreg_EnableGpuFirmware=0`, PCIe Gen3 x4, `+0` replays across entire session: `Replays Since Reset = 22 → 22`, `Rollovers = 0`, `SWAP = (0, 0)`).
+
+- **Hardware-Verified Foundations & Formal Proofs:**
+  - **PCIe Gen3 x4 Stability:** Pinned `16 KB` H2D `11.7 µs` / D2H `10.4 µs`; `4 MiB` `3.15 / 3.35 GB/s`; `16 MiB` `3.19 / 3.38 GB/s`; `+0` replays (BIOS Gen4 on `PCIEX16_2` permanently rejected in SSOT).
+  - **Lean 4 Formal Verification (`proofs/lean/StrataHetero2GpuProofs.lean`):** **34/34 theorems PASS** (`0 sorry / 0 admit / 0 axiom / 0 warnings`, wired into `tools/ci_hardware_free_all.py`): exact split-FFN equivalence, super-block/tile byte conservation, 3-stream double-buffered `slot = ci % 2` race freedom, `I8RM_F16` PCIe traffic reduction (`10.65 MB vs 20.45 MB`), zero-extra-LDS `s_q8[0..H)` / `s_nr[H..H+nb32)` disjointness (`32,768 B` exact), `Q6_K` Tile-8-SOA exact byte layout (`1,680 B = 8 × 210 B`), and `Q4_K_M` + DFlash-2 + 256K Uncompressed FP16 Global KV (`3,328 MiB`) dual-GPU 0-swap residency.
+  - **Zero-Scratch & Zero-Spill:** `--strict-gfx1101` PASS (`0 B` flat-scratch, `<= 32,768 B` LDS); `ptxas` `0 B` stack frame / `0 B` spills across all Ampere `sm_86` MMA kernels (`MT=1/2/4`); `test_kfd_wave_abcd_ports` 26/26 PASS; `test_kfd_native_cxx23` PASS; `CUDA_SM86=OFF` build 0-warning PASS; `--gpu2 auto` graceful 1-GPU fallback verified (`CUDA_VISIBLE_DEVICES=""` and `CUDA_SM86=OFF`).
+
+- **1. 3-Stream Double-Buffered `I8RM_F16` + `MT=4` Batched Prefill (`IQ3_S`, `-21.9%` Regression → `+19.6%` Win):**
+  - Replaced serial 1-stream `F16_F32` (`MT=2`, `20.45 MB/l`) with coalesced `uint32_t` INT8 + row-major `[M, H/32]` scale GTT mirror (`10.65 MB/l`, `-47.9%` PCIe bytes), `MT=4` (`64` rows/CTA) Ampere MMA, and 3-stream (`stream_h2d` / `stream_comp` / `stream_d2h`) double-buffered chunk pipeline.
+  - **2K (`2,162` tok) Prefill:** 1-GPU `779.64 tok/s` (`2,773.1 ms`) → 2-GPU `k=17` **`884.44 tok/s` (`+13.4%`, PF512 `1,128.78 tok/s`, `hetero_wait_nv = 0.074 ms`)** → 2-GPU `k=26` **`926.11 tok/s` (`+18.8%` vs 1-GPU, `+66.5%` vs old 556 tok/s, PF512 `1,169.48 tok/s`)**.
+  - **Fresh 8K (`8,162` tok) Prefill:** 1-GPU `795.90 tok/s` (`10,255.1 ms`) → 2-GPU `k=17` **`902.13 tok/s` (`+13.3%`)** → 2-GPU `k=26` **`952.21 tok/s` (`8,571.6 ms`, `+19.6%`)**.
+
+- **2. Zero-Extra-LDS (`32,768 B` Exact) Coalesced 128B `mirror_q8` + Row-Major `mirror_scale` Verify16 Optimization:**
+  - Eliminated 173,056 scattered 4-byte PCIe TLPs/round in `post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel` by staging scales in `s_nr[H + blk]` and reusing dead `s_nr` bytes `[0..H)` for coalesced `uint32_t` `mirror_q8` bursts (zero extra LDS).
+  - **`IQ3_S (k=17)` Verify16:** `post_attn_norm (x52)` **`2.124 → 1.019 ms` (`-52.0%`)**; Verify16 median **`36.68 → 35.69 ms/r` (`min = 34.00 ms/r`, `first = 35.42 ms`, `-13.0%` vs 1-GPU `41.02 ms/r`, `Argmax 16/16` exact)**.
+  - **`Q4_K_M (k=26)` Verify16:** `post_attn_norm (x52)` **`2.079 → 1.032 ms` (`-50.4%`)**; Verify16 median **`39.20 → 37.90 ms/r` (`min = 37.20 ms/r`, `3.12 ms/r` faster than 1-GPU `IQ3_S` `41.02 ms/r`, `Argmax 16/16` exact)**.
+
+- **3. `Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-Q4_K_M.gguf` (`15.77 GiB`) + DFlash-2 + 256K Uncompressed FP16 Global KV:**
+  - Added `Q4_K` `token_embd` dispatch (`23embd_q4k_batched_kernel`), `Q6_K/Q6_K` split-K KV (`k_kv_14_14`), RX 7800 XT fused `Q4_K` GU+SiLU (`k_wmma_q4k_gu`), and RTX 3060 **Q6_K Tile-8-SOA (`1,680 B`) + Fused Q4_K GU+SiLU Ampere MMA** (`bench_cuda_ffn_sm86` CPU FP32 parity **12/12 PASS**, `cos = 0.99999985..0.99999999`, `238.5–270.4 GB/s`).
+  - `Q4_K_M` PF512: `354.37 → 962.90 tok/s` (`+171.7%`); 2K prefill `321.56 → 736.32 tok/s` (`+129.0%`); 256K Uncompressed FP16 KV (`k=44`) fits 100% in VRAM (`amd = 15,375.8 <= 15,872 MiB`, `nv = 6,663.5 <= 12,157 MiB`, `SWAP = (0, 0)`).
+
+- **4. Full-Vocab KLD Gate (`verify_kld_gate.py`), Needle-in-a-Haystack (`15/15 PASS`), & Practical A/B (`IQ3_S` vs `Q4_K_M`):**
+  - **`IQ3_S` KLD (`33×202,048` vs 1-GPU baseline):** `k=17 FP16-D2H` mean `0.000055` / max **`0.001797` (SILVER)**, `k=26 FP16-D2H` mean `0.000086` / max **`0.002820` (SILVER)**, Top-1 **`100.00%` (33/33)**.
+  - **`Q4_K_M` KLD (`80×202,048` vs `k=15 FP32-D2H`):** `k=26 FP16-D2H` (after coalesced GTT burst) mean `0.000114` / max **`0.002117` (SILVER)**, Top-1 **`100.00%` (80/80)**, Top-5 **`99.50%`**. (`k=44 FP16-D2H` mean `0.000241`, max `0.005088 <= 0.006` hard cap, Top-1 `100.00%`; `k=44` M=1 AR max `0.001328` SILVER.)
+  - **Needle-in-a-Haystack (`--dflash2 tree --gpu2 cuda`, `15/15 PASS`):** `IQ3_S` 4K `3/3` + 32K `3/3` + 256K Uncompressed FP16 KV `3/3` (`9/9`); `Q4_K_M` 4K `3/3` + 256K Uncompressed FP16 KV `3/3` (`6/6`).
+  - **Practical Speed & Quality Head-to-Head (DFlash-2 Tree16 + M=1 AR):**
+    - `math_logic` (`20520 W`): `IQ3_S` PASS (`192.81 tok/s, acc=8.59`) vs `Q4_K_M` PASS (`190.55 tok/s, acc=9.00`).
+    - `py_coding` (`merge_intervals` exec 4/4): `IQ3_S` PASS (`177.79 tok/s, acc=7.92`; after coalesced GTT `172.92 tok/s`) vs `Q4_K_M` PASS (**`212.51 tok/s, acc=10.00`**; after coalesced GTT **`193.46 tok/s`, `+11.9–19.5%` faster** due to higher DFlash-2 acceptance!).
+    - `ja_tech`: `IQ3_S` `42.15 tok/s (acc=1.92)` vs `Q4_K_M` `43.21 tok/s (acc=2.09)`.
+    - `json_strict`: `IQ3_S` PASS (`93.14 tok/s, acc=4.12`) vs `Q4_K_M` PARTIAL (`58.24 tok/s`, valid JSON, 6 items instead of 3; reproduced identically on M=1 AR and `k=15`).
+    - `ctx256k_fp16`: `IQ3_S` `57.78 tok/s` (`15,326 + 2,502 MiB`) vs `Q4_K_M` `39.67 tok/s` (`15,376 + 6,663 MiB`).
+    - `M=1 AR (4K)`: `IQ3_S` `39.77 tok/s` (`25.14 ms/tok`) vs `Q4_K_M` `32.35 tok/s` (`30.91 ms/tok`).
+  - **Tooling & Desktop UI:** Wired `--gpu2` / `--ffn-split-nv` / `--gpu2-fp32-d2h` into `tools/kfd_unified_bench.py` (`--self-test` PASS), and exposed `IQ3_S`/`Q4_K_M` quant dropdown + RTX 3060 2-GPU selector & telemetry in `app/host/server/glimmer-launcher.mjs` & `app/host/src/components/GlimmerLocalCard.tsx` (`8/8` unit tests, `npm run typecheck`, `vite build` PASS).
 
 ---
 

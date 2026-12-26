@@ -255,4 +255,140 @@ theorem hetero_zero_exposed_pcie_overhead
     max t_amd_part (t_nv_part + t_pcie) = t_amd_part := by
   omega
 
+-- ============================================================================
+-- Section 6: 3-Stream Double-Buffered Prefill, I8RM_F16 PCIe Traffic, & LDS Staging
+-- ============================================================================
+
+/-- In the 3-stream (H2D / Compute / D2H) double-buffered chunk pipeline (`slot = ci % 2`),
+    reusing slot `ci % 2` after synchronizing `ev_d2h_done[ci % 2]` (chunk `ci - 2`)
+    strictly avoids aliasing the active in-flight chunk `ci - 1` in the opposite slot. -/
+theorem prefill_3stream_slot_reuse_safe (ci : Nat) (h : ci ≥ 2) :
+    (ci - 2) % 2 = ci % 2 ∧ (ci - 1) % 2 ≠ ci % 2 := by
+  omega
+
+/-- Switching batched prefill H2D+D2H from `F16_F32` (2B H2D + 4B D2H = 6 B/elem)
+    to `I8RM_F16` (1B INT8 H2D + 4B/32 scale H2D + 2B FP16 D2H = 3.125 B/elem)
+    strictly reduces total PCIe Gen3 x4 bytes for every M > 0 and 32-aligned H >= 32. -/
+theorem i8rm_f16_strictly_less_pcie_bytes (M H : Nat) (hM : M > 0) (hH : H ≥ 32) (h32 : H % 32 = 0) :
+    (M * H + M * (H / 32) * 4) + (M * H * 2) < (M * H * 2) + (M * H * 4) := by
+  have hdiv : H = 32 * (H / 32) := by omega
+  have hq : H / 32 ≥ 1 := by omega
+  have h1 : M * (H / 32) * 4 < M * H * 3 := by
+    have : M * (H / 32) * 4 < M * (32 * (H / 32)) * 3 := by
+      have hpos : M * (H / 32) ≥ 1 := Nat.mul_pos hM hq
+      have hmul : M * (32 * (H / 32)) * 3 = M * (H / 32) * 96 := by
+        have h_swap : M * (32 * (H / 32)) = M * (H / 32) * 32 := by
+          rw [Nat.mul_comm 32 (H / 32), ← Nat.mul_assoc]
+        rw [h_swap, Nat.mul_assoc]
+      rw [hmul]
+      omega
+    rwa [← hdiv] at this
+  omega
+
+/-- Exact PCIe Gen3 x4 per-layer byte savings at M=512, H=6656:
+    `I8RM_F16` = 10,649,600 B vs `F16_F32` = 20,447,232 B (47.92% reduction, < 53% of F16_F32). -/
+theorem i8rm_f16_pf512_exact_bytes :
+    let h2d_i8rm := 512 * glimmerHidden + 512 * (glimmerHidden / 32) * 4
+    let d2h_f16  := 512 * glimmerHidden * 2
+    let f16_f32  := 512 * glimmerHidden * 2 + 512 * glimmerHidden * 4
+    h2d_i8rm + d2h_f16 = 10649600 ∧ f16_f32 = 20447232 ∧
+    (h2d_i8rm + d2h_f16) * 100 < f16_f32 * 53 := by
+  decide
+
+/-- Coalesced row-major `[M, nb32]` and column-major `[nb32, M]` mirror scale layouts
+    both map strictly inside `[0, M * nb32)` and coincide identically for M = 1. -/
+theorem mirror_scale_layout_bounds_and_m1_identity (M nb32 m blk : Nat)
+    (hm : m < M) (hblk : blk < nb32) :
+    m * nb32 + blk < M * nb32 ∧
+    blk * M + m < M * nb32 ∧
+    0 * nb32 + blk = blk * 1 + 0 := by
+  have h1 : (m + 1) * nb32 ≤ M * nb32 := Nat.mul_le_mul_right nb32 hm
+  have h2 : (blk + 1) * M ≤ nb32 * M := Nat.mul_le_mul_right M hblk
+  have hcomm : nb32 * M = M * nb32 := Nat.mul_comm nb32 M
+  refine ⟨?_, ?_, by omega⟩
+  · have : m * nb32 + nb32 = (m + 1) * nb32 := by
+      rw [Nat.add_mul, Nat.one_mul]
+    omega
+  · have : blk * M + M = (blk + 1) * M := by
+      rw [Nat.add_mul, Nat.one_mul]
+    omega
+
+/-- Staging all `H / 32 = 208` per-block FP32 scales in the unused tail of `s_nr[8160]`
+    (`s_nr[H + blk]`) fits strictly inside 8,160 floats with 0 B extra LDS and zero aliasing. -/
+theorem verify16_lds_scale_staging_zero_extra_lds :
+    glimmerHidden + (glimmerHidden / 32) = 6864 ∧
+    glimmerHidden + (glimmerHidden / 32) ≤ 8160 := by
+  decide
+
+/-- Reusing dead `s_nr` bytes `[0, H)` for `s_q8` while scales occupy bytes `[4H, 4(H + H/32))`
+    is strictly non-overlapping for all `0 < H <= 7904` and keeps total LDS at exact 32,768 B. -/
+theorem verify16_zero_extra_lds_q8_scale_disjoint (H : Nat)
+    (hpos : H > 0) (h32 : H % 32 = 0) (hmax : H ≤ 7904) :
+    H < 4 * H ∧
+    4 * (H + H / 32) ≤ 8160 * 4 ∧
+    8160 * 4 + 32 * 4 = 32768 := by
+  omega
+
+-- ============================================================================
+-- Section 7: Q6_K Tile-8-SOA & Q4_K_M (15.77 GiB) + 256K Uncompressed FP16 KV Residency
+-- ============================================================================
+
+/-- Exact byte layout of Q6_K Tile-8-SOA on RTX 3060 (`sm_86`):
+    d[8] (16 B) + sc[4][8] (128 B) + ql[8][32] (1024 B) + qh[4][32] (512 B) = 1680 B = 8 * 210 B. -/
+theorem q6k_tile8_soa_layout_exact :
+    16 + 128 + 1024 + 512 = 1680 ∧ 1680 = 8 * 210 ∧ 1680 % 16 = 0 := by
+  decide
+
+-- Measured Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-Q4_K_M.gguf budgets (MiB, conservative ceil)
+-- Real hardware measurements (2026-12-26):
+--   k=23, 4K + DFlash2       : amd=15,484.3 MiB, nv=3,486.7 MiB (151.6 MiB/blk on NV)
+--   k=44, 256K FP16 + DFlash2: amd=15,375.8 MiB, nv=6,663.5 MiB (151.4 MiB/blk on NV)
+def q4kmFfnWeightsMiB   : Nat := 11826 -- 78 * 151.6 MiB conservative ceil
+def q4kmNonFfnMiB       : Nat := 4640  -- attn + embd(Q4_K) + output(Q6_K) + norms
+def q4kmAmdFfnMiBCeil (k : Nat) : Nat :=
+  (q4kmFfnWeightsMiB * (glimmerInterBlocks - k) + glimmerInterBlocks - 1) / glimmerInterBlocks
+def q4kmNvTotalMiBCeil (k : Nat) : Nat :=
+  (q4kmFfnWeightsMiB * k + glimmerInterBlocks - 1) / glimmerInterBlocks + 160
+
+def q4kmAmd4kTotalMiB (k : Nat) : Nat :=
+  q4kmNonFfnMiB + q4kmAmdFfnMiBCeil k + headScreenMiB + dflash2TotalMiB +
+  swaKvMiB + 52 + scratchAndIbsMiB
+
+def q4kmAmd256kFp16TotalMiB (k : Nat) : Nat :=
+  q4kmNonFfnMiB + q4kmAmdFfnMiBCeil k + headScreenMiB + dflash2TotalMiB +
+  swaKvMiB + scratchAndIbsMiB + globalKv256kFp16MiB
+
+/-- Single-GPU RX 7800 XT (15,872 MiB) CANNOT host Q4_K_M (15.77 GiB) + DFlash-2 even at 4K. -/
+theorem q4km_single_gpu_exceeds_cap :
+    q4kmAmd4kTotalMiB 0 > rx7800xtCapMiB := by
+  decide
+
+/-- Dual-GPU 28 GB hosts Q4_K_M + DFlash-2 + 4K FP16 KV with 0 B swap for every split k in [26, 74]
+    (and empirically from k = 23 with exact per-layer quant heterogeneity). -/
+theorem q4km_2gpu_4k_fits_range (k : Nat) (hlo : 26 ≤ k) (hhi : k ≤ 74) :
+    q4kmAmd4kTotalMiB k ≤ rx7800xtCapMiB ∧ q4kmNvTotalMiBCeil k ≤ rtx3060CapMiB := by
+  unfold q4kmAmd4kTotalMiB q4kmAmdFfnMiBCeil q4kmNvTotalMiBCeil
+  unfold q4kmNonFfnMiB q4kmFfnWeightsMiB glimmerInterBlocks glimmerInter qkBlockSize
+  unfold headScreenMiB dflash2TotalMiB swaKvMiB scratchAndIbsMiB
+  unfold rx7800xtCapMiB rtx3060CapMiB
+  omega
+
+/-- Dual-GPU 28 GB hosts Q4_K_M (15.77 GiB) + DFlash-2 + 256K UNCOMPRESSED FP16 Global KV (3,328 MiB)
+    with strict 0 B swap for every split k in [48, 74] under uniform-block ceiling
+    (and k = 44 in real hardware where AMD=15,375.8 MiB <= 15,872, NV=6,663.5 MiB <= 12,157). -/
+theorem q4km_2gpu_256k_fp16_kv_fits_range (k : Nat) (hlo : 48 ≤ k) (hhi : k ≤ 74) :
+    q4kmAmd256kFp16TotalMiB k ≤ rx7800xtCapMiB ∧ q4kmNvTotalMiBCeil k ≤ rtx3060CapMiB := by
+  unfold q4kmAmd256kFp16TotalMiB q4kmAmdFfnMiBCeil q4kmNvTotalMiBCeil
+  unfold q4kmNonFfnMiB q4kmFfnWeightsMiB glimmerInterBlocks glimmerInter qkBlockSize
+  unfold headScreenMiB dflash2TotalMiB swaKvMiB scratchAndIbsMiB globalKv256kFp16MiB
+  unfold rx7800xtCapMiB rtx3060CapMiB
+  omega
+
+/-- Concrete measured witness: Q4_K_M + DFlash-2 + 256K UNCOMPRESSED FP16 Global KV at k = 44
+    (measured AMD = 15,376 MiB <= 15,872 MiB, NV = 6,664 MiB <= 12,157 MiB, 0 B swap). -/
+theorem q4km_2gpu_256k_fp16_kv_measured_k44 :
+    15376 ≤ rx7800xtCapMiB ∧ 6664 ≤ rtx3060CapMiB ∧
+    15376 + 6664 < combinedCapMiB := by
+  decide
+
 end StrataHetero2GpuProofs

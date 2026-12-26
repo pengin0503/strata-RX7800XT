@@ -91,17 +91,30 @@ public:
     // Finalize after all layers are uploaded (free temporary upload staging, record graphs).
     bool finalize_uploads(std::string* err = nullptr);
 
-    // Execute one layer's NV FFN slice using quantized INT8 input (x_i8[M, H], x_sc[H/32, M]).
+    // Execute one layer's NV FFN slice using quantized INT8 input.
+    // sc_row_major=false expects x_sc[H/32, M]; true expects coalesced row-major x_sc[M, H/32].
     // Copies inputs into cudaHostAlloc pinned buffer -> H2D -> fused GU+SiLU -> Down -> D2H -> y_out_f32[M, H].
     // Synchronous upon return so host caller can immediately signal KFD WAIT_REG_MEM.
     bool run_layer_i8(uint32_t layer_idx, int32_t M,
                       const int8_t* host_x_i8, const float* host_x_sc,
-                      float* host_y_f32, LayerTimingStats* stats = nullptr);
+                      float* host_y_f32, LayerTimingStats* stats = nullptr,
+                      bool sc_row_major = false);
 
     // Same as run_layer_i8, but writes y_out_f16[M, H] (uint16_t IEEE-754 FP16) for half D2H traffic.
     bool run_layer_i8_out_f16(uint32_t layer_idx, int32_t M,
                               const int8_t* host_x_i8, const float* host_x_sc,
-                              uint16_t* host_y_f16, LayerTimingStats* stats = nullptr);
+                              uint16_t* host_y_f16, LayerTimingStats* stats = nullptr,
+                              bool sc_row_major = false);
+
+    // Execute one layer's NV FFN slice using quantized INT8 input for arbitrary M (1..512).
+    // Automatically chunks M into <= max_batch slices and pipelines H2D / Compute / D2H
+    // across 3 non-blocking CUDA streams and 2 double-buffered pinned+device slots.
+    // sc_row_major=true expects host_x_sc[M, H/32]; false expects host_x_sc[H/32, M].
+    // out_f16=true writes uint16_t[M, H] to host_y; false writes float[M, H].
+    bool run_layer_i8_batched(uint32_t layer_idx, int32_t M,
+                              const int8_t* host_x_i8, const float* host_x_sc,
+                              bool sc_row_major, bool out_f16,
+                              void* host_y, LayerTimingStats* stats = nullptr);
 
     // Execute one layer's NV FFN slice using FP16 input x_f16[M, H] (used for batched prefill M=1..512).
     // Automatically chunks M into <= max_batch slices and pipelines H2D/compute/D2H.

@@ -146,6 +146,10 @@ GATE_WATCHED_PATHS: dict[str, tuple[str, ...]] = {
         "proofs/lean/StrataDualGpuHeteroProofs.lean",
         "tools/check_lean_proofs.py",
     ),
+    "hetero_2gpu_lean_proofs": (
+        "proofs/lean/StrataHetero2GpuProofs.lean",
+        "tools/check_lean_proofs.py",
+    ),
     "kfd_unified_bench_self_test": (
         "tools/kfd_unified_bench.py",
     ),
@@ -1685,6 +1689,28 @@ def run_dual_gpu_hetero_lean_proofs_gate(
     )
 
 
+def run_hetero_2gpu_lean_proofs_gate(
+    repo_root: Path, *, strict: bool = False, timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC
+) -> GateResult:
+    gate_id, name = "hetero_2gpu_lean_proofs", "Hetero 2-GPU FFN Split & Barrier Lean 4 Proofs"
+    checker = repo_root / "tools/check_lean_proofs.py"
+    proof = repo_root / "proofs/lean/StrataHetero2GpuProofs.lean"
+    if not proof.is_file():
+        return _missing_gate(gate_id, name, proof)
+    if not checker.is_file():
+        return _missing_gate(gate_id, name, checker)
+    cmd = [sys.executable, str(checker), str(proof), "--no-expected-check", "--json"]
+    rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
+    if err_code is not None:
+        return _exec_fail(gate_id, name, err_code, rc, elapsed_ms, cmd, stderr, {})
+    return _finalize_gate(
+        gate_id, name, rc, elapsed_ms, cmd,
+        "StrataHetero2GpuProofs.lean verified (34 theorems, 0 sorry/admit/axiom)" if rc == 0 else f"exit {rc}",
+        {}, [] if rc == 0 else [stderr.strip() or stdout.strip() or f"exit {rc}"],
+        fail_error_code="LEAN_CHECK_FAILED",
+    )
+
+
 def run_nextgen_static_parity_gate(
     repo_root: Path, *, strict: bool = False, timeout_sec: int = 30
 ) -> GateResult:
@@ -2224,6 +2250,7 @@ def run_all_gates(
         ("kfd_wave_abcd_ports_cpp", "KFD Wave A-D Ports C++23 Suite", lambda: run_kfd_wave_abcd_ports_cpp_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("kfd_wave_ports_lean_proofs", "KFD Wave A-D Lean 4 Proofs", lambda: run_kfd_wave_ports_lean_proofs_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("dual_gpu_hetero_lean_proofs", "Dual-GPU Hetero (gfx1101+sm_86) Lean 4 Proofs", lambda: run_dual_gpu_hetero_lean_proofs_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
+        ("hetero_2gpu_lean_proofs", "Hetero 2-GPU FFN Split & Barrier Lean 4 Proofs", lambda: run_hetero_2gpu_lean_proofs_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("nextgen_static_parity", "Next-Gen HIP & MuseReasoningGuard Static Parity", lambda: run_nextgen_static_parity_gate(resolved_root, strict=strict)),
         ("kfd_unified_bench_self_test", "KFD Unified Bench Self-Test", lambda: run_kfd_unified_bench_self_test_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("gen_hsaco_metadata_self_test", "HSACO Metadata Strict-gfx1101 Self-Test", lambda: run_gen_hsaco_metadata_self_test_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),

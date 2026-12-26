@@ -1,8 +1,18 @@
 # RX 7800 XT (`gfx1101`) Rejected & Neutral Experiments — SSOT Do-Not-Repeat Ledger
 
-**Branch:** `rx7800xt-opt` | **Base HEAD:** `377442e82`+ | **Updated:** 2026-12-25
+**Branch:** `rx7800xt-opt` | **Base HEAD:** `e9e6ec6ab`+ | **Updated:** 2026-12-26
 **Scope:** Canonical do-not-repeat ledger shared by Codex and AGY covering **W12–W22** and **Wave A–D** (plus pre-W12 critical traps from `docs/RX7800XT_MEASURED_LEDGER.md`).
 **Rule:** Do **not** re-enable, re-implement, or re-benchmark any entry below unless its **Reopen Condition** is explicitly met. Every figure traces to `docs/RX7800XT_MEASURED_LEDGER.md`, `docs/research/RX7800XT_RDNA3_PORTS_2026_12_24.md`, or `docs/bench-results/kfd-*/results.json`.
+
+---
+
+## 2026-12-26 — Heterogeneous 2-GPU (RX 7800 XT + RTX 3060) Hardware & Pipeline Traps
+
+| Track | Experiment / Configuration | Date | Observed Failure / Regression | Root Cause | Status | Reopen Condition |
+|---|---|---|---|---|---|---|
+| **2-GPU PCIe** | BIOS `PCIEX16_2` set to **Gen4 x4** (chipset slot + riser/card) | 2026-12-26 | `+2,063` PCIe replays in 200 KB DMA (`Replays Since Reset`), H2D stalled to `0.02–0.13 GB/s` | Signal integrity / replay storm on B650 chipset `PCIEX16_2` at 16 GT/s; Gen3 x4 holds **`+0` replays** & `3.19/3.38 GB/s` | **REJECTED / HARDWARE LIMIT** | Never re-enable Gen4 on `PCIEX16_2` without hardware replacement |
+| **2-GPU DMA** | `cudaHostRegister(posix_memalign, cudaHostRegisterMapped)` GPU zero-copy writes on RTX 3060 | 2026-12-26 | Triggered `nvidia.ko` kernel hung task / GPU reset (`100°C / 0 MHz` sensor dropout) | Direct mapped PCIe zero-copy writes from Ampere SMs over B650 chipset Gen3 x4 | **FORBIDDEN / REMOVED** | Always use `cudaHostAlloc(..., cudaHostAllocDefault)` + `cudaMemcpyAsync` |
+| **2-GPU Prefill** | Serial 1-stream `F16_F32` (`MT=2`, 8× `M=64` chunks, `20.45 MB/layer` PCIe) | 2026-12-26 | 2K prefill regressed **`779.6 → 556.3 tok/s` (`-21.9%`)** (`11.96 ms/l` NV vs `6.18 ms/l` AMD) | Unpipelined FP16 H2D + FP32 D2H (`6 B/elem`) stalled RX 7800 XT by `295–450 ms` | **SUPERSEDED** | Replaced by 3-stream double-buffered `I8RM_F16` + `MT=4` (`+18.8%` 2K / `+19.6%` 8K) |
 
 ---
 

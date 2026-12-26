@@ -50,6 +50,16 @@ struct alignas(8) Df2EmbdIq3sBatchedArgs {
     float    eps;
 };
 
+struct alignas(8) Df2EmbdQ4kBatchedArgs {
+    uint64_t d_tok_embd;
+    uint64_t d_tokens;
+    uint64_t d_out_f32;
+    int32_t  H;
+    int32_t  apply_embd_norm;
+    float    eps;
+};
+static_assert(sizeof(Df2EmbdQ4kBatchedArgs) == 40);
+
 struct alignas(8) Df2GemmWmmaQ4kArgs {
     uint64_t d_w;
     uint64_t d_x_f16;
@@ -281,13 +291,15 @@ public:
                          int32_t V,
                          int32_t H,
                          const std::string& df2_path,
-                         const RepackFn& repack_fn) {
+                         const RepackFn& repack_fn,
+                         uint32_t target_tok_embd_qt = 21u) {
         drv_ = &drv;
         main_cq_ = &main_cq_ring;
         slot_ = gtt_slot;
         gtt_va_ = gtt_gpu_va;
         target_out_w_va_ = target_out_w_va;
         target_tok_embd_va_ = target_tok_embd_va;
+        target_tok_embd_qt_ = target_tok_embd_qt;
         d_btaps_f16_va_ = d_btaps_f16_va;
         V_ = V;
         H_ = H;
@@ -404,6 +416,7 @@ public:
 
         // Resolve all DFlash-2 .hsaco kernels (all Wave32, 0 B scratch)
         const auto* k_embd      = reg.find("24embd_iq3s_batched_kernel");
+        const auto* k_embd_q4k  = reg.find("23embd_q4k_batched_kernel");
         const auto* k_rms_f16   = reg.find("26rmsnorm_batched_f16_kernelEPKfS4_PfPtif.kd");
         const auto* k_q4k       = reg.find("20gemm_wmma_q4k_kernelILi1ELb1ELb0ELb1ELi128E");
         const auto* k_q4k_qkv4  = reg.find("28gemm_wmma_q4k_qkv_m16_kernelILb1ELi4ELb0ELb0EEEv");
@@ -628,10 +641,17 @@ public:
         ib_draft_.emit_intra_chain_barrier();
         df2_prof_t0_ = dp_mark();
         uint32_t dp_cur = df2_prof_t0_;
-        // Embed M=16 ([anchor, mask..mask]) using Target's IQ3_S token_embd (NO weightless norm for DFlash-2!)
-        if (!HsacoRegistry::emit_kernel(
-            ib_draft_, arena, drv, *k_embd, kBlockSize, 1u, 1u, 256u, 1u, 1u,
-            Df2EmbdIq3sBatchedArgs{target_tok_embd_va, btoks_va, 0, 0, d_h, kBlockSize, H, /*apply_embd_norm=*/0, kEps})) return false;
+        // Embed M=16 ([anchor, mask..mask]) using Target's IQ3_S or Q4_K token_embd (NO weightless norm for DFlash-2!)
+        if (target_tok_embd_qt_ == 12u) {
+            if (!k_embd_q4k) { std::cerr << "[FAIL] Df2KfdEngine: missing 23embd_q4k_batched_kernel\n"; return false; }
+            if (!HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_embd_q4k, kBlockSize, 1u, 1u, 256u, 1u, 1u,
+                Df2EmbdQ4kBatchedArgs{target_tok_embd_va, btoks_va, d_h, H, /*apply_embd_norm=*/0, kEps})) return false;
+        } else {
+            if (!HsacoRegistry::emit_kernel(
+                ib_draft_, arena, drv, *k_embd, kBlockSize, 1u, 1u, 256u, 1u, 1u,
+                Df2EmbdIq3sBatchedArgs{target_tok_embd_va, btoks_va, 0, 0, d_h, kBlockSize, H, /*apply_embd_norm=*/0, kEps})) return false;
+        }
         ib_draft_.emit_intra_chain_barrier();
         // Layer 0 attn_norm -> d_norm, d_norm_f16
         if (!HsacoRegistry::emit_kernel(
@@ -955,6 +975,7 @@ private:
     uint64_t         gtt_va_{0};
     uint64_t         target_out_w_va_{0};
     uint64_t         target_tok_embd_va_{0};
+    uint32_t         target_tok_embd_qt_{21u};
     uint64_t         d_btaps_f16_va_{0};
     uint64_t         slab_sz_{0};
     double           repack_ms_{0.0};

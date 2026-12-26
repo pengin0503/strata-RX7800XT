@@ -4,6 +4,22 @@
 
 > **External references**: Performance-first external repository list (multi-GPU + RDNA3, incl. previously surveyed known references) is in [`docs/EXTERNAL_REFERENCES.md`](EXTERNAL_REFERENCES.md). Check it before surveying new external engines or kernels.
 
+## 2026-12-26 — Heterogeneous 28 GB 2-GPU (`RX 7800 XT` KFD + `RTX 3060` CUDA) & `Q4_K_M` (`15.77 GiB`) Status
+
+[Measured ledger](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261226) · [Rejected SSOT](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) · [Lean 4 Proofs](../proofs/lean/StrataHetero2GpuProofs.lean) (34/34 theorems, `0 sorry / 0 warnings`)
+
+- **Landed & verified on headless RX 7800 XT (`15,872 MiB`) + RTX 3060 (`12,157 MiB`, PCIe Gen3 x4, `+0` replays, `SWAP=(0,0)`):**
+  - **3-Stream Double-Buffered `I8RM_F16` + `MT=4` Prefill:** 2K `779.6 → 926.1 tok/s` (`+18.8%`, `k=26`), fresh 8K `795.9 → 952.2 tok/s` (`+19.6%`, `k=26`), `hetero_wait_nv = 0.074 ms`.
+  - **Zero-Extra-LDS (`32,768 B` strict) Coalesced 128B `mirror_q8` + Row-Major `mirror_scale` Verify16:** `post_attn_norm` `-50.4% to -52.0%`; `IQ3_S (k=17)` Verify16 **`36.68 → 35.69 ms/r` (`min = 34.00 ms/r`)**; `Q4_K_M (k=26)` Verify16 **`39.20 → 37.90 ms/r` (`min = 37.20 ms/r`)** — both `Argmax 16/16` exact & SILVER KLD (`max <= 0.00282`).
+  - **`Q4_K_M` (`15.77 GiB`) + DFlash-2 + 256K Uncompressed FP16 Global KV:** Q6_K Tile-8-SOA + Fused Q4_K GU+SiLU MMA (`cos >= 0.99999985`, `238–270 GB/s`), fits 100% in 28 GB VRAM (`15,376 + 6,663 MiB`), `15/15` Needle PASS (`IQ3_S` 4K/32K/256K 9/9 + `Q4_K_M` 4K/256K 6/6), coding up to **`212.51 tok/s` (`acc=10.00`)**.
+  - **Unified Bench & Desktop UI:** `--gpu2` / `--ffn-split-nv` in `tools/kfd_unified_bench.py`; `IQ3_S`/`Q4_K_M` quant dropdown + RTX 3060 2-GPU selector in `GlimmerLocalCard.tsx` / `glimmer-launcher.mjs` (`typecheck + build + 8/8 tests` PASS).
+- **Next (priority order on resume):**
+  1. **User Default Choice (`IQ3_S` vs `Q4_K_M` for Muse-Glimmer-1.5-30B):** Decide default quant (`Q4_K_M` wins coding/math/Japanese acceptance & weight precision; `IQ3_S` wins M=1 AR, 8K prefill `952 vs 736 tok/s`, and 256K decode `57.8 vs 39.7 tok/s`), and evaluate 28 GB VRAM allocation for larger models (e.g., Qwen4-35B-A3B + 11 GiB resident PLE).
+  2. **Push `Q4_K_M` Verify16 (`37.90 → ~33 ms/r`) & Prefill (`736 → 1,000+ tok/s`):** At `k=26`, `hetero_wait_nv` is still `5.94 ms/r` on `Q4_K_M` (`k=21..22` auto-tuning for `Q4_K_M` balances RX 7800 XT and RTX 3060 to hide that `5.9 ms`!), and `Q4_K` PF128 fused Gate+Up+SiLU on RX 7800 XT will eliminate `Q4_K_M`'s separate Gate/Up/SiLU prefill passes.
+  3. **Wire `--serve` HTTP/SSE into `strata-glimmer-kfd` (or route Desktop `strata-glimmer-kfd` serving):** Currently `strata-glimmer-kfd` runs CLI/bench while `strata-glimmer` (HIP) hosts `--serve`; adding lightweight `--serve` (with `/v1/status` exposing AMD + RTX 3060 VRAM & live DFlash-2 telemetry) completes 1-click Desktop App execution of the 28 GB 2-GPU KFD engine.
+  4. **Run `tools/kfd_unified_bench.py --gpu2 cuda` full 14-prompt 1-GPU vs 2-GPU baseline** and test `Muse-Glimmer-30B-DFlash2-Q8_0.gguf` (`2.76 GiB`) vs `INT4-Q4_K` (`1.75 GiB`) for higher speculative acceptance (coequal speed + quality).
+  5. **Keep Hardware & Safety Invariants:** Never re-enable Gen4 on `PCIEX16_2`; never use `cudaHostRegister(..., Mapped)` zero-copy GPU writes on RTX 3060; keep `STRATA_DRIVE_TEMP` unset, `SWAP=(0,0)`, `0 B` scratch, and `ΔKLD <= 0.006`.
+
 ## 2026-12-25 — Spend the remaining tree16 nodes on useful alternatives
 
 [History, sliced draft head and attention results](bench-results/kfd-history-vocabulary-20261225/README.md) · [Upstream survey](research/RX7800XT_KFD_UPSTREAM_PORTS_2026_12_25.md)

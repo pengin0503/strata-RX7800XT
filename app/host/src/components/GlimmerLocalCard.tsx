@@ -7,6 +7,20 @@ interface GlimmerLoraAsset {
   path: string;
 }
 
+interface GlimmerBaseModelAsset {
+  name: string;
+  path: string;
+  quant: string;
+  sizeGib: number;
+}
+
+interface SecondaryGpuInfo {
+  available: boolean;
+  name: string;
+  totalMib: number;
+  freeMib: number;
+}
+
 interface GlimmerLiveLora {
   index: number;
   path: string;
@@ -42,18 +56,22 @@ interface GlimmerStatusPayload {
   assets: {
     modelDir: string;
     baseModel: string;
+    baseModels?: GlimmerBaseModelAsset[];
     dflashModel: string;
     loras: GlimmerLoraAsset[];
   };
+  secondaryGpu?: SecondaryGpuInfo | null;
   live: GlimmerLiveStatus | null;
   lastError: string;
 }
 
+type Gpu2Mode = 'auto' | 'cuda' | 'off';
+
 const CTX_OPTIONS = [
-  { label: '256K (Q8_0 Global KV)', value: 262144 },
-  { label: '128K (Q8_0 Global KV)', value: 131072 },
-  { label: '64K (Q8_0 Global KV)', value: 65536 },
-  { label: '32K (FP16 KV)', value: 32768 },
+  { label: '256K', value: 262144 },
+  { label: '128K', value: 131072 },
+  { label: '64K', value: 65536 },
+  { label: '32K', value: 32768 },
 ];
 
 export function GlimmerLocalCard() {
@@ -61,6 +79,8 @@ export function GlimmerLocalCard() {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [ctx, setCtx] = useState(262144);
+  const [modelPath, setModelPath] = useState('');
+  const [gpu2, setGpu2] = useState<Gpu2Mode>('auto');
   const [dflash2, setDflash2] = useState(true);
   const [reasoningGuard, setReasoningGuard] = useState(true);
   const [selectedLoras, setSelectedLoras] = useState<Record<string, number>>({});
@@ -82,6 +102,9 @@ export function GlimmerLocalCard() {
       const data = await api.get<GlimmerStatusPayload>('/api/glimmer/status', signal);
       if (!mountedRef.current || signal?.aborted) return;
       setSt(data);
+      if (data.assets?.baseModel) {
+        setModelPath(prev => prev || data.assets.baseModel);
+      }
       if (data.lastError) setErr(data.lastError);
     } catch {
       // ignore when endpoint is unavailable in isolated unit tests
@@ -129,6 +152,8 @@ export function GlimmerLocalCard() {
       const loras = Object.entries(selectedLoras).map(([path, scale]) => ({ path, scale }));
       const data = await api.post<GlimmerStatusPayload>('/api/glimmer/start', {
         ctx,
+        modelPath: modelPath || st?.assets.baseModel || undefined,
+        gpu2,
         dflash2,
         reasoningGuard,
         loras,
@@ -179,7 +204,11 @@ export function GlimmerLocalCard() {
     >
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
         <div>
-          <strong style={{ fontSize: '15px' }}>Muse Glimmer 1.5-30B (Local RX 7800 XT)</strong>
+          <strong style={{ fontSize: '15px' }}>
+            {st.secondaryGpu?.available
+              ? 'Muse Glimmer 1.5-30B (28 GB Dual-GPU: RX 7800 XT + RTX 3060)'
+              : 'Muse Glimmer 1.5-30B (Local RX 7800 XT)'}
+          </strong>
           <p className="xs muted" style={{ margin: '2px 0 0' }}>
             {st.running && st.live ? (() => {
               const hasVram = Number.isFinite(st.live.vram_total_mib) && Number.isFinite(st.live.vram_free_mib);
@@ -198,7 +227,7 @@ export function GlimmerLocalCard() {
               if (typeof st.live.prefix_hit_rate === 'number' && Number.isFinite(st.live.prefix_hit_rate)) parts.push(`Prefix hit ${(st.live.prefix_hit_rate * 100).toFixed(0)}%`);
               return parts.join(' · ');
             })()
-              : `Stopped · Ready to launch (DFlash-2 + Q8_0 KV + LoRA stacking${st.kfdBinExists ? ' · KFD binary detected' : ''})`}
+              : `Stopped · Ready to launch (DFlash-2 + ${st.secondaryGpu?.available ? `256K FP16 KV · 2nd GPU ${st.secondaryGpu.name} ${(st.secondaryGpu.freeMib / 1024).toFixed(1)}/${(st.secondaryGpu.totalMib / 1024).toFixed(1)} GiB` : 'Q8_0 KV'} + LoRA stacking${st.kfdBinExists ? ' · KFD binary detected' : ''})`}
           </p>
         </div>
         <div style={{ display: 'flex', gap: '8px' }}>
@@ -217,6 +246,48 @@ export function GlimmerLocalCard() {
       {!st.running ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
+            {st.assets.baseModels && st.assets.baseModels.length > 0 ? (
+              <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <span>Quant:</span>
+                <select
+                  value={modelPath || st.assets.baseModel}
+                  onChange={e => setModelPath(e.target.value)}
+                  style={{
+                    background: 'var(--st-bg, #111)',
+                    color: 'inherit',
+                    border: '1px solid var(--st-border, rgba(255,255,255,0.16))',
+                    borderRadius: '6px',
+                    padding: '4px 8px',
+                  }}
+                >
+                  {st.assets.baseModels.map(m => (
+                    <option key={m.path} value={m.path}>
+                      {m.quant} ({m.sizeGib > 0 ? `${m.sizeGib.toFixed(2)} GiB` : m.name})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            {st.secondaryGpu?.available ? (
+              <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <span>2nd GPU:</span>
+                <select
+                  value={gpu2}
+                  onChange={e => setGpu2(e.target.value as Gpu2Mode)}
+                  style={{
+                    background: 'var(--st-bg, #111)',
+                    color: 'inherit',
+                    border: '1px solid var(--st-border, rgba(255,255,255,0.16))',
+                    borderRadius: '6px',
+                    padding: '4px 8px',
+                  }}
+                >
+                  <option value="auto">Auto · 28 GB Dual-GPU ({st.secondaryGpu.name})</option>
+                  <option value="cuda">Force CUDA 2-GPU FFN Split</option>
+                  <option value="off">Off · Single RX 7800 XT (16 GB)</option>
+                </select>
+              </label>
+            ) : null}
             <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
               <span>Context:</span>
               <select
@@ -231,7 +302,11 @@ export function GlimmerLocalCard() {
                 }}
               >
                 {CTX_OPTIONS.map(o => (
-                  <option key={o.value} value={o.value}>{o.label}</option>
+                  <option key={o.value} value={o.value}>
+                    {o.label} ({st.secondaryGpu?.available && gpu2 !== 'off'
+                      ? 'FP16 Uncompressed KV · 2-GPU'
+                      : o.value <= 32768 ? 'FP16 KV' : 'Q8_0 Global KV'})
+                  </option>
                 ))}
               </select>
             </label>

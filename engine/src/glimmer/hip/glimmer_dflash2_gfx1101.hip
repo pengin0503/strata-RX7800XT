@@ -3614,7 +3614,7 @@ post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel(
     int8_t* __restrict__ mirror_q8,
     float* __restrict__ mirror_scale,
     int M, int H, float eps_post, float eps_next) {
-  if (H <= 0 || H > 8160) return;
+  if (H <= 0 || H > 7904 || (H & 31) != 0) return;
   const int m = blockIdx.x;
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -3726,7 +3726,9 @@ post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel(
   const float inv2 = s_red[0];
 
   const int nb32 = H >> 5;
-  for (int blk = warp; blk < nb32; blk += 32) {
+  uint8_t my_q[8];
+  int it_q = 0;
+  for (int blk = warp; blk < nb32; blk += 32, ++it_q) {
     const int idx = blk * 32 + lane;
     const float y = s_nr[idx] * inv2 * (w_next ? w_next[idx] : 1.0f);
     if (n32) n32[idx] = y;
@@ -3743,11 +3745,31 @@ post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel(
     q = q < -127 ? -127 : (q > 127 ? 127 : q);
     const int8_t q8 = static_cast<int8_t>(q);
     nq8[idx] = q8;
-    if (mq8) mq8[idx] = q8;
+    if (mq8) my_q[it_q] = static_cast<uint8_t>(q8);
     if (lane == 0) {
-      const size_t sc_idx = static_cast<size_t>(blk) * M + m;
-      norm_scale[sc_idx] = d;
-      if (mirror_scale) mirror_scale[sc_idx] = d;
+      norm_scale[static_cast<size_t>(blk) * M + m] = d;
+      if (mirror_scale) s_nr[H + blk] = d;
+    }
+  }
+  // Zero-extra-LDS (32,768 B exact) coalesced 128 B/wave GTT PCIe write-combining bursts:
+  //   - Reuse dead s_nr bytes [0..H) for s_q8 (strictly disjoint from scales at bytes [4H..4(H+nb32))).
+  //   - Burst-write mirror_q8[m, 0..H-1] as uint32_t and mirror_scale[m, 0..nb32-1] row-major.
+  if (mq8 || mirror_scale) {
+    __syncthreads();
+    if (mq8) {
+      uint8_t* s_q8 = reinterpret_cast<uint8_t*>(s_nr);
+      int it_w = 0;
+      for (int blk = warp; blk < nb32; blk += 32, ++it_w) {
+        s_q8[blk * 32 + lane] = my_q[it_w];
+      }
+      __syncthreads();
+      const uint32_t* sq4 = reinterpret_cast<const uint32_t*>(s_q8);
+      uint32_t* mq4 = reinterpret_cast<uint32_t*>(mq8);
+      if (tid < H4) mq4[tid] = sq4[tid];
+      if (i1 < H4)  mq4[i1]  = sq4[i1];
+    }
+    if (mirror_scale && tid < nb32) {
+      mirror_scale[static_cast<size_t>(m) * nb32 + tid] = s_nr[H + tid];
     }
   }
 }
@@ -3763,28 +3785,38 @@ template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_ke
     float*, uint16_t*, int8_t*, float*, int8_t*, float*, int, int, float, float);
 
 // Heterogeneous 2-GPU Batched Prefill FP16 post-norm + next-norm (256 threads, 0 B scratch)
+// Supports FP32 or FP16 RTX 3060 FFN partial reduction (ext_sub_f32 / ext_sub_f16)
+// and coalesced INT8 + row-major [M, H/32] scale GTT mirror (mirror_q8 / mirror_scale)
+// to cut PCIe Gen3 x4 H2D+D2H traffic in half during M=64..512 batched prefill.
 __global__ void __launch_bounds__(256)
 post_norm_res_next_norm_batched_f16_hetero_kernel(
     float* __restrict__ res,
     const float* __restrict__ sub,
     const float* __restrict__ ext_sub_f32,
+    const uint16_t* __restrict__ ext_sub_f16,
     const float* __restrict__ w_post,
     const float* __restrict__ w_next,
     float* __restrict__ norm_f32,
     uint16_t* __restrict__ norm_f16,
     uint16_t* __restrict__ mirror_f16,
+    int8_t* __restrict__ mirror_q8,
+    float* __restrict__ mirror_scale,
     int H, float eps_post, float eps_next) {
-  if (H <= 0 || (H & 3) != 0 || (H >> 2) > 2048) return;
+  if (H <= 0 || (H & 31) != 0 || (H >> 2) > 2048) return;
   const int m = blockIdx.x;
   const int tid = threadIdx.x;
   const size_t row_off = static_cast<size_t>(m) * H;
   float* r_row = res + row_off;
   const float* s_row = sub + row_off;
   const float4* s4 = reinterpret_cast<const float4*>(s_row);
-  const float4* ext4 = ext_sub_f32 ? reinterpret_cast<const float4*>(ext_sub_f32 + row_off) : nullptr;
+  const float4* ext32_4 = ext_sub_f32 ? reinterpret_cast<const float4*>(ext_sub_f32 + row_off) : nullptr;
+  const uint2*  ext16_2 = ext_sub_f16 ? reinterpret_cast<const uint2*>(ext_sub_f16 + row_off) : nullptr;
   float4* n32_4 = norm_f32 ? reinterpret_cast<float4*>(norm_f32 + row_off) : nullptr;
   uint2*  n16_2 = norm_f16 ? reinterpret_cast<uint2*>(norm_f16 + row_off) : nullptr;
   uint2*  m16_2 = mirror_f16 ? reinterpret_cast<uint2*>(mirror_f16 + row_off) : nullptr;
+  uint32_t* mq8_4 = mirror_q8 ? reinterpret_cast<uint32_t*>(mirror_q8 + row_off) : nullptr;
+  const int nb32 = H >> 5;
+  float* ms_row = mirror_scale ? (mirror_scale + static_cast<size_t>(m) * nb32) : nullptr;
 
   __shared__ float s_red[32];
   const int H4 = H >> 2;
@@ -3795,9 +3827,17 @@ post_norm_res_next_norm_batched_f16_hetero_kernel(
     const int i = tid + k * 256;
     if (i < H4) {
       float4 v = s4[i];
-      if (ext4) {
-        const float4 e = ext4[i];
+      if (ext32_4) {
+        const float4 e = ext32_4[i];
         v.x += e.x; v.y += e.y; v.z += e.z; v.w += e.w;
+      } else if (ext16_2) {
+        const uint2 u = ext16_2[i];
+        const __half2 h0 = *reinterpret_cast<const __half2*>(&u.x);
+        const __half2 h1 = *reinterpret_cast<const __half2*>(&u.y);
+        v.x += __half2float(__low2half(h0));
+        v.y += __half2float(__high2half(h0));
+        v.z += __half2float(__low2half(h1));
+        v.w += __half2float(__high2half(h1));
       }
       reg[k] = v;
       ss1 = fmaf(v.x, v.x, ss1);
@@ -3866,14 +3906,37 @@ post_norm_res_next_norm_batched_f16_hetero_kernel(
       const float4 y = make_float4(rv.x * inv2 * wn.x, rv.y * inv2 * wn.y,
                                    rv.z * inv2 * wn.z, rv.w * inv2 * wn.w);
       if (n32_4) n32_4[i] = y;
-      if (n16_2 || m16_2) {
+      if (n16_2 || m16_2 || mq8_4) {
         const __half2 h0 = __floats2half2_rn(y.x, y.y);
         const __half2 h1 = __floats2half2_rn(y.z, y.w);
-        uint2 u;
-        u.x = *reinterpret_cast<const uint32_t*>(&h0);
-        u.y = *reinterpret_cast<const uint32_t*>(&h1);
-        if (n16_2) n16_2[i] = u;
-        if (m16_2) m16_2[i] = u;
+        if (n16_2 || m16_2) {
+          uint2 u;
+          u.x = *reinterpret_cast<const uint32_t*>(&h0);
+          u.y = *reinterpret_cast<const uint32_t*>(&h1);
+          if (n16_2) n16_2[i] = u;
+          if (m16_2) m16_2[i] = u;
+        }
+        if (mq8_4) {
+          const float fx = __half2float(__low2half(h0));
+          const float fy = __half2float(__high2half(h0));
+          const float fz = __half2float(__low2half(h1));
+          const float fw = __half2float(__high2half(h1));
+          float amax = fmaxf(fmaxf(fabsf(fx), fabsf(fy)), fmaxf(fabsf(fz), fabsf(fw)));
+          amax = fmaxf(amax, __shfl_xor(amax, 4, 8));
+          amax = fmaxf(amax, __shfl_xor(amax, 2, 8));
+          amax = fmaxf(amax, __shfl_xor(amax, 1, 8));
+          const float d  = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+          const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+          auto qclamp = [&](float v) -> uint32_t {
+            int q = __float2int_rn(v * id);
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
+          };
+          mq8_4[i] = qclamp(fx) | (qclamp(fy) << 8) | (qclamp(fz) << 16) | (qclamp(fw) << 24);
+          if ((tid & 7) == 0 && ms_row) {
+            ms_row[i >> 3] = d;
+          }
+        }
       }
     }
   }

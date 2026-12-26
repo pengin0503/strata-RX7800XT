@@ -146,6 +146,11 @@ def parse_stats(stdout: str) -> dict[str, Any]:
                 draft_ms=float(m.group(3)),
                 verify_ms=float(m.group(4)),
             )
+        elif m := re.search(r"amd_vram=([\d.]+)\s+MiB\s*\|\s*nv_vram=([\d.]+)\s+MiB", line):
+            out.update(
+                hetero_amd_vram_mib=float(m.group(1)),
+                hetero_nv_vram_mib=float(m.group(2)),
+            )
     body = stdout[marker.end():].removesuffix("\n")
     out["output_sha256"] = hashlib.sha256(body.encode("utf-8")).hexdigest()
     out["output_text"] = body
@@ -282,6 +287,8 @@ def build_report(
     shortlist: int,
     hashes: dict[str, Any],
     kv_2bit: bool = False,
+    gpu2: str = "off",
+    ffn_split_nv: int = 0,
     fixed_runs: list[dict[str, Any]],
     chat_runs: list[dict[str, Any]],
     needle_runs: list[dict[str, Any]],
@@ -299,6 +306,8 @@ def build_report(
         "ctx": ctx,
         "shortlist": shortlist,
         "kv_2bit": kv_2bit,
+        "gpu2": gpu2,
+        "ffn_split_nv": ffn_split_nv,
         "hashes": hashes,
         "fixed": fixed_runs,
         "fixed_aggregate": aggregate_rates(fixed_runs),
@@ -394,6 +403,8 @@ def run_self_test() -> int:
         shortlist=49152,
         hashes={"model": EXPECTED_TARGET_SHA256, "draft_model": EXPECTED_DRAFT_SHA256},
         kv_2bit=True,
+        gpu2="cuda",
+        ffn_split_nv=26,
         fixed_runs=good_runs,
         chat_runs=[],
         needle_runs=[],
@@ -402,7 +413,10 @@ def run_self_test() -> int:
         baseline_mismatches=[],
     )
     assert rep_w3["variant"] == "prefill64" and rep_w3["dflash2"] == "tree32" and rep_w3["kv_2bit"] is True
-    print("[PASS] kfd_unified_bench.py --self-test (SHA-256, KL, aggregate_rates, VRAM/swap/hash/KL + Wave3 flags)")
+    assert rep_w3["gpu2"] == "cuda" and rep_w3["ffn_split_nv"] == 26
+    ps = parse_stats("[HETERO 2GPU STATS] amd_vram=12911.7 MiB | nv_vram=1851.5 MiB\nOutput: ok\n")
+    assert ps["hetero_amd_vram_mib"] == 12911.7 and ps["hetero_nv_vram_mib"] == 1851.5
+    print("[PASS] kfd_unified_bench.py --self-test (SHA-256, KL, aggregate_rates, VRAM/swap/hash/KL + Wave3 + 2GPU flags)")
     return 0
 
 
@@ -423,6 +437,9 @@ def main() -> int:
     ap.add_argument("--variant", default="default", choices=["default", "prefill1", "prefill16", "prefill32", "prefill64"])
     ap.add_argument("--dflash2", default="tree", choices=["off", "on", "tree", "tree-chain", "tree32"])
     ap.add_argument("--kv-2bit", action="store_true", help="Enable Wave D 2-bit global KV cache mode")
+    ap.add_argument("--gpu2", default="off", choices=["off", "cuda", "auto"], help="Heterogeneous 2nd GPU mode (RTX 3060 sm_86)")
+    ap.add_argument("--ffn-split-nv", type=int, default=0, help="FFN intermediate 256-blocks to offload to RTX 3060 (0=auto)")
+    ap.add_argument("--gpu2-fp32-d2h", action="store_true", help="Use exact FP32 D2H instead of FP16 D2H on --gpu2")
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--shortlist", type=int, default=49152)
     ap.add_argument("--card", default="card1")
@@ -461,6 +478,12 @@ def main() -> int:
     variant_flags = [] if args.variant == "default" else [f"--{args.variant}"]
     if args.kv_2bit:
         variant_flags.append("--kv-2bit")
+    if args.gpu2 != "off":
+        variant_flags.extend(["--gpu2", args.gpu2])
+    if args.ffn_split_nv > 0:
+        variant_flags.extend(["--ffn-split-nv", str(args.ffn_split_nv)])
+    if args.gpu2_fp32_d2h:
+        variant_flags.append("--gpu2-fp32-d2h")
     fixed_prompts, chat_prompts = load_prompt_suites(args.depth_json)
     env = os.environ.copy()
 
@@ -535,7 +558,8 @@ def main() -> int:
 
     report = build_report(
         variant=args.variant, dflash2=args.dflash2, ctx=args.ctx, shortlist=args.shortlist,
-        kv_2bit=args.kv_2bit, hashes=hashes, fixed_runs=fixed_runs, chat_runs=chat_runs,
+        kv_2bit=args.kv_2bit, gpu2=args.gpu2, ffn_split_nv=args.ffn_split_nv,
+        hashes=hashes, fixed_runs=fixed_runs, chat_runs=chat_runs,
         needle_runs=needle_runs, wrap_runs=wrap_runs, kl_results=kl_results,
         baseline_mismatches=baseline_mismatches, max_vram_mib=args.max_vram_mib,
     )

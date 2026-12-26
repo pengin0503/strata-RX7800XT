@@ -139,6 +139,31 @@ static void dequant_row_host(const uint8_t* row_ptr, uint32_t qt, int K, float* 
                 }
             }
         }
+    } else if (qt == kGgmlQ6K) {
+        for (int kb = 0; kb < nb; ++kb) {
+            const uint8_t* blk = row_ptr + kb * 210;
+            const uint8_t* ql  = blk;
+            const uint8_t* qh  = blk + 128;
+            const int8_t*  sc  = reinterpret_cast<const int8_t*>(blk + 192);
+            uint16_t d_bits; std::memcpy(&d_bits, blk + 208, 2);
+            const float d = f16_to_f32(d_bits);
+            for (int n = 0; n < 2; ++n) {
+                const uint8_t* ql_n = ql + n * 64;
+                const uint8_t* qh_n = qh + n * 32;
+                const int8_t*  sc_n = sc + n * 8;
+                for (int l = 0; l < 32; ++l) {
+                    const int is = l / 16;
+                    const int q1 = static_cast<int>((ql_n[l + 0]  & 0x0Fu) | (((qh_n[l] >> 0) & 3u) << 4)) - 32;
+                    const int q2 = static_cast<int>((ql_n[l + 32] & 0x0Fu) | (((qh_n[l] >> 2) & 3u) << 4)) - 32;
+                    const int q3 = static_cast<int>((ql_n[l + 0]  >> 4)    | (((qh_n[l] >> 4) & 3u) << 4)) - 32;
+                    const int q4 = static_cast<int>((ql_n[l + 32] >> 4)    | (((qh_n[l] >> 6) & 3u) << 4)) - 32;
+                    out[kb * 256 + n * 128 + l + 0]  = d * static_cast<float>(sc_n[is + 0]) * static_cast<float>(q1);
+                    out[kb * 256 + n * 128 + l + 32] = d * static_cast<float>(sc_n[is + 2]) * static_cast<float>(q2);
+                    out[kb * 256 + n * 128 + l + 64] = d * static_cast<float>(sc_n[is + 4]) * static_cast<float>(q3);
+                    out[kb * 256 + n * 128 + l + 96] = d * static_cast<float>(sc_n[is + 6]) * static_cast<float>(q4);
+                }
+            }
+        }
     }
 }
 
@@ -365,9 +390,9 @@ int main(int argc, char** argv) {
         }
     };
 
-    // 1. Exact CPU FP32 parity check across ALL 4 quant combos for M=1 and M=16!
+    // 1. Exact CPU FP32 parity check across ALL quant combos for M=1, 16, 32, 64!
     std::cout << "\n=== 1. EXACT CPU FP32 PARITY CHECK (REAL WEIGHTS) ===\n";
-    for (int M : {1, 16}) {
+    for (int M : {1, 16, 32, 64}) {
         std::vector<int8_t> xi8; std::vector<float> xsc; std::vector<uint16_t> xf16;
         make_inputs(M, xi8, xsc, xf16);
         std::vector<float> y_gpu(static_cast<size_t>(M) * H, 0.0f);

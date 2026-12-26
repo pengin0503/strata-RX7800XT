@@ -78,11 +78,14 @@ struct alignas(8) PostNormResNextNormBatchedF16HeteroArgs {
     uint64_t d_res;
     uint64_t d_sub;
     uint64_t d_ext_sub_f32;
+    uint64_t d_ext_sub_f16;
     uint64_t d_w_post;
     uint64_t d_w_next;
     uint64_t d_norm_f32;
     uint64_t d_norm_f16;
     uint64_t d_mirror_f16;
+    uint64_t d_mirror_q8;
+    uint64_t d_mirror_scale;
     int32_t  H;
     float    eps_post;
     float    eps_next;
@@ -217,8 +220,10 @@ static_assert(sizeof(GttHeteroSyncBlock) == 8192);
 
 enum class HeteroStepMode : uint8_t {
     I8_F32  = 0, // M=1 decode / M<=32 verify with exact FP32 D2H
-    I8_F16  = 1, // M=16/32 verify with FP16 D2H (half PCIe traffic)
-    F16_F32 = 2, // Batched prefill (M=32..512) with FP16 H2D and FP32 D2H
+    I8_F16   = 1, // M=16/32 verify with FP16 D2H (half PCIe traffic)
+    F16_F32  = 2, // Batched prefill (M=32..512) with FP16 H2D and FP32 D2H
+    I8RM_F16 = 3, // Batched prefill (M=64..512): INT8 + row-major [M, H/32] scale H2D, FP16 D2H (3-stream pipelined)
+    I8RM_F32 = 4, // Batched prefill (M=64..512): INT8 + row-major [M, H/32] scale H2D, FP32 D2H (3-stream pipelined)
 };
 
 struct HeteroGttLayout {
@@ -240,11 +245,12 @@ struct HeteroGttLayout {
             return p;
         };
         L.off_sync = alloc(sizeof(GttHeteroSyncBlock));
-        const uint64_t xi8_b  = static_cast<uint64_t>(max_i8_m) * static_cast<uint64_t>(H) * sizeof(int8_t);
-        const uint64_t xsc_b  = static_cast<uint64_t>(max_i8_m) * static_cast<uint64_t>(H >> 5) * sizeof(float);
+        const uint64_t max_m  = static_cast<uint64_t>(max_pf_m > max_i8_m ? max_pf_m : max_i8_m);
+        const uint64_t xi8_b  = max_m * static_cast<uint64_t>(H) * sizeof(int8_t);
+        const uint64_t xsc_b  = max_m * static_cast<uint64_t>(H >> 5) * sizeof(float);
         const uint64_t xf16_b = static_cast<uint64_t>(max_pf_m) * static_cast<uint64_t>(H) * sizeof(uint16_t);
         const uint64_t yf32_b = static_cast<uint64_t>(max_pf_m) * static_cast<uint64_t>(H) * sizeof(float);
-        const uint64_t yf16_b = static_cast<uint64_t>(max_i8_m) * static_cast<uint64_t>(H) * sizeof(uint16_t);
+        const uint64_t yf16_b = max_m * static_cast<uint64_t>(H) * sizeof(uint16_t);
         for (int s = 0; s < 2; ++s) {
             L.off_x_i8[s]  = alloc(xi8_b);
             L.off_x_sc[s]  = alloc(xsc_b);
@@ -458,12 +464,22 @@ private:
                     const auto* xi8 = reinterpret_cast<const int8_t*>(base + layout_.off_x_i8[s]);
                     const auto* xsc = reinterpret_cast<const float*>(base + layout_.off_x_sc[s]);
                     auto*       yf  = reinterpret_cast<float*>(base + layout_.off_y_f32[s]);
-                    ok = cuda_eng_.run_layer_i8(l, M, xi8, xsc, yf);
+                    ok = cuda_eng_.run_layer_i8(l, M, xi8, xsc, yf, nullptr, /*sc_row_major=*/true);
                 } else if (mode == HeteroStepMode::I8_F16) {
                     const auto* xi8 = reinterpret_cast<const int8_t*>(base + layout_.off_x_i8[s]);
                     const auto* xsc = reinterpret_cast<const float*>(base + layout_.off_x_sc[s]);
                     auto*       yh  = reinterpret_cast<uint16_t*>(base + layout_.off_y_f16[s]);
-                    ok = cuda_eng_.run_layer_i8_out_f16(l, M, xi8, xsc, yh);
+                    ok = cuda_eng_.run_layer_i8_out_f16(l, M, xi8, xsc, yh, nullptr, /*sc_row_major=*/true);
+                } else if (mode == HeteroStepMode::I8RM_F16) {
+                    const auto* xi8 = reinterpret_cast<const int8_t*>(base + layout_.off_x_i8[s]);
+                    const auto* xsc = reinterpret_cast<const float*>(base + layout_.off_x_sc[s]);
+                    auto*       yh  = reinterpret_cast<uint16_t*>(base + layout_.off_y_f16[s]);
+                    ok = cuda_eng_.run_layer_i8_batched(l, M, xi8, xsc, /*sc_row_major=*/true, /*out_f16=*/true, yh);
+                } else if (mode == HeteroStepMode::I8RM_F32) {
+                    const auto* xi8 = reinterpret_cast<const int8_t*>(base + layout_.off_x_i8[s]);
+                    const auto* xsc = reinterpret_cast<const float*>(base + layout_.off_x_sc[s]);
+                    auto*       yf  = reinterpret_cast<float*>(base + layout_.off_y_f32[s]);
+                    ok = cuda_eng_.run_layer_i8_batched(l, M, xi8, xsc, /*sc_row_major=*/true, /*out_f16=*/false, yf);
                 } else {
                     const auto* xf16 = reinterpret_cast<const uint16_t*>(base + layout_.off_x_f16[s]);
                     auto*       yf   = reinterpret_cast<float*>(base + layout_.off_y_f32[s]);

@@ -128,13 +128,20 @@ test('discoverGlimmerAssets prefers KLDQ-v4 MCKP-IQ3_S base model and v1.5 DFlas
   try {
     mkdirSync(join(dir, 'KLDQ-v4'), { recursive: true });
     const kldqPath = join(dir, 'KLDQ-v4', 'Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf');
+    const q4kmPath = join(dir, 'KLDQ-v4', 'Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-Q4_K_M.gguf');
     const dfPath = join(dir, 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf');
     const loraPath = join(dir, 'Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf');
     writeFileSync(kldqPath, 'stub');
+    writeFileSync(q4kmPath, 'stub');
     writeFileSync(dfPath, 'stub');
     writeFileSync(loraPath, 'stub');
     const assets = discoverGlimmerAssets(dir);
     assert.equal(assets.baseModel, kldqPath);
+    assert.equal(assets.baseModels.length, 2);
+    assert.equal(assets.baseModels[0].path, kldqPath);
+    assert.equal(assets.baseModels[0].quant, 'IQ3_S');
+    assert.equal(assets.baseModels[1].path, q4kmPath);
+    assert.equal(assets.baseModels[1].quant, 'Q4_K_M');
     assert.equal(assets.dflashModel, dfPath);
     assert.equal(assets.loras.length, 1);
     assert.equal(assets.loras[0].path, loraPath);

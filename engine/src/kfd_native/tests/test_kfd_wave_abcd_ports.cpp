@@ -2,6 +2,7 @@
 // Zero HIP, Zero ROCr linkage — tests production headers directly on CPU-only Linux hosts.
 
 #include "../glimmer/hip/glimmer_verify_w2_gfx1101.hpp"
+#include "../glimmer/hip/glimmer_kv_slot.hpp"
 #include "../glimmer/hip/glimmer_suffix_frontier.hpp"
 #include "kfd_df2_wave_bc.hpp"
 #include "kfd_global_kv_2bit.hpp"
@@ -626,6 +627,20 @@ void test_wave_c_adaptive_tree_and_arbitrator() {
 // 6. Wave D 1M 2-bit OSKAR/KIVI Global KV pack/unpack, FWHT-128 orthogonality & 15,872 MiB budget
 void test_wave_d_2bit_global_kv() {
     using namespace strata::kfd::kv2bit;
+    // The compressed stream passes -1, including before the first eviction.
+    // Verify all wraps against the sink and recent-ring geometry of both codecs.
+    constexpr int sink = OskarKivi2BitConfig::kSinkTokens;
+    constexpr int recent = OskarKivi2BitConfig::kRecentTokens;
+    static_assert(glimmer_tree_store_slot(0, 0, -1) == 0);
+    static_assert(glimmer_tree_store_slot(2111, 0, -1) == 2111);
+    static_assert(glimmer_tree_store_slot(2112, 0, -1) == 64);
+    static_assert(glimmer_tree_store_slot(2112, 0, 2112) == -1);
+    static_assert(glimmer_tree_store_slot(2112, 1, 2112) == 0);
+    static_assert(glimmer_tree_store_slot(42, 1, 0) == -1);
+    for (int pos = 0; pos < int(OskarKivi2BitConfig::kMaxCtx); ++pos) {
+        const int expected = pos < sink ? pos : sink + (pos - sink) % recent;
+        KFD_CHECK(glimmer_tree_store_slot(pos, 0, -1) == expected);
+    }
     static_assert(GlobalKvPool2BitLayout::kTotal13LBytes == 1987095552ull);
     static_assert(GlobalKvPool2BitLayout::kPerKvBytes % 256ull == 0ull);
     static_assert(

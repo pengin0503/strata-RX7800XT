@@ -6372,8 +6372,8 @@ __global__ void __launch_bounds__(32) tree_kv_compact_accepted_kernel(
   const int base_pos = d_pos_ptr ? *d_pos_ptr : base_pos_arg;
   const int src_slot = tree_kv_base + d_accepted_nodes[i];
   const int dst_pos = base_pos + i;
-  const int dst_slot = is_swa ? (dst_pos % kv_cap) : glimmer_global_store_slot(dst_pos, kv_cap);
-  if (!is_swa && dst_slot >= kv_cap) return;
+  const int dst_slot = glimmer_tree_store_slot(dst_pos, is_swa, kv_cap);
+  if (dst_slot < 0) return;
 
   const size_t src_off = (static_cast<size_t>(src_slot) * n_kv_heads + hd) * 128ULL + lane * 4;
   const size_t dst_off = (static_cast<size_t>(dst_slot) * n_kv_heads + hd) * 128ULL + lane * 4;

@@ -36,8 +36,9 @@ def parse_simple_yaml_kernels(yaml_text: str) -> list[dict]:
             if cur is not None:
                 kernels.append(cur)
             cur = {"explicit_args": [], "has_hidden_args": False}
-            in_args = False
             kv = line.split("- ", 1)[1]
+            # llvm-readobj normally starts a kernel with "- .args:".
+            in_args = kv.strip() == ".args:"
             if ":" in kv:
                 k, v = kv.split(":", 1)
                 cur[k.strip()] = v.strip().strip("'\"")
@@ -76,23 +77,31 @@ def extract_kernels(llvm_readobj: str, hsaco: pathlib.Path) -> list[dict]:
     out = subprocess.check_output([llvm_readobj, "--notes", str(hsaco)], text=True)
     m = re.search(r"(---\s*\namdhsa\.kernels:.*?\n\.\.\.)", out, re.DOTALL)
     if not m:
-        return []
-    parsed = parse_simple_yaml_kernels(m.group(1))
+        raise ValueError(f"{hsaco}: no complete AMDHSA kernel metadata note")
+    metadata = m.group(1)
+    if not re.search(r"""^amdhsa\.target:\s*['"]?amdgcn-amd-amdhsa--gfx1101(?:[:'"\s]|$)""",
+                     metadata, re.MULTILINE):
+        raise ValueError(f"{hsaco}: missing or incompatible gfx1101 target")
+    parsed = parse_simple_yaml_kernels(metadata)
+    if not parsed:
+        raise ValueError(f"{hsaco}: empty AMDHSA kernel list")
     out_list = []
     for k in parsed:
         sym = k.get(".symbol", "")
-        if not sym:
-            continue
+        for field in (".symbol", ".kernarg_segment_size", ".kernarg_segment_align",
+                      ".group_segment_fixed_size", ".private_segment_fixed_size", ".wavefront_size"):
+            if not k.get(field):
+                raise ValueError(f"{hsaco}: kernel {sym!r} missing {field}")
         out_list.append({
             "hsaco_file": hsaco.name,
             "symbol": sym,
-            "kernarg_size": int(k.get(".kernarg_segment_size", 0)),
-            "kernarg_align": int(k.get(".kernarg_segment_align", 8)),
-            "static_lds_bytes": int(k.get(".group_segment_fixed_size", 0)),
-            "scratch_bytes": int(k.get(".private_segment_fixed_size", 0)),
+            "kernarg_size": int(k[".kernarg_segment_size"]),
+            "kernarg_align": int(k[".kernarg_segment_align"]),
+            "static_lds_bytes": int(k[".group_segment_fixed_size"]),
+            "scratch_bytes": int(k[".private_segment_fixed_size"]),
             "vgpr_count": int(k.get(".vgpr_count", 0)),
             "sgpr_count": int(k.get(".sgpr_count", 0)),
-            "wavefront_size": int(k.get(".wavefront_size", 32)),
+            "wavefront_size": int(k[".wavefront_size"]),
             "has_hidden_args": bool(k.get("has_hidden_args", False)),
         })
     return out_list
@@ -101,6 +110,8 @@ def extract_kernels(llvm_readobj: str, hsaco: pathlib.Path) -> list[dict]:
 
 def validate_strict_gfx1101(kernels: list[dict]) -> list[str]:
     """Fail-closed static audit for RX 7800 XT (gfx1101) Native KFD HSACO metadata."""
+    if not kernels:
+        return ["No gfx1101 kernels to verify"]
     errors: list[str] = []
     for k in kernels:
         sym = k.get("symbol", "<unknown>")
@@ -229,7 +240,10 @@ def main() -> int:
         ap.error("--llvm-readobj, --output, and at least one hsaco are required unless --self-test is passed")
     all_k: list[dict] = []
     for h in args.hsacos:
-        all_k.extend(extract_kernels(args.llvm_readobj, h))
+        try:
+            all_k.extend(extract_kernels(args.llvm_readobj, h))
+        except ValueError as exc:
+            ap.error(str(exc))
     if args.strict_gfx1101:
         errs = validate_strict_gfx1101(all_k)
         if errs:

@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import * as guard from '../app/host/server/rx7800xt/ram-guard.mjs';
 
 import {
   TOTAL_DDR5_GIB,
@@ -31,8 +32,8 @@ describe('multitask-governor: constants, workload classification & reserved free
     assert.equal(TOTAL_DDR5_GIB, 32.00);
     assert.equal(DEFAULT_RESERVED_FREE_RAM_GIB, 6.50);
     assert.equal(HEAVY_DEV_RESERVED_FREE_RAM_GIB, 8.50);
-    assert.equal(VRAM_CAP_GIB, 14.50);
-    assert.equal(VRAM_CAP_MIB, 14848);
+    assert.equal(VRAM_CAP_GIB, guard.VRAM_CAP_GIB);
+    assert.equal(VRAM_CAP_MIB, guard.VRAM_CAP_MIB);
     assert.equal(PAGEFILE_CAP_GIB, 0);
     assert.equal(IO_READ_CAP_MBPS, 0);
     assert.equal(DEFAULT_CPU_WORKERS, 6);
@@ -79,12 +80,12 @@ describe('multitask-governor: constants, workload classification & reserved free
   });
 });
 
-describe('multitask-governor: strict 0-SSD / VRAM <= 14.50 GiB / Pagefile == 0 / IO Read == 0 invariants', () => {
-  it('immediately escalates to critical on VRAM > 14.50, Pagefile > 0, IO Read > 0, or invalid telemetry', () => {
-    const okSample = normalizeTelemetry({ ramUsedGiB: 22.00, vramUsedGiB: 14.50, pagefileUsedGiB: 0, ioReadMBps: 0 });
+describe('multitask-governor: strict 0-SSD / VRAM within profile / Pagefile == 0 / IO Read == 0 invariants', () => {
+  it('immediately escalates to critical on VRAM over budget, Pagefile > 0, IO Read > 0, or invalid telemetry', () => {
+    const okSample = normalizeTelemetry({ ramUsedGiB: 22.00, vramUsedGiB: VRAM_CAP_GIB, pagefileUsedGiB: 0, ioReadMBps: 0 });
     assert.equal(checkInvariants(okSample, 6.50).ok, true);
 
-    const vramBreach = normalizeTelemetry({ ramUsedGiB: 20.00, vramUsedGiB: 14.51, pagefileUsedGiB: 0, ioReadMBps: 0 });
+    const vramBreach = normalizeTelemetry({ ramUsedGiB: 20.00, vramUsedGiB: VRAM_CAP_GIB + 1 / 1024, pagefileUsedGiB: 0, ioReadMBps: 0 });
     const vramCheck = checkInvariants(vramBreach, 6.50);
     assert.equal(vramCheck.ok, false);
     assert.equal(vramCheck.vramOk, false);
@@ -99,6 +100,9 @@ describe('multitask-governor: strict 0-SSD / VRAM <= 14.50 GiB / Pagefile == 0 /
     const ioCheck = checkInvariants(ioBreach, 6.50);
     assert.equal(ioCheck.zeroSsdOk, false);
     assert.ok(ioCheck.violations.includes('io_read_nonzero'));
+
+    const small = normalizeTelemetry({ ramUsedGiB: 20, pagefileUsedGiB: 1 / 1024, ioReadMBps: 0.001 });
+    assert.deepEqual(checkInvariants(small).violations, ['pagefile_nonzero', 'io_read_nonzero']);
 
     const gov = createMultitaskGovernor({ nowFn: () => 10_000 });
     const res = gov.evaluate({ ramUsedGiB: Number.NaN, vramUsedGiB: 12.00, pagefileUsedGiB: 0, ioReadMBps: 0 });

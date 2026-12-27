@@ -43,7 +43,6 @@
  *   - GET  /api/rx7800xt/linux-models                  -> linux-model-discovery.mjs
  */
 import {
-  VRAM_CAP_GIB,
   VRAM_CAP_MIB,
   RAM_HARD_CAP_GIB,
   checkMemoryCaps,
@@ -53,6 +52,7 @@ import { createDocsPackEngine } from './docs-pack.mjs';
 import { createSseHub, createSseStream } from './sse-guard.mjs';
 import { RX7800XT_GSQ_RCO_PROFILES } from './gsq-rco-parity.mjs';
 import { validateRx7800xtEnv } from './env-fingerprint.mjs';
+import { vramCapMiBForProfile } from './vram-budget.mjs';
 import { detectOsRuntimeProfile, reportingOsRuntimeProfile, buildDrawerOsSummary } from './os-runtime-profile.mjs';
 import {
   OPTIN_FLAG_SPECS,
@@ -100,8 +100,6 @@ const DEFAULT_MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_TELEMETRY_SSE_CLIENTS = 16;
 const VOICE_EVENT_LOG_CAPACITY = 50;
 const VOICE_RECENT_EVENTS_LIMIT = 10;
-const LINUX_VRAM_CAP_MIB = 15872;
-const LINUX_DEFAULT_BUDGET_MIB = 15872;
 const JSON_RESPONSE_HEADERS = Object.freeze({
   'Content-Type': 'application/json; charset=utf-8',
   'Cache-Control': 'no-store',
@@ -278,6 +276,17 @@ export function createRx7800xtRouter({
   multitaskGovernorLoader = () => import('./multitask-governor.mjs'),
   ultraTelemetryLoader = () => import('./ultra-telemetry.mjs'),
 } = {}) {
+  const runtimeProfile = reportingOsRuntimeProfile({ platform, env });
+  const capMiB = runtimeProfile ? Math.min(VRAM_CAP_MIB, vramCapMiBForProfile(runtimeProfile, env)) : VRAM_CAP_MIB;
+  const capGiB = capMiB / 1024;
+  function boundedBudgetMiB(...limits) {
+    let budget = capMiB;
+    for (const limit of limits) {
+      const n = parseOptionalNumber(limit);
+      if (n >= 1) budget = Math.min(budget, n);
+    }
+    return budget;
+  }
   const memProfiles = profilesStore ?? {
     activeId: 'balanced_40_40_20',
     mtpEnabled: true,
@@ -426,6 +435,7 @@ export function createRx7800xtRouter({
     const mod = await loadMultitaskGovernor();
     if (!governorInstance && typeof mod.createMultitaskGovernor === 'function') {
       governorInstance = mod.createMultitaskGovernor({
+        vramCapGiB: capGiB,
         sampleMemoryFn: () => {
           const ram = ramGuard.status();
           const totalRamGiB = mod.TOTAL_DDR5_GIB ?? 32.0;
@@ -475,7 +485,7 @@ export function createRx7800xtRouter({
               t_junction_c: g.junctionTempC ?? snap.t_junction_c ?? null,
               t_edge_c: g.edgeTempC ?? snap.t_edge_c ?? null,
               vram_global_used_mib: g.vramUsedMiB ?? snap.vram_global_used_mib ?? null,
-              dxgi_budget_mib: snap.vramCapMiB ?? g.vramCapMiB ?? snap.dxgi_budget_mib ?? LINUX_DEFAULT_BUDGET_MIB,
+              dxgi_budget_mib: snap.vramCapMiB ?? g.vramCapMiB ?? snap.dxgi_budget_mib ?? capMiB,
               gpu_busy_percent: g.gpuBusyPercent ?? snap.gpu_busy_percent ?? null,
               sclk_mhz: g.sclkMhz ?? snap.sclk_mhz ?? null,
               session_jpy: snap.session_jpy ?? 0,
@@ -565,12 +575,9 @@ export function createRx7800xtRouter({
       }
       const detectedOs = detectOsRuntimeProfile({ platform, env });
       const osProfile = buildDrawerOsSummary(detectedOs);
-      const effectiveVramCapGib = Number.isFinite(detectedOs?.vramCapGib) && detectedOs.vramCapGib > 0
-        ? detectedOs.vramCapGib
-        : VRAM_CAP_GIB;
       const vramUsedGib = parseOptionalNumber(base.vramUsedGib, 0);
-      const requestedBudget = parseOptionalNumber(base.vramBudgetGib, effectiveVramCapGib);
-      const vramBudgetGib = Math.min(effectiveVramCapGib, Math.max(0, requestedBudget));
+      const requestedBudget = parseOptionalNumber(base.vramBudgetGib, capGiB);
+      const vramBudgetGib = Math.min(capGiB, Math.max(0, requestedBudget));
       const caps = checkMemoryCaps({
         ramUsedGiB: ram.usedGiB,
         vramUsedGib,
@@ -689,8 +696,7 @@ export function createRx7800xtRouter({
             session_jpy: sample.session_jpy ?? 0,
           };
 
-      const maxBudgetMib = String(unified.source).startsWith('linux-') ? LINUX_VRAM_CAP_MIB : VRAM_CAP_MIB;
-      const clampedBudgetMib = Math.max(0, Math.min(maxBudgetMib, parseOptionalNumber(unified.dxgi_budget_mib, maxBudgetMib)));
+      const clampedBudgetMib = Math.max(0, Math.min(capMiB, parseOptionalNumber(unified.dxgi_budget_mib, capMiB)));
       const usedMibNum = Number(unified.vram_global_used_mib);
       const vramCapExceeded = unified.vram_global_used_mib !== null &&
         unified.vram_global_used_mib !== undefined &&
@@ -739,18 +745,18 @@ export function createRx7800xtRouter({
         const tMemC = sample.tMemC ?? sample.t_mem_c ?? null;
         const tmemLadder = await mod.evaluateTmemLadder(tMemC, sample.consecutiveAmberSessions ?? 0);
         if (typeof mod.normalizeTelemetrySnapshot === 'function') {
-          return mod.normalizeTelemetrySnapshot(
+          const normalized = await mod.normalizeTelemetrySnapshot(
             { ...sample, t_mem_c: tMemC, consecutiveAmberSessions: sample.consecutiveAmberSessions ?? 0 },
             { source, sessionJpy: sample.session_jpy ?? sample.sessionJpy ?? 0 },
           );
+          return { ...normalized, dxgi_budget_mib: Math.min(capMiB, normalized.dxgi_budget_mib ?? capMiB) };
         }
-        const maxCap = String(source).startsWith('linux-') ? LINUX_VRAM_CAP_MIB : VRAM_CAP_MIB;
         return {
           source,
           tbp_watts: sample.tbp_watts ?? null,
           t_mem_c: tMemC,
           vram_global_used_mib: sample.vram_global_used_mib ?? null,
-          dxgi_budget_mib: Math.max(0, Math.min(maxCap, parseOptionalNumber(sample.dxgi_budget_mib, maxCap))),
+          dxgi_budget_mib: Math.max(0, Math.min(capMiB, parseOptionalNumber(sample.dxgi_budget_mib, capMiB))),
           ladder_state: tmemLadder?.level ?? 'UNKNOWN',
           session_jpy: sample.session_jpy ?? 0,
         };
@@ -991,10 +997,10 @@ export function createRx7800xtRouter({
             null,
             providerSample.vramPacking?.vramUsedGib ?? providerSample.vramUsedGib ?? healthSample.vramUsedGib ?? null,
           ),
-          vramCapMib: qNum(
-            'vramCapMib',
-            'dxgi_budget_mib',
-            providerSample.vramPacking?.vramCapMib ?? providerSample.vramCapMib ?? hwSample.dxgi_budget_mib ?? (String(hwSource).startsWith('linux-') ? LINUX_VRAM_CAP_MIB : VRAM_CAP_MIB),
+          vramCapMib: boundedBudgetMiB(
+            hwSample.dxgi_budget_mib,
+            providerSample.vramPacking?.vramCapMib ?? providerSample.vramCapMib,
+            qNum('vramCapMib', 'dxgi_budget_mib', capMiB),
           ),
           residentExperts: qNum(
             'residentExperts',
@@ -1110,7 +1116,7 @@ export function createRx7800xtRouter({
         defaultReservedFreeRamGiB: defaultReserveGiB,
         heavyDevReservedFreeRamGiB: heavyDevReserveGiB,
         headroomGiB,
-        vramCapGiB: mod.VRAM_CAP_GIB ?? (process.platform === 'linux' ? LINUX_VRAM_CAP_MIB / 1024 : VRAM_CAP_GIB),
+        vramCapGiB: capGiB,
         updatedAt: new Date().toISOString(),
       });
     }],
@@ -1399,7 +1405,7 @@ export function createRx7800xtRouter({
         }
         if (!found) return sendJson(res, 404, { error: 'profile_not_found' });
         const profileOs = detectOsRuntimeProfile({ platform, env });
-        const profileCapGib = Number.isFinite(profileOs?.vramCapGib) && profileOs.vramCapGib > 0 ? profileOs.vramCapGib : VRAM_CAP_GIB;
+        const profileCapGib = Math.min(capMiB, vramCapMiBForProfile(profileOs, env)) / 1024;
         if (found.vramBudgetGib !== null && found.vramBudgetGib !== undefined && found.vramBudgetGib !== '' && Number.isFinite(Number(found.vramBudgetGib)) && Number(found.vramBudgetGib) > profileCapGib) {
           return sendJson(res, 400, { error: 'vram_cap_exceeded', vramCapGib: profileCapGib });
         }

@@ -7,12 +7,14 @@
  *   1. Context: 512K 0-SSD maintenance state
  *   2. Cache Hit Rate: 99.999% target (LCP matched / total prompt tokens + miss classification)
  *   3. Thinking Token Reduction: 50%+ reduction & zero quality alerts (NRP savings + early exits)
- *   4. VRAM Packing Efficiency: 14.50 GiB (14,848 MiB) cap utilization & expert residency rate
+ *   4. VRAM Packing Efficiency: active VRAM cap utilization & expert residency rate
  *   5. Host RAM Headroom: Free RAM out of 32 GiB (>= 6.50 GiB GREEN, 5.0–6.5 GiB YELLOW, < 5.0 GiB RED)
  *
  * Pure Node ESM standard APIs only (zero external dependencies).
  * Enforces strict NaN/Infinity sanitization and input-size upper bounds.
  */
+
+import { VRAM_CAP_GIB, VRAM_CAP_MIB } from './vram-budget.mjs';
 
 export const SCHEMA_VERSION = 'rx7800xt.ultra-telemetry.v1';
 
@@ -24,8 +26,8 @@ export const KPI_TARGETS = Object.freeze({
   THINKING_REDUCTION_TARGET_RATE: 0.50,
   THINKING_REDUCTION_YELLOW_MIN_RATE: 0.30,
   THINKING_MAX_QUALITY_ALERTS: 0,
-  VRAM_CAP_GIB: 15.50,
-  VRAM_CAP_MIB: 15_872,
+  VRAM_CAP_GIB,
+  VRAM_CAP_MIB,
   VRAM_PACKING_GREEN_MIN_RATE: 0.75,
   VRAM_EXPERT_RESIDENCY_GREEN_MIN_RATE: 0.85,
   VRAM_EXPERT_RESIDENCY_YELLOW_MIN_RATE: 0.70,
@@ -754,7 +756,7 @@ export function evaluateThinkingReductionKpi(raw = {}, stats = null) {
 }
 
 /**
- * KPI 4: VRAM Packing Efficiency (14.50 GiB / 14,848 MiB cap utilization & expert residency rate).
+ * KPI 4: VRAM Packing Efficiency (active cap utilization & expert residency rate).
  */
 export function evaluateVramPackingKpi(raw = {}, stats = null) {
   const input = raw && typeof raw === 'object' ? raw : {};
@@ -763,11 +765,7 @@ export function evaluateVramPackingKpi(raw = {}, stats = null) {
     input.vramCapMib ?? input.dxgiBudgetMib,
     { min: 1, max: INPUT_LIMITS.MAX_SAFE_MIB, stats },
   );
-  // Respect caller-provided OS profile cap (e.g. 15,872 MiB Linux headless), capped at physical 16,384 MiB
-  const effectiveCapMib =
-    requestedCapMib !== null
-      ? Math.min(requestedCapMib, 16_384)
-      : KPI_TARGETS.VRAM_CAP_MIB;
+  const effectiveCapMib = Math.min(requestedCapMib ?? Infinity, KPI_TARGETS.VRAM_CAP_MIB);
 
   const rawUsedMib = sanitizeFiniteNumber(
     input.vramUsedMib ?? input.vramGlobalUsedMib,
@@ -889,12 +887,12 @@ export function evaluateVramPackingKpi(raw = {}, stats = null) {
       kpi: 'vramPacking',
       code: 'vram_cap_exceeded',
       severity: 'RED',
-      titleJa: `VRAM 上限 14.50 GiB（14,848 MiB）超過`,
-      titleEn: `VRAM Cap 14.50 GiB (14,848 MiB) Exceeded`,
-      messageJa: `VRAM使用量が ${roundedUsedMib} MiB（${roundedUsedGib} GiB / ${packingPct}%）となり、WDDM保護上限 ${effectiveCapMib} MiB を超過しています。`,
-      messageEn: `VRAM usage reached ${roundedUsedMib} MiB (${roundedUsedGib} GiB / ${packingPct}%), exceeding the ${effectiveCapMib} MiB WDDM safety cap.`,
-      actionJa: 'Block-GTQ 3.5b または GSQ-RCO IQ3_XXS へ切替えるか、エキスパート層オフロードを増やして 14,848 MiB 以内へ戻してください。',
-      actionEn: 'Switch to Block-GTQ 3.5b or GSQ-RCO IQ3_XXS, or offload additional expert layers to stay within 14,848 MiB.',
+      titleJa: `VRAM 上限 ${(effectiveCapMib / 1024).toFixed(2)} GiB（${effectiveCapMib} MiB）超過`,
+      titleEn: `VRAM Cap ${(effectiveCapMib / 1024).toFixed(2)} GiB (${effectiveCapMib} MiB) Exceeded`,
+      messageJa: `VRAM使用量が ${roundedUsedMib} MiB（${roundedUsedGib} GiB / ${packingPct}%）となり、保護上限 ${effectiveCapMib} MiB を超過しています。`,
+      messageEn: `VRAM usage reached ${roundedUsedMib} MiB (${roundedUsedGib} GiB / ${packingPct}%), exceeding the ${effectiveCapMib} MiB safety cap.`,
+      actionJa: `Block-GTQ 3.5b または GSQ-RCO IQ3_XXS へ切替えるか、エキスパート層オフロードを増やして ${effectiveCapMib} MiB 以内へ戻してください。`,
+      actionEn: `Switch to Block-GTQ 3.5b or GSQ-RCO IQ3_XXS, or offload additional expert layers to stay within ${effectiveCapMib} MiB.`,
       metrics: { vramUsedMib: roundedUsedMib, vramCapMib: effectiveCapMib, packingPct, expertResidencyPct },
     });
   } else if (
@@ -927,8 +925,8 @@ export function evaluateVramPackingKpi(raw = {}, stats = null) {
       titleEn: `VRAM Packing Efficiency Suboptimal (${packingPct}% Packed)`,
       messageJa: `VRAM使用量 ${roundedUsedMib} / ${effectiveCapMib} MiB（充填率 ${packingPct}%${expertResidencyPct !== null ? `、エキスパート常駐率 ${expertResidencyPct}%` : ''}）です。`,
       messageEn: `VRAM usage is ${roundedUsedMib} / ${effectiveCapMib} MiB (${packingPct}% packed${expertResidencyPct !== null ? `, expert residency ${expertResidencyPct}%` : ''}).`,
-      actionJa: '14,848 MiB 上限の余白を活用して追加のホットエキスパートまたはKV層をVRAMへ配置してください。',
-      actionEn: 'Use remaining headroom under 14,848 MiB to place additional hot experts or KV layers into VRAM.',
+      actionJa: `${effectiveCapMib} MiB 上限の余白を活用して追加のホットエキスパートまたはKV層をVRAMへ配置してください。`,
+      actionEn: `Use remaining headroom under ${effectiveCapMib} MiB to place additional hot experts or KV layers into VRAM.`,
       metrics: { vramUsedMib: roundedUsedMib, vramCapMib: effectiveCapMib, packingPct, expertResidencyPct },
     });
   }

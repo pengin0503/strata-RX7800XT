@@ -138,9 +138,43 @@ describe('rx7800xt router hardening: malformed JSON & oversized payloads', () =>
   });
 });
 
-describe('rx7800xt strict 14.50 GiB VRAM / 25.50 GiB RAM cap enforcement', () => {
-  it('enforces 14.50 GiB VRAM and 25.50 GiB RAM caps in ram-guard and health/telemetry/profiles routes', async () => {
-    assert.equal(VRAM_CAP_GIB, 14.5);
+describe('rx7800xt strict profile VRAM / 25.50 GiB RAM cap enforcement', () => {
+  it('never raises the Linux display or override cap from provider and query values', async () => {
+    const router = createRx7800xtRouter({
+      platform: 'linux',
+      env: { STRATA_OS_PROFILE: 'linux_rocm_display', STRATA_HIP_SAFE_CAP_MIB: '15123' },
+      ramGuard: createRamGuard({ sampleRamFn: () => 16 }),
+      healthProvider: async () => ({ level: 'GREEN', vramUsedGib: 15124 / 1024, vramBudgetGib: 16 }),
+      linuxTelemetryProvider: async () => ({ source: 'sysfs', vramCapMiB: 15872, gpu: { vramUsedMiB: 15124 } }),
+    });
+    const get = async (path) => {
+      const res = mockRes();
+      await router(makeReq('GET', '/api/rx7800xt/' + path), res);
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+    const health = await get('health');
+    assert.equal(health.vramBudgetGib, 15123 / 1024);
+    assert.equal(health.vramCapExceeded, true);
+    const telemetry = await get('telemetry');
+    assert.equal(telemetry.dxgi_budget_mib, 15123);
+    assert.equal(telemetry.vramCapExceeded, true);
+    const ultra = await get('ultra/telemetry?vramCapMib=16384');
+    assert.equal(ultra.kpis.vramPacking.vramCapMib, 15123);
+    assert.equal(ultra.kpis.vramPacking.capExceeded, true);
+    const zero = await get('ultra/telemetry?vramCapMib=0');
+    assert.equal(zero.kpis.vramPacking.vramCapMib, 15123);
+    const status = await get('governor/status');
+    assert.equal(status.vramCapGiB, 15123 / 1024);
+    const res = mockRes();
+    await router(makeReq('POST', '/api/rx7800xt/governor/evaluate', {
+      body: { ramUsedGiB: 16, vramUsedGiB: 15124 / 1024 },
+    }), res);
+    assert.equal(res.status, 200);
+    assert.equal(res.json().invariants.vramOk, false);
+  });
+
+  it('enforces host VRAM and 25.50 GiB RAM caps in ram-guard and health/telemetry/profiles routes', async () => {
     assert.equal(RAM_HARD_CAP_GIB, 25.5);
 
     // Invalid / NaN RAM sample fails closed
@@ -149,7 +183,7 @@ describe('rx7800xt strict 14.50 GiB VRAM / 25.50 GiB RAM cap enforcement', () =>
     assert.equal(badSample.code, 'invalid_ram_sample');
 
     // VRAM cap exceeded fails closed even when RAM has plenty of headroom
-    const vramOver = planEvictions({ ramUsedGiB: 16.0, reqGiB: 0.5, vramUsedGiB: 14.0, vramReqGiB: 0.6 });
+    const vramOver = planEvictions({ ramUsedGiB: 16.0, reqGiB: 0.5, vramUsedGiB: VRAM_CAP_GIB, vramReqGiB: 1 / 1024 });
     assert.equal(vramOver.admitted, false);
     assert.equal(vramOver.code, 'vram_cap_exceeded');
 
@@ -162,12 +196,13 @@ describe('rx7800xt strict 14.50 GiB VRAM / 25.50 GiB RAM cap enforcement', () =>
     assert.equal(ramOver.admitted, false);
     assert.equal(ramOver.code, 'ram_cap_exceeded');
 
-    assert.equal(checkMemoryCaps({ ramUsedGiB: 25.5, vramUsedGib: 14.5 }).ok, true);
+    assert.equal(checkMemoryCaps({ ramUsedGiB: 25.5, vramUsedGib: VRAM_CAP_GIB }).ok, true);
     assert.equal(checkMemoryCaps({ ramUsedGiB: 25.51, vramUsedGib: 14.0 }).ramCapExceeded, true);
-    assert.equal(checkMemoryCaps({ ramUsedGiB: 20.0, vramUsedGib: 14.51 }).vramCapExceeded, true);
+    assert.equal(checkMemoryCaps({ ramUsedGiB: 20.0, vramUsedGib: VRAM_CAP_GIB + 1 / 1024 }).vramCapExceeded, true);
 
-    // Health endpoint forces RED when VRAM > 14.50 GiB and clamps vramBudgetGib to 14.50
+    // Keep the historical WDDM checks independent of the host OS.
     const vramHealthRouter = createRx7800xtRouter({
+      platform: 'win32', env: {},
       ramGuard: createRamGuard({ sampleRamFn: () => 18.0 }),
       healthProvider: async () => ({ level: 'GREEN', vramUsedGib: 14.8, vramBudgetGib: 16.0 }),
     });
@@ -191,6 +226,7 @@ describe('rx7800xt strict 14.50 GiB VRAM / 25.50 GiB RAM cap enforcement', () =>
 
     // Profiles endpoint rejects profiles exceeding 14.50 GiB VRAM cap
     const badProfileRouter = createRx7800xtRouter({
+      platform: 'win32', env: {},
       profilesStore: {
         activeId: 'safe',
         profiles: [

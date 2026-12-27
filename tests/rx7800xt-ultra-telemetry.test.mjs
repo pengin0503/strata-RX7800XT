@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { VRAM_CAP_MIB, VRAM_CAP_GIB } from '../app/host/server/rx7800xt/ram-guard.mjs';
 
 import {
   SCHEMA_VERSION,
@@ -173,33 +174,39 @@ describe('rx7800xt ultra-telemetry: 5 core KPI pure evaluators', () => {
     assertBilingualAlert(qualityFail.alert, 'RED');
   });
 
-  it('KPI 4 (VRAM Packing): enforces 14.50 GiB (14,848 MiB) hard cap and expert residency thresholds', () => {
-    assert.equal(KPI_TARGETS.VRAM_CAP_GIB, 14.50);
-    assert.equal(KPI_TARGETS.VRAM_CAP_MIB, 14_848);
+  it('KPI 4 (VRAM Packing): enforces active VRAM cap and expert residency thresholds', () => {
+    assert.equal(KPI_TARGETS.VRAM_CAP_GIB, VRAM_CAP_GIB);
+    assert.equal(KPI_TARGETS.VRAM_CAP_MIB, VRAM_CAP_MIB);
 
     const green = evaluateVramPackingKpi({
       vramUsedMib: 13_800,
-      vramCapMib: 16_384, // must be hard-capped to 14,848 MiB
+      vramCapMib: 16_384, // must be hard-capped to the profile
       residentExperts: 58,
       totalExperts: 64,
     });
-    assert.equal(green.vramCapMib, 14_848);
+    assert.equal(green.vramCapMib, VRAM_CAP_MIB);
     assert.equal(green.level, 'GREEN');
     assert.equal(green.achieved, true);
     assert.equal(green.capExceeded, false);
-    assert.equal(green.packingPct, 92.94);
+    assert.equal(green.packingPct, Math.round(13_800 / VRAM_CAP_MIB * 10000) / 100);
     assert.equal(green.expertResidencyPct, 90.63);
     assert.equal(green.alert, null);
 
-    // Cap exceeded (> 14,848 MiB) => RED
+    // One MiB over the active cap is a violation.
     const overCap = evaluateVramPackingKpi({
-      vramUsedGib: 14.60,
+      vramUsedGib: VRAM_CAP_GIB + 1 / 1024,
       expertResidencyPct: 95,
     });
     assert.equal(overCap.level, 'RED');
     assert.equal(overCap.capExceeded, true);
     assert.equal(overCap.alert.code, 'vram_cap_exceeded');
     assertBilingualAlert(overCap.alert, 'RED');
+    for (const locale of ['ja', 'en']) {
+      assert.ok(overCap.alert.title[locale].replaceAll(',', '').includes(String(VRAM_CAP_MIB)));
+    }
+    const smaller = evaluateVramPackingKpi({ vramUsedMib: 14_849, vramCapMib: 14_848 });
+    assert.equal(smaller.vramCapMib, 14_848);
+    assert.equal(smaller.level, 'RED');
 
     // Low packing density => YELLOW
     const underPacked = evaluateVramPackingKpi({
@@ -267,7 +274,7 @@ describe('rx7800xt ultra-telemetry: unified Rx7800XtDrawer JSON & rolling window
     assert.equal(allGreen.alerts.length, 0);
     assert.equal(allGreen.drawer.achieved_kpis, '5/5');
     assert.equal(allGreen.drawer.vram_global_used_mib, 13_900);
-    assert.equal(allGreen.drawer.dxgi_budget_mib, 14_848);
+    assert.equal(allGreen.drawer.dxgi_budget_mib, VRAM_CAP_MIB);
     assert.equal(allGreen.drawer.zero_ssd_ok, true);
     assert.equal(allGreen.drawer.free_ram_gib, 7.25);
     assert.equal(allGreen.drawer.top_alert, null);
@@ -277,7 +284,7 @@ describe('rx7800xt ultra-telemetry: unified Rx7800XtDrawer JSON & rolling window
       context: { configuredCtxTokens: 384_000, ssdWriteBytes: 0 }, // YELLOW
       cacheHit: { lcpMatchedTokens: 998_000, totalPromptTokens: 1_000_000, missReason: 'tool_schema_change' }, // YELLOW
       thinkingReduction: { baselineThinkingTokens: 2000, actualThinkingTokens: 900, qualityAlerts: 0 }, // GREEN
-      vramPacking: { vramUsedMib: 15_000, expertResidencyPct: 90 }, // RED
+      vramPacking: { vramUsedMib: VRAM_CAP_MIB + 1, expertResidencyPct: 90 }, // RED
       hostRamHeadroom: { totalRamGib: 32, freeRamGib: 4.2 }, // RED
     });
 

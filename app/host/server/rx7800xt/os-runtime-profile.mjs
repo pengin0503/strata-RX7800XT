@@ -216,7 +216,11 @@ export function detectOsRuntimeProfile(options = {}) {
     return OS_RUNTIME_PROFILES.linux_rocm_headless;
   }
 
-  // Linux compute-only headless RX 7800 XT (display on iGPU): default to headless 15,872 MiB cap.
+  // A desktop session alone cannot identify the display GPU. Prefer the
+  // launcher's DRM profile or explicit dGPU flag above, including iGPU output.
+  if (hasNonEmptyValue(safeEnv.DISPLAY) || hasNonEmptyValue(safeEnv.WAYLAND_DISPLAY)) {
+    return OS_RUNTIME_PROFILES.linux_rocm_display;
+  }
   return OS_RUNTIME_PROFILES.linux_rocm_headless;
 }
 

@@ -3,21 +3,16 @@
  *
  * 1-rule admission: RAM_used_now + C_req <= 24.50 GiB (hard refusal >= 25.00 GiB, strict cap 25.50 GiB).
  * Soft hysteresis band: 22.50 GiB (recover) / 24.00 GiB (warn) / 24.50 GiB (ceiling).
- * Strict VRAM cap: 14.50 GiB (14,848 MiB) on RX 7800 XT (1.50 GiB WDDM/desktop reserve).
+ * Use the active RX 7800 XT profile and any tighter operator limit.
  * Optional secondary GPU cap: 11.00 GiB (11,264 MiB) for NVIDIA RTX 3060 (12 GiB CUDA sm_86).
  */
 import fs from 'node:fs';
 import os from 'node:os';
+import { VRAM_CAP_GIB } from './vram-budget.mjs';
 
 const GIB = 1024 ** 3;
 
-const _envVramCapMib = Number(process.env.STRATA_VRAM_CAP_MIB);
-const _defaultVramCapMib =
-  process.platform === 'linux' && Number.isFinite(_envVramCapMib) && _envVramCapMib >= 4096
-    ? Math.floor(_envVramCapMib)
-    : (process.platform === 'linux' ? 15872 : 14848);
-export const VRAM_CAP_MIB = _defaultVramCapMib;
-export const VRAM_CAP_GIB = Math.round((_defaultVramCapMib / 1024) * 100) / 100;
+export { VRAM_CAP_GIB, VRAM_CAP_MIB } from './vram-budget.mjs';
 export const SECONDARY_RTX3060_VRAM_CAP_GIB = 11.00;
 export const SECONDARY_RTX3060_VRAM_CAP_MIB = 11264;
 export const RAM_HARD_CAP_GIB = 25.50;
@@ -55,17 +50,17 @@ function finiteNum(value, fallback = 0) {
   return Number.isFinite(n) ? n : fallback;
 }
 
-function parseFiniteNonNegativeGiB(value) {
+function parseFiniteNonNegativeGiB(value, round = true) {
   if (value === null || value === undefined || value === '' || typeof value === 'boolean' || typeof value === 'symbol') {
     return null;
   }
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0) return null;
-  return roundGiB(n);
+  return round ? roundGiB(n) : n;
 }
 
 function parsePositiveCapGiB(value, ceiling) {
-  const parsed = parseFiniteNonNegativeGiB(value);
+  const parsed = parseFiniteNonNegativeGiB(value, false);
   if (parsed === null || parsed <= 0) return ceiling;
   return Math.min(ceiling, parsed);
 }
@@ -166,7 +161,7 @@ export function checkMemoryCaps(options = {}) {
   const effectiveRamCap = ramCapGib === RAM_HARD_CAP_GIB ? RAM_HARD_CAP_GIB : parsePositiveCapGiB(ramCapGib, RAM_HARD_CAP_GIB);
   const vramPresent = vramUsedGib !== null && vramUsedGib !== undefined;
   const ramPresent = ramUsedGiB !== null && ramUsedGiB !== undefined;
-  const vramUsed = vramPresent ? parseFiniteNonNegativeGiB(vramUsedGib) : null;
+  const vramUsed = vramPresent ? parseFiniteNonNegativeGiB(vramUsedGib, false) : null;
   const ramUsed = ramPresent ? parseFiniteNonNegativeGiB(ramUsedGiB) : null;
   const vramInvalid = vramPresent && vramUsed === null;
   const ramInvalid = ramPresent && ramUsed === null;
@@ -252,10 +247,10 @@ export function planEvictions(options = {}) {
   }
 
   if (vramUsedGiB !== null && vramUsedGiB !== undefined) {
-    const vramUsed = parseFiniteNonNegativeGiB(vramUsedGiB);
-    const vramReq = vramReqGiB === undefined || vramReqGiB === null ? 0 : parseFiniteNonNegativeGiB(vramReqGiB);
+    const vramUsed = parseFiniteNonNegativeGiB(vramUsedGiB, false);
+    const vramReq = vramReqGiB === undefined || vramReqGiB === null ? 0 : parseFiniteNonNegativeGiB(vramReqGiB, false);
     const effectiveVramCap = vramBudgetGiB === VRAM_CAP_GIB ? VRAM_CAP_GIB : parsePositiveCapGiB(vramBudgetGiB, VRAM_CAP_GIB);
-    if (vramUsed === null || vramReq === null || roundGiB(vramUsed + vramReq) > effectiveVramCap) {
+    if (vramUsed === null || vramReq === null || vramUsed + vramReq > effectiveVramCap) {
       return {
         admitted: false,
         code: 'vram_cap_exceeded',

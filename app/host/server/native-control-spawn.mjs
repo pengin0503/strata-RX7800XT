@@ -8,11 +8,12 @@ import { withoutParallel, FALLBACK_NOTE } from './native-parallel.mjs';
 import { saferStart } from './native-resources.mjs';
 import { plainError, PHASE_TEXT, UPDATE_WAITING_FOR_LOCK, APP_UPDATER_NOT_READY, APP_CHECK_FAILED, CONTROL_UPDATED } from './update-messages.mjs';
 import { engineRefusal } from './engine-version.mjs';
+import { detectOsRuntimeProfile } from './rx7800xt/os-runtime-profile.mjs';
+import { VRAM_CAP_KEYS, explicitVramCapMiB } from './rx7800xt/vram-budget.mjs';
 import { loadOptinFlags } from './rx7800xt/optin-control.mjs';
 import { applyRx7800xtLinuxOptimizations } from './rx7800xt/linux-spawn-optimizer.mjs';
 
 const MAX_MCP_BUFFER_BYTES = 16 * 1024 * 1024;
-const DIGITS_ONLY_RE = /^[0-9]+$/;
 const STARTUP_WAIT_EXPIRED_RE = /startup_wait_expired|runtime operation wait expired/i;
 const ACCESS_DENIED_RE = /PermissionError|access is denied|EACCES/i;
 const OFFICIAL_STRATA_REMOTE_RE = /^https:\/\/github\.com\/Niko1221\/Strata(?:\.git)?\s*$/;
@@ -40,23 +41,13 @@ export function safeReadJson(path, fallback = {}) {
   }
 }
 
-const RX7800XT_DISPLAY_CAP_MIB = 15872;
-const CAP_KEYS = ['STRATA_VRAM_CAP_MIB', 'STRATA_HIP_SAFE_CAP_MIB', 'STRATA_SAFE_HIP_CAP_MIB'];
-const CAP_KEYS_SET = new Set(CAP_KEYS);
+const CAP_KEYS_SET = new Set(VRAM_CAP_KEYS);
 
-/** Respect explicit caps, including the launcher's verified headless pair. Defaults alone cannot prove headless. */
-export function linuxRocmCapEnv(env, useDisplayDefault) {
-  let minCap = Infinity;
-  for (let i = 0; i < CAP_KEYS.length; i++) {
-    const raw = env[CAP_KEYS[i]];
-    if (raw === undefined || raw === null) continue;
-    const value = String(raw).trim();
-    if (!DIGITS_ONLY_RE.test(value)) continue;
-    const num = Number(value);
-    if (num > 0 && num <= 1048576 && num < minCap) minCap = num;
-  }
-  if (minCap === Infinity && !useDisplayDefault) return {};
-  const cap = String(minCap !== Infinity ? minCap : RX7800XT_DISPLAY_CAP_MIB);
+export function linuxRocmCapEnv(env, useProfileDefault) {
+  const explicit = explicitVramCapMiB(env);
+  if (explicit === null && !useProfileDefault) return {};
+  const profile = detectOsRuntimeProfile({ platform: 'linux', env });
+  const cap = String(Math.min(profile.vramCapMiB, explicit ?? Infinity));
   return { STRATA_VRAM_CAP_MIB: cap, STRATA_HIP_SAFE_CAP_MIB: cap };
 }
 

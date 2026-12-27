@@ -7,6 +7,8 @@
  * Zero external dependencies (Node ESM).
  */
 
+import { VRAM_CAP_MIB } from './vram-budget.mjs';
+
 export const DEFAULT_JPY_PER_KWH = 31;
 
 export const TMEM_THRESHOLDS_C = Object.freeze({
@@ -166,7 +168,7 @@ export function normalizeTelemetrySnapshot(raw = null, options = {}) {
       ? raw.dxgi_budget_mib
       : Number.isFinite(raw?.vramBudgetMib) && raw.vramBudgetMib > 0
         ? raw.vramBudgetMib
-        : 15872;
+        : VRAM_CAP_MIB;
   const tJunctionC =
     validTemp(raw?.t_junction_c) ??
     validTemp(raw?.t_junc_c) ??
@@ -201,7 +203,7 @@ export function normalizeTelemetrySnapshot(raw = null, options = {}) {
     t_edge_c: tEdgeC,
     gpu_temp_c: gpuTempC,
     vram_global_used_mib: vramGlobalUsedMib,
-    dxgi_budget_mib: dxgiBudgetMib,
+    dxgi_budget_mib: Math.min(dxgiBudgetMib, VRAM_CAP_MIB),
     ladder_state: ladderState,
     session_jpy: normalizedSessionJpy,
   };

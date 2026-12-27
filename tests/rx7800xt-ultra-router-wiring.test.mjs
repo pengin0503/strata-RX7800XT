@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 
-import { createRamGuard } from '../app/host/server/rx7800xt/ram-guard.mjs';
+import { createRamGuard, VRAM_CAP_GIB } from '../app/host/server/rx7800xt/ram-guard.mjs';
 import { createRx7800xtRouter, handleRx7800xtRoute } from '../app/host/server/rx7800xt/router.mjs';
 
 function mockRes() {
@@ -169,7 +169,7 @@ describe('rx7800xt ultra router wiring: governor/status & governor/evaluate', ()
     assert.equal(s1.freeRamGiB, 12.0);
     assert.equal(s1.reservedFreeRamGiB, 6.5);
     assert.equal(s1.headroomGiB, 5.5);
-    assert.equal(s1.vramCapGiB, 14.5);
+    assert.equal(s1.vramCapGiB, VRAM_CAP_GIB);
 
     // Heavy-dev profile query param -> 8.50 GiB reserve
     const stHeavy = mockRes();

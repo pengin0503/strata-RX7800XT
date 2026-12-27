@@ -5,7 +5,7 @@
  * (Browser, IDE, Minecraft NeoForge Gradle builds, RimWorld C# builds, Voice/OCR)
  * on 32 GiB DDR5 + RX 7800 XT (16 GiB VRAM) while strictly enforcing:
  *   - Reserved free RAM: 6.50 GiB default / 8.50 GiB heavy-dev mode
- *   - VRAM <= 14.50 GiB (14,848 MiB safe HIP cap, 1.50 GiB WDDM headroom)
+ *   - VRAM within the active HIP budget
  *   - Pagefile == 0
  *   - IO Read == 0 (0-SSD during active inference)
  *
@@ -23,14 +23,14 @@
  */
 import fs from 'node:fs';
 import os from 'node:os';
+import { VRAM_CAP_GIB } from './vram-budget.mjs';
 
 const GIB = 1024 ** 3;
 
 export const TOTAL_DDR5_GIB = 32.00;
 export const DEFAULT_RESERVED_FREE_RAM_GIB = 6.50;
 export const HEAVY_DEV_RESERVED_FREE_RAM_GIB = 8.50;
-export const VRAM_CAP_GIB = 15.50;
-export const VRAM_CAP_MIB = 15872;
+export { VRAM_CAP_GIB, VRAM_CAP_MIB } from './vram-budget.mjs';
 export const PAGEFILE_CAP_GIB = 0;
 export const IO_READ_CAP_MBPS = 0;
 
@@ -61,6 +61,16 @@ const STATE_INDEX = new Map(STATE_ORDER.map((s, idx) => [s, idx]));
 const GUARDED_INDEX = STATE_INDEX.get(GOVERNOR_STATES.GUARDED);
 const DEGRADED_INDEX = STATE_INDEX.get(GOVERNOR_STATES.DEGRADED);
 
+function vramBands(cap) {
+  return {
+    // Keep the same headroom below each profile's effective cap.
+    VRAM_DEGRADED_ENTER: Math.max(0, cap - 0.50),
+    VRAM_CRITICAL_EXIT: Math.max(0, cap - 0.25),
+    VRAM_DEGRADED_EXIT: Math.max(0, cap - 0.75),
+    VRAM_GUARDED_EXIT: Math.max(0, cap - 1.00),
+  };
+}
+
 export const HYSTERESIS_BANDS_GIB = Object.freeze({
   // Escalation margins relative to reservedFreeRamGiB (freeRamGiB - reservedFreeRamGiB)
   GUARDED_ENTER_MARGIN: 1.50,
@@ -70,11 +80,7 @@ export const HYSTERESIS_BANDS_GIB = Object.freeze({
   CRITICAL_EXIT_MARGIN: -0.50,
   DEGRADED_EXIT_MARGIN: 0.75,
   GUARDED_EXIT_MARGIN: 2.25,
-  // VRAM approach / recovery thresholds (strict hard cap is always 15.50 GiB)
-  VRAM_DEGRADED_ENTER: 15.00,
-  VRAM_CRITICAL_EXIT: 15.25,
-  VRAM_DEGRADED_EXIT: 14.75,
-  VRAM_GUARDED_EXIT: 14.50,
+  ...vramBands(VRAM_CAP_GIB),
   // Foreground RAM spike threshold for early guarded reaction
   FOREGROUND_SPIKE_DELTA_GIB: 0.75,
 });
@@ -146,13 +152,13 @@ function finiteNum(value, fallback = 0) {
   return Number.isFinite(n) ? n : fallback;
 }
 
-function parseFiniteNonNegative(value) {
+function parseFiniteNonNegative(value, round = true) {
   if (value === null || value === undefined) return null;
   if (typeof value === 'boolean' || typeof value === 'symbol' || typeof value === 'object' || typeof value === 'function') return null;
   if (typeof value === 'string' && value.trim() === '') return null;
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0) return null;
-  return round2(n);
+  return round ? round2(n) : n;
 }
 
 function parsePositiveInt(value, fallback) {
@@ -378,9 +384,9 @@ export function normalizeTelemetry(sample = {}, defaultTotalRamGiB = TOTAL_DDR5_
   const rawFree = sample?.freeRamGiB !== undefined && sample?.freeRamGiB !== null
     ? parseFiniteNonNegative(sample.freeRamGiB)
     : null;
-  const vramUsedGiB = parseFiniteNonNegative(sample?.vramUsedGiB ?? 0);
-  const pagefileUsedGiB = parseFiniteNonNegative(sample?.pagefileUsedGiB ?? 0);
-  const ioReadMBps = parseFiniteNonNegative(sample?.ioReadMBps ?? 0);
+  const vramUsedGiB = parseFiniteNonNegative(sample?.vramUsedGiB ?? 0, false);
+  const pagefileUsedGiB = parseFiniteNonNegative(sample?.pagefileUsedGiB ?? 0, false);
+  const ioReadMBps = parseFiniteNonNegative(sample?.ioReadMBps ?? 0, false);
 
   if (
     totalRamGiB === null ||
@@ -439,7 +445,7 @@ export function normalizeTelemetry(sample = {}, defaultTotalRamGiB = TOTAL_DDR5_
 /**
  * Check hard 0-SSD / VRAM / Pagefile / Reserved Free RAM invariants.
  */
-export function checkInvariants(telemetry, reservedFreeRamGiB = DEFAULT_RESERVED_FREE_RAM_GIB) {
+export function checkInvariants(telemetry, reservedFreeRamGiB = DEFAULT_RESERVED_FREE_RAM_GIB, vramCapGiB = VRAM_CAP_GIB) {
   const violations = [];
   if (!telemetry || !telemetry.valid) {
     violations.push('invalid_telemetry');
@@ -457,7 +463,7 @@ export function checkInvariants(telemetry, reservedFreeRamGiB = DEFAULT_RESERVED
   }
 
   const safeReserved = parseFiniteNonNegative(reservedFreeRamGiB) ?? DEFAULT_RESERVED_FREE_RAM_GIB;
-  const primaryVramOk = telemetry.vramUsedGiB <= VRAM_CAP_GIB;
+  const primaryVramOk = telemetry.vramUsedGiB <= Math.min(vramCapGiB, VRAM_CAP_GIB);
   const secondaryVramOk =
     telemetry.secondaryVramUsedGiB === undefined ||
     telemetry.secondaryVramCapGiB === undefined ||
@@ -658,6 +664,7 @@ export function planDegradationLadder(options = {}) {
     kvFormat = KV_FORMAT_K8V4,
     cpuWorkers = DEFAULT_CPU_WORKERS,
     snapDir = 'snapshots',
+    vramPressureThreshold = HYSTERESIS_BANDS_GIB.VRAM_DEGRADED_ENTER,
     alreadyReleasedWorkerIds = null,
     alreadyOffloadedSlotIds = null,
     kvSwitchProposed = false,
@@ -689,7 +696,6 @@ export function planDegradationLadder(options = {}) {
   const isDegradedOrHigher = stateIdx >= DEGRADED_INDEX;
   const isCritical = state === GOVERNOR_STATES.CRITICAL;
 
-  const vramPressureThreshold = HYSTERESIS_BANDS_GIB.VRAM_DEGRADED_ENTER;
   let pressured = projectedFreeRamGiB < safeReservedFreeRamGiB || projectedVramGiB >= vramPressureThreshold;
 
   // Step 1: Release idle Voice / OCR workers
@@ -786,7 +792,7 @@ export function planDegradationLadder(options = {}) {
         estimatedRamSavingsGiB: 2.20,
         zeroSsdRead: true,
         nonDisruptive: true,
-        reason: 'Switch 512K KV cache from k8v4 to Block-GTQ 3.5b to keep VRAM <= 14.50 GiB and reserved RAM intact',
+        reason: 'Switch 512K KV cache from k8v4 to Block-GTQ 3.5b to stay within the VRAM budget and preserve reserved RAM',
       };
       actions.push(kvProposal);
     }
@@ -836,6 +842,7 @@ export function createMultitaskGovernor(options = {}) {
     nowFn = () => Date.now(),
     sampleMemoryFn = sampleHostMemoryGiB,
     bands = HYSTERESIS_BANDS_GIB,
+    vramCapGiB = VRAM_CAP_GIB,
     maxHistoryEntries = DEFAULT_MAX_HISTORY_ENTRIES,
     maxTrackedResources = DEFAULT_MAX_TRACKED_RESOURCES,
   } = options && typeof options === 'object' ? options : {};
@@ -851,9 +858,12 @@ export function createMultitaskGovernor(options = {}) {
     return Number.isFinite(n) ? Math.max(0, n) : DEFAULT_RECOVERY_HOLD_MS;
   })();
   const safeMaxHistory = parsePositiveInt(maxHistoryEntries, DEFAULT_MAX_HISTORY_ENTRIES);
-  const resolvedBands = bands === HYSTERESIS_BANDS_GIB
-    ? HYSTERESIS_BANDS_GIB
-    : (bands && typeof bands === 'object' ? Object.freeze({ ...HYSTERESIS_BANDS_GIB, ...bands }) : HYSTERESIS_BANDS_GIB);
+  const cap = Math.min(VRAM_CAP_GIB, parseFiniteNonNegative(vramCapGiB, false) ?? VRAM_CAP_GIB);
+  const resolvedBands = Object.freeze({
+    ...HYSTERESIS_BANDS_GIB,
+    ...vramBands(cap),
+    ...(bands !== HYSTERESIS_BANDS_GIB && bands && typeof bands === 'object' ? bands : {}),
+  });
   const { def: clampedDefaultReserveGiB, heavy: clampedHeavyDevReserveGiB } =
     clampReserveTargets(defaultReserveGiB, heavyDevReserveGiB);
 
@@ -948,7 +958,7 @@ export function createMultitaskGovernor(options = {}) {
     }
 
     const telemetry = normalizeTelemetry(rawTelemetry, safeTotalRamGiB);
-    const invariants = checkInvariants(telemetry, reserveInfo.reservedFreeRamGiB);
+    const invariants = checkInvariants(telemetry, reserveInfo.reservedFreeRamGiB, cap);
 
     const prevState = state;
     const transition = evaluateHysteresisState({
@@ -987,6 +997,7 @@ export function createMultitaskGovernor(options = {}) {
         kvFormat: activeKvFormat,
         cpuWorkers: currentCpuWorkers,
         snapDir,
+        vramPressureThreshold: resolvedBands.VRAM_DEGRADED_ENTER,
         alreadyReleasedWorkerIds: releasedWorkerIds,
         alreadyOffloadedSlotIds: offloadedSlots,
         kvSwitchProposed,

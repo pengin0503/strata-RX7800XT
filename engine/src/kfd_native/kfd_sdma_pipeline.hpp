@@ -126,15 +126,18 @@ struct SdmaDoubleBufferPlan {
         return f != 0u && !seq_reached(observed_seq, f);
     }
 
+    [[nodiscard]] constexpr uint32_t issue_fence() noexcept {
+        if (++next_seq == 0) ++next_seq; // Zero denotes an idle slot.
+        return next_seq;
+    }
+
     [[nodiscard]] constexpr SdmaChunkDescriptor next_chunk(
         uint64_t src_host_offset, uint64_t dst_va, uint64_t remaining_bytes) noexcept {
         assert(remaining_bytes > 0ull);
         const uint64_t cap   = max_chunk_bytes();
         const uint32_t chunk = static_cast<uint32_t>(remaining_bytes < cap ? remaining_bytes : cap);
         const uint32_t slot  = current_slot;
-        const uint32_t seq   = ++next_seq;
-        // Skip 0 on wrap so 0 remains the "no fence pending" sentinel.
-        const uint32_t actual_seq = (seq == 0u) ? ++next_seq : seq;
+        const uint32_t actual_seq = issue_fence();
         const bool wraps = (slot == kSlotCount - 1u);
 
         slot_fence[slot]      = actual_seq;
@@ -189,6 +192,7 @@ public:
         assert(fence_ptr_ != nullptr);
         assert((fence_gpu_va_ & 0x3ull) == 0ull);
         assert(slots_[0].host_ptr != nullptr && slots_[1].host_ptr != nullptr);
+        plan_.next_seq = *fence_ptr_;
     }
 
     [[nodiscard]] bool upload_tensor(const void* src, uint64_t dst_vram_va, uint64_t bytes) {
@@ -217,19 +221,25 @@ public:
             auto& slot = slots_[desc.slot];
             std::memcpy(slot.host_ptr, src_bytes + desc.src_host_offset, desc.bytes);
 
-            uint32_t pkt[kMaxPacketDwords]{};
-            sdma6::CommandWriter w{pkt, kMaxPacketDwords, 0u};
-            w.copy_linear(slot.gpu_va, desc.dst_va, desc.bytes);
-            w.fence32(fence_gpu_va_, desc.fence_seq);
-
             if (telemetry_) {
                 telemetry_->record_copy(desc.bytes, plan_.in_flight_bytes(observed));
             }
-            submit_fn_(pkt, w.count_dw);
+            submit_copy(slot.gpu_va, desc.dst_va, desc.bytes, desc.fence_seq);
 
             offset += desc.bytes;
             rem    -= desc.bytes;
         }
+        return true;
+    }
+
+    // Repack copies run on the upload queue between target and draft uploads.
+    // They consume sequence numbers but neither a staging slot nor host traffic.
+    [[nodiscard]] bool copy_back(uint64_t src, uint64_t dst, uint64_t bytes) {
+        if (!bytes || bytes > SdmaDoubleBufferPlan::kSdmaMaxCopy) return false;
+        const auto seq = plan_.issue_fence();
+        submit_copy(src, dst, static_cast<uint32_t>(bytes), seq);
+        if (!wait_fn_(seq)) return false;
+        plan_.mark_completed(seq);
         return true;
     }
 
@@ -257,6 +267,14 @@ public:
     [[nodiscard]] uint32_t last_submitted_seq() const noexcept { return plan_.next_seq; }
 
 private:
+    void submit_copy(uint64_t src, uint64_t dst, uint32_t bytes, uint32_t seq) {
+        uint32_t pkt[kMaxPacketDwords]{};
+        sdma6::CommandWriter w{pkt, kMaxPacketDwords, 0u};
+        w.copy_linear(src, dst, bytes);
+        w.fence32(fence_gpu_va_, seq);
+        submit_fn_(pkt, w.count_dw);
+    }
+
     std::array<SdmaStagingSlot, SdmaDoubleBufferPlan::kSlotCount> slots_{};
     volatile uint32_t*     fence_ptr_{nullptr};
     uint64_t               fence_gpu_va_{0};

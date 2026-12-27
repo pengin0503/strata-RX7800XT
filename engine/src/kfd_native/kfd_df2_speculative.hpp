@@ -283,6 +283,7 @@ public:
 
     using RepackFn = std::function<bool(uint64_t w_va, uint32_t qt, int32_t N, int32_t K, uint64_t bytes)>;
 
+    template <class StagingRing>
     bool load_and_repack(KfdDriver& drv,
                          pm4::ComputeRing& main_cq_ring,
                          GttControlSlot* gtt_slot,
@@ -293,6 +294,7 @@ public:
                          int32_t V,
                          int32_t H,
                          const std::string& df2_path,
+                         StagingRing& staging,
                          const RepackFn& repack_fn,
                          uint32_t target_tok_embd_qt = 21u) {
         drv_ = &drv;
@@ -368,18 +370,25 @@ public:
                 !add_t(p + "ffn_conv_proj.weight", &lv.ffn_conv_proj)) return false;
         }
 
-        auto wslab = drv.alloc_buffer(MemoryDomain::VramData, slab_sz, /*cpu_map=*/true);
+        // Reuse the target model's double-buffered SDMA upload. The entire
+        // weight payload is overwritten, so avoid mapping and clearing it via BAR.
+        auto wslab = drv.alloc_buffer(MemoryDomain::VramData, slab_sz, /*cpu_map=*/false);
         if (!wslab) {
             std::cerr << "[FAIL] Df2 weight VRAM alloc (" << (slab_sz >> 20) << " MiB): "
                       << wslab.error().message << "\n";
             return false;
         }
         weight_slab_ = *wslab;
-        auto* wbase = static_cast<uint8_t*>(weight_slab_.host_ptr);
         for (auto& [tv, out_va] : plan) {
-            const uint64_t off = *out_va;
-            std::memcpy(wbase + off, tv->host_ptr, tv->byte_size);
-            *out_va = weight_slab_.gpu_va + off;
+            *out_va += weight_slab_.gpu_va;
+            if (!staging.upload_tensor(tv->host_ptr, *out_va, tv->byte_size)) {
+                std::cerr << "[FAIL] Df2 weight upload failed\n";
+                return false;
+            }
+        }
+        if (!staging.flush_all()) {
+            std::cerr << "[FAIL] Df2 weight upload timeout before repack\n";
+            return false;
         }
 
         // 3. Tile16-repack all 36 Q4_K/Q8_0 drafter linear weights via PM4+SDMA6!

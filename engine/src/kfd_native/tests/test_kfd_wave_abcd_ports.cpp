@@ -1004,6 +1004,37 @@ void test_wave2_sdma_double_buffer_ring() {
     KFD_CHECK(snap.bytes_copied == 12288ull);
     KFD_CHECK(snap.ring_stalls == 1u);
     KFD_CHECK(snap.peak_staging_bytes <= 8192ull);
+
+    // Main weights -> in-place repack copy -> draft weights share one SDMA
+    // fence. Reusing an old sequence could make flush_all return too early.
+    std::vector<std::array<uint32_t, 11>> packets;
+    fence_mem = 123u;
+    SdmaStagingRing upload(
+        slots, &fence_mem, 0x30000000ull,
+        [&](const uint32_t* pkt, uint32_t dw) {
+            KFD_CHECK(dw == 11);
+            std::copy_n(pkt, dw, packets.emplace_back().begin());
+        },
+        [&](uint32_t seq) { fence_mem = seq; return true; });
+    KFD_CHECK(upload.upload_tensor(src.data(), 0x40000000ull, 4096));
+    KFD_CHECK(upload.flush_all() && fence_mem == 124);
+    KFD_CHECK(upload.copy_back(0x150000000ull, 0x240000000ull, kRepackBytes));
+    KFD_CHECK(fence_mem == 125 && packets.size() == 2);
+    KFD_CHECK(packets[1][1] + 1 == kRepackBytes);
+    KFD_CHECK(packets[1][3] == 0x50000000u && packets[1][4] == 1);
+    KFD_CHECK(packets[1][5] == 0x40000000u && packets[1][6] == 2);
+    KFD_CHECK(upload.upload_tensor(src.data(), 0x60000000ull, 4100));
+    KFD_CHECK(upload.flush_all() && fence_mem == 127);
+    KFD_CHECK(packets[3][1] == 3 && packets[3][5] == 0x60001000u);
+    KFD_CHECK(std::equal(src.begin() + 4096, src.begin() + 4100, slot0_buf.begin()));
+    KFD_CHECK(!upload.copy_back(1, 2, 0));
+    KFD_CHECK(!upload.copy_back(1, 2, SdmaDoubleBufferPlan::kSdmaMaxCopy + 1));
+    KFD_CHECK(upload.last_submitted_seq() == 127);
+    for (size_t i = 0; i < packets.size(); ++i) KFD_CHECK(packets[i][10] == 124u + i);
+    SdmaDoubleBufferPlan wrap;
+    wrap.next_seq = UINT32_MAX - 1;
+    KFD_CHECK(wrap.issue_fence() == UINT32_MAX);
+    KFD_CHECK(wrap.next_chunk(0, 1, 64).fence_seq == 1);
 }
 
 // 12. Wave 2 — Shared-Row Attention LDS (27,904 B <= 32 KiB) & 16.25 MiB scratch alignment

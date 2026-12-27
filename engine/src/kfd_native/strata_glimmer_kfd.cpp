@@ -640,6 +640,7 @@ int main(int argc, char** argv) {
     std::string serve_host = "127.0.0.1";
     uint16_t serve_port    = 8088u;
     bool dflash2_mode_explicit = false;
+    bool skip_repack = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view a(argv[i]);
@@ -720,9 +721,14 @@ int main(int argc, char** argv) {
         }
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
         else if (a == "--ctx" && i + 1 < argc) ctx_len = std::stoi(argv[++i]);
+        else if (a == "--skip-repack") skip_repack = true;
     }
 
     const bool multi_req_mode = serve_mode || !batch_jsonl_path.empty();
+    if (skip_repack && dflash2_on) {
+        std::cerr << "[FAIL] --skip-repack would skip loading the DFlash-2 drafter\n";
+        return 1;
+    }
     if (multi_req_mode && bench_v16) {
         std::cerr << "[FAIL] --bench-verify16 and --profile-v16 require a single prompt\n";
         return 1;
@@ -1294,13 +1300,10 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] Output head SDMA upload/flush failed\n";
         return 1;
     }
-    drv.free_buffer(*stg_a);
-    drv.free_buffer(*stg_b);
-    const auto sdma_snap = sdma_stats.snapshot();
-    std::cout << "[SDMA UPLOAD] bytes=" << sdma_snap.bytes_copied
-              << " packets=" << sdma_snap.copy_packets
-              << " stalls=" << sdma_snap.ring_stalls
-              << " peak_staging=" << (sdma_snap.peak_staging_bytes >> 20) << " MiB\n";
+    if (!dflash2_on) {
+        drv.free_buffer(*stg_a);
+        drv.free_buffer(*stg_b);
+    }
     total_weight_bytes += out_norm_buf->size + out_w_buf->size;
 
     // 5. Allocate KV caches (FP16 for both SWA [ar=2048] and Global [ctx_len])
@@ -1477,10 +1480,6 @@ int main(int argc, char** argv) {
     Df2KfdEngine df2_engine;
 
     // 7. One-shot Tile-SOA 16-row repack via KFD PM4 + SDMA v6 copy-back (0 B steady extra VRAM!)
-    const bool skip_repack = [&]() {
-        for (int i = 1; i < argc; ++i) if (std::string_view(argv[i]) == "--skip-repack") return true;
-        return false;
-    }();
     if (!skip_repack) {
         auto t_rp0 = std::chrono::steady_clock::now();
         auto tmp_rp = drv.alloc_buffer(MemoryDomain::VramData, kRepackBytes, false);
@@ -1488,7 +1487,7 @@ int main(int argc, char** argv) {
             std::cerr << "[FAIL] Temp repack VRAM alloc failed (" << (kRepackBytes >> 20) << " MiB)\n";
             return 1;
         }
-        uint32_t rp_seq = 0, sdma_seq = staging.last_submitted_seq();
+        uint32_t rp_seq = 0;
         pm4::StaticIB rp_ib{static_cast<uint32_t*>(ib_repack->host_ptr), ib_repack->gpu_va, 0u, (256u << 10) / 4u};
 
         auto repack_one = [&](uint64_t w_va, uint32_t qt, uint64_t bytes, int32_t N, int32_t K) -> bool {
@@ -1525,12 +1524,7 @@ int main(int argc, char** argv) {
                 cq_ring.submit_ib_step(rp_ib, fence_va, ++rp_seq, false);
                 if (!spin_wait_gtt_seq(&slot->seq_verify_done, rp_seq, 50'000'000u)) return false;
 
-                uint32_t spkts[16]{};
-                sdma6::CommandWriter sw{spkts, 16, 0};
-                sw.copy_linear(tmp_rp->gpu_va, start, static_cast<uint32_t>(rows * row_bytes));
-                sw.fence32(sdma_fva, ++sdma_seq);
-                sdma_ring.submit_dwords(spkts, sw.count_dw);
-                if (!spin_wait_gtt_seq(&slot->seq_ctx_done, sdma_seq, 50'000'000u)) return false;
+                if (!staging.copy_back(tmp_rp->gpu_va, start, rows * row_bytes)) return false;
             }
             return true;
         };
@@ -1563,10 +1557,12 @@ int main(int argc, char** argv) {
             if (!df2_engine.load_and_repack(
                     drv, cq_ring, slot, gtt_buf->gpu_va,
                     out_w_buf->gpu_va, tok_embd_buf->gpu_va, d_btaps_f16->gpu_va,
-                    V, H, df2_path, df2_rp, tok_embd_qt)) {
+                    V, H, df2_path, staging, df2_rp, tok_embd_qt)) {
                 drv.free_buffer(*tmp_rp);
                 return 1;
             }
+            drv.free_buffer(*stg_a);
+            drv.free_buffer(*stg_b);
         }
         drv.free_buffer(*tmp_rp);
         auto t_rp1 = std::chrono::steady_clock::now();
@@ -1590,6 +1586,11 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    const auto sdma_snap = sdma_stats.snapshot();
+    std::cout << "[SDMA UPLOAD] bytes=" << sdma_snap.bytes_copied
+              << " packets=" << sdma_snap.copy_packets
+              << " stalls=" << sdma_snap.ring_stalls
+              << " peak_staging=" << (sdma_snap.peak_staging_bytes >> 20) << " MiB\n";
 
     // Allocate context-sized 2-bit Global KV slab AFTER tmp_rp (~90 MiB) is freed so peak VRAM stays <= 15,872 MiB!
     if (cold) {

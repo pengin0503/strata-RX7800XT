@@ -31,6 +31,7 @@ static inline bool read_env_bool(const char* name, bool default_val) {
 #define GGML_COMMON_IMPL_HIP
 #endif
 #include "strata/quant/strata-quant-common.h"
+#include "strata/gfx1101/quant_cvt.cuh"
 #include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 #include "glimmer_pf64_wave2_gfx1101.hpp"
 #include "glimmer_df2_draft_fused_gfx1101.hpp"
@@ -3410,7 +3411,7 @@ post_norm_res_next_norm_batched_f16_i8_vec4_1024_kernel(
 
   const int H4 = H >> 2;  // <= 2040 -> at most 2 float4 per thread for 1024 threads!
   __shared__ float s_red[32];
-  __shared__ alignas(16) float s_nr[8160];
+  alignas(16) __shared__ float s_nr[8160];
   float4* s_nr4 = reinterpret_cast<float4*>(s_nr);
 
   // Pass 1: Read sub once into registers (2 float4/thread max) and compute sum-of-squares.
@@ -3526,7 +3527,7 @@ post_norm_res_next_norm_batched_f16_i8_splitk_kernel(
   const int H4 = H >> 2;
   const size_t split_stride4 = (static_cast<size_t>(M) * static_cast<size_t>(H)) >> 2;
   __shared__ float s_red[32];
-  __shared__ alignas(16) float s_nr[8160];
+  alignas(16) __shared__ float s_nr[8160];
   float4* s_nr4 = reinterpret_cast<float4*>(s_nr);
 
   float4 sv0 = {0.f, 0.f, 0.f, 0.f};
@@ -3668,7 +3669,7 @@ post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel(
   const int H4 = H >> 2;
   const size_t split_stride4 = (static_cast<size_t>(M) * static_cast<size_t>(H)) >> 2;
   __shared__ float s_red[32];
-  __shared__ alignas(16) float s_nr[8160];
+  alignas(16) __shared__ float s_nr[8160];
   float4* s_nr4 = reinterpret_cast<float4*>(s_nr);
 
   auto add_ext = [&](float4& sv, int i4) {
@@ -14608,7 +14609,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q4k
   for (int kb = 0; kb < nb; ++kb) {
     const uint8_t* tile = grp_valid ? (w_grp + static_cast<size_t>(kb) * 2304ULL) : nullptr;
     float d = 0.0f, dmin = 0.0f;
-    uint32_t sc_lo = 0u, sc_hi = 0u, m_lo = 0u, m_hi = 0u;
+    strata::gfx1101::cvt::QkScaleMinWords meta{};
     const uint4* qs_arr = nullptr;
     if (grp_valid) {
       const uint32_t dm_u32 = reinterpret_cast<const uint32_t*>(tile)[lane16];
@@ -14618,22 +14619,8 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q4k
       d = isfinite(d_raw) ? d_raw : 0.0f;
       dmin = isfinite(dmin_raw) ? dmin_raw : 0.0f;
       const uint32_t* sc_arr = reinterpret_cast<const uint32_t*>(tile + 64);
-      uint32_t sc_u32[3] = {sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]};
-      const uint8_t* sc_ptr = reinterpret_cast<const uint8_t*>(sc_u32);
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        uint8_t s, mn;
-        get_scale_min_k4(j, sc_ptr, s, mn);
-        sc_lo |= static_cast<uint32_t>(s) << (j * 8);
-        m_lo  |= static_cast<uint32_t>(mn) << (j * 8);
-      }
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        uint8_t s, mn;
-        get_scale_min_k4(4 + j, sc_ptr, s, mn);
-        sc_hi |= static_cast<uint32_t>(s) << (j * 8);
-        m_hi  |= static_cast<uint32_t>(mn) << (j * 8);
-      }
+      meta = strata::gfx1101::cvt::qk_unpack_scale_min_words(
+          sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]);
       qs_arr = reinterpret_cast<const uint4*>(tile + 256);
     }
 
@@ -14646,8 +14633,8 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q4k
           const int j64 = part * JPerPart + js;
           const int k_col = js * 8;
           const uint4 q16 = qs_arr[j64 * 32 + lane];
-          const uint32_t sc_w = (j64 < 2) ? sc_lo : sc_hi;
-          const uint32_t m_w  = (j64 < 2) ? m_lo  : m_hi;
+          const uint32_t sc_w = (j64 < 2) ? meta.sc_lo : meta.sc_hi;
+          const uint32_t m_w  = (j64 < 2) ? meta.m_lo  : meta.m_hi;
           const int sh = (j64 & 1) * 16;
           const uint8_t sc0 = static_cast<uint8_t>((sc_w >> sh) & 0xFFu);
           const uint8_t sc1 = static_cast<uint8_t>((sc_w >> (sh + 8)) & 0xFFu);
@@ -14735,7 +14722,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q5k
   for (int kb = 0; kb < nb; ++kb) {
     const uint8_t* tile = grp_valid ? (w_grp + static_cast<size_t>(kb) * 2816ULL) : nullptr;
     float d = 0.0f, dmin = 0.0f;
-    uint32_t sc_lo = 0u, sc_hi = 0u, m_lo = 0u, m_hi = 0u;
+    strata::gfx1101::cvt::QkScaleMinWords meta{};
     uint4 qh_u4 = {0u, 0u, 0u, 0u};
     const uint4* qs_arr = nullptr;
     if (grp_valid) {
@@ -14746,22 +14733,8 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q5k
       d = isfinite(d_raw) ? d_raw : 0.0f;
       dmin = isfinite(dmin_raw) ? dmin_raw : 0.0f;
       const uint32_t* sc_arr = reinterpret_cast<const uint32_t*>(tile + 64);
-      uint32_t sc_u32[3] = {sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]};
-      const uint8_t* sc_ptr = reinterpret_cast<const uint8_t*>(sc_u32);
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        uint8_t s, mn;
-        get_scale_min_k4(j, sc_ptr, s, mn);
-        sc_lo |= static_cast<uint32_t>(s) << (j * 8);
-        m_lo  |= static_cast<uint32_t>(mn) << (j * 8);
-      }
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        uint8_t s, mn;
-        get_scale_min_k4(4 + j, sc_ptr, s, mn);
-        sc_hi |= static_cast<uint32_t>(s) << (j * 8);
-        m_hi  |= static_cast<uint32_t>(mn) << (j * 8);
-      }
+      meta = strata::gfx1101::cvt::qk_unpack_scale_min_words(
+          sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]);
       qh_u4 = reinterpret_cast<const uint4*>(tile + 256)[lane];
       qs_arr = reinterpret_cast<const uint4*>(tile + 768);
     }
@@ -14775,8 +14748,8 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q5k
           const int j64 = part * JPerPart + js;
           const int k_col = js * 8;
           const uint4 q16 = qs_arr[j64 * 32 + lane];
-          const uint32_t sc_w = (j64 < 2) ? sc_lo : sc_hi;
-          const uint32_t m_w  = (j64 < 2) ? m_lo  : m_hi;
+          const uint32_t sc_w = (j64 < 2) ? meta.sc_lo : meta.sc_hi;
+          const uint32_t m_w  = (j64 < 2) ? meta.m_lo  : meta.m_hi;
           const int sh = (j64 & 1) * 16;
           const uint8_t sc0 = static_cast<uint8_t>((sc_w >> sh) & 0xFFu);
           const uint8_t sc1 = static_cast<uint8_t>((sc_w >> (sh + 8)) & 0xFFu);
@@ -15012,8 +14985,8 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_k
     const uint8_t* tg = grp_valid ? (wg_grp + static_cast<size_t>(kb) * kTileBytesG) : nullptr;
     const uint8_t* tu = grp_valid ? (wu_grp + static_cast<size_t>(kb) * kTileBytesU) : nullptr;
     float dg = 0.0f, dming = 0.0f, du = 0.0f, dminu = 0.0f;
-    uint32_t scg_lo = 0u, scg_hi = 0u, mg_lo = 0u, mg_hi = 0u;
-    uint32_t scu_lo = 0u, scu_hi = 0u, mu_lo = 0u, mu_hi = 0u;
+    strata::gfx1101::cvt::QkScaleMinWords gate_meta{};
+    strata::gfx1101::cvt::QkScaleMinWords up_meta{};
     uint4 qhg_u4 = {0u, 0u, 0u, 0u};
     uint4 qhu_u4 = {0u, 0u, 0u, 0u};
     const uint4* qsg_arr = nullptr;
@@ -15028,22 +15001,8 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_k
         dg = isfinite(d_raw) ? d_raw : 0.0f;
         dming = isfinite(dmin_raw) ? dmin_raw : 0.0f;
         const uint32_t* sc_arr = reinterpret_cast<const uint32_t*>(tg + 64);
-        uint32_t sc_u32[3] = {sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]};
-        const uint8_t* sc_ptr = reinterpret_cast<const uint8_t*>(sc_u32);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          uint8_t s, mn;
-          get_scale_min_k4(j, sc_ptr, s, mn);
-          scg_lo |= static_cast<uint32_t>(s) << (j * 8);
-          mg_lo  |= static_cast<uint32_t>(mn) << (j * 8);
-        }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          uint8_t s, mn;
-          get_scale_min_k4(4 + j, sc_ptr, s, mn);
-          scg_hi |= static_cast<uint32_t>(s) << (j * 8);
-          mg_hi  |= static_cast<uint32_t>(mn) << (j * 8);
-        }
+        gate_meta = strata::gfx1101::cvt::qk_unpack_scale_min_words(
+            sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]);
         if constexpr (GateQ5) {
           qhg_u4 = reinterpret_cast<const uint4*>(tg + 256)[lane];
           qsg_arr = reinterpret_cast<const uint4*>(tg + 768);
@@ -15059,22 +15018,8 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_k
         du = isfinite(d_raw) ? d_raw : 0.0f;
         dminu = isfinite(dmin_raw) ? dmin_raw : 0.0f;
         const uint32_t* sc_arr = reinterpret_cast<const uint32_t*>(tu + 64);
-        uint32_t sc_u32[3] = {sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]};
-        const uint8_t* sc_ptr = reinterpret_cast<const uint8_t*>(sc_u32);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          uint8_t s, mn;
-          get_scale_min_k4(j, sc_ptr, s, mn);
-          scu_lo |= static_cast<uint32_t>(s) << (j * 8);
-          mu_lo  |= static_cast<uint32_t>(mn) << (j * 8);
-        }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          uint8_t s, mn;
-          get_scale_min_k4(4 + j, sc_ptr, s, mn);
-          scu_hi |= static_cast<uint32_t>(s) << (j * 8);
-          mu_hi  |= static_cast<uint32_t>(mn) << (j * 8);
-        }
+        up_meta = strata::gfx1101::cvt::qk_unpack_scale_min_words(
+            sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]);
         if constexpr (UpQ5) {
           qhu_u4 = reinterpret_cast<const uint4*>(tu + 256)[lane];
           qsu_arr = reinterpret_cast<const uint4*>(tu + 768);
@@ -15091,10 +15036,10 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_k
         const int j64 = part;
         const uint4 qg16 = qsg_arr[j64 * 32 + lane];
         const uint4 qu16 = qsu_arr[j64 * 32 + lane];
-        const uint32_t scg_w = (j64 < 2) ? scg_lo : scg_hi;
-        const uint32_t mg_w  = (j64 < 2) ? mg_lo  : mg_hi;
-        const uint32_t scu_w = (j64 < 2) ? scu_lo : scu_hi;
-        const uint32_t mu_w  = (j64 < 2) ? mu_lo  : mu_hi;
+        const uint32_t scg_w = (j64 < 2) ? gate_meta.sc_lo : gate_meta.sc_hi;
+        const uint32_t mg_w  = (j64 < 2) ? gate_meta.m_lo  : gate_meta.m_hi;
+        const uint32_t scu_w = (j64 < 2) ? up_meta.sc_lo : up_meta.sc_hi;
+        const uint32_t mu_w  = (j64 < 2) ? up_meta.m_lo  : up_meta.m_hi;
         const int sh = (j64 & 1) * 16;
         const uint8_t scg0 = static_cast<uint8_t>((scg_w >> sh) & 0xFFu);
         const uint8_t scg1 = static_cast<uint8_t>((scg_w >> (sh + 8)) & 0xFFu);

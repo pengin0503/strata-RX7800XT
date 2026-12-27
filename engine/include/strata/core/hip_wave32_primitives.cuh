@@ -402,7 +402,7 @@ __device__ __forceinline__ int wave32_scan_inc_i32(int v, int lane) {
 template <int MaxWaves = 32>
 __device__ __forceinline__ float block_reduce_sum_f32(float v) {
     static_assert(MaxWaves >= 1 && MaxWaves <= 32, "MaxWaves must be in [1, 32]");
-    __shared__ alignas(16) float smem[MaxWaves];
+    alignas(16) __shared__ float smem[MaxWaves];
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -427,7 +427,7 @@ __device__ __forceinline__ float block_reduce_sum_f32(float v) {
 template <int MaxWaves = 32>
 __device__ __forceinline__ float block_reduce_max_f32(float v) {
     static_assert(MaxWaves >= 1 && MaxWaves <= 32, "MaxWaves must be in [1, 32]");
-    __shared__ alignas(16) float smem[MaxWaves];
+    alignas(16) __shared__ float smem[MaxWaves];
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;

@@ -301,6 +301,25 @@ void test_gfx1101_quant_cvt() {
         assert(d1 < 64u && m1 < 64u);
     }
 
+    // Tile16 stores the 12 metadata bytes in three separate dwords. Check
+    // every byte value in each position, with nonzero neighbours for bleed.
+    for (int pos = 0; pos < 12; ++pos) {
+        for (unsigned v = 0; v < 256; ++v) {
+            std::array<uint8_t, 12> meta{};
+            std::copy_n(scales12, 12, meta.begin());
+            meta[pos] = static_cast<uint8_t>(v);
+            const auto words = std::bit_cast<std::array<uint32_t, 3>>(meta);
+            const auto p = qk_unpack_scale_min_words(words[0], words[1], words[2]);
+            for (int j = 0; j < 8; ++j) {
+                uint8_t sc, mn;
+                strata::quant::unpack_q4_k_scales_mins(meta.data(), j, sc, mn);
+                const int shift = (j & 3) * 8;
+                assert(((j < 4 ? p.sc_lo : p.sc_hi) >> shift & 255u) == sc);
+                assert(((j < 4 ? p.m_lo : p.m_hi) >> shift & 255u) == mn);
+            }
+        }
+    }
+
     // 6. ROCm#6126-safe sudot4
     auto pack_i8x4 = [](int8_t b0, int8_t b1, int8_t b2, int8_t b3) -> int32_t {
         const uint32_t u = static_cast<uint32_t>(static_cast<uint8_t>(b0)) |

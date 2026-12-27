@@ -302,6 +302,22 @@ STRATA_GFX1101_HD constexpr void q4k_unpack_scale_min(
     }
 }
 
+// Tile16 Q4_K/Q5_K stores metadata in three little-endian words per lane.
+// Each output byte holds one six-bit value for subblocks 0..3 or 4..7.
+struct QkScaleMinWords {
+    uint32_t sc_lo, sc_hi, m_lo, m_hi;
+};
+
+STRATA_GFX1101_HD constexpr QkScaleMinWords qk_unpack_scale_min_words(
+    uint32_t scales, uint32_t mins, uint32_t nibbles) noexcept {
+    return {
+        scales & 0x3f3f3f3fu,
+        (nibbles & 0x0f0f0f0fu) | ((scales >> 2) & 0x30303030u),
+        mins & 0x3f3f3f3fu,
+        ((nibbles >> 4) & 0x0f0f0f0fu) | ((mins >> 2) & 0x30303030u),
+    };
+}
+
 /// Signed 4xINT8 dot product accumulated into `acc`:
 ///   `acc + sum_{i=0..3} int8(a[i]) * int8(b[i])`
 /// Uses `__builtin_amdgcn_sudot4(true, a, true, b, acc, false)` on GFX11

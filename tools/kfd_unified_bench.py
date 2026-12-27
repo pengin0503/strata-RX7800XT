@@ -287,6 +287,20 @@ def parse_load_repack_ib_s(log: str) -> float | None:
     return seconds if positive_finite(seconds) else None
 
 
+def parse_gpu2_plan(stdout: str) -> str | None:
+    """Return the observed FFN split and verify return precision for one process."""
+    log = re.split(r"(?m)^[ \t]*Output[ \t]*:", stdout, maxsplit=1)[0]
+    for line in log.splitlines():
+        if not line.startswith("[HETERO 2GPU] "):
+            continue
+        if "falling back to 1-GPU" in line:
+            return "off"
+        match = re.search(r"FFN split: .*?(\d+/\d+) blks\) \| verify_d2h=(fp16|fp32)\b", line)
+        if match:
+            return f"cuda {match[1]} {match[2].upper()}"
+    return None
+
+
 def parse_stats(stdout: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
     marker = re.search(r"(?m)^[ \t]*Output[ \t]*: ?", stdout)
@@ -598,8 +612,8 @@ def median_load_repack_ib_s(report: dict[str, Any]) -> float | None:
     return statistics.median(samples.values())
 
 
-def peak_amd_vram_mib(records: list[dict[str, Any]]) -> float | None:
-    peaks = [r.get("peak_vram_mib") for r in records]
+def sampled_peak_mib(records: list[dict[str, Any]], field: str) -> float | None:
+    peaks = [r.get(field) for r in records]
     if not peaks or not all(positive_finite(peak) for peak in peaks):
         return None
     return round(max(peaks), 2)
@@ -609,6 +623,14 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
     """Compute paired A/B speedups, acceptance/VRAM/power deltas, and gate checks."""
     def pct(b: float, c: float) -> float:
         return round(((c - b) / b) * 100.0, 2) if b > 0.0 else 0.0
+
+    def label(report: dict[str, Any], default: str) -> str:
+        gpu2 = report.get("gpu2", "off")
+        plans = report.get("gpu2_plans")
+        if plans:
+            observed = sorted({plan or "unknown" for plan in plans.values()})
+            gpu2 += f" ({', '.join(observed)})"
+        return f"{report.get('variant', default)} / gpu2={gpu2} / df2={report.get('dflash2', 'tree')}"
 
     bf, cf = base.get("fixed_aggregate", {}), cand.get("fixed_aggregate", {})
     bc, cc = base.get("chat_aggregate", {}), cand.get("chat_aggregate", {})
@@ -627,13 +649,14 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
     base_runs = [r for suite in RUN_SUITES for r in base.get(suite, [])]
     cand_runs = [r for suite in RUN_SUITES for r in cand.get(suite, [])]
     cand_nv_vram = max(
-        (max(float(r.get("peak_nv_vram_mib", 0.0)), float(r.get("hetero_nv_vram_mib", 0.0))) for r in cand_runs),
+        (r[key] for r in cand_runs for key in ("peak_nv_vram_mib", "hetero_nv_vram_mib")
+         if positive_finite(r.get(key))),
         default=0.0,
     )
 
     return {
-        "base_label": f"{base.get('variant', 'base')} / gpu2={base.get('gpu2', 'off')} / df2={base.get('dflash2', 'tree')}",
-        "cand_label": f"{cand.get('variant', 'cand')} / gpu2={cand.get('gpu2', 'off')} / df2={cand.get('dflash2', 'tree')}",
+        "base_label": label(base, "base"),
+        "cand_label": label(cand, "cand"),
         "execution_mode_match": mode in ("single_load", "isolated") and mode == cand.get("execution_mode"),
         "median_load_repack_ib_s": {"base": median_load_repack_ib_s(base), "cand": median_load_repack_ib_s(cand)},
         "fixed_prefill_tok_s": {
@@ -656,7 +679,12 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
             "cand": float(cc.get("decode_summed_tok_s", 0.0)),
             "delta_pct": pct(float(bc.get("decode_summed_tok_s", 0.0)), float(cc.get("decode_summed_tok_s", 0.0))),
         },
-        "peak_amd_vram_mib": {"base": peak_amd_vram_mib(base_runs), "cand": peak_amd_vram_mib(cand_runs)},
+        "peak_amd_vram_mib": {"base": sampled_peak_mib(base_runs, "peak_vram_mib"),
+                              "cand": sampled_peak_mib(cand_runs, "peak_vram_mib")},
+        "sampled_nv_vram_mib": {"base": sampled_peak_mib(base_runs, "peak_nv_vram_mib"),
+                                "cand": sampled_peak_mib(cand_runs, "peak_nv_vram_mib")},
+        # Legacy candidate-only metric can include engine allocations. Do not
+        # compare it against a whole-board telemetry sample.
         "peak_nv_vram_mib": round(cand_nv_vram, 2),
         "hash_parity": f"{hash_matches}/{hash_matches + len(hash_mismatches)}",
         "hash_mismatches": hash_mismatches,
@@ -675,11 +703,14 @@ def format_ab_markdown(diff: dict[str, Any]) -> str:
     load_delta = "-"
     if diff["execution_mode_match"] and base_load is not None and cand_load is not None:
         load_delta = f"{cand_load - base_load:+.3f} s"
-    base_vram = diff["peak_amd_vram_mib"]["base"]
-    cand_vram = diff["peak_amd_vram_mib"]["cand"]
-    base_vram_label = f"{base_vram:.1f}" if base_vram is not None else "-"
-    cand_vram_label = f"{cand_vram:.1f}" if cand_vram is not None else "-"
-    vram_delta = f"{cand_vram - base_vram:+.1f} MiB" if None not in (base_vram, cand_vram) else "-"
+
+    def vram_row(gpu: str, samples: dict[str, float | None]) -> str:
+        base, cand = samples["base"], samples["cand"]
+        b = f"{base:.1f}" if base is not None else "-"
+        c = f"{cand:.1f}" if cand is not None else "-"
+        delta = f"{cand - base:+.1f} MiB" if base is not None and cand is not None else "-"
+        return f"| Peak {gpu} VRAM (MiB) | {b} | {c} | {delta} |"
+
     parity_status = "verified" if diff["hash_parity_ok"] else "unverified"
     match_status = {True: "match", False: "differ", None: "unverified"}
     lines = [
@@ -692,8 +723,8 @@ def format_ab_markdown(diff: dict[str, Any]) -> str:
         f"| Fixed Decode (tok/s) | {diff['fixed_decode_tok_s']['base']:.2f} | {diff['fixed_decode_tok_s']['cand']:.2f} | {diff['fixed_decode_tok_s']['delta_pct']:+.2f}% |",
         f"| Chat Prefill (tok/s) | {diff['chat_prefill_tok_s']['base']:.2f} | {diff['chat_prefill_tok_s']['cand']:.2f} | {diff['chat_prefill_tok_s']['delta_pct']:+.2f}% |",
         f"| Chat Decode (tok/s) | {diff['chat_decode_tok_s']['base']:.2f} | {diff['chat_decode_tok_s']['cand']:.2f} | {diff['chat_decode_tok_s']['delta_pct']:+.2f}% |",
-        f"| Peak AMD VRAM (MiB) | {base_vram_label} | {cand_vram_label} | {vram_delta} |",
-        f"| Peak NV VRAM (MiB) | - | {diff['peak_nv_vram_mib']:.1f} | - |",
+        vram_row("AMD", diff["peak_amd_vram_mib"]),
+        vram_row("NV", diff["sampled_nv_vram_mib"]),
         f"| Matching Output Hashes | - | `{diff['hash_parity']}` | {parity_status} |",
         "",
         f"Workloads {match_status[diff['workload_match']]}. Model hashes {match_status[diff['model_hashes_match']]}.",
@@ -1169,6 +1200,7 @@ def main() -> int:
                 ap.error(f"Baseline {key} SHA-256 differs. Use the same models for parity or --compare-ab for exploratory results")
 
     load_repack_ib_s: dict[str, float | None] = {}
+    gpu2_plans: dict[str, str | None] = {}
     if not args.isolated:
         # Load and repack once for the entire suite.
         with tempfile.TemporaryDirectory(prefix="kfd_batch_") as bdir:
@@ -1189,6 +1221,8 @@ def main() -> int:
             ]
             stdout, _, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv)
             load_repack_ib_s["batch"] = parse_load_repack_ib_s(stdout)
+            if sample_nv:
+                gpu2_plans["batch"] = parse_gpu2_plan(stdout)
             all_parsed = parse_batch_jsonl_records(
                 out_jsonl.read_text(encoding="utf-8"),
                 peak=peak,
@@ -1221,6 +1255,8 @@ def main() -> int:
             stdout, _, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv)
             stats = parse_stats(stdout)
             load_repack_ib_s[cid] = stats.pop("load_repack_ib_s")
+            if sample_nv:
+                gpu2_plans[cid] = parse_gpu2_plan(stdout)
             avg_w = float(peak.get("avg_total_gpu_power_w", 0.0))
             dec_tok = int(stats.get("decode_tok", 0))
             dec_ms = float(stats.get("decode_ms", 0.0))
@@ -1308,6 +1344,8 @@ def main() -> int:
     )
     report["card"] = args.card
     report["load_repack_ib_s"] = load_repack_ib_s
+    if gpu2_plans:
+        report["gpu2_plans"] = gpu2_plans
     report["max_vram_mib"] = args.max_vram_mib
     if not args.baseline_json:
         report["gates"]["hash_parity_ok"] = None

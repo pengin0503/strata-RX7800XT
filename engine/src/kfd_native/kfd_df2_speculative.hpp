@@ -507,18 +507,25 @@ public:
         const uint64_t d_attn_f16  = alloc_v(static_cast<uint64_t>(kBlockSize) * 4096 * 2);
         const uint64_t d_proj      = alloc_v(4ull * static_cast<uint64_t>(kBlockSize) * H * 4);
         const uint64_t d_ffn_f16   = alloc_v(static_cast<uint64_t>(kBlockSize) * kFfnInter * 2);
-        // The prefix and the dynamic tail use the same resident Q6_K weights.
-        // Upload only the tile indices once, before sealing this request's IB.
+        // A single prompt can bake an identity map into the IB as nullptr.
+        // Batch/serve build the IB before reading prompts. Both the sliced
+        // head and the top-k merge must use the same per-request indices.
+        const bool per_request = prompt_ids.empty() && V_draft < V;
         const auto tiles = draft_tiles(V, V_draft, prompt_ids);
         uint64_t d_tiles = 0;
-        if (!tiles.empty()) {
-            const auto bytes = tiles.size() * sizeof(int32_t);
+        if (per_request || !tiles.empty()) {
+            const auto count = static_cast<size_t>(V_draft / 16);
+            const auto bytes = count * sizeof(int32_t);
             d_tiles = alloc_v(bytes, true);
             if (!d_tiles) return false;
-            auto* dst = scratch_bufs_.back().host_ptr;
-            std::memcpy(dst, tiles.data(), bytes);
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            (void)*static_cast<const volatile int32_t*>(dst);
+            auto* dst = static_cast<int32_t*>(scratch_bufs_.back().host_ptr);
+            if (per_request) {
+                request_tiles_ = {dst, count};
+            } else {
+                std::memcpy(dst, tiles.data(), bytes);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                (void)*static_cast<const volatile int32_t*>(dst);
+            }
         }
         const uint64_t d_logits = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * V_draft * 4);
         const uint64_t d_sel_gate  = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kSelectorRank * 4);
@@ -898,6 +905,15 @@ public:
         return true;
     }
 
+    // The previous request has drained the ACE queue. Publish one contiguous
+    // ReBAR write before launching this request's first speculative round.
+    void prepare_shortlist(std::span<const int32_t> prompt) {
+        if (request_tiles_.empty()) return;
+        prepare_draft_tiles(request_tiles_, V_, prompt);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        (void)*static_cast<const volatile int32_t*>(request_tiles_.data());
+    }
+
     // Synchronous L=1 context commit during M=1 prefill
     bool commit_ctx1(int32_t pos) {
         *p_ctx1_start_pos_ = pos;
@@ -1004,6 +1020,7 @@ public:
             if (sb.size) drv_->free_buffer(sb);
         }
         scratch_bufs_.clear();
+        request_tiles_ = {};
         if (kv_slab_.size) drv_->free_buffer(kv_slab_);
         if (weight_slab_.size) drv_->free_buffer(weight_slab_);
         drv_->destroy_queue(ace_q_);
@@ -1031,6 +1048,7 @@ private:
     KfdBuffer ib_ctx16_buf_{};
     KfdBuffer ib_draft_buf_{};
     std::vector<KfdBuffer> scratch_bufs_;
+    std::span<int32_t> request_tiles_;
 
     KfdQueue         ace_q_{};
     pm4::ComputeRing ace_ring_{};

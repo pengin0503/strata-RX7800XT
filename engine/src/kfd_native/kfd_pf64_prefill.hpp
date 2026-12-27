@@ -4,6 +4,7 @@
 // Path B (Experimental, gated --prefill64/--prefill128): FP16 WMMA PF64/PF128 until KL=0 isolated.
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 
 namespace strata::kfd {
@@ -30,10 +31,64 @@ struct Pf64PrefillConfig {
     return window + ((context > window) ? max_tile : 0);
 }
 
+// Replay starts back at the end of the prompt. Retain its oldest visible
+// position through the last possible speculative store of the reference run.
+[[nodiscard]] constexpr int32_t verify_replay_capacity(
+    int32_t capacity, int32_t window, int32_t prompt, int32_t live_bound) noexcept {
+    const int32_t first = std::max(0, prompt - window + 1);
+    return std::max(capacity, live_bound - first);
+}
+
 // The separate 128-row WMMA projections halve repeated weight tile reads
 // versus fused 64-row Gate+Up. Small and narrow grids still favor fusion.
 [[nodiscard]] constexpr bool use_wide_ffn_projection(uint32_t rows, int32_t width) noexcept {
     return rows >= 256 && rows % 128 == 0 && width >= 16384;
+}
+
+// Only the 8/16-row tails can be padded. Do not build or select a wider
+// stream than a full prompt can use. The non-WMMA row kernels stop at 64.
+[[nodiscard]] constexpr int32_t effective_prefill_tile(
+    int32_t requested, int32_t prompt_bound, bool has_wmma, bool batched_positions = true) noexcept {
+    if (!batched_positions) return 16; // GttControlSlot::prompt_states only covers the short tiles.
+    const auto bound = std::min({requested, prompt_bound, has_wmma ? 512 : 64});
+    return static_cast<int32_t>(std::bit_floor(static_cast<uint32_t>(std::max(16, bound))));
+}
+
+// Include the padded tail without exceeding the allocated context. The live
+// bound already includes the speculative stores of linear DFlash-2.
+[[nodiscard]] constexpr int32_t bounded_fp16_rows(uint64_t live, uint32_t capacity) noexcept {
+    return static_cast<int32_t>(std::min<uint64_t>((live + 15u) & ~uint64_t{15}, capacity));
+}
+
+struct PrefillScratchRows {
+    uint64_t activation, norm, quant, attention, projection, verify;
+};
+
+// The row kernels materialize an FP32 norm and attention output. Wide WMMA
+// writes FP16 directly, except for compressed attention and the INT8 post-norm
+// fallback. Split-K projections need up to four partials per verify row.
+[[nodiscard]] constexpr PrefillScratchRows prefill_scratch_rows(
+    uint32_t tile, uint32_t verify, bool wmma, bool fp16_post_norm, bool compressed) noexcept {
+    const uint32_t row = wmma ? std::min(tile, 32u) : tile;
+    return {
+        .activation = std::max(tile, verify),
+        .norm = row,
+        .quant = std::max(fp16_post_norm ? row : tile, verify),
+        .attention = compressed ? tile : row,
+        .projection = std::max(tile, 4u * verify),
+        .verify = verify,
+    };
+}
+
+struct FfnScratchBytes {
+    uint64_t gate, up;
+};
+
+[[nodiscard]] constexpr FfnScratchBytes ffn_scratch_bytes(
+    uint64_t rows, uint32_t width, bool all_wide_fused) noexcept {
+    const uint64_t separate = (all_wide_fused ? std::min<uint64_t>(64, rows) : rows) * width * sizeof(float);
+    const uint64_t fused = rows * width * sizeof(uint16_t);
+    return {std::max(fused, separate), separate};
 }
 
 // Snap live tail rows to the smallest pre-built StaticIB width in {8, 16, 32, 64, 128, 256, 512}.

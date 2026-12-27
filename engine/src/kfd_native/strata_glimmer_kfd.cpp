@@ -723,6 +723,10 @@ int main(int argc, char** argv) {
     }
 
     const bool multi_req_mode = serve_mode || !batch_jsonl_path.empty();
+    if (multi_req_mode && bench_v16) {
+        std::cerr << "[FAIL] --bench-verify16 and --profile-v16 require a single prompt\n";
+        return 1;
+    }
     if (serve_mode && dflash2_on && !dflash2_mode_explicit) {
         tree_mode = true; // Interactive server defaults to GPU Adaptive Tree + Suffix Hybrid
     }
@@ -980,6 +984,14 @@ int main(int argc, char** argv) {
     // tile sees the same cold block count and its own causal hot prefix.
     if (cold) max_prefill_m = std::min(max_prefill_m, int(KvLayout::Config::kGroupSize));
 
+    // A one-shot prompt bounds both the command streams and the activation
+    // slab. Servers and JSONL batches must still accept any prompt up to ctx.
+    const int32_t prompt_bound = multi_req_mode ? ctx_len : static_cast<int32_t>(prompt_ids.size());
+    max_prefill_m = row_prefill ? effective_prefill_tile(max_prefill_m, prompt_bound, has_wmma_pf_kernels,
+                                                        k_pf64_qknorm && k_pf64_gqa16) : 16;
+    const int32_t glob_fp16_cap = cold ? static_cast<int32_t>(KvLayout::kHot)
+                                      : bounded_fp16_rows(live_bound, fp16_limit);
+
     const int32_t H = static_cast<int32_t>(GlimmerConfig::kHiddenSize);
     const int32_t Q = static_cast<int32_t>(GlimmerConfig::kNumQHeads * GlimmerConfig::kHeadDim);
     const int32_t KV = static_cast<int32_t>(GlimmerConfig::kNumKvHeads * GlimmerConfig::kHeadDim);
@@ -1095,7 +1107,7 @@ int main(int argc, char** argv) {
         if (const auto* tv = wmap.find("output.weight"))      sum_non_ffn_bytes += tv->byte_size;
         const uint64_t est_swa_kv = 39ull * 2ull * static_cast<uint64_t>(swa_ar + max_prefill_m) * static_cast<uint64_t>(KV) * 2ull;
         const uint64_t est_glob_kv = cold ? kv2bit::RotG4KvLayout::bytes_for(ctx_len)
-                                          : (13ull * 2ull * static_cast<uint64_t>(ctx_len) * static_cast<uint64_t>(KV) * 2ull);
+                                          : (13ull * 2ull * static_cast<uint64_t>(glob_fp16_cap) * static_cast<uint64_t>(KV) * 2ull);
         uint64_t est_df2 = 0ull;
         if (dflash2_on) {
             std::error_code ec;
@@ -1289,14 +1301,14 @@ int main(int argc, char** argv) {
     // A full prompt block stores 15 future rows before row zero reads
     // its window. Keep a block of slack without increasing attention span.
     const bool needs_swa_slack = row_prefill || (dflash2_on && !tree_mode);
-    const int32_t swa_cap = needs_swa_slack ? prompt_kv_capacity_for_tile(swa_ar, ctx_len, max_prefill_m) : swa_ar;
+    int32_t swa_cap = needs_swa_slack ? prompt_kv_capacity_for_tile(swa_ar, ctx_len, max_prefill_m) : swa_ar;
+    if (bench_v16 && max_tokens >= 17) {
+        swa_cap = verify_replay_capacity(swa_cap, swa_ar, prompt_bound, static_cast<int32_t>(live_bound));
+    }
     if (needs_swa_slack && ctx_len > swa_ar && swa_cap < swa_ar + 15) {
         std::cerr << "[FAIL] Insufficient SWA slack for 16-row linear batch (swa_cap=" << swa_cap << ")\n";
         return 1;
     }
-    // Round up for the padded tail IB, without exceeding the exact budget.
-    const int32_t glob_fp16_cap = cold ? static_cast<int32_t>(KvLayout::kHot) :
-        kv_2bit ? static_cast<int32_t>(std::min<uint64_t>(fp16_limit, abi::align_up(live_bound, 16))) : ctx_len;
     if (kv_2bit) {
         std::cout << "  Global KV budget=" << KvLayout::bytes_for(ctx_len)
                   << " fp16_rows=" << glob_fp16_cap << " compressed=" << cold << "\n";
@@ -1354,31 +1366,61 @@ int main(int argc, char** argv) {
         tree32_slot = static_cast<GttTreeControl32*>(gtt_tree32_buf.host_ptr);
     }
 
-    // 6. Allocate M<=64-capable activation buffers, 5-tap buffer, StaticIBs
-    const int32_t kMaxM = std::max(tree32_mode ? 32 : 16, (row_prefill && max_prefill_m > 16) ? max_prefill_m : 16);
+    // 6. Allocate activation buffers, the DFlash-2 taps and StaticIBs.
+    // Use the same selection for allocation and dispatch. A single missing
+    // fusion requires full-sized separate FP32 gate and up projections.
+    const auto wide_gu = [&](const LayerVram& lv) -> const elf::ResolvedKernel* {
+        if (I_amd < 4096) return nullptr;
+        if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u) return k_wmma_gu128_xx_256;
+        if (lv.qt_ffn_gate == 21u && lv.qt_ffn_up == 21u) return k_wmma_gu128_ss_256;
+        if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 21u) return k_wmma_gu128_xs_256;
+        if (lv.qt_ffn_gate == 12u && lv.qt_ffn_up == 12u) return k_wmma_gu128_q44_256;
+        if (lv.qt_ffn_gate == 13u && lv.qt_ffn_up == 13u) return k_wmma_gu128_q55_256;
+        if (lv.qt_ffn_gate == 12u && lv.qt_ffn_up == 13u) return k_wmma_gu128_q45_256;
+        if (lv.qt_ffn_gate == 13u && lv.qt_ffn_up == 12u) return k_wmma_gu128_q54_256;
+        return nullptr;
+    };
+    const bool all_wide_fused = max_prefill_m >= 128 &&
+        std::all_of(layers.begin(), layers.end(), [&](const auto& lv) { return wide_gu(lv) != nullptr; });
+    const int32_t verify_m = tree32_mode ? 32 : 16;
+    const auto scratch = prefill_scratch_rows(max_prefill_m, verify_m, has_wmma_pf_kernels,
+                                              k_post_b_f16 != nullptr, cold);
     const int32_t lm_tiles = (V + 31) / 32; // bn_waves = 2 -> 32 rows/tile
-    auto d_x         = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * H * 4, true);
-    auto d_norm      = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * H * 4, false);
-    auto d_xf16      = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * I * 2, false);
-    auto d_xi8       = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * I, false);
-    auto d_xscale    = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * (I / 32) * 4, false);
-    auto d_q         = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * Q * 4, false);
-    auto d_k         = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * KV * 4, false);
-    auto d_v         = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * KV * 4, false);
-    auto d_k_part    = drv.alloc_buffer(MemoryDomain::VramData, 4ull * static_cast<uint64_t>(kMaxM) * KV * 4, false);
-    auto d_v_part    = drv.alloc_buffer(MemoryDomain::VramData, 4ull * static_cast<uint64_t>(kMaxM) * KV * 4, false);
-    auto d_gate      = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * Q * 4, false);
-    auto d_attn_out  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * Q * 4, false);
-    const int32_t proj_out_rows = std::max(kMaxM, 4 * (tree32_mode ? 32 : 16));
-    auto d_proj_out  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(proj_out_rows) * H * 4, false);
-    auto d_ffn_gate  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * I * 4, false);
-    auto d_ffn_up    = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * I * 4, false);
-    auto d_part_val  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * lm_tiles * 4, false);
-    auto d_part_idx  = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * lm_tiles * 4, false);
-    auto d_btaps_f16 = drv.alloc_buffer(MemoryDomain::VramData, static_cast<uint64_t>(kMaxM) * 5 * H * 2, false);
+    const int32_t max_width = std::max(H, I_amd);
+    auto d_x         = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * H * 4, true);
+    auto d_norm      = drv.alloc_buffer(MemoryDomain::VramData, scratch.norm * H * 4, false);
+    auto d_xf16      = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * max_width * 2, false);
+    auto d_xi8       = drv.alloc_buffer(MemoryDomain::VramData, scratch.quant * max_width, false);
+    auto d_xscale    = drv.alloc_buffer(MemoryDomain::VramData, scratch.quant * (max_width / 32) * 4, false);
+    auto d_q         = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * Q * 4, false);
+    auto d_k         = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * KV * 4, false);
+    auto d_v         = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * KV * 4, false);
+    auto d_k_part    = drv.alloc_buffer(MemoryDomain::VramData, 4 * scratch.verify * KV * 4, false);
+    auto d_v_part    = drv.alloc_buffer(MemoryDomain::VramData, 4 * scratch.verify * KV * 4, false);
+    auto d_gate      = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * Q * 4, false);
+    auto d_attn_out  = drv.alloc_buffer(MemoryDomain::VramData, scratch.attention * Q * 4, false);
+    auto d_proj_out  = drv.alloc_buffer(MemoryDomain::VramData, scratch.projection * H * 4, false);
+    const auto ffn = ffn_scratch_bytes(scratch.activation, I_amd, all_wide_fused);
+    auto d_ffn_gate  = drv.alloc_buffer(MemoryDomain::VramData, ffn.gate, false);
+    auto d_ffn_up    = drv.alloc_buffer(MemoryDomain::VramData, ffn.up, false);
+    // Wide prefill projects just its final row. Only verify and short tails
+    // reduce more logits, with at most 16 (or Tree32's 32) rows.
+    auto d_part_val  = drv.alloc_buffer(MemoryDomain::VramData, scratch.verify * lm_tiles * 4, false);
+    auto d_part_idx  = drv.alloc_buffer(MemoryDomain::VramData, scratch.verify * lm_tiles * 4, false);
+    auto d_btaps_f16 = drv.alloc_buffer(MemoryDomain::VramData, (dflash2_on ? scratch.activation : scratch.verify) * 5 * H * 2, false);
     auto ib_decode   = drv.alloc_buffer(MemoryDomain::VramData, 1u << 20, true, abi::kGpuPageSize, true);
     auto ib_prefill  = drv.alloc_buffer(MemoryDomain::VramData, (max_prefill_m > 128) ? (4ull << 20) : estimate_pf64_budget(max_prefill_m).ib_pool_bytes, true, abi::kGpuPageSize, true);
-    auto d_pf_btoks  = drv.alloc_buffer(MemoryDomain::GttCoherent, 4096ull, true, abi::kGpuPageSize, true);
+    // The inline GTT token array covers up to 128 rows. Wider streams must
+    // never fall back to it on allocation failure.
+    KfdBuffer d_pf_btoks{};
+    if (static_cast<size_t>(max_prefill_m) > std::size(slot->pf64_btoks)) {
+        auto buf = drv.alloc_buffer(MemoryDomain::GttCoherent, abi::kGpuPageSize, true);
+        if (!buf) {
+            std::cerr << "[FAIL] Wide prefill GTT token buffer allocation failed\n";
+            return 1;
+        }
+        d_pf_btoks = *buf;
+    }
     auto ib_v16_pre  = drv.alloc_buffer(MemoryDomain::VramData, 1u << 20, true, abi::kGpuPageSize, true);
     auto ib_v16_post = drv.alloc_buffer(MemoryDomain::VramData, 256u << 10, true, abi::kGpuPageSize, true);
     auto ib_repack   = drv.alloc_buffer(MemoryDomain::GttCoherent, 256u << 10, true, abi::kGpuPageSize, true);
@@ -1631,8 +1673,8 @@ int main(int argc, char** argv) {
         prefix = full;
     };
     const uint64_t btoks_va   = gtt_buf->gpu_va + offsetof(GttControlSlot, btoks);
-    const uint64_t pf64_bt_va = d_pf_btoks ? d_pf_btoks->gpu_va : (gtt_buf->gpu_va + offsetof(GttControlSlot, pf64_btoks));
-    int32_t* const pf_btoks_host = d_pf_btoks ? static_cast<int32_t*>(d_pf_btoks->host_ptr) : slot->pf64_btoks;
+    const uint64_t pf64_bt_va = d_pf_btoks.size ? d_pf_btoks.gpu_va : (gtt_buf->gpu_va + offsetof(GttControlSlot, pf64_btoks));
+    int32_t* const pf_btoks_host = d_pf_btoks.size ? static_cast<int32_t*>(d_pf_btoks.host_ptr) : slot->pf64_btoks;
     const uint64_t pf64_am_va = gtt_buf->gpu_va + offsetof(GttControlSlot, pf64_argmax);
     const uint64_t states_va  = gtt_buf->gpu_va + offsetof(GttControlSlot, prompt_states);
     const uint64_t pos_va_top = gtt_buf->gpu_va + offsetof(GttControlSlot, pos);
@@ -2284,17 +2326,7 @@ int main(int argc, char** argv) {
 
             uint64_t down_x_f16_va = d_xf16->gpu_va;
             const bool wide_ffn = use_wide_ffn_projection(rows, I_amd);
-            const auto* k_gu128 = [&]() -> decltype(k_wmma_gu128_xx_256) {
-                if (rows < 128u || (rows % 128u != 0u) || I_amd < 4096) return nullptr;
-                if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u) return k_wmma_gu128_xx_256;
-                if (lv.qt_ffn_gate == 21u && lv.qt_ffn_up == 21u) return k_wmma_gu128_ss_256;
-                if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 21u) return k_wmma_gu128_xs_256;
-                if (lv.qt_ffn_gate == 12u && lv.qt_ffn_up == 12u) return k_wmma_gu128_q44_256;
-                if (lv.qt_ffn_gate == 13u && lv.qt_ffn_up == 13u) return k_wmma_gu128_q55_256;
-                if (lv.qt_ffn_gate == 12u && lv.qt_ffn_up == 13u) return k_wmma_gu128_q45_256;
-                if (lv.qt_ffn_gate == 13u && lv.qt_ffn_up == 12u) return k_wmma_gu128_q54_256;
-                return nullptr;
-            }();
+            const auto* k_gu128 = rows >= 128u && rows % 128u == 0u ? wide_gu(lv) : nullptr;
             if (k_gu128 != nullptr) {
                 const uint32_t gx = static_cast<uint32_t>((I_amd + 127) / 128);
                 down_x_f16_va = d_ffn_gate->gpu_va;
@@ -2478,10 +2510,11 @@ int main(int argc, char** argv) {
     // Shelf Port #3: 2-Stage 3-bit Head Screen for Verify16/32 Q6_K LM-Head (VRAM-budget gated)
     KfdBuffer d_hs_w3{};
     KfdBuffer d_hs_bmax{};
-    KfdBuffer d_hs_meta{}; // [0..2047]: unique_blocks[512], [2048..2051]: unique_count
+    KfdBuffer d_hs_meta{};
     bool head_screen_on = false;
     const int32_t hs_nb_v = (V + 127) / 128;
-    const int32_t hs_max_unique = std::min(512, std::min(hs_nb_v, (tree32_mode ? 32 : 16) * hs_hot));
+    const auto hs = head_screen_layout(hs_nb_v, verify_m, hs_hot);
+    const int32_t hs_max_unique = hs.max_unique;
     if (!disable_head_screen && (dflash2_on || bench_v16) &&
         static_cast<uint32_t>(t_out_w->ggml_type) == 14u &&
         hs_nb_v <= 2048 && (H & 255) == 0 &&
@@ -2493,7 +2526,7 @@ int main(int argc, char** argv) {
         }
         const uint64_t hs_w3_bytes = static_cast<uint64_t>(hs_nb_v) * 8ull * static_cast<uint64_t>(H >> 8) * 1600ull;
         const uint64_t hs_bmax_bytes = 32ull * static_cast<uint64_t>(hs_nb_v) * 4ull;
-        const uint64_t hs_meta_bytes = 8192ull;
+        const uint64_t hs_meta_bytes = abi::align_up(hs.bytes, abi::kGpuPageSize);
         const uint64_t hs_need = hs_w3_bytes + hs_bmax_bytes + hs_meta_bytes + (128ull << 20);
         if (drv.vram_used_bytes() + hs_need <= hs_vram_cap) {
             auto r_w3   = drv.alloc_buffer(MemoryDomain::VramData, hs_w3_bytes, false);
@@ -2520,7 +2553,7 @@ int main(int argc, char** argv) {
                         auto t_hs1 = std::chrono::steady_clock::now();
                         std::cout << "[KFD HEAD-SCREEN] 3-bit signed Tile16-SOA ready ("
                                   << (static_cast<double>(hs_w3_bytes) / (1024.0 * 1024.0)) << " MiB, hot="
-                                  << hs_hot << ", max_u=" << hs_max_unique << ", build="
+                                  << hs.hot << ", max_u=" << hs_max_unique << ", build="
                                   << std::chrono::duration<double, std::milli>(t_hs1 - t_hs0).count() << " ms)\n";
                     } else {
                         std::cerr << "[WARN] head_screen build timeout; falling back to full Q6_K LM-Head\n";
@@ -2534,7 +2567,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    const int32_t verify_m = tree32_mode ? 32 : 16;
     const uint32_t verify_mu = static_cast<uint32_t>(verify_m);
     const uint64_t verify_btoks_va = tree32_mode ? (gtt_tree32_buf.gpu_va + offsetof(GttTreeControl32, btoks)) : btoks_va;
     const uint64_t verify_argmax_va = tree32_mode ? (gtt_tree32_buf.gpu_va + offsetof(GttTreeControl32, argmax)) : argmax_va;
@@ -2595,7 +2627,7 @@ int main(int argc, char** argv) {
     const uint64_t masks32_va = tree32_mode ? (gtt_tree32_buf.gpu_va + offsetof(GttTreeControl32, masks)) : 0ull;
     const uint64_t acc_nodes32_va = tree32_mode ? (gtt_tree32_buf.gpu_va + offsetof(GttTreeControl32, accepted_node_indices)) : 0ull;
     const uint64_t acc_len32_va = tree32_mode ? (gtt_tree32_buf.gpu_va + offsetof(GttTreeControl32, accepted_len)) : 0ull;
-    const uint64_t tree_stride = static_cast<uint64_t>(kMaxM) * KV * sizeof(uint16_t);
+    const uint64_t tree_stride = scratch.verify * KV * sizeof(uint16_t);
     // Repacking has completed. Reuse its command storage for the path commit.
     pm4::StaticIB commit{static_cast<uint32_t*>(ib_repack->host_ptr), ib_repack->gpu_va,
                          0u, (256u << 10) / 4u};
@@ -2939,8 +2971,8 @@ int main(int argc, char** argv) {
     uint32_t prof_t_end = 0u;
     if (head_screen_on) {
         const uint64_t hs_u_blocks_va  = d_hs_meta.gpu_va;
-        const uint64_t hs_u_count_va   = d_hs_meta.gpu_va + 2048ull;
-        const uint64_t hs_row_picks_va = d_hs_meta.gpu_va + 4096ull;
+        const uint64_t hs_u_count_va   = d_hs_meta.gpu_va + hs.count_offset;
+        const uint64_t hs_row_picks_va = d_hs_meta.gpu_va + hs.picks_offset;
         if (!HsacoRegistry::emit_kernel(
             ib_post, arena, drv, *k_hs_q128, static_cast<uint32_t>(H >> 7), verify_mu, 1u, 128u, 1u, 1u,
             QuantizeF16ToI8Args{d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, verify_m, H})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
@@ -2960,14 +2992,14 @@ int main(int argc, char** argv) {
         if (!HsacoRegistry::emit_kernel(
             ib_post, arena, drv, *k_hs_pickr, verify_mu, 1u, 1u, 32u, 1u, 1u,
             LmHead3BitPickRowsArgs{
-                d_hs_bmax.gpu_va, hs_row_picks_va, verify_m, hs_nb_v, hs_hot, 0})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
+                d_hs_bmax.gpu_va, hs_row_picks_va, verify_m, hs_nb_v, hs.hot, 0})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
         ++v16_kernels;
         ib_post.emit_intra_chain_barrier();
         if (!HsacoRegistry::emit_kernel(
             ib_post, arena, drv, *k_hs_dedup, 1u, 1u, 1u, 256u, 1u, 1u,
             LmHead3BitDedupHotArgs{
                 hs_row_picks_va, hs_u_blocks_va, hs_u_count_va,
-                verify_m * hs_hot, hs_nb_v, hs_max_unique, 0})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
+                hs.picks, hs_nb_v, hs_max_unique, 0})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
         ++v16_kernels;
         ib_post.emit_intra_chain_barrier();
         const uint32_t ps_hs2 = prof_mark(ib_post);
@@ -3433,6 +3465,7 @@ int main(int argc, char** argv) {
         if (verbose_cli && cold) std::cout << "  Global KV cold blocks after prompt=" << kv2b_cold_blocks << "\n";
         const auto td0 = std::chrono::steady_clock::now();
         if (dflash2_on && req_max_tokens > 1 && !finished()) {
+            df2_engine.prepare_shortlist(req_prompt_ids);
             // Pure 0-HIP / 0-ROCr DFlash-2 Speculative Decode with Wave B Dynamic 48K Shortlist,
             // Wave C Adaptive Tree + Hybrid HistoryCopy/Neural Arbitrator, and ACE Context Overlap!
             if (!draft_history) draft_history.emplace();
@@ -4048,6 +4081,7 @@ int main(int argc, char** argv) {
     if (d_hs_meta.size) drv.free_buffer(d_hs_meta);
     if (d_hs_bmax.size) drv.free_buffer(d_hs_bmax);
     if (d_hs_w3.size) drv.free_buffer(d_hs_w3);
+    if (d_pf_btoks.size) drv.free_buffer(d_pf_btoks);
     if (sr_scratch.valid()) drv.free_buffer(sr_scratch.slab);
     if (kv2bit_slab.size) drv.free_buffer(kv2bit_slab);
     if (ib_kv2b_evict_buf.size) drv.free_buffer(ib_kv2b_evict_buf);

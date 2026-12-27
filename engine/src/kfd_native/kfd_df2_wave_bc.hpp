@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <span>
 #include <vector>
 
@@ -61,6 +62,15 @@ inline constexpr int32_t kDraftRows = 49152;
     }
     if (tiles.back() == count - 1) return {};
     return tiles;
+}
+
+// A multi-request IB keeps the same GPU pointer. Restore the identity
+// mapping explicitly when a new prompt needs no high-vocabulary tiles.
+inline void prepare_draft_tiles(std::span<int32_t> resident, int32_t vocab,
+                                std::span<const int32_t> prompt_with_bos) {
+    const auto tiles = draft_tiles(vocab, static_cast<int32_t>(resident.size() * 16), prompt_with_bos);
+    if (tiles.empty()) std::iota(resident.begin(), resident.end(), 0);
+    else std::copy(tiles.begin(), tiles.end(), resident.begin());
 }
 
 struct alignas(8) Df2Q6kTop2ShortlistArgs {

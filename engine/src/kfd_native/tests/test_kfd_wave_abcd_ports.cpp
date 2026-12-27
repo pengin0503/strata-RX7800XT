@@ -390,6 +390,67 @@ void test_shared_row_masked_v_64key_parity() {
 
 // 3. PF64 multi-tier tile alignment & buffer budget
 void test_pf64_prefill_planner() {
+    // The Verify16 benchmark replays the first generated block after the
+    // decode loop. Its oldest SWA row must survive speculative lookahead.
+    static_assert(verify_replay_capacity(2064, 2048, 2048, 2126) == 2125);
+    static_assert(verify_replay_capacity(2048, 2048, 20, 36) == 2048);
+    static_assert(verify_replay_capacity(2048, 2048, 4096, 4112) == 2063);
+    const auto head = head_screen_layout(1579, 32, 33);
+    KFD_CHECK(head.picks == 1056 && head.max_unique == 1056);
+    KFD_CHECK(head.count_offset >= 1056 * 4 && head.picks_offset >= head.count_offset + 4);
+    KFD_CHECK(head.bytes >= head.picks_offset + 1056 * 4);
+    const auto all = head_screen_layout(1579, 16, std::numeric_limits<int32_t>::max());
+    KFD_CHECK(all.hot == 1579 && all.picks == 25264 && all.max_unique == 1579);
+    KFD_CHECK(head_screen_layout(1579, 16, 16).bytes <= 4096);
+    // The per-row fallback only has 16 GTT prompt state entries.
+    static_assert(effective_prefill_tile(512, 1024, false, false) == 16);
+    static_assert(effective_prefill_tile(512, 1024, true, false) == 16);
+    // A single prompt cannot dispatch wider than its largest full tile.
+    // The 8/16-row padded tail still needs the original row kernel.
+    for (const int limit : {16, 32, 64, 128, 256, 512}) {
+        for (const int prompt : {1, 7, 15, 16, 17, 31, 32, 63, 64, 127, 128, 255, 256, 511, 512, 1023}) {
+            for (const bool wmma : {false, true}) {
+                const int planned = effective_prefill_tile(limit, prompt, wmma);
+                const int built = wmma ? limit : std::min(limit, 64);
+                KFD_CHECK(planned <= built && planned <= std::max(16, prompt));
+                for (const bool tree : {false, true}) {
+                    for (int left = prompt; left > 0;) {
+                        const int rows = select_pf64_prefill_rows(left, left + 16, built, tree);
+                        KFD_CHECK(select_pf64_prefill_rows(left, left + 16, planned, tree) == rows);
+                        left -= rows;
+                    }
+                }
+            }
+        }
+    }
+    // Keep context padding within the caller's hard limit, including a
+    // non-aligned multi-request capacity and the final speculative write.
+    static_assert(bounded_fp16_rows(193, 262144) == 208);
+    static_assert(bounded_fp16_rows(4097, 4097) == 4097);
+    static_assert(bounded_fp16_rows(4096, 4096) == 4096);
+    static_assert(bounded_fp16_rows(128 + 63 + 15, 4096) == 208);
+    constexpr auto wide = prefill_scratch_rows(512, 16, true, true, false);
+    static_assert(wide.activation == 512 && wide.projection == 512 && wide.verify == 16);
+    static_assert(wide.norm == 32 && wide.quant == 32 && wide.attention == 32);
+    constexpr auto tree32 = prefill_scratch_rows(16, 32, true, true, false);
+    static_assert(tree32.activation == 32 && tree32.quant == 32 && tree32.projection == 128);
+    constexpr auto cold = prefill_scratch_rows(64, 16, true, false, true);
+    static_assert(cold.attention == 64 && cold.quant == 64 && cold.norm == 32);
+    constexpr auto rows = prefill_scratch_rows(64, 16, false, true, false);
+    static_assert(rows.norm == 64 && rows.quant == 64 && rows.attention == 64);
+    // Fused PF128+ writes just FP16 gate*up. Keep both FP32 outputs
+    // for every narrower stream and any model with an unfused layer.
+    constexpr auto fused = ffn_scratch_bytes(512, 19968, true);
+    static_assert(fused.gate == 20447232 && fused.up == 5111808);
+    for (unsigned m : {16u, 32u, 64u, 128u, 256u, 512u}) {
+        for (unsigned width : {256u, 4096u, 14336u, 19968u}) {
+            const auto full = ffn_scratch_bytes(m, width, false);
+            const auto reduced = ffn_scratch_bytes(m, width, true);
+            KFD_CHECK(full.gate == m * width * 4 && full.up == full.gate);
+            KFD_CHECK(reduced.gate >= m * width * 2 && reduced.gate >= reduced.up);
+            KFD_CHECK(reduced.up >= std::min(m, 64u) * width * 4);
+        }
+    }
     static_assert(!use_wide_ffn_projection(64, 19968));
     static_assert(!use_wide_ffn_projection(128, 19968));
     static_assert(!use_wide_ffn_projection(256, 256));
@@ -422,6 +483,15 @@ void test_dynamic_48k_shortlist() {
     KFD_CHECK(draft_tiles(v, rows, bare).empty());
     const auto map = draft_tiles(v, rows, ids);
     KFD_CHECK(map.size() == rows / 16);
+    // A batch and a serving session share one resident table. Switch
+    // prompts twice, including back to a contiguous vocabulary.
+    std::vector<int32_t> resident(rows / 16);
+    prepare_draft_tiles(resident, v, ids);
+    KFD_CHECK(resident == map);
+    prepare_draft_tiles(resident, v, std::array{200000, 123, 76976});
+    KFD_CHECK(resident.back() == 4811 && resident[3070] == 3070);
+    prepare_draft_tiles(resident, v, bare);
+    for (int32_t i = 0; i < rows / 16; ++i) KFD_CHECK(resident[i] == i);
     KFD_CHECK(std::is_sorted(map.begin(), map.end()));
     KFD_CHECK(std::adjacent_find(map.begin(), map.end()) == map.end());
     for (int t = 0; t < 32768; ++t) KFD_CHECK(map[t / 16] * 16 + t % 16 == t);

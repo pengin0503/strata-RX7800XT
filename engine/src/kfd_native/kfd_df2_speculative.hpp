@@ -342,78 +342,74 @@ public:
                           << "Use a drafter trained for the matching target revision (e.g. dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf).\n";
             }
         }
-        auto req = [&](const std::string& n) -> const glimmer::loader::LoadedTensorView* {
-            const auto* tv = wmap.find(n);
-            if (!tv) std::cerr << "[FAIL] Df2 missing tensor: " << n << "\n";
-            return tv;
-        };
-
+        using Kind = Df2MatrixLayout::Kind;
+        using Upload = Df2MatrixLayout::Upload;
         struct PlanEntry {
-            const glimmer::loader::LoadedTensorView* tv{nullptr};
-            uint64_t* out_va{nullptr};
-            uint64_t  dst_bytes{0};
-            bool      expand_q8_to_bf16{false};
+            const glimmer::loader::LoadedTensorView* tv;
+            uint64_t* out_va;
+            Df2MatrixLayout layout;
+            Upload upload;
         };
         std::vector<PlanEntry> plan;
+        plan.reserve(6 + 15 * kNumLayers);
         uint64_t slab_sz = 0;
         has_q8_0_ = false;
-        auto add_t = [&](const std::string& n, uint64_t* out_va, uint32_t* out_qt = nullptr,
-                         bool allow_q8_to_bf16 = false) -> bool {
-            const auto* tv = req(n);
-            if (!tv) return false;
+        auto add_t = [&](const std::string& n, uint64_t* out_va, Df2MatrixLayout layout,
+                         uint32_t* out_qt = nullptr, uint32_t fused_gate_qt = 0) -> bool {
+            const auto* tv = wmap.find(n);
+            if (!tv) {
+                std::cerr << "[FAIL] Df2 missing tensor: " << n << "\n";
+                return false;
+            }
             const uint32_t qt = static_cast<uint32_t>(tv->ggml_type);
-            if (out_qt) {
-                *out_qt = qt;
-                if (qt == 8u) has_q8_0_ = true;
+            const auto upload = layout.upload(tv->dims, qt, fused_gate_qt);
+            if (upload == Upload::Invalid) {
+                std::cerr << "[FAIL] Df2 incompatible tensor " << n << " (ggml_type=" << qt;
+                if (layout.kind == Kind::F32) std::cerr << ", expected " << layout.rows * layout.cols << " floats";
+                else std::cerr << ", expected dims=[" << layout.cols << ", " << layout.rows << "]";
+                if (fused_gate_qt) std::cerr << ", expected gate type=" << fused_gate_qt;
+                std::cerr << ")\n";
+                return false;
             }
-            bool expand_q8 = false;
-            uint64_t dst_bytes = tv->byte_size;
-            if (allow_q8_to_bf16) {
-                if (qt == 8u) {
-                    if ((tv->byte_size % 34ull) != 0ull) {
-                        std::cerr << "[FAIL] Df2 Q8_0 selector tensor not block-aligned: " << n << "\n";
-                        return false;
-                    }
-                    expand_q8 = true;
-                    dst_bytes = df2_q8_0_bf16_bytes(tv->byte_size);
-                } else if (qt != 30u) {
-                    std::cerr << "[FAIL] Df2 selector codebook unsupported ggml_type=" << qt
-                              << " for " << n << " (expected BF16=30 or Q8_0=8)\n";
-                    return false;
-                }
-            }
+            if (out_qt) *out_qt = qt;
+            if (upload == Upload::Repack && qt == 8u) has_q8_0_ = true;
             slab_sz = abi::align_up(slab_sz, 256ull);
             *out_va = slab_sz;
-            slab_sz += dst_bytes;
-            plan.push_back(PlanEntry{tv, out_va, dst_bytes, expand_q8});
+            slab_sz += upload == Upload::ExpandBf16 ? df2_q8_0_bf16_bytes(tv->byte_size) : tv->byte_size;
+            plan.push_back({tv, out_va, layout, upload});
             return true;
         };
 
-        if (!add_t("fc.weight", &w_fc_, &qt_fc_) ||
-            !add_t("enc.output_norm.weight", &w_enc_norm_) ||
-            !add_t("output_norm.weight", &w_out_norm_) ||
-            !add_t("selector_hidden.weight", &w_sel_hidden_, &qt_sel_hidden_) ||
-            !add_t("selector_predecessor.weight", &w_sel_pred_, &qt_sel_pred_, /*allow_q8_to_bf16=*/true) ||
-            !add_t("selector_successor.weight", &w_sel_succ_, &qt_sel_succ_, /*allow_q8_to_bf16=*/true)) return false;
+        const Df2MatrixLayout norm{1, H, Kind::F32};
+        const Df2MatrixLayout head_norm{1, 128, Kind::F32};
+        const Df2MatrixLayout base{4, H, Kind::F32};
+        const Df2MatrixLayout codebook{V, kSelectorRank, Kind::Codebook};
+        const Df2MatrixLayout conv{1664, H, Kind::Projection};
+        if (!add_t("fc.weight", &w_fc_, {H, 5 * H}, &qt_fc_) ||
+            !add_t("enc.output_norm.weight", &w_enc_norm_, norm) ||
+            !add_t("output_norm.weight", &w_out_norm_, norm) ||
+            !add_t("selector_hidden.weight", &w_sel_hidden_, {kSelectorRank, H, Kind::Projection}, &qt_sel_hidden_) ||
+            !add_t("selector_predecessor.weight", &w_sel_pred_, codebook) ||
+            !add_t("selector_successor.weight", &w_sel_succ_, codebook)) return false;
 
         for (int l = 0; l < kNumLayers; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";
             auto& lv = layers_[static_cast<size_t>(l)];
-            if (!add_t(p + "attn_q.weight", &lv.wq, &lv.qt_wq) ||
-                !add_t(p + "attn_k.weight", &lv.wk, &lv.qt_wk) ||
-                !add_t(p + "attn_v.weight", &lv.wv, &lv.qt_wv) ||
-                !add_t(p + "attn_output.weight", &lv.wo, &lv.qt_wo) ||
-                !add_t(p + "ffn_gate.weight", &lv.ffn_gate, &lv.qt_ffn_gate) ||
-                !add_t(p + "ffn_up.weight", &lv.ffn_up, &lv.qt_ffn_up) ||
-                !add_t(p + "ffn_down.weight", &lv.ffn_down, &lv.qt_ffn_down) ||
-                !add_t(p + "attn_norm.weight", &lv.attn_norm) ||
-                !add_t(p + "ffn_norm.weight", &lv.ffn_norm) ||
-                !add_t(p + "attn_q_norm.weight", &lv.q_norm) ||
-                !add_t(p + "attn_k_norm.weight", &lv.k_norm) ||
-                !add_t(p + "attn_conv_base", &lv.attn_conv_base) ||
-                !add_t(p + "attn_conv_proj.weight", &lv.attn_conv_proj, &lv.qt_attn_conv_proj) ||
-                !add_t(p + "ffn_conv_base", &lv.ffn_conv_base) ||
-                !add_t(p + "ffn_conv_proj.weight", &lv.ffn_conv_proj, &lv.qt_ffn_conv_proj)) return false;
+            if (!add_t(p + "attn_q.weight", &lv.wq, {4096, H}, &lv.qt_wq) ||
+                !add_t(p + "attn_k.weight", &lv.wk, {1024, H}, &lv.qt_wk) ||
+                !add_t(p + "attn_v.weight", &lv.wv, {1024, H}, &lv.qt_wv) ||
+                !add_t(p + "attn_output.weight", &lv.wo, {H, 4096}, &lv.qt_wo) ||
+                !add_t(p + "ffn_gate.weight", &lv.ffn_gate, {kFfnInter, H}, &lv.qt_ffn_gate) ||
+                !add_t(p + "ffn_up.weight", &lv.ffn_up, {kFfnInter, H}, &lv.qt_ffn_up, lv.qt_ffn_gate) ||
+                !add_t(p + "ffn_down.weight", &lv.ffn_down, {H, kFfnInter}, &lv.qt_ffn_down) ||
+                !add_t(p + "attn_norm.weight", &lv.attn_norm, norm) ||
+                !add_t(p + "ffn_norm.weight", &lv.ffn_norm, norm) ||
+                !add_t(p + "attn_q_norm.weight", &lv.q_norm, head_norm) ||
+                !add_t(p + "attn_k_norm.weight", &lv.k_norm, head_norm) ||
+                !add_t(p + "attn_conv_base", &lv.attn_conv_base, base) ||
+                !add_t(p + "attn_conv_proj.weight", &lv.attn_conv_proj, conv, &lv.qt_attn_conv_proj) ||
+                !add_t(p + "ffn_conv_base", &lv.ffn_conv_base, base) ||
+                !add_t(p + "ffn_conv_proj.weight", &lv.ffn_conv_proj, conv, &lv.qt_ffn_conv_proj)) return false;
         }
 
         // Reuse the target model's double-buffered SDMA upload. The entire
@@ -428,7 +424,7 @@ public:
         std::vector<uint16_t> q8_bf16_chunk;
         for (auto& entry : plan) {
             *entry.out_va += weight_slab_.gpu_va;
-            if (entry.expand_q8_to_bf16) {
+            if (entry.upload == Upload::ExpandBf16) {
                 const size_t total_blocks = static_cast<size_t>(entry.tv->byte_size / 34ull);
                 constexpr size_t kChunkBlocks = 16384u; // 1 MiB BF16 per chunk
                 if (q8_bf16_chunk.size() < kChunkBlocks * 32u) {
@@ -458,29 +454,12 @@ public:
             return false;
         }
 
-        // 3. Tile16-repack all Q4_K/Q8_0 drafter linear weights (incl. Q8_0/Q4_K conv_proj & selector_hidden) via PM4+SDMA6!
+        // Reuse the checked N and K, including quantized conv and selector projections.
         auto rp0 = std::chrono::steady_clock::now();
-        auto do_rp = [&](const std::string& n, uint64_t va, int32_t N, int32_t K) -> bool {
-            const auto* tv = req(n);
-            return tv && repack_fn(va, static_cast<uint32_t>(tv->ggml_type), N, K, tv->byte_size);
-        };
-        if (!do_rp("fc.weight", w_fc_, H, 5 * H)) return false;
-        if ((qt_sel_hidden_ == 8u || qt_sel_hidden_ == 12u) &&
-            !do_rp("selector_hidden.weight", w_sel_hidden_, kSelectorRank, H)) return false;
-        for (int l = 0; l < kNumLayers; ++l) {
-            const std::string p = "blk." + std::to_string(l) + ".";
-            const auto& lv = layers_[static_cast<size_t>(l)];
-            if (!do_rp(p + "attn_q.weight", lv.wq, 4096, H) ||
-                !do_rp(p + "attn_k.weight", lv.wk, 1024, H) ||
-                !do_rp(p + "attn_v.weight", lv.wv, 1024, H) ||
-                !do_rp(p + "attn_output.weight", lv.wo, H, 4096) ||
-                !do_rp(p + "ffn_gate.weight", lv.ffn_gate, kFfnInter, H) ||
-                !do_rp(p + "ffn_up.weight", lv.ffn_up, kFfnInter, H) ||
-                !do_rp(p + "ffn_down.weight", lv.ffn_down, H, kFfnInter)) return false;
-            if ((lv.qt_attn_conv_proj == 8u || lv.qt_attn_conv_proj == 12u) &&
-                !do_rp(p + "attn_conv_proj.weight", lv.attn_conv_proj, 1664, H)) return false;
-            if ((lv.qt_ffn_conv_proj == 8u || lv.qt_ffn_conv_proj == 12u) &&
-                !do_rp(p + "ffn_conv_proj.weight", lv.ffn_conv_proj, 1664, H)) return false;
+        for (const auto& entry : plan) {
+            if (entry.upload != Upload::Repack) continue;
+            if (!repack_fn(*entry.out_va, static_cast<uint32_t>(entry.tv->ggml_type),
+                           entry.layout.rows, entry.layout.cols, entry.tv->byte_size)) return false;
         }
         auto rp1 = std::chrono::steady_clock::now();
         repack_ms_ = std::chrono::duration<double, std::milli>(rp1 - rp0).count();
@@ -1208,7 +1187,7 @@ private:
     uint32_t qt_fc_{12u};
     bool     has_q8_0_{false};
     uint64_t w_sel_hidden_{0}, w_sel_pred_{0}, w_sel_succ_{0};
-    uint32_t qt_sel_hidden_{30u}, qt_sel_pred_{30u}, qt_sel_succ_{30u};
+    uint32_t qt_sel_hidden_{30u};
     std::array<LayerVram, kNumLayers> layers_{};
 
     int32_t* p_ctx1_start_pos_{nullptr};

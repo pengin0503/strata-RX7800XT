@@ -1414,8 +1414,10 @@ int main(int argc, char** argv) {
     auto d_part_val  = drv.alloc_buffer(MemoryDomain::VramData, scratch.verify * lm_tiles * 4, false);
     auto d_part_idx  = drv.alloc_buffer(MemoryDomain::VramData, scratch.verify * lm_tiles * 4, false);
     auto d_btaps_f16 = drv.alloc_buffer(MemoryDomain::VramData, (dflash2_on ? scratch.activation : scratch.verify) * 5 * H * 2, false);
-    auto ib_decode   = drv.alloc_buffer(MemoryDomain::VramData, 1u << 20, true, abi::kGpuPageSize, true);
-    auto ib_prefill  = drv.alloc_buffer(MemoryDomain::VramData, (max_prefill_m > 128) ? (4ull << 20) : estimate_pf64_budget(max_prefill_m).ib_pool_bytes, true, abi::kGpuPageSize, true);
+    const bool split_hot = cold && row_prefill && max_prefill_m == 64 && has_wmma_pf_kernels;
+    constexpr uint32_t decode_bytes = 1u << 20;
+    const auto ib_bytes = decode_bytes + prefill_ib_bytes(max_prefill_m, split_hot);
+    auto ib_decode   = drv.alloc_buffer(MemoryDomain::VramData, ib_bytes, true, abi::kGpuPageSize, true);
     // The inline GTT token array covers up to 128 rows. Wider streams must
     // never fall back to it on allocation failure.
     KfdBuffer d_pf_btoks{};
@@ -1432,7 +1434,7 @@ int main(int argc, char** argv) {
     auto ib_repack   = drv.alloc_buffer(MemoryDomain::GttCoherent, 256u << 10, true, abi::kGpuPageSize, true);
     if (!d_x || !d_norm || !d_xf16 || !d_xi8 || !d_xscale || !d_q || !d_k || !d_v || !d_gate || !d_attn_out ||
         !d_proj_out || !d_ffn_gate || !d_ffn_up || !d_part_val || !d_part_idx || !d_btaps_f16 ||
-        !ib_decode || !ib_prefill || !ib_v16_pre || !ib_v16_post || !ib_repack) {
+        !ib_decode || !ib_v16_pre || !ib_v16_post || !ib_repack) {
         std::cerr << "[FAIL] Scratch/control buffer alloc failed\n";
         return 1;
     }
@@ -1615,7 +1617,7 @@ int main(int argc, char** argv) {
 
     // 8. Build the single-token and row-parallel command streams.
     arena.reset();
-    pm4::StaticIB ib{static_cast<uint32_t*>(ib_decode->host_ptr), ib_decode->gpu_va, 0u, (1u << 20) / 4u};
+    pm4::StaticIB ib{static_cast<uint32_t*>(ib_decode->host_ptr), ib_decode->gpu_va, 0u, decode_bytes / 4u};
     uint32_t total_kernels = 0;
 
     // Debug helper: if --probe-layer0 is passed, run layer 0 kernels one by one to isolate any fault
@@ -1684,19 +1686,19 @@ int main(int argc, char** argv) {
     const uint64_t pf64_am_va = gtt_buf->gpu_va + offsetof(GttControlSlot, pf64_argmax);
     const uint64_t states_va  = gtt_buf->gpu_va + offsetof(GttControlSlot, prompt_states);
     const uint64_t pos_va_top = gtt_buf->gpu_va + offsetof(GttControlSlot, pos);
-    // Each prebuilt prompt stream owns one 512 KiB slice.
-    constexpr uint32_t slice = (256u << 10) / sizeof(uint32_t);
+    // The first MiB is split between decode (256 KiB), 8 rows (256 KiB)
+    // and 16 rows (512 KiB). Append only the required wide streams.
+    constexpr uint32_t slice = decode_bytes / (4 * sizeof(uint32_t));
     ib.capacity_dw = slice;
     pm4::StaticIB tail_ib{ib.cpu_ptr + slice, ib.gpu_va + sizeof(uint32_t) * slice, 0, slice};
     pm4::StaticIB row_ib{ib.cpu_ptr + 2 * slice, ib.gpu_va + 2 * sizeof(uint32_t) * slice, 0, 2 * slice};
-    constexpr uint32_t pf_slice_dw = (512u << 10) / sizeof(uint32_t);
-    auto* pf_cpu = static_cast<uint32_t*>(ib_prefill->host_ptr);
     auto pf_slice = [&](uint32_t index) {
-        const uint32_t offset = index * pf_slice_dw;
-        if ((offset + pf_slice_dw) * sizeof(uint32_t) > ib_prefill->size) return pm4::StaticIB{};
-        return pm4::StaticIB{pf_cpu + offset, ib_prefill->gpu_va + offset * sizeof(uint32_t), 0u, pf_slice_dw};
+        const uint32_t offset = decode_bytes + index * kPrefillSliceBytes;
+        if (offset + kPrefillSliceBytes > ib_decode->size) return pm4::StaticIB{};
+        return pm4::StaticIB{ib.cpu_ptr + offset / sizeof(uint32_t), ib.gpu_va + offset,
+                             0u, kPrefillSliceBytes / sizeof(uint32_t)};
     };
-    auto row_ib64 = pf_slice(0), row_ib32 = pf_slice(1), row_ib128 = pf_slice(2);
+    auto row_ib32 = pf_slice(0), row_ib64 = pf_slice(1), row_ib128 = pf_slice(2);
     auto row_ib256 = pf_slice(3), row_ib512 = pf_slice(4);
     // Cold streams cap at 64 rows, leaving slice 2 free for the hot W12 prefix.
     auto hot_ib64 = pf_slice(2);
@@ -2468,7 +2470,6 @@ int main(int argc, char** argv) {
     };
 
     uint32_t row_dispatches = 0, tail_dispatches = 0, d32 = 0, d64 = 0, d128 = 0, d256 = 0, d512 = 0;
-    const bool split_hot = cold && row_prefill && max_prefill_m == 64 && has_wmma_pf_kernels;
     uint32_t hot_dispatches = 0;
     if (build_rows(ib, 1, &kv1, total_kernels) ||
         (row_prefill && tree_mode && build_rows(tail_ib, 8, nullptr, tail_dispatches)) ||

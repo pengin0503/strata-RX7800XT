@@ -468,9 +468,13 @@ void test_pf64_prefill_planner() {
     static_assert(select_pf64_prefill_rows(7, 16, 64, true) == 7);
     static_assert(select_pf64_prefill_rows(3, 16, 64, true) == 1);
     static_assert(pf64_iq3_groups(64, 8) == 8u);
-    constexpr auto b64 = estimate_pf64_budget(64);
-    static_assert(b64.ib_pool_bytes == (2ull << 20));
-    KFD_CHECK(b64.total_extra_bytes > 0ull);
+    static_assert(prefill_ib_bytes(16, false) == 0);
+    static_assert(prefill_ib_bytes(32, false) == (512ull << 10));
+    static_assert(prefill_ib_bytes(64, false) == (1ull << 20));
+    static_assert(prefill_ib_bytes(64, true) == (1536ull << 10));
+    static_assert(prefill_ib_bytes(128, false) == (1536ull << 10));
+    static_assert(prefill_ib_bytes(256, false) == (2ull << 20));
+    static_assert(prefill_ib_bytes(512, false) == (2560ull << 10));
 }
 
 // 4. Each sliced Q6_K tile holds sixteen consecutive original token IDs.
@@ -917,7 +921,7 @@ void test_wave2_tree32_control_and_greedy_verify() {
     }
 }
 
-// 10. Wave 2 — PF64 batched non-GEMV dispatch reduction & 2 MiB StaticIB pool fit
+// 10. Wave 2 — PF64 batched non-GEMV dispatch reduction & StaticIB pool fit
 void test_wave2_pf64_batched_dispatch_and_ib_budget() {
     constexpr uint32_t kLayers = 52u;
     constexpr uint32_t kBatch64 = 64u;
@@ -926,10 +930,10 @@ void test_wave2_pf64_batched_dispatch_and_ib_budget() {
     static_assert(kOpsPerLayer * kBatch64 * kLayers == 9984u);
     static_assert((kOpsPerLayer * kBatch64 * kLayers) / (kOpsPerLayer * kLayers) == 64u);
 
-    // Verify StaticIB 2 MiB pool splits cleanly into 4 x 512 KiB slices (64/32/16/8-row buckets)
-    constexpr uint64_t kPoolBytes = 2ull * 1024ull * 1024ull;
-    constexpr uint64_t kSliceBytes = 512ull * 1024ull;
-    static_assert(kPoolBytes == 4ull * kSliceBytes);
+    // Short tails are already in the decode allocation. Only the hot/cold
+    // split needs a third 512 KiB stream at width 64.
+    static_assert(prefill_ib_bytes(64, false) == 2 * kPrefillSliceBytes);
+    static_assert(prefill_ib_bytes(64, true) == 3 * kPrefillSliceBytes);
     static_assert(sizeof(GttControlSlot) <= 4096u);
 
     // Verify PF64 chunk schedule for 129 tokens (64 + 64 + 1)

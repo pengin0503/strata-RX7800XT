@@ -1,7 +1,5 @@
 #pragma once
-// KFD Native PF64/PF128 High-Throughput Prefill Planner & Dispatch Contract (gfx1101)
-// Path A (Default, KL=0): exact int32 dot-product IQ3 Pack=8 scaled across Rows in {8, 16, 32, 64}.
-// Path B (Experimental, gated --prefill64/--prefill128): FP16 WMMA PF64/PF128 until KL=0 isolated.
+// Native gfx1101 prefill planning for short row kernels and wide WMMA tiles.
 
 #include <algorithm>
 #include <bit>
@@ -126,31 +124,14 @@ struct FfnScratchBytes {
     return static_cast<uint32_t>((r + p - 1ull) / p);
 }
 
-// StaticIB & activation VRAM budget estimator for PF64/PF128 scaling.
-struct Pf64BufferBudget {
-    uint64_t activation_bytes{0};
-    uint64_t swa_slack_bytes{0};
-    uint64_t ib_pool_bytes{0};
-    uint64_t total_extra_bytes{0};
-};
-
-[[nodiscard]] constexpr Pf64BufferBudget estimate_pf64_budget(
-    int32_t max_prefill_m, int32_t num_swa_layers = 39, int32_t kv_width = 256) noexcept {
-    if (max_prefill_m <= 0 || num_swa_layers < 0 || kv_width < 0) return Pf64BufferBudget{};
-    // Baseline M=16 activation scratch is ~28 MiB; scales linearly with max_prefill_m.
-    const uint64_t act_bytes = (static_cast<uint64_t>(max_prefill_m) * (28ull << 20)) / 16ull;
-    // SWA slack across 39 SWA layers (K + V, FP16)
-    const uint64_t slack_bytes =
-        static_cast<uint64_t>(num_swa_layers) * 2ull *
-        static_cast<uint64_t>(max_prefill_m) * static_cast<uint64_t>(kv_width) * 2ull;
-    // Dedicated ib_prefill pool (2 MiB VRAM = 4 x 512 KiB slices for 64/32/16/8 IBs)
-    const uint64_t ib_bytes = (max_prefill_m > 16) ? (2ull << 20) : (1ull << 20);
-    return Pf64BufferBudget{
-        .activation_bytes = act_bytes,
-        .swa_slack_bytes = slack_bytes,
-        .ib_pool_bytes = ib_bytes,
-        .total_extra_bytes = act_bytes + slack_bytes + ib_bytes,
-    };
+// The decode IB already contains both short tails. Each supported doubling
+// from 32 through 512 rows adds one prebuilt stream. In compressed mode
+// the FP16 prefix has its own 64-row stream in place of the 128-row one.
+inline constexpr uint32_t kPrefillSliceBytes = 512u << 10;
+[[nodiscard]] constexpr uint64_t prefill_ib_bytes(int32_t tile, bool split_hot) noexcept {
+    if (tile < 32) return 0;
+    const auto streams = std::bit_width(static_cast<uint32_t>(tile / 32));
+    return (streams + (split_hot && tile == 64)) * kPrefillSliceBytes;
 }
 
 } // namespace strata::kfd

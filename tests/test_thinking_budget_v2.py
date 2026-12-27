@@ -9,24 +9,32 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SERVE_DIR = REPO_ROOT / "terminal" / "serve"
-sys.path.insert(0, str(SERVE_DIR))
+sys.path.insert(0, str(SERVE_DIR.parent))
 
-import thinking_budget_v2 as TB2  # noqa: E402
+from serve import thinking_budget_v2 as TB2  # noqa: E402
 
 
 class TestThinkingBudgetV2(unittest.TestCase):
     def test_stdlib_only_no_external_imports(self) -> None:
         """Module must depend strictly on Python stdlib (0 external deps, 0 MiB VRAM)."""
-        src_path = SERVE_DIR / "thinking_budget_v2.py"
-        tree = ast.parse(src_path.read_text(encoding="utf-8"))
+        # Check the shared strict-JSON helper and both package initializers
+        # too. Importing the local helper must not hide a third-party dependency.
+        controller = SERVE_DIR / "thinking_budget_v2.py"
+        control = SERVE_DIR.parent / "strata_control"
+        sources = (controller, SERVE_DIR / "__init__.py", control / "json_helpers.py", control / "__init__.py")
         stdlib_names = set(sys.stdlib_module_names)
         imported: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    imported.add(alias.name.split(".")[0])
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported.add(node.module.split(".")[0])
+        for source in sources:
+            tree = ast.parse(source.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        imported.add(alias.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom):
+                    self.assertEqual(node.level, 0, f"Unaudited relative import in {source}")
+                    if source == controller and node.module == "strata_control.json_helpers":
+                        continue
+                    imported.add(node.module.split(".")[0])
         non_stdlib = imported - stdlib_names
         self.assertEqual(non_stdlib, set(), f"Non-stdlib imports detected: {non_stdlib}")
 

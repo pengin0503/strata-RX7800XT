@@ -14,6 +14,31 @@ SCRIPT = REPO_ROOT / "tools" / "agy_pr24_readiness_report.py"
 
 
 class TestAgyPr24ReadinessReport(unittest.TestCase):
+    def test_checks_current_linux_caps_and_historical_windows_cap_separately(self) -> None:
+        from tools.agy_pr24_readiness_report import evaluate_repo
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rules = root / ".agents" / "rules" / "dual-os-invariants.md"
+            history = root / "docs" / "NEXT_ACTION.md"
+            rules.parent.mkdir(parents=True)
+            history.parent.mkdir()
+
+            def checks():
+                return {row["name"]: row["passed"] for row in evaluate_repo(root)["details"]}
+
+            linux = "Display 15360 MiB\nHeadless 15872 MiB\n"
+            record = "2026-12-07 126.42 161.03 3,904.19"
+            rules.write_text(linux)
+            history.write_text(record)
+            self.assertTrue(checks()["dual_os_invariants"])
+            self.assertFalse(checks()["win11_anchors_preserved"])
+            history.write_text(record + " STRATA_HIP_SAFE_CAP_MIB=14848")
+            self.assertTrue(checks()["win11_anchors_preserved"])
+            for damaged in ("15360", "15872"):
+                rules.write_text(linux.replace(damaged, "9" + damaged))
+                self.assertFalse(checks()["dual_os_invariants"])
+
     def test_real_repo_is_ready(self) -> None:
         rj = subprocess.run([sys.executable, str(SCRIPT), "--format", "json"], capture_output=True, text=True)
         self.assertEqual(rj.returncode, 0, rj.stdout + rj.stderr)

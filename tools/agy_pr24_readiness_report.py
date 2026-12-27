@@ -85,15 +85,16 @@ def evaluate_repo(repo_root: Path) -> dict[str, Any]:
     else:
         _record("agents_md_size", False, "AGENTS.md missing")
 
-    # 2. Dual-OS invariants rule
+    # 2. Active Linux display and headless caps. The retired WDDM budget
+    # belongs to the historical measurements checked below.
     rule_path = repo_root / ".agents" / "rules" / "dual-os-invariants.md"
     if rule_path.is_file():
         txt = rule_path.read_text(encoding="utf-8")
-        missing_caps = [c for c in ("14848", "15360", "15872") if c not in txt]
+        missing_caps = [c for c in ("15360", "15872") if not re.search(rf"\b{c}\s+MiB\b", txt)]
         _record(
             "dual_os_invariants",
             not missing_caps,
-            "All caps (14848/15360/15872) present" if not missing_caps else f"Missing caps: {missing_caps}",
+            "Linux display and headless caps present" if not missing_caps else f"Missing caps: {missing_caps}",
         )
     else:
         _record("dual_os_invariants", False, "dual-os-invariants.md missing")
@@ -126,7 +127,8 @@ def evaluate_repo(repo_root: Path) -> dict[str, Any]:
     next_action = repo_root / "docs" / "NEXT_ACTION.md"
     if next_action.is_file():
         ntxt = next_action.read_text(encoding="utf-8")
-        missing_anchors = [a for a in ("2026-12-07", "126.42", "161.03", "3,904.19") if a not in ntxt]
+        anchors = ("2026-12-07", "126.42", "161.03", "3,904.19", "STRATA_HIP_SAFE_CAP_MIB=14848")
+        missing_anchors = [a for a in anchors if a not in ntxt]
         _record(
             "win11_anchors_preserved",
             not missing_anchors,

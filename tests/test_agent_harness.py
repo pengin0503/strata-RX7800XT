@@ -5,8 +5,8 @@ from pathlib import Path
 import sys
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "terminal" / "serve"))
-import agent_harness as AH  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "terminal"))
+from serve import agent_harness as AH  # noqa: E402
 
 
 class TestAgentHarness(unittest.TestCase):

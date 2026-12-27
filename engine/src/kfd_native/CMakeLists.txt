@@ -26,6 +26,9 @@ set_target_properties(test_kfd_wave_abcd_ports PROPERTIES
   CXX_EXTENSIONS OFF
 )
 target_link_libraries(test_kfd_wave_abcd_ports PRIVATE strata_kfd_native)
+# Keep the native test assertions active in the same Release profile used for benchmarks.
+target_compile_options(test_kfd_native_cxx23 PRIVATE -UNDEBUG)
+target_compile_options(test_kfd_wave_abcd_ports PRIVATE -UNDEBUG)
 
 # Host-only request preparation and long-context cache benchmarks.
 foreach(bench IN ITEMS bench_host_pipeline bench_prefix_reuse)

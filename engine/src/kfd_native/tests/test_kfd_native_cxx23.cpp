@@ -46,6 +46,11 @@ static void test_cwsr_rx7800xt() {
 }
 
 static void test_vram_arena_zero_swap_cap() {
+    KFD_CHECK(vram_cap_mib(nullptr) == abi::kVramCapHeadlessMiB);
+    KFD_CHECK(vram_cap_mib("15360") == abi::kVramCapDisplayMiB);
+    KFD_CHECK(vram_cap_mib("14800") == 14800u);
+    for (const auto* bad : {"", "0", "-1", "15000MB", "15873", "18446744073709551616"})
+        KFD_CHECK(!vram_cap_mib(bad));
     GpuVaArena arena;
     const uint64_t cap = 64ull << 20; // 64 MiB test cap
     auto res = arena.reserve(cap);
@@ -62,6 +67,29 @@ static void test_vram_arena_zero_swap_cap() {
     assert(!a2.has_value());
     assert(a2.error().code == KfdErrc::VramCapExceeded);
     assert(arena.vram_used_bytes() == (32ull << 20));
+
+    // The driver places the executable and scratch partitions in VRAM too.
+    KFD_CHECK(arena.alloc_va(MemoryDomain::ExecutableHsaco, 1));
+    KFD_CHECK(arena.vram_used_bytes() == (32ull << 20) + abi::kGpuPageSize);
+    KFD_CHECK(!arena.alloc_va(MemoryDomain::ScratchRing, 32ull << 20));
+    KFD_CHECK(arena.alloc_va(MemoryDomain::ScratchRing, (32ull << 20) - abi::kGpuPageSize));
+    KFD_CHECK(arena.alloc_va(MemoryDomain::GttCoherent, 1));
+    KFD_CHECK(arena.vram_used_bytes() == cap);
+    KFD_CHECK(!arena.alloc_va(MemoryDomain::ExecutableHsaco, 1));
+    arena.release_vram_accounting(cap);
+    KFD_CHECK(!arena.alloc_va(MemoryDomain::VramData, UINT64_MAX));
+    KFD_CHECK(!arena.alloc_va(MemoryDomain::VramData, 0));
+    KFD_CHECK(!arena.alloc_va(MemoryDomain::VramData, 1, 3));
+    KFD_CHECK(arena.vram_used_bytes() == 0);
+
+    // Exhaust virtual addresses without allocating physical pages. A failed
+    // allocation must not leave a charge on the VRAM ledger.
+    KFD_CHECK(arena.reserve(GpuVaArena::kVramSlabBytes));
+    KFD_CHECK(arena.alloc_va(MemoryDomain::VramData, GpuVaArena::kVramSlabBytes));
+    arena.release_vram_accounting(GpuVaArena::kVramSlabBytes);
+    auto exhausted = arena.alloc_va(MemoryDomain::VramData, 1);
+    KFD_CHECK(!exhausted && exhausted.error().code == KfdErrc::VaArenaExhausted);
+    KFD_CHECK(arena.vram_used_bytes() == 0);
 }
 
 static void test_elf64_loader_and_relocations() {

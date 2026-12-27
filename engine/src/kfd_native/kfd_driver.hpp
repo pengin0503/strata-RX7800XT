@@ -336,7 +336,7 @@ public:
                                    uint64_t align = abi::kGpuPageSize,
                                    bool executable = false) {
         const uint64_t sz = abi::align_up(bytes, abi::kGpuPageSize);
-        auto va_res = arena_.alloc_va(domain, sz, align);
+        auto va_res = arena_.alloc_va(domain, bytes, align);
         if (!va_res) return Unexpected(va_res.error());
 
         uint32_t flags = abi::kAllocWritable | abi::kAllocNoSubstitute;
@@ -364,7 +364,7 @@ public:
         alloc.gpu_id  = topo_.gpu_id;
         alloc.flags   = flags;
         if (::ioctl(kfd_fd_.get(), AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &alloc) != 0) {
-            if (domain == MemoryDomain::VramData) {
+            if (uses_vram(domain)) {
                 arena_.release_vram_accounting(sz);
             }
             return make_error(KfdErrc::IoctlFailed, errno, "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU failed");
@@ -432,7 +432,7 @@ public:
             fr.handle = buf.handle;
             (void)::ioctl(kfd_fd_.get(), AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
             buf.handle = 0;
-            if (buf.domain == MemoryDomain::VramData && buf.size != 0) {
+            if (uses_vram(buf.domain) && buf.size != 0) {
                 arena_.release_vram_accounting(buf.size);
             }
         }

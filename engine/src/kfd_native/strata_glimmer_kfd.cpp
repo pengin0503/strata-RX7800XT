@@ -764,7 +764,14 @@ int main(int argc, char** argv) {
 #else
 
     // 1. Open RX 7800 XT directly via /dev/kfd (0 HIP, 0 ROCr)
-    auto drv_res = KfdDriver::open(abi::kVramCapHeadlessMiB << 20);
+    const auto cap_mib = vram_cap_mib(std::getenv("STRATA_HIP_SAFE_CAP_MIB"));
+    if (!cap_mib) {
+        std::cerr << "[FAIL] STRATA_HIP_SAFE_CAP_MIB must be an integer in [1, "
+                  << abi::kVramCapHeadlessMiB << "]\n";
+        return 1;
+    }
+    const uint64_t amd_cap = *cap_mib << 20;
+    auto drv_res = KfdDriver::open(amd_cap);
     if (!drv_res) {
         std::cerr << "[FAIL] KfdDriver::open: " << drv_res.error().message << "\n";
         return 1;
@@ -1116,7 +1123,6 @@ int main(int argc, char** argv) {
         }
         const uint64_t est_hs  = (!disable_head_screen && (dflash2_on || bench_v16)) ? (502ull << 20) : 0ull;
         const uint64_t est_scratch = 260ull << 20;
-        const uint64_t amd_cap = uint64_t{abi::kVramCapHeadlessMiB} << 20;
         hetero_plan = hetero::HeteroSplitPlan::compute(
             I, gpu2_split_blocks, dflash2_on, sum_ffn_bytes,
             sum_non_ffn_bytes + est_swa_kv + est_glob_kv + est_df2 + est_hs + est_scratch,
@@ -2519,16 +2525,11 @@ int main(int argc, char** argv) {
         static_cast<uint32_t>(t_out_w->ggml_type) == 14u &&
         hs_nb_v <= 2048 && (H & 255) == 0 &&
         k_hs_build && k_hs_q128 && k_hs_screen && k_hs_pickr && k_hs_dedup && k_hs_refine) {
-        uint64_t hs_vram_cap = uint64_t{kv2bit::OskarKivi2BitConfig::kHeadlessVramMiB} << 20;
-        if (const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB")) {
-            const long long cap_mib = std::atoll(cap_env);
-            if (cap_mib >= 4096) hs_vram_cap = static_cast<uint64_t>(cap_mib) << 20;
-        }
         const uint64_t hs_w3_bytes = static_cast<uint64_t>(hs_nb_v) * 8ull * static_cast<uint64_t>(H >> 8) * 1600ull;
         const uint64_t hs_bmax_bytes = 32ull * static_cast<uint64_t>(hs_nb_v) * 4ull;
         const uint64_t hs_meta_bytes = abi::align_up(hs.bytes, abi::kGpuPageSize);
         const uint64_t hs_need = hs_w3_bytes + hs_bmax_bytes + hs_meta_bytes + (128ull << 20);
-        if (drv.vram_used_bytes() + hs_need <= hs_vram_cap) {
+        if (drv.vram_used_bytes() + hs_need <= amd_cap) {
             auto r_w3   = drv.alloc_buffer(MemoryDomain::VramData, hs_w3_bytes, false);
             auto r_bmax = drv.alloc_buffer(MemoryDomain::VramData, hs_bmax_bytes, false);
             auto r_meta = drv.alloc_buffer(MemoryDomain::VramData, hs_meta_bytes, false);
@@ -3782,7 +3783,7 @@ int main(int argc, char** argv) {
             st.max_ctx = ctx_len;
             st.glob_kv_cap = cold ? ctx_len : glob_fp16_cap;
             const double amd_used = static_cast<double>(drv.vram_used_bytes()) / (1024.0 * 1024.0);
-            st.vram_total_mib = static_cast<double>(abi::kVramCapHeadlessMiB);
+            st.vram_total_mib = static_cast<double>(*cap_mib);
             st.vram_free_mib = std::max(0.0, st.vram_total_mib - amd_used);
             st.gpu2_enabled = hetero_on;
             st.gpu2_name = nv_gpu_name;

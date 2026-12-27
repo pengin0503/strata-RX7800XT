@@ -5,7 +5,11 @@
 #include "kfd_ioctl_abi.hpp"
 
 #include <atomic>
+#include <bit>
+#include <charconv>
 #include <cstdint>
+#include <optional>
+#include <string_view>
 #include <sys/mman.h>
 #include <vector>
 
@@ -57,9 +61,23 @@ static_assert(sizeof(GttControlSlot) % 64 == 0);
 enum class MemoryDomain : uint8_t {
     VramData = 0,       // Cached VRAM (MTYPE_CC/NC), NO_SUBSTITUTE (0-swap)
     GttCoherent = 1,    // Host-visible coherent uncached GTT (signals, rings, GttControlSlot)
-    ExecutableHsaco = 2,// EXECUTABLE VRAM/GTT for ELF64 PT_LOAD + 384B s_code_end tail
+    ExecutableHsaco = 2,// EXECUTABLE VRAM for ELF64 PT_LOAD + 384B s_code_end tail
     ScratchRing = 3,    // Lazy-allocated ONLY if max(private_segment_fixed_size) > 0
 };
+
+[[nodiscard]] inline std::optional<uint64_t> vram_cap_mib(const char* setting) noexcept {
+    if (!setting) return abi::kVramCapHeadlessMiB;
+    const std::string_view text(setting);
+    uint64_t cap{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), cap);
+    if (error != std::errc{} || end != text.data() + text.size() ||
+        cap == 0 || cap > abi::kVramCapHeadlessMiB) return std::nullopt;
+    return cap;
+}
+
+[[nodiscard]] constexpr bool uses_vram(MemoryDomain domain) noexcept {
+    return domain != MemoryDomain::GttCoherent;
+}
 
 struct VaArenaPartition {
     uint64_t base_va{0};
@@ -68,11 +86,10 @@ struct VaArenaPartition {
 
     [[nodiscard]] Result<uint64_t> bump_alloc(uint64_t bytes, uint64_t align) noexcept {
         const uint64_t aligned = abi::align_up(base_va + cursor, align);
-        const uint64_t end = aligned + bytes;
-        if (end > base_va + size_bytes) {
+        if (aligned < base_va + cursor || bytes > size_bytes || aligned - base_va > size_bytes - bytes) {
             return make_error(KfdErrc::VaArenaExhausted, 0, "GPU VA partition exhausted");
         }
-        cursor = end - base_va;
+        cursor = aligned - base_va + bytes;
         return aligned;
     }
 };
@@ -123,19 +140,22 @@ public:
 
     Result<uint64_t> alloc_va(MemoryDomain domain, uint64_t bytes,
                               uint64_t align = abi::kGpuPageSize) noexcept {
-        const uint64_t sz = abi::align_up(bytes, abi::kGpuPageSize);
-        if (domain == MemoryDomain::VramData) {
-            const uint64_t prev = vram_used_bytes_.fetch_add(sz, std::memory_order_acq_rel);
-            if (prev + sz > vram_cap_bytes_) {
-                vram_used_bytes_.fetch_sub(sz, std::memory_order_acq_rel);
-                return make_error(KfdErrc::VramCapExceeded, 0,
-                                  "Allocation exceeds RX 7800 XT hard 0-swap VRAM cap");
-            }
-            return vram_.bump_alloc(sz, align);
+        if (!bytes || bytes > kVramSlabBytes || !std::has_single_bit(align)) {
+            return make_error(KfdErrc::VaArenaExhausted, EINVAL, "Invalid GPU allocation size or alignment");
         }
-        if (domain == MemoryDomain::GttCoherent) return gtt_.bump_alloc(sz, align);
-        if (domain == MemoryDomain::ExecutableHsaco) return exec_.bump_alloc(sz, align);
-        return scratch_.bump_alloc(sz, align);
+        const uint64_t sz = abi::align_up(bytes, abi::kGpuPageSize);
+        if (!uses_vram(domain)) return gtt_.bump_alloc(sz, align);
+        const uint64_t prev = vram_used_bytes_.fetch_add(sz, std::memory_order_acq_rel);
+        if (prev + sz > vram_cap_bytes_) {
+            vram_used_bytes_.fetch_sub(sz, std::memory_order_acq_rel);
+            return make_error(KfdErrc::VramCapExceeded, 0,
+                              "Allocation exceeds RX 7800 XT hard 0-swap VRAM cap");
+        }
+        auto& partition = domain == MemoryDomain::VramData ? vram_
+                        : domain == MemoryDomain::ExecutableHsaco ? exec_ : scratch_;
+        auto result = partition.bump_alloc(sz, align);
+        if (!result) vram_used_bytes_.fetch_sub(sz, std::memory_order_acq_rel);
+        return result;
     }
 
     void release_vram_accounting(uint64_t bytes) noexcept {

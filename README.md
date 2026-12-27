@@ -28,7 +28,7 @@ bash tools/ROCM-ENV-DOCTOR-LINUX.sh
 
 - **デスクトップアプリ:** `bash tools/BUILD-TAURI-DESKTOP-LINUX.sh` で `.deb` / `.AppImage` を作れます。[ビルドスクリプトの使い方](tools/BUILD-TAURI-DESKTOP-LINUX.sh)
 - **Glimmer CLI** は [KFD の実機向けビルド](docs/KFD_RX7800XT.md#build)から始めます。GPU コードの事前コンパイルが必要です。
-- **Swift CLI** は [Linux でのビルド・実行手順](docs/NEXT_ACTION.md#swift-preflight)に従って `-DSTRATA_GEOMETRY=q4_lite` を指定します。
+- **Swift CLI** は [Linux でのビルド・実行手順](docs/NEXT_ACTION.md#pre-flight-verification-commands-linux-strata)に従って `-DSTRATA_GEOMETRY=q4_lite` を指定します。
 - **モデルファイル:** [Swift GGUFと追加ファイルの組み合わせ](docs/SWIFT_Q4LITE_AB.md)。以下の実測は別ファイルのQ8_0 PLEを使用し、投機生成ではSwiftに合うMTP・語彙ファイル、DFlash2では別途drafterパックも使用しています。モデル本体だけでなく、追加ファイル分の空き容量も用意してください。PLEはSSDに置けます。OSのスワップとは別です。
 
 Mistral 5 Nano 95Bは、対応GGUFを読み込んだllama.cppを[デスクトップのカスタムモデルAPIに接続](docs/NEMOCHONK_DESKTOP.md)して試せます。ネイティブ対応は準備中です。

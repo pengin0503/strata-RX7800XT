@@ -1,6 +1,6 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
-[Single-GPU KFD guide (日本語)](KFD_RX7800XT.md) · [Swift build](#swift-preflight) · [Hardware measurements](RX7800XT_MEASURED_LEDGER.md) · [Rejected experiments](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) · [History](#history)
+[Single-GPU KFD guide (日本語)](KFD_RX7800XT.md) · [Swift build](#pre-flight-verification-commands-linux-strata) · [Hardware measurements](RX7800XT_MEASURED_LEDGER.md) · [Rejected experiments](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) · [History](#history)
 
 ## Current records
 
@@ -1020,8 +1020,6 @@ Full historical detail: [`RX7800XT_2026-12-07_SUMMARY.md`](ARCHIVE_RX7800XT_HIST
   - Windows `K:\Models` (`nvme1n1`) mounted **read-only** at `/mnt/win-k-models`
   - Mount script: `tools/MOUNT-WIN-K-MODELS-RO-LINUX.sh`
   - **Safety Rule**: Never mount the Windows NTFS volume read-write while Windows Fast Startup / hibernation could exist; always use the read-only helper script.
-
-<a id="swift-preflight"></a>
 
 ### Pre-Flight Verification Commands (Linux `~/Strata`)
 ```bash

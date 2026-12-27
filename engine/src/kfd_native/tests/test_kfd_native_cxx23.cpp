@@ -666,6 +666,44 @@ static void test_split_upload() {
         std::vector<uint8_t> part(nv.size());
         cuda_ffn::copy_weight_rows(part.data(), raw.data() + 3 * block, 8, block, 4 * block);
         KFD_CHECK(part == nv);
+        // Defer simulated DMA until slot reuse. Read the original slot
+        // then, so overwriting a pending transfer corrupts the comparison.
+        for (bool strided : {false, true}) {
+            const auto& expected = strided ? nv : raw;
+            const auto row = expected.size() / 8;
+            const auto* src = raw.data() + (strided ? 3 * block : 0);
+            for (const auto capacity : {row, row * 3 + 1, row * 8}) {
+                std::vector<uint8_t> slots(2 * capacity), result(expected.size());
+                struct Pending { const uint8_t* ptr; size_t offset, bytes; };
+                Pending pending[2]{};
+                size_t sent = 0, waits = 0;
+                auto consume = [&](int s) {
+                    auto& transfer = pending[s];
+                    KFD_CHECK(transfer.ptr && transfer.bytes <= capacity);
+                    std::memcpy(result.data() + transfer.offset, transfer.ptr, transfer.bytes);
+                    transfer = {};
+                    return true;
+                };
+                auto submit = [&](int s, const uint8_t* data, size_t offset, size_t bytes) {
+                    KFD_CHECK(s == static_cast<int>(sent++ % 2) && !pending[s].ptr);
+                    KFD_CHECK(data == slots.data() + s * capacity && bytes % row == 0);
+                    KFD_CHECK(offset + bytes <= result.size());
+                    pending[s] = {data, offset, bytes};
+                    return true;
+                };
+                KFD_CHECK(cuda_ffn::stage_weight_upload(slots.data(), capacity, src, 8, row,
+                    strided ? 4 * block : 0, [&](int s) { ++waits; return consume(s); }, submit));
+                KFD_CHECK(waits == (sent > 2 ? sent - 2 : 0));
+                for (int s : {0, 1}) if (pending[s].ptr) consume(s);
+                KFD_CHECK(result == expected);
+            }
+            std::vector<uint8_t> slots(2 * row);
+            int transfers = 0;
+            auto send = [&](int, const uint8_t*, size_t, size_t) { ++transfers; return true; };
+            KFD_CHECK(!cuda_ffn::stage_weight_upload(slots.data(), row, src, 8, row,
+                strided ? 4 * block : 0, [](int) { return false; }, send));
+            KFD_CHECK(transfers == 2);
+        }
         std::vector<uint8_t> staged;
         auto upload = [&](const uint8_t* data, uint64_t offset, uint64_t n) {
             KFD_CHECK(offset == staged.size());

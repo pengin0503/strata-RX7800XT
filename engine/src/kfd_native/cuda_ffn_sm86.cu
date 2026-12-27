@@ -1687,7 +1687,7 @@ struct CudaFfnEngine::Impl {
     float*    h_y_f32[2]{nullptr, nullptr};
     uint16_t* h_y_f16[2]{nullptr, nullptr};
     uint8_t*  h_upload_stg{nullptr};
-    uint64_t  h_upload_cap{0};
+    static constexpr size_t kUploadSlotBytes = 4u << 20;
 
     int8_t*   d_x_i8[2]{nullptr, nullptr};
     uint16_t* d_x_f16[2]{nullptr, nullptr};
@@ -1938,6 +1938,8 @@ struct CudaFfnEngine::Impl {
         free_dev(d_g_f32); free_dev(d_u_f32);
         free_dev(d_repack_tmp);
         free_pin(h_upload_stg);
+        d_repack_cap = 0;
+        repack_ms = 0.0;
         if (ev_t0) { (void)cudaEventDestroy(ev_t0); ev_t0 = nullptr; }
         if (ev_t1) { (void)cudaEventDestroy(ev_t1); ev_t1 = nullptr; }
         if (ev_t15) { (void)cudaEventDestroy(ev_t15); ev_t15 = nullptr; }
@@ -2102,14 +2104,13 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
     if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaSetDevice"); return false; }
 
     const uint64_t max_b = std::max({desc.bytes_gate, desc.bytes_up, desc.bytes_down});
-    if (max_b > d.h_upload_cap) {
-        if (d.h_upload_stg) { (void)cudaFreeHost(d.h_upload_stg); d.h_upload_stg = nullptr; }
-        ce = cudaHostAlloc(&d.h_upload_stg, max_b, cudaHostAllocDefault);
+    if (!d.h_upload_stg) {
+        ce = cudaHostAlloc(&d.h_upload_stg, 2 * Impl::kUploadSlotBytes, cudaHostAllocDefault);
         if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaHostAlloc upload_stg"); return false; }
-        d.h_upload_cap = max_b;
     }
     if (max_b > d.d_repack_cap) {
         if (d.d_repack_tmp) { (void)cudaFree(d.d_repack_tmp); d.d_repack_tmp = nullptr; }
+        d.d_repack_cap = 0;
         ce = cudaMalloc(&d.d_repack_tmp, max_b);
         if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaMalloc repack_tmp"); return false; }
         d.d_repack_cap = max_b;
@@ -2120,12 +2121,24 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
         ce = cudaMalloc(&dst_dev, bytes);
         if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaMalloc layer weight"); return false; }
         d.vram_used += bytes;
-        if (stride) copy_weight_rows(d.h_upload_stg, raw, N, bytes / N, stride);
-        else std::memcpy(d.h_upload_stg, raw, bytes);
-        ce = cudaMemcpyAsync(d.d_repack_tmp, d.h_upload_stg, bytes, cudaMemcpyHostToDevice, d.stream_comp);
-        if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "H2D repack_tmp"); return false; }
-
-        auto t0 = std::chrono::steady_clock::now();
+        const auto t0 = std::chrono::steady_clock::now();
+        // Inference starts only after finalize_uploads, so the two relay
+        // events are available to fence the pinned upload slots here.
+        auto wait = [&](int s) {
+            ce = cudaEventSynchronize(d.ev_h2d_done[s]);
+            return ce == cudaSuccess;
+        };
+        auto submit = [&](int s, const uint8_t* data, size_t offset, size_t size) {
+            ce = cudaMemcpyAsync(d.d_repack_tmp + offset, data, size, cudaMemcpyHostToDevice, d.stream_comp);
+            if (ce == cudaSuccess) ce = cudaEventRecord(d.ev_h2d_done[s], d.stream_comp);
+            return ce == cudaSuccess;
+        };
+        if (!stage_weight_upload(d.h_upload_stg, Impl::kUploadSlotBytes, raw, N, bytes / N, stride,
+                                 wait, submit)) {
+            (void)cudaStreamSynchronize(d.stream_comp);
+            if (err) *err = ce == cudaSuccess ? "Invalid CUDA upload row" : cuda_err_str(ce, "H2D repack_tmp");
+            return false;
+        }
         const dim3 grid(static_cast<uint32_t>(N / 8), static_cast<uint32_t>(K / 256));
         if (qt == kGgmlIq3Xxs) {
             repack_iq3xxs_tile8_kernel<<<grid, 32, 0, d.stream_comp>>>(d.d_repack_tmp, dst_dev, N, K / 256);
@@ -2164,7 +2177,7 @@ bool CudaFfnEngine::finalize_uploads(std::string* err) {
     cudaError_t ce = cudaSetDevice(d.device_index);
     if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaSetDevice"); return false; }
     if (d.d_repack_tmp) { (void)cudaFree(d.d_repack_tmp); d.d_repack_tmp = nullptr; d.d_repack_cap = 0; }
-    if (d.h_upload_stg) { (void)cudaFreeHost(d.h_upload_stg); d.h_upload_stg = nullptr; d.h_upload_cap = 0; }
+    if (d.h_upload_stg) { (void)cudaFreeHost(d.h_upload_stg); d.h_upload_stg = nullptr; }
     for (uint32_t l = 0; l < d.num_layers; ++l) {
         if (!d.layers[l].uploaded) {
             if (err) *err = "Layer " + std::to_string(l) + " was not uploaded";

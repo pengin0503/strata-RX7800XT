@@ -2,10 +2,37 @@
 
 #include "cuda_ffn_sm86.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <xmmintrin.h>
 
 namespace strata::kfd::cuda_ffn {
+
+// The caller orders repacking and the final drain on the same CUDA stream.
+// Only wait for a DMA before reusing its source slot, never while filling
+// the other slot. Whole rows let Down read directly from the GGUF mapping.
+template<class Wait, class Submit>
+[[nodiscard]] bool stage_weight_upload(uint8_t* slots, size_t capacity, const uint8_t* src,
+                                       size_t rows, size_t row_bytes, size_t stride,
+                                       Wait wait, Submit submit) {
+    if (!row_bytes || row_bytes > capacity || (stride && stride < row_bytes)) return false;
+    const size_t per_slot = capacity / row_bytes;
+    if (!stride) stride = row_bytes;
+    size_t first = 0;
+    for (int chunk = 0; first < rows; ++chunk) {
+        const int s = chunk & 1;
+        if (chunk >= 2 && !wait(s)) return false;
+        const size_t count = std::min(per_slot, rows - first);
+        uint8_t* dst = slots + s * capacity;
+        if (stride == row_bytes)
+            std::memcpy(dst, src + first * stride, count * row_bytes);
+        else
+            copy_weight_rows(dst, src + first * stride, count, row_bytes, stride);
+        if (!submit(s, dst, first * row_bytes, count * row_bytes)) return false;
+        first += count;
+    }
+    return true;
+}
 
 // Four adjacent m16n8 fragments per CTA. Each lane owns two consecutive
 // columns in each of two rows. Host tests exhaust the same address mapping.

@@ -270,13 +270,16 @@ def process_energy_record(peak: dict[str, Any], output_tokens: int, label: str) 
     }
 
 
+PROCESS_ENERGY_SCOPE = "selected_gpu_boards_whole_process_including_load_prefill_decode"
+
+
 def summarize_process_energy(records: list[dict[str, Any]]) -> dict[str, Any]:
     tokens = sum(r["output_tokens"] for r in records)
     joules = (math.fsum(r["gpu_energy_j_estimate"] for r in records)
               if records and all(positive_finite(r.get("gpu_energy_j_estimate")) for r in records)
               else None)
     return {
-        "scope": "selected_gpu_boards_whole_process_including_load_prefill_decode",
+        "scope": PROCESS_ENERGY_SCOPE,
         "method": "timestamped_board_power_trapezoid_estimate; not wall-plug or decode-only",
         "processes": records,
         "output_tokens": tokens,
@@ -760,11 +763,26 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
          if positive_finite(r.get(key))),
         default=0.0,
     )
+    same_mode = mode in ("single_load", "isolated") and mode == cand.get("execution_mode")
+    parity = bool(hash_matches) and not hash_mismatches and workload_match is True and model_hashes_match is True
+
+    def energy_metric(key: str) -> dict[str, float | None]:
+        def value(report: dict[str, Any]) -> float | None:
+            energy = report.get("process_energy") or {}
+            if energy.get("scope") != PROCESS_ENERGY_SCOPE or not positive_finite(energy.get(key)):
+                return None
+            return energy[key]
+
+        b, c = value(base), value(cand)
+        delta = pct(b, c) if same_mode and parity and b is not None and c is not None else None
+        return {"base": b, "cand": c, "delta_pct": delta}
 
     return {
         "base_label": label(base, "base"),
         "cand_label": label(cand, "cand"),
-        "execution_mode_match": mode in ("single_load", "isolated") and mode == cand.get("execution_mode"),
+        "execution_mode_match": same_mode,
+        "process_gpu_j": energy_metric("gpu_energy_j_estimate"),
+        "process_output_tok_per_gpu_j": energy_metric("output_tokens_per_gpu_joule_estimate"),
         "median_load_repack_ib_s": {"base": median_load_repack_ib_s(base), "cand": median_load_repack_ib_s(cand)},
         "fixed_prefill_tok_s": {
             "base": float(bf.get("prefill_summed_tok_s", 0.0)),
@@ -795,7 +813,7 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
         "peak_nv_vram_mib": round(cand_nv_vram, 2),
         "hash_parity": f"{hash_matches}/{hash_matches + len(hash_mismatches)}",
         "hash_mismatches": hash_mismatches,
-        "hash_parity_ok": bool(hash_matches) and not hash_mismatches and workload_match is True and model_hashes_match is True,
+        "hash_parity_ok": parity,
         "workload_match": workload_match,
         "model_hashes_match": model_hashes_match,
         "cand_gates": cand.get("gates", {}),
@@ -818,6 +836,13 @@ def format_ab_markdown(diff: dict[str, Any]) -> str:
         delta = f"{cand - base:+.1f} MiB" if base is not None and cand is not None else "-"
         return f"| Peak {gpu} VRAM (MiB) | {b} | {c} | {delta} |"
 
+    def energy_row(name: str, metric: dict[str, float | None]) -> str:
+        b, c, delta = metric["base"], metric["cand"], metric["delta_pct"]
+        before = f"{b:.3f}" if b is not None else "-"
+        after = f"{c:.3f}" if c is not None else "-"
+        change = f"{delta:+.2f}%" if delta is not None else "-"
+        return f"| {name} | {before} | {after} | {change} |"
+
     parity_status = "verified" if diff["hash_parity_ok"] else "unverified"
     match_status = {True: "match", False: "differ", None: "unverified"}
     lines = [
@@ -832,6 +857,8 @@ def format_ab_markdown(diff: dict[str, Any]) -> str:
         f"| Chat Decode (tok/s) | {diff['chat_decode_tok_s']['base']:.2f} | {diff['chat_decode_tok_s']['cand']:.2f} | {diff['chat_decode_tok_s']['delta_pct']:+.2f}% |",
         vram_row("AMD", diff["peak_amd_vram_mib"]),
         vram_row("NV", diff["sampled_nv_vram_mib"]),
+        energy_row("Whole-process GPU energy estimate (J)", diff["process_gpu_j"]),
+        energy_row("Output tokens per GPU joule (whole process)", diff["process_output_tok_per_gpu_j"]),
         f"| Matching Output Hashes | - | `{diff['hash_parity']}` | {parity_status} |",
         "",
         f"Workloads {match_status[diff['workload_match']]}. Model hashes {match_status[diff['model_hashes_match']]}.",

@@ -30,6 +30,25 @@ class CompareReportsTest(unittest.TestCase):
         fallback = "[HETERO 2GPU] --gpu2 auto: no CUDA device found, falling back to 1-GPU RX 7800 XT"
         self.assertEqual(bench.parse_gpu2_plan(fallback), "off")
 
+    def test_gpu2_process_energy_delta_requires_comparable_runs(self):
+        def measured(joules):
+            record = {"id": "batch", "output_tokens": 80, "gpu_energy_j_estimate": joules}
+            return {**self.report, "execution_mode": "single_load", "gpu2": "cuda",
+                    "process_energy": bench.summarize_process_energy([record])}
+        base, cand = measured(100), measured(80)
+        diff = bench.compare_ab_reports(base, cand)
+        self.assertEqual(diff["process_gpu_j"]["delta_pct"], -20.0)
+        self.assertEqual(diff["process_output_tok_per_gpu_j"]["delta_pct"], 25.0)
+        self.assertIn("0.800 | 1.000 | +25.00%", bench.format_ab_markdown(diff))
+        for changed in ({"execution_mode": "isolated"}, {"workload_sha256": "0" * 64},
+                        {"process_energy": None}, {"process_energy": {"scope": "decode"}},
+                        {"fixed": []}, measured(None)):
+            with self.subTest(changed=changed):
+                diff = bench.compare_ab_reports(base, {**cand, **changed})
+                self.assertIsNone(diff["process_gpu_j"]["delta_pct"])
+                self.assertIsNone(diff["process_output_tok_per_gpu_j"]["delta_pct"])
+                self.assertNotIn("+25.00%", bench.format_ab_markdown(diff))
+
     def test_gpu2_comparison_distinguishes_auto_splits_and_missing_samples(self):
         base = {**self.report, "gpu2": "auto", "gpu2_plans": {"batch": "cuda 22/78 FP16"}}
         cand = {**base, "gpu2_plans": {"r0": "cuda 22/78 FP16", "r1": "cuda 23/78 FP16"}}

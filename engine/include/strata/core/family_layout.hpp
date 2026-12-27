@@ -34,6 +34,8 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     ModelGeometry resolved;
     if (strata::model_family(meta) == strata::ModelFamily::Qwen35Moe) {
         err = strata::read_geometry_qwen35moe(meta, resolved);
+    } else if (strata::model_family(meta) == strata::ModelFamily::Plamo3) {
+        err = strata::read_geometry_plamo3(meta, resolved);
     } else {
         err = strata::read_geometry(meta, resolved);
         if (err.empty()) err = strata::geometry_unsupported(resolved);
@@ -108,6 +110,25 @@ struct TensorWant {
 
 /// Every tensor of layer `layer` (kind from `layer_kind`), by family.
 inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t layer) {
+    if (g.family == strata::ModelFamily::Plamo3) {
+        const int64_t N = g.n_embd;
+        const int64_t FF = g.n_ff_dense;
+        const int64_t q_dim = g.n_head * g.head_dim;
+        const int64_t kv_dim = g.n_head_kv * g.head_dim;
+        std::vector<TensorWant> t;
+        auto add = [&](const char* s, std::vector<int64_t> shape) { t.push_back({s, std::move(shape)}); };
+        add("attn_norm.weight", {N});
+        add("attn_qkv.weight", {N, q_dim + 2 * kv_dim});
+        add("attn_q_norm.weight", {g.head_dim});
+        add("attn_k_norm.weight", {g.head_dim});
+        add("attn_output.weight", {q_dim, N});
+        add("attn_post_norm.weight", {N});
+        add("ffn_norm.weight", {N});
+        add("ffn_up.weight", {N, 2 * FF});
+        add("ffn_down.weight", {FF, N});
+        add("ffn_post_norm.weight", {N});
+        return t;
+    }
     const LayerKind kind = layer_kind(g, layer);
     const int64_t N = g.n_embd, NE = g.n_expert, FF = g.n_ff, FS = g.n_ff_shexp;
     std::vector<TensorWant> t;
@@ -178,7 +199,7 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
 inline std::vector<TensorWant> global_tensors(const ModelGeometry& g) {
     std::vector<TensorWant> t;
     t.push_back({"token_embd.weight", {g.n_embd, g.n_vocab}});
-    t.push_back({"output.weight", {g.n_embd, g.n_vocab}});
+    if (!g.tied_embeddings) t.push_back({"output.weight", {g.n_embd, g.n_vocab}});
     if (g.has_hyper_connections()) {
         t.push_back({"output_hc_down.weight", {g.hc_dim(), g.hc_lr}});
         t.push_back({"output_hc_up.weight", {g.hc_lr, g.hc_dim()}});
@@ -190,7 +211,7 @@ inline std::vector<TensorWant> global_tensors(const ModelGeometry& g) {
 }
 
 /// Whether the family's table names every blk.* tensor its files carry (then an unnamed one is an error).
-inline bool layout_table_complete(const ModelGeometry& g) { return g.family == strata::ModelFamily::Qwen35Moe; }
+inline bool layout_table_complete(const ModelGeometry& g) { return g.family == strata::ModelFamily::Qwen35Moe || g.family == strata::ModelFamily::Plamo3; }
 
 /// Checks the model `m` (all shards) against the layout table of `g`.  `checked` counts the tensors found.
 inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g, std::string& err,

@@ -45,6 +45,10 @@ enum class ModelProfileId : uint8_t {
     GEMMA4_12B_UNIFIED = 6,
     GEMMA4_26B_A4B = 7,
     GEMMA4_31B_DENSE = 8,
+    PLAMO3_TRANSLATE_0P8B = 9,
+    PLAMO3_TRANSLATE_2B = 10,
+    PLAMO3_TRANSLATE_8B = 11,
+    PLAMO3_TRANSLATE_31B = 12,
 };
 
 enum class LayerAttnKind : uint8_t {
@@ -395,6 +399,74 @@ inline MultiModelProfile get_model_profile(ModelProfileId id) {
             p.ffn = {5376, 21504, 21504, 0, 0, 0, false};
             p.ple = {false, true, 0, 0.0, 5};
             p.logit_op = {30.0f, true};
+            break;
+
+        case ModelProfileId::PLAMO3_TRANSLATE_0P8B:
+            p.name = "PLaMo 3 Translate 0.8B";
+            p.gguf_arch_key = "plamo3";
+            p.n_layers = 16;
+            p.n_gdn_layers = 0;
+            p.n_global_or_qsa_layers = 2;
+            p.n_swa_layers = 14;
+            p.n_kv_shared_layers = 0;
+            p.native_context = 32768;
+            p.gdn_state_gib = 0.0;
+            p.global_kv = {LayerAttnKind::FULL_GLOBAL, 0, 128, 1, false, -1, 1000000.0f, 1.0f, 0};
+            p.local_swa_kv = {LayerAttnKind::SLIDING_WINDOW, 2048, 128, 1, false, -1, 10000.0f, 1.0f, 0};
+            p.ffn = {1536, 6144, 6144, 0, 0, 0, false};
+            p.ple = {false, false, 0, 0.0, 0};
+            p.logit_op = {0.0f, false};
+            break;
+
+        case ModelProfileId::PLAMO3_TRANSLATE_2B:
+            p.name = "PLaMo 3 Translate 2B";
+            p.gguf_arch_key = "plamo3";
+            p.n_layers = 24;
+            p.n_gdn_layers = 0;
+            p.n_global_or_qsa_layers = 3;
+            p.n_swa_layers = 21;
+            p.n_kv_shared_layers = 0;
+            p.native_context = 32768;
+            p.gdn_state_gib = 0.0;
+            p.global_kv = {LayerAttnKind::FULL_GLOBAL, 0, 128, 4, false, -1, 1000000.0f, 1.0f, 0};
+            p.local_swa_kv = {LayerAttnKind::SLIDING_WINDOW, 2048, 128, 4, false, -1, 10000.0f, 1.0f, 0};
+            p.ffn = {2560, 10240, 10240, 0, 0, 0, false};
+            p.ple = {false, false, 0, 0.0, 0};
+            p.logit_op = {0.0f, false};
+            break;
+
+        case ModelProfileId::PLAMO3_TRANSLATE_8B:
+            p.name = "PLaMo 3 Translate 8B";
+            p.gguf_arch_key = "plamo3";
+            p.n_layers = 32;
+            p.n_gdn_layers = 0;
+            p.n_global_or_qsa_layers = 4;
+            p.n_swa_layers = 28;
+            p.n_kv_shared_layers = 0;
+            p.native_context = 32768;
+            p.gdn_state_gib = 0.0;
+            p.global_kv = {LayerAttnKind::FULL_GLOBAL, 0, 128, 4, false, -1, 1000000.0f, 1.0f, 0};
+            p.local_swa_kv = {LayerAttnKind::SLIDING_WINDOW, 2048, 128, 4, false, -1, 10000.0f, 1.0f, 0};
+            p.ffn = {4096, 16384, 16384, 0, 0, 0, false};
+            p.ple = {false, false, 0, 0.0, 0};
+            p.logit_op = {0.0f, false};
+            break;
+
+        case ModelProfileId::PLAMO3_TRANSLATE_31B:
+            p.name = "PLaMo 3 Translate 31B";
+            p.gguf_arch_key = "plamo3";
+            p.n_layers = 64;
+            p.n_gdn_layers = 0;
+            p.n_global_or_qsa_layers = 8;
+            p.n_swa_layers = 56;
+            p.n_kv_shared_layers = 0;
+            p.native_context = 32768;
+            p.gdn_state_gib = 0.0;
+            p.global_kv = {LayerAttnKind::FULL_GLOBAL, 0, 128, 8, false, -1, 1000000.0f, 1.0f, 0};
+            p.local_swa_kv = {LayerAttnKind::SLIDING_WINDOW, 2048, 128, 8, false, -1, 10000.0f, 1.0f, 0};
+            p.ffn = {5120, 25600, 25600, 0, 0, 0, false};
+            p.ple = {false, false, 0, 0.0, 0};
+            p.logit_op = {0.0f, false};
             break;
         default:
             p.name = "unknown";

@@ -40,6 +40,7 @@ MAX_CONFIGS = 128
 MAX_IMPORT_SHARDS = 128
 SHARD = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf\Z", re.I)
 INKLING_ARCHS = frozenset({"inkling2", "inkling2_loop"})
+PLAMO3_ARCHS = frozenset({"plamo3"})
 STRATA_MAGIC = b"STRATA\x00\x01"
 SUPPORTED_SELECTIONS = frozenset({"qwen/Q2_0", "qwen/IQ2_XS", "qwen/IQ3_XXS", "qwen/IQ3_S",
                                    "swift/IQ2_XS", "swift/IQ3_XXS", "swift/IQ3_S", "coder/IQ1_M",
@@ -1317,6 +1318,8 @@ def plan_import(raw_path: str) -> dict:
             synth_family = "inkling-2-mini"
         elif arch_raw == "hy_v4_flash":
             synth_family = "hy4-flash"
+        elif arch_raw in PLAMO3_ARCHS:
+            synth_family = "plamo3-translate"
         elif arch_raw:
             synth_family = arch_raw
         else:

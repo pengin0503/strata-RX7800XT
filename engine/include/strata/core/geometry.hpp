@@ -58,6 +58,14 @@ struct ModelGeometry {
     int64_t n_ff_shexp = 640;       ///< the shared expert's FFN width (qwen4exp: equal to n_ff, read_geometry checks)
     ModelFamily family = ModelFamily::Qwen4Exp;
     int64_t n_mtp_layers = 0;       ///< MTP blocks inside the model file, after the trunk (qwen35moe: blk.40)
+    // appended for dense hybrid SWA+Full families (PLaMo 3 Translate = plamo3)
+    int64_t n_ff_dense = 0;         ///< dense SwiGLU intermediate_size (0.8B=6144, 2B=10240, 8B=16384, 31B=25600)
+    int64_t sliding_window = 0;     ///< attention.sliding_window (plamo3: 2048)
+    int64_t swa_pattern = 0;        ///< full-attention period (plamo3: 8 => (l+1)%8==0 is full)
+    double rope_freq_base = 0.0;    ///< global attention RoPE theta (plamo3: 1000000.0)
+    double rope_freq_base_swa = 0.0;///< local SWA RoPE theta (plamo3: 10000.0)
+    bool has_post_norm = false;     ///< sandwich pre+post RMSNorm on attn and FFN
+    bool tied_embeddings = false;   ///< output.weight tied to token_embd.weight (plamo3 31B)
 
     constexpr bool has_indexer() const { return idx_q_heads > 0; }              ///< false: dense attention only
     constexpr bool has_hyper_connections() const { return hc > 0; }             ///< false: plain pre-norm residual

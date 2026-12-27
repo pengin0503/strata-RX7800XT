@@ -469,6 +469,9 @@ def trained_context(s: LaunchSettings) -> int | None:
         if s.family in ("muse-glimmer", "glimmer"):
             from strata_control import glimmer_family
             return int(glimmer_family.MAX_CONTEXT)
+        if s.family in ("plamo3-translate", "plamo3"):
+            from strata_control import plamo3_family
+            return int(plamo3_family.MAX_CONTEXT)
     except Exception:                                        # noqa: BLE001
         return None
     return None

@@ -1,0 +1,11 @@
+{
+  "family": "plamo3-translate",
+  "architecture": "plamo3",
+  "license": "PLaMo Community License",
+  "repos": {
+    "0.8B": "pfnet/plamo-3-translate-0.8b-GGUF",
+    "2B": "pfnet/plamo-3-translate-2b-GGUF",
+    "8B": "pfnet/plamo-3-translate-8b-GGUF",
+    "31B": "pfnet/plamo-3-translate-31b-GGUF"
+  }
+}

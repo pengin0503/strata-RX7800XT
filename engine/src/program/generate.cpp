@@ -195,6 +195,9 @@
 #define NOMINMAX   // gguf_reader.hpp includes windows.h
 #endif
 #include "strata/artifact/gguf_reader.hpp"
+#if defined(STRATA_HAVE_PLAMO3)
+#include "plamo3/plamo3_runner.hpp"
+#endif
 #include "strata/core/family_layout.hpp"
 #if defined(STRATA_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
@@ -3344,6 +3347,19 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
     return el > 0 ? (double) done / el : -1.0;
 }
 
+#if defined(STRATA_HAVE_PLAMO3)
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
+        bool is_plamo3 = false;
+        try {
+            const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front(), strata::GgufFile::Mapping::OnPayload);
+            is_plamo3 = strata::model_family(meta) == strata::ModelFamily::Plamo3;
+        } catch (const std::exception&) {
+        }
+        if (is_plamo3) return strata::plamo3::run(argc, argv);
+        break;
+    }
+#endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 // The R9700 / RX 9000 "bimodal prompt speed" (0.2.0 known limit).  The runtime opens the process's hardware queues
 // lazily, as the first stream of each kind is used, and the kernel's scheduler (MES) puts a queue on one of the
@@ -3616,8 +3632,12 @@ int main(int argc, char** argv) {
         }
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
         if (std::strcmp(argv[i], "--families") == 0) {
-#if defined(STRATA_HAVE_QWEN35)
+#if defined(STRATA_HAVE_QWEN35) && defined(STRATA_HAVE_PLAMO3)
+            std::printf("qwen4exp qwen35moe plamo3\n");
+#elif defined(STRATA_HAVE_QWEN35)
             std::printf("qwen4exp qwen35moe\n");
+#elif defined(STRATA_HAVE_PLAMO3)
+            std::printf("qwen4exp plamo3\n");
 #else
             std::printf("qwen4exp\n");
 #endif

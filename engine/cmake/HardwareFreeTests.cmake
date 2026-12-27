@@ -168,6 +168,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
       r24_micro_fsm_lifecycle_test
       r24_online_hidden_monitor_steering_test
       r24_spec_autonomous_loop_test
+      test_plamo3_rx7800xt
     )
   endif()
 

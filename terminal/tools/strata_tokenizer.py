@@ -345,11 +345,22 @@ class Tokenizer:
     # -------------------------------------------------------------- constructors
     @classmethod
     def _from_gguf_metadata(cls, md: dict) -> "Tokenizer":
+        model = md.get("tokenizer.ggml.model")
+        if model in ("plamo2", "plamo3"):
+            if "tokenizer.ggml.tokens" not in md:
+                raise ValueError("GGUF is missing tokenizer.ggml.tokens; it does not carry a tokenizer")
+            special = {k: int(md[k]) for k in md
+                       if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
+            return Plamo3Tokenizer(
+                list(md["tokenizer.ggml.tokens"]),
+                list(md.get("tokenizer.ggml.scores") or []) or None,
+                list(md.get("tokenizer.ggml.token_type") or []) or None,
+                special,
+            )
         need = ["tokenizer.ggml.tokens", "tokenizer.ggml.merges"]
         missing = [k for k in need if k not in md]
         if missing:
             raise ValueError("GGUF is missing %s; it does not carry a tokenizer" % ", ".join(missing))
-        model = md.get("tokenizer.ggml.model")
         if model != "gpt2":
             raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
         special = {k: int(md[k]) for k in md
@@ -1054,3 +1065,170 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+class Plamo3Tokenizer:
+    """PLaMo 2 / PLaMo 3 backward-DP suffix-trie tokenizer with <0xXX> byte fallback.
+
+    Matches pfnet/plamo-3-translate tokenization_plamo.py:
+    - Backward dynamic programming minimizing (scores[i + len] - score) with longest-match tie-break
+    - UTF-8 byte fallback via <0x00>..<0xFF> tokens
+    - Special <|plamo:*|> control tokens (type 3) matched when parse_special=True; USER_DEFINED (type 4) always matched
+    """
+
+    _INVALID_SCORE = -20000000
+    _UNKNOWN_SCORE = -10000000
+    _SPECIAL_SPLIT_RE = regex.compile(r"(<\|plamo:[^|\s]{1,64}\|>)")
+    _SPACES_RE = regex.compile(r" {2,}")
+    _REPEAT_RE = regex.compile(r"(.)\1{3,}")
+
+    def __init__(self, tokens: list[str], scores: list[float] | None = None,
+                 token_types: list[int] | None = None,
+                 special_ids: dict[str, int] | None = None):
+        self.tokens = list(tokens)
+        self.vocab_size = len(self.tokens)
+        self.scores = list(scores) if scores and len(scores) == self.vocab_size else [0.0] * self.vocab_size
+        self.token_types = list(token_types) if token_types and len(token_types) == self.vocab_size else [1] * self.vocab_size
+        self.special_ids: dict[str, int] = {}
+        for k, v in (special_ids or {}).items():
+            short = k.removeprefix("tokenizer.ggml.").removesuffix("_token_id")
+            self.special_ids[short] = int(v)
+            self.special_ids[k] = int(v)
+        self.special_ids.setdefault("unk", 0)
+        self.special_ids.setdefault("bos", 1)
+        self.special_ids.setdefault("eos", 1)
+        self.special_ids.setdefault("pad", 3)
+
+        self._byte_ids: dict[int, int] = {}
+        self._control_map: dict[str, int] = {}
+        self._always_map: dict[str, int] = {}
+        self._piece_by_first: dict[str, list[tuple[str, int, int]]] = {}
+        self.token_bytes: list[bytes] = [b""] * self.vocab_size
+
+        for idx, tok in enumerate(self.tokens):
+            tt = self.token_types[idx]
+            if len(tok) == 6 and tok.startswith("<0x") and tok.endswith(">"):
+                try:
+                    bval = int(tok[3:5], 16)
+                    self._byte_ids[bval] = idx
+                    self.token_bytes[idx] = bytes([bval])
+                    continue
+                except ValueError:
+                    pass
+            self.token_bytes[idx] = tok.encode("utf-8", errors="replace")
+            if tt == 3 or (tok.startswith("<|plamo:") and tok.endswith("|>")):
+                self._control_map[tok] = idx
+                if tt == 4:
+                    self._always_map[tok] = idx
+                continue
+            if tt == 4:
+                self._always_map[tok] = idx
+                continue
+            if tok:
+                qscore = int(round(float(self.scores[idx]) * 10000.0))
+                self._piece_by_first.setdefault(tok[0], []).append((tok, idx, qscore))
+
+        # Sort longest piece first for deterministic longest-match tie breaking
+        for lst in self._piece_by_first.values():
+            lst.sort(key=lambda item: (-len(item[0]), item[1]))
+
+        self._special_re = Tokenizer._alt(list(self._control_map.keys()) + list(self._always_map.keys()))
+        self._always_re = Tokenizer._alt(list(self._always_map.keys()))
+
+    def _encode_chunk_dp(self, chunk: str) -> list[int]:
+        n = len(chunk)
+        if n == 0:
+            return []
+        dp_cost = [10**18] * (n + 1)
+        dp_next = [0] * n
+        dp_tok = [-1] * n
+        dp_cost[n] = 0
+
+        for i in range(n - 1, -1, -1):
+            ch = chunk[i]
+            best_cost = 10**18
+            best_next = i + 1
+            best_tok = -1
+            for piece, tid, qscore in self._piece_by_first.get(ch, ()):
+                plen = len(piece)
+                if i + plen <= n and chunk.startswith(piece, i):
+                    cand = dp_cost[i + plen] - qscore
+                    if cand < best_cost:
+                        best_cost = cand
+                        best_next = i + plen
+                        best_tok = tid
+            if best_tok < 0:
+                # Byte fallback for unknown codepoint
+                best_cost = dp_cost[i + 1] - self._UNKNOWN_SCORE
+                best_next = i + 1
+                best_tok = -1
+            dp_cost[i] = best_cost
+            dp_next[i] = best_next
+            dp_tok[i] = best_tok
+
+        out: list[int] = []
+        i = 0
+        while i < n:
+            tid = dp_tok[i]
+            nxt = dp_next[i]
+            if tid >= 0:
+                out.append(tid)
+            else:
+                for b in chunk[i:nxt].encode("utf-8"):
+                    out.append(self._byte_ids.get(b, self.special_ids["unk"]))
+            i = nxt
+        return out
+
+    def _encode_plain(self, text: str) -> list[int]:
+        if not text:
+            return []
+        # Split around consecutive spaces (>=2) and repeated chars (>=4) matching PLaMo 3
+        parts: list[str] = []
+        pos = 0
+        for m in self._SPACES_RE.finditer(text):
+            if m.start() > pos:
+                parts.append(text[pos:m.start()])
+            parts.append(m.group(0))
+            pos = m.end()
+        if pos < len(text):
+            parts.append(text[pos:])
+
+        ids: list[int] = []
+        for seg in parts:
+            spos = 0
+            for m in self._REPEAT_RE.finditer(seg):
+                if m.start() > spos:
+                    ids.extend(self._encode_chunk_dp(seg[spos:m.start()]))
+                ids.extend(self._encode_chunk_dp(m.group(0)))
+                spos = m.end()
+            if spos < len(seg):
+                ids.extend(self._encode_chunk_dp(seg[spos:]))
+        return ids
+
+    def encode(self, text: str, parse_special: bool = False) -> list[int]:
+        if not text:
+            return []
+        pat = self._special_re if parse_special else self._always_re
+        if pat is None:
+            return self._encode_plain(text)
+        out: list[int] = []
+        pos = 0
+        for m in pat.finditer(text):
+            if m.start() > pos:
+                out.extend(self._encode_plain(text[pos:m.start()]))
+            tok = m.group(0)
+            if tok in self._control_map:
+                out.append(self._control_map[tok])
+            elif tok in self._always_map:
+                out.append(self._always_map[tok])
+            pos = m.end()
+        if pos < len(text):
+            out.extend(self._encode_plain(text[pos:]))
+        return out
+
+    def decode(self, ids: list[int]) -> str:
+        raw = bytearray()
+        for tid in ids:
+            if 0 <= tid < self.vocab_size:
+                raw.extend(self.token_bytes[tid])
+        return raw.decode("utf-8", errors="replace")

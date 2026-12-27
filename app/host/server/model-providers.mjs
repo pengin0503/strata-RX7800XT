@@ -10,6 +10,7 @@ import { cancelOnAbort } from './stream-abort.mjs';
 
 export const PROVIDER_CATALOG = [
   { id: 'strata-glimmer', name: 'Strata Glimmer · Muse 1.5-30B (Local)', baseUrl: 'http://127.0.0.1:8088/v1', protocol: 'openai-chat', localNoKey: true },
+  { id: 'strata-plamo3', name: 'PLaMo 3 Translate (Local RX 7800 XT)', baseUrl: 'http://127.0.0.1:8097/v1', protocol: 'openai-chat', localNoKey: true },
   { id: 'openai', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', protocol: 'openai-responses' },
   { id: 'anthropic', name: 'Anthropic', baseUrl: 'https://api.anthropic.com/v1', protocol: 'anthropic' },
   { id: 'deepseek', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com', protocol: 'openai-chat' },
@@ -228,7 +229,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       ? { model: model.id, messages, system: systemPrompt, max_tokens: 8192, stream: true }
       : protocol === 'openai-responses'
         ? { model: model.id, input: messages, instructions: systemPrompt, stream: true, store: false }
-        : { model: model.id, messages: [...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []), ...messages], stream: true, ...(['openai', 'deepseek', 'openrouter', 'google', 'moonshotai', 'strata-glimmer'].includes(connection.provider) ? { stream_options: { include_usage: true } } : {}) };
+        : { model: model.id, messages: [...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []), ...messages], stream: true, ...(['openai', 'deepseek', 'openrouter', 'google', 'moonshotai', 'strata-glimmer', 'strata-plamo3'].includes(connection.provider) ? { stream_options: { include_usage: true } } : {}) };
     // Match the native composer's effort names. Unknown support and other protocols keep provider defaults.
     const choice = typeof thinking === 'string' ? thinking.toLowerCase() : '';
     const efforts = connectionReasoningEfforts(connection, { reasoning: model.reasoning ?? knownThinks(connection, model.id) });

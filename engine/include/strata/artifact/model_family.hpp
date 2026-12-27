@@ -18,6 +18,7 @@ enum class ModelFamily {
     Qwen35Moe,   ///< Qwen3.6-35B-A3B (Unsloth's MTP GGUFs): plain pre-norm residual, dense attention, nextn MTP block
     Hy4Flash,     ///< Tencent Hy4-Flash 220B-A12B (LatentMoE + Hybrid MLA/IndexPool + 4-Module Engram + 5L DFly2)
     Inkling2Loop, ///< Thinking Machines Inkling 2 Mini 26.4B-A3.4B/5.4B (24->48 Looped MoE + SITU + AttnRes + ShortConv + DSpark)
+    Plamo3,       ///< Preferred Networks PLaMo 3 / PLaMo 3 Translate (0.8B/2B/8B/31B dense hybrid 7:1 SWA+Full + YaRN + QK-Norm)
 };
 
 inline ModelFamily model_family_from_arch(const std::string& arch) {
@@ -25,6 +26,7 @@ inline ModelFamily model_family_from_arch(const std::string& arch) {
     if (arch == "qwen35moe") return ModelFamily::Qwen35Moe;
     if (arch == "hy_v4_flash") return ModelFamily::Hy4Flash;
     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "inkling2_loop_text") return ModelFamily::Inkling2Loop;
+    if (arch == "plamo3") return ModelFamily::Plamo3;
     return ModelFamily::Unknown;
 }
 
@@ -40,6 +42,8 @@ inline const char* model_family_arch(ModelFamily f) {
         return "hy_v4_flash";
     case ModelFamily::Inkling2Loop:
         return "inkling2_loop";
+    case ModelFamily::Plamo3:
+        return "plamo3";
     case ModelFamily::Unknown:
         return "";
     }
@@ -57,6 +61,8 @@ inline const char* model_family_title(ModelFamily f) {
         return "Tencent Hy4-Flash";
     case ModelFamily::Inkling2Loop:
         return "Thinking Machines Inkling 2 Mini";
+    case ModelFamily::Plamo3:
+        return "PLaMo 3 Translate";
     case ModelFamily::Unknown:
         return "an unknown model";
     }
@@ -80,6 +86,7 @@ inline std::string model_family_not_supported(ModelFamily f) {
                "Arc / SYCL port is in development). Use a CUDA or HIP build, or a Qwen3.8-Flash-Next model file";
     case ModelFamily::Hy4Flash:
     case ModelFamily::Inkling2Loop:
+    case ModelFamily::Plamo3:
         return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
                "') is recognised by this build but is not supported on this engine path";
     case ModelFamily::Unknown:

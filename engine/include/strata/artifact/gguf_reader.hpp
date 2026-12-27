@@ -1053,12 +1053,103 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
 /// The architecture guard: "" when the engine can read the model whose metadata shard is `f`.  Qwen3.8-Flash-Next
 /// (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B (qwen35moe) must
 /// carry every key its geometry is read from (core::geometry_from_gguf).
+
+/// Reads PLaMo 3 (`plamo3`) geometry from GGUF metadata (0.8B / 2B / 8B / 31B Translate & Base).
+inline std::string read_geometry_plamo3(const GgufFile& f, core::ModelGeometry& g) {
+    const MetaValue* arch = f.get("general.architecture");
+    if (!arch || arch->type != MetaType::STRING || arch->s != "plamo3")
+        return "expected general.architecture = plamo3";
+    auto req_i64 = [&](const char* key, int64_t& dst) -> std::string {
+        const MetaValue* v = f.get(key);
+        if (!v) return std::string("missing ") + key;
+        const int64_t val = static_cast<int64_t>(v->num());
+        if (val <= 0) return std::string("invalid ") + key;
+        dst = val;
+        return {};
+    };
+    g = core::ModelGeometry{};
+    g.family = ModelFamily::Plamo3;
+    g.hc = 0;
+    g.hc_lr = 0;
+    g.idx_q_heads = 0;
+    g.idx_key_dim = 0;
+    g.n_expert = 0;
+    g.n_expert_used = 0;
+    g.n_ff = 0;
+    g.n_ff_shexp = 0;
+    g.has_post_norm = true;
+
+    std::string err;
+    if (!(err = req_i64("plamo3.block_count", g.n_layers)).empty()) return err;
+    if (!(err = req_i64("plamo3.embedding_length", g.n_embd)).empty()) return err;
+    if (!(err = req_i64("plamo3.feed_forward_length", g.n_ff_dense)).empty()) return err;
+    if (!(err = req_i64("plamo3.attention.head_count", g.n_head)).empty()) return err;
+    if (!(err = req_i64("plamo3.attention.head_count_kv", g.n_head_kv)).empty()) return err;
+    if (g.n_head % g.n_head_kv != 0)
+        return "plamo3.attention.head_count must be a multiple of head_count_kv";
+
+    if (const MetaValue* v = f.get("plamo3.attention.key_length")) {
+        g.head_dim = static_cast<int64_t>(v->num());
+    } else {
+        g.head_dim = 128;
+    }
+    if (g.head_dim <= 0) return "invalid plamo3.attention.key_length";
+
+    if (const MetaValue* v = f.get("plamo3.rope.dimension_count")) {
+        g.n_rot = static_cast<int64_t>(v->num());
+    } else {
+        g.n_rot = g.head_dim;
+    }
+    if (const MetaValue* v = f.get("plamo3.attention.layer_norm_rms_epsilon")) {
+        g.rms_eps = v->num();
+    } else {
+        g.rms_eps = 1e-6;
+    }
+    if (const MetaValue* v = f.get("plamo3.attention.sliding_window")) {
+        g.sliding_window = static_cast<int64_t>(v->num());
+    } else {
+        g.sliding_window = 2048;
+    }
+    if (const MetaValue* v = f.get("plamo3.attention.sliding_window_pattern")) {
+        g.swa_pattern = static_cast<int64_t>(v->num());
+    } else {
+        g.swa_pattern = 8;
+    }
+    g.qsa_interval = g.swa_pattern > 0 ? g.swa_pattern : 8;
+    if (const MetaValue* v = f.get("plamo3.rope.freq_base")) {
+        g.rope_freq_base = v->num();
+    } else {
+        g.rope_freq_base = 1000000.0;
+    }
+    if (const MetaValue* v = f.get("plamo3.rope.freq_base_swa")) {
+        g.rope_freq_base_swa = v->num();
+    } else {
+        g.rope_freq_base_swa = 10000.0;
+    }
+    if (const MetaValue* v = f.get("tokenizer.ggml.tokens")) {
+        g.n_vocab = static_cast<int64_t>(v->arr_len);
+    } else if (const MetaValue* v = f.get("plamo3.vocab_size")) {
+        g.n_vocab = static_cast<int64_t>(v->num());
+    } else {
+        g.n_vocab = 107520;
+    }
+    if (g.n_vocab <= 0) return "invalid plamo3 vocab_size";
+    g.tied_embeddings = (f.find("output.weight") == nullptr);
+    return {};
+}
+
+inline std::string check_architecture_plamo3(const GgufFile& f) {
+    core::ModelGeometry g;
+    return read_geometry_plamo3(f, g);
+}
+
 inline std::string check_architecture(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
     if (arch->type != MetaType::STRING) return "general.architecture is not a string";
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
+    if (family == ModelFamily::Plamo3) return check_architecture_plamo3(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);

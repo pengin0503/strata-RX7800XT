@@ -12,6 +12,7 @@
 #include "kfd_sdma_pipeline.hpp"
 #include "kfd_hetero_2gpu.hpp"
 #include "kfd_http_server.hpp"
+#include "kfd_batch.hpp"
 
 #include "glimmer_config.hpp"
 #include "hip/glimmer_verify_w2_gfx1101.hpp"
@@ -613,6 +614,7 @@ int main(int argc, char** argv) {
     int ctx_len            = 4096;
     int32_t max_prefill_m  = 0; // 0 = auto (512 for ctx<=32K, 128 for >32K, 64 for kv-2bit)
     bool kv_2bit           = false;
+    bool fit_batch_kv = false;
     bool wmma_tail = false;
     bool disable_head_screen = false;
     int32_t hs_hot         = 16;
@@ -664,6 +666,7 @@ int main(int argc, char** argv) {
         } else if (a == "--lora" && i + 1 < argc) {
             std::cerr << "[WARN] --lora is not yet wired on strata-glimmer-kfd; ignoring " << argv[++i] << "\n";
         }
+        else if (a == "--fit-batch-kv") fit_batch_kv = true;
         else if (a == "--wmma-tail") wmma_tail = true;
         else if (a == "--prefill1") scalar_prefill = true;
         else if (a == "--prefill16") prefill16 = true;
@@ -715,6 +718,10 @@ int main(int argc, char** argv) {
     }
 
     const bool multi_req_mode = serve_mode || !batch_jsonl_path.empty();
+    if (fit_batch_kv && (serve_mode || batch_jsonl_path.empty() || kv_2bit)) {
+        std::cerr << "[FAIL] --fit-batch-kv requires --batch-jsonl with FP16 KV and no --serve\n";
+        return 1;
+    }
     if (skip_repack && dflash2_on) {
         std::cerr << "[FAIL] --skip-repack would skip loading the DFlash-2 drafter\n";
         return 1;
@@ -981,6 +988,23 @@ int main(int argc, char** argv) {
     const bool llama4_split = wmap.summary.tokenizer_pre == "llama4";
     tok.enable_llama4_split(llama4_split);
 
+    std::ifstream batch_file;
+    BatchInput batch(batch_file, static_cast<size_t>(ctx_len), dflash2_on && !tree_mode,
+        [&](const http_serve::BatchPromptItem& item, std::vector<int32_t>& ids, std::string& error) {
+            const std::string formatted = item.chat
+                ? render_direct_answer_prompt(item.prompt, ReasoningEffort::kLow) : item.prompt;
+            if (!tok.encode(formatted, ids, item.chat, &error)) return false;
+            ids.insert(ids.begin(), SpecialTokens::kBos);
+            return true;
+        });
+    if (fit_batch_kv) {
+        batch_file.open(batch_jsonl_path);
+        if (!batch_file || !batch.prepare(err)) {
+            std::cerr << "[FAIL] Cannot plan batch KV for " << batch_jsonl_path << ": " << err << "\n";
+            return 1;
+        }
+    }
+
     // Size command streams from the maximum live prefix, including speculative stores.
     std::vector<int32_t> prompt_ids;
     if (!multi_req_mode) {
@@ -1004,7 +1028,7 @@ int main(int argc, char** argv) {
     }
     using KvLayout = kv2bit::GlobalKvPool2BitLayout;
     const size_t reserve = (!multi_req_mode && dflash2_on && !tree_mode && max_tokens > 1) ? 15u : 0u;
-    const size_t live_bound = multi_req_mode ? static_cast<size_t>(ctx_len)
+    const size_t live_bound = multi_req_mode ? batch.live_bound()
                                              : (prompt_ids.size() + static_cast<size_t>(max_tokens - 1) + reserve);
     const auto fp16_limit = kv_2bit ? KvLayout::fp16_capacity(ctx_len) : static_cast<uint32_t>(ctx_len);
     const bool cold = live_bound > fp16_limit;
@@ -1026,12 +1050,15 @@ int main(int argc, char** argv) {
     }
     // A one-shot prompt bounds both the command streams and the activation
     // slab. Servers and JSONL batches must still accept any prompt up to ctx.
-    const int32_t prompt_bound = multi_req_mode ? ctx_len : static_cast<int32_t>(prompt_ids.size());
+    const int32_t prompt_bound = static_cast<int32_t>(multi_req_mode ? batch.prompt_bound() : prompt_ids.size());
     max_prefill_m = row_prefill ? effective_prefill_tile(max_prefill_m, prompt_bound, has_wmma_pf_kernels,
                                                         k_pf64_qknorm && k_pf64_gqa16, wmma_tail) : 16;
     const int32_t glob_fp16_cap = cold ? static_cast<int32_t>(KvLayout::kHot)
                                       : bounded_fp16_rows(live_bound, fp16_limit);
 
+    if (fit_batch_kv) {
+        std::cout << "[KFD BATCH KV] live_rows=" << live_bound << " fp16_rows=" << glob_fp16_cap << "\n";
+    }
     const int32_t H = static_cast<int32_t>(GlimmerConfig::kHiddenSize);
     const int32_t Q = static_cast<int32_t>(GlimmerConfig::kNumQHeads * GlimmerConfig::kHeadDim);
     const int32_t KV = static_cast<int32_t>(GlimmerConfig::kNumKvHeads * GlimmerConfig::kHeadDim);
@@ -3940,8 +3967,8 @@ int main(int argc, char** argv) {
         std::cout << "[KFD SERVE] Shutdown complete (requests=" << prefix_cache.total_requests
                   << ", prefix_hit_rate=" << (prefix_cache.prefix_hit_rate() * 100.0) << "%)\n";
     } else if (!batch_jsonl_path.empty()) {
-        std::ifstream bfs(batch_jsonl_path);
-        if (!bfs) {
+        if (!fit_batch_kv) batch_file.open(batch_jsonl_path);
+        if (!batch_file.is_open()) {
             std::cerr << "[FAIL] Cannot open --batch-jsonl input: " << batch_jsonl_path << "\n";
             return 1;
         }
@@ -3959,29 +3986,10 @@ int main(int argc, char** argv) {
 #else
         const double nv_vram_mib = 0.0;
 #endif
-        std::string line;
         size_t idx = 0u;
-        while (std::getline(bfs, line)) {
-            if (line.empty()) continue;
-            http_serve::BatchPromptItem item{};
-            if (!http_serve::parse_batch_prompt_jsonl_line(line, item)) {
-                std::cerr << "[FAIL] Invalid JSONL at line " << (idx + 1u) << "\n";
-                return 1;
-            }
-            if (item.id.empty()) item.id = "case_" + std::to_string(idx);
-            std::string formatted = item.chat ? render_direct_answer_prompt(item.prompt, ReasoningEffort::kLow) : item.prompt;
-            std::vector<int32_t> req_ids;
-            std::string enc_err;
-            if (!tok.encode(formatted, req_ids, item.chat, &enc_err)) {
-                std::cerr << "[FAIL] Batch tokenize failed (" << item.id << "): " << enc_err << "\n";
-                return 1;
-            }
-            req_ids.insert(req_ids.begin(), SpecialTokens::kBos);
-            const size_t lin_res = (dflash2_on && !tree_mode && item.max_tokens > 1) ? 15u : 0u;
-            if (req_ids.size() + static_cast<size_t>(item.max_tokens - 1) + lin_res > static_cast<size_t>(ctx_len)) {
-                std::cerr << "[FAIL] Insufficient --ctx=" << ctx_len << " for batch item " << item.id << "\n";
-                return 1;
-            }
+        BatchInput::Item item;
+        while (batch.next(item, err)) {
+            const auto& req_ids = item.ids;
             const auto gen = run_generation(req_ids, item.max_tokens, item.chat, /*reuse_len=*/0u,
                                             /*verbose_cli=*/false, {});
             if (!gen.ok) return 1;
@@ -4010,6 +4018,10 @@ int main(int argc, char** argv) {
                       << " tok/s" << (dflash2_on ? (", acc=" + std::to_string(rec.avg_accept)) : "") << ")\n"
                       << std::flush;
             ++idx;
+        }
+        if (!err.empty()) {
+            std::cerr << "[FAIL] " << err << "\n";
+            return 1;
         }
         std::cout << "[KFD BATCH] Completed " << idx << " prompts in single model load\n";
     } else {

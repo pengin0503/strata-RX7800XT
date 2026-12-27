@@ -433,6 +433,27 @@ def parse_load_repack_ib_s(log: str) -> float | None:
     return seconds if positive_finite(seconds) else None
 
 
+def confirm_batch_kv(
+    stdout: str, items: list[dict[str, Any]], records: dict[str, dict[str, Any]], dflash2: str, ctx: int,
+) -> dict[str, int]:
+    """Cross-check the native FP16 reservation against tokenized case lengths."""
+    plans = re.findall(r"(?m)^\[KFD BATCH KV\] live_rows=(\d+) fp16_rows=(\d+)\r?$", stdout)
+    if len(plans) != 1:
+        raise ValueError("Expected one --fit-batch-kv reservation. Rebuild the KFD binary")
+    live = 0
+    for item in items:
+        prompt = records[item["id"]]["prefill_tok"]
+        if prompt <= 0:
+            raise ValueError("Cannot verify batch KV without prompt lengths including BOS")
+        decode = item["max_tokens"] - 1
+        reserve = 15 if dflash2 == "on" and decode else 0
+        live = max(live, prompt + decode + reserve)
+    padded = min(ctx, (live + 15) & ~15)
+    if live > ctx or tuple(map(int, plans[0])) != (live, padded):
+        raise ValueError(f"Unexpected batch KV reservation {plans[0]}, expected {live} live and {padded} FP16 rows")
+    return {"live_rows": live, "fp16_rows": padded}
+
+
 def parse_gpu2_plan(stdout: str) -> str | None:
     """Return the observed FFN split and verify return precision for one process."""
     log = re.split(r"(?m)^[ \t]*Output[ \t]*:", stdout, maxsplit=1)[0]
@@ -772,7 +793,9 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
         if plans:
             observed = sorted({plan or "unknown" for plan in plans.values()})
             gpu2 += f" ({', '.join(observed)})"
-        return f"{report.get('variant', default)} / gpu2={gpu2} / df2={report.get('dflash2', 'tree')}"
+        kv = report.get("batch_kv")
+        suffix = f" / fitted FP16 rows={kv['fp16_rows']}" if kv else ""
+        return f"{report.get('variant', default)} / gpu2={gpu2} / df2={report.get('dflash2', 'tree')}{suffix}"
 
     bf, cf = base.get("fixed_aggregate", {}), cand.get("fixed_aggregate", {})
     bc, cc = base.get("chat_aggregate", {}), cand.get("chat_aggregate", {})
@@ -1244,6 +1267,8 @@ def main() -> int:
         choices=["default", "prefill1", "prefill16", "prefill32", "prefill64", "prefill128", "prefill256", "prefill512"],
     )
     ap.add_argument("--dflash2", default="tree", choices=["off", "on", "tree", "tree-chain", "tree32"])
+    ap.add_argument("--fit-batch-kv", action="store_true",
+                    help="reserve only the largest live FP16 KV prefix in a fixed JSONL batch")
     ap.add_argument("--wmma-tail", action="store_true",
                     help="test single-RX WMMA tails for Tree16 FP16 KV prefill")
     ap.add_argument("--kv-2bit", action="store_true", help="Enable Wave D 2-bit global KV cache mode")
@@ -1266,6 +1291,8 @@ def main() -> int:
     ap.add_argument("--output", type=pathlib.Path, default=None)
     args = ap.parse_args()
 
+    if args.fit_batch_kv and (args.isolated or args.serve_bench or args.kv_2bit):
+        ap.error("--fit-batch-kv requires a single-load batch with FP16 KV and no server")
     if args.self_test:
         return run_self_test()
     if args.compare_ab is not None:
@@ -1395,6 +1422,7 @@ def main() -> int:
                 "--df2-shortlist", str(args.shortlist),
                 "--batch-jsonl", str(in_jsonl),
                 "--batch-out", str(out_jsonl),
+                *(["--fit-batch-kv"] if args.fit_batch_kv else []),
                 *variant_flags,
             ]
             stdout, _, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv)
@@ -1414,6 +1442,8 @@ def main() -> int:
             raise ValueError("Batch output contains duplicate case IDs")
         if by_id.keys() != expected_ids:
             raise ValueError(f"Batch output case IDs differ from the workload: {sorted(expected_ids ^ by_id.keys())}")
+        if args.fit_batch_kv:
+            batch_kv = confirm_batch_kv(stdout, batch_items, by_id, args.dflash2, args.ctx)
         exec_mode = "single_load"
     else:
         def run_case(case: dict[str, Any]) -> dict[str, Any]:
@@ -1525,6 +1555,8 @@ def main() -> int:
     report["process_energy"] = summarize_process_energy(process_energy_records)
     report["card"] = args.card
     report["wmma_tail"] = args.wmma_tail
+    if args.fit_batch_kv:
+        report["batch_kv"] = batch_kv
     report["load_repack_ib_s"] = load_repack_ib_s
     if gpu2_plans:
         report["gpu2_plans"] = gpu2_plans
@@ -1541,6 +1573,8 @@ def main() -> int:
         "chat_aggregate": report["chat_aggregate"],
         "gates": report["gates"],
     }
+    if args.fit_batch_kv:
+        summary["batch_kv"] = batch_kv
     if serve_bench_res is not None:
         summary["serve_bench"] = {
             "cold_turn1_ttft_ms": serve_bench_res["cold_turn1_ttft_ms"],

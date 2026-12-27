@@ -308,9 +308,10 @@ class BenchmarkCommandTest(unittest.TestCase):
             "print('[KFD NATIVE] 0 HIP / 0 ROCr | load+repack+IB=2.125s | weights=123 MiB')\n"
             "out = 'ALPHA-7392-MIYAZAKI DELTA-4819-RDNA3 OMEGA-9054-GLIMMER\\r\\n日本語\\r'\n"
             "if '--batch-jsonl' in sys.argv:\n"
+            "    if '--fit-batch-kv' in sys.argv: print('[KFD BATCH KV] live_rows=133 fp16_rows=144')\n"
             "    src = pathlib.Path(sys.argv[sys.argv.index('--batch-jsonl') + 1])\n"
             "    dst = pathlib.Path(sys.argv[sys.argv.index('--batch-out') + 1])\n"
-            "    dst.write_text('\\n'.join(json.dumps({'id': json.loads(line)['id'], 'output_text': out})\n"
+            "    dst.write_text('\\n'.join(json.dumps({'id': json.loads(line)['id'], 'prefill_tok': 5, 'output_text': out})\n"
             "                             for line in src.read_text().splitlines()))\n"
             "else:\n"
             "    print('Output: ' + out)\n"
@@ -423,6 +424,30 @@ class BenchmarkCommandTest(unittest.TestCase):
         with patch.object(bench, "run_serve_prefix_bench", return_value=serve_result):
             self.assertEqual(self.run_benchmark(cand, "--serve-bench", "--serve-url", "http://localhost")[0], 1)
         self.assertFalse(json.loads(cand.read_text())["gates"]["prefix_reuse_ok"])
+
+    def test_fit_batch_reports_confirmed_reservation_and_rejects_incompatible_modes(self):
+        dest = self.root / "fit.json"
+        with patch.object(bench, "run_with_telemetry", wraps=bench.run_with_telemetry) as run:
+            rc, _, error = self.run_benchmark(dest, "--ctx", "262144", "--fit-batch-kv")
+        self.assertEqual(rc, 0, error)
+        self.assertIn("--fit-batch-kv", run.call_args.args[0])
+        result = json.loads(dest.read_text())
+        self.assertEqual(result["ctx"], 262144)
+        self.assertEqual(result["batch_kv"], {"live_rows": 133, "fp16_rows": 144})
+        self.assertIn("144", bench.compare_ab_reports(result, result)["base_label"])
+        for flag in ("--isolated", "--serve-bench", "--kv-2bit"):
+            with self.subTest(flag=flag):
+                self.assertEqual(self.run_benchmark(dest, "--fit-batch-kv", flag)[0], 2)
+
+    def test_fit_batch_refuses_silent_fallback_and_wrong_bounds(self):
+        for log in ("", "[KFD BATCH KV] live_rows=132 fp16_rows=144",
+                    "[KFD BATCH KV] live_rows=133 fp16_rows=262144"):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                bench.confirm_batch_kv(log, [{"id": "a", "max_tokens": 129}],
+                                       {"a": {"prefill_tok": 5}}, "tree", 262144)
+        self.assertEqual(bench.confirm_batch_kv(
+            "[KFD BATCH KV] live_rows=148 fp16_rows=149", [{"id": "a", "max_tokens": 129}],
+            {"a": {"prefill_tok": 5}}, "on", 149)["fp16_rows"], 149)
 
     def test_single_wmma_tail_flag_reaches_child_and_report(self):
         base = self.make_baseline()

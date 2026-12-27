@@ -8,6 +8,7 @@
 #include "kfd_global_kv_2bit.hpp"
 #include "kfd_hetero_2gpu.hpp"
 #include "kfd_http_server.hpp"
+#include "kfd_batch.hpp"
 #include "kfd_model_contract.hpp"
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_sdma_pipeline.hpp"
@@ -1841,6 +1842,61 @@ void test_batch_jsonl_contract() {
 
     http_serve::BatchPromptItem bad{};
     KFD_CHECK(!http_serve::parse_batch_prompt_jsonl_line("{\"id\":\"missing_prompt\"}", bad));
+
+    // BOS, chat formatting and decode allowance all affect the bound.
+    int encodes = 0;
+    const auto encode = [&](const http_serve::BatchPromptItem& request,
+                            std::vector<int32_t>& ids, std::string&) {
+        ++encodes;
+        ids.assign(1 + request.prompt.size() + (request.chat ? 3 : 0), 42);
+        return request.prompt != "fail";
+    };
+    const std::string cases =
+        R"({"prompt":"abcdef","chat":true,"max_tokens":1})" "\n\n"
+        R"({"id":"b","prompt":"z","max_tokens":16})" "\n";
+    for (bool linear : {false, true}) {
+        for (size_t cache_bytes : {0u, 8192u}) {
+            encodes = 0;
+            std::istringstream input(cases);
+            BatchInput batch(input, 32, linear, encode);
+            std::string error;
+            KFD_CHECK(batch.prepare(error, cache_bytes));
+            KFD_CHECK(batch.prompt_bound() == 10);
+            KFD_CHECK(batch.live_bound() == (linear ? 32u : 17u));
+            KFD_CHECK(encodes == 2);
+            BatchInput::Item row;
+            KFD_CHECK(batch.next(row, error) && row.id == "case_0" && row.chat);
+            KFD_CHECK(row.ids.size() == 10 && row.max_tokens == 1);
+            KFD_CHECK(batch.next(row, error) && row.id == "b" && !row.chat);
+            KFD_CHECK(row.ids.size() == 2 && row.max_tokens == 16);
+            KFD_CHECK(!batch.next(row, error) && error.empty());
+            KFD_CHECK(encodes == (cache_bytes ? 2 : 4));
+        }
+    }
+    for (const std::string text : {"", "{", R"({"prompt":"fail"})", R"({"prompt":"z","max_tokens":17})"}) {
+        std::istringstream input(text);
+        BatchInput batch(input, 32, true, encode);
+        std::string error;
+        KFD_CHECK(!batch.prepare(error) && !error.empty());
+    }
+    for (const std::string replacement : {R"({"prompt":"z","max_tokens":17})",
+                                           R"({"prompt":"1234567890","max_tokens":1})"}) {
+        std::istringstream input(cases);
+        BatchInput batch(input, 32768, false, encode);
+        std::string error;
+        KFD_CHECK(batch.prepare(error, 0));
+        input.str(replacement);
+        BatchInput::Item row;
+        KFD_CHECK(!batch.next(row, error) && !error.empty());
+    }
+    {
+        std::istringstream input(cases);
+        BatchInput batch(input, 262144, false, encode);
+        BatchInput::Item row;
+        std::string error;
+        KFD_CHECK(batch.next(row, error) && row.ids.size() == 10);
+        KFD_CHECK(batch.live_bound() == 262144 && batch.prompt_bound() == 262144);
+    }
 
     http_serve::BatchResultRecord rec{};
     rec.id = "r0";

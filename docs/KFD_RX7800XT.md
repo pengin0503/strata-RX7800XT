@@ -114,6 +114,29 @@ python3 tools/kfd_unified_bench.py --compare-ab "$OUT/base.json" "$OUT/candidate
 
 `--dflash2 tree32` は上位ノードを採用したときだけ追加の 16 行を計算する。`--kv-2bit` で圧縮領域に達する場合は `off`、`tree`、`tree-chain` が対象で、Tree32 と検証リプレイは非対応。`--ctx 4096` の試験だけでは圧縮領域の検証にはならない。
 
+### 固定バッチの FP16 KV を入力に合わせる
+
+`--fit-batch-kv` は、処理する JSONL が決まっているときに使う。`--ctx` は受け付ける最大長のまま、予約するグローバル KV の行数だけを実際のバッチに合わせる。通常の `--batch-jsonl` とサーバーは従来どおり全長を予約する。`--isolated`、`--serve-bench`、`--kv-2bit` とは併用できない。
+
+各ケースについて、チャット整形と BOS を含む入力長に `max_tokens - 1` を足す。最初の出力は Prefill で得られる。線形 DFlash-2 で追加生成する場合は先読み用にさらに 15 行を確保する。ケースごとの合計の最大値を 16 行単位で切り上げ、`--ctx` を上限にする。小さいバッチはトークン化したデータを再利用する。保持量が 16 MiB を超えると入力を巻き戻し、各ケースの長さを再検査するため、シークできるファイルを指定する。
+
+[実機記録の 14 件](bench-results/kfd-desktop-prefill-20261227/README.md)の入力長と出力予算を CPU で再生した結果。最長 2,132 トークンに出力分 31 行を加えると 2,163 行で、予約は 2,176 行になる。
+
+| `--ctx` | 通常のグローバル KV | `--fit-batch-kv` |
+| ---: | ---: | ---: |
+| 32,768 | 416 MiB | 27.625 MiB |
+| 262,144 | 3,328 MiB | 27.625 MiB |
+
+表は 13 層 × K/V 2 本 × 256 要素 × FP16 2 バイト × 予約行数の計算値。モデル全体のピーク VRAM は実測が必要。空いた領域に LM ヘッドの高速化用バッファが入る場合や、2 枚構成で FFN の配置が変わる場合がある。長文を全長で収容できるか測るときはこのオプションを外す。
+
+単体 RX の比較例。上の `bench_kfd_revision` を定義した同じシェルで実行する。レポートの `ctx` は入力上限、`batch_kv.live_rows` と `batch_kv.fp16_rows` は最大使用予定行数と予約行数を示す。
+
+```bash
+bench_kfd_revision "$PWD" "$OUT/full32.json" --ctx 32768 &&
+bench_kfd_revision "$PWD" "$OUT/fit32.json" --ctx 32768 --fit-batch-kv --baseline-json "$OUT/full32.json" &&
+python3 tools/kfd_unified_bench.py --compare-ab "$OUT/full32.json" "$OUT/fit32.json"
+```
+
 ### 単体 RX で短い入力の Prefill を比較する
 
 `--wmma-tail` は実機検証用のオプション。通常の分割を既定とする。FP16 KV、Tree16、PF64 以上で、最後に 33〜63 行または 80〜127 行が残ると、それぞれ 64 行または 128 行の WMMA 処理にまとめる。タイル全体がグローバル KV と SWA の空き範囲に収まる場合に限る。LM ヘッドは最後の実トークンを読み、ドラフトの履歴には実トークンだけを入れる。

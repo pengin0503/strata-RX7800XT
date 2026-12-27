@@ -33,6 +33,7 @@
     "resources": {
       "../../host/dist": "host/dist",
       "../../host/server": "host/server",
+      "../../host/src/lib/mixServeDesktopBridge.mjs": "host/src/lib/mixServeDesktopBridge.mjs",
       "../../host/package.json": "host/package.json",
       "resources/node": "node",
       "resources/control": "control",

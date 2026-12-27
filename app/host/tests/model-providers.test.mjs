@@ -93,7 +93,8 @@ test('every API key preset discovers and streams with its configured protocol', 
     const request = mock.requests.at(-1);
     if (preset.protocol === 'anthropic') assert.equal(request.headers['x-api-key'], 'test-key');
     else assert.equal(request.headers.authorization, 'Bearer test-key');
-    if (preset.protocol === 'openai-chat' && !['deepseek','openrouter','google','moonshotai'].includes(preset.id)) assert.equal(request.body.stream_options, undefined, 'optional usage parameter is not assumed for newly added providers');
+    if (preset.id === 'strata-glimmer') assert.deepEqual(request.body.stream_options, { include_usage: true });
+    else if (preset.protocol === 'openai-chat' && !['deepseek','openrouter','google','moonshotai'].includes(preset.id)) assert.equal(request.body.stream_options, undefined, 'optional usage parameter is not assumed for newly added providers');
   }
   assert.throws(() => service.save({ kind: 'provider', provider: 'qwen', apiKey: 'test-key', models: [{ id: 'test' }] }), /full http/);
 });

@@ -73,7 +73,7 @@ test('store: default status, persistence across instances, OS profile switching,
 
     const initial = storeA.getStatus();
     assert.equal(initial.activePresetId, null);
-    assert.equal(initial.osProfile, 'ubuntu_2404_display');
+    assert.equal(initial.osProfile, 'ubuntu_2404_headless');
     assert.equal(initial.lastAppliedAt, null);
     assert.equal(initial.effectiveConfig, null);
     assert.deepEqual(initial.launchArgs, []);

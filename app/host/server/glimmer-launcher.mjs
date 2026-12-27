@@ -6,7 +6,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 let cachedSecondaryGpu = { ts: 0, value: null };
 
@@ -120,6 +120,20 @@ export function findGlimmerKfdBinary(repoRoot) {
     if (existsSync(p)) return p;
   }
   return candidates[0];
+}
+
+// The packaged Tauri host runs from host/, independently of the build tree.
+function kfdKernelDir(binary) {
+  const build = dirname(resolve(binary));
+  const override = process.env.STRATA_GLIMMER_HSACO_DIR;
+  const dirs = override ? [resolve(override)] : [
+    join(build, 'hsaco'),
+    resolve(build, '..', 'build-kfd-native-hsaco', 'hsaco'),
+  ];
+  const kernels = ['glimmer_e2e', 'glimmer_dflash2', 'glimmer_attention'];
+  const dir = dirs.find(d => kernels.every(k => existsSync(join(d, k + '_gfx1101.gfx1101.hsaco'))));
+  if (!dir) throw new Error(`KFD kernels missing in ${dirs.join(' or ')}. Build glimmer_hsaco_offline with the runner.`);
+  return dir;
 }
 
 function findModelDir() {
@@ -304,8 +318,11 @@ const discoverAssets = discoverGlimmerAssets;
 export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
   const repoRoot = resolve(rootDir || join(process.cwd(), '..', '..'));
   let child = null;
+  let starting = null;
   let activeConfig = null;
   let lastError = '';
+  // KFD serves status and chat serially. Never reuse a snapshot across processes.
+  const snapshots = new WeakMap();
 
   const baseUrlOf = (port = DEFAULT_PORT) => `http://${DEFAULT_HOST}:${port}`;
 
@@ -327,14 +344,17 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     }
   }
 
-  function ensureProviderRegistered(port, ctx) {
+  function ensureProviderRegistered(port, live, ctx) {
     if (!modelProviders) return;
     try {
       const { connections } = modelProviders.list();
       const targetUrl = `${baseUrlOf(port)}/v1`;
       const existing = connections.find(
-        c => c.provider === 'strata-glimmer' || c.baseUrl === targetUrl,
+        c => c.provider === 'strata-glimmer' && c.baseUrl === targetUrl,
       );
+      const contextMax = live.max_ctx || ctx;
+      const label = [live.model || 'Muse Glimmer 1.5-30B',
+        live.dflash2 && 'DFlash-2', Math.round(contextMax / 1024) + 'K'].filter(Boolean).join(' · ');
       modelProviders.save({
         ...(existing ? { id: existing.id } : {}),
         kind: 'provider',
@@ -346,16 +366,16 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
         models: [
           {
             id: 'muse-glimmer-1.5-30b',
-            name: 'Muse Glimmer 1.5-30B (DFlash-2 · 256K)',
-            contextMax: ctx,
+            name: label,
+            contextMax,
             maxOutput: 8192,
             vision: false,
             reasoning: true,
           },
         ],
       });
-    } catch {
-      // best effort registration
+    } catch (err) {
+      lastError = 'Chat registration failed: ' + err.message;
     }
   }
 
@@ -364,10 +384,15 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     const kfdBinPath = findGlimmerKfdBinary(repoRoot);
     const assets = discoverAssets(findModelDir());
     const port = activeConfig?.port ?? DEFAULT_PORT;
-    const [live, secondaryGpu] = await Promise.all([
+    const proc = child;
+    const [response, secondaryGpu] = await Promise.all([
       probeLive(port),
       probeSecondaryNvidiaGpu(),
     ]);
+    const current = proc && child === proc && !proc.killed;
+    const fresh = child === proc && response?.status === 'ok' ? response : null;
+    if (current && fresh) snapshots.set(proc, fresh);
+    const live = fresh ?? (current ? snapshots.get(proc) : null) ?? null;
     const recommendedModel = selectPreferredGlimmerModel(assets.baseModels, {
       secondaryGpu,
       gpu2Mode: activeConfig?.gpu2 ?? 'auto',
@@ -375,6 +400,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     });
     return {
       running: Boolean(live),
+      statusPending: Boolean(live && !fresh),
       managedPid: child && !child.killed ? child.pid : null,
       binPath,
       binExists: existsSync(binPath),
@@ -393,6 +419,16 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
   }
 
   async function start(opts = {}) {
+    if (starting) throw new Error('Glimmer is already starting.');
+    starting = new AbortController();
+    try {
+      return await launch(opts, starting.signal);
+    } finally {
+      starting = null;
+    }
+  }
+
+  async function launch(opts, signal) {
     const binPath = opts.backend === 'kfd'
       ? (findGlimmerKfdBinary(repoRoot) || findGlimmerBinary(repoRoot))
       : findGlimmerBinary(repoRoot);
@@ -403,9 +439,9 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     const gpu2Mode = opts.gpu2 === 'cuda' || opts.gpu2 === 'off' || opts.gpu2 === 'auto'
       ? opts.gpu2
       : 'auto';
+    const secondaryGpu = gpu2Mode === 'off' ? null : await probeSecondaryNvidiaGpu();
     let modelPath = opts.modelPath && opts.modelPath !== 'auto' ? opts.modelPath : '';
     if (!modelPath) {
-      const secondaryGpu = await probeSecondaryNvidiaGpu();
       const preferred = selectPreferredGlimmerModel(assets.baseModels, {
         secondaryGpu,
         gpu2Mode,
@@ -417,7 +453,9 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       throw new Error(`Muse Glimmer GGUF model not found: ${modelPath || '(unset)'}`);
     }
     const port = Number.isInteger(opts.port) && opts.port > 0 ? opts.port : DEFAULT_PORT;
-    const ctx = Number.isInteger(opts.ctx) && opts.ctx >= 4096 ? opts.ctx : DEFAULT_CTX;
+    const isKfdBin = /strata-glimmer-kfd$/.test(binPath);
+    const defaultCtx = isKfdBin && !secondaryGpu?.available ? 32768 : DEFAULT_CTX;
+    const ctx = Number.isInteger(opts.ctx) && opts.ctx >= 4096 ? opts.ctx : defaultCtx;
     const useDflash2 = opts.dflash2 !== false;
     const useReasoningGuard = opts.reasoningGuard !== false;
     const reasoningGuardReserve =
@@ -429,14 +467,16 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     const ffnSplitNv = Number.isInteger(opts.ffnSplitNv) && opts.ffnSplitNv > 0 ? opts.ffnSplitNv : 0;
     const gpu2Fp32D2h = opts.gpu2Fp32D2h === true;
 
-    // Stop any previously managed instance first
-    await stop();
 
     const args = ['--serve', '--host', DEFAULT_HOST, '--port', String(port), '--ctx', String(ctx), '--model', modelPath];
     // Only strata-glimmer-kfd parses --no-reasoning-guard / --reasoning-guard-reserve / --gpu2;
     // passing them to strata-glimmer triggers unknown-argument exit in glimmer_main.cpp:672.
-    const isKfdBin = /strata-glimmer-kfd$/.test(binPath);
+    if (useDflash2 && (!dflashPath || !existsSync(dflashPath))) {
+      throw new Error('DFlash-2 model missing. Select a drafter or disable DFlash-2.');
+    }
     if (isKfdBin) {
+      if (loras.length) throw new Error('LoRA adapters are unavailable on KFD.');
+      args.push('--hsaco-dir', kfdKernelDir(binPath));
       if (!useReasoningGuard) args.push('--no-reasoning-guard');
       else if (reasoningGuardReserve !== 384) {
         args.push('--reasoning-guard-reserve', String(reasoningGuardReserve));
@@ -468,6 +508,12 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       env.STRATA_REASONING_GUARD_RESERVE = String(reasoningGuardReserve);
     }
 
+    // Validate all inputs before replacing a running local model.
+    signal.throwIfAborted();
+    await stopChild();
+    signal.throwIfAborted();
+    if (await probeLive(port)) throw new Error(`Another server is already running on port ${port}.`);
+    signal.throwIfAborted();
     lastError = '';
     activeConfig = {
       port,
@@ -492,42 +538,51 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     });
     proc.on('error', err => {
       spawnErr = err;
-      if (child === proc) child = null;
+      if (child !== proc) return;
+      child = null;
+      activeConfig = null;
       lastError = err?.message || String(err);
     });
     proc.on('exit', code => {
-      if (child === proc) child = null;
+      if (child !== proc) return;
+      child = null;
+      activeConfig = null;
       if (code && code !== 0) lastError = stderrTail.trim() || `strata-glimmer exited with code ${code}`;
     });
 
-    // Wait up to 30s for /v1/status to report ok
-    const deadline = Date.now() + 30000;
+    // Cold GGUF reads can exceed 30 seconds on a desktop.
+    const deadline = Date.now() + 90000;
     while (Date.now() < deadline) {
+      signal.throwIfAborted();
       if (spawnErr) {
         throw new Error(`Failed to spawn strata-glimmer: ${spawnErr.message || spawnErr}`);
       }
-      if (child !== proc) {
-        try { proc.kill('SIGTERM'); } catch {}
-        throw new Error('strata-glimmer startup was superseded');
+      if (proc.exitCode !== null || proc.signalCode) {
+        throw new Error(stderrTail.trim() || `strata-glimmer exited early (${proc.signalCode || proc.exitCode})`);
       }
-      if (proc.exitCode !== null) {
-        throw new Error(stderrTail.trim() || `strata-glimmer exited early (code ${proc.exitCode})`);
-      }
+      if (child !== proc) throw new Error('strata-glimmer startup was superseded');
       const live = await probeLive(port);
-      if (live && live.status === 'ok') {
-        ensureProviderRegistered(port, ctx);
+      if (child === proc && live?.status === 'ok') {
+        snapshots.set(proc, live);
+        ensureProviderRegistered(port, live, ctx);
         return await status();
       }
       await new Promise(r => setTimeout(r, 250));
     }
-    await stop();
+    if (child === proc) await stopChild();
     throw new Error(`Timed out waiting for strata-glimmer on port ${port}`);
   }
 
   async function stop() {
+    starting?.abort(new Error('Glimmer startup cancelled.'));
+    return stopChild();
+  }
+
+  async function stopChild() {
     if (!child) return await status();
     const proc = child;
     child = null;
+    activeConfig = null;
     const exited = new Promise(resolve => {
       if (proc.exitCode !== null || proc.killed) return resolve();
       proc.once('exit', () => resolve());

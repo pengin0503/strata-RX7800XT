@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -201,4 +201,90 @@ test('discoverGlimmerAssets detects both INT4-Q4_K and Q8_0 DFlash-2 drafters', 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('packaged KFD launch uses adjacent kernels and reports the live chat configuration', async t => {
+  const { createServer } = await import('node:net');
+  const { once } = await import('node:events');
+  const socket = createServer().listen(0, '127.0.0.1');
+  await once(socket, 'listening');
+  const { port } = socket.address();
+  await new Promise(resolve => socket.close(resolve));
+  const dir = mkdtempSync(join(tmpdir(), 'glimmer-packaged-'));
+  const bin = join(dir, 'build-kfd-native', 'strata-glimmer-kfd');
+  const hsaco = join(dir, 'build-kfd-native-hsaco', 'hsaco');
+  const modelPath = join(dir, 'example-Q4_K_M.gguf');
+  const original = process.env.STRATA_GLIMMER_KFD_BIN;
+  const saved = [];
+  const launcher = createGlimmerLauncher({
+    rootDir: join(dir, 'app', 'desktop', 'release'),
+    modelProviders: {
+      list: () => ({ connections: [
+        { id: 'manual', provider: 'strata-glimmer', baseUrl: 'http://localhost:9001/v1' },
+        { id: 'local', provider: 'strata-glimmer', baseUrl: `http://127.0.0.1:${port}/v1` },
+      ] }),
+      save: entry => saved.push(entry),
+    },
+  });
+  t.after(async () => {
+    await launcher.stop();
+    if (original === undefined) delete process.env.STRATA_GLIMMER_KFD_BIN;
+    else process.env.STRATA_GLIMMER_KFD_BIN = original;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  mkdirSync(join(dir, 'build-kfd-native'));
+  mkdirSync(hsaco, { recursive: true });
+  for (const stem of ['glimmer_e2e', 'glimmer_attention', 'glimmer_dflash2']) {
+    writeFileSync(join(hsaco, stem + '_gfx1101.gfx1101.hsaco'), '');
+  }
+  writeFileSync(modelPath, '');
+  process.env.STRATA_GLIMMER_KFD_BIN = bin;
+  writeFileSync(bin, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+const get = key => args[args.indexOf(key) + 1];
+if (get('--hsaco-dir') !== ${JSON.stringify(hsaco)}) { console.error('missing absolute HSACO path'); process.exit(2); }
+let probes = 0;
+require('node:http').createServer((req, res) => {
+  if (++probes === 3) { res.writeHead(503).end(); return; }
+  res.end(JSON.stringify({
+  status: 'ok', backend: 'kfd-native', model: 'example-Q4_K_M', max_ctx: Number(get('--ctx')),
+  model_path: get('--model'), dflash2: false, gpu2: { enabled: false }
+})); }).listen(Number(get('--port')), '127.0.0.1');
+`, { mode: 0o755 });
+  const opts = { backend: 'kfd', port, modelPath, gpu2: 'off', dflash2: false };
+  const starting = launcher.start(opts);
+  const concurrent = launcher.start({ ...opts, modelPath: join(dir, 'absent') });
+  const [status, error] = await Promise.all([starting, concurrent.catch(err => err)]);
+  assert.match(error.message, /already starting/);
+  assert.equal(saved[0].id, 'local');
+  assert.equal(status.running, true);
+  assert.equal(saved[0].models[0].contextMax, 32768);
+  assert.match(saved[0].models[0].name, /32K/);
+  assert.match(saved[0].models[0].name, /Q4_K_M/);
+  assert.doesNotMatch(saved[0].models[0].name, /256K|DFlash/);
+  const busy = await launcher.status();
+  assert.equal(busy.running, true);
+  assert.equal(busy.live.model, 'example-Q4_K_M');
+  assert.equal(busy.statusPending, true);
+  await launcher.stop();
+  const cancelled = launcher.start(opts);
+  await Promise.all([launcher.stop(), assert.rejects(cancelled, /cancelled/)]);
+  assert.equal((await launcher.status()).managedPid, null);
+  await assert.rejects(launcher.start({ ...opts, loras: [modelPath] }), /LoRA/);
+  await assert.rejects(launcher.start({ ...opts, dflash2: true, dflashModelPath: join(dir, 'absent') }), /DFlash/);
+  writeFileSync(bin, '#!/bin/sh\necho gpu-init-failed >&2\nexit 1\n');
+  await assert.rejects(launcher.start(opts), /gpu-init-failed/);
+});
+
+test('packaged host includes the preset bridge needed before Glimmer can start', async t => {
+  const stage = mkdtempSync(join(tmpdir(), 'glimmer-packaged-'));
+  t.after(() => rmSync(stage, { recursive: true, force: true }));
+  const config = new URL('../../desktop/src-tauri/tauri.conf.json', import.meta.url);
+  const { bundle } = JSON.parse(readFileSync(config, 'utf8'));
+  for (const [src, dst] of Object.entries(bundle.resources)) {
+    if (dst.startsWith('host/') && dst !== 'host/dist') {
+      cpSync(new URL(src, config), join(stage, dst), { recursive: true });
+    }
+  }
+  await import(join(stage, 'host/server/rx7800xt/optimized-presets-store.mjs'));
 });

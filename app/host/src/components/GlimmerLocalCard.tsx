@@ -41,6 +41,8 @@ interface GlimmerLiveGpu2 {
 interface GlimmerLiveStatus {
   status: string;
   backend?: string;
+  prefill_rows?: number;
+  llama4_split?: boolean;
   model: string;
   dflash2: boolean;
   dflash2_mode?: string;
@@ -68,6 +70,7 @@ interface RecommendedModelInfo {
 
 interface GlimmerStatusPayload {
   running: boolean;
+  statusPending?: boolean;
   managedPid: number | null;
   binPath: string;
   binExists: boolean;
@@ -96,6 +99,8 @@ const CTX_OPTIONS = [
   { label: '128K', value: 131072 },
   { label: '64K', value: 65536 },
   { label: '32K', value: 32768 },
+  { label: '8K', value: 8192 },
+  { label: '4K', value: 4096 },
 ];
 
 function resolveRecommendedModelPath(
@@ -120,7 +125,7 @@ export function GlimmerLocalCard() {
   const [st, setSt] = useState<GlimmerStatusPayload | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
-  const [ctx, setCtx] = useState(262144);
+  const [contexts, setContexts] = useState<{ single?: number; dual?: number }>({});
   const [modelPath, setModelPath] = useState('');
   const [manualModelOverride, setManualModelOverride] = useState(false);
   const [dflashModelPath, setDflashModelPath] = useState('');
@@ -177,6 +182,8 @@ export function GlimmerLocalCard() {
   }, [st?.running, refresh]);
 
   const dualGpuActive = Boolean(st?.secondaryGpu?.available) && gpu2 !== 'off';
+  const topology = dualGpuActive ? 'dual' : 'single';
+  const ctx = contexts[topology] ?? (st?.binKind === 'kfd' && !dualGpuActive ? 32768 : 262144);
   const recommendedPath = st
     ? resolveRecommendedModelPath(
         st.assets?.baseModels,
@@ -214,6 +221,7 @@ export function GlimmerLocalCard() {
         loras,
       });
       setSt(data);
+      if (data.lastError) setErr(data.lastError);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -260,7 +268,7 @@ export function GlimmerLocalCard() {
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
         <div>
           <strong style={{ fontSize: '15px' }}>
-            {st.secondaryGpu?.available
+            {(st.running ? st.live?.gpu2?.enabled : dualGpuActive)
               ? 'Muse Glimmer 1.5-30B (28 GB Dual-GPU: RX 7800 XT + RTX 3060)'
               : 'Muse Glimmer 1.5-30B (Local RX 7800 XT)'}
           </strong>
@@ -269,7 +277,10 @@ export function GlimmerLocalCard() {
               const hasVram = Number.isFinite(st.live.vram_total_mib) && Number.isFinite(st.live.vram_free_mib);
               const usedMib = hasVram ? Math.max(0, st.live.vram_total_mib - st.live.vram_free_mib) : null;
               const parts = [
-                `Running on ${st.baseUrl}`,
+                st.live.model || st.baseUrl,
+                ...(st.statusPending ? ['状態を更新中（前回の値）'] : []),
+                ...(st.live.prefill_rows ? [`Prefill ≤ ${st.live.prefill_rows}`] : []),
+                ...(st.live.llama4_split ? ['llama4 BPE'] : []),
                 ...(st.live.backend ? [st.live.backend] : []),
                 `DFlash-2 ${st.live.dflash2 ? (st.live.dflash2_mode || 'ON') : 'OFF'}`,
                 `Ctx ${Math.round(st.live.max_ctx / 1024)}K`,
@@ -281,7 +292,7 @@ export function GlimmerLocalCard() {
                 const nvUsed = Number.isFinite(st.live.gpu2.vram_used_mib) ? Math.round(st.live.gpu2.vram_used_mib!) : 0;
                 const nvTot = Number.isFinite(st.live.gpu2.vram_total_mib) ? Math.round(st.live.gpu2.vram_total_mib!) : 0;
                 const blks = st.live.gpu2.ffn_split_blocks ?? 0;
-                parts.push(`GPU2 ${nvUsed}/${nvTot} MiB (${blks}/78 blks)`);
+                parts.push(`${st.live.gpu2.name || "GPU2"} ${nvUsed}/${nvTot} MiB (${blks}/78 blks)`);
               }
               if (typeof st.live.tok_s === 'number' && Number.isFinite(st.live.tok_s) && st.live.tok_s > 0) {
                 parts.push(`${st.live.tok_s.toFixed(1)} tok/s`);
@@ -295,7 +306,11 @@ export function GlimmerLocalCard() {
               }
               return parts.join(' · ');
             })()
-              : `Stopped · Ready to launch (DFlash-2 + ${st.secondaryGpu?.available ? `256K FP16 KV · 2nd GPU ${st.secondaryGpu.name} ${(st.secondaryGpu.freeMib / 1024).toFixed(1)}/${(st.secondaryGpu.totalMib / 1024).toFixed(1)} GiB` : 'Q8_0 KV'} + LoRA stacking${st.kfdBinExists ? ' · KFD binary detected' : ''})`}
+              : [st.binKind === 'kfd' ? 'KFD' : 'HIP',
+                 dualGpuActive ? st.secondaryGpu?.name : 'RX 7800 XT',
+                 dflash2 ? 'DFlash-2' : 'DFlash-2 OFF',
+                 st.binKind === 'kfd' && (ctx <= 32768 ? 'Prefill ≤ 512' : 'Prefill ≤ 128'),
+                ].filter(Boolean).join(' · ')}
           </p>
         </div>
         <div style={{ display: 'flex', gap: '8px' }}>
@@ -385,7 +400,7 @@ export function GlimmerLocalCard() {
               <span>Context:</span>
               <select
                 value={ctx}
-                onChange={e => setCtx(Number(e.target.value))}
+                onChange={e => setContexts({ ...contexts, [topology]: Number(e.target.value) })}
                 style={{
                   background: 'var(--st-bg, #111)',
                   color: 'inherit',
@@ -396,17 +411,18 @@ export function GlimmerLocalCard() {
               >
                 {CTX_OPTIONS.map(o => (
                   <option key={o.value} value={o.value}>
-                    {o.label} ({dualGpuActive
-                      ? 'FP16 Uncompressed KV · 2-GPU'
-                      : o.value <= 32768 ? 'FP16 KV' : 'Q8_0 Global KV'})
+                    {o.label}{o.value === 262144 ? ' · 長文' : o.value === 32768 ? ' · 高速' : ''}
                   </option>
                 ))}
               </select>
             </label>
             <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
               <input type="checkbox" checked={dflash2} onChange={e => setDflash2(e.target.checked)} />
-              <span>DFlash-2 Speculative Drafter (2× decode)</span>
+              <span>DFlash-2</span>
             </label>
+            {st.binKind === 'kfd' && !dualGpuActive && ctx > 32768 ? (
+              <span className="small">RX 単体では VRAM が不足することがあります。起動できない場合は 32K を選んでください。</span>
+            ) : null}
             {dflash2 && st.assets.dflashModels && st.assets.dflashModels.length > 1 ? (
               <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                 <span>Drafter:</span>
@@ -423,7 +439,7 @@ export function GlimmerLocalCard() {
                 >
                   {st.assets.dflashModels.map(d => (
                     <option key={d.path} value={d.path}>
-                      {d.quant} ({d.sizeGib > 0 ? `${d.sizeGib.toFixed(2)} GiB` : d.name})
+                      {d.name} ({d.sizeGib.toFixed(2)} GiB)
                     </option>
                   ))}
                 </select>
@@ -434,7 +450,7 @@ export function GlimmerLocalCard() {
               <span>MuseReasoningGuard (reserve=384 · StopToAnswer + Repeat-8-gram)</span>
             </label>
           </div>
-          {st.assets.loras.length > 0 ? (
+          {st.binKind === 'kfd' ? <span className="xs muted">KFD では LoRA は使用できません。</span> : st.assets.loras.length > 0 ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
               <span className="xs muted">LoRA Adapters (check 1 or more to stack):</span>
               {st.assets.loras.map(l => {
@@ -449,7 +465,7 @@ export function GlimmerLocalCard() {
             </div>
           ) : null}
         </div>
-      ) : st.live && st.live.loras.length > 0 ? (
+      ) : st.live && st.live.loras?.length > 0 ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
           <span className="xs muted">Active LoRAs (live scale adjustment, no reload):</span>
           {st.live.loras.map(l => (

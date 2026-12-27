@@ -375,8 +375,7 @@ detect_dgpu_display_profile() {
     log_warn "DRM root directory not found (${drm_root}); defaulting to headless profile (linux_rocm_headless / 15872 MiB)."
     DETECTED_DRM_CARD="none"
     export STRATA_OS_PROFILE="linux_rocm_headless"
-    export STRATA_VRAM_CAP_MIB="15872"
-    export STRATA_HIP_SAFE_CAP_MIB="15872"
+    strata_rx7800xt_apply_budget 15872
     return 0
   fi
 
@@ -402,13 +401,11 @@ detect_dgpu_display_profile() {
   if (( ${#connected_list[@]} > 0 )); then
     DETECTED_CONNECTED_OUTPUTS="${connected_list[*]}"
     export STRATA_OS_PROFILE="linux_rocm_display"
-    export STRATA_VRAM_CAP_MIB="15360"
-    export STRATA_HIP_SAFE_CAP_MIB="15360"
+    strata_rx7800xt_apply_budget 15360
   else
     DETECTED_CONNECTED_OUTPUTS="none"
     export STRATA_OS_PROFILE="linux_rocm_headless"
-    export STRATA_VRAM_CAP_MIB="15872"
-    export STRATA_HIP_SAFE_CAP_MIB="15872"
+    strata_rx7800xt_apply_budget 15872
   fi
 }
 

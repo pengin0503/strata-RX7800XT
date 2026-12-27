@@ -117,3 +117,21 @@ strata_rx7800xt_apply() {
   export ROCR_VISIBLE_DEVICES="${STRATA_RX7800XT_PIN}"
   export STRATA_ENGINE_BACKEND=hip
 }
+
+# Tighten the detected budget without changing the physical display profile.
+strata_rx7800xt_apply_budget() {
+  local cap="$1" key value
+  for key in STRATA_HIP_SAFE_CAP_MIB STRATA_VRAM_CAP_MIB STRATA_SAFE_HIP_CAP_MIB; do
+    [[ -v "$key" ]] || continue
+    value="${!key}"
+    if [[ ! "$value" =~ ^[0-9]{1,7}$ ]] || (( 10#$value < 1 )); then
+      printf 'Invalid %s. Expected a positive integer MiB budget.\n' "$key" >&2
+      return 1
+    fi
+    if (( 10#$value < cap )); then
+      cap=$((10#$value))
+    fi
+  done
+  export STRATA_HIP_SAFE_CAP_MIB="$cap"
+  export STRATA_VRAM_CAP_MIB="$cap"
+}

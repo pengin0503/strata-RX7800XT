@@ -170,6 +170,38 @@ def resolve_card(
     return requested
 
 
+def resolve_vram_cap(
+    card: str,
+    env: dict[str, str],
+    requested: int,
+    drm: pathlib.Path = pathlib.Path("/sys/class/drm"),
+) -> int:
+    """Use one integer MiB limit for the selected board, child and report."""
+    if not 1 <= requested <= 15872:
+        raise ValueError("--max-vram-mib must be an integer in [1, 15872]")
+    cap = requested
+    for key in ("STRATA_HIP_SAFE_CAP_MIB", "STRATA_VRAM_CAP_MIB", "STRATA_SAFE_HIP_CAP_MIB"):
+        if key not in env:
+            continue
+        raw = env[key]
+        if not re.fullmatch(r"[0-9]+", raw) or not 1 <= int(raw) <= 15872:
+            raise ValueError(f"{key} must be an integer in [1, 15872]")
+        cap = min(cap, int(raw))
+
+    if (env.get("STRATA_OS_PROFILE") == "linux_rocm_display"
+            or env.get("STRATA_DGPU_DISPLAY", "").lower() in {"1", "true", "yes", "on"}):
+        cap = min(cap, 15360)
+    # Inspect only this card. DISPLAY may belong to the Ryzen iGPU.
+    for connector in drm.glob(f"{card}-*"):
+        try:
+            if (connector / "status").read_text().strip() == "disconnected":
+                continue
+        except OSError:
+            pass
+        return min(cap, 15360)
+    return cap
+
+
 def read_drm_bytes(card: str, filename: str) -> int:
     try:
         return int((pathlib.Path("/sys/class/drm") / card / "device" / filename).read_text().strip())
@@ -1223,7 +1255,8 @@ def main() -> int:
     ap.add_argument("--shortlist", type=int, default=49152)
     ap.add_argument("--card", default="auto", help="DRM card for telemetry (default: detect gfx1101 from KFD)")
     ap.add_argument("--include-wrap", action="store_true")
-    ap.add_argument("--max-vram-mib", type=float, default=15872.0)
+    ap.add_argument("--max-vram-mib", type=int, default=15872,
+                    help="upper bound in MiB for KFD and peak VRAM, also limited by display and environment")
     ap.add_argument("--baseline-json", type=pathlib.Path, default=None,
                     help="Require output parity with a report from this runner using matching prompts and models")
     ap.add_argument("--probe-dir", type=pathlib.Path, default=None)
@@ -1257,6 +1290,7 @@ def main() -> int:
 
     try:
         args.card = resolve_card(args.card)
+        args.max_vram_mib = resolve_vram_cap(args.card, os.environ, args.max_vram_mib)
     except ValueError as exc:
         ap.error(str(exc))
     use_sha_cache = not args.no_sha_cache
@@ -1287,6 +1321,7 @@ def main() -> int:
         variant_flags.append("--gpu2-fp32-d2h")
     fixed_prompts, chat_prompts = load_prompt_suites(args.depth_json)
     env = os.environ.copy()
+    env["STRATA_HIP_SAFE_CAP_MIB"] = env["STRATA_VRAM_CAP_MIB"] = str(args.max_vram_mib)
     sample_nv = args.gpu2 != "off"
 
     if len(NEEDLE_CASES) != 3:

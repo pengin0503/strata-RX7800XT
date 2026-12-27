@@ -79,7 +79,7 @@ if [[ "$WANT_RX7800XT" == 1 || -n "${STRATA_RX7800XT_GPU_UUID:-}" ]]; then
   fi
 fi
 
-# Detect headless (15872 MiB) vs display (15360 MiB) on RX 7800 XT dGPU (1002:747e) when cap is unset.
+# Detect headless (15872 MiB) vs display (15360 MiB) on RX 7800 XT dGPU (1002:747e) before applying manual limits.
 detect_dgpu_safe_cap_mib() {
   local drm_root="/sys/class/drm"
   local card_path card_name vendor device target_card="" status_file conn_status
@@ -117,17 +117,19 @@ detect_dgpu_safe_cap_mib() {
   printf '15872\n'
 }
 
-if [[ -z "${STRATA_HIP_SAFE_CAP_MIB:-}" ]]; then
-  STRATA_HIP_SAFE_CAP_MIB="$(detect_dgpu_safe_cap_mib)"
+display_cap="$(detect_dgpu_safe_cap_mib)"
+if [[ "$display_cap" == "15360" || "${STRATA_OS_PROFILE:-}" == "linux_rocm_display" ]]; then
+  export STRATA_OS_PROFILE="linux_rocm_display"
+  display_cap=15360
+elif [[ -z "${STRATA_OS_PROFILE:-}" ]]; then
+  export STRATA_OS_PROFILE="linux_rocm_headless"
 fi
-export STRATA_HIP_SAFE_CAP_MIB
-export STRATA_VRAM_CAP_MIB="${STRATA_VRAM_CAP_MIB:-${STRATA_HIP_SAFE_CAP_MIB}}"
-if [[ -z "${STRATA_OS_PROFILE:-}" ]]; then
-  if [[ "${STRATA_HIP_SAFE_CAP_MIB}" == "15360" ]]; then
-    export STRATA_OS_PROFILE="linux_rocm_display"
-  else
-    export STRATA_OS_PROFILE="linux_rocm_headless"
-  fi
+if declare -F strata_rx7800xt_apply_budget >/dev/null; then
+  strata_rx7800xt_apply_budget "$display_cap"
+else
+  # A standalone launcher may be installed without the optional ROCr helper.
+  export STRATA_HIP_SAFE_CAP_MIB="${STRATA_HIP_SAFE_CAP_MIB:-$display_cap}"
+  export STRATA_VRAM_CAP_MIB="${STRATA_VRAM_CAP_MIB:-$STRATA_HIP_SAFE_CAP_MIB}"
 fi
 
 # Core ROCm 10.2 / RX 7800 XT invariants & memory/runtime defaults

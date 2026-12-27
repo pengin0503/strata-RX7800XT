@@ -424,6 +424,34 @@ class BenchmarkCommandTest(unittest.TestCase):
             self.assertEqual(self.run_benchmark(cand, "--serve-bench", "--serve-url", "http://localhost")[0], 1)
         self.assertFalse(json.loads(cand.read_text())["gates"]["prefix_reuse_ok"])
 
+    def test_profile_and_cli_limits_reach_both_child_and_report(self):
+        dest = self.root / "limits.json"
+        for cli, manual, expected in [(15872, 14999, 14999), (14999, 15872, 14999), (15872, 15872, 15360)]:
+            env = {"STRATA_OS_PROFILE": "linux_rocm_display", "STRATA_HIP_SAFE_CAP_MIB": str(manual)}
+            with self.subTest(env=env, cli=cli), patch.dict(bench.os.environ, env, clear=True), patch.object(
+                bench, "run_with_telemetry", wraps=bench.run_with_telemetry
+            ) as run:
+                rc, _, stderr = self.run_benchmark(dest, "--max-vram-mib", str(cli))
+                ok = expected >= 15000
+                self.assertEqual(rc, 0 if ok else 1, stderr)
+                self.assertEqual(run.call_args.kwargs["env"]["STRATA_HIP_SAFE_CAP_MIB"], str(expected))
+                doc = json.loads(dest.read_text())
+                self.assertEqual(doc["max_vram_mib"], expected)
+                self.assertIs(doc["gates"]["vram_ok"], ok)
+
+    def test_only_selected_card_connectors_limit_headless_budget(self):
+        for card, status in (("card0", "connected"), ("card1", "disconnected")):
+            d = self.root / (card + "-DP-1")
+            d.mkdir()
+            (d / "status").write_text(status)
+        self.assertEqual(bench.resolve_vram_cap("card1", {}, 15872, self.root), 15872)
+        self.assertEqual(bench.resolve_vram_cap("card0", {}, 15872, self.root), 15360)
+        (self.root / "card1-DP-1/status").write_text("unknown")
+        self.assertEqual(bench.resolve_vram_cap("card1", {}, 15872, self.root), 15360)
+        for bad in ("0", "15873", "NaN", "15000.5", "-1", ""):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bench.resolve_vram_cap("card1", {"STRATA_HIP_SAFE_CAP_MIB": bad}, 15872, self.root)
+
     def test_both_execution_modes_report_missing_vram(self):
         self.peak = 0
         for options in ([], ["--isolated"]):

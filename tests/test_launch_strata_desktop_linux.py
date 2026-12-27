@@ -271,6 +271,17 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
         self.assertIn("ENV HIP_VISIBLE_DEVICES=<unset>", res.stdout)
         self.assertIn("sysfs-kfd", res.stdout)
 
+    def test_manual_vram_budget_only_tightens_display_profile(self) -> None:
+        for hip, vram, expected in (("15123", "15200", "15123"), ("15872", "16000", "15360")):
+            res = self.run_launcher(env_overrides={"STRATA_HIP_SAFE_CAP_MIB": hip, "STRATA_VRAM_CAP_MIB": vram})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("ENV STRATA_OS_PROFILE=linux_rocm_display", res.stdout)
+            for key in ("STRATA_VRAM_CAP_MIB", "STRATA_HIP_SAFE_CAP_MIB"):
+                self.assertIn(f"ENV {key}={expected}", res.stdout)
+        res = self.run_launcher(env_overrides={"STRATA_HIP_SAFE_CAP_MIB": "15x"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("STRATA_HIP_SAFE_CAP_MIB", res.stderr)
+
     def test_headless_dgpu_ignores_igpu_connected_monitor(self) -> None:
         headless_drm = create_dual_gpu_drm(
             self.base / "drm_headless", dgpu_connected=False, igpu_connected=True
@@ -414,6 +425,16 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
         res = self.run_launcher()
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("ENV STRATA_HIP_SAFE_CAP_MIB=15360", res.stdout)
+
+    def test_direct_tauri_clamps_both_budgets_to_the_display_profile(self) -> None:
+        for hip, vram, expected in (("15872", "15872", "15360"), ("15123", "14789", "14789")):
+            env = dict(os.environ, STRATA_OS_PROFILE="linux_rocm_display",
+                       STRATA_HIP_SAFE_CAP_MIB=hip, STRATA_VRAM_CAP_MIB=vram)
+            res = subprocess.run(["bash", str(TAURI), "--dry-run"], capture_output=True, text=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("STRATA_OS_PROFILE=linux_rocm_display", res.stdout)
+            self.assertIn(f"STRATA_HIP_SAFE_CAP_MIB={expected}", res.stdout)
+            self.assertIn(f"STRATA_VRAM_CAP_MIB={expected}", res.stdout)
 
     def test_direct_tauri_prefers_rx7800xt_but_allows_explicit_cuda(self) -> None:
         self.rocminfo_file.write_text(ROCMINFO_IGPU_FIRST)

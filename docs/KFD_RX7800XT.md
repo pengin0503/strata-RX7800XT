@@ -108,6 +108,8 @@ python3 tools/kfd_unified_bench.py --compare-ab "$OUT/base.json" "$OUT/candidate
 | `vram_ok` / `swap_ok` | ボードのサンプルピークが上限以内で、`pswpin` と `pswpout` の増分がともに 0。未取得は失敗。短いピークの見逃しと他プロセスの影響に注意する。 |
 | `needle_ok` / `kl_ok` | Needle は 3/3 を要求する。KL は `--probe-dir` に専用の `runner` と対応 HSACO を用意した場合だけ測る。`null` は未測定。既定は完全一致、許容差を使う場合は `--kl-tol 0.006` 以下。 |
 
+実行時の VRAM 上限は JSON の `max_vram_mib` で確認できる。ベンチは `--max-vram-mib`、`STRATA_HIP_SAFE_CAP_MIB`、`STRATA_VRAM_CAP_MIB`、旧名の `STRATA_SAFE_HIP_CAP_MIB` のうち最小の値を KFD 子プロセスと合否判定に使う。各値は 1〜15,872 の整数 MiB で指定する。選択したカードの DRM コネクタに接続中や状態不明の出力があると、上限は 15,360 MiB になる。iGPU 側の画面は対象外。DRM 情報がない場合は実際の配線に合わせて上限を明示する。
+
 出力ハッシュが違うときは `baseline_hash_mismatches` のケースから確認する。特に日本語と多言語では、バッチとサーバーがリクエストごとにドラフト語彙を更新する。採用前に [実験手順](ARCHITECTURE_EXPERIMENT_PROTOCOL.md) に従い、実機で KLD、実際の回答、長文の再現性、連続実行、SSD 退避を確認する。短い Needle の合格だけでは長文の精度は分からない。
 
 `--dflash2 tree32` は上位ノードを採用したときだけ追加の 16 行を計算する。`--kv-2bit` で圧縮領域に達する場合は `off`、`tree`、`tree-chain` が対象で、Tree32 と検証リプレイは非対応。`--ctx 4096` の試験だけでは圧縮領域の検証にはならない。

@@ -883,6 +883,23 @@ void test_wave2_tree32_control_and_greedy_verify() {
     KFD_CHECK(res.accepted_node_indices[2] == 17u);
     KFD_CHECK(res.accepted_node_indices[3] == 18u);
     KFD_CHECK(res.bonus_token == 999);
+
+    // Path depth and source row are independent. Even a two-token commit
+    // can read the second block of projections, but a truncated root cannot.
+    const auto nodes = std::span(res.accepted_node_indices).first(res.accepted_len);
+    KFD_CHECK(!Df2ContextProjection::needs_upper(nodes.first(1)));
+    KFD_CHECK(Df2ContextProjection::needs_upper(nodes.first(2)));
+    KFD_CHECK(Df2ContextProjection::needs_upper(nodes));
+    constexpr std::array<uint8_t, 2> lower{0, 15}, last{0, 31};
+    static_assert(!Df2ContextProjection::needs_upper(lower));
+    static_assert(Df2ContextProjection::needs_upper(last));
+    constexpr Df2ContextProjection narrow{false}, wide{true};
+    static_assert(narrow.offset(5) == 5 * 16 * 1024 * sizeof(float));
+    static_assert(wide.offset(5) == 5 * 32 * 1024 * sizeof(float));
+    for (int l = 0; l < 5; ++l) {
+        KFD_CHECK(wide.offset(l, 16) == wide.offset(l) + narrow.offset(1));
+        KFD_CHECK(wide.offset(l, 31) + 1024 * sizeof(float) == wide.offset(l + 1));
+    }
 }
 
 // 10. Wave 2 — PF64 batched non-GEMV dispatch reduction & 2 MiB StaticIB pool fit

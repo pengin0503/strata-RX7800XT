@@ -19,6 +19,22 @@ namespace strata::kfd {
 // ============================================================================
 inline constexpr int32_t kDraftRows = 49152;
 
+// The injector gathers by tree node ID, independent of accepted path depth.
+// Each 16-row projection writes one half of each layer in Tree32 mode.
+struct Df2ContextProjection {
+    static constexpr int32_t block_rows = 16;
+    bool tree32;
+
+    [[nodiscard]] constexpr uint64_t offset(uint32_t layer, uint32_t row = 0) const noexcept {
+        const uint64_t rows = tree32 ? 2 * block_rows : block_rows;
+        return (layer * rows + row) * 1024 * sizeof(float);
+    }
+
+    [[nodiscard]] static constexpr bool needs_upper(std::span<const uint8_t> nodes) noexcept {
+        return std::any_of(nodes.begin(), nodes.end(), [](uint8_t node) { return node >= block_rows; });
+    }
+};
+
 // Each 256-thread partition aligns its first float4 down. An unaligned
 // start can use three of the register slots before reaching the first ID.
 [[nodiscard]] inline constexpr int32_t draft_topk_values_per_thread(int32_t chunk) noexcept {

@@ -260,7 +260,7 @@ static_assert(sizeof(Df2AdaptiveTree16Args) == 120);
 class Df2KfdEngine {
 public:
     static constexpr int32_t kNumLayers     = 5;
-    static constexpr int32_t kBlockSize     = 16;
+    static constexpr int32_t kBlockSize     = Df2ContextProjection::block_rows;
     static constexpr int32_t kSwaWindow     = 2048;
     static constexpr int32_t kKvCap         = 2064;
     static constexpr int32_t kMaskTokenId   = 201818;
@@ -483,16 +483,23 @@ public:
             layers_[static_cast<size_t>(l)].v_ring = kv_slab_.gpu_va + static_cast<uint64_t>(l * 2 + 1) * per_kv;
         }
 
+        bool scratch_failed = false;
         auto alloc_v = [&](uint64_t bytes, bool map = false, bool exec = false) -> uint64_t {
+            if (scratch_failed) return 0ull;
             auto r = drv.alloc_buffer(MemoryDomain::VramData, bytes, map, abi::kGpuPageSize, exec);
-            if (!r) return 0ull;
+            if (!r) {
+                scratch_failed = true;
+                std::cerr << "[FAIL] Df2 scratch allocation failed (" << bytes << " bytes)\n";
+                return 0ull;
+            }
             scratch_bufs_.push_back(*r);
             return r->gpu_va;
         };
         const uint64_t d_g_f32     = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 4);
         const uint64_t d_g_f16     = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 2);
-        const uint64_t d_ctx_k     = alloc_v(static_cast<uint64_t>(kNumLayers) * kBlockSize * 1024 * 4);
-        const uint64_t d_ctx_v     = alloc_v(static_cast<uint64_t>(kNumLayers) * kBlockSize * 1024 * 4);
+        const Df2ContextProjection projection{host_tree32};
+        const uint64_t d_ctx_k     = alloc_v(projection.offset(kNumLayers));
+        const uint64_t d_ctx_v     = alloc_v(projection.offset(kNumLayers));
         const uint64_t d_h         = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 4);
         const uint64_t d_norm      = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 4);
         const uint64_t d_norm_f16  = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 2);
@@ -533,18 +540,18 @@ public:
         const uint64_t d_part_i    = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
         // Only tree32 consumes raw top-16 on the host. Reuse the dead norm
         // scratch for the on-device merge and selector after the final FFN.
-        if (!d_norm || kBlockSize * H * sizeof(float) < sizeof(slot_->top_scores) + sizeof(slot_->top_ids))
+        if (scratch_failed || kBlockSize * H * sizeof(float) < sizeof(slot_->top_scores) + sizeof(slot_->top_ids))
             return false;
         const uint64_t d_top16_v = host_tree32 ? gtt_va_ + offsetof(GttControlSlot, top_scores) : d_norm;
         const uint64_t d_top16_i = host_tree32 ? gtt_va_ + offsetof(GttControlSlot, top_ids)
                                                : d_norm + sizeof(slot_->top_scores);
 
-        auto b_ctx1   = drv.alloc_buffer(MemoryDomain::VramData, 64u << 10, true, abi::kGpuPageSize, true);
-        auto b_ctx16  = drv.alloc_buffer(MemoryDomain::VramData, 64u << 10, true, abi::kGpuPageSize, true);
+        constexpr uint32_t ctx_bytes = 64u << 10;
+        auto b_ctx1   = drv.alloc_buffer(MemoryDomain::VramData, ctx_bytes, true, abi::kGpuPageSize, true);
+        auto b_ctx16  = drv.alloc_buffer(MemoryDomain::VramData, host_tree32 ? 2 * ctx_bytes : ctx_bytes, true, abi::kGpuPageSize, true);
         auto b_draft  = drv.alloc_buffer(MemoryDomain::VramData, 256u << 10, true, abi::kGpuPageSize, true);
-        if (!d_g_f32 || (use_wave_b_i8 && (!d_conv_q8 || !d_conv_sc)) || !d_logits ||
-            !d_sel_gate || !d_part_v || !d_part_i || !d_top16_i || !b_ctx1 || !b_ctx16 || !b_draft) {
-            std::cerr << "[FAIL] Df2 scratch/IB VRAM alloc failed\n";
+        if (!b_ctx1 || !b_ctx16 || !b_draft) {
+            std::cerr << "[FAIL] Df2 IB VRAM alloc failed\n";
             return false;
         }
         ib_ctx1_buf_  = *b_ctx1;
@@ -563,10 +570,11 @@ public:
         const float neg_log2_theta_div64 = -std::log2(kRopeTheta) * (1.0f / 64.0f);
 
         // 6. Build ib_ctx1 (L=1 prefill commit) & ib_ctx16 (L=16 ACE overlapped commit)
-        auto build_ctx_ib = [&](pm4::StaticIB& ib, int32_t L, int32_t*& out_start_pos_ptr) -> bool {
+        auto build_ctx_ib = [&](pm4::StaticIB& ib, int32_t L, uint32_t first_row = 0) -> bool {
             ib.emit_intra_chain_barrier();
             // fc.weight: [H, 5*H] Q4_K or Q8_0 * d_btaps_f16[L, 5*H] -> d_g_f32[L, H]
-            if (L == kBlockSize) {
+            const uint64_t taps = d_btaps_f16_va + static_cast<uint64_t>(first_row) * 5 * H * sizeof(uint16_t);
+            if (L == kBlockSize && first_row == 0) {
                 static_assert(offsetof(Df2GemmWmmaQ4kArgs, d_x_f16) == 8u,
                               "Df2GemmWmmaQ4kArgs::d_x_f16 layout mismatch");
                 uint8_t* kp = arena.peek_next_host_ptr();
@@ -574,7 +582,7 @@ public:
             }
             if (!HsacoRegistry::emit_kernel(
                 ib, arena, drv, *pick_lin(qt_fc_), static_cast<uint32_t>((H + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-                Df2GemmWmmaQ4kArgs{w_fc_, d_btaps_f16_va, d_g_f32, L, H, 5 * H, 1.0f, 0.0f})) return false;
+                Df2GemmWmmaQ4kArgs{w_fc_, taps, d_g_f32, L, H, 5 * H, 1.0f, 0.0f})) return false;
             ib.emit_intra_chain_barrier();
             // enc.output_norm -> d_g_f16[L, H]
             if (!HsacoRegistry::emit_kernel(
@@ -584,12 +592,11 @@ public:
 
             // 5-layer K+V projections (Q4_K or Q8_0 fused K+V, or separate if mixed)
             Df2KvInject5Pod pod{};
-            const uint64_t kv_stride_bytes = static_cast<uint64_t>(L) * 1024ull * 4ull;
             const uint32_t kv_grid = ((1024u + 31u) / 32u) * 2u; // 64 CTAs (bn=2 -> 64 threads)
             for (int l = 0; l < kNumLayers; ++l) {
                 const auto& lv = layers_[static_cast<size_t>(l)];
-                const uint64_t kl = d_ctx_k + static_cast<uint64_t>(l) * kv_stride_bytes;
-                const uint64_t vl = d_ctx_v + static_cast<uint64_t>(l) * kv_stride_bytes;
+                const uint64_t kl = d_ctx_k + projection.offset(l, first_row);
+                const uint64_t vl = d_ctx_v + projection.offset(l, first_row);
                 if (lv.qt_wk == lv.qt_wv && (lv.qt_wk == 8u || lv.qt_wk == 12u)) {
                     const auto* k_kv2 = (lv.qt_wk == 8u) ? k_q8_0_kv2 : k_q4k_qkv2;
                     if (!HsacoRegistry::emit_kernel(
@@ -616,6 +623,7 @@ public:
                 // ACE stops after projection. The main queue injects the path
                 // once both the projections and target argmax are available.
                 ib.finalize();
+                if (first_row != 0) return true; // One injection uses both halves.
                 const auto* inject = reg.find("27df2_inject_tree_path_kernel");
                 if (!inject) return false;
                 struct InjectPath {
@@ -635,6 +643,7 @@ public:
 
             // Single 5-layer KV inject kernel; save host pointer to start_pos in GTT KernargArena!
             uint8_t* karg_base = arena.peek_next_host_ptr();
+            auto& out_start_pos_ptr = L == 1 ? p_ctx1_start_pos_ : p_ctx16_start_pos_;
             out_start_pos_ptr = reinterpret_cast<int32_t*>(karg_base + offsetof(Df2InjectKv5LayersArgs, start_pos));
             if (!HsacoRegistry::emit_kernel(
                 ib, arena, drv, *k_inj5, 8u, static_cast<uint32_t>(L), 5u, 64u, 1u, 1u,
@@ -643,10 +652,14 @@ public:
             return true;
         };
 
-        ib_ctx1_  = pm4::StaticIB{static_cast<uint32_t*>(ib_ctx1_buf_.host_ptr), ib_ctx1_buf_.gpu_va, 0u, (64u << 10) / 4u};
-        ib_ctx16_ = pm4::StaticIB{static_cast<uint32_t*>(ib_ctx16_buf_.host_ptr), ib_ctx16_buf_.gpu_va, 0u, (64u << 10) / 4u};
-        if (!build_ctx_ib(ib_ctx1_, 1, p_ctx1_start_pos_) ||
-            !build_ctx_ib(ib_ctx16_, kBlockSize, p_ctx16_start_pos_)) return false;
+        constexpr uint32_t ctx_dw = ctx_bytes / sizeof(uint32_t);
+        ib_ctx1_  = pm4::StaticIB{static_cast<uint32_t*>(ib_ctx1_buf_.host_ptr), ib_ctx1_buf_.gpu_va, 0u, ctx_dw};
+        ib_ctx16_ = pm4::StaticIB{static_cast<uint32_t*>(ib_ctx16_buf_.host_ptr), ib_ctx16_buf_.gpu_va, 0u, ctx_dw};
+        if (!build_ctx_ib(ib_ctx1_, 1) || !build_ctx_ib(ib_ctx16_, kBlockSize)) return false;
+        if (host_tree32) {
+            ib_ctx16_upper_ = pm4::StaticIB{ib_ctx16_.cpu_ptr + ctx_dw, ib_ctx16_.gpu_va + ctx_bytes, 0u, ctx_dw};
+            if (!tree_commit || !build_ctx_ib(ib_ctx16_upper_, kBlockSize, kBlockSize)) return false;
+        }
 
         // 7. Build ib_draft16 (5-layer DFlash-2 Draft + Q6_K LM-Head + Top16 + Selector Walk)
         profile_df2_ = profile_df2;
@@ -929,13 +942,15 @@ public:
         if (p_ctx16_start_pos_) *p_ctx16_start_pos_ = start_pos;
         if (p_ctx16_btaps_va_) *p_ctx16_btaps_va_ = d_btaps_f16_va_ + btaps_byte_offset;
         std::atomic_thread_fence(std::memory_order_release);
-        const uint32_t target = ++ctx_seq_;
-        const uint64_t tap_fva = gtt_va_ + offsetof(GttControlSlot, seq_tap_done);
-        const uint64_t ctx_fva = gtt_va_ + offsetof(GttControlSlot, seq_ctx_done);
-        ace_ring_.submit_wait_ib_step(
-            tap_fva, wait_tap_seq, ib_ctx16_, ctx_fva, target,
-            /*send_irq=*/false, 0u, /*flush_gl2=*/false);
-        return target;
+        return submit_ctx16(wait_tap_seq, ib_ctx16_);
+    }
+
+    // Both projections use the same FC scratch. Only submit block two after
+    // the overlapped first pass has finished, and only for a committed branch.
+    bool finish_tree_context(uint32_t ctx_seq, uint32_t tap_seq, std::span<const uint8_t> nodes) {
+        if (!wait_ctx_done(ctx_seq)) return false;
+        if (!Df2ContextProjection::needs_upper(nodes)) return true;
+        return ib_ctx16_upper_.size_dw && wait_ctx_done(submit_ctx16(tap_seq, ib_ctx16_upper_));
     }
 
     // Run 5-layer DFlash-2 Draft M=16 on cq_ring (hardware-waits for ACE ctx_seq!)
@@ -1028,6 +1043,15 @@ public:
     }
 
 private:
+    uint32_t submit_ctx16(uint32_t wait_tap_seq, const pm4::StaticIB& ib) {
+        const uint32_t target = ++ctx_seq_;
+        const uint64_t tap_fva = gtt_va_ + offsetof(GttControlSlot, seq_tap_done);
+        const uint64_t ctx_fva = gtt_va_ + offsetof(GttControlSlot, seq_ctx_done);
+        ace_ring_.submit_wait_ib_step(tap_fva, wait_tap_seq, ib, ctx_fva, target,
+                                     /*send_irq=*/false, 0u, /*flush_gl2=*/false);
+        return target;
+    }
+
     KfdDriver*       drv_{nullptr};
     pm4::ComputeRing* main_cq_{nullptr};
     GttControlSlot*  slot_{nullptr};
@@ -1054,6 +1078,7 @@ private:
     pm4::ComputeRing ace_ring_{};
     pm4::StaticIB    ib_ctx1_{};
     pm4::StaticIB    ib_ctx16_{};
+    pm4::StaticIB    ib_ctx16_upper_{};
     pm4::StaticIB    ib_draft_{};
 
     uint64_t w_fc_{0}, w_enc_norm_{0}, w_out_norm_{0};

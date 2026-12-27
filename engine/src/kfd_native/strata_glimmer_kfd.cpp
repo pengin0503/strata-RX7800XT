@@ -3605,7 +3605,9 @@ int main(int argc, char** argv) {
                         path32 = verify_adaptive_tree32_greedy(
                             adaptive_tree32, std::span<const int32_t>(tree32_slot->argmax, 32u));
                         output = path32.accepted_tokens.data();
-                        acc = committed_count(static_cast<int>(path32.accepted_len));
+                        // The draft ring injector accepts at most one 16-row path.
+                        acc = committed_count(static_cast<int>(std::min<size_t>(
+                            path32.accepted_len, std::size(slot->accepted))));
                         for (int i = 0; i < acc; ++i) {
                             const uint8_t nid = path32.accepted_node_indices[static_cast<size_t>(i)];
                             tree32_slot->accepted_node_indices[static_cast<size_t>(i)] = nid;
@@ -3643,7 +3645,8 @@ int main(int argc, char** argv) {
                         }
                     }
                     const auto commit_start = std::chrono::steady_clock::now();
-                    if (!df2_engine.wait_ctx_done(last_ctx_seq)) return out;
+                    const auto nodes = std::span(path32.accepted_node_indices).first(tree32_mode ? acc : 0);
+                    if (!df2_engine.finish_tree_context(last_ctx_seq, t_tap, nodes)) return out;
                     last_ctx_seq = 0;
                     if (cold && !evict_before_store(pos + acc)) return out;
                     slot->accepted_len = acc;

@@ -43,11 +43,23 @@ struct Pf64PrefillConfig {
     return rows >= 256 && rows % 128 == 0 && width >= 16384;
 }
 
-// Only the 8/16-row tails can be padded. Do not build or select a wider
-// stream than a full prompt can use. The non-WMMA row kernels stop at 64.
+// On one RX, combine the final short row passes into one WMMA tile.
+// Keep tiny suffixes after 64 and all larger tiles split. Do not apply
+// the dual-GPU time model to the single-card IQ3_S projection path.
+[[nodiscard]] constexpr int32_t single_tail_tile(int32_t left) noexcept {
+    if (left > 32 && left < 64) return 64;
+    if (left >= 80 && left < 128) return 128;
+    return 0;
+}
+
+// A one-shot prompt may require the next larger IB for its last live row.
+// The non-WMMA row kernels stop at 64.
 [[nodiscard]] constexpr int32_t effective_prefill_tile(
-    int32_t requested, int32_t prompt_bound, bool has_wmma, bool batched_positions = true) noexcept {
+    int32_t requested, int32_t prompt_bound, bool has_wmma, bool batched_positions = true,
+    bool wmma_tail = false) noexcept {
     if (!batched_positions) return 16; // GttControlSlot::prompt_states only covers the short tiles.
+    if (wmma_tail && has_wmma && single_tail_tile(prompt_bound) <= requested)
+        prompt_bound = std::max(prompt_bound, single_tail_tile(prompt_bound));
     const auto bound = std::min({requested, prompt_bound, has_wmma ? 512 : 64});
     return static_cast<int32_t>(std::bit_floor(static_cast<uint32_t>(std::max(16, bound))));
 }
@@ -140,6 +152,13 @@ struct FfnScratchBytes {
         return remaining; // dispatched via 8-row or 16-row staged tail IB
     }
     return 1;
+}
+
+[[nodiscard]] constexpr int32_t single_wmma_tail(
+    int32_t left, int32_t capacity, int32_t max_tile) noexcept {
+    const int tile = single_tail_tile(left);
+    if (tile && tile <= max_tile && tile <= capacity) return left;
+    return select_pf64_prefill_rows(left, capacity, max_tile, true);
 }
 
 // Estimated milliseconds on RX 7800 XT + RTX 3060. See the 2026-12-27

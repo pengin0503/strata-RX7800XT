@@ -1244,6 +1244,8 @@ def main() -> int:
         choices=["default", "prefill1", "prefill16", "prefill32", "prefill64", "prefill128", "prefill256", "prefill512"],
     )
     ap.add_argument("--dflash2", default="tree", choices=["off", "on", "tree", "tree-chain", "tree32"])
+    ap.add_argument("--wmma-tail", action="store_true",
+                    help="test single-RX WMMA tails for Tree16 FP16 KV prefill")
     ap.add_argument("--kv-2bit", action="store_true", help="Enable Wave D 2-bit global KV cache mode")
     ap.add_argument("--gpu2", default="off", choices=["off", "cuda", "auto"], help="Heterogeneous 2nd GPU mode (RTX 3060 sm_86)")
     ap.add_argument("--ffn-split-nv", type=int, default=0, help="FFN intermediate 256-blocks to offload to RTX 3060 (0=auto)")
@@ -1283,6 +1285,10 @@ def main() -> int:
     if args.model is None or args.draft_model is None or args.output is None:
         ap.error("--model, --draft-model, and --output are required unless --self-test or --compare-ab is passed")
 
+    if args.wmma_tail and (args.dflash2 not in ("tree", "tree-chain") or args.gpu2 != "off"
+                           or args.ffn_split_nv > 0 or args.kv_2bit
+                           or args.variant in ("prefill1", "prefill16", "prefill32")):
+        ap.error("--wmma-tail requires a single RX, Tree16, FP16 KV and PF64+")
     if "GPU_MAX_HW_QUEUES" in os.environ:
         raise SystemExit(
             f"FORBIDDEN ENV: GPU_MAX_HW_QUEUES={os.environ['GPU_MAX_HW_QUEUES']} must be unset (see SSOT ledger)"
@@ -1311,6 +1317,8 @@ def main() -> int:
     }
 
     variant_flags = [] if args.variant == "default" else [f"--{args.variant}"]
+    if args.wmma_tail:
+        variant_flags.append("--wmma-tail")
     if args.kv_2bit:
         variant_flags.append("--kv-2bit")
     if args.gpu2 != "off":
@@ -1516,6 +1524,7 @@ def main() -> int:
     )
     report["process_energy"] = summarize_process_energy(process_energy_records)
     report["card"] = args.card
+    report["wmma_tail"] = args.wmma_tail
     report["load_repack_ib_s"] = load_repack_ib_s
     if gpu2_plans:
         report["gpu2_plans"] = gpu2_plans

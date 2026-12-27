@@ -114,6 +114,22 @@ python3 tools/kfd_unified_bench.py --compare-ab "$OUT/base.json" "$OUT/candidate
 
 `--dflash2 tree32` は上位ノードを採用したときだけ追加の 16 行を計算する。`--kv-2bit` で圧縮領域に達する場合は `off`、`tree`、`tree-chain` が対象で、Tree32 と検証リプレイは非対応。`--ctx 4096` の試験だけでは圧縮領域の検証にはならない。
 
+### 単体 RX で短い入力の Prefill を比較する
+
+`--wmma-tail` は実機検証用のオプション。通常の分割を既定とする。FP16 KV、Tree16、PF64 以上で、最後に 33〜63 行または 80〜127 行が残ると、それぞれ 64 行または 128 行の WMMA 処理にまとめる。タイル全体がグローバル KV と SWA の空き範囲に収まる場合に限る。LM ヘッドは最後の実トークンを読み、ドラフトの履歴には実トークンだけを入れる。
+
+[既存の単体 RX 記録](bench-results/kfd_unified_pf512_2026_12_24.json) の 13 件の入力長を CPU 上で再計算した。PF512、文脈長 4,096、バッチ実行で、11 件の分割が変わる。モデルを通す回数は合計 41 → 19 回、パディング込みの総行数は 2,445 → 2,712 行。51 トークンでは 32 + 16 + 1 + 1 + 1 が 64 行 1 回になる。処理行数が増えるため、速度や出力品質は実機で確認する。単発実行では幅を広げる分だけ作業領域が増える場合がある。
+
+上の `bench_kfd_revision` を定義したシェルで、同一バイナリと同一 HSACO を使う。
+
+```bash
+bench_kfd_revision "$PWD" "$OUT/split.json" &&
+bench_kfd_revision "$PWD" "$OUT/wmma-tail.json" --wmma-tail --baseline-json "$OUT/split.json" &&
+python3 tools/kfd_unified_bench.py --compare-ab "$OUT/split.json" "$OUT/wmma-tail.json"
+```
+
+出力一致、Needle 3/3、全語彙 KLD ≤ 0.006、スワップ 0 と VRAM 上限を確認してから、固定長とチャットの Prefill 時間、Decode 速度を比較する。KLD は対応するプローブを別途用意する。サーバーでの追加確認では、短い入力とタイル幅ちょうどの入力を交互に試す。
+
 <a id="ffn-review"></a>
 
 ## FFN と DFlash-2 の検証

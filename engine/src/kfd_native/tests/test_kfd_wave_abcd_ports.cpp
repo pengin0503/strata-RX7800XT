@@ -488,6 +488,33 @@ void test_pf64_prefill_planner() {
     static_assert(select_pf64_prefill_rows(20, 256, 64, true) == 16);
     static_assert(select_pf64_prefill_rows(7, 16, 64, true) == 7);
     static_assert(select_pf64_prefill_rows(3, 16, 64, true) == 1);
+    static_assert(single_wmma_tail(51, 64, 64) == 51);
+    static_assert(single_wmma_tail(51, 63, 64) == 32);
+    static_assert(single_wmma_tail(51, 64, 32) == 32);
+    static_assert(single_wmma_tail(65, 128, 128) == 64);
+    static_assert(single_wmma_tail(80, 128, 128) == 80);
+    static_assert(single_wmma_tail(109, 128, 128) == 109);
+    static_assert(single_wmma_tail(109, 128, 64) == 64);
+    static_assert(single_wmma_tail(257, 512, 512) == 256);
+    static_assert(single_wmma_tail(365, 512, 512) == 256);
+    static_assert(effective_prefill_tile(512, 51, true, true, true) == 64);
+    static_assert(effective_prefill_tile(512, 51, true, true) == 32);
+    static_assert(effective_prefill_tile(512, 88, true, true, true) == 128);
+    static_assert(effective_prefill_tile(512, 88, false, true, true) == 64);
+    static_assert(effective_prefill_tile(512, 88, true, false, true) == 16);
+    for (int width : {32, 64, 128, 256, 512}) {
+        for (int left = 1; left <= 512; ++left) {
+            for (int room = left; room <= left + 64; ++room) {
+                const int live = single_wmma_tail(left, room, width);
+                const int split = select_pf64_prefill_rows(left, room, width, true);
+                KFD_CHECK(live == split || live == left);
+                if (live == split) continue;
+                const int tile = pf64_tile_width(live, width);
+                KFD_CHECK((tile == 64 || tile == 128) && live <= tile && tile <= room);
+                KFD_CHECK(tile - live <= 48);
+            }
+        }
+    }
     static_assert(dual_prefill_tail(365, 512, 512).live == 256); // 256 + padded 128
     static_assert(dual_prefill_tail(109, 256, 512).live == 109);
     static_assert(dual_prefill_tail(257, 512, 512).live == 256);

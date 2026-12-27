@@ -613,6 +613,7 @@ int main(int argc, char** argv) {
     int ctx_len            = 4096;
     int32_t max_prefill_m  = 0; // 0 = auto (512 for ctx<=32K, 128 for >32K, 64 for kv-2bit)
     bool kv_2bit           = false;
+    bool wmma_tail = false;
     bool disable_head_screen = false;
     int32_t hs_hot         = 16;
     uint32_t v16_sk_down   = 4u;
@@ -663,6 +664,7 @@ int main(int argc, char** argv) {
         } else if (a == "--lora" && i + 1 < argc) {
             std::cerr << "[WARN] --lora is not yet wired on strata-glimmer-kfd; ignoring " << argv[++i] << "\n";
         }
+        else if (a == "--wmma-tail") wmma_tail = true;
         else if (a == "--prefill1") scalar_prefill = true;
         else if (a == "--prefill16") prefill16 = true;
         else if (a == "--prefill32") max_prefill_m = 32;
@@ -727,6 +729,10 @@ int main(int argc, char** argv) {
     const bool row_prefill = !scalar_prefill && !prefill16;
     if (max_prefill_m == 0) {
         max_prefill_m = kv_2bit ? 64 : (ctx_len <= 32768 ? 512 : 128);
+    }
+    if (wmma_tail && (!tree_mode || tree32_mode || !row_prefill || max_prefill_m < 64 || kv_2bit || gpu2_cuda)) {
+        std::cerr << "[FAIL] --wmma-tail requires --gpu2 off, FP16 KV, --dflash2 tree or tree-chain and PF64+\n";
+        return 1;
     }
     if (scalar_prefill && prefill16) {
         std::cerr << "[FAIL] Choose one prefill mode\n";
@@ -1014,11 +1020,15 @@ int main(int argc, char** argv) {
     // tile sees the same cold block count and its own causal hot prefix.
     if (cold) max_prefill_m = std::min(max_prefill_m, int(KvLayout::Config::kGroupSize));
 
+    if (wmma_tail && (!has_wmma_pf_kernels || !k_pf64_qknorm || !k_pf64_gqa16 || k_lm_q6k->kernarg_preload)) {
+        std::cerr << "[FAIL] --wmma-tail requires WMMA and a mutable LM-head input pointer\n";
+        return 1;
+    }
     // A one-shot prompt bounds both the command streams and the activation
     // slab. Servers and JSONL batches must still accept any prompt up to ctx.
     const int32_t prompt_bound = multi_req_mode ? ctx_len : static_cast<int32_t>(prompt_ids.size());
     max_prefill_m = row_prefill ? effective_prefill_tile(max_prefill_m, prompt_bound, has_wmma_pf_kernels,
-                                                        k_pf64_qknorm && k_pf64_gqa16) : 16;
+                                                        k_pf64_qknorm && k_pf64_gqa16, wmma_tail) : 16;
     const int32_t glob_fp16_cap = cold ? static_cast<int32_t>(KvLayout::kHot)
                                       : bounded_fp16_rows(live_bound, fp16_limit);
 
@@ -2130,7 +2140,7 @@ int main(int argc, char** argv) {
     // High-throughput FP16 WMMA PF64/PF128 + W12 FlashAttention-2 prefill StaticIB
     // Each normal WMMA stream owns a coherent, non-preloaded LM input
     // pointer. Change it only after the preceding request has retired.
-    const bool combine_tail = hetero_on && tree_mode && !tree32_mode && row_prefill &&
+    const bool combine_tail = (hetero_on || wmma_tail) && tree_mode && !tree32_mode && row_prefill &&
         has_wmma_pf_kernels && !cold && !k_lm_q6k->kernarg_preload;
     std::array<uint8_t*, 10> lm_input{};
     auto build_wmma_prefill = [&](pm4::StaticIB& ib, uint32_t rows, pm4::StaticIB* kv_out, uint32_t& dispatches, bool compressed = false) -> int {
@@ -3303,7 +3313,8 @@ int main(int argc, char** argv) {
             const int remaining = prompt_n - pos;
             const int room = std::min(glob_fp16_cap, swa_cap) - pos;
             if (combine_tail && remaining > 32 && remaining <= max_prefill_m && remaining <= room) {
-                rows = dual_prefill_tail(remaining, room, max_prefill_m).live;
+                rows = wmma_tail ? single_wmma_tail(remaining, room, max_prefill_m)
+                                 : dual_prefill_tail(remaining, room, max_prefill_m).live;
             }
             const bool last = pos + rows == prompt_n;
             const int first_draft = need_draft_context

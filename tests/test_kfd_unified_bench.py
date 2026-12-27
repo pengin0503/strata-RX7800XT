@@ -424,6 +424,20 @@ class BenchmarkCommandTest(unittest.TestCase):
             self.assertEqual(self.run_benchmark(cand, "--serve-bench", "--serve-url", "http://localhost")[0], 1)
         self.assertFalse(json.loads(cand.read_text())["gates"]["prefix_reuse_ok"])
 
+    def test_single_wmma_tail_flag_reaches_child_and_report(self):
+        base = self.make_baseline()
+        dest = self.root / "wmma.json"
+        with patch.object(bench, "run_with_telemetry", wraps=bench.run_with_telemetry) as run:
+            rc, _, err = self.run_benchmark(dest, "--wmma-tail", "--baseline-json", str(base))
+        self.assertEqual(rc, 0, err)
+        self.assertIn("--wmma-tail", run.call_args.args[0])
+        report = json.loads(dest.read_text())
+        self.assertTrue(report["wmma_tail"])
+        self.assertTrue(report["gates"]["hash_parity_ok"])
+        for flags in (["--gpu2", "auto"], ["--kv-2bit"], ["--dflash2", "tree32"], ["--variant", "prefill32"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.run_benchmark(dest, "--wmma-tail", *flags)[0], 2)
+
     def test_profile_and_cli_limits_reach_both_child_and_report(self):
         dest = self.root / "limits.json"
         for cli, manual, expected in [(15872, 14999, 14999), (14999, 15872, 14999), (15872, 15872, 15360)]:

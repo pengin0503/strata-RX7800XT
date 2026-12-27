@@ -159,7 +159,7 @@ struct HeteroSplitPlan {
                 : (dflash2_on ? (verify_fp16_d2h ? 17u : 16u) : 26u);
             chosen = std::min(std::max(k_speed, min_blocks_for_vram), max_blocks_for_nv);
         }
-        if (chosen < 1u || chosen > max_blocks_for_nv || chosen >= total_blocks) {
+        if (chosen < min_blocks_for_vram || chosen > max_blocks_for_nv || chosen >= total_blocks) {
             return plan;
         }
 

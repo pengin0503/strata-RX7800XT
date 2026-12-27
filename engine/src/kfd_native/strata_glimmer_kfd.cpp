@@ -768,13 +768,16 @@ int main(int argc, char** argv) {
                   << abi::kVramCapHeadlessMiB << "]\n";
         return 1;
     }
-    const uint64_t amd_cap = *cap_mib << 20;
-    auto drv_res = KfdDriver::open(amd_cap);
+    const uint64_t board_cap = *cap_mib << 20;
+    auto drv_res = KfdDriver::open(board_cap);
     if (!drv_res) {
         std::cerr << "[FAIL] KfdDriver::open: " << drv_res.error().message << "\n";
         return 1;
     }
     auto& drv = **drv_res;
+    const uint64_t amd_cap = drv.vram_cap_bytes();
+    std::cout << "[KFD] VRAM budget=" << (amd_cap >> 20) << " MiB after "
+              << ((board_cap - amd_cap) >> 20) << " MiB resident at startup\n";
 
     // 2. Load offline gfx1101 .hsaco ELFs
     HsacoRegistry reg;
@@ -1130,34 +1133,14 @@ int main(int argc, char** argv) {
             const uint64_t df2_extra = (!ec && fsz > (2200ull << 20)) ? (160ull << 20) : (64ull << 20);
             est_df2 = (!ec && fsz > 0ull) ? (fsz + df2_extra) : (1825ull << 20);
         }
-        const uint64_t est_hs  = (!disable_head_screen && (dflash2_on || bench_v16)) ? (502ull << 20) : 0ull;
+        // Manual splits need only fit mandatory allocations. The optional
+        // screen is admitted separately against actual remaining VRAM.
+        const uint64_t est_hs = (gpu2_split_blocks == 0 && !disable_head_screen && (dflash2_on || bench_v16)) ? (502ull << 20) : 0ull;
         const uint64_t est_scratch = 260ull << 20;
-        // Account for external desktop/display VRAM already resident on the RX 7800 XT so board peak stays <= amd_cap.
-        uint64_t amd_plan_cap = amd_cap;
-        {
-            const std::string vram_sysfs =
-                "/sys/class/drm/renderD" + std::to_string(drv.topology().drm_render_minor) +
-                "/device/mem_info_vram_used";
-            std::ifstream vf(vram_sysfs);
-            uint64_t board_used = 0ull;
-            if (vf >> board_used) {
-                const uint64_t self_used = drv.vram_used_bytes();
-                const uint64_t ext_used = (board_used > self_used) ? (board_used - self_used) : 0ull;
-                if (ext_used > 0ull && ext_used + (2048ull << 20) < amd_cap) {
-                    amd_plan_cap = amd_cap - ext_used;
-                    if (ext_used >= (64ull << 20)) {
-                        std::cout << "[HETERO 2GPU] Adjusting AMD VRAM plan cap for "
-                                  << (static_cast<double>(ext_used) / (1024.0 * 1024.0))
-                                  << " MiB external VRAM in use (effective="
-                                  << (static_cast<double>(amd_plan_cap) / (1024.0 * 1024.0)) << " MiB)\n";
-                    }
-                }
-            }
-        }
         hetero_plan = hetero::HeteroSplitPlan::compute(
             I, gpu2_split_blocks, dflash2_on, sum_ffn_bytes,
             sum_non_ffn_bytes + est_swa_kv + est_glob_kv + est_df2 + est_hs + est_scratch,
-            amd_plan_cap, nv_dev.free_vram_bytes, gpu2_fp16_d2h);
+            amd_cap, nv_dev.free_vram_bytes, gpu2_fp16_d2h);
         if (!hetero_plan.enabled) {
             std::cerr << "[FAIL] Unable to compute valid heterogeneous 2-GPU split plan\n";
             return 1;
@@ -3806,7 +3789,7 @@ int main(int argc, char** argv) {
             st.max_ctx = ctx_len;
             st.glob_kv_cap = cold ? ctx_len : glob_fp16_cap;
             const double amd_used = static_cast<double>(drv.vram_used_bytes()) / (1024.0 * 1024.0);
-            st.vram_total_mib = static_cast<double>(*cap_mib);
+            st.vram_total_mib = static_cast<double>(amd_cap) / (1024.0 * 1024.0);
             st.vram_free_mib = std::max(0.0, st.vram_total_mib - amd_used);
             st.gpu2_enabled = hetero_on;
             st.gpu2_name = nv_gpu_name;

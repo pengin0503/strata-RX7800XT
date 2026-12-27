@@ -6,6 +6,7 @@
 #include "kfd_driver.hpp"
 #include "kfd_ioctl_abi.hpp"
 #include "kfd_pf64_prefill.hpp"
+#include "kfd_hetero_2gpu.hpp"
 #include "kfd_sdma_pipeline.hpp"
 #include "pm4_ib_engine.hpp"
 #include "sdma_v6_engine.hpp"
@@ -512,7 +513,26 @@ static void test_muse_reasoning_guard() {
     }
 }
 
+static void test_board_vram_budget() {
+    constexpr uint64_t mib = 1ull << 20;
+    constexpr uint64_t cap = 15872 * mib;
+    KFD_CHECK(available_vram_budget(cap, 0) == cap);
+    KFD_CHECK(available_vram_budget(cap, cap) == 0);
+    KFD_CHECK(available_vram_budget(cap, cap + mib) == 0);
+    const auto room = available_vram_budget(cap, 1200 * mib);
+    KFD_CHECK(room == 14672 * mib);
+    const auto plan = [room](uint32_t blocks) {
+        return hetero::HeteroSplitPlan::compute(19968, blocks, true, 11826 * mib,
+                                               7059 * mib, room, 12000 * mib);
+    };
+    const auto automatic = plan(0);
+    KFD_CHECK(automatic.enabled && automatic.split_blocks == 30);
+    KFD_CHECK(!plan(22).enabled && !plan(29).enabled);
+    KFD_CHECK(plan(30).enabled && plan(30).split_blocks == 30);
+}
+
 int main() {
+    test_board_vram_budget();
     test_prompt_ring();
     using T = strata::glimmer::SpecialTokens;
     constexpr int32_t reply[]{12, T::kEom, 13, T::kEot, 14, T::kEos};

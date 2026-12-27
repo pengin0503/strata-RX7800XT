@@ -1170,7 +1170,7 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
   constexpr uint32_t kRet = 4u;
   constexpr uint32_t kPoolCap = 64u;
 
-  __shared__ alignas(16) float s_pred_h[256];
+  alignas(16) __shared__ float s_pred_h[256];
   __shared__ int32_t  prim_ids[kMaxDrafts][kRet];
   __shared__ float    prim_probs[kMaxDrafts][kRet];
   __shared__ uint32_t prim_count[kMaxDrafts];

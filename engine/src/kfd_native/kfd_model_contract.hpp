@@ -9,6 +9,26 @@
 
 namespace strata::kfd {
 
+template <typename... Types>
+[[nodiscard]] constexpr bool needs_iq3_input(Types... types) noexcept {
+    return ((types == 18u || types == 21u) || ...);
+}
+
+// Row and verify IQ3 projections consume packed bytes + block scales.
+// Separate gate/up must first finish reading their FP32 outputs for SiLU.
+struct FfnDownInputs {
+    uint64_t f16, i8, scale;
+    [[nodiscard]] constexpr bool needs_quantize() const noexcept {
+        return f16 != 0 && i8 != 0;
+    }
+};
+
+[[nodiscard]] constexpr FfnDownInputs ffn_down_inputs(
+    uint32_t down_type, bool fused_iq3, uint64_t f16, uint64_t gate, uint64_t up) noexcept {
+    if (!needs_iq3_input(down_type)) return {f16, 0, 0};
+    return {fused_iq3 ? 0 : f16, gate, up};
+}
+
 struct HeadScreenLayout {
     int32_t hot, picks, max_unique;
     uint64_t count_offset, picks_offset, bytes;

@@ -233,6 +233,19 @@ public:
         auto topo = discover_gfx1101_topology();
         if (!topo) return Unexpected(topo.error());
 
+        // Snapshot before our first KFD allocation. The arena, split planner
+        // and optional head screen must all use the same remaining budget.
+        const auto usage_path = "/sys/class/drm/renderD" + std::to_string(topo->drm_render_minor)
+                              + "/device/mem_info_vram_used";
+        uint64_t resident = 0;
+        if (!(std::ifstream(usage_path) >> resident)) {
+            return make_error(KfdErrc::SysfsParseError, 0, "Cannot read " + usage_path);
+        }
+        vram_cap_bytes = available_vram_budget(vram_cap_bytes, resident);
+        if (!vram_cap_bytes) {
+            return make_error(KfdErrc::VramCapExceeded, 0, "Resident VRAM already reaches the configured cap");
+        }
+
         auto drv = std::unique_ptr<KfdDriver>(new KfdDriver());
         drv->topo_ = *topo;
 
@@ -330,6 +343,7 @@ public:
     [[nodiscard]] uint32_t kfd_major() const noexcept { return kfd_major_; }
     [[nodiscard]] uint32_t kfd_minor() const noexcept { return kfd_minor_; }
     [[nodiscard]] uint64_t vram_used_bytes() const noexcept { return arena_.vram_used_bytes(); }
+    [[nodiscard]] uint64_t vram_cap_bytes() const noexcept { return arena_.vram_cap_bytes(); }
 
     Result<KfdBuffer> alloc_buffer(MemoryDomain domain, uint64_t bytes,
                                    bool cpu_map = false,

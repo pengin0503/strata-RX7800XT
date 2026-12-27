@@ -546,6 +546,38 @@ private:
     uint32_t confirmed_distance_{};
 };
 
+// The GPU consumes fixed N x K matrices. GGUF validates the payload against
+// its own dimensions, which may differ from those used by the kernels.
+struct Df2MatrixLayout {
+    enum class Kind { Linear, Projection, Codebook, F32 };
+    enum class Upload { Invalid, Direct, Repack, ExpandBf16 };
+    int32_t rows, cols;
+    Kind kind{Kind::Linear};
+
+    [[nodiscard]] constexpr Upload upload(std::span<const uint64_t> dims, uint32_t qt,
+                                          uint32_t fused_gate_qt = 0) const noexcept {
+        if (rows <= 0 || cols <= 0 || dims.empty()) return Upload::Invalid;
+        if (kind == Kind::F32) {
+            // Norms and convolution bases are flat arrays to the kernels.
+            if (qt != 0u) return Upload::Invalid;
+            uint64_t remaining = static_cast<uint64_t>(rows) * cols;
+            for (auto d : dims) {
+                if (!d || remaining % d) return Upload::Invalid;
+                remaining /= d;
+            }
+            return remaining == 1 ? Upload::Direct : Upload::Invalid;
+        }
+        if (dims.size() != 2 ||
+            dims[0] != static_cast<uint64_t>(cols) || dims[1] != static_cast<uint64_t>(rows))
+            return Upload::Invalid;
+        // The fused gate/up kernel has one decoder for both weight matrices.
+        if (fused_gate_qt && qt != fused_gate_qt) return Upload::Invalid;
+        if (qt == 30u && kind != Kind::Linear) return Upload::Direct;
+        if (kind == Kind::Codebook) return qt == 8u ? Upload::ExpandBf16 : Upload::Invalid;
+        return qt == 8u || qt == 12u ? Upload::Repack : Upload::Invalid;
+    }
+};
+
 // ============================================================================
 // Pure C++23 Q8_0 -> BF16 Exact Dequant Helpers for DFlash-2 Selector Codebooks
 // ============================================================================

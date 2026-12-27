@@ -22,6 +22,50 @@ class CompareReportsTest(unittest.TestCase):
             "fixed_aggregate": {"decode_summed_tok_s": 100},
         }
 
+    def test_gpu2_plan_uses_only_startup_log(self):
+        log = ("[HETERO 2GPU] Primary=RX 7800 XT (gfx1101) | Secondary=RTX 3060 sm_86 "
+               "| FFN split: I_amd=14336 (71.8%) / I_nv=5632 (28.2%, 22/78 blks) | verify_d2h=fp16\n")
+        self.assertEqual(bench.parse_gpu2_plan(log), "cuda 22/78 FP16")
+        self.assertIsNone(bench.parse_gpu2_plan("Output: matched\n" + log))
+        fallback = "[HETERO 2GPU] --gpu2 auto: no CUDA device found, falling back to 1-GPU RX 7800 XT"
+        self.assertEqual(bench.parse_gpu2_plan(fallback), "off")
+
+    def test_gpu2_process_energy_delta_requires_comparable_runs(self):
+        def measured(joules):
+            record = {"id": "batch", "output_tokens": 80, "gpu_energy_j_estimate": joules}
+            return {**self.report, "execution_mode": "single_load", "gpu2": "cuda",
+                    "process_energy": bench.summarize_process_energy([record])}
+        base, cand = measured(100), measured(80)
+        diff = bench.compare_ab_reports(base, cand)
+        self.assertEqual(diff["process_gpu_j"]["delta_pct"], -20.0)
+        self.assertEqual(diff["process_output_tok_per_gpu_j"]["delta_pct"], 25.0)
+        self.assertIn("0.800 | 1.000 | +25.00%", bench.format_ab_markdown(diff))
+        for changed in ({"execution_mode": "isolated"}, {"workload_sha256": "0" * 64},
+                        {"process_energy": None}, {"process_energy": {"scope": "decode"}},
+                        {"fixed": []}, measured(None)):
+            with self.subTest(changed=changed):
+                diff = bench.compare_ab_reports(base, {**cand, **changed})
+                self.assertIsNone(diff["process_gpu_j"]["delta_pct"])
+                self.assertIsNone(diff["process_output_tok_per_gpu_j"]["delta_pct"])
+                self.assertNotIn("+25.00%", bench.format_ab_markdown(diff))
+
+    def test_gpu2_comparison_distinguishes_auto_splits_and_missing_samples(self):
+        base = {**self.report, "gpu2": "auto", "gpu2_plans": {"batch": "cuda 22/78 FP16"}}
+        cand = {**base, "gpu2_plans": {"r0": "cuda 22/78 FP16", "r1": "cuda 23/78 FP16"}}
+        md = bench.format_ab_markdown(bench.compare_ab_reports(base, cand))
+        self.assertIn("cuda 22/78 FP16", md)
+        self.assertIn("cuda 23/78 FP16", md)
+        self.assertIn("| Peak NV VRAM (MiB) | - | - | - |", md)
+        cand["fixed"] = [{"id": "r0", "peak_nv_vram_mib": 3210.5}]
+        base["fixed"] = [{"id": "r0", "peak_nv_vram_mib": 3110.5}]
+        md = bench.format_ab_markdown(bench.compare_ab_reports(base, cand))
+        self.assertIn("| Peak NV VRAM (MiB) | 3110.5 | 3210.5 | +100.0 MiB |", md)
+        cand["fixed"].append({"id": "r1", "peak_nv_vram_mib": None, "hetero_nv_vram_mib": 3500})
+        diff = bench.compare_ab_reports(base, cand)
+        self.assertIsNone(diff["sampled_nv_vram_mib"]["cand"])
+        self.assertEqual(diff["peak_nv_vram_mib"], 3500)
+        self.assertIn("| Peak NV VRAM (MiB) | 3110.5 | - | - |", bench.format_ab_markdown(diff))
+
     def test_asymmetric_case_lists_count_unpaired_cases(self):
         for base, cand in (
             (self.report, {**self.report, "chat": [{"id": "c0", "output_sha256": "d" * 64}]}),
@@ -259,6 +303,8 @@ class BenchmarkCommandTest(unittest.TestCase):
         core.write_text(
             f"#!{sys.executable}\n"
             "import json, pathlib, sys\n"
+            "if '--gpu2' in sys.argv:\n"
+            "    print('[HETERO 2GPU] Primary=RX | FFN split: I_amd=14336 / I_nv=5632 (28%, 22/78 blks) | verify_d2h=fp32')\n"
             "print('[KFD NATIVE] 0 HIP / 0 ROCr | load+repack+IB=2.125s | weights=123 MiB')\n"
             "out = 'ALPHA-7392-MIYAZAKI DELTA-4819-RDNA3 OMEGA-9054-GLIMMER\\r\\n日本語\\r'\n"
             "if '--batch-jsonl' in sys.argv:\n"
@@ -309,6 +355,16 @@ class BenchmarkCommandTest(unittest.TestCase):
         result = json.loads(cand.read_text())
         self.assertEqual(result["card"], "card1")
         self.assertTrue(result["gates"]["hash_parity_ok"])
+
+    @patch.object(bench, "read_nv_telemetry", return_value=(3210.5, 100.0))
+    def test_records_auto_gpu2_plan_per_process(self, _nv):
+        for flags, count in [([], 1), (["--isolated"], 13)]:
+            output = self.root / "report.json"
+            rc, _, _ = self.run_benchmark(output, "--gpu2", "auto", "--gpu2-fp32-d2h", *flags)
+            self.assertEqual(rc, 0)
+            plans = json.loads(output.read_text())["gpu2_plans"]
+            self.assertEqual(len(plans), count)
+            self.assertEqual(set(plans.values()), {"cuda 22/78 FP32"})
 
     def test_records_one_startup_sample_per_process(self):
         batch = json.loads(self.make_baseline().read_text())

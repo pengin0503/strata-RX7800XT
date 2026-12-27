@@ -4,6 +4,8 @@
 
 ## Current records
 
+- **2-GPU PF128 and Q6_K awaiting hardware verification** — [Build and compare](KFD_2GPU_RELAY.md) against `0e927b8d1` for RX scheduling and packed RX/RTX Q6_K, or `01d8b7687` for the full relay. Rebuild the runner and HSACO with ROCm 10.2. Clang 19 still fails the full scratch check (59 kernels, down from 66). Check the RTX FP16 rounding test, matched `gpu2_plans`, Verify16, PF512, startup time and whole-process GPU joules.
+
 - **2026-12-27 (`rx7800xt-opt` real-HW verified, RX 7800 XT + RTX 3060 Gen3 x4 `+0` replays, `SWAP=(0,0)`, Lean 4 53/53 PASS, CI `--kfd-fast` 11/11 PASS):** See [2026-12-27 measured ledger](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261227) and [Rejected SSOT](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md).
   - **2-GPU `Q4_K_M` Verify16 (`k=19`):** **`36.51 → 33.60 ms/r`** (`-2.91 ms/r`, `min=33.29 ms/r`, `Argmax 16/16` exact, full-vocab KLD **`0.000400` GOLD**); **2K Prefill (`k=20`):** **`806.3 → 870.4 tok/s`** (`PF512 1,133.3 tok/s`, `Q6_K PF128` KLD **`0.000014` GOLD**); **14-prompt Fixed Decode:** **`125.80 → 143.00 tok/s` (`+13.68%`)** (even under ~1.2 GiB display load; `vram_ok=true` via live external VRAM cap guard).
   - **1-GPU `IQ3_S`:** Verify16 **`39.61 → 39.30 ms/r`**, DFlash-2 Draft **`4.867 → 4.709 ms/r` (`-3.3%`)**, Fixed Decode **`136.62 → 139.38 tok/s` (`+2.02%`)**, Needle `3/3`.
@@ -22,6 +24,7 @@
 
 ## Next action queue
 
+- [Check FFN routing and DFlash-2 loading against `f2310fb92`](KFD_RX7800XT.md#ffn-review). Rebuild the binary and HSACOs together. The post-norm kernel names changed. Cloud Clang 19 failed the zero-scratch check on the same 66 kernels in both builds. Run the strict ROCm 10.2 check before any hardware trial.
 - Prioritize wrong outputs, stability and frequent inference costs. Compare against `a4a1957c9` first, especially 2,048/2,049 and 8,192-token prompts, Tree16/32, short tails and strict appends. Verify the combined ACE command and vector tap layout on hardware. Check CPU detokenization timing separately.
 - Rerun `python3 tools/ci_hardware_free_all.py -j 2` on the saved revision. The clean baseline failed the Python and Node gates. Compare failures before investigating lower-priority cases.
 - Rebuild both host binary and HSACOs on ROCm 10.2. Verify Wave32, zero private scratch and LDS ≤ 32 KiB.

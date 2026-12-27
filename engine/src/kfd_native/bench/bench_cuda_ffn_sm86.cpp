@@ -5,17 +5,21 @@
 // REAL weights sliced from Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf.
 
 #include "cuda_ffn_sm86.hpp"
+#include "kfd_hetero_2gpu.hpp"
 #include "glimmer_config.hpp"
 #include "glimmer_weight_loader.hpp"
 
+#include "strata/quant/fp16.hpp"
 #include "strata/quant/strata-quant-common.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -24,42 +28,8 @@ using namespace strata::glimmer;
 
 namespace {
 
-static float f16_to_f32(uint16_t h) {
-    const uint32_t s = static_cast<uint32_t>(h >> 15) << 31;
-    uint32_t e = (h >> 10) & 0x1Fu;
-    uint32_t m = h & 0x3FFu;
-    uint32_t f = 0;
-    if (e == 0) {
-        if (m == 0) {
-            f = s;
-        } else {
-            e = 127 - 14;
-            while ((m & 0x400u) == 0) { m <<= 1; --e; }
-            m &= 0x3FFu;
-            f = s | (e << 23) | (m << 13);
-        }
-    } else if (e == 31) {
-        f = s | 0x7F800000u | (m << 13);
-    } else {
-        f = s | ((e + 112u) << 23) | (m << 13);
-    }
-    float out;
-    std::memcpy(&out, &f, sizeof(out));
-    return out;
-}
-
-static uint16_t f32_to_f16(float v) {
-    uint32_t x;
-    std::memcpy(&x, &v, sizeof(x));
-    const uint32_t sign = (x >> 16) & 0x8000u;
-    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
-    uint32_t mant = x & 0x7FFFFFu;
-    if (exp <= 0) return static_cast<uint16_t>(sign);
-    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-    uint32_t h = sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13);
-    if ((mant & 0x1FFFu) > 0x1000u || ((mant & 0x1FFFu) == 0x1000u && (h & 1u))) ++h;
-    return static_cast<uint16_t>(h);
-}
+using strata::quant::fp16_to_fp32;
+using strata::quant::fp32_to_fp16;
 
 static void get_scale_min_k4_host(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
     if (j < 4) {
@@ -77,7 +47,7 @@ static void dequant_row_host(const uint8_t* row_ptr, uint32_t qt, int K, float* 
         for (int kb = 0; kb < nb; ++kb) {
             const uint8_t* blk = row_ptr + kb * 98;
             uint16_t d_bits; std::memcpy(&d_bits, blk, 2);
-            const float d = f16_to_f32(d_bits);
+            const float d = fp16_to_fp32(d_bits);
             for (int ib = 0; ib < 8; ++ib) {
                 uint32_t aux; std::memcpy(&aux, blk + 66 + ib * 4, 4);
                 const float db = d * (0.25f + 0.5f * static_cast<float>(aux >> 28));
@@ -98,7 +68,7 @@ static void dequant_row_host(const uint8_t* row_ptr, uint32_t qt, int K, float* 
         for (int kb = 0; kb < nb; ++kb) {
             const uint8_t* blk = row_ptr + kb * 110;
             uint16_t d_bits; std::memcpy(&d_bits, blk, 2);
-            const float d = f16_to_f32(d_bits);
+            const float d = fp16_to_fp32(d_bits);
             uint32_t sc32; std::memcpy(&sc32, blk + 106, 4);
             for (int ib = 0; ib < 8; ++ib) {
                 const int sc = static_cast<int>((sc32 >> (ib * 4)) & 0xFu);
@@ -122,7 +92,7 @@ static void dequant_row_host(const uint8_t* row_ptr, uint32_t qt, int K, float* 
         for (int kb = 0; kb < nb; ++kb) {
             const uint8_t* blk = row_ptr + kb * bsz;
             uint16_t db, mb; std::memcpy(&db, blk, 2); std::memcpy(&mb, blk + 2, 2);
-            const float d = f16_to_f32(db), dmin = f16_to_f32(mb);
+            const float d = fp16_to_fp32(db), dmin = fp16_to_fp32(mb);
             const uint8_t* sc_p = blk + 4;
             const uint8_t* qh = is_q5 ? (blk + 16) : nullptr;
             const uint8_t* qs = is_q5 ? (blk + 48) : (blk + 16);
@@ -146,7 +116,7 @@ static void dequant_row_host(const uint8_t* row_ptr, uint32_t qt, int K, float* 
             const uint8_t* qh  = blk + 128;
             const int8_t*  sc  = reinterpret_cast<const int8_t*>(blk + 192);
             uint16_t d_bits; std::memcpy(&d_bits, blk + 208, 2);
-            const float d = f16_to_f32(d_bits);
+            const float d = fp16_to_fp32(d_bits);
             for (int n = 0; n < 2; ++n) {
                 const uint8_t* ql_n = ql + n * 64;
                 const uint8_t* qh_n = qh + n * 32;
@@ -237,7 +207,7 @@ static void cpu_ref_ffn(
             }
         }
     } else {
-        for (auto& v : h) v = f16_to_f32(f32_to_f16(v));
+        for (auto& v : h) v = fp16_to_fp32(fp32_to_fp16(v));
     }
 
     y_ref.assign(static_cast<size_t>(M) * H, 0.0f);
@@ -251,9 +221,31 @@ static void cpu_ref_ffn(
     }
 }
 
+static bool valid_projection(float value, uint16_t actual) {
+    return (actual & 0x7c00u) != 0x7c00u && fp32_to_fp16(value) == actual;
+}
+
+static bool test_projection_rounding() {
+    for (unsigned i = 0; i <= 0xffffu; ++i) {
+        const auto h = static_cast<uint16_t>(i);
+        if (valid_projection(fp16_to_fp32(h), h) != ((h & 0x7c00u) != 0x7c00u)) {
+            std::cerr << "[FAIL] FP16 round trip at bits=" << i << "\n";
+            return false;
+        }
+    }
+    return valid_projection(0x1p-25f, 0) && valid_projection(-0x1.8p-24f, 0x8002)
+        && valid_projection(1.0f + 0x1p-11f, 0x3c00)
+        && !valid_projection(1.0f, 0x3c01) && !valid_projection(65520.0f, 0x7c00);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--self-test") {
+        if (!test_projection_rounding()) return 1;
+        std::cout << "[PASS] CPU projection rounding\n";
+        return 0;
+    }
     std::string model_path = "/home/pengin0503/muse-glimmer-1.5/KLDQ-v4/Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf";
     int split_blocks = 24; // 24 * 256 = 6144 (~30.8%)
     for (int i = 1; i < argc; ++i) {
@@ -282,6 +274,10 @@ int main(int argc, char** argv) {
     constexpr int32_t H = GlimmerConfig::kHiddenSize;       // 6656
     constexpr int32_t I = GlimmerConfig::kIntermediateSize; // 19968
     const int32_t nb_total = I / 256;                       // 78
+    if (split_blocks < 1 || split_blocks > nb_total - 4) {
+        std::cerr << "[FAIL] --split-blocks must leave at least four blocks on AMD\n";
+        return 1;
+    }
     const int32_t I_nv     = split_blocks * 256;
     const int32_t I_amd    = I - I_nv;
     const int32_t nb_amd   = I_amd / 256;
@@ -289,17 +285,24 @@ int main(int argc, char** argv) {
               << " (" << (100.0 * I_amd / I) << "%) | I_nv=" << I_nv
               << " (" << (100.0 * I_nv / I) << "%)\n";
 
-    // Pick 4 representative real layers covering all 4 ffn_down quant types + IQ3_XXS/IQ3_S GU combos
+    // Equal Down types can have different Gate/Up input layouts.
     std::vector<uint32_t> rep_layers;
-    bool seen_d[32]{};
+    std::set<std::array<uint32_t, 3>> seen;
     for (uint32_t l = 0; l < 52; ++l) {
-        const auto* td = wmap.find("blk." + std::to_string(l) + ".ffn_down.weight");
-        if (!td) continue;
-        const uint32_t qt = static_cast<uint32_t>(td->ggml_type);
-        if (qt < 32 && !seen_d[qt]) {
-            seen_d[qt] = true;
-            rep_layers.push_back(l);
+        const std::string prefix = "blk." + std::to_string(l) + ".ffn_";
+        const auto* g = wmap.find(prefix + "gate.weight");
+        const auto* u = wmap.find(prefix + "up.weight");
+        const auto* d = wmap.find(prefix + "down.weight");
+        using strata::kfd::hetero::valid_split_weight;
+        if (!g || !u || !d ||
+            !valid_split_weight(g->dims, g->byte_size, static_cast<uint32_t>(g->ggml_type), I, H) ||
+            !valid_split_weight(u->dims, u->byte_size, static_cast<uint32_t>(u->ggml_type), I, H) ||
+            !valid_split_weight(d->dims, d->byte_size, static_cast<uint32_t>(d->ggml_type), H, I)) {
+            std::cerr << "[FAIL] Missing or incompatible FFN tensor at layer " << l << "\n";
+            return 1;
         }
+        if (seen.insert({static_cast<uint32_t>(g->ggml_type), static_cast<uint32_t>(u->ggml_type),
+                         static_cast<uint32_t>(d->ggml_type)}).second) rep_layers.push_back(l);
     }
 
     CudaFfnEngine eng;
@@ -344,7 +347,11 @@ int main(int argc, char** argv) {
         desc.qt_down    = qd;
         desc.raw_gate   = ptr_g; desc.bytes_gate = b_g;
         desc.raw_up     = ptr_u; desc.bytes_up   = b_u;
-        desc.raw_down   = d_nv.data(); desc.bytes_down = d_nv.size();
+        // Exercise the same strided GGUF upload as the relay. The CPU oracle
+        // keeps an independent packed copy in d_nv.
+        desc.raw_down = static_cast<const uint8_t*>(td->host_ptr) + nb_amd * raw_block_bytes(qd);
+        desc.bytes_down = d_nv.size();
+        desc.down_stride = td->byte_size / H;
 
         if (!eng.upload_layer(desc, &err)) {
             std::cerr << "[FAIL] upload layer " << l << ": " << err << "\n";
@@ -384,15 +391,15 @@ int main(int argc, char** argv) {
                 for (int j = 0; j < 32; ++j) {
                     int q = std::clamp(static_cast<int>(std::nearbyint(vals[j] * id)), -127, 127);
                     xi8[m * H + blk * 32 + j] = static_cast<int8_t>(q);
-                    xf16[m * H + blk * 32 + j] = f32_to_f16(static_cast<float>(q) * d);
+                    xf16[m * H + blk * 32 + j] = fp32_to_fp16(static_cast<float>(q) * d);
                 }
             }
         }
     };
 
-    // 1. Exact CPU FP32 parity check across ALL quant combos for M=1, 16, 32, 64!
-    std::cout << "\n=== 1. EXACT CPU FP32 PARITY CHECK (REAL WEIGHTS) ===\n";
-    for (int M : {1, 16, 32, 64}) {
+    // Include partial MMA tiles on either side of the MT dispatch boundaries.
+    std::cout << "\n=== 1. CPU FP32 COSINE CHECK (REAL WEIGHTS) ===\n";
+    for (int M : {1, 2, 16, 17, 32, 33, 64}) {
         std::vector<int8_t> xi8; std::vector<float> xsc; std::vector<uint16_t> xf16;
         make_inputs(M, xi8, xsc, xf16);
         std::vector<float> y_gpu(static_cast<size_t>(M) * H, 0.0f);
@@ -427,6 +434,57 @@ int main(int argc, char** argv) {
         }
     }
 
+    auto row_scales = [](const std::vector<float>& scales, int M) {
+        std::vector<float> result(scales.size());
+        for (int r = 0; r < M; ++r)
+            for (int b = 0; b < H / 32; ++b) result[r * (H / 32) + b] = scales[b * M + r];
+        return result;
+    };
+
+    // Compare production row-major staging with synchronous pinned transfers
+    // for the same chunks. Cover both slots, odd tails, reuse and final drain.
+    for (int M : {1, 2, 16, 17, 32, 33, 64, 65, 145, 512}) {
+        std::vector<int8_t> x;
+        std::vector<float> sc;
+        std::vector<uint16_t> xf16;
+        make_inputs(M, x, sc, xf16);
+        const auto rm = row_scales(sc, M);
+        for (uint32_t idx = 0; idx < saved.size(); ++idx) {
+            std::vector<float> out32(static_cast<size_t>(M) * H);
+            std::vector<uint16_t> out16(out32.size());
+            for (bool fp16 : {false, true}) {
+                const size_t row_bytes = H * (fp16 ? sizeof(uint16_t) : sizeof(float));
+                void* out = fp16 ? static_cast<void*>(out16.data()) : out32.data();
+                if (!eng.run_layer_i8_batched(idx, M, x.data(), rm.data(), true, fp16, out)) return 1;
+                for (int first = 0; first < M; first += 64) {
+                    const int rows = std::min(64, M - first);
+                    std::memcpy(eng.pinned_x_i8(), x.data() + first * H, rows * H);
+                    for (int b = 0; b < H / 32; ++b)
+                        std::memcpy(eng.pinned_x_sc() + b * rows, sc.data() + b * M + first, rows * sizeof(float));
+                    if (!eng.run_layer_i8_pinned(idx, rows, fp16)) return 1;
+                    const void* ref = fp16 ? static_cast<void*>(eng.pinned_y_f16()) : eng.pinned_y_f32();
+                    if (std::memcmp(static_cast<const unsigned char*>(out) + first * row_bytes, ref, rows * row_bytes)) {
+                        std::cerr << "[FAIL] Relay mismatch layer=" << saved[idx].orig_l << " M=" << M
+                                  << " first=" << first << " fp16=" << fp16 << "\n";
+                        return 1;
+                    }
+                }
+            }
+            // Pinned and batched transfers share the same device epilogue.
+            // Independently check the fused conversion against the FP32 path.
+            for (size_t i = 0; i < out32.size(); ++i) {
+                if (!valid_projection(out32[i], out16[i])) {
+                    std::cerr << "[FAIL] FP16 rounding layer=" << saved[idx].orig_l << " M=" << M
+                              << " row=" << i / H << " col=" << i % H << " fp32=" << out32[i]
+                              << " expected_bits=" << fp32_to_fp16(out32[i]) << " actual_bits=" << out16[i] << "\n";
+                    return 1;
+                }
+            }
+        }
+    }
+    std::cout << "[PASS] FP16 outputs matched finite CPU-rounded FP32 values\n";
+    std::cout << "[PASS] Row-major relay matched pinned FP16 and FP32 outputs byte-for-byte\n";
+
     // 2. Real RTX 3060 Hardware Bandwidth & Per-Layer Latency Benchmark!
     std::cout << "\n=== 2. REAL RTX 3060 HARDWARE TIMING (PER LAYER, 20-ITER AVG) ===\n";
     for (int M : {1, 16, 32, 64}) {
@@ -434,17 +492,19 @@ int main(int argc, char** argv) {
         make_inputs(M, xi8, xsc, xf16);
         std::vector<float> y_f32(static_cast<size_t>(M) * H, 0.0f);
         std::vector<uint16_t> y_f16(static_cast<size_t>(M) * H, 0u);
+        const auto rm = row_scales(xsc, M);
 
         for (uint32_t idx = 0; idx < saved.size(); ++idx) {
             const auto& s = saved[idx];
             // Warmup
-            for (int w = 0; w < 5; ++w) eng.run_layer_i8(idx, M, xi8.data(), xsc.data(), y_f32.data());
+            for (int w = 0; w < 5; ++w)
+                if (!eng.run_layer_i8(idx, M, xi8.data(), rm.data(), y_f32.data(), nullptr, true)) return 1;
 
             constexpr int kIters = 20;
             LayerTimingStats acc32{};
             for (int it = 0; it < kIters; ++it) {
                 LayerTimingStats st{};
-                eng.run_layer_i8(idx, M, xi8.data(), xsc.data(), y_f32.data(), &st);
+                if (!eng.run_layer_i8(idx, M, xi8.data(), rm.data(), y_f32.data(), &st, true)) return 1;
                 acc32.h2d_ms += st.h2d_ms; acc32.gu_ms += st.gu_ms; acc32.down_ms += st.down_ms;
                 acc32.compute_ms += st.compute_ms; acc32.d2h_ms += st.d2h_ms; acc32.total_ms += st.total_ms;
             }
@@ -459,7 +519,7 @@ int main(int argc, char** argv) {
             LayerTimingStats acc16{};
             for (int it = 0; it < kIters; ++it) {
                 LayerTimingStats st{};
-                eng.run_layer_i8_out_f16(idx, M, xi8.data(), xsc.data(), y_f16.data(), &st);
+                if (!eng.run_layer_i8_out_f16(idx, M, xi8.data(), rm.data(), y_f16.data(), &st, true)) return 1;
                 acc16.h2d_ms += st.h2d_ms; acc16.compute_ms += st.compute_ms;
                 acc16.d2h_ms += st.d2h_ms; acc16.total_ms += st.total_ms;
             }
@@ -478,6 +538,29 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Events on individual streams overlap. Use complete host-to-host latency
+    // for the eight-chunk prefill, including staging and draining both slots.
+    std::cout << "\n=== 3. PF512 RELAY (PER LAYER, 9-ITER MEDIAN) ===\n";
+    constexpr int rows = 512;
+    std::vector<int8_t> x;
+    std::vector<float> sc;
+    std::vector<uint16_t> xf16;
+    make_inputs(rows, x, sc, xf16);
+    const auto rm = row_scales(sc, rows);
+    std::vector<float> y(rows * H);
+    for (uint32_t idx = 0; idx < saved.size(); ++idx) {
+        for (bool fp16 : {false, true}) {
+            std::array<double, 9> wall{};
+            for (int it = -2; it < static_cast<int>(wall.size()); ++it) {
+                LayerTimingStats stats{};
+                if (!eng.run_layer_i8_batched(idx, rows, x.data(), rm.data(), true, fp16, y.data(), &stats)) return 1;
+                if (it >= 0) wall[it] = stats.total_ms;
+            }
+            std::sort(wall.begin(), wall.end());
+            std::cout << "  M=512 blk." << saved[idx].orig_l << (fp16 ? " FP16" : " FP32")
+                      << " wall=" << std::fixed << std::setprecision(3) << wall[wall.size() / 2] << " ms\n";
+        }
+    }
     std::cout << "\n[PASS] bench_cuda_ffn_sm86 complete\n";
     return 0;
 }

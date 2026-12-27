@@ -11,11 +11,13 @@
 //       * Bank-conflict-free 16B XOR-swizzled shared memory s_X[MT][16][256]
 //       * Zero __shfl_sync inside the K-loop (direct L1 tile scale/d loads)
 //       * MT = 1 (M<=16) / MT = 2 (M<=32) / MT = 4 (M<=64) single-weight-read reuse
-//       * N_TILES = 2 (64 cols/CTA) on ffn_down to halve s_X staging & barriers
+//       * Four m16n8 fragments per CTA (32 columns), two columns per store
 //   - Coalesced __dp4a / FP16-FMA GEMV for M == 1 (258-274 GB/s measured on RTX 3060).
 //   - Zero-extra-VRAM Warp32 Tile-8-SOA repacking on device at load time.
 
 #include "cuda_ffn_sm86.hpp"
+#include "cuda_ffn_relay.hpp"
+#include "../glimmer/glimmer_q6k_bytes.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -365,6 +367,7 @@ __global__ void f32_to_f16_vec_kernel(const float* __restrict__ in, uint16_t* __
     if (idx < total) out[idx] = __half_as_ushort(__float2half(in[idx]));
 }
 
+template <bool RowMajor>
 __global__ void dequant_i8_to_f16_kernel(
     const int8_t* __restrict__ Xq, const float* __restrict__ Xs,
     uint16_t* __restrict__ Xf16, int M, int K) {
@@ -374,7 +377,8 @@ __global__ void dequant_i8_to_f16_kernel(
     const int m   = idx / K;
     const int k   = idx - m * K;
     const int blk = k >> 5;
-    const float v = static_cast<float>(Xq[idx]) * Xs[static_cast<size_t>(blk) * M + m];
+    const size_t off = RowMajor ? static_cast<size_t>(idx >> 5) : static_cast<size_t>(blk) * M + m;
+    const float v = static_cast<float>(Xq[idx]) * Xs[off];
     Xf16[idx] = __half_as_ushort(__float2half(v));
 }
 
@@ -558,7 +562,7 @@ ffn_down_m1_iq3_kernel(
     const int8_t* __restrict__ Xq,
     const float* __restrict__ Xs,
     float* __restrict__ Y,
-    int N, int K, int row_offset) {
+    int N, int K) {
     __shared__ uint32_t s_grid[QT == kGgmlIq3Xxs ? 256 : 512];
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -574,7 +578,7 @@ ffn_down_m1_iq3_kernel(
     }
     __syncthreads();
 
-    const int grp8 = (row_offset >> 3) + blockIdx.x * 4 + warp;
+    const int grp8 = blockIdx.x * 4 + warp;
     const int row  = grp8 * 8 + g;
     if (row >= N) return;
 
@@ -614,14 +618,14 @@ ffn_down_m1_q45k_kernel(
     const uint8_t* __restrict__ W,
     const uint16_t* __restrict__ Xf16,
     float* __restrict__ Y,
-    int N, int K, int row_offset) {
+    int N, int K) {
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int g    = lane >> 2;
     const int k4   = lane & 3;
 
-    const int grp8 = (row_offset >> 3) + blockIdx.x * 4 + warp;
+    const int grp8 = blockIdx.x * 4 + warp;
     const int row  = grp8 * 8 + g;
     if (row >= N) return;
 
@@ -707,19 +711,20 @@ ffn_down_m1_q45k_kernel(
     if (k4 == 0) Y[row] = acc;
 }
 
-__global__ void __launch_bounds__(128, 4)
+// Keep the packed Q6 decode within the original seven-block register budget.
+__global__ void __launch_bounds__(128, 7)
 ffn_down_m1_q6k_kernel(
     const uint8_t* __restrict__ W,
     const uint16_t* __restrict__ Xf16,
     float* __restrict__ Y,
-    int N, int K, int row_offset) {
+    int N, int K) {
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int g    = lane >> 2;
     const int k4   = lane & 3;
 
-    const int grp8 = (row_offset >> 3) + blockIdx.x * 4 + warp;
+    const int grp8 = blockIdx.x * 4 + warp;
     const int row  = grp8 * 8 + g;
     if (row >= N) return;
 
@@ -754,10 +759,11 @@ ffn_down_m1_q6k_kernel(
                 const int o1 = o0 + 8;
 
                 auto accum4 = [&](int base_k, float ds, uint32_t qw, int lo_shift, int hi_shift) {
-                    const float q0 = static_cast<float>(static_cast<int>(((qw >> (0  + lo_shift)) & 0xFu) | (((hw >> (0  + hi_shift)) & 3u) << 4)) - 32);
-                    const float q1 = static_cast<float>(static_cast<int>(((qw >> (8  + lo_shift)) & 0xFu) | (((hw >> (8  + hi_shift)) & 3u) << 4)) - 32);
-                    const float q2 = static_cast<float>(static_cast<int>(((qw >> (16 + lo_shift)) & 0xFu) | (((hw >> (16 + hi_shift)) & 3u) << 4)) - 32);
-                    const float q3 = static_cast<float>(static_cast<int>(((qw >> (24 + lo_shift)) & 0xFu) | (((hw >> (24 + hi_shift)) & 3u) << 4)) - 32);
+                    const auto codes = strata::glimmer::unpack_q6k_bytes(qw, hw, lo_shift, hi_shift);
+                    const float q0 = static_cast<float>(static_cast<int8_t>(codes >> 0));
+                    const float q1 = static_cast<float>(static_cast<int8_t>(codes >> 8));
+                    const float q2 = static_cast<float>(static_cast<int8_t>(codes >> 16));
+                    const float q3 = static_cast<float>(static_cast<int8_t>(codes >> 24));
                     const float x0 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o0 + 0])));
                     const float x1 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o0 + 1])));
                     const float x2 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o1 + 0])));
@@ -906,6 +912,78 @@ ffn_gu_silu_m1_q4k_kernel(
 // 5. M >= 2 Bank-Conflict-Free XOR Shared Memory + Zero-Shuffle Ampere MMA!
 // ============================================================================
 
+// Every projection spans H or I_nv, both checked multiples of 256 at init.
+// The last M tile may be partial, but column pairs are always aligned and live.
+template <int MT>
+__device__ __forceinline__ void store_projection(
+    const float (&acc)[MT][4], float* y, uint16_t* y16, int M, int N, int base) {
+    const int tid = threadIdx.x;
+    const int col = blockIdx.x * 32 + MmaOutput::column(tid);
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int r = base + MmaOutput::row(tid, mt, h);
+            if (r >= M) continue;
+            const size_t i = static_cast<size_t>(r) * N + col;
+            const float a = acc[mt][h * 2], b = acc[mt][h * 2 + 1];
+            if (y16) *reinterpret_cast<uint32_t*>(y16 + i) = pack_half2_u32(a, b);
+            else     *reinterpret_cast<float2*>(y + i) = make_float2(a, b);
+        }
+    }
+}
+
+template <int MT>
+__device__ __forceinline__ void store_silu_product(
+    const float (&ag)[MT][4], const float (&au)[MT][4], float (&tile)[MT][16][32],
+    uint16_t* out_f16, int8_t* out_i8, float* out_sc, int M, int N, int base) {
+    const int tid = threadIdx.x;
+    const int col = MmaOutput::column(tid);
+    // launch_gu selects exactly one representation. Only IQ3 needs to
+    // exchange values across the four warps for a 32-column reduction.
+    if (!out_f16) __syncthreads(); // finish reading the aliased input tile
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int row = MmaOutput::row(tid, mt, h);
+            if (base + row >= M) continue;
+            const float a = silu_f32(ag[mt][h * 2]) * au[mt][h * 2];
+            const float b = silu_f32(ag[mt][h * 2 + 1]) * au[mt][h * 2 + 1];
+            if (out_f16) {
+                const size_t i = static_cast<size_t>(base + row) * N + blockIdx.x * 32 + col;
+                *reinterpret_cast<uint32_t*>(out_f16 + i) = pack_half2_u32(a, b);
+            } else {
+                float* pair = &tile[mt][row & 15][MmaOutput::shared_column(row, col)];
+                *reinterpret_cast<float2*>(pair) = make_float2(a, b);
+            }
+        }
+    }
+    if (out_f16) return;
+
+    // All MT fragments fit in the existing input union. One barrier makes
+    // them visible together, including the last short prefill chunk.
+    __syncthreads();
+    const int lane = tid & 31;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int r = (tid >> 5) + it * 4;
+            const int gm = base + mt * 16 + r;
+            if (gm >= M) continue;
+            const float v = tile[mt][r][MmaOutput::shared_column(r, lane)];
+            const float amax = warp_max32(fabsf(v));
+            const float d  = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+            const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int q = __float2int_rn(v * id);
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            out_i8[static_cast<size_t>(gm) * N + blockIdx.x * 32 + lane] = static_cast<int8_t>(q);
+            if (lane == 0) out_sc[static_cast<size_t>(blockIdx.x) * M + gm] = d;
+        }
+    }
+}
+
 template <int MT>
 __device__ __forceinline__ void stage_x_i8_xor_mt(
     int8_t (&s_X)[MT][16][256], float (&s_dx)[MT][8][16],
@@ -951,7 +1029,7 @@ ffn_gu_silu_mma_iq3_xor_kernel(
             int8_t X[MT][16][256];
             float  dx[MT][8][16];
         } in;
-        float out[16][32];
+        float out[MT][16][32];
     } sm;
 
     const int tid  = threadIdx.x;
@@ -1050,60 +1128,23 @@ ffn_gu_silu_mma_iq3_xor_kernel(
                 }
             }
         }
-        __syncthreads();
+        if (kb + 1 < nb) __syncthreads();
     }
 
-    const int blk_idx = blockIdx.x;
-    const int col     = blk_idx * 32 + lane;
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt) {
-        const int m_base = m_tile_base + mt * 16;
-        const int m_rem  = (M > m_base) ? ((M - m_base < 16) ? (M - m_base) : 16) : 0;
-        if (valid) {
-            const int c_off = warp * 8 + k4 * 2;
-            sm.out[g][c_off + 0]     = silu_f32(ag[mt][0]) * au[mt][0];
-            sm.out[g][c_off + 1]     = silu_f32(ag[mt][1]) * au[mt][1];
-            sm.out[g + 8][c_off + 0] = silu_f32(ag[mt][2]) * au[mt][2];
-            sm.out[g + 8][c_off + 1] = silu_f32(ag[mt][3]) * au[mt][3];
-        }
-        __syncthreads();
-#pragma unroll
-        for (int r_it = 0; r_it < 4; ++r_it) {
-            const int mr = warp + r_it * 4;
-            if (mr < m_rem && col < N) {
-                const int gm  = m_base + mr;
-                const float v = sm.out[mr][lane];
-                float vf = v;
-                if (out_f16) {
-                    const __half vh = __float2half(v);
-                    out_f16[static_cast<size_t>(gm) * N + col] = __half_as_ushort(vh);
-                    vf = __half2float(vh);
-                }
-                if (out_i8) {
-                    const float amax = warp_max32(fabsf(vf));
-                    const float d    = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
-                    const float id   = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-                    int q = __float2int_rn(vf * id);
-                    q = q < -127 ? -127 : (q > 127 ? 127 : q);
-                    out_i8[static_cast<size_t>(gm) * N + col] = static_cast<int8_t>(q);
-                    if (lane == 0) out_sc[static_cast<size_t>(blk_idx) * M + gm] = d;
-                }
-            }
-        }
-        if (mt + 1 < MT) __syncthreads();
-    }
+    store_silu_product(ag, au, sm.out, out_f16, out_i8, out_sc, M, N, m_tile_base);
 }
 
-// FFN Down: 1 N-tile (8 cols) per warp -> 32 cols/CTA (208 CTAs for H=6656, low regs -> high SM occupancy!)
+// Keep the 16- and 64-row IQ3 paths within 48 and 96 registers per
+// thread respectively on sm_86, including the paired output stores.
 template <uint32_t QT, int MT>
-__global__ void __launch_bounds__(128, MT >= 4 ? 4 : 6)
+__global__ void __launch_bounds__(128, MT == 1 ? 10 : (MT == 4 ? 5 : 6))
 ffn_down_mma_iq3_xor_kernel(
     const uint8_t* __restrict__ W,
     const int8_t* __restrict__ Xq,
     const float* __restrict__ Xs,
     float* __restrict__ Y,
     uint16_t* __restrict__ Y_f16,
-    int M, int N, int K, int row_offset, int row_end) {
+    int M, int N, int K) {
     __shared__ __align__(16) int8_t   s_X[MT][16][256];
     __shared__ __align__(16) float    s_dx[MT][8][16];
     __shared__ __align__(16) uint32_t s_grid[QT == kGgmlIq3Xxs ? 256 : 512];
@@ -1122,9 +1163,8 @@ ffn_down_mma_iq3_xor_kernel(
     }
 
     const int m_tile_base = blockIdx.y * (16 * MT);
-    const int grp8        = (row_offset >> 3) + blockIdx.x * 4 + warp;
-    const int row0        = grp8 * 8;
-    const bool valid      = (row0 < row_end && row0 < N);
+    const int grp8        = blockIdx.x * 4 + warp;
+    const bool valid      = (grp8 * 8 < N);
     const int nb          = K >> 8;
 
     constexpr size_t kTileBytes = (QT == kGgmlIq3Xxs) ? 784ull : 880ull;
@@ -1178,27 +1218,7 @@ ffn_down_mma_iq3_xor_kernel(
         if (kb + 1 < nb) __syncthreads();
     }
 
-    if (valid) {
-        const int col0 = row0 + k4 * 2;
-        const int col1 = col0 + 1;
-        auto store_val = [&](size_t idx, float v) {
-            if (Y_f16) Y_f16[idx] = __half_as_ushort(__float2half(v));
-            else       Y[idx]     = v;
-        };
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const int gm0 = m_tile_base + mt * 16 + g;
-            const int gm1 = gm0 + 8;
-            if (gm0 < M) {
-                if (col0 < row_end && col0 < N) store_val(static_cast<size_t>(gm0) * N + col0, acc[mt][0]);
-                if (col1 < row_end && col1 < N) store_val(static_cast<size_t>(gm0) * N + col1, acc[mt][1]);
-            }
-            if (gm1 < M) {
-                if (col0 < row_end && col0 < N) store_val(static_cast<size_t>(gm1) * N + col0, acc[mt][2]);
-                if (col1 < row_end && col1 < N) store_val(static_cast<size_t>(gm1) * N + col1, acc[mt][3]);
-            }
-        }
-    }
+    store_projection(acc, Y, Y_f16, M, N, m_tile_base);
 }
 
 // Q4_K / Q5_K Bank-Conflict-Free XOR Shared Memory + MT=1/2/4 FP16 MMA!
@@ -1209,7 +1229,7 @@ ffn_down_mma_q45k_xor_kernel(
     const uint16_t* __restrict__ Xf16,
     float* __restrict__ Y,
     uint16_t* __restrict__ Y_f16,
-    int M, int N, int K, int row_offset, int row_end) {
+    int M, int N, int K) {
     __shared__ __align__(16) uint16_t s_X[MT][16][256];
 
     const int tid  = threadIdx.x;
@@ -1219,9 +1239,8 @@ ffn_down_mma_q45k_xor_kernel(
     const int k4   = lane & 3;
 
     const int m_tile_base = blockIdx.y * (16 * MT);
-    const int grp8        = (row_offset >> 3) + blockIdx.x * 4 + warp;
-    const int row0        = grp8 * 8;
-    const bool valid      = (row0 < row_end && row0 < N);
+    const int grp8        = blockIdx.x * 4 + warp;
+    const bool valid      = (grp8 * 8 < N);
     const int nb          = K >> 8;
 
     constexpr size_t kTileBytes = IsQ5K ? 1408ull : 1152ull;
@@ -1333,39 +1352,20 @@ ffn_down_mma_q45k_xor_kernel(
         if (kb + 1 < nb) __syncthreads();
     }
 
-    if (valid) {
-        const int col0 = row0 + k4 * 2;
-        const int col1 = col0 + 1;
-        auto store_val = [&](size_t idx, float v) {
-            if (Y_f16) Y_f16[idx] = __half_as_ushort(__float2half(v));
-            else       Y[idx]     = v;
-        };
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const int gm0 = m_tile_base + mt * 16 + g;
-            const int gm1 = gm0 + 8;
-            if (gm0 < M) {
-                if (col0 < row_end && col0 < N) store_val(static_cast<size_t>(gm0) * N + col0, acc[mt][0]);
-                if (col1 < row_end && col1 < N) store_val(static_cast<size_t>(gm0) * N + col1, acc[mt][1]);
-            }
-            if (gm1 < M) {
-                if (col0 < row_end && col0 < N) store_val(static_cast<size_t>(gm1) * N + col0, acc[mt][2]);
-                if (col1 < row_end && col1 < N) store_val(static_cast<size_t>(gm1) * N + col1, acc[mt][3]);
-            }
-        }
-    }
+    store_projection(acc, Y, Y_f16, M, N, m_tile_base);
 }
 
 // Q6_K Bank-Conflict-Free XOR Shared Memory + MT=1/2/4 Ampere FP16 MMA!
 // Replaces scalar ffn_gemm_q6k_raw_kernel for 25-50x faster M=16..64 Q6_K ffn_down on RTX 3060!
+// MT=1 can fit five blocks per SM on SM86. Bound the extra unpack temporaries.
 template <int MT>
-__global__ void __launch_bounds__(128, MT >= 4 ? 2 : 3)
+__global__ void __launch_bounds__(128, MT == 1 ? 5 : (MT >= 4 ? 2 : 3))
 ffn_down_mma_q6k_xor_kernel(
     const uint8_t* __restrict__ W,
     const uint16_t* __restrict__ Xf16,
     float* __restrict__ Y,
     uint16_t* __restrict__ Y_f16,
-    int M, int N, int K, int row_offset, int row_end) {
+    int M, int N, int K) {
     __shared__ __align__(16) uint16_t s_X[MT][16][256];
 
     const int tid  = threadIdx.x;
@@ -1375,9 +1375,8 @@ ffn_down_mma_q6k_xor_kernel(
     const int k4   = lane & 3;
 
     const int m_tile_base = blockIdx.y * (16 * MT);
-    const int grp8        = (row_offset >> 3) + blockIdx.x * 4 + warp;
-    const int row0        = grp8 * 8;
-    const bool valid      = (row0 < row_end && row0 < N);
+    const int grp8        = blockIdx.x * 4 + warp;
+    const bool valid      = (grp8 * 8 < N);
     const int nb          = K >> 8;
 
     const uint8_t* w_base = valid ? (W + static_cast<size_t>(grp8) * nb * 1680ull) : nullptr;
@@ -1417,10 +1416,11 @@ ffn_down_mma_q6k_xor_kernel(
 
             auto mma_slice = [&](int c8_0, float ds, uint32_t qw, uint32_t hw, int lo_sh, int hi_sh) {
                 const int c8_1 = c8_0 + 1;
-                const float q0 = static_cast<float>(static_cast<int>(((qw >> (0  + lo_sh)) & 0xFu) | (((hw >> (0  + hi_sh)) & 3u) << 4)) - 32);
-                const float q1 = static_cast<float>(static_cast<int>(((qw >> (8  + lo_sh)) & 0xFu) | (((hw >> (8  + hi_sh)) & 3u) << 4)) - 32);
-                const float q2 = static_cast<float>(static_cast<int>(((qw >> (16 + lo_sh)) & 0xFu) | (((hw >> (16 + hi_sh)) & 3u) << 4)) - 32);
-                const float q3 = static_cast<float>(static_cast<int>(((qw >> (24 + lo_sh)) & 0xFu) | (((hw >> (24 + hi_sh)) & 3u) << 4)) - 32);
+                const auto codes = strata::glimmer::unpack_q6k_bytes(qw, hw, lo_sh, hi_sh);
+                const float q0 = static_cast<float>(static_cast<int8_t>(codes >> 0));
+                const float q1 = static_cast<float>(static_cast<int8_t>(codes >> 8));
+                const float q2 = static_cast<float>(static_cast<int8_t>(codes >> 16));
+                const float q3 = static_cast<float>(static_cast<int8_t>(codes >> 24));
                 const uint32_t b0 = pack_half2_u32(ds * q0, ds * q1);
                 const uint32_t b1 = pack_half2_u32(ds * q2, ds * q3);
 #pragma unroll
@@ -1453,27 +1453,7 @@ ffn_down_mma_q6k_xor_kernel(
         if (kb + 1 < nb) __syncthreads();
     }
 
-    if (valid) {
-        const int col0 = row0 + k4 * 2;
-        const int col1 = col0 + 1;
-        auto store_val = [&](size_t idx, float v) {
-            if (Y_f16) Y_f16[idx] = __half_as_ushort(__float2half(v));
-            else       Y[idx]     = v;
-        };
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const int gm0 = m_tile_base + mt * 16 + g;
-            const int gm1 = gm0 + 8;
-            if (gm0 < M) {
-                if (col0 < row_end && col0 < N) store_val(static_cast<size_t>(gm0) * N + col0, acc[mt][0]);
-                if (col1 < row_end && col1 < N) store_val(static_cast<size_t>(gm0) * N + col1, acc[mt][1]);
-            }
-            if (gm1 < M) {
-                if (col0 < row_end && col0 < N) store_val(static_cast<size_t>(gm1) * N + col0, acc[mt][2]);
-                if (col1 < row_end && col1 < N) store_val(static_cast<size_t>(gm1) * N + col1, acc[mt][3]);
-            }
-        }
-    }
+    store_projection(acc, Y, Y_f16, M, N, m_tile_base);
 }
 
 // Fused Q4_K / Q5_K Gate + Up + SiLU with Bank-Conflict-Free XOR SMEM + MT=1/2/4 FP16 MMA!
@@ -1490,7 +1470,7 @@ ffn_gu_silu_mma_q45k_xor_kernel(
     int M, int N, int K) {
     __shared__ __align__(16) union {
         uint16_t X[MT][16][256];
-        float    out[16][32];
+        float out[MT][16][32];
     } sm;
 
     const int tid  = threadIdx.x;
@@ -1637,48 +1617,10 @@ ffn_gu_silu_mma_q45k_xor_kernel(
                 }
             }
         }
-        __syncthreads();
+        if (kb + 1 < nb) __syncthreads();
     }
 
-    const int blk_idx = blockIdx.x;
-    const int col     = blk_idx * 32 + lane;
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt) {
-        const int m_base = m_tile_base + mt * 16;
-        const int m_rem  = (M > m_base) ? ((M - m_base < 16) ? (M - m_base) : 16) : 0;
-        if (valid) {
-            const int c_off = warp * 8 + k4 * 2;
-            sm.out[g][c_off + 0]     = silu_f32(ag[mt][0]) * au[mt][0];
-            sm.out[g][c_off + 1]     = silu_f32(ag[mt][1]) * au[mt][1];
-            sm.out[g + 8][c_off + 0] = silu_f32(ag[mt][2]) * au[mt][2];
-            sm.out[g + 8][c_off + 1] = silu_f32(ag[mt][3]) * au[mt][3];
-        }
-        __syncthreads();
-#pragma unroll
-        for (int r_it = 0; r_it < 4; ++r_it) {
-            const int mr = warp + r_it * 4;
-            if (mr < m_rem && col < N) {
-                const int gm  = m_base + mr;
-                const float v = sm.out[mr][lane];
-                float vf = v;
-                if (out_f16) {
-                    const __half vh = __float2half(v);
-                    out_f16[static_cast<size_t>(gm) * N + col] = __half_as_ushort(vh);
-                    vf = __half2float(vh);
-                }
-                if (out_i8) {
-                    const float amax = warp_max32(fabsf(vf));
-                    const float d    = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
-                    const float id   = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-                    int q = __float2int_rn(vf * id);
-                    q = q < -127 ? -127 : (q > 127 ? 127 : q);
-                    out_i8[static_cast<size_t>(gm) * N + col] = static_cast<int8_t>(q);
-                    if (lane == 0) out_sc[static_cast<size_t>(blk_idx) * M + gm] = d;
-                }
-            }
-        }
-        if (mt + 1 < MT) __syncthreads();
-    }
+    store_silu_product(ag, au, sm.out, out_f16, out_i8, out_sc, M, N, m_tile_base);
 }
 
 __global__ void silu_mul_quant_generic_kernel(
@@ -1746,15 +1688,13 @@ struct CudaFfnEngine::Impl {
     cudaEvent_t  ev_t0{nullptr}, ev_t1{nullptr}, ev_t15{nullptr}, ev_t2{nullptr}, ev_t3{nullptr};
 
     int8_t*   h_x_i8[2]{nullptr, nullptr};
-    float*    h_x_sc[2]{nullptr, nullptr};
     uint16_t* h_x_f16[2]{nullptr, nullptr};
     float*    h_y_f32[2]{nullptr, nullptr};
     uint16_t* h_y_f16[2]{nullptr, nullptr};
     uint8_t*  h_upload_stg{nullptr};
-    uint64_t  h_upload_cap{0};
+    static constexpr size_t kUploadSlotBytes = 4u << 20;
 
     int8_t*   d_x_i8[2]{nullptr, nullptr};
-    float*    d_x_sc[2]{nullptr, nullptr};
     uint16_t* d_x_f16[2]{nullptr, nullptr};
     int8_t*   d_h_i8{nullptr};
     float*    d_h_sc{nullptr};
@@ -1768,70 +1708,70 @@ struct CudaFfnEngine::Impl {
 
     std::vector<LayerDev> layers;
 
+    float* device_scales(int slot, int32_t rows) const noexcept {
+        return I8RelayChunk{rows, H}.scales(d_x_i8[slot]);
+    }
+
     template <int MT>
-    void launch_down_mt(const LayerDev& lv, int32_t M, int32_t row_off, int32_t row_end,
+    void launch_down_mt(const LayerDev& lv, int32_t M,
                         int slot, cudaStream_t st, bool out_f16 = false) {
-        const int32_t rows = row_end - row_off;
-        if (rows <= 0) return;
         const uint32_t gy = static_cast<uint32_t>((M + 16 * MT - 1) / (16 * MT));
         float* dy = d_y_f32[slot];
         uint16_t* dy16 = out_f16 ? d_y_f16[slot] : nullptr;
         if (lv.qt_down == kGgmlIq3Xxs) {
-            const dim3 grid(static_cast<uint32_t>((rows + 31) / 32), gy);
+            const dim3 grid(static_cast<uint32_t>(H / 32), gy);
             ffn_down_mma_iq3_xor_kernel<kGgmlIq3Xxs, MT><<<grid, 128, 0, st>>>(
-                lv.d_down, d_h_i8, d_h_sc, dy, dy16, M, H, I_nv, row_off, row_end);
+                lv.d_down, d_h_i8, d_h_sc, dy, dy16, M, H, I_nv);
         } else if (lv.qt_down == kGgmlIq3S) {
-            const dim3 grid(static_cast<uint32_t>((rows + 31) / 32), gy);
+            const dim3 grid(static_cast<uint32_t>(H / 32), gy);
             ffn_down_mma_iq3_xor_kernel<kGgmlIq3S, MT><<<grid, 128, 0, st>>>(
-                lv.d_down, d_h_i8, d_h_sc, dy, dy16, M, H, I_nv, row_off, row_end);
+                lv.d_down, d_h_i8, d_h_sc, dy, dy16, M, H, I_nv);
         } else if (lv.qt_down == kGgmlQ4K) {
-            const dim3 grid(static_cast<uint32_t>((rows + 31) / 32), gy);
+            const dim3 grid(static_cast<uint32_t>(H / 32), gy);
             ffn_down_mma_q45k_xor_kernel<false, MT><<<grid, 128, 0, st>>>(
-                lv.d_down, d_h_f16, dy, dy16, M, H, I_nv, row_off, row_end);
+                lv.d_down, d_h_f16, dy, dy16, M, H, I_nv);
         } else if (lv.qt_down == kGgmlQ5K) {
-            const dim3 grid(static_cast<uint32_t>((rows + 31) / 32), gy);
+            const dim3 grid(static_cast<uint32_t>(H / 32), gy);
             ffn_down_mma_q45k_xor_kernel<true, MT><<<grid, 128, 0, st>>>(
-                lv.d_down, d_h_f16, dy, dy16, M, H, I_nv, row_off, row_end);
+                lv.d_down, d_h_f16, dy, dy16, M, H, I_nv);
         } else {
-            const dim3 grid(static_cast<uint32_t>((rows + 31) / 32), gy);
+            const dim3 grid(static_cast<uint32_t>(H / 32), gy);
             ffn_down_mma_q6k_xor_kernel<MT><<<grid, 128, 0, st>>>(
-                lv.d_down, d_h_f16, dy, dy16, M, H, I_nv, row_off, row_end);
+                lv.d_down, d_h_f16, dy, dy16, M, H, I_nv);
         }
     }
 
-    void launch_down(const LayerDev& lv, int32_t M, int32_t row_off, int32_t row_end,
+    void launch_down(const LayerDev& lv, int32_t M,
                      int slot, cudaStream_t st, bool out_f16 = false) {
-        const int32_t rows = row_end - row_off;
-        if (rows <= 0) return;
-        const int32_t gx = (rows + 31) / 32;
+        const int32_t gx = H / 32;
         float* dy = d_y_f32[slot];
         if (M == 1) {
             if (lv.qt_down == kGgmlIq3Xxs) {
                 ffn_down_m1_iq3_kernel<kGgmlIq3Xxs><<<gx, 128, 0, st>>>(
-                    lv.d_down, d_h_i8, d_h_sc, dy, H, I_nv, row_off);
+                    lv.d_down, d_h_i8, d_h_sc, dy, H, I_nv);
             } else if (lv.qt_down == kGgmlIq3S) {
                 ffn_down_m1_iq3_kernel<kGgmlIq3S><<<gx, 128, 0, st>>>(
-                    lv.d_down, d_h_i8, d_h_sc, dy, H, I_nv, row_off);
+                    lv.d_down, d_h_i8, d_h_sc, dy, H, I_nv);
             } else if (lv.qt_down == kGgmlQ4K) {
                 ffn_down_m1_q45k_kernel<false><<<gx, 128, 0, st>>>(
-                    lv.d_down, d_h_f16, dy, H, I_nv, row_off);
+                    lv.d_down, d_h_f16, dy, H, I_nv);
             } else if (lv.qt_down == kGgmlQ5K) {
                 ffn_down_m1_q45k_kernel<true><<<gx, 128, 0, st>>>(
-                    lv.d_down, d_h_f16, dy, H, I_nv, row_off);
+                    lv.d_down, d_h_f16, dy, H, I_nv);
             } else {
                 ffn_down_m1_q6k_kernel<<<gx, 128, 0, st>>>(
-                    lv.d_down, d_h_f16, dy, H, I_nv, row_off);
+                    lv.d_down, d_h_f16, dy, H, I_nv);
             }
             if (out_f16) {
                 const int tot = M * H;
                 f32_to_f16_vec_kernel<<<(tot + 255) / 256, 256, 0, st>>>(d_y_f32[slot], d_y_f16[slot], tot);
             }
         } else if (M <= 16) {
-            launch_down_mt<1>(lv, M, row_off, row_end, slot, st, out_f16);
+            launch_down_mt<1>(lv, M, slot, st, out_f16);
         } else if (M <= 32) {
-            launch_down_mt<2>(lv, M, row_off, row_end, slot, st, out_f16);
+            launch_down_mt<2>(lv, M, slot, st, out_f16);
         } else {
-            launch_down_mt<4>(lv, M, row_off, row_end, slot, st, out_f16);
+            launch_down_mt<4>(lv, M, slot, st, out_f16);
         }
     }
 
@@ -1842,7 +1782,7 @@ struct CudaFfnEngine::Impl {
         const uint32_t gy = static_cast<uint32_t>((M + 16 * MT - 1) / (16 * MT));
         const dim3 grid(gx, gy);
         const int8_t* xi8 = d_x_i8[slot];
-        const float*  xsc = d_x_sc[slot];
+        const float*  xsc = device_scales(slot, M);
         if (lv.qt_gate == kGgmlIq3Xxs && lv.qt_up == kGgmlIq3Xxs) {
             ffn_gu_silu_mma_iq3_xor_kernel<kGgmlIq3Xxs, kGgmlIq3Xxs, MT><<<grid, 128, 0, st>>>(
                 lv.d_gate, lv.d_up, xi8, xsc, h_f16_out, h_i8_out, h_sc_out, M, I_nv, H);
@@ -1884,14 +1824,15 @@ struct CudaFfnEngine::Impl {
     void launch_proj_mt(uint8_t* w, uint32_t qt, float* y, int32_t M, int slot, cudaStream_t st) {
         const uint32_t gy = static_cast<uint32_t>((M + 16 * MT - 1) / (16 * MT));
         const dim3 grid(static_cast<uint32_t>((I_nv + 31) / 32), gy);
-        if (qt == kGgmlIq3Xxs) ffn_down_mma_iq3_xor_kernel<kGgmlIq3Xxs, MT><<<grid, 128, 0, st>>>(w, d_x_i8[slot], d_x_sc[slot], y, nullptr, M, I_nv, H, 0, I_nv);
-        else if (qt == kGgmlIq3S) ffn_down_mma_iq3_xor_kernel<kGgmlIq3S, MT><<<grid, 128, 0, st>>>(w, d_x_i8[slot], d_x_sc[slot], y, nullptr, M, I_nv, H, 0, I_nv);
-        else if (qt == kGgmlQ4K) ffn_down_mma_q45k_xor_kernel<false, MT><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H, 0, I_nv);
-        else if (qt == kGgmlQ5K) ffn_down_mma_q45k_xor_kernel<true, MT><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H, 0, I_nv);
-        else ffn_down_mma_q6k_xor_kernel<MT><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H, 0, I_nv);
+        if (qt == kGgmlIq3Xxs) ffn_down_mma_iq3_xor_kernel<kGgmlIq3Xxs, MT><<<grid, 128, 0, st>>>(w, d_x_i8[slot], device_scales(slot, M), y, nullptr, M, I_nv, H);
+        else if (qt == kGgmlIq3S) ffn_down_mma_iq3_xor_kernel<kGgmlIq3S, MT><<<grid, 128, 0, st>>>(w, d_x_i8[slot], device_scales(slot, M), y, nullptr, M, I_nv, H);
+        else if (qt == kGgmlQ4K) ffn_down_mma_q45k_xor_kernel<false, MT><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H);
+        else if (qt == kGgmlQ5K) ffn_down_mma_q45k_xor_kernel<true, MT><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H);
+        else ffn_down_mma_q6k_xor_kernel<MT><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H);
     }
 
-    void launch_gu(const LayerDev& lv, int32_t M, bool x_f16_ready, int slot, cudaStream_t st) {
+    void launch_gu(const LayerDev& lv, int32_t M, bool x_f16_ready, int slot, cudaStream_t st,
+                   bool row_major = false) {
         const bool need_f16 = (lv.qt_down == kGgmlQ4K || lv.qt_down == kGgmlQ5K || lv.qt_down == kGgmlQ6K);
         const bool need_i8  = !need_f16;
         uint16_t* h_f16_out = need_f16 ? d_h_f16 : nullptr;
@@ -1906,16 +1847,16 @@ struct CudaFfnEngine::Impl {
                 const uint32_t gx = static_cast<uint32_t>((I_nv + 31) / 32);
                 if (lv.qt_gate == kGgmlIq3Xxs && lv.qt_up == kGgmlIq3Xxs) {
                     ffn_gu_silu_m1_iq3_kernel<kGgmlIq3Xxs, kGgmlIq3Xxs><<<gx, 128, 0, st>>>(
-                        lv.d_gate, lv.d_up, d_x_i8[slot], d_x_sc[slot], h_f16_out, h_i8_out, h_sc_out, I_nv, H);
+                        lv.d_gate, lv.d_up, d_x_i8[slot], device_scales(slot, M), h_f16_out, h_i8_out, h_sc_out, I_nv, H);
                 } else if (lv.qt_gate == kGgmlIq3Xxs && lv.qt_up == kGgmlIq3S) {
                     ffn_gu_silu_m1_iq3_kernel<kGgmlIq3Xxs, kGgmlIq3S><<<gx, 128, 0, st>>>(
-                        lv.d_gate, lv.d_up, d_x_i8[slot], d_x_sc[slot], h_f16_out, h_i8_out, h_sc_out, I_nv, H);
+                        lv.d_gate, lv.d_up, d_x_i8[slot], device_scales(slot, M), h_f16_out, h_i8_out, h_sc_out, I_nv, H);
                 } else if (lv.qt_gate == kGgmlIq3S && lv.qt_up == kGgmlIq3Xxs) {
                     ffn_gu_silu_m1_iq3_kernel<kGgmlIq3S, kGgmlIq3Xxs><<<gx, 128, 0, st>>>(
-                        lv.d_gate, lv.d_up, d_x_i8[slot], d_x_sc[slot], h_f16_out, h_i8_out, h_sc_out, I_nv, H);
+                        lv.d_gate, lv.d_up, d_x_i8[slot], device_scales(slot, M), h_f16_out, h_i8_out, h_sc_out, I_nv, H);
                 } else {
                     ffn_gu_silu_m1_iq3_kernel<kGgmlIq3S, kGgmlIq3S><<<gx, 128, 0, st>>>(
-                        lv.d_gate, lv.d_up, d_x_i8[slot], d_x_sc[slot], h_f16_out, h_i8_out, h_sc_out, I_nv, H);
+                        lv.d_gate, lv.d_up, d_x_i8[slot], device_scales(slot, M), h_f16_out, h_i8_out, h_sc_out, I_nv, H);
                 }
             } else if (M <= 16) {
                 launch_gu_iq3_mt<1>(lv, M, slot, h_f16_out, h_i8_out, h_sc_out, st);
@@ -1929,7 +1870,14 @@ struct CudaFfnEngine::Impl {
 
         if (!x_f16_ready) {
             const int tot = M * H;
-            dequant_i8_to_f16_kernel<<<(tot + 255) / 256, 256, 0, st>>>(d_x_i8[slot], d_x_sc[slot], d_x_f16[slot], M, H);
+            const auto* scales = device_scales(slot, M);
+            if (row_major) {
+                dequant_i8_to_f16_kernel<true><<<(tot + 255) / 256, 256, 0, st>>>(
+                    d_x_i8[slot], scales, d_x_f16[slot], M, H);
+            } else {
+                dequant_i8_to_f16_kernel<false><<<(tot + 255) / 256, 256, 0, st>>>(
+                    d_x_i8[slot], scales, d_x_f16[slot], M, H);
+            }
         }
         const bool g_q45 = (lv.qt_gate == kGgmlQ4K || lv.qt_gate == kGgmlQ5K);
         const bool u_q45 = (lv.qt_up == kGgmlQ4K || lv.qt_up == kGgmlQ5K);
@@ -1950,11 +1898,11 @@ struct CudaFfnEngine::Impl {
         auto launch_proj = [&](uint8_t* w, uint32_t qt, float* y) {
             if (M == 1) {
                 const uint32_t gx = static_cast<uint32_t>((I_nv + 31) / 32);
-                if (qt == kGgmlIq3Xxs) ffn_down_m1_iq3_kernel<kGgmlIq3Xxs><<<gx, 128, 0, st>>>(w, d_x_i8[slot], d_x_sc[slot], y, I_nv, H, 0);
-                else if (qt == kGgmlIq3S) ffn_down_m1_iq3_kernel<kGgmlIq3S><<<gx, 128, 0, st>>>(w, d_x_i8[slot], d_x_sc[slot], y, I_nv, H, 0);
-                else if (qt == kGgmlQ4K) ffn_down_m1_q45k_kernel<false><<<gx, 128, 0, st>>>(w, d_x_f16[slot], y, I_nv, H, 0);
-                else if (qt == kGgmlQ5K) ffn_down_m1_q45k_kernel<true><<<gx, 128, 0, st>>>(w, d_x_f16[slot], y, I_nv, H, 0);
-                else ffn_down_m1_q6k_kernel<<<gx, 128, 0, st>>>(w, d_x_f16[slot], y, I_nv, H, 0);
+                if (qt == kGgmlIq3Xxs) ffn_down_m1_iq3_kernel<kGgmlIq3Xxs><<<gx, 128, 0, st>>>(w, d_x_i8[slot], device_scales(slot, M), y, I_nv, H);
+                else if (qt == kGgmlIq3S) ffn_down_m1_iq3_kernel<kGgmlIq3S><<<gx, 128, 0, st>>>(w, d_x_i8[slot], device_scales(slot, M), y, I_nv, H);
+                else if (qt == kGgmlQ4K) ffn_down_m1_q45k_kernel<false><<<gx, 128, 0, st>>>(w, d_x_f16[slot], y, I_nv, H);
+                else if (qt == kGgmlQ5K) ffn_down_m1_q45k_kernel<true><<<gx, 128, 0, st>>>(w, d_x_f16[slot], y, I_nv, H);
+                else ffn_down_m1_q6k_kernel<<<gx, 128, 0, st>>>(w, d_x_f16[slot], y, I_nv, H);
             } else if (M <= 16) {
                 launch_proj_mt<1>(w, qt, y, M, slot, st);
             } else if (M <= 32) {
@@ -1983,9 +1931,9 @@ struct CudaFfnEngine::Impl {
         auto free_dev = [](auto*& p) { if (p) { (void)cudaFree(p); p = nullptr; } };
         auto free_pin = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
         for (int s = 0; s < 2; ++s) {
-            free_dev(d_x_i8[s]); free_dev(d_x_sc[s]); free_dev(d_x_f16[s]);
+            free_dev(d_x_i8[s]); free_dev(d_x_f16[s]);
             free_dev(d_y_f32[s]); free_dev(d_y_f16[s]);
-            free_pin(h_x_i8[s]); free_pin(h_x_sc[s]); free_pin(h_x_f16[s]);
+            free_pin(h_x_i8[s]); free_pin(h_x_f16[s]);
             free_pin(h_y_f32[s]); free_pin(h_y_f16[s]);
             if (ev_h2d_done[s])  { (void)cudaEventDestroy(ev_h2d_done[s]);  ev_h2d_done[s]  = nullptr; }
             if (ev_comp_done[s]) { (void)cudaEventDestroy(ev_comp_done[s]); ev_comp_done[s] = nullptr; }
@@ -1995,6 +1943,8 @@ struct CudaFfnEngine::Impl {
         free_dev(d_g_f32); free_dev(d_u_f32);
         free_dev(d_repack_tmp);
         free_pin(h_upload_stg);
+        d_repack_cap = 0;
+        repack_ms = 0.0;
         if (ev_t0) { (void)cudaEventDestroy(ev_t0); ev_t0 = nullptr; }
         if (ev_t1) { (void)cudaEventDestroy(ev_t1); ev_t1 = nullptr; }
         if (ev_t15) { (void)cudaEventDestroy(ev_t15); ev_t15 = nullptr; }
@@ -2081,8 +2031,7 @@ bool CudaFfnEngine::init(int device_index, uint32_t num_layers, int32_t H, int32
     if (!check(cudaEventCreate(&d.ev_t2), "ev_t2")) return false;
     if (!check(cudaEventCreate(&d.ev_t3), "ev_t3")) return false;
 
-    const size_t x_i8_b   = static_cast<size_t>(max_batch) * H * sizeof(int8_t);
-    const size_t x_sc_b   = static_cast<size_t>(max_batch) * (H >> 5) * sizeof(float);
+    const size_t input_b  = I8RelayChunk{max_batch, H}.bytes();
     const size_t x_f16_b  = static_cast<size_t>(max_batch) * H * sizeof(uint16_t);
     const size_t h_i8_b   = static_cast<size_t>(max_batch) * I_nv * sizeof(int8_t);
     const size_t h_sc_b   = static_cast<size_t>(max_batch) * (I_nv >> 5) * sizeof(float);
@@ -2097,13 +2046,11 @@ bool CudaFfnEngine::init(int device_index, uint32_t num_layers, int32_t H, int32
         return true;
     };
     for (int s = 0; s < 2; ++s) {
-        if (!check(cudaHostAlloc(&d.h_x_i8[s],  x_i8_b,  cudaHostAllocDefault), "cudaHostAlloc h_x_i8"))  return false;
-        if (!check(cudaHostAlloc(&d.h_x_sc[s],  x_sc_b,  cudaHostAllocDefault), "cudaHostAlloc h_x_sc"))  return false;
+        if (!check(cudaHostAlloc(&d.h_x_i8[s], input_b, cudaHostAllocDefault), "cudaHostAlloc h_x_i8")) return false;
         if (!check(cudaHostAlloc(&d.h_x_f16[s], x_f16_b, cudaHostAllocDefault), "cudaHostAlloc h_x_f16")) return false;
         if (!check(cudaHostAlloc(&d.h_y_f32[s], y_f32_b, cudaHostAllocDefault), "cudaHostAlloc h_y_f32")) return false;
         if (!check(cudaHostAlloc(&d.h_y_f16[s], y_f16_b, cudaHostAllocDefault), "cudaHostAlloc h_y_f16")) return false;
-        if (!alloc_d(&d.d_x_i8[s],  x_i8_b,  "d_x_i8"))  return false;
-        if (!alloc_d(&d.d_x_sc[s],  x_sc_b,  "d_x_sc"))  return false;
+        if (!alloc_d(&d.d_x_i8[s], input_b, "d_x_i8")) return false;
         if (!alloc_d(&d.d_x_f16[s], x_f16_b, "d_x_f16")) return false;
         if (!alloc_d(&d.d_y_f32[s], y_f32_b, "d_y_f32")) return false;
         if (!alloc_d(&d.d_y_f16[s], y_f16_b, "d_y_f16")) return false;
@@ -2152,7 +2099,8 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
     const uint64_t exp_u = static_cast<uint64_t>(d.I_nv) * static_cast<uint64_t>(d.H >> 8) * raw_block_bytes(desc.qt_up);
     const uint64_t exp_d = static_cast<uint64_t>(d.H)    * static_cast<uint64_t>(d.I_nv >> 8) * raw_block_bytes(desc.qt_down);
     if (desc.bytes_gate != exp_g || desc.bytes_up != exp_u || desc.bytes_down != exp_d ||
-        !desc.raw_gate || !desc.raw_up || !desc.raw_down) {
+        !desc.raw_gate || !desc.raw_up || !desc.raw_down ||
+        (desc.down_stride && desc.down_stride < exp_d / d.H)) {
         if (err) *err = "Layer slice byte size mismatch";
         return false;
     }
@@ -2161,29 +2109,41 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
     if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaSetDevice"); return false; }
 
     const uint64_t max_b = std::max({desc.bytes_gate, desc.bytes_up, desc.bytes_down});
-    if (max_b > d.h_upload_cap) {
-        if (d.h_upload_stg) { (void)cudaFreeHost(d.h_upload_stg); d.h_upload_stg = nullptr; }
-        ce = cudaHostAlloc(&d.h_upload_stg, max_b, cudaHostAllocDefault);
+    if (!d.h_upload_stg) {
+        ce = cudaHostAlloc(&d.h_upload_stg, 2 * Impl::kUploadSlotBytes, cudaHostAllocDefault);
         if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaHostAlloc upload_stg"); return false; }
-        d.h_upload_cap = max_b;
     }
     if (max_b > d.d_repack_cap) {
         if (d.d_repack_tmp) { (void)cudaFree(d.d_repack_tmp); d.d_repack_tmp = nullptr; }
+        d.d_repack_cap = 0;
         ce = cudaMalloc(&d.d_repack_tmp, max_b);
         if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaMalloc repack_tmp"); return false; }
         d.d_repack_cap = max_b;
     }
 
     auto upload_and_repack = [&](const uint8_t* raw, uint64_t bytes, uint32_t qt,
-                                 int32_t N, int32_t K, uint8_t*& dst_dev) -> bool {
+                                 int32_t N, int32_t K, uint8_t*& dst_dev, uint64_t stride = 0) -> bool {
         ce = cudaMalloc(&dst_dev, bytes);
         if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaMalloc layer weight"); return false; }
         d.vram_used += bytes;
-        std::memcpy(d.h_upload_stg, raw, bytes);
-        ce = cudaMemcpyAsync(d.d_repack_tmp, d.h_upload_stg, bytes, cudaMemcpyHostToDevice, d.stream_comp);
-        if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "H2D repack_tmp"); return false; }
-
-        auto t0 = std::chrono::steady_clock::now();
+        const auto t0 = std::chrono::steady_clock::now();
+        // Inference starts only after finalize_uploads, so the two relay
+        // events are available to fence the pinned upload slots here.
+        auto wait = [&](int s) {
+            ce = cudaEventSynchronize(d.ev_h2d_done[s]);
+            return ce == cudaSuccess;
+        };
+        auto submit = [&](int s, const uint8_t* data, size_t offset, size_t size) {
+            ce = cudaMemcpyAsync(d.d_repack_tmp + offset, data, size, cudaMemcpyHostToDevice, d.stream_comp);
+            if (ce == cudaSuccess) ce = cudaEventRecord(d.ev_h2d_done[s], d.stream_comp);
+            return ce == cudaSuccess;
+        };
+        if (!stage_weight_upload(d.h_upload_stg, Impl::kUploadSlotBytes, raw, N, bytes / N, stride,
+                                 wait, submit)) {
+            (void)cudaStreamSynchronize(d.stream_comp);
+            if (err) *err = ce == cudaSuccess ? "Invalid CUDA upload row" : cuda_err_str(ce, "H2D repack_tmp");
+            return false;
+        }
         const dim3 grid(static_cast<uint32_t>(N / 8), static_cast<uint32_t>(K / 256));
         if (qt == kGgmlIq3Xxs) {
             repack_iq3xxs_tile8_kernel<<<grid, 32, 0, d.stream_comp>>>(d.d_repack_tmp, dst_dev, N, K / 256);
@@ -2210,7 +2170,8 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
 
     if (!upload_and_repack(desc.raw_gate, desc.bytes_gate, desc.qt_gate, d.I_nv, d.H, lv.d_gate)) return false;
     if (!upload_and_repack(desc.raw_up,   desc.bytes_up,   desc.qt_up,   d.I_nv, d.H, lv.d_up))   return false;
-    if (!upload_and_repack(desc.raw_down, desc.bytes_down, desc.qt_down, d.H, d.I_nv, lv.d_down)) return false;
+    if (!upload_and_repack(desc.raw_down, desc.bytes_down, desc.qt_down, d.H, d.I_nv, lv.d_down,
+                           desc.down_stride)) return false;
     lv.uploaded = true;
     return true;
 }
@@ -2221,7 +2182,7 @@ bool CudaFfnEngine::finalize_uploads(std::string* err) {
     cudaError_t ce = cudaSetDevice(d.device_index);
     if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaSetDevice"); return false; }
     if (d.d_repack_tmp) { (void)cudaFree(d.d_repack_tmp); d.d_repack_tmp = nullptr; d.d_repack_cap = 0; }
-    if (d.h_upload_stg) { (void)cudaFreeHost(d.h_upload_stg); d.h_upload_stg = nullptr; d.h_upload_cap = 0; }
+    if (d.h_upload_stg) { (void)cudaFreeHost(d.h_upload_stg); d.h_upload_stg = nullptr; }
     for (uint32_t l = 0; l < d.num_layers; ++l) {
         if (!d.layers[l].uploaded) {
             if (err) *err = "Layer " + std::to_string(l) + " was not uploaded";
@@ -2240,10 +2201,10 @@ bool CudaFfnEngine::run_layer_i8_pinned(uint32_t layer_idx, int32_t M, bool out_
     const size_t x_sc_b = static_cast<size_t>(M) * (d.H >> 5) * sizeof(float);
 
     if (cudaMemcpyAsync(d.d_x_i8[0], d.h_x_i8[0], x_i8_b, cudaMemcpyHostToDevice, d.stream_comp) != cudaSuccess) return false;
-    if (cudaMemcpyAsync(d.d_x_sc[0], d.h_x_sc[0], x_sc_b, cudaMemcpyHostToDevice, d.stream_comp) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(d.device_scales(0, M), pinned_x_sc(), x_sc_b, cudaMemcpyHostToDevice, d.stream_comp) != cudaSuccess) return false;
 
     d.launch_gu(lv, M, /*x_f16_ready=*/false, 0, d.stream_comp);
-    d.launch_down(lv, M, 0, d.H, 0, d.stream_comp, out_f16);
+    d.launch_down(lv, M, 0, d.stream_comp, out_f16);
 
     if (out_f16) {
         const int tot = M * d.H;
@@ -2260,125 +2221,16 @@ bool CudaFfnEngine::run_layer_i8(uint32_t layer_idx, int32_t M,
                                  const int8_t* host_x_i8, const float* host_x_sc,
                                  float* host_y_f32, LayerTimingStats* stats,
                                  bool sc_row_major) {
-    auto& d = *impl_;
-    if (!d.initialized || layer_idx >= d.num_layers || M < 1) return false;
-    if (M > d.max_batch) {
-        return run_layer_i8_batched(layer_idx, M, host_x_i8, host_x_sc,
-                                    sc_row_major, /*out_f16=*/false, host_y_f32, stats);
-    }
-    const auto& lv = d.layers[layer_idx];
-    const int32_t nb32 = d.H >> 5;
-
-    const size_t x_i8_b = static_cast<size_t>(M) * d.H * sizeof(int8_t);
-    const size_t x_sc_b = static_cast<size_t>(M) * nb32 * sizeof(float);
-    const size_t y_b    = static_cast<size_t>(M) * d.H * sizeof(float);
-
-    auto tw0 = std::chrono::steady_clock::now();
-    std::memcpy(d.h_x_i8[0], host_x_i8, x_i8_b);
-    if (sc_row_major && M > 1) {
-        float* dst_sc = d.h_x_sc[0];
-        for (int32_t r = 0; r < M; ++r) {
-            const float* srow = host_x_sc + static_cast<size_t>(r) * nb32;
-            for (int32_t blk = 0; blk < nb32; ++blk) {
-                dst_sc[static_cast<size_t>(blk) * M + r] = srow[blk];
-            }
-        }
-    } else {
-        std::memcpy(d.h_x_sc[0], host_x_sc, x_sc_b);
-    }
-
-    if (stats) (void)cudaEventRecord(d.ev_t0, d.stream_comp);
-    if (cudaMemcpyAsync(d.d_x_i8[0], d.h_x_i8[0], x_i8_b, cudaMemcpyHostToDevice, d.stream_comp) != cudaSuccess) return false;
-    if (cudaMemcpyAsync(d.d_x_sc[0], d.h_x_sc[0], x_sc_b, cudaMemcpyHostToDevice, d.stream_comp) != cudaSuccess) return false;
-    if (stats) (void)cudaEventRecord(d.ev_t1, d.stream_comp);
-
-    d.launch_gu(lv, M, /*x_f16_ready=*/false, 0, d.stream_comp);
-    if (stats) (void)cudaEventRecord(d.ev_t15, d.stream_comp);
-    d.launch_down(lv, M, 0, d.H, 0, d.stream_comp, /*out_f16=*/false);
-    if (stats) (void)cudaEventRecord(d.ev_t2, d.stream_comp);
-
-    if (cudaMemcpyAsync(d.h_y_f32[0], d.d_y_f32[0], y_b, cudaMemcpyDeviceToHost, d.stream_comp) != cudaSuccess) return false;
-    if (stats) (void)cudaEventRecord(d.ev_t3, d.stream_comp);
-
-    if (cudaStreamSynchronize(d.stream_comp) != cudaSuccess) return false;
-    std::memcpy(host_y_f32, d.h_y_f32[0], y_b);
-    auto tw1 = std::chrono::steady_clock::now();
-
-    if (stats) {
-        float h2d = 0.f, gu = 0.f, dn = 0.f, comp = 0.f, d2h = 0.f;
-        (void)cudaEventElapsedTime(&h2d,  d.ev_t0, d.ev_t1);
-        (void)cudaEventElapsedTime(&gu,   d.ev_t1, d.ev_t15);
-        (void)cudaEventElapsedTime(&dn,   d.ev_t15, d.ev_t2);
-        (void)cudaEventElapsedTime(&comp, d.ev_t1, d.ev_t2);
-        (void)cudaEventElapsedTime(&d2h,  d.ev_t2, d.ev_t3);
-        stats->h2d_ms     = h2d;
-        stats->gu_ms      = gu;
-        stats->down_ms    = dn;
-        stats->compute_ms = comp;
-        stats->d2h_ms     = d2h;
-        stats->total_ms   = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
-    }
-    return true;
+    return run_layer_i8_batched(layer_idx, M, host_x_i8, host_x_sc,
+                                sc_row_major, /*out_f16=*/false, host_y_f32, stats);
 }
 
 bool CudaFfnEngine::run_layer_i8_out_f16(uint32_t layer_idx, int32_t M,
                                          const int8_t* host_x_i8, const float* host_x_sc,
                                          uint16_t* host_y_f16, LayerTimingStats* stats,
                                          bool sc_row_major) {
-    auto& d = *impl_;
-    if (!d.initialized || layer_idx >= d.num_layers || M < 1) return false;
-    if (M > d.max_batch) {
-        return run_layer_i8_batched(layer_idx, M, host_x_i8, host_x_sc,
-                                    sc_row_major, /*out_f16=*/true, host_y_f16, stats);
-    }
-    const auto& lv = d.layers[layer_idx];
-    const int32_t nb32 = d.H >> 5;
-
-    const size_t x_i8_b = static_cast<size_t>(M) * d.H * sizeof(int8_t);
-    const size_t x_sc_b = static_cast<size_t>(M) * nb32 * sizeof(float);
-    const size_t y_b    = static_cast<size_t>(M) * d.H * sizeof(uint16_t);
-
-    auto tw0 = std::chrono::steady_clock::now();
-    std::memcpy(d.h_x_i8[0], host_x_i8, x_i8_b);
-    if (sc_row_major && M > 1) {
-        float* dst_sc = d.h_x_sc[0];
-        for (int32_t r = 0; r < M; ++r) {
-            const float* srow = host_x_sc + static_cast<size_t>(r) * nb32;
-            for (int32_t blk = 0; blk < nb32; ++blk) {
-                dst_sc[static_cast<size_t>(blk) * M + r] = srow[blk];
-            }
-        }
-    } else {
-        std::memcpy(d.h_x_sc[0], host_x_sc, x_sc_b);
-    }
-
-    if (stats) (void)cudaEventRecord(d.ev_t0, d.stream_comp);
-    if (cudaMemcpyAsync(d.d_x_i8[0], d.h_x_i8[0], x_i8_b, cudaMemcpyHostToDevice, d.stream_comp) != cudaSuccess) return false;
-    if (cudaMemcpyAsync(d.d_x_sc[0], d.h_x_sc[0], x_sc_b, cudaMemcpyHostToDevice, d.stream_comp) != cudaSuccess) return false;
-    if (stats) (void)cudaEventRecord(d.ev_t1, d.stream_comp);
-
-    d.launch_gu(lv, M, /*x_f16_ready=*/false, 0, d.stream_comp);
-    d.launch_down(lv, M, 0, d.H, 0, d.stream_comp, /*out_f16=*/true);
-    if (stats) (void)cudaEventRecord(d.ev_t2, d.stream_comp);
-
-    if (cudaMemcpyAsync(d.h_y_f16[0], d.d_y_f16[0], y_b, cudaMemcpyDeviceToHost, d.stream_comp) != cudaSuccess) return false;
-    if (stats) (void)cudaEventRecord(d.ev_t3, d.stream_comp);
-
-    if (cudaStreamSynchronize(d.stream_comp) != cudaSuccess) return false;
-    std::memcpy(host_y_f16, d.h_y_f16[0], y_b);
-    auto tw1 = std::chrono::steady_clock::now();
-
-    if (stats) {
-        float h2d = 0.f, comp = 0.f, d2h = 0.f;
-        (void)cudaEventElapsedTime(&h2d,  d.ev_t0, d.ev_t1);
-        (void)cudaEventElapsedTime(&comp, d.ev_t1, d.ev_t2);
-        (void)cudaEventElapsedTime(&d2h,  d.ev_t2, d.ev_t3);
-        stats->h2d_ms     = h2d;
-        stats->compute_ms = comp;
-        stats->d2h_ms     = d2h;
-        stats->total_ms   = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
-    }
-    return true;
+    return run_layer_i8_batched(layer_idx, M, host_x_i8, host_x_sc,
+                                sc_row_major, /*out_f16=*/true, host_y_f16, stats);
 }
 
 bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
@@ -2386,31 +2238,49 @@ bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
                                          bool sc_row_major, bool out_f16,
                                          void* host_y, LayerTimingStats* stats) {
     auto& d = *impl_;
-    if (!d.initialized || layer_idx >= d.num_layers || M < 1) return false;
+    if (!d.initialized || layer_idx >= d.num_layers || M < 1 ||
+        !host_x_i8 || !host_x_sc || !host_y || !d.layers[layer_idx].uploaded) return false;
     const auto& lv = d.layers[layer_idx];
-    const int32_t nb32 = d.H >> 5;
     const size_t y_elem_bytes = out_f16 ? sizeof(uint16_t) : sizeof(float);
+    const auto tw0 = std::chrono::steady_clock::now();
+    if (stats) *stats = {};
 
-    auto stage_sc = [&](int s, int32_t m0, int32_t mc) {
-        float* dst = d.h_x_sc[s];
-        if (sc_row_major) {
-            // Transpose [mc, nb32] -> [nb32, mc] (~3 us for 64x208 on Zen 5, overlapped with GPU compute)
-            for (int32_t r = 0; r < mc; ++r) {
-                const float* srow = host_x_sc + static_cast<size_t>(m0 + r) * nb32;
-                for (int32_t blk = 0; blk < nb32; ++blk) {
-                    dst[static_cast<size_t>(blk) * mc + r] = srow[blk];
-                }
-            }
-        } else if (mc == M && m0 == 0) {
-            std::memcpy(dst, host_x_sc, static_cast<size_t>(nb32) * mc * sizeof(float));
-        } else {
-            for (int32_t blk = 0; blk < nb32; ++blk) {
-                std::memcpy(dst + static_cast<size_t>(blk) * mc,
-                            host_x_sc + static_cast<size_t>(blk) * M + m0,
-                            static_cast<size_t>(mc) * sizeof(float));
-            }
+    // A single chunk needs no cross-stream events or double buffering.
+    if (M <= d.max_batch) {
+        const I8RelayChunk chunk{M, d.H};
+        const bool keep_rows = chunk.stage(d.h_x_i8[0], host_x_i8, host_x_sc, M, 0, sc_row_major,
+                                           lv.qt_gate, lv.qt_up);
+        if (stats) (void)cudaEventRecord(d.ev_t0, d.stream_comp);
+        if (cudaMemcpyAsync(d.d_x_i8[0], d.h_x_i8[0], chunk.bytes(),
+                            cudaMemcpyHostToDevice, d.stream_comp) != cudaSuccess) return false;
+        if (stats) (void)cudaEventRecord(d.ev_t1, d.stream_comp);
+        d.launch_gu(lv, M, false, 0, d.stream_comp, keep_rows);
+        if (stats) (void)cudaEventRecord(d.ev_t15, d.stream_comp);
+        d.launch_down(lv, M, 0, d.stream_comp, out_f16);
+        if (stats) (void)cudaEventRecord(d.ev_t2, d.stream_comp);
+        void* pin = out_f16 ? static_cast<void*>(d.h_y_f16[0]) : d.h_y_f32[0];
+        const void* dev = out_f16 ? static_cast<const void*>(d.d_y_f16[0]) : d.d_y_f32[0];
+        const size_t y_b = chunk.elements() * y_elem_bytes;
+        if (cudaMemcpyAsync(pin, dev, y_b, cudaMemcpyDeviceToHost, d.stream_comp) != cudaSuccess) return false;
+        if (stats) (void)cudaEventRecord(d.ev_t3, d.stream_comp);
+        if (cudaStreamSynchronize(d.stream_comp) != cudaSuccess) return false;
+        std::memcpy(host_y, pin, y_b);
+        if (stats) {
+            stats->total_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tw0).count();
+            auto elapsed = [](cudaEvent_t begin, cudaEvent_t end) {
+                float ms = 0;
+                (void)cudaEventElapsedTime(&ms, begin, end);
+                return ms;
+            };
+            stats->h2d_ms = elapsed(d.ev_t0, d.ev_t1);
+            stats->gu_ms = elapsed(d.ev_t1, d.ev_t15);
+            stats->down_ms = elapsed(d.ev_t15, d.ev_t2);
+            stats->compute_ms = elapsed(d.ev_t1, d.ev_t2);
+            stats->d2h_ms = elapsed(d.ev_t2, d.ev_t3);
         }
-    };
+        return true;
+    }
 
     auto copy_out = [&](int s, int32_t m0, int32_t mc) {
         const size_t y_b = static_cast<size_t>(mc) * d.H * y_elem_bytes;
@@ -2419,45 +2289,38 @@ bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
         std::memcpy(dst, src, y_b);
     };
 
-    auto tw0 = std::chrono::steady_clock::now();
-    const int32_t nchunks = (M + d.max_batch - 1) / d.max_batch;
-
-    struct PendingChunk {
-        int32_t m0{0};
-        int32_t mc{0};
-        bool    active{false};
-    };
-    PendingChunk slot_state[2]{};
+    const int32_t nchunks = 1 + (M - 1) / d.max_batch;
 
     for (int32_t ci = 0; ci < nchunks; ++ci) {
         const int s = ci & 1;
         const int32_t m0 = ci * d.max_batch;
         const int32_t mc = std::min(d.max_batch, M - m0);
 
-        // Wait for chunk (ci - 2) on slot s to finish D2H before reusing slot s buffers.
-        if (slot_state[s].active) {
-            if (cudaEventSynchronize(d.ev_d2h_done[s]) != cudaSuccess) return false;
-            copy_out(s, slot_state[s].m0, slot_state[s].mc);
-            slot_state[s].active = false;
-        }
+        // The previous compute consumed both input arrays. Its return copy
+        // uses separate buffers, so H2D(ci) can overlap D2H(ci - 2).
+        if (ci >= 2 && cudaEventSynchronize(d.ev_comp_done[s]) != cudaSuccess) return false;
 
-        const size_t x_i8_b = static_cast<size_t>(mc) * d.H * sizeof(int8_t);
-        const size_t x_sc_b = static_cast<size_t>(mc) * nb32 * sizeof(float);
-        const size_t y_b    = static_cast<size_t>(mc) * d.H * y_elem_bytes;
+        const I8RelayChunk chunk{mc, d.H};
+        const bool keep_rows = chunk.stage(d.h_x_i8[s], host_x_i8, host_x_sc, M, m0, sc_row_major,
+                                           lv.qt_gate, lv.qt_up);
+        const size_t y_b = chunk.elements() * y_elem_bytes;
 
-        std::memcpy(d.h_x_i8[s], host_x_i8 + static_cast<size_t>(m0) * d.H, x_i8_b);
-        stage_sc(s, m0, mc);
-
-        // Stage 1: H2D on stream_h2d
-        if (cudaMemcpyAsync(d.d_x_i8[s], d.h_x_i8[s], x_i8_b, cudaMemcpyHostToDevice, d.stream_h2d) != cudaSuccess) return false;
-        if (cudaMemcpyAsync(d.d_x_sc[s], d.h_x_sc[s], x_sc_b, cudaMemcpyHostToDevice, d.stream_h2d) != cudaSuccess) return false;
+        // Only live rows are transferred, including the short final chunk.
+        if (cudaMemcpyAsync(d.d_x_i8[s], d.h_x_i8[s], chunk.bytes(),
+                            cudaMemcpyHostToDevice, d.stream_h2d) != cudaSuccess) return false;
         if (cudaEventRecord(d.ev_h2d_done[s], d.stream_h2d) != cudaSuccess) return false;
 
         // Stage 2: Compute on stream_comp (strictly serialized across chunks on shared d_h)
         if (cudaStreamWaitEvent(d.stream_comp, d.ev_h2d_done[s], 0) != cudaSuccess) return false;
-        d.launch_gu(lv, mc, /*x_f16_ready=*/false, s, d.stream_comp);
-        d.launch_down(lv, mc, 0, d.H, s, d.stream_comp, out_f16);
+        d.launch_gu(lv, mc, /*x_f16_ready=*/false, s, d.stream_comp, keep_rows);
+        // Gate/up only touches shared intermediates. Down is the first
+        // writer to this output slot, so wait for its previous DMA here.
+        if (ci >= 2 && cudaEventSynchronize(d.ev_d2h_done[s]) != cudaSuccess) return false;
+        d.launch_down(lv, mc, s, d.stream_comp, out_f16);
         if (cudaEventRecord(d.ev_comp_done[s], d.stream_comp) != cudaSuccess) return false;
+        // Finish reading the pinned output before scheduling its overwrite.
+        // All chunks preceding the final one have exactly max_batch rows.
+        if (ci >= 2) copy_out(s, (ci - 2) * d.max_batch, d.max_batch);
 
         // Stage 3: D2H on stream_d2h (overlapped with next chunk's Compute + H2D!)
         if (cudaStreamWaitEvent(d.stream_d2h, d.ev_comp_done[s], 0) != cudaSuccess) return false;
@@ -2467,19 +2330,14 @@ bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
             if (cudaMemcpyAsync(d.h_y_f32[s], d.d_y_f32[s], y_b, cudaMemcpyDeviceToHost, d.stream_d2h) != cudaSuccess) return false;
         }
         if (cudaEventRecord(d.ev_d2h_done[s], d.stream_d2h) != cudaSuccess) return false;
-
-        slot_state[s] = {m0, mc, true};
     }
 
-    // Drain up to 2 in-flight chunks in completion order
-    const int first_drain = (nchunks >= 2) ? ((nchunks - 2) & 1) : ((nchunks - 1) & 1);
-    for (int k = 0; k < 2; ++k) {
-        const int s = (first_drain + k) & 1;
-        if (slot_state[s].active) {
-            if (cudaEventSynchronize(d.ev_d2h_done[s]) != cudaSuccess) return false;
-            copy_out(s, slot_state[s].m0, slot_state[s].mc);
-            slot_state[s].active = false;
-        }
+    // The single-chunk case returned above. Drain the two live chunks.
+    for (int ci = nchunks - 2; ci < nchunks; ++ci) {
+        const int s = ci & 1;
+        const int first = ci * d.max_batch;
+        if (cudaEventSynchronize(d.ev_d2h_done[s]) != cudaSuccess) return false;
+        copy_out(s, first, std::min(d.max_batch, M - first));
     }
 
     auto tw1 = std::chrono::steady_clock::now();
@@ -2530,10 +2388,10 @@ bool CudaFfnEngine::run_layer_f16(uint32_t layer_idx, int32_t M,
         if (need_x_i8) {
             quantize_f16_to_i8_sm86_kernel<<<dim3(static_cast<uint32_t>((nb32 + 3) / 4), static_cast<uint32_t>(mc)),
                                              dim3(32, 4), 0, d.stream_comp>>>(
-                d.d_x_f16[s], d.d_x_i8[s], d.d_x_sc[s], mc, d.H);
+                d.d_x_f16[s], d.d_x_i8[s], d.device_scales(s, mc), mc, d.H);
         }
         d.launch_gu(lv, mc, /*x_f16_ready=*/true, s, d.stream_comp);
-        d.launch_down(lv, mc, 0, d.H, s, d.stream_comp);
+        d.launch_down(lv, mc, s, d.stream_comp);
         if (cudaEventRecord(d.ev_comp_done[s], d.stream_comp) != cudaSuccess) return false;
 
         if (cudaStreamWaitEvent(d.stream_d2h, d.ev_comp_done[s], 0) != cudaSuccess) return false;
@@ -2565,7 +2423,11 @@ bool CudaFfnEngine::run_layer_f16(uint32_t layer_idx, int32_t M,
 }
 
 int8_t*   CudaFfnEngine::pinned_x_i8() noexcept  { return impl_->h_x_i8[0]; }
-float*    CudaFfnEngine::pinned_x_sc() noexcept  { return impl_->h_x_sc[0]; }
+float* CudaFfnEngine::pinned_x_sc() noexcept {
+    // The pinned API exposes stable pointers before the caller supplies M.
+    if (!impl_->h_x_i8[0]) return nullptr;
+    return I8RelayChunk{impl_->max_batch, impl_->H}.scales(impl_->h_x_i8[0]);
+}
 uint16_t* CudaFfnEngine::pinned_x_f16() noexcept { return impl_->h_x_f16[0]; }
 float*    CudaFfnEngine::pinned_y_f32() noexcept { return impl_->h_y_f32[0]; }
 uint16_t* CudaFfnEngine::pinned_y_f16() noexcept { return impl_->h_y_f16[0]; }

@@ -2,10 +2,14 @@
 #include "glimmer_kfd_pipeline.hpp"
 #include "kfd_tree.hpp"
 #include "../glimmer/glimmer_chat_template.hpp"
+#include "../glimmer/glimmer_q6k_bytes.hpp"
 #include "hsaco_elf_loader.hpp"
 #include "kfd_driver.hpp"
 #include "kfd_ioctl_abi.hpp"
 #include "kfd_pf64_prefill.hpp"
+#include "kfd_model_contract.hpp"
+#include "kfd_hetero_2gpu.hpp"
+#include "cuda_ffn_relay.hpp"
 #include "kfd_sdma_pipeline.hpp"
 #include "pm4_ib_engine.hpp"
 #include "sdma_v6_engine.hpp"
@@ -512,7 +516,232 @@ static void test_muse_reasoning_guard() {
     }
 }
 
+static void test_board_vram_budget() {
+    constexpr uint64_t mib = 1ull << 20;
+    constexpr uint64_t cap = 15872 * mib;
+    KFD_CHECK(available_vram_budget(cap, 0) == cap);
+    KFD_CHECK(available_vram_budget(cap, cap) == 0);
+    KFD_CHECK(available_vram_budget(cap, cap + mib) == 0);
+    const auto room = available_vram_budget(cap, 1200 * mib);
+    KFD_CHECK(room == 14672 * mib);
+    const auto plan = [room](uint32_t blocks) {
+        return hetero::HeteroSplitPlan::compute(19968, blocks, true, 11826 * mib,
+                                               7059 * mib, room, 12000 * mib);
+    };
+    const auto automatic = plan(0);
+    KFD_CHECK(automatic.enabled && automatic.split_blocks == 30);
+    KFD_CHECK(!plan(22).enabled && !plan(29).enabled);
+    KFD_CHECK(plan(30).enabled && plan(30).split_blocks == 30);
+}
+
+static void test_q6k_bytes() {
+    // Walk every low/high byte combination with different neighbours.
+    // Each output byte must be a signed code in [-32, 31].
+    for (uint32_t i = 0; i < 65536; ++i) {
+        const auto lo = (i & 255u) * 0x01010101u ^ 0xb4ef008au;
+        const auto hi = (i >> 8) * 0x01010101u ^ 0xff02937cu;
+        for (unsigned group = 0; group < 4; ++group) {
+            const unsigned l = group < 2 ? 0 : 4;
+            const unsigned h = group * 2;
+            const auto packed = strata::glimmer::unpack_q6k_bytes(lo, hi, l, h);
+            for (unsigned k = 0; k < 32; k += 8) {
+                const int low = (lo >> (k + l)) & 15;
+                const int high = (hi >> (k + h)) & 3;
+                KFD_CHECK(static_cast<int8_t>(packed >> k) == low + 16 * high - 32);
+            }
+        }
+    }
+}
+
+static void test_ffn_down_inputs() {
+    KFD_CHECK(!needs_iq3_input(12u, 13u));
+    KFD_CHECK(!needs_iq3_input(12u, 13u, 14u, 12u));
+    for (auto iq : {18u, 21u}) {
+        KFD_CHECK(needs_iq3_input(iq, 12u));
+        KFD_CHECK(needs_iq3_input(12u, iq));
+        KFD_CHECK(needs_iq3_input(12u, 13u, iq, 14u));
+        KFD_CHECK(needs_iq3_input(12u, 13u, 14u, iq));
+    }
+    constexpr uint64_t fp16 = 0x1000, gate = 0x2000, up = 0x3000;
+    for (auto qt : {12u, 13u, 14u, 18u, 21u}) {
+        const bool packed = qt == 18u || qt == 21u;
+        for (bool fused_iq3 : {false, true}) {
+            const auto out = ffn_down_inputs(qt, fused_iq3, fp16, gate, up);
+            KFD_CHECK(out.f16 == ((packed && fused_iq3) ? 0u : fp16));
+            KFD_CHECK(out.i8 == (packed ? gate : 0u));
+            KFD_CHECK(out.scale == (packed ? up : 0u));
+            KFD_CHECK(out.needs_quantize() == (packed && !fused_iq3));
+        }
+    }
+}
+
+static void test_mma_outputs() {
+    using namespace cuda_ffn;
+    // One 128-thread CTA combines four adjacent m16n8 fragments. Check
+    // every tail, including a second CTA along M, against scalar stores.
+    for (int mt : {1, 2, 4}) {
+        for (int m = 1; m <= 16 * mt + 1; ++m) {
+            constexpr int n = 256;
+            std::vector<int> hits(m * n);
+            for (int base = 0; base < m; base += 16 * mt)
+                for (int x = 0; x < n / 32; ++x)
+                    for (int tid = 0; tid < 128; ++tid)
+                        for (int part = 0; part < mt; ++part)
+                            for (int half = 0; half < 2; ++half) {
+                                const int row = base + MmaOutput::row(tid, part, half);
+                                const int col = x * 32 + MmaOutput::column(tid);
+                                KFD_CHECK(row == base + part * 16 + (tid % 32) / 4 + half * 8);
+                                KFD_CHECK(col == x * 32 + (tid / 32) * 8 + (tid % 4) * 2);
+                                if (row >= m) continue;
+                                ++hits[row * n + col];
+                                ++hits[row * n + col + 1];
+                            }
+            for (int count : hits) KFD_CHECK(count == 1);
+        }
+    }
+    // Each 16-lane float2 transaction must visit all 32 banks once.
+    int tile[16][32]{};
+    for (int first = 0; first < 128; first += 16) {
+        bool banks[32]{};
+        for (int tid = first; tid < first + 16; ++tid) {
+            const int r = MmaOutput::row(tid, 0, 0);
+            const int c = MmaOutput::column(tid);
+            const int slot = MmaOutput::shared_column(r, c);
+            KFD_CHECK(slot >= 0 && slot < 32 && slot % 2 == 0);
+            for (int j = 0; j < 2; ++j) {
+                KFD_CHECK(!banks[slot + j]);
+                banks[slot + j] = true;
+                for (int row : {r, r + 8}) tile[row][slot + j] = row * 32 + c + j + 1;
+            }
+        }
+    }
+    for (int r = 0; r < 16; ++r)
+        for (int c = 0; c < 32; ++c)
+            KFD_CHECK(tile[r][MmaOutput::shared_column(r, c)] == r * 32 + c + 1);
+}
+
+static void test_hetero_relay() {
+    using namespace cuda_ffn;
+    hetero::GttHeteroSyncBlock sync{};
+    sync.release_remaining(3, 51);
+    for (int i = 0; i < 52; ++i) {
+        KFD_CHECK(sync.in_ready[i].seq == 0);
+        KFD_CHECK(sync.out_ready[i].seq == (i >= 3 && i < 51 ? 1u : 0u));
+    }
+    constexpr int h = 6656, blocks = h / 32;
+    for (int m : {1, 8, 16, 32, 64, 65, 113, 128, 512}) {
+        std::vector<int8_t> x(m * h);
+        std::vector<float> rm(m * blocks), bm(m * blocks);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = static_cast<int8_t>(i * 17 + i / h);
+        for (int r = 0; r < m; ++r)
+            for (int b = 0; b < blocks; ++b)
+                rm[r * blocks + b] = bm[b * m + r] = static_cast<float>(r * blocks + b + 1);
+        for (int start = 0; start < m; start += 64) {
+            const int mc = std::min(64, m - start);
+            const I8RelayChunk chunk{mc, h};
+            KFD_CHECK(chunk.bytes() == static_cast<size_t>(mc) * (h + blocks * 4));
+            for (bool row_major : {false, true}) {
+                for (auto [g, u] : {std::pair{12u, 13u}, {14u, 12u}, {18u, 21u}, {12u, 21u}, {18u, 13u}}) {
+                    std::vector<int8_t> buf(chunk.bytes() + 32, -1);
+                    const auto keep_rows = chunk.stage(buf.data(), x.data(), row_major ? rm.data() : bm.data(),
+                                                       m, start, row_major, g, u);
+                    KFD_CHECK(keep_rows == (row_major && g <= 14 && u <= 14));
+                    KFD_CHECK(!std::memcmp(buf.data(), x.data() + start * h, mc * h));
+                    const float* sc = chunk.scales(buf.data());
+                    KFD_CHECK((reinterpret_cast<uintptr_t>(sc) & 3u) == 0);
+                    for (int r = 0; r < mc; ++r)
+                        for (int b = 0; b < blocks; ++b)
+                            KFD_CHECK(sc[keep_rows ? r * blocks + b : b * mc + r] == bm[b * m + start + r]);
+                    for (size_t i = chunk.bytes(); i < buf.size(); ++i) KFD_CHECK(buf[i] == -1);
+                }
+            }
+        }
+    }
+    for (int pf : {16, 64, 512}) {
+        const auto layout = hetero::HeteroGttLayout::compute(h, 32, pf);
+        const uint64_t rows = std::max(32, pf);
+        for (int s = 0; s < 2; ++s) {
+            KFD_CHECK(layout.off_x_i8[s] + rows * h <= layout.off_x_sc[s]);
+            KFD_CHECK(layout.off_x_sc[s] + rows * blocks * sizeof(float) <= layout.off_y_f32[s]);
+            KFD_CHECK(layout.off_y_f16[s] == layout.off_y_f32[s]);
+            KFD_CHECK(layout.off_y_f32[s] + rows * h * sizeof(float) <=
+                      (s ? layout.total_bytes : layout.off_x_i8[1]));
+        }
+    }
+}
+
+static void test_split_upload() {
+    using namespace hetero;
+    constexpr uint64_t dims[] = {1024, 8};
+    constexpr uint64_t transposed[] = {8, 1024};
+    for (auto qt : {12u, 13u, 14u, 18u, 21u}) {
+        const auto block = ggml_raw_block_bytes(qt);
+        const auto bytes = block * 4 * 8;
+        KFD_CHECK(valid_split_weight(dims, bytes, qt, 8, 1024));
+        KFD_CHECK(!valid_split_weight(dims, bytes - block, qt, 8, 1024));
+        KFD_CHECK(!valid_split_weight(transposed, bytes, qt, 8, 1024));
+        std::vector<uint8_t> raw(bytes), amd, nv;
+        for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<uint8_t>(i * 13);
+        KFD_CHECK(slice_ffn_down_raw(raw.data(), qt, 8, 1024, 768, amd, nv));
+        std::vector<uint8_t> part(nv.size());
+        cuda_ffn::copy_weight_rows(part.data(), raw.data() + 3 * block, 8, block, 4 * block);
+        KFD_CHECK(part == nv);
+        // Defer simulated DMA until slot reuse. Read the original slot
+        // then, so overwriting a pending transfer corrupts the comparison.
+        for (bool strided : {false, true}) {
+            const auto& expected = strided ? nv : raw;
+            const auto row = expected.size() / 8;
+            const auto* src = raw.data() + (strided ? 3 * block : 0);
+            for (const auto capacity : {row, row * 3 + 1, row * 8}) {
+                std::vector<uint8_t> slots(2 * capacity), result(expected.size());
+                struct Pending { const uint8_t* ptr; size_t offset, bytes; };
+                Pending pending[2]{};
+                size_t sent = 0, waits = 0;
+                auto consume = [&](int s) {
+                    auto& transfer = pending[s];
+                    KFD_CHECK(transfer.ptr && transfer.bytes <= capacity);
+                    std::memcpy(result.data() + transfer.offset, transfer.ptr, transfer.bytes);
+                    transfer = {};
+                    return true;
+                };
+                auto submit = [&](int s, const uint8_t* data, size_t offset, size_t bytes) {
+                    KFD_CHECK(s == static_cast<int>(sent++ % 2) && !pending[s].ptr);
+                    KFD_CHECK(data == slots.data() + s * capacity && bytes % row == 0);
+                    KFD_CHECK(offset + bytes <= result.size());
+                    pending[s] = {data, offset, bytes};
+                    return true;
+                };
+                KFD_CHECK(cuda_ffn::stage_weight_upload(slots.data(), capacity, src, 8, row,
+                    strided ? 4 * block : 0, [&](int s) { ++waits; return consume(s); }, submit));
+                KFD_CHECK(waits == (sent > 2 ? sent - 2 : 0));
+                for (int s : {0, 1}) if (pending[s].ptr) consume(s);
+                KFD_CHECK(result == expected);
+            }
+            std::vector<uint8_t> slots(2 * row);
+            int transfers = 0;
+            auto send = [&](int, const uint8_t*, size_t, size_t) { ++transfers; return true; };
+            KFD_CHECK(!cuda_ffn::stage_weight_upload(slots.data(), row, src, 8, row,
+                strided ? 4 * block : 0, [](int) { return false; }, send));
+            KFD_CHECK(transfers == 2);
+        }
+        std::vector<uint8_t> staged;
+        auto upload = [&](const uint8_t* data, uint64_t offset, uint64_t n) {
+            KFD_CHECK(offset == staged.size());
+            staged.insert(staged.end(), data, data + n);
+            return true;
+        };
+        KFD_CHECK(upload_weight_rows(upload, raw.data(), 0, 8, 3 * block, 4 * block));
+        KFD_CHECK(staged == amd);
+    }
+}
+
 int main() {
+    test_mma_outputs();
+    test_split_upload();
+    test_hetero_relay();
+    test_board_vram_budget();
+    test_q6k_bytes();
+    test_ffn_down_inputs();
     test_prompt_ring();
     using T = strata::glimmer::SpecialTokens;
     constexpr int32_t reply[]{12, T::kEom, 13, T::kEot, 14, T::kEos};

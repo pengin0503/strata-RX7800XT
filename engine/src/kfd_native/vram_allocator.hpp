@@ -75,6 +75,10 @@ enum class MemoryDomain : uint8_t {
     return cap;
 }
 
+[[nodiscard]] constexpr uint64_t available_vram_budget(uint64_t cap, uint64_t resident) noexcept {
+    return resident < cap ? cap - resident : 0;
+}
+
 [[nodiscard]] constexpr bool uses_vram(MemoryDomain domain) noexcept {
     return domain != MemoryDomain::GttCoherent;
 }

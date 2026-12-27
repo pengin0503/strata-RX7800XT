@@ -1844,6 +1844,45 @@ void test_df2_q8_0_to_bf16_dequant_contract() {
         KFD_CHECK(std::fabs(got - exp) <= 1e-6f);
     }
 }
+void test_df2_weight_layout() {
+    using Kind = Df2MatrixLayout::Kind;
+    using Upload = Df2MatrixLayout::Upload;
+    constexpr Df2MatrixLayout norm{1, 6656, Kind::F32};
+    constexpr Df2MatrixLayout base{4, 6656, Kind::F32};
+    constexpr uint64_t width[]{6656}, short_norm[]{6655}, grouped[]{6656, 2, 2};
+    KFD_CHECK(norm.upload(width, 0) == Upload::Direct);
+    KFD_CHECK(norm.upload(short_norm, 0) == Upload::Invalid);
+    KFD_CHECK(norm.upload(width, 30) == Upload::Invalid);
+    KFD_CHECK(base.upload(grouped, 0) == Upload::Direct);
+    KFD_CHECK(base.upload(width, 0) == Upload::Invalid);
+
+    constexpr Df2MatrixLayout selector{202048, 256, Kind::Codebook};
+    constexpr uint64_t full[]{256, 202048}, short_table[]{256, 202047}, transposed[]{202048, 256};
+    KFD_CHECK(selector.upload(full, 8) == Upload::ExpandBf16);
+    KFD_CHECK(selector.upload(full, 30) == Upload::Direct);
+    KFD_CHECK(selector.upload(full, 12) == Upload::Invalid);
+    // A missing row still leaves a whole number of Q8_0 blocks.
+    KFD_CHECK(selector.upload(short_table, 8) == Upload::Invalid);
+    KFD_CHECK(selector.upload(transposed, 30) == Upload::Invalid);
+
+    constexpr Df2MatrixLayout conv{1664, 6656, Kind::Projection};
+    constexpr uint64_t shape[]{6656, 1664};
+    KFD_CHECK(conv.upload(shape, 8) == Upload::Repack);
+    KFD_CHECK(conv.upload(shape, 12) == Upload::Repack);
+    KFD_CHECK(conv.upload(shape, 30) == Upload::Direct);
+    KFD_CHECK(conv.upload(shape, 1) == Upload::Invalid);
+    KFD_CHECK(conv.upload({}, 8) == Upload::Invalid);
+
+    constexpr Df2MatrixLayout ffn{19968, 6656};
+    constexpr uint64_t matrix[]{6656, 19968};
+    KFD_CHECK(ffn.upload(matrix, 30) == Upload::Invalid);
+    KFD_CHECK(ffn.upload(matrix, 14) == Upload::Invalid);
+    for (uint32_t gate : {8u, 12u}) {
+        KFD_CHECK(ffn.upload(matrix, gate) == Upload::Repack);
+        KFD_CHECK(ffn.upload(matrix, gate, gate) == Upload::Repack);
+        KFD_CHECK(ffn.upload(matrix, gate == 8u ? 12u : 8u, gate) == Upload::Invalid);
+    }
+}
 } // namespace
 
 int main() {
@@ -1878,6 +1917,7 @@ int main() {
     test_kfd_http_server_loopback_and_prefix_reuse();
     test_batch_jsonl_contract();
     test_df2_q8_0_to_bf16_dequant_contract();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (31/31, 0 HIP, 0 ROCr)\n";
+    test_df2_weight_layout();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (32/32, 0 HIP, 0 ROCr)\n";
     return 0;
 }

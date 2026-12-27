@@ -1,0 +1,96 @@
+# RX 7800 XT と RTX 3060 の FFN 転送を検証する
+
+PF128 と Q6_K の比較元は `0e927b8d1`。前回の CUDA 出力と読み込みの変更も含める場合は `BASE_REV=5bd37eb21`、転送経路全体なら `BASE_REV=01d8b7687` を指定する。**今回の変更後の速度と出力品質は未測定**。実機では PCIe Gen3 x4 の条件、モデルとドラフト、画面出力、分割数を揃える。既存の [実機記録](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261227) とクラウドでの検査結果は別々に扱う。
+
+## PF128 と Q6_K のオフライン検査
+
+RX の PF128 ではコンパイラの命令並べ替えを射影で 2 タイルごと、Gate・Up で 4 タイルごとに区切った。Clang 19 の gfx1101 出力で次の 10 本はすべてスクラッチ 0 B。LDS は各 16 KiB のままで、WMMA とブロック同期の命令数も変わらない。
+
+| 対象 | VGPR の変化 | 変更前のスクラッチ（B） |
+| --- | --- | --- |
+| Gate・Up（Q4/Q4、Q4/Q5、Q5/Q4、Q5/Q5） | 各 256 → 235、240、240、244 | 604、432、448、20 |
+| 射影 128 スレッド（Q4、Q5、Q6） | 各 256 → 175、180、189 | 64、76、148 |
+| 射影 256 スレッド（Q4、Q5、Q6） | 190 → 163、187 → 168、238 → 177 | 各 0 |
+
+RX の PF128 と RTX の Q6_K では 4 個の符号を 32 ビット単位で展開する。小さい RX タイルは従来の展開を維持する。CPU で上下の全バイト対 × 4 グループ × 4 位置を従来の式と照合した。CUDA 13.2 の sm_86 で Q6_K の 1 行、2〜16 行、17〜32 行、33〜64 行用カーネルはそれぞれ 66 → 66、92 → 69、120 → 120、140 → 140 レジスタ。実機では特に PF512 の Gate・Up と Down、Verify16、1 行のレイテンシを比較する。
+
+同じ順で CUDA バイナリの各カーネルの `.text` は 12,928 → 9,856 B、25,856 → 21,248 B、30,720 → 24,704 B、41,088 → 35,072 B。これは静的なコードサイズで、実行時間は別途測る。RX 側だけの差を切り分けるには `BASE_REV=8a26eeadd` を指定する。
+
+## RTX 側の変更と検証範囲
+
+- `ef740401d` で Gate と Up の積を FP16 で消費する場合はレジスタから 2 列ずつ直接出力する。INT8 で消費する場合は入力用の共有メモリを再利用し、16 行ごとに繰り返していたワープ間の受け渡しをまとめる。64 行のタイルでは最終入力の読み取り完了から出力までのブロック同期が FP16 で 8 → 0 回、INT8 で 8 → 2 回になる。
+- CUDA 13.2 の PTX で、64 行の Q6_K と IQ3_S の Down は出力形式ごとにストア命令が 16 → 8 個。FP16 は 32 ビット、FP32 は 2 要素のベクトルにまとめた。これは静的な命令数で、書き込むバイト数は同じ。sm_86 の全 59 カーネルでスピルは 0 B。IQ3_S の Down は 64 行で 100 → 94 レジスタ、共有メモリは 20,480 B のまま。
+- `8e0806517` で RTX の重み読み込み用の固定ホストメモリを 4 MiB × 2 にした。GPU への転送中に次の行を詰め、再利用前に CUDA イベントで完了を確認する。以前はテンソルの最大サイズに応じて確保し、分割数 20 の Q4_K で 18.28 MiB、Q6_K で 26.66 MiB 必要だった。小さい分割では 8 MiB を下回る場合もあった。転送回数が増えるため起動時間を比較する。新しい `repack=` は CPU のコピーも含むため、前後の比較には `load+repack+IB` を使う。
+- CPU テストでは部分タイルの全出力先、共有メモリの並び、転送完了を遅らせたバッファ再利用と失敗時の中断を確認する。実機ベンチの固定メモリ経路と本番経路は CUDA カーネルを共有する。計算自体の検査には CPU 参照値と変更前のリビジョンを併用する。
+
+## 転送量とメモリ
+
+- RTX に送る INT8 入力とスケールを連結し、64 行以下の各チャンクで H2D の発行を 2 回から 1 回にした。転送バイト数は同じ。52 層を通る Verify16 で 52 回、PF512 で 416 回の発行を省く。複数チャンクでは前の出力を戻す間に次の入力を転送できる。
+- 入力ミラーは従来どおり GTT に行優先で書く。Gate と Up がともに K 量子化ならそのまま RTX で読める。IQ3 を含む場合は CPU で 4×4 ブロックごとに転置する。GTT を CUDA に直接登録せず、通常の CUDA 固定メモリを経由する。
+- H=6656、PF512 で、使用しない FP16 入力と重複する戻り領域を各 2 スロットから除いた。GTT の必要量は計算上 26 MiB 減る。重みの読み込みも Down の各行から AMD と NVIDIA の転送バッファへ直接コピーする。
+- RX の次の射影が FP16 のみを読む場合に限り、RX 用の INT8 とスケールの書き込みを省く。全 52 層の 2 箇所とも該当する Verify16 なら論理書き込み量が 11.88 MiB 減る。RTX 向けミラーは保持する。
+
+## クラウドで再現できる検査
+
+```bash
+cmake -S engine/src/kfd_native -B build-kfd-native -DCMAKE_BUILD_TYPE=Release
+cmake --build build-kfd-native -j4 --target bench_hetero_relay test_kfd_native_cxx23 test_kfd_wave_abcd_ports
+./build-kfd-native/test_kfd_native_cxx23
+./build-kfd-native/test_kfd_wave_abcd_ports
+./build-kfd-native/bench_hetero_relay
+```
+
+Xeon Platinum 8573C、GCC 14.2、`-O3 -march=native`、1 コア固定。通常の RAM を繰り返し使い、順番を入れ替えて 3 回の予熱後に 9 回測定した。表はチャンクごとの中央値（µs）。GTT、PCIe、GPU の実行時間は含まない。
+
+| 行数 | 旧方式 | K 量子化 | IQ3 |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.065 | 0.066 | 0.067 |
+| 16 | 4.866 | 3.512 | 3.849 |
+| 32 | 9.688 | 6.346 | 7.653 |
+| 64 | 33.585 | 12.627 | 18.129 |
+
+CUDA 13.2 の sm_86 ビルドで 59 カーネルのスタックとスピルは 0 B。Clang 19 で生成した gfx1101 の 2 GPU 用正規化カーネル 6 本は各 29 VGPR、LDS 32,768 B、スクラッチ 0 B。ローカル INT8 を省く 3 本ではバイトストアとスケールのストアが消えた。`glimmer_dflash2_gfx1101.hip` 全体の厳格検査ではスクラッチ条件の違反が 66 件から 59 件に減ったが、まだ不合格。実機用には ROCm 10.2 で再ビルドし、厳格検査を通す。
+
+## 実機の比較手順
+
+リポジトリのルートで [環境変数とスワップ](KFD_RX7800XT.md#build) を確認し、CUDA 13.2 の `nvcc` も PATH に入れる。ヘッドレス時の上限は 15,872 MiB、RX から画面出力する場合は 15,360 MiB。モデルと同じ世代のドラフトを使い、`MODEL` と `DRAFT` に絶対パスを設定する。実行ファイルと HSACO は必ず同じリビジョンの組を使う。
+
+```bash
+BASE_TREE="$(mktemp -d)/base"
+OUT="$(mktemp -d)"
+git worktree add --detach "$BASE_TREE" "${BASE_REV:-0e927b8d1}"
+build_dual_kfd() {
+  cmake -S "$1/engine/src/kfd_native" -B "$1/build-dual" -DCMAKE_BUILD_TYPE=Release \
+    -DSTRATA_KFD_ENABLE_CUDA_SM86=ON -DSTRATA_BUILD_OFFLINE_HSACO=ON &&
+  cmake --build "$1/build-dual" -j4 --target strata-glimmer-kfd bench_cuda_ffn_sm86 glimmer_hsaco_offline
+}
+build_dual_kfd "$BASE_TREE" && build_dual_kfd "$PWD"
+```
+
+両方のビルドと厳格検査が通ったら、まず RTX 単体で代表的な Gate、Up、Down の組を検証する。下記の 20 は RTX 単体の例。Q4_K_M と IQ3_S でそれぞれ実行する。
+
+```bash
+./build-dual/bench_cuda_ffn_sm86 --self-test  # GPU・モデル不要。CPU の FP16 丸めを検査
+./build-dual/bench_cuda_ffn_sm86 -m "$MODEL" --split-blocks 20
+```
+
+CPU 参照値とのコサイン類似度（64 行まで、0.9999 以上）に加え、1、2、16、17、32、33、64、65、145、512 行で従来の分割転送と FP16・FP32 の出力がバイト単位で一致することを確認する。さらに全要素で FP32 出力を CPU で最近接偶数丸めした結果と FP16 出力を照合し、非有限値も失敗扱いにする。PF512 の時間はホスト上のコピーから最終チャンクの回収までを含む。
+
+```bash
+compare_dual_kfd() {
+  local tree="$1" dest="$2"
+  shift 2
+  python3 tools/kfd_unified_bench.py --binary "$tree/build-dual/strata-glimmer-kfd" \
+    --hsaco-dir "$tree/build-dual/hsaco" --model "$MODEL" --draft-model "$DRAFT" \
+    --gpu2 cuda --ffn-split-nv "${K:-0}" --card auto --ctx 4096 --dflash2 tree \
+    --variant prefill512 --include-wrap --max-vram-mib "$STRATA_HIP_SAFE_CAP_MIB" \
+    --output "$dest" "$@"
+}
+compare_dual_kfd "$BASE_TREE" "$OUT/base.json" &&
+compare_dual_kfd "$PWD" "$OUT/new.json" --baseline-json "$OUT/base.json" &&
+python3 tools/kfd_unified_bench.py --compare-ab "$OUT/base.json" "$OUT/new.json"
+```
+
+- 初回は自動分割。両方の `gpu2_plans` で分割数と Verify の戻り精度を照合し、以降は両方に収まる同じ分割数を `K` に指定する。別の出力先で順序を入れ替えて再測定する。両方に `--gpu2-fp32-d2h` を加えた比較も行う。
+- [判定基準](KFD_RX7800XT.md#interpret) に従い、出力ハッシュ、Needle 3/3、VRAM、スワップと意図しない SSD 退避 0 B、長文での安定性を確認する。このコマンドだけでは KLD は未測定。対応する 2 GPU の logits で KLD ≤ 0.006 を別途確認し、実測値を `tools/agy_kld_regression_guard.py` に渡す。
+- `--compare-ab` の GPU 消費エネルギーと出力トークン/J は、モデル読み込み、プリフィル、デコードを含むプロセス全体のボード電力から推定する。実行モード、入力、モデル、出力ハッシュが一致し、両方に計測値があるときだけ差分を表示する。GPU の分割数と精度は別途 `gpu2_plans` で照合する。

@@ -30,8 +30,8 @@ target_link_libraries(test_kfd_wave_abcd_ports PRIVATE strata_kfd_native)
 target_compile_options(test_kfd_native_cxx23 PRIVATE -UNDEBUG)
 target_compile_options(test_kfd_wave_abcd_ports PRIVATE -UNDEBUG)
 
-# Host-only request preparation and long-context cache benchmarks.
-foreach(bench IN ITEMS bench_host_pipeline bench_prefix_reuse)
+# Host-only request preparation, long-context cache and 2-GPU staging benchmarks.
+foreach(bench IN ITEMS bench_host_pipeline bench_prefix_reuse bench_hetero_relay)
   add_executable(${bench} EXCLUDE_FROM_ALL bench/${bench}.cpp)
   target_link_libraries(${bench} PRIVATE strata_kfd_native)
   target_include_directories(${bench} PRIVATE

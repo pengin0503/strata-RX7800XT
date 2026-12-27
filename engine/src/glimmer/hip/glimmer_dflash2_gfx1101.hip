@@ -31,6 +31,8 @@ static inline bool read_env_bool(const char* name, bool default_val) {
 #define GGML_COMMON_IMPL_HIP
 #endif
 #include "strata/quant/strata-quant-common.h"
+#include "../glimmer_q6k_bytes.hpp"
+#include "strata/gfx1101/quant_cvt.cuh"
 #include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 #include "glimmer_pf64_wave2_gfx1101.hpp"
 #include "glimmer_df2_draft_fused_gfx1101.hpp"
@@ -3410,7 +3412,7 @@ post_norm_res_next_norm_batched_f16_i8_vec4_1024_kernel(
 
   const int H4 = H >> 2;  // <= 2040 -> at most 2 float4 per thread for 1024 threads!
   __shared__ float s_red[32];
-  __shared__ alignas(16) float s_nr[8160];
+  alignas(16) __shared__ float s_nr[8160];
   float4* s_nr4 = reinterpret_cast<float4*>(s_nr);
 
   // Pass 1: Read sub once into registers (2 float4/thread max) and compute sum-of-squares.
@@ -3497,7 +3499,9 @@ post_norm_res_next_norm_batched_f16_i8_vec4_1024_kernel(
   }
 }
 
-template <int SplitK>
+// Keep the same reduction tree for K-quant consumers. Compiling out the
+// packed epilogue removes the warp max, conversion and both output stores.
+template <int SplitK, bool Pack>
 __global__ void __launch_bounds__(1024, 1)
 post_norm_res_next_norm_batched_f16_i8_splitk_kernel(
     float* __restrict__ res,
@@ -3526,7 +3530,7 @@ post_norm_res_next_norm_batched_f16_i8_splitk_kernel(
   const int H4 = H >> 2;
   const size_t split_stride4 = (static_cast<size_t>(M) * static_cast<size_t>(H)) >> 2;
   __shared__ float s_red[32];
-  __shared__ alignas(16) float s_nr[8160];
+  alignas(16) __shared__ float s_nr[8160];
   float4* s_nr4 = reinterpret_cast<float4*>(s_nr);
 
   float4 sv0 = {0.f, 0.f, 0.f, 0.f};
@@ -3610,6 +3614,7 @@ post_norm_res_next_norm_batched_f16_i8_splitk_kernel(
       n16[idx] = __half_as_ushort(yh);
       yf = __half2float(yh);
     }
+    if constexpr (!Pack) continue;
     const float amax = warp_max32(fabsf(yf));
     const float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
     const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -3620,10 +3625,19 @@ post_norm_res_next_norm_batched_f16_i8_splitk_kernel(
   }
 }
 
-template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<2>(
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<2, true>(
     float*, const float*, const float*, const float*, float*, uint16_t*, int8_t*, float*,
     int, int, float, float);
-template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<4>(
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<4, true>(
+    float*, const float*, const float*, const float*, float*, uint16_t*, int8_t*, float*,
+    int, int, float, float);
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<1, false>(
+    float*, const float*, const float*, const float*, float*, uint16_t*, int8_t*, float*,
+    int, int, float, float);
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<2, false>(
+    float*, const float*, const float*, const float*, float*, uint16_t*, int8_t*, float*,
+    int, int, float, float);
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<4, false>(
     float*, const float*, const float*, const float*, float*, uint16_t*, int8_t*, float*,
     int, int, float, float);
 
@@ -3631,7 +3645,9 @@ template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<4>
 //   - Optional ext_sub_f32 / ext_sub_f16: adds RTX 3060 FFN partial sum from GttCoherent in registers.
 //   - Optional mirror_q8 / mirror_scale: mirrors quantized next-layer FFN input to GttCoherent in-pass.
 //   - Zero extra kernel launches, zero extra barriers, 0 B flat-scratch.
-template <int SplitK>
+// PackLocal controls only the RX consumer. The RTX mirror still uses the
+// original FP16 round trip, per-block quantization and coalesced writes.
+template <int SplitK, bool PackLocal>
 __global__ void __launch_bounds__(1024, 1)
 post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel(
     float* __restrict__ res,
@@ -3668,7 +3684,7 @@ post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel(
   const int H4 = H >> 2;
   const size_t split_stride4 = (static_cast<size_t>(M) * static_cast<size_t>(H)) >> 2;
   __shared__ float s_red[32];
-  __shared__ alignas(16) float s_nr[8160];
+  alignas(16) __shared__ float s_nr[8160];
   float4* s_nr4 = reinterpret_cast<float4*>(s_nr);
 
   auto add_ext = [&](float4& sv, int i4) {
@@ -3771,16 +3787,19 @@ post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel(
       n16[idx] = __half_as_ushort(yh);
       yf = __half2float(yh);
     }
+    if constexpr (!PackLocal) {
+      if (!mq8 && !mirror_scale) continue;
+    }
     const float amax = warp_max32(fabsf(yf));
     const float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
     const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     int q = __float2int_rn(yf * id);
     q = q < -127 ? -127 : (q > 127 ? 127 : q);
     const int8_t q8 = static_cast<int8_t>(q);
-    nq8[idx] = q8;
+    if constexpr (PackLocal) nq8[idx] = q8;
     if (mq8) my_q[it_q] = static_cast<uint8_t>(q8);
     if (lane == 0) {
-      norm_scale[static_cast<size_t>(blk) * M + m] = d;
+      if constexpr (PackLocal) norm_scale[static_cast<size_t>(blk) * M + m] = d;
       if (mirror_scale) s_nr[H + blk] = d;
     }
   }
@@ -3807,13 +3826,23 @@ post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel(
   }
 }
 
-template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<1>(
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<1, true>(
     float*, const float*, const float*, const uint16_t*, const float*, const float*,
     float*, uint16_t*, int8_t*, float*, int8_t*, float*, int, int, float, float);
-template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<2>(
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<2, true>(
     float*, const float*, const float*, const uint16_t*, const float*, const float*,
     float*, uint16_t*, int8_t*, float*, int8_t*, float*, int, int, float, float);
-template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<4>(
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<4, true>(
+    float*, const float*, const float*, const uint16_t*, const float*, const float*,
+    float*, uint16_t*, int8_t*, float*, int8_t*, float*, int, int, float, float);
+
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<1, false>(
+    float*, const float*, const float*, const uint16_t*, const float*, const float*,
+    float*, uint16_t*, int8_t*, float*, int8_t*, float*, int, int, float, float);
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<2, false>(
+    float*, const float*, const float*, const uint16_t*, const float*, const float*,
+    float*, uint16_t*, int8_t*, float*, int8_t*, float*, int, int, float, float);
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<4, false>(
     float*, const float*, const float*, const uint16_t*, const float*, const float*,
     float*, uint16_t*, int8_t*, float*, int8_t*, float*, int, int, float, float);
 
@@ -13180,7 +13209,8 @@ glimmer_wmma_iq3s_i8_fused_gu_silu_kernel(
       const int gm = m_base + vg * 2 + is_hi;
       if (gm < M) {
         const float g = acc_g[vg];
-        const float v = (g / (1.0f + exp2f(-g * 1.44269504088896340736f))) * acc_u[vg];
+        const float v = XxsGate ? glimmer_silu_mul_exp2(g, acc_u[vg])
+                                : (g / (1.0f + exp2f(-g * kLog2E))) * acc_u[vg];
         const size_t idx = static_cast<size_t>(gm) * N + n_row;
         if (out_f32) out_f32[idx] = v;
         if (out_f16) out_f16[idx] = __half_as_ushort(__float2half(v));
@@ -14414,6 +14444,26 @@ __device__ __forceinline__ half16_t dequant_q6k_16_u4(
   return out;
 }
 
+// PF128 has runtime plane shifts. Unpack four codes per shift here, but
+// keep the scalar form for unrolled groups where the shifts fold away.
+__device__ __forceinline__ half16_t dequant_q6k_pf128_u4(
+    uint4 ql16, uint4 qh16, float ds, int ql_shift, int qh_shift) {
+  const uint32_t lo[4] = {ql16.x, ql16.y, ql16.z, ql16.w};
+  const uint32_t hi[4] = {qh16.x, qh16.y, qh16.z, qh16.w};
+  half16_t out;
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    uint32_t codes = strata::glimmer::unpack_q6k_bytes(lo[w], hi[w], ql_shift, qh_shift);
+    asm("" : "+v"(codes));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const auto q = static_cast<int8_t>(codes >> (8 * j));
+      out[4 * w + j] = static_cast<_Float16>(ds * static_cast<float>(q));
+    }
+  }
+  return out;
+}
+
 template <int MTILE = 1>
 __global__ void __launch_bounds__(128) gemm_wmma_q5k_tile16_f16_kernel(
     const uint8_t* __restrict__ W,
@@ -14574,7 +14624,9 @@ __global__ void __launch_bounds__(128) gemm_wmma_q5k_tile16_f16_kernel(
   }
 }
 
-// Wave 25: Q4_K / Q5_K 128-row PF128 WMMA (Threads=256 uses BK=128 32 KiB LDS to halve barriers 4->2/kb; 0 B scratch)
+// Q4_K/Q5_K/Q6_K PF128: both block sizes use BK=64 and 16 KiB LDS.
+// Limit scheduling to two row tiles at a time so eight sets of LDS
+// fragments do not overlap in registers. These are compiler fences only.
 template <int Threads = 128>
 __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q4k_tile16_pf128_kernel(
     const uint8_t* __restrict__ W,
@@ -14585,7 +14637,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q4k
   constexpr int Rows = 128;
   constexpr int MT = Rows / 16;  // 8
   constexpr int BK = 64;
-  constexpr int JPerPart = 1;  // 2 for 256t (32 KiB LDS), 1 for 128t (16 KiB LDS)
+  constexpr int JPerPart = 1;
   const int tid = static_cast<int>(threadIdx.x);
   const int wave = tid >> 5;
   const int lane = tid & 31;
@@ -14608,7 +14660,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q4k
   for (int kb = 0; kb < nb; ++kb) {
     const uint8_t* tile = grp_valid ? (w_grp + static_cast<size_t>(kb) * 2304ULL) : nullptr;
     float d = 0.0f, dmin = 0.0f;
-    uint32_t sc_lo = 0u, sc_hi = 0u, m_lo = 0u, m_hi = 0u;
+    strata::gfx1101::cvt::QkScaleMinWords meta{};
     const uint4* qs_arr = nullptr;
     if (grp_valid) {
       const uint32_t dm_u32 = reinterpret_cast<const uint32_t*>(tile)[lane16];
@@ -14618,22 +14670,8 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q4k
       d = isfinite(d_raw) ? d_raw : 0.0f;
       dmin = isfinite(dmin_raw) ? dmin_raw : 0.0f;
       const uint32_t* sc_arr = reinterpret_cast<const uint32_t*>(tile + 64);
-      uint32_t sc_u32[3] = {sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]};
-      const uint8_t* sc_ptr = reinterpret_cast<const uint8_t*>(sc_u32);
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        uint8_t s, mn;
-        get_scale_min_k4(j, sc_ptr, s, mn);
-        sc_lo |= static_cast<uint32_t>(s) << (j * 8);
-        m_lo  |= static_cast<uint32_t>(mn) << (j * 8);
-      }
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        uint8_t s, mn;
-        get_scale_min_k4(4 + j, sc_ptr, s, mn);
-        sc_hi |= static_cast<uint32_t>(s) << (j * 8);
-        m_hi  |= static_cast<uint32_t>(mn) << (j * 8);
-      }
+      meta = strata::gfx1101::cvt::qk_unpack_scale_min_words(
+          sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]);
       qs_arr = reinterpret_cast<const uint4*>(tile + 256);
     }
 
@@ -14646,8 +14684,8 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q4k
           const int j64 = part * JPerPart + js;
           const int k_col = js * 8;
           const uint4 q16 = qs_arr[j64 * 32 + lane];
-          const uint32_t sc_w = (j64 < 2) ? sc_lo : sc_hi;
-          const uint32_t m_w  = (j64 < 2) ? m_lo  : m_hi;
+          const uint32_t sc_w = (j64 < 2) ? meta.sc_lo : meta.sc_hi;
+          const uint32_t m_w  = (j64 < 2) ? meta.m_lo  : meta.m_hi;
           const int sh = (j64 & 1) * 16;
           const uint8_t sc0 = static_cast<uint8_t>((sc_w >> sh) & 0xFFu);
           const uint8_t sc1 = static_cast<uint8_t>((sc_w >> (sh + 8)) & 0xFFu);
@@ -14665,6 +14703,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q4k
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[mt]);
               const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, k_col + 2);
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[mt]);
+              if ((mt & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
           }
           {
@@ -14679,6 +14718,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q4k
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[mt]);
               const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, k_col + 6);
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[mt]);
+              if ((mt & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
           }
         }
@@ -14735,7 +14775,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q5k
   for (int kb = 0; kb < nb; ++kb) {
     const uint8_t* tile = grp_valid ? (w_grp + static_cast<size_t>(kb) * 2816ULL) : nullptr;
     float d = 0.0f, dmin = 0.0f;
-    uint32_t sc_lo = 0u, sc_hi = 0u, m_lo = 0u, m_hi = 0u;
+    strata::gfx1101::cvt::QkScaleMinWords meta{};
     uint4 qh_u4 = {0u, 0u, 0u, 0u};
     const uint4* qs_arr = nullptr;
     if (grp_valid) {
@@ -14746,22 +14786,8 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q5k
       d = isfinite(d_raw) ? d_raw : 0.0f;
       dmin = isfinite(dmin_raw) ? dmin_raw : 0.0f;
       const uint32_t* sc_arr = reinterpret_cast<const uint32_t*>(tile + 64);
-      uint32_t sc_u32[3] = {sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]};
-      const uint8_t* sc_ptr = reinterpret_cast<const uint8_t*>(sc_u32);
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        uint8_t s, mn;
-        get_scale_min_k4(j, sc_ptr, s, mn);
-        sc_lo |= static_cast<uint32_t>(s) << (j * 8);
-        m_lo  |= static_cast<uint32_t>(mn) << (j * 8);
-      }
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        uint8_t s, mn;
-        get_scale_min_k4(4 + j, sc_ptr, s, mn);
-        sc_hi |= static_cast<uint32_t>(s) << (j * 8);
-        m_hi  |= static_cast<uint32_t>(mn) << (j * 8);
-      }
+      meta = strata::gfx1101::cvt::qk_unpack_scale_min_words(
+          sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]);
       qh_u4 = reinterpret_cast<const uint4*>(tile + 256)[lane];
       qs_arr = reinterpret_cast<const uint4*>(tile + 768);
     }
@@ -14775,8 +14801,8 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q5k
           const int j64 = part * JPerPart + js;
           const int k_col = js * 8;
           const uint4 q16 = qs_arr[j64 * 32 + lane];
-          const uint32_t sc_w = (j64 < 2) ? sc_lo : sc_hi;
-          const uint32_t m_w  = (j64 < 2) ? m_lo  : m_hi;
+          const uint32_t sc_w = (j64 < 2) ? meta.sc_lo : meta.sc_hi;
+          const uint32_t m_w  = (j64 < 2) ? meta.m_lo  : meta.m_hi;
           const int sh = (j64 & 1) * 16;
           const uint8_t sc0 = static_cast<uint8_t>((sc_w >> sh) & 0xFFu);
           const uint8_t sc1 = static_cast<uint8_t>((sc_w >> (sh + 8)) & 0xFFu);
@@ -14795,6 +14821,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q5k
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[mt]);
               const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, k_col + 2);
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[mt]);
+              if ((mt & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
           }
           {
@@ -14810,6 +14837,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q5k
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[mt]);
               const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, k_col + 6);
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[mt]);
+              if ((mt & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
           }
         }
@@ -14910,7 +14938,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q6k
           {
             const int qh_shift = sub64 ? 4 : 0;
             const int8_t sc_b = static_cast<int8_t>((sc_w >> (is_hi * 8)) & 0xFFu);
-            const half16_t b_own = dequant_q6k_16_u4(
+            const half16_t b_own = dequant_q6k_pf128_u4(
                 ql0_u4, qh_u4, d * static_cast<float>(sc_b), ql_shift, qh_shift);
             const half16_t b_oth = shfl_xor16_half16(b_own);
             const half16_t b0 = is_hi ? b_oth : b_own;
@@ -14922,12 +14950,13 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q6k
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[mt]);
               const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, 2);
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[mt]);
+              if ((mt & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
           }
           {
             const int qh_shift = sub64 ? 6 : 2;
             const int8_t sc_b = static_cast<int8_t>((sc_w >> (16 + is_hi * 8)) & 0xFFu);
-            const half16_t b_own = dequant_q6k_16_u4(
+            const half16_t b_own = dequant_q6k_pf128_u4(
                 ql1_u4, qh_u4, d * static_cast<float>(sc_b), ql_shift, qh_shift);
             const half16_t b_oth = shfl_xor16_half16(b_own);
             const half16_t b0 = is_hi ? b_oth : b_own;
@@ -14939,6 +14968,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q6k
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[mt]);
               const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, 6);
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[mt]);
+              if ((mt & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
           }
         }
@@ -14970,6 +15000,8 @@ template __global__ void gemm_wmma_q6k_tile16_pf128_kernel<256>(
 // Wave 26 (2-GPU Q4_K_M Prefill): 128-row PF128 Fused Q4_K/Q5_K Gate + Up + SiLU WMMA
 // 16,384 B LDS (s_X[128][64] only, zero grid LUTs), single X staging shared by Gate and Up,
 // eliminates d_ffn_gate/d_ffn_up FP32 HBM round-trips and separate silu_mul launch.
+// Separate the two weight decodes, then schedule four row tiles per
+// group. The shared X fragment feeds both accumulators in this variant.
 template <bool GateQ5, bool UpQ5, int Threads = 256>
 __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_kernel(
     const uint8_t* __restrict__ Wg,
@@ -15012,8 +15044,8 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_k
     const uint8_t* tg = grp_valid ? (wg_grp + static_cast<size_t>(kb) * kTileBytesG) : nullptr;
     const uint8_t* tu = grp_valid ? (wu_grp + static_cast<size_t>(kb) * kTileBytesU) : nullptr;
     float dg = 0.0f, dming = 0.0f, du = 0.0f, dminu = 0.0f;
-    uint32_t scg_lo = 0u, scg_hi = 0u, mg_lo = 0u, mg_hi = 0u;
-    uint32_t scu_lo = 0u, scu_hi = 0u, mu_lo = 0u, mu_hi = 0u;
+    strata::gfx1101::cvt::QkScaleMinWords gate_meta{};
+    strata::gfx1101::cvt::QkScaleMinWords up_meta{};
     uint4 qhg_u4 = {0u, 0u, 0u, 0u};
     uint4 qhu_u4 = {0u, 0u, 0u, 0u};
     const uint4* qsg_arr = nullptr;
@@ -15028,22 +15060,8 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_k
         dg = isfinite(d_raw) ? d_raw : 0.0f;
         dming = isfinite(dmin_raw) ? dmin_raw : 0.0f;
         const uint32_t* sc_arr = reinterpret_cast<const uint32_t*>(tg + 64);
-        uint32_t sc_u32[3] = {sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]};
-        const uint8_t* sc_ptr = reinterpret_cast<const uint8_t*>(sc_u32);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          uint8_t s, mn;
-          get_scale_min_k4(j, sc_ptr, s, mn);
-          scg_lo |= static_cast<uint32_t>(s) << (j * 8);
-          mg_lo  |= static_cast<uint32_t>(mn) << (j * 8);
-        }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          uint8_t s, mn;
-          get_scale_min_k4(4 + j, sc_ptr, s, mn);
-          scg_hi |= static_cast<uint32_t>(s) << (j * 8);
-          mg_hi  |= static_cast<uint32_t>(mn) << (j * 8);
-        }
+        gate_meta = strata::gfx1101::cvt::qk_unpack_scale_min_words(
+            sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]);
         if constexpr (GateQ5) {
           qhg_u4 = reinterpret_cast<const uint4*>(tg + 256)[lane];
           qsg_arr = reinterpret_cast<const uint4*>(tg + 768);
@@ -15059,22 +15077,8 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_k
         du = isfinite(d_raw) ? d_raw : 0.0f;
         dminu = isfinite(dmin_raw) ? dmin_raw : 0.0f;
         const uint32_t* sc_arr = reinterpret_cast<const uint32_t*>(tu + 64);
-        uint32_t sc_u32[3] = {sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]};
-        const uint8_t* sc_ptr = reinterpret_cast<const uint8_t*>(sc_u32);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          uint8_t s, mn;
-          get_scale_min_k4(j, sc_ptr, s, mn);
-          scu_lo |= static_cast<uint32_t>(s) << (j * 8);
-          mu_lo  |= static_cast<uint32_t>(mn) << (j * 8);
-        }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          uint8_t s, mn;
-          get_scale_min_k4(4 + j, sc_ptr, s, mn);
-          scu_hi |= static_cast<uint32_t>(s) << (j * 8);
-          mu_hi  |= static_cast<uint32_t>(mn) << (j * 8);
-        }
+        up_meta = strata::gfx1101::cvt::qk_unpack_scale_min_words(
+            sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]);
         if constexpr (UpQ5) {
           qhu_u4 = reinterpret_cast<const uint4*>(tu + 256)[lane];
           qsu_arr = reinterpret_cast<const uint4*>(tu + 768);
@@ -15091,10 +15095,10 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_k
         const int j64 = part;
         const uint4 qg16 = qsg_arr[j64 * 32 + lane];
         const uint4 qu16 = qsu_arr[j64 * 32 + lane];
-        const uint32_t scg_w = (j64 < 2) ? scg_lo : scg_hi;
-        const uint32_t mg_w  = (j64 < 2) ? mg_lo  : mg_hi;
-        const uint32_t scu_w = (j64 < 2) ? scu_lo : scu_hi;
-        const uint32_t mu_w  = (j64 < 2) ? mu_lo  : mu_hi;
+        const uint32_t scg_w = (j64 < 2) ? gate_meta.sc_lo : gate_meta.sc_hi;
+        const uint32_t mg_w  = (j64 < 2) ? gate_meta.m_lo  : gate_meta.m_hi;
+        const uint32_t scu_w = (j64 < 2) ? up_meta.sc_lo : up_meta.sc_hi;
+        const uint32_t mu_w  = (j64 < 2) ? up_meta.m_lo  : up_meta.m_hi;
         const int sh = (j64 & 1) * 16;
         const uint8_t scg0 = static_cast<uint8_t>((scg_w >> sh) & 0xFFu);
         const uint8_t scg1 = static_cast<uint8_t>((scg_w >> (sh + 8)) & 0xFFu);
@@ -15113,12 +15117,14 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_k
           const half16_t bg0 = is_hi ? bg_oth : bg_own;
           const half16_t bg1 = is_hi ? bg_own : bg_oth;
 
+          __builtin_amdgcn_sched_barrier(0);
           const half16_t bu_own = UpQ5
               ? dequant_affine_16<true>(qu16, qhu_u4, du * scu0, dminu * mu0, 2 * j64)
               : dequant_q4k_16_u4(qu16, du * scu0, dminu * mu0, 0);
           const half16_t bu_oth = shfl_xor16_half16(bu_own);
           const half16_t bu0 = is_hi ? bu_oth : bu_own;
           const half16_t bu1 = is_hi ? bu_own : bu_oth;
+          __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
           for (int mt = 0; mt < MT; ++mt) {
             const int mr = mt * 16 + lane16;
@@ -15128,6 +15134,7 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_k
             const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, 2);
             acc_g[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg1, acc_g[mt]);
             acc_u[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bu1, acc_u[mt]);
+            if ((mt & 3) == 3) __builtin_amdgcn_sched_barrier(0);
           }
         }
         {
@@ -15138,12 +15145,14 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_k
           const half16_t bg0 = is_hi ? bg_oth : bg_own;
           const half16_t bg1 = is_hi ? bg_own : bg_oth;
 
+          __builtin_amdgcn_sched_barrier(0);
           const half16_t bu_own = UpQ5
               ? dequant_affine_16<true>(qu16, qhu_u4, du * scu1, dminu * mu1, 2 * j64 + 1)
               : dequant_q4k_16_u4(qu16, du * scu1, dminu * mu1, 1);
           const half16_t bu_oth = shfl_xor16_half16(bu_own);
           const half16_t bu0 = is_hi ? bu_oth : bu_own;
           const half16_t bu1 = is_hi ? bu_own : bu_oth;
+          __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
           for (int mt = 0; mt < MT; ++mt) {
             const int mr = mt * 16 + lane16;
@@ -15153,6 +15162,7 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_k
             const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, 6);
             acc_g[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg1, acc_g[mt]);
             acc_u[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bu1, acc_u[mt]);
+            if ((mt & 3) == 3) __builtin_amdgcn_sched_barrier(0);
           }
         }
       }

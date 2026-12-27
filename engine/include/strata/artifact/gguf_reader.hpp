@@ -1127,7 +1127,9 @@ inline std::string read_geometry_plamo3(const GgufFile& f, core::ModelGeometry& 
         g.rope_freq_base_swa = 10000.0;
     }
     if (const MetaValue* v = f.get("tokenizer.ggml.tokens")) {
-        g.n_vocab = static_cast<int64_t>(v->arr_len);
+        if (v->type != MetaType::ARRAY || v->elem != MetaType::STRING || v->count == 0)
+            return "tokenizer.ggml.tokens is not a list of tokens";
+        g.n_vocab = static_cast<int64_t>(v->count);
     } else if (const MetaValue* v = f.get("plamo3.vocab_size")) {
         g.n_vocab = static_cast<int64_t>(v->num());
     } else {

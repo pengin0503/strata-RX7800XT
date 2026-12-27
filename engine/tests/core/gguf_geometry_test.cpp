@@ -158,6 +158,21 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--real") return real_model(argv[2]);
     std::printf("gguf_geometry_test\n");
     TempDir d;
+    {
+        using namespace fixture;
+        // The reader retains only 64 strings, even for a larger vocabulary.
+        std::vector<Kv> keys = {str("general.architecture", "plamo3"), u32("plamo3.block_count", 4),
+            u32("plamo3.embedding_length", 256), u32("plamo3.feed_forward_length", 768),
+            u32("plamo3.attention.head_count", 2), u32("plamo3.attention.head_count_kv", 1),
+            strs("tokenizer.ggml.tokens", std::vector<std::string>(129, "x"))};
+        const auto path = d.path / "plamo.gguf";
+        fixture::write(path, keys, {});
+        ModelGeometry g;
+        check(strata::read_geometry_plamo3(strata::GgufFile(path.string()), g).empty() && g.n_vocab == 129,
+              "PLaMo 3 uses the full GGUF string array count");
+        keys.back() = u32s("tokenizer.ggml.tokens", {1, 2});
+        check(has(run(d.path, keys).guard, "tokens"), "PLaMo 3 rejects integer token arrays");
+    }
     const std::string p = "qwen4exp.";
     {
         const auto ratios_text = fixture::strs(p + "attention.compress_ratios",

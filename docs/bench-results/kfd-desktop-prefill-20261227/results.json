@@ -1,0 +1,1128 @@
+{
+  "262144": {
+    "tasks": {
+      "different": [],
+      "prefill_ms": [
+        8099.285,
+        7211.956
+      ],
+      "decode_ms": [
+        2412.347,
+        2406.715
+      ]
+    },
+    "boundaries": {
+      "different": [],
+      "prefill_ms": [
+        35660.062,
+        31660.162
+      ],
+      "decode_ms": [
+        1527.686,
+        1513.998
+      ]
+    },
+    "kl": {
+      "prompt_sha256": "09183f438053f3891dd22e9fc93a862e0e7b089bfe788cff783809fa47ad3a70",
+      "verified_input_ids": [
+        "200007",
+        "200022",
+        "140680",
+        "328",
+        "19669",
+        "200023",
+        "2991",
+        "1657",
+        "328",
+        "9428",
+        "25622",
+        "26",
+        "589",
+        "1941",
+        "18647",
+        "8107"
+      ],
+      "max": 0.00042615262416389777,
+      "mean": 5.666441768768158e-05,
+      "top1": 17
+    },
+    "guard": {
+      "verdict": "PASS",
+      "records": [
+        {
+          "verdict": "PASS",
+          "reasons": [
+            "All KLD, Needle, and 0-SSD gates passed"
+          ],
+          "kld": 0.00042615262416389777,
+          "needle_passed": 3,
+          "needle_total": 3,
+          "ppl_delta_pct": null,
+          "swap_in_delta": 0,
+          "swap_out_delta": 0,
+          "os_tag": "[Linux-ROCm10.2-headless]",
+          "context_len": "262144"
+        }
+      ]
+    },
+    "samples": [
+      {
+        "id": "notice",
+        "prompt_tokens": 103,
+        "answer": "12月17日午後4時に麹町分室で齋藤さんに見本を渡してください。",
+        "prefill_ms": [
+          373.524,
+          237.427
+        ],
+        "decode_ms": [
+          166.542,
+          167.727
+        ]
+      },
+      {
+        "id": "quote",
+        "prompt_tokens": 1666,
+        "answer": "青葉・引渡記録／確認番号=8339　閲覧室=楓　担当=中島\n青葉・引渡記録／確認番号=8340　閲覧室=竹　担当=小野\n青葉・引渡記録／確認番号=8341　閲覧室=柏　担当=中島",
+        "prefill_ms": [
+          3200.635,
+          3201.601
+        ],
+        "decode_ms": [
+          300.353,
+          300.133
+        ]
+      },
+      {
+        "id": "patch",
+        "prompt_tokens": 106,
+        "answer": "def read_head(rows):\n    # Preserve row order.\n    return rows[0]\n\n\ndef read_tail(rows):\n    # Preserve row order.\n    if not rows:\n        return None\n    return rows[-1]",
+        "prefill_ms": [
+          419.234,
+          236.726
+        ],
+        "decode_ms": [
+          168.014,
+          167.439
+        ]
+      },
+      {
+        "id": "map",
+        "prompt_tokens": 82,
+        "answer": "```python\ndef first_seen(pairs):\n    result = {}\n    for key, value in pairs:\n        if key not in result:\n            result[key] = value\n    return result\n\nassert first_seen([(\"a\", 1), (\"b\", 2), (\"a\", 3)]) == {\"a\": 1, \"b\": 2}\n```",
+        "prefill_ms": [
+          318.238,
+          235.946
+        ],
+        "decode_ms": [
+          334.95,
+          333.729
+        ]
+      },
+      {
+        "id": "schedule",
+        "prompt_tokens": 80,
+        "answer": "The unique ordering is **M, B, Z, Y**.\n\n* M is before B, so M comes first.\n* Z immediately follows B, so B is followed directly by Z.\n* Y is after Z, so Y comes last.",
+        "prefill_ms": [
+          240.016,
+          234.7
+        ],
+        "decode_ms": [
+          609.931,
+          608.911
+        ]
+      },
+      {
+        "id": "stock",
+        "prompt_tokens": 85,
+        "answer": "棚が9個あり、各棚に12冊あります。全体から17冊貸し出し、5冊戻りました。\n\n現在の冊数を一つの式と答えで示してください。\n\n式： $9 \\times 12 - 17 + 5$\n\n答え： $96$ 冊",
+        "prefill_ms": [
+          303.752,
+          235.971
+        ],
+        "decode_ms": [
+          497.543,
+          496.218
+        ]
+      },
+      {
+        "id": "ja-id",
+        "prompt_tokens": 94,
+        "answer": "秋-0057391-Z",
+        "prefill_ms": [
+          347.953,
+          235.506
+        ],
+        "decode_ms": [
+          55.524,
+          55.383
+        ]
+      },
+      {
+        "id": "pkg",
+        "prompt_tokens": 88,
+        "answer": "v003378.24-X",
+        "prefill_ms": [
+          303.558,
+          236.001
+        ],
+        "decode_ms": [
+          55.44,
+          54.891
+        ]
+      },
+      {
+        "id": "doc",
+        "prompt_tokens": 854,
+        "answer": "70126590",
+        "prefill_ms": [
+          1739.44,
+          1651.149
+        ],
+        "decode_ms": [
+          58.033,
+          58.033
+        ]
+      },
+      {
+        "id": "cfg",
+        "prompt_tokens": 84,
+        "answer": "000447_3948150",
+        "prefill_ms": [
+          305.054,
+          235.398
+        ],
+        "decode_ms": [
+          55.34,
+          54.794
+        ]
+      },
+      {
+        "id": "reason",
+        "prompt_tokens": 88,
+        "answer": "687",
+        "prefill_ms": [
+          306.119,
+          235.88
+        ],
+        "decode_ms": [
+          55.338,
+          54.932
+        ]
+      },
+      {
+        "id": "logic",
+        "prompt_tokens": 74,
+        "answer": "Eve",
+        "prefill_ms": [
+          241.762,
+          235.651
+        ],
+        "decode_ms": [
+          55.339,
+          54.525
+        ]
+      },
+      {
+        "id": "p33",
+        "prompt_tokens": 33,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          217.607,
+          135.628
+        ],
+        "decode_ms": [
+          54.033,
+          53.424
+        ]
+      },
+      {
+        "id": "p63",
+        "prompt_tokens": 63,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          390.202,
+          136.416
+        ],
+        "decode_ms": [
+          55.22,
+          54.136
+        ]
+      },
+      {
+        "id": "p64",
+        "prompt_tokens": 64,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          137.712,
+          136.203
+        ],
+        "decode_ms": [
+          54.935,
+          54.147
+        ]
+      },
+      {
+        "id": "p65",
+        "prompt_tokens": 65,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          174.99,
+          173.483
+        ],
+        "decode_ms": [
+          54.832,
+          54.33
+        ]
+      },
+      {
+        "id": "p94",
+        "prompt_tokens": 94,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          347.881,
+          236.421
+        ],
+        "decode_ms": [
+          55.322,
+          54.997
+        ]
+      },
+      {
+        "id": "p127",
+        "prompt_tokens": 127,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          529.592,
+          237.465
+        ],
+        "decode_ms": [
+          56.729,
+          56.135
+        ]
+      },
+      {
+        "id": "p128",
+        "prompt_tokens": 128,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          238.552,
+          236.969
+        ],
+        "decode_ms": [
+          56.359,
+          55.948
+        ]
+      },
+      {
+        "id": "p129",
+        "prompt_tokens": 129,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          273.387,
+          271.582
+        ],
+        "decode_ms": [
+          56.532,
+          55.747
+        ]
+      },
+      {
+        "id": "p191",
+        "prompt_tokens": 191,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          635.157,
+          368.871
+        ],
+        "decode_ms": [
+          58.43,
+          57.526
+        ]
+      },
+      {
+        "id": "p255",
+        "prompt_tokens": 255,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          768.507,
+          467.769
+        ],
+        "decode_ms": [
+          60.034,
+          59.238
+        ]
+      },
+      {
+        "id": "p256",
+        "prompt_tokens": 256,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          472.649,
+          468.526
+        ],
+        "decode_ms": [
+          59.831,
+          59.073
+        ]
+      },
+      {
+        "id": "p257",
+        "prompt_tokens": 257,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          507.749,
+          504.176
+        ],
+        "decode_ms": [
+          59.728,
+          59.345
+        ]
+      },
+      {
+        "id": "p320",
+        "prompt_tokens": 320,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          605.144,
+          602.675
+        ],
+        "decode_ms": [
+          61.033,
+          60.579
+        ]
+      },
+      {
+        "id": "p365",
+        "prompt_tokens": 365,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          895.527,
+          701.933
+        ],
+        "decode_ms": [
+          62.645,
+          62.032
+        ]
+      },
+      {
+        "id": "p511",
+        "prompt_tokens": 511,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          1250.595,
+          937.848
+        ],
+        "decode_ms": [
+          56.732,
+          56.237
+        ]
+      },
+      {
+        "id": "p512",
+        "prompt_tokens": 512,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          943.451,
+          938.555
+        ],
+        "decode_ms": [
+          56.137,
+          55.487
+        ]
+      },
+      {
+        "id": "p513",
+        "prompt_tokens": 513,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          980.032,
+          972.291
+        ],
+        "decode_ms": [
+          55.542,
+          55.856
+        ]
+      },
+      {
+        "id": "p575",
+        "prompt_tokens": 575,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          1351.677,
+          1072.667
+        ],
+        "decode_ms": [
+          56.525,
+          55.831
+        ]
+      },
+      {
+        "id": "p639",
+        "prompt_tokens": 639,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          1493.392,
+          1174.166
+        ],
+        "decode_ms": [
+          57.238,
+          56.236
+        ]
+      },
+      {
+        "id": "p877",
+        "prompt_tokens": 877,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          1865.898,
+          1650.326
+        ],
+        "decode_ms": [
+          58.441,
+          58.035
+        ]
+      },
+      {
+        "id": "p1023",
+        "prompt_tokens": 1023,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          2234.108,
+          1891.285
+        ],
+        "decode_ms": [
+          59.118,
+          59.034
+        ]
+      },
+      {
+        "id": "p1535",
+        "prompt_tokens": 1535,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          3261.7,
+          2868.671
+        ],
+        "decode_ms": [
+          62.44,
+          62.256
+        ]
+      },
+      {
+        "id": "p1921",
+        "prompt_tokens": 1921,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          3673.211,
+          3655.221
+        ],
+        "decode_ms": [
+          64.932,
+          64.476
+        ]
+      },
+      {
+        "id": "p2047",
+        "prompt_tokens": 2047,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          4292.597,
+          3871.854
+        ],
+        "decode_ms": [
+          65.351,
+          64.625
+        ]
+      },
+      {
+        "id": "p2049",
+        "prompt_tokens": 2049,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          3928.571,
+          3915.591
+        ],
+        "decode_ms": [
+          64.629,
+          64.542
+        ]
+      },
+      {
+        "id": "p2086",
+        "prompt_tokens": 2086,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          4190.174,
+          4033.57
+        ],
+        "decode_ms": [
+          64.938,
+          64.726
+        ]
+      }
+    ]
+  },
+  "32768": {
+    "tasks": {
+      "different": [],
+      "prefill_ms": [
+        6740.189,
+        4870.792
+      ],
+      "decode_ms": [
+        1980.997,
+        1969.223
+      ]
+    },
+    "boundaries": {
+      "different": [],
+      "prefill_ms": [
+        26974.21,
+        20340.494
+      ],
+      "decode_ms": [
+        1263.307,
+        1252.041
+      ]
+    },
+    "kl": {
+      "prompt_sha256": "09183f438053f3891dd22e9fc93a862e0e7b089bfe788cff783809fa47ad3a70",
+      "verified_input_ids": [
+        "200007",
+        "200022",
+        "140680",
+        "328",
+        "19669",
+        "200023",
+        "2991",
+        "1657",
+        "328",
+        "9428",
+        "25622",
+        "26",
+        "589",
+        "1941",
+        "18647",
+        "8107"
+      ],
+      "max": 0.00020632707086233671,
+      "mean": 2.790086923760424e-05,
+      "top1": 17
+    },
+    "guard": {
+      "verdict": "PASS",
+      "records": [
+        {
+          "verdict": "PASS",
+          "reasons": [
+            "All KLD, Needle, and 0-SSD gates passed"
+          ],
+          "kld": 0.00020632707086233671,
+          "needle_passed": 3,
+          "needle_total": 3,
+          "ppl_delta_pct": null,
+          "swap_in_delta": 0,
+          "swap_out_delta": 0,
+          "os_tag": "[Linux-ROCm10.2-headless]",
+          "context_len": "32768"
+        }
+      ]
+    },
+    "samples": [
+      {
+        "id": "notice",
+        "prompt_tokens": 103,
+        "answer": "12月17日午後4時に麹町分室で齋藤さんに見本を渡してください。",
+        "prefill_ms": [
+          429.935,
+          176.693
+        ],
+        "decode_ms": [
+          138.44,
+          136.134
+        ]
+      },
+      {
+        "id": "quote",
+        "prompt_tokens": 1666,
+        "answer": "青葉・引渡記録／確認番号=8339　閲覧室=楓　担当=中島\n青葉・引渡記録／確認番号=8340　閲覧室=竹　担当=小野\n青葉・引渡記録／確認番号=8341　閲覧室=柏　担当=中島",
+        "prefill_ms": [
+          2030.949,
+          2031.465
+        ],
+        "decode_ms": [
+          250.135,
+          250.325
+        ]
+      },
+      {
+        "id": "patch",
+        "prompt_tokens": 106,
+        "answer": "def read_head(rows):\n    # Preserve row order.\n    return rows[0]\n\n\ndef read_tail(rows):\n    # Preserve row order.\n    if not rows:\n        return None\n    return rows[-1]",
+        "prefill_ms": [
+          505.622,
+          176.445
+        ],
+        "decode_ms": [
+          137.931,
+          136.604
+        ]
+      },
+      {
+        "id": "map",
+        "prompt_tokens": 82,
+        "answer": "```python\ndef first_seen(pairs):\n    result = {}\n    for key, value in pairs:\n        if key not in result:\n            result[key] = value\n    return result\n\nassert first_seen([(\"a\", 1), (\"b\", 2), (\"a\", 3)]) == {\"a\": 1, \"b\": 2}\n```",
+        "prefill_ms": [
+          310.942,
+          175.855
+        ],
+        "decode_ms": [
+          274.038,
+          273.135
+        ]
+      },
+      {
+        "id": "schedule",
+        "prompt_tokens": 80,
+        "answer": "The unique ordering is **M, B, Z, Y**.\n\n* M is before B, so M comes first.\n* Z immediately follows B, so B is followed directly by Z.\n* Y is after Z, so Y comes last.",
+        "prefill_ms": [
+          251.545,
+          177.014
+        ],
+        "decode_ms": [
+          498.233,
+          496.875
+        ]
+      },
+      {
+        "id": "stock",
+        "prompt_tokens": 85,
+        "answer": "棚が9個あり、各棚に12冊あります。全体から17冊貸し出し、5冊戻りました。\n\n現在の冊数を一つの式と答えで示してください。\n\n式： $9 \\times 12 - 17 + 5$\n\n答え： $96$ 冊",
+        "prefill_ms": [
+          328.266,
+          175.908
+        ],
+        "decode_ms": [
+          405.829,
+          405.464
+        ]
+      },
+      {
+        "id": "ja-id",
+        "prompt_tokens": 94,
+        "answer": "秋-0057391-Z",
+        "prefill_ms": [
+          396.644,
+          175.987
+        ],
+        "decode_ms": [
+          45.522,
+          45.032
+        ]
+      },
+      {
+        "id": "pkg",
+        "prompt_tokens": 88,
+        "answer": "v003378.24-X",
+        "prefill_ms": [
+          328.387,
+          175.911
+        ],
+        "decode_ms": [
+          45.727,
+          44.632
+        ]
+      },
+      {
+        "id": "doc",
+        "prompt_tokens": 854,
+        "answer": "70126590",
+        "prefill_ms": [
+          1249.212,
+          1078.866
+        ],
+        "decode_ms": [
+          48.839,
+          47.632
+        ]
+      },
+      {
+        "id": "cfg",
+        "prompt_tokens": 84,
+        "answer": "000447_3948150",
+        "prefill_ms": [
+          328.525,
+          175.99
+        ],
+        "decode_ms": [
+          45.726,
+          44.625
+        ]
+      },
+      {
+        "id": "reason",
+        "prompt_tokens": 88,
+        "answer": "687",
+        "prefill_ms": [
+          328.653,
+          175.429
+        ],
+        "decode_ms": [
+          45.438,
+          44.628
+        ]
+      },
+      {
+        "id": "logic",
+        "prompt_tokens": 74,
+        "answer": "Eve",
+        "prefill_ms": [
+          251.509,
+          175.229
+        ],
+        "decode_ms": [
+          45.139,
+          44.137
+        ]
+      },
+      {
+        "id": "p33",
+        "prompt_tokens": 33,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          281.1,
+          106.913
+        ],
+        "decode_ms": [
+          43.446,
+          43.525
+        ]
+      },
+      {
+        "id": "p63",
+        "prompt_tokens": 63,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          536.554,
+          107.628
+        ],
+        "decode_ms": [
+          44.933,
+          44.42
+        ]
+      },
+      {
+        "id": "p64",
+        "prompt_tokens": 64,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          107.583,
+          107.333
+        ],
+        "decode_ms": [
+          44.273,
+          44.319
+        ]
+      },
+      {
+        "id": "p65",
+        "prompt_tokens": 65,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          135.992,
+          135.52
+        ],
+        "decode_ms": [
+          44.136,
+          44.134
+        ]
+      },
+      {
+        "id": "p94",
+        "prompt_tokens": 94,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          397.015,
+          175.715
+        ],
+        "decode_ms": [
+          45.625,
+          44.625
+        ]
+      },
+      {
+        "id": "p127",
+        "prompt_tokens": 127,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          647.298,
+          176.825
+        ],
+        "decode_ms": [
+          46.621,
+          45.647
+        ]
+      },
+      {
+        "id": "p128",
+        "prompt_tokens": 128,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          177.988,
+          176.395
+        ],
+        "decode_ms": [
+          45.827,
+          45.544
+        ]
+      },
+      {
+        "id": "p129",
+        "prompt_tokens": 129,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          205.411,
+          203.515
+        ],
+        "decode_ms": [
+          45.828,
+          45.54
+        ]
+      },
+      {
+        "id": "p191",
+        "prompt_tokens": 191,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          716.586,
+          280.649
+        ],
+        "decode_ms": [
+          48.236,
+          47.711
+        ]
+      },
+      {
+        "id": "p255",
+        "prompt_tokens": 255,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          828.058,
+          312.963
+        ],
+        "decode_ms": [
+          49.83,
+          48.929
+        ]
+      },
+      {
+        "id": "p256",
+        "prompt_tokens": 256,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          314.548,
+          313.063
+        ],
+        "decode_ms": [
+          49.247,
+          48.828
+        ]
+      },
+      {
+        "id": "p257",
+        "prompt_tokens": 257,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          338.237,
+          338.572
+        ],
+        "decode_ms": [
+          49.033,
+          48.931
+        ]
+      },
+      {
+        "id": "p320",
+        "prompt_tokens": 320,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          416.042,
+          415.739
+        ],
+        "decode_ms": [
+          50.933,
+          50.931
+        ]
+      },
+      {
+        "id": "p365",
+        "prompt_tokens": 365,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          818.563,
+          485.142
+        ],
+        "decode_ms": [
+          52.791,
+          51.733
+        ]
+      },
+      {
+        "id": "p511",
+        "prompt_tokens": 511,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          1150.6,
+          586.387
+        ],
+        "decode_ms": [
+          47.032,
+          46.649
+        ]
+      },
+      {
+        "id": "p512",
+        "prompt_tokens": 512,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          587.515,
+          587.794
+        ],
+        "decode_ms": [
+          45.728,
+          45.628
+        ]
+      },
+      {
+        "id": "p513",
+        "prompt_tokens": 513,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          607.801,
+          609.699
+        ],
+        "decode_ms": [
+          45.525,
+          45.645
+        ]
+      },
+      {
+        "id": "p575",
+        "prompt_tokens": 575,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          1140.239,
+          689.257
+        ],
+        "decode_ms": [
+          46.495,
+          46.134
+        ]
+      },
+      {
+        "id": "p639",
+        "prompt_tokens": 639,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          1247.778,
+          759.801
+        ],
+        "decode_ms": [
+          46.93,
+          46.319
+        ]
+      },
+      {
+        "id": "p877",
+        "prompt_tokens": 877,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          1434.821,
+          1080.435
+        ],
+        "decode_ms": [
+          48.822,
+          47.606
+        ]
+      },
+      {
+        "id": "p1023",
+        "prompt_tokens": 1023,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          1782.676,
+          1179.311
+        ],
+        "decode_ms": [
+          49.827,
+          49.047
+        ]
+      },
+      {
+        "id": "p1535",
+        "prompt_tokens": 1535,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          2439.284,
+          1788.445
+        ],
+        "decode_ms": [
+          52.93,
+          52.234
+        ]
+      },
+      {
+        "id": "p1921",
+        "prompt_tokens": 1921,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          2343.802,
+          2346.421
+        ],
+        "decode_ms": [
+          54.644,
+          54.644
+        ]
+      },
+      {
+        "id": "p2047",
+        "prompt_tokens": 2047,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          3097.894,
+          2411.08
+        ],
+        "decode_ms": [
+          55.141,
+          54.541
+        ]
+      },
+      {
+        "id": "p2049",
+        "prompt_tokens": 2049,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          2434.144,
+          2436.066
+        ],
+        "decode_ms": [
+          54.339,
+          54.44
+        ]
+      },
+      {
+        "id": "p2086",
+        "prompt_tokens": 2086,
+        "answer": " idle idle idle idle idle",
+        "prefill_ms": [
+          2786.681,
+          2529.826
+        ],
+        "decode_ms": [
+          55.135,
+          54.337
+        ]
+      }
+    ]
+  }
+}

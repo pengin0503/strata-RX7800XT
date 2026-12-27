@@ -8,6 +8,14 @@
 
 ---
 
+## 2026-12-27 [Linux-ROCm10.2-headless] Glimmer desktop and dual-GPU prefill
+
+`rx7800xt-opt` from `c47637983`, RX 7800 XT + RTX 3060, KLDQ-v4 MCKP Q4_K_M with INT4 Q4_K DFlash-2. [Measurements and reproduction](bench-results/kfd-desktop-prefill-20261227/README.md).
+
+- **WIN, OS-specific** — matched llama4 input, 12-request prefill. At 256K capacity (48/78), 8.099 → 7.212 s, peak RX 15441 MiB, max KLD 0.0004262. At 32K (29/78), 6.740 → 4.871 s, peak RX 15522.3 MiB, max KLD 0.0002064. Both within 15872 MiB with Needle 3/3, swap 0 B, 38/38 text matches each. Chat prefill/decode 380.59/83.395 and 495.965/111.815 tok/s respectively. Longest input approximately 2K tokens.
+- **WIN for transcription, REGRESSION for fixed decode, OS-specific** — at 32K the merged baseline versus the full change yielded 1/4 → 4/4 new transfers, Needle 2/3 → 3/3, chat 104.025 → 111.815 tok/s and fixed 144.908 → 128.031 tok/s. Input IDs changed. Same-ID KLD applies only to the prefill comparison.
+- **NEUTRAL, OS-specific** — CUDA Graph at 4K yielded under 0.4% on both decode suites. Excluded. Three desktop profiles including RX-only IQ3_S at 32K passed the multi-turn smoke test.
+
 <a id="hetero-2gpu-20261227"></a>
 
 ## 2026-12-27 — `gfx1101` Q6_K PF128, Q6_K Split-K + 8 KiB LDS, Q4/Q5/Q6 `NT_STAGGER`, Fused `Q+Gate`, Full DF2 `Q8_0`, & External VRAM Guard [Linux-ROCm10.2-display]

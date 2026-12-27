@@ -4,7 +4,8 @@
 
 ## Current records
 
-- **2-GPU PF128 and Q6_K awaiting hardware verification** — [Build and compare](KFD_2GPU_RELAY.md) against `0e927b8d1` for RX scheduling and packed RX/RTX Q6_K, or `01d8b7687` for the full relay. Rebuild the runner and HSACO with ROCm 10.2. Clang 19 still fails the full scratch check (59 kernels, down from 66). Check the RTX FP16 rounding test, matched `gpu2_plans`, Verify16, PF512, startup time and whole-process GPU joules.
+- **2026-12-27 [Linux-ROCm10.2-headless]** — [Glimmer desktop and dual-GPU verification](bench-results/kfd-desktop-prefill-20261227/README.md). The merged Q4_K_M path passed Needle 3/3 at 256K and 32K with llama4 splitting and the new prefill tail plan. Chat decode measured 83.395 and 111.815 tok/s respectively. The 32K fixed-length run fell from 144.908 to 128.031 tok/s. Next on `rx7800xt-opt`, profile draft rejection positions on held-out code edits with the splitter enabled, comparing full and shortlisted draft heads at the same FFN split. Preserve the transfer, KLD and memory checks. Long-context testing at the full 256K length remains open.
+
 
 - **2026-12-27 (`rx7800xt-opt` real-HW verified, RX 7800 XT + RTX 3060 Gen3 x4 `+0` replays, `SWAP=(0,0)`, Lean 4 53/53 PASS, CI `--kfd-fast` 11/11 PASS):** See [2026-12-27 measured ledger](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261227) and [Rejected SSOT](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md).
   - **2-GPU `Q4_K_M` Verify16 (`k=19`):** **`36.51 → 33.60 ms/r`** (`-2.91 ms/r`, `min=33.29 ms/r`, `Argmax 16/16` exact, full-vocab KLD **`0.000400` GOLD**); **2K Prefill (`k=20`):** **`806.3 → 870.4 tok/s`** (`PF512 1,133.3 tok/s`, `Q6_K PF128` KLD **`0.000014` GOLD**); **14-prompt Fixed Decode:** **`125.80 → 143.00 tok/s` (`+13.68%`)** (even under ~1.2 GiB display load; `vram_ok=true` via live external VRAM cap guard).

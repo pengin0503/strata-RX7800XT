@@ -1,27 +1,32 @@
 # AGY Last Handoff
 
-- **Timestamp (UTC)**: `2026-12-25T10:40:37+00:00`
+- **Timestamp (UTC)**: `2026-12-27T11:57:36+00:00`
 - **Repository**: `/home/pengin0503/Strata`
 
 ## Git State
 - **Available**: `True`
 - **Branch**: `rx7800xt-opt`
-- **HEAD**: `a3dc36e5e`
-- **Dirty Files**: `6`
+- **HEAD**: `c47637983`
+- **Dirty Files**: `21`
 - **Recent Commits**:
-  - `a3dc36e5e fix(gfx1101): split tree attention by logical key position before the wave reduction`
-  - `d9e16ef5a fix(kfd): avoid registering an unused signal page in polling-only queues`
-  - `50a05dcbc fix(kfd): keep direct chat replies out of the reasoning guard and commit pending IDs once`
-  - `878e876b6 Merge rx7800xt-opt Wave 27 into history and sliced-head work`
-  - `562239535 perf(gfx1101): select prompt-aware REPACK16 tiles for the Q6_K draft head`
+  - `c47637983 Merge commit '9dda296b1' into rx7800xt-opt`
+  - `9dda296b1 docs(kfd): record dual-GPU FFN resource deltas and hardware checks`
+  - `407b25d28 perf(gfx1101): shorten PF128 fragment lifetimes and pack Q6_K plane shifts`
+  - `8a26eeadd test(kfd): check RTX FP16 outputs against CPU-rounded FP32 projections`
+  - `2cbf47592 perf(sm86): unpack four Q6_K weights together and bound register use`
 
 ## OS Profile
-- **Profile ID**: `linux-headless` (simulated: `True`)
+- **Profile ID**: `linux-headless` (simulated: `False`)
 - **Platform**: Ubuntu 24.04.5 LTS (Headless) (ROCm KFD native)
 - **Safe VRAM Cap**: `STRATA_HIP_SAFE_CAP_MIB=15872` (15.50 GiB)
 - **HIP Graph Policy**: `STRATA_HIP_GRAPH=opt-in A/B`
 - **Note**: KFD native headless reference budget (~0.50 GiB reserve, 15872 MiB); retune only with measured safe headroom.
 - **Note**: STRATA_HIP_GRAPH is opt-in A/B only (default OFF, requires KLD gate).
+
+## Linux Live Probes
+- **ROCm**: available=`True`, hipcc=`/usr/bin/hipcc`, dirs=`['/opt/rocm']`
+- **Model Mount (`/mnt/win-k-models`)**: mounted=`False`, read_only=`False`, fstype=`None`
+- **Swap (0-SSD Check)**: ok=`False`, swappiness=`0`, active_swaps=`['/swap.img']`
 
 ## Hard Invariants
 - **0-SSD**: Zero unintended SSD spill and OS swap; deliberate PLE SSD placement is allowed.
@@ -32,24 +37,24 @@
 - **Adoption Gates**: Experimental branches may replace implementations; adoption requires measured gains, KLD <= 0.006, Needle 3/3, stability and zero unintended spill.
 
 ## Current Records
-- [Paired MTP QKV and LoRA checks](RX7800XT_MEASURED_LEDGER.md#2026-12-16--paired-mtp-qkv-and-lora-target-checks-linux-rocm102-display) matched all three plain targets on the 32K screen. Paired QKV 111.98 → 112.54 committed tok/s in one pair, unconfirmed. The following historical scores used mismatched short-read widths.
-- On Linux display, Swift IQ3_XXS with direct Q8_0 PLE scored 13/15 plain and 10/15 with matched MTP. STEM RFT v4 + MTP took 25.848 s for 2274 tokens, 11/15 with two length stops. Single sweep, no new default.
-- [Verified output IDs and reconstructed inputs](bench-results/native-lora-replay-20261216.json) cover all 105 requests in [the seven arms](bench-results/native-lora-20261216.json). Plain vs MTP differed on 6 base, 6 Japanese-Fix and 7 STEM prompts. The first difference occurs at token 1 on two base prompts.
-- [Native LoRA conversion](NATIVE_LORA.md) worked for Japanese-Fix and STEM. Preserve dense BF16 where the pack requires it. Full Super-LoRA still needs SSM alpha/beta support.
-- **16K prefill**: 4,278.3 tok/s for the prefill chunk; 4,046.9 tok/s including overhead.
-- **32K Needle**: 4,211.6 tok/s prefill chunk, 150.97 tok/s after prefill, 3/3 needles.
-- **Short JA / Code**: 113.13 / 154.77 tok/s with the 95K draft vocabulary. Code 156.20 tok/s used a separate 64K vocabulary; don't compare it as if the vocabulary were unchanged.
-- **Historical pair**: `~/models/qwen4-mix-s/Qwen4-35B-A3B-mix-s.mix` with `Qwen4-35B-A3B-PLE-Q8_0.gguf` in the same directory.
+- **2026-12-27 [Linux-ROCm10.2-headless]** — [Glimmer desktop and dual-GPU verification](bench-results/kfd-desktop-prefill-20261227/README.md). The merged Q4_K_M path passed Needle 3/3 at 256K and 32K with llama4 splitting and the new prefill tail plan. Chat decode measured 83.395 and 111.815 tok/s respectively. The 32K fixed-length run fell from 144.908 to 128.031 tok/s. Next on `rx7800xt-opt`, profile draft rejection positions on held-out code edits with the splitter enabled, comparing full and shortlisted draft heads at the same FFN split. Preserve the transfer, KLD and memory checks. Long-context testing at the full 256K length remains open.
+- **2026-12-27 (`rx7800xt-opt` real-HW verified, RX 7800 XT + RTX 3060 Gen3 x4 `+0` replays, `SWAP=(0,0)`, Lean 4 53/53 PASS, CI `--kfd-fast` 11/11 PASS):** See [2026-12-27 measured ledger](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261227) and [Rejected SSOT](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md).
+- **2-GPU `Q4_K_M` Verify16 (`k=19`):** **`36.51 → 33.60 ms/r`** (`-2.91 ms/r`, `min=33.29 ms/r`, `Argmax 16/16` exact, full-vocab KLD **`0.000400` GOLD**); **2K Prefill (`k=20`):** **`806.3 → 870.4 tok/s`** (`PF512 1,133.3 tok/s`, `Q6_K PF128` KLD **`0.000014` GOLD**); **14-prompt Fixed Decode:** **`125.80 → 143.00 tok/s` (`+13.68%`)** (even under ~1.2 GiB display load; `vram_ok=true` via live external VRAM cap guard).
+- **1-GPU `IQ3_S`:** Verify16 **`39.61 → 39.30 ms/r`**, DFlash-2 Draft **`4.867 → 4.709 ms/r` (`-3.3%`)**, Fixed Decode **`136.62 → 139.38 tok/s` (`+2.02%`)**, Needle `3/3`.
+- **Full 49-tensor `DFlash-2 Q8_0`** + `[WARN] [DF2 BASE-MODEL MISMATCH]` guard wired and verified (on-disk `Muse-Glimmer-30B-DFlash2-Q8_0.gguf` confirmed v1.0 `context_length=131072`; use v1.5 `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`).
+- **Immediate next actions:**
+- Replug display cable to Ryzen 7 9700X iGPU (`gfx1036`) to reclaim `~1.0–1.2 GiB` VRAM on RX 7800 XT so `2-GPU Q4_K_M + DFlash-2` auto-plans `k=22` instead of `k=30` (headless `15,872 MiB` full cap).
+- With explicit user approval (`sudo`), A/B benchmark RTX 3060 power limits (`150 W → 100 / 110 / 120 W` via `sudo nvidia-smi -pl`) for optimal `tok/s` vs `tok/J` and JPY/1M tokens.
 
 ## Next Action Queue
-- **Wave 1–5 Landed (`SWAP = (0, 0)`, Lean 4 `88/88 PASS`, `glimmer_test_suite` `115/115`, `strata-glimmer --self-test` `20/20`, CI `8/8`):**
-- Fast incremental build (`bash tools/FAST-BUILD-GLIMMER-LINUX.sh strata-glimmer`): **`1.06s`** (`.hip`) / **`2.77s`** (`.hip` + `.cpp`), model load **`0.88s`**.
-- Plain decode (`4K ctx`, `free = 5,140 MiB`, `VGPR 6–64, SCR = 0 B`, CPU FP32 parity `cosine = 1.00000000`): **`39.73 tok/s`** EN (peak `39.77`, `+47.9%` vs v0) / **`40.54 tok/s`** JA (`+49.7%`, `548 GB/s` on `IQ3_XXS` = 87.9% peak HBM BW); Uncensored LoRA (`F32, r=1`) **`37.09 tok/s`**; Fable 5.1 Coder LoRA (`F16, r=16`) **`31.51 tok/s`**.
-- **Immediate Execution Queue (Owner-Approved 2026-12-20, Lean 4 Proofs First + RDNA3 ASM & `lxe/inference-optimization` porting):**
-- **Step 1 — DFlash-2 + `REPACK16` + Fast LoRA + 256K `Q8_0` Global KV + Desktop App (LANDED — `84.16 tok/s` Code / `77.60 tok/s` Fable LoRA / `58.22 tok/s` 256K+2-LoRA stacked, `SWAP=(0,0)`, Lean 4 `119/119`, `strata-glimmer --serve` live UTF-8 SSE + Desktop `GlimmerLocalCard`):** Next break past the `IQ3_XXS` LDS bank-conflict ceiling (`~250 GB/s` on `s_grid_h2`) via register/DPP/VALU-only dequant or `Q4_K`/`IQ4_XS` quant comparison + overlapped side-stream DFlash-2 context commit + 16-node Zero-Entropy tree verify (`lxe/inference-optimization`) + FlashAttention-2 tiled prefill for 256K long-context prefill.
-- **Step 2 — Long-Context 256K Prefill & Multi-Turn Prefix KV Reuse:** Add prompt prefix KV reuse in `strata-glimmer --serve` (avoid re-prefilling conversation history on multi-turn Desktop chat!) + tiled FlashAttention-2 prefill for `Q8_0` Global KV so 32K–256K prefill stays fast.
-- **Measure the wait first.** On Ubuntu 24.04.5 / ROCm 10.2 / RX 7800 XT (`gfx1101`, no swap), record clean and incremental build times, model load and warm-up, short smoke, controlled A/B, profiling, and report generation separately. Track edit-to-first-valid-result time (the same small change across repeated runs), full qualification time, GPU occupancy time for the validation job, and hands-on steps. Keep cold and warm timings separate.
-- **Make the common iteration cheap.** Reuse the configured build directory and unchanged dependencies; rebuild only affected targets and preserve a clean-build check. Try compiler caching only where ROCm/HIP correctness and cache hits are verified. Cache validity must include source inputs, compiler/ROCm, flags, and target architecture. Run relevant host tests and Lean 4 checks before using board time; overlap independent host work where it does not disturb GPU timings.
+- [Check FFN routing and DFlash-2 loading against `f2310fb92`](KFD_RX7800XT.md#ffn-review). Rebuild the binary and HSACOs together. The post-norm kernel names changed. Cloud Clang 19 failed the zero-scratch check on the same 66 kernels in both builds. Run the strict ROCm 10.2 check before any hardware trial.
+- Prioritize wrong outputs, stability and frequent inference costs. Compare against `a4a1957c9` first, especially 2,048/2,049 and 8,192-token prompts, Tree16/32, short tails and strict appends. Verify the combined ACE command and vector tap layout on hardware. Check CPU detokenization timing separately.
+- Rerun `python3 tools/ci_hardware_free_all.py -j 2` on the saved revision. The clean baseline failed the Python and Node gates. Compare failures before investigating lower-priority cases.
+- Rebuild both host binary and HSACOs on ROCm 10.2. Verify Wave32, zero private scratch and LDS ≤ 32 KiB.
+- Check SDMA startup and repeated loads. Compare load+repack+IB time separately from generation.
+- [Compare against ef15fc3d5](KFD_RX7800XT.md#compare) on one RX 7800 XT using the current runner on both sides.
+- Check isolated, batch and streaming modes with Japanese prompts. Investigate any changed output hashes.
+- Exercise Tree32 upper branches and compressed Tree16 ring wrap separately. Check prompt replay near SWA wrap.
 
 ## Historical Failures (Reassess Changed Mechanisms)
 - **`STRATA_HC_EXACT_Q8_FUSED=1` (Exact-Q8 Down + Compact Up, `+20 MiB` net VRAM):** Even without GTT paging (`free = 1,482–1,958 MiB`), consistently slower than BF16 Down + Compact Up across all 6 cases (`115.84 → 115.13`, `194.68 → 191.51`, `230.27 → 223.95`, `174.25 → 173.47`) because Exact-Q8 Down unpack is VALU-bound on RDNA3. Keep OFF.

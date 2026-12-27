@@ -1033,7 +1033,13 @@ int main(int argc, char** argv) {
     const float eps_pre  = GlimmerConfig::kPreNormEps;
     const float eps_post = GlimmerConfig::kPostNormEps;
     const float out_mult = GlimmerConfig::kOutputMultiplier;
-    const int32_t swa_ar = static_cast<int32_t>(GlimmerConfig::kSwaWindow);
+    const bool needs_swa_slack = row_prefill || (dflash2_on && !tree_mode);
+    const auto swa = plan_window_kv(static_cast<uint32_t>(live_bound), GlimmerConfig::kSwaWindow,
+                                    needs_swa_slack ? max_prefill_m : 0);
+    const int32_t swa_ar = swa.window;
+    const int32_t swa_cap = bench_v16 && max_tokens >= 17
+        ? verify_replay_capacity(swa.capacity, swa_ar, prompt_bound, static_cast<int32_t>(live_bound))
+        : swa.capacity;
     const float neg_log2_theta_div64 = -std::log2(GlimmerConfig::kRopeThetaLocal) * (1.0f / 64.0f);
 
     // Allocate GTT control slot, SDMA queue, and 2 x 16 MiB staging ring for pipelined weight uploads
@@ -1118,7 +1124,7 @@ int main(int argc, char** argv) {
         }
         if (const auto* tv = wmap.find("output_norm.weight")) sum_non_ffn_bytes += tv->byte_size;
         if (const auto* tv = wmap.find("output.weight"))      sum_non_ffn_bytes += tv->byte_size;
-        const uint64_t est_swa_kv = 39ull * 2ull * static_cast<uint64_t>(swa_ar + max_prefill_m) * static_cast<uint64_t>(KV) * 2ull;
+        const uint64_t est_swa_kv = 39ull * 2ull * static_cast<uint64_t>(swa_cap) * static_cast<uint64_t>(KV) * 2ull;
         const uint64_t est_glob_kv = cold ? kv2bit::RotG4KvLayout::bytes_for(ctx_len)
                                           : (13ull * 2ull * static_cast<uint64_t>(glob_fp16_cap) * static_cast<uint64_t>(KV) * 2ull);
         uint64_t est_df2 = 0ull;
@@ -1307,17 +1313,6 @@ int main(int argc, char** argv) {
     total_weight_bytes += out_norm_buf->size + out_w_buf->size;
 
     // 5. Allocate KV caches (FP16 for both SWA [ar=2048] and Global [ctx_len])
-    // A full prompt block stores 15 future rows before row zero reads
-    // its window. Keep a block of slack without increasing attention span.
-    const bool needs_swa_slack = row_prefill || (dflash2_on && !tree_mode);
-    int32_t swa_cap = needs_swa_slack ? prompt_kv_capacity_for_tile(swa_ar, ctx_len, max_prefill_m) : swa_ar;
-    if (bench_v16 && max_tokens >= 17) {
-        swa_cap = verify_replay_capacity(swa_cap, swa_ar, prompt_bound, static_cast<int32_t>(live_bound));
-    }
-    if (needs_swa_slack && ctx_len > swa_ar && swa_cap < swa_ar + 15) {
-        std::cerr << "[FAIL] Insufficient SWA slack for 16-row linear batch (swa_cap=" << swa_cap << ")\n";
-        return 1;
-    }
     if (kv_2bit) {
         std::cout << "  Global KV budget=" << KvLayout::bytes_for(ctx_len)
                   << " fp16_rows=" << glob_fp16_cap << " compressed=" << cold << "\n";
@@ -1449,17 +1444,14 @@ int main(int argc, char** argv) {
         bool valid() const noexcept { return slab.gpu_va != 0ull; }
     } sr_scratch{};
     if (has_shared_row_kernels) {
-        constexpr uint64_t kSrMaxSplits = static_cast<uint64_t>(kSharedRowMaxSplits);
-        const uint64_t part_o_bytes = abi::align_up(16ull * kSharedRowNumQHeads * kSrMaxSplits * kSharedRowHeadDim * sizeof(float), 256ull);
-        const uint64_t part_m_bytes = abi::align_up(16ull * kSharedRowNumQHeads * kSrMaxSplits * sizeof(float), 256ull);
-        const uint64_t total_sr_bytes = part_o_bytes + 2ull * part_m_bytes;
-        auto sr_buf = drv.alloc_buffer(MemoryDomain::VramData, total_sr_bytes, false);
+        const auto sr = shared_row_scratch_bytes(row_prefill, swa_ar, ctx_len, cold);
+        auto sr_buf = drv.alloc_buffer(MemoryDomain::VramData, sr.total, false);
         if (sr_buf) {
             sr_scratch.slab = *sr_buf;
             sr_scratch.part_o = sr_buf->gpu_va;
-            sr_scratch.part_m = sr_buf->gpu_va + part_o_bytes;
-            sr_scratch.part_l = sr_buf->gpu_va + part_o_bytes + part_m_bytes;
-            sr_scratch.total_bytes = total_sr_bytes;
+            sr_scratch.part_m = sr_buf->gpu_va + sr.output;
+            sr_scratch.part_l = sr_buf->gpu_va + sr.output + sr.stats;
+            sr_scratch.total_bytes = sr.total;
         }
     }
     const bool use_shared_row = has_shared_row_kernels && sr_scratch.valid();
@@ -3057,7 +3049,9 @@ int main(int argc, char** argv) {
             inject_rows.capacity_dw -= commit.size_dw;
             commit.emit_intra_chain_barrier();
         }
-        if (!df2_engine.build_ibs(reg, arena, attn_threads, df2_shortlist, prompt_ids, tree_mode ? &commit : nullptr, profile_df2, tree32_mode)) return 1;
+        if (!df2_engine.build_ibs(reg, arena, attn_threads, df2_shortlist, prompt_ids,
+                                  static_cast<uint32_t>(live_bound), tree_mode ? &commit : nullptr,
+                                  profile_df2, tree32_mode)) return 1;
         if (tree_mode) commit.finalize();
         if (tree_mode && row_prefill) inject_rows.size_dw = commit.size_dw - inject_rows.size_dw;
     }

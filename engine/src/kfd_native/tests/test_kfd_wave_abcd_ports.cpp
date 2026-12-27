@@ -430,6 +430,27 @@ void test_pf64_prefill_planner() {
     static_assert(bounded_fp16_rows(4097, 4097) == 4097);
     static_assert(bounded_fp16_rows(4096, 4096) == 4096);
     static_assert(bounded_fp16_rows(128 + 63 + 15, 4096) == 208);
+    constexpr auto short_run = plan_window_kv(208, 2048, 16);
+    static_assert(short_run.window == 208 && short_run.capacity == 208);
+    static_assert(plan_window_kv(1, 2048, 16).capacity == 16);
+    static_assert(plan_window_kv(2048, 2048, 512).capacity == 2048);
+    static_assert(plan_window_kv(2049, 2048, 512).capacity == 2064);
+    static_assert(plan_window_kv(8192, 2048, 512).capacity == 2560);
+    static_assert(plan_window_kv(8192, 2048, 0).capacity == 2048);
+    static_assert(plan_window_kv(8192, 2048, 16).capacity == 2064);
+    for (const int tile : {16, 32, 64, 128, 256, 512}) {
+        for (int live = 1; live <= 4096; ++live) {
+            const auto kv = plan_window_kv(live, 2048, tile);
+            KFD_CHECK(kv.capacity >= kv.window && kv.capacity % 16 == 0);
+            // The last live row and every earlier row see the same prefix.
+            KFD_CHECK(std::max(0, live - kv.window) == std::max(0, live - 2048));
+            // A whole tile may be stored before its first row attends. Its
+            // final store must not alias the oldest key visible to that row.
+            const int last = (live + 15) / 16 * 16 - 1;
+            const int first = std::max(0, last - tile + 1);
+            KFD_CHECK(last - std::max(0, first - kv.window + 1) < kv.capacity);
+        }
+    }
     constexpr auto wide = prefill_scratch_rows(512, 16, true, true, false);
     static_assert(wide.activation == 512 && wide.projection == 512 && wide.verify == 16);
     static_assert(wide.norm == 32 && wide.quant == 32 && wide.attention == 32);
@@ -1039,6 +1060,10 @@ void test_wave2_sdma_double_buffer_ring() {
 
 // 12. Wave 2 — Shared-Row Attention LDS (27,904 B <= 32 KiB) & 16.25 MiB scratch alignment
 void test_wave2_shared_row_attn_lds_and_scratch() {
+    static_assert(shared_row_scratch_bytes(true, 2048, 4096, false).total == 16640 * 1024);
+    static_assert(shared_row_scratch_bytes(true, 2048, 2048, false).total == 4160 * 1024);
+    static_assert(shared_row_scratch_bytes(true, 2048, 262144, true).total == 4160 * 1024);
+    static_assert(shared_row_scratch_bytes(false, 2048, 4096, false).total == 1040 * 1024);
     static_assert(kSharedRowLdsBytes == 27904u);
     static_assert(kSharedRowLdsBytes <= 32768u);
     static_assert(32768u - kSharedRowLdsBytes == 4864u);

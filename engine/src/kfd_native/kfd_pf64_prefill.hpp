@@ -58,6 +58,20 @@ struct Pf64PrefillConfig {
     return static_cast<int32_t>(std::min<uint64_t>((live + 15u) & ~uint64_t{15}, capacity));
 }
 
+struct WindowKvPlan {
+    int32_t window, capacity;
+};
+
+// Before the first wrap no query can see more keys than the live prefix.
+// Bound both the kernel window (which must fit) and the padded store range.
+// After wrap, reserve enough extra slots to store a tile before reading row 0.
+[[nodiscard]] constexpr WindowKvPlan plan_window_kv(
+    uint32_t live, int32_t window, int32_t max_tile) noexcept {
+    const auto ring = prompt_kv_capacity_for_tile(window, static_cast<int32_t>(live), max_tile);
+    const auto capacity = bounded_fp16_rows(live, ring);
+    return {std::min(window, capacity), capacity};
+}
+
 struct PrefillScratchRows {
     uint64_t activation, norm, quant, attention, projection, verify;
 };

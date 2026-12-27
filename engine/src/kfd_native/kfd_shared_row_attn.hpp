@@ -77,6 +77,23 @@ static_assert(offsetof(SharedRowAttnCombineArgs, num_splits) == 0x34);
     return (live <= kSharedRowSwaWindow) ? kSharedRowMinSplits : kSharedRowMaxSplits;
 }
 
+struct SharedRowScratchBytes {
+    uint64_t output, stats, total;
+};
+
+// Only short row prefill and scalar decode use this scratch. Compressed
+// global layers bypass the split kernel. Preserve the original split count
+// for each active layer to keep floating-point reduction order unchanged.
+[[nodiscard]] constexpr SharedRowScratchBytes shared_row_scratch_bytes(
+    bool row_prefill, int32_t window, int32_t context, bool cold) noexcept {
+    const auto splits = std::max(select_shared_row_splits(1, window, context),
+                                 cold ? 0 : select_shared_row_splits(0, window, context));
+    const uint64_t rows = row_prefill ? 16 : 1;
+    const auto stats = rows * kSharedRowNumQHeads * splits * sizeof(float);
+    const auto output = stats * kSharedRowHeadDim;
+    return {output, stats, output + 2 * stats};
+}
+
 struct SharedRowSplitBounds {
     int32_t k_min{0};
     int32_t k_limit{0};

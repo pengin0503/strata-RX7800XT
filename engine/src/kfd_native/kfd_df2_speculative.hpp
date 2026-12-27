@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kfd_df2_wave_bc.hpp"
+#include "kfd_pf64_prefill.hpp"
 #include "kfd_driver.hpp"
 #include "kfd_hsaco_registry.hpp"
 #include "pm4_ib_engine.hpp"
@@ -262,7 +263,6 @@ public:
     static constexpr int32_t kNumLayers     = 5;
     static constexpr int32_t kBlockSize     = Df2ContextProjection::block_rows;
     static constexpr int32_t kSwaWindow     = 2048;
-    static constexpr int32_t kKvCap         = 2064;
     static constexpr int32_t kMaskTokenId   = 201818;
     static constexpr int32_t kSelectorRank  = 256;
     static constexpr int32_t kFfnInter      = 19968;
@@ -416,7 +416,7 @@ public:
     }
 
     bool build_ibs(HsacoRegistry& reg, KernargArena& arena, unsigned attn_threads,
-                   int32_t draft_vocab_limit, std::span<const int32_t> prompt_ids,
+                   int32_t draft_vocab_limit, std::span<const int32_t> prompt_ids, uint32_t live_bound,
                    pm4::StaticIB* tree_commit = nullptr,
                    bool profile_df2 = false, bool host_tree32 = false) {
         KfdDriver& drv = *drv_;
@@ -482,8 +482,9 @@ public:
             return (qt == 8u) ? k_q8_0 : k_q4k;
         };
 
-        // 4. Allocate DFlash-2 KV ring (40.3 MiB) + scratch (~24 MiB) + 3 StaticIBs
-        const uint64_t per_kv = abi::align_up(static_cast<uint64_t>(kKvCap) * 8ull * 128ull * 2ull, 256ull);
+        // The draft ring needs at most one 16-row block of overwrite slack.
+        const auto ring = plan_window_kv(live_bound, kSwaWindow, kBlockSize);
+        const uint64_t per_kv = static_cast<uint64_t>(ring.capacity) * 8 * 128 * sizeof(uint16_t);
         auto kv = drv.alloc_buffer(MemoryDomain::VramData, per_kv * 2ull * kNumLayers, false);
         if (!kv) return false;
         kv_slab_ = *kv;
@@ -647,7 +648,7 @@ public:
                     InjectPath{pod, gtt_va_ + offsetof(GttControlSlot, pos),
                         gtt_va_ + offsetof(GttControlSlot, accepted),
                         gtt_va_ + offsetof(GttControlSlot, accepted_len),
-                        kKvCap, neg_log2_theta_div64, kEps}).has_value();
+                        ring.capacity, neg_log2_theta_div64, kEps}).has_value();
             }
 
             // Single 5-layer KV inject kernel; save host pointer to start_pos in GTT KernargArena!
@@ -656,7 +657,7 @@ public:
             out_start_pos_ptr = reinterpret_cast<int32_t*>(karg_base + offsetof(Df2InjectKv5LayersArgs, start_pos));
             if (!HsacoRegistry::emit_kernel(
                 ib, arena, drv, *k_inj5, 8u, static_cast<uint32_t>(L), 5u, 64u, 1u, 1u,
-                Df2InjectKv5LayersArgs{pod, 0, kKvCap, /*is_neox=*/1, neg_log2_theta_div64, kEps})) return false;
+                Df2InjectKv5LayersArgs{pod, 0, ring.capacity, /*is_neox=*/1, neg_log2_theta_div64, kEps})) return false;
             ib.finalize();
             return true;
         };
@@ -783,7 +784,7 @@ public:
                 ib_draft_, arena, drv, *k_qk_b, 40u, kBlockSize, 1u, 64u, 1u, 1u,
                 Df2QkNormRopeBatchedArgs{
                     d_q, d_k, d_v, lv.q_norm, lv.k_norm, 0ull, 0ull,
-                    0, 32, 8, kKvCap, /*apply_rope=*/1, /*is_neox=*/1,
+                    0, 32, 8, ring.capacity, /*apply_rope=*/1, /*is_neox=*/1,
                     neg_log2_theta_div64, kEps, pos_va, 0ull, 0ull, 0})) return false;
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("qk_rope", dp_cur, t1); dp_cur = t1; }
@@ -793,7 +794,7 @@ public:
                 ib_draft_, arena, drv, *k_bidir, 32u, kBlockSize, 1u, attn_threads, 1u, 1u,
                 Df2BidirAttnGqa4Args{
                     d_q, d_k, d_v, lv.k_ring, lv.v_ring, d_attn_f16,
-                    kBlockSize, 0, kSwaWindow, kKvCap, pos_va})) return false;
+                    kBlockSize, 0, ring.window, ring.capacity, pos_va})) return false;
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("bidir_attn", dp_cur, t1); dp_cur = t1; }
 

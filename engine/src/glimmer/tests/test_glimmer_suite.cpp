@@ -1661,6 +1661,24 @@ void test_phase5_bpe_tokenizer_and_utf8_stream() {
   assert(dec.feed("H") == "�H" && !dec.has_pending());
   const std::array<int32_t, 10> split_bytes{260, 0xe6, 264, 0x97, 0xa5, 0, 0xff, 0xf0, 0x9f, 0x9a};
   assert(tok.decode(split_bytes) == std::string("hello日\0��", 15));
+  // Bulk decoding must agree with streaming across omitted IDs, embedded NULs,
+  // malformed codepoints and incomplete tails at different byte alignments.
+  for (size_t n = 0; n <= 32; ++n) {
+    ids.assign(n, 'a');
+    ids.insert(ids.end(), {0, 0xc2, -1, 0x80, 0xf4, 0x8f, 268, 0xbf, 264, 0xbf});
+    const auto valid = std::string(n, 'a') + '\0' + "\u0080\U0010ffff";
+    assert(tok.decode(ids) == valid);
+    ids.insert(ids.end(), {0xe0, 0x9f, 0xbf, 0xed, 0xa0, 0x80, 0xf4, 0x90, 0x80, 0x80,
+                           260, 0xe6, 0x97, '!', 0xf0, 0x9f});
+    assert(tok.decode(ids) == valid + "���" "���" "����" "hello��!�");
+    for (bool include_special : {false, true}) {
+      Utf8StreamDecoder stream;
+      std::string expected;
+      for (auto id : ids) expected += stream.feed(tok.token_bytes(id, include_special));
+      expected += stream.flush();
+      assert(tok.decode(ids, include_special) == expected);
+    }
+  }
   std::string reconstructed;
   for (char c : jp_emoji) {
     reconstructed += dec.feed(std::string_view(&c, 1U));

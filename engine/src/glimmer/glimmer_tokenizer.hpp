@@ -18,6 +18,7 @@
 // ============================================================================
 
 #include "glimmer_config.hpp"
+#include "glimmer_utf8.hpp"
 #include "strata/common/gguf_wire.hpp"
 
 #include <algorithm>
@@ -549,14 +550,16 @@ class GlimmerBpeTokenizer {
 
   [[nodiscard]] std::string decode(std::span<const int32_t> ids,
                                    bool include_special = false) const {
-    Utf8StreamDecoder dec;
+    // Token boundaries can split a codepoint. Validate the joined text once,
+    // using the streaming replacement policy only for malformed output.
     std::string out;
     out.reserve(ids.size());
-    for (int32_t id : ids) {
-      dec.append_to(out, token_bytes(id, include_special));
-    }
-    out += dec.flush();
-    return out;
+    for (int32_t id : ids) out.append(token_bytes(id, include_special));
+    if (detail::valid_utf8(out)) return out;
+    Utf8StreamDecoder dec;
+    auto repaired = dec.feed(out);
+    repaired += dec.flush();
+    return repaired;
   }
 
   [[nodiscard]] bool is_loaded() const noexcept { return loaded_; }

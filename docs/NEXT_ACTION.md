@@ -22,6 +22,7 @@
 
 ## Next action queue
 
+- [Check FFN routing and DFlash-2 loading against `f2310fb92`](KFD_RX7800XT.md#ffn-review). Rebuild the binary and HSACOs together. The post-norm kernel names changed. Cloud Clang 19 failed the zero-scratch check on the same 66 kernels in both builds. Run the strict ROCm 10.2 check before any hardware trial.
 - Prioritize wrong outputs, stability and frequent inference costs. Compare against `a4a1957c9` first, especially 2,048/2,049 and 8,192-token prompts, Tree16/32, short tails and strict appends. Verify the combined ACE command and vector tap layout on hardware. Check CPU detokenization timing separately.
 - Rerun `python3 tools/ci_hardware_free_all.py -j 2` on the saved revision. The clean baseline failed the Python and Node gates. Compare failures before investigating lower-priority cases.
 - Rebuild both host binary and HSACOs on ROCm 10.2. Verify Wave32, zero private scratch and LDS ≤ 32 KiB.

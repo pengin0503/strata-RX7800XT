@@ -58,11 +58,11 @@ build_kfd_revision "$PWD"
 
 ## 同じ条件で測る
 
-変更前の `ef15fc3d5` を別ディレクトリにチェックアウトし、両方の実行ファイルを**新しい計測ツール**から呼ぶ。モデルの保存先、画面出力の有無と VRAM 上限を両方で揃える。スワップと意図しない SSD 退避は 0 B が条件。
+変更前のリビジョンを別ディレクトリにチェックアウトし、両方の実行ファイルを**新しい計測ツール**から呼ぶ。モデルの保存先、画面出力の有無と VRAM 上限を両方で揃える。スワップと意図しない SSD 退避は 0 B が条件。
 
 ```bash
 BASE_TREE="$(mktemp -d)/base"
-git worktree add --detach "$BASE_TREE" ef15fc3d5 && build_kfd_revision "$BASE_TREE"
+git worktree add --detach "$BASE_TREE" "${BASE_REV:-f2310fb92}" && build_kfd_revision "$BASE_TREE"
 ```
 
 両方のビルドが通ったら次を実行する。`--card auto` は KFD から `gfx1101` の DRM カードを探す。候補が一意でない場合は `--card card0` など実機のカード番号を指定する。
@@ -108,6 +108,31 @@ python3 tools/kfd_unified_bench.py --compare-ab "$OUT/base.json" "$OUT/candidate
 出力ハッシュが違うときは `baseline_hash_mismatches` のケースから確認する。特に日本語と多言語では、バッチとサーバーがリクエストごとにドラフト語彙を更新する。採用前に [実験手順](ARCHITECTURE_EXPERIMENT_PROTOCOL.md) に従い、実機で KLD、実際の回答、長文の再現性、連続実行、SSD 退避を確認する。短い Needle の合格だけでは長文の精度は分からない。
 
 `--dflash2 tree32` は上位ノードを採用したときだけ追加の 16 行を計算する。`--kv-2bit` で圧縮領域に達する場合は `off`、`tree`、`tree-chain` が対象で、Tree32 と検証リプレイは非対応。`--ctx 4096` の試験だけでは圧縮領域の検証にはならない。
+
+<a id="ffn-review"></a>
+
+## FFN と DFlash-2 の検証
+
+比較元は `f2310fb92`。実機では[ビルド](#build)と[比較](#compare)を順に実行する。以前の比較を再現する場合は開始前に `BASE_REV=ef15fc3d5` を指定する。
+
+- **混合量子化**　Gate と Up を別々に計算する層で Down が IQ3_S または IQ3_XXS の場合、SiLU の FP16 出力から INT8 とスケールを生成する。Verify16 と Tree32 をそれぞれ確認する。以前は FP32 の中間値を誤読し得たため、この構成で出力が変わる場合はスカラー経路を参照する。
+- **計算量**　短い行の分離経路では SiLU と FP16 変換を統合し、該当層ごとにカーネル起動とバリアを各 1 回削減した。1 枚構成で次の射影がすべて K 量子化なら、正規化後の INT8 生成も省く。IQ3 を含む層では引き続き生成する。
+- **読み込み**　同じ世代の本体とドラフトを使い、Q4_K と Q8_0 の両方でテンソル形状と型の検査、起動時間、採択率を確認する。起動時の `mem_info_vram_used` が取得できない場合は停止する。外部使用量は起動後も変わるため、別途ボード全体のピークを確認する。
+
+クラウドでは Xeon Platinum 8573C の 1 コアで GCC 14.2 `-O3 -march=native`、`bench_host_pipeline` の 256 KiB 入力を交互に 7 回測定した。トークン列から文字列への一括変換の中央値は ASCII で 1,114 → 541 µs、混在テキストで 2,003 → 986 µs。チェックサムは一致した。SSE の中央値は 186 → 197 µs で、この試行では改善していない。
+
+オフラインの Clang 19.1.7 では、比較元にも宣言の `alignas` の位置だけを直して同じ条件でコンパイルした。PF128 の Q4_K 同士の融合カーネルは 33,748 → 32,692 バイト、スレッドごとのスクラッチは 656 → 604 バイト。DFlash-2 の同じ 66 カーネルで両方とも厳格検査に失敗した。新しい正規化カーネル 5 本はすべてスクラッチ 0 B、LDS 32 KiB。クラウドの生成物は実機で使わず、ROCm 10.2 でホストと HSACO を再ビルドする。
+
+厳格検査を通過後、上記の比較で使った変数と、512 トークン以上でコンテキストに収まる同一の入力ファイルを使う。各リビジョンのプロファイルで `post_attn_norm`、`post_ffn_norm` と FFN の時間を比較する。
+
+```bash
+for tree in "$BASE_TREE" "$PWD"; do
+  "$tree/build-kfd-native/strata-glimmer-kfd" --gpu2 off \
+    --hsaco-dir "$tree/build-kfd-native-hsaco/hsaco" --model "$MODEL" \
+    --dflash2-model "$DRAFT" --dflash2 tree --ctx 4096 --prefill512 \
+    --prompt-file "${PROMPT_FILE:?Set PROMPT_FILE}" --max-tokens 128 --profile-pf --profile-v16
+done
+```
 
 <a id="evidence"></a>
 

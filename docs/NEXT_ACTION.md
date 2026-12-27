@@ -11,7 +11,7 @@
 - **Immediate next actions:**
   1. Replug display cable to Ryzen 7 9700X iGPU (`gfx1036`) to reclaim `~1.0–1.2 GiB` VRAM on RX 7800 XT so `2-GPU Q4_K_M + DFlash-2` auto-plans `k=22` instead of `k=30` (headless `15,872 MiB` full cap).
   2. With explicit user approval (`sudo`), A/B benchmark RTX 3060 power limits (`150 W → 100 / 110 / 120 W` via `sudo nvidia-smi -pl`) for optimal `tok/s` vs `tok/J` and JPY/1M tokens.
-  3. Target next top remaining stages: `Q4_K_M` PF512 `ffn_gu128_q44` (`42.4%` = 191 ms) & Verify16 `ffn_gu_q4k_fused` (`34.2%` = 11.50 ms/r) + `Q5_K`/`Q6_K` PF128 VGPR reduction (`181 → <= 128` VGPRs).
+  3. Execute the 5-pillar 28 GB 2-GPU architecture roadmap saved in [`docs/research/RX7800XT_HETERO_2GPU_28GB_ARCHITECTURE_DESIGN_2026_12_27.md`](research/RX7800XT_HETERO_2GPU_28GB_ARCHITECTURE_DESIGN_2026_12_27.md): (Stage 1) `cudaGraphExec_t` + per-layer `k[l]` & `Q6_K`-only symmetric INT8 MMA on `sm_86`, (Stage 2) Vocab-Parallel 202K LM-Head (`70/30` AMD/NV, `128 B` D2H, frees `+833 MiB` AMD VRAM), (Stage 3) Full DFlash-2 Drafter on RTX 3060 + Async Tap/Pipelined Speculation (hides `4.71 ms/r` Draft + frees `1.8–2.9 GiB` AMD VRAM), (Stage 4) Parallel `attn_gate` / Row-Split `O-proj` + DMA-only zero-`memcpy` stress probe, (Stage 5) Context-Parallel Split-KV Attention (`256K–1M` exact Online-Softmax), Prefill Micro-Batch Pipeline, and 28 GB high-precision models (`Q5_K_M/Q6_K`, `Qwen4-35B-A3B` 100% NV PLE).
 - Earlier baseline reference (`a4a1957c9`): See [host checks and outstanding risks](KFD_RX7800XT.md#review-20261227).
 - The latest changes to KFD uploads, memory planning and tree commits await RX 7800 XT verification.
 - The [CPU measurements and allocation estimates](KFD_RX7800XT.md#evidence) describe host and buffer costs only.

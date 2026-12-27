@@ -1573,6 +1573,22 @@ void test_phase5_bpe_tokenizer_and_utf8_stream() {
     assert(split.encode("hello<|eot|>日本語", test_ids, true));
     assert(test_ids[0] == 260 && test_ids[1] == 264);
     assert(split.decode(test_ids) == "hello日本語");
+    // Share working storage across words, single bytes and special-token
+    // boundaries without preserving merge candidates from previous pieces.
+    std::vector<int32_t> expected;
+    std::string input;
+    for (int i = 0; i < 128; ++i) {
+      input += "hello!<|eot|>hello\n";
+      expected.insert(expected.end(), {260, '!', 264, 260, '\n'});
+    }
+    assert(split.encode(input, test_ids, true) && test_ids == expected);
+    input += "hello\xff";
+    const auto unsplit = GlimmerBpeTokenizer::make_synthetic();
+    assert(unsplit.encode(input, expected, true));
+    assert(split.encode(input, test_ids, true) && test_ids == expected);
+    parts.clear();
+    assert(!split_llama4("hello world\xff", [&](auto piece) { parts.push_back(piece); }));
+    assert(parts.empty());
   }
 #endif
   const auto tok = GlimmerBpeTokenizer::make_synthetic();

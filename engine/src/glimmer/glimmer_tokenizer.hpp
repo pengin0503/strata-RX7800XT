@@ -59,17 +59,26 @@ template <typename Emit>
     constexpr char regex[] = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
     int error = 0;
     PCRE2_SIZE offset = 0;
-    return Pattern(pcre2_compile_8(reinterpret_cast<PCRE2_SPTR8>(regex), sizeof(regex) - 1,
-                                  PCRE2_UTF | PCRE2_UCP | PCRE2_ANCHORED,
-                                  &error, &offset, nullptr), pcre2_code_free_8);
+    Pattern code(pcre2_compile_8(reinterpret_cast<PCRE2_SPTR8>(regex), sizeof(regex) - 1,
+                                 PCRE2_UTF | PCRE2_UCP | PCRE2_ANCHORED,
+                                 &error, &offset, nullptr), pcre2_code_free_8);
+    // pcre2_match also works on builds without JIT or when executable
+    // memory is unavailable. Compile before publishing the shared pattern.
+    if (code) (void)pcre2_jit_compile_8(code.get(), PCRE2_JIT_COMPLETE);
+    return code;
   }();
   if (!pattern) return false;
   Match match(pcre2_match_data_create_from_pattern_8(pattern.get(), nullptr), pcre2_match_data_free_8);
   if (!match) return false;
   for (size_t pos = 0; pos < text.size();) {
     // First call validates the entire UTF-8 subject. Advance only by complete matches.
-    const int rc = pcre2_match_8(pattern.get(), reinterpret_cast<PCRE2_SPTR8>(text.data()),
-                                 text.size(), pos, pos ? PCRE2_NO_UTF_CHECK : 0, match.get(), nullptr);
+    const auto run = [&](uint32_t flags) {
+      return pcre2_match_8(pattern.get(), reinterpret_cast<PCRE2_SPTR8>(text.data()),
+                           text.size(), pos, flags, match.get(), nullptr);
+    };
+    const uint32_t flags = pos ? PCRE2_NO_UTF_CHECK : 0;
+    int rc = run(flags);
+    if (rc == PCRE2_ERROR_JIT_STACKLIMIT) rc = run(flags | PCRE2_NO_JIT);
     if (rc < 1) return false;
     const auto* bounds = pcre2_get_ovector_pointer_8(match.get());
     if (bounds[0] != pos || bounds[1] <= pos) return false;
@@ -503,8 +512,9 @@ class GlimmerBpeTokenizer {
       return false;
     }
 
+    MergeScratch scratch;
     auto append_segment = [&](std::string_view segment) {
-      if (encode_bpe_segment(segment, out_ids)) return true;
+      if (encode_bpe_segment(segment, out_ids, scratch)) return true;
       out_ids.clear();
       if (err) *err = "vocabulary lacks an ordinary token for an input byte";
       return false;
@@ -717,23 +727,40 @@ class GlimmerBpeTokenizer {
 #ifdef GLIMMER_HAVE_PCRE2
   bool llama4_split_ = false;
 #endif
-  bool encode_bpe_segment(std::string_view seg, std::vector<int32_t>& out_ids) const {
+  // One workspace per encode. Short llama4 matches and ordinary segments
+  // separated by control tokens reuse capacity without sharing mutable state.
+  struct MergeScratch {
+    std::vector<SymbolNode> nodes;
+    std::vector<uint64_t> heap;
+  };
+
+  bool encode_bpe_segment(std::string_view seg, std::vector<int32_t>& out_ids,
+                          MergeScratch& scratch) const {
 #ifdef GLIMMER_HAVE_PCRE2
     if (llama4_split_) {
       const size_t start = out_ids.size();
       bool ok = true;
       if (split_llama4(seg, [&](std::string_view piece) {
-            if (ok) ok = merge_bpe_piece(piece, out_ids);
+            if (ok) ok = merge_bpe_piece(piece, out_ids, scratch);
           })) return ok;
-      out_ids.resize(start);  // Preserve the original byte path on invalid UTF-8 or a match error.
+      // Discard only this segment before retrying the original byte path.
+      out_ids.erase(out_ids.begin() + static_cast<std::ptrdiff_t>(start), out_ids.end());
     }
 #endif
-    return merge_bpe_piece(seg, out_ids);
+    return merge_bpe_piece(seg, out_ids, scratch);
   }
 
-  bool merge_bpe_piece(std::string_view seg, std::vector<int32_t>& out_ids) const {
+  bool merge_bpe_piece(std::string_view seg, std::vector<int32_t>& out_ids,
+                       MergeScratch& scratch) const {
     if (seg.empty()) return true;
-    std::vector<SymbolNode> nodes;
+    if (seg.size() == 1) {
+      const int32_t id = byte_ids_[static_cast<unsigned char>(seg.front())];
+      if (id < 0) return false;
+      out_ids.push_back(id);
+      return true;
+    }
+    auto& nodes = scratch.nodes;
+    nodes.clear();
     nodes.reserve(seg.size());
     for (unsigned char b : seg) {
       const int32_t id = byte_ids_[b];
@@ -745,7 +772,8 @@ class GlimmerBpeTokenizer {
 
     // Packed (rank, left index) orders equal ranks left-to-right. Heapify
     // the initial candidates in one pass, then update only adjacent pairs.
-    std::vector<uint64_t> heap;
+    auto& heap = scratch.heap;
+    heap.clear();
     const auto add_pair = [&](int32_t i) {
       if (i < 0 || nodes[i].next < 0) return;
       const auto key = pack_pair(nodes[i].id, nodes[nodes[i].next].id);

@@ -28,6 +28,11 @@ KFD 本体をビルドしてデスクトップから起動すると、通常の 
 
 KFD は対象 GGUF が `tokenizer.ggml.pre=llama4` を指定したとき、CLI、バッチ、サーバーの全経路で BPE の前に既存の llama4 分割を適用する。未指定や他の指定は従来どおり。以前のバイナリとは入力 ID が変わり得る。実用評価では入力文を固定し、演算の KLD を比較するときは入力 ID も照合する。
 
+`llama4` では 1 回の入力内で BPE 作業領域を使い回す。PCRE2 の JIT が使えない場合は通常のマッチングを使う。`bench_host_pipeline` の `llama4/mixed` は日本語・コード・絵文字を混ぜた入力を測る。
+
+- AMD EPYC 9V74 の 1 コア、GCC 14.2、`-O3 -march=native`、約 256 KiB、合成語彙 268 件で変更前後を交互に各 5 回測定した。混在入力のトークン化の中央値は 24.28 → 7.68 ms。出力ベクトルの容量を再利用した状態で、1 回あたりの C++ `operator new` 呼び出しは 87,385 → 4 回。PCRE2 内部の C の確保は含まない。
+- 別途、特殊トークン、不正 UTF-8、長い単語を含む 12,012 件で変更前後の ID 列が一致した。混在入力を文字列に戻す時間は同じ計測で 0.82 → 0.95 ms、関数を分離した 3 回の中央値で 1.05 → 1.07 ms。GPU 上の生成速度と初回応答時間は未測定。
+
 ```bash
 cmake -S engine/src/kfd_native -B build-kfd-native -DCMAKE_BUILD_TYPE=Release
 cmake --build build-kfd-native -j4 --target strata-glimmer-kfd \

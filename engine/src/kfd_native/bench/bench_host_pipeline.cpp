@@ -51,6 +51,17 @@ int main() {
         });
     }
 
+#ifdef GLIMMER_HAVE_PCRE2
+    tok.enable_llama4_split(true);
+    for (const auto* input : {&ascii, &mixed}) {
+        measure(input == &ascii ? "llama4/ASCII" : "llama4/mixed", 8, [&] {
+            check(tok.encode(*input, ids));
+            return ids.size();
+        });
+        check(tok.decode(ids) == *input);
+    }
+#endif
+
     const std::string chat = R"({"messages":[{"role":"user","content":")" + mixed +
                              R"("}],"max_tokens":32,"stream":true})";
     const std::string raw = R"({"prompt":")" + mixed + R"(","max_tokens":32,"stream":true})";

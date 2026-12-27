@@ -80,6 +80,8 @@ target_include_directories(strata-glimmer-kfd PRIVATE
 )
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(KFD_PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
+target_compile_definitions(bench_host_pipeline PRIVATE GLIMMER_HAVE_PCRE2=1)
+target_link_libraries(bench_host_pipeline PRIVATE PkgConfig::KFD_PCRE2)
 target_compile_definitions(strata-glimmer-kfd PRIVATE GLIMMER_HAVE_PCRE2=1)
 target_link_libraries(strata-glimmer-kfd PRIVATE strata_kfd_native PkgConfig::KFD_PCRE2)
 

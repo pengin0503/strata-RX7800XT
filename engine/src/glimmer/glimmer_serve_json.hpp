@@ -3,6 +3,9 @@
 // Shared bounded JSON cursor for the Glimmer and KFD request parsers.
 #include "../../include/strata/common/http_json_core.hpp"
 
+#include <bit>
+#include <emmintrin.h>
+
 namespace strata::glimmer::detail {
 
 inline void skip_json_ws(std::string_view s, size_t& i) noexcept {
@@ -40,6 +43,61 @@ inline void append_utf8_codepoint(std::string& out, uint32_t cp) {
   }
 }
 
+// Check the raw request once, before any nested value spans are revisited.
+// The JSON parser separately checks escaped UTF-16 surrogate pairs.
+[[nodiscard]] inline bool valid_request_utf8(std::string_view s) noexcept {
+  size_t i = 0;
+  while (i < s.size()) {
+    if (s.size() - i >= 16) {
+      const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s.data() + i));
+      const auto mask = static_cast<unsigned>(_mm_movemask_epi8(bytes));
+      if (!mask) {
+        i += 16;
+        continue;
+      }
+      i += std::countr_zero(mask);
+    }
+    unsigned char c = s[i];
+    if (c < 0x80) {
+      ++i;
+      continue;
+    }
+    do {
+      if (c < 0xc2 || c > 0xf4) return false;
+      const size_t n = c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+      if (s.size() - i < n) return false;
+      const unsigned char second = s[i + 1];
+      if ((second & 0xc0) != 0x80 ||
+          (c == 0xe0 && second < 0xa0) || (c == 0xed && second >= 0xa0) ||
+          (c == 0xf0 && second < 0x90) || (c == 0xf4 && second >= 0x90)) return false;
+      if (n >= 3 && (s[i + 2] & 0xc0) != 0x80) return false;
+      if (n == 4 && (s[i + 3] & 0xc0) != 0x80) return false;
+      i += n;
+      if (i == s.size()) return true;
+      c = s[i];
+    } while (c >= 0x80);
+  }
+  return true;
+}
+
+// Find the next quote, escape or unescaped control byte. Only load complete
+// blocks so a bounded view can end exactly at a page boundary.
+inline void skip_json_string_run(std::string_view s, size_t& i) noexcept {
+  while (s.size() - i >= 16) {
+    const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s.data() + i));
+    const auto delimiter = _mm_or_si128(_mm_cmpeq_epi8(bytes, _mm_set1_epi8('"')),
+                                        _mm_cmpeq_epi8(bytes, _mm_set1_epi8('\\')));
+    const auto control = _mm_cmpeq_epi8(_mm_subs_epu8(bytes, _mm_set1_epi8(31)), _mm_setzero_si128());
+    const auto mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(delimiter, control)));
+    if (mask) {
+      i += std::countr_zero(mask);
+      return;
+    }
+    i += 16;
+  }
+  while (i < s.size() && s[i] != '"' && s[i] != '\\' && static_cast<unsigned char>(s[i]) >= 0x20u) ++i;
+}
+
 // RFC 8259 string literal parser starting at s[i] == '"'. Advances i past closing '"'.
 [[nodiscard]] inline bool parse_json_string_token(std::string_view s,
                                                   size_t& i,
@@ -50,17 +108,10 @@ inline void append_utf8_codepoint(std::string& out, uint32_t cp) {
   while (i < s.size()) {
     // Copy plain text in runs, avoiding a push_back for every prompt byte.
     const size_t start = i;
-    while (i < s.size() && s[i] != '"' && s[i] != '\\' && static_cast<unsigned char>(s[i]) >= 0x20u) ++i;
+    skip_json_string_run(s, i);
+    if (i == s.size() || static_cast<unsigned char>(s[i]) < 0x20u) return false;
     if (out) out->append(s.data() + start, i - start);
-    if (i == s.size()) return false;
-    const unsigned char c = static_cast<unsigned char>(s[i]);
-    if (c == '"') {
-      ++i;
-      return true;
-    }
-    if (c < 0x20u) return false;  // RFC 8259 forbids unescaped control characters
-    // Only a backslash can terminate the run without ending the string.
-    ++i;
+    if (s[i++] == '"') return true;
     if (i >= s.size()) return false;
     const char esc = s[i++];
     switch (esc) {

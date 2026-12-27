@@ -3,6 +3,8 @@
 // and Wave C (Hybrid HistoryCopy + Neural Draft Arbitrator) types.
 // Zero <linux/kfd_ioctl.h>, zero HIP, zero ROCr dependencies.
 
+#include "../glimmer/glimmer_config.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -19,11 +21,37 @@ namespace strata::kfd {
 // ============================================================================
 inline constexpr int32_t kDraftRows = 49152;
 
+// df2_pack_tap_f16_vec4_kernel converts four FP32 columns per thread.
+// One 6656-wide row fits exactly in thirteen 128-thread workgroups.
+struct alignas(8) Df2PackTapVec4Args {
+    uint64_t layer_input, taps;
+    int32_t tap_slot;
+    int32_t H = glimmer::DFlash2Config::kHiddenSize;
+
+    struct Grid { uint32_t x, y, threads; };
+    [[nodiscard]] static constexpr Grid grid(uint32_t rows) noexcept {
+        constexpr uint32_t threads = 128;
+        constexpr uint32_t width = glimmer::DFlash2Config::kHiddenSize;
+        static_assert(width % (4 * threads) == 0);
+        return {width / (4 * threads), rows, threads};
+    }
+};
+
 // The injector gathers by tree node ID, independent of accepted path depth.
 // Each 16-row projection writes one half of each layer in Tree32 mode.
 struct Df2ContextProjection {
-    static constexpr int32_t block_rows = 16;
+    static constexpr int32_t block_rows = glimmer::DFlash2Config::kBlockSize;
+    static constexpr int32_t window = glimmer::DFlash2Config::kSwaWindow;
     bool tree32;
+
+    // Draft attention first runs at prompt_end and only advances. Skip
+    // blocks strictly before its window without regrouping any live rows.
+    // A return value of rows skips the whole tile, including a short tail.
+    [[nodiscard]] static constexpr int32_t first_prefill_offset(
+        int32_t pos, int32_t rows, int32_t prompt_end) noexcept {
+        const int32_t expired = std::max(0, prompt_end - pos - window);
+        return expired >= rows ? rows : expired / block_rows * block_rows;
+    }
 
     [[nodiscard]] constexpr uint64_t offset(uint32_t layer, uint32_t row = 0) const noexcept {
         const uint64_t rows = tree32 ? 2 * block_rows : block_rows;

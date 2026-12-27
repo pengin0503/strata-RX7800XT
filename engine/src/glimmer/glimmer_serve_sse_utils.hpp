@@ -379,6 +379,31 @@ inline size_t utf8_safe_prefix_len(std::string_view s) noexcept {
 // bytes (plus any incomplete UTF-8 lead/continuation tail) so stop strings never
 // leak into streamed SSE deltas.
 class StreamingStopMatcher {
+  // Track each stop's longest prefix at the current stream position. KMP
+  // fallback handles overlapping prefixes without rescanning held text.
+  struct Pattern {
+    std::string text;
+    std::vector<size_t> fallback;
+    size_t matched = 0;
+
+    explicit Pattern(const std::string& s) : text(s), fallback(s.size()) {
+      for (size_t i = 1, j = 0; i < text.size(); ++i) {
+        while (j && text[i] != text[j]) j = fallback[j - 1];
+        if (text[i] == text[j]) ++j;
+        fallback[i] = j;
+      }
+    }
+
+    size_t advance(std::string_view delta, size_t offset) noexcept {
+      for (char ch : delta) {
+        ++offset;
+        while (matched && text[matched] != ch) matched = fallback[matched - 1];
+        if (text[matched] == ch && ++matched == text.size()) return offset - matched;
+      }
+      return std::string::npos;
+    }
+  };
+
  public:
   struct StepResult {
     std::string emit;
@@ -390,9 +415,9 @@ class StreamingStopMatcher {
     stops_.reserve(std::min(cfg.sequences.size(), StopSequenceConfig::kMaxStopStrings));
     for (const auto& s : cfg.sequences) {
       if (s.empty()) continue;
-      if (std::find(stops_.begin(), stops_.end(), s) != stops_.end()) continue;
+      if (std::any_of(stops_.begin(), stops_.end(), [&](const auto& p) { return p.text == s; })) continue;
       if (stops_.size() >= StopSequenceConfig::kMaxStopStrings) break;
-      stops_.push_back(s);
+      stops_.emplace_back(s);
       max_len_ = std::max(max_len_, s.size());
     }
   }
@@ -413,15 +438,19 @@ class StreamingStopMatcher {
       return res;
     }
 
+    const size_t offset = pending_.size();
     pending_.append(delta);
+    size_t hold = 0;
 
     if (!stops_.empty()) {
       size_t best_pos = std::string::npos;
       size_t best_len = 0U;
       const std::string* best_seq = nullptr;
 
-      for (const auto& seq : stops_) {
-        const size_t pos = pending_.find(seq);
+      for (auto& pattern : stops_) {
+        const size_t pos = pattern.advance(delta, offset);
+        hold = std::max(hold, pattern.matched);
+        const auto& seq = pattern.text;
         if (pos == std::string::npos) continue;
         if (pos < best_pos || (pos == best_pos && seq.size() > best_len)) {
           best_pos = pos;
@@ -441,7 +470,6 @@ class StreamingStopMatcher {
       }
     }
 
-    const size_t hold = max_holdback();
     if (pending_.size() <= hold) return res;
 
     const size_t candidate_end = pending_.size() - hold;
@@ -461,11 +489,12 @@ class StreamingStopMatcher {
     }
     std::string tail = utf8_sanitize(pending_);
     pending_.clear();
+    for (auto& pattern : stops_) pattern.matched = 0;
     return tail;
   }
 
  private:
-  std::vector<std::string> stops_;
+  std::vector<Pattern> stops_;
   size_t max_len_ = 0U;
   std::string pending_;
   bool stopped_ = false;
@@ -486,8 +515,9 @@ struct StreamMetrics {
   }
 
   [[nodiscard]] double tok_per_s() const noexcept {
-    if (!std::isfinite(decode_ms) || decode_ms <= 0.0) return 0.0;
-    return finite_or_zero((static_cast<double>(completion_tokens) * 1000.0) / decode_ms);
+    // Prefill produces the first token. Usage includes it, decode time doesn't.
+    if (completion_tokens <= 1 || !std::isfinite(decode_ms) || decode_ms <= 0.0) return 0.0;
+    return finite_or_zero((static_cast<double>(completion_tokens - 1) * 1000.0) / decode_ms);
   }
 };
 
@@ -523,43 +553,54 @@ inline std::string format_usage_json(const StreamMetrics& m) {
   return (raw_ms == 0ULL) ? 1ULL : raw_ms;
 }
 
-inline std::string format_sse_delta_chunk(
-    std::string_view cid,
-    std::string_view model,
-    std::string_view delta) {
-  std::ostringstream oss;
-  oss.imbue(std::locale::classic());
-  oss << "data: {\"id\":\"" << json_escape(cid)
-      << "\",\"object\":\"chat.completion.chunk\""
-      << ",\"model\":\"" << json_escape(model) << "\""
-      << ",\"choices\":[{\"index\":0,\"delta\":{\"content\":\""
-      << json_escape(delta) << "\"},\"finish_reason\":null}]}\n\n";
-  return oss.str();
-}
+enum class CompletionKind { Chat, Text };
 
-inline std::string format_sse_final_chunk(
-    std::string_view cid,
-    std::string_view model,
-    std::string_view finish_reason,
-    const StreamMetrics& m,
-    bool include_usage,
-    bool append_done = true) {
-  std::ostringstream oss;
-  oss.imbue(std::locale::classic());
-  oss << "data: {\"id\":\"" << json_escape(cid)
-      << "\",\"object\":\"chat.completion.chunk\""
-      << ",\"model\":\"" << json_escape(model) << "\""
-      << ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
-      << json_escape(finish_reason) << "\"}]";
-  if (include_usage) {
-    oss << ",\"usage\":" << format_usage_json(m);
+// Reuse the escaped envelope and storage for every token on one connection.
+// A returned view is valid until the next call on this formatter.
+class SseChunkFormatter {
+ public:
+  SseChunkFormatter(std::string_view id, std::string_view model, CompletionKind kind)
+      : chat_(kind == CompletionKind::Chat) {
+    frame_.reserve(id.size() + model.size() + 192);
+    frame_ = "data: {\"id\":\"";
+    frame_ += json_escape(id);
+    frame_ += chat_ ? "\",\"object\":\"chat.completion.chunk\"" : "\",\"object\":\"text_completion\"";
+    frame_ += ",\"model\":\"";
+    frame_ += json_escape(model);
+    frame_ += "\",\"choices\":[{\"index\":0,";
+    prefix_size_ = frame_.size();
   }
-  oss << ",\"timings\":" << format_timings_json(m) << "}\n\n";
-  if (append_done) {
-    oss << "data: [DONE]\n\n";
+
+  [[nodiscard]] std::string_view delta(std::string_view text) & {
+    frame_.resize(prefix_size_);
+    frame_ += chat_ ? "\"delta\":{\"content\":\"" : "\"text\":\"";
+    frame_ += json_escape(text);
+    frame_ += chat_ ? "\"},\"finish_reason\":null}]}\n\n" : "\",\"finish_reason\":null}]}\n\n";
+    return frame_;
   }
-  return oss.str();
-}
+
+  [[nodiscard]] std::string_view finish(std::string_view reason, const StreamMetrics& metrics,
+                                        bool include_usage) & {
+    frame_.resize(prefix_size_);
+    frame_ += chat_ ? "\"delta\":{}" : "\"text\":\"\"";
+    frame_ += ",\"finish_reason\":\"";
+    frame_ += json_escape(reason);
+    frame_ += "\"}]";
+    if (include_usage) {
+      frame_ += ",\"usage\":";
+      frame_ += format_usage_json(metrics);
+    }
+    frame_ += ",\"timings\":";
+    frame_ += format_timings_json(metrics);
+    frame_ += "}\n\ndata: [DONE]\n\n";
+    return frame_;
+  }
+
+ private:
+  bool chat_;
+  std::string frame_;
+  size_t prefix_size_;
+};
 
 inline std::string format_non_stream_completion(
     std::string_view cid,

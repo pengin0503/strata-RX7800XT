@@ -83,6 +83,29 @@ class CompareReportsTest(unittest.TestCase):
         self.assertIsNone(result["peak_amd_vram_mib"]["cand"])
         self.assertIn("| Peak AMD VRAM (MiB) | 15000.0 | - | - |", bench.format_ab_markdown(result))
 
+    def test_compares_median_startup_separately_from_generation(self):
+        report = {**self.report, "execution_mode": "isolated"}
+        base = {**report, "load_repack_ib_s": {"r0": 15.0, "r1": 2.5, "r2": 2.0}}
+        cand = {**report, "load_repack_ib_s": {"r0": 2.0, "r1": 2.0, "r2": 1.0}}
+        diff = bench.compare_ab_reports(base, cand)
+        self.assertEqual(diff.get("median_load_repack_ib_s"), {"base": 2.5, "cand": 2.0})
+        self.assertIn("| Median load+repack+IB (s) | 2.500 | 2.000 | -0.500 s |", bench.format_ab_markdown(diff))
+        self.assertEqual(diff["fixed_decode_tok_s"]["delta_pct"], 0.0)
+
+    def test_unavailable_startup_preserves_missing_or_incomplete_measurements(self):
+        incomplete = {**self.report, "load_repack_ib_s": {"r0": 2.0, "r1": None}}
+        diff = bench.compare_ab_reports(self.report, incomplete)
+        self.assertEqual(diff.get("median_load_repack_ib_s"), {"base": None, "cand": None})
+        self.assertIn("| Median load+repack+IB (s) | - | - | - |", bench.format_ab_markdown(diff))
+
+    def test_startup_delta_requires_known_matching_execution_modes(self):
+        for left, right in [("single_load", "isolated"), (None, None)]:
+            with self.subTest(left=left, right=right):
+                base = {**self.report, "execution_mode": left, "load_repack_ib_s": {"batch": 3.0}}
+                cand = {**self.report, "execution_mode": right, "load_repack_ib_s": {"r0": 2.0}}
+                diff = bench.compare_ab_reports(base, cand)
+                self.assertIn("| Median load+repack+IB (s) | 3.000 | 2.000 | - |", bench.format_ab_markdown(diff))
+
 
 class TelemetryTest(unittest.TestCase):
     def test_missing_or_zero_vram_cannot_pass(self):
@@ -149,6 +172,14 @@ class TelemetryTest(unittest.TestCase):
                 max_vram_mib=15872,
                 expect_substr_by_id={},
             )
+
+    def test_batch_preserves_unicode_separators_inside_generated_text(self):
+        reply = "一行目\u2028二行目\u2029段落\u0085末尾"
+        record = json.dumps({"id": "r0", "output_text": reply}, ensure_ascii=False)
+        rows = bench.parse_batch_jsonl_records(
+            record + "\n", peak={}, max_vram_mib=15872, expect_substr_by_id={"r0": reply}
+        )
+        self.assertTrue(rows[0]["needle_ok"])
 
 
 class CardSelectionTest(unittest.TestCase):
@@ -228,7 +259,8 @@ class BenchmarkCommandTest(unittest.TestCase):
         core.write_text(
             f"#!{sys.executable}\n"
             "import json, pathlib, sys\n"
-            "out = 'ALPHA-7392-MIYAZAKI DELTA-4819-RDNA3 OMEGA-9054-GLIMMER'\n"
+            "print('[KFD NATIVE] 0 HIP / 0 ROCr | load+repack+IB=2.125s | weights=123 MiB')\n"
+            "out = 'ALPHA-7392-MIYAZAKI DELTA-4819-RDNA3 OMEGA-9054-GLIMMER\\r\\n日本語\\r'\n"
             "if '--batch-jsonl' in sys.argv:\n"
             "    src = pathlib.Path(sys.argv[sys.argv.index('--batch-jsonl') + 1])\n"
             "    dst = pathlib.Path(sys.argv[sys.argv.index('--batch-out') + 1])\n"
@@ -270,13 +302,24 @@ class BenchmarkCommandTest(unittest.TestCase):
         self.assertEqual(self.run_benchmark(base)[0], 0)
         return base
 
-    def test_identical_workload_matches_across_execution_modes(self):
+    def test_identical_workload_matches_across_execution_modes_with_crlf_output(self):
         base = self.make_baseline()
         cand = self.root / "isolated.json"
         self.assertEqual(self.run_benchmark(cand, "--isolated", "--baseline-json", str(base))[0], 0)
         result = json.loads(cand.read_text())
         self.assertEqual(result["card"], "card1")
         self.assertTrue(result["gates"]["hash_parity_ok"])
+
+    def test_records_one_startup_sample_per_process(self):
+        batch = json.loads(self.make_baseline().read_text())
+        self.assertEqual(batch.get("load_repack_ib_s"), {"batch": 2.125})
+        output = self.root / "isolated.json"
+        rc, summary, _ = self.run_benchmark(output, "--isolated")
+        self.assertEqual(rc, 0)
+        isolated = json.loads(output.read_text())
+        ids = [f"r{i}" for i in range(4)] + [f"c{i}" for i in range(6)] + [f"needle_{i}" for i in range(3)]
+        self.assertEqual(isolated.get("load_repack_ib_s"), dict.fromkeys(ids, 2.125))
+        self.assertEqual(json.loads(summary).get("load_repack_ib_s"), isolated["load_repack_ib_s"])
 
     def test_strict_baseline_fails_when_same_case_id_uses_a_different_prompt(self):
         base = self.make_baseline()

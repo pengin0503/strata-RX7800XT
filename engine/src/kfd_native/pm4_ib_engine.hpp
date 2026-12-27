@@ -222,6 +222,13 @@ struct alignas(64) StaticIB {
         while (size_dw & 7u) emit(0xFFFF1000u);
     }
 
+    // Keep a dispatchable view of the commands so far. Subsequent commands
+    // extend the original IB without changing the prefix length.
+    [[nodiscard]] constexpr StaticIB finalized_prefix() noexcept {
+        finalize();
+        return *this;
+    }
+
     constexpr void patch_u32(uint32_t dw_idx, uint32_t val) noexcept { cpu_ptr[dw_idx] = val; }
 };
 

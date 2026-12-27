@@ -5306,6 +5306,7 @@ int run_e2e_gpu_serve(const E2EServeRequest& req) {
         serve_sse::StreamingStopMatcher stop_matcher(chat_req.stop);
 
         if (chat_req.stream) {
+          serve_sse::SseChunkFormatter chunks(cid, chat_req.model, serve_sse::CompletionKind::Chat);
           const std::string sse_hdr =
               "HTTP/1.1 200 OK\r\n"
               "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -5324,7 +5325,7 @@ int run_e2e_gpu_serve(const E2EServeRequest& req) {
                       auto sr = stop_matcher.push(fresh);
                       if (!sr.emit.empty()) {
                         client_ok = serve_send_all(
-                            cfd, serve_sse::format_sse_delta_chunk(cid, chat_req.model, sr.emit));
+                            cfd, chunks.delta(sr.emit));
                         if (!client_ok) return false;
                       }
                       if (sr.stopped) return false;
@@ -5343,7 +5344,7 @@ int run_e2e_gpu_serve(const E2EServeRequest& req) {
               auto sr = stop_matcher.push(utf8_tail);
               if (!sr.emit.empty()) {
                 client_ok = serve_send_all(
-                    cfd, serve_sse::format_sse_delta_chunk(cid, chat_req.model, sr.emit));
+                    cfd, chunks.delta(sr.emit));
               }
             }
           }
@@ -5353,14 +5354,12 @@ int run_e2e_gpu_serve(const E2EServeRequest& req) {
             const std::string tail = stop_matcher.flush();
             if (!tail.empty()) {
               client_ok = serve_send_all(
-                  cfd, serve_sse::format_sse_delta_chunk(cid, chat_req.model, tail));
+                  cfd, chunks.delta(tail));
             }
           }
           if (client_ok) {
             (void)serve_send_all(
-                cfd, serve_sse::format_sse_final_chunk(
-                         cid, chat_req.model, finish, metrics,
-                         chat_req.include_usage, /*append_done=*/true));
+                cfd, chunks.finish(finish, metrics, chat_req.include_usage));
           }
         } else {
           tokenizer::Utf8StreamDecoder utf8_dec;

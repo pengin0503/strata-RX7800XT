@@ -241,14 +241,6 @@ struct alignas(8) SiluMulBatchedF16Args {
     int32_t  total_elems;
 };
 
-struct alignas(8) Df2PackTapF16Args {
-    uint64_t d_layer_inp;
-    uint64_t d_taps_f16;
-    int32_t  tap_slot;
-    int32_t  M;
-    int32_t  H;
-};
-
 struct alignas(8) QkNormRopeKvStoreBatchedArgs {
     uint64_t d_q;
     uint64_t d_k;
@@ -888,7 +880,7 @@ int main(int argc, char** argv) {
     const auto* k_wmma_gu_xs  = reg.find("41glimmer_wmma_iq3s_i8_fused_gu_silu_kernelILb1EEEv");
     const auto* k_wmma_gu_ss  = reg.find("41glimmer_wmma_iq3s_i8_fused_gu_silu_kernelILb0EEEv");
     const auto* k_silu_b_f16  = reg.find("27silu_mul_batched_f16_kernelEPKfS4_PfPti.kd");
-    const auto* k_pack_tap    = reg.find("23df2_pack_tap_f16_kernelEPKfPtiii.kd");
+    const auto* k_pack_tap    = reg.find("df2_pack_tap_f16_vec4_kernelEPKfPtii.kd");
     const auto* k_qk_batched  = reg.find("34qknorm_rope_kvstore_batched_kernelEPfS3_PKfS5_S5_PtS6_iiiiiiffPKiS5_S5_i.kd");
     const auto* k_wmma_q4k    = reg.find("20gemm_wmma_q4k_kernelILi1ELb1ELb0ELb1ELi128E");
     const auto* k_wmma_q4k_gu = reg.find("34gemm_wmma_q4k_fused_gu_silu_kernelILb1ELb0EEEv");
@@ -1391,9 +1383,10 @@ int main(int argc, char** argv) {
                                               k_post_b_f16 != nullptr, cold);
     const int32_t lm_tiles = (V + 31) / 32; // bn_waves = 2 -> 32 rows/tile
     const int32_t max_width = std::max(H, I_amd);
+    const auto xf16_bytes = fp16_activation_bytes(scratch.activation, std::max(H, Q), I_amd, all_wide_fused);
     auto d_x         = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * H * 4, true);
     auto d_norm      = drv.alloc_buffer(MemoryDomain::VramData, scratch.norm * H * 4, false);
-    auto d_xf16      = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * max_width * 2, false);
+    auto d_xf16      = drv.alloc_buffer(MemoryDomain::VramData, xf16_bytes, false);
     auto d_xi8       = drv.alloc_buffer(MemoryDomain::VramData, scratch.quant * max_width, false);
     auto d_xscale    = drv.alloc_buffer(MemoryDomain::VramData, scratch.quant * (max_width / 32) * 4, false);
     auto d_q         = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * Q * 4, false);
@@ -1666,13 +1659,15 @@ int main(int argc, char** argv) {
     }
 
     constexpr std::array<uint32_t, 5> kTapLayers = {2u, 14u, 26u, 38u, 50u};
+    const auto emit_tap = [&](pm4::StaticIB& dst, int32_t tap, uint32_t rows) {
+        const auto grid = Df2PackTapVec4Args::grid(rows);
+        return HsacoRegistry::emit_kernel(dst, arena, drv, *k_pack_tap,
+            grid.x, grid.y, 1u, grid.threads, 1u, 1u,
+            Df2PackTapVec4Args{d_x->gpu_va, d_btaps_f16->gpu_va, tap});
+    };
     // Snapshot aligned IB prefixes without allocating another GPU buffer.
     // Nonterminal prompt rows need the last layer KV and taps, no logits.
     pm4::StaticIB kv1{}, kv16_post{};
-    auto cut_after_kv = [&](pm4::StaticIB& full, pm4::StaticIB& prefix) {
-        full.finalize();
-        prefix = full;
-    };
     const uint64_t btoks_va   = gtt_buf->gpu_va + offsetof(GttControlSlot, btoks);
     const uint64_t pf64_bt_va = d_pf_btoks.size ? d_pf_btoks.gpu_va : (gtt_buf->gpu_va + offsetof(GttControlSlot, pf64_btoks));
     int32_t* const pf_btoks_host = d_pf_btoks.size ? static_cast<int32_t*>(d_pf_btoks.host_ptr) : slot->pf64_btoks;
@@ -1852,10 +1847,7 @@ int main(int argc, char** argv) {
         int m1_tap_idx = 0;
         for (uint32_t l = 0; l < L; ++l) {
             if (dflash2_on && m1_tap_idx < 5 && l == kTapLayers[static_cast<size_t>(m1_tap_idx)]) {
-                const uint32_t tb = static_cast<uint32_t>((m * H + 255) / 256);
-                if (!HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_pack_tap, tb, 1u, 1u, 256u, 1u, 1u,
-                    Df2PackTapF16Args{d_x->gpu_va, d_btaps_f16->gpu_va, m1_tap_idx, m, H})) return 1;
+                if (!emit_tap(ib, m1_tap_idx, rows)) return 1;
                 ++dispatches;
                 ++m1_tap_idx;
             }
@@ -1902,7 +1894,7 @@ int main(int argc, char** argv) {
             }
             ib.emit_intra_chain_barrier();
 
-            if (l + 1 == L && kv_out != nullptr) cut_after_kv(ib, *kv_out);
+            if (l + 1 == L && kv_out != nullptr) *kv_out = ib.finalized_prefix();
             // GQA-16 Gated Attention (Shared-Row split64 or PF64 batched or legacy per-row)
             if (cold && is_global) {
                 if (!emit_cold_attention(ib, l, rows)) return 1;
@@ -2231,10 +2223,7 @@ int main(int argc, char** argv) {
         int tap_idx = 0;
         for (uint32_t l = 0; l < L; ++l) {
             if (dflash2_on && tap_idx < 5 && l == kTapLayers[static_cast<size_t>(tap_idx)]) {
-                const uint32_t tb = static_cast<uint32_t>((m * H + 255) / 256);
-                if (!HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_pack_tap, tb, 1u, 1u, 256u, 1u, 1u,
-                    Df2PackTapF16Args{d_x->gpu_va, d_btaps_f16->gpu_va, tap_idx, m, H})) return 1;
+                if (!emit_tap(ib, tap_idx, rows)) return 1;
                 ++dispatches;
                 ++tap_idx;
             }
@@ -2268,7 +2257,7 @@ int main(int argc, char** argv) {
             ib.emit_intra_chain_barrier();
             { uint32_t t1 = pf_mark(); pf_rec("qknorm_rope", pf_cur, t1); pf_cur = t1; }
 
-            if (l + 1 == L && kv_out != nullptr) cut_after_kv(ib, *kv_out);
+            if (l + 1 == L && kv_out != nullptr) *kv_out = ib.finalized_prefix();
 
             // W12 WMMA FlashAttention-2 -> writes FP16 directly to d_xf16 (0 f32->f16 launch!)
             if (compressed && is_global) {
@@ -2677,19 +2666,13 @@ int main(int argc, char** argv) {
         pm4::StaticIB& cur_ib = (l < kTapLayers[4]) ? ib_pre : ib_post;
         if (l == kTapLayers[4]) {
             // Capture final tap[4] at layer 49 input at the end of ib_pre (before switching to ib_post!)
-            const uint32_t tb = static_cast<uint32_t>((verify_m * H + 255) / 256);
-            if (!HsacoRegistry::emit_kernel(
-                ib_pre, arena, drv, *k_pack_tap, tb, 1u, 1u, 256u, 1u, 1u,
-                Df2PackTapF16Args{d_x->gpu_va, d_btaps_f16->gpu_va, 4, verify_m, H})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
+            if (!emit_tap(ib_pre, 4, verify_mu)) return 1;
             ++v16_kernels;
             ib_pre.finalize();
             ib_post.emit_intra_chain_barrier();
             tap_idx = 5;
         } else if (tap_idx < 4 && l == kTapLayers[static_cast<size_t>(tap_idx)]) {
-            const uint32_t tb = static_cast<uint32_t>((verify_m * H + 255) / 256);
-            if (!HsacoRegistry::emit_kernel(
-                cur_ib, arena, drv, *k_pack_tap, tb, 1u, 1u, 256u, 1u, 1u,
-                Df2PackTapF16Args{d_x->gpu_va, d_btaps_f16->gpu_va, tap_idx, verify_m, H})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
+            if (!emit_tap(cur_ib, tap_idx, verify_mu)) return 1;
             ++v16_kernels;
             ++tap_idx;
         }
@@ -2746,7 +2729,7 @@ int main(int argc, char** argv) {
                             use_kv_sk ? d_k_part->gpu_va : 0ull, use_kv_sk ? d_v_part->gpu_va : 0ull,
                             use_kv_sk ? (verify_m * KV) : 0, 32})) return 1;
                 cur_ib.emit_intra_chain_barrier();
-                if (l + 1 == L) cut_after_kv(cur_ib, kv16_post);
+                if (l + 1 == L) kv16_post = cur_ib.finalized_prefix();
                 if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree32_attn, 32u, 32u, 1u, 32u, 1u, 1u,
                         TreeAttention32Args{d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache,
                             tk, tv, depth32_va, masks32_va, 0ull, packed ? 0ull : d_xf16->gpu_va,
@@ -2766,7 +2749,7 @@ int main(int argc, char** argv) {
                             use_kv_sk ? d_k_part->gpu_va : 0, use_kv_sk ? d_v_part->gpu_va : 0,
                             use_kv_sk ? 16 * KV : 0})) return 1;
                 cur_ib.emit_intra_chain_barrier();
-                if (l + 1 == L) cut_after_kv(cur_ib, kv16_post);
+                if (l + 1 == L) kv16_post = cur_ib.finalized_prefix();
                 if (cold && is_global) {
                     if (!emit_cold_attention(cur_ib, l, 16, tk, tv, masks_va)) return 1;
                     cur_ib.emit_intra_chain_barrier();
@@ -2807,7 +2790,7 @@ int main(int argc, char** argv) {
             ++v16_kernels;
             cur_ib.emit_intra_chain_barrier();
 
-            if (l + 1 == L) cut_after_kv(cur_ib, kv16_post);
+            if (l + 1 == L) kv16_post = cur_ib.finalized_prefix();
             // Fused GQA-16 + Sigmoid Gate + packed INT8 quantize (0 k_quant_i8 launches, -52 barriers!)
             if (lv.qt_o == 18u || lv.qt_o == 21u) {
                 if (!HsacoRegistry::emit_kernel(
@@ -3037,23 +3020,17 @@ int main(int argc, char** argv) {
     (void)*reinterpret_cast<const volatile uint32_t*>(ib_v16_pre->host_ptr);
     (void)*reinterpret_cast<const volatile uint32_t*>(ib_v16_post->host_ptr);
 
-    // Row prefill writes target KV in place. Reuse just the draft injection
-    // suffix of the tree commit without copying the unused tree scratch.
-    pm4::StaticIB inject_rows{};
+    // Staged --prefill16 must commit the target even outside draft attention.
+    pm4::StaticIB target_commit{};
     if (dflash2_on) {
-        if (tree_mode && row_prefill) {
-            commit.finalize();
-            inject_rows = commit;
-            inject_rows.cpu_ptr += commit.size_dw;
-            inject_rows.gpu_va += commit.size_dw * 4;
-            inject_rows.capacity_dw -= commit.size_dw;
+        if (tree_mode && prefill16) {
+            target_commit = commit.finalized_prefix();
             commit.emit_intra_chain_barrier();
         }
         if (!df2_engine.build_ibs(reg, arena, attn_threads, df2_shortlist, prompt_ids,
                                   static_cast<uint32_t>(live_bound), tree_mode ? &commit : nullptr,
                                   profile_df2, tree32_mode)) return 1;
         if (tree_mode) commit.finalize();
-        if (tree_mode && row_prefill) inject_rows.size_dw = commit.size_dw - inject_rows.size_dw;
     }
 
     auto t_ready = std::chrono::steady_clock::now();
@@ -3238,6 +3215,9 @@ int main(int argc, char** argv) {
         int32_t pos = static_cast<int32_t>(reuse_len);
         int32_t last_pf_rows = 1;
         int blocks = 0;
+        // Servers must populate the ring even for a single output token,
+        // since the next request can append to this prompt.
+        const bool need_draft_context = dflash2_on && (serve_mode || req_max_tokens > 1);
         while (pos < prompt_n) {
             int rows = row_prefill ? select_pf64_prefill_rows(prompt_n - pos, (cold ? ctx_len : glob_fp16_cap) - pos, max_prefill_m, tree_mode) :
                        prefill16 ? prefill_rows(prompt_n - pos, pos, swa_ar, tree_mode) : 1;
@@ -3248,9 +3228,12 @@ int main(int argc, char** argv) {
                 }
             }
             const bool last = pos + rows == prompt_n;
+            const int first_draft = need_draft_context
+                ? Df2ContextProjection::first_prefill_offset(pos, rows, prompt_n) : rows;
+            const bool project = first_draft < rows;
             if (rows == 1) {
                 next_tok = run_step(req_prompt_ids[static_cast<size_t>(pos)], pos, last);
-                if (next_tok < 0 || (dflash2_on && !df2_engine.commit_ctx1(pos))) {
+                if (next_tok < 0 || (project && !df2_engine.commit_ctx1(pos))) {
                     std::cerr << "[FAIL] Prefill step at pos=" << pos << "\n";
                     return out;
                 }
@@ -3291,10 +3274,10 @@ int main(int argc, char** argv) {
                     : hetero::HeteroStepMode::I8_F32;
                 hetero_arm(pf_hetero_mode, tile, last ? L : (L - 1u));
                 cq_ring.submit_ib_step(stream, tap_fva, ++tap_seq, false);
-                const auto ctx = (dflash2_on && tile <= 16) ? df2_engine.launch_ctx16_async(tap_seq, pos, 0ull) : 0u;
+                const auto ctx = (project && tile <= 16) ? df2_engine.launch_prefill_rows_async(tap_seq, pos, 0) : 0u;
                 if (!spin_wait_gtt_seq(&slot->seq_tap_done, tap_seq, 500'000'000u) ||
                     !hetero_wait() ||
-                    (dflash2_on && tile <= 16 && !df2_engine.wait_ctx_done(ctx))) {
+                    (project && tile <= 16 && !df2_engine.wait_ctx_done(ctx))) {
                     std::cerr << "[FAIL] Row prefill timeout at pos=" << pos << "\n";
                     return out;
                 }
@@ -3333,32 +3316,23 @@ int main(int argc, char** argv) {
                         pf_prof_printed = true;
                     }
                 }
-                if (dflash2_on && tile > 16) {
-                    for (int sub = 0; sub < rows; sub += 16) {
+                if (project && tile > 16) {
+                    // The target tile has retired. Publish the identity path
+                    // once and wait for ACE before advancing the shared slot.
+                    if (tree_mode) {
+                        for (int i = 0; i < 16; ++i) slot->accepted[i] = i;
+                    }
+                    for (int sub = first_draft; sub < rows; sub += Df2ContextProjection::block_rows) {
+                        if (tree_mode) {
+                            slot->accepted_len = std::min(16, rows - sub);
+                            slot->pos = pos + sub;
+                        }
                         const uint64_t tap_off = static_cast<uint64_t>(sub) * 5ull * static_cast<uint64_t>(H) * 2ull;
-                        const auto sub_ctx = df2_engine.launch_ctx16_async(tap_seq, pos + sub, tap_off);
+                        const auto sub_ctx = df2_engine.launch_prefill_rows_async(tap_seq, pos + sub, tap_off);
                         if (!df2_engine.wait_ctx_done(sub_ctx)) {
                             std::cerr << "[FAIL] Row prefill DF2 ctx16 timeout at pos=" << (pos + sub) << "\n";
                             return out;
                         }
-                        if (tree_mode) {
-                            const int sub_n = std::min(16, rows - sub);
-                            for (int i = 0; i < sub_n; ++i) slot->accepted[i] = i;
-                            slot->accepted_len = sub_n;
-                            slot->pos = pos + sub;
-                            std::atomic_thread_fence(std::memory_order_release);
-                            cq_ring.submit_ib_step(inject_rows, fence_va, ++step_seq, false);
-                            if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
-                                std::cerr << "[FAIL] Row prefill DF2 inject timeout at pos=" << (pos + sub) << "\n";
-                                return out;
-                            }
-                        }
-                    }
-                } else if (tree_mode && tile <= 16) {
-                    cq_ring.submit_ib_step(inject_rows, fence_va, ++step_seq, false);
-                    if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
-                        std::cerr << "[FAIL] Row context injection timeout\n";
-                        return out;
                     }
                 }
                 if (last) next_tok = (tile <= 16) ? slot->argmax[rows - 1]
@@ -3384,15 +3358,15 @@ int main(int argc, char** argv) {
                     std::cerr << "[FAIL] Prefill PM4 pair rejected at pos=" << pos << "\n";
                     return out;
                 }
-                const auto ctx = dflash2_on ? df2_engine.launch_ctx16_async(tap_seq, pos) : 0u;
+                const auto ctx = project ? df2_engine.launch_ctx16_async(tap_seq, pos) : 0u;
                 if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u) ||
                     !hetero_wait() ||
-                    (dflash2_on && !df2_engine.wait_ctx_done(ctx))) {
+                    (project && !df2_engine.wait_ctx_done(ctx))) {
                     std::cerr << "[FAIL] Prefill block timeout at pos=" << pos << "\n";
                     return out;
                 }
                 if (tree_mode) {
-                    cq_ring.submit_ib_step(commit, fence_va, ++step_seq, false);
+                    cq_ring.submit_ib_step(project ? commit : target_commit, fence_va, ++step_seq, false);
                     if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
                         std::cerr << "[FAIL] Prefill KV commit timeout at pos=" << pos << "\n";
                         return out;

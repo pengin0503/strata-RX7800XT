@@ -195,39 +195,37 @@ public:
         plan_.next_seq = *fence_ptr_;
     }
 
+    // Copy the source immediately. Adjacent layer weights can share the last
+    // partial slot until a gap, repack or explicit flush ends the run.
     [[nodiscard]] bool upload_tensor(const void* src, uint64_t dst_vram_va, uint64_t bytes) {
-        if (bytes == 0ull) return true;
-        if (!src || !fence_ptr_ || plan_.max_chunk_bytes() == 0ull) return false;
-        const auto* src_bytes = static_cast<const uint8_t*>(src);
-        uint64_t offset = 0ull;
-        uint64_t rem    = bytes;
+        if (!bytes) return true;
+        const auto cap = plan_.max_chunk_bytes();
+        if (!src || !fence_ptr_ || !cap || bytes > UINT64_MAX - dst_vram_va) return false;
+        if (pending_bytes_ && dst_vram_va != pending_dst_ + pending_bytes_) submit_pending();
 
-        while (rem > 0ull) {
-            const uint32_t target_slot = plan_.current_slot;
-            uint32_t observed = *fence_ptr_;
-            std::atomic_thread_fence(std::memory_order_acquire);
-            plan_.mark_completed(observed);
-
-            if (plan_.slot_needs_wait(target_slot, observed)) {
-                const uint32_t wait_seq = plan_.slot_fence[target_slot];
-                if (telemetry_) telemetry_->record_stall();
-                if (!wait_fn_(wait_seq)) return false;
-                observed = *fence_ptr_;
+        const auto* data = static_cast<const uint8_t*>(src);
+        while (bytes) {
+            const auto target = plan_.current_slot;
+            if (!pending_bytes_) {
+                const auto observed = *fence_ptr_;
                 std::atomic_thread_fence(std::memory_order_acquire);
                 plan_.mark_completed(observed);
+                if (plan_.slot_needs_wait(target, observed)) {
+                    if (telemetry_) telemetry_->record_stall();
+                    if (!wait_fn_(plan_.slot_fence[target])) return false;
+                    plan_.mark_completed(*fence_ptr_);
+                }
+                pending_dst_ = dst_vram_va;
             }
 
-            const SdmaChunkDescriptor desc = plan_.next_chunk(offset, dst_vram_va + offset, rem);
-            auto& slot = slots_[desc.slot];
-            std::memcpy(slot.host_ptr, src_bytes + desc.src_host_offset, desc.bytes);
-
-            if (telemetry_) {
-                telemetry_->record_copy(desc.bytes, plan_.in_flight_bytes(observed));
-            }
-            submit_copy(slot.gpu_va, desc.dst_va, desc.bytes, desc.fence_seq);
-
-            offset += desc.bytes;
-            rem    -= desc.bytes;
+            const auto chunk = std::min(bytes, cap - pending_bytes_);
+            auto* host = static_cast<uint8_t*>(slots_[target].host_ptr);
+            std::memcpy(host + pending_bytes_, data, chunk);
+            pending_bytes_ += chunk;
+            if (pending_bytes_ == cap) submit_pending();
+            data += chunk;
+            dst_vram_va += chunk;
+            bytes -= chunk;
         }
         return true;
     }
@@ -236,6 +234,7 @@ public:
     // They consume sequence numbers but neither a staging slot nor host traffic.
     [[nodiscard]] bool copy_back(uint64_t src, uint64_t dst, uint64_t bytes) {
         if (!bytes || bytes > SdmaDoubleBufferPlan::kSdmaMaxCopy) return false;
+        submit_pending();
         const auto seq = plan_.issue_fence();
         submit_copy(src, dst, static_cast<uint32_t>(bytes), seq);
         if (!wait_fn_(seq)) return false;
@@ -244,6 +243,7 @@ public:
     }
 
     [[nodiscard]] bool flush_all() {
+        submit_pending();
         uint32_t observed = *fence_ptr_;
         plan_.mark_completed(observed);
         uint32_t max_pending = 0u;
@@ -267,6 +267,14 @@ public:
     [[nodiscard]] uint32_t last_submitted_seq() const noexcept { return plan_.next_seq; }
 
 private:
+    void submit_pending() {
+        if (!pending_bytes_) return;
+        const auto desc = plan_.next_chunk(0, pending_dst_, pending_bytes_);
+        if (telemetry_) telemetry_->record_copy(desc.bytes, plan_.in_flight_bytes(*fence_ptr_));
+        submit_copy(slots_[desc.slot].gpu_va, desc.dst_va, desc.bytes, desc.fence_seq);
+        pending_bytes_ = 0;
+    }
+
     void submit_copy(uint64_t src, uint64_t dst, uint32_t bytes, uint32_t seq) {
         uint32_t pkt[kMaxPacketDwords]{};
         sdma6::CommandWriter w{pkt, kMaxPacketDwords, 0u};
@@ -282,6 +290,8 @@ private:
     WaitFn                 wait_fn_;
     SdmaTelemetryCounters* telemetry_{nullptr};
     SdmaDoubleBufferPlan   plan_;
+    uint64_t               pending_dst_{0};
+    uint64_t               pending_bytes_{0};
 };
 
 } // namespace strata::kfd

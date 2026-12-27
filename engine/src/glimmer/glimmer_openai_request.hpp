@@ -63,7 +63,7 @@ inline bool read_fields(std::string_view src, size_t& pos, std::initializer_list
 
 inline bool read_request(std::string_view body, std::initializer_list<Field> fields) {
     size_t pos = 0;
-    if (!read_fields(body, pos, fields)) return false;
+    if (!json::valid_request_utf8(body) || !read_fields(body, pos, fields)) return false;
     json::skip_json_ws(body, pos);
     return pos == body.size();
 }

@@ -5,10 +5,13 @@
 #include "hsaco_elf_loader.hpp"
 #include "kfd_driver.hpp"
 #include "kfd_ioctl_abi.hpp"
+#include "kfd_pf64_prefill.hpp"
+#include "kfd_sdma_pipeline.hpp"
 #include "pm4_ib_engine.hpp"
 #include "sdma_v6_engine.hpp"
 #include "vram_allocator.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -92,6 +95,18 @@ static void test_vram_arena_zero_swap_cap() {
     KFD_CHECK(arena.vram_used_bytes() == 0);
 }
 
+static void test_fp16_activation_bytes() {
+    // PF512 fused FFNs write to the gate buffer. PF128 must still fit the
+    // separate PF64 FFN tail, which is larger than 128 hidden rows.
+    KFD_CHECK(fp16_activation_bytes(512, 6656, 19968, true) == 6815744);
+    KFD_CHECK(fp16_activation_bytes(128, 6656, 19968, true) == 2555904);
+    // A single unfused layer needs all intermediate rows. A narrow split
+    // still needs full-width hidden rows, including both halves of Tree32.
+    KFD_CHECK(fp16_activation_bytes(512, 6656, 19968, false) == 20447232);
+    KFD_CHECK(fp16_activation_bytes(512, 6656, 4096, true) == 6815744);
+    KFD_CHECK(fp16_activation_bytes(32, 6656, 256, false) == 425984);
+}
+
 static void test_elf64_loader_and_relocations() {
     // Build minimal synthetic ELF64 EM_AMDGPU image with 1 PT_LOAD (PF_X)
     std::vector<uint8_t> elf_buf(sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr) + 512, 0);
@@ -155,9 +170,29 @@ static void test_pm4_ib_and_sdma6_packets() {
 
     ib.emit_dispatch(kd, 60, 1, 1, 256, 1, 1, sgprs);
     ib.emit_intra_chain_barrier();
+    // Tree verification must stop before injection. Prompt rows use the
+    // longer stream at the same address with just one completion fence.
+    const auto projection = ib.finalized_prefix();
+    KFD_CHECK(projection.size_dw % 8 == 0 && projection.size_dw == ib.size_dw);
+    KFD_CHECK(projection.gpu_va == ib.gpu_va && projection.cpu_ptr == ib.cpu_ptr);
     ib.emit_dispatch(kd, 60, 1, 1, 256, 1, 1, sgprs);
     ib.finalize();
     assert((ib.size_dw & 7u) == 0u);
+    const auto dispatches = [](const pm4::StaticIB& stream) {
+        return std::count(stream.cpu_ptr, stream.cpu_ptr + stream.size_dw,
+                          pm4::pkt3(pm4::OP_DISPATCH_DIRECT, 4u));
+    };
+    KFD_CHECK(dispatches(projection) == 1 && dispatches(ib) == 2);
+    {
+        std::array<uint32_t, 64> packets{};
+        volatile uint64_t write = 0, doorbell = 0;
+        pm4::ComputeRing ace{packets.data(), 63u, &write, &doorbell};
+        ace.submit_wait_ib_step(0x1000, 7, ib, 0x2000, 8);
+        KFD_CHECK(doorbell == 19 && write == 19); // WAIT, one combined IB, RELEASE
+        KFD_CHECK((packets[10] & pm4::IB_SIZE_MASK) == ib.size_dw);
+        ace.submit_wait_ib_step(0x1000, 9, projection, 0x2000, 10);
+        KFD_CHECK((packets[29] & pm4::IB_SIZE_MASK) == projection.size_dw);
+    }
 
     // Verify ZERO GL2_WB | GL2_INV inside intra-chain ACQUIRE_MEM
     bool found_acq = false;
@@ -223,6 +258,61 @@ static void test_pm4_ib_and_sdma6_packets() {
     assert((fill_mem[0] & 0xFFu) == sdma6::OP_CONST_FILL);
     assert(((fill_mem[0] >> 28) & 1u) == 1u);
     assert(fill_mem[4] == 4095u);
+}
+
+static void test_adjacent_sdma_uploads() {
+    // Delay all copies until the fence wait to expose early staging slot reuse.
+    std::array<uint8_t, 16> staging{};
+    std::array<uint8_t, 24> dest{};
+    dest.fill(99);
+    std::array<SdmaStagingSlot, 2> slots{{
+        {staging.data(), 0x1000, 8}, {staging.data() + 8, 0x1008, 8},
+    }};
+    volatile uint32_t fence = UINT32_MAX - 1;
+    std::vector<std::array<uint32_t, 11>> packets;
+    size_t retired = 0;
+    bool timeout = false;
+    SdmaTelemetryCounters counters;
+    SdmaStagingRing ring(slots, &fence, 0x3000,
+        [&](const uint32_t* pkt, uint32_t count) {
+            KFD_CHECK(count == 11);
+            std::copy_n(pkt, count, packets.emplace_back().begin());
+        },
+        [&](uint32_t seq) {
+            if (timeout) return false;
+            while (retired < packets.size()) {
+                const auto& pkt = packets[retired++];
+                KFD_CHECK(pkt[1] < 8 && pkt[5] >= 0x2000 && pkt[5] + pkt[1] < 0x2018);
+                KFD_CHECK(pkt[3] == 0x1000 || pkt[3] == 0x1008 || pkt[3] == 0x200c);
+                const auto* src = pkt[3] < 0x2000 ? staging.data() + (pkt[3] - 0x1000)
+                                                  : dest.data() + (pkt[3] - 0x2000);
+                std::memcpy(dest.data() + (pkt[5] - 0x2000), src, pkt[1] + 1);
+                fence = pkt[10];
+                if (fence == seq) return true;
+            }
+            return false;
+        }, &counters);
+
+    uint8_t values[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    KFD_CHECK(!ring.upload_tensor(values, UINT64_MAX - 1, 3));
+    KFD_CHECK(ring.upload_tensor(values, 0x2000, 3));
+    values[0] = 42;
+    KFD_CHECK(ring.upload_tensor(values + 3, 0x2003, 7)); // cross slot
+    KFD_CHECK(ring.upload_tensor(values, 0x200c, 2));     // preserve gap
+    KFD_CHECK(ring.upload_tensor(values + 7, 0x200e, 2));
+    KFD_CHECK(ring.copy_back(0x200c, 0x2010, 4));
+    KFD_CHECK(ring.upload_tensor(values + 3, 0x2014, 2));
+    KFD_CHECK(ring.upload_tensor(values + 6, 0x2015, 2)); // overlap
+    timeout = true;
+    KFD_CHECK(!ring.flush_all());
+    timeout = false;
+    KFD_CHECK(ring.flush_all());
+    constexpr std::array<uint8_t, 24> expected{
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 99, 99, 42, 2, 8, 9, 42, 2, 8, 9, 4, 7, 8, 99};
+    KFD_CHECK(dest == expected);
+    KFD_CHECK(packets.size() == 6 && retired == packets.size()); // five uploads and one repack
+    KFD_CHECK(counters.snapshot().bytes_copied == 18);
+    KFD_CHECK(counters.snapshot().copy_packets == 5);
 }
 
 static void test_tree16() {
@@ -453,8 +543,10 @@ int main() {
     test_tree16();
     test_cwsr_rx7800xt();
     test_vram_arena_zero_swap_cap();
+    test_fp16_activation_bytes();
     test_elf64_loader_and_relocations();
     test_pm4_ib_and_sdma6_packets();
+    test_adjacent_sdma_uploads();
     test_muse_reasoning_guard();
     std::cout << "[PASS] strata_kfd_native C++23 verification suite (0 HIP, 0 ROCr)\n";
     return 0;

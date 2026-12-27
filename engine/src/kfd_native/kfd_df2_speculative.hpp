@@ -262,7 +262,7 @@ class Df2KfdEngine {
 public:
     static constexpr int32_t kNumLayers     = 5;
     static constexpr int32_t kBlockSize     = Df2ContextProjection::block_rows;
-    static constexpr int32_t kSwaWindow     = 2048;
+    static constexpr int32_t kSwaWindow     = Df2ContextProjection::window;
     static constexpr int32_t kMaskTokenId   = 201818;
     static constexpr int32_t kSelectorRank  = 256;
     static constexpr int32_t kFfnInter      = 19968;
@@ -630,10 +630,13 @@ public:
             ib.emit_intra_chain_barrier();
 
             if (tree_commit && L == kBlockSize) {
-                // ACE stops after projection. The main queue injects the path
-                // once both the projections and target argmax are available.
-                ib.finalize();
-                if (first_row != 0) return true; // One injection uses both halves.
+                // Verification needs the target argmax before injection. Row
+                // prefill already knows the path, so ACE can run both in one IB.
+                if (first_row != 0) {
+                    ib.finalize();
+                    return true; // Tree32 injects both halves together.
+                }
+                ib_ctx16_ = ib.finalized_prefix();
                 const auto* inject = reg.find("27df2_inject_tree_path_kernel");
                 if (!inject) return false;
                 struct InjectPath {
@@ -643,12 +646,16 @@ public:
                     float theta, eps;
                 };
                 static_assert(offsetof(InjectPath, eps) + 4 == 236);
-                return HsacoRegistry::emit_kernel(*tree_commit, arena, drv, *inject,
-                    8u, 16u, 5u, 64u, 1u, 1u,
-                    InjectPath{pod, gtt_va_ + offsetof(GttControlSlot, pos),
-                        gtt_va_ + offsetof(GttControlSlot, accepted),
-                        gtt_va_ + offsetof(GttControlSlot, accepted_len),
-                        ring.capacity, neg_log2_theta_div64, kEps}).has_value();
+                const InjectPath args{pod, gtt_va_ + offsetof(GttControlSlot, pos),
+                    gtt_va_ + offsetof(GttControlSlot, accepted),
+                    gtt_va_ + offsetof(GttControlSlot, accepted_len),
+                    ring.capacity, neg_log2_theta_div64, kEps};
+                for (auto* dst : {tree_commit, &ib}) {
+                    if (!HsacoRegistry::emit_kernel(*dst, arena, drv, *inject,
+                            8u, 16u, 5u, 64u, 1u, 1u, args)) return false;
+                }
+                ib.finalize();
+                return true;
             }
 
             // Single 5-layer KV inject kernel; save host pointer to start_pos in GTT KernargArena!
@@ -664,8 +671,9 @@ public:
 
         constexpr uint32_t ctx_dw = ctx_bytes / sizeof(uint32_t);
         ib_ctx1_  = pm4::StaticIB{static_cast<uint32_t*>(ib_ctx1_buf_.host_ptr), ib_ctx1_buf_.gpu_va, 0u, ctx_dw};
-        ib_ctx16_ = pm4::StaticIB{static_cast<uint32_t*>(ib_ctx16_buf_.host_ptr), ib_ctx16_buf_.gpu_va, 0u, ctx_dw};
-        if (!build_ctx_ib(ib_ctx1_, 1) || !build_ctx_ib(ib_ctx16_, kBlockSize)) return false;
+        ib_ctx16_rows_ = pm4::StaticIB{static_cast<uint32_t*>(ib_ctx16_buf_.host_ptr), ib_ctx16_buf_.gpu_va, 0u, ctx_dw};
+        if (!build_ctx_ib(ib_ctx1_, 1) || !build_ctx_ib(ib_ctx16_rows_, kBlockSize)) return false;
+        if (!tree_commit) ib_ctx16_ = ib_ctx16_rows_;
         if (host_tree32) {
             ib_ctx16_upper_ = pm4::StaticIB{ib_ctx16_.cpu_ptr + ctx_dw, ib_ctx16_.gpu_va + ctx_bytes, 0u, ctx_dw};
             if (!tree_commit || !build_ctx_ib(ib_ctx16_upper_, kBlockSize, kBlockSize)) return false;
@@ -947,12 +955,12 @@ public:
         return spin_wait_gtt_seq(&slot_->seq_ctx_done, target, 500'000'000u);
     }
 
-    // Asynchronous L=16 context commit on ACE queue (hardware-waits for tap50 on cq_ring!)
-    uint32_t launch_ctx16_async(uint32_t wait_tap_seq, int32_t start_pos, uint64_t btaps_byte_offset = 0ull) {
-        if (p_ctx16_start_pos_) *p_ctx16_start_pos_ = start_pos;
-        if (p_ctx16_btaps_va_) *p_ctx16_btaps_va_ = d_btaps_f16_va_ + btaps_byte_offset;
-        std::atomic_thread_fence(std::memory_order_release);
-        return submit_ctx16(wait_tap_seq, ib_ctx16_);
+    uint32_t launch_ctx16_async(uint32_t wait_tap_seq, int32_t start_pos) {
+        return launch_context(wait_tap_seq, start_pos, 0, ib_ctx16_);
+    }
+
+    uint32_t launch_prefill_rows_async(uint32_t wait_tap_seq, int32_t start_pos, uint64_t tap_offset) {
+        return launch_context(wait_tap_seq, start_pos, tap_offset, ib_ctx16_rows_);
     }
 
     // Both projections use the same FC scratch. Only submit block two after
@@ -1053,6 +1061,14 @@ public:
     }
 
 private:
+    uint32_t launch_context(uint32_t wait_tap_seq, int32_t start_pos,
+                            uint64_t tap_offset, const pm4::StaticIB& ib) {
+        if (p_ctx16_start_pos_) *p_ctx16_start_pos_ = start_pos;
+        *p_ctx16_btaps_va_ = d_btaps_f16_va_ + tap_offset;
+        std::atomic_thread_fence(std::memory_order_release);
+        return submit_ctx16(wait_tap_seq, ib);
+    }
+
     uint32_t submit_ctx16(uint32_t wait_tap_seq, const pm4::StaticIB& ib) {
         const uint32_t target = ++ctx_seq_;
         const uint64_t tap_fva = gtt_va_ + offsetof(GttControlSlot, seq_tap_done);
@@ -1088,6 +1104,7 @@ private:
     pm4::ComputeRing ace_ring_{};
     pm4::StaticIB    ib_ctx1_{};
     pm4::StaticIB    ib_ctx16_{};
+    pm4::StaticIB    ib_ctx16_rows_{};
     pm4::StaticIB    ib_ctx16_upper_{};
     pm4::StaticIB    ib_draft_{};
 

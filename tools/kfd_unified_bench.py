@@ -5,6 +5,7 @@ Enforces identical conditions across Codex and AGY so benchmark numbers never di
   - Target + draft GGUF SHA-256 verification with (path, size, mtime_ns) stat cache
   - Binary + HSACO SHA-256 recording
   - One model load for 13 prompts (14 with --include-wrap), or one per prompt with --isolated
+  - Native load+repack+IB seconds per process, separate from generation
   - Identical fixed-length + chat + short Needle (+ optional SWA-wrap) prompts
   - Both individual-prompt and summed-stage tok/s reporting
   - Output text SHA-256 parity check against baseline JSON
@@ -25,6 +26,7 @@ import os
 import pathlib
 import re
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -225,7 +227,8 @@ def run_with_telemetry(
     sample_nv: bool = False,
 ) -> tuple[str, str, dict[str, Any]]:
     pswp_before = read_pswp()
-    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    # Text mode would normalize generated CR and CRLF before the isolated output hash.
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     peak: dict[str, Any] = {
         "vram_bytes": 0,
         "gtt_bytes": 0,
@@ -256,11 +259,12 @@ def run_with_telemetry(
 
     t = threading.Thread(target=sampler, daemon=True)
     t.start()
-    stdout, stderr = proc.communicate()
+    stdout, stderr_bytes = proc.communicate()
     stop.set()
     t.join(timeout=1.0)
     pswp_after = read_pswp()
 
+    stderr = stderr_bytes.decode("utf-8", errors="replace")
     if proc.returncode != 0:
         raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{stderr[-2000:]}")
 
@@ -270,7 +274,17 @@ def run_with_telemetry(
     peak["avg_amd_power_w"] = round(sum(amd_w_samples) / len(amd_w_samples), 2) if amd_w_samples else 0.0
     peak["avg_nv_power_w"] = round(sum(nv_w_samples) / len(nv_w_samples), 2) if nv_w_samples else 0.0
     peak["avg_total_gpu_power_w"] = round(peak["avg_amd_power_w"] + peak["avg_nv_power_w"], 2)
-    return stdout, stderr, peak
+    return stdout.decode("utf-8"), stderr, peak
+
+
+def positive_finite(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def parse_load_repack_ib_s(log: str) -> float | None:
+    match = re.search(r"(?m)^\[KFD NATIVE\] .*?load\+repack\+IB=(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)s\b", log)
+    seconds = float(match[1]) if match else None
+    return seconds if positive_finite(seconds) else None
 
 
 def parse_stats(stdout: str) -> dict[str, Any]:
@@ -278,7 +292,9 @@ def parse_stats(stdout: str) -> dict[str, Any]:
     marker = re.search(r"(?m)^[ \t]*Output[ \t]*: ?", stdout)
     if not marker:
         raise ValueError("Missing KFD output marker")
-    for line in stdout[: marker.start()].splitlines():
+    log = stdout[: marker.start()]
+    out["load_repack_ib_s"] = parse_load_repack_ib_s(log)
+    for line in log.splitlines():
         if m := re.search(r"Global KV budget=(\d+) fp16_rows=(\d+) compressed=([01])", line):
             out.update(global_budget_bytes=int(m[1]), fp16_rows=int(m[2]), compressed=bool(int(m[3])))
         if m := PREFILL_RE.search(line):
@@ -312,7 +328,7 @@ def summarize_memory(peak: dict[str, Any], max_vram_mib: float) -> dict[str, Any
         else None
     )
     return {
-        "peak_vram_mib": vram_mib if positive_vram_mib(vram_mib) else None,
+        "peak_vram_mib": vram_mib if positive_finite(vram_mib) else None,
         "swap_delta": swap_delta,
         "vram_ok": 0 < vram_mib <= max_vram_mib,
         "swap_ok": swap_delta == 0,
@@ -333,7 +349,8 @@ def parse_batch_jsonl_records(
     avg_w = float(peak.get("avg_total_gpu_power_w", 0.0))
 
     records: list[dict[str, Any]] = []
-    for raw in jsonl_text.splitlines():
+    # JSON strings can contain Unicode line separators. Only LF delimits records.
+    for raw in jsonl_text.split("\n"):
         line = raw.strip()
         if not line:
             continue
@@ -574,13 +591,16 @@ def compare_case_hashes(base: dict[str, Any], cand: dict[str, Any]) -> tuple[int
     return matches, mismatches
 
 
-def positive_vram_mib(value: Any) -> bool:
-    return type(value) in (int, float) and math.isfinite(value) and value > 0
+def median_load_repack_ib_s(report: dict[str, Any]) -> float | None:
+    samples = report.get("load_repack_ib_s")
+    if not isinstance(samples, dict) or not samples or not all(map(positive_finite, samples.values())):
+        return None
+    return statistics.median(samples.values())
 
 
 def peak_amd_vram_mib(records: list[dict[str, Any]]) -> float | None:
     peaks = [r.get("peak_vram_mib") for r in records]
-    if not peaks or not all(positive_vram_mib(peak) for peak in peaks):
+    if not peaks or not all(positive_finite(peak) for peak in peaks):
         return None
     return round(max(peaks), 2)
 
@@ -592,6 +612,7 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
 
     bf, cf = base.get("fixed_aggregate", {}), cand.get("fixed_aggregate", {})
     bc, cc = base.get("chat_aggregate", {}), cand.get("chat_aggregate", {})
+    mode = base.get("execution_mode")
 
     hash_matches, hash_mismatches = compare_case_hashes(base, cand)
     workload_match = compare_digests(base.get("workload_sha256"), cand.get("workload_sha256"))
@@ -613,6 +634,8 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
     return {
         "base_label": f"{base.get('variant', 'base')} / gpu2={base.get('gpu2', 'off')} / df2={base.get('dflash2', 'tree')}",
         "cand_label": f"{cand.get('variant', 'cand')} / gpu2={cand.get('gpu2', 'off')} / df2={cand.get('dflash2', 'tree')}",
+        "execution_mode_match": mode in ("single_load", "isolated") and mode == cand.get("execution_mode"),
+        "median_load_repack_ib_s": {"base": median_load_repack_ib_s(base), "cand": median_load_repack_ib_s(cand)},
         "fixed_prefill_tok_s": {
             "base": float(bf.get("prefill_summed_tok_s", 0.0)),
             "cand": float(cf.get("prefill_summed_tok_s", 0.0)),
@@ -645,6 +668,13 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
 
 
 def format_ab_markdown(diff: dict[str, Any]) -> str:
+    base_load = diff["median_load_repack_ib_s"]["base"]
+    cand_load = diff["median_load_repack_ib_s"]["cand"]
+    base_load_label = f"{base_load:.3f}" if base_load is not None else "-"
+    cand_load_label = f"{cand_load:.3f}" if cand_load is not None else "-"
+    load_delta = "-"
+    if diff["execution_mode_match"] and base_load is not None and cand_load is not None:
+        load_delta = f"{cand_load - base_load:+.3f} s"
     base_vram = diff["peak_amd_vram_mib"]["base"]
     cand_vram = diff["peak_amd_vram_mib"]["cand"]
     base_vram_label = f"{base_vram:.1f}" if base_vram is not None else "-"
@@ -657,6 +687,7 @@ def format_ab_markdown(diff: dict[str, Any]) -> str:
         "",
         "| Metric | Baseline | Candidate | Delta |",
         "|---|---:|---:|---:|",
+        f"| Median load+repack+IB (s) | {base_load_label} | {cand_load_label} | {load_delta} |",
         f"| Fixed Prefill (tok/s) | {diff['fixed_prefill_tok_s']['base']:.2f} | {diff['fixed_prefill_tok_s']['cand']:.2f} | {diff['fixed_prefill_tok_s']['delta_pct']:+.2f}% |",
         f"| Fixed Decode (tok/s) | {diff['fixed_decode_tok_s']['base']:.2f} | {diff['fixed_decode_tok_s']['cand']:.2f} | {diff['fixed_decode_tok_s']['delta_pct']:+.2f}% |",
         f"| Chat Prefill (tok/s) | {diff['chat_prefill_tok_s']['base']:.2f} | {diff['chat_prefill_tok_s']['cand']:.2f} | {diff['chat_prefill_tok_s']['delta_pct']:+.2f}% |",
@@ -755,7 +786,7 @@ def evaluate_run_gates(
     max_vram_mib: float = 15872.0,
 ) -> dict[str, bool]:
     vram_ok = bool(runs) and all(
-        positive_vram_mib(r.get("peak_vram_mib"))
+        positive_finite(r.get("peak_vram_mib"))
         and r["peak_vram_mib"] <= max_vram_mib
         and r.get("vram_ok", True) is True
         for r in runs
@@ -1137,6 +1168,7 @@ def main() -> int:
             if not match:
                 ap.error(f"Baseline {key} SHA-256 differs. Use the same models for parity or --compare-ab for exploratory results")
 
+    load_repack_ib_s: dict[str, float | None] = {}
     if not args.isolated:
         # Load and repack once for the entire suite.
         with tempfile.TemporaryDirectory(prefix="kfd_batch_") as bdir:
@@ -1155,7 +1187,8 @@ def main() -> int:
                 "--batch-out", str(out_jsonl),
                 *variant_flags,
             ]
-            _, _, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv)
+            stdout, _, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv)
+            load_repack_ib_s["batch"] = parse_load_repack_ib_s(stdout)
             all_parsed = parse_batch_jsonl_records(
                 out_jsonl.read_text(encoding="utf-8"),
                 peak=peak,
@@ -1187,6 +1220,7 @@ def main() -> int:
                 cmd.append("--chat")
             stdout, _, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv)
             stats = parse_stats(stdout)
+            load_repack_ib_s[cid] = stats.pop("load_repack_ib_s")
             avg_w = float(peak.get("avg_total_gpu_power_w", 0.0))
             dec_tok = int(stats.get("decode_tok", 0))
             dec_ms = float(stats.get("decode_ms", 0.0))
@@ -1273,6 +1307,7 @@ def main() -> int:
         serve_bench=serve_bench_res, workload_sha256=workload_sha256,
     )
     report["card"] = args.card
+    report["load_repack_ib_s"] = load_repack_ib_s
     report["max_vram_mib"] = args.max_vram_mib
     if not args.baseline_json:
         report["gates"]["hash_parity_ok"] = None
@@ -1280,6 +1315,7 @@ def main() -> int:
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     summary: dict[str, Any] = {
         "execution_mode": exec_mode,
+        "load_repack_ib_s": load_repack_ib_s,
         "fixed_aggregate": report["fixed_aggregate"],
         "chat_aggregate": report["chat_aggregate"],
         "gates": report["gates"],

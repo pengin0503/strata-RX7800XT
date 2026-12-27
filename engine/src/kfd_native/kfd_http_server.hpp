@@ -409,6 +409,7 @@ private:
             serve_sse::StreamingStopMatcher stop_matcher(req.stop);
 
             if (req.stream) {
+                serve_sse::SseChunkFormatter chunks(cid, req.model, serve_sse::CompletionKind::Chat);
                 const std::string sse_hdr =
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -424,7 +425,7 @@ private:
                             if (fresh.empty()) return true;
                             auto sr = stop_matcher.push(fresh);
                             if (!sr.emit.empty()) {
-                                client_ok = send_all(cfd, serve_sse::format_sse_delta_chunk(cid, req.model, sr.emit));
+                                client_ok = send_all(cfd, chunks.delta(sr.emit));
                                 if (!client_ok) return false;
                             }
                             return !sr.stopped;
@@ -436,12 +437,11 @@ private:
                 } else if (client_ok) {
                     const std::string tail = stop_matcher.flush();
                     if (!tail.empty()) {
-                        client_ok = send_all(cfd, serve_sse::format_sse_delta_chunk(cid, req.model, tail));
+                        client_ok = send_all(cfd, chunks.delta(tail));
                     }
                 }
                 if (client_ok) {
-                    (void)send_all(cfd, serve_sse::format_sse_final_chunk(
-                        cid, req.model, finish, metrics, req.include_usage, /*append_done=*/true));
+                    (void)send_all(cfd, chunks.finish(finish, metrics, req.include_usage));
                 }
             } else {
                 std::string full_text;
@@ -481,6 +481,7 @@ private:
             const std::vector<std::pair<std::string, std::string>> no_msgs;
 
             if (req.stream) {
+                serve_sse::SseChunkFormatter chunks(cid, req.model, serve_sse::CompletionKind::Text);
                 const std::string sse_hdr =
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -496,7 +497,7 @@ private:
                             if (fresh.empty()) return true;
                             auto sr = stop_matcher.push(fresh);
                             if (!sr.emit.empty()) {
-                                client_ok = send_all(cfd, serve_sse::format_sse_delta_chunk(cid, req.model, sr.emit));
+                                client_ok = send_all(cfd, chunks.delta(sr.emit));
                                 if (!client_ok) return false;
                             }
                             return !sr.stopped;
@@ -506,11 +507,10 @@ private:
                 if (stop_matcher.stopped()) finish = "stop";
                 else if (client_ok) {
                     const std::string tail = stop_matcher.flush();
-                    if (!tail.empty()) client_ok = send_all(cfd, serve_sse::format_sse_delta_chunk(cid, req.model, tail));
+                    if (!tail.empty()) client_ok = send_all(cfd, chunks.delta(tail));
                 }
                 if (client_ok) {
-                    (void)send_all(cfd, serve_sse::format_sse_final_chunk(
-                        cid, req.model, finish, metrics, req.include_usage, /*append_done=*/true));
+                    (void)send_all(cfd, chunks.finish(finish, metrics, req.include_usage));
                 }
             } else {
                 std::string full_text;

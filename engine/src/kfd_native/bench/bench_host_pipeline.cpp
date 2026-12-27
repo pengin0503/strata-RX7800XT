@@ -67,6 +67,18 @@ int main() {
         return req.prompt.size();
     });
 
+    // One HTTP stream, short token-sized deltas. Exclude socket latency.
+    namespace sse = strata::glimmer::serve_sse;
+    constexpr std::string_view pieces[]{" int", " x", " = ", "42", ";\n", "// ", "日本語", " 🚀"};
+    measure("SSE/4096-deltas", 32, [&] {
+        sse::SseChunkFormatter chunks("chatcmpl-kfd-123", "muse-glimmer-1.5-30b", sse::CompletionKind::Chat);
+        size_t bytes = 0;
+        for (unsigned i = 0; i < 4096; ++i) {
+            bytes += chunks.delta(pieces[i % std::size(pieces)]).size();
+        }
+        return bytes;
+    });
+
     // Only the last user turn changes. Include the same cache construction
     // and checks on each side except for retention of the previous request.
     using strata::glimmer::ChatPromptCache;

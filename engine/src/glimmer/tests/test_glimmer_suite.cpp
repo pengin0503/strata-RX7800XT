@@ -1530,6 +1530,29 @@ void test_phase5_quant_dequant_and_zero_copy() {
   assert(std::abs(y[1] - 256.0f) < 1e-3f);
 }
 
+void test_openai_request_utf8() {
+  using namespace strata::glimmer::openai;
+  ParsedChatReq chat;
+  ParsedCompletionReq completion;
+  for (size_t n = 0; n <= 65; ++n) {
+    const std::string prefix(n, 'x');
+    const std::string body = R"({"messages":[{"role":"user","content":")" + prefix;
+    assert(parse_openai_chat_request(body + R"(日本語🚀\n\"\\\uD83D\uDE80"}]})", chat));
+    assert(chat.messages.at(0).second == prefix + "日本語🚀\n\"\\🚀");
+    // Reject overlong encodings, surrogate code points, out-of-range values,
+    // stray continuation bytes, and sequences truncated at a quote or escape.
+    for (const char* bad : {"\xC0\x80", "\xE0\x9F\xBF", "\xED\xA0\x80", "\xF0\x8F\xBF\xBF",
+                            "\xF4\x90\x80\x80", "\xF5\x80\x80\x80", "\x80", "\xF0\x9F\x9A",
+                            "\xC2\\n", "\xE6\x97X", "\x1F"}) {
+      assert(!parse_openai_chat_request(body + bad + R"("}]})", chat));
+    }
+  }
+  const std::string edges = "\u0080\u07ff\u0800\ud7ff\ue000\uffff\U00010000\U0010ffff";
+  assert(parse_openai_completion_request(R"({"prompt":")" + edges + R"("})", completion));
+  assert(completion.prompt == edges);
+  assert(!parse_openai_completion_request("{\"prompt\":\"ok\",\"ignored\":\"\xFF\"}", completion));
+}
+
 void test_phase5_bpe_tokenizer_and_utf8_stream() {
   using namespace strata::glimmer::tokenizer;
 
@@ -13821,10 +13844,12 @@ static void test_s11p6_serve_sse_stop_and_timings() {
 
   std::string emitted;
   auto r1 = filter.push("Hello ");
+  assert(r1.emit == "Hello " && filter.buffered_bytes() == 0);
   emitted += r1.emit;
   auto r2 = filter.push("<|im_other|> ");   // partial prefix then mismatch -> flushed
   emitted += r2.emit;
-  auto r3 = filter.push("world<|im_");      // holds back trailing max_holdback() bytes
+  auto r3 = filter.push("world<|im_");
+  assert(r3.emit == "world" && filter.buffered_bytes() == 5);
   emitted += r3.emit;
   assert(filter.buffered_bytes() <= filter.max_holdback());
   assert(r3.emit.find("<|im_") == std::string::npos);
@@ -13863,6 +13888,15 @@ static void test_s11p6_serve_sse_stop_and_timings() {
   out3 += filter3.flush();
   assert(!filter3.stopped() && out3 == "abc<|im");
 
+  // A repeated prefix can still start a match after a mismatch.
+  sse::StreamingStopMatcher overlapping(sse::StopSequenceConfig{{"aab", "終了"}});
+  assert(overlapping.push("答えaaa").emit == "答えa");
+  assert(overlapping.push("a").emit == "a");
+  assert(overlapping.push("b!").stopped && overlapping.matched_stop() == "aab");
+  sse::StreamingStopMatcher multi(sse::StopSequenceConfig{{"終了", "終端"}});
+  assert(multi.push("答え終").emit == "答え");
+  assert(multi.push("端余り").stopped && multi.matched_stop() == "終端");
+
   // SSE usage + timings final chunk formatting
   sse::StreamMetrics m;
   m.prompt_tokens = 128U;
@@ -13871,15 +13905,22 @@ static void test_s11p6_serve_sse_stop_and_timings() {
   m.prefill_ms = 250.0;
   m.decode_ms = 800.0;
   m.df2_avg_accept = 4.5;
-  const std::string final_sse = sse::format_sse_final_chunk(
-      "chatcmpl-test", "muse-glimmer-1.5-30b", "stop", m, /*include_usage=*/true, /*append_done=*/true);
+  sse::SseChunkFormatter chunks("chatcmpl-test", "muse-glimmer-1.5-30b", sse::CompletionKind::Chat);
+  assert(chunks.delta("答え\n\"").find(R"("content":"答え\n\"")") != std::string_view::npos);
+  assert(chunks.delta("x").find("答え") == std::string_view::npos);
+  const auto final_sse = chunks.finish("stop", m, /*include_usage=*/true);
   assert(final_sse.find("\"prompt_tokens\":128") != std::string::npos);
   assert(final_sse.find("\"completion_tokens\":64") != std::string::npos);
   assert(final_sse.find("\"total_tokens\":192") != std::string::npos);
   assert(final_sse.find("\"cached_tokens\":32") != std::string::npos);
   assert(final_sse.find("\"prefill_ms\":250.00") != std::string::npos);
   assert(final_sse.find("\"decode_ms\":800.00") != std::string::npos);
-  assert(final_sse.find("\"tok_per_s\":80.00") != std::string::npos);
+  // Prefill produced the first completion token. Only 63 ran in 800 ms.
+  assert(final_sse.find("\"tok_per_s\":78.75") != std::string::npos);
+  m.completion_tokens = 1;
+  assert(m.tok_per_s() == 0.0 && m.total_tokens() == 129);
+  m.completion_tokens = 0;
+  assert(m.tok_per_s() == 0.0);
   assert(final_sse.find("\"df2_avg_accept\":4.50") != std::string::npos);
   assert(final_sse.find("data: [DONE]\n\n") != std::string::npos);
 
@@ -14025,6 +14066,7 @@ int main() {
   test_phase4_k8v4_prefix_snapshot_and_lora_dflash_hooks();
   test_phase4_vision_auto_and_redteam_regressions();
   test_phase5_quant_dequant_and_zero_copy();
+  test_openai_request_utf8();
   test_phase5_bpe_tokenizer_and_utf8_stream();
   test_phase5_hip_backend_trace();
   test_phase5_kernel_routes_and_swa_ring_4096();

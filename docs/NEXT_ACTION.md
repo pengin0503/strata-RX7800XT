@@ -4,6 +4,7 @@
 
 ## Current records
 
+- The 2026-12-27 review starts at `a4a1957c9`. See [host checks and outstanding risks](KFD_RX7800XT.md#review-20261227). The new KFD and serving paths have no GPU measurements yet.
 - The latest changes to KFD uploads, memory planning and tree commits await RX 7800 XT verification.
 - The [CPU measurements and allocation estimates](KFD_RX7800XT.md#evidence) describe host and buffer costs only.
 - On 2026-12-25 the IQ3_S and Q4_K pair reached 131.935 fixed and 98.623 chat tok/s on one headless card.
@@ -13,6 +14,8 @@
 
 ## Next action queue
 
+- Prioritize wrong outputs, stability and frequent inference costs. Compare against `a4a1957c9` first, especially 2,048/2,049 and 8,192-token prompts, Tree16/32, short tails and strict appends. Verify the combined ACE command and vector tap layout on hardware. Check CPU detokenization timing separately.
+- Rerun `python3 tools/ci_hardware_free_all.py -j 2` on the saved revision. The clean baseline failed the Python and Node gates. Compare failures before investigating lower-priority cases.
 - Rebuild both host binary and HSACOs on ROCm 10.2. Verify Wave32, zero private scratch and LDS ≤ 32 KiB.
 - Check SDMA startup and repeated loads. Compare load+repack+IB time separately from generation.
 - [Compare against ef15fc3d5](KFD_RX7800XT.md#compare) on one RX 7800 XT using the current runner on both sides.

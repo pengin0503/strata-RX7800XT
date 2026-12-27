@@ -96,9 +96,21 @@ struct FfnScratchBytes {
     uint64_t gate, up;
 };
 
+// Fused PF128+ writes the intermediate directly into the gate buffer.
+// PF64 and smaller streams can still use separate gate and up projections.
+[[nodiscard]] constexpr uint64_t separate_ffn_rows(uint64_t rows, bool all_wide_fused) noexcept {
+    return all_wide_fused ? std::min<uint64_t>(64, rows) : rows;
+}
+
+[[nodiscard]] constexpr uint64_t fp16_activation_bytes(
+    uint64_t rows, uint32_t base_width, uint32_t ffn_width, bool all_wide_fused) noexcept {
+    const auto intermediate = separate_ffn_rows(rows, all_wide_fused) * ffn_width;
+    return std::max(rows * base_width, intermediate) * sizeof(uint16_t);
+}
+
 [[nodiscard]] constexpr FfnScratchBytes ffn_scratch_bytes(
     uint64_t rows, uint32_t width, bool all_wide_fused) noexcept {
-    const uint64_t separate = (all_wide_fused ? std::min<uint64_t>(64, rows) : rows) * width * sizeof(float);
+    const uint64_t separate = separate_ffn_rows(rows, all_wide_fused) * width * sizeof(float);
     const uint64_t fused = rows * width * sizeof(uint16_t);
     return {std::max(fused, separate), separate};
 }

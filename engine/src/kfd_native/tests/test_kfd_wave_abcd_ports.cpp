@@ -944,6 +944,44 @@ void test_wave2_tree32_control_and_greedy_verify() {
 
 // 10. Wave 2 — PF64 batched non-GEMV dispatch reduction & StaticIB pool fit
 void test_wave2_pf64_batched_dispatch_and_ib_budget() {
+    // The vec4 packer takes its row from blockIdx.y. The scalar ABI had
+    // an extra M argument where the vector kernel expects the row stride.
+    static_assert(sizeof(Df2PackTapVec4Args) == 24);
+    static_assert(offsetof(Df2PackTapVec4Args, H) == 20);
+    for (uint32_t rows : {1u, 8u, 16u, 32u, 64u, 128u, 256u, 512u}) {
+        const auto grid = Df2PackTapVec4Args::grid(rows);
+        KFD_CHECK(grid.y == rows && grid.x * grid.threads * 4 == 6656);
+        const auto last = ((grid.y - 1) * 5u + 4u) * 6656u + (grid.x * grid.threads - 1) * 4u;
+        KFD_CHECK(last + 4u == rows * 5u * 6656u);
+    }
+    // A draft reads the final 2048 prompt rows. Keep the original 16-row
+    // projection boundaries even for unaligned prefix hits and padded tails.
+    for (const int n : {1, 8, 15, 16, 2048, 2049, 2063, 2064, 4097, 8192, 8199}) {
+        for (const int reuse : {0, 1, 43, 2050, n - 1}) {
+            if (reuse >= n) continue;
+            for (const int tile : {1, 16, 64, 512}) {
+                std::array<int, 2064> ring{};
+                ring.fill(-1);
+                for (int i = 0; i < reuse; ++i) ring[i % 2064] = i;
+                int projections = 0;
+                for (int pos = reuse; pos < n; pos += tile) {
+                    const int rows = std::min(tile, n - pos);
+                    const int offset = Df2ContextProjection::first_prefill_offset(pos, rows, n);
+                    KFD_CHECK(offset >= 0 && offset <= rows);
+                    KFD_CHECK(offset == rows || offset % 16 == 0);
+                    for (int sub = offset; sub < rows; sub += 16) {
+                        KFD_CHECK(pos + std::min(rows, sub + 16) > n - 2048);
+                        ++projections;
+                        for (int i = sub; i < std::min(rows, sub + 16); ++i)
+                            ring[(pos + i) % 2064] = pos + i;
+                    }
+                }
+                for (int i = std::max(0, n - 2048); i < n; ++i)
+                    KFD_CHECK(ring[i % 2064] == i);
+                if (n == 8192 && !reuse) KFD_CHECK(projections == (tile == 1 ? 2048 : 128));
+            }
+        }
+    }
     constexpr uint32_t kLayers = 52u;
     constexpr uint32_t kBatch64 = 64u;
     constexpr uint32_t kOpsPerLayer = 3u; // RMSNorm + QKNorm/RoPE + GQA16
@@ -1701,6 +1739,10 @@ void test_kfd_http_server_loopback_and_prefix_reuse() {
         const auto r = http_exchange(port, req);
         KFD_CHECK(r.find("text/event-stream") != std::string::npos);
         KFD_CHECK(r.find("data: [DONE]") != std::string::npos);
+        KFD_CHECK(r.find("\"object\":\"chat.completion.chunk\"") != std::string::npos);
+        KFD_CHECK(r.find("\"delta\":{\"content\":\"T\"}") != std::string::npos);
+        KFD_CHECK(r.find("\"completion_tokens\":8") != std::string::npos);
+        KFD_CHECK(r.find("\"tok_per_s\":700.00") != std::string::npos);
         KFD_CHECK(r.find("\"cached_tokens\":0") == std::string::npos); // strictly > 0 reused tokens!
     }
     // 6) Verify /v1/status reflects multi-turn prefix reuse telemetry
@@ -1719,6 +1761,19 @@ void test_kfd_http_server_loopback_and_prefix_reuse() {
         KFD_CHECK(r.find("200 OK") != std::string::npos);
         KFD_CHECK(r.find("\"object\":\"text_completion\"") != std::string::npos);
         KFD_CHECK(r.find("\"text\":\"RawOK\"") != std::string::npos);
+    }
+    // Streaming completions must remain readable by text-completion clients.
+    {
+        const std::string body = R"({"model":"a\"b","prompt":"abc","stream":true,"stream_options":{"include_usage":true}})";
+        const auto r = http_exchange(port, "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\n\r\n" + body);
+        KFD_CHECK(r.find(R"("object":"text_completion")") != std::string::npos);
+        KFD_CHECK(r.find(R"("model":"a\"b")") != std::string::npos);
+        KFD_CHECK(r.find(R"("text":"R","finish_reason":null)") != std::string::npos);
+        KFD_CHECK(r.find(R"("text":"","finish_reason":"stop")") != std::string::npos);
+        KFD_CHECK(r.find("\"delta\"") == std::string::npos);
+        KFD_CHECK(r.find("\"completion_tokens\":5") != std::string::npos);
+        KFD_CHECK(r.find("data: [DONE]") != std::string::npos);
     }
 
     stop.store(true, std::memory_order_release);

@@ -1628,6 +1628,16 @@ void test_phase5_bpe_tokenizer_and_utf8_stream() {
   // RFC 3629 Utf8StreamDecoder: 1-byte chunked Japanese + 4-byte emoji
   const std::string jp_emoji = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xF0\x9F\x9A\x80";
   Utf8StreamDecoder dec;
+  std::string accumulated = "prefix ";
+  dec.append_to(accumulated, "A\xe6\x97");
+  assert(accumulated == "prefix A" && dec.has_pending());
+  dec.append_to(accumulated, "\xa5\xf0");
+  dec.append_to(accumulated, "\x9f\x9a\x80\xffZ");
+  assert(accumulated == "prefix A日🚀�Z" && !dec.has_pending());
+  dec.append_to(accumulated, "\xe2");
+  assert(dec.feed("H") == "�H" && !dec.has_pending());
+  const std::array<int32_t, 10> split_bytes{260, 0xe6, 264, 0x97, 0xa5, 0, 0xff, 0xf0, 0x9f, 0x9a};
+  assert(tok.decode(split_bytes) == std::string("hello日\0��", 15));
   std::string reconstructed;
   for (char c : jp_emoji) {
     reconstructed += dec.feed(std::string_view(&c, 1U));

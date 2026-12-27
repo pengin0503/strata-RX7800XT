@@ -212,16 +212,24 @@ class Utf8StreamDecoder {
   // Invalid byte sequences are replaced with U+FFFD; trailing incomplete
   // multi-byte sequences (1..3 bytes) are buffered for the next token.
   [[nodiscard]] std::string feed(std::string_view bytes) {
-    if (!bytes.empty()) {
-      pending_.append(bytes.data(), bytes.size());
-    }
     std::string out;
-    out.reserve(pending_.size());
+    out.reserve(pending_.size() + bytes.size());
+    append_to(out, bytes);
+    return out;
+  }
 
+  // Append complete codepoints directly to the caller's buffer. Token bytes
+  // normally live in the vocabulary, so only a split sequence needs staging.
+  void append_to(std::string& out, std::string_view bytes) {
+    const bool staged = !pending_.empty();
+    if (staged) {
+      pending_.append(bytes);
+      bytes = pending_;
+    }
     size_t i = 0U;
-    const size_t n = pending_.size();
+    const size_t n = bytes.size();
     while (i < n) {
-      const uint8_t c0 = static_cast<uint8_t>(pending_[i]);
+      const uint8_t c0 = static_cast<uint8_t>(bytes[i]);
       if (c0 < 0x80U) {
         out.push_back(static_cast<char>(c0));
         ++i;
@@ -244,7 +252,7 @@ class Utf8StreamDecoder {
         // Check if existing continuation bytes are already invalid
         bool bad_prefix = false;
         for (size_t k = 1U; i + k < n; ++k) {
-          const uint8_t ck = static_cast<uint8_t>(pending_[i + k]);
+          const uint8_t ck = static_cast<uint8_t>(bytes[i + k]);
           if ((ck & 0xC0U) != 0x80U) {
             bad_prefix = true;
             break;
@@ -258,8 +266,8 @@ class Utf8StreamDecoder {
         break;  // Wait for remaining bytes in next chunk
       }
 
-      if (validate_sequence(pending_.data() + i, expected)) {
-        out.append(pending_.data() + i, expected);
+      if (validate_sequence(bytes.data() + i, expected)) {
+        out.append(bytes.data() + i, expected);
         i += expected;
       } else {
         append_fffd(out);
@@ -267,8 +275,8 @@ class Utf8StreamDecoder {
       }
     }
 
-    pending_.erase(0U, i);
-    return out;
+    if (staged) pending_.erase(0U, i);
+    else if (i != n) pending_.assign(bytes.substr(i));
   }
 
   // Flushes any incomplete trailing bytes at stream end as U+FFFD.
@@ -543,8 +551,9 @@ class GlimmerBpeTokenizer {
                                    bool include_special = false) const {
     Utf8StreamDecoder dec;
     std::string out;
+    out.reserve(ids.size());
     for (int32_t id : ids) {
-      out += dec.feed(token_bytes(id, include_special));
+      dec.append_to(out, token_bytes(id, include_special));
     }
     out += dec.flush();
     return out;

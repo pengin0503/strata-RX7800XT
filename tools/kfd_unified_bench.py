@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import http.client
 import json
+import math
 import os
 import pathlib
 import re
@@ -48,6 +49,8 @@ EXPECTED_TARGET_SHA256 = "ba47aae11691b819069a15b79110d75e0d8444dddf0fa4d62d2155
 EXPECTED_DRAFT_SHA256 = "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2"
 VOCAB_SIZE = 202048
 DEFAULT_SHA_CACHE_PATH = pathlib.Path(tempfile.gettempdir()) / "strata_kfd_sha256_cache.json"
+RUN_SUITES = ("fixed", "chat", "needle", "wrap")
+SWAP_COUNTERS = ("pswpin", "pswpout")
 
 PREFILL_RE = re.compile(r"Prefill:\s+(\d+)\s+tok\s+in\s+([\d.]+)\s+ms\s+\(([\d.]+)\s+tok/s\)")
 DECODE_RE = re.compile(r"Decode\s*:\s+(\d+)\s+tok\s+in\s+([\d.]+)\s+ms\s+\(([\d.]+)\s+tok/s")
@@ -118,12 +121,17 @@ def resolve_expected_sha256(path: pathlib.Path, requested: str, default_iq3_sha:
 
 
 def read_pswp() -> dict[str, int]:
-    out: dict[str, int] = {"pswpin": 0, "pswpout": 0}
+    out: dict[str, int] = {}
     try:
         for line in pathlib.Path("/proc/vmstat").read_text().splitlines():
             parts = line.split()
-            if len(parts) == 2 and parts[0] in out:
-                out[parts[0]] = int(parts[1])
+            if len(parts) == 2 and parts[0] in SWAP_COUNTERS:
+                try:
+                    value = int(parts[1])
+                except ValueError:
+                    continue
+                if value >= 0:
+                    out[parts[0]] = value
     except OSError:
         pass
     return out
@@ -228,8 +236,9 @@ def run_with_telemetry(
     if proc.returncode != 0:
         raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{stderr[-2000:]}")
 
-    peak["pswpin_delta"] = pswp_after["pswpin"] - pswp_before["pswpin"]
-    peak["pswpout_delta"] = pswp_after["pswpout"] - pswp_before["pswpout"]
+    for counter in SWAP_COUNTERS:
+        if counter in pswp_before and counter in pswp_after:
+            peak[f"{counter}_delta"] = pswp_after[counter] - pswp_before[counter]
     peak["avg_amd_power_w"] = round(sum(amd_w_samples) / len(amd_w_samples), 2) if amd_w_samples else 0.0
     peak["avg_nv_power_w"] = round(sum(nv_w_samples) / len(nv_w_samples), 2) if nv_w_samples else 0.0
     peak["avg_total_gpu_power_w"] = round(peak["avg_amd_power_w"] + peak["avg_nv_power_w"], 2)
@@ -266,6 +275,22 @@ def parse_stats(stdout: str) -> dict[str, Any]:
     return out
 
 
+def summarize_memory(peak: dict[str, Any], max_vram_mib: float) -> dict[str, Any]:
+    vram_mib = (peak.get("vram_bytes") or 0) / 1024**2
+    swap_in, swap_out = (peak.get(f"{counter}_delta") for counter in SWAP_COUNTERS)
+    swap_delta = (
+        swap_in + swap_out
+        if swap_in is not None and swap_out is not None and swap_in >= 0 and swap_out >= 0
+        else None
+    )
+    return {
+        "peak_vram_mib": vram_mib if positive_vram_mib(vram_mib) else None,
+        "swap_delta": swap_delta,
+        "vram_ok": 0 < vram_mib <= max_vram_mib,
+        "swap_ok": swap_delta == 0,
+    }
+
+
 def parse_batch_jsonl_records(
     jsonl_text: str,
     *,
@@ -274,10 +299,9 @@ def parse_batch_jsonl_records(
     expect_substr_by_id: dict[str, str],
 ) -> list[dict[str, Any]]:
     """Parse JSONL lines emitted by `strata-glimmer-kfd --batch-jsonl --batch-out` into schema v2 runs."""
-    vram_mib = round(float(peak.get("vram_bytes", 0)) / (1024 * 1024), 2)
+    memory = summarize_memory(peak, max_vram_mib)
     gtt_mib = round(float(peak.get("gtt_bytes", 0)) / (1024 * 1024), 2)
     rss_mib = round(float(peak.get("rss_bytes", 0)) / (1024 * 1024), 2)
-    swap_delta = int(peak.get("pswpin_delta", 0)) + int(peak.get("pswpout_delta", 0))
     avg_w = float(peak.get("avg_total_gpu_power_w", 0.0))
 
     records: list[dict[str, Any]] = []
@@ -287,7 +311,9 @@ def parse_batch_jsonl_records(
             continue
         row = json.loads(line)
         cid = str(row["id"])
-        text = str(row.get("output_text", ""))
+        text = row.get("output_text")
+        if not isinstance(text, str):
+            raise ValueError(f"Batch case {cid!r} is missing output_text")
         dec_tok = int(row.get("decode_tok", 0))
         dec_ms = float(row.get("decode_ms", 0.0))
         tok_per_j = round(dec_tok / (avg_w * (dec_ms / 1000.0)), 4) if (avg_w > 0.0 and dec_ms > 0.0) else 0.0
@@ -304,15 +330,12 @@ def parse_batch_jsonl_records(
             "hetero_amd_vram_mib": float(row.get("hetero_amd_vram_mib", 0.0)),
             "hetero_nv_vram_mib": float(row.get("hetero_nv_vram_mib", 0.0)),
             "output_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-            "peak_vram_mib": vram_mib,
+            **memory,
             "peak_nv_vram_mib": round(float(peak.get("nv_vram_mib", 0.0)), 2),
             "peak_gtt_mib": gtt_mib,
             "peak_rss_mib": rss_mib,
             "avg_total_gpu_power_w": avg_w,
             "decode_tok_per_joule": tok_per_j,
-            "swap_delta": swap_delta,
-            "vram_ok": vram_mib <= max_vram_mib,
-            "swap_ok": swap_delta == 0,
         }
         if cid in expect_substr_by_id:
             rec["needle_ok"] = expect_substr_by_id[cid] in text
@@ -477,6 +500,59 @@ def run_serve_prefix_bench(
     }
 
 
+def compare_digests(base: Any, cand: Any) -> bool | None:
+    if not all(isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{64}", digest) for digest in (base, cand)):
+        return None
+    return base.lower() == cand.lower()
+
+
+def compare_model_hashes(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, bool | None]:
+    return {
+        key: compare_digests(base.get(key), cand.get(key))
+        for key in ("model", "draft_model")
+    }
+
+
+def compare_case_hashes(base: dict[str, Any], cand: dict[str, Any]) -> tuple[int, list[str]]:
+    def index_cases(report: dict[str, Any]) -> tuple[dict[str, tuple[str, Any]], set[str]]:
+        cases: dict[str, tuple[str, Any]] = {}
+        duplicates: set[str] = set()
+        for suite in RUN_SUITES:
+            for row in report.get(suite, []):
+                cid = row["id"]
+                if cid in cases:
+                    duplicates.add(cid)
+                cases[cid] = (suite, row.get("output_sha256"))
+        return cases, duplicates
+
+    base_cases, base_duplicates = index_cases(base)
+    cand_cases, cand_duplicates = index_cases(cand)
+    matches = 0
+    mismatches = []
+    for cid in sorted(base_cases.keys() | cand_cases.keys()):
+        base_suite, base_hash = base_cases.get(cid, (None, None))
+        cand_suite, cand_hash = cand_cases.get(cid, (None, None))
+        if (
+            cid not in base_duplicates and cid not in cand_duplicates
+            and base_suite == cand_suite and compare_digests(base_hash, cand_hash) is True
+        ):
+            matches += 1
+        else:
+            mismatches.append(cid)
+    return matches, mismatches
+
+
+def positive_vram_mib(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def peak_amd_vram_mib(records: list[dict[str, Any]]) -> float | None:
+    peaks = [r.get("peak_vram_mib") for r in records]
+    if not peaks or not all(positive_vram_mib(peak) for peak in peaks):
+        return None
+    return round(max(peaks), 2)
+
+
 def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, Any]:
     """Compute paired A/B speedups, acceptance/VRAM/power deltas, and gate checks."""
     def pct(b: float, c: float) -> float:
@@ -485,15 +561,20 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
     bf, cf = base.get("fixed_aggregate", {}), cand.get("fixed_aggregate", {})
     bc, cc = base.get("chat_aggregate", {}), cand.get("chat_aggregate", {})
 
-    base_map = {r["id"]: r for k in ("fixed", "chat", "needle", "wrap") for r in base.get(k, [])}
-    cand_map = {r["id"]: r for k in ("fixed", "chat", "needle", "wrap") for r in cand.get(k, [])}
-    shared_ids = [cid for cid in base_map if cid in cand_map]
-    hash_matches = sum(1 for cid in shared_ids if base_map[cid].get("output_sha256") == cand_map[cid].get("output_sha256"))
+    hash_matches, hash_mismatches = compare_case_hashes(base, cand)
+    workload_match = compare_digests(base.get("workload_sha256"), cand.get("workload_sha256"))
+    model_matches = compare_model_hashes(base.get("hashes") or {}, cand.get("hashes") or {})
+    if False in model_matches.values():
+        model_hashes_match = False
+    elif None in model_matches.values():
+        model_hashes_match = None
+    else:
+        model_hashes_match = True
 
-    base_vram = max((float(r.get("peak_vram_mib", 0.0)) for r in base_map.values()), default=0.0)
-    cand_vram = max((float(r.get("peak_vram_mib", 0.0)) for r in cand_map.values()), default=0.0)
+    base_runs = [r for suite in RUN_SUITES for r in base.get(suite, [])]
+    cand_runs = [r for suite in RUN_SUITES for r in cand.get(suite, [])]
     cand_nv_vram = max(
-        (max(float(r.get("peak_nv_vram_mib", 0.0)), float(r.get("hetero_nv_vram_mib", 0.0))) for r in cand_map.values()),
+        (max(float(r.get("peak_nv_vram_mib", 0.0)), float(r.get("hetero_nv_vram_mib", 0.0))) for r in cand_runs),
         default=0.0,
     )
 
@@ -520,14 +601,25 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
             "cand": float(cc.get("decode_summed_tok_s", 0.0)),
             "delta_pct": pct(float(bc.get("decode_summed_tok_s", 0.0)), float(cc.get("decode_summed_tok_s", 0.0))),
         },
-        "peak_amd_vram_mib": {"base": round(base_vram, 2), "cand": round(cand_vram, 2)},
+        "peak_amd_vram_mib": {"base": peak_amd_vram_mib(base_runs), "cand": peak_amd_vram_mib(cand_runs)},
         "peak_nv_vram_mib": round(cand_nv_vram, 2),
-        "hash_parity": f"{hash_matches}/{len(shared_ids)}",
+        "hash_parity": f"{hash_matches}/{hash_matches + len(hash_mismatches)}",
+        "hash_mismatches": hash_mismatches,
+        "hash_parity_ok": bool(hash_matches) and not hash_mismatches and workload_match is True and model_hashes_match is True,
+        "workload_match": workload_match,
+        "model_hashes_match": model_hashes_match,
         "cand_gates": cand.get("gates", {}),
     }
 
 
 def format_ab_markdown(diff: dict[str, Any]) -> str:
+    base_vram = diff["peak_amd_vram_mib"]["base"]
+    cand_vram = diff["peak_amd_vram_mib"]["cand"]
+    base_vram_label = f"{base_vram:.1f}" if base_vram is not None else "-"
+    cand_vram_label = f"{cand_vram:.1f}" if cand_vram is not None else "-"
+    vram_delta = f"{cand_vram - base_vram:+.1f} MiB" if None not in (base_vram, cand_vram) else "-"
+    parity_status = "verified" if diff["hash_parity_ok"] else "unverified"
+    match_status = {True: "match", False: "differ", None: "unverified"}
     lines = [
         f"### KFD A/B Summary: `{diff['base_label']}` -> `{diff['cand_label']}`",
         "",
@@ -537,9 +629,12 @@ def format_ab_markdown(diff: dict[str, Any]) -> str:
         f"| Fixed Decode (tok/s) | {diff['fixed_decode_tok_s']['base']:.2f} | {diff['fixed_decode_tok_s']['cand']:.2f} | {diff['fixed_decode_tok_s']['delta_pct']:+.2f}% |",
         f"| Chat Prefill (tok/s) | {diff['chat_prefill_tok_s']['base']:.2f} | {diff['chat_prefill_tok_s']['cand']:.2f} | {diff['chat_prefill_tok_s']['delta_pct']:+.2f}% |",
         f"| Chat Decode (tok/s) | {diff['chat_decode_tok_s']['base']:.2f} | {diff['chat_decode_tok_s']['cand']:.2f} | {diff['chat_decode_tok_s']['delta_pct']:+.2f}% |",
-        f"| Peak AMD VRAM (MiB) | {diff['peak_amd_vram_mib']['base']:.1f} | {diff['peak_amd_vram_mib']['cand']:.1f} | {diff['peak_amd_vram_mib']['cand'] - diff['peak_amd_vram_mib']['base']:+.1f} MiB |",
+        f"| Peak AMD VRAM (MiB) | {base_vram_label} | {cand_vram_label} | {vram_delta} |",
         f"| Peak NV VRAM (MiB) | - | {diff['peak_nv_vram_mib']:.1f} | - |",
-        f"| Output Hash Parity | - | `{diff['hash_parity']}` | gates=`{diff['cand_gates']}` |",
+        f"| Matching Output Hashes | - | `{diff['hash_parity']}` | {parity_status} |",
+        "",
+        f"Workloads {match_status[diff['workload_match']]}. Model hashes {match_status[diff['model_hashes_match']]}.",
+        f"Gates recorded in the candidate report `{diff['cand_gates']}`",
     ]
     return "\n".join(lines)
 
@@ -627,8 +722,16 @@ def evaluate_run_gates(
     *,
     max_vram_mib: float = 15872.0,
 ) -> dict[str, bool]:
-    vram_ok = all(float(r.get("peak_vram_mib", 0.0)) <= max_vram_mib and bool(r.get("vram_ok", True)) for r in runs)
-    swap_ok = all(int(r.get("swap_delta", 0)) == 0 and bool(r.get("swap_ok", True)) for r in runs)
+    vram_ok = bool(runs) and all(
+        positive_vram_mib(r.get("peak_vram_mib"))
+        and r["peak_vram_mib"] <= max_vram_mib
+        and r.get("vram_ok", True) is True
+        for r in runs
+    )
+    swap_ok = bool(runs) and all(
+        type(r.get("swap_delta")) is int and r["swap_delta"] == 0 and r.get("swap_ok", True) is True
+        for r in runs
+    )
     return {"vram_ok": vram_ok, "swap_ok": swap_ok}
 
 
@@ -669,6 +772,7 @@ def build_report(
     baseline_mismatches: list[str],
     max_vram_mib: float = 15872.0,
     serve_bench: dict[str, Any] | None = None,
+    workload_sha256: str | None = None,
 ) -> dict[str, Any]:
     all_runs = [*fixed_runs, *chat_runs, *needle_runs, *wrap_runs]
     rep: dict[str, Any] = {
@@ -698,8 +802,11 @@ def build_report(
             max_vram_mib=max_vram_mib,
         ),
     }
+    if workload_sha256 is not None:
+        rep["workload_sha256"] = workload_sha256
     if serve_bench is not None:
         rep["serve_bench"] = serve_bench
+        rep["gates"]["prefix_reuse_ok"] = serve_bench.get("prefix_reuse_verified") is True
     return rep
 
 
@@ -762,29 +869,31 @@ def run_self_test() -> int:
     failed = evaluate_report_gates([{"needle_ok": False}], baseline_mismatches=[], kl_results=[])
     assert failed["needle_ok"] is False and failed["kl_ok"] is None
     good_runs = [
-        {"id": "p0", "prefill_tok": 128, "prefill_ms": 500.0, "decode_tok": 128, "decode_ms": 1600.0, "avg_accept": 3.5, "output_sha256": "aaa", "peak_vram_mib": 15837.04, "swap_delta": 0, "vram_ok": True, "swap_ok": True},
-        {"id": "p1", "prefill_tok": 128, "prefill_ms": 500.0, "decode_tok": 128, "decode_ms": 1600.0, "avg_accept": 3.9, "output_sha256": "bbb", "peak_vram_mib": 15100.0, "swap_delta": 0, "vram_ok": True, "swap_ok": True},
+        {"id": "p0", "prefill_tok": 128, "prefill_ms": 500.0, "decode_tok": 128, "decode_ms": 1600.0, "avg_accept": 3.5, "output_sha256": "a" * 64, "peak_vram_mib": 15837.04, "swap_delta": 0, "vram_ok": True, "swap_ok": True},
+        {"id": "p1", "prefill_tok": 128, "prefill_ms": 500.0, "decode_tok": 128, "decode_ms": 1600.0, "avg_accept": 3.9, "output_sha256": "b" * 64, "peak_vram_mib": 15100.0, "swap_delta": 0, "vram_ok": True, "swap_ok": True},
     ]
     faster_runs = [
         {**good_runs[0], "prefill_ms": 250.0, "decode_ms": 1000.0, "peak_nv_vram_mib": 3336.0},
         {**good_runs[1], "prefill_ms": 250.0, "decode_ms": 1000.0, "peak_nv_vram_mib": 3336.0},
     ]
+    needle_runs = [{"id": "n0", "needle_ok": True, "output_sha256": "c" * 64, "peak_vram_mib": 15100.0, "swap_delta": 0}]
     rep = build_report(
         variant="default", dflash2="tree", ctx=4096, shortlist=49152,
         hashes={"model": EXPECTED_TARGET_SHA256, "draft_model": EXPECTED_DRAFT_SHA256},
-        fixed_runs=good_runs, chat_runs=[], needle_runs=[{"id": "n0", "needle_ok": True, "output_sha256": "ccc"}],
+        workload_sha256="d" * 64, fixed_runs=good_runs, chat_runs=[], needle_runs=needle_runs,
         wrap_runs=[], kl_results=[{"case": "c0", "max_kl": 0.0, "pass": True}], baseline_mismatches=[],
     )
     rep_fast = build_report(
         variant="prefill512", dflash2="tree", ctx=4096, shortlist=49152,
         hashes={"model": EXPECTED_TARGET_SHA256, "draft_model": EXPECTED_DRAFT_SHA256},
         gpu2="cuda", ffn_split_nv=22,
-        fixed_runs=faster_runs, chat_runs=[], needle_runs=[{"id": "n0", "needle_ok": True, "output_sha256": "ccc"}],
+        workload_sha256="d" * 64, fixed_runs=faster_runs, chat_runs=[], needle_runs=needle_runs,
         wrap_runs=[], kl_results=[], baseline_mismatches=[],
     )
     assert all(rep["gates"].values()), f"Expected all gates pass: {rep['gates']}"
     ab = compare_ab_reports(rep, rep_fast)
     assert ab["fixed_decode_tok_s"]["delta_pct"] == 60.0 and ab["hash_parity"] == "3/3"
+    assert ab["hash_parity_ok"]
     md = format_ab_markdown(ab)
     assert "| Fixed Decode (tok/s) |" in md and "+60.00%" in md
 
@@ -887,7 +996,8 @@ def main() -> int:
     ap.add_argument("--card", default="card1")
     ap.add_argument("--include-wrap", action="store_true")
     ap.add_argument("--max-vram-mib", type=float, default=15872.0)
-    ap.add_argument("--baseline-json", type=pathlib.Path, default=None)
+    ap.add_argument("--baseline-json", type=pathlib.Path, default=None,
+                    help="Require output parity with a report from this runner using matching prompts and models")
     ap.add_argument("--probe-dir", type=pathlib.Path, default=None)
     ap.add_argument("--kl-tol", type=float, default=0.0)
     ap.add_argument("--output", type=pathlib.Path, default=None)
@@ -959,16 +1069,40 @@ def main() -> int:
         for i, c in enumerate(NEEDLE_CASES)
     ]
 
+    case_suites = {
+        "fixed": [{**p, "chat": False, "max_tokens": 129} for p in fixed_prompts],
+        "chat": [{**p, "chat": True, "max_tokens": 96} for p in chat_prompts],
+        "needle": [{"id": nid, "prompt": prm, "chat": True, "max_tokens": 64} for nid, prm, _ in needle_specs],
+        "wrap": [{"id": "swa_wrap_2132", "prompt": WRAP_PROMPT, "chat": True, "max_tokens": 32}] if args.include_wrap else [],
+    }
+    batch_items = [case for suite in RUN_SUITES for case in case_suites[suite]]
+    expected_ids = {case["id"] for case in batch_items}
+    if len(expected_ids) != len(batch_items):
+        raise ValueError("Benchmark workloads must have unique case IDs")
+    expect_by_id = {nid: exp for nid, _, exp in needle_specs}
+    workload_bytes = json.dumps(
+        {"suites": case_suites, "needle_answers": expect_by_id}, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    workload_sha256 = hashlib.sha256(workload_bytes).hexdigest()
+    baseline = None
+    if args.baseline_json is not None:
+        baseline = json.loads(args.baseline_json.read_text(encoding="utf-8"))
+        if baseline.get("schema_version") != 2:
+            ap.error("Regenerate the baseline with this benchmark runner to record schema-2 output hashes")
+        workload_match = compare_digests(baseline.get("workload_sha256"), workload_sha256)
+        if workload_match is None:
+            ap.error("Regenerate the baseline with this benchmark runner to record the workload fingerprint")
+        if not workload_match:
+            ap.error("Baseline workload differs. Use matching prompts and --include-wrap settings or regenerate the baseline")
+        model_matches = compare_model_hashes(baseline.get("hashes") or {}, hashes)
+        for key, match in model_matches.items():
+            if match is None:
+                ap.error(f"Regenerate the baseline with this benchmark runner to record the {key} SHA-256")
+            if not match:
+                ap.error(f"Baseline {key} SHA-256 differs. Use the same models for parity or --compare-ab for exploratory results")
+
     if not args.isolated:
         # Fast single-load execution: load + repack model & RTX 3060 ONCE for all 14 prompts (~5-8x faster!)
-        batch_items: list[dict[str, Any]] = [
-            *[{"id": p["id"], "prompt": p["prompt"], "chat": False, "max_tokens": 129} for p in fixed_prompts],
-            *[{"id": p["id"], "prompt": p["prompt"], "chat": True, "max_tokens": 96} for p in chat_prompts],
-            *[{"id": nid, "prompt": prm, "chat": True, "max_tokens": 64} for nid, prm, _ in needle_specs],
-        ]
-        if args.include_wrap:
-            batch_items.append({"id": "swa_wrap_2132", "prompt": WRAP_PROMPT, "chat": True, "max_tokens": 32})
-        expect_by_id = {nid: exp for nid, _, exp in needle_specs}
         with tempfile.TemporaryDirectory(prefix="kfd_batch_") as bdir:
             in_jsonl = pathlib.Path(bdir) / "prompts.jsonl"
             out_jsonl = pathlib.Path(bdir) / "results.jsonl"
@@ -993,54 +1127,50 @@ def main() -> int:
                 expect_substr_by_id=expect_by_id,
             )
         by_id = {r["id"]: r for r in all_parsed}
-        fixed_runs = [by_id[p["id"]] for p in fixed_prompts]
-        chat_runs = [by_id[p["id"]] for p in chat_prompts]
-        needle_runs = [by_id[nid] for nid, _, _ in needle_specs]
-        wrap_runs = [by_id["swa_wrap_2132"]] if args.include_wrap else []
+        if len(by_id) != len(all_parsed):
+            raise ValueError("Batch output contains duplicate case IDs")
+        if by_id.keys() != expected_ids:
+            raise ValueError(f"Batch output case IDs differ from the workload: {sorted(expected_ids ^ by_id.keys())}")
         exec_mode = "single_load"
     else:
-        def run_case(cid: str, prompt: str, extra: list[str], expect_substr: str | None = None) -> dict[str, Any]:
+        def run_case(case: dict[str, Any]) -> dict[str, Any]:
+            cid = case["id"]
             cmd = [
                 str(args.binary),
                 "--model", str(args.model),
                 "--dflash2-model", str(args.draft_model),
                 "--hsaco-dir", str(args.hsaco_dir),
-                "--prompt", prompt,
+                "--prompt", case["prompt"],
                 "--dflash2", args.dflash2,
                 "--ctx", str(args.ctx),
                 "--df2-shortlist", str(args.shortlist),
+                "--max-tokens", str(case["max_tokens"]),
                 *variant_flags,
-                *extra,
             ]
+            if case["chat"]:
+                cmd.append("--chat")
             stdout, _, peak = run_with_telemetry(cmd, env=env, card_glob=args.card, sample_nv=sample_nv)
             stats = parse_stats(stdout)
-            vram_mib = round(float(peak["vram_bytes"]) / (1024 * 1024), 2)
-            swap_delta = int(peak["pswpin_delta"]) + int(peak["pswpout_delta"])
             avg_w = float(peak.get("avg_total_gpu_power_w", 0.0))
             dec_tok = int(stats.get("decode_tok", 0))
             dec_ms = float(stats.get("decode_ms", 0.0))
             rec: dict[str, Any] = {
                 "id": cid,
                 **{k: v for k, v in stats.items() if k != "output_text"},
-                "peak_vram_mib": vram_mib,
+                **summarize_memory(peak, args.max_vram_mib),
                 "peak_nv_vram_mib": round(float(peak.get("nv_vram_mib", 0.0)), 2),
                 "peak_gtt_mib": round(float(peak["gtt_bytes"]) / (1024 * 1024), 2),
                 "peak_rss_mib": round(float(peak["rss_bytes"]) / (1024 * 1024), 2),
                 "avg_total_gpu_power_w": avg_w,
                 "decode_tok_per_joule": round(dec_tok / (avg_w * (dec_ms / 1000.0)), 4) if (avg_w > 0.0 and dec_ms > 0.0) else 0.0,
-                "swap_delta": swap_delta,
-                "vram_ok": vram_mib <= args.max_vram_mib,
-                "swap_ok": swap_delta == 0,
             }
-            if expect_substr is not None:
-                rec["needle_ok"] = expect_substr in stats.get("output_text", "")
+            if cid in expect_by_id:
+                rec["needle_ok"] = expect_by_id[cid] in stats["output_text"]
             return rec
 
-        fixed_runs = [run_case(p["id"], p["prompt"], ["--max-tokens", "129"]) for p in fixed_prompts]
-        chat_runs = [run_case(p["id"], p["prompt"], ["--chat", "--max-tokens", "96"]) for p in chat_prompts]
-        needle_runs = [run_case(nid, prm, ["--chat", "--max-tokens", "64"], expect_substr=exp) for nid, prm, exp in needle_specs]
-        wrap_runs = [run_case("swa_wrap_2132", WRAP_PROMPT, ["--chat", "--max-tokens", "32"])] if args.include_wrap else []
+        by_id = {case["id"]: run_case(case) for case in batch_items}
         exec_mode = "isolated"
+    run_suites = {suite: [by_id[case["id"]] for case in case_suites[suite]] for suite in RUN_SUITES}
 
     serve_bench_res: dict[str, Any] | None = None
     if args.serve_bench:
@@ -1086,14 +1216,8 @@ def main() -> int:
                     sproc.kill()
 
     baseline_mismatches: list[str] = []
-    if args.baseline_json:
-        base = json.loads(args.baseline_json.read_text())
-        if base.get("schema_version") != 2:
-            raise ValueError("Regenerate baseline with output-only hashes (schema 2)")
-        base_map = {r["id"]: r.get("output_sha256") for k in ("fixed", "chat", "needle", "wrap") for r in base.get(k, [])}
-        for r in [*fixed_runs, *chat_runs, *needle_runs, *wrap_runs]:
-            if base_map.get(r["id"]) != r["output_sha256"]:
-                baseline_mismatches.append(r["id"])
+    if baseline is not None:
+        _, baseline_mismatches = compare_case_hashes(baseline, run_suites)
 
     kl_results = (
         run_kl_probe(args.probe_dir, args.depth_json, variant_flags, args.kl_tol, args.kl_tol == 0.0)
@@ -1105,10 +1229,10 @@ def main() -> int:
         variant=args.variant, dflash2=args.dflash2, ctx=args.ctx, shortlist=args.shortlist,
         kv_2bit=args.kv_2bit, gpu2=args.gpu2, ffn_split_nv=args.ffn_split_nv,
         execution_mode=exec_mode,
-        hashes=hashes, fixed_runs=fixed_runs, chat_runs=chat_runs,
-        needle_runs=needle_runs, wrap_runs=wrap_runs, kl_results=kl_results,
+        hashes=hashes, fixed_runs=run_suites["fixed"], chat_runs=run_suites["chat"],
+        needle_runs=run_suites["needle"], wrap_runs=run_suites["wrap"], kl_results=kl_results,
         baseline_mismatches=baseline_mismatches, max_vram_mib=args.max_vram_mib,
-        serve_bench=serve_bench_res,
+        serve_bench=serve_bench_res, workload_sha256=workload_sha256,
     )
     if not args.baseline_json:
         report["gates"]["hash_parity_ok"] = None

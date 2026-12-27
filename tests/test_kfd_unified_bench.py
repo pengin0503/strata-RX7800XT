@@ -1,0 +1,275 @@
+"""Hardware-free tests for the unified KFD benchmark report and gates."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+import pathlib
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from tools import kfd_unified_bench as bench
+
+
+class CompareReportsTest(unittest.TestCase):
+    def setUp(self):
+        self.report = {
+            "schema_version": 2,
+            "workload_sha256": "a" * 64,
+            "hashes": {"model": "b" * 64, "draft_model": "c" * 64},
+            "fixed": [{"id": "r0", "output_sha256": "d" * 64, "peak_vram_mib": 15000}],
+            "fixed_aggregate": {"decode_summed_tok_s": 100},
+        }
+
+    def test_asymmetric_case_lists_count_unpaired_cases(self):
+        for base, cand in (
+            (self.report, {**self.report, "chat": [{"id": "c0", "output_sha256": "d" * 64}]}),
+            ({**self.report, "chat": [{"id": "c0", "output_sha256": "d" * 64}]}, self.report),
+        ):
+            with self.subTest(base=base, cand=cand):
+                result = bench.compare_ab_reports(base, cand)
+                self.assertEqual(result["hash_parity"], "1/2")
+                self.assertFalse(result["hash_parity_ok"])
+
+    def test_duplicate_ids_and_absent_or_invalid_hashes_cannot_match(self):
+        for rows in (
+            self.report["fixed"] * 2,
+            [{"id": "r0"}],
+            [{"id": "r0", "output_sha256": "not a digest"}],
+        ):
+            with self.subTest(rows=rows):
+                malformed = {**self.report, "fixed": rows}
+                result = bench.compare_ab_reports(malformed, malformed)
+                self.assertEqual(result["hash_parity"], "0/1")
+                self.assertFalse(result["hash_parity_ok"])
+
+    def test_case_in_another_suite_is_unpaired(self):
+        cand = {**self.report, "fixed": [], "chat": self.report["fixed"]}
+        result = bench.compare_ab_reports(self.report, cand)
+        self.assertEqual(result["hash_parity"], "0/1")
+        self.assertFalse(result["hash_parity_ok"])
+
+    def test_matching_hashes_on_different_workloads_do_not_verify_parity(self):
+        cand = {**self.report, "workload_sha256": "e" * 64}
+        result = bench.compare_ab_reports(self.report, cand)
+        self.assertFalse(result["hash_parity_ok"])
+        self.assertFalse(result["workload_match"])
+
+    def test_legacy_workload_can_be_reported_without_verifying_parity(self):
+        legacy = dict(self.report)
+        del legacy["workload_sha256"]
+        result = bench.compare_ab_reports(legacy, legacy)
+        self.assertEqual(result["hash_parity"], "1/1")
+        self.assertFalse(result["hash_parity_ok"])
+        self.assertIsNone(result["workload_match"])
+        self.assertIn("unverified", bench.format_ab_markdown(result))
+
+    def test_deliberate_model_changes_still_report_throughput(self):
+        cand = {
+            **self.report,
+            "hashes": {**self.report["hashes"], "model": "e" * 64},
+            "fixed_aggregate": {"decode_summed_tok_s": 125},
+        }
+        result = bench.compare_ab_reports(self.report, cand)
+        self.assertEqual(result["fixed_decode_tok_s"]["delta_pct"], 25.0)
+        self.assertTrue(result["workload_match"])
+        self.assertFalse(result["model_hashes_match"])
+        self.assertFalse(result["hash_parity_ok"])
+
+    def test_unavailable_vram_is_rendered_as_unavailable(self):
+        cand = {**self.report, "fixed": [{"id": "r0", "output_sha256": "d" * 64, "peak_vram_mib": 0}]}
+        result = bench.compare_ab_reports(self.report, cand)
+        self.assertIsNone(result["peak_amd_vram_mib"]["cand"])
+        self.assertIn("| Peak AMD VRAM (MiB) | 15000.0 | - | - |", bench.format_ab_markdown(result))
+
+
+class TelemetryTest(unittest.TestCase):
+    def test_missing_or_zero_vram_cannot_pass(self):
+        for vram_peak in ({}, {"vram_bytes": 0}):
+            with self.subTest(vram_peak=vram_peak):
+                rows = bench.parse_batch_jsonl_records(
+                    '{"id": "r0", "output_text": ""}',
+                    peak={**vram_peak, "pswpin_delta": 0, "pswpout_delta": 0},
+                    max_vram_mib=15872,
+                    expect_substr_by_id={},
+                )
+                self.assertIsNone(rows[0]["peak_vram_mib"])
+                self.assertFalse(rows[0]["vram_ok"])
+                self.assertFalse(bench.evaluate_run_gates(rows)["vram_ok"])
+
+    def test_vram_gate_checks_limit_before_rounding(self):
+        rows = bench.parse_batch_jsonl_records(
+            '{"id": "r0", "output_text": ""}',
+            peak={"vram_bytes": 15872 * 1024**2 + 1, "pswpin_delta": 0, "pswpout_delta": 0},
+            max_vram_mib=15872,
+            expect_substr_by_id={},
+        )
+        self.assertFalse(rows[0]["vram_ok"])
+        self.assertFalse(bench.evaluate_run_gates(rows)["vram_ok"])
+
+    def test_fractional_vram_limit_uses_the_observed_value_in_both_gates(self):
+        limit = 15872.008
+        rows = bench.parse_batch_jsonl_records(
+            '{"id": "r0", "output_text": ""}',
+            peak={"vram_bytes": 15872 * 1024**2 + 6144, "pswpin_delta": 0, "pswpout_delta": 0},
+            max_vram_mib=limit,
+            expect_substr_by_id={},
+        )
+        self.assertTrue(rows[0]["vram_ok"])
+        self.assertTrue(bench.evaluate_run_gates(rows, max_vram_mib=limit)["vram_ok"])
+
+    def test_unknown_swap_and_counter_resets_cannot_become_zero_swap(self):
+        for counters in ({"pswpin_delta": 0}, {"pswpin_delta": 1, "pswpout_delta": -1}):
+            with self.subTest(counters=counters):
+                rows = bench.parse_batch_jsonl_records(
+                    '{"id": "r0", "output_text": ""}',
+                    peak={"vram_bytes": 100 * 1024**2, **counters},
+                    max_vram_mib=15872,
+                    expect_substr_by_id={},
+                )
+                self.assertIsNone(rows[0]["swap_delta"])
+                self.assertFalse(rows[0]["swap_ok"])
+                self.assertFalse(bench.evaluate_run_gates(rows)["swap_ok"])
+
+    def test_run_gates_require_observations(self):
+        for rows in ([], [{}]):
+            with self.subTest(rows=rows):
+                self.assertEqual(bench.evaluate_run_gates(rows), {"vram_ok": False, "swap_ok": False})
+
+    def test_missing_vmstat_counter_is_not_a_zero_reading(self):
+        with patch.object(pathlib.Path, "read_text", return_value="pgfault 100\npswpin 0\n"):
+            self.assertEqual(bench.read_pswp(), {"pswpin": 0})
+
+    def test_batch_requires_explicit_output_text(self):
+        with self.assertRaises(ValueError):
+            bench.parse_batch_jsonl_records(
+                '{"id": "r0"}',
+                peak={"vram_bytes": 100 * 1024**2, "pswpin_delta": 0, "pswpout_delta": 0},
+                max_vram_mib=15872,
+                expect_substr_by_id={},
+            )
+
+
+class BenchmarkCommandTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = pathlib.Path(temporary.name)
+        model = self.root / "model.gguf"
+        draft = self.root / "draft.gguf"
+        model.write_text("test model")
+        draft.write_text("test draft")
+        core = self.root / "test-runner"
+        core.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "out = 'ALPHA-7392-MIYAZAKI DELTA-4819-RDNA3 OMEGA-9054-GLIMMER'\n"
+            "if '--batch-jsonl' in sys.argv:\n"
+            "    src = pathlib.Path(sys.argv[sys.argv.index('--batch-jsonl') + 1])\n"
+            "    dst = pathlib.Path(sys.argv[sys.argv.index('--batch-out') + 1])\n"
+            "    dst.write_text('\\n'.join(json.dumps({'id': json.loads(line)['id'], 'output_text': out})\n"
+            "                             for line in src.read_text().splitlines()))\n"
+            "else:\n"
+            "    print('Output: ' + out)\n"
+        )
+        core.chmod(0o755)
+        self.depth = self.root / "depth.json"
+        self.depth.write_text(json.dumps({
+            "depth": [{"prompt": f"prompt {i}"} for i in range(13)],
+            "chat": [{"run": f"chat-tree-{i}", "prompt": f"chat {i}"} for i in range(6)],
+        }))
+        self.argv = [
+            "kfd_unified_bench.py", "--binary", str(core), "--no-sha-cache", "--model", str(model),
+            "--draft-model", str(draft), "--depth-json", str(self.depth),
+        ]
+        self.peak = 15000 * 1024**2
+
+    def run_benchmark(self, output, *options):
+        stdout, stderr = StringIO(), StringIO()
+        with (
+            patch.object(sys, "argv", [*self.argv, "--output", str(output), *options]),
+            patch.object(bench, "read_drm_bytes", return_value=self.peak),
+            patch.object(bench, "read_pswp", return_value={"pswpin": 0, "pswpout": 0}),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            try:
+                rc = bench.main()
+            except SystemExit as exc:
+                rc = exc.code
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def make_baseline(self):
+        base = self.root / "base.json"
+        self.assertEqual(self.run_benchmark(base)[0], 0)
+        return base
+
+    def test_identical_workload_matches_across_execution_modes(self):
+        base = self.make_baseline()
+        cand = self.root / "isolated.json"
+        self.assertEqual(self.run_benchmark(cand, "--isolated", "--baseline-json", str(base))[0], 0)
+        result = json.loads(cand.read_text())
+        self.assertTrue(result["gates"]["hash_parity_ok"])
+
+    def test_strict_baseline_fails_when_same_case_id_uses_a_different_prompt(self):
+        base = self.make_baseline()
+        fixture = json.loads(self.depth.read_text())
+        fixture["depth"][0]["prompt"] = "a different prompt that the fake engine answers identically"
+        self.depth.write_text(json.dumps(fixture))
+        cand = self.root / "different.json"
+        rc, _, stderr = self.run_benchmark(cand, "--baseline-json", str(base))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("workload", stderr)
+
+    def test_strict_baseline_fails_when_draft_model_changes(self):
+        base = self.make_baseline()
+        (self.root / "draft.gguf").write_text("a different draft model")
+        rc, _, stderr = self.run_benchmark(self.root / "different.json", "--baseline-json", str(base))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("draft_model", stderr)
+
+    def test_strict_baseline_fails_if_baseline_contains_extra_cases(self):
+        base = self.make_baseline()
+        baseline = json.loads(base.read_text())
+        baseline["wrap"].append({"id": "extra", "output_sha256": "f" * 64})
+        base.write_text(json.dumps(baseline))
+        cand = self.root / "extra.json"
+        self.assertEqual(self.run_benchmark(cand, "--baseline-json", str(base))[0], 1)
+        self.assertEqual(json.loads(cand.read_text())["baseline_hash_mismatches"], ["extra"])
+
+    def test_old_baseline_requires_regeneration(self):
+        base = self.make_baseline()
+        baseline = json.loads(base.read_text())
+        baseline.pop("workload_sha256", None)
+        base.write_text(json.dumps(baseline))
+        rc, _, stderr = self.run_benchmark(self.root / "different.json", "--baseline-json", str(base))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("regenerate", stderr.lower())
+
+    def test_combined_serve_benchmark_fails_when_prefix_reuse_is_unverified(self):
+        cand = self.root / "serve.json"
+        serve_result = {
+            "cold_turn1_ttft_ms": 1.0,
+            "warm_mean_ttft_ms": 1.0,
+            "ttft_speedup_x": 1.0,
+            "prefix_reuse_verified": False,
+        }
+        with patch.object(bench, "run_serve_prefix_bench", return_value=serve_result):
+            self.assertEqual(self.run_benchmark(cand, "--serve-bench", "--serve-url", "http://localhost")[0], 1)
+        self.assertFalse(json.loads(cand.read_text())["gates"]["prefix_reuse_ok"])
+
+    def test_both_execution_modes_report_missing_vram(self):
+        self.peak = 0
+        for options in ([], ["--isolated"]):
+            with self.subTest(options=options):
+                cand = self.root / "no-vram.json"
+                self.assertEqual(self.run_benchmark(cand, *options)[0], 1)
+                result = json.loads(cand.read_text())
+                self.assertFalse(result["gates"]["vram_ok"])
+                self.assertTrue(result["gates"]["swap_ok"])
+                self.assertIsNone(result["fixed"][0]["peak_vram_mib"])
+
+
+if __name__ == "__main__":
+    unittest.main()

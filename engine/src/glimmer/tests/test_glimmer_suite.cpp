@@ -251,7 +251,7 @@ void test_gguf_tensor_classification_and_reader() {
     f.write("GGUF", 4);
     write_u32(3); // version 3
     write_u64(1); // 1 tensor
-    write_u64(2); // 2 kv entries
+    write_u64(3); // 3 kv entries
 
     // KV 1: general.architecture = "muse-glimmer"
     write_str("general.architecture");
@@ -262,6 +262,10 @@ void test_gguf_tensor_classification_and_reader() {
     write_str("muse-glimmer.block_count");
     write_u32(static_cast<uint32_t>(strata::common::GgufValueType::Uint32));
     write_u32(52);
+
+    write_str("tokenizer.ggml.pre");
+    write_u32(static_cast<uint32_t>(strata::common::GgufValueType::String));
+    write_str("llama4");
 
     // Tensor 0: blk.3.attn_gate.weight [256, 1] Q4_K (144-byte block payload)
     write_str("blk.3.attn_gate.weight");
@@ -281,6 +285,7 @@ void test_gguf_tensor_classification_and_reader() {
   std::string err;
   assert(inspect_glimmer_gguf(tmp_path, summary, err));
   assert(summary.version == 3);
+  assert(summary.tokenizer_pre == "llama4");
   assert(summary.is_muse_glimmer);
   assert(!summary.is_dflash_drafter);
   assert(summary.parsed_config.num_layers == 52);
@@ -1632,6 +1637,19 @@ void test_phase5_bpe_tokenizer_and_utf8_stream() {
   using T = strata::glimmer::SpecialTokens;
   assert((first == std::vector<int32_t>{T::kBos, T::kStart, 'u','s','e','r', T::kMessage, 260,
       T::kEot, T::kStart, 'a','s','s','i','s','t','a','n','t', T::kMessage}));
+  // KFD serves direct replies, including when re-encoding assistant history.
+  strata::glimmer::ChatPromptCache direct(tok, "user", "assistant to=user");
+  auto expected = first;
+  const std::string recipient = " to=user";
+  expected.insert(expected.end()-1, recipient.begin(), recipient.end());
+  assert(direct.encode(messages) == expected);
+  auto history = messages;
+  history.emplace_back("assistant", "hello");
+  expected.insert(expected.end(), {260, T::kEot});
+  const auto suffix = direct.encode({});
+  expected.insert(expected.end(), suffix.begin()+1, suffix.end());
+  assert(direct.encode(history) == expected);
+  assert(direct.encode(history) == expected);
   messages.emplace_back("assistant", "<|eot|>");
   const auto next = chat.encode(messages);
   assert(std::count(next.begin(), next.end(), T::kEot) == 2);

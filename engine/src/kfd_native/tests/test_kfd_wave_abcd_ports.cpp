@@ -488,6 +488,22 @@ void test_pf64_prefill_planner() {
     static_assert(select_pf64_prefill_rows(20, 256, 64, true) == 16);
     static_assert(select_pf64_prefill_rows(7, 16, 64, true) == 7);
     static_assert(select_pf64_prefill_rows(3, 16, 64, true) == 1);
+    static_assert(dual_prefill_tail(365, 512, 512).live == 256); // 256 + padded 128
+    static_assert(dual_prefill_tail(109, 256, 512).live == 109);
+    static_assert(dual_prefill_tail(257, 512, 512).live == 256);
+    static_assert(dual_prefill_tail(511, 512, 512).live == 511);
+    static_assert(dual_prefill_tail(511, 511, 512).live == 256);
+    static_assert(dual_prefill_tail(63, 64, 64).live == 63);
+    for (int width : {64, 128, 256, 512}) {
+        for (int left = 33; left <= width; ++left) {
+            for (int cap = left; cap <= width; ++cap) {
+                const int live = dual_prefill_tail(left, cap, width).live;
+                KFD_CHECK(live > 0 && live <= left);
+                KFD_CHECK(live == left || live == select_pf64_prefill_rows(left, cap, width, true));
+                KFD_CHECK(pf64_tile_width(live, width) <= cap);
+            }
+        }
+    }
     static_assert(pf64_iq3_groups(64, 8) == 8u);
     static_assert(prefill_ib_bytes(16, false) == 0);
     static_assert(prefill_ib_bytes(32, false) == (512ull << 10));
@@ -1639,6 +1655,8 @@ void test_kfd_http_server_loopback_and_prefix_reuse() {
         st.gpu2_i_nv = 5632;
         st.tok_s = 145.5;
         st.dflash2_accept_rate = 3.85;
+        st.prefill_rows = 128;
+        st.llama4_split = true;
         st.prefix_hit_rate = prefix.prefix_hit_rate();
         st.prefix_reused_tokens = prefix.total_reused_tokens;
         st.total_requests = prefix.total_requests;
@@ -1750,6 +1768,8 @@ void test_kfd_http_server_loopback_and_prefix_reuse() {
         const auto r = http_exchange(port, "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         KFD_CHECK(r.find("\"total_requests\":2") != std::string::npos);
         KFD_CHECK(r.find("\"prefix_hit_rate\":0.5000") != std::string::npos);
+        KFD_CHECK(r.find("\"prefill_rows\":128") != std::string::npos);
+        KFD_CHECK(r.find("\"llama4_split\":true") != std::string::npos);
         KFD_CHECK(prefix.total_reused_tokens > 10u);
     }
     // 7) POST /v1/completions

@@ -4,6 +4,7 @@
 
 | 目的 | 参照先 |
 | --- | --- |
+| デスクトップで Glimmer を起動する | [モデル選択、256K と 32K、チャット](bench-results/kfd-desktop-prefill-20261227/README.md) |
 | すぐにビルドして確認する | [CPU テスト](#host)・[実機向けビルド](#build) |
 | 変更前後で速度とメモリを比べる | [同じ条件で測る](#compare)・[結果の読み方](#interpret) |
 | 変更点を追う | [今回の検証範囲](#evidence)・[次の作業](NEXT_ACTION.md) |
@@ -13,7 +14,9 @@
 
 ## CPU テスト
 
-リポジトリのルートで実行する。CMake 3.22 以降と C++23 コンパイラを使う。Linux の KFD、DRM の開発用ヘッダーがない環境では実行ファイルが `[SKIP]` で終了することがある。HTTP の試験はループバックで待ち受ける。
+リポジトリのルートで実行する。CMake 3.22 以降、C++23 コンパイラ、`pkg-config` と `libpcre2-dev` が必要。Linux の KFD、DRM の開発用ヘッダーがない環境では実行ファイルが `[SKIP]` で終了することがある。HTTP の試験はループバックで待ち受ける。
+
+KFD は対象 GGUF が `tokenizer.ggml.pre=llama4` を指定したとき、CLI、バッチ、サーバーの全経路で BPE の前に既存の llama4 分割を適用する。未指定や他の指定は従来どおり。以前のバイナリとは入力 ID が変わり得る。実用評価では入力文を固定し、演算の KLD を比較するときは入力 ID も照合する。
 
 ```bash
 cmake -S engine/src/kfd_native -B build-kfd-native -DCMAKE_BUILD_TYPE=Release

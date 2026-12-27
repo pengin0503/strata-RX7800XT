@@ -142,6 +142,34 @@ struct FfnScratchBytes {
     return 1;
 }
 
+// Estimated milliseconds on RX 7800 XT + RTX 3060. See the 2026-12-27
+// boundary sweep. A 32-row tile uses a different projection path than
+// WMMA at 64+ rows. Only the final tile can contain padding.
+struct DualPrefillTail { int live, ms; };
+
+[[nodiscard]] constexpr DualPrefillTail dual_prefill_tail(
+    int left, int capacity, int max_tile) noexcept {
+    if (left <= 0) return {0, 0};
+    const int first = select_pf64_prefill_rows(left, capacity, max_tile, true);
+    if (left > max_tile || left > capacity) return {first, 0};
+    const auto cost = [](int n) {
+        if (n == 1) return 29;
+        switch (pf64_tile_width(n, 512)) {
+        case 8: return 80;
+        case 16: return 155;
+        case 32: return 255;
+        case 64: return 98;
+        case 128: return 155;
+        case 256: return 272;
+        default: return 500;
+        }
+    };
+    const int split = cost(first) + dual_prefill_tail(left-first, capacity-first, max_tile).ms;
+    if (left > 32 && left != first && pf64_tile_width(left, max_tile) <= capacity &&
+        cost(left) < split) return {left, cost(left)};
+    return {first, split};
+}
+
 // Exact IQ3 group count for Path A (Pack=8) without exceeding VGPR budget.
 [[nodiscard]] constexpr uint32_t pf64_iq3_groups(int32_t rows, int32_t pack = 8) noexcept {
     if (rows <= 0 || pack <= 0) return 0u;

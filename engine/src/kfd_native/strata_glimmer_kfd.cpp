@@ -970,6 +970,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // load_from_vocab resets the splitter. Apply the target's pre-tokenizer
+    // before encoding any CLI, batch or server request.
+    const bool llama4_split = wmap.summary.tokenizer_pre == "llama4";
+    tok.enable_llama4_split(llama4_split);
+
     // Size command streams from the maximum live prefix, including speculative stores.
     std::vector<int32_t> prompt_ids;
     if (!multi_req_mode) {
@@ -2123,6 +2128,11 @@ int main(int argc, char** argv) {
     }
 
     // High-throughput FP16 WMMA PF64/PF128 + W12 FlashAttention-2 prefill StaticIB
+    // Each normal WMMA stream owns a coherent, non-preloaded LM input
+    // pointer. Change it only after the preceding request has retired.
+    const bool combine_tail = hetero_on && tree_mode && !tree32_mode && row_prefill &&
+        has_wmma_pf_kernels && !cold && !k_lm_q6k->kernarg_preload;
+    std::array<uint8_t*, 10> lm_input{};
     auto build_wmma_prefill = [&](pm4::StaticIB& ib, uint32_t rows, pm4::StaticIB* kv_out, uint32_t& dispatches, bool compressed = false) -> int {
         const bool do_pf_prof = profile_pf && !compressed && rows == static_cast<uint32_t>(max_prefill_m) && pf_prof_spans.empty();
         auto pf_mark = [&]() -> uint32_t {
@@ -2484,7 +2494,10 @@ int main(int argc, char** argv) {
         }
         if (do_pf_prof) pf_prof_t_end = pf_cur;
 
-        // Only evaluate LM-Head on the single final row (rows - 1) -> pf64_argmax[0]
+        if (combine_tail) {
+            lm_input[std::countr_zero(rows)] =
+                arena.peek_next_host_ptr() + offsetof(LmHeadQ6kArgmaxArgs, d_x_f16);
+        }
         const uint64_t last_x_f16_va = d_xf16->gpu_va + static_cast<uint64_t>(rows - 1u) * static_cast<uint64_t>(H) * 2ull;
         if (!HsacoRegistry::emit_kernel(
             ib, arena, drv, *k_lm_q6k, static_cast<uint32_t>(lm_tiles), 1u, 1u, 64u, 1u, 1u,
@@ -3287,6 +3300,11 @@ int main(int argc, char** argv) {
                     rows = 1; // Unaligned cold prefix reuse tail -> fall back safely to scalar step
                 }
             }
+            const int remaining = prompt_n - pos;
+            const int room = std::min(glob_fp16_cap, swa_cap) - pos;
+            if (combine_tail && remaining > 32 && remaining <= max_prefill_m && remaining <= room) {
+                rows = dual_prefill_tail(remaining, room, max_prefill_m).live;
+            }
             const bool last = pos + rows == prompt_n;
             const int first_draft = need_draft_context
                 ? Df2ContextProjection::first_prefill_offset(pos, rows, prompt_n) : rows;
@@ -3313,6 +3331,12 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < tile; ++i) {
                         pf_btoks_host[i] = i < rows ? req_prompt_ids[static_cast<size_t>(pos + i)] : 0;
                     }
+                }
+                // Restore the address for full tiles too. The same stream
+                // may have served a shorter final tile in a previous turn.
+                if (combine_tail && last && tile >= 64) {
+                    const uint64_t addr = d_xf16->gpu_va + uint64_t(rows - 1) * H * sizeof(uint16_t);
+                    std::memcpy(lm_input[std::countr_zero(unsigned(tile))], &addr, sizeof(addr));
                 }
                 slot->accepted_len = rows;
                 slot->pos = pos;
@@ -3796,7 +3820,8 @@ int main(int argc, char** argv) {
         double last_tok_s = 0.0;
         double last_accept_rate = 0.0;
 
-        ChatPromptCache chat_prompts(tok, "user");
+        // Match the direct-answer recipient used by --chat, including prior turns.
+        ChatPromptCache chat_prompts(tok, "user", "assistant to=user");
 
         http_serve::ServerCallbacks cb{};
         cb.get_status = [&]() -> http_serve::KfdServeStatus {
@@ -3808,6 +3833,8 @@ int main(int argc, char** argv) {
             st.repacked16 = true;
             st.kv_global_q8 = cold;
             st.kv_global_fp16 = !cold;
+            st.prefill_rows = scalar_prefill ? 1 : max_prefill_m;
+            st.llama4_split = llama4_split;
             st.max_ctx = ctx_len;
             st.glob_kv_cap = cold ? ctx_len : glob_fp16_cap;
             const double amd_used = static_cast<double>(drv.vram_used_bytes()) / (1024.0 * 1024.0);

@@ -53,6 +53,8 @@ struct KfdServeStatus {
     bool        repacked16{true};
     bool        kv_global_q8{false};
     bool        kv_global_fp16{true};
+    int32_t     prefill_rows{1};
+    bool        llama4_split{false};
     int32_t     max_ctx{4096};
     int32_t     glob_kv_cap{4096};
     double      vram_free_mib{0.0};
@@ -87,6 +89,8 @@ struct KfdServeStatus {
             << "\"repacked16\":" << (repacked16 ? "true" : "false") << ","
             << "\"kv_global_q8\":" << (kv_global_q8 ? "true" : "false") << ","
             << "\"kv_global_fp16\":" << (kv_global_fp16 ? "true" : "false") << ","
+            << "\"prefill_rows\":" << prefill_rows << ","
+            << "\"llama4_split\":" << (llama4_split ? "true" : "false") << ","
             << "\"max_ctx\":" << max_ctx << ","
             << "\"glob_kv_cap\":" << glob_kv_cap << ","
             << "\"vram_free_mib\":" << serve_sse::finite_or_zero(vram_free_mib) << ","

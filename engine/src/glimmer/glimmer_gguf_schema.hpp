@@ -39,6 +39,7 @@ namespace strata::glimmer {
 // GGUF Metadata Key Constants (Verified against meta-models/Muse-Glimmer-1.5-30B-GGUF)
 // ============================================================================
 struct GgufKeys {
+  static constexpr std::string_view kTokenizerPre = "tokenizer.ggml.pre";
   static constexpr std::string_view kGeneralArchitecture = "general.architecture";
   static constexpr std::string_view kGeneralAlignment = "general.alignment";
   static constexpr std::string_view kGeneralName = "general.name";
@@ -196,6 +197,7 @@ struct GlimmerGgufSummary {
   std::string architecture;
   std::string model_name;
   std::string base_model_name;
+  std::string tokenizer_pre;
   uint32_t dflash_context_length = 0;
   bool is_muse_glimmer = false;
   bool is_dflash_drafter = false;
@@ -302,6 +304,8 @@ struct GlimmerGgufSummary {
       if (!cursor.read_string(out.model_name, true, &err)) return false;
     } else if (key == GgufKeys::kGeneralBaseModel0Name && vtype == strata::common::GgufValueType::String) {
       if (!cursor.read_string(out.base_model_name, true, &err)) return false;
+    } else if (key == GgufKeys::kTokenizerPre && vtype == strata::common::GgufValueType::String) {
+      if (!cursor.read_string(out.tokenizer_pre, true, &err)) return false;
     } else if (key == GgufKeys::kDFlashContextLength) {
       if (!read_u32_or_u64(out.dflash_context_length)) return false;
     } else if (key == GgufKeys::kGeneralAlignment &&

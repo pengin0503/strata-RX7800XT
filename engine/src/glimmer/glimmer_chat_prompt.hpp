@@ -12,8 +12,10 @@ class ChatPromptCache {
  public:
   using Message = std::pair<std::string, std::string>;
 
-  explicit ChatPromptCache(const tokenizer::GlimmerBpeTokenizer& tok, std::string default_role = {})
-      : tok_(tok), default_role_(std::move(default_role)) {}
+  explicit ChatPromptCache(const tokenizer::GlimmerBpeTokenizer& tok, std::string default_role = {},
+                           std::string assistant_header = "assistant")
+      : tok_(tok), default_role_(std::move(default_role)),
+        assistant_header_(std::move(assistant_header)) {}
 
   // Result lives until the next encode. An empty result means encoding failed.
   [[nodiscard]] const std::vector<int32_t>& encode(std::span<const Message> messages) {
@@ -36,14 +38,15 @@ class ChatPromptCache {
     for (const auto& message : messages.subspan(keep)) {
       const auto& [role, content] = message;
       ids_.push_back(SpecialTokens::kStart);
-      if (!append(role.empty() ? default_role_ : role)) return ids_;
+      const auto& header = role.empty() ? default_role_ : role;
+      if (!append(header == "assistant" ? assistant_header_ : header)) return ids_;
       ids_.push_back(SpecialTokens::kMessage);
       if (!append(content)) return ids_;
       ids_.push_back(SpecialTokens::kEot);
       previous_.push_back({message, ids_.size()});
     }
     ids_.push_back(SpecialTokens::kStart);
-    if (!append("assistant")) return ids_;
+    if (!append(assistant_header_)) return ids_;
     ids_.push_back(SpecialTokens::kMessage);
     return ids_;
   }
@@ -55,6 +58,7 @@ class ChatPromptCache {
   };
   const tokenizer::GlimmerBpeTokenizer& tok_;
   std::string default_role_;
+  std::string assistant_header_;
   std::vector<Entry> previous_;
   std::vector<int32_t> ids_;
 };

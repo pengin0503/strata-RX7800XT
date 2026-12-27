@@ -78,7 +78,10 @@ target_include_directories(strata-glimmer-kfd PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/.."
   "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
 )
-target_link_libraries(strata-glimmer-kfd PRIVATE strata_kfd_native)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(KFD_PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
+target_compile_definitions(strata-glimmer-kfd PRIVATE GLIMMER_HAVE_PCRE2=1)
+target_link_libraries(strata-glimmer-kfd PRIVATE strata_kfd_native PkgConfig::KFD_PCRE2)
 
 # Optional Heterogeneous 2-GPU RTX 3060 (sm_86) CUDA FFN Backend
 option(STRATA_KFD_ENABLE_CUDA_SM86 "Enable heterogeneous RTX 3060 (sm_86) CUDA FFN slice engine" OFF)

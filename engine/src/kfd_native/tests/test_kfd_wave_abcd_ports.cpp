@@ -9,6 +9,7 @@
 #include "kfd_hetero_2gpu.hpp"
 #include "kfd_http_server.hpp"
 #include "kfd_batch.hpp"
+#include "kfd_serve_prefix.hpp"
 #include "kfd_model_contract.hpp"
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_sdma_pipeline.hpp"
@@ -1586,6 +1587,62 @@ void test_q8_0_tile16_soa_and_suffix_neural_agree() {
 //     /v1/models, OPTIONS CORS, /v1/chat/completions non-stream + stop + SSE stream,
 //     /v1/completions, and multi-turn PrefixKvCacheState strict-append reuse).
 void test_kfd_http_server_loopback_and_prefix_reuse() {
+    {
+        // Long chat with a retokenized answer suffix. The target has 512
+        // spare rows but the draft only holds 16 beyond its attention window.
+        using strata::glimmer::serve_prefix::PrefixKvCacheState;
+        PrefixKvCacheState cache;
+        LiveSwaReuse rings{2560, 2048, 2064};
+        std::vector<int32_t> prompt(8192, 7), answer(128, 8);
+        cache.record_turn_completion(prompt, answer, 0, 0);
+        rings.record(cache, 0, prompt.size(), prompt.size());
+        auto next = cache.cached_tokens;
+        next.resize(8384, 9);
+        for (size_t diff : {1u, 64u, 512u, 513u}) {
+            const auto pos = 8320 - diff;
+            next[pos] = 99;
+            const auto d = rings.plan(cache, next);
+            KFD_CHECK(d.lcp == pos);
+            KFD_CHECK(d.reuse_len == (diff <= 512 ? pos : 0));
+            KFD_CHECK(d.prefill_len == next.size() - d.reuse_len);
+            KFD_CHECK(d.invalidated_by_swa_wrap == (diff > 512));
+            next[pos] = cache.cached_tokens[pos];
+        }
+        auto retry = cache.cached_tokens;
+        retry.resize(8303); // One past the draft rollback limit.
+        KFD_CHECK(!rings.plan(cache, retry).hit);
+        retry.push_back(8);
+        auto d = rings.plan(cache, retry);
+        KFD_CHECK(d.reuse_len == 8303); // Reserve the final token for logits.
+        cache.record_turn_completion(retry, {}, d, 0);
+        rings.record(cache, d.reuse_len, retry.size(), retry.size());
+        retry.resize(8303);
+        KFD_CHECK(!rings.plan(cache, retry).hit); // Earlier writes still count.
+        cache.invalidate(1);
+        KFD_CHECK(!rings.plan(cache, next).hit);
+    }
+    {
+        strata::glimmer::serve_prefix::PrefixKvCacheState cache;
+        LiveSwaReuse rings{2176, 2048, 2064};
+        std::vector<int32_t> prompt(4097, 1);
+        cache.record_turn_completion(prompt, {}, 0, 0);
+        rings.record(cache, 0, prompt.size(), 4104); // Padding also overwrites target slots.
+        auto longer = prompt;
+        longer.resize(4100);
+        longer[3975] = 2;
+        KFD_CHECK(!rings.plan(cache, longer).hit);
+        longer[3975] = 1;
+        longer[3976] = 2;
+        KFD_CHECK(rings.plan(cache, longer).reuse_len == 3976);
+        auto shorter = prompt;
+        shorter.pop_back();
+        KFD_CHECK(!rings.plan(cache, shorter).hit); // Draft skipped expired prompt blocks.
+        LiveSwaReuse ar{2176, 0, 0};
+        ar.record(cache, 0, prompt.size(), 4104);
+        KFD_CHECK(ar.plan(cache, shorter).reuse_len == 4095);
+        cache.has_q8_global_kv = true;
+        KFD_CHECK(!ar.plan(cache, shorter).hit);
+    }
     {
         strata::glimmer::serve_prefix::PrefixKvCacheState cache{};
         cache.cached_tokens.assign(4096, 7);

@@ -13,6 +13,7 @@
 #include "kfd_hetero_2gpu.hpp"
 #include "kfd_http_server.hpp"
 #include "kfd_batch.hpp"
+#include "kfd_serve_prefix.hpp"
 
 #include "glimmer_config.hpp"
 #include "hip/glimmer_verify_w2_gfx1101.hpp"
@@ -3294,6 +3295,7 @@ int main(int argc, char** argv) {
         std::vector<int32_t> committed_gen_ids; // exact generated tokens written into KV (length == end_pos - prompt_n)
         int32_t verify_start_pos{0};
         int32_t last_pf_rows{1};
+        size_t prefill_store_end{};
         int blocks{0};
         int rounds{0};
         double pre_ms{0.0};
@@ -3357,6 +3359,7 @@ int main(int argc, char** argv) {
                 // Only live rows enter draft history. Unused target slots are
                 // outside the causal prefix and are overwritten before use.
                 const int tile = pf64_tile_width(rows, max_prefill_m);
+                out.prefill_store_end = static_cast<size_t>(pos) + tile;
                 if (cold && (KvLayout::blocks_for(pos + tile) != KvLayout::blocks_for(pos + rows) ||
                              !evict_before_store(pos + tile))) return out;
                 if (tile <= 16) {
@@ -3854,6 +3857,12 @@ int main(int argc, char** argv) {
         prefix_cache.swa_window = swa_ar;
         prefix_cache.has_q8_global_kv = cold;
         prefix_cache.max_cached_tokens = static_cast<size_t>(ctx_len);
+        const bool keep_swa = row_prefill && !cold && (!dflash2_on || (tree_mode && !tree32_mode));
+        const auto draft_ring = plan_window_kv(static_cast<uint32_t>(live_bound),
+            Df2ContextProjection::window, Df2ContextProjection::block_rows);
+        LiveSwaReuse retained{keep_swa ? static_cast<size_t>(swa_cap) : 0u,
+                              dflash2_on ? static_cast<size_t>(draft_ring.window) : 0u,
+                              dflash2_on ? static_cast<size_t>(draft_ring.capacity) : 0u};
 
         double last_tok_s = 0.0;
         double last_accept_rate = 0.0;
@@ -3919,7 +3928,7 @@ int main(int argc, char** argv) {
                 static_cast<size_t>(ctx_len) - req_ids.size() - lin_reserve);
             const int32_t eff_max_tokens = std::clamp(req_max_tokens, 1, std::max(1, avail_gen));
 
-            auto decision = prefix_cache.plan_reuse(req_ids, /*current_lora_epoch=*/0u);
+            auto decision = retained.plan(prefix_cache, req_ids);
             if (cold && kv2b_cold_blocks > 0u && decision.lcp < prefix_cache.cached_tokens.size()) {
                 // Evicted cold global blocks cannot roll back mid-history; re-prefill cleanly from pos=0.
                 decision.reuse_len = 0u;
@@ -3937,6 +3946,7 @@ int main(int argc, char** argv) {
             }
 
             prefix_cache.record_turn_completion(req_ids, gen.committed_gen_ids, decision, 0u);
+            retained.record(prefix_cache, decision.reuse_len, req_ids.size(), gen.prefill_store_end);
             const size_t comp_n = gen.gen_ids.size();
             metrics.prompt_tokens = req_ids.size();
             metrics.completion_tokens = comp_n;

@@ -5,10 +5,20 @@
 | 目的 | 参照先 |
 | --- | --- |
 | デスクトップで Glimmer を起動する | [モデル選択、256K と 32K、チャット](bench-results/kfd-desktop-prefill-20261227/README.md) |
-| すぐにビルドして確認する | [CPU テスト](#host)・[実機向けビルド](#build) |
+| すぐにビルドして確認する | [CPU テスト](#host)・[実機向けビルド](#build)・[会話の再利用](#chat-reuse) |
 | 変更前後で速度とメモリを比べる | [同じ条件で測る](#compare)・[結果の読み方](#interpret) |
 | 変更点を追う | [今回の検証範囲](#evidence)・[次の作業](NEXT_ACTION.md) |
 | 過去の実機データを調べる | [1 枚の測定記録](bench-results/kfd-history-vocabulary-20261225/README.md)・[2 枚の測定記録](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261226)・[棄却した実験](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) |
+
+<a id="chat-reuse"></a>
+
+## 長い会話の続きを送る・末尾を書き直す
+
+KFD 本体をビルドしてデスクトップから起動すると、通常の `--serve` で自動的に有効になる。FP16 の行並列 Prefill と、標準の DFlash-2 Tree16 またはドラフト無効の組み合わせが対象。サーバーを起動したまま、同じ会話で末尾だけを修正して再送する。
+
+- `[KFD SERVE]` のログに `swa_retained_prefix` と出たら、2,048 トークンの窓を越えた履歴から `reused=` の分だけ計算を省いている。再処理の長さは `prompt - reused`。一致はトークン ID で判定し、次の出力を得るため最低 1 トークンを処理する。
+- 本体は再開位置で、ドラフトは新しい入力の末尾で必要な履歴がそろっているかを調べる。パディングによる上書きや以前の編集も考慮する。どちらかが欠けたら先頭から計算する。過去の別の会話に切り替えた場合も再利用は保証されない。
+- GPU の履歴領域は追加しない。通常の追記は従来の `strict_append` 経路を使う。圧縮 KV、線形 DFlash-2、Tree32 では巻き戻しの対象を広げない。
 
 <a id="host"></a>
 

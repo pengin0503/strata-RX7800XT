@@ -10,7 +10,8 @@ Enforces identical conditions across Codex and AGY so benchmark numbers never di
   - Both individual-prompt and summed-stage tok/s reporting
   - Output text SHA-256 parity check against baseline JSON
   - Optional full-vocab KL check via tools/verify_kld_gate.py:compute_row_kl
-  - 50 ms AMD VRAM/GTT/power + RTX 3060 VRAM/power + process RSS + /proc/vmstat swap delta (0 B swap)
+  - 50 ms AMD VRAM/GTT and process RSS sampling, separate board-power sampling and swap delta
+  - Timestamp-integrated whole-process GPU energy estimate; decode-only tok/J is unavailable
   - `--serve-bench`: multi-turn OpenAI SSE Prefix KV Reuse (TTFT, ITL p50/p95, prefix hit rate)
   - `--compare-ab BASE.json CAND.json`: paired A/B diff + Markdown ledger table generator
 """
@@ -190,7 +191,7 @@ def read_amd_power_w(card: str) -> float | None:
 
 
 def read_nv_telemetry() -> tuple[float, float] | None:
-    """Read secondary NVIDIA GPU (used_vram_mib, power_w) via nvidia-smi when available."""
+    """Read telemetry only when exactly one NVIDIA board is unambiguous."""
     try:
         p = subprocess.run(
             ["nvidia-smi", "--query-gpu=memory.used,power.draw", "--format=csv,noheader,nounits"],
@@ -201,9 +202,14 @@ def read_nv_telemetry() -> tuple[float, float] | None:
         )
         if p.returncode != 0 or not p.stdout.strip():
             return None
-        parts = [x.strip() for x in p.stdout.strip().splitlines()[0].split(",")]
-        if len(parts) >= 2:
-            return float(parts[0]), float(parts[1])
+        lines = p.stdout.strip().splitlines()
+        if len(lines) != 1:
+            return None
+        parts = [x.strip() for x in lines[0].split(",")]
+        if len(parts) == 2:
+            vram, watts = float(parts[0]), float(parts[1])
+            if math.isfinite(vram) and vram >= 0.0 and positive_finite(watts):
+                return vram, watts
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     return None
@@ -219,6 +225,66 @@ def read_proc_rss_bytes(pid: int) -> int:
     return 0
 
 
+def integrate_power_window(
+    samples: list[tuple[float, float | None]], start: float, end: float,
+    max_gap_s: float = 1.0,
+) -> float | None:
+    """Trapezoidal GPU-only energy estimate; no extrapolation or missing readings."""
+    if not (math.isfinite(start) and math.isfinite(end) and end > start and positive_finite(max_gap_s)):
+        return None
+    if not samples or any(not math.isfinite(t) for t, _ in samples):
+        return None
+    if any(b[0] <= a[0] for a, b in zip(samples, samples[1:])):
+        return None
+    left = next((i for i in range(len(samples) - 1, -1, -1) if samples[i][0] <= start), None)
+    right = next((i for i, (t, _) in enumerate(samples) if t >= end), None)
+    if left is None or right is None or right <= left:
+        return None
+    window = samples[left:right + 1]
+    if any(not positive_finite(w) for _, w in window):
+        return None
+    terms = []
+    for (ta, wa), (tb, wb) in zip(window, window[1:]):
+        if tb - ta > max_gap_s:
+            return None
+        lo, hi = max(ta, start), min(tb, end)
+        if hi <= lo:
+            continue
+        # Piecewise-linear interpolation clips both endpoints to exactly the window.
+        w0 = float(wa) + (float(wb) - float(wa)) * ((lo - ta) / (tb - ta))
+        w1 = float(wa) + (float(wb) - float(wa)) * ((hi - ta) / (tb - ta))
+        terms.append((w0 + w1) * 0.5 * (hi - lo))
+    energy = math.fsum(terms)
+    return energy if positive_finite(energy) else None
+
+
+def process_energy_record(peak: dict[str, Any], output_tokens: int, label: str) -> dict[str, Any]:
+    return {
+        "id": label,
+        "output_tokens": output_tokens,
+        "wall_s": peak.get("process_wall_s"),
+        "amd_energy_j_estimate": peak.get("process_amd_energy_j_estimate"),
+        "nv_energy_j_estimate": peak.get("process_nv_energy_j_estimate"),
+        "gpu_energy_j_estimate": peak.get("process_gpu_energy_j_estimate"),
+        "nv_required": peak.get("nv_required"),
+    }
+
+
+def summarize_process_energy(records: list[dict[str, Any]]) -> dict[str, Any]:
+    tokens = sum(r["output_tokens"] for r in records)
+    joules = (math.fsum(r["gpu_energy_j_estimate"] for r in records)
+              if records and all(positive_finite(r.get("gpu_energy_j_estimate")) for r in records)
+              else None)
+    return {
+        "scope": "selected_gpu_boards_whole_process_including_load_prefill_decode",
+        "method": "timestamped_board_power_trapezoid_estimate; not wall-plug or decode-only",
+        "processes": records,
+        "output_tokens": tokens,
+        "gpu_energy_j_estimate": joules,
+        "output_tokens_per_gpu_joule_estimate": (tokens / joules if joules is not None and tokens > 0 else None),
+    }
+
+
 def run_with_telemetry(
     cmd: list[str],
     env: dict[str, str],
@@ -227,42 +293,74 @@ def run_with_telemetry(
     sample_nv: bool = False,
 ) -> tuple[str, str, dict[str, Any]]:
     pswp_before = read_pswp()
-    # Text mode would normalize generated CR and CRLF before the isolated output hash.
-    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     peak: dict[str, Any] = {
         "vram_bytes": 0,
         "gtt_bytes": 0,
         "rss_bytes": 0,
         "nv_vram_mib": 0.0,
     }
-    amd_w_samples: list[float] = []
-    nv_w_samples: list[float] = []
+    amd_samples: list[tuple[float, float | None]] = []
+    nv_samples: list[tuple[float, float | None]] = []
     stop = threading.Event()
 
-    def sampler() -> None:
-        tick = 0
-        while not stop.is_set():
-            peak["vram_bytes"] = max(peak["vram_bytes"], read_drm_bytes(card, "mem_info_vram_used"))
-            peak["gtt_bytes"] = max(peak["gtt_bytes"], read_drm_bytes(card, "mem_info_gtt_used"))
-            peak["rss_bytes"] = max(peak["rss_bytes"], read_proc_rss_bytes(proc.pid))
-            if tick % 4 == 0:
-                aw = read_amd_power_w(card)
-                if aw is not None:
-                    amd_w_samples.append(aw)
-                if sample_nv:
-                    nv = read_nv_telemetry()
-                    if nv is not None:
-                        peak["nv_vram_mib"] = max(peak["nv_vram_mib"], nv[0])
-                        nv_w_samples.append(nv[1])
-            tick += 1
-            stop.wait(poll_s)
+    def read_nv_power() -> float | None:
+        nv = read_nv_telemetry()
+        if nv is None:
+            return None
+        peak["nv_vram_mib"] = max(peak["nv_vram_mib"], nv[0])
+        return nv[1]
 
-    t = threading.Thread(target=sampler, daemon=True)
-    t.start()
-    stdout, stderr_bytes = proc.communicate()
-    stop.set()
+    def sample_power(read, samples, ready) -> None:
+        def take() -> None:
+            before = time.monotonic()
+            try:
+                watts = read()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                watts = None
+            after = time.monotonic()
+            samples.append(((before + after) * 0.5, watts))
+        # Bracket child wall time. Keep NVIDIA subprocess off the memory sampler.
+        take()
+        ready.set()
+        while not stop.wait(max(poll_s, 0.2)):
+            take()
+        take()
+
+    channels = [(lambda: read_amd_power_w(card), amd_samples)]
+    if sample_nv:
+        channels.append((read_nv_power, nv_samples))
+    power_threads = []
+    for read, samples in channels:
+        ready = threading.Event()
+        worker = threading.Thread(target=sample_power, args=(read, samples, ready), daemon=True)
+        worker.start()
+        power_threads.append((worker, ready))
+    for _, ready in power_threads:
+        ready.wait(timeout=1.0)
+
+    process_start = time.monotonic()
+    try:
+        # Text mode would normalize generated CR and CRLF before the isolated output hash.
+        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def sampler() -> None:
+            while not stop.is_set():
+                peak["vram_bytes"] = max(peak["vram_bytes"], read_drm_bytes(card, "mem_info_vram_used"))
+                peak["gtt_bytes"] = max(peak["gtt_bytes"], read_drm_bytes(card, "mem_info_gtt_used"))
+                peak["rss_bytes"] = max(peak["rss_bytes"], read_proc_rss_bytes(proc.pid))
+                stop.wait(poll_s)
+
+        t = threading.Thread(target=sampler, daemon=True)
+        t.start()
+        stdout, stderr_bytes = proc.communicate()
+        process_end = time.monotonic()
+    finally:
+        stop.set()
+        for worker, _ in power_threads:
+            worker.join(timeout=1.0)
     t.join(timeout=1.0)
     pswp_after = read_pswp()
+
 
     stderr = stderr_bytes.decode("utf-8", errors="replace")
     if proc.returncode != 0:
@@ -271,9 +369,22 @@ def run_with_telemetry(
     for counter in SWAP_COUNTERS:
         if counter in pswp_before and counter in pswp_after:
             peak[f"{counter}_delta"] = pswp_after[counter] - pswp_before[counter]
-    peak["avg_amd_power_w"] = round(sum(amd_w_samples) / len(amd_w_samples), 2) if amd_w_samples else 0.0
-    peak["avg_nv_power_w"] = round(sum(nv_w_samples) / len(nv_w_samples), 2) if nv_w_samples else 0.0
-    peak["avg_total_gpu_power_w"] = round(peak["avg_amd_power_w"] + peak["avg_nv_power_w"], 2)
+    elapsed = process_end - process_start
+    amd_j = integrate_power_window(amd_samples, process_start, process_end) if not power_threads[0][0].is_alive() else None
+    nv_j = (integrate_power_window(nv_samples, process_start, process_end)
+            if sample_nv and not power_threads[1][0].is_alive() else None)
+    total_j = (amd_j + (nv_j if sample_nv else 0.0)
+               if amd_j is not None and (not sample_nv or nv_j is not None) else None)
+    peak.update(
+        process_wall_s=elapsed,
+        process_amd_energy_j_estimate=amd_j,
+        process_nv_energy_j_estimate=nv_j,
+        process_gpu_energy_j_estimate=total_j,
+        nv_required=sample_nv,
+        avg_amd_power_w=amd_j / elapsed if amd_j is not None else None,
+        avg_nv_power_w=nv_j / elapsed if nv_j is not None else None,
+        avg_total_gpu_power_w=total_j / elapsed if total_j is not None else None,
+    )
     return stdout.decode("utf-8"), stderr, peak
 
 
@@ -346,8 +457,6 @@ def parse_batch_jsonl_records(
     memory = summarize_memory(peak, max_vram_mib)
     gtt_mib = round(float(peak.get("gtt_bytes", 0)) / (1024 * 1024), 2)
     rss_mib = round(float(peak.get("rss_bytes", 0)) / (1024 * 1024), 2)
-    avg_w = float(peak.get("avg_total_gpu_power_w", 0.0))
-
     records: list[dict[str, Any]] = []
     # JSON strings can contain Unicode line separators. Only LF delimits records.
     for raw in jsonl_text.split("\n"):
@@ -361,7 +470,6 @@ def parse_batch_jsonl_records(
             raise ValueError(f"Batch case {cid!r} is missing output_text")
         dec_tok = int(row.get("decode_tok", 0))
         dec_ms = float(row.get("decode_ms", 0.0))
-        tok_per_j = round(dec_tok / (avg_w * (dec_ms / 1000.0)), 4) if (avg_w > 0.0 and dec_ms > 0.0) else 0.0
         rec: dict[str, Any] = {
             "id": cid,
             "prefill_tok": int(row.get("prefill_tok", 0)),
@@ -379,8 +487,9 @@ def parse_batch_jsonl_records(
             "peak_nv_vram_mib": round(float(peak.get("nv_vram_mib", 0.0)), 2),
             "peak_gtt_mib": gtt_mib,
             "peak_rss_mib": rss_mib,
-            "avg_total_gpu_power_w": avg_w,
-            "decode_tok_per_joule": tok_per_j,
+            # One shared process; do not attribute its energy to individual rows.
+            "avg_total_gpu_power_w": None,
+            "decode_tok_per_joule": None,
         }
         if cid in expect_substr_by_id:
             rec["needle_ok"] = expect_substr_by_id[cid] in text
@@ -388,14 +497,12 @@ def parse_batch_jsonl_records(
     return records
 
 
-def aggregate_rates(records: list[dict[str, Any]]) -> dict[str, float]:
+def aggregate_rates(records: list[dict[str, Any]]) -> dict[str, Any]:
     p_tok = sum(r.get("prefill_tok", 0) for r in records)
     p_ms = sum(r.get("prefill_ms", 0.0) for r in records)
     d_tok = sum(r.get("decode_tok", 0) for r in records)
     d_ms = sum(r.get("decode_ms", 0.0) for r in records)
     acc_vals = [float(r["avg_accept"]) for r in records if float(r.get("avg_accept", 0.0)) > 0.0]
-    w_vals = [float(r["avg_total_gpu_power_w"]) for r in records if float(r.get("avg_total_gpu_power_w", 0.0)) > 0.0]
-    avg_w = round(sum(w_vals) / len(w_vals), 2) if w_vals else 0.0
     dec_tps = round(d_tok / (d_ms / 1000.0), 3) if d_ms > 0 else 0.0
     return {
         "prefill_tok": p_tok,
@@ -405,8 +512,8 @@ def aggregate_rates(records: list[dict[str, Any]]) -> dict[str, float]:
         "decode_ms": round(d_ms, 3),
         "decode_summed_tok_s": dec_tps,
         "avg_accept_mean": round(sum(acc_vals) / len(acc_vals), 3) if acc_vals else 0.0,
-        "avg_total_gpu_power_w": avg_w,
-        "decode_tok_per_joule": round(dec_tps / avg_w, 4) if (avg_w > 0.0 and dec_tps > 0.0) else 0.0,
+        "avg_total_gpu_power_w": None,
+        "decode_tok_per_joule": None,
         "total_stage_ms": round(p_ms + d_ms, 3),
     }
 
@@ -924,7 +1031,7 @@ def run_self_test() -> int:
         expect_substr_by_id={"needle_0": "PASSKEY-42"},
     )
     assert len(parsed_batch) == 2 and parsed_batch[1]["needle_ok"] is True
-    assert parsed_batch[0]["decode_tok_per_joule"] == 0.8
+    assert parsed_batch[0]["decode_tok_per_joule"] is None
 
     # Aggregate rates & gate evaluation (pass + fail cases)
     assert parse_stats("time 10\n  Output : a\nb\n")["output_text"] == "a\nb"
@@ -1169,6 +1276,7 @@ def main() -> int:
                 ap.error(f"Baseline {key} SHA-256 differs. Use the same models for parity or --compare-ab for exploratory results")
 
     load_repack_ib_s: dict[str, float | None] = {}
+    process_energy_records: list[dict[str, Any]] = []
     if not args.isolated:
         # Load and repack once for the entire suite.
         with tempfile.TemporaryDirectory(prefix="kfd_batch_") as bdir:
@@ -1195,6 +1303,8 @@ def main() -> int:
                 max_vram_mib=args.max_vram_mib,
                 expect_substr_by_id=expect_by_id,
             )
+            process_energy_records.append(process_energy_record(
+                peak, sum(r["decode_tok"] for r in all_parsed), "batch"))
         by_id = {r["id"]: r for r in all_parsed}
         if len(by_id) != len(all_parsed):
             raise ValueError("Batch output contains duplicate case IDs")
@@ -1221,9 +1331,8 @@ def main() -> int:
             stdout, _, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv)
             stats = parse_stats(stdout)
             load_repack_ib_s[cid] = stats.pop("load_repack_ib_s")
-            avg_w = float(peak.get("avg_total_gpu_power_w", 0.0))
-            dec_tok = int(stats.get("decode_tok", 0))
-            dec_ms = float(stats.get("decode_ms", 0.0))
+            process_energy_records.append(process_energy_record(
+                peak, int(stats.get("decode_tok", 0)), cid))
             rec: dict[str, Any] = {
                 "id": cid,
                 **{k: v for k, v in stats.items() if k != "output_text"},
@@ -1231,8 +1340,9 @@ def main() -> int:
                 "peak_nv_vram_mib": round(float(peak.get("nv_vram_mib", 0.0)), 2),
                 "peak_gtt_mib": round(float(peak["gtt_bytes"]) / (1024 * 1024), 2),
                 "peak_rss_mib": round(float(peak["rss_bytes"]) / (1024 * 1024), 2),
-                "avg_total_gpu_power_w": avg_w,
-                "decode_tok_per_joule": round(dec_tok / (avg_w * (dec_ms / 1000.0)), 4) if (avg_w > 0.0 and dec_ms > 0.0) else 0.0,
+                "avg_total_gpu_power_w": peak.get("avg_total_gpu_power_w"),
+                "gpu_power_scope": "whole_process_including_load_prefill_decode",
+                "decode_tok_per_joule": None,
             }
             if cid in expect_by_id:
                 rec["needle_ok"] = expect_by_id[cid] in stats["output_text"]
@@ -1306,6 +1416,7 @@ def main() -> int:
         baseline_mismatches=baseline_mismatches, max_vram_mib=args.max_vram_mib,
         serve_bench=serve_bench_res, workload_sha256=workload_sha256,
     )
+    report["process_energy"] = summarize_process_energy(process_energy_records)
     report["card"] = args.card
     report["load_repack_ib_s"] = load_repack_ib_s
     report["max_vram_mib"] = args.max_vram_mib
@@ -1315,6 +1426,7 @@ def main() -> int:
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     summary: dict[str, Any] = {
         "execution_mode": exec_mode,
+        "process_energy": report["process_energy"],
         "load_repack_ib_s": load_repack_ib_s,
         "fixed_aggregate": report["fixed_aggregate"],
         "chat_aggregate": report["chat_aggregate"],

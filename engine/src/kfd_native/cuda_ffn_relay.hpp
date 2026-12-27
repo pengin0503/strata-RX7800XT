@@ -7,6 +7,26 @@
 
 namespace strata::kfd::cuda_ffn {
 
+// Four adjacent m16n8 fragments per CTA. Each lane owns two consecutive
+// columns in each of two rows. Host tests exhaust the same address mapping.
+struct MmaOutput {
+#ifdef __CUDACC__
+#define STRATA_MMA_HD __host__ __device__
+#else
+#define STRATA_MMA_HD
+#endif
+    STRATA_MMA_HD static constexpr int row(int tid, int mt, int half_tile) noexcept {
+        return mt * 16 + ((tid >> 2) & 7) + half_tile * 8;
+    }
+    STRATA_MMA_HD static constexpr int column(int tid) noexcept {
+        return (tid >> 5) * 8 + (tid & 3) * 2;
+    }
+    STRATA_MMA_HD static constexpr int shared_column(int row, int col) noexcept {
+        return col ^ ((row & 3) << 3);
+    }
+#undef STRATA_MMA_HD
+};
+
 // One pinned H2D payload per chunk. H is a multiple of 256, so the scale
 // array following the live rows stays aligned even for a one-row tail.
 struct I8RelayChunk {

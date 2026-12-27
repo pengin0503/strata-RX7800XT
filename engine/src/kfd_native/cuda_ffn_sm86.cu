@@ -11,7 +11,7 @@
 //       * Bank-conflict-free 16B XOR-swizzled shared memory s_X[MT][16][256]
 //       * Zero __shfl_sync inside the K-loop (direct L1 tile scale/d loads)
 //       * MT = 1 (M<=16) / MT = 2 (M<=32) / MT = 4 (M<=64) single-weight-read reuse
-//       * N_TILES = 2 (64 cols/CTA) on ffn_down to halve s_X staging & barriers
+//       * Four m16n8 fragments per CTA (32 columns), two columns per store
 //   - Coalesced __dp4a / FP16-FMA GEMV for M == 1 (258-274 GB/s measured on RTX 3060).
 //   - Zero-extra-VRAM Warp32 Tile-8-SOA repacking on device at load time.
 
@@ -561,7 +561,7 @@ ffn_down_m1_iq3_kernel(
     const int8_t* __restrict__ Xq,
     const float* __restrict__ Xs,
     float* __restrict__ Y,
-    int N, int K, int row_offset) {
+    int N, int K) {
     __shared__ uint32_t s_grid[QT == kGgmlIq3Xxs ? 256 : 512];
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -577,7 +577,7 @@ ffn_down_m1_iq3_kernel(
     }
     __syncthreads();
 
-    const int grp8 = (row_offset >> 3) + blockIdx.x * 4 + warp;
+    const int grp8 = blockIdx.x * 4 + warp;
     const int row  = grp8 * 8 + g;
     if (row >= N) return;
 
@@ -617,14 +617,14 @@ ffn_down_m1_q45k_kernel(
     const uint8_t* __restrict__ W,
     const uint16_t* __restrict__ Xf16,
     float* __restrict__ Y,
-    int N, int K, int row_offset) {
+    int N, int K) {
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int g    = lane >> 2;
     const int k4   = lane & 3;
 
-    const int grp8 = (row_offset >> 3) + blockIdx.x * 4 + warp;
+    const int grp8 = blockIdx.x * 4 + warp;
     const int row  = grp8 * 8 + g;
     if (row >= N) return;
 
@@ -715,14 +715,14 @@ ffn_down_m1_q6k_kernel(
     const uint8_t* __restrict__ W,
     const uint16_t* __restrict__ Xf16,
     float* __restrict__ Y,
-    int N, int K, int row_offset) {
+    int N, int K) {
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int g    = lane >> 2;
     const int k4   = lane & 3;
 
-    const int grp8 = (row_offset >> 3) + blockIdx.x * 4 + warp;
+    const int grp8 = blockIdx.x * 4 + warp;
     const int row  = grp8 * 8 + g;
     if (row >= N) return;
 
@@ -909,6 +909,78 @@ ffn_gu_silu_m1_q4k_kernel(
 // 5. M >= 2 Bank-Conflict-Free XOR Shared Memory + Zero-Shuffle Ampere MMA!
 // ============================================================================
 
+// Every projection spans H or I_nv, both checked multiples of 256 at init.
+// The last M tile may be partial, but column pairs are always aligned and live.
+template <int MT>
+__device__ __forceinline__ void store_projection(
+    const float (&acc)[MT][4], float* y, uint16_t* y16, int M, int N, int base) {
+    const int tid = threadIdx.x;
+    const int col = blockIdx.x * 32 + MmaOutput::column(tid);
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int r = base + MmaOutput::row(tid, mt, h);
+            if (r >= M) continue;
+            const size_t i = static_cast<size_t>(r) * N + col;
+            const float a = acc[mt][h * 2], b = acc[mt][h * 2 + 1];
+            if (y16) *reinterpret_cast<uint32_t*>(y16 + i) = pack_half2_u32(a, b);
+            else     *reinterpret_cast<float2*>(y + i) = make_float2(a, b);
+        }
+    }
+}
+
+template <int MT>
+__device__ __forceinline__ void store_silu_product(
+    const float (&ag)[MT][4], const float (&au)[MT][4], float (&tile)[MT][16][32],
+    uint16_t* out_f16, int8_t* out_i8, float* out_sc, int M, int N, int base) {
+    const int tid = threadIdx.x;
+    const int col = MmaOutput::column(tid);
+    // launch_gu selects exactly one representation. Only IQ3 needs to
+    // exchange values across the four warps for a 32-column reduction.
+    if (!out_f16) __syncthreads(); // finish reading the aliased input tile
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int row = MmaOutput::row(tid, mt, h);
+            if (base + row >= M) continue;
+            const float a = silu_f32(ag[mt][h * 2]) * au[mt][h * 2];
+            const float b = silu_f32(ag[mt][h * 2 + 1]) * au[mt][h * 2 + 1];
+            if (out_f16) {
+                const size_t i = static_cast<size_t>(base + row) * N + blockIdx.x * 32 + col;
+                *reinterpret_cast<uint32_t*>(out_f16 + i) = pack_half2_u32(a, b);
+            } else {
+                float* pair = &tile[mt][row & 15][MmaOutput::shared_column(row, col)];
+                *reinterpret_cast<float2*>(pair) = make_float2(a, b);
+            }
+        }
+    }
+    if (out_f16) return;
+
+    // All MT fragments fit in the existing input union. One barrier makes
+    // them visible together, including the last short prefill chunk.
+    __syncthreads();
+    const int lane = tid & 31;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int r = (tid >> 5) + it * 4;
+            const int gm = base + mt * 16 + r;
+            if (gm >= M) continue;
+            const float v = tile[mt][r][MmaOutput::shared_column(r, lane)];
+            const float amax = warp_max32(fabsf(v));
+            const float d  = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+            const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int q = __float2int_rn(v * id);
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            out_i8[static_cast<size_t>(gm) * N + blockIdx.x * 32 + lane] = static_cast<int8_t>(q);
+            if (lane == 0) out_sc[static_cast<size_t>(blockIdx.x) * M + gm] = d;
+        }
+    }
+}
+
 template <int MT>
 __device__ __forceinline__ void stage_x_i8_xor_mt(
     int8_t (&s_X)[MT][16][256], float (&s_dx)[MT][8][16],
@@ -954,7 +1026,7 @@ ffn_gu_silu_mma_iq3_xor_kernel(
             int8_t X[MT][16][256];
             float  dx[MT][8][16];
         } in;
-        float out[16][32];
+        float out[MT][16][32];
     } sm;
 
     const int tid  = threadIdx.x;
@@ -1053,60 +1125,23 @@ ffn_gu_silu_mma_iq3_xor_kernel(
                 }
             }
         }
-        __syncthreads();
+        if (kb + 1 < nb) __syncthreads();
     }
 
-    const int blk_idx = blockIdx.x;
-    const int col     = blk_idx * 32 + lane;
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt) {
-        const int m_base = m_tile_base + mt * 16;
-        const int m_rem  = (M > m_base) ? ((M - m_base < 16) ? (M - m_base) : 16) : 0;
-        if (valid) {
-            const int c_off = warp * 8 + k4 * 2;
-            sm.out[g][c_off + 0]     = silu_f32(ag[mt][0]) * au[mt][0];
-            sm.out[g][c_off + 1]     = silu_f32(ag[mt][1]) * au[mt][1];
-            sm.out[g + 8][c_off + 0] = silu_f32(ag[mt][2]) * au[mt][2];
-            sm.out[g + 8][c_off + 1] = silu_f32(ag[mt][3]) * au[mt][3];
-        }
-        __syncthreads();
-#pragma unroll
-        for (int r_it = 0; r_it < 4; ++r_it) {
-            const int mr = warp + r_it * 4;
-            if (mr < m_rem && col < N) {
-                const int gm  = m_base + mr;
-                const float v = sm.out[mr][lane];
-                float vf = v;
-                if (out_f16) {
-                    const __half vh = __float2half(v);
-                    out_f16[static_cast<size_t>(gm) * N + col] = __half_as_ushort(vh);
-                    vf = __half2float(vh);
-                }
-                if (out_i8) {
-                    const float amax = warp_max32(fabsf(vf));
-                    const float d    = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
-                    const float id   = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-                    int q = __float2int_rn(vf * id);
-                    q = q < -127 ? -127 : (q > 127 ? 127 : q);
-                    out_i8[static_cast<size_t>(gm) * N + col] = static_cast<int8_t>(q);
-                    if (lane == 0) out_sc[static_cast<size_t>(blk_idx) * M + gm] = d;
-                }
-            }
-        }
-        if (mt + 1 < MT) __syncthreads();
-    }
+    store_silu_product(ag, au, sm.out, out_f16, out_i8, out_sc, M, N, m_tile_base);
 }
 
-// FFN Down: 1 N-tile (8 cols) per warp -> 32 cols/CTA (208 CTAs for H=6656, low regs -> high SM occupancy!)
+// Keep the 16- and 64-row IQ3 paths within 48 and 96 registers per
+// thread respectively on sm_86, including the paired output stores.
 template <uint32_t QT, int MT>
-__global__ void __launch_bounds__(128, MT >= 4 ? 4 : 6)
+__global__ void __launch_bounds__(128, MT == 1 ? 10 : (MT == 4 ? 5 : 6))
 ffn_down_mma_iq3_xor_kernel(
     const uint8_t* __restrict__ W,
     const int8_t* __restrict__ Xq,
     const float* __restrict__ Xs,
     float* __restrict__ Y,
     uint16_t* __restrict__ Y_f16,
-    int M, int N, int K, int row_offset, int row_end) {
+    int M, int N, int K) {
     __shared__ __align__(16) int8_t   s_X[MT][16][256];
     __shared__ __align__(16) float    s_dx[MT][8][16];
     __shared__ __align__(16) uint32_t s_grid[QT == kGgmlIq3Xxs ? 256 : 512];
@@ -1125,9 +1160,8 @@ ffn_down_mma_iq3_xor_kernel(
     }
 
     const int m_tile_base = blockIdx.y * (16 * MT);
-    const int grp8        = (row_offset >> 3) + blockIdx.x * 4 + warp;
-    const int row0        = grp8 * 8;
-    const bool valid      = (row0 < row_end && row0 < N);
+    const int grp8        = blockIdx.x * 4 + warp;
+    const bool valid      = (grp8 * 8 < N);
     const int nb          = K >> 8;
 
     constexpr size_t kTileBytes = (QT == kGgmlIq3Xxs) ? 784ull : 880ull;
@@ -1181,27 +1215,7 @@ ffn_down_mma_iq3_xor_kernel(
         if (kb + 1 < nb) __syncthreads();
     }
 
-    if (valid) {
-        const int col0 = row0 + k4 * 2;
-        const int col1 = col0 + 1;
-        auto store_val = [&](size_t idx, float v) {
-            if (Y_f16) Y_f16[idx] = __half_as_ushort(__float2half(v));
-            else       Y[idx]     = v;
-        };
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const int gm0 = m_tile_base + mt * 16 + g;
-            const int gm1 = gm0 + 8;
-            if (gm0 < M) {
-                if (col0 < row_end && col0 < N) store_val(static_cast<size_t>(gm0) * N + col0, acc[mt][0]);
-                if (col1 < row_end && col1 < N) store_val(static_cast<size_t>(gm0) * N + col1, acc[mt][1]);
-            }
-            if (gm1 < M) {
-                if (col0 < row_end && col0 < N) store_val(static_cast<size_t>(gm1) * N + col0, acc[mt][2]);
-                if (col1 < row_end && col1 < N) store_val(static_cast<size_t>(gm1) * N + col1, acc[mt][3]);
-            }
-        }
-    }
+    store_projection(acc, Y, Y_f16, M, N, m_tile_base);
 }
 
 // Q4_K / Q5_K Bank-Conflict-Free XOR Shared Memory + MT=1/2/4 FP16 MMA!
@@ -1212,7 +1226,7 @@ ffn_down_mma_q45k_xor_kernel(
     const uint16_t* __restrict__ Xf16,
     float* __restrict__ Y,
     uint16_t* __restrict__ Y_f16,
-    int M, int N, int K, int row_offset, int row_end) {
+    int M, int N, int K) {
     __shared__ __align__(16) uint16_t s_X[MT][16][256];
 
     const int tid  = threadIdx.x;
@@ -1222,9 +1236,8 @@ ffn_down_mma_q45k_xor_kernel(
     const int k4   = lane & 3;
 
     const int m_tile_base = blockIdx.y * (16 * MT);
-    const int grp8        = (row_offset >> 3) + blockIdx.x * 4 + warp;
-    const int row0        = grp8 * 8;
-    const bool valid      = (row0 < row_end && row0 < N);
+    const int grp8        = blockIdx.x * 4 + warp;
+    const bool valid      = (grp8 * 8 < N);
     const int nb          = K >> 8;
 
     constexpr size_t kTileBytes = IsQ5K ? 1408ull : 1152ull;
@@ -1336,27 +1349,7 @@ ffn_down_mma_q45k_xor_kernel(
         if (kb + 1 < nb) __syncthreads();
     }
 
-    if (valid) {
-        const int col0 = row0 + k4 * 2;
-        const int col1 = col0 + 1;
-        auto store_val = [&](size_t idx, float v) {
-            if (Y_f16) Y_f16[idx] = __half_as_ushort(__float2half(v));
-            else       Y[idx]     = v;
-        };
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const int gm0 = m_tile_base + mt * 16 + g;
-            const int gm1 = gm0 + 8;
-            if (gm0 < M) {
-                if (col0 < row_end && col0 < N) store_val(static_cast<size_t>(gm0) * N + col0, acc[mt][0]);
-                if (col1 < row_end && col1 < N) store_val(static_cast<size_t>(gm0) * N + col1, acc[mt][1]);
-            }
-            if (gm1 < M) {
-                if (col0 < row_end && col0 < N) store_val(static_cast<size_t>(gm1) * N + col0, acc[mt][2]);
-                if (col1 < row_end && col1 < N) store_val(static_cast<size_t>(gm1) * N + col1, acc[mt][3]);
-            }
-        }
-    }
+    store_projection(acc, Y, Y_f16, M, N, m_tile_base);
 }
 
 // Q6_K Bank-Conflict-Free XOR Shared Memory + MT=1/2/4 Ampere FP16 MMA!
@@ -1368,7 +1361,7 @@ ffn_down_mma_q6k_xor_kernel(
     const uint16_t* __restrict__ Xf16,
     float* __restrict__ Y,
     uint16_t* __restrict__ Y_f16,
-    int M, int N, int K, int row_offset, int row_end) {
+    int M, int N, int K) {
     __shared__ __align__(16) uint16_t s_X[MT][16][256];
 
     const int tid  = threadIdx.x;
@@ -1378,9 +1371,8 @@ ffn_down_mma_q6k_xor_kernel(
     const int k4   = lane & 3;
 
     const int m_tile_base = blockIdx.y * (16 * MT);
-    const int grp8        = (row_offset >> 3) + blockIdx.x * 4 + warp;
-    const int row0        = grp8 * 8;
-    const bool valid      = (row0 < row_end && row0 < N);
+    const int grp8        = blockIdx.x * 4 + warp;
+    const bool valid      = (grp8 * 8 < N);
     const int nb          = K >> 8;
 
     const uint8_t* w_base = valid ? (W + static_cast<size_t>(grp8) * nb * 1680ull) : nullptr;
@@ -1456,27 +1448,7 @@ ffn_down_mma_q6k_xor_kernel(
         if (kb + 1 < nb) __syncthreads();
     }
 
-    if (valid) {
-        const int col0 = row0 + k4 * 2;
-        const int col1 = col0 + 1;
-        auto store_val = [&](size_t idx, float v) {
-            if (Y_f16) Y_f16[idx] = __half_as_ushort(__float2half(v));
-            else       Y[idx]     = v;
-        };
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const int gm0 = m_tile_base + mt * 16 + g;
-            const int gm1 = gm0 + 8;
-            if (gm0 < M) {
-                if (col0 < row_end && col0 < N) store_val(static_cast<size_t>(gm0) * N + col0, acc[mt][0]);
-                if (col1 < row_end && col1 < N) store_val(static_cast<size_t>(gm0) * N + col1, acc[mt][1]);
-            }
-            if (gm1 < M) {
-                if (col0 < row_end && col0 < N) store_val(static_cast<size_t>(gm1) * N + col0, acc[mt][2]);
-                if (col1 < row_end && col1 < N) store_val(static_cast<size_t>(gm1) * N + col1, acc[mt][3]);
-            }
-        }
-    }
+    store_projection(acc, Y, Y_f16, M, N, m_tile_base);
 }
 
 // Fused Q4_K / Q5_K Gate + Up + SiLU with Bank-Conflict-Free XOR SMEM + MT=1/2/4 FP16 MMA!
@@ -1493,7 +1465,7 @@ ffn_gu_silu_mma_q45k_xor_kernel(
     int M, int N, int K) {
     __shared__ __align__(16) union {
         uint16_t X[MT][16][256];
-        float    out[16][32];
+        float out[MT][16][32];
     } sm;
 
     const int tid  = threadIdx.x;
@@ -1640,48 +1612,10 @@ ffn_gu_silu_mma_q45k_xor_kernel(
                 }
             }
         }
-        __syncthreads();
+        if (kb + 1 < nb) __syncthreads();
     }
 
-    const int blk_idx = blockIdx.x;
-    const int col     = blk_idx * 32 + lane;
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt) {
-        const int m_base = m_tile_base + mt * 16;
-        const int m_rem  = (M > m_base) ? ((M - m_base < 16) ? (M - m_base) : 16) : 0;
-        if (valid) {
-            const int c_off = warp * 8 + k4 * 2;
-            sm.out[g][c_off + 0]     = silu_f32(ag[mt][0]) * au[mt][0];
-            sm.out[g][c_off + 1]     = silu_f32(ag[mt][1]) * au[mt][1];
-            sm.out[g + 8][c_off + 0] = silu_f32(ag[mt][2]) * au[mt][2];
-            sm.out[g + 8][c_off + 1] = silu_f32(ag[mt][3]) * au[mt][3];
-        }
-        __syncthreads();
-#pragma unroll
-        for (int r_it = 0; r_it < 4; ++r_it) {
-            const int mr = warp + r_it * 4;
-            if (mr < m_rem && col < N) {
-                const int gm  = m_base + mr;
-                const float v = sm.out[mr][lane];
-                float vf = v;
-                if (out_f16) {
-                    const __half vh = __float2half(v);
-                    out_f16[static_cast<size_t>(gm) * N + col] = __half_as_ushort(vh);
-                    vf = __half2float(vh);
-                }
-                if (out_i8) {
-                    const float amax = warp_max32(fabsf(vf));
-                    const float d    = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
-                    const float id   = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-                    int q = __float2int_rn(vf * id);
-                    q = q < -127 ? -127 : (q > 127 ? 127 : q);
-                    out_i8[static_cast<size_t>(gm) * N + col] = static_cast<int8_t>(q);
-                    if (lane == 0) out_sc[static_cast<size_t>(blk_idx) * M + gm] = d;
-                }
-            }
-        }
-        if (mt + 1 < MT) __syncthreads();
-    }
+    store_silu_product(ag, au, sm.out, out_f16, out_i8, out_sc, M, N, m_tile_base);
 }
 
 __global__ void silu_mul_quant_generic_kernel(
@@ -1774,69 +1708,65 @@ struct CudaFfnEngine::Impl {
     }
 
     template <int MT>
-    void launch_down_mt(const LayerDev& lv, int32_t M, int32_t row_off, int32_t row_end,
+    void launch_down_mt(const LayerDev& lv, int32_t M,
                         int slot, cudaStream_t st, bool out_f16 = false) {
-        const int32_t rows = row_end - row_off;
-        if (rows <= 0) return;
         const uint32_t gy = static_cast<uint32_t>((M + 16 * MT - 1) / (16 * MT));
         float* dy = d_y_f32[slot];
         uint16_t* dy16 = out_f16 ? d_y_f16[slot] : nullptr;
         if (lv.qt_down == kGgmlIq3Xxs) {
-            const dim3 grid(static_cast<uint32_t>((rows + 31) / 32), gy);
+            const dim3 grid(static_cast<uint32_t>(H / 32), gy);
             ffn_down_mma_iq3_xor_kernel<kGgmlIq3Xxs, MT><<<grid, 128, 0, st>>>(
-                lv.d_down, d_h_i8, d_h_sc, dy, dy16, M, H, I_nv, row_off, row_end);
+                lv.d_down, d_h_i8, d_h_sc, dy, dy16, M, H, I_nv);
         } else if (lv.qt_down == kGgmlIq3S) {
-            const dim3 grid(static_cast<uint32_t>((rows + 31) / 32), gy);
+            const dim3 grid(static_cast<uint32_t>(H / 32), gy);
             ffn_down_mma_iq3_xor_kernel<kGgmlIq3S, MT><<<grid, 128, 0, st>>>(
-                lv.d_down, d_h_i8, d_h_sc, dy, dy16, M, H, I_nv, row_off, row_end);
+                lv.d_down, d_h_i8, d_h_sc, dy, dy16, M, H, I_nv);
         } else if (lv.qt_down == kGgmlQ4K) {
-            const dim3 grid(static_cast<uint32_t>((rows + 31) / 32), gy);
+            const dim3 grid(static_cast<uint32_t>(H / 32), gy);
             ffn_down_mma_q45k_xor_kernel<false, MT><<<grid, 128, 0, st>>>(
-                lv.d_down, d_h_f16, dy, dy16, M, H, I_nv, row_off, row_end);
+                lv.d_down, d_h_f16, dy, dy16, M, H, I_nv);
         } else if (lv.qt_down == kGgmlQ5K) {
-            const dim3 grid(static_cast<uint32_t>((rows + 31) / 32), gy);
+            const dim3 grid(static_cast<uint32_t>(H / 32), gy);
             ffn_down_mma_q45k_xor_kernel<true, MT><<<grid, 128, 0, st>>>(
-                lv.d_down, d_h_f16, dy, dy16, M, H, I_nv, row_off, row_end);
+                lv.d_down, d_h_f16, dy, dy16, M, H, I_nv);
         } else {
-            const dim3 grid(static_cast<uint32_t>((rows + 31) / 32), gy);
+            const dim3 grid(static_cast<uint32_t>(H / 32), gy);
             ffn_down_mma_q6k_xor_kernel<MT><<<grid, 128, 0, st>>>(
-                lv.d_down, d_h_f16, dy, dy16, M, H, I_nv, row_off, row_end);
+                lv.d_down, d_h_f16, dy, dy16, M, H, I_nv);
         }
     }
 
-    void launch_down(const LayerDev& lv, int32_t M, int32_t row_off, int32_t row_end,
+    void launch_down(const LayerDev& lv, int32_t M,
                      int slot, cudaStream_t st, bool out_f16 = false) {
-        const int32_t rows = row_end - row_off;
-        if (rows <= 0) return;
-        const int32_t gx = (rows + 31) / 32;
+        const int32_t gx = H / 32;
         float* dy = d_y_f32[slot];
         if (M == 1) {
             if (lv.qt_down == kGgmlIq3Xxs) {
                 ffn_down_m1_iq3_kernel<kGgmlIq3Xxs><<<gx, 128, 0, st>>>(
-                    lv.d_down, d_h_i8, d_h_sc, dy, H, I_nv, row_off);
+                    lv.d_down, d_h_i8, d_h_sc, dy, H, I_nv);
             } else if (lv.qt_down == kGgmlIq3S) {
                 ffn_down_m1_iq3_kernel<kGgmlIq3S><<<gx, 128, 0, st>>>(
-                    lv.d_down, d_h_i8, d_h_sc, dy, H, I_nv, row_off);
+                    lv.d_down, d_h_i8, d_h_sc, dy, H, I_nv);
             } else if (lv.qt_down == kGgmlQ4K) {
                 ffn_down_m1_q45k_kernel<false><<<gx, 128, 0, st>>>(
-                    lv.d_down, d_h_f16, dy, H, I_nv, row_off);
+                    lv.d_down, d_h_f16, dy, H, I_nv);
             } else if (lv.qt_down == kGgmlQ5K) {
                 ffn_down_m1_q45k_kernel<true><<<gx, 128, 0, st>>>(
-                    lv.d_down, d_h_f16, dy, H, I_nv, row_off);
+                    lv.d_down, d_h_f16, dy, H, I_nv);
             } else {
                 ffn_down_m1_q6k_kernel<<<gx, 128, 0, st>>>(
-                    lv.d_down, d_h_f16, dy, H, I_nv, row_off);
+                    lv.d_down, d_h_f16, dy, H, I_nv);
             }
             if (out_f16) {
                 const int tot = M * H;
                 f32_to_f16_vec_kernel<<<(tot + 255) / 256, 256, 0, st>>>(d_y_f32[slot], d_y_f16[slot], tot);
             }
         } else if (M <= 16) {
-            launch_down_mt<1>(lv, M, row_off, row_end, slot, st, out_f16);
+            launch_down_mt<1>(lv, M, slot, st, out_f16);
         } else if (M <= 32) {
-            launch_down_mt<2>(lv, M, row_off, row_end, slot, st, out_f16);
+            launch_down_mt<2>(lv, M, slot, st, out_f16);
         } else {
-            launch_down_mt<4>(lv, M, row_off, row_end, slot, st, out_f16);
+            launch_down_mt<4>(lv, M, slot, st, out_f16);
         }
     }
 
@@ -1889,11 +1819,11 @@ struct CudaFfnEngine::Impl {
     void launch_proj_mt(uint8_t* w, uint32_t qt, float* y, int32_t M, int slot, cudaStream_t st) {
         const uint32_t gy = static_cast<uint32_t>((M + 16 * MT - 1) / (16 * MT));
         const dim3 grid(static_cast<uint32_t>((I_nv + 31) / 32), gy);
-        if (qt == kGgmlIq3Xxs) ffn_down_mma_iq3_xor_kernel<kGgmlIq3Xxs, MT><<<grid, 128, 0, st>>>(w, d_x_i8[slot], device_scales(slot, M), y, nullptr, M, I_nv, H, 0, I_nv);
-        else if (qt == kGgmlIq3S) ffn_down_mma_iq3_xor_kernel<kGgmlIq3S, MT><<<grid, 128, 0, st>>>(w, d_x_i8[slot], device_scales(slot, M), y, nullptr, M, I_nv, H, 0, I_nv);
-        else if (qt == kGgmlQ4K) ffn_down_mma_q45k_xor_kernel<false, MT><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H, 0, I_nv);
-        else if (qt == kGgmlQ5K) ffn_down_mma_q45k_xor_kernel<true, MT><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H, 0, I_nv);
-        else ffn_down_mma_q6k_xor_kernel<MT><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H, 0, I_nv);
+        if (qt == kGgmlIq3Xxs) ffn_down_mma_iq3_xor_kernel<kGgmlIq3Xxs, MT><<<grid, 128, 0, st>>>(w, d_x_i8[slot], device_scales(slot, M), y, nullptr, M, I_nv, H);
+        else if (qt == kGgmlIq3S) ffn_down_mma_iq3_xor_kernel<kGgmlIq3S, MT><<<grid, 128, 0, st>>>(w, d_x_i8[slot], device_scales(slot, M), y, nullptr, M, I_nv, H);
+        else if (qt == kGgmlQ4K) ffn_down_mma_q45k_xor_kernel<false, MT><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H);
+        else if (qt == kGgmlQ5K) ffn_down_mma_q45k_xor_kernel<true, MT><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H);
+        else ffn_down_mma_q6k_xor_kernel<MT><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H);
     }
 
     void launch_gu(const LayerDev& lv, int32_t M, bool x_f16_ready, int slot, cudaStream_t st,
@@ -1963,11 +1893,11 @@ struct CudaFfnEngine::Impl {
         auto launch_proj = [&](uint8_t* w, uint32_t qt, float* y) {
             if (M == 1) {
                 const uint32_t gx = static_cast<uint32_t>((I_nv + 31) / 32);
-                if (qt == kGgmlIq3Xxs) ffn_down_m1_iq3_kernel<kGgmlIq3Xxs><<<gx, 128, 0, st>>>(w, d_x_i8[slot], device_scales(slot, M), y, I_nv, H, 0);
-                else if (qt == kGgmlIq3S) ffn_down_m1_iq3_kernel<kGgmlIq3S><<<gx, 128, 0, st>>>(w, d_x_i8[slot], device_scales(slot, M), y, I_nv, H, 0);
-                else if (qt == kGgmlQ4K) ffn_down_m1_q45k_kernel<false><<<gx, 128, 0, st>>>(w, d_x_f16[slot], y, I_nv, H, 0);
-                else if (qt == kGgmlQ5K) ffn_down_m1_q45k_kernel<true><<<gx, 128, 0, st>>>(w, d_x_f16[slot], y, I_nv, H, 0);
-                else ffn_down_m1_q6k_kernel<<<gx, 128, 0, st>>>(w, d_x_f16[slot], y, I_nv, H, 0);
+                if (qt == kGgmlIq3Xxs) ffn_down_m1_iq3_kernel<kGgmlIq3Xxs><<<gx, 128, 0, st>>>(w, d_x_i8[slot], device_scales(slot, M), y, I_nv, H);
+                else if (qt == kGgmlIq3S) ffn_down_m1_iq3_kernel<kGgmlIq3S><<<gx, 128, 0, st>>>(w, d_x_i8[slot], device_scales(slot, M), y, I_nv, H);
+                else if (qt == kGgmlQ4K) ffn_down_m1_q45k_kernel<false><<<gx, 128, 0, st>>>(w, d_x_f16[slot], y, I_nv, H);
+                else if (qt == kGgmlQ5K) ffn_down_m1_q45k_kernel<true><<<gx, 128, 0, st>>>(w, d_x_f16[slot], y, I_nv, H);
+                else ffn_down_m1_q6k_kernel<<<gx, 128, 0, st>>>(w, d_x_f16[slot], y, I_nv, H);
             } else if (M <= 16) {
                 launch_proj_mt<1>(w, qt, y, M, slot, st);
             } else if (M <= 32) {
@@ -2256,7 +2186,7 @@ bool CudaFfnEngine::run_layer_i8_pinned(uint32_t layer_idx, int32_t M, bool out_
     if (cudaMemcpyAsync(d.device_scales(0, M), pinned_x_sc(), x_sc_b, cudaMemcpyHostToDevice, d.stream_comp) != cudaSuccess) return false;
 
     d.launch_gu(lv, M, /*x_f16_ready=*/false, 0, d.stream_comp);
-    d.launch_down(lv, M, 0, d.H, 0, d.stream_comp, out_f16);
+    d.launch_down(lv, M, 0, d.stream_comp, out_f16);
 
     if (out_f16) {
         const int tot = M * d.H;
@@ -2308,7 +2238,7 @@ bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
         if (stats) (void)cudaEventRecord(d.ev_t1, d.stream_comp);
         d.launch_gu(lv, M, false, 0, d.stream_comp, keep_rows);
         if (stats) (void)cudaEventRecord(d.ev_t15, d.stream_comp);
-        d.launch_down(lv, M, 0, d.H, 0, d.stream_comp, out_f16);
+        d.launch_down(lv, M, 0, d.stream_comp, out_f16);
         if (stats) (void)cudaEventRecord(d.ev_t2, d.stream_comp);
         void* pin = out_f16 ? static_cast<void*>(d.h_y_f16[0]) : d.h_y_f32[0];
         const void* dev = out_f16 ? static_cast<const void*>(d.d_y_f16[0]) : d.d_y_f32[0];
@@ -2368,7 +2298,7 @@ bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
         // Gate/up only touches shared intermediates. Down is the first
         // writer to this output slot, so wait for its previous DMA here.
         if (ci >= 2 && cudaEventSynchronize(d.ev_d2h_done[s]) != cudaSuccess) return false;
-        d.launch_down(lv, mc, 0, d.H, s, d.stream_comp, out_f16);
+        d.launch_down(lv, mc, s, d.stream_comp, out_f16);
         if (cudaEventRecord(d.ev_comp_done[s], d.stream_comp) != cudaSuccess) return false;
         // Finish reading the pinned output before scheduling its overwrite.
         // All chunks preceding the final one have exactly max_batch rows.
@@ -2443,7 +2373,7 @@ bool CudaFfnEngine::run_layer_f16(uint32_t layer_idx, int32_t M,
                 d.d_x_f16[s], d.d_x_i8[s], d.device_scales(s, mc), mc, d.H);
         }
         d.launch_gu(lv, mc, /*x_f16_ready=*/true, s, d.stream_comp);
-        d.launch_down(lv, mc, 0, d.H, s, d.stream_comp);
+        d.launch_down(lv, mc, s, d.stream_comp);
         if (cudaEventRecord(d.ev_comp_done[s], d.stream_comp) != cudaSuccess) return false;
 
         if (cudaStreamWaitEvent(d.stream_d2h, d.ev_comp_done[s], 0) != cudaSuccess) return false;

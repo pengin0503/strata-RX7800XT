@@ -555,6 +555,51 @@ static void test_ffn_down_inputs() {
     }
 }
 
+static void test_mma_outputs() {
+    using namespace cuda_ffn;
+    // One 128-thread CTA combines four adjacent m16n8 fragments. Check
+    // every tail, including a second CTA along M, against scalar stores.
+    for (int mt : {1, 2, 4}) {
+        for (int m = 1; m <= 16 * mt + 1; ++m) {
+            constexpr int n = 256;
+            std::vector<int> hits(m * n);
+            for (int base = 0; base < m; base += 16 * mt)
+                for (int x = 0; x < n / 32; ++x)
+                    for (int tid = 0; tid < 128; ++tid)
+                        for (int part = 0; part < mt; ++part)
+                            for (int half = 0; half < 2; ++half) {
+                                const int row = base + MmaOutput::row(tid, part, half);
+                                const int col = x * 32 + MmaOutput::column(tid);
+                                KFD_CHECK(row == base + part * 16 + (tid % 32) / 4 + half * 8);
+                                KFD_CHECK(col == x * 32 + (tid / 32) * 8 + (tid % 4) * 2);
+                                if (row >= m) continue;
+                                ++hits[row * n + col];
+                                ++hits[row * n + col + 1];
+                            }
+            for (int count : hits) KFD_CHECK(count == 1);
+        }
+    }
+    // Each 16-lane float2 transaction must visit all 32 banks once.
+    int tile[16][32]{};
+    for (int first = 0; first < 128; first += 16) {
+        bool banks[32]{};
+        for (int tid = first; tid < first + 16; ++tid) {
+            const int r = MmaOutput::row(tid, 0, 0);
+            const int c = MmaOutput::column(tid);
+            const int slot = MmaOutput::shared_column(r, c);
+            KFD_CHECK(slot >= 0 && slot < 32 && slot % 2 == 0);
+            for (int j = 0; j < 2; ++j) {
+                KFD_CHECK(!banks[slot + j]);
+                banks[slot + j] = true;
+                for (int row : {r, r + 8}) tile[row][slot + j] = row * 32 + c + j + 1;
+            }
+        }
+    }
+    for (int r = 0; r < 16; ++r)
+        for (int c = 0; c < 32; ++c)
+            KFD_CHECK(tile[r][MmaOutput::shared_column(r, c)] == r * 32 + c + 1);
+}
+
 static void test_hetero_relay() {
     using namespace cuda_ffn;
     hetero::GttHeteroSyncBlock sync{};
@@ -633,6 +678,7 @@ static void test_split_upload() {
 }
 
 int main() {
+    test_mma_outputs();
     test_split_upload();
     test_hetero_relay();
     test_board_vram_budget();

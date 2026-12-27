@@ -408,9 +408,9 @@ int main(int argc, char** argv) {
         }
     };
 
-    // 1. Exact CPU FP32 parity check across ALL quant combos for M=1, 16, 32, 64!
+    // Include partial MMA tiles on either side of the MT dispatch boundaries.
     std::cout << "\n=== 1. EXACT CPU FP32 PARITY CHECK (REAL WEIGHTS) ===\n";
-    for (int M : {1, 16, 32, 64}) {
+    for (int M : {1, 2, 16, 17, 32, 33, 64}) {
         std::vector<int8_t> xi8; std::vector<float> xsc; std::vector<uint16_t> xf16;
         make_inputs(M, xi8, xsc, xf16);
         std::vector<float> y_gpu(static_cast<size_t>(M) * H, 0.0f);
@@ -454,7 +454,7 @@ int main(int argc, char** argv) {
 
     // Compare production row-major staging with synchronous pinned transfers
     // for the same chunks. Cover both slots, odd tails, reuse and final drain.
-    for (int M : {1, 16, 32, 64, 65, 145, 512}) {
+    for (int M : {1, 2, 16, 17, 32, 33, 64, 65, 145, 512}) {
         std::vector<int8_t> x;
         std::vector<float> sc;
         std::vector<uint16_t> xf16;

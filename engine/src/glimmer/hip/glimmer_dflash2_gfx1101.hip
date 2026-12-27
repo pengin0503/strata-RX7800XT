@@ -3644,7 +3644,9 @@ template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<4,
 //   - Optional ext_sub_f32 / ext_sub_f16: adds RTX 3060 FFN partial sum from GttCoherent in registers.
 //   - Optional mirror_q8 / mirror_scale: mirrors quantized next-layer FFN input to GttCoherent in-pass.
 //   - Zero extra kernel launches, zero extra barriers, 0 B flat-scratch.
-template <int SplitK>
+// PackLocal controls only the RX consumer. The RTX mirror still uses the
+// original FP16 round trip, per-block quantization and coalesced writes.
+template <int SplitK, bool PackLocal>
 __global__ void __launch_bounds__(1024, 1)
 post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel(
     float* __restrict__ res,
@@ -3784,16 +3786,19 @@ post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel(
       n16[idx] = __half_as_ushort(yh);
       yf = __half2float(yh);
     }
+    if constexpr (!PackLocal) {
+      if (!mq8 && !mirror_scale) continue;
+    }
     const float amax = warp_max32(fabsf(yf));
     const float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
     const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     int q = __float2int_rn(yf * id);
     q = q < -127 ? -127 : (q > 127 ? 127 : q);
     const int8_t q8 = static_cast<int8_t>(q);
-    nq8[idx] = q8;
+    if constexpr (PackLocal) nq8[idx] = q8;
     if (mq8) my_q[it_q] = static_cast<uint8_t>(q8);
     if (lane == 0) {
-      norm_scale[static_cast<size_t>(blk) * M + m] = d;
+      if constexpr (PackLocal) norm_scale[static_cast<size_t>(blk) * M + m] = d;
       if (mirror_scale) s_nr[H + blk] = d;
     }
   }
@@ -3820,13 +3825,23 @@ post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel(
   }
 }
 
-template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<1>(
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<1, true>(
     float*, const float*, const float*, const uint16_t*, const float*, const float*,
     float*, uint16_t*, int8_t*, float*, int8_t*, float*, int, int, float, float);
-template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<2>(
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<2, true>(
     float*, const float*, const float*, const uint16_t*, const float*, const float*,
     float*, uint16_t*, int8_t*, float*, int8_t*, float*, int, int, float, float);
-template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<4>(
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<4, true>(
+    float*, const float*, const float*, const uint16_t*, const float*, const float*,
+    float*, uint16_t*, int8_t*, float*, int8_t*, float*, int, int, float, float);
+
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<1, false>(
+    float*, const float*, const float*, const uint16_t*, const float*, const float*,
+    float*, uint16_t*, int8_t*, float*, int8_t*, float*, int, int, float, float);
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<2, false>(
+    float*, const float*, const float*, const uint16_t*, const float*, const float*,
+    float*, uint16_t*, int8_t*, float*, int8_t*, float*, int, int, float, float);
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernel<4, false>(
     float*, const float*, const float*, const uint16_t*, const float*, const float*,
     float*, uint16_t*, int8_t*, float*, int8_t*, float*, int, int, float, float);
 

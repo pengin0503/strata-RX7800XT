@@ -30,6 +30,7 @@
 #include <cstring>
 #include <iostream>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -173,6 +174,23 @@ struct HeteroSplitPlan {
     }
 };
 
+[[nodiscard]] inline bool valid_split_weight(std::span<const uint64_t> dims, uint64_t bytes,
+                                             uint32_t qt, uint64_t rows, uint64_t cols) noexcept {
+    const auto block = ggml_raw_block_bytes(qt);
+    return block && rows && cols && cols % 256 == 0 && dims.size() == 2 &&
+           dims[0] == cols && dims[1] == rows && bytes == rows * (cols / 256) * block;
+}
+
+// Consecutive destination rows coalesce in the SDMA ring. No intermediate
+// CPU tensor or per-row SDMA submission is needed.
+template<class Upload>
+[[nodiscard]] bool upload_weight_rows(Upload&& upload, const uint8_t* src, uint64_t dst,
+                                      uint64_t rows, uint64_t row_bytes, uint64_t stride) {
+    for (uint64_t r = 0; r < rows; ++r)
+        if (!upload(src + r * stride, dst + r * row_bytes, row_bytes)) return false;
+    return true;
+}
+
 // Slice raw GGML ffn_down [H, I_total] row-by-row into AMD [H, I_amd] and NV [H, I_nv].
 inline bool slice_ffn_down_raw(
     const uint8_t* full_raw, uint32_t qt, int32_t H, int32_t I_total, int32_t I_amd,
@@ -222,24 +240,23 @@ struct alignas(64) GttHeteroSyncBlock {
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
     }
+    void release_remaining(uint32_t first, uint32_t count) noexcept {
+        for (uint32_t l = first; l < count; ++l)
+            __atomic_store_n(&out_ready[l].seq, 1u, __ATOMIC_RELEASE);
+    }
 };
 static_assert(sizeof(GttHeteroSyncBlock::Line) == 64);
 static_assert(sizeof(GttHeteroSyncBlock) == 8192);
 
-enum class HeteroStepMode : uint8_t {
-    I8_F32  = 0, // M=1 decode / M<=32 verify with exact FP32 D2H
-    I8_F16   = 1, // M=16/32 verify with FP16 D2H (half PCIe traffic)
-    F16_F32  = 2, // Batched prefill (M=32..512) with FP16 H2D and FP32 D2H
-    I8RM_F16 = 3, // Batched prefill (M=64..512): INT8 + row-major [M, H/32] scale H2D, FP16 D2H (3-stream pipelined)
-    I8RM_F32 = 4, // Batched prefill (M=64..512): INT8 + row-major [M, H/32] scale H2D, FP32 D2H (3-stream pipelined)
-};
+// All active paths mirror INT8 inputs with row-major scales. The CUDA
+// relay selects a single stream or pipelined chunks from the live row count.
+enum class HeteroStepMode : uint8_t { I8_F32, I8_F16 };
 
 struct HeteroGttLayout {
     uint64_t total_bytes{0};
     uint64_t off_sync{0};
     uint64_t off_x_i8[2]{};
     uint64_t off_x_sc[2]{};
-    uint64_t off_x_f16[2]{};
     uint64_t off_y_f32[2]{};
     uint64_t off_y_f16[2]{};
 
@@ -256,15 +273,13 @@ struct HeteroGttLayout {
         const uint64_t max_m  = static_cast<uint64_t>(max_pf_m > max_i8_m ? max_pf_m : max_i8_m);
         const uint64_t xi8_b  = max_m * static_cast<uint64_t>(H) * sizeof(int8_t);
         const uint64_t xsc_b  = max_m * static_cast<uint64_t>(H >> 5) * sizeof(float);
-        const uint64_t xf16_b = static_cast<uint64_t>(max_pf_m) * static_cast<uint64_t>(H) * sizeof(uint16_t);
-        const uint64_t yf32_b = static_cast<uint64_t>(max_pf_m) * static_cast<uint64_t>(H) * sizeof(float);
-        const uint64_t yf16_b = max_m * static_cast<uint64_t>(H) * sizeof(uint16_t);
+        const uint64_t yf32_b = max_m * static_cast<uint64_t>(H) * sizeof(float);
         for (int s = 0; s < 2; ++s) {
             L.off_x_i8[s]  = alloc(xi8_b);
             L.off_x_sc[s]  = alloc(xsc_b);
-            L.off_x_f16[s] = alloc(xf16_b);
             L.off_y_f32[s] = alloc(yf32_b);
-            L.off_y_f16[s] = alloc(yf16_b);
+            // One return format per step. Adjacent layers retain distinct slots.
+            L.off_y_f16[s] = L.off_y_f32[s];
         }
         L.total_bytes = abi::align_up(off, abi::kGpuPageSize);
         return L;
@@ -307,6 +322,11 @@ public:
     bool init(KfdDriver& drv, int cuda_dev, uint32_t num_layers, int32_t H, int32_t I_nv,
               int32_t max_i8_m, int32_t max_pf_m, bool verify_fp16_d2h, std::string* err = nullptr) {
         destroy();
+        if (!num_layers || num_layers > kMaxHeteroLayers || max_pf_m <= 0 || max_i8_m <= 0) {
+            if (err) *err = "Invalid relay layer or batch capacity";
+            return false;
+        }
+        max_rows_   = std::max(max_i8_m, max_pf_m);
         drv_        = &drv;
         num_layers_ = num_layers;
         H_          = H;
@@ -338,6 +358,7 @@ public:
     bool start_worker(std::string* err = nullptr) {
         if (!active_) return false;
         if (!cuda_eng_.finalize_uploads(err)) return false;
+        pending_ok_ = true;
         stop_req_.store(false, std::memory_order_release);
         job_seq_.store(0, std::memory_order_relaxed);
         done_seq_.store(0, std::memory_order_relaxed);
@@ -346,19 +367,24 @@ public:
     }
 
     // Arm the background RTX 3060 relay thread BEFORE ringing RX 7800 XT's doorbell.
-    void arm_step(HeteroStepMode mode, int32_t M, uint32_t n_layers) noexcept {
-        if (!active_) return;
+    [[nodiscard]] bool arm_step(HeteroStepMode mode, int32_t M, uint32_t n_layers) noexcept {
+        if (!active_ || !worker_.joinable() || !n_layers || n_layers > num_layers_ ||
+            M < 1 || M > max_rows_) return false;
+        // A host fence timeout may return before the worker. Never reset
+        // live flags, overwrite its job, or reuse a failed CUDA stream.
+        const auto previous = job_seq_.load(std::memory_order_relaxed);
+        if (done_seq_.load(std::memory_order_acquire) != previous || !pending_ok_) return false;
         sync_->reset_round(n_layers);
         pending_mode_   = mode;
         pending_m_      = M;
         pending_layers_ = n_layers;
-        pending_ok_     = true;
-        const uint64_t next = job_seq_.load(std::memory_order_relaxed) + 1ull;
+        const uint64_t next = previous + 1ull;
         {
             std::lock_guard<std::mutex> lk(mu_);
             job_seq_.store(next, std::memory_order_release);
         }
         cv_.notify_one();
+        return true;
     }
 
     // Wait for the armed relay job to finish (usually already done when RX 7800 XT finishes!).
@@ -377,7 +403,6 @@ public:
     [[nodiscard]] uint64_t gtt_base_va() const noexcept { return gtt_buf_.gpu_va; }
     [[nodiscard]] uint64_t x_i8_va(uint32_t l) const noexcept  { return gtt_buf_.gpu_va + layout_.off_x_i8[l & 1u]; }
     [[nodiscard]] uint64_t x_sc_va(uint32_t l) const noexcept  { return gtt_buf_.gpu_va + layout_.off_x_sc[l & 1u]; }
-    [[nodiscard]] uint64_t x_f16_va(uint32_t l) const noexcept { return gtt_buf_.gpu_va + layout_.off_x_f16[l & 1u]; }
     [[nodiscard]] uint64_t y_f32_va(uint32_t l) const noexcept { return gtt_buf_.gpu_va + layout_.off_y_f32[l & 1u]; }
     [[nodiscard]] uint64_t y_f16_va(uint32_t l) const noexcept { return gtt_buf_.gpu_va + layout_.off_y_f16[l & 1u]; }
 
@@ -453,7 +478,7 @@ private:
                     if (++spins == 1000000u) {
                         spins = 0;
                         const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
-                        if (elapsed > 10.0) {
+                        if (elapsed > 10.0 || stop_req_.load(std::memory_order_acquire)) {
                             std::cerr << "[FAIL] Hetero2Gpu relay timeout waiting for RX 7800 XT layer " << l
                                       << " (M=" << M << " mode=" << static_cast<int>(mode) << ")\n";
                             ok = false;
@@ -461,38 +486,21 @@ private:
                         }
                     }
                 }
-                if (!ok) break;
+                if (!ok) {
+                    sync_->release_remaining(l, L);
+                    break;
+                }
                 auto tw1 = std::chrono::steady_clock::now();
                 total_wait_in_ms_ += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
 
                 // 2. Run RTX 3060 FFN slice directly from double-buffered GttCoherent slot (l & 1)
                 const uint32_t s = l & 1u;
                 auto tn0 = std::chrono::steady_clock::now();
-                if (mode == HeteroStepMode::I8_F32) {
-                    const auto* xi8 = reinterpret_cast<const int8_t*>(base + layout_.off_x_i8[s]);
-                    const auto* xsc = reinterpret_cast<const float*>(base + layout_.off_x_sc[s]);
-                    auto*       yf  = reinterpret_cast<float*>(base + layout_.off_y_f32[s]);
-                    ok = cuda_eng_.run_layer_i8(l, M, xi8, xsc, yf, nullptr, /*sc_row_major=*/true);
-                } else if (mode == HeteroStepMode::I8_F16) {
-                    const auto* xi8 = reinterpret_cast<const int8_t*>(base + layout_.off_x_i8[s]);
-                    const auto* xsc = reinterpret_cast<const float*>(base + layout_.off_x_sc[s]);
-                    auto*       yh  = reinterpret_cast<uint16_t*>(base + layout_.off_y_f16[s]);
-                    ok = cuda_eng_.run_layer_i8_out_f16(l, M, xi8, xsc, yh, nullptr, /*sc_row_major=*/true);
-                } else if (mode == HeteroStepMode::I8RM_F16) {
-                    const auto* xi8 = reinterpret_cast<const int8_t*>(base + layout_.off_x_i8[s]);
-                    const auto* xsc = reinterpret_cast<const float*>(base + layout_.off_x_sc[s]);
-                    auto*       yh  = reinterpret_cast<uint16_t*>(base + layout_.off_y_f16[s]);
-                    ok = cuda_eng_.run_layer_i8_batched(l, M, xi8, xsc, /*sc_row_major=*/true, /*out_f16=*/true, yh);
-                } else if (mode == HeteroStepMode::I8RM_F32) {
-                    const auto* xi8 = reinterpret_cast<const int8_t*>(base + layout_.off_x_i8[s]);
-                    const auto* xsc = reinterpret_cast<const float*>(base + layout_.off_x_sc[s]);
-                    auto*       yf  = reinterpret_cast<float*>(base + layout_.off_y_f32[s]);
-                    ok = cuda_eng_.run_layer_i8_batched(l, M, xi8, xsc, /*sc_row_major=*/true, /*out_f16=*/false, yf);
-                } else {
-                    const auto* xf16 = reinterpret_cast<const uint16_t*>(base + layout_.off_x_f16[s]);
-                    auto*       yf   = reinterpret_cast<float*>(base + layout_.off_y_f32[s]);
-                    ok = cuda_eng_.run_layer_f16(l, M, xf16, yf);
-                }
+                const auto* xi8 = reinterpret_cast<const int8_t*>(base + layout_.off_x_i8[s]);
+                const auto* xsc = reinterpret_cast<const float*>(base + layout_.off_x_sc[s]);
+                const bool fp16 = mode == HeteroStepMode::I8_F16;
+                void* y = base + (fp16 ? layout_.off_y_f16[s] : layout_.off_y_f32[s]);
+                ok = cuda_eng_.run_layer_i8_batched(l, M, xi8, xsc, /*sc_row_major=*/true, fp16, y);
                 auto tn1 = std::chrono::steady_clock::now();
                 total_nv_ms_ += std::chrono::duration<double, std::milli>(tn1 - tn0).count();
                 ++total_layers_run_;
@@ -500,9 +508,7 @@ private:
                 if (!ok) {
                     std::cerr << "[FAIL] Hetero2Gpu RTX 3060 execution failed at layer " << l << "\n";
                     // Unblock RX 7800 XT WAIT_REG_MEM so it doesn't hang before exit
-                    for (uint32_t k = l; k < L; ++k) {
-                        __atomic_store_n(&sync_->out_ready[k].seq, 1u, __ATOMIC_RELEASE);
-                    }
+                    sync_->release_remaining(l, L);
                     break;
                 }
 
@@ -524,6 +530,7 @@ private:
     cuda_ffn::CudaFfnEngine cuda_eng_{};
 
     uint32_t num_layers_{0};
+    int32_t  max_rows_{0};
     int32_t  H_{0};
     int32_t  I_nv_{0};
     bool     active_{false};

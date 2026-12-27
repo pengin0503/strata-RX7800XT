@@ -867,11 +867,20 @@ int main(int argc, char** argv) {
         if (sk == 2u) return packed ? k_post_f16_i8_sk2 : k_post_f16_sk2;
         return packed ? k_post_f16_i8 : k_post_f16_sk1;
     };
-    const auto* k_post_f16_i8_h1  = reg.find("59post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernelILi1E");
-    const auto* k_post_f16_i8_h2  = reg.find("59post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernelILi2E");
-    const auto* k_post_f16_i8_h4  = reg.find("59post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernelILi4E");
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+    const auto* k_post_f16_i8_h1  = reg.find("59post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernelILi1ELb1E");
+    const auto* k_post_f16_i8_h2  = reg.find("59post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernelILi2ELb1E");
+    const auto* k_post_f16_i8_h4  = reg.find("59post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernelILi4ELb1E");
+    const auto* k_post_f16_h1  = reg.find("59post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernelILi1ELb0E");
+    const auto* k_post_f16_h2  = reg.find("59post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernelILi2ELb0E");
+    const auto* k_post_f16_h4  = reg.find("59post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernelILi4ELb0E");
     const auto* k_post_b_f16_h    = reg.find("49post_norm_res_next_norm_batched_f16_hetero_kernel");
-    (void)k_post_f16_i8_h1; (void)k_post_f16_i8_h2; (void)k_post_f16_i8_h4; (void)k_post_b_f16_h;
+    const auto hetero_post_kernel = [&](bool packed, uint32_t sk = 1u) {
+        if (sk == 4u) return packed ? k_post_f16_i8_h4 : k_post_f16_h4;
+        if (sk == 2u) return packed ? k_post_f16_i8_h2 : k_post_f16_h2;
+        return packed ? k_post_f16_i8_h1 : k_post_f16_h1;
+    };
+#endif
     const auto* k_quant_i8    = reg.find("40glimmer_quantize_f16_to_i8_packed_kernel");
     const auto* k_gemv_xxs_single    = reg.find("33glimmer_gemv_tile16_iq3_i8_kernelILb1ELb0ELi1ELi1E");
     const auto* k_gemv_xxs_p_single  = reg.find("33glimmer_gemv_tile16_iq3_i8_kernelILb1ELb1ELi1ELi1E");
@@ -1092,7 +1101,8 @@ int main(int argc, char** argv) {
 #ifdef STRATA_KFD_HAS_CUDA_SM86
     hetero::Hetero2GpuRuntime hetero_rt{};
     if (gpu2_cuda) {
-        if (!k_post_f16_i8_h1 || !k_post_f16_i8_h2 || !k_post_f16_i8_h4 || !k_post_b_f16_h) {
+        if (!k_post_f16_i8_h1 || !k_post_f16_i8_h2 || !k_post_f16_i8_h4 ||
+            !k_post_f16_h1 || !k_post_f16_h2 || !k_post_f16_h4 || !k_post_b_f16_h) {
             std::cerr << "[FAIL] --gpu2 cuda requires rebuilt glimmer_hsaco_offline with hetero post-norm kernels\n";
             return 1;
         }
@@ -1178,7 +1188,6 @@ int main(int argc, char** argv) {
 #endif
     const bool hetero_on = hetero_plan.enabled;
     const int32_t I_amd  = hetero_on ? hetero_plan.I_amd : I;
-    std::vector<uint8_t> tmp_fd_amd, tmp_fd_nv;
 
     for (uint32_t l = 0; l < L; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
@@ -1207,14 +1216,16 @@ int main(int argc, char** argv) {
         const uint64_t sz_fu_amd = hetero_on ? (static_cast<uint64_t>(I_amd) * static_cast<uint64_t>(H / 256) * hetero::ggml_raw_block_bytes(qt_fu)) : t_fu->byte_size;
         const uint64_t sz_fd_amd = hetero_on ? (static_cast<uint64_t>(H) * static_cast<uint64_t>(I_amd / 256) * hetero::ggml_raw_block_bytes(qt_fd)) : t_fd->byte_size;
 
-        const void* ptr_fd_amd = t_fd->host_ptr;
+        const auto* fd_raw = static_cast<const uint8_t*>(t_fd->host_ptr);
 #ifdef STRATA_KFD_HAS_CUDA_SM86
         if (hetero_on) {
-            if (!hetero::slice_ffn_down_raw(static_cast<const uint8_t*>(t_fd->host_ptr), qt_fd, H, I, I_amd, tmp_fd_amd, tmp_fd_nv)) {
-                std::cerr << "[FAIL] ffn_down slice failed at layer " << l << "\n";
+            // Check complete payloads before any split pointer arithmetic.
+            if (!hetero::valid_split_weight(t_fg->dims, t_fg->byte_size, qt_fg, I, H) ||
+                !hetero::valid_split_weight(t_fu->dims, t_fu->byte_size, qt_fu, I, H) ||
+                !hetero::valid_split_weight(t_fd->dims, t_fd->byte_size, qt_fd, H, I)) {
+                std::cerr << "[FAIL] Incompatible FFN split weights at layer " << l << "\n";
                 return 1;
             }
-            ptr_fd_amd = tmp_fd_amd.data();
             cuda_ffn::LayerUploadDesc udesc{};
             udesc.layer_idx  = l;
             udesc.qt_gate    = qt_fg;
@@ -1224,8 +1235,9 @@ int main(int argc, char** argv) {
             udesc.bytes_gate = t_fg->byte_size - sz_fg_amd;
             udesc.raw_up     = static_cast<const uint8_t*>(t_fu->host_ptr) + sz_fu_amd;
             udesc.bytes_up   = t_fu->byte_size - sz_fu_amd;
-            udesc.raw_down   = tmp_fd_nv.data();
-            udesc.bytes_down = tmp_fd_nv.size();
+            udesc.raw_down   = fd_raw + sz_fd_amd / H;
+            udesc.bytes_down = t_fd->byte_size - sz_fd_amd;
+            udesc.down_stride = t_fd->byte_size / H;
             std::string uerr;
             if (!hetero_rt.upload_layer(udesc, &uerr)) {
                 std::cerr << "[FAIL] RTX 3060 upload layer " << l << ": " << uerr << "\n";
@@ -1255,12 +1267,19 @@ int main(int argc, char** argv) {
         auto copy_t = [&](uint64_t o, const loader::LoadedTensorView* tv) -> bool {
             return staging.upload_tensor(tv->host_ptr, slab->gpu_va + o, tv->byte_size);
         };
+        auto upload_down = [&] {
+            const auto dst = slab->gpu_va + o_fd;
+            if (!hetero_on) return staging.upload_tensor(fd_raw, dst, sz_fd_amd);
+            return hetero::upload_weight_rows(
+                [&](const uint8_t* src, uint64_t va, uint64_t n) { return staging.upload_tensor(src, va, n); },
+                fd_raw, dst, H, sz_fd_amd / H, t_fd->byte_size / H);
+        };
         if (!copy_t(o_an, t_an) || !copy_t(o_pan, t_pan) || !copy_t(o_fn, t_fn) || !copy_t(o_pfn, t_pfn) ||
             !copy_t(o_qn, t_qn) || !copy_t(o_kn, t_kn) ||
             !copy_t(o_q, t_q) || !copy_t(o_k, t_k) || !copy_t(o_v, t_v) || !copy_t(o_g, t_g) || !copy_t(o_o, t_o) ||
             !staging.upload_tensor(t_fg->host_ptr, slab->gpu_va + o_fg, sz_fg_amd) ||
             !staging.upload_tensor(t_fu->host_ptr, slab->gpu_va + o_fu, sz_fu_amd) ||
-            !staging.upload_tensor(ptr_fd_amd, slab->gpu_va + o_fd, sz_fd_amd)) {
+            !upload_down()) {
             std::cerr << "[FAIL] SDMA upload failed at layer " << l << "\n";
             return 1;
         }
@@ -1284,8 +1303,6 @@ int main(int argc, char** argv) {
 
         total_weight_bytes += slab->size;
     }
-    tmp_fd_amd.clear(); tmp_fd_amd.shrink_to_fit();
-    tmp_fd_nv.clear();  tmp_fd_nv.shrink_to_fit();
 #ifdef STRATA_KFD_HAS_CUDA_SM86
     if (hetero_on) {
         std::string serr;
@@ -1987,7 +2004,8 @@ int main(int argc, char** argv) {
 #ifdef STRATA_KFD_HAS_CUDA_SM86
             if (hetero_on) {
                 if (!HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_post_f16_i8_h1, rows, 1u, 1u, 1024u, 1u, 1u,
+                    ib, arena, drv, *hetero_post_kernel(lv.ffn_uses_i8()),
+                    rows, 1u, 1u, 1024u, 1u, 1u,
                     hetero::PostNormResNextNormF16I8HeteroArgs{
                         d_x->gpu_va, d_proj_out->gpu_va, 0ull, 0ull, lv.post_attn_norm, lv.ffn_norm,
                         0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
@@ -2045,7 +2063,8 @@ int main(int argc, char** argv) {
             if (hetero_on) {
                 hetero::emit_pm4_wait_ffn_out_ready(ib, hetero_rt.gtt_base_va(), l);
                 if (!HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_post_f16_i8_h1, rows, 1u, 1u, 1024u, 1u, 1u,
+                    ib, arena, drv, *hetero_post_kernel(l + 1u < L && layers[l + 1u].attention_uses_i8()),
+                    rows, 1u, 1u, 1024u, 1u, 1u,
                     hetero::PostNormResNextNormF16I8HeteroArgs{
                         d_x->gpu_va, d_proj_out->gpu_va, hetero_rt.y_f32_va(l), 0ull,
                         lv.post_ffw_norm, next_norm_va,
@@ -2867,7 +2886,7 @@ int main(int argc, char** argv) {
         const uint64_t ffn_norm_f16_va = ffn_needs_f16 ? d_xf16->gpu_va : 0ull;
 #ifdef STRATA_KFD_HAS_CUDA_SM86
         if (hetero_on) {
-            const auto* k_post_o_h = (sk_o == 4u) ? k_post_f16_i8_h4 : ((sk_o == 2u) ? k_post_f16_i8_h2 : k_post_f16_i8_h1);
+            const auto* k_post_o_h = hetero_post_kernel(lv.ffn_uses_i8(), sk_o);
             if (!HsacoRegistry::emit_kernel(
                 cur_ib, arena, drv, *k_post_o_h, verify_mu, 1u, 1u, 1024u, 1u, 1u,
                 hetero::PostNormResNextNormF16I8HeteroArgs{
@@ -2955,7 +2974,7 @@ int main(int argc, char** argv) {
             hetero::emit_pm4_wait_ffn_out_ready(cur_ib, hetero_rt.gtt_base_va(), l);
             const uint32_t ps_nv_wait = prof_mark(cur_ib);
             prof_rec("hetero_wait_nv", ps_dn1, ps_nv_wait);
-            const auto* k_post_dn_h = (sk_down == 4u) ? k_post_f16_i8_h4 : ((sk_down == 2u) ? k_post_f16_i8_h2 : k_post_f16_i8_h1);
+            const auto* k_post_dn_h = hetero_post_kernel(l + 1u < L && layers[l + 1u].attention_uses_i8(), sk_down);
             const uint64_t ext_f32 = hetero_plan.verify_fp16_d2h ? 0ull : hetero_rt.y_f32_va(l);
             const uint64_t ext_f16 = hetero_plan.verify_fp16_d2h ? hetero_rt.y_f16_va(l) : 0ull;
             if (!HsacoRegistry::emit_kernel(
@@ -3125,10 +3144,14 @@ int main(int argc, char** argv) {
     };
     auto hetero_arm = [&](hetero::HeteroStepMode mode, int32_t M, uint32_t n_layers) {
 #ifdef STRATA_KFD_HAS_CUDA_SM86
-        if (hetero_on) hetero_rt.arm_step(mode, M, n_layers);
+        if (hetero_on && !hetero_rt.arm_step(mode, M, n_layers)) {
+            std::cerr << "[FAIL] Cannot arm 2-GPU relay. Check the previous step and batch size.\n";
+            return false;
+        }
 #else
         (void)mode; (void)M; (void)n_layers;
 #endif
+        return true;
     };
     auto hetero_wait = [&]() -> bool {
 #ifdef STRATA_KFD_HAS_CUDA_SM86
@@ -3145,7 +3168,7 @@ int main(int argc, char** argv) {
         slot->pos      = pos;
         std::atomic_thread_fence(std::memory_order_release);
         const uint32_t target = ++step_seq;
-        hetero_arm(hetero::HeteroStepMode::I8_F32, 1, logits ? L : (L - 1u));
+        if (!hetero_arm(hetero::HeteroStepMode::I8_F32, 1, logits ? L : (L - 1u))) return -1;
         cq_ring.submit_ib_step(logits ? ib : kv1, fence_va, target, /*send_irq=*/false);
         if (!spin_wait_gtt_seq(&slot->seq_verify_done, target, 500'000'000u) || !hetero_wait()) {
             std::cerr << "[FAIL] Step timeout at pos=" << pos << "\n";
@@ -3306,10 +3329,8 @@ int main(int argc, char** argv) {
                     tile == 16 ? row_ib : tail_ib;
                 const auto t_tile0 = profile_pf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 const bool tile_uses_wmma_pf = (tile >= 64 && has_wmma_pf_kernels);
-                const auto pf_hetero_mode = tile_uses_wmma_pf
-                    ? (hetero_plan.verify_fp16_d2h ? hetero::HeteroStepMode::I8RM_F16 : hetero::HeteroStepMode::I8RM_F32)
-                    : hetero::HeteroStepMode::I8_F32;
-                hetero_arm(pf_hetero_mode, tile, last ? L : (L - 1u));
+                const auto pf_hetero_mode = tile_uses_wmma_pf ? verify_hetero_mode : hetero::HeteroStepMode::I8_F32;
+                if (!hetero_arm(pf_hetero_mode, tile, last ? L : (L - 1u))) return out;
                 cq_ring.submit_ib_step(stream, tap_fva, ++tap_seq, false);
                 const auto ctx = (project && tile <= 16) ? df2_engine.launch_prefill_rows_async(tap_seq, pos, 0) : 0u;
                 if (!spin_wait_gtt_seq(&slot->seq_tap_done, tap_seq, 500'000'000u) ||
@@ -3388,7 +3409,7 @@ int main(int argc, char** argv) {
                 }
                 slot->pos = pos;
                 std::atomic_thread_fence(std::memory_order_release);
-                hetero_arm(verify_hetero_mode, verify_m, last ? L : (L - 1u));
+                if (!hetero_arm(verify_hetero_mode, verify_m, last ? L : (L - 1u))) return out;
                 if (!cq_ring.submit_ib_pair_step(
                     ib_pre, tap_fva, ++tap_seq, false,
                     last ? ib_post : kv16_post, fence_va, ++step_seq, true)) {
@@ -3571,7 +3592,7 @@ int main(int argc, char** argv) {
                 const uint32_t t_tap = ++tap_seq;
                 const uint32_t t_ver = ++step_seq;
                 auto tv0 = std::chrono::steady_clock::now();
-                hetero_arm(verify_hetero_mode, verify_m, L);
+                if (!hetero_arm(verify_hetero_mode, verify_m, L)) return out;
                 if (!cq_ring.submit_ib_pair_step(
                     ib_pre, tap_fva, t_tap, /*flush_gl2_a=*/false,
                     ib_post, fence_va, t_ver, /*flush_gl2_b=*/true)) {
@@ -3971,7 +3992,7 @@ int main(int argc, char** argv) {
                 const uint32_t t_tap = ++tap_seq;
                 const uint32_t t_ver = ++step_seq;
                 auto tv0 = std::chrono::steady_clock::now();
-                hetero_arm(verify_hetero_mode, verify_m, L);
+                if (!hetero_arm(verify_hetero_mode, verify_m, L)) return -1.0;
                 if (!cq_ring.submit_ib_pair_step(
                     ib_pre, tap_fva, t_tap, /*flush_gl2_a=*/false,
                     ib_post, fence_va, t_ver, /*flush_gl2_b=*/true)) return -1.0;

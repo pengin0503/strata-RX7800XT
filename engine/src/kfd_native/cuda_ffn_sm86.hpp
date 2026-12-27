@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 namespace strata::kfd::cuda_ffn {
@@ -54,7 +55,16 @@ struct LayerUploadDesc {
     uint64_t       bytes_up{0};
     const uint8_t* raw_down{nullptr};
     uint64_t       bytes_down{0};
+    // Zero for an already packed slice. Otherwise raw_down starts at the
+    // first NV block in row 0 of the original mapped GGUF tensor.
+    uint64_t       down_stride{0};
 };
+
+inline void copy_weight_rows(uint8_t* dst, const uint8_t* src, uint64_t rows,
+                             uint64_t row_bytes, uint64_t stride) noexcept {
+    for (uint64_t r = 0; r < rows; ++r)
+        std::memcpy(dst + r * row_bytes, src + r * stride, row_bytes);
+}
 
 struct LayerTimingStats {
     double h2d_ms{0.0};

@@ -8,6 +8,7 @@
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_model_contract.hpp"
 #include "kfd_hetero_2gpu.hpp"
+#include "cuda_ffn_relay.hpp"
 #include "kfd_sdma_pipeline.hpp"
 #include "pm4_ib_engine.hpp"
 #include "sdma_v6_engine.hpp"
@@ -554,7 +555,86 @@ static void test_ffn_down_inputs() {
     }
 }
 
+static void test_hetero_relay() {
+    using namespace cuda_ffn;
+    hetero::GttHeteroSyncBlock sync{};
+    sync.release_remaining(3, 51);
+    for (int i = 0; i < 52; ++i) {
+        KFD_CHECK(sync.in_ready[i].seq == 0);
+        KFD_CHECK(sync.out_ready[i].seq == (i >= 3 && i < 51 ? 1u : 0u));
+    }
+    constexpr int h = 6656, blocks = h / 32;
+    for (int m : {1, 8, 16, 32, 64, 65, 113, 128, 512}) {
+        std::vector<int8_t> x(m * h);
+        std::vector<float> rm(m * blocks), bm(m * blocks);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = static_cast<int8_t>(i * 17 + i / h);
+        for (int r = 0; r < m; ++r)
+            for (int b = 0; b < blocks; ++b)
+                rm[r * blocks + b] = bm[b * m + r] = static_cast<float>(r * blocks + b + 1);
+        for (int start = 0; start < m; start += 64) {
+            const int mc = std::min(64, m - start);
+            const I8RelayChunk chunk{mc, h};
+            KFD_CHECK(chunk.bytes() == static_cast<size_t>(mc) * (h + blocks * 4));
+            for (bool row_major : {false, true}) {
+                for (auto [g, u] : {std::pair{12u, 13u}, {14u, 12u}, {18u, 21u}, {12u, 21u}, {18u, 13u}}) {
+                    std::vector<int8_t> buf(chunk.bytes() + 32, -1);
+                    const auto keep_rows = chunk.stage(buf.data(), x.data(), row_major ? rm.data() : bm.data(),
+                                                       m, start, row_major, g, u);
+                    KFD_CHECK(keep_rows == (row_major && g <= 14 && u <= 14));
+                    KFD_CHECK(!std::memcmp(buf.data(), x.data() + start * h, mc * h));
+                    const float* sc = chunk.scales(buf.data());
+                    KFD_CHECK((reinterpret_cast<uintptr_t>(sc) & 3u) == 0);
+                    for (int r = 0; r < mc; ++r)
+                        for (int b = 0; b < blocks; ++b)
+                            KFD_CHECK(sc[keep_rows ? r * blocks + b : b * mc + r] == bm[b * m + start + r]);
+                    for (size_t i = chunk.bytes(); i < buf.size(); ++i) KFD_CHECK(buf[i] == -1);
+                }
+            }
+        }
+    }
+    for (int pf : {16, 64, 512}) {
+        const auto layout = hetero::HeteroGttLayout::compute(h, 32, pf);
+        const uint64_t rows = std::max(32, pf);
+        for (int s = 0; s < 2; ++s) {
+            KFD_CHECK(layout.off_x_i8[s] + rows * h <= layout.off_x_sc[s]);
+            KFD_CHECK(layout.off_x_sc[s] + rows * blocks * sizeof(float) <= layout.off_y_f32[s]);
+            KFD_CHECK(layout.off_y_f16[s] == layout.off_y_f32[s]);
+            KFD_CHECK(layout.off_y_f32[s] + rows * h * sizeof(float) <=
+                      (s ? layout.total_bytes : layout.off_x_i8[1]));
+        }
+    }
+}
+
+static void test_split_upload() {
+    using namespace hetero;
+    constexpr uint64_t dims[] = {1024, 8};
+    constexpr uint64_t transposed[] = {8, 1024};
+    for (auto qt : {12u, 13u, 14u, 18u, 21u}) {
+        const auto block = ggml_raw_block_bytes(qt);
+        const auto bytes = block * 4 * 8;
+        KFD_CHECK(valid_split_weight(dims, bytes, qt, 8, 1024));
+        KFD_CHECK(!valid_split_weight(dims, bytes - block, qt, 8, 1024));
+        KFD_CHECK(!valid_split_weight(transposed, bytes, qt, 8, 1024));
+        std::vector<uint8_t> raw(bytes), amd, nv;
+        for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<uint8_t>(i * 13);
+        KFD_CHECK(slice_ffn_down_raw(raw.data(), qt, 8, 1024, 768, amd, nv));
+        std::vector<uint8_t> part(nv.size());
+        cuda_ffn::copy_weight_rows(part.data(), raw.data() + 3 * block, 8, block, 4 * block);
+        KFD_CHECK(part == nv);
+        std::vector<uint8_t> staged;
+        auto upload = [&](const uint8_t* data, uint64_t offset, uint64_t n) {
+            KFD_CHECK(offset == staged.size());
+            staged.insert(staged.end(), data, data + n);
+            return true;
+        };
+        KFD_CHECK(upload_weight_rows(upload, raw.data(), 0, 8, 3 * block, 4 * block));
+        KFD_CHECK(staged == amd);
+    }
+}
+
 int main() {
+    test_split_upload();
+    test_hetero_relay();
     test_board_vram_budget();
     test_ffn_down_inputs();
     test_prompt_ring();

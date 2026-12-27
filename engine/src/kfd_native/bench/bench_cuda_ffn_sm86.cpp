@@ -5,17 +5,20 @@
 // REAL weights sliced from Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf.
 
 #include "cuda_ffn_sm86.hpp"
+#include "kfd_hetero_2gpu.hpp"
 #include "glimmer_config.hpp"
 #include "glimmer_weight_loader.hpp"
 
 #include "strata/quant/strata-quant-common.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -282,6 +285,10 @@ int main(int argc, char** argv) {
     constexpr int32_t H = GlimmerConfig::kHiddenSize;       // 6656
     constexpr int32_t I = GlimmerConfig::kIntermediateSize; // 19968
     const int32_t nb_total = I / 256;                       // 78
+    if (split_blocks < 1 || split_blocks > nb_total - 4) {
+        std::cerr << "[FAIL] --split-blocks must leave at least four blocks on AMD\n";
+        return 1;
+    }
     const int32_t I_nv     = split_blocks * 256;
     const int32_t I_amd    = I - I_nv;
     const int32_t nb_amd   = I_amd / 256;
@@ -289,17 +296,24 @@ int main(int argc, char** argv) {
               << " (" << (100.0 * I_amd / I) << "%) | I_nv=" << I_nv
               << " (" << (100.0 * I_nv / I) << "%)\n";
 
-    // Pick 4 representative real layers covering all 4 ffn_down quant types + IQ3_XXS/IQ3_S GU combos
+    // Equal Down types can have different Gate/Up input layouts.
     std::vector<uint32_t> rep_layers;
-    bool seen_d[32]{};
+    std::set<std::array<uint32_t, 3>> seen;
     for (uint32_t l = 0; l < 52; ++l) {
-        const auto* td = wmap.find("blk." + std::to_string(l) + ".ffn_down.weight");
-        if (!td) continue;
-        const uint32_t qt = static_cast<uint32_t>(td->ggml_type);
-        if (qt < 32 && !seen_d[qt]) {
-            seen_d[qt] = true;
-            rep_layers.push_back(l);
+        const std::string prefix = "blk." + std::to_string(l) + ".ffn_";
+        const auto* g = wmap.find(prefix + "gate.weight");
+        const auto* u = wmap.find(prefix + "up.weight");
+        const auto* d = wmap.find(prefix + "down.weight");
+        using strata::kfd::hetero::valid_split_weight;
+        if (!g || !u || !d ||
+            !valid_split_weight(g->dims, g->byte_size, static_cast<uint32_t>(g->ggml_type), I, H) ||
+            !valid_split_weight(u->dims, u->byte_size, static_cast<uint32_t>(u->ggml_type), I, H) ||
+            !valid_split_weight(d->dims, d->byte_size, static_cast<uint32_t>(d->ggml_type), H, I)) {
+            std::cerr << "[FAIL] Missing or incompatible FFN tensor at layer " << l << "\n";
+            return 1;
         }
+        if (seen.insert({static_cast<uint32_t>(g->ggml_type), static_cast<uint32_t>(u->ggml_type),
+                         static_cast<uint32_t>(d->ggml_type)}).second) rep_layers.push_back(l);
     }
 
     CudaFfnEngine eng;
@@ -344,7 +358,11 @@ int main(int argc, char** argv) {
         desc.qt_down    = qd;
         desc.raw_gate   = ptr_g; desc.bytes_gate = b_g;
         desc.raw_up     = ptr_u; desc.bytes_up   = b_u;
-        desc.raw_down   = d_nv.data(); desc.bytes_down = d_nv.size();
+        // Exercise the same strided GGUF upload as the relay. The CPU oracle
+        // keeps an independent packed copy in d_nv.
+        desc.raw_down = static_cast<const uint8_t*>(td->host_ptr) + nb_amd * raw_block_bytes(qd);
+        desc.bytes_down = d_nv.size();
+        desc.down_stride = td->byte_size / H;
 
         if (!eng.upload_layer(desc, &err)) {
             std::cerr << "[FAIL] upload layer " << l << ": " << err << "\n";
@@ -427,6 +445,44 @@ int main(int argc, char** argv) {
         }
     }
 
+    auto row_scales = [](const std::vector<float>& scales, int M) {
+        std::vector<float> result(scales.size());
+        for (int r = 0; r < M; ++r)
+            for (int b = 0; b < H / 32; ++b) result[r * (H / 32) + b] = scales[b * M + r];
+        return result;
+    };
+
+    // Compare production row-major staging with synchronous pinned transfers
+    // for the same chunks. Cover both slots, odd tails, reuse and final drain.
+    for (int M : {1, 16, 32, 64, 65, 145, 512}) {
+        std::vector<int8_t> x;
+        std::vector<float> sc;
+        std::vector<uint16_t> xf16;
+        make_inputs(M, x, sc, xf16);
+        const auto rm = row_scales(sc, M);
+        for (uint32_t idx = 0; idx < saved.size(); ++idx) {
+            for (bool fp16 : {false, true}) {
+                const size_t row_bytes = H * (fp16 ? sizeof(uint16_t) : sizeof(float));
+                std::vector<uint8_t> out(M * row_bytes);
+                if (!eng.run_layer_i8_batched(idx, M, x.data(), rm.data(), true, fp16, out.data())) return 1;
+                for (int first = 0; first < M; first += 64) {
+                    const int rows = std::min(64, M - first);
+                    std::memcpy(eng.pinned_x_i8(), x.data() + first * H, rows * H);
+                    for (int b = 0; b < H / 32; ++b)
+                        std::memcpy(eng.pinned_x_sc() + b * rows, sc.data() + b * M + first, rows * sizeof(float));
+                    if (!eng.run_layer_i8_pinned(idx, rows, fp16)) return 1;
+                    const void* ref = fp16 ? static_cast<void*>(eng.pinned_y_f16()) : eng.pinned_y_f32();
+                    if (std::memcmp(out.data() + first * row_bytes, ref, rows * row_bytes)) {
+                        std::cerr << "[FAIL] Relay mismatch layer=" << saved[idx].orig_l << " M=" << M
+                                  << " first=" << first << " fp16=" << fp16 << "\n";
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "[PASS] Row-major relay matched pinned FP16 and FP32 outputs byte-for-byte\n";
+
     // 2. Real RTX 3060 Hardware Bandwidth & Per-Layer Latency Benchmark!
     std::cout << "\n=== 2. REAL RTX 3060 HARDWARE TIMING (PER LAYER, 20-ITER AVG) ===\n";
     for (int M : {1, 16, 32, 64}) {
@@ -434,17 +490,19 @@ int main(int argc, char** argv) {
         make_inputs(M, xi8, xsc, xf16);
         std::vector<float> y_f32(static_cast<size_t>(M) * H, 0.0f);
         std::vector<uint16_t> y_f16(static_cast<size_t>(M) * H, 0u);
+        const auto rm = row_scales(xsc, M);
 
         for (uint32_t idx = 0; idx < saved.size(); ++idx) {
             const auto& s = saved[idx];
             // Warmup
-            for (int w = 0; w < 5; ++w) eng.run_layer_i8(idx, M, xi8.data(), xsc.data(), y_f32.data());
+            for (int w = 0; w < 5; ++w)
+                if (!eng.run_layer_i8(idx, M, xi8.data(), rm.data(), y_f32.data(), nullptr, true)) return 1;
 
             constexpr int kIters = 20;
             LayerTimingStats acc32{};
             for (int it = 0; it < kIters; ++it) {
                 LayerTimingStats st{};
-                eng.run_layer_i8(idx, M, xi8.data(), xsc.data(), y_f32.data(), &st);
+                if (!eng.run_layer_i8(idx, M, xi8.data(), rm.data(), y_f32.data(), &st, true)) return 1;
                 acc32.h2d_ms += st.h2d_ms; acc32.gu_ms += st.gu_ms; acc32.down_ms += st.down_ms;
                 acc32.compute_ms += st.compute_ms; acc32.d2h_ms += st.d2h_ms; acc32.total_ms += st.total_ms;
             }
@@ -459,7 +517,7 @@ int main(int argc, char** argv) {
             LayerTimingStats acc16{};
             for (int it = 0; it < kIters; ++it) {
                 LayerTimingStats st{};
-                eng.run_layer_i8_out_f16(idx, M, xi8.data(), xsc.data(), y_f16.data(), &st);
+                if (!eng.run_layer_i8_out_f16(idx, M, xi8.data(), rm.data(), y_f16.data(), &st, true)) return 1;
                 acc16.h2d_ms += st.h2d_ms; acc16.compute_ms += st.compute_ms;
                 acc16.d2h_ms += st.d2h_ms; acc16.total_ms += st.total_ms;
             }
@@ -478,6 +536,29 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Events on individual streams overlap. Use complete host-to-host latency
+    // for the eight-chunk prefill, including staging and draining both slots.
+    std::cout << "\n=== 3. PF512 RELAY (PER LAYER, 9-ITER MEDIAN) ===\n";
+    constexpr int rows = 512;
+    std::vector<int8_t> x;
+    std::vector<float> sc;
+    std::vector<uint16_t> xf16;
+    make_inputs(rows, x, sc, xf16);
+    const auto rm = row_scales(sc, rows);
+    std::vector<float> y(rows * H);
+    for (uint32_t idx = 0; idx < saved.size(); ++idx) {
+        for (bool fp16 : {false, true}) {
+            std::array<double, 9> wall{};
+            for (int it = -2; it < static_cast<int>(wall.size()); ++it) {
+                LayerTimingStats stats{};
+                if (!eng.run_layer_i8_batched(idx, rows, x.data(), rm.data(), true, fp16, y.data(), &stats)) return 1;
+                if (it >= 0) wall[it] = stats.total_ms;
+            }
+            std::sort(wall.begin(), wall.end());
+            std::cout << "  M=512 blk." << saved[idx].orig_l << (fp16 ? " FP16" : " FP32")
+                      << " wall=" << std::fixed << std::setprecision(3) << wall[wall.size() / 2] << " ms\n";
+        }
+    }
     std::cout << "\n[PASS] bench_cuda_ffn_sm86 complete\n";
     return 0;
 }

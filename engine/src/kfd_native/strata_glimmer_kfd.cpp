@@ -1379,7 +1379,7 @@ int main(int argc, char** argv) {
     }
     total_weight_bytes += out_norm_buf->size + out_w_buf->size;
 
-    // 5. Allocate KV caches (FP16 for both SWA [ar=2048] and Global [ctx_len])
+    // 5. Plan KV caches. Defer allocation until the weight repack has finished.
     if (kv_2bit) {
         std::cout << "  Global KV budget=" << KvLayout::bytes_for(ctx_len)
                   << " fp16_rows=" << glob_fp16_cap << " compressed=" << cold << "\n";
@@ -1392,21 +1392,6 @@ int main(int argc, char** argv) {
         const uint64_t per = GlimmerConfig::is_global_layer(l) ? glob_kv_bytes : swa_kv_bytes;
         total_kv_bytes += abi::align_up(per, 256ull) * 2ull;
     }
-    auto kv_slab = drv.alloc_buffer(MemoryDomain::VramData, total_kv_bytes, false);
-    if (!kv_slab) {
-        std::cerr << "[FAIL] KV cache VRAM alloc failed (" << (total_kv_bytes >> 20) << " MiB)\n";
-        return 1;
-    }
-    {
-        uint64_t ko = 0;
-        for (uint32_t l = 0; l < L; ++l) {
-            if (cold && GlimmerConfig::is_global_layer(l)) continue;
-            const uint64_t per = abi::align_up(GlimmerConfig::is_global_layer(l) ? glob_kv_bytes : swa_kv_bytes, 256ull);
-            layers[l].k_cache = kv_slab->gpu_va + ko; ko += per;
-            layers[l].v_cache = kv_slab->gpu_va + ko; ko += per;
-        }
-    }
-
     kv2bit::GlobalKvPool2BitLayout kv2bit_layout{};
     KfdBuffer kv2bit_slab{};
     GlobalKv2BitSlabSpec kv2bit_spec{
@@ -1653,7 +1638,24 @@ int main(int argc, char** argv) {
               << " stalls=" << sdma_snap.ring_stalls
               << " peak_staging=" << (sdma_snap.peak_staging_bytes >> 20) << " MiB\n";
 
-    // Allocate context-sized 2-bit Global KV slab AFTER tmp_rp (~90 MiB) is freed so peak VRAM stays <= 15,872 MiB!
+    // Neither target nor draft weight repacking uses the target KV addresses.
+    // Allocate both caches after releasing kRepackBytes, before any attention
+    // dispatch or StaticIB captures the layer pointers.
+    auto kv_slab = drv.alloc_buffer(MemoryDomain::VramData, total_kv_bytes, false);
+    if (!kv_slab) {
+        std::cerr << "[FAIL] KV cache VRAM alloc failed (" << (total_kv_bytes >> 20) << " MiB)\n";
+        return 1;
+    }
+    {
+        uint64_t ko = 0;
+        for (uint32_t l = 0; l < L; ++l) {
+            if (cold && GlimmerConfig::is_global_layer(l)) continue;
+            const uint64_t per = abi::align_up(GlimmerConfig::is_global_layer(l) ? glob_kv_bytes : swa_kv_bytes, 256ull);
+            layers[l].k_cache = kv_slab->gpu_va + ko; ko += per;
+            layers[l].v_cache = kv_slab->gpu_va + ko; ko += per;
+        }
+    }
+
     if (cold) {
         auto s_res = drv.alloc_buffer(MemoryDomain::VramData, kv2bit_spec.slab_bytes, false);
         if (!s_res) {

@@ -17,6 +17,7 @@
 
 #include "cuda_ffn_sm86.hpp"
 #include "cuda_ffn_relay.hpp"
+#include "../glimmer/glimmer_q6k_bytes.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -710,7 +711,8 @@ ffn_down_m1_q45k_kernel(
     if (k4 == 0) Y[row] = acc;
 }
 
-__global__ void __launch_bounds__(128, 4)
+// Keep the packed Q6 decode within the original seven-block register budget.
+__global__ void __launch_bounds__(128, 7)
 ffn_down_m1_q6k_kernel(
     const uint8_t* __restrict__ W,
     const uint16_t* __restrict__ Xf16,
@@ -757,10 +759,11 @@ ffn_down_m1_q6k_kernel(
                 const int o1 = o0 + 8;
 
                 auto accum4 = [&](int base_k, float ds, uint32_t qw, int lo_shift, int hi_shift) {
-                    const float q0 = static_cast<float>(static_cast<int>(((qw >> (0  + lo_shift)) & 0xFu) | (((hw >> (0  + hi_shift)) & 3u) << 4)) - 32);
-                    const float q1 = static_cast<float>(static_cast<int>(((qw >> (8  + lo_shift)) & 0xFu) | (((hw >> (8  + hi_shift)) & 3u) << 4)) - 32);
-                    const float q2 = static_cast<float>(static_cast<int>(((qw >> (16 + lo_shift)) & 0xFu) | (((hw >> (16 + hi_shift)) & 3u) << 4)) - 32);
-                    const float q3 = static_cast<float>(static_cast<int>(((qw >> (24 + lo_shift)) & 0xFu) | (((hw >> (24 + hi_shift)) & 3u) << 4)) - 32);
+                    const auto codes = strata::glimmer::unpack_q6k_bytes(qw, hw, lo_shift, hi_shift);
+                    const float q0 = static_cast<float>(static_cast<int8_t>(codes >> 0));
+                    const float q1 = static_cast<float>(static_cast<int8_t>(codes >> 8));
+                    const float q2 = static_cast<float>(static_cast<int8_t>(codes >> 16));
+                    const float q3 = static_cast<float>(static_cast<int8_t>(codes >> 24));
                     const float x0 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o0 + 0])));
                     const float x1 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o0 + 1])));
                     const float x2 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o1 + 0])));
@@ -1354,8 +1357,9 @@ ffn_down_mma_q45k_xor_kernel(
 
 // Q6_K Bank-Conflict-Free XOR Shared Memory + MT=1/2/4 Ampere FP16 MMA!
 // Replaces scalar ffn_gemm_q6k_raw_kernel for 25-50x faster M=16..64 Q6_K ffn_down on RTX 3060!
+// MT=1 can fit five blocks per SM on SM86. Bound the extra unpack temporaries.
 template <int MT>
-__global__ void __launch_bounds__(128, MT >= 4 ? 2 : 3)
+__global__ void __launch_bounds__(128, MT == 1 ? 5 : (MT >= 4 ? 2 : 3))
 ffn_down_mma_q6k_xor_kernel(
     const uint8_t* __restrict__ W,
     const uint16_t* __restrict__ Xf16,
@@ -1412,10 +1416,11 @@ ffn_down_mma_q6k_xor_kernel(
 
             auto mma_slice = [&](int c8_0, float ds, uint32_t qw, uint32_t hw, int lo_sh, int hi_sh) {
                 const int c8_1 = c8_0 + 1;
-                const float q0 = static_cast<float>(static_cast<int>(((qw >> (0  + lo_sh)) & 0xFu) | (((hw >> (0  + hi_sh)) & 3u) << 4)) - 32);
-                const float q1 = static_cast<float>(static_cast<int>(((qw >> (8  + lo_sh)) & 0xFu) | (((hw >> (8  + hi_sh)) & 3u) << 4)) - 32);
-                const float q2 = static_cast<float>(static_cast<int>(((qw >> (16 + lo_sh)) & 0xFu) | (((hw >> (16 + hi_sh)) & 3u) << 4)) - 32);
-                const float q3 = static_cast<float>(static_cast<int>(((qw >> (24 + lo_sh)) & 0xFu) | (((hw >> (24 + hi_sh)) & 3u) << 4)) - 32);
+                const auto codes = strata::glimmer::unpack_q6k_bytes(qw, hw, lo_sh, hi_sh);
+                const float q0 = static_cast<float>(static_cast<int8_t>(codes >> 0));
+                const float q1 = static_cast<float>(static_cast<int8_t>(codes >> 8));
+                const float q2 = static_cast<float>(static_cast<int8_t>(codes >> 16));
+                const float q3 = static_cast<float>(static_cast<int8_t>(codes >> 24));
                 const uint32_t b0 = pack_half2_u32(ds * q0, ds * q1);
                 const uint32_t b1 = pack_half2_u32(ds * q2, ds * q3);
 #pragma unroll

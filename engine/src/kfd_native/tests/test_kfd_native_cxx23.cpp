@@ -2,6 +2,7 @@
 #include "glimmer_kfd_pipeline.hpp"
 #include "kfd_tree.hpp"
 #include "../glimmer/glimmer_chat_template.hpp"
+#include "../glimmer/glimmer_q6k_bytes.hpp"
 #include "hsaco_elf_loader.hpp"
 #include "kfd_driver.hpp"
 #include "kfd_ioctl_abi.hpp"
@@ -533,6 +534,25 @@ static void test_board_vram_budget() {
     KFD_CHECK(plan(30).enabled && plan(30).split_blocks == 30);
 }
 
+static void test_q6k_bytes() {
+    // Walk every low/high byte combination with different neighbours.
+    // Each output byte must be a signed code in [-32, 31].
+    for (uint32_t i = 0; i < 65536; ++i) {
+        const auto lo = (i & 255u) * 0x01010101u ^ 0xb4ef008au;
+        const auto hi = (i >> 8) * 0x01010101u ^ 0xff02937cu;
+        for (unsigned group = 0; group < 4; ++group) {
+            const unsigned l = group < 2 ? 0 : 4;
+            const unsigned h = group * 2;
+            const auto packed = strata::glimmer::unpack_q6k_bytes(lo, hi, l, h);
+            for (unsigned k = 0; k < 32; k += 8) {
+                const int low = (lo >> (k + l)) & 15;
+                const int high = (hi >> (k + h)) & 3;
+                KFD_CHECK(static_cast<int8_t>(packed >> k) == low + 16 * high - 32);
+            }
+        }
+    }
+}
+
 static void test_ffn_down_inputs() {
     KFD_CHECK(!needs_iq3_input(12u, 13u));
     KFD_CHECK(!needs_iq3_input(12u, 13u, 14u, 12u));
@@ -720,6 +740,7 @@ int main() {
     test_split_upload();
     test_hetero_relay();
     test_board_vram_budget();
+    test_q6k_bytes();
     test_ffn_down_inputs();
     test_prompt_ring();
     using T = strata::glimmer::SpecialTokens;

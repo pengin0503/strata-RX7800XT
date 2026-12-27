@@ -1436,14 +1436,14 @@ void test_hetero_2gpu_q4km_quant_aware_split() {
     constexpr uint64_t kAmdCap       = 15872ull << 20;
     constexpr uint64_t kNvFree       = 12000ull << 20;
 
-    // Unconstrained speed balance for heavy Q4_K_M: k=21 (DFlash-2 FP16 D2H), k=20 (FP32 D2H), k=24 (M=1 AR)
+    // Unconstrained speed balance for heavy Q4_K_M: k=20 across Verify16/PF512/M=1 AR (post Q6_K PF128 + NT_STAGGER)
     const uint64_t light_ov = 4500ull << 20;
     const auto q4_fp16 = HeteroSplitPlan::compute(19968, 0u, true,  kQ4kmFfnBytes, light_ov, kAmdCap, kNvFree, true);
     const auto q4_fp32 = HeteroSplitPlan::compute(19968, 0u, true,  kQ4kmFfnBytes, light_ov, kAmdCap, kNvFree, false);
     const auto q4_ar   = HeteroSplitPlan::compute(19968, 0u, false, kQ4kmFfnBytes, light_ov, kAmdCap, kNvFree, true);
-    KFD_CHECK(q4_fp16.enabled && q4_fp16.split_blocks == 21u);
+    KFD_CHECK(q4_fp16.enabled && q4_fp16.split_blocks == 20u);
     KFD_CHECK(q4_fp32.enabled && q4_fp32.split_blocks == 20u);
-    KFD_CHECK(q4_ar.enabled   && q4_ar.split_blocks   == 24u);
+    KFD_CHECK(q4_ar.enabled   && q4_ar.split_blocks   == 20u);
 
     // Real Muse-Glimmer Q4_K_M (15.77 GiB = 16,148 MiB total, ~4,322 MiB non-FFN + 11,826 MiB FFN)
     // at 4K + DFlash-2 (1,825) + head_screen (502) + SWA (98) + 4K glob (52) + scratch (260) = 7,059 MiB non-FFN+overhead
@@ -1815,6 +1815,35 @@ void test_batch_jsonl_contract() {
     KFD_CHECK(j.find("\"hetero_amd_vram_mib\":15484.30") != std::string::npos);
     KFD_CHECK(j.find("\"output_text\":\"ok\\nline2\"") != std::string::npos);
 }
+
+// 31. DFlash-2 Q8_0 selector codebook exact FP16/BF16 RNE dequant & byte-sizing contract
+void test_df2_q8_0_to_bf16_dequant_contract() {
+    // 202,048 rows x 256 cols = 1,616,384 Q8_0 blocks -> 54,957,056 B raw -> 103,448,576 B BF16
+    constexpr uint64_t kSelRawBytes = 202048ull * 8ull * 34ull;
+    constexpr uint64_t kSelBf16Bytes = 202048ull * 256ull * 2ull;
+    static_assert(df2_q8_0_bf16_bytes(kSelRawBytes) == kSelBf16Bytes);
+
+    // FP16 corner cases: +0, -0, +1.0, -2.5, smallest subnormal (2^-24)
+    KFD_CHECK(df2_fp16_to_f32(0x0000u) == 0.0f);
+    KFD_CHECK(df2_fp16_to_f32(0x3C00u) == 1.0f);
+    KFD_CHECK(df2_fp16_to_f32(0xC100u) == -2.5f);
+    KFD_CHECK(std::fabs(df2_fp16_to_f32(0x0001u) - std::ldexp(1.0f, -24)) < 1e-12f);
+
+    // Block dequant: d = 0.25 (FP16 0x3400), q[i] = i - 16 -> exact values in [-4.0, +3.75]
+    uint8_t blk[34]{};
+    blk[0] = 0x00u;
+    blk[1] = 0x34u; // 0.25f
+    for (int i = 0; i < 32; ++i) {
+        blk[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(i - 16));
+    }
+    uint16_t out[32]{};
+    df2_dequant_q8_0_blocks_to_bf16(blk, out, 1u);
+    for (int i = 0; i < 32; ++i) {
+        const float got = std::bit_cast<float>(static_cast<uint32_t>(out[i]) << 16);
+        const float exp = 0.25f * static_cast<float>(i - 16);
+        KFD_CHECK(std::fabs(got - exp) <= 1e-6f);
+    }
+}
 } // namespace
 
 int main() {
@@ -1848,6 +1877,7 @@ int main() {
     test_q8_0_tile16_soa_and_suffix_neural_agree();
     test_kfd_http_server_loopback_and_prefix_reuse();
     test_batch_jsonl_contract();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (30/30, 0 HIP, 0 ROCr)\n";
+    test_df2_q8_0_to_bf16_dequant_contract();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (31/31, 0 HIP, 0 ROCr)\n";
     return 0;
 }

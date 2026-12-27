@@ -4,7 +4,15 @@
 
 ## Current records
 
-- The 2026-12-27 review starts at `a4a1957c9`. See [host checks and outstanding risks](KFD_RX7800XT.md#review-20261227). The new KFD and serving paths have no GPU measurements yet.
+- **2026-12-27 (`rx7800xt-opt` real-HW verified, RX 7800 XT + RTX 3060 Gen3 x4 `+0` replays, `SWAP=(0,0)`, Lean 4 53/53 PASS, CI `--kfd-fast` 11/11 PASS):** See [2026-12-27 measured ledger](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261227) and [Rejected SSOT](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md).
+  - **2-GPU `Q4_K_M` Verify16 (`k=19`):** **`36.51 → 33.60 ms/r`** (`-2.91 ms/r`, `min=33.29 ms/r`, `Argmax 16/16` exact, full-vocab KLD **`0.000400` GOLD**); **2K Prefill (`k=20`):** **`806.3 → 870.4 tok/s`** (`PF512 1,133.3 tok/s`, `Q6_K PF128` KLD **`0.000014` GOLD**); **14-prompt Fixed Decode:** **`125.80 → 143.00 tok/s` (`+13.68%`)** (even under ~1.2 GiB display load; `vram_ok=true` via live external VRAM cap guard).
+  - **1-GPU `IQ3_S`:** Verify16 **`39.61 → 39.30 ms/r`**, DFlash-2 Draft **`4.867 → 4.709 ms/r` (`-3.3%`)**, Fixed Decode **`136.62 → 139.38 tok/s` (`+2.02%`)**, Needle `3/3`.
+  - **Full 49-tensor `DFlash-2 Q8_0`** + `[WARN] [DF2 BASE-MODEL MISMATCH]` guard wired and verified (on-disk `Muse-Glimmer-30B-DFlash2-Q8_0.gguf` confirmed v1.0 `context_length=131072`; use v1.5 `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`).
+- **Immediate next actions:**
+  1. Replug display cable to Ryzen 7 9700X iGPU (`gfx1036`) to reclaim `~1.0–1.2 GiB` VRAM on RX 7800 XT so `2-GPU Q4_K_M + DFlash-2` auto-plans `k=22` instead of `k=30` (headless `15,872 MiB` full cap).
+  2. With explicit user approval (`sudo`), A/B benchmark RTX 3060 power limits (`150 W → 100 / 110 / 120 W` via `sudo nvidia-smi -pl`) for optimal `tok/s` vs `tok/J` and JPY/1M tokens.
+  3. Target next top remaining stages: `Q4_K_M` PF512 `ffn_gu128_q44` (`42.4%` = 191 ms) & Verify16 `ffn_gu_q4k_fused` (`34.2%` = 11.50 ms/r) + `Q5_K`/`Q6_K` PF128 VGPR reduction (`181 → <= 128` VGPRs).
+- Earlier baseline reference (`a4a1957c9`): See [host checks and outstanding risks](KFD_RX7800XT.md#review-20261227).
 - The latest changes to KFD uploads, memory planning and tree commits await RX 7800 XT verification.
 - The [CPU measurements and allocation estimates](KFD_RX7800XT.md#evidence) describe host and buffer costs only.
 - On 2026-12-25 the IQ3_S and Q4_K pair reached 131.935 fixed and 98.623 chat tok/s on one headless card.

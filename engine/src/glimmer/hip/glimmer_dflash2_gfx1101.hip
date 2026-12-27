@@ -14436,8 +14436,10 @@ __global__ void __launch_bounds__(128) gemm_wmma_q5k_tile16_f16_kernel(
   const int sk_n = static_cast<int>(gridDim.z);
   const int kb_beg = (sk_n > 1) ? ((nb * sk) / sk_n) : 0;
   const int kb_end = (sk_n > 1) ? ((nb * (sk + 1)) / sk_n) : nb;
+  const int kb_cnt = kb_end - kb_beg;
 
   constexpr bool kStageX = true;
+  constexpr bool kNtStagger = (MTILE == 1);
   __shared__ __align__(16) _Float16 s_X[16 * MTILE][256];
 
   float8_t acc[MTILE];
@@ -14447,8 +14449,11 @@ __global__ void __launch_bounds__(128) gemm_wmma_q5k_tile16_f16_kernel(
   }
 
   const uint8_t* w_grp = grp_valid ? (W + static_cast<size_t>(grp) * nb * 2816ULL) : nullptr;
+  const int kb_phase = (kNtStagger && kb_cnt > 0) ? ((static_cast<int>(blockIdx.x) * 7) % kb_cnt) : 0;
 
-  for (int kb = kb_beg; kb < kb_end; ++kb) {
+  for (int kb_step = 0; kb_step < kb_cnt; ++kb_step) {
+    const int kb_rel = kNtStagger ? ((kb_step + kb_phase < kb_cnt) ? (kb_step + kb_phase) : (kb_step + kb_phase - kb_cnt)) : kb_step;
+    const int kb = kb_beg + kb_rel;
     const int k_base = kb * 256;
     if constexpr (kStageX) {
       for (int i = tid; i < 16 * MTILE * 32; i += 128) {
@@ -14467,7 +14472,7 @@ __global__ void __launch_bounds__(128) gemm_wmma_q5k_tile16_f16_kernel(
 
     if (grp_valid) {
       const uint8_t* tile = w_grp + static_cast<size_t>(kb) * 2816ULL;
-      const uint32_t dm_u32 = reinterpret_cast<const uint32_t*>(tile)[lane16];
+      const uint32_t dm_u32 = q4k_ld_u32<kNtStagger>(reinterpret_cast<const uint32_t*>(tile) + lane16);
       const __half2 dm_h2 = *reinterpret_cast<const __half2*>(&dm_u32);
       const float d_raw = __half2float(__low2half(dm_h2));
       const float dmin_raw = __half2float(__high2half(dm_h2));
@@ -14475,15 +14480,22 @@ __global__ void __launch_bounds__(128) gemm_wmma_q5k_tile16_f16_kernel(
       const float dmin = isfinite(dmin_raw) ? dmin_raw : 0.0f;
 
       const uint32_t* sc_arr = reinterpret_cast<const uint32_t*>(tile + 64);
-      uint32_t sc_u32[3] = {sc_arr[lane16], sc_arr[16 + lane16], sc_arr[32 + lane16]};
+      uint32_t sc_u32[3] = {
+          q4k_ld_u32<kNtStagger>(sc_arr + lane16),
+          q4k_ld_u32<kNtStagger>(sc_arr + 16 + lane16),
+          q4k_ld_u32<kNtStagger>(sc_arr + 32 + lane16)};
       const uint8_t* sc_ptr = reinterpret_cast<const uint8_t*>(sc_u32);
 
-      const uint4 qh_u4 = reinterpret_cast<const uint4*>(tile + 256)[lane];
+      const uint4 qh_u4 = q4k_ld_u4<kNtStagger>(reinterpret_cast<const uint4*>(tile + 256) + lane);
       const uint4* qs_arr = reinterpret_cast<const uint4*>(tile + 768);
+      uint4 q16_cur = q4k_ld_u4<kNtStagger>(qs_arr + lane);
 
 #pragma unroll
       for (int j64 = 0; j64 < 4; ++j64) {
-        const uint4 q16 = qs_arr[j64 * 32 + lane];
+        const uint4 q16 = q16_cur;
+        if (j64 + 1 < 4) {
+          q16_cur = q4k_ld_u4<kNtStagger>(qs_arr + (j64 + 1) * 32 + lane);
+        }
         uint8_t sc0, m0, sc1, m1;
         get_scale_min_k4(2 * j64, sc_ptr, sc0, m0);
         get_scale_min_k4(2 * j64 + 1, sc_ptr, sc1, m1);
@@ -14543,7 +14555,7 @@ __global__ void __launch_bounds__(128) gemm_wmma_q5k_tile16_f16_kernel(
       }
     }
     if constexpr (kStageX) {
-      if (kb + 1 < kb_end) __syncthreads();
+      if (kb_step + 1 < kb_cnt) __syncthreads();
     }
   }
 
@@ -14828,6 +14840,131 @@ template __global__ void gemm_wmma_q4k_tile16_pf128_kernel<256>(
 template __global__ void gemm_wmma_q5k_tile16_pf128_kernel<128>(
     const uint8_t*, const uint16_t*, float*, int, int, int);
 template __global__ void gemm_wmma_q5k_tile16_pf128_kernel<256>(
+    const uint8_t*, const uint16_t*, float*, int, int, int);
+
+// Wave 27 (2-GPU Q4_K_M Prefill): 128-row PF128 Q6_K Tile-16-SOA WMMA
+// 16,384 B LDS (s_X[128][64] <= 32 KiB), 0 B scratch, 4x weight HBM reuse vs MTILE=2,
+// loads qh/ql0/ql1 once per n128 and reuses them across both BK=64 sub-tiles.
+template <int Threads = 128>
+__global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q6k_tile16_pf128_kernel(
+    const uint8_t* __restrict__ W,
+    const uint16_t* __restrict__ X,
+    float* __restrict__ Y,
+    int M, int N, int K) {
+  static_assert(Threads == 128 || Threads == 256);
+  constexpr int Rows = 128;
+  constexpr int MT = Rows / 16;  // 8
+  constexpr int BK = 64;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int lane16 = lane & 15;
+  const int is_hi = lane >> 4;
+  const int m_base = static_cast<int>(blockIdx.y) * Rows;
+  const int grp = static_cast<int>(blockIdx.x) * (Threads / 32) + wave;
+  const int n_row = grp * 16 + lane16;
+  const bool grp_valid = (grp * 16 < N);
+  const int nb = K >> 8;
+
+  __shared__ __align__(16) _Float16 s_X[Rows][BK];
+
+  float8_t acc[MT];
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) acc[mt] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  const uint8_t* w_grp = grp_valid ? (W + static_cast<size_t>(grp) * nb * 3360ULL) : nullptr;
+
+  for (int kb = 0; kb < nb; ++kb) {
+    const uint8_t* tile = grp_valid ? (w_grp + static_cast<size_t>(kb) * 3360ULL) : nullptr;
+    float d = 0.0f;
+    uint4 scu = {0u, 0u, 0u, 0u};
+    const uint4* qh_arr = nullptr;
+    const uint4* ql_arr = nullptr;
+    if (grp_valid) {
+      const float d_raw = __half2float(__ushort_as_half(
+          reinterpret_cast<const uint16_t*>(tile)[lane16]));
+      d = isfinite(d_raw) ? d_raw : 0.0f;
+      scu = reinterpret_cast<const uint4*>(tile + 32)[lane16];
+      qh_arr = reinterpret_cast<const uint4*>(tile + 288);
+      ql_arr = reinterpret_cast<const uint4*>(tile + 1312);
+    }
+
+#pragma unroll 1
+    for (int n128 = 0; n128 < 2; ++n128) {
+      uint4 qh_u4 = {0u, 0u, 0u, 0u};
+      uint4 ql0_u4 = {0u, 0u, 0u, 0u};
+      uint4 ql1_u4 = {0u, 0u, 0u, 0u};
+      if (grp_valid) {
+        qh_u4 = qh_arr[n128 * 32 + lane];
+        ql0_u4 = ql_arr[(n128 * 2 + 0) * 32 + lane];
+        ql1_u4 = ql_arr[(n128 * 2 + 1) * 32 + lane];
+      }
+#pragma unroll 1
+      for (int sub64 = 0; sub64 < 2; ++sub64) {
+        const int part = n128 * 2 + sub64;
+        stage_prefill_x<true, Threads>(s_X, X, tid, m_base, kb * 256 + part * BK, M, K);
+        if (grp_valid) {
+          const int ql_shift = sub64 ? 4 : 0;
+          const uint32_t sc_w = (n128 == 0) ? (sub64 ? scu.y : scu.x)
+                                            : (sub64 ? scu.w : scu.z);
+          {
+            const int qh_shift = sub64 ? 4 : 0;
+            const int8_t sc_b = static_cast<int8_t>((sc_w >> (is_hi * 8)) & 0xFFu);
+            const half16_t b_own = dequant_q6k_16_u4(
+                ql0_u4, qh_u4, d * static_cast<float>(sc_b), ql_shift, qh_shift);
+            const half16_t b_oth = shfl_xor16_half16(b_own);
+            const half16_t b0 = is_hi ? b_oth : b_own;
+            const half16_t b1 = is_hi ? b_own : b_oth;
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+              const int mr = mt * 16 + lane16;
+              const half16_t a0 = load_prefill_x<true>(s_X[mr], mr, 0);
+              acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[mt]);
+              const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, 2);
+              acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[mt]);
+            }
+          }
+          {
+            const int qh_shift = sub64 ? 6 : 2;
+            const int8_t sc_b = static_cast<int8_t>((sc_w >> (16 + is_hi * 8)) & 0xFFu);
+            const half16_t b_own = dequant_q6k_16_u4(
+                ql1_u4, qh_u4, d * static_cast<float>(sc_b), ql_shift, qh_shift);
+            const half16_t b_oth = shfl_xor16_half16(b_own);
+            const half16_t b0 = is_hi ? b_oth : b_own;
+            const half16_t b1 = is_hi ? b_own : b_oth;
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+              const int mr = mt * 16 + lane16;
+              const half16_t a0 = load_prefill_x<true>(s_X[mr], mr, 4);
+              acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[mt]);
+              const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, 6);
+              acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[mt]);
+            }
+          }
+        }
+        if (part + 1 < 4 || kb + 1 < nb) __syncthreads();
+      }
+    }
+  }
+
+  if (n_row < N) {
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+      for (int vg = 0; vg < 8; ++vg) {
+        const int gm = m_base + mt * 16 + vg * 2 + is_hi;
+        if (gm < M) {
+          const float out_v = acc[mt][vg];
+          Y[static_cast<size_t>(gm) * N + n_row] = isfinite(out_v) ? out_v : 0.0f;
+        }
+      }
+    }
+  }
+}
+
+template __global__ void gemm_wmma_q6k_tile16_pf128_kernel<128>(
+    const uint8_t*, const uint16_t*, float*, int, int, int);
+template __global__ void gemm_wmma_q6k_tile16_pf128_kernel<256>(
     const uint8_t*, const uint16_t*, float*, int, int, int);
 
 // Wave 26 (2-GPU Q4_K_M Prefill): 128-row PF128 Fused Q4_K/Q5_K Gate + Up + SiLU WMMA
@@ -15344,9 +15481,15 @@ __device__ __forceinline__ void gemm_wmma_q6k_tile16_f16_body(
   const int n_row = grp * 16 + lane16;
   const bool grp_valid = (grp * 16 < N);
   const int nb = K >> 8;
+  const int sk = static_cast<int>(blockIdx.z);
+  const int sk_n = static_cast<int>(gridDim.z);
+  const int kb_beg = (sk_n > 1) ? ((nb * sk) / sk_n) : 0;
+  const int kb_end = (sk_n > 1) ? ((nb * (sk + 1)) / sk_n) : nb;
+  const int kb_cnt = kb_end - kb_beg;
 
-  constexpr bool kStageX = (MTILE > 1);
-  __shared__ __align__(16) _Float16 s_X[kStageX ? (16 * MTILE) : 1][kStageX ? 256 : 16];
+  constexpr bool kStageX = true;
+  constexpr bool kNtStagger = (MTILE == 1);
+  __shared__ __align__(16) _Float16 s_X[16 * MTILE][256];
 
   float8_t acc[MTILE];
 #pragma unroll
@@ -15356,8 +15499,11 @@ __device__ __forceinline__ void gemm_wmma_q6k_tile16_f16_body(
 
   const int source = grp_valid && tiles ? tiles[grp] : grp;
   const uint8_t* w_grp = grp_valid ? (W + static_cast<size_t>(source) * nb * 3360ULL) : nullptr;
+  const int kb_phase = (kNtStagger && kb_cnt > 0) ? ((static_cast<int>(blockIdx.x) * 7) % kb_cnt) : 0;
 
-  for (int kb = 0; kb < nb; ++kb) {
+  for (int kb_step = 0; kb_step < kb_cnt; ++kb_step) {
+    const int kb_rel = kNtStagger ? ((kb_step + kb_phase < kb_cnt) ? (kb_step + kb_phase) : (kb_step + kb_phase - kb_cnt)) : kb_step;
+    const int kb = kb_beg + kb_rel;
     const int k_base = kb * 256;
     if constexpr (kStageX) {
       for (int i = tid; i < 16 * MTILE * 32; i += 128) {
@@ -15379,15 +15525,15 @@ __device__ __forceinline__ void gemm_wmma_q6k_tile16_f16_body(
       const float d_raw = __half2float(__ushort_as_half(
           reinterpret_cast<const uint16_t*>(tile)[lane16]));
       const float d = isfinite(d_raw) ? d_raw : 0.0f;
-      const uint4 scu = reinterpret_cast<const uint4*>(tile + 32)[lane16];
+      const uint4 scu = q4k_ld_u4<kNtStagger>(reinterpret_cast<const uint4*>(tile + 32) + lane16);
       const uint4* qh_arr = reinterpret_cast<const uint4*>(tile + 288);
       const uint4* ql_arr = reinterpret_cast<const uint4*>(tile + 1312);
 
 #pragma unroll
       for (int n128 = 0; n128 < 2; ++n128) {
-        const uint4 qh_u4 = qh_arr[n128 * 32 + lane];
-        const uint4 ql0_u4 = ql_arr[(n128 * 2 + 0) * 32 + lane];
-        const uint4 ql1_u4 = ql_arr[(n128 * 2 + 1) * 32 + lane];
+        const uint4 qh_u4 = q4k_ld_u4<kNtStagger>(qh_arr + n128 * 32 + lane);
+        const uint4 ql0_u4 = q4k_ld_u4<kNtStagger>(ql_arr + (n128 * 2 + 0) * 32 + lane);
+        const uint4 ql1_u4 = q4k_ld_u4<kNtStagger>(ql_arr + (n128 * 2 + 1) * 32 + lane);
 #pragma unroll
         for (int q_grp = 0; q_grp < 4; ++q_grp) {
           const uint4 ql_u4 = (q_grp & 1) ? ql1_u4 : ql0_u4;
@@ -15424,7 +15570,7 @@ __device__ __forceinline__ void gemm_wmma_q6k_tile16_f16_body(
       }
     }
     if constexpr (kStageX) {
-      if (kb + 1 < nb) __syncthreads();
+      if (kb_step + 1 < kb_cnt) __syncthreads();
     }
   }
 
@@ -15436,7 +15582,8 @@ __device__ __forceinline__ void gemm_wmma_q6k_tile16_f16_body(
         const int gm = m_base + mt * 16 + vg * 2 + is_hi;
         if (gm < M) {
           const float out_v = acc[mt][vg];
-          Y[static_cast<size_t>(gm) * N + n_row] = isfinite(out_v) ? out_v : 0.0f;
+          Y[(static_cast<size_t>(sk) * static_cast<size_t>(M) + static_cast<size_t>(gm)) * N + n_row] =
+              isfinite(out_v) ? out_v : 0.0f;
         }
       }
     }

@@ -150,12 +150,12 @@ struct HeteroSplitPlan {
             //                  or 16 blocks (FP32 D2H)
             //     M=1  AR    : 26 blocks (33.3%, 39.77-40.62 tok/s)
             //   Heavy FFN (Q4_K_M/Q5_K, >= 132 MiB/blk, ~151.6 MiB/blk):
-            //     M=16 Verify: 21 blocks (FP16 D2H) / 20 blocks (FP32 D2H) -> hides k=26's 5.94 ms/r hetero_wait_nv;
-            //                  clamped naturally by min_blocks_for_vram (e.g. k=22 at 4K w/ 236 MiB AMD headroom, k=43..44 at 256K FP16 KV)
-            //     M=1  AR    : 24 blocks (30.8%, balanced HBM+PCIe ratio for Q4_K_M)
+            //     After Q6_K PF128 + Q6_K Verify16 Split-K + Q4/Q5/Q6 NT_STAGGER, k=20 is the
+            //     simultaneous sweet spot across PF512 (1,135 tok/s, 1.05% wait), Verify16 (0.11 ms wait),
+            //     and M=1 AR (28.44 tok/s); clamped naturally by min_blocks_for_vram (k=22 at 4K+DF2, k=44 at 256K).
             const bool heavy_ffn = (bytes_per_blk_floor >= (132ull << 20));
             const uint32_t k_speed = heavy_ffn
-                ? (dflash2_on ? (verify_fp16_d2h ? 21u : 20u) : 24u)
+                ? 20u
                 : (dflash2_on ? (verify_fp16_d2h ? 17u : 16u) : 26u);
             chosen = std::min(std::max(k_speed, min_blocks_for_vram), max_blocks_for_nv);
         }

@@ -79,8 +79,9 @@ def extract_kernels(llvm_readobj: str, hsaco: pathlib.Path) -> list[dict]:
     if not m:
         raise ValueError(f"{hsaco}: no complete AMDHSA kernel metadata note")
     metadata = m.group(1)
-    if not re.search(r"""^amdhsa\.target:\s*['"]?amdgcn-amd-amdhsa--gfx1101(?:[:'"\s]|$)""",
-                     metadata, re.MULTILINE):
+    if not re.search(
+            r"""^amdhsa\.target:\s*['"]?(?:amdgcn-amd-amdhsa--|amdgpu11\.01-amd-amdhsa-unknown-)gfx1101(?:[:'"\s]|$)""",
+            metadata, re.MULTILINE):
         raise ValueError(f"{hsaco}: missing or incompatible gfx1101 target")
     parsed = parse_simple_yaml_kernels(metadata)
     if not parsed:

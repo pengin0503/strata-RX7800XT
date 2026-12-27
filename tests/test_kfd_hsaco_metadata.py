@@ -50,8 +50,10 @@ class TestHsacoMetadata(unittest.TestCase):
             with self.subTest(line=line), self.assertRaisesRegex(ValueError, "fixture.hsaco"):
                 self.extract(NOTE.replace(line, ""))
         for bad in ("no metadata", NOTE.replace("gfx1101", "gfx1100"), NOTE.replace("...", "")):
-            with self.assertRaisesRegex(ValueError, "fixture.hsaco"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "fixture.hsaco"):
                 self.extract(bad)
+        rocm102 = NOTE.replace("amdgcn-amd-amdhsa--gfx1101", "amdgpu11.01-amd-amdhsa-unknown-gfx1101")
+        self.assertEqual(self.extract(rocm102)[0]["symbol"], "a.kd")
 
     def test_keeps_per_kernel_resource_values(self):
         first = NOTE.split("amdhsa.target")[0]

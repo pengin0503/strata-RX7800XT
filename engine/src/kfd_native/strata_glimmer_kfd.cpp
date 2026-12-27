@@ -828,6 +828,8 @@ int main(int argc, char** argv) {
     const auto* k_wmma_q5k_pf128_128 = reg.find("33gemm_wmma_q5k_tile16_pf128_kernelILi128E");
     const auto* k_wmma_q5k_pf128_256 = reg.find("33gemm_wmma_q5k_tile16_pf128_kernelILi256E");
     const auto* k_wmma_q6k_pf        = reg.find("31gemm_wmma_q6k_tile16_f16_kernelILi2E");
+    const auto* k_wmma_q6k_pf128_128 = reg.find("33gemm_wmma_q6k_tile16_pf128_kernelILi128E");
+    const auto* k_wmma_q6k_pf128_256 = reg.find("33gemm_wmma_q6k_tile16_pf128_kernelILi256E");
     const bool has_wmma_pf_kernels =
         k_w12_attn_f16 && k_wmma_iq3s_pf64 && k_wmma_xxs_pf64 && k_wmma_xxs_pair64 &&
         k_wmma_xxs_gu64 && k_wmma_q4k_pf && k_wmma_q5k_pf && k_wmma_q6k_pf && k_pf64_qknorm;
@@ -882,8 +884,9 @@ int main(int argc, char** argv) {
     const auto* k_silu_b_f16  = reg.find("27silu_mul_batched_f16_kernelEPKfS4_PfPti.kd");
     const auto* k_pack_tap    = reg.find("df2_pack_tap_f16_vec4_kernelEPKfPtii.kd");
     const auto* k_qk_batched  = reg.find("34qknorm_rope_kvstore_batched_kernelEPfS3_PKfS5_S5_PtS6_iiiiiiffPKiS5_S5_i.kd");
-    const auto* k_wmma_q4k    = reg.find("20gemm_wmma_q4k_kernelILi1ELb1ELb0ELb1ELi128E");
-    const auto* k_wmma_q4k_gu = reg.find("34gemm_wmma_q4k_fused_gu_silu_kernelILb1ELb0EEEv");
+    const auto* k_wmma_q4k    = reg.find("20gemm_wmma_q4k_kernelILi1ELb1ELb1ELb0ELi128E");
+    const auto* k_wmma_q4k_p  = reg.find("28gemm_wmma_q4k_qkv_m16_kernelILb1ELi4ELb0ELb1EEEv");
+    const auto* k_wmma_q4k_gu = reg.find("34gemm_wmma_q4k_fused_gu_silu_kernelILb1ELb1EEEv");
     const auto* k_wmma_q5k    = reg.find("31gemm_wmma_q5k_tile16_f16_kernelILi1E");
     const auto* k_gemv_q4k_single   = reg.find("37glimmer_gemv_tile16_kquant_f16_kernelILi12ELi1E");
     const auto* k_gemv_q5k_single   = reg.find("37glimmer_gemv_tile16_kquant_f16_kernelILi13ELi1E");
@@ -1123,14 +1126,38 @@ int main(int argc, char** argv) {
         if (dflash2_on) {
             std::error_code ec;
             const uint64_t fsz = std::filesystem::file_size(df2_path, ec);
-            est_df2 = (!ec && fsz > 0ull) ? (fsz + (64ull << 20)) : (1825ull << 20);
+            // Q8_0 drafters (>2.2 GiB) expand selector_predecessor/successor to BF16 (+92.5 MiB) + KV/scratch.
+            const uint64_t df2_extra = (!ec && fsz > (2200ull << 20)) ? (160ull << 20) : (64ull << 20);
+            est_df2 = (!ec && fsz > 0ull) ? (fsz + df2_extra) : (1825ull << 20);
         }
         const uint64_t est_hs  = (!disable_head_screen && (dflash2_on || bench_v16)) ? (502ull << 20) : 0ull;
         const uint64_t est_scratch = 260ull << 20;
+        // Account for external desktop/display VRAM already resident on the RX 7800 XT so board peak stays <= amd_cap.
+        uint64_t amd_plan_cap = amd_cap;
+        {
+            const std::string vram_sysfs =
+                "/sys/class/drm/renderD" + std::to_string(drv.topology().drm_render_minor) +
+                "/device/mem_info_vram_used";
+            std::ifstream vf(vram_sysfs);
+            uint64_t board_used = 0ull;
+            if (vf >> board_used) {
+                const uint64_t self_used = drv.vram_used_bytes();
+                const uint64_t ext_used = (board_used > self_used) ? (board_used - self_used) : 0ull;
+                if (ext_used > 0ull && ext_used + (2048ull << 20) < amd_cap) {
+                    amd_plan_cap = amd_cap - ext_used;
+                    if (ext_used >= (64ull << 20)) {
+                        std::cout << "[HETERO 2GPU] Adjusting AMD VRAM plan cap for "
+                                  << (static_cast<double>(ext_used) / (1024.0 * 1024.0))
+                                  << " MiB external VRAM in use (effective="
+                                  << (static_cast<double>(amd_plan_cap) / (1024.0 * 1024.0)) << " MiB)\n";
+                    }
+                }
+            }
+        }
         hetero_plan = hetero::HeteroSplitPlan::compute(
             I, gpu2_split_blocks, dflash2_on, sum_ffn_bytes,
             sum_non_ffn_bytes + est_swa_kv + est_glob_kv + est_df2 + est_hs + est_scratch,
-            amd_cap, nv_dev.free_vram_bytes, gpu2_fp16_d2h);
+            amd_plan_cap, nv_dev.free_vram_bytes, gpu2_fp16_d2h);
         if (!hetero_plan.enabled) {
             std::cerr << "[FAIL] Unable to compute valid heterogeneous 2-GPU split plan\n";
             return 1;
@@ -1542,7 +1569,8 @@ int main(int argc, char** argv) {
             if (!df2_engine.load_and_repack(
                     drv, cq_ring, slot, gtt_buf->gpu_va,
                     out_w_buf->gpu_va, tok_embd_buf->gpu_va, d_btaps_f16->gpu_va,
-                    V, H, df2_path, staging, df2_rp, tok_embd_qt)) {
+                    V, H, df2_path, staging, df2_rp, tok_embd_qt,
+                    wmap.summary.model_name, wmap.summary.parsed_config.max_context)) {
                 drv.free_buffer(*tmp_rp);
                 return 1;
             }
@@ -2186,9 +2214,25 @@ int main(int argc, char** argv) {
                         GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
                 }
             } else if (qt == 14u) {
-                r = HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_wmma_q6k_pf, gx64, gy32, 1u, 128u, 1u, 1u,
-                    GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
+                if (rows >= 128u && (rows % 128u == 0u) && N >= 4096 && (k_wmma_q6k_pf128_256 || k_wmma_q6k_pf128_128)) {
+                    if (use_bn128 && k_wmma_q6k_pf128_256) {
+                        r = HsacoRegistry::emit_kernel(
+                            ib, arena, drv, *k_wmma_q6k_pf128_256, gx128, rows / 128u, 1u, 256u, 1u, 1u,
+                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
+                    } else if (k_wmma_q6k_pf128_128) {
+                        r = HsacoRegistry::emit_kernel(
+                            ib, arena, drv, *k_wmma_q6k_pf128_128, gx64, rows / 128u, 1u, 128u, 1u, 1u,
+                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
+                    } else {
+                        r = HsacoRegistry::emit_kernel(
+                            ib, arena, drv, *k_wmma_q6k_pf128_256, gx128, rows / 128u, 1u, 256u, 1u, 1u,
+                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
+                    }
+                } else {
+                    r = HsacoRegistry::emit_kernel(
+                        ib, arena, drv, *k_wmma_q6k_pf, gx64, gy32, 1u, 128u, 1u, 1u,
+                        GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
+                }
             } else {
                 std::cerr << "[FAIL] Unsupported WMMA prefill qtype=" << qt << "\n";
                 return false;
@@ -2581,7 +2625,7 @@ int main(int argc, char** argv) {
                 GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, M, N, K});
         } else if (qt == 14u) {
             r = HsacoRegistry::emit_kernel(
-                dst_ib, arena, drv, *k_wmma_q6k, gx, gy, 1u, 128u, 1u, 1u,
+                dst_ib, arena, drv, *k_wmma_q6k, gx, gy, gz, 128u, 1u, 1u,
                 GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, M, N, K});
         } else {
             return false;
@@ -2691,6 +2735,15 @@ int main(int argc, char** argv) {
                     lv.w_q, lv.w_gate, d_xi8->gpu_va, d_xscale->gpu_va, 0ull,
                     d_q->gpu_va, d_gate->gpu_va, verify_m, Q, H},
                 /*dynamic_lds_bytes=*/4096u * 4u)) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
+            ++v16_kernels;
+        } else if (verify_m <= 16 && k_wmma_q4k_p && lv.qt_q == 12u && lv.qt_gate == 12u) {
+            const uint32_t nb_n = static_cast<uint32_t>((Q + 63) / 64);
+            if (!HsacoRegistry::emit_kernel(
+                cur_ib, arena, drv, *k_wmma_q4k_p, nb_n * 2u, 1u, 1u, 128u, 1u, 1u,
+                Df2GemmWmmaQ4kQkvM16Args{
+                    lv.w_q, lv.w_gate, 0ull, d_xf16->gpu_va,
+                    d_q->gpu_va, d_gate->gpu_va, 0ull,
+                    verify_m, Q, Q, 0, H})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
             ++v16_kernels;
         } else {
             if (!emit_proj_m16(cur_ib, lv.w_q, lv.qt_q, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_q->gpu_va, Q, H, verify_m)) return 1;
@@ -2815,7 +2868,7 @@ int main(int argc, char** argv) {
 
         const uint32_t ps_o0 = prof_mark(cur_ib);
         prof_rec("qknorm+attn", ps_qkv1, ps_o0);
-        const uint32_t sk_o = (lv.qt_o != 14u && ((v16_sk_o == 2u && k_post_f16_i8_sk2) || (v16_sk_o == 4u && k_post_f16_i8_sk4)))
+        const uint32_t sk_o = ((v16_sk_o == 2u && k_post_f16_i8_sk2) || (v16_sk_o == 4u && k_post_f16_i8_sk4))
                                   ? v16_sk_o : 1u;
         if (!emit_proj_m16(cur_ib, lv.w_o, lv.qt_o, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_proj_out->gpu_va, H, Q, verify_m, sk_o)) return 1;
         cur_ib.emit_intra_chain_barrier();
@@ -2902,7 +2955,7 @@ int main(int argc, char** argv) {
         const uint32_t ps_dn0 = prof_mark(cur_ib);
         prof_rec(gu_tag, ps_gu0, ps_dn0);
 
-        const uint32_t sk_down = (lv.qt_ffn_down != 14u && ((v16_sk_down == 2u && k_post_f16_i8_sk2) || (v16_sk_down == 4u && k_post_f16_i8_sk4)))
+        const uint32_t sk_down = ((v16_sk_down == 2u && k_post_f16_i8_sk2) || (v16_sk_down == 4u && k_post_f16_i8_sk4))
                                      ? v16_sk_down : 1u;
         if (!emit_proj_m16(cur_ib, lv.w_ffn_down, lv.qt_ffn_down, down_f16_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va, d_proj_out->gpu_va, H, I_amd, verify_m, sk_down)) return 1;
         cur_ib.emit_intra_chain_barrier();

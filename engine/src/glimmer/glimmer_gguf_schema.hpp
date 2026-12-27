@@ -42,6 +42,7 @@ struct GgufKeys {
   static constexpr std::string_view kGeneralArchitecture = "general.architecture";
   static constexpr std::string_view kGeneralAlignment = "general.alignment";
   static constexpr std::string_view kGeneralName = "general.name";
+  static constexpr std::string_view kGeneralBaseModel0Name = "general.base_model.0.name";
 
   // Target model ("muse-glimmer", hyphenated!)
   static constexpr std::string_view kBlockCount = "muse-glimmer.block_count";
@@ -61,6 +62,7 @@ struct GgufKeys {
   static constexpr std::string_view kLogitScale = "muse-glimmer.logit_scale";
 
   // DFlash-2 drafter ("dflash")
+  static constexpr std::string_view kDFlashContextLength = "dflash.context_length";
   static constexpr std::string_view kDFlashBlockSize = "dflash.block_size";
   static constexpr std::string_view kDFlashTargetLayers = "dflash.target_layers";
   static constexpr std::string_view kDFlashMaskTokenId = "dflash.mask_token_id";
@@ -193,6 +195,8 @@ struct GlimmerGgufSummary {
   uint64_t tensor_data_offset = 0;
   std::string architecture;
   std::string model_name;
+  std::string base_model_name;
+  uint32_t dflash_context_length = 0;
   bool is_muse_glimmer = false;
   bool is_dflash_drafter = false;
   GlimmerConfig parsed_config{};
@@ -296,6 +300,10 @@ struct GlimmerGgufSummary {
       out.is_dflash_drafter = (out.architecture == GlimmerConfig::kDFlashArchitecture);
     } else if (key == GgufKeys::kGeneralName && vtype == strata::common::GgufValueType::String) {
       if (!cursor.read_string(out.model_name, true, &err)) return false;
+    } else if (key == GgufKeys::kGeneralBaseModel0Name && vtype == strata::common::GgufValueType::String) {
+      if (!cursor.read_string(out.base_model_name, true, &err)) return false;
+    } else if (key == GgufKeys::kDFlashContextLength) {
+      if (!read_u32_or_u64(out.dflash_context_length)) return false;
     } else if (key == GgufKeys::kGeneralAlignment &&
                vtype == strata::common::GgufValueType::Uint32) {
       uint32_t align = 0;

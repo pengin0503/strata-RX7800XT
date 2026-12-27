@@ -902,52 +902,6 @@ ffn_gu_silu_m1_q4k_kernel(
     }
 }
 
-__global__ void ffn_gemm_q6k_raw_kernel(
-    const uint8_t* __restrict__ W_raw,
-    const uint16_t* __restrict__ Xf16,
-    float* __restrict__ Y,
-    int M, int N, int K, int row_offset) {
-    const int row  = row_offset + blockIdx.x * 4 + (threadIdx.x >> 5);
-    const int m    = blockIdx.y;
-    const int lane = threadIdx.x & 31;
-    if (row >= N || m >= M) return;
-
-    const int nb = K >> 8;
-    const uint8_t* rptr = W_raw + static_cast<size_t>(row) * nb * 210ull;
-    const uint16_t* xrow = Xf16 + static_cast<size_t>(m) * K;
-    float acc = 0.0f;
-
-    for (int kb = 0; kb < nb; ++kb) {
-        const uint8_t* blk = rptr + static_cast<size_t>(kb) * 210ull;
-        const uint8_t* ql  = blk;
-        const uint8_t* qh  = blk + 128;
-        const int8_t*  sc  = reinterpret_cast<const int8_t*>(blk + 192);
-        uint16_t d_bits;
-        memcpy(&d_bits, blk + 208, 2);
-        const float d = __half2float(__ushort_as_half(d_bits));
-
-        const int l = lane;
-        for (int n = 0; n < 2; ++n) {
-            const uint8_t* qln = ql + n * 64;
-            const uint8_t* qhn = qh + n * 32;
-            const int8_t*  scn = sc + n * 8;
-            const int is = l >> 4;
-            const int q1 = static_cast<int>((qln[l] & 0xFu) | (((qhn[l] >> 0) & 3u) << 4)) - 32;
-            const int q2 = static_cast<int>((qln[l + 32] & 0xFu) | (((qhn[l] >> 2) & 3u) << 4)) - 32;
-            const int q3 = static_cast<int>((qln[l] >> 4) | (((qhn[l] >> 4) & 3u) << 4)) - 32;
-            const int q4 = static_cast<int>((qln[l + 32] >> 4) | (((qhn[l] >> 6) & 3u) << 4)) - 32;
-            const int base = kb * 256 + n * 128;
-            acc = fmaf(d * scn[is + 0] * q1, __half2float(__ushort_as_half(xrow[base + l + 0])), acc);
-            acc = fmaf(d * scn[is + 2] * q2, __half2float(__ushort_as_half(xrow[base + l + 32])), acc);
-            acc = fmaf(d * scn[is + 4] * q3, __half2float(__ushort_as_half(xrow[base + l + 64])), acc);
-            acc = fmaf(d * scn[is + 6] * q4, __half2float(__ushort_as_half(xrow[base + l + 96])), acc);
-        }
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
-    if (lane == 0) Y[static_cast<size_t>(m) * N + row] = acc;
-}
-
 // ============================================================================
 // 5. M >= 2 Bank-Conflict-Free XOR Shared Memory + Zero-Shuffle Ampere MMA!
 // ============================================================================
@@ -2160,6 +2114,26 @@ bool CudaFfnEngine::init(int device_index, uint32_t num_layers, int32_t H, int32
     if (!alloc_d(&d.d_g_f32, gu_f32_b, "d_g_f32")) return false;
     if (!alloc_d(&d.d_u_f32, gu_f32_b, "d_u_f32")) return false;
 
+    // Request 100 KiB SMEM carveout on Ampere sm_86 for MT=4 (32 KiB SMEM -> 3 CTA/SM vs 1-2)
+    // and IQ3 MT=4 (20 KiB SMEM -> 4-5 CTA/SM) XOR MMA kernels.
+    auto set_max_smem = [](const void* fn) {
+        (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                   cudaSharedmemCarveoutMaxShared);
+    };
+    set_max_smem(reinterpret_cast<const void*>(ffn_down_mma_q45k_xor_kernel<false, 4>));
+    set_max_smem(reinterpret_cast<const void*>(ffn_down_mma_q45k_xor_kernel<true, 4>));
+    set_max_smem(reinterpret_cast<const void*>(ffn_down_mma_q6k_xor_kernel<4>));
+    set_max_smem(reinterpret_cast<const void*>(ffn_gu_silu_mma_q45k_xor_kernel<false, false, 4>));
+    set_max_smem(reinterpret_cast<const void*>(ffn_gu_silu_mma_q45k_xor_kernel<true, true, 4>));
+    set_max_smem(reinterpret_cast<const void*>(ffn_gu_silu_mma_q45k_xor_kernel<false, true, 4>));
+    set_max_smem(reinterpret_cast<const void*>(ffn_gu_silu_mma_q45k_xor_kernel<true, false, 4>));
+    set_max_smem(reinterpret_cast<const void*>(ffn_down_mma_iq3_xor_kernel<kGgmlIq3Xxs, 4>));
+    set_max_smem(reinterpret_cast<const void*>(ffn_down_mma_iq3_xor_kernel<kGgmlIq3S, 4>));
+    set_max_smem(reinterpret_cast<const void*>(ffn_gu_silu_mma_iq3_xor_kernel<kGgmlIq3Xxs, kGgmlIq3Xxs, 4>));
+    set_max_smem(reinterpret_cast<const void*>(ffn_gu_silu_mma_iq3_xor_kernel<kGgmlIq3Xxs, kGgmlIq3S, 4>));
+    set_max_smem(reinterpret_cast<const void*>(ffn_gu_silu_mma_iq3_xor_kernel<kGgmlIq3S, kGgmlIq3Xxs, 4>));
+    set_max_smem(reinterpret_cast<const void*>(ffn_gu_silu_mma_iq3_xor_kernel<kGgmlIq3S, kGgmlIq3S, 4>));
+
     d.initialized = true;
     return true;
 }
@@ -2551,9 +2525,13 @@ bool CudaFfnEngine::run_layer_f16(uint32_t layer_idx, int32_t M,
         if (cudaEventRecord(d.ev_h2d_done[s], d.stream_h2d) != cudaSuccess) return false;
 
         if (cudaStreamWaitEvent(d.stream_comp, d.ev_h2d_done[s], 0) != cudaSuccess) return false;
-        quantize_f16_to_i8_sm86_kernel<<<dim3(static_cast<uint32_t>((nb32 + 3) / 4), static_cast<uint32_t>(mc)),
-                                         dim3(32, 4), 0, d.stream_comp>>>(
-            d.d_x_f16[s], d.d_x_i8[s], d.d_x_sc[s], mc, d.H);
+        const bool need_x_i8 = (lv.qt_gate == kGgmlIq3Xxs || lv.qt_gate == kGgmlIq3S ||
+                                lv.qt_up   == kGgmlIq3Xxs || lv.qt_up   == kGgmlIq3S);
+        if (need_x_i8) {
+            quantize_f16_to_i8_sm86_kernel<<<dim3(static_cast<uint32_t>((nb32 + 3) / 4), static_cast<uint32_t>(mc)),
+                                             dim3(32, 4), 0, d.stream_comp>>>(
+                d.d_x_f16[s], d.d_x_i8[s], d.d_x_sc[s], mc, d.H);
+        }
         d.launch_gu(lv, mc, /*x_f16_ready=*/true, s, d.stream_comp);
         d.launch_down(lv, mc, 0, d.H, s, d.stream_comp);
         if (cudaEventRecord(d.ev_comp_done[s], d.stream_comp) != cudaSuccess) return false;

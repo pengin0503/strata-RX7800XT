@@ -480,8 +480,114 @@ theorem gemma4_31b_dense_q4_0_2gpu_100pct_vram_fits :
 theorem gemma4_26b_a4b_q8_0_2gpu_100pct_vram_fits :
     let total := 25559 + 871 + 1024 + 160
     total ≤ combinedCapMiB ∧
-    (25559 - 11500) + 871 + 1024 ≤ rx7800xtCapMiB ∧
-    11500 + 160 ≤ rtx3060CapMiB := by
+    (25559 - 11800) + 871 + 1024 ≤ rx7800xtCapMiB ∧
+    11800 + 160 ≤ rtx3060CapMiB := by
   decide
+
+-- ============================================================================
+-- Section 10: Full 49-Tensor DFlash-2 Q8_0 (Zero-Extra-VRAM conv_proj/sel_hidden + BF16 Selector CB)
+-- ============================================================================
+
+/-- All 10 conv_proj [1664, 6656] and selector_hidden [256, 6656] tensors are 64-row and 256-col
+    aligned, so Q8_0 Tile-16-SOA executes natively via `df2_gemm_wmma_q8_0_tile16_kernel` with 0 B extra VRAM. -/
+theorem df2_q8_0_conv_proj_and_sel_hidden_tile16_aligned :
+    1664 % 64 = 0 ∧ 1664 % 16 = 0 ∧ 256 % 64 = 0 ∧ 256 % 16 = 0 ∧
+    glimmerHidden % 256 = 0 ∧ (1664 / 16) * (glimmerHidden / 256) * 4352 = 1664 * (glimmerHidden / 32) * 34 ∧
+    (256 / 16) * (glimmerHidden / 256) * 4352 = 256 * (glimmerHidden / 32) * 34 := by
+  decide
+
+/-- Executing the 10 conv_proj tensors natively in Q8_0 Tile-16-SOA instead of BF16 saves
+    103,833,600 B (~99.0 MiB) of VRAM and cuts per-round conv_proj HBM traffic by 46.9%. -/
+theorem df2_q8_0_conv_proj_saves_bandwidth_vs_bf16 :
+    let q8_bytes   := 10 * 1664 * (glimmerHidden / 32) * 34
+    let bf16_bytes := 10 * 1664 * glimmerHidden * 2
+    bf16_bytes - q8_bytes = 103833600 ∧ q8_bytes * 100 < bf16_bytes * 54 := by
+  decide
+
+/-- Expanding only selector_predecessor and selector_successor [202048, 256] from Q8_0 (34 B/32)
+    to BF16 (64 B/32) adds exactly 96,983,040 B (92.49 MiB < 93 MiB) total VRAM. -/
+theorem df2_q8_0_selector_cb_bf16_expansion_exact :
+    let q8_bytes   := 2 * 202048 * (256 / 32) * 34
+    let bf16_bytes := 2 * 202048 * 256 * 2
+    bf16_bytes - q8_bytes = 96983040 ∧ (bf16_bytes - q8_bytes) < 93 * 1048576 := by
+  decide
+
+/-- Full 49-tensor DFlash-2 Q8_0 (2,810 MiB raw + 93 MiB selector BF16 expansion + 41 MiB KV = 2,944 MiB)
+    fits both 1-GPU headless IQ3_S (4K) and 2-GPU Q4_K_M + 256K uncompressed FP16 Global KV (k in [55, 74]). -/
+theorem df2_q8_0_full_49_tensors_fits_1gpu_and_2gpu (k : Nat) (hlo : 55 ≤ k) (hhi : k ≤ 74) :
+    targetWeightsTotalMiB + headScreenMiB + 2944 + swaKvMiB + 52 + scratchAndIbsMiB ≤ rx7800xtCapMiB ∧
+    q4kmNonFfnMiB + q4kmAmdFfnMiBCeil k + headScreenMiB + 2944 +
+    swaKvMiB + scratchAndIbsMiB + globalKv256kFp16MiB ≤ rx7800xtCapMiB ∧
+    q4kmNvTotalMiBCeil k ≤ rtx3060CapMiB := by
+  unfold targetWeightsTotalMiB headScreenMiB swaKvMiB scratchAndIbsMiB
+  unfold q4kmNonFfnMiB q4kmAmdFfnMiBCeil q4kmNvTotalMiBCeil q4kmFfnWeightsMiB
+  unfold glimmerInterBlocks glimmerInter qkBlockSize globalKv256kFp16MiB
+  unfold rx7800xtCapMiB rtx3060CapMiB
+  omega
+
+-- ============================================================================
+-- Section 11: gfx1101 Q6_K PF128 Tile-16-SOA WMMA Kernel Invariants
+-- ============================================================================
+
+def q6kBlockBytes : Nat := 210
+def q6kTile16Bytes : Nat := 16 * q6kBlockBytes
+
+/-- Exact disjoint byte partition of a 16-row Q6_K Tile-16-SOA superblock (3,360 B):
+    d[16] (32 B) + sc[16][16] (256 B) + qh[2][32]x16B (1,024 B) + ql[4][32]x16B (2,048 B). -/
+theorem q6k_tile16_soa_exact_byte_partition :
+    16 * 2 + 16 * 16 + 2 * 32 * 16 + 4 * 32 * 16 = q6kTile16Bytes ∧
+    q6kTile16Bytes = 3360 := by
+  unfold q6kTile16Bytes q6kBlockBytes
+  decide
+
+/-- Q6_K PF128 stages s_X[128][64] FP16 = 16,384 B <= 32,768 B LDS budget,
+    achieving exact 4x weight HBM traffic reduction vs MTILE=2 (32 rows) on 512-token tiles. -/
+theorem q6k_pf128_lds_and_4x_weight_reuse :
+    128 * 64 * 2 = 16384 ∧
+    16384 ≤ 32768 ∧
+    (512 / 32) = 4 * (512 / 128) := by
+  decide
+
+/-- Two n128 halves x two BK=64 sub-tiles x two 32-K q_groups cover all 256 K-elements
+    exactly once while loading qh/ql0/ql1 only once per n128 half. -/
+theorem q6k_pf128_k_partition_exact :
+    2 * 2 * 2 * 32 = 256 ∧
+    2 * 2 * 64 = 256 := by
+  decide
+
+/-- Q6_K Verify16 Split-K + 8 KiB LDS X-staging:
+    1) s_X[16][256] FP16 = 8,192 B <= 32,768 B LDS budget.
+    2) For any K-superblock count nb and sk_n = 4, the 4 integer-division intervals
+       [(nb*sk)/4, (nb*(sk+1))/4) are monotone and partition [0, nb) with exact sum = nb. -/
+theorem q6k_verify16_lds_and_splitk4_partition (nb : Nat) :
+    16 * 256 * 2 = 8192 ∧
+    8192 ≤ 32768 ∧
+    (nb * 0) / 4 ≤ (nb * 1) / 4 ∧
+    (nb * 1) / 4 ≤ (nb * 2) / 4 ∧
+    (nb * 2) / 4 ≤ (nb * 3) / 4 ∧
+    (nb * 3) / 4 ≤ (nb * 4) / 4 ∧
+    ((nb * 1) / 4 - (nb * 0) / 4) +
+    ((nb * 2) / 4 - (nb * 1) / 4) +
+    ((nb * 3) / 4 - (nb * 2) / 4) +
+    ((nb * 4) / 4 - (nb * 3) / 4) = nb := by
+  omega
+
+/-- NT_STAGGER cyclic phase rotation over a Split-K sub-range [0, kb_cnt) is an exact bijection:
+    every step maps into [0, kb_cnt), distinct steps map to distinct kb_rel, and every target
+    index in [0, kb_cnt) has an exact inverse step. Independent of token row parity is_hi. -/
+theorem nt_stagger_kb_phase_bijection (kb_cnt phase s1 s2 t : Nat)
+    (hp : phase < kb_cnt)
+    (hs1 : s1 < kb_cnt) (hs2 : s2 < kb_cnt) (ht : t < kb_cnt) :
+    let rot := fun s => if s + phase < kb_cnt then s + phase else s + phase - kb_cnt
+    rot s1 < kb_cnt ∧
+    (rot s1 = rot s2 → s1 = s2) ∧
+    (∃ s < kb_cnt, rot s = t) := by
+  dsimp only
+  refine ⟨by split <;> omega, ?_, ?_⟩
+  · intro heq
+    split at heq <;> split at heq <;> omega
+  · by_cases h : phase ≤ t
+    · exact ⟨t - phase, by omega, by split <;> omega⟩
+    · exact ⟨t + kb_cnt - phase, by omega, by split <;> omega⟩
 
 end StrataHetero2GpuProofs

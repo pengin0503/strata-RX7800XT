@@ -1,10 +1,39 @@
 # RX 7800 XT (`gfx1101`) Measured Optimization Ledger (Wins, Failures & Traps)
 
-**Last Updated:** 2026-12-26 (Heterogeneous 28 GB 2-GPU RX 7800 XT KFD + RTX 3060 sm_86: 3-Stream I8RM_F16 Prefill +19.6%, Zero-Extra-LDS Coalesced Verify16 34.00 ms/r min, Q4_K_M 15.77 GiB + 256K Uncompressed FP16 KV + 34 Lean 4 Theorems — Ubuntu 24.04.5 LTS ROCm 10.2 `gfx1101` + CUDA 13.2 `sm_86`)
+**Last Updated:** 2026-12-27 (`gfx1101` Q6_K PF128 + Q6_K Verify16 Split-K/LDS + Q4/Q5/Q6 NT_STAGGER + Q4_K Fused Q+Gate + Full 49-Tensor DF2 Q8_0 + External VRAM Cap Guard + 53 Lean 4 Theorems: 2-GPU `Q4_K_M` Verify16 `36.51 → 33.60 ms/r` [min `33.29 ms/r`, GOLD KLD `0.000400`], 2K Prefill `806 → 870 tok/s` [PF512 `1,133 tok/s`, GOLD KLD `0.000014`], Fixed Decode `125.8 → 143.0 tok/s`; 1-GPU `IQ3_S` Fixed `136.6 → 139.4 tok/s`, Draft `4.87 → 4.71 ms/r` — Ubuntu 24.04.5 LTS ROCm 10.2 `gfx1101` + CUDA 13.2 `sm_86`)
 **Active Consolidated Branch:** `rx7800xt-opt`  
 **Active Target Machine (Stock-Clocked, No OC):** Ubuntu 24.04.5 LTS · Ryzen 7 9700X (8C/16T Zen 5 AVX-512) · 32 GB DDR5-5600 · Radeon RX 7800 XT (`gfx1101`, 60 CUs, 16 GB VRAM, Display `15360 MiB` / Headless `15872 MiB`; historical Win11 `14848 MiB` preserved below as separate reference)
 
 > **Purpose:** Single source of truth for `agy` and future optimization sessions. Every entry below is backed by real silicon measurements on the target PC or verified upstream data. **Update this ledger after every real-hardware run (both wins and failures).**
+
+---
+
+<a id="hetero-2gpu-20261227"></a>
+
+## 2026-12-27 — `gfx1101` Q6_K PF128, Q6_K Split-K + 8 KiB LDS, Q4/Q5/Q6 `NT_STAGGER`, Fused `Q+Gate`, Full DF2 `Q8_0`, & External VRAM Guard [Linux-ROCm10.2-display]
+
+Target: AMD Radeon RX 7800 XT (`gfx1101`, display attached during this run with `~937–1,260 MiB` external desktop VRAM; `0-HIP / 0-ROCr` direct `/dev/kfd` + PM4 + SDMA v6) + NVIDIA GeForce RTX 3060 LHR (`sm_86`, `12,157 MiB`, ClosedRM `595.112.07`, PCIe Gen3 x4, **`+0` replays across entire session: `Replays Since Reset = 1961 → 1961`, `Rollovers = 0`, `SWAP = (0, 0)`**).
+
+- **1. ROCm 10.2 Strict HSACO Build, Full 49-Tensor `DFlash-2 Q8_0`, Base-Model Guard & External VRAM Cap Guard:**
+  - Updated `gen_hsaco_metadata.py` + `test_kfd_hsaco_metadata.py` to accept ROCm 10.2 clang 24 target triple `amdgpu11.01-amd-amdhsa-unknown-gfx1101` (`--strict-gfx1101` PASS: `0 B` scratch, Wave32, `<= 32 KiB` LDS across all kernels; `test_kfd*py` 39/39 PASS).
+  - Implemented full 49-tensor `DFlash-2 Q8_0` (`kfd_df2_wave_bc.hpp`, `kfd_df2_speculative.hpp`): native Q8_0 Tile-16-SOA for `conv_proj` (10) + `selector_hidden` (1), 1 MiB chunked Q8_0→BF16 expansion for `selector_predecessor`/`selector_successor` (`+92.49 MiB` VRAM), `+160 MiB` budget margin, and automatic `[WARN] [DF2 BASE-MODEL MISMATCH]` detection via `general.base_model.0.name` / `dflash.context_length` (`glimmer_gguf_schema.hpp`).
+  - Added live external desktop VRAM subtraction (`/sys/class/drm/renderD<minor>/device/mem_info_vram_used`) in `strata_glimmer_kfd.cpp` before `HeteroSplitPlan::compute`, fixing `Q4_K_M` display-attached `peak_amd` **`16,161.4 MiB (vram_ok=false) → 15,570.0 MiB (vram_ok=true)`** even with `~1.2 GiB` desktop VRAM resident.
+  - **Lean 4 Formal Verification (`proofs/lean/StrataHetero2GpuProofs.lean`):** Fixed Theorem 44 NV split (`11500 → 11800` MiB) and extended to **53/53 theorems PASS** (`0 sorry / 0 admit / 0 axiom / 0 warnings`): Q8_0 `conv_proj`/`selector` alignment & VRAM fit (45–48), `Q6_K PF128` byte partition / 16 KiB LDS / 4× weight reuse (49–51), `Q6_K Verify16` 8 KiB LDS + Split-K=4 partition (52), and `NT_STAGGER` `kb_phase` bijection & row-parity invariance (53).
+
+- **2. RTX 3060 `sm_86` Cleanups + `gfx1101` `Q6_K PF128` + `k_speed=20` Global Optimum (`2-GPU Q4_K_M` Prefill):**
+  - `cuda_ffn_sm86.cu`: deleted unused `ffn_gemm_q6k_raw_kernel` (0-warning nvcc), set `100 KiB` SMEM carveout (`cudaSharedmemCarveoutMaxShared`) on `MT=4` kernels, and skipped wasted `quantize_f16_to_i8_sm86_kernel` (`408` launches/PF512 tile) on non-IQ3 layers (`hetero_wait_nv` `58.1 → 49.68 ms` at `k=22`; `MT=4` confirmed at ~83% of GA106 FP16→FP32 Tensor Core roof: `19.8 / ~24 TFLOPS`).
+  - `gemm_wmma_q6k_tile16_pf128_kernel<128/256>` (`16,384 B` LDS, `0 B` scratch, Wave32): `ffn_down_other (Q6_K, x9)` **`30.40 ms (3,378 us/call) → 21.79 ms (2,421 us/call)` (`-28.3%` / `1.40×` faster)**; full-vocab KLD vs `PF1` scalar exact (`8 × 202,048`): **mean `0.000002`, max `0.000014` (`GOLD`, Top-1 `100.00%`, Top-5 `100.00%`)**.
+  - Updated `HeteroSplitPlan::compute` `heavy_ffn` `k_speed = 20`: **PF512 tile `1,048 → 1,133.3 tok/s` (`+8.1%`, `hetero_wait_nv = 4.60 ms = 1.02%`)**, **2K Prefill `806.3 → 870.4 tok/s` (`+8.0%`)**, M=1 AR `28.49 tok/s`.
+
+- **3. `gfx1101` Verify16 & Draft Kernel Breakthroughs (`Q6_K` Split-K/LDS + `Q4_K` Fused `Q+Gate` + `Q4/Q5/Q6` `NT_STAGGER`):**
+  - Enabled `gridDim.z` Split-K (`v16_sk_down=4`) + `8,192 B` LDS X-staging (`kStageX=true`) + `NT_STAGGER` on `gemm_wmma_q6k_tile16_f16_body<1>` (`113` VGPR, `0 B` scratch) and `NT_STAGGER` + prefetch on `gemm_wmma_q5k_tile16_f16_kernel<1>` (`107` VGPR, `0 B` scratch); wired `Q4_K` fused `Q+Gate` pair (`42/52` layers of `Q4_K_M`, `104` VGPR) and `NT_STAGGER` on `k_wmma_q4k` (`110` VGPR) + `k_wmma_q4k_gu` (`127` VGPR).
+  - **`2-GPU Q4_K_M` Verify16 (`k=19`):** **`36.51 → 33.60 ms/r` (`-2.91 ms/r` / `+8.66%`, `min = 33.29 ms/r`, `first = 33.49 ms`, `Argmax 16/16` exact, `1.17×` faster than `1-GPU IQ3_S`)**; stage wins: `ffn_down_q6k` `2.508 → 1.755 ms/r` (`-30.0%`), `o_proj_other (Q5_K)` `3.136 → 2.529 ms/r` (`-19.4%`), `ffn_gu_q4k_fused` `11.90 → 11.50 ms/r` (`-3.3%`), `ffn_down_q5k` `4.66 → 4.55 ms/r`, `ffn_down_q4k` `2.07 → 2.02 ms/r`.
+  - **Full-Vocab KLD (`16 × 202,048` `Q4_K_M k=20` Verify16 vs `M=1 AR`):** **mean `0.000041`, max `0.000400` (`GOLD`, Top-1 `100.00%`, Top-5 `98.75%`)**.
+  - **`1-GPU IQ3_S` Verify16 & DFlash-2 Draft:** Verify16 **`39.61 → 39.30 ms/r`** (`min = 39.00 ms/r`, `o_proj_q4k` `-9.8%`, `ffn_down_q5k` `-3.4%`); Draft **`4.867 → 4.709 ms/r` (`-3.3%`, `ffn_gu_q4k` `-7.0%`, `o_proj_q4k` `-9.6%`, `lm_head_q6k+sel` `-4.7%`)**.
+  - **14-Prompt Unified Bench A/B (`--variant prefill512 --ctx 4096 --dflash2 tree --include-wrap`, display on RX 7800 XT):**
+    - `1-GPU IQ3_S`: Fixed Decode **`136.62 → 139.38 tok/s` (`+2.02%`)**, `vram_ok=true`, `swap_ok=true`, `needle_ok=true` (`3/3`).
+    - `2-GPU Q4_K_M`: Fixed Decode **`125.80 → 143.00 tok/s` (`+13.68%`)**, Fixed Prefill **`135.88 → 146.99 tok/s` (`+8.18%`)**, Chat Prefill `305.96 → 311.32 tok/s`, Peak AMD VRAM `16,161.4 → 15,570.0 MiB` (`vram_ok=true`, `swap_ok=true`; auto-clamped to `k=30` under `1.2 GiB` display load; headless `k=22` will gain another ~10%).
+  - **Verification Gates:** `test_kfd_native_cxx23` PASS, `test_kfd_wave_abcd_ports` **31/31 PASS**, `test_kfd*py` **39/39 PASS**, `ci_hardware_free_all.py --kfd-fast` **11 PASS / 0 FAIL**, Lean 4 **53/53 PASS**. Rejected trials (`sm_86 Q45K INT8 MMA`, `sm_86 BK=128+HFMA2`, `gfx1101 v_cndmask K-order`, v1.0 DF2 Q8_0 mismatch) logged in [`RX7800XT_REJECTED_EXPERIMENTS_SSOT.md`](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md).
 
 ---
 

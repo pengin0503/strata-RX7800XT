@@ -546,4 +546,61 @@ private:
     uint32_t confirmed_distance_{};
 };
 
+// ============================================================================
+// Pure C++23 Q8_0 -> BF16 Exact Dequant Helpers for DFlash-2 Selector Codebooks
+// ============================================================================
+
+[[nodiscard]] inline constexpr uint64_t df2_q8_0_bf16_bytes(uint64_t q8_0_bytes) noexcept {
+    return (q8_0_bytes / 34ull) * 64ull;
+}
+
+[[nodiscard]] inline float df2_fp16_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            uint32_t e = 127u - 14u;
+            while ((m & 0x0400u) == 0u) {
+                m <<= 1;
+                --e;
+            }
+            bits = sign | (e << 23) | ((m & 0x03FFu) << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    return std::bit_cast<float>(bits);
+}
+
+[[nodiscard]] inline uint16_t df2_f32_to_bf16_rne(float f) noexcept {
+    const uint32_t bits = std::bit_cast<uint32_t>(f);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
+        return static_cast<uint16_t>((bits >> 16) | 0x0040u); // quiet NaN
+    }
+    const uint32_t round_bias = 0x7FFFu + ((bits >> 16) & 1u);
+    return static_cast<uint16_t>((bits + round_bias) >> 16);
+}
+
+inline void df2_dequant_q8_0_blocks_to_bf16(
+    const uint8_t* src, uint16_t* dst, size_t n_blocks) noexcept {
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = src + b * 34ull;
+        const uint16_t d_bits = static_cast<uint16_t>(blk[0]) |
+                                (static_cast<uint16_t>(blk[1]) << 8);
+        const float d = df2_fp16_to_f32(d_bits);
+        uint16_t* out = dst + b * 32ull;
+        for (size_t i = 0; i < 32; ++i) {
+            const float v = d * static_cast<float>(static_cast<int8_t>(blk[2 + i]));
+            out[i] = df2_f32_to_bf16_rne(v);
+        }
+    }
+}
+
 } // namespace strata::kfd

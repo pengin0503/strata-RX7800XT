@@ -6,6 +6,7 @@
 #include "kfd_driver.hpp"
 #include "kfd_ioctl_abi.hpp"
 #include "kfd_pf64_prefill.hpp"
+#include "kfd_model_contract.hpp"
 #include "kfd_hetero_2gpu.hpp"
 #include "kfd_sdma_pipeline.hpp"
 #include "pm4_ib_engine.hpp"
@@ -531,8 +532,31 @@ static void test_board_vram_budget() {
     KFD_CHECK(plan(30).enabled && plan(30).split_blocks == 30);
 }
 
+static void test_ffn_down_inputs() {
+    KFD_CHECK(!needs_iq3_input(12u, 13u));
+    KFD_CHECK(!needs_iq3_input(12u, 13u, 14u, 12u));
+    for (auto iq : {18u, 21u}) {
+        KFD_CHECK(needs_iq3_input(iq, 12u));
+        KFD_CHECK(needs_iq3_input(12u, iq));
+        KFD_CHECK(needs_iq3_input(12u, 13u, iq, 14u));
+        KFD_CHECK(needs_iq3_input(12u, 13u, 14u, iq));
+    }
+    constexpr uint64_t fp16 = 0x1000, gate = 0x2000, up = 0x3000;
+    for (auto qt : {12u, 13u, 14u, 18u, 21u}) {
+        const bool packed = qt == 18u || qt == 21u;
+        for (bool fused_iq3 : {false, true}) {
+            const auto out = ffn_down_inputs(qt, fused_iq3, fp16, gate, up);
+            KFD_CHECK(out.f16 == ((packed && fused_iq3) ? 0u : fp16));
+            KFD_CHECK(out.i8 == (packed ? gate : 0u));
+            KFD_CHECK(out.scale == (packed ? up : 0u));
+            KFD_CHECK(out.needs_quantize() == (packed && !fused_iq3));
+        }
+    }
+}
+
 int main() {
     test_board_vram_budget();
+    test_ffn_down_inputs();
     test_prompt_ring();
     using T = strata::glimmer::SpecialTokens;
     constexpr int32_t reply[]{12, T::kEom, 13, T::kEot, 14, T::kEos};

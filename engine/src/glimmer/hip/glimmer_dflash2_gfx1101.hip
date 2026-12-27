@@ -3498,7 +3498,9 @@ post_norm_res_next_norm_batched_f16_i8_vec4_1024_kernel(
   }
 }
 
-template <int SplitK>
+// Keep the same reduction tree for K-quant consumers. Compiling out the
+// packed epilogue removes the warp max, conversion and both output stores.
+template <int SplitK, bool Pack>
 __global__ void __launch_bounds__(1024, 1)
 post_norm_res_next_norm_batched_f16_i8_splitk_kernel(
     float* __restrict__ res,
@@ -3611,6 +3613,7 @@ post_norm_res_next_norm_batched_f16_i8_splitk_kernel(
       n16[idx] = __half_as_ushort(yh);
       yf = __half2float(yh);
     }
+    if constexpr (!Pack) continue;
     const float amax = warp_max32(fabsf(yf));
     const float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
     const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -3621,10 +3624,19 @@ post_norm_res_next_norm_batched_f16_i8_splitk_kernel(
   }
 }
 
-template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<2>(
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<2, true>(
     float*, const float*, const float*, const float*, float*, uint16_t*, int8_t*, float*,
     int, int, float, float);
-template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<4>(
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<4, true>(
+    float*, const float*, const float*, const float*, float*, uint16_t*, int8_t*, float*,
+    int, int, float, float);
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<1, false>(
+    float*, const float*, const float*, const float*, float*, uint16_t*, int8_t*, float*,
+    int, int, float, float);
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<2, false>(
+    float*, const float*, const float*, const float*, float*, uint16_t*, int8_t*, float*,
+    int, int, float, float);
+template __global__ void post_norm_res_next_norm_batched_f16_i8_splitk_kernel<4, false>(
     float*, const float*, const float*, const float*, float*, uint16_t*, int8_t*, float*,
     int, int, float, float);
 
@@ -13181,7 +13193,8 @@ glimmer_wmma_iq3s_i8_fused_gu_silu_kernel(
       const int gm = m_base + vg * 2 + is_hi;
       if (gm < M) {
         const float g = acc_g[vg];
-        const float v = (g / (1.0f + exp2f(-g * 1.44269504088896340736f))) * acc_u[vg];
+        const float v = XxsGate ? glimmer_silu_mul_exp2(g, acc_u[vg])
+                                : (g / (1.0f + exp2f(-g * kLog2E))) * acc_u[vg];
         const size_t idx = static_cast<size_t>(gm) * N + n_row;
         if (out_f32) out_f32[idx] = v;
         if (out_f16) out_f16[idx] = __half_as_ushort(__float2half(v));

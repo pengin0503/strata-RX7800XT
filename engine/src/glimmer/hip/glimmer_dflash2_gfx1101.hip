@@ -31,6 +31,7 @@ static inline bool read_env_bool(const char* name, bool default_val) {
 #define GGML_COMMON_IMPL_HIP
 #endif
 #include "strata/quant/strata-quant-common.h"
+#include "../glimmer_q6k_bytes.hpp"
 #include "strata/gfx1101/quant_cvt.cuh"
 #include "strata/gfx1101/rdna3_external_wave5_adapt.hpp"
 #include "glimmer_pf64_wave2_gfx1101.hpp"
@@ -14443,6 +14444,26 @@ __device__ __forceinline__ half16_t dequant_q6k_16_u4(
   return out;
 }
 
+// PF128 has runtime plane shifts. Unpack four codes per shift here, but
+// keep the scalar form for unrolled groups where the shifts fold away.
+__device__ __forceinline__ half16_t dequant_q6k_pf128_u4(
+    uint4 ql16, uint4 qh16, float ds, int ql_shift, int qh_shift) {
+  const uint32_t lo[4] = {ql16.x, ql16.y, ql16.z, ql16.w};
+  const uint32_t hi[4] = {qh16.x, qh16.y, qh16.z, qh16.w};
+  half16_t out;
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    uint32_t codes = strata::glimmer::unpack_q6k_bytes(lo[w], hi[w], ql_shift, qh_shift);
+    asm("" : "+v"(codes));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const auto q = static_cast<int8_t>(codes >> (8 * j));
+      out[4 * w + j] = static_cast<_Float16>(ds * static_cast<float>(q));
+    }
+  }
+  return out;
+}
+
 template <int MTILE = 1>
 __global__ void __launch_bounds__(128) gemm_wmma_q5k_tile16_f16_kernel(
     const uint8_t* __restrict__ W,
@@ -14603,7 +14624,9 @@ __global__ void __launch_bounds__(128) gemm_wmma_q5k_tile16_f16_kernel(
   }
 }
 
-// Wave 25: Q4_K / Q5_K 128-row PF128 WMMA (Threads=256 uses BK=128 32 KiB LDS to halve barriers 4->2/kb; 0 B scratch)
+// Q4_K/Q5_K/Q6_K PF128: both block sizes use BK=64 and 16 KiB LDS.
+// Limit scheduling to two row tiles at a time so eight sets of LDS
+// fragments do not overlap in registers. These are compiler fences only.
 template <int Threads = 128>
 __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q4k_tile16_pf128_kernel(
     const uint8_t* __restrict__ W,
@@ -14614,7 +14637,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q4k
   constexpr int Rows = 128;
   constexpr int MT = Rows / 16;  // 8
   constexpr int BK = 64;
-  constexpr int JPerPart = 1;  // 2 for 256t (32 KiB LDS), 1 for 128t (16 KiB LDS)
+  constexpr int JPerPart = 1;
   const int tid = static_cast<int>(threadIdx.x);
   const int wave = tid >> 5;
   const int lane = tid & 31;
@@ -14680,6 +14703,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q4k
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[mt]);
               const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, k_col + 2);
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[mt]);
+              if ((mt & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
           }
           {
@@ -14694,6 +14718,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q4k
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[mt]);
               const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, k_col + 6);
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[mt]);
+              if ((mt & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
           }
         }
@@ -14796,6 +14821,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q5k
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[mt]);
               const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, k_col + 2);
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[mt]);
+              if ((mt & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
           }
           {
@@ -14811,6 +14837,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q5k
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[mt]);
               const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, k_col + 6);
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[mt]);
+              if ((mt & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
           }
         }
@@ -14911,7 +14938,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q6k
           {
             const int qh_shift = sub64 ? 4 : 0;
             const int8_t sc_b = static_cast<int8_t>((sc_w >> (is_hi * 8)) & 0xFFu);
-            const half16_t b_own = dequant_q6k_16_u4(
+            const half16_t b_own = dequant_q6k_pf128_u4(
                 ql0_u4, qh_u4, d * static_cast<float>(sc_b), ql_shift, qh_shift);
             const half16_t b_oth = shfl_xor16_half16(b_own);
             const half16_t b0 = is_hi ? b_oth : b_own;
@@ -14923,12 +14950,13 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q6k
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[mt]);
               const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, 2);
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[mt]);
+              if ((mt & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
           }
           {
             const int qh_shift = sub64 ? 6 : 2;
             const int8_t sc_b = static_cast<int8_t>((sc_w >> (16 + is_hi * 8)) & 0xFFu);
-            const half16_t b_own = dequant_q6k_16_u4(
+            const half16_t b_own = dequant_q6k_pf128_u4(
                 ql1_u4, qh_u4, d * static_cast<float>(sc_b), ql_shift, qh_shift);
             const half16_t b_oth = shfl_xor16_half16(b_own);
             const half16_t b0 = is_hi ? b_oth : b_own;
@@ -14940,6 +14968,7 @@ __global__ void __launch_bounds__(Threads, Threads == 256 ? 1 : 2) gemm_wmma_q6k
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[mt]);
               const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, 6);
               acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[mt]);
+              if ((mt & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
           }
         }
@@ -14971,6 +15000,8 @@ template __global__ void gemm_wmma_q6k_tile16_pf128_kernel<256>(
 // Wave 26 (2-GPU Q4_K_M Prefill): 128-row PF128 Fused Q4_K/Q5_K Gate + Up + SiLU WMMA
 // 16,384 B LDS (s_X[128][64] only, zero grid LUTs), single X staging shared by Gate and Up,
 // eliminates d_ffn_gate/d_ffn_up FP32 HBM round-trips and separate silu_mul launch.
+// Separate the two weight decodes, then schedule four row tiles per
+// group. The shared X fragment feeds both accumulators in this variant.
 template <bool GateQ5, bool UpQ5, int Threads = 256>
 __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_kernel(
     const uint8_t* __restrict__ Wg,
@@ -15086,12 +15117,14 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_k
           const half16_t bg0 = is_hi ? bg_oth : bg_own;
           const half16_t bg1 = is_hi ? bg_own : bg_oth;
 
+          __builtin_amdgcn_sched_barrier(0);
           const half16_t bu_own = UpQ5
               ? dequant_affine_16<true>(qu16, qhu_u4, du * scu0, dminu * mu0, 2 * j64)
               : dequant_q4k_16_u4(qu16, du * scu0, dminu * mu0, 0);
           const half16_t bu_oth = shfl_xor16_half16(bu_own);
           const half16_t bu0 = is_hi ? bu_oth : bu_own;
           const half16_t bu1 = is_hi ? bu_own : bu_oth;
+          __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
           for (int mt = 0; mt < MT; ++mt) {
             const int mr = mt * 16 + lane16;
@@ -15101,6 +15134,7 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_k
             const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, 2);
             acc_g[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg1, acc_g[mt]);
             acc_u[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bu1, acc_u[mt]);
+            if ((mt & 3) == 3) __builtin_amdgcn_sched_barrier(0);
           }
         }
         {
@@ -15111,12 +15145,14 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_k
           const half16_t bg0 = is_hi ? bg_oth : bg_own;
           const half16_t bg1 = is_hi ? bg_own : bg_oth;
 
+          __builtin_amdgcn_sched_barrier(0);
           const half16_t bu_own = UpQ5
               ? dequant_affine_16<true>(qu16, qhu_u4, du * scu1, dminu * mu1, 2 * j64 + 1)
               : dequant_q4k_16_u4(qu16, du * scu1, dminu * mu1, 1);
           const half16_t bu_oth = shfl_xor16_half16(bu_own);
           const half16_t bu0 = is_hi ? bu_oth : bu_own;
           const half16_t bu1 = is_hi ? bu_own : bu_oth;
+          __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
           for (int mt = 0; mt < MT; ++mt) {
             const int mr = mt * 16 + lane16;
@@ -15126,6 +15162,7 @@ __global__ void __launch_bounds__(Threads, 1) gemm_wmma_qk_fused_gu_silu_pf128_k
             const half16_t a1 = load_prefill_x<true>(s_X[mr], mr, 6);
             acc_g[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg1, acc_g[mt]);
             acc_u[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bu1, acc_u[mt]);
+            if ((mt & 3) == 3) __builtin_amdgcn_sched_barrier(0);
           }
         }
       }

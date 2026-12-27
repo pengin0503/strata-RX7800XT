@@ -4,7 +4,7 @@
 Enforces identical conditions across Codex and AGY so benchmark numbers never diverge:
   - Target + draft GGUF SHA-256 verification with (path, size, mtime_ns) stat cache
   - Binary + HSACO SHA-256 recording
-  - Single-load `--batch-jsonl` execution (~5-8x faster 14-prompt wall time; `--isolated` for 14-proc mode)
+  - One model load for 13 prompts (14 with --include-wrap), or one per prompt with --isolated
   - Identical fixed-length + chat + short Needle (+ optional SWA-wrap) prompts
   - Both individual-prompt and summed-stage tok/s reporting
   - Output text SHA-256 parity check against baseline JSON
@@ -16,6 +16,7 @@ Enforces identical conditions across Codex and AGY so benchmark numbers never di
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import hashlib
 import http.client
 import json
@@ -137,19 +138,46 @@ def read_pswp() -> dict[str, int]:
     return out
 
 
-def read_drm_bytes(card_glob: str, filename: str) -> int:
-    for p in sorted(pathlib.Path("/sys/class/drm").glob(f"{card_glob}/device/{filename}")):
+def resolve_card(
+    requested: str,
+    nodes: pathlib.Path = pathlib.Path("/sys/devices/virtual/kfd/kfd/topology/nodes"),
+    drm: pathlib.Path = pathlib.Path("/sys/class/drm"),
+) -> str:
+    """Follow the gfx1101 KFD render node to its DRM card, independent of display order."""
+    cards: set[str] = set()
+    for node in nodes.glob("[0-9]*"):
         try:
-            return int(p.read_text().strip())
-        except (OSError, ValueError):
+            if int((node / "gpu_id").read_text()) == 0:
+                continue
+            props = dict(line.split() for line in (node / "properties").read_text().splitlines()
+                         if len(line.split()) == 2)
+            if props.get("gfx_target_version") != "110001":
+                continue
+            minor = int(props["drm_render_minor"])
+            entries = drm / f"renderD{minor}" / "device" / "drm"
+            cards.update(p.name for p in entries.glob("card*") if re.fullmatch(r"card[0-9]+", p.name))
+        except (OSError, ValueError, KeyError):
             continue
-    return 0
+    if requested == "auto":
+        if len(cards) != 1:
+            raise ValueError(f"Cannot select a unique gfx1101 DRM card from {sorted(cards)}. Specify --card cardN")
+        return next(iter(cards))
+    if not re.fullmatch(r"card[0-9]+", requested) or (cards and requested not in cards):
+        raise ValueError(f"Invalid gfx1101 --card {requested!r}. Detected cards: {sorted(cards)}")
+    return requested
 
 
-def read_amd_power_w(card_glob: str) -> float | None:
+def read_drm_bytes(card: str, filename: str) -> int:
+    try:
+        return int((pathlib.Path("/sys/class/drm") / card / "device" / filename).read_text().strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def read_amd_power_w(card: str) -> float | None:
     """Read instant AMD GPU board power in Watts from Linux hwmon sysfs (power1_average uW)."""
     for fname in ("power1_average", "power1_input"):
-        for p in sorted(pathlib.Path("/sys/class/drm").glob(f"{card_glob}/device/hwmon/hwmon*/{fname}")):
+        for p in sorted(pathlib.Path("/sys/class/drm").glob(f"{card}/device/hwmon/hwmon*/{fname}")):
             try:
                 uw = int(p.read_text().strip())
                 if uw > 0:
@@ -192,7 +220,7 @@ def read_proc_rss_bytes(pid: int) -> int:
 def run_with_telemetry(
     cmd: list[str],
     env: dict[str, str],
-    card_glob: str = "card1",
+    card: str,
     poll_s: float = 0.05,
     sample_nv: bool = False,
 ) -> tuple[str, str, dict[str, Any]]:
@@ -211,11 +239,11 @@ def run_with_telemetry(
     def sampler() -> None:
         tick = 0
         while not stop.is_set():
-            peak["vram_bytes"] = max(peak["vram_bytes"], read_drm_bytes(card_glob, "mem_info_vram_used"))
-            peak["gtt_bytes"] = max(peak["gtt_bytes"], read_drm_bytes(card_glob, "mem_info_gtt_used"))
+            peak["vram_bytes"] = max(peak["vram_bytes"], read_drm_bytes(card, "mem_info_vram_used"))
+            peak["gtt_bytes"] = max(peak["gtt_bytes"], read_drm_bytes(card, "mem_info_gtt_used"))
             peak["rss_bytes"] = max(peak["rss_bytes"], read_proc_rss_bytes(proc.pid))
             if tick % 4 == 0:
-                aw = read_amd_power_w(card_glob)
+                aw = read_amd_power_w(card)
                 if aw is not None:
                     amd_w_samples.append(aw)
                 if sample_nv:
@@ -224,7 +252,7 @@ def run_with_telemetry(
                         peak["nv_vram_mib"] = max(peak["nv_vram_mib"], nv[0])
                         nv_w_samples.append(nv[1])
             tick += 1
-            time.sleep(poll_s)
+            stop.wait(poll_s)
 
     t = threading.Thread(target=sampler, daemon=True)
     t.start()
@@ -384,7 +412,10 @@ def run_serve_prefix_bench(
 ) -> dict[str, Any]:
     """Benchmark multi-turn OpenAI SSE streaming + Prefix KV Reuse against `strata-glimmer-kfd --serve`."""
     parsed = urllib.parse.urlparse(base_url)
-    host = parsed.hostname or "127.0.0.1"
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Expected an HTTP(S) server URL")
+    connection = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    host = parsed.hostname
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     user_turns = turns or [
         "Context: " + ("RDNA3 Wave32 60CU 64MiB MALL RX7800XT + RTX3060 28GB Dual-GPU. " * 24)
@@ -407,49 +438,51 @@ def run_serve_prefix_bench(
             }
         ).encode("utf-8")
 
-        conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
-        t_start = time.perf_counter()
-        conn.request("POST", "/v1/chat/completions", body=payload, headers={"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        if resp.status != 200:
-            body_err = resp.read().decode("utf-8", errors="replace")
-            conn.close()
-            raise RuntimeError(f"POST /v1/chat/completions failed ({resp.status}): {body_err[:400]}")
+        with closing(connection(host, port, timeout=timeout_s)) as conn:
+            t_start = time.perf_counter()
+            conn.request("POST", "/v1/chat/completions", body=payload, headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                body_err = resp.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"POST /v1/chat/completions failed ({resp.status}): {body_err[:400]}")
 
-        ttft_ms = 0.0
-        chunk_times: list[float] = []
-        reply_parts: list[str] = []
-        usage: dict[str, Any] = {}
-        timings: dict[str, Any] = {}
+            ttft_ms = 0.0
+            chunk_times: list[float] = []
+            reply_parts: list[str] = []
+            usage: dict[str, Any] = {}
+            timings: dict[str, Any] = {}
 
-        while True:
-            raw_line = resp.readline()
-            if not raw_line:
-                break
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data: "):
-                continue
-            data_str = line[6:].strip()
-            if data_str == "[DONE]":
-                break
-            obj = json.loads(data_str)
-            choices = obj.get("choices") or []
-            if choices:
-                delta = choices[0].get("delta") or {}
-                piece = delta.get("content")
-                if piece:
-                    now = time.perf_counter()
-                    if not chunk_times:
-                        ttft_ms = (now - t_start) * 1000.0
-                    chunk_times.append(now)
-                    reply_parts.append(piece)
-            if isinstance(obj.get("usage"), dict):
-                usage = obj["usage"]
-            if isinstance(obj.get("timings"), dict):
-                timings = obj["timings"]
+            while True:
+                raw_line = resp.readline()
+                if not raw_line:
+                    raise RuntimeError(f"Turn {idx + 1} ended before [DONE]")
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                obj = json.loads(data_str)
+                if obj.get("error"):
+                    raise RuntimeError(f"Turn {idx + 1} SSE error: {obj['error']}")
+                choices = obj.get("choices") or []
+                if choices:
+                    delta = choices[0].get("delta") or {}
+                    piece = delta.get("content")
+                    if piece:
+                        now = time.perf_counter()
+                        if not chunk_times:
+                            ttft_ms = (now - t_start) * 1000.0
+                        chunk_times.append(now)
+                        reply_parts.append(piece)
+                if isinstance(obj.get("usage"), dict):
+                    usage = obj["usage"]
+                if isinstance(obj.get("timings"), dict):
+                    timings = obj["timings"]
 
-        total_ms = (time.perf_counter() - t_start) * 1000.0
-        conn.close()
+            total_ms = (time.perf_counter() - t_start) * 1000.0
+        if not chunk_times:
+            raise RuntimeError(f"Turn {idx + 1} returned no content for TTFT")
         itls_ms = [(chunk_times[i] - chunk_times[i - 1]) * 1000.0 for i in range(1, len(chunk_times))]
         reply = "".join(reply_parts)
         messages.append({"role": "assistant", "content": reply})
@@ -476,12 +509,11 @@ def run_serve_prefix_bench(
     # Fetch live /v1/status snapshot after multi-turn sequence
     status_snap: dict[str, Any] = {}
     try:
-        conn = http.client.HTTPConnection(host, port, timeout=5.0)
-        conn.request("GET", "/v1/status")
-        resp = conn.getresponse()
-        if resp.status == 200:
-            status_snap = json.loads(resp.read().decode("utf-8"))
-        conn.close()
+        with closing(connection(host, port, timeout=5.0)) as conn:
+            conn.request("GET", "/v1/status")
+            resp = conn.getresponse()
+            if resp.status == 200:
+                status_snap = json.loads(resp.read().decode("utf-8"))
     except (OSError, ValueError):
         pass
 
@@ -988,12 +1020,12 @@ def main() -> int:
     ap.add_argument("--gpu2", default="off", choices=["off", "cuda", "auto"], help="Heterogeneous 2nd GPU mode (RTX 3060 sm_86)")
     ap.add_argument("--ffn-split-nv", type=int, default=0, help="FFN intermediate 256-blocks to offload to RTX 3060 (0=auto)")
     ap.add_argument("--gpu2-fp32-d2h", action="store_true", help="Use exact FP32 D2H instead of FP16 D2H on --gpu2")
-    ap.add_argument("--isolated", action="store_true", help="Run each prompt in a separate process (legacy 14-load mode)")
+    ap.add_argument("--isolated", action="store_true", help="Run each prompt in a separate process")
     ap.add_argument("--serve-bench", action="store_true", help="Also benchmark multi-turn --serve Prefix KV Reuse & SSE latency")
     ap.add_argument("--serve-url", default=None, help="Connect --serve-bench to an already-running server URL instead of spawning")
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--shortlist", type=int, default=49152)
-    ap.add_argument("--card", default="card1")
+    ap.add_argument("--card", default="auto", help="DRM card for telemetry (default: detect gfx1101 from KFD)")
     ap.add_argument("--include-wrap", action="store_true")
     ap.add_argument("--max-vram-mib", type=float, default=15872.0)
     ap.add_argument("--baseline-json", type=pathlib.Path, default=None,
@@ -1027,6 +1059,10 @@ def main() -> int:
             f"FORBIDDEN ENV: GPU_MAX_HW_QUEUES={os.environ['GPU_MAX_HW_QUEUES']} must be unset (see SSOT ledger)"
         )
 
+    try:
+        args.card = resolve_card(args.card)
+    except ValueError as exc:
+        ap.error(str(exc))
     use_sha_cache = not args.no_sha_cache
     model_sha = sha256_file_cached(args.model, use_cache=use_sha_cache)
     draft_sha = sha256_file_cached(args.draft_model, use_cache=use_sha_cache)
@@ -1102,7 +1138,7 @@ def main() -> int:
                 ap.error(f"Baseline {key} SHA-256 differs. Use the same models for parity or --compare-ab for exploratory results")
 
     if not args.isolated:
-        # Fast single-load execution: load + repack model & RTX 3060 ONCE for all 14 prompts (~5-8x faster!)
+        # Load and repack once for the entire suite.
         with tempfile.TemporaryDirectory(prefix="kfd_batch_") as bdir:
             in_jsonl = pathlib.Path(bdir) / "prompts.jsonl"
             out_jsonl = pathlib.Path(bdir) / "results.jsonl"
@@ -1119,7 +1155,7 @@ def main() -> int:
                 "--batch-out", str(out_jsonl),
                 *variant_flags,
             ]
-            _, _, peak = run_with_telemetry(cmd, env=env, card_glob=args.card, sample_nv=sample_nv)
+            _, _, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv)
             all_parsed = parse_batch_jsonl_records(
                 out_jsonl.read_text(encoding="utf-8"),
                 peak=peak,
@@ -1149,7 +1185,7 @@ def main() -> int:
             ]
             if case["chat"]:
                 cmd.append("--chat")
-            stdout, _, peak = run_with_telemetry(cmd, env=env, card_glob=args.card, sample_nv=sample_nv)
+            stdout, _, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv)
             stats = parse_stats(stdout)
             avg_w = float(peak.get("avg_total_gpu_power_w", 0.0))
             dec_tok = int(stats.get("decode_tok", 0))
@@ -1189,7 +1225,8 @@ def main() -> int:
                 "--df2-shortlist", str(args.shortlist),
                 *variant_flags,
             ]
-            sproc = subprocess.Popen(scmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            # No reader drains the server's stdout while the benchmark runs.
+            sproc = subprocess.Popen(scmd, env=env, stdout=subprocess.DEVNULL)
             try:
                 deadline = time.time() + 90.0
                 ready = False
@@ -1214,6 +1251,7 @@ def main() -> int:
                     sproc.wait(timeout=5.0)
                 except subprocess.TimeoutExpired:
                     sproc.kill()
+                    sproc.wait()
 
     baseline_mismatches: list[str] = []
     if baseline is not None:
@@ -1234,6 +1272,8 @@ def main() -> int:
         baseline_mismatches=baseline_mismatches, max_vram_mib=args.max_vram_mib,
         serve_bench=serve_bench_res, workload_sha256=workload_sha256,
     )
+    report["card"] = args.card
+    report["max_vram_mib"] = args.max_vram_mib
     if not args.baseline_json:
         report["gates"]["hash_parity_ok"] = None
     args.output.parent.mkdir(parents=True, exist_ok=True)

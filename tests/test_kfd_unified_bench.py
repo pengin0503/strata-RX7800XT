@@ -1,13 +1,13 @@
 """Hardware-free tests for the unified KFD benchmark report and gates."""
 
 from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import pathlib
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools import kfd_unified_bench as bench
 
@@ -151,6 +151,70 @@ class TelemetryTest(unittest.TestCase):
             )
 
 
+class CardSelectionTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.nodes = pathlib.Path(tmp.name) / "nodes"
+        self.drm = pathlib.Path(tmp.name) / "drm"
+        self.drm.mkdir()
+        self.add_device(1, 100306, 128, "card1")
+        self.add_device(2, 110001, 129, "card0")
+
+    def add_device(self, node_id, gfx, minor, card):
+        node = self.nodes / str(node_id)
+        node.mkdir(parents=True)
+        (node / "gpu_id").write_text(str(node_id))
+        (node / "properties").write_text(f"gfx_target_version {gfx}\ndrm_render_minor {minor}\n")
+        (self.drm / f"renderD{minor}" / "device" / "drm" / card).mkdir(parents=True)
+
+    def test_tracks_gfx1101_instead_of_display_adapter(self):
+        self.assertEqual(bench.resolve_card("auto", self.nodes, self.drm), "card0")
+        with self.assertRaises(ValueError):
+            bench.resolve_card("card1", self.nodes, self.drm)
+
+    def test_no_guess_for_missing_or_ambiguous_topology(self):
+        missing = self.nodes / "absent"
+        with self.assertRaises(ValueError):
+            bench.resolve_card("auto", missing, self.drm)
+        self.assertEqual(bench.resolve_card("card3", missing, self.drm), "card3")
+        self.add_device(3, 110001, 130, "card2")
+        with self.assertRaises(ValueError):
+            bench.resolve_card("auto", self.nodes, self.drm)
+        self.assertEqual(bench.resolve_card("card2", self.nodes, self.drm), "card2")
+        with self.assertRaises(ValueError):
+            bench.resolve_card("card*", self.nodes, self.drm)
+
+
+class ServeStreamTest(unittest.TestCase):
+    def run_stream(self, body):
+        conn = Mock()
+        stream = BytesIO(body)
+        stream.status = 200
+        status = BytesIO(b'{"status":"ok"}')
+        status.status = 200
+        conn.getresponse.side_effect = [stream, status]
+        with patch.object(bench.http.client, "HTTPConnection", return_value=conn):
+            try:
+                return bench.run_serve_prefix_bench("http://127.0.0.1:8000", turns=["hello"])
+            finally:
+                conn.close.assert_called()
+
+    def test_rejects_eof_before_done_even_with_cached_tokens(self):
+        with self.assertRaisesRegex(RuntimeError, "DONE"):
+            self.run_stream(b'data: {"choices":[{"delta":{"content":"ok"}}],"timings":{"cached_tokens":8}}\n\n')
+
+    def test_rejects_stream_errors_and_empty_ttft(self):
+        with self.assertRaisesRegex(RuntimeError, "busy"):
+            self.run_stream(b'data: {"error":{"message":"busy"}}\n\ndata: [DONE]\n\n')
+        with self.assertRaisesRegex(RuntimeError, "content"):
+            self.run_stream(b'data: [DONE]\n\n')
+
+    def test_stream_with_no_space_after_data(self):
+        report = self.run_stream(b'data:{"choices":[{"delta":{"content":"ok"}}]}\n\ndata:[DONE]\n\n')
+        self.assertEqual(report["turns"][0]["reply_chars"], 2)
+
+
 class BenchmarkCommandTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -181,7 +245,7 @@ class BenchmarkCommandTest(unittest.TestCase):
         }))
         self.argv = [
             "kfd_unified_bench.py", "--binary", str(core), "--no-sha-cache", "--model", str(model),
-            "--draft-model", str(draft), "--depth-json", str(self.depth),
+            "--draft-model", str(draft), "--depth-json", str(self.depth), "--card", "card1",
         ]
         self.peak = 15000 * 1024**2
 
@@ -189,6 +253,7 @@ class BenchmarkCommandTest(unittest.TestCase):
         stdout, stderr = StringIO(), StringIO()
         with (
             patch.object(sys, "argv", [*self.argv, "--output", str(output), *options]),
+            patch.object(bench, "resolve_card", return_value="card1"),
             patch.object(bench, "read_drm_bytes", return_value=self.peak),
             patch.object(bench, "read_pswp", return_value={"pswpin": 0, "pswpout": 0}),
             redirect_stdout(stdout),
@@ -210,6 +275,7 @@ class BenchmarkCommandTest(unittest.TestCase):
         cand = self.root / "isolated.json"
         self.assertEqual(self.run_benchmark(cand, "--isolated", "--baseline-json", str(base))[0], 0)
         result = json.loads(cand.read_text())
+        self.assertEqual(result["card"], "card1")
         self.assertTrue(result["gates"]["hash_parity_ok"])
 
     def test_strict_baseline_fails_when_same_case_id_uses_a_different_prompt(self):

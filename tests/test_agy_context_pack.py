@@ -90,7 +90,12 @@ class TestAgyContextPack(unittest.TestCase):
                 "## Current Records\n"
                 "- 32K decode ja: 126.42 tok/s\n"
                 "## Next Action Queue\n"
-                "- Test STRATA_HIP_GRAPH=1 on Linux KFD\n",
+                "- Test STRATA_HIP_GRAPH=1 on Linux KFD\n"
+                "## History\n"
+                "## Current records — previous week\n"
+                "- Old record\n"
+                "## Active Priority — previous week\n"
+                "- Superseded task\n",
                 encoding="utf-8",
             )
             (fake_repo / "docs" / "RX7800XT_MEASURED_LEDGER.md").write_text(

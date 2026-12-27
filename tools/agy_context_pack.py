@@ -486,6 +486,9 @@ def parse_next_action(repo_root: Path) -> dict[str, Any]:
             "next_action_queue": [],
         }
 
+    # The dated archive retains its original "Current records" and queue
+    # headings. Keep those entries out of the active session handoff.
+    text = text.partition("\n## History\n")[0]
     current_records = _extract_section_bullets(
         text,
         ("current records", "measured records", "verified records", "records"),

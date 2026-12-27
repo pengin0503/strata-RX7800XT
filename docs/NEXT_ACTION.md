@@ -1,6 +1,28 @@
 # Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
-> **Codex / AGY Sync Guard**: Before starting any experiment or benchmark, check [`docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md`](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) (do-not-repeat ledger) and run [`tools/kfd_unified_bench.py`](../tools/kfd_unified_bench.py) so both agents enforce identical GGUF SHA-256, identical prompts, individual+summed tok/s, KL=0, and 0-swap VRAM gates.
+[Single-GPU KFD guide (日本語)](KFD_RX7800XT.md) · [Swift build](#swift-preflight) · [Hardware measurements](RX7800XT_MEASURED_LEDGER.md) · [Rejected experiments](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) · [History](#history)
+
+## Current records
+
+- The latest changes to KFD uploads, memory planning and tree commits await RX 7800 XT verification.
+- The [CPU measurements and allocation estimates](KFD_RX7800XT.md#evidence) describe host and buffer costs only.
+- On 2026-12-25 the IQ3_S and Q4_K pair reached 131.935 fixed and 98.623 chat tok/s on one headless card.
+- [That run](bench-results/kfd-history-vocabulary-20261225/README.md) used PF64 and two pooled passes.
+- [The 8K run](RX7800XT_MEASURED_LEDGER.md#split-ffn) reached 709.75 fresh prefill tok/s with automatic width.
+- [The 2026-12-26 results](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261226) include a second GPU.
+
+## Next action queue
+
+- Rebuild both host binary and HSACOs on ROCm 10.2. Verify Wave32, zero private scratch and LDS ≤ 32 KiB.
+- Check SDMA startup and repeated loads. Compare load+repack+IB time separately from generation.
+- [Compare against ef15fc3d5](KFD_RX7800XT.md#compare) on one RX 7800 XT using the current runner on both sides.
+- Check isolated, batch and streaming modes with Japanese prompts. Investigate any changed output hashes.
+- Exercise Tree32 upper branches and compressed Tree16 ring wrap separately. Check prompt replay near SWA wrap.
+- Require KLD ≤ 0.006, Needle 3/3, stable execution, no swap or unintended spill, and the configured VRAM budget.
+
+## History
+
+The dated notes below retain their original priorities and measurements. Use the queue above for new runs.
 
 > **External references**: Performance-first external repository list (multi-GPU + RDNA3, incl. previously surveyed known references) is in [`docs/EXTERNAL_REFERENCES.md`](EXTERNAL_REFERENCES.md). Check it before surveying new external engines or kernels.
 
@@ -33,7 +55,7 @@
   5. **Real-HW Benchmark & CI Acceleration + Safe Repo Cleanup:** Added single-load `--batch-jsonl` / `--batch-out` to `strata-glimmer-kfd` (Test 30/30 PASS) and made single-load + stat-cached SHA-256 the default in `tools/kfd_unified_bench.py` (`--isolated` keeps legacy 14-process mode), added AMD+NV power/`tok/J`, `--serve-bench` (multi-turn SSE TTFT / ITL p50/p95 / Prefix KV Reuse), `--compare-ab` Markdown diff generator, 1-command `tools/RUN-KFD-2GPU-AB-LINUX.sh`, and `tools/ci_hardware_free_all.py --kfd-fast`; safely pruned 19 zero-reference legacy scripts/tests (`s11p15..22` + Windows `.bat`).
 - **Real-Hardware 1-Command Rebuild & A/B Reproduction (run in `~/Strata` on Ubuntu 24.04.5 LTS):**
   ```bash
-  # 1-Command incremental rebuild + paired A/B Markdown diff (single-load 14-prompt default):
+  # One model load per suite. Use --include-wrap to add a 14th prompt.
   bash tools/RUN-KFD-2GPU-AB-LINUX.sh --mode q4km-vs-iq3s   # 2-GPU Q4_K_M vs 1-GPU IQ3_S
   bash tools/RUN-KFD-2GPU-AB-LINUX.sh --mode df2-q8-vs-q4   # DFlash-2 Q8_0 vs INT4-Q4_K
   bash tools/RUN-KFD-2GPU-AB-LINUX.sh --mode serve-bench    # --serve Multi-Turn Prefix KV Reuse + SSE TTFT/ITL
@@ -998,6 +1020,8 @@ Full historical detail: [`RX7800XT_2026-12-07_SUMMARY.md`](ARCHIVE_RX7800XT_HIST
   - Windows `K:\Models` (`nvme1n1`) mounted **read-only** at `/mnt/win-k-models`
   - Mount script: `tools/MOUNT-WIN-K-MODELS-RO-LINUX.sh`
   - **Safety Rule**: Never mount the Windows NTFS volume read-write while Windows Fast Startup / hibernation could exist; always use the read-only helper script.
+
+<a id="swift-preflight"></a>
 
 ### Pre-Flight Verification Commands (Linux `~/Strata`)
 ```bash

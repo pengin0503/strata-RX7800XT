@@ -2,6 +2,11 @@
 
 **Radeon RX 7800 XTで生成AIモデルをローカル実行する、Ubuntu向けの推論エンジンです。** [Strata](https://github.com/Niko1221/Strata) をベースに、ネイティブGGUFの推論をRDNA 3向けに最適化しています。デスクトップアプリとCLIで使えます。
 
+| 使いたいモデル | 最初に読む手順 |
+| --- | --- |
+| Muse Glimmer 1.5 30B IQ3_S | [RX 7800 XT 1 枚でのネイティブ KFD ビルド、速度・VRAM の比較](docs/KFD_RX7800XT.md) |
+| Qwen4-35B-A3B Swift IQ3_XXS | [Swift GGUF と追加ファイルの準備](docs/SWIFT_Q4LITE_AB.md)・[実測と再現手順](docs/SWIFT_LONG_AB.md) |
+
 ## 対応環境
 
 | 項目 | 検証した構成 |
@@ -9,7 +14,7 @@
 | GPU | AMD Radeon RX 7800 XT（gfx1101、VRAM 16 GiB） |
 | OS・GPUランタイム | Ubuntu 24.04.5 LTS、ROCm 10.2 |
 | CPU・メモリ | Ryzen 7 9700X、DDR5-5600 32 GB |
-| モデル | Qwen4-35B-A3B Swift IQ3_XXS（ネイティブGGUF） |
+| モデル | Muse Glimmer 1.5 30B IQ3_S、Qwen4-35B-A3B Swift IQ3_XXS（ネイティブGGUF） |
 
 Windowsは対象外です。RTX 3060を含むLinux CUDAとCPUの経路もありますが、下の数値はRX 7800 XTのものです。VRAM予算はRX 7800 XTで画面を出す場合15,360 MiB、[iGPUで画面を出してRX 7800 XTを推論専用にする場合](docs/ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md)15,872 MiBです。
 
@@ -22,16 +27,21 @@ bash tools/ROCM-ENV-DOCTOR-LINUX.sh
 ```
 
 - **デスクトップアプリ:** `bash tools/BUILD-TAURI-DESKTOP-LINUX.sh` で `.deb` / `.AppImage` を作れます。[ビルドスクリプトの使い方](tools/BUILD-TAURI-DESKTOP-LINUX.sh)
-- **CLI:** [Linuxでのビルド・実行手順](docs/NEXT_ACTION.md#pre-flight-verification-commands-linux-strata)。Swiftでは `-DSTRATA_GEOMETRY=q4_lite` を指定します。
+- **Glimmer CLI** は [KFD の実機向けビルド](docs/KFD_RX7800XT.md#build)から始めます。GPU コードの事前コンパイルが必要です。
+- **Swift CLI** は [Linux でのビルド・実行手順](docs/NEXT_ACTION.md#swift-preflight)に従って `-DSTRATA_GEOMETRY=q4_lite` を指定します。
 - **モデルファイル:** [Swift GGUFと追加ファイルの組み合わせ](docs/SWIFT_Q4LITE_AB.md)。以下の実測は別ファイルのQ8_0 PLEを使用し、投機生成ではSwiftに合うMTP・語彙ファイル、DFlash2では別途drafterパックも使用しています。モデル本体だけでなく、追加ファイル分の空き容量も用意してください。PLEはSSDに置けます。OSのスワップとは別です。
 
 Mistral 5 Nano 95Bは、対応GGUFを読み込んだllama.cppを[デスクトップのカスタムモデルAPIに接続](docs/NEMOCHONK_DESKTOP.md)して試せます。ネイティブ対応は準備中です。
 
 ## RTX 3060を追加する場合（実験的）
 
-RTX 3060とRX 7800 XTの2枚で分担する[混在GPUの設定手順](docs/SWIFT_MIXED_NATIVE_CONFIG.md)もあります。実機での速度は未検証です。通常の1枚構成は変わりません。
+Glimmer の [RX 7800 XT と RTX 3060 の実機測定](docs/RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261226)は 2 枚構成の記録です。[Swift の混在 GPU 設定](docs/SWIFT_MIXED_NATIVE_CONFIG.md)は実機での速度が未検証です。
 
 ## RX 7800 XTの実測
+
+Glimmer は [1 枚構成の Tree16 による生成](docs/bench-results/kfd-history-vocabulary-20261225/README.md)と [8K 入力の処理](docs/RX7800XT_MEASURED_LEDGER.md#split-ffn)を参照してください。[最新の変更と検証範囲](docs/KFD_RX7800XT.md#evidence)は別にまとめています。
+
+### Swift の測定条件
 
 いずれもSwift IQ3_XXS、Ubuntu、RX 7800 XTで画面出力（VRAM予算15,360 MiB）、スワップなし。速度は3回測定の中央値です（単発と書いたものを除く）。
 

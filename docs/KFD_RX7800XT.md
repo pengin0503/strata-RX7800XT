@@ -1,0 +1,131 @@
+# RX 7800 XT 1 枚で Glimmer を検証する
+
+ここでは Muse Glimmer 1.5 30B の IQ3_S と DFlash-2 INT4 Q4_K を使う。対象は Ubuntu 24.04、Radeon RX 7800 XT（`gfx1101`）、ネイティブ KFD 実行。ROCm は GPU コードの事前コンパイルに使う。
+
+| 目的 | 参照先 |
+| --- | --- |
+| すぐにビルドして確認する | [CPU テスト](#host)・[実機向けビルド](#build) |
+| 変更前後で速度とメモリを比べる | [同じ条件で測る](#compare)・[結果の読み方](#interpret) |
+| 変更点を追う | [今回の検証範囲](#evidence)・[次の作業](NEXT_ACTION.md) |
+| 過去の実機データを調べる | [1 枚の測定記録](bench-results/kfd-history-vocabulary-20261225/README.md)・[2 枚の測定記録](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261226)・[棄却した実験](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) |
+
+<a id="host"></a>
+
+## CPU テスト
+
+リポジトリのルートで実行する。CMake 3.22 以降と C++23 コンパイラを使う。Linux の KFD、DRM の開発用ヘッダーがない環境では実行ファイルが `[SKIP]` で終了することがある。HTTP の試験はループバックで待ち受ける。
+
+```bash
+cmake -S engine/src/kfd_native -B build-kfd-native -DCMAKE_BUILD_TYPE=Release
+cmake --build build-kfd-native -j4 --target strata-glimmer-kfd \
+  test_kfd_native_cxx23 test_kfd_wave_abcd_ports bench_host_pipeline bench_prefix_reuse
+./build-kfd-native/test_kfd_native_cxx23
+./build-kfd-native/test_kfd_wave_abcd_ports
+python3 -m unittest discover -s tests -p 'test_kfd*py'
+python3 tools/kfd_unified_bench.py --self-test
+./build-kfd-native/bench_host_pipeline
+./build-kfd-native/bench_prefix_reuse
+```
+
+<a id="build"></a>
+
+## 実機向けビルド
+
+実機の標準構成は [ROCm 10.2](../AGENTS.md) と `/dev/kfd`。先に `bash tools/ROCM-ENV-DOCTOR-LINUX.sh` で GPU とツールチェーンを確認する。以下の Bash コマンドは同じシェルで実行する。
+
+```bash
+unset GPU_MAX_HW_QUEUES HSA_OVERRIDE_GFX_VERSION STRATA_DRIVE_TEMP
+export STRATA_HIP_SAFE_CAP_MIB=15872  # RX 7800 XT で画面出力する場合は 15360
+swapon --show
+export ROCM_PATH=/opt/rocm/core-10.2  # 実際の SDK の場所に合わせる
+export PATH="$ROCM_PATH/lib/llvm/bin:$ROCM_PATH/llvm/bin:$PATH"
+
+build_kfd_revision() {
+  local tree="$1"
+  cmake -S "$tree/engine/src/kfd_native" -B "$tree/build-kfd-native" \
+    -DCMAKE_BUILD_TYPE=Release -DSTRATA_KFD_ENABLE_CUDA_SM86=OFF &&
+  cmake --build "$tree/build-kfd-native" -j4 --target strata-glimmer-kfd &&
+  cmake -S "$tree/engine/src/kfd_native" -B "$tree/build-kfd-native-hsaco" \
+    -DCMAKE_BUILD_TYPE=Release -DSTRATA_BUILD_OFFLINE_HSACO=ON &&
+  cmake --build "$tree/build-kfd-native-hsaco" -j4 --target glimmer_hsaco_offline
+}
+build_kfd_revision "$PWD"
+```
+
+`glimmer_hsaco_offline` の完了を確認する。`.hsaco` ファイルはリソース検査に失敗した場合も残り得る。`STRICT_GFX1101_FAIL` があればビルドを止め、コンパイラのバージョンと失敗したシンボルを記録する。今回の圧縮 KV 修正を反映するにはバイナリと HSACO の両方の更新が必要。
+
+<a id="compare"></a>
+
+## 同じ条件で測る
+
+変更前の `ef15fc3d5` を別ディレクトリにチェックアウトし、両方の実行ファイルを**新しい計測ツール**から呼ぶ。モデルの保存先、画面出力の有無と VRAM 上限を両方で揃える。スワップと意図しない SSD 退避は 0 B が条件。
+
+```bash
+BASE_TREE="$(mktemp -d)/base"
+git worktree add --detach "$BASE_TREE" ef15fc3d5 && build_kfd_revision "$BASE_TREE"
+```
+
+両方のビルドが通ったら次を実行する。`--card auto` は KFD から `gfx1101` の DRM カードを探す。候補が一意でない場合は `--card card0` など実機のカード番号を指定する。
+
+```bash
+MODEL_DIR="$HOME/muse-glimmer-1.5"
+MODEL="$MODEL_DIR/KLDQ-v4/Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf"
+DRAFT="$MODEL_DIR/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+OUT="$(mktemp -d)"
+printf 'Reports in %s\n' "$OUT"
+common=(--model "$MODEL" --draft-model "$DRAFT" --gpu2 off --card auto
+        --ctx 4096 --dflash2 tree --variant prefill512 --include-wrap
+        --max-vram-mib "$STRATA_HIP_SAFE_CAP_MIB")
+
+bench_kfd_revision() {
+  local tree="$1" dest="$2"
+  shift 2
+  python3 tools/kfd_unified_bench.py "${common[@]}" \
+    --binary "$tree/build-kfd-native/strata-glimmer-kfd" \
+    --hsaco-dir "$tree/build-kfd-native-hsaco/hsaco" \
+    --output "$dest" "$@"
+}
+bench_kfd_revision "$BASE_TREE" "$OUT/base.json" &&
+bench_kfd_revision "$PWD" "$OUT/candidate.json" --baseline-json "$OUT/base.json" &&
+python3 tools/kfd_unified_bench.py --compare-ab "$OUT/base.json" "$OUT/candidate.json"
+```
+
+- 標準は固定 4 件、チャット 6 件、短い Needle 3 件の計 13 件。`--include-wrap` で SWA の折り返しを加えた 14 件になる。`--isolated` は 1 件ずつプロセスを起動するため、短い入力に応じた KV 確保量の確認にも使える。
+- `--serve-bench` を両方に足すと、3 ターンの初回応答時間（TTFT）、配信間隔、再利用トークン数も測る。配信間隔は SSE チャンク単位。1 チャンクに複数トークンが入る場合がある。
+- 速度比較は A→B と B→A で順番を入れ替えて繰り返し、各 JSON を別名で保存する。短い入力では PF512 を指定しても小さいタイルが選ばれる。新規 8K の速度は [長文用の手順](bench-results/kfd-split-attention-20261224/README.md) で別に測る。
+
+<a id="interpret"></a>
+
+## 結果の読み方
+
+| 確認する値 | 判定 |
+| --- | --- |
+| `fixed_aggregate` / `chat_aggregate` | 各段階の合計トークン数を合計秒数で割った速度を比較する。起動と重みの転送は実行ログの `load+repack+IB` で別に見る。 |
+| `hash_parity_ok` | `--baseline-json` でモデル 2 本、入力、予算、全ケースの出力テキストを照合する。古い JSON やモデル変更を含む `--compare-ab` は参考比較に使う。 |
+| `vram_ok` / `swap_ok` | ボードのサンプルピークが上限以内で、`pswpin` と `pswpout` の増分がともに 0。未取得は失敗。短いピークの見逃しと他プロセスの影響に注意する。 |
+| `needle_ok` / `kl_ok` | Needle は 3/3 を要求する。KL は `--probe-dir` に専用の `runner` と対応 HSACO を用意した場合だけ測る。`null` は未測定。既定は完全一致、許容差を使う場合は `--kl-tol 0.006` 以下。 |
+
+出力ハッシュが違うときは `baseline_hash_mismatches` のケースから確認する。特に日本語と多言語では、バッチとサーバーがリクエストごとにドラフト語彙を更新する。採用前に [実験手順](ARCHITECTURE_EXPERIMENT_PROTOCOL.md) に従い、実機で KLD、実際の回答、長文の再現性、連続実行、SSD 退避を確認する。短い Needle の合格だけでは長文の精度は分からない。
+
+`--dflash2 tree32` は上位ノードを採用したときだけ追加の 16 行を計算する。`--kv-2bit` で圧縮領域に達する場合は `off`、`tree`、`tree-chain` が対象で、Tree32 と検証リプレイは非対応。`--ctx 4096` の試験だけでは圧縮領域の検証にはならない。
+
+<a id="evidence"></a>
+
+## 今回の検証範囲
+
+`ef15fc3d5` からの変更。下表は RX 7800 XT の推論実測には含めない。
+
+| 項目 | 変更前 | 変更後 | 根拠 |
+| --- | ---: | ---: | --- |
+| UTF-8 デコード、ASCII | 1.993 ms | 0.863 ms | CPU ベンチ中央値 |
+| UTF-8 デコード、日本語・絵文字・コード混在 | 2.603 ms | 1.535 ms | CPU ベンチ中央値 |
+| PF512、Tree16、作業バッファとツリー用 KV | 259.63 MiB | 176.71 MiB | 静的計算、層により FFN を別々に計算 |
+| 同条件で全層の広い FFN が融合可能 | 259.63 MiB | 123.09 MiB | 静的計算 |
+| PF512 の追加コマンド領域 | 4 MiB | 2.5 MiB | 512 KiB × 5 本 |
+| 単発で入力 16、最大出力 193、4K のグローバル FP16 KV | 52 MiB | 2.64 MiB | 13 層 × K/V × 256 要素 × 2 B × 208 行 |
+
+CPU 試験は AMD EPYC 9V74 の 1 コアに固定し、GCC 14.2 で `-O3 -march=native`、256 KiB、合成語彙 268 件、変更前後を交互に 5 回ずつ実行した。各出力のチェックサムは一致した。
+
+静的計算は `H=6656`、`I=19968`、`Q=4096`、`KV=256`、52 層、語彙 202048、WMMA、FP16 post-norm、非圧縮、各バッファを 4 KiB に切り上げた値。重み、画面表示、ヘッド候補の絞り込み、他のキャッシュなどを含むボード全体のピークは別途測定する。バッチとサーバーは次の入力に備えてコンテキスト全体の容量を確保する。
+
+オフライン検証では AMD ROCm 7.2.4 の clang 22 で変更前後の 5 本をコンパイルし、全 765 カーネルのリソース情報が一致した。同環境では両方で DFlash-2 の同じ 137 件に非ゼロの private segment があり、厳格検査は失敗した。変更した `tree_kv_compact_accepted_kernel` は 0 B。標準環境の ROCm 10.2 での検査と実機検証は未実施。

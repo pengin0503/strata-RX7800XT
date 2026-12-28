@@ -6,6 +6,7 @@
 // ============================================================================
 
 #include "glimmer_dflash2_gfx1101.hpp"
+#include "glimmer_df2_topk.hpp"
 
 #include <hip/hip_fp16.h>
 #include <cmath>
@@ -8190,9 +8191,7 @@ static constexpr int kTopKParts = 64;
 static constexpr int kTopKChunkMax = 4096;  // supports V <= 64 * 4096 = 262,144
 
 __device__ __forceinline__ bool df2_better(float va, int32_t ia, float vb, int32_t ib) {
-  if (ia < 0 || isnan(va)) return false;
-  if (ib < 0 || isnan(vb)) return true;
-  return (va > vb) || (va == vb && ia < ib);
+  return draft_topk::better({va, ia}, {vb, ib});
 }
 
 // Pass 1: per-row 64-way partial Top-16 with register-resident logits (no reg_i[])
@@ -8287,10 +8286,49 @@ __global__ void __launch_bounds__(256) df2_topk16_part_kernel(
   }
 }
 
-// Wave s11p46 Track 3 (opt-in STRATA_GLIMMER_DF2_TOPK_VEC4=1, default OFF):
+// Alternate buffers so the next round cannot overwrite unread winners.
+__device__ __forceinline__ draft_topk::Candidate df2_topk_block_best(
+    float tbv, int32_t tbi, int k, int wave, int lane,
+    float (&s_wv)[2][8], int32_t (&s_wi)[2][8]) {
+  float bv = tbv;
+  int32_t bi = tbi;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ov = __shfl_xor(bv, o, 32);
+    const int32_t oi = __shfl_xor(bi, o, 32);
+    if (df2_better(ov, oi, bv, bi)) {
+      bv = ov;
+      bi = oi;
+    }
+  }
+
+  const int buf = k & 1;
+  if (lane == 0) {
+    s_wv[buf][wave] = bv;
+    s_wi[buf][wave] = bi;
+  }
+  __syncthreads();
+
+  // Every wave reduces the 8 wave-winners locally via Wave32 shuffle (0 extra barriers).
+  float wv = (lane < 8) ? s_wv[buf][lane] : -INFINITY;
+  int32_t wi = (lane < 8) ? s_wi[buf][lane] : 0x7fffffff;
+#pragma unroll
+  for (int o = 4; o > 0; o >>= 1) {
+    const float ov = __shfl_xor(wv, o, 32);
+    const int32_t oi = __shfl_xor(wi, o, 32);
+    if (df2_better(ov, oi, wv, wi)) {
+      wv = ov;
+      wi = oi;
+    }
+  }
+  const float v = __shfl(wv, 0, 32);
+  const int32_t ix = __shfl(wi, 0, 32);
+  return {v, ix};
+}
+
 // Coalesced float4 (128-bit) loads across [beg, end] with uniform head alignment
 // (`lead` in 0..3 so all 64 partitions vectorize even when chunk % 4 != 0, e.g.
-// V = 202048 -> chunk = 3157), and wave-0-only LDS reduction across s_wv/s_wi.
+// V = 202048 -> chunk = 3157), and one barrier per round.
 template <int kPerThread>
 __global__ void __launch_bounds__(256) df2_topk16_part_vec4_kernel(
     const float* __restrict__ logits,
@@ -8351,45 +8389,12 @@ __global__ void __launch_bounds__(256) df2_topk16_part_vec4_kernel(
     if (i0 + 3 >= 0 && i0 + 3 < len && df2_better(x4.w, i0 + 3, tbv, tbi)) { tbv = x4.w; tbi = i0 + 3; }
   }
 
+  draft_topk::Candidate selected{-INFINITY, -1};
   for (int k = 0; k < 16; ++k) {
-    float bv = tbv;
-    int32_t bi = tbi;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      const float ov = __shfl_xor(bv, o, 32);
-      const int32_t oi = __shfl_xor(bi, o, 32);
-      if (df2_better(ov, oi, bv, bi)) {
-        bv = ov;
-        bi = oi;
-      }
-    }
-
-    const int buf = k & 1;
-    if (lane == 0) {
-      s_wv[buf][wave] = bv;
-      s_wi[buf][wave] = bi;
-    }
-    __syncthreads();
-
-    // Every wave reduces the 8 wave-winners locally via Wave32 shuffle (0 extra barriers).
-    float wv = (lane < 8) ? s_wv[buf][lane] : -INFINITY;
-    int32_t wi = (lane < 8) ? s_wi[buf][lane] : 0x7fffffff;
-#pragma unroll
-    for (int o = 4; o > 0; o >>= 1) {
-      const float ov = __shfl_xor(wv, o, 32);
-      const int32_t oi = __shfl_xor(wi, o, 32);
-      if (df2_better(ov, oi, wv, wi)) {
-        wv = ov;
-        wi = oi;
-      }
-    }
-    const float v = __shfl(wv, 0, 32);
-    const int32_t ix = __shfl(wi, 0, 32);
-    if (wave == 0 && lane == 0) {
-      const size_t out_off = (static_cast<size_t>(slot) * kTopKParts + blk) * 16ULL + k;
-      part_val[out_off] = v;
-      part_idx[out_off] = (v == -INFINITY) ? -1 : (beg + ix);
-    }
+    const auto winner = df2_topk_block_best(tbv, tbi, k, wave, lane, s_wv, s_wi);
+    const float v = winner.value;
+    const int32_t ix = winner.index;
+    if (tid == k) selected = winner;
 
     if (k + 1 < 16) {
       const int32_t pos = ix + lead;
@@ -8413,10 +8418,15 @@ __global__ void __launch_bounds__(256) df2_topk16_part_vec4_kernel(
       }
     }
   }
+  // The first half-wave writes all ranks in score order in one pass.
+  if (tid < 16) {
+    const size_t out = (static_cast<size_t>(slot) * kTopKParts + blk) * 16ULL + tid;
+    part_val[out] = selected.value;
+    part_idx[out] = selected.value == -INFINITY ? -1 : beg + selected.index;
+  }
 }
 
-// Pass 2: merge 64 * 16 = 1024 candidates per slot (4 per thread in registers)
-// using double-buffered 8-wave reduction slots (192 B LDS, 16 barriers total).
+// Pass 2: merge 64 * 16 candidates. Only the score and ID cross waves.
 __global__ void __launch_bounds__(256) df2_topk16_merge_tiles_kernel(
     const float* __restrict__ part_val,
     const int32_t* __restrict__ part_idx,
@@ -8429,92 +8439,32 @@ __global__ void __launch_bounds__(256) df2_topk16_merge_tiles_kernel(
   const int lane = tid & 31;
   const size_t base = static_cast<size_t>(slot) * kTopKParts * 16ULL;
 
-  // Double-buffered 8-wave winner slots: 2 * 8 * (4 + 4 + 4) = 192 B LDS (16-byte aligned).
   __shared__ __align__(16) float s_wv[2][8];
   __shared__ __align__(16) int32_t s_wi[2][8];
-  __shared__ __align__(16) int32_t s_wp[2][8];
 
-  float rv[4];
-  int32_t ri[4];
-  float tbv = -INFINITY;
-  int32_t tbi = 0x7fffffff;
-  int32_t tbp = -1;
+  draft_topk::MergeLane candidates;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    const int idx = tid + j * 256;
-    const float x = part_val[base + idx];
-    const int32_t ix = part_idx[base + idx];
-    rv[j] = x;
-    ri[j] = ix;
-    if (ix >= 0 && df2_better(x, ix, tbv, tbi)) {
-      tbv = x;
-      tbi = ix;
-      tbp = idx;
+    const size_t idx = base + tid + j * 256;
+    candidates.items[j] = {part_val[idx], part_idx[idx]};
+  }
+
+  auto local = candidates.best();
+  draft_topk::Candidate selected{-INFINITY, -1};
+  for (int k = 0; k < 16; ++k) {
+    const auto winner = df2_topk_block_best(local.value, local.index, k, wave, lane, s_wv, s_wi);
+    if (tid == k) selected = winner;
+    if (k + 1 < 16 && winner.index >= 0 && local.index == winner.index) {
+      candidates.remove(winner.index);
+      local = candidates.best();
     }
   }
 
-  for (int k = 0; k < 16; ++k) {
-    float bv = tbv;
-    int32_t bi = tbi;
-    int32_t bp = tbp;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      const float ov = __shfl_xor(bv, o, 32);
-      const int32_t oi = __shfl_xor(bi, o, 32);
-      const int32_t op = __shfl_xor(bp, o, 32);
-      if (df2_better(ov, oi, bv, bi)) {
-        bv = ov;
-        bi = oi;
-        bp = op;
-      }
-    }
-
-    const int buf = k & 1;
-    if (lane == 0) {
-      s_wv[buf][wave] = bv;
-      s_wi[buf][wave] = bi;
-      s_wp[buf][wave] = bp;
-    }
-    __syncthreads();  // Single barrier per k (double-buffer protects next step's write)
-
-    float v = s_wv[buf][0];
-    int32_t ix = s_wi[buf][0];
-    int32_t p = s_wp[buf][0];
-#pragma unroll
-    for (int w = 1; w < 8; ++w) {
-      const float cand_v = s_wv[buf][w];
-      const int32_t cand_i = s_wi[buf][w];
-      const int32_t cand_p = s_wp[buf][w];
-      if (df2_better(cand_v, cand_i, v, ix)) {
-        v = cand_v;
-        ix = cand_i;
-        p = cand_p;
-      }
-    }
-
-    if (tid == 0) {
-      top16_val[slot * 16 + k] = v;
-      // Slices are sorted, so slot order already breaks ties by original ID.
-      // Translate just the winners before any codebook or tree sees them.
-      top16_idx[slot * 16 + k] = p < 0 ? -1 :
-          (tiles ? tiles[ix >> 4] * 16 + (ix & 15) : ix);
-    }
-
-    if (k + 1 < 16 && p >= 0 && (p & 255) == tid) {
-      ri[p >> 8] = -1;
-      tbv = -INFINITY;
-      tbi = 0x7fffffff;
-      tbp = -1;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const int32_t ix2 = ri[j];
-        if (ix2 >= 0 && df2_better(rv[j], ix2, tbv, tbi)) {
-          tbv = rv[j];
-          tbi = ix2;
-          tbp = tid + j * 256;
-        }
-      }
-    }
+  if (tid < 16) {
+    const int32_t ix = selected.index;
+    top16_val[slot * 16 + tid] = selected.value;
+    // Sorted tiles preserve the original ID tie-break. Map only valid winners.
+    top16_idx[slot * 16 + tid] = ix < 0 || !tiles ? ix : tiles[ix >> 4] * 16 + (ix & 15);
   }
 }
 

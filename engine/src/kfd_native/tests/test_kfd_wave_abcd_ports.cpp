@@ -3,6 +3,7 @@
 
 #include "../glimmer/hip/glimmer_verify_w2_gfx1101.hpp"
 #include "../glimmer/hip/glimmer_kv_slot.hpp"
+#include "../glimmer/hip/glimmer_df2_topk.hpp"
 #include "../glimmer/hip/glimmer_suffix_frontier.hpp"
 #include "kfd_df2_wave_bc.hpp"
 #include "kfd_global_kv_2bit.hpp"
@@ -686,6 +687,36 @@ void test_dynamic_48k_shortlist() {
     KFD_CHECK(draft_topk_values_per_thread(2047) == 13);
     KFD_CHECK(draft_topk_values_per_thread(2048) == 8);
     KFD_CHECK(draft_topk_values_per_thread(rows / 64) == 8);
+
+    // Pass 2 has four disjoint candidates per lane. Compare repeated
+    // removal by token ID with a full sort, including exhausted lanes.
+    using namespace strata::glimmer::draft_topk;
+    for (int count : {0, 3, 16, 1024}) {
+        std::array<MergeLane, 256> lanes{};
+        std::vector<Candidate> ref;
+        for (int i = 0; i < 1024; ++i) {
+            const int id = (i * 317) % 1024;
+            const float value = i < 4 ? INFINITY : i == 4 ? NAN : float(i % 7);
+            const Candidate c{value, i < count ? id : -1};
+            lanes[i / 4].items[i % 4] = c;
+            if (c.index >= 0 && !std::isnan(value)) ref.push_back(c);
+        }
+        std::sort(ref.begin(), ref.end(), [](Candidate a, Candidate b) {
+            return a.value == b.value ? a.index < b.index : a.value > b.value;
+        });
+        for (size_t k = 0; k < 16; ++k) {
+            Candidate winner{-INFINITY, -1};
+            for (const auto& lane : lanes) {
+                const auto c = lane.best();
+                if (better(c, winner)) winner = c;
+            }
+            KFD_CHECK(winner.index == (k < ref.size() ? ref[k].index : -1));
+            KFD_CHECK(winner.value == (k < ref.size() ? ref[k].value : -INFINITY));
+            for (auto& lane : lanes) {
+                if (winner.index >= 0 && lane.best().index == winner.index) lane.remove(winner.index);
+            }
+        }
+    }
 }
 
 // 5. Wave C Adaptive Tree 16/32-node + Hybrid HistoryCopy/Neural Arbitrator

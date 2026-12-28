@@ -4,6 +4,8 @@
 
 ## Current records
 
+- **Single RX, KV writes and compression** — [Check dispatch counts](KFD_RX7800XT.md#kv-dispatch) against `1f3603cdc`. Rebuild both the runner and Attention HSACO. Test Tree16 and Tree32 in FP16, then compressed Tree16 across 2,112 rows and in an 8K chat with edits. Hardware timing and output parity are pending.
+
 - **Single RX, hardware verification pending** — [DFlash-2 prompt projection and compressed chat edits](KFD_RX7800XT.md#chat-reuse). Compare with `7e41bba33` at 8K and the 2,048-row draft boundary. Test 2- and 65-token edits separately in compressed serving.
 
 - **2-GPU CUDA Graph and draft Top-16** — [Run the three-way comparison](KFD_2GPU_RELAY.md) against `53f7e5939`, then the new runner with and without `--gpu2-no-graph`. First rebuild with ROCm 10.2 and pass strict HSACO checks. Clang 19 still reports the same 59 failures outside the changed kernels. Check RTX graph byte parity, `topk_part+merge`, launch latency, startup, peak VRAM, output hashes, KLD, Needle and swap. No GPU speedup has been measured.

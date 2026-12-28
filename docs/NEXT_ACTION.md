@@ -4,11 +4,11 @@
 
 ## 移植設計（2026-12-28・未実装、実機未測定）
 
-[外部実装の移植候補一覧](research/RX7800XT_GLIMMER_EXTERNAL_PORTS.md) に移植元のコードと選定理由を記録。
+[移植候補 01〜35 と出典](research/RX7800XT_GLIMMER_EXTERNAL_PORTS.md) · [既存設計 A〜D](superpowers/specs/2026-12-28-glimmer-engine-ports-design.md) · [追加設計 28〜35](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md)
 
-[Glimmer の移植候補と設計](superpowers/specs/2026-12-28-glimmer-engine-ports-design.md)。
-まず Pyroclast の4行共有を RotG4 の冷領域で検討する。混成2枚の会話退避は独立に進められる。
-既存の LM-Head 分割案に着手する前に、同じ重みを参照する DFlash-2 の上位語彙タイルを保護する（設計 C）。
+1. **38,401 入力の経路を確認**。[判定根拠](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#route) と [再現手順](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#measure) を参照。現行 KFD は圧縮時に `--profile-v16` を拒否する。68.91 ms の RotG4 への帰属は保留。
+2. FP16 の長文生成は [28 同じ行の2ヘッド](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#fp16)、RotG4 は設計 A の4行共有を先に比較。圧縮時の新規入力は [29 行列積128行・履歴更新64行](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#pf128) を独立に試す。
+3. 通常のチャットは [34 入力中の切断](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#cancel) と [35 同じ指示の再利用](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#system)。混成2枚の会話退避は設計 B、LM-Head 分割前に Draft の上位語彙タイルを保護するのは設計 C。
 
 ## Current records
 
@@ -20,9 +20,9 @@
     4. **`Q6_K` LM-Head (`gemm_wmma_q6k_lmhead_argmax_kernel<4>`):** Added `NT_STAGGER` + `8 KiB` XOR-swizzled `s_X` LDS + `sched_barrier` (`VGPR 158 → 115`, `0 B` scratch): `lm_head_q6k+red` **`2.227 → 2.123 ms` (`-104 µs/r`)** on 1-GPU `IQ3_S` and **`2.067 → 2.025 ms`** on 2-GPU `Q4_K_M` (`Argmax 16/16` exact; `M=1` `BN_WAVES=2` kept at `0` regression).
     5. **Spill-Aware Optional `head_screen` Planner (`kfd_hetero_2gpu.hpp` + `strata_glimmer_kfd.cpp` + Lean 4 Section 8 theorems + `test_kfd_wave_abcd_ports` 32/32 PASS):** Admits 502 MiB 3-bit screen iff it adds zero extra NV FFN blocks; on `2-GPU Q4_K_M` (`~736 MiB` desktop EGL resident), drops `k=26/27 → k=22/24`, cutting Verify16 **`36.20 → 35.31 ms/r`** and PF512 8K **`521.3 → 480.2 ms/tile` (`1,066.3 tok/s`)**, 10K Prefill **`848.9 → 905.4 tok/s` (`-742 ms / +6.7%`)**.
     6. **Verified Remote 40-Commit Optimizations on Silicon:** Static kernargs in VRAM (`07a75b498`) cut `1-GPU IQ3_S` Draft **`4.83 → 4.58 ms/r` (`-5.2%`)** & Verify16 `39.39 → 39.20 ms/r` (later `38.94 ms/r`); RTX 3060 CUDA Graph (`3d3d4f16b`) passed byte-exact parity on `M=1/16/32` with `M=64 blk.36` compute `0.931 → 0.697 ms (-25%)` and E2E V16 `38.61 → 38.49 ms/r (min 38.20)`.
-    7. **38.4K `RotG4:k5v4` (`--kv-2bit --ctx 262144`) Profiling Discovery:** `Verify16 = 104.80 ms/r` is **65.76% (`68.91 ms`) dominated by `qknorm+attn`** (13 Global `RotG4` layers running 256× redundant single-wave decodes!).
+    7. **38.4K profile (`--kv-2bit --ctx 262144`)** — `qknorm+attn` across 52 layers took `68.91 ms` of `104.80 ms/r` (65.76%). [Confirm the active KV path](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#route) before attributing time to RotG4.
   - **Next-Session Priority Queue (Design Complete in [`RX7800XT_ROTG4_COOP_AND_LMHEAD_2GPU_DESIGN_2026_12_28.md`](research/RX7800XT_ROTG4_COOP_AND_LMHEAD_2GPU_DESIGN_2026_12_28.md)):**
-    1. **Design 1 (`RotG4:k5v4` Cooperative Multi-Q + 4-Wave 16-Tok FP32 LDS + Split-K, `ΔKLD=0`):** Cut 38.4K `qknorm+attn` from `68.91 ms → ~7–11 ms` (38.4K Verify16 `104.8 → ~45 ms/r`, 256K practical).
+    1. **Design 1** — Establish separate FP16 and RotG4 baselines. Test four-row reuse on confirmed RotG4, then evaluate Split-K separately because it changes the reduction order.
     2. **Design 2 (Pillar 2C — 70/30 Vocab-Parallel 202K `Q6_K` LM-Head, `ΔKLD=0`):** `V_amd=141,440 / V_nv=60,608`, `128 B` D2H merge, frees `-316 MiB` AMD VRAM (`k=22→20`), target `2-GPU Q4_K_M` Verify16 `~32.2 ms/r` & PF512 `~1,150 tok/s`.
     3. **Design 4 (User-Approved `sudo` Mutter iGPU Primary Rule):** Reclaim `720–1,170 MiB` Wayland desktop EGL VRAM currently resident on `0000:03:00.0` despite iGPU DP connection.
     4. **Design 3 (Citri v3 Wiring):** Calibrate & wire `select_verify_width` (PR #25) post-Design-1; probe `Q4_K_M` uniform scale ratio before deciding on `track9_q4k_strips16`.

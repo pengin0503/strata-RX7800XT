@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 30B 外部実装の移植候補
 
-2026-12-28 調査。基準は Strata `04dee3466`、Linux KFD の RX 7800 XT 単体と RTX 3060 併用。
+2026-12-28 調査。初回の基準は Strata `04dee3466`、[28〜35](#ports-28-35) は `304023aa4`、Linux KFD の RX 7800 XT 単体と RTX 3060 併用。
 すべて Strata では未実装の候補または既存処理の別方式で、移植後の性能は未測定。
 リンクは調査時の公開ソースに固定した。番号は識別用。採用順は実機のボトルネックで決める。
 
@@ -11,7 +11,7 @@
 Citri 等の検証幅選択。詳細と採用条件は設計書を参照。
 
 [実機台帳](../RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261228) では、単体の 38.4K 入力で
-Verify16 の 104.80 ms 中 68.91 ms が全層の QK 正規化と Attention。長文では 01 と 13 を優先する。
+Verify16 の 104.80 ms 中 68.91 ms が全層の QK 正規化と Attention。[経路確認](../superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#route) の上で、FP16 では 28、RotG4 では 01 を優先し、WMMA 化する場合に 13 を検討する。
 混成 2 枚の Q4_K_M では Verify16 が 35.31 ms。通常生成では 12・14、VRAM の制約で
 RTX 側に余分に FFN を割り当てる場合は 06 を先に調べる。
 
@@ -116,3 +116,26 @@ KFD の再配置と GPU 転送の完了、途中キャンセルを含めて起�
 先頭の出力行から書式を得て、表の後続行で候補を組み立て、本体で検証する。一致しない部分は破棄する。
 既出テキストの単純なコピーと異なり、値が行ごとに変わる変換が対象。公開物は依存ヘルパーが必要な抜粋。
 評価対象を定型の表変換に限定し、通常のチャットでの速度改善には換算しない。
+
+<a id="ports-28-35"></a>
+
+## 追加調査 4 — 長文の計算と会話での再利用
+
+基準 `304023aa4`。以下は設計候補で、Strata の改善量は未測定。
+[38,401 入力での経路判定](../superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#route) を先に行う。
+FP16 なら 28、圧縮なら既存 01 と 29 が最初の比較対象。
+
+| ID と設計 | 上流で確認した実装 | Strata での使い方 |
+|---|---|---|
+| [28](../superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#fp16) | FlashAttention の [PackGQA](https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/hopper/pack_gqa.h#L59-L71) と [タイル充填率](https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/hopper/heuristics.h#L9-L17) | FP16 Tree16 の同じ行にある隣の Q ヘッドを組にする。深さで変わる4分割と出力の量子化単位を維持。 |
+| [29](../superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#pf128) | Transformers の [上書き前の窓](https://github.com/huggingface/transformers/blob/34e382a53d222eea062a2612031de701bd61c366/src/transformers/cache_utils.py#L654-L679) と MLX LM の [複数行追加時の保持長](https://github.com/ml-explore/mlx-lm/blob/bd0c171d51c5791b9640688ae23b915cf3fdf4b5/mlx_lm/models/cache.py#L444-L480) | 128 行の行列積と 64 行ごとの履歴更新を分離。前半が必要とする未圧縮行を守る。 |
+| [30](../superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#recent) | Triton の [対角より前と対角の処理分離](https://github.com/triton-lang/triton/blob/7b35e54aea340b84b74a02c2cbf010e385bea89e/python/tutorials/06-fused-attention.py#L54-L79) | 01 の共有対象を直近の FP16 リングにも広げる。全行が見える部分だけ共有し、祖先は行別。 |
+| [31](../superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#pipeline) | FlashInfer の [次の K と V を別々に供給するループ](https://github.com/flashinfer-ai/flashinfer/blob/5faa8cd5045ca6ba7f0dc0949797a492153a2f17/include/flashinfer/attention/decode.cuh#L317-L354) | RotG4 の 16 トークン分の復号結果を LDS に置き、次の圧縮データだけを先読み。 |
+| [32](../superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#split) | vLLM の [gfx1100 設定](https://github.com/vllm-project/vllm/blob/2c053d11e23ea1041d709dd8a412f993226510c3/vllm/v1/attention/ops/triton_unified_attention.py#L81-L95) と [分割数](https://github.com/vllm-project/vllm/blob/2c053d11e23ea1041d709dd8a412f993226510c3/vllm/v1/attention/ops/triton_unified_attention.py#L145-L152)、FlashAttention の [負荷分散の見積もり](https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/hopper/heuristics.h#L19-L58) | 主に M=1 の RotG4。CTA 数・実履歴・部分和の容量から分割数を絞る。 |
+| [33](../superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#merge) | FlashInfer の [分割ごとの出力](https://github.com/flashinfer-ai/flashinfer/blob/5faa8cd5045ca6ba7f0dc0949797a492153a2f17/include/flashinfer/attention/decode.cuh#L371-L380) と [空状態を考慮した結合](https://github.com/flashinfer-ai/flashinfer/blob/5faa8cd5045ca6ba7f0dc0949797a492153a2f17/include/flashinfer/attention/cascade.cuh#L45-L74) | 回転空間で未正規化のまま結合。逆変換を1回に保つ。32 と対で評価。 |
+| [34](../superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#cancel) | Enigma LABZ の [切断検知](https://github.com/jarojarojaro-jaro/enigma-labz/blob/6ec17a6ce06113b9d232eb6faa3568859c1ff182/muse-glimmer-1.5-30b/citri/disconnect.patch#L21-L43) と [復帰処理](https://github.com/jarojarojaro-jaro/enigma-labz/blob/6ec17a6ce06113b9d232eb6faa3568859c1ff182/muse-glimmer-1.5-30b/citri/system-checkpoint.patch#L80-L94) | SSE の読み込み中断を完了済みタイル境界で反映。後続要求の待ち時間を測る。 |
+| [35](../superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#system) | Enigma LABZ の [システム境界](https://github.com/jarojarojaro-jaro/enigma-labz/blob/6ec17a6ce06113b9d232eb6faa3568859c1ff182/muse-glimmer-1.5-30b/citri/system-checkpoint.patch#L7-L34) と [保存位置の保護](https://github.com/jarojarojaro-jaro/enigma-labz/blob/6ec17a6ce06113b9d232eb6faa3568859c1ff182/muse-glimmer-1.5-30b/citri/system-checkpoint.patch#L38-L57) | 同じ指示を繰り返す別会話向け。先頭の Global KV が不変な間だけ、巻き戻し用にリングを保存。 |
+
+[Enigma の実測条件](https://github.com/jarojarojaro-jaro/enigma-labz/blob/6ec17a6ce06113b9d232eb6faa3568859c1ff182/muse-glimmer-1.5-30b/README.md#L37-L48) は 24 GB 機と独自サーバー。
+起動時のディスク先読みや他機種の短縮率は見積もりに含めない。各リンクは調査時のコミットに固定。
+外部コードの取り込みなし。実装でソースを再利用する場合は各版のライセンスと表示条件を個別に確認する。

@@ -1151,6 +1151,48 @@ void test_wave2_pf64_batched_dispatch_and_ib_budget() {
         const auto last = ((grid.y - 1) * 5u + 4u) * 6656u + (grid.x * grid.threads - 1) * 4u;
         KFD_CHECK(last + 4u == rows * 5u * 6656u);
     }
+    // A wide FC shares each weight tile across two consecutive groups of
+    // 16. KV projection keeps the old 16-row grouping and row order.
+    using Wide = Df2PrefillProjection;
+    for (int width : {32, 64, 128}) {
+        const Wide w{width};
+        KFD_CHECK(w.bytes() == 54272ull * width);
+        KFD_CHECK(w.norm_offset() >= uint64_t(width) * 6656 * sizeof(float));
+        KFD_CHECK(w.norm_offset() + uint64_t(width) * 6656 * sizeof(uint16_t) == w.bytes());
+        KFD_CHECK(w.v_offset(4, width-1) + 4096 == w.norm_offset());
+        std::vector<int> scratch(10 * width, -1);
+        for (int layer = 0; layer < 5; ++layer) {
+            for (int sub = 0; sub < width; sub += 16) {
+                const auto k = w.k_offset(layer, sub), v = w.v_offset(layer, sub);
+                KFD_CHECK(k % 4096 == 0 && v % 4096 == 0);
+                for (int r = 0; r < 16; ++r) {
+                    scratch.at(k / 4096 + r) = (2 * layer) * width + sub + r;
+                    scratch.at(v / 4096 + r) = (2 * layer + 1) * width + sub + r;
+                }
+            }
+            // Injector indexes within each layer's full, contiguous plane.
+            for (int r = 0; r < width; ++r) {
+                KFD_CHECK(scratch.at(w.k_offset(layer) / 4096 + r) == 2 * layer * width + r);
+                KFD_CHECK(scratch.at(w.v_offset(layer) / 4096 + r) == (2 * layer + 1) * width + r);
+            }
+        }
+        KFD_CHECK(Wide::limit(512, w.bytes()) == width);
+        KFD_CHECK(Wide::limit(512, w.bytes()-1) < width);
+        KFD_CHECK(Wide::limit(width / 2, w.bytes()) < width);
+    }
+    for (int limit : {0, 32, 64, 128}) {
+        for (int left = 1; left <= 512; ++left) {
+            int pos = 0;
+            while (pos < left) {
+                const int batch = Wide::next(left - pos, limit);
+                KFD_CHECK(batch == 16 || (batch <= limit && batch <= left-pos &&
+                                         (batch == 32 || batch == 64 || batch == 128)));
+                if (limit >= 32 && left - pos >= 32) KFD_CHECK(batch >= 32);
+                pos += std::min(batch, left - pos);
+            }
+            KFD_CHECK(pos == left);
+        }
+    }
     // A draft reads the final 2048 prompt rows. Keep the original 16-row
     // projection boundaries even for unaligned prefix hits and padded tails.
     for (const int n : {1, 8, 15, 16, 2048, 2049, 2063, 2064, 4097, 8192, 8199}) {
@@ -1166,16 +1208,18 @@ void test_wave2_pf64_batched_dispatch_and_ib_budget() {
                     const int offset = Df2ContextProjection::first_prefill_offset(pos, rows, n);
                     KFD_CHECK(offset >= 0 && offset <= rows);
                     KFD_CHECK(offset == rows || offset % 16 == 0);
-                    for (int sub = offset; sub < rows; sub += 16) {
+                    for (int sub = offset; sub < rows;) {
+                        const int batch = Wide::next(rows - sub, 128);
                         KFD_CHECK(pos + std::min(rows, sub + 16) > n - 2048);
                         ++projections;
-                        for (int i = sub; i < std::min(rows, sub + 16); ++i)
+                        for (int i = sub; i < std::min(rows, sub + batch); ++i)
                             ring[(pos + i) % 2064] = pos + i;
+                        sub += batch;
                     }
                 }
                 for (int i = std::max(0, n - 2048); i < n; ++i)
                     KFD_CHECK(ring[i % 2064] == i);
-                if (n == 8192 && !reuse) KFD_CHECK(projections == (tile == 1 ? 2048 : 128));
+                if (n == 8192 && !reuse) KFD_CHECK(projections == 2048 / std::min(tile, 128));
             }
         }
     }

@@ -471,7 +471,8 @@ public:
                    int32_t draft_vocab_limit, std::span<const int32_t> prompt_ids, uint32_t live_bound,
                    pm4::StaticIB* tree_commit = nullptr,
                    bool profile_df2 = false, bool host_tree32 = false,
-                   uint64_t tap_bytes = 0, uint32_t target_slack = 0) {
+                   uint64_t tap_bytes = 0, uint32_t target_slack = 0,
+                   const KfdBuffer* prefill_workspace = nullptr, int prefill_rows = 0) {
         KfdDriver& drv = *drv_;
         const int32_t V = V_;
         const int32_t V_draft = (draft_vocab_limit >= 1024 && draft_vocab_limit < V)
@@ -644,24 +645,30 @@ public:
         const float neg_log2_theta_div64 = -std::log2(kRopeTheta) * (1.0f / 64.0f);
 
         // 6. Build ib_ctx1 (L=1 prefill commit) & ib_ctx16 (L=16 ACE overlapped commit)
-        auto build_ctx_ib = [&](pm4::StaticIB& ib, int32_t L, uint32_t first_row = 0) -> bool {
+        const auto* fc32 = reg.find("20gemm_wmma_q4k_kernelILi2ELb1ELb1ELb0ELi128E");
+        auto build_ctx_ib = [&](pm4::StaticIB& ib, int32_t L, uint32_t first_row = 0,
+                                WideContext* wide = nullptr) -> bool {
+            const Df2PrefillProjection layout{L};
+            const uint64_t fc_out = wide ? prefill_workspace->gpu_va : d_g_f32;
+            const uint64_t norm = wide ? fc_out + layout.norm_offset() : d_g_f16;
             ib.emit_intra_chain_barrier();
             // fc.weight: [H, 5*H] Q4_K or Q8_0 * d_btaps_f16[L, 5*H] -> d_g_f32[L, H]
             const uint64_t taps = d_btaps_f16_va + static_cast<uint64_t>(first_row) * 5 * H * sizeof(uint16_t);
-            if (L == kBlockSize && first_row == 0) {
+            if ((wide || L == kBlockSize) && first_row == 0) {
                 static_assert(offsetof(Df2GemmWmmaQ4kArgs, d_x_f16) == 8u,
                               "Df2GemmWmmaQ4kArgs::d_x_f16 layout mismatch");
                 uint8_t* kp = arena.peek_next_host_ptr();
-                p_ctx16_btaps_va_ = reinterpret_cast<uint64_t*>(kp + offsetof(Df2GemmWmmaQ4kArgs, d_x_f16));
+                (wide ? wide->taps : p_ctx16_btaps_va_) = reinterpret_cast<uint64_t*>(kp + offsetof(Df2GemmWmmaQ4kArgs, d_x_f16));
             }
             if (!HsacoRegistry::emit_kernel(
-                ib, arena, drv, *pick_lin(qt_fc_), static_cast<uint32_t>((H + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-                Df2GemmWmmaQ4kArgs{w_fc_, taps, d_g_f32, L, H, 5 * H, 1.0f, 0.0f})) return false;
+                ib, arena, drv, *(wide ? fc32 : pick_lin(qt_fc_)), static_cast<uint32_t>((H + 63) / 64),
+                wide ? static_cast<uint32_t>(L / 32) : 1u, 1u, 128u, 1u, 1u,
+                Df2GemmWmmaQ4kArgs{w_fc_, taps, fc_out, L, H, 5 * H, 1.0f, 0.0f})) return false;
             ib.emit_intra_chain_barrier();
             // enc.output_norm -> d_g_f16[L, H]
             if (!HsacoRegistry::emit_kernel(
                 ib, arena, drv, *k_rms_f16, static_cast<uint32_t>(L), 1u, 1u, 256u, 1u, 1u,
-                Df2RmsNormBatchedF16Args{d_g_f32, w_enc_norm_, 0ull, d_g_f16, H, kEps})) return false;
+                Df2RmsNormBatchedF16Args{fc_out, w_enc_norm_, 0ull, norm, H, kEps})) return false;
             ib.emit_intra_chain_barrier();
 
             // 5-layer K+V projections (Q4_K or Q8_0 fused K+V, or separate if mixed)
@@ -669,14 +676,18 @@ public:
             const uint32_t kv_grid = ((1024u + 31u) / 32u) * 2u; // 64 CTAs (bn=2 -> 64 threads)
             for (int l = 0; l < kNumLayers; ++l) {
                 const auto& lv = layers_[static_cast<size_t>(l)];
-                const uint64_t kl = d_ctx_k + projection.offset(l, first_row);
-                const uint64_t vl = d_ctx_v + projection.offset(l, first_row);
+                const uint64_t kl = wide ? fc_out + layout.k_offset(l) : d_ctx_k + projection.offset(l, first_row);
+                const uint64_t vl = wide ? fc_out + layout.v_offset(l) : d_ctx_v + projection.offset(l, first_row);
                 if (lv.qt_wk == lv.qt_wv && (lv.qt_wk == 8u || lv.qt_wk == 12u)) {
                     const auto* k_kv2 = (lv.qt_wk == 8u) ? k_q8_0_kv2 : k_q4k_qkv2;
-                    if (!HsacoRegistry::emit_kernel(
-                        ib, arena, drv, *k_kv2, kv_grid, 1u, 1u, 64u, 1u, 1u,
-                        Df2GemmWmmaQ4kQkvM16Args{
-                            0ull, lv.wk, lv.wv, d_g_f16, 0ull, kl, vl, L, 0, 1024, 1024, H})) return false;
+                    for (int sub = 0; sub < L; sub += kBlockSize) {
+                        const auto in = norm + sub * Df2PrefillProjection::norm_bytes;
+                        const auto off = sub * Df2PrefillProjection::kv_bytes;
+                        if (!HsacoRegistry::emit_kernel(
+                            ib, arena, drv, *k_kv2, kv_grid, 1u, 1u, 64u, 1u, 1u,
+                            Df2GemmWmmaQ4kQkvM16Args{0ull, lv.wk, lv.wv, in, 0ull, kl + off, vl + off,
+                                                    std::min(L, kBlockSize), 0, 1024, 1024, H})) return false;
+                    }
                 } else {
                     if (!HsacoRegistry::emit_kernel(
                         ib, arena, drv, *pick_lin(lv.qt_wk), static_cast<uint32_t>((1024 + 63) / 64), 1u, 1u, 128u, 1u, 1u,
@@ -724,7 +735,7 @@ public:
 
             // Single 5-layer KV inject kernel; save host pointer to start_pos in GTT KernargArena!
             uint8_t* karg_base = arena.peek_next_host_ptr();
-            auto& out_start_pos_ptr = L == 1 ? p_ctx1_start_pos_ : p_ctx16_start_pos_;
+            auto& out_start_pos_ptr = wide ? wide->position : (L == 1 ? p_ctx1_start_pos_ : p_ctx16_start_pos_);
             out_start_pos_ptr = reinterpret_cast<int32_t*>(karg_base + offsetof(Df2InjectKv5LayersArgs, start_pos));
             if (!HsacoRegistry::emit_kernel(
                 ib, arena, drv, *k_inj5, 8u, static_cast<uint32_t>(L), 5u, 64u, 1u, 1u,
@@ -741,6 +752,28 @@ public:
         if (host_tree32) {
             ib_ctx16_upper_ = pm4::StaticIB{ib_ctx16_.cpu_ptr + ctx_dw, ib_ctx16_.gpu_va + ctx_bytes, 0u, ctx_dw};
             if (!tree_commit || !build_ctx_ib(ib_ctx16_upper_, kBlockSize, kBlockSize)) return false;
+        }
+
+        // Build wide prefill streams in unused quarters of the scalar IB
+        // allocation. Only the staggered Q4_K M=32 FC preserves M=16's
+        // column grid and K order. The fused KV kernels stay M=16.
+        if (prefill_workspace && qt_fc_ == 12u && fc32 && !fc32->kernarg_preload &&
+            !fc32->private_segment_fixed_size && !k_inj5->kernarg_preload &&
+            std::all_of(layers_.begin(), layers_.end(), [](const auto& layer) {
+                return layer.qt_wk == layer.qt_wv && (layer.qt_wk == 12u || layer.qt_wk == 8u);
+            })) {
+            wide_limit_ = Df2PrefillProjection::limit(prefill_rows, prefill_workspace->size);
+            constexpr uint32_t slice = ctx_dw / 4;
+            // At most 43 dispatches (FC, RMS, 8 * 5 KV, inject) and four barriers.
+            static_assert(43 * 64 + 4 * 16 + 7 <= slice);
+            if (ib_ctx1_.size_dw > slice) return false;
+            for (int rows = 32; rows <= wide_limit_; rows *= 2) {
+                const auto index = std::countr_zero(unsigned(rows)) - 5;
+                auto& stream = wide_ctx_[index];
+                const auto offset = (index + 1) * slice;
+                stream.ib = pm4::StaticIB{ib_ctx1_.cpu_ptr + offset, ib_ctx1_.gpu_va + 4ull * offset, 0u, slice};
+                if (!build_ctx_ib(stream.ib, rows, 0, &stream)) return false;
+            }
         }
 
         // 7. Build ib_draft16 (5-layer DFlash-2 Draft + Q6_K LM-Head + Top16 + Selector Walk)
@@ -1016,7 +1049,8 @@ public:
 
         std::cout << "[KFD DFLASH2] Loaded " << (static_cast<double>(slab_sz) / (1024.0 * 1024.0))
                   << " MiB + KV " << (static_cast<double>(kv_slab_.size) / (1024.0 * 1024.0))
-                  << " MiB | draft_rows=" << ring.capacity
+                  << " MiB | ctx_prefill_rows=" << std::max(kBlockSize, wide_limit_)
+                  << " draft_rows=" << ring.capacity
                   << " shared_tap_bytes=" << workspace.used << " | repack36=" << repack_ms_
                   << " ms | ACE queue ready | ib_ctx16=" << ib_ctx16_.size_dw
                   << " DW, ib_draft16=" << ib_draft_.size_dw << " DW\n";
@@ -1052,6 +1086,20 @@ public:
 
     uint32_t launch_prefill_rows_async(uint32_t wait_tap_seq, int32_t start_pos, uint64_t tap_offset) {
         return launch_context(wait_tap_seq, start_pos, tap_offset, ib_ctx16_rows_);
+    }
+
+    // Only after target retirement. The caller waits before either queue
+    // reuses the layer workspace or patches another stream's arguments.
+    [[nodiscard]] int prefill_context_rows(int remaining) const noexcept {
+        return Df2PrefillProjection::next(remaining, wide_limit_);
+    }
+
+    uint32_t launch_wide_context(uint32_t tap_seq, int32_t pos, uint64_t tap_offset, int rows) {
+        auto& stream = wide_ctx_[std::countr_zero(unsigned(rows)) - 5];
+        *stream.taps = d_btaps_f16_va_ + tap_offset;
+        *stream.position = pos;
+        std::atomic_thread_fence(std::memory_order_release);
+        return submit_ctx16(tap_seq, stream.ib);
     }
 
     // Both projections use the same FC scratch. Only submit block two after
@@ -1194,6 +1242,13 @@ private:
 
     KfdQueue         ace_q_{};
     pm4::ComputeRing ace_ring_{};
+    struct WideContext {
+        pm4::StaticIB ib{};
+        uint64_t* taps{};
+        int32_t* position{};
+    };
+    std::array<WideContext, 3> wide_ctx_{};
+    int wide_limit_{};
     pm4::StaticIB    ib_ctx1_{};
     pm4::StaticIB    ib_ctx16_{};
     pm4::StaticIB    ib_ctx16_rows_{};

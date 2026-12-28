@@ -63,6 +63,38 @@ struct Df2ContextProjection {
     }
 };
 
+// After a target prefill tile retires, ACE can borrow the per-layer
+// workspace until its context fence. FC output dies at the RMS barrier.
+// Its storage then holds five pairs of K/V planes, with normalized inputs
+// kept separate until every 16-row projection has finished.
+struct Df2PrefillProjection {
+    using Config = glimmer::DFlash2Config;
+    static constexpr uint64_t kv_bytes = Config::kNumKvHeads * Config::kHeadDim * sizeof(float);
+    static constexpr uint64_t norm_bytes = Config::kHiddenSize * sizeof(uint16_t);
+    static_assert(Config::kHiddenSize * sizeof(float) <= 2 * Config::kNumLayers * kv_bytes);
+    int32_t rows;
+
+    constexpr uint64_t k_offset(int layer, int sub = 0) const noexcept {
+        return (2 * layer * rows + sub) * kv_bytes;
+    }
+    constexpr uint64_t v_offset(int layer, int sub = 0) const noexcept {
+        return k_offset(layer, sub) + rows * kv_bytes;
+    }
+    constexpr uint64_t norm_offset() const noexcept { return k_offset(Config::kNumLayers); }
+    constexpr uint64_t bytes() const noexcept { return norm_offset() + rows * norm_bytes; }
+
+    static constexpr int limit(int tile, uint64_t available) noexcept {
+        for (int n : {128, 64, 32})
+            if (n <= tile && Df2PrefillProjection{n}.bytes() <= available) return n;
+        return 0;
+    }
+    static constexpr int next(int remaining, int maximum) noexcept {
+        for (int n : {128, 64, 32})
+            if (n <= remaining && n <= maximum) return n;
+        return Config::kBlockSize;
+    }
+};
+
 // Wide prefill and drafting run in separate phases on the main queue.
 // During Tree16 decode, the ACE context projection can still read the
 // first block of taps. Never lend that block or any persistent state.

@@ -1488,8 +1488,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Only transient target activations share this slab. The asynchronous
-    // draft queue, taps, KV caches and RTX staging all use separate buffers.
+    // Only transient activations share this slab. ACE may borrow it after
+    // target prefill retires. Overlapped verification keeps separate scratch.
     const auto sr = has_shared_row_kernels ? shared_row_scratch_bytes(row_prefill, swa_ar, ctx_len, cold)
                                            : SharedRowScratchBytes{};
     const auto layout = layer_scratch_layout(scratch, Q, KV, H, ffn, sr.total);
@@ -3146,7 +3146,8 @@ int main(int argc, char** argv) {
         if (!df2_engine.build_ibs(reg, arena, attn_threads, df2_shortlist, prompt_ids,
                                   static_cast<uint32_t>(live_bound), tree_mode ? &commit : nullptr,
                                   profile_df2, tree32_mode, keep_swa ? d_btaps_f16->size : 0,
-                                  static_cast<uint32_t>(swa_cap - swa_ar))) return 1;
+                                  static_cast<uint32_t>(swa_cap - swa_ar),
+                                  row_prefill ? &*layer_buf : nullptr, max_prefill_m)) return 1;
         if (tree_mode) commit.finalize();
     }
 
@@ -3455,17 +3456,21 @@ int main(int argc, char** argv) {
                     if (tree_mode) {
                         for (int i = 0; i < 16; ++i) slot->accepted[i] = i;
                     }
-                    for (int sub = first_draft; sub < rows; sub += Df2ContextProjection::block_rows) {
-                        if (tree_mode) {
+                    for (int sub = first_draft; sub < rows;) {
+                        const int batch = df2_engine.prefill_context_rows(rows - sub);
+                        if (tree_mode && batch == 16) {
                             slot->accepted_len = std::min(16, rows - sub);
                             slot->pos = pos + sub;
                         }
                         const uint64_t tap_off = static_cast<uint64_t>(sub) * 5ull * static_cast<uint64_t>(H) * 2ull;
-                        const auto sub_ctx = df2_engine.launch_prefill_rows_async(tap_seq, pos + sub, tap_off);
+                        const auto sub_ctx = batch == 16
+                            ? df2_engine.launch_prefill_rows_async(tap_seq, pos + sub, tap_off)
+                            : df2_engine.launch_wide_context(tap_seq, pos + sub, tap_off, batch);
                         if (!df2_engine.wait_ctx_done(sub_ctx)) {
-                            std::cerr << "[FAIL] Row prefill DF2 ctx16 timeout at pos=" << (pos + sub) << "\n";
+                            std::cerr << "[FAIL] Row prefill DF2 context timeout at pos=" << (pos + sub) << "\n";
                             return out;
                         }
+                        sub += batch;
                     }
                 }
                 if (last) next_tok = (tile <= 16) ? slot->argmax[rows - 1]

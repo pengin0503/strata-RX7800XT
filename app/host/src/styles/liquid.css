@@ -542,9 +542,12 @@ body {
       specular edge in both themes.
    3. The block's header was 59px tall for one word and one button. It is a
       40px bar with a 28px copy target. */
-.chat__inner > .st-msg--user:not(:first-child) {
-  margin-top: 10px;
-}
+/* Leave space for the hover actions without separating a reply from its prompt. */
+.chat__inner:has(> .st-msg) { gap: 10px; }
+[data-density='compact'] .chat__inner:has(> .st-msg) { gap: 6px; }
+.chat__inner > .st-msg { gap: 4px; }
+.chat__inner > .st-msg--user:not(:first-child) { margin-top: 10px; }
+.chat__inner > .st-msg--assistant .st-msg__meta { margin-top: 0; }
 .st-code {
   border: 1px solid color-mix(in srgb, var(--st-code-ink) 12%, transparent);
 }
@@ -6605,6 +6608,13 @@ input[type='checkbox']:checked,
   min-width: 0;
 }
 /* Shared Slider (ui.tsx): range + live readout, using kit tokens only. */
+/* The chat menu edits the same reading preference as Settings. */
+.chat-reading { display: grid; gap: 10px; padding: 10px; font-size: var(--st-fs-md); }
+.chat-reading .row { justify-content: space-between; }
+.chat-reading .st-slider { width: 100%; min-width: 0; }
+.chat-reading__icon { width: 18px; font-weight: 600; }
+.chat-reading__size { margin-inline-start: auto; color: var(--st-ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
 .st-slider-field {
   display: flex;
   align-items: center;

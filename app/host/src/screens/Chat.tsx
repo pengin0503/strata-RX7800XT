@@ -333,7 +333,9 @@ export function ChatScreen() {
         el.scrollTop = el.scrollHeight;
       schedulePromptOffset(el);
     });
-    ro.observe(inner);
+    // A taller composer adds bottom padding without changing the transcript's
+    // content box. Observe both so a reader at the end still sees the last turn.
+    ro.observe(inner, { box: 'border-box' });
     ro.observe(el);
     return () => {
       ro.disconnect();

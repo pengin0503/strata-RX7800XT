@@ -140,7 +140,11 @@ inline Result<abi::GpuTopology> discover_gfx1101_topology(
             card.find_first_not_of("0123456789", 4) != std::string::npos) continue;
         const auto prefix = card + "-";
         for (fs::directory_iterator entry(drm, ec); entry != end; entry.increment(ec)) {
-            if (!entry->path().filename().string().starts_with(prefix)) continue;
+            const auto name = entry->path().filename().string();
+            if (!name.starts_with(prefix)) continue;
+            // Virtual DRM writeback connectors (e.g. card1-Writeback-1) always report "unknown"
+            // even on headless dGPUs where every physical output is disconnected.
+            if (name.compare(prefix.size(), 9, "Writeback") == 0) continue;
             std::string state;
             if (!(std::ifstream(entry->path() / "status") >> state) || state != "disconnected")
                 return true;

@@ -1200,14 +1200,19 @@ int main(int argc, char** argv) {
             const uint64_t df2_extra = (!ec && fsz > (2200ull << 20)) ? (160ull << 20) : (64ull << 20);
             est_df2 = (!ec && fsz > 0ull) ? (fsz + df2_extra) : (1825ull << 20);
         }
-        // Manual splits need only fit mandatory allocations. The optional
-        // screen is admitted separately against actual remaining VRAM.
-        const uint64_t est_hs = (gpu2_split_blocks == 0 && !disable_head_screen && (dflash2_on || bench_v16)) ? (502ull << 20) : 0ull;
+        // Manual splits need only fit mandatory allocations. For auto splits, only reserve
+        // the optional 502 MiB LM-Head screen if it does not push extra FFN blocks onto NV.
+        const uint64_t hs_reserve = (dflash2_on || bench_v16) ? (502ull << 20) : 0ull;
         const uint64_t est_scratch = 260ull << 20;
-        hetero_plan = hetero::HeteroSplitPlan::compute(
+        const auto plan_hs = hetero::compute_hetero_split_with_optional_head_screen(
             I, gpu2_split_blocks, dflash2_on, sum_ffn_bytes,
-            sum_non_ffn_bytes + est_swa_kv + est_glob_kv + est_df2 + est_hs + est_scratch,
+            sum_non_ffn_bytes + est_swa_kv + est_glob_kv + est_df2 + est_scratch,
+            hs_reserve, !disable_head_screen,
             amd_cap, nv_dev.free_vram_bytes, gpu2_fp16_d2h);
+        hetero_plan = plan_hs.plan;
+        if (gpu2_split_blocks == 0u && !plan_hs.use_head_screen) {
+            disable_head_screen = true;
+        }
         if (!hetero_plan.enabled) {
             std::cerr << "[FAIL] Unable to compute valid heterogeneous 2-GPU split plan\n";
             return 1;

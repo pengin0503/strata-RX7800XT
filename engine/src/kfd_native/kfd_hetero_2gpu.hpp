@@ -174,6 +174,41 @@ struct HeteroSplitPlan {
     }
 };
 
+struct HeteroHeadScreenPlan {
+    HeteroSplitPlan plan{};
+    bool            use_head_screen{false};
+};
+
+// Admit the optional 502 MiB 3-bit LM-Head screen only when reserving it does NOT
+// force extra FFN blocks onto RTX 3060 (each extra NV FFN block costs more in
+// hetero_wait_nv across Verify16 and PF512 than the ~0.7 ms LM-Head screen saves).
+[[nodiscard]] inline constexpr HeteroHeadScreenPlan compute_hetero_split_with_optional_head_screen(
+    int32_t I_total,
+    uint32_t requested_blocks,
+    bool dflash2_on,
+    uint64_t total_ffn_bytes,
+    uint64_t amd_base_overhead_bytes,
+    uint64_t head_screen_reserve_bytes,
+    bool allow_head_screen,
+    uint64_t amd_vram_cap_bytes,
+    uint64_t nv_free_vram_bytes,
+    bool verify_fp16_d2h = true) noexcept {
+    const auto plan_no_hs = HeteroSplitPlan::compute(
+        I_total, requested_blocks, dflash2_on, total_ffn_bytes,
+        amd_base_overhead_bytes, amd_vram_cap_bytes, nv_free_vram_bytes, verify_fp16_d2h);
+    if (!allow_head_screen || head_screen_reserve_bytes == 0ull || requested_blocks != 0u) {
+        return {plan_no_hs, allow_head_screen && plan_no_hs.enabled};
+    }
+    const auto plan_with_hs = HeteroSplitPlan::compute(
+        I_total, 0u, dflash2_on, total_ffn_bytes,
+        amd_base_overhead_bytes + head_screen_reserve_bytes,
+        amd_vram_cap_bytes, nv_free_vram_bytes, verify_fp16_d2h);
+    if (plan_with_hs.enabled && (!plan_no_hs.enabled || plan_with_hs.split_blocks <= plan_no_hs.split_blocks)) {
+        return {plan_with_hs, true};
+    }
+    return {plan_no_hs, false};
+}
+
 [[nodiscard]] inline bool valid_split_weight(std::span<const uint64_t> dims, uint64_t bytes,
                                              uint32_t qt, uint64_t rows, uint64_t cols) noexcept {
     const auto block = ggml_raw_block_bytes(qt);

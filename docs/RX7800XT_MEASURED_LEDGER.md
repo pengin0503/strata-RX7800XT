@@ -1,10 +1,51 @@
 # RX 7800 XT (`gfx1101`) Measured Optimization Ledger (Wins, Failures & Traps)
 
-**Last Updated:** 2026-12-27 (`gfx1101` Q6_K PF128 + Q6_K Verify16 Split-K/LDS + Q4/Q5/Q6 NT_STAGGER + Q4_K Fused Q+Gate + Full 49-Tensor DF2 Q8_0 + External VRAM Cap Guard + 53 Lean 4 Theorems: 2-GPU `Q4_K_M` Verify16 `36.51 → 33.60 ms/r` [min `33.29 ms/r`, GOLD KLD `0.000400`], 2K Prefill `806 → 870 tok/s` [PF512 `1,133 tok/s`, GOLD KLD `0.000014`], Fixed Decode `125.8 → 143.0 tok/s`; 1-GPU `IQ3_S` Fixed `136.6 → 139.4 tok/s`, Draft `4.87 → 4.71 ms/r` — Ubuntu 24.04.5 LTS ROCm 10.2 `gfx1101` + CUDA 13.2 `sm_86`)
+**Last Updated:** 2026-12-28 (Remote 40-commit + Citri v3 silicon validation, DRM `Writeback` `+512 MiB` headless fix, Infinity Cache 64 MiB MALL X-Group Swizzle [`GU=16` / `QK_DOWN=8` + Lean 4 general bijection], `Q6_K` LM-Head `NT_STAGGER+LDS+VGPR115`, Spill-aware `head_screen` planner + Lean 4 Section 8, & 38.4K `RotG4:k5v4` profiling: `1-GPU IQ3_S` PF512 `982.3 → 1,004.1 tok/s`, Draft `4.83 → 4.58 ms/r`, V16 `38.94 ms/r`; `2-GPU Q4_K_M` auto-k V16 `38.49 → 35.31 ms/r`, PF512 `896.2 → 1,066.3 tok/s`, 10K Prefill `785.2 → 905.4 tok/s` — Ubuntu 24.04.5 LTS ROCm 10.2 `gfx1101` + CUDA 13.2 `sm_86`, PCIe `Replays=0`, `SWAP=(0,0)`)
 **Active Consolidated Branch:** `rx7800xt-opt`  
 **Active Target Machine (Stock-Clocked, No OC):** Ubuntu 24.04.5 LTS · Ryzen 7 9700X (8C/16T Zen 5 AVX-512) · 32 GB DDR5-5600 · Radeon RX 7800 XT (`gfx1101`, 60 CUs, 16 GB VRAM, Display `15360 MiB` / Headless `15872 MiB`; historical Win11 `14848 MiB` preserved below as separate reference)
 
 > **Purpose:** Single source of truth for `agy` and future optimization sessions. Every entry below is backed by real silicon measurements on the target PC or verified upstream data. **Update this ledger after every real-hardware run (both wins and failures).**
+
+---
+
+<a id="hetero-2gpu-20261228"></a>
+
+## 2026-12-28 — Remote 40-Commit / Citri v3 Silicon Audit, DRM `Writeback` `+512 MiB` Fix, 64 MiB MALL X-Group Swizzle, `Q6_K` LM-Head `NT_STAGGER+LDS`, Spill-Aware `head_screen` Planner, & 38.4K `RotG4` Profile [Linux-ROCm10.2-headless-iGPU-cable]
+
+Target: AMD Radeon RX 7800 XT (`gfx1101`, physical monitor on Ryzen 7 9700X iGPU `card3-DP-3`, `0.72–1.17 GiB` Wayland desktop EGL still resident on `0000:03:00.0`; `0-HIP / 0-ROCr` direct `/dev/kfd`) + NVIDIA GeForce RTX 3060 LHR (`sm_86`, `12,157 MiB`, ClosedRM `595.112.07`, PCIe Gen3 x4, **`Replays Since Reset = 0`, `Rollovers = 0`, `SWAP = (0, 0)`**).
+
+- **1. Remote 40-Commit (`23654c685` Citri v3) Build Fixes & Real-Silicon Verification:**
+  - Fixed `kfd_http_server.hpp` (`uint64_t ka_ms` `-Werror=conversion`) and `proofs/lean/StrataCitriPortsProofs.lean` (`Nat.mod_le`); ROCm 10.2 `glimmer_hsaco_offline --strict-gfx1101` passed all 5 HSACOs (`0 B` scratch, Wave32, `<= 32 KiB` LDS); `ptxas -v` confirmed `0 B` spills across all `sm_86` kernels; `test_citri_ports_cxx23` 9/9 PASS.
+  - **Static Kernargs in VRAM (`07a75b498`) 1-Variable A/B (`--gtt-kernargs` vs default VRAM):** `1-GPU IQ3_S` Draft **`4.827 → 4.576 ms/r` (`-251 µs/r`, `-5.2%`)**, Verify16 **`39.389 → 39.203 ms/r`** (later `38.94 ms/r`, `min 38.80 ms/r`).
+  - **RTX 3060 CUDA Graph (`3d3d4f16b`) + `sm_86` Unpack (`c7c8da60b`/`ef740401d`):** `bench_cuda_ffn_sm86` (`Q4_K_M`, `k=20`) passed `42/42` CPU FP32 cosine (`0.99999985–1.00000000`), exact FP16 RNE & direct-vs-graph byte parity (`M=1/16/32`), `M=64 blk.36` compute **`0.931 → 0.697 ms` (`-25.1%`)**, `M=16 blk.2` graph **`371.8 → 361.2 µs` (`-10.5 µs/layer`)**; E2E `2-GPU Q4_K_M` (`k=29`) Verify16 **`38.611 → 38.491 ms/r` (`min 38.204 ms/r`)**.
+
+- **2. DRM Virtual `Writeback` Connector Bug Fix (`kfd_driver.hpp` + `test_kfd_native_cxx23`):**
+  - Linux virtual `card1-Writeback-1/status = "unknown"` had forced `display_on_render_device() == true` on headless dGPUs, clipping `15,872 → 15,360 MiB`. Skipping `Writeback*` reclaimed **`+512 MiB` live budget (`14,634 → 15,143 MiB`)**:
+  - `2-GPU Q4_K_M` auto-k Verify16: **`38.491 → 36.198 ms/r` (`-2.293 ms/r`, `+6.33%`, `k=29→26`)**.
+  - `2-GPU Q4_K_M` auto-k PF512 8K (`10,081 tok`): **`571.27 → 521.27 ms/tile` (`896.2 → 982.2 tok/s`, `+9.59%`, `k=31→27`)**, 10K Prefill **`785.2 → 848.9 tok/s` (`+8.11%`)**.
+
+- **3. Infinity Cache (64 MiB MALL) X-Group Swizzle (`glimmer_dflash2_gfx1101.hip` + Lean 4 General Bijection Theorems):**
+  - Proved general bijection (`mall_swizzle_bounds`, `mall_unswizzle_swizzle_id`, `mall_swizzle_unswizzle_id`) for all `X, R, G > 0` in `proofs/lean/StrataCitriPortsProofs.lean` (`0 sorry / 0 axiom / 0 warnings`).
+  - **1-Variable `ffn_gu128_*` Sweep (`1-GPU IQ3_S` PF512 8K, `10,081 tok`, exact `Token IDs` match, `ΔKLD=0`):**
+    - `G=0a`: `521.083 ms` (`982.57 tok/s`), `ffn_gu128` `273.27 ms`, 10K `11,942.0 ms` (`844.17 tok/s`)
+    - `G=32`: `513.381 ms` (`997.31 tok/s`), `ffn_gu128` `266.91 ms`, 10K `11,792.3 ms` (`854.88 tok/s`)
+    - **`G=16` (ADOPTED):** **`509.920 ms` (`1,004.08 tok/s`, `-11.28 ms / +2.19%`)**, `ffn_gu128` **`265.08 ms` (`-8.19 ms`)**, 10K **`11,734.8 ms` (`859.07 tok/s`, `-204 ms / +1.76%`)**
+    - `G=8`: `512.403 ms` (`999.21 tok/s`), `ffn_gu128` `266.69 ms`, 10K `11,761.6 ms` (`857.11 tok/s`)
+    - `G=0b`: `521.324 ms` (`982.12 tok/s`), `ffn_gu128` `272.74 ms`, 10K `11,934.8 ms` (`844.67 tok/s`)
+  - **`2-GPU Q4_K_M` PF512 8K (`k=27`):** `ffn_gu128_q44` **`150.00 → 146.30 ms` (`-3.70 ms`, `-2.47%`)**.
+  - **1-Variable `DOWN_G` Sweep (`GU=16` fixed):** Weights `> 64 MiB` (`q4k/q5k/q6k pf128`, `71–104 MiB`) improved at **`G=8`** (`q4k 19.47→19.36 ms`, `q5k 17.21→17.07 ms`, `o_proj_q4k 22.36→22.28 ms`, 10K `11,781 → 11,735 ms`); weights `< 64 MiB` (`iq3s/iq3xxs` down, `48–55 MiB`) regressed `+0.37–0.43 ms` and were kept unswizzled (`0`, logged in SSOT).
+
+- **4. `Q6_K` LM-Head (`gemm_wmma_q6k_lmhead_argmax_kernel<4>`) `NT_STAGGER` + `8 KiB` LDS `s_X` + `sched_barrier`:**
+  - Dropped VGPR `158 → 115` (`0 B` scratch, `<= 128` 2× occupancy): `lm_head_q6k+red` **`2.227 → 2.123 ms` (`-104 µs/r`, `-4.7%`)** on `1-GPU IQ3_S` (`V16 40.10 → 39.92 ms/r`, `Argmax 16/16` & `Token IDs` exact) and **`2.067 → 2.025 ms` (`-42 µs/r`)** on `2-GPU Q4_K_M`; `BN_WAVES=2` (`M=1 AR`) kept un-staggered (`35.02 tok/s`, `0` regression).
+
+- **5. Spill-Aware Optional `head_screen` Admission Planner (`kfd_hetero_2gpu.hpp` + Lean 4 Section 8):**
+  - 1-Variable `--no-head-screen` A/B proved `head_screen ON` wins `-1.05 ms/r` on `1-GPU IQ3_S` (`38.94 vs 39.99 ms/r`), whereas reserving `502 MiB` on tight `2-GPU Q4_K_M` forces `+3–4` extra NV FFN blocks (`k=22→26`, `k=24→27`), losing `-0.89 ms/r` on V16 and `-41.1 ms/tile` on PF512.
+  - Wired `compute_hetero_split_with_optional_head_screen` (proved in Lean 4: never increases `split_blocks` vs no-hs, preserves free win when `kHs ≤ kNo`): on `2-GPU Q4_K_M` (`~736 MiB` desktop EGL), Verify16 **`36.20 → 35.31 ms/r` (`k=22`)**, PF512 8K **`521.3 → 480.2 ms/tile` (`1,066.3 tok/s`, `k=24`)**, 10K Prefill **`848.9 → 905.4 tok/s` (`-742 ms / +6.7%`)**, Decode **`245.97 tok/s`**; under heavy `1.15 GiB` desktop EGL load, default auto-k improved **`38.49 → 37.00 ms/r` (`-1.49 ms/r`)**.
+
+- **6. Long-Context `38.4K` `RotG4:k5v4` (`--kv-2bit --ctx 262144`) Profile Discovery:**
+  - `1-GPU IQ3_S` (`38,401` prompt tokens, `VRAM budget 15,150 MiB`, `Target KV commit dispatches=1`, `Argmax 16/16` exact): Verify16 **`104.80 ms/r`**, Prefill **`383.4 tok/s` (`100.16 s`)**, Decode `143.5 tok/s` (`avg_accept=15.75`).
+  - **`qknorm+attn (x52) = 68.91 ms (65.76%!)`** — 13 Global `RotG4` layers run 256× redundant single-wave decodes (`VGPR=42, LDS=0 B`). Next-phase cooperative GQA-16 / multi-row shared decode design saved in [`docs/research/RX7800XT_ROTG4_COOP_AND_LMHEAD_2GPU_DESIGN_2026_12_28.md`](research/RX7800XT_ROTG4_COOP_AND_LMHEAD_2GPU_DESIGN_2026_12_28.md).
+  - **Verification Gates:** `ci_hardware_free_all.py --kfd-fast` **11 PASS / 0 FAIL**, `test_kfd_wave_abcd_ports` **32/32 PASS**, `test_kfd_native_cxx23` PASS, `test_citri_ports_cxx23` **9/9 PASS**, Lean 4 (`StrataHetero2GpuProofs.lean` + `StrataCitriPortsProofs.lean` + `StrataKfdWavePortsProofs.lean` + `StrataDualGpuHeteroProofs.lean`) **ALL PASS (`0 sorry / 0 axiom / 0 warnings`)**, `app/host` UI tests **22/22 + 206/206 + `typecheck` + `vite build` PASS**.
 
 ---
 

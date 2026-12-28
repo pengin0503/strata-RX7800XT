@@ -1815,6 +1815,23 @@ void test_hetero_2gpu_q4km_quant_aware_split() {
     const uint64_t nv_ffn_256k  = (kQ4kmFfnBytes * static_cast<uint64_t>(q4_256k.I_nv))  / static_cast<uint64_t>(q4_256k.I_total);
     KFD_CHECK(q4_256k_ov + amd_ffn_256k + (192ull << 20) <= kAmdCap);
     KFD_CHECK(nv_ffn_256k + (384ull << 20) <= kNvFree);
+
+    // Optional head_screen admission:
+    //   - When VRAM headroom allows keeping k at k_speed (light_ov), head_screen stays ON.
+    //   - When reserving 502 MiB head_screen forces extra NV FFN blocks (e.g. Q4_K_M at 15,135 MiB live cap),
+    //     FFN residency wins and head_screen is skipped so split_blocks drops cleanly.
+    constexpr uint64_t kHsBytes = 502ull << 20;
+    const auto opt_free = compute_hetero_split_with_optional_head_screen(
+        19968, 0u, true, kQ4kmFfnBytes, light_ov, kHsBytes, true, kAmdCap, kNvFree, true);
+    KFD_CHECK(opt_free.plan.enabled && opt_free.use_head_screen && opt_free.plan.split_blocks == 20u);
+
+    const uint64_t q4_4k_no_hs_ov = (4322ull + 98ull + 52ull + 1825ull + 260ull) << 20;
+    const auto opt_tight = compute_hetero_split_with_optional_head_screen(
+        19968, 0u, true, kQ4kmFfnBytes, q4_4k_no_hs_ov, kHsBytes, true, 15135ull << 20, kNvFree, true);
+    const auto forced_hs = HeteroSplitPlan::compute(
+        19968, 0u, true, kQ4kmFfnBytes, q4_4k_no_hs_ov + kHsBytes, 15135ull << 20, kNvFree, true);
+    KFD_CHECK(opt_tight.plan.enabled && !opt_tight.use_head_screen);
+    KFD_CHECK(opt_tight.plan.split_blocks < forced_hs.split_blocks);
 }
 
 // 28. DFlash-2 Q8_0 Tile-16-SOA repack parity (0 B overhead) & SuffixFrontier neural-agreed synergy

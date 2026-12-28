@@ -448,7 +448,7 @@ private:
                         serve_sse::json_escape(req.model) +
                         "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n");
                 }
-                const uint32_t ka_ms = cb.keepalive_interval_ms > 0u
+                const uint64_t ka_ms = cb.keepalive_interval_ms > 0u
                     ? serve_sse::clamp_keepalive_interval_ms(cb.keepalive_interval_ms) : 0u;
                 auto last_keepalive = std::chrono::steady_clock::now();
                 std::string finish = "error";
@@ -542,7 +542,7 @@ private:
                     "Access-Control-Allow-Origin: *\r\n"
                     "Connection: close\r\n\r\n";
                 bool client_ok = send_all(cfd, sse_hdr);
-                const uint32_t ka_ms = cb.keepalive_interval_ms > 0u
+                const uint64_t ka_ms = cb.keepalive_interval_ms > 0u
                     ? serve_sse::clamp_keepalive_interval_ms(cb.keepalive_interval_ms) : 0u;
                 auto last_keepalive = std::chrono::steady_clock::now();
                 std::string finish = "error";

@@ -89,6 +89,8 @@ static void test_selected_card_vram_limit() {
     fs::create_directories(drm / "card10-HDMI-A-1");
     std::ofstream(drm / "card10-HDMI-A-1/status") << "connected\n";
     fs::create_directories(drm / "card1-DP-1");
+    fs::create_directories(drm / "card1-Writeback-1");
+    std::ofstream(drm / "card1-Writeback-1/status") << "unknown\n";
     const auto status = drm / "card1-DP-1/status";
     std::ofstream(status) << "disconnected\n";
     KFD_CHECK(!display_on_render_device(129, drm));

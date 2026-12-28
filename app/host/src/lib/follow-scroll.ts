@@ -36,3 +36,18 @@ export const wheelLeavesBottom = (deltaY: number): boolean => deltaY < 0;
 
 /** Keys that move a scroller up. */
 export const KEYS_UP = new Set(['PageUp', 'ArrowUp', 'Home']);
+
+/** DOM rectangles include UI zoom. Scroll offsets, padding and composer clearance are in CSS pixels. */
+export function promptPosition(
+  viewport: Pick<DOMRect, 'top' | 'height'>,
+  prompt: Pick<DOMRect, 'top' | 'bottom'>,
+  height: number,
+  topPadding: number,
+  bottomClearance: number,
+) {
+  const scale = height > 0 && viewport.height > 0 ? viewport.height / height : 1;
+  const top = (prompt.top - viewport.top) / scale;
+  const bottom = (prompt.bottom - viewport.top) / scale;
+  const direction = bottom < topPadding + 20 ? 'up' : top > height - bottomClearance ? 'down' : null;
+  return { direction, delta: top - topPadding - 16 } as const;
+}

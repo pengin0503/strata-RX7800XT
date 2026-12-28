@@ -13,7 +13,7 @@ import { endPreviewDeferral } from '../lib/recovery';
 import { closeBrowserSession } from '../lib/browser-view';
 import { syncDraftToResume } from '../lib/ui-resume';
 import { timeSkipTabId, type TimeSkipRun } from '../lib/time-skip';
-import { FOLLOW_SLACK, PILL_DISTANCE, distanceFromBottom } from '../lib/follow-scroll';
+import { FOLLOW_SLACK, PILL_DISTANCE, distanceFromBottom, promptPosition } from '../lib/follow-scroll';
 import type { IconName } from '../components/ui';
 import type { PreviewArtifact } from '../lib/artifacts';
 import type { ChatMessage, Session } from '../lib/types';
@@ -235,33 +235,28 @@ export function readSelectionPopup(
   };
 }
 
-function getLastPromptMetrics(el: HTMLElement | null): { vr: DOMRect; mr: DOMRect; topPad: number } | null {
-  if (!el || !el.isConnected) return null;
+function getLastPromptMetrics(el: HTMLElement | null) {
+  if (!el?.isConnected) return null;
   const prompts = el.querySelectorAll('.st-msg--user');
   const last = prompts.item(prompts.length - 1);
   if (!last) return null;
-  return {
-    vr: el.getBoundingClientRect(),
-    mr: last.getBoundingClientRect(),
-    topPad: parseFloat(getComputedStyle(el).paddingTop) || 0,
-  };
+  const clearance = el.closest<HTMLElement>('.chatcol')?.style.getPropertyValue('--st-composer-clearance');
+  return promptPosition(
+    el.getBoundingClientRect(), (last.querySelector('.st-bubble') ?? last).getBoundingClientRect(),
+    el.clientHeight, parseFloat(getComputedStyle(el).paddingTop) || 0, parseFloat(clearance ?? '') || 24,
+  );
 }
 
 export function computePromptOffset(el: HTMLElement | null): 'up' | 'down' | null {
-  const m = getLastPromptMetrics(el);
-  if (!m || !el) return null;
-  const botClearance = parseFloat(el.closest<HTMLElement>('.chatcol')?.style.getPropertyValue('--st-composer-clearance') ?? '') || 24;
-  if (m.mr.bottom < m.vr.top + m.topPad + 20) return 'up';
-  if (m.mr.top > m.vr.bottom - botClearance) return 'down';
-  return null;
+  return getLastPromptMetrics(el)?.direction ?? null;
 }
 
-export function scrollElementToLastPrompt(el: HTMLElement | null): void {
+export function scrollElementToLastPrompt(el: HTMLElement | null, behavior: ScrollBehavior = scrollBehavior()): void {
   const m = getLastPromptMetrics(el);
   if (!m || !el) return;
-  const nextTop = Math.max(0, el.scrollTop + (m.mr.top - m.vr.top) - m.topPad - 16);
+  const nextTop = Math.max(0, el.scrollTop + m.delta);
   if (!Number.isFinite(nextTop)) return;
-  if (typeof el.scrollTo === 'function') el.scrollTo({ top: nextTop, behavior: scrollBehavior() });
+  if (typeof el.scrollTo === 'function') el.scrollTo({ top: nextTop, behavior });
   else el.scrollTop = nextTop;
 }
 

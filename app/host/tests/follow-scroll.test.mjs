@@ -50,3 +50,16 @@ test('the chat screen uses the reader-driven rule, not the 120 px band', async (
   // an upward wheel on a transcript that cannot scroll must not switch following off
   assert.match(chat, /wheelLeavesBottom\(e\.deltaY\) && e\.currentTarget\.scrollTop > 0/);
 });
+
+test('last prompt jump uses scroll coordinates at every interface scale', () => {
+  for (const scale of [0.8, 0.9, 1, 1.25]) {
+    const viewport = { top: 50, height: 800 * scale };
+    const position = top => f.promptPosition(viewport, {
+      top: 50 + top * scale, bottom: 50 + (top + 60) * scale,
+    }, 800, 76, 170);
+    assert.deepEqual(position(20), { direction: 'up', delta: -72 });
+    assert.deepEqual(position(625), { direction: null, delta: 533 });
+    assert.deepEqual(position(1600), { direction: 'down', delta: 1508 });
+    assert.ok(Math.abs(position(92).delta) < 0.01);
+  }
+});

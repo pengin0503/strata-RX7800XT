@@ -278,6 +278,11 @@ export function ChatScreen() {
   const justFinished = useJustFinished(streaming);
   const pinned = useRef(true);
   const readerInput = useRef(0);
+  const jumpingToPrompt = useRef(false);
+  const markReaderInput = () => {
+    readerInput.current = Date.now();
+    jumpingToPrompt.current = false;
+  };
   const seenMessages = useRef(0);
   const streamingRef = useRef(streaming);
   streamingRef.current = streaming;
@@ -285,6 +290,7 @@ export function ChatScreen() {
   const scrollToLatest = useCallback((smooth = true) => {
     const el = scroller.current;
     if (!el || !el.isConnected) return;
+    jumpingToPrompt.current = false;
     pinned.current = true;
     el.scrollTo({ top: el.scrollHeight, behavior: smooth && !streamingRef.current ? scrollBehavior() : 'auto' });
     setAwayFromBottom(false);
@@ -294,6 +300,7 @@ export function ChatScreen() {
     const el = scroller.current;
     if (!el || !el.isConnected) return;
     pinned.current = false;
+    jumpingToPrompt.current = true;
     scrollElementToLastPrompt(el);
   }, []);
 
@@ -324,6 +331,13 @@ export function ChatScreen() {
     if (!el || !inner || typeof ResizeObserver === 'undefined') return undefined;
     const ro = new ResizeObserver(() => {
       if (!el.isConnected) return;
+      // Previously skipped turns can shrink as they are laid out. The transcript
+      // may reach the end without a scroll event, including after a size change.
+      if (!pinned.current) {
+        const distance = distanceFromBottom(el);
+        pinned.current = followAfterScroll(distance, false, Infinity, streamingRef.current);
+        setAwayFromBottom(distance > PILL_DISTANCE);
+      }
       if (pinned.current && readerHasSelection(el)) {
         // Words are selected: the view stays where they are (#3818); the way back to the newest message is offered.
         pinned.current = false;
@@ -365,6 +379,7 @@ export function ChatScreen() {
     const el = scroller.current;
     if (!el || !session) return;
     seenMessages.current = session.messages?.length ?? 0;
+    jumpingToPrompt.current = false;
     const restored = restoreSessionScroll(el, session, scrollPositions.current.get(session.id));
     pinned.current = restored.pinned;
     setAwayFromBottom(restored.awayFromBottom);
@@ -484,15 +499,22 @@ export function ChatScreen() {
             setAwayFromBottom(distance > PILL_DISTANCE);
             schedulePromptOffset(el);
           }}
+          onScrollEnd={e => {
+            // Off-screen turns get their real heights during a jump. Align once
+            // after scrolling settles, unless the reader has taken over.
+            if (!jumpingToPrompt.current) return;
+            jumpingToPrompt.current = false;
+            scrollElementToLastPrompt(e.currentTarget, 'instant');
+          }}
           onWheel={e => {
-            readerInput.current = Date.now();
+            markReaderInput();
             if (wheelLeavesBottom(e.deltaY) && e.currentTarget.scrollTop > 0) pinned.current = false;
           }}
-          onTouchMove={() => { readerInput.current = Date.now(); }}
-          onPointerDown={() => { readerInput.current = Date.now(); }}
+          onTouchMove={markReaderInput}
+          onPointerDown={markReaderInput}
           onKeyDown={e => {
             if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') return;
-            readerInput.current = Date.now();
+            markReaderInput();
             if (KEYS_UP.has(e.key) && e.target === e.currentTarget && e.currentTarget.scrollTop > 0) pinned.current = false;
           }}
         >

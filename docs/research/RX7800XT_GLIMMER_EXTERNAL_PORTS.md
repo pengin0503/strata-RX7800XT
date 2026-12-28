@@ -47,3 +47,72 @@ RTX 側に余分に FFN を割り当てる場合は 06 を先に調べる。
 [ZINC の報告](https://github.com/zolotukhin/zinc/blob/470b2ec48ca500a51db98d49846594c9031f89b2/docs/ROCM_GLIMMER.md#L332) の 1.5 ms 短縮は起動関連施策の合計。
 各候補の短縮見込みには転用しない。比較時は同じ重み・入力・分割・生成条件を固定し、
 [棄却記録](../RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) と照合する。
+
+## 追加調査 3 — 混成 2 枚の転送と毎ラウンドの演算
+
+以下の 7 件も公開コードの調査のみ。21 と 22 は既存の FFN 分割やモデル構成を維持して比較できる。
+23 と 24 は同じ上流の別の処理で、通信回数と VRAM の再見積もりが必要になる。
+
+### 21. Silex — GPU から返す部分和の Q8 圧縮
+
+[16 要素ごとのパックと復元](https://github.com/rafaelkupper/silex/blob/6a742716e920aef624cec8bdf4404a3396a38b87/src/glimmer/glimmer_kernels.cuh#L3364)。
+05 は通信を演算に重ねる方式。ここでの対象は転送形式。Silex は 16 個の INT8 と FP16 スケール 1 個を送る。
+Strata の [混成 FFN](../../engine/src/kfd_native/kfd_hetero_2gpu.hpp) は入力が既に INT8 で、
+Verify16 の既定の戻り値が FP16。RTX からホストへの部分和だけを対象にした場合の計算は以下の通り。
+
+| 形式 | 1 層の転送量 | 52 層の合計 |
+|---|---:|---:|
+| FP16 | 16 × 6,656 × 2 B = 208 KiB | 10,816 KiB |
+| Q8 | 16 × 6,656 ÷ 16 × 18 B = 117 KiB | 6,084 KiB |
+
+片方向のデータ本体が 43.75% 減る。制御情報、逆方向、符号化・復元時間を含まない。
+上流の一致報告は Q8 同士の比較。FP16 からの変更には誤差があるので、同一入力で KLD、Needle、
+確定トークン列、GPU 待ち時間、ラウンド全体の時間を確認する。
+
+### 22. swik — Verify16 の Q・K・V・Gate の一括実行
+
+[起動条件](https://github.com/SKY138m/swik/blob/b768657dfb543746d144a55d386065e03414b606/src/glimmer_gpu.rs#L1804) と
+[4 行列に対応する WMMA カーネル](https://github.com/SKY138m/swik/blob/b768657dfb543746d144a55d386065e03414b606/hip/quant_wmma16.hip#L3664)。
+[現行の KFD](../../engine/src/kfd_native/strata_glimmer_kfd.cpp) は量子化形式に応じた Q・Gate のペア処理と
+K・V の Split-K を別々に発行する。swik は 4 行列をインターリーブ配置し、十分なブロック数がある場合に一括発行する。
+
+[RX 9070 の上流結果](https://github.com/SKY138m/swik/blob/b768657dfb543746d144a55d386065e03414b606/docs/speed.md#L274) は 36 プロンプトで Verify が 31.46 → 30.06 ms/ラウンド。
+Split-K を外すと加算順が変わり、F32 基準の top-1 不一致は 576 箇所中 2 → 3。単純な等価変換とは扱わない。
+gfx1101 では特に小さい K・V の並列度低下と、起動回数削減の差し引きを見る。
+
+### 23. museglimmer-hip — 本体の Q・Gate・O 分割と K・V 複製
+
+[分割比](https://github.com/kisentech/museglimmer-hip/blob/412891bf1a35132f15aab8334a2c5baeb4050e3f/include/museglimmer/config.hpp#L66) と
+[重みの配置](https://github.com/kisentech/museglimmer-hip/blob/412891bf1a35132f15aab8334a2c5baeb4050e3f/src/model.cpp#L339)。
+RX 7800 XT と RX 9060 XT で Q ヘッドを 20 対 12 に分け、K・V は両方で全ヘッドを計算する。
+03 の語彙分割とは独立。KV を GPU 間で毎回交換せずに済む一方、複製分のメモリと O 投影後の合算が必要。
+混成 2 枚では両カードの演算差、長文での KV 容量、同期費用を含めて現行の RX 単独 Attention と比べる。
+
+### 24. museglimmer-hip — DFlash-2 自体の 2 GPU 分割
+
+[重み分割](https://github.com/kisentech/museglimmer-hip/blob/412891bf1a35132f15aab8334a2c5baeb4050e3f/src/dflash2.cpp#L118) と
+[両 GPU の実行ループ](https://github.com/kisentech/museglimmer-hip/blob/412891bf1a35132f15aab8334a2c5baeb4050e3f/src/engine.cpp#L1115)。
+Draft の 5 層で KV ヘッドを 5 対 3、Q を 20 対 12 に分割。23 と違って KV も分担する。
+[既存の RTX への全移動案](RX7800XT_HETERO_2GPU_28GB_ARCHITECTURE_DESIGN_2026_12_27.md) と比較する。
+各層で Attention と FFN の結果を合算するため、Gen3 x4 では小さい Draft の演算短縮分を同期が上回る可能性がある。
+
+### 25. muse-glimmer-cuda — SoloSpec による軽量な投機生成
+
+[検証行・分岐行・提案行のマスク](https://github.com/BloedeBleidd/muse-glimmer-cuda/blob/02a06cfb9ed0b908f7db39203797e02229da4b23/src/engine/solospec.cpp#L430) と
+[本体への LoRA 適用](https://github.com/BloedeBleidd/muse-glimmer-cuda/blob/02a06cfb9ed0b908f7db39203797e02229da4b23/src/engine/model.cpp#L523)。
+本体を共有し、提案行に専用の学習済みアダプターを適用する。独立した Draft モデルの VRAM を減らす候補。
+上流は Blackwell と EXL3 を使用。現行 GGUF との整合、採用率、追加の行演算を含めて評価する。移植規模は大きい。
+
+### 26. glimmer-turbo-coldstart — ロード済みの層から長文の読み込みを開始
+
+[非同期ロード](https://github.com/ping98k/glimmer-turbo-coldstart/blob/00077714bce269d4567e2e4fa1e6542360e87af3/src/llama-model.cpp#L2244) と
+[層ごとの入力処理](https://github.com/ping98k/glimmer-turbo-coldstart/blob/00077714bce269d4567e2e4fa1e6542360e87af3/src/llama-context.cpp#L3548)。
+後続層の重みを読みながら準備済みの層で Prefill を実行する。デスクトップ起動直後やモデル切替時の長文が対象。
+KFD の再配置と GPU 転送の完了、途中キャンセルを含めて起動から最初のトークンまでを比較する。
+
+### 27. glimmer-lab — 表から JSON Lines を生成する際のテンプレート提案
+
+[研究用 C++ 抜粋](https://github.com/bennyboy0409/glimmer-lab/blob/1a27be58cf8c0175b88257399f702979b5e71c23/results/layout/layout_excerpt.cpp#L43)。
+先頭の出力行から書式を得て、表の後続行で候補を組み立て、本体で検証する。一致しない部分は破棄する。
+既出テキストの単純なコピーと異なり、値が行ごとに変わる変換が対象。公開物は依存ヘルパーが必要な抜粋。
+評価対象を定型の表変換に限定し、通常のチャットでの速度改善には換算しない。

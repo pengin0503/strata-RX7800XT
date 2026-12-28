@@ -285,15 +285,20 @@ require('node:http').createServer((req, res) => {
   assert.equal(busy.live.model, 'example-Q4_K_M');
   assert.equal(busy.statusPending, true);
   // Reject a bad budget before replacing the working model.
-  const savedCap = process.env.STRATA_SAFE_HIP_CAP_MIB;
-  try {
-    process.env.STRATA_SAFE_HIP_CAP_MIB = 'not-a-size';
-    await assert.rejects(launcher.start(opts), /STRATA_SAFE_HIP_CAP_MIB/);
-    assert.ok(status.managedPid);
-    assert.equal((await launcher.status()).managedPid, status.managedPid);
-  } finally {
-    if (savedCap === undefined) delete process.env.STRATA_SAFE_HIP_CAP_MIB;
-    else process.env.STRATA_SAFE_HIP_CAP_MIB = savedCap;
+  for (const [key, value] of [
+    ['STRATA_SAFE_HIP_CAP_MIB', 'not-a-size'],
+    ...['1025', '-1', '576MiB', '1.5', ''].map(v => ['STRATA_KFD_CHAT_CACHE_MIB', v]),
+  ]) {
+    const savedValue = process.env[key];
+    try {
+      process.env[key] = value;
+      await assert.rejects(launcher.start(opts), new RegExp(key));
+      assert.ok(status.managedPid);
+      assert.equal((await launcher.status()).managedPid, status.managedPid);
+    } finally {
+      if (savedValue === undefined) delete process.env[key];
+      else process.env[key] = savedValue;
+    }
   }
   await launcher.stop();
   const cancelled = launcher.start(opts);

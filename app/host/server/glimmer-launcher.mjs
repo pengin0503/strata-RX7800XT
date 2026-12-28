@@ -503,7 +503,13 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       platform: opts.platform ?? process.platform,
       autoOpt: opts.autoOpt !== false,
     });
-    if (isKfdBin) Object.assign(env, kfdVramCapEnv(env));
+    if (isKfdBin) {
+      Object.assign(env, kfdVramCapEnv(env));
+      const cache = env.STRATA_KFD_CHAT_CACHE_MIB;
+      if (cache !== undefined && (!/^[0-9]+$/.test(cache) || Number(cache) > 1024)) {
+        throw new Error('STRATA_KFD_CHAT_CACHE_MIB must be an integer in [0, 1024]');
+      }
+    }
     if (!useReasoningGuard) {
       env.STRATA_REASONING_GUARD = '0';
     } else {

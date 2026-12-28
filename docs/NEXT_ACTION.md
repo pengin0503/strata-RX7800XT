@@ -2,6 +2,12 @@
 
 [Single-GPU KFD guide (日本語)](KFD_RX7800XT.md) · [Swift build](#pre-flight-verification-commands-linux-strata) · [Hardware measurements](RX7800XT_MEASURED_LEDGER.md) · [Rejected experiments](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) · [History](#history)
 
+## 移植設計（2026-12-28・未実装、実機未測定）
+
+[Glimmer の移植候補と設計](superpowers/specs/2026-12-28-glimmer-engine-ports-design.md)。
+まず Pyroclast の4行共有を RotG4 の冷領域で検討する。混成2枚の会話退避は独立に進められる。
+既存の LM-Head 分割案に着手する前に、同じ重みを参照する DFlash-2 の上位語彙タイルを保護する（設計 C）。
+
 ## Current records
 
 - **2026-12-28 (`rx7800xt-opt` real-HW verified + next-phase design, RX 7800 XT + RTX 3060 Gen3 x4 `Replays=0`, `SWAP=(0,0)`, ROCm 10.2 `--strict-gfx1101` PASS, Lean 4 ALL PASS, CI `--kfd-fast` 11/11 PASS):** See [2026-12-28 measured ledger](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261228), [Rejected SSOT](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md), and the new next-phase design doc [`docs/research/RX7800XT_ROTG4_COOP_AND_LMHEAD_2GPU_DESIGN_2026_12_28.md`](research/RX7800XT_ROTG4_COOP_AND_LMHEAD_2GPU_DESIGN_2026_12_28.md).

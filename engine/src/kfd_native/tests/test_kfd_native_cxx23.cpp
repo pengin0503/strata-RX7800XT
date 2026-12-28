@@ -275,9 +275,35 @@ static void test_pm4_ib_and_sdma6_packets() {
             KFD_CHECK(word(24) == pm4::pkt3(pm4::OP_RELEASE_MEM, 7, 0));
             KFD_CHECK(word(29) == 33 && code == original);
         }
+        // A compressed-store step must drain eviction and all target
+        // spans with just one final release, even across a ring wrap.
+        const pm4::StaticIB evict{code.data(), 0x3'0000'0800ull, 16u, 16u};
+        for (const bool skip : {true, false}) {
+            const auto first = ring.put_dw;
+            const auto holes = std::span<const pm4::IbRange>(captures).first(skip ? 5 : 0);
+            KFD_CHECK(ring.submit_skipping(kv_only, holes, 0x2000, 34u, &evict));
+            const unsigned release = skip ? 28 : 8;
+            KFD_CHECK(wp == first + release + 8 && doorbell == wp);
+            auto word = [&](unsigned n) { return packets[(first + n) & 63]; };
+            KFD_CHECK(word(0) == pm4::pkt3(pm4::OP_INDIRECT_BUFFER, 3, 0));
+            KFD_CHECK(word(1) == 0x800 && word(2) == 3 && word(3) == (pm4::IB_VALID | 16u));
+            KFD_CHECK(word(4) == pm4::pkt3(pm4::OP_INDIRECT_BUFFER, 3, 0));
+            KFD_CHECK(word(5) == uint32_t(kv_only.gpu_va) && word(6) == 1u);
+            KFD_CHECK(word(7) == (pm4::IB_VALID | (skip ? captures[0].begin : kv_only.size_dw)));
+            KFD_CHECK(word(release) == pm4::pkt3(pm4::OP_RELEASE_MEM, 7, 0));
+            KFD_CHECK(word(release + 5) == 34u && code == original);
+        }
+        const auto before = packets;
+        pm4::ComputeRing small{packets.data(), 31u, &wp, &doorbell, ring.put_dw};
+        KFD_CHECK(!small.submit_skipping(kv_only, captures, 0x2000, 35u, &evict));
+        KFD_CHECK(small.put_dw == ring.put_dw && packets == before);
+        auto invalid = evict;
+        invalid.size_dw = 0;
+        KFD_CHECK(!ring.submit_skipping(kv_only, {}, 0x2000, 35u, &invalid));
         const auto old_wp = ring.put_dw;
         captures.back().end = kv_only.size_dw;
-        KFD_CHECK(!ring.submit_skipping(kv_only, captures, 0x2000, 34u));
+        KFD_CHECK(!ring.submit_skipping(kv_only, captures, 0x2000, 35u, &evict));
+        KFD_CHECK(packets == before);
         KFD_CHECK(wp == old_wp && ring.put_dw == old_wp && doorbell == old_wp);
         KFD_CHECK(dispatches(full) == 12);
     }

@@ -3212,30 +3212,40 @@ int main(int argc, char** argv) {
     };
 
     uint32_t step_seq = slot->seq_verify_done;
-    auto evict_before_store = [&](uint32_t end) {
+    // Compressed stores advance at most 64 rows. Queue the one possible
+    // eviction before the store on the same MEC. All three store streams
+    // start with a CS partial flush and cache invalidation, so the recent
+    // ring cannot be overwritten while eviction still reads it. The store
+    // fence also protects the patched arguments until the next step.
+    auto prepare_store = [&](uint32_t end, const pm4::StaticIB*& prefix) {
+        if (!cold) return true;
         const auto needed = KvLayout::blocks_for(end);
-        if (needed > KvLayout::blocks_for(ctx_len)) return false;
-        constexpr auto kGrp = KvLayout::Config::kGroupSize;
-        constexpr auto kRecent = KvLayout::Config::kRecentTokens;
-        while (kv2b_cold_blocks < needed) {
-            if (batch_block) {
-                *batch_block = kv2b_cold_blocks;
-            } else {
-                const uint32_t read_head = (kv2b_cold_blocks * kGrp) & (kRecent - 1u);
-                for (auto& ep : kv2b_evict_patches) {
-                    *ep.recent_read_head = read_head;
-                    *ep.cold_block_idx   = kv2b_cold_blocks;
-                }
+        if (needed <= kv2b_cold_blocks) return true;
+        if (needed > KvLayout::blocks_for(ctx_len) || needed != kv2b_cold_blocks + 1u) return false;
+        if (batch_block) {
+            *batch_block = kv2b_cold_blocks;
+        } else {
+            constexpr auto kGrp = KvLayout::Config::kGroupSize;
+            constexpr auto kRecent = KvLayout::Config::kRecentTokens;
+            const uint32_t read_head = (kv2b_cold_blocks * kGrp) & (kRecent - 1u);
+            for (auto& ep : kv2b_evict_patches) {
+                *ep.recent_read_head = read_head;
+                *ep.cold_block_idx   = kv2b_cold_blocks;
             }
-            std::atomic_thread_fence(std::memory_order_release);
-            const uint32_t ev_target = ++step_seq;
-            cq_ring.submit_ib_step(ib_kv2b_evict, fence_va, ev_target, /*send_irq=*/false);
-            if (!spin_wait_gtt_seq(&slot->seq_verify_done, ev_target, 500'000'000u)) {
-                std::cerr << "[FAIL] KV 2-bit eviction timeout before end=" << end << "\n";
-                return false;
-            }
-            ++kv2b_cold_blocks;
         }
+        prefix = &ib_kv2b_evict;
+        return true;
+    };
+    auto submit_store = [&](const pm4::StaticIB* prefix, const pm4::StaticIB& stream,
+                            uint64_t done, uint32_t seq, std::span<const pm4::IbRange> skips = {}) {
+        if (skips.empty() || !cq_ring.submit_skipping(stream, skips, done, seq, prefix)) {
+            if (!prefix) {
+                cq_ring.submit_ib_step(stream, done, seq);
+                return true;
+            }
+            if (!cq_ring.submit_skipping(stream, {}, done, seq, prefix)) return false;
+        }
+        if (prefix) ++kv2b_cold_blocks;
         return true;
     };
     auto hetero_arm = [&](hetero::HeteroStepMode mode, int32_t M, uint32_t n_layers) {
@@ -3259,13 +3269,14 @@ int main(int argc, char** argv) {
         hetero_plan.verify_fp16_d2h ? hetero::HeteroStepMode::I8_F16 : hetero::HeteroStepMode::I8_F32;
 
     auto run_step = [&](int32_t token_id, int32_t pos, bool logits = true) -> int32_t {
-        if (cold && !evict_before_store(pos + 1)) return -1;
+        const pm4::StaticIB* eviction = nullptr;
+        if (!prepare_store(pos + 1, eviction)) return -1;
         slot->token_id = token_id;
         slot->pos      = pos;
         std::atomic_thread_fence(std::memory_order_release);
         const uint32_t target = ++step_seq;
         if (!hetero_arm(hetero::HeteroStepMode::I8_F32, 1, logits ? L : (L - 1u))) return -1;
-        cq_ring.submit_ib_step(logits ? ib : kv1, fence_va, target, /*send_irq=*/false);
+        if (!submit_store(eviction, logits ? ib : kv1, fence_va, target)) return -1;
         if (!spin_wait_gtt_seq(&slot->seq_verify_done, target, 500'000'000u) || !hetero_wait()) {
             std::cerr << "[FAIL] Step timeout at pos=" << pos << "\n";
             return -1;
@@ -3405,8 +3416,9 @@ int main(int argc, char** argv) {
                 // outside the causal prefix and are overwritten before use.
                 const int tile = pf64_tile_width(rows, max_prefill_m);
                 out.prefill_store_end = static_cast<size_t>(pos) + tile;
-                if (cold && (KvLayout::blocks_for(pos + tile) != KvLayout::blocks_for(pos + rows) ||
-                             !evict_before_store(pos + tile))) return out;
+                const pm4::StaticIB* eviction = nullptr;
+                if (cold && KvLayout::blocks_for(pos + tile) != KvLayout::blocks_for(pos + rows)) return out;
+                if (!prepare_store(pos + tile, eviction)) return out;
                 if (tile <= 16) {
                     for (int i = 0; i < 16; ++i) {
                         slot->btoks[i] = i < rows ? req_prompt_ids[static_cast<size_t>(pos + i)] : 0;
@@ -3442,9 +3454,10 @@ int main(int argc, char** argv) {
                 const auto pf_hetero_mode = tile_uses_wmma_pf ? verify_hetero_mode : hetero::HeteroStepMode::I8_F32;
                 if (!hetero_arm(pf_hetero_mode, tile, last ? L : (L - 1u))) return out;
                 ++tap_seq;
-                const bool skipped_taps = dflash2_on && !project && tile == max_prefill_m &&
-                    cq_ring.submit_skipping(stream, hot_tile ? hot_taps : prompt_taps, tap_fva, tap_seq);
-                if (!skipped_taps) cq_ring.submit_ib_step(stream, tap_fva, tap_seq, false);
+                std::span<const pm4::IbRange> skips;
+                if (dflash2_on && !project && tile == max_prefill_m)
+                    skips = hot_tile ? hot_taps : prompt_taps;
+                if (!submit_store(eviction, stream, tap_fva, tap_seq, skips)) return out;
                 const auto ctx = (project && tile <= 16) ? df2_engine.launch_prefill_rows_async(tap_seq, pos, 0) : 0u;
                 if (!spin_wait_gtt_seq(&slot->seq_tap_done, tap_seq, 500'000'000u) ||
                     !hetero_wait() ||
@@ -3794,11 +3807,12 @@ int main(int argc, char** argv) {
                     const auto nodes = std::span(path32.accepted_node_indices).first(tree32_mode ? acc : 0);
                     if (!df2_engine.finish_tree_context(last_ctx_seq, t_tap, nodes)) return out;
                     last_ctx_seq = 0;
-                    if (cold && !evict_before_store(pos + acc)) return out;
+                    const pm4::StaticIB* eviction = nullptr;
+                    if (!prepare_store(pos + acc, eviction)) return out;
                     slot->accepted_len = acc;
                     if (tree32_mode) tree32_slot->accepted_len = acc;
                     std::atomic_thread_fence(std::memory_order_release);
-                    cq_ring.submit_ib_step(commit, fence_va, ++step_seq, false);
+                    if (!submit_store(eviction, commit, fence_va, ++step_seq)) return out;
                     if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
                         std::cerr << "[FAIL] Tree KV commit timeout\n";
                         return out;
@@ -3809,7 +3823,7 @@ int main(int argc, char** argv) {
                 } else {
                     while (acc < 16 && slot->argmax[acc - 1] == slot->btoks[acc]) ++acc;
                     acc = committed_count(acc);
-                    if (cold && !evict_before_store(pos + acc)) return out;
+                    // Compressed KV requires tree mode for speculative decode.
                 }
                 RoundOutcome outcome{};
                 outcome.mode = dec.mode;

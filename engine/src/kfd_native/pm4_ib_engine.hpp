@@ -264,15 +264,21 @@ public:
     // Replay immutable target spans in order with one release and doorbell.
     // Validate before touching the ring so a rejected plan can run in full.
     [[nodiscard]] bool submit_skipping(const StaticIB& ib, std::span<const IbRange> omitted,
-                                       uint64_t fence_va, uint32_t fence_val) noexcept {
-        if (!ib.size_dw || ib.size_dw > IB_SIZE_MASK || (ib.size_dw & 7u) ||
-            (omitted.size() + 1) * 4 + 8 > uint64_t{ring_mask_dw} + 1) return false;
+                                       uint64_t fence_va, uint32_t fence_val,
+                                       const StaticIB* prefix = nullptr) noexcept {
+        auto valid = [](const StaticIB& stream) {
+            return stream.size_dw && stream.size_dw <= IB_SIZE_MASK && !(stream.size_dw & 7u);
+        };
+        if (!valid(ib) || (prefix && !valid(*prefix)) ||
+            (omitted.size() + 1 + (prefix != nullptr)) * 4 + 8 > uint64_t{ring_mask_dw} + 1)
+            return false;
         uint32_t from = 0;
         for (const auto [begin, end] : omitted) {
             if (((begin | end) & 7u) || begin <= from || end <= begin || end >= ib.size_dw)
                 return false;
             from = end;
         }
+        if (prefix) append_ib(prefix->gpu_va, prefix->size_dw);
         from = 0;
         for (const auto [begin, end] : omitted) {
             append_ib(ib.gpu_va + 4ull * from, begin - from);

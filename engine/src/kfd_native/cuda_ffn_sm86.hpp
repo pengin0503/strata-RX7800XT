@@ -98,8 +98,9 @@ public:
     // Upload raw GGML slices for one layer and repack on RTX 3060 into Warp32 Tile-8-SOA.
     bool upload_layer(const LayerUploadDesc& desc, std::string* err = nullptr);
 
-    // Finalize after all layers are uploaded (free temporary upload staging, record graphs).
-    bool finalize_uploads(std::string* err = nullptr);
+    // Record at most one fixed row count per layer before starting the worker.
+    // Zero leaves all launches direct. Scalar output is always FP32.
+    bool finalize_uploads(std::string* err = nullptr, int32_t replay_rows = 0);
 
     // Execute one layer's NV FFN slice using quantized INT8 input.
     // sc_row_major=false expects x_sc[H/32, M]; true expects coalesced row-major x_sc[M, H/32].
@@ -121,10 +122,12 @@ public:
     // across 3 non-blocking CUDA streams and 2 double-buffered pinned+device slots.
     // sc_row_major=true expects host_x_sc[M, H/32]; false expects host_x_sc[H/32, M].
     // out_f16=true writes uint16_t[M, H] to host_y; false writes float[M, H].
+    enum class Launch { Automatic, Direct, RequireReplay };
     bool run_layer_i8_batched(uint32_t layer_idx, int32_t M,
                               const int8_t* host_x_i8, const float* host_x_sc,
                               bool sc_row_major, bool out_f16,
-                              void* host_y, LayerTimingStats* stats = nullptr);
+                              void* host_y, LayerTimingStats* stats = nullptr,
+                              Launch launch = Launch::Automatic);
 
     // Execute one layer's NV FFN slice using FP16 input x_f16[M, H] (used for batched prefill M=1..512).
     // Automatically chunks M into <= max_batch slices and pipelines H2D/compute/D2H.

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -306,7 +307,7 @@ int main(int argc, char** argv) {
     }
 
     CudaFfnEngine eng;
-    if (!eng.init(0, static_cast<uint32_t>(rep_layers.size()), H, I_nv, 64, false, &err)) {
+    if (!eng.init(0, static_cast<uint32_t>(rep_layers.size()), H, I_nv, 64, true, &err)) {
         std::cerr << "[FAIL] init: " << err << "\n";
         return 1;
     }
@@ -559,6 +560,48 @@ int main(int argc, char** argv) {
             std::sort(wall.begin(), wall.end());
             std::cout << "  M=512 blk." << saved[idx].orig_l << (fp16 ? " FP16" : " FP32")
                       << " wall=" << std::fixed << std::setprecision(3) << wall[wall.size() / 2] << " ms\n";
+        }
+    }
+    // Same pinned buffers, no timing events inside either path. Re-capture
+    // between shapes and change the input on every pair to catch stale data.
+    std::cout << "\n=== 4. DIRECT VS CUDA GRAPH (HOST-TO-HOST MEDIAN) ===\n";
+    using Launch = CudaFfnEngine::Launch;
+    using Clock = std::chrono::steady_clock;
+    for (int m : {1, 16, 32}) {
+        const bool fp16 = m > 1;
+        if (!eng.finalize_uploads(&err, m)) {
+            std::cerr << "[FAIL] graph M=" << m << " " << err << "\n";
+            return 1;
+        }
+        make_inputs(m, x, sc, xf16);
+        auto scales = row_scales(sc, m);
+        const size_t bytes = x.size() * (fp16 ? sizeof(uint16_t) : sizeof(float));
+        std::vector<float> direct(x.size()), replay(x.size());
+        for (uint32_t idx = 0; idx < saved.size(); ++idx) {
+            std::array<double, 9> latency[2]{};
+            for (int it = -2; it < 9; ++it) {
+                for (auto& v : x) v = static_cast<int8_t>(-v);
+                scales.front() *= (it % 2 == 0) ? 0.5f : 2.f;
+                for (int turn = 0; turn < 2; ++turn) {
+                    const int graph = turn ^ ((it + 2) & 1);
+                    const auto start = Clock::now();
+                    if (!eng.run_layer_i8_batched(idx, m, x.data(), scales.data(), true, fp16,
+                            graph ? replay.data() : direct.data(), nullptr,
+                            graph ? Launch::RequireReplay : Launch::Direct)) {
+                        std::cerr << "[FAIL] launch M=" << m << " graph=" << graph << "\n";
+                        return 1;
+                    }
+                    const auto elapsed = Clock::now() - start;
+                    if (it >= 0) latency[graph][it] = std::chrono::duration<double, std::micro>(elapsed).count();
+                }
+                if (std::memcmp(direct.data(), replay.data(), bytes) != 0) {
+                    std::cerr << "[FAIL] graph mismatch M=" << m << " blk." << saved[idx].orig_l << "\n";
+                    return 1;
+                }
+            }
+            for (auto& samples : latency) std::sort(samples.begin(), samples.end());
+            std::cout << "  M=" << m << " blk." << saved[idx].orig_l << (fp16 ? " FP16" : " FP32")
+                      << " direct=" << latency[0][4] << " graph=" << latency[1][4] << " us\n";
         }
     }
     std::cout << "\n[PASS] bench_cuda_ffn_sm86 complete\n";

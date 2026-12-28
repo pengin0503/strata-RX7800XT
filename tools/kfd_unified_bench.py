@@ -1275,6 +1275,7 @@ def main() -> int:
     ap.add_argument("--gpu2", default="off", choices=["off", "cuda", "auto"], help="Heterogeneous 2nd GPU mode (RTX 3060 sm_86)")
     ap.add_argument("--ffn-split-nv", type=int, default=0, help="FFN intermediate 256-blocks to offload to RTX 3060 (0=auto)")
     ap.add_argument("--gpu2-fp32-d2h", action="store_true", help="Use exact FP32 D2H instead of FP16 D2H on --gpu2")
+    ap.add_argument("--gpu2-no-graph", action="store_true", help="Disable CUDA Graph replay for a direct-launch baseline")
     ap.add_argument("--isolated", action="store_true", help="Run each prompt in a separate process")
     ap.add_argument("--serve-bench", action="store_true", help="Also benchmark multi-turn --serve Prefix KV Reuse & SSE latency")
     ap.add_argument("--serve-url", default=None, help="Connect --serve-bench to an already-running server URL instead of spawning")
@@ -1354,6 +1355,8 @@ def main() -> int:
         variant_flags.extend(["--ffn-split-nv", str(args.ffn_split_nv)])
     if args.gpu2_fp32_d2h:
         variant_flags.append("--gpu2-fp32-d2h")
+    if args.gpu2_no_graph:
+        variant_flags.append("--gpu2-no-graph")
     fixed_prompts, chat_prompts = load_prompt_suites(args.depth_json)
     env = os.environ.copy()
     env["STRATA_HIP_SAFE_CAP_MIB"] = env["STRATA_VRAM_CAP_MIB"] = str(args.max_vram_mib)
@@ -1560,6 +1563,7 @@ def main() -> int:
     report["load_repack_ib_s"] = load_repack_ib_s
     if gpu2_plans:
         report["gpu2_plans"] = gpu2_plans
+        report["gpu2_graph_disabled"] = args.gpu2_no_graph
     report["max_vram_mib"] = args.max_vram_mib
     if not args.baseline_json:
         report["gates"]["hash_parity_ok"] = None

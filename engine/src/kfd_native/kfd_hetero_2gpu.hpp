@@ -355,9 +355,9 @@ public:
         return cuda_eng_.upload_layer(desc, err);
     }
 
-    bool start_worker(std::string* err = nullptr) {
-        if (!active_) return false;
-        if (!cuda_eng_.finalize_uploads(err)) return false;
+    bool start_worker(std::string* err = nullptr, int32_t replay_rows = 0) {
+        if (!active_ || worker_.joinable()) return false;
+        if (!cuda_eng_.finalize_uploads(err, replay_rows)) return false;
         pending_ok_ = true;
         stop_req_.store(false, std::memory_order_release);
         job_seq_.store(0, std::memory_order_relaxed);

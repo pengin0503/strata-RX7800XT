@@ -73,6 +73,16 @@ struct MmaOutput {
 #undef STRATA_MMA_HD
 };
 
+// The graph owns fixed pointers and a fixed kernel layout for one layer.
+struct I8ReplayShape {
+    int32_t rows{};
+    bool out_f16{}, row_scales{};
+
+    [[nodiscard]] constexpr bool matches(int32_t m, bool fp16, bool keep_rows, bool profile) const noexcept {
+        return !profile && rows > 0 && rows == m && out_f16 == fp16 && row_scales == keep_rows;
+    }
+};
+
 // One pinned H2D payload per chunk. H is a multiple of 256, so the scale
 // array following the live rows stays aligned even for a one-row tail.
 struct I8RelayChunk {
@@ -87,10 +97,14 @@ struct I8RelayChunk {
     // Only the K-quant dequantizer can consume the contiguous [row, block]
     // mirror directly. Any IQ3 projection needs [block, row], including
     // mixed pairs sharing their input with a K-quant projection.
+    static constexpr bool keep_rows_for(uint32_t gate, uint32_t up) noexcept {
+        const auto iq3 = [](uint32_t qt) { return qt == kGgmlIq3Xxs || qt == kGgmlIq3S; };
+        return !iq3(gate) && !iq3(up);
+    }
+
     [[nodiscard]] bool stage(int8_t* dst, const int8_t* x, const float* sc,
                              int32_t total_rows, int32_t first, bool row_major,
                              uint32_t gate, uint32_t up) const noexcept {
-        const auto iq3 = [](uint32_t qt) { return qt == kGgmlIq3Xxs || qt == kGgmlIq3S; };
         const int blocks = width >> 5;
         const size_t scale_bytes = (elements() >> 5) * sizeof(float);
         std::memcpy(dst, x + static_cast<size_t>(first) * width, elements());
@@ -106,7 +120,7 @@ struct I8RelayChunk {
             return false;
         }
         sc += static_cast<size_t>(first) * blocks;
-        const bool keep_rows = !iq3(gate) && !iq3(up);
+        const bool keep_rows = keep_rows_for(gate, up);
         if (keep_rows || rows == 1) {
             std::memcpy(out, sc, scale_bytes);
             return keep_rows;

@@ -714,6 +714,13 @@ static void test_hetero_relay() {
                     const auto keep_rows = chunk.stage(buf.data(), x.data(), row_major ? rm.data() : bm.data(),
                                                        m, start, row_major, g, u);
                     KFD_CHECK(keep_rows == (row_major && g <= 14 && u <= 14));
+                    const I8ReplayShape replay{mc, mc > 1, I8RelayChunk::keep_rows_for(g, u)};
+                    const bool compatible = row_major || g > 14 || u > 14;
+                    KFD_CHECK(replay.matches(mc, mc > 1, keep_rows, false) == compatible);
+                    KFD_CHECK(!replay.matches(mc + 1, mc > 1, keep_rows, false));
+                    KFD_CHECK(!replay.matches(mc, mc <= 1, keep_rows, false));
+                    KFD_CHECK(!replay.matches(mc, mc > 1, keep_rows, true));
+                    KFD_CHECK(!I8ReplayShape{}.matches(mc, false, false, false));
                     KFD_CHECK(!std::memcmp(buf.data(), x.data() + start * h, mc * h));
                     const float* sc = chunk.scales(buf.data());
                     KFD_CHECK((reinterpret_cast<uintptr_t>(sc) & 3u) == 0);

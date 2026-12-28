@@ -303,6 +303,7 @@ class BenchmarkCommandTest(unittest.TestCase):
         core.write_text(
             f"#!{sys.executable}\n"
             "import json, pathlib, sys\n"
+            "if '--gpu2-no-graph' in sys.argv: pathlib.Path(__file__).with_suffix('.direct').touch()\n"
             "if '--gpu2' in sys.argv:\n"
             "    print('[HETERO 2GPU] Primary=RX | FFN split: I_amd=14336 / I_nv=5632 (28%, 22/78 blks) | verify_d2h=fp32')\n"
             "print('[KFD NATIVE] 0 HIP / 0 ROCr | load+repack+IB=2.125s | weights=123 MiB')\n"
@@ -356,6 +357,16 @@ class BenchmarkCommandTest(unittest.TestCase):
         result = json.loads(cand.read_text())
         self.assertEqual(result["card"], "card1")
         self.assertTrue(result["gates"]["hash_parity_ok"])
+
+    @patch.object(bench, "read_nv_telemetry", return_value=(3210.5, 100.0))
+    def test_gpu2_direct_launch_ab(self, _nv):
+        output = self.root / "direct.json"
+        marker = self.root / "test-runner.direct"
+        for flags in ([], ["--gpu2-no-graph"]):
+            rc, _, _ = self.run_benchmark(output, "--gpu2", "cuda", *flags)
+            self.assertEqual(rc, 0)
+            self.assertEqual(marker.exists(), bool(flags))
+            self.assertEqual(json.loads(output.read_text())["gpu2_graph_disabled"], bool(flags))
 
     @patch.object(bench, "read_nv_telemetry", return_value=(3210.5, 100.0))
     def test_records_auto_gpu2_plan_per_process(self, _nv):

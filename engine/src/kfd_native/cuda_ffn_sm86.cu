@@ -1645,6 +1645,8 @@ struct CudaFfnEngine::Impl {
         uint8_t* d_down{nullptr};
         uint64_t bytes_gate{0}, bytes_up{0}, bytes_down{0};
         bool     uploaded{false};
+        cudaGraphExec_t graph{nullptr};
+        I8ReplayShape shape{};
     };
 
     int      device_index{0};
@@ -1896,10 +1898,60 @@ struct CudaFfnEngine::Impl {
             d_g_f32, d_u_f32, h_f16_out, h_i8_out, h_sc_out, M, I_nv);
     }
 
+    void* output_pin(bool fp16) const noexcept {
+        return fp16 ? static_cast<void*>(h_y_f16[0]) : h_y_f32[0];
+    }
+
+    // Capture only the fixed CUDA-owned buffers. GTT staging and publication
+    // stay on the host, outside both capture and replay.
+    cudaError_t enqueue_i8(const LayerDev& lv, I8RelayChunk chunk, bool keep_rows,
+                           bool out_f16, bool profile) {
+        if (profile) (void)cudaEventRecord(ev_t0, stream_comp);
+        auto ce = cudaMemcpyAsync(d_x_i8[0], h_x_i8[0], chunk.bytes(), cudaMemcpyHostToDevice, stream_comp);
+        if (ce != cudaSuccess) return ce;
+        if (profile) (void)cudaEventRecord(ev_t1, stream_comp);
+        launch_gu(lv, chunk.rows, false, 0, stream_comp, keep_rows);
+        if (profile) (void)cudaEventRecord(ev_t15, stream_comp);
+        launch_down(lv, chunk.rows, 0, stream_comp, out_f16);
+        if (profile) (void)cudaEventRecord(ev_t2, stream_comp);
+        const void* dev = out_f16 ? static_cast<const void*>(d_y_f16[0]) : d_y_f32[0];
+        const size_t bytes = chunk.elements() * (out_f16 ? sizeof(uint16_t) : sizeof(float));
+        ce = cudaMemcpyAsync(output_pin(out_f16), dev, bytes, cudaMemcpyDeviceToHost, stream_comp);
+        if (ce == cudaSuccess && profile) (void)cudaEventRecord(ev_t3, stream_comp);
+        return ce;
+    }
+
+    cudaError_t capture_i8(LayerDev& lv, int32_t rows) {
+        const bool fp16 = rows > 1 && use_fp16_d2h;
+        const bool keep_rows = I8RelayChunk::keep_rows_for(lv.qt_gate, lv.qt_up);
+        auto ce = cudaStreamBeginCapture(stream_comp, cudaStreamCaptureModeThreadLocal);
+        if (ce != cudaSuccess) return ce;
+        ce = enqueue_i8(lv, {rows, H}, keep_rows, fp16, false);
+        if (ce == cudaSuccess) ce = cudaPeekAtLastError();
+        // Always end capture, including invalidation after a failed enqueue.
+        cudaGraph_t graph = nullptr;
+        const auto end = cudaStreamEndCapture(stream_comp, &graph);
+        if (ce == cudaSuccess) ce = end;
+        if (ce == cudaSuccess) ce = cudaGraphInstantiateWithFlags(&lv.graph, graph, 0);
+        if (graph) (void)cudaGraphDestroy(graph);
+        if (ce != cudaSuccess) return ce;
+        lv.shape = {rows, fp16, keep_rows};
+        return cudaGraphUpload(lv.graph, stream_comp);
+    }
+
+    void clear_graphs() noexcept {
+        for (auto& lv : layers) {
+            if (lv.graph) (void)cudaGraphExecDestroy(lv.graph);
+            lv.graph = nullptr;
+            lv.shape = {};
+        }
+    }
+
     void destroy() noexcept {
         if (!initialized) return;
         (void)cudaSetDevice(device_index);
         (void)cudaDeviceSynchronize();
+        clear_graphs();
         for (auto& lv : layers) {
             if (lv.d_gate) (void)cudaFree(lv.d_gate);
             if (lv.d_up)   (void)cudaFree(lv.d_up);
@@ -2066,7 +2118,7 @@ bool CudaFfnEngine::init(int device_index, uint32_t num_layers, int32_t H, int32
 
 bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) {
     auto& d = *impl_;
-    if (!d.initialized || desc.layer_idx >= d.num_layers) {
+    if (!d.initialized || desc.layer_idx >= d.num_layers || d.layers[desc.layer_idx].uploaded) {
         if (err) *err = "CudaFfnEngine::upload_layer invalid state or layer_idx";
         return false;
     }
@@ -2155,7 +2207,7 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
     return true;
 }
 
-bool CudaFfnEngine::finalize_uploads(std::string* err) {
+bool CudaFfnEngine::finalize_uploads(std::string* err, int32_t replay_rows) {
     auto& d = *impl_;
     if (!d.initialized) return false;
     cudaError_t ce = cudaSetDevice(d.device_index);
@@ -2167,6 +2219,23 @@ bool CudaFfnEngine::finalize_uploads(std::string* err) {
             if (err) *err = "Layer " + std::to_string(l) + " was not uploaded";
             return false;
         }
+    }
+    if (replay_rows < 0 || replay_rows > d.max_batch) {
+        if (err) *err = "Invalid CUDA graph row count";
+        return false;
+    }
+    d.clear_graphs();
+    if (!replay_rows) return true;
+    for (auto& lv : d.layers) {
+        ce = d.capture_i8(lv, replay_rows);
+        if (ce != cudaSuccess) break;
+    }
+    const auto drained = cudaStreamSynchronize(d.stream_comp);
+    if (ce == cudaSuccess) ce = drained;
+    if (ce != cudaSuccess) {
+        d.clear_graphs();
+        if (err) *err = cuda_err_str(ce, "FFN graph preparation (try --gpu2-no-graph)");
+        return false;
     }
     return true;
 }
@@ -2215,7 +2284,7 @@ bool CudaFfnEngine::run_layer_i8_out_f16(uint32_t layer_idx, int32_t M,
 bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
                                          const int8_t* host_x_i8, const float* host_x_sc,
                                          bool sc_row_major, bool out_f16,
-                                         void* host_y, LayerTimingStats* stats) {
+                                         void* host_y, LayerTimingStats* stats, Launch launch) {
     auto& d = *impl_;
     if (!d.initialized || layer_idx >= d.num_layers || M < 1 ||
         !host_x_i8 || !host_x_sc || !host_y || !d.layers[layer_idx].uploaded) return false;
@@ -2229,19 +2298,14 @@ bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
         const I8RelayChunk chunk{M, d.H};
         const bool keep_rows = chunk.stage(d.h_x_i8[0], host_x_i8, host_x_sc, M, 0, sc_row_major,
                                            lv.qt_gate, lv.qt_up);
-        if (stats) (void)cudaEventRecord(d.ev_t0, d.stream_comp);
-        if (cudaMemcpyAsync(d.d_x_i8[0], d.h_x_i8[0], chunk.bytes(),
-                            cudaMemcpyHostToDevice, d.stream_comp) != cudaSuccess) return false;
-        if (stats) (void)cudaEventRecord(d.ev_t1, d.stream_comp);
-        d.launch_gu(lv, M, false, 0, d.stream_comp, keep_rows);
-        if (stats) (void)cudaEventRecord(d.ev_t15, d.stream_comp);
-        d.launch_down(lv, M, 0, d.stream_comp, out_f16);
-        if (stats) (void)cudaEventRecord(d.ev_t2, d.stream_comp);
-        void* pin = out_f16 ? static_cast<void*>(d.h_y_f16[0]) : d.h_y_f32[0];
-        const void* dev = out_f16 ? static_cast<const void*>(d.d_y_f16[0]) : d.d_y_f32[0];
+        const bool replay = launch != Launch::Direct && lv.graph &&
+            lv.shape.matches(M, out_f16, keep_rows, stats != nullptr);
+        if (launch == Launch::RequireReplay && !replay) return false;
+        const auto ce = replay ? cudaGraphLaunch(lv.graph, d.stream_comp)
+                               : d.enqueue_i8(lv, chunk, keep_rows, out_f16, stats != nullptr);
+        if (ce != cudaSuccess) return false;
+        const void* pin = d.output_pin(out_f16);
         const size_t y_b = chunk.elements() * y_elem_bytes;
-        if (cudaMemcpyAsync(pin, dev, y_b, cudaMemcpyDeviceToHost, d.stream_comp) != cudaSuccess) return false;
-        if (stats) (void)cudaEventRecord(d.ev_t3, d.stream_comp);
         if (cudaStreamSynchronize(d.stream_comp) != cudaSuccess) return false;
         std::memcpy(host_y, pin, y_b);
         if (stats) {
@@ -2261,6 +2325,7 @@ bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
         return true;
     }
 
+    if (launch == Launch::RequireReplay) return false;
     auto copy_out = [&](int s, int32_t m0, int32_t mc) {
         const size_t y_b = static_cast<size_t>(mc) * d.H * y_elem_bytes;
         uint8_t* dst = static_cast<uint8_t*>(host_y) + static_cast<size_t>(m0) * d.H * y_elem_bytes;

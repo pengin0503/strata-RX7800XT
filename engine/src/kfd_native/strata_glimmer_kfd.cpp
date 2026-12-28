@@ -622,6 +622,7 @@ int main(int argc, char** argv) {
     uint32_t v16_sk_down   = 4u;
     uint32_t v16_sk_o      = 2u;
     bool gpu2_cuda         = false;
+    bool gpu2_graph        = true;
     bool gpu2_auto         = false;
     uint32_t gpu2_split_blocks = 0u; // 0 = auto (speed-optimal or minimum for uncompressed FP16 KV)
     bool gpu2_fp16_d2h     = true;   // M>=16 verify/prefill D2H format (M=1 always uses exact FP32 D2H)
@@ -698,6 +699,8 @@ int main(int argc, char** argv) {
         } else if (a == "--ffn-split-nv" && i + 1 < argc) {
             gpu2_split_blocks = static_cast<uint32_t>(std::max(0, std::atoi(argv[++i])));
             if (gpu2_split_blocks > 0u) { gpu2_cuda = true; gpu2_auto = false; }
+        } else if (a == "--gpu2-no-graph") {
+            gpu2_graph = false;
         } else if (a == "--gpu2-fp32-d2h") {
             gpu2_fp16_d2h = false;
         } else if (a == "--gpu2-fp16-d2h") {
@@ -763,7 +766,7 @@ int main(int argc, char** argv) {
     (void)no_reasoning_guard; (void)reasoning_guard_tools; (void)reasoning_guard_reserve;
     (void)chat; (void)bench_v16; (void)profile_v16; (void)profile_pf; (void)profile_df2; (void)v16_sk_down; (void)v16_sk_o; (void)tree_mode; (void)tree32_mode; (void)linear_tree;
     (void)dflash2_on; (void)df2_shortlist; (void)model_path; (void)df2_path;
-    (void)gpu2_cuda; (void)gpu2_auto; (void)gpu2_split_blocks; (void)gpu2_fp16_d2h;
+    (void)gpu2_cuda; (void)gpu2_auto; (void)gpu2_split_blocks; (void)gpu2_fp16_d2h; (void)gpu2_graph;
     (void)serve_mode; (void)serve_host; (void)serve_port; (void)dflash2_mode_explicit;
     (void)batch_jsonl_path; (void)batch_out_path; (void)multi_req_mode;
     (void)hsaco_dir; (void)prompt;
@@ -1348,13 +1351,16 @@ int main(int argc, char** argv) {
 #ifdef STRATA_KFD_HAS_CUDA_SM86
     if (hetero_on) {
         std::string serr;
-        if (!hetero_rt.start_worker(&serr)) {
+        const int32_t replay_rows = !gpu2_graph ? 0 :
+            (dflash2_on || bench_v16 || prefill16) ? (tree32_mode ? 32 : 16) : 1;
+        if (!hetero_rt.start_worker(&serr, replay_rows)) {
             std::cerr << "[FAIL] Hetero2GpuRuntime start_worker: " << serr << "\n";
             return 1;
         }
         std::cout << "[HETERO 2GPU] RTX 3060 uploaded "
                   << (static_cast<double>(hetero_rt.nv_vram_used_bytes()) / (1024.0 * 1024.0))
-                  << " MiB (repack=" << hetero_rt.nv_repack_ms() << " ms), relay thread active\n";
+                  << " MiB (repack=" << hetero_rt.nv_repack_ms() << " ms), relay thread active"
+                  << " graph_rows=" << replay_rows << "\n";
     }
 #endif
 

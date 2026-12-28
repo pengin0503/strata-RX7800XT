@@ -160,6 +160,21 @@ class TestServerChildEnvRx7800Xt(unittest.TestCase):
                 self.assertEqual(env.get("STRATA_VRAM_CAP_MIB"), expected)
                 self.assertEqual(env.get("STRATA_HIP_SAFE_CAP_MIB"), expected)
 
+    def test_saved_model_cannot_raise_the_launchers_vram_ceiling(self) -> None:
+        keys = ("STRATA_HIP_SAFE_CAP_MIB", "STRATA_VRAM_CAP_MIB", "STRATA_SAFE_HIP_CAP_MIB")
+        for key in keys:
+            for launch, model, expected in (
+                ({key: "14400"}, {key: "15872"}, "14400"),
+                ({key: "15872"}, {key: "14000"}, "14000"),
+                ({key: "14800"}, {key: "invalid"}, "14800"),
+                ({"STRATA_DGPU_DISPLAY": "YeS"}, {key: "15872"}, "15360"),
+                ({"STRATA_OS_PROFILE": "linux_rocm_display"}, {key: "15872"}, "15360"),
+                ({"STRATA_DGPU_DISPLAY": "0", "DISPLAY": ":0"}, {key: "15872"}, "15872"),
+            ):
+                with self.subTest(launch=launch, model=model):
+                    env = self._run_child_env(base_os_env={"PATH": "/usr/bin", **launch}, cfg_env=model)
+                    self.assertEqual([env[k] for k in keys], [expected] * len(keys))
+
     def test_respects_auto_opt_disabled_in_env_and_cfg(self) -> None:
         env_from_os = self._run_child_env(
             base_os_env={"PATH": "/usr/bin", "STRATA_RX7800XT_AUTO_OPT": "0"},

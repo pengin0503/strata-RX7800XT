@@ -5009,24 +5009,29 @@ def _is_rx7800xt_linux_hip_active(cfg: dict) -> bool:
     return "gfx1101" in exe or "rocm" in exe
 
 
-def _apply_rx7800xt_linux_opt_env(env: dict, cfg: dict) -> None:
+def _apply_rx7800xt_linux_opt_env(env: dict, cfg: dict, *, inherited=None) -> None:
     """Apply verified RX 7800 XT (gfx1101, Linux ROCm) prefill & decode optimizations."""
     # Always drop env vars that degrade 16K prefill / hang or override native gfx1101.
     env.pop("GPU_MAX_HW_QUEUES", None)
     env.pop("HSA_OVERRIDE_GFX_VERSION", None)
     if env.get("STRATA_RX7800XT_AUTO_OPT") == "0" or env.get("STRATA_DEFAULTS") == "026":
         return
-    # The tighter explicit cap wins: different engines read different aliases.
-    # Without an explicit cap, headless has not been established.
+    # A saved model may replace the very same key set by the launcher.
+    # Keep both limits and propagate the minimum to every engine spelling.
     caps = []
-    for key in _HIP_CAP_KEYS:
-        raw = str(env.get(key, "")).strip().lstrip("0")
-        if _UINT7_RE.fullmatch(raw):
-            value = int(raw)
-            if 0 < value <= 1048576:
-                caps.append(value)
+    for source in (inherited or {}, env):
+        for key in _HIP_CAP_KEYS:
+            raw = str(source.get(key, "")).strip().lstrip("0")
+            if _UINT7_RE.fullmatch(raw):
+                value = int(raw)
+                if 0 < value <= 1048576:
+                    caps.append(value)
+        if (source.get("STRATA_OS_PROFILE") == "linux_rocm_display"
+                or str(source.get("STRATA_DGPU_DISPLAY", "")).strip().lower() in {"1", "true", "yes", "on"}):
+            caps.append(_RX7800XT_DISPLAY_CAP_MIB)
     cap = str(min(caps, default=_RX7800XT_DISPLAY_CAP_MIB))
-    env["STRATA_VRAM_CAP_MIB"] = env["STRATA_HIP_SAFE_CAP_MIB"] = env["STRATA_SAFE_HIP_CAP_MIB"] = cap
+    for key in _HIP_CAP_KEYS:
+        env[key] = cap
     for k, v in _RX7800XT_LINUX_OPT_DEFAULTS:
         env.setdefault(k, v)
     table_mode = str(env.get("STRATA_HIPBLASLT_TABLE") or "").strip().lower()
@@ -5108,7 +5113,7 @@ def child_env(cfg: dict, *, offline: bool = False, mixed_replica: bool = False) 
         if auto:
             env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in auto)
     if _is_rx7800xt_linux_hip_active(cfg):
-        _apply_rx7800xt_linux_opt_env(env, cfg)
+        _apply_rx7800xt_linux_opt_env(env, cfg, inherited=os.environ)
     # Wave s11p59: propagate GSQ-RCO preflight recommendations only when explicitly opted in.
     if cfg.get("gsq_rco_opt_in") is True:
         from strata_control import gguf_preflight

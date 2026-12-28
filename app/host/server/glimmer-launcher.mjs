@@ -3,6 +3,7 @@
  * Exposes start/stop/status/LoRA scale controls for the Strata Desktop App and registers
  * the running OpenAI-compatible SSE endpoint into `modelProviders`.
  */
+import { kfdVramCapEnv } from './rx7800xt/vram-budget.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -502,6 +503,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       platform: opts.platform ?? process.platform,
       autoOpt: opts.autoOpt !== false,
     });
+    if (isKfdBin) Object.assign(env, kfdVramCapEnv(env));
     if (!useReasoningGuard) {
       env.STRATA_REASONING_GUARD = '0';
     } else {

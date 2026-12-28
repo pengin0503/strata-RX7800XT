@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <vector>
 
 #define KFD_CHECK(cond) do { if (!(cond)) { std::cerr << "[FAIL] " #cond " at line " << __LINE__ << "\n"; std::abort(); } } while (0)
@@ -50,6 +51,53 @@ static void test_cwsr_rx7800xt() {
     abi::GpuTopology t4 = t;
     t4.gc = {11, 0, 4};
     assert(!t4.requires_rsrc1_priv_workaround());
+}
+
+static void test_selected_card_vram_limit() {
+    std::map<std::string, std::string> env{{"DISPLAY", ":0"}};
+    auto limit = [&] {
+        return requested_vram_cap_mib([&](const char* key) -> const char* {
+            const auto it = env.find(key);
+            return it == env.end() ? nullptr : it->second.c_str();
+        });
+    };
+    KFD_CHECK(*limit() == 15872);
+    env["STRATA_DGPU_DISPLAY"] = "YeS";
+    KFD_CHECK(*limit() == 15360);
+    env["STRATA_DGPU_DISPLAY"] = "0";
+    env["STRATA_OS_PROFILE"] = "linux_rocm_display";
+    KFD_CHECK(*limit() == 15360);
+    env["STRATA_HIP_SAFE_CAP_MIB"] = "15872";
+    env["STRATA_SAFE_HIP_CAP_MIB"] = "15000";
+    env["STRATA_VRAM_CAP_MIB"] = "15100";
+    KFD_CHECK(*limit() == 15000);
+    env["STRATA_VRAM_CAP_MIB"] = "13600";
+    KFD_CHECK(*limit() == 13600);
+    for (const auto* key : {"STRATA_HIP_SAFE_CAP_MIB", "STRATA_SAFE_HIP_CAP_MIB", "STRATA_VRAM_CAP_MIB"}) {
+        env[key] = "0";
+        const auto result = limit();
+        KFD_CHECK(!result && result.error().message.find(key) != std::string::npos);
+        env[key] = "15872";
+    }
+
+    namespace fs = std::filesystem;
+    char pattern[] = "/tmp/strata-drm-XXXXXX";
+    KFD_CHECK(::mkdtemp(pattern) != nullptr);
+    const fs::path drm(pattern);
+    fs::create_directories(drm / "renderD129/device/drm/card1");
+    fs::create_directories(drm / "card10-HDMI-A-1");
+    std::ofstream(drm / "card10-HDMI-A-1/status") << "connected\n";
+    fs::create_directories(drm / "card1-DP-1");
+    const auto status = drm / "card1-DP-1/status";
+    std::ofstream(status) << "disconnected\n";
+    KFD_CHECK(!display_on_render_device(129, drm));
+    for (const auto* state : {"connected", "unknown", ""}) {
+        std::ofstream(status) << state;
+        KFD_CHECK(display_on_render_device(129, drm));
+    }
+    fs::remove(status);
+    KFD_CHECK(display_on_render_device(129, drm));
+    fs::remove_all(drm);
 }
 
 static void test_vram_arena_zero_swap_cap() {
@@ -771,6 +819,7 @@ int main() {
     static_assert(prompt_kv_capacity(2048, 4096) >= 2048 + 15);
     test_tree16();
     test_cwsr_rx7800xt();
+    test_selected_card_vram_limit();
     test_vram_arena_zero_swap_cap();
     test_fp16_activation_bytes();
     test_elf64_loader_and_relocations();

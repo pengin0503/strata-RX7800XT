@@ -10,6 +10,24 @@ import {
   discoverGlimmerAssets,
   selectPreferredGlimmerModel,
 } from '../server/glimmer-launcher.mjs';
+import { kfdVramCapEnv, VRAM_CAP_KEYS } from '../server/rx7800xt/vram-budget.mjs';
+
+test('KFD respects the tightest cap and leaves render-device detection to the driver', () => {
+  assert.deepEqual(kfdVramCapEnv({ DISPLAY: ':0' }), {});
+  for (const [env, expected] of [
+    [{ STRATA_DGPU_DISPLAY: 'YeS' }, '15360'],
+    [{ STRATA_OS_PROFILE: 'linux_rocm_display', STRATA_VRAM_CAP_MIB: '15872' }, '15360'],
+    [{ STRATA_VRAM_CAP_MIB: '14900', STRATA_HIP_SAFE_CAP_MIB: '15872', STRATA_SAFE_HIP_CAP_MIB: '014800' }, '14800'],
+  ]) {
+    const caps = kfdVramCapEnv(env);
+    for (const key of VRAM_CAP_KEYS) assert.equal(caps[key], expected);
+  }
+  for (const key of VRAM_CAP_KEYS) {
+    for (const bad of ['', '0', '-1', ' 100', '15873', '15000MB']) {
+      assert.throws(() => kfdVramCapEnv({ [key]: bad }), new RegExp(key));
+    }
+  }
+});
 
 test('exports expected symbols and frozen RX7800XT_LINUX_GLIMMER_ENV_DEFAULTS', () => {
   assert.equal(typeof createGlimmerLauncher, 'function');
@@ -266,6 +284,17 @@ require('node:http').createServer((req, res) => {
   assert.equal(busy.running, true);
   assert.equal(busy.live.model, 'example-Q4_K_M');
   assert.equal(busy.statusPending, true);
+  // Reject a bad budget before replacing the working model.
+  const savedCap = process.env.STRATA_SAFE_HIP_CAP_MIB;
+  try {
+    process.env.STRATA_SAFE_HIP_CAP_MIB = 'not-a-size';
+    await assert.rejects(launcher.start(opts), /STRATA_SAFE_HIP_CAP_MIB/);
+    assert.ok(status.managedPid);
+    assert.equal((await launcher.status()).managedPid, status.managedPid);
+  } finally {
+    if (savedCap === undefined) delete process.env.STRATA_SAFE_HIP_CAP_MIB;
+    else process.env.STRATA_SAFE_HIP_CAP_MIB = savedCap;
+  }
   await launcher.stop();
   const cancelled = launcher.start(opts);
   await Promise.all([launcher.stop(), assert.rejects(cancelled, /cancelled/)]);

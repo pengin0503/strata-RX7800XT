@@ -772,14 +772,7 @@ int main(int argc, char** argv) {
 #else
 
     // 1. Open RX 7800 XT directly via /dev/kfd (0 HIP, 0 ROCr)
-    const auto cap_mib = vram_cap_mib(std::getenv("STRATA_HIP_SAFE_CAP_MIB"));
-    if (!cap_mib) {
-        std::cerr << "[FAIL] STRATA_HIP_SAFE_CAP_MIB must be an integer in [1, "
-                  << abi::kVramCapHeadlessMiB << "]\n";
-        return 1;
-    }
-    const uint64_t board_cap = *cap_mib << 20;
-    auto drv_res = KfdDriver::open(board_cap);
+    auto drv_res = KfdDriver::open();
     if (!drv_res) {
         std::cerr << "[FAIL] KfdDriver::open: " << drv_res.error().message << "\n";
         return 1;
@@ -787,7 +780,7 @@ int main(int argc, char** argv) {
     auto& drv = **drv_res;
     const uint64_t amd_cap = drv.vram_cap_bytes();
     std::cout << "[KFD] VRAM budget=" << (amd_cap >> 20) << " MiB after "
-              << ((board_cap - amd_cap) >> 20) << " MiB resident at startup\n";
+              << (drv.resident_bytes() >> 20) << " MiB resident at startup\n";
 
     // 2. Load offline gfx1101 .hsaco ELFs
     HsacoRegistry reg;

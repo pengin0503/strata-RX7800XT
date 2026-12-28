@@ -6,7 +6,10 @@
 #include "sdma_v6_engine.hpp"
 #include "vram_allocator.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cstdlib>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -98,6 +101,54 @@ inline Result<abi::GpuTopology> discover_gfx1101_topology(
         return topo;
     }
     return make_error(KfdErrc::NoGfx1101Found, 0, "No AMD RX 7800 XT (gfx1101) KFD node found");
+}
+
+// The CLI, desktop and older launch scripts use different cap names.
+// Enforce the tightest explicit limit even on direct launches.
+[[nodiscard]] inline Result<uint64_t> requested_vram_cap_mib(auto getenv_fn) {
+    uint64_t cap = abi::kVramCapHeadlessMiB;
+    for (auto key : {"STRATA_HIP_SAFE_CAP_MIB", "STRATA_VRAM_CAP_MIB", "STRATA_SAFE_HIP_CAP_MIB"}) {
+        const auto value = vram_cap_mib(getenv_fn(key));
+        if (!value) {
+            return make_error(KfdErrc::VramCapExceeded, EINVAL,
+                std::string(key) + " must be an integer in [1, " +
+                std::to_string(abi::kVramCapHeadlessMiB) + "]");
+        }
+        cap = std::min(cap, *value);
+    }
+    const auto* profile = getenv_fn("STRATA_OS_PROFILE");
+    const auto* display = getenv_fn("STRATA_DGPU_DISPLAY");
+    std::string flag(display ? display : "");
+    for (auto& c : flag) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if ((profile && std::string_view(profile) == "linux_rocm_display") ||
+        flag == "1" || flag == "true" || flag == "yes" || flag == "on") {
+        cap = std::min<uint64_t>(cap, abi::kVramCapDisplayMiB);
+    }
+    return cap;
+}
+
+// A desktop session may be driven by the Ryzen iGPU. Match connectors
+// through the selected KFD node's render minor, including multi-digit cards.
+[[nodiscard]] inline bool display_on_render_device(
+        uint32_t minor, const std::filesystem::path& drm = "/sys/class/drm") {
+    namespace fs = std::filesystem;
+    const auto nodes = drm / ("renderD" + std::to_string(minor)) / "device" / "drm";
+    std::error_code ec;
+    for (fs::directory_iterator it(nodes, ec), end; it != end; it.increment(ec)) {
+        const auto card = it->path().filename().string();
+        if (!card.starts_with("card") || card.size() == 4 ||
+            card.find_first_not_of("0123456789", 4) != std::string::npos) continue;
+        const auto prefix = card + "-";
+        for (fs::directory_iterator entry(drm, ec); entry != end; entry.increment(ec)) {
+            if (!entry->path().filename().string().starts_with(prefix)) continue;
+            std::string state;
+            if (!(std::ifstream(entry->path() / "status") >> state) || state != "disconnected")
+                return true;
+        }
+        if (ec) return true;
+    }
+    // With no DRM mapping, keep the supplied profile and manual limits.
+    return false;
 }
 
 // Hybrid adaptive waiter:
@@ -230,6 +281,9 @@ public:
 
     static Result<std::unique_ptr<KfdDriver>> open(
         uint64_t vram_cap_bytes = abi::kVramCapHeadlessMiB << 20) {
+        const auto requested = requested_vram_cap_mib(std::getenv);
+        if (!requested) return Unexpected(requested.error());
+        vram_cap_bytes = std::min(vram_cap_bytes, *requested << 20);
         auto topo = discover_gfx1101_topology();
         if (!topo) return Unexpected(topo.error());
 
@@ -241,6 +295,9 @@ public:
         if (!(std::ifstream(usage_path) >> resident)) {
             return make_error(KfdErrc::SysfsParseError, 0, "Cannot read " + usage_path);
         }
+        if (display_on_render_device(topo->drm_render_minor)) {
+            vram_cap_bytes = std::min<uint64_t>(vram_cap_bytes, abi::kVramCapDisplayMiB << 20);
+        }
         vram_cap_bytes = available_vram_budget(vram_cap_bytes, resident);
         if (!vram_cap_bytes) {
             return make_error(KfdErrc::VramCapExceeded, 0, "Resident VRAM already reaches the configured cap");
@@ -248,6 +305,7 @@ public:
 
         auto drv = std::unique_ptr<KfdDriver>(new KfdDriver());
         drv->topo_ = *topo;
+        drv->resident_bytes_ = resident;
 
         int kfd = ::open("/dev/kfd", O_RDWR | O_CLOEXEC);
         if (kfd < 0) {
@@ -342,6 +400,7 @@ public:
     [[nodiscard]] const ProcessApertures& apertures() const noexcept { return apertures_; }
     [[nodiscard]] uint32_t kfd_major() const noexcept { return kfd_major_; }
     [[nodiscard]] uint32_t kfd_minor() const noexcept { return kfd_minor_; }
+    [[nodiscard]] uint64_t resident_bytes() const noexcept { return resident_bytes_; }
     [[nodiscard]] uint64_t vram_used_bytes() const noexcept { return arena_.vram_used_bytes(); }
     [[nodiscard]] uint64_t vram_cap_bytes() const noexcept { return arena_.vram_cap_bytes(); }
 
@@ -591,6 +650,7 @@ private:
     UniqueFd         kfd_fd_{};
     UniqueFd         drm_fd_{};
     GpuVaArena       arena_{};
+    uint64_t         resident_bytes_{};
     uint32_t         kfd_major_{0};
     uint32_t         kfd_minor_{0};
 };

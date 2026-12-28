@@ -14,6 +14,14 @@
 
 ## 長い会話の続きを送る・末尾を書き直す
 
+<a id="vram-budget"></a>
+
+### 画面出力と VRAM 上限
+
+KFD の直接起動とデスクトップ起動は、`STRATA_HIP_SAFE_CAP_MIB`、`STRATA_VRAM_CAP_MIB`、旧名の `STRATA_SAFE_HIP_CAP_MIB` のうち、指定された最小値を使う。指定できるのは 1〜15,872 の整数 MiB。空文字を含む不正値は起動エラーになる。デスクトップでは、使用中のモデルを停止する前に検査する。
+
+選択した RX の DRM コネクタが接続中または状態不明なら、上限を 15,360 MiB に絞る。iGPU 側の画面は対象外。DRM の対応関係を取得できず RX から映像を出している場合は、`STRATA_DGPU_DISPLAY=1` または `STRATA_OS_PROFILE=linux_rocm_display` を指定する。起動ログの `[KFD] VRAM budget` は、この上限から起動前に使用中の VRAM を差し引いた値。
+
 起動時は重みの並べ替え用の 128 MiB を解放してから本体の KV を確保する。たとえば 32K・PF512 の FP16 構成では、グローバル 416 MiB と SWA 97.5 MiB がこの一時領域と同時に存在しなくなる。起動後の KV 容量は変わらない。ボード全体のピークはドラフトモデルや他の確保にも依存する。
 
 KFD 本体をビルドしてデスクトップから起動すると、通常の `--serve` で自動的に有効になる。FP16 の行並列 Prefill と、標準の DFlash-2 Tree16 またはドラフト無効の組み合わせが対象。サーバーを起動したまま、同じ会話で末尾だけを修正して再送する。
@@ -131,7 +139,7 @@ python3 tools/kfd_unified_bench.py --compare-ab "$OUT/base.json" "$OUT/candidate
 | `vram_ok` / `swap_ok` | ボードのサンプルピークが上限以内で、`pswpin` と `pswpout` の増分がともに 0。未取得は失敗。短いピークの見逃しと他プロセスの影響に注意する。 |
 | `needle_ok` / `kl_ok` | Needle は 3/3 を要求する。KL は `--probe-dir` に専用の `runner` と対応 HSACO を用意した場合だけ測る。`null` は未測定。既定は完全一致、許容差を使う場合は `--kl-tol 0.006` 以下。 |
 
-実行時の VRAM 上限は JSON の `max_vram_mib` で確認できる。ベンチは `--max-vram-mib`、`STRATA_HIP_SAFE_CAP_MIB`、`STRATA_VRAM_CAP_MIB`、旧名の `STRATA_SAFE_HIP_CAP_MIB` のうち最小の値を KFD 子プロセスと合否判定に使う。各値は 1〜15,872 の整数 MiB で指定する。選択したカードの DRM コネクタに接続中や状態不明の出力があると、上限は 15,360 MiB になる。iGPU 側の画面は対象外。DRM 情報がない場合は実際の配線に合わせて上限を明示する。
+ベンチでは[通常起動時の上限](#vram-budget)と `--max-vram-mib` の小さい方を子プロセスと合否判定に使う。JSON の `max_vram_mib` で確認できる。
 
 出力ハッシュが違うときは `baseline_hash_mismatches` のケースから確認する。特に日本語と多言語では、バッチとサーバーがリクエストごとにドラフト語彙を更新する。採用前に [実験手順](ARCHITECTURE_EXPERIMENT_PROTOCOL.md) に従い、実機で KLD、実際の回答、長文の再現性、連続実行、SSD 退避を確認する。短い Needle の合格だけでは長文の精度は分からない。
 

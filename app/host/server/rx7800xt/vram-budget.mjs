@@ -17,6 +17,26 @@ export function explicitVramCapMiB(env) {
   return cap;
 }
 
+// KFD accepts only positive integer MiB. Check every alias before a
+// running model is stopped. The driver reads the selected RX's DRM
+// connectors, so DISPLAY on the iGPU alone must not lower its budget.
+export function kfdVramCapEnv(env) {
+  const max = OS_RUNTIME_PROFILES.linux_rocm_headless.vramCapMiB;
+  for (const key of VRAM_CAP_KEYS) {
+    const raw = env[key];
+    if (raw === undefined) continue;
+    if (!/^[0-9]+$/.test(raw) || Number(raw) < 1 || Number(raw) > max) {
+      throw new RangeError(`${key} must be an integer in [1, ${max}]`);
+    }
+  }
+  const display = env.STRATA_OS_PROFILE === 'linux_rocm_display'
+    || /^(1|yes|true|on)$/i.test(env.STRATA_DGPU_DISPLAY ?? '');
+  const explicit = explicitVramCapMiB(env);
+  if (!display && explicit === null) return {};
+  const cap = Math.min(explicit ?? max, display ? OS_RUNTIME_PROFILES.linux_rocm_display.vramCapMiB : max);
+  return Object.fromEntries(VRAM_CAP_KEYS.map(key => [key, String(cap)]));
+}
+
 export function vramCapMiBForProfile(profile, env) {
   return Math.min(profile.vramCapMiB, explicitVramCapMiB(env) ?? Infinity);
 }

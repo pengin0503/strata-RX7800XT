@@ -118,6 +118,21 @@ __device__ __forceinline__ uint32_t pack_half2_u32(float lo, float hi) {
     return *reinterpret_cast<const uint32_t*>(&h2);
 }
 
+template<bool Q5>
+__device__ __forceinline__ float4 decode_q45k(uint32_t lo, uint32_t hi, int plane, float ds, float dm) {
+    const Tile8Codes<Q5> q(lo, hi, plane);
+    return make_float4(fmaf(ds, static_cast<float>(q[0]), -dm),
+                       fmaf(ds, static_cast<float>(q[1]), -dm),
+                       fmaf(ds, static_cast<float>(q[2]), -dm),
+                       fmaf(ds, static_cast<float>(q[3]), -dm));
+}
+
+template<bool Q5>
+__device__ __forceinline__ uint2 mma_q45k(uint32_t lo, uint32_t hi, int plane, float ds, float dm) {
+    const auto w = decode_q45k<Q5>(lo, hi, plane, ds, dm);
+    return make_uint2(pack_half2_u32(w.x, w.y), pack_half2_u32(w.z, w.w));
+}
+
 // ============================================================================
 // 1. Warp32 Tile-8-SOA Repack Kernels (0 B extra VRAM)
 // ============================================================================
@@ -612,8 +627,9 @@ ffn_down_m1_iq3_kernel(
     if (k4 == 0) Y[row] = acc;
 }
 
+// Keep the four-byte decode within 72 registers per thread on SM86.
 template <bool IsQ5K>
-__global__ void __launch_bounds__(128, 4)
+__global__ void __launch_bounds__(128, 7)
 ffn_down_m1_q45k_kernel(
     const uint8_t* __restrict__ W,
     const uint16_t* __restrict__ Xf16,
@@ -684,25 +700,16 @@ ffn_down_m1_q45k_kernel(
 
                 const int pl0 = 2 * j64;
                 const int pl1 = 2 * j64 + 1;
-                const float ql0 = static_cast<float>((qw & 0x0Fu) | (IsQ5K ? (((hw >> pl0) & 1u) << 4) : 0u));
-                const float ql1 = static_cast<float>(((qw >> 8) & 0x0Fu) | (IsQ5K ? ((((hw >> 8) >> pl0) & 1u) << 4) : 0u));
-                const float ql2 = static_cast<float>(((qw >> 16) & 0x0Fu) | (IsQ5K ? ((((hw >> 16) >> pl0) & 1u) << 4) : 0u));
-                const float ql3 = static_cast<float>(((qw >> 24) & 0x0Fu) | (IsQ5K ? ((((hw >> 24) >> pl0) & 1u) << 4) : 0u));
-
-                const float qh_0 = static_cast<float>(((qw >> 4) & 0x0Fu) | (IsQ5K ? (((hw >> pl1) & 1u) << 4) : 0u));
-                const float qh_1 = static_cast<float>(((qw >> 12) & 0x0Fu) | (IsQ5K ? ((((hw >> 8) >> pl1) & 1u) << 4) : 0u));
-                const float qh_2 = static_cast<float>(((qw >> 20) & 0x0Fu) | (IsQ5K ? ((((hw >> 16) >> pl1) & 1u) << 4) : 0u));
-                const float qh_3 = static_cast<float>(((qw >> 28) & 0x0Fu) | (IsQ5K ? ((((hw >> 24) >> pl1) & 1u) << 4) : 0u));
-
-                acc = fmaf(fmaf(ds0, ql0, -dm0), xl0, acc);
-                acc = fmaf(fmaf(ds0, ql1, -dm0), xl1, acc);
-                acc = fmaf(fmaf(ds0, ql2, -dm0), xl2, acc);
-                acc = fmaf(fmaf(ds0, ql3, -dm0), xl3, acc);
-
-                acc = fmaf(fmaf(ds1, qh_0, -dm1), xh0, acc);
-                acc = fmaf(fmaf(ds1, qh_1, -dm1), xh1, acc);
-                acc = fmaf(fmaf(ds1, qh_2, -dm1), xh2, acc);
-                acc = fmaf(fmaf(ds1, qh_3, -dm1), xh3, acc);
+                const auto low = decode_q45k<IsQ5K>(qw, hw, pl0, ds0, dm0);
+                const auto high = decode_q45k<IsQ5K>(qw, hw, pl1, ds1, dm1);
+                acc = fmaf(low.x, xl0, acc);
+                acc = fmaf(low.y, xl1, acc);
+                acc = fmaf(low.z, xl2, acc);
+                acc = fmaf(low.w, xl3, acc);
+                acc = fmaf(high.x, xh0, acc);
+                acc = fmaf(high.y, xh1, acc);
+                acc = fmaf(high.z, xh2, acc);
+                acc = fmaf(high.w, xh3, acc);
             }
         }
     }
@@ -1309,12 +1316,7 @@ ffn_down_mma_q45k_xor_kernel(
                     {
                         const int c8_0 = (j64 * 64 + h16 * 16) >> 3;
                         const int c8_1 = c8_0 + 1;
-                        const float q0 = static_cast<float>((qw & 0x0Fu) | (IsQ5K ? (((hw >> pl0) & 1u) << 4) : 0u));
-                        const float q1 = static_cast<float>(((qw >> 8) & 0x0Fu) | (IsQ5K ? ((((hw >> 8) >> pl0) & 1u) << 4) : 0u));
-                        const float q2 = static_cast<float>(((qw >> 16) & 0x0Fu) | (IsQ5K ? ((((hw >> 16) >> pl0) & 1u) << 4) : 0u));
-                        const float q3 = static_cast<float>(((qw >> 24) & 0x0Fu) | (IsQ5K ? ((((hw >> 24) >> pl0) & 1u) << 4) : 0u));
-                        const uint32_t b0 = pack_half2_u32(fmaf(ds0, q0, -dm0), fmaf(ds0, q1, -dm0));
-                        const uint32_t b1 = pack_half2_u32(fmaf(ds0, q2, -dm0), fmaf(ds0, q3, -dm0));
+                        const auto b = mma_q45k<IsQ5K>(qw, hw, pl0, ds0, dm0);
 #pragma unroll
                         for (int mt = 0; mt < MT; ++mt) {
                             const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_X[mt][g][((c8_0 ^ g) << 3) + k4 * 2]);
@@ -1322,19 +1324,14 @@ ffn_down_mma_q45k_xor_kernel(
                             const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_X[mt][g][((c8_1 ^ g) << 3) + k4 * 2]);
                             const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_X[mt][g + 8][((c8_1 ^ g) << 3) + k4 * 2]);
                             mma_m16n8k16_f16(acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3],
-                                             a0, a1, a2, a3, b0, b1,
+                                             a0, a1, a2, a3, b.x, b.y,
                                              acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3]);
                         }
                     }
                     {
                         const int c8_0 = (j64 * 64 + 32 + h16 * 16) >> 3;
                         const int c8_1 = c8_0 + 1;
-                        const float q0 = static_cast<float>(((qw >> 4) & 0x0Fu) | (IsQ5K ? (((hw >> pl1) & 1u) << 4) : 0u));
-                        const float q1 = static_cast<float>(((qw >> 12) & 0x0Fu) | (IsQ5K ? ((((hw >> 8) >> pl1) & 1u) << 4) : 0u));
-                        const float q2 = static_cast<float>(((qw >> 20) & 0x0Fu) | (IsQ5K ? ((((hw >> 16) >> pl1) & 1u) << 4) : 0u));
-                        const float q3 = static_cast<float>(((qw >> 28) & 0x0Fu) | (IsQ5K ? ((((hw >> 24) >> pl1) & 1u) << 4) : 0u));
-                        const uint32_t b0 = pack_half2_u32(fmaf(ds1, q0, -dm1), fmaf(ds1, q1, -dm1));
-                        const uint32_t b1 = pack_half2_u32(fmaf(ds1, q2, -dm1), fmaf(ds1, q3, -dm1));
+                        const auto b = mma_q45k<IsQ5K>(qw, hw, pl1, ds1, dm1);
 #pragma unroll
                         for (int mt = 0; mt < MT; ++mt) {
                             const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_X[mt][g][((c8_0 ^ g) << 3) + k4 * 2]);
@@ -1342,7 +1339,7 @@ ffn_down_mma_q45k_xor_kernel(
                             const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_X[mt][g][((c8_1 ^ g) << 3) + k4 * 2]);
                             const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_X[mt][g + 8][((c8_1 ^ g) << 3) + k4 * 2]);
                             mma_m16n8k16_f16(acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3],
-                                             a0, a1, a2, a3, b0, b1,
+                                             a0, a1, a2, a3, b.x, b.y,
                                              acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3]);
                         }
                     }
@@ -1458,8 +1455,10 @@ ffn_down_mma_q6k_xor_kernel(
 
 // Fused Q4_K / Q5_K Gate + Up + SiLU with Bank-Conflict-Free XOR SMEM + MT=1/2/4 FP16 MMA!
 // Single X staging shared by Gate and Up, zero d_g_f32/d_u_f32 global writes across all Q4_K/Q5_K combos!
+// The 32-row Q4/Q5 pair needs a five-block target to stay at 96 registers.
+// Applying that bound to Q5/Q5 instead spills both loads and stores on SM86.
 template <bool GateQ5, bool UpQ5, int MT>
-__global__ void __launch_bounds__(128, MT >= 4 ? 2 : 3)
+__global__ void __launch_bounds__(128, MT >= 4 ? 2 : (MT == 2 && !GateQ5 && UpQ5 ? 5 : 4))
 ffn_gu_silu_mma_q45k_xor_kernel(
     const uint8_t* __restrict__ Wg,
     const uint8_t* __restrict__ Wu,
@@ -1567,51 +1566,31 @@ ffn_gu_silu_mma_q45k_xor_kernel(
                     {
                         const int c8_0 = (j64 * 64 + h16 * 16) >> 3;
                         const int c8_1 = c8_0 + 1;
-                        const float qg0 = static_cast<float>((qwg & 0x0Fu) | (GateQ5 ? (((hwg >> pl0) & 1u) << 4) : 0u));
-                        const float qg1 = static_cast<float>(((qwg >> 8) & 0x0Fu) | (GateQ5 ? ((((hwg >> 8) >> pl0) & 1u) << 4) : 0u));
-                        const float qg2 = static_cast<float>(((qwg >> 16) & 0x0Fu) | (GateQ5 ? ((((hwg >> 16) >> pl0) & 1u) << 4) : 0u));
-                        const float qg3 = static_cast<float>(((qwg >> 24) & 0x0Fu) | (GateQ5 ? ((((hwg >> 24) >> pl0) & 1u) << 4) : 0u));
-                        const float qu0 = static_cast<float>((qwu & 0x0Fu) | (UpQ5 ? (((hwu >> pl0) & 1u) << 4) : 0u));
-                        const float qu1 = static_cast<float>(((qwu >> 8) & 0x0Fu) | (UpQ5 ? ((((hwu >> 8) >> pl0) & 1u) << 4) : 0u));
-                        const float qu2 = static_cast<float>(((qwu >> 16) & 0x0Fu) | (UpQ5 ? ((((hwu >> 16) >> pl0) & 1u) << 4) : 0u));
-                        const float qu3 = static_cast<float>(((qwu >> 24) & 0x0Fu) | (UpQ5 ? ((((hwu >> 24) >> pl0) & 1u) << 4) : 0u));
-                        const uint32_t bg0 = pack_half2_u32(fmaf(dsg0, qg0, -dmg0), fmaf(dsg0, qg1, -dmg0));
-                        const uint32_t bg1 = pack_half2_u32(fmaf(dsg0, qg2, -dmg0), fmaf(dsg0, qg3, -dmg0));
-                        const uint32_t bu0 = pack_half2_u32(fmaf(dsu0, qu0, -dmu0), fmaf(dsu0, qu1, -dmu0));
-                        const uint32_t bu1 = pack_half2_u32(fmaf(dsu0, qu2, -dmu0), fmaf(dsu0, qu3, -dmu0));
+                        const auto bg = mma_q45k<GateQ5>(qwg, hwg, pl0, dsg0, dmg0);
+                        const auto bu = mma_q45k<UpQ5>(qwu, hwu, pl0, dsu0, dmu0);
 #pragma unroll
                         for (int mt = 0; mt < MT; ++mt) {
                             const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm.X[mt][g][((c8_0 ^ g) << 3) + k4 * 2]);
                             const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm.X[mt][g + 8][((c8_0 ^ g) << 3) + k4 * 2]);
                             const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sm.X[mt][g][((c8_1 ^ g) << 3) + k4 * 2]);
                             const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm.X[mt][g + 8][((c8_1 ^ g) << 3) + k4 * 2]);
-                            mma_m16n8k16_f16(ag[mt][0], ag[mt][1], ag[mt][2], ag[mt][3], a0, a1, a2, a3, bg0, bg1, ag[mt][0], ag[mt][1], ag[mt][2], ag[mt][3]);
-                            mma_m16n8k16_f16(au[mt][0], au[mt][1], au[mt][2], au[mt][3], a0, a1, a2, a3, bu0, bu1, au[mt][0], au[mt][1], au[mt][2], au[mt][3]);
+                            mma_m16n8k16_f16(ag[mt][0], ag[mt][1], ag[mt][2], ag[mt][3], a0, a1, a2, a3, bg.x, bg.y, ag[mt][0], ag[mt][1], ag[mt][2], ag[mt][3]);
+                            mma_m16n8k16_f16(au[mt][0], au[mt][1], au[mt][2], au[mt][3], a0, a1, a2, a3, bu.x, bu.y, au[mt][0], au[mt][1], au[mt][2], au[mt][3]);
                         }
                     }
                     {
                         const int c8_0 = (j64 * 64 + 32 + h16 * 16) >> 3;
                         const int c8_1 = c8_0 + 1;
-                        const float qg0 = static_cast<float>(((qwg >> 4) & 0x0Fu) | (GateQ5 ? (((hwg >> pl1) & 1u) << 4) : 0u));
-                        const float qg1 = static_cast<float>(((qwg >> 12) & 0x0Fu) | (GateQ5 ? ((((hwg >> 8) >> pl1) & 1u) << 4) : 0u));
-                        const float qg2 = static_cast<float>(((qwg >> 20) & 0x0Fu) | (GateQ5 ? ((((hwg >> 16) >> pl1) & 1u) << 4) : 0u));
-                        const float qg3 = static_cast<float>(((qwg >> 28) & 0x0Fu) | (GateQ5 ? ((((hwg >> 24) >> pl1) & 1u) << 4) : 0u));
-                        const float qu0 = static_cast<float>(((qwu >> 4) & 0x0Fu) | (UpQ5 ? (((hwu >> pl1) & 1u) << 4) : 0u));
-                        const float qu1 = static_cast<float>(((qwu >> 12) & 0x0Fu) | (UpQ5 ? ((((hwu >> 8) >> pl1) & 1u) << 4) : 0u));
-                        const float qu2 = static_cast<float>(((qwu >> 20) & 0x0Fu) | (UpQ5 ? ((((hwu >> 16) >> pl1) & 1u) << 4) : 0u));
-                        const float qu3 = static_cast<float>(((qwu >> 28) & 0x0Fu) | (UpQ5 ? ((((hwu >> 24) >> pl1) & 1u) << 4) : 0u));
-                        const uint32_t bg0 = pack_half2_u32(fmaf(dsg1, qg0, -dmg1), fmaf(dsg1, qg1, -dmg1));
-                        const uint32_t bg1 = pack_half2_u32(fmaf(dsg1, qg2, -dmg1), fmaf(dsg1, qg3, -dmg1));
-                        const uint32_t bu0 = pack_half2_u32(fmaf(dsu1, qu0, -dmu1), fmaf(dsu1, qu1, -dmu1));
-                        const uint32_t bu1 = pack_half2_u32(fmaf(dsu1, qu2, -dmu1), fmaf(dsu1, qu3, -dmu1));
+                        const auto bg = mma_q45k<GateQ5>(qwg, hwg, pl1, dsg1, dmg1);
+                        const auto bu = mma_q45k<UpQ5>(qwu, hwu, pl1, dsu1, dmu1);
 #pragma unroll
                         for (int mt = 0; mt < MT; ++mt) {
                             const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm.X[mt][g][((c8_0 ^ g) << 3) + k4 * 2]);
                             const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm.X[mt][g + 8][((c8_0 ^ g) << 3) + k4 * 2]);
                             const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sm.X[mt][g][((c8_1 ^ g) << 3) + k4 * 2]);
                             const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm.X[mt][g + 8][((c8_1 ^ g) << 3) + k4 * 2]);
-                            mma_m16n8k16_f16(ag[mt][0], ag[mt][1], ag[mt][2], ag[mt][3], a0, a1, a2, a3, bg0, bg1, ag[mt][0], ag[mt][1], ag[mt][2], ag[mt][3]);
-                            mma_m16n8k16_f16(au[mt][0], au[mt][1], au[mt][2], au[mt][3], a0, a1, a2, a3, bu0, bu1, au[mt][0], au[mt][1], au[mt][2], au[mt][3]);
+                            mma_m16n8k16_f16(ag[mt][0], ag[mt][1], ag[mt][2], ag[mt][3], a0, a1, a2, a3, bg.x, bg.y, ag[mt][0], ag[mt][1], ag[mt][2], ag[mt][3]);
+                            mma_m16n8k16_f16(au[mt][0], au[mt][1], au[mt][2], au[mt][3], a0, a1, a2, a3, bu.x, bu.y, au[mt][0], au[mt][1], au[mt][2], au[mt][3]);
                         }
                     }
                 }

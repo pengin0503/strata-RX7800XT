@@ -34,14 +34,33 @@ template<class Wait, class Submit>
     return true;
 }
 
-// Four adjacent m16n8 fragments per CTA. Each lane owns two consecutive
-// columns in each of two rows. Host tests exhaust the same address mapping.
-struct MmaOutput {
 #ifdef __CUDACC__
 #define STRATA_MMA_HD __host__ __device__
 #else
 #define STRATA_MMA_HD
 #endif
+
+// Combine Q5_K's fifth bit with all four nibbles at once. For Q4_K
+// direct constant shifts avoid materializing a masked word on SM86.
+template<bool Q5>
+struct Tile8Codes {
+    uint32_t bits;
+    unsigned shift;
+
+    STRATA_MMA_HD constexpr Tile8Codes(uint32_t lo, uint32_t hi, unsigned plane) noexcept
+        : bits(lo), shift((plane & 1u) * 4) {
+        if constexpr (Q5)
+            bits = ((lo >> shift) & 0x0f0f0f0fu) | (((hi >> plane) & 0x01010101u) << 4);
+    }
+    STRATA_MMA_HD constexpr uint32_t operator[](unsigned i) const noexcept {
+        if constexpr (Q5) return (bits >> (8 * i)) & 255u;
+        return (bits >> (8 * i + shift)) & 15u;
+    }
+};
+
+// Four adjacent m16n8 fragments per CTA. Each lane owns two consecutive
+// columns in each of two rows. Host tests exhaust the same address mapping.
+struct MmaOutput {
     STRATA_MMA_HD static constexpr int row(int tid, int mt, int half_tile) noexcept {
         return mt * 16 + ((tid >> 2) & 7) + half_tile * 8;
     }

@@ -592,12 +592,22 @@ static void test_board_vram_budget() {
     KFD_CHECK(plan(30).enabled && plan(30).split_blocks == 30);
 }
 
-static void test_q6k_bytes() {
+static void test_k_quant_bytes() {
     // Walk every low/high byte combination with different neighbours.
-    // Each output byte must be a signed code in [-32, 31].
+    // Q4/Q5 stay unsigned. Q6 centers each output byte in [-32, 31].
     for (uint32_t i = 0; i < 65536; ++i) {
         const auto lo = (i & 255u) * 0x01010101u ^ 0xb4ef008au;
         const auto hi = (i >> 8) * 0x01010101u ^ 0xff02937cu;
+        for (unsigned plane = 0; plane < 8; ++plane) {
+            const auto q4 = cuda_ffn::Tile8Codes<false>(lo, hi, plane);
+            const auto q5 = cuda_ffn::Tile8Codes<true>(lo, hi, plane);
+            for (unsigned k = 0; k < 32; k += 8) {
+                const auto nibble = (lo >> (k + 4 * (plane % 2))) & 15;
+                const auto high = (hi >> (k + plane)) & 1;
+                KFD_CHECK(q4[k / 8] == nibble);
+                KFD_CHECK(q5[k / 8] == nibble + 16 * high);
+            }
+        }
         for (unsigned group = 0; group < 4; ++group) {
             const unsigned l = group < 2 ? 0 : 4;
             const unsigned h = group * 2;
@@ -798,7 +808,7 @@ int main() {
     test_split_upload();
     test_hetero_relay();
     test_board_vram_budget();
-    test_q6k_bytes();
+    test_k_quant_bytes();
     test_ffn_down_inputs();
     test_prompt_ring();
     using T = strata::glimmer::SpecialTokens;

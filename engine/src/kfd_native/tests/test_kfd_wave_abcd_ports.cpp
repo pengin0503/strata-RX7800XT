@@ -1894,6 +1894,44 @@ void test_kfd_http_server_loopback_and_prefix_reuse() {
         KFD_CHECK(cursor == host + plan.bytes && restore->words[restore->count-1] == 10);
     }
     {
+        // Moving back across a 64-token eviction boundary would need
+        // FP16 slots already overwritten by the latest suffix.
+        using Layout = kv2bit::GlobalKvPool2BitLayout;
+        LiveSwaReuse::Cache cache;
+        cache.has_q8_global_kv = true;
+        LiveSwaReuse rings{2112, 2048, 2064};
+        for (uint32_t end : {2049u, 2112u, 2113u, 2114u, 2175u, 2176u, 2177u, 8192u, 65537u}) {
+            std::vector<int32_t> ids(end, 7);
+            cache.record_turn_completion(ids, {}, 0, 0);
+            rings.record(cache, 0, end, end);
+            const auto blocks = Layout::blocks_for(end);
+            for (uint32_t rewind = 1; rewind <= 65; ++rewind) {
+                const auto keep = end - rewind;
+                ids[keep] = 8;
+                const auto d = rings.plan(cache, ids, blocks);
+                const auto first = blocks ? 2112u + (blocks - 1) * 64u : 0u;
+                const bool safe = keep >= first;
+                KFD_CHECK(d.hit == safe && d.reuse_len == (safe ? keep : 0u));
+                KFD_CHECK(d.prefill_len == (safe ? rewind : end));
+                KFD_CHECK(!rings.plan(cache, ids).hit);
+                KFD_CHECK(!rings.plan(cache, ids, blocks + 1).hit);
+                if (blocks) KFD_CHECK(!rings.plan(cache, ids, blocks - 1).hit);
+                ids[keep] = 7;
+            }
+        }
+        // A shorter prompt can still need expired draft rows.
+        std::vector<int32_t> ids(8192, 7);
+        cache.record_turn_completion(ids, {}, 0, 0);
+        rings.record(cache, 0, ids.size(), ids.size());
+        const auto blocks = Layout::blocks_for(8192);
+        ids.pop_back();
+        KFD_CHECK(!rings.plan(cache, ids, blocks).hit);
+        ids.push_back(9);
+        KFD_CHECK(rings.plan(cache, ids, blocks).reuse_len == 8191);
+        cache.invalidate(1);
+        KFD_CHECK(!rings.plan(cache, ids, blocks).hit);
+    }
+    {
         // Regenerate a complete answer after the long prompt has wrapped.
         LiveSwaReuse::Cache cache;
         const std::vector<int32_t> prompt(8192, 7);

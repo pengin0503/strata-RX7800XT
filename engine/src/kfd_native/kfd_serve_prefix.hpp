@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 
 #include "../glimmer/glimmer_serve_prefix_reuse.hpp"
+#include "kfd_global_kv_2bit.hpp"
+#include <optional>
 
 namespace strata::kfd {
 
@@ -36,10 +38,11 @@ struct LiveSwaReuse {
     }
 
     [[nodiscard]] glimmer::serve_prefix::PrefixReuseDecision plan(
-            const Cache& cache, const std::vector<int32_t>& prompt) const noexcept {
+            const Cache& cache, const std::vector<int32_t>& prompt,
+            std::optional<uint32_t> evicted_blocks = std::nullopt) const noexcept {
         auto d = cache.plan_reuse(prompt, /*current_lora_epoch=*/0);
         if (!d.invalidated_by_swa_wrap || !tracked || generation != cache.cache_generation ||
-            cache.has_q8_global_kv || cache.swa_window <= 0 ||
+            cache.swa_window <= 0 ||
             target_capacity <= static_cast<size_t>(cache.swa_window) ||
             draft_capacity < draft_window) return d;
 
@@ -48,11 +51,21 @@ struct LiveSwaReuse {
         const auto keep = std::min(d.lcp, prompt.size() - 1);
         if (!keep || target_first > first(keep, cache.swa_window) ||
             (draft_window && draft_first > first(prompt.size(), draft_window))) return d;
+        if (cache.has_q8_global_kv) {
+            // Both compressed codecs evict in groups of 64. At the first
+            // recomputed token (keep + 1 stored rows) no older FP16 row
+            // may be needed. Never roll back or guess the eviction count.
+            using Layout = kv2bit::GlobalKvPool2BitLayout;
+            const auto end = cache.cached_tokens.size();
+            if (!evicted_blocks || end > Layout::Config::kMaxCtx ||
+                *evicted_blocks != Layout::blocks_for(static_cast<uint32_t>(end)) ||
+                *evicted_blocks != Layout::blocks_for(static_cast<uint32_t>(keep + 1))) return d;
+        }
         d.reuse_len = keep;
         d.prefill_len = prompt.size() - keep;
         d.hit = true;
         d.invalidated_by_swa_wrap = false;
-        d.reason = "swa_retained_prefix";
+        d.reason = cache.has_q8_global_kv ? "compressed_retained_prefix" : "swa_retained_prefix";
         return d;
     }
 };

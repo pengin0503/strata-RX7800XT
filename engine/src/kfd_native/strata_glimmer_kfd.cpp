@@ -3151,8 +3151,8 @@ int main(int argc, char** argv) {
     (void)*reinterpret_cast<const volatile uint32_t*>(ib_v16_post->host_ptr);
 
     // Staged --prefill16 must commit the target even outside draft attention.
-    const bool keep_swa = serve_mode && row_prefill && !cold &&
-                          (!dflash2_on || (tree_mode && !tree32_mode));
+    const bool track_swa = serve_mode && row_prefill && (!dflash2_on || (tree_mode && !tree32_mode));
+    const bool keep_swa = track_swa && !cold;
     pm4::StaticIB target_commit{};
     if (dflash2_on) {
         if (tree_mode && prefill16) {
@@ -3894,7 +3894,7 @@ int main(int argc, char** argv) {
         prefix_cache.has_q8_global_kv = cold;
         prefix_cache.max_cached_tokens = static_cast<size_t>(ctx_len);
         const auto draft_ring = df2_engine.context_ring();
-        LiveSwaReuse retained{keep_swa ? static_cast<size_t>(swa_cap) : 0u,
+        LiveSwaReuse retained{track_swa ? static_cast<size_t>(swa_cap) : 0u,
                               static_cast<size_t>(draft_ring.window),
                               static_cast<size_t>(draft_ring.capacity)};
         ParkedChat parked;
@@ -3999,7 +3999,7 @@ int main(int argc, char** argv) {
                 static_cast<size_t>(ctx_len) - req_ids.size() - lin_reserve);
             const int32_t eff_max_tokens = std::clamp(req_max_tokens, 1, std::max(1, avail_gen));
 
-            auto decision = retained.plan(prefix_cache, req_ids);
+            auto decision = retained.plan(prefix_cache, req_ids, kv2b_cold_blocks);
             double park_ms = 0;
             if (park_limit) {
                 const auto start = std::chrono::steady_clock::now();
@@ -4014,14 +4014,6 @@ int main(int argc, char** argv) {
                 park_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - start).count();
             }
-            if (cold && kv2b_cold_blocks > 0u && decision.lcp < prefix_cache.cached_tokens.size()) {
-                // Evicted cold global blocks cannot roll back mid-history; re-prefill cleanly from pos=0.
-                decision.reuse_len = 0u;
-                decision.prefill_len = req_ids.size();
-                decision.hit = false;
-                decision.reason = "cold_kv_divergence";
-            }
-
             const auto gen = run_generation(req_ids, eff_max_tokens, is_chat, decision.reuse_len,
                                             /*verbose_cli=*/false, on_text_delta);
             if (!gen.ok) {

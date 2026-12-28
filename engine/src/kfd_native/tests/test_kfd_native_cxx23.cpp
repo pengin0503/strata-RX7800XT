@@ -236,6 +236,52 @@ static void test_pm4_ib_and_sdma6_packets() {
     };
     KFD_CHECK(dispatches(projection) == 1 && dispatches(ib) == 2);
     {
+        // Five capture dispatches interleaved with six target segments.
+        // The last segment can stop at the KV prefix or include logits.
+        std::array<uint32_t, 2048> code{};
+        pm4::StaticIB full{code.data(), 0x1'ffff'ff00ull, 0u, code.size()};
+        std::array<pm4::IbRange, 5> captures{};
+        for (auto& hole : captures) {
+            full.emit_dispatch(kd, 60, 1, 1, 256, 1, 1, sgprs);
+            full.emit_intra_chain_barrier();
+            full.finalize();
+            hole.begin = full.size_dw;
+            full.emit_dispatch(kd, 13, 512, 1, 128, 1, 1, sgprs);
+            full.finalize();
+            hole.end = full.size_dw;
+        }
+        full.emit_dispatch(kd, 60, 1, 1, 256, 1, 1, sgprs);
+        const auto kv_only = full.finalized_prefix();
+        full.emit_dispatch(kd, 256, 1, 1, 64, 1, 1, sgprs);
+        full.finalize();
+        const auto original = code;
+        std::array<uint32_t, 64> packets{};
+        volatile uint64_t wp = 0, doorbell = 0;
+        pm4::ComputeRing ring{packets.data(), 63u, &wp, &doorbell, 47};
+        for (const auto& stream : {kv_only, full}) {
+            const auto first = ring.put_dw;
+            KFD_CHECK(ring.submit_skipping(stream, captures, 0x2000, 33u));
+            KFD_CHECK(wp == first + 32 && doorbell == wp);
+            auto word = [&](unsigned n) { return packets[(first + n) & 63]; };
+            uint32_t from = 0;
+            for (unsigned i = 0; i < 6; ++i) {
+                const auto to = i < 5 ? captures[i].begin : stream.size_dw;
+                KFD_CHECK(word(4*i) == pm4::pkt3(pm4::OP_INDIRECT_BUFFER, 3, 0));
+                const auto addr = uint64_t(word(4*i+1)) | (uint64_t(word(4*i+2)) << 32);
+                KFD_CHECK(addr == full.gpu_va + from * 4);
+                KFD_CHECK(word(4*i+3) == (pm4::IB_VALID | (to - from)));
+                if (i < 5) from = captures[i].end;
+            }
+            KFD_CHECK(word(24) == pm4::pkt3(pm4::OP_RELEASE_MEM, 7, 0));
+            KFD_CHECK(word(29) == 33 && code == original);
+        }
+        const auto old_wp = ring.put_dw;
+        captures.back().end = kv_only.size_dw;
+        KFD_CHECK(!ring.submit_skipping(kv_only, captures, 0x2000, 34u));
+        KFD_CHECK(wp == old_wp && ring.put_dw == old_wp && doorbell == old_wp);
+        KFD_CHECK(dispatches(full) == 12);
+    }
+    {
         std::array<uint32_t, 64> packets{};
         volatile uint64_t write = 0, doorbell = 0;
         pm4::ComputeRing ace{packets.data(), 63u, &write, &doorbell};

@@ -232,6 +232,9 @@ struct alignas(64) StaticIB {
     constexpr void patch_u32(uint32_t dw_idx, uint32_t val) noexcept { cpu_ptr[dw_idx] = val; }
 };
 
+// Aligned half-open range of complete PM4 packets, in DWORDs.
+struct IbRange { uint32_t begin, end; };
+
 struct alignas(64) ComputeRing {
     uint32_t*          ring_dw{nullptr};
     uint32_t           ring_mask_dw{0};
@@ -240,19 +243,44 @@ struct alignas(64) ComputeRing {
     uint64_t           put_dw{0};
     const volatile uint64_t* rptr_mem{nullptr};
 
+private:
+    void append_ib(uint64_t va, uint32_t length_dw) noexcept {
+        auto push = [&](uint32_t w) noexcept { ring_dw[put_dw++ & ring_mask_dw] = w; };
+        push(pkt3(OP_INDIRECT_BUFFER, 3u, 0x00u));
+        push(static_cast<uint32_t>(va) & ~3u);
+        push(static_cast<uint32_t>(va >> 32));
+        push((length_dw & IB_SIZE_MASK) | IB_VALID);
+    }
+
+public:
     // Single 4-DWORD IB push + single step-exit RELEASE_MEM (32-bit seq) + single 64-bit doorbell write
     void submit_ib_step(const StaticIB& ib, uint64_t fence_va, uint32_t fence_val,
                         bool send_irq = false, uint32_t int_ctxid = 0u,
                         bool flush_gl2 = true) noexcept {
-        auto push = [&](uint32_t w) noexcept {
-            ring_dw[put_dw++ & ring_mask_dw] = w;
-        };
-        push(pkt3(OP_INDIRECT_BUFFER, 3u, 0x00u));
-        push(static_cast<uint32_t>(ib.gpu_va) & ~3u);
-        push(static_cast<uint32_t>(ib.gpu_va >> 32));
-        push((ib.size_dw & IB_SIZE_MASK) | IB_VALID);
-
+        append_ib(ib.gpu_va, ib.size_dw);
         submit_release(fence_va, fence_val, send_irq, int_ctxid, flush_gl2);
+    }
+
+    // Replay immutable target spans in order with one release and doorbell.
+    // Validate before touching the ring so a rejected plan can run in full.
+    [[nodiscard]] bool submit_skipping(const StaticIB& ib, std::span<const IbRange> omitted,
+                                       uint64_t fence_va, uint32_t fence_val) noexcept {
+        if (!ib.size_dw || ib.size_dw > IB_SIZE_MASK || (ib.size_dw & 7u) ||
+            (omitted.size() + 1) * 4 + 8 > uint64_t{ring_mask_dw} + 1) return false;
+        uint32_t from = 0;
+        for (const auto [begin, end] : omitted) {
+            if (((begin | end) & 7u) || begin <= from || end <= begin || end >= ib.size_dw)
+                return false;
+            from = end;
+        }
+        from = 0;
+        for (const auto [begin, end] : omitted) {
+            append_ib(ib.gpu_va + 4ull * from, begin - from);
+            from = end;
+        }
+        append_ib(ib.gpu_va + 4ull * from, ib.size_dw - from);
+        submit_release(fence_va, fence_val);
+        return true;
     }
 
     // A standalone release drains the shared GL2 after ACE has retired

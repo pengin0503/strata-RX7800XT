@@ -1775,6 +1775,22 @@ int main(int argc, char** argv) {
     auto hot_ib64 = pf_slice(2);
     pm4::StaticIB hot_kv64{};
     pm4::StaticIB row_kv{}, row_kv32{}, row_kv64{}, row_kv128{}, row_kv256{}, row_kv512{};
+    // Full-size prompt tiles can precede the entire live draft window.
+    // Save the packet boundaries once. The short KV prefix and the full
+    // stream share the same five captures, all before the final layer.
+    using TapRanges = std::array<pm4::IbRange, kTapLayers.size()>;
+    TapRanges prompt_taps{}, hot_taps{};
+    const auto emit_prompt_tap = [&](pm4::StaticIB& dst, int tap, uint32_t rows) {
+        if (rows != static_cast<uint32_t>(max_prefill_m)) return bool(emit_tap(dst, tap, rows));
+        // The PF128 and hot PF64 views can name the same physical slice.
+        auto& range = (&dst == &hot_ib64 ? hot_taps : prompt_taps)[tap];
+        dst.finalize();
+        range.begin = dst.size_dw;
+        if (!emit_tap(dst, tap, rows)) return false;
+        dst.finalize();
+        range.end = dst.size_dw;
+        return true;
+    };
     struct Kv2BitEvictPatch {
         uint32_t* recent_read_head{nullptr};
         uint32_t* cold_block_idx{nullptr};
@@ -1949,7 +1965,7 @@ int main(int argc, char** argv) {
         int m1_tap_idx = 0;
         for (uint32_t l = 0; l < L; ++l) {
             if (dflash2_on && m1_tap_idx < 5 && l == kTapLayers[static_cast<size_t>(m1_tap_idx)]) {
-                if (!emit_tap(ib, m1_tap_idx, rows)) return 1;
+                if (!emit_prompt_tap(ib, m1_tap_idx, rows)) return 1;
                 ++dispatches;
                 ++m1_tap_idx;
             }
@@ -2331,7 +2347,7 @@ int main(int argc, char** argv) {
         int tap_idx = 0;
         for (uint32_t l = 0; l < L; ++l) {
             if (dflash2_on && tap_idx < 5 && l == kTapLayers[static_cast<size_t>(tap_idx)]) {
-                if (!emit_tap(ib, tap_idx, rows)) return 1;
+                if (!emit_prompt_tap(ib, tap_idx, rows)) return 1;
                 ++dispatches;
                 ++tap_idx;
             }
@@ -3407,7 +3423,10 @@ int main(int argc, char** argv) {
                 const bool tile_uses_wmma_pf = (tile >= 64 && has_wmma_pf_kernels);
                 const auto pf_hetero_mode = tile_uses_wmma_pf ? verify_hetero_mode : hetero::HeteroStepMode::I8_F32;
                 if (!hetero_arm(pf_hetero_mode, tile, last ? L : (L - 1u))) return out;
-                cq_ring.submit_ib_step(stream, tap_fva, ++tap_seq, false);
+                ++tap_seq;
+                const bool skipped_taps = dflash2_on && !project && tile == max_prefill_m &&
+                    cq_ring.submit_skipping(stream, hot_tile ? hot_taps : prompt_taps, tap_fva, tap_seq);
+                if (!skipped_taps) cq_ring.submit_ib_step(stream, tap_fva, tap_seq, false);
                 const auto ctx = (project && tile <= 16) ? df2_engine.launch_prefill_rows_async(tap_seq, pos, 0) : 0u;
                 if (!spin_wait_gtt_seq(&slot->seq_tap_done, tap_seq, 500'000'000u) ||
                     !hetero_wait() ||

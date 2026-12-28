@@ -4,6 +4,8 @@
 
 ## Current records
 
+- **RX 7800 XT Infinity Cache — research and design only** · [Measure the current runner first](research/RX7800XT_INFINITY_CACHE_AND_GPU_CONTROL.md#measure). Check the share of `ffn_gu128_*` on a fresh 8K prompt with `--gpu2 off`. The first candidate [groups output columns during PF512](research/RX7800XT_INFINITY_CACHE_AND_GPU_CONTROL.md#prefill). Evaluate [long-context KV reuse](research/RX7800XT_INFINITY_CACHE_AND_GPU_CONTROL.md#kv) separately. [Shelf GPU-MCU](research/RX7800XT_INFINITY_CACHE_AND_GPU_CONTROL.md#control) is a reference for completion and cancellation. No resident worker is planned.
+
 - **GPU residency** — [Check static argument placement](KFD_RX7800XT.md#gpu-residency) with the same runner and HSACOs, with and without `--gtt-kernargs`. Start with `--gpu2 off`. In dual-GPU tests, keep the FFN split fixed and account for PCIe traffic separately.
 
 - **Single RX, KV writes and compression** — [Check dispatch counts](KFD_RX7800XT.md#kv-dispatch) against `1f3603cdc`. Rebuild both the runner and Attention HSACO. Test Tree16 and Tree32 in FP16, then compressed Tree16 across 2,112 rows and in an 8K chat with edits. Hardware timing and output parity are pending.

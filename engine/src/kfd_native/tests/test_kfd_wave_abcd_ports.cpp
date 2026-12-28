@@ -1461,6 +1461,39 @@ void test_wave3_kv2bit_abi_and_eviction_trigger() {
     // Trace actual token identities through PF64, a partial tile, then
     // variable accepted paths. The decoder must never evict rejected nodes.
     using Layout = kv2bit::GlobalKvPool2BitLayout;
+    // One Z slice per K or V plane. Check offsets across the FP16 ring
+    // wrap and the final compressed block of both supported formats.
+    namespace batch = strata::glimmer::kv_batch;
+    using Rot = kv2bit::RotG4KvLayout;
+    for (bool rot : {false, true}) {
+        for (auto ctx : {2113u, 4096u, 8193u, rot ? Rot::kMaxCtx : Layout::Config::kMaxCtx}) {
+            constexpr uint64_t base = 0x2'0000'0000ull;
+            auto slab = rot ? kv2bit::init_global_kv_rotg4_layout(base, ctx)
+                            : kv2bit::init_global_kv_2bit_layout(base, ctx);
+            batch::Bindings table{};
+            table.bind_eviction(slab);
+            const auto blocks = Layout::blocks_for(ctx);
+            for (uint32_t z = 0; z < 26; ++z) {
+                const auto& plane = table.evict[z];
+                const auto& ref = (z & 1) ? slab.v_desc[z / 2] : slab.k_desc[z / 2];
+                KFD_CHECK(plane.recent == ref.recent_fp16_va);
+                KFD_CHECK(plane.q == ref.cold_q_va && plane.scale == ref.cold_scale_va);
+                const auto end = z == 25 ? base + slab.slab_bytes
+                    : table.evict[z + 1].recent - Layout::kSinkBytes;
+                const auto bytes = rot ? ((z & 1) ? Rot::kVBlockBytes : Rot::kKBlockBytes)
+                                       : Layout::kQBlock;
+                KFD_CHECK(plane.q + blocks * bytes <= (rot ? end : plane.scale));
+                if (!rot) KFD_CHECK(plane.scale + blocks * Layout::kSBlock == end);
+                for (uint32_t b : {0u, 31u, 32u, 33u, blocks - 1}) {
+                    if (b >= blocks) continue;
+                    const batch::Evict args{uintptr_t(&table), b, 0};
+                    KFD_CHECK(args.read_head() == ((b * 64) % 2048));
+                    KFD_CHECK(args.mode(z, rot) == (rot ? (z % 2 ? 4 : 5) : (z % 2 ? 0 : 1)));
+                }
+            }
+        }
+    }
+
     std::array<uint32_t, kRecent> ring{};
     ring.fill(UINT32_MAX);
     uint32_t stored = 0, evicted = 0;

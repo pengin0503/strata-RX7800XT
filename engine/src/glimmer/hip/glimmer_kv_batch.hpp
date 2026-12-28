@@ -8,9 +8,36 @@ namespace strata::glimmer::kv_batch {
 // Both the compact FP16 layout and compressed global rings use these bases.
 struct alignas(256) Bindings {
     struct Pair { uint64_t k, v; };
+    struct Plane { uint64_t recent, q, scale; };
     Pair target[52];
+    Plane evict[26]; // K then V for each global layer
+
+    void bind_eviction(const auto& layout) {
+        for (int z = 0; z < 26; ++z) {
+            const auto& src = (z & 1) ? layout.v_desc[z / 2] : layout.k_desc[z / 2];
+            evict[z] = {src.recent_fp16_va, src.cold_q_va, src.cold_scale_va};
+        }
+    }
 };
-static_assert(sizeof(Bindings) == 1024);
+static_assert(sizeof(Bindings) == 1536);
+
+struct Evict {
+    uint64_t bindings;
+    uint32_t block, reserved;
+
+#if defined(__HIPCC__) || defined(__HIP__)
+    __host__ __device__
+#endif
+    constexpr uint32_t read_head() const { return (block * 64u) & 2047u; }
+
+#if defined(__HIPCC__) || defined(__HIP__)
+    __host__ __device__
+#endif
+    static constexpr int mode(uint32_t plane, bool rotg4) {
+        return (rotg4 ? 5 : 1) - int(plane & 1u);
+    }
+};
+static_assert(sizeof(Evict) == 16);
 
 // Both tree sizes publish the same int32 path for the draft injector.
 // A Tree32 path can select upper-half nodes but commits at most 16 rows.

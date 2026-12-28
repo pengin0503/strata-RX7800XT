@@ -3,6 +3,7 @@
 // Layout matches engine/src/kfd_native/kfd_global_kv_2bit.hpp exactly.
 // Included by glimmer_attention_gfx1101.hip under #ifdef STRATA_NATIVE_KFD_ONLY.
 
+#include "glimmer_kv_batch.hpp"
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <cmath>
@@ -60,8 +61,7 @@ __device__ __forceinline__ void fwht128_block(
 // OSKAR/KIVI 2-bit cold block (cold_q + cold_scale).
 // Grid: (2, 1, 1), Block: (128, 1, 1), LDS: 16,896 B, 0 B scratch.
 // ----------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(128)
-void glimmer_kv_evict_fp16_to_2bit_kernel(
+__device__ __forceinline__ void glimmer_kv_evict_fp16_to_2bit_body(
     const __half* __restrict__ recent_fp16,
     uint32_t* __restrict__ cold_q,
     uint16_t* __restrict__ cold_scale,
@@ -128,6 +128,29 @@ void glimmer_kv_evict_fp16_to_2bit_kernel(
   cold_q[q_off + 1] = q_words[1];
   cold_q[q_off + 2] = q_words[2];
   cold_q[q_off + 3] = q_words[3];
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void glimmer_kv_evict_fp16_to_2bit_kernel(
+    const __half* __restrict__ recent_fp16,
+    uint32_t* __restrict__ cold_q,
+    uint16_t* __restrict__ cold_scale,
+    uint32_t recent_read_head,
+    uint32_t cold_block_idx,
+    int32_t  apply_fwht) {
+  glimmer_kv_evict_fp16_to_2bit_body(recent_fp16, cold_q, cold_scale,
+      recent_read_head, cold_block_idx, apply_fwht);
+}
+
+// One independent Z slice per global K/V plane. Keep all arithmetic and
+// the X/Y geometry identical to the single-plane entry point.
+extern "C" __global__ __launch_bounds__(128)
+void glimmer_kv_evict_fp16_to_2bit_layers_kernel(kv_batch::Evict args) {
+  const uint32_t z = blockIdx.z;
+  const auto plane = reinterpret_cast<const kv_batch::Bindings*>(args.bindings)->evict[z];
+  glimmer_kv_evict_fp16_to_2bit_body(reinterpret_cast<const __half*>(plane.recent),
+      reinterpret_cast<uint32_t*>(plane.q), reinterpret_cast<uint16_t*>(plane.scale),
+      args.read_head(), args.block, args.mode(z, false));
 }
 
 // ----------------------------------------------------------------------------
@@ -677,8 +700,7 @@ __device__ __forceinline__ void decode_128_rot4(const uint8_t* slot_ptr, uint32_
 
 // Evict 64 contiguous FP16 tokens from recent ring into 1 RotG4 cold block (0 B LDS, 0 B scratch).
 // Grid: (2, 64, 1), Block: (32, 1, 1). bits=5 (K, 88 B/vec) or bits=4 (V, 72 B/vec).
-extern "C" __global__ __launch_bounds__(32)
-void glimmer_kv_evict_fp16_to_rotg4_kernel(
+__device__ __forceinline__ void glimmer_kv_evict_fp16_to_rotg4_body(
     const __half* __restrict__ recent_fp16,
     uint32_t* __restrict__ cold_q,
     uint16_t* __restrict__ /*cold_scale_unused*/,
@@ -714,6 +736,29 @@ void glimmer_kv_evict_fp16_to_rotg4_kernel(
   } else {
     rotg4::encode_128_warp<4u>(x, lane, dst_base + vec_idx * 72ULL);
   }
+}
+
+extern "C" __global__ __launch_bounds__(32)
+void glimmer_kv_evict_fp16_to_rotg4_kernel(
+    const __half* __restrict__ recent_fp16,
+    uint32_t* __restrict__ cold_q,
+    uint16_t* __restrict__ scale,
+    uint32_t recent_read_head,
+    uint32_t cold_block_idx,
+    int32_t  bits) {
+  glimmer_kv_evict_fp16_to_rotg4_body(recent_fp16, cold_q, scale,
+      recent_read_head, cold_block_idx, bits);
+}
+
+// One independent Z slice per global K/V plane. Keep all arithmetic and
+// the X/Y geometry identical to the single-plane entry point.
+extern "C" __global__ __launch_bounds__(32)
+void glimmer_kv_evict_fp16_to_rotg4_layers_kernel(kv_batch::Evict args) {
+  const uint32_t z = blockIdx.z;
+  const auto plane = reinterpret_cast<const kv_batch::Bindings*>(args.bindings)->evict[z];
+  glimmer_kv_evict_fp16_to_rotg4_body(reinterpret_cast<const __half*>(plane.recent),
+      reinterpret_cast<uint32_t*>(plane.q), reinterpret_cast<uint16_t*>(plane.scale),
+      args.read_head(), args.block, args.mode(z, true));
 }
 
 // 3-Region GQA-16 Online-Softmax Attention over Global RotG4:k5v4 KV (0 B LDS, 0 B scratch).

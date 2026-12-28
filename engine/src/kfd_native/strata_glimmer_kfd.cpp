@@ -1402,18 +1402,9 @@ int main(int argc, char** argv) {
     KfdBuffer kv2bit_slab{};
     GlobalKv2BitSlabSpec kv2bit_spec{
         .slab_bytes = use_rotg4 ? kv2bit::RotG4KvLayout::bytes_for(ctx_len) : KvLayout::bytes_for(ctx_len)};
-    KfdBuffer ib_kv2b_evict_buf{};
-    if (cold) {
-        if (!kv2bit_spec.fits_headless_budget()) {
-            std::cerr << "[FAIL] GlobalKv2BitSlabSpec exceeds 15,872 MiB headless VRAM budget\n";
-            return 1;
-        }
-        auto ev_res = drv.alloc_buffer(MemoryDomain::VramData, 64u << 10, true, abi::kGpuPageSize, true);
-        if (!ev_res) {
-            std::cerr << "[FAIL] Global 2-bit KV eviction IB alloc failed\n";
-            return 1;
-        }
-        ib_kv2b_evict_buf = *ev_res;
+    if (cold && !kv2bit_spec.fits_headless_budget()) {
+        std::cerr << "[FAIL] GlobalKv2BitSlabSpec exceeds 15,872 MiB headless VRAM budget\n";
+        return 1;
     }
     KfdBuffer gtt_tree32_buf{};
     GttTreeControl32* tree32_slot = nullptr;
@@ -1685,6 +1676,21 @@ int main(int argc, char** argv) {
         total_kv_bytes += kv2bit_spec.slab_bytes;
     }
 
+    // Reserve the aligned prefix for read-only per-layer KV addresses.
+    // Keep it outside all executable IB ranges, including profiling streams.
+    static_assert(GlimmerConfig::kNumLayers == 52 && GlimmerConfig::kGlobalPeriod == 4 &&
+                  GlimmerConfig::kKvDim == 256);
+    constexpr uint32_t binding_bytes = sizeof(kv_batch::Bindings);
+    const uint64_t bindings_va = ib_v16_post->gpu_va;
+    kv_batch::Bindings bindings{};
+    for (uint32_t l = 0; l < L; ++l) bindings.target[l] = {layers[l].k_cache, layers[l].v_cache};
+    if (cold) bindings.bind_eviction(kv2bit_layout);
+    std::memcpy(ib_v16_post->host_ptr, &bindings, binding_bytes);
+    // Even legacy binaries need at most 26 dispatches and one barrier.
+    constexpr uint32_t eviction_bytes = 8192;
+    static_assert(26 * 64 + 16 + 7 <= eviction_bytes / 4);
+    const uint32_t post_offset = binding_bytes + (cold ? eviction_bytes : 0u);
+
     // 8. Build the single-token and row-parallel command streams.
     arena.reset();
     pm4::StaticIB ib{static_cast<uint32_t*>(ib_decode->host_ptr), ib_decode->gpu_va, 0u, decode_bytes / 4u};
@@ -1799,47 +1805,40 @@ int main(int argc, char** argv) {
     std::array<Kv2BitEvictPatch, kv2bit::OskarKivi2BitConfig::kNumGlobalLayers * 2u> kv2b_evict_patches{};
     pm4::StaticIB ib_kv2b_evict{};
     uint32_t kv2b_cold_blocks = 0u;
+    uint32_t* batch_block = nullptr;
     if (cold) {
+        static_assert(KvLayout::Config::kNumGlobalLayers == 13 && KvLayout::Config::kGroupSize == 64 &&
+                      KvLayout::Config::kRecentTokens == 2048);
         ib_kv2b_evict = pm4::StaticIB{
-            static_cast<uint32_t*>(ib_kv2b_evict_buf.host_ptr),
-            ib_kv2b_evict_buf.gpu_va, 0u, (64u << 10) / sizeof(uint32_t)};
+            static_cast<uint32_t*>(ib_v16_post->host_ptr) + binding_bytes / 4,
+            bindings_va + binding_bytes, 0u, eviction_bytes / 4};
         ib_kv2b_evict.emit_intra_chain_barrier();
-        for (uint32_t g = 0u; g < kv2bit::OskarKivi2BitConfig::kNumGlobalLayers; ++g) {
-            const auto& kd = kv2bit_layout.k_desc[g];
-            const auto& vd = kv2bit_layout.v_desc[g];
-            const auto* k_ev = use_rotg4 ? k_rotg4_evict : k_kv2b_evict;
-            const uint32_t ev_gy = use_rotg4 ? kv2bit::OskarKivi2BitConfig::kGroupSize : 1u;
-            const uint32_t ev_bx = use_rotg4 ? 32u : 128u;
-            // K eviction (rotg4: 5-bit Gauss5 RHT-128; 2bit: FWHT-128)
-            {
-                uint8_t* kp = arena.peek_next_host_ptr();
-                kv2b_evict_patches[g * 2u + 0u] = {
-                    reinterpret_cast<uint32_t*>(kp + offsetof(kv2bit::KvEvictFp16To2BitArgs, recent_read_head)),
-                    reinterpret_cast<uint32_t*>(kp + offsetof(kv2bit::KvEvictFp16To2BitArgs, cold_block_idx)),
+        const auto* all = reg.find(use_rotg4 ? "glimmer_kv_evict_fp16_to_rotg4_layers_kernel"
+                                              : "glimmer_kv_evict_fp16_to_2bit_layers_kernel");
+        const uint32_t gy = use_rotg4 ? 64u : 1u;
+        const uint32_t bx = use_rotg4 ? 32u : 128u;
+        if (all && all->wave32 && !all->private_segment_fixed_size && !all->kernarg_preload &&
+            all->kernarg_size == sizeof(kv_batch::Evict)) {
+            batch_block = reinterpret_cast<uint32_t*>(arena.peek_next_host_ptr() + offsetof(kv_batch::Evict, block));
+            if (!HsacoRegistry::emit_kernel(ib_kv2b_evict, arena, drv, *all, 2u, gy, 26u, bx, 1u, 1u,
+                    kv_batch::Evict{bindings_va, 0, 0})) return 1;
+        } else {
+            // Older Attention code objects only accept one K or V plane.
+            const auto* single = use_rotg4 ? k_rotg4_evict : k_kv2b_evict;
+            for (uint32_t z = 0; z < kv2b_evict_patches.size(); ++z) {
+                const auto& plane = bindings.evict[z];
+                auto* ptr = arena.peek_next_host_ptr();
+                kv2b_evict_patches[z] = {
+                    reinterpret_cast<uint32_t*>(ptr + offsetof(kv2bit::KvEvictFp16To2BitArgs, recent_read_head)),
+                    reinterpret_cast<uint32_t*>(ptr + offsetof(kv2bit::KvEvictFp16To2BitArgs, cold_block_idx)),
                 };
-                if (!HsacoRegistry::emit_kernel(
-                        ib_kv2b_evict, arena, drv, *k_ev, 2u, ev_gy, 1u, ev_bx, 1u, 1u,
-                        kv2bit::KvEvictFp16To2BitArgs{
-                            kd.recent_fp16_va, kd.cold_q_va, kd.cold_scale_va, 0u, 0u, use_rotg4 ? 5 : 1, 0})) {
-                    return 1;
-                }
-            }
-            // V eviction (rotg4: 4-bit Adaptive Gauss4/MidRise16 RHT-128; 2bit: unrotated)
-            {
-                uint8_t* vp = arena.peek_next_host_ptr();
-                kv2b_evict_patches[g * 2u + 1u] = {
-                    reinterpret_cast<uint32_t*>(vp + offsetof(kv2bit::KvEvictFp16To2BitArgs, recent_read_head)),
-                    reinterpret_cast<uint32_t*>(vp + offsetof(kv2bit::KvEvictFp16To2BitArgs, cold_block_idx)),
-                };
-                if (!HsacoRegistry::emit_kernel(
-                        ib_kv2b_evict, arena, drv, *k_ev, 2u, ev_gy, 1u, ev_bx, 1u, 1u,
-                        kv2bit::KvEvictFp16To2BitArgs{
-                            vd.recent_fp16_va, vd.cold_q_va, vd.cold_scale_va, 0u, 0u, use_rotg4 ? 4 : 0, 0})) {
-                    return 1;
-                }
+                if (!HsacoRegistry::emit_kernel(ib_kv2b_evict, arena, drv, *single, 2u, gy, 1u, bx, 1u, 1u,
+                        kv2bit::KvEvictFp16To2BitArgs{plane.recent, plane.q, plane.scale, 0u, 0u,
+                                                      kv_batch::Evict::mode(z, use_rotg4), 0})) return 1;
             }
         }
         ib_kv2b_evict.finalize();
+        std::cout << "[KFD] Global KV eviction dispatches=" << (batch_block ? 1 : 26) << "\n";
     }
     auto emit_cold_attention = [&](pm4::StaticIB& stream, uint32_t layer, uint32_t rows,
                                    uint64_t tk = 0, uint64_t tv = 0, uint64_t masks = 0) {
@@ -2591,22 +2590,12 @@ int main(int argc, char** argv) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     (void)*reinterpret_cast<const volatile uint32_t*>(ib_decode->host_ptr);
 
-    // Reserve the aligned prefix for read-only per-layer KV addresses.
-    // Keep it outside all executable IB ranges, including profiling streams.
-    static_assert(GlimmerConfig::kNumLayers == 52 && GlimmerConfig::kGlobalPeriod == 4 &&
-                  GlimmerConfig::kKvDim == 256);
-    constexpr uint32_t binding_bytes = sizeof(kv_batch::Bindings);
-    const uint64_t bindings_va = ib_v16_post->gpu_va;
-    kv_batch::Bindings bindings{};
-    for (uint32_t l = 0; l < L; ++l) bindings.target[l] = {layers[l].k_cache, layers[l].v_cache};
-    std::memcpy(ib_v16_post->host_ptr, &bindings, binding_bytes);
-
     // 8b. Build Split-Tap M=16 Verify StaticIBs:
     //     - ib_v16_pre : layers 0..49 (captures all 5 DFlash-2 hook taps {2,14,26,38,50} -> RELEASE_MEM(seq_tap_done))
     //     - ib_v16_post: layers 50..51 + M=16 Q6_K LM-Head + Argmax -> GttControlSlot::argmax[0..15]
     pm4::StaticIB ib_pre{static_cast<uint32_t*>(ib_v16_pre->host_ptr), ib_v16_pre->gpu_va, 0u, (1u << 20) / 4u};
-    pm4::StaticIB ib_post{static_cast<uint32_t*>(ib_v16_post->host_ptr) + binding_bytes / 4,
-                          bindings_va + binding_bytes, 0u, ((256u << 10) - binding_bytes) / 4u};
+    pm4::StaticIB ib_post{static_cast<uint32_t*>(ib_v16_post->host_ptr) + post_offset / 4,
+                          bindings_va + post_offset, 0u, ((256u << 10) - post_offset) / 4u};
     uint32_t v16_kernels = 0;
 
     // Optional --profile-v16 per-stage GPU clock profiler (0 overhead when OFF)
@@ -3229,10 +3218,14 @@ int main(int argc, char** argv) {
         constexpr auto kGrp = KvLayout::Config::kGroupSize;
         constexpr auto kRecent = KvLayout::Config::kRecentTokens;
         while (kv2b_cold_blocks < needed) {
-            const uint32_t read_head = (kv2b_cold_blocks * kGrp) & (kRecent - 1u);
-            for (auto& ep : kv2b_evict_patches) {
-                *ep.recent_read_head = read_head;
-                *ep.cold_block_idx   = kv2b_cold_blocks;
+            if (batch_block) {
+                *batch_block = kv2b_cold_blocks;
+            } else {
+                const uint32_t read_head = (kv2b_cold_blocks * kGrp) & (kRecent - 1u);
+                for (auto& ep : kv2b_evict_patches) {
+                    *ep.recent_read_head = read_head;
+                    *ep.cold_block_idx   = kv2b_cold_blocks;
+                }
             }
             std::atomic_thread_fence(std::memory_order_release);
             const uint32_t ev_target = ++step_seq;
@@ -4279,7 +4272,6 @@ int main(int argc, char** argv) {
     if (d_pf_btoks.size) drv.free_buffer(d_pf_btoks);
     drv.free_buffer(*layer_buf);
     if (kv2bit_slab.size) drv.free_buffer(kv2bit_slab);
-    if (ib_kv2b_evict_buf.size) drv.free_buffer(ib_kv2b_evict_buf);
     if (pf_prof_ts_buf.size) drv.free_buffer(pf_prof_ts_buf);
     if (prof_ts_buf.size) drv.free_buffer(prof_ts_buf);
     if (tree32_mode && gtt_tree32_buf.size) drv.free_buffer(gtt_tree32_buf);

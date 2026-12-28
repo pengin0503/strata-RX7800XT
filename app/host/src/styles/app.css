@@ -44,7 +44,7 @@
 
   --st-nav-w: 268px;
   --st-nav-w-rail: 64px;
-  --st-header-h: 64px;
+  --st-header-h: 56px;
   --st-content-max: 1160px;
   /* Comfortable prose measure. Assistant text ran at ~103 characters per line,
      which is ~40% wider than long-form reading wants; 56ch renders as roughly
@@ -4575,7 +4575,11 @@ textarea.st-input {
 .settings-section {
   scroll-margin-top: 90px;
 }
-@media (max-width: 1279px) {
+/* A fixed drawer no longer occupies column one. Keep the page in column two. */
+@media (min-width: 768px) and (max-width: 1099px) {
+  .app[data-nav-open='true'] > .main { grid-column: 2; }
+}
+@media (max-width: 1099px) {
   .app {
   grid-template-columns: 64px minmax(0, 1fr);
 }

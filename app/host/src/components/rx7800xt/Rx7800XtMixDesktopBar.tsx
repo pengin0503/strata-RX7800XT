@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { Select } from '../ui';
 import { api } from '../../lib/client';
 import {
   RX7800XT_OPTIMIZED_PRESETS,
@@ -237,18 +238,6 @@ const MODEL_BAR_STYLE: CSSProperties = {
   borderRadius: 'var(--st-r-sm, 8px)',
   border: '1px solid var(--st-border, rgba(148, 163, 184, 0.25))',
   background: 'var(--st-surface-elevated, rgba(255, 255, 255, 0.03))',
-};
-
-const MODEL_SELECT_STYLE: CSSProperties = {
-  flex: 1,
-  minWidth: 200,
-  maxWidth: 420,
-  padding: '4px 8px',
-  borderRadius: 'var(--st-r-sm, 6px)',
-  border: '1px solid var(--st-border, rgba(148, 163, 184, 0.35))',
-  background: 'var(--st-surface, transparent)',
-  color: 'var(--st-ink, inherit)',
-  fontSize: 11,
 };
 
 const PATHS_PANEL_STYLE: CSSProperties = {
@@ -578,7 +567,6 @@ export const Rx7800XtMixDesktopBar = memo(function Rx7800XtMixDesktopBar({
   const isApiMode = selfWireApi ?? !onApplyPreset;
   const guidePanelId = useId();
   const cliPreviewId = useId();
-  const modelSelectId = useId();
   const pathsPanelId = useId();
   const mountedRef = useRef(true);
 
@@ -1140,28 +1128,16 @@ export const Rx7800XtMixDesktopBar = memo(function Rx7800XtMixDesktopBar({
           {addingFolder ? '追加中…' : 'フォルダ追加...'}
         </button>
 
-        <select
-          id={modelSelectId}
-          aria-label="検出されたモデルを選択"
-          style={MODEL_SELECT_STYLE}
-          value={selectedModelKey}
-          onChange={(e) => handleModelSelectionChange(e.target.value)}
-          disabled={discoveredModels.length === 0}
-          data-testid="rx7800xt-model-selector"
-        >
-          {discoveredModels.length === 0 ? (
-            <option value="">「モデル自動検出」で --model / --ple / --drafter を取得</option>
-          ) : (
-            discoveredModels.map((entry, idx) => {
-              const key = getEntryKey(entry, idx);
-              return (
-                <option key={key} value={key}>
-                  {getEntryLabel(entry, idx)}
-                </option>
-              );
-            })
-          )}
-        </select>
+        <div className="rx-model-selector" data-testid="rx7800xt-model-selector">
+          <Select ariaLabel="検出されたモデルを選択" translateLabels={false}
+            value={selectedModelKey} onChange={handleModelSelectionChange}
+            disabled={discoveredModels.length === 0}
+            options={discoveredModels.length === 0
+              ? [{ value: '', label: '「モデル自動検出」で --model / --ple / --drafter を取得' }]
+              : discoveredModels.map((entry, idx) => ({
+                  value: getEntryKey(entry, idx), label: getEntryLabel(entry, idx),
+                }))}/>
+        </div>
 
         <button
           type="button"

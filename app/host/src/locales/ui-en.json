@@ -47,5 +47,18 @@
  "ui46": "Skip this question and let the assistant continue",
  "ui47": "Skipping…",
  "ui48": "Sending…",
- "ui49": "Answer the question above to continue…"
+ "ui49": "Answer the question above to continue…",
+ "usageFewer": "Fewer messages",
+ "usageMore": "More messages",
+ "glimmerQuant": "Quantization",
+ "glimmerGpu": "Second GPU",
+ "glimmerDrafter": "Draft model",
+ "glimmerAuto": "Auto · {0}",
+ "glimmerStart": "Start Glimmer ({0}K)",
+ "glimmerRecommended": "Recommended",
+ "glimmerUpdating": "Refreshing · showing the previous reading",
+ "glimmerLong": "Long context",
+ "glimmerFast": "Fast",
+ "glimmerKfdLora": "LoRA is unavailable with KFD.",
+ "glimmerContextHint": "If memory runs out with one GPU, try 32K."
 }

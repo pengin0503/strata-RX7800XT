@@ -91,7 +91,7 @@ function AppShell() {
         window.addEventListener('keydown', onKeyDown);
         return () => window.removeEventListener('keydown', onKeyDown);
     }, []);
-    const compact = useMedia('(max-width: 1279px)');
+    const compact = useMedia('(max-width: 1099px)');
     const mobile = useMedia('(max-width: 767px)');
     const navOpen = useStore(s => s.navOpen);
     const navRef = useRef<HTMLElement>(null);

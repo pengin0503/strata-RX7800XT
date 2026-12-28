@@ -17,7 +17,7 @@ import { cx, relTime, relTimeShort } from '../lib/format';
 import { useMedia } from '../lib/responsive';
 import { recentChats, recentChatDescription } from '../lib/recent-chats';
 import type { Session } from '../lib/types';
-import { MOD, runCommand } from '../lib/commands';
+import { MOD, getCommands, runCommand } from '../lib/commands';
 import { bindingFor, bindingKeys, useBindings } from '../lib/shortcut-bindings';
 import { Btn, Dialog, Icon, IconBtn, Select, type IconName } from '../components/ui';
 import { workspaceIdForSession } from '../lib/session-workspace';
@@ -29,18 +29,21 @@ const sortSessions = (a: Session, b: Session) => Number(!!b.pinned) - Number(!!a
 export const Sidebar = memo(function Sidebar({ containerRef }: {
     containerRef: RefObject<HTMLElement | null>;
 }) {
-    useBindings();
+    const bindings = useBindings();
     useStore(s => s.language);
     const location = useLocation();
     const boardNeed = useBoardNeed();
-    const compact = useMedia('(max-width: 1279px)');
+    const compact = useMedia('(max-width: 1099px)');
     const rail = useStore(s => s.rail);
     const navOpen = useStore(s => s.navOpen);
     const collapsed = compact ? !navOpen : rail;
-    const spaciousNav = useMedia('(min-height: 760px)');
+    const spaciousNav = useMedia('(min-height: 760px)') || !collapsed;
     const theme = useStore(s => s.theme);
     const systemDark = useMedia('(prefers-color-scheme: dark)');
     const dark = theme === 'dark' || theme === 'system' && systemDark;
+    const [toolsOpen, setToolsOpen] = useState(true);
+    const [chatsOpen, setChatsOpen] = useState(true);
+    const newBinding = useMemo(() => getCommands().find(command => command.id === 'new')?.binding, [bindings]);
     const [query, setQuery] = useState('');
     const q = query.trim().toLowerCase();
     const sessionsKey = useStore(s => {
@@ -148,11 +151,30 @@ export const Sidebar = memo(function Sidebar({ containerRef }: {
     const allMatching = sessions.filter(matchesQuery).sort(sortSessions);
     function openMenu(id: string, trigger: HTMLElement) { menuTrigger.current = trigger; setMenuId(id); }
     function closeMenu() { setMenuId(null); menuTrigger.current?.focus(); }
+    const primaryLinks = <>
+        <NavLink route="tasks" label={tr("Tasks")} icon="clock" current={location.route} badge={boardNeed > 0 ? boardNeed : undefined}/>
+        {spaciousNav ? <NavLink route="monitor" label={tr("Monitor")} icon="activity" current={location.route}/> : null}
+    </>;
     return <>
     <aside className="nav" ref={containerRef} aria-label={tr("Main navigation")} aria-modal={navOpen && compact ? true : undefined} role={navOpen && compact ? 'dialog' : undefined} tabIndex={-1}>
       <div className="nav__top">{tr(!collapsed ? <a className="nav__brand" href={href('chat')} aria-label={tr("Strata — open chat")}><Brand variant="lockup" height={28} decorative className="nav__brand-lockup"/></a> : null)}<button type="button" className="nav__collapse" aria-label={tr(collapsed ? 'Show sidebar' : 'Hide sidebar')} title={tr(collapsed ? 'Show sidebar' : 'Hide sidebar')} onClick={handleToggleSidebar}><Icon name="panel" size={20}/></button></div>
       <div className="nav__scroll">
-        <button className="st-btn st-btn--primary nav-new" aria-label={tr("New chat")} title={tr("New chat")} onClick={() => runCommand('new')}><Icon name="new-chat" size={18}/><span className="nav__rail-hide">{tr("New chat")}</span></button>
+        <button className="st-btn st-btn--primary nav-new" data-current={location.route === 'chat' && !sessions.some(s => s.id === activeSession && s.messages?.length)} aria-label={tr("New chat")} title={tr("New chat")} onClick={() => runCommand('new')}><Icon name="new-chat" size={18}/><span className="nav__rail-hide">{tr("New chat")}</span>
+          {!collapsed && newBinding ? <kbd aria-hidden="true">{bindingKeys(newBinding, MOD).join(' ')}</kbd> : null}
+        </button>
+        {!collapsed ? <>
+          {primaryLinks}
+          <div className="nav-tools">
+            <button type="button" className="nav-section" aria-expanded={toolsOpen} onClick={() => setToolsOpen(open => !open)}>
+              {tr("Tools")}<Icon name="chevron" size={15}/>
+            </button>
+            {toolsOpen ? <>
+              <NavLink route="models" label="Models" icon="models" current={location.route === 'tuning' ? 'models' : location.route}/>
+              <NavLink route="skills" label="Skills" icon="skills" current={location.route}/>
+              <NavLink route="serving" label="Serving" icon="link" current={location.route}/>
+            </> : null}
+          </div>
+        </> : null}
         {tr(collapsed ? <button type="button" className="navitem nav__search-rail" title={tr("Search chats")} aria-label={tr("Search chats")} onClick={() => setRecentOpen(true)}><Icon name="search"/></button> : null)}
         {tr(collapsed ? <div className="nav-recent" aria-label={tr("Recent chats")}>{tr(recentChats(sessions, activeSession).map((session, index) => <RecentChatLink key={session.id} session={session} slot={index + 1} active={activeSession === session.id && location.route === 'chat'} unread={!working.has(session.id) && isUnread(session, activeSession)}/>))}</div> : null)}
         {!collapsed ? <div className="ws">
@@ -162,12 +184,14 @@ export const Sidebar = memo(function Sidebar({ containerRef }: {
                         e.preventDefault();
                         closeSearch();
                     }
-                }}/><IconBtn name="x" title={tr("Close chat search")} onClick={closeSearch}/></div> : <><span className="navgroup__label">{tr(workspaces.length <= 1 ? 'Chats' : 'Workspaces')}</span><div className="ws__tools"><button ref={searchTrigger} type="button" className="st-btn st-btn--icon" aria-label={tr("Search chats")} title={tr("Search chats")} onClick={() => setSearchOpen(true)}><Icon name="search" size={18}/></button><IconBtn name="folder-plus" title={tr("Add a workspace folder")} onClick={() => { void pickWorkspace().then(path => path ? addWorkspace(path) : undefined).catch(() => {}); }}/></div></>)}</div>
-          {workspaces.length <= 1 && workspaces[0]?.id === 'root' ? (() => {
-                const w = workspaces[0];
+                }}/><IconBtn name="x" title={tr("Close chat search")} onClick={closeSearch}/></div> : <><button type="button" className="nav-section" aria-expanded={chatsOpen} onClick={() => setChatsOpen(open => !open)}>
+                  {tr(workspaces.length <= 1 ? 'Chats' : 'Workspaces')}<Icon name="chevron" size={15}/>
+                </button><div className="ws__tools"><button ref={searchTrigger} type="button" className="st-btn st-btn--icon" aria-label={tr("Search chats")} title={tr("Search chats")} onClick={() => { setChatsOpen(true); setSearchOpen(true); }}><Icon name="search" size={18}/></button><IconBtn name="folder-plus" title={tr("Add a workspace folder")} onClick={() => { setChatsOpen(true); void pickWorkspace().then(path => path ? addWorkspace(path) : undefined).catch(() => {}); }}/></div></>)}</div>
+          {chatsOpen ? <>
+          {!workspaces.length || (workspaces.length === 1 && workspaces[0]?.id === 'root') ? (() => {
                 const rows = matching;
                 const shown = q ? rows : rows.slice(0, 20);
-                return <div className="ws__group" key={w.id}>
+                return <div className="ws__group">
               <div className="navsessions">
                 {tr(shown.map(s => <div key={s.id}>
                   <div className="ws__session row"><a className="navsession" href={href('chat', s.id)} data-working={working.has(s.id) || undefined} aria-current={activeSession === s.id && location.route === 'chat' ? 'page' : undefined} onClick={() => selectSession(s.id)} onContextMenu={e => { e.preventDefault(); openMenu(s.id, e.currentTarget); }} title={sessionTitle(s)}>{tr(working.has(s.id) ? <span className="navsession__working" role="img" aria-label={tr("Working")} title={tr("Working")}><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle className="navsession__track" cx="8" cy="8" r="6"/><circle className="navsession__arc" cx="8" cy="8" r="6" pathLength="100"/></svg></span> : null)}<span className="navsession__title">{sessionTitle(s)}</span>{tr(s.pinned ? <span aria-label={tr("Pinned")}><Icon name="pin" size={12}/></span> : <span className="navsession__time">{relTimeShort(s.updatedAt)}</span>)}{tr(!working.has(s.id) && isUnread(s, activeSession) ? <span className="navsession__unread" aria-label={tr("Unread")}/> : null)}{tr(s.archived ? <span className="xs muted">{tr("Archived")}</span> : null)}</a><button className="st-btn st-btn--icon session-overflow" aria-label={tr("Actions for {0}", [sessionTitle(s)])} onClick={e => openMenu(s.id, e.currentTarget)}><Icon name="ellipsis" size={16}/></button></div>
@@ -202,14 +226,18 @@ export const Sidebar = memo(function Sidebar({ containerRef }: {
               </div>))}
             </div>
           </div> : null)}
+          </> : null}
         </div> : null}
       </div>
       <div className="nav__foot">
         <SidebarUpdateCard collapsed={collapsed}/>
-        <button className="enginechip" data-state={status === 'Ready' ? 'ready' : ['Reading prompt', 'Thinking', 'Generating', 'Loading'].includes(status) ? 'busy' : 'off'} data-active={['models', 'tuning'].includes(location.route) || undefined} aria-current={['models', 'tuning'].includes(location.route) ? 'page' : undefined} onClick={() => go('models')} title={tr("{0} \u00B7 {1} \u00B7 {2}", [modelName, workingLine ?? modelQuant, tr(status)])} aria-label={tr("{0} \u00B7 {1}", [modelName, modelQuant])}><span className="enginechip__family"><Icon name={modelFamilyIcon(current?.family)} size={20}/><span className="enginechip__dot"/></span><span className="enginechip__text nav__rail-hide"><span className="enginechip__title">{modelName}</span><span className="enginechip__sub">{workingLine ?? modelQuant}</span></span></button>
-        <NavLink route="tasks" label={tr("Tasks")} icon="clock" current={location.route} badge={boardNeed > 0 ? boardNeed : undefined}/>
-        {spaciousNav ? <NavLink route="monitor" label={tr("Monitor")} icon="activity" current={location.route}/> : null}
-        <div className="nav__bottom"><MoreMenu current={location.route} settingsOpen={location.query.get('settings') === '1' || location.route === 'settings'} spaciousNav={spaciousNav} dark={dark} onToggleTheme={() => setTheme(dark ? 'light' : 'dark')}/></div>
+        <button className="enginechip" data-state={status === 'Ready' ? 'ready' : ['Reading prompt', 'Thinking', 'Generating', 'Loading'].includes(status) ? 'busy' : 'off'} data-active={['models', 'tuning'].includes(location.route) || undefined} aria-current={(collapsed || !toolsOpen) && ['models', 'tuning'].includes(location.route) ? 'page' : undefined} onClick={() => go('models')} title={tr("{0} \u00B7 {1} \u00B7 {2}", [modelName, workingLine ?? modelQuant, tr(status)])} aria-label={tr("{0} \u00B7 {1}", [modelName, modelQuant])}><span className="enginechip__family"><Icon name={modelFamilyIcon(current?.family)} size={20}/><span className="enginechip__dot"/></span><span className="enginechip__text nav__rail-hide"><span className="enginechip__title">{modelName}</span><span className="enginechip__sub">{workingLine ?? modelQuant}</span></span></button>
+        {collapsed ? primaryLinks : null}
+        <div className="nav__bottom">
+          {!collapsed ? <button className="navitem nav-settings" onClick={() => { setNavOpen(false); go('settings'); }}>
+            <Icon name="settings"/><span className="navitem__text">{tr("Settings")}</span>
+          </button> : null}
+          <MoreMenu toolsVisible={!collapsed && toolsOpen} current={location.route} settingsOpen={location.query.get('settings') === '1' || location.route === 'settings'} spaciousNav={spaciousNav} dark={dark} onToggleTheme={() => setTheme(dark ? 'light' : 'dark')}/></div>
       </div>
     </aside>
     {tr(menuId && menuSession ? <FloatingMenu anchor={menuTrigger.current} title={tr("Actions for {0}", [sessionTitle(menuSession)])} onClose={closeMenu}>
@@ -305,10 +333,11 @@ function NavLink({ route, label, icon, current, meta, badge }: {
     meta?: string;
     badge?: number;
 }) {
-    return <a className="navitem" href={href(route)} aria-current={current === route ? 'page' : undefined} title={badge ? `${tr(label)} · ${tr("{0} need your attention", [badge])}` : tr(label)} aria-label={tr(label)} onClick={() => setNavOpen(false)}><Icon name={icon}/><span className="navitem__text">{tr(label)}</span>{badge ? <span className="navcount navitem__badge" title={tr("{0} need your attention", [badge])}><span className="sr-only">{tr("{0} need your attention", [badge])}</span><span aria-hidden="true">{badge}</span></span> : null}{tr(meta ? <span className="navitem__meta">{tr(meta)}</span> : null)}</a>;
+    return <a className="navitem" data-route={route} href={href(route)} aria-current={current === route ? 'page' : undefined} title={badge ? `${tr(label)} · ${tr("{0} need your attention", [badge])}` : tr(label)} aria-label={tr(label)} onClick={() => setNavOpen(false)}><Icon name={icon}/><span className="navitem__text">{tr(label)}</span>{badge ? <span className="navcount navitem__badge" title={tr("{0} need your attention", [badge])}><span className="sr-only">{tr("{0} need your attention", [badge])}</span><span aria-hidden="true">{badge}</span></span> : null}{tr(meta ? <span className="navitem__meta">{tr(meta)}</span> : null)}</a>;
 }
-function MoreMenu({ current, settingsOpen, spaciousNav, dark, onToggleTheme }: {
+function MoreMenu({ toolsVisible, current, settingsOpen, spaciousNav, dark, onToggleTheme }: {
     current: string;
+    toolsVisible: boolean;
     settingsOpen: boolean;
     spaciousNav: boolean;
     dark: boolean;
@@ -321,6 +350,7 @@ function MoreMenu({ current, settingsOpen, spaciousNav, dark, onToggleTheme }: {
     const overflowRoutes = spaciousNav
         ? ([{ route: 'skills', label: 'Skills', icon: 'skills' }, { route: 'serving', label: 'Serving', icon: 'link' }] as const)
         : ([{ route: 'skills', label: 'Skills', icon: 'skills' }, { route: 'monitor', label: 'Monitor', icon: 'activity' }, { route: 'serving', label: 'Serving', icon: 'link' }] as const);
-    const overflowActive = overflowRoutes.some(d => d.route === current) || settingsOpen;
-    return <><button ref={ref} className="navitem nav__more" title={tr("More")} aria-label={tr("More")} aria-haspopup="menu" aria-expanded={open} data-active={overflowActive || undefined} aria-current={overflowActive ? 'page' : undefined} onClick={() => setOpen(v => !v)}><Icon name="ellipsis"/><span className="navitem__text">{tr("More")}</span></button>{tr(open ? <FloatingMenu anchor={ref.current} side title={tr("More")} onClose={() => { setOpen(false); }}>{overflowRoutes.map(d => <a key={d.route} role="menuitem" className="menu__item" href={href(d.route)} onClick={() => setOpen(false)}><Icon name={d.icon}/>{tr(d.label)}</a>)}<button type="button" role="menuitem" className="menu__item" onClick={() => { setOpen(false); onToggleTheme(); }}><Icon name={dark ? 'sun' : 'moon'}/>{tr(dark ? 'Light mode' : 'Dark mode')}</button><button type="button" role="menuitem" className="menu__item" onClick={() => { setOpen(false); setNavOpen(false); go('settings'); }}><Icon name="settings"/>{tr("Settings")}</button>{appMode.canQuit ? <button type="button" role="menuitem" className="menu__item" onClick={() => { setOpen(false); setNavOpen(false); setQuitOpen(true); }}><Icon name="x"/>{tr("Quit Strata")}</button> : null}</FloatingMenu> : null)}<QuitStrataDialog open={quitOpen} onClose={() => setQuitOpen(false)}/></>;
+    const menuRoutes = overflowRoutes.filter(item => !toolsVisible || item.route === 'monitor');
+    const overflowActive = menuRoutes.some(d => d.route === current) || settingsOpen;
+    return <><button ref={ref} className="navitem nav__more" title={tr("More")} aria-label={tr("More")} aria-haspopup="menu" aria-expanded={open} data-active={overflowActive || undefined} aria-current={overflowActive ? 'page' : undefined} onClick={() => setOpen(v => !v)}><Icon name="ellipsis"/><span className="navitem__text">{tr("More")}</span></button>{tr(open ? <FloatingMenu anchor={ref.current} side title={tr("More")} onClose={() => { setOpen(false); }}>{menuRoutes.map(d => <a key={d.route} role="menuitem" className="menu__item" href={href(d.route)} onClick={() => setOpen(false)}><Icon name={d.icon}/>{tr(d.label)}</a>)}<button type="button" role="menuitem" className="menu__item" onClick={() => { setOpen(false); onToggleTheme(); }}><Icon name={dark ? 'sun' : 'moon'}/>{tr(dark ? 'Light mode' : 'Dark mode')}</button><button type="button" role="menuitem" className="menu__item" onClick={() => { setOpen(false); setNavOpen(false); go('settings'); }}><Icon name="settings"/>{tr("Settings")}</button>{appMode.canQuit ? <button type="button" role="menuitem" className="menu__item" onClick={() => { setOpen(false); setNavOpen(false); setQuitOpen(true); }}><Icon name="x"/>{tr("Quit Strata")}</button> : null}</FloatingMenu> : null)}<QuitStrataDialog open={quitOpen} onClose={() => setQuitOpen(false)}/></>;
 }

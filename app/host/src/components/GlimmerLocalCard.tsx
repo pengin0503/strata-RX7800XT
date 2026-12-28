@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/client';
-import { Btn, ErrorNotice } from './ui';
+import { tr } from '../lib/i18n';
+import { glimmerMemory } from '../lib/glimmer-readings';
+import { Btn, ErrorNotice, Icon, Select } from './ui';
 
 interface GlimmerLoraAsset {
   name: string;
@@ -119,6 +121,40 @@ function resolveRecommendedModelPath(
     if (iq3s) return iq3s.path;
   }
   return fallbackBaseModel || models[0]?.path || '';
+}
+
+function GlimmerReadings({ live }: { live: GlimmerLiveStatus }) {
+  const speed = live.tok_s;
+  const acceptance = live.dflash2_accept_rate ?? live.accept_rate;
+  const gpu = live.gpu2;
+  return <>
+    <dl className="glimmer-readings">
+      <div>
+        <dt><Icon name="gauge" size={18}/>{tr('Speed')}</dt>
+        <dd>{typeof speed === 'number' && Number.isFinite(speed) && speed > 0 ? speed.toFixed(1) : '—'} <small>tok/s</small></dd>
+      </div>
+      {glimmerMemory(live).map((device, index) => (
+        <div key={index}>
+          <dt><Icon name="gpu" size={18}/>{device.name}</dt>
+          <dd>{device.used == null ? '—' : Math.round(device.used)} <small>/ {device.total == null ? '—' : Math.round(device.total)} MiB</small></dd>
+          {device.used != null && device.total != null &&
+            <meter aria-label={device.name + ' VRAM'} value={device.used} max={device.total}/>}
+        </div>
+      ))}
+    </dl>
+    <div className="glimmer-meta">
+      {live.backend && <span>{live.backend}</span>}
+      <span>Ctx {Math.round(live.max_ctx / 1024)}K</span>
+      <span>DFlash-2 {live.dflash2 ? live.dflash2_mode || 'ON' : 'OFF'}</span>
+      {!!live.prefill_rows && <span>Prefill ≤ {live.prefill_rows}</span>}
+      {live.llama4_split && <span>llama4 BPE</span>}
+      {gpu?.enabled && Number.isFinite(gpu.ffn_split_blocks) && <span>FFN {gpu.ffn_split_blocks}/78</span>}
+      {typeof acceptance === 'number' && Number.isFinite(acceptance) && acceptance > 0 &&
+        <span>Accept {acceptance > 1 ? acceptance.toFixed(2) + ' tok/r' : (acceptance * 100).toFixed(0) + '%'}</span>}
+      {typeof live.prefix_hit_rate === 'number' && Number.isFinite(live.prefix_hit_rate) &&
+        <span>Prefix hit {(live.prefix_hit_rate * 100).toFixed(0)}%</span>}
+    </div>
+  </>;
 }
 
 export function GlimmerLocalCard() {
@@ -252,62 +288,15 @@ export function GlimmerLocalCard() {
   }
 
   return (
-    <section
-      className="card"
-      aria-label="Muse Glimmer 1.5-30B Local GPU"
-      style={{
-        padding: '16px 20px',
-        border: '1px solid var(--st-border, rgba(255,255,255,0.12))',
-        borderRadius: '12px',
-        background: 'var(--st-surface, rgba(255,255,255,0.03))',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: '12px',
-      }}
-    >
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+    <section className="st-card glimmer-card" aria-label="Muse Glimmer 1.5-30B Local GPU">
+      <div className="glimmer-head">
         <div>
-          <strong style={{ fontSize: '15px' }}>
-            {(st.running ? st.live?.gpu2?.enabled : dualGpuActive)
-              ? 'Muse Glimmer 1.5-30B (28 GB Dual-GPU: RX 7800 XT + RTX 3060)'
-              : 'Muse Glimmer 1.5-30B (Local RX 7800 XT)'}
-          </strong>
-          <p className="xs muted" style={{ margin: '2px 0 0' }}>
-            {st.running && st.live ? (() => {
-              const hasVram = Number.isFinite(st.live.vram_total_mib) && Number.isFinite(st.live.vram_free_mib);
-              const usedMib = hasVram ? Math.max(0, st.live.vram_total_mib - st.live.vram_free_mib) : null;
-              const parts = [
-                st.live.model || st.baseUrl,
-                ...(st.statusPending ? ['状態を更新中（前回の値）'] : []),
-                ...(st.live.prefill_rows ? [`Prefill ≤ ${st.live.prefill_rows}`] : []),
-                ...(st.live.llama4_split ? ['llama4 BPE'] : []),
-                ...(st.live.backend ? [st.live.backend] : []),
-                `DFlash-2 ${st.live.dflash2 ? (st.live.dflash2_mode || 'ON') : 'OFF'}`,
-                `Ctx ${Math.round(st.live.max_ctx / 1024)}K`,
-                ...(hasVram && usedMib !== null
-                  ? [`AMD ${Math.round(usedMib)}/${Math.round(st.live.vram_total_mib)} MiB`]
-                  : []),
-              ];
-              if (st.live.gpu2?.enabled) {
-                const nvUsed = Number.isFinite(st.live.gpu2.vram_used_mib) ? Math.round(st.live.gpu2.vram_used_mib!) : 0;
-                const nvTot = Number.isFinite(st.live.gpu2.vram_total_mib) ? Math.round(st.live.gpu2.vram_total_mib!) : 0;
-                const blks = st.live.gpu2.ffn_split_blocks ?? 0;
-                parts.push(`${st.live.gpu2.name || "GPU2"} ${nvUsed}/${nvTot} MiB (${blks}/78 blks)`);
-              }
-              if (typeof st.live.tok_s === 'number' && Number.isFinite(st.live.tok_s) && st.live.tok_s > 0) {
-                parts.push(`${st.live.tok_s.toFixed(1)} tok/s`);
-              }
-              const acc = st.live.dflash2_accept_rate ?? st.live.accept_rate;
-              if (typeof acc === 'number' && Number.isFinite(acc) && acc > 0) {
-                parts.push(acc > 1.0 ? `Accept ${acc.toFixed(2)} tok/r` : `Accept ${(acc * 100).toFixed(0)}%`);
-              }
-              if (typeof st.live.prefix_hit_rate === 'number' && Number.isFinite(st.live.prefix_hit_rate)) {
-                parts.push(`Prefix hit ${(st.live.prefix_hit_rate * 100).toFixed(0)}%`);
-              }
-              return parts.join(' · ');
-            })()
+          <h2 className="h4">Muse Glimmer 1.5-30B</h2>
+          <p className="small muted">
+            {st.running && st.live
+              ? [st.live.model || st.baseUrl, st.statusPending && tr('Refreshing · showing the previous reading')].filter(Boolean).join(' · ')
               : [st.binKind === 'kfd' ? 'KFD' : 'HIP',
-                 dualGpuActive ? st.secondaryGpu?.name : 'RX 7800 XT',
+                 dualGpuActive ? 'RX 7800 XT + ' + st.secondaryGpu?.name : 'RX 7800 XT',
                  dflash2 ? 'DFlash-2' : 'DFlash-2 OFF',
                  st.binKind === 'kfd' && (ctx <= 32768 ? 'Prefill ≤ 512' : 'Prefill ≤ 128'),
                 ].filter(Boolean).join(' · ')}
@@ -320,137 +309,73 @@ export function GlimmerLocalCard() {
             </Btn>
           ) : (
             <Btn size="sm" variant="primary" disabled={busy || !st.binExists || !effectiveModelPath} onClick={() => void handleStart()}>
-              {busy ? 'Starting…' : `Start Glimmer (${Math.round(ctx / 1024)}K)`}
+              {busy ? 'Starting…' : tr('Start Glimmer ({0}K)', [Math.round(ctx / 1024)])}
             </Btn>
           )}
         </div>
       </div>
 
+      {st.running && st.live ? <GlimmerReadings live={st.live}/> : null}
       {!st.running ? (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
-            {st.assets.baseModels && st.assets.baseModels.length > 0 ? (
-              <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <span>Quant:</span>
-                <select
-                  value={effectiveModelPath}
-                  onChange={e => {
-                    const next = e.target.value;
-                    setModelPath(next);
-                    setManualModelOverride(next !== recommendedPath);
-                  }}
-                  style={{
-                    background: 'var(--st-bg, #111)',
-                    color: 'inherit',
-                    border: '1px solid var(--st-border, rgba(255,255,255,0.16))',
-                    borderRadius: '6px',
-                    padding: '4px 8px',
-                  }}
-                >
-                  {st.assets.baseModels.map(m => (
-                    <option key={m.path} value={m.path}>
-                      {m.quant} ({m.sizeGib > 0 ? `${m.sizeGib.toFixed(2)} GiB` : m.name})
-                      {m.path === recommendedPath ? (dualGpuActive ? ' · Auto 2-GPU 推奨' : ' · Auto 1-GPU 推奨') : ''}
-                    </option>
-                  ))}
-                </select>
-                {manualModelOverride ? (
-                  <button
-                    type="button"
-                    className="xs muted"
-                    onClick={() => {
-                      setManualModelOverride(false);
-                      setModelPath('');
-                    }}
-                    style={{
-                      background: 'transparent',
-                      border: '1px solid var(--st-border, rgba(255,255,255,0.16))',
-                      borderRadius: '4px',
-                      padding: '2px 6px',
-                      cursor: 'pointer',
-                      color: 'inherit',
-                    }}
-                  >
-                    Auto
-                  </button>
-                ) : null}
-              </label>
+        <div className="glimmer-controls">
+          <div className="glimmer-fields">
+            {st.assets.baseModels?.length ? (
+              <div>
+                <span>{tr('Quantization')}</span>
+                {manualModelOverride && <button type="button" className="text-btn" onClick={() => {
+                  setManualModelOverride(false);
+                  setModelPath('');
+                }}>Auto</button>}
+                <Select ariaLabel="Quantization" value={effectiveModelPath} translateLabels={false}
+                  options={st.assets.baseModels.map(m => ({
+                    value: m.path,
+                    label: m.quant + ' (' + (m.sizeGib > 0 ? m.sizeGib.toFixed(2) + ' GiB' : m.name) + ')' +
+                      (m.path === recommendedPath ? ' · ' + tr('Recommended') : ''),
+                  }))}
+                  onChange={next => { setModelPath(next); setManualModelOverride(next !== recommendedPath); }}/>
+              </div>
             ) : null}
-            {st.secondaryGpu?.available ? (
-              <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <span>2nd GPU:</span>
-                <select
-                  value={gpu2}
-                  onChange={e => setGpu2(e.target.value as Gpu2Mode)}
-                  style={{
-                    background: 'var(--st-bg, #111)',
-                    color: 'inherit',
-                    border: '1px solid var(--st-border, rgba(255,255,255,0.16))',
-                    borderRadius: '6px',
-                    padding: '4px 8px',
-                  }}
-                >
-                  <option value="auto">Auto · 28 GB Dual-GPU ({st.secondaryGpu.name})</option>
-                  <option value="cuda">Force CUDA 2-GPU FFN Split</option>
-                  <option value="off">Off · Single RX 7800 XT (16 GB)</option>
-                </select>
-              </label>
-            ) : null}
-            <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <span>Context:</span>
-              <select
-                value={ctx}
-                onChange={e => setContexts({ ...contexts, [topology]: Number(e.target.value) })}
-                style={{
-                  background: 'var(--st-bg, #111)',
-                  color: 'inherit',
-                  border: '1px solid var(--st-border, rgba(255,255,255,0.16))',
-                  borderRadius: '6px',
-                  padding: '4px 8px',
-                }}
-              >
-                {CTX_OPTIONS.map(o => (
-                  <option key={o.value} value={o.value}>
-                    {o.label}{o.value === 262144 ? ' · 長文' : o.value === 32768 ? ' · 高速' : ''}
-                  </option>
-                ))}
-              </select>
-            </label>
+            {st.secondaryGpu?.available && <div>
+              <span>{tr('Second GPU')}</span>
+              <Select<Gpu2Mode> ariaLabel="Second GPU" value={gpu2} onChange={setGpu2} translateLabels={false}
+                options={[
+                  { value: 'auto', label: tr('Auto · {0}', [st.secondaryGpu.name]) },
+                  { value: 'cuda', label: 'CUDA · 2-GPU FFN Split' },
+                  { value: 'off', label: 'Off · RX 7800 XT' },
+                ]}/>
+            </div>}
+            <div>
+              <span>{tr('Context')}</span>
+              <Select ariaLabel="Context" value={String(ctx)}
+                onChange={value => setContexts({ ...contexts, [topology]: Number(value) })}
+                options={CTX_OPTIONS.map(o => ({
+                  value: String(o.value),
+                  label: o.label + (o.value === 262144 ? ' · ' + tr('Long context') : o.value === 32768 ? ' · ' + tr('Fast') : ''),
+                }))}/>
+            </div>
+            {dflash2 && st.assets.dflashModels && st.assets.dflashModels.length > 1 &&
+              <div>
+                <span>{tr('Draft model')}</span>
+                <Select ariaLabel="Draft model" translateLabels={false} value={dflashModelPath || st.assets.dflashModel}
+                  onChange={setDflashModelPath} options={st.assets.dflashModels.map(d => ({
+                    value: d.path, label: d.name + ' (' + d.sizeGib.toFixed(2) + ' GiB)',
+                  }))}/>
+              </div>}
+          </div>
+          <div className="glimmer-options">
             <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
               <input type="checkbox" checked={dflash2} onChange={e => setDflash2(e.target.checked)} />
               <span>DFlash-2</span>
             </label>
             {st.binKind === 'kfd' && !dualGpuActive && ctx > 32768 ? (
-              <span className="small">RX 単体では VRAM が不足することがあります。起動できない場合は 32K を選んでください。</span>
-            ) : null}
-            {dflash2 && st.assets.dflashModels && st.assets.dflashModels.length > 1 ? (
-              <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <span>Drafter:</span>
-                <select
-                  value={dflashModelPath || st.assets.dflashModel}
-                  onChange={e => setDflashModelPath(e.target.value)}
-                  style={{
-                    background: 'var(--st-bg, #111)',
-                    color: 'inherit',
-                    border: '1px solid var(--st-border, rgba(255,255,255,0.16))',
-                    borderRadius: '6px',
-                    padding: '4px 8px',
-                  }}
-                >
-                  {st.assets.dflashModels.map(d => (
-                    <option key={d.path} value={d.path}>
-                      {d.name} ({d.sizeGib.toFixed(2)} GiB)
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <span className="small">{tr('If memory runs out with one GPU, try 32K.')}</span>
             ) : null}
             <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
               <input type="checkbox" checked={reasoningGuard} onChange={e => setReasoningGuard(e.target.checked)} />
-              <span>MuseReasoningGuard (reserve=384 · StopToAnswer + Repeat-8-gram)</span>
+              <span title="reserve=384 · StopToAnswer + Repeat-8-gram">MuseReasoningGuard</span>
             </label>
           </div>
-          {st.binKind === 'kfd' ? <span className="xs muted">KFD では LoRA は使用できません。</span> : st.assets.loras.length > 0 ? (
+          {st.binKind === 'kfd' ? <span className="xs muted">{tr('LoRA is unavailable with KFD.')}</span> : st.assets.loras.length > 0 ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
               <span className="xs muted">LoRA Adapters (check 1 or more to stack):</span>
               {st.assets.loras.map(l => {

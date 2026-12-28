@@ -13,8 +13,8 @@
 .monitor-state__reading { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px 18px; }
 .monitor-device-selectors { margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px; max-width: 100%; }
 .monitor-device-selectors .select { width: auto; max-width: 280px; min-height: 32px; height: 32px; font-size: 12px; }
-.monitor-metrics { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 16px; }
-.monitor-metric { min-width: 0; min-height: 172px; padding: 18px 20px; display: flex; flex-direction: column; gap: 16px; }
+.monitor-metrics { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; }
+.monitor-metric { min-width: 0; min-height: 160px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
 .monitor-metric .st-metric__label { flex-wrap: wrap; gap: 6px; font-size: 12px; }
 .monitor-metric .st-metric__label .st-icon { flex: none; }
 .monitor-metric__source { margin-left: auto; color: var(--st-ink-muted); font-size: var(--st-fs-xs); font-weight: 400; }
@@ -102,3 +102,79 @@
 .monitor-readings dd { margin: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
 @media (max-width: 1100px) { .monitor-readings dl { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 640px) { .monitor-readings { padding: 12px 16px; } .monitor-readings dl { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* State is the page heading. The view switch applies to the readings below. */
+.app .monitor-dashboard { gap: 16px; }
+.app .monitor-dashboard .monitor-state {
+  background: transparent;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  gap: 10px;
+}
+.monitor-dashboard .monitor-state h2 {
+  font-size: 23px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -.035em;
+}
+.monitor-state .st-badge { border-radius: 6px; font-size: 12px; }
+.monitor-dashboard .monitor-state__reading { font-size: 15px; color: var(--st-ink-muted); }
+.monitor-dashboard .monitor-state .st-progress { margin-top: 8px; height: 4px; }
+.monitor-section {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 20px;
+  padding-top: 6px;
+}
+.monitor-section .h4, .monitor-context-requests .h4 {
+  font-size: 18px;
+  margin: 0;
+  font-weight: 600;
+  letter-spacing: -.02em;
+}
+.monitor-section .st-tabs { margin-inline-start: auto; }
+.monitor-dashboard .monitor-metric {
+  --reading-color: var(--st-data);
+  --st-chart-decode: var(--reading-color);
+  --st-chart-prefill: var(--st-ink-muted);
+  container-type: inline-size;
+}
+.monitor-dashboard [data-metric='gpu'] { --reading-color: #4675e8; }
+.monitor-dashboard [data-metric='layers'] { --reading-color: #11a276; }
+.monitor-dashboard [data-metric='cpu'] { --reading-color: #9560df; }
+.monitor-metric .st-metric__label .st-icon { color: var(--reading-color); }
+.monitor-dashboard .st-metric__label { font-size: 14px; font-weight: 500; color: var(--st-ink-soft); }
+.monitor-dashboard .st-metric__value {
+  font-weight: 550;
+  letter-spacing: -.035em;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+.monitor-dashboard .st-metric__unit { font-weight: 400; letter-spacing: 0; font-size: 13px; }
+.monitor-dashboard .monitor-metric__sub { margin-top: 6px; font-size: 13px; }
+.monitor-dashboard .monitor-metric__source {
+  border-radius: 6px;
+  background: var(--st-surface-2);
+  padding: 2px 6px;
+}
+.monitor-dashboard .monitor-spark, .monitor-dashboard .monitor-spark > svg { height: 44px; }
+/* Dot the measured area, preserving the exact line on inspection. Gaps
+   remain empty and dual-series charts always retain both strokes. */
+@supports (mask-image: radial-gradient(black, transparent)) {
+  .monitor-metric:not([data-metric='gauge']) .monitor-spark:not(:hover,:focus) > svg:has(g) {
+    mask-image: radial-gradient(circle, black 1.9px, transparent 2.4px);
+    mask-size: 8px 8px;
+    mask-position: center bottom;
+  }
+  .monitor-metric:not([data-metric='gauge']) .monitor-spark:not(:hover,:focus) g path {
+    color: var(--reading-color);
+    opacity: .88;
+  }
+}
+@container (max-width: 205px) {
+  .monitor-metric .monitor-speed-values { flex-wrap: wrap; }
+  .monitor-metric .monitor-speed-values > div:last-child { text-align: start; }
+  .monitor-metric .monitor-metric__source { margin-left: 0; }
+}

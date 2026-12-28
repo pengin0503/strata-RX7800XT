@@ -1,6 +1,6 @@
 import { localeTag, tr } from '../lib/i18n';
 import { useMemo, useState } from 'react';
-import { Btn } from './ui';
+import { Btn, Icon } from './ui';
 import { useNative } from '../lib/native';
 import { go, useStore } from '../lib/store';
 import { tokens } from '../lib/format';
@@ -38,6 +38,7 @@ export function UsageDashboard({ loaded }: {
     const heatDays = calendarDays(heatStart, now);
     while (heatDays.length % 7)
         heatDays.push('');
+    const weeks = Math.max(1, heatDays.length / 7);
     const maxMessages = Math.max(1, ...[...usage.days.values()].map(d => safeNum(d.messages)));
     // Up to 90 columns. Longer ranges are grouped into consecutive date bins.
     const binSize = Math.max(1, Math.ceil(chartDays.length / 90));
@@ -75,11 +76,39 @@ export function UsageDashboard({ loaded }: {
                     setTab(next);
                     document.getElementById(`usage-tab-${next}`)?.focus();
                 }
-            }} onClick={() => setTab(v)}>{tr(v === 'overview' ? 'Overview' : 'Models')}</button>)}</div><div role="group" aria-label={tr("Usage period")}>{(['all', '30d', '7d'] as const).map(v => <button key={v} aria-pressed={period === v} onClick={() => setPeriod(v)}>{tr(v === 'all' ? 'All' : v)}</button>)}</div></div>
+            }} onClick={() => setTab(v)}><Icon name={v === 'overview' ? 'activity' : 'models'} size={16}/>{tr(v === 'overview' ? 'Overview' : 'Models')}</button>)}</div><div role="group" aria-label={tr("Usage period")}>{(['all', '30d', '7d'] as const).map(v => <button key={v} aria-pressed={period === v} onClick={() => setPeriod(v)}>{tr(v === 'all' ? 'All' : v)}</button>)}</div></div>
       <div id="usage-content" role="tabpanel" aria-labelledby={`usage-tab-${tab}`}>
-        {tab === 'overview' ? <><dl className="usage-stats">{[{ label: 'Sessions', value: safeNum(usage.sessions).toLocaleString(localeTag()) }, { label: 'Messages', value: safeNum(usage.messages).toLocaleString(localeTag()) }, { label: 'Total tokens', value: tokens(safeTotal) }, { label: 'Active days', value: safeNum(usage.activeDays).toLocaleString(localeTag()) }, { label: 'Peak hour', value: peak }, { label: 'Favorite model', value: label(usage.favorite) }].map(stat => <div key={stat.label}><dt>{tr(stat.label)}</dt><dd title={stat.value}>{stat.value}</dd></div>)}</dl>
-          <div className="usage-heatmap" style={{ gridTemplateColumns: `repeat(${Math.max(1, heatDays.length / 7)},minmax(0,1fr))` }} role="img" aria-label={tr("Daily message activity. {0} active days in this period.", [safeNum(usage.activeDays)])}>{heatDays.map((date, i) => { const n = safeNum(usage.days.get(date)?.messages); return <span key={date || `pad-${i}`} aria-hidden="true" data-level={!n ? 0 : Math.min(4, Math.ceil(n / maxMessages * 4))} data-empty={!date || undefined} title={date ? (chartDays[0] && date < chartDays[0] && period !== 'all' ? tr(`${dateLabel(date)}: outside selected period`) : tr(`${dateLabel(date)}: ${n} messages`)) : undefined}/>; })}</div>
-          <div className="usage-heatmap__legend"><span>{dateLabel(heatDays[0] ?? '')} – {dateLabel(chartDays.at(-1) ?? '')}</span><span>{tr("Less ")}<i data-level="0"/><i data-level="1"/><i data-level="2"/><i data-level="3"/><i data-level="4"/>{tr(" More")}</span></div>
+        {tab === 'overview' ? <><dl className="usage-stats">
+            <div><dt><Icon name="chat" size={17}/>{tr("Sessions")}</dt><dd>{safeNum(usage.sessions).toLocaleString(localeTag())}</dd></div>
+            <div><dt><Icon name="layers" size={17}/>{tr("Messages")}</dt><dd>{safeNum(usage.messages).toLocaleString(localeTag())}</dd></div>
+            <div><dt><Icon name="bolt" size={17}/>{tr("Total tokens")}</dt><dd>{tokens(safeTotal)}</dd></div>
+          </dl>
+          <div className="usage-activity" data-long={weeks > 30 || undefined}>
+            <div className="usage-calendar" style={{ maxWidth: weeks * 12 }}>
+              <div className="usage-heatmap" style={{
+                gridTemplateColumns: `repeat(${weeks},minmax(0,1fr))`,
+                aspectRatio: `${weeks} / 7`,
+              }} role="img" aria-label={tr("Daily message activity. {0} active days in this period.", [safeNum(usage.activeDays)])}>
+                {heatDays.map((date, i) => {
+                  const n = safeNum(usage.days.get(date)?.messages);
+                  const outside = chartDays[0] && date < chartDays[0] && period !== 'all';
+                  return <span key={date || `pad-${i}`} aria-hidden="true"
+                    data-level={!n ? 0 : Math.min(4, Math.ceil(n / maxMessages * 4))}
+                    data-empty={!date || undefined}
+                    title={date ? tr(outside ? `${dateLabel(date)}: outside selected period` : `${dateLabel(date)}: ${n} messages`) : undefined}/>;
+                })}
+              </div>
+              <div className="usage-heatmap__legend">
+                <span>{dateLabel(heatDays[0] ?? '')} – {dateLabel(chartDays.at(-1) ?? '')}</span>
+                <span>{tr('Fewer messages')}<i data-level="0"/><i data-level="1"/><i data-level="2"/><i data-level="3"/><i data-level="4"/>{tr('More messages')}</span>
+              </div>
+            </div>
+            <dl className="usage-details">
+              <div><dt>{tr("Active days")}</dt><dd>{safeNum(usage.activeDays).toLocaleString(localeTag())}</dd></div>
+              <div><dt>{tr("Peak hour")}</dt><dd>{peak}</dd></div>
+              <div><dt>{tr("Favorite model")}</dt><dd title={label(usage.favorite)}>{label(usage.favorite)}</dd></div>
+            </dl>
+          </div>
         </> : <>
           <svg className="usage-model-chart" viewBox="0 0 700 210" role="img" aria-label={tr("Reported token usage by model over time. {0} tokens.", [safeTotal.toLocaleString()])}>
             {(safeTotal ? [0, .5, 1] : [0]).map(f => <g key={f}><line x1="48" y1={175 - f * 145} x2="686" y2={175 - f * 145}/><text x="38" y={179 - f * 145} textAnchor="end">{tokens(Math.round(maxTokens * f))}</text></g>)}

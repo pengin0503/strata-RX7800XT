@@ -47,5 +47,18 @@
  "ui46": "この質問をスキップしてアシスタントを続行",
  "ui47": "スキップ中…",
  "ui48": "送信中…",
- "ui49": "続けるには上の質問に回答してください…"
+ "ui49": "続けるには上の質問に回答してください…",
+ "usageFewer": "少ない",
+ "usageMore": "多い",
+ "glimmerQuant": "量子化",
+ "glimmerGpu": "2枚目のGPU",
+ "glimmerDrafter": "ドラフトモデル",
+ "glimmerAuto": "自動 · {0}",
+ "glimmerStart": "Glimmerを起動（{0}K）",
+ "glimmerRecommended": "推奨",
+ "glimmerUpdating": "更新中・前回の計測値を表示",
+ "glimmerLong": "長文",
+ "glimmerFast": "高速",
+ "glimmerKfdLora": "KFD では LoRA は使用できません。",
+ "glimmerContextHint": "RX 単体でメモリが不足するときは 32K を選んでください。"
 }

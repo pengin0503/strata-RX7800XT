@@ -53,6 +53,7 @@ struct alignas(64) GttControlSlot {
     uint8_t  gpu_tree_parent[16]{};
     uint32_t gpu_tree_meta[4]{}; // [num_nodes, primary_len, has_tree_mask, injected node mask]
     glimmer::df2_hip::SuffixProposal suffix{};
+    uint32_t seq_park_done{0}; // SDMA only. ACE owns seq_ctx_done during generation.
 };
 static_assert(sizeof(GttControlSlot) <= 4096);
 static_assert(alignof(GttControlSlot) == 64);

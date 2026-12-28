@@ -13,7 +13,7 @@
 #include "kfd_hetero_2gpu.hpp"
 #include "kfd_http_server.hpp"
 #include "kfd_batch.hpp"
-#include "kfd_serve_prefix.hpp"
+#include "kfd_chat_park.hpp"
 
 #include "glimmer_config.hpp"
 #include "hip/glimmer_verify_w2_gfx1101.hpp"
@@ -770,6 +770,12 @@ int main(int argc, char** argv) {
     std::cerr << "[SKIP] Built without Linux KFD ioctl headers (CPU-only CI build)\n";
     return 0;
 #else
+
+    const auto park_mib = chat_park_mib(serve_mode ? std::getenv("STRATA_KFD_CHAT_CACHE_MIB") : nullptr);
+    if (!park_mib) {
+        std::cerr << "[FAIL] STRATA_KFD_CHAT_CACHE_MIB must be an integer in [0, 1024]\n";
+        return 1;
+    }
 
     // 1. Open RX 7800 XT directly via /dev/kfd (0 HIP, 0 ROCr)
     auto drv_res = KfdDriver::open();
@@ -3831,6 +3837,8 @@ int main(int argc, char** argv) {
         return out;
     };
 
+    KfdBuffer parked_kv{};
+    bool park_error = false;
     if (serve_mode) {
         g_serve_stop.store(false, std::memory_order_release);
         std::signal(SIGINT, handle_serve_signal);
@@ -3859,6 +3867,44 @@ int main(int argc, char** argv) {
         LiveSwaReuse retained{keep_swa ? static_cast<size_t>(swa_cap) : 0u,
                               static_cast<size_t>(draft_ring.window),
                               static_cast<size_t>(draft_ring.capacity)};
+        ParkedChat parked;
+        const auto& draft_kv = df2_engine.context_kv();
+        uint64_t park_limit = keep_swa && !hetero_on
+            ? std::min<uint64_t>(uint64_t{*park_mib} << 20, kv_slab->size + draft_kv.size) : 0;
+        if (*park_mib && !park_limit) {
+            std::cerr << "[KFD SERVE] Chat parking requires single-card FP16 row prefill and Tree16 or no draft\n";
+        }
+        uint32_t park_seq = 0;
+        const uint64_t park_fence = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_park_done);
+        auto transfer_chat = [&](bool restore, size_t tokens) -> ParkTransfer {
+            const auto plan = ChatParkPlan::build(layers, swa_kv_bytes, glob_kv_bytes,
+                                                   draft_kv.gpu_va, draft_kv.size, tokens);
+            if (!plan.bytes || plan.bytes > park_limit) return ParkTransfer::skip;
+            if (!parked_kv.size) {
+                // One reusable, GPU-addressable system RAM buffer. No file backing.
+                auto buf = drv.alloc_buffer(MemoryDomain::GttCoherent, park_limit, false);
+                if (!buf) {
+                    std::cerr << "[KFD SERVE] No GTT for chat history, disabling parking\n";
+                    park_limit = 0;
+                    return ParkTransfer::skip;
+                }
+                parked_kv = *buf;
+            }
+            const auto commands = plan.packets(parked_kv.gpu_va, parked_kv.size, restore,
+                                               park_fence, ++park_seq);
+            if (!commands) return ParkTransfer::error;
+            // All context projections were joined before the last generation
+            // returned. Drain dirty cache lines even on a prefill-only turn.
+            cq_ring.submit_release(fence_va, ++step_seq);
+            if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u))
+                return ParkTransfer::error;
+            sdma_ring.submit_dwords(commands->words.data(), commands->count);
+            if (!spin_wait_gtt_seq(&slot->seq_park_done, park_seq, 500'000'000u))
+                return ParkTransfer::error;
+            std::cout << "[KFD SERVE] " << (restore ? "restored" : "parked")
+                      << " tokens=" << tokens << " bytes=" << plan.bytes << "\n";
+            return ParkTransfer::done;
+        };
         double last_tok_s = 0.0;
         double last_accept_rate = 0.0;
 
@@ -3924,6 +3970,20 @@ int main(int argc, char** argv) {
             const int32_t eff_max_tokens = std::clamp(req_max_tokens, 1, std::max(1, avail_gen));
 
             auto decision = retained.plan(prefix_cache, req_ids);
+            double park_ms = 0;
+            if (park_limit) {
+                const auto start = std::chrono::steady_clock::now();
+                if (!parked.prepare(prefix_cache, retained, req_ids, decision, transfer_chat)) {
+                    // A timed-out DMA may still write into KV. Never run
+                    // another generation or recycle the buffer on this queue.
+                    std::cerr << "[FAIL] Chat KV transfer failed, stopping server\n";
+                    park_error = true;
+                    g_serve_stop.store(true, std::memory_order_release);
+                    return "error";
+                }
+                park_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start).count();
+            }
             if (cold && kv2b_cold_blocks > 0u && decision.lcp < prefix_cache.cached_tokens.size()) {
                 // Evicted cold global blocks cannot roll back mid-history; re-prefill cleanly from pos=0.
                 decision.reuse_len = 0u;
@@ -3936,6 +3996,7 @@ int main(int argc, char** argv) {
                                             /*verbose_cli=*/false, on_text_delta);
             if (!gen.ok) {
                 prefix_cache.invalidate(0u);
+                parked.clear();
                 if (cold) kv2b_cold_blocks = 0u;
                 return "error";
             }
@@ -3946,7 +4007,7 @@ int main(int argc, char** argv) {
             metrics.prompt_tokens = req_ids.size();
             metrics.completion_tokens = comp_n;
             metrics.cached_tokens = decision.reuse_len;
-            metrics.prefill_ms = gen.pre_ms;
+            metrics.prefill_ms = gen.pre_ms + park_ms;
             metrics.decode_ms = gen.dec_ms;
             metrics.df2_avg_accept = gen.avg_accept;
             last_tok_s = metrics.tok_per_s();
@@ -3955,7 +4016,7 @@ int main(int argc, char** argv) {
             std::cout << "[KFD SERVE] req#" << prefix_cache.total_requests
                       << " prompt=" << req_ids.size() << " (reused=" << decision.reuse_len
                       << ", " << decision.reason << ")"
-                      << " gen=" << comp_n << " prefill=" << gen.pre_ms << "ms"
+                      << " gen=" << comp_n << " prefill=" << metrics.prefill_ms << "ms"
                       << " decode=" << gen.dec_ms << "ms (" << last_tok_s << " tok/s"
                       << (dflash2_on ? (", accept=" + std::to_string(gen.avg_accept)) : "") << ")\n";
             return gen.stopped_eos ? "stop" : "length";
@@ -3966,7 +4027,7 @@ int main(int argc, char** argv) {
                   << " | ctx=" << ctx_len
                   << " | dflash2=" << df2_mode_str
                   << " | gpu2=" << (hetero_on ? (nv_gpu_name + " (" + std::to_string(hetero_plan.split_blocks) + "/78 blks)") : "off")
-                  << " | prefix-kv-reuse=on\n" << std::flush;
+                  << " | prefix-kv-reuse=on | chat-cache-limit=" << (park_limit >> 20) << " MiB\n" << std::flush;
         server.serve_loop(cb, g_serve_stop);
         server.close_listener();
         std::cout << "[KFD SERVE] Shutdown complete (requests=" << prefix_cache.total_requests
@@ -4175,14 +4236,15 @@ int main(int argc, char** argv) {
     if (pf_prof_ts_buf.size) drv.free_buffer(pf_prof_ts_buf);
     if (prof_ts_buf.size) drv.free_buffer(prof_ts_buf);
     if (tree32_mode && gtt_tree32_buf.size) drv.free_buffer(gtt_tree32_buf);
+    drv.destroy_queue(*sq_res);
+    if (parked_kv.size) drv.free_buffer(parked_kv);
     df2_engine.destroy();
 #ifdef STRATA_KFD_HAS_CUDA_SM86
     hetero_rt.destroy();
 #endif
-    drv.destroy_queue(*sq_res);
     drv.destroy_queue(*cq_res);
     arena.destroy(drv);
     reg.destroy(drv);
-    return 0;
+    return park_error ? 1 : 0;
 #endif
 }

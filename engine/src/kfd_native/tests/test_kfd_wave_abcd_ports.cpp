@@ -10,6 +10,7 @@
 #include "kfd_http_server.hpp"
 #include "kfd_batch.hpp"
 #include "kfd_serve_prefix.hpp"
+#include "kfd_chat_park.hpp"
 #include "kfd_model_contract.hpp"
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_sdma_pipeline.hpp"
@@ -1618,6 +1619,86 @@ void test_q8_0_tile16_soa_and_suffix_neural_agree() {
 //     /v1/models, OPTIONS CORS, /v1/chat/completions non-stream + stop + SSE stream,
 //     /v1/completions, and multi-turn PrefixKvCacheState strict-append reuse).
 void test_kfd_http_server_loopback_and_prefix_reuse() {
+    {
+        KFD_CHECK(chat_park_mib(nullptr) == 0 && chat_park_mib("0") == 0);
+        KFD_CHECK(chat_park_mib("576") == 576 && chat_park_mib("1024") == 1024);
+        for (auto bad : {"-1", "1G", "1025", "", "1.5"}) KFD_CHECK(!chat_park_mib(bad));
+        LiveSwaReuse::Cache cache;
+        LiveSwaReuse rings{2560, 2048, 2304};
+        ParkedChat parked;
+        const std::vector<int32_t> a(8192, 1), side(64, 2);
+        cache.record_turn_completion(a, {}, 0, 0);
+        rings.record(cache, 0, a.size(), a.size());
+        int saves = 0, restores = 0;
+        auto copy = [&](bool restore, size_t count) {
+            KFD_CHECK(count == a.size());
+            ++(restore ? restores : saves);
+            return ParkTransfer::done;
+        };
+        auto request = [&](const auto& ids) {
+            auto d = rings.plan(cache, ids);
+            KFD_CHECK(parked.prepare(cache, rings, ids, d, copy));
+            cache.record_turn_completion(ids, {}, d, 0);
+            rings.record(cache, d.reuse_len, ids.size(), ids.size());
+            return d;
+        };
+        KFD_CHECK(request(a).reuse_len == 8191);
+        KFD_CHECK(!saves && !restores);
+        KFD_CHECK(!request(side).hit && saves == 1);
+        auto other = side;
+        other.push_back(3);
+        KFD_CHECK(request(other).reuse_len == 64);
+        auto back = a;
+        back[8190] = 4;
+        const auto hit = request(back);
+        KFD_CHECK(hit.reuse_len == 8190 && hit.prefill_len == 2);
+        KFD_CHECK(std::string_view(hit.reason) == "parked_chat");
+        KFD_CHECK(cache.total_requests == 5 && cache.cached_tokens == back);
+        KFD_CHECK(restores == 1 && saves == 1);
+        auto d = rings.plan(cache, side);
+        KFD_CHECK(parked.prepare(cache, rings, side, d,
+            [](bool, size_t) { return ParkTransfer::skip; }));
+        KFD_CHECK(cache.cached_tokens == back);
+        KFD_CHECK(!parked.prepare(cache, rings, side, d,
+            [](bool, size_t) { return ParkTransfer::error; }));
+    }
+    {
+        // Use tiny ring buffers, with a larger stride for the global layers.
+        // Decode real SDMA packets and replay both directions on the CPU.
+        struct Layer { uint64_t k_cache, v_cache; };
+        std::array<Layer, 52> layers{};
+        constexpr size_t stride = 4096;
+        for (size_t i = 0; i < layers.size(); ++i)
+            layers[i] = {0x100000000ull + 2*i*stride, 0x100000000ull + (2*i+1)*stride};
+        constexpr uint64_t draft = 0x200000000ull, host = 0x300000000ull;
+        auto plan = ChatParkPlan::build(layers, 2048, stride, draft, 4096, 3);
+        KFD_CHECK(plan.bytes == 39*2*2048 + 13*2*1536 + 4096);
+        KFD_CHECK(!ChatParkPlan::build(layers, 2048, stride, draft, 4096, 9).bytes);
+        KFD_CHECK(!plan.packets(host, plan.bytes - 1, false, 0x8000, 9));
+        const auto save = plan.packets(host, plan.bytes, false, 0x8000, 9);
+        const auto restore = plan.packets(host, plan.bytes, true, 0x8000, 10);
+        KFD_CHECK(save && restore && save->count == 105 * 7 + 4);
+        std::vector<uint8_t> original(105*stride), gtt(plan.bytes), resumed(105*stride, 0);
+        for (size_t i = 0; i < original.size(); ++i) original[i] = uint8_t(1 + i%251);
+        uint64_t cursor = host;
+        for (size_t i = 0; i < 105; ++i) {
+            auto* src = save->words.data() + i*7;
+            auto* dst = restore->words.data() + i*7;
+            auto addr = [](const uint32_t* dw) { return dw[0] | (uint64_t{dw[1]} << 32); };
+            const auto gpu = i == 104 ? draft : layers[i/2].k_cache + (i%2)*stride;
+            const auto bytes = i == 104 ? 4096u : (i/2%4 == 3 ? 1536u : 2048u);
+            KFD_CHECK(src[0] == sdma6::OP_COPY && src[1]+1 == bytes && dst[1] == src[1]);
+            KFD_CHECK(addr(src+3) == gpu && addr(dst+5) == gpu);
+            KFD_CHECK(addr(src+5) == cursor && addr(dst+3) == cursor);
+            const auto off = i * stride;
+            std::memcpy(gtt.data() + (addr(src+5) - host), original.data() + off, bytes);
+            std::memcpy(resumed.data() + off, gtt.data() + (addr(dst+3) - host), bytes);
+            KFD_CHECK(std::memcmp(original.data()+off, resumed.data()+off, bytes) == 0);
+            if (bytes < stride) KFD_CHECK(resumed[off+bytes] == 0);
+            cursor += bytes;
+        }
+        KFD_CHECK(cursor == host + plan.bytes && restore->words[restore->count-1] == 10);
+    }
     {
         // Regenerate a complete answer after the long prompt has wrapped.
         LiveSwaReuse::Cache cache;

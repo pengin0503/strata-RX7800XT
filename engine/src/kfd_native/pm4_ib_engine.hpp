@@ -252,6 +252,14 @@ struct alignas(64) ComputeRing {
         push(static_cast<uint32_t>(ib.gpu_va >> 32));
         push((ib.size_dw & IB_SIZE_MASK) | IB_VALID);
 
+        submit_release(fence_va, fence_val, send_irq, int_ctxid, flush_gl2);
+    }
+
+    // A standalone release drains the shared GL2 after ACE has retired
+    // its last context projection and before SDMA touches either KV ring.
+    void submit_release(uint64_t fence_va, uint32_t fence_val, bool send_irq = false,
+                        uint32_t int_ctxid = 0u, bool flush_gl2 = true) noexcept {
+        auto push = [&](uint32_t w) noexcept { ring_dw[put_dw++ & ring_mask_dw] = w; };
         const uint32_t gcr = flush_gl2 ? REL_GCR_STEP_EXIT
                                        : (REL_GCR_GLV_INV | REL_GCR_GL1_INV);
         push(pkt3(OP_RELEASE_MEM, 7u, 0x00u));

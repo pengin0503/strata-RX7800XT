@@ -267,6 +267,16 @@ static void test_pm4_ib_and_sdma6_packets() {
     assert(ring_mem[0] == pm4::pkt3(pm4::OP_INDIRECT_BUFFER, 3u, 0x00u));
     assert((ring_mem[3] & pm4::IB_VALID) != 0u);
 
+    {
+        std::array<uint32_t, 64> barrier{};
+        volatile uint64_t write = 0, doorbell = 0;
+        pm4::ComputeRing compute{barrier.data(), 63u, &write, &doorbell};
+        compute.submit_release(0x300000000ull, 42u);
+        KFD_CHECK(write == 8 && doorbell == 8);
+        KFD_CHECK(std::equal(barrier.begin(), barrier.begin()+8, ring_mem.begin()+4));
+        KFD_CHECK((barrier[1] & pm4::REL_GCR_GL2_WB) && (barrier[1] & pm4::REL_GCR_GL2_INV));
+    }
+
     // A split-tap submission must fit in full, even when it straddles a wrap.
     volatile uint64_t read_dw = 6;
 #if STRATA_HAS_LINUX_KFD_IOCTL_H

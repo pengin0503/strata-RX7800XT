@@ -1033,6 +1033,7 @@ public:
         (void)*static_cast<const volatile int32_t*>(request_tiles_.data());
     }
 
+    [[nodiscard]] const KfdBuffer& context_kv() const noexcept { return kv_slab_; }
     [[nodiscard]] WindowKvPlan context_ring() const noexcept { return ring_; }
 
     // Synchronous L=1 context commit during M=1 prefill

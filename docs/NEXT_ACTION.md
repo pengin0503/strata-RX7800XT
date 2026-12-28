@@ -4,6 +4,9 @@
 
 ## 移植設計（2026-12-28・未実装、実機未測定）
 
+**[35件の適用条件・メモリ見積もり・実験順](research/RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md)** から番号別に参照できる。
+[同時に変えない項目と判定基準](research/RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md#gates) も確認する。
+
 [移植候補 01〜35 と出典](research/RX7800XT_GLIMMER_EXTERNAL_PORTS.md) · [既存設計 A〜D](superpowers/specs/2026-12-28-glimmer-engine-ports-design.md) · [追加設計 28〜35](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md)
 
 1. **38,401 入力の経路を確認**。[判定根拠](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#route) と [再現手順](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#measure) を参照。現行 KFD は圧縮時に `--profile-v16` を拒否する。68.91 ms の RotG4 への帰属は保留。

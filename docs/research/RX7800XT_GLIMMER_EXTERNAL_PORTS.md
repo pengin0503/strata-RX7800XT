@@ -4,6 +4,9 @@
 すべて Strata では未実装の候補または既存処理の別方式で、移植後の性能は未測定。
 リンクは調査時の公開ソースに固定した。番号は識別用。採用順は実機のボトルネックで決める。
 
+[35件の適用条件と実験設計](RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md) では、各案を現行コードと照合し、必要な容量、比較対象、採用を見送る条件を整理した。
+[長文](RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md#attention) · [投機生成](RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md#speculation) · [FFN・転送](RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md#compute) · [会話・起動](RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md#serving)
+
 ## 既存設計と優先順位
 
 [設計 A〜D](../superpowers/specs/2026-12-28-glimmer-engine-ports-design.md) を 01〜04 とする。

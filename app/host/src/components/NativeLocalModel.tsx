@@ -1,7 +1,7 @@
 import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import { Screen } from './layout';
-import { Btn, ErrorNotice, Icon, Select } from './ui';
+import { Btn, Icon, Select } from './ui';
 import { api } from '../lib/client';
 import { useImeKeys } from '../lib/ime-keys';
 import { parseLocation } from '../lib/router';
@@ -11,7 +11,7 @@ import { nativeCatalogModels, catalogVersionLabel } from '../lib/native-catalog'
 import { sizeGb } from '../lib/format';
 import { NativeProgress } from './NativeModels';
 import { ownFilesVision } from '../lib/own-files-vision';
-import { GlimmerLocalCard } from './GlimmerLocalCard';
+import { GlimmerLocalCard, LoadFailure, type LocalChoice } from './GlimmerLocalCard';
 
 import { cleanDisplayName, customTarget, suggestedDisplayName } from '../lib/custom-models';
 
@@ -30,7 +30,7 @@ interface DiscoveredItem {
 
 interface LinuxModelsPayload {
     ok: boolean;
-    models?: DiscoveredItem[];
+    pickerModels: LocalChoice[];
     items?: DiscoveredItem[];
 }
 
@@ -89,22 +89,14 @@ const OS_PROFILE_OPTIONS = [
     { value: 'ubuntu_2404_display', label: 'Ubuntu Display (15,360 MiB · dGPU出力)' },
 ];
 
-/** Supported local model file formats and families for Strata's local loader. */
-export const SUPPORTED_FAMILIES_TEXT = 'Choose a complete local .gguf, .strata, or .mix model file (or a folder containing one complete model, such as Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, HY-4 Flash, Inkling-2-Mini, or other local GGUF/Strata/Mix builds).';
-
-/** The words for why a folder of model files cannot be used: a sentence and what to do, the checker's own codes under Details. */
-export function problem(issues: string[]): { message: string; next: string } {
-    const safeIssues = Array.isArray(issues) ? issues : [];
-    const has = (re: RegExp) => safeIssues.some(i => re.test(i));
-    if (has(/multiple_model_groups/))
-        return { message: 'This folder holds more than one model.', next: 'Type the full path of the .gguf, .strata, or .mix file of the one you want, or choose a folder containing only that model.' };
-    if (has(/incomplete_or_invalid_shard_set/))
-        return { message: 'Some parts of this model are missing.', next: 'Put every part of one model (all the -0000N-of-0000M shard files) in one folder, then check again.' };
-    return { message: 'These files could not be checked.', next: 'Check that the path points to a readable, complete .gguf, .strata, or .mix file (or a folder with one complete model), then try again. The file named under Details says what is wrong with it.' };
+function modelName(m: LocalChoice) {
+    return m.name.replace(/(-00001-of-\d{5})?\.(gguf|strata|mix1?)$/i, '').replaceAll('-', ' ');
 }
 
-/** "Use local model files": choose the folder of a model you already have, or one .gguf, .strata, or .mix file, Strata checks it, and prepares and loads it without copying
- *  or downloading the model files. The same page layout and cards as the optimized models page. */
+function facts(m: LocalChoice) {
+    return [m.quant, (m.sizeBytes / 1024 ** 3).toFixed(2) + ' GiB', m.shards > 1 && m.shards + ' 分割'].filter(Boolean).join('  ·  ');
+}
+
 export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     const native = useNative(), ime = useImeKeys();
     const hostHardware = useStore(s => s.hardware);
@@ -138,32 +130,39 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     const [drafterPath, setDrafterPath] = useState<string>('');
     const [loadAfter, setLoadAfter] = useState<boolean>(true);
 
-    const discoveredModels = discoveredItems
-        .filter(i => i.kind === 'model' && !/^(?:mmproj|dense\.bin|experts\.bin|expert-profile|draft_vocab|ref_base)/i.test(i.name))
-        .sort((a, b) => {
-            const rank = (f: string) => (f === 'qwen4' ? 0 : f === 'glimmer' ? 1 : f === 'nemochonk' ? 2 : 3);
-            const r = rank(a.family) - rank(b.family);
-            return r !== 0 ? r : a.name.localeCompare(b.name);
-        });
+    const [models, setModels] = useState<LocalChoice[]>([]);
+    const [selected, setSelected] = useState<LocalChoice>();
+    const [choices, setChoices] = useState<LocalChoice[]>([]);
+    const [launching, setLaunching] = useState(false);
+    const [query, setQuery] = useState('');
+    const [engine, setEngine] = useState<LocalChoice['engine']>('native');
+    const discoverySeq = useRef(0);
+    const optionsPanel = useRef<HTMLDivElement>(null);
+    const rows = choices.length ? choices : models.filter(m => (m.name + ' ' + m.quant + ' ' + m.architecture).toLowerCase().includes(query.trim().toLowerCase()));
+    const locked = launching || !!active;
     const discoveredPles = discoveredItems.filter(i => i.kind === 'ple');
     const discoveredDrafters = discoveredItems.filter(i => i.kind === 'drafter');
 
     async function refreshDiscoveryAndPresets() {
+        const seq = ++discoverySeq.current;
         setDiscovering(true);
         try {
-            const [modelsRes, presetsRes] = await Promise.all([
-                api.get<LinuxModelsPayload>('/api/rx7800xt/linux-models').catch(() => null),
+            const [modelsRes, presetsRes, status] = await Promise.all([
+                api.get<LinuxModelsPayload>('/api/rx7800xt/linux-models?picker=1'),
                 api.get<OptimizedPresetsPayload>('/api/rx7800xt/optimized-presets').catch(() => null),
+                api.get<{ activeConfig?: { modelPath: string }; recommendedModel?: { path: string } }>('/api/glimmer/status').catch(() => null),
             ]);
-            if (!mountedRef.current) return;
+            if (!mountedRef.current || seq !== discoverySeq.current) return;
             if (modelsRes?.ok && Array.isArray(modelsRes.items)) {
                 setDiscoveredItems(modelsRes.items);
-                const firstPle = modelsRes.items.find(i => i.kind === 'ple' && /q8_0/i.test(i.name))
-                    ?? modelsRes.items.find(i => i.kind === 'ple');
-                const firstDrafter = modelsRes.items.find(i => i.kind === 'drafter' && /dflash2/i.test(i.name))
-                    ?? modelsRes.items.find(i => i.kind === 'drafter');
-                if (firstPle && !plePath) setPlePath(firstPle.path);
-                if (firstDrafter && !drafterPath) setDrafterPath(firstDrafter.path);
+                const list = modelsRes.pickerModels;
+                setModels(list);
+                if (!checkSeqRef.current) {
+                    const preferred = list.find(m => m.path === status?.activeConfig?.modelPath)
+                        ?? list.find(m => m.path === status?.recommendedModel?.path)
+                        ?? list.find(m => m.engine === 'glimmer');
+                    if (preferred) choose(preferred, false);
+                }
             }
             if (presetsRes?.ok && presetsRes.presets) {
                 setPresets(presetsRes.presets);
@@ -175,8 +174,10 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
                     setOsProfile(presetsRes.osProfile);
                 }
             }
+        } catch (e) {
+            if (mountedRef.current && seq === discoverySeq.current) setError(String(e));
         } finally {
-            if (mountedRef.current) setDiscovering(false);
+            if (mountedRef.current && seq === discoverySeq.current) setDiscovering(false);
         }
     }
 
@@ -204,7 +205,7 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
                 presetId: selectedPresetId,
                 osProfile,
                 paths: {
-                    ...(typed.trim() ? { model: typed.trim() } : {}),
+                    ...(checked?.path ? { model: checked.path } : {}),
                     ...(plePath ? { ple: plePath } : {}),
                     ...(drafterPath ? { drafter: drafterPath } : {}),
                 },
@@ -235,16 +236,56 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     const usable = !!checked?.preview && !!selection && !hasStructuralFileError;
     const version = selection ? nativeCatalogModels(native?.catalog?.families ?? []).flatMap(f => f.sizes).find(s => s.sourceFamily === selection.family && s.model === selection.model) : undefined;
     const family = selection ? nativeCatalogModels(native?.catalog?.families ?? []).find(f => f.sizes.some(s => s.sourceFamily === selection.family && s.model === selection.model)) : undefined;
-    async function check(path: string) {
+    function choose(model: LocalChoice, scroll = true) {
+        ++checkSeqRef.current;
+        setPending(false);
+        setChecked(null);
+        setError('');
+        setJobId('');
+        setSelected(model);
+        setTyped(model.path);
+        setEngine(model.engine);
+        setPresetNotice('');
+        setDrafterPath('');
+        setPlePath('');
+        if (model.engine === 'native') void check(model.path, true);
+        if (scroll && window.matchMedia('(max-width: 900px)').matches)
+            requestAnimationFrame(() => optionsPanel.current?.scrollIntoView({ block: 'start' }));
+    }
+
+    async function check(path: string, useNative = false) {
         const seq = ++checkSeqRef.current;
         setPending(true);
         setError('');
         setChecked(null);
+        if (!useNative) {
+            setSelected(undefined);
+            setJobId('');
+        }
         try {
-            const result = await api.post<Preview & { cancelled?: boolean }>('/api/native/local/preview', { path });
+            const result = await api.post<Preview & { cancelled?: boolean; localModel?: LocalChoice; choices?: LocalChoice[] }>(
+                '/api/native/local/preview', { path, native: useNative });
             if (!mountedRef.current || seq !== checkSeqRef.current)
                 return;
             if (!result?.cancelled) {
+                if (!useNative) {
+                    setChoices(result.choices ?? []);
+                    if (result.choices) {
+                        setSelected(undefined);
+                        setTyped(result.path);
+                        return;
+                    }
+                    if (result.localModel) {
+                        const model = result.localModel;
+                        setModels(prev => prev.some(m => m.path === model.path) ? prev : [model, ...prev]);
+                        choose(model);
+                        return;
+                    }
+                    setSelected(undefined);
+                    setEngine('native');
+                    setPlePath('');
+                    setDrafterPath('');
+                }
                 setChecked(result);
                 setTyped(result.path);
                 setLabel(suggestedDisplayName(result.preview?.candidate_selection?.suggested_label, result.path));
@@ -285,7 +326,7 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
                     gguf_dir: localTarget,
                     ...(isCustom ? { custom_label: customName } : {}),
                     ...(ownDataFolder && !isCustom ? { data_dir: ownDataFolder } : {}),
-                    context: isInkling ? Math.min(contextLen, 32768) : contextLen,
+                    context: contextLen,
                     vision: visionChoice === 'auto'
                         ? ownFilesVision(checked.preview.projectors, native?.visionReader, native?.installed?.models, selection.family)
                         : visionChoice,
@@ -310,7 +351,7 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
                 setPending(false);
         }
     }
-    const found = checked ? problem(checked.preview?.issues ?? []) : null;
+
     const totalBytes = typeof checked?.preview?.total_bytes === 'number' && Number.isFinite(checked.preview.total_bytes) && checked.preview.total_bytes >= 0 ? checked.preview.total_bytes : 0;
     const fileCount = typeof checked?.preview?.file_count === 'number' && Number.isFinite(checked.preview.file_count) && checked.preview.file_count >= 0 ? checked.preview.file_count : 0;
     const ramGb = typeof native?.hardware?.ram_gb === 'number' && Number.isFinite(native.hardware.ram_gb) && native.hardware.ram_gb > 0
@@ -336,11 +377,25 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
         : null;
     const presetList = Object.values(presets);
     return <Screen plainHeader title={tr("Models")} actions={<Btn onClick={onBack}>{tr("Back")}</Btn>}>
-  <div className="native-model-layout">
-   <div className="stack stack--lg">
-    <section className="st-card native-choice"><h2 className="h3">{tr("Use local model files (.gguf, .strata, or .mix)…")}</h2>
-     <p className="small muted">{tr("Already have a local model on this computer, such as a fine-tune, merge, or quantization? Choose the folder that holds its files, or one of its .gguf, .strata, or .mix files. Strata checks them, prepares the model and loads it. Nothing is copied or downloaded, and your files are never changed.")}</p>
-     <label className="input-field"><span>{tr("Folder with the model files, or one .gguf, .strata, or .mix file")}</span><input className="st-input" value={typed} placeholder={tr("Full path to the folder or the file")} spellCheck={false} onChange={e => setTyped(e.target.value)} {...ime.events} onKeyDown={e => {
+  <div className="local-picker">
+   <div className="st-card local-panel local-library">
+    <div className="local-line">
+     <h2 className="h3">{choices.length ? 'フォルダー内のモデル' : 'ローカルモデル'} <span className="muted small">{rows.length}</span></h2>
+     {choices.length ? <Btn size="sm" onClick={() => { setChoices([]); setQuery(''); }}>一覧に戻る</Btn> :
+       <Btn size="sm" disabled={discovering || locked} onClick={() => void refreshDiscoveryAndPresets()}>{discovering ? '検索中…' : '再スキャン'}</Btn>}
+    </div>
+    {!choices.length && <input className="st-input" type="search" aria-label="モデルを検索" value={query} placeholder="モデル名や量子化で検索" onChange={e => setQuery(e.target.value)}/>}
+    <div className="local-list">
+     {rows.map(m => <button type="button" key={m.path} title={m.path} disabled={locked}
+       className="local-row" aria-pressed={selected?.path === m.path} onClick={() => choose(m)}>
+       <span className="local-radio"/><span><strong>{modelName(m)}</strong>
+       <span className="small muted">{facts(m)}</span></span>
+       <span className="local-format">{m.engine === 'native' ? 'Strata' : m.engine === 'glimmer' ? 'Glimmer' : 'GGUF'}</span>
+     </button>)}
+     {!rows.length && <p className="muted small">{discovering ? '検索中…' : '該当するモデルがありません'}</p>}
+    </div>
+    <details className="local-path"><summary>パスまたはフォルダーから選択</summary>
+     <label className="input-field"><span>ファイルまたはフォルダーのパス</span><input className="st-input" value={typed} placeholder={tr("Full path to the folder or the file")} spellCheck={false} disabled={locked || pending} onChange={e => setTyped(e.target.value)} {...ime.events} onKeyDown={e => {
          if (ime.owns(e) || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process') {
              if (e.key === 'Enter' || e.key === 'Escape') {
                  e.preventDefault();
@@ -350,51 +405,33 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
          }
          if (e.key === 'Enter' && typed.trim()) void check(typed);
      }}/></label>
-     <div className="native-settings-actions"><Btn icon="folder" disabled={pending || !!active} onClick={() => void check('')}>{tr("Choose folder")}</Btn><Btn disabled={pending || !typed.trim() || !!active} onClick={() => void check(typed)}>{tr(pending && !jobId ? 'Checking…' : 'Check files')}</Btn></div>
-    </section>
-
-    <section className="st-card native-choice" aria-label="検出済みローカルモデル">
-     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-      <h2 className="h4" style={{ margin: 0 }}>このPCで検出されたローカルモデル</h2>
-      <Btn size="sm" variant="secondary" disabled={discovering} onClick={() => void refreshDiscoveryAndPresets()}>
-       {discovering ? 'スキャン中…' : '再スキャン'}
-      </Btn>
-     </div>
-     {discoveredModels.length > 0 ? (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-       {discoveredModels.map(m => {
-         const gib = typeof m.sizeBytes === 'number' && m.sizeBytes > 0 ? `${(m.sizeBytes / (1024 ** 3)).toFixed(2)} GiB` : '';
-         const isSelected = typed === m.path;
-         return (
-          <div key={m.path} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', padding: '8px 10px', borderRadius: '8px', border: isSelected ? '1px solid var(--st-accent, #5b8cff)' : '1px solid var(--st-border, rgba(255,255,255,0.12))', background: isSelected ? 'rgba(91,140,255,0.08)' : 'transparent' }}>
-           <div style={{ minWidth: 0, flex: 1 }}>
-            <div className="small" style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.name}</div>
-            <div className="xs muted" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.family.toUpperCase()}{gib ? ` · ${gib}` : ''} · {m.path}</div>
-           </div>
-           <Btn size="sm" variant={isSelected ? 'primary' : 'secondary'} disabled={pending || !!active} onClick={() => {
-             setTyped(m.path);
-             if (m.recommendedPresetId && presets[m.recommendedPresetId]) {
-               selectPresetLocal(m.recommendedPresetId);
-             }
-             void check(m.path);
-           }}>選択して確認</Btn>
-          </div>
-         );
-       })}
-      </div>
-     ) : (
-      <p className="xs muted" style={{ margin: 0 }}>
-       ~/models や ~/muse-glimmer-1.5 配下の .gguf / .strata / .mix ファイルを自動検出します。
-      </p>
-     )}
-    </section>
-
-    <section className="st-card native-choice" aria-label="モデル読み込み・RX 7800 XT 最適化オプション">
-     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-      <h2 className="h4" style={{ margin: 0 }}>読み込み設定・RX 7800 XT 最適化オプション</h2>
-      {activePresetId ? <span className="xs muted">適用中: {activePresetId}</span> : null}
-     </div>
-
+     <div className="native-settings-actions"><Btn icon="folder" disabled={pending || locked} onClick={() => void check('')}>{tr("Choose folder")}</Btn><Btn disabled={pending || !typed.trim() || locked} onClick={() => void check(typed)}>{pending ? '確認中…' : '選択'}</Btn></div>
+    </details>
+   </div>
+   <div className="local-options" ref={optionsPanel}>
+    {selected && <section className="st-card local-panel">
+     <h2 className="h4">{modelName(selected)}</h2>
+     <p className="small muted">{facts(selected)}</p>
+     <details><summary>ファイルの場所</summary><p className="small">{selected.path}</p></details>
+     {selected.engine !== 'native' && <label className="input-field"><span>推論エンジン</span>
+      <Select ariaLabel="推論エンジン" disabled={locked} value={engine}
+       options={[...(selected.engine === 'glimmer' ? [{value:'glimmer',label:'Glimmer · KFD / HIP'}] : []),
+          {value:'llama',label:'llama-server · ローカル'}, {value:'native',label:'Strata · モデルを準備'}]}
+       onChange={v => {
+          ++checkSeqRef.current;
+          setEngine(v as LocalChoice['engine']);
+          setChecked(null);
+          setPending(false);
+          setError('');
+          if (v === 'native') void check(selected.path, true);
+       }}/>
+     </label>}
+    </section>}
+    {selected && engine !== 'native' && <GlimmerLocalCard key={selected.path + engine} selected={{...selected, engine}} onBusy={setLaunching}/>}
+    {!selected && !checked && !error && <p role="status" className="small muted">{pending ? 'ファイルを確認中…' : 'モデルを選ぶと、ここに読み込み設定が表示されます。'}</p>}
+    {usable && !launchOnly && <details className="st-card local-panel native-choice">
+     <summary>Strata の読み込み設定と最適化</summary>
+     {activePresetId && <small>適用中　{activePresetId}</small>}
      {presetList.length > 0 ? (
       <label className="input-field">
        <span>1-Click 最適化プリセット</span>
@@ -468,10 +505,7 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
       </Btn>
      </div>
      {presetNotice ? <p className="xs" style={{ margin: 0, color: 'var(--st-ok, #34c759)' }}>{presetNotice}</p> : null}
-    </section>
-
-    <GlimmerLocalCard />
-
+    </details>}
     {tr(checked ? <section className="st-card native-choice">{tr(usable ? <>
       <h2 className="h3">{tr(selection?.family_title ?? family?.title ?? 'Model found')}{tr(isCustom ? <> <span className="version-tag">{tr("Custom")}</span></> : null)}</h2>
       <p><strong>{tr(isCustom ? 'Custom build' : version ? catalogVersionLabel(version) : selection?.model ?? '')}</strong> · {tr(isCustom ? (version ? `${tr('Closest build:')} ${catalogVersionLabel(version)}` : selection?.model ?? '') : selection?.model ?? '')}</p>
@@ -489,19 +523,17 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
           }
       }}/><small className="muted">{tr("This is how the model is listed in Strata. Your files stay where they are.")}</small></label> : null)}
       <p className="small muted">{tr("{0} files · {1}", [fileCount, sizeGb(totalBytes / 1024 ** 3)])} · {Math.round(contextLen / 1024)}K · KV: {kvFormat} · ドラフター: {drafting}</p>
-      {tr(checked.preview?.messages?.map(m => <p className="small muted" key={m}>{tr(m)}</p>))}
+      {launchOnly && <LoadFailure detail={(checked.preview.messages ?? []).join('\n')}/>}
       {launchOnly ? null : <div className="native-model-actions"><Btn variant="primary" icon="models" disabled={pending || !!active || (isCustom && !cleanDisplayName(label))} onClick={() => void prepare()}>{tr(pending ? 'Checking…' : 'Prepare and load')}</Btn></div>}
      </> : <>
-      <h2 className="h3">{tr(found!.message)}</h2>
-      <p className="small muted">{tr(found!.next)}</p>
-      {tr(checked.preview?.plain_issues?.map(m => <p className="small muted" key={m}>{tr(m)}</p>))}
-      {tr(checked.preview?.messages?.map(m => <p className="small muted" key={m}>{tr(m)}</p>))}
-      {tr((checked.preview?.issues ?? []).length ? <details><summary className="small">{tr("Details")}</summary><pre className="small muted error-detail-text">{(checked.preview?.issues ?? []).join(String.fromCharCode(10))}</pre></details> : null)}
+      <LoadFailure detail={[...new Set([...previewIssues, ...(checked.preview?.messages ?? [])])].join('\n') || checked.path}/>
      </>)}</section> : null)}
-    {tr(active ? <NativeProgress job={active}/> : job?.state === 'error' ? <ErrorNotice message={job.error ?? job.summary} detail={job.details}/> : job?.state === 'done' ? <p className="small" role="status"><Icon name="check" size={15}/> {tr(job.summary)}</p> : null)}
-    {tr(error ? <ErrorNotice message={error}/> : null)}
+    {active ? <NativeProgress job={active}/> : job?.state === 'error' ? <LoadFailure detail={[job.error ?? job.summary, job.details].join('\n')}/> : job?.state === 'done' ? <p className="small" role="status"><Icon name="check" size={15}/> {tr(job.summary)}</p> : null}
+    {error && <LoadFailure detail={error}/>}
+    <details className="st-card local-panel"><summary>このコンピューター　{ramGb} GB RAM</summary>
+{combinedVramGb ? <p className="small"><strong>異種 2GPU 合計 VRAM: {combinedVramGb} GB</strong></p> : null}{tr(gpus.length ? gpus.map(g => <p className="small" key={g.index}>{tr(g.name)} · {tr(typeof g.vram_gb === 'number' && Number.isFinite(g.vram_gb) ? g.vram_gb : '—')}{tr(" GB")}</p>) : null)}
+    </details>
    </div>
-   <aside className="stack stack--lg"><section className="st-card"><h2 className="h4">{tr("This computer")}</h2><p>{tr(ramGb)}{tr(" GB RAM")}</p>{combinedVramGb ? <p className="small"><strong>異種 2GPU 合計 VRAM: {combinedVramGb} GB</strong></p> : null}{tr(gpus.length ? gpus.map(g => <p className="small" key={g.index}>{tr(g.name)} · {tr(typeof g.vram_gb === 'number' && Number.isFinite(g.vram_gb) ? g.vram_gb : '—')}{tr(" GB")}</p>) : null)}</section></aside>
   </div>
  </Screen>;
 }

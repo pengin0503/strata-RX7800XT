@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const SUPPORTED_EXTENSIONS = new Set([".gguf", ".strata", ".mix1", ".bin", ".df2p"]);
+const SUPPORTED_EXTENSIONS = new Set([".gguf", ".strata", ".mix", ".mix1", ".bin", ".df2p"]);
 
 const COMMON_LINUX_MOUNT_DIRS = Object.freeze([
   "/mnt/k-drive/Models",
@@ -96,6 +96,7 @@ export function getDefaultLinuxModelDirs({ env = process.env, homedir = os.homed
     }
   }
 
+  if (safeEnv.STRATA_GLIMMER_MODEL_DIR) candidates.push(expandHome(safeEnv.STRATA_GLIMMER_MODEL_DIR, safeHome));
   candidates.push(
     path.join(safeHome, "models"),
     path.join(safeHome, "muse-glimmer-1.5"),

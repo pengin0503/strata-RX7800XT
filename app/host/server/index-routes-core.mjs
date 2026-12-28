@@ -29,6 +29,8 @@ import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.m
 import { fileResponseHeaders } from './chat-files.mjs';
 import { InvalidJsonError, PayloadTooLargeError, error, json, readRaw, sameSecret } from './util.mjs';
 import { isPathInsideRoot, readJsonObject, safeDecodeURIComponent, safeParseJsonObject } from './index-static.mjs';
+import { previewDesktopModel } from './desktop-model-picker.mjs';
+import { modelLoadLog } from './model-load-log.mjs';
 import { createGlimmerLauncher } from './glimmer-launcher.mjs';
 
 const READ_ONLY_METHODS = new Set(['GET', 'OPTIONS']);
@@ -113,7 +115,7 @@ export function createCoreApiRoutes(ctx) {
     shutdown,
     state,
   } = ctx;
-  const glimmerLauncher = createGlimmerLauncher({ rootDir: typeof ROOT === 'string' && ROOT ? resolve(ROOT, '..', '..') : process.cwd(), modelProviders });
+  const glimmerLauncher = createGlimmerLauncher({ dataDir: store?.DATA_DIR, rootDir: typeof ROOT === 'string' && ROOT ? resolve(ROOT, '..', '..') : process.cwd(), modelProviders });
 
   const resolvedDefaultWorkspace = resolve(WORKSPACE);
 
@@ -216,11 +218,25 @@ export function createCoreApiRoutes(ctx) {
     }],
     ['POST /api/native/local/preview', async (req, res) => {
       /* "Use a local GGUF": pick (or type) the folder or file (.gguf / .strata), and Control says what is in it. Nothing is copied or changed. */
-      const typed = await typedFolder((await readJsonObject(req)).path, { isAbsolute, fileType: LOCAL_MODEL_EXT_RE });
-      const picked = typed ? { path: typed } : await chooseFolder('Choose the folder that holds your GGUF files');
-      if (picked.unavailable) { const u = chooserUnavailable(picked); return error(res, 501, u.message, { code: u.code }); }
-      if (picked.cancelled) return json(res, 200, { cancelled: true });
-      return json(res, 200, { path: picked.path, preview: await native.localPreview(picked.path) });
+      const body = await readJsonObject(req);
+      let target = body.path;
+      try {
+        const typed = await typedFolder(body.path, { isAbsolute, fileType: LOCAL_MODEL_EXT_RE });
+        const picked = typed ? { path: typed } : await chooseFolder('Choose the folder that holds your GGUF files');
+        if (picked.unavailable) { const u = chooserUnavailable(picked); return error(res, 501, u.message, { code: u.code }); }
+        if (picked.cancelled) return json(res, 200, { cancelled: true });
+        target = picked.path;
+        const inspect = file => native.localPreview(file);
+        const result = body.native === true
+          ? { path: picked.path, preview: await inspect(picked.path) }
+          : await previewDesktopModel(picked.path, inspect);
+        const issues = result.preview?.issues;
+        if (issues?.length) modelLoadLog(store?.DATA_DIR, 'preview', picked.path, issues.join('\n'));
+        return json(res, 200, result);
+      } catch (err) {
+        modelLoadLog(store?.DATA_DIR, 'preview', target, err);
+        throw err;
+      }
     }],
     ['GET /api/native/benchmark', (_req, res) => json(res, 200, native.benchmarkReport())],
     /* The auto-tuner's saved tunings (Strata Control's presets, shared with the Terminal). Starting a tune or a re-check is POST /api/native/operations with kind autotune / recheck. */

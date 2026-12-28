@@ -47,11 +47,9 @@ export function browseLocalModels(input) {
   return { directory, parent: dirname(directory) === directory ? null : dirname(directory), entries: entries.slice(0, 1000), truncated: entries.length > 1000 };
 }
 
-export function inspectLocalModel(input) {
-  let file = fullPath(input);
+// A launcher needs the actual shard set, independent of Strata memory estimation.
+export function inspectGgufSet(file) {
   const ext = extname(file).toLowerCase();
-  if (ext === '.strata') return inspectStrataFile(file);
-  if (ext === '.mix' || ext === '.mix1') return inspectMixFile(file);
   if (ext !== '.gguf') throw new Error('Select a .strata, .mix, .mix1, or .gguf model file. Folders and adapters cannot be loaded as a chat model.');
   if (/^mmproj/i.test(basename(file))) throw new Error('This is a picture reader (mmproj), not a model. Choose the model’s own .gguf file; a model that reads pictures needs its reader in the same folder.');
   if (!statSync(file).isFile()) throw new Error('Select the model’s .gguf file, rather than its folder.');
@@ -75,24 +73,6 @@ export function inspectLocalModel(input) {
   const rawArch = m['general.architecture'];
   const arch = typeof rawArch === 'string' && rawArch.trim() ? rawArch.trim() : 'custom';
   if (m['general.type'] && m['general.type'] !== 'model') throw new Error('This is an adapter or auxiliary file. Choose the full model GGUF.');
-  const hasTokenizer = Boolean(m['tokenizer.ggml.model'] && m['tokenizer.ggml.tokens']?.count);
-  const integer = (key, min, max, fallback) => {
-    const value = m[key];
-    if (value === undefined && fallback !== undefined) return fallback;
-    if (!Number.isInteger(value) || value < min || value > max) throw new Error(`Missing or invalid ${key} metadata. This model cannot be configured safely.`);
-    return value;
-  };
-  const context = integer(`${arch}.context_length`, 1024, 100_000_000, 32768);
-  const layers = integer(`${arch}.block_count`, 1, 4096, 1);
-  const embedding = integer(`${arch}.embedding_length`, 1, 1_000_000, 1024);
-  const heads = integer(`${arch}.attention.head_count`, 1, 8192, 8);
-  const kvHeads = m[`${arch}.attention.head_count_kv`] ?? heads;
-  const keyLength = m[`${arch}.attention.key_length`] ?? Math.max(1, Math.floor(embedding / heads));
-  const valueLength = m[`${arch}.attention.value_length`] ?? keyLength;
-  const experts = m[`${arch}.expert_count`] ?? 0;
-  if (![kvHeads, keyLength, valueLength].every(n => Number.isInteger(n) && n >= 1 && n <= 1_000_000) || !Number.isInteger(experts) || experts < 0 || experts > 100_000) {
-    throw new Error('This model has invalid attention or expert metadata.');
-  }
   const count = m['split.count'] ?? 1;
   if (!Number.isInteger(count) || count < 1 || count > 256) throw new Error('This split model has an unsupported number of shards.');
   const shardDir = dirname(file);
@@ -126,6 +106,32 @@ export function inspectLocalModel(input) {
   const bytes = files.reduce((sum, f) => sum + f.bytes, 0);
   const name = clean(m['general.name']) || basename(file).replace(/-00001-of-\d{5}/, '').replace(/\.gguf$/i, '');
   const quant = QUANTS[m['general.file_type']] ?? 'GGUF';
+  return { file, arch, m, count, files, names, parameters, bytes, name, quant };
+}
+
+export function inspectLocalModel(input) {
+  const filePath = fullPath(input);
+  if (/\.strata$/i.test(filePath)) return inspectStrataFile(filePath);
+  if (/\.mix1?$/i.test(filePath)) return inspectMixFile(filePath);
+  const { file, arch, m, count, files, names, parameters, bytes, name, quant } = inspectGgufSet(filePath);
+  const hasTokenizer = Boolean(m['tokenizer.ggml.model'] && m['tokenizer.ggml.tokens']?.count);
+  const integer = (key, min, max, fallback) => {
+    const value = m[key];
+    if (value === undefined && fallback !== undefined) return fallback;
+    if (!Number.isInteger(value) || value < min || value > max) throw new Error(`Missing or invalid ${key} metadata. This model cannot be configured safely.`);
+    return value;
+  };
+  const context = integer(`${arch}.context_length`, 1024, 100_000_000, 32768);
+  const layers = integer(`${arch}.block_count`, 1, 4096, 1);
+  const embedding = integer(`${arch}.embedding_length`, 1, 1_000_000, 1024);
+  const heads = integer(`${arch}.attention.head_count`, 1, 8192, 8);
+  const kvHeads = m[`${arch}.attention.head_count_kv`] ?? heads;
+  const keyLength = m[`${arch}.attention.key_length`] ?? Math.max(1, Math.floor(embedding / heads));
+  const valueLength = m[`${arch}.attention.value_length`] ?? keyLength;
+  const experts = m[`${arch}.expert_count`] ?? 0;
+  if (![kvHeads, keyLength, valueLength].every(n => Number.isInteger(n) && n >= 1 && n <= 1_000_000) || !Number.isInteger(experts) || experts < 0 || experts > 100_000) {
+    throw new Error('This model has invalid attention or expert metadata.');
+  }
   const id = `local-${createHash('sha256').update(file).digest('hex').slice(0, 24)}`;
   const gb = bytes / 1024 ** 3;
   const local = { path: file, files, architecture: arch, hasChatTemplate: !!m['tokenizer.chat_template'], contextLength: context, shards: count, metadataSignature: createHash('sha256').update(JSON.stringify(m)).digest('hex') };

@@ -4,6 +4,9 @@
  * the running OpenAI-compatible SSE endpoint into `modelProviders`.
  */
 import { kfdVramCapEnv } from './rx7800xt/vram-budget.mjs';
+import { createServer } from 'node:net';
+import { createHash } from 'node:crypto';
+import { modelLoadLog } from './model-load-log.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -316,7 +319,26 @@ export function discoverGlimmerAssets(modelDir) {
 
 const discoverAssets = discoverGlimmerAssets;
 
-export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
+function findLlamaServer() {
+  if (process.env.STRATA_LLAMA_SERVER_BIN) return resolve(process.env.STRATA_LLAMA_SERVER_BIN);
+  const bins = [join(homedir(), 'llama.cpp/build/bin/llama-server'),
+    ...(process.env.PATH || '').split(':').filter(p => p.startsWith('/')).map(p => join(p, 'llama-server'))];
+  return bins.find(p => existsSync(p)) ?? bins[0];
+}
+
+function checkPort(port) {
+  return new Promise((resolvePort, reject) => {
+    const server = createServer();
+    server.once('error', reject);
+    server.listen(port, DEFAULT_HOST, () => {
+      const bound = server.address().port;
+      server.close(() => resolvePort(bound));
+    });
+  });
+}
+
+// One owner of the local inference process, across KFD, HIP and llama.cpp.
+export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaBin = findLlamaServer() } = {}) {
   const repoRoot = resolve(rootDir || join(process.cwd(), '..', '..'));
   let child = null;
   let starting = null;
@@ -332,12 +354,18 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     const t = setTimeout(() => ctrl.abort(), 1500);
     t.unref?.();
     try {
-      const res = await fetch(`${baseUrlOf(port)}/v1/status`, { signal: ctrl.signal });
+      const config = activeConfig;
+      const llama = config?.backend === 'llama';
+      const res = await fetch(`${baseUrlOf(port)}/v1/${llama ? 'models' : 'status'}`, { signal: ctrl.signal, redirect: 'error' });
       if (!res.ok) {
         await res.body?.cancel?.().catch(() => {});
         return null;
       }
-      return await res.json();
+      const data = await res.json();
+      if (!llama) return data;
+      if (!data.data?.some(m => m.id === config.alias)) return null;
+      return { status: 'ok', backend: 'llama-server', model: basename(config.modelPath),
+        model_path: config.modelPath, max_ctx: config.ctx, dflash2: false, loras: [] };
     } catch {
       return null;
     } finally {
@@ -350,33 +378,39 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     try {
       const { connections } = modelProviders.list();
       const targetUrl = `${baseUrlOf(port)}/v1`;
-      const existing = connections.find(
+      const llama = live.backend === 'llama-server';
+      const modelId = llama ? activeConfig.alias : 'muse-glimmer-1.5-30b';
+      const existing = llama ? connections.find(c => c.kind === 'custom' && c.baseUrl === targetUrl &&
+        c.models.length === 1 && c.models[0].id.startsWith('strata-local-') && !c.apiKeySet) : connections.find(
         c => c.provider === 'strata-glimmer' && c.baseUrl === targetUrl,
       );
       const contextMax = live.max_ctx || ctx;
       const label = [live.model || 'Muse Glimmer 1.5-30B',
         live.dflash2 && 'DFlash-2', Math.round(contextMax / 1024) + 'K'].filter(Boolean).join(' · ');
-      modelProviders.save({
+      const saved = modelProviders.save({
         ...(existing ? { id: existing.id } : {}),
-        kind: 'provider',
-        provider: 'strata-glimmer',
-        name: 'Muse Glimmer 1.5-30B (Local RX 7800 XT)',
+        kind: llama ? 'custom' : 'provider',
+        provider: llama ? null : 'strata-glimmer',
+        name: llama ? 'Strata · llama-server' : 'Muse Glimmer 1.5-30B (Local RX 7800 XT)',
         baseUrl: targetUrl,
         protocol: 'openai-chat',
         apiKey: '',
         models: [
           {
-            id: 'muse-glimmer-1.5-30b',
+            id: modelId,
             name: label,
             contextMax,
-            maxOutput: 8192,
+            maxOutput: Math.min(8192, Math.floor(contextMax / 2)),
             vision: false,
-            reasoning: true,
+            reasoning: llama ? null : true,
           },
         ],
       });
+      const connection = saved?.connections?.find(c => c.baseUrl === targetUrl && c.models.some(m => m.id === modelId));
+      if (connection) activeConfig.chatSelection = { connectionId: connection.id, modelId };
     } catch (err) {
       lastError = 'Chat registration failed: ' + err.message;
+      modelLoadLog(dataDir, 'register', activeConfig.modelPath, lastError);
     }
   }
 
@@ -415,6 +449,9 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       secondaryGpu,
       live,
       activeConfig,
+      chatSelection: activeConfig?.chatSelection,
+      logPath: dataDir ? join(dataDir, 'model-load.log') : undefined,
+      starting: Boolean(starting && !live),
       lastError,
     };
   }
@@ -423,13 +460,36 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     if (starting) throw new Error('Glimmer is already starting.');
     starting = new AbortController();
     try {
-      return await launch(opts, starting.signal);
+      const result = await launch(opts, starting.signal);
+      modelLoadLog(dataDir, 'ready', result.activeConfig?.modelPath, result.live?.backend);
+      return result;
+    } catch (err) {
+      if (!starting.signal.aborted) {
+        lastError = err.message;
+        modelLoadLog(dataDir, 'start', opts.modelPath, err);
+      }
+      throw err;
     } finally {
       starting = null;
     }
   }
 
   async function launch(opts, signal) {
+    if (opts.backend === 'llama') {
+      const modelPath = resolve(opts.modelPath || '');
+      if (!/\.gguf$/i.test(modelPath) || !statSync(modelPath).isFile()) throw new Error('Expected a GGUF file: ' + modelPath);
+      if (!existsSync(llamaBin)) throw new Error('llama-server missing at ' + llamaBin + '. Set STRATA_LLAMA_SERVER_BIN.');
+      const ctx = Number.isSafeInteger(opts.ctx) && opts.ctx > 0 ? opts.ctx : 4096;
+      const port = Number.isInteger(opts.port) ? opts.port : 8089;
+      const alias = 'strata-local-' + createHash('sha256').update(modelPath).digest('hex').slice(0, 20);
+      const env = { ...process.env };
+      delete env.STRATA_DRIVE_TEMP;
+      // Disable inherited server settings that could redirect the bind or select a remote model.
+      for (const key of Object.keys(env)) if (key.startsWith('LLAMA_ARG_')) delete env[key];
+      const args = ['--model', modelPath, '--host', DEFAULT_HOST, '--port', String(port), '--alias', alias,
+        '--ctx-size', String(ctx), '--parallel', '1', '--no-webui', '--no-warmup'];
+      return runManaged(signal, llamaBin, args, env, { backend: 'llama', alias, port, ctx, modelPath, dflash2: false });
+    }
     const binPath = opts.backend === 'kfd'
       ? (findGlimmerKfdBinary(repoRoot) || findGlimmerBinary(repoRoot))
       : findGlimmerBinary(repoRoot);
@@ -456,7 +516,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
     const port = Number.isInteger(opts.port) && opts.port > 0 ? opts.port : DEFAULT_PORT;
     const isKfdBin = /strata-glimmer-kfd$/.test(binPath);
     const defaultCtx = isKfdBin && !secondaryGpu?.available ? 32768 : DEFAULT_CTX;
-    const ctx = Number.isInteger(opts.ctx) && opts.ctx >= 4096 ? opts.ctx : defaultCtx;
+    const ctx = Number.isSafeInteger(opts.ctx) && opts.ctx > 0 ? opts.ctx : defaultCtx;
     const useDflash2 = opts.dflash2 !== false;
     const useReasoningGuard = opts.reasoningGuard !== false;
     const reasoningGuardReserve =
@@ -516,14 +576,8 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       env.STRATA_REASONING_GUARD_RESERVE = String(reasoningGuardReserve);
     }
 
-    // Validate all inputs before replacing a running local model.
-    signal.throwIfAborted();
-    await stopChild();
-    signal.throwIfAborted();
-    if (await probeLive(port)) throw new Error(`Another server is already running on port ${port}.`);
-    signal.throwIfAborted();
-    lastError = '';
-    activeConfig = {
+    return runManaged(signal, binPath, args, env, {
+      backend: isKfdBin ? 'kfd' : 'hip',
       port,
       ctx,
       modelPath,
@@ -535,14 +589,28 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       ffnSplitNv,
       gpu2Fp32D2h,
       loras: loras.map(l => (typeof l === 'string' ? { path: l, scale: 1.0 } : l)),
-    };
+    });
+  }
+
+  async function runManaged(signal, binPath, args, env, config) {
+    signal.throwIfAborted();
+    const reusePort = child && activeConfig?.port === config.port;
+    if (!reusePort) config.port = await checkPort(config.port);
+    signal.throwIfAborted();
+    await stopChild();
+    if (reusePort) await checkPort(config.port);
+    signal.throwIfAborted();
+    const { port, ctx, modelPath } = config;
+    args[args.indexOf('--port') + 1] = String(port);
+    lastError = '';
+    activeConfig = config;
     const proc = spawn(binPath, args, { env, stdio: ['ignore', 'ignore', 'pipe'] });
     child = proc;
 
     let stderrTail = '';
     let spawnErr = null;
     proc.stderr?.on('data', chunk => {
-      stderrTail = (stderrTail + String(chunk)).slice(-2000);
+      stderrTail = (stderrTail + String(chunk)).slice(-16384);
     });
     proc.on('error', err => {
       spawnErr = err;
@@ -551,24 +619,27 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       activeConfig = null;
       lastError = err?.message || String(err);
     });
-    proc.on('exit', code => {
+    proc.on('exit', (code, sig) => {
       if (child !== proc) return;
       child = null;
       activeConfig = null;
-      if (code && code !== 0) lastError = stderrTail.trim() || `strata-glimmer exited with code ${code}`;
+      if (snapshots.has(proc)) {
+        lastError = `${basename(binPath)} exited (${sig || code})`;
+        modelLoadLog(dataDir, 'exit', modelPath, lastError);
+      }
     });
 
     // Cold GGUF reads can exceed 30 seconds on a desktop.
-    const deadline = Date.now() + 90000;
+    const deadline = Date.now() + (config.backend === 'llama' ? 240000 : 90000);
     while (Date.now() < deadline) {
       signal.throwIfAborted();
       if (spawnErr) {
-        throw new Error(`Failed to spawn strata-glimmer: ${spawnErr.message || spawnErr}`);
+        throw new Error(`Failed to spawn ${basename(binPath)}: ${spawnErr.message || spawnErr}`);
       }
       if (proc.exitCode !== null || proc.signalCode) {
-        throw new Error(stderrTail.trim() || `strata-glimmer exited early (${proc.signalCode || proc.exitCode})`);
+        throw new Error(stderrTail.trim() || `${basename(binPath)} exited early (${proc.signalCode || proc.exitCode})`);
       }
-      if (child !== proc) throw new Error('strata-glimmer startup was superseded');
+      if (child !== proc) throw new Error('Local model startup was superseded');
       const live = await probeLive(port);
       if (child === proc && live?.status === 'ok') {
         snapshots.set(proc, live);
@@ -578,7 +649,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders } = {}) {
       await new Promise(r => setTimeout(r, 250));
     }
     if (child === proc) await stopChild();
-    throw new Error(`Timed out waiting for strata-glimmer on port ${port}`);
+    throw new Error(`Timed out waiting for ${basename(binPath)} on port ${port}\n${stderrTail.trim()}`);
   }
 
   async function stop() {

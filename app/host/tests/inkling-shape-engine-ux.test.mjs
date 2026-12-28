@@ -142,6 +142,7 @@ test('host server wires shapeEngines, allows .strata local preview, and skips Qw
   const shape = { shape: 'inkling2', component: 'strata-inkling', usable: true };
   const control = { control: {}, engine: async () => ({ usable: false, shapes: [{ ...shape, engine: { version: '1.0', backend: 'hip' } }] }) };
   const handle = createCoreApiRoutes({
+    WORKSPACE: dir,
     control, state: { bundledEngineSettled: true }, native: { localPreview: file => ({ file }) },
   });
   for (const ext of ['gguf', 'strata', 'STRATA']) {

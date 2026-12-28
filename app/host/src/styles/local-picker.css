@@ -1,0 +1,54 @@
+.local-picker {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(340px, 1fr);
+  gap: 22px;
+  align-items: start;
+  max-width: 1140px;
+  margin: auto;
+}
+.local-options, .local-panel, .local-fields { display: grid; gap: 14px; min-width: 0; overflow-wrap: anywhere; }
+.local-options { scroll-margin-top: 88px; }
+.local-panel { padding: 20px; }
+.local-panel :is(p,h2,.input-field) { margin: 0; }
+.local-panel summary, .local-failure summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+.local-panel details > :not(summary), details.local-panel > :not(summary) { margin-top: 12px; }
+.local-fields { padding: 0; margin: 0; border: none; }
+.local-line { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.local-list { display: grid; gap: 5px; max-height: min(58vh, 640px); overflow: auto; }
+.local-row {
+  display: grid;
+  grid-template-columns: auto minmax(0,1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 12px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.local-row:hover { background: color-mix(in srgb, currentColor 5%, transparent); }
+.local-row:focus-visible { outline-offset: -3px; }
+.local-row:disabled { cursor: wait; }
+.local-row[aria-pressed=true] {
+  border-color: #139970;
+  background: color-mix(in srgb, #10b981 9%, transparent);
+}
+.local-radio { width: 15px; height: 15px; border: 1px solid var(--st-ink-muted); border-radius: 50%; }
+.local-row[aria-pressed=true] .local-radio { border: 5px solid #10976d; }
+.local-row .muted { display: block; margin-top: 3px; font-variant-numeric: tabular-nums; }
+.local-format { font-size: 11px; padding: 3px 8px; background: color-mix(in srgb, currentColor 6%, transparent); border-radius: 6px; }
+.local-live { display: grid; gap: 10px; }
+.local-live .local-line strong { color: var(--st-ok, #0b855f); }
+.local-failure { padding: 14px; border-radius: 10px; background: color-mix(in srgb, currentColor 5%, transparent); overflow-wrap: anywhere; }
+.local-failure pre { white-space: pre-wrap; font-size: 12px; max-height: 16em; overflow: auto; }
+@media(max-width: 900px) {
+  .local-picker { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .local-list { max-height: 34vh; }
+  .local-panel { padding: 16px; }
+}
+@media(max-width: 540px) { .local-format { display: none; } }

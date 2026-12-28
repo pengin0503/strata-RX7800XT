@@ -178,7 +178,9 @@ struct alignas(64) StaticIB {
         emit(0u);
     }
 
-    constexpr void emit_dispatch(const KernelDispatchDesc& k,
+    // Return the USER_DATA payload so the builder can relocate the kernarg
+    // pointer once the final command length is known.
+    constexpr uint32_t* emit_dispatch(const KernelDispatchDesc& k,
                                  uint32_t gx, uint32_t gy, uint32_t gz,
                                  uint32_t bx, uint32_t by, uint32_t bz,
                                  std::span<const uint32_t> user_sgprs,
@@ -203,8 +205,10 @@ struct alignas(64) StaticIB {
         has_last_res_limits = true;
         emit_sh_reg(REG_COMPUTE_START_X, start_n);
         has_zero_start_xyz = true;
+        uint32_t* payload = nullptr;
         if (!user_sgprs.empty()) {
             emit_sh_reg(REG_COMPUTE_USER_DATA_0, user_sgprs);
+            payload = cpu_ptr + size_dw - user_sgprs.size();
         }
 
         const uint32_t di = DI_COMPUTE_SHADER_EN | DI_FORCE_START_AT_000 |
@@ -215,6 +219,7 @@ struct alignas(64) StaticIB {
         emit(gy);
         emit(gz);
         emit(di);
+        return payload;
     }
 
     // Pad IB to 8-DWORD (32B) alignment

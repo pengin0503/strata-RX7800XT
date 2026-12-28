@@ -7,18 +7,20 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace strata::kfd {
 
-// Fixed coherent GTT arena for packing per-dispatch COv5 explicit + 256B implicit kernargs.
-// Zero per-step allocations; all 52 layers of a StaticIB point directly into this arena.
+// Stage COv5 kernargs in coherent GTT. At startup, immutable records
+// can move into unused VRAM after the last PM4 packet of finalized IBs.
 class KernargArena {
 public:
-    Result<void> init(KfdDriver& drv, uint64_t bytes = 4ull << 20,
+    Result<void> init(auto& drv, uint64_t bytes = 4ull << 20,
                       MemoryDomain domain = MemoryDomain::GttCoherent) {
         auto b = drv.alloc_buffer(domain, bytes, /*cpu_map=*/true);
         if (!b) return Unexpected(b.error());
@@ -32,16 +34,65 @@ public:
         cursor_ = 0;
     }
 
-    void reset() noexcept { cursor_ = 0; }
+    void reset() noexcept {
+        cursor_ = 0;
+        mutable_next_ = recording_ = false;
+        pending_.clear();
+    }
+
+    void begin_static() {
+        // Every packed record includes 256 implicit bytes. Preallocate so
+        // recording in the noexcept emission path cannot grow the vector.
+        pending_.reserve(buf_.size / sizeof(elf::Cov5ImplicitArgs));
+        recording_ = true;
+    }
+
+    struct Placement { size_t placed{}, eligible{}, bytes{}; };
+
+    // Only pass distinct VRAM slices after the full streams (including any
+    // prefixes used for shortened launches) have been finalized. Never grow
+    // size_dw: neither padding nor argument data is executable.
+    [[nodiscard]] Placement finish_static(std::initializer_list<const pm4::StaticIB*> slices) noexcept {
+        Placement result{0, pending_.size(), 0};
+        for (const auto* ib : slices) {
+            if (!ib || !ib->cpu_ptr || (ib->gpu_va & 63u)) continue;
+            auto offset = abi::align_up(4ull * ib->size_dw, 64ull);
+            const uint64_t limit = 4ull * ib->capacity_dw;
+            while (result.placed < pending_.size()) {
+                const auto& item = pending_[result.placed];
+                if (offset + item.bytes > limit) break;
+                std::memcpy(ib->cpu_ptr + offset / 4, item.source, item.bytes);
+                const auto addr = ib->gpu_va + offset;
+                std::memcpy(item.payload, &addr, sizeof(addr));
+                offset += item.bytes;
+                result.bytes += item.bytes;
+                ++result.placed;
+            }
+        }
+        std::vector<Pending>().swap(pending_);
+        recording_ = false;
+        return result;
+    }
 
     [[nodiscard]] uint8_t* peek_next_host_ptr() noexcept {
+        // Taking a host pointer pins this dispatch in coherent GTT for
+        // later updates (e.g. prompt position, LM input, cold block).
+        mutable_next_ = true;
         return static_cast<uint8_t*>(buf_.host_ptr) + abi::align_up(cursor_, 64ull);
     }
 
     struct PackedArg {
         uint64_t gpu_va{0};
         const uint32_t* cpu_u32{nullptr};
+        uint32_t static_bytes{0};
     };
+
+    void record(const PackedArg& arg, uint32_t* payload, uint32_t abi_bytes) noexcept {
+        if (!recording_ || !payload || !abi_bytes || abi_bytes > arg.static_bytes) return;
+        // The descriptor includes any implicit arguments used by the kernel.
+        // Copy whole cache lines from the padded record, never part of a line.
+        pending_.push_back({payload, arg.cpu_u32, uint32_t(abi::align_up(abi_bytes, 64ull))});
+    }
 
     // Packs explicit kernargs + 8B-aligned 256B Cov5ImplicitArgs, returns 64B-aligned GPU VA.
     template <typename ExplicitArgsT>
@@ -67,10 +118,14 @@ public:
         return PackedArg{
             .gpu_va  = buf_.gpu_va + off,
             .cpu_u32 = reinterpret_cast<const uint32_t*>(dst),
+            .static_bytes = std::exchange(mutable_next_, false) ? 0u : uint32_t(total),
         };
     }
 
 private:
+    struct Pending { uint32_t* payload; const uint32_t* source; uint32_t bytes; };
+    std::vector<Pending> pending_;
+    bool recording_{false}, mutable_next_{false};
     KfdBuffer buf_{};
     uint64_t  cursor_{0};
 };
@@ -220,7 +275,8 @@ public:
             .res_limits = 0u,
             .wave32     = rk.wave32,
         };
-        ib.emit_dispatch(kd, gx, gy, gz, bx, by, bz, std::span<const uint32_t>(sgprs, n_sgpr));
+        auto* payload = ib.emit_dispatch(kd, gx, gy, gz, bx, by, bz, std::span<const uint32_t>(sgprs, n_sgpr));
+        if (rk.kernel_code_properties & (1u << 3)) arena.record(*packed, payload, rk.kernarg_size);
         return {};
     }
 

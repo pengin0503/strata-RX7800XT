@@ -5,6 +5,7 @@
 #include "../glimmer/glimmer_q6k_bytes.hpp"
 #include "hsaco_elf_loader.hpp"
 #include "kfd_driver.hpp"
+#include "kfd_hsaco_registry.hpp"
 #include "kfd_ioctl_abi.hpp"
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_model_contract.hpp"
@@ -882,7 +883,65 @@ static void test_split_upload() {
     }
 }
 
+// Exercise the actual ABI packer and PM4 pointer writes without a GPU.
+static void test_static_kernargs() {
+    struct HostStorage {
+        alignas(64) std::array<uint8_t, 4096> bytes{};
+        Result<KfdBuffer> alloc_buffer(MemoryDomain domain, uint64_t size, bool) {
+            return KfdBuffer{0x1'8000'0000ull, 0, size, bytes.data(), domain};
+        }
+    } host;
+    KfdDriver drv;
+    KernargArena arena;
+    KFD_CHECK(arena.init(host, host.bytes.size()));
+    std::array<uint32_t, 320> cmd{};
+    pm4::StaticIB stream{cmd.data(), 0x3'0000'0000ull, 0, cmd.size()};
+    elf::ResolvedKernel kernel{};
+    kernel.entry_va = 0x1000;
+    kernel.kernel_code_properties = 8;
+    kernel.kernarg_size = 8;
+    kernel.kernarg_preload = 1;
+    auto emit = [&](uint64_t value) {
+        KFD_CHECK(HsacoRegistry::emit_kernel(stream, arena, drv, kernel, 13, 2, 3, 32, 1, 1, value));
+        return stream.size_dw - 8; // three user SGPRs, then DISPATCH_DIRECT
+    };
+    auto address = [&](unsigned i) { return cmd[i] | (uint64_t{cmd[i + 1]} << 32); };
+    auto old = emit(1); // one-off commands emitted before recording
+    arena.begin_static();
+    auto a = emit(2);
+    auto* patch = arena.peek_next_host_ptr();
+    auto b = emit(3);
+    kernel.kernarg_size += sizeof(elf::Cov5ImplicitArgs);
+    auto c = emit(4);
+    auto d = emit(5);
+    stream.finalize();
+    const auto before = cmd;
+    // An undersized first tail, an empty slice, then room for one 64 B
+    // and one 320 B record after aligning past the last command.
+    std::array<uint32_t, 16> full{};
+    const pm4::StaticIB tight{full.data(), 0x2'0000'0000ull, 8, full.size()};
+    const auto first = (stream.size_dw + 15u) & ~15u;
+    stream.capacity_dw = first + 96;
+    const auto stats = arena.finish_static({&tight, nullptr, &stream});
+    KFD_CHECK(stats.placed == 2 && stats.eligible == 3 && stats.bytes == 384);
+    KFD_CHECK(address(a) == stream.gpu_va + first * 4 && address(c) == address(a) + 64);
+    KFD_CHECK(cmd[first] == 2 && cmd[first + 16] == 4);
+    elf::Cov5ImplicitArgs imp{};
+    std::memcpy(&imp, cmd.data() + first + 18, sizeof(imp));
+    KFD_CHECK(imp.block_count_x == 13 && imp.block_count_y == 2 && imp.block_count_z == 3);
+    KFD_CHECK(address(old) == 0x1'8000'0000ull && address(d) == address(old) + 4 * 320);
+    KFD_CHECK(address(b) == address(old) + (patch - host.bytes.data()));
+    *patch = 42;
+    KFD_CHECK(host.bytes[address(b) - address(old)] == 42);
+    for (unsigned i = 0; i < cmd.size(); ++i) {
+        if (i == a || i == a + 1 || i == c || i == c + 1 ||
+            (first <= i && i < stream.capacity_dw)) continue;
+        KFD_CHECK(cmd[i] == before[i]);
+    }
+}
+
 int main() {
+    test_static_kernargs();
     test_mma_outputs();
     test_split_upload();
     test_hetero_relay();

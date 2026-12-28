@@ -607,6 +607,7 @@ int main(int argc, char** argv) {
     bool profile_v16 = false;
     bool profile_pf = false;
     bool profile_df2 = false;
+    bool vram_kernargs = true;
     bool tree_mode = false;
     bool tree32_mode = false;
     bool linear_tree = false;
@@ -678,6 +679,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefill128") max_prefill_m = 128;
         else if (a == "--prefill256") max_prefill_m = 256;
         else if (a == "--prefill512") max_prefill_m = 512;
+        else if (a == "--gtt-kernargs") vram_kernargs = false;
         else if (a == "--kv-2bit") kv_2bit = true;
         else if (a == "--no-head-screen") disable_head_screen = true;
         else if (a == "--hs-hot" && i + 1 < argc) hs_hot = std::max(1, std::atoi(argv[++i]));
@@ -763,7 +765,7 @@ int main(int argc, char** argv) {
     }
     auto t_start = std::chrono::steady_clock::now();
 #if !STRATA_HAS_LINUX_KFD_IOCTL_H
-    (void)t_start; (void)row_prefill; (void)max_prefill_m; (void)kv_2bit; (void)disable_head_screen; (void)hs_hot;
+    (void)vram_kernargs; (void)t_start; (void)row_prefill; (void)max_prefill_m; (void)kv_2bit; (void)disable_head_screen; (void)hs_hot;
     (void)no_reasoning_guard; (void)reasoning_guard_tools; (void)reasoning_guard_reserve;
     (void)chat; (void)bench_v16; (void)profile_v16; (void)profile_pf; (void)profile_df2; (void)v16_sk_down; (void)v16_sk_o; (void)tree_mode; (void)tree32_mode; (void)linear_tree;
     (void)dflash2_on; (void)df2_shortlist; (void)model_path; (void)df2_path;
@@ -2577,6 +2579,7 @@ int main(int argc, char** argv) {
 
     uint32_t row_dispatches = 0, tail_dispatches = 0, d32 = 0, d64 = 0, d128 = 0, d256 = 0, d512 = 0;
     uint32_t hot_dispatches = 0;
+    if (vram_kernargs) arena.begin_static();
     if (build_rows(ib, 1, &kv1, total_kernels) ||
         (row_prefill && tree_mode && build_rows(tail_ib, 8, nullptr, tail_dispatches)) ||
         (row_prefill && build_rows(row_ib, 16, &row_kv, row_dispatches)) ||
@@ -2586,6 +2589,10 @@ int main(int argc, char** argv) {
         (row_prefill && max_prefill_m >= 128 && has_wmma_pf_kernels && build_wmma_prefill(row_ib128, 128, &row_kv128, d128)) ||
         (row_prefill && max_prefill_m >= 256 && has_wmma_pf_kernels && build_wmma_prefill(row_ib256, 256, &row_kv256, d256)) ||
         (row_prefill && max_prefill_m >= 512 && has_wmma_pf_kernels && build_wmma_prefill(row_ib512, 512, &row_kv512, d512))) return 1;
+    // Full command lengths include any shorter KV-only views. The hot
+    // 64-row stream aliases the unused 128-row slice in compressed mode.
+    const auto prompt_args = arena.finish_static({&ib, &tail_ib, &row_ib, &row_ib32, &row_ib64,
+                                                   split_hot ? &hot_ib64 : &row_ib128, &row_ib256, &row_ib512});
     // Flush CPU Write-Combining buffers to VRAM (ReBAR) before first GPU fetch of StaticIB
     std::atomic_thread_fence(std::memory_order_seq_cst);
     (void)*reinterpret_cast<const volatile uint32_t*>(ib_decode->host_ptr);
@@ -2743,6 +2750,8 @@ int main(int argc, char** argv) {
     // Repacking has completed. Reuse its command storage for the path commit.
     pm4::StaticIB commit{static_cast<uint32_t*>(ib_repack->host_ptr), ib_repack->gpu_va,
                          0u, (256u << 10) / 4u};
+    // Start after the one-shot screen builder, whose IB is reused by commit.
+    if (vram_kernargs) arena.begin_static();
     KfdBuffer tree_kv{};
     if (tree_mode) {
         if (tree32_mode) {
@@ -3159,9 +3168,6 @@ int main(int argc, char** argv) {
         prof_rec("lm_head_q6k+red", ps_lm0, prof_t_end);
     }
     ib_post.finalize();
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    (void)*reinterpret_cast<const volatile uint32_t*>(ib_v16_pre->host_ptr);
-    (void)*reinterpret_cast<const volatile uint32_t*>(ib_v16_post->host_ptr);
 
     // Staged --prefill16 must commit the target even outside draft attention.
     const bool track_swa = serve_mode && row_prefill && (!dflash2_on || (tree_mode && !tree32_mode));
@@ -3180,6 +3186,17 @@ int main(int argc, char** argv) {
         if (tree_mode) commit.finalize();
     }
 
+    const auto verify_args = arena.finish_static({&ib_pre, &ib_post});
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    (void)*reinterpret_cast<const volatile uint32_t*>(ib_v16_pre->host_ptr);
+    (void)*reinterpret_cast<const volatile uint32_t*>(ib_v16_post->host_ptr);
+    if (vram_kernargs) {
+        std::cout << "[KFD] Static kernargs in VRAM: decode+prefill=" << prompt_args.placed
+                  << "/" << prompt_args.eligible << " verify+draft=" << verify_args.placed
+                  << "/" << verify_args.eligible << " bytes=" << prompt_args.bytes + verify_args.bytes << "\n";
+    } else {
+        std::cout << "[KFD] Static kernargs in GTT\n";
+    }
     if (tree_mode) std::cout << "[KFD] Target KV commit dispatches=" << (batch_commit ? 1u : L) << "\n";
     auto t_ready = std::chrono::steady_clock::now();
     std::cout << "[KFD NATIVE] 0 HIP / 0 ROCr | load+repack+IB="

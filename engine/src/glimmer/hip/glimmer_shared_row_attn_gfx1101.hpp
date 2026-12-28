@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "glimmer_shared_row_split.hpp"
 
 namespace strata::glimmer::df2_hip::shared_row {
 
@@ -92,17 +93,24 @@ glimmer_shared_row_attn_split64_f16_kernel(
   __shared__ unsigned s_q_mask[kTileKeys];
 
   // Determine CTA-wide visible absolute key range [k_min, k_limit]
-  int q_min_pos = base_pos + (is_tree ? depth[m_base] : m_base);
-  int q_max_pos = q_min_pos;
-  for (int r = 1; r < cur_m; ++r) {
-    const int rp = base_pos + (is_tree ? depth[m_base + r] : (m_base + r));
-    if (rp < q_min_pos) q_min_pos = rp;
-    if (rp > q_max_pos) q_max_pos = rp;
+  int q_min_pos = base_pos + m_base;
+  int q_max_pos = q_min_pos + cur_m - 1;
+  if (is_tree) {
+    q_min_pos = q_max_pos = base_pos + depth[m_base];
+    for (int r = 1; r < cur_m; ++r) {
+      const int rp = base_pos + depth[m_base + r];
+      if (rp < q_min_pos) q_min_pos = rp;
+      if (rp > q_max_pos) q_max_pos = rp;
+    }
   }
   const int k_min = (is_swa && q_min_pos >= swa_window) ? (q_min_pos - swa_window + 1) : 0;
   const int k_limit = (!is_swa && q_max_pos >= kv_cap) ? (kv_cap - 1) : q_max_pos;
   const int s_begin = k_min / kSplitKeys;
   const int s_end   = (k_limit >= 0) ? (k_limit / kSplitKeys) : -1;
+
+  static_assert(kNumQHeads == 32 && kTileKeys <= 32);
+  if (publish_empty_split(s_end, part_l, m_base, cur_m, qh, lane, num_splits, split_id))
+    return;
 
   // Each wave owns 1 Q-head across cur_m rows; lanes 0..31 cover 4 dims each (32 * 4 = 128)
   const int d_base = lane * 4;
@@ -136,10 +144,7 @@ glimmer_shared_row_attn_split64_f16_kernel(
   }
   __syncthreads();
 
-  // Absolute split ownership: (s % num_splits) == split_id
-  const int rem = s_begin % num_splits;
-  const int s_first = s_begin + ((split_id >= rem) ? (split_id - rem) : (split_id + num_splits - rem));
-
+  const int s_first = first_owned_split(s_begin, split_id, num_splits);
   for (int s = s_first; s <= s_end; s += num_splits) {
     const int split_k0 = s * kSplitKeys;
     for (int t = 0; t < 4; ++t) {

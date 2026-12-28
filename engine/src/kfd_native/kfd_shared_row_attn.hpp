@@ -4,6 +4,7 @@
 // 4-Q-head shared KV tile reuse (27,904 B LDS <= 32 KiB, 2 CTAs/CU, 0 B scratch),
 // and per-query-row Masked-V zeroing on partially visible boundary tiles only.
 
+#include "../glimmer/hip/glimmer_shared_row_split.hpp"
 #include "kfd_driver.hpp"
 #if STRATA_HAS_LINUX_KFD_IOCTL_H
 #include "kfd_hsaco_registry.hpp"
@@ -114,12 +115,8 @@ struct SharedRowSplitBounds {
     };
 }
 
-// Absolute split ownership parity helper: split_id owns all s with (s % num_splits) == split_id.
-[[nodiscard]] constexpr int32_t first_owned_split(
-    int32_t s_begin, int32_t split_id, int32_t num_splits) noexcept {
-    const int32_t rem = s_begin % num_splits;
-    return s_begin + ((split_id >= rem) ? (split_id - rem) : (split_id + num_splits - rem));
-}
+using glimmer::df2_hip::shared_row::first_owned_split;
+using glimmer::df2_hip::shared_row::publish_empty_split;
 
 #if STRATA_HAS_LINUX_KFD_IOCTL_H
 // Host-side PM4 StaticIB emitter for Pass 1 + barrier + Pass 2.

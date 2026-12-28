@@ -46,12 +46,21 @@ KFD 本体をビルドしてデスクトップから起動すると、通常の 
 export STRATA_KFD_CHAT_CACHE_MIB=576
 ```
 
-- 長文 A → 別の質問 B → A に追記、の順に同じプロセスに送る。A が 4,096 トークン以上で、B に GPU 上の履歴を再利用できないときに保存を試す。短い会話でより長い保存済み履歴を追い出さない。保存に収まらない場合は通常の Prefill に戻る。
+- 長文 A → 別の質問 B → A に追記、の順に同じプロセスに送る。A が 4,096 トークン以上で、B に GPU 上の履歴を再利用できないときに保存を試す。短い会話でより長い保存済み履歴を追い出さない。設定上限に収まらない場合は通常の Prefill に戻る。
 - 全体参照層は使用済み行、直近参照層とドラフトはリング全体を保存する。32K・PF512・Tree16 では 97.5 + 45 + 13 × 使用済みトークン数 / 1,024 MiB。8,192 トークンで転送は片道 246.5 MiB。GTT は最初の保存時に設定上限と全 KV 容量の小さい方まで一括確保する。この構成の最大は 558.5 MiB。入力 ID の管理用 RAM は別途必要。
 - ログの `parked` と `restored` に転送量が出る。復元は 2,048 トークン以上の一致があり、GPU 上の履歴より多く再利用できるときだけ。`parked_chat` の `prefill` は復元時間込み。全履歴が一致しても最後の 1 トークンは再処理する。
 - 実機では未設定の対照と同じ A・B・追記を使い、各回答の一致、B の保存コスト、A に戻ったときの初回応答、GTT と VRAM のピーク、スワップ 0 を確認する。転送タイムアウト時は不完全な KV の使用を避けるためサーバーを停止する。無効化は `unset STRATA_KFD_CHAT_CACHE_MIB` の後に再起動する。
 
 参考先の [96K の会話を切り替えた記録](https://github.com/jarojarojaro-jaro/enigma-labz/blob/bebeba92868bd5a2f0094da0a951d9b2ed88c6d4/muse-glimmer-1.5-30b/citri/branch.jsonl) は RX 7900 XTX 24 GB・Citri・異なる KV 形式での結果。KFD での転送時間と出力一致は実機確認待ち。
+
+### 短い追記と 1 トークンずつの生成
+
+[Enigma LABZ の Glimmer](https://github.com/jarojarojaro-jaro/enigma-labz/tree/bebeba92868bd5a2f0094da0a951d9b2ed88c6d4/muse-glimmer-1.5-30b) では、入力に合わせて Attention の分割数を調整している。KFD では計算順を保つため分割数を固定し、参照先がまだ存在しない分割は重みの和に 0 だけを書いて終了する。結合時は和が 0 の分割を読み飛ばす。`glimmer_attention_gfx1101` を[再ビルド](#build)すると Shared-Row 経路（1〜16 行）で自動的に使われる。
+
+たとえば 32K・FP16 で履歴 240 トークンに 16 行を追加すると、64 トークン単位で使う分割は 4 個。52 層で省ける中間書き込みは `(39 × 12 + 13 × 60) × 16 行 × 32 ヘッド × 129 要素 × 4 B` で約 314.4 MiB。これは命令上の書き込み量の試算で、VRAM の確保量は変わらない。実際のメモリ転送量と速度差は未測定。全体参照層の KV が圧縮されている場合、その層は別経路を通る。
+
+- ROCm 7.2.4 のオフライン検査では Attention の 38 カーネルが Wave32・scratch 0 B。対象カーネルは変更前後とも VGPR 174、SGPR 74、LDS 10,688 B。実機では 64・1,024・2,048・4,096 トークン前後で出力一致と処理時間を比較する。
+- 次に比較する候補は Glimmer のドラフト分岐の深さと候補選択。Tree16 のままコードと日本語の会話で採択数と応答速度を分けて測る。[Qwen4 の 512 ブロック選択](https://github.com/jarojarojaro-jaro/enigma-labz/blob/bebeba92868bd5a2f0094da0a951d9b2ed88c6d4/qwen4-35b-a3b-sc117/citri/block-cutoff.patch) は疎な Attention 専用で、Glimmer の全体参照層には適用しない。
 
 <a id="host"></a>
 

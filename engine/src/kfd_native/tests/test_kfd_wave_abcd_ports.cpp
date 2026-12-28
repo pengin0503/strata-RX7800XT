@@ -1183,6 +1183,36 @@ void test_wave2_shared_row_attn_lds_and_scratch() {
     static_assert(kSharedRowLdsBytes <= 32768u);
     static_assert(32768u - kSharedRowLdsBytes == 4864u);
 
+    // Simulate every lane against dirty partials, including an unaligned
+    // sliding window and a second tile. Only empty groups publish zeros.
+    for (int splits : {16, 64}) {
+        for (int first : {0, 1, 17, 63, 2025}) {
+            for (int span : {1, 2, 15, 16, 32, 63, 64, 96}) {
+                const int last = first + span - 1;
+                std::vector<float> weights(32*32*splits, 7.0f);
+                for (int sid = 0; sid < splits; ++sid) {
+                    bool active = false;
+                    for (int k = first; k <= last; ++k) active |= (k % splits == sid);
+                    KFD_CHECK((first_owned_split(first, sid, splits) <= last) == active);
+                    const bool skip = sid > last;
+                    KFD_CHECK(!skip || !active);
+                    if (!first || span >= splits) KFD_CHECK(skip == !active);
+                    for (int head = 0; head < 32; ++head) {
+                        for (int lane = 0; lane < 32; ++lane) {
+                            const bool empty = publish_empty_split(last, weights.data(),
+                                16, 13, head, lane, splits, sid);
+                            KFD_CHECK(empty == skip);
+                        }
+                        for (int row = 0; row < 32; ++row) {
+                            const bool cleared = skip && row >= 16 && row < 29;
+                            KFD_CHECK(weights[(row*32+head)*splits+sid] == (cleared ? 0.0f : 7.0f));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     constexpr uint64_t kRows = 16ull;
     constexpr uint64_t kSplits = static_cast<uint64_t>(kSharedRowMaxSplits);
     constexpr uint64_t kHeads = static_cast<uint64_t>(kSharedRowNumQHeads);

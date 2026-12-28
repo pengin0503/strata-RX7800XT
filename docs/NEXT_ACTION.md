@@ -4,6 +4,8 @@
 
 ## 移植設計（2026-12-28・未実装、実機未測定）
 
+[外部実装の移植候補一覧](research/RX7800XT_GLIMMER_EXTERNAL_PORTS.md) に移植元のコードと選定理由を記録。
+
 [Glimmer の移植候補と設計](superpowers/specs/2026-12-28-glimmer-engine-ports-design.md)。
 まず Pyroclast の4行共有を RotG4 の冷領域で検討する。混成2枚の会話退避は独立に進められる。
 既存の LM-Head 分割案に着手する前に、同じ重みを参照する DFlash-2 の上位語彙タイルを保護する（設計 C）。

@@ -2,6 +2,13 @@
 
 Tree16 と作業領域、RTX の Q5_K の比較元は `3a84f60e9`。**変更後の速度と出力品質は未測定**。実機では PCIe Gen3 x4 の条件、モデルとドラフト、画面出力、分割数を揃える。過去の PF128 と Q6_K の比較元は `0e927b8d1`、CUDA 出力と読み込みは `5bd37eb21`、転送経路全体は `01d8b7687`。
 
+## Citri の処理記録と Top-16 を取り入れた変更
+
+比較元は `53f7e5939`。Strata の Native KFD と CUDA を使い、Vulkan の依存は追加していない。以下はオフライン検査の結果で、GPU 実行時間と品質は未測定。
+
+- `094cfca5d` は [Citri の Top-16](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/blob/e320c2e/shaders/dflash2_top16.comp) を参考に、各順位の結果をレジスタに保持し、最後に 16 レーンでまとめて書き込む。各分割で有効な ID は重複しないので、最終集約では値と ID だけを渡す。スコア降順、同点は ID 昇順を維持する。Clang 19 の gfx1101 で集約のコードは 3,684 → 3,032 B、VGPR 36 → 25、LDS 192 → 128 B、静的な `ds_load` 命令は 20 → 2 個。前段の vec4 は VGPR が 31 → 33 または 47 → 49。両段ともスクラッチ 0 B、コンパイラの occupancy は 16。ファイル全体の厳格検査は前後とも同じ 59 件で不合格。実機用には ROCm 10.2 で再ビルドし、厳格検査を通す。
+- `3d3d4f16b` は [Citri のコマンド再利用](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/blob/e320c2e/src/compute.c#L32) を参考に、RTX の固定バッファへの転送、FFN 計算、結果の転送を層ごとに 1 個の CUDA Graph に記録する。起動ログの `graph_rows` は通常の逐次生成で 1、Tree16 で 16、Tree32 で 32。行数、精度、スケール配置が異なる処理やイベント計測、分割転送は従来どおり。GTT とのコピーは記録の外で行う。Graph の準備に失敗した場合は `--gpu2-no-graph` で直接実行できる。CUDA 13.2 では全 59 カーネルのスピルは 0 B。Graph 自体のメモリは重みなどの確保量に含まれないため、RTX のピークも測る。
+
 ## Enigma LABZ を参考にした変更
 
 [Glimmer の候補選択](https://github.com/jarojarojaro-jaro/enigma-labz/blob/bebeba92868bd5a2f0094da0a951d9b2ed88c6d4/muse-glimmer-1.5-30b/citri/draft-tree.patch) と [作業領域・量子化の最適化](https://github.com/jarojarojaro-jaro/enigma-labz/blob/bebeba92868bd5a2f0094da0a951d9b2ed88c6d4/OPTIMIZATIONS.md#muse-glimmer-15-30b) を参考にした。以下は Strata のオフライン比較。参照先の RX 7900 XTX の速度は別環境での実測。
@@ -66,7 +73,7 @@ CUDA 13.2 の sm_86 ビルドで 59 カーネルのスタックとスピルは 0
 ```bash
 BASE_TREE="$(mktemp -d)/base"
 OUT="$(mktemp -d)"
-git worktree add --detach "$BASE_TREE" "${BASE_REV:-3a84f60e9}"
+git worktree add --detach "$BASE_TREE" "${BASE_REV:-53f7e5939}"
 build_dual_kfd() {
   cmake -S "$1/engine/src/kfd_native" -B "$1/build-dual" -DCMAKE_BUILD_TYPE=Release \
     -DSTRATA_KFD_ENABLE_CUDA_SM86=ON -DSTRATA_BUILD_OFFLINE_HSACO=ON &&
@@ -81,6 +88,8 @@ build_dual_kfd "$BASE_TREE" && build_dual_kfd "$PWD"
 ./build-dual/bench_cuda_ffn_sm86 --self-test  # GPU・モデル不要。CPU の FP16 丸めを検査
 ./build-dual/bench_cuda_ffn_sm86 -m "$MODEL" --split-blocks 20
 ```
+
+新しいベンチの第 4 節では、1 行 FP32 と 16・32 行 FP16 で入力を変えながら直接実行と Graph の出力を毎回バイト単位で照合する。2 回の予熱後、実行順を交互に入れ替えた 9 回のホスト間遅延の中央値を比較する。
 
 CPU 参照値とのコサイン類似度（64 行まで、0.9999 以上）に加え、1、2、16、17、32、33、64、65、145、512 行で従来の分割転送と FP16・FP32 の出力がバイト単位で一致することを確認する。さらに全要素で FP32 出力を CPU で最近接偶数丸めした結果と FP16 出力を照合し、非有限値も失敗扱いにする。PF512 の時間はホスト上のコピーから最終チャンクの回収までを含む。
 
@@ -97,6 +106,14 @@ compare_dual_kfd() {
 compare_dual_kfd "$BASE_TREE" "$OUT/base.json" &&
 compare_dual_kfd "$PWD" "$OUT/new.json" --baseline-json "$OUT/base.json" &&
 python3 tools/kfd_unified_bench.py --compare-ab "$OUT/base.json" "$OUT/new.json"
+```
+
+差を切り分けるには、上記の比較と同じ設定で新バイナリの直接実行も測る。旧版と直接実行の差は RX の変更、直接実行と Graph の差は RTX の記録再生に対応する。RX 側は別途ランナーの `--profile-df2` で `topk_part+merge` を確認する。
+
+```bash
+compare_dual_kfd "$PWD" "$OUT/direct.json" --gpu2-no-graph --baseline-json "$OUT/base.json" &&
+python3 tools/kfd_unified_bench.py --compare-ab "$OUT/base.json" "$OUT/direct.json" &&
+python3 tools/kfd_unified_bench.py --compare-ab "$OUT/direct.json" "$OUT/new.json"
 ```
 
 - 初回は自動分割。両方の `gpu2_plans` で分割数と Verify の戻り精度を照合し、以降は両方に収まる同じ分割数を `K` に指定する。別の出力先で順序を入れ替えて再測定する。両方に `--gpu2-fp32-d2h` を加えた比較も行う。

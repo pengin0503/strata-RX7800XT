@@ -470,7 +470,8 @@ public:
     bool build_ibs(HsacoRegistry& reg, KernargArena& arena, unsigned attn_threads,
                    int32_t draft_vocab_limit, std::span<const int32_t> prompt_ids, uint32_t live_bound,
                    pm4::StaticIB* tree_commit = nullptr,
-                   bool profile_df2 = false, bool host_tree32 = false) {
+                   bool profile_df2 = false, bool host_tree32 = false,
+                   uint64_t tap_bytes = 0, uint32_t target_slack = 0) {
         KfdDriver& drv = *drv_;
         const int32_t V = V_;
         const int32_t V_draft = (draft_vocab_limit >= 1024 && draft_vocab_limit < V)
@@ -534,17 +535,6 @@ public:
             return (qt == 8u) ? k_q8_0 : k_q4k;
         };
 
-        // The draft ring needs at most one 16-row block of overwrite slack.
-        const auto ring = plan_window_kv(live_bound, kSwaWindow, kBlockSize);
-        const uint64_t per_kv = static_cast<uint64_t>(ring.capacity) * 8 * 128 * sizeof(uint16_t);
-        auto kv = drv.alloc_buffer(MemoryDomain::VramData, per_kv * 2ull * kNumLayers, false);
-        if (!kv) return false;
-        kv_slab_ = *kv;
-        for (int l = 0; l < kNumLayers; ++l) {
-            layers_[static_cast<size_t>(l)].k_ring = kv_slab_.gpu_va + static_cast<uint64_t>(l * 2) * per_kv;
-            layers_[static_cast<size_t>(l)].v_ring = kv_slab_.gpu_va + static_cast<uint64_t>(l * 2 + 1) * per_kv;
-        }
-
         bool scratch_failed = false;
         auto alloc_v = [&](uint64_t bytes, bool map = false, bool exec = false) -> uint64_t {
             if (scratch_failed) return 0ull;
@@ -562,20 +552,29 @@ public:
         const Df2ContextProjection projection{host_tree32};
         const uint64_t d_ctx_k     = alloc_v(projection.offset(kNumLayers));
         const uint64_t d_ctx_v     = alloc_v(projection.offset(kNumLayers));
-        const uint64_t d_h         = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 4);
-        const uint64_t d_norm      = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 4);
-        const uint64_t d_norm_f16  = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 2);
-        const uint64_t d_dyn       = alloc_v(static_cast<uint64_t>(kBlockSize) * 1664 * 4);
-        const uint64_t d_dyn_part  = alloc_v(4ull * static_cast<uint64_t>(kBlockSize) * 1664 * 4);
-        const uint64_t d_conv_f16  = alloc_v(static_cast<uint64_t>(kBlockSize) * H * 2);
-        const uint64_t d_conv_q8   = use_wave_b_i8 ? alloc_v(static_cast<uint64_t>(kBlockSize) * H) : 0ull;
-        const uint64_t d_conv_sc   = use_wave_b_i8 ? alloc_v(static_cast<uint64_t>(kBlockSize) * (H >> 5) * 4) : 0ull;
-        const uint64_t d_q         = alloc_v(static_cast<uint64_t>(kBlockSize) * 4096 * 4);
-        const uint64_t d_k         = alloc_v(static_cast<uint64_t>(kBlockSize) * 1024 * 4);
-        const uint64_t d_v         = alloc_v(static_cast<uint64_t>(kBlockSize) * 1024 * 4);
-        const uint64_t d_attn_f16  = alloc_v(static_cast<uint64_t>(kBlockSize) * 4096 * 2);
-        const uint64_t d_proj      = alloc_v(4ull * static_cast<uint64_t>(kBlockSize) * H * 4);
-        const uint64_t d_ffn_f16   = alloc_v(static_cast<uint64_t>(kBlockSize) * kFfnInter * 2);
+        // Prefill drains ACE before the first draft. Verification projects
+        // only the first 16 rows, which stay outside the borrowed range.
+        // Keep context buffers and the persistent tile map separate.
+        auto workspace = Df2DraftWorkspace::after_verify(d_btaps_f16_va,
+            tree_commit && !host_tree32 ? tap_bytes : 0);
+        const auto alloc_draft = [&](uint64_t bytes) -> uint64_t {
+            if (const auto addr = workspace.take(bytes)) return addr;
+            return alloc_v(bytes);
+        };
+        const uint64_t d_h         = alloc_draft(static_cast<uint64_t>(kBlockSize) * H * 4);
+        const uint64_t d_norm      = alloc_draft(static_cast<uint64_t>(kBlockSize) * H * 4);
+        const uint64_t d_norm_f16  = alloc_draft(static_cast<uint64_t>(kBlockSize) * H * 2);
+        const uint64_t d_dyn       = alloc_draft(static_cast<uint64_t>(kBlockSize) * 1664 * 4);
+        const uint64_t d_dyn_part  = alloc_draft(4ull * static_cast<uint64_t>(kBlockSize) * 1664 * 4);
+        const uint64_t d_conv_f16  = alloc_draft(static_cast<uint64_t>(kBlockSize) * H * 2);
+        const uint64_t d_conv_q8   = use_wave_b_i8 ? alloc_draft(static_cast<uint64_t>(kBlockSize) * H) : 0ull;
+        const uint64_t d_conv_sc   = use_wave_b_i8 ? alloc_draft(static_cast<uint64_t>(kBlockSize) * (H >> 5) * 4) : 0ull;
+        const uint64_t d_q         = alloc_draft(static_cast<uint64_t>(kBlockSize) * 4096 * 4);
+        const uint64_t d_k         = alloc_draft(static_cast<uint64_t>(kBlockSize) * 1024 * 4);
+        const uint64_t d_v         = alloc_draft(static_cast<uint64_t>(kBlockSize) * 1024 * 4);
+        const uint64_t d_attn_f16  = alloc_draft(static_cast<uint64_t>(kBlockSize) * 4096 * 2);
+        const uint64_t d_proj      = alloc_draft(4ull * static_cast<uint64_t>(kBlockSize) * H * 4);
+        const uint64_t d_ffn_f16   = alloc_draft(static_cast<uint64_t>(kBlockSize) * kFfnInter * 2);
         // A single prompt can bake an identity map into the IB as nullptr.
         // Batch/serve build the IB before reading prompts. Both the sliced
         // head and the top-k merge must use the same per-request indices.
@@ -596,10 +595,10 @@ public:
                 (void)*static_cast<const volatile int32_t*>(dst);
             }
         }
-        const uint64_t d_logits = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * V_draft * 4);
-        const uint64_t d_sel_gate  = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kSelectorRank * 4);
-        const uint64_t d_part_v    = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
-        const uint64_t d_part_i    = alloc_v(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
+        const uint64_t d_logits = alloc_draft(static_cast<uint64_t>(kBlockSize - 1) * V_draft * 4);
+        const uint64_t d_sel_gate  = alloc_draft(static_cast<uint64_t>(kBlockSize - 1) * kSelectorRank * 4);
+        const uint64_t d_part_v    = alloc_draft(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
+        const uint64_t d_part_i    = alloc_draft(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
         // Only tree32 consumes raw top-16 on the host. Reuse the dead norm
         // scratch for the on-device merge and selector after the final FFN.
         if (scratch_failed || kBlockSize * H * sizeof(float) < sizeof(slot_->top_scores) + sizeof(slot_->top_ids))
@@ -607,6 +606,19 @@ public:
         const uint64_t d_top16_v = host_tree32 ? gtt_va_ + offsetof(GttControlSlot, top_scores) : d_norm;
         const uint64_t d_top16_i = host_tree32 ? gtt_va_ + offsetof(GttControlSlot, top_ids)
                                                : d_norm + sizeof(slot_->top_scores);
+
+        // The server must use this exact ring when deciding whether a
+        // previous answer can be regenerated without a full prefill.
+        ring_ = plan_window_kv(live_bound, kSwaWindow, workspace.slack(target_slack));
+        const auto ring = ring_;
+        const uint64_t per_kv = static_cast<uint64_t>(ring.capacity) * 8 * 128 * sizeof(uint16_t);
+        auto kv = drv.alloc_buffer(MemoryDomain::VramData, per_kv * 2ull * kNumLayers, false);
+        if (!kv) return false;
+        kv_slab_ = *kv;
+        for (int l = 0; l < kNumLayers; ++l) {
+            layers_[static_cast<size_t>(l)].k_ring = kv_slab_.gpu_va + static_cast<uint64_t>(l * 2) * per_kv;
+            layers_[static_cast<size_t>(l)].v_ring = kv_slab_.gpu_va + static_cast<uint64_t>(l * 2 + 1) * per_kv;
+        }
 
         constexpr uint32_t ctx_bytes = 64u << 10;
         auto b_ctx1   = drv.alloc_buffer(MemoryDomain::VramData, ctx_bytes, true, abi::kGpuPageSize, true);
@@ -1004,7 +1016,8 @@ public:
 
         std::cout << "[KFD DFLASH2] Loaded " << (static_cast<double>(slab_sz) / (1024.0 * 1024.0))
                   << " MiB + KV " << (static_cast<double>(kv_slab_.size) / (1024.0 * 1024.0))
-                  << " MiB | repack36=" << repack_ms_
+                  << " MiB | draft_rows=" << ring.capacity
+                  << " shared_tap_bytes=" << workspace.used << " | repack36=" << repack_ms_
                   << " ms | ACE queue ready | ib_ctx16=" << ib_ctx16_.size_dw
                   << " DW, ib_draft16=" << ib_draft_.size_dw << " DW\n";
         initialized_ = true;
@@ -1019,6 +1032,8 @@ public:
         std::atomic_thread_fence(std::memory_order_seq_cst);
         (void)*static_cast<const volatile int32_t*>(request_tiles_.data());
     }
+
+    [[nodiscard]] WindowKvPlan context_ring() const noexcept { return ring_; }
 
     // Synchronous L=1 context commit during M=1 prefill
     bool commit_ctx1(int32_t pos) {
@@ -1168,6 +1183,7 @@ private:
     bool             initialized_{false};
 
     KfdBuffer weight_slab_{};
+    WindowKvPlan ring_{};
     KfdBuffer kv_slab_{};
     KfdBuffer ib_ctx1_buf_{};
     KfdBuffer ib_ctx16_buf_{};

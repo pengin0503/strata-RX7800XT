@@ -63,6 +63,43 @@ struct Df2ContextProjection {
     }
 };
 
+// Wide prefill and drafting run in separate phases on the main queue.
+// During Tree16 decode, the ACE context projection can still read the
+// first block of taps. Never lend that block or any persistent state.
+struct Df2DraftWorkspace {
+    using Config = glimmer::DFlash2Config;
+    static constexpr uint64_t verify_bytes = Config::kBlockSize * 5ull * Config::kHiddenSize * sizeof(uint16_t);
+    static constexpr uint64_t kv_row_bytes =
+        2ull * Config::kNumLayers * Config::kNumKvHeads * Config::kHeadDim * sizeof(uint16_t);
+
+    uint64_t base{}, capacity{}, used{};
+
+    static constexpr Df2DraftWorkspace after_verify(uint64_t taps, uint64_t bytes) noexcept {
+        if (bytes <= verify_bytes) return {};
+        return {taps + verify_bytes, bytes - verify_bytes};
+    }
+
+    // Preserve the page alignment of standalone VRAM allocations. A miss
+    // leaves the space available for subsequent smaller temporaries.
+    [[nodiscard]] constexpr uint64_t take(uint64_t bytes) noexcept {
+        if (!bytes || bytes > capacity - used) return 0;
+        const uint64_t aligned = (bytes + 4095) & ~uint64_t{4095};
+        if (aligned > capacity - used) return 0;
+        const auto address = base + used;
+        used += aligned;
+        return address;
+    }
+
+    // Spend only the bytes already saved. Retain up to 256 answer tokens
+    // for a retry, bounded by the target ring and rounded to whole blocks.
+    [[nodiscard]] constexpr int32_t slack(uint64_t target_slack) const noexcept {
+        constexpr uint64_t block = Config::kBlockSize;
+        const auto extra = used / (kv_row_bytes * block);
+        return static_cast<int32_t>(block * std::max<uint64_t>(1,
+            std::min({1 + extra, target_slack / block, 256 / block})));
+    }
+};
+
 // Each 256-thread partition aligns its first float4 down. An unaligned
 // start can use three of the register slots before reaching the first ID.
 [[nodiscard]] inline constexpr int32_t draft_topk_values_per_thread(int32_t chunk) noexcept {

@@ -978,6 +978,37 @@ void test_wave2_tree32_control_and_greedy_verify() {
     constexpr std::array<uint8_t, 2> lower{0, 15}, last{0, 31};
     static_assert(!Df2ContextProjection::needs_upper(lower));
     static_assert(Df2ContextProjection::needs_upper(last));
+    {
+        // A Tree16 draft never borrows the part read by the context IB.
+        constexpr uint64_t base = 0x100000000ull;
+        constexpr uint64_t row_bytes = 5u * 6656u * 2u;
+        auto none = Df2DraftWorkspace::after_verify(base, 16 * row_bytes);
+        KFD_CHECK(!none.take(4) && none.slack(512) == 16);
+        for (size_t rows : {32u, 64u, 128u, 256u, 512u}) {
+            const auto end = base + rows * row_bytes;
+            auto scratch = Df2DraftWorkspace::after_verify(base, rows * row_bytes);
+            uint64_t next = base + 16 * row_bytes;
+            // Normal Tree16 draft buffers, including the 48K sliced head.
+            for (uint64_t bytes : {425984u, 425984u, 212992u, 106496u, 425984u, 212992u,
+                                   262144u, 65536u, 65536u, 131072u, 1703936u, 638976u,
+                                   2949120u, 15360u, 61440u, 61440u}) {
+                auto addr = scratch.take(bytes);
+                if (!addr) {
+                    KFD_CHECK(end - next < bytes);
+                    continue;
+                }
+                KFD_CHECK(addr == next && addr % 4096 == 0 && addr + bytes <= end);
+                next += (bytes + 4095) & ~uint64_t{4095};
+            }
+            KFD_CHECK(!scratch.take(UINT64_MAX));
+            KFD_CHECK(scratch.used == next - base - 16 * row_bytes);
+            KFD_CHECK((scratch.slack(rows) - 16) * 20480ull <= scratch.used);
+            if (rows >= 256) {
+                KFD_CHECK(scratch.used == 7766016 && scratch.slack(rows) == 256);
+                KFD_CHECK(scratch.slack(128) == 128);
+            }
+        }
+    }
     constexpr Df2ContextProjection narrow{false}, wide{true};
     static_assert(narrow.offset(5) == 5 * 16 * 1024 * sizeof(float));
     static_assert(wide.offset(5) == 5 * 32 * 1024 * sizeof(float));
@@ -1587,6 +1618,18 @@ void test_q8_0_tile16_soa_and_suffix_neural_agree() {
 //     /v1/models, OPTIONS CORS, /v1/chat/completions non-stream + stop + SSE stream,
 //     /v1/completions, and multi-turn PrefixKvCacheState strict-append reuse).
 void test_kfd_http_server_loopback_and_prefix_reuse() {
+    {
+        // Regenerate a complete answer after the long prompt has wrapped.
+        LiveSwaReuse::Cache cache;
+        const std::vector<int32_t> prompt(8192, 7);
+        for (size_t answer : {16u, 128u, 256u, 257u}) {
+            LiveSwaReuse rings{2560, 2048, 2304};
+            cache.record_turn_completion(prompt, std::vector<int32_t>(answer, 8), 0, 0);
+            rings.record(cache, 0, prompt.size(), prompt.size());
+            auto d = rings.plan(cache, prompt);
+            KFD_CHECK(d.prefill_len == (answer <= 256 ? 1 : prompt.size()));
+        }
+    }
     {
         // Long chat with a retokenized answer suffix. The target has 512
         // spare rows but the draft only holds 16 beyond its attention window.

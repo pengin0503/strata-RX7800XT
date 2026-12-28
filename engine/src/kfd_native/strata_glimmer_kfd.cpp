@@ -3130,6 +3130,8 @@ int main(int argc, char** argv) {
     (void)*reinterpret_cast<const volatile uint32_t*>(ib_v16_post->host_ptr);
 
     // Staged --prefill16 must commit the target even outside draft attention.
+    const bool keep_swa = serve_mode && row_prefill && !cold &&
+                          (!dflash2_on || (tree_mode && !tree32_mode));
     pm4::StaticIB target_commit{};
     if (dflash2_on) {
         if (tree_mode && prefill16) {
@@ -3138,7 +3140,8 @@ int main(int argc, char** argv) {
         }
         if (!df2_engine.build_ibs(reg, arena, attn_threads, df2_shortlist, prompt_ids,
                                   static_cast<uint32_t>(live_bound), tree_mode ? &commit : nullptr,
-                                  profile_df2, tree32_mode)) return 1;
+                                  profile_df2, tree32_mode, keep_swa ? d_btaps_f16->size : 0,
+                                  static_cast<uint32_t>(swa_cap - swa_ar))) return 1;
         if (tree_mode) commit.finalize();
     }
 
@@ -3859,13 +3862,10 @@ int main(int argc, char** argv) {
         prefix_cache.swa_window = swa_ar;
         prefix_cache.has_q8_global_kv = cold;
         prefix_cache.max_cached_tokens = static_cast<size_t>(ctx_len);
-        const bool keep_swa = row_prefill && !cold && (!dflash2_on || (tree_mode && !tree32_mode));
-        const auto draft_ring = plan_window_kv(static_cast<uint32_t>(live_bound),
-            Df2ContextProjection::window, Df2ContextProjection::block_rows);
+        const auto draft_ring = df2_engine.context_ring();
         LiveSwaReuse retained{keep_swa ? static_cast<size_t>(swa_cap) : 0u,
-                              dflash2_on ? static_cast<size_t>(draft_ring.window) : 0u,
-                              dflash2_on ? static_cast<size_t>(draft_ring.capacity) : 0u};
-
+                              static_cast<size_t>(draft_ring.window),
+                              static_cast<size_t>(draft_ring.capacity)};
         double last_tok_s = 0.0;
         double last_accept_rate = 0.0;
 

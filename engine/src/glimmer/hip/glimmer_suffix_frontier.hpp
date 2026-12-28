@@ -10,6 +10,18 @@
 
 namespace strata::glimmer::df2_hip {
 
+// Each lane computes its position independently. Earlier columns win
+// exact ties, including the invalid (-infinity) tail.
+STRATA_SUFFIX_HD inline unsigned draft_rank16(const float* scores, unsigned lane) noexcept {
+    unsigned rank = 0;
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+    for (unsigned i = 0; i < 16; ++i)
+        rank += scores[i] > scores[lane] || (scores[i] == scores[lane] && i < lane);
+    return rank;
+}
+
 // A suffix of length L has only one possible successor at each depth.
 // Keep that candidate outside the neural pool so it cannot overflow it.
 struct SuffixProposal {
@@ -20,6 +32,48 @@ struct SuffixProposal {
 };
 static_assert(sizeof(SuffixProposal) == 72);
 
+// Tree16 assigns four consecutive, probability-ordered slots per parent.
+// A history match may consume any sibling, so keep the holes in a bitset.
+struct DraftFrontier {
+    static constexpr uint32_t capacity = 64;
+    uint64_t live = 0;
+
+    STRATA_SUFFIX_HD void add(uint32_t parent, uint32_t count) noexcept {
+        live |= ((uint64_t{1} << count) - 1) << (4 * parent);
+    }
+    STRATA_SUFFIX_HD void take(uint32_t slot) noexcept {
+        live &= ~(uint64_t{1} << slot);
+    }
+    STRATA_SUFFIX_HD static bool primary(uint32_t slot, const uint8_t* main) noexcept {
+        return slot % 4 == 0 && main[slot / 4];
+    }
+    STRATA_SUFFIX_HD uint32_t best(const float* scores, const uint8_t* main,
+                                   const uint8_t* depth) const noexcept {
+        // Keep only the first live sibling. A lower rank cannot beat it,
+        // even when products round to the same score. Visit parents in
+        // discovery order to preserve the final tie-break.
+        const uint64_t later = ((live & 0x7777777777777777ull) << 1)
+                             | ((live & 0x3333333333333333ull) << 2)
+                             | ((live & 0x1111111111111111ull) << 3);
+        uint32_t winner = capacity;
+        float reach = -1.0f;
+        for (uint64_t heads = live & ~later; heads; heads &= heads - 1) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctzll(heads));
+            const float score = scores[i];
+            bool better = winner == capacity || score > reach;
+            if (!better && score == reach) {
+                const bool a = primary(i, main), b = primary(winner, main);
+                better = a != b ? a : depth[i / 4] < depth[winner / 4];
+            }
+            if (better) {
+                winner = i;
+                reach = score;
+            }
+        }
+        return winner;
+    }
+};
+
 struct SuffixFrontier {
     static constexpr uint32_t inject = UINT32_MAX;
     uint32_t length;
@@ -28,12 +82,12 @@ struct SuffixFrontier {
     uint32_t depth = 0;
     uint32_t parent = 0;
 
-    STRATA_SUFFIX_HD uint32_t pick(uint32_t best, float reach, uint32_t size,
-                                   const uint8_t* parents, const int32_t* tokens,
-                                   const uint8_t* used, const int32_t* suffix) const noexcept {
+    STRATA_SUFFIX_HD uint32_t pick(uint32_t best, float reach, DraftFrontier pool,
+                                   const int32_t* tokens, const int32_t* suffix) const noexcept {
         if (depth >= length || score <= reach) return best;
-        for (uint32_t i = 0; i < size; ++i) {
-            if (!used[i] && parents[i] == parent && tokens[i] == suffix[depth]) return i;
+        const uint32_t start = 4 * parent;
+        for (uint32_t i = start; i < start + 4; ++i) {
+            if ((pool.live & (uint64_t{1} << i)) && tokens[i] == suffix[depth]) return i;
         }
         return inject;
     }

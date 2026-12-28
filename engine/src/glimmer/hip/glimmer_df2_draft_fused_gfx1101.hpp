@@ -1025,7 +1025,7 @@ __global__ void __launch_bounds__(32) df2_selector_walk_w32_vec8_kernel(
 // ============================================================================
 // 4. Shelf-ported GPU-resident DFlash-2 Adaptive Mini-Tree Builder (256 threads)
 //    - 1 WGP (256 threads = 8 Wave32s, 16 threads/candidate x 16 parallel cands)
-//    - ~2.8 KiB LDS, 0 B scratch -> ~10x faster than serial Wave32 (~25 us/r)
+//    - One half-wave ranks siblings, then lane zero compares one per parent
 //    - Scores all 15 primary slots via Markov BF16 codebook (exact softmax top-4)
 //    - Per-round confidence lock: prod4 >= p_lock (0.85) -> pure 1+15 chain
 //    - Otherwise: greedy reach expansion + parent-conditioned codebook re-scoring
@@ -1094,55 +1094,36 @@ __device__ __forceinline__ void df2_adaptive_score_row_256(
 
   if (clane == 0) {
     cand_ids[cand_idx] = cand;
-    cand_scores[cand_idx] = (cand >= 0) ? (top16_val[slot * 16 + cand_idx] + acc) : -INFINITY;
+    const float score = top16_val[slot * 16 + cand_idx] + acc;
+    cand_scores[cand_idx] = cand >= 0 && isfinite(score) ? score : -INFINITY;
   }
   __syncthreads();
 
-  if (tid == 0) {
-    float max_s = -INFINITY;
-    for (int k = 0; k < 16; ++k) {
-      if (cand_ids[k] >= 0 && isfinite(cand_scores[k]) && cand_scores[k] > max_s) {
-        max_s = cand_scores[k];
-      }
+  // One half-wave scores the 16 siblings. Preserve the serial addition
+  // order, including the -80 cutoff, because reach determines tree shape.
+  if (tid < 16) {
+    const float score = cand_scores[tid];
+    float peak = score;
+#pragma unroll
+    for (int delta = 8; delta; delta >>= 1)
+      peak = fmaxf(peak, __shfl_xor(peak, delta, 16));
+    const bool valid = isfinite(score);
+    const float d = valid ? score - peak : -INFINITY;
+    const float weight = d > -80.0f ? exp2f(d * 1.4426950408889634f) : 0.0f;
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 16; ++j)
+      sum += __shfl(weight, j, 16);
+    const unsigned pos = draft_rank16(cand_scores, static_cast<unsigned>(tid));
+    const unsigned count = __popcll(__ballot(valid) & 0xffffu);
+    if (tid == 0) *out_count = count < 4u ? count : 4u;
+    if (pos < 4u) {
+      // With no finite score, column zero wins the -inf tie. Publish its
+      // raw ID for the linear fallback before the same workgroup barrier.
+      out_ids[pos] = valid || pos == 0 ? cand_ids[tid] : -1;
+      const float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;
+      out_probs[pos] = weight * inv_sum;
     }
-    float sum_exp = 0.0f;
-    uint32_t valid = 0u;
-    if (isfinite(max_s)) {
-      for (int k = 0; k < 16; ++k) {
-        if (cand_ids[k] >= 0 && isfinite(cand_scores[k])) {
-          const float d = cand_scores[k] - max_s;
-          sum_exp += (d > -80.0f) ? exp2f(d * 1.4426950408889634f) : 0.0f;
-          ++valid;
-        }
-      }
-    }
-    const float inv_sum = (sum_exp > 0.0f && isfinite(sum_exp)) ? (1.0f / sum_exp) : 0.0f;
-    uint32_t used_mask = 0u;
-    uint32_t keep = 0u;
-    const uint32_t limit = (valid < 4u) ? valid : 4u;
-    for (uint32_t r = 0u; r < limit; ++r) {
-      int best_k = -1;
-      float best_s = -INFINITY;
-      for (int k = 0; k < 16; ++k) {
-        if ((used_mask & (1u << k)) != 0u) continue;
-        if (cand_ids[k] < 0 || !isfinite(cand_scores[k])) continue;
-        if (best_k < 0 || cand_scores[k] > best_s) {
-          best_k = k;
-          best_s = cand_scores[k];
-        }
-      }
-      if (best_k < 0) break;
-      used_mask |= (1u << best_k);
-      out_ids[keep] = cand_ids[best_k];
-      const float d = best_s - max_s;
-      out_probs[keep] = (d > -80.0f) ? (exp2f(d * 1.4426950408889634f) * inv_sum) : 0.0f;
-      ++keep;
-    }
-    for (uint32_t r = keep; r < 4u; ++r) {
-      out_ids[r] = -1;
-      out_probs[r] = 0.0f;
-    }
-    *out_count = keep;
   }
   __syncthreads();
 }
@@ -1168,7 +1149,8 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
   constexpr uint32_t kMaxNodes = 16u;
   constexpr uint32_t kMaxDrafts = 15u;
   constexpr uint32_t kRet = 4u;
-  constexpr uint32_t kPoolCap = 64u;
+  constexpr uint32_t kPoolCap = DraftFrontier::capacity;
+  static_assert(kRet == 4u && kMaxNodes * kRet == kPoolCap);
 
   alignas(16) __shared__ float s_pred_h[256];
   __shared__ int32_t  prim_ids[kMaxDrafts][kRet];
@@ -1182,13 +1164,9 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
   __shared__ uint8_t  node_is_primary[kMaxNodes];
   __shared__ uint8_t  node_ext_steps[kMaxNodes];
 
-  __shared__ uint8_t  pool_parent[kPoolCap];
   __shared__ int32_t  pool_token[kPoolCap];
-  __shared__ uint8_t  pool_depth[kPoolCap];
   __shared__ float    pool_reach[kPoolCap];
-  __shared__ uint8_t  pool_is_primary[kPoolCap];
-  __shared__ uint8_t  pool_ext_steps[kPoolCap];
-  __shared__ uint8_t  pool_used[kPoolCap];
+  DraftFrontier pool{};
 
   __shared__ int32_t  recomp_ids[kRet];
   __shared__ float    recomp_probs[kRet];
@@ -1199,7 +1177,6 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
   __shared__ uint8_t  s_old_to_new[kMaxNodes];
   __shared__ uint16_t s_masks[kMaxNodes];
 
-  __shared__ int32_t  s_next_pred;
   __shared__ uint32_t s_use_chain;
   __shared__ uint32_t s_done;
   __shared__ uint32_t s_recomp_flag;
@@ -1207,9 +1184,7 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
   __shared__ int32_t  s_recomp_pred;
   __shared__ uint8_t  s_recomp_parent;
   __shared__ float    s_recomp_reach;
-  __shared__ uint8_t  s_recomp_ext;
   __shared__ uint32_t s_num_nodes;
-  __shared__ uint32_t s_pool_size;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int32_t anchor = d_anchor_ptr ? *d_anchor_ptr : 0;
@@ -1226,8 +1201,6 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
                       proposal != nullptr ? proposal->score : 0.0f,
                       proposal != nullptr ? proposal->decay : 1.0f};
   uint32_t injected = 0u;
-  if (tid == 0) out_draft_toks[0] = anchor;
-
   // 1. Score primary chain [0..draft_rows-1] via Markov codebook
   int32_t pred = anchor;
   float prod4 = 1.0f;
@@ -1239,20 +1212,10 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
         s_pred_h, s_cand_scores, s_cand_ids,
         prim_ids[row], prim_probs[row], &prim_count[row]);
     if (tid == 0) {
-      int32_t next_p = -1;
-      if (prim_count[row] > 0u) {
-        next_p = prim_ids[row][0];
-      } else {
-        next_p = top16_idx[row * 16u];
-        any_invalid = true;
-      }
-      out_draft_toks[row + 1u] = next_p;
-      if (row < 4u) prod4 *= (prim_count[row] > 0u) ? prim_probs[row][0] : 0.0f;
-      s_next_pred = next_p;
+      any_invalid |= prim_count[row] == 0u;
+      if (row < 4u) prod4 *= prim_probs[row][0];
     }
-    __syncthreads();
-    pred = s_next_pred;
-    __syncthreads();
+    pred = prim_ids[row][0];
   }
 
   // 2. High-confidence fast path: prod4 >= p_lock -> pure 1+15 linear chain
@@ -1260,9 +1223,13 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
     s_use_chain = (any_invalid || draft_rows < 4u || (suffix_len == 0u && prod4 >= p_lock)) ? 1u : 0u;
   }
   __syncthreads();
+  // Publish the primary path once. The chain reads LDS, never GTT.
+  const bool active_node = tid < static_cast<int>(target_nodes);
+  const int32_t primary = active_node && tid != 0 ? prim_ids[tid - 1][0] : anchor;
+  if (active_node) out_draft_toks[tid] = primary;
   if (s_use_chain != 0u) {
-    if (tid < static_cast<int>(target_nodes)) {
-      out_tree_tokens[tid] = (tid == 0) ? anchor : out_draft_toks[tid];
+    if (active_node) {
+      out_tree_tokens[tid] = primary;
       out_tree_parent[tid] = (tid == 0) ? 0u : static_cast<uint8_t>(tid - 1);
       out_tree_depth[tid]  = tid;
       out_tree_masks[tid]  = static_cast<uint16_t>((1u << (tid + 1)) - 1u);
@@ -1285,46 +1252,21 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
     node_is_primary[0] = 1u;
     node_ext_steps[0] = 0u;
     s_num_nodes = 1u;
-    uint32_t ps = 0u;
-    const uint32_t c0 = prim_count[0];
-    for (uint32_t j = 0u; j < c0 && ps < kPoolCap; ++j) {
-      pool_parent[ps] = 0u;
-      pool_token[ps] = prim_ids[0][j];
-      pool_depth[ps] = 1u;
-      pool_reach[ps] = prim_probs[0][j];
-      pool_is_primary[ps] = (j == 0u) ? 1u : 0u;
-      pool_ext_steps[ps] = 0u;
-      pool_used[ps] = 0u;
-      ++ps;
+    pool.add(0, prim_count[0]);
+    for (uint32_t j = 0; j < prim_count[0]; ++j) {
+      pool_token[j] = prim_ids[0][j];
+      pool_reach[j] = prim_probs[0][j];
     }
-    s_pool_size = ps;
     s_done = 0u;
   }
   __syncthreads();
 
   for (uint32_t step = 1u; step < target_nodes; ++step) {
     if (tid == 0) {
-      uint32_t best_c = kPoolCap;
-      float best_r = -1.0f;
-      const uint32_t ps = s_pool_size;
-      for (uint32_t c = 0u; c < ps; ++c) {
-        if (pool_used[c] != 0u) continue;
-        const float r = pool_reach[c];
-        bool better = (best_c == kPoolCap || r > best_r);
-        if (!better && r == best_r) {
-          if (pool_is_primary[c] != pool_is_primary[best_c]) {
-            better = pool_is_primary[c] > pool_is_primary[best_c];
-          } else if (pool_depth[c] != pool_depth[best_c]) {
-            better = pool_depth[c] < pool_depth[best_c];
-          }
-        }
-        if (better) {
-          best_c = c;
-          best_r = r;
-        }
-      }
+      uint32_t best_c = pool.best(pool_reach, node_is_primary, node_depth);
+      const float best_r = best_c == kPoolCap ? -1.0f : pool_reach[best_c];
       s_recomp_flag = 0u;
-      best_c = path.pick(best_c, best_r, ps, pool_parent, pool_token, pool_used, suffix);
+      best_c = path.pick(best_c, best_r, pool, pool_token, suffix);
       if (best_c == SuffixFrontier::inject) {
         const uint32_t nid = s_num_nodes++;
         node_token[nid] = suffix[path.depth];
@@ -1338,14 +1280,15 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
       } else if (best_c == kPoolCap) {
         s_done = 1u;
       } else {
-        pool_used[best_c] = 1u;
+        pool.take(best_c);
+        const uint32_t parent = best_c / kRet;
         const uint32_t nid = s_num_nodes++;
         node_token[nid] = pool_token[best_c];
-        node_parent[nid] = pool_parent[best_c];
-        node_depth[nid] = pool_depth[best_c];
+        node_parent[nid] = static_cast<uint8_t>(parent);
+        node_depth[nid] = node_depth[parent] + 1u;
         node_reach[nid] = pool_reach[best_c];
-        node_is_primary[nid] = pool_is_primary[best_c];
-        node_ext_steps[nid] = pool_ext_steps[best_c];
+        node_is_primary[nid] = pool.primary(best_c, node_is_primary);
+        node_ext_steps[nid] = node_is_primary[parent] ? 0u : node_ext_steps[parent] + 1u;
 
         // Advance along a matching neural edge even if it won on its own score,
         // applying gentler decay because neural and history independently agree.
@@ -1354,18 +1297,11 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
         if (next_row < draft_rows && step + 1u < target_nodes) {
           if (node_is_primary[nid] != 0u) {
             const uint32_t cn = prim_count[next_row];
-            uint32_t pcur = s_pool_size;
-            for (uint32_t j = 0u; j < cn && pcur < kPoolCap; ++j) {
-              pool_parent[pcur] = static_cast<uint8_t>(nid);
-              pool_token[pcur] = prim_ids[next_row][j];
-              pool_depth[pcur] = static_cast<uint8_t>(next_row + 1u);
-              pool_reach[pcur] = node_reach[nid] * prim_probs[next_row][j];
-              pool_is_primary[pcur] = (j == 0u) ? 1u : 0u;
-              pool_ext_steps[pcur] = 0u;
-              pool_used[pcur] = 0u;
-              ++pcur;
+            pool.add(nid, cn);
+            for (uint32_t j = 0; j < cn; ++j) {
+              pool_token[kRet * nid + j] = prim_ids[next_row][j];
+              pool_reach[kRet * nid + j] = node_reach[nid] * prim_probs[next_row][j];
             }
-            s_pool_size = pcur;
           } else if (node_ext_steps[nid] < 2u &&
                      (node_depth[nid] <= 3u || (node_depth[nid] <= 5u && node_reach[nid] >= 0.15f))) {
             s_recomp_flag = 1u;
@@ -1373,7 +1309,6 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
             s_recomp_pred = node_token[nid];
             s_recomp_parent = static_cast<uint8_t>(nid);
             s_recomp_reach = node_reach[nid];
-            s_recomp_ext = static_cast<uint8_t>(node_ext_steps[nid] + 1u);
           }
         }
       }
@@ -1389,18 +1324,11 @@ extern "C" __global__ void __launch_bounds__(256) df2_adaptive_tree16_suffix_ker
           recomp_ids, recomp_probs, &recomp_valid);
       if (tid == 0) {
         const uint32_t push_n = (recomp_valid < 2u) ? recomp_valid : 2u;
-        uint32_t pcur = s_pool_size;
-        for (uint32_t j = 0u; j < push_n && pcur < kPoolCap; ++j) {
-          pool_parent[pcur] = s_recomp_parent;
-          pool_token[pcur] = recomp_ids[j];
-          pool_depth[pcur] = static_cast<uint8_t>(s_recomp_row + 1);
-          pool_reach[pcur] = s_recomp_reach * recomp_probs[j] * ext_gamma;
-          pool_is_primary[pcur] = 0u;
-          pool_ext_steps[pcur] = s_recomp_ext;
-          pool_used[pcur] = 0u;
-          ++pcur;
+        pool.add(s_recomp_parent, push_n);
+        for (uint32_t j = 0; j < push_n; ++j) {
+          pool_token[kRet * s_recomp_parent + j] = recomp_ids[j];
+          pool_reach[kRet * s_recomp_parent + j] = s_recomp_reach * recomp_probs[j] * ext_gamma;
         }
-        s_pool_size = pcur;
       }
     }
     // All waves must consume the flags before lane zero starts the next step.

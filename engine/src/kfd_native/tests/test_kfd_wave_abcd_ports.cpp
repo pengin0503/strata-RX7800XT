@@ -93,22 +93,45 @@ void test_repack_tiles() {
 
 void test_suffix_frontier() {
     using namespace strata::glimmer::df2_hip;
+    // The GPU maps invalid candidates to -infinity. Compare simultaneous
+    // lane ranks to the previous repeated strict-maximum scan.
+    for (unsigned mask = 0; mask < 65536; ++mask) {
+        float values[16];
+        for (unsigned i = 0; i < 16; ++i) {
+            values[i] = mask & (1u << i) ? static_cast<float>((i * 7 + mask) % 5) : -INFINITY;
+        }
+        unsigned used = 0;
+        for (unsigned k = 0; k < 4; ++k) {
+            unsigned winner = 16;
+            for (unsigned i = 0; i < 16; ++i) {
+                if ((used & (1u << i)) || !std::isfinite(values[i])) continue;
+                if (winner == 16 || values[i] > values[winner]) winner = i;
+            }
+            if (winner == 16) break;
+            KFD_CHECK(draft_rank16(values, winner) == k);
+            used |= 1u << winner;
+        }
+    }
     // First token shared with a neural alternative. Same token under another
     // parent is unrelated. A losing copy stays eligible in the next step.
-    const uint8_t parent[] = {0, 0, 1, 2};
-    const int32_t tok[] = {11, 12, 13, 14};
-    const uint8_t used[] = {0, 0, 0, 0};
+    const int32_t tok[64] = {11, 12, 0, 0, 13, 0, 0, 0, 14};
+    DraftFrontier pool{};
+    pool.add(0, 2);
+    pool.add(1, 1);
+    pool.add(2, 1);
     const int32_t suffix[] = {12, 13, 14};
     SuffixFrontier f{3, 0.5f, 0.75f};
-    KFD_CHECK(f.pick(0, 0.9f, 4, parent, tok, used, suffix) == 0);
+    KFD_CHECK(f.pick(0, 0.9f, pool, tok, suffix) == 0);
     KFD_CHECK(!f.accept(1, 0, 11, suffix));
-    KFD_CHECK(f.pick(0, 0.4f, 4, parent, tok, used, suffix) == 1);
+    KFD_CHECK(f.pick(0, 0.4f, pool, tok, suffix) == 1);
+    pool.take(1); // higher-ranked sibling remains eligible
+    KFD_CHECK(f.pick(0, 0.4f, pool, tok, suffix) == SuffixFrontier::inject);
     KFD_CHECK(f.accept(2, 0, 12, suffix));
     KFD_CHECK(!f.accept(3, 1, 13, suffix));
-    KFD_CHECK(f.pick(2, 0.1f, 4, parent, tok, used, suffix) == SuffixFrontier::inject);
+    KFD_CHECK(f.pick(4, 0.1f, pool, tok, suffix) == SuffixFrontier::inject);
     KFD_CHECK(f.accept(4, 2, 13, suffix));
     KFD_CHECK(f.accept(5, 4, 14, suffix));
-    KFD_CHECK(f.pick(2, 0.0f, 4, parent, tok, used, suffix) == 2);
+    KFD_CHECK(f.pick(4, 0.0f, pool, tok, suffix) == 4);
     KFD_CHECK(!f.accept(6, 5, 15, suffix));
     // Discovery order root, copy, primary, copy, primary.
     uint8_t parents[] = {0, 0, 0, 1, 2};
@@ -122,8 +145,48 @@ void test_suffix_frontier() {
         KFD_CHECK(masks[i] == expected[i]);
         KFD_CHECK(inverse[order[i]] == i);
     }
+    // Compare every winner against a full scan, including equal and
+    // underflowed probabilities, missing rows and out-of-order history picks.
+    uint32_t state = 19;
+    auto next = [&] { state = state * 1664525u + 1013904223u; return state >> 8; };
+    for (int trial = 0; trial < 2048; ++trial) {
+        DraftFrontier candidates{};
+        float scores[64]{};
+        bool live[64]{};
+        uint8_t depth[16]{}, main[16]{};
+        for (uint32_t p = 0; p < 16; ++p) {
+            depth[p] = static_cast<uint8_t>(next() % 15);
+            main[p] = static_cast<uint8_t>(next() % 2);
+            const unsigned count = next() % 5;
+            candidates.add(p, count);
+            unsigned score = next() % 16;
+            for (unsigned j = 0; j < count; ++j) {
+                const auto c = 4*p+j;
+                score = next() % (score+1);
+                scores[c] = static_cast<float>(score) / 16;
+                if (next() % 3 == 0) candidates.take(c);
+                else live[c] = true;
+            }
+        }
+        for (;;) {
+            unsigned best = 64;
+            for (unsigned i = 0; i < 64; ++i) {
+                if (!live[i]) continue;
+                if (best == 64 || scores[i] > scores[best]) best = i;
+                else if (scores[i] == scores[best]) {
+                    const bool a = main[i/4] && i%4 == 0;
+                    const bool b = main[best/4] && best%4 == 0;
+                    if (a != b ? a : depth[i/4] < depth[best/4]) best = i;
+                }
+            }
+            KFD_CHECK(candidates.best(scores, main, depth) == best);
+            if (best == 64) break;
+            candidates.take(best);
+            live[best] = false;
+        }
+    }
     SuffixFrontier empty{0, 1.0f, 1.0f};
-    KFD_CHECK(empty.pick(0, 0.1f, 4, parent, tok, used, nullptr) == 0);
+    KFD_CHECK(empty.pick(0, 0.1f, pool, tok, nullptr) == 0);
     KFD_CHECK(!empty.accept(1, 0, 11, nullptr));
 }
 
@@ -1638,11 +1701,11 @@ void test_q8_0_tile16_soa_and_suffix_neural_agree() {
     KFD_CHECK(f_inj.accept(2, 1, 102, suffix, false));
     KFD_CHECK(f_agr.accept(2, 1, 102, suffix, true));
     // After 2 neural-agreed steps, score = 0.55 * 0.85^2 = 0.397375 > 0.30, whereas unagreed = 0.55 * 0.70^2 = 0.2695 < 0.30
-    const uint8_t parents[] = {0};
-    const int32_t tokens[]  = {999};
-    const uint8_t used[]    = {0};
-    KFD_CHECK(f_agr.pick(0, 0.30f, 1, parents, tokens, used, suffix) == SuffixFrontier::inject);
-    KFD_CHECK(f_inj.pick(0, 0.30f, 1, parents, tokens, used, suffix) == 0u);
+    strata::glimmer::df2_hip::DraftFrontier pool{};
+    pool.add(0, 1);
+    const int32_t tokens[64] = {999};
+    KFD_CHECK(f_agr.pick(0, 0.30f, pool, tokens, suffix) == SuffixFrontier::inject);
+    KFD_CHECK(f_inj.pick(0, 0.30f, pool, tokens, suffix) == 0u);
 }
 
 // 29. Real loopback TCP verification of KfdHttpServer (/v1/status 2-GPU JSON,

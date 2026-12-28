@@ -142,3 +142,24 @@ FP16 なら 28、圧縮なら既存 01 と 29 が最初の比較対象。
 [Enigma の実測条件](https://github.com/jarojarojaro-jaro/enigma-labz/blob/6ec17a6ce06113b9d232eb6faa3568859c1ff182/muse-glimmer-1.5-30b/README.md#L37-L48) は 24 GB 機と独自サーバー。
 起動時のディスク先読みや他機種の短縮率は見積もりに含めない。各リンクは調査時のコミットに固定。
 外部コードの取り込みなし。実装でソースを再利用する場合は各版のライセンスと表示条件を個別に確認する。
+
+<a id="ports-36-47"></a>
+
+## 追加調査 36〜47
+
+[12件の設計・容量表・比較手順](RX7800XT_GLIMMER_PORTS_36_47.md) · 基準 `14d4df699`。表の出典は移植の着想を得た処理。Strata 固有の変更点と見積もりは番号別の設計を参照。
+
+| ID | 外部実装で確認した処理 | Strata で試す変更 |
+|---|---|---|
+| [36](RX7800XT_GLIMMER_PORTS_36_47.md#p36) | [llama.cpp の配置比較](https://github.com/ggml-org/llama.cpp/blob/2da0b02475e852c933bc6613ca86b9a2161440ee/common/fit.cpp#L220-L246) | 単発の FP16 必要量を実際の圧縮形式の確保量と比較 |
+| [37](RX7800XT_GLIMMER_PORTS_36_47.md#p37) | [vLLM の KV 更新のみの経路](https://github.com/vllm-project/vllm/blob/b97ae44ff245ed71432124d74aa9548bdb280b77/vllm/model_executor/models/gemma4.py#L617-L648) | 途中の入力タイルの層51で Q と Gate の投影を省く |
+| [38](RX7800XT_GLIMMER_PORTS_36_47.md#p38) | [llama.cpp の最終出力行選択](https://github.com/ggml-org/llama.cpp/blob/2da0b02475e852c933bc6613ca86b9a2161440ee/src/models/llama.cpp#L157-L172) | 最後の入力タイルの層51で FFN に渡す行を絞る |
+| [39](RX7800XT_GLIMMER_PORTS_36_47.md#p39) | [FlashInfer の追記位置](https://github.com/flashinfer-ai/flashinfer/blob/5faa8cd5045ca6ba7f0dc0949797a492153a2f17/flashinfer/page.py#L639-L671) | 4〜15行の追記で無効行の KV 書込みと先行退避を防ぐ |
+| [40](RX7800XT_GLIMMER_PORTS_36_47.md#p40) | [Sequoia の木の予算配分](https://github.com/Infini-AI-Lab/Sequoia/blob/0ff3ff71475ca148f2dfb7545e0de5caf5c67b39/tree_search.py#L31-L50) | Tree16 の幅を維持し、到達率で親と子の順位を事前に配分 |
+| [41](RX7800XT_GLIMMER_PORTS_36_47.md#p41) | [Quest の符号別極値](https://github.com/mit-han-lab/Quest/blob/01c1623bf9395009520874e989e29f683203b357/evaluation/quest_attention.py#L146-L184) | RotG4 の K をページ別に要約し、通常生成で読む範囲を選択 |
+| [42](RX7800XT_GLIMMER_PORTS_36_47.md#p42) | [KVQuant の K の外れ値制限](https://github.com/SqueezeAILab/KVQuant/blob/57a238357f0ffe50084670fcd5781c9848f80ea2/quant/llama_simquant.py#L266-L283) | K の復号誤差が最大の次元だけを補正 |
+| [43](RX7800XT_GLIMMER_PORTS_36_47.md#p43) | [MInference の列と対角の集計](https://github.com/microsoft/MInference/blob/eaa226e211caf3ae2d523e5abc3805b354b2770f/minference/modules/minference_forward.py#L232-L247) | 直前の入力タイルから次に読む列と相対距離を選ぶ |
+| [44](RX7800XT_GLIMMER_PORTS_36_47.md#p44) | [vLLM の窓外保持](https://github.com/vllm-project/vllm/blob/b97ae44ff245ed71432124d74aa9548bdb280b77/vllm/v1/core/single_type_kv_cache_manager.py#L1432-L1440) | 編集で直前の圧縮境界をまたいだときだけ原本64行を復元 |
+| [45](RX7800XT_GLIMMER_PORTS_36_47.md#p45) | [SGLang の投入と結果処理の重畳](https://github.com/sgl-project/sglang/blob/00ee9ce2e99a87abea712d3f6aee2a3b69ef7f6d/python/sglang/srt/managers/scheduler.py#L2618-L2638) | 確定済み本文の送信を次の生成ラウンドに重ねる |
+| [46](RX7800XT_GLIMMER_PORTS_36_47.md#p46) | [llama.cpp の GPU 別容量計算](https://github.com/ggml-org/llama.cpp/blob/2da0b02475e852c933bc6613ca86b9a2161440ee/common/fit.cpp#L452-L471) | 実確保と同じ KV 形式を使って RTX 3060 への FFN 分割を決める |
+| [47](RX7800XT_GLIMMER_PORTS_36_47.md#p47) | [vLLM の入力行数制限](https://github.com/vllm-project/vllm/blob/b97ae44ff245ed71432124d74aa9548bdb280b77/vllm/v1/core/sched/scheduler.py#L909-L926) | 圧縮サーバーで先頭2,112行だけ広いタイルを許す |

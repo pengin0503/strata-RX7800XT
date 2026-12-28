@@ -4,14 +4,14 @@
 
 ## 移植設計（2026-12-28・未実装、実機未測定）
 
-**[35件の適用条件・メモリ見積もり・実験順](research/RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md)** から番号別に参照できる。
-[同時に変えない項目と判定基準](research/RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md#gates) も確認する。
+**[36〜47 の追加設計](research/RX7800XT_GLIMMER_PORTS_36_47.md)** · [01〜35 の適用条件と実験順](research/RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md) · [全47件の移植元](research/RX7800XT_GLIMMER_EXTERNAL_PORTS.md)
 
-[移植候補 01〜35 と出典](research/RX7800XT_GLIMMER_EXTERNAL_PORTS.md) · [既存設計 A〜D](superpowers/specs/2026-12-28-glimmer-engine-ports-design.md) · [追加設計 28〜35](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md)
+[既存設計 A〜D](superpowers/specs/2026-12-28-glimmer-engine-ports-design.md) · [追加設計 28〜35](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md) · [同時に変えない項目と判定基準](research/RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md#gates)
 
 1. **38,401 入力の経路を確認**。[判定根拠](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#route) と [再現手順](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#measure) を参照。現行 KFD は圧縮時に `--profile-v16` を拒否する。68.91 ms の RotG4 への帰属は保留。
-2. FP16 の長文生成は [28 同じ行の2ヘッド](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#fp16)、RotG4 は設計 A の4行共有を先に比較。圧縮時の新規入力は [29 行列積128行・履歴更新64行](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#pf128) を独立に試す。
-3. 通常のチャットは [34 入力中の切断](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#cancel) と [35 同じ指示の再利用](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#system)。混成2枚の会話退避は設計 B、LM-Head 分割前に Draft の上位語彙タイルを保護するのは設計 C。
+2. **単体で配置を比較**。[36 入力38,401・生成上限512で FP16 と RotG4 を比較](research/RX7800XT_GLIMMER_PORTS_36_47.md#measure) は現行バイナリで試せる。その後、FP16 は [28 同じ行の2ヘッド](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#fp16)、RotG4 は設計 A の4行共有を評価。
+3. **圧縮サーバー**では [44 境界をまたぐ編集](research/RX7800XT_GLIMMER_PORTS_36_47.md#p44) と、新規入力の [47 先頭の広いタイル](research/RX7800XT_GLIMMER_PORTS_36_47.md#p47)・[29 圧縮開始後の行列積128行](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#pf128) を別々に調べる。通常のチャットは [34 入力中の切断](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#cancel) と [35 同じ指示の再利用](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#system)。
+4. **混成2枚**で旧2ビットを使う場合は [46 分割前の容量見積もりと実確保の差](research/RX7800XT_GLIMMER_PORTS_36_47.md#p46) を先に確認。会話退避は設計 B、LM-Head 分割前に Draft の上位語彙タイルを保護するのは設計 C。
 
 ## Current records
 

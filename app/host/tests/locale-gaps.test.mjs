@@ -220,3 +220,17 @@ test('the /plan, /research and /new hints and the four "Open ..." hints are tran
   setTranslationLanguage('en');
   assert.equal(tr('Open Skills'), 'Open Skills');
 });
+
+test('Japanese drop instructions name the actual browse button and keep the model filename', () => {
+  setTranslationLanguage('ja');
+  try {
+    const button = tr('Browse local file');
+    assert.equal(button, 'ファイルを選択');
+    const hint = tr('Your browser hid the full path for "{0}". Use Browse local file to load it.', ['試験用.mix']);
+    assert.ok(hint.includes('試験用.mix'));
+    assert.ok(hint.includes(button));
+    assert.match(tr('Use local model files (.gguf, .strata, or .mix)…'), /読み込む.*\.mix/);
+  } finally {
+    setTranslationLanguage('en');
+  }
+});

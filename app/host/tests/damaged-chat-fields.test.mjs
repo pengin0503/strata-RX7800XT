@@ -13,11 +13,35 @@ const load = async name => {
 const { recentChats, recentChatDescription } = await load('lib/recent-chats.ts');
 const { repairSession } = await load('lib/session-repair.ts');
 // format.ts reads the language through ./i18n (the catalogs): bundled here with a one-line stand-in for it
-const formatBundle = await build({ entryPoints: [new URL('../src/lib/format.ts', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')], bundle: true, write: false, format: 'esm', platform: 'node', plugins: [{ name: 'i18n-stub', setup(b) {
-  b.onResolve({ filter: /^\.\/i18n$/ }, () => ({ path: 'i18n', namespace: 'stub' }));
-  b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export const tr = s => s; export const localeTag = () => "en"; export const currentLanguage = () => "en";', loader: 'js' }));
-} }] });
-const { relTimeShort } = await import(`data:text/javascript;base64,${Buffer.from(formatBundle.outputFiles[0].text).toString('base64')}`);
+async function loadFormat(language) {
+  const formatBundle = await build({
+    entryPoints: [new URL('../src/lib/format.ts', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')],
+    bundle: true, write: false, format: 'esm', platform: 'node',
+    plugins: [{ name: 'i18n-stub', setup(b) {
+      b.onResolve({ filter: /^\.\/i18n$/ }, () => ({ path: 'i18n', namespace: 'stub' }));
+      b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
+        contents: `export const localeTag = () => ${JSON.stringify(language)};`, loader: 'js',
+      }));
+    } }],
+  });
+  return import(`data:text/javascript;base64,${Buffer.from(formatBundle.outputFiles[0].text).toString('base64')}`);
+}
+const { relTimeShort } = await loadFormat('en');
+
+test('Japanese chat ages use compact dates and distinguish elapsed time from clock time', async () => {
+  const { relTimeShort, relTime } = await loadFormat('ja');
+  const now = Date.now();
+  assert.equal(relTimeShort(''), '');
+  assert.equal(relTimeShort(now), '今');
+  assert.equal(relTimeShort(now - 46 * 60_000), '46分前');
+  assert.equal(relTimeShort(now - 3 * 3600_000), '3時間前');
+  assert.equal(relTimeShort(now - 2 * 86400_000), '2日前');
+  assert.equal(relTime(now - 3 * 3600_000), '3時間前');
+  const old = new Date(new Date().getFullYear() - 1, 3, 6, 12);
+  assert.equal(relTimeShort(old), '4/6');
+  assert.equal(relTime(old), '4月6日');
+});
+
 
 const good = (id, updatedAt) => ({ id, title: `Chat ${id}`, createdAt: updatedAt, updatedAt, workspace: 'C:\\Work', messages: [{ id: 'm1', role: 'user', content: `Hello from ${id}`, at: updatedAt }] });
 const store = () => [

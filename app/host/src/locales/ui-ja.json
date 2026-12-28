@@ -60,5 +60,16 @@
  "glimmerLong": "長文",
  "glimmerFast": "高速",
  "glimmerKfdLora": "KFD では LoRA は使用できません。",
- "glimmerContextHint": "RX 単体でメモリが不足するときは 32K を選んでください。"
+ "glimmerContextHint": "RX 単体でメモリが不足するときは 32K を選んでください。",
+ "localModelChoose": "ローカルモデルを読み込む（.gguf、.strata、.mix）",
+ "localModelGuide": "モデルのフォルダーか、.gguf、.strata、.mix のいずれかのファイルを選んでください。ファインチューニング版、マージ版、量子化版も選べます。Strata がファイルを確認して読み込みます。コピーやダウンロードは行わず、元のファイルも変更しません。",
+ "localModelPath": "モデルのフォルダーまたはファイル（.gguf、.strata、.mix）",
+ "localModelPathHidden": "ブラウザーから「{0}」のフルパスを取得できません。「ファイルを選択」から開いてください。",
+ "localModelDropHint": "モデルファイル（.gguf、.strata、.mix）をドロップするか、「ファイルを選択」から開いてください。",
+ "localModelResume": "前回のモデルを再開",
+ "localModelBrowse": "ファイルを選択",
+ "localModelDrop": "ここにモデルファイルをドロップして読み込む",
+ "localModelFormats": "対応形式は .gguf、.strata、.mix です",
+ "qwenMainEngine": "Strata のメインエンジンを使う",
+ "qwenMainEngineHint": "Compact、Balanced、Ultra で常にメインエンジンを使います（STRATA_QWEN4_ON_MAIN=1）。オフの場合、NVIDIA または Intel の GPU にモデルが収まらないときに自動で選択します。"
 }

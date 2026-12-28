@@ -29,50 +29,43 @@ export function clockTime(iso: string | number | Date): string {
         return '—';
     return d.toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit', hour12: false });
 }
-export function relTime(iso: string | number | Date): string {
+// The sidebar formats every session on store updates, including during streaming.
+const chatDates = new Map<string, Intl.DateTimeFormat>();
+function chatAge(iso: string | number | Date, compact: boolean): string {
     const d = new Date(iso);
     const then = d.getTime();
     if (!Number.isFinite(then))
         return '';
+    const locale = localeTag();
+    const ja = locale === 'ja';
     const diff = Date.now() - then;
     if (diff < 45000)
-        return 'just now';
+        return ja ? (compact ? '今' : 'たった今') : (compact ? 'now' : 'just now');
+    const suffix = compact ? '' : ' ago';
     const mins = Math.round(diff / 60000);
     if (mins < 60)
-        return `${mins}m ago`;
+        return ja ? `${mins}分前` : `${mins}m${suffix}`;
     const hours = Math.round(mins / 60);
     if (hours < 24)
-        return `${hours}h ago`;
+        return ja ? `${hours}時間前` : `${hours}h${suffix}`;
     const days = Math.round(hours / 24);
     if (days < 7)
-        return `${days}d ago`;
-    return d.toLocaleDateString(localeTag(), { month: 'short', day: 'numeric' });
+        return ja ? `${days}日前` : `${days}d${suffix}`;
+    if (ja && compact)
+        return `${d.getMonth() + 1}/${d.getDate()}`;
+    let format = chatDates.get(locale);
+    if (!format) {
+        format = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' });
+        chatDates.set(locale, format);
+    }
+    return format.format(d);
 }
-/**
- * The same age without the words: "9m", "3h", "5d".
- *
- * A sidebar row has no width to spare, and "26m ago" cost a third of the space a
- * chat title needed (the title was the thing being cut). The unit carries the
- * meaning on its own; the sentence form stays everywhere there is room for it.
- */
+export function relTime(iso: string | number | Date): string {
+    return chatAge(iso, false);
+}
+/** A short age or date to leave room for the chat title. */
 export function relTimeShort(iso: string | number | Date): string {
-    const d = new Date(iso);
-    const then = d.getTime();
-    if (!Number.isFinite(then))
-        return '';                                   // a chat file without a usable date shows no time, not "NaNm"
-    const diff = Date.now() - then;
-    if (diff < 45000)
-        return 'now';
-    const mins = Math.round(diff / 60000);
-    if (mins < 60)
-        return `${mins}m`;
-    const hours = Math.round(mins / 60);
-    if (hours < 24)
-        return `${hours}h`;
-    const days = Math.round(hours / 24);
-    if (days < 7)
-        return `${days}d`;
-    return d.toLocaleDateString(localeTag(), { month: 'short', day: 'numeric' });
+    return chatAge(iso, true);
 }
 export function duration(ms: number): string {
     if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0)

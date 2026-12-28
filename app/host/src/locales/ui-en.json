@@ -60,5 +60,16 @@
  "glimmerLong": "Long context",
  "glimmerFast": "Fast",
  "glimmerKfdLora": "LoRA is unavailable with KFD.",
- "glimmerContextHint": "If memory runs out with one GPU, try 32K."
+ "glimmerContextHint": "If memory runs out with one GPU, try 32K.",
+ "localModelChoose": "Use local model files (.gguf, .strata, or .mix)…",
+ "localModelGuide": "Already have a local model on this computer, such as a fine-tune, merge, or quantization? Choose the folder that holds its files, or one of its .gguf, .strata, or .mix files. Strata checks them, prepares the model and loads it. Nothing is copied or downloaded, and your files are never changed.",
+ "localModelPath": "Folder with the model files, or one .gguf, .strata, or .mix file",
+ "localModelPathHidden": "Your browser hid the full path for \"{0}\". Use Browse local file to load it.",
+ "localModelDropHint": "Drop a local .gguf, .strata, or .mix model file, or use Browse local file.",
+ "localModelResume": "Resume last model",
+ "localModelBrowse": "Browse local file",
+ "localModelDrop": "Drop a local model file to load",
+ "localModelFormats": "Supports .gguf, .strata, and .mix",
+ "qwenMainEngine": "Use main strata engine",
+ "qwenMainEngineHint": "Always use the main strata engine for Compact/Balanced/Ultra (sets STRATA_QWEN4_ON_MAIN=1). Off: Strata chooses it by itself when the model does not fit the graphics card (NVIDIA and Intel)."
 }

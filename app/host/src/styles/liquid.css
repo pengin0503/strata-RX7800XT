@@ -721,7 +721,7 @@ body {
   width: auto;
   min-width: 0;
   margin-left: auto;
-  padding-left: 8px;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   transition: opacity var(--st-t-micro) var(--st-ease-standard);
 }
@@ -795,8 +795,8 @@ html[data-motion='reduced'] .ws__session .navsession__working svg {
   opacity: 1;
   pointer-events: auto;
 }
-.ws__session:hover .navsession__time,
-.ws__session:hover .navsession__unread {
+/* The actions button occupies the end of the row for mouse and keyboard. */
+.ws__session:is(:hover, :focus-within) :is(.navsession__time, .navsession__unread) {
   opacity: 0;
 }
 
@@ -5684,6 +5684,7 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
 .st-toasts {
   top: 72px;
   right: 20px;
+  max-width: calc(100% - 40px);
   gap: 8px;
 }
 .st-toast,
@@ -5707,6 +5708,7 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow-wrap: anywhere;
 }
 .st-toast__title {
   font-size: var(--st-fs-xs);
@@ -5723,9 +5725,23 @@ html[data-motion='reduced'] .chat-preview-toggle[data-unseen='true'] {
   -webkit-line-clamp: 2;
   overflow: hidden;
 }
+/* Keep recovery instructions visible. Bound diagnostic dumps independently
+   so the action and dismiss buttons remain reachable. */
+.st-toast:is([data-tone='warn'], [data-tone='error']) .st-toast__body {
+  display: block;
+  -webkit-line-clamp: unset;
+  max-height: min(9em, 25vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  font-size: var(--st-fs-xs);
+  line-height: 1.5;
+  color: var(--st-ink-soft);
+}
 .st-toast__act.st-btn--sm {
   align-self: flex-start;
-  height: 24px;
+  height: auto;
+  max-width: 100%;
+  white-space: normal;
   min-height: 24px;
   margin-top: 4px;
   padding: 0 9px;
@@ -7254,6 +7270,7 @@ input[type='checkbox']:checked,
   color: var(--st-ink);
 }
 .app :is(.native-choice,.pc-card) { padding: 20px; }
+.native-resume-banner, .native-drop-hint { overflow-wrap: anywhere; }
 .app :is(.family-trigger,.version-trigger) {
   min-height: 46px;
   border-radius: 8px;

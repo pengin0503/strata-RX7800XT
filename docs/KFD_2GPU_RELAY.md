@@ -1,6 +1,14 @@
 # RX 7800 XT と RTX 3060 の FFN 転送を検証する
 
-PF128 と Q6_K の比較元は `0e927b8d1`。前回の CUDA 出力と読み込みの変更も含める場合は `BASE_REV=5bd37eb21`、転送経路全体なら `BASE_REV=01d8b7687` を指定する。**今回の変更後の速度と出力品質は未測定**。実機では PCIe Gen3 x4 の条件、モデルとドラフト、画面出力、分割数を揃える。既存の [実機記録](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261227) とクラウドでの検査結果は別々に扱う。
+Tree16 と作業領域、RTX の Q5_K の比較元は `3a84f60e9`。**変更後の速度と出力品質は未測定**。実機では PCIe Gen3 x4 の条件、モデルとドラフト、画面出力、分割数を揃える。過去の PF128 と Q6_K の比較元は `0e927b8d1`、CUDA 出力と読み込みは `5bd37eb21`、転送経路全体は `01d8b7687`。
+
+## Enigma LABZ を参考にした変更
+
+[Glimmer の候補選択](https://github.com/jarojarojaro-jaro/enigma-labz/blob/bebeba92868bd5a2f0094da0a951d9b2ed88c6d4/muse-glimmer-1.5-30b/citri/draft-tree.patch) と [作業領域・量子化の最適化](https://github.com/jarojarojaro-jaro/enigma-labz/blob/bebeba92868bd5a2f0094da0a951d9b2ed88c6d4/OPTIMIZATIONS.md#muse-glimmer-15-30b) を参考にした。以下は Strata のオフライン比較。参照先の RX 7900 XTX の速度は別環境での実測。
+
+- `1c5e7b498` では Tree16 の候補を 16 レーンで順位付けし、各親の未採用の先頭だけを比較する。履歴コピーは下位候補も選べる。Clang 19 の対象カーネルはコード 19,596 → 11,716 B、LDS 2,836 → 2,524 B、VGPR 65 → 84、スクラッチ 0 B。ファイル全体の厳格検査は変更前後とも同じ 59 件で不合格。ROCm 10.2 で再ビルドし、`--profile-df2` の `sel_walk`、採択数、生成速度、出力一致をコードと日本語で比較する。
+- `1985185e6` では Attention と FFN の一時領域を PM4 同期の前後で共用する。[既存の分割](bench-results/kfd-desktop-prefill-20261227/README.md) に合わせ、全層の広い Gate・Up が融合し、Shared-Row が 64 分割なら、対象領域の計算値は PF512・RTX 29 ブロックで 61.5625 → 28.3125 MiB、PF128・48 ブロックで 27.5 → 18.5 MiB。実機ではピーク VRAM と 1・8・16 行の端数処理を確認する。
+- RTX は Q5_K の上位ビットを 4 個まとめて展開し、Q4_K は直接シフトする。CUDA 13.2 の sm_86 で Q5_K を含む 13 カーネルの `.text` 合計は 652,800 → 577,792 B。全 59 カーネルでスピル 0 B。RTX 側の差を切り分ける場合は `BASE_REV=1985185e6` とし、Q5_K を使う層がベンチに含まれることを確認する。
 
 ## PF128 と Q6_K のオフライン検査
 
@@ -58,7 +66,7 @@ CUDA 13.2 の sm_86 ビルドで 59 カーネルのスタックとスピルは 0
 ```bash
 BASE_TREE="$(mktemp -d)/base"
 OUT="$(mktemp -d)"
-git worktree add --detach "$BASE_TREE" "${BASE_REV:-0e927b8d1}"
+git worktree add --detach "$BASE_TREE" "${BASE_REV:-3a84f60e9}"
 build_dual_kfd() {
   cmake -S "$1/engine/src/kfd_native" -B "$1/build-dual" -DCMAKE_BUILD_TYPE=Release \
     -DSTRATA_KFD_ENABLE_CUDA_SM86=ON -DSTRATA_BUILD_OFFLINE_HSACO=ON &&
@@ -82,8 +90,8 @@ compare_dual_kfd() {
   shift 2
   python3 tools/kfd_unified_bench.py --binary "$tree/build-dual/strata-glimmer-kfd" \
     --hsaco-dir "$tree/build-dual/hsaco" --model "$MODEL" --draft-model "$DRAFT" \
-    --gpu2 cuda --ffn-split-nv "${K:-0}" --card auto --ctx 4096 --dflash2 tree \
-    --variant prefill512 --include-wrap --max-vram-mib "$STRATA_HIP_SAFE_CAP_MIB" \
+    --gpu2 cuda --ffn-split-nv "${K:-0}" --card auto --ctx "${CTX:-4096}" --dflash2 tree \
+    --variant "${PF:-prefill512}" --include-wrap --max-vram-mib "$STRATA_HIP_SAFE_CAP_MIB" \
     --output "$dest" "$@"
 }
 compare_dual_kfd "$BASE_TREE" "$OUT/base.json" &&

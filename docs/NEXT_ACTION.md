@@ -4,6 +4,8 @@
 
 ## Current records
 
+- **2-GPU performance A/B pending** — [Compare against `3a84f60e9`](KFD_2GPU_RELAY.md). Measure Tree16 candidate selection, layer workspace reuse and RTX Q5_K with identical splits and output hashes. Use `CTX=32768 PF=prefill512` and `CTX=262144 PF=prefill128`. Rebuild the runner and HSACOs together.
+
 - **2026-12-27 [Linux-ROCm10.2-headless]** — [Glimmer desktop and dual-GPU verification](bench-results/kfd-desktop-prefill-20261227/README.md). The merged Q4_K_M path passed Needle 3/3 at 256K and 32K with llama4 splitting and the new prefill tail plan. Chat decode measured 83.395 and 111.815 tok/s respectively. The 32K fixed-length run fell from 144.908 to 128.031 tok/s. Next on `rx7800xt-opt`, profile draft rejection positions on held-out code edits with the splitter enabled, comparing full and shortlisted draft heads at the same FFN split. Preserve the transfer, KLD and memory checks. Long-context testing at the full 256K length remains open.
 
 

@@ -1448,17 +1448,10 @@ int main(int argc, char** argv) {
     auto d_xf16      = drv.alloc_buffer(MemoryDomain::VramData, xf16_bytes, false);
     auto d_xi8       = drv.alloc_buffer(MemoryDomain::VramData, scratch.quant * max_width, false);
     auto d_xscale    = drv.alloc_buffer(MemoryDomain::VramData, scratch.quant * (max_width / 32) * 4, false);
-    auto d_q         = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * Q * 4, false);
-    auto d_k         = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * KV * 4, false);
-    auto d_v         = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * KV * 4, false);
     auto d_k_part    = drv.alloc_buffer(MemoryDomain::VramData, 4 * scratch.verify * KV * 4, false);
     auto d_v_part    = drv.alloc_buffer(MemoryDomain::VramData, 4 * scratch.verify * KV * 4, false);
-    auto d_gate      = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * Q * 4, false);
     auto d_attn_out  = drv.alloc_buffer(MemoryDomain::VramData, scratch.attention * Q * 4, false);
-    auto d_proj_out  = drv.alloc_buffer(MemoryDomain::VramData, scratch.projection * H * 4, false);
     const auto ffn = ffn_scratch_bytes(scratch.activation, I_amd, all_wide_fused);
-    auto d_ffn_gate  = drv.alloc_buffer(MemoryDomain::VramData, ffn.gate, false);
-    auto d_ffn_up    = drv.alloc_buffer(MemoryDomain::VramData, ffn.up, false);
     // Wide prefill projects just its final row. Only verify and short tails
     // reduce more logits, with at most 16 (or Tree32's 32) rows.
     auto d_part_val  = drv.alloc_buffer(MemoryDomain::VramData, scratch.verify * lm_tiles * 4, false);
@@ -1482,31 +1475,38 @@ int main(int argc, char** argv) {
     auto ib_v16_pre  = drv.alloc_buffer(MemoryDomain::VramData, 1u << 20, true, abi::kGpuPageSize, true);
     auto ib_v16_post = drv.alloc_buffer(MemoryDomain::VramData, 256u << 10, true, abi::kGpuPageSize, true);
     auto ib_repack   = drv.alloc_buffer(MemoryDomain::GttCoherent, 256u << 10, true, abi::kGpuPageSize, true);
-    if (!d_x || !d_norm || !d_xf16 || !d_xi8 || !d_xscale || !d_q || !d_k || !d_v || !d_gate || !d_attn_out ||
-        !d_proj_out || !d_ffn_gate || !d_ffn_up || !d_part_val || !d_part_idx || !d_btaps_f16 ||
+    if (!d_x || !d_norm || !d_xf16 || !d_xi8 || !d_xscale || !d_attn_out ||
+        !d_part_val || !d_part_idx || !d_btaps_f16 ||
         !ib_decode || !ib_v16_pre || !ib_v16_post || !ib_repack) {
         std::cerr << "[FAIL] Scratch/control buffer alloc failed\n";
         return 1;
     }
 
-    // Shared-Row Attention scratch (16.25 MiB at M=16, num_splits=64; 256B-aligned)
-    struct SharedRowAttnScratchSpec {
-        KfdBuffer slab{};
-        uint64_t part_o{0}, part_m{0}, part_l{0}, total_bytes{0};
-        bool valid() const noexcept { return slab.gpu_va != 0ull; }
-    } sr_scratch{};
-    if (has_shared_row_kernels) {
-        const auto sr = shared_row_scratch_bytes(row_prefill, swa_ar, ctx_len, cold);
-        auto sr_buf = drv.alloc_buffer(MemoryDomain::VramData, sr.total, false);
-        if (sr_buf) {
-            sr_scratch.slab = *sr_buf;
-            sr_scratch.part_o = sr_buf->gpu_va;
-            sr_scratch.part_m = sr_buf->gpu_va + sr.output;
-            sr_scratch.part_l = sr_buf->gpu_va + sr.output + sr.stats;
-            sr_scratch.total_bytes = sr.total;
-        }
+    // Only transient target activations share this slab. The asynchronous
+    // draft queue, taps, KV caches and RTX staging all use separate buffers.
+    const auto sr = has_shared_row_kernels ? shared_row_scratch_bytes(row_prefill, swa_ar, ctx_len, cold)
+                                           : SharedRowScratchBytes{};
+    const auto layout = layer_scratch_layout(scratch, Q, KV, H, ffn, sr.total);
+    auto layer_buf = drv.alloc_buffer(MemoryDomain::VramData, layout.total, false);
+    if (!layer_buf && layout.total > layout.required) {
+        // As before, lack of space for optional split attention is nonfatal.
+        layer_buf = drv.alloc_buffer(MemoryDomain::VramData, layout.required, false);
     }
-    const bool use_shared_row = has_shared_row_kernels && sr_scratch.valid();
+    if (!layer_buf) {
+        std::cerr << "[FAIL] Layer scratch allocation failed\n";
+        return 1;
+    }
+    const uint64_t d_q_va = layer_buf->gpu_va;
+    const uint64_t d_gate_va = d_q_va + layout.gate;
+    const uint64_t d_k_va = d_q_va + layout.k;
+    const uint64_t d_v_va = d_q_va + layout.v;
+    const uint64_t d_ffn_gate_va = layer_buf->gpu_va;
+    const uint64_t d_ffn_up_va = d_ffn_gate_va + layout.up;
+    const uint64_t d_proj_out_va = d_ffn_gate_va + layout.proj;
+    const bool use_shared_row = has_shared_row_kernels && layer_buf->size >= layout.total;
+    const uint64_t part_o = d_q_va + layout.partial;
+    const uint64_t part_m = part_o + sr.output;
+    const uint64_t part_l = part_m + sr.stats;
 
     auto cq_res = drv.create_compute_queue(65536u, 7u);
     if (!cq_res) {
@@ -1713,7 +1713,7 @@ int main(int argc, char** argv) {
         };
         const auto& lv = layers[0];
         std::cout << "[VA] d_x=0x" << std::hex << d_x->gpu_va
-                  << " d_q=0x" << d_q->gpu_va << " d_part_idx_end=0x" << (d_part_idx->gpu_va + d_part_idx->size)
+                  << " d_q=0x" << d_q_va << " d_part_idx_end=0x" << (d_part_idx->gpu_va + d_part_idx->size)
                   << " lv0.w_q=0x" << lv.w_q << std::dec << " qt_q=" << lv.qt_q << "\n";
         slot->token_id = 200000; slot->pos = 0;
         if (tok_embd_qt == 12u) {
@@ -1724,13 +1724,13 @@ int main(int argc, char** argv) {
         if (!run_one("rmsnorm0", *k_rmsnorm, 1, 1, 1, 256, 1, 1, RmsNormArgs{d_x->gpu_va, 0ull, d_x->gpu_va, H, eps_pre})) return 1;
         if (!run_one("rmsnorm_an", *k_rmsnorm, 1, 1, 1, 256, 1, 1, RmsNormArgs{d_x->gpu_va, lv.attn_norm, d_norm->gpu_va, H, eps_pre})) return 1;
         if (!run_one("f32_to_f16", *k_f32_to_f16, ((H+1)/2+255)/256, 1, 1, 256, 1, 1, F32ToF16Args{d_norm->gpu_va, d_xf16->gpu_va, H})) return 1;
-        if (!run_one("proj_k(q4k/q5k)", *(lv.qt_k==12u ? k_gemv_q4k_single : k_gemv_q5k_single), (KV+31)/32, 1, 1, 64, 1, 1, GemvTile16KQuantArgs{lv.w_k, d_xf16->gpu_va, d_k->gpu_va, KV, H, 1.0f, 0.0f})) return 1;
-        if (!run_one("qknorm", *k_qknorm, 34, 1, 1, 64, 1, 1, QkNormRopeKvStoreIndirectArgs{d_q->gpu_va, d_k->gpu_va, d_v->gpu_va, lv.attn_q_norm, lv.attn_k_norm, lv.k_cache, lv.v_cache, state_va, 1, swa_ar, neg_log2_theta_div64, eps_pre})) return 1;
-        if (!run_one("gqa16", *k_gqa16, 32, 1, 1, 128, 1, 1, Gqa16AttnGatedIndirectArgs{d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache, d_attn_out->gpu_va, state_va, 1, swa_ar, swa_ar})) return 1;
-        if (!run_one("post_f16", *k_post_f16, 1, 1, 1, 256, 1, 1, PostNormResNextNormF16Args{d_x->gpu_va, d_proj_out->gpu_va, lv.post_attn_norm, lv.ffn_norm, d_norm->gpu_va, d_xf16->gpu_va, H, eps_post, eps_pre})) return 1;
+        if (!run_one("proj_k(q4k/q5k)", *(lv.qt_k==12u ? k_gemv_q4k_single : k_gemv_q5k_single), (KV+31)/32, 1, 1, 64, 1, 1, GemvTile16KQuantArgs{lv.w_k, d_xf16->gpu_va, d_k_va, KV, H, 1.0f, 0.0f})) return 1;
+        if (!run_one("qknorm", *k_qknorm, 34, 1, 1, 64, 1, 1, QkNormRopeKvStoreIndirectArgs{d_q_va, d_k_va, d_v_va, lv.attn_q_norm, lv.attn_k_norm, lv.k_cache, lv.v_cache, state_va, 1, swa_ar, neg_log2_theta_div64, eps_pre})) return 1;
+        if (!run_one("gqa16", *k_gqa16, 32, 1, 1, 128, 1, 1, Gqa16AttnGatedIndirectArgs{d_q_va, d_gate_va, lv.k_cache, lv.v_cache, d_attn_out->gpu_va, state_va, 1, swa_ar, swa_ar})) return 1;
+        if (!run_one("post_f16", *k_post_f16, 1, 1, 1, 256, 1, 1, PostNormResNextNormF16Args{d_x->gpu_va, d_proj_out_va, lv.post_attn_norm, lv.ffn_norm, d_norm->gpu_va, d_xf16->gpu_va, H, eps_post, eps_pre})) return 1;
         if (!run_one("lm_q6k", *k_lm_q6k, static_cast<uint32_t>(lm_tiles), 1, 1, 64, 1, 1, LmHeadQ6kArgmaxArgs{out_w_buf->gpu_va, d_xf16->gpu_va, d_part_val->gpu_va, d_part_idx->gpu_va, 1, V, H, lm_tiles, out_mult})) return 1;
         if (!run_one("lm_red", *k_lm_red, 1, 1, 1, 256, 1, 1, ReduceLmHeadArgmaxArgs{d_part_val->gpu_va, d_part_idx->gpu_va, lm_tiles, 0, argmax_va})) return 1;
-        if (!run_one("proj_q(iq3xxs/iq3s)", *(lv.qt_q==18u ? k_wmma_iq3xx : k_wmma_iq3s), (Q+63)/64, 1, 1, 128, 1, 1, GemmWmmaTile16Args{lv.w_q, d_xf16->gpu_va, d_q->gpu_va, 1, Q, H})) return 1;
+        if (!run_one("proj_q(iq3xxs/iq3s)", *(lv.qt_q==18u ? k_wmma_iq3xx : k_wmma_iq3s), (Q+63)/64, 1, 1, 128, 1, 1, GemmWmmaTile16Args{lv.w_q, d_xf16->gpu_va, d_q_va, 1, Q, H})) return 1;
         std::cout << "[PROBE ALL PASSED] argmax=" << slot->argmax[0] << "\n";
         return 0;
     }
@@ -1824,7 +1824,7 @@ int main(int argc, char** argv) {
         const auto& v = kv2bit_layout.v_desc[layer / 4];
         const auto* k_ca = use_rotg4 ? k_rotg4_attn : k_kv2b_attn;
         return HsacoRegistry::emit_kernel(stream, arena, drv, *k_ca, 32u, rows, 1u, 32u, 1u, 1u,
-            kv2bit::Gqa16Global2BitArgs{d_q->gpu_va, d_gate->gpu_va, k.sink_fp16_va, v.sink_fp16_va,
+            kv2bit::Gqa16Global2BitArgs{d_q_va, d_gate_va, k.sink_fp16_va, v.sink_fp16_va,
                 k.cold_q_va, k.cold_scale_va, v.cold_q_va, v.cold_scale_va,
                 d_attn_out->gpu_va, pos_va_top, tk, tv, masks, 0.08838834764831845f, 0u});
     };
@@ -1835,7 +1835,7 @@ int main(int argc, char** argv) {
         if (!HsacoRegistry::emit_kernel(
             dst, arena, drv, *k_silu_b_f16, static_cast<uint32_t>((m * I_amd + 255) / 256),
             1u, 1u, 256u, 1u, 1u,
-            SiluMulBatchedF16Args{d_ffn_gate->gpu_va, d_ffn_up->gpu_va, 0ull, down.f16, m * I_amd})) return false;
+            SiluMulBatchedF16Args{d_ffn_gate_va, d_ffn_up_va, 0ull, down.f16, m * I_amd})) return false;
         ++count;
         if (down.needs_quantize()) {
             dst.emit_intra_chain_barrier();
@@ -1957,14 +1957,14 @@ int main(int argc, char** argv) {
                 const uint32_t nb_n = static_cast<uint32_t>((Q + 31) / 32);
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_gemv_xxs_p, nb_n * 2u * iq_groups, 1u, 1u, 64u, 1u, 1u,
-                    GemvTile16Iq3I8Args{lv.w_q, lv.w_gate, d_xi8->gpu_va, d_xscale->gpu_va, d_q->gpu_va, d_gate->gpu_va, Q, H})) return 1;
+                    GemvTile16Iq3I8Args{lv.w_q, lv.w_gate, d_xi8->gpu_va, d_xscale->gpu_va, d_q_va, d_gate_va, Q, H})) return 1;
                 ++dispatches;
             } else {
-                if (!emit_row_proj(lv.w_q, lv.qt_q, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_q->gpu_va, Q, H)) return 1;
-                if (!emit_row_proj(lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_gate->gpu_va, Q, H)) return 1;
+                if (!emit_row_proj(lv.w_q, lv.qt_q, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_q_va, Q, H)) return 1;
+                if (!emit_row_proj(lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_gate_va, Q, H)) return 1;
             }
-            if (!emit_row_proj(lv.w_k, lv.qt_k, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_k->gpu_va, KV, H)) return 1;
-            if (!emit_row_proj(lv.w_v, lv.qt_v, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_v->gpu_va, KV, H)) return 1;
+            if (!emit_row_proj(lv.w_k, lv.qt_k, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_k_va, KV, H)) return 1;
+            if (!emit_row_proj(lv.w_v, lv.qt_v, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_v_va, KV, H)) return 1;
             ib.emit_intra_chain_barrier();
 
             // QK-Norm + RoPE + KV Store (batched 1-dispatch when PF64 kernel present)
@@ -1972,7 +1972,7 @@ int main(int argc, char** argv) {
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_pf64_qknorm, 34u, rows, 1u, 64u, 1u, 1u,
                     Pf64BatchedQkNormRopeArgs{
-                        d_q->gpu_va, d_k->gpu_va, d_v->gpu_va, lv.attn_q_norm, lv.attn_k_norm,
+                        d_q_va, d_k_va, d_v_va, lv.attn_q_norm, lv.attn_k_norm,
                         lv.k_cache, lv.v_cache, pos_va_top, m, is_swa, cap,
                         is_swa ? neg_log2_theta_div64 : 0.0f, eps_pre})) return 1;
                 ++dispatches;
@@ -1982,7 +1982,7 @@ int main(int argc, char** argv) {
                     if (!HsacoRegistry::emit_kernel(
                         ib, arena, drv, *k_qknorm, 34u, 1u, 1u, 64u, 1u, 1u,
                         QkNormRopeKvStoreIndirectArgs{
-                            d_q->gpu_va + r * Q * 4, d_k->gpu_va + r * KV * 4, d_v->gpu_va + r * KV * 4, lv.attn_q_norm, lv.attn_k_norm,
+                            d_q_va + r * Q * 4, d_k_va + r * KV * 4, d_v_va + r * KV * 4, lv.attn_q_norm, lv.attn_k_norm,
                             lv.k_cache, lv.v_cache, row_state, is_swa, cap,
                             is_swa ? neg_log2_theta_div64 : 0.0f, eps_pre})) return 1;
                     ++dispatches;
@@ -1999,12 +1999,12 @@ int main(int argc, char** argv) {
                 // Allocation length must not change the floating-point reduction order.
                 const int32_t ns = select_shared_row_splits(is_swa, swa_ar, ctx_len);
                 SharedRowAttnSplitArgs sargs{};
-                sargs.q = d_q->gpu_va; sargs.k_cache_f16 = lv.k_cache; sargs.v_cache_f16 = lv.v_cache;
-                sargs.part_o = sr_scratch.part_o; sargs.part_m = sr_scratch.part_m; sargs.part_l = sr_scratch.part_l;
+                sargs.q = d_q_va; sargs.k_cache_f16 = lv.k_cache; sargs.v_cache_f16 = lv.v_cache;
+                sargs.part_o = part_o; sargs.part_m = part_m; sargs.part_l = part_l;
                 sargs.m = m; sargs.is_swa = is_swa; sargs.swa_window = swa_ar; sargs.kv_cap = cap;
                 sargs.num_splits = ns; sargs.d_pos_ptr = pos_va_top;
                 SharedRowAttnCombineArgs cargs{};
-                cargs.gate = d_gate->gpu_va; cargs.part_o = sr_scratch.part_o; cargs.part_m = sr_scratch.part_m; cargs.part_l = sr_scratch.part_l;
+                cargs.gate = d_gate_va; cargs.part_o = part_o; cargs.part_m = part_m; cargs.part_l = part_l;
                 cargs.out_f32 = d_attn_out->gpu_va; cargs.m = m; cargs.num_splits = ns;
                 if (!emit_shared_row_attention(ib, arena, drv, *k_sr_split, *k_sr_combine, sargs, cargs)) return 1;
                 dispatches += 2u;
@@ -2012,7 +2012,7 @@ int main(int argc, char** argv) {
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_pf64_gqa16, 32u, rows, 1u, 128u, 1u, 1u,
                     Pf64BatchedGqa16Args{
-                        d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache,
+                        d_q_va, d_gate_va, lv.k_cache, lv.v_cache,
                         d_attn_out->gpu_va, pos_va_top, m, is_swa, swa_ar, cap})) return 1;
                 ++dispatches;
             } else {
@@ -2021,7 +2021,7 @@ int main(int argc, char** argv) {
                     if (!HsacoRegistry::emit_kernel(
                         ib, arena, drv, *k_gqa16, 32u, 1u, 1u, 128u, 1u, 1u,
                         Gqa16AttnGatedIndirectArgs{
-                            d_q->gpu_va + r * Q * 4, d_gate->gpu_va + r * Q * 4, lv.k_cache, lv.v_cache,
+                            d_q_va + r * Q * 4, d_gate_va + r * Q * 4, lv.k_cache, lv.v_cache,
                             d_attn_out->gpu_va + r * Q * 4, row_state, is_swa, swa_ar, cap})) return 1;
                     ++dispatches;
                 }
@@ -2041,7 +2041,7 @@ int main(int argc, char** argv) {
                 ++dispatches;
                 ib.emit_intra_chain_barrier();
             }
-            if (!emit_row_proj(lv.w_o, lv.qt_o, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_proj_out->gpu_va, H, Q)) return 1;
+            if (!emit_row_proj(lv.w_o, lv.qt_o, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_proj_out_va, H, Q)) return 1;
             ib.emit_intra_chain_barrier();
 
             // Fused Post-Attn Norm + Residual + FFN Norm + f16 + i8 + scale (1 kernel, skip unused f32 norm write!)
@@ -2051,7 +2051,7 @@ int main(int argc, char** argv) {
                     ib, arena, drv, *hetero_post_kernel(lv.ffn_uses_i8()),
                     rows, 1u, 1u, 1024u, 1u, 1u,
                     hetero::PostNormResNextNormF16I8HeteroArgs{
-                        d_x->gpu_va, d_proj_out->gpu_va, 0ull, 0ull, lv.post_attn_norm, lv.ffn_norm,
+                        d_x->gpu_va, d_proj_out_va, 0ull, 0ull, lv.post_attn_norm, lv.ffn_norm,
                         0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
                         hetero_rt.x_i8_va(l), hetero_rt.x_sc_va(l),
                         m, H, eps_post, eps_pre})) return 1;
@@ -2064,7 +2064,7 @@ int main(int argc, char** argv) {
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *post_kernel(lv.ffn_uses_i8()), rows, 1u, 1u, 1024u, 1u, 1u,
                     PostNormResNextNormF16I8Args{
-                        d_x->gpu_va, d_proj_out->gpu_va, lv.post_attn_norm, lv.ffn_norm,
+                        d_x->gpu_va, d_proj_out_va, lv.post_attn_norm, lv.ffn_norm,
                         0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
                         m, H, eps_post, eps_pre})) return 1;
                 ++dispatches;
@@ -2081,7 +2081,7 @@ int main(int argc, char** argv) {
             // it while later CTAs are still reading. Reuse the idle FP32 gate/up
             // temporaries for quantized output and scales, as in M=16.
             const auto down = ffn_down_inputs(lv.qt_ffn_down, k_gu != nullptr,
-                                              d_xf16->gpu_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va);
+                                              d_xf16->gpu_va, d_ffn_gate_va, d_ffn_up_va);
             if (k_gu != nullptr) {
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_gu, static_cast<uint32_t>((I_amd + 31) / 32) * iq_groups, 1u, 1u, 64u, 1u, 1u,
@@ -2090,15 +2090,15 @@ int main(int argc, char** argv) {
                         0ull, down.f16, down.i8, down.scale, I_amd, H})) return 1;
                 ++dispatches;
             } else {
-                if (!emit_row_proj(lv.w_ffn_gate, lv.qt_ffn_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_gate->gpu_va, I_amd, H)) return 1;
-                if (!emit_row_proj(lv.w_ffn_up, lv.qt_ffn_up, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_up->gpu_va, I_amd, H)) return 1;
+                if (!emit_row_proj(lv.w_ffn_gate, lv.qt_ffn_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_gate_va, I_amd, H)) return 1;
+                if (!emit_row_proj(lv.w_ffn_up, lv.qt_ffn_up, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_up_va, I_amd, H)) return 1;
                 ib.emit_intra_chain_barrier();
                 if (!emit_separate_silu(ib, m, down, dispatches)) return 1;
             }
             ib.emit_intra_chain_barrier();
 
             if (!emit_row_proj(lv.w_ffn_down, lv.qt_ffn_down, down.f16,
-                               down.i8, down.scale, d_proj_out->gpu_va, H, I_amd)) return 1;
+                               down.i8, down.scale, d_proj_out_va, H, I_amd)) return 1;
             ib.emit_intra_chain_barrier();
 
             // Fused Post-FFN Norm + Residual + Next Layer Attn Norm (or Output Norm) + f16 + i8 + scale
@@ -2110,7 +2110,7 @@ int main(int argc, char** argv) {
                     ib, arena, drv, *hetero_post_kernel(l + 1u < L && layers[l + 1u].attention_uses_i8()),
                     rows, 1u, 1u, 1024u, 1u, 1u,
                     hetero::PostNormResNextNormF16I8HeteroArgs{
-                        d_x->gpu_va, d_proj_out->gpu_va, hetero_rt.y_f32_va(l), 0ull,
+                        d_x->gpu_va, d_proj_out_va, hetero_rt.y_f32_va(l), 0ull,
                         lv.post_ffw_norm, next_norm_va,
                         0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
                         0ull, 0ull, m, H, eps_post, eps_pre})) return 1;
@@ -2123,7 +2123,7 @@ int main(int argc, char** argv) {
                     ib, arena, drv, *post_kernel(l + 1u < L && layers[l + 1u].attention_uses_i8()),
                     rows, 1u, 1u, 1024u, 1u, 1u,
                     PostNormResNextNormF16I8Args{
-                        d_x->gpu_va, d_proj_out->gpu_va, lv.post_ffw_norm, next_norm_va,
+                        d_x->gpu_va, d_proj_out_va, lv.post_ffw_norm, next_norm_va,
                         0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
                         m, H, eps_post, eps_pre})) return 1;
                 ++dispatches;
@@ -2338,21 +2338,21 @@ int main(int argc, char** argv) {
                 const uint32_t gx = static_cast<uint32_t>((Q + 63) / 64);
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_wmma_xxs_pair64, gx * 2u, gy64, 1u, 128u, 1u, 1u,
-                    GemmWmmaPairPf64Args{lv.w_q, lv.w_gate, d_xf16->gpu_va, d_q->gpu_va, d_gate->gpu_va, m, Q, H})) return 1;
+                    GemmWmmaPairPf64Args{lv.w_q, lv.w_gate, d_xf16->gpu_va, d_q_va, d_gate_va, m, Q, H})) return 1;
                 ++dispatches;
             } else {
-                if (!emit_wmma_proj(lv.w_q, lv.qt_q, d_xf16->gpu_va, d_q->gpu_va, Q, H)) return 1;
-                if (!emit_wmma_proj(lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_gate->gpu_va, Q, H)) return 1;
+                if (!emit_wmma_proj(lv.w_q, lv.qt_q, d_xf16->gpu_va, d_q_va, Q, H)) return 1;
+                if (!emit_wmma_proj(lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_gate_va, Q, H)) return 1;
             }
-            if (!emit_wmma_proj(lv.w_k, lv.qt_k, d_xf16->gpu_va, d_k->gpu_va, KV, H)) return 1;
-            if (!emit_wmma_proj(lv.w_v, lv.qt_v, d_xf16->gpu_va, d_v->gpu_va, KV, H)) return 1;
+            if (!emit_wmma_proj(lv.w_k, lv.qt_k, d_xf16->gpu_va, d_k_va, KV, H)) return 1;
+            if (!emit_wmma_proj(lv.w_v, lv.qt_v, d_xf16->gpu_va, d_v_va, KV, H)) return 1;
             ib.emit_intra_chain_barrier();
             { uint32_t t1 = pf_mark(); pf_rec("qkv_proj", pf_cur, t1); pf_cur = t1; }
 
             if (!HsacoRegistry::emit_kernel(
                 ib, arena, drv, *k_pf64_qknorm, 34u, rows, 1u, 64u, 1u, 1u,
                 Pf64BatchedQkNormRopeArgs{
-                    d_q->gpu_va, d_k->gpu_va, d_v->gpu_va, lv.attn_q_norm, lv.attn_k_norm,
+                    d_q_va, d_k_va, d_v_va, lv.attn_q_norm, lv.attn_k_norm,
                     lv.k_cache, lv.v_cache, pos_va_top, m, is_swa, cap,
                     is_swa ? neg_log2_theta_div64 : 0.0f, eps_pre})) return 1;
             ++dispatches;
@@ -2372,14 +2372,14 @@ int main(int argc, char** argv) {
             } else if (!HsacoRegistry::emit_kernel(
                 ib, arena, drv, *k_w12_attn_f16, 8u, (rows + 15u) / 16u, 1u, 128u, 1u, 1u,
                 W12GqaAttnPrefillArgs{
-                    d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache, 0ull, 0ull,
+                    d_q_va, d_gate_va, lv.k_cache, lv.v_cache, 0ull, 0ull,
                     0ull, d_xf16->gpu_va, m, 0, is_swa, swa_ar, cap, 0,
                     pos_va_top, 0ull, 0ull})) return 1;
             ++dispatches;
             ib.emit_intra_chain_barrier();
             { uint32_t t1 = pf_mark(); pf_rec(is_global ? "attn_global" : "attn_swa", pf_cur, t1); pf_cur = t1; }
 
-            if (!emit_wmma_proj(lv.w_o, lv.qt_o, d_xf16->gpu_va, d_proj_out->gpu_va, H, Q)) return 1;
+            if (!emit_wmma_proj(lv.w_o, lv.qt_o, d_xf16->gpu_va, d_proj_out_va, H, Q)) return 1;
             ib.emit_intra_chain_barrier();
             { uint32_t t1 = pf_mark(); pf_rec(lv.qt_o == 12u ? "o_proj_q4k" : "o_proj_iq3s", pf_cur, t1); pf_cur = t1; }
 
@@ -2388,7 +2388,7 @@ int main(int argc, char** argv) {
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_post_b_f16_h, rows, 1u, 1u, 256u, 1u, 1u,
                     hetero::PostNormResNextNormBatchedF16HeteroArgs{
-                        d_x->gpu_va, d_proj_out->gpu_va, 0ull, 0ull, lv.post_attn_norm, lv.ffn_norm,
+                        d_x->gpu_va, d_proj_out_va, 0ull, 0ull, lv.post_attn_norm, lv.ffn_norm,
                         0ull, d_xf16->gpu_va, 0ull, hetero_rt.x_i8_va(l), hetero_rt.x_sc_va(l),
                         H, eps_post, eps_pre})) return 1;
                 ++dispatches;
@@ -2401,13 +2401,13 @@ int main(int argc, char** argv) {
                     if (!HsacoRegistry::emit_kernel(
                         ib, arena, drv, *k_post_b_f16, rows, 1u, 1u, 256u, 1u, 1u,
                         PostNormResNextNormBatchedF16Args{
-                            d_x->gpu_va, d_proj_out->gpu_va, lv.post_attn_norm, lv.ffn_norm,
+                            d_x->gpu_va, d_proj_out_va, lv.post_attn_norm, lv.ffn_norm,
                             0ull, d_xf16->gpu_va, H, eps_post, eps_pre})) return 1;
                 } else {
                     if (!HsacoRegistry::emit_kernel(
                         ib, arena, drv, *k_post_f16_i8, rows, 1u, 1u, 1024u, 1u, 1u,
                         PostNormResNextNormF16I8Args{
-                            d_x->gpu_va, d_proj_out->gpu_va, lv.post_attn_norm, lv.ffn_norm,
+                            d_x->gpu_va, d_proj_out_va, lv.post_attn_norm, lv.ffn_norm,
                             0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
                             m, H, eps_post, eps_pre})) return 1;
                 }
@@ -2421,7 +2421,7 @@ int main(int argc, char** argv) {
             const auto* k_gu128 = rows >= 128u && rows % 128u == 0u ? wide_gu(lv) : nullptr;
             if (k_gu128 != nullptr) {
                 const uint32_t gx = static_cast<uint32_t>((I_amd + 127) / 128);
-                down_x_f16_va = d_ffn_gate->gpu_va;
+                down_x_f16_va = d_ffn_gate_va;
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_gu128, gx, rows / 128u, 1u, 256u, 1u, 1u,
                     GemmWmmaFusedGuPf64Args{
@@ -2438,7 +2438,7 @@ int main(int argc, char** argv) {
                 }
             } else if (lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u && !(wide_ffn && k_wmma_xxs_xor128_256)) {
                 const uint32_t gx = static_cast<uint32_t>((I_amd + 63) / 64);
-                down_x_f16_va = d_ffn_gate->gpu_va;
+                down_x_f16_va = d_ffn_gate_va;
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_wmma_xxs_gu64, gx, gy64, 1u, 128u, 1u, 1u,
                     GemmWmmaFusedGuPf64Args{
@@ -2448,7 +2448,7 @@ int main(int argc, char** argv) {
                 { uint32_t t1 = pf_mark(); pf_rec("ffn_gu_xxs_fused", pf_cur, t1); pf_cur = t1; }
             } else if (lv.qt_ffn_gate == 21u && lv.qt_ffn_up == 21u &&
                        !(wide_ffn && k_wmma_iq3s_pf128_256) && (k_wmma_iq3s_gu64_256 || k_wmma_iq3s_gu64)) {
-                down_x_f16_va = d_ffn_gate->gpu_va;
+                down_x_f16_va = d_ffn_gate_va;
                 if (k_wmma_iq3s_gu64_256 && rows >= 128u) {
                     const uint32_t gx128 = static_cast<uint32_t>((I_amd + 127) / 128);
                     if (!HsacoRegistry::emit_kernel(
@@ -2466,7 +2466,7 @@ int main(int argc, char** argv) {
                 ib.emit_intra_chain_barrier();
                 { uint32_t t1 = pf_mark(); pf_rec("ffn_gu_iq3s_fused", pf_cur, t1); pf_cur = t1; }
             } else {
-                if (!emit_wmma_proj(lv.w_ffn_gate, lv.qt_ffn_gate, d_xf16->gpu_va, d_ffn_gate->gpu_va, I_amd, H)) return 1;
+                if (!emit_wmma_proj(lv.w_ffn_gate, lv.qt_ffn_gate, d_xf16->gpu_va, d_ffn_gate_va, I_amd, H)) return 1;
                 if (do_pf_prof) {
                     ib.emit_intra_chain_barrier();
                     const char* g_lbl = lv.qt_ffn_gate == 18u ? "ffn_gate_xxs" :
@@ -2475,7 +2475,7 @@ int main(int argc, char** argv) {
                                         lv.qt_ffn_gate == 13u ? "ffn_gate_q5k" : "ffn_gate_other";
                     uint32_t t1 = pf_mark(); pf_rec(g_lbl, pf_cur, t1); pf_cur = t1;
                 }
-                if (!emit_wmma_proj(lv.w_ffn_up, lv.qt_ffn_up, d_xf16->gpu_va, d_ffn_up->gpu_va, I_amd, H)) return 1;
+                if (!emit_wmma_proj(lv.w_ffn_up, lv.qt_ffn_up, d_xf16->gpu_va, d_ffn_up_va, I_amd, H)) return 1;
                 ib.emit_intra_chain_barrier();
                 {
                     const char* u_lbl = lv.qt_ffn_up == 18u ? "ffn_up_xxs" :
@@ -2489,7 +2489,7 @@ int main(int argc, char** argv) {
                 { uint32_t t1 = pf_mark(); pf_rec("ffn_silu_sep", pf_cur, t1); pf_cur = t1; }
             }
 
-            if (!emit_wmma_proj(lv.w_ffn_down, lv.qt_ffn_down, down_x_f16_va, d_proj_out->gpu_va, H, I_amd)) return 1;
+            if (!emit_wmma_proj(lv.w_ffn_down, lv.qt_ffn_down, down_x_f16_va, d_proj_out_va, H, I_amd)) return 1;
             ib.emit_intra_chain_barrier();
             {
                 const char* dn_lbl = lv.qt_ffn_down == 21u ? "ffn_down_iq3s" :
@@ -2509,7 +2509,7 @@ int main(int argc, char** argv) {
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_post_b_f16_h, rows, 1u, 1u, 256u, 1u, 1u,
                     hetero::PostNormResNextNormBatchedF16HeteroArgs{
-                        d_x->gpu_va, d_proj_out->gpu_va, ext_f32, ext_f16, lv.post_ffw_norm, next_norm_va,
+                        d_x->gpu_va, d_proj_out_va, ext_f32, ext_f16, lv.post_ffw_norm, next_norm_va,
                         0ull, d_xf16->gpu_va, 0ull, 0ull, 0ull, H, eps_post, eps_pre})) return 1;
             } else
 #endif
@@ -2517,13 +2517,13 @@ int main(int argc, char** argv) {
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_post_b_f16, rows, 1u, 1u, 256u, 1u, 1u,
                     PostNormResNextNormBatchedF16Args{
-                        d_x->gpu_va, d_proj_out->gpu_va, lv.post_ffw_norm, next_norm_va,
+                        d_x->gpu_va, d_proj_out_va, lv.post_ffw_norm, next_norm_va,
                         0ull, d_xf16->gpu_va, H, eps_post, eps_pre})) return 1;
             } else {
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_post_f16_i8, rows, 1u, 1u, 1024u, 1u, 1u,
                     PostNormResNextNormF16I8Args{
-                        d_x->gpu_va, d_proj_out->gpu_va, lv.post_ffw_norm, next_norm_va,
+                        d_x->gpu_va, d_proj_out_va, lv.post_ffw_norm, next_norm_va,
                         0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
                         m, H, eps_post, eps_pre})) return 1;
             }
@@ -2791,7 +2791,7 @@ int main(int argc, char** argv) {
                 cur_ib, arena, drv, *k_wmma_xxs_p, nb_n * 2u, verify_gy, 1u, 128u, 1u, 1u,
                 WmmaIq3xxsI8PairArgs{
                     lv.w_q, lv.w_gate, d_xi8->gpu_va, d_xscale->gpu_va, 0ull,
-                    d_q->gpu_va, d_gate->gpu_va, verify_m, Q, H},
+                    d_q_va, d_gate_va, verify_m, Q, H},
                 /*dynamic_lds_bytes=*/4096u * 4u)) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
             ++v16_kernels;
         } else if (verify_m <= 16 && k_wmma_q4k_p && lv.qt_q == 12u && lv.qt_gate == 12u) {
@@ -2800,12 +2800,12 @@ int main(int argc, char** argv) {
                 cur_ib, arena, drv, *k_wmma_q4k_p, nb_n * 2u, 1u, 1u, 128u, 1u, 1u,
                 Df2GemmWmmaQ4kQkvM16Args{
                     lv.w_q, lv.w_gate, 0ull, d_xf16->gpu_va,
-                    d_q->gpu_va, d_gate->gpu_va, 0ull,
+                    d_q_va, d_gate_va, 0ull,
                     verify_m, Q, Q, 0, H})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
             ++v16_kernels;
         } else {
-            if (!emit_proj_m16(cur_ib, lv.w_q, lv.qt_q, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_q->gpu_va, Q, H, verify_m)) return 1;
-            if (!emit_proj_m16(cur_ib, lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_gate->gpu_va, Q, H, verify_m)) return 1;
+            if (!emit_proj_m16(cur_ib, lv.w_q, lv.qt_q, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_q_va, Q, H, verify_m)) return 1;
+            if (!emit_proj_m16(cur_ib, lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_gate_va, Q, H, verify_m)) return 1;
         }
         const elf::ResolvedKernel* k_kv_sk = nullptr;
         if (lv.qt_k == 12u && lv.qt_v == 13u) k_kv_sk = k_kv_12_13;
@@ -2821,8 +2821,8 @@ int main(int argc, char** argv) {
                 KvPairSplitk1WaveArgs{lv.w_k, lv.w_v, d_xf16->gpu_va, d_k_part->gpu_va, d_v_part->gpu_va, verify_m, KV, H})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
             ++v16_kernels;
         } else {
-            if (!emit_proj_m16(cur_ib, lv.w_k, lv.qt_k, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_k->gpu_va, KV, H, verify_m)) return 1;
-            if (!emit_proj_m16(cur_ib, lv.w_v, lv.qt_v, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_v->gpu_va, KV, H, verify_m)) return 1;
+            if (!emit_proj_m16(cur_ib, lv.w_k, lv.qt_k, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_k_va, KV, H, verify_m)) return 1;
+            if (!emit_proj_m16(cur_ib, lv.w_v, lv.qt_v, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_v_va, KV, H, verify_m)) return 1;
         }
         cur_ib.emit_intra_chain_barrier();
         const uint32_t ps_qkv1 = prof_mark(cur_ib);
@@ -2834,7 +2834,7 @@ int main(int argc, char** argv) {
             const bool packed = lv.qt_o == 18u || lv.qt_o == 21u;
             if (tree32_mode) {
                 if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree32_norm, 34u, 32u, 1u, 32u, 1u, 1u,
-                        TreeNorm32Args{d_q->gpu_va, d_k->gpu_va, d_v->gpu_va, lv.attn_q_norm, lv.attn_k_norm,
+                        TreeNorm32Args{d_q_va, d_k_va, d_v_va, lv.attn_q_norm, lv.attn_k_norm,
                             tk, tv, depth32_va, 0, 32, 2, 0, is_swa, 0,
                             is_swa ? neg_log2_theta_div64 : 0.f, eps_pre, pos_va,
                             use_kv_sk ? d_k_part->gpu_va : 0ull, use_kv_sk ? d_v_part->gpu_va : 0ull,
@@ -2842,7 +2842,7 @@ int main(int argc, char** argv) {
                 cur_ib.emit_intra_chain_barrier();
                 if (l + 1 == L) kv16_post = cur_ib.finalized_prefix();
                 if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree32_attn, 32u, 32u, 1u, 32u, 1u, 1u,
-                        TreeAttention32Args{d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache,
+                        TreeAttention32Args{d_q_va, d_gate_va, lv.k_cache, lv.v_cache,
                             tk, tv, depth32_va, masks32_va, 0ull, packed ? 0ull : d_xf16->gpu_va,
                             32, 0, is_swa, swa_ar, cap, 0, pos_va,
                             packed ? d_xi8->gpu_va : 0ull, packed ? d_xscale->gpu_va : 0ull, 0, 32}))
@@ -2854,7 +2854,7 @@ int main(int argc, char** argv) {
                             0, 0, 2, is_swa, cap, 0, pos_va, acc_len32_va, 32, 0})) return 1;
             } else {
                 if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree_norm, 34, 16, 1, 64, 1, 1,
-                        TreeNormArgs{d_q->gpu_va, d_k->gpu_va, d_v->gpu_va, lv.attn_q_norm, lv.attn_k_norm,
+                        TreeNormArgs{d_q_va, d_k_va, d_v_va, lv.attn_q_norm, lv.attn_k_norm,
                             tk, tv, depth_va, 0, 32, 2, 0, is_swa, 0,
                             is_swa ? neg_log2_theta_div64 : 0.f, eps_pre, pos_va,
                             use_kv_sk ? d_k_part->gpu_va : 0, use_kv_sk ? d_v_part->gpu_va : 0,
@@ -2876,7 +2876,7 @@ int main(int argc, char** argv) {
                         ++v16_kernels;
                     }
                 } else if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree_attn, packed ? 32u : 16u, 16, 1, attn_threads, 1, 1,
-                        TreeAttentionArgs{d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache,
+                        TreeAttentionArgs{d_q_va, d_gate_va, lv.k_cache, lv.v_cache,
                             tk, tv, depth_va, masks_va, 0, packed ? 0 : d_xf16->gpu_va, 16, 0, is_swa, swa_ar, cap, 0, pos_va,
                             packed ? d_xi8->gpu_va : 0, packed ? d_xscale->gpu_va : 0, !packed}))
                     return 1;
@@ -2892,7 +2892,7 @@ int main(int argc, char** argv) {
             if (!HsacoRegistry::emit_kernel(
                 cur_ib, arena, drv, *k_qk_batched, 34u, 16u, 1u, 64u, 1u, 1u,
                 QkNormRopeKvStoreBatchedArgs{
-                    d_q->gpu_va, d_k->gpu_va, d_v->gpu_va, lv.attn_q_norm, lv.attn_k_norm,
+                    d_q_va, d_k_va, d_v_va, lv.attn_q_norm, lv.attn_k_norm,
                     lv.k_cache, lv.v_cache, 0, 32, 2, cap, is_swa, /*is_neox=*/0,
                     is_swa ? neg_log2_theta_div64 : 0.0f, eps_pre, pos_va,
                     use_kv_sk ? d_k_part->gpu_va : 0ull,
@@ -2907,7 +2907,7 @@ int main(int argc, char** argv) {
                 if (!HsacoRegistry::emit_kernel(
                     cur_ib, arena, drv, *k_gqa_fused, 32u, 16u, 1u, 32u, 1u, 1u,
                     GqaAttnCausalGatedBatchedArgs{
-                        d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache,
+                        d_q_va, d_gate_va, lv.k_cache, lv.v_cache,
                         0ull, 0ull, 0, is_swa, swa_ar, cap, pos_va,
                         d_xi8->gpu_va, d_xscale->gpu_va})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
                 ++v16_kernels;
@@ -2916,7 +2916,7 @@ int main(int argc, char** argv) {
                 if (!HsacoRegistry::emit_kernel(
                     cur_ib, arena, drv, *k_gqa_vec4, 16u, 16u, 1u, 32u, 1u, 1u,
                     Gqa16SwaVerifyVec4Args{
-                        d_q->gpu_va, d_gate->gpu_va, lv.k_cache, lv.v_cache,
+                        d_q_va, d_gate_va, lv.k_cache, lv.v_cache,
                         0ull, d_xf16->gpu_va, 0, is_swa, swa_ar, cap, pos_va})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
                 ++v16_kernels;
                 cur_ib.emit_intra_chain_barrier();
@@ -2928,7 +2928,7 @@ int main(int argc, char** argv) {
         prof_rec("qknorm+attn", ps_qkv1, ps_o0);
         const uint32_t sk_o = ((v16_sk_o == 2u && k_post_f16_i8_sk2) || (v16_sk_o == 4u && k_post_f16_i8_sk4))
                                   ? v16_sk_o : 1u;
-        if (!emit_proj_m16(cur_ib, lv.w_o, lv.qt_o, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_proj_out->gpu_va, H, Q, verify_m, sk_o)) return 1;
+        if (!emit_proj_m16(cur_ib, lv.w_o, lv.qt_o, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_proj_out_va, H, Q, verify_m, sk_o)) return 1;
         cur_ib.emit_intra_chain_barrier();
         const uint32_t ps_o1 = prof_mark(cur_ib);
         prof_rec(lv.qt_o == 12u ? "o_proj_q4k" : (lv.qt_o == 21u ? "o_proj_iq3s" : "o_proj_other"), ps_o0, ps_o1);
@@ -2942,7 +2942,7 @@ int main(int argc, char** argv) {
             if (!HsacoRegistry::emit_kernel(
                 cur_ib, arena, drv, *k_post_o_h, verify_mu, 1u, 1u, 1024u, 1u, 1u,
                 hetero::PostNormResNextNormF16I8HeteroArgs{
-                    d_x->gpu_va, d_proj_out->gpu_va, 0ull, 0ull, lv.post_attn_norm, lv.ffn_norm,
+                    d_x->gpu_va, d_proj_out_va, 0ull, 0ull, lv.post_attn_norm, lv.ffn_norm,
                     0ull, ffn_norm_f16_va, d_xi8->gpu_va, d_xscale->gpu_va,
                     hetero_rt.x_i8_va(l), hetero_rt.x_sc_va(l), verify_m, H, eps_post, eps_pre})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
             ++v16_kernels;
@@ -2955,7 +2955,7 @@ int main(int argc, char** argv) {
             if (!HsacoRegistry::emit_kernel(
                 cur_ib, arena, drv, *k_post_o, verify_mu, 1u, 1u, 1024u, 1u, 1u,
                 PostNormResNextNormF16I8Args{
-                    d_x->gpu_va, d_proj_out->gpu_va, lv.post_attn_norm, lv.ffn_norm,
+                    d_x->gpu_va, d_proj_out_va, lv.post_attn_norm, lv.ffn_norm,
                     0ull, ffn_norm_f16_va, d_xi8->gpu_va, d_xscale->gpu_va, verify_m, H, eps_post, eps_pre})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
             ++v16_kernels;
             cur_ib.emit_intra_chain_barrier();
@@ -2967,7 +2967,7 @@ int main(int argc, char** argv) {
         const bool fused_xx = lv.qt_ffn_gate == 18u && lv.qt_ffn_up == 18u;
         const bool fused_xs_ss = (lv.qt_ffn_gate == 18u || lv.qt_ffn_gate == 21u) && lv.qt_ffn_up == 21u;
         auto down = ffn_down_inputs(lv.qt_ffn_down, fused_xx || fused_xs_ss,
-                                    d_xf16->gpu_va, d_ffn_gate->gpu_va, d_ffn_up->gpu_va);
+                                    d_xf16->gpu_va, d_ffn_gate_va, d_ffn_up_va);
         const char* gu_tag = "ffn_gu_other";
         {
             const uint32_t gx_i = static_cast<uint32_t>((I_amd + 63) / 64);
@@ -2993,15 +2993,15 @@ int main(int argc, char** argv) {
                        lv.qt_ffn_gate == 12u && lv.qt_ffn_up == 12u &&
                        !down.needs_quantize()) {
                 gu_tag = "ffn_gu_q4k_fused";
-                down.f16 = d_ffn_gate->gpu_va;
+                down.f16 = d_ffn_gate_va;
                 if (!HsacoRegistry::emit_kernel(
                     cur_ib, arena, drv, *k_wmma_q4k_gu, gx_i, 1u, 1u, 128u, 1u, 1u,
                     Df2GemmWmmaQ4kFusedGuSiluArgs{
                         lv.w_ffn_gate, lv.w_ffn_up, d_xf16->gpu_va, down.f16, verify_m, I_amd, H})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
                 ++v16_kernels;
             } else {
-                if (!emit_proj_m16(cur_ib, lv.w_ffn_gate, lv.qt_ffn_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_gate->gpu_va, I_amd, H, verify_m)) return 1;
-                if (!emit_proj_m16(cur_ib, lv.w_ffn_up, lv.qt_ffn_up, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_up->gpu_va, I_amd, H, verify_m)) return 1;
+                if (!emit_proj_m16(cur_ib, lv.w_ffn_gate, lv.qt_ffn_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_gate_va, I_amd, H, verify_m)) return 1;
+                if (!emit_proj_m16(cur_ib, lv.w_ffn_up, lv.qt_ffn_up, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_up_va, I_amd, H, verify_m)) return 1;
                 cur_ib.emit_intra_chain_barrier();
                 if (!emit_separate_silu(cur_ib, verify_m, down, v16_kernels)) return 1;
             }
@@ -3012,7 +3012,7 @@ int main(int argc, char** argv) {
 
         const uint32_t sk_down = ((v16_sk_down == 2u && k_post_f16_i8_sk2) || (v16_sk_down == 4u && k_post_f16_i8_sk4))
                                      ? v16_sk_down : 1u;
-        if (!emit_proj_m16(cur_ib, lv.w_ffn_down, lv.qt_ffn_down, down.f16, down.i8, down.scale, d_proj_out->gpu_va, H, I_amd, verify_m, sk_down)) return 1;
+        if (!emit_proj_m16(cur_ib, lv.w_ffn_down, lv.qt_ffn_down, down.f16, down.i8, down.scale, d_proj_out_va, H, I_amd, verify_m, sk_down)) return 1;
         cur_ib.emit_intra_chain_barrier();
         const uint32_t ps_dn1 = prof_mark(cur_ib);
         prof_rec(lv.qt_ffn_down == 21u ? "ffn_down_iq3s"
@@ -3032,7 +3032,7 @@ int main(int argc, char** argv) {
             if (!HsacoRegistry::emit_kernel(
                 cur_ib, arena, drv, *k_post_dn_h, verify_mu, 1u, 1u, 1024u, 1u, 1u,
                 hetero::PostNormResNextNormF16I8HeteroArgs{
-                    d_x->gpu_va, d_proj_out->gpu_va, ext_f32, ext_f16, lv.post_ffw_norm, next_norm_va,
+                    d_x->gpu_va, d_proj_out_va, ext_f32, ext_f16, lv.post_ffw_norm, next_norm_va,
                     0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
                     0ull, 0ull, verify_m, H, eps_post, eps_pre})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
             ++v16_kernels;
@@ -3045,7 +3045,7 @@ int main(int argc, char** argv) {
             if (!HsacoRegistry::emit_kernel(
                 cur_ib, arena, drv, *k_post_dn, verify_mu, 1u, 1u, 1024u, 1u, 1u,
                 PostNormResNextNormF16I8Args{
-                    d_x->gpu_va, d_proj_out->gpu_va, lv.post_ffw_norm, next_norm_va,
+                    d_x->gpu_va, d_proj_out_va, lv.post_ffw_norm, next_norm_va,
                     0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, verify_m, H, eps_post, eps_pre})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
             ++v16_kernels;
             cur_ib.emit_intra_chain_barrier();
@@ -4230,7 +4230,7 @@ int main(int argc, char** argv) {
     if (d_hs_bmax.size) drv.free_buffer(d_hs_bmax);
     if (d_hs_w3.size) drv.free_buffer(d_hs_w3);
     if (d_pf_btoks.size) drv.free_buffer(d_pf_btoks);
-    if (sr_scratch.valid()) drv.free_buffer(sr_scratch.slab);
+    drv.free_buffer(*layer_buf);
     if (kv2bit_slab.size) drv.free_buffer(kv2bit_slab);
     if (ib_kv2b_evict_buf.size) drv.free_buffer(ib_kv2b_evict_buf);
     if (pf_prof_ts_buf.size) drv.free_buffer(pf_prof_ts_buf);

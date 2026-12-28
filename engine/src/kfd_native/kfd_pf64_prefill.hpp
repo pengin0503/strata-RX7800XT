@@ -127,6 +127,28 @@ struct FfnScratchBytes {
     return {std::max(fused, separate), separate};
 }
 
+// Byte offsets within the target compute queue's per-layer workspace.
+// Q and FFN gate both start at zero. Each new phase follows a PM4 barrier.
+struct LayerScratchLayout {
+    uint64_t gate, k, v, up, proj, partial, required, total;
+};
+
+[[nodiscard]] constexpr LayerScratchLayout layer_scratch_layout(
+    PrefillScratchRows rows, uint32_t q_width, uint32_t kv_width, uint32_t hidden,
+    FfnScratchBytes ffn, uint64_t partial_bytes) noexcept {
+    const uint64_t q = rows.activation * q_width * sizeof(float);
+    const uint64_t kv = rows.activation * kv_width * sizeof(float);
+    const uint64_t proj = ffn.gate + ffn.up;
+    // Q, gate, K, V coexist. After attention, O and Down share a projection
+    // destination that is disjoint from both FFN intermediates (including INT8 scales).
+    const uint64_t required = std::max(2 * (q + kv), proj + rows.projection * hidden * sizeof(float));
+    // Shared-row attention only runs for M <= 16, after K and V have
+    // reached the cache. Keep the first 16 rows of Q and gate live.
+    const uint64_t partial = q + 16ull * q_width * sizeof(float);
+    return {q, 2*q, 2*q + kv, ffn.gate, proj, partial, required,
+            std::max(required, partial + partial_bytes)};
+}
+
 // Snap live tail rows to the smallest pre-built StaticIB width in {8, 16, 32, 64, 128, 256, 512}.
 [[nodiscard]] constexpr int32_t pf64_tile_width(int32_t live, int32_t max_prefill_m = 64) noexcept {
     if (live <= 8 || max_prefill_m <= 8) return 8;

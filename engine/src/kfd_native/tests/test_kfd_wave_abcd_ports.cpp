@@ -537,8 +537,34 @@ void test_pf64_prefill_planner() {
             KFD_CHECK(full.gate == m * width * 4 && full.up == full.gate);
             KFD_CHECK(reduced.gate >= m * width * 2 && reduced.gate >= reduced.up);
             KFD_CHECK(reduced.up >= std::min(m, 64u) * width * 4);
+            for (unsigned verify : {16u, 32u}) {
+                const auto shape = prefill_scratch_rows(m, verify, true, true, false);
+                for (bool fuse : {false, true}) {
+                    const auto ffn = ffn_scratch_bytes(shape.activation, width, fuse);
+                    for (bool row : {false, true}) {
+                        const auto sr = shared_row_scratch_bytes(row, 2048, 262144, false);
+                        const auto layout = layer_scratch_layout(shape, 4096, 256, 6656, ffn, sr.total);
+                        const auto q = shape.activation * 4096 * 4;
+                        const auto kv = shape.activation * 256 * 4;
+                        const auto proj = shape.projection * 6656 * 4;
+                        KFD_CHECK(q <= layout.gate && layout.gate + q <= layout.k);
+                        KFD_CHECK(layout.k + kv <= layout.v && layout.v + kv <= layout.required);
+                        KFD_CHECK(ffn.gate <= layout.up && layout.up + ffn.up <= layout.proj);
+                        KFD_CHECK(layout.proj + proj <= layout.required);
+                        KFD_CHECK(layout.gate + 16 * 4096 * 4 <= layout.partial);
+                        KFD_CHECK(layout.partial + sr.total <= layout.total);
+                        KFD_CHECK(layout.required <= layout.total);
+                        KFD_CHECK(layout.total <= 2*q + 2*kv + ffn.gate + ffn.up + proj + sr.total);
+                        for (auto offset : {layout.gate, layout.k, layout.v, layout.up, layout.proj, layout.partial})
+                            KFD_CHECK(offset % 256 == 0);
+                    }
+                }
+            }
         }
     }
+    constexpr auto dual = layer_scratch_layout(wide, 4096, 256, 6656,
+        ffn_scratch_bytes(512, 49 * 256, true), shared_row_scratch_bytes(true, 2048, 32768, false).total);
+    static_assert(dual.total == dual.required && dual.total == 29'687'808);
     static_assert(!use_wide_ffn_projection(64, 19968));
     static_assert(!use_wide_ffn_projection(128, 19968));
     static_assert(!use_wide_ffn_projection(256, 256));

@@ -4,6 +4,8 @@
 
 ## Current records
 
+- **GPU residency** — [Check static argument placement](KFD_RX7800XT.md#gpu-residency) with the same runner and HSACOs, with and without `--gtt-kernargs`. Start with `--gpu2 off`. In dual-GPU tests, keep the FFN split fixed and account for PCIe traffic separately.
+
 - **Single RX, KV writes and compression** — [Check dispatch counts](KFD_RX7800XT.md#kv-dispatch) against `1f3603cdc`. Rebuild both the runner and Attention HSACO. Test Tree16 and Tree32 in FP16, then compressed Tree16 across 2,112 rows and in an 8K chat with edits. Hardware timing and output parity are pending.
 
 - **Single RX, hardware verification pending** — [DFlash-2 prompt projection and compressed chat edits](KFD_RX7800XT.md#chat-reuse). Compare with `7e41bba33` at 8K and the 2,048-row draft boundary. Test 2- and 65-token edits separately in compressed serving.

@@ -56,6 +56,12 @@ struct ChatParkPlan {
         return plan;
     }
 
+    struct ClearPackets {
+        std::array<uint32_t, max_spans * 5 + 4> words{};
+        uint32_t count{};
+        uint64_t bytes_cleared{};
+    };
+
     [[nodiscard]] std::optional<Packets> packets(uint64_t host, uint64_t capacity,
             bool restore, uint64_t fence, uint32_t seq) const noexcept {
         if (!bytes || bytes > capacity || !host || !fence || fence % 4) return std::nullopt;
@@ -66,6 +72,29 @@ struct ChatParkPlan {
             w.copy_linear(restore ? host : va, restore ? va : host, n);
             host += n;
         }
+        w.fence32(fence, seq);
+        p.count = w.count_dw;
+        return p;
+    }
+
+    // Citri b7c10bde port: zero KV/draft spans directly on GPU via SDMA v6 CONST_FILL
+    // instead of building and uploading a host zero buffer (~4.5 ms vs 32-75 ms).
+    // By default clears SWA rings + draft KV; global layers are overwritten from token 0.
+    [[nodiscard]] std::optional<ClearPackets> clear_packets(
+            uint64_t fence, uint32_t seq, bool include_global = false) const noexcept {
+        if (!count || !fence || fence % 4) return std::nullopt;
+        ClearPackets p;
+        sdma6::CommandWriter w{p.words.data(), static_cast<uint32_t>(p.words.size()), 0};
+        for (uint32_t i = 0; i < count; ++i) {
+            const bool is_draft = (i == Config::kNumLayers * 2);
+            const bool is_global = !is_draft && Config::is_global_layer(i / 2);
+            if (is_global && !include_global) continue;
+            const auto [va, n] = spans[i];
+            if (!va || !n || n > (1ull << 30)) return std::nullopt;
+            w.const_fill(va, 0u, n);
+            p.bytes_cleared += n;
+        }
+        if (p.bytes_cleared == 0) return std::nullopt;
         w.fence32(fence, seq);
         p.count = w.count_dw;
         return p;

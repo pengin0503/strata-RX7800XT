@@ -22,6 +22,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
+#include <span>
 #include <vector>
 
 namespace strata::glimmer::serve_prefix {
@@ -218,5 +220,73 @@ struct PrefixKvCacheState {
     return static_cast<double>(total_reused_tokens) / static_cast<double>(total_prompt_tokens);
   }
 };
+
+// Citri PromptCache checkpoint thinning, system-prompt pinning, and question-edge split.
+struct CheckpointScheduleConfig {
+  size_t spacing = 8192U;
+  double growth = 0.5;
+  size_t question_edge_min = 16384U;
+  size_t question_edge_backoff = 128U;
+  size_t question_edge_align = 512U;
+};
+
+[[nodiscard]] inline size_t compute_system_end(
+    std::span<const int32_t> tokens, int32_t eot_token_id) noexcept {
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    if (tokens[i] == eot_token_id) return i + 1U;
+  }
+  return 0U;
+}
+
+[[nodiscard]] inline std::optional<size_t> compute_question_edge(
+    size_t boundary, size_t cur_start, size_t system_end,
+    const CheckpointScheduleConfig& cfg = CheckpointScheduleConfig{}) noexcept {
+  if (cfg.spacing == 0U || cfg.question_edge_align == 0U ||
+      boundary < cfg.question_edge_min || boundary <= cfg.question_edge_backoff) {
+    return std::nullopt;
+  }
+  const size_t spacing_floor = ((boundary - 1U) / cfg.spacing) * cfg.spacing;
+  const size_t last = std::max(spacing_floor, system_end);
+  if (boundary - cfg.question_edge_backoff <= last) return std::nullopt;
+  const size_t offset = ((boundary - cfg.question_edge_backoff - last) / cfg.question_edge_align)
+                        * cfg.question_edge_align;
+  if (offset == 0U) return std::nullopt;
+  const size_t stop = last + offset;
+  if (stop <= std::max(cur_start, last)) return std::nullopt;
+  return stop;
+}
+
+[[nodiscard]] inline std::vector<size_t> thin_checkpoints(
+    std::span<const size_t> positions, size_t tail, size_t system_end = 0U,
+    const CheckpointScheduleConfig& cfg = CheckpointScheduleConfig{}) {
+  std::vector<size_t> older;
+  older.reserve(positions.size());
+  for (size_t p : positions) {
+    if (p < tail) older.push_back(p);
+  }
+  std::sort(older.begin(), older.end());
+  older.erase(std::unique(older.begin(), older.end()), older.end());
+
+  std::vector<size_t> kept;
+  kept.push_back(tail);
+  for (size_t idx = older.size(); idx-- > 0;) {
+    const size_t pos = older[idx];
+    if (system_end > 0U && pos == system_end) {
+      kept.push_back(pos);
+      continue;
+    }
+    // Distance from this candidate to the nearest kept checkpoint to its right.
+    const size_t gap = (kept.back() > pos) ? (kept.back() - pos) : 0U;
+    const double growth = (cfg.growth > 0.0) ? cfg.growth : 0.0;
+    const double min_gap = std::max(
+        static_cast<double>(cfg.spacing),
+        growth * static_cast<double>(tail > kept.back() ? tail - kept.back() : 0U));
+    if (static_cast<double>(gap) >= min_gap) {
+      kept.push_back(pos);
+    }
+  }
+  std::reverse(kept.begin(), kept.end());
+  return kept;
+}
 
 }  // namespace strata::glimmer::serve_prefix

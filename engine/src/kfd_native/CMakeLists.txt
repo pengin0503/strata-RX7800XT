@@ -30,6 +30,17 @@ target_link_libraries(test_kfd_wave_abcd_ports PRIVATE strata_kfd_native)
 target_compile_options(test_kfd_native_cxx23 PRIVATE -UNDEBUG)
 target_compile_options(test_kfd_wave_abcd_ports PRIVATE -UNDEBUG)
 
+# Hardware-free C++23 Citri port verification suite (0 HIP, 0 ROCr)
+add_executable(test_citri_ports_cxx23 tests/test_citri_ports_cxx23.cpp)
+set_target_properties(test_citri_ports_cxx23 PROPERTIES
+  CXX_STANDARD 23
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
+)
+target_link_libraries(test_citri_ports_cxx23 PRIVATE strata_kfd_native)
+target_compile_options(test_citri_ports_cxx23 PRIVATE -Wall -Wextra -Werror -pthread -UNDEBUG)
+target_link_options(test_citri_ports_cxx23 PRIVATE -pthread)
+
 # Host-only request preparation, long-context cache and 2-GPU staging benchmarks.
 foreach(bench IN ITEMS bench_host_pipeline bench_prefix_reuse bench_hetero_relay)
   add_executable(${bench} EXCLUDE_FROM_ALL bench/${bench}.cpp)
@@ -67,6 +78,7 @@ set_target_properties(bench_kfd_glimmer_52layer_gfx1101 PROPERTIES
 target_link_libraries(bench_kfd_glimmer_52layer_gfx1101 PRIVATE strata_kfd_native)
 
 # Full 0-HIP / 0-ROCr Native KFD Muse-Glimmer-1.5-30B E2E Inference Binary
+find_package(Threads REQUIRED)
 add_executable(strata-glimmer-kfd strata_glimmer_kfd.cpp)
 set_target_properties(strata-glimmer-kfd PROPERTIES
   CXX_STANDARD 23
@@ -83,7 +95,7 @@ pkg_check_modules(KFD_PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
 target_compile_definitions(bench_host_pipeline PRIVATE GLIMMER_HAVE_PCRE2=1)
 target_link_libraries(bench_host_pipeline PRIVATE PkgConfig::KFD_PCRE2)
 target_compile_definitions(strata-glimmer-kfd PRIVATE GLIMMER_HAVE_PCRE2=1)
-target_link_libraries(strata-glimmer-kfd PRIVATE strata_kfd_native PkgConfig::KFD_PCRE2)
+target_link_libraries(strata-glimmer-kfd PRIVATE strata_kfd_native Threads::Threads PkgConfig::KFD_PCRE2)
 
 # Optional Heterogeneous 2-GPU RTX 3060 (sm_86) CUDA FFN Backend
 option(STRATA_KFD_ENABLE_CUDA_SM86 "Enable heterogeneous RTX 3060 (sm_86) CUDA FFN slice engine" OFF)

@@ -30,7 +30,65 @@ inline constexpr int32_t kSharedRowHeadDim      = 128;
 inline constexpr int32_t kSharedRowNumQHeads    = 32;
 inline constexpr int32_t kSharedRowNumKvHeads   = 2;
 inline constexpr int32_t kSharedRowSwaWindow    = 2048; // exact 32 x 64-key splits
-inline constexpr uint32_t kSharedRowLdsBytes    = 27904u;
+inline constexpr uint32_t kSharedRowLdsBytes    = 27904u; // W12 upper bound; actual shared_row CTA uses 10,688 B
+
+// Citri muse_prompt_attention.comp port: exact 2-run SWA ring position reconstruction,
+// wrap-aware chunk skipping, and unmasked whole-tile fast-path predicates.
+struct SwaRingChunkHelper {
+    [[nodiscard]] static constexpr int32_t position_of(
+        int32_t slot, int32_t last, int32_t ring) noexcept {
+        if (last < 0 || ring <= 0 || slot < 0 || slot >= ring) return -1;
+        const int32_t last_ring_slot = last % ring;
+        const int32_t wrap_base = last - last_ring_slot;
+        return (slot <= last_ring_slot) ? (slot + wrap_base) : (slot + wrap_base - ring);
+    }
+
+    [[nodiscard]] static constexpr bool run_visible(
+        int32_t lo, int32_t hi, int32_t q_bottom, int32_t q_top, int32_t window) noexcept {
+        return window > 0 && lo <= hi && lo <= q_top && (hi + window > q_bottom);
+    }
+
+    [[nodiscard]] static constexpr bool chunk_visible(
+        int32_t chunk_slot, int32_t chunk_keys, int32_t last, int32_t ring,
+        int32_t q_bottom, int32_t q_top, int32_t window) noexcept {
+        if (last < 0 || ring <= 0 || chunk_keys <= 0 || window <= 0 ||
+            chunk_slot < 0 || chunk_slot >= ring) {
+            return false;
+        }
+        const int32_t last_ring_slot = last % ring;
+        const int32_t stop = std::min(chunk_slot + chunk_keys - 1, ring - 1);
+        const int32_t r0_hi = std::min(stop, last_ring_slot);
+        if (chunk_slot <= r0_hi) {
+            const int32_t lo = position_of(chunk_slot, last, ring);
+            const int32_t hi = position_of(r0_hi, last, ring);
+            if (run_visible(lo, hi, q_bottom, q_top, window)) return true;
+        }
+        const int32_t r1_lo = std::max(chunk_slot, last_ring_slot + 1);
+        if (r1_lo <= stop && last >= ring) {
+            const int32_t lo = position_of(r1_lo, last, ring);
+            const int32_t hi = position_of(stop, last, ring);
+            if (run_visible(lo, hi, q_bottom, q_top, window)) return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] static constexpr bool chunk_is_whole(
+        int32_t chunk_slot, int32_t chunk_keys, int32_t last, int32_t ring,
+        int32_t q_bottom, int32_t q_top, int32_t window) noexcept {
+        if (last < 0 || ring <= 0 || chunk_keys <= 0 || window <= 0 ||
+            chunk_slot < 0 || chunk_slot >= ring || chunk_keys > ring - chunk_slot) {
+            return false;
+        }
+        const int32_t end_slot = chunk_slot + chunk_keys - 1;
+        const int32_t last_ring_slot = last % ring;
+        // Reject chunks straddling the wrap boundary or lying in unwritten tail before first wrap.
+        if (chunk_slot <= last_ring_slot && end_slot > last_ring_slot) return false;
+        if (last < ring && chunk_slot > last_ring_slot) return false;
+        const int32_t lo = position_of(chunk_slot, last, ring);
+        const int32_t hi = position_of(end_slot, last, ring);
+        return lo >= 0 && hi >= lo && hi <= q_bottom && (q_top - lo) < window;
+    }
+};
 
 // COv5 explicit kernarg struct for Pass 1 (64-key split attention).
 struct alignas(8) SharedRowAttnSplitArgs {
@@ -119,15 +177,18 @@ using glimmer::df2_hip::shared_row::first_owned_split;
 using glimmer::df2_hip::shared_row::publish_empty_split;
 
 #if STRATA_HAS_LINUX_KFD_IOCTL_H
-// Host-side PM4 StaticIB emitter for Pass 1 + barrier + Pass 2.
-[[nodiscard]] inline Result<void> emit_shared_row_attention(
+// Host-side PM4 StaticIB emitter for Pass 1 + optional overlapped mid-hook + barrier + Pass 2.
+// Ensures both normal and deferred-gate paths share the exact same validated grid dimensions.
+template <typename MidHook>
+[[nodiscard]] inline Result<void> emit_shared_row_attention_with_hook(
     pm4::StaticIB& ib,
     KernargArena& arena,
     const KfdDriver& drv,
     const elf::ResolvedKernel& rk_split,
     const elf::ResolvedKernel& rk_combine,
     const SharedRowAttnSplitArgs& split_args,
-    const SharedRowAttnCombineArgs& combine_args) noexcept {
+    const SharedRowAttnCombineArgs& combine_args,
+    MidHook&& mid_hook) {
     if (split_args.m <= 0 || split_args.num_splits <= 0 || combine_args.m <= 0) {
         return make_error(KfdErrc::ParityMismatch, EINVAL, "Shared-row attention dims must be > 0");
     }
@@ -140,6 +201,9 @@ using glimmer::df2_hip::shared_row::publish_empty_split;
             split_args, /*dynamic_lds_bytes=*/0u); !r) {
         return r;
     }
+    if (!mid_hook()) {
+        return make_error(KfdErrc::ParityMismatch, EIO, "Shared-row attention mid-hook failed");
+    }
     ib.emit_intra_chain_barrier();
     return HsacoRegistry::emit_kernel(
         ib, arena, drv, rk_combine,
@@ -147,6 +211,19 @@ using glimmer::df2_hip::shared_row::publish_empty_split;
         static_cast<uint32_t>(combine_args.m), 1u,
         128u, 1u, 1u,
         combine_args, /*dynamic_lds_bytes=*/0u);
+}
+
+[[nodiscard]] inline Result<void> emit_shared_row_attention(
+    pm4::StaticIB& ib,
+    KernargArena& arena,
+    const KfdDriver& drv,
+    const elf::ResolvedKernel& rk_split,
+    const elf::ResolvedKernel& rk_combine,
+    const SharedRowAttnSplitArgs& split_args,
+    const SharedRowAttnCombineArgs& combine_args) noexcept {
+    return emit_shared_row_attention_with_hook(
+        ib, arena, drv, rk_split, rk_combine, split_args, combine_args,
+        []() noexcept { return true; });
 }
 
 #endif // STRATA_HAS_LINUX_KFD_IOCTL_H

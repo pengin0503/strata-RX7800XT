@@ -56,10 +56,8 @@ __device__ __forceinline__ uint32_t pack_half2_bits(float a, float b) {
 template <bool Q8KV>
 __device__ __forceinline__ void load_kv_tile(
     int tid,
-    int k_start,
+    int slot_base,
     int tile_len,
-    int is_swa,
-    int kv_cap,
     int kvh,
     const uint16_t* __restrict__ k_cache_f16,
     const uint16_t* __restrict__ v_cache_f16,
@@ -74,8 +72,7 @@ __device__ __forceinline__ void load_kv_tile(
     uint4 lo = make_uint4(0, 0, 0, 0);
     uint4 hi4 = make_uint4(0, 0, 0, 0);
     if (r < tile_len) {
-      const int kp = k_start + r;
-      const int slot = is_swa ? (kp % kv_cap) : kp;
+      const int slot = slot_base + r;
       if constexpr (Q8KV) {
         const uint8_t* head = k_cache_q8 +
             (static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(kvh)) * 136ULL;
@@ -122,8 +119,7 @@ __device__ __forceinline__ void load_kv_tile(
     for (int r = 0; r < 16; ++r) {
       uint32_t vbits = 0;
       if (r < tile_len) {
-        const int kp = k_start + r;
-        const int slot = is_swa ? (kp % kv_cap) : kp;
+        const int slot = slot_base + r;
         if constexpr (Q8KV) {
           const uint8_t* head = v_cache_q8 +
               (static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(kvh)) * 136ULL;
@@ -181,7 +177,7 @@ __global__ void __launch_bounds__(128, 2) w12_gqa_attn_prefill_kernel(
   const int base_pos = d_pos_ptr ? *d_pos_ptr : start_pos;
   const int max_q_pos = base_pos + m_base + cur_m - 1;
   if (max_q_pos < 0) return;
-  if (is_swa && kv_cap <= 0) return;
+  if (is_swa && (kv_cap <= 0 || swa_window <= 0)) return;
 
   const int q_min_pos = base_pos + m_base;
   const int k_min = (is_swa && q_min_pos >= swa_window) ? (q_min_pos - swa_window + 1) : 0;
@@ -218,12 +214,22 @@ __global__ void __launch_bounds__(128, 2) w12_gqa_attn_prefill_kernel(
   for (int j = 0; j < 8; ++j) o_acc[j] = float8_t_w12{0.0f, 0.0f, 0.0f, 0.0f,
                                                      0.0f, 0.0f, 0.0f, 0.0f};
 
-  for (int k_start = k_start_loop; k_start <= k_limit; k_start += kW12KeyTile) {
-    const int tile_len = (k_limit - k_start + 1 < kW12KeyTile)
-                             ? (k_limit - k_start + 1) : kW12KeyTile;
-    load_kv_tile<Q8KV>(tid, k_start, tile_len, is_swa, kv_cap, kvh,
-                       k_cache_f16, v_cache_f16, k_cache_q8, v_cache_q8, s_K, s_VT);
-    __syncthreads();
+  // General wrap-safe run loop: avoids per-key '%' inside load_kv_tile while
+  // remaining strictly in-bounds even if total_keys > kv_cap.
+  int k_cur = k_start_loop;
+  int slot_cur = is_swa ? (k_start_loop % kv_cap) : k_start_loop;
+  while (k_cur <= k_limit) {
+    const int rem = k_limit - k_cur + 1;
+    const int run_keys = (is_swa && slot_cur + rem > kv_cap) ? (kv_cap - slot_cur) : rem;
+    const int r_end = k_cur + run_keys - 1;
+    for (int k_start = k_cur, slot_base = slot_cur;
+         k_start <= r_end;
+         k_start += kW12KeyTile, slot_base += kW12KeyTile) {
+      const int tile_len = (r_end - k_start + 1 < kW12KeyTile)
+                               ? (r_end - k_start + 1) : kW12KeyTile;
+      load_kv_tile<Q8KV>(tid, slot_base, tile_len, kvh,
+                         k_cache_f16, v_cache_f16, k_cache_q8, v_cache_q8, s_K, s_VT);
+      __syncthreads();
 
     // --- Score GEMM: S^T = K tile x Q^T (16x128 * 128x16) ---
     // Two independent accumulator chains halve the WMMA latency exposure.
@@ -247,18 +253,31 @@ __global__ void __launch_bounds__(128, 2) w12_gqa_attn_prefill_kernel(
     for (int e = 0; e < 8; ++e) s_acc[e] = s_acc0[e] + s_acc1[e];
 
     // --- Online softmax over the 16-key tile (key = 2*e + hi) ---
+    const bool whole = (cur_m == kW12Rows) && (tile_len == kW12KeyTile) &&
+                       (k_start >= 0) && (k_start + kW12KeyTile - 1 <= q_min_pos) &&
+                       (!is_swa || (k_start > max_q_pos - swa_window));
     float sc[8];
     float local_max = -1e30f;
+    if (whole) {
 #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-      const int key_idx = 2 * e + hi;
-      const int kp = k_start + key_idx;
-      const bool vis = q_active && (key_idx < tile_len) && (kp >= 0) && (kp <= qpos) &&
-                       (!is_swa || (kp > qpos - swa_window));
-      const float raw = s_acc[e];
-      const float v = (vis && isfinite(raw)) ? raw * kW12Scale : -1e30f;
-      sc[e] = v;
-      local_max = fmaxf(local_max, v);
+      for (int e = 0; e < 8; ++e) {
+        const float raw = s_acc[e];
+        const float v = isfinite(raw) ? raw * kW12Scale : -1e30f;
+        sc[e] = v;
+        local_max = fmaxf(local_max, v);
+      }
+    } else {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int key_idx = 2 * e + hi;
+        const int kp = k_start + key_idx;
+        const bool vis = q_active && (key_idx < tile_len) && (kp >= 0) && (kp <= qpos) &&
+                         (!is_swa || (kp > qpos - swa_window));
+        const float raw = s_acc[e];
+        const float v = (vis && isfinite(raw)) ? raw * kW12Scale : -1e30f;
+        sc[e] = v;
+        local_max = fmaxf(local_max, v);
+      }
     }
     const float peer_max = strata::core::wave32_shfl_xor_f32<16>(local_max);
     const float row_max = fmaxf(local_max, peer_max);
@@ -279,7 +298,7 @@ __global__ void __launch_bounds__(128, 2) w12_gqa_attn_prefill_kernel(
     l_sum = l_sum * alpha + (p_sum + peer_psum);
     m_prev = m_new;
 
-    if (alpha != 1.0f) {
+    if (!__all(alpha == 1.0f)) {
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
 #pragma unroll
@@ -317,7 +336,10 @@ __global__ void __launch_bounds__(128, 2) w12_gqa_attn_prefill_kernel(
       const half16_t_w12 va = strata::glimmer::hip_common::load_half16_lds(&s_VT[16 * j + l16][0]);
       o_acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, pf.h, o_acc[j]);
     }
-    __syncthreads();
+      __syncthreads();
+    }
+    k_cur += run_keys;
+    slot_cur = 0;
   }
 
   // --- Epilogue: stage 16x32 blocks in the freed s_Q region, then row-major store ---

@@ -268,4 +268,117 @@ struct Q4KProbeReport {
   return out;
 }
 
+// ============================================================================
+// (c) Citri src/compact.c port: Uniform-Scale Q4_K 16-Row Strip Repacker
+// Compacts uniform Q4_K super-blocks from 144 B/256w -> 132 B/256w (-8.33% VRAM,
+// saving ~1.10-1.16 GiB on 30B Meta INT4 Q4_K so it fits 15,360 MiB display cap).
+// Returns:
+//   0  on success
+//  -1  on invalid args / misaligned dims (cols % 256 != 0 || rows % 16 != 0)
+//  -2  if any super-block has mixed sub-block scales or mins (safe fallback)
+// ============================================================================
+inline constexpr std::size_t kQ4KStripRows = 16;
+inline constexpr std::size_t kQ4KStripBytesPerGroup = 528u * sizeof(uint32_t); // 2,112 B = 16 * 132 B
+inline constexpr std::size_t kQ4KStripCodeWordsPerGroup = 512u;
+inline constexpr std::size_t kQ4KStripFactorWordsPerGroup = 16u;
+
+[[nodiscard]] constexpr bool q4k_block_is_uniform_w9(const BlockQ4K& blk) noexcept {
+  uint8_t s0 = 0, m0 = 0;
+  unpack_q4k_scale_min_6bit(0, blk.scales, s0, m0);
+  for (std::size_t k = 1; k < kQ4KSubBlocks; ++k) {
+    uint8_t sk = 0, mk = 0;
+    unpack_q4k_scale_min_6bit(k, blk.scales, sk, mk);
+    if (sk != s0 || mk != m0) return false;
+  }
+  return true;
+}
+
+[[nodiscard]] inline uint16_t fp32_to_fp16_rne(float f) noexcept {
+  const uint32_t x = std::bit_cast<uint32_t>(f);
+  const uint32_t sign = (x >> 16) & 0x8000u;
+  const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+  uint32_t mant = x & 0x007FFFFFu;
+  if (exp <= 0) {
+    if (exp < -10) return static_cast<uint16_t>(sign);
+    mant |= 0x00800000u;
+    const uint32_t shift = static_cast<uint32_t>(14 - exp);
+    const uint32_t round_bit = 1u << (shift - 1);
+    const uint32_t sticky = (mant & (round_bit - 1)) != 0 ? 1u : 0u;
+    const uint32_t rounded = (mant >> shift) + (((mant & round_bit) != 0) && (sticky || ((mant >> shift) & 1u)));
+    return static_cast<uint16_t>(sign | rounded);
+  }
+  if (exp >= 31) {
+    if (((x >> 23) & 0xFFu) == 0xFFu && mant != 0) return static_cast<uint16_t>(sign | 0x7E00u);
+    return static_cast<uint16_t>(sign | 0x7C00u);
+  }
+  const uint32_t round_bit = 0x1000u;
+  const uint32_t sticky = (mant & 0x0FFFu) != 0 ? 1u : 0u;
+  uint32_t rounded = mant >> 13;
+  if ((mant & round_bit) && (sticky || (rounded & 1u))) {
+    ++rounded;
+    if (rounded == 0x400u) {
+      rounded = 0;
+      const int32_t nexp = exp + 1;
+      if (nexp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+      return static_cast<uint16_t>(sign | (static_cast<uint32_t>(nexp) << 10));
+    }
+  }
+  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | rounded);
+}
+
+[[nodiscard]] inline int repack_q4k_row_strips_16(
+    const BlockQ4K* src_blocks,
+    std::size_t rows,
+    std::size_t cols,
+    uint32_t* dst_words,
+    std::size_t dst_word_capacity) noexcept {
+  if (!src_blocks || !dst_words || rows == 0 || cols == 0 ||
+      (rows % kQ4KStripRows) != 0 || (cols % kQ4KBlockElems) != 0) {
+    return -1;
+  }
+  const std::size_t groups = cols / kQ4KBlockElems;
+  const std::size_t strips = rows / kQ4KStripRows;
+  const std::size_t needed_words = strips * groups * (kQ4KStripCodeWordsPerGroup + kQ4KStripFactorWordsPerGroup);
+  if (dst_word_capacity < needed_words) return -1;
+
+  for (std::size_t s = 0; s < strips; ++s) {
+    uint32_t* strip_codes = dst_words + s * groups * (kQ4KStripCodeWordsPerGroup + kQ4KStripFactorWordsPerGroup);
+    uint32_t* strip_factors = strip_codes + groups * kQ4KStripCodeWordsPerGroup;
+    for (std::size_t g = 0; g < groups; ++g) {
+      uint32_t* codes = strip_codes + g * kQ4KStripCodeWordsPerGroup;
+      uint32_t* factors = strip_factors + g * kQ4KStripFactorWordsPerGroup;
+      for (std::size_t r = 0; r < kQ4KStripRows; ++r) {
+        const BlockQ4K& blk = src_blocks[(s * kQ4KStripRows + r) * groups + g];
+        if (!q4k_block_is_uniform_w9(blk)) return -2;
+        uint8_t sc = 0, mn = 0;
+        unpack_q4k_scale_min_6bit(0, blk.scales, sc, mn);
+        const float d = fp16_bits_to_fp32(blk.d);
+        const float dm = fp16_bits_to_fp32(blk.dmin);
+        const uint16_t fx = fp32_to_fp16_rne(d * static_cast<float>(sc));
+        const uint16_t fy = fp32_to_fp16_rne(dm * -static_cast<float>(mn));
+        factors[r] = static_cast<uint32_t>(fx) | (static_cast<uint32_t>(fy) << 16);
+
+        // Pack 4 x 64-element chunks into 8 x 32-element sub-blocks, uvec4 aligned per row.
+        for (std::size_t c = 0; c < 8; ++c) {
+          const std::size_t pair = c >> 1;
+          const bool high = (c & 1u) != 0;
+          const uint8_t* qptr = blk.qs + pair * 32;
+          for (std::size_t m = 0; m < 4; ++m) {
+            uint32_t word = 0;
+            for (std::size_t b = 0; b < 4; ++b) {
+              const uint8_t qlo = qptr[m * 4 + b];
+              const uint8_t qhi = qptr[16 + m * 4 + b];
+              const uint32_t lo = high ? ((qlo >> 4) & 0xFu) : (qlo & 0xFu);
+              const uint32_t hi = high ? ((qhi >> 4) & 0xFu) : (qhi & 0xFu);
+              word |= (lo | (hi << 4)) << (8 * b);
+            }
+            codes[64 * c + 4 * r + m] = word;
+          }
+        }
+      }
+    }
+  }
+  return 0;
+}
+
 }  // namespace strata::glimmer::w9_q4k_bf16

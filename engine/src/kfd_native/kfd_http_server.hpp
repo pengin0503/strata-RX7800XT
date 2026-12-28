@@ -74,6 +74,10 @@ struct KfdServeStatus {
     double      prefix_hit_rate{0.0};
     uint64_t    prefix_reused_tokens{0ull};
     uint64_t    total_requests{0ull};
+    uint64_t    gpu_clears{0ull};
+    uint64_t    async_snapshots{0ull};
+    uint64_t    snapshot_fg_fallbacks{0ull};
+    uint64_t    tool_namespace_remaps{0ull};
 
     [[nodiscard]] std::string to_json() const {
         std::ostringstream oss;
@@ -108,6 +112,10 @@ struct KfdServeStatus {
             << "\"prefix_hit_rate\":" << std::setprecision(4) << serve_sse::finite_or_zero(prefix_hit_rate) << ","
             << "\"prefix_reused_tokens\":" << prefix_reused_tokens << ","
             << "\"total_requests\":" << total_requests << ","
+            << "\"gpu_clears\":" << gpu_clears << ","
+            << "\"async_snapshots\":" << async_snapshots << ","
+            << "\"snapshot_fg_fallbacks\":" << snapshot_fg_fallbacks << ","
+            << "\"tool_namespace_remaps\":" << tool_namespace_remaps << ","
             << "\"tok_s\":" << std::setprecision(2) << serve_sse::finite_or_zero(tok_s) << ","
             << "\"dflash2_accept_rate\":" << serve_sse::finite_or_zero(dflash2_accept_rate) << ","
             << "\"accept_rate\":" << serve_sse::finite_or_zero(dflash2_accept_rate) << ","
@@ -165,6 +173,13 @@ inline std::string format_text_completion_json(
 struct ServerCallbacks {
     // Return live status snapshot (AMD + RTX 3060 VRAM, DFlash-2, prefix cache hit rate).
     std::function<KfdServeStatus()> get_status;
+    // Optional lifecycle hooks for telemetry / idle-snapshot coordination.
+    std::function<void()> on_request_begin;
+    std::function<void()> on_response_sent;
+    // Optional Citri PR #17 tool-name canonicalization hook.
+    std::function<std::string(std::string_view)> resolve_tool_name;
+    // SSE keepalive interval during long prefill (ms); 0 disables keepalives.
+    uint32_t keepalive_interval_ms{5000u};
     // Generate for chat messages (is_chat=true) or raw prompt (is_chat=false).
     // Calls on_text_delta(text) as tokens arrive; returning false cancels generation early.
     // Returns finish_reason ("stop" | "length" | "error") and populates metrics.
@@ -286,7 +301,7 @@ private:
                     size_t parsed = 0;
                     for (char c : val) {
                         if (c < '0' || c > '9') return false;
-                        if (parsed > (static_cast<size_t>(16u << 20)) / 10u) return false;
+                        if (parsed > (static_cast<size_t>(4u * 1024u * 1024u)) / 10u) return false;
                         parsed = parsed * 10u + static_cast<size_t>(c - '0');
                     }
                     out_len = parsed;
@@ -412,6 +427,12 @@ private:
             serve_sse::StreamMetrics metrics{};
             serve_sse::StreamingStopMatcher stop_matcher(req.stop);
 
+            if (cb.on_request_begin) cb.on_request_begin();
+            struct ResponseSentGuard {
+                const std::function<void()>& fn;
+                ~ResponseSentGuard() { if (fn) fn(); }
+            } response_guard{cb.on_response_sent};
+
             if (req.stream) {
                 serve_sse::SseChunkFormatter chunks(cid, req.model, serve_sse::CompletionKind::Chat);
                 const std::string sse_hdr =
@@ -421,15 +442,37 @@ private:
                     "Access-Control-Allow-Origin: *\r\n"
                     "Connection: close\r\n\r\n";
                 bool client_ok = send_all(cfd, sse_hdr);
+                if (client_ok) {
+                    client_ok = send_all(cfd, "data: {\"id\":\"" + serve_sse::json_escape(cid) +
+                        "\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
+                        serve_sse::json_escape(req.model) +
+                        "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n");
+                }
+                const uint32_t ka_ms = cb.keepalive_interval_ms > 0u
+                    ? serve_sse::clamp_keepalive_interval_ms(cb.keepalive_interval_ms) : 0u;
+                auto last_keepalive = std::chrono::steady_clock::now();
                 std::string finish = "error";
                 if (client_ok && cb.generate) {
                     finish = cb.generate(
                         /*is_chat=*/true, req.messages, std::string{}, req.max_tokens,
                         [&](std::string_view fresh) -> bool {
-                            if (fresh.empty()) return true;
+                            if (fresh.empty()) {
+                                if (ka_ms > 0u) {
+                                    const auto now = std::chrono::steady_clock::now();
+                                    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        now - last_keepalive).count();
+                                    if (elapsed_ms >= static_cast<int64_t>(ka_ms)) {
+                                        last_keepalive = now;
+                                        client_ok = send_all(cfd, serve_sse::format_sse_keepalive());
+                                        return client_ok;
+                                    }
+                                }
+                                return true;
+                            }
                             auto sr = stop_matcher.push(fresh);
                             if (!sr.emit.empty()) {
                                 client_ok = send_all(cfd, chunks.delta(sr.emit));
+                                last_keepalive = std::chrono::steady_clock::now();
                                 if (!client_ok) return false;
                             }
                             return !sr.stopped;
@@ -484,6 +527,12 @@ private:
             serve_sse::StreamingStopMatcher stop_matcher(req.stop);
             const std::vector<std::pair<std::string, std::string>> no_msgs;
 
+            if (cb.on_request_begin) cb.on_request_begin();
+            struct ResponseSentGuard {
+                const std::function<void()>& fn;
+                ~ResponseSentGuard() { if (fn) fn(); }
+            } response_guard{cb.on_response_sent};
+
             if (req.stream) {
                 serve_sse::SseChunkFormatter chunks(cid, req.model, serve_sse::CompletionKind::Text);
                 const std::string sse_hdr =
@@ -493,15 +542,31 @@ private:
                     "Access-Control-Allow-Origin: *\r\n"
                     "Connection: close\r\n\r\n";
                 bool client_ok = send_all(cfd, sse_hdr);
+                const uint32_t ka_ms = cb.keepalive_interval_ms > 0u
+                    ? serve_sse::clamp_keepalive_interval_ms(cb.keepalive_interval_ms) : 0u;
+                auto last_keepalive = std::chrono::steady_clock::now();
                 std::string finish = "error";
                 if (client_ok && cb.generate) {
                     finish = cb.generate(
                         /*is_chat=*/false, no_msgs, req.prompt, req.max_tokens,
                         [&](std::string_view fresh) -> bool {
-                            if (fresh.empty()) return true;
+                            if (fresh.empty()) {
+                                if (ka_ms > 0u) {
+                                    const auto now = std::chrono::steady_clock::now();
+                                    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        now - last_keepalive).count();
+                                    if (elapsed_ms >= static_cast<int64_t>(ka_ms)) {
+                                        last_keepalive = now;
+                                        client_ok = send_all(cfd, serve_sse::format_sse_keepalive());
+                                        return client_ok;
+                                    }
+                                }
+                                return true;
+                            }
                             auto sr = stop_matcher.push(fresh);
                             if (!sr.emit.empty()) {
                                 client_ok = send_all(cfd, chunks.delta(sr.emit));
+                                last_keepalive = std::chrono::steady_clock::now();
                                 if (!client_ok) return false;
                             }
                             return !sr.stopped;

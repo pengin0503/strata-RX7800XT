@@ -16,6 +16,7 @@
 #include "kfd_chat_park.hpp"
 
 #include "glimmer_config.hpp"
+#include "glimmer_dflash2_adaptive_width.hpp"
 #include "hip/glimmer_verify_w2_gfx1101.hpp"
 #include "hip/glimmer_kv_batch.hpp"
 #include "glimmer_chat_prompt.hpp"
@@ -619,6 +620,8 @@ int main(int argc, char** argv) {
     bool kv_2bit           = false;
     bool fit_batch_kv = false;
     bool wmma_tail = false;
+    const char* pf384_env = std::getenv("STRATA_KFD_PF384");
+    bool enable_pf384 = (pf384_env != nullptr && std::string_view(pf384_env) == "1");
     bool disable_head_screen = false;
     int32_t hs_hot         = 16;
     uint32_t v16_sk_down   = 4u;
@@ -672,6 +675,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--fit-batch-kv") fit_batch_kv = true;
         else if (a == "--wmma-tail") wmma_tail = true;
+        else if (a == "--pf384") enable_pf384 = true;
         else if (a == "--prefill1") scalar_prefill = true;
         else if (a == "--prefill16") prefill16 = true;
         else if (a == "--prefill32") max_prefill_m = 32;
@@ -1058,7 +1062,7 @@ int main(int argc, char** argv) {
     // slab. Servers and JSONL batches must still accept any prompt up to ctx.
     const int32_t prompt_bound = static_cast<int32_t>(multi_req_mode ? batch.prompt_bound() : prompt_ids.size());
     max_prefill_m = row_prefill ? effective_prefill_tile(max_prefill_m, prompt_bound, has_wmma_pf_kernels,
-                                                        k_pf64_qknorm && k_pf64_gqa16, wmma_tail) : 16;
+                                                        k_pf64_qknorm && k_pf64_gqa16, wmma_tail, enable_pf384) : 16;
     const int32_t glob_fp16_cap = cold ? static_cast<int32_t>(KvLayout::kHot)
                                       : bounded_fp16_rows(live_bound, fp16_limit);
 
@@ -1459,7 +1463,8 @@ int main(int argc, char** argv) {
     auto d_btaps_f16 = drv.alloc_buffer(MemoryDomain::VramData, (dflash2_on ? scratch.activation : scratch.verify) * 5 * H * 2, false);
     const bool split_hot = cold && row_prefill && max_prefill_m == 64 && has_wmma_pf_kernels;
     constexpr uint32_t decode_bytes = 1u << 20;
-    const auto ib_bytes = decode_bytes + prefill_ib_bytes(max_prefill_m, split_hot);
+    enable_pf384 = enable_pf384 && (max_prefill_m >= 512);
+    const auto ib_bytes = decode_bytes + prefill_ib_bytes(max_prefill_m, split_hot, enable_pf384);
     auto ib_decode   = drv.alloc_buffer(MemoryDomain::VramData, ib_bytes, true, abi::kGpuPageSize, true);
     // The inline GTT token array covers up to 128 rows. Wider streams must
     // never fall back to it on allocation failure.
@@ -1780,10 +1785,11 @@ int main(int argc, char** argv) {
     };
     auto row_ib32 = pf_slice(0), row_ib64 = pf_slice(1), row_ib128 = pf_slice(2);
     auto row_ib256 = pf_slice(3), row_ib512 = pf_slice(4);
+    auto row_ib384 = enable_pf384 ? pf_slice(5) : pm4::StaticIB{};
     // Cold streams cap at 64 rows, leaving slice 2 free for the hot W12 prefix.
     auto hot_ib64 = pf_slice(2);
     pm4::StaticIB hot_kv64{};
-    pm4::StaticIB row_kv{}, row_kv32{}, row_kv64{}, row_kv128{}, row_kv256{}, row_kv512{};
+    pm4::StaticIB row_kv{}, row_kv32{}, row_kv64{}, row_kv128{}, row_kv256{}, row_kv384{}, row_kv512{};
     // Full-size prompt tiles can precede the entire live draft window.
     // Save the packet boundaries once. The short KV prefix and the full
     // stream share the same five captures, all before the final layer.
@@ -1977,6 +1983,8 @@ int main(int argc, char** argv) {
             const int32_t cap    = is_global ? (cold ? -1 : glob_fp16_cap) : swa_cap;
 
             // Q, K, V, Gate (fuse Q+Gate into single W20A pair kernel when both IQ3_XXS!)
+            const bool defer_gate = use_shared_row && rows <= 16 && !(cold && is_global) &&
+                                    !(lv.qt_q == 18u && lv.qt_gate == 18u);
             if (lv.qt_q == 18u && lv.qt_gate == 18u) {
                 const uint32_t nb_n = static_cast<uint32_t>((Q + 31) / 32);
                 if (!HsacoRegistry::emit_kernel(
@@ -1985,7 +1993,8 @@ int main(int argc, char** argv) {
                 ++dispatches;
             } else {
                 if (!emit_row_proj(lv.w_q, lv.qt_q, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_q_va, Q, H)) return 1;
-                if (!emit_row_proj(lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_gate_va, Q, H)) return 1;
+                if (!defer_gate &&
+                    !emit_row_proj(lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_gate_va, Q, H)) return 1;
             }
             if (!emit_row_proj(lv.w_k, lv.qt_k, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_k_va, KV, H)) return 1;
             if (!emit_row_proj(lv.w_v, lv.qt_v, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_v_va, KV, H)) return 1;
@@ -2030,8 +2039,21 @@ int main(int argc, char** argv) {
                 SharedRowAttnCombineArgs cargs{};
                 cargs.gate = d_gate_va; cargs.part_o = part_o; cargs.part_m = part_m; cargs.part_l = part_l;
                 cargs.out_f32 = d_attn_out->gpu_va; cargs.m = m; cargs.num_splits = ns;
-                if (!emit_shared_row_attention(ib, arena, drv, *k_sr_split, *k_sr_combine, sargs, cargs)) return 1;
-                dispatches += 2u;
+                if (defer_gate) {
+                    // Overlap independent gate projection with k_sr_split (does not read d_gate_va)
+                    // while preserving exact validated grid dimensions for both split and combine.
+                    if (!emit_shared_row_attention_with_hook(
+                            ib, arena, drv, *k_sr_split, *k_sr_combine, sargs, cargs,
+                            [&]() -> bool {
+                                return emit_row_proj(lv.w_gate, lv.qt_gate,
+                                                     d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
+                                                     d_gate_va, Q, H);
+                            })) return 1;
+                    dispatches += 2u;
+                } else {
+                    if (!emit_shared_row_attention(ib, arena, drv, *k_sr_split, *k_sr_combine, sargs, cargs)) return 1;
+                    dispatches += 2u;
+                }
             } else if (rows > 1 && k_pf64_gqa16) {
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_pf64_gqa16, 32u, rows, 1u, 128u, 1u, 1u,
@@ -2195,7 +2217,10 @@ int main(int argc, char** argv) {
     // pointer. Change it only after the preceding request has retired.
     const bool combine_tail = (hetero_on || wmma_tail) && tree_mode && !tree32_mode && row_prefill &&
         has_wmma_pf_kernels && !cold && !k_lm_q6k->kernarg_preload;
-    std::array<uint8_t*, 10> lm_input{};
+    std::array<uint8_t*, 11> lm_input{};
+    auto lm_input_slot = [](uint32_t tile) constexpr noexcept -> size_t {
+        return (tile == 384u) ? 10u : static_cast<size_t>(std::countr_zero(tile));
+    };
     auto build_wmma_prefill = [&](pm4::StaticIB& ib, uint32_t rows, pm4::StaticIB* kv_out, uint32_t& dispatches, bool compressed = false) -> int {
         const bool do_pf_prof = profile_pf && !compressed && rows == static_cast<uint32_t>(max_prefill_m) && pf_prof_spans.empty();
         auto pf_mark = [&]() -> uint32_t {
@@ -2558,7 +2583,7 @@ int main(int argc, char** argv) {
         if (do_pf_prof) pf_prof_t_end = pf_cur;
 
         if (combine_tail) {
-            lm_input[std::countr_zero(rows)] =
+            lm_input[lm_input_slot(rows)] =
                 arena.peek_next_host_ptr() + offsetof(LmHeadQ6kArgmaxArgs, d_x_f16);
         }
         const uint64_t last_x_f16_va = d_xf16->gpu_va + static_cast<uint64_t>(rows - 1u) * static_cast<uint64_t>(H) * 2ull;
@@ -2577,7 +2602,7 @@ int main(int argc, char** argv) {
         return 0;
     };
 
-    uint32_t row_dispatches = 0, tail_dispatches = 0, d32 = 0, d64 = 0, d128 = 0, d256 = 0, d512 = 0;
+    uint32_t row_dispatches = 0, tail_dispatches = 0, d32 = 0, d64 = 0, d128 = 0, d256 = 0, d384 = 0, d512 = 0;
     uint32_t hot_dispatches = 0;
     if (vram_kernargs) arena.begin_static();
     if (build_rows(ib, 1, &kv1, total_kernels) ||
@@ -2588,11 +2613,13 @@ int main(int argc, char** argv) {
         (row_prefill && max_prefill_m >= 64 && (has_wmma_pf_kernels ? build_wmma_prefill(row_ib64, 64, &row_kv64, d64, cold) : build_rows(row_ib64, 64, &row_kv64, d64))) ||
         (row_prefill && max_prefill_m >= 128 && has_wmma_pf_kernels && build_wmma_prefill(row_ib128, 128, &row_kv128, d128)) ||
         (row_prefill && max_prefill_m >= 256 && has_wmma_pf_kernels && build_wmma_prefill(row_ib256, 256, &row_kv256, d256)) ||
+        (enable_pf384 && row_prefill && max_prefill_m >= 512 && has_wmma_pf_kernels && build_wmma_prefill(row_ib384, 384, &row_kv384, d384)) ||
         (row_prefill && max_prefill_m >= 512 && has_wmma_pf_kernels && build_wmma_prefill(row_ib512, 512, &row_kv512, d512))) return 1;
     // Full command lengths include any shorter KV-only views. The hot
     // 64-row stream aliases the unused 128-row slice in compressed mode.
+    (void)d384;
     const auto prompt_args = arena.finish_static({&ib, &tail_ib, &row_ib, &row_ib32, &row_ib64,
-                                                   split_hot ? &hot_ib64 : &row_ib128, &row_ib256, &row_ib512});
+                                                   split_hot ? &hot_ib64 : &row_ib128, &row_ib256, &row_ib384, &row_ib512});
     // Flush CPU Write-Combining buffers to VRAM (ReBAR) before first GPU fetch of StaticIB
     std::atomic_thread_fence(std::memory_order_seq_cst);
     (void)*reinterpret_cast<const volatile uint32_t*>(ib_decode->host_ptr);
@@ -3186,6 +3213,10 @@ int main(int argc, char** argv) {
         if (tree_mode) commit.finalize();
     }
 
+    pm4::StaticIB ib8_pre{};
+    pm4::StaticIB ib8_post{};
+    const bool has_verify8 = !tree32_mode && (ib8_pre.size_dw > 0u) && (ib8_post.size_dw > 0u);
+
     const auto verify_args = arena.finish_static({&ib_pre, &ib_post});
     std::atomic_thread_fence(std::memory_order_seq_cst);
     (void)*reinterpret_cast<const volatile uint32_t*>(ib_v16_pre->host_ptr);
@@ -3404,10 +3435,10 @@ int main(int argc, char** argv) {
         // since the next request can append to this prompt.
         const bool need_draft_context = dflash2_on && (serve_mode || req_max_tokens > 1);
         while (pos < prompt_n) {
-            int rows = row_prefill ? select_pf64_prefill_rows(prompt_n - pos, (cold ? ctx_len : glob_fp16_cap) - pos, max_prefill_m, tree_mode) :
+            int rows = row_prefill ? select_pf64_prefill_rows(prompt_n - pos, (cold ? ctx_len : glob_fp16_cap) - pos, max_prefill_m, tree_mode, enable_pf384) :
                        prefill16 ? prefill_rows(prompt_n - pos, pos, swa_ar, tree_mode) : 1;
             if (rows > 1 && row_prefill && cold) {
-                const int tile_chk = pf64_tile_width(rows, max_prefill_m);
+                const int tile_chk = pf64_tile_width(rows, max_prefill_m, enable_pf384);
                 if (KvLayout::blocks_for(pos + tile_chk) != KvLayout::blocks_for(pos + rows)) {
                     rows = 1; // Unaligned cold prefix reuse tail -> fall back safely to scalar step
                 }
@@ -3415,8 +3446,8 @@ int main(int argc, char** argv) {
             const int remaining = prompt_n - pos;
             const int room = std::min(glob_fp16_cap, swa_cap) - pos;
             if (combine_tail && remaining > 32 && remaining <= max_prefill_m && remaining <= room) {
-                rows = wmma_tail ? single_wmma_tail(remaining, room, max_prefill_m)
-                                 : dual_prefill_tail(remaining, room, max_prefill_m).live;
+                rows = wmma_tail ? single_wmma_tail(remaining, room, max_prefill_m, enable_pf384)
+                                 : dual_prefill_tail(remaining, room, max_prefill_m, enable_pf384).live;
             }
             const bool last = pos + rows == prompt_n;
             const int first_draft = need_draft_context
@@ -3431,7 +3462,7 @@ int main(int argc, char** argv) {
             } else if (row_prefill) {
                 // Only live rows enter draft history. Unused target slots are
                 // outside the causal prefix and are overwritten before use.
-                const int tile = pf64_tile_width(rows, max_prefill_m);
+                const int tile = pf64_tile_width(rows, max_prefill_m, enable_pf384);
                 out.prefill_store_end = static_cast<size_t>(pos) + tile;
                 const pm4::StaticIB* eviction = nullptr;
                 if (cold && KvLayout::blocks_for(pos + tile) != KvLayout::blocks_for(pos + rows)) return out;
@@ -3451,7 +3482,7 @@ int main(int argc, char** argv) {
                 // may have served a shorter final tile in a previous turn.
                 if (combine_tail && last && tile >= 64) {
                     const uint64_t addr = d_xf16->gpu_va + uint64_t(rows - 1) * H * sizeof(uint16_t);
-                    std::memcpy(lm_input[std::countr_zero(unsigned(tile))], &addr, sizeof(addr));
+                    std::memcpy(lm_input[lm_input_slot(static_cast<uint32_t>(tile))], &addr, sizeof(addr));
                 }
                 slot->accepted_len = rows;
                 slot->pos = pos;
@@ -3459,8 +3490,9 @@ int main(int argc, char** argv) {
                 const bool hot_tile = split_hot && tile == 64 && pos + tile <= glob_fp16_cap;
                 const auto& stream =
                     hot_tile ? (last ? hot_ib64 : hot_kv64) :
-                    !last      ? (tile == 512 ? row_kv512 : tile == 256 ? row_kv256 : tile == 128 ? row_kv128 : tile == 64 ? row_kv64 : tile == 32 ? row_kv32 : row_kv) :
+                    !last      ? (tile == 512 ? row_kv512 : (enable_pf384 && tile == 384) ? row_kv384 : tile == 256 ? row_kv256 : tile == 128 ? row_kv128 : tile == 64 ? row_kv64 : tile == 32 ? row_kv32 : row_kv) :
                     tile == 512 ? row_ib512 :
+                    (enable_pf384 && tile == 384) ? row_ib384 :
                     tile == 256 ? row_ib256 :
                     tile == 128 ? row_ib128 :
                     tile == 64 ? row_ib64 :
@@ -3651,6 +3683,9 @@ int main(int argc, char** argv) {
             history.append(next_tok);
 
             HybridDraftArbitrator arb{};
+            namespace aw = strata::glimmer::adaptive_width;
+            const bool adapt_width_on = !tree32_mode && !hetero_on && has_verify8 && aw::env_enabled();
+            aw::AdaptiveDraftWidthController width_ctrl{aw::make_default_config(adapt_width_on)};
             uint32_t last_ctx_seq = 0u; // prefill already committed synchronously
             int32_t anchor_tok = next_tok;
             int rounds = 0;
@@ -3660,7 +3695,10 @@ int main(int argc, char** argv) {
             double sum_commit_ms = 0.0;
 
             while (static_cast<int>(gen_ids.size()) < req_max_tokens && !finished()) {
-                if (pos + (tree_mode ? 1 : 16) > ctx_len) break;
+                const bool use_verify8 = adapt_width_on && !tree_mode &&
+                                         (width_ctrl.current_width(verify_m) <= aw::kWidthSmall);
+                const int32_t active_verify_m = use_verify8 ? aw::kWidthSmall : verify_m;
+                if (pos + (tree_mode ? 1 : active_verify_m) > ctx_len) break;
                 if (reasoning_guard.has_forced_tokens()) {
                     if (!df2_engine.wait_ctx_done(last_ctx_seq)) return out;
                     last_ctx_seq = 0u;
@@ -3738,11 +3776,13 @@ int main(int argc, char** argv) {
 
                 const uint32_t t_tap = ++tap_seq;
                 const uint32_t t_ver = ++step_seq;
+                const pm4::StaticIB& sel_pre  = use_verify8 ? ib8_pre  : ib_pre;
+                const pm4::StaticIB& sel_post = use_verify8 ? ib8_post : ib_post;
                 auto tv0 = std::chrono::steady_clock::now();
-                if (!hetero_arm(verify_hetero_mode, verify_m, L)) return out;
+                if (!hetero_arm(verify_hetero_mode, active_verify_m, L)) return out;
                 if (!cq_ring.submit_ib_pair_step(
-                    ib_pre, tap_fva, t_tap, /*flush_gl2_a=*/false,
-                    ib_post, fence_va, t_ver, /*flush_gl2_b=*/true)) {
+                    sel_pre, tap_fva, t_tap, /*flush_gl2_a=*/false,
+                    sel_post, fence_va, t_ver, /*flush_gl2_b=*/true)) {
                     std::cerr << "[FAIL] DFlash2 PM4 pair rejected at round=" << rounds << "\n";
                     return out;
                 }
@@ -3838,7 +3878,7 @@ int main(int argc, char** argv) {
                         std::chrono::steady_clock::now() - commit_start).count();
                     sum_commit_ms += round_commit_ms;
                 } else {
-                    while (acc < 16 && slot->argmax[acc - 1] == slot->btoks[acc]) ++acc;
+                    while (acc < active_verify_m && slot->argmax[acc - 1] == slot->btoks[acc]) ++acc;
                     acc = committed_count(acc);
                     // Compressed KV requires tree mode for speculative decode.
                 }
@@ -3855,6 +3895,9 @@ int main(int argc, char** argv) {
                 outcome.commit_ms = round_commit_ms;
                 outcome.branch_hit = round_branch_hit;
                 arb.record_outcome(outcome, followed_copy_branch);
+                if (adapt_width_on && !tree_mode) {
+                    (void)width_ctrl.record_round(acc, active_verify_m);
+                }
 
                 for (int m = 0; m < acc; ++m) {
                     gen_ids.push_back(output[m]);
@@ -3918,6 +3961,8 @@ int main(int argc, char** argv) {
 
     KfdBuffer parked_kv{};
     bool park_error = false;
+    BackgroundSnapshotWorker snapshot_worker{};
+    std::atomic<uint64_t> gpu_clears{0};
     if (serve_mode) {
         g_serve_stop.store(false, std::memory_order_release);
         std::signal(SIGINT, handle_serve_signal);
@@ -3955,6 +4000,25 @@ int main(int argc, char** argv) {
         }
         uint32_t park_seq = 0;
         const uint64_t park_fence = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_park_done);
+        const bool snapshot_fg_fallback = dflash2_on && row_prefill;
+        auto clear_kv_state = [&](size_t tokens) -> ParkTransfer {
+            if (!tokens) return ParkTransfer::skip;
+            const auto plan = ChatParkPlan::build(layers, swa_kv_bytes, glob_kv_bytes,
+                                                   draft_kv.gpu_va, draft_kv.size, tokens);
+            if (!plan.bytes) return ParkTransfer::skip;
+            const auto commands = plan.clear_packets(park_fence, ++park_seq);
+            if (!commands) return ParkTransfer::error;
+            cq_ring.submit_release(fence_va, ++step_seq);
+            if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u))
+                return ParkTransfer::error;
+            sdma_ring.submit_dwords(commands->words.data(), commands->count);
+            if (!spin_wait_gtt_seq(&slot->seq_park_done, park_seq, 500'000'000u)) {
+                snapshot_worker.mark_failed();
+                return ParkTransfer::error;
+            }
+            gpu_clears.fetch_add(1ull, std::memory_order_relaxed);
+            return ParkTransfer::done;
+        };
         auto transfer_chat = [&](bool restore, size_t tokens) -> ParkTransfer {
             const auto plan = ChatParkPlan::build(layers, swa_kv_bytes, glob_kv_bytes,
                                                    draft_kv.gpu_va, draft_kv.size, tokens);
@@ -3969,17 +4033,29 @@ int main(int argc, char** argv) {
                 }
                 parked_kv = *buf;
             }
+            if (!snapshot_worker.wait_idle()) return ParkTransfer::error;
+            const uint32_t seq = ++park_seq;
             const auto commands = plan.packets(parked_kv.gpu_va, parked_kv.size, restore,
-                                               park_fence, ++park_seq);
+                                               park_fence, seq);
             if (!commands) return ParkTransfer::error;
             // All context projections were joined before the last generation
             // returned. Drain dirty cache lines even on a prefill-only turn.
             cq_ring.submit_release(fence_va, ++step_seq);
             if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u))
                 return ParkTransfer::error;
-            sdma_ring.submit_dwords(commands->words.data(), commands->count);
-            if (!spin_wait_gtt_seq(&slot->seq_park_done, park_seq, 500'000'000u))
-                return ParkTransfer::error;
+            auto submit_and_wait = [&sdma_ring, &snapshot_worker, slot, cmds = *commands, seq]() {
+                sdma_ring.submit_dwords(cmds.words.data(), cmds.count);
+                if (!spin_wait_gtt_seq(&slot->seq_park_done, seq, 500'000'000u)) {
+                    snapshot_worker.mark_failed();
+                }
+            };
+            if (!restore) {
+                if (!snapshot_worker.begin_snapshot_copy(std::move(submit_and_wait), snapshot_fg_fallback))
+                    return ParkTransfer::error;
+            } else {
+                submit_and_wait();
+                if (snapshot_worker.state() == StagingOwner::Failed) return ParkTransfer::error;
+            }
             std::cout << "[KFD SERVE] " << (restore ? "restored" : "parked")
                       << " tokens=" << tokens << " bytes=" << plan.bytes << "\n";
             return ParkTransfer::done;
@@ -4024,6 +4100,9 @@ int main(int argc, char** argv) {
             st.prefix_hit_rate = prefix_cache.prefix_hit_rate();
             st.prefix_reused_tokens = prefix_cache.total_reused_tokens;
             st.total_requests = prefix_cache.total_requests;
+            st.gpu_clears = gpu_clears.load(std::memory_order_relaxed);
+            st.async_snapshots = snapshot_worker.async_snapshots();
+            st.snapshot_fg_fallbacks = snapshot_worker.foreground_fallbacks();
             return st;
         };
 
@@ -4062,6 +4141,23 @@ int main(int argc, char** argv) {
                 }
                 park_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - start).count();
+            }
+            if (decision.reuse_len == 0 && !prefix_cache.cached_tokens.empty()) {
+                if (!snapshot_worker.wait_idle() ||
+                    clear_kv_state(prefix_cache.cached_tokens.size()) == ParkTransfer::error) {
+                    std::cerr << "[FAIL] Chat KV clear failed, stopping server\n";
+                    park_error = true;
+                    g_serve_stop.store(true, std::memory_order_release);
+                    parked.clear();
+                    return "error";
+                }
+            }
+            if (!snapshot_worker.wait_idle()) {
+                std::cerr << "[FAIL] Background snapshot DMA failed, stopping server\n";
+                park_error = true;
+                g_serve_stop.store(true, std::memory_order_release);
+                parked.clear();
+                return "error";
             }
             const auto gen = run_generation(req_ids, eff_max_tokens, is_chat, decision.reuse_len,
                                             /*verbose_cli=*/false, on_text_delta);
@@ -4306,8 +4402,10 @@ int main(int argc, char** argv) {
     if (pf_prof_ts_buf.size) drv.free_buffer(pf_prof_ts_buf);
     if (prof_ts_buf.size) drv.free_buffer(prof_ts_buf);
     if (tree32_mode && gtt_tree32_buf.size) drv.free_buffer(gtt_tree32_buf);
+    const bool snapshot_idle = snapshot_worker.wait_idle();
+    if (!snapshot_idle) park_error = true;
     drv.destroy_queue(*sq_res);
-    if (parked_kv.size) drv.free_buffer(parked_kv);
+    if (snapshot_idle && parked_kv.size) drv.free_buffer(parked_kv);
     df2_engine.destroy();
 #ifdef STRATA_KFD_HAS_CUDA_SM86
     hetero_rt.destroy();

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <span>
 #if __has_include("strata/core/external_wave2_adapt.hpp")
 #include "strata/core/external_wave2_adapt.hpp"
 #define STRATA_DFLASH2_AW_HAS_EXT_WAVE2 1
@@ -150,10 +151,10 @@ class AdaptiveDraftWidthController {
     if (!std::isfinite(c.ema_alpha)) c.ema_alpha = 0.25f;
     c.ema_alpha = std::clamp(c.ema_alpha, 0.01f, 1.0f);
     if (!std::isfinite(c.shrink_threshold)) c.shrink_threshold = 3.5f;
-    c.shrink_threshold = std::clamp(c.shrink_threshold, 1.0f, static_cast<float>(kWidthFull - 1));
+    c.shrink_threshold = std::clamp(c.shrink_threshold, 1.0f, static_cast<float>(kWidthSmall) - 0.75f);
     if (!std::isfinite(c.grow_threshold)) c.grow_threshold = 5.0f;
     c.grow_threshold = std::clamp(c.grow_threshold, c.shrink_threshold + 0.5f,
-                                  static_cast<float>(kWidthFull));
+                                  static_cast<float>(kWidthSmall) - 0.25f);
     c.hysteresis_steps = std::max<uint32_t>(c.hysteresis_steps, 1U);
     return c;
   }
@@ -168,5 +169,103 @@ class AdaptiveDraftWidthController {
   uint64_t rounds_ = 0U;
   uint64_t switches_ = 0U;
 };
+
+// ============================================================================
+// Citri PR #25 Retuned 8-Row vs 16-Row DFlash-2 Verification Cost Model
+// Hardware prior scaled from RX 7900 XTX (960 GB/s) to RX 7800 XT (624 GB/s):
+//   bw_ratio = 960.0 / 624.0 = 1.5384615x
+// Strictly distribution-preserving (dKLD = 0) when paired with exact rejection
+// or tree-follow verification.
+// ============================================================================
+struct VerifyWidthCostConfig {
+  float draft_ms = 5.4615f;
+  float rest_ms = 1.5385f;
+  float rest_tokens = 4.1f;
+  uint32_t swa_window = 2048U;
+  float v8_base_ms = 30.4154f;
+  float v8_full_ms = 39.0769e-6f;
+  float v8_slide_ms = 246.1538e-6f;
+  float v16_base_ms = 30.7231f;
+  float v16_full_ms = 82.7692e-6f;
+  float v16_slide_ms = 453.8462e-6f;
+  float trust_scale[2] = {0.475f, 0.343f};
+  float trust_power[2] = {0.695f, 0.642f};
+  float init_pace_tokens = 3.0f;
+  float init_pace_ms = 30.7692f;
+};
+
+[[nodiscard]] constexpr float verify_ms(
+    uint32_t pos, bool wide, const VerifyWidthCostConfig& c = VerifyWidthCostConfig{}) noexcept {
+  const double p = static_cast<double>(pos);
+  const double s = static_cast<double>(pos < c.swa_window ? pos : c.swa_window);
+  const double ms = wide
+      ? (static_cast<double>(c.v16_base_ms) + static_cast<double>(c.v16_full_ms) * p + static_cast<double>(c.v16_slide_ms) * s)
+      : (static_cast<double>(c.v8_base_ms)  + static_cast<double>(c.v8_full_ms)  * p + static_cast<double>(c.v8_slide_ms)  * s);
+  return static_cast<float>(ms);
+}
+
+[[nodiscard]] inline float trusted_prob(
+    float p, uint32_t depth, const VerifyWidthCostConfig& c = VerifyWidthCostConfig{}) noexcept {
+  if (!std::isfinite(p) || p <= 0.0f) return 0.0f;
+  if (p >= 1.0f) return 1.0f;
+  constexpr float kEps = 1.0e-6f;
+  const float pc = std::clamp(p, kEps, 1.0f - kEps);
+  const std::size_t idx = (depth == 0U) ? 0U : 1U;
+  const float odds_in = pc / (1.0f - pc);
+  const float odds = c.trust_scale[idx] * std::pow(odds_in, c.trust_power[idx]);
+  if (!std::isfinite(odds) || odds <= 0.0f) return (odds > 0.0f) ? 1.0f : 0.0f;
+  return odds / (1.0f + odds);
+}
+
+struct VerifyWidthDecision {
+  int width = kWidthSmall;
+  bool run_rest_lattice = false;
+  float est_ms = 0.0f;
+};
+
+[[nodiscard]] inline VerifyWidthDecision select_verify_width(
+    uint32_t pos,
+    std::span<const float> extra_node_probs,
+    bool top7_is_chain,
+    float top7_chain_prob,
+    float pace_tok_per_ms,
+    const VerifyWidthCostConfig& c = VerifyWidthCostConfig{}) noexcept {
+  const float v8 = verify_ms(pos, false, c);
+  const float v16 = verify_ms(pos, true, c);
+  if (std::isfinite(v16) && std::isfinite(v8) && v16 <= v8) {
+    return VerifyWidthDecision{kWidthFull, false, c.draft_ms + v16};
+  }
+  const float extra = (std::isfinite(v16) && std::isfinite(v8)) ? (v16 - v8) : 0.0f;
+  const float fallback_pace =
+      (std::isfinite(c.init_pace_ms) && c.init_pace_ms > 0.0f &&
+       std::isfinite(c.init_pace_tokens) && c.init_pace_tokens > 0.0f)
+          ? (c.init_pace_tokens / c.init_pace_ms)
+          : 0.1f;
+  const float pace = (std::isfinite(pace_tok_per_ms) && pace_tok_per_ms > 0.0f)
+                         ? pace_tok_per_ms
+                         : fallback_pace;
+
+  float branch_sum = 0.0f;
+  for (float prob : extra_node_probs) {
+    if (std::isfinite(prob) && prob > 0.0f) {
+      branch_sum += (prob > 1.0f ? 1.0f : prob);
+    }
+  }
+  const float chain_p = (std::isfinite(top7_chain_prob) && top7_chain_prob > 0.0f)
+                            ? (top7_chain_prob > 1.0f ? 1.0f : top7_chain_prob)
+                            : 0.0f;
+  const float branches = branch_sum - extra * pace;
+  const float deeper = top7_is_chain
+                           ? (chain_p * c.rest_tokens - (extra + c.rest_ms) * pace)
+                           : 0.0f;
+
+  if (deeper > 0.0f && deeper > branches) {
+    return VerifyWidthDecision{kWidthFull, true, c.draft_ms + v16 + c.rest_ms};
+  }
+  if (branches > 0.0f) {
+    return VerifyWidthDecision{kWidthFull, false, c.draft_ms + v16};
+  }
+  return VerifyWidthDecision{kWidthSmall, false, c.draft_ms + v8};
+}
 
 }  // namespace strata::glimmer::adaptive_width

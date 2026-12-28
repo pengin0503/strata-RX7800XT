@@ -7,8 +7,12 @@
 #include <atomic>
 #include <cassert>
 #include <cstddef>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <mutex>
+#include <thread>
 
 namespace strata::kfd {
 
@@ -292,6 +296,173 @@ private:
     SdmaDoubleBufferPlan   plan_;
     uint64_t               pending_dst_{0};
     uint64_t               pending_bytes_{0};
+};
+
+// Citri 314a07eb port: single-staging-slot ownership state machine for async
+// background host snapshots with foreground fallback when a drafter shares
+// prefill staging. Failed is terminal so a timed-out DMA can never recycle staging.
+enum class StagingOwner : uint8_t {
+    Idle = 0,
+    GpuWriting = 1,
+    HostCopying = 2,
+    Failed = 3,
+};
+
+[[nodiscard]] constexpr bool can_transition_staging(StagingOwner from, StagingOwner to) noexcept {
+    if (from == StagingOwner::Failed) return to == StagingOwner::Failed;
+    switch (from) {
+    case StagingOwner::Idle:        return to == StagingOwner::GpuWriting || to == StagingOwner::Failed;
+    case StagingOwner::GpuWriting:  return to == StagingOwner::HostCopying || to == StagingOwner::Idle || to == StagingOwner::Failed;
+    case StagingOwner::HostCopying: return to == StagingOwner::Idle || to == StagingOwner::Failed;
+    case StagingOwner::Failed:      return to == StagingOwner::Failed;
+    }
+    return false;
+}
+
+class BackgroundSnapshotWorker {
+public:
+    BackgroundSnapshotWorker() = default;
+    ~BackgroundSnapshotWorker() { (void)wait_idle(); }
+
+    BackgroundSnapshotWorker(const BackgroundSnapshotWorker&) = delete;
+    BackgroundSnapshotWorker& operator=(const BackgroundSnapshotWorker&) = delete;
+
+    [[nodiscard]] StagingOwner state() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return state_;
+    }
+
+    [[nodiscard]] uint64_t async_snapshots() const noexcept {
+        return async_snapshots_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] uint64_t foreground_fallbacks() const noexcept {
+        return foreground_fallbacks_.load(std::memory_order_relaxed);
+    }
+
+    // Waits until any in-flight worker fully exits and is joined.
+    // Returns false iff terminal state is Failed.
+    [[nodiscard]] bool wait_idle() noexcept {
+        std::lock_guard<std::mutex> op_lk(op_mu_);
+        return wait_idle_locked();
+    }
+
+    // Terminal failure transition (e.g. SDMA fence timeout).
+    // Does not wake wait_idle() until the active worker finishes touching shared state.
+    void mark_failed() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        state_ = StagingOwner::Failed;
+        cv_.notify_all();
+    }
+
+    // Begins a host copy from the GTT staging slot after the GPU SDMA D2H transfer
+    // has landed. If foreground_fallback is true (e.g. shared drafter staging),
+    // executes inline before returning.
+    [[nodiscard]] bool begin_snapshot_copy(
+            std::function<void()> copy_fn,
+            bool foreground_fallback = false) {
+        if (!copy_fn) return false;
+        std::lock_guard<std::mutex> op_lk(op_mu_);
+        if (!wait_idle_locked()) return false;
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (state_ != StagingOwner::Idle) return false;
+            state_ = StagingOwner::GpuWriting;
+            running_ = true;
+        }
+
+        if (foreground_fallback) {
+            foreground_fallbacks_.fetch_add(1ull, std::memory_order_relaxed);
+            bool ok = true;
+            try {
+                copy_fn();
+            } catch (...) {
+                ok = false;
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                running_ = false;
+                if (!ok || state_ == StagingOwner::Failed) {
+                    state_ = StagingOwner::Failed;
+                    ok = false;
+                } else {
+                    state_ = StagingOwner::Idle;
+                }
+                cv_.notify_all();
+            }
+            return ok;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (state_ != StagingOwner::GpuWriting) {
+                running_ = false;
+                cv_.notify_all();
+                return false;
+            }
+            state_ = StagingOwner::HostCopying;
+        }
+
+        try {
+            std::jthread t([this, fn = std::move(copy_fn)]() mutable {
+                bool ok = true;
+                struct FinishGuard {
+                    BackgroundSnapshotWorker* self;
+                    bool* ok_ptr;
+                    ~FinishGuard() {
+                        std::lock_guard<std::mutex> lk(self->mu_);
+                        self->running_ = false;
+                        self->state_ = (*ok_ptr && self->state_ != StagingOwner::Failed)
+                                           ? StagingOwner::Idle
+                                           : StagingOwner::Failed;
+                        self->cv_.notify_all();
+                    }
+                } guard{this, &ok};
+                try {
+                    fn();
+                } catch (...) {
+                    ok = false;
+                }
+            });
+            std::lock_guard<std::mutex> lk(mu_);
+            worker_ = std::move(t);
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(mu_);
+            running_ = false;
+            state_ = StagingOwner::Failed;
+            cv_.notify_all();
+            return false;
+        }
+        async_snapshots_.fetch_add(1ull, std::memory_order_relaxed);
+        return true;
+    }
+
+private:
+    [[nodiscard]] bool wait_idle_locked() noexcept {
+        std::jthread to_join;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [&] { return !running_; });
+            if (worker_.joinable()) {
+                to_join = std::move(worker_);
+            }
+        }
+        if (to_join.joinable()) {
+            to_join.join();
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        return state_ != StagingOwner::Failed;
+    }
+
+    mutable std::mutex op_mu_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    StagingOwner state_{StagingOwner::Idle};
+    bool running_{false};
+    std::jthread worker_;
+    std::atomic<uint64_t> async_snapshots_{0};
+    std::atomic<uint64_t> foreground_fallbacks_{0};
 };
 
 } // namespace strata::kfd

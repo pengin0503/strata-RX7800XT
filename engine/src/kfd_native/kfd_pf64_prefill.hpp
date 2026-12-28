@@ -46,9 +46,27 @@ struct Pf64PrefillConfig {
 // On one RX, combine the final short row passes into one WMMA tile.
 // Keep tiny suffixes after 64 and all larger tiles split. Do not apply
 // the dual-GPU time model to the single-card IQ3_S projection path.
-[[nodiscard]] constexpr int32_t single_tail_tile(int32_t left) noexcept {
+// Citri muse_matrix_int8.comp Wave32 tile geometry (4 waves, 64x64x128 INT8 WMMA).
+// Fits strictly inside RX 7800 XT 32,768 B LDS cap (2-3 concurrent WGs/CU).
+struct Int8WmmaTileSpec {
+    uint32_t bm{64};
+    uint32_t bn{64};
+    uint32_t bk{128};
+    uint32_t waves{4};
+    uint32_t stride_uvec4{9};     // 144 B/row bank-conflict padding
+    uint32_t lds_bytes_normal{10496}; // shader budget (9216 act in HIP kernel + 256 totals + 1024 probe)
+    uint32_t lds_bytes_swiglu{12544}; // normal + 2048 partial_stats
+    uint32_t scratch_bytes{0};
+};
+inline constexpr Int8WmmaTileSpec kInt8Wmma64x64x128{};
+static_assert(kInt8Wmma64x64x128.lds_bytes_normal <= 32768u);
+static_assert(kInt8Wmma64x64x128.lds_bytes_swiglu <= 32768u);
+static_assert(kInt8Wmma64x64x128.scratch_bytes == 0u);
+
+[[nodiscard]] constexpr int32_t single_tail_tile(int32_t left, bool enable_pf384 = false) noexcept {
     if (left > 32 && left < 64) return 64;
     if (left >= 80 && left < 128) return 128;
+    if (enable_pf384 && left > 256 && left <= 384) return 384;
     return 0;
 }
 
@@ -56,11 +74,16 @@ struct Pf64PrefillConfig {
 // The non-WMMA row kernels stop at 64.
 [[nodiscard]] constexpr int32_t effective_prefill_tile(
     int32_t requested, int32_t prompt_bound, bool has_wmma, bool batched_positions = true,
-    bool wmma_tail = false) noexcept {
+    bool wmma_tail = false, bool enable_pf384 = false) noexcept {
     if (!batched_positions) return 16; // GttControlSlot::prompt_states only covers the short tiles.
-    if (wmma_tail && has_wmma && single_tail_tile(prompt_bound) <= requested)
-        prompt_bound = std::max(prompt_bound, single_tail_tile(prompt_bound));
+    const int32_t tail = single_tail_tile(prompt_bound, enable_pf384);
+    if (wmma_tail && has_wmma && tail <= requested)
+        prompt_bound = std::max(prompt_bound, tail);
     const auto bound = std::min({requested, prompt_bound, has_wmma ? 512 : 64});
+    // PF384 StaticIB is provisioned alongside the 512-row tier; promote [384, 512) to 512 when requested allows.
+    if (enable_pf384 && has_wmma && bound >= 384 && bound < 512 && requested >= 512) {
+        return 512;
+    }
     return static_cast<int32_t>(std::bit_floor(static_cast<uint32_t>(std::max(16, bound))));
 }
 
@@ -150,37 +173,42 @@ struct LayerScratchLayout {
 }
 
 // Snap live tail rows to the smallest pre-built StaticIB width in {8, 16, 32, 64, 128, 256, 512}.
-[[nodiscard]] constexpr int32_t pf64_tile_width(int32_t live, int32_t max_prefill_m = 64) noexcept {
+[[nodiscard]] constexpr int32_t pf64_tile_width(
+    int32_t live, int32_t max_prefill_m = 64, bool enable_pf384 = false) noexcept {
     if (live <= 8 || max_prefill_m <= 8) return 8;
     if (live <= 16 || max_prefill_m <= 16) return 16;
     if (live <= 32 || max_prefill_m <= 32) return 32;
     if (live <= 64 || max_prefill_m <= 64) return 64;
     if (live <= 128 || max_prefill_m <= 128) return 128;
     if (live <= 256 || max_prefill_m <= 256) return 256;
+    if (enable_pf384 && live <= 384 && max_prefill_m >= 512) return 384;
     return 512;
 }
 
-// Multi-tier tail selector for {512, 256, 128, 64, 32, 16, 8, 1} KFD StaticIB dispatch.
+// Multi-tier tail selector for {512, 384(opt), 256, 128, 64, 32, 16, 8, 1} KFD StaticIB dispatch.
 [[nodiscard]] constexpr int32_t select_pf64_prefill_rows(
-    int32_t remaining, int32_t capacity, int32_t max_prefill_m, bool tree) noexcept {
+    int32_t remaining, int32_t capacity, int32_t max_prefill_m, bool tree,
+    bool enable_pf384 = false) noexcept {
     if (max_prefill_m >= 512 && remaining >= 512 && capacity >= 512) return 512;
+    if (enable_pf384 && max_prefill_m >= 512 && remaining >= 384 && capacity >= 384) return 384;
     if (max_prefill_m >= 256 && remaining >= 256 && capacity >= 256) return 256;
     if (max_prefill_m >= 128 && remaining >= 128 && capacity >= 128) return 128;
     if (max_prefill_m >= 64 && remaining >= 64 && capacity >= 64) return 64;
     if (max_prefill_m >= 32 && remaining >= 32 && capacity >= 32) return 32;
     if (max_prefill_m >= 16 && remaining >= 16 && capacity >= 16) return 16;
     if (tree && remaining >= 4 && remaining <= max_prefill_m &&
-        capacity >= pf64_tile_width(remaining, max_prefill_m)) {
+        capacity >= pf64_tile_width(remaining, max_prefill_m, enable_pf384)) {
         return remaining; // dispatched via 8-row or 16-row staged tail IB
     }
     return 1;
 }
 
 [[nodiscard]] constexpr int32_t single_wmma_tail(
-    int32_t left, int32_t capacity, int32_t max_tile) noexcept {
-    const int tile = single_tail_tile(left);
+    int32_t left, int32_t capacity, int32_t max_tile, bool enable_pf384 = false) noexcept {
+    const bool pf384_ok = enable_pf384 && max_tile >= 512;
+    const int tile = single_tail_tile(left, pf384_ok);
     if (tile && tile <= max_tile && tile <= capacity) return left;
-    return select_pf64_prefill_rows(left, capacity, max_tile, true);
+    return select_pf64_prefill_rows(left, capacity, max_tile, true, pf384_ok);
 }
 
 // Estimated milliseconds on RX 7800 XT + RTX 3060. See the 2026-12-27
@@ -189,24 +217,26 @@ struct LayerScratchLayout {
 struct DualPrefillTail { int live, ms; };
 
 [[nodiscard]] constexpr DualPrefillTail dual_prefill_tail(
-    int left, int capacity, int max_tile) noexcept {
+    int left, int capacity, int max_tile, bool enable_pf384 = false) noexcept {
     if (left <= 0) return {0, 0};
-    const int first = select_pf64_prefill_rows(left, capacity, max_tile, true);
+    const bool pf384_ok = enable_pf384 && max_tile >= 512;
+    const int first = select_pf64_prefill_rows(left, capacity, max_tile, true, pf384_ok);
     if (left > max_tile || left > capacity) return {first, 0};
-    const auto cost = [](int n) {
+    const auto cost = [pf384_ok](int n) {
         if (n == 1) return 29;
-        switch (pf64_tile_width(n, 512)) {
+        switch (pf64_tile_width(n, 512, pf384_ok)) {
         case 8: return 80;
         case 16: return 155;
         case 32: return 255;
         case 64: return 98;
         case 128: return 155;
         case 256: return 272;
+        case 384: return 386;
         default: return 500;
         }
     };
-    const int split = cost(first) + dual_prefill_tail(left-first, capacity-first, max_tile).ms;
-    if (left > 32 && left != first && pf64_tile_width(left, max_tile) <= capacity &&
+    const int split = cost(first) + dual_prefill_tail(left - first, capacity - first, max_tile, pf384_ok).ms;
+    if (left > 32 && left != first && pf64_tile_width(left, max_tile, pf384_ok) <= capacity &&
         cost(left) < split) return {left, cost(left)};
     return {first, split};
 }
@@ -223,10 +253,12 @@ struct DualPrefillTail { int live, ms; };
 // from 32 through 512 rows adds one prebuilt stream. In compressed mode
 // the FP16 prefix has its own 64-row stream in place of the 128-row one.
 inline constexpr uint32_t kPrefillSliceBytes = 512u << 10;
-[[nodiscard]] constexpr uint64_t prefill_ib_bytes(int32_t tile, bool split_hot) noexcept {
+[[nodiscard]] constexpr uint64_t prefill_ib_bytes(int32_t tile, bool split_hot,
+                                                  bool enable_pf384 = false) noexcept {
     if (tile < 32) return 0;
     const auto streams = std::bit_width(static_cast<uint32_t>(tile / 32));
-    return (streams + (split_hot && tile == 64)) * kPrefillSliceBytes;
+    const uint64_t extra_pf384 = (enable_pf384 && tile >= 512) ? 1u : 0u;
+    return (streams + (split_hot && tile == 64) + extra_pf384) * kPrefillSliceBytes;
 }
 
 } // namespace strata::kfd

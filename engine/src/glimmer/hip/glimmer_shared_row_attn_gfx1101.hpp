@@ -1,5 +1,5 @@
 #pragma once
-// RDNA3 (gfx1101) Shared-Row Attention + Masked-V Zeroing (0 B scratch, 27,904 B LDS)
+// RDNA3 (gfx1101) Shared-Row Attention + Masked-V Zeroing (0 B scratch, 10,688 B LDS)
 // Absolute 64-key split geometry shared identically by M=1 decode and M<=16 verify/tree,
 // 4-Q-head shared KV tile reuse per CTA (128 threads = 4 Wave32), and exact per-row
 // Masked-V zeroing on partially visible boundary tiles so future/evicted V values can
@@ -154,6 +154,8 @@ glimmer_shared_row_attn_split64_f16_kernel(
 
       // Cooperative load of 16 keys x 128 dims into s_K and transposed s_VT (all 4 waves share!)
       // Out-of-CTA-range keys are zeroed at stage time.
+      const int k_clamped_start = (k_start < k_min) ? k_min : k_start;
+      const int k_slot_base = sr_ring_slot(k_clamped_start, is_swa, kv_cap);
       for (int idx = tid; idx < kTileKeys * kHeadDim; idx += 128) {
         const int kr = idx >> 7;     // 0..15
         const int d  = idx & 127;    // 0..127
@@ -163,7 +165,10 @@ glimmer_shared_row_attn_split64_f16_kernel(
         if (kp >= k_min && kp <= k_limit) {
           const bool use_tree_kv = (is_tree != 0) && (kp >= base_pos);
           if (!use_tree_kv) {
-            const int slot = sr_ring_slot(kp, is_swa, kv_cap);
+            int slot = k_slot_base + (kp - k_clamped_start);
+            if (is_swa && slot >= kv_cap) {
+              slot = (kv_cap >= kTileKeys) ? (slot - kv_cap) : (slot % kv_cap);
+            }
             const size_t off = (static_cast<size_t>(slot) * kNumKvHeads + static_cast<size_t>(kvh)) * kHeadDim + d;
             kv_k = k_cache_f16[off];
             kv_v = v_cache_f16[off];
@@ -181,7 +186,6 @@ glimmer_shared_row_attn_split64_f16_kernel(
           const int qlo = s_q_lo[r];
           const int qhi = s_q_hi[r];
           if (!(k_end < qlo || k_start > qhi)) {
-            const bool is_partial = (k_start < qlo) || (k_end > qhi);
             const size_t q_off = (static_cast<size_t>(m_base + r) * kNumQHeads + static_cast<size_t>(qh)) * kHeadDim + d_base;
             const float qr0 = Q[q_off + 0] * kAttnScale;
             const float qr1 = Q[q_off + 1] * kAttnScale;
@@ -221,10 +225,10 @@ glimmer_shared_row_attn_split64_f16_kernel(
                 k1 = sr_f16_to_f32(s_K[kr][d_base + 1]);
                 k2 = sr_f16_to_f32(s_K[kr][d_base + 2]);
                 k3 = sr_f16_to_f32(s_K[kr][d_base + 3]);
-                v0 = (is_partial && (kp > qhi || kp < qlo)) ? 0.0f : sr_f16_to_f32(s_VT[d_base + 0][kr]);
-                v1 = (is_partial && (kp > qhi || kp < qlo)) ? 0.0f : sr_f16_to_f32(s_VT[d_base + 1][kr]);
-                v2 = (is_partial && (kp > qhi || kp < qlo)) ? 0.0f : sr_f16_to_f32(s_VT[d_base + 2][kr]);
-                v3 = (is_partial && (kp > qhi || kp < qlo)) ? 0.0f : sr_f16_to_f32(s_VT[d_base + 3][kr]);
+                v0 = sr_f16_to_f32(s_VT[d_base + 0][kr]);
+                v1 = sr_f16_to_f32(s_VT[d_base + 1][kr]);
+                v2 = sr_f16_to_f32(s_VT[d_base + 2][kr]);
+                v3 = sr_f16_to_f32(s_VT[d_base + 3][kr]);
               }
 
               float dot = qr0 * k0 + qr1 * k1 + qr2 * k2 + qr3 * k3;

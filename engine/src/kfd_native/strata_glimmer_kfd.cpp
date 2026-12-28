@@ -17,6 +17,7 @@
 
 #include "glimmer_config.hpp"
 #include "hip/glimmer_verify_w2_gfx1101.hpp"
+#include "hip/glimmer_kv_batch.hpp"
 #include "glimmer_chat_prompt.hpp"
 #include "glimmer_cpu_embd_lookup.hpp"
 #include "glimmer_tokenizer.hpp"
@@ -2590,11 +2591,22 @@ int main(int argc, char** argv) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     (void)*reinterpret_cast<const volatile uint32_t*>(ib_decode->host_ptr);
 
+    // Reserve the aligned prefix for read-only per-layer KV addresses.
+    // Keep it outside all executable IB ranges, including profiling streams.
+    static_assert(GlimmerConfig::kNumLayers == 52 && GlimmerConfig::kGlobalPeriod == 4 &&
+                  GlimmerConfig::kKvDim == 256);
+    constexpr uint32_t binding_bytes = sizeof(kv_batch::Bindings);
+    const uint64_t bindings_va = ib_v16_post->gpu_va;
+    kv_batch::Bindings bindings{};
+    for (uint32_t l = 0; l < L; ++l) bindings.target[l] = {layers[l].k_cache, layers[l].v_cache};
+    std::memcpy(ib_v16_post->host_ptr, &bindings, binding_bytes);
+
     // 8b. Build Split-Tap M=16 Verify StaticIBs:
     //     - ib_v16_pre : layers 0..49 (captures all 5 DFlash-2 hook taps {2,14,26,38,50} -> RELEASE_MEM(seq_tap_done))
     //     - ib_v16_post: layers 50..51 + M=16 Q6_K LM-Head + Argmax -> GttControlSlot::argmax[0..15]
     pm4::StaticIB ib_pre{static_cast<uint32_t*>(ib_v16_pre->host_ptr), ib_v16_pre->gpu_va, 0u, (1u << 20) / 4u};
-    pm4::StaticIB ib_post{static_cast<uint32_t*>(ib_v16_post->host_ptr), ib_v16_post->gpu_va, 0u, (256u << 10) / 4u};
+    pm4::StaticIB ib_post{static_cast<uint32_t*>(ib_v16_post->host_ptr) + binding_bytes / 4,
+                          bindings_va + binding_bytes, 0u, ((256u << 10) - binding_bytes) / 4u};
     uint32_t v16_kernels = 0;
 
     // Optional --profile-v16 per-stage GPU clock profiler (0 overhead when OFF)
@@ -2725,6 +2737,9 @@ int main(int argc, char** argv) {
     static_assert(df2_hip::verify_w2::kAttentionWaves == 4);
     const auto* tree_attn = reg.find(attn_threads == 32 ? "34gqa_attn_tree_gated_batched_kernelILi1E"
                                                        : "34gqa_attn_tree_gated_batched_kernelILi4E");
+    const auto* commit_layers = reg.find("glimmer_commit_tree_layers_kernel");
+    const bool batch_commit = commit_layers && commit_layers->wave32 &&
+        !commit_layers->private_segment_fixed_size && commit_layers->kernarg_size == sizeof(kv_batch::Commit);
     const auto* tree_copy = reg.find("31tree_kv_compact_accepted_kernel");
     const auto* tree32_norm = (tree32_mode && has_attn_hsaco) ? reg.find("qknorm_rope_tree32_kernel") : nullptr;
     const auto* tree32_attn = (tree32_mode && has_attn_hsaco) ? reg.find("gqa_attn_tree32_gated_kernel") : nullptr;
@@ -2742,15 +2757,15 @@ int main(int argc, char** argv) {
     KfdBuffer tree_kv{};
     if (tree_mode) {
         if (tree32_mode) {
-            if (!tree32_norm || !tree32_attn || !tree32_copy ||
+            if (!tree32_norm || !tree32_attn ||
                 tree32_norm->private_segment_fixed_size != 0u ||
                 tree32_attn->private_segment_fixed_size != 0u ||
-                tree32_copy->private_segment_fixed_size != 0u ||
+                (!batch_commit && (!tree32_copy || tree32_copy->private_segment_fixed_size != 0u)) ||
                 !reg.find("27df2_inject_tree_path_kernel")) {
                 std::cerr << "[FAIL] --dflash2 tree32 requires glimmer_attention_gfx1101.gfx1101.hsaco built with STRATA_NATIVE_KFD_ONLY=1\n";
                 return 1;
             }
-        } else if (!tree_norm || !tree_attn || !tree_copy || !reg.find("27df2_inject_tree_path_kernel") ||
+        } else if (!tree_norm || !tree_attn || (!batch_commit && !tree_copy) || !reg.find("27df2_inject_tree_path_kernel") ||
             tree_attn->kernarg_size != sizeof(TreeAttentionArgs) + sizeof(elf::Cov5ImplicitArgs)) {
             std::cerr << "[FAIL] Rebuild glimmer_hsaco_offline for tree verification\n";
             return 1;
@@ -2759,6 +2774,15 @@ int main(int argc, char** argv) {
         if (!storage) return 1;
         tree_kv = *storage;
         commit.emit_intra_chain_barrier();
+        if (batch_commit) {
+            // Tree32 publishes its selected node IDs in the same int32
+            // control slot as Tree16 for the draft ring injector.
+            if (!HsacoRegistry::emit_kernel(commit, arena, drv, *commit_layers, L, 16, 1, 32, 1, 1,
+                    kv_batch::Commit{bindings_va, tree_kv.gpu_va,
+                        gtt_buf->gpu_va + offsetof(GttControlSlot, accepted), pos_va,
+                        gtt_buf->gpu_va + offsetof(GttControlSlot, accepted_len),
+                        verify_m, swa_cap, cold ? -1 : glob_fp16_cap, 0})) return 1;
+        }
     }
 
     // Pre-tap StaticIB: embed M=16 + weightless norm + layer 0 norm (f16+i8) + layers 0..48 + tap[4] at entry of layer 49
@@ -2871,7 +2895,7 @@ int main(int argc, char** argv) {
                     return 1;
                 cur_ib.emit_intra_chain_barrier();
                 v16_kernels += 2;
-                if (!HsacoRegistry::emit_kernel(commit, arena, drv, *tree32_copy, 2u, 32u, 1u, 32u, 1u, 1u,
+                if (!batch_commit && !HsacoRegistry::emit_kernel(commit, arena, drv, *tree32_copy, 2u, 32u, 1u, 32u, 1u, 1u,
                         TreeCompact32Args{lv.k_cache, lv.v_cache, tk, tv, acc_nodes32_va,
                             0, 0, 2, is_swa, cap, 0, pos_va, acc_len32_va, 32, 0})) return 1;
             } else {
@@ -2904,7 +2928,7 @@ int main(int argc, char** argv) {
                     return 1;
                 cur_ib.emit_intra_chain_barrier();
                 v16_kernels += 2;
-                if (!HsacoRegistry::emit_kernel(commit, arena, drv, *tree_copy, 2, 16, 1, 32, 1, 1,
+                if (!batch_commit && !HsacoRegistry::emit_kernel(commit, arena, drv, *tree_copy, 2, 16, 1, 32, 1, 1,
                         TreeCompactArgs{lv.k_cache, lv.v_cache, tk, tv,
                             gtt_buf->gpu_va + offsetof(GttControlSlot, accepted),
                             0, 0, 2, is_swa, cap, 0, pos_va,
@@ -3167,6 +3191,7 @@ int main(int argc, char** argv) {
         if (tree_mode) commit.finalize();
     }
 
+    if (tree_mode) std::cout << "[KFD] Target KV commit dispatches=" << (batch_commit ? 1u : L) << "\n";
     auto t_ready = std::chrono::steady_clock::now();
     std::cout << "[KFD NATIVE] 0 HIP / 0 ROCr | load+repack+IB="
               << std::chrono::duration<double>(t_ready - t_start).count() << "s"

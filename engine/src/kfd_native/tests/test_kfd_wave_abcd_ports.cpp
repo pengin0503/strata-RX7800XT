@@ -3,6 +3,7 @@
 
 #include "../glimmer/hip/glimmer_verify_w2_gfx1101.hpp"
 #include "../glimmer/hip/glimmer_kv_slot.hpp"
+#include "../glimmer/hip/glimmer_kv_batch.hpp"
 #include "../glimmer/hip/glimmer_df2_topk.hpp"
 #include "../glimmer/hip/glimmer_suffix_frontier.hpp"
 #include "kfd_df2_wave_bc.hpp"
@@ -1043,6 +1044,56 @@ void test_wave2_tree32_control_and_greedy_verify() {
     static_assert(sizeof(TreeNorm32Args) == 128u);
     static_assert(sizeof(TreeAttention32Args) == 136u);
     static_assert(sizeof(TreeCompact32Args) == 88u);
+
+    // Replay the exact vector copy for every Wave32 lane. Use distinct
+    // contents for each (layer, K/V, node, lane) and sentinel tail rows.
+    namespace batch = strata::glimmer::kv_batch;
+    struct alignas(16) Word {
+        int layer, plane, node, lane;
+        bool operator==(const Word&) const = default;
+    };
+    for (int width : {16, 32}) {
+        constexpr int sw = 37;
+        std::vector<Word> tree(52 * 2 * width * 32);
+        for (int layer = 0; layer < 52; ++layer)
+            for (int kv = 0; kv < 2; ++kv)
+                for (int n = 0; n < width; ++n)
+                    for (int lane = 0; lane < 32; ++lane)
+                        tree[((layer*2 + kv)*width + n)*32 + lane] = {layer, kv, n, lane};
+        for (const auto& [pos, cap] : {std::pair{35, 48}, {61, -1}, {2109, -1}, {8190, -1}}) {
+            batch::Bindings table{};
+            std::vector<Word> dst(2 * 2112 * 32);
+            const Word empty{-1, -1, -1, -1};
+            int32_t path[16]{};
+            for (int i = 1; i < 16; ++i) path[i] = width - 16 + i;
+            for (int count : {1, 7, 16}) {
+                const batch::Commit args{uintptr_t(&table), uintptr_t(tree.data()), uintptr_t(path),
+                                         uintptr_t(&pos), uintptr_t(&count), width, sw, cap, 0};
+                for (int l = 0; l < 52; ++l) {
+                    const bool global = l % 4 == 3;
+                    const int rows = global ? (cap < 0 ? 2112 : cap) : sw;
+                    std::fill_n(dst.begin(), 2 * rows * 32, empty);
+                    table.target[l] = {uintptr_t(dst.data()), uintptr_t(dst.data() + rows * 32)};
+                    for (int row = 0; row < 16; ++row)
+                        for (int lane = 0; lane < 32; ++lane)
+                            batch::copy_lane<Word>(args, l, row, lane);
+                    std::array<int, 2112> source{};
+                    source.fill(-1);
+                    for (int i = 0; i < count; ++i) {
+                        const int p = pos + i;
+                        const int slot = !global ? p % sw : cap < 0 && p >= 64 ? 64 + (p-64)%2048 : p;
+                        if (slot < rows) source[slot] = path[i];
+                    }
+                    for (int kv = 0; kv < 2; ++kv)
+                        for (int r = 0; r < rows; ++r)
+                            for (int lane = 0; lane < 32; ++lane) {
+                                const auto expected = source[r] < 0 ? empty : Word{l, kv, source[r], lane};
+                                KFD_CHECK(dst[(kv * rows + r)*32 + lane] == expected);
+                            }
+                }
+            }
+        }
+    }
 
     // Build a valid 32-node adaptive tree with branching at node 0 and node 16
     AdaptiveTreeSpec32 tree{};

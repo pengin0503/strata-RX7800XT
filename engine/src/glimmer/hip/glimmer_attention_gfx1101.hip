@@ -1583,3 +1583,12 @@ attention_mall_swizzle_tile_gfx1101(
 #include "glimmer_shared_row_attn_gfx1101.hpp"
 #include "glimmer_tree32_gfx1101.hpp"
 #endif
+
+#ifdef STRATA_NATIVE_KFD_ONLY
+#include "glimmer_kv_batch.hpp"
+
+extern "C" __global__ void __launch_bounds__(32)
+glimmer_commit_tree_layers_kernel(strata::glimmer::kv_batch::Commit args) {
+    strata::glimmer::kv_batch::copy_lane<uint4>(args, blockIdx.x, blockIdx.y, threadIdx.x);
+}
+#endif

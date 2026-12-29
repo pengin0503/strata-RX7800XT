@@ -10,6 +10,7 @@ import type { ModelVariant } from '../lib/types';
 import { sizeGb } from '../lib/format';
 import { contextTokens } from '../lib/experience';
 import { nativeAction, useNative } from '../lib/native';
+import { plainFailureText } from '../lib/plain-errors';
 import { saveLastLoadedModel } from '../lib/mixServeDesktopBridge.mjs';
 
 const safeDiskGb = (gb: number) => sizeGb(Number.isFinite(gb) && gb >= 0 ? gb : 0);
@@ -48,10 +49,10 @@ function NativeChatModelPicker() {
             persistLastModel({ path: i.model, name: i.label, plePath: null, format: 'native', loadedAt: new Date().toISOString() });
             setOpen(false);
         }).catch(e => {
-            if (mounted.current && seq === actionSeq.current) setError(e instanceof Error ? e.message : String(e));
+            if (mounted.current && seq === actionSeq.current) setError(plainFailureText(e instanceof Error ? e.message : String(e)).message);
         });
     };
-    return <><button className="chat-model-badge chat-model-picker" ref={ref} aria-label={tr("Choose model: {0}", [current?.label ?? 'Native model'])} aria-haspopup="menu" aria-expanded={open} onClick={() => { setError(''); setOpen(v => !v); }}><Icon name="models" size={16}/><span>{tr(current?.label ?? 'Native model')}</span><Icon name="chevron" size={12}/></button>{tr(open ? <FloatingMenu anchor={ref.current} title={tr("Chat model")} width={340} onClose={() => { setOpen(false); setError(''); }}>{tr(instances.filter(i => i.status !== 'error').map(i => <button className="menu__item" role="menuitemradio" aria-checked={current?.id === i.id} disabled={streaming || i.status !== 'ready'} key={i.id} onClick={() => activateInstance(i)}><Icon name="models"/><span><strong>{tr(i.label)}</strong>{tr(i.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : null)}<small>{tr(formatGpus(i.gpus))}</small></span>{tr(current?.id === i.id ? <Icon name="check" size={16} className="menu__check"/> : null)}</button>))}{tr(connections.flatMap(c => (Array.isArray(c.models) ? c.models : []).map(m => <button className="menu__item" role="menuitem" disabled={streaming} key={`${c.id}-${m.id}`} onClick={() => { selectRemoteModel({ connectionId: c.id, modelId: m.id }); setOpen(false); }}><Icon name="link"/>{m.name} · {c.name}</button>)))}<button className="menu__item" role="menuitem" onClick={() => { setOpen(false); go('models'); }}>{tr("Manage models")}</button>{tr(error ? <p className="small inline-error">{tr(error)}</p> : null)}</FloatingMenu> : null)}</>;
+    return <><button className="chat-model-badge chat-model-picker" ref={ref} aria-label={tr("Choose model: {0}", [current?.label ?? 'Native model'])} aria-haspopup="menu" aria-expanded={open} onClick={() => { setError(''); setOpen(v => !v); }}><Icon name="models" size={16}/><span>{tr(current?.label ?? 'Native model')}</span><Icon name="chevron" size={12}/></button>{tr(open ? <FloatingMenu anchor={ref.current} title={tr("Chat model")} width={340} onClose={() => { setOpen(false); setError(''); }}>{tr(instances.filter(i => i.status !== 'error').map(i => <button className="menu__item" role="menuitemradio" aria-checked={current?.id === i.id} disabled={streaming || i.status !== 'ready'} key={i.id} onClick={() => activateInstance(i)}><Icon name="models"/><span><strong>{tr(i.label)}</strong>{tr(i.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : null)}<small>{tr(formatGpus(i.gpus))}</small></span>{tr(current?.id === i.id ? <Icon name="check" size={16} className="menu__check"/> : null)}</button>))}{tr(connections.flatMap(c => (Array.isArray(c.models) ? c.models : []).map(m => <button className="menu__item" role="menuitem" disabled={streaming} key={`${c.id}-${m.id}`} onClick={() => { selectRemoteModel({ connectionId: c.id, modelId: m.id }); setOpen(false); }}><Icon name="link"/>{m.name} · {c.name}</button>)))}<button className="menu__item" role="menuitem" onClick={() => { setOpen(false); go('models'); }}>{tr("Manage models")}</button>{tr(error ? <p className="small inline-error" role="alert">{tr(error)}</p> : null)}</FloatingMenu> : null)}</>;
 }
 function LegacyChatModelPicker() {
     const native = useNative();
@@ -99,7 +100,7 @@ function LegacyChatModelPicker() {
         }
         catch (e) {
             if (mounted.current)
-                setError(e instanceof Error ? e.message : String(e));
+                setError(plainFailureText(e instanceof Error ? e.message : String(e)).message);
         }
         finally {
             if (mounted.current)
@@ -115,7 +116,7 @@ function LegacyChatModelPicker() {
             selectRemoteModel(null);
             setOpen(false);
         }).catch(e => {
-            if (mounted.current && seq === actionSeq.current) setError(e instanceof Error ? e.message : String(e));
+            if (mounted.current && seq === actionSeq.current) setError(plainFailureText(e instanceof Error ? e.message : String(e)).message);
         });
     }
     function chooseVersion(v: ModelVariant) {
@@ -160,7 +161,7 @@ function LegacyChatModelPicker() {
             }))}
       {tr(connections.map(c => <div key={c.id}><p className="model-picker-heading">{c.name}</p>{tr((Array.isArray(c.models) ? c.models : []).map(m => <button key={m.id} role="menuitemradio" disabled={streaming} aria-checked={remote?.connectionId === c.id && remote.modelId === m.id} className="menu__item model-picker-option model-picker-api" onClick={() => { selectRemoteModel({ connectionId: c.id, modelId: m.id }); setOpen(false); }}><span><strong>{m.name}</strong><small>{tr(m.id)}</small></span><span className="model-picker-state">{tr(remote?.connectionId === c.id && remote.modelId === m.id ? <Icon name="check" size={15}/> : 'API')}</span></button>))}</div>))}
       <button role="menuitem" className="menu__item model-picker-manage" onClick={() => { setOpen(false); setSettingsSection('Models'); go('settings'); }}><Icon name="plus" size={16}/>{tr("Manage API models")}</button>
-      {tr(error ? <p className="small inline-error">{tr(error)}</p> : null)}
+      {tr(error ? <p className="small inline-error" role="alert">{tr(error)}</p> : null)}
     </FloatingMenu> : null)}
     <Dialog open={!!version} compact title={tr(status?.busy ? `${status.label} ${version?.name ?? ''}` : `Switch to ${version?.name ?? ''}?`)} onClose={() => !pending && setSelected(null)} actions={<><Btn disabled={pending} onClick={() => setSelected(null)}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={pending || status?.busy || !status?.installed || tooBig || !lifecycle.allowed} onClick={() => void apply()}>{tr(pending ? 'Working…' : status?.busy ? status.label : status?.action)}</Btn></>}>
       {tr(version ? <div className="stack stack--sm"><p><strong>{tr(version.family)}</strong><br /><span className="small muted">{tr(version.name)} · {tr(version.quant)} · {tr(safeDiskGb(version.diskGb))}</span></p>

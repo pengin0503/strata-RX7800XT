@@ -83,6 +83,30 @@ export const OPTIN_FLAG_SPECS = Object.freeze([
     defaultValue: '0',
     category: 'vram',
   }),
+  Object.freeze({
+    key: 'STRATA_KFD_GGUF_PREFETCH',
+    label: 'KFD GGUF WILLNEED Prefetch',
+    pr: 'rx7800xt-opt',
+    description: 'mmap WILLNEED prefetch before KFD model/draft upload',
+    defaultValue: '0',
+    category: 'transfer',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_SKIP_STEP_GL2_FLUSH',
+    label: 'KFD Skip Step-Exit GL2 Flush',
+    pr: 'rx7800xt-opt',
+    description: 'Skip GL2 flush on compute step-exit releases',
+    defaultValue: '0',
+    category: 'decode',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_VA_REUSE',
+    label: 'KFD GPU VA Free-Range Reuse',
+    pr: 'rx7800xt-opt',
+    description: 'Reuse freed GPU VA ranges in the KFD arena allocator',
+    defaultValue: '0',
+    category: 'vram',
+  }),
 ]);
 
 export const OPTIN_FLAG_KEYS = Object.freeze(OPTIN_FLAG_SPECS.map(spec => spec.key));
@@ -105,6 +129,9 @@ export const OPTIN_PRESETS = Object.freeze({
     STRATA_QSA_VERIFY_FUSED: '0',
     STRATA_SPEC_SAMPLING_COUPLING: '0',
     STRATA_TURBOQUANT_KV: '0',
+    STRATA_KFD_GGUF_PREFETCH: '0',
+    STRATA_KFD_SKIP_STEP_GL2_FLUSH: '0',
+    STRATA_KFD_VA_REUSE: '0',
   }),
   vram_saver: Object.freeze({
     STRATA_Q8_INPLACE: '1',
@@ -116,6 +143,9 @@ export const OPTIN_PRESETS = Object.freeze({
     STRATA_QSA_VERIFY_FUSED: '0',
     STRATA_SPEC_SAMPLING_COUPLING: '0',
     STRATA_TURBOQUANT_KV: '0',
+    STRATA_KFD_GGUF_PREFETCH: '0',
+    STRATA_KFD_SKIP_STEP_GL2_FLUSH: '0',
+    STRATA_KFD_VA_REUSE: '0',
   }),
   max_experimental: Object.freeze({
     STRATA_Q8_INPLACE: '1',
@@ -127,6 +157,9 @@ export const OPTIN_PRESETS = Object.freeze({
     STRATA_QSA_VERIFY_FUSED: '1',
     STRATA_SPEC_SAMPLING_COUPLING: '1',
     STRATA_TURBOQUANT_KV: '1',
+    STRATA_KFD_GGUF_PREFETCH: '1',
+    STRATA_KFD_SKIP_STEP_GL2_FLUSH: '1',
+    STRATA_KFD_VA_REUSE: '1',
   }),
 });
 

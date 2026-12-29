@@ -18,15 +18,9 @@ type UltraKpiLevel = 'GREEN' | 'YELLOW' | 'RED' | 'UNKNOWN';
 type GovernorState = 'normal' | 'guarded' | 'degraded' | 'critical';
 type Rx7800XtLocaleKey = keyof typeof en;
 type PillTone = 'accent' | 'warn' | 'danger' | 'plain';
-type OptinFlagKey =
-  | 'STRATA_Q8_INPLACE'
-  | 'STRATA_HIP_MMVQ_IL'
-  | 'STRATA_HIP_MMVQ_IL_RDNA3'
-  | 'STRATA_HIP_BF16_SHORT_W32'
-  | 'STRATA_PCIE_FAST_LINK';
-type OptinFlagsMap = Record<OptinFlagKey, boolean>;
-type OptinFlagsWireMap = Record<OptinFlagKey, '0' | '1'>;
-type OptinPresetId = 'safe_default' | 'vram_saver' | 'all_optin';
+interface OptinFlagSpec { key: string; label?: string; pr?: string; description?: string; defaultValue?: string; category?: string; }
+type OptinFlagsMap = Record<string, boolean>;
+type OptinFlagsWireMap = Record<string, '0' | '1'>;
 type AbRunStatus = 'idle' | 'running' | 'completed' | 'failed';
 
 interface ProfileItem { id: string; name: string; labelKey?: Rx7800XtLocaleKey; active?: boolean; }
@@ -148,6 +142,8 @@ interface GovernorStatusResponse {
   };
 }
 interface OptinFlagsResponse {
+  specs?: OptinFlagSpec[];
+  presets?: Record<string, OptinFlagsWireMap>;
   flags?: Partial<Record<string, boolean | number | string>>;
   savedFlags?: Partial<Record<string, boolean | number | string>>;
   activeAutoFlags?: Record<string, string | number | boolean>;
@@ -226,53 +222,25 @@ const AB_STATUS_KEYS: Readonly<Record<AbRunStatus, Rx7800XtLocaleKey>> = {
   failed: 'abStatusFailed',
 };
 
-const OPTIN_FLAGS: readonly { key: OptinFlagKey; descKey: Rx7800XtLocaleKey }[] = [
-  { key: 'STRATA_Q8_INPLACE', descKey: 'optinFlagQ8InplaceDesc' },
-  { key: 'STRATA_HIP_MMVQ_IL', descKey: 'optinFlagMmvqIlDesc' },
-  { key: 'STRATA_HIP_MMVQ_IL_RDNA3', descKey: 'optinFlagMmvqIlRdna3Desc' },
-  { key: 'STRATA_HIP_BF16_SHORT_W32', descKey: 'optinFlagBf16ShortW32Desc' },
-  { key: 'STRATA_PCIE_FAST_LINK', descKey: 'optinFlagPcieFastLinkDesc' },
-];
-
-const OPTIN_FLAG_KEY_SET = new Set<string>(OPTIN_FLAGS.map((f) => f.key));
-
-const DEFAULT_OPTIN_FLAGS: Readonly<OptinFlagsMap> = {
-  STRATA_Q8_INPLACE: false,
-  STRATA_HIP_MMVQ_IL: false,
-  STRATA_HIP_MMVQ_IL_RDNA3: false,
-  STRATA_HIP_BF16_SHORT_W32: false,
-  STRATA_PCIE_FAST_LINK: false,
+/** Localized descriptions for the original five flags; newer server specs fall back to their own description. */
+const OPTIN_DESC_KEYS: Readonly<Record<string, Rx7800XtLocaleKey>> = {
+  STRATA_Q8_INPLACE: 'optinFlagQ8InplaceDesc',
+  STRATA_HIP_MMVQ_IL: 'optinFlagMmvqIlDesc',
+  STRATA_HIP_MMVQ_IL_RDNA3: 'optinFlagMmvqIlRdna3Desc',
+  STRATA_HIP_BF16_SHORT_W32: 'optinFlagBf16ShortW32Desc',
+  STRATA_PCIE_FAST_LINK: 'optinFlagPcieFastLinkDesc',
 };
 
-const OPTIN_PRESETS: readonly { id: OptinPresetId; labelKey: Rx7800XtLocaleKey; flags: Readonly<OptinFlagsMap> }[] = [
-  {
-    id: 'safe_default',
-    labelKey: 'optinPresetSafe',
-    flags: { ...DEFAULT_OPTIN_FLAGS },
-  },
-  {
-    id: 'vram_saver',
-    labelKey: 'optinPresetVram',
-    flags: {
-      STRATA_Q8_INPLACE: true,
-      STRATA_HIP_MMVQ_IL: false,
-      STRATA_HIP_MMVQ_IL_RDNA3: false,
-      STRATA_HIP_BF16_SHORT_W32: false,
-      STRATA_PCIE_FAST_LINK: false,
-    },
-  },
-  {
-    id: 'all_optin',
-    labelKey: 'optinPresetAll',
-    flags: {
-      STRATA_Q8_INPLACE: true,
-      STRATA_HIP_MMVQ_IL: true,
-      STRATA_HIP_MMVQ_IL_RDNA3: true,
-      STRATA_HIP_BF16_SHORT_W32: true,
-      STRATA_PCIE_FAST_LINK: true,
-    },
-  },
-];
+const OPTIN_SPECS_FALLBACK: readonly OptinFlagSpec[] = Object.keys(OPTIN_DESC_KEYS).map(key => ({ key }));
+const OPTIN_PRESET_LABEL_KEYS: Readonly<Record<string, Rx7800XtLocaleKey>> = {
+  safe_default: 'optinPresetSafe',
+  vram_saver: 'optinPresetVram',
+  max_experimental: 'optinPresetAll',
+};
+const OPTIN_PRESET_ORDER: readonly string[] = ['safe_default', 'vram_saver', 'max_experimental'];
+const OPTIN_PRESETS_FALLBACK: Readonly<Record<string, OptinFlagsWireMap>> = {
+  safe_default: Object.fromEntries(OPTIN_SPECS_FALLBACK.map(spec => [spec.key, '0'])),
+};
 
 const BASELINE_ACTIVE_FLAGS: readonly string[] = [
   'STRATA_HIP_GRAPH=1',
@@ -334,33 +302,36 @@ function isFlagTruthy(v: unknown): boolean {
   return false;
 }
 
-function normalizeOptinFlags(raw?: Partial<Record<string, boolean | number | string>> | null): OptinFlagsMap {
-  return {
-    STRATA_Q8_INPLACE: isFlagTruthy(raw?.STRATA_Q8_INPLACE),
-    STRATA_HIP_MMVQ_IL: isFlagTruthy(raw?.STRATA_HIP_MMVQ_IL),
-    STRATA_HIP_MMVQ_IL_RDNA3: isFlagTruthy(raw?.STRATA_HIP_MMVQ_IL_RDNA3),
-    STRATA_HIP_BF16_SHORT_W32: isFlagTruthy(raw?.STRATA_HIP_BF16_SHORT_W32),
-    STRATA_PCIE_FAST_LINK: isFlagTruthy(raw?.STRATA_PCIE_FAST_LINK),
-  };
+function normalizeOptinFlags(
+  raw?: Partial<Record<string, boolean | number | string>> | null,
+  specs: readonly OptinFlagSpec[] = OPTIN_SPECS_FALLBACK,
+): OptinFlagsMap {
+  const out: OptinFlagsMap = {};
+  for (const spec of specs) out[spec.key] = isFlagTruthy(raw?.[spec.key]);
+  return out;
 }
 
-function serializeOptinFlags(flags: Readonly<OptinFlagsMap>): OptinFlagsWireMap {
-  return {
-    STRATA_Q8_INPLACE: flags.STRATA_Q8_INPLACE ? '1' : '0',
-    STRATA_HIP_MMVQ_IL: flags.STRATA_HIP_MMVQ_IL ? '1' : '0',
-    STRATA_HIP_MMVQ_IL_RDNA3: flags.STRATA_HIP_MMVQ_IL_RDNA3 ? '1' : '0',
-    STRATA_HIP_BF16_SHORT_W32: flags.STRATA_HIP_BF16_SHORT_W32 ? '1' : '0',
-    STRATA_PCIE_FAST_LINK: flags.STRATA_PCIE_FAST_LINK ? '1' : '0',
-  };
+function serializeOptinFlags(
+  flags: Readonly<OptinFlagsMap>,
+  specs: readonly OptinFlagSpec[] = OPTIN_SPECS_FALLBACK,
+): OptinFlagsWireMap {
+  const out: OptinFlagsWireMap = {};
+  for (const spec of specs) out[spec.key] = flags[spec.key] ? '1' : '0';
+  return out;
 }
 
-function flagsEqual(a: Readonly<OptinFlagsMap>, b: Readonly<OptinFlagsMap>): boolean {
-  return OPTIN_FLAGS.every(({ key }) => a[key] === b[key]);
+function flagsEqual(
+  a: Readonly<OptinFlagsMap>,
+  b: Readonly<OptinFlagsMap>,
+  specs: readonly OptinFlagSpec[] = OPTIN_SPECS_FALLBACK,
+): boolean {
+  return specs.every(({ key }) => Boolean(a[key]) === Boolean(b[key]));
 }
 
 function extractActiveFlagEntries(
   resp: OptinFlagsResponse | null,
   savedFlags: Readonly<OptinFlagsMap>,
+  optinFlagKeySet: ReadonlySet<string>,
 ): { label: string; isOptin: boolean }[] {
   const seen = new Map<string, { label: string; isOptin: boolean }>();
 
@@ -369,7 +340,7 @@ function extractActiveFlagEntries(
     if (!trimmedKey) return;
     seen.set(trimmedKey, {
       label: `${trimmedKey}=${val}`,
-      isOptin: OPTIN_FLAG_KEY_SET.has(trimmedKey),
+      isOptin: optinFlagKeySet.has(trimmedKey),
     });
   };
 
@@ -404,7 +375,7 @@ function extractActiveFlagEntries(
   ingest(resp?.baselineFlags);
   ingest(resp?.effectiveEnv ?? resp?.effectiveFlags ?? resp?.activeFlags);
 
-  for (const { key } of OPTIN_FLAGS) {
+  for (const key of optinFlagKeySet) {
     if (savedFlags[key]) {
       addEntry(key, '1');
     } else if (!resp?.effectiveEnv && !resp?.effectiveFlags && !resp?.activeFlags) {
@@ -529,8 +500,8 @@ export function Rx7800XtDrawer({
   const [ultraTelemetry, setUltraTelemetry] = useState<UltraTelemetryResponse | null>(null);
   const [governorStatus, setGovernorStatus] = useState<GovernorStatusResponse | null>(null);
   const [optinResp, setOptinResp] = useState<OptinFlagsResponse | null>(null);
-  const [savedOptinFlags, setSavedOptinFlags] = useState<OptinFlagsMap>(() => ({ ...DEFAULT_OPTIN_FLAGS }));
-  const [draftOptinFlags, setDraftOptinFlags] = useState<OptinFlagsMap>(() => ({ ...DEFAULT_OPTIN_FLAGS }));
+  const [savedOptinFlags, setSavedOptinFlags] = useState<OptinFlagsMap>(() => normalizeOptinFlags(null, OPTIN_SPECS_FALLBACK));
+  const [draftOptinFlags, setDraftOptinFlags] = useState<OptinFlagsMap>(() => normalizeOptinFlags(null, OPTIN_SPECS_FALLBACK));
   const [activeFlagsOpen, setActiveFlagsOpen] = useState(true);
   const [abModel, setAbModel] = useState('');
   const abModelPath = abModel.trim();
@@ -599,7 +570,10 @@ export function Rx7800XtDrawer({
         if (!mountedRef.current || sig?.aborted) return;
         const parsed = data && typeof data === 'object' ? data : null;
         setOptinResp(parsed);
-        const normalized = normalizeOptinFlags(parsed?.flags);
+        const specs = Array.isArray(parsed?.specs) && parsed.specs.some(s => typeof s?.key === 'string' && s.key.trim())
+          ? parsed.specs.filter(s => typeof s?.key === 'string' && s.key.trim())
+          : OPTIN_SPECS_FALLBACK;
+        const normalized = normalizeOptinFlags(parsed?.flags, specs);
         setSavedOptinFlags(normalized);
         setDraftOptinFlags(normalized);
       } catch {
@@ -844,10 +818,24 @@ export function Rx7800XtDrawer({
   const paretoDominant =
     ultraTelemetry?.pareto?.dominant ?? Boolean(ultraTelemetry?.overall?.allGreen);
 
-  const optinDirty = !flagsEqual(draftOptinFlags, savedOptinFlags);
+  const optinSpecs = useMemo<readonly OptinFlagSpec[]>(
+    () => Array.isArray(optinResp?.specs) && optinResp.specs.some(s => typeof s?.key === 'string' && s.key.trim())
+      ? optinResp.specs.filter(s => typeof s?.key === 'string' && s.key.trim())
+      : OPTIN_SPECS_FALLBACK,
+    [optinResp],
+  );
+  const optinFlagKeySet = useMemo(() => new Set(optinSpecs.map(spec => spec.key)), [optinSpecs]);
+  const optinPresets = useMemo(() => {
+    const raw = optinResp?.presets && typeof optinResp.presets === 'object' ? optinResp.presets : OPTIN_PRESETS_FALLBACK;
+    return OPTIN_PRESET_ORDER
+      .filter(id => OPTIN_PRESET_LABEL_KEYS[id] && raw[id] && typeof raw[id] === 'object')
+      .map(id => ({ id, labelKey: OPTIN_PRESET_LABEL_KEYS[id], flags: normalizeOptinFlags(raw[id], optinSpecs) }));
+  }, [optinResp, optinSpecs]);
+
+  const optinDirty = !flagsEqual(draftOptinFlags, savedOptinFlags, optinSpecs);
   const activeFlagEntries = useMemo(
-    () => extractActiveFlagEntries(optinResp, savedOptinFlags),
-    [optinResp, savedOptinFlags],
+    () => extractActiveFlagEntries(optinResp, savedOptinFlags, optinFlagKeySet),
+    [optinResp, savedOptinFlags, optinFlagKeySet],
   );
   const abResults = useMemo(() => {
     if (Array.isArray(abStatus?.report?.summary?.arms)) return abStatus.report.summary.arms;
@@ -1072,8 +1060,8 @@ export function Rx7800XtDrawer({
                     {optinDirty ? <Pill badge tone="warn">{t('optinUnsaved')}</Pill> : null}
                   </div>
                   <div className="row" style={ACTION_ROW_STYLE}>
-                    {OPTIN_PRESETS.map((preset) => {
-                      const isActive = flagsEqual(draftOptinFlags, preset.flags);
+                    {optinPresets.map((preset) => {
+                      const isActive = flagsEqual(draftOptinFlags, preset.flags, optinSpecs);
                       const label = t(preset.labelKey);
                       return (
                         <Btn
@@ -1091,13 +1079,14 @@ export function Rx7800XtDrawer({
                     })}
                   </div>
                   <div className="stack" style={PROFILES_LIST_STYLE}>
-                    {OPTIN_FLAGS.map((flag) => {
+                    {optinSpecs.map((flag) => {
                       const checked = draftOptinFlags[flag.key];
+                      const descKey = OPTIN_DESC_KEYS[flag.key];
                       return (
                         <div key={flag.key} className="row row--between" style={OPTIN_ROW_STYLE}>
                           <div className="stack" style={{ ...STACK_GAP_2, ...OPTIN_TEXT_STYLE }}>
                             <code className="small strong">{flag.key}</code>
-                            <span className="small muted">{t(flag.descKey)}</span>
+                            <span className="small muted">{descKey ? t(descKey) : (flag.description || flag.label || flag.key)}</span>
                           </div>
                           <button
                             type="button"
@@ -1127,7 +1116,7 @@ export function Rx7800XtDrawer({
                       onClick={() =>
                         void runAction(async () => {
                           const res = await api.post<OptinFlagsResponse>('/api/rx7800xt/optin-flags', {
-                            flags: serializeOptinFlags(draftOptinFlags),
+                            flags: serializeOptinFlags(draftOptinFlags, optinSpecs),
                             reload: true,
                           });
                           await loadOptinFlags();

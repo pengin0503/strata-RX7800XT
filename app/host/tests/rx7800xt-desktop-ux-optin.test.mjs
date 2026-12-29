@@ -26,6 +26,7 @@ import {
 
 import {
   OPTIN_FLAG_KEYS,
+  OPTIN_FLAG_SPECS,
   OPTIN_PRESETS,
   saveOptinFlags,
   loadOptinFlags,
@@ -34,6 +35,7 @@ import {
   createOptinAbRunner,
 } from '../server/rx7800xt/optin-control.mjs';
 import { createRx7800xtRouter } from '../server/rx7800xt/router.mjs';
+import { linuxRocmEnv } from '../server/native-control-spawn.mjs';
 
 import {
   isLocalModelPath,
@@ -720,4 +722,57 @@ test('R44/R47 opt-in flags are wired default-OFF and round-trip cleanly through 
   const evalRes = evaluateAbWinners(r47Report);
   assert.deepEqual(evalRes.winners, { STRATA_QSA_VERIFY_FUSED: '1' });
   assert.deepEqual(evalRes.summary.promotedArms, ['qsa_verify_fused']);
+});
+
+test('KFD default-OFF optimizations are registered as GUI opt-in flags and wired to the child env', async (t) => {
+  const kfdKeys = [
+    'STRATA_KFD_GGUF_PREFETCH',
+    'STRATA_KFD_SKIP_STEP_GL2_FLUSH',
+    'STRATA_KFD_VA_REUSE',
+  ];
+  const specsByKey = new Map(OPTIN_FLAG_SPECS.map(spec => [spec.key, spec]));
+  const defaults = normalizeOptinFlagsWithDefaults({});
+
+  for (const key of kfdKeys) {
+    assert.ok(OPTIN_FLAG_KEYS.includes(key), `${key} must be registered in OPTIN_FLAG_KEYS`);
+    assert.equal(specsByKey.get(key)?.defaultValue, '0', `${key} spec must default OFF`);
+    assert.equal(defaults[key], '0', `${key} must normalize to '0' by default`);
+    assert.equal(OPTIN_PRESETS.safe_default[key], '0', `safe_default.${key} must be '0'`);
+    assert.equal(OPTIN_PRESETS.vram_saver[key], '0', `vram_saver.${key} must be '0'`);
+    assert.equal(OPTIN_PRESETS.max_experimental[key], '1', `max_experimental.${key} must be '1'`);
+    assert.throws(() => saveOptinFlags({ [key]: 'true' }, join(makeTempDir(t, 'strata-kfd-optin-'), 'flags.json')),
+      new RegExp(`Invalid value for ${key}`));
+  }
+
+  const dir = makeTempDir(t, 'strata-kfd-optin-');
+  const storePath = join(dir, 'kfd-optin-flags.json');
+  const enabled = Object.fromEntries(kfdKeys.map(key => [key, '1']));
+  assert.deepEqual(saveOptinFlags(enabled, storePath), enabled);
+  assert.deepEqual(loadOptinFlags(storePath), enabled);
+
+  const baseEnv = {
+    PATH: process.env.PATH ?? '',
+    STRATA_RX7800XT_OPTIN_FILE: storePath,
+  };
+  const childEnv = linuxRocmEnv(baseEnv);
+  if (process.platform === 'linux') {
+    for (const key of kfdKeys) assert.equal(childEnv[key], '1', `${key} must reach the child env`);
+    assert.equal(linuxRocmEnv({ ...baseEnv, STRATA_KFD_VA_REUSE: '0' }).STRATA_KFD_VA_REUSE, '0',
+      'an explicit parent env value wins over the saved GUI toggle');
+  }
+
+  const handler = createRx7800xtRouter({ platform: 'linux', env: baseEnv, optinStorePath: storePath });
+  const res = createMockRes();
+  await handler({ method: 'GET', url: '/api/rx7800xt/optin-flags', headers: {}, socket: { remoteAddress: '127.0.0.1' } }, res);
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  assert.ok(Array.isArray(body.specs) && kfdKeys.every(key => body.specs.some(s => s.key === key)));
+  assert.ok(body.presets?.safe_default && kfdKeys.every(key => body.presets.safe_default[key] === '0'));
+  assert.ok(body.effectiveEnv && kfdKeys.every(key => body.effectiveEnv[key] === '1'));
+
+  const drawer = readFileSync(new URL('../src/components/rx7800xt/Rx7800XtDrawer.tsx', import.meta.url), 'utf8');
+  assert.match(drawer, /OPTIN_DESC_KEYS/, 'drawer must keep localized descriptions for known flags');
+  assert.match(drawer, /parsed\?\.specs/, 'drawer must render opt-in toggles from the server specs');
+  assert.doesNotMatch(drawer, /const OPTIN_FLAGS:|const OPTIN_PRESETS:|type OptinFlagKey/,
+    'drawer must not duplicate the server flag/preset registry');
 });

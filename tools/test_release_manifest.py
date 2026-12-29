@@ -21,6 +21,37 @@ class ReleaseManifest(unittest.TestCase):
         self.assertNotIn("0.2.9", fixed)
         self.assertIn("Strata-%s-linux-x86_64.AppImage.sig" % m["product_version"], fixed)
 
+    def test_a_held_installer_stays_named_at_its_old_version(self):
+        m = copy.deepcopy(rm.load())
+        m["held_installers"] = ["Strata-0.2.1-macos-arm64.dmg"]
+        names = rm.expand(m)
+        self.assertEqual(len(names), 2)
+        self.assertFalse(any(n.endswith("macos-arm64.dmg") for n in names))
+        m["held_installers"] = []
+        self.assertEqual(len(rm.expand(m)), 3)
+        self.assertEqual(rm.held_installers(rm.load()), set(rm.load().get("held_installers") or []))
+
+    def test_a_planned_family_that_still_ships_released_false_fails_the_release_check(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            def put(name, obj):
+                with open(os.path.join(d, name + "-sources.json"), "w", encoding="utf-8") as f:
+                    json.dump(obj, f)
+            put("hidden", {"released": False, "sources": []})
+            put("shown", {"released": True, "sources": []})
+            put("noswitch", {"sources": []})
+            put("stringy", {"released": "yes"})
+            self.assertEqual(rm.release_switch_problems(["shown", "noswitch"], d), [])
+            hidden = rm.release_switch_problems(["hidden"], d)
+            self.assertEqual(len(hidden), 1)
+            self.assertIn('hidden-sources.json: family hidden is planned for this release but ships "released": false', hidden[0])
+            self.assertEqual(len(rm.release_switch_problems(["stringy"], d)), 1)
+            self.assertIn("cannot read", rm.release_switch_problems(["missing"], d)[0])
+            self.assertIn("not a model family id", rm.release_switch_problems(["../x"], d)[0])
+            self.assertEqual(len(rm.release_switch_problems(["shown", "hidden", "stringy"], d)), 2)
+        self.assertEqual(rm.split_families("ling32, hy4  inkling"), ["ling32", "hy4", "inkling"])
+
     def test_version_lines_are_rewritten_and_a_second_pass_changes_nothing(self):
         m = rm.load()
         page, regex, keys = [r for r in rm.LINES if r[0] == "AGENTS.md"][0]

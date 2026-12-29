@@ -50,6 +50,12 @@ namespace strata::glimmer::loader {
 // Larger mappings or RLIMIT_MEMLOCK-constrained environments fall back to POSIX_MADV_WILLNEED.
 inline constexpr uint64_t kDefaultMlockMaxBytes = 12ULL * 1024ULL * 1024ULL * 1024ULL;
 
+// Default-OFF load-time experiment: ask the kernel to prefetch the mapped
+// GGUF pages before the sequential weight upload starts.
+[[nodiscard]] inline bool gguf_prefetch_enabled(const char* setting) noexcept {
+  return setting != nullptr && std::string_view(setting) == "1";
+}
+
 enum class ArtifactKind : uint8_t {
   kTargetModel = 0,
   kDFlash2Drafter = 1,
@@ -259,6 +265,16 @@ class MappedGgufFile {
   [[nodiscard]] bool is_open() const noexcept { return mapped_ptr_ != nullptr && mapped_size_ > 0U; }
   [[nodiscard]] bool is_mmap() const noexcept { return using_mmap_; }
   [[nodiscard]] bool is_mlocked() const noexcept { return mlocked_; }
+  // Best-effort page-cache readahead for the current read-only mapping.
+  [[nodiscard]] bool prefetch_willneed() const noexcept {
+#if (defined(__unix__) || defined(__APPLE__)) && defined(POSIX_MADV_WILLNEED)
+    if (using_mmap_ && mapped_ptr_ != nullptr && mapped_size_ > 0U) {
+      return ::posix_madvise(const_cast<uint8_t*>(mapped_ptr_), mapped_size_,
+                             POSIX_MADV_WILLNEED) == 0;
+    }
+#endif
+    return false;
+  }
   [[nodiscard]] const uint8_t* data() const noexcept { return mapped_ptr_; }
   [[nodiscard]] size_t size() const noexcept { return mapped_size_; }
   [[nodiscard]] std::span<const uint8_t> bytes() const noexcept {

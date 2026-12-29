@@ -3880,6 +3880,40 @@ void test_step_exit_gl2_flush_gate() {
     KFD_CHECK((pair_ring_mem[17] & pm4::REL_GCR_GL2_INV) != 0u);
 }
 
+// 45g. Opt-in GGUF mapping page-cache prefetch (default OFF).
+void test_gguf_prefetch_gate() {
+    KFD_CHECK(!strata::glimmer::loader::gguf_prefetch_enabled(nullptr));
+    KFD_CHECK(!strata::glimmer::loader::gguf_prefetch_enabled(""));
+    KFD_CHECK(!strata::glimmer::loader::gguf_prefetch_enabled("0"));
+    KFD_CHECK(!strata::glimmer::loader::gguf_prefetch_enabled("true"));
+    KFD_CHECK(strata::glimmer::loader::gguf_prefetch_enabled("1"));
+
+    const auto tmp = std::filesystem::temp_directory_path() /
+        ("strata_gguf_prefetch_test_" + std::to_string(::getpid()) + ".bin");
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        KFD_CHECK(out.good());
+        const std::array<uint8_t, 4096> bytes{};
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        KFD_CHECK(out.good());
+    }
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } cleanup{tmp};
+
+    std::string err;
+    strata::glimmer::loader::MappedGgufFile file;
+    KFD_CHECK(file.open(tmp.string(), true, &err));
+#if defined(POSIX_MADV_WILLNEED)
+    KFD_CHECK(file.prefetch_willneed());
+#endif
+    strata::glimmer::loader::MappedGgufFile mem;
+    mem.open_from_memory(std::vector<uint8_t>(64u, 0u));
+    KFD_CHECK(!mem.prefetch_willneed());
+}
+
 // 46. Glimmer port 35: system-prefix ring checkpoint policy (default OFF).
 void test_port35_system_prefix_checkpoint() {
     constexpr int swa_win = 2048;
@@ -4815,6 +4849,7 @@ int main() {
     test_skip_zero_alloc_policy();
     test_va_free_list_reuse();
     test_step_exit_gl2_flush_gate();
+    test_gguf_prefetch_gate();
     test_port35_system_prefix_checkpoint();
     test_rotg4_splitk_and_vocab_parallel_lm_head();
     test_port_upstream_11615_swa_tail_checkpoint();
@@ -4826,6 +4861,6 @@ int main() {
     test_repack_stream_slot_config();
     test_stage_copy_pool_reuse();
     test_stage_copy_rows();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (55/55, 0 HIP, 0 ROCr)\n";
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (56/56, 0 HIP, 0 ROCr)\n";
     return 0;
 }

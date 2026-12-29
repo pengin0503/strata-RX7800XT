@@ -1098,6 +1098,10 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] MappedGgufFile::open: " << err << "\n";
         return 1;
     }
+    if (loader::gguf_prefetch_enabled(std::getenv("STRATA_KFD_GGUF_PREFETCH"))) {
+        const bool prefetched = mapped.prefetch_willneed();
+        std::cout << "[KFD] GGUF WILLNEED prefetch=" << (prefetched ? "ok" : "unsupported") << "\n";
+    }
     loader::GlimmerModelWeightMap wmap;
     if (!wmap.load_from_mapped(std::move(mapped), loader::ArtifactKind::kTargetModel, err,
                                enable_gguf_mmap_parse)) {

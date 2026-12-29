@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -327,6 +328,9 @@ public:
         if (!mapped.open(df2_path, true, &err)) {
             std::cerr << "[FAIL] Df2KfdEngine MappedGgufFile::open: " << err << "\n";
             return false;
+        }
+        if (glimmer::loader::gguf_prefetch_enabled(std::getenv("STRATA_KFD_GGUF_PREFETCH"))) {
+            (void)mapped.prefetch_willneed();
         }
         glimmer::loader::GlimmerModelWeightMap wmap;
         if (!wmap.load_from_mapped(std::move(mapped), glimmer::loader::ArtifactKind::kDFlash2Drafter,

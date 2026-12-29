@@ -1,3 +1,5 @@
+import { lastModelKey, matchesLocalModel } from '../lib/local-launch';
+import { safeLocalStorageGet } from '../lib/store-types';
 import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import { Screen } from './layout';
@@ -133,12 +135,13 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     const [models, setModels] = useState<LocalChoice[]>([]);
     const [selected, setSelected] = useState<LocalChoice>();
     const [choices, setChoices] = useState<LocalChoice[]>([]);
+    const [glimmerKind, setGlimmerKind] = useState<string>();
     const [launching, setLaunching] = useState(false);
     const [query, setQuery] = useState('');
     const [engine, setEngine] = useState<LocalChoice['engine']>('native');
     const discoverySeq = useRef(0);
     const optionsPanel = useRef<HTMLDivElement>(null);
-    const rows = choices.length ? choices : models.filter(m => (m.name + ' ' + m.quant + ' ' + m.architecture).toLowerCase().includes(query.trim().toLowerCase()));
+    const rows = choices.length ? choices : models.filter(m => matchesLocalModel(m.name, m.quant, m.architecture, query));
     const locked = launching || !!active;
     const discoveredPles = discoveredItems.filter(i => i.kind === 'ple');
     const discoveredDrafters = discoveredItems.filter(i => i.kind === 'drafter');
@@ -150,18 +153,23 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
             const [modelsRes, presetsRes, status] = await Promise.all([
                 api.get<LinuxModelsPayload>('/api/rx7800xt/linux-models?picker=1'),
                 api.get<OptimizedPresetsPayload>('/api/rx7800xt/optimized-presets').catch(() => null),
-                api.get<{ activeConfig?: { modelPath: string }; recommendedModel?: { path: string } }>('/api/glimmer/status').catch(() => null),
+                api.get<{ binKind?: string; activeConfig?: { modelPath: string; backend: string }; recommendedModel?: { path: string } }>('/api/glimmer/status').catch(() => null),
             ]);
             if (!mountedRef.current || seq !== discoverySeq.current) return;
             if (modelsRes?.ok && Array.isArray(modelsRes.items)) {
                 setDiscoveredItems(modelsRes.items);
                 const list = modelsRes.pickerModels;
                 setModels(list);
+                setGlimmerKind(status?.binKind);
                 if (!checkSeqRef.current) {
-                    const preferred = list.find(m => m.path === status?.activeConfig?.modelPath)
+                    const last = safeLocalStorageGet(lastModelKey);
+                    const running = list.find(m => m.path === status?.activeConfig?.modelPath);
+                    const preferred = running
+                        ?? list.find(m => m.path === last)
                         ?? list.find(m => m.path === status?.recommendedModel?.path)
                         ?? list.find(m => m.engine === 'glimmer');
                     if (preferred) choose(preferred, false);
+                    if (running && status?.activeConfig?.backend === 'llama') setEngine('llama');
                 }
             }
             if (presetsRes?.ok && presetsRes.presets) {
@@ -390,7 +398,7 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
        className="local-row" aria-pressed={selected?.path === m.path} onClick={() => choose(m)}>
        <span className="local-radio"/><span><strong>{modelName(m)}</strong>
        <span className="small muted">{facts(m)}</span></span>
-       <span className="local-format">{m.engine === 'native' ? 'Strata' : m.engine === 'glimmer' ? 'Glimmer' : 'GGUF'}</span>
+       <span className="local-format">{m.engine === 'swift' ? 'Swift' : m.engine === 'native' ? 'Strata' : m.engine === 'glimmer' ? 'Glimmer' : 'GGUF'}</span>
      </button>)}
      {!rows.length && <p className="muted small">{discovering ? '検索中…' : '該当するモデルがありません'}</p>}
     </div>
@@ -415,7 +423,9 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
      <details><summary>ファイルの場所</summary><p className="small">{selected.path}</p></details>
      {selected.engine !== 'native' && <label className="input-field"><span>推論エンジン</span>
       <Select ariaLabel="推論エンジン" disabled={locked} value={engine}
-       options={[...(selected.engine === 'glimmer' ? [{value:'glimmer',label:'Glimmer · KFD / HIP'}] : []),
+       options={selected.engine === 'swift' ? [
+          {value:'swift',label:'Strata Swift · RX 7800 XT'}, {value:'llama',label:'llama-server · ローカル'},
+       ] : [...(selected.engine === 'glimmer' ? [{value:'glimmer',label:'Strata Glimmer' + (glimmerKind ? ' · ' + glimmerKind.toUpperCase() : '')}] : []),
           {value:'llama',label:'llama-server · ローカル'}, {value:'native',label:'Strata · モデルを準備'}]}
        onChange={v => {
           ++checkSeqRef.current;

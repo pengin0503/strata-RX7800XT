@@ -88,3 +88,39 @@ require('node:http').createServer((req,res) => {
   await assert.rejects(launcher.start(config), /missing-tensor/);
   assert.match(readFileSync(join(dir, 'model-load.log'), 'utf8'), /missing-tensor/);
 });
+
+test('Heretic desktop profile checks the selected pack and only requires the chosen drafter', async t => {
+  const { mkdirSync, readFileSync, truncateSync } = await import('node:fs');
+  const { swiftLaunch } = await import('../server/swift-desktop.mjs');
+  const { dir } = files(t);
+  const modelPath = join(dir, 'heretic-iq3xxs', 'heretic-iq3xxs-trunk40.gguf');
+  const put = path => {
+    mkdirSync(join(dir, path, '..'), { recursive: true });
+    writeFileSync(join(dir, path), 'fixture');
+  };
+  put('heretic-iq3xxs/pack-heretic-iq3xxs/native_experts.txt');
+  ggufFixture(modelPath, { arch: 'qwen4exp', fileType: 23 });
+  assert.equal((await previewDesktopModel(modelPath, noImport)).localModel.engine, 'llama');
+  truncateSync(modelPath, 15051128064); // sparse, no weights
+  assert.equal((await previewDesktopModel(modelPath, noImport)).localModel.engine, 'swift');
+  const launch = preset => swiftLaunch(dir, { modelPath, preset });
+  assert.throws(() => launch('ja'), /dflash2-agent-q4/);
+  assert.throws(() => launch('unknown'), /Unknown Swift/);
+  for (const file of ['build-linux-gfx1101-q4lite/strata', 'terminal/serve/server.py',
+    'qwen4-mix-s/Qwen4-35B-A3B-PLE-Q8_0.gguf', 'heretic-iq3xxs/expert-profile-swift-heretic.bin',
+    ...['index.txt', 'dense.bin', 'tokenizer/vocab.json', 'tokenizer/merges.txt'].map(f => 'heretic-iq3xxs/pack-heretic-iq3xxs/' + f)]) put(file);
+  assert.throws(() => launch('off'), /pack が一致しません/);
+  writeFileSync(join(dir, 'heretic-iq3xxs/pack-heretic-iq3xxs/native_experts.txt'),
+    '# absolute offsets in heretic-iq3xxs-trunk40.gguf,');
+  for (const preset of ['off', 'ja', 'code']) {
+    if (preset === 'ja') { put('heretic-iq3xxs/draft_vocab_ja_code_95k.bin'); put('heretic-iq3xxs/dflash2-agent-q4.df2p'); }
+    if (preset === 'code') put('heretic-iq3xxs/dflash2-q8.df2p');
+    const plan = launch(preset);
+    t.after(plan.cleanup);
+    const { args } = JSON.parse(readFileSync(plan.args[plan.args.indexOf('--config') + 1]));
+    assert.equal(args[args.indexOf('--native') + 1], modelPath);
+    assert.equal(args.includes('--draft-model'), preset !== 'off');
+    assert.equal(plan.env.STRATA_DRIVE_TEMP, undefined);
+    assert.equal(args[args.indexOf('--conversation-spill-mib') + 1], '0');
+  }
+});

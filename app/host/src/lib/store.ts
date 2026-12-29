@@ -411,7 +411,7 @@ export const {
   setShareTelemetry, setContentFontSize, setDensity, setMotion, setTransparency,
   setElectricity, setWhileBusy, setDoneSound, setApprovalNotify, setAutoUpdateCheck,
   markAutoUpdateChecked, setAutoChatTitle, setChatDefaults, setUiScale, setContrast, go,
-  saveModelConnection, removeModelConnection,
+  applyProviders, saveModelConnection, removeModelConnection,
   bootstrap, refreshHardware, selectImageModel, installImageModel, cancelImageModel, applyImageModel,
   installVariant, cancelInstall, loadVariant, unloadModel, removeVariant, waitForInstalled,
   saveEngine, restartEngine, dismissActionError, resetEngine, validateEngine, exportEngine,

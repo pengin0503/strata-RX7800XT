@@ -1,3 +1,6 @@
+import { discoverRx7800XtCard } from './rx7800xt/linux-rocm-telemetry.mjs';
+import { readFile } from 'node:fs/promises';
+import { swiftLaunch } from './swift-desktop.mjs';
 /**
  * Managed local launcher for `strata-glimmer --serve` (Muse Glimmer 1.5-30B on RX 7800 XT).
  * Exposes start/stop/status/LoRA scale controls for the Strata Desktop App and registers
@@ -337,10 +340,30 @@ function checkPort(port) {
   });
 }
 
-// One owner of the local inference process, across KFD, HIP and llama.cpp.
+// KFD can still be returning allocations to amdgpu after the process exits.
+// Compare against the pre-launch reading so other desktop users of VRAM count.
+async function vramBaseline() {
+  const card = await discoverRx7800XtCard().catch(() => null);
+  if (!card?.deviceDir) return null;
+  const file = join(card.deviceDir, 'mem_info_vram_used');
+  const read = async () => Number(await readFile(file, 'utf8').catch(() => NaN));
+  const before = await read();
+  return { before, read };
+}
+
+async function waitForVramRelease(baseline) {
+  if (!baseline) return;
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline && await baseline.read() > baseline.before + 256 * 1024 ** 2) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+}
+
+// One owner of the local inference process, including the Swift HTTP bridge.
 export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaBin = findLlamaServer() } = {}) {
-  const repoRoot = resolve(rootDir || join(process.cwd(), '..', '..'));
+  const repoRoot = resolve(process.env.STRATA_DESKTOP_REPO || rootDir || join(process.cwd(), '..', '..'));
   let child = null;
+  let baseline = null;
   let starting = null;
   let activeConfig = null;
   let lastError = '';
@@ -355,17 +378,17 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     t.unref?.();
     try {
       const config = activeConfig;
-      const llama = config?.backend === 'llama';
-      const res = await fetch(`${baseUrlOf(port)}/v1/${llama ? 'models' : 'status'}`, { signal: ctrl.signal, redirect: 'error' });
+      const useModels = config?.backend === 'llama' || config?.backend === 'swift';
+      const res = await fetch(`${baseUrlOf(port)}/v1/${useModels ? 'models' : 'status'}`, { signal: ctrl.signal, redirect: 'error' });
       if (!res.ok) {
         await res.body?.cancel?.().catch(() => {});
         return null;
       }
       const data = await res.json();
-      if (!llama) return data;
+      if (!useModels) return data;
       if (!data.data?.some(m => m.id === config.alias)) return null;
-      return { status: 'ok', backend: 'llama-server', model: basename(config.modelPath),
-        model_path: config.modelPath, max_ctx: config.ctx, dflash2: false, loras: [] };
+      return { status: 'ok', backend: config.backend === 'swift' ? 'Swift' : 'llama-server', model: basename(config.modelPath),
+        model_path: config.modelPath, max_ctx: config.ctx, dflash2: config.dflash2, loras: [] };
     } catch {
       return null;
     } finally {
@@ -378,9 +401,9 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     try {
       const { connections } = modelProviders.list();
       const targetUrl = `${baseUrlOf(port)}/v1`;
-      const llama = live.backend === 'llama-server';
-      const modelId = llama ? activeConfig.alias : 'muse-glimmer-1.5-30b';
-      const existing = llama ? connections.find(c => c.kind === 'custom' && c.baseUrl === targetUrl &&
+      const custom = live.backend === 'llama-server' || live.backend === 'Swift';
+      const modelId = custom ? activeConfig.alias : 'muse-glimmer-1.5-30b';
+      const existing = custom ? connections.find(c => c.kind === 'custom' && c.baseUrl === targetUrl &&
         c.models.length === 1 && c.models[0].id.startsWith('strata-local-') && !c.apiKeySet) : connections.find(
         c => c.provider === 'strata-glimmer' && c.baseUrl === targetUrl,
       );
@@ -389,9 +412,9 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
         live.dflash2 && 'DFlash-2', Math.round(contextMax / 1024) + 'K'].filter(Boolean).join(' · ');
       const saved = modelProviders.save({
         ...(existing ? { id: existing.id } : {}),
-        kind: llama ? 'custom' : 'provider',
-        provider: llama ? null : 'strata-glimmer',
-        name: llama ? 'Strata · llama-server' : 'Muse Glimmer 1.5-30B (Local RX 7800 XT)',
+        kind: custom ? 'custom' : 'provider',
+        provider: custom ? null : 'strata-glimmer',
+        name: custom ? 'Strata · ' + live.backend : 'Muse Glimmer 1.5-30B (Local RX 7800 XT)',
         baseUrl: targetUrl,
         protocol: 'openai-chat',
         apiKey: '',
@@ -402,7 +425,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
             contextMax,
             maxOutput: Math.min(8192, Math.floor(contextMax / 2)),
             vision: false,
-            reasoning: llama ? null : true,
+            reasoning: custom ? null : true,
           },
         ],
       });
@@ -475,6 +498,14 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
   }
 
   async function launch(opts, signal) {
+    if (opts.backend === 'swift') {
+      const swift = swiftLaunch(repoRoot, opts);
+      try {
+        return await runManaged(signal, 'python3', swift.args, swift.env, swift.config);
+      } finally {
+        swift.cleanup();
+      }
+    }
     if (opts.backend === 'llama') {
       const modelPath = resolve(opts.modelPath || '');
       if (!/\.gguf$/i.test(modelPath) || !statSync(modelPath).isFile()) throw new Error('Expected a GGUF file: ' + modelPath);
@@ -490,9 +521,10 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
         '--ctx-size', String(ctx), '--parallel', '1', '--no-webui', '--no-warmup'];
       return runManaged(signal, llamaBin, args, env, { backend: 'llama', alias, port, ctx, modelPath, dflash2: false });
     }
-    const binPath = opts.backend === 'kfd'
-      ? (findGlimmerKfdBinary(repoRoot) || findGlimmerBinary(repoRoot))
-      : findGlimmerBinary(repoRoot);
+    const binPath = opts.backend === 'kfd' ? findGlimmerKfdBinary(repoRoot) : findGlimmerBinary(repoRoot);
+    if (opts.backend === 'kfd' && !existsSync(binPath)) {
+      throw new Error('Glimmer KFD が見つかりません。' + binPath);
+    }
     if (!existsSync(binPath)) {
       throw new Error(`strata-glimmer binary not found at ${binPath}. Build with tools/FAST-BUILD-GLIMMER-LINUX.sh.`);
     }
@@ -517,6 +549,10 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     const isKfdBin = /strata-glimmer-kfd$/.test(binPath);
     const defaultCtx = isKfdBin && !secondaryGpu?.available ? 32768 : DEFAULT_CTX;
     const ctx = Number.isSafeInteger(opts.ctx) && opts.ctx > 0 ? opts.ctx : defaultCtx;
+    const compressedKv = opts.compressedKv === true;
+    if (compressedKv && (!isKfdBin || ctx > 262144)) {
+      throw new Error('KV 圧縮には Glimmer KFD と 256K 以下のコンテキストが必要です。');
+    }
     const useDflash2 = opts.dflash2 !== false;
     const useReasoningGuard = opts.reasoningGuard !== false;
     const reasoningGuardReserve =
@@ -538,6 +574,8 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     if (isKfdBin) {
       if (loras.length) throw new Error('LoRA adapters are unavailable on KFD.');
       args.push('--hsaco-dir', kfdKernelDir(binPath));
+      if (compressedKv) args.push('--kv-2bit');
+      args.push('--dflash2', useDflash2 ? 'tree' : 'off');
       if (!useReasoningGuard) args.push('--no-reasoning-guard');
       else if (reasoningGuardReserve !== 384) {
         args.push('--reasoning-guard-reserve', String(reasoningGuardReserve));
@@ -582,6 +620,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       ctx,
       modelPath,
       dflashPath,
+      compressedKv,
       dflash2: useDflash2,
       reasoningGuard: useReasoningGuard,
       reasoningGuardReserve,
@@ -602,6 +641,8 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     signal.throwIfAborted();
     const { port, ctx, modelPath } = config;
     args[args.indexOf('--port') + 1] = String(port);
+    baseline = await vramBaseline();
+    signal.throwIfAborted();
     lastError = '';
     activeConfig = config;
     const proc = spawn(binPath, args, { env, stdio: ['ignore', 'ignore', 'pipe'] });
@@ -630,7 +671,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     });
 
     // Cold GGUF reads can exceed 30 seconds on a desktop.
-    const deadline = Date.now() + (config.backend === 'llama' ? 240000 : 90000);
+    const deadline = Date.now() + 240000;
     while (Date.now() < deadline) {
       signal.throwIfAborted();
       if (spawnErr) {
@@ -660,6 +701,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
   async function stopChild() {
     if (!child) return await status();
     const proc = child;
+    const previous = baseline;
     child = null;
     activeConfig = null;
     const exited = new Promise(resolve => {
@@ -686,6 +728,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       }
       await Promise.race([exited, new Promise(r => setTimeout(r, 500))]);
     }
+    await waitForVramRelease(previous);
     return await status();
   }
 

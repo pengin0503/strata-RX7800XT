@@ -24,3 +24,25 @@ test('missing and inconsistent telemetry is not presented as zero', () => {
   assert.equal(glimmerMemory({vram_total_mib: 0, vram_free_mib: 0})[0].used, null);
   assert.equal(glimmerMemory({gpu2: { enabled: true, vram_used_mib: NaN }})[1].used, null);
 });
+
+import { launchSettings, matchesLocalModel } from '../src/lib/local-launch.ts';
+
+test('restore only supported local launch choices and keep compression opt-in', () => {
+  const defaults = launchSettings(null);
+  assert.equal(defaults.compressedKv, false);
+  assert.deepEqual(launchSettings('{'), defaults);
+  assert.deepEqual(launchSettings('{"dual":-1,"gpu2":"unknown","compressedKv":"false","preset":"invalid"}'), defaults);
+  const saved = launchSettings('{"single":32768,"dual":262144,"gpu2":"off","compressedKv":true,"dflash2":false,"preset":"code"}');
+  assert.deepEqual(saved.contexts, { single: 32768, dual: 262144 });
+  assert.equal(saved.gpu2, 'off');
+  assert.equal(saved.compressedKv, true);
+  assert.equal(saved.dflash2, false);
+  assert.equal(saved.preset, 'code');
+});
+
+test('model search accepts spaced names, reordered terms and compact quantization names', () => {
+  const matches = query => matchesLocalModel('Muse-Glimmer-1.5-30B.gguf', 'Q4_K_M', 'muse-glimmer', query);
+  assert.ok(matches('Muse Glimmer 1.5'));
+  assert.ok(matches('q4km muse'));
+  assert.ok(!matches('glimmer IQ3'));
+});

@@ -5,6 +5,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export STRATA_DESKTOP_REPO="${REPO_ROOT}"
 RX7800XT_GPU_LIB="${REPO_ROOT}/tools/lib/rx7800xt_gpu.sh"
 if [[ -f "${RX7800XT_GPU_LIB}" ]]; then
   # shellcheck source=tools/lib/rx7800xt_gpu.sh

@@ -1,0 +1,65 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { inspectGgufSet } from './local-models.mjs';
+
+// This profile uses offsets from the matching split pack. Never apply it to
+// the unsplit shards or another quantization just because it says Qwen4.
+export function isSwiftTrunk({ file, arch, count, quant, bytes }) {
+  return arch === 'qwen4exp' && count === 1 && quant === 'IQ3_XXS' && bytes === 15051128064 &&
+    basename(file) === 'heretic-iq3xxs-trunk40.gguf';
+}
+
+export function swiftLaunch(root, opts) {
+  const model = inspectGgufSet(resolve(opts.modelPath));
+  if (!isSwiftTrunk(model)) throw new Error('Swift 用の Heretic IQ3_XXS trunk40 を選択してください。');
+  const dir = dirname(model.file);
+  const pack = join(dir, 'pack-heretic-iq3xxs');
+  const tokenizer = join(pack, 'tokenizer');
+  const ple = join(dirname(dir), 'qwen4-mix-s', 'Qwen4-35B-A3B-PLE-Q8_0.gguf');
+  const profile = join(dir, 'expert-profile-swift-heretic.bin');
+  const vocab = join(dir, 'draft_vocab_ja_code_95k.bin');
+  const preset = opts.preset ?? 'ja';
+  const drafts = new Map([['ja', 'dflash2-agent-q4.df2p'], ['code', 'dflash2-q8.df2p'], ['off', '']]);
+  if (!drafts.has(preset)) throw new Error('Unknown Swift preset');
+  const draft = drafts.get(preset) && join(dir, drafts.get(preset));
+  const server = 'terminal/serve/server.py';
+  const repo = [process.env.STRATA_DESKTOP_REPO, root, join(homedir(), 'Strata')]
+    .find(p => p && existsSync(join(p, server))) || root;
+  const exe = join(repo, 'build-linux-gfx1101-q4lite/strata');
+  const index = join(pack, 'native_experts.txt');
+  const required = [exe, join(repo, server), ple, profile, index, join(pack, 'index.txt'),
+    join(pack, 'dense.bin'), join(tokenizer, 'vocab.json'), join(tokenizer, 'merges.txt'), ...(draft ? [draft, vocab] : [])];
+  const missing = required.filter(path => {
+    const stat = statSync(path, { throwIfNoEntry: false });
+    return !stat?.isFile() || !stat.size;
+  });
+  if (missing.length) throw new Error('Swift の起動に必要なファイルがありません。\n' + missing.join('\n'));
+  if (!readFileSync(index, 'utf8').split('\n', 1)[0].includes('absolute offsets in ' + basename(model.file) + ','))
+    throw new Error('選択したモデルと pack が一致しません。\n' + index);
+  const ctx = 32768;
+  const alias = 'strata-local-swift-heretic';
+  // Native IQ requires a multi-row verifier even with no drafter (bench_swift_q4lite).
+  const args = ['--pack', pack, '--native', model.file, '--ple-gguf', ple, '--ple-io', 'direct',
+    '--expert-profile', profile, '--expert-cache', 'auto', '--expert-cache-per-layer', '--resident-experts',
+    '--kv', 'int8', '--prefill', '8192', '--max-context', String(ctx), '--conversation-spill-mib', '0',
+    ...(draft ? ['--draft', 'dflash2', '--draft-model', draft, '--draft-fallback', 'none',
+      '--mtp-draft-vocab', vocab, '--draft-tap', 'block-input', '--spec', '6', '--draft-cap', '6',
+      '--mtp-max-t', '6', '--draft-conf', '0', '--spec-min-p', '0', '--lookup-chain', '0',
+      '--lookup-max-t', '0', '--adapt-every', '0', '--adapt-swaps', '0', '--no-prefill-borrow',
+      '--pipeline-windows', '0'] : ['--spec', '5', '--mtp-max-t', '1', '--suffix-draft', '0', '--lookup-max-t', '0'])];
+  const env = { ...process.env, STRATA_HC_MTP_COMPACT_Q8: '1', STRATA_HC_Q8: '0', STRATA_KV_FP8: '0',
+    STRATA_HIP_SAFE_CAP_MIB: process.env.STRATA_HIP_SAFE_CAP_MIB || '15360' };
+  delete env.STRATA_DRIVE_TEMP;
+  delete env.GPU_MAX_HW_QUEUES;
+  const temp = mkdtempSync(join(tmpdir(), 'strata-swift-'));
+  const cleanup = () => rmSync(temp, { recursive: true, force: true });
+  const config = join(temp, 'swift.json');
+  try {
+    writeFileSync(config, JSON.stringify({ exe, cwd: repo, args, tokenizer, model_name: alias,
+      arch: 'qwen4exp_q4_lite', max_ctx: ctx }));
+  } catch (err) { cleanup(); throw err; }
+  return { cleanup, env, args: [join(repo, server), '--engine', 'strata', '--config', config, '--offline',
+    '--host', '127.0.0.1', '--port', '8091', '--parallel', '1', '--no-api-key', '--strict-model'],
+    config: { backend: 'swift', alias, port: 8091, ctx, modelPath: model.file, preset, dflash2: !!draft } };
+}

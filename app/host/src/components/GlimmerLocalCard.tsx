@@ -1,15 +1,17 @@
+import { contextSizes, lastModelKey, launchKey, launchSettings, type Gpu2Mode } from '../lib/local-launch';
+import { safeLocalStorageGet, safeLocalStorageSet } from '../lib/store-types';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/client';
 import { tr } from '../lib/i18n';
 import { glimmerMemory } from '../lib/glimmer-readings';
 import { Btn, Icon, Select } from './ui';
-import { go, newSession, selectRemoteModel, useStore } from '../lib/store';
+import { applyProviders, getState, go, newSession, selectRemoteModel, useStore } from '../lib/store';
 import '../styles/local-picker.css';
 
 export interface LocalChoice {
   name: string;
   path: string;
-  engine: 'glimmer' | 'llama' | 'native';
+  engine: 'glimmer' | 'swift' | 'llama' | 'native';
   sizeBytes: number;
   quant: string;
   shards: number;
@@ -70,6 +72,7 @@ interface GlimmerLiveStatus {
   dflash2_mode?: string;
   repacked16: boolean;
   kv_global_q8: boolean;
+  kv_global_fp16?: boolean;
   max_ctx: number;
   glob_kv_cap: number;
   vram_free_mib: number;
@@ -94,7 +97,7 @@ interface GlimmerStatusPayload {
   running: boolean;
   starting?: boolean;
   logPath?: string;
-  activeConfig?: { modelPath: string; backend: string };
+  activeConfig?: { modelPath: string; backend: string; preset?: string };
   chatSelection?: { connectionId: string; modelId: string };
   statusPending?: boolean;
   managedPid: number | null;
@@ -118,16 +121,7 @@ interface GlimmerStatusPayload {
   lastError: string;
 }
 
-type Gpu2Mode = 'auto' | 'cuda' | 'off';
-
-const CTX_OPTIONS = [
-  { label: '256K', value: 262144 },
-  { label: '128K', value: 131072 },
-  { label: '64K', value: 65536 },
-  { label: '32K', value: 32768 },
-  { label: '8K', value: 8192 },
-  { label: '4K', value: 4096 },
-];
+const CTX_OPTIONS = contextSizes.map(value => ({ value, label: (value / 1024) + 'K' }));
 
 function resolveRecommendedModelPath(
   baseModels: GlimmerBaseModelAsset[] | undefined,
@@ -170,6 +164,8 @@ function GlimmerReadings({ live }: { live: GlimmerLiveStatus }) {
       {live.backend && <span>{live.backend}</span>}
       <span>Ctx {Math.round(live.max_ctx / 1024)}K</span>
       <span>DFlash-2 {live.dflash2 ? live.dflash2_mode || 'ON' : 'OFF'}</span>
+      {live.backend === 'kfd-native' && <span>{live.kv_global_fp16 ? 'KV FP16' : live.kv_global_q8 ? 'KV 圧縮' : ''}</span>}
+      {!!live.prefix_reused_tokens && <span>再利用 {live.prefix_reused_tokens.toLocaleString()} トークン</span>}
       {!!live.prefill_rows && <span>Prefill ≤ {live.prefill_rows}</span>}
       {live.llama4_split && <span>llama4 BPE</span>}
       {gpu?.enabled && Number.isFinite(gpu.ffn_split_blocks) && <span>FFN {gpu.ffn_split_blocks}/78</span>}
@@ -181,23 +177,35 @@ function GlimmerReadings({ live }: { live: GlimmerLiveStatus }) {
   </>;
 }
 
+function openChat(selection: NonNullable<GlimmerStatusPayload['chatSelection']>) {
+  if (getState().streaming) return;
+  const session = newSession();
+  selectRemoteModel(selection);
+  go('chat', session.id);
+}
+
 export function GlimmerLocalCard({ selected, onBusy }: {
   selected?: LocalChoice;
   onBusy?: (busy: boolean) => void;
 }) {
+  const swift = selected?.engine === 'swift';
+  const [saved] = useState(() => launchSettings(selected && safeLocalStorageGet(launchKey(selected.path, selected.engine)) || null));
+  const [preset, setPreset] = useState<string>(saved.preset);
+  const [compressedKv, setCompressedKv] = useState(saved.compressedKv);
+  const [editing, setEditing] = useState(false);
   const llama = selected?.engine === 'llama';
   const streaming = useStore(s => s.streaming);
   const providers = useStore(s => s.providers);
   const [st, setSt] = useState<GlimmerStatusPayload | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
-  const [contexts, setContexts] = useState<{ single?: number; dual?: number }>({});
+  const [contexts, setContexts] = useState(saved.contexts);
   const [modelPath, setModelPath] = useState('');
 
   const [dflashModelPath, setDflashModelPath] = useState('');
-  const [gpu2, setGpu2] = useState<Gpu2Mode>('auto');
-  const [dflash2, setDflash2] = useState(true);
-  const [reasoningGuard, setReasoningGuard] = useState(true);
+  const [gpu2, setGpu2] = useState<Gpu2Mode>(saved.gpu2);
+  const [dflash2, setDflash2] = useState(saved.dflash2);
+  const [reasoningGuard, setReasoningGuard] = useState(saved.reasoningGuard);
   const [selectedLoras, setSelectedLoras] = useState<Record<string, number>>({});
 
   const mountedRef = useRef(true);
@@ -218,13 +226,14 @@ export function GlimmerLocalCard({ selected, onBusy }: {
       if (!mountedRef.current || signal?.aborted) return;
       setSt(data);
       if (data.assets?.dflashModel) {
-        setDflashModelPath(prev => prev || data.assets.dflashModel);
+        const restored = data.assets.dflashModels?.find(m => m.path === saved.draft);
+        setDflashModelPath(prev => prev || restored?.path || data.assets.dflashModel);
       }
 
     } catch (e) {
       if (mountedRef.current && !signal?.aborted) setErr(e instanceof Error ? e.message : String(e));
     }
-  }, []);
+  }, [saved]);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -247,10 +256,11 @@ export function GlimmerLocalCard({ selected, onBusy }: {
     };
   }, [busy, st?.running, st?.starting, refresh]);
 
-  const dualGpuActive = Boolean(st?.secondaryGpu?.available) && gpu2 !== 'off';
+  const kfd = st?.binKind === 'kfd';
+  const dualGpuActive = kfd && Boolean(st?.secondaryGpu?.available) && gpu2 !== 'off';
   const topology = dualGpuActive ? 'dual' : 'single';
-  const [llamaCtx, setLlamaCtx] = useState('4096');
-  const ctx = llama ? Number(llamaCtx) : contexts[topology] ?? (st?.binKind === 'kfd' && !dualGpuActive ? 32768 : 262144);
+  const [llamaCtx, setLlamaCtx] = useState(saved.llamaCtx);
+  const ctx = swift ? 32768 : llama ? Number(llamaCtx) : contexts[topology] ?? (st?.binKind === 'kfd' && !dualGpuActive ? 32768 : 262144);
   const recommendedPath = st
     ? resolveRecommendedModelPath(
         st.assets?.baseModels,
@@ -262,11 +272,15 @@ export function GlimmerLocalCard({ selected, onBusy }: {
 
   if (!st) return err ? <LoadFailure detail={err}/> : <p role="status" className="small muted">起動状態を確認中…</p>;
   const currentPath = st.activeConfig?.modelPath;
-  const same = st.running && (currentPath === effectiveModelPath && (st.activeConfig?.backend === 'llama') === llama || !selected);
+  const backend = st.activeConfig?.backend;
+  const currentEngine = backend === 'swift' || backend === 'llama' ? backend : 'glimmer';
+  const same = st.running && (!selected || (currentPath === effectiveModelPath && currentEngine === selected.engine));
   const selection = st.chatSelection;
   const canChat = selection && providers?.connections.some(c =>
     c.id === selection.connectionId && c.models.some(m => m.id === selection.modelId));
   const locked = busy || st.starting;
+  const canLoad = !locked && !!effectiveModelPath && !streaming && Number.isSafeInteger(ctx) && ctx > 0;
+  const useCompression = kfd && compressedKv && ctx >= 65536;
 
   const toggleLora = (path: string) => {
     setSelectedLoras(prev => {
@@ -277,16 +291,20 @@ export function GlimmerLocalCard({ selected, onBusy }: {
     });
   };
 
-  async function handleStart() {
+  async function handleStart(chat = false) {
     pollControllerRef.current?.abort();
     onBusy?.(true);
     setBusy(true);
     setErr('');
     try {
       const loras = Object.entries(selectedLoras).map(([path, scale]) => ({ path, scale }));
-      const data = await api.post<GlimmerStatusPayload>('/api/glimmer/start', llama ? {
+      const data = await api.post<GlimmerStatusPayload>('/api/glimmer/start', swift ? {
+        backend: 'swift', modelPath: effectiveModelPath, preset,
+      } : llama ? {
         backend: 'llama', modelPath: effectiveModelPath, ctx,
       } : {
+        backend: kfd ? 'kfd' : undefined,
+        compressedKv: useCompression,
         ctx,
         modelPath: effectiveModelPath || st?.assets.baseModel || undefined,
         dflashModelPath: dflash2 ? (dflashModelPath || st?.assets.dflashModel || undefined) : undefined,
@@ -297,6 +315,24 @@ export function GlimmerLocalCard({ selected, onBusy }: {
       });
       setSt(data);
       if (data.lastError) setErr(data.lastError);
+      if (data.running && data.activeConfig?.modelPath === effectiveModelPath) {
+        setEditing(false);
+        if (selected) {
+          safeLocalStorageSet(lastModelKey, effectiveModelPath);
+          safeLocalStorageSet(launchKey(effectiveModelPath, selected.engine), JSON.stringify({
+            ...contexts, gpu2, dflash2, draft: dflashModelPath, compressedKv: useCompression,
+            reasoningGuard, preset, llamaCtx,
+          }));
+        }
+        if (chat && data.chatSelection && mountedRef.current) {
+          // The provider event may arrive after the launch response.
+          const next = data.chatSelection;
+          const registered = () => getState().providers?.connections.some(c =>
+            c.id === next.connectionId && c.models.some(m => m.id === next.modelId));
+          if (!registered()) applyProviders(await api.get<Parameters<typeof applyProviders>[0]>('/api/model-providers'));
+          if (mountedRef.current && registered()) openChat(next);
+        }
+      }
     } catch (e) {
       await refresh();
       setErr(e instanceof Error ? e.message : String(e));
@@ -337,7 +373,9 @@ export function GlimmerLocalCard({ selected, onBusy }: {
         <Btn size="sm" disabled={locked || !!streaming} onClick={() => void handleStop()}>停止</Btn>
       </div>
       <strong title={currentPath}>{currentPath?.split('/').pop() || st.live.model}</strong>
-      {st.live.backend === 'llama-server' ? (
+      {st.live.backend === 'Swift' ? (
+        <p className="xs muted">Swift · 32K · {st.activeConfig?.preset === 'ja' ? 'DFlash-2 Agent Q4' : st.activeConfig?.preset === 'code' ? 'DFlash-2 Q8' : 'DFlash-2 オフ'}</p>
+      ) : st.live.backend === 'llama-server' ? (
         <p className="xs muted">{`llama-server · ${st.live.max_ctx.toLocaleString()} トークン`}</p>
       ) : (
         <>
@@ -345,32 +383,57 @@ export function GlimmerLocalCard({ selected, onBusy }: {
           <GlimmerReadings live={st.live}/>
         </>
       )}
-      {selection && <Btn variant="primary" icon="plus" disabled={!canChat || !!streaming || locked} onClick={() => {
-        const session = newSession();
-        selectRemoteModel(selection);
-        go('chat', session.id);
-      }}>新しいチャット</Btn>}
+      {selection && <Btn variant="primary" icon="plus" disabled={!canChat || !!streaming || locked} onClick={() => openChat(selection)}>新しいチャット</Btn>}
+      {same && selected && <Btn size="sm" disabled={locked || !!streaming} onClick={() => setEditing(!editing)}>
+        {editing ? '設定を閉じる' : '設定を変更'}
+      </Btn>}
       {!same && <p className="small muted">切り替えると現在のモデルが停止し、同じ接続を使うチャットにも反映されます。</p>}
     </div>}
-    {!same && <>
+    {(!same || editing) && <>
       <fieldset disabled={locked} className="local-fields">
         {!selected && <label className="input-field"><span>Glimmer</span>
           <Select ariaLabel="Glimmer" value={effectiveModelPath} onChange={setModelPath}
             options={(st.assets.baseModels ?? []).map(m => ({ value: m.path, label: m.name }))}/>
         </label>}
-        {llama ? <label className="input-field"><span>コンテキスト長（トークン）</span>
+        {swift ? <label className="input-field"><span>生成の高速化</span>
+          <Select ariaLabel="生成の高速化" value={preset} onChange={setPreset} options={[
+            { value: 'ja', label: '日本語 · DFlash-2 Agent Q4' },
+            { value: 'code', label: 'コード · DFlash-2 Q8' },
+            { value: 'off', label: 'DFlash-2 オフ' },
+          ]}/>
+          <small className="muted">RX 7800 XT · 32K コンテキスト · KV INT8 · PLE Q8_0 を直接読み込み</small>
+        </label> : llama ? <label className="input-field"><span>コンテキスト長（トークン）</span>
           <input className="st-input" type="number" min="1" value={llamaCtx} onChange={e => setLlamaCtx(e.target.value)}/>
           <small className="muted">この PC の llama-server を使用します。GPU への配置は自動です。</small>
         </label> : <>
-          {st.binKind === 'kfd' && <label className="input-field"><span>GPU 構成</span>
+          {kfd && <div className="local-line">
+            <strong className="small">Glimmer KFD · RX 7800 XT</strong>
+            <Btn size="sm" onClick={() => {
+              setContexts({ ...contexts, [topology]: 32768 });
+              setCompressedKv(false);
+              setDflash2(true);
+              setDflashModelPath(st.assets.dflashModel);
+            }}>会話用 32K</Btn>
+            <Btn size="sm" onClick={() => {
+              setContexts({ ...contexts, [topology]: 262144 });
+              setCompressedKv(false);
+            }}>長文用 256K</Btn>
+          </div>}
+          {kfd && <label className="input-field"><span>GPU 構成</span>
             <Select ariaLabel="GPU 構成" value={gpu2} onChange={v => setGpu2(v as Gpu2Mode)}
-              options={[{ value: 'auto', label: dualGpuActive ? '自動 · RX 7800 XT ＋ ' + st.secondaryGpu?.name : '自動' },
+              options={[{ value: 'auto', label: st.secondaryGpu?.available ? '自動 · RX 7800 XT ＋ ' + st.secondaryGpu?.name : '自動' },
                 { value: 'off', label: 'RX 7800 XT 単体' }, { value: 'cuda', label: '2 枚使用 · CUDA' }]}/>
           </label>}
           <label className="input-field"><span>コンテキスト長</span>
             <Select ariaLabel="コンテキスト長" value={String(ctx)} onChange={v => setContexts({ ...contexts, [topology]: Number(v) })}
               options={CTX_OPTIONS.map(o => ({ value: String(o.value), label: o.label + (o.value === 262144 ? ' · 長文' : o.value === 32768 ? ' · 高速' : '') }))}/>
           </label>
+          {kfd && ctx >= 65536 && <label className="small">
+            <input type="checkbox" checked={compressedKv} onChange={e => setCompressedKv(e.target.checked)}/> KV キャッシュを圧縮（実験的）
+            <small className="muted" style={{ display: 'block' }}>VRAM を節約できます。長文では回答の精度が下がる場合があります。</small>
+          </label>}
+          {kfd && !dualGpuActive && selected?.quant === 'Q4_K_M' &&
+            <p className="small muted">Q4_K_M は RX 7800 XT 単体の VRAM に収まりません。単体では IQ3_S を選択してください。</p>}
           {st.assets.dflashModel && <label className="small"><input type="checkbox" checked={dflash2}
             onChange={e => setDflash2(e.target.checked)}/> DFlash-2 で生成を高速化</label>}
           <details>
@@ -398,8 +461,12 @@ export function GlimmerLocalCard({ selected, onBusy }: {
           </details>
         </>}
       </fieldset>
-      <Btn variant="primary" disabled={locked || !effectiveModelPath || (st.running && !!streaming) || !Number.isSafeInteger(ctx) || ctx < 1}
-        onClick={() => void handleStart()}>{locked ? '読み込み中…' : st.running ? '切り替えて読み込む' : '読み込む'}</Btn>
+      <div className="local-line">
+        <Btn disabled={!canLoad} onClick={() => void handleStart()}>
+          {locked ? '読み込み中…' : same ? '設定を適用して再読み込み' : st.running ? '切り替えて読み込む' : '読み込む'}
+        </Btn>
+        {!same && <Btn variant="primary" disabled={!canLoad} onClick={() => void handleStart(true)}>読み込んでチャット</Btn>}
+      </div>
     </>}
     {st.live && st.live.loras?.length > 0 ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
@@ -421,6 +488,9 @@ export function GlimmerLocalCard({ selected, onBusy }: {
         </div>
       ) : null}
 
+    {err && !swift && !llama && /VRAM|out of memory/i.test(err) && <p className="small" role="alert">
+      VRAM が不足しています。IQ3_S の会話用 32K を選ぶか、DFlash-2 をオフにしてください。
+    </p>}
     {err && <LoadFailure detail={err} logPath={st.logPath}/>}
   </section>;
 }

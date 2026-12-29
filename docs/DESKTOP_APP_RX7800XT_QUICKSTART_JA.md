@@ -51,6 +51,21 @@ bash tools/INSTALL-DESKTOP-LAUNCHER-LINUX.sh --uninstall
 
 ---
 
+### ローカルモデルを専用エンジンで開く
+
+「モデル」でモデル名や量子化を検索し、推論エンジンを確認して「読み込んでチャット」を押します。検索欄では `q4km muse` のように語順や区切りを変えられます。読み込み後も「設定を変更」から再読み込みできます。モデル画面は実行中のモデルを優先し、停止中は前回読み込んだモデルを選びます。
+
+| モデル | 起動設定 | 確認した構成 |
+|---|---|---|
+| Muse Glimmer 1.5 IQ3_S | Strata Glimmer · KFD、会話用 32K、DFlash-2 | RX 7800 XT 単体、KV FP16 |
+| Muse Glimmer 1.5 IQ3_S | 長文用 256K、KV キャッシュを圧縮、DFlash-2 | RX 7800 XT 単体 |
+| Muse Glimmer 1.5 Q4_K_M | 長文用 256K、GPU 自動、DFlash-2 | RX 7800 XT ＋ RTX 3060、KV FP16 |
+| Heretic IQ3_XXS trunk40 | Strata Swift、32K、Agent Q4 / Q8 / オフ | RX 7800 XT 単体、別ファイルの PLE Q8_0 |
+
+256K は起動時に確保したコンテキスト長です。短い日本語の質問で応答を確認しました。長文の KV 圧縮は精度に影響し得るため、既定ではオフです。単体で VRAM が不足する場合は IQ3_S の「会話用 32K」を選びます。
+
+Glimmer KFD は `build-kfd-native/strata-glimmer-kfd` と対応する HSACO を使用します。[ビルド手順](KFD_RX7800XT.md)を参照してください。Swift は `build-linux-gfx1101-q4lite/strata` と `terminal/serve/server.py` を使用します。対象は `~/models/heretic-iq3xxs/heretic-iq3xxs-trunk40.gguf` と対応する pack、プロファイル、`~/models/qwen4-mix-s/` の PLE を用意した構成です。不足ファイルは読み込みエラーのログで確認できます。
+
 ## 2. 最適化プリセット一覧（4つの定番構成）
 
 RX 7800 XT（16 GB VRAM）向けに調整済みのキュレーション済みプリセットは以下の **4つ** です。いずれも **CPU Vision（`--vision-mode cpu`, VRAM `0.00 GiB`）** と **`STRATA_KV_FP8=0`** を標準適用します。

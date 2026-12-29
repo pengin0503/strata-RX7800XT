@@ -261,6 +261,7 @@ test('packaged KFD launch uses adjacent kernels and reports the live chat config
 const args = process.argv.slice(2);
 const get = key => args[args.indexOf(key) + 1];
 if (get('--hsaco-dir') !== ${JSON.stringify(hsaco)}) { console.error('missing absolute HSACO path'); process.exit(2); }
+if (get('--dflash2') !== 'off' || !args.includes('--kv-2bit')) process.exit(3);
 let probes = 0;
 require('node:http').createServer((req, res) => {
   if (++probes === 3) { res.writeHead(503).end(); return; }
@@ -269,7 +270,7 @@ require('node:http').createServer((req, res) => {
   model_path: get('--model'), dflash2: false, gpu2: { enabled: false }
 })); }).listen(Number(get('--port')), '127.0.0.1');
 `, { mode: 0o755 });
-  const opts = { backend: 'kfd', port, modelPath, gpu2: 'off', dflash2: false };
+  const opts = { backend: 'kfd', port, modelPath, gpu2: 'off', dflash2: false, compressedKv: true };
   const starting = launcher.start(opts);
   const concurrent = launcher.start({ ...opts, modelPath: join(dir, 'absent') });
   const [status, error] = await Promise.all([starting, concurrent.catch(err => err)]);
@@ -284,6 +285,9 @@ require('node:http').createServer((req, res) => {
   assert.equal(busy.running, true);
   assert.equal(busy.live.model, 'example-Q4_K_M');
   assert.equal(busy.statusPending, true);
+  assert.equal(status.activeConfig.compressedKv, true);
+  await assert.rejects(launcher.start({ ...opts, ctx: 524288 }), /256K/);
+  assert.equal((await launcher.status()).managedPid, status.managedPid);
   // Reject a bad budget before replacing the working model.
   for (const [key, value] of [
     ['STRATA_SAFE_HIP_CAP_MIB', 'not-a-size'],

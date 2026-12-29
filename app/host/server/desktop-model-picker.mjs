@@ -1,3 +1,4 @@
+import { isSwiftTrunk } from './swift-desktop.mjs';
 import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { inspectGgufSet } from './local-models.mjs';
@@ -15,7 +16,7 @@ function describe(input) {
   if (/^(?:clip|dflash2?|mtp|mmproj|draft)$/i.test(arch)) return null;
   return {
     path: file, name: basename(file), architecture: arch, sizeBytes: bytes, shards: count, quant,
-    engine: arch === 'muse-glimmer' && count === 1 ? 'glimmer' : 'llama',
+    engine: isSwiftTrunk({ file, arch, count, quant, bytes }) ? 'swift' : arch === 'muse-glimmer' && count === 1 ? 'glimmer' : 'llama',
   };
 }
 

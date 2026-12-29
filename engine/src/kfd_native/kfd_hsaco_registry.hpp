@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <initializer_list>
 #include <span>
 #include <string>
@@ -155,19 +154,11 @@ public:
     };
 
     Result<size_t> load_file(KfdDriver& drv, const std::string& hsaco_path) {
-        std::ifstream ifs(hsaco_path, std::ios::binary | std::ios::ate);
-        if (!ifs) {
-            return make_error(KfdErrc::OpenFailed, errno, "Failed to open .hsaco: " + hsaco_path);
+        elf::MappedReadOnlyFile mapped;
+        if (auto opened = mapped.open(hsaco_path); !opened) {
+            return Unexpected(opened.error());
         }
-        const auto sz = ifs.tellg();
-        if (sz <= 0) {
-            return make_error(KfdErrc::ElfInvalid, 0, "Empty .hsaco file: " + hsaco_path);
-        }
-        std::vector<uint8_t> elf_bytes(static_cast<size_t>(sz));
-        ifs.seekg(0, std::ios::beg);
-        if (!ifs.read(reinterpret_cast<char*>(elf_bytes.data()), sz) || ifs.gcount() != sz) {
-            return make_error(KfdErrc::ElfInvalid, errno, "Short read on .hsaco: " + hsaco_path);
-        }
+        const auto elf_bytes = mapped.bytes();
 
         KfdBuffer code_buf{};
         const bool skip_zero = skip_zero_alloc_enabled(std::getenv("STRATA_KFD_SKIP_ZERO_ALLOC"));

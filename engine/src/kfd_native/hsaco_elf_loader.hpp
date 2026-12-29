@@ -4,14 +4,24 @@
 #include "kfd_ioctl_abi.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <elf.h>
+#include <fstream>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #ifndef EM_AMDGPU
 #define EM_AMDGPU 224
@@ -22,6 +32,110 @@ namespace strata::kfd::elf {
 inline constexpr std::size_t kIsaEntryAlign         = 256u;
 inline constexpr std::size_t kGfx11PrefetchAlign    = 128u;
 inline constexpr std::size_t kGfx11CodeEndTailBytes = 384u; // GFX11 INITIAL_INST_PREFETCH=3
+
+// Read-only file mapping for .hsaco ELF parsing. The loader copies PT_LOAD
+// segments into executable VRAM and the resolver copies symbol/object names;
+// mapping the file avoids one full heap read copy of every kernel binary.
+class MappedReadOnlyFile {
+public:
+    MappedReadOnlyFile() = default;
+    ~MappedReadOnlyFile() { close(); }
+
+    MappedReadOnlyFile(const MappedReadOnlyFile&) = delete;
+    MappedReadOnlyFile& operator=(const MappedReadOnlyFile&) = delete;
+
+    [[nodiscard]] Result<void> open(const std::string& path) {
+        close();
+#if defined(__unix__) || defined(__APPLE__)
+        int fd = -1;
+        do {
+            fd = ::open(path.c_str(), O_RDONLY
+#ifdef O_CLOEXEC
+                        | O_CLOEXEC
+#endif
+            );
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
+            return make_error(KfdErrc::OpenFailed, errno,
+                              "Failed to open .hsaco: " + path);
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0) {
+            const int err = errno;
+            ::close(fd);
+            return make_error(KfdErrc::OpenFailed, err,
+                              "Failed to stat .hsaco: " + path);
+        }
+        if (!S_ISREG(st.st_mode) || st.st_size <= 0 ||
+            static_cast<uint64_t>(st.st_size) >
+                static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            ::close(fd);
+            return make_error(KfdErrc::ElfInvalid, 0,
+                              "Empty or non-regular .hsaco file: " + path);
+        }
+        const size_t size = static_cast<size_t>(st.st_size);
+        void* ptr = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        const int map_err = errno;
+        ::close(fd);
+        if (ptr == MAP_FAILED) {
+            return make_error(KfdErrc::MmapFailed, map_err,
+                              "Failed to mmap .hsaco: " + path);
+        }
+#if defined(POSIX_MADV_SEQUENTIAL)
+        (void)::posix_madvise(ptr, size, POSIX_MADV_SEQUENTIAL);
+#endif
+        mapped_ptr_ = static_cast<const uint8_t*>(ptr);
+        mapped_size_ = size;
+        return {};
+#else
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            return make_error(KfdErrc::OpenFailed, errno,
+                              "Failed to open .hsaco: " + path);
+        }
+        const auto end = ifs.tellg();
+        if (end <= 0 || static_cast<uint64_t>(end) >
+                            static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            return make_error(KfdErrc::ElfInvalid, 0, "Empty .hsaco file: " + path);
+        }
+        const size_t size = static_cast<size_t>(end);
+        owned_.resize(size);
+        ifs.seekg(0, std::ios::beg);
+        if (!ifs.read(reinterpret_cast<char*>(owned_.data()),
+                      static_cast<std::streamsize>(size)) ||
+            ifs.gcount() != static_cast<std::streamsize>(size)) {
+            owned_.clear();
+            return make_error(KfdErrc::ElfInvalid, errno, "Short read on .hsaco: " + path);
+        }
+        return {};
+#endif
+    }
+
+    void close() noexcept {
+#if defined(__unix__) || defined(__APPLE__)
+        if (mapped_ptr_ != nullptr && mapped_size_ != 0) {
+            ::munmap(const_cast<uint8_t*>(mapped_ptr_), mapped_size_);
+        }
+#endif
+        mapped_ptr_ = nullptr;
+        mapped_size_ = 0;
+        owned_.clear();
+    }
+
+    [[nodiscard]] std::span<const uint8_t> bytes() const noexcept {
+#if defined(__unix__) || defined(__APPLE__)
+        return {mapped_ptr_, mapped_size_};
+#else
+        return owned_;
+#endif
+    }
+    [[nodiscard]] size_t size() const noexcept { return bytes().size(); }
+
+private:
+    const uint8_t* mapped_ptr_{nullptr};
+    size_t mapped_size_{0};
+    std::vector<uint8_t> owned_;
+};
 
 // Exact AMDGPU ELF relocation types (LLVM include/llvm/BinaryFormat/ELFRelocs/AMDGPU.def)
 enum : uint32_t {

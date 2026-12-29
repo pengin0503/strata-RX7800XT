@@ -9,6 +9,7 @@
 #include "../glimmer/glimmer_gguf_schema.hpp"
 #include "../glimmer/glimmer_tokenizer.hpp"
 #include "../glimmer/glimmer_weight_loader.hpp"
+#include "hsaco_elf_loader.hpp"
 #include "kfd_df2_wave_bc.hpp"
 #include "kfd_global_kv_2bit.hpp"
 #include "kfd_single_shot_fp16_budget.hpp"
@@ -4629,6 +4630,40 @@ void test_direct_vram_load_gate() {
     for (uint8_t v : untouched) KFD_CHECK(v == 0x5Au);
 }
 
+// 48b. Read-only .hsaco mapping used by the registry loader (no heap read copy).
+void test_hsaco_mapped_readonly_file() {
+    const auto tmp = std::filesystem::temp_directory_path() /
+        ("strata_hsaco_map_test_" + std::to_string(::getpid()) + ".bin");
+    std::vector<uint8_t> expected(8192u + 37u);
+    for (size_t i = 0u; i < expected.size(); ++i) {
+        expected[i] = static_cast<uint8_t>((i * 29u + 3u) & 0xFFu);
+    }
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        KFD_CHECK(out.good());
+        out.write(reinterpret_cast<const char*>(expected.data()),
+                  static_cast<std::streamsize>(expected.size()));
+        KFD_CHECK(out.good());
+    }
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } cleanup{tmp};
+
+    elf::MappedReadOnlyFile mapped;
+    auto opened = mapped.open(tmp.string());
+    KFD_CHECK(opened.has_value());
+    KFD_CHECK(mapped.size() == expected.size());
+    const auto bytes = mapped.bytes();
+    KFD_CHECK(bytes.size() == expected.size() &&
+              std::equal(bytes.begin(), bytes.end(), expected.begin()));
+    mapped.close();
+    KFD_CHECK(mapped.size() == 0u && mapped.bytes().empty());
+    auto missing = mapped.open(tmp.string() + ".missing");
+    KFD_CHECK(!missing.has_value());
+    KFD_CHECK(mapped.size() == 0u);
+}
+
 // 49. Streaming non-temporal copy into GTT staging slots
 // (STRATA_KFD_STAGING_STREAM_COPY=1, default OFF): byte-identical to memcpy
 // for every tested length, source alignment and destination alignment.
@@ -5168,6 +5203,7 @@ int main() {
     test_port_upstream_11615_swa_tail_checkpoint();
     test_stream_repack_planner();
     test_direct_vram_load_gate();
+    test_hsaco_mapped_readonly_file();
     test_staging_stream_copy();
     test_staging_copy_threads();
     test_sdma_staging_slot_config();

@@ -11,7 +11,8 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
+import { identifyHarness, verifyComponent } from './strata-runtime.mjs';
 import { externalEnvironment } from '../external-env.mjs';
 import { utf8Script } from '../powershell-utf8.mjs';
 import { endTree, endTreeThenKill, groupAlive, ownGroup } from '../process-tree.mjs';
@@ -21,7 +22,15 @@ const URL_PATTERN = /http:\/\/127\.0\.0\.1:(\d+)\/\?token=([A-Za-z0-9_-]+)/;
 /** Environment names that carry ambient credentials and must not reach the agent unless named. */
 const SECRET_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i;
 /** Names the agent and its shell tools need to behave like a normal user process. */
-const KEEP = /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(\(X86\))?|PROGRAMW6432|COMMONPROGRAMFILES(\(X86\))?|USERNAME|USERDOMAIN|COMPUTERNAME|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|LANG|LC_ALL|TERM|SHELL|USER|LOGNAME|XDG_.*|SYSTEMDRIVE|PSMODULEPATH)$/i;
+const KEEP = /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(\(X86\))?|PROGRAMW6432|COMMONPROGRAMFILES(\(X86\))?|USERNAME|USERDOMAIN|COMPUTERNAME|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|LANG|LC_ALL|TERM|SHELL|USER|LOGNAME|XDG_.*|SYSTEMDRIVE|PSMODULEPATH|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|NODE_USE_ENV_PROXY|PYTHONUTF8|PYTHONIOENCODING)$/i;
+/**
+ * A proxy address with a user name or password in it (http://user:pass@host:port) is a credential. The agent's shell tools and the model it talks to
+ * can read the environment, so such an address stays out of it (the person's proxy without credentials is passed on, see KEEP).
+ */
+const PROXY_NAME = /^(HTTP_PROXY|HTTPS_PROXY)$/i;
+export const proxyHasCredentials = (value) => /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(String(value ?? ''));
+/** Folders of the person's own tools: Gradle, cargo, go and others find their parts only by these names. Written in capitals (npm's own settings are not) and holding a path. */
+const TOOL_FOLDER = /^(?!DSH_|STRATA_)([A-Z][A-Z0-9_]*_(HOME|ROOT|PREFIX)|GOPATH|GOROOT|GOBIN|VIRTUAL_ENV|NVM_DIR|NVM_SYMLINK|CUDA_PATH\w*|QTDIR|PKG_CONFIG_PATH|CMAKE_PREFIX_PATH)$/;
 
 /** The environment the agent gets: a filtered copy of the host's, plus exactly the names passed in `extra`. */
 export function agentEnvironment(base = process.env, extra = {}) {
@@ -29,12 +38,18 @@ export function agentEnvironment(base = process.env, extra = {}) {
   // The shell and tools the assistant runs for the person are the person's own programs: they get the environment the AppImage was
   // started from, never Strata's bundled libraries and GTK/GIO settings (external-env.mjs). Outside an AppImage this is `base`.
   for (const [k, v] of Object.entries(externalEnvironment(base))) {
-    if (v === undefined || !KEEP.test(k) || SECRET_NAME.test(k)) continue;
+    if (v === undefined || !(KEEP.test(k) || (TOOL_FOLDER.test(k) && isAbsolute(v))) || SECRET_NAME.test(k)) continue;
+    if (PROXY_NAME.test(k) && proxyHasCredentials(v)) continue;
     out[k] = v;
   }
+  const keys = Object.keys(out);
+  const hasProxy = keys.some(k => PROXY_NAME.test(k) && String(out[k] ?? '').trim() !== '');
+  const hasNodeUseEnvProxy = keys.some(k => /^NODE_USE_ENV_PROXY$/i.test(k));
+  if (hasProxy && !hasNodeUseEnvProxy) out.NODE_USE_ENV_PROXY = '1';
   // DSH_PERMISSION_MODE is the composition default for a session no chat mode has touched (a child agent, a
   // seeded session): the strictest sandbox, which matches the Manual preset, never the Harness's wider default.
-  return { ...out, DSH_TELEMETRY_DISABLED: '1', DSH_PERMISSION_MODE: 'read-only', NODE_USE_SYSTEM_CA: '1', ...extra };
+  const windows = process.platform === 'win32' ? { PSExecutionPolicyPreference: 'Bypass', PYTHONUTF8: '1' } : {};
+  return { ...windows, ...out, DSH_TELEMETRY_DISABLED: '1', DSH_PERMISSION_MODE: 'read-only', NODE_USE_SYSTEM_CA: '1', ...extra };
 }
 
 /**
@@ -66,7 +81,12 @@ export function resolveHarness({ env = process.env, componentsDir = null, bundle
       const pkg = JSON.parse(readFileSync(hasNested ? join(dir, 'apps', 'cli', 'package.json') : join(dir, 'package.json'), 'utf8'));
       version = pkg && typeof pkg === 'object' && !Array.isArray(pkg) ? (pkg.version ?? null) : null;
     } catch { /* version is informational */ }
-    return { ok: true, dir, bin, version };
+    try {
+      const strata = identifyHarness(dir);
+      return { ok: true, dir, bin, version, ...(strata && { strata }) };
+    } catch {
+      return { ok: false, reason: 'The agent component is damaged or incompatible. Install the matching Strata Harness.' };
+    }
   }
   return { ok: false, reason: `The agent component was not found at ${candidates.join(' or ')}. Install or repair it.` };
 }
@@ -88,6 +108,7 @@ export class HarnessProcess {
 
   /** Start the agent and resolve with its loopback URL and launch token. */
   async start({ timeoutMs = 120_000 } = {}) {
+    if (this.harness.strata) verifyComponent(this.harness.dir);
     const waitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 120_000;
     this.exited = null;
     this.info = null;

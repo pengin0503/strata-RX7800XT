@@ -171,7 +171,11 @@ export function createRuntimeManager(ctx) {
   function buildProfileNow() {
     const toolSettings = tools();
     const optimizer = contextOptimizer();
+    const candidate = harnessInfo();
+    const efficiencyHook = !startRuntimeImpl && candidate.ok && candidate.strata?.capabilities.includes('local-efficiency') && env.STRATA_AGENT_EFFICIENCY !== '0'
+      ? join(candidate.dir, 'strata', 'efficiency.mjs') : null;
     const profile = buildProfile({
+      efficiencyHook,
       local: localInstances(), connections: connections(), gate, tools: toolSettings, skillsDir: skillsDir(),
       proxyBase, searchMock, defaultLocalId: defaultLocalId(), workingMemory: env.STRATA_AGENT_WORKING_MEMORY !== '0', contextOptimizer: optimizer,
       visualBrowser: typeof visualBrowser === 'function' ? visualBrowser() : visualBrowser,

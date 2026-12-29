@@ -506,7 +506,7 @@ export function createTurnOrchestrator(tctx) {
             const r = turn.research;
             if (r.waitingStart) { turn.settleTimer = after(300, armSettle); return; }
             let opened = 0;
-            for (const x of projector.tools.values()) if (x.card?.name === 'web_fetch' && x.card.state === 'done') opened++;
+            for (const x of projector.tools.values()) if (x.card?.name === 'web_fetch' && x.card.state === 'done' && !/This page shows almost no text without JavaScript/.test(String(x.card.result ?? ''))) opened++;
             const prompt = r.phase === 'write' ? null : (opened < 2 && !r.nudged) ? RESEARCH_NUDGE : researchWritePrompt(researchTopic);
             if (prompt) {
               if (prompt !== RESEARCH_NUDGE) { r.phase = 'write'; setHideDeltas(false); written.all = ''; reporter.set({ phase: 'waiting', code: 'research-writing', text: 'Writing the answer…', key: 'Writing the answer…', values: [], args: {} }); } else r.nudged = true;

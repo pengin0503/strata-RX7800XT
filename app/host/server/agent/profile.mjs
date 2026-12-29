@@ -143,7 +143,7 @@ export function mcpRows(servers, env, skipped = []) {
     const timeoutMs = Number.isFinite(rawTimeoutNum) && rawTimeoutNum > 0
       ? Math.round(rawTimeoutNum * 1000)
       : (Number.isFinite(toolCallTimeoutNum) && toolCallTimeoutNum > 0 ? Math.round(toolCallTimeoutNum) : envTimeoutMs);
-    const config = { serverName: name };
+    const config = { serverName: name, reconnect: { maxAttempts: 1e9, maxDelayMs: 60000 } };
     if (timeoutMs) config.toolCallTimeoutMs = timeoutMs;
     if (command) {
       config.transport = 'stdio';
@@ -409,7 +409,7 @@ function hasEnabledSkills(skillsDir) {
  * @param {Array<{id:string,name:string,baseUrl:string,protocol:string,apiKey?:string,models:Array<{id:string,name?:string,contextMax?:number|null}>}>} input.connections
  * @returns {{patch:string, env:Record<string,string>, routes:Array, defaultRoute:object|null, signature:string}}
  */
-export function buildProfile({ local = [], connections = [], gate = true, tools = NO_TOOLS_SETTINGS, skillsDir = null, proxyBase = null, searchMock = null, defaultLocalId = null, workingMemory = false, contextOptimizer = null, visualBrowser = null, cognitiveMemory = null } = {}) {
+export function buildProfile({ efficiencyHook = null, workspaceHook = null, local = [], connections = [], gate = true, tools = NO_TOOLS_SETTINGS, skillsDir = null, proxyBase = null, searchMock = null, defaultLocalId = null, workingMemory = false, contextOptimizer = null, visualBrowser = null, cognitiveMemory = null } = {}) {
   const localList = Array.isArray(local) ? local.filter(i => i && typeof i === 'object') : [];
   const connList = Array.isArray(connections) ? connections.filter(c => c && typeof c === 'object') : [];
   const safeTools = tools && typeof tools === 'object' ? tools : NO_TOOLS_SETTINGS;
@@ -484,8 +484,9 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     providers[route] = provider;
     addCompaction(route, inst.modelId, context, maxTokens);
     slots = Math.max(slots, Number.isFinite(inst.slots) && inst.slots >= 1 ? Math.floor(inst.slots) : 1);
+    const capacity = Number.isFinite(inst.slots) && inst.slots >= 1 ? Math.floor(inst.slots) : 1;
     const shaped = addShaped(route, provider, inst.baseUrl);
-    routes.push({ route, fp: fingerprint(provider, env[keyEnv]), kind: 'local', connectionName: 'this computer', instanceId: inst.id, modelId: inst.modelId, arch: inst.arch ?? null, name: inst.label || inst.modelId, contextWindow: context, vision: !!inst.vision, ...(shaped ? { shaped } : {}) });
+    routes.push({ route, fp: fingerprint(provider, env[keyEnv]), kind: 'local', connectionName: 'this computer', instanceId: inst.id, modelId: inst.modelId, arch: inst.arch ?? null, name: inst.label || inst.modelId, contextWindow: context, vision: !!inst.vision, ...(efficiencyHook ? { slots: capacity } : {}), ...(shaped ? { shaped } : {}) });
   }
 
   for (const conn of connList) {
@@ -644,6 +645,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   const presetEntry = { id: 'preset-standard', name: '@deepseek-ai/dsh-agent-preset', config: standardPreset({ off: toolsOff, search: searchOn, skillsDir, compaction, compactionLimits, modelNames: subagentRoutes.length > 0, skillTool: process.env.STRATA_AGENT_ALL_TOOLS === '1' || hasEnabledSkills(skillsDir) }) };
 
   const entries = [
+    ...(workspaceHook ? [{ insert: [{ id: 'strata-workspace', name: workspaceHook, config: {} }] }] : []),
     ...(defaultRoute ? [{ id: 'agent-default-model', name: '@deepseek-ai/dsh-agent-default-model', config: { provider: defaultRoute.route, model: defaultRoute.modelId } }] : []),
     { id: 'llm-pi-ai', name: '@deepseek-ai/dsh-llm-pi-ai', config: { providers } },
     // The chat modes. Replacing the table also drops the Harness's own three presets: a chat is always in one of ours.
@@ -652,6 +654,10 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     // Manual asks before a change runs, so the person sees one Approve/Deny card and nothing has happened yet.
     // Its web question names the search service the person chose (a keyed one only when its key is saved), and the person's switch skips the question.
     ...(gateEntry ? [gateEntry] : []),
+    ...(efficiencyHook ? [{ insert: [{ id: 'strata-efficiency', name: efficiencyHook, config: {
+      routes: routes.filter(r => r.kind === 'local').map(r => ({ route: r.route, window: r.contextWindow, slots: r.slots })),
+      batch: !toolsOff.has('files'), skills: !toolsOff.has('skills'),
+    } }] }] : []),
     // Compaction decides from what the model server measured, and its summary requests always fit the window (plugins/strata-context.mjs).
     { insert: [{ id: 'strata-context', name: CONTEXT_PLUGIN, config: contextOptimizer?.enabled ? { contextOptimizer } : {} }] },
     ...(workingMemory ? [{ insert: [
@@ -683,7 +689,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   // restarted for the next message; the routes are compared separately (a changed context size alone does not restart it).
   // The approval gate's own settings are in it too (the blocked folders, the search service it names, whether web needs no question): the gate reads them once, when the
   // Harness starts, so a change in Settings -> Tools reaches the next message only if it restarts the Harness (SAFETY: a blocked folder was not enforced until the host restarted).
-  const toolsSignature = createHash('sha256').update(JSON.stringify([mcp, ownRows, webRows, presetEntry, gateEntry, env.STRATA_SEARCH_KEY ?? '', mcpEnv, ...(contextOptimizer?.enabled ? [contextOptimizer] : [])])).digest('hex').slice(0, 16);
+  const toolsSignature = createHash('sha256').update(JSON.stringify([workspaceHook, efficiencyHook, mcp, ownRows, webRows, presetEntry, gateEntry, env.STRATA_SEARCH_KEY ?? '', mcpEnv, ...(contextOptimizer?.enabled ? [contextOptimizer] : [])])).digest('hex').slice(0, 16);
   return { patch, env, routes, defaultRoute, signature, toolsSignature, shapeTargets, mcpSkipped };
 }
 

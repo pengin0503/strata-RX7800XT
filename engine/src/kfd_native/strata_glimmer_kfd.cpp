@@ -20,7 +20,6 @@
 #include "kfd_swa_checkpoint.hpp"
 
 #include "glimmer_config.hpp"
-#include "glimmer_dflash2_adaptive_width.hpp"
 #include "hip/glimmer_verify_w2_gfx1101.hpp"
 #include "hip/glimmer_kv_batch.hpp"
 #include "glimmer_chat_prompt.hpp"
@@ -1841,7 +1840,6 @@ int main(int argc, char** argv) {
             return 1;
         }
         gtt_tree32_buf = *t32_res;
-        std::memset(gtt_tree32_buf.host_ptr, 0, abi::kGpuPageSize);
         tree32_slot = static_cast<GttTreeControl32*>(gtt_tree32_buf.host_ptr);
     }
 
@@ -2738,7 +2736,6 @@ int main(int argc, char** argv) {
         if (!pres) { std::cerr << "[FAIL] profile_pf GTT alloc failed\n"; return 1; }
         pf_prof_ts_buf = *pres;
         pf_prof_ts_host = static_cast<uint64_t*>(pf_prof_ts_buf.host_ptr);
-        std::memset(pf_prof_ts_host, 0, 32u << 10);
     }
 
     // High-throughput FP16 WMMA PF64/PF128 + W12 FlashAttention-2 prefill StaticIB
@@ -3190,7 +3187,6 @@ int main(int argc, char** argv) {
         if (!pres) { std::cerr << "[FAIL] profile_v16 GTT alloc failed\n"; return 1; }
         prof_ts_buf = *pres;
         prof_ts_host = static_cast<uint64_t*>(prof_ts_buf.host_ptr);
-        std::memset(prof_ts_host, 0, 16u << 10);
     }
     auto prof_mark = [&](pm4::StaticIB& dst_ib) -> uint32_t {
         if (!profile_v16 || prof_slot >= 2040u) return 0u;
@@ -3867,10 +3863,6 @@ int main(int argc, char** argv) {
             }
         }
     }
-
-    pm4::StaticIB ib8_pre{};
-    pm4::StaticIB ib8_post{};
-    const bool has_verify8 = !tree32_mode && (ib8_pre.size_dw > 0u) && (ib8_post.size_dw > 0u);
 
     const auto verify_args = arena.finish_static({&ib_pre, &ib_post});
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -4622,9 +4614,6 @@ int main(int argc, char** argv) {
             history.append(next_tok);
 
             HybridDraftArbitrator arb{};
-            namespace aw = strata::glimmer::adaptive_width;
-            const bool adapt_width_on = !tree32_mode && !hetero_on && has_verify8 && aw::env_enabled();
-            aw::AdaptiveDraftWidthController width_ctrl{aw::make_default_config(adapt_width_on)};
             uint32_t last_ctx_seq = 0u; // prefill already committed synchronously
             int32_t anchor_tok = next_tok;
             int rounds = 0;
@@ -4634,10 +4623,7 @@ int main(int argc, char** argv) {
             double sum_commit_ms = 0.0;
 
             while (static_cast<int>(gen_ids.size()) < req_max_tokens && !finished()) {
-                const bool use_verify8 = adapt_width_on && !tree_mode &&
-                                         (width_ctrl.current_width(verify_m) <= aw::kWidthSmall);
-                const int32_t active_verify_m = use_verify8 ? aw::kWidthSmall : verify_m;
-                if (pos + (tree_mode ? 1 : active_verify_m) > ctx_len) break;
+                if (pos + (tree_mode ? 1 : verify_m) > ctx_len) break;
                 if (reasoning_guard.has_forced_tokens()) {
                     if (!df2_engine.wait_ctx_done(last_ctx_seq)) return out;
                     last_ctx_seq = 0u;
@@ -4715,13 +4701,11 @@ int main(int argc, char** argv) {
 
                 const uint32_t t_tap = ++tap_seq;
                 const uint32_t t_ver = ++step_seq;
-                const pm4::StaticIB& sel_pre  = use_verify8 ? ib8_pre  : ib_pre;
-                const pm4::StaticIB& sel_post = use_verify8 ? ib8_post : ib_post;
                 auto tv0 = std::chrono::steady_clock::now();
-                if (!hetero_arm(verify_hetero_mode, active_verify_m, L, active_verify_m, 0)) return out;
+                if (!hetero_arm(verify_hetero_mode, verify_m, L, verify_m, 0)) return out;
                 if (!cq_ring.submit_ib_pair_step(
-                    sel_pre, tap_fva, t_tap, /*flush_gl2_a=*/false,
-                    sel_post, fence_va, t_ver, /*flush_gl2_b=*/true)) {
+                    ib_pre, tap_fva, t_tap, /*flush_gl2_a=*/false,
+                    ib_post, fence_va, t_ver, /*flush_gl2_b=*/true)) {
                     std::cerr << "[FAIL] DFlash2 PM4 pair rejected at round=" << rounds << "\n";
                     return out;
                 }
@@ -4729,7 +4713,7 @@ int main(int argc, char** argv) {
                 last_ctx_seq = df2_engine.launch_ctx16_async(t_tap, pos);
 
                 if (!spin_wait_gtt_seq(&slot->seq_verify_done, t_ver, 500'000'000u) ||
-                    !hetero_wait(tree32_mode ? tree32_slot->argmax : slot->argmax, active_verify_m)) {
+                    !hetero_wait(tree32_mode ? tree32_slot->argmax : slot->argmax, verify_m)) {
                     std::cerr << "[FAIL] DFlash2 verify timeout at round=" << rounds << "\n";
                     return out;
                 }
@@ -4818,7 +4802,7 @@ int main(int argc, char** argv) {
                         std::chrono::steady_clock::now() - commit_start).count();
                     sum_commit_ms += round_commit_ms;
                 } else {
-                    while (acc < active_verify_m && slot->argmax[acc - 1] == slot->btoks[acc]) ++acc;
+                    while (acc < verify_m && slot->argmax[acc - 1] == slot->btoks[acc]) ++acc;
                     acc = committed_count(acc);
                     // Compressed KV requires tree mode for speculative decode.
                 }
@@ -4835,9 +4819,6 @@ int main(int argc, char** argv) {
                 outcome.commit_ms = round_commit_ms;
                 outcome.branch_hit = round_branch_hit;
                 arb.record_outcome(outcome, followed_copy_branch);
-                if (adapt_width_on && !tree_mode) {
-                    (void)width_ctrl.record_round(acc, active_verify_m);
-                }
 
                 for (int m = 0; m < acc; ++m) {
                     gen_ids.push_back(output[m]);

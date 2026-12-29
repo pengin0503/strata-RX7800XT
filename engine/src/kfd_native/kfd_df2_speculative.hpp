@@ -808,7 +808,6 @@ public:
             if (!pres) return false;
             df2_prof_buf_ = *pres;
             df2_prof_host_ = static_cast<uint64_t*>(df2_prof_buf_.host_ptr);
-            std::memset(df2_prof_host_, 0, 8u << 10);
         }
         auto dp_mark = [&]() -> uint32_t {
             if (!profile_df2_ || df2_prof_slot_ >= 1020u) return 0u;

@@ -1,6 +1,6 @@
 /** The host keeps one small change per row in its SQLite WAL. The profile ID
  * belongs to this browser origin, never to the workspace or to a model connection. */
-import { hostToken } from './host-token';
+import { hostToken } from './host-token.ts';
 
 const path = '/api/ui-resume';
 type Row = { key: string; value: string; edited: number };
@@ -14,7 +14,9 @@ let headers: Record<string, string> | undefined;
 // just the profile identifier in IndexedDB before letting the user type.
 async function profile() {
   const name = 'strata.resume-profile';
-  let id = localStorage.getItem(name);
+  let id: string | null = null;
+  try { id = localStorage.getItem(name); }
+  catch { /* Restricted WebKitGTK WebView: keep the IndexedDB identity instead. */ }
   if (id) return id;
   try {
     id = await new Promise<string>((resolve, reject) => {
@@ -36,7 +38,8 @@ async function profile() {
       };
     });
   } catch { id = crypto.randomUUID(); }
-  localStorage.setItem(name, id);
+  try { localStorage.setItem(name, id); }
+  catch { /* Storage disabled: the IndexedDB or in-memory ID still works for this window. */ }
   return id;
 }
 

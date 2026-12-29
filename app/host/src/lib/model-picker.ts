@@ -42,7 +42,10 @@ export function pickerNativeModels<M extends { model: string; config?: string; m
   const out: M[] = [];
   for (const m of installed ?? []) {
     if (m.ready === false) continue;
-    const key = normId(m.model || m.config);
+    // Entries without a model/config path still need a stable dedupe key so a
+    // malformed duplicate cannot appear twice in the chat picker.
+    const key = normId(m.model || m.config) || `name:${normId(pickerNativeName(m))}`;
+    if (key === 'name:') continue;
     if (key && seen.has(key)) continue;
     const nameKey = normId(pickerNativeName(m));
     const modelNameKey = normId(m.model_name);
@@ -62,4 +65,19 @@ export function pickerNativeModels<M extends { model: string; config?: string; m
 /** The name the chat picker shows for an installed model: a custom build goes by the name its owner gave it. */
 export function pickerNativeName(m: { model: string; model_name?: string; custom?: boolean; display_name?: string }): string {
   return (m.custom === true && m.display_name) || m.model_name || m.model;
+}
+
+/** Never display an errored default as the active chat model: fall back to a ready instance. */
+export function pickerEffectiveInstance<I extends { id?: string; status?: string }>(
+  instances: readonly I[] | undefined | null,
+  defaultId: string | null | undefined,
+): { current: I | null; defaultFailed: boolean } {
+  const list = Array.isArray(instances) ? instances : [];
+  const usable = list.filter(i => Boolean(i) && i.status !== 'error');
+  const current = usable.find(i => i.id === defaultId)
+    ?? usable.find(i => i.status === 'ready')
+    ?? usable[0]
+    ?? null;
+  const defaultFailed = Boolean(defaultId && list.some(i => i && i.id === defaultId && i.status === 'error'));
+  return { current, defaultFailed };
 }

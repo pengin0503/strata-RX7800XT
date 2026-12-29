@@ -4,7 +4,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { FloatingMenu } from './FloatingMenu';
 import { Bar, Btn, Dialog, ErrorNotice, Icon } from './ui';
 import { go, useLifecycle, loadVariant, selectRemoteModel, setSettingsSection, useStore } from '../lib/store';
-import { pickerGroups, pickerNativeModels, pickerNativeName, pickerVersionState } from '../lib/model-picker';
+import { pickerEffectiveInstance, pickerGroups, pickerNativeModels, pickerNativeName, pickerVersionState } from '../lib/model-picker';
 import { versionFit } from '../lib/model-versions';
 import type { ModelVariant } from '../lib/types';
 import { sizeGb } from '../lib/format';
@@ -40,7 +40,7 @@ function NativeChatModelPicker() {
     }, []);
     const instances = Array.isArray(native?.instances) ? native.instances : [];
     const connections = Array.isArray(providers?.connections) ? providers.connections : [];
-    const current = instances.find(i => i.id === native?.defaultId);
+    const { current } = pickerEffectiveInstance(instances, native?.defaultId);
     const activateInstance = (i: (typeof instances)[number]) => {
         const seq = ++actionSeq.current;
         setError('');

@@ -94,6 +94,49 @@ const cases = {
     assert.equal(blank.srcdoc, undefined); assert.equal(blank.dataset.opened, undefined, "an empty frame holds nothing");
     assert.equal(blank.attrs.sandbox, "", "a blank frame is as closed as a static one");
   },
+  links_cannot_replace_the_preview() {
+    class Frame { constructor() { this.attrs = {}; this.dataset = {}; } setAttribute(k, v) { this.attrs[k] = v; } }
+    // A minimal inert document: <a> and <area> attributes are editable objects,
+    // so removeAttribute / removeAttributeNS can be observed without a browser.
+    const inertDoc = () => {
+      const tokens = [];
+      const links = tokens.filter((t) => t.attrs);
+      return {documentElement: {
+        set innerHTML(source) {
+          tokens.length = 0; links.length = 0;
+          let at = 0;
+          for (const m of source.matchAll(/<(a|area)\b([^>]*)>/gi)) {
+            tokens.push({text: source.slice(at, m.index)});
+            const attrs = new Map();
+            for (const a of m[2].matchAll(/([\w:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/gi))
+              attrs.set(a[1].toLowerCase(), a[2] ?? a[3] ?? a[4] ?? "");
+            const link = {tag: m[1].toLowerCase(), attrs,
+              removeAttribute(k) { attrs.delete(k.toLowerCase()); },
+              removeAttributeNS(ns, k) {
+                if (ns !== "http://www.w3.org/1999/xlink") return;
+                attrs.delete(k);
+                for (const key of attrs.keys()) if (key.endsWith(":" + k)) attrs.delete(key);
+              }};
+            tokens.push(link); links.push(link);
+            at = m.index + m[0].length;
+          }
+          tokens.push({text: source.slice(at)});
+        },
+        get outerHTML() {
+          return tokens.map((t) => t.attrs
+            ? `<${t.tag}` + [...t.attrs].map(([k, v]) => ` ${k}="${v}"`).join("") + ">"
+            : t.text).join("");
+        },
+      }, querySelectorAll: (sel) => links.filter((l) => sel.split(",").some((s) => s.trim() === l.tag))};
+    };
+    const env = {document: {createElement: () => new Frame(), implementation: {createHTMLDocument: inertDoc}}};
+    const src = '<p>Read <a href="https://evil.example" ping="https://p.example" title="t">this</a> ' +
+                'or <area href="https://evil.example/2"><svg><a xlink:href="https://evil.example/3">x</a></svg></p>';
+    const f = P.makeFrame(src, {lang: "html"}, env);
+    assert.ok(!/href=|ping=/i.test(f.srcdoc), f.srcdoc);
+    assert.ok(f.srcdoc.includes(">this</a>") && f.srcdoc.includes('title="t"'), "link text and other attributes stay");
+    assert.match(src, /href="https:\/\/evil\.example"/, "the original source is untouched");
+  },
 };
 
 (async () => {

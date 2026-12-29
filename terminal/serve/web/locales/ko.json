@@ -23,6 +23,7 @@
   "chat.newToastText": "이전 채팅은 왼쪽 목록에 있습니다.",
   "chat.projectionOff": "프로젝션 꺼짐",
   "chat.projectionOn": "프로젝션 켜짐",
+  "chat.rateNote": "채팅에 표시되는 속도에는 도구 응답을 기다리는 시간도 포함됩니다.",
   "chat.stopped": "중지됨",
   "chat.stoppedLower": "중지됨",
   "chat.tokens": {"other": "토큰 {n}개"},

@@ -56,6 +56,12 @@ class WebTable(unittest.TestCase):
         html = (WEB / "index.html").read_text(encoding="utf-8")
         self.assertRegex(html, r'<th class="num" id="req-hit"[^>]*>VRAM hit rate</th>')
 
+    def test_request_buttons_are_built_without_innerhtml(self):
+        src = (WEB / "monitor.js").read_text(encoding="utf-8")
+        self.assertNotIn("b.innerHTML", src, "a request id never goes through HTML parsing")
+        self.assertIn('row.append(span(""), span("tag"));', src)
+        self.assertIn('b.append(row, span("endpoint"), span("small"));', src)
+
 
 class AppTable(unittest.TestCase):
     def test_the_app_monitor_shows_the_column_only_with_a_reading(self):

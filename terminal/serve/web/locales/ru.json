@@ -23,6 +23,7 @@
   "chat.newToastText": "Прежний чат остался в списке слева.",
   "chat.projectionOff": "проекция выключена",
   "chat.projectionOn": "проекция включена",
+  "chat.rateNote": "При расчёте скорости в чате учитывается время ожидания инструментов.",
   "chat.stopped": "Остановлено",
   "chat.stoppedLower": "остановлено",
   "chat.tokens": {"one": "{n} токен", "few": "{n} токена", "many": "{n} токенов", "other": "{n} токена"},

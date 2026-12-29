@@ -23,6 +23,7 @@
   "chat.newToastText": "El chat anterior está en la lista de la izquierda.",
   "chat.projectionOff": "proyección desactivada",
   "chat.projectionOn": "proyección activada",
+  "chat.rateNote": "La velocidad del chat incluye el tiempo de espera de las herramientas.",
   "chat.stopped": "Detenida",
   "chat.stoppedLower": "detenida",
   "chat.tokens": {"one": "{n} token", "other": "{n} tokens"},

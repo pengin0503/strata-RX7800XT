@@ -6,9 +6,6 @@
 (function (root) {
   const escape = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
   const escaped = (s, i) => { let n = 0; while (i > 0 && s[--i] === "\\") n++; return n % 2 === 1; };
-  const FENCE_OPEN_RE = / {0,3}(`{3,}|~{3,})[^\n]*\n/y;
-  const TICKS_RE = /`+/y;
-
   // split(text) -> [{raw}, {source, display, raw}, {raw, incomplete: true}, ...]
   // \( \) and $x$ are inline, \[ \] and $$ $$ are display. Code (fences, `spans`), Markdown link targets and prices ($5 and
   // $10) are not math. A formula that is still being written (no closing delimiter yet) stays plain text.
@@ -16,22 +13,30 @@
     const parts = []; let start = 0, i = 0;
     const push = (end, math) => { if (start < i) parts.push({raw: text.slice(start, i)}); parts.push(math); start = i = end; };
     while (i < text.length) {
-      // Code takes precedence, including incomplete fences while streaming.
-      let fence = null;
       if (i === 0 || text[i - 1] === "\n") {
-        FENCE_OPEN_RE.lastIndex = i;
-        fence = FENCE_OPEN_RE.exec(text);
-      }
-      if (fence) {
-        const marker = fence[1][0], count = fence[1].length;
-        const endRe = new RegExp("^ {0,3}" + marker + "{" + count + ",}[ \\t]*(?:\\n|$)", "gm");
-        endRe.lastIndex = i + fence[0].length;
-        const end = endRe.exec(text);
-        i = end ? end.index + end[0].length : text.length; continue;
+        // List markers and quote prefixes belong to the container. Skip the
+        // entire fence, including an unfinished snippet, before scanning for $.
+        const line = text.slice(i);
+        const fence = line.match(/^([ \t>]*)(?:([-*+]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})[^\n]*\n/);
+        if (fence) {
+          const marker = fence[3], quotes = fence[1].split(">").length - 1;
+          const closing = /^([ \t>]*)(`{3,}|~{3,})[ \t]*\r?$/gm;
+          closing.lastIndex = i + fence[0].length;
+          i = text.length;
+          for (let end; (end = closing.exec(text)); ) {
+            if (end[2][0] !== marker[0] || end[2].length < marker.length || end[1].split(">").length - 1 !== quotes) continue;
+            if (!quotes && !fence[2] && fence[1].length <= 3 && end[1].length > 3) continue;
+            i = closing.lastIndex;
+            break;
+          }
+          continue;
+        }
+        // A dollar sign may be part of a reference destination.
+        const target = line.match(/^ {0,3}\[[^\[\]\n]+\]:[ \t]+https?:\/\/\S+[ \t]*(?:\r?\n|$)/i);
+        if (target) { i += target[0].length; continue; }
       }
       if (text[i] === "`" && !escaped(text, i)) {
-        TICKS_RE.lastIndex = i;
-        const ticks = TICKS_RE.exec(text)[0]; let end = text.indexOf(ticks, i + ticks.length);
+        const ticks = text.slice(i).match(/^`+/)[0]; let end = text.indexOf(ticks, i + ticks.length);
         while (end >= 0 && (text[end - 1] === "`" || text[end + ticks.length] === "`")) end = text.indexOf(ticks, end + ticks.length);
         i = end < 0 ? text.length : end + ticks.length; continue;
       }
@@ -124,27 +129,16 @@
   }
   // hydrate(container): draw the placeholders in a container. A formula drawn before is placed at once, so a streaming
   // answer that is rebuilt on every frame does not flicker back to source text.
-  function hydrateSlot(slot, isStillValid) {
-    const source = decodeURIComponent(slot.dataset.math), display = slot.dataset.display === "1";
-    const known = done.get(keyOf(source, display));
-    if (known && known.ok) { place(slot, known, root.tr); return; }
-    result(source, display).then((r) => {
-      if (!isStillValid(slot)) return;
-      place(slot, r, root.tr);
-    });
-  }
   function hydrate(container) {
     const generation = container._mathGeneration = (container._mathGeneration || 0) + 1;
     for (const slot of container.querySelectorAll("[data-math]")) {
-      hydrateSlot(slot, (s) => generation === container._mathGeneration && container.contains(s));
-    }
-  }
-  function hydrateNodes(nodes) {
-    const isConnected = (s) => s.isConnected;
-    for (const node of nodes) {
-      if (!node || node.nodeType !== 1) continue;
-      if (node.hasAttribute("data-math")) hydrateSlot(node, isConnected);
-      for (const slot of node.querySelectorAll("[data-math]")) hydrateSlot(slot, isConnected);
+      const source = decodeURIComponent(slot.dataset.math), display = slot.dataset.display === "1";
+      const known = done.get(keyOf(source, display));
+      if (known && known.ok) { place(slot, known, root.tr); continue; }
+      result(source, display).then((r) => {
+        if (generation !== container._mathGeneration || !container.contains(slot)) return;
+        place(slot, r, root.tr);
+      });
     }
   }
   function script(url) {
@@ -156,7 +150,7 @@
       document.head.append(s);
     });
   }
-  const api = {split, markdown, hydrate, hydrateNodes, reset, script, result};
+  const api = {split, markdown, hydrate, reset, script, result};
   root.StrataMath = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

@@ -26,6 +26,7 @@
   "chat.newToastText": "The one you were in is in the list on the left.",
   "chat.projectionOff": "projection off",
   "chat.projectionOn": "projection on",
+  "chat.rateNote": "The rate in Chat includes time waiting for tools.",
   "chat.stopped": "Stopped",
   "chat.stoppedLower": "stopped",
   "chat.tokens": {

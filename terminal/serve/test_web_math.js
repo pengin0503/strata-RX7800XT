@@ -36,6 +36,10 @@ const cases = {
     assert.deepEqual(sources("```js\nlet a = '$x$'\n```\n$z$"), [["z", false]], "a closed fence ends");
     assert.deepEqual(sources("~~~\n\\(a\\)\n~~~"), [], "tilde fences too");
     assert.deepEqual(sources("[x](https://example.com/$a$/b) $c$"), [["c", false]], "a link target is not math");
+    assert.deepEqual(sources("1. ```py\n   $x$\n   ```\n$y$"), [["y", false]], "a list's fenced code is not math");
+    assert.deepEqual(sources("> ```\n> $$a$$\n> ```\n$b$"), [["b", false]], "a quoted fenced code is not math");
+    assert.deepEqual(sources("[ref]: https://example.com/$a$/path\n$b$"), [["b", false]], "a reference destination is not math");
+    assert.equal(math.hydrateNodes, undefined, "the superseded node hydrator is gone");
   },
   split_streaming() {
     const parts = split("see $$x^2 + ");

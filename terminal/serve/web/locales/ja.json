@@ -23,6 +23,7 @@
   "chat.newToastText": "前のチャットは左の一覧にあります。",
   "chat.projectionOff": "プロジェクションオフ",
   "chat.projectionOn": "プロジェクションオン",
+  "chat.rateNote": "チャットに表示される速度には、ツールの応答を待つ時間も含まれます。",
   "chat.stopped": "停止しました",
   "chat.stoppedLower": "停止",
   "chat.tokens": {"other": "{n} トークン"},

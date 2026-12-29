@@ -23,6 +23,7 @@
   "chat.newToastText": "Celle où vous étiez est dans la liste à gauche.",
   "chat.projectionOff": "projection désactivée",
   "chat.projectionOn": "projection activée",
+  "chat.rateNote": "Le débit affiché dans la conversation inclut le temps d’attente des outils.",
   "chat.stopped": "Arrêtée",
   "chat.stoppedLower": "arrêtée",
   "chat.tokens": {"one": "{n} token", "other": "{n} tokens"},

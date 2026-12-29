@@ -500,8 +500,8 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
       <div className="native-progress__row">
         <span className="native-progress__ring" aria-hidden="true"/>
         <div className="native-progress__text">
-          <p className="native-progress__step" title={operation.modelPath}>{operation.modelPath.split('/').pop()}</p>
-          <p className="native-progress__numbers"><span role="status">{phase}</span> · {elapsed} 秒経過</p>
+          <p className="native-progress__step" role="status" aria-live="polite" title={operation.modelPath}>{operation.modelPath.split('/').pop()}<span className="sr-only">{phase ? ` · ${phase}` : ''}</span></p>
+          <p className="native-progress__numbers" aria-live="off">{phase} · {elapsed} 秒経過</p>
         </div>
         {cancellable && <Btn size="sm" onClick={() => void handleStop(cancellable)}>キャンセル</Btn>}
       </div>

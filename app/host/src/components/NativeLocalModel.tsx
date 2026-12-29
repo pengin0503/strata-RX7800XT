@@ -516,7 +516,7 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
        {presetBusy ? '保存中…' : 'RX 7800 XT 最適化設定を保存'}
       </Btn>
      </div>
-     {presetNotice ? <p className="xs" style={{ margin: 0, color: 'var(--st-ok, #34c759)' }}>{presetNotice}</p> : null}
+     {presetNotice ? <p className="xs local-preset-notice" role="status">{presetNotice}</p> : null}
     </details>}
     {tr(checked ? <section className="st-card native-choice">{tr(usable ? <>
       <h2 className="h3">{tr(selection?.family_title ?? family?.title ?? 'Model found')}{tr(isCustom ? <> <span className="version-tag">{tr("Custom")}</span></> : null)}</h2>

@@ -57,6 +57,7 @@
 }
 .local-live .glimmer-readings > div:first-child:nth-last-child(3) dd { margin: 0; }
 .local-live .local-line strong { color: var(--st-accent-text); }
+.local-preset-notice { margin: 0; color: var(--st-accent-text); }
 .local-failure { padding: 14px; border-radius: 10px; background: color-mix(in srgb, currentColor 5%, transparent); overflow-wrap: anywhere; }
 .local-failure pre { white-space: pre-wrap; font-size: 12px; max-height: 16em; overflow: auto; }
 @media(max-width: 900px) {

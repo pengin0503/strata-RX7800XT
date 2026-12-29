@@ -26,6 +26,7 @@
 #include "strata/core/residency_trim.hpp"
 #include "strata/core/kfd_settle.hpp"
 #include "strata/core/kfd_quiet.hpp"
+#include "strata/core/hip_preempt_verify.hpp"
 #include "strata/core/kpack_path.hpp"
 #include "strata/core/volta_forever.hpp"
 #include "strata/core/device_error_exit.hpp"
@@ -10623,6 +10624,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: the profile fill asks for %lld pairs ahead (STRATA_FILL_AHEAD)\n",
                          (long long) fill_ahead);
         }
+        // A14 (rocm-systems#16406): record KFD eviction counter before startup profile fill.
+        const auto fill_preempt_mode = strata::core::hip_preempt::configured_mode();
+        const auto fill_preempt_before = strata::core::hip_preempt::sample_counter(fill_preempt_mode);
         const auto fill_t0 = std::chrono::steady_clock::now();
         uint64_t fill_bytes = 0;
         if (nib::any_on()) {   // STRATA_EXPERT_NIBBLE: the converted layers' pairs go through the 4-bit fill instead
@@ -10662,6 +10666,46 @@ int main(int argc, char** argv) {
             return 1;
         }
         const double fill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_t0).count();
+        // A14 (rocm-systems#16406): if KFD paused GPU queues during startup fill (or STRATA_HIP_PREEMPT_VERIFY=force),
+        // read back every filled slot and repair any copy truncated by ROCm preemption.
+        if (prefilled > 0) {
+            const auto fill_preempt_after = strata::core::hip_preempt::sample_counter(fill_preempt_mode);
+            if (strata::core::hip_preempt::should_verify(fill_preempt_before, fill_preempt_after, fill_preempt_mode)) {
+                std::vector<std::pair<int64_t, int64_t>> check_pairs;
+                check_pairs.reserve((size_t) prefilled);
+                for (int64_t i = 0; i < want; ++i) {
+                    const int64_t fl = profile[(size_t) i].first, fe = profile[(size_t) i].second;
+                    if (nib::layer(fl).on) continue;
+                    const int32_t sl = xcache.slot_of(fl, fe);
+                    if (sl != strata::core::kNotResident) check_pairs.emplace_back(fl, fe);
+                }
+                const auto pstats = strata::core::hip_preempt::verify_and_repair(
+                    check_pairs.begin(), check_pairs.end(),
+                    [&](const std::pair<int64_t, int64_t>& pr, std::string& verr) -> bool {
+                        const int32_t sl = xcache.slot_of(pr.first, pr.second);
+                        const uint8_t* b = srcp->blob_stable(pr.first, pr.second);
+                        const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(pr.first);
+                        return b == nullptr || xcache.verify_slot(sl, b, verr, eb);
+                    },
+                    [&](const std::pair<int64_t, int64_t>& pr, std::string& rerr) -> bool {
+                        const int32_t sl = xcache.slot_of(pr.first, pr.second);
+                        const uint8_t* b = srcp->blob_stable(pr.first, pr.second);
+                        const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(pr.first);
+                        return b != nullptr && xcache.fill_slot_blocking(sl, b, rerr, eb);
+                    });
+                std::fprintf(stderr,
+                             "strata: HIP preemption guard (rocm-systems#16406): startup fill KFD evicted_ms +%lld ms; "
+                             "verified %lld slots, corrupted=%lld, repaired=%lld, failed=%lld\n",
+                             (long long) strata::core::hip_preempt::evicted_delta_ms(fill_preempt_before, fill_preempt_after),
+                             (long long) pstats.checked, (long long) pstats.corrupted,
+                             (long long) pstats.repaired, (long long) pstats.failed);
+                if (pstats.failed > 0) {
+                    std::fprintf(stderr, "strata generate: HIP preemption guard could not repair %lld corrupted slots\n",
+                                 (long long) pstats.failed);
+                    return 1;
+                }
+            }
+        }
         // **AND ONE SLOT IS READ BACK AND COMPARED.**  A residency table that is right about indices and wrong
         // about bytes produces a plausible token, which is this project's most expensive failure mode; the
         // cache's own `verify_slot` is the check and it costs one 1.38 MB D2H at startup.
@@ -11937,6 +11981,52 @@ int main(int argc, char** argv) {
             drive.d.res_dirty = false;
             drive.d.res_dirty_idx.clear();
         });
+    };
+    // A14 (rocm-systems#16406): verify & repair swapped slots whenever KFD preempted the GPU while transfers ran.
+    const auto preempt_mode = strata::core::hip_preempt::configured_mode();
+    auto preempt_last = strata::core::hip_preempt::sample_counter(preempt_mode);
+    auto preempt_verify_pending = [&](const std::vector<std::pair<int32_t, int32_t>>& pend, const char* where) {
+        if (preempt_mode == strata::core::hip_preempt::Mode::Off) return;
+        const auto now_r = strata::core::hip_preempt::sample_counter(preempt_mode);
+        if (strata::core::hip_preempt::should_verify(preempt_last, now_r, preempt_mode)) {
+            const auto pstats = strata::core::hip_preempt::verify_and_repair(
+                pend.begin(), pend.end(),
+                [&](const std::pair<int32_t, int32_t>& pr, std::string& verr) -> bool {
+                    const int64_t l = (int64_t) pr.first / g.n_expert;
+                    const int64_t e = (int64_t) pr.first % g.n_expert;
+                    const int st_id = multi_gpu ? stage_of(l) : 0;
+                    const uint8_t* b = srcp->blob_stable(l, e);
+                    if (b == nullptr) return true;
+                    const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+                    if (st_id > 0) {
+                        const strata::core::OnDevice on(stages[(size_t) st_id - 1]->dev);
+                        return stages[(size_t) st_id - 1]->cache.verify_slot(pr.second, b, verr, eb);
+                    }
+                    return xcache.verify_slot(pr.second, b, verr, eb);
+                },
+                [&](const std::pair<int32_t, int32_t>& pr, std::string& rerr) -> bool {
+                    const int64_t l = (int64_t) pr.first / g.n_expert;
+                    const int64_t e = (int64_t) pr.first % g.n_expert;
+                    const int st_id = multi_gpu ? stage_of(l) : 0;
+                    const uint8_t* b = srcp->blob_stable(l, e);
+                    if (b == nullptr) return false;
+                    const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+                    if (st_id > 0) {
+                        const strata::core::OnDevice on(stages[(size_t) st_id - 1]->dev);
+                        return stages[(size_t) st_id - 1]->cache.fill_slot_blocking(pr.second, b, rerr, eb);
+                    }
+                    return xcache.fill_slot_blocking(pr.second, b, rerr, eb);
+                });
+            if (pstats.corrupted > 0 || preempt_mode == strata::core::hip_preempt::Mode::Force) {
+                std::fprintf(stderr,
+                             "strata: HIP preemption guard (rocm-systems#16406): %s KFD evicted_ms +%lld ms; "
+                             "verified %lld slots, corrupted=%lld, repaired=%lld, failed=%lld\n",
+                             where, (long long) strata::core::hip_preempt::evicted_delta_ms(preempt_last, now_r),
+                             (long long) pstats.checked, (long long) pstats.corrupted,
+                             (long long) pstats.repaired, (long long) pstats.failed);
+            }
+        }
+        if (now_r.kind == strata::core::kfd_settle::Reading::Ok) preempt_last = now_r;
     };
     int32_t* d_res = nullptr;
     int32_t* d_hit_count = nullptr;
@@ -16643,8 +16733,11 @@ int main(int argc, char** argv) {
         };
         auto apply_pending = [&](bool wait) -> bool {
             if (peer.valid() && !peer.apply_pending(wait)) return false;
-            if (!pending.empty() && !finish_swaps(refill_state(wait), pending, pending_age, pin_live, res_upload))
-                return false;
+            if (!pending.empty()) {
+                const auto state = refill_state(wait);
+                if (state == tier::Landing::ready) preempt_verify_pending(pending, "serve swap");
+                if (!finish_swaps(state, pending, pending_age, pin_live, res_upload)) return false;
+            }
             if (pending.empty() && !(peer.valid() && peer.has_pending())) {
                 agate.active.store(false, std::memory_order_release);
                 aflipped = false;
@@ -24143,7 +24236,9 @@ int main(int argc, char** argv) {
                         return state != tier::Landing::failed;
                     }
                     if (pending.empty()) return true;
-                    return tier::finish_pending(refill_state(false), pending, host_res, [&] {
+                    const auto state = refill_state(false);
+                    if (state == tier::Landing::ready) preempt_verify_pending(pending, "pipeline swap");
+                    return tier::finish_pending(state, pending, host_res, [&] {
                         return tier_ok(res_upload(), "pipeline residency upload") && stage_record(exch_ev);
                     }, [&] {
                         for (const auto& pr : pending) pl_landed.push_back(pr.first);
@@ -26918,6 +27013,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, state == tier::Landing::pending
                              ? "strata: PENDING not landed, %zu stay non-resident this window\n"
                              : "strata: PENDING landed, %zu experts become resident\n", pending.size());
+            if (state == tier::Landing::ready) preempt_verify_pending(pending, "swap");
             return finish_swaps(state, pending, pending_age, pin_live, [&]() -> cudaError_t {
                 return d_res != nullptr ? res_put(d_res) : cudaSuccess;
             });

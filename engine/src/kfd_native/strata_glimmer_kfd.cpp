@@ -16,6 +16,7 @@
 #include "kfd_http_server.hpp"
 #include "kfd_batch.hpp"
 #include "kfd_chat_park.hpp"
+#include "kfd_compressed_rollback.hpp"
 
 #include "glimmer_config.hpp"
 #include "glimmer_dflash2_adaptive_width.hpp"
@@ -630,6 +631,9 @@ int main(int argc, char** argv) {
     const char* hetero_kv_env = std::getenv("STRATA_KFD_HETERO_CODEC_KV_ESTIMATE");
     const bool enable_hetero_codec_kv_estimate =
         hetero_kv_env != nullptr && std::string_view(hetero_kv_env) == "1";
+    const char* rollback_env = std::getenv("STRATA_KFD_COMPRESSED_ROLLBACK");
+    const bool enable_compressed_rollback =
+        rollback_env != nullptr && std::string_view(rollback_env) == "1";
     bool disable_head_screen = false;
     int32_t hs_hot         = 16;
     uint32_t v16_sk_down   = 4u;
@@ -4036,6 +4040,11 @@ int main(int argc, char** argv) {
                               static_cast<size_t>(draft_ring.window),
                               static_cast<size_t>(draft_ring.capacity)};
         ParkedChat parked;
+        // Port 44 host-side guard/planner only (default OFF). No snapshot is
+        // armed by this slice, so ON is behavior-identical to OFF until the
+        // remaining kernel part lands.
+        CompressedRollbackState rollback_state{};
+        rollback_state.enabled = enable_compressed_rollback;
         const auto& draft_kv = df2_engine.context_kv();
         uint64_t park_limit = keep_swa && !hetero_on
             ? std::min<uint64_t>(uint64_t{*park_mib} << 20, kv_slab->size + draft_kv.size) : 0;
@@ -4171,7 +4180,12 @@ int main(int argc, char** argv) {
                 static_cast<size_t>(ctx_len) - req_ids.size() - lin_reserve);
             const int32_t eff_max_tokens = std::clamp(req_max_tokens, 1, std::max(1, avail_gen));
 
-            auto decision = retained.plan(prefix_cache, req_ids, kv2b_cold_blocks);
+            // KERNEL PART REMAINING (port 44): arm rollback_state.snapshot from
+            // the ordered same-CQ 832 KiB copy before the next cold eviction,
+            // and restore the 64 FP16 rows before committing a qualified edit.
+            // Owner binding (series/model/codec/ring generation) lands with it.
+            auto decision = rollback_state.plan(retained, prefix_cache, req_ids,
+                                                kv2b_cold_blocks, /*owner=*/0);
             double park_ms = 0;
             if (park_limit) {
                 const auto start = std::chrono::steady_clock::now();

@@ -15,6 +15,7 @@
 #include "kfd_batch.hpp"
 #include "kfd_serve_prefix.hpp"
 #include "kfd_chat_park.hpp"
+#include "kfd_compressed_rollback.hpp"
 #include "kfd_model_contract.hpp"
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_sdma_pipeline.hpp"
@@ -29,6 +30,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -2742,6 +2744,224 @@ void test_port46_hetero_codec_kv_estimate() {
     KFD_CHECK(screen_before.use_head_screen && screen_before.plan.split_blocks == 20u);
     KFD_CHECK(!screen_after.use_head_screen && screen_after.plan.split_blocks == 20u);
 }
+
+// Experimental port 44 (default OFF): host-side guard/planner for one-time
+// qualification of the last 64 FP16 Global KV rows across a compression
+// boundary edit. KERNEL PART REMAINING: ordered same-CQ 832 KiB VRAM
+// copy/restore and generation invalidation.
+// Docs: docs/research/RX7800XT_GLIMMER_PORTS_36_47.md#p44 (:126-137, :231-232)
+void test_port44_compressed_rollback_guard() {
+    using Layout = kv2bit::GlobalKvPool2BitLayout;
+    using Cache = strata::glimmer::serve_prefix::PrefixKvCacheState;
+    using Decision = strata::glimmer::serve_prefix::PrefixReuseDecision;
+    constexpr uint64_t kOwner = 0x474C494D4D4552ull;
+    constexpr uint64_t kGen = 7ull;
+
+    auto make_cache = [](size_t end, uint64_t gen) -> Cache {
+        Cache c;
+        c.cached_tokens.resize(end);
+        for (size_t i = 0; i < end; ++i) c.cached_tokens[i] = static_cast<int32_t>(i);
+        c.swa_window = 2048;
+        c.has_q8_global_kv = true;
+        c.cache_generation = gen;
+        return c;
+    };
+    auto make_prompt = [](const Cache& c, size_t lcp) {
+        std::vector<int32_t> p(c.cached_tokens.begin(), c.cached_tokens.begin() +
+                                                           static_cast<std::ptrdiff_t>(lcp));
+        for (size_t i = lcp; i < c.cached_tokens.size(); ++i) {
+            p.push_back(-1000000 - static_cast<int32_t>(i));
+        }
+        return p;
+    };
+    auto make_live = [](const Cache& c) {
+        LiveSwaReuse live{2112u, 0u, 0u};
+        live.record(c, 0u, c.cached_tokens.size(), c.cached_tokens.size());
+        return live;
+    };
+    auto armed_snapshot = [](size_t saved_end, uint64_t gen) {
+        CompressedRollbackSnapshot s{};
+        s.saved_end = saved_end;
+        s.valid_rows = CompressedRollbackSnapshot::kMaxRows;
+        s.physical_end = saved_end;
+        s.blocks_at_save = Layout::blocks_for(static_cast<uint32_t>(saved_end)) - 1u;
+        s.owner = kOwner;
+        s.cache_generation = gen;
+        s.armed = true;
+        return s;
+    };
+    auto same_decision = [](const Decision& a, const Decision& b) {
+        return a.reuse_len == b.reuse_len && a.prefill_len == b.prefill_len &&
+               a.lcp == b.lcp && a.hit == b.hit &&
+               a.invalidated_by_lora == b.invalidated_by_lora &&
+               a.invalidated_by_swa_wrap == b.invalidated_by_swa_wrap &&
+               a.swa_wrapped == b.swa_wrapped &&
+               a.expected_lora_epoch == b.expected_lora_epoch &&
+               a.cache_generation == b.cache_generation &&
+               std::string_view(a.reason) == std::string_view(b.reason);
+    };
+
+    static_assert(CompressedRollbackSnapshot::kMaxRows == 64u);
+    static_assert(Layout::blocks_for(38400u) == 567u && Layout::blocks_for(38401u) == 568u);
+    static_assert(Layout::blocks_for(38464u) == 568u && Layout::blocks_for(38465u) == 569u);
+    {
+        CompressedRollbackSnapshot s{};
+        KFD_CHECK(s.window_start() == 0u);
+        s.saved_end = 10u; s.valid_rows = 64u;
+        KFD_CHECK(s.window_start() == 0u);
+        s.saved_end = 38401u; s.valid_rows = 65u; // clamped to 64
+        KFD_CHECK(s.window_start() == 38337u);
+    }
+
+    // OFF path identity and ON-path complement over the design-doc 256 CPU
+    // cases (ends 2,177 / 4,097 / 38,401 / 65,537 x edit distances 1..64).
+    constexpr size_t kEnds[] = {2177u, 4097u, 38401u, 65537u};
+    CompressedRollbackState off{};
+    off.enabled = false;
+    CompressedRollbackState on_unarmed{};
+    on_unarmed.enabled = true; // runtime state of this host-only slice
+    for (size_t end : kEnds) {
+        const auto cache = make_cache(end, kGen);
+        const auto live = make_live(cache);
+        const auto evicted = Layout::blocks_for(static_cast<uint32_t>(end));
+        const auto snap = armed_snapshot(end, kGen);
+        CompressedRollbackState on_armed{};
+        on_armed.enabled = true;
+        on_armed.snapshot = snap;
+        for (size_t t = 1; t <= 64; ++t) {
+            const size_t lcp = end - t;
+            const auto prompt = make_prompt(cache, lcp);
+            const auto base = live.plan(cache, prompt, evicted);
+            const auto r_off = off.plan(live, cache, prompt, evicted, kOwner);
+            const auto r_unarmed = on_unarmed.plan(live, cache, prompt, evicted, kOwner);
+            KFD_CHECK(same_decision(r_off, base));
+            KFD_CHECK(same_decision(r_unarmed, base));
+            const auto chk = check_compressed_rollback(snap, cache.cached_tokens.size(),
+                                                       base.lcp, evicted, kGen, kOwner);
+            const auto r_armed = on_armed.plan(live, cache, prompt, evicted, kOwner);
+            if (base.hit) {
+                KFD_CHECK(chk.status != RollbackStatus::Eligible);
+                KFD_CHECK(same_decision(r_armed, base));
+            } else if (chk.status == RollbackStatus::Eligible) {
+                KFD_CHECK(base.invalidated_by_swa_wrap);
+                KFD_CHECK(r_armed.hit && !r_armed.invalidated_by_swa_wrap);
+                KFD_CHECK(r_armed.reuse_len == std::min(base.lcp, prompt.size() - 1u));
+                KFD_CHECK(r_armed.prefill_len == prompt.size() - r_armed.reuse_len);
+                KFD_CHECK(std::string_view(r_armed.reason) == "compressed_rollback_candidate");
+            } else {
+                KFD_CHECK(same_decision(r_armed, base));
+            }
+        }
+    }
+
+    // Design-doc section 44 boundary distribution: saved_end 38,401..38,464
+    // x edit distance 1..64 = 4,096 cases. For each t, baseline misses and
+    // armed rollback eligibility must both count exactly t-1 positions,
+    // with zero overlap (their union covers all 4,096 cases).
+    size_t total_base_hits = 0, total_rollback_hits = 0, total_overlap = 0;
+    for (size_t t = 1; t <= 64; ++t) {
+        size_t base_misses = 0, rollback_hits = 0;
+        for (size_t saved_end = 38401u; saved_end <= 38464u; ++saved_end) {
+            const auto cache = make_cache(saved_end, kGen);
+            const auto live = make_live(cache);
+            const auto evicted = Layout::blocks_for(static_cast<uint32_t>(saved_end));
+            KFD_CHECK(evicted == 568u);
+            const auto prompt = make_prompt(cache, saved_end - t);
+            const auto snap = armed_snapshot(saved_end, kGen);
+            CompressedRollbackState on_armed{};
+            on_armed.enabled = true;
+            on_armed.snapshot = snap;
+            const auto base = live.plan(cache, prompt, evicted);
+            const auto r_off = off.plan(live, cache, prompt, evicted, kOwner);
+            const auto r_unarmed = on_unarmed.plan(live, cache, prompt, evicted, kOwner);
+            const auto chk = check_compressed_rollback(snap, saved_end, base.lcp,
+                                                       evicted, kGen, kOwner);
+            const auto r_armed = on_armed.plan(live, cache, prompt, evicted, kOwner);
+            KFD_CHECK(same_decision(r_off, base));
+            KFD_CHECK(same_decision(r_unarmed, base));
+            KFD_CHECK(chk.edit_rows == t);
+            KFD_CHECK(chk.keep == saved_end - t);
+            if (!base.hit) ++base_misses;
+            if (chk.status == RollbackStatus::Eligible) {
+                ++rollback_hits;
+                KFD_CHECK(r_armed.hit && !r_armed.invalidated_by_swa_wrap);
+                KFD_CHECK(r_armed.reuse_len == saved_end - t);
+                KFD_CHECK(r_armed.prefill_len == t);
+                KFD_CHECK(std::string_view(r_armed.reason) == "compressed_rollback_candidate");
+            } else {
+                KFD_CHECK(same_decision(r_armed, base));
+            }
+            if (base.hit && std::string_view(r_armed.reason) == "compressed_rollback_candidate")
+                ++total_overlap;
+            total_base_hits += base.hit ? 1u : 0u;
+            total_rollback_hits += (chk.status == RollbackStatus::Eligible) ? 1u : 0u;
+        }
+        KFD_CHECK(base_misses == t - 1u);
+        KFD_CHECK(rollback_hits == t - 1u);
+    }
+    KFD_CHECK(total_base_hits + total_rollback_hits == 4096u);
+    KFD_CHECK(total_overlap == 0u);
+
+    // Guard rejections: every condition must fall back to the exact base plan.
+    {
+        constexpr size_t end = 38401u;
+        const auto cache = make_cache(end, kGen);
+        const auto live = make_live(cache);
+        const auto evicted = Layout::blocks_for(static_cast<uint32_t>(end));
+        const auto prompt = make_prompt(cache, end - 2u); // baseline miss (568 vs 567)
+        const auto base = live.plan(cache, prompt, evicted);
+        KFD_CHECK(!base.hit && base.invalidated_by_swa_wrap);
+        const auto good = armed_snapshot(end, kGen);
+        KFD_CHECK(check_compressed_rollback(good, end, end - 2u, evicted, kGen, kOwner).status ==
+                  RollbackStatus::Eligible);
+
+        auto run_rejected = [&](const CompressedRollbackSnapshot& snap, uint64_t gen,
+                                uint64_t owner, RollbackStatus expected) {
+            CompressedRollbackState s{};
+            s.enabled = true;
+            s.snapshot = snap;
+            auto cache_g = cache;
+            cache_g.cache_generation = gen;
+            const auto live_g = make_live(cache_g);
+            const auto base_g = live_g.plan(cache_g, prompt, evicted);
+            KFD_CHECK(check_compressed_rollback(snap, end, base_g.lcp, evicted, gen, owner).status ==
+                      expected);
+            KFD_CHECK(same_decision(s.plan(live_g, cache_g, prompt, evicted, owner), base_g));
+        };
+        CompressedRollbackSnapshot s = good;
+        s.armed = false;
+        run_rejected(s, kGen, kOwner, RollbackStatus::NotArmed);
+        s = good; run_rejected(s, kGen, kOwner + 1u, RollbackStatus::OwnerMismatch);
+        s = good; run_rejected(s, kGen + 1u, kOwner, RollbackStatus::GenerationMismatch);
+        s = good; s.physical_end = end + 1u;
+        run_rejected(s, kGen, kOwner, RollbackStatus::WriteTailMismatch);
+        s = good; s.blocks_at_save = 566u;
+        run_rejected(s, kGen, kOwner, RollbackStatus::BlocksMismatch);
+        s = good; s.saved_end = 2112u; s.blocks_at_save = 0u;
+        run_rejected(s, kGen, kOwner, RollbackStatus::OutsideCompressedRange);
+        s = good; s.valid_rows = 0u;
+        run_rejected(s, kGen, kOwner, RollbackStatus::OutsideCompressedRange);
+        s = good; s.valid_rows = 65u;
+        run_rejected(s, kGen, kOwner, RollbackStatus::OutsideCompressedRange);
+        s = good; s.valid_rows = 1u; // edit_rows=2 exceeds retained window
+        run_rejected(s, kGen, kOwner, RollbackStatus::EditOutOfWindow);
+        s = good; s.saved_end = end + 64u; s.physical_end = end + 64u;
+        s.blocks_at_save = Layout::blocks_for(static_cast<uint32_t>(end + 64u)) - 1u;
+        run_rejected(s, kGen, kOwner, RollbackStatus::OutsideCompressedRange);
+        KFD_CHECK(check_compressed_rollback(good, end, end, evicted, kGen, kOwner).status ==
+                  RollbackStatus::EditOutOfWindow); // no edit inside window
+        KFD_CHECK(check_compressed_rollback(good,
+                                            static_cast<size_t>(kv2bit::OskarKivi2BitConfig::kMaxCtx) + 1u,
+                                            end - 2u, evicted, kGen, kOwner).status ==
+                  RollbackStatus::OutsideCompressedRange);
+        KFD_CHECK(check_compressed_rollback(good, 2112u, 2000u, 0u, kGen, kOwner).status ==
+                  RollbackStatus::OutsideCompressedRange);
+        KFD_CHECK(check_compressed_rollback(good, end + 1u, end - 2u, 569u, kGen, kOwner).status ==
+                  RollbackStatus::WriteTailMismatch);
+        KFD_CHECK(check_compressed_rollback(good, end, end - 2u, 569u, kGen, kOwner).status ==
+                  RollbackStatus::BlocksMismatch);
+    }
+}
 } // namespace
 
 int main() {
@@ -2779,6 +2999,7 @@ int main() {
     test_df2_weight_layout();
     test_port36_single_shot_fp16_budget();
     test_port46_hetero_codec_kv_estimate();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (34/34, 0 HIP, 0 ROCr)\n";
+    test_port44_compressed_rollback_guard();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (35/35, 0 HIP, 0 ROCr)\n";
     return 0;
 }

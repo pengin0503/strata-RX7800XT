@@ -32,6 +32,35 @@ inline constexpr uint64_t kRepackStreamBytes = 2ull * kRepackStreamSlotBytes;
     return setting != nullptr && std::string_view(setting) == "1";
 }
 
+// Default-OFF load-time experiment paired with STRATA_KFD_STREAM_REPACK=1:
+// write each streaming repack chunk straight into the CPU-mapped VRAM slot
+// (Resizable BAR) instead of copying into GTT staging and issuing SDMA.
+// The repack kernel still reads the same final VRAM slot and writes the final
+// weight slab, so results are byte-identical when the writes are visible.
+[[nodiscard]] inline bool direct_vram_load_enabled(const char* setting) noexcept {
+    return setting != nullptr && std::string_view(setting) == "1";
+}
+
+// Direct VRAM writes only target the streaming repack slots; without the
+// stream path there is no CPU-mapped slot to write into.
+[[nodiscard]] constexpr bool direct_vram_load_active(bool requested,
+                                                     bool stream_repack) noexcept {
+    return requested && stream_repack;
+}
+
+// Publish host writes into a CPU-mapped VRAM range before a GPU dispatch.
+// sfence drains x86 write-combining buffers; the ordering fence and volatile
+// probe mirror the StaticIB publication sequence in the runtime.
+inline void flush_cpu_vram_writes(const void* addr) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    __builtin_ia32_sfence();
+#endif
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (addr != nullptr) {
+        (void)*static_cast<const volatile uint8_t*>(addr);
+    }
+}
+
 constexpr uint32_t repack_batch_rows_cap(uint64_t bytes, uint32_t rows,
                                          uint64_t limit) noexcept {
     if (!bytes || !rows || rows % 16 || bytes % rows || !limit) return 0;

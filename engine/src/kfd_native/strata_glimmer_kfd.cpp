@@ -663,6 +663,8 @@ int main(int argc, char** argv) {
         gguf_mmap_parse_env != nullptr && std::string_view(gguf_mmap_parse_env) == "1";
     const bool enable_stream_repack =
         repack_stream_enabled(std::getenv("STRATA_KFD_STREAM_REPACK"));
+    const bool enable_direct_vram_load =
+        direct_vram_load_enabled(std::getenv("STRATA_KFD_DIRECT_VRAM_LOAD"));
     const bool zero_init = !skip_zero_alloc_enabled(std::getenv("STRATA_KFD_SKIP_ZERO_ALLOC"));
     bool disable_head_screen = false;
     int32_t hs_hot         = 16;
@@ -824,6 +826,24 @@ int main(int argc, char** argv) {
     std::cerr << "[SKIP] Built without Linux KFD ioctl headers (CPU-only CI build)\n";
     return 0;
 #else
+
+    // Experimental load-time paths (default OFF):
+    //   STRATA_KFD_STREAM_REPACK=1 streams each repacked matrix through two
+    //   small VRAM slots and lets the tile-SOA kernel write the final slab.
+    //   STRATA_KFD_DIRECT_VRAM_LOAD=1 additionally writes those slots from the
+    //   host directly through the CPU mapping (ReBAR), skipping GTT staging
+    //   and SDMA for the same bytes. It requires the streaming repack path.
+    const bool stream_repack = enable_stream_repack && !skip_repack;
+    const bool direct_vram_load =
+        direct_vram_load_active(enable_direct_vram_load, stream_repack);
+    if (enable_stream_repack && !stream_repack) {
+        std::cerr << "[WARN] STRATA_KFD_STREAM_REPACK=1 not used with --skip-repack;"
+                  << " using the default load path\n";
+    }
+    if (enable_direct_vram_load && !direct_vram_load) {
+        std::cerr << "[WARN] STRATA_KFD_DIRECT_VRAM_LOAD=1 requires STRATA_KFD_STREAM_REPACK=1;"
+                  << " using the default upload path\n";
+    }
 
     const auto park_mib = chat_park_mib(serve_mode ? std::getenv("STRATA_KFD_CHAT_CACHE_MIB") : nullptr);
     if (!park_mib) {
@@ -1210,9 +1230,27 @@ int main(int argc, char** argv) {
         [&](uint32_t target_seq) noexcept { return spin_wait_gtt_seq(&slot->seq_ctx_done, target_seq, 50'000'000u); },
         &sdma_stats);
 
+    uint64_t direct_load_bytes = 0;
     // Upload token_embd.weight (IQ3_S, ~551 MiB) to GPU VRAM via pipelined SDMA v6
-    auto tok_embd_buf = drv.alloc_buffer(MemoryDomain::VramData, embd_tv->byte_size, false);
-    if (!tok_embd_buf || !staging.upload_tensor(embd_tv->host_ptr, tok_embd_buf->gpu_va, embd_tv->byte_size)) {
+    // (or directly into the CPU-mapped BO when STRATA_KFD_DIRECT_VRAM_LOAD=1).
+    auto tok_embd_buf = drv.alloc_buffer(MemoryDomain::VramData, embd_tv->byte_size,
+                                         direct_vram_load, abi::kGpuPageSize, false,
+                                         direct_vram_load ? false : zero_init);
+    if (!tok_embd_buf) {
+        std::cerr << "[FAIL] token_embd VRAM alloc/SDMA upload failed\n";
+        return 1;
+    }
+    if (direct_vram_load) {
+        if (tok_embd_buf->host_ptr == nullptr) {
+            std::cerr << "[FAIL] token_embd direct VRAM mapping unavailable\n";
+            return 1;
+        }
+        std::memcpy(tok_embd_buf->host_ptr, embd_tv->host_ptr,
+                    static_cast<size_t>(embd_tv->byte_size));
+        flush_cpu_vram_writes(tok_embd_buf->host_ptr);
+        direct_load_bytes += embd_tv->byte_size;
+    } else if (!staging.upload_tensor(embd_tv->host_ptr, tok_embd_buf->gpu_va,
+                                      embd_tv->byte_size)) {
         std::cerr << "[FAIL] token_embd VRAM alloc/SDMA upload failed\n";
         return 1;
     }
@@ -1390,12 +1428,8 @@ int main(int argc, char** argv) {
     // the next chunk upload with the previous repack kernel. Covers the AMD
     // target layers, the AMD output-head slice and DFlash-2 drafter; NV FFN
     // uploads still use the hetero CUDA path, and --skip-repack keeps its
-    // exact existing behavior.
-    const bool stream_repack = enable_stream_repack && !skip_repack;
-    if (enable_stream_repack && !stream_repack) {
-        std::cerr << "[WARN] STRATA_KFD_STREAM_REPACK=1 not used with --skip-repack;"
-                  << " using the default load path\n";
-    }
+    // exact existing behavior. STRATA_KFD_DIRECT_VRAM_LOAD=1 writes the two
+    // stream slots from the host through their CPU mapping instead.
     uint32_t rp_seq = slot->seq_verify_done;
     auto repack_kernel_for = [&](uint32_t qt) -> const elf::ResolvedKernel* {
         if (qt == 18u) return k_rep_iq3xxs;
@@ -1421,11 +1455,14 @@ int main(int argc, char** argv) {
     if (stream_repack) {
         auto sib = drv.alloc_buffer(MemoryDomain::GttCoherent, 256u << 10, true,
                                     abi::kGpuPageSize, true);
-        auto stmp = drv.alloc_buffer(MemoryDomain::VramData, kRepackStreamBytes, false);
+        auto stmp = drv.alloc_buffer(MemoryDomain::VramData, kRepackStreamBytes,
+                                     direct_vram_load, abi::kGpuPageSize, false,
+                                     direct_vram_load ? false : zero_init);
         auto sfence = drv.alloc_buffer(MemoryDomain::GttCoherent, abi::kGpuPageSize, true,
                                        abi::kGpuPageSize, false, /*zero_init=*/true);
         auto sq = drv.create_compute_queue(65536u, 7u);
         if (!sib || !stmp || !sfence || !sq ||
+            (direct_vram_load && stmp->host_ptr == nullptr) ||
             !stream_arena.init(drv, 4ull << 20, MemoryDomain::GttCoherent)) {
             std::cerr << "[FAIL] Stream repack setup failed\n";
             return 1;
@@ -1481,18 +1518,34 @@ int main(int argc, char** argv) {
                 static_cast<uint64_t>(s) * kRepackStreamSlotBytes;
             const uint64_t nbytes = static_cast<uint64_t>(rows) * row_bytes;
             const uint8_t* chunk_src = src + static_cast<uint64_t>(row) * stride;
-            if (stride == row_bytes) {
-                if (!staging.upload_tensor(chunk_src, tmp_va, nbytes)) return false;
-            } else {
-                for (int32_t r = 0; r < rows; ++r) {
-                    if (!staging.upload_tensor(
-                            chunk_src + static_cast<uint64_t>(r) * stride,
-                            tmp_va + static_cast<uint64_t>(r) * row_bytes, row_bytes)) {
-                        return false;
+            if (direct_vram_load) {
+                auto* slot_host = static_cast<uint8_t*>(stream_tmp.host_ptr) +
+                    static_cast<uint64_t>(s) * kRepackStreamSlotBytes;
+                if (stride == row_bytes) {
+                    std::memcpy(slot_host, chunk_src, static_cast<size_t>(nbytes));
+                } else {
+                    for (int32_t r = 0; r < rows; ++r) {
+                        std::memcpy(slot_host + static_cast<uint64_t>(r) * row_bytes,
+                                    chunk_src + static_cast<uint64_t>(r) * stride,
+                                    static_cast<size_t>(row_bytes));
                     }
                 }
+                flush_cpu_vram_writes(slot_host);
+                direct_load_bytes += nbytes;
+            } else {
+                if (stride == row_bytes) {
+                    if (!staging.upload_tensor(chunk_src, tmp_va, nbytes)) return false;
+                } else {
+                    for (int32_t r = 0; r < rows; ++r) {
+                        if (!staging.upload_tensor(
+                                chunk_src + static_cast<uint64_t>(r) * stride,
+                                tmp_va + static_cast<uint64_t>(r) * row_bytes, row_bytes)) {
+                            return false;
+                        }
+                    }
+                }
+                if (!staging.flush_all()) return false;
             }
-            if (!staging.flush_all()) return false;
             auto& ib = stream_ib_slots[s];
             ib.size_dw = 0u;
             ib.emit_intra_chain_barrier();
@@ -2008,6 +2061,10 @@ int main(int argc, char** argv) {
                   << (kRepackStreamBytes >> 20) << " MiB double-buffer complete in "
                   << std::chrono::duration<double, std::milli>(stream_end - stream_start).count()
                   << " ms (chunks=" << stream_chunks << ")\n";
+        if (direct_vram_load) {
+            std::cout << "[KFD DIRECT VRAM] host-mapped upload bytes=" << direct_load_bytes
+                      << " (token_embd + stream repack slots)\n";
+        }
     }
     const auto sdma_snap = sdma_stats.snapshot();
     std::cout << "[SDMA UPLOAD] bytes=" << sdma_snap.bytes_copied

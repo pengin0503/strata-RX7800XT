@@ -4329,6 +4329,24 @@ void test_stream_repack_planner() {
     }
 }
 
+// 48. Direct host-mapped VRAM load gate (STRATA_KFD_DIRECT_VRAM_LOAD=1,
+// default OFF; only active together with STRATA_KFD_STREAM_REPACK=1).
+void test_direct_vram_load_gate() {
+    KFD_CHECK(!direct_vram_load_enabled(nullptr));
+    KFD_CHECK(!direct_vram_load_enabled(""));
+    KFD_CHECK(!direct_vram_load_enabled("0"));
+    KFD_CHECK(!direct_vram_load_enabled("true"));
+    KFD_CHECK(direct_vram_load_enabled("1"));
+    KFD_CHECK(!direct_vram_load_active(false, false));
+    KFD_CHECK(!direct_vram_load_active(false, true));
+    KFD_CHECK(!direct_vram_load_active(true, false));
+    KFD_CHECK(direct_vram_load_active(true, true));
+    std::array<uint32_t, 4> probe{};
+    flush_cpu_vram_writes(nullptr);
+    flush_cpu_vram_writes(probe.data());
+    KFD_CHECK(probe[0] == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -4378,6 +4396,7 @@ int main() {
     test_rotg4_splitk_and_vocab_parallel_lm_head();
     test_port_upstream_11615_swa_tail_checkpoint();
     test_stream_repack_planner();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (46/46, 0 HIP, 0 ROCr)\n";
+    test_direct_vram_load_gate();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (47/47, 0 HIP, 0 ROCr)\n";
     return 0;
 }

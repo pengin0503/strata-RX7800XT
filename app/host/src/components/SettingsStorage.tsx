@@ -9,6 +9,9 @@ import { NativeDeleteDialog } from './NativeDelete';
 import { ModelsFolderCard } from './ModelsFolderDialog';
 import { nativeShortName } from '../lib/native-names';
 import { useImeKeys } from '../lib/ime-keys';
+import { guiFailureText } from '../lib/plain-errors';
+const SETTINGS_FAILURE_FALLBACK = 'The operation could not finish. Check the engine connection and try again.';
+const settingsFailureText = (raw: string) => guiFailureText(raw, SETTINGS_FAILURE_FALLBACK);
 const finiteNonNeg = (n: unknown): number => (typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : 0);
 export function SettingsStorage() {
     const state = useStore(s => s);
@@ -135,7 +138,7 @@ export function SettingsStorage() {
       {tr(directoryBlocked && !directoryPending ? <p className="small muted">{tr(!lifecycle.allowed ? lifecycle.reason : 'Finish or cancel downloads and loading to change the directory.')}</p> : null)}
       {tr(state.setup?.app?.modelsDirNotice && !notice ? <p className="small storage-directory__notice" role="status"><Icon name="info" size={15}/>{tr(state.setup.app.modelsDirNotice)}</p> : null)}
       {tr(notice ? <p className="small storage-directory__notice" role="status"><Icon name="check" size={15}/>{tr(notice)}</p> : null)}
-      {tr(directoryError ? <ErrorNotice message={directoryError}/> : null)}
+      {tr(directoryError ? <ErrorNotice message={settingsFailureText(directoryError)} detail={settingsFailureText(directoryError) !== directoryError ? directoryError : undefined}/> : null)}
     </section> : null}
     <Field wide label={tr("Downloaded models")} hint={tr("{0} on this computer. Choose a version to delete its files.", [sizeGb(totalGb)])}>
       {tr(rows ? <ul className="storage-models" aria-label={tr("Downloaded models")}>
@@ -150,7 +153,7 @@ export function SettingsStorage() {
       <p>{tr(version ? `${version.local ? version.name : version.family} · ${version.quant} · ${sizeGb(finiteNonNeg(version.diskGb))}` : 'This version is no longer downloaded.')}</p>
       {tr(version ? <p className="small muted storage-delete-note">{tr(version.local ? `${running ? 'The model will be unloaded and removed from Strata.' : 'The model will be removed from Strata.'} Your original GGUF files stay in their folder.` : `${running ? 'The running model will be unloaded and its files deleted.' : 'Its files will be deleted from this computer.'} You can download it again in Models.`)}</p> : null)}
       {tr(running && !lifecycle.allowed ? <p className="small storage-delete-note">{tr(lifecycle.reason)}</p> : null)}
-      {tr(error ? <ErrorNotice message={error}/> : null)}
+      {tr(error ? <ErrorNotice message={settingsFailureText(error)} detail={settingsFailureText(error) !== error ? error : undefined}/> : null)}
     </Dialog>
   </>;
 }

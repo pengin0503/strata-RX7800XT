@@ -11,6 +11,10 @@ import { useImeKeys } from '../lib/ime-keys';
 import { api } from '../lib/client';
 import { pushToast } from '../lib/store';
 import { Btn, Dialog, ErrorNotice, Field, Icon, Select } from './ui';
+import { guiFailureText } from '../lib/plain-errors';
+
+const SETTINGS_FAILURE_FALLBACK = 'The operation could not finish. Check the engine connection and try again.';
+const settingsFailureText = (raw: string) => guiFailureText(raw, SETTINGS_FAILURE_FALLBACK);
 
 export interface ToolGroup {
   id: string;
@@ -177,7 +181,7 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
     finally { if (mounted.current && op === busySeq.current) setBusy(false); }
   }
 
-  if (!state) return <div className="stack stack--lg settings-models">{error ? <ErrorNotice message={tr(error)} onRetry={() => void load()} /> : <p className="small muted">{tr('Loading the tool list…')}</p>}</div>;
+  if (!state) return <div className="stack stack--lg settings-models">{error ? <ErrorNotice message={tr(settingsFailureText(error))} detail={settingsFailureText(error) !== error ? error : undefined} onRetry={() => void load()} /> : <p className="small muted">{tr('Loading the tool list…')}</p>}</div>;
   const search = state.search ?? { provider: 'builtin' as const, keySet: false };
   const browser = state.browser ?? { enabled: false, found: false, name: null };
   const groups = Array.isArray(state.groups) ? state.groups : [];
@@ -192,7 +196,7 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
 
   return <div className="stack stack--lg settings-tools">
     <div><h2 className="h3">{tr('Tools')}</h2><p className="small muted settings-models__intro">{tr('Choose what the assistant may use in your chats. A change applies from your next message. In Manual mode, anything that changes your computer still asks you first.')}</p></div>
-    {error ? <ErrorNotice message={tr(error)} onRetry={() => void load()} /> : null}
+    {error ? <ErrorNotice message={tr(settingsFailureText(error))} detail={settingsFailureText(error) !== error ? error : undefined} onRetry={() => void load()} /> : null}
     {AREAS.map(area => <section className="settings-section" key={area.id}>
       <h2 className="h4" style={{ marginBottom: 10 }}>{tr(area.title)}</h2>
       <div className="st-card st-card--flush">
@@ -284,7 +288,7 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
           <label className="input-field"><span>{tr('Web address or program')}</span><input className="st-input" aria-label={tr('Web address or program')} value={draft.address} placeholder={tr('https://… or the program that starts the server')} spellCheck={false} onChange={e => { const v = e.target.value; setDraft(d => d ? { ...d, address: v } : d); }} {...ime.events} onKeyDown={e => { guardImeKey(e); }} /></label>
           <label className="input-field"><span>{tr('Extra settings for the program ')}<span className="muted">{tr('(optional, one per line)')}</span></span><textarea className="st-input" rows={3} aria-label={tr('Extra settings for the program')} value={draft.args} spellCheck={false} onChange={e => { const v = e.target.value; setDraft(d => d ? { ...d, args: v } : d); }} {...ime.events} onKeyDown={e => { guardImeKey(e); }} /></label>
         </> : null}
-        {formError ? <p className="small inline-error" role="alert">{tr(formError)}</p> : null}
+        {formError ? <p className="small inline-error" role="alert">{tr(settingsFailureText(formError))}</p> : null}
       </div> : null}
     </Dialog>
     <Dialog open={remove !== null} title={tr('Remove this tool?')} compact onClose={() => setRemove(null)} actions={<><Btn onClick={() => setRemove(null)}>{tr('Keep it')}</Btn><Btn variant="danger" disabled={busy} onClick={() => { if (!remove) return; const id = remove.id; setRemove(null); loadCtrl.current?.abort(); const seq = ++loadSeq.current; const op = ++busySeq.current; setBusy(true); void (async () => { try { const next = await api.del<ToolsState>(`/api/agent/tools/custom/${encodeURIComponent(id)}`); if (mounted.current && seq === loadSeq.current) setState(next); } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : 'The tool could not be removed.'); } finally { if (mounted.current && op === busySeq.current) setBusy(false); } })(); }}>{tr('Remove')}</Btn></>}>

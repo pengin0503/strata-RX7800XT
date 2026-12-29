@@ -5,6 +5,17 @@ import { useNative } from '../lib/native';
 import { changeInstalledEngine, engineGroupTitle, engineMake, engineSize, modelsNeedingNewer, useEngineList, type InstalledEngine } from '../lib/engines';
 import { ApiError } from '../lib/client';
 import { Btn, Dialog, ErrorNotice, Icon } from './ui';
+import { guiFailureText } from '../lib/plain-errors';
+
+const SETTINGS_FAILURE_FALLBACK = 'The operation could not finish. Check the engine connection and try again.';
+/** Plain sentence for engine switch/delete failures; raw HTTP/ENOENT text stays under ErrorNotice Details. */
+function settingsFailure(e: unknown): { message: string; detail?: string } {
+    const raw = e instanceof Error ? e.message : String(e);
+    const message = guiFailureText(raw, SETTINGS_FAILURE_FALLBACK);
+    const bodyDetails = (e instanceof ApiError ? e.body as { details?: string } | undefined : undefined)?.details;
+    const detail = [message !== raw ? raw : '', bodyDetails ?? ''].filter(Boolean).join('\n');
+    return { message, detail: detail || undefined };
+}
 
 const safeBytes = (n: unknown): number => typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : 0;
 
@@ -54,10 +65,7 @@ export function SettingsEngine() {
         setSaid(action === 'use' ? tr("Engine {0} is now in use.", [engine.version]) : tr("Engine {0} was deleted.", [engine.version]));
       }
     } catch (e) {
-      if (mountedRef.current) {
-        const body = e instanceof ApiError ? e.body as { details?: string } | undefined : undefined;
-        setError({ message: e instanceof Error ? e.message : String(e), detail: body?.details });
-      }
+      if (mountedRef.current) setError(settingsFailure(e));
     } finally {
       if (mountedRef.current) {
         setUse(null);

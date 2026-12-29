@@ -19,7 +19,6 @@ export const fileSize = (kb: number) => {
 };
 /** Human size for model files: keeps one decimal below 1 GB. */
 export const sizeGb = (n: number) => typeof n !== 'number' || !Number.isFinite(n) ? '—' : (n < 1 ? `${n.toFixed(1)} GB` : `${Math.round(n)} GB`);
-export const gbShort = (n: number) => typeof n !== 'number' || !Number.isFinite(n) ? '—' : n >= 100 ? `${Math.round(n)}` : `${n.toFixed(n < 10 ? 1 : 0)}`;
 export const pct = (n: number, digits = 0) => typeof n !== 'number' || !Number.isFinite(n) ? '—' : `${n.toFixed(safeDigits(digits, 0))}%`;
 export const num = (n: number) => typeof n !== 'number' || !Number.isFinite(n) ? '—' : n.toLocaleString(localeTag());
 export const tps = (n: number) => typeof n !== 'number' || !Number.isFinite(n) ? '—' : n >= 1000 ? `${Math.round(n).toLocaleString(localeTag())}` : n.toFixed(1);
@@ -77,20 +76,6 @@ export function duration(ms: number): string {
     const s = Math.round(ms / 1000);
     return `${Math.floor(s / 60)}m ${s % 60}s`;
 }
-export function uptime(sec: number): string {
-    if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0)
-        return '—';
-    const total = Math.round(sec);
-    if (total < 60)
-        return `${total}s`;
-    const m = Math.floor(total / 60);
-    if (m < 60)
-        return `${m}m ${total % 60}s`;
-    const h = Math.floor(m / 60);
-    if (h < 24)
-        return `${h}h ${m % 60}m`;
-    return `${Math.floor(h / 24)}d ${h % 24}h`;
-}
 export function tokens(n: number | null | undefined): string {
     if (n == null || !Number.isFinite(n))
         return '—';
@@ -103,49 +88,6 @@ export function tokens(n: number | null | undefined): string {
     return `${Math.round(n)}`;
 }
 export const contextLabel = (max: number) => typeof max !== 'number' || !Number.isFinite(max) ? '—' : (max >= 1024 ? `${Math.round(max / 1024)}K` : `${max}`);
-/**
- * Whether a model can actually run on this computer.
- *
- * A variant carries its requirement as a RAM class range; the machine has one
- * figure. Turning that into three plain words is the whole job of the Models
- * screen — "48 GB RAM class" asks the reader to know their own memory and do the
- * comparison themselves, which is precisely what someone who finds computers
- * intimidating cannot do.
- */
-export type Fit = 'good' | 'tight' | 'too-large';
-export function fitFor(ramClass: {
-    minGb: number;
-    maxGb: number;
-}, memoryGb: number): Fit {
-    if (typeof memoryGb !== 'number' || !Number.isFinite(memoryGb))
-        return 'too-large';
-    if (Number.isFinite(ramClass.maxGb) && memoryGb >= ramClass.maxGb)
-        return 'good';
-    if (Number.isFinite(ramClass.minGb) && memoryGb >= ramClass.minGb)
-        return 'tight';
-    return 'too-large';
-}
-export const FIT_LABEL: Record<Fit, string> = {
-    good: 'Likely to fit (estimate)',
-    tight: 'Memory may be tight (estimate)',
-    'too-large': 'Exceeds estimated memory budget',
-};
-/**
- * A rough wall-clock estimate for fetching a model.
- *
- * Downloads dominate the time the setup wizard and the Models screen are asking
- * about, and both need to give the same answer — a figure that differs between
- * two screens describing the same download is worse than no figure. Kept here so
- * there is one formula rather than two.
- *
- * Deliberately coarse: it is rounded to whole minutes and floored at 2, because
- * a precise-looking number from an unknown connection is a false promise.
- */
-export function downloadMinutes(gb: number): number {
-    if (typeof gb !== 'number' || !Number.isFinite(gb) || gb < 0)
-        return 2;
-    return Math.max(2, Math.round(1 + gb * 1.2));
-}
 export function clamp(n: number, min = 0, max = 1): number {
     const lo = Number.isFinite(min) ? min : 0;
     const hi = Number.isFinite(max) ? max : 1;

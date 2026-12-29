@@ -167,6 +167,13 @@ inline bool send_all(int fd, std::string_view data) noexcept {
     return tuned ? (64u * 1024u) : 4096u;
 }
 
+// KFD SSE fast-path opt-in (default OFF): single-pass JSON escaping directly
+// into the reused frame buffer and direct no-stop emit without holdback copies.
+// Output bytes and framing are identical to the default path.
+[[nodiscard]] inline bool fast_sse_enabled(const char* value) noexcept {
+    return value != nullptr && std::string_view(value) == "1";
+}
+
 class SseAsyncWriter {
 public:
     using SendFn = std::function<bool(std::string_view)>;
@@ -316,15 +323,16 @@ std::string stream_sse_response(
         serve_sse::CompletionKind kind, const serve_sse::StopSequenceConfig& stop,
         bool include_usage, uint32_t keepalive_interval_ms, bool async_sse,
         serve_sse::StreamMetrics& metrics, GenerateFn&& generate,
-        std::function<bool(std::string_view)> send_override = {}) {
+        std::function<bool(std::string_view)> send_override = {},
+        bool fast_sse = false) {
     static constexpr std::string_view kSseHeader =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream; charset=utf-8\r\n"
         "Cache-Control: no-cache\r\n"
         "Access-Control-Allow-Origin: *\r\n"
         "Connection: close\r\n\r\n";
-    serve_sse::SseChunkFormatter chunks(cid, model, kind);
-    serve_sse::StreamingStopMatcher stop_matcher(stop);
+    serve_sse::SseChunkFormatter chunks(cid, model, kind, fast_sse);
+    serve_sse::StreamingStopMatcher stop_matcher(stop, fast_sse);
     auto raw_send = [&](std::string_view bytes) -> bool {
         return send_override ? send_override(bytes) : send_all(cfd, bytes);
     };
@@ -404,15 +412,35 @@ inline void send_json(int fd, int code, const char* status_text, std::string_vie
 
 inline std::string format_chat_completion_json(
     std::string_view id, std::string_view model, std::string_view content,
-    std::string_view finish_reason, const serve_sse::StreamMetrics& m) {
-    return serve_sse::format_non_stream_completion(id, model, content, finish_reason, m);
+    std::string_view finish_reason, const serve_sse::StreamMetrics& m,
+    bool fast_sse = false) {
+    return serve_sse::format_non_stream_completion(id, model, content, finish_reason, m, fast_sse);
 }
 
 inline std::string format_text_completion_json(
     std::string_view id, std::string_view model, std::string_view text,
-    std::string_view finish_reason, const serve_sse::StreamMetrics& m) {
+    std::string_view finish_reason, const serve_sse::StreamMetrics& m,
+    bool fast_sse = false) {
     std::ostringstream oss;
     oss.imbue(std::locale::classic());
+    if (fast_sse) {
+        std::string out;
+        out.reserve(id.size() + model.size() + text.size() + finish_reason.size() + 320U);
+        out += "{\"id\":\"";
+        serve_sse::append_json_escaped(out, id);
+        out += "\",\"object\":\"text_completion\",\"created\":1766188800,\"model\":\"";
+        serve_sse::append_json_escaped(out, model);
+        out += "\",\"choices\":[{\"index\":0,\"text\":\"";
+        serve_sse::append_json_escaped(out, text);
+        out += "\",\"finish_reason\":\"";
+        serve_sse::append_json_escaped(out, finish_reason);
+        out += "\"}],\"usage\":";
+        out += serve_sse::format_usage_json(m);
+        out += ",\"timings\":";
+        out += serve_sse::format_timings_json(m);
+        out += "}";
+        return out;
+    }
     oss << "{\"id\":\"" << serve_sse::json_escape(id) << "\","
         << "\"object\":\"text_completion\","
         << "\"created\":1766188800,"
@@ -569,6 +597,7 @@ private:
 
     void handle_client(int cfd, const ServerCallbacks& cb) {
         const bool http_tune = http_tune_enabled(std::getenv("STRATA_KFD_HTTP_TUNE"));
+        const bool fast_sse = fast_sse_enabled(std::getenv("STRATA_KFD_FAST_SSE"));
         timeval rcv_tv{5, 0};
         timeval snd_tv{30, 0};
         (void)::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
@@ -690,7 +719,7 @@ private:
             }
             const std::string cid = "chatcmpl-kfd-" + std::to_string(++req_seq_);
             serve_sse::StreamMetrics metrics{};
-            serve_sse::StreamingStopMatcher stop_matcher(req.stop);
+            serve_sse::StreamingStopMatcher stop_matcher(req.stop, fast_sse);
 
             if (cb.on_request_begin) cb.on_request_begin();
             struct ResponseSentGuard {
@@ -708,7 +737,7 @@ private:
                         if (!cb.generate) return "error";
                         return cb.generate(/*is_chat=*/true, req.messages, std::string{},
                                            req.max_tokens, on_delta, m);
-                    });
+                    }, {}, fast_sse);
             } else {
                 std::string full_text;
                 std::string finish = cb.generate
@@ -727,7 +756,8 @@ private:
                 } else {
                     full_text += stop_matcher.flush();
                 }
-                send_json(cfd, 200, "OK", format_chat_completion_json(cid, req.model, full_text, finish, metrics));
+                send_json(cfd, 200, "OK", format_chat_completion_json(
+                    cid, req.model, full_text, finish, metrics, fast_sse));
             }
             return;
         }
@@ -743,7 +773,7 @@ private:
             }
             const std::string cid = "cmpl-kfd-" + std::to_string(++req_seq_);
             serve_sse::StreamMetrics metrics{};
-            serve_sse::StreamingStopMatcher stop_matcher(req.stop);
+            serve_sse::StreamingStopMatcher stop_matcher(req.stop, fast_sse);
             const std::vector<std::pair<std::string, std::string>> no_msgs;
 
             if (cb.on_request_begin) cb.on_request_begin();
@@ -762,7 +792,7 @@ private:
                         if (!cb.generate) return "error";
                         return cb.generate(/*is_chat=*/false, no_msgs, req.prompt,
                                            req.max_tokens, on_delta, m);
-                    });
+                    }, {}, fast_sse);
             } else {
                 std::string full_text;
                 std::string finish = cb.generate
@@ -778,7 +808,8 @@ private:
                     : "error";
                 if (stop_matcher.stopped()) finish = "stop";
                 else full_text += stop_matcher.flush();
-                send_json(cfd, 200, "OK", format_text_completion_json(cid, req.model, full_text, finish, metrics));
+                send_json(cfd, 200, "OK", format_text_completion_json(
+                    cid, req.model, full_text, finish, metrics, fast_sse));
             }
             return;
         }

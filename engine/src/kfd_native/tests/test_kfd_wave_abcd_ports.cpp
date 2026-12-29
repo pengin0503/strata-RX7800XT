@@ -37,6 +37,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #define KFD_CHECK(cond)                                                               \
@@ -3350,6 +3351,173 @@ void test_kfd_http_serve_tune_helpers() {
     KFD_CHECK(!http_serve::apply_tcp_nodelay(-1));
 }
 
+// 45b. KFD SSE host fast path (STRATA_KFD_FAST_SSE=1, default OFF): identical
+// bytes/framing, with direct escaping and no-stop holdback copies.
+void test_fast_sse_host_path() {
+    namespace sse = strata::glimmer::serve_sse;
+    KFD_CHECK(!http_serve::fast_sse_enabled(nullptr));
+    KFD_CHECK(!http_serve::fast_sse_enabled(""));
+    KFD_CHECK(!http_serve::fast_sse_enabled("0"));
+    KFD_CHECK(!http_serve::fast_sse_enabled("true"));
+    KFD_CHECK(http_serve::fast_sse_enabled("1"));
+
+    std::vector<std::string> samples = {
+        "", "plain ascii", "\"quoted\" \\slash\\", "\b\f\n\r\t",
+        "日本語とコード 😀 改行\n終了", "a\xFF" "b", "\xC0\xAF", "\xE0\x80\x80",
+        "\xED\xA0\x80", "\xF0\x80\x80\x80", "\xF4\x90\x80\x80", "\x80\x80",
+        "\xE3\x81", "\xF0\x9F\x98\x80", "\xE2\x82\xAC", "\xC2\xA2",
+    };
+    std::string controls;
+    for (int b = 0; b < 32; ++b) controls.push_back(static_cast<char>(b));
+    controls.push_back(static_cast<char>(0x7F));
+    samples.push_back(controls);
+    for (const auto& s : samples) {
+        std::string direct;
+        sse::append_json_escaped(direct, s);
+        KFD_CHECK(direct == sse::json_escape(s));
+        std::string prefix = "pre:";
+        sse::append_json_escaped(prefix, s);
+        KFD_CHECK(prefix == "pre:" + sse::json_escape(s));
+    }
+    // Every single byte and every two-byte sequence matches json_escape.
+    for (int a = 0; a < 256; ++a) {
+        const std::string one(1, static_cast<char>(a));
+        std::string got;
+        sse::append_json_escaped(got, one);
+        KFD_CHECK(got == sse::json_escape(one));
+        for (int b = 0; b < 256; ++b) {
+            const char two[2] = {static_cast<char>(a), static_cast<char>(b)};
+            const std::string_view sv(two, 2);
+            got.clear();
+            sse::append_json_escaped(got, sv);
+            KFD_CHECK(got == sse::json_escape(sv));
+        }
+    }
+
+    const auto matcher_run = [](bool fast, const sse::StopSequenceConfig& cfg,
+                                const std::vector<std::string>& deltas) {
+        sse::StreamingStopMatcher matcher(cfg, fast);
+        std::string emitted;
+        bool stopped = false;
+        std::string matched;
+        std::vector<size_t> buffered;
+        for (const auto& delta : deltas) {
+            auto r = matcher.push(delta);
+            emitted += r.emit;
+            stopped = stopped || r.stopped;
+            if (!r.matched_stop.empty()) matched = r.matched_stop;
+            buffered.push_back(matcher.buffered_bytes());
+        }
+        emitted += matcher.flush();
+        buffered.push_back(matcher.buffered_bytes());
+        return std::tuple{emitted, stopped, matched, buffered};
+    };
+    const sse::StopSequenceConfig no_stop{};
+    const std::vector<std::vector<std::string>> streams = {
+        {"hello ", "world"},
+        {"日本語", "😀", "abc"},
+        {"\xE3", "\x81", "\x82", "a", "\xF0", "\x9F", "\x98", "\x80"},
+        {"a\xFF", "b", "\xC0", "\xAF"},
+        {"", "", "tail"},
+    };
+    for (const auto& stream : streams) {
+        const auto slow = matcher_run(false, no_stop, stream);
+        const auto fast = matcher_run(true, no_stop, stream);
+        KFD_CHECK(std::get<0>(slow) == std::get<0>(fast));
+        KFD_CHECK(std::get<1>(slow) == std::get<1>(fast));
+        KFD_CHECK(std::get<2>(slow) == std::get<2>(fast));
+        KFD_CHECK(std::get<3>(slow) == std::get<3>(fast));
+    }
+    const sse::StopSequenceConfig with_stop{{"STOP", "終了"}};
+    for (const auto& stream : std::vector<std::vector<std::string>>{
+             {"abcSTOPdef"}, {"abcST", "OPdef"}, {"日本語終", "了後"},
+             {"x", "y", "z"}}) {
+        const auto slow = matcher_run(false, with_stop, stream);
+        const auto fast = matcher_run(true, with_stop, stream);
+        KFD_CHECK(std::get<0>(slow) == std::get<0>(fast));
+        KFD_CHECK(std::get<1>(slow) == std::get<1>(fast));
+        KFD_CHECK(std::get<2>(slow) == std::get<2>(fast));
+        KFD_CHECK(std::get<3>(slow) == std::get<3>(fast));
+    }
+
+    sse::StreamMetrics metrics{};
+    metrics.prompt_tokens = 5u;
+    metrics.completion_tokens = 3u;
+    metrics.cached_tokens = 1u;
+    metrics.prefill_ms = 2.0;
+    metrics.decode_ms = 4.0;
+    metrics.df2_avg_accept = 1.5;
+    for (auto kind : {sse::CompletionKind::Chat, sse::CompletionKind::Text}) {
+        for (const auto& text : samples) {
+            const std::string fake_id = "id\"\\\x01";
+            const std::string fake_model = "model-\xFF-日本語";
+            sse::SseChunkFormatter slow(fake_id, fake_model, kind, false);
+            sse::SseChunkFormatter fast(fake_id, fake_model, kind, true);
+            const std::string slow_delta(slow.delta(text));
+            const std::string fast_delta(fast.delta(text));
+            KFD_CHECK(slow_delta == fast_delta);
+            const std::string slow_empty(slow.delta(""));
+            const std::string fast_empty(fast.delta(""));
+            KFD_CHECK(slow_empty == fast_empty);
+            const std::string slow_finish(slow.finish("stop\"\n", metrics, true));
+            const std::string fast_finish(fast.finish("stop\"\n", metrics, true));
+            KFD_CHECK(slow_finish == fast_finish);
+            const std::string slow_finish2(slow.finish("length", metrics, false));
+            const std::string fast_finish2(fast.finish("length", metrics, false));
+            KFD_CHECK(slow_finish2 == fast_finish2);
+        }
+    }
+    for (const auto& text : samples) {
+        KFD_CHECK(sse::format_non_stream_completion("c\"\x01", "m\xFF", text, "stop\"",
+                                                    metrics, false) ==
+                  sse::format_non_stream_completion("c\"\x01", "m\xFF", text, "stop\"",
+                                                    metrics, true));
+        KFD_CHECK(http_serve::format_chat_completion_json("c\"\x01", "m\xFF", text, "stop\"",
+                                                          metrics, false) ==
+                  http_serve::format_chat_completion_json("c\"\x01", "m\xFF", text, "stop\"",
+                                                          metrics, true));
+        KFD_CHECK(http_serve::format_text_completion_json("c\"\x01", "m\xFF", text, "stop\n",
+                                                          metrics, false) ==
+                  http_serve::format_text_completion_json("c\"\x01", "m\xFF", text, "stop\n",
+                                                          metrics, true));
+    }
+
+    const auto run_wire = [&](bool fast, bool async) {
+        std::mutex mu;
+        std::string wire;
+        sse::StreamMetrics m{};
+        m.prompt_tokens = 4u;
+        m.completion_tokens = 3u;
+        m.prefill_ms = 1.0;
+        m.decode_ms = 2.0;
+        sse::StopSequenceConfig stop{};
+        stop.sequences = {"STOP"};
+        const std::string finish = http_serve::stream_sse_response(
+            -1, "cid\"\xFF", "model-\xE3\x81", sse::CompletionKind::Chat, stop,
+            /*include_usage=*/true, /*keepalive_interval_ms=*/0u, async, m,
+            [&](const std::function<bool(std::string_view)>& on_delta,
+                sse::StreamMetrics&) -> std::string {
+                if (!on_delta("日本語\xFF ")) return "stop";
+                if (!on_delta("STOP")) return "stop";
+                (void)on_delta("after");
+                return "length";
+            },
+            [&](std::string_view bytes) {
+                std::lock_guard<std::mutex> lk(mu);
+                wire.append(bytes);
+                return true;
+            }, fast);
+        KFD_CHECK(finish == "stop");
+        return wire;
+    };
+    const std::string slow_wire = run_wire(false, false);
+    KFD_CHECK(slow_wire == run_wire(true, false));
+    KFD_CHECK(slow_wire == run_wire(false, true));
+    KFD_CHECK(slow_wire == run_wire(true, true));
+    KFD_CHECK(slow_wire.find("\"finish_reason\":\"stop\"") != std::string::npos);
+    KFD_CHECK(slow_wire.ends_with("data: [DONE]\n\n"));
+}
+
 // 46. Glimmer port 35: system-prefix ring checkpoint policy (default OFF).
 void test_port35_system_prefix_checkpoint() {
     constexpr int swa_win = 2048;
@@ -3923,9 +4091,10 @@ int main() {
     test_port44_compressed_rollback_guard();
     test_port45_async_sse_writer();
     test_kfd_http_serve_tune_helpers();
+    test_fast_sse_host_path();
     test_port35_system_prefix_checkpoint();
     test_rotg4_splitk_and_vocab_parallel_lm_head();
     test_port_upstream_11615_swa_tail_checkpoint();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (42/42, 0 HIP, 0 ROCr)\n";
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (43/43, 0 HIP, 0 ROCr)\n";
     return 0;
 }

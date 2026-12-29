@@ -128,6 +128,70 @@ inline std::string json_escape(std::string_view s) {
   return out;
 }
 
+// Single-pass equivalent of json_escape() that appends directly into `out`.
+// Default-OFF callers opt in via STRATA_KFD_FAST_SSE=1; output bytes match
+// json_escape() exactly for valid and malformed UTF-8.
+inline void append_json_escaped(std::string& out, std::string_view s) {
+  out.reserve(out.size() + s.size() + 16U);
+  size_t i = 0U;
+  while (i < s.size()) {
+    const unsigned char c0 = static_cast<unsigned char>(s[i]);
+    if (c0 < 0x80U) {
+      switch (c0) {
+        case '"':  out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+          if (c0 < 0x20U) {
+            static constexpr char kHex[] = "0123456789abcdef";
+            out += "\\u00";
+            out.push_back(kHex[(c0 >> 4U) & 0x0FU]);
+            out.push_back(kHex[c0 & 0x0FU]);
+          } else {
+            out.push_back(static_cast<char>(c0));
+          }
+          break;
+      }
+      ++i;
+      continue;
+    }
+    if (c0 >= 0xC2U && c0 <= 0xDFU && i + 2U <= s.size()) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1U]);
+      if ((c1 & 0xC0U) == 0x80U) {
+        out.append(s.data() + i, 2U);
+        i += 2U;
+        continue;
+      }
+    } else if (c0 >= 0xE0U && c0 <= 0xEFU && i + 3U <= s.size()) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1U]);
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 2U]);
+      const bool valid_lead = (c0 != 0xE0U || c1 >= 0xA0U) && (c0 != 0xEDU || c1 < 0xA0U);
+      if (valid_lead && (c1 & 0xC0U) == 0x80U && (c2 & 0xC0U) == 0x80U) {
+        out.append(s.data() + i, 3U);
+        i += 3U;
+        continue;
+      }
+    } else if (c0 >= 0xF0U && c0 <= 0xF4U && i + 4U <= s.size()) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1U]);
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 2U]);
+      const unsigned char c3 = static_cast<unsigned char>(s[i + 3U]);
+      const bool valid_lead = (c0 != 0xF0U || c1 >= 0x90U) && (c0 != 0xF4U || c1 < 0x90U);
+      if (valid_lead && (c1 & 0xC0U) == 0x80U && (c2 & 0xC0U) == 0x80U &&
+          (c3 & 0xC0U) == 0x80U) {
+        out.append(s.data() + i, 4U);
+        i += 4U;
+        continue;
+      }
+    }
+    out += "\xEF\xBF\xBD";
+    ++i;
+  }
+}
+
 inline bool is_json_ws(char c) noexcept {
   return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
@@ -411,7 +475,8 @@ class StreamingStopMatcher {
     std::string matched_stop;
   };
 
-  explicit StreamingStopMatcher(const StopSequenceConfig& cfg = {}) {
+  explicit StreamingStopMatcher(const StopSequenceConfig& cfg = {}, bool fast_no_stop = false)
+      : fast_no_stop_(fast_no_stop) {
     stops_.reserve(std::min(cfg.sequences.size(), StopSequenceConfig::kMaxStopStrings));
     for (const auto& s : cfg.sequences) {
       if (s.empty()) continue;
@@ -435,6 +500,17 @@ class StreamingStopMatcher {
     if (stopped_) {
       res.stopped = true;
       res.matched_stop = matched_stop_;
+      return res;
+    }
+    // Default-OFF opt-in: with no configured stop strings and no pending
+    // UTF-8 tail, emit the safe prefix straight from `delta` instead of
+    // append -> substr -> erase through the holdback buffer.
+    if (fast_no_stop_ && stops_.empty() && pending_.empty()) {
+      const size_t safe_end = utf8_safe_prefix_len(delta);
+      if (safe_end > 0U) res.emit.assign(delta.data(), safe_end);
+      if (safe_end < delta.size()) {
+        pending_.assign(delta.data() + safe_end, delta.size() - safe_end);
+      }
       return res;
     }
 
@@ -496,6 +572,7 @@ class StreamingStopMatcher {
  private:
   std::vector<Pattern> stops_;
   size_t max_len_ = 0U;
+  bool fast_no_stop_ = false;
   std::string pending_;
   bool stopped_ = false;
   std::string matched_stop_;
@@ -559,14 +636,15 @@ enum class CompletionKind { Chat, Text };
 // A returned view is valid until the next call on this formatter.
 class SseChunkFormatter {
  public:
-  SseChunkFormatter(std::string_view id, std::string_view model, CompletionKind kind)
-      : chat_(kind == CompletionKind::Chat) {
+  SseChunkFormatter(std::string_view id, std::string_view model, CompletionKind kind,
+                    bool fast_escape = false)
+      : chat_(kind == CompletionKind::Chat), fast_escape_(fast_escape) {
     frame_.reserve(id.size() + model.size() + 192);
     frame_ = "data: {\"id\":\"";
-    frame_ += json_escape(id);
+    append_escaped(id);
     frame_ += chat_ ? "\",\"object\":\"chat.completion.chunk\"" : "\",\"object\":\"text_completion\"";
     frame_ += ",\"model\":\"";
-    frame_ += json_escape(model);
+    append_escaped(model);
     frame_ += "\",\"choices\":[{\"index\":0,";
     prefix_size_ = frame_.size();
   }
@@ -574,7 +652,7 @@ class SseChunkFormatter {
   [[nodiscard]] std::string_view delta(std::string_view text) & {
     frame_.resize(prefix_size_);
     frame_ += chat_ ? "\"delta\":{\"content\":\"" : "\"text\":\"";
-    frame_ += json_escape(text);
+    append_escaped(text);
     frame_ += chat_ ? "\"},\"finish_reason\":null}]}\n\n" : "\",\"finish_reason\":null}]}\n\n";
     return frame_;
   }
@@ -584,7 +662,7 @@ class SseChunkFormatter {
     frame_.resize(prefix_size_);
     frame_ += chat_ ? "\"delta\":{}" : "\"text\":\"\"";
     frame_ += ",\"finish_reason\":\"";
-    frame_ += json_escape(reason);
+    append_escaped(reason);
     frame_ += "\"}]";
     if (include_usage) {
       frame_ += ",\"usage\":";
@@ -597,7 +675,13 @@ class SseChunkFormatter {
   }
 
  private:
+  void append_escaped(std::string_view text) {
+    if (fast_escape_) append_json_escaped(frame_, text);
+    else frame_ += json_escape(text);
+  }
+
   bool chat_;
+  bool fast_escape_;
   std::string frame_;
   size_t prefix_size_;
 };
@@ -607,7 +691,27 @@ inline std::string format_non_stream_completion(
     std::string_view model,
     std::string_view content,
     std::string_view finish_reason,
-    const StreamMetrics& m) {
+    const StreamMetrics& m,
+    bool fast_escape = false) {
+  if (fast_escape) {
+    std::string out;
+    out.reserve(cid.size() + model.size() + content.size() + finish_reason.size() + 384U);
+    out += "{\"id\":\"";
+    append_json_escaped(out, cid);
+    out += "\",\"object\":\"chat.completion\",\"model\":\"";
+    append_json_escaped(out, model);
+    out += "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
+    append_json_escaped(out, content);
+    out += "\"},\"finish_reason\":\"";
+    append_json_escaped(out, finish_reason);
+    out += "\"}]";
+    out += ",\"usage\":";
+    out += format_usage_json(m);
+    out += ",\"timings\":";
+    out += format_timings_json(m);
+    out += "}";
+    return out;
+  }
   std::ostringstream oss;
   oss.imbue(std::locale::classic());
   oss << "{\"id\":\"" << json_escape(cid)

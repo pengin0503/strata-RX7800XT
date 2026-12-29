@@ -24,19 +24,24 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <iomanip>
 #include <iostream>
 #include <locale>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -133,6 +138,238 @@ using openai::parse_openai_completion_request;
 
 inline bool send_all(int fd, std::string_view data) noexcept {
     return serve_sse::send_all(fd, data);
+}
+
+// Glimmer port 45 (default OFF via STRATA_KFD_SSE_ASYNC=1): move confirmed SSE
+// bytes off the generation thread onto one bounded single-writer queue.
+// Ordering of body, keepalive and finish frames is preserved; the producer
+// waits only when un-sent bytes reach the cap. A single frame larger than the
+// cap drains the queue first and blocks until that frame has been sent or the
+// connection failed, so no byte is dropped or truncated.
+[[nodiscard]] inline bool sse_async_enabled(const char* value) noexcept {
+    return value != nullptr && std::string_view(value) == "1";
+}
+
+class SseAsyncWriter {
+public:
+    using SendFn = std::function<bool(std::string_view)>;
+    static constexpr size_t kDefaultMaxQueuedBytes = 64u * 1024u;
+
+    explicit SseAsyncWriter(SendFn send, size_t max_queued_bytes = kDefaultMaxQueuedBytes)
+        : send_(std::move(send)),
+          max_queued_bytes_(max_queued_bytes ? max_queued_bytes : 1u) {
+        worker_ = std::thread([this] { writer_loop(); });
+    }
+
+    ~SseAsyncWriter() { close(); }
+
+    SseAsyncWriter(const SseAsyncWriter&) = delete;
+    SseAsyncWriter& operator=(const SseAsyncWriter&) = delete;
+
+    [[nodiscard]] bool enqueue(std::string_view bytes) {
+        if (bytes.empty()) return true;
+        std::unique_lock<std::mutex> lk(mu_);
+        if (closed_ || closing_ || failed_) return false;
+        if (bytes.size() > max_queued_bytes_) {
+            // Oversized event: wait for earlier frames, then wait for this one
+            // to finish sending (synchronous fallback without truncation).
+            cv_.wait(lk, [&] {
+                return failed_ || closing_ || closed_ || (queue_.empty() && !in_flight_);
+            });
+            if (failed_ || closing_ || closed_) return false;
+            push_locked(bytes);
+            cv_.wait(lk, [&] {
+                return failed_ || (queue_.empty() && !in_flight_);
+            });
+            return !failed_;
+        }
+        cv_.wait(lk, [&] {
+            return failed_ || closing_ || closed_ ||
+                   (in_flight_bytes_ + queued_bytes_ + bytes.size() <= max_queued_bytes_);
+        });
+        if (failed_ || closing_ || closed_) return false;
+        push_locked(bytes);
+        return true;
+    }
+
+    [[nodiscard]] bool ok() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return !failed_;
+    }
+
+    [[nodiscard]] size_t pending_bytes() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return queued_bytes_ + in_flight_bytes_;
+    }
+
+    [[nodiscard]] size_t max_queued_bytes() const noexcept { return max_queued_bytes_; }
+
+    // Drain queued frames (unless the connection failed), then join the writer.
+    void close() noexcept {
+        std::lock_guard<std::mutex> jl(join_mu_);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (closed_) return;
+            closing_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            closed_ = true;
+        }
+        cv_.notify_all();
+    }
+
+private:
+    void push_locked(std::string_view bytes) {
+        queue_.emplace_back(bytes.data(), bytes.size());
+        queued_bytes_ += bytes.size();
+        cv_.notify_all();
+    }
+
+    void writer_loop() noexcept {
+        for (;;) {
+            std::string chunk;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] {
+                    return failed_ || closing_ || closed_ || !queue_.empty();
+                });
+                if (failed_ || closed_ || (queue_.empty() && closing_)) break;
+                if (queue_.empty()) continue;
+                chunk = std::move(queue_.front());
+                queue_.pop_front();
+                queued_bytes_ -= chunk.size();
+                in_flight_ = true;
+                in_flight_bytes_ = chunk.size();
+            }
+            bool sent = false;
+            try {
+                sent = send_ && send_(chunk);
+            } catch (...) {
+                sent = false;
+            }
+            bool quit = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                in_flight_ = false;
+                in_flight_bytes_ = 0;
+                if (!sent) {
+                    failed_ = true;
+                    queue_.clear();
+                    queued_bytes_ = 0;
+                }
+                quit = !sent || (closing_ && queue_.empty());
+                cv_.notify_all();
+            }
+            if (quit) break;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        in_flight_ = false;
+        in_flight_bytes_ = 0;
+        if (failed_) {
+            queue_.clear();
+            queued_bytes_ = 0;
+        }
+        cv_.notify_all();
+    }
+
+    SendFn send_;
+    size_t max_queued_bytes_{kDefaultMaxQueuedBytes};
+    mutable std::mutex mu_;
+    std::mutex join_mu_;
+    std::condition_variable cv_;
+    std::deque<std::string> queue_;
+    std::thread worker_;
+    size_t queued_bytes_{0};
+    size_t in_flight_bytes_{0};
+    bool in_flight_{false};
+    bool closing_{false};
+    bool closed_{false};
+    bool failed_{false};
+};
+
+// Stream one OpenAI SSE response (chat or text). Shared between the chat and
+// completion endpoints; with async_sse=false it keeps the original synchronous
+// send path byte-for-byte.
+template <typename GenerateFn>
+std::string stream_sse_response(
+        int cfd, std::string_view cid, std::string_view model,
+        serve_sse::CompletionKind kind, const serve_sse::StopSequenceConfig& stop,
+        bool include_usage, uint32_t keepalive_interval_ms, bool async_sse,
+        serve_sse::StreamMetrics& metrics, GenerateFn&& generate,
+        std::function<bool(std::string_view)> send_override = {}) {
+    static constexpr std::string_view kSseHeader =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream; charset=utf-8\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n\r\n";
+    serve_sse::SseChunkFormatter chunks(cid, model, kind);
+    serve_sse::StreamingStopMatcher stop_matcher(stop);
+    auto raw_send = [&](std::string_view bytes) -> bool {
+        return send_override ? send_override(bytes) : send_all(cfd, bytes);
+    };
+    bool client_ok = raw_send(kSseHeader);
+    std::unique_ptr<SseAsyncWriter> writer;
+    if (client_ok && async_sse) {
+        writer = std::make_unique<SseAsyncWriter>(
+            [&](std::string_view bytes) { return raw_send(bytes); });
+    }
+    auto send_sse = [&](std::string_view bytes) -> bool {
+        if (!client_ok) return false;
+        if (writer) client_ok = writer->enqueue(bytes);
+        else client_ok = raw_send(bytes);
+        return client_ok;
+    };
+    if (client_ok && kind == serve_sse::CompletionKind::Chat) {
+        const std::string role = "data: {\"id\":\"" + serve_sse::json_escape(cid) +
+            "\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
+            serve_sse::json_escape(model) +
+            "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+        client_ok = send_sse(role);
+    }
+    const uint64_t ka_ms = keepalive_interval_ms > 0u
+        ? serve_sse::clamp_keepalive_interval_ms(keepalive_interval_ms) : 0u;
+    auto last_keepalive = std::chrono::steady_clock::now();
+    std::string finish = "error";
+    if (client_ok) {
+        finish = generate([&](std::string_view fresh) -> bool {
+            if (fresh.empty()) {
+                if (ka_ms > 0u) {
+                    const auto now = std::chrono::steady_clock::now();
+                    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        now - last_keepalive).count();
+                    if (elapsed_ms >= static_cast<int64_t>(ka_ms)) {
+                        last_keepalive = now;
+                        client_ok = send_sse(serve_sse::format_sse_keepalive());
+                        return client_ok;
+                    }
+                }
+                return true;
+            }
+            auto sr = stop_matcher.push(fresh);
+            if (!sr.emit.empty()) {
+                client_ok = send_sse(chunks.delta(sr.emit));
+                last_keepalive = std::chrono::steady_clock::now();
+                if (!client_ok) return false;
+            }
+            return !sr.stopped;
+        }, metrics);
+        if (writer && !writer->ok()) client_ok = false;
+        if (stop_matcher.stopped()) {
+            finish = "stop";
+        } else if (client_ok) {
+            const std::string tail = stop_matcher.flush();
+            if (!tail.empty()) client_ok = send_sse(chunks.delta(tail));
+        }
+        if (client_ok) {
+            (void)send_sse(chunks.finish(finish, metrics, include_usage));
+        }
+    }
+    if (writer) writer->close();
+    return finish;
 }
 
 inline void send_json(int fd, int code, const char* status_text, std::string_view body) {
@@ -434,62 +671,16 @@ private:
             } response_guard{cb.on_response_sent};
 
             if (req.stream) {
-                serve_sse::SseChunkFormatter chunks(cid, req.model, serve_sse::CompletionKind::Chat);
-                const std::string sse_hdr =
-                    "HTTP/1.1 200 OK\r\n"
-                    "Content-Type: text/event-stream; charset=utf-8\r\n"
-                    "Cache-Control: no-cache\r\n"
-                    "Access-Control-Allow-Origin: *\r\n"
-                    "Connection: close\r\n\r\n";
-                bool client_ok = send_all(cfd, sse_hdr);
-                if (client_ok) {
-                    client_ok = send_all(cfd, "data: {\"id\":\"" + serve_sse::json_escape(cid) +
-                        "\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
-                        serve_sse::json_escape(req.model) +
-                        "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n");
-                }
-                const uint64_t ka_ms = cb.keepalive_interval_ms > 0u
-                    ? serve_sse::clamp_keepalive_interval_ms(cb.keepalive_interval_ms) : 0u;
-                auto last_keepalive = std::chrono::steady_clock::now();
-                std::string finish = "error";
-                if (client_ok && cb.generate) {
-                    finish = cb.generate(
-                        /*is_chat=*/true, req.messages, std::string{}, req.max_tokens,
-                        [&](std::string_view fresh) -> bool {
-                            if (fresh.empty()) {
-                                if (ka_ms > 0u) {
-                                    const auto now = std::chrono::steady_clock::now();
-                                    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        now - last_keepalive).count();
-                                    if (elapsed_ms >= static_cast<int64_t>(ka_ms)) {
-                                        last_keepalive = now;
-                                        client_ok = send_all(cfd, serve_sse::format_sse_keepalive());
-                                        return client_ok;
-                                    }
-                                }
-                                return true;
-                            }
-                            auto sr = stop_matcher.push(fresh);
-                            if (!sr.emit.empty()) {
-                                client_ok = send_all(cfd, chunks.delta(sr.emit));
-                                last_keepalive = std::chrono::steady_clock::now();
-                                if (!client_ok) return false;
-                            }
-                            return !sr.stopped;
-                        },
-                        metrics);
-                }
-                if (stop_matcher.stopped()) {
-                    finish = "stop";
-                } else if (client_ok) {
-                    const std::string tail = stop_matcher.flush();
-                    if (!tail.empty()) {
-                        client_ok = send_all(cfd, chunks.delta(tail));
-                    }
-                }
-                if (client_ok) {
-                    (void)send_all(cfd, chunks.finish(finish, metrics, req.include_usage));
-                }
+                (void)stream_sse_response(
+                    cfd, cid, req.model, serve_sse::CompletionKind::Chat, req.stop,
+                    req.include_usage, cb.keepalive_interval_ms,
+                    sse_async_enabled(std::getenv("STRATA_KFD_SSE_ASYNC")), metrics,
+                    [&](const std::function<bool(std::string_view)>& on_delta,
+                        serve_sse::StreamMetrics& m) -> std::string {
+                        if (!cb.generate) return "error";
+                        return cb.generate(/*is_chat=*/true, req.messages, std::string{},
+                                           req.max_tokens, on_delta, m);
+                    });
             } else {
                 std::string full_text;
                 std::string finish = cb.generate
@@ -534,53 +725,16 @@ private:
             } response_guard{cb.on_response_sent};
 
             if (req.stream) {
-                serve_sse::SseChunkFormatter chunks(cid, req.model, serve_sse::CompletionKind::Text);
-                const std::string sse_hdr =
-                    "HTTP/1.1 200 OK\r\n"
-                    "Content-Type: text/event-stream; charset=utf-8\r\n"
-                    "Cache-Control: no-cache\r\n"
-                    "Access-Control-Allow-Origin: *\r\n"
-                    "Connection: close\r\n\r\n";
-                bool client_ok = send_all(cfd, sse_hdr);
-                const uint64_t ka_ms = cb.keepalive_interval_ms > 0u
-                    ? serve_sse::clamp_keepalive_interval_ms(cb.keepalive_interval_ms) : 0u;
-                auto last_keepalive = std::chrono::steady_clock::now();
-                std::string finish = "error";
-                if (client_ok && cb.generate) {
-                    finish = cb.generate(
-                        /*is_chat=*/false, no_msgs, req.prompt, req.max_tokens,
-                        [&](std::string_view fresh) -> bool {
-                            if (fresh.empty()) {
-                                if (ka_ms > 0u) {
-                                    const auto now = std::chrono::steady_clock::now();
-                                    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        now - last_keepalive).count();
-                                    if (elapsed_ms >= static_cast<int64_t>(ka_ms)) {
-                                        last_keepalive = now;
-                                        client_ok = send_all(cfd, serve_sse::format_sse_keepalive());
-                                        return client_ok;
-                                    }
-                                }
-                                return true;
-                            }
-                            auto sr = stop_matcher.push(fresh);
-                            if (!sr.emit.empty()) {
-                                client_ok = send_all(cfd, chunks.delta(sr.emit));
-                                last_keepalive = std::chrono::steady_clock::now();
-                                if (!client_ok) return false;
-                            }
-                            return !sr.stopped;
-                        },
-                        metrics);
-                }
-                if (stop_matcher.stopped()) finish = "stop";
-                else if (client_ok) {
-                    const std::string tail = stop_matcher.flush();
-                    if (!tail.empty()) client_ok = send_all(cfd, chunks.delta(tail));
-                }
-                if (client_ok) {
-                    (void)send_all(cfd, chunks.finish(finish, metrics, req.include_usage));
-                }
+                (void)stream_sse_response(
+                    cfd, cid, req.model, serve_sse::CompletionKind::Text, req.stop,
+                    req.include_usage, cb.keepalive_interval_ms,
+                    sse_async_enabled(std::getenv("STRATA_KFD_SSE_ASYNC")), metrics,
+                    [&](const std::function<bool(std::string_view)>& on_delta,
+                        serve_sse::StreamMetrics& m) -> std::string {
+                        if (!cb.generate) return "error";
+                        return cb.generate(/*is_chat=*/false, no_msgs, req.prompt,
+                                           req.max_tokens, on_delta, m);
+                    });
             } else {
                 std::string full_text;
                 std::string finish = cb.generate

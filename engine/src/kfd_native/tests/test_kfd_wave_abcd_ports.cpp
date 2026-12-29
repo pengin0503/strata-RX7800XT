@@ -27,10 +27,14 @@
 
 #include <array>
 #include <bit>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <mutex>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -3128,6 +3132,211 @@ void test_port44_compressed_rollback_guard() {
     }
 }
 
+// 44. Glimmer port 45: bounded single-writer async SSE queue (default OFF).
+void test_port45_async_sse_writer() {
+    KFD_CHECK(!http_serve::sse_async_enabled(nullptr));
+    KFD_CHECK(!http_serve::sse_async_enabled(""));
+    KFD_CHECK(!http_serve::sse_async_enabled("0"));
+    KFD_CHECK(!http_serve::sse_async_enabled("true"));
+    KFD_CHECK(http_serve::sse_async_enabled("1"));
+
+    // FIFO ordering, ownership copy, empty no-op, close drain and idempotence.
+    {
+        std::mutex mu;
+        std::string got;
+        http_serve::SseAsyncWriter writer(
+            [&](std::string_view bytes) {
+                std::lock_guard<std::mutex> lk(mu);
+                got.append(bytes);
+                return true;
+            }, 64u);
+        std::string mutable_chunk = "alpha";
+        KFD_CHECK(writer.enqueue(mutable_chunk));
+        mutable_chunk.assign("XXXXX"); // queue owns its copy
+        KFD_CHECK(writer.enqueue("beta"));
+        const std::string oversized(80u, 'z');
+        KFD_CHECK(writer.enqueue(oversized)); // > cap: drains then sends synchronously
+        KFD_CHECK(writer.enqueue(std::string_view{}));
+        KFD_CHECK(writer.ok());
+        writer.close();
+        KFD_CHECK(writer.ok());
+        writer.close(); // idempotent
+        KFD_CHECK(!writer.enqueue("after-close"));
+        std::lock_guard<std::mutex> lk(mu);
+        KFD_CHECK(got == "alphabeta" + oversized);
+    }
+
+    // Backpressure: un-sent bytes never exceed the cap; producer resumes once
+    // the blocked writer drains.
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool entered = false;
+        bool release = false;
+        std::string got;
+        std::atomic<bool> producer_done{false};
+        std::atomic<bool> producer_ok{true};
+        http_serve::SseAsyncWriter writer(
+            [&](std::string_view bytes) {
+                std::unique_lock<std::mutex> lk(mu);
+                entered = true;
+                cv.notify_all();
+                cv.wait(lk, [&] { return release; });
+                got.append(bytes);
+                return true;
+            }, 16u);
+        std::string expected;
+        for (char c = 'A'; c < 'F'; ++c) {
+            expected.append(16u, c);
+        }
+        std::thread producer([&] {
+            for (char c = 'A'; c < 'F'; ++c) {
+                if (!writer.enqueue(std::string(16u, c))) {
+                    producer_ok.store(false);
+                    break;
+                }
+            }
+            producer_done.store(true);
+        });
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return entered; });
+        }
+        KFD_CHECK(!producer_done.load());
+        KFD_CHECK(writer.pending_bytes() <= 16u);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release = true;
+        }
+        cv.notify_all();
+        producer.join();
+        KFD_CHECK(producer_ok.load());
+        KFD_CHECK(producer_done.load());
+        writer.close();
+        std::lock_guard<std::mutex> lk(mu);
+        KFD_CHECK(got == expected);
+    }
+
+    // Oversized single frame: blocks until that frame has been sent, and no
+    // prefix/suffix is truncated.
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool entered = false;
+        bool release = false;
+        std::string got;
+        std::atomic<bool> enqueue_done{false};
+        std::atomic<bool> enqueue_ok{false};
+        http_serve::SseAsyncWriter writer(
+            [&](std::string_view bytes) {
+                std::unique_lock<std::mutex> lk(mu);
+                entered = true;
+                cv.notify_all();
+                cv.wait(lk, [&] { return release; });
+                got.append(bytes);
+                return true;
+            }, 16u);
+        const std::string big(40u, 'Q');
+        std::thread producer([&] {
+            enqueue_ok.store(writer.enqueue(big));
+            enqueue_done.store(true);
+        });
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return entered; });
+        }
+        KFD_CHECK(!enqueue_done.load());
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release = true;
+        }
+        cv.notify_all();
+        producer.join();
+        KFD_CHECK(enqueue_ok.load());
+        KFD_CHECK(enqueue_done.load());
+        writer.close();
+        std::lock_guard<std::mutex> lk(mu);
+        KFD_CHECK(got == big);
+    }
+
+    // Send failure poisons the queue: later enqueues fail, queued frames are
+    // dropped rather than partially delivered, and close() joins the writer.
+    {
+        std::mutex mu;
+        std::string got;
+        int calls = 0;
+        http_serve::SseAsyncWriter writer(
+            [&](std::string_view bytes) {
+                std::lock_guard<std::mutex> lk(mu);
+                ++calls;
+                if (calls == 2) return false;
+                got.append(bytes);
+                return true;
+            }, 64u);
+        KFD_CHECK(writer.enqueue("one"));
+        KFD_CHECK(writer.enqueue("two"));
+        KFD_CHECK(writer.enqueue("three"));
+        writer.close();
+        KFD_CHECK(!writer.ok());
+        KFD_CHECK(!writer.enqueue("four"));
+        std::lock_guard<std::mutex> lk(mu);
+        KFD_CHECK(calls == 2);
+        KFD_CHECK(got == "one");
+    }
+
+    // A throwing send callback is treated as a connection failure.
+    {
+        http_serve::SseAsyncWriter writer(
+            [](std::string_view) -> bool { throw std::runtime_error("send failed"); }, 16u);
+        (void)writer.enqueue("x");
+        writer.close();
+        KFD_CHECK(!writer.ok());
+    }
+
+    // Full SSE response path (injected sink, no socket): default sync output
+    // and opt-in async output are byte-identical, including role frame, stop
+    // holdback, finish reason and [DONE].
+    {
+        const auto run = [](bool async_sse) {
+            std::mutex mu;
+            std::string wire;
+            strata::glimmer::serve_sse::StreamMetrics metrics{};
+            metrics.prompt_tokens = 5u;
+            metrics.completion_tokens = 3u;
+            metrics.prefill_ms = 2.0;
+            metrics.decode_ms = 4.0;
+            strata::glimmer::serve_sse::StopSequenceConfig stop{};
+            stop.sequences = {"STOP"};
+            const std::string finish = http_serve::stream_sse_response(
+                -1, "cid-1", "model-x", strata::glimmer::serve_sse::CompletionKind::Chat, stop,
+                /*include_usage=*/false, /*keepalive_interval_ms=*/0u, async_sse, metrics,
+                [&](const std::function<bool(std::string_view)>& on_delta,
+                    strata::glimmer::serve_sse::StreamMetrics&) -> std::string {
+                    if (!on_delta("hello ")) return "stop";
+                    if (!on_delta("STOP")) return "stop";
+                    (void)on_delta("world");
+                    return "length";
+                },
+                [&](std::string_view bytes) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    wire.append(bytes);
+                    return true;
+                });
+            KFD_CHECK(finish == "stop");
+            return wire;
+        };
+        const std::string sync_wire = run(false);
+        const std::string async_wire = run(true);
+        KFD_CHECK(sync_wire == async_wire);
+        KFD_CHECK(sync_wire.starts_with("HTTP/1.1 200 OK\r\n"));
+        KFD_CHECK(sync_wire.find("\"role\":\"assistant\"") != std::string::npos);
+        KFD_CHECK(sync_wire.find("hello ") != std::string::npos);
+        KFD_CHECK(sync_wire.find("world") == std::string::npos);
+        KFD_CHECK(sync_wire.find("\"finish_reason\":\"stop\"") != std::string::npos);
+        KFD_CHECK(sync_wire.ends_with("data: [DONE]\n\n"));
+    }
+}
+
 void test_rotg4_splitk_and_vocab_parallel_lm_head() {
     using namespace strata::kfd::kv2bit;
     using namespace strata::kfd::hetero;
@@ -3568,8 +3777,9 @@ int main() {
     test_port46_hetero_codec_kv_estimate();
     test_port47_hot_pf128_gate();
     test_port44_compressed_rollback_guard();
+    test_port45_async_sse_writer();
     test_rotg4_splitk_and_vocab_parallel_lm_head();
     test_port_upstream_11615_swa_tail_checkpoint();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (39/39, 0 HIP, 0 ROCr)\n";
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (40/40, 0 HIP, 0 ROCr)\n";
     return 0;
 }

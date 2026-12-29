@@ -82,6 +82,8 @@ function LegacyChatModelPicker() {
     const tooBig = !!version && library?.mode === 'real' && versionFit(version, hardware, contextTokens(engine?.beginner?.contextLength ?? '32K')).zone === 'too-big';
     const rawPct = version?.progress?.pct;
     const safePct = typeof rawPct === 'number' && Number.isFinite(rawPct) ? Math.min(100, Math.max(0, rawPct)) : 0;
+    // Announce the stage, not every percent tick: keying on the stage mounts a fresh live region only when it changes.
+    const switchStage = status?.busy ? tr(version?.progress?.stage ?? status.label) : '';
     async function apply() {
         if (!version || pending)
             return;
@@ -166,7 +168,7 @@ function LegacyChatModelPicker() {
     <Dialog open={!!version} compact title={tr(status?.busy ? `${status.label} ${version?.name ?? ''}` : `Switch to ${version?.name ?? ''}?`)} onClose={() => !pending && setSelected(null)} actions={<><Btn disabled={pending} onClick={() => setSelected(null)}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={pending || status?.busy || !status?.installed || tooBig || !lifecycle.allowed} onClick={() => void apply()}>{tr(pending ? 'Working…' : status?.busy ? status.label : status?.action)}</Btn></>}>
       {tr(version ? <div className="stack stack--sm"><p><strong>{tr(version.family)}</strong><br /><span className="small muted">{tr(version.name)} · {tr(version.quant)} · {tr(safeDiskGb(version.diskGb))}</span></p>
         <p className="small">{tr("This switches the model version for all chats. Your conversations stay saved.")}</p>
-        {tr(status?.busy ? <Bar value={safePct} label={tr(version.progress?.stage ?? status.label)}/> : null)}
+        {tr(status?.busy ? <><Bar value={safePct} label={tr(version.progress?.stage ?? status.label)}/><span className="sr-only" role="status" aria-live="polite" key={switchStage}>{switchStage}</span></> : null)}
         {tr(tooBig ? <p className="small inline-error" role="alert">{tr("This version needs more memory at the current context. Choose a smaller version or reduce context in Engine.")}</p> : null)}
         {tr(!lifecycle.allowed ? <p className="small muted" role="status">{tr(lifecycle.reason)}</p> : null)}
         {tr(error || version.error ? <ErrorNotice message={error || version.error!}/> : null)}

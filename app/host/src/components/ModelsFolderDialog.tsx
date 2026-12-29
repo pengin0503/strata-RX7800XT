@@ -173,6 +173,8 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
     const safeIndex = progress && Number.isFinite(progress.index) && progress.index > 0 ? progress.index : 0;
     const safeCount = progress && Number.isFinite(progress.count) && progress.count > 0 ? progress.count : 0;
     const percent = safeTotal > 0 ? Math.min(100, Math.max(0, Math.round((safeDone / safeTotal) * 100))) : 0;
+    // Announce each new file being copied, not every GB/percent tick: keying on the file mounts a fresh live region only on change.
+    const moveStage = progress ? tr('Now copying: {0}, file {1} of {2}', [modelName(progress.group, native) ?? progress.group, safeIndex, safeCount]) : tr('Moving your models');
     const planNames = useMemo(() => (plan?.models ?? []).map(m => ({ ...m, label: modelName(m.group, native) })).filter(m => m.label), [plan, native]);
     const ime = useImeKeys();
 
@@ -220,7 +222,7 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
 
     <Dialog className="models-dialog" open={!!moving && !outcome} compact noClose title={tr('Moving your models')} onClose={() => undefined}
       actions={<Btn disabled={stopping} onClick={() => void stop()}>{tr(stopping ? 'Stopping…' : 'Stop moving')}</Btn>}>
-      <div className="models-free"><Bar value={percent} label={tr('Progress')}/><div className="models-free__row small"><span><strong>{tr('{0} of {1} GB', [progress ? (safeDone / 1e9 >= 10 ? Math.round(safeDone / 1e9) : (safeDone / 1e9).toFixed(1)) : 0, Math.round(safeTotal / 1e9)])}</strong></span><span className="muted">{progress && !progress.sameDrive ? timeLeft(progress.secondsLeft) : null}</span></div></div>
+      <div className="models-free"><Bar value={percent} label={tr('Progress')}/><span className="sr-only" role="status" aria-live="polite" key={moveStage}>{moveStage}</span><div className="models-free__row small" aria-live="off"><span><strong>{tr('{0} of {1} GB', [progress ? (safeDone / 1e9 >= 10 ? Math.round(safeDone / 1e9) : (safeDone / 1e9).toFixed(1)) : 0, Math.round(safeTotal / 1e9)])}</strong></span><span className="muted">{progress && !progress.sameDrive ? timeLeft(progress.secondsLeft) : null}</span></div></div>
       <p className="small">{tr('Keep Strata open. You can keep using other apps. Your models cannot be loaded until the move is done.')}</p>
       {progress ? <details className="models-details"><summary>{tr('Details')}</summary><ul>
         <li>{tr('Now copying: {0}, file {1} of {2}', [modelName(progress.group, native) ?? progress.group, safeIndex, safeCount])}</li>

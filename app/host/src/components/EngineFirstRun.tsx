@@ -235,6 +235,8 @@ export function EngineFirstRun({ onDone }: { onDone: () => void }) {
     const jobFailure = guiFailureText(jobError, failureFallback);
     const problemFailure = guiFailureText(problem, failureFallback);
     const jobRawDetails = [job?.details, jobError && jobError !== jobFailure ? jobError : ''].filter(Boolean).join('\n');
+    // Announce the download stage, not every MB/percent tick.
+    const downloadStage = tr(job?.summary ?? 'Downloading the engine');
     const rawPercent = Number(job?.result?.install?.download?.percent ?? 0);
     const percent = Number.isFinite(rawPercent) ? Math.max(0, Math.min(100, rawPercent)) : 0;
     const rawBytes = info?.offer?.bytes ?? 0;
@@ -253,8 +255,8 @@ export function EngineFirstRun({ onDone }: { onDone: () => void }) {
     }
     else if (running) {
         body = <><div className="onboard-welcome-copy"><h1 tabIndex={-1} data-initial-focus>{tr("Downloading the engine")}</h1>
-            <p>{bytes > 0 && job?.result?.install?.download ? `${doneMb} of ${totalMb} MB${eta ? ' · ' + eta : ''}` : tr(job?.summary ?? 'Starting…')}</p></div>
-            <div className="onboard-error" style={{ maxWidth: 520, margin: '0 auto', width: '100%' }}><Bar value={percent} label="Downloading the engine"/><p className="small muted" style={{ textAlign: 'center' }}>{tr("You can close Strata; it continues where it stopped.")}</p></div></>;
+            <p aria-live="off">{bytes > 0 && job?.result?.install?.download ? `${doneMb} of ${totalMb} MB${eta ? ' · ' + eta : ''}` : tr(job?.summary ?? 'Starting…')}</p></div>
+            <div className="onboard-error" style={{ maxWidth: 520, margin: '0 auto', width: '100%' }}><Bar value={percent} label="Downloading the engine"/><span className="sr-only" role="status" aria-live="polite" key={downloadStage}>{downloadStage}</span><p className="small muted" style={{ textAlign: 'center' }}>{tr("You can close Strata; it continues where it stopped.")}</p></div></>;
     }
     else if (!info) {
         body = <div className="onboard-welcome-copy"><h1 tabIndex={-1} data-initial-focus>{tr("Welcome to Strata")}</h1><p role="status">{tr("Looking at your graphics card…")}</p></div>;

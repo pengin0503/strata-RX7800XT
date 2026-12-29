@@ -2,7 +2,11 @@
 
 [Single-GPU KFD guide (日本語)](KFD_RX7800XT.md) · [Swift build](#pre-flight-verification-commands-linux-strata) · [Hardware measurements](RX7800XT_MEASURED_LEDGER.md) · [Rejected experiments](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) · [History](#history)
 
-## 移植設計（2026-12-28・36 は既定 OFF で実装済み／37〜47 は未実装、実機未測定）
+## 本家 Strata v0.2.45 の移植順（設計のみ）
+
+**[全体の移植設計・優先順位・検証条件](superpowers/specs/2026-12-29-strata-v0.2.45-port-design.md)** を参照。まず Swift のツール指定変更による再 prefill を減らす。続いて RTX 3060 の DFlash2 で KV 記録の待ち時間を確認し、Swift と KFD それぞれの会話キャッシュ境界を検証する。
+
+## Glimmer 移植設計（2026-12-28 の候補。36・46 は既定 OFF、44 はホスト側ガードまで）
 
 **[36〜47 の追加設計](research/RX7800XT_GLIMMER_PORTS_36_47.md)** · [01〜35 の適用条件と実験順](research/RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md) · [全47件の移植元](research/RX7800XT_GLIMMER_EXTERNAL_PORTS.md)
 

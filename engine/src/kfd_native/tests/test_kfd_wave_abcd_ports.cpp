@@ -3337,6 +3337,19 @@ void test_port45_async_sse_writer() {
     }
 }
 
+// 45. KFD HTTP serve socket/read tuning helpers (default OFF).
+void test_kfd_http_serve_tune_helpers() {
+    KFD_CHECK(!http_serve::http_tune_enabled(nullptr));
+    KFD_CHECK(!http_serve::http_tune_enabled(""));
+    KFD_CHECK(!http_serve::http_tune_enabled("0"));
+    KFD_CHECK(!http_serve::http_tune_enabled("true"));
+    KFD_CHECK(http_serve::http_tune_enabled("1"));
+    KFD_CHECK(http_serve::http_read_buffer_bytes(false) == 4096u);
+    KFD_CHECK(http_serve::http_read_buffer_bytes(true) == 64u * 1024u);
+    // Invalid fd fails cleanly without touching any socket binding.
+    KFD_CHECK(!http_serve::apply_tcp_nodelay(-1));
+}
+
 void test_rotg4_splitk_and_vocab_parallel_lm_head() {
     using namespace strata::kfd::kv2bit;
     using namespace strata::kfd::hetero;
@@ -3778,8 +3791,9 @@ int main() {
     test_port47_hot_pf128_gate();
     test_port44_compressed_rollback_guard();
     test_port45_async_sse_writer();
+    test_kfd_http_serve_tune_helpers();
     test_rotg4_splitk_and_vocab_parallel_lm_head();
     test_port_upstream_11615_swa_tail_checkpoint();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (40/40, 0 HIP, 0 ROCr)\n";
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (41/41, 0 HIP, 0 ROCr)\n";
     return 0;
 }

@@ -17,6 +17,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -148,6 +149,22 @@ inline bool send_all(int fd, std::string_view data) noexcept {
 // connection failed, so no byte is dropped or truncated.
 [[nodiscard]] inline bool sse_async_enabled(const char* value) noexcept {
     return value != nullptr && std::string_view(value) == "1";
+}
+
+// KFD HTTP serve socket/read tuning opt-in (default OFF): parity with the HIP
+// Glimmer HTTP server's TCP_NODELAY, plus a 64 KiB recv buffer and one-shot
+// request-body reserve for long prompts instead of 4 KiB recv + growth copies.
+[[nodiscard]] inline bool http_tune_enabled(const char* value) noexcept {
+    return value != nullptr && std::string_view(value) == "1";
+}
+
+[[nodiscard]] inline bool apply_tcp_nodelay(int fd) noexcept {
+    const int one = 1;
+    return ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0;
+}
+
+[[nodiscard]] constexpr size_t http_read_buffer_bytes(bool tuned) noexcept {
+    return tuned ? (64u * 1024u) : 4096u;
 }
 
 class SseAsyncWriter {
@@ -551,17 +568,27 @@ private:
     }
 
     void handle_client(int cfd, const ServerCallbacks& cb) {
+        const bool http_tune = http_tune_enabled(std::getenv("STRATA_KFD_HTTP_TUNE"));
         timeval rcv_tv{5, 0};
         timeval snd_tv{30, 0};
         (void)::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
         (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+        if (http_tune) (void)apply_tcp_nodelay(cfd);
 
         constexpr size_t kMaxHeaderBytes = 16u * 1024u;
         constexpr size_t kMaxBodyBytes   = 4u * 1024u * 1024u;
 
         std::string raw;
         raw.reserve(4096);
-        char buf[4096];
+        char default_buf[4096];
+        char* buf = default_buf;
+        size_t buf_bytes = sizeof(default_buf);
+        std::unique_ptr<char[]> tuned_buf;
+        if (http_tune) {
+            buf_bytes = http_read_buffer_bytes(true);
+            tuned_buf = std::make_unique<char[]>(buf_bytes);
+            buf = tuned_buf.get();
+        }
         size_t header_end = std::string::npos;
         size_t content_len = 0;
         bool bad_te = false;
@@ -573,7 +600,7 @@ private:
                 send_json(cfd, 408, "Request Timeout", "{\"error\":{\"message\":\"Request read timeout\"}}");
                 return;
             }
-            const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+            const ssize_t n = ::recv(cfd, buf, buf_bytes, 0);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
             raw.append(buf, static_cast<size_t>(n));
@@ -595,6 +622,7 @@ private:
                                   "{\"error\":{\"message\":\"Request body exceeds 4 MiB limit\"}}");
                         return;
                     }
+                    if (http_tune) raw.reserve(header_end + 4u + content_len);
                 }
             }
             if (header_end != std::string::npos && raw.size() >= header_end + 4u + content_len) {

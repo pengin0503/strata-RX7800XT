@@ -630,6 +630,13 @@ class MockEngine:
 START_RETRIES = max(0, int(os.environ.get("STRATA_START_RETRIES", "3") or 0))
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 def transient_start_failure(log: str | None, offset: int, elapsed_s: float, rc: int | None = None) -> bool:
     """True when the start that wrote the log from `offset` failed the transient way above: within 30 s, and its lines
     are only the launcher's own "engine started" line plus (optionally) a GPU runtime failure.  An exit with no line
@@ -1329,12 +1336,21 @@ class StrataEngine:
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.arrivals = collections.deque(maxlen=64)   # monotonic times of the last requests that came for the control lines (STRATA_COALESCE_*)
             self.ctl_epoch = 0                          # how often the control lines were taken
+            self._encode_pending = 0                    # prompts currently being rendered/tokenized for this engine (PR #11650)
+            self._encode_pending_lock = threading.Lock()
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
         self.wlock = threading.Lock()                   # stdin writes from several request threads
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
+
+    def _get_encode_pending(self) -> int:
+        lock = getattr(self, "_encode_pending_lock", None)
+        if lock is None:
+            return int(getattr(self, "_encode_pending", 0))
+        with lock:
+            return int(getattr(self, "_encode_pending", 0))
 
     def _update_info(self, line):
         fields = {}
@@ -2598,6 +2614,16 @@ class StrataEngine:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                if solo and not embeddings and self.muse_burst_grace and getattr(self, "muse_engine", False) and self.batch > 1:
+                    # PR #11650 (opt-in via STRATA_MUSE_BURST_GRACE): concurrent arrivals encode prompts a few ms apart.
+                    if self._get_encode_pending() <= 0:
+                        time.sleep(0.05)
+                        with self.slot_cv:
+                            alone = not any(self.slot_busy) and self.waiting == 0
+                        solo = (alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                                and self._get_encode_pending() <= 0)
+                    else:
+                        solo = False
                 if solo:
                     if cancel.is_set():
                         return
@@ -5381,6 +5407,10 @@ class Service:
         self.instance_id = uuid.uuid4().hex
         self.status_lock = threading.Lock()
         self.admission_changed = threading.Condition(self.status_lock)
+        self._encode_lock = threading.Lock()             # PR #11650: serialize prompt rendering/tokenization
+        self._encode_pending = 0                         # prompts rendering/tokenizing right now (for the burst solo grace)
+        self._encode_pending_lock = threading.Lock()
+        self.muse_burst_grace = _env_flag("STRATA_MUSE_BURST_GRACE")
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.offline = False                             # no image URL fetch or MCP subprocess in strict local mode
         self.telemetry_key = ""                         # optional read-only key, valid only on /v1/telemetry
@@ -6769,6 +6799,29 @@ class Service:
         return history + tail + suffix
 
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
+        """Serialize rendering/tokenization across concurrent requests and track pending encodes (PR #11650)."""
+        engine = getattr(self, "engine", None)
+        owner = engine if engine is not None and hasattr(engine, "_encode_pending") else self
+        lock = getattr(owner, "_encode_pending_lock", None)
+        if lock is None:
+            lock = self._encode_pending_lock
+        with lock:
+            owner._encode_pending = getattr(owner, "_encode_pending", 0) + 1
+        try:
+            with self._encode_lock:
+                return self._encode_prompt_locked(messages, tools, kwargs, store)
+        finally:
+            with lock:
+                owner._encode_pending = max(0, getattr(owner, "_encode_pending", 1) - 1)
+
+    def _get_encode_pending(self) -> int:
+        lock = getattr(self, "_encode_pending_lock", None)
+        if lock is None:
+            return int(getattr(self, "_encode_pending", 0))
+        with lock:
+            return int(getattr(self, "_encode_pending", 0))
+
+    def _encode_prompt_locked(self, messages, tools, kwargs, store: bool = True) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only

@@ -8,14 +8,19 @@ from __future__ import annotations
 import random
 import re
 import sys
+import threading
+import time
+import types
 import unittest
+from unittest import mock
 from pathlib import Path
+import os
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, Service, _env_flag  # noqa: E402
 from strata_tokenizer import PromptEncoder, plain_agree_until  # noqa: E402
 
 
@@ -190,6 +195,54 @@ class Served(unittest.TestCase):
                 reused += svc.prompts.last_reused > 0
                 msgs.append({"role": "assistant", "content": text()})
         self.assertGreater(reused, 1000)
+
+
+class EncodeSerialization(unittest.TestCase):
+    """PR #11650: prompt rendering/tokenization is serialized and pending encodes are countable."""
+
+    def test_encode_serialization_threadsafe(self):
+        svc = Service.__new__(Service)
+        svc._encode_lock = threading.Lock()
+        svc._encode_pending_lock = threading.Lock()
+        svc.engine = types.SimpleNamespace(_encode_pending=0, _encode_pending_lock=threading.Lock())
+        guard = threading.Lock()
+        state = {"active": 0, "max_active": 0, "max_pending": 0, "seen": 0}
+
+        def locked(messages, tools, kwargs, store=True):
+            with guard:
+                state["active"] += 1
+                state["seen"] += 1
+                state["max_active"] = max(state["max_active"], state["active"])
+                state["max_pending"] = max(state["max_pending"], svc.engine._encode_pending)
+            time.sleep(0.03)
+            with guard:
+                state["active"] -= 1
+            return [len(messages)]
+
+        svc._encode_prompt_locked = locked
+        barrier = threading.Barrier(4)
+        threads = [threading.Thread(target=lambda: (barrier.wait(), svc.encode_prompt([{"role": "user", "content": "x"}], [], {})))
+                   for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(state["seen"], 4)
+        self.assertEqual(state["max_active"], 1)
+        self.assertGreaterEqual(state["max_pending"], 2)
+        self.assertEqual(svc.engine._encode_pending, 0)
+        self.assertEqual(svc._get_encode_pending(), 0)
+
+    def test_burst_grace_is_opt_in(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_MUSE_BURST_GRACE", None)
+            self.assertFalse(_env_flag("STRATA_MUSE_BURST_GRACE"))
+        for off in ("0", "off", "false", ""):
+            with mock.patch.dict(os.environ, {"STRATA_MUSE_BURST_GRACE": off}):
+                self.assertFalse(_env_flag("STRATA_MUSE_BURST_GRACE"), off)
+        for on in ("1", "true", "yes", "ON"):
+            with mock.patch.dict(os.environ, {"STRATA_MUSE_BURST_GRACE": on}):
+                self.assertTrue(_env_flag("STRATA_MUSE_BURST_GRACE"), on)
 
 
 if __name__ == "__main__":

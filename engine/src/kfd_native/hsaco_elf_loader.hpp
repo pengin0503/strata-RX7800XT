@@ -113,8 +113,11 @@ struct LoadedHsaco {
 };
 
 // Loads all PT_LOAD segments into KFD EXECUTABLE memory with 256B ISA align + 384B prefetch tail.
+// `memory_pre_zeroed` skips the image clear when the allocator already
+// zeroed the whole aligned allocation (avoids clearing every .hsaco twice).
 template <typename GpuAllocFn>
-Result<LoadedHsaco> load_hsaco_pt_load(std::span<const uint8_t> elf_bytes, GpuAllocFn&& gpu_alloc) {
+Result<LoadedHsaco> load_hsaco_pt_load(std::span<const uint8_t> elf_bytes, GpuAllocFn&& gpu_alloc,
+                                       bool memory_pre_zeroed = false) {
     if (elf_bytes.size() < sizeof(Elf64_Ehdr)) {
         return make_error(KfdErrc::ElfInvalid, 0, "ELF64 header truncated");
     }
@@ -176,7 +179,7 @@ Result<LoadedHsaco> load_hsaco_pt_load(std::span<const uint8_t> elf_bytes, GpuAl
         return make_error(KfdErrc::MmapFailed, 0, "KFD executable allocation failed or misaligned");
     }
 
-    std::memset(host_ptr, 0, alloc_size);
+    if (!memory_pre_zeroed) std::memset(host_ptr, 0, alloc_size);
     for (const auto& ph : loads) {
         if (ph.p_offset > elf_bytes.size() || ph.p_filesz > elf_bytes.size() - ph.p_offset) {
             return make_error(KfdErrc::ElfInvalid, 0, "PT_LOAD segment exceeds ELF buffer");

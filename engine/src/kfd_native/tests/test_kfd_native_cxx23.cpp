@@ -192,6 +192,16 @@ static void test_elf64_loader_and_relocations() {
     assert(loaded.has_value());
     assert(loaded->alloc_size >= 512u + elf::kGfx11CodeEndTailBytes);
     assert((loaded->gpu_base_va & 0xFFull) == 0);
+    KFD_CHECK(loaded->host_ptr[512] == 0u); // default loader clears the image padding
+    std::vector<uint8_t> pre_zeroed_backing;
+    auto prezeroed = elf::load_hsaco_pt_load(elf_buf, [&](uint64_t sz, uint64_t /*align*/) {
+        pre_zeroed_backing.assign(sz, 0xCC);
+        return std::pair<uint64_t, uint8_t*>{0x7100'0000'0000ull, pre_zeroed_backing.data()};
+    }, /*memory_pre_zeroed=*/true);
+    KFD_CHECK(prezeroed.has_value());
+    // The allocator already cleared the image, so only PT_LOAD bytes change.
+    KFD_CHECK(prezeroed->host_ptr[512] == 0xCCu);
+    KFD_CHECK(prezeroed->host_ptr[0] == 0u);
 
     // Verify R_AMDGPU_RELATIVE64 (B + A)
     Elf64_Rela r{};

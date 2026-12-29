@@ -179,7 +179,8 @@ public:
                 if (!b) return {0ull, nullptr};
                 code_buf = *b;
                 return {code_buf.gpu_va, static_cast<uint8_t*>(code_buf.host_ptr)};
-            });
+            },
+            /*memory_pre_zeroed=*/!skip_zero);
         if (!loaded) {
             if (code_buf.gpu_va != 0ull) drv.free_buffer(code_buf);
             return Unexpected(loaded.error());

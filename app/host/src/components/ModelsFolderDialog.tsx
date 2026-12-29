@@ -6,8 +6,18 @@ import { nativeAction, refreshNative, useNative, type NativeJob, type NativeStat
 import { nativeShortName } from '../lib/native-names';
 import { sizeGb } from '../lib/format';
 import { useImeKeys } from '../lib/ime-keys';
+import { guiFailureText } from '../lib/plain-errors';
 
 type Choice = 'move' | 'keep' | 'empty';
+const FOLDER_FAILURE_FALLBACK = 'The operation could not finish. Check the engine connection and try again.';
+/** Plain sentence for the alert; raw HTTP/ENOENT text stays one click away under Details. */
+function folderFailure(e: unknown): { message: string; details?: string } {
+    const raw = e instanceof Error ? e.message : String(e);
+    const message = guiFailureText(raw, FOLDER_FAILURE_FALLBACK);
+    const bodyDetails = ((e as ApiError)?.body as { details?: string } | undefined)?.details;
+    const details = [message !== raw ? raw : '', bodyDetails ?? ''].filter(Boolean).join('\n');
+    return { message, details: details || undefined };
+}
 interface Plan {
     ok: boolean;
     issue: { code: string; message: string; details: string } | null;
@@ -98,7 +108,7 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
             setUnfinished(null);
             if (result?.id) { setJobId(result.id); setOutcome(null); await refreshNative(true); }
         }
-        catch (e) { if (mounted.current) setError({ message: e instanceof Error ? e.message : String(e), details: ((e as ApiError)?.body as { details?: string } | undefined)?.details }); }
+        catch (e) { if (mounted.current) setError(folderFailure(e)); }
         finally { if (mounted.current) setPending(false); }
     }
     async function leaveMove() {
@@ -113,7 +123,7 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
             setUnfinished(null);
             await refreshNative(true);
         }
-        catch (e) { if (mounted.current) setError({ message: e instanceof Error ? e.message : String(e), details: ((e as ApiError)?.body as { details?: string } | undefined)?.details }); }
+        catch (e) { if (mounted.current) setError(folderFailure(e)); }
         finally { if (mounted.current) setPending(false); }
     }
 
@@ -137,7 +147,7 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
         catch (e) {
             if (!mounted.current || seq !== pickSeq.current) return;
             if (e instanceof ApiError && e.status === 501) { setTyping(true); setError({ message: e.message }); }
-            else setError({ message: e instanceof Error ? e.message : String(e), details: ((e as ApiError)?.body as { details?: string } | undefined)?.details });
+            else setError(folderFailure(e));
         }
         finally { if (mounted.current && seq === pickSeq.current) setPending(false); }
     }
@@ -156,14 +166,14 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
             await refreshNative(true);
             if (mounted.current) leave();
         }
-        catch (e) { if (mounted.current) setError({ message: e instanceof Error ? e.message : String(e), details: ((e as ApiError)?.body as { details?: string } | undefined)?.details }); }
+        catch (e) { if (mounted.current) setError(folderFailure(e)); }
         finally { if (mounted.current) setPending(false); }
     }
     async function stop() {
         if (!moving) return;
         setStopping(true);
         try { await nativeAction(`operations/${encodeURIComponent(moving.id)}/cancel`); }
-        catch (e) { if (mounted.current) { setStopping(false); setError({ message: e instanceof Error ? e.message : String(e) }); } }
+        catch (e) { if (mounted.current) { setStopping(false); setError(folderFailure(e)); } }
     }
     function closeResult() { setOutcome(null); setJobId(null); setResumed(null); leave(); setNotice(''); }
 

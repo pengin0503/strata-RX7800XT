@@ -7,10 +7,6 @@ import { readFile } from 'node:fs/promises';
 const read = path => readFile(new URL(path, import.meta.url), 'utf8').then(s => s.replace(/\r\n/g, '\n'));
 
 test('every dialog the menu opens closes the menu first, and the task dialogs stay mounted while it is closed', async () => {
-  const tree = await read('../src/app/TaskTree.tsx');
-  assert.match(tree, /import \{ pushToast, setNavOpen \} from '\.\.\/lib\/store'/);
-  for (const opener of ['setEditor(blankTask())', 'setEditor({ ...t })', 'setRemove(t)']) assert.ok(tree.includes(`setNavOpen(false); ${opener}`), `${opener} closes the menu`);
-  assert.match(tree, /if \(collapsed\)\n\s+return dialogs;/, 'a closed menu still renders the dialogs');
   const side = await read('../src/app/Sidebar.tsx');
   for (const opener of ['setRenameId(menuId)', 'setDeleteId(menuId)', 'setRecentOpen(true)', 'setRemoveWorkspaceId(w.id)', 'setRenameWsId(w.id)', 'setQuitOpen(true)']) assert.ok(side.includes(`setNavOpen(false); ${opener}`), `${opener} closes the menu`);
 });

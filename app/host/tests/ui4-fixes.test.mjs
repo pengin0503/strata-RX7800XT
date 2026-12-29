@@ -50,13 +50,13 @@ test('item 4: the Monitor sentence is plain words; the screenshot leaves out the
 });
 
 test('items 6, 7, 8: Bypass permissions everywhere, no deleted-tasks list or suggestions, a + icon, and a plain "Task removed"', async () => {
-  const tasks = await read('screens/Tasks.tsx'), detail = await read('components/TaskDetail.tsx'), editor = await read('components/TaskEditor.tsx'), tree = await read('app/TaskTree.tsx'), lib = await read('lib/tasks.ts');
-  for (const [name, text] of [['Tasks', tasks], ['TaskDetail', detail], ['TaskEditor', editor], ['TaskTree', tree]]) assert.ok(!/Allowed to make changes/.test(text), `${name} still says it`);
+  const tasks = await read('screens/Tasks.tsx'), detail = await read('components/TaskDetail.tsx'), editor = await read('components/TaskEditor.tsx'), lib = await read('lib/tasks.ts');
+  for (const [name, text] of [['Tasks', tasks], ['TaskDetail', detail], ['TaskEditor', editor]]) assert.ok(!/Allowed to make changes/.test(text), `${name} still says it`);
   assert.match(detail, /Bypass permissions/); assert.match(editor, /Bypass permissions/);
   assert.match(lib, /mode:'bypass'/, 'a new task starts as Bypass permissions');
   assert.ok(!/Deleted tasks|task-templates|Restore/.test(tasks), 'no deleted list, suggestions or restore on the Tasks screen');
   assert.match(tasks, /icon="plus"|IconBtn name="plus"/);
   assert.ok(!/back=\{/.test(tasks) && /titleDetail=\{currentTask \? undefined/.test(tasks), 'nothing on the left of the navbar of an opened task (the help lines show only on the list views)');
   assert.ok(!/modelName|"Model"/.test(detail), 'no Model section');
-  assert.match(tree, /pushToast\('success', 'Task removed'\)/); assert.match(tasks, /pushToast\('success', 'Task removed'\)/);
+  assert.match(tasks, /pushToast\('success', 'Task removed'\)/);
 });

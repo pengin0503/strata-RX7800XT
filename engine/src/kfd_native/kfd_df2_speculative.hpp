@@ -549,11 +549,6 @@ public:
             std::cerr << "[FAIL] DFlash-2 Q8_0 drafter requires rebuilt glimmer_hsaco_offline with Q8_0 Tile-16-SOA kernels\n";
             return false;
         }
-        const auto* k_conv_s0_i8 = reg.find("df2_conv_s0_vec4_i8_kernel");
-        const auto* k_q4k_i8     = reg.find("gemm_wmma_q4k_i8_kernel");
-        const bool use_wave_b_i8 = false && (k_conv_s0_i8 != nullptr && k_q4k_i8 != nullptr &&
-                                    k_conv_s0_i8->private_segment_fixed_size == 0u &&
-                                    k_q4k_i8->private_segment_fixed_size == 0u);
         if (!k_embd || !k_rms_f16 || !k_q4k || !k_q4k_qkv4 || !k_q4k_qkv2 || !k_q4k_gu ||
             !k_bf16 || !k_q6k || !k_conv_s0 || !k_conv_s1 || !k_inj5 || !k_qk_b ||
             !k_bidir || !k_topk_p8 || !k_topk_p13 || !k_topk_p16 || !k_topk_mrg || !k_sel_w32) {
@@ -597,8 +592,6 @@ public:
         const uint64_t d_dyn       = alloc_draft(static_cast<uint64_t>(kBlockSize) * 1664 * 4);
         const uint64_t d_dyn_part  = alloc_draft(4ull * static_cast<uint64_t>(kBlockSize) * 1664 * 4);
         const uint64_t d_conv_f16  = alloc_draft(static_cast<uint64_t>(kBlockSize) * H * 2);
-        const uint64_t d_conv_q8   = use_wave_b_i8 ? alloc_draft(static_cast<uint64_t>(kBlockSize) * H) : 0ull;
-        const uint64_t d_conv_sc   = use_wave_b_i8 ? alloc_draft(static_cast<uint64_t>(kBlockSize) * (H >> 5) * 4) : 0ull;
         const uint64_t d_q         = alloc_draft(static_cast<uint64_t>(kBlockSize) * 4096 * 4);
         const uint64_t d_k         = alloc_draft(static_cast<uint64_t>(kBlockSize) * 1024 * 4);
         const uint64_t d_v         = alloc_draft(static_cast<uint64_t>(kBlockSize) * 1024 * 4);
@@ -874,52 +867,35 @@ public:
             }
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec(lv.qt_attn_conv_proj == 8u ? "conv_proj_q8_0" : "conv_proj_bf16", dp_cur, t1); dp_cur = t1; }
-            if (use_wave_b_i8 && lv.qt_wq == 12u && lv.qt_wk == 12u && lv.qt_wv == 12u) {
+            if (bf16_sk > 1u) {
                 if (!HsacoRegistry::emit_kernel(
-                    ib_draft_, arena, drv, *k_conv_s0_i8, static_cast<uint32_t>((H + 127) / 128), kBlockSize, 1u, 32u, 1u, 1u,
-                    Df2ConvS0Vec4I8Args{d_norm, d_dyn, lv.attn_conv_base, d_conv_f16, d_conv_q8, d_conv_sc, kBlockSize, H})) return false;
-                ib_draft_.emit_intra_chain_barrier();
-                // Wave B Q4_K x INT8 Q/K/V projections (0-scratch Wave32)
-                if (!HsacoRegistry::emit_kernel(
-                    ib_draft_, arena, drv, *k_q4k_i8, static_cast<uint32_t>((4096 + 63) / 64), kBlockSize, 1u, 128u, 1u, 1u,
-                    Df2GemmWmmaQ4kI8Args{lv.wq, d_conv_q8, d_conv_sc, d_q, kBlockSize, 4096, H, 1.0f})) return false;
-                if (!HsacoRegistry::emit_kernel(
-                    ib_draft_, arena, drv, *k_q4k_i8, static_cast<uint32_t>((1024 + 63) / 64), kBlockSize, 1u, 128u, 1u, 1u,
-                    Df2GemmWmmaQ4kI8Args{lv.wk, d_conv_q8, d_conv_sc, d_k, kBlockSize, 1024, H, 1.0f})) return false;
-                if (!HsacoRegistry::emit_kernel(
-                    ib_draft_, arena, drv, *k_q4k_i8, static_cast<uint32_t>((1024 + 63) / 64), kBlockSize, 1u, 128u, 1u, 1u,
-                    Df2GemmWmmaQ4kI8Args{lv.wv, d_conv_q8, d_conv_sc, d_v, kBlockSize, 1024, H, 1.0f})) return false;
+                    ib_draft_, arena, drv, *k_conv_s0_sk4, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
+                    Df2ConvS0Vec4SplitKArgs{d_norm, d_dyn_part, d_dyn, lv.attn_conv_base, d_conv_f16, kBlockSize, H})) return false;
             } else {
-                if (bf16_sk > 1u) {
-                    if (!HsacoRegistry::emit_kernel(
-                        ib_draft_, arena, drv, *k_conv_s0_sk4, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
-                        Df2ConvS0Vec4SplitKArgs{d_norm, d_dyn_part, d_dyn, lv.attn_conv_base, d_conv_f16, kBlockSize, H})) return false;
-                } else {
-                    if (!HsacoRegistry::emit_kernel(
-                        ib_draft_, arena, drv, *k_conv_s0, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
-                        Df2ConvS0Vec4Args{d_norm, d_dyn, lv.attn_conv_base, d_conv_f16, kBlockSize, H})) return false;
-                }
-                ib_draft_.emit_intra_chain_barrier();
-                { uint32_t t1 = dp_mark(); dp_rec("conv_s0", dp_cur, t1); dp_cur = t1; }
+                if (!HsacoRegistry::emit_kernel(
+                    ib_draft_, arena, drv, *k_conv_s0, conv_s0_gx, kBlockSize, 1u, 256u, 1u, 1u,
+                    Df2ConvS0Vec4Args{d_norm, d_dyn, lv.attn_conv_base, d_conv_f16, kBlockSize, H})) return false;
+            }
+            ib_draft_.emit_intra_chain_barrier();
+            { uint32_t t1 = dp_mark(); dp_rec("conv_s0", dp_cur, t1); dp_cur = t1; }
 
-                // Fused Q+K+V Q4_K or Q8_0 WMMA (4-wave 128t s_X LDS)
-                if (lv.qt_wq == lv.qt_wk && lv.qt_wk == lv.qt_wv && (lv.qt_wq == 8u || lv.qt_wq == 12u)) {
-                    const auto* k_qkv4 = (lv.qt_wq == 8u) ? k_q8_0_qkv4 : k_q4k_qkv4;
-                    if (!HsacoRegistry::emit_kernel(
-                        ib_draft_, arena, drv, *k_qkv4, qkv_gx, 1u, 1u, 128u, 1u, 1u,
-                        Df2GemmWmmaQ4kQkvM16Args{
-                            lv.wq, lv.wk, lv.wv, d_conv_f16, d_q, d_k, d_v, kBlockSize, 4096, 1024, 1024, H})) return false;
-                } else {
-                    if (!HsacoRegistry::emit_kernel(
-                        ib_draft_, arena, drv, *pick_lin(lv.qt_wq), static_cast<uint32_t>((4096 + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-                        Df2GemmWmmaQ4kArgs{lv.wq, d_conv_f16, d_q, kBlockSize, 4096, H, 1.0f, 0.0f})) return false;
-                    if (!HsacoRegistry::emit_kernel(
-                        ib_draft_, arena, drv, *pick_lin(lv.qt_wk), static_cast<uint32_t>((1024 + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-                        Df2GemmWmmaQ4kArgs{lv.wk, d_conv_f16, d_k, kBlockSize, 1024, H, 1.0f, 0.0f})) return false;
-                    if (!HsacoRegistry::emit_kernel(
-                        ib_draft_, arena, drv, *pick_lin(lv.qt_wv), static_cast<uint32_t>((1024 + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-                        Df2GemmWmmaQ4kArgs{lv.wv, d_conv_f16, d_v, kBlockSize, 1024, H, 1.0f, 0.0f})) return false;
-                }
+            // Fused Q+K+V Q4_K or Q8_0 WMMA (4-wave 128t s_X LDS)
+            if (lv.qt_wq == lv.qt_wk && lv.qt_wk == lv.qt_wv && (lv.qt_wq == 8u || lv.qt_wq == 12u)) {
+                const auto* k_qkv4 = (lv.qt_wq == 8u) ? k_q8_0_qkv4 : k_q4k_qkv4;
+                if (!HsacoRegistry::emit_kernel(
+                    ib_draft_, arena, drv, *k_qkv4, qkv_gx, 1u, 1u, 128u, 1u, 1u,
+                    Df2GemmWmmaQ4kQkvM16Args{
+                        lv.wq, lv.wk, lv.wv, d_conv_f16, d_q, d_k, d_v, kBlockSize, 4096, 1024, 1024, H})) return false;
+            } else {
+                if (!HsacoRegistry::emit_kernel(
+                    ib_draft_, arena, drv, *pick_lin(lv.qt_wq), static_cast<uint32_t>((4096 + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+                    Df2GemmWmmaQ4kArgs{lv.wq, d_conv_f16, d_q, kBlockSize, 4096, H, 1.0f, 0.0f})) return false;
+                if (!HsacoRegistry::emit_kernel(
+                    ib_draft_, arena, drv, *pick_lin(lv.qt_wk), static_cast<uint32_t>((1024 + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+                    Df2GemmWmmaQ4kArgs{lv.wk, d_conv_f16, d_k, kBlockSize, 1024, H, 1.0f, 0.0f})) return false;
+                if (!HsacoRegistry::emit_kernel(
+                    ib_draft_, arena, drv, *pick_lin(lv.qt_wv), static_cast<uint32_t>((1024 + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+                    Df2GemmWmmaQ4kArgs{lv.wv, d_conv_f16, d_v, kBlockSize, 1024, H, 1.0f, 0.0f})) return false;
             }
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec(lv.qt_wq == 8u ? "qkv_q8_0" : "qkv_q4k", dp_cur, t1); dp_cur = t1; }

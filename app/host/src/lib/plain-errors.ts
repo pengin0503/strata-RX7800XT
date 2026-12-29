@@ -152,3 +152,14 @@ export function plainFailureText(raw: string | null | undefined) {
   const f = plainFailure(raw);
   return { ...f, message: f.message ? tr(f.message) : '', next: f.next ? tr(f.next) : undefined };
 }
+
+/**
+ * For GUI catch blocks that own a plain-language fallback sentence (Japanese host screens): a browser's
+ * `Failed to fetch` / `NetworkError` text becomes that sentence, other raw failures are reduced through
+ * plainFailureText, and an already human sentence is shown unchanged.
+ */
+export function guiFailureText(raw: unknown, fallback: string): string {
+  const text = raw instanceof Error ? raw.message : typeof raw === 'string' ? raw : String(raw ?? '');
+  if (!text.trim() || /Failed to fetch|NetworkError|Load failed|ERR_CONNECTION|ECONNREFUSED|\bTypeError\b/i.test(text)) return fallback;
+  return plainFailureText(text).message || fallback;
+}

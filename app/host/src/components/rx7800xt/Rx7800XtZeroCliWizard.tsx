@@ -8,6 +8,7 @@ import {
   type CSSProperties,
 } from 'react';
 import { Btn, Panel, PanelHead, Pill } from '../ui';
+import { guiFailureText } from '../../lib/plain-errors';
 
 export type WizardStep = 1 | 2 | 3;
 
@@ -495,11 +496,7 @@ export const Rx7800XtZeroCliWizard = memo(function Rx7800XtZeroCliWizard({
       } catch (err) {
         if (!mountedRef.current || signal?.aborted) return;
         setPreflight(null);
-        setPreflightError(
-          err instanceof Error
-            ? err.message
-            : '環境チェックに接続できませんでした。アプリが起動しているか確認してください。',
-        );
+        setPreflightError(guiFailureText(err, '環境チェックに接続できませんでした。アプリが起動しているか確認してください。'));
       } finally {
         if (mountedRef.current && !signal?.aborted) {
           setPreflightLoading(false);
@@ -533,11 +530,7 @@ export const Rx7800XtZeroCliWizard = memo(function Rx7800XtZeroCliWizard({
       } catch (err) {
         if (!mountedRef.current || signal?.aborted) return;
         setModelsData(null);
-        setModelsError(
-          err instanceof Error
-            ? err.message
-            : 'モデルの検出に失敗しました。再読み込みをお試しください。',
-        );
+        setModelsError(guiFailureText(err, 'モデルの検出に失敗しました。再読み込みをお試しください。'));
       } finally {
         if (mountedRef.current && !signal?.aborted) {
           setModelsLoading(false);
@@ -614,7 +607,7 @@ export const Rx7800XtZeroCliWizard = memo(function Rx7800XtZeroCliWizard({
         return;
       }
       if (resp.ok === false) {
-        setError(resp.error ?? 'TTM 85% の自動設定に失敗しました。');
+        setError(guiFailureText(resp.error, 'TTM 85% の自動設定に失敗しました。'));
         return;
       }
       setNotice(
@@ -624,11 +617,7 @@ export const Rx7800XtZeroCliWizard = memo(function Rx7800XtZeroCliWizard({
       await loadPreflight();
     } catch (err) {
       if (!mountedRef.current) return;
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'TTM 85% の自動設定に失敗しました。',
-      );
+      setError(guiFailureText(err, 'TTM 85% の自動設定に失敗しました。'));
     } finally {
       if (mountedRef.current) setBusyAction(false);
     }
@@ -662,11 +651,7 @@ export const Rx7800XtZeroCliWizard = memo(function Rx7800XtZeroCliWizard({
       await loadModels();
     } catch (err) {
       if (!mountedRef.current) return;
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'モデルフォルダの追加に失敗しました。',
-      );
+      setError(guiFailureText(err, 'モデルフォルダの追加に失敗しました。'));
     } finally {
       if (mountedRef.current) setBusyAction(false);
     }
@@ -695,7 +680,7 @@ export const Rx7800XtZeroCliWizard = memo(function Rx7800XtZeroCliWizard({
       });
       if (!mountedRef.current) return;
       if (applyResp.ok === false) {
-        setError(applyResp.error ?? '最適化設定の適用に失敗しました。');
+        setError(guiFailureText(applyResp.error, '最適化設定の適用に失敗しました。'));
         return;
       }
 
@@ -726,11 +711,7 @@ export const Rx7800XtZeroCliWizard = memo(function Rx7800XtZeroCliWizard({
       onApplied?.();
     } catch (err) {
       if (!mountedRef.current) return;
-      setError(
-        err instanceof Error
-          ? err.message
-          : '最適化設定の適用に失敗しました。もう一度お試しください。',
-      );
+      setError(guiFailureText(err, '最適化設定の適用に失敗しました。もう一度お試しください。'));
     } finally {
       if (mountedRef.current) setBusyAction(false);
     }

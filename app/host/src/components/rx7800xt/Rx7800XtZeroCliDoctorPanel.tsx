@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Btn, Panel, Pill } from '../ui';
+import { guiFailureText } from '../../lib/plain-errors';
 
 export type DoctorOverallStatus = 'READY' | 'WARN' | 'ERROR';
 export type DoctorItemStatus = 'OK' | 'READY' | 'PASS' | 'WARN' | 'WARNING' | 'ERROR' | 'FAIL' | 'UNKNOWN';
@@ -305,6 +306,7 @@ export const Rx7800XtZeroCliDoctorPanel = memo(function Rx7800XtZeroCliDoctorPan
   const [resetConfirming, setResetConfirming] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [errorDetail, setErrorDetail] = useState('');
 
   useEffect(() => {
     mountedRef.current = true;
@@ -325,7 +327,10 @@ export const Rx7800XtZeroCliDoctorPanel = memo(function Rx7800XtZeroCliDoctorPan
       .then((data) => (data && typeof data === 'object' ? data : null))
       .catch((err: unknown) => {
         if (!ac.signal.aborted && mountedRef.current) {
-          setError(`診断情報の取得に失敗しました: ${extractErrorMessage(err)}`);
+          const raw = extractErrorMessage(err);
+          const plain = guiFailureText(raw, '接続を確認して再試行してください。');
+          setError(`診断情報の取得に失敗しました。${plain}`);
+          setErrorDetail(plain !== raw ? raw : '');
         }
         return null;
       });
@@ -359,6 +364,7 @@ export const Rx7800XtZeroCliDoctorPanel = memo(function Rx7800XtZeroCliDoctorPan
     setBusyKey(key);
     setNotice('');
     setError('');
+    setErrorDetail('');
     try {
       const msg = await task();
       if (mountedRef.current && typeof msg === 'string' && msg.trim()) {
@@ -366,7 +372,10 @@ export const Rx7800XtZeroCliDoctorPanel = memo(function Rx7800XtZeroCliDoctorPan
       }
     } catch (err: unknown) {
       if (mountedRef.current) {
-        setError(extractErrorMessage(err));
+        const raw = extractErrorMessage(err);
+        const plain = guiFailureText(raw, '接続を確認して再試行してください。');
+        setError(plain);
+        setErrorDetail(plain !== raw ? raw : '');
       }
     } finally {
       busyRef.current = false;
@@ -378,6 +387,7 @@ export const Rx7800XtZeroCliDoctorPanel = memo(function Rx7800XtZeroCliDoctorPan
     if (busyRef.current) return;
     setNotice('');
     setError('');
+    setErrorDetail('');
     setResetConfirming(false);
     void loadAll(true);
   }, [loadAll]);
@@ -629,6 +639,9 @@ export const Rx7800XtZeroCliDoctorPanel = memo(function Rx7800XtZeroCliDoctorPan
             <p role="alert" aria-live="assertive" style={STATUS_BANNER_ERR_STYLE}>
               {error}
             </p>
+          ) : null}
+          {errorDetail ? (
+            <details className="error-detail"><summary className="small">詳細</summary><pre className="small muted">{errorDetail}</pre></details>
           ) : null}
 
           <div className="stack" style={STACK_8} role="list" aria-label="診断チェック項目">

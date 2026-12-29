@@ -107,6 +107,30 @@ export const OPTIN_FLAG_SPECS = Object.freeze([
     defaultValue: '0',
     category: 'vram',
   }),
+  Object.freeze({
+    key: 'STRATA_KFD_DROP_GGUF_CACHE',
+    label: 'KFD Release Target GGUF Cache After Load',
+    pr: 'rx7800xt-opt',
+    description: 'Release target GGUF mapping and drop its page cache after KFD upload',
+    defaultValue: '0',
+    category: 'vram',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_STAGING_GAP_FILL',
+    label: 'KFD Staging Alignment Gap Zero-Fill',
+    pr: 'rx7800xt-opt',
+    description: 'Zero-fill staging slab alignment gaps before KFD upload',
+    defaultValue: '0',
+    category: 'transfer',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_ROTG4_FP16_BUDGET',
+    label: 'KFD RotG4 FP16 Budget',
+    pr: 'port 36',
+    description: 'FP16 budget path for RotG4 2-bit KV decode (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'decode',
+  }),
 ]);
 
 export const OPTIN_FLAG_KEYS = Object.freeze(OPTIN_FLAG_SPECS.map(spec => spec.key));
@@ -118,49 +142,16 @@ const TRUTHY_OPTIN_ENV_VALUES = new Set(['1', 1, true]);
 const RE_UTF8_BOM = /^\uFEFF/;
 const EMPTY_ARM_ENV = Object.freeze({});
 
+// Derive presets from the spec list so adding an opt-in toggle can never leave a preset
+// with a missing key (which would silently drop that flag when a preset is applied).
+const presetFromSpecs = (onKeys = new Set()) => Object.freeze(
+  Object.fromEntries(OPTIN_FLAG_SPECS.map(spec => [spec.key, onKeys.has(spec.key) ? '1' : '0'])),
+);
+
 export const OPTIN_PRESETS = Object.freeze({
-  safe_default: Object.freeze({
-    STRATA_Q8_INPLACE: '0',
-    STRATA_HIP_MMVQ_IL: '0',
-    STRATA_HIP_MMVQ_IL_RDNA3: '0',
-    STRATA_HIP_BF16_SHORT_W32: '0',
-    STRATA_PCIE_FAST_LINK: '0',
-    STRATA_SUFFIX_PREFILL_OVERLAP: '0',
-    STRATA_QSA_VERIFY_FUSED: '0',
-    STRATA_SPEC_SAMPLING_COUPLING: '0',
-    STRATA_TURBOQUANT_KV: '0',
-    STRATA_KFD_GGUF_PREFETCH: '0',
-    STRATA_KFD_SKIP_STEP_GL2_FLUSH: '0',
-    STRATA_KFD_VA_REUSE: '0',
-  }),
-  vram_saver: Object.freeze({
-    STRATA_Q8_INPLACE: '1',
-    STRATA_HIP_MMVQ_IL: '0',
-    STRATA_HIP_MMVQ_IL_RDNA3: '0',
-    STRATA_HIP_BF16_SHORT_W32: '0',
-    STRATA_PCIE_FAST_LINK: '0',
-    STRATA_SUFFIX_PREFILL_OVERLAP: '0',
-    STRATA_QSA_VERIFY_FUSED: '0',
-    STRATA_SPEC_SAMPLING_COUPLING: '0',
-    STRATA_TURBOQUANT_KV: '0',
-    STRATA_KFD_GGUF_PREFETCH: '0',
-    STRATA_KFD_SKIP_STEP_GL2_FLUSH: '0',
-    STRATA_KFD_VA_REUSE: '0',
-  }),
-  max_experimental: Object.freeze({
-    STRATA_Q8_INPLACE: '1',
-    STRATA_HIP_MMVQ_IL: '1',
-    STRATA_HIP_MMVQ_IL_RDNA3: '1',
-    STRATA_HIP_BF16_SHORT_W32: '1',
-    STRATA_PCIE_FAST_LINK: '1',
-    STRATA_SUFFIX_PREFILL_OVERLAP: '1',
-    STRATA_QSA_VERIFY_FUSED: '1',
-    STRATA_SPEC_SAMPLING_COUPLING: '1',
-    STRATA_TURBOQUANT_KV: '1',
-    STRATA_KFD_GGUF_PREFETCH: '1',
-    STRATA_KFD_SKIP_STEP_GL2_FLUSH: '1',
-    STRATA_KFD_VA_REUSE: '1',
-  }),
+  safe_default: presetFromSpecs(),
+  vram_saver: presetFromSpecs(new Set(['STRATA_Q8_INPLACE'])),
+  max_experimental: presetFromSpecs(new Set(OPTIN_FLAG_KEYS)),
 });
 
 const MAX_CAPTURED_OUTPUT_BYTES = 64 * 1024;

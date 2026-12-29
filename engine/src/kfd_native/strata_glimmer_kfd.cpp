@@ -655,6 +655,9 @@ int main(int argc, char** argv) {
     const char* swa_ckpt_env = std::getenv("STRATA_KFD_SWA_CHECKPOINT");
     const bool enable_swa_checkpoint =
         swa_ckpt_env != nullptr && std::string_view(swa_ckpt_env) == "1";
+    const char* system_prefix_env = std::getenv("STRATA_KFD_SYSTEM_PREFIX");
+    const bool enable_system_prefix =
+        system_prefix_env != nullptr && std::string_view(system_prefix_env) == "1";
     bool disable_head_screen = false;
     int32_t hs_hot         = 16;
     uint32_t v16_sk_down   = 4u;
@@ -809,6 +812,7 @@ int main(int argc, char** argv) {
     (void)gpu2_cuda; (void)gpu2_auto; (void)gpu2_split_blocks; (void)gpu2_fp16_d2h; (void)gpu2_graph;
     (void)serve_mode; (void)serve_host; (void)serve_port; (void)dflash2_mode_explicit;
     (void)enable_swa_checkpoint;
+    (void)enable_system_prefix;
     (void)batch_jsonl_path; (void)batch_out_path; (void)multi_req_mode;
     (void)hsaco_dir; (void)prompt;
     std::cerr << "[SKIP] Built without Linux KFD ioctl headers (CPU-only CI build)\n";
@@ -3491,17 +3495,23 @@ int main(int argc, char** argv) {
     uint32_t swa_ckpt_seq = 0;
     bool swa_ckpt_active = false;
     bool swa_ckpt_failed = false;
+    // Glimmer port 35 (default OFF): one system-prefix ring checkpoint slot.
+    SystemPrefixCheckpoint sys_prefix_ckpt{};
+    KfdBuffer sys_prefix_buf{};
+    uint64_t sys_prefix_slot_bytes = 0;
+    bool sys_prefix_active = false;
+    bool sys_prefix_failed = false;
     const LiveSwaReuse* swa_ckpt_live = nullptr;
     const uint64_t swa_ckpt_fence = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_ckpt_done);
     const auto draft_ckpt_ring = df2_engine.context_ring();
     const KfdBuffer& draft_ckpt_kv = df2_engine.context_kv();
-    if (serve_mode && enable_swa_checkpoint) {
+    if (serve_mode && (enable_swa_checkpoint || enable_system_prefix)) {
         const bool draft_ok = !dflash2_on ||
             (draft_ckpt_ring.window > 0 && draft_ckpt_ring.capacity >= draft_ckpt_ring.window &&
              draft_ckpt_kv.size > 0 && draft_ckpt_kv.gpu_va != 0);
         if (!track_swa || swa_ar <= 0 || swa_cap <= 0 || swa_cap <= swa_ar ||
             swa_cap >= ctx_len || !draft_ok) {
-            std::cerr << "[KFD SERVE] SWA checkpoints require row prefill/Tree16 with a wrapped SWA ring; disabled\n";
+            std::cerr << "[KFD SERVE] Ring checkpoints require row prefill/Tree16 with a wrapped SWA ring; disabled\n";
         } else {
             swa_ckpt_cfg.sw_win = swa_ar;
             swa_ckpt_cfg.ring_cap = swa_cap;
@@ -3517,22 +3527,45 @@ int main(int argc, char** argv) {
             const uint64_t aligned_slot = (raw_slot + 4095ull) & ~4095ull;
             if (!raw_slot || aligned_slot < raw_slot ||
                 aligned_slot > (512ull << 20)) {
-                std::cerr << "[KFD SERVE] SWA checkpoint slot size unsupported; disabled\n";
+                std::cerr << "[KFD SERVE] Ring checkpoint slot size unsupported; disabled\n";
             } else {
-                auto buf = drv.alloc_buffer(MemoryDomain::GttCoherent, aligned_slot * 2ull, false);
-                if (!buf) {
-                    std::cerr << "[KFD SERVE] No GTT for SWA checkpoints, disabling\n";
-                } else {
-                    swa_ckpt_buf = *buf;
-                    swa_ckpt_slot_bytes = aligned_slot;
-                    swa_ckpt_active = true;
-                    std::cout << "[KFD SERVE] SWA tail checkpoints: slots=2, slot="
-                              << (aligned_slot >> 20) << " MiB GTT, target_rows="
-                              << std::min(swa_cap, swa_ar + 1024)
-                              << (swa_ckpt_cfg.has_draft
-                                      ? (", draft_rows=" + std::to_string(draft_ckpt_ring.window))
-                                      : std::string{})
-                              << "\n";
+                if (enable_swa_checkpoint) {
+                    auto buf = drv.alloc_buffer(MemoryDomain::GttCoherent, aligned_slot * 2ull, false);
+                    if (!buf) {
+                        std::cerr << "[KFD SERVE] No GTT for SWA checkpoints, disabling\n";
+                    } else {
+                        swa_ckpt_buf = *buf;
+                        swa_ckpt_slot_bytes = aligned_slot;
+                        swa_ckpt_active = true;
+                        std::cout << "[KFD SERVE] SWA tail checkpoints: slots=2, slot="
+                                  << (aligned_slot >> 20) << " MiB GTT, target_rows="
+                                  << std::min(swa_cap, swa_ar + 1024)
+                                  << (swa_ckpt_cfg.has_draft
+                                          ? (", draft_rows=" + std::to_string(draft_ckpt_ring.window))
+                                          : std::string{})
+                                  << "\n";
+                    }
+                }
+                if (enable_system_prefix) {
+                    if (cold) {
+                        std::cerr << "[KFD SERVE] System-prefix checkpoints require uncompressed FP16 KV; disabled\n";
+                    } else {
+                        auto buf = drv.alloc_buffer(MemoryDomain::GttCoherent, aligned_slot, false);
+                        if (!buf) {
+                            std::cerr << "[KFD SERVE] No GTT for system-prefix checkpoint, disabling\n";
+                        } else {
+                            sys_prefix_buf = *buf;
+                            sys_prefix_slot_bytes = aligned_slot;
+                            sys_prefix_active = true;
+                            std::cout << "[KFD SERVE] System-prefix ring checkpoint: slot="
+                                      << (aligned_slot >> 20) << " MiB GTT, min_tokens="
+                                      << SystemPrefixCheckpoint::kMinPrefixTokens
+                                      << (swa_ckpt_cfg.has_draft
+                                              ? (", draft_rows=" + std::to_string(draft_ckpt_ring.window))
+                                              : std::string{})
+                                      << "\n";
+                        }
+                    }
                 }
             }
         }
@@ -3826,6 +3859,100 @@ int main(int argc, char** argv) {
         return spin_wait_gtt_seq(&slot->seq_ckpt_done, seq, 500'000'000u);
     };
 
+    // Port 35: capture the target/draft ring tails at the first system-message
+    // boundary so a later request with the same system prefix and a different
+    // question can restore them instead of re-prefilling the system prompt.
+    auto save_system_prefix_checkpoint = [&](size_t anchor_sz, size_t reuse_len,
+                                             size_t prefill_write_end, size_t draft_write_end,
+                                             std::span<const int32_t> prefix) -> bool {
+        if (!sys_prefix_active || swa_ckpt_live == nullptr) return true;
+        constexpr int32_t int_max = std::numeric_limits<int32_t>::max();
+        const auto clamp_i32 = [int_max](size_t v) -> int32_t {
+            return static_cast<int32_t>(std::min<size_t>(v, static_cast<size_t>(int_max)));
+        };
+        if (anchor_sz < SystemPrefixCheckpoint::kMinPrefixTokens ||
+            anchor_sz > static_cast<size_t>(int_max) ||
+            prefix.size() != anchor_sz || swa_ckpt_cfg.sw_win <= 0 ||
+            swa_ckpt_cfg.ring_cap <= 0 || swa_ckpt_cfg.ring_cap >= ctx_len) {
+            sys_prefix_ckpt.clear();
+            return true;
+        }
+        const int32_t anchor = static_cast<int32_t>(anchor_sz);
+        const bool fresh = reuse_len == 0u;
+        const size_t target_live = std::max(fresh ? 0u : swa_ckpt_live->target_first,
+            LiveSwaReuse::first(prefill_write_end, static_cast<size_t>(swa_ckpt_cfg.ring_cap)));
+        const int32_t target_oldest = swa_checkpoint_oldest(
+            anchor, swa_ckpt_cfg.sw_win, swa_ckpt_cfg.ring_cap, clamp_i32(target_live));
+        if (target_oldest >= anchor) {
+            sys_prefix_ckpt.clear();
+            return true;
+        }
+        std::optional<int32_t> draft_oldest;
+        if (swa_ckpt_cfg.has_draft) {
+            const size_t draft_live = std::max({fresh ? 0u : swa_ckpt_live->draft_first,
+                LiveSwaReuse::first(anchor_sz, static_cast<size_t>(swa_ckpt_cfg.draft_win)),
+                LiveSwaReuse::first(std::max(anchor_sz, draft_write_end),
+                                    static_cast<size_t>(swa_ckpt_cfg.draft_cap))});
+            const int32_t d_old = swa_checkpoint_oldest(anchor, swa_ckpt_cfg.draft_win,
+                swa_ckpt_cfg.draft_cap, clamp_i32(draft_live));
+            if (d_old < anchor) draft_oldest = d_old;
+        }
+        const auto plan = SwaCheckpointPlan::save_plan(
+            layers, swa_ckpt_cfg, anchor, target_oldest, draft_oldest,
+            sys_prefix_buf.gpu_va, sys_prefix_slot_bytes, draft_ckpt_kv.gpu_va);
+        if (!plan) {
+            sys_prefix_ckpt.clear();
+            return true;
+        }
+        const uint32_t seq = ++swa_ckpt_seq;
+        const auto commands = plan->packets(swa_ckpt_fence, seq, /*restore=*/false);
+        if (!commands) {
+            sys_prefix_ckpt.clear();
+            return true;
+        }
+        cq_ring.submit_release(fence_va, ++step_seq);
+        if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
+            std::cerr << "[FAIL] System-prefix checkpoint drain timeout, disabling\n";
+            sys_prefix_active = false;
+            sys_prefix_failed = true;
+            sys_prefix_ckpt.clear();
+            return false;
+        }
+        sdma_ring.submit_dwords(commands->words.data(), commands->count);
+        if (!spin_wait_gtt_seq(&slot->seq_ckpt_done, seq, 500'000'000u)) {
+            // The copy only writes the dedicated GTT slot, never live KV.
+            std::cerr << "[WARN] System-prefix checkpoint save timeout, disabling\n";
+            sys_prefix_active = false;
+            sys_prefix_ckpt.clear();
+            return true;
+        }
+        sys_prefix_ckpt.arm(prefix, SwaCheckpointRange{anchor, target_oldest},
+            draft_oldest ? std::optional<SwaCheckpointRange>{
+                               SwaCheckpointRange{anchor, *draft_oldest}}
+                         : std::nullopt);
+        std::cout << "[KFD SERVE] system-prefix checkpoint saved tokens=" << anchor_sz << "\n"
+                  << std::flush;
+        return true;
+    };
+
+    auto apply_system_prefix_restore = [&](const SwaCheckpointRestore& r) -> bool {
+        if (!sys_prefix_active || !r.hit || r.slot != -1) return false;
+        const auto plan = SwaCheckpointPlan::restore_plan(
+            layers, swa_ckpt_cfg, sys_prefix_ckpt.slot,
+            r.target_earliest, r.target_rows,
+            r.draft_earliest, r.draft_rows, sys_prefix_buf.gpu_va,
+            sys_prefix_slot_bytes, draft_ckpt_kv.gpu_va);
+        if (!plan) return false;
+        if (!plan->count) return true;
+        const uint32_t seq = ++swa_ckpt_seq;
+        const auto commands = plan->packets(swa_ckpt_fence, seq, /*restore=*/true);
+        if (!commands) return false;
+        cq_ring.submit_release(fence_va, ++step_seq);
+        if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) return false;
+        sdma_ring.submit_dwords(commands->words.data(), commands->count);
+        return spin_wait_gtt_seq(&slot->seq_ckpt_done, seq, 500'000'000u);
+    };
+
     struct GenerationOutput {
         std::vector<int32_t> gen_ids;
         std::vector<int32_t> committed_gen_ids; // exact generated tokens written into KV (length == end_pos - prompt_n)
@@ -3850,7 +3977,10 @@ int main(int argc, char** argv) {
                               bool verbose_cli,
                               const std::function<bool(std::string_view)>& on_delta,
                               const std::function<bool(size_t, size_t, size_t, size_t)>& on_prompt_end,
-                              bool restore_active = false) -> GenerationOutput {
+                              bool restore_active = false,
+                              const std::function<bool(size_t, size_t, size_t, size_t,
+                                                       std::span<const int32_t>)>& on_prefix_end = {},
+                              size_t prefix_boundary = 0) -> GenerationOutput {
         GenerationOutput out{};
         const int prompt_n = static_cast<int>(req_prompt_ids.size());
         if (prompt_n <= 0 || static_cast<int>(reuse_len) >= prompt_n) {
@@ -3871,6 +4001,7 @@ int main(int argc, char** argv) {
         // Servers must populate the ring even for a single output token,
         // since the next request can append to this prompt.
         const bool need_draft_context = dflash2_on && (serve_mode || req_max_tokens > 1);
+        bool prefix_captured = false;
         while (pos < prompt_n) {
             const int remaining = prompt_n - pos;
             const int room = std::min(glob_fp16_cap, swa_cap) - pos;
@@ -3901,9 +4032,21 @@ int main(int argc, char** argv) {
                 rows = wmma_tail ? single_wmma_tail(remaining, room, max_prefill_m, enable_pf384)
                                  : dual_prefill_tail(remaining, room, max_prefill_m, enable_pf384).live;
             }
+            if (prefix_boundary > 0u && prefix_boundary < static_cast<size_t>(prompt_n) &&
+                static_cast<size_t>(pos) < prefix_boundary &&
+                static_cast<size_t>(pos) + static_cast<size_t>(rows) > prefix_boundary) {
+                rows = row_prefill
+                    ? boundary_prefill_rows(static_cast<int32_t>(prefix_boundary) -
+                                                pos, max_prefill_m, tree_mode, enable_pf384)
+                    : 1;
+            }
             const bool last = pos + rows == prompt_n;
+            const int32_t projection_prompt_end = (prefix_boundary > 0u &&
+                !prefix_captured && static_cast<size_t>(pos) < prefix_boundary)
+                ? static_cast<int32_t>(std::min<size_t>(static_cast<size_t>(prompt_n), prefix_boundary))
+                : prompt_n;
             const int first_draft = need_draft_context
-                ? Df2ContextProjection::first_prefill_offset(pos, rows, prompt_n) : rows;
+                ? Df2ContextProjection::first_prefill_offset(pos, rows, projection_prompt_end) : rows;
             const bool project = first_draft < rows;
             if (rows == 1) {
                 next_tok = run_step(req_prompt_ids[static_cast<size_t>(pos)], pos, last);
@@ -4092,6 +4235,17 @@ int main(int argc, char** argv) {
                 !on_delta(std::string_view{})) {
                 out.cancelled = true;
                 return out;
+            }
+            if (prefix_boundary > 0u && on_prefix_end && !prefix_captured &&
+                static_cast<size_t>(pos) < prefix_boundary &&
+                static_cast<size_t>(pos) + static_cast<size_t>(rows) >= prefix_boundary) {
+                prefix_captured = true;
+                if (!on_prefix_end(prefix_boundary, reuse_len, prefill_write_end,
+                                   draft_write_end,
+                                   std::span<const int32_t>(req_prompt_ids.data(), prefix_boundary))) {
+                    std::cerr << "[FAIL] System-prefix checkpoint capture failed at boundary\n";
+                    return out;
+                }
             }
             if (last) last_pf_rows = rows;
             pos += rows;
@@ -4629,6 +4783,19 @@ int main(int argc, char** argv) {
                 static_cast<size_t>(ctx_len) - req_ids.size() - lin_reserve);
             const int32_t eff_max_tokens = std::clamp(req_max_tokens, 1, std::max(1, avail_gen));
 
+            // Port 35 (default OFF): a checkpoint is only usable while the new
+            // prompt begins with the identical system-message token prefix.
+            // Any other request may overwrite Global KV rows [0, P), so
+            // invalidate before running it.
+            size_t system_boundary = 0;
+            if (sys_prefix_active && is_chat && !messages.empty() &&
+                messages[0].first == "system" && req_ids.size() > 1u) {
+                const size_t p = serve_prefix::compute_system_end(req_ids, SpecialTokens::kEot);
+                if (p >= SystemPrefixCheckpoint::kMinPrefixTokens &&
+                    p < req_ids.size()) system_boundary = p;
+            }
+            sys_prefix_ckpt.retain_if_matching(req_ids, system_boundary);
+
             // KERNEL PART REMAINING (port 44): arm rollback_state.snapshot from
             // the ordered same-CQ 832 KiB copy before the next cold eviction,
             // and restore the 64 FP16 rows before committing a qualified edit.
@@ -4643,6 +4810,18 @@ int main(int argc, char** argv) {
                 if (ck_d.hit && swa_restore.hit) {
                     decision = ck_d;
                     swa_restore_candidate = true;
+                }
+            }
+            SwaCheckpointRestore sys_restore{};
+            bool sys_restore_candidate = false;
+            if (sys_prefix_active && !decision.hit && system_boundary > 0u &&
+                system_boundary == sys_prefix_ckpt.boundary() &&
+                sys_prefix_ckpt.reuse_eligible(req_ids)) {
+                auto sys_d = sys_prefix_ckpt.plan_restore(
+                    decision, retained, prefix_cache, req_ids, sys_restore);
+                if (sys_d.hit && sys_restore.hit) {
+                    decision = sys_d;
+                    sys_restore_candidate = true;
                 }
             }
             const uint64_t gen_before_park = prefix_cache.cache_generation;
@@ -4666,8 +4845,24 @@ int main(int argc, char** argv) {
                 swa_restore_candidate = false;
                 swa_restore = {};
                 swa_ckpt_state.clear();
+                sys_restore_candidate = false;
+                sys_restore = {};
+                sys_prefix_ckpt.clear();
             }
-            if (swa_restore_candidate) {
+            if (sys_restore_candidate) {
+                if (!apply_system_prefix_restore(sys_restore)) {
+                    std::cerr << "[FAIL] System-prefix checkpoint restore failed, stopping server\n";
+                    park_error = true;
+                    g_serve_stop.store(true, std::memory_order_release);
+                    sys_prefix_active = false;
+                    sys_prefix_ckpt.clear();
+                    return "error";
+                }
+                retained.target_first = static_cast<size_t>(sys_restore.target_earliest);
+                if (swa_ckpt_cfg.has_draft) {
+                    retained.draft_first = static_cast<size_t>(sys_restore.draft_first_after);
+                }
+            } else if (swa_restore_candidate) {
                 if (!apply_swa_checkpoint_restore(swa_restore)) {
                     std::cerr << "[FAIL] SWA checkpoint restore failed, stopping server\n";
                     park_error = true;
@@ -4706,10 +4901,15 @@ int main(int argc, char** argv) {
                 parked.clear();
                 return "error";
             }
+            const size_t prefix_capture_boundary =
+                (sys_prefix_active && system_boundary > 0u && !sys_prefix_ckpt.occupied())
+                    ? system_boundary : 0u;
             const auto gen = run_generation(req_ids, eff_max_tokens, is_chat, decision.reuse_len,
                                             /*verbose_cli=*/false, on_text_delta,
                                             save_swa_checkpoint_at_prompt,
-                                            swa_restore_candidate);
+                                            swa_restore_candidate || sys_restore_candidate,
+                                            save_system_prefix_checkpoint,
+                                            prefix_capture_boundary);
             if (gen.cancelled) {
                 // Port 34: a cancelled prefill may have overwritten live KV
                 // rows. Do not publish any unsent IDs or reuse the partial
@@ -4720,6 +4920,7 @@ int main(int argc, char** argv) {
                 retained.draft_first = 0;
                 retained.generation = prefix_cache.cache_generation;
                 swa_ckpt_state.clear();
+                sys_prefix_ckpt.clear();
                 if (cold) kv2b_cold_blocks = 0u;
                 std::cout << "[KFD SERVE] request cancelled during prefill\n";
                 return "cancelled";
@@ -4728,7 +4929,8 @@ int main(int argc, char** argv) {
                 prefix_cache.invalidate(0u);
                 parked.clear();
                 swa_ckpt_state.clear();
-                if (swa_ckpt_failed) {
+                sys_prefix_ckpt.clear();
+                if (swa_ckpt_failed || sys_prefix_failed) {
                     park_error = true;
                     g_serve_stop.store(true, std::memory_order_release);
                 }
@@ -4960,6 +5162,7 @@ int main(int argc, char** argv) {
     }
 
     if (swa_ckpt_buf.size) drv.free_buffer(swa_ckpt_buf);
+    if (sys_prefix_buf.size) drv.free_buffer(sys_prefix_buf);
     if (dump_logits_buf.size) drv.free_buffer(dump_logits_buf);
     if (dump_ib_buf.size) drv.free_buffer(dump_ib_buf);
     dump_arena.destroy(drv);

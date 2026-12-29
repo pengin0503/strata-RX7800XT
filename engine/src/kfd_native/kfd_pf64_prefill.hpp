@@ -246,6 +246,23 @@ struct HotPf128Gate {
     return select_pf64_prefill_rows(left, capacity, max_tile, true, pf384_ok);
 }
 
+// Port 35: largest supported row-prefill tile that fits before a prefix
+// boundary. Unlike select_pf64_prefill_rows(), a padded tail never crosses the
+// boundary; sub-8 remainders use scalar steps.
+[[nodiscard]] constexpr int32_t boundary_prefill_rows(
+    int32_t remaining, int32_t max_prefill_m, bool tree, bool enable_pf384 = false) noexcept {
+    if (remaining <= 0 || max_prefill_m <= 0) return 0;
+    if (max_prefill_m >= 512 && remaining >= 512) return 512;
+    if (enable_pf384 && max_prefill_m >= 512 && remaining >= 384) return 384;
+    if (max_prefill_m >= 256 && remaining >= 256) return 256;
+    if (max_prefill_m >= 128 && remaining >= 128) return 128;
+    if (max_prefill_m >= 64 && remaining >= 64) return 64;
+    if (max_prefill_m >= 32 && remaining >= 32) return 32;
+    if (max_prefill_m >= 16 && remaining >= 16) return 16;
+    if (tree && remaining >= 8) return 8;
+    return 1;
+}
+
 // Estimated milliseconds on RX 7800 XT + RTX 3060. See the 2026-12-27
 // boundary sweep. A 32-row tile uses a different projection path than
 // WMMA at 64+ rows. Only the final tile can contain padding.

@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace strata::kfd {
@@ -97,6 +98,111 @@ struct SwaCheckpointRestore {
     int32_t draft_earliest{0};
     int32_t draft_rows{0};
     int32_t draft_first_after{0};
+};
+
+// Glimmer port 35 (default OFF): one checkpoint slot holding the target SWA
+// and draft ring tails at the end of the first system message. The complete
+// prefix token IDs are the identity: a matching later request may restore the
+// rings only while Global KV [0, P) still holds the same system tokens.
+struct SystemPrefixCheckpoint {
+    static constexpr size_t kMinPrefixTokens = 1024u;
+
+    std::vector<int32_t> tokens;
+    SwaCheckpointSlot slot{};
+
+    void clear() noexcept {
+        tokens.clear();
+        slot.clear();
+    }
+
+    [[nodiscard]] bool occupied() const noexcept { return slot.occupied; }
+    [[nodiscard]] size_t boundary() const noexcept { return tokens.size(); }
+
+    [[nodiscard]] bool starts_with(std::span<const int32_t> prompt) const noexcept {
+        return slot.occupied && !tokens.empty() && prompt.size() >= tokens.size() &&
+               std::equal(tokens.begin(), tokens.end(), prompt.begin());
+    }
+
+    [[nodiscard]] bool reuse_eligible(std::span<const int32_t> prompt,
+                                      size_t min_tokens = kMinPrefixTokens) const noexcept {
+        return slot.occupied && tokens.size() >= min_tokens &&
+               prompt.size() > tokens.size() && starts_with(prompt);
+    }
+
+    void arm(std::span<const int32_t> prefix, SwaCheckpointRange target,
+             std::optional<SwaCheckpointRange> draft) noexcept {
+        slot.clear();
+        if (!target.valid()) {
+            tokens.clear();
+            return;
+        }
+        tokens.assign(prefix.begin(), prefix.end());
+        slot.target = target;
+        slot.draft = draft && draft->valid() ? *draft : SwaCheckpointRange{};
+        slot.has_draft = slot.draft.valid();
+        slot.occupied = true;
+    }
+
+    // Invalidate before any request whose prefix (or first-message boundary)
+    // no longer matches this saved system prompt, because its prefill/park may
+    // overwrite Global rows [0, P).
+    void retain_if_matching(std::span<const int32_t> prompt, size_t first_system_end) noexcept {
+        if (!slot.occupied) return;
+        if (first_system_end == 0u || first_system_end != tokens.size() ||
+            !starts_with(prompt)) {
+            clear();
+        }
+    }
+
+    // Restore the ring tails at keep = tokens.size() only when the current
+    // live state still retains the target/draft rows required by a new suffix
+    // and the compressed Global KV codec is not in use.
+    [[nodiscard]] glimmer::serve_prefix::PrefixReuseDecision plan_restore(
+            glimmer::serve_prefix::PrefixReuseDecision d,
+            const LiveSwaReuse& live,
+            const glimmer::serve_prefix::PrefixKvCacheState& cache,
+            const std::vector<int32_t>& prompt,
+            SwaCheckpointRestore& restore,
+            size_t min_tokens = kMinPrefixTokens) const noexcept {
+        restore = {};
+        const size_t p = tokens.size();
+        if (!slot.occupied || p < min_tokens || p > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+            cache.has_q8_global_kv || prompt.size() <= p || !starts_with(prompt) ||
+            d.invalidated_by_lora || !live.tracked ||
+            live.generation != cache.cache_generation || cache.swa_window <= 0 ||
+            live.target_capacity <= static_cast<size_t>(cache.swa_window) ||
+            live.draft_capacity < live.draft_window) return d;
+        if (prompt.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) return d;
+        const int32_t keep = static_cast<int32_t>(p);
+        const int32_t prompt_n = static_cast<int32_t>(prompt.size());
+        if (!slot.covers_target(keep, cache.swa_window)) return d;
+        const int32_t draft_window = live.draft_window == 0 ? 0 :
+            static_cast<int32_t>(std::min<size_t>(live.draft_window,
+                static_cast<size_t>(std::numeric_limits<int32_t>::max())));
+        const int32_t need_start = draft_window > 0 ? std::max<int32_t>(0, prompt_n - draft_window) : 0;
+        int32_t draft_rows = 0;
+        if (draft_window > 0 && need_start < keep) {
+            if (!slot.covers_draft_rows(need_start, keep)) return d;
+            draft_rows = keep - need_start;
+        }
+        const auto earliest64 = std::max<int64_t>(
+            0, static_cast<int64_t>(keep) + 1 - static_cast<int64_t>(cache.swa_window));
+        restore.hit = true;
+        restore.slot = -1; // System slot is stored separately from the two SWA-tail slots.
+        restore.keep = keep;
+        restore.target_earliest = static_cast<int32_t>(earliest64);
+        restore.target_rows = keep - restore.target_earliest;
+        restore.draft_earliest = need_start;
+        restore.draft_rows = draft_rows;
+        restore.draft_first_after = draft_window > 0 ? need_start : 0;
+        d.reuse_len = p;
+        d.prefill_len = prompt.size() - p;
+        d.lcp = std::max(d.lcp, p);
+        d.hit = true;
+        d.invalidated_by_swa_wrap = false;
+        d.reason = "system_prefix_checkpoint";
+        return d;
+    }
 };
 
 // Host-testable policy state for the two checkpoint slots. Pure metadata:

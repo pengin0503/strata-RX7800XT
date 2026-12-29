@@ -3350,6 +3350,137 @@ void test_kfd_http_serve_tune_helpers() {
     KFD_CHECK(!http_serve::apply_tcp_nodelay(-1));
 }
 
+// 46. Glimmer port 35: system-prefix ring checkpoint policy (default OFF).
+void test_port35_system_prefix_checkpoint() {
+    constexpr int swa_win = 2048;
+    constexpr int ring_cap = 2112;
+    constexpr int draft_win = 2048;
+    constexpr int draft_cap = 2112;
+    constexpr size_t P = 4096u;
+
+    std::vector<int32_t> sys(P);
+    for (size_t i = 0; i < P; ++i) sys[i] = static_cast<int32_t>(1000u + i);
+    std::vector<int32_t> prev = sys;
+    for (int32_t i = 0; i < 100; ++i) prev.push_back(5000 + i);
+
+    LiveSwaReuse::Cache cache{};
+    cache.swa_window = swa_win;
+    cache.cached_tokens = prev;
+    cache.cache_generation = 7u;
+    LiveSwaReuse live{static_cast<size_t>(ring_cap), static_cast<size_t>(draft_win),
+                      static_cast<size_t>(draft_cap)};
+    live.tracked = true;
+    live.generation = 7u;
+
+    SystemPrefixCheckpoint ckpt;
+    KFD_CHECK(!ckpt.occupied());
+    ckpt.arm(sys, SwaCheckpointRange{static_cast<int32_t>(P), static_cast<int32_t>(P) - ring_cap},
+             SwaCheckpointRange{static_cast<int32_t>(P), static_cast<int32_t>(P) - draft_win});
+    KFD_CHECK(ckpt.occupied());
+    KFD_CHECK(ckpt.boundary() == P);
+    KFD_CHECK(ckpt.starts_with(sys));
+    KFD_CHECK(!ckpt.reuse_eligible(sys)); // needs at least one suffix token
+
+    std::vector<int32_t> prompt = sys;
+    for (int32_t i = 0; i < 100; ++i) prompt.push_back(7000 + i);
+    KFD_CHECK(ckpt.starts_with(prompt));
+    KFD_CHECK(ckpt.reuse_eligible(prompt));
+    auto bad = prompt;
+    bad[P / 2] ^= 1;
+    KFD_CHECK(!ckpt.starts_with(bad));
+    KFD_CHECK(!ckpt.reuse_eligible(bad));
+
+    auto base = cache.plan_reuse(prompt, 0u);
+    KFD_CHECK(base.invalidated_by_swa_wrap);
+    KFD_CHECK(!base.hit);
+    KFD_CHECK(base.lcp == P);
+    SwaCheckpointRestore r{};
+    auto d = ckpt.plan_restore(base, live, cache, prompt, r);
+    KFD_CHECK(d.hit);
+    KFD_CHECK(d.reuse_len == P);
+    KFD_CHECK(d.prefill_len == 100u);
+    KFD_CHECK(std::string_view(d.reason) == "system_prefix_checkpoint");
+    KFD_CHECK(!d.invalidated_by_swa_wrap);
+    KFD_CHECK(r.hit && r.slot == -1);
+    KFD_CHECK(r.keep == static_cast<int32_t>(P));
+    KFD_CHECK(r.target_earliest == static_cast<int32_t>(P + 1u - swa_win));
+    KFD_CHECK(r.target_rows == static_cast<int32_t>(P) - r.target_earliest);
+    const int32_t need_start = static_cast<int32_t>(prompt.size()) - draft_win;
+    KFD_CHECK(r.draft_earliest == need_start);
+    KFD_CHECK(r.draft_rows == static_cast<int32_t>(P) - need_start);
+    KFD_CHECK(r.draft_first_after == need_start);
+
+    // Long suffix fills the whole draft window after P: no saved draft rows needed.
+    std::vector<int32_t> long_prompt = sys;
+    for (int32_t i = 0; i < draft_win + 100; ++i) long_prompt.push_back(8000 + i);
+    auto base_long = cache.plan_reuse(long_prompt, 0u);
+    KFD_CHECK(base_long.lcp == P);
+    auto no_draft = ckpt;
+    no_draft.slot.has_draft = false;
+    no_draft.slot.draft = {};
+    SwaCheckpointRestore r_long{};
+    auto d_long = no_draft.plan_restore(base_long, live, cache, long_prompt, r_long);
+    KFD_CHECK(d_long.hit);
+    KFD_CHECK(d_long.reuse_len == P);
+    KFD_CHECK(r_long.draft_rows == 0);
+    KFD_CHECK(r_long.draft_first_after ==
+              static_cast<int32_t>(long_prompt.size()) - draft_win);
+
+    // Missing/short draft coverage rejects short suffixes.
+    SwaCheckpointRestore r_no_draft{};
+    auto d_no_draft = no_draft.plan_restore(base, live, cache, prompt, r_no_draft);
+    KFD_CHECK(!d_no_draft.hit && !r_no_draft.hit);
+
+    // Compressed Global KV, LoRA invalidation, stale generation and too-new
+    // target oldest all reject.
+    LiveSwaReuse::Cache compressed = cache;
+    compressed.has_q8_global_kv = true;
+    SwaCheckpointRestore r_comp{};
+    KFD_CHECK(!ckpt.plan_restore(base, live, compressed, prompt, r_comp).hit);
+    auto base_lora = base;
+    base_lora.invalidated_by_lora = true;
+    SwaCheckpointRestore r_lora{};
+    KFD_CHECK(!ckpt.plan_restore(base_lora, live, cache, prompt, r_lora).hit);
+    LiveSwaReuse stale = live;
+    stale.generation = 6u;
+    SwaCheckpointRestore r_stale{};
+    KFD_CHECK(!ckpt.plan_restore(base, stale, cache, prompt, r_stale).hit);
+    auto narrow = ckpt;
+    narrow.slot.target.oldest_pos = static_cast<int32_t>(P) - swa_win + 2;
+    SwaCheckpointRestore r_narrow{};
+    KFD_CHECK(!narrow.plan_restore(base, live, cache, prompt, r_narrow).hit);
+
+    // Identity invalidation: only matching boundary + token prefix survives.
+    auto ck_match = ckpt;
+    ck_match.retain_if_matching(prompt, P);
+    KFD_CHECK(ck_match.occupied());
+    auto ck_raw = ckpt;
+    ck_raw.retain_if_matching(prompt, 0u);
+    KFD_CHECK(!ck_raw.occupied());
+    auto ck_wrong = ckpt;
+    ck_wrong.retain_if_matching(bad, P);
+    KFD_CHECK(!ck_wrong.occupied());
+    auto ck_short = ckpt;
+    ck_short.retain_if_matching(sys, P); // same prefix, but no suffix: still retains
+    KFD_CHECK(ck_short.occupied());
+    SystemPrefixCheckpoint empty;
+    empty.arm(sys, SwaCheckpointRange{5, 5}, std::nullopt); // invalid target
+    KFD_CHECK(!empty.occupied() && empty.tokens.empty());
+
+    // Boundary-aligned tile selection never pads across P.
+    KFD_CHECK(boundary_prefill_rows(0, 512, true) == 0);
+    KFD_CHECK(boundary_prefill_rows(512, 512, true) == 512);
+    KFD_CHECK(boundary_prefill_rows(4096, 512, true) == 512);
+    KFD_CHECK(boundary_prefill_rows(400, 512, true, true) == 384);
+    KFD_CHECK(boundary_prefill_rows(400, 512, true, false) == 256);
+    KFD_CHECK(boundary_prefill_rows(100, 512, true) == 64);
+    KFD_CHECK(boundary_prefill_rows(40, 512, true) == 32);
+    KFD_CHECK(boundary_prefill_rows(12, 512, true) == 8);
+    KFD_CHECK(boundary_prefill_rows(12, 512, false) == 1);
+    KFD_CHECK(boundary_prefill_rows(7, 512, true) == 1);
+    KFD_CHECK(boundary_prefill_rows(128, 64, true) == 64);
+}
+
 void test_rotg4_splitk_and_vocab_parallel_lm_head() {
     using namespace strata::kfd::kv2bit;
     using namespace strata::kfd::hetero;
@@ -3792,8 +3923,9 @@ int main() {
     test_port44_compressed_rollback_guard();
     test_port45_async_sse_writer();
     test_kfd_http_serve_tune_helpers();
+    test_port35_system_prefix_checkpoint();
     test_rotg4_splitk_and_vocab_parallel_lm_head();
     test_port_upstream_11615_swa_tail_checkpoint();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (41/41, 0 HIP, 0 ROCr)\n";
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (42/42, 0 HIP, 0 ROCr)\n";
     return 0;
 }

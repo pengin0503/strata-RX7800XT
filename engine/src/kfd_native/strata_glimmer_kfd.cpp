@@ -667,6 +667,8 @@ int main(int argc, char** argv) {
         direct_vram_load_enabled(std::getenv("STRATA_KFD_DIRECT_VRAM_LOAD"));
     const bool stage_stream_copy =
         staging_stream_copy_enabled(std::getenv("STRATA_KFD_STAGING_STREAM_COPY"));
+    const auto staging_copy_threads =
+        staging_copy_threads_from_env(std::getenv("STRATA_KFD_STAGING_COPY_THREADS"));
     const bool zero_init = !skip_zero_alloc_enabled(std::getenv("STRATA_KFD_SKIP_ZERO_ALLOC"));
     bool disable_head_screen = false;
     int32_t hs_hot         = 16;
@@ -825,6 +827,7 @@ int main(int argc, char** argv) {
     (void)enable_system_prefix;
     (void)batch_jsonl_path; (void)batch_out_path; (void)multi_req_mode;
     (void)hsaco_dir; (void)prompt;
+    (void)staging_copy_threads;
     std::cerr << "[SKIP] Built without Linux KFD ioctl headers (CPU-only CI build)\n";
     return 0;
 #else
@@ -845,6 +848,15 @@ int main(int argc, char** argv) {
     if (enable_direct_vram_load && !direct_vram_load) {
         std::cerr << "[WARN] STRATA_KFD_DIRECT_VRAM_LOAD=1 requires STRATA_KFD_STREAM_REPACK=1;"
                   << " using the default upload path\n";
+    }
+    if (!staging_copy_threads) {
+        std::cerr << "[FAIL] STRATA_KFD_STAGING_COPY_THREADS must be an integer in [1, "
+                  << kMaxStagingCopyThreads << "]\n";
+        return 1;
+    }
+    if (*staging_copy_threads > 1u) {
+        std::cout << "[KFD STAGING COPY] host copy threads=" << *staging_copy_threads
+                  << " (chunks >= " << (kMinThreadedStageCopyBytes >> 10) << " KiB)\n";
     }
 
     const auto park_mib = chat_park_mib(serve_mode ? std::getenv("STRATA_KFD_CHAT_CACHE_MIB") : nullptr);
@@ -1231,7 +1243,8 @@ int main(int argc, char** argv) {
         [&](const uint32_t* dw, uint32_t count) noexcept { sdma_ring.submit_dwords(dw, count); },
         [&](uint32_t target_seq) noexcept { return spin_wait_gtt_seq(&slot->seq_ctx_done, target_seq, 50'000'000u); },
         &sdma_stats,
-        stage_stream_copy);
+        stage_stream_copy,
+        *staging_copy_threads);
 
     uint64_t direct_load_bytes = 0;
     // Upload token_embd.weight (IQ3_S, ~551 MiB) to GPU VRAM via pipelined SDMA v6

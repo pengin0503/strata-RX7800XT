@@ -6,12 +6,14 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <charconv>
 #include <cstddef>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <thread>
 
@@ -73,8 +75,26 @@ inline void flush_cpu_vram_writes(const void* addr) noexcept {
     return setting != nullptr && std::string_view(setting) == "1";
 }
 
-inline void stage_copy_bytes(void* dst, const void* src, size_t bytes,
-                             bool stream_copy) noexcept {
+inline constexpr uint32_t kMaxStagingCopyThreads = 8u;
+inline constexpr size_t kMinThreadedStageCopyBytes = 1ull << 20;
+
+// Default-OFF load-time experiment: split large host staging copies across
+// up to 8 host threads. Unset or empty keeps the original single-thread copy.
+[[nodiscard]] inline std::optional<uint32_t> staging_copy_threads_from_env(
+    const char* setting) noexcept {
+    if (setting == nullptr || setting[0] == '\0') return 1u;
+    const std::string_view text(setting);
+    uint32_t threads = 0u;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), threads);
+    if (ec != std::errc{} || end != text.data() + text.size() ||
+        threads < 1u || threads > kMaxStagingCopyThreads) {
+        return std::nullopt;
+    }
+    return threads;
+}
+
+inline void stage_copy_bytes_single(void* dst, const void* src, size_t bytes,
+                                    bool stream_copy) noexcept {
     if (!bytes || dst == nullptr || src == nullptr) return;
     if (!stream_copy || bytes < 256u) {
         std::memcpy(dst, src, bytes);
@@ -115,6 +135,60 @@ inline void stage_copy_bytes(void* dst, const void* src, size_t bytes,
     _mm_sfence();
 #else
     std::memcpy(dst, src, bytes);
+#endif
+}
+
+inline void stage_copy_bytes(void* dst, const void* src, size_t bytes,
+                             bool stream_copy, uint32_t threads = 1u) noexcept {
+    if (!bytes || dst == nullptr || src == nullptr) return;
+    if (threads <= 1u || bytes < kMinThreadedStageCopyBytes ||
+        (reinterpret_cast<uintptr_t>(dst) & 63u) != 0u) {
+        stage_copy_bytes_single(dst, src, bytes, stream_copy);
+        return;
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    const size_t parts = std::min<size_t>(
+        static_cast<size_t>(std::min<uint32_t>(threads, kMaxStagingCopyThreads)),
+        bytes / 256u);
+    if (parts <= 1u) {
+        stage_copy_bytes_single(dst, src, bytes, stream_copy);
+        return;
+    }
+    std::array<size_t, kMaxStagingCopyThreads + 1u> bounds{};
+    for (size_t i = 0u; i <= parts; ++i) {
+        bounds[i] = (i == parts) ? bytes : ((bytes * i / parts) & ~size_t{63u});
+    }
+    auto* out = static_cast<uint8_t*>(dst);
+    const auto* in = static_cast<const uint8_t*>(src);
+    std::array<std::thread, kMaxStagingCopyThreads> workers{};
+    std::array<bool, kMaxStagingCopyThreads> started{};
+    size_t spawned = 0u;
+    try {
+        for (size_t i = 1u; i < parts; ++i) {
+            const size_t begin = bounds[i];
+            const size_t end = bounds[i + 1u];
+            workers[spawned] = std::thread([=]() noexcept {
+                stage_copy_bytes_single(out + begin, in + begin, end - begin, stream_copy);
+            });
+            started[spawned] = true;
+            ++spawned;
+        }
+    } catch (...) {
+        // Thread creation is best effort; ranges not started run below.
+    }
+    for (size_t i = 0u; i < parts; ++i) {
+        if (i > 0u && started[i - 1u]) continue;
+        stage_copy_bytes_single(out + bounds[i], in + bounds[i],
+                                bounds[i + 1u] - bounds[i], stream_copy);
+    }
+    for (size_t i = 0u; i < spawned; ++i) {
+        if (workers[i].joinable()) workers[i].join();
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#else
+    (void)stream_copy;
+    (void)threads;
+    stage_copy_bytes_single(dst, src, bytes, stream_copy);
 #endif
 }
 
@@ -299,7 +373,8 @@ public:
                     SubmitFn submit_fn,
                     WaitFn wait_fn,
                     SdmaTelemetryCounters* telemetry = nullptr,
-                    bool stream_copy = false) noexcept
+                    bool stream_copy = false,
+                    uint32_t copy_threads = 1u) noexcept
         : slots_(slots),
           fence_ptr_(fence_ptr),
           fence_gpu_va_(fence_gpu_va),
@@ -307,6 +382,7 @@ public:
           wait_fn_(std::move(wait_fn)),
           telemetry_(telemetry),
           stream_copy_(stream_copy),
+          copy_threads_(std::min<uint32_t>(copy_threads, kMaxStagingCopyThreads)),
           plan_(std::min(slots[0].size_bytes, slots[1].size_bytes)) {
         assert(fence_ptr_ != nullptr);
         assert((fence_gpu_va_ & 0x3ull) == 0ull);
@@ -340,7 +416,7 @@ public:
             const auto chunk = std::min(bytes, cap - pending_bytes_);
             auto* host = static_cast<uint8_t*>(slots_[target].host_ptr);
             stage_copy_bytes(host + pending_bytes_, data, static_cast<size_t>(chunk),
-                             stream_copy_);
+                             stream_copy_, copy_threads_);
             pending_bytes_ += chunk;
             if (pending_bytes_ == cap) submit_pending();
             data += chunk;
@@ -410,6 +486,7 @@ private:
     WaitFn                 wait_fn_;
     SdmaTelemetryCounters* telemetry_{nullptr};
     bool                   stream_copy_{false};
+    uint32_t               copy_threads_{1u};
     SdmaDoubleBufferPlan   plan_;
     uint64_t               pending_dst_{0};
     uint64_t               pending_bytes_{0};

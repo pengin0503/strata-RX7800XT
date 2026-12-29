@@ -4381,6 +4381,72 @@ void test_staging_stream_copy() {
     KFD_CHECK(a == b);
 }
 
+void test_staging_copy_threads() {
+    KFD_CHECK(staging_copy_threads_from_env(nullptr) == 1u);
+    KFD_CHECK(staging_copy_threads_from_env("") == 1u);
+    KFD_CHECK(staging_copy_threads_from_env("1") == 1u);
+    KFD_CHECK(staging_copy_threads_from_env("4") == 4u);
+    KFD_CHECK(staging_copy_threads_from_env("8") == 8u);
+    for (const char* bad : {"0", "9", "-1", "1.5", "abc", "2x", " 2", "2 "}) {
+        KFD_CHECK(!staging_copy_threads_from_env(bad));
+    }
+    const auto align64 = [](const uint8_t* p) -> uint8_t* {
+        return reinterpret_cast<uint8_t*>(
+            (reinterpret_cast<uintptr_t>(p) + 63u) & ~uintptr_t{63u});
+    };
+    constexpr size_t kLen = (2u << 20) + 123u;
+    std::vector<uint8_t> src(kLen + 128u);
+    for (size_t i = 0u; i < src.size(); ++i) {
+        src[i] = static_cast<uint8_t>((i * 29u + (i >> 7)) & 0xFFu);
+    }
+    for (bool stream : {false, true}) {
+        for (uint32_t threads : {1u, 2u, 3u, 4u, 8u}) {
+            std::vector<uint8_t> out(kLen + 256u, 0x5Au);
+            // Aligned destination exercises the partitioned threaded path.
+            uint8_t* dst = align64(out.data() + 64u);
+            stage_copy_bytes(dst, src.data(), kLen, stream, threads);
+            KFD_CHECK(std::equal(dst, dst + kLen, src.begin()));
+            KFD_CHECK(dst[-1] == 0x5Au && dst[kLen] == 0x5Au);
+            // Misaligned destination falls back to the byte-identical single path.
+            std::vector<uint8_t> out2(kLen + 32u, 0xA5u);
+            stage_copy_bytes(out2.data() + 1, src.data() + 3, kLen, stream, threads);
+            KFD_CHECK(std::equal(out2.begin() + 1, out2.begin() + 1 + kLen, src.begin() + 3));
+            KFD_CHECK(out2[0] == 0xA5u && out2[out2.size() - 1] == 0xA5u);
+        }
+    }
+    // Ring integration: 1 MiB ping-pong slots with four copy threads.
+    constexpr size_t kSlot = 1u << 20;
+    std::vector<uint8_t> s0_raw(kSlot + 128u), s1_raw(kSlot + 128u);
+    auto* s0 = align64(s0_raw.data() + 64u);
+    auto* s1 = align64(s1_raw.data() + 64u);
+    std::vector<uint8_t> bulk(kSlot * 2u + kSlot / 2u);
+    for (size_t i = 0u; i < bulk.size(); ++i) {
+        bulk[i] = static_cast<uint8_t>((i * 13u + 7u) & 0xFFu);
+    }
+    volatile uint32_t fence_mem = 0u;
+    SdmaTelemetryCounters telemetry{};
+    uint32_t submits = 0u;
+    std::array<SdmaStagingSlot, 2> slots{{
+        SdmaStagingSlot{s0, 0x20000000ull, kSlot},
+        SdmaStagingSlot{s1, 0x20000000ull + kSlot, kSlot},
+    }};
+    SdmaStagingRing ring(
+        slots, &fence_mem, 0x30000000ull,
+        [&](const uint32_t* pkt, uint32_t dw) {
+            KFD_CHECK(pkt != nullptr && dw == 11u);
+            ++submits;
+        },
+        [&](uint32_t seq) { fence_mem = seq; return true; },
+        &telemetry, false, 4u);
+    KFD_CHECK(ring.upload_tensor(bulk.data(), 0x40000000ull, bulk.size()));
+    KFD_CHECK(ring.flush_all());
+    const auto snap = telemetry.snapshot();
+    KFD_CHECK(submits == 3u && snap.chunks_submitted == 3u);
+    KFD_CHECK(snap.bytes_copied == bulk.size());
+    KFD_CHECK(std::equal(s1, s1 + kSlot, bulk.begin() + kSlot));
+    KFD_CHECK(std::equal(s0, s0 + kSlot / 2u, bulk.begin() + 2u * kSlot));
+}
+
 } // namespace
 
 int main() {
@@ -4432,6 +4498,7 @@ int main() {
     test_stream_repack_planner();
     test_direct_vram_load_gate();
     test_staging_stream_copy();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (48/48, 0 HIP, 0 ROCr)\n";
+    test_staging_copy_threads();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (49/49, 0 HIP, 0 ROCr)\n";
     return 0;
 }

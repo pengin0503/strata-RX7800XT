@@ -4,7 +4,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { build, transform } from 'esbuild';
-import { runInNewContext } from 'node:vm';
 
 // a Windows checkout with core.autocrlf (GitHub's runners) has CRLF line ends: the source checks below match LF
 const src = name => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
@@ -185,44 +184,6 @@ test('#4802 / GUI-FB2 item 3: the progress card shows the step and the numbers o
   assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{\s*\.native-progress__ring/, 'reduced motion holds the ring and the bar still');
   assert.match(css, /html\[data-motion='reduced'\] \.native-progress__ring/);
   assert.match(css, /\.native-progress__stop \{[^}]*border: 0; background: transparent;/);
-});
-
-test('#4802 the elapsed time is counted from the job start and never goes below zero', async () => {
-  // Drive the real hook without sleeping or changing the process clock.
-  const { code } = await transform(src('lib/use-elapsed.ts'), { loader: 'ts', format: 'cjs' });
-  let now = 1000, cleanup, tick, listener;
-  const updates = [];
-  const hooks = {
-    useEffect(fn) { cleanup = fn(); },
-    useState(init) { return [init(), t => updates.push(t)]; },
-  };
-  const document = {
-    visibilityState: 'visible',
-    addEventListener(name, fn) { assert.equal(name, 'visibilitychange'); listener = fn; },
-    removeEventListener(name, fn) { assert.equal(name, 'visibilitychange'); assert.equal(fn, listener); listener = null; },
-  };
-  const module = { exports: {} };
-  runInNewContext(code, {
-    module, document, require(id) { assert.equal(id, 'react'); return hooks; },
-    Date: { now: () => now, parse: Date.parse },
-    setInterval(fn, ms) { assert.equal(ms, 1000); tick = fn; return 17; },
-    clearInterval(id) { assert.equal(id, 17); tick = null; },
-  });
-  const { useElapsed } = module.exports;
-  assert.equal(useElapsed(undefined), null);
-  assert.equal(useElapsed(new Date(2000).toISOString(), false), 0);
-  assert.equal(tick, undefined);
-  assert.equal(useElapsed(new Date(100).toISOString()), 900);
-  now = 2000; tick();
-  document.visibilityState = 'hidden';
-  now = 3000; tick();
-  assert.deepEqual(updates, [1000, 2000], 'hidden tabs do not update');
-  document.visibilityState = 'visible';
-  now = 4100; listener();
-  assert.deepEqual(updates, [1000, 2000, 4100], 'resume catches up without waiting another second');
-  cleanup();
-  assert.equal(tick, null);
-  assert.equal(listener, null);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------- #4798

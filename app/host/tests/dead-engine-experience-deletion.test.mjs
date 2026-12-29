@@ -35,3 +35,21 @@ test('no app or test file references the deleted components', () => {
     }
   }
 });
+
+test('dead lib modules with zero app or server consumers are deleted', () => {
+  const deleted = ['tuning-controls.ts', 'use-elapsed.ts'];
+  for (const rel of deleted) {
+    assert.throws(() => read(`src/lib/${rel}`), /ENOENT/, `${rel} must be deleted`);
+  }
+  for (const dir of ['src', 'tests', 'server', 'scripts']) {
+    for (const entry of readdirSync(new URL(dir, root), { recursive: true })) {
+      if (typeof entry !== 'string' || !/\.(tsx?|mjs|js)$/.test(entry)) continue;
+      if (dir + '/' + entry === 'tests/dead-engine-experience-deletion.test.mjs') continue;
+      const text = read(dir + '/' + entry);
+      for (const name of deleted) {
+        assert.doesNotMatch(text, new RegExp(`${name.replace('.', '\\.')}|${name.replace(/\.ts$/, '')}`),
+          `${dir}/${entry} must not import the deleted ${name}`);
+      }
+    }
+  }
+});

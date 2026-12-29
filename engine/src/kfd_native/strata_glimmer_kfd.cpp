@@ -42,6 +42,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -1102,9 +1103,23 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] MappedGgufFile::open: " << err << "\n";
         return 1;
     }
+    std::jthread df2_prefetch_thread;
     if (loader::gguf_prefetch_enabled(std::getenv("STRATA_KFD_GGUF_PREFETCH"))) {
         const bool prefetched = mapped.prefetch_willneed();
         std::cout << "[KFD] GGUF WILLNEED prefetch=" << (prefetched ? "ok" : "unsupported") << "\n";
+        // Start drafter readahead now so its disk/page-cache fill overlaps
+        // target parsing, upload and repack instead of starting only when
+        // Df2KfdEngine opens the drafter later.
+        if (dflash2_on && !df2_path.empty() && df2_path != model_path) {
+            try {
+                df2_prefetch_thread = std::jthread([path = df2_path] {
+                    (void)loader::gguf_prefetch_path(path);
+                });
+                std::cout << "[KFD] DFlash-2 GGUF WILLNEED prefetch=started\n";
+            } catch (...) {
+                std::cout << "[KFD] DFlash-2 GGUF WILLNEED prefetch=unavailable\n";
+            }
+        }
     }
     loader::GlimmerModelWeightMap wmap;
     if (!wmap.load_from_mapped(std::move(mapped), loader::ArtifactKind::kTargetModel, err,
@@ -2165,6 +2180,7 @@ int main(int argc, char** argv) {
     // The upload staging slots are only needed while weights and the drafter
     // are copied; release their GTT backing before allocating KV caches and
     // serving requests.
+    if (df2_prefetch_thread.joinable()) df2_prefetch_thread.join();
     drv.free_buffer(*stg_a);
     drv.free_buffer(*stg_b);
     if (stream_repack) {

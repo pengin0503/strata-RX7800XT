@@ -3947,6 +3947,11 @@ void test_gguf_prefetch_gate() {
     KFD_CHECK(file.drop_page_cache());
     KFD_CHECK(file.is_open() && file.data()[0] == 0u); // mapping remains readable
 #endif
+#if defined(__linux__) && defined(POSIX_FADV_WILLNEED)
+    KFD_CHECK(strata::glimmer::loader::gguf_prefetch_path(tmp.string()));
+#endif
+    KFD_CHECK(!strata::glimmer::loader::gguf_prefetch_path(""));
+    KFD_CHECK(!strata::glimmer::loader::gguf_prefetch_path(tmp.string() + ".missing"));
     strata::glimmer::loader::MappedGgufFile mem;
     mem.open_from_memory(std::vector<uint8_t>(64u, 0u));
     KFD_CHECK(!mem.prefetch_willneed());

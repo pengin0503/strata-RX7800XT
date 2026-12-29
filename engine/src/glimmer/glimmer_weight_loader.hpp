@@ -56,6 +56,22 @@ inline constexpr uint64_t kDefaultMlockMaxBytes = 12ULL * 1024ULL * 1024ULL * 10
   return setting != nullptr && std::string_view(setting) == "1";
 }
 
+// Start kernel readahead for a GGUF path without keeping a mapping or a file
+// descriptor. Used to overlap drafter I/O with target model parsing/upload.
+[[nodiscard]] inline bool gguf_prefetch_path(const std::string& path) noexcept {
+#if defined(__linux__) && defined(POSIX_FADV_WILLNEED)
+  if (path.empty()) return false;
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) return false;
+  const int rc = ::posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED);
+  ::close(fd);
+  return rc == 0;
+#else
+  (void)path;
+  return false;
+#endif
+}
+
 // Default-OFF load-time experiment: after weights are uploaded, release the
 // read-only GGUF mapping and drop its clean page-cache pages. Serving never
 // touches the mapped weights again, so the 15 GB host mapping is not kept

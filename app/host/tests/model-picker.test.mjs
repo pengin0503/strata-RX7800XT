@@ -42,3 +42,26 @@ test('downloaded optimized models that are not loaded still appear in the chat p
   assert.deepEqual(out.map(m => m.model), ['swift']);
   assert.deepEqual(pickerNativeModels(undefined, null), []);
 });
+
+test('chat picker deduplicates installed model IDs and does not hide models behind errored instances', () => {
+  const installed = [
+    { model: '/models/Qwen4-A3B-Q4_K_M.gguf', config: '/models/Qwen4-A3B-Q4_K_M.gguf', model_name: 'Qwen4 A3B', ready: true },
+    { model: '/models/qwen4-a3b-q4_k_m.gguf', config: '/models/qwen4-a3b-q4_k_m.gguf', model_name: 'Qwen4 A3B', ready: true },
+    { model: '/models/Glimmer-IQ3_S.gguf', config: '/models/Glimmer-IQ3_S.gguf', model_name: 'Glimmer IQ3_S', ready: true },
+    { model: '/models/Broken.gguf', model_name: 'Broken', ready: true },
+  ];
+  const instances = [
+    { label: 'Qwen4 A3B', model: '/models/Qwen4-A3B-Q4_K_M.gguf', apiModelId: 'Qwen4-A3B-Q4_K_M', status: 'ready' },
+    { label: 'Broken', model: '/models/Broken.gguf', status: 'error' },
+  ];
+  assert.deepEqual(pickerNativeModels(installed, instances).map(m => m.model), ['/models/Glimmer-IQ3_S.gguf', '/models/Broken.gguf']);
+
+  const byApiId = pickerNativeModels(
+    [{ model: '/models/Other.gguf', model_name: 'Different Label', ready: true }],
+    [{ label: 'Legacy', apiModelId: '/models/Other.gguf', status: 'loading' }],
+  );
+  assert.deepEqual(byApiId, [], 'a loading instance still owns its model ID');
+
+  const custom = [{ model: '/models/custom.gguf', custom: true, display_name: '  My Merge  ', ready: true }];
+  assert.deepEqual(pickerNativeModels(custom, [{ label: 'my merge', status: 'ready' }]), []);
+});

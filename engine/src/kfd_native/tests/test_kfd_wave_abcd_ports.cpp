@@ -3713,6 +3713,126 @@ void test_skip_zero_alloc_policy() {
     KFD_CHECK(activation_cpu_mapped(false, true));
 }
 
+// 45e. Opt-in GPU VA free-range reuse (default OFF).
+void test_va_free_list_reuse() {
+    KFD_CHECK(!va_reuse_enabled(nullptr));
+    KFD_CHECK(!va_reuse_enabled(""));
+    KFD_CHECK(!va_reuse_enabled("0"));
+    KFD_CHECK(!va_reuse_enabled("true"));
+    KFD_CHECK(va_reuse_enabled("1"));
+
+    VaFreeList fl{};
+    KFD_CHECK(fl.size() == 0u);
+    KFD_CHECK(!fl.allocate(4096, 4096).has_value());
+    fl.add(0, 4096);
+    fl.add(4096, 0);
+    KFD_CHECK(fl.size() == 0u);
+    fl.add(4096, 8192);
+    fl.add(12288, 4096);
+    KFD_CHECK(fl.size() == 1u); // adjacent ranges merge
+    auto r1 = fl.allocate(4096, 8192);
+    KFD_CHECK(r1 && *r1 == 8192ull);
+    KFD_CHECK(fl.size() == 2u); // alignment split: [4096,8192) + [12288,16384)
+    auto r2 = fl.allocate(4096, 4096);
+    KFD_CHECK(r2 && *r2 == 4096ull);
+    KFD_CHECK(fl.size() == 1u);
+    auto r3 = fl.allocate(4096, 4096);
+    KFD_CHECK(r3 && *r3 == 12288ull);
+    KFD_CHECK(fl.size() == 0u);
+    KFD_CHECK(!fl.allocate(4096, 4096).has_value());
+
+    // Duplicate/overlapping releases coalesce without corruption.
+    fl.add(8192, 8192);
+    fl.add(8192, 8192);
+    fl.add(12288, 8192);
+    fl.add(4096, 4096);
+    KFD_CHECK(fl.size() == 1u);
+    auto big = fl.allocate(16384, 4096);
+    KFD_CHECK(big && *big == 4096ull);
+    KFD_CHECK(fl.size() == 0u);
+
+    fl.add(0x10000, 8192);
+    KFD_CHECK(!fl.allocate(0, 4096).has_value());
+    KFD_CHECK(!fl.allocate(4096, 0).has_value());
+    KFD_CHECK(!fl.allocate(4096, 3).has_value());
+    KFD_CHECK(!fl.allocate(12288, 4096).has_value());
+    KFD_CHECK(fl.size() == 1u);
+    auto exact = fl.allocate(8192, 4096);
+    KFD_CHECK(exact && *exact == 0x10000ull);
+    KFD_CHECK(fl.size() == 0u);
+
+    // Fixed capacity: extra releases are dropped and a two-piece split is
+    // refused when it would overflow the table.
+    VaFreeList full{};
+    for (size_t i = 0; i < VaFreeList::kMaxRanges; ++i) {
+        full.add(0x2000u + i * 0x8000u, 0x3000u);
+    }
+    KFD_CHECK(full.size() == VaFreeList::kMaxRanges);
+    full.add(0x2000u + VaFreeList::kMaxRanges * 0x8000u, 0x3000u);
+    KFD_CHECK(full.size() == VaFreeList::kMaxRanges);
+    KFD_CHECK(!full.allocate(0x800u, 0x4000u).has_value());
+    KFD_CHECK(full.size() == VaFreeList::kMaxRanges);
+    auto one_piece = full.allocate(0x1000u, 0x1000u);
+    KFD_CHECK(one_piece && *one_piece == 0x2000ull);
+    KFD_CHECK(full.size() == VaFreeList::kMaxRanges); // one-piece split keeps count
+
+    // Default OFF: releasing a range does not change bump allocation.
+    GpuVaArena arena{};
+    const uint64_t cap = 64ull << 20;
+    KFD_CHECK(arena.reserve(cap).has_value());
+    KFD_CHECK(!arena.va_reuse());
+    auto a1 = arena.alloc_va(MemoryDomain::VramData, 8ull << 20);
+    KFD_CHECK(a1.has_value());
+    const uint64_t used_before = arena.vram_used_bytes();
+    arena.release_va(MemoryDomain::VramData, *a1, 8ull << 20);
+    KFD_CHECK(arena.vram_used_bytes() == used_before);
+    auto a2 = arena.alloc_va(MemoryDomain::VramData, 8ull << 20);
+    KFD_CHECK(a2 && *a2 != *a1);
+    arena.release_vram_accounting(16ull << 20);
+    KFD_CHECK(arena.vram_used_bytes() == 0u);
+
+    // Enabled: reuse, split, coalesce and partition bounds.
+    GpuVaArena reused{};
+    KFD_CHECK(reused.reserve(cap).has_value());
+    reused.set_va_reuse(true);
+    KFD_CHECK(reused.va_reuse());
+    auto v0 = reused.alloc_va(MemoryDomain::VramData, 4ull << 20);
+    auto v1 = reused.alloc_va(MemoryDomain::VramData, 4ull << 20);
+    auto v2 = reused.alloc_va(MemoryDomain::VramData, 4ull << 20);
+    KFD_CHECK(v0 && v1 && v2);
+    reused.release_va(MemoryDomain::VramData, *v0, 4ull << 20);
+    reused.release_vram_accounting(4ull << 20);
+    reused.release_va(MemoryDomain::VramData, *v2, 4ull << 20);
+    reused.release_vram_accounting(4ull << 20);
+    auto v3 = reused.alloc_va(MemoryDomain::VramData, 4ull << 20);
+    KFD_CHECK(v3 && *v3 == *v0);
+    reused.release_va(MemoryDomain::VramData, *v1, 4ull << 20);
+    reused.release_vram_accounting(4ull << 20);
+    auto v4 = reused.alloc_va(MemoryDomain::VramData, 8ull << 20);
+    KFD_CHECK(v4 && *v4 == *v1); // adjacent freed ranges coalesced
+
+    // Misaligned, out-of-partition and wrong-domain releases are ignored.
+    reused.release_va(MemoryDomain::VramData, *v4 + 1ull, 8ull << 20);
+    reused.release_va(MemoryDomain::VramData, GpuVaArena::kVramSlabBytes, 8ull << 20);
+    reused.release_va(MemoryDomain::VramData, *v4, 8ull << 20);
+    reused.release_vram_accounting(8ull << 20);
+    auto g0 = reused.alloc_va(MemoryDomain::GttCoherent, 4ull << 20);
+    KFD_CHECK(g0.has_value());
+    reused.release_va(MemoryDomain::GttCoherent, *v0, 4ull << 20);
+    reused.release_va(MemoryDomain::GttCoherent, *g0, 4ull << 20);
+    auto g1 = reused.alloc_va(MemoryDomain::GttCoherent, 4ull << 20);
+    KFD_CHECK(g1 && *g1 == *g0);
+    reused.release_va(MemoryDomain::VramData, 0, 4ull << 20);
+    reused.release_va(MemoryDomain::VramData, *v4, 0);
+    reused.release_vram_accounting(16ull << 20);
+    KFD_CHECK(reused.vram_used_bytes() == 0u);
+    // Disabling reuse leaves existing free ranges unused.
+    reused.set_va_reuse(false);
+    auto off_after = reused.alloc_va(MemoryDomain::VramData, 4ull << 20);
+    KFD_CHECK(off_after && *off_after != *v4);
+    reused.release();
+}
+
 // 46. Glimmer port 35: system-prefix ring checkpoint policy (default OFF).
 void test_port35_system_prefix_checkpoint() {
     constexpr int swa_win = 2048;
@@ -4646,6 +4766,7 @@ int main() {
     test_fast_sse_host_path();
     test_gguf_memory_load_path();
     test_skip_zero_alloc_policy();
+    test_va_free_list_reuse();
     test_port35_system_prefix_checkpoint();
     test_rotg4_splitk_and_vocab_parallel_lm_head();
     test_port_upstream_11615_swa_tail_checkpoint();
@@ -4657,6 +4778,6 @@ int main() {
     test_repack_stream_slot_config();
     test_stage_copy_pool_reuse();
     test_stage_copy_rows();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (53/53, 0 HIP, 0 ROCr)\n";
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (54/54, 0 HIP, 0 ROCr)\n";
     return 0;
 }

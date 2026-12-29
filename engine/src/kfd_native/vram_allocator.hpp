@@ -5,6 +5,7 @@
 #include "kfd_ioctl_abi.hpp"
 
 #include <atomic>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <cstdint>
@@ -84,6 +85,13 @@ enum class MemoryDomain : uint8_t {
     return setting != nullptr && std::string_view(setting) == "1";
 }
 
+// Default-OFF allocator experiment: reuse virtual address ranges released by
+// free_buffer instead of only bumping past them. Keeps no extra reservation
+// and drops releases when the small free-range table is full.
+[[nodiscard]] inline bool va_reuse_enabled(const char* setting) noexcept {
+    return setting != nullptr && std::string_view(setting) == "1";
+}
+
 // The M=1 residual replay self-check is the only path that reads the
 // CPU-mapped activation buffer from the host. Without it the buffer is
 // GPU-only, so STRATA_KFD_SKIP_ZERO_ALLOC=1 avoids mapping and clearing a
@@ -114,6 +122,80 @@ struct VaArenaPartition {
         cursor = aligned - base_va + bytes;
         return aligned;
     }
+};
+
+// Small fixed-capacity coalescing free list for released GPU VA ranges.
+// Allocation is first-fit with alignment; the caller guarantees ranges belong
+// to one partition and never overlap a live allocation.
+class VaFreeList {
+public:
+    static constexpr size_t kMaxRanges = 64u;
+    struct Range {
+        uint64_t base{0};
+        uint64_t size{0};
+    };
+
+    void clear() noexcept { count_ = 0u; }
+    [[nodiscard]] size_t size() const noexcept { return count_; }
+
+    void add(uint64_t base, uint64_t bytes) noexcept {
+        if (!base || !bytes) return;
+        if (bytes > UINT64_MAX - base) bytes = UINT64_MAX - base;
+        if (!bytes || count_ >= kMaxRanges) return;
+        ranges_[count_++] = Range{base, bytes};
+        for (size_t i = count_ - 1u; i > 0u && ranges_[i].base < ranges_[i - 1u].base; --i) {
+            const Range tmp = ranges_[i];
+            ranges_[i] = ranges_[i - 1u];
+            ranges_[i - 1u] = tmp;
+        }
+        size_t out = 1u;
+        for (size_t i = 1u; i < count_; ++i) {
+            Range& prev = ranges_[out - 1u];
+            const uint64_t prev_end = prev.base + prev.size;
+            if (ranges_[i].base <= prev_end) {
+                const uint64_t cur_end = ranges_[i].base + ranges_[i].size;
+                if (cur_end > prev_end) prev.size = cur_end - prev.base;
+            } else {
+                ranges_[out++] = ranges_[i];
+            }
+        }
+        count_ = out;
+    }
+
+    [[nodiscard]] std::optional<uint64_t> allocate(uint64_t bytes,
+                                                   uint64_t align) noexcept {
+        if (!bytes || !align || (align & (align - 1ull)) != 0ull) return std::nullopt;
+        for (size_t i = 0u; i < count_; ++i) {
+            const Range r = ranges_[i];
+            const uint64_t aligned = abi::align_up(r.base, align);
+            if (aligned < r.base || aligned - r.base >= r.size) continue;
+            const uint64_t head = aligned - r.base;
+            if (r.size - head < bytes) continue;
+            const uint64_t end = aligned + bytes;
+            const uint64_t tail = r.base + r.size - end;
+            const size_t pieces = (head ? 1u : 0u) + (tail ? 1u : 0u);
+            if (pieces == 0u) {
+                for (size_t j = i + 1u; j < count_; ++j) ranges_[j - 1u] = ranges_[j];
+                count_ -= 1u;
+                return aligned;
+            }
+            if (pieces == 2u && count_ >= kMaxRanges) continue;
+            for (size_t j = count_; j > i + 1u; --j) {
+                ranges_[j - 2u + pieces] = ranges_[j - 1u];
+            }
+            size_t w = i;
+            if (head) ranges_[w++] = Range{r.base, head};
+            if (tail) ranges_[w++] = Range{end, tail};
+            count_ = count_ - 1u + pieces;
+            (void)w;
+            return aligned;
+        }
+        return std::nullopt;
+    }
+
+private:
+    std::array<Range, kMaxRanges> ranges_{};
+    size_t count_{0};
 };
 
 // 48-bit GPU VA reservation + hard 0-swap VRAM cap ledger (15360/15872 MiB).
@@ -151,6 +233,10 @@ public:
 
         vram_cap_bytes_ = vram_cap_bytes;
         vram_used_bytes_.store(0, std::memory_order_relaxed);
+        free_vram_.clear();
+        free_gtt_.clear();
+        free_exec_.clear();
+        free_scratch_.clear();
 
         uint64_t off = aligned_base;
         vram_    = {off, kVramSlabBytes, 0}; off += kVramSlabBytes;
@@ -166,12 +252,20 @@ public:
             return make_error(KfdErrc::VaArenaExhausted, EINVAL, "Invalid GPU allocation size or alignment");
         }
         const uint64_t sz = abi::align_up(bytes, abi::kGpuPageSize);
-        if (!uses_vram(domain)) return gtt_.bump_alloc(sz, align);
+        if (!uses_vram(domain)) {
+            if (reuse_va_) {
+                if (auto reused = free_gtt_.allocate(sz, align)) return *reused;
+            }
+            return gtt_.bump_alloc(sz, align);
+        }
         const uint64_t prev = vram_used_bytes_.fetch_add(sz, std::memory_order_acq_rel);
         if (prev + sz > vram_cap_bytes_) {
             vram_used_bytes_.fetch_sub(sz, std::memory_order_acq_rel);
             return make_error(KfdErrc::VramCapExceeded, 0,
                               "Allocation exceeds RX 7800 XT hard 0-swap VRAM cap");
+        }
+        if (reuse_va_) {
+            if (auto reused = free_list_for(domain).allocate(sz, align)) return *reused;
         }
         auto& partition = domain == MemoryDomain::VramData ? vram_
                         : domain == MemoryDomain::ExecutableHsaco ? exec_ : scratch_;
@@ -187,6 +281,21 @@ public:
             const uint64_t next = (cur > sz) ? (cur - sz) : 0ull;
             if (vram_used_bytes_.compare_exchange_weak(cur, next, std::memory_order_acq_rel)) break;
         }
+    }
+
+    void set_va_reuse(bool enabled) noexcept { reuse_va_ = enabled; }
+    [[nodiscard]] bool va_reuse() const noexcept { return reuse_va_; }
+
+    void release_va(MemoryDomain domain, uint64_t va, uint64_t bytes) noexcept {
+        if (!reuse_va_ || !va || !bytes || (va & (abi::kGpuPageSize - 1ull)) != 0ull) return;
+        const uint64_t sz = abi::align_up(bytes, abi::kGpuPageSize);
+        if (sz < bytes) return;
+        const VaArenaPartition& part = domain == MemoryDomain::GttCoherent ? gtt_
+                                     : domain == MemoryDomain::VramData ? vram_
+                                     : domain == MemoryDomain::ExecutableHsaco ? exec_ : scratch_;
+        if (va < part.base_va || va - part.base_va > part.size_bytes ||
+            sz > part.size_bytes - (va - part.base_va)) return;
+        free_list_for(domain).add(va, sz);
     }
 
     [[nodiscard]] uint64_t vram_used_bytes() const noexcept {
@@ -207,9 +316,23 @@ public:
         gtt_ = {};
         exec_ = {};
         scratch_ = {};
+        free_vram_.clear();
+        free_gtt_.clear();
+        free_exec_.clear();
+        free_scratch_.clear();
     }
 
 private:
+    [[nodiscard]] VaFreeList& free_list_for(MemoryDomain domain) noexcept {
+        switch (domain) {
+            case MemoryDomain::VramData: return free_vram_;
+            case MemoryDomain::GttCoherent: return free_gtt_;
+            case MemoryDomain::ExecutableHsaco: return free_exec_;
+            case MemoryDomain::ScratchRing: return free_scratch_;
+        }
+        return free_vram_;
+    }
+
     void* raw_mmap_{nullptr};
     size_t raw_size_{0};
     uint64_t vram_cap_bytes_{uint64_t{abi::kVramCapHeadlessMiB} << 20};
@@ -218,6 +341,11 @@ private:
     VaArenaPartition gtt_{};
     VaArenaPartition exec_{};
     VaArenaPartition scratch_{};
+    VaFreeList free_vram_{};
+    VaFreeList free_gtt_{};
+    VaFreeList free_exec_{};
+    VaFreeList free_scratch_{};
+    bool reuse_va_{false};
 };
 
 } // namespace strata::kfd

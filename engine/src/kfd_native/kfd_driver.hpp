@@ -375,6 +375,7 @@ public:
         // PERMISSION_FAULTS=0x3 on GTT wptr polling.
         auto res = drv->arena_.reserve(vram_cap_bytes);
         if (!res) return Unexpected(res.error());
+        drv->arena_.set_va_reuse(va_reuse_enabled(std::getenv("STRATA_KFD_VA_REUSE")));
 
         // Split cache policy cleanly:
         //   - default_policy   = NONCOHERENT (MTYPE_NC: full 64 MiB MALL + GL2 on all VRAM & HSACO!)
@@ -513,6 +514,7 @@ public:
             if (uses_vram(buf.domain) && buf.size != 0) {
                 arena_.release_vram_accounting(buf.size);
             }
+            arena_.release_va(buf.domain, buf.gpu_va, buf.size);
         }
     }
 

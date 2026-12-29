@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -20,7 +21,7 @@
 #include <thread>
 
 #if defined(__x86_64__) || defined(_M_X64)
-#include <emmintrin.h>
+#include <immintrin.h>
 #endif
 
 namespace strata::kfd {
@@ -102,6 +103,110 @@ inline void flush_cpu_vram_writes(const void* addr) noexcept {
     return setting != nullptr && std::string_view(setting) == "1";
 }
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#define STRATA_KFD_X86_TARGET_ATTRS 1
+#endif
+
+enum class StreamCopyBackend : uint8_t { Scalar = 0, Sse2 = 1, Avx2 = 2, Avx512 = 3 };
+
+// Default-OFF experiment selector for the AVX-512 streaming-store variant.
+// AVX2 is the measured host default on the online EPYC 9D64 test box (AVX-512
+// was ~8% slower there); target-Ryzen A/B can opt into AVX-512 explicitly.
+[[nodiscard]] inline bool stream_copy_avx512_preferred(const char* setting) noexcept {
+    return setting != nullptr && std::string_view(setting) == "1";
+}
+
+#if defined(STRATA_KFD_X86_TARGET_ATTRS)
+// Non-temporal streaming stores avoid read-for-ownership cache pollution for
+// large one-use upload chunks. These helpers are byte-identical to memcpy for
+// every alignment/length and are only selected after a runtime CPU check.
+__attribute__((target("avx512f")))
+inline void stream_copy_bytes_avx512(uint8_t* out, const uint8_t* in,
+                                     size_t bytes) noexcept {
+    const uintptr_t misalign = reinterpret_cast<uintptr_t>(out) & 63u;
+    if (misalign) {
+        const size_t head = std::min(bytes, static_cast<size_t>(64u - misalign));
+        std::memcpy(out, in, head);
+        out += head;
+        in += head;
+        bytes -= head;
+    }
+    while (bytes >= 256u) {
+        const __m512i a = _mm512_loadu_si512(reinterpret_cast<const void*>(in));
+        const __m512i b = _mm512_loadu_si512(reinterpret_cast<const void*>(in + 64));
+        const __m512i c = _mm512_loadu_si512(reinterpret_cast<const void*>(in + 128));
+        const __m512i d = _mm512_loadu_si512(reinterpret_cast<const void*>(in + 192));
+        _mm512_stream_si512(reinterpret_cast<__m512i*>(out), a);
+        _mm512_stream_si512(reinterpret_cast<__m512i*>(out + 64), b);
+        _mm512_stream_si512(reinterpret_cast<__m512i*>(out + 128), c);
+        _mm512_stream_si512(reinterpret_cast<__m512i*>(out + 192), d);
+        in += 256;
+        out += 256;
+        bytes -= 256;
+    }
+    while (bytes >= 64u) {
+        const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(in));
+        _mm512_stream_si512(reinterpret_cast<__m512i*>(out), v);
+        in += 64;
+        out += 64;
+        bytes -= 64;
+    }
+    if (bytes) std::memcpy(out, in, bytes);
+}
+
+__attribute__((target("avx2")))
+inline void stream_copy_bytes_avx2(uint8_t* out, const uint8_t* in,
+                                   size_t bytes) noexcept {
+    const uintptr_t misalign = reinterpret_cast<uintptr_t>(out) & 31u;
+    if (misalign) {
+        const size_t head = std::min(bytes, static_cast<size_t>(32u - misalign));
+        std::memcpy(out, in, head);
+        out += head;
+        in += head;
+        bytes -= head;
+    }
+    while (bytes >= 128u) {
+        const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in));
+        const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + 32));
+        const __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + 64));
+        const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + 96));
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(out), a);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(out + 32), b);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(out + 64), c);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(out + 96), d);
+        in += 128;
+        out += 128;
+        bytes -= 128;
+    }
+    while (bytes >= 32u) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in));
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(out), v);
+        in += 32;
+        out += 32;
+        bytes -= 32;
+    }
+    if (bytes) std::memcpy(out, in, bytes);
+}
+#endif
+
+[[nodiscard]] inline StreamCopyBackend staging_stream_copy_backend() noexcept {
+#if defined(STRATA_KFD_X86_TARGET_ATTRS)
+    static const StreamCopyBackend backend = []() noexcept {
+        __builtin_cpu_init();
+        if (stream_copy_avx512_preferred(std::getenv("STRATA_KFD_STREAM_COPY_AVX512")) &&
+            __builtin_cpu_supports("avx512f")) {
+            return StreamCopyBackend::Avx512;
+        }
+        if (__builtin_cpu_supports("avx2")) return StreamCopyBackend::Avx2;
+        if (__builtin_cpu_supports("avx512f")) return StreamCopyBackend::Avx512;
+        return StreamCopyBackend::Sse2;
+    }();
+    return backend;
+#else
+    return StreamCopyBackend::Scalar;
+#endif
+}
+
 inline constexpr uint32_t kMaxStagingCopyThreads = 8u;
 inline constexpr size_t kMinThreadedStageCopyBytes = 1ull << 20;
 
@@ -140,6 +245,19 @@ inline void stage_copy_bytes_body(void* dst, const void* src, size_t bytes,
     auto* out = static_cast<uint8_t*>(dst);
     const auto* in = static_cast<const uint8_t*>(src);
 #if defined(__x86_64__) || defined(_M_X64)
+#if defined(STRATA_KFD_X86_TARGET_ATTRS)
+    const StreamCopyBackend backend = staging_stream_copy_backend();
+    if (backend == StreamCopyBackend::Avx512) {
+        stream_copy_bytes_avx512(out, in, bytes);
+        if (fence) _mm_sfence();
+        return;
+    }
+    if (backend == StreamCopyBackend::Avx2) {
+        stream_copy_bytes_avx2(out, in, bytes);
+        if (fence) _mm_sfence();
+        return;
+    }
+#endif
     const uintptr_t misalign = reinterpret_cast<uintptr_t>(out) & 15u;
     if (misalign) {
         const size_t head = std::min(bytes, static_cast<size_t>(16u - misalign));

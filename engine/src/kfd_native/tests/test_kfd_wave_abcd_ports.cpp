@@ -4932,15 +4932,58 @@ void test_staging_stream_copy() {
     KFD_CHECK(!staging_stream_copy_enabled("0"));
     KFD_CHECK(!staging_stream_copy_enabled("true"));
     KFD_CHECK(staging_stream_copy_enabled("1"));
+    KFD_CHECK(!stream_copy_avx512_preferred(nullptr));
+    KFD_CHECK(!stream_copy_avx512_preferred(""));
+    KFD_CHECK(!stream_copy_avx512_preferred("0"));
+    KFD_CHECK(!stream_copy_avx512_preferred("true"));
+    KFD_CHECK(stream_copy_avx512_preferred("1"));
+    const auto backend = staging_stream_copy_backend();
+#if defined(STRATA_KFD_X86_TARGET_ATTRS)
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx2")) {
+        KFD_CHECK(backend == StreamCopyBackend::Avx2);
+    } else if (__builtin_cpu_supports("avx512f")) {
+        KFD_CHECK(backend == StreamCopyBackend::Avx512);
+    } else {
+        KFD_CHECK(backend == StreamCopyBackend::Sse2);
+    }
+    const std::vector<size_t> direct_lengths = {
+        0u, 1u, 15u, 16u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 129u,
+        255u, 256u, 257u, 319u, 511u, 512u, 513u, 1023u, 1024u, 1025u, 4099u};
+    std::vector<uint8_t> direct_src(4099u + 80u);
+    for (size_t i = 0u; i < direct_src.size(); ++i) {
+        direct_src[i] = static_cast<uint8_t>((i * 97u + 13u) & 0xFFu);
+    }
+    const auto check_direct = [&](auto&& fn) {
+        for (size_t bytes : direct_lengths) {
+            for (size_t dst_off : {size_t{0}, size_t{1}, size_t{15}, size_t{31},
+                                   size_t{32}, size_t{33}, size_t{63}, size_t{64}}) {
+                for (size_t src_off : {size_t{0}, size_t{3}, size_t{31}, size_t{63}}) {
+                    std::vector<uint8_t> out(bytes + dst_off + 80u, 0xA5u);
+                    fn(out.data() + dst_off, direct_src.data() + src_off, bytes);
+                    for (size_t i = 0u; i < dst_off; ++i) KFD_CHECK(out[i] == 0xA5u);
+                    for (size_t i = 0u; i < bytes; ++i) {
+                        KFD_CHECK(out[dst_off + i] == direct_src[src_off + i]);
+                    }
+                    for (size_t i = dst_off + bytes; i < out.size(); ++i) {
+                        KFD_CHECK(out[i] == 0xA5u);
+                    }
+                }
+            }
+        }
+    };
+    if (__builtin_cpu_supports("avx512f")) check_direct(stream_copy_bytes_avx512);
+    if (__builtin_cpu_supports("avx2")) check_direct(stream_copy_bytes_avx2);
+#endif
     for (size_t bytes : {size_t{0}, size_t{1}, size_t{15}, size_t{16}, size_t{255},
                          size_t{256}, size_t{257}, size_t{1023}, size_t{4096}}) {
-        for (size_t dst_off = 0u; dst_off < 8u; ++dst_off) {
+        for (size_t dst_off = 0u; dst_off < 68u; dst_off += 7u) {
             for (size_t src_off = 0u; src_off < 8u; ++src_off) {
                 std::vector<uint8_t> src(bytes + 16u);
                 for (size_t i = 0u; i < src.size(); ++i) {
                     src[i] = static_cast<uint8_t>((i * 37u + dst_off * 11u + src_off) & 0xFFu);
                 }
-                std::vector<uint8_t> out(bytes + 32u, 0xA5u);
+                std::vector<uint8_t> out(bytes + dst_off + 32u, 0xA5u);
                 stage_copy_bytes(out.data() + dst_off, src.data() + src_off, bytes, true);
                 for (size_t i = 0u; i < dst_off; ++i) KFD_CHECK(out[i] == 0xA5u);
                 for (size_t i = 0u; i < bytes; ++i) {

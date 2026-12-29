@@ -72,6 +72,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     mix_prefill_workspace_test
     weight_staging_test
     native_dense_staging_test
+    cpu_moe_pool_test
     universal_h2d_test
     pinned_ring_test
     conversation_token_match_test
@@ -190,6 +191,9 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test STREQUAL "dense_arena_test")
       set(_strata_hf_src "${_strata_hf_repo_root}/engine/src/core/dense_arena_test.cpp")
     endif()
+    if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test STREQUAL "cpu_moe_pool_test")
+      set(_strata_hf_src "${_strata_hf_repo_root}/engine/src/core/cpu_moe_pool_test.cpp")
+    endif()
     if(STRATA_CHECKS_ONLY STREQUAL "HOST" AND NOT EXISTS "${_strata_hf_src}")
       message(FATAL_ERROR "Missing declared HOST test source: ${_strata_hf_test}")
     endif()
@@ -230,6 +234,8 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
         target_include_directories(test_plamo3_rx7800xt PRIVATE "${_strata_hf_repo_root}/engine/src/plamo3")
       elseif(_strata_hf_test STREQUAL "layer_lookup_test")
         target_sources(layer_lookup_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/layout.cpp")
+      elseif(_strata_hf_test STREQUAL "cpu_moe_pool_test")
+        target_sources(cpu_moe_pool_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/cpu_moe_pool.cpp")
       endif()
       add_test(
         NAME ${_strata_hf_test}

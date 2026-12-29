@@ -17,6 +17,7 @@
 #include "kfd_batch.hpp"
 #include "kfd_chat_park.hpp"
 #include "kfd_compressed_rollback.hpp"
+#include "kfd_swa_checkpoint.hpp"
 
 #include "glimmer_config.hpp"
 #include "glimmer_dflash2_adaptive_width.hpp"
@@ -39,6 +40,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -644,6 +646,9 @@ int main(int argc, char** argv) {
     const char* rollback_env = std::getenv("STRATA_KFD_COMPRESSED_ROLLBACK");
     const bool enable_compressed_rollback =
         rollback_env != nullptr && std::string_view(rollback_env) == "1";
+    const char* swa_ckpt_env = std::getenv("STRATA_KFD_SWA_CHECKPOINT");
+    const bool enable_swa_checkpoint =
+        swa_ckpt_env != nullptr && std::string_view(swa_ckpt_env) == "1";
     bool disable_head_screen = false;
     int32_t hs_hot         = 16;
     uint32_t v16_sk_down   = 4u;
@@ -797,6 +802,7 @@ int main(int argc, char** argv) {
     (void)dflash2_on; (void)df2_shortlist; (void)model_path; (void)df2_path;
     (void)gpu2_cuda; (void)gpu2_auto; (void)gpu2_split_blocks; (void)gpu2_fp16_d2h; (void)gpu2_graph;
     (void)serve_mode; (void)serve_host; (void)serve_port; (void)dflash2_mode_explicit;
+    (void)enable_swa_checkpoint;
     (void)batch_jsonl_path; (void)batch_out_path; (void)multi_req_mode;
     (void)hsaco_dir; (void)prompt;
     std::cerr << "[SKIP] Built without Linux KFD ioctl headers (CPU-only CI build)\n";
@@ -806,11 +812,6 @@ int main(int argc, char** argv) {
     const auto park_mib = chat_park_mib(serve_mode ? std::getenv("STRATA_KFD_CHAT_CACHE_MIB") : nullptr);
     if (!park_mib) {
         std::cerr << "[FAIL] STRATA_KFD_CHAT_CACHE_MIB must be an integer in [0, 1024]\n";
-        return 1;
-    }
-    const auto park_slots = chat_park_slots(serve_mode ? std::getenv("STRATA_KFD_CHAT_CACHE_SLOTS") : nullptr);
-    if (!park_slots) {
-        std::cerr << "[FAIL] STRATA_KFD_CHAT_CACHE_SLOTS must be an integer in [1, 16]\n";
         return 1;
     }
 
@@ -3443,6 +3444,62 @@ int main(int argc, char** argv) {
         if (tree_mode) commit.finalize();
     }
 
+    // Upstream v0.2.45 #11615: optional 2-slot host-RAM SWA tail checkpoints
+    // carried in GTT (0 B VRAM) and moved by SDMA v6. Default OFF.
+    SwaTailCheckpointState swa_ckpt_state{};
+    SwaCheckpointConfig swa_ckpt_cfg{};
+    KfdBuffer swa_ckpt_buf{};
+    uint64_t swa_ckpt_slot_bytes = 0;
+    uint32_t swa_ckpt_seq = 0;
+    bool swa_ckpt_active = false;
+    bool swa_ckpt_failed = false;
+    const LiveSwaReuse* swa_ckpt_live = nullptr;
+    const uint64_t swa_ckpt_fence = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_ckpt_done);
+    const auto draft_ckpt_ring = df2_engine.context_ring();
+    const KfdBuffer& draft_ckpt_kv = df2_engine.context_kv();
+    if (serve_mode && enable_swa_checkpoint) {
+        const bool draft_ok = !dflash2_on ||
+            (draft_ckpt_ring.window > 0 && draft_ckpt_ring.capacity >= draft_ckpt_ring.window &&
+             draft_ckpt_kv.size > 0 && draft_ckpt_kv.gpu_va != 0);
+        if (!track_swa || swa_ar <= 0 || swa_cap <= 0 || swa_cap <= swa_ar ||
+            swa_cap >= ctx_len || !draft_ok) {
+            std::cerr << "[KFD SERVE] SWA checkpoints require row prefill/Tree16 with a wrapped SWA ring; disabled\n";
+        } else {
+            swa_ckpt_cfg.sw_win = swa_ar;
+            swa_ckpt_cfg.ring_cap = swa_cap;
+            swa_ckpt_cfg.row_bytes = static_cast<uint32_t>(GlimmerConfig::kKvDim * sizeof(uint16_t));
+            if (dflash2_on) {
+                swa_ckpt_cfg.has_draft = true;
+                swa_ckpt_cfg.draft_win = draft_ckpt_ring.window;
+                swa_ckpt_cfg.draft_cap = draft_ckpt_ring.capacity;
+                swa_ckpt_cfg.draft_row_bytes = static_cast<uint32_t>(
+                    DFlash2Config::kNumKvHeads * DFlash2Config::kHeadDim * sizeof(uint16_t));
+            }
+            const uint64_t raw_slot = swa_checkpoint_slot_bytes(swa_ckpt_cfg);
+            const uint64_t aligned_slot = (raw_slot + 4095ull) & ~4095ull;
+            if (!raw_slot || aligned_slot < raw_slot ||
+                aligned_slot > (512ull << 20)) {
+                std::cerr << "[KFD SERVE] SWA checkpoint slot size unsupported; disabled\n";
+            } else {
+                auto buf = drv.alloc_buffer(MemoryDomain::GttCoherent, aligned_slot * 2ull, false);
+                if (!buf) {
+                    std::cerr << "[KFD SERVE] No GTT for SWA checkpoints, disabling\n";
+                } else {
+                    swa_ckpt_buf = *buf;
+                    swa_ckpt_slot_bytes = aligned_slot;
+                    swa_ckpt_active = true;
+                    std::cout << "[KFD SERVE] SWA tail checkpoints: slots=2, slot="
+                              << (aligned_slot >> 20) << " MiB GTT, target_rows="
+                              << std::min(swa_cap, swa_ar + 1024)
+                              << (swa_ckpt_cfg.has_draft
+                                      ? (", draft_rows=" + std::to_string(draft_ckpt_ring.window))
+                                      : std::string{})
+                              << "\n";
+                }
+            }
+        }
+    }
+
     pm4::StaticIB ib8_pre{};
     pm4::StaticIB ib8_post{};
     const bool has_verify8 = !tree32_mode && (ib8_pre.size_dw > 0u) && (ib8_post.size_dw > 0u);
@@ -3633,6 +3690,104 @@ int main(int argc, char** argv) {
 
     uint32_t tap_seq = slot->seq_tap_done;
 
+    // Best-effort capture at prompt end, before decode can overwrite the SWA
+    // and draft rings (#11615). Returns false only after a device/queue
+    // timeout, which must retire the request rather than run on unknown KV.
+    auto save_swa_checkpoint_at_prompt = [&](size_t prompt_n, size_t reuse_len,
+                                             size_t prefill_write_end,
+                                             size_t draft_write_end) -> bool {
+        if (!swa_ckpt_active || swa_ckpt_live == nullptr) return true;
+        if (prompt_n > static_cast<size_t>(std::numeric_limits<int32_t>::max())) return true;
+        const int32_t anchor = static_cast<int32_t>(prompt_n);
+        if (anchor < swa_ar || swa_ar <= 0 || swa_cap <= 0 || swa_cap >= ctx_len) return true;
+        const bool fresh = reuse_len == 0u;
+        if (fresh) swa_ckpt_state.clear();
+        const int ckpt_slot = swa_ckpt_state.choose_save_slot(fresh, anchor, swa_ar);
+        if (ckpt_slot < 0) return true;
+        const int32_t int_max = std::numeric_limits<int32_t>::max();
+        const auto clamp_i32 = [int_max](size_t v) -> int32_t {
+            return static_cast<int32_t>(std::min<size_t>(v, static_cast<size_t>(int_max)));
+        };
+        const size_t target_live = std::max(fresh ? 0u : swa_ckpt_live->target_first,
+            LiveSwaReuse::first(prefill_write_end, static_cast<size_t>(swa_cap)));
+        const int32_t target_oldest = swa_checkpoint_oldest(
+            anchor, swa_ar, swa_cap, clamp_i32(target_live));
+        if (target_oldest >= anchor) {
+            swa_ckpt_state.clear_slot(ckpt_slot);
+            return true;
+        }
+        std::optional<int32_t> draft_oldest;
+        if (swa_ckpt_cfg.has_draft) {
+            const size_t draft_live = std::max({fresh ? 0u : swa_ckpt_live->draft_first,
+                LiveSwaReuse::first(prompt_n, static_cast<size_t>(swa_ckpt_cfg.draft_win)),
+                LiveSwaReuse::first(std::max(prompt_n, draft_write_end),
+                                    static_cast<size_t>(swa_ckpt_cfg.draft_cap))});
+            const int32_t d_old = swa_checkpoint_oldest(anchor, swa_ckpt_cfg.draft_win,
+                swa_ckpt_cfg.draft_cap, clamp_i32(draft_live));
+            if (d_old < anchor) draft_oldest = d_old;
+        }
+        const uint64_t slot_host = swa_ckpt_buf.gpu_va +
+            (ckpt_slot == 0 ? 0ull : swa_ckpt_slot_bytes);
+        const auto plan = SwaCheckpointPlan::save_plan(
+            layers, swa_ckpt_cfg, anchor, target_oldest, draft_oldest,
+            slot_host, swa_ckpt_slot_bytes, draft_ckpt_kv.gpu_va);
+        if (!plan) {
+            swa_ckpt_state.clear_slot(ckpt_slot);
+            return true;
+        }
+        const uint32_t seq = ++swa_ckpt_seq;
+        const auto commands = plan->packets(swa_ckpt_fence, seq, /*restore=*/false);
+        if (!commands) {
+            swa_ckpt_state.clear_slot(ckpt_slot);
+            return true;
+        }
+        cq_ring.submit_release(fence_va, ++step_seq);
+        if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
+            std::cerr << "[FAIL] SWA checkpoint drain timeout, disabling\n";
+            swa_ckpt_active = false;
+            swa_ckpt_failed = true;
+            swa_ckpt_state.clear();
+            return false;
+        }
+        sdma_ring.submit_dwords(commands->words.data(), commands->count);
+        if (!spin_wait_gtt_seq(&slot->seq_ckpt_done, seq, 500'000'000u)) {
+            // The copy only writes this slot's GTT buffer, never live KV.
+            std::cerr << "[WARN] SWA checkpoint save timeout, disabling\n";
+            swa_ckpt_active = false;
+            swa_ckpt_state.clear();
+            return true;
+        }
+        swa_ckpt_state.arm_slot(ckpt_slot, fresh, SwaCheckpointRange{anchor, target_oldest},
+            draft_oldest ? std::optional<SwaCheckpointRange>{
+                               SwaCheckpointRange{anchor, *draft_oldest}}
+                         : std::nullopt);
+        return true;
+    };
+
+    // Restore the selected slot into live VRAM. Caller stops serving on false
+    // because a timed-out write may have left part of the ring rewritten.
+    auto apply_swa_checkpoint_restore = [&](const SwaCheckpointRestore& r) -> bool {
+        if (!swa_ckpt_active || !r.hit || r.slot < 0 || r.slot > 1) return false;
+        const auto& ckpt = swa_ckpt_state.slots[static_cast<size_t>(r.slot)];
+        const uint64_t slot_host = swa_ckpt_buf.gpu_va +
+            (r.slot == 0 ? 0ull : swa_ckpt_slot_bytes);
+        const auto plan = SwaCheckpointPlan::restore_plan(
+            layers, swa_ckpt_cfg, ckpt, r.target_earliest, r.target_rows,
+            r.draft_earliest, r.draft_rows, slot_host, swa_ckpt_slot_bytes,
+            draft_ckpt_kv.gpu_va);
+        if (!plan) return false;
+        if (!plan->count) return true;
+        const uint32_t seq = ++swa_ckpt_seq;
+        const auto commands = plan->packets(swa_ckpt_fence, seq, /*restore=*/true);
+        if (!commands) return false;
+        // Drain dirty cache lines from the previous turn before SDMA writes
+        // either SWA ring, matching the chat-parking restore path.
+        cq_ring.submit_release(fence_va, ++step_seq);
+        if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) return false;
+        sdma_ring.submit_dwords(commands->words.data(), commands->count);
+        return spin_wait_gtt_seq(&slot->seq_ckpt_done, seq, 500'000'000u);
+    };
+
     struct GenerationOutput {
         std::vector<int32_t> gen_ids;
         std::vector<int32_t> committed_gen_ids; // exact generated tokens written into KV (length == end_pos - prompt_n)
@@ -3654,7 +3809,8 @@ int main(int argc, char** argv) {
                               bool req_chat,
                               size_t reuse_len,
                               bool verbose_cli,
-                              const std::function<bool(std::string_view)>& on_delta) -> GenerationOutput {
+                              const std::function<bool(std::string_view)>& on_delta,
+                              const std::function<bool(size_t, size_t, size_t, size_t)>& on_prompt_end) -> GenerationOutput {
         GenerationOutput out{};
         const int prompt_n = static_cast<int>(req_prompt_ids.size());
         if (prompt_n <= 0 || static_cast<int>(reuse_len) >= prompt_n) {
@@ -3670,6 +3826,8 @@ int main(int argc, char** argv) {
         int32_t pos = static_cast<int32_t>(reuse_len);
         int32_t last_pf_rows = 1;
         int blocks = 0;
+        size_t prefill_write_end = reuse_len;
+        size_t draft_write_end = 0u;
         // Servers must populate the ring even for a single output token,
         // since the next request can append to this prompt.
         const bool need_draft_context = dflash2_on && (serve_mode || req_max_tokens > 1);
@@ -3698,11 +3856,14 @@ int main(int argc, char** argv) {
                     std::cerr << "[FAIL] Prefill step at pos=" << pos << "\n";
                     return out;
                 }
+                prefill_write_end = std::max(prefill_write_end, static_cast<size_t>(pos) + 1u);
+                if (project) draft_write_end = std::max(draft_write_end, static_cast<size_t>(pos) + 1u);
             } else if (row_prefill) {
                 // Only live rows enter draft history. Unused target slots are
                 // outside the causal prefix and are overwritten before use.
                 const int tile = pf64_tile_width(rows, max_prefill_m, enable_pf384);
                 out.prefill_store_end = static_cast<size_t>(pos) + tile;
+                prefill_write_end = std::max(prefill_write_end, out.prefill_store_end);
                 const pm4::StaticIB* eviction = nullptr;
                 if (cold && KvLayout::blocks_for(pos + tile) != KvLayout::blocks_for(pos + rows)) return out;
                 if (!prepare_store(pos + tile, eviction)) return out;
@@ -3755,6 +3916,9 @@ int main(int argc, char** argv) {
                     (project && tile <= 16 && !df2_engine.wait_ctx_done(ctx))) {
                     std::cerr << "[FAIL] Row prefill timeout at pos=" << pos << "\n";
                     return out;
+                }
+                if (project && tile <= 16) {
+                    draft_write_end = std::max(draft_write_end, static_cast<size_t>(pos) + 16u);
                 }
                 if (profile_pf && !pf_prof_printed && tile == max_prefill_m && pf_prof_ts_host && !pf_prof_spans.empty()) {
                     const double tile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_tile0).count();
@@ -3811,6 +3975,9 @@ int main(int argc, char** argv) {
                             std::cerr << "[FAIL] Row prefill DF2 context timeout at pos=" << (pos + sub) << "\n";
                             return out;
                         }
+                        draft_write_end = std::max(draft_write_end,
+                            static_cast<size_t>(pos + sub) +
+                            static_cast<size_t>(batch == 16 ? 16 : batch));
                         sub += batch;
                     }
                 }
@@ -3857,6 +4024,12 @@ int main(int argc, char** argv) {
             }
             if (last) last_pf_rows = rows;
             pos += rows;
+        }
+        if (on_prompt_end &&
+            !on_prompt_end(static_cast<size_t>(prompt_n), reuse_len,
+                           prefill_write_end, draft_write_end)) {
+            std::cerr << "[FAIL] SWA checkpoint capture failed at prompt end\n";
+            return out;
         }
         const auto tp1 = std::chrono::steady_clock::now();
         out.pre_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
@@ -4235,6 +4408,7 @@ int main(int argc, char** argv) {
         LiveSwaReuse retained{track_swa ? static_cast<size_t>(swa_cap) : 0u,
                               static_cast<size_t>(draft_ring.window),
                               static_cast<size_t>(draft_ring.capacity)};
+        swa_ckpt_live = &retained;
         ParkedChat parked;
         // Port 44 host-side guard/planner only (default OFF). No snapshot is
         // armed by this slice, so ON is behavior-identical to OFF until the
@@ -4246,14 +4420,6 @@ int main(int argc, char** argv) {
             ? std::min<uint64_t>(uint64_t{*park_mib} << 20, kv_slab->size + draft_kv.size) : 0;
         if (*park_mib && !park_limit) {
             std::cerr << "[KFD SERVE] Chat parking requires single-card FP16 row prefill and Tree16 or no draft\n";
-        }
-        if (*park_slots > 1 && park_limit) {
-            // #11341 / #11286: multi-conversation LRU host-RAM (GTT) parking, opt-in via STRATA_KFD_CHAT_CACHE_SLOTS.
-            parked.set_slots(*park_slots, park_limit,
-                [&](size_t tokens) -> uint64_t {
-                    return ChatParkPlan::build(layers, swa_kv_bytes, glob_kv_bytes,
-                                               draft_kv.gpu_va, draft_kv.size, tokens).bytes;
-                });
         }
         uint32_t park_seq = 0;
         const uint64_t park_fence = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_park_done);
@@ -4276,10 +4442,10 @@ int main(int argc, char** argv) {
             gpu_clears.fetch_add(1ull, std::memory_order_relaxed);
             return ParkTransfer::done;
         };
-        auto transfer_chat = [&](bool restore, size_t tokens, uint64_t host_offset, uint64_t capacity) -> ParkTransfer {
+        auto transfer_chat = [&](bool restore, size_t tokens) -> ParkTransfer {
             const auto plan = ChatParkPlan::build(layers, swa_kv_bytes, glob_kv_bytes,
                                                    draft_kv.gpu_va, draft_kv.size, tokens);
-            if (!plan.bytes || plan.bytes > capacity) return ParkTransfer::skip;
+            if (!plan.bytes || plan.bytes > park_limit) return ParkTransfer::skip;
             if (!parked_kv.size) {
                 // One reusable, GPU-addressable system RAM buffer. No file backing.
                 auto buf = drv.alloc_buffer(MemoryDomain::GttCoherent, park_limit, false);
@@ -4292,7 +4458,7 @@ int main(int argc, char** argv) {
             }
             if (!snapshot_worker.wait_idle()) return ParkTransfer::error;
             const uint32_t seq = ++park_seq;
-            const auto commands = plan.packets(parked_kv.gpu_va + host_offset, capacity, restore,
+            const auto commands = plan.packets(parked_kv.gpu_va, parked_kv.size, restore,
                                                park_fence, seq);
             if (!commands) return ParkTransfer::error;
             // All context projections were joined before the last generation
@@ -4390,6 +4556,17 @@ int main(int argc, char** argv) {
             // Owner binding (series/model/codec/ring generation) lands with it.
             auto decision = rollback_state.plan(retained, prefix_cache, req_ids,
                                                 kv2b_cold_blocks, /*owner=*/0);
+            SwaCheckpointRestore swa_restore{};
+            bool swa_restore_candidate = false;
+            if (swa_ckpt_active && !decision.hit) {
+                auto ck_d = swa_ckpt_state.plan_restore(
+                    retained, prefix_cache, req_ids, kv2b_cold_blocks, swa_restore);
+                if (ck_d.hit && swa_restore.hit) {
+                    decision = ck_d;
+                    swa_restore_candidate = true;
+                }
+            }
+            const uint64_t gen_before_park = prefix_cache.cache_generation;
             double park_ms = 0;
             if (park_limit) {
                 const auto start = std::chrono::steady_clock::now();
@@ -4403,6 +4580,35 @@ int main(int argc, char** argv) {
                 }
                 park_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - start).count();
+            }
+            if (prefix_cache.cache_generation != gen_before_park) {
+                // Parked chat replaced the whole KV ring; old SWA checkpoint
+                // slots describe a different live prefix.
+                swa_restore_candidate = false;
+                swa_restore = {};
+                swa_ckpt_state.clear();
+            }
+            if (swa_restore_candidate) {
+                if (!apply_swa_checkpoint_restore(swa_restore)) {
+                    std::cerr << "[FAIL] SWA checkpoint restore failed, stopping server\n";
+                    park_error = true;
+                    g_serve_stop.store(true, std::memory_order_release);
+                    swa_ckpt_active = false;
+                    swa_ckpt_state.clear();
+                    return "error";
+                }
+                retained.target_first = static_cast<size_t>(swa_restore.target_earliest);
+                if (swa_ckpt_cfg.has_draft) {
+                    retained.draft_first = static_cast<size_t>(swa_restore.draft_first_after);
+                }
+            }
+            if (decision.reuse_len == 0) {
+                swa_ckpt_state.clear();
+            } else if (swa_ckpt_active) {
+                const int32_t keep_i = static_cast<int32_t>(std::min<size_t>(
+                    decision.reuse_len,
+                    static_cast<size_t>(std::numeric_limits<int32_t>::max())));
+                swa_ckpt_state.clamp_to_prefix(keep_i);
             }
             if (decision.reuse_len == 0 && !prefix_cache.cached_tokens.empty()) {
                 if (!snapshot_worker.wait_idle() ||
@@ -4422,10 +4628,16 @@ int main(int argc, char** argv) {
                 return "error";
             }
             const auto gen = run_generation(req_ids, eff_max_tokens, is_chat, decision.reuse_len,
-                                            /*verbose_cli=*/false, on_text_delta);
+                                            /*verbose_cli=*/false, on_text_delta,
+                                            save_swa_checkpoint_at_prompt);
             if (!gen.ok) {
                 prefix_cache.invalidate(0u);
                 parked.clear();
+                swa_ckpt_state.clear();
+                if (swa_ckpt_failed) {
+                    park_error = true;
+                    g_serve_stop.store(true, std::memory_order_release);
+                }
                 if (cold) kv2b_cold_blocks = 0u;
                 return "error";
             }
@@ -4486,7 +4698,7 @@ int main(int argc, char** argv) {
         while (batch.next(item, err)) {
             const auto& req_ids = item.ids;
             const auto gen = run_generation(req_ids, item.max_tokens, item.chat, /*reuse_len=*/0u,
-                                            /*verbose_cli=*/false, {});
+                                            /*verbose_cli=*/false, {}, {});
             if (!gen.ok) return 1;
             http_serve::BatchResultRecord rec{};
             rec.id            = item.id;
@@ -4521,7 +4733,7 @@ int main(int argc, char** argv) {
         std::cout << "[KFD BATCH] Completed " << idx << " prompts in single model load\n";
     } else {
         const auto gen = run_generation(prompt_ids, max_tokens, chat, /*reuse_len=*/0u,
-                                        /*verbose_cli=*/true, {});
+                                        /*verbose_cli=*/true, {}, {});
         if (!gen.ok) return 1;
         const auto& gen_ids = gen.gen_ids;
         const int32_t verify_start_pos = gen.verify_start_pos;
@@ -4653,6 +4865,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (swa_ckpt_buf.size) drv.free_buffer(swa_ckpt_buf);
     if (dump_logits_buf.size) drv.free_buffer(dump_logits_buf);
     if (dump_ib_buf.size) drv.free_buffer(dump_ib_buf);
     dump_arena.destroy(drv);

@@ -16,6 +16,7 @@
 #include "kfd_serve_prefix.hpp"
 #include "kfd_chat_park.hpp"
 #include "kfd_compressed_rollback.hpp"
+#include "kfd_swa_checkpoint.hpp"
 #include "kfd_model_contract.hpp"
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_sdma_pipeline.hpp"
@@ -2347,98 +2348,6 @@ void test_kfd_http_server_loopback_and_prefix_reuse() {
     srv.close_listener();
 }
 
-// #11341 / #11286: multi-conversation LRU host-RAM (GTT) parking policy (offline, no GPU, no socket).
-void test_kfd_chat_park_multi_slot_lru() {
-    KFD_CHECK(chat_park_slots(nullptr) == 1 && chat_park_slots("1") == 1);
-    KFD_CHECK(chat_park_slots("3") == 3 && chat_park_slots("16") == 16);
-    for (auto bad : {"0", "17", "-1", "", "1.5", "abc", "1x"}) KFD_CHECK(!chat_park_slots(bad));
-
-    const auto bytes_of = [](size_t tokens) -> uint64_t { return 1024 + tokens; };
-    auto make_conv = [](size_t n, int32_t fill) {
-        std::vector<int32_t> ids(n, fill);
-        for (size_t i = 0; i < n; ++i) ids[i] = fill + static_cast<int32_t>(i % 13);
-        return ids;
-    };
-    auto a = make_conv(8192, 10), b = make_conv(4096, 100), side = make_conv(64, 900);
-    auto a2 = a; a2.push_back(7);                  // continued conversation A (strict prefix)
-    auto b2 = b; b2.push_back(7);                  // continued conversation B (strict prefix)
-    auto a3 = a2; a3.push_back(8);
-
-    constexpr uint64_t budget = 30000;
-    LiveSwaReuse::Cache cache;
-    LiveSwaReuse rings{2560, 2048, 2304};
-    ParkedChat parked;
-    parked.set_slots(3, budget, bytes_of);
-    int saves = 0, restores = 0;
-    auto copy = [&](bool restore, size_t tokens, uint64_t offset, uint64_t bytes) {
-        KFD_CHECK(tokens && bytes && bytes == bytes_of(tokens) && offset + bytes <= budget);
-        ++(restore ? restores : saves);
-        return ParkTransfer::done;
-    };
-    auto request = [&](const auto& ids) {
-        auto d = rings.plan(cache, ids);
-        KFD_CHECK(parked.prepare(cache, rings, ids, d, copy));
-        cache.record_turn_completion(ids, {}, d, 0);
-        rings.record(cache, d.reuse_len, ids.size(), ids.size());
-        return d;
-    };
-    auto seed = [&](const auto& ids) {
-        cache.record_turn_completion(ids, {}, 0, 0);
-        rings.record(cache, 0, ids.size(), ids.size());
-    };
-    seed(a);
-    KFD_CHECK(request(a).reuse_len == 8191);
-    KFD_CHECK(!saves && !restores && parked.slot_count() == 0);
-    KFD_CHECK(!request(side).hit && saves == 1 && parked.slot_count() == 1);
-    seed(b);
-    KFD_CHECK(!request(side).hit && saves == 2 && parked.slot_count() == 2);
-    const auto a_reuse = request(a2);              // A and B both parked: restore longest match from GTT
-    KFD_CHECK(a_reuse.reuse_len == 8192 && std::string_view(a_reuse.reason) == "parked_chat");
-    KFD_CHECK(!request(side).hit && restores == 1 && saves == 3 && parked.stats().upgrades == 1 && parked.slot_count() == 2);
-    const auto b_reuse = request(b2);              // B still parked after A2 replaced A
-    KFD_CHECK(b_reuse.reuse_len == 4096 && std::string_view(b_reuse.reason) == "parked_chat");
-    KFD_CHECK(!request(side).hit && restores == 2 && saves == 4 && parked.stats().upgrades == 2 && parked.slot_count() == 2);
-    const auto a3_reuse = request(a3);             // alternating back to A: still parked
-    KFD_CHECK(a3_reuse.reuse_len == 8193 && std::string_view(a3_reuse.reason) == "parked_chat");
-    KFD_CHECK(restores == 3 && parked.stats().hits == 3 && parked.slot_count() == 2);
-
-    // LRU byte-budget eviction: only the oldest conversation is dropped when the budget cannot fit both.
-    {
-        LiveSwaReuse::Cache c2;
-        LiveSwaReuse r2{2560, 2048, 2304};
-        ParkedChat p2;
-        p2.set_slots(3, 12000, bytes_of);          // A = 9216, B = 5120: never both
-        int ev_saves = 0, ev_restores = 0;
-        auto ev_copy = [&](bool restore, size_t, uint64_t offset, uint64_t bytes) {
-            KFD_CHECK(offset + bytes <= 12000);
-            ++(restore ? ev_restores : ev_saves);
-            return ParkTransfer::done;
-        };
-        auto ev_req = [&](const auto& ids) {
-            auto d = r2.plan(c2, ids);
-            KFD_CHECK(p2.prepare(c2, r2, ids, d, ev_copy));
-            c2.record_turn_completion(ids, {}, d, 0);
-            r2.record(c2, d.reuse_len, ids.size(), ids.size());
-            return d;
-        };
-        auto seed2 = [&](const auto& ids) {
-            c2.record_turn_completion(ids, {}, 0, 0);
-            r2.record(c2, 0, ids.size(), ids.size());
-        };
-        seed2(a);
-        KFD_CHECK(ev_req(a).reuse_len == 8191 && ev_saves == 0 && p2.slot_count() == 0);
-        KFD_CHECK(ev_req(side).reuse_len == 0 && ev_saves == 1);   // too short to park
-        seed2(b);
-        KFD_CHECK(ev_req(side).reuse_len == 0 && ev_saves == 2 && p2.stats().evictions == 1 && p2.slot_count() == 1);
-        seed2(a2);
-        KFD_CHECK(ev_req(side).reuse_len == 0 && ev_saves == 3 && p2.stats().evictions == 2);
-        // An entry larger than the whole budget is skipped without evicting others or transferring.
-        p2.set_slots(3, 4000, bytes_of);
-        seed2(a);
-        KFD_CHECK(ev_req(side).reuse_len == 0 && p2.stats().skipped_too_large == 1 && ev_saves == 3);
-    }
-}
-
 // 30. Single-load --batch-jsonl request parser & result JSONL formatter contract
 void test_batch_jsonl_contract() {
     http_serve::BatchPromptItem item{};
@@ -3092,6 +3001,369 @@ void test_rotg4_splitk_and_vocab_parallel_lm_head() {
     KFD_CHECK(merge_pair(12.5f, 42, 12.4f, 172936) == 42);
     KFD_CHECK(merge_pair(12.5f, 42, 12.5f, 172936) == 42); // exact tie keeps lower vocab ID (AMD)
 }
+
+// 37. Upstream v0.2.45 #11615: 2-slot host-RAM SWA tail checkpoint policy and
+//     SDMA v6 packet plans (target + DFlash-2 draft ring, wrap splits, clamp).
+void test_port_upstream_11615_swa_tail_checkpoint() {
+    // Coverage boundaries match upstream SwaCheckpointRange.
+    {
+        const SwaCheckpointRange r{18500, 18500 - 3072};
+        KFD_CHECK(r.valid());
+        KFD_CHECK(r.covers(18000, 2048));
+        KFD_CHECK(r.covers(18500, 2048));
+        KFD_CHECK(r.covers(17475, 2048));
+        KFD_CHECK(!r.covers(17474, 2048));
+        KFD_CHECK(!r.covers(18501, 2048));
+        KFD_CHECK(!r.covers(0, 2048));
+        KFD_CHECK(!r.covers(18000, 0));
+        KFD_CHECK(r.covers_rows(15428, 18500));
+        KFD_CHECK(!r.covers_rows(15427, 18500));
+        KFD_CHECK(!r.covers_rows(15428, 18501));
+        KFD_CHECK(!r.covers_rows(100, 100));
+        const SwaCheckpointRange empty_same{10, 10};
+        const SwaCheckpointRange empty_reversed{10, 11};
+        KFD_CHECK(!empty_same.valid());
+        KFD_CHECK(!empty_reversed.valid());
+        KFD_CHECK(swa_checkpoint_oldest(18500, 2048, 4096, 0) == 18500 - 3072);
+        KFD_CHECK(swa_checkpoint_oldest(18500, 2048, 2560, 0) == 18500 - 2560);
+        KFD_CHECK(swa_checkpoint_oldest(18500, 2048, 4096, 16000) == 16000);
+        KFD_CHECK(swa_checkpoint_oldest(1000, 2048, 4096, 0) == 0);
+        KFD_CHECK(swa_checkpoint_oldest(18500, 2048, 4096, 19000) == 19000);
+    }
+
+    // Two-slot planner: A -> B -> C rollback plus draft ring requirements.
+    {
+        using Cache = LiveSwaReuse::Cache;
+        constexpr int32_t win = 64;
+        constexpr int32_t target_cap = 128;
+        constexpr int32_t draft_win = 64;
+        constexpr int32_t draft_cap = 80;
+        SwaTailCheckpointState state;
+        Cache cache;
+        cache.swa_window = win;
+        cache.max_cached_tokens = 4096;
+
+        // Task A: prompt end 500, then a 200-token answer (cache end 700).
+        std::vector<int32_t> promptA(500, 7);
+        std::vector<int32_t> answerA(200, 8);
+        cache.record_turn_completion(promptA, answerA, 0, 0);
+        LiveSwaReuse live{static_cast<size_t>(target_cap), static_cast<size_t>(draft_win),
+                          static_cast<size_t>(draft_cap)};
+        live.record(cache, 0, promptA.size(), promptA.size());
+        KFD_CHECK(live.generation == cache.cache_generation && live.tracked);
+        KFD_CHECK(live.target_first == 700u - target_cap);
+        KFD_CHECK(state.choose_save_slot(true, 500, win) == 0);
+        state.arm_slot(0, true, SwaCheckpointRange{500, 500 - target_cap},
+                       SwaCheckpointRange{500, 500 - draft_win});
+        KFD_CHECK(state.slots[0].occupied && state.slots[0].has_draft);
+        KFD_CHECK(state.choose_save_slot(false, 500, win) == -1);
+        KFD_CHECK(state.choose_save_slot(false, 520, win) == 1);
+
+        // Task B: 520 tokens sharing only the first 480 with cached A.
+        std::vector<int32_t> promptB(520, 9);
+        std::copy_n(promptA.begin(), 480, promptB.begin());
+        SwaCheckpointRestore restore{};
+        auto d = state.plan_restore(live, cache, promptB, std::nullopt, restore);
+        KFD_CHECK(d.hit && d.reuse_len == 480 && d.prefill_len == 40);
+        KFD_CHECK(std::string_view(d.reason) == "swa_checkpoint_prefix");
+        KFD_CHECK(!d.invalidated_by_swa_wrap);
+        KFD_CHECK(restore.hit && restore.slot == 0 && restore.keep == 480);
+        KFD_CHECK(restore.target_earliest == 480 + 1 - win);
+        KFD_CHECK(restore.target_rows == 63);
+        KFD_CHECK(restore.draft_earliest == 520 - draft_win);
+        KFD_CHECK(restore.draft_rows == 480 - (520 - draft_win));
+        KFD_CHECK(restore.draft_first_after == 520 - draft_win);
+
+        // A same-length prompt needs no old draft rows; a shorter prompt whose
+        // final draft window starts before the checkpoint is rejected.
+        auto longer = promptB;
+        longer.resize(560, 9);
+        restore = {};
+        d = state.plan_restore(live, cache, longer, std::nullopt, restore);
+        KFD_CHECK(d.hit && d.reuse_len == 480 && restore.draft_rows == 0);
+        KFD_CHECK(restore.draft_first_after == 560 - draft_win);
+        auto shorter = promptB;
+        shorter.resize(500, 9);
+        restore = {};
+        d = state.plan_restore(live, cache, shorter, std::nullopt, restore);
+        KFD_CHECK(d.hit && d.reuse_len == 480 && restore.draft_earliest == 500 - draft_win);
+        KFD_CHECK(restore.draft_rows == 480 - (500 - draft_win));
+
+        // Re-plan B itself, then apply its restored state at prompt end B.
+        restore = {};
+        d = state.plan_restore(live, cache, promptB, std::nullopt, restore);
+        KFD_CHECK(d.hit && d.reuse_len == 480 && restore.draft_first_after == 520 - draft_win);
+
+        // Apply restore state at prompt end B, clamp old slots at the rewrite
+        // boundary, and capture B's follow-up checkpoint in slot 1 before the
+        // decode answer can overwrite the rings.
+        live.target_first = static_cast<size_t>(restore.target_earliest);
+        live.draft_first = static_cast<size_t>(restore.draft_first_after);
+        state.clamp_to_prefix(480);
+        KFD_CHECK(state.slots[0].target.anchor_pos == 480);
+        KFD_CHECK(state.slots[0].draft.anchor_pos == 480);
+        KFD_CHECK(state.slots[0].covers_target(480, win));
+        KFD_CHECK(!state.slots[0].covers_target(481, win));
+
+        KFD_CHECK(state.choose_save_slot(false, 520, win) == 1);
+        const int32_t b_target_oldest = swa_checkpoint_oldest(
+            520, win, target_cap, static_cast<int32_t>(live.target_first));
+        const int32_t b_draft_oldest = std::max(
+            520 - draft_cap, static_cast<int32_t>(live.draft_first));
+        KFD_CHECK(b_target_oldest == 520 - target_cap + 25);
+        KFD_CHECK(b_draft_oldest == 520 - draft_win);
+        state.arm_slot(1, false, SwaCheckpointRange{520, b_target_oldest},
+                       SwaCheckpointRange{520, b_draft_oldest});
+        KFD_CHECK(state.slots[0].occupied && state.slots[1].occupied);
+
+        // Finish B with a long answer that pushes both live rings past A.
+        std::vector<int32_t> answerB(200, 9);
+        cache.record_turn_completion(promptB, answerB, d.reuse_len, 0);
+        live.record(cache, d.reuse_len, promptB.size(), promptB.size());
+        KFD_CHECK(cache.cache_generation == 2 && cache.cached_tokens.size() == 720u);
+        KFD_CHECK(live.target_first == 720u - target_cap);
+        KFD_CHECK(live.draft_first == 720u - draft_cap);
+
+        // Task C: matches cached B up to position 480 while B's long answer
+        // pushed both live rings past A. Slot 1 (B follow-up) is preferred;
+        // slot 0 (clamped to 480) remains valid for the shared prefix <480.
+        std::vector<int32_t> promptC(540, 5);
+        std::copy_n(cache.cached_tokens.begin(), 480, promptC.begin());
+        restore = {};
+        d = state.plan_restore(live, cache, promptC, std::nullopt, restore);
+        KFD_CHECK(d.hit && d.reuse_len == 480 && d.prefill_len == 60);
+        KFD_CHECK(restore.slot == 1);
+        KFD_CHECK(restore.target_earliest == 480 + 1 - win);
+        KFD_CHECK(restore.draft_earliest == 540 - draft_win);
+        KFD_CHECK(restore.draft_rows == 480 - (540 - draft_win));
+
+        // With slot 1 absent, slot 0 serves the same shared prefix.
+        state.clear_slot(1);
+        restore = {};
+        d = state.plan_restore(live, cache, promptC, std::nullopt, restore);
+        KFD_CHECK(d.hit && d.reuse_len == 480 && restore.slot == 0);
+
+        // A rollback whose retained prefix includes rows after the clamped
+        // anchor must not use the stale slot 0; with no slot 1 it misses.
+        std::vector<int32_t> beyond(560, 5);
+        std::copy_n(cache.cached_tokens.begin(), 500, beyond.begin());
+        restore = {};
+        d = state.plan_restore(live, cache, beyond, std::nullopt, restore);
+        KFD_CHECK(!d.hit && d.invalidated_by_swa_wrap && !restore.hit);
+
+        // Missing draft coverage rejects, then succeeds once it covers.
+        std::vector<int32_t> need_draft(540, 5);
+        std::copy_n(cache.cached_tokens.begin(), 480, need_draft.begin());
+        state.slots[0].has_draft = true;
+        state.slots[0].draft = SwaCheckpointRange{480, 540 - draft_win + 1};
+        restore = {};
+        d = state.plan_restore(live, cache, need_draft, std::nullopt, restore);
+        KFD_CHECK(!d.hit && !restore.hit);
+        state.slots[0].draft = SwaCheckpointRange{480, 540 - draft_win};
+        restore = {};
+        d = state.plan_restore(live, cache, need_draft, std::nullopt, restore);
+        KFD_CHECK(d.hit && restore.draft_earliest == 540 - draft_win);
+        KFD_CHECK(restore.draft_rows == 480 - (540 - draft_win));
+
+        // Fresh saves clear the follow-up slot; clamp clears empty slots.
+        state.arm_slot(0, true, SwaCheckpointRange{600, 600 - target_cap},
+                       std::nullopt);
+        KFD_CHECK(!state.slots[1].occupied && state.slots[0].occupied);
+        state.clamp_to_prefix(600 - target_cap);
+        KFD_CHECK(!state.slots[0].occupied);
+        state.arm_slot(0, false, SwaCheckpointRange{100, 89}, std::nullopt);
+        state.clamp_to_prefix(90);
+        KFD_CHECK(state.slots[0].occupied && state.slots[0].target.anchor_pos == 90);
+        state.clamp_to_prefix(89);
+        KFD_CHECK(!state.slots[0].occupied);
+        state.arm_slot(0, false, SwaCheckpointRange{100, 90}, std::nullopt);
+        state.clamp_to_prefix(90); // anchor becomes oldest -> invalid
+        KFD_CHECK(!state.slots[0].occupied);
+    }
+
+    // Compressed Global KV keeps the same-block guard as LiveSwaReuse.
+    {
+        using Cache = LiveSwaReuse::Cache;
+        using Layout = kv2bit::GlobalKvPool2BitLayout;
+        Cache cache;
+        cache.swa_window = 64;
+        cache.has_q8_global_kv = true;
+        cache.record_turn_completion(std::vector<int32_t>(2300, 7), {}, 0, 0);
+        LiveSwaReuse live{128u, 0u, 0u};
+        live.tracked = true;
+        live.generation = cache.cache_generation;
+        live.target_first = 2228; // > first(2290, 64): forces checkpoint fallback
+        SwaTailCheckpointState state;
+        state.arm_slot(0, true, SwaCheckpointRange{2300, 2100}, std::nullopt);
+        std::vector<int32_t> prompt(2291, 7);
+        prompt[2290] = 9; // lcp = 2290, keep = 2290
+        SwaCheckpointRestore restore{};
+        const uint32_t same_blocks = Layout::blocks_for(2300u);
+        KFD_CHECK(same_blocks == Layout::blocks_for(2291u) && same_blocks != 0u);
+        auto d = state.plan_restore(live, cache, prompt, same_blocks, restore);
+        KFD_CHECK(d.hit && d.reuse_len == 2290u && restore.hit);
+        KFD_CHECK(std::string_view(d.reason) == "compressed_swa_checkpoint_prefix");
+        KFD_CHECK(restore.target_earliest == 2290 + 1 - 64);
+        restore = {};
+        d = state.plan_restore(live, cache, prompt, std::nullopt, restore);
+        KFD_CHECK(!d.hit && !restore.hit && d.invalidated_by_swa_wrap);
+        d = state.plan_restore(live, cache, prompt, same_blocks + 1u, restore);
+        KFD_CHECK(!d.hit && !restore.hit);
+        d = state.plan_restore(live, cache, prompt, same_blocks - 1u, restore);
+        KFD_CHECK(!d.hit && !restore.hit);
+    }
+
+    // SDMA v6 packet plans: target + draft rings with wrap splits, round trip.
+    {
+        struct TestLayer { uint64_t k_cache{0}, v_cache{0}; };
+        std::array<TestLayer, 52> layers{};
+        constexpr int32_t ring_cap = 64;
+        constexpr uint32_t rb = 64;
+        constexpr uint64_t gpu_base = 0x100000000ull;
+        constexpr uint64_t stride = static_cast<uint64_t>(ring_cap) * rb;
+        uint64_t plane_cursor = gpu_base;
+        for (auto& lv : layers) {
+            lv.k_cache = plane_cursor;
+            plane_cursor += stride;
+            lv.v_cache = plane_cursor;
+            plane_cursor += stride;
+        }
+        const uint64_t draft_va = plane_cursor;
+        constexpr int32_t draft_cap = 16;
+        constexpr uint32_t draft_rb = 32;
+        const uint64_t draft_per_kv = static_cast<uint64_t>(draft_cap) * draft_rb;
+        const uint64_t gpu_total = plane_cursor - gpu_base +
+            static_cast<uint64_t>(strata::glimmer::DFlash2Config::kNumLayers) * 2ull * draft_per_kv;
+        SwaCheckpointConfig cfg{};
+        cfg.sw_win = 32;
+        cfg.ring_cap = ring_cap;
+        cfg.row_bytes = rb;
+        cfg.has_draft = true;
+        cfg.draft_win = 16;
+        cfg.draft_cap = draft_cap;
+        cfg.draft_row_bytes = draft_rb;
+        const uint64_t slot_bytes = swa_checkpoint_slot_bytes(cfg);
+        KFD_CHECK(slot_bytes ==
+            39ull * 2ull * 64ull * rb + 5ull * 2ull * 16ull * draft_rb);
+        constexpr uint64_t slot_host = 0x300000000ull;
+        constexpr uint64_t fence_va = 0x8000ull;
+        const SwaCheckpointSlot slot{SwaCheckpointRange{100, 36},
+                                     SwaCheckpointRange{100, 84}, true, true};
+
+        auto save = SwaCheckpointPlan::save_plan(
+            layers, cfg, 100, 36, 84, slot_host, slot_bytes, draft_va);
+        KFD_CHECK(save && save->count == SwaCheckpointPlan::max_spans);
+        KFD_CHECK(save->bytes == slot_bytes);
+        const auto save_pkt = save->packets(fence_va, 9u, false);
+        KFD_CHECK(save_pkt && save_pkt->count == save->count * 7u + 4u);
+        KFD_CHECK((save_pkt->words[save->count * 7u] & 0xFFu) == sdma6::OP_FENCE);
+        KFD_CHECK(save_pkt->words[save->count * 7u + 3u] == 9u);
+        for (uint32_t i = 0; i < save->count; ++i) {
+            const auto& s = save->spans[i];
+            const uint32_t* dw = save_pkt->words.data() + i * 7u;
+            KFD_CHECK(dw[0] == sdma6::OP_COPY);
+            KFD_CHECK(dw[1] + 1u == s.bytes);
+            KFD_CHECK((uint64_t{dw[3]} | (uint64_t{dw[4]} << 32)) == s.gpu_va);
+            KFD_CHECK((uint64_t{dw[5]} | (uint64_t{dw[6]} << 32)) == s.host_va);
+        }
+
+        std::vector<uint8_t> gpu(gpu_total), host(slot_bytes, 0);
+        for (size_t i = 0; i < gpu.size(); ++i)
+            gpu[i] = static_cast<uint8_t>((i * 131u + 17u) % 251u);
+        const auto before = gpu;
+        for (uint32_t i = 0; i < save->count; ++i) {
+            const auto& s = save->spans[i];
+            std::memcpy(host.data() + (s.host_va - slot_host),
+                        gpu.data() + (s.gpu_va - gpu_base), s.bytes);
+        }
+
+        auto restore = SwaCheckpointPlan::restore_plan(
+            layers, cfg, slot, 50, 30, 88, 10, slot_host, slot_bytes, draft_va);
+        KFD_CHECK(restore && restore->count == SwaCheckpointPlan::max_spans);
+        KFD_CHECK(restore->bytes == 39ull * 2ull * 30ull * rb + 5ull * 2ull * 10ull * draft_rb);
+        const auto restore_pkt = restore->packets(fence_va, 10u, true);
+        KFD_CHECK(restore_pkt && restore_pkt->count == restore->count * 7u + 4u);
+        KFD_CHECK(restore_pkt->words[restore->count * 7u + 3u] == 10u);
+        for (uint32_t i = 0; i < restore->count; ++i) {
+            const auto& s = restore->spans[i];
+            const uint32_t* dw = restore_pkt->words.data() + i * 7u;
+            KFD_CHECK(dw[0] == sdma6::OP_COPY);
+            KFD_CHECK(dw[1] + 1u == s.bytes);
+            KFD_CHECK((uint64_t{dw[3]} | (uint64_t{dw[4]} << 32)) == s.host_va);
+            KFD_CHECK((uint64_t{dw[5]} | (uint64_t{dw[6]} << 32)) == s.gpu_va);
+        }
+
+        // Corrupt every SWA plane and the draft slab; restore only the
+        // requested wrapped ranges. Global layers remain untouched.
+        for (uint32_t i = 0; i < 52u; ++i) {
+            if (strata::glimmer::GlimmerConfig::is_global_layer(i)) continue;
+            const size_t off = static_cast<size_t>((i * 2ull) * stride);
+            std::fill_n(gpu.begin() + static_cast<std::ptrdiff_t>(off),
+                        static_cast<std::ptrdiff_t>(2ull * stride), uint8_t{0xAA});
+        }
+        const size_t draft_off = static_cast<size_t>(plane_cursor - gpu_base);
+        std::fill(gpu.begin() + static_cast<std::ptrdiff_t>(draft_off), gpu.end(), uint8_t{0xAA});
+        for (uint32_t i = 0; i < restore->count; ++i) {
+            const auto& s = restore->spans[i];
+            std::memcpy(gpu.data() + (s.gpu_va - gpu_base),
+                        host.data() + (s.host_va - slot_host), s.bytes);
+        }
+        // Compare restored slots with the pre-corruption destination contents.
+        auto verify_slot = [&](uint64_t base, uint64_t row_bytes, int32_t cap,
+                               int32_t start, int32_t rows) {
+            for (int32_t p = start; p < start + rows; ++p) {
+                const int32_t slot_idx = p % cap;
+                const uint64_t at = (base - gpu_base) +
+                    static_cast<uint64_t>(slot_idx) * row_bytes;
+                KFD_CHECK(std::memcmp(gpu.data() + at, before.data() + at, row_bytes) == 0);
+            }
+        };
+        for (uint32_t i = 0; i < 52u; ++i) {
+            if (strata::glimmer::GlimmerConfig::is_global_layer(i)) continue;
+            verify_slot(layers[i].k_cache, rb, ring_cap, 50, 30);
+            verify_slot(layers[i].v_cache, rb, ring_cap, 50, 30);
+            KFD_CHECK(gpu[static_cast<size_t>((layers[i].k_cache - gpu_base) +
+                static_cast<uint64_t>(49 % ring_cap) * rb)] == 0xAA);
+        }
+        for (uint32_t l = 0; l < strata::glimmer::DFlash2Config::kNumLayers; ++l) {
+            const uint64_t kd = draft_va + static_cast<uint64_t>(l * 2u) * draft_per_kv;
+            const uint64_t vd = draft_va + static_cast<uint64_t>(l * 2u + 1u) * draft_per_kv;
+            verify_slot(kd, draft_rb, draft_cap, 88, 10);
+            verify_slot(vd, draft_rb, draft_cap, 88, 10);
+            KFD_CHECK(gpu[static_cast<size_t>((kd - gpu_base) +
+                static_cast<uint64_t>(87 % draft_cap) * draft_rb)] == 0xAA);
+        }
+
+        // Rejections: bad ranges, missing draft, undersized host slot.
+        KFD_CHECK(!SwaCheckpointPlan::save_plan(layers, cfg, 100, 100, 84,
+                                                slot_host, slot_bytes, draft_va));
+        KFD_CHECK(!SwaCheckpointPlan::save_plan(layers, cfg, 100, 35, 84,
+                                                slot_host, slot_bytes - 1u, draft_va));
+        KFD_CHECK(!SwaCheckpointPlan::save_plan(layers, cfg, 100, 36, 84,
+                                                slot_host, slot_bytes, 0ull));
+        KFD_CHECK(!SwaCheckpointPlan::restore_plan(layers, cfg, slot, 35, 10, 0, 0,
+                                                   slot_host, slot_bytes, draft_va));
+        KFD_CHECK(!SwaCheckpointPlan::restore_plan(layers, cfg, slot, 90, 11, 0, 0,
+                                                   slot_host, slot_bytes, draft_va));
+        KFD_CHECK(!SwaCheckpointPlan::restore_plan(layers, cfg, slot, 50, 30, 88, 10,
+                                                   slot_host, slot_bytes - 1u, draft_va));
+        KFD_CHECK(!SwaCheckpointPlan::restore_plan(layers, cfg, slot, 50, 30, 88, 10,
+                                                   slot_host, slot_bytes, 0ull));
+        SwaCheckpointSlot no_draft = slot;
+        no_draft.has_draft = false;
+        KFD_CHECK(!SwaCheckpointPlan::restore_plan(layers, cfg, no_draft, 50, 30, 88, 10,
+                                                   slot_host, slot_bytes, draft_va));
+        KFD_CHECK(SwaCheckpointPlan::restore_plan(layers, cfg, no_draft, 50, 30, 0, 0,
+                                                  slot_host, slot_bytes, draft_va));
+        SwaCheckpointConfig no_cfg = cfg;
+        no_cfg.has_draft = false;
+        auto target_only = SwaCheckpointPlan::save_plan(
+            layers, no_cfg, 100, 36, std::nullopt, slot_host, slot_bytes, 0ull);
+        KFD_CHECK(target_only && target_only->count == 39u * 4u);
+        KFD_CHECK(target_only->bytes == 39ull * 2ull * 64ull * rb);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3124,7 +3396,6 @@ int main() {
     test_hetero_2gpu_q4km_quant_aware_split();
     test_q8_0_tile16_soa_and_suffix_neural_agree();
     test_kfd_http_server_loopback_and_prefix_reuse();
-    test_kfd_chat_park_multi_slot_lru();
     test_batch_jsonl_contract();
     test_df2_q8_0_to_bf16_dequant_contract();
     test_df2_weight_layout();
@@ -3132,6 +3403,7 @@ int main() {
     test_port46_hetero_codec_kv_estimate();
     test_port44_compressed_rollback_guard();
     test_rotg4_splitk_and_vocab_parallel_lm_head();
+    test_port_upstream_11615_swa_tail_checkpoint();
     std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (37/37, 0 HIP, 0 ROCr)\n";
     return 0;
 }

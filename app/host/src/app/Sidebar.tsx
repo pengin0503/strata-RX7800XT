@@ -5,6 +5,7 @@ import { nativeState, useNative } from '../lib/native';
 import { modelFamilyIcon } from '../lib/model-icons';
 import { chosenRemote } from '../lib/composer-model';
 import { useBoardNeed } from '../lib/use-board';
+import { useHistorySearch } from '../lib/chat-history-search';
 /** Quiet navigation, with the same destinations at every window size. */
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
@@ -68,6 +69,7 @@ export const Sidebar = memo(function Sidebar({ containerRef }: {
     const mountedRef = useRef(true);
     const searchFocusRaf = useRef<number | null>(null);
     const [searchOpen, setSearchOpen] = useState(false);
+    const historySearch = useHistorySearch(q, searchOpen && q.length >= 2);
     const searchInput = useRef<HTMLInputElement>(null);
     const searchTrigger = useRef<HTMLButtonElement>(null);
     useEffect(() => {
@@ -188,6 +190,15 @@ export const Sidebar = memo(function Sidebar({ containerRef }: {
                   {tr(workspaces.length <= 1 ? 'Chats' : 'Workspaces')}<Icon name="chevron" size={15}/>
                 </button><div className="ws__tools"><button ref={searchTrigger} type="button" className="st-btn st-btn--icon" aria-label={tr("Search chats")} title={tr("Search chats")} onClick={() => { setChatsOpen(true); setSearchOpen(true); }}><Icon name="search" size={18}/></button><IconBtn name="folder-plus" title={tr("Add a workspace folder")} onClick={() => { setChatsOpen(true); void pickWorkspace().then(path => path ? addWorkspace(path) : undefined).catch(() => {}); }}/></div></>)}</div>
           {chatsOpen ? <>
+          {tr(searchOpen && q.length >= 2 ? <div className="nav-history-search" aria-label={tr("Message matches")}>
+            <div className="navgroup__label">{tr("Message matches")}</div>
+            {tr(historySearch.loading && !historySearch.results.length ? <p className="small muted ws__empty">{tr("Searching messages…")}</p> : null)}
+            {tr(!historySearch.loading && !historySearch.results.length ? <p className="small muted ws__empty">{tr("No message matches")}</p> : null)}
+            {tr(historySearch.results.map(hit => <button type="button" key={`${hit.id}:${hit.seq}`} className="nav-history-hit" onClick={() => { selectSession(hit.id); closeSearch(); }}>
+              <span className="nav-history-hit__title">{hit.title || hit.id}</span>
+              <span className="nav-history-hit__excerpt">{hit.excerpt}</span>
+            </button>))}
+          </div> : null)}
           {!workspaces.length || (workspaces.length === 1 && workspaces[0]?.id === 'root') ? (() => {
                 const rows = matching;
                 const shown = q ? rows : rows.slice(0, 20);

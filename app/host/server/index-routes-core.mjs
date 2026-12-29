@@ -14,6 +14,7 @@ import { openArtifact } from './artifacts.mjs';
 import { saveSnapshot } from './snapshot.mjs';
 import { migrateSetup } from './setup.mjs';
 import { storeFailure } from './chat-store.mjs';
+import { indexChat, removeChatIndex, searchChatIndex, syncChatIndex } from './chat-search.mjs';
 import { browseLocalModels, inspectLocalModel } from './local-models.mjs';
 import { CONTEXT_TOKENS, VARIANTS, localModels, variant } from './catalog.mjs';
 import { checkUpdates, checkComponentUpdates, engineFirstRun } from './updates.mjs';
@@ -118,6 +119,13 @@ export function createCoreApiRoutes(ctx) {
     state,
   } = ctx;
   const glimmerLauncher = createGlimmerLauncher({ dataDir: store?.DATA_DIR, rootDir: typeof ROOT === 'string' && ROOT ? resolve(ROOT, '..', '..') : process.cwd(), modelProviders });
+
+  // Build the SQLite search index from the authoritative chat files at start.
+  // Bounded so a large history does not delay the first HTTP response; saves
+  // while the host runs keep the index current incrementally.
+  let historyIndexReady = Promise.resolve();
+  try { historyIndexReady = syncChatIndex(historyDb, chatStore, { limit: 400 }).catch(err => console.warn('[strata] Chat history search index start-up sync failed:', err?.code)); }
+  catch (err) { console.warn('[strata] Chat history search index start-up sync failed:', err?.code); }
 
   const resolvedDefaultWorkspace = resolve(WORKSPACE);
 
@@ -688,6 +696,15 @@ export function createCoreApiRoutes(ctx) {
   const handleCoreApi = async function handleCoreApi(req, res, path, method, url) {
     if (path === '/api/fonts' && method === 'GET') return json(res, 200, await systemFonts());
 
+    // --- SQLite conversation history fast search (upstream v0.2.45) ----------
+    if (path === '/api/chats/search' && method === 'GET') {
+      if (!req.headers['x-strata-client']) return error(res, 403, 'Not allowed.');
+      const q = url.searchParams.get('q') ?? '';
+      const limit = url.searchParams.get('limit');
+      await historyIndexReady;
+      return json(res, 200, { results: searchChatIndex(historyDb, q, { limit: limit ? Number(limit) : undefined }) });
+    }
+
     // --- persistent UI resume journal (Web UI R4): unsent drafts and location.
     if (path === '/api/ui-resume') {
       if (req.headers['x-strata-client'] !== 'ui') return error(res, 403, 'Not allowed.');
@@ -726,6 +743,10 @@ export function createCoreApiRoutes(ctx) {
               if (!body) throw new InvalidJsonError('Body must be a JSON object');
               return chatStore.importMany(body.sessions);
             });
+            for (const imported of result.imported) {
+              const text = await chatStore.read(imported);
+              if (text) indexChat(historyDb, imported, text);
+            }
             for (const imported of result.imported) hub.send('chats', { id: imported, rev: chatStore.rev(imported), from });
             return json(res, 200, result);
           }
@@ -744,11 +765,16 @@ export function createCoreApiRoutes(ctx) {
               const saveMode = req.headers['x-strata-save-mode'];
               return chatStore.save(id, text, { baseRev: typeof base === 'string' && DIGITS_ONLY_RE.test(base) ? Number(base) : null, durable: saveMode !== 'checkpoint' });
             });
+            try {
+              const text = await chatStore.read(id);
+              if (text) indexChat(historyDb, id, text);
+            } catch (indexErr) { console.warn('[strata] Chat search index update failed:', indexErr?.code); }
             hub.send('chats', { id, rev: saved.rev, from });
             return json(res, 200, saved);
           }
           if (id && method === 'DELETE') {
             const removed = await trackChatSave(() => chatStore.remove(id));
+            removeChatIndex(historyDb, id);
             try { helperRecords.forget(id); } catch (err) { console.warn('[strata] Could not remove helper history:', err.code); }
             void Promise.resolve().then(() => agent.forget(id)).catch(() => { /* best-effort cleanup */ });
             hub.send('chats', { id, deleted: true, from });

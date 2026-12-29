@@ -22,6 +22,7 @@ import { DownloadParts } from './DownloadParts';
 import { EngineWarning } from './EngineWarning';
 import { OTHER_NOTE, PICK_NOTE, cardRoomGb, recommendedVersions } from '../lib/native-fit';
 import { nativeCatalogModels, catalogVersionLabel, isInklingPrimary, startingChoice, HY4_FAMILY, INKLING_FAMILY, ORNITH_FAMILY } from '../lib/native-catalog';
+import { guiFailureText } from '../lib/plain-errors';
 type Choices = NonNullable<NonNullable<SetupState['choices']>['onboarding']>;
 function radioKeys(event: KeyboardEvent<HTMLDivElement>) { if (event.nativeEvent.isComposing || event.keyCode === 229 || event.key === 'Process') return; if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key))
     return; event.preventDefault(); const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role=radio]')); if (!items.length) return; const current = items.indexOf(event.target as HTMLButtonElement); const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (current + (['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 1) + items.length) % items.length; items[next]?.focus(); items[next]?.click(); }
@@ -300,8 +301,10 @@ function OnboardingError({ message, onFolder }: {
     onFolder: () => void;
 }) {
     const detail = onboardingError(message);
-    if (!detail.storage)
-        return <ErrorNotice message={detail.message}/>;
+    if (!detail.storage) {
+        const plain = guiFailureText(detail.message, tr("The operation could not finish. Check the engine connection and try again."));
+        return <ErrorNotice message={plain} detail={plain !== detail.message ? detail.message : undefined}/>;
+    }
     return <div className="onboard-storage-error" role="alert"><Icon name="disk" size={20}/><div><strong>{tr(detail.title)}</strong><p>{tr(detail.message)}</p><small>{tr(detail.next)}</small><button type="button" onClick={onFolder}>{tr("Choose another folder")}<Icon name="chevron" size={13}/></button></div></div>;
 }
 function OnboardingFolder({ directory, onChoose }: {

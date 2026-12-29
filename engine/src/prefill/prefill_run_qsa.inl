@@ -335,8 +335,9 @@
                     // to fp16 (exactly what an fp16 store reads back); the agreement with the fp32 selection is
                     // printed cumulatively after each chunk's last QSA layer. Debug: syncs per layer.
                     if (run_idx_fp16_check) {
-                        auto& [pooled16, dead16, ids16, pooled16_cap, dead16_cap, ids16_cap,
+                        auto& [probe_cs, pooled16, dead16, ids16, pooled16_cap, dead16_cap, ids16_cap,
                                shared, cells, queries, same, sel_queries] = index_probe;
+                        (void) probe_cs;
                         const int64_t rows = st.idx_pooled_rows;
                         const size_t need_pooled = (size_t) rows * (size_t) s.idx_dim * 4u;
                         const size_t need_dead = (size_t) s.idx_dim * 4u;

@@ -303,7 +303,7 @@ bool MtpDrafter::prepare_prefill(std::string& err) {
     const OnDevice on_device(device_);
     const bool compact = prefill_packet_mode_ == MtpFrontTrial::Candidate;
     if (!ensure_pf_dev_buf(pf_dev_, pf_cap_, compact ? MtpPrefillPacket{max_t_}.words(max_t_) : max_t_,
-                           compact ? 1 : 5 + g_->n_head, err)) return false;
+                           compact ? 1 : 5 + g_->n_head, cs_, err)) return false;
     for (int T = 1; T <= max_t_; ++T)
         if (!capture_prefill_dev(T, err)) return false;   // (STRATA_MTP_PREFILL_SYNC's loop syncs anyway)
     return true;
@@ -331,7 +331,7 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
     const bool compact = prefill_packet_mode_ == MtpFrontTrial::Candidate;
     const int64_t per_row = compact ? 1 : 5 + g_->n_head;
     if (compact) n = MtpPrefillPacket{max_t_}.words(n);
-    if (!ensure_pf_dev_buf(pf_dev_, pf_cap_, n, per_row, err)) return false;
+    if (!ensure_pf_dev_buf(pf_dev_, pf_cap_, n, per_row, cs_, err)) return false;
     const size_t ring_bytes = (size_t) (n * per_row) * sizeof(int32_t);
     if (ring_bytes > 0 && !pf_ring_.reserve(ring_bytes))
         std::fprintf(stderr, "strata mtp: the prompt records' pinned upload slots could not be reserved (they grow at "

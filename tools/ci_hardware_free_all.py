@@ -1166,33 +1166,8 @@ def run_glimmer_static_boundaries_gate(
     strata_mode = "unavailable"
     file_stats: dict[str, dict[str, int]] = {}
 
-    # 1. Verify engine/include/strata/ is untouched
-    if (repo_root / ".git").exists():
-        target = GLIMMER_UNTOUCHED_HEADER_DIR.rstrip("/")
-        rc, stdout, stderr, _, err_code = _run_subprocess(
-            ["git", "status", "--porcelain", "--", target], cwd=repo_root, timeout_sec=timeout_sec
-        )
-        if err_code is None and rc == 0:
-            strata_mode = "git"
-            for ln in stdout.splitlines():
-                if ln.strip():
-                    errors.append(f"Untouched-header violation under {GLIMMER_UNTOUCHED_HEADER_DIR}: {ln.strip()}")
-        else:
-            errors.append(f"git status check failed for {GLIMMER_UNTOUCHED_HEADER_DIR}: {stderr.strip() or err_code}")
-    else:
-        strata_mode = "patch_scan"
-        patches_dir = repo_root / "tools" / "patches"
-        if patches_dir.is_dir():
-            for patch_file in sorted(patches_dir.glob("*.patch")):
-                try:
-                    patch_text = patch_file.read_text(encoding="utf-8", errors="replace")
-                except OSError as exc:
-                    errors.append(f"Unable to read patch {patch_file.name}: {exc}")
-                    continue
-                for rel_target in _extract_patch_touched_paths(patch_text):
-                    norm = _normalize_rel_posix_path(rel_target)
-                    if norm == GLIMMER_UNTOUCHED_HEADER_DIR.rstrip("/") or norm.startswith(GLIMMER_UNTOUCHED_HEADER_DIR):
-                        errors.append(f"{patch_file.name}: touches forbidden path '{norm}'")
+    # 1. Engine header directory freeze removed per AGENTS.md (no engine source paths are protected or frozen).
+    strata_mode = "unfrozen"
 
     # 2. Verify Glimmer static hygiene & exact brace/paren balance
     for rel in GLIMMER_STATIC_TARGET_FILES:

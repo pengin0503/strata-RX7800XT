@@ -15,6 +15,8 @@
 #include "strata/platform/memory.hpp"
 #if defined(__linux__)
 #include "strata/platform/linux_mem_tune.hpp"
+#include "strata/ngram/cuda_ple_sm86.h"
+#include <dlfcn.h>
 #include <unistd.h>
 #endif
 
@@ -393,6 +395,14 @@ struct PleTable::Impl {
     bool faulted = false;   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
     std::recursive_mutex mu;
+#if defined(__linux__)
+    void* cuda_dl = nullptr;
+    void* cuda_handle = nullptr;
+    decltype(&strata_ple_cuda_gather_f32) cuda_gather_f32 = nullptr;
+    decltype(&strata_ple_cuda_gather_raw) cuda_gather_raw = nullptr;
+    decltype(&strata_ple_cuda_get_stats)  cuda_get_stats  = nullptr;
+    decltype(&strata_ple_cuda_close)      cuda_close      = nullptr;
+#endif
     uint32_t rows[PLE_N_HEADS] = {};
     uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     static constexpr size_t kMaxPrefetch = 16;
@@ -729,9 +739,12 @@ struct PleTable::Impl {
         return end != v && parsed != 0;
     }
     bool verify_q8_eligible() const {
-        return swift_ple_geometry(core::kCompiledGeometry) && mode == PleIo::Direct && reader.is_open() &&
-               fmt->id == PleFormat::Q8_0 && dequant == fmt->dequant && rb == PLE_ROW_BYTES_Q8_0 &&
-               !resident_decode && !check_on();
+        if (!swift_ple_geometry(core::kCompiledGeometry) || fmt->id != PleFormat::Q8_0 ||
+            dequant != fmt->dequant || rb != PLE_ROW_BYTES_Q8_0 || check_on()) return false;
+#if defined(__linux__)
+        if (cuda_handle != nullptr) return true;
+#endif
+        return mode == PleIo::Direct && reader.is_open() && !resident_decode;
     }
 
     /// One decoded row (`out160`, from `raw`): when a value is not finite or beyond 1e5 (a real PLE value is orders smaller; the
@@ -791,15 +804,21 @@ bool PleTable::open(const std::string& gguf_path, std::string& err) {
 bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoOptions& io) try {
     close();
     err.clear();
+#if defined(__linux__)
+    const char* cuda_ple_env = std::getenv("STRATA_PLE_CUDA_VRAM");
+    const bool use_cuda_ple = (cuda_ple_env != nullptr && std::strcmp(cuda_ple_env, "1") == 0);
+#else
+    const bool use_cuda_ple = false;
+#endif
     const bool strict = strict_zero_ssd();
-    if (strict && io.mode == PleIo::Mmap && !io.lock) {
+    if (strict && !use_cuda_ple && io.mode == PleIo::Mmap && !io.lock) {
         err = "PLE: STRATA_STRICT_ZERO_SSD=1 forbids pageable --ple-io mmap; use --ple-io ram "
               "with a locked table, or direct with STRATA_PLE_RAM_NOPIN=1";
         return false;
     }
     // Direct reads need only the checked GGUF directory, never its payload
     // pointer. A cold header still maps to parse; Mmap stays eager here.
-    impl_->file = new GgufFile(gguf_path, io.mode == PleIo::Direct
+    impl_->file = new GgufFile(gguf_path, (io.mode == PleIo::Direct || use_cuda_ple)
         ? GgufFile::Mapping::OnPayload : GgufFile::Mapping::Eager);
     const TensorInfo* t = impl_->file->find("per_layer_token_embd.weight");
     if (t == nullptr) {
@@ -939,6 +958,106 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
 #endif
         if (!err.empty()) { close(); return false; }
     }
+#if defined(__linux__)
+    if (use_cuda_ple) {
+        int32_t cfmt = -1;
+        switch (fmt->id) {
+            case PleFormat::IQ4_NL: cfmt = STRATA_PLE_CUDA_FMT_IQ4_NL; break;
+            case PleFormat::Q5_1:   cfmt = STRATA_PLE_CUDA_FMT_Q5_1;   break;
+            case PleFormat::Q8_0:   cfmt = STRATA_PLE_CUDA_FMT_Q8_0;   break;
+            case PleFormat::Q5_0:   cfmt = STRATA_PLE_CUDA_FMT_Q5_0;   break;
+            case PleFormat::Q4_0:   cfmt = STRATA_PLE_CUDA_FMT_Q4_0;   break;
+            default: break;
+        }
+        if (cfmt < 0) {
+            err = std::string("PLE: STRATA_PLE_CUDA_VRAM=1 does not support format ") + fmt->name;
+            close();
+            return false;
+        }
+        std::vector<std::string> candidates;
+        if (const char* lib_env = std::getenv("STRATA_PLE_CUDA_LIB"); lib_env && lib_env[0]) {
+            candidates.emplace_back(lib_env);
+        }
+        char exe_buf[4096] = {};
+        const ssize_t exe_n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+        if (exe_n > 0) {
+            exe_buf[exe_n] = '\0';
+            std::string exe_dir(exe_buf);
+            const size_t slash = exe_dir.find_last_of('/');
+            if (slash != std::string::npos) {
+                exe_dir.resize(slash);
+                candidates.push_back(exe_dir + "/libstrata_cuda_ple_sm86.so");
+                candidates.push_back(exe_dir + "/../build-kfd-native/libstrata_cuda_ple_sm86.so");
+            }
+        }
+        candidates.emplace_back("./build-kfd-native/libstrata_cuda_ple_sm86.so");
+        candidates.emplace_back("libstrata_cuda_ple_sm86.so");
+
+        void* dl = nullptr;
+        std::string last_dl_err;
+        for (const auto& p : candidates) {
+            dl = ::dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (dl) break;
+            const char* e = ::dlerror();
+            if (e) last_dl_err = e;
+        }
+        if (!dl) {
+            err = "PLE: STRATA_PLE_CUDA_VRAM=1 could not load libstrata_cuda_ple_sm86.so (" + last_dl_err + ")";
+            close();
+            return false;
+        }
+        auto fn_open = reinterpret_cast<decltype(&strata_ple_cuda_open)>(::dlsym(dl, "strata_ple_cuda_open"));
+        impl_->cuda_gather_f32 = reinterpret_cast<decltype(&strata_ple_cuda_gather_f32)>(::dlsym(dl, "strata_ple_cuda_gather_f32"));
+        impl_->cuda_gather_raw = reinterpret_cast<decltype(&strata_ple_cuda_gather_raw)>(::dlsym(dl, "strata_ple_cuda_gather_raw"));
+        impl_->cuda_get_stats  = reinterpret_cast<decltype(&strata_ple_cuda_get_stats)>(::dlsym(dl, "strata_ple_cuda_get_stats"));
+        impl_->cuda_close      = reinterpret_cast<decltype(&strata_ple_cuda_close)>(::dlsym(dl, "strata_ple_cuda_close"));
+        impl_->cuda_dl = dl;
+        if (!fn_open || !impl_->cuda_gather_f32 || !impl_->cuda_gather_raw || !impl_->cuda_get_stats || !impl_->cuda_close) {
+            err = "PLE: libstrata_cuda_ple_sm86.so missing required symbols";
+            close();
+            return false;
+        }
+
+        int32_t dev_idx = 0;
+        if (const char* d_env = std::getenv("STRATA_PLE_CUDA_DEVICE"); d_env && d_env[0]) {
+            dev_idx = std::atoi(d_env);
+        }
+        uint64_t reserve_mib = 512ull;
+        if (const char* r_env = std::getenv("STRATA_PLE_CUDA_RESERVE_MIB"); r_env && r_env[0]) {
+            reserve_mib = std::strtoull(r_env, nullptr, 10);
+        }
+        const uint64_t table_offset = impl_->file->data_start() + t->offset;
+        const uint64_t n_rows = impl_->n_rows;
+        impl_->path = gguf_path;
+        impl_->table_offset = table_offset;
+        delete impl_->file;
+        impl_->file = nullptr;
+
+        char cerr[256] = {};
+        impl_->cuda_handle = fn_open(dev_idx, gguf_path.c_str(), table_offset, n_rows,
+                                     static_cast<uint32_t>(PLE_HEAD_DIM), impl_->rb, cfmt,
+                                     reserve_mib << 20, cerr, sizeof(cerr));
+        if (!impl_->cuda_handle) {
+            err = std::string("PLE: STRATA_PLE_CUDA_VRAM=1 open failed: ") + cerr;
+            close();
+            return false;
+        }
+        impl_->n_rows  = n_rows;
+        impl_->locked  = true;
+        impl_->faulted = true;
+        impl_->mode    = io.mode;
+        StrataPleCudaStats st{};
+        impl_->cuda_get_stats(impl_->cuda_handle, &st);
+        std::fprintf(stderr,
+                     "strata: PLE CUDA VRAM active [%s] fmt=%s rows=%llu -> VRAM=%.2f MiB (%.1f%%) + RAM=%.2f MiB | upload=%.1f ms (0 B SSD)\n",
+                     st.device_name, fmt->name, (unsigned long long) st.total_rows,
+                     (double) st.vram_bytes / (1024.0 * 1024.0),
+                     100.0 * (double) st.vram_rows / (double) st.total_rows,
+                     (double) st.host_bytes / (1024.0 * 1024.0),
+                     st.upload_ms);
+        return true;
+    }
+#endif
     if (io.mode == PleIo::Direct) {
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
         // the table can enter this process's working set or the file cache through it.
@@ -1132,6 +1251,9 @@ void PleTable::wait_prefetches() {
 void PleTable::prefetch_rows(const uint32_t* rows16) {
     if (rows16 == nullptr) return;
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+#if defined(__linux__)
+    if (impl_->cuda_handle != nullptr) return;
+#endif
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
         if (!impl_->prefetches.append(*impl_, rows16, 1, impl_->rb)) {
             impl_->drain_prefetches();
@@ -1147,6 +1269,7 @@ void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
     {
         std::lock_guard<std::recursive_mutex> lk(impl_->mu);
 #if defined(__linux__)
+        if (impl_->cuda_handle != nullptr) return;
         if (impl_->hint_page) { impl_->hint_mmap(rows, n_tokens * PLE_N_HEADS, true); return; }
 #endif
         if (impl_->mode == PleIo::Direct && impl_->reader.is_open() &&
@@ -1186,6 +1309,20 @@ void PleTable::prefetch_verify_window(const int32_t* tokens, size_t n, const int
 void PleTable::close() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     impl_->drain_prefetches();
+#if defined(__linux__)
+    if (impl_->cuda_handle != nullptr && impl_->cuda_close != nullptr) {
+        impl_->cuda_close(impl_->cuda_handle);
+    }
+    impl_->cuda_handle = nullptr;
+    impl_->cuda_gather_f32 = nullptr;
+    impl_->cuda_gather_raw = nullptr;
+    impl_->cuda_get_stats  = nullptr;
+    impl_->cuda_close      = nullptr;
+    if (impl_->cuda_dl != nullptr) {
+        ::dlclose(impl_->cuda_dl);
+        impl_->cuda_dl = nullptr;
+    }
+#endif
     impl_->reader.close();
     impl_->window.reset();
 #if defined(__linux__)
@@ -1217,7 +1354,19 @@ void PleTable::close() {
     impl_->bytes_read = 0;
 }
 
-bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
+bool PleTable::is_open() const {
+#if defined(__linux__)
+    if (impl_->cuda_handle != nullptr) return true;
+#endif
+    return impl_->data != nullptr || impl_->reader.is_open();
+}
+bool PleTable::cuda_vram_active() const {
+#if defined(__linux__)
+    return impl_->cuda_handle != nullptr;
+#else
+    return false;
+#endif
+}
 bool PleTable::locked() const { return impl_->locked; }
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
@@ -1246,6 +1395,17 @@ uint64_t PleTable::bytes_read() const {
 
 void PleTable::read_row(uint32_t row, float* out160) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+#if defined(__linux__)
+    if (impl_->cuda_handle != nullptr) {
+        char cerr[256] = {};
+        if (!impl_->cuda_gather_f32(impl_->cuda_handle, &row, 1, out160, cerr, sizeof(cerr))) {
+            std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+            return;
+        }
+        impl_->bytes_read += impl_->rb;
+        return;
+    }
+#endif
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
         if (impl_->resident_decode && !Impl::check_on() &&
             impl_->reader.decode_resident(&row, 1, out160, PLE_HEAD_DIM, impl_->rb, impl_->scale, impl_->dequant)) {
@@ -1280,6 +1440,12 @@ bool PleTable::issue(const uint32_t* rows16) {
     // those exact keys for validation. Never overwrite an outstanding token.
     if (impl_->pending) return false;
     std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
+#if defined(__linux__)
+    if (impl_->cuda_handle != nullptr) {
+        impl_->pending = true;
+        return true;
+    }
+#endif
     if (impl_->mode == PleIo::Direct) {
         impl_->pending_borrowed = false;
         if (impl_->window) impl_->window->scalar_hits = 0;
@@ -1305,6 +1471,17 @@ bool PleTable::collect(float* out2560, std::string& err) {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (!impl_->pending) { err = "PleTable::collect without issue"; return false; }
     impl_->pending = false;
+#if defined(__linux__)
+    if (impl_->cuda_handle != nullptr) {
+        char cerr[256] = {};
+        if (!impl_->cuda_gather_f32(impl_->cuda_handle, impl_->rows, PLE_N_HEADS, out2560, cerr, sizeof(cerr))) {
+            err = cerr;
+            return false;
+        }
+        impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
+        return true;
+    }
+#endif
     if (impl_->mode == PleIo::Direct) {
         if (impl_->pending_borrowed) {
             impl_->pending_ready = impl_->pending_borrowed = false;
@@ -1457,6 +1634,25 @@ bool PleTable::gather_batch_impl(const uint32_t* rows, size_t n_tokens, void* ou
         if (!impl_->verify_q8_eligible()) { err = "PleTable: incompatible packed Q8_0 verifier input"; return false; }
     }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+#if defined(__linux__)
+    if (impl_->cuda_handle != nullptr) {
+        char cerr[256] = {};
+        if constexpr (WireQ8) {
+            if (!impl_->cuda_gather_raw(impl_->cuda_handle, rows, n, wire, cerr, sizeof(cerr))) {
+                err = cerr;
+                return false;
+            }
+        } else {
+            if (!impl_->cuda_gather_f32(impl_->cuda_handle, rows, n, out, cerr, sizeof(cerr))) {
+                err = cerr;
+                return false;
+            }
+        }
+        strata::core::progress_beat();
+        impl_->bytes_read += (uint64_t) n * impl_->rb;
+        return true;
+    }
+#endif
     if (impl_->mode == PleIo::Direct) {
         // Speculation can change the chosen window after read-ahead.
         // Keep exact hits even when some other tokens were not prefetched.
@@ -1851,6 +2047,16 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     if (n_tokens == 0) return true;
     if (rows == nullptr || out == nullptr || n_tokens > std::numeric_limits<size_t>::max() / PLE_N_HEADS / PLE_ROW_BYTES) return false;
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+#if defined(__linux__)
+    if (impl_->cuda_handle != nullptr) {
+        if (impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
+        const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+        char cerr[256] = {};
+        if (!impl_->cuda_gather_raw(impl_->cuda_handle, rows, n, out, cerr, sizeof(cerr))) return false;
+        impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
+        return true;
+    }
+#endif
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     const uint8_t* data = impl_->data;
@@ -1877,6 +2083,23 @@ void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_del
 
 std::string PleTable::io_report() const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+#if defined(__linux__)
+    if (impl_->cuda_handle != nullptr && impl_->cuda_get_stats != nullptr) {
+        StrataPleCudaStats st{};
+        impl_->cuda_get_stats(impl_->cuda_handle, &st);
+        char buf[384];
+        const double avg_us = st.gather_calls ? (st.gather_ms * 1000.0 / (double) st.gather_calls) : 0.0;
+        std::snprintf(buf, sizeof buf,
+                      "ple cuda-vram [%s]: %llu calls (%llu rows), avg %.1f us/call (%.2f ms total), "
+                      "VRAM=%.1f MiB (%.1f%%), RAM=%.1f MiB, 0 SSD reads",
+                      st.device_name, (unsigned long long) st.gather_calls, (unsigned long long) st.gather_rows,
+                      avg_us, st.gather_ms,
+                      (double) st.vram_bytes / (1024.0 * 1024.0),
+                      st.total_rows ? 100.0 * (double) st.vram_rows / (double) st.total_rows : 0.0,
+                      (double) st.host_bytes / (1024.0 * 1024.0));
+        return buf;
+    }
+#endif
     if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return {};
     const strata::ngram::ReaderStats s = impl_->reader.snapshot();
     char buf[400];
@@ -1948,6 +2171,18 @@ std::string PleTable::io_report() const {
 void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     if (rows16 == nullptr || out2560 == nullptr) return;
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);   // issue + collect as one
+#if defined(__linux__)
+    if (impl_->cuda_handle != nullptr) {
+        char cerr[256] = {};
+        if (!impl_->cuda_gather_f32(impl_->cuda_handle, rows16, PLE_N_HEADS, out2560, cerr, sizeof(cerr))) {
+            std::fprintf(stderr, "PleTable::gather (CUDA): %s\n", cerr);
+            std::memset(out2560, 0, (size_t) NG_N_EMBD * sizeof(float));
+            return;
+        }
+        impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
+        return;
+    }
+#endif
     if (impl_->mode == PleIo::Direct) {
         // `gather` stays const for its existing callers; the reader's state is the table's I/O state.
         PleTable* self = const_cast<PleTable*>(this);

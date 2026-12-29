@@ -326,7 +326,7 @@ k5v4_flash_decode_stage1_kernel(K5v4Pools pools,
 
     // Strided loop over this split's KV positions (exact Sink-16 bypass + k5v4 dequant).
     for (int64_t pos = pos_begin + wave_id; pos < pos_end; pos += WavesPerBlock) {
-        if (pos >= pools.sink_len && k5v4_pool_row(pools, pos) < 0) continue;
+        if (!kv_is_sink_pos(pos, pools.kv_sink_tokens) && k5v4_pool_row(pools, pos, kvh, n_kv_heads) < 0) continue;
         const float dot = k5v4_decode_qk_dot_wave32<HD>(q_rot, pools, pos, kvh, n_kv_heads, lane);
         const float score = dot * sm_scale;
         if (!isfinite(score)) continue;

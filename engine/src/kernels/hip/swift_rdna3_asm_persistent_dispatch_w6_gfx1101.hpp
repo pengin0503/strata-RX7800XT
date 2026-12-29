@@ -196,9 +196,10 @@ STRATA_W6_PERSIST_D uint32_t rdna3_persistent_claim_tile_u32(uint32_t* counter) 
     uint32_t broadcast = 0u;
     asm volatile("v_readlane_b32 %0, %1, 0" : "=s"(broadcast) : "v"(claimed));
     return broadcast;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return atomicAdd(counter, 1u);
 #else
-    // Host/non-gfx1101 fallback using relaxed atomic ref (no UB on concurrent host calls).
-    return std::atomic_ref<uint32_t>(*counter).fetch_add(1u, std::memory_order_acq_rel);
+    return __atomic_fetch_add(counter, 1u, __ATOMIC_ACQ_REL);
 #endif
 }
 

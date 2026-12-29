@@ -6862,11 +6862,12 @@ int main(int argc, char** argv) {
         // (2026-10-26): table + 8 GiB alone admitted it, the table's lock took the lockable memory and the expert load
         // died with error 1453 (ERROR_WORKING_SET_QUOTA).
         bool ple_auto_ram = false;
-        // The opt-in packed reader is already resident. Do not probe the
-        // SSD or reopen the source GGUF with the mmap/lock policy.
+        // The opt-in packed reader or CUDA VRAM resident table is already resident.
+        // Do not probe the SSD or reopen the source GGUF with the mmap/lock policy.
         const bool cp2_active = std::strcmp(ple_table.format(), "CP2") == 0;
+        const bool cuda_ple_active = ple_table.cuda_vram_active();
         if (!cp2_active) ple_cp2_path.clear();
-        if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit && !cp2_active) {
+        if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit && !cp2_active && !cuda_ple_active) {
             const strata::kernels::PleIoOptions direct_pio = pio;
             const char* auto_ram = std::getenv("STRATA_PLE_AUTO_RAM");
             bool allowed = strata::core::ple_auto_ram_allowed(auto_ram, strata::qwen_defaults_026());
@@ -6909,7 +6910,7 @@ int main(int argc, char** argv) {
         }
         // Recommend, never force: when the default direct reads measure slow, switch to the mapped reads (40-100x
         // faster on the reporters' drives); an explicit --ple-io direct is kept and only warned about.
-        if (pio.mode == strata::kernels::PleIo::Direct && !cp2_active && std::getenv("STRATA_PLE_PROBE") == nullptr) {
+        if (pio.mode == strata::kernels::PleIo::Direct && !cp2_active && !cuda_ple_active && std::getenv("STRATA_PLE_PROBE") == nullptr) {
             constexpr double kSlowRowsPerS = 15000.0;   // ~60 MB/s of 4 KiB pages; a healthy NVMe is >100k
             const double rps = ple_direct_rows_per_s(ple_table);
             if (rps >= kSlowRowsPerS)
@@ -6963,6 +6964,8 @@ int main(int argc, char** argv) {
                          std::chrono::duration<double>(Clock::now() - tpl).count());
         if (cp2_active)
             std::fprintf(stderr, "strata generate: PLE CP2 loaded in RAM (lossy, STRATA_PLE_CP2_PATH)\n");
+        else if (cuda_ple_active)
+            std::fprintf(stderr, "strata generate: PLE served via CUDA VRAM tier (STRATA_PLE_CUDA_VRAM=1; SSD keep-alive off)\n");
         else if (pio.keepalive_ms > 0)
             std::fprintf(stderr, "strata generate: the SSD is kept awake while rows are read: one page of the table after "
                                  "%.0f ms without a read, until %.0f s after the last request "

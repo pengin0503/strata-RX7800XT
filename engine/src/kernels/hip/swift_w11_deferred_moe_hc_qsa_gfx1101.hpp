@@ -109,35 +109,35 @@ STRATA_W11_T5_HD void rdna3_dual_fmac_f32(
     strata::rdna3::dual_fmac(acc0, a0, b0, acc1, a1, b1);
 }
 
-STRATA_W11_T5_D float rdna3_swizzle_xor_f32(float v, std::uint32_t offset_imm) noexcept {
+template <std::uint32_t OffsetImm>
+STRATA_W11_T5_D float rdna3_swizzle_xor_f32(float v) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
     std::uint32_t in_bits = 0u;
     std::uint32_t out_bits = 0u;
     std::memcpy(&in_bits, &v, sizeof(in_bits));
     // AMD RDNA3 ds_swizzle_b32 BitMode (QDMode=0): bit 15 MUST be 0: (xor_mask << 10) | 0x1F.
-    const int pattern =
-        (offset_imm == 16u) ? 0x401f :
-        (offset_imm == 8u)  ? 0x201f :
-        (offset_imm == 4u)  ? 0x101f :
-        (offset_imm == 2u)  ? 0x081f : 0x041f;
+    constexpr int pattern =
+        (OffsetImm == 16u) ? 0x401f :
+        (OffsetImm == 8u)  ? 0x201f :
+        (OffsetImm == 4u)  ? 0x101f :
+        (OffsetImm == 2u)  ? 0x081f : 0x041f;
     out_bits = static_cast<std::uint32_t>(
         __builtin_amdgcn_ds_swizzle(static_cast<int>(in_bits), pattern));
     float out = 0.0f;
     std::memcpy(&out, &out_bits, sizeof(out));
     return out;
 #else
-    (void)offset_imm;
     return v;
 #endif
 }
 
 STRATA_W11_T5_D float rdna3_wave32_swizzle_sum_f32(float v) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    v += rdna3_swizzle_xor_f32(v, 16u);
-    v += rdna3_swizzle_xor_f32(v, 8u);
-    v += rdna3_swizzle_xor_f32(v, 4u);
-    v += rdna3_swizzle_xor_f32(v, 2u);
-    v += rdna3_swizzle_xor_f32(v, 1u);
+    v += rdna3_swizzle_xor_f32<16u>(v);
+    v += rdna3_swizzle_xor_f32<8u>(v);
+    v += rdna3_swizzle_xor_f32<4u>(v);
+    v += rdna3_swizzle_xor_f32<2u>(v);
+    v += rdna3_swizzle_xor_f32<1u>(v);
     return v;
 #else
     return v;
@@ -146,11 +146,11 @@ STRATA_W11_T5_D float rdna3_wave32_swizzle_sum_f32(float v) noexcept {
 
 STRATA_W11_T5_D float rdna3_wave32_swizzle_max_f32(float v) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-    float p = rdna3_swizzle_xor_f32(v, 16u); v = (v > p) ? v : p;
-    p = rdna3_swizzle_xor_f32(v, 8u);        v = (v > p) ? v : p;
-    p = rdna3_swizzle_xor_f32(v, 4u);        v = (v > p) ? v : p;
-    p = rdna3_swizzle_xor_f32(v, 2u);        v = (v > p) ? v : p;
-    p = rdna3_swizzle_xor_f32(v, 1u);        v = (v > p) ? v : p;
+    float p = rdna3_swizzle_xor_f32<16u>(v); v = (v > p) ? v : p;
+    p = rdna3_swizzle_xor_f32<8u>(v);        v = (v > p) ? v : p;
+    p = rdna3_swizzle_xor_f32<4u>(v);        v = (v > p) ? v : p;
+    p = rdna3_swizzle_xor_f32<2u>(v);        v = (v > p) ? v : p;
+    p = rdna3_swizzle_xor_f32<1u>(v);        v = (v > p) ? v : p;
     return v;
 #else
     return v;

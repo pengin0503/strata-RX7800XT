@@ -466,6 +466,7 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
     // Release compressed Section 0 before sizing the expert directory.
     std::unique_ptr<ManifestIndex> manifest_idx;
     if (hdr_.sections[0].byte_length) {
+        constexpr uint64_t kMaxManifestBytes = 64ULL << 20;
         if (hdr_.sections[0].byte_length > kMaxManifestBytes + STRATA_PAGE_SIZE_16K) {
             err = "Section 0 compressed manifest exceeds size limit";
             close();
@@ -482,7 +483,6 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
         s0.resize(first_frame);
         const unsigned long long rsize = ZSTD_getFrameContentSize(s0.data(), s0.size());
         if (rsize == ZSTD_CONTENTSIZE_ERROR) return fail("Section 0 manifest is not valid ZSTD");
-        constexpr uint64_t kMaxManifestBytes = 64ULL << 20;
         if (rsize != ZSTD_CONTENTSIZE_UNKNOWN) {
             if (rsize > kMaxManifestBytes) return fail("Section 0 manifest exceeds 64 MiB safety limit");
             manifest_json_.resize(static_cast<size_t>(rsize));

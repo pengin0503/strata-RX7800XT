@@ -145,6 +145,34 @@ if(STRATA_KFD_ENABLE_CUDA_SM86)
     "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
   )
   target_link_libraries(bench_cuda_ffn_sm86 PRIVATE strata_kfd_native strata_cuda_ffn_sm86)
+
+  # Stage 1 Qwen4 2-GPU: RTX 3060 12 GB VRAM Resident / Tiered PLE Engine (dlopen C ABI)
+  add_library(strata_cuda_ple_sm86 SHARED ../ngram/cuda_ple_sm86.cu)
+  set_target_properties(strata_cuda_ple_sm86 PROPERTIES
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON
+    CUDA_SEPARABLE_COMPILATION OFF
+    CUDA_ARCHITECTURES 86
+  )
+  target_include_directories(strata_cuda_ple_sm86 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
+  )
+  target_compile_options(strata_cuda_ple_sm86 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3;-Xptxas=-v>
+  )
+  target_link_libraries(strata_cuda_ple_sm86 PRIVATE CUDA::cudart)
+
+  add_executable(bench_cuda_ple_sm86 ../ngram/bench_cuda_ple_sm86.cpp ../artifact/gguf_reader.cpp)
+  set_target_properties(bench_cuda_ple_sm86 PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+  )
+  target_compile_definitions(bench_cuda_ple_sm86 PRIVATE STRATA_GGUF_MAIN_DISABLED=1)
+  target_include_directories(bench_cuda_ple_sm86 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
+  )
+  target_link_libraries(bench_cuda_ple_sm86 PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 endif()
 
 # Offline .hsaco code object compilation pipeline (amdclang++ --cuda-device-only)

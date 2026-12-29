@@ -173,7 +173,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         CtxBatch::gemm1(cb->sel_hidden_proj, hsel_, ndraft_, cs2_, sel_q, sel_d);
         cudaEventRecord(ev_hs_[1], cs2_);
     }
-    if (!skip("head")) {
+    if (!skip_part("head")) {
         if (head_screen_ != nullptr) {
             if (!kernels::head_screen_2bit_topk16(head_screen_, xq_, ndraft_, topval_, toptok_, cs)) {
                 if (hs_fork) (void) cudaStreamWaitEvent(cs, ev_hs_[1], 0);

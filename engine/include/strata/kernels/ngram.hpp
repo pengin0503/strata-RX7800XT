@@ -262,6 +262,8 @@ public:
     bool open(const std::string& gguf_path, std::string& err);
     void close();
     bool is_open() const;
+    /// True when the table is served from secondary CUDA VRAM (STRATA_PLE_CUDA_VRAM=1; 0 B SSD after open).
+    bool cuda_vram_active() const;
     /// True when `PleIoOptions::lock` was asked for and the OS lock succeeded (false: pages only pre-touched).
     bool locked() const;
     /// Gives a resident lock back (Mmap mode): the pages stay mapped and cached, but the OS may reclaim them again, so the RAM counts as

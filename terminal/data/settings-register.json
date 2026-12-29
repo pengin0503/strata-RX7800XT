@@ -563,6 +563,12 @@
      "line": 24751,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate_env_config.hpp",
+     "line": 165,
+     "backend": "cuda-hip",
+     "fn": "STRATA_ENV_SET"
     }
    ],
    "parse": "flag",
@@ -728,6 +734,12 @@
      "line": 24740,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate_env_config.hpp",
+     "line": 168,
+     "backend": "cuda-hip",
+     "fn": "STRATA_ENV_RAW"
     }
    ],
    "parse": "float",
@@ -769,6 +781,12 @@
      "line": 24739,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate_env_config.hpp",
+     "line": 167,
+     "backend": "cuda-hip",
+     "fn": "STRATA_ENV_RAW"
     }
    ],
    "parse": "float",
@@ -804,6 +822,12 @@
      "line": 24741,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate_env_config.hpp",
+     "line": 169,
+     "backend": "cuda-hip",
+     "fn": "STRATA_ENV_SET"
     }
    ],
    "parse": "flag",
@@ -962,6 +986,12 @@
      "line": 24707,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate_env_config.hpp",
+     "line": 161,
+     "backend": "cuda-hip",
+     "fn": "STRATA_ENV_RAW"
     }
    ],
    "parse": "flag",
@@ -6424,6 +6454,12 @@
      "line": 8206,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 319,
+     "backend": "cuda-hip",
+     "fn": "raw"
     }
    ],
    "parse": "string",
@@ -6692,6 +6728,12 @@
      "line": 8206,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 323,
+     "backend": "cuda-hip",
+     "fn": "raw"
     }
    ],
    "parse": "flag",
@@ -6744,6 +6786,39 @@
    "status": "research",
    "owner": "program",
    "note": "[reviewed] a test of the backstop: a loan is reused by chunk alone, so a later short segment overruns the lent tail and Prefill::run_impl's chunk check ends the request with its error.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DECODE_HC_WRITE_NORM_FUSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify_record_post.inl",
+     "line": 5,
+     "backend": "cuda-hip",
+     "fn": "resolve_fusion_flag"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/core/verify_record_post.inl",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/core/verify_record_post.inl:5.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -7381,7 +7456,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_cli/launch/cmd.py",
+     "line": 370
+    }
+   ],
    "doc_mentions": [
     "docs/DETERMINISTIC.md:13"
    ],
@@ -10409,6 +10489,12 @@
      "line": 6189,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 335,
+     "backend": "cuda-hip",
+     "fn": "raw"
     }
    ],
    "parse": "int",
@@ -10973,6 +11059,42 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[reviewed] \"Documented opt-in\" (#2042) with known warnings. [review-perfprs.md:40]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EXP8_DYN_LDS_NT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 765,
+     "backend": "cuda-hip",
+     "fn": "iq_cached_env_eq1"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/RX7800XT_MEASURED_LEDGER.md:979",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1822"
+   ],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/kernels/cuda/iq_kernels.cu",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/kernels/cuda/iq_kernels.cu:765.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -11824,6 +11946,12 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 717,
+     "backend": "cuda-hip",
+     "fn": "iq_cached_env_eq1"
+    },
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
      "line": 7139,
      "backend": "cuda-hip",
      "fn": "getenv"
@@ -12009,6 +12137,12 @@
      "line": 7969,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 288,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
     }
    ],
    "parse": "flag",
@@ -13026,6 +13160,12 @@
      "line": 529,
      "backend": "hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify_helpers.inl",
+     "line": 725,
+     "backend": "hip",
+     "fn": "resolve_fusion_flag"
     }
    ],
    "parse": "int",
@@ -13772,6 +13912,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/prefill/gdn_harness.cu",
+     "line": 530,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    },
+    {
      "file": "engine/src/prefill/kernels.cu",
      "line": 3054,
      "backend": "cuda-hip",
@@ -13941,6 +14087,12 @@
     "sycl"
    ],
    "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 86,
+     "backend": "cuda-hip",
+     "fn": "env_flag_cached"
+    },
     {
      "file": "engine/src/prefill/kernels.cu",
      "line": 3291,
@@ -14179,6 +14331,12 @@
    "reads": [
     {
      "file": "engine/src/prefill/kernels.cu",
+     "line": 95,
+     "backend": "hip",
+     "fn": "env_flag_cached"
+    },
+    {
+     "file": "engine/src/prefill/kernels.cu",
      "line": 3131,
      "backend": "hip",
      "fn": "getenv"
@@ -14275,6 +14433,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/prefill/gdn_harness.cu",
+     "line": 529,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    },
+    {
      "file": "engine/src/prefill/kernels.cu",
      "line": 3188,
      "backend": "cuda-hip",
@@ -14316,6 +14480,12 @@
     "sycl"
    ],
    "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 94,
+     "backend": "hip",
+     "fn": "get"
+    },
     {
      "file": "engine/src/prefill/kernels.cu",
      "line": 3124,
@@ -14452,6 +14622,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/prefill/gdn_harness.cu",
+     "line": 530,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    },
+    {
      "file": "engine/src/prefill/kernels.cu",
      "line": 3087,
      "backend": "cuda-hip",
@@ -14510,6 +14686,12 @@
     "cuda"
    ],
    "reads": [
+    {
+     "file": "engine/src/prefill/gdn_harness.cu",
+     "line": 529,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    },
     {
      "file": "engine/src/prefill/kernels.cu",
      "line": 3161,
@@ -14946,6 +15128,12 @@
    "reads": [
     {
      "file": "engine/src/prefill/kernels.cu",
+     "line": 99,
+     "backend": "cuda-hip",
+     "fn": "env_flag_cached"
+    },
+    {
+     "file": "engine/src/prefill/kernels.cu",
      "line": 3207,
      "backend": "cuda-hip",
      "fn": "getenv"
@@ -14977,6 +15165,12 @@
     "cuda-hip"
    ],
    "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 100,
+     "backend": "cuda-hip",
+     "fn": "get"
+    },
     {
      "file": "engine/src/prefill/kernels.cu",
      "line": 3242,
@@ -15245,6 +15439,138 @@
    "status": "research",
    "owner": "strata/kernels",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GEMMA4_MOE_DUAL_STREAM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 166,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:166.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GEMMA4_MOE_NT_MALL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 154,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:154.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GEMMA4_MTP_OPT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 200,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:200.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GEMMA4_RDNA3_FA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 160,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:160.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -16763,6 +17089,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GLIMMER_CV_PIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/glimmer/glimmer_rx7800xt_guard.hpp",
+     "line": 142,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/glimmer/glimmer_rx7800xt_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/glimmer/glimmer_rx7800xt_guard.hpp:142.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GLIMMER_DF2_ATTN_FLASH2",
    "backends": [
     "hip"
@@ -17307,6 +17666,39 @@
    "status": "research",
    "owner": "glimmer/hip",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GLIMMER_DFLASH2_SCRATCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/glimmer/glimmer_rx7800xt_guard.hpp",
+     "line": 145,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/glimmer/glimmer_rx7800xt_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/glimmer/glimmer_rx7800xt_guard.hpp:145.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -18608,6 +19000,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GLIMMER_LORA_PREFETCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/glimmer/glimmer_rx7800xt_guard.hpp",
+     "line": 138,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/glimmer/glimmer_rx7800xt_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/glimmer/glimmer_rx7800xt_guard.hpp:138.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GLIMMER_LORA_SHARED_X",
    "backends": [
     "cuda-hip"
@@ -18718,6 +19143,39 @@
    "status": "opt-in",
    "owner": "glimmer/hip",
    "note": "[auto] documented for users (docs/RX7800XT_MEASURED_LEDGER.md:249), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GLIMMER_MALL_GUARD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/glimmer/glimmer_rx7800xt_guard.hpp",
+     "line": 134,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/glimmer/glimmer_rx7800xt_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/glimmer/glimmer_rx7800xt_guard.hpp:134.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20336,6 +20794,12 @@
      "line": 2576,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_init.inl",
+     "line": 179,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
@@ -26001,7 +26465,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 298
+    }
+   ],
    "doc_mentions": [],
    "first_commit": "e8d364141b",
    "first_date": "2026-11-25",
@@ -26271,7 +26740,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 276
+    }
+   ],
    "doc_mentions": [],
    "first_commit": "e8d364141b",
    "first_date": "2026-11-25",
@@ -26658,7 +27132,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 483
+    }
+   ],
    "doc_mentions": [],
    "first_commit": "e8d364141b",
    "first_date": "2026-11-25",
@@ -27520,7 +27999,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 434
+    }
+   ],
    "doc_mentions": [],
    "first_commit": "e8d364141b",
    "first_date": "2026-11-25",
@@ -27751,7 +28235,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 252
+    }
+   ],
    "doc_mentions": [],
    "first_commit": "e8d364141b",
    "first_date": "2026-11-25",
@@ -27790,7 +28279,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 302
+    }
+   ],
    "doc_mentions": [],
    "first_commit": "e8d364141b",
    "first_date": "2026-11-25",
@@ -27955,7 +28449,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 682
+    }
+   ],
    "doc_mentions": [],
    "first_commit": "e8d364141b",
    "first_date": "2026-11-25",
@@ -28099,7 +28598,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 305
+    }
+   ],
    "doc_mentions": [],
    "first_commit": "e8d364141b",
    "first_date": "2026-11-25",
@@ -28210,7 +28714,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 25
+    }
+   ],
    "doc_mentions": [],
    "first_commit": "e8d364141b",
    "first_date": "2026-11-25",
@@ -28243,7 +28752,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 639
+    }
+   ],
    "doc_mentions": [
     "docs/hy4-flash/README.md:113",
     "docs/hy4-flash/README.zh-CN.md:117"
@@ -28384,7 +28898,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 298
+    }
+   ],
    "doc_mentions": [],
    "first_commit": "e8d364141b",
    "first_date": "2026-11-25",
@@ -28495,7 +29014,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_cli/launch/runner.py",
+     "line": 3473
+    }
+   ],
    "doc_mentions": [
     "docs/hy4-flash/README.md:110",
     "docs/hy4-flash/README.md:118",
@@ -28539,7 +29063,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_cli/launch/runner.py",
+     "line": 3472
+    }
+   ],
    "doc_mentions": [
     "docs/hy4-flash/README.md:109",
     "docs/hy4-flash/README.zh-CN.md:113"
@@ -28683,7 +29212,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 202
+    }
+   ],
    "doc_mentions": [
     "docs/hy4-flash/README.md:111",
     "docs/hy4-flash/README.zh-CN.md:115"
@@ -28758,7 +29292,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_cli/launch/runner.py",
+     "line": 3474
+    }
+   ],
    "doc_mentions": [],
    "first_commit": "e8d364141b",
    "first_date": "2026-11-25",
@@ -29001,7 +29540,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 267
+    }
+   ],
    "doc_mentions": [],
    "first_commit": "e8d364141b",
    "first_date": "2026-11-25",
@@ -29687,6 +30231,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_VISION_SHARD",
+   "backends": [],
+   "reads": [],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 360
+    }
+   ],
+   "doc_mentions": [
+    "docs/hy4-flash/README.md:98",
+    "docs/hy4-flash/README.zh-CN.md:105",
+    "docs/hy4-flash/README_MAC-Metal.md:13",
+    "docs/hy4-flash/README_MAC-Metal.md:101",
+    "docs/hy4-flash/README_MAC-Metal.md:135",
+    "docs/hy4-flash/README_MAC-Metal.md:223"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "unsure",
+   "owner": "terminal/strata_control/hy4_flash.py",
+   "note": "[scanner-fix 20261229 audit] launcher-side read of an external Hy4-Flash GGUF engine setting (terminal/strata_control/hy4_flash.py:360); documented active in docs/hy4-flash/README.md:98.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_WINDOW",
    "backends": [
     "cuda-hip"
@@ -29706,7 +30286,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 24
+    }
+   ],
    "doc_mentions": [],
    "first_commit": "e8d364141b",
    "first_date": "2026-11-25",
@@ -29805,7 +30390,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 303
+    }
+   ],
    "doc_mentions": [],
    "first_commit": "e8d364141b",
    "first_date": "2026-11-25",
@@ -29838,7 +30428,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 24
+    }
+   ],
    "doc_mentions": [],
    "first_commit": "e8d364141b",
    "first_date": "2026-11-25",
@@ -29937,7 +30532,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_control/hy4_flash.py",
+     "line": 26
+    }
+   ],
    "doc_mentions": [],
    "first_commit": "e8d364141b",
    "first_date": "2026-11-25",
@@ -30207,6 +30807,12 @@
      "line": 1929,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_plan.inl",
+     "line": 359,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
     }
    ],
    "parse": "int",
@@ -30275,6 +30881,12 @@
      "line": 7548,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 242,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
     }
    ],
    "parse": "flag",
@@ -30849,6 +31461,12 @@
      "line": 9431,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 262,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
@@ -32881,7 +33499,12 @@
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
-   "launch_reads": [],
+   "launch_reads": [
+    {
+     "file": "terminal/strata_cli/launch/cmd.py",
+     "line": 363
+    }
+   ],
    "doc_mentions": [
     "docs/AMD_HIP.md:395"
    ],
@@ -41035,6 +41658,12 @@
      "line": 24016,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate_env_config.hpp",
+     "line": 147,
+     "backend": "cuda-hip",
+     "fn": "STRATA_ENV_RAW"
     }
    ],
    "parse": "int",
@@ -41972,6 +42601,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_KFD_COMPRESSED_ROLLBACK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kfd_native/strata_glimmer_kfd.cpp",
+     "line": 634,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9fae0e3c4e",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "9fae0e3c4e",
+   "last_date": "2026-12-29",
+   "status": "opt-in",
+   "owner": "engine/src/kfd_native/strata_glimmer_kfd.cpp",
+   "note": "[scanner-fix 20261229 audit] default OFF; STRATA_KFD_COMPRESSED_ROLLBACK=1 enables the host compressed-rollback guard (engine/src/kfd_native/strata_glimmer_kfd.cpp:634).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KFD_HETERO_CODEC_KV_ESTIMATE",
    "backends": [
     "cuda-hip"
@@ -42649,6 +43311,12 @@
      "line": 5186,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 238,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
     }
    ],
    "parse": "int",
@@ -44105,6 +44773,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 144,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
+    },
+    {
      "file": "engine/sycl/src/prefill/prefill.cpp",
      "line": 2710,
      "backend": "sycl",
@@ -44312,6 +44986,12 @@
      "line": 1753,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_plan.inl",
+     "line": 67,
+     "backend": "cuda-hip",
+     "fn": "is_set"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
@@ -45457,6 +46137,72 @@
    "status": "research",
    "owner": "strata/kernels",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_LM_HEAD_NT_STREAM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/vhead_bitplane.cu",
+     "line": 133,
+     "backend": "cuda-hip",
+     "fn": "cached_env_tristate"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/kernels/cuda/vhead_bitplane.cu",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/kernels/cuda/vhead_bitplane.cu:133.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_LM_HEAD_WAVE32_OPT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/vhead_bitplane.cu",
+     "line": 1004,
+     "backend": "cuda-hip",
+     "fn": "cached_env_tristate"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/kernels/cuda/vhead_bitplane.cu",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/kernels/cuda/vhead_bitplane.cu:1004.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49171,6 +49917,303 @@
    "retired_in": "0.2.21"
   },
   {
+   "name": "STRATA_MINICPM5_DSPARK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 199,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:199.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MINICPM5_DUAL_STREAM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 165,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:165.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MINICPM5_HOTSET_REBALANCE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 177,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:177.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MINICPM5_NT_MALL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 153,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:153.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MINICPM5_OCTAVE_KV",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 188,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:188.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MINICPM5_OS_TUNE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 147,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:147.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MINICPM5_RDNA3_FA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 159,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:159.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MINICPM5_TRUSTKL_TOPK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 182,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:182.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MINICPM5_ZEN5_COLD_EXPERT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 171,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:171.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MIRA_DECAY_FACTOR",
    "backends": [
     "cuda-hip"
@@ -49836,6 +50879,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MIX_ENABLE_JSON_MASK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/mix/mix_track1_4_runtime_facade.hpp",
+     "line": 390,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/mix/mix_track1_4_runtime_facade.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/mix/mix_track1_4_runtime_facade.hpp:390.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MIX_ENABLE_LOSSLESS_SAMPLER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/mix/mix_track1_4_runtime_facade.hpp",
+     "line": 388,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/mix/mix_track1_4_runtime_facade.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/mix/mix_track1_4_runtime_facade.hpp:388.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MIX_ENABLE_QUALITY_GUARDS",
    "backends": [
     "cuda-hip"
@@ -49865,6 +50974,72 @@
    "status": "research",
    "owner": "mix/mix_main.cpp",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MIX_ENABLE_SERVE_SESSION",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/mix/mix_track1_4_runtime_facade.hpp",
+     "line": 389,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/mix/mix_track1_4_runtime_facade.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/mix/mix_track1_4_runtime_facade.hpp:389.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MIX_ENABLE_YARN_LEANSPARSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/mix/mix_track1_4_runtime_facade.hpp",
+     "line": 390,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/mix/mix_track1_4_runtime_facade.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/mix/mix_track1_4_runtime_facade.hpp:390.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50769,6 +51944,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MIX_SAMPLER_PRESET",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/mix/mix_track1_4_runtime_facade.hpp",
+     "line": 392,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/mix/mix_track1_4_runtime_facade.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/mix/mix_track1_4_runtime_facade.hpp:392.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MIX_SHORT_BATCH_PF",
    "backends": [
     "cuda-hip"
@@ -50938,6 +52146,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MIX_TREE_VERIFY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/mix/mix_track1_4_runtime_facade.hpp",
+     "line": 391,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/mix/mix_track1_4_runtime_facade.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/mix/mix_track1_4_runtime_facade.hpp:391.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MIX_WMMA_64X32",
    "backends": [
     "cuda-hip"
@@ -50976,6 +52217,39 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[auto] documented for users (docs/MIX1_OPT_LOG.md:137), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MIX_YARN_TARGET_CTX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/mix/mix_track1_4_runtime_facade.hpp",
+     "line": 392,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/mix/mix_track1_4_runtime_facade.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/mix/mix_track1_4_runtime_facade.hpp:392.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -51127,6 +52401,12 @@
      "line": 9718,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_lm_run.inl",
+     "line": 1037,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
     }
    ],
    "parse": "int",
@@ -52987,6 +54267,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/prefill/prefill_init.inl",
+     "line": 666,
+     "backend": "cuda-hip",
+     "fn": "flag_default_on"
+    },
+    {
      "file": "engine/sycl/src/prefill/prefill.cpp",
      "line": 1861,
      "backend": "sycl",
@@ -53027,6 +54313,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/prefill/prefill_init.inl",
+     "line": 698,
+     "backend": "cuda-hip",
+     "fn": "flag_default_on"
+    },
+    {
      "file": "engine/sycl/src/prefill/prefill.cpp",
      "line": 1902,
      "backend": "sycl",
@@ -53065,6 +54357,12 @@
      "line": 3006,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_init.inl",
+     "line": 667,
+     "backend": "cuda-hip",
+     "fn": "flag_default_on"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
@@ -55286,6 +56584,12 @@
      "line": 185,
      "backend": "hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/native_rope.cu",
+     "line": 219,
+     "backend": "hip",
+     "fn": "resolve_fusion_flag"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/native_rope.dp.cpp",
@@ -59164,6 +60468,12 @@
      "line": 5789,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 220,
+     "backend": "cuda-hip",
+     "fn": "raw"
     }
    ],
    "parse": "int",
@@ -59893,6 +61203,46 @@
    "status": "default",
    "owner": "core",
    "note": "[auto] on by default for some GPU architectures only (gfx1151 (Windows) src/core/arch_defaults.cpp:196=1; gfx1103 / gfx1150 / gfx1151 (Linux, integrated) src/core/arch_defaults.cpp:376=1; sm_121 src/core/nv_defaults.cpp:66=1); opt-in elsewhere; the variable overrides it; =0 keeps MMQ",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_FUSED_BATCH_REL",
+   "backends": [
+    "cuda-hip",
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 200,
+     "backend": "hip",
+     "fn": "flag_default_on"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 202,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/prefill/prefill_env_config.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/prefill/prefill_env_config.hpp:200.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -61146,6 +62496,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_GDN_REG_L2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 90,
+     "backend": "cuda-hip",
+     "fn": "get"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/prefill/kernels.cu",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/prefill/kernels.cu:90.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_GDN_RMS_SHARE",
    "backends": [
     "hip"
@@ -61380,6 +62763,12 @@
      "line": 2216,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_plan.inl",
+     "line": 609,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
     }
    ],
    "parse": "int",
@@ -61401,6 +62790,113 @@
    "status": "opt-in",
    "owner": "prefill",
    "note": "[reviewed] Listed among opt-ins checked as off unless set. [gh-sweep-1031/INT-TRIAL2.md:95] [alive strata-orphan-registry-20261229 audit: outside canonical CALL_RE; read at engine/src/prefill/prefill_plan.inl:609 (if (!env_cfg::flag_default_off(\"STRATA_PF_GROUP_SCRATCH\")) return false;)]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_GR_UPMIX_4S",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 87,
+     "backend": "cuda-hip",
+     "fn": "get"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/SESSION11_MASTER_RUNBOOK_JA.md:56"
+   ],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/prefill/kernels.cu",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/prefill/kernels.cu:87.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_GR_UPMIX_V2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 88,
+     "backend": "cuda-hip",
+     "fn": "get"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/NEXT_ACTION.md:768",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1897"
+   ],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/prefill/kernels.cu",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/prefill/kernels.cu:88.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_GR_WRITE_4S",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 89,
+     "backend": "cuda-hip",
+     "fn": "env_flag_cached"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/NEXT_ACTION.md:692",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2034"
+   ],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/prefill/kernels.cu",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/prefill/kernels.cu:89.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -61809,6 +63305,12 @@
      "line": 2252,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_plan.inl",
+     "line": 645,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
     }
    ],
    "parse": "int",
@@ -63107,6 +64609,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/prefill/prefill_peer_share.inl",
+     "line": 231,
+     "backend": "cuda-hip",
+     "fn": "cached_bool"
+    },
+    {
      "file": "engine/sycl/src/prefill/prefill.cpp",
      "line": 2307,
      "backend": "sycl",
@@ -63177,6 +64685,12 @@
      "line": 3473,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_peer_share.inl",
+     "line": 306,
+     "backend": "cuda-hip",
+     "fn": "cached_bool"
     }
    ],
    "parse": "int",
@@ -63210,6 +64724,12 @@
      "line": 3476,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_peer_share.inl",
+     "line": 309,
+     "backend": "cuda-hip",
+     "fn": "cached_bool"
     }
    ],
    "parse": "int",
@@ -63243,6 +64763,12 @@
      "line": 3338,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_peer_share.inl",
+     "line": 161,
+     "backend": "cuda-hip",
+     "fn": "cached_bool"
     }
    ],
    "parse": "int",
@@ -63277,6 +64803,12 @@
      "line": 3396,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_peer_share.inl",
+     "line": 235,
+     "backend": "cuda-hip",
+     "fn": "cached_bool"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
@@ -63398,6 +64930,12 @@
      "line": 3469,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_peer_share.inl",
+     "line": 302,
+     "backend": "cuda-hip",
+     "fn": "cached_bool"
     }
    ],
    "parse": "int",
@@ -63431,6 +64969,12 @@
      "line": 3381,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_peer_share.inl",
+     "line": 210,
+     "backend": "cuda-hip",
+     "fn": "cached_bool"
     }
    ],
    "parse": "int",
@@ -64217,6 +65761,12 @@
      "line": 4959,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 230,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
@@ -66569,6 +68119,12 @@
      "line": 18152,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate_env_config.hpp",
+     "line": 160,
+     "backend": "cuda-hip",
+     "fn": "STRATA_ENV_RAW"
     }
    ],
    "parse": "string",
@@ -67065,6 +68621,12 @@
      "line": 295,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 151,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
     }
    ],
    "parse": "flag",
@@ -67162,6 +68724,12 @@
      "line": 301,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 156,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
     }
    ],
    "parse": "flag",
@@ -67208,6 +68776,48 @@
    "status": "opt-in",
    "owner": "prefill",
    "note": "[reviewed] PR 3779 option, off by default, falls back safely. [phaseA-tests/gh027/gates/3779-sm80-checklist.md:12] [alive strata-orphan-registry-20261229 audit: outside canonical CALL_RE; read at engine/src/prefill/prefill_env_config.hpp:156 (return flag_default_off(\"STRATA_PLE_COPY_STREAM\");)]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PLE_COPY_STREAM_GENERIC",
+   "backends": [
+    "cuda-hip",
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 163,
+     "backend": "hip",
+     "fn": "flag_default_on"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 165,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/NEXT_ACTION.md:1137"
+   ],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/prefill/prefill_env_config.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/prefill/prefill_env_config.hpp:163.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -67777,6 +69387,46 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PLE_PREISSUE",
+   "backends": [
+    "cuda-hip",
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 172,
+     "backend": "hip",
+     "fn": "flag_default_on"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 174,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/prefill/prefill_env_config.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/prefill/prefill_env_config.hpp:172.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PLE_PROBE",
    "backends": [
     "cuda-hip",
@@ -68285,6 +69935,39 @@
    "status": "research",
    "owner": "prefill/prefill_lm_run.inl",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PLE_WARM_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 180,
+     "backend": "cuda-hip",
+     "fn": "raw"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/prefill/prefill_env_config.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/prefill/prefill_env_config.hpp:180.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -68832,6 +70515,12 @@
      "line": 9669,
      "backend": "hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate_env_config.hpp",
+     "line": 156,
+     "backend": "cuda-hip",
+     "fn": "STRATA_ENV_RAW"
     }
    ],
    "parse": "flag",
@@ -68903,6 +70592,18 @@
      "line": 4766,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 210,
+     "backend": "hip",
+     "fn": "flag_default_off"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 211,
+     "backend": "hip",
+     "fn": "flag_default_on"
     }
    ],
    "parse": "int",
@@ -69110,6 +70811,12 @@
      "line": 739,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 256,
+     "backend": "cuda-hip",
+     "fn": "raw"
     }
    ],
    "parse": "int",
@@ -69160,6 +70867,12 @@
      "line": 723,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 252,
+     "backend": "cuda-hip",
+     "fn": "raw"
     }
    ],
    "parse": "flag",
@@ -69257,6 +70970,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 327,
+     "backend": "cuda-hip",
+     "fn": "raw"
+    },
+    {
      "file": "engine/sycl/src/prefill/prefill.cpp",
      "line": 5572,
      "backend": "sycl",
@@ -69307,6 +71026,12 @@
      "line": 8206,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 331,
+     "backend": "cuda-hip",
+     "fn": "raw"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
@@ -69470,6 +71195,12 @@
      "line": 8793,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 103,
+     "backend": "cuda-hip",
+     "fn": "flag_default_on"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
@@ -69679,6 +71410,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 193,
+     "backend": "cuda-hip",
+     "fn": "flag_default_on"
+    },
+    {
      "file": "engine/sycl/src/prefill/prefill.cpp",
      "line": 3246,
      "backend": "sycl",
@@ -69789,6 +71526,12 @@
      "line": 11365,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate_env_config.hpp",
+     "line": 158,
+     "backend": "cuda-hip",
+     "fn": "STRATA_ENV_RAW"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
@@ -70022,6 +71765,12 @@
     "sycl"
    ],
    "reads": [
+    {
+     "file": "engine/include/strata/core/expert_nibble.hpp",
+     "line": 333,
+     "backend": "cuda-hip",
+     "fn": "set"
+    },
     {
      "file": "engine/src/prefill/prefill.cpp",
      "line": 395,
@@ -70630,6 +72379,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 280,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
+    },
+    {
      "file": "engine/sycl/src/prefill/prefill.cpp",
      "line": 2561,
      "backend": "sycl",
@@ -70696,6 +72451,12 @@
      "line": 2559,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 130,
+     "backend": "cuda-hip",
+     "fn": "raw"
     }
    ],
    "parse": "flag",
@@ -71789,6 +73550,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 270,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
+    },
+    {
      "file": "engine/sycl/src/prefill/prefill.cpp",
      "line": 3853,
      "backend": "sycl",
@@ -72464,6 +74231,12 @@
      "line": 2233,
      "backend": "cuda-hip",
      "fn": "envn"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine_state.cuh",
+     "line": 760,
+     "backend": "cuda-hip",
+     "fn": "envn_cached"
     }
    ],
    "parse": "flag",
@@ -72497,6 +74270,12 @@
      "line": 2232,
      "backend": "cuda-hip",
      "fn": "envn"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine_state.cuh",
+     "line": 759,
+     "backend": "cuda-hip",
+     "fn": "envn_cached"
     }
    ],
    "parse": "flag",
@@ -72604,6 +74383,12 @@
      "line": 4279,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine_placement.cuh",
+     "line": 250,
+     "backend": "cuda-hip",
+     "fn": "q36_placement_env_flag"
     }
    ],
    "parse": "flag",
@@ -72637,6 +74422,12 @@
      "line": 4361,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine_placement.cuh",
+     "line": 340,
+     "backend": "cuda-hip",
+     "fn": "q36_placement_env_flag"
     }
    ],
    "parse": "flag",
@@ -72808,6 +74599,12 @@
      "line": 4301,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine_placement.cuh",
+     "line": 246,
+     "backend": "cuda-hip",
+     "fn": "q36_placement_env_flag"
     }
    ],
    "parse": "flag",
@@ -73519,6 +75316,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_DEV_ARGMAX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_serve.hpp",
+     "line": 124,
+     "backend": "cuda-hip",
+     "fn": "resolve_fusion_flag"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/q4lite/q4_serve.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/q4lite/q4_serve.hpp:124.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_D_GRP",
    "backends": [
     "cuda-hip"
@@ -73720,6 +75550,39 @@
    "status": "research",
    "owner": "q4lite/q4_engine_spec.inl",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_D_PLE_EAGER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine_spec.inl",
+     "line": 60,
+     "backend": "cuda-hip",
+     "fn": "resolve_fusion_flag"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/q4lite/q4_engine_spec.inl",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/q4lite/q4_engine_spec.inl:60.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -73969,6 +75832,45 @@
    "status": "research",
    "owner": "q4lite/q4_elastic.hpp",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_FUSED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine_spec.inl",
+     "line": 53,
+     "backend": "cuda-hip",
+     "fn": "resolve_fusion_flag"
+    },
+    {
+     "file": "engine/src/q4lite/q4_mtp_kernels.cuh",
+     "line": 348,
+     "backend": "cuda-hip",
+     "fn": "resolve_fusion_flag"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/q4lite/q4_engine_spec.inl",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/q4lite/q4_engine_spec.inl:53.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -76720,6 +78622,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QI_EXACT_ATTN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp",
+     "line": 86,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp:86.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QI_FAST_LN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp",
+     "line": 88,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp:88.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QI_GFX12_ATTN",
    "backends": [
     "cuda-hip"
@@ -76728,6 +78696,12 @@
     {
      "file": "engine/src/image/dit/qi21_kernels.cu",
      "line": 591,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "terminal/tools/image/sdcpp_native/qi21-native.cu",
+     "line": 558,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -76749,6 +78723,171 @@
    "status": "research",
    "owner": "image",
    "note": "[DRAFT] Switch of Strata's own WMMA attention in the image DiT code (strata-dit-step, strata-image) on gfx1200 / gfx1201 (RDNA4): on by default there, 0 turns it off. Measured on an R9700 at 1024 x 1024, 8 steps: 6.93 s with it, 27.75 s without; the pictures are 54.1 dB (worst 35.2 dB) from the ones without it. The opt-in native DiT runner patch for sd-cli (tools/image/sdcpp_native) reads this name too and keeps its own default: there 1 turns it on. [alive strata-orphan-registry-20261229 audit: outside canonical CALL_RE; read at terminal/tools/image/sdcpp_native/qi21-native.cu:558 (const char* g12 = getenv(\"STRATA_QI_GFX12_ATTN\");)]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QI_GGML_ATTN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp",
+     "line": 470,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp:470.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QI_NO_QKV_FUSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp",
+     "line": 87,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp:87.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QI_OLD_QKV",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "terminal/tools/image/sdcpp_native/qi21-native.cu",
+     "line": 601,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "terminal/tools/image/sdcpp_native/qi21-native.cu",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at terminal/tools/image/sdcpp_native/qi21-native.cu:601.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QI_QSPLIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp",
+     "line": 85,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp:85.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QI_TIMING",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp",
+     "line": 84,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at terminal/tools/image/sdcpp_native/qwen_image_2_1_native.hpp:84.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -76893,6 +79032,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 354,
+     "backend": "cuda-hip",
+     "fn": "raw"
+    },
+    {
      "file": "engine/sycl/src/prefill/prefill.cpp",
      "line": 3824,
      "backend": "sycl",
@@ -76942,6 +79087,12 @@
      "line": 5515,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 364,
+     "backend": "cuda-hip",
+     "fn": "raw"
     }
    ],
    "parse": "int",
@@ -80267,6 +82418,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/program/generate_env_config.hpp",
+     "line": 146,
+     "backend": "cuda-hip",
+     "fn": "STRATA_ENV_RAW"
+    },
+    {
      "file": "engine/sycl/src/program/generate.cpp",
      "line": 2189,
      "backend": "sycl",
@@ -80650,6 +82807,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/core/layer_pr18_gdn_moe.inl",
+     "line": 69,
+     "backend": "cuda-hip",
+     "fn": "pr18_env_flag_cached"
+    },
+    {
      "file": "engine/sycl/src/core/layer.cpp",
      "line": 460,
      "backend": "sycl",
@@ -80744,6 +82907,12 @@
      "line": 459,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/layer_pr18_gdn_moe.inl",
+     "line": 74,
+     "backend": "cuda-hip",
+     "fn": "pr18_env_flag_cached"
     },
     {
      "file": "engine/sycl/src/core/layer.cpp",
@@ -81229,6 +83398,678 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_RX7800XT_ADAPTIVE_SPEC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 198,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:198.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_D256_WMMA_FA",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+     "line": 215,
+     "backend": "hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp:215.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_DUAL_STREAM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/glimmer/glimmer_rx7800xt_guard.hpp",
+     "line": 139,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    },
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 164,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/glimmer/glimmer_rx7800xt_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/glimmer/glimmer_rx7800xt_guard.hpp:139.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_FRSPEC48K_MTP",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+     "line": 224,
+     "backend": "hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp:224.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_GDN_SPECLA_BOLE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+     "line": 233,
+     "backend": "hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp:233.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_GROUPED_WMMA_PREFILL",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+     "line": 242,
+     "backend": "hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp:242.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_HC_FUSION_SAMPLE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+     "line": 251,
+     "backend": "hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp:251.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_HOTSET",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 176,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:176.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_KV_PAGER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 187,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:187.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_LINUX_ROCM_KFD_FASTPATH",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+     "line": 260,
+     "backend": "hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp:260.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_MALL_DLC_MOE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+     "line": 269,
+     "backend": "hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp:269.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_NT_MALL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/glimmer/glimmer_rx7800xt_guard.hpp",
+     "line": 135,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    },
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 152,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/glimmer/glimmer_rx7800xt_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/glimmer/glimmer_rx7800xt_guard.hpp:135.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_OCTAVE_K3V4",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+     "line": 278,
+     "backend": "hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp:278.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_OS_TUNE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 146,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:146.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_PHOTON_KV",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 194,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:194.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_POOLED_QSA_INDEXER",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+     "line": 287,
+     "backend": "hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp:287.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_QSA_UDOT8_FA",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+     "line": 296,
+     "backend": "hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp:296.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_RDNA3_FA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 158,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:158.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_TRUSTKL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 181,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:181.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_TURBOQUANT_POLAR_QJL",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+     "line": 305,
+     "backend": "hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/kernels/rx7800xt_hip_optin_wiring.hpp:305.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_RX7800XT_WASTE_CUT",
    "backends": [
     "cuda-hip"
@@ -81258,6 +84099,39 @@
    "status": "research",
    "owner": "strata/core",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RX7800XT_ZEN5_COLD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+     "line": 170,
+     "backend": "cuda-hip",
+     "fn": "getenv_list"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/include/strata/common/rx7800xt_env_guard.hpp",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/include/strata/common/rx7800xt_env_guard.hpp:170.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -85871,6 +88745,12 @@
      "line": 10148,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate_env_config.hpp",
+     "line": 108,
+     "backend": "cuda-hip",
+     "fn": "STRATA_ENV_SET"
     }
    ],
    "parse": "flag",
@@ -85954,6 +88834,12 @@
      "line": 7173,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate_env_config.hpp",
+     "line": 157,
+     "backend": "cuda-hip",
+     "fn": "STRATA_ENV_RAW"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
@@ -87057,6 +89943,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 247,
+     "backend": "cuda-hip",
+     "fn": "raw"
+    },
+    {
      "file": "engine/sycl/src/prefill/prefill.cpp",
      "line": 503,
      "backend": "sycl",
@@ -87289,6 +90181,12 @@
      "line": 6201,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate_env_config.hpp",
+     "line": 128,
+     "backend": "cuda-hip",
+     "fn": "STRATA_ENV_RAW"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
@@ -87571,6 +90469,12 @@
      "line": 4974,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 234,
+     "backend": "cuda-hip",
+     "fn": "flag_default_on"
     }
    ],
    "parse": "int",
@@ -93324,6 +96228,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/prefill/prefill_env_config.hpp",
+     "line": 284,
+     "backend": "cuda-hip",
+     "fn": "flag_default_off"
+    },
+    {
      "file": "engine/src/program/generate.cpp",
      "line": 445,
      "backend": "hip",
@@ -95523,6 +98433,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/core/verify_helpers.inl",
+     "line": 218,
+     "backend": "cuda-hip",
+     "fn": "resolve_fusion_flag"
+    },
+    {
      "file": "engine/sycl/src/core/verify.cpp",
      "line": 133,
      "backend": "sycl",
@@ -96005,6 +98921,12 @@
      "line": 674,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/vhead_bitplane.cu",
+     "line": 1018,
+     "backend": "cuda-hip",
+     "fn": "cached_env_tristate"
     }
    ],
    "parse": "int",
@@ -96024,6 +98946,39 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "opt-in bitplane value-head kernel in engine/src/kernels/cuda/vhead_bitplane.cu:674 [alive strata-orphan-registry-20261229 audit: outside canonical CALL_RE; read at engine/src/kernels/cuda/vhead_bitplane.cu:1018 (return (cached_env_tristate(cache, \"STRATA_VHEAD_BITPLANE\") == 1 || vhead_bitplane_fast_enabled()) &&)]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VHEAD_BITPLANE_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/vhead_bitplane.cu",
+     "line": 1009,
+     "backend": "cuda-hip",
+     "fn": "cached_env_tristate"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "77565403cd",
+   "first_date": "2026-12-29",
+   "since": null,
+   "last_commit": "77565403cd",
+   "last_date": "2026-12-29",
+   "status": "research",
+   "owner": "engine/src/kernels/cuda/vhead_bitplane.cu",
+   "note": "[scanner-fix 20261229 audit] read via newly recognized canonical shape at engine/src/kernels/cuda/vhead_bitplane.cu:1009.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -97542,6 +100497,12 @@
      "line": 2734,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill_init.inl",
+     "line": 391,
+     "backend": "cuda-hip",
+     "fn": "flag_default_on"
     }
    ],
    "parse": "flag",

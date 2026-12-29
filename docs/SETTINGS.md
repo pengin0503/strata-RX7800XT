@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (736)
+## Switches you can turn on (737)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -360,6 +360,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_IQ_STAGE_GRID` | on / off | NVIDIA and AMD, Intel Arc | [GYRO.md](GYRO.md), [release-notes-0.2.2.md](release-notes-0.2.2.md), [README.md](bench-results/2026-10-04-community-rx-6800-windows/README.md) |
 | `STRATA_IQ_STAGE_TABLES` | on / off | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md) |
 | `STRATA_KFD_CHAT_CACHE_MIB` | on / off | NVIDIA and AMD | [KFD_RX7800XT.md](KFD_RX7800XT.md), [RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md](research/RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md), [2026-12-28-glimmer-engine-ports-design.md](superpowers/specs/2026-12-28-glimmer-engine-ports-design.md) |
+| `STRATA_KFD_COMPRESSED_ROLLBACK` | on / off | NVIDIA and AMD | - |
 | `STRATA_KFD_PF384` | on / off | NVIDIA and AMD | [RX7800XT_ROTG4_COOP_AND_LMHEAD_2GPU_DESIGN_2026_12_28.md](research/RX7800XT_ROTG4_COOP_AND_LMHEAD_2GPU_DESIGN_2026_12_28.md) |
 | `STRATA_KFD_ROTG4_FP16_BUDGET` | on / off | NVIDIA and AMD | [NEXT_ACTION.md](NEXT_ACTION.md) |
 | `STRATA_KQ_USE_DS_Y` | text | NVIDIA and AMD | [RX7800XT_MEASURED_LEDGER.md](RX7800XT_MEASURED_LEDGER.md), [NEXT_ACTION.md](NEXT_ACTION.md) |

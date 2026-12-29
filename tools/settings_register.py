@@ -8,7 +8,10 @@
     python tools/settings_register.py --docs      # write docs/SETTINGS.md from the register
 
 What counts as "the engine reads it": the name is the string literal argument of a ``getenv`` call or of one of the engine's env
-helpers (``env_on``, ``env_int``, ``pipe_dbg_env`` ...) in engine/src/, engine/include/, engine/metal/src/ or sycl/src/. Calls that write or remove a
+helpers (``env_on``, ``env_int``, ``pipe_dbg_env``, ``flag_default_on/off``, ``raw``, ``is_set``, ``resolve_fusion_flag``,
+``STRATA_ENV_RAW/SET/EQ1``, cache-first helpers ...) in engine/src/, engine/include/, engine/metal/src/, sycl/src/ or
+terminal/tools/image/sdcpp_native/; or one of the proven launcher read shapes of terminal/strata_control/hy4_flash.py,
+terminal/strata_cli/launch/cmd.py and terminal/strata_cli/launch/runner.py. Calls that write or remove a
 variable (``_putenv_s``, ``put_env``, ``set_env``, ``unset_env``) are not reads; they are listed as ``engine_sets``.
 
 Automatic fields (rebuilt on every run): backends, reads, parse, code_default, default_state, engine_sets, launch_sets, launch_reads,
@@ -36,8 +39,9 @@ ROOT = Path(__file__).resolve().parent.parent
 REGISTER = ROOT / "terminal" / "data" / "settings-register.json"
 SETTINGS_PAGE = "docs/SETTINGS.md"
 
-ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src")
+ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src", "terminal/tools/image/sdcpp_native")
 LAUNCH_PATHS = ("strata_control", "strata_cli", "terminal/setup.py", "app/host/server", "serve")
+LAUNCH_READ_FILES = ("terminal/strata_control/hy4_flash.py", "terminal/strata_cli/launch/cmd.py", "terminal/strata_cli/launch/runner.py")
 DOC_PATHS = ("docs", "README.md", "AGENTS.md")
 LAUNCH_EXT = (".py", ".mjs", ".js", ".cjs", ".ts")
 SKIP_PARTS = ("node_modules", "/tests/", "/test/", "__pycache__")
@@ -48,10 +52,34 @@ HAND_FIELDS = ("status", "owner", "note", "retire_after", "retired_in")
 NAME_RE = re.compile(r"STRATA_[A-Z0-9_]+")
 # a call whose first argument is the name literal: getenv, env_on, env_int, pipe_dbg_env, il_env_on, kva_env_flag ...
 CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
+# extended engine read shapes: name literal as the first argument of a non-env-named helper, an uppercase env macro
+# taking (fn, "NAME"), or the second argument of a cache-first helper (cache, "NAME", default).
+EXTRA_ENGINE_RES = (
+    re.compile(r'\b(?:[A-Za-z_]\w*::)*(?P<fn>flag_default_on|flag_default_off|raw|is_set|set)\s*\(\s*"(?P<name>STRATA_[A-Z0-9_]+)"'),
+    re.compile(r'\b(?:strata::core::)?(?P<fn>resolve_fusion_flag)\s*\(\s*"(?P<name>STRATA_[A-Z0-9_]+)"'),
+    re.compile(r'\b(?P<fn>STRATA_ENV_(?:RAW|SET|EQ1))\s*\(\s*\w+\s*,\s*"(?P<name>STRATA_[A-Z0-9_]+)"'),
+    re.compile(r'\b(?:[A-Za-z_]\w*::)*(?P<fn>env_flag_cached|env_present_cached|envn_cached|q36_placement_env_flag|'
+               r'pr18_env_flag_cached|iq_cached_env_eq1|cached_env_tristate|cached_bool)\s*\(\s*\w+\s*,\s*"(?P<name>STRATA_[A-Z0-9_]+)"'),
+    re.compile(r'\.(?P<fn>get)\s*\(\s*"(?P<name>STRATA_[A-Z0-9_]+)"'),
+)
+# proven launcher read shapes (Python): helper calls, config/dict reads, membership and indirect key assignment.
+PY_READ_RES = (
+    re.compile(r'(?<![\w.])(?P<fn>on|default)\s*\(\s*"(?P<name>STRATA_[A-Z0-9_]+)"'),
+    re.compile(r'(?:\bs\.extra|\benv|\bpreview\["env"\])\s*\.\s*get\s*\(\s*"(?P<name>STRATA_[A-Z0-9_]+)"'),
+    re.compile(r'"(?P<name>STRATA_[A-Z0-9_]+)"\s+in\s+(?:s\.extra|os\.environ|env)\b'),
+    re.compile(r'(?:environment\(\)|os\.environ)\s*\[\s*"(?P<name>STRATA_[A-Z0-9_]+)"'),
+    re.compile(r'\bkey\s*=\s*"(?P<name>STRATA_[A-Z0-9_]+)"'),
+)
+_STR_OR_COMMENT_RE = re.compile(r'//[^\n]*|/\*.*?\*/|#[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+# keep standalone STRATA_* name literals and bare identifier keys such as ["env"], blank all other literal text
+_LONE_NAME_LIT_RE = re.compile(r'["\'](?:STRATA_[A-Z0-9_]+|[A-Za-z_]\w*)["\']')
 WRITE_FN_RE = re.compile(r"put|set_env|unset|setenv")
 
-FLAG_FNS = {"env_on", "env_flag", "il_env_on", "kva_env_flag", "env_tri"}
-INT_FNS = {"env_int", "env_int_or", "kva_env_i64", "a_env", "env_count", "lanes_env"}
+FLAG_FNS = {"env_on", "env_flag", "il_env_on", "kva_env_flag", "env_tri", "flag_default_on", "flag_default_off",
+            "is_set", "raw", "set", "resolve_fusion_flag", "STRATA_ENV_RAW", "STRATA_ENV_SET", "STRATA_ENV_EQ1",
+            "env_flag_cached", "env_present_cached", "cached_bool", "q36_placement_env_flag", "pr18_env_flag_cached",
+            "iq_cached_env_eq1", "cached_env_tristate"}
+INT_FNS = {"env_int", "env_int_or", "kva_env_i64", "a_env", "env_count", "lanes_env", "envn_cached", "get"}
 FLOAT_FNS = {"env_num", "env_f"}
 
 HIP_MACROS = {"STRATA_USE_HIP", "__HIPCC__", "STRATA_HIP_GFX906", "FNX_HIP", "__HIP_PLATFORM_AMD__", "STRATA_HIPBLASLT_AVAILABLE",
@@ -85,6 +113,41 @@ def _read_lines(p: Path):
         return p.read_text(encoding="utf-8", errors="replace").split("\n")
     except OSError:
         return []
+
+
+def _mask_non_code(line: str) -> str:
+    """Blank comments and prose string literals; keep standalone "STRATA_*" literals and identifier keys intact."""
+    def repl(m):
+        s = m.group(0)
+        return s if (s[0] in "\"'" and _LONE_NAME_LIT_RE.fullmatch(s)) else " " * len(s)
+    return _STR_OR_COMMENT_RE.sub(repl, line)
+
+
+# a line that is only a list of name literals (optionally a range-for header): the names are iterated and
+# each fed to getenv by the loop body, e.g. for (const char* e : {"STRATA_A", "STRATA_B"}) getenv(e).
+_NAME_LIST_LINE_RE = re.compile(
+    r'^\s*(?:for\s*\([^)]*:\s*)?\{?\s*(?:"STRATA_[A-Z0-9_]+",?\s*)+\}?\)?\s*$')
+_NAME_LIT_RE = re.compile(r'"(STRATA_[A-Z0-9_]+)"')
+
+
+def extra_engine_names(line: str) -> list[tuple[str, str, int]]:
+    """[(name, fn, col)] for extended engine read shapes on one (already masked) source line."""
+    out = []
+    for rx in EXTRA_ENGINE_RES:
+        for m in rx.finditer(line):
+            out.append((m.group("name"), m.group("fn").split("::")[-1], m.start("fn")))
+    if _NAME_LIST_LINE_RE.match(line):
+        out.extend((m.group(1), "getenv_list", m.start(1)) for m in _NAME_LIT_RE.finditer(line))
+    return out
+
+
+def launcher_read_names(line: str, rel: str = "") -> list[str]:
+    """Names read by the proven launcher shapes on one (already masked) source line."""
+    names = [m.group("name") for rx in PY_READ_RES for m in rx.finditer(line)]
+    # a line that is only name literals inside a keys tuple (e.g. RUNTIME_KEYS) whose entries are read by loop.
+    if _NAME_LIST_LINE_RE.match(line):
+        names.extend(m.group(1) for m in _NAME_LIT_RE.finditer(line))
+    return names
 
 
 # ---------------------------------------------------------------- preprocessor reachability (CUDA / HIP / Metal)
@@ -268,10 +331,25 @@ def _analyze(lines, i, name, fn, col):
     argm = re.match(r'[^"]*"' + re.escape(name) + r'"\s*,\s*([^),;]+(?:\([^)]*\))?[^),;]*)\)', first)
     if short in FLAG_FNS or short in INT_FNS or short in FLOAT_FNS or short == "pipe_dbg_env":
         arg = argm.group(1).strip() if argm else None
+        if arg and "/*" in arg:
+            arg = re.sub(r"/\*.*?\*/", "", arg).strip() or None
         if short == "il_env_on":
             return "flag", "on", "set to 0 turns it off"
         if short in ("env_on", "env_flag"):
             return "flag", "off", "unset is off"
+        if short == "flag_default_on":
+            return "flag", "on", None
+        if short in ("flag_default_off", "is_set", "STRATA_ENV_SET", "env_present_cached",
+                     "STRATA_ENV_EQ1", "iq_cached_env_eq1"):
+            return "flag", "off", None
+        if short in ("raw", "STRATA_ENV_RAW", "set"):
+            return "string", None, None
+        if short in ("env_flag_cached", "cached_bool", "q36_placement_env_flag", "pr18_env_flag_cached",
+                     "resolve_fusion_flag"):
+            d = None if arg is None else ("on" if arg in ("true", "1") else "off" if arg in ("false", "0") else None)
+            return "flag", d, arg
+        if short == "cached_env_tristate":
+            return "flag", None, None
         if short == "kva_env_flag":
             d = None if arg is None else ("on" if arg in ("true", "1") else "off" if arg in ("false", "0") else None)
             return "flag", d, arg
@@ -355,7 +433,44 @@ def scan_engine():
                     "fn": fn.strip().rstrip("(").strip().split("::")[-1],
                     "parse": kind, "default_state": dstate, "code_default": dflt,
                 })
+            extra = extra_engine_names(_mask_non_code(l))
+            if extra:
+                if states is None:
+                    states = _pp_states(lines)
+                for name, fn, col in extra:
+                    kind, dstate, dflt = _analyze(lines, i, name, fn, col)
+                    reads[name].append({
+                        "file": rel, "line": i + 1,
+                        "backend": _backend_of(rel, states[i])[0],
+                        "fn": fn,
+                        "parse": kind, "default_state": dstate, "code_default": dflt,
+                    })
     return reads, sets
+
+
+# ---------------------------------------------------------------- proven launcher read shapes
+
+def scan_launcher_reads():
+    """Reads from the launcher shapes that are part of what the engine reads (Hy4-Flash launcher, launch CLI config)."""
+    reads = collections.defaultdict(list)
+    for rel in LAUNCH_READ_FILES:
+        lines = _read_lines(ROOT / rel)
+        in_doc = False
+        for i, l in enumerate(lines):
+            was_doc = in_doc
+            if l.count('"""') % 2 == 1:
+                in_doc = not in_doc
+            if "STRATA_" not in l or was_doc or l.lstrip().startswith("#"):
+                continue
+            names = launcher_read_names(_mask_non_code(l), rel)
+            # key = "NAME" is a read only when the following lines feed that key to .get / os.environ.
+            if names and re.search(r'\bkey\s*=\s*"STRATA_', l):
+                follow = "\n".join(lines[i + 1: i + 4])
+                if not (".get(key" in follow or "in os.environ" in follow):
+                    names = []
+            for nm in dict.fromkeys(names):
+                reads[nm].append({"file": rel, "line": i + 1})
+    return reads
 
 
 # ---------------------------------------------------------------- launch code
@@ -610,7 +725,7 @@ def render_page(entries):
 
 def engine_names() -> set[str]:
     reads, _ = scan_engine()
-    return set(reads)
+    return set(reads) | set(scan_launcher_reads())
 
 
 def _merge_parse(sites):
@@ -627,8 +742,11 @@ def _merge_parse(sites):
 
 def build(with_git=True):
     reads, esets = scan_engine()
-    names = set(reads)
+    launcher_reads = scan_launcher_reads()
+    names = set(reads) | set(launcher_reads)
     lsets, lreads, lnamed = scan_launch(names)
+    for nm, sites in launcher_reads.items():
+        lreads[nm].extend(sites)
     edefs = scan_engine_defaults(names)
     docs = scan_docs(names)
     git = scan_git(names) if with_git else {}

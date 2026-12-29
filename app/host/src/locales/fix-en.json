@@ -77,5 +77,6 @@
   "fx88": "Memory unknown",
   "fx89": "Total VRAM",
   "fx90": "Optional local preference feedback and KLD-gated adapter status. Off by default.",
-  "fx91": "Local RLHF (opt-in)"
+  "fx91": "Local RLHF (opt-in)",
+  "fx92": "Chat only mode does not summarize older messages. Start a new chat or switch to an assistant mode."
 }

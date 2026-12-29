@@ -69,6 +69,7 @@ export interface ComposerProps {
 export interface MessageViewProps {
   message: ChatMessage;
   isLast: boolean;
+  chatMode?: string;
   onEditPrompt: (text: string) => void;
   onPreview: (a: PreviewArtifact) => void;
   onClosePreview: (id: string) => void;

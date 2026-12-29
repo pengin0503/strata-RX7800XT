@@ -39,6 +39,18 @@ test('a conversation that no longer fits offers "Summarize and continue" and "St
   assert.deepEqual(calls, [['summarize'], ['new-chat']]);
 });
 
+test('chat-only mode cannot summarize, so an overflow offers only a new chat or switching mode', () => {
+  const r = recovery.contextRecovery('CONTEXT_WINDOW_EXCEEDED', 'chat');
+  assert.equal(r.action, 'Start a new chat');
+  assert.equal(r.secondary, undefined, 'no summarize button in chat-only mode');
+  assert.match(r.next, /Chat only mode does not summarize older messages/);
+  calls.length = 0;
+  r.onRetry();
+  assert.deepEqual(calls, [['new-chat']]);
+  const agent = recovery.contextRecovery('CONTEXT_WINDOW_EXCEEDED', 'manual');
+  assert.equal(agent.action, 'Summarize and continue');
+});
+
 test('a message that is too large offers the two ways that fit: a file the assistant reads in parts, or a shortened preview', () => {
   const r = recovery.contextRecovery('CONTEXT_MESSAGE_TOO_LARGE');
   assert.equal(r.action, 'Attach as a file');
@@ -59,10 +71,21 @@ test('any other error keeps the card as it was: one sentence, no buttons of ours
 
 test('the chat shows the error card with Details and the recovery buttons, and the card can hold a second button', () => {
   const chat = read('../src/screens/Chat.tsx');
-  assert.match(chat, /<ErrorNotice message=\{m\.error\} detail=\{m\.errorDetail\} \{\.\.\.contextRecovery\(m\.errorCode\)\}\/>/);
+  assert.match(chat, /<ErrorNotice message=\{m\.error\} detail=\{m\.errorDetail\} \{\.\.\.contextRecovery\(m\.errorCode, chatMode\)\}\/>/);
   const ui = read('../src/components/ui.tsx');
   assert.match(ui, /secondary\?: \{ label: string; onClick: \(\) => void \}/);
   assert.match(ui, /<Btn size="sm" variant="ghost" onClick=\{secondary\.onClick\}>/);
+});
+
+test('the chat-only recovery sentence is in all ten locale catalogs with the fx92 key', () => {
+  const en = JSON.parse(read('../src/locales/fix-en.json'));
+  const id = Object.keys(en).find(k => en[k] === 'Chat only mode does not summarize older messages. Start a new chat or switch to an assistant mode.');
+  assert.equal(id, 'fx92');
+  for (const l of ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) {
+    const catalog = JSON.parse(read(`../src/locales/fix-${l}.json`));
+    assert.ok(typeof catalog.fx92 === 'string' && catalog.fx92.trim(), `fx92 must be translated in ${l}`);
+    if (l !== 'en') assert.notEqual(catalog.fx92, en.fx92, `fx92 must be translated in ${l}`);
+  }
 });
 
 test('the store keeps the code and the engine\'s text of an error, shows a sentence the host wrote in the person\'s language, and follows the context live', () => {

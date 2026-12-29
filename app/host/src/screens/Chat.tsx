@@ -79,6 +79,7 @@ export function ChatScreen() {
   const wantedId = location.param ?? activeId;
   const session: Session | null = useStore(s => s.sessions.find(x => x.id === wantedId) ?? s.sessions[0] ?? null);
   const library = useStore(s => s.library);
+  const chatMode = session?.preferences?.mode ?? useStore(s => s.chatDefaults.mode);
   const streaming = useStore(s => s.streaming);
   const whileBusy = useStore(s => s.whileBusy);
   const numberQuotes = useStore(s => s.numberQuotes);
@@ -522,7 +523,7 @@ export function ChatScreen() {
             {tr(messageCount === 0 ? (session.statsAvailable === false ? <p className="small muted">{tr("Editing from an earlier message. Update the prompt below.")}</p> :
               <UsageDashboard loaded={!!loaded} onPickPrompt={text => { composerRef.current?.setDraft(text); scheduleFocus(() => textarea.current?.focus()); }} />) : ((session.messages ?? []).map((m, i) => {
               const tsRun = m.timeSkipId ? timeSkipById.get(m.timeSkipId) : undefined;
-              return (<Message key={m.id} message={m} isLast={i === messageCount - 1} onEditPrompt={messageHandlers.onEditPrompt} onPreview={messageHandlers.onPreview} onClosePreview={messageHandlers.onClosePreview} onOpenTimeSkip={messageHandlers.onOpenTimeSkip} timeSkipDone={!!tsRun?.completedAt} timeSkipReal={!!tsRun?.job} timeSkipRun={tsRun} onOpenLink={messageHandlers.onOpenLink} onOpenFile={messageHandlers.onOpenFile} onOpenFolder={messageHandlers.onOpenFolder} onRequestBranch={messageHandlers.onRequestBranch} />);
+              return (<Message key={m.id} message={m} isLast={i === messageCount - 1} chatMode={chatMode} onEditPrompt={messageHandlers.onEditPrompt} onPreview={messageHandlers.onPreview} onClosePreview={messageHandlers.onClosePreview} onOpenTimeSkip={messageHandlers.onOpenTimeSkip} timeSkipDone={!!tsRun?.completedAt} timeSkipReal={!!tsRun?.job} timeSkipRun={tsRun} onOpenLink={messageHandlers.onOpenLink} onOpenFile={messageHandlers.onOpenFile} onOpenFolder={messageHandlers.onOpenFolder} onRequestBranch={messageHandlers.onRequestBranch} />);
             })))}
             <QueuedMessages chatId={session.id} />
           </div>
@@ -706,7 +707,7 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
 
 const Message = memo(MessageView);
 
-function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePreview, onOpenLink, onOpenFile, onOpenFolder, onRequestBranch, onOpenTimeSkip, timeSkipDone, timeSkipReal, timeSkipRun }: MessageViewProps) {
+function MessageView({ message: m, isLast, chatMode, onEditPrompt, onPreview, onClosePreview, onOpenLink, onOpenFile, onOpenFolder, onRequestBranch, onOpenTimeSkip, timeSkipDone, timeSkipReal, timeSkipRun }: MessageViewProps) {
   useStore(s => s.language);
   const streaming = useStore(s => s.streaming);
   const activeSession = useStore(s => s.activeSession);
@@ -760,7 +761,7 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
 
       {tr(!(m.timeSkipId && timeSkipReal && !timeSkipDone) && (safeContent || m.error || (!stageSummary && !m.reasoning && hasMeaningfulWorkSteps(workLog?.steps)) || !m.streaming || !liveStatus || !!m.drafts?.length) ? <div className="st-bubble">
         {tr(planCard ? <PlanCard chatId={activeSession} planId={m.planId!} /> : null)}
-        {tr(m.error ? (<ErrorNotice message={m.error} detail={m.errorDetail} {...contextRecovery(m.errorCode)}/>) : null)}
+        {tr(m.error ? (<ErrorNotice message={m.error} detail={m.errorDetail} {...contextRecovery(m.errorCode, chatMode)}/>) : null)}
         {tr(!stageSummary && !m.reasoning && workLog && hasMeaningfulWorkSteps(workLog.steps) ? <details className="activity-history"><WorkLogBody workLog={workLog} streaming={!!m.streaming} /></details> : null)}
         {tr(grouped && !planCard && !m.timeSkipId ? <AssistantGroupedBlocks message={m} activeSession={activeSession} onOpenLink={onOpenLink} onPreview={onPreview} onClosePreview={onClosePreview} onOpenFile={handleOpenFile} onOpenFolder={onOpenFolder} /> : null)}
         {tr(safeContent && !planCard && !grouped ? (<Markdown text={m.timeSkipId && !timeSkipReal ? hostLive ? tr('This was a sample run made while the app could not reach its host.') : timeSkipDone ? tr('The result is ready. Switch between Original and Updated, or compare them side by side. This example uses sample outputs and simulated checks.') : tr('Revising the saved draft. Follow the result in the sidebar. This example uses sample outputs and simulated checks.') : safeContent} onOpenLink={onOpenLink} imageSession={activeSession} previewId={m.id} onPreview={onPreview} onClosePreview={onClosePreview} onOpenFile={handleOpenFile} onOpenFolder={onOpenFolder} />) : !m.error && m.streaming && !liveStatus ? <TypingIndicator /> : null)}

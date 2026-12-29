@@ -77,5 +77,6 @@
   "fx88": "Capacité mémoire inconnue",
   "fx89": "VRAM totale",
   "fx90": "Enregistrez vos préférences de réponse en local et consultez l’état de l’adaptateur selon le seuil de KLD. Désactivé par défaut.",
-  "fx91": "RLHF local (facultatif)"
+  "fx91": "RLHF local (facultatif)",
+  "fx92": "Le mode Chat uniquement ne résume pas les messages plus anciens. Démarrez une nouvelle discussion ou passez en mode assistant."
 }

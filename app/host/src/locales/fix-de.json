@@ -77,5 +77,6 @@
   "fx88": "Speichergröße unbekannt",
   "fx89": "VRAM gesamt",
   "fx90": "Lokales Feedback zu bevorzugten Antworten und Adapterstatus anhand des KLD-Grenzwerts. Standardmäßig deaktiviert.",
-  "fx91": "Lokales RLHF (optional)"
+  "fx91": "Lokales RLHF (optional)",
+  "fx92": "Im Modus „Nur Chat“ werden ältere Nachrichten nicht zusammengefasst. Starten Sie einen neuen Chat oder wechseln Sie in einen Assistentenmodus."
 }

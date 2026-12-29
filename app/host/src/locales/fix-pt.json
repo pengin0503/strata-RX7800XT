@@ -77,5 +77,6 @@
   "fx88": "Capacidade de memória desconhecida",
   "fx89": "VRAM total",
   "fx90": "Permite registrar preferências de resposta localmente e consultar o estado do adaptador com base no limite de KLD. Desativado por padrão.",
-  "fx91": "RLHF local (opcional)"
+  "fx91": "RLHF local (opcional)",
+  "fx92": "O modo Somente chat não resume mensagens anteriores. Inicie um novo chat ou mude para um modo de assistente."
 }

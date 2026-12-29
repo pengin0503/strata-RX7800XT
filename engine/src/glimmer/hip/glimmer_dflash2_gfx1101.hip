@@ -9293,7 +9293,7 @@ void launch_gemm_wmma_q4k_fused_gate_up_silu(
     const uint8_t* d_w_gate_q4k, const uint8_t* d_w_up_q4k,
     const uint16_t* d_x_f16, uint16_t* d_out_f16,
     int M, int N, int K, hipStream_t stream, bool repacked16) {
-  static const bool s_gu_direct_a = read_env_bool("STRATA_GLIMMER_DF2_GU_DIRECT_A", true);
+  static const bool s_gu_direct_a = read_env_bool("STRATA_GLIMMER_DF2_GU_DIRECT_A", false);
   static const bool s_q4k_nt_stagger = read_env_bool("STRATA_GLIMMER_Q4K_NT_STAGGER", false);
   if (s_gu_direct_a && M > 0 && M <= 16 && (K & 255) == 0) {
     dim3 grid((N + 63) / 64, 1);
@@ -9473,7 +9473,7 @@ void launch_rmsnorm_batched_f16_i8(
     float* d_out_f32, uint16_t* d_out_f16,
     int8_t* d_out_q8, float* d_out_scale,
     int M, int H, float eps, hipStream_t stream) {
-  static const bool s_norm_i8_vec4 = read_env_bool("STRATA_GLIMMER_NORM_I8_VEC4", true);
+  static const bool s_norm_i8_vec4 = read_env_bool("STRATA_GLIMMER_NORM_I8_VEC4", false);
   if (s_norm_i8_vec4 && (H & 31) == 0) {
     rmsnorm_batched_f16_i8_vec4_kernel<<<M, 256, 0, stream>>>(
         d_in, d_w, d_out_f32, d_out_f16, d_out_q8, d_out_scale, M, H, eps);
@@ -9488,7 +9488,7 @@ void launch_post_norm_res_next_norm_batched_f16_i8(
     float* d_norm_f32, uint16_t* d_norm_f16,
     int8_t* d_norm_q8, float* d_norm_scale,
     int M, int H, float eps_post, float eps_next, hipStream_t stream) {
-  static const bool s_norm_i8_vec4 = read_env_bool("STRATA_GLIMMER_NORM_I8_VEC4", true);
+  static const bool s_norm_i8_vec4 = read_env_bool("STRATA_GLIMMER_NORM_I8_VEC4", false);
   if (M <= 0 || H <= 0) return;
   if (s_norm_i8_vec4 && (H & 31) == 0) {
     if (H <= 8160) {
@@ -9664,7 +9664,7 @@ void launch_gqa_attn_flash2_q8_prefill_splitk(
   const auto [d_part_o, d_part_m, d_part_l] = SplitScratch(d_scratch_540k);
 
   static const bool s_single_launch =
-      read_env_bool("STRATA_GLIMMER_SPLITK_SINGLE_LAUNCH", true);
+      read_env_bool("STRATA_GLIMMER_SPLITK_SINGLE_LAUNCH", false);
   dim3 grid_p1(8, 1, kSplits);
   if (s_single_launch && d_tickets != nullptr) {
     gqa_attn_flash2_q8_verify_splitk_single_launch_kernel<kSplits><<<grid_p1, 128, 0, stream>>>(
@@ -9743,7 +9743,7 @@ void launch_gqa_attn_flash2_q4_prefill_splitk(
   const auto [d_part_o, d_part_m, d_part_l] = SplitScratch(d_scratch_540k);
 
   static const bool s_single_launch =
-      read_env_bool("STRATA_GLIMMER_SPLITK_SINGLE_LAUNCH", true);
+      read_env_bool("STRATA_GLIMMER_SPLITK_SINGLE_LAUNCH", false);
   dim3 grid_p1(8, 1, kSplits);
   if (s_single_launch && d_tickets != nullptr) {
     gqa_attn_flash2_q4_verify_splitk_single_launch_kernel<kSplits><<<grid_p1, 128, 0, stream>>>(
@@ -11387,7 +11387,7 @@ void launch_df2_bidir_attn_gqa4(
     const uint16_t* d_k_ring, const uint16_t* d_v_ring,
     uint16_t* d_out_f16, int M, int ctx_len, int swa_window, int kv_cap, hipStream_t stream,
     const int32_t* d_ctx_len_ptr, void* split_scratch) {
-  static const bool s_df2_attn_flash2 = read_env_bool("STRATA_GLIMMER_DF2_ATTN_FLASH2", true);
+  static const bool s_df2_attn_flash2 = read_env_bool("STRATA_GLIMMER_DF2_ATTN_FLASH2", false);
   if (s_df2_attn_flash2 && M > 0 && kv_cap > 0) {
     static const bool split = read_env_bool("STRATA_GLIMMER_DF2_ATTN_SPLITK", true);
     if (split && split_scratch && M <= 16 && (d_ctx_len_ptr || ctx_len >= 512)) {
@@ -11424,7 +11424,7 @@ void launch_df2_topk16_and_select(
     // Reject unsupported vocab size cleanly without touching HIP state / capture stream.
     throw std::invalid_argument("launch_df2_topk16_and_select: V exceeds 64 * 4096 = 262144");
   }
-  static const bool s_topk_vec4 = read_env_bool("STRATA_GLIMMER_DF2_TOPK_VEC4", true);
+  static const bool s_topk_vec4 = read_env_bool("STRATA_GLIMMER_DF2_TOPK_VEC4", false);
   const bool use_vec4 = s_topk_vec4 && ((reinterpret_cast<uintptr_t>(d_logits) & 15u) == 0);
   const dim3 part_grid(M_slots, kTopKParts);
   if (use_vec4) {
@@ -11841,7 +11841,7 @@ __device__ __forceinline__ void stage_iq3_signed_grid(void* dst, int tid) {
 // Eliminates 16 KiB per-CTA LDS grid copy (21,248 B -> 4,864 B LDS/CTA, >526 MiB/round saved).
 static inline bool glimmer_iq3_i8_grid_const_enabled() {
   static const bool s_grid_const =
-      read_env_bool("STRATA_GLIMMER_IQ3_I8_GRID_CONST", true);
+      read_env_bool("STRATA_GLIMMER_IQ3_I8_GRID_CONST", false);
   return s_grid_const;
 }
 

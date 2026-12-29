@@ -7,8 +7,30 @@
 #include <array>
 #include <cmath>
 #include <istream>
+#include <sstream>
 
 namespace strata::kfd::nano {
+
+// A probe allocates a small working set, not a full model. Require at
+// least 1 GiB of host headroom and an OS with no swap devices enabled.
+inline void check_probe_memory(std::istream& info) {
+    std::string line;
+    bool available = false, no_swap = false;
+    while (std::getline(info,line)) {
+        std::istringstream row(line);
+        std::string key, unit;
+        uint64_t kib{};
+        if (!(row >> key >> kib >> unit) || unit != "kB") continue;
+        if (key == "MemAvailable:") available = kib >= (1ull<<20);
+        if (key == "SwapTotal:") no_swap = kib == 0;
+    }
+    if (!available || !no_swap)
+        throw std::runtime_error("Board probe requires SwapTotal=0 and MemAvailable >= 1 GiB");
+}
+
+inline bool valid_rtx_capacity(uint64_t total) {
+    return total >= (11ull<<30) && total <= (12ull<<30);
+}
 
 using Input = std::array<uint16_t, 768>;
 using Hidden = std::array<float, 4096>;

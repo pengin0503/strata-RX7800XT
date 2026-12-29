@@ -2,6 +2,7 @@
 #pragma once
 
 #include "nano_range.hpp"
+#include "nano_expert.hpp"
 #include "ncx_gguf_prior.hpp"
 #include "../nemochonk/nemochonk_gguf_upstream_schema.hpp"
 
@@ -21,6 +22,88 @@ static_assert(ncx::kNemoChonkPriorExperts == 512);
 
 enum Tier : unsigned { Rx, Rtx, Ram };
 using Bytes = std::array<uint64_t,3>;
+
+inline constexpr Bytes default_weight_caps{13312ull<<20,10752ull<<20,26624ull<<20};
+
+inline bool matches_shape(std::span<const uint64_t> dims, std::initializer_list<uint64_t> expected) {
+    if (dims.size() < expected.size() || !std::equal(expected.begin(),expected.end(),dims.begin())) return false;
+    return std::ranges::all_of(dims.subspan(expected.size()),[](auto d){ return d == 1; });
+}
+
+inline void validate_model(const nemochonk::GgufReader& reader) {
+    using namespace nemochonk;
+    UpstreamValidationOptions opt;
+    opt.require_all_metadata_keys=false; // community files omit SSM defaults and a separate MTP
+    const auto check = validate_upstream_nemochonk_gguf(reader,opt);
+    if (!check.valid) throw std::runtime_error(check.errors.front());
+    if (reader.get_u64(kKeyBlockCount)!=40 || reader.get_u64(kKeyExpertCount)!=512 ||
+        reader.get_u64(kKeyExpertUsedCount)!=10 || reader.get_u64(kKeyMoeLatentSize)!=768 ||
+        reader.get_u64("nemochonk.embedding_length")!=3072 || check.has_any_blk40_tensor)
+        throw std::runtime_error("expected Nano 95B 40-block text GGUF without embedded MTP");
+    // GGUF dimensions run from the innermost axis outwards. Unsloth pads
+    // to four axes, whereas GSQ omits the trailing singleton dimensions.
+    auto check_shape = [&](const std::string& name, std::initializer_list<uint64_t> dims) {
+        const auto* t = reader.find_tensor(name);
+        if (!t || !matches_shape(t->dims,dims)) throw std::runtime_error("missing or misshaped tensor: " + name);
+    };
+    check_shape("token_embd.weight",{3072,262144});
+    check_shape("output.weight",{3072,262144});
+    check_shape("output_norm.weight",{3072});
+    check_shape("hc_head_read.weight",{3});
+    for (const auto& block : fold_hybrid_pattern_to_upstream_blocks().blocks) {
+        const auto require = [&](const char* key, std::initializer_list<uint64_t> dims) {
+            check_shape(make_upstream_block_tensor_name(block.block_id,key),dims);
+        };
+        require("hc_attn_read.weight",{3});
+        require("hc_attn_write.weight",{3});
+        require("hc_attn_mix.weight",{3,3});
+        require("attn_norm.weight",{3072});
+        if (block.is_gdp()) {
+            require("attn_q.weight",{3072,3072});
+            require("attn_k.weight",{3072,9216});
+            require("attn_v.weight",{3072,4608});
+            require("attn_gate.weight",{3072,1536});
+            require("attn_output.weight",{1536,3072});
+            require("ssm_a.weight",{24});
+            require("ssm_alpha.weight",{3072,24});
+            require("ssm_beta.weight",{3072,72});
+            require("ssm_conv1d.weight",{4,16896});
+            require("ssm_dt.bias",{24});
+            require("ssm_norm.weight",{1536});
+        } else {
+            require("attn_q.weight",{3072,4096});
+            require("attn_k.weight",{3072,256});
+            require("attn_v.weight",{3072,256});
+            require("attn_output.weight",{4096,3072});
+            require("indexer.attn_k.weight",{3072,128});
+            require("indexer.attn_q_b.weight",{3072,512});
+            require("indexer.k_norm.bias",{128});
+            require("indexer.k_norm.weight",{128});
+            require("indexer.proj.weight",{3072,4});
+            require("indexer.q_norm.bias",{3072});
+            require("indexer.q_norm.weight",{3072});
+        }
+        if (!block.has_ffn()) continue;
+        require("hc_ffn_mix.weight",{3,3});
+        require("hc_ffn_read.weight",{3});
+        require("hc_ffn_write.weight",{3});
+        require("ffn_norm.weight",{3072});
+        if (block.is_dense()) {
+            require("ffn_up.weight",{3072,12288});
+            require("ffn_down.weight",{12288,3072});
+        } else {
+            require("ffn_gate_inp.weight",{3072,512});
+            require("ffn_latent_down.weight",{3072,768});
+            require("ffn_latent_up.weight",{768,3072});
+            require("ffn_pre_exp_norm.weight",{3072});
+            require("ffn_routed_norm.weight",{768});
+            require("ffn_up_shexp.weight",{3072,4096});
+            require("ffn_down_shexp.weight",{4096,3072});
+            require("exp_probs_b.bias",{512});
+            require("hc_moe_read.weight",{3});
+        }
+    }
+}
 
 inline uint64_t budget(uint64_t cap, uint64_t reserved) {
     if (reserved > cap) throw std::runtime_error("runtime reservation exceeds capacity");
@@ -93,6 +176,9 @@ inline Plan place(std::span<const nemochonk::GgufParsedTensor> tensors, Bytes ca
     out.pairs.reserve(28 * 512);
     for (const auto& [up,down] : banks) {
         if (!up || !down) throw std::runtime_error("incomplete Nano expert directory");
+        for (auto* t : {up,down})
+            if (!block_bytes(t->ggml_type_id))
+                throw std::runtime_error("unsupported expert kernel: " + t->name + " " + t->codec_name);
         for (unsigned id=0; id<512; ++id)
             out.pairs.push_back({expert_range(*up,id,true), expert_range(*down,id,false)});
     }

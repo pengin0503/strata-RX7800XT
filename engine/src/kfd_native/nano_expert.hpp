@@ -124,7 +124,12 @@ NANO_INLINE Group decode(const unsigned char* block, unsigned type, unsigned lan
 
 // ncx_kernels.cu::act_relu2, Niko1221/Strata 464a7bde8c67caf98a65a971fa8bc9856720941c
 NANO_INLINE float activate(float x) {
-    if (!(x > 0.f)) return 0.f;
+#if defined(__CUDACC__)
+    if (!isfinite(x)) return x;
+#else
+    if (!__builtin_isfinite(x)) return x;
+#endif
+    if (x <= 0.f) return 0.f;
     const float z = x / 16.f;
 #if !defined(__CUDACC__)
     // Avoid cancellation in (1-exp(-2z))/(1+exp(-2z)) close to zero.
@@ -178,19 +183,21 @@ NANO_INLINE float dot_lane(Args args, unsigned row, unsigned lane) {
 // Host verification only. Match the wave reduction tree, with libm as an
 // independent activation oracle for the freestanding AMD implementation.
 template<bool Up>
-inline void reference_gemv(Args args) {
+inline bool reference_gemv(Args args) {
     for (unsigned row = 0; row < (Up ? 4096 : 768); ++row) {
         float partial[32];
         for (unsigned i = 0; i < 32; ++i) partial[i] = dot_lane<Up>(args, row, i);
         for (unsigned step = 16; step; step /= 2)
             for (unsigned i = 0; i < step; ++i) partial[i] += partial[i+step];
         float v = partial[0];
+        if (!std::isfinite(v)) return false;
         if constexpr (Up) {
             const float r = v > 0 ? 16.f * std::tanh(v / 16.f) : 0.f;
             v = r*r;
         }
         args.output[row] = v;
     }
+    return true;
 }
 
 inline bool reference(const Args& up, const Args& down) {
@@ -199,9 +206,7 @@ inline bool reference(const Args& up, const Args& down) {
     };
     if (!valid(up) || !valid(down) || down.input != up.output || down.output == up.output)
         return false;
-    reference_gemv<true>(up);
-    reference_gemv<false>(down);
-    return true;
+    return reference_gemv<true>(up) && reference_gemv<false>(down);
 }
 #endif
 } // namespace strata::kfd::nano

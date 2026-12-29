@@ -54,44 +54,6 @@ Options parse(int argc, char** argv) {
     return o;
 }
 
-void validate(const GgufReader& reader) {
-    UpstreamValidationOptions opt;
-    opt.require_all_metadata_keys=false; // community files omit SSM defaults and a separate MTP
-    const auto check = validate_upstream_nemochonk_gguf(reader,opt);
-    if (!check.valid) throw std::runtime_error(check.errors.front());
-    if (reader.get_u64(kKeyBlockCount)!=40 || reader.get_u64(kKeyExpertCount)!=512 ||
-        reader.get_u64(kKeyExpertUsedCount)!=10 || reader.get_u64(kKeyMoeLatentSize)!=768 ||
-        reader.get_u64("nemochonk.embedding_length")!=3072 || check.has_any_blk40_tensor)
-        throw std::runtime_error("expected Nano 95B 40-block text GGUF without embedded MTP");
-    for (const auto* name : {"token_embd.weight","output.weight","output_norm.weight","hc_head_read.weight"})
-        if (!reader.find_tensor(name)) throw std::runtime_error(std::string("missing tensor: ")+name);
-    for (const auto& block : fold_hybrid_pattern_to_upstream_blocks().blocks) {
-        const auto require = [&](const char* key) {
-            auto name = make_upstream_block_tensor_name(block.block_id,key);
-            if (!reader.find_tensor(name)) throw std::runtime_error("missing tensor: "+name);
-        };
-        for (auto key : {"attn_norm.weight","attn_q.weight","attn_k.weight","attn_v.weight","attn_output.weight",
-                         "hc_attn_read.weight","hc_attn_write.weight","hc_attn_mix.weight"}) require(key);
-        if (block.is_gdp()) {
-            for (auto key : {"ssm_a.weight","ssm_alpha.weight","ssm_beta.weight","ssm_conv1d.weight",
-                             "ssm_dt.bias","ssm_norm.weight","attn_gate.weight"}) require(key);
-        } else {
-            for (auto key : {"indexer.attn_k.weight","indexer.attn_q_b.weight","indexer.k_norm.bias",
-                             "indexer.k_norm.weight","indexer.proj.weight","indexer.q_norm.bias","indexer.q_norm.weight"}) require(key);
-        }
-        if (!block.has_ffn()) continue;
-        for (auto key : {"hc_ffn_mix.weight","hc_ffn_read.weight","hc_ffn_write.weight","ffn_norm.weight"}) require(key);
-        if (block.is_dense()) {
-            require("ffn_up.weight");
-            require("ffn_down.weight");
-        } else {
-            for (auto key : {"ffn_gate_inp.weight","ffn_latent_down.weight","ffn_latent_up.weight",
-                             "ffn_pre_exp_norm.weight","ffn_routed_norm.weight","ffn_up_shexp.weight",
-                             "ffn_down_shexp.weight","exp_probs_b.bias","hc_moe_read.weight"}) require(key);
-        }
-    }
-}
-
 // Independent scalar dequantization and FP64 accumulation validate the wave
 // reference against real GGUF bytes. This deliberately does not time GPU work.
 template<size_t N, size_t M>
@@ -153,7 +115,7 @@ int main(int argc, char** argv) try {
     GgufReader reader;
     std::string err;
     if (!reader.open_and_parse(o.path,&err)) throw std::runtime_error(err);
-    validate(reader);
+    validate_model(reader);
     Bytes caps{};
     for (size_t i=0;i<3;++i) caps[i]=budget(o.caps[i],o.reserve[i])*MiB;
     auto plan=place(reader.tensors(),caps);

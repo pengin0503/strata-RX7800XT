@@ -11,6 +11,9 @@ template<class F> void rejects(F f) {
 }
 
 int main() {
+    assert(matches_shape(std::array<uint64_t,4>{3072,262144,1,1},{3072,262144}));
+    assert(!matches_shape(std::array<uint64_t,2>{3072,1},{3072,262144}));
+    assert(!matches_shape(std::array<uint64_t,3>{3072,512,2},{3072,512}));
     std::vector<GgufParsedTensor> tensors;
     uint64_t pos = 1024;
     for (auto b : kCanonicalUpstreamMoeBlockIds) {
@@ -97,6 +100,9 @@ int main() {
     tensors.push_back(tensors.front());
     rejects([&] { place(tensors, {total*2,0,0}); });
     tensors.pop_back();
+    tensors.back().ggml_type_id=11; // Q3_K has same byte length as IQ3_S
+    rejects([&] { place(tensors, {total,0,0}); });
+    tensors.back().ggml_type_id=21;
     tensors.back().byte_size--;
     rejects([&] { place(tensors, {total,0,0}); });
     tensors.pop_back();

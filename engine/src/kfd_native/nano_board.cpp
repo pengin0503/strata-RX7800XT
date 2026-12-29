@@ -243,7 +243,7 @@ Batch run_rtx(const Fixtures& data, std::span<const unsigned> ranks, const std::
         cu.call<size_t*, size_t*>("cuMemGetInfo_v2", &free, &total);
         constexpr size_t cap = 11ull << 30;
         const size_t required = f.up.size() + f.down.size() + sizeof(Input) + sizeof(Hidden) + sizeof(Output);
-        if (required > free || total - free > cap - required)
+        if (!valid_rtx_capacity(total) || required > free || total - free > cap - required)
             throw std::runtime_error("RTX expert exceeds available memory or 11 GiB cap");
 
         auto upload = [&](const void* src, size_t size) {
@@ -285,11 +285,14 @@ bool report(const char* device, const Output& expected, const Output& actual) {
 
 int main(int argc, char** argv) try {
     auto options = parse(argc, argv);
+    std::ifstream meminfo("/proc/meminfo");
+    check_probe_memory(meminfo);
     strata::nemochonk::GgufReader reader;
     std::string error;
     if (!reader.open_and_parse(options.model, &error)) throw std::runtime_error(error);
-    if (reader.get_string("general.architecture") != "nemochonk" || reader.get_u64("nemochonk.block_count") != 40)
-        throw std::runtime_error("Expected Nano 40-block GGUF");
+    validate_model(reader);
+    const auto plan = place(reader.tensors(),default_weight_caps);
+    (void)plan.at(options.block, options.expert);
     Fixtures data{};
     if (options.top10) {
         for (unsigned k=0; k<10; ++k) {
@@ -315,7 +318,6 @@ int main(int argc, char** argv) try {
 
     // Exercise actual cross-device selection with a fixed router fixture.
     // Only the selected weights are loaded. The RX reads them via coherent GTT.
-    const auto plan = place(reader.tensors(),{13312ull<<20,10752ull<<20,26624ull<<20});
     const std::array<uint32_t,10> ids{0,1,2,3,4,5,6,7,8,9};
     const auto jobs = route(plan,options.block,ids);
     std::vector<unsigned> local, remote;

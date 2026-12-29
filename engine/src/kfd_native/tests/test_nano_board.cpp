@@ -66,6 +66,15 @@ int main(int argc, char** argv) {
     rejects([&] { read_slice(payload, {3, 4, 18}); });
     rejects([&] { read_slice(payload, {0, UINT64_MAX, 18}); });
 
+    assert(valid_rtx_capacity(12ull<<30));
+    assert(!valid_rtx_capacity(8ull<<30));
+    std::istringstream valid("MemAvailable: 3000000 kB\nSwapTotal: 0 kB\n");
+    check_probe_memory(valid);
+    for (auto text : {"MemAvailable: 3000000 kB\nSwapTotal: 1 kB\n",
+                      "MemAvailable: 3000000 kB\n", "MemAvailable: 2 kB\nSwapTotal: 0 kB\n"}) {
+        std::istringstream bad(text);
+        rejects([&] { check_probe_memory(bad); });
+    }
     uint32_t fence = 17;
     check_fence(&fence, 17, 1);
     rejects([&] { check_fence(&fence, 18, 1); }); // timeout

@@ -21,7 +21,7 @@ static void check_blocks(unsigned type) {
     assert(block_bytes(type) == bytes);
     std::vector<unsigned char> block(bytes);
     for (unsigned i = 0; i < 128; ++i) {
-        for (auto& b : block) b = rng();
+        for (auto& b : block) b = static_cast<unsigned char>(rng());
         // Include zero, subnormal and negative binary16 multipliers.
         block[1] = i < 2 ? 0 : (i & 1 ? 0xac : 0x29);
         if (i == 0) block[0] = 0;
@@ -80,6 +80,10 @@ static void check_pair(unsigned u, unsigned d) {
     b.input = x.data();
     assert(!reference(a, b));
     b.input = h.data();
+    if (u != 39) {
+        w1[1] = 0x7e; // NaN in the first input block must not be hidden by the ReLU
+        assert(!reference(a,b));
+    }
     a.weights = nullptr;
     assert(!reference(a, b));
 }
@@ -94,11 +98,11 @@ static void check_dense_input() {
     std::array<float, 768> y{};
     for (auto& b : x) {
         float v = float(int(rng() % 17) - 8) / 8.f;
-        b = std::bit_cast<unsigned>(v) >> 16;
+        b = static_cast<unsigned short>(std::bit_cast<unsigned>(v) >> 16);
     }
     auto matrix = [&](unsigned type, unsigned width, unsigned rows) {
         std::vector<unsigned char> data(rows * quant::row_bytes(type, width));
-        for (auto& b : data) b = rng();
+        for (auto& b : data) b = static_cast<unsigned char>(rng());
         for (size_t i = 0; i < data.size(); i += quant::row_bytes(type, 256)) {
             data[i] = 0;
             data[i+1] = 0x10; // binary16 2^-11
@@ -136,12 +140,14 @@ int main() {
     // Check the freestanding tanh formula, using host exp2, across the
     // polynomial switch at 2, the negative half-line and saturation.
     for (int i = -512; i <= 131072; ++i) {
-        const float v = i / 512.f;
+        const float v = static_cast<float>(i) / 512.f;
         const double c = i < 0 ? 0 : 16 * std::tanh(double(v) / 16);
         const float y = activate(v);
         assert(y >= 0.f && y <= 256.f);
         assert(std::abs(y - c*c) <= 1.e-6 * c*c);
     }
+    assert(!std::isfinite(activate(std::numeric_limits<float>::quiet_NaN())));
+    assert(!std::isfinite(activate(-std::numeric_limits<float>::infinity())));
     check_dense_input();
     check_pair(18, 21);
     check_pair(21, 18);

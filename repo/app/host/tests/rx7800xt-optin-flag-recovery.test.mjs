@@ -34,6 +34,10 @@ test('parseOptinSpecs ignores malformed entries and returns null when the spec l
   assert.deepEqual(parseOptinSpecs([{ key: ' STRATA_A ', label: 'A' }, { key: 'STRATA_B' }]).map(s => s.key),
     [' STRATA_A ', 'STRATA_B']);
   assert.equal(parseOptinSpecs(SERVER_SPECS).length, SERVER_SPECS.length);
+  assert.deepEqual(
+    parseOptinSpecs([{ key: 'STRATA_A', label: 'first' }, { key: 'STRATA_A', label: 'duplicate' }, { key: 'STRATA_B' }]),
+    [{ key: 'STRATA_A', label: 'first' }, { key: 'STRATA_B' }],
+    'duplicate spec keys keep the first entry so serialization cannot collide');
 });
 
 test('recoverOptinFlagSpecs keeps the last known spec set on a failed refresh', () => {
@@ -51,6 +55,29 @@ test('resolveOptinSpecPayload flags unusable spec payloads instead of silently s
   }
   assert.deepEqual(resolveOptinSpecPayload([], null),
     { specs: FALLBACK_OPTIN_SPECS, usable: false });
+});
+
+test('resolveOptinSpecPayload rejects a degraded subset of the last known specs', () => {
+  assert.deepEqual(resolveOptinSpecPayload(FALLBACK_OPTIN_SPECS, SERVER_SPECS),
+    { specs: SERVER_SPECS, usable: false });
+  assert.deepEqual(
+    resolveOptinSpecPayload(SERVER_SPECS.slice(0, -1), SERVER_SPECS),
+    { specs: SERVER_SPECS, usable: false },
+    'one missing toggle from a successful response must not drop stored/draft flag keys');
+  assert.deepEqual(
+    resolveOptinSpecPayload([...SERVER_SPECS, { key: 'STRATA_A_NEW' }], SERVER_SPECS).usable,
+    true,
+    'a superset response from the server is accepted');
+  assert.deepEqual(
+    resolveOptinSpecPayload([{ key: 'STRATA_RENAMED' }], SERVER_SPECS),
+    { specs: [{ key: 'STRATA_RENAMED' }], usable: true },
+    'a distinct replacement spec set is not a degraded subset');
+
+  // Recovering from the degraded subset keeps every previously known key serializable.
+  const { specs } = resolveOptinSpecPayload(FALLBACK_OPTIN_SPECS, SERVER_SPECS);
+  const draft = normalizeOptinFlags({ STRATA_KFD_DROP_GGUF_CACHE: true }, specs);
+  assert.equal(Object.keys(serializeOptinFlags(draft, specs)).length, SERVER_SPECS.length);
+  assert.equal(serializeOptinFlags(draft, specs).STRATA_KFD_DROP_GGUF_CACHE, '1');
 });
 
 test('fallback presets match every recovered spec and the server preset policy', () => {

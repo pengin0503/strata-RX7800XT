@@ -33,8 +33,14 @@ export function isFlagTruthy(v: unknown): boolean {
 /** Returns null when the response has no usable spec list so callers can keep their last known specs. */
 export function parseOptinSpecs(raw: unknown): readonly OptinFlagSpec[] | null {
   if (!Array.isArray(raw)) return null;
-  const specs = raw.filter((s): s is OptinFlagSpec =>
-    Boolean(s) && typeof s === 'object' && typeof s.key === 'string' && Boolean(s.key.trim()));
+  const seen = new Set<string>();
+  const specs: OptinFlagSpec[] = [];
+  for (const s of raw) {
+    if (!s || typeof s !== 'object' || typeof s.key !== 'string' || !s.key.trim()) continue;
+    if (seen.has(s.key)) continue;
+    seen.add(s.key);
+    specs.push(s as OptinFlagSpec);
+  }
   return specs.length > 0 ? specs : null;
 }
 
@@ -45,13 +51,30 @@ export function recoverOptinFlagSpecs(
   return parseOptinSpecs(previous) ?? FALLBACK_OPTIN_SPECS;
 }
 
-/** Resolve a spec payload from a successful response without silently shrinking to the 5-flag fallback. */
+/** True when every key in `candidate` appears in `known`, and at least one known key is missing. */
+function isStrictSpecSubset(
+  candidate: readonly OptinFlagSpec[],
+  known: readonly OptinFlagSpec[],
+): boolean {
+  if (candidate.length >= known.length) return false;
+  const knownKeys = new Set(known.map(spec => spec.key));
+  return candidate.every(spec => knownKeys.has(spec.key));
+}
+
+/**
+ * Resolve a spec payload from a successful response without silently shrinking to the
+ * 5-flag fallback or to a degraded subset of the previously loaded toggles (which would
+ * drop saved/draft flag keys on the next save).
+ */
 export function resolveOptinSpecPayload(
   raw: unknown,
   previous: readonly OptinFlagSpec[] | null | undefined,
 ): { specs: readonly OptinFlagSpec[]; usable: boolean } {
   const parsed = parseOptinSpecs(raw);
-  if (parsed) return { specs: parsed, usable: true };
+  const previousSpecs = parseOptinSpecs(previous);
+  if (parsed && !(previousSpecs && isStrictSpecSubset(parsed, previousSpecs))) {
+    return { specs: parsed, usable: true };
+  }
   return { specs: recoverOptinFlagSpecs(previous), usable: false };
 }
 

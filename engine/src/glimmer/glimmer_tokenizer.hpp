@@ -492,12 +492,31 @@ class GlimmerBpeTokenizer {
   void enable_llama4_split(bool enabled) noexcept { llama4_split_ = enabled; }
 #endif
 
+  // Reusable scratch for BPE encoding. Callers that encode several pieces on
+  // one thread can keep one workspace and avoid per-piece node/heap vectors.
+  struct BpeSymbolNode {
+    int32_t id, prev, next;
+  };
+  struct EncodeWorkspace {
+    std::vector<BpeSymbolNode> nodes;
+    std::vector<uint64_t> heap;
+  };
+
   // Encodes UTF-8 text into BPE token IDs.
   // When allow_special == false, untrusted user text cannot forge control tokens.
   [[nodiscard]] bool encode(std::string_view text,
                             std::vector<int32_t>& out_ids,
                             bool allow_special = false,
                             std::string* err = nullptr) const {
+    EncodeWorkspace scratch;
+    return encode_with_workspace(text, out_ids, allow_special, err, scratch);
+  }
+
+  [[nodiscard]] bool encode_with_workspace(std::string_view text,
+                                           std::vector<int32_t>& out_ids,
+                                           bool allow_special,
+                                           std::string* err,
+                                           EncodeWorkspace& scratch) const {
     out_ids.clear();
     if (!loaded_) {
       if (err) *err = "tokenizer not loaded";
@@ -508,7 +527,6 @@ class GlimmerBpeTokenizer {
       return false;
     }
 
-    MergeScratch scratch;
     auto append_segment = [&](std::string_view segment) {
       if (encode_bpe_segment(segment, out_ids, scratch)) return true;
       out_ids.clear();
@@ -932,22 +950,12 @@ class GlimmerBpeTokenizer {
     }
   }
 
-  struct SymbolNode {
-    int32_t id, prev, next;
-  };
-
 #ifdef GLIMMER_HAVE_PCRE2
   bool llama4_split_ = false;
 #endif
-  // One workspace per encode. Short llama4 matches and ordinary segments
-  // separated by control tokens reuse capacity without sharing mutable state.
-  struct MergeScratch {
-    std::vector<SymbolNode> nodes;
-    std::vector<uint64_t> heap;
-  };
 
   bool encode_bpe_segment(std::string_view seg, std::vector<int32_t>& out_ids,
-                          MergeScratch& scratch) const {
+                          EncodeWorkspace& scratch) const {
 #ifdef GLIMMER_HAVE_PCRE2
     if (llama4_split_) {
       const size_t start = out_ids.size();
@@ -963,7 +971,7 @@ class GlimmerBpeTokenizer {
   }
 
   bool merge_bpe_piece(std::string_view seg, std::vector<int32_t>& out_ids,
-                       MergeScratch& scratch) const {
+                       EncodeWorkspace& scratch) const {
     if (seg.empty()) return true;
     if (seg.size() == 1) {
       const int32_t id = byte_ids_[static_cast<unsigned char>(seg.front())];

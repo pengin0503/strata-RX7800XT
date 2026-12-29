@@ -25,9 +25,9 @@ class ChatPromptCache {
     previous_.resize(keep);
     ids_.resize(keep ? previous_.back().end : 1, SpecialTokens::kBos);
 
-    std::vector<int32_t> part;
+    std::vector<int32_t>& part = part_;
     auto append = [&](std::string_view text) {
-      if (!tok_.encode(text, part, false)) {
+      if (!tok_.encode_with_workspace(text, part, false, nullptr, encode_workspace_)) {
         ids_.clear();
         previous_.clear();
         return false;
@@ -61,6 +61,8 @@ class ChatPromptCache {
   std::string assistant_header_;
   std::vector<Entry> previous_;
   std::vector<int32_t> ids_;
+  tokenizer::GlimmerBpeTokenizer::EncodeWorkspace encode_workspace_;
+  std::vector<int32_t> part_;
 };
 
 }  // namespace strata::glimmer

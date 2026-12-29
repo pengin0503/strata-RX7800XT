@@ -8,6 +8,7 @@
 #include "../glimmer/hip/glimmer_suffix_frontier.hpp"
 #include "../glimmer/glimmer_gguf_schema.hpp"
 #include "../glimmer/glimmer_tokenizer.hpp"
+#include "../glimmer/glimmer_chat_prompt.hpp"
 #include "../glimmer/glimmer_weight_loader.hpp"
 #include "hsaco_elf_loader.hpp"
 #include "kfd_df2_wave_bc.hpp"
@@ -3919,6 +3920,56 @@ void test_tokenizer_flat_merge_ranks() {
     KFD_CHECK(got == ref_encode("<|eot|>abc"));
 }
 
+// 44d. Reusable BPE encode workspace and incremental ChatPromptCache parity.
+void test_tokenizer_encode_workspace_reuse() {
+    using namespace strata::glimmer;
+    using namespace strata::glimmer::tokenizer;
+    const auto tok = GlimmerBpeTokenizer::make_synthetic();
+    GlimmerBpeTokenizer::EncodeWorkspace ws;
+    std::string err;
+    const std::vector<std::string> samples = {
+        "", "a", "hello", "hello the world", "th e l l o", "<|eot|>hello",
+        "日本語と絵文字🙂", std::string(4096, 'l'), "the quick brown fox",
+    };
+    for (int round = 0; round < 3; ++round) {
+        for (const auto& sample : samples) {
+            for (bool allow_special : {false, true}) {
+                std::vector<int32_t> fresh, reused;
+                const bool ok_a = tok.encode(sample, fresh, allow_special, &err);
+                const bool ok_b = tok.encode_with_workspace(sample, reused, allow_special,
+                                                            &err, ws);
+                KFD_CHECK(ok_a == ok_b && fresh == reused);
+            }
+        }
+    }
+    // The workspace keeps capacity across calls, so repeated short encodings
+    // do not shrink and still match the stateless overload.
+    KFD_CHECK(ws.nodes.capacity() >= 4096u);
+    KFD_CHECK(ws.heap.capacity() > 0u);
+
+    // Fresh cache and reused cache must produce identical IDs across incremental
+    // message appends, identical repeats, edits and literal special-token text.
+    ChatPromptCache cache(tok, "user", "assistant to=user");
+    std::vector<ChatPromptCache::Message> msgs = {
+        {"system", "You are helpful."}, {"user", "hello the world"}};
+    for (int step = 0; step < 3; ++step) {
+        ChatPromptCache fresh(tok, "user", "assistant to=user");
+        const auto& got = cache.encode(msgs);
+        const auto& expected = fresh.encode(msgs);
+        KFD_CHECK(got == expected);
+        const std::vector<int32_t> copy = got;
+        KFD_CHECK(cache.encode(msgs) == copy);  // repeated identical request
+        if (step == 0) {
+            msgs.emplace_back("assistant", "the hello");
+            msgs.emplace_back("user", "<|eot|> next");
+        } else if (step == 1) {
+            msgs[1].second = "edited <|eot|> text";
+        } else {
+            msgs.emplace_back("user", "日本語🙂");
+        }
+    }
+}
+
 // 45d. CPU-mapped allocation zero-init opt-in (default OFF).
 void test_skip_zero_alloc_policy() {
     KFD_CHECK(!skip_zero_alloc_enabled(nullptr));
@@ -5404,6 +5455,7 @@ int main() {
     test_gguf_memory_load_path();
     test_tokenizer_flat_vocab_hash();
     test_tokenizer_flat_merge_ranks();
+    test_tokenizer_encode_workspace_reuse();
     test_skip_zero_alloc_policy();
     test_va_free_list_reuse();
     test_step_exit_gl2_flush_gate();

@@ -2995,6 +2995,16 @@ DL_CHUNK_TRIES = 5              # tries per request (1, 2, 4, 8 s apart) before 
 DL_ROUNDS = 30                  # rounds in a row without a new byte (10 s apart) before the download is given up; and 5 minutes without one (netpolicy)
 DL_BACKOFF = 1.0                # seconds before the second try of a request, doubled each time (tests set 0)
 DL_SAVE_EVERY = 5.0             # seconds between writes of the progress file
+HEDGE_MIN_WAIT_S = 3.0          # end game: a piece whose connection would still need longer than this (and twice a healthy connection's time) is raced by a second one
+HEDGE_MAX_EXTRA = 2             # end game: at most this many more connections read the same piece (a new one every HEDGE_MIN_WAIT_S)
+HEDGE_POLL_S = 0.25             # end game: how often an idle connection looks again for a piece worth helping with
+ADAPTIVE_INIT_DEFAULT = 8       # per-host adaptive start on HuggingFace / GitHub / default hosts (bounded [2, 16])
+ADAPTIVE_INIT_CHINA = 6         # gentler start on China / ModelScope / regional mirror hosts
+ADAPTIVE_MIN_CONNS = 2
+ADAPTIVE_MAX_CONNS = 16
+ADAPTIVE_RAMP_STEP = 2
+ADAPTIVE_COOLDOWN_S = 30.0
+ADAPTIVE_RAMP_CHUNKS = 3
 
 
 def dl_connections() -> int:
@@ -3005,6 +3015,97 @@ def dl_connections() -> int:
     except ValueError:
         n = DL_CONNECTIONS
     return max(1, min(n, 32))
+
+
+def adaptive_enabled() -> bool:
+    """STRATA_DL_ADAPTIVE=1: opt-in adaptive per-host concurrency + tail-stall hedge (#8265/#12098); default OFF."""
+    return (os.environ.get("STRATA_DL_ADAPTIVE") or "").strip() == "1"
+
+
+def dl_connections_explicit() -> bool:
+    return bool((os.environ.get("STRATA_DL_CONNECTIONS") or "").strip())
+
+
+def _is_china_or_mirror_host(url: str) -> bool:
+    """True for China / ModelScope / regional mirror hosts that benefit from a gentler initial connection ramp."""
+    host = netpolicy.host_of(url).lower()
+    return host.endswith(".cn") or any(tok in host for tok in ("modelscope", "hf-mirror", "ghproxy", "gh-proxy", "mirror"))
+
+
+class AdaptiveConcurrency:
+    """Per-host adaptive concurrency controller (#12098, #8265, #8434).
+
+    Starts safely (6 on China/ModelScope/mirror hosts, 8 on default hosts, bounded [2, 16]),
+    ramps up by +2 only when recent completed chunks show throughput gains with no recent errors past cooldown,
+    and backs off immediately (`max(min_conns, cur // 2)`) on errors/stalls. Explicit STRATA_DL_CONNECTIONS
+    disables adaptive scaling and honors the user's cap."""
+
+    def __init__(self, url: str, cap: int, *, explicit: bool = False, clock=time.monotonic,
+                 cooldown_s: float | None = None, ramp_chunks: int | None = None):
+        self.host = netpolicy.host_of(url)
+        self.explicit = bool(explicit)
+        self.cap = max(1, int(cap)) if self.explicit else max(1, min(int(cap), ADAPTIVE_MAX_CONNS))
+        self.min_conns = min(ADAPTIVE_MIN_CONNS, self.cap)
+        self.adaptive = (not self.explicit) and self.cap > self.min_conns
+        self.clock = clock
+        self.cooldown_s = ADAPTIVE_COOLDOWN_S if cooldown_s is None else float(cooldown_s)
+        self.ramp_chunks = ADAPTIVE_RAMP_CHUNKS if ramp_chunks is None else max(1, int(ramp_chunks))
+        if self.explicit:
+            self._cur = self.cap
+        else:
+            init = ADAPTIVE_INIT_CHINA if _is_china_or_mirror_host(url) else ADAPTIVE_INIT_DEFAULT
+            self._cur = min(self.cap, max(self.min_conns, init))
+        self._lock = threading.Lock()
+        self.cooldown_until = 0.0
+        self.clean_chunks = 0
+        self.errors = 0
+        self._recent_rates: list[float] = []
+        self._last_step_agg = 0.0
+        self.events: list[tuple] = []
+
+    @property
+    def target(self) -> int:
+        with self._lock:
+            return self._cur
+
+    def on_chunk_ok(self, rate_bps: float, now: float | None = None) -> int:
+        now = self.clock() if now is None else float(now)
+        with self._lock:
+            if rate_bps > 0:
+                self._recent_rates.append(float(rate_bps))
+                del self._recent_rates[:-16]
+            if not self.adaptive or now < self.cooldown_until:
+                return self._cur
+            self.clean_chunks += 1
+            if self._cur < self.cap and self.clean_chunks >= self.ramp_chunks:
+                window = self._recent_rates[-self.ramp_chunks:]
+                mean_rate = (sum(window) / len(window)) if window else 0.0
+                agg = mean_rate * self._cur
+                if mean_rate > 0 and (self._last_step_agg <= 0.0 or agg >= self._last_step_agg * 1.03):
+                    old = self._cur
+                    self._cur = min(self.cap, self._cur + ADAPTIVE_RAMP_STEP)
+                    self._last_step_agg = agg
+                    self.clean_chunks = 0
+                    self.events.append((now, "ramp", old, self._cur, mean_rate))
+                else:
+                    self.clean_chunks = 0
+            return self._cur
+
+    def on_error(self, reason: str, now: float | None = None) -> int:
+        now = self.clock() if now is None else float(now)
+        with self._lock:
+            self.errors += 1
+            self.clean_chunks = 0
+            if not self.adaptive:
+                return self._cur
+            self.cooldown_until = max(self.cooldown_until, now + self.cooldown_s)
+            new_cur = max(self.min_conns, self._cur // 2)
+            if new_cur < self._cur:
+                old = self._cur
+                self._cur = new_cur
+                self._last_step_agg = 0.0
+                self.events.append((now, "backoff", old, self._cur, str(reason)))
+            return self._cur
 
 
 class _NoRange(Exception):
@@ -3021,6 +3122,10 @@ class _PieceFailed(Exception):
 
 class _Changed(Exception):
     """The server's file is not the one the first pieces came from (another ETag): what was written cannot be trusted."""
+
+
+class _HedgeDone(Exception):
+    """A racing hedge reader lost: the piece was already written by its twin."""
 
 
 _CONTENT_RANGE = re.compile(r"\s*bytes (\d+)-(\d+)/(\d+)\s*$")
@@ -3131,25 +3236,38 @@ class _Source:
 class _Pieces:
     """The shared state of one parallel download: finished pieces, bytes of the pieces in flight, the stop flags."""
 
-    def __init__(self, total: int, done: set, conns: int = 1):
+    def __init__(self, total: int, done: set, conns: int = 1, *, clock=time.monotonic,
+                 concurrency: "AdaptiveConcurrency | None" = None, hedge_enabled: bool = False):
         self.total, self.n, self.conns = total, -(-total // DL_CHUNK), conns
         self.done, self.flight = set(done), {}
         self.lock = threading.Lock()
+        self.commit_lock = threading.RLock()            # safe non-overlapping commit for racing tail hedges
         self.write_guard = nullcontext()
         self.stop = threading.Event()                    # the whole download stops (Ctrl-C, a fatal error)
         self.abort_round = threading.Event()             # a piece failed for good: end this round, run the next
         self.fatal, self.errors = None, []
+        self.clock = clock
+        self.concurrency = concurrency
+        self.hedge_enabled = hedge_enabled
+        self.flight_since: dict[int, float] = {}         # piece -> when it started being read
+        self.raced: dict[int, list[float]] = {}          # piece -> times a hedge reader was started for it
 
     def size(self, i: int) -> int:
         return min((i + 1) * DL_CHUNK, self.total) - i * DL_CHUNK
 
+    def finished(self, i: int) -> bool:
+        with self.lock:
+            return i in self.done
+
     def add(self, i: int, n: int):
         with self.lock:
             self.flight[i] = self.flight.get(i, 0) + n
+            self.flight_since.setdefault(i, self.clock())
 
     def finish(self, i: int):
         with self.lock:
             self.flight.pop(i, None)
+            self.flight_since.pop(i, None)
             self.done.add(i)
 
     def have(self) -> int:
@@ -3159,6 +3277,35 @@ class _Pieces:
     def snapshot(self) -> set:
         with self.lock:
             return set(self.done)
+
+    def hedge_pick(self, min_wait: float = HEDGE_MIN_WAIT_S, max_extra: int = HEDGE_MAX_EXTRA) -> int | None:
+        """The piece an idle connection should read as well, or None (#12098/#8265 end game).  Scans slow in-flight
+        pieces sorted by remaining ETA descending (using their effective pace, not a lifetime average).  A piece is
+        raced by at most `max_extra` more connections, a new one every `min_wait` seconds."""
+        now = self.clock()
+        with self.lock:
+            rates = [self.flight.get(i, 0) / max(now - t, 0.01)
+                     for i, t in self.flight_since.items() if i not in self.done and now - t >= 0.5]
+            healthy = sorted(rates)[len(rates) // 2] if rates else 0.0
+            min_eta = max(min_wait, 2.0 * DL_CHUNK / healthy if healthy else 0.0)
+            cands = []
+            for i, t0 in self.flight_since.items():
+                if i in self.done:
+                    continue
+                age = now - t0
+                if age < min_wait:
+                    continue                             # a young request: its pace is not known yet
+                got = self.flight.get(i, 0)
+                eta = max(0, self.size(i) - got) / max(got / max(age, 0.01), 1.0)
+                if eta >= min_eta:
+                    cands.append((eta, i))
+            cands.sort(reverse=True)
+            for _eta, i in cands:
+                tried = self.raced.get(i, [])
+                if len(tried) < max_extra and (not tried or now - tried[-1] >= min_wait):
+                    self.raced.setdefault(i, []).append(now)
+                    return i
+            return None
 
 
 def _ranges(done) -> list:
@@ -3310,16 +3457,21 @@ def _take_run(st: _Pieces, todo: list) -> list:
         return run
 
 
-def _fetch_run(src: _Source, st: _Pieces, f, run: list):
+def _fetch_run(src: _Source, st: _Pieces, f, run: list, hedge: bool = False):
     """One ranged request for the neighbouring pieces in `run`, written at their offsets; each piece counts as finished
     when its last byte is down.  Every answer is checked to be exactly the range asked for (status, Content-Range, length,
-    ETag); a connection that breaks continues from the byte it reached."""
+    ETag); a connection that breaks continues from the byte it reached.  `hedge`: a second connection racing the same
+    slow tail piece; commits are serialized by `st.commit_lock` and a loser returns as soon as the piece is done."""
+    if hedge and st.finished(run[0]):
+        return
     start = run[0] * DL_CHUNK
     end = min((run[-1] + 1) * DL_CHUNK, st.total) - 1
     pos, tries = start, 0
+    piece_t0, piece_bytes, last_cur = st.clock(), 0, run[0]
     with st.lock:
         for i in run:
             st.flight[i] = 0
+            st.flight_since[i] = st.clock()
     while True:
         if st.stop.is_set():
             return
@@ -3334,6 +3486,8 @@ def _fetch_run(src: _Source, st: _Pieces, f, run: list):
                     if st.stop.is_set():
                         return
                     cur = pos // DL_CHUNK
+                    if cur != last_cur:
+                        piece_t0, piece_bytes, last_cur = st.clock(), 0, cur
                     cur_end = min((cur + 1) * DL_CHUNK, st.total)             # one past the piece's last byte
                     b = r.read(min(1 << 20, cur_end - pos))
                     if not b:
@@ -3341,16 +3495,23 @@ def _fetch_run(src: _Source, st: _Pieces, f, run: list):
                     try:
                         # A cancelled updater may resume in this process while an old worker
                         # is still waiting on the network. Never let it write into the new run.
-                        with st.write_guard:
+                        with st.commit_lock, st.write_guard:
                             if st.stop.is_set():
                                 return
+                            if st.finished(cur):        # a racing hedge already finished this piece
+                                raise _HedgeDone()
                             _write_all(f, pos, b)
+                            pos += len(b)
+                            piece_bytes += len(b)
+                            st.add(cur, len(b))
+                            finished_now = False
+                            if pos == cur_end:
+                                st.finish(cur)
+                                finished_now = True
                     except OSError as e:
                         raise _DiskError(str(e)) from e
-                    pos += len(b)
-                    st.add(cur, len(b))
-                    if pos == cur_end:
-                        st.finish(cur)
+                    if finished_now and st.concurrency is not None:
+                        st.concurrency.on_chunk_ok(piece_bytes / max(st.clock() - piece_t0, 0.01))
                         if pos <= end and st.abort_round.is_set():            # a piece failed for good: stop at a piece edge
                             with st.lock:
                                 for i in run:
@@ -3358,7 +3519,7 @@ def _fetch_run(src: _Source, st: _Pieces, f, run: list):
                                         st.flight.pop(i, None)
                             return
             return
-        except (_NoRange, _DiskError, _Changed):
+        except (_NoRange, _DiskError, _Changed, _HedgeDone):
             raise
         except urllib.error.HTTPError as e:
             err = e
@@ -3375,6 +3536,8 @@ def _fetch_run(src: _Source, st: _Pieces, f, run: list):
                 except (OSError, http.client.HTTPException):
                     pass
             elif e.code in (429, 503):
+                if st.concurrency is not None:
+                    st.concurrency.on_error(f"http {e.code}")
                 try:
                     ra = min(float(e.headers.get("Retry-After") or 0), 60)
                 except (TypeError, ValueError):
@@ -3391,17 +3554,24 @@ def _fetch_run(src: _Source, st: _Pieces, f, run: list):
         st.stop.wait(max(DL_BACKOFF * 2 ** (tries - 1), ra) if wait is None else wait)
 
 
-def _piece_worker(src: _Source, st: _Pieces, todo: list, part: Path):
+def _piece_worker(src: _Source, st: _Pieces, todo: list, part: Path, hedge: bool = False):
     try:
         with open(part, "r+b", buffering=0) as f:
             while not (st.stop.is_set() or st.abort_round.is_set()):
-                run = _take_run(st, todo)
+                run = [todo[0]] if hedge else _take_run(st, todo)
                 if not run:
                     return
-                _fetch_run(src, st, f, run)
+                if hedge:
+                    _fetch_run(src, st, f, run, True)
+                else:
+                    _fetch_run(src, st, f, run)
     except _PieceFailed as e:
         st.errors.append(e)
+        if st.concurrency is not None:
+            st.concurrency.on_error("piece_failed")
         st.abort_round.set()
+    except _HedgeDone:
+        return
     except (_NoRange, _DiskError, _Changed) as e:
         st.fatal = st.fatal or e
         st.stop.set()
@@ -3498,7 +3668,10 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
     part.parent.mkdir(parents=True, exist_ok=True)
     _claim_part(part, url, src.etag)                    # a .part from another address or version is dropped here
     done = _load_pieces(part, total)
-    st = _Pieces(total, done, conns)
+    # opt-in (#8265/#12098): adaptive per-host concurrency + endgame tail-stall hedge; default OFF.
+    ctrl = (AdaptiveConcurrency(url, conns, explicit=dl_connections_explicit())
+            if adaptive_enabled() and conns > 1 else None)
+    st = _Pieces(total, done, conns, concurrency=ctrl, hedge_enabled=bool(ctrl and ctrl.adaptive))
     if quiet or cancel is not None:
         st.write_guard = threading.Lock()
     if not part.exists():
@@ -3545,14 +3718,48 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
                 break
             st.abort_round.clear()
             st.errors.clear()
+            init_workers = min(ctrl.target if ctrl else conns, len(todo))
+            max_workers = (min(conns, len(todo) * (1 + HEDGE_MAX_EXTRA))
+                           if (ctrl and ctrl.adaptive) else min(conns, len(todo)))
             threads = [threading.Thread(target=_piece_worker, args=(src, st, todo, part), daemon=True)
-                       for _ in range(min(conns, len(todo)))]
+                       for _ in range(init_workers)]
             for t in threads:
                 t.start()
+            if ctrl and ctrl.adaptive:
+                def _watch(threads=threads, todo=todo):
+                    """Ramp workers up as clean chunks improve the host's throughput, and race a slow tail piece
+                    with a second connection when the download is in its endgame."""
+                    spawned, hedges = len(threads), []
+                    while not (st.stop.is_set() or st.abort_round.is_set()):
+                        st.stop.wait(HEDGE_POLL_S)
+                        if st.stop.is_set() or st.abort_round.is_set():
+                            break
+                        want = min(ctrl.target, max_workers)
+                        while spawned < want:
+                            t = threading.Thread(target=_piece_worker, args=(src, st, todo, part), daemon=True)
+                            threads.append(t)
+                            t.start()
+                            spawned += 1
+                        hedges[:] = [t for t in hedges if t.is_alive()]
+                        if len(hedges) < HEDGE_MAX_EXTRA and (len(todo) <= max(2, ctrl.target) or len(st.done) >= st.n // 2):
+                            pick = st.hedge_pick()
+                            if pick is not None and pick in todo:
+                                t = threading.Thread(target=_piece_worker, args=(src, st, [pick], part, True), daemon=True)
+                                hedges.append(t)
+                                t.start()
+                    for t in hedges:
+                        t.join(0.25)
+
+                watcher = threading.Thread(target=_watch, daemon=True)
+                watcher.start()
             while any(t.is_alive() for t in threads):
                 for t in threads:
                     t.join(0.25 / len(threads) if quiet else 0.25)
                 report()
+            if ctrl and ctrl.adaptive:
+                st.stop.set()
+                watcher.join(1.0)
+                st.stop.clear()
             if st.fatal is not None:
                 break
             if st.errors:

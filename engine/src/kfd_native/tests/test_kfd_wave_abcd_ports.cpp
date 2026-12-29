@@ -3853,6 +3853,72 @@ void test_tokenizer_flat_vocab_hash() {
     }
 }
 
+// 44c. Flat open-addressing BPE merge-rank table parity and first-rank semantics.
+void test_tokenizer_flat_merge_ranks() {
+    using namespace strata::glimmer::tokenizer;
+    ByteUnicodeTable bt;
+    std::vector<std::string> tokens;
+    std::vector<int32_t> types;
+    for (uint32_t b = 0; b < 256U; ++b) {
+        tokens.push_back(bt.byte_to_utf8(static_cast<uint8_t>(b)));
+        types.push_back(1);
+    }
+    for (const char* t : {"ab", "bc", "abc", "<|eot|>"}) {
+        tokens.emplace_back(t);
+        types.push_back(std::strncmp(t, "<|", 2) == 0 ? 3 : 1);
+    }
+    // First "a b" (rank 0) must win; the later duplicate would change "abc".
+    const std::vector<std::string> merges = {"a b", "b c", "a b", "ab c"};
+    GlimmerBpeTokenizer tok;
+    std::string err;
+    TokenizerLimits limits{};
+    KFD_CHECK(tok.load_from_vocab(tokens, merges, types, 259, 259, limits, &err, false));
+
+    struct Rule { int32_t left, right, result; };
+    const std::vector<Rule> rules = {
+        {'a', 'b', 256}, {'b', 'c', 257}, {256, 'c', 258}};
+    const auto ref_encode = [&](std::string_view text) {
+        std::vector<int32_t> ids;
+        ids.reserve(text.size());
+        for (unsigned char c : text) ids.push_back(static_cast<int32_t>(c));
+        while (ids.size() >= 2) {
+            int best_rank = -1;
+            size_t best_i = 0;
+            for (size_t i = 0; i + 1 < ids.size(); ++i) {
+                for (size_t r = 0; r < rules.size(); ++r) {
+                    if (ids[i] == rules[r].left && ids[i + 1] == rules[r].right &&
+                        (best_rank < 0 || static_cast<int>(r) < best_rank)) {
+                        best_rank = static_cast<int>(r);
+                        best_i = i;
+                        break;
+                    }
+                }
+            }
+            if (best_rank < 0) break;
+            ids[best_i] = rules[static_cast<size_t>(best_rank)].result;
+            ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(best_i + 1));
+        }
+        return ids;
+    };
+
+    const std::vector<std::string> samples = {
+        "", "a", "b", "ab", "bc", "abc", "ababc", "abcabc", "ab bc",
+        std::string("abc") + std::string(256, 'a') + "bc",
+    };
+    for (const auto& sample : samples) {
+        std::vector<int32_t> got;
+        KFD_CHECK(tok.encode(sample, got, false, &err));
+        KFD_CHECK(got == ref_encode(sample));
+    }
+    std::vector<int32_t> got;
+    KFD_CHECK(tok.encode("ababc", got, true, &err));
+    KFD_CHECK(got == ref_encode("ababc"));
+    KFD_CHECK(tok.encode("<|eot|>abc", got, true, &err));
+    KFD_CHECK((got == std::vector<int32_t>{259, 258}));
+    KFD_CHECK(tok.encode("<|eot|>abc", got, false, &err));
+    KFD_CHECK(got == ref_encode("<|eot|>abc"));
+}
+
 // 45d. CPU-mapped allocation zero-init opt-in (default OFF).
 void test_skip_zero_alloc_policy() {
     KFD_CHECK(!skip_zero_alloc_enabled(nullptr));
@@ -5337,6 +5403,7 @@ int main() {
     test_fast_sse_host_path();
     test_gguf_memory_load_path();
     test_tokenizer_flat_vocab_hash();
+    test_tokenizer_flat_merge_ranks();
     test_skip_zero_alloc_policy();
     test_va_free_list_reuse();
     test_step_exit_gl2_flush_gate();

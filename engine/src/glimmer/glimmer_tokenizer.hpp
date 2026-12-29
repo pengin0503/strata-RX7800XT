@@ -792,6 +792,75 @@ class GlimmerBpeTokenizer {
     size_t mask_{0U};
   };
 
+  // Flat open-addressing (left_id, right_id) -> merge-rank table. The key
+  // domain is the full 64-bit packed pair space, so occupancy is tracked by a
+  // sentinel rank rather than a reserved key. Duplicate merge pairs keep the
+  // first rank exactly like unordered_map::emplace.
+  class FlatMergeRanks {
+   public:
+    static constexpr uint32_t kNotFound = 0xFFFFFFFFU;
+
+    void clear() noexcept {
+      count_ = 0U;
+      if (!ranks_.empty()) std::fill(ranks_.begin(), ranks_.end(), kNotFound);
+    }
+
+    void reserve(size_t expected) {
+      size_t cap = 16U;
+      const size_t want = expected >= (std::numeric_limits<size_t>::max() / 2U)
+                              ? std::numeric_limits<size_t>::max()
+                              : (expected * 2U + 1U);
+      while (cap < want) cap <<= 1U;
+      keys_.assign(cap, 0ULL);
+      ranks_.assign(cap, kNotFound);
+      mask_ = cap - 1U;
+    }
+
+    [[nodiscard]] bool emplace_first(uint64_t key, uint32_t rank) noexcept {
+      if (mask_ == 0U) return false;
+      size_t i = static_cast<size_t>(mix(key)) & mask_;
+      for (;;) {
+        const uint32_t existing = ranks_[i];
+        if (existing == kNotFound) {
+          keys_[i] = key;
+          ranks_[i] = rank;
+          ++count_;
+          return true;
+        }
+        if (keys_[i] == key) return false;
+        i = (i + 1U) & mask_;
+      }
+    }
+
+    [[nodiscard]] uint32_t find(uint64_t key) const noexcept {
+      if (mask_ == 0U) return kNotFound;
+      size_t i = static_cast<size_t>(mix(key)) & mask_;
+      for (;;) {
+        const uint32_t existing = ranks_[i];
+        if (existing == kNotFound) return kNotFound;
+        if (keys_[i] == key) return existing;
+        i = (i + 1U) & mask_;
+      }
+    }
+
+    [[nodiscard]] size_t size() const noexcept { return count_; }
+
+   private:
+    [[nodiscard]] static uint64_t mix(uint64_t x) noexcept {
+      x ^= x >> 33U;
+      x *= 0xff51afd7ed558ccdULL;
+      x ^= x >> 33U;
+      x *= 0xc4ceb9fe1a85ec53ULL;
+      x ^= x >> 33U;
+      return x;
+    }
+
+    std::vector<uint64_t> keys_;
+    std::vector<uint32_t> ranks_;
+    size_t mask_{0U};
+    size_t count_{0U};
+  };
+
   void build_merge_tables(const std::vector<std::string>& merges,
                           const ByteUnicodeTable& bytes,
                           bool flat_hash = false) {
@@ -821,7 +890,7 @@ class GlimmerBpeTokenizer {
         if (result_id < 0) continue;
         const uint64_t key = pack_pair(static_cast<uint32_t>(left_id),
                                        static_cast<uint32_t>(right_id));
-        if (merge_ranks_.emplace(key, static_cast<uint32_t>(rules_.size())).second) {
+        if (merge_ranks_.emplace_first(key, static_cast<uint32_t>(rules_.size()))) {
           rules_.push_back({left_id, right_id, result_id});
         }
       }
@@ -857,7 +926,7 @@ class GlimmerBpeTokenizer {
       const auto result = ids.find(joined);
       if (result == ids.end()) continue;
       const uint64_t key = pack_pair(left->second, right->second);
-      if (merge_ranks_.emplace(key, static_cast<uint32_t>(rules_.size())).second) {
+      if (merge_ranks_.emplace_first(key, static_cast<uint32_t>(rules_.size()))) {
         rules_.push_back({left->second, right->second, result->second});
       }
     }
@@ -920,8 +989,8 @@ class GlimmerBpeTokenizer {
     const auto add_pair = [&](int32_t i) {
       if (i < 0 || nodes[i].next < 0) return;
       const auto key = pack_pair(nodes[i].id, nodes[nodes[i].next].id);
-      const auto it = merge_ranks_.find(key);
-      if (it != merge_ranks_.end()) heap.push_back(pack_pair(it->second, i));
+      const uint32_t rank = merge_ranks_.find(key);
+      if (rank != FlatMergeRanks::kNotFound) heap.push_back(pack_pair(rank, i));
     };
     for (int32_t i = 0; i < static_cast<int32_t>(nodes.size()) - 1; ++i) add_pair(i);
     constexpr std::greater<uint64_t> earlier{};
@@ -963,7 +1032,7 @@ class GlimmerBpeTokenizer {
   std::vector<std::string> vocab_;
   std::vector<int32_t> token_types_;
   std::vector<MergeRule> rules_;
-  std::unordered_map<uint64_t, uint32_t> merge_ranks_;
+  FlatMergeRanks merge_ranks_;
   std::array<std::vector<std::pair<std::string, int32_t>>, 256> special_buckets_{};
 };
 

@@ -28,6 +28,7 @@ using cudaError_t = int;
 using cudaStream_t = void*;
 using cudaEvent_t = staging_mock::Event*;
 constexpr int cudaErrorNotReady = 34;
+constexpr int cudaErrorMemoryAllocation = 2;
 constexpr int cudaSuccess = 0, cudaHostAllocDefault = 0, cudaEventDisableTiming = 2;
 constexpr int cudaStreamNonBlocking = 1, cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2;
 inline int cudaGetDevice(int* d) { *d = staging_mock::device; return 0; }
@@ -41,7 +42,11 @@ inline int cudaMemGetInfo(size_t* free_bytes, size_t* total_bytes) {
     if (total_bytes) *total_bytes = static_cast<size_t>(16) << 30;
     return cudaSuccess;
 }
-inline int cudaMalloc(void** p, size_t n) { *p = std::malloc(n); return *p ? 0 : 1; }
+inline int cudaMalloc(void** p, size_t n) {
+    // The driver guarantees >=256 B alignment (the NativeDense arena carves 256 B slices from it).
+    *p = std::aligned_alloc(256, (n + 255u) & ~size_t{255u});
+    return *p ? 0 : 1;
+}
 inline int cudaHostAlloc(void** p, size_t n, int) {
     staging_mock::pinned = n;
     return cudaMalloc(p, n);

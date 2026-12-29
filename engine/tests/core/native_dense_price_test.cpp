@@ -5,7 +5,8 @@
 // card; the search priced a stage without them (0.32 GiB of 2.2 GiB on the 48-layer UD-Q4_K_XL file, a 421 MiB WARNING on
 // every start of a two-card `--layer-split auto`).  The test builds a synthetic GGUF with two layers of projections, their
 // Q8_0 hyper-connection rows and the final mixer, and checks for each stage range that the price equals what `load` took
-// (every matrix is under 1 MiB here, so both are exact payload sums) and that a stage's price counts its own layers' rows only.
+// (with the arena disabled for these per-matrix checks, every matrix is under 1 MiB here, so both are exact payload sums;
+// the final block enables the default arena and checks its single granule-rounded slab) and that a stage's price counts its own layers' rows only.
 // Needs a CUDA device for the arena (exits 77 without one).
 #include "gguf_fixture.hpp"
 
@@ -132,8 +133,14 @@ int main() {
     }
 #if defined(_WIN32)
     _putenv_s("STRATA_HC_Q8", "1");
+    _putenv_s("STRATA_NATIVE_DENSE_ARENA", "0");
+    _putenv_s("STRATA_Q8_PACKED", "0");
+    _putenv_s("STRATA_Q8_INPLACE", "0");
 #else
     setenv("STRATA_HC_Q8", "1", 1);
+    setenv("STRATA_NATIVE_DENSE_ARENA", "0", 1);
+    setenv("STRATA_Q8_PACKED", "0", 1);
+    setenv("STRATA_Q8_INPLACE", "0", 1);
 #endif
     TempDir tmp;
     const fs::path pack = tmp.path / "pack";
@@ -157,6 +164,25 @@ int main() {
     check(s1.priced == s1.loaded, "layers [1, 2): priced == allocated by load (" + std::to_string(s1.priced) + " / " + std::to_string(s1.loaded) + ")");
     check(s01.priced == s01.loaded, "layers [0, 2): priced == allocated by load (" + std::to_string(s01.priced) + " / " + std::to_string(s01.loaded) + ")");
     check(s0.weights == s0.loaded && s1.weights == s1.loaded, "weight_bytes() counts the hc rows too");
+
+    // Each 2048 x 2048 Q8_0 matrix takes 4.25 MiB. The arena packs both projections into one slab;
+    // its 8.5 MiB capacity rounds to one 10 MiB driver granule instead of 2 x 6 MiB per-matrix granules.
+#if defined(_WIN32)
+    _putenv_s("STRATA_NATIVE_DENSE_ARENA", "1");
+#else
+    setenv("STRATA_NATIVE_DENSE_ARENA", "1", 1);
+#endif
+    std::ofstream(pack / "index.txt", std::ios::binary)
+        << "# align 256 pool 256 tensors 2\n"
+        << "blk.1.attn_qkv.weight 0 0 0 0 0 0 2048 2048 8 0 32 0 0 0 0 0 0 0\n"
+        << "blk.1.ple_key.weight 0 0 0 0 0 0 2048 2048 8 0 32 0 0 0 0 0 0 0\n";
+    fixture::write(shard, arch_keys(), {{"blk.1.attn_qkv.weight", {2048, 2048}, 8, 1},
+                                        {"blk.1.ple_key.weight", {2048, 2048}, 8, 2}});
+    const Stage packed = run(pack, shard, 1, 2);
+    check(packed.ok, "packed arena stage loads " + packed.err);
+    check(packed.loaded == (10ull << 20), "two 4.25 MiB projections round together into a 10 MiB arena slab");
+    check(packed.priced == packed.loaded, "arena price matches load (" + std::to_string(packed.priced) + " / " +
+                                              std::to_string(packed.loaded) + ")");
 
     std::printf(g_fail ? "native_dense_price_test: %d FAILED\n" : "native_dense_price_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;

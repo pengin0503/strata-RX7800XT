@@ -56,6 +56,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(device_hits_plan_test src/core/device_hits_plan_test.cpp)   # partial-VRAM device hit planning and tail-skip renorm
   target_include_directories(device_hits_plan_test PRIVATE include)
   add_test(NAME device_hits_plan_test COMMAND device_hits_plan_test)
+  # STRATA_NATIVE_DENSE_ARENA: single contiguous NativeDense slab planner/carver (header-only, CPU)
+  add_executable(dense_arena_test src/core/dense_arena_test.cpp)
+  target_include_directories(dense_arena_test PRIVATE include)
+  add_test(NAME dense_arena_test COMMAND dense_arena_test)
   add_executable(adapt_fetch_default_test src/core/adapt_fetch_default_test.cpp src/core/nv_defaults.cpp)   # STRATA_ADAPT_FETCH=2 for a 12.x card of 16 GiB or less: the rule, the off switches, the user's value
   target_include_directories(adapt_fetch_default_test PRIVATE include)
   target_link_libraries(adapt_fetch_default_test PRIVATE ${CMAKE_DL_LIBS})

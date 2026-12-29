@@ -109,6 +109,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     ple_window_copy_test
     split_handoff_copy_test
     device_hits_plan_test
+    dense_arena_test
     batch_layout_fast_test
     guarded_head_test
     df2_topk_lane_test
@@ -185,6 +186,9 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     endif()
     if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test STREQUAL "device_hits_plan_test")
       set(_strata_hf_src "${_strata_hf_repo_root}/engine/src/core/device_hits_plan_test.cpp")
+    endif()
+    if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test STREQUAL "dense_arena_test")
+      set(_strata_hf_src "${_strata_hf_repo_root}/engine/src/core/dense_arena_test.cpp")
     endif()
     if(STRATA_CHECKS_ONLY STREQUAL "HOST" AND NOT EXISTS "${_strata_hf_src}")
       message(FATAL_ERROR "Missing declared HOST test source: ${_strata_hf_test}")

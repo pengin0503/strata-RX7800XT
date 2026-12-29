@@ -64,6 +64,11 @@ void fused_gr_dequant_q8_0(const uint8_t*, uint16_t* dst, int64_t blocks, void*)
 
 int main() {
     std::string err;
+#if defined(_WIN32)
+    _putenv_s("STRATA_NATIVE_DENSE_ARENA", "0");
+#else
+    setenv("STRATA_NATIVE_DENSE_ARENA", "0", 1);
+#endif
     const fs::path dir = fs::temp_directory_path() / ("strata-native-staging-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     CHECK(fs::create_directory(dir));
@@ -447,5 +452,52 @@ int main() {
         std::puts("compact HC: verified all 80 matrices, no canonical DMA, late mismatch rolled back");
     }
 #endif
+    // STRATA_NATIVE_DENSE_ARENA (default on): all three pending projections are carved from one 256 B-aligned
+    // slab, priced exactly by weight_bytes_for, while their contents stay byte-exact.
+    {
+        pack_mode = 0;
+        fixture::write(path, arch, ts);
+        CHECK(prepare(false));
+#if defined(_WIN32)
+        _putenv_s("STRATA_NATIVE_DENSE_ARENA", "1");
+#else
+        setenv("STRATA_NATIVE_DENSE_ARENA", "1", 1);
+#endif
+        uint64_t arena_price = 0;
+        CHECK(NativeDense::weight_bytes_for(shards, table, true, 0, 3, arena_price, err));
+        CHECK(dense.load(shards, table, err, true));
+        const uint64_t slab = 2ull << 20;  // 3 * align_up(1088, 256) = 3840 B fits one 2 MiB driver granule
+        CHECK(arena_price == slab && dense.allocated_bytes() == slab);
+        CHECK(exact(q, 1) && exact(key, 2) && exact(k, 3));
+        const auto* qp = static_cast<const uint8_t*>(table.find(q)->native_data);
+        const auto* keyp = static_cast<const uint8_t*>(table.find(key)->native_data);
+        const auto* kp = static_cast<const uint8_t*>(table.find(k)->native_data);
+        CHECK(qp && keyp && kp);
+        CHECK((reinterpret_cast<uintptr_t>(qp) & 255u) == 0 &&
+              (reinterpret_cast<uintptr_t>(keyp) & 255u) == 0 &&
+              (reinterpret_cast<uintptr_t>(kp) & 255u) == 0);
+        const std::set<uintptr_t> offsets{reinterpret_cast<uintptr_t>(qp) - reinterpret_cast<uintptr_t>(qp),
+                                          reinterpret_cast<uintptr_t>(keyp) - reinterpret_cast<uintptr_t>(qp),
+                                          reinterpret_cast<uintptr_t>(kp) - reinterpret_cast<uintptr_t>(qp)};
+        CHECK((offsets == std::set<uintptr_t>{0, 1280, 2560}));
+        dense.release();
+        // A STRATA_Q8_PACKED mirror stays a per-matrix allocation outside the slab; pricing and load both add it.
+        pack_mode = 1;
+        CHECK(prepare(false));
+        uint64_t packed_price = 0;
+        CHECK(NativeDense::weight_bytes_for(shards, table, true, 0, 3, packed_price, err));
+        CHECK(dense.load(shards, table, err, true));
+        CHECK(packed_price == slab + 2 * 1088u && dense.allocated_bytes() == packed_price);
+        CHECK(registered == 2 && exact(q, 1) && exact(key, 2) && exact(k, 3));
+        dense.release();
+        CHECK(registered == 0);
+        pack_mode = 0;
+#if defined(_WIN32)
+        _putenv_s("STRATA_NATIVE_DENSE_ARENA", "0");
+#else
+        setenv("STRATA_NATIVE_DENSE_ARENA", "0", 1);
+#endif
+        std::puts("native dense arena: one contiguous slab, exact price, byte-exact matrices");
+    }
     std::puts("native_dense_staging_test: PASS");
 }

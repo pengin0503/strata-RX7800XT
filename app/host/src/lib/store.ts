@@ -939,8 +939,12 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
       if (reattach && (err as { status?: number } | null)?.status === 404) {
         patchAssistant((m) => ({ ...m, streaming: false, drafts: undefined }));
       } else if (!turnAbort.signal.aborted && (err as { name?: string } | null)?.name !== 'AbortError') {
-        patchAssistant((m) => ({ ...m, streaming: false, drafts: undefined, error: err instanceof Error ? err.message : 'Engine error' }));
-        pushToast('error', 'Generation failed', err instanceof Error ? err.message : undefined);
+        // A thrown stream error is the same failure as an SSE error frame: show plain words with a next step,
+        // and keep the original technical line under Details instead of pasting JSON into the chat or a toast.
+        const failure = chatFailure(err instanceof Error ? err.message : 'Engine error');
+        const detail = failure.kind !== 'plain' && failure.detail && failure.detail !== failure.message ? failure.detail : undefined;
+        patchAssistant((m) => ({ ...m, streaming: false, drafts: undefined, error: failure.message, ...(detail ? { errorDetail: detail } : {}) }));
+        pushToast('error', 'Generation failed', failure.message);
       } else {
         patchAssistant((m) => ({ ...m, streaming: false, drafts: undefined }));
       }

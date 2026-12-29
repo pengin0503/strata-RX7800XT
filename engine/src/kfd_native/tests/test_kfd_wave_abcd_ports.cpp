@@ -3644,6 +3644,7 @@ void test_gguf_memory_load_path() {
         strata::common::GgufCursorLimits lim{};
         strata::common::GgufCursor fc(fp, static_cast<uint64_t>(bytes.size()), lim);
         strata::common::GgufCursor mc(bytes.data(), static_cast<uint64_t>(bytes.size()), lim);
+        fc.set_buffered_skip(true);
         KFD_CHECK(!fc.is_memory() && mc.is_memory());
         strata::common::GgufHeader fh{}, mh{};
         KFD_CHECK(fc.read_header(fh) && mc.read_header(mh));
@@ -3659,6 +3660,7 @@ void test_gguf_memory_load_path() {
         KFD_CHECK(fc.skip_bytes(12u) && mc.skip_bytes(12u));
         KFD_CHECK(fc.pos() == mc.pos());
         KFD_CHECK(!mc.skip_bytes(static_cast<uint64_t>(bytes.size()) + 1u));
+        KFD_CHECK(!fc.skip_bytes(static_cast<uint64_t>(bytes.size()) + 1u));
         KFD_CHECK(!mc.read_bytes(nullptr, 1u));
         std::fclose(fp);
     }
@@ -3681,6 +3683,26 @@ void test_gguf_memory_load_path() {
               file_summary.tensors[0].data_offset == mem_summary.tensors[0].data_offset &&
               file_summary.tensors[0].ggml_type == mem_summary.tensors[0].ggml_type &&
               file_summary.tensors[0].dims == mem_summary.tensors[0].dims);
+    KFD_CHECK(!strata::glimmer::gguf_fast_skip_enabled(nullptr));
+    KFD_CHECK(!strata::glimmer::gguf_fast_skip_enabled(""));
+    KFD_CHECK(!strata::glimmer::gguf_fast_skip_enabled("0"));
+    KFD_CHECK(!strata::glimmer::gguf_fast_skip_enabled("true"));
+    KFD_CHECK(strata::glimmer::gguf_fast_skip_enabled("1"));
+    KFD_CHECK(::setenv("STRATA_KFD_GGUF_FAST_SKIP", "1", 1) == 0);
+    strata::glimmer::GlimmerGgufSummary fast_summary{};
+    KFD_CHECK(strata::glimmer::inspect_glimmer_gguf(tmp.string(), fast_summary, err));
+    KFD_CHECK(::unsetenv("STRATA_KFD_GGUF_FAST_SKIP") == 0);
+    KFD_CHECK(fast_summary.tensor_count == file_summary.tensor_count &&
+              fast_summary.kv_count == file_summary.kv_count);
+    KFD_CHECK(fast_summary.tensor_data_offset == file_summary.tensor_data_offset &&
+              fast_summary.architecture == file_summary.architecture);
+    KFD_CHECK(fast_summary.tensors.size() == file_summary.tensors.size());
+    for (size_t i = 0; i < fast_summary.tensors.size(); ++i) {
+        KFD_CHECK(fast_summary.tensors[i].name == file_summary.tensors[i].name &&
+                  fast_summary.tensors[i].data_offset == file_summary.tensors[i].data_offset &&
+                  fast_summary.tensors[i].ggml_type == file_summary.tensors[i].ggml_type &&
+                  fast_summary.tensors[i].dims == file_summary.tensors[i].dims);
+    }
     strata::glimmer::GlimmerGgufSummary empty_summary{};
     KFD_CHECK(!strata::glimmer::inspect_glimmer_gguf_bytes({}, empty_summary, err));
     KFD_CHECK(!strata::glimmer::inspect_glimmer_gguf_bytes(

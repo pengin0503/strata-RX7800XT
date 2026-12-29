@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <limits>
 #include <memory>
@@ -35,6 +36,12 @@
 #include <vector>
 
 namespace strata::glimmer {
+
+// Default-OFF load-time optimization: skip short metadata string/numeric
+// ranges through the buffered stdio stream instead of one lseek per item.
+[[nodiscard]] inline bool gguf_fast_skip_enabled(const char* setting) noexcept {
+  return setting != nullptr && std::string_view(setting) == "1";
+}
 
 // ============================================================================
 // GGUF Metadata Key Constants (Verified against meta-models/Muse-Glimmer-1.5-30B-GGUF)
@@ -463,6 +470,7 @@ struct GlimmerGgufSummary {
 
   strata::common::GgufCursorLimits limits;
   strata::common::GgufCursor cursor(fp.get(), file_size, limits);
+  cursor.set_buffered_skip(gguf_fast_skip_enabled(std::getenv("STRATA_KFD_GGUF_FAST_SKIP")));
   return inspect_glimmer_gguf_cursor(cursor, file_size, out, err);
 }
 

@@ -150,6 +150,11 @@ class GgufCursor {
   const GgufCursorLimits& limits() const noexcept { return limits_; }
   bool is_memory() const noexcept { return memory_ != nullptr; }
 
+  // Default-OFF optimization: skip short file ranges by reading from the
+  // stdio buffer instead of issuing an lseek per range. Output bytes and
+  // bounds checks are identical to the direct-seek path.
+  void set_buffered_skip(bool enabled) noexcept { buffered_skip_ = enabled; }
+
   bool charge_kv_bytes(uint64_t n, std::string* err = nullptr) {
     uint64_t next = 0ULL;
     if (!checked_add_u64(kv_bytes_used_, n, next) || next > limits_.max_total_kv_bytes) {
@@ -213,6 +218,37 @@ class GgufCursor {
     if (!file_) {
       if (err) *err = "null GGUF file handle";
       return false;
+    }
+    if (buffered_skip_ && n <= kBufferedSkipMaxBytes) {
+      uint8_t scratch[4096];
+      uint64_t left = n;
+      while (left > 0ULL) {
+        const size_t chunk = static_cast<size_t>(
+            left < static_cast<uint64_t>(sizeof(scratch))
+                ? left : static_cast<uint64_t>(sizeof(scratch)));
+        const int saved_errno = errno;
+        errno = 0;
+        const size_t got = std::fread(scratch, 1U, chunk, file_);
+        const int read_errno = errno;
+        errno = saved_errno;
+        if (got != chunk) {
+          pos_ += static_cast<uint64_t>(got);
+          if (err) {
+            if (std::feof(file_)) {
+              *err = "unexpected EOF while skipping GGUF file";
+            } else if (std::ferror(file_)) {
+              *err = "I/O error while skipping GGUF file (errno=" +
+                     std::to_string(read_errno) + ")";
+            } else {
+              *err = "short read while skipping GGUF file";
+            }
+          }
+          return false;
+        }
+        left -= static_cast<uint64_t>(chunk);
+      }
+      pos_ += n;
+      return true;
     }
     const int saved_errno = errno;
     errno = 0;
@@ -445,12 +481,14 @@ class GgufCursor {
   }
 
  private:
+  static constexpr uint64_t kBufferedSkipMaxBytes = 64ULL * 1024ULL;
   std::FILE* file_ = nullptr;
   const uint8_t* memory_ = nullptr;
   uint64_t file_size_ = 0ULL;
   uint64_t pos_ = 0ULL;
   uint64_t kv_bytes_used_ = 0ULL;
   GgufCursorLimits limits_{};
+  bool buffered_skip_ = false;
 };
 
 }  // namespace strata::common

@@ -664,20 +664,48 @@ class Catalog:
 
     @staticmethod
     def _downloaded_gb(folder: Path, kind: str) -> float:
+        """Bytes already on disk for this download (#12131): completed shards AND `.part` files, deduped and clamped
+        to each file's expected size so an oversized stale `.part` never claims bytes that have not been fetched."""
         if kind == "hy4-flash":
             from strata_control import hy4_family
-            allowed = hy4_family.FILES
+            allowed = {n: f[0] for n, f in hy4_family.FILES.items()}
         elif kind == "inkling-2-mini":
             from strata_control import inkling_family
-            allowed = inkling_family.ALL_FILES
+            allowed = {n: f[0] for n, f in inkling_family.ALL_FILES.items()}
         else:
             allowed = None
         with os.scandir(folder) as entries:
-            if allowed is not None:
-                size = sum(e.stat().st_size for e in entries if e.name.endswith(".strata") and e.name in allowed)
+            found = {}
+            for e in entries:
+                try:
+                    found[e.name] = e.stat().st_size
+                except OSError:
+                    pass
+        size = 0
+        if allowed is not None:
+            for name, expected in allowed.items():
+                exp = max(0, int(expected or 0))
+                got = found.get(name)
+                if got is None:                        # the completed file wins over a stale leftover .part
+                    got = found.get(name + ".part")
+                if got is not None:
+                    size += min(got, exp) if exp else got
+            return size / 1e9
+        done = {n for n in found
+                if n.endswith(".gguf") and not n.lower().startswith("mmproj")}
+        seen = set()
+        for name, sz in found.items():
+            if name.endswith(".gguf") and not name.lower().startswith("mmproj"):
+                key = name
+            elif name.endswith(".gguf.part") and name[:-5] not in done \
+                    and not name.lower().startswith("mmproj"):
+                key = name[:-5]
             else:
-                size = sum(e.stat().st_size for e in entries
-                           if e.name.endswith(".gguf") and not e.name.lower().startswith("mmproj"))
+                continue
+            if key in seen:
+                continue
+            seen.add(key)
+            size += sz
         return size / 1e9
 
     def unavailable(self, hw: dict | None = None) -> list[tuple[str, str]]:

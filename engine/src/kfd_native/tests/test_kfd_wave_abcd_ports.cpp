@@ -8,6 +8,7 @@
 #include "../glimmer/hip/glimmer_suffix_frontier.hpp"
 #include "kfd_df2_wave_bc.hpp"
 #include "kfd_global_kv_2bit.hpp"
+#include "kfd_single_shot_fp16_budget.hpp"
 #include "kfd_hetero_2gpu.hpp"
 #include "kfd_http_server.hpp"
 #include "kfd_batch.hpp"
@@ -2500,6 +2501,114 @@ void test_df2_weight_layout() {
         KFD_CHECK(ffn.upload(matrix, gate == 8u ? 12u : 8u, gate) == Upload::Invalid);
     }
 }
+
+// Experimental port 36 (default OFF): single-shot FP16 upper bound from the
+// selected compressed codec's slab bytes. Docs:
+// docs/research/RX7800XT_GLIMMER_PORTS_36_47.md#p36
+void test_port36_single_shot_fp16_budget() {
+    using namespace kv2bit;
+    static_assert(kGlobalFp16RowBytes == 13312ull);
+    static_assert(!fits_headless_global_slab_budget(0ull, uint64_t{OskarKivi2BitConfig::kHeadlessVramMiB} << 20));
+    static_assert(fits_headless_global_slab_budget(
+        RotG4KvLayout::bytes_for(262144u), uint64_t{OskarKivi2BitConfig::kHeadlessVramMiB} << 20));
+    constexpr uint64_t kHeadless = uint64_t{OskarKivi2BitConfig::kHeadlessVramMiB} << 20;
+    constexpr uint64_t kDisplay  = 15360ull << 20;
+
+    // OFF path (default) and server/JSONL / legacy-2bit paths are bit-identical
+    // to the pre-port36 fp16_limit expression.
+    const uint32_t ctxs[] = {0u, 1u, 2111u, 2112u, 2113u, 38912u, 65536u,
+                             131072u, 262144u, 458752u, 458753u, 1048576u, 1048577u};
+    for (uint32_t ctx : ctxs) {
+        const uint32_t legacy = GlobalKvPool2BitLayout::fp16_capacity(ctx);
+        for (bool rotg4 : {false, true}) {
+            for (uint64_t cap : {kDisplay, kHeadless}) {
+                const auto off = single_shot_fp16_budget(ctx, true, rotg4, false, true, cap);
+                KFD_CHECK(off.fp16_limit == legacy);
+                KFD_CHECK(!off.used_rotg4_budget && !off.rejected_budget);
+                const auto server = single_shot_fp16_budget(ctx, true, rotg4, true, false, cap);
+                KFD_CHECK(server.fp16_limit == legacy);
+                KFD_CHECK(!server.used_rotg4_budget && !server.rejected_budget);
+                const auto legacy_2bit = single_shot_fp16_budget(ctx, true, false, true, true, cap);
+                KFD_CHECK(legacy_2bit.fp16_limit == legacy);
+                KFD_CHECK(!legacy_2bit.used_rotg4_budget && !legacy_2bit.rejected_budget);
+            }
+        }
+        const auto uncompressed = single_shot_fp16_budget(ctx, false, false, true, true, kHeadless);
+        KFD_CHECK(uncompressed.fp16_limit == ctx);
+        KFD_CHECK(uncompressed.slab_bytes == 0ull);
+        KFD_CHECK(!uncompressed.used_rotg4_budget && !uncompressed.rejected_budget);
+        KFD_CHECK(codec_slab_bytes(ctx, false) == GlobalKvPool2BitLayout::bytes_for(ctx));
+        KFD_CHECK(codec_slab_bytes(ctx, true) == RotG4KvLayout::bytes_for(ctx));
+    }
+
+    // Design-doc table: RotG4 slab expressed as exact FP16 Global rows.
+    struct DocRow { uint32_t ctx; uint32_t legacy_rows; uint32_t rotg4_rows; uint64_t slab_bytes; };
+    constexpr DocRow kDocRows[] = {
+        {65536u,  11031u, 21932u, 291958784ull},  // 278.43 MiB
+        {131072u, 20247u, 42412u, 564588544ull},  // 538.43 MiB
+        {262144u, 38679u, 83372u, 1109848064ull}, // 1,058.43 MiB
+        {458752u, 66327u, 144812u, 1927737344ull},// 1,838.43 MiB
+    };
+    for (const auto& r : kDocRows) {
+        KFD_CHECK(GlobalKvPool2BitLayout::fp16_capacity(r.ctx) == r.legacy_rows);
+        KFD_CHECK(RotG4KvLayout::bytes_for(r.ctx) == r.slab_bytes);
+        const auto b = single_shot_fp16_budget(r.ctx, true, true, true, true, kHeadless);
+        KFD_CHECK(b.fp16_limit == r.rotg4_rows);
+        KFD_CHECK(b.slab_bytes == r.slab_bytes);
+        KFD_CHECK(b.used_rotg4_budget && !b.rejected_budget);
+        KFD_CHECK(b.fp16_limit * kGlobalFp16RowBytes <= b.slab_bytes);
+        KFD_CHECK((uint64_t{b.fp16_limit} + 1ull) * kGlobalFp16RowBytes > b.slab_bytes);
+        // Display state (15,360 MiB cap) admits only slabs that fit that cap.
+        const auto disp = single_shot_fp16_budget(r.ctx, true, true, true, true, kDisplay);
+        if (fits_headless_global_slab_budget(r.slab_bytes, kDisplay)) {
+            KFD_CHECK(disp.fp16_limit == r.rotg4_rows && disp.used_rotg4_budget && !disp.rejected_budget);
+        } else {
+            KFD_CHECK(disp.fp16_limit == r.legacy_rows && !disp.used_rotg4_budget && disp.rejected_budget);
+        }
+    }
+
+    // Design-doc 38,401-token example: ctx=262,144 reservation, live_bound=38,912.
+    // OFF selects lossy RotG4 (legacy cap 38,679 < 38,912); ON stays exact FP16
+    // (limit 83,372 >= 38,912) and allocates only 494 MiB of the 1,058.43 MiB slab.
+    constexpr uint32_t kCtx = 262144u;
+    constexpr uint64_t kLiveBound = 38912ull;
+    constexpr uint32_t kLegacyLimit = GlobalKvPool2BitLayout::fp16_capacity(kCtx);
+    const auto on = single_shot_fp16_budget(kCtx, true, true, true, true, kHeadless);
+    KFD_CHECK(kLegacyLimit < kLiveBound);
+    KFD_CHECK(on.fp16_limit == 83372u && on.used_rotg4_budget);
+    KFD_CHECK(uint64_t{on.fp16_limit} >= kLiveBound);
+    const int32_t fp16_rows = bounded_fp16_rows(kLiveBound, on.fp16_limit);
+    KFD_CHECK(fp16_rows == static_cast<int32_t>(kLiveBound));
+    KFD_CHECK(static_cast<uint64_t>(fp16_rows) * kGlobalFp16RowBytes <= on.slab_bytes);
+    // Boundary around the new cap: live_bound == limit stays FP16, +1 compresses.
+    KFD_CHECK(bounded_fp16_rows(on.fp16_limit, on.fp16_limit) == static_cast<int32_t>(on.fp16_limit));
+    KFD_CHECK(static_cast<uint64_t>(bounded_fp16_rows(uint64_t{on.fp16_limit} + 1ull, on.fp16_limit)) <=
+              on.fp16_limit);
+
+    // Guard rejections fall back to the legacy limit, never to an unbudgeted switch.
+    const auto over_ctx = single_shot_fp16_budget(458753u, true, true, true, true, kHeadless);
+    KFD_CHECK(over_ctx.rejected_budget && !over_ctx.used_rotg4_budget);
+    KFD_CHECK(over_ctx.fp16_limit == GlobalKvPool2BitLayout::fp16_capacity(458753u));
+    KFD_CHECK(over_ctx.slab_bytes == 0ull);
+    const uint64_t fixed = uint64_t{OskarKivi2BitConfig::kFixedSubtotalMiB} << 20;
+    const uint64_t tight_cap = fixed + RotG4KvLayout::bytes_for(kCtx) - 1ull;
+    const auto tight = single_shot_fp16_budget(kCtx, true, true, true, true, tight_cap);
+    KFD_CHECK(tight.rejected_budget && !tight.used_rotg4_budget);
+    KFD_CHECK(tight.fp16_limit == kLegacyLimit);
+    const auto at_cap = single_shot_fp16_budget(
+        kCtx, true, true, true, true, fixed + RotG4KvLayout::bytes_for(kCtx));
+    KFD_CHECK(!at_cap.rejected_budget && at_cap.used_rotg4_budget);
+
+    // Sweep small contexts for OFF-path identity and ON-path budget invariants.
+    for (uint32_t ctx = 1u; ctx <= 4096u; ++ctx) {
+        const auto off = single_shot_fp16_budget(ctx, true, true, false, true, kHeadless);
+        KFD_CHECK(off.fp16_limit == GlobalKvPool2BitLayout::fp16_capacity(ctx));
+        const auto on_ctx = single_shot_fp16_budget(ctx, true, true, true, true, kHeadless);
+        KFD_CHECK(on_ctx.fp16_limit <= ctx);
+        KFD_CHECK(uint64_t{on_ctx.fp16_limit} * kGlobalFp16RowBytes <= on_ctx.slab_bytes);
+        KFD_CHECK(on_ctx.fp16_limit >= off.fp16_limit);
+    }
+}
 } // namespace
 
 int main() {
@@ -2535,6 +2644,7 @@ int main() {
     test_batch_jsonl_contract();
     test_df2_q8_0_to_bf16_dequant_contract();
     test_df2_weight_layout();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (32/32, 0 HIP, 0 ROCr)\n";
+    test_port36_single_shot_fp16_budget();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (33/33, 0 HIP, 0 ROCr)\n";
     return 0;
 }

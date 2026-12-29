@@ -5,6 +5,7 @@
 #include "kfd_shared_row_attn.hpp"
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_global_kv_2bit.hpp"
+#include "kfd_single_shot_fp16_budget.hpp"
 #include "kfd_df2_speculative.hpp"
 #include "kfd_hsaco_registry.hpp"
 #include "pm4_ib_engine.hpp"
@@ -622,6 +623,9 @@ int main(int argc, char** argv) {
     bool wmma_tail = false;
     const char* pf384_env = std::getenv("STRATA_KFD_PF384");
     bool enable_pf384 = (pf384_env != nullptr && std::string_view(pf384_env) == "1");
+    const char* rotg4_fp16_env = std::getenv("STRATA_KFD_ROTG4_FP16_BUDGET");
+    const bool enable_rotg4_fp16_budget =
+        rotg4_fp16_env != nullptr && std::string_view(rotg4_fp16_env) == "1";
     bool disable_head_screen = false;
     int32_t hs_hot         = 16;
     uint32_t v16_sk_down   = 4u;
@@ -1040,7 +1044,12 @@ int main(int argc, char** argv) {
     const size_t reserve = (!multi_req_mode && dflash2_on && !tree_mode && max_tokens > 1) ? 15u : 0u;
     const size_t live_bound = multi_req_mode ? batch.live_bound()
                                              : (prompt_ids.size() + static_cast<size_t>(max_tokens - 1) + reserve);
-    const auto fp16_limit = kv_2bit ? KvLayout::fp16_capacity(ctx_len) : static_cast<uint32_t>(ctx_len);
+    // Experimental port 36 (default OFF): single-shot FP16 limit from the actually
+    // selected codec's slab bytes. Servers/JSONL batches always keep the legacy limit.
+    const auto fp16_budget = kv2bit::single_shot_fp16_budget(
+        static_cast<uint32_t>(ctx_len), kv_2bit, use_rotg4,
+        enable_rotg4_fp16_budget, !multi_req_mode, amd_cap);
+    const auto fp16_limit = fp16_budget.fp16_limit;
     const bool cold = live_bound > fp16_limit;
     if (kv_2bit && !KvLayout::bytes_for(ctx_len)) {
         std::cerr << "[FAIL] --kv-2bit requires --ctx <= " << KvLayout::Config::kMaxCtx << "\n";
@@ -1400,6 +1409,11 @@ int main(int argc, char** argv) {
     if (kv_2bit) {
         std::cout << "  Global KV budget=" << KvLayout::bytes_for(ctx_len)
                   << " fp16_rows=" << glob_fp16_cap << " compressed=" << cold << "\n";
+        if (fp16_budget.used_rotg4_budget || fp16_budget.rejected_budget) {
+            std::cout << "  [PORT36] rotg4_fp16_budget=" << fp16_budget.used_rotg4_budget
+                      << " rotg4_slab_bytes=" << fp16_budget.slab_bytes
+                      << " fp16_limit=" << fp16_limit << "\n";
+        }
         if (cold) std::cout << "  [EXPERIMENTAL] Lossy global KV beyond the FP16 budget. Long-context KL gate pending.\n";
     }
     const uint64_t swa_kv_bytes  = static_cast<uint64_t>(swa_cap) * KV * sizeof(uint16_t);
@@ -1412,7 +1426,7 @@ int main(int argc, char** argv) {
     kv2bit::GlobalKvPool2BitLayout kv2bit_layout{};
     KfdBuffer kv2bit_slab{};
     GlobalKv2BitSlabSpec kv2bit_spec{
-        .slab_bytes = use_rotg4 ? kv2bit::RotG4KvLayout::bytes_for(ctx_len) : KvLayout::bytes_for(ctx_len)};
+        .slab_bytes = kv2bit::codec_slab_bytes(static_cast<uint32_t>(ctx_len), use_rotg4)};
     if (cold && !kv2bit_spec.fits_headless_budget()) {
         std::cerr << "[FAIL] GlobalKv2BitSlabSpec exceeds 15,872 MiB headless VRAM budget\n";
         return 1;

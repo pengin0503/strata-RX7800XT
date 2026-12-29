@@ -658,6 +658,9 @@ int main(int argc, char** argv) {
     const char* system_prefix_env = std::getenv("STRATA_KFD_SYSTEM_PREFIX");
     const bool enable_system_prefix =
         system_prefix_env != nullptr && std::string_view(system_prefix_env) == "1";
+    const char* gguf_mmap_parse_env = std::getenv("STRATA_KFD_GGUF_MMAP_PARSE");
+    const bool enable_gguf_mmap_parse =
+        gguf_mmap_parse_env != nullptr && std::string_view(gguf_mmap_parse_env) == "1";
     bool disable_head_screen = false;
     int32_t hs_hot         = 16;
     uint32_t v16_sk_down   = 4u;
@@ -1031,7 +1034,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     loader::GlimmerModelWeightMap wmap;
-    if (!wmap.load_from_mapped(std::move(mapped), loader::ArtifactKind::kTargetModel, err)) {
+    if (!wmap.load_from_mapped(std::move(mapped), loader::ArtifactKind::kTargetModel, err,
+                               enable_gguf_mmap_parse)) {
         std::cerr << "[FAIL] load_from_mapped: " << err << "\n";
         return 1;
     }
@@ -1040,7 +1044,10 @@ int main(int argc, char** argv) {
     tokenizer::TokenizerLimits tlim{};
     tlim.max_vocab_size = 512000u;
     tlim.max_merges     = 1048576u;
-    if (!tok.load_from_gguf_file(model_path, tlim, &err)) {
+    const bool tok_loaded = enable_gguf_mmap_parse
+        ? tok.load_from_gguf_bytes(wmap.file.bytes(), tlim, &err)
+        : tok.load_from_gguf_file(model_path, tlim, &err);
+    if (!tok_loaded) {
         std::cerr << "[FAIL] tokenizer load: " << err << "\n";
         return 1;
     }
@@ -1786,7 +1793,7 @@ int main(int argc, char** argv) {
                     out_w_buf->gpu_va, tok_embd_buf->gpu_va, d_btaps_f16->gpu_va,
                     V, H, df2_path, staging, df2_rp, tok_embd_qt,
                     wmap.summary.model_name, wmap.summary.parsed_config.max_context,
-                    lm_v_amd)) {
+                    lm_v_amd, enable_gguf_mmap_parse)) {
                 drv.free_buffer(*tmp_rp);
                 return 1;
             }

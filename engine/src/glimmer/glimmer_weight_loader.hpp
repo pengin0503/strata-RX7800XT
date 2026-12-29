@@ -343,14 +343,18 @@ struct GlimmerModelWeightMap {
 
   [[nodiscard]] bool load_from_mapped(MappedGgufFile&& mapped,
                                       ArtifactKind artifact_kind,
-                                      std::string& err) {
+                                      std::string& err,
+                                      bool inspect_from_mapping = false) {
     if (!mapped.is_open()) {
       err = "cannot load weight map from unopened MappedGgufFile";
       return false;
     }
 
     GlimmerGgufSummary parsed{};
-    if (!inspect_glimmer_gguf(mapped.path(), parsed, err)) {
+    const bool inspected = inspect_from_mapping
+                               ? inspect_glimmer_gguf_bytes(mapped.bytes(), parsed, err)
+                               : inspect_glimmer_gguf(mapped.path(), parsed, err);
+    if (!inspected) {
       return false;
     }
 
@@ -446,10 +450,11 @@ struct GlimmerModelWeightMap {
 
   [[nodiscard]] bool load_file(const std::string& path,
                                ArtifactKind artifact_kind,
-                               std::string& err) {
+                               std::string& err,
+                               bool inspect_from_mapping = false) {
     MappedGgufFile mapped;
     if (!mapped.open(path, true, &err)) return false;
-    return load_from_mapped(std::move(mapped), artifact_kind, err);
+    return load_from_mapped(std::move(mapped), artifact_kind, err, inspect_from_mapping);
   }
 
   void apply_residency_plan(const mem::ResidencyPlan& plan) noexcept {

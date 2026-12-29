@@ -436,60 +436,25 @@ class GlimmerBpeTokenizer {
     clim.max_total_kv_bytes = limits.max_total_kv_bytes;
 
     strata::common::GgufCursor cursor(fp.get(), file_bytes, clim);
-    strata::common::GgufHeader hdr{};
-    if (!cursor.read_header(hdr, err)) {
+    const bool ok = load_from_gguf_cursor(cursor, limits, err);
+    fp.reset();
+    return ok;
+  }
+
+  // Loads tokenizer metadata from an already mapped/owned GGUF byte range.
+  [[nodiscard]] bool load_from_gguf_bytes(std::span<const uint8_t> bytes,
+                                          const TokenizerLimits& limits = {},
+                                          std::string* err = nullptr) {
+    if (bytes.empty() || bytes.data() == nullptr) {
+      if (err) *err = "empty GGUF byte buffer for tokenizer";
       return false;
     }
-
-    std::vector<std::string> tokens;
-    std::vector<std::string> merges;
-    std::vector<int32_t> token_types;
-    int32_t bos_id = GlimmerConfig::kBosTokenId;
-    int32_t eos_id = GlimmerConfig::kEosTokenId;
-
-    for (uint64_t i = 0; i < hdr.kv_count; ++i) {
-      std::string key;
-      if (!cursor.read_string(key, true, err)) {
-        return false;
-      }
-      uint32_t vtype_raw = 0U;
-      if (!cursor.read_u32(vtype_raw, err) ||
-          !strata::common::is_valid_gguf_value_type(vtype_raw)) {
-        if (err) *err = "invalid GGUF KV value type";
-        return false;
-      }
-      const auto vtype = static_cast<strata::common::GgufValueType>(vtype_raw);
-
-      if (key == "tokenizer.ggml.tokens" && vtype == strata::common::GgufValueType::Array) {
-        if (!read_string_array(cursor, limits.max_vocab_size, limits.max_token_bytes, tokens, err)) {
-          return false;
-        }
-      } else if (key == "tokenizer.ggml.merges" && vtype == strata::common::GgufValueType::Array) {
-        if (!read_string_array(cursor, limits.max_merges, limits.max_merge_bytes, merges, err)) {
-          return false;
-        }
-      } else if (key == "tokenizer.ggml.token_type" && vtype == strata::common::GgufValueType::Array) {
-        if (!read_i32_array(cursor, limits.max_vocab_size, token_types, err)) {
-          return false;
-        }
-      } else if (key == "tokenizer.ggml.bos_token_id" && vtype == strata::common::GgufValueType::Uint32) {
-        uint32_t v = 0U;
-        if (!cursor.read_u32(v, err)) { return false; }
-        bos_id = static_cast<int32_t>(v);
-      } else if (key == "tokenizer.ggml.eos_token_id" && vtype == strata::common::GgufValueType::Uint32) {
-        uint32_t v = 0U;
-        if (!cursor.read_u32(v, err)) { return false; }
-        eos_id = static_cast<int32_t>(v);
-      } else {
-        if (!cursor.skip_value(vtype_raw, 0U, err)) {
-          return false;
-        }
-      }
-    }
-
-    fp.reset();
-    return load_from_vocab(std::move(tokens), std::move(merges), std::move(token_types),
-                           bos_id, eos_id, limits, err);
+    strata::common::GgufCursorLimits clim{};
+    clim.max_string_bytes = 4ULL * 1024ULL * 1024ULL;
+    clim.max_array_elements = std::max(limits.max_vocab_size, limits.max_merges);
+    clim.max_total_kv_bytes = limits.max_total_kv_bytes;
+    strata::common::GgufCursor cursor(bytes.data(), static_cast<uint64_t>(bytes.size()), clim);
+    return load_from_gguf_cursor(cursor, limits, err);
   }
 
 #ifdef GLIMMER_HAVE_PCRE2
@@ -617,6 +582,63 @@ class GlimmerBpeTokenizer {
   }
 
  private:
+  [[nodiscard]] bool load_from_gguf_cursor(strata::common::GgufCursor& cursor,
+                                           const TokenizerLimits& limits,
+                                           std::string* err) {
+    strata::common::GgufHeader hdr{};
+    if (!cursor.read_header(hdr, err)) {
+      return false;
+    }
+
+    std::vector<std::string> tokens;
+    std::vector<std::string> merges;
+    std::vector<int32_t> token_types;
+    int32_t bos_id = GlimmerConfig::kBosTokenId;
+    int32_t eos_id = GlimmerConfig::kEosTokenId;
+
+    for (uint64_t i = 0; i < hdr.kv_count; ++i) {
+      std::string key;
+      if (!cursor.read_string(key, true, err)) {
+        return false;
+      }
+      uint32_t vtype_raw = 0U;
+      if (!cursor.read_u32(vtype_raw, err) ||
+          !strata::common::is_valid_gguf_value_type(vtype_raw)) {
+        if (err) *err = "invalid GGUF KV value type";
+        return false;
+      }
+      const auto vtype = static_cast<strata::common::GgufValueType>(vtype_raw);
+
+      if (key == "tokenizer.ggml.tokens" && vtype == strata::common::GgufValueType::Array) {
+        if (!read_string_array(cursor, limits.max_vocab_size, limits.max_token_bytes, tokens, err)) {
+          return false;
+        }
+      } else if (key == "tokenizer.ggml.merges" && vtype == strata::common::GgufValueType::Array) {
+        if (!read_string_array(cursor, limits.max_merges, limits.max_merge_bytes, merges, err)) {
+          return false;
+        }
+      } else if (key == "tokenizer.ggml.token_type" && vtype == strata::common::GgufValueType::Array) {
+        if (!read_i32_array(cursor, limits.max_vocab_size, token_types, err)) {
+          return false;
+        }
+      } else if (key == "tokenizer.ggml.bos_token_id" && vtype == strata::common::GgufValueType::Uint32) {
+        uint32_t v = 0U;
+        if (!cursor.read_u32(v, err)) { return false; }
+        bos_id = static_cast<int32_t>(v);
+      } else if (key == "tokenizer.ggml.eos_token_id" && vtype == strata::common::GgufValueType::Uint32) {
+        uint32_t v = 0U;
+        if (!cursor.read_u32(v, err)) { return false; }
+        eos_id = static_cast<int32_t>(v);
+      } else {
+        if (!cursor.skip_value(vtype_raw, 0U, err)) {
+          return false;
+        }
+      }
+    }
+
+    return load_from_vocab(std::move(tokens), std::move(merges), std::move(token_types),
+                           bos_id, eos_id, limits, err);
+  }
   static constexpr uint64_t pack_pair(uint32_t a, uint32_t b) noexcept {
     return (static_cast<uint64_t>(a) << 32U) | static_cast<uint64_t>(b);
   }

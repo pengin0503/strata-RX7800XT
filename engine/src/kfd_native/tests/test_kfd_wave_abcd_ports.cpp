@@ -6,6 +6,9 @@
 #include "../glimmer/hip/glimmer_kv_batch.hpp"
 #include "../glimmer/hip/glimmer_df2_topk.hpp"
 #include "../glimmer/hip/glimmer_suffix_frontier.hpp"
+#include "../glimmer/glimmer_gguf_schema.hpp"
+#include "../glimmer/glimmer_tokenizer.hpp"
+#include "../glimmer/glimmer_weight_loader.hpp"
 #include "kfd_df2_wave_bc.hpp"
 #include "kfd_global_kv_2bit.hpp"
 #include "kfd_single_shot_fp16_budget.hpp"
@@ -31,6 +34,8 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <mutex>
@@ -3518,6 +3523,183 @@ void test_fast_sse_host_path() {
     KFD_CHECK(slow_wire.ends_with("data: [DONE]\n\n"));
 }
 
+// 45c. Model-independent GGUF load path: memory-backed GgufCursor, mapped
+// weight-map inspection and tokenizer load produce identical metadata/IDs to
+// the legacy file path (STRATA_KFD_GGUF_MMAP_PARSE=1, default OFF).
+void test_gguf_memory_load_path() {
+    struct Builder {
+        std::vector<uint8_t> b;
+        void u32(uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i)));
+        }
+        void i32(int32_t v) { u32(static_cast<uint32_t>(v)); }
+        void u64(uint64_t v) {
+            for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i)));
+        }
+        void str(std::string_view s) {
+            u64(static_cast<uint64_t>(s.size()));
+            b.insert(b.end(), s.begin(), s.end());
+        }
+        void key(std::string_view k, uint32_t vtype) { str(k); u32(vtype); }
+    };
+    using namespace strata::glimmer::tokenizer;
+    ByteUnicodeTable bt;
+    std::vector<std::string> tokens;
+    tokens.reserve(268U);
+    for (uint32_t i = 0; i < 256U; ++i) tokens.push_back(bt.byte_to_utf8(static_cast<uint8_t>(i)));
+    for (const char* t : {"th", "the", "he", "llo", "hello", "ll",
+                          "<|begin_of_text|>", "<|end_of_text|>", "<|eot|>",
+                          "<|eom|>", "<|image|>", "<|thought|>"}) tokens.emplace_back(t);
+    const std::vector<std::string> merges = {"t h", "th e", "h e", "l l", "ll o", "he llo"};
+    constexpr uint64_t kv_count = 8;
+    Builder g;
+    g.b.insert(g.b.end(), {'G', 'G', 'U', 'F'});
+    g.u32(3u);
+    g.u64(1u);
+    g.u64(kv_count);
+    g.key("general.architecture", 8u);
+    g.str("other");
+    g.key("general.alignment", 4u);
+    g.u32(32u);
+    g.key("tokenizer.ggml.tokens", 9u);
+    g.u32(8u);
+    g.u64(tokens.size());
+    for (const auto& t : tokens) g.str(t);
+    g.key("tokenizer.ggml.token_type", 9u);
+    g.u32(5u);
+    g.u64(tokens.size());
+    for (size_t i = 0; i < tokens.size(); ++i) g.i32(i >= 262u ? 3 : 1);
+    g.key("tokenizer.ggml.merges", 9u);
+    g.u32(8u);
+    g.u64(merges.size());
+    for (const auto& m : merges) g.str(m);
+    g.key("tokenizer.ggml.bos_token_id", 4u);
+    g.u32(262u);
+    g.key("tokenizer.ggml.eos_token_id", 4u);
+    g.u32(263u);
+    g.key("test.skipped_array", 9u);
+    g.u32(4u);
+    g.u64(2u);
+    g.u32(7u);
+    g.u32(9u);
+    // One tiny tensor: name, ndims, dims [32,2], F32, offset 0.
+    g.str("test.tensor");
+    g.u32(2u);
+    g.u64(32u);
+    g.u64(2u);
+    g.u32(0u);
+    g.u64(0u);
+    while (g.b.size() % 32u) g.b.push_back(0u);
+    const size_t data_off = g.b.size();
+    g.b.resize(data_off + 32u * 2u * 4u, 0x5A);
+    const auto& bytes = g.b;
+
+    const auto tmp = std::filesystem::temp_directory_path() /
+        ("strata_gguf_memory_test_" + std::to_string(::getpid()) + ".gguf");
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        KFD_CHECK(out.good());
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        KFD_CHECK(out.good());
+    }
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } cleanup{tmp};
+
+    // Generic memory cursor matches file cursor reads/skips.
+    {
+        std::FILE* fp = std::fopen(tmp.c_str(), "rb");
+        KFD_CHECK(fp != nullptr);
+        strata::common::GgufCursorLimits lim{};
+        strata::common::GgufCursor fc(fp, static_cast<uint64_t>(bytes.size()), lim);
+        strata::common::GgufCursor mc(bytes.data(), static_cast<uint64_t>(bytes.size()), lim);
+        KFD_CHECK(!fc.is_memory() && mc.is_memory());
+        strata::common::GgufHeader fh{}, mh{};
+        KFD_CHECK(fc.read_header(fh) && mc.read_header(mh));
+        KFD_CHECK(fh.version == mh.version && fh.tensor_count == mh.tensor_count &&
+                  fh.kv_count == mh.kv_count);
+        std::string kf, km;
+        KFD_CHECK(fc.read_string(kf) && mc.read_string(km) && kf == km && kf == "general.architecture");
+        const uint32_t ft = [&] { uint32_t v = 0; KFD_CHECK(fc.read_u32(v)); return v; }();
+        const uint32_t mt = [&] { uint32_t v = 0; KFD_CHECK(mc.read_u32(v)); return v; }();
+        KFD_CHECK(ft == mt && ft == 8u);
+        KFD_CHECK(fc.skip_value(8u) && mc.skip_value(8u));
+        KFD_CHECK(fc.pos() == mc.pos());
+        KFD_CHECK(fc.skip_bytes(12u) && mc.skip_bytes(12u));
+        KFD_CHECK(fc.pos() == mc.pos());
+        KFD_CHECK(!mc.skip_bytes(static_cast<uint64_t>(bytes.size()) + 1u));
+        KFD_CHECK(!mc.read_bytes(nullptr, 1u));
+        std::fclose(fp);
+    }
+
+    // Weight-map inspection from mapped bytes matches the path inspector.
+    strata::glimmer::GlimmerGgufSummary file_summary{}, mem_summary{};
+    std::string err;
+    KFD_CHECK(strata::glimmer::inspect_glimmer_gguf(tmp.string(), file_summary, err));
+    KFD_CHECK(strata::glimmer::inspect_glimmer_gguf_bytes(bytes, mem_summary, err));
+    KFD_CHECK(file_summary.version == mem_summary.version);
+    KFD_CHECK(file_summary.tensor_count == mem_summary.tensor_count && file_summary.tensor_count == 1u);
+    KFD_CHECK(file_summary.kv_count == mem_summary.kv_count && file_summary.kv_count == kv_count);
+    KFD_CHECK(file_summary.alignment == mem_summary.alignment && file_summary.alignment == 32u);
+    KFD_CHECK(file_summary.tensor_data_offset == mem_summary.tensor_data_offset &&
+              file_summary.tensor_data_offset == data_off);
+    KFD_CHECK(file_summary.architecture == mem_summary.architecture && file_summary.architecture == "other");
+    KFD_CHECK(file_summary.tensors.size() == mem_summary.tensors.size() &&
+              file_summary.tensors.size() == 1u);
+    KFD_CHECK(file_summary.tensors[0].name == mem_summary.tensors[0].name &&
+              file_summary.tensors[0].data_offset == mem_summary.tensors[0].data_offset &&
+              file_summary.tensors[0].ggml_type == mem_summary.tensors[0].ggml_type &&
+              file_summary.tensors[0].dims == mem_summary.tensors[0].dims);
+    strata::glimmer::GlimmerGgufSummary empty_summary{};
+    KFD_CHECK(!strata::glimmer::inspect_glimmer_gguf_bytes({}, empty_summary, err));
+    KFD_CHECK(!strata::glimmer::inspect_glimmer_gguf_bytes(
+        std::span<const uint8_t>(bytes.data(), 12u), empty_summary, err));
+
+    strata::glimmer::loader::GlimmerModelWeightMap map_file, map_mem;
+    {
+        strata::glimmer::loader::MappedGgufFile f;
+        KFD_CHECK(f.open(tmp.string(), true, &err));
+        KFD_CHECK(map_file.load_from_mapped(std::move(f), strata::glimmer::loader::ArtifactKind::kTargetModel,
+                                            err, false));
+        strata::glimmer::loader::MappedGgufFile m;
+        KFD_CHECK(m.open(tmp.string(), true, &err));
+        KFD_CHECK(map_mem.load_from_mapped(std::move(m), strata::glimmer::loader::ArtifactKind::kTargetModel,
+                                           err, true));
+    }
+    KFD_CHECK(map_file.tensors.size() == 1u && map_mem.tensors.size() == 1u);
+    KFD_CHECK(map_file.tensors[0].name == map_mem.tensors[0].name);
+    KFD_CHECK(map_file.tensors[0].file_offset == map_mem.tensors[0].file_offset);
+    KFD_CHECK(map_file.tensors[0].byte_size == map_mem.tensors[0].byte_size &&
+              map_file.tensors[0].byte_size == 256u);
+    KFD_CHECK(map_file.summary.tensor_data_offset == map_mem.summary.tensor_data_offset);
+    const auto* tf = map_file.find("test.tensor");
+    const auto* tm = map_mem.find("test.tensor");
+    KFD_CHECK(tf && tm && tf->payload().size() == tm->payload().size() &&
+              std::memcmp(tf->payload().data(), tm->payload().data(), tf->payload().size()) == 0);
+
+    // Tokenizer loaded from mapped bytes matches the file path on IDs and decode.
+    TokenizerLimits tlim{};
+    tlim.max_vocab_size = 512000u;
+    tlim.max_merges = 1048576u;
+    GlimmerBpeTokenizer tok_file, tok_mem;
+    KFD_CHECK(tok_file.load_from_gguf_file(tmp.string(), tlim, &err));
+    KFD_CHECK(tok_mem.load_from_gguf_bytes(bytes, tlim, &err));
+    KFD_CHECK(tok_file.is_loaded() && tok_mem.is_loaded());
+    KFD_CHECK(tok_file.vocab_size() == tok_mem.vocab_size() &&
+              tok_file.vocab_size() == tokens.size());
+    KFD_CHECK(tok_file.bos_token_id() == tok_mem.bos_token_id() && tok_file.bos_token_id() == 262);
+    KFD_CHECK(tok_file.eos_token_id() == tok_mem.eos_token_id() && tok_file.eos_token_id() == 263);
+    std::vector<int32_t> id_f, id_m;
+    KFD_CHECK(tok_file.encode("hello the world <|eot|>", id_f, true));
+    KFD_CHECK(tok_mem.encode("hello the world <|eot|>", id_m, true));
+    KFD_CHECK(!id_f.empty() && id_f == id_m);
+    KFD_CHECK(tok_file.decode(id_f, true) == tok_mem.decode(id_m, true));
+    KFD_CHECK(tok_mem.decode(id_f, true) == "hello the world <|eot|>");
+    KFD_CHECK(!tok_mem.load_from_gguf_bytes({}, tlim, &err));
+}
+
 // 46. Glimmer port 35: system-prefix ring checkpoint policy (default OFF).
 void test_port35_system_prefix_checkpoint() {
     constexpr int swa_win = 2048;
@@ -4092,9 +4274,10 @@ int main() {
     test_port45_async_sse_writer();
     test_kfd_http_serve_tune_helpers();
     test_fast_sse_host_path();
+    test_gguf_memory_load_path();
     test_port35_system_prefix_checkpoint();
     test_rotg4_splitk_and_vocab_parallel_lm_head();
     test_port_upstream_11615_swa_tail_checkpoint();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (43/43, 0 HIP, 0 ROCr)\n";
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (44/44, 0 HIP, 0 ROCr)\n";
     return 0;
 }

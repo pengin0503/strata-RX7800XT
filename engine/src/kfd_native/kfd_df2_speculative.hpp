@@ -300,7 +300,8 @@ public:
                          uint32_t target_tok_embd_qt = 21u,
                          std::string_view target_model_name = {},
                          uint32_t target_max_context = 0u,
-                         int32_t target_out_w_rows = 0) {
+                         int32_t target_out_w_rows = 0,
+                         bool inspect_from_mapping = false) {
         drv_ = &drv;
         main_cq_ = &main_cq_ring;
         slot_ = gtt_slot;
@@ -321,7 +322,8 @@ public:
             return false;
         }
         glimmer::loader::GlimmerModelWeightMap wmap;
-        if (!wmap.load_from_mapped(std::move(mapped), glimmer::loader::ArtifactKind::kDFlash2Drafter, err)) {
+        if (!wmap.load_from_mapped(std::move(mapped), glimmer::loader::ArtifactKind::kDFlash2Drafter,
+                                   err, inspect_from_mapping)) {
             std::cerr << "[FAIL] Df2KfdEngine load_from_mapped: " << err << "\n";
             return false;
         }

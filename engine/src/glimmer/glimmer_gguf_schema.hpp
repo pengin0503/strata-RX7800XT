@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -206,34 +207,12 @@ struct GlimmerGgufSummary {
   std::vector<ClassifiedTensor> tensors;
 };
 
-[[nodiscard]] inline bool inspect_glimmer_gguf(const std::string& path,
-                                               GlimmerGgufSummary& out,
-                                               std::string& err) {
+[[nodiscard]] inline bool inspect_glimmer_gguf_cursor(
+    strata::common::GgufCursor& cursor,
+    uint64_t file_size,
+    GlimmerGgufSummary& out,
+    std::string& err) {
   static constexpr uint64_t kMaxTensorReserve = 65536ULL;
-
-  strata::common::RoFileDescriptor fd;
-  if (!fd.open(path)) {
-    err = "failed to open GGUF file: " + path;
-    return false;
-  }
-
-  uint64_t file_size = 0;
-  if (!fd.file_size(file_size)) {
-    err = "failed to stat GGUF file: " + path;
-    return false;
-  }
-
-  struct FileCloser {
-    void operator()(std::FILE* f) const noexcept { if (f) std::fclose(f); }
-  };
-  std::unique_ptr<std::FILE, FileCloser> fp(std::fopen(path.c_str(), "rb"));
-  if (!fp) {
-    err = "failed to open buffered GGUF stream: " + path;
-    return false;
-  }
-
-  strata::common::GgufCursorLimits limits;
-  strata::common::GgufCursor cursor(fp.get(), file_size, limits);
 
   strata::common::GgufHeader hdr;
   if (!cursor.read_header(hdr, &err)) {
@@ -456,6 +435,47 @@ struct GlimmerGgufSummary {
     return false;
   }
   return true;
+}
+
+[[nodiscard]] inline bool inspect_glimmer_gguf(const std::string& path,
+                                               GlimmerGgufSummary& out,
+                                               std::string& err) {
+  strata::common::RoFileDescriptor fd;
+  if (!fd.open(path)) {
+    err = "failed to open GGUF file: " + path;
+    return false;
+  }
+
+  uint64_t file_size = 0;
+  if (!fd.file_size(file_size)) {
+    err = "failed to stat GGUF file: " + path;
+    return false;
+  }
+
+  struct FileCloser {
+    void operator()(std::FILE* f) const noexcept { if (f) std::fclose(f); }
+  };
+  std::unique_ptr<std::FILE, FileCloser> fp(std::fopen(path.c_str(), "rb"));
+  if (!fp) {
+    err = "failed to open buffered GGUF stream: " + path;
+    return false;
+  }
+
+  strata::common::GgufCursorLimits limits;
+  strata::common::GgufCursor cursor(fp.get(), file_size, limits);
+  return inspect_glimmer_gguf_cursor(cursor, file_size, out, err);
+}
+
+[[nodiscard]] inline bool inspect_glimmer_gguf_bytes(std::span<const uint8_t> bytes,
+                                                     GlimmerGgufSummary& out,
+                                                     std::string& err) {
+  if (bytes.size() > 0U && bytes.data() == nullptr) {
+    err = "GGUF byte span has null data";
+    return false;
+  }
+  strata::common::GgufCursorLimits limits;
+  strata::common::GgufCursor cursor(bytes.data(), static_cast<uint64_t>(bytes.size()), limits);
+  return inspect_glimmer_gguf_cursor(cursor, static_cast<uint64_t>(bytes.size()), out, err);
 }
 
 }  // namespace strata::glimmer

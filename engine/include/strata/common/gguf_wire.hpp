@@ -138,10 +138,17 @@ class GgufCursor {
              const GgufCursorLimits& limits = GgufCursorLimits{}) noexcept
       : file_(file), file_size_(file_size), limits_(limits) {}
 
+  // Memory-backed cursor over an already mapped/owned GGUF byte range.
+  GgufCursor(const uint8_t* data,
+             uint64_t file_size,
+             const GgufCursorLimits& limits = GgufCursorLimits{}) noexcept
+      : memory_(data), file_size_(file_size), limits_(limits) {}
+
   uint64_t pos() const noexcept { return pos_; }
   uint64_t file_size() const noexcept { return file_size_; }
   uint64_t remaining() const noexcept { return file_size_ - pos_; }
   const GgufCursorLimits& limits() const noexcept { return limits_; }
+  bool is_memory() const noexcept { return memory_ != nullptr; }
 
   bool charge_kv_bytes(uint64_t n, std::string* err = nullptr) {
     uint64_t next = 0ULL;
@@ -160,9 +167,14 @@ class GgufCursor {
       return false;
     }
     if (n > 0U) {
-      if (!dst || !file_) {
+      if (!dst || (!memory_ && !file_)) {
         if (err) *err = "null buffer or GGUF file handle";
         return false;
+      }
+      if (memory_) {
+        std::memcpy(dst, memory_ + pos_, n);
+        pos_ += n64;
+        return true;
       }
       const int saved_errno = errno;
       errno = 0;
@@ -194,6 +206,10 @@ class GgufCursor {
       return false;
     }
     if (n == 0ULL) return true;
+    if (memory_) {
+      pos_ += n;
+      return true;
+    }
     if (!file_) {
       if (err) *err = "null GGUF file handle";
       return false;
@@ -430,6 +446,7 @@ class GgufCursor {
 
  private:
   std::FILE* file_ = nullptr;
+  const uint8_t* memory_ = nullptr;
   uint64_t file_size_ = 0ULL;
   uint64_t pos_ = 0ULL;
   uint64_t kv_bytes_used_ = 0ULL;

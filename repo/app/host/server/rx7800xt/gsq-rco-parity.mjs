@@ -4,8 +4,6 @@
  * and provides RX 7800 XT (gfx1101, 14.50 GiB Safe HIP Cap, 0-SSD) profile metadata.
  */
 
-export const QWEN4_STRATA_BUILDS = Object.freeze(['Compact', 'Balanced', 'Ultra']);
-
 export const QWEN4_GSQ_RCO_BUILDS = Object.freeze([
   'GSQ-RCO-IQ2_S',
   'GSQ-RCO-IQ3_XXS',

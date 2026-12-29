@@ -1,6 +1,10 @@
 import { useEffect, useState } from 'react';
 import { api } from '../lib/client';
 import { tr } from '../lib/i18n';
+import { guiFailureText } from '../lib/plain-errors';
+
+const SETTINGS_FAILURE_FALLBACK = 'The operation could not finish. Check the engine connection and try again.';
+const settingFailureText = (raw: unknown) => guiFailureText(raw, tr(SETTINGS_FAILURE_FALLBACK));
 
 interface PromptCacheSpreadState {
   enabled: boolean;
@@ -18,7 +22,7 @@ export function PromptCacheSpreadSetting() {
     api.get<PromptCacheSpreadState>('/api/native/prompt-cache-spread').then(value => {
       if (active) setState(value);
     }).catch(e => {
-      if (active) setError(e instanceof Error ? e.message : String(e));
+      if (active) setError(settingFailureText(e));
     });
     return () => { active = false; };
   }, []);
@@ -30,7 +34,7 @@ export function PromptCacheSpreadSetting() {
     try {
       setState(await api.post<PromptCacheSpreadState>('/api/native/prompt-cache-spread', { enabled: !state.enabled }));
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(settingFailureText(e));
     } finally {
       setPending(false);
     }

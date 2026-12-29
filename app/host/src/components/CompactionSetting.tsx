@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/client';
 import { tr } from '../lib/i18n';
 import { Select } from './ui';
+import { guiFailureText } from '../lib/plain-errors';
+
+const SETTINGS_FAILURE_FALLBACK = 'The operation could not finish. Check the engine connection and try again.';
+const settingFailureText = (raw: unknown) => guiFailureText(raw, tr(SETTINGS_FAILURE_FALLBACK));
 
 /**
  * When the assistant summarises the older part of a chat (the compaction point). What the person chooses here is written
@@ -32,7 +36,7 @@ export function CompactionSetting() {
     aliveRef.current = true;
     api.get<CompactionView>('/api/agent/compaction')
       .then(v => { if (aliveRef.current) setView(v); })
-      .catch(error => { if (aliveRef.current) setProblem(error instanceof Error ? error.message : tr("The choice was not saved.")); });
+      .catch(error => { if (aliveRef.current) setProblem(settingFailureText(error instanceof Error ? error.message : tr("The choice was not saved."))); });
     return () => { aliveRef.current = false; };
   }, []);
   if (!view) return problem ? <span className="xs" role="alert">{problem}</span> : <span className="xs muted">{tr("Loading…")}</span>;
@@ -43,7 +47,7 @@ export function CompactionSetting() {
       const updated = await api.post<CompactionView>('/api/agent/compaction', patch);
       if (aliveRef.current && seq === saveSeqRef.current) setView(updated);
     } catch (error) {
-      if (aliveRef.current && seq === saveSeqRef.current) setProblem(error instanceof Error ? error.message : tr("The choice was not saved."));
+      if (aliveRef.current && seq === saveSeqRef.current) setProblem(settingFailureText(error instanceof Error ? error.message : tr("The choice was not saved.")));
     }
   };
   const atPercent = view.choice.thresholdRatio !== null && Number.isFinite(view.choice.thresholdRatio) ? Math.round(view.choice.thresholdRatio * 100) : null;

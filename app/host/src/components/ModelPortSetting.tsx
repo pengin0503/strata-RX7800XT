@@ -3,6 +3,10 @@ import { api } from '../lib/client';
 import { useImeKeys } from '../lib/ime-keys';
 import { tr } from '../lib/i18n';
 import { Btn } from './ui';
+import { guiFailureText } from '../lib/plain-errors';
+
+const SETTINGS_FAILURE_FALLBACK = 'The operation could not finish. Check the engine connection and try again.';
+const settingFailureText = (raw: unknown) => guiFailureText(raw, tr(SETTINGS_FAILURE_FALLBACK));
 
 interface ModelPortState {
   port: number | null;
@@ -26,7 +30,7 @@ export function ModelPortSetting() {
       setState(value);
       setText(value.port ? String(value.port) : '');
     }).catch(e => {
-      if (active) setProblem(e instanceof Error ? e.message : String(e));
+      if (active) setProblem(settingFailureText(e));
     });
     return () => { active = false; };
   }, []);
@@ -54,7 +58,7 @@ export function ModelPortSetting() {
       setText(updated.port ? String(updated.port) : '');
       setNotice(true);
     } catch (e) {
-      setProblem(e instanceof Error ? e.message : String(e));
+      setProblem(settingFailureText(e));
     } finally {
       setPending(false);
     }

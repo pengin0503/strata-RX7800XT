@@ -2,6 +2,10 @@ import { useEffect, useState } from 'react';
 import { api } from '../lib/client';
 import { tr } from '../lib/i18n';
 import { Btn, Select } from './ui';
+import { guiFailureText } from '../lib/plain-errors';
+
+const SETTINGS_FAILURE_FALLBACK = 'The operation could not finish. Check the engine connection and try again.';
+const settingFailureText = (raw: unknown) => guiFailureText(raw, tr(SETTINGS_FAILURE_FALLBACK));
 
 const presets = [4, 8, 12, 16, 24, 32];
 
@@ -19,7 +23,7 @@ export function RamReserveSetting() {
             setSaved(gib);
             setChoice(gib === null ? 'auto' : presets.includes(gib) ? String(gib) : 'custom');
             if (gib !== null) setCustom(String(gib));
-        }).catch(e => { if (active) setError(e.message); });
+        }).catch(e => { if (active) setError(settingFailureText(e)); });
         return () => { active = false; };
     }, []);
 
@@ -34,7 +38,7 @@ export function RamReserveSetting() {
             setSaved(value.gib);
             setNotice(true);
         } catch (e) {
-            setError(e instanceof Error ? e.message : String(e));
+            setError(settingFailureText(e));
         } finally {
             setPending(false);
         }

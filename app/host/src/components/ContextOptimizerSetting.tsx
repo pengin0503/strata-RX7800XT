@@ -3,6 +3,10 @@ import { api } from '../lib/client';
 import { tr } from '../lib/i18n';
 import { useImeKeys } from '../lib/ime-keys';
 import { Btn } from './ui';
+import { guiFailureText } from '../lib/plain-errors';
+
+const SETTINGS_FAILURE_FALLBACK = 'The operation could not finish. Check the engine connection and try again.';
+const settingFailureText = (raw: unknown) => guiFailureText(raw, tr(SETTINGS_FAILURE_FALLBACK));
 
 type OptimizerSettings = { enabled: boolean; baseUrl: string; model: string; timeoutMs: number };
 const path = '/api/agent/context-optimizer';
@@ -66,7 +70,7 @@ export function ContextOptimizerSetting() {
         setNotice(tr('Saved. The next assistant request applies this after active chats finish.'));
       }
     } catch (e) {
-      if (aliveRef.current && seq === submitSeqRef.current) setError(e instanceof Error ? tr(e.message) : tr('Context Optimizer settings are unavailable.'));
+      if (aliveRef.current && seq === submitSeqRef.current) setError(settingFailureText(e instanceof Error ? e.message : tr('Context Optimizer settings are unavailable.')));
     } finally {
       if (aliveRef.current && seq === submitSeqRef.current) setBusy(false);
     }

@@ -631,6 +631,13 @@ class MockEngine:
 START_RETRIES = max(0, int(os.environ.get("STRATA_START_RETRIES", "3") or 0))
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 def transient_start_failure(log: str | None, offset: int, elapsed_s: float, rc: int | None = None) -> bool:
     """True when the start that wrote the log from `offset` failed the transient way above: within 30 s, and its lines
     are only the launcher's own "engine started" line plus (optionally) a GPU runtime failure.  An exit with no line
@@ -1330,12 +1337,21 @@ class StrataEngine:
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.arrivals = collections.deque(maxlen=64)   # monotonic times of the last requests that came for the control lines (STRATA_COALESCE_*)
             self.ctl_epoch = 0                          # how often the control lines were taken
+            self._encode_pending = 0                    # prompts currently being rendered/tokenized for this engine (PR #11650)
+            self._encode_pending_lock = threading.Lock()
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
         self.wlock = threading.Lock()                   # stdin writes from several request threads
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
+
+    def _get_encode_pending(self) -> int:
+        lock = getattr(self, "_encode_pending_lock", None)
+        if lock is None:
+            return int(getattr(self, "_encode_pending", 0))
+        with lock:
+            return int(getattr(self, "_encode_pending", 0))
 
     def _update_info(self, line):
         fields = {}
@@ -2599,6 +2615,16 @@ class StrataEngine:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                if solo and not embeddings and self.muse_burst_grace and getattr(self, "muse_engine", False) and self.batch > 1:
+                    # PR #11650 (opt-in via STRATA_MUSE_BURST_GRACE): concurrent arrivals encode prompts a few ms apart.
+                    if self._get_encode_pending() <= 0:
+                        time.sleep(0.05)
+                        with self.slot_cv:
+                            alone = not any(self.slot_busy) and self.waiting == 0
+                        solo = (alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                                and self._get_encode_pending() <= 0)
+                    else:
+                        solo = False
                 if solo:
                     if cancel.is_set():
                         return
@@ -4683,7 +4709,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
                                        vram_mib=drafting_vram_mib(cfg, backend, archs))
             if hint:
                 print(f"[strata] {hint}", flush=True)
-        elif decision.flags and drafting.slot_drafts_run(args, parallel_n, layer_split_of(cfg)):
+        elif decision.flags and drafting.slot_drafts_run(args, parallel_n, layer_split_of(cfg), env=drafting.merged_env(cfg)):
             print(f"[strata] {drafting.SLOT_DRAFTS_LINE}", flush=True)
         elif decision.flags:
             print(f"[strata] drafting: DFlash2 alone ({' '.join(decision.flags[:2])}, --draft-conf {args[args.index('--draft-conf') + 1] if '--draft-conf' in args else '-'})", flush=True)
@@ -5380,8 +5406,9 @@ class Service:
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
-        # v0.2.37 #10018: the thinking of the latest replies, by their answer's text, each beside the end of the prompt it answered
-        self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
+        # #11459: exact digest matches scoped by principal/chat/tools/system; conflicting writes become a miss until evicted.
+        self.recent_reasoning: collections.OrderedDict[bytes, str | None] = collections.OrderedDict()
+        self.reasoning_lock = threading.Lock()
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
@@ -5473,6 +5500,10 @@ class Service:
         self.instance_id = uuid.uuid4().hex
         self.status_lock = threading.Lock()
         self.admission_changed = threading.Condition(self.status_lock)
+        self._encode_lock = threading.Lock()             # PR #11650: serialize prompt rendering/tokenization
+        self._encode_pending = 0                         # prompts rendering/tokenizing right now (for the burst solo grace)
+        self._encode_pending_lock = threading.Lock()
+        self.muse_burst_grace = _env_flag("STRATA_MUSE_BURST_GRACE")
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.offline = False                             # no image URL fetch or MCP subprocess in strict local mode
         self.telemetry_key = ""                         # optional read-only key, valid only on /v1/telemetry
@@ -6861,6 +6892,29 @@ class Service:
         return history + tail + suffix
 
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
+        """Serialize rendering/tokenization across concurrent requests and track pending encodes (PR #11650)."""
+        engine = getattr(self, "engine", None)
+        owner = engine if engine is not None and hasattr(engine, "_encode_pending") else self
+        lock = getattr(owner, "_encode_pending_lock", None)
+        if lock is None:
+            lock = self._encode_pending_lock
+        with lock:
+            owner._encode_pending = getattr(owner, "_encode_pending", 0) + 1
+        try:
+            with self._encode_lock:
+                return self._encode_prompt_locked(messages, tools, kwargs, store)
+        finally:
+            with lock:
+                owner._encode_pending = max(0, getattr(owner, "_encode_pending", 1) - 1)
+
+    def _get_encode_pending(self) -> int:
+        lock = getattr(self, "_encode_pending_lock", None)
+        if lock is None:
+            return int(getattr(self, "_encode_pending", 0))
+        with lock:
+            return int(getattr(self, "_encode_pending", 0))
+
+    def _encode_prompt_locked(self, messages, tools, kwargs, store: bool = True) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
@@ -7041,8 +7095,16 @@ class Service:
                     else:
                         part["source"] = str(image)
         fetched = self._note_unreadable_tool_images(messages, cancel)
-        if kwargs.get("preserve_thinking") is not False:
-            self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
+        keep_hist = (kwargs.get("preserve_thinking") is not False and kwargs.get("preserve_reasoning") is not False
+                     and kwargs.get("preserved_thinking") is not False)
+        scope = getattr(cancel, "_strata_reasoning_scope", None) if cancel is not None else None
+        if scope is None:
+            scope = self._reasoning_scope(req or {}, getattr(cancel, "_strata_key", None), tools)
+            if cancel is not None:
+                cancel._strata_reasoning_scope = scope
+        thread = self._restore_reasoning(messages, scope, preserve=keep_hist)
+        if cancel is not None:
+            cancel._strata_thread = thread
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
@@ -7403,52 +7465,81 @@ class Service:
             norm.append([name, args])
         return text + ("\n\0" + json.dumps(norm, sort_keys=True, ensure_ascii=False) if norm else "")
 
-    def _remember_reasoning(self, ids, thinking, content, calls, reasoning):
-        key = self._answer_key(content, calls)
-        if key and not reasoning and thinking:
-            print(f"[strata] reasoning not remembered: the reply ({len(key)} chars) had no thinking", flush=True)
-        if not key or not reasoning:
-            return
-        written = self.recent_reasoning.setdefault(key, [])
-        written.append((self.tok.decode(ids[-160:]), reasoning))
-        del written[:-32]
-        self.recent_reasoning.move_to_end(key)
-        while len(self.recent_reasoning) > 4096:
-            self.recent_reasoning.popitem(last=False)
+    @staticmethod
+    def _reasoning_scope(req, principal, tools) -> bytes:
+        # #11459: use the authenticated identity, not a client-supplied replacement for it.
+        # Only the digest lives beyond this request. Do not log keys, text or hashes.
+        identity = [principal, req.get("user"), req.get("safety_identifier"),
+                    req.get("conversation_id"), req.get("strata_conversation_id"),
+                    req.get("strata_mcp") is True, tools]
+        data = json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str).encode()
+        return hashlib.blake2b(data, digest_size=16).digest()
 
-    def _restore_reasoning(self, messages, log=True):
-        if not self.recent_reasoning:
-            return
-        for i, m in enumerate(messages):
-            if m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
-                continue
-            key = self._answer_key(m.get("content"), m.get("tool_calls"))
-            r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None)
-            if r:
-                m["reasoning_content"] = r
-                self.recent_reasoning.move_to_end(key)
-            elif log and key and m is messages[-2 if len(messages) > 1 else -1]:
-                best = max(self.recent_reasoning, key=lambda k: len(os.path.commonprefix([k, key])))
-                n = len(os.path.commonprefix([best, key]))
-                print(f"[strata] reasoning not restored: the previous answer ({len(key)} chars) matches none of the "
-                      f"last {len(self.recent_reasoning)}; nearest ({len(best)} chars) differs at char {n}: "
-                      f"sent {key[n:n + 40]!r}, written {best[n:n + 40]!r}", flush=True)
+    @classmethod
+    def _turn_digests(cls, messages, scope: bytes = b"") -> list[bytes]:
+        """Bind each answer to the exact prior turns, including system and developer instructions."""
+        h, out = hashlib.blake2b(scope, digest_size=16), []
+        for m in messages:
+            role, content = m.get("role"), m.get("content")
+            if role == "assistant":
+                content = cls._answer_key(content, m.get("tool_calls"))
+            data = json.dumps([role, content], sort_keys=True, ensure_ascii=False, default=str,
+                              separators=(",", ":")).encode("utf-8", "surrogatepass")
+            h.update(len(data).to_bytes(8, "little") + data)
+            out.append(h.digest())
+        return out
 
     @staticmethod
-    def _reasoning_for(written, before):
-        if not written or before is None:
-            return None
-        text = before.get("content")
-        if isinstance(text, list):
-            text = "".join(p.get("text", "") for p in text if isinstance(p, dict) and p.get("type") == "text")
-        tail = text.strip()[-48:] if isinstance(text, str) else ""
-        if not tail:
-            return None
-        for ctx, r in reversed(written):
-            at = ctx.rfind(tail)
-            if at >= 0 and len(ctx) - at - len(tail) <= 80:
-                return r
-        return None
+    def _turn_key(before: bytes, answer: str) -> bytes:
+        return hashlib.blake2b(before + answer.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+
+    TURN_REASONING_MAX = 16384      # turns whose thinking is kept by digest (about 2 KB each)
+
+    def _remember_reasoning(self, ids, thinking, content, calls, reasoning, thread=None):
+        """Never choose between different hidden replies with the same visible identity."""
+        if not isinstance(thread, bytes):
+            return
+        key = self._answer_key(content, calls)
+        if not key:
+            return
+        turn = self._turn_key(thread, key)
+        with self.reasoning_lock:
+            cache = self.recent_reasoning
+            if turn in cache and cache[turn] != reasoning:
+                cache[turn] = None
+            else:
+                cache[turn] = reasoning
+            cache.move_to_end(turn)
+            while len(cache) > self.TURN_REASONING_MAX:
+                cache.popitem(last=False)
+
+    def _restore_reasoning(self, messages, scope: bytes = b"", *, preserve: bool = True):
+        """Missing, evicted and ambiguous prefixes stay empty. No global text fallback.
+        When preserve is False (#11656: preserve_thinking=false), closed historical assistant turns before the
+        last user turn are left alone."""
+        digests = self._turn_digests(messages, scope)
+        last_user = -1
+        if not preserve:
+            for idx in range(len(messages) - 1, -1, -1):
+                if messages[idx].get("role") == "user":
+                    last_user = idx
+                    break
+        with self.reasoning_lock:
+            for i, m in enumerate(messages):
+                if not i or m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
+                    continue
+                if not preserve and i < last_user:
+                    continue
+                key = self._answer_key(m.get("content"), m.get("tool_calls"))
+                if not key:
+                    continue
+                turn = self._turn_key(digests[i - 1], key)
+                r = self.recent_reasoning.get(turn)
+                if r is not None:
+                    self.recent_reasoning.move_to_end(turn)
+                if r:
+                    m["reasoning_content"] = r
+        return digests[-1] if digests else None
 
     def _run_opencc(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
                     declared_only=False, deferred=False, *, raw=False) -> Iterator[tuple[str, object]]:
@@ -7505,7 +7596,8 @@ class Service:
                 elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
                     calls.append(item[1].call)
                 elif item[0] == "done" and not raw:
-                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip())
+                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip(),
+                                             thread=getattr(cancel, "_strata_thread", None))
                 yield item
         finally:
             if counted:

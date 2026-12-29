@@ -11,8 +11,8 @@ test('setup download stage is announced in a polite live region keyed on the sta
   assert.match(setup, /<span className="sr-only" role="status" aria-live="polite" key=\{setupDownloadStage\}>\{setupDownloadStage\}<\/span>/);
 });
 
-test('visible stage line, percent/GB ticks and ETA do not re-announce on every tick', () => {
-  assert.match(setup, /<strong className="onboard-download-status" aria-live="off">/);
+test('visible stage line is unchanged while percent/GB ticks and ETA stay silent', () => {
+  assert.match(setup, /<strong className="onboard-download-status">\{tr\(guidedStatusText\(installJob\?\.result\?\.install, progress\)\)\}<\/strong>/);
   assert.match(setup, /<div className="onboard-progress-meta"><span aria-live="off">/);
   assert.match(setup, /<span aria-live="off">\{eta\}/);
 });

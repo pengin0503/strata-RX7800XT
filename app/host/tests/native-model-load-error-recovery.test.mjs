@@ -7,17 +7,19 @@ import { guiFailureText } from '../src/lib/plain-errors.ts';
 const native = readFileSync(new URL('../src/components/NativeModels.tsx', import.meta.url), 'utf8');
 const FALLBACK = 'The operation could not finish. Check the engine connection and try again.';
 
-test('model load alerts route through guiFailureText with a catalogued fallback', () => {
+test('model load/unload/plan errors are reduced through guiFailureText with a catalogued fallback', () => {
   assert.match(native, /import \{ guiFailureText, plainFailureText \} from '\.\.\/lib\/plain-errors'/);
   assert.ok(native.includes(`const LOAD_FAILURE_FALLBACK = '${FALLBACK}';`));
   assert.match(native, /const loadFailureText = \(raw: unknown\) => guiFailureText\(raw, LOAD_FAILURE_FALLBACK\);/);
-  assert.equal((native.match(/<ErrorNotice message=\{loadFailureText\(/g) ?? []).length, 3);
+  assert.match(native, /setError\(loadFailureText\(e\)\)/);
+  assert.match(native, /setLoadedError\(loadFailureText\(e\)\)/);
+  assert.match(native, /<ErrorNotice message=\{loadFailureText\(job\.error \?\? job\.summary \?\? ''\)\}/);
   assert.doesNotMatch(native, /<ErrorNotice message=\{job\.error \?\? job\.summary\}/);
-  assert.doesNotMatch(native, /<ErrorNotice message=\{error\} onDismiss=\{\(\) => setError\(''\)\}\/>/);
 });
 
-test('raw failure text is passed to ErrorNotice Details only when distinct', () => {
-  assert.equal((native.match(/loadFailureText\(([^)]+)\) !== \1 \? \1 : undefined/g) ?? []).length, 2);
+test('dismissible alerts keep their existing wiring and job details stay under Details', () => {
+  assert.match(native, /<ErrorNotice message=\{loadedError\}[^\n]*onDismiss=\{\(\) => setLoadedError\(''\)\}\/>/);
+  assert.match(native, /<ErrorNotice message=\{error\} onDismiss=\{\(\) => setError\(''\)\}\/>/);
   assert.match(native, /job\.details \?\? ''\]\.filter\(Boolean\)\.join\('\\n'\) \|\| undefined/);
 });
 

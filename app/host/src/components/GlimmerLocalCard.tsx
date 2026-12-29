@@ -1,4 +1,4 @@
-import { contextSizes, lastModelKey, launchKey, launchSettings, launchFailureMessage, operationLabels, type LocalOperation, type Gpu2Mode } from '../lib/local-launch';
+import { contextSizes, lastModelKey, launchKey, standaloneLaunchKey, launchSettings, launchFailureMessage, operationLabels, type LocalOperation, type Gpu2Mode } from '../lib/local-launch';
 import { safeLocalStorageGet, safeLocalStorageSet } from '../lib/store-types';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../lib/client';
@@ -256,7 +256,8 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
   managed?: ReturnType<typeof useLocalStatus>;
 }) {
   const swift = selected?.engine === 'swift';
-  const [saved] = useState(() => launchSettings(selected && safeLocalStorageGet(launchKey(selected.path, selected.engine)) || null));
+  const [saved] = useState(() => launchSettings(safeLocalStorageGet(
+    selected ? launchKey(selected.path, selected.engine) : standaloneLaunchKey)));
   const [preset, setPreset] = useState<string>(saved.preset);
   const [compressedKv, setCompressedKv] = useState(saved.compressedKv);
   const [editing, setEditing] = useState(false);
@@ -271,7 +272,7 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
   const [actionError, setActionError] = useState('');
   const [connectionError, setConnectionError] = useState('');
   const [contexts, setContexts] = useState(saved.contexts);
-  const [modelPath, setModelPath] = useState('');
+  const [modelPath, setModelPath] = useState(selected ? '' : saved.modelPath);
 
   const [dflashModelPath, setDflashModelPath] = useState('');
   const [gpu2, setGpu2] = useState<Gpu2Mode>(saved.gpu2);
@@ -298,6 +299,15 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
       setDflashModelPath(prev => prev || restored?.path || st.assets.dflashModel);
     }
   }, [st?.assets, saved]);
+  useEffect(() => {
+    const models = st?.assets?.baseModels;
+    if (!models?.length) return;
+    // Restore only a model the host still discovers; drop stale paths after a file move.
+    setModelPath(prev => {
+      if (prev && models.some(m => m.path === prev)) return prev;
+      return saved.modelPath && models.some(m => m.path === saved.modelPath) ? saved.modelPath : '';
+    });
+  }, [st?.assets?.baseModels, saved.modelPath]);
 
   const observed = useRef<LocalOperation | null>(null);
   useEffect(() => {
@@ -429,6 +439,12 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
           safeLocalStorageSet(launchKey(effectiveModelPath, selected.engine), JSON.stringify({
             ...contexts, gpu2, dflash2, draft: dflashModelPath, compressedKv: useCompression,
             reasoningGuard, preset, llamaCtx,
+          }));
+        } else {
+          safeLocalStorageSet(lastModelKey, effectiveModelPath);
+          safeLocalStorageSet(standaloneLaunchKey, JSON.stringify({
+            modelPath: effectiveModelPath, ...contexts, gpu2, dflash2, draft: dflashModelPath,
+            compressedKv: useCompression, reasoningGuard, preset, llamaCtx,
           }));
         }
         if (chat) return connectChat(data);

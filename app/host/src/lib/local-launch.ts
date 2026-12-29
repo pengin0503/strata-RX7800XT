@@ -1,5 +1,6 @@
 export const lastModelKey = 'strata.local.lastModel.v1';
 export const launchKey = (path: string, engine: string) => 'strata.local.launch.v1:' + engine + ':' + path;
+export const standaloneLaunchKey = 'strata.local.launch.v1:standalone';
 
 export const contextSizes = [262144, 131072, 65536, 32768, 8192, 4096];
 export type Gpu2Mode = 'auto' | 'cuda' | 'off';
@@ -22,6 +23,7 @@ export function launchSettings(raw: string | null) {
     compressedKv: value.compressedKv === true,
     preset: value.preset === 'code' || value.preset === 'off' ? value.preset : 'ja',
     llamaCtx: typeof value.llamaCtx === 'string' && /^[1-9]\d{0,6}$/.test(value.llamaCtx) ? value.llamaCtx : '4096',
+    modelPath: typeof value.modelPath === 'string' && value.modelPath.length > 0 && value.modelPath.length <= 4096 && !/[\0\r\n]/.test(value.modelPath) ? value.modelPath : '',
   };
 }
 

@@ -1,0 +1,2402 @@
+// Copyright (c) 2026 pengin0503 and the Strata contributors
+// SPDX-License-Identifier: MIT
+//
+// Heterogeneous RTX 3060 (sm_86) Resident DFlash2 Drafter Engine.
+//
+// Compiles cleanly with nvcc -arch=sm_86 into libstrata_cuda_dflash2_sm86.so
+// alongside engine/src/kernels/cuda/dflash2.cu. Loaded via dlopen() from the
+// HIP strata binary so rx7800xt reclaims ~700-1,000 MiB VRAM (enabling 100%
+// 10,240/10,240 all-resident zero-doorbell graphs) while RTX 3060 runs DFlash2
+// inside its reserved 2 GiB VRAM headroom with CUDA Graphs + dual-stream fork
+// + Tensor Core attention + coalesced sm_86 Q6_K draft LM-head.
+
+#include "strata/core/cuda_dflash2_sm86.h"
+#include "strata/kernels/dflash2.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+constexpr int kRows = strata::kernels::kDf2Rows;   // 8
+constexpr int kDrafts = kRows - 1;                 // 7
+constexpr int kRing = 2048;
+constexpr int kMaxLayers = 8;
+constexpr int kCtxBatchRows = 64;
+
+inline void set_err(char* buf, size_t cap, const std::string& msg) {
+    if (!buf || cap == 0) return;
+    std::snprintf(buf, cap, "%s", msg.c_str());
+}
+
+inline bool fread_full(void* dst, size_t bytes, std::FILE* f) {
+    if (bytes == 0) return true;
+    return std::fread(dst, 1, bytes, f) == bytes;
+}
+
+struct Q81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(Q81Block) == 36, "Q81Block must be 36 bytes");
+
+struct Q6KBlock {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+    half d;
+};
+static_assert(sizeof(Q6KBlock) == 210, "Q6KBlock must be 210 bytes");
+
+// ---- Tiny sm_86 helper kernels (0 B stack spills) ----
+
+// Populate h[0] = anchor_emb[0..N-1] and h[1..7] = mask_emb[0..N-1]
+__global__ void df2_cuda_fill_embed_kernel(
+    const float* __restrict__ anchor_emb,
+    const float* __restrict__ mask_emb,
+    float* __restrict__ h_out,
+    int N) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int vec_n = N >> 2;
+    if (idx >= vec_n) return;
+    const float4 a = reinterpret_cast<const float4*>(anchor_emb)[idx];
+    const float4 m = reinterpret_cast<const float4*>(mask_emb)[idx];
+    float4* dst = reinterpret_cast<float4*>(h_out);
+    dst[idx] = a;
+#pragma unroll
+    for (int r = 1; r < kRows; ++r) {
+        dst[r * vec_n + idx] = m;
+    }
+}
+
+// Quantize [rows][N] FP32 into [rows][N/32] Q81Block (exact GGML Q8_1 format)
+__global__ void df2_cuda_quant_q8_1_kernel(
+    const float* __restrict__ x,
+    Q81Block* __restrict__ out,
+    int N,
+    int rows) {
+    const int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int nb_row = N >> 5;
+    const int total_blks = rows * nb_row;
+    if (blk >= total_blks) return;
+    const int lane = threadIdx.x & 31;
+    const float v = x[(size_t)blk * 32 + lane];
+    float amax = fabsf(v);
+    float sum = v;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    }
+    const float d = amax / 127.0f;
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * inv_d);
+    q = max(-127, min(127, q));
+    out[blk].qs[lane] = static_cast<int8_t>(q);
+    if (lane == 0) {
+        out[blk].ds = __halves2half2(__float2half(d), __float2half(sum));
+    }
+}
+
+// Unpack raw GGUF Q6_K blocks into 256-byte-aligned planar arrays (ql, qh, sc, d)
+__global__ void df2_cuda_pack_q6k_kernel(
+    const Q6KBlock* __restrict__ src,
+    int* __restrict__ dst_ql,
+    int* __restrict__ dst_qh,
+    int8_t* __restrict__ dst_sc,
+    half* __restrict__ dst_d,
+    size_t total_blocks) {
+    const size_t b = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= total_blocks) return;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(src + b);
+    // Copy ql (128 B = 32 int), qh (64 B = 16 int), sc (16 int8), d (2 B)
+    // Note: Q6KBlock is 210 B (2-byte aligned, not 4-byte aligned for odd b),
+    // so read via uint16_t pairs to avoid misaligned 32-bit loads.
+    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+    uint16_t* ql16 = reinterpret_cast<uint16_t*>(dst_ql + b * 32);
+#pragma unroll
+    for (int i = 0; i < 64; ++i) ql16[i] = p16[i];
+    uint16_t* qh16 = reinterpret_cast<uint16_t*>(dst_qh + b * 16);
+#pragma unroll
+    for (int i = 0; i < 32; ++i) qh16[i] = p16[64 + i];
+    uint16_t* sc16 = reinterpret_cast<uint16_t*>(dst_sc + b * 16);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sc16[i] = p16[96 + i];
+    dst_d[b] = src[b].d;
+}
+
+// High-bandwidth sm_86 Q6_K x Q8_1 multi-column draft LM-head kernel.
+// 8 warps/CTA x 2 rows/warp = 16 output rows/CTA; stages NCOLS x (N/32) Q8_1
+// activations into bank-conflict-free planar SMEM (s_q[NCOLS][64][8] + s_d[NCOLS][64])
+// once per CTA (~14 KiB for NCOLS=7) and reuses every loaded activation across 2 rows
+// with interleaved weight prefetches to saturate RTX 3060's 360 GB/s DRAM bus.
+// Exact __dp4a + __vsub4 arithmetic matching native_q6_k_packed_kernel.
+template<int NCOLS>
+__global__ void __launch_bounds__(256, 4) df2_cuda_q6k_head_sm86_kernel(
+    const int* __restrict__ ql,
+    const int* __restrict__ qh,
+    const int8_t* __restrict__ sc,
+    const half* __restrict__ dpl,
+    const Q81Block* __restrict__ x,
+    float* __restrict__ y,
+    int n_in,
+    int n_out) {
+    constexpr int kWarps = 8;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = (blockIdx.x * kWarps + warp) * 2;
+    const int row1 = row0 + 1;
+
+    const int x_stride = n_in >> 5;  // 64 for N=2048
+    extern __shared__ __align__(16) uint32_t s_raw[];
+    int* s_q = reinterpret_cast<int*>(s_raw);                         // [NCOLS * x_stride * 8]
+    float* s_d = reinterpret_cast<float*>(s_q + NCOLS * x_stride * 8); // [NCOLS * x_stride]
+
+    // Cooperative coalesced unpack of Q81Block -> planar int[8] + pre-decoded float scale
+    const int total_blks = NCOLS * x_stride;
+    for (int idx = tid; idx < total_blks * 8; idx += 256) {
+        const int b = idx >> 3;
+        const int w = idx & 7;
+        s_q[idx] = reinterpret_cast<const int*>(x[b].qs)[w];
+    }
+    for (int b = tid; b < total_blks; b += 256) {
+        s_d[b] = __low2float(x[b].ds);
+    }
+    __syncthreads();
+
+    if (row0 >= n_out) return;
+    const bool has_r1 = (row1 < n_out);
+
+    const int nb = n_in >> 8;  // 8 for N=2048
+    const int iqs = lane;
+    const int bq8_offset = 4 * (iqs >> 4) + ((iqs & 15) >> 3);
+    const int scale_offset = 8 * (iqs >> 4) + ((iqs & 15) >> 2);
+    const int vh_shift = 2 * ((iqs & 15) >> 3);
+    const int qh_word = 8 * (iqs >> 4) + (iqs & 7);
+    const int qs_word = iqs & 7;
+
+    const size_t base0 = (size_t)row0 * (size_t)nb;
+    const size_t base1 = has_r1 ? ((size_t)row1 * (size_t)nb) : base0;
+    const int* r0_ql = ql + base0 * 32 + iqs;
+    const int* r0_qh = qh + base0 * 16 + qh_word;
+    const int8_t* r0_sc = sc + base0 * 16 + scale_offset;
+    const half* r0_d = dpl + base0;
+
+    const int* r1_ql = ql + base1 * 32 + iqs;
+    const int* r1_qh = qh + base1 * 16 + qh_word;
+    const int8_t* r1_sc = sc + base1 * 16 + scale_offset;
+    const half* r1_d = dpl + base1;
+
+    float acc0[NCOLS];
+    float acc1[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) { acc0[j] = 0.0f; acc1[j] = 0.0f; }
+
+#pragma unroll 2
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        const size_t off32 = (size_t)kbx * 32;
+        const size_t off16 = (size_t)kbx * 16;
+        // Issue both rows' DRAM loads together to double MLP
+        const int vl0 = __ldg(r0_ql + off32);
+        const int vh0 = __ldg(r0_qh + off16) >> vh_shift;
+        const int vl1 = __ldg(r1_ql + off32);
+        const int vh1 = __ldg(r1_qh + off16) >> vh_shift;
+
+        const float d0 = __half2float(__ldg(r0_d + kbx));
+        const float d1 = __half2float(__ldg(r1_d + kbx));
+        const int sc0_0 = (int)__ldg(r0_sc + off16);
+        const int sc0_1 = (int)__ldg(r0_sc + off16 + 4);
+        const int sc1_0 = (int)__ldg(r1_sc + off16);
+        const int sc1_1 = (int)__ldg(r1_sc + off16 + 4);
+
+        const int vi0_0 = (int)__vsub4((unsigned)((vl0 & 0x0f0f0f0f) | ((vh0 << 4) & 0x30303030)), 0x20202020u);
+        const int vi0_1 = (int)__vsub4((unsigned)(((vl0 >> 4) & 0x0f0f0f0f) | (vh0 & 0x30303030)), 0x20202020u);
+        const int vi1_0 = (int)__vsub4((unsigned)((vl1 & 0x0f0f0f0f) | ((vh1 << 4) & 0x30303030)), 0x20202020u);
+        const int vi1_1 = (int)__vsub4((unsigned)(((vl1 >> 4) & 0x0f0f0f0f) | (vh1 & 0x30303030)), 0x20202020u);
+
+        const int b0 = kbx * 8 + bq8_offset;
+        const int b1 = b0 + 2;
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const int jb0 = j * x_stride + b0;
+            const int jb1 = j * x_stride + b1;
+            const int u0 = s_q[jb0 * 8 + qs_word];
+            const int u1 = s_q[jb1 * 8 + qs_word];
+            const float d80 = s_d[jb0];
+            const float d81 = s_d[jb1];
+            acc0[j] += d0 * (d80 * (float)(__dp4a(vi0_0, u0, 0) * sc0_0) +
+                             d81 * (float)(__dp4a(vi0_1, u1, 0) * sc0_1));
+            acc1[j] += d1 * (d80 * (float)(__dp4a(vi1_0, u0, 0) * sc1_0) +
+                             d81 * (float)(__dp4a(vi1_1, u1, 0) * sc1_1));
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        float v0 = acc0[j];
+        float v1 = acc1[j];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v0 += __shfl_xor_sync(0xffffffffu, v0, off);
+            v1 += __shfl_xor_sync(0xffffffffu, v1, off);
+        }
+        if (lane == 0) {
+            y[(size_t)j * (size_t)n_out + row0] = v0;
+            if (has_r1) y[(size_t)j * (size_t)n_out + row1] = v1;
+        }
+    }
+}
+
+// ---- Zero-LUT 2-Bit Screened Draft Head + Planar Q6_K Top-256 Rescore -> Top-16 (sm_86, 0 B spills) ----
+constexpr int kHs2Group = 64;
+constexpr int kHs2RowsPerWarp = 32;
+constexpr int kHs2Warps = 8;
+constexpr int kHs2RowsPerBlock = kHs2Warps * kHs2RowsPerWarp;  // 256 rows/CTA
+constexpr int kHs2CandsPerBlock = 4;                           // Top-4 per CTA
+constexpr int kHs2Buckets = 256;
+constexpr float kHs2LmTh = 0.9957f;
+
+inline bool hs2_env_enabled() {
+    const char* e = std::getenv("STRATA_DF2_HEAD_SCREEN_2BIT");
+    return e != nullptr && (e[0] == '1' || e[0] == '2') && e[1] == '\0';
+}
+
+__device__ __forceinline__ uint4 hs2_ld_cs_u4(const uint4* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint16_t hs2_ld_cs_u16(const uint16_t* p) {
+    uint16_t v;
+    asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ float hs2_warp_sum32(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ void hs2_insert4(float s[4], int32_t id[4], float ns, int32_t nid) {
+    if (ns <= s[3]) return;
+    if (ns > s[0]) {
+        s[3] = s[2]; id[3] = id[2];
+        s[2] = s[1]; id[2] = id[1];
+        s[1] = s[0]; id[1] = id[0];
+        s[0] = ns;   id[0] = nid;
+    } else if (ns > s[1]) {
+        s[3] = s[2]; id[3] = id[2];
+        s[2] = s[1]; id[2] = id[1];
+        s[1] = ns;   id[1] = nid;
+    } else if (ns > s[2]) {
+        s[3] = s[2]; id[3] = id[2];
+        s[2] = ns;   id[2] = nid;
+    } else {
+        s[3] = ns;   id[3] = nid;
+    }
+}
+
+template<int NCOLS>
+__global__ void __launch_bounds__(256, (NCOLS <= 3 ? 4 : 2))
+df2_cuda_hs2_p1_sm86_kernel(
+    const uint4* __restrict__ codes,
+    const uint16_t* __restrict__ scales_u16,
+    const Q81Block* __restrict__ x_q8_1,
+    float* __restrict__ cand_scores,
+    int32_t* __restrict__ cand_ids,
+    int n_out,
+    int n_blocks_p1) {
+    __shared__ __align__(16) int s_xqs[NCOLS][16][32];
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    // Cooperative coalesced load of Q8_1 activations -> transposed conflict-free SMEM
+#pragma unroll
+    for (int t = 0; t < NCOLS; ++t) {
+        const Q81Block* xt = x_q8_1 + (size_t)t * 64u;
+        for (int idx = tid; idx < 512; idx += 256) {
+            const int ln = idx >> 4;
+            const int kk = idx & 15;
+            const int blk = ln * 2 + (kk >> 3);
+            const int w = kk & 7;
+            s_xqs[t][kk][ln] = __ldg(reinterpret_cast<const int*>(xt[blk].qs) + w);
+        }
+    }
+    __syncthreads();
+
+    float d0_2[NCOLS];
+    float d1_2[NCOLS];
+    float bias[NCOLS];
+    float best1_s[NCOLS];
+    int32_t best1_i[NCOLS];
+    float best2_s[NCOLS];
+    int32_t best2_i[NCOLS];
+    const int blk0 = lane * 2;
+#pragma unroll
+    for (int t = 0; t < NCOLS; ++t) {
+        const Q81Block* xt0 = x_q8_1 + (size_t)t * 64u + blk0;
+        const Q81Block* xt1 = xt0 + 1;
+        int sx0 = 0, sx1 = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            sx0 = __dp4a(0x01010101, s_xqs[t][k][lane], sx0);
+            sx1 = __dp4a(0x01010101, s_xqs[t][k + 8][lane], sx1);
+        }
+        const float d0 = __low2float(__ldg(&xt0->ds));
+        const float d1 = __low2float(__ldg(&xt1->ds));
+        d0_2[t] = 2.0f * d0;
+        d1_2[t] = 2.0f * d1;
+        bias[t] = -3.0f * fmaf((float)sx0, d0, (float)sx1 * d1);
+        best1_s[t] = -1e30f; best1_i[t] = -1;
+        best2_s[t] = -1e30f; best2_i[t] = -1;
+    }
+
+    const int row0 = (int)blockIdx.x * kHs2RowsPerBlock + warp * kHs2RowsPerWarp;
+    const int r_end = (row0 < n_out) ? min(kHs2RowsPerWarp, n_out - row0) : 0;
+    // Software-pipeline global 2-bit code + scale fetches 1 row ahead to hide GDDR6 latency.
+    // Never return before the CTA-wide __syncthreads() reduction below (tail CTA has empty warps).
+    if (r_end > 0) {
+        size_t idx_cur = (size_t)row0 * 32u + (size_t)lane;
+        uint4 c_cur = hs2_ld_cs_u4(codes + idx_cur);
+        uint16_t sc_u16_cur = hs2_ld_cs_u16(scales_u16 + idx_cur);
+        for (int r = 0; r < r_end; ++r) {
+            const int row = row0 + r;
+            const uint4 c = c_cur;
+            const float sc = __half2float(__ushort_as_half(sc_u16_cur));
+            if (r + 1 < r_end) {
+                const size_t idx_next = (size_t)(row + 1) * 32u + (size_t)lane;
+                c_cur = hs2_ld_cs_u4(codes + idx_next);
+                sc_u16_cur = hs2_ld_cs_u16(scales_u16 + idx_next);
+            }
+
+        int dot0[NCOLS];
+        {
+            const int q0 = (int)( c.x        & 0x03030303u);
+            const int q1 = (int)((c.x >> 2)  & 0x03030303u);
+            const int q2 = (int)((c.x >> 4)  & 0x03030303u);
+            const int q3 = (int)((c.x >> 6)  & 0x03030303u);
+            const int q4 = (int)( c.y        & 0x03030303u);
+            const int q5 = (int)((c.y >> 2)  & 0x03030303u);
+            const int q6 = (int)((c.y >> 4)  & 0x03030303u);
+            const int q7 = (int)((c.y >> 6)  & 0x03030303u);
+#pragma unroll
+            for (int t = 0; t < NCOLS; ++t) {
+                int d = 0;
+                d = __dp4a(q0, s_xqs[t][0][lane], d);
+                d = __dp4a(q1, s_xqs[t][1][lane], d);
+                d = __dp4a(q2, s_xqs[t][2][lane], d);
+                d = __dp4a(q3, s_xqs[t][3][lane], d);
+                d = __dp4a(q4, s_xqs[t][4][lane], d);
+                d = __dp4a(q5, s_xqs[t][5][lane], d);
+                d = __dp4a(q6, s_xqs[t][6][lane], d);
+                d = __dp4a(q7, s_xqs[t][7][lane], d);
+                dot0[t] = d;
+            }
+        }
+        {
+            const int q0 = (int)( c.z        & 0x03030303u);
+            const int q1 = (int)((c.z >> 2)  & 0x03030303u);
+            const int q2 = (int)((c.z >> 4)  & 0x03030303u);
+            const int q3 = (int)((c.z >> 6)  & 0x03030303u);
+            const int q4 = (int)( c.w        & 0x03030303u);
+            const int q5 = (int)((c.w >> 2)  & 0x03030303u);
+            const int q6 = (int)((c.w >> 4)  & 0x03030303u);
+            const int q7 = (int)((c.w >> 6)  & 0x03030303u);
+#pragma unroll
+            for (int t = 0; t < NCOLS; ++t) {
+                int dot1 = 0;
+                dot1 = __dp4a(q0, s_xqs[t][8][lane], dot1);
+                dot1 = __dp4a(q1, s_xqs[t][9][lane], dot1);
+                dot1 = __dp4a(q2, s_xqs[t][10][lane], dot1);
+                dot1 = __dp4a(q3, s_xqs[t][11][lane], dot1);
+                dot1 = __dp4a(q4, s_xqs[t][12][lane], dot1);
+                dot1 = __dp4a(q5, s_xqs[t][13][lane], dot1);
+                dot1 = __dp4a(q6, s_xqs[t][14][lane], dot1);
+                dot1 = __dp4a(q7, s_xqs[t][15][lane], dot1);
+                const float gsum = sc * fmaf((float)dot0[t], d0_2[t], fmaf((float)dot1, d1_2[t], bias[t]));
+                const float s = hs2_warp_sum32(gsum);
+                if (lane == 0) {
+                    if (s > best1_s[t]) {
+                        best2_s[t] = best1_s[t]; best2_i[t] = best1_i[t];
+                        best1_s[t] = s;          best1_i[t] = row;
+                    } else if (s > best2_s[t]) {
+                        best2_s[t] = s;          best2_i[t] = row;
+                    }
+                }
+            }
+        }
+        }
+    }
+
+    __shared__ __align__(16) float s_b1_s[NCOLS][kHs2Warps];
+    __shared__ __align__(16) int32_t s_b1_i[NCOLS][kHs2Warps];
+    __shared__ __align__(16) float s_b2_s[NCOLS][kHs2Warps];
+    __shared__ __align__(16) int32_t s_b2_i[NCOLS][kHs2Warps];
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < NCOLS; ++t) {
+            s_b1_s[t][warp] = best1_s[t]; s_b1_i[t][warp] = best1_i[t];
+            s_b2_s[t][warp] = best2_s[t]; s_b2_i[t][warp] = best2_i[t];
+        }
+    }
+    __syncthreads();
+
+    if (tid < NCOLS) {
+        const int t = tid;
+        float top_s[kHs2CandsPerBlock] = {-1e30f, -1e30f, -1e30f, -1e30f};
+        int32_t top_i[kHs2CandsPerBlock] = {-1, -1, -1, -1};
+        for (int w = 0; w < kHs2Warps; ++w) {
+            hs2_insert4(top_s, top_i, s_b1_s[t][w], s_b1_i[t][w]);
+            hs2_insert4(top_s, top_i, s_b2_s[t][w], s_b2_i[t][w]);
+        }
+        const size_t n_cand = (size_t)n_blocks_p1 * (size_t)kHs2CandsPerBlock;
+        const size_t out_off = (size_t)t * n_cand + (size_t)blockIdx.x * (size_t)kHs2CandsPerBlock;
+#pragma unroll
+        for (int c = 0; c < kHs2CandsPerBlock; ++c) {
+            cand_scores[out_off + c] = top_s[c];
+            cand_ids[out_off + c] = top_i[c];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4)
+df2_cuda_hs2_bucket256_sm86_kernel(
+    const float* __restrict__ cand_scores,
+    const int32_t* __restrict__ cand_ids,
+    int32_t* __restrict__ top_local_ids,
+    int n_cand) {
+    const int t = (int)blockIdx.x;
+    const int b = (int)threadIdx.x;
+    const float* cs = cand_scores + (size_t)t * (size_t)n_cand;
+    const int32_t* ci = cand_ids + (size_t)t * (size_t)n_cand;
+    float best_s = -1e30f;
+    int32_t best_id = -1;
+    for (int i = b; i < n_cand; i += kHs2Buckets) {
+        const float s = cs[i];
+        const int32_t id = ci[i];
+        if (id >= 0 && s > best_s) {
+            best_s = s;
+            best_id = id;
+        }
+    }
+    top_local_ids[(size_t)t * kHs2Buckets + b] = best_id;
+}
+
+__global__ void __launch_bounds__(32, 16)
+df2_cuda_hs2_rescore_q6k_sm86_kernel(
+    const int* __restrict__ ql,
+    const int* __restrict__ qh,
+    const int8_t* __restrict__ sc,
+    const half* __restrict__ dpl,
+    const Q81Block* __restrict__ x,
+    const int32_t* __restrict__ top_local_ids,
+    float* __restrict__ top_scores,
+    int n_in) {
+    const int cand = (int)blockIdx.x;
+    const int t = (int)blockIdx.y;
+    const int lane = (int)threadIdx.x;
+    const int row = top_local_ids[(size_t)t * kHs2Buckets + cand];
+    if (row < 0) {
+        if (lane == 0) top_scores[(size_t)t * kHs2Buckets + cand] = -INFINITY;
+        return;
+    }
+    const int nb = n_in >> 8;
+    const int x_stride = n_in >> 5;
+    const int bq8_offset = 4 * (lane >> 4) + ((lane & 15) >> 3);
+    const int scale_offset = 8 * (lane >> 4) + ((lane & 15) >> 2);
+    const int vh_shift = 2 * ((lane & 15) >> 3);
+    const int qh_word = 8 * (lane >> 4) + (lane & 7);
+    const int qs_word = lane & 7;
+
+    const size_t base = (size_t)row * (size_t)nb;
+    const int* r_ql = ql + base * 32 + lane;
+    const int* r_qh = qh + base * 16 + qh_word;
+    const int8_t* r_sc = sc + base * 16 + scale_offset;
+    const half* r_d = dpl + base;
+    const Q81Block* xt = x + (size_t)t * (size_t)x_stride;
+
+    float acc = 0.0f;
+#pragma unroll 2
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        const size_t off32 = (size_t)kbx * 32;
+        const size_t off16 = (size_t)kbx * 16;
+        const int vl = __ldg(r_ql + off32);
+        const int vh = __ldg(r_qh + off16) >> vh_shift;
+        const float d = __half2float(__ldg(r_d + kbx));
+        const int sc0 = (int)__ldg(r_sc + off16);
+        const int sc1 = (int)__ldg(r_sc + off16 + 4);
+        const int vi0 = (int)__vsub4((unsigned)((vl & 0x0f0f0f0f) | ((vh << 4) & 0x30303030)), 0x20202020u);
+        const int vi1 = (int)__vsub4((unsigned)(((vl >> 4) & 0x0f0f0f0f) | (vh & 0x30303030)), 0x20202020u);
+        const int b0 = kbx * 8 + bq8_offset;
+        const int b1 = b0 + 2;
+        const int u0 = reinterpret_cast<const int*>(xt[b0].qs)[qs_word];
+        const int u1 = reinterpret_cast<const int*>(xt[b1].qs)[qs_word];
+        const float d80 = __low2float(xt[b0].ds);
+        const float d81 = __low2float(xt[b1].ds);
+        acc += d * (d80 * (float)(__dp4a(vi0, u0, 0) * sc0) +
+                    d81 * (float)(__dp4a(vi1, u1, 0) * sc1));
+    }
+    const float v = hs2_warp_sum32(acc);
+    if (lane == 0) top_scores[(size_t)t * kHs2Buckets + cand] = v;
+}
+
+__device__ __forceinline__ void hs2_topk_step(float& bv, int32_t& bi, int32_t& bp, int off) {
+    const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+    const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+    const int32_t op = __shfl_xor_sync(0xffffffffu, bp, off);
+    if (ov > bv || (ov == bv && oi < bi)) {
+        bv = ov;
+        bi = oi;
+        bp = op;
+    }
+}
+
+__global__ void __launch_bounds__(256, 2)
+df2_cuda_hs2_topk16_sm86_kernel(
+    const float* __restrict__ top_scores,
+    const int32_t* __restrict__ top_local_ids,
+    const int32_t* __restrict__ vocab_map,
+    float* __restrict__ out_val,
+    int32_t* __restrict__ out_tok) {
+    constexpr int kOutK = 16;
+    __shared__ __align__(16) float sv[256];
+    __shared__ __align__(16) int32_t si[256];
+    __shared__ __align__(16) float wv[8];
+    __shared__ __align__(16) int32_t wi[8];
+    __shared__ __align__(16) int32_t wp[8];
+    __shared__ int32_t picked_id;
+
+    const int t = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const float s = top_scores[(size_t)t * kHs2Buckets + tid];
+    const int32_t local_row = top_local_ids[(size_t)t * kHs2Buckets + tid];
+    const int32_t tok = (local_row >= 0) ? (vocab_map ? vocab_map[local_row] : local_row) : -1;
+    const bool ok = (tok >= 0) && !isnan(s) && !isinf(s);
+    sv[tid] = ok ? s : -INFINITY;
+    si[tid] = ok ? tok : -1;
+    __syncthreads();
+
+    for (int k = 0; k < kOutK; ++k) {
+        const int32_t cur_id = si[tid];
+        float bv = (cur_id >= 0) ? sv[tid] : -INFINITY;
+        int32_t bi = (cur_id >= 0) ? cur_id : 0x7fffffff;
+        int32_t bp = (cur_id >= 0) ? tid : -1;
+        hs2_topk_step(bv, bi, bp, 16);
+        hs2_topk_step(bv, bi, bp, 8);
+        hs2_topk_step(bv, bi, bp, 4);
+        hs2_topk_step(bv, bi, bp, 2);
+        hs2_topk_step(bv, bi, bp, 1);
+        if (lane == 0) {
+            wv[warp] = bv;
+            wi[warp] = bi;
+            wp[warp] = bp;
+        }
+        __syncthreads();
+        if (tid < 32) {
+            float v = (tid < 8) ? wv[tid] : -INFINITY;
+            int32_t ix = (tid < 8) ? wi[tid] : 0x7fffffff;
+            int32_t p = (tid < 8) ? wp[tid] : -1;
+            hs2_topk_step(v, ix, p, 4);
+            hs2_topk_step(v, ix, p, 2);
+            hs2_topk_step(v, ix, p, 1);
+            if (tid == 0) {
+                out_val[(size_t)t * kOutK + k] = v;
+                out_tok[(size_t)t * kOutK + k] = (p >= 0) ? ix : 0;
+                picked_id = (p >= 0) ? ix : -1;
+                if (p >= 0) si[p] = -1;
+            }
+        }
+        __syncthreads();
+        const int32_t pid = picked_id;
+        if (pid >= 0 && si[tid] == pid) si[tid] = -1;
+        __syncthreads();
+    }
+}
+
+inline void build_hs2_weights_from_q6k_host(
+    const Q6KBlock* raw_blks,
+    int n_in,
+    int n_out,
+    std::vector<uint4>& out_codes,
+    std::vector<uint16_t>& out_scales) {
+    const int n_groups = n_in / kHs2Group;  // 32 for N=2048
+    const int nb_row = n_in / 256;          // 8 for N=2048
+    const size_t total = (size_t)n_out * (size_t)n_groups;
+    out_codes.resize(total);
+    out_scales.resize(total);
+
+    const unsigned n_threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> pool;
+    pool.reserve(n_threads);
+    for (unsigned ti = 0; ti < n_threads; ++ti) {
+        pool.emplace_back([&, ti]() {
+            const int r0 = (int)((int64_t)n_out * ti / n_threads);
+            const int r1 = (int)((int64_t)n_out * (ti + 1) / n_threads);
+            float wbuf[2048];
+            for (int r = r0; r < r1; ++r) {
+                const Q6KBlock* rb = raw_blks + (size_t)r * (size_t)nb_row;
+                for (int b = 0; b < nb_row; ++b) {
+                    const Q6KBlock& blk = rb[b];
+                    const float d = __half2float(blk.d);
+                    float* dst = wbuf + b * 256;
+                    for (int half_i = 0; half_i < 2; ++half_i) {
+                        const uint8_t* ql = blk.ql + half_i * 64;
+                        const uint8_t* qh = blk.qh + half_i * 32;
+                        const int8_t* sc = blk.scales + half_i * 8;
+                        float* yd = dst + half_i * 128;
+                        for (int l = 0; l < 32; ++l) {
+                            const int is = l / 16;
+                            const int q1 = (int)((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                            const int q2 = (int)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                            const int q3 = (int)((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                            const int q4 = (int)((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                            yd[l + 0]  = d * (float)sc[is + 0] * (float)q1;
+                            yd[l + 32] = d * (float)sc[is + 2] * (float)q2;
+                            yd[l + 64] = d * (float)sc[is + 4] * (float)q3;
+                            yd[l + 96] = d * (float)sc[is + 6] * (float)q4;
+                        }
+                    }
+                }
+                for (int g = 0; g < n_groups; ++g) {
+                    const float* wg = wbuf + g * kHs2Group;
+                    float ss = 0.0f;
+                    for (int i = 0; i < kHs2Group; ++i) ss += wg[i] * wg[i];
+                    const float sigma = std::sqrt(ss * (1.0f / (float)kHs2Group));
+                    const size_t gidx = (size_t)r * (size_t)n_groups + (size_t)g;
+                    const half hsig = __float2half(sigma);
+                    uint16_t hbits = 0;
+                    std::memcpy(&hbits, &hsig, sizeof(hbits));
+                    out_scales[gidx] = hbits;
+                    uint32_t words[4] = {0, 0, 0, 0};
+                    if (sigma > 0.0f) {
+                        const float inv = 1.0f / sigma;
+                        for (int w = 0; w < 4; ++w) {
+                            uint32_t packed = 0;
+                            const float* base = wg + w * 16;
+                            for (int k = 0; k < 4; ++k) {
+                                for (int b = 0; b < 4; ++b) {
+                                    const float v = base[k * 4 + b] * inv;
+                                    const uint32_t q = (v < -kHs2LmTh) ? 0u : (v < 0.0f) ? 1u : (v < kHs2LmTh) ? 2u : 3u;
+                                    packed |= (q << (b * 8 + k * 2));
+                                }
+                            }
+                            words[w] = packed;
+                        }
+                    }
+                    out_codes[gidx] = make_uint4(words[0], words[1], words[2], words[3]);
+                }
+            }
+        });
+    }
+    for (auto& th : pool) th.join();
+}
+
+// Fallback Q8_0 multi-column draft head kernel (for Q8_0 head models)
+template<int NCOLS>
+__global__ void __launch_bounds__(256, 4) df2_cuda_q80_head_sm86_kernel(
+    const uint8_t* __restrict__ raw_w,
+    const Q81Block* __restrict__ x,
+    float* __restrict__ y,
+    int n_in,
+    int n_out) {
+    constexpr int kWarps = 8;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * kWarps + warp;
+    const int nb = n_in >> 5;
+    extern __shared__ __align__(16) uint32_t s_raw[];
+    Q81Block* s_x = reinterpret_cast<Q81Block*>(s_raw);
+    const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x);
+    const int total_u32 = NCOLS * nb * 9;
+    for (int i = tid; i < total_u32; i += 256) s_raw[i] = x_u32[i];
+    __syncthreads();
+    if (row >= n_out) return;
+
+    const uint8_t* row_ptr = raw_w + (size_t)row * (size_t)nb * 34;
+    float acc[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+
+    for (int b = lane >> 3; b < nb; b += 4) {
+        const uint8_t* blk = row_ptr + (size_t)b * 34;
+        uint16_t d16;
+        std::memcpy(&d16, blk, 2);
+        const float dw = __half2float(__ushort_as_half(d16));
+        const int sub = lane & 7;
+        int w4;
+        std::memcpy(&w4, blk + 2 + sub * 4, 4);
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const Q81Block& xb = s_x[j * nb + b];
+            const int x4 = reinterpret_cast<const int*>(xb.qs)[sub];
+            acc[j] += dw * __low2float(xb.ds) * (float)__dp4a(w4, x4, 0);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        float v = acc[j];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+        if (lane == 0) y[(size_t)j * (size_t)n_out + row] = v;
+    }
+}
+
+// Fallback BF16 multi-column draft head kernel
+template<int NCOLS>
+__global__ void __launch_bounds__(256, 4) df2_cuda_bf16_head_sm86_kernel(
+    const __nv_bfloat16* __restrict__ w,
+    const float* __restrict__ fn,
+    float* __restrict__ y,
+    int n_in,
+    int n_out) {
+    constexpr int kWarps = 8;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kWarps + warp;
+    if (row >= n_out) return;
+    const __nv_bfloat16* wr = w + (size_t)row * (size_t)n_in;
+    float acc[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+    for (int k = lane; k < n_in; k += 32) {
+        const float wv = __bfloat162float(wr[k]);
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) acc[j] += wv * fn[(size_t)j * (size_t)n_in + k];
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        float v = acc[j];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+        if (lane == 0) y[(size_t)j * (size_t)n_out + row] = v;
+    }
+}
+
+struct TensorMeta {
+    std::string name;
+    std::string dtype;
+    int64_t rows = 0;
+    int64_t cols = 0;
+    uint64_t off = 0;
+    uint64_t bytes = 0;
+    bool is_q4() const { return dtype == "q4_0"; }
+};
+
+struct MatDesc {
+    const void* ptr = nullptr;
+    int rows = 0;
+    int cols = 0;
+    bool q4 = false;
+};
+
+struct LayerPtrs {
+    MatDesc q_proj, k_proj, v_proj, o_proj;
+    MatDesc gate_proj, up_proj, down_proj;
+    MatDesc akp, mkp;
+    const float* input_ln = nullptr;
+    const float* post_ln = nullptr;
+    const float* q_norm = nullptr;
+    const float* k_norm = nullptr;
+    const float* base_a = nullptr;
+    const float* base_m = nullptr;
+};
+
+struct CudaDf2Engine {
+    std::mutex mu;
+    int device_id = 0;
+    std::string device_name;
+
+    // Pack geometry
+    int N = 0, L = 0, NH = 0, NKV = 0, HD = 0, I = 0;
+    int window = 2048, group = 16, rank = 256, mask_token = 0;
+    int64_t vocab = 0;
+    float theta = 1e7f, eps = 1e-6f;
+    std::vector<int32_t> taps;
+    std::string pack_tap, pack_source;
+    bool is_q4 = false;
+    bool pred_q4 = false;
+    bool enable_fork = true;
+    bool enable_causal = false;
+    int ndraft = 5;
+    int32_t epoch = 1;
+    bool bound = false;
+    bool launched = false;
+
+    std::vector<TensorMeta> tensors;
+    uint8_t* blob = nullptr;
+    uint64_t vram_bytes = 0;
+
+    // Resolved pointers inside blob
+    MatDesc fc, sel_hidden_proj;
+    const float* hidden_norm = nullptr;
+    const float* final_norm = nullptr;
+    const uint16_t* sel_pred_cb = nullptr;
+    const uint16_t* sel_succ_cb = nullptr;
+    LayerPtrs layers[kMaxLayers];
+
+    // Streams & events
+    cudaStream_t cs = nullptr;
+    cudaStream_t cs2 = nullptr;
+    cudaEvent_t ev_fork = nullptr;
+    cudaEvent_t ev_join = nullptr;
+    cudaEvent_t ev_ctx[kMaxLayers] = {};
+    cudaEvent_t ev_hs[2] = {};
+
+    // Device workspaces
+    int32_t* d_meta = nullptr;
+    float* d_taps = nullptr;          // [kRows][n_taps * N]
+    float* d_anchor_emb = nullptr;    // [N]
+    float* d_mask_emb = nullptr;      // [N]
+    Q81Block* xq = nullptr;           // [kDrafts][N/32]
+    uint8_t* xqp = nullptr;           // [5 * N * 8 + 4096]
+    float* xdp = nullptr;
+    uint8_t* xqc = nullptr;
+    float* xdc = nullptr;
+    double* rope_inv = nullptr;       // [64]
+    float* rt_ctx = nullptr;          // [2 * kRows * 128]
+    float* rt_blk = nullptr;          // rt_ctx + kRows * 128
+    float* fcy = nullptr;
+    float* kc = nullptr;
+    float* vc = nullptr;
+    float* h = nullptr;
+    float* xn = nullptr;
+    float* dyn = nullptr;
+    float* q = nullptr;
+    float* qn = nullptr;
+    float* k = nullptr;
+    float* v = nullptr;
+    float* kblk = nullptr;
+    float* o = nullptr;
+    float* gate = nullptr;
+    float* up = nullptr;
+    float* mlp = nullptr;
+    float* part = nullptr;
+    float* fn = nullptr;
+    float* topval = nullptr;
+    int32_t* toptok = nullptr;
+    float* hsel = nullptr;
+    uint32_t* topscratch = nullptr;
+    int32_t* d_out_tok = nullptr;     // [16]
+    float* d_out_prob = nullptr;      // [16]
+    float* kring[kMaxLayers] = {};
+    float* vring[kMaxLayers] = {};
+    int64_t* tag = nullptr;
+
+    // Batched context buffers (kCtxBatchRows = 64)
+    float* d_ctx_taps[2] = {nullptr, nullptr};
+    float* h_ctx_taps_pin[2] = {nullptr, nullptr};
+    uint8_t* d_ctx_xqc = nullptr;
+    float* d_ctx_xdc = nullptr;
+    float* d_ctx_fcy = nullptr;
+    float* d_ctx_kc = nullptr;
+    float* d_ctx_vc = nullptr;
+    int32_t* d_ctx_pos = nullptr;
+    float* d_ctx_rt = nullptr;
+
+    // Draft head on RTX 3060
+    int32_t head_type = -1;
+    int64_t n_dvocab = 0;
+    void* head_raw_or_packed = nullptr;
+    const int* head_q6_ql = nullptr;
+    const int* head_q6_qh = nullptr;
+    const int8_t* head_q6_sc = nullptr;
+    const half* head_q6_d = nullptr;
+    int32_t* d_vocab = nullptr;
+    float* logits = nullptr;
+
+    // Optional zero-LUT 2-bit screened draft head + Q6_K Top-256 rescore (STRATA_DF2_HEAD_SCREEN_2BIT=1|2)
+    bool use_hs2 = false;
+    int hs2_blocks_p1 = 0;
+    uint4* d_hs2_codes = nullptr;
+    uint16_t* d_hs2_scales = nullptr;
+    float* d_hs2_cand_scores = nullptr;
+    int32_t* d_hs2_cand_ids = nullptr;
+    int32_t* d_hs2_top_ids = nullptr;
+    float* d_hs2_top_scores = nullptr;
+
+    // Strictly cudaHostAlloc pinned staging (ZERO cudaHostRegisterMapped!)
+    int32_t* h_meta_pin = nullptr;    // [32]
+    float* h_taps_pin = nullptr;      // [kRows * max_taps * N]
+    float* h_emb_pin = nullptr;       // [N]
+    int32_t* h_out_tok_pin = nullptr; // [16]
+    float* h_out_prob_pin = nullptr;  // [16]
+
+    // Pre-captured CUDA Graphs for n_new = 1..kRows
+    cudaGraphExec_t exec[kRows + 1] = {};
+
+    // Telemetry
+    uint64_t draft_calls = 0;
+    uint64_t ctx_calls = 0;
+    uint64_t ctx_rows = 0;
+    double draft_total_ms = 0.0;
+    double ctx_total_ms = 0.0;
+    std::chrono::steady_clock::time_point launch_t0{};
+
+    const TensorMeta* find_tensor(const std::string& name) const {
+        for (const auto& t : tensors) {
+            if (t.name == name) return &t;
+        }
+        return nullptr;
+    }
+
+    MatDesc resolve_mat(const std::string& name, bool& ok, std::string& err) const {
+        const TensorMeta* t = find_tensor(name);
+        if (!t) { ok = false; err = "cuda_df2: missing tensor " + name; return {}; }
+        return MatDesc{blob + t->off, (int)t->rows, (int)t->cols, t->is_q4()};
+    }
+
+    const float* resolve_f32(const std::string& name, bool& ok, std::string& err) const {
+        const TensorMeta* t = find_tensor(name);
+        if (!t) { ok = false; err = "cuda_df2: missing f32 tensor " + name; return nullptr; }
+        return reinterpret_cast<const float*>(blob + t->off);
+    }
+
+    void destroy_graphs() {
+        for (int i = 0; i <= kRows; ++i) {
+            if (exec[i]) {
+                (void)cudaGraphExecDestroy(exec[i]);
+                exec[i] = nullptr;
+            }
+        }
+    }
+
+    void launch_draft_head_and_topk(cudaStream_t s) const {
+        if (use_hs2) {
+            const int n_cand = hs2_blocks_p1 * kHs2CandsPerBlock;
+            switch (ndraft) {
+                case 1: df2_cuda_hs2_p1_sm86_kernel<1><<<hs2_blocks_p1, 256, 0, s>>>(d_hs2_codes, d_hs2_scales, xq, d_hs2_cand_scores, d_hs2_cand_ids, (int)n_dvocab, hs2_blocks_p1); break;
+                case 2: df2_cuda_hs2_p1_sm86_kernel<2><<<hs2_blocks_p1, 256, 0, s>>>(d_hs2_codes, d_hs2_scales, xq, d_hs2_cand_scores, d_hs2_cand_ids, (int)n_dvocab, hs2_blocks_p1); break;
+                case 3: df2_cuda_hs2_p1_sm86_kernel<3><<<hs2_blocks_p1, 256, 0, s>>>(d_hs2_codes, d_hs2_scales, xq, d_hs2_cand_scores, d_hs2_cand_ids, (int)n_dvocab, hs2_blocks_p1); break;
+                case 4: df2_cuda_hs2_p1_sm86_kernel<4><<<hs2_blocks_p1, 256, 0, s>>>(d_hs2_codes, d_hs2_scales, xq, d_hs2_cand_scores, d_hs2_cand_ids, (int)n_dvocab, hs2_blocks_p1); break;
+                case 5: df2_cuda_hs2_p1_sm86_kernel<5><<<hs2_blocks_p1, 256, 0, s>>>(d_hs2_codes, d_hs2_scales, xq, d_hs2_cand_scores, d_hs2_cand_ids, (int)n_dvocab, hs2_blocks_p1); break;
+                case 6: df2_cuda_hs2_p1_sm86_kernel<6><<<hs2_blocks_p1, 256, 0, s>>>(d_hs2_codes, d_hs2_scales, xq, d_hs2_cand_scores, d_hs2_cand_ids, (int)n_dvocab, hs2_blocks_p1); break;
+                default: df2_cuda_hs2_p1_sm86_kernel<7><<<hs2_blocks_p1, 256, 0, s>>>(d_hs2_codes, d_hs2_scales, xq, d_hs2_cand_scores, d_hs2_cand_ids, (int)n_dvocab, hs2_blocks_p1); break;
+            }
+            df2_cuda_hs2_bucket256_sm86_kernel<<<ndraft, 256, 0, s>>>(d_hs2_cand_scores, d_hs2_cand_ids, d_hs2_top_ids, n_cand);
+            df2_cuda_hs2_rescore_q6k_sm86_kernel<<<dim3(kHs2Buckets, (unsigned)ndraft), 32, 0, s>>>(
+                head_q6_ql, head_q6_qh, head_q6_sc, head_q6_d, xq, d_hs2_top_ids, d_hs2_top_scores, N);
+            df2_cuda_hs2_topk16_sm86_kernel<<<ndraft, 256, 0, s>>>(d_hs2_top_scores, d_hs2_top_ids, d_vocab, topval, toptok);
+            return;
+        }
+        launch_draft_head(s);
+        strata::kernels::df2_topk(logits, (int)n_dvocab, d_vocab, ndraft, topscratch, topval, toptok, s, false);
+    }
+
+    void launch_draft_head(cudaStream_t s) const {
+        if (head_type == 14) {
+            const int blocks = (int)((n_dvocab + 15) / 16);
+            const size_t sh = (size_t)ndraft * (size_t)(N >> 5) * sizeof(Q81Block);
+            switch (ndraft) {
+                case 1: df2_cuda_q6k_head_sm86_kernel<1><<<blocks, 256, sh, s>>>(head_q6_ql, head_q6_qh, head_q6_sc, head_q6_d, xq, logits, N, (int)n_dvocab); break;
+                case 2: df2_cuda_q6k_head_sm86_kernel<2><<<blocks, 256, sh, s>>>(head_q6_ql, head_q6_qh, head_q6_sc, head_q6_d, xq, logits, N, (int)n_dvocab); break;
+                case 3: df2_cuda_q6k_head_sm86_kernel<3><<<blocks, 256, sh, s>>>(head_q6_ql, head_q6_qh, head_q6_sc, head_q6_d, xq, logits, N, (int)n_dvocab); break;
+                case 4: df2_cuda_q6k_head_sm86_kernel<4><<<blocks, 256, sh, s>>>(head_q6_ql, head_q6_qh, head_q6_sc, head_q6_d, xq, logits, N, (int)n_dvocab); break;
+                case 5: df2_cuda_q6k_head_sm86_kernel<5><<<blocks, 256, sh, s>>>(head_q6_ql, head_q6_qh, head_q6_sc, head_q6_d, xq, logits, N, (int)n_dvocab); break;
+                case 6: df2_cuda_q6k_head_sm86_kernel<6><<<blocks, 256, sh, s>>>(head_q6_ql, head_q6_qh, head_q6_sc, head_q6_d, xq, logits, N, (int)n_dvocab); break;
+                default: df2_cuda_q6k_head_sm86_kernel<7><<<blocks, 256, sh, s>>>(head_q6_ql, head_q6_qh, head_q6_sc, head_q6_d, xq, logits, N, (int)n_dvocab); break;
+            }
+        } else if (head_type == 8) {
+            const int blocks = (int)((n_dvocab + 7) / 8);
+            const size_t sh = (size_t)ndraft * (size_t)(N >> 5) * sizeof(Q81Block);
+            const uint8_t* w = reinterpret_cast<const uint8_t*>(head_raw_or_packed);
+            switch (ndraft) {
+                case 1: df2_cuda_q80_head_sm86_kernel<1><<<blocks, 256, sh, s>>>(w, xq, logits, N, (int)n_dvocab); break;
+                case 2: df2_cuda_q80_head_sm86_kernel<2><<<blocks, 256, sh, s>>>(w, xq, logits, N, (int)n_dvocab); break;
+                case 3: df2_cuda_q80_head_sm86_kernel<3><<<blocks, 256, sh, s>>>(w, xq, logits, N, (int)n_dvocab); break;
+                case 4: df2_cuda_q80_head_sm86_kernel<4><<<blocks, 256, sh, s>>>(w, xq, logits, N, (int)n_dvocab); break;
+                case 5: df2_cuda_q80_head_sm86_kernel<5><<<blocks, 256, sh, s>>>(w, xq, logits, N, (int)n_dvocab); break;
+                case 6: df2_cuda_q80_head_sm86_kernel<6><<<blocks, 256, sh, s>>>(w, xq, logits, N, (int)n_dvocab); break;
+                default: df2_cuda_q80_head_sm86_kernel<7><<<blocks, 256, sh, s>>>(w, xq, logits, N, (int)n_dvocab); break;
+            }
+        } else {
+            const int blocks = (int)((n_dvocab + 7) / 8);
+            const __nv_bfloat16* w = reinterpret_cast<const __nv_bfloat16*>(head_raw_or_packed);
+            switch (ndraft) {
+                case 1: df2_cuda_bf16_head_sm86_kernel<1><<<blocks, 256, 0, s>>>(w, fn + N, logits, N, (int)n_dvocab); break;
+                case 2: df2_cuda_bf16_head_sm86_kernel<2><<<blocks, 256, 0, s>>>(w, fn + N, logits, N, (int)n_dvocab); break;
+                case 3: df2_cuda_bf16_head_sm86_kernel<3><<<blocks, 256, 0, s>>>(w, fn + N, logits, N, (int)n_dvocab); break;
+                case 4: df2_cuda_bf16_head_sm86_kernel<4><<<blocks, 256, 0, s>>>(w, fn + N, logits, N, (int)n_dvocab); break;
+                case 5: df2_cuda_bf16_head_sm86_kernel<5><<<blocks, 256, 0, s>>>(w, fn + N, logits, N, (int)n_dvocab); break;
+                case 6: df2_cuda_bf16_head_sm86_kernel<6><<<blocks, 256, 0, s>>>(w, fn + N, logits, N, (int)n_dvocab); break;
+                default: df2_cuda_bf16_head_sm86_kernel<7><<<blocks, 256, 0, s>>>(w, fn + N, logits, N, (int)n_dvocab); break;
+            }
+        }
+    }
+
+    static void gemm1(const MatDesc& m, float* y, int ncols, cudaStream_t s, const uint8_t* xq_p, const float* xd_p) {
+        strata::kernels::Df2Mat dm{m.ptr, y, m.rows, m.q4};
+        strata::kernels::df2_gemm(&dm, 1, xq_p, xd_p, m.cols, ncols, s);
+    }
+    static void gemm2(const MatDesc& a, const MatDesc& b, float* ya, float* yb, int ncols, cudaStream_t s, const uint8_t* xq_p, const float* xd_p) {
+        strata::kernels::Df2Mat dm[2] = {{a.ptr, ya, a.rows, a.q4}, {b.ptr, yb, b.rows, b.q4}};
+        strata::kernels::df2_gemm(dm, 2, xq_p, xd_p, a.cols, ncols, s);
+    }
+    static void gemm3(const MatDesc& a, const MatDesc& b, const MatDesc& c, float* ya, float* yb, float* yc, int ncols, cudaStream_t s, const uint8_t* xq_p, const float* xd_p) {
+        strata::kernels::Df2Mat dm[3] = {{a.ptr, ya, a.rows, a.q4}, {b.ptr, yb, b.rows, b.q4}, {c.ptr, yc, c.rows, c.q4}};
+        strata::kernels::df2_gemm(dm, 3, xq_p, xd_p, a.cols, ncols, s);
+    }
+
+    bool record_draft_pipeline(int n_new, bool use_fork, std::string& err) {
+        using namespace strata::kernels;
+        const size_t tap_n = taps.size() * (size_t)N;
+
+        // 1. DMA metadata + taps + anchor embedding into device memory
+        if (cudaMemcpyAsync(d_meta, h_meta_pin, 32 * sizeof(int32_t), cudaMemcpyHostToDevice, cs) != cudaSuccess ||
+            cudaMemcpyAsync(d_taps, h_taps_pin, (size_t)n_new * tap_n * sizeof(float), cudaMemcpyHostToDevice, cs) != cudaSuccess ||
+            cudaMemcpyAsync(d_anchor_emb, h_emb_pin, (size_t)N * sizeof(float), cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+            err = "cuda_df2: H2D staging DMA failed";
+            return false;
+        }
+
+        // 2. Compute RoPE tables for both context rows [0..7] and block rows [8..15]
+        df2_rope_table_inv(d_meta, 16, rope_inv, rt_ctx, cs);
+
+        // 3. Optional dual-stream fork: context KV build runs on cs2 in parallel with block front on cs
+        if (use_fork) {
+            if (cudaEventRecord(ev_fork, cs) != cudaSuccess ||
+                cudaStreamWaitEvent(cs2, ev_fork, 0) != cudaSuccess) {
+                err = "cuda_df2: fork event failed";
+                return false;
+            }
+        }
+
+        cudaStream_t s_ctx = use_fork ? cs2 : cs;
+        df2_quant_rows(d_taps, (int)tap_n, n_new, xqc, xdc, s_ctx);
+        gemm1(fc, fcy, n_new, s_ctx, xqc, xdc);
+        df2_rms_quant(fcy, hidden_norm, nullptr, n_new, N, eps, xqc, xdc, s_ctx);
+        for (int l = 0; l < L; ++l) {
+            const auto& lp = layers[l];
+            gemm2(lp.k_proj, lp.v_proj, kc, vc, n_new, s_ctx, xqc, xdc);
+            const bool first_tag = (l == 0) || !use_fork;
+            df2_kv_ring(kc, vc, lp.k_norm, d_meta, rt_ctx, kring[l], vring[l], kRing, n_new, NKV, eps, s_ctx,
+                        first_tag ? tag : nullptr, d_meta + 18);
+            if (use_fork) {
+                if (cudaEventRecord(ev_ctx[l], s_ctx) != cudaSuccess) {
+                    err = "cuda_df2: ctx layer event failed";
+                    return false;
+                }
+            }
+        }
+        if (use_fork && cudaEventRecord(ev_join, cs2) != cudaSuccess) {
+            err = "cuda_df2: join event failed";
+            return false;
+        }
+
+        // 4. Block forward pass (B = 8 rows: anchor + 7 masks)
+        const int vec_n = N >> 2;
+        df2_cuda_fill_embed_kernel<<<(vec_n + 255) / 256, 256, 0, cs>>>(d_anchor_emb, d_mask_emb, h, N);
+        df2_rms_quant(h, layers[0].input_ln, xn, kRows, N, eps, xqp, xdp, cs);
+
+        const int dyn_cols = 4 * (N / group);
+        const int dyn_half = dyn_cols / 2;
+        for (int l = 0; l < L; ++l) {
+            const auto& lp = layers[l];
+            gemm1(lp.akp, dyn, kRows, cs, xqp, xdp);
+            df2_conv_quant(xn, dyn, dyn_cols, lp.base_a, kRows, N, group, xqp, xdp, cs);
+            gemm3(lp.q_proj, lp.k_proj, lp.v_proj, q, k, v, kRows, cs, xqp, xdp);
+            df2_norm_rope_qk(q, k, lp.q_norm, lp.k_norm, rt_blk, qn, kblk, kRows, NH, NKV, eps, cs);
+            if (use_fork) {
+                if (cudaStreamWaitEvent(cs, ev_ctx[l], 0) != cudaSuccess) {
+                    err = "cuda_df2: wait ctx layer event failed";
+                    return false;
+                }
+            }
+            df2_attention(qn, kring[l], vring[l], kblk, v, d_meta + 17, kRing, window, part, xqp, xdp, cs,
+                          tag, d_meta + 18, NH, NKV, enable_causal, kRows);
+            gemm1(lp.o_proj, o, kRows, cs, xqp, xdp);
+            df2_conv_rms_quant(o, dyn + dyn_half, dyn_cols, lp.base_a + 2 * N, h, lp.post_ln, xn, kRows, N, group, eps, xqp, xdp, cs);
+            gemm1(lp.mkp, dyn, kRows, cs, xqp, xdp);
+            df2_conv_quant(xn, dyn, dyn_cols, lp.base_m, kRows, N, group, xqp, xdp, cs);
+            gemm2(lp.gate_proj, lp.up_proj, gate, up, kRows, cs, xqp, xdp);
+            df2_swiglu_quant(gate, up, kRows, I, xqp, xdp, cs);
+            gemm1(lp.down_proj, mlp, kRows, cs, xqp, xdp);
+            const bool last = (l + 1 == L);
+            const float* next_gamma = last ? final_norm : layers[l + 1].input_ln;
+            df2_conv_rms_quant(mlp, dyn + dyn_half, dyn_cols, lp.base_m + 2 * N, h, next_gamma,
+                               last ? fn : xn, kRows, N, group, eps, xqp, xdp, cs);
+        }
+
+        // 5. Quantize draft rows 1..ndraft for head + selector
+        const int total_q8_blks = ndraft * (N >> 5);
+        df2_cuda_quant_q8_1_kernel<<<(total_q8_blks + 7) / 8, 256, 0, cs>>>(fn + N, xq, N, ndraft);
+        df2_quant_rows(fn + N, N, ndraft, xqp, xdp, cs);
+
+        // Run selector projection on cs2 in parallel with 95K draft LM-head + topk on cs
+        if (use_fork) {
+            cudaEventRecord(ev_hs[0], cs);
+            cudaStreamWaitEvent(cs2, ev_hs[0], 0);
+            gemm1(sel_hidden_proj, hsel, ndraft, cs2, xqp, xdp);
+            cudaEventRecord(ev_hs[1], cs2);
+        }
+
+        launch_draft_head_and_topk(cs);
+
+        if (use_fork) {
+            cudaStreamWaitEvent(cs, ev_hs[1], 0);
+        } else {
+            gemm1(sel_hidden_proj, hsel, ndraft, cs, xqp, xdp);
+        }
+
+        df2_select(hsel, topval, toptok, sel_pred_cb, sel_succ_cb, rank, ndraft,
+                   d_meta + 16, d_out_tok, d_out_prob, cs, pred_q4);
+
+        if (use_fork) {
+            cudaStreamWaitEvent(cs, ev_join, 0);
+        }
+
+        // 6. D2H small outputs (ndraft ints + ndraft floats)
+        if (cudaMemcpyAsync(h_out_tok_pin, d_out_tok, (size_t)kDrafts * sizeof(int32_t), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+            cudaMemcpyAsync(h_out_prob_pin, d_out_prob, (size_t)kDrafts * sizeof(float), cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+            err = "cuda_df2: D2H output DMA failed";
+            return false;
+        }
+        return true;
+    }
+
+    bool capture_graphs(std::string& err) {
+        destroy_graphs();
+        // Put valid non-negative dummy metadata in pinned buffer for capture
+        for (int i = 0; i < 8; ++i) { h_meta_pin[i] = i; h_meta_pin[8 + i] = 8 + i; }
+        h_meta_pin[16] = 0;
+        h_meta_pin[17] = 8;
+        h_meta_pin[18] = epoch;
+        const bool use_fork = enable_fork && (cs2 != nullptr);
+
+        for (int n_new = 1; n_new <= kRows; ++n_new) {
+            if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                err = "cuda_df2: cudaStreamBeginCapture failed";
+                destroy_graphs();
+                return false;
+            }
+            const bool rec_ok = record_draft_pipeline(n_new, use_fork, err);
+            cudaGraph_t g = nullptr;
+            const cudaError_t ce = cudaStreamEndCapture(cs, &g);
+            if (!rec_ok || ce != cudaSuccess || !g) {
+                if (g) (void)cudaGraphDestroy(g);
+                if (rec_ok) err = std::string("cuda_df2: cudaStreamEndCapture failed: ") + cudaGetErrorString(ce);
+                destroy_graphs();
+                return false;
+            }
+            const cudaError_t ie = cudaGraphInstantiate(&exec[n_new], g, nullptr, nullptr, 0);
+            (void)cudaGraphDestroy(g);
+            if (ie != cudaSuccess) {
+                err = std::string("cuda_df2: cudaGraphInstantiate failed: ") + cudaGetErrorString(ie);
+                destroy_graphs();
+                return false;
+            }
+            const cudaError_t ue = cudaGraphUpload(exec[n_new], cs);
+            if (ue != cudaSuccess) {
+                err = std::string("cuda_df2: cudaGraphUpload failed: ") + cudaGetErrorString(ue);
+                destroy_graphs();
+                return false;
+            }
+        }
+        if (cudaStreamSynchronize(cs) != cudaSuccess) {
+            err = "cuda_df2: post-capture sync failed";
+            destroy_graphs();
+            return false;
+        }
+        return true;
+    }
+};
+
+template<typename T>
+bool dev_alloc(T** ptr, size_t count, uint64_t& vram_bytes) {
+    *ptr = nullptr;
+    if (count == 0) return true;
+    const size_t bytes = count * sizeof(T);
+    if (cudaMalloc((void**)ptr, bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        *ptr = nullptr;
+        return false;
+    }
+    vram_bytes += bytes;
+    return true;
+}
+
+template<typename T>
+void dev_free(T*& ptr) {
+    if (ptr) {
+        (void)cudaFree(ptr);
+        ptr = nullptr;
+    }
+}
+
+template<typename T>
+void host_free(T*& ptr) {
+    if (ptr) {
+        (void)cudaFreeHost(ptr);
+        ptr = nullptr;
+    }
+}
+
+void cleanup_engine(CudaDf2Engine* eng) {
+    if (!eng) return;
+    (void)cudaSetDevice(eng->device_id);
+    if (eng->cs) (void)cudaStreamSynchronize(eng->cs);
+    if (eng->cs2) (void)cudaStreamSynchronize(eng->cs2);
+    eng->destroy_graphs();
+
+    dev_free(eng->blob);
+    dev_free(eng->d_meta);
+    dev_free(eng->d_taps);
+    dev_free(eng->d_anchor_emb);
+    dev_free(eng->d_mask_emb);
+    dev_free(eng->xq);
+    dev_free(eng->xqp);
+    dev_free(eng->xdp);
+    dev_free(eng->xqc);
+    dev_free(eng->xdc);
+    dev_free(eng->rope_inv);
+    dev_free(eng->rt_ctx);
+    dev_free(eng->fcy);
+    dev_free(eng->kc);
+    dev_free(eng->vc);
+    dev_free(eng->h);
+    dev_free(eng->xn);
+    dev_free(eng->dyn);
+    dev_free(eng->q);
+    dev_free(eng->qn);
+    dev_free(eng->k);
+    dev_free(eng->v);
+    dev_free(eng->kblk);
+    dev_free(eng->o);
+    dev_free(eng->gate);
+    dev_free(eng->up);
+    dev_free(eng->mlp);
+    dev_free(eng->part);
+    dev_free(eng->fn);
+    dev_free(eng->topval);
+    dev_free(eng->toptok);
+    dev_free(eng->hsel);
+    dev_free(eng->topscratch);
+    dev_free(eng->d_out_tok);
+    dev_free(eng->d_out_prob);
+    dev_free(eng->tag);
+    for (int l = 0; l < kMaxLayers; ++l) {
+        dev_free(eng->kring[l]);
+        dev_free(eng->vring[l]);
+    }
+    for (int b = 0; b < 2; ++b) {
+        dev_free(eng->d_ctx_taps[b]);
+        host_free(eng->h_ctx_taps_pin[b]);
+    }
+    dev_free(eng->d_ctx_xqc);
+    dev_free(eng->d_ctx_xdc);
+    dev_free(eng->d_ctx_fcy);
+    dev_free(eng->d_ctx_kc);
+    dev_free(eng->d_ctx_vc);
+    dev_free(eng->d_ctx_pos);
+    dev_free(eng->d_ctx_rt);
+
+    dev_free(eng->head_raw_or_packed);
+    dev_free(eng->d_vocab);
+    dev_free(eng->logits);
+    dev_free(eng->d_hs2_codes);
+    dev_free(eng->d_hs2_scales);
+    dev_free(eng->d_hs2_cand_scores);
+    dev_free(eng->d_hs2_cand_ids);
+    dev_free(eng->d_hs2_top_ids);
+    dev_free(eng->d_hs2_top_scores);
+
+    host_free(eng->h_meta_pin);
+    host_free(eng->h_taps_pin);
+    host_free(eng->h_emb_pin);
+    host_free(eng->h_out_tok_pin);
+    host_free(eng->h_out_prob_pin);
+
+    if (eng->ev_fork) (void)cudaEventDestroy(eng->ev_fork);
+    if (eng->ev_join) (void)cudaEventDestroy(eng->ev_join);
+    for (int l = 0; l < kMaxLayers; ++l) {
+        if (eng->ev_ctx[l]) (void)cudaEventDestroy(eng->ev_ctx[l]);
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (eng->ev_hs[i]) (void)cudaEventDestroy(eng->ev_hs[i]);
+    }
+    if (eng->cs) (void)cudaStreamDestroy(eng->cs);
+    if (eng->cs2) (void)cudaStreamDestroy(eng->cs2);
+    delete eng;
+}
+
+}  // namespace
+
+extern "C" {
+
+void* strata_df2_cuda_open(
+    const StrataDf2CudaConfig* cfg,
+    StrataDf2CudaInfo* out_info,
+    char* err_buf,
+    size_t err_cap) {
+    if (!cfg || !cfg->df2p_path || !cfg->df2p_path[0]) {
+        set_err(err_buf, err_cap, "cuda_df2: invalid config / empty df2p_path");
+        return nullptr;
+    }
+
+    int dev_cnt = 0;
+    if (cudaGetDeviceCount(&dev_cnt) != cudaSuccess || dev_cnt <= 0) {
+        set_err(err_buf, err_cap, "cuda_df2: no CUDA devices available");
+        return nullptr;
+    }
+    const int dev_id = (cfg->device_id >= 0 && cfg->device_id < dev_cnt) ? cfg->device_id : 0;
+    if (cudaSetDevice(dev_id) != cudaSuccess) {
+        set_err(err_buf, err_cap, "cuda_df2: cudaSetDevice failed");
+        return nullptr;
+    }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev_id) != cudaSuccess) {
+        set_err(err_buf, err_cap, "cuda_df2: cudaGetDeviceProperties failed");
+        return nullptr;
+    }
+
+    std::FILE* f = std::fopen(cfg->df2p_path, "rb");
+    if (!f) {
+        set_err(err_buf, err_cap, std::string("cuda_df2: cannot open ") + cfg->df2p_path);
+        return nullptr;
+    }
+    struct FileCloser { std::FILE* f; ~FileCloser() { if (f) std::fclose(f); } } closer{f};
+
+    uint32_t hdr[3] = {};
+    if (!fread_full(hdr, sizeof(hdr), f) || std::memcmp(hdr, "DF2P", 4) != 0 || hdr[1] != 1) {
+        set_err(err_buf, err_cap, "cuda_df2: not a DF2P v1 pack");
+        return nullptr;
+    }
+    if (hdr[2] == 0 || hdr[2] > (64u << 20)) {
+        set_err(err_buf, err_cap, "cuda_df2: invalid DF2P index size");
+        return nullptr;
+    }
+    std::string index(hdr[2], ' ');
+    if (!fread_full(index.data(), hdr[2], f)) {
+        set_err(err_buf, err_cap, "cuda_df2: truncated DF2P index");
+        return nullptr;
+    }
+    const uint64_t data_off = 12ULL + (uint64_t)hdr[2];
+
+    auto* eng = new CudaDf2Engine();
+    eng->device_id = dev_id;
+    eng->device_name = prop.name;
+    eng->ndraft = std::max(1, std::min(kDrafts, cfg->max_drafts > 0 ? cfg->max_drafts : 5));
+    eng->enable_fork = (cfg->enable_fork != 0);
+    eng->enable_causal = (cfg->enable_causal != 0);
+
+    uint64_t total_blob = 0;
+    for (size_t i = 0; i < index.size();) {
+        const size_t j = index.find('\n', i);
+        if (j == std::string::npos) break;
+        const std::string line = index.substr(i, j - i);
+        i = j + 1;
+        char a[256], b[64], c[256];
+        long long v1, v2, v3, v4;
+        if (std::sscanf(line.c_str(), "cfg %63s %255s", b, c) == 2) {
+            const std::string key(b);
+            if (key == "hidden") eng->N = std::atoi(c);
+            else if (key == "layers") eng->L = std::atoi(c);
+            else if (key == "heads") eng->NH = std::atoi(c);
+            else if (key == "kv_heads") eng->NKV = std::atoi(c);
+            else if (key == "head_dim") eng->HD = std::atoi(c);
+            else if (key == "inter") eng->I = std::atoi(c);
+            else if (key == "window") eng->window = std::atoi(c);
+            else if (key == "rope_theta") eng->theta = (float)std::atof(c);
+            else if (key == "eps") eng->eps = (float)std::atof(c);
+            else if (key == "conv_group") eng->group = std::atoi(c);
+            else if (key == "rank") eng->rank = std::atoi(c);
+            else if (key == "mask_token") eng->mask_token = std::atoi(c);
+            else if (key == "vocab") eng->vocab = std::atoll(c);
+            else if (key == "tap") eng->pack_tap = c;
+            else if (key == "source") eng->pack_source = c;
+            else if (key == "taps") {
+                eng->taps.clear();
+                for (const char* q = c; *q;) {
+                    eng->taps.push_back(std::atoi(q));
+                    while (*q && *q != ',') ++q;
+                    if (*q == ',') ++q;
+                }
+            }
+        } else if (std::sscanf(line.c_str(), "t %255s %63s %lld %lld %lld %lld", a, b, &v1, &v2, &v3, &v4) == 6) {
+            if (v1 < 0 || v2 < 0 || v3 < 0 || v4 < 0) {
+                set_err(err_buf, err_cap, "cuda_df2: negative tensor metadata");
+                cleanup_engine(eng);
+                return nullptr;
+            }
+            TensorMeta tm;
+            tm.name = a; tm.dtype = b; tm.rows = v1; tm.cols = v2;
+            tm.off = (uint64_t)v3; tm.bytes = (uint64_t)v4;
+            eng->tensors.push_back(tm);
+            total_blob = std::max(total_blob, tm.off + tm.bytes);
+        }
+    }
+
+    const bool shape_qwen4 = (eng->NH == 16 && eng->NKV == 2 && eng->N == 2048);
+    const bool shape_flash = (eng->NH == 32 && eng->NKV == 8 && eng->N == 2560);
+    if (eng->tensors.empty() || (!shape_qwen4 && !shape_flash) || eng->HD != 128 || eng->rank != 256 ||
+        eng->L <= 0 || eng->L > kMaxLayers || eng->taps.empty() || eng->taps.size() > 16) {
+        set_err(err_buf, err_cap, "cuda_df2: unsupported DF2P geometry");
+        cleanup_engine(eng);
+        return nullptr;
+    }
+
+    if (cudaStreamCreateWithFlags(&eng->cs, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&eng->cs2, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&eng->ev_fork, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&eng->ev_join, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&eng->ev_hs[0], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&eng->ev_hs[1], cudaEventDisableTiming) != cudaSuccess) {
+        set_err(err_buf, err_cap, "cuda_df2: stream/event creation failed");
+        cleanup_engine(eng);
+        return nullptr;
+    }
+    for (int l = 0; l < eng->L; ++l) {
+        if (cudaEventCreateWithFlags(&eng->ev_ctx[l], cudaEventDisableTiming) != cudaSuccess) {
+            set_err(err_buf, err_cap, "cuda_df2: ctx event creation failed");
+            cleanup_engine(eng);
+            return nullptr;
+        }
+    }
+
+    // Upload pack weights and tile Q8_0 / Q4_0 on RTX 3060
+    if (!dev_alloc(&eng->blob, (size_t)total_blob, eng->vram_bytes)) {
+        set_err(err_buf, err_cap, "cuda_df2: OOM allocating weight blob on RTX 3060");
+        cleanup_engine(eng);
+        return nullptr;
+    }
+    uint64_t max_tbytes = 0;
+    for (const auto& t : eng->tensors) max_tbytes = std::max(max_tbytes, t.bytes);
+    std::vector<uint8_t> stage((size_t)max_tbytes);
+    uint8_t* tmp_dev = nullptr;
+    if (max_tbytes > 0 && cudaMalloc((void**)&tmp_dev, (size_t)max_tbytes) != cudaSuccess) {
+        set_err(err_buf, err_cap, "cuda_df2: OOM allocating upload scratch on RTX 3060");
+        cleanup_engine(eng);
+        return nullptr;
+    }
+    struct TmpGuard { uint8_t* p; ~TmpGuard() { if (p) (void)cudaFree(p); } } tmp_guard{tmp_dev};
+
+    for (const auto& t : eng->tensors) {
+        if (fseeko(f, (off_t)(data_off + t.off), SEEK_SET) != 0 ||
+            !fread_full(stage.data(), (size_t)t.bytes, f)) {
+            set_err(err_buf, err_cap, "cuda_df2: failed reading tensor " + t.name);
+            cleanup_engine(eng);
+            return nullptr;
+        }
+        const bool is_q8 = (t.dtype == "q8_0");
+        const bool is_q4_tiled = (t.dtype == "q4_0" && t.name.find("_codebook") == std::string::npos);
+        if (is_q8 || is_q4_tiled) {
+            const uint64_t elems = (uint64_t)t.rows * (uint64_t)t.cols;
+            if (cudaMemcpyAsync(tmp_dev, stage.data(), (size_t)t.bytes, cudaMemcpyHostToDevice, eng->cs) != cudaSuccess) {
+                set_err(err_buf, err_cap, "cuda_df2: H2D upload failed for " + t.name);
+                cleanup_engine(eng);
+                return nullptr;
+            }
+            if (is_q8) {
+                strata::kernels::df2_q8_tile(tmp_dev, eng->blob + t.off, eng->blob + t.off + elems,
+                                             (int)t.cols, (int64_t)(elems / 32ULL), eng->cs);
+            } else {
+                strata::kernels::df2_q4_tile(tmp_dev, eng->blob + t.off, eng->blob + t.off + elems / 2ULL,
+                                             (int)t.cols, (int64_t)(elems / 32ULL), eng->cs);
+                eng->is_q4 = true;
+            }
+            if (cudaStreamSynchronize(eng->cs) != cudaSuccess) {
+                set_err(err_buf, err_cap, "cuda_df2: tiling sync failed for " + t.name);
+                cleanup_engine(eng);
+                return nullptr;
+            }
+        } else {
+            if (cudaMemcpy(eng->blob + t.off, stage.data(), (size_t)t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                set_err(err_buf, err_cap, "cuda_df2: H2D upload failed for " + t.name);
+                cleanup_engine(eng);
+                return nullptr;
+            }
+        }
+    }
+
+    // Resolve all weight pointers
+    bool ok_res = true;
+    std::string rerr;
+    eng->fc = eng->resolve_mat("fc.weight", ok_res, rerr);
+    eng->hidden_norm = eng->resolve_f32("hidden_norm.weight", ok_res, rerr);
+    eng->final_norm = eng->resolve_f32("norm.weight", ok_res, rerr);
+    eng->sel_hidden_proj = eng->resolve_mat("candidate_selector.hidden_projection.weight", ok_res, rerr);
+    const TensorMeta* pred_t = eng->find_tensor("candidate_selector.predecessor_codebook");
+    const TensorMeta* succ_t = eng->find_tensor("candidate_selector.successor_codebook");
+    if (!pred_t || !succ_t) {
+        ok_res = false; rerr = "cuda_df2: missing selector codebooks";
+    } else {
+        eng->sel_pred_cb = reinterpret_cast<const uint16_t*>(eng->blob + pred_t->off);
+        eng->sel_succ_cb = reinterpret_cast<const uint16_t*>(eng->blob + succ_t->off);
+        eng->pred_q4 = (pred_t->dtype == "q4_0");
+    }
+    for (int l = 0; l < eng->L && ok_res; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        auto& lp = eng->layers[l];
+        lp.q_proj = eng->resolve_mat(p + "self_attn.q_proj.weight", ok_res, rerr);
+        lp.k_proj = eng->resolve_mat(p + "self_attn.k_proj.weight", ok_res, rerr);
+        lp.v_proj = eng->resolve_mat(p + "self_attn.v_proj.weight", ok_res, rerr);
+        lp.o_proj = eng->resolve_mat(p + "self_attn.o_proj.weight", ok_res, rerr);
+        lp.gate_proj = eng->resolve_mat(p + "mlp.gate_proj.weight", ok_res, rerr);
+        lp.up_proj = eng->resolve_mat(p + "mlp.up_proj.weight", ok_res, rerr);
+        lp.down_proj = eng->resolve_mat(p + "mlp.down_proj.weight", ok_res, rerr);
+        lp.akp = eng->resolve_mat(p + "attention_conv.kernel_projection.weight", ok_res, rerr);
+        lp.mkp = eng->resolve_mat(p + "mlp_conv.kernel_projection.weight", ok_res, rerr);
+        lp.input_ln = eng->resolve_f32(p + "input_layernorm.weight", ok_res, rerr);
+        lp.post_ln = eng->resolve_f32(p + "post_attention_layernorm.weight", ok_res, rerr);
+        lp.q_norm = eng->resolve_f32(p + "self_attn.q_norm.weight", ok_res, rerr);
+        lp.k_norm = eng->resolve_f32(p + "self_attn.k_norm.weight", ok_res, rerr);
+        lp.base_a = eng->resolve_f32(p + "attention_conv.base_kernel", ok_res, rerr);
+        lp.base_m = eng->resolve_f32(p + "mlp_conv.base_kernel", ok_res, rerr);
+    }
+    if (!ok_res) {
+        set_err(err_buf, err_cap, rerr);
+        cleanup_engine(eng);
+        return nullptr;
+    }
+
+    // Allocate device workspaces & KV ring
+    const size_t N = (size_t)eng->N;
+    const size_t tap_n = eng->taps.size() * N;
+    const size_t xp_bytes = (size_t)5 * N * 8 + 4096;
+    const size_t xd_elems = (size_t)5 * (N / 32) * 8 + 64;
+
+    bool ok_alloc =
+        dev_alloc(&eng->d_meta, 32, eng->vram_bytes) &&
+        dev_alloc(&eng->d_taps, (size_t)kRows * tap_n, eng->vram_bytes) &&
+        dev_alloc(&eng->d_anchor_emb, N, eng->vram_bytes) &&
+        dev_alloc(&eng->d_mask_emb, N, eng->vram_bytes) &&
+        dev_alloc(&eng->xq, (size_t)kDrafts * (N / 32) + 64, eng->vram_bytes) &&
+        dev_alloc(&eng->xqp, xp_bytes, eng->vram_bytes) &&
+        dev_alloc(&eng->xdp, xd_elems, eng->vram_bytes) &&
+        dev_alloc(&eng->xqc, xp_bytes, eng->vram_bytes) &&
+        dev_alloc(&eng->xdc, xd_elems, eng->vram_bytes) &&
+        dev_alloc(&eng->rope_inv, 64, eng->vram_bytes) &&
+        dev_alloc(&eng->rt_ctx, (size_t)2 * kRows * 128, eng->vram_bytes) &&
+        dev_alloc(&eng->fcy, (size_t)kRows * N, eng->vram_bytes) &&
+        dev_alloc(&eng->kc, (size_t)kRows * (size_t)eng->NKV * (size_t)eng->HD, eng->vram_bytes) &&
+        dev_alloc(&eng->vc, (size_t)kRows * (size_t)eng->NKV * (size_t)eng->HD, eng->vram_bytes) &&
+        dev_alloc(&eng->h, (size_t)kRows * N, eng->vram_bytes) &&
+        dev_alloc(&eng->xn, (size_t)kRows * N, eng->vram_bytes) &&
+        dev_alloc(&eng->dyn, (size_t)kRows * 640, eng->vram_bytes) &&
+        dev_alloc(&eng->q, (size_t)kRows * (size_t)eng->NH * (size_t)eng->HD, eng->vram_bytes) &&
+        dev_alloc(&eng->qn, (size_t)kRows * (size_t)eng->NH * (size_t)eng->HD, eng->vram_bytes) &&
+        dev_alloc(&eng->k, (size_t)kRows * (size_t)eng->NKV * (size_t)eng->HD, eng->vram_bytes) &&
+        dev_alloc(&eng->v, (size_t)kRows * (size_t)eng->NKV * (size_t)eng->HD, eng->vram_bytes) &&
+        dev_alloc(&eng->kblk, (size_t)kRows * (size_t)eng->NKV * (size_t)eng->HD, eng->vram_bytes) &&
+        dev_alloc(&eng->o, (size_t)kRows * N, eng->vram_bytes) &&
+        dev_alloc(&eng->gate, (size_t)kRows * (size_t)eng->I, eng->vram_bytes) &&
+        dev_alloc(&eng->up, (size_t)kRows * (size_t)eng->I, eng->vram_bytes) &&
+        dev_alloc(&eng->mlp, (size_t)kRows * N, eng->vram_bytes) &&
+        dev_alloc(&eng->part, (size_t)strata::kernels::kDf2MaxChunks * 8 * 32 * 130, eng->vram_bytes) &&
+        dev_alloc(&eng->fn, (size_t)kRows * N, eng->vram_bytes) &&
+        dev_alloc(&eng->topval, (size_t)kDrafts * 16, eng->vram_bytes) &&
+        dev_alloc(&eng->toptok, (size_t)kDrafts * 16, eng->vram_bytes) &&
+        dev_alloc(&eng->hsel, (size_t)kDrafts * (size_t)eng->rank, eng->vram_bytes) &&
+        dev_alloc(&eng->topscratch, (size_t)kDrafts * strata::kernels::kDf2TopBlocks * strata::kernels::kDf2TopK * 2, eng->vram_bytes) &&
+        dev_alloc(&eng->d_out_tok, 16, eng->vram_bytes) &&
+        dev_alloc(&eng->d_out_prob, 16, eng->vram_bytes) &&
+        dev_alloc(&eng->tag, (size_t)kRing, eng->vram_bytes);
+
+    for (int l = 0; l < eng->L && ok_alloc; ++l) {
+        ok_alloc = dev_alloc(&eng->kring[l], (size_t)kRing * (size_t)eng->NKV * (size_t)eng->HD, eng->vram_bytes) &&
+                   dev_alloc(&eng->vring[l], (size_t)kRing * (size_t)eng->NKV * (size_t)eng->HD, eng->vram_bytes);
+    }
+
+    // Batched prefill context workspaces (64 rows, double-buffered H2D)
+    const size_t ctx_tap_elems = (size_t)kCtxBatchRows * tap_n;
+    ok_alloc = ok_alloc &&
+        dev_alloc(&eng->d_ctx_taps[0], ctx_tap_elems, eng->vram_bytes) &&
+        dev_alloc(&eng->d_ctx_taps[1], ctx_tap_elems, eng->vram_bytes) &&
+        dev_alloc(&eng->d_ctx_xqc, (size_t)kCtxBatchRows * tap_n + 4096, eng->vram_bytes) &&
+        dev_alloc(&eng->d_ctx_xdc, (size_t)kCtxBatchRows * (tap_n / 32) + 64, eng->vram_bytes) &&
+        dev_alloc(&eng->d_ctx_fcy, (size_t)kCtxBatchRows * N, eng->vram_bytes) &&
+        dev_alloc(&eng->d_ctx_kc, (size_t)kCtxBatchRows * (size_t)eng->NKV * (size_t)eng->HD, eng->vram_bytes) &&
+        dev_alloc(&eng->d_ctx_vc, (size_t)kCtxBatchRows * (size_t)eng->NKV * (size_t)eng->HD, eng->vram_bytes) &&
+        dev_alloc(&eng->d_ctx_pos, (size_t)kCtxBatchRows, eng->vram_bytes) &&
+        dev_alloc(&eng->d_ctx_rt, (size_t)kCtxBatchRows * 128, eng->vram_bytes);
+
+    // Strictly cudaHostAlloc pinned staging (ZERO cudaHostRegisterMapped!)
+    const bool ok_pin =
+        cudaHostAlloc((void**)&eng->h_meta_pin, 32 * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess &&
+        cudaHostAlloc((void**)&eng->h_taps_pin, (size_t)kRows * tap_n * sizeof(float), cudaHostAllocDefault) == cudaSuccess &&
+        cudaHostAlloc((void**)&eng->h_emb_pin, N * sizeof(float), cudaHostAllocDefault) == cudaSuccess &&
+        cudaHostAlloc((void**)&eng->h_out_tok_pin, 16 * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess &&
+        cudaHostAlloc((void**)&eng->h_out_prob_pin, 16 * sizeof(float), cudaHostAllocDefault) == cudaSuccess &&
+        cudaHostAlloc((void**)&eng->h_ctx_taps_pin[0], ctx_tap_elems * sizeof(float), cudaHostAllocDefault) == cudaSuccess &&
+        cudaHostAlloc((void**)&eng->h_ctx_taps_pin[1], ctx_tap_elems * sizeof(float), cudaHostAllocDefault) == cudaSuccess;
+
+    if (!ok_alloc || !ok_pin) {
+        set_err(err_buf, err_cap, "cuda_df2: OOM allocating workspace/pinned buffers on RTX 3060");
+        cleanup_engine(eng);
+        return nullptr;
+    }
+
+    eng->rt_blk = eng->rt_ctx + kRows * 128;
+    (void)cudaMemsetAsync(eng->rt_ctx, 0, (size_t)2 * kRows * 128 * sizeof(float), eng->cs);
+    (void)cudaMemsetAsync(eng->tag, 0xff, (size_t)kRing * sizeof(int64_t), eng->cs);
+    (void)cudaMemsetAsync(eng->xqp, 0, xp_bytes, eng->cs);
+    (void)cudaMemsetAsync(eng->xdp, 0, xd_elems * sizeof(float), eng->cs);
+    (void)cudaMemsetAsync(eng->xqc, 0, xp_bytes, eng->cs);
+    (void)cudaMemsetAsync(eng->xdc, 0, xd_elems * sizeof(float), eng->cs);
+    const size_t ring_bytes = (size_t)kRing * (size_t)eng->NKV * (size_t)eng->HD * sizeof(float);
+    for (int l = 0; l < eng->L; ++l) {
+        (void)cudaMemsetAsync(eng->kring[l], 0, ring_bytes, eng->cs);
+        (void)cudaMemsetAsync(eng->vring[l], 0, ring_bytes, eng->cs);
+    }
+    strata::kernels::df2_rope_inv(eng->theta, eng->rope_inv, eng->cs);
+    if (cudaStreamSynchronize(eng->cs) != cudaSuccess) {
+        set_err(err_buf, err_cap, "cuda_df2: init sync failed");
+        cleanup_engine(eng);
+        return nullptr;
+    }
+
+    if (out_info) {
+        std::memset(out_info, 0, sizeof(*out_info));
+        out_info->N = eng->N;
+        out_info->L = eng->L;
+        out_info->NH = eng->NH;
+        out_info->NKV = eng->NKV;
+        out_info->HD = eng->HD;
+        out_info->I = eng->I;
+        out_info->window = eng->window;
+        out_info->group = eng->group;
+        out_info->rank = eng->rank;
+        out_info->mask_token = eng->mask_token;
+        out_info->vocab = eng->vocab;
+        out_info->theta = eng->theta;
+        out_info->eps = eng->eps;
+        out_info->n_taps = (int32_t)eng->taps.size();
+        for (size_t i = 0; i < eng->taps.size() && i < 16; ++i) out_info->taps[i] = eng->taps[i];
+        out_info->is_q4 = eng->is_q4 ? 1 : 0;
+        out_info->pred_q4 = eng->pred_q4 ? 1 : 0;
+        out_info->vram_bytes = eng->vram_bytes;
+        std::snprintf(out_info->pack_tap, sizeof(out_info->pack_tap), "%s", eng->pack_tap.c_str());
+        std::snprintf(out_info->pack_source, sizeof(out_info->pack_source), "%s", eng->pack_source.c_str());
+        std::snprintf(out_info->device_name, sizeof(out_info->device_name), "%s", eng->device_name.c_str());
+    }
+    return static_cast<void*>(eng);
+}
+
+int strata_df2_cuda_bind_head(
+    void* handle,
+    int32_t head_type,
+    const void* host_head_weights,
+    int64_t n_dvocab,
+    int64_t row_bytes,
+    const int32_t* vocab_ids,
+    const float* mask_emb_f32,
+    uint64_t* out_vram_bytes,
+    char* err_buf,
+    size_t err_cap) {
+    if (!handle || !host_head_weights || !mask_emb_f32 || n_dvocab <= 0 || row_bytes <= 0) {
+        set_err(err_buf, err_cap, "cuda_df2: invalid bind_head arguments");
+        return 0;
+    }
+    if (head_type != 14 && head_type != 8 && head_type != 30) {
+        set_err(err_buf, err_cap, "cuda_df2: unsupported draft head type " + std::to_string(head_type));
+        return 0;
+    }
+    auto* eng = static_cast<CudaDf2Engine*>(handle);
+    std::lock_guard<std::mutex> lk(eng->mu);
+    (void)cudaSetDevice(eng->device_id);
+    if (eng->cs) (void)cudaStreamSynchronize(eng->cs);
+
+    eng->destroy_graphs();
+    dev_free(eng->head_raw_or_packed);
+    dev_free(eng->d_vocab);
+    dev_free(eng->logits);
+    dev_free(eng->d_hs2_codes);
+    dev_free(eng->d_hs2_scales);
+    dev_free(eng->d_hs2_cand_scores);
+    dev_free(eng->d_hs2_cand_ids);
+    dev_free(eng->d_hs2_top_ids);
+    dev_free(eng->d_hs2_top_scores);
+    eng->use_hs2 = false;
+    eng->hs2_blocks_p1 = 0;
+    eng->head_q6_ql = nullptr;
+    eng->head_q6_qh = nullptr;
+    eng->head_q6_sc = nullptr;
+    eng->head_q6_d = nullptr;
+
+    eng->head_type = head_type;
+    eng->n_dvocab = n_dvocab;
+
+    // Upload mask_token FP32 embedding once
+    if (cudaMemcpy(eng->d_mask_emb, mask_emb_f32, (size_t)eng->N * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        set_err(err_buf, err_cap, "cuda_df2: failed uploading mask_emb");
+        return 0;
+    }
+
+    // Upload vocab mapping if pruned
+    if (vocab_ids != nullptr) {
+        if (!dev_alloc(&eng->d_vocab, (size_t)n_dvocab, eng->vram_bytes) ||
+            cudaMemcpy(eng->d_vocab, vocab_ids, (size_t)n_dvocab * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            set_err(err_buf, err_cap, "cuda_df2: failed uploading draft vocab ids");
+            return 0;
+        }
+    }
+
+    // Allocate logits buffer [kDrafts][n_dvocab]
+    if (!dev_alloc(&eng->logits, (size_t)kDrafts * (size_t)n_dvocab, eng->vram_bytes)) {
+        set_err(err_buf, err_cap, "cuda_df2: OOM allocating draft logits");
+        return 0;
+    }
+
+    const size_t raw_bytes = (size_t)n_dvocab * (size_t)row_bytes;
+    if (head_type == 14) {
+        // Pack Q6_K on RTX 3060 into 256-byte-aligned planar arrays for 320+ GB/s coalesced access
+        const size_t nb = (size_t)(eng->N / 256) * (size_t)n_dvocab;
+        if (raw_bytes != nb * sizeof(Q6KBlock)) {
+            set_err(err_buf, err_cap, "cuda_df2: Q6_K head byte size mismatch");
+            return 0;
+        }
+        const size_t o_qh = (nb * 128 + 255) & ~size_t(255);
+        const size_t o_sc = (o_qh + nb * 64 + 255) & ~size_t(255);
+        const size_t o_d = (o_sc + nb * 16 + 255) & ~size_t(255);
+        const size_t packed_total = o_d + nb * 2;
+
+        uint8_t* raw_dev = nullptr;
+        if (cudaMalloc((void**)&raw_dev, raw_bytes) != cudaSuccess) {
+            set_err(err_buf, err_cap, "cuda_df2: OOM staging raw Q6_K draft head");
+            return 0;
+        }
+        struct RawFree { uint8_t* p; ~RawFree() { if (p) (void)cudaFree(p); } } rf{raw_dev};
+        if (cudaMemcpy(raw_dev, host_head_weights, raw_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            set_err(err_buf, err_cap, "cuda_df2: H2D copy failed for Q6_K draft head");
+            return 0;
+        }
+        uint8_t* packed_dev = nullptr;
+        if (!dev_alloc(&packed_dev, packed_total, eng->vram_bytes)) {
+            set_err(err_buf, err_cap, "cuda_df2: OOM allocating packed Q6_K draft head");
+            return 0;
+        }
+        eng->head_raw_or_packed = packed_dev;
+        eng->head_q6_ql = reinterpret_cast<const int*>(packed_dev);
+        eng->head_q6_qh = reinterpret_cast<const int*>(packed_dev + o_qh);
+        eng->head_q6_sc = reinterpret_cast<const int8_t*>(packed_dev + o_sc);
+        eng->head_q6_d = reinterpret_cast<const half*>(packed_dev + o_d);
+
+        const unsigned grid = (unsigned)((nb + 255) / 256);
+        df2_cuda_pack_q6k_kernel<<<grid, 256, 0, eng->cs>>>(
+            reinterpret_cast<const Q6KBlock*>(raw_dev),
+            reinterpret_cast<int*>(packed_dev),
+            reinterpret_cast<int*>(packed_dev + o_qh),
+            reinterpret_cast<int8_t*>(packed_dev + o_sc),
+            reinterpret_cast<half*>(packed_dev + o_d),
+            nb);
+        if (cudaStreamSynchronize(eng->cs) != cudaSuccess) {
+            set_err(err_buf, err_cap, "cuda_df2: pack_q6k kernel failed");
+            return 0;
+        }
+        if (eng->N == 2048 && hs2_env_enabled()) {
+            std::vector<uint4> h_codes;
+            std::vector<uint16_t> h_scales;
+            build_hs2_weights_from_q6k_host(reinterpret_cast<const Q6KBlock*>(host_head_weights),
+                                            eng->N, (int)n_dvocab, h_codes, h_scales);
+            const int n_blocks_p1 = (int)((n_dvocab + kHs2RowsPerBlock - 1) / kHs2RowsPerBlock);
+            const size_t n_cand = (size_t)n_blocks_p1 * (size_t)kHs2CandsPerBlock;
+            if (!dev_alloc(&eng->d_hs2_codes, h_codes.size(), eng->vram_bytes) ||
+                !dev_alloc(&eng->d_hs2_scales, h_scales.size(), eng->vram_bytes) ||
+                !dev_alloc(&eng->d_hs2_cand_scores, (size_t)kDrafts * n_cand, eng->vram_bytes) ||
+                !dev_alloc(&eng->d_hs2_cand_ids, (size_t)kDrafts * n_cand, eng->vram_bytes) ||
+                !dev_alloc(&eng->d_hs2_top_ids, (size_t)kDrafts * kHs2Buckets, eng->vram_bytes) ||
+                !dev_alloc(&eng->d_hs2_top_scores, (size_t)kDrafts * kHs2Buckets, eng->vram_bytes) ||
+                cudaMemcpy(eng->d_hs2_codes, h_codes.data(), h_codes.size() * sizeof(uint4), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(eng->d_hs2_scales, h_scales.data(), h_scales.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                set_err(err_buf, err_cap, "cuda_df2: failed uploading 2-bit screened draft head");
+                return 0;
+            }
+            eng->hs2_blocks_p1 = n_blocks_p1;
+            eng->use_hs2 = true;
+            const double hs2_mib = (double)(h_codes.size() * sizeof(uint4) + h_scales.size() * sizeof(uint16_t)) / 1048576.0;
+            std::fprintf(stderr, "strata dflash2 cuda: 2-bit screened draft head enabled (%lld x %d, +%.1f MiB NV VRAM, K=256 planar Q6_K rescore -> top-16)\n",
+                         (long long)n_dvocab, eng->N, hs2_mib);
+        }
+    } else {
+        uint8_t* w_dev = nullptr;
+        if (!dev_alloc(&w_dev, raw_bytes, eng->vram_bytes) ||
+            cudaMemcpy(w_dev, host_head_weights, raw_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            set_err(err_buf, err_cap, "cuda_df2: H2D copy failed for draft head");
+            return 0;
+        }
+        eng->head_raw_or_packed = w_dev;
+    }
+
+    std::string cerr;
+    if (!eng->capture_graphs(cerr)) {
+        set_err(err_buf, err_cap, cerr);
+        return 0;
+    }
+    eng->bound = true;
+    if (out_vram_bytes) *out_vram_bytes = eng->vram_bytes;
+    return 1;
+}
+
+int strata_df2_cuda_set_max_drafts(
+    void* handle,
+    int32_t max_drafts,
+    char* err_buf,
+    size_t err_cap) {
+    if (!handle) return 0;
+    auto* eng = static_cast<CudaDf2Engine*>(handle);
+    std::lock_guard<std::mutex> lk(eng->mu);
+    const int want = std::max(1, std::min(kDrafts, max_drafts));
+    if (want == eng->ndraft) return 1;
+    eng->ndraft = want;
+    if (!eng->bound) return 1;
+    (void)cudaSetDevice(eng->device_id);
+    std::string cerr;
+    if (!eng->capture_graphs(cerr)) {
+        set_err(err_buf, err_cap, cerr);
+        return 0;
+    }
+    return 1;
+}
+
+int strata_df2_cuda_context(
+    void* handle,
+    const float* taps_host,
+    int64_t n_rows,
+    int64_t pos0,
+    char* err_buf,
+    size_t err_cap) {
+    if (n_rows <= 0) return 1;
+    if (!handle || !taps_host || pos0 < 0) {
+        set_err(err_buf, err_cap, "cuda_df2: invalid context arguments");
+        return 0;
+    }
+    auto* eng = static_cast<CudaDf2Engine*>(handle);
+    std::lock_guard<std::mutex> lk(eng->mu);
+    (void)cudaSetDevice(eng->device_id);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    // Only the last kRing rows can remain visible in the sliding window ring
+    int64_t skip = 0;
+    if (n_rows > kRing) {
+        skip = n_rows - kRing;
+        pos0 += skip;
+        n_rows = kRing;
+    }
+    const size_t tap_n = eng->taps.size() * (size_t)eng->N;
+    const float* base_taps = taps_host + (size_t)skip * tap_n;
+
+    // Publish epoch in d_meta[18] for df2_kv_ring
+    eng->h_meta_pin[18] = eng->epoch;
+    if (cudaMemcpyAsync(eng->d_meta + 18, eng->h_meta_pin + 18, sizeof(int32_t), cudaMemcpyHostToDevice, eng->cs) != cudaSuccess) {
+        set_err(err_buf, err_cap, "cuda_df2: context epoch DMA failed");
+        return 0;
+    }
+
+    int slot = 0;
+    for (int64_t r0 = 0; r0 < n_rows; r0 += kCtxBatchRows, slot ^= 1) {
+        const int m = (int)std::min<int64_t>(kCtxBatchRows, n_rows - r0);
+        const size_t bytes = (size_t)m * tap_n * sizeof(float);
+        if (r0 > 0) {
+            // Ensure previous launch finished reading this slot's pinned buffer
+            if (cudaStreamSynchronize(eng->cs) != cudaSuccess) {
+                set_err(err_buf, err_cap, "cuda_df2: context tile sync failed");
+                return 0;
+            }
+        }
+        std::memcpy(eng->h_ctx_taps_pin[slot], base_taps + (size_t)r0 * tap_n, bytes);
+        if (cudaMemcpyAsync(eng->d_ctx_taps[slot], eng->h_ctx_taps_pin[slot], bytes, cudaMemcpyHostToDevice, eng->cs) != cudaSuccess) {
+            set_err(err_buf, err_cap, "cuda_df2: context H2D DMA failed");
+            return 0;
+        }
+        strata::kernels::df2_iota_pos(eng->d_ctx_pos, (int32_t)(pos0 + r0), m, eng->cs);
+        strata::kernels::df2_rope_table_inv(eng->d_ctx_pos, m, eng->rope_inv, eng->d_ctx_rt, eng->cs);
+        strata::kernels::df2_quant_rows(eng->d_ctx_taps[slot], (int)tap_n, m, eng->d_ctx_xqc, eng->d_ctx_xdc, eng->cs);
+        CudaDf2Engine::gemm1(eng->fc, eng->d_ctx_fcy, m, eng->cs, eng->d_ctx_xqc, eng->d_ctx_xdc);
+        strata::kernels::df2_rms_quant(eng->d_ctx_fcy, eng->hidden_norm, nullptr, m, eng->N, eng->eps,
+                                       eng->d_ctx_xqc, eng->d_ctx_xdc, eng->cs);
+        for (int l = 0; l < eng->L; ++l) {
+            const auto& lp = eng->layers[l];
+            CudaDf2Engine::gemm2(lp.k_proj, lp.v_proj, eng->d_ctx_kc, eng->d_ctx_vc, m, eng->cs,
+                                 eng->d_ctx_xqc, eng->d_ctx_xdc);
+            strata::kernels::df2_kv_ring(eng->d_ctx_kc, eng->d_ctx_vc, lp.k_norm, eng->d_ctx_pos, eng->d_ctx_rt,
+                                         eng->kring[l], eng->vring[l], kRing, m, eng->NKV, eng->eps, eng->cs,
+                                         l == 0 ? eng->tag : nullptr, eng->d_meta + 18);
+        }
+    }
+    if (cudaStreamSynchronize(eng->cs) != cudaSuccess) {
+        set_err(err_buf, err_cap, "cuda_df2: context final sync failed");
+        return 0;
+    }
+
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    eng->ctx_calls += 1;
+    eng->ctx_rows += (uint64_t)n_rows;
+    eng->ctx_total_ms += ms;
+    return 1;
+}
+
+int strata_df2_cuda_draft_launch(
+    void* handle,
+    const float* taps_host,
+    int32_t n_new,
+    int64_t pos0,
+    int32_t anchor,
+    const float* anchor_emb_f32,
+    char* err_buf,
+    size_t err_cap) {
+    if (!handle || !taps_host || !anchor_emb_f32 || n_new < 1 || n_new > kRows || pos0 < 0) {
+        set_err(err_buf, err_cap, "cuda_df2: invalid draft_launch arguments");
+        return 0;
+    }
+    auto* eng = static_cast<CudaDf2Engine*>(handle);
+    std::lock_guard<std::mutex> lk(eng->mu);
+    if (!eng->bound || !eng->exec[n_new]) {
+        set_err(err_buf, err_cap, "cuda_df2: not bound or graph missing");
+        return 0;
+    }
+    if (eng->launched) {
+        set_err(err_buf, err_cap, "cuda_df2: draft_launch while prior launch pending");
+        return 0;
+    }
+    (void)cudaSetDevice(eng->device_id);
+    eng->launch_t0 = std::chrono::steady_clock::now();
+
+    const int64_t s = pos0 + n_new;
+    for (int i = 0; i < 8; ++i) {
+        eng->h_meta_pin[i] = (int32_t)(pos0 + std::min(i, (int)n_new - 1));
+        eng->h_meta_pin[8 + i] = (int32_t)(s + i);
+    }
+    eng->h_meta_pin[16] = anchor;
+    eng->h_meta_pin[17] = (int32_t)s;
+    eng->h_meta_pin[18] = eng->epoch;
+
+    const size_t tap_n = eng->taps.size() * (size_t)eng->N;
+    std::memcpy(eng->h_taps_pin, taps_host, (size_t)n_new * tap_n * sizeof(float));
+    std::memcpy(eng->h_emb_pin, anchor_emb_f32, (size_t)eng->N * sizeof(float));
+
+    const cudaError_t ge = cudaGraphLaunch(eng->exec[n_new], eng->cs);
+    if (ge != cudaSuccess) {
+        set_err(err_buf, err_cap, std::string("cuda_df2: cudaGraphLaunch failed: ") + cudaGetErrorString(ge));
+        return 0;
+    }
+    eng->launched = true;
+    return 1;
+}
+
+int strata_df2_cuda_draft_finish(
+    void* handle,
+    int32_t* out_drafts,
+    float* out_probs,
+    char* err_buf,
+    size_t err_cap) {
+    if (!handle || !out_drafts) {
+        set_err(err_buf, err_cap, "cuda_df2: invalid draft_finish arguments");
+        return 0;
+    }
+    auto* eng = static_cast<CudaDf2Engine*>(handle);
+    std::lock_guard<std::mutex> lk(eng->mu);
+    if (!eng->launched) {
+        set_err(err_buf, err_cap, "cuda_df2: draft_finish without draft_launch");
+        return 0;
+    }
+    eng->launched = false;
+    (void)cudaSetDevice(eng->device_id);
+    const cudaError_t se = cudaStreamSynchronize(eng->cs);
+    if (se != cudaSuccess) {
+        set_err(err_buf, err_cap, std::string("cuda_df2: draft sync failed: ") + cudaGetErrorString(se));
+        return 0;
+    }
+    for (int i = 0; i < kDrafts; ++i) {
+        const bool made = (i < eng->ndraft);
+        out_drafts[i] = made ? eng->h_out_tok_pin[i] : 0;
+        if (out_probs) out_probs[i] = made ? eng->h_out_prob_pin[i] : 0.0f;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - eng->launch_t0).count();
+    eng->draft_calls += 1;
+    eng->draft_total_ms += ms;
+    return 1;
+}
+
+int strata_df2_cuda_invalidate_ring(
+    void* handle,
+    char* err_buf,
+    size_t err_cap) {
+    if (!handle) return 0;
+    auto* eng = static_cast<CudaDf2Engine*>(handle);
+    std::lock_guard<std::mutex> lk(eng->mu);
+    (void)cudaSetDevice(eng->device_id);
+    if (eng->cs) (void)cudaStreamSynchronize(eng->cs);
+    eng->epoch += 1;
+    if (eng->epoch <= 0) {
+        eng->epoch = 1;
+        if (cudaMemsetAsync(eng->tag, 0xff, (size_t)kRing * sizeof(int64_t), eng->cs) != cudaSuccess ||
+            cudaStreamSynchronize(eng->cs) != cudaSuccess) {
+            set_err(err_buf, err_cap, "cuda_df2: ring tag reset failed");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int strata_df2_cuda_get_stats(
+    void* handle,
+    StrataDf2CudaStats* out_stats) {
+    if (!handle || !out_stats) return 0;
+    auto* eng = static_cast<CudaDf2Engine*>(handle);
+    std::lock_guard<std::mutex> lk(eng->mu);
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->vram_bytes = eng->vram_bytes;
+    out_stats->draft_calls = eng->draft_calls;
+    out_stats->ctx_calls = eng->ctx_calls;
+    out_stats->ctx_rows = eng->ctx_rows;
+    out_stats->draft_total_ms = eng->draft_total_ms;
+    out_stats->ctx_total_ms = eng->ctx_total_ms;
+    std::snprintf(out_stats->device_name, sizeof(out_stats->device_name), "%s", eng->device_name.c_str());
+    return 1;
+}
+
+int strata_df2_cuda_selftest_q6k_head(
+    int32_t device_id,
+    char* err_buf,
+    size_t err_cap) {
+    if (cudaSetDevice(device_id) != cudaSuccess) {
+        set_err(err_buf, err_cap, "selftest: cudaSetDevice failed");
+        return 0;
+    }
+    constexpr int N = 2048;
+    constexpr int M_ROWS = 1116;  // 4*256 + 92: exercises partial tail CTA parity
+    constexpr int NB = N / 256;
+    const size_t total_blks = (size_t)M_ROWS * NB;
+
+    // Deterministic synthetic Q6_K weights
+    std::vector<Q6KBlock> h_w(total_blks);
+    uint32_t rng = 0x12345678u;
+    auto next_u32 = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+    for (size_t b = 0; b < total_blks; ++b) {
+        for (int i = 0; i < 128; ++i) h_w[b].ql[i] = (uint8_t)(next_u32() & 0xff);
+        for (int i = 0; i < 64; ++i) h_w[b].qh[i] = (uint8_t)(next_u32() & 0xff);
+        for (int i = 0; i < 16; ++i) h_w[b].scales[i] = (int8_t)((int)(next_u32() % 63) - 31);
+        const float dv = ((int)(next_u32() % 200) - 100) * 0.001f;
+        h_w[b].d = __float2half(dv);
+    }
+
+    // Synthetic FP32 activations [7][N]
+    std::vector<float> h_fn((size_t)kDrafts * N);
+    for (size_t i = 0; i < h_fn.size(); ++i) {
+        h_fn[i] = ((int)(next_u32() % 2001) - 1000) * 0.002f;
+    }
+
+    // Upload raw Q6_K and pack on GPU
+    Q6KBlock* d_raw = nullptr;
+    uint8_t* d_packed = nullptr;
+    float* d_fn = nullptr;
+    Q81Block* d_xq = nullptr;
+    float* d_y = nullptr;
+    const size_t o_qh = (total_blks * 128 + 255) & ~size_t(255);
+    const size_t o_sc = (o_qh + total_blks * 64 + 255) & ~size_t(255);
+    const size_t o_d = (o_sc + total_blks * 16 + 255) & ~size_t(255);
+    const size_t packed_total = o_d + total_blks * 2;
+
+    cudaMalloc(&d_raw, total_blks * sizeof(Q6KBlock));
+    cudaMalloc(&d_packed, packed_total);
+    cudaMalloc(&d_fn, h_fn.size() * sizeof(float));
+    cudaMalloc(&d_xq, (size_t)kDrafts * (N / 32) * sizeof(Q81Block));
+    cudaMalloc(&d_y, (size_t)kDrafts * M_ROWS * sizeof(float));
+
+    cudaMemcpy(d_raw, h_w.data(), total_blks * sizeof(Q6KBlock), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_fn, h_fn.data(), h_fn.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+    df2_cuda_pack_q6k_kernel<<<(unsigned)((total_blks + 255) / 256), 256>>>(
+        d_raw,
+        reinterpret_cast<int*>(d_packed),
+        reinterpret_cast<int*>(d_packed + o_qh),
+        reinterpret_cast<int8_t*>(d_packed + o_sc),
+        reinterpret_cast<half*>(d_packed + o_d),
+        total_blks);
+    df2_cuda_quant_q8_1_kernel<<<(kDrafts * (N / 32) + 7) / 8, 256>>>(d_fn, d_xq, N, kDrafts);
+    cudaDeviceSynchronize();
+
+    std::vector<Q81Block> h_xq((size_t)kDrafts * (N / 32));
+    cudaMemcpy(h_xq.data(), d_xq, h_xq.size() * sizeof(Q81Block), cudaMemcpyDeviceToHost);
+
+    // CPU exact Q6_K x Q8_1 reference
+    std::vector<float> ref((size_t)kDrafts * M_ROWS, 0.0f);
+    for (int j = 0; j < kDrafts; ++j) {
+        const Q81Block* xrow = h_xq.data() + (size_t)j * (N / 32);
+        for (int row = 0; row < M_ROWS; ++row) {
+            double acc = 0.0;
+            for (int kb = 0; kb < NB; ++kb) {
+                const Q6KBlock& blk = h_w[(size_t)row * NB + kb];
+                const float d = __half2float(blk.d);
+                for (int half_i = 0; half_i < 2; ++half_i) {
+                    const uint8_t* ql = blk.ql + half_i * 64;
+                    const uint8_t* qh = blk.qh + half_i * 32;
+                    const int8_t* sc = blk.scales + half_i * 8;
+                    for (int l = 0; l < 32; ++l) {
+                        const int is = l / 16;
+                        const int q1 = (int)((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                        const int q2 = (int)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                        const int q3 = (int)((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                        const int q4 = (int)((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                        const int base = kb * 8 + half_i * 4;
+                        acc += (double)d * (double)sc[is + 0] * (double)__low2float(xrow[base + 0].ds) * (double)(q1 * xrow[base + 0].qs[l]);
+                        acc += (double)d * (double)sc[is + 2] * (double)__low2float(xrow[base + 1].ds) * (double)(q2 * xrow[base + 1].qs[l]);
+                        acc += (double)d * (double)sc[is + 4] * (double)__low2float(xrow[base + 2].ds) * (double)(q3 * xrow[base + 2].qs[l]);
+                        acc += (double)d * (double)sc[is + 6] * (double)__low2float(xrow[base + 3].ds) * (double)(q4 * xrow[base + 3].qs[l]);
+                    }
+                }
+            }
+            ref[(size_t)j * M_ROWS + row] = (float)acc;
+        }
+    }
+
+    // Verify all NCOLS = 1..7 (check both absolute and relative FP32 error vs FP64 ref)
+    double max_diff = 0.0;
+    double max_rel = 0.0;
+    for (int nc = 1; nc <= kDrafts; ++nc) {
+        const size_t sh = (size_t)nc * (N / 32) * sizeof(Q81Block);
+        const int blocks = (M_ROWS + 15) / 16;
+        const int* p_ql = reinterpret_cast<const int*>(d_packed);
+        const int* p_qh = reinterpret_cast<const int*>(d_packed + o_qh);
+        const int8_t* p_sc = reinterpret_cast<const int8_t*>(d_packed + o_sc);
+        const half* p_d = reinterpret_cast<const half*>(d_packed + o_d);
+        switch (nc) {
+            case 1: df2_cuda_q6k_head_sm86_kernel<1><<<blocks, 256, sh>>>(p_ql, p_qh, p_sc, p_d, d_xq, d_y, N, M_ROWS); break;
+            case 2: df2_cuda_q6k_head_sm86_kernel<2><<<blocks, 256, sh>>>(p_ql, p_qh, p_sc, p_d, d_xq, d_y, N, M_ROWS); break;
+            case 3: df2_cuda_q6k_head_sm86_kernel<3><<<blocks, 256, sh>>>(p_ql, p_qh, p_sc, p_d, d_xq, d_y, N, M_ROWS); break;
+            case 4: df2_cuda_q6k_head_sm86_kernel<4><<<blocks, 256, sh>>>(p_ql, p_qh, p_sc, p_d, d_xq, d_y, N, M_ROWS); break;
+            case 5: df2_cuda_q6k_head_sm86_kernel<5><<<blocks, 256, sh>>>(p_ql, p_qh, p_sc, p_d, d_xq, d_y, N, M_ROWS); break;
+            case 6: df2_cuda_q6k_head_sm86_kernel<6><<<blocks, 256, sh>>>(p_ql, p_qh, p_sc, p_d, d_xq, d_y, N, M_ROWS); break;
+            default: df2_cuda_q6k_head_sm86_kernel<7><<<blocks, 256, sh>>>(p_ql, p_qh, p_sc, p_d, d_xq, d_y, N, M_ROWS); break;
+        }
+        cudaDeviceSynchronize();
+        std::vector<float> got((size_t)nc * M_ROWS);
+        cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        for (size_t i = 0; i < got.size(); ++i) {
+            const double diff = std::fabs((double)got[i] - (double)ref[i]);
+            max_diff = std::max(max_diff, diff);
+            max_rel = std::max(max_rel, diff / std::max(1.0, std::fabs((double)ref[i])));
+        }
+    }
+
+    // Also verify 2-bit screen + planar Q6_K Top-256 rescore -> Top-16 on the same weights
+    {
+        std::vector<uint4> h_codes;
+        std::vector<uint16_t> h_scales;
+        build_hs2_weights_from_q6k_host(h_w.data(), N, M_ROWS, h_codes, h_scales);
+        const int n_blocks_p1 = (M_ROWS + kHs2RowsPerBlock - 1) / kHs2RowsPerBlock;
+        const size_t n_cand = (size_t)n_blocks_p1 * (size_t)kHs2CandsPerBlock;
+        uint4* d_codes = nullptr;
+        uint16_t* d_scales = nullptr;
+        float* d_cs = nullptr;
+        int32_t* d_ci = nullptr;
+        int32_t* d_ti = nullptr;
+        float* d_ts = nullptr;
+        float* d_tv = nullptr;
+        int32_t* d_tt = nullptr;
+        cudaMalloc((void**)&d_codes, h_codes.size() * sizeof(uint4));
+        cudaMalloc((void**)&d_scales, h_scales.size() * sizeof(uint16_t));
+        cudaMalloc((void**)&d_cs, (size_t)kDrafts * n_cand * sizeof(float));
+        cudaMalloc((void**)&d_ci, (size_t)kDrafts * n_cand * sizeof(int32_t));
+        cudaMalloc((void**)&d_ti, (size_t)kDrafts * kHs2Buckets * sizeof(int32_t));
+        cudaMalloc((void**)&d_ts, (size_t)kDrafts * kHs2Buckets * sizeof(float));
+        cudaMalloc((void**)&d_tv, (size_t)kDrafts * 16 * sizeof(float));
+        cudaMalloc((void**)&d_tt, (size_t)kDrafts * 16 * sizeof(int32_t));
+        cudaMemcpy(d_codes, h_codes.data(), h_codes.size() * sizeof(uint4), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_scales, h_scales.data(), h_scales.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+
+        const int* p_ql = reinterpret_cast<const int*>(d_packed);
+        const int* p_qh = reinterpret_cast<const int*>(d_packed + o_qh);
+        const int8_t* p_sc = reinterpret_cast<const int8_t*>(d_packed + o_sc);
+        const half* p_d = reinterpret_cast<const half*>(d_packed + o_d);
+
+        double hs2_max_diff = 0.0;
+        for (int nc = 1; nc <= kDrafts; ++nc) {
+            switch (nc) {
+                case 1: df2_cuda_hs2_p1_sm86_kernel<1><<<n_blocks_p1, 256>>>(d_codes, d_scales, d_xq, d_cs, d_ci, M_ROWS, n_blocks_p1); break;
+                case 2: df2_cuda_hs2_p1_sm86_kernel<2><<<n_blocks_p1, 256>>>(d_codes, d_scales, d_xq, d_cs, d_ci, M_ROWS, n_blocks_p1); break;
+                case 3: df2_cuda_hs2_p1_sm86_kernel<3><<<n_blocks_p1, 256>>>(d_codes, d_scales, d_xq, d_cs, d_ci, M_ROWS, n_blocks_p1); break;
+                case 4: df2_cuda_hs2_p1_sm86_kernel<4><<<n_blocks_p1, 256>>>(d_codes, d_scales, d_xq, d_cs, d_ci, M_ROWS, n_blocks_p1); break;
+                case 5: df2_cuda_hs2_p1_sm86_kernel<5><<<n_blocks_p1, 256>>>(d_codes, d_scales, d_xq, d_cs, d_ci, M_ROWS, n_blocks_p1); break;
+                case 6: df2_cuda_hs2_p1_sm86_kernel<6><<<n_blocks_p1, 256>>>(d_codes, d_scales, d_xq, d_cs, d_ci, M_ROWS, n_blocks_p1); break;
+                default: df2_cuda_hs2_p1_sm86_kernel<7><<<n_blocks_p1, 256>>>(d_codes, d_scales, d_xq, d_cs, d_ci, M_ROWS, n_blocks_p1); break;
+            }
+            df2_cuda_hs2_bucket256_sm86_kernel<<<nc, 256>>>(d_cs, d_ci, d_ti, (int)n_cand);
+            df2_cuda_hs2_rescore_q6k_sm86_kernel<<<dim3(kHs2Buckets, (unsigned)nc), 32>>>(p_ql, p_qh, p_sc, p_d, d_xq, d_ti, d_ts, N);
+            df2_cuda_hs2_topk16_sm86_kernel<<<nc, 256>>>(d_ts, d_ti, nullptr, d_tv, d_tt);
+            cudaDeviceSynchronize();
+            std::vector<float> got_v((size_t)nc * 16);
+            std::vector<int32_t> got_i((size_t)nc * 16);
+            cudaMemcpy(got_v.data(), d_tv, got_v.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(got_i.data(), d_tt, got_i.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            for (int t = 0; t < nc; ++t) {
+                for (int k = 0; k < 16; ++k) {
+                    const int row = got_i[(size_t)t * 16 + k];
+                    if (row < 0 || row >= M_ROWS) { hs2_max_diff = 1e9; break; }
+                    if (k > 0 && got_v[(size_t)t * 16 + k] > got_v[(size_t)t * 16 + k - 1] + 1e-6f) { hs2_max_diff = 1e9; break; }
+                    const double diff = std::fabs((double)got_v[(size_t)t * 16 + k] - (double)ref[(size_t)t * M_ROWS + row]);
+                    hs2_max_diff = std::max(hs2_max_diff, diff);
+                }
+            }
+        }
+        cudaFree(d_codes); cudaFree(d_scales); cudaFree(d_cs); cudaFree(d_ci);
+        cudaFree(d_ti); cudaFree(d_ts); cudaFree(d_tv); cudaFree(d_tt);
+        if (hs2_max_diff > 1e-3) {
+            cudaFree(d_raw); cudaFree(d_packed); cudaFree(d_fn); cudaFree(d_xq); cudaFree(d_y);
+            set_err(err_buf, err_cap, "selftest HS2 rescore/top16 mismatch: max_diff=" + std::to_string(hs2_max_diff));
+            return 0;
+        }
+    }
+
+    cudaFree(d_raw);
+    cudaFree(d_packed);
+    cudaFree(d_fn);
+    cudaFree(d_xq);
+    cudaFree(d_y);
+
+    if (max_diff > 1e-3 || max_rel > 5e-4) {
+        set_err(err_buf, err_cap, "selftest Q6_K head mismatch: max_diff=" + std::to_string(max_diff) + " max_rel=" + std::to_string(max_rel));
+        return 0;
+    }
+    return 1;
+}
+
+int strata_df2_cuda_profile_breakdown(
+    void* handle,
+    const float* taps_host,
+    int32_t n_new,
+    int64_t pos0,
+    int32_t anchor,
+    const float* anchor_emb_f32,
+    int32_t iters) {
+    if (!handle || !taps_host || !anchor_emb_f32 || n_new < 1 || n_new > kRows || iters <= 0) return 0;
+    auto* eng = static_cast<CudaDf2Engine*>(handle);
+    std::lock_guard<std::mutex> lk(eng->mu);
+    (void)cudaSetDevice(eng->device_id);
+    using namespace strata::kernels;
+    const size_t tap_n = eng->taps.size() * (size_t)eng->N;
+
+    cudaEvent_t ev[9];
+    for (int i = 0; i < 9; ++i) cudaEventCreate(&ev[i]);
+    double acc[8] = {};
+    for (int it = 0; it < iters; ++it) {
+        const int64_t p0 = pos0 + it * n_new;
+        const int64_t s = p0 + n_new;
+        for (int i = 0; i < 8; ++i) {
+            eng->h_meta_pin[i] = (int32_t)(p0 + std::min(i, (int)n_new - 1));
+            eng->h_meta_pin[8 + i] = (int32_t)(s + i);
+        }
+        eng->h_meta_pin[16] = anchor;
+        eng->h_meta_pin[17] = (int32_t)s;
+        eng->h_meta_pin[18] = eng->epoch;
+        std::memcpy(eng->h_taps_pin, taps_host, (size_t)n_new * tap_n * sizeof(float));
+        std::memcpy(eng->h_emb_pin, anchor_emb_f32, (size_t)eng->N * sizeof(float));
+
+        cudaEventRecord(ev[0], eng->cs);
+        cudaMemcpyAsync(eng->d_meta, eng->h_meta_pin, 32 * sizeof(int32_t), cudaMemcpyHostToDevice, eng->cs);
+        cudaMemcpyAsync(eng->d_taps, eng->h_taps_pin, (size_t)n_new * tap_n * sizeof(float), cudaMemcpyHostToDevice, eng->cs);
+        cudaMemcpyAsync(eng->d_anchor_emb, eng->h_emb_pin, (size_t)eng->N * sizeof(float), cudaMemcpyHostToDevice, eng->cs);
+        cudaEventRecord(ev[1], eng->cs);
+
+        df2_rope_table_inv(eng->d_meta, 16, eng->rope_inv, eng->rt_ctx, eng->cs);
+        df2_quant_rows(eng->d_taps, (int)tap_n, n_new, eng->xqc, eng->xdc, eng->cs);
+        CudaDf2Engine::gemm1(eng->fc, eng->fcy, n_new, eng->cs, eng->xqc, eng->xdc);
+        df2_rms_quant(eng->fcy, eng->hidden_norm, nullptr, n_new, eng->N, eng->eps, eng->xqc, eng->xdc, eng->cs);
+        for (int l = 0; l < eng->L; ++l) {
+            const auto& lp = eng->layers[l];
+            CudaDf2Engine::gemm2(lp.k_proj, lp.v_proj, eng->kc, eng->vc, n_new, eng->cs, eng->xqc, eng->xdc);
+            df2_kv_ring(eng->kc, eng->vc, lp.k_norm, eng->d_meta, eng->rt_ctx, eng->kring[l], eng->vring[l],
+                        kRing, n_new, eng->NKV, eng->eps, eng->cs, eng->tag, eng->d_meta + 18);
+        }
+        cudaEventRecord(ev[2], eng->cs);
+
+        const int vec_n = eng->N >> 2;
+        df2_cuda_fill_embed_kernel<<<(vec_n + 255) / 256, 256, 0, eng->cs>>>(eng->d_anchor_emb, eng->d_mask_emb, eng->h, eng->N);
+        df2_rms_quant(eng->h, eng->layers[0].input_ln, eng->xn, kRows, eng->N, eng->eps, eng->xqp, eng->xdp, eng->cs);
+        const int dyn_cols = 4 * (eng->N / eng->group);
+        const int dyn_half = dyn_cols / 2;
+        for (int l = 0; l < eng->L; ++l) {
+            const auto& lp = eng->layers[l];
+            CudaDf2Engine::gemm1(lp.akp, eng->dyn, kRows, eng->cs, eng->xqp, eng->xdp);
+            df2_conv_quant(eng->xn, eng->dyn, dyn_cols, lp.base_a, kRows, eng->N, eng->group, eng->xqp, eng->xdp, eng->cs);
+            CudaDf2Engine::gemm3(lp.q_proj, lp.k_proj, lp.v_proj, eng->q, eng->k, eng->v, kRows, eng->cs, eng->xqp, eng->xdp);
+            df2_norm_rope_qk(eng->q, eng->k, lp.q_norm, lp.k_norm, eng->rt_blk, eng->qn, eng->kblk, kRows, eng->NH, eng->NKV, eng->eps, eng->cs);
+            df2_attention(eng->qn, eng->kring[l], eng->vring[l], eng->kblk, eng->v, eng->d_meta + 17, kRing, eng->window,
+                          eng->part, eng->xqp, eng->xdp, eng->cs, eng->tag, eng->d_meta + 18, eng->NH, eng->NKV, eng->enable_causal, kRows);
+            CudaDf2Engine::gemm1(lp.o_proj, eng->o, kRows, eng->cs, eng->xqp, eng->xdp);
+            df2_conv_rms_quant(eng->o, eng->dyn + dyn_half, dyn_cols, lp.base_a + 2 * eng->N, eng->h, lp.post_ln, eng->xn,
+                               kRows, eng->N, eng->group, eng->eps, eng->xqp, eng->xdp, eng->cs);
+            CudaDf2Engine::gemm1(lp.mkp, eng->dyn, kRows, eng->cs, eng->xqp, eng->xdp);
+            df2_conv_quant(eng->xn, eng->dyn, dyn_cols, lp.base_m, kRows, eng->N, eng->group, eng->xqp, eng->xdp, eng->cs);
+            CudaDf2Engine::gemm2(lp.gate_proj, lp.up_proj, eng->gate, eng->up, kRows, eng->cs, eng->xqp, eng->xdp);
+            df2_swiglu_quant(eng->gate, eng->up, kRows, eng->I, eng->xqp, eng->xdp, eng->cs);
+            CudaDf2Engine::gemm1(lp.down_proj, eng->mlp, kRows, eng->cs, eng->xqp, eng->xdp);
+            const bool last = (l + 1 == eng->L);
+            df2_conv_rms_quant(eng->mlp, eng->dyn + dyn_half, dyn_cols, lp.base_m + 2 * eng->N, eng->h,
+                               last ? eng->final_norm : eng->layers[l + 1].input_ln,
+                               last ? eng->fn : eng->xn, kRows, eng->N, eng->group, eng->eps, eng->xqp, eng->xdp, eng->cs);
+        }
+        cudaEventRecord(ev[3], eng->cs);
+
+        const int total_q8_blks = eng->ndraft * (eng->N >> 5);
+        df2_cuda_quant_q8_1_kernel<<<(total_q8_blks + 7) / 8, 256, 0, eng->cs>>>(eng->fn + eng->N, eng->xq, eng->N, eng->ndraft);
+        df2_quant_rows(eng->fn + eng->N, eng->N, eng->ndraft, eng->xqp, eng->xdp, eng->cs);
+        cudaEventRecord(ev[4], eng->cs);
+
+        if (eng->use_hs2) {
+            eng->launch_draft_head_and_topk(eng->cs);
+            cudaEventRecord(ev[5], eng->cs);
+            cudaEventRecord(ev[6], eng->cs);
+        } else {
+            eng->launch_draft_head(eng->cs);
+            cudaEventRecord(ev[5], eng->cs);
+            df2_topk(eng->logits, (int)eng->n_dvocab, eng->d_vocab, eng->ndraft, eng->topscratch, eng->topval, eng->toptok, eng->cs, false);
+            cudaEventRecord(ev[6], eng->cs);
+        }
+
+        CudaDf2Engine::gemm1(eng->sel_hidden_proj, eng->hsel, eng->ndraft, eng->cs, eng->xqp, eng->xdp);
+        df2_select(eng->hsel, eng->topval, eng->toptok, eng->sel_pred_cb, eng->sel_succ_cb, eng->rank, eng->ndraft,
+                   eng->d_meta + 16, eng->d_out_tok, eng->d_out_prob, eng->cs, eng->pred_q4);
+        cudaEventRecord(ev[7], eng->cs);
+
+        cudaMemcpyAsync(eng->h_out_tok_pin, eng->d_out_tok, (size_t)kDrafts * sizeof(int32_t), cudaMemcpyDeviceToHost, eng->cs);
+        cudaMemcpyAsync(eng->h_out_prob_pin, eng->d_out_prob, (size_t)kDrafts * sizeof(float), cudaMemcpyDeviceToHost, eng->cs);
+        cudaEventRecord(ev[8], eng->cs);
+        cudaStreamSynchronize(eng->cs);
+
+        for (int i = 0; i < 8; ++i) {
+            float dt = 0.0f;
+            cudaEventElapsedTime(&dt, ev[i], ev[i + 1]);
+            acc[i] += dt;
+        }
+    }
+    for (int i = 0; i < 9; ++i) cudaEventDestroy(ev[i]);
+    const double inv = 1.0 / (double)iters;
+    double tot = 0.0;
+    for (int i = 0; i < 8; ++i) tot += acc[i] * inv;
+    std::printf("BREAKDOWN (n_new=%d, ndraft=%d, %d iters, total=%.3f ms): H2D=%.3f ctx=%.3f blk5L=%.3f quant=%.3f head=%.3f topk=%.3f sel=%.3f D2H=%.3f\n",
+                n_new, eng->ndraft, iters, tot,
+                acc[0]*inv, acc[1]*inv, acc[2]*inv, acc[3]*inv, acc[4]*inv, acc[5]*inv, acc[6]*inv, acc[7]*inv);
+    return 1;
+}
+
+void strata_df2_cuda_close(void* handle) {
+    if (!handle) return;
+    cleanup_engine(static_cast<CudaDf2Engine*>(handle));
+}
+
+}  // extern "C"

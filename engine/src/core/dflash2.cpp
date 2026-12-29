@@ -29,6 +29,10 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 namespace strata::core {
 namespace {
@@ -115,6 +119,35 @@ bool df2_gather_head_rows(const void* hw, int64_t row_bytes, const std::vector<i
 }  // namespace
 
 Dflash2Drafter::~Dflash2Drafter() {
+#if defined(__linux__)
+    if (cuda_handle_ != nullptr && cuda_close_ != nullptr) {
+        if (cuda_get_stats_ != nullptr) {
+            StrataDf2CudaStats st{};
+            if (cuda_get_stats_(cuda_handle_, &st) && st.draft_calls > 0) {
+                std::fprintf(stderr, "strata dflash2 cuda [%s]: %llu drafts (avg %.3f ms/r), %llu ctx rows (%.1f ms), %.1f MiB NV VRAM (0 MiB AMD VRAM)\n",
+                             st.device_name, (unsigned long long) st.draft_calls,
+                             st.draft_total_ms / (double) st.draft_calls,
+                             (unsigned long long) st.ctx_rows, st.ctx_total_ms,
+                             (double) st.vram_bytes / 1048576.0);
+            }
+        }
+        cuda_close_(cuda_handle_);
+        cuda_handle_ = nullptr;
+    }
+    if (cuda_copy_cs_) {
+        const OnDevice on_d(device_ >= 0 ? device_ : 0);
+        (void) df2_stream_sync(cuda_copy_cs_);
+        df2_destroy_stream(cuda_copy_cs_);
+    }
+    if (cuda_hip_taps_pin_) {
+        const OnDevice on_d(device_ >= 0 ? device_ : 0);
+        df2_free_host(cuda_hip_taps_pin_);
+    }
+    if (cuda_dl_ != nullptr) {
+        ::dlclose(cuda_dl_);
+        cuda_dl_ = nullptr;
+    }
+#endif
     if (device_ < 0) return;
     if (prefix_probe_ && prefix_completed_ && prefix_drafts_ > 0) {
         std::fprintf(stderr, "strata dflash2: causal prefix mode=%d physical=8 active=%d drafts=%d layers=1 completed=%llu ineligible=%llu digest=%016llx\n",
@@ -386,6 +419,102 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err,
     pack_tap_.clear();
     pack_source_.clear();
     device_ = device;
+#if defined(__linux__)
+    if (df2_env_flag("STRATA_DFLASH2_CUDA", false)) {
+        std::vector<std::string> candidates;
+        if (const char* lib_env = std::getenv("STRATA_DF2_CUDA_LIB"); lib_env && lib_env[0]) {
+            candidates.emplace_back(lib_env);
+        }
+        char exe_buf[4096] = {};
+        const ssize_t exe_n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+        if (exe_n > 0) {
+            exe_buf[exe_n] = '\0';
+            std::string exe_dir(exe_buf);
+            const size_t slash = exe_dir.find_last_of('/');
+            if (slash != std::string::npos) {
+                exe_dir.resize(slash);
+                candidates.push_back(exe_dir + "/libstrata_cuda_dflash2_sm86.so");
+                candidates.push_back(exe_dir + "/../build-kfd-native/libstrata_cuda_dflash2_sm86.so");
+            }
+        }
+        candidates.emplace_back("./build-kfd-native/libstrata_cuda_dflash2_sm86.so");
+        candidates.emplace_back("libstrata_cuda_dflash2_sm86.so");
+
+        void* dl = nullptr;
+        std::string last_dl_err;
+        for (const auto& c : candidates) {
+            dl = ::dlopen(c.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (dl) break;
+            if (const char* e = ::dlerror()) last_dl_err = e;
+        }
+        if (!dl) {
+            err = "dflash2: STRATA_DFLASH2_CUDA=1 could not load libstrata_cuda_dflash2_sm86.so (" + last_dl_err + ")";
+            return false;
+        }
+        auto fn_open = reinterpret_cast<decltype(&strata_df2_cuda_open)>(::dlsym(dl, "strata_df2_cuda_open"));
+        cuda_bind_head_       = reinterpret_cast<decltype(&strata_df2_cuda_bind_head)>(::dlsym(dl, "strata_df2_cuda_bind_head"));
+        cuda_set_max_drafts_  = reinterpret_cast<decltype(&strata_df2_cuda_set_max_drafts)>(::dlsym(dl, "strata_df2_cuda_set_max_drafts"));
+        cuda_context_         = reinterpret_cast<decltype(&strata_df2_cuda_context)>(::dlsym(dl, "strata_df2_cuda_context"));
+        cuda_draft_launch_    = reinterpret_cast<decltype(&strata_df2_cuda_draft_launch)>(::dlsym(dl, "strata_df2_cuda_draft_launch"));
+        cuda_draft_finish_    = reinterpret_cast<decltype(&strata_df2_cuda_draft_finish)>(::dlsym(dl, "strata_df2_cuda_draft_finish"));
+        cuda_invalidate_ring_ = reinterpret_cast<decltype(&strata_df2_cuda_invalidate_ring)>(::dlsym(dl, "strata_df2_cuda_invalidate_ring"));
+        cuda_get_stats_       = reinterpret_cast<decltype(&strata_df2_cuda_get_stats)>(::dlsym(dl, "strata_df2_cuda_get_stats"));
+        cuda_close_           = reinterpret_cast<decltype(&strata_df2_cuda_close)>(::dlsym(dl, "strata_df2_cuda_close"));
+        cuda_dl_ = dl;
+        if (!fn_open || !cuda_bind_head_ || !cuda_set_max_drafts_ || !cuda_context_ ||
+            !cuda_draft_launch_ || !cuda_draft_finish_ || !cuda_invalidate_ring_ || !cuda_get_stats_ || !cuda_close_) {
+            err = "dflash2: libstrata_cuda_dflash2_sm86.so missing required symbols";
+            return false;
+        }
+
+        int32_t cuda_dev = 0;
+        if (const char* d_env = std::getenv("STRATA_DF2_CUDA_DEVICE"); d_env && d_env[0]) {
+            cuda_dev = std::atoi(d_env);
+        }
+        const char* mode_env = std::getenv("STRATA_DF2_ATTN_MODE");
+        const bool causal = dflash2_causal_attention(mode_env ? mode_env : "", kGeometryName);
+
+        StrataDf2CudaConfig cfg{};
+        cfg.df2p_path = path.c_str();
+        cfg.device_id = cuda_dev;
+        cfg.max_drafts = ndraft_;
+        cfg.enable_fork = df2_env_flag("STRATA_DF2_CUDA_FORK", true) ? 1 : 0;
+        cfg.enable_causal = causal ? 1 : 0;
+
+        StrataDf2CudaInfo info{};
+        char cerr[512] = {};
+        void* ch = fn_open(&cfg, &info, cerr, sizeof(cerr));
+        if (!ch) {
+            err = cerr[0] ? std::string(cerr) : "dflash2: strata_df2_cuda_open failed";
+            return false;
+        }
+        cuda_handle_ = ch;
+        N_ = info.N; L_ = info.L; NH_ = info.NH; NKV_ = info.NKV; HD_ = info.HD; I_ = info.I;
+        window_ = info.window; group_ = info.group; rank_ = info.rank; mask_token_ = info.mask_token;
+        vocab_ = info.vocab; theta_ = info.theta; eps_ = info.eps; q4_ = (info.is_q4 != 0);
+        pack_tap_ = info.pack_tap; pack_source_ = info.pack_source;
+        taps_.assign(info.taps, info.taps + info.n_taps);
+        cuda_nv_vram_ = info.vram_bytes;
+        vram_ = 0;  // 0 B allocated on AMD RX 7800 XT!
+
+        if (admit && !admit(*this, err)) {
+            cuda_close_(cuda_handle_);
+            cuda_handle_ = nullptr;
+            return false;
+        }
+
+        const OnDevice on_d(device_);
+        if (cudaStreamCreateWithFlags(&cuda_copy_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaHostAlloc((void**) &cuda_hip_taps_pin_, (size_t) kRows * taps_.size() * (size_t) N_ * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+            err = "dflash2: failed allocating HIP tap transfer buffer for CUDA offload";
+            return false;
+        }
+        cuda_emb_tmp_.resize((size_t) N_, 0.0f);
+        std::fprintf(stderr, "strata dflash2: CUDA offload opened [%s] %s (0.0 MiB AMD VRAM, %.1f MiB NV VRAM)\n",
+                     info.device_name, q4_ ? "Q4_0" : "Q8_0", (double) cuda_nv_vram_ / 1048576.0);
+        return true;
+    }
+#endif
     const OnDevice on_device(device_);
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) { err = "dflash2: cannot open " + path; return false; }
@@ -706,6 +835,78 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
 
 #ifndef STRATA_DF2_NO_BIND   // the split engine (src/split) binds through bind_raw only: bind() copies head rows between cards with the peer API
 bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err, int head_device) {
+#if defined(__linux__)
+    if (cuda_handle_ != nullptr) {
+        const OnDevice on_device(device_);
+        if (head == nullptr || !head->loaded()) { err = "dflash2: CUDA offload needs native head (--native)"; return false; }
+        const NativeEmbed* ne = native_embed();
+        if (ne == nullptr) { err = "dflash2: CUDA offload requires native_embed()"; return false; }
+
+        std::vector<int32_t> vocab;
+        if (!vocab_file.empty()) {
+            if (std::FILE* vf = std::fopen(vocab_file.c_str(), "rb")) {
+                const long size = (std::fseek(vf, 0, SEEK_END) == 0) ? std::ftell(vf) : -1L;
+                if (size >= 4 && size % 4 == 0 && std::fseek(vf, 0, SEEK_SET) == 0) {
+                    vocab.resize((size_t) size / 4);
+                    if (!fread_full_eintr(vocab.data(), vocab.size() * 4, vf)) vocab.clear();
+                }
+                std::fclose(vf);
+            }
+        }
+        const int64_t row_bytes = (int64_t) head->row_bytes();
+        int64_t head_rows = row_bytes > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) row_bytes) : 0;
+        const int64_t out_rows = vocab.empty() ? head_rows : (int64_t) vocab.size();
+        const size_t bytes = (size_t) out_rows * (size_t) row_bytes;
+        std::vector<uint8_t> host_head(bytes);
+
+        if (!vocab.empty()) {
+            uint8_t* tmp_dev = nullptr;
+            if (cudaMalloc((void**) &tmp_dev, bytes) != cudaSuccess) {
+                err = "dflash2: temporary gather buffer OOM during CUDA offload bind";
+                return false;
+            }
+            const bool ok_gather = head->is_split()
+                ? head->gather_rows(vocab.data(), (int64_t) vocab.size(), device_, tmp_dev, err)
+                : df2_gather_head_rows(head->weights(), row_bytes, vocab, tmp_dev, err, "dflash2: head gather: ");
+            const bool copied = ok_gather && (cudaMemcpy(host_head.data(), tmp_dev, bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+            (void) cudaFree(tmp_dev);  // 0 B left on RX 7800 XT!
+            if (!copied) {
+                if (err.empty()) err = "dflash2: D2H copy failed for CUDA offload draft head";
+                return false;
+            }
+        } else {
+            if (cudaMemcpy(host_head.data(), head->weights(), bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = "dflash2: D2H copy failed for full draft head";
+                return false;
+            }
+        }
+
+        std::vector<float> mask_emb((size_t) N_, 0.0f);
+        if (!ne->copy_row_f32(mask_token_, mask_emb.data())) {
+            err = "dflash2: failed reading mask_token embedding for CUDA offload";
+            return false;
+        }
+
+        const Clock::time_point tb0 = Clock::now();
+        uint64_t nv_vram = 0;
+        char cerr[512] = {};
+        if (!cuda_bind_head_(cuda_handle_, head->type(), host_head.data(), out_rows, row_bytes,
+                             vocab.empty() ? nullptr : vocab.data(), mask_emb.data(), &nv_vram, cerr, sizeof(cerr))) {
+            err = cerr[0] ? std::string(cerr) : "dflash2: strata_df2_cuda_bind_head failed";
+            return false;
+        }
+        ms_capture = ms_since(tb0);
+        cuda_nv_vram_ = nv_vram;
+        vram_ = 0;  // 0 B on AMD RX 7800 XT!
+        head_type_ = head->type();
+        n_dvocab_ = out_rows;
+        standard_embed_ = true;
+        bound_ = true;
+        std::fprintf(stderr, "strata dflash2: %lld-token draft head bound on RTX 3060 (%.1f MiB NV VRAM total, 0.0 MiB AMD VRAM, graphs captured in %.0f ms)\n",
+                     (long long) n_dvocab_, (double) cuda_nv_vram_ / 1048576.0, ms_capture);
+        return true;
+    }
+#endif
     const OnDevice on_device(device_);
     if (head == nullptr || !head->loaded()) { err = "dflash2: the drafter needs the native head (--native)"; return false; }
     const WeightRef* we = wt.find("token_embd.weight");

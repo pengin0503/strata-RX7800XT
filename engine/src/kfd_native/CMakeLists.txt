@@ -173,6 +173,38 @@ if(STRATA_KFD_ENABLE_CUDA_SM86)
     "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
   )
   target_link_libraries(bench_cuda_ple_sm86 PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+
+  # Stage 2A Qwen4 2-GPU: RTX 3060 Resident DFlash2 Q8 Engine (dlopen C ABI, 0 B RX 7800 XT VRAM)
+  add_library(strata_cuda_dflash2_sm86 SHARED
+    ../core/cuda_dflash2_sm86.cu
+    ../kernels/cuda/dflash2.cu
+  )
+  set_target_properties(strata_cuda_dflash2_sm86 PROPERTIES
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON
+    CUDA_SEPARABLE_COMPILATION OFF
+    CUDA_ARCHITECTURES 86
+  )
+  target_include_directories(strata_cuda_dflash2_sm86 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../kernels/cuda"
+  )
+  target_compile_options(strata_cuda_dflash2_sm86 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3;--use_fast_math;-Xptxas=-v>
+  )
+  target_link_libraries(strata_cuda_dflash2_sm86 PRIVATE CUDA::cudart)
+
+  add_executable(bench_cuda_dflash2_sm86 ../core/bench_cuda_dflash2_sm86.cpp ../artifact/gguf_reader.cpp)
+  set_target_properties(bench_cuda_dflash2_sm86 PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+  )
+  target_compile_definitions(bench_cuda_dflash2_sm86 PRIVATE STRATA_GGUF_MAIN_DISABLED=1)
+  target_include_directories(bench_cuda_dflash2_sm86 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
+  )
+  target_link_libraries(bench_cuda_dflash2_sm86 PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 endif()
 
 # Offline .hsaco code object compilation pipeline (amdclang++ --cuda-device-only)

@@ -133,6 +133,9 @@ public:
 #endif
     /// One row for a host token id.
     void gather_one(int64_t token, float* out, void* stream) const;
+    /// Decode one embedding row [n_embd] into host FP32 memory (fast zero-GPU path when host-mapped).
+    bool copy_row_f32(int64_t token, float* out) const;
+    int64_t n_embd() const { return n_embd_; }
     uint64_t bytes() const { return bytes_; }
     int type() const { return type_; }
     /// The table was placed in VRAM (STRATA_EMBED_VRAM=1, or the pinned / alias fallbacks) rather than mapped.

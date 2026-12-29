@@ -604,8 +604,8 @@ void launch_gu_fused_iq(dim3 gl, size_t sh, cudaStream_t s,
                         const unsigned long long* grp_ptr, const int32_t* grp_start,
                         const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X,
                         const NativeExpertLayout& L, block_q8_1* hq, int lds_nt, bool qwen4_subwarp) {
-    if constexpr (TG == 21 || TG == 22) {
-        if (qwen4_subwarp && L.n_embd == 2048 && gu_fused_n64_runtime()) {
+    if constexpr (TG == 16 || TG == 17 || TG == 21 || TG == 22) {
+        if (L.n_embd == 2048 && gu_fused_n64_runtime()) {
             native_gu_fused_n64_kernel<TG, (STRATA_IQ3_SWAR_NEG != 0), STRATA_LDS_DEFAULT_NT(TG), 4>
                 <<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt);
             return;
@@ -633,7 +633,7 @@ void launch_gu_fused_iq3xxs(dim3 gl, size_t sh, cudaStream_t s,
                             const unsigned long long* grp_ptr, const int32_t* grp_start,
                             const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X,
                             const NativeExpertLayout& L, block_q8_1* hq, int lds_nt, bool qwen4_subwarp) {
-    if (qwen4_subwarp && L.n_embd == 2048 && gu_fused_n64_runtime()) {
+    if (L.n_embd == 2048 && gu_fused_n64_runtime()) {
         native_gu_fused_n64_kernel<18, (STRATA_IQ3_SWAR_NEG != 0), STRATA_LDS_DEFAULT_NT(18), 4>
             <<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt);
         return;

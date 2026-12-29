@@ -456,12 +456,15 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_n64_ker
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
     const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq, int lds_nt = LDS_NT) {
-    static_assert(TG == 18 || TG == 21 || TG == 22, "native_gu_fused_n64_kernel supports IQ3_XXS/IQ3_S/IQ2_S");
+    static_assert(TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22, "native_gu_fused_n64_kernel supports IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S");
     static_assert(kHasApplyU<TG>, "native_gu_fused_n64_kernel requires planar Q8_1 LDS");
     using F = Fmt<TG>;
     static_assert(F::ipb == 8 && F::step == 2 && F::qk == 256, "native_gu_fused_n64_kernel expects 256-elem 8-item IQ layout");
-    constexpr int kGridN = (TG == 22) ? 1024 : (TG == 21 ? (SWAR_NEG ? 512 : 1024) : (SWAR_NEG ? 256 : 512));
-    using GT = typename std::conditional<(TG == 22), uint64_t, uint32_t>::type;
+    constexpr int kGridN = (TG == 22) ? 1024
+        : (TG == 21 ? (SWAR_NEG ? 512 : 1024)
+        : (TG == 18 ? (SWAR_NEG ? 256 : 512)
+        : (TG == 17 ? 512 : 256)));
+    using GT = typename std::conditional<(TG == 16 || TG == 17 || TG == 22), uint64_t, uint32_t>::type;
     STRATA_SHARED_ALIGN16(GT, sgrid, kGridN);
     __shared__ __align__(16) float res[LDS_NT][65];
     extern __shared__ __align__(16) int sx_raw[];

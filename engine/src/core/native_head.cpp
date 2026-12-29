@@ -980,4 +980,59 @@ void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
     strata::kernels::iq_dequant_f32(type_, (const uint8_t*) dev_ + (size_t) token * row_, n_embd_, out, stream);
 }
 
+bool NativeEmbed::copy_row_f32(int64_t token, float* out) const {
+    if (out == nullptr || token < 0 || token >= n_vocab_ || n_embd_ <= 0) return false;
+    if (host_ != nullptr) {
+        const uint8_t* src = static_cast<const uint8_t*>(host_) + (size_t) token * row_;
+        if (type_ == 30) {  // BF16
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
+            for (int64_t i = 0; i < n_embd_; ++i) {
+                uint32_t u = (uint32_t) p[i] << 16;
+                std::memcpy(&out[i], &u, 4);
+            }
+            return true;
+        }
+        if (type_ == 0) {  // F32
+            std::memcpy(out, src, (size_t) n_embd_ * sizeof(float));
+            return true;
+        }
+        if (type_ == 1) {  // F16
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
+            for (int64_t i = 0; i < n_embd_; ++i) {
+                const uint16_t h = p[i];
+                const uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+                uint32_t e = (h >> 10) & 0x1fu;
+                uint32_t m = h & 0x03ffu;
+                uint32_t u = 0;
+                if (e == 0) {
+                    if (m != 0) {
+                        e = 113;
+                        while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+                        m &= 0x03ffu;
+                        u = s | (e << 23) | (m << 13);
+                    } else {
+                        u = s;
+                    }
+                } else if (e == 31) {
+                    u = s | 0x7f800000u | (m << 13);
+                } else {
+                    u = s | ((e + 112u) << 23) | (m << 13);
+                }
+                std::memcpy(&out[i], &u, 4);
+            }
+            return true;
+        }
+    }
+    if (dev_ == nullptr) return false;
+    float* tmp = nullptr;
+    if (cudaMalloc((void**) &tmp, (size_t) n_embd_ * sizeof(float)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    gather_one(token, tmp, nullptr);
+    const cudaError_t ce = cudaMemcpy(out, tmp, (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToHost);
+    (void) cudaFree(tmp);
+    return ce == cudaSuccess;
+}
+
 }  // namespace strata::core

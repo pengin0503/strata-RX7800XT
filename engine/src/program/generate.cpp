@@ -9553,7 +9553,7 @@ int main(int argc, char** argv) {
                         int64_t mtp_b = (!o.mtp.empty() && native_head.loaded())
                                             ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
 #if defined(STRATA_HAVE_DFLASH2)
-                        if (use_df2 && native_head.loaded()) mtp_b += df2_head_bytes() + (48LL << 20) + (o.serve ? (112LL << 20) : 0LL);   // DFlash2's own draft head and logits (serve: and the prompt staging)
+                        if (use_df2 && !df2.cuda_offload_active() && native_head.loaded()) mtp_b += df2_head_bytes() + (48LL << 20) + (o.serve ? (112LL << 20) : 0LL);   // DFlash2's own draft head and logits (serve: and the prompt staging)
 #endif
                         if (stages.empty())
                             for (const auto& d : slot_mtp) mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
@@ -9992,7 +9992,7 @@ int main(int argc, char** argv) {
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48LL << 20) + (o.serve ? (112LL << 20) : 0LL);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
+        if (use_df2 && !df2.cuda_offload_active() && native_head.loaded()) mtp_bind += df2_head_bytes() + (48LL << 20) + (o.serve ? (112LL << 20) : 0LL);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
 #endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)

@@ -464,6 +464,14 @@ bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
 void Dflash2Drafter::set_max_drafts(int n) {
     n = (std::max)(1, (std::min)(n, (int) kDrafts));
     if (n == ndraft_) return;
+#if defined(__linux__)
+    if (cuda_handle_ != nullptr && cuda_set_max_drafts_ != nullptr) {
+        char cerr[256] = {};
+        (void) cuda_set_max_drafts_(cuda_handle_, n, cerr, sizeof(cerr));
+        ndraft_ = n;
+        return;
+    }
+#endif
     const OnDevice on_device(device_);
     if (cs_) (void) df2_stream_sync(cs_);
     if (cs2_) (void) df2_stream_sync(cs2_);
@@ -475,6 +483,12 @@ void Dflash2Drafter::set_max_drafts(int n) {
 
 bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
+#if defined(__linux__)
+    if (cuda_handle_ != nullptr) {
+        graph_taps_ = taps;
+        return true;
+    }
+#endif
     if (taps == nullptr) { err = "dflash2: null taps pointer"; return false; }
     if (graph_taps_ && graph_taps_ != taps) {
         for (const auto& e : exec_) if (e) { err = "dflash2: taps moved after capture"; return false; }
@@ -518,6 +532,44 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
 bool Dflash2Drafter::context_impl(const float* taps, int64_t n, int64_t pos0, std::string& err, bool from_deferred) {
     if (n <= 0) return true;
     if (taps == nullptr || pos0 < 0 || n > (int64_t) (std::numeric_limits<int32_t>::max)() - pos0) { err = "dflash2: invalid context arguments"; return false; }
+#if defined(__linux__)
+    if (cuda_handle_ != nullptr) {
+        const Clock::time_point tc0 = Clock::now();
+        int64_t skip = 0;
+        int64_t use_n = n;
+        int64_t use_pos0 = pos0;
+        if (use_n > kRing) {
+            skip = use_n - kRing;
+            use_pos0 += skip;
+            use_n = kRing;
+        }
+        const size_t tap_n = taps_.size() * (size_t) N_;
+        const size_t bytes = (size_t) use_n * tap_n * sizeof(float);
+        std::vector<float> host_taps((size_t) use_n * tap_n);
+        if (from_deferred) {
+            for (int64_t i = 0; i < use_n; ++i) {
+                const size_t slot = (size_t) ((use_pos0 + i) % kRing2048);
+                std::memcpy(host_taps.data() + (size_t) i * tap_n, dpend_ + slot * tap_n, tap_n * sizeof(float));
+            }
+        } else {
+            const OnDevice on_d(device_);
+            if (cudaMemcpyAsync(host_taps.data(), taps + (size_t) skip * tap_n, bytes, cudaMemcpyDeviceToHost, cuda_copy_cs_) != cudaSuccess ||
+                df2_stream_sync(cuda_copy_cs_) != cudaSuccess) {
+                err = "dflash2: CUDA offload context D2H failed";
+                return false;
+            }
+        }
+        char cerr[512] = {};
+        if (!cuda_context_(cuda_handle_, host_taps.data(), use_n, use_pos0, cerr, sizeof(cerr))) {
+            err = cerr[0] ? std::string(cerr) : "dflash2: strata_df2_cuda_context failed";
+            return false;
+        }
+        have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
+        ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n);
+        ms_ctx += ms_since(tc0);
+        return true;
+    }
+#endif
     if (!context_wait(err)) return false;
     const OnDevice on_device(device_);
     const int tap_n = (int) taps_.size() * N_;
@@ -695,6 +747,37 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     if (!bound_) { err = "dflash2: not bound"; return false; }
     if (launched_) { err = "dflash2: draft_launch while prior launch pending"; return false; }
     if (taps == nullptr || pos0 < 0) { err = "dflash2: invalid draft_launch arguments"; return false; }
+#if defined(__linux__)
+    if (cuda_handle_ != nullptr) {
+        if (n_new < 1 || n_new > kRows) { err = "dflash2: draft rows out of range"; return false; }
+        const Clock::time_point t0 = Clock::now();
+        const size_t tap_n = taps_.size() * (size_t) N_;
+        const size_t bytes = (size_t) n_new * tap_n * sizeof(float);
+        {
+            const OnDevice on_d(device_);
+            if (cudaMemcpyAsync(cuda_hip_taps_pin_, taps, bytes, cudaMemcpyDeviceToHost, cuda_copy_cs_) != cudaSuccess ||
+                df2_stream_sync(cuda_copy_cs_) != cudaSuccess) {
+                err = "dflash2: CUDA offload tap D2H failed";
+                return false;
+            }
+        }
+        const NativeEmbed* ne = native_embed();
+        if (ne == nullptr || !ne->copy_row_f32(anchor, cuda_emb_tmp_.data())) {
+            err = "dflash2: CUDA offload anchor embedding lookup failed";
+            return false;
+        }
+        char cerr[512] = {};
+        if (!cuda_draft_launch_(cuda_handle_, cuda_hip_taps_pin_, n_new, pos0, anchor, cuda_emb_tmp_.data(), cerr, sizeof(cerr))) {
+            err = cerr[0] ? std::string(cerr) : "dflash2: strata_df2_cuda_draft_launch failed";
+            return false;
+        }
+        launch_t0_ = t0;
+        launch_n_ = n_new;
+        launch_pos0_ = pos0;
+        launched_ = true;
+        return true;
+    }
+#endif
     if (!context_wait(err)) return false;
     if (n_new < 1 || n_new > kRows) { err = "dflash2: draft rows out of range"; return false; }
     if (pos0 > (int64_t) (std::numeric_limits<int32_t>::max)() - (int64_t) n_new - 8) { err = "dflash2: draft position exceeds int32 range"; return false; }
@@ -754,6 +837,21 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     if (!launched_) { err = "dflash2: draft_finish without draft_launch"; return false; }
     if (drafts == nullptr) { err = "dflash2: null drafts output buffer"; return false; }
     launched_ = false;
+#if defined(__linux__)
+    if (cuda_handle_ != nullptr) {
+        char cerr[512] = {};
+        if (!cuda_draft_finish_(cuda_handle_, drafts, probs, cerr, sizeof(cerr))) {
+            err = cerr[0] ? std::string(cerr) : "dflash2: strata_df2_cuda_draft_finish failed";
+            return false;
+        }
+        const int64_t s = launch_pos0_ + launch_n_;
+        have_ctx_ = std::max<int64_t>(have_ctx_, s);
+        ring_hi_ = std::max<int64_t>(ring_hi_, s);
+        ms_draft += ms_since(launch_t0_);
+        ++rounds;
+        return true;
+    }
+#endif
     const OnDevice on_device(device_);
     const int n_new = launch_n_;
     const int64_t pos0 = launch_pos0_, s = pos0 + n_new;

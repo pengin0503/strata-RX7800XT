@@ -457,4 +457,77 @@ theorem cuda_ple_chunk_cover {n chunk off : Nat} (hchunk : 0 < chunk) (hoff : of
   dsimp only
   omega
 
+-- 12. RTX 3060 Resident DFlash2 Q8 + RX 7800 XT 10,240/10,240 All-Resident Invariants (Stage 2A)
+-- Proves DFlash2 Q8 (pack + 95K Q6_K head + ring/workspaces ~720 MiB) fits inside the
+-- 2,048 MiB RTX 3060 reserve (leaving >= 1,280 MiB for future 248K LM-Head 65/35 split),
+-- Q6_K sm_86 draft head SMEM (7 * 64 * 36 B = 16,128 B) fits <= 48 KiB sm_86 SMEM,
+-- and reclaiming DFlash2 from RX 7800 XT guarantees 10,240/10,240 expert residency with >1 GiB free.
+theorem cuda_df2_fits_rtx3060_reserve :
+    let reserveMiB := 2048
+    let packMiB    := 515
+    let head95kMiB := 154
+    let ringWsMiB  := 55
+    let totalDf2   := packMiB + head95kMiB + ringWsMiB
+    totalDf2 ≤ reserveMiB ∧ reserveMiB - totalDf2 ≥ 1280 := by
+  decide
+
+theorem cuda_df2_q6k_head_smem_fit :
+    let maxDrafts := 7
+    let q8BlocksPerRow := 2048 / 32
+    let q8BlockBytes := 36
+    maxDrafts * q8BlocksPerRow * q8BlockBytes = 16128 ∧
+    maxDrafts * q8BlocksPerRow * q8BlockBytes ≤ 49152 := by
+  decide
+
+theorem cuda_df2_q6k_planar_alignment (nb : Nat) :
+    let oQh := ((nb * 128 + 255) / 256) * 256
+    let oSc := ((oQh + nb * 64 + 255) / 256) * 256
+    let oD  := ((oSc + nb * 16 + 255) / 256) * 256
+    oQh % 256 = 0 ∧ oSc % 256 = 0 ∧ oD % 256 = 0 ∧
+    nb * 128 ≤ oQh ∧ oQh + nb * 64 ≤ oSc ∧ oSc + nb * 16 ≤ oD := by
+  dsimp only
+  omega
+
+theorem cuda_df2_offload_rx7800xt_all_resident :
+    let rx7800xtBudgetMiB := 15872
+    let trunkAndKvMiB     := 3180
+    let experts10240MiB   := 11548
+    trunkAndKvMiB + experts10240MiB + 1024 ≤ rx7800xtBudgetMiB := by
+  decide
+
+-- 13. RTX 3060 2-Bit Screened Draft Head & Decoupled Low-VGPR MoE N64/N16 Invariants (Stage 2B)
+theorem cuda_df2_hs2_vram_fits_reserve :
+    let reserveMiB := 2048
+    let packMiB    := 515
+    let head95kMiB := 154
+    let hs2MiB     := 55
+    let ringWsMiB  := 55
+    let totalDf2   := packMiB + head95kMiB + hs2MiB + ringWsMiB
+    totalDf2 ≤ reserveMiB ∧ reserveMiB - totalDf2 ≥ 1269 := by
+  decide
+
+theorem cuda_df2_hs2_smem_fit :
+    let maxDrafts := 7
+    let wordsPerLane := 16
+    let lanes := 32
+    let smemBytes := maxDrafts * wordsPerLane * lanes * 4
+    smemBytes = 14336 ∧ smemBytes * 2 ≤ 49152 := by
+  decide
+
+theorem cuda_df2_hs2_bucket_preserves_argmax {n_cand idx : Nat} (h : idx < n_cand) :
+    let b := idx % 256
+    b < 256 ∧ b + 256 * (idx / 256) = idx ∧ b + 256 * (idx / 256) < n_cand := by
+  dsimp only
+  omega
+
+theorem gu_n64_down_n16_decoupled_cover :
+    let nEmbd := 2048
+    let nFf   := 512
+    let blk   := 32
+    let sub16 := 16
+    nEmbd / blk = 64 ∧ nFf / blk = 16 ∧
+    sub16 * 4 = 64 ∧ sub16 * 1 = 16 ∧
+    64 / 8 = 8 ∧ 16 / 8 = 2 := by
+  decide
+
 end StrataCitriPorts

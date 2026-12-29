@@ -19,6 +19,9 @@
 
 #include "strata/core/session.hpp"
 #include "strata/core/df2_host_log.hpp"
+#if defined(__linux__)
+#include "strata/core/cuda_dflash2_sm86.h"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -173,6 +176,13 @@ public:
     void set_max_drafts(int n);
 
     uint64_t vram_bytes() const { return vram_; }
+    bool cuda_offload_active() const {
+#if defined(__linux__)
+        return cuda_handle_ != nullptr;
+#else
+        return false;
+#endif
+    }
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
     int kv_heads() const { return NKV_; }
@@ -338,6 +348,22 @@ private:
     CtxBatch* ctx_batch_ = nullptr;
     bool ensure_ctx_batch(std::string& err);
     void free_ctx_batch();
+#if defined(__linux__)
+    void* cuda_dl_ = nullptr;
+    void* cuda_handle_ = nullptr;
+    decltype(&strata_df2_cuda_bind_head)       cuda_bind_head_ = nullptr;
+    decltype(&strata_df2_cuda_set_max_drafts)  cuda_set_max_drafts_ = nullptr;
+    decltype(&strata_df2_cuda_context)         cuda_context_ = nullptr;
+    decltype(&strata_df2_cuda_draft_launch)    cuda_draft_launch_ = nullptr;
+    decltype(&strata_df2_cuda_draft_finish)    cuda_draft_finish_ = nullptr;
+    decltype(&strata_df2_cuda_invalidate_ring) cuda_invalidate_ring_ = nullptr;
+    decltype(&strata_df2_cuda_get_stats)       cuda_get_stats_ = nullptr;
+    decltype(&strata_df2_cuda_close)           cuda_close_ = nullptr;
+    float* cuda_hip_taps_pin_ = nullptr;
+    cudaStream_t cuda_copy_cs_ = nullptr;
+    std::vector<float> cuda_emb_tmp_;
+    uint64_t cuda_nv_vram_ = 0;
+#endif
 };
 
 }  // namespace strata::core

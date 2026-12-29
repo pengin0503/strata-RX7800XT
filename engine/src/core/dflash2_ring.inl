@@ -64,6 +64,12 @@ void Dflash2Drafter::invalidate_ring() {
     epoch_ = (epoch_ == (std::numeric_limits<int32_t>::max)()) ? 1 : (epoch_ + 1);
     ring_hi_ = 0;
     for (int64_t& t : slot_pos_) t = -1;
+#if defined(__linux__)
+    if (cuda_handle_ != nullptr && cuda_invalidate_ring_ != nullptr) {
+        char cerr[256] = {};
+        (void) cuda_invalidate_ring_(cuda_handle_, cerr, sizeof(cerr));
+    }
+#endif
 }
 
 void Dflash2Drafter::stash_push(Lineage&& l) {

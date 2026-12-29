@@ -1309,6 +1309,47 @@ struct GgufTensorInfo {
   uint64_t declared_bytes = 0; // Optional; if 0, validated from codec packed size
 };
 
+namespace detail {
+
+// The upstream file folds each FFN into the preceding GDP or DSA mixer.
+inline constexpr uint32_t kCheckpointMixerCount = kNumGdpLayers + kNumDsaLayers;
+inline constexpr auto kCheckpointBlockIds = [] {
+  std::array<uint32_t, kNumSublayers> ids{};
+  uint32_t mixers = 0;
+  for (size_t i = 0; i < kHybridPattern.size(); ++i) {
+    if (kHybridPattern[i] == 'M' || kHybridPattern[i] == '*') ++mixers;
+    ids[i] = mixers - 1U;
+  }
+  return ids;
+}();
+static_assert(kCheckpointBlockIds.back() + 1U == kCheckpointMixerCount);
+
+inline bool read_folded_ffn_lengths(strata::common::GgufCursor& cursor, std::string* err) {
+  uint32_t elem_type = 0;
+  uint64_t count = 0;
+  if (!cursor.read_u32(elem_type, err) || !cursor.read_u64(count, err)) return false;
+  if (elem_type != static_cast<uint32_t>(strata::common::GgufValueType::Int32) ||
+      count != kCheckpointMixerCount) {
+    if (err) *err = "expected 40 INT32 entries for nemochonk.feed_forward_length";
+    return false;
+  }
+  std::array<int32_t, kCheckpointMixerCount> expected{};
+  for (size_t i = 0; i < kHybridPattern.size(); ++i) {
+    if (kHybridPattern[i] == '-') expected[kCheckpointBlockIds[i]] = kHiddenDim;
+  }
+  for (size_t block = 0; block < expected.size(); ++block) {
+    int32_t length = 0;
+    if (!cursor.read_i32(length, err)) return false;
+    if (length != expected[block]) {
+      if (err) *err = "nemochonk.feed_forward_length mismatch at block " + std::to_string(block);
+      return false;
+    }
+  }
+  return true;
+}
+
+} // namespace detail
+
 struct GgufMetadata {
   uint32_t version = 3;
   std::string architecture;
@@ -1427,8 +1468,9 @@ inline GgufValidationResult validate_gguf_metadata(
     res.errors.push_back("GGUF nemochonk.hybrid_pattern does not match 72-sublayer layout");
   }
 
-  if (meta.block_count != kNumSublayers) {
-    res.errors.push_back("GGUF nemochonk.block_count mismatch (expected 72)");
+  const bool folded = meta.block_count == detail::kCheckpointMixerCount;
+  if (!folded && meta.block_count != kNumSublayers) {
+    res.errors.push_back("GGUF nemochonk.block_count mismatch (expected 40 or 72)");
   }
   if (meta.embedding_length != kDim) {
     res.errors.push_back("GGUF nemochonk.embedding_length mismatch (expected 3072)");
@@ -1450,6 +1492,12 @@ inline GgufValidationResult validate_gguf_metadata(
   res.placement_plan = generate_full_layer_moe_cpu_placement(pat);
   if (!res.placement_plan.valid) {
     res.errors.push_back(res.placement_plan.error);
+  } else if (folded && pat == kHybridPattern) {
+    // Keep logical sublayer indices, but match the physical blk.N tensor names.
+    for (auto& rule : res.placement_plan.per_layer_rules) {
+      const auto block = detail::kCheckpointBlockIds[rule.sublayer_index];
+      rule.ot_pattern = "blk\\." + std::to_string(block) + "\\.ffn_.*_exps\\.=CPU";
+    }
   }
 
   std::set<std::string> codec_set;
@@ -1631,6 +1679,7 @@ inline bool parse_gguf_file_header(const std::string& path,
   }
   out.version = hdr.version;
   uint64_t data_align = strata::common::kGgufDefaultAlignment;
+  bool folded_ffn = false;
 
   for (uint64_t i = 0; i < kv_count; ++i) {
     std::string key;
@@ -1669,6 +1718,11 @@ inline bool parse_gguf_file_header(const std::string& path,
         return false;
       }
       data_align = aval;
+    } else if (key == "nemochonk.feed_forward_length" &&
+               vtype == static_cast<uint32_t>(strata::common::GgufValueType::Array)) {
+      if (!detail::read_folded_ffn_lengths(cursor, err)) return false;
+      folded_ffn = true;
+      out.feed_forward_length = kHiddenDim;
     } else if (vtype == static_cast<uint32_t>(strata::common::GgufValueType::Uint32) &&
                (key == "nemochonk.block_count" || key == "nemochonk.embedding_length" ||
                 key == "nemochonk.feed_forward_length" || key == "nemochonk.vocab_size" ||
@@ -1690,6 +1744,11 @@ inline bool parse_gguf_file_header(const std::string& path,
         return false;
       }
     }
+  }
+
+  if (folded_ffn != (out.block_count == detail::kCheckpointMixerCount)) {
+    if (err) *err = "nemochonk.feed_forward_length encoding inconsistent with block_count";
+    return false;
   }
 
   {

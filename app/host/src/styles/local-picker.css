@@ -43,6 +43,19 @@
 .local-row .muted { display: block; margin-top: 3px; font-variant-numeric: tabular-nums; }
 .local-format { font-size: 11px; padding: 3px 8px; background: color-mix(in srgb, currentColor 6%, transparent); border-radius: 6px; }
 .local-live { display: grid; gap: 10px; }
+/* Keep the two GPU readings side by side under the generation speed. */
+.local-live .glimmer-readings:has(> div:nth-child(3)) {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(160px, 45%)), 1fr));
+}
+.local-live .glimmer-readings > div:first-child:nth-last-child(3) {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.local-live .glimmer-readings > div:first-child:nth-last-child(3) dd { margin: 0; }
 .local-live .local-line strong { color: var(--st-ok, #0b855f); }
 .local-failure { padding: 14px; border-radius: 10px; background: color-mix(in srgb, currentColor 5%, transparent); overflow-wrap: anywhere; }
 .local-failure pre { white-space: pre-wrap; font-size: 12px; max-height: 16em; overflow: auto; }

@@ -345,6 +345,16 @@ export function createCoreApiRoutes(ctx) {
       try { return json(res, 200, await glimmerLauncher.start(await readJsonObject(req))); }
       catch (err) { return error(res, 400, err?.message ?? 'Failed to start Muse Glimmer.'); }
     }],
+    ['POST /api/glimmer/register', async (req, res) => {
+      const { managedPid } = await readJsonObject(req);
+      try { return json(res, 200, await glimmerLauncher.register(managedPid)); }
+      catch (err) { return error(res, 409, err.message); }
+    }],
+    ['POST /api/glimmer/cancel', async (req, res) => {
+      const { id } = await readJsonObject(req);
+      try { return json(res, 200, await glimmerLauncher.cancel(id)); }
+      catch (err) { return error(res, 409, err.message); }
+    }],
     ['POST /api/glimmer/stop', async (_req, res) => {
       try { return json(res, 200, await glimmerLauncher.stop()); }
       catch (err) { return error(res, 400, err?.message ?? 'Failed to stop Muse Glimmer.'); }

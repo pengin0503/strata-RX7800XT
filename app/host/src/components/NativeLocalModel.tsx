@@ -13,7 +13,7 @@ import { nativeCatalogModels, catalogVersionLabel } from '../lib/native-catalog'
 import { sizeGb } from '../lib/format';
 import { NativeProgress } from './NativeModels';
 import { ownFilesVision } from '../lib/own-files-vision';
-import { GlimmerLocalCard, LoadFailure, type LocalChoice } from './GlimmerLocalCard';
+import { GlimmerLocalCard, LoadFailure, useLocalStatus, type LocalChoice } from './GlimmerLocalCard';
 
 import { cleanDisplayName, customTarget, suggestedDisplayName } from '../lib/custom-models';
 
@@ -135,14 +135,15 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     const [models, setModels] = useState<LocalChoice[]>([]);
     const [selected, setSelected] = useState<LocalChoice>();
     const [choices, setChoices] = useState<LocalChoice[]>([]);
-    const [glimmerKind, setGlimmerKind] = useState<string>();
-    const [launching, setLaunching] = useState(false);
+    const managed = useLocalStatus();
+    const glimmerKind = managed.st?.binKind;
+    const runningPath = !managed.statusError && managed.st?.running && managed.st.activeConfig?.modelPath;
     const [query, setQuery] = useState('');
     const [engine, setEngine] = useState<LocalChoice['engine']>('native');
     const discoverySeq = useRef(0);
     const optionsPanel = useRef<HTMLDivElement>(null);
     const rows = choices.length ? choices : models.filter(m => matchesLocalModel(m.name, m.quant, m.architecture, query));
-    const locked = launching || !!active;
+    const locked = managed.locked || !!active;
     const discoveredPles = discoveredItems.filter(i => i.kind === 'ple');
     const discoveredDrafters = discoveredItems.filter(i => i.kind === 'drafter');
 
@@ -153,23 +154,23 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
             const [modelsRes, presetsRes, status] = await Promise.all([
                 api.get<LinuxModelsPayload>('/api/rx7800xt/linux-models?picker=1'),
                 api.get<OptimizedPresetsPayload>('/api/rx7800xt/optimized-presets').catch(() => null),
-                api.get<{ binKind?: string; activeConfig?: { modelPath: string; backend: string }; recommendedModel?: { path: string } }>('/api/glimmer/status').catch(() => null),
+                managed.refresh(),
             ]);
             if (!mountedRef.current || seq !== discoverySeq.current) return;
             if (modelsRes?.ok && Array.isArray(modelsRes.items)) {
                 setDiscoveredItems(modelsRes.items);
                 const list = modelsRes.pickerModels;
                 setModels(list);
-                setGlimmerKind(status?.binKind);
                 if (!checkSeqRef.current) {
                     const last = safeLocalStorageGet(lastModelKey);
-                    const running = list.find(m => m.path === status?.activeConfig?.modelPath);
-                    const preferred = running
+                    const current = status?.operation ?? (status?.running ? status.activeConfig : null);
+                    const target = list.find(m => m.path === current?.modelPath);
+                    const preferred = target
                         ?? list.find(m => m.path === last)
                         ?? list.find(m => m.path === status?.recommendedModel?.path)
                         ?? list.find(m => m.engine === 'glimmer');
                     if (preferred) choose(preferred, false);
-                    if (running && status?.activeConfig?.backend === 'llama') setEngine('llama');
+                    if (target && current?.backend === 'llama') setEngine('llama');
                 }
             }
             if (presetsRes?.ok && presetsRes.presets) {
@@ -397,7 +398,7 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
      {rows.map(m => <button type="button" key={m.path} title={m.path} disabled={locked}
        className="local-row" aria-pressed={selected?.path === m.path} onClick={() => choose(m)}>
        <span className="local-radio"/><span><strong>{modelName(m)}</strong>
-       <span className="small muted">{facts(m)}</span></span>
+       <span className="small muted">{runningPath === m.path && <strong>稼働中 · </strong>}{facts(m)}</span></span>
        <span className="local-format">{m.engine === 'swift' ? 'Swift' : m.engine === 'native' ? 'Strata' : m.engine === 'glimmer' ? 'Glimmer' : 'GGUF'}</span>
      </button>)}
      {!rows.length && <p className="muted small">{discovering ? '検索中…' : '該当するモデルがありません'}</p>}
@@ -437,8 +438,9 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
        }}/>
      </label>}
     </section>}
-    {selected && engine !== 'native' && <GlimmerLocalCard key={selected.path + engine} selected={{...selected, engine}} onBusy={setLaunching}/>}
-    {!selected && !checked && !error && <p role="status" className="small muted">{pending ? 'ファイルを確認中…' : 'モデルを選ぶと、ここに読み込み設定が表示されます。'}</p>}
+    <GlimmerLocalCard key={(selected?.path ?? '') + engine} managed={managed} nativeBusy={!!active}
+      selected={selected && engine !== 'native' ? {...selected, engine} : undefined}/>
+    {!selected && !checked && !error && !managed.locked && managed.st && <p role="status" className="small muted">{pending ? 'ファイルを確認中…' : 'モデルを選ぶと、ここに読み込み設定が表示されます。'}</p>}
     {usable && !launchOnly && <details className="st-card local-panel native-choice">
      <summary>Strata の読み込み設定と最適化</summary>
      {activePresetId && <small>適用中　{activePresetId}</small>}
@@ -533,7 +535,10 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
           }
       }}/><small className="muted">{tr("This is how the model is listed in Strata. Your files stay where they are.")}</small></label> : null)}
       <p className="small muted">{tr("{0} files · {1}", [fileCount, sizeGb(totalBytes / 1024 ** 3)])} · {Math.round(contextLen / 1024)}K · KV: {kvFormat} · ドラフター: {drafting}</p>
-      {launchOnly && <LoadFailure detail={(checked.preview.messages ?? []).join('\n')}/>}
+      {launchOnly && <>
+       <p className="small">このモデルはターミナルから起動できます。</p>
+       {checked.preview?.messages?.map(m => <p className="small muted" key={m}>{tr(m)}</p>)}
+      </>}
       {launchOnly ? null : <div className="native-model-actions"><Btn variant="primary" icon="models" disabled={pending || !!active || (isCustom && !cleanDisplayName(label))} onClick={() => void prepare()}>{tr(pending ? 'Checking…' : 'Prepare and load')}</Btn></div>}
      </> : <>
       <LoadFailure detail={[...new Set([...previewIssues, ...(checked.preview?.messages ?? [])])].join('\n') || checked.path}/>

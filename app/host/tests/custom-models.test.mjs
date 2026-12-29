@@ -64,14 +64,17 @@ test('folder browsing lists .strata and .gguf files and still hides other files'
   assert.equal(listing.entries.find(e => e.name === 'model.strata').kind, 'model');
 });
 
-test('GGUF files of Strata engine architectures (inkling2, inkling2_loop, hy4) are accepted; unrelated ones keep the Custom Model API guidance', t => {
+test('GGUF files of Strata engine architectures (inkling2, inkling2_loop, hy4) are accepted; auxiliary files cannot start chat', t => {
   const root = fixture(t);
   for (const arch of ['inkling2', 'inkling2_loop', 'hy4', 'hy4flash', 'qwen35moe', 'qwen4exp']) {
     const file = join(root, `${arch}.gguf`); ggufFixture(file, { arch });
     assert.equal(inspectLocalModel(file).variant.local.architecture, arch);
   }
-  const clip = join(root, 'clip.gguf'); ggufFixture(clip, { arch: 'clip' });
-  assert.throws(() => inspectLocalModel(clip), /supported by the Strata engine; add it as a Custom model API \(llama-server\)/);
+  for (const arch of ['clip', 'mtp', 'dflash2', 'draft', 'mmproj']) {
+    const file = join(root, 'renamed-' + arch + '.gguf');
+    ggufFixture(file, { arch });
+    assert.throws(() => inspectLocalModel(file), /model auxiliary/);
+  }
 });
 
 test('removing a local reference keeps the person\'s .strata and .gguf files byte for byte', t => {
@@ -176,13 +179,14 @@ test('the chat picker names a custom build by its display name', async () => {
   assert.deepEqual(pickerNativeModels(rows, [{ label: 'My Merge' }]).map(r => r.model), ['q2_0']);
 });
 
-test('the import screens say .strata and .gguf, list all four engine families and keep llama-server guidance for other architectures', async () => {
+test('local file entry points offer GGUF, Strata and mix files, catalog families and the local llama-server option', async () => {
   const screen = await src('src/components/NativeLocalModel.tsx'), dialog = await src('src/components/LocalModelImport.tsx'), picker = await src('src/components/VersionPicker.tsx'), models = await src('src/components/NativeModels.tsx');
-  for (const text of [screen, models, picker]) assert.match(text, /Use local model files \(\.strata or \.gguf\)…/);
-  for (const family of ['Qwen3.8-Flash-Next', 'Qwen3.6-35B-A3B', 'HY-4 Flash', 'Inkling-2-Mini']) assert.ok(screen.includes(family), family);
-  assert.doesNotMatch(screen, /Use a local GGUF/);
-  assert.match(dialog, /\\\.\(gguf\|strata\)\$/);
-  assert.match(screen, /Custom model API instead: start it with llama-server/, 'unrelated architectures keep the Custom Model API guidance');
+  assert.match(picker, /Use local model files \(\.strata or \.gguf\)…/);
+  assert.match(models, /Supports \.gguf, \.strata, and \.mix/);
+  assert.match(screen, /nativeCatalogModels\(native\?\.catalog\?\.families/);
+  assert.match(screen, /パスまたはフォルダーから選択/);
+  assert.match(dialog, /\\\.\(gguf\|strata\|mix1\?\)\$/);
+  assert.match(screen, /value:'llama',label:'llama-server/);
   assert.match(screen, /candidate_selection\?\.suggested_label/);
   assert.match(screen, /custom_label: customName/);
   assert.match(screen, /aria-label=\{tr\("Display name"\)\}/);

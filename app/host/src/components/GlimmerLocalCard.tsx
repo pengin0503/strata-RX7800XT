@@ -1,7 +1,7 @@
-import { contextSizes, lastModelKey, launchKey, launchSettings, type Gpu2Mode } from '../lib/local-launch';
+import { contextSizes, lastModelKey, launchKey, launchSettings, launchFailureMessage, operationLabels, type LocalOperation, type Gpu2Mode } from '../lib/local-launch';
 import { safeLocalStorageGet, safeLocalStorageSet } from '../lib/store-types';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api } from '../lib/client';
+import { api, ApiError } from '../lib/client';
 import { tr } from '../lib/i18n';
 import { glimmerMemory } from '../lib/glimmer-readings';
 import { Btn, Icon, Select } from './ui';
@@ -18,9 +18,9 @@ export interface LocalChoice {
   architecture?: string;
 }
 
-export function LoadFailure({ detail, logPath }: { detail: string; logPath?: string }) {
+export function LoadFailure({ detail, logPath, summary = '読み込めませんでした。ログを表示' }: { detail: string; logPath?: string; summary?: string }) {
   return <details className="local-failure">
-    <summary>読み込めませんでした。ログを表示</summary>
+    <summary>{summary}</summary>
     <pre>{detail}</pre>
     {logPath && <small>{logPath}</small>}
   </details>;
@@ -96,6 +96,8 @@ interface RecommendedModelInfo {
 interface GlimmerStatusPayload {
   running: boolean;
   starting?: boolean;
+  operation?: LocalOperation | null;
+  cancelled?: boolean;
   logPath?: string;
   activeConfig?: { modelPath: string; backend: string; preset?: string };
   chatSelection?: { connectionId: string; modelId: string };
@@ -184,9 +186,74 @@ function openChat(selection: NonNullable<GlimmerStatusPayload['chatSelection']>)
   go('chat', session.id);
 }
 
-export function GlimmerLocalCard({ selected, onBusy }: {
+type PendingAction = Omit<LocalOperation, 'id' | 'phase'> & { phase: LocalOperation['phase'] | 'connecting' };
+
+// The picker and the standalone Serving card each own a single status stream.
+export function useLocalStatus() {
+  const [st, setSt] = useState<GlimmerStatusPayload | null>(null);
+  const [statusError, setStatusError] = useState('');
+  const [pending, setPending] = useState<PendingAction | null>(null);
+  const poll = useRef<AbortController | null>(null);
+  const request = useRef(0);
+  const locked = !!(pending || st?.operation || st?.starting);
+
+  const refresh = useCallback(async () => {
+    poll.current?.abort();
+    const ac = new AbortController();
+    poll.current = ac;
+    try {
+      const data = await api.get<GlimmerStatusPayload>('/api/glimmer/status', ac.signal);
+      if (ac.signal.aborted) return;
+      setSt(data);
+      setStatusError('');
+      return data;
+    } catch (e) {
+      if (!ac.signal.aborted) setStatusError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (poll.current === ac) poll.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => {
+    ++request.current;
+    poll.current?.abort();
+  }, []);
+
+  useEffect(() => {
+    if (!locked && !st?.running && !statusError) return;
+    if (pending?.phase === 'checking' && !statusError && !st?.operation) void refresh();
+    // A status probe can take longer than one tick. Never starve a slow response.
+    const id = window.setInterval(() => {
+      if (!poll.current) void refresh();
+    }, locked ? 1000 : 3000);
+    return () => window.clearInterval(id);
+  }, [locked, pending, st?.running, st?.operation?.id, refresh, statusError]);
+
+  function begin(action: PendingAction) {
+    poll.current?.abort();
+    setStatusError('');
+    setPending(action);
+    // Cancelling supersedes the initiating POST, even if it resolves last.
+    const seq = ++request.current;
+    return () => request.current === seq;
+  }
+
+  function finish(data?: GlimmerStatusPayload) {
+    poll.current?.abort();
+    setPending(null);
+    if (data) {
+      setSt(data);
+      setStatusError('');
+    } else void refresh();
+  }
+
+  return { st, statusError, refresh, pending, locked, begin, finish };
+}
+
+export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
+  nativeBusy?: boolean;
   selected?: LocalChoice;
-  onBusy?: (busy: boolean) => void;
+  managed?: ReturnType<typeof useLocalStatus>;
 }) {
   const swift = selected?.engine === 'swift';
   const [saved] = useState(() => launchSettings(selected && safeLocalStorageGet(launchKey(selected.path, selected.engine)) || null));
@@ -196,9 +263,13 @@ export function GlimmerLocalCard({ selected, onBusy }: {
   const llama = selected?.engine === 'llama';
   const streaming = useStore(s => s.streaming);
   const providers = useStore(s => s.providers);
-  const [st, setSt] = useState<GlimmerStatusPayload | null>(null);
-  const [busy, setBusy] = useState(false);
+  const standalone = useLocalStatus();
+  const { st, statusError, refresh, pending, locked, begin, finish } = managed ?? standalone;
+  const [cancelled, setCancelled] = useState(false);
+  const [now, setNow] = useState(Date.now);
   const [err, setErr] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [connectionError, setConnectionError] = useState('');
   const [contexts, setContexts] = useState(saved.contexts);
   const [modelPath, setModelPath] = useState('');
 
@@ -208,53 +279,39 @@ export function GlimmerLocalCard({ selected, onBusy }: {
   const [reasoningGuard, setReasoningGuard] = useState(saved.reasoningGuard);
   const [selectedLoras, setSelectedLoras] = useState<Record<string, number>>({});
 
-  const mountedRef = useRef(true);
-  const pollControllerRef = useRef<AbortController | null>(null);
+  const operation = pending && pending.phase !== 'checking' ? pending : st?.operation ?? pending;
+  const inPicker = !!managed;
+  useEffect(() => {
+    if (!inPicker) void refresh();
+  }, [inPicker, refresh]);
 
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      pollControllerRef.current?.abort();
-      pollControllerRef.current = null;
-    };
-  }, []);
+    if (!operation) return;
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [operation?.startedAt]);
 
-  const refresh = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const data = await api.get<GlimmerStatusPayload>('/api/glimmer/status', signal);
-      if (!mountedRef.current || signal?.aborted) return;
-      setSt(data);
-      if (data.assets?.dflashModel) {
-        const restored = data.assets.dflashModels?.find(m => m.path === saved.draft);
-        setDflashModelPath(prev => prev || restored?.path || data.assets.dflashModel);
-      }
-
-    } catch (e) {
-      if (mountedRef.current && !signal?.aborted) setErr(e instanceof Error ? e.message : String(e));
+  useEffect(() => {
+    if (st?.assets?.dflashModel) {
+      const restored = st.assets.dflashModels?.find(m => m.path === saved.draft);
+      setDflashModelPath(prev => prev || restored?.path || st.assets.dflashModel);
     }
-  }, [saved]);
+  }, [st?.assets, saved]);
 
+  const observed = useRef<LocalOperation | null>(null);
   useEffect(() => {
-    const ac = new AbortController();
-    void refresh(ac.signal);
-    return () => ac.abort();
-  }, [refresh]);
-
-  useEffect(() => {
-    if (busy || (!st?.running && !st?.starting)) return;
-    const id = window.setInterval(() => {
-      pollControllerRef.current?.abort();
-      const ac = new AbortController();
-      pollControllerRef.current = ac;
-      void refresh(ac.signal);
-    }, 3000);
-    return () => {
-      window.clearInterval(id);
-      pollControllerRef.current?.abort();
-      pollControllerRef.current = null;
-    };
-  }, [busy, st?.running, st?.starting, refresh]);
+    const previous = observed.current;
+    observed.current = st?.operation ?? null;
+    if (pending) return;
+    if (st?.operation) {
+      setCancelled(false);
+    } else if (previous && st) {
+      if (previous.phase === 'cancelling') setCancelled(true);
+      else if (st.running && st.lastError && !st.chatSelection) setConnectionError(st.lastError);
+      else if (st.lastError) setErr(st.lastError);
+    }
+  }, [st, pending]);
 
   const kfd = st?.binKind === 'kfd';
   const dualGpuActive = kfd && Boolean(st?.secondaryGpu?.available) && gpu2 !== 'off';
@@ -270,16 +327,25 @@ export function GlimmerLocalCard({ selected, onBusy }: {
     : '';
   const effectiveModelPath = selected?.path || modelPath || recommendedPath;
 
-  if (!st) return err ? <LoadFailure detail={err}/> : <p role="status" className="small muted">起動状態を確認中…</p>;
+  if (!st) return statusError ? <section className="st-card local-panel">
+    <p className="small" role="alert">起動状態を確認できません。接続を確認してください。</p>
+    <LoadFailure detail={statusError} summary="詳細を表示"/>
+    <Btn onClick={() => void refresh()}>再試行</Btn>
+  </section> : <p role="status" className="small muted">起動状態を確認中…</p>;
   const currentPath = st.activeConfig?.modelPath;
   const backend = st.activeConfig?.backend;
   const currentEngine = backend === 'swift' || backend === 'llama' ? backend : 'glimmer';
   const same = st.running && (!selected || (currentPath === effectiveModelPath && currentEngine === selected.engine));
   const selection = st.chatSelection;
-  const canChat = selection && providers?.connections.some(c =>
+  const registered = selection && providers?.connections.some(c =>
     c.id === selection.connectionId && c.models.some(m => m.id === selection.modelId));
-  const locked = busy || st.starting;
-  const canLoad = !locked && !!effectiveModelPath && !streaming && Number.isSafeInteger(ctx) && ctx > 0;
+  const canChat = registered && !statusError;
+  const connectionIssue = !registered && (connectionError || (!selection && st.lastError)
+    || ((!selection || providers) && '接続一覧にモデルが見つかりません。'));
+  const cancellable = operation === st.operation && operation?.phase !== 'cancelling' && operation?.phase !== 'stopping' ? st.operation : null;
+  const phase = operation?.phase === 'connecting' ? 'チャットの接続を確認中' : operation ? operationLabels[operation.phase] : undefined;
+  const elapsed = operation && Math.max(0, Math.floor((now - operation.startedAt) / 1000));
+  const canLoad = !locked && !nativeBusy && !statusError && !!effectiveModelPath && !streaming && Number.isSafeInteger(ctx) && ctx > 0;
   const useCompression = kfd && compressedKv && ctx >= 65536;
 
   const toggleLora = (path: string) => {
@@ -291,11 +357,47 @@ export function GlimmerLocalCard({ selected, onBusy }: {
     });
   };
 
+  async function connectChat(data: GlimmerStatusPayload, retry = false) {
+    const current = begin({ modelPath: data.activeConfig?.modelPath || '', phase: 'connecting', startedAt: Date.now() });
+    let status = data;
+    let stale = false;
+    setConnectionError('');
+    try {
+      if (retry) {
+        status = await api.post<GlimmerStatusPayload>('/api/glimmer/register', { managedPid: data.managedPid });
+        if (!current()) return;
+      }
+      const next = status.chatSelection;
+      if (!next) throw new Error(status.lastError || 'モデルのチャット接続が登録されていません。');
+      const isRegistered = () => getState().providers?.connections.some(c =>
+        c.id === next.connectionId && c.models.some(m => m.id === next.modelId));
+      if (!isRegistered()) {
+        const updated = await api.get<Parameters<typeof applyProviders>[0]>('/api/model-providers');
+        if (!current()) return;
+        // A stop or switch in a different window supersedes the old selection.
+        const live = await api.get<GlimmerStatusPayload>('/api/glimmer/status');
+        if (!current()) return;
+        status = live;
+        if (!live.running || live.operation || live.managedPid !== data.managedPid ||
+            live.chatSelection?.connectionId !== next.connectionId || live.chatSelection?.modelId !== next.modelId) return;
+        applyProviders(updated);
+      }
+      if (!isRegistered()) throw new Error('接続一覧にモデルが見つかりません。');
+      openChat(next);
+    } catch (e) {
+      stale = e instanceof ApiError && e.status === 409;
+      if (current() && !stale) setConnectionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (current()) finish(stale ? undefined : status);
+    }
+  }
+
   async function handleStart(chat = false) {
-    pollControllerRef.current?.abort();
-    onBusy?.(true);
-    setBusy(true);
+    const current = begin({ modelPath: effectiveModelPath, phase: 'checking', startedAt: Date.now() });
+    setCancelled(false);
     setErr('');
+    setActionError('');
+    setConnectionError('');
     try {
       const loras = Object.entries(selectedLoras).map(([path, scale]) => ({ path, scale }));
       const data = await api.post<GlimmerStatusPayload>('/api/glimmer/start', swift ? {
@@ -313,8 +415,13 @@ export function GlimmerLocalCard({ selected, onBusy }: {
         reasoningGuard,
         loras,
       });
-      setSt(data);
-      if (data.lastError) setErr(data.lastError);
+      if (!current()) return;
+      if (data.cancelled) {
+        finish(data);
+        setCancelled(true);
+        return;
+      }
+      if (data.lastError && !data.running) setErr(data.lastError);
       if (data.running && data.activeConfig?.modelPath === effectiveModelPath) {
         setEditing(false);
         if (selected) {
@@ -324,37 +431,40 @@ export function GlimmerLocalCard({ selected, onBusy }: {
             reasoningGuard, preset, llamaCtx,
           }));
         }
-        if (chat && data.chatSelection && mountedRef.current) {
-          // The provider event may arrive after the launch response.
-          const next = data.chatSelection;
-          const registered = () => getState().providers?.connections.some(c =>
-            c.id === next.connectionId && c.models.some(m => m.id === next.modelId));
-          if (!registered()) applyProviders(await api.get<Parameters<typeof applyProviders>[0]>('/api/model-providers'));
-          if (mountedRef.current && registered()) openChat(next);
-        }
+        if (chat) return connectChat(data);
       }
+      finish(data);
     } catch (e) {
-      await refresh();
+      if (!current()) return;
+      finish();
       setErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      onBusy?.(false);
-      setBusy(false);
     }
   }
 
-  async function handleStop() {
-    pollControllerRef.current?.abort();
-    onBusy?.(true);
-    setBusy(true);
+  async function handleStop(cancel?: LocalOperation) {
+    const current = begin({
+      modelPath: cancel?.modelPath || currentPath || st?.live?.model || '',
+      phase: cancel ? 'cancelling' : 'stopping',
+      startedAt: cancel?.startedAt ?? Date.now(),
+    });
+    setCancelled(false);
     setErr('');
+    setActionError('');
+    setConnectionError('');
     try {
-      const data = await api.post<GlimmerStatusPayload>('/api/glimmer/stop', {});
-      setSt(data);
+      const data = cancel
+        ? await api.post<GlimmerStatusPayload>('/api/glimmer/cancel', { id: cancel.id })
+        : await api.post<GlimmerStatusPayload>('/api/glimmer/stop', {});
+      if (!current()) return;
+      finish(data);
+      setCancelled(!!data.cancelled);
     } catch (e) {
+      if (!current()) return;
+      finish();
+      if (cancel && e instanceof ApiError && e.status === 409) return;
+      setActionError(cancel ? 'キャンセルできませんでした。読み込み状態を確認し、もう一度お試しください。'
+        : '停止できませんでした。接続を確認し、もう一度お試しください。');
       setErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      onBusy?.(false);
-      setBusy(false);
     }
   }
 
@@ -363,14 +473,32 @@ export function GlimmerLocalCard({ selected, onBusy }: {
       await api.post('/api/glimmer/lora', { index, scale });
       await refresh();
     } catch (e) {
+      setActionError('LoRA の強度を変更できませんでした。接続を確認してください。');
       setErr(e instanceof Error ? e.message : String(e));
     }
   }
 
+  if (managed && !selected && !locked && !st.running && !err && !cancelled && !statusError) return null;
   return <section className="st-card local-panel" aria-label="読み込み設定">
-    {st.running && st.live && <div className="local-live">
+    {operation && <div className="st-card native-progress" data-state="running">
+      <div className="native-progress__row">
+        <span className="native-progress__ring" aria-hidden="true"/>
+        <div className="native-progress__text">
+          <p className="native-progress__step" title={operation.modelPath}>{operation.modelPath.split('/').pop()}</p>
+          <p className="native-progress__numbers"><span role="status">{phase}</span> · {elapsed} 秒経過</p>
+        </div>
+        {cancellable && <Btn size="sm" onClick={() => void handleStop(cancellable)}>キャンセル</Btn>}
+      </div>
+      <div className="native-progress__bar" role="progressbar" aria-label={phase} data-indeterminate><i/></div>
+    </div>}
+    {cancelled && !locked && <p className="small" role="status">読み込みをキャンセルしました。</p>}
+    {statusError && <div className="local-line">
+      <p className="small muted" role="status">起動状態を確認できません。再接続中…</p>
+      <Btn size="sm" onClick={() => void refresh()}>再試行</Btn>
+    </div>}
+    {!locked && st.running && st.live && <div className="local-live">
       <div className="local-line"><strong>読み込み済み</strong>
-        <Btn size="sm" disabled={locked || !!streaming} onClick={() => void handleStop()}>停止</Btn>
+        <Btn size="sm" disabled={!!statusError || !!streaming} onClick={() => void handleStop()}>停止</Btn>
       </div>
       <strong title={currentPath}>{currentPath?.split('/').pop() || st.live.model}</strong>
       {st.live.backend === 'Swift' ? (
@@ -384,12 +512,17 @@ export function GlimmerLocalCard({ selected, onBusy }: {
         </>
       )}
       {selection && <Btn variant="primary" icon="plus" disabled={!canChat || !!streaming || locked} onClick={() => openChat(selection)}>新しいチャット</Btn>}
+      {connectionIssue && <>
+        <p className="small" role="alert">モデルは起動しましたが、チャットに接続できません。接続設定を確認してください。</p>
+        <LoadFailure detail={connectionIssue} summary="詳細を表示"/>
+        <Btn size="sm" disabled={!!streaming || !!statusError} onClick={() => void connectChat(st, true)}>接続を再試行</Btn>
+      </>}
       {same && selected && <Btn size="sm" disabled={locked || !!streaming} onClick={() => setEditing(!editing)}>
         {editing ? '設定を閉じる' : '設定を変更'}
       </Btn>}
       {!same && <p className="small muted">切り替えると現在のモデルが停止し、同じ接続を使うチャットにも反映されます。</p>}
     </div>}
-    {(!same || editing) && <>
+    {!locked && (!managed || selected) && (!same || editing) && <>
       <fieldset disabled={locked} className="local-fields">
         {!selected && <label className="input-field"><span>Glimmer</span>
           <Select ariaLabel="Glimmer" value={effectiveModelPath} onChange={setModelPath}
@@ -463,12 +596,12 @@ export function GlimmerLocalCard({ selected, onBusy }: {
       </fieldset>
       <div className="local-line">
         <Btn disabled={!canLoad} onClick={() => void handleStart()}>
-          {locked ? '読み込み中…' : same ? '設定を適用して再読み込み' : st.running ? '切り替えて読み込む' : '読み込む'}
+          {err && !actionError ? '再試行' : same ? '設定を適用して再読み込み' : st.running ? '切り替えて読み込む' : '読み込む'}
         </Btn>
         {!same && <Btn variant="primary" disabled={!canLoad} onClick={() => void handleStart(true)}>読み込んでチャット</Btn>}
       </div>
     </>}
-    {st.live && st.live.loras?.length > 0 ? (
+    {!locked && st.live && st.live.loras?.length > 0 ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
           <span className="xs muted">LoRA の強度</span>
           {st.live.loras.map(l => (
@@ -488,9 +621,9 @@ export function GlimmerLocalCard({ selected, onBusy }: {
         </div>
       ) : null}
 
-    {err && !swift && !llama && /VRAM|out of memory/i.test(err) && <p className="small" role="alert">
-      VRAM が不足しています。IQ3_S の会話用 32K を選ぶか、DFlash-2 をオフにしてください。
-    </p>}
-    {err && <LoadFailure detail={err} logPath={st.logPath}/>}
+    {err && <>
+      <p className="small" role="alert">{actionError || launchFailureMessage(err, selected?.engine)}</p>
+      <LoadFailure detail={err} logPath={st.logPath} summary="詳細を表示"/>
+    </>}
   </section>;
 }

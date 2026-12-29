@@ -846,7 +846,13 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
           /* handled via plan frame */
         } else if (type === 'notice') {
           const code = String(frame.code ?? 'notice');
-          if (!noticed.has(code)) { if (noticed.size >= 200) noticed.clear(); noticed.add(code); pushToast('info', 'Agent', plainFailureText(String(frame.message ?? '')).message); }
+          if (!noticed.has(code)) {
+            if (noticed.size >= 200) noticed.clear();
+            noticed.add(code);
+            const notice = plainFailureText(String(frame.message ?? ''));
+            pushToast('info', 'Agent', notice.kind === 'assistant-missing'
+              ? [notice.message, notice.next].filter(Boolean).join(' ') : notice.message);
+          }
         } else if (type === 'agent-question') {
           addAgentAsk(sessionId, frame);
         } else if (type === 'agent-question-end') {

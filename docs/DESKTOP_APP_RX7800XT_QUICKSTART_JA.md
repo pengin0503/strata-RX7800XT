@@ -62,6 +62,11 @@ bash tools/INSTALL-DESKTOP-LAUNCHER-LINUX.sh --uninstall
 | Muse Glimmer 1.5 Q4_K_M | 長文用 256K、GPU 自動、DFlash-2 | RX 7800 XT ＋ RTX 3060、KV FP16 |
 | Heretic IQ3_XXS trunk40 | Strata Swift、32K、Agent Q4 / Q8 / オフ | RX 7800 XT 単体、別ファイルの PLE Q8_0 |
 
+読み込み中はモデル名、現在の処理、経過秒数が表示されます。画面を開き直しても「キャンセル」で中止できます。モデルを切り替えると、前のモデルの停止と VRAM 解放を待ってから新しいモデルを読み込みます。停止済みのモデルはキャンセルしても自動復帰しません。
+
+- **モデルが起動しない場合**は、表示された原因に応じて設定を変更し、「再試行」を押します。「詳細を表示」でエンジンのログを確認できます。
+- **モデルが稼働中でチャットに接続できない場合**は、「接続を再試行」を押します。モデルは読み込んだままチャット接続だけを再登録します。
+
 256K は起動時に確保したコンテキスト長です。短い日本語の質問で応答を確認しました。長文の KV 圧縮は精度に影響し得るため、既定ではオフです。単体で VRAM が不足する場合は IQ3_S の「会話用 32K」を選びます。
 
 Glimmer KFD は `build-kfd-native/strata-glimmer-kfd` と対応する HSACO を使用します。[ビルド手順](KFD_RX7800XT.md)を参照してください。Swift は `build-linux-gfx1101-q4lite/strata` と `terminal/serve/server.py` を使用します。対象は `~/models/heretic-iq3xxs/heretic-iq3xxs-trunk40.gguf` と対応する pack、プロファイル、`~/models/qwen4-mix-s/` の PLE を用意した構成です。不足ファイルは読み込みエラーのログで確認できます。

@@ -25,7 +25,7 @@ test('missing and inconsistent telemetry is not presented as zero', () => {
   assert.equal(glimmerMemory({gpu2: { enabled: true, vram_used_mib: NaN }})[1].used, null);
 });
 
-import { launchSettings, matchesLocalModel } from '../src/lib/local-launch.ts';
+import { launchFailureMessage, launchSettings, matchesLocalModel } from '../src/lib/local-launch.ts';
 
 test('restore only supported local launch choices and keep compression opt-in', () => {
   const defaults = launchSettings(null);
@@ -45,4 +45,20 @@ test('model search accepts spaced names, reordered terms and compact quantizatio
   assert.ok(matches('Muse Glimmer 1.5'));
   assert.ok(matches('q4km muse'));
   assert.ok(!matches('glimmer IQ3'));
+});
+
+test('local launch diagnostics distinguish GPU exhaustion from ordinary telemetry', () => {
+  const log = 'Loading shard 1 of 2\nVRAM alloc failed at layer 14: Allocation exceeds RX 7800 XT hard 0-swap VRAM cap';
+  assert.match(launchFailureMessage(log, 'glimmer'), /メモリが不足.*コンテキスト長/);
+  assert.match(launchFailureMessage('hipErrorOutOfMemory', 'swift'), /DFlash-2/);
+  assert.match(launchFailureMessage('out of memory', 'llama'), /コンテキスト長/);
+  assert.doesNotMatch(launchFailureMessage('VRAM free: 4096 MiB\nexited early'), /不足/);
+});
+
+test('local launch diagnostics give engine-specific recovery and keep raw paths in details', () => {
+  assert.match(launchFailureMessage('llama-server missing at /tmp/test'), /STRATA_LLAMA_SERVER_BIN/);
+  assert.match(launchFailureMessage('Swift の起動に必要なファイルがありません。'), /Swift/);
+  assert.match(launchFailureMessage('KFD kernels missing in /tmp/test'), /カーネル/);
+  assert.match(launchFailureMessage('The first shard is missing or invalid.'), /分割ファイル/);
+  assert.doesNotMatch(launchFailureMessage('ENOENT: /home/user/a.gguf'), /home/);
 });

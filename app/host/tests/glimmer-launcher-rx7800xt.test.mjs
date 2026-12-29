@@ -326,3 +326,75 @@ test('packaged host includes the preset bridge needed before Glimmer can start',
   }
   await import(join(stage, 'host/server/rx7800xt/optimized-presets-store.mjs'));
 });
+
+test('a cancel targets one load, waits for cleanup and cannot stop the next model', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'local-launch-'));
+  const llamaBin = join(dir, 'llama-server');
+  const modelPath = join(dir, 'first.gguf');
+  const connections = [];
+  let failRegistration = true;
+  const modelProviders = {
+    list: () => ({ connections }),
+    save(entry) {
+      if (failRegistration) throw new Error('not writable');
+      connections.push({ id: 'local', ...entry });
+      return { connections };
+    },
+  };
+  const launcher = createGlimmerLauncher({ llamaBin, dataDir: dir, modelProviders });
+  t.after(async () => {
+    await launcher.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  writeFileSync(modelPath, 'fixture');
+  writeFileSync(llamaBin, `#!/usr/bin/env node
+const arg = key => process.argv[process.argv.indexOf(key) + 1];
+require('node:http').createServer((req, res) => {
+  const ready = require('node:fs').existsSync(arg('--model') + '.ready');
+  res.end(JSON.stringify({data: ready ? [{id:arg('--alias')}] : []}));
+}).listen(+arg('--port'), '127.0.0.1');
+`, { mode: 0o755 });
+  const opts = { backend: 'llama', modelPath, port: 0 };
+  const waitFor = async phase => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const state = await launcher.status();
+      if (state.operation?.phase === phase) return state;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.fail('missing phase ' + phase);
+  };
+  const first = launcher.start(opts);
+  const loading = await waitFor('loading');
+  assert.equal(loading.running, false);
+  assert.equal(loading.operation.modelPath, modelPath);
+  assert.equal(loading.operation.backend, 'llama');
+  assert.ok(loading.operation.startedAt <= Date.now());
+  await assert.rejects(launcher.cancel('stale'));
+  assert.equal((await launcher.status()).managedPid, loading.managedPid);
+  const cancel = launcher.cancel(loading.operation.id);
+  await assert.rejects(launcher.start(opts), /already starting/);
+  assert.equal((await first).cancelled, true);
+  const cancelled = await cancel;
+  assert.equal(cancelled.operation, null);
+  assert.equal(cancelled.managedPid, null);
+  assert.equal(cancelled.lastError, '');
+  writeFileSync(modelPath + '.ready', 'ok');
+  const retry = await launcher.start(opts);
+  assert.equal(retry.running, true);
+  assert.equal(retry.operation, null);
+  assert.equal(retry.starting, false);
+  assert.match(retry.lastError, /Chat registration failed/);
+  await assert.rejects(launcher.register(loading.managedPid));
+  failRegistration = false;
+  const registered = await launcher.register(retry.managedPid);
+  assert.equal(registered.managedPid, retry.managedPid);
+  assert.equal(registered.chatSelection.connectionId, 'local');
+  assert.equal(registered.lastError, '');
+  await launcher.register(retry.managedPid);
+  assert.equal(connections.length, 1);
+  await assert.rejects(launcher.cancel(loading.operation.id));
+  assert.equal((await launcher.status()).managedPid, retry.managedPid);
+  const stop = launcher.stop();
+  await assert.rejects(launcher.start(opts), /stopping/);
+  assert.equal((await stop).running, false);
+});

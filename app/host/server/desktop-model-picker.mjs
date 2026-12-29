@@ -13,7 +13,6 @@ function describe(input) {
     return { path, name: basename(path), sizeBytes: stat.size, engine: 'native', quant: ext.slice(1).toUpperCase(), shards: 1 };
   }
   const { file, arch, bytes, count, quant } = inspectGgufSet(path);
-  if (/^(?:clip|dflash2?|mtp|mmproj|draft)$/i.test(arch)) return null;
   return {
     path: file, name: basename(file), architecture: arch, sizeBytes: bytes, shards: count, quant,
     engine: isSwiftTrunk({ file, arch, count, quant, bytes }) ? 'swift' : arch === 'muse-glimmer' && count === 1 ? 'glimmer' : 'llama',
@@ -46,7 +45,6 @@ export async function previewDesktopModel(path, nativePreview) {
   }
   if (/\.gguf$/i.test(path) && statSync(path).size) {
     const localModel = describe(path);
-    if (!localModel) throw new Error('The selected file is a model auxiliary: ' + path);
     return { path: localModel.path, localModel };
   }
   return { path, preview: await nativePreview(path) };

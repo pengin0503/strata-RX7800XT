@@ -30,3 +30,45 @@ export function matchesLocalModel(name: string, quant: string, arch: string | un
   const text = simplify([name, quant, arch].join(' '));
   return query.trim().split(/\s+/).every(term => text.includes(simplify(term)));
 }
+
+export const operationLabels = {
+  checking: '起動条件を確認中',
+  releasing: '前のモデルを停止してメモリを解放中',
+  loading: 'モデルを読み込み中',
+  cancelling: '読み込みをキャンセル中',
+  stopping: 'モデルを停止中',
+};
+
+export interface LocalOperation {
+  id: string;
+  modelPath: string;
+  backend?: string;
+  phase: keyof typeof operationLabels;
+  startedAt: number;
+}
+
+export function launchFailureMessage(detail: string, engine?: string) {
+  if (/Chat registration failed/i.test(detail))
+    return 'モデルは起動しましたが、チャットに登録できませんでした。接続設定を確認してください。';
+  if (/llama-server missing/i.test(detail))
+    return 'llama-server が見つかりません。STRATA_LLAMA_SERVER_BIN のパスを確認してください。';
+  if (/KFD kernels missing|Glimmer KFD が見つかりません|strata-glimmer binary not found/i.test(detail))
+    return 'Glimmer の実行ファイルまたはカーネルがありません。ビルドと配置を確認してください。';
+  if (/DFlash-2 model missing/i.test(detail))
+    return 'ドラフトモデルがありません。別のドラフトモデルを選ぶか、DFlash-2 をオフにしてください。';
+  if (/Swift の起動に必要|pack が一致しません/.test(detail))
+    return 'Swift のファイル構成が一致しません。詳細にあるファイルとモデルの組み合わせを確認してください。';
+  if (/EACCES|permission denied/i.test(detail))
+    return 'ファイルにアクセスできません。モデルと推論エンジンのアクセス権を確認してください。';
+  if (/out of memory|VRAM alloc failed|exceeds .*VRAM cap|insufficient (?:vram|memory)|(?:vram|memory).*(?:不足|exceeded)|failed to allocate|hipErrorOutOfMemory/i.test(detail))
+    return 'メモリが不足しています。' + (engine === 'swift'
+      ? 'GPU を使う他のアプリを閉じるか、DFlash-2 をオフにしてください。'
+      : 'コンテキスト長を短くするか、より小さいモデルを選んでください。');
+  if (/timed out|timeout/i.test(detail))
+    return '起動がタイムアウトしました。GPU の空き容量と他のモデルの稼働状況を確認してください。';
+  if (/EADDRINUSE|address already in use/i.test(detail))
+    return '起動用ポートが使用中です。同じポートを使うアプリを停止してください。';
+  if (/ENOENT|no such file|model not found|Expected a GGUF|Split GGUF|shards? (?:is missing|do not form|declare|in the same folder)|missing (?:tensors|or mismatched shard)/i.test(detail))
+    return 'モデルファイルを確認できません。分割ファイルを含めて保存場所を確認し、選び直してください。';
+  return 'モデルを読み込めませんでした。詳細を開き、ファイルと起動設定を確認してください。';
+}

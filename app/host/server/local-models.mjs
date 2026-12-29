@@ -72,6 +72,9 @@ export function inspectGgufSet(file) {
   const m = selected.metadata;
   const rawArch = m['general.architecture'];
   const arch = typeof rawArch === 'string' && rawArch.trim() ? rawArch.trim() : 'custom';
+  if (/^(?:clip|dflash2?|mtp|mmproj|draft)$/i.test(arch)) {
+    throw new Error('The selected file is a model auxiliary. Select the main chat model instead.');
+  }
   if (m['general.type'] && m['general.type'] !== 'model') throw new Error('This is an adapter or auxiliary file. Choose the full model GGUF.');
   const count = m['split.count'] ?? 1;
   if (!Number.isInteger(count) || count < 1 || count > 256) throw new Error('This split model has an unsupported number of shards.');

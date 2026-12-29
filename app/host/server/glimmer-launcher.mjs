@@ -8,7 +8,7 @@ import { swiftLaunch } from './swift-desktop.mjs';
  */
 import { kfdVramCapEnv } from './rx7800xt/vram-budget.mjs';
 import { createServer } from 'node:net';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { modelLoadLog } from './model-load-log.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
@@ -364,7 +364,24 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
   const repoRoot = resolve(process.env.STRATA_DESKTOP_REPO || rootDir || join(process.cwd(), '..', '..'));
   let child = null;
   let baseline = null;
-  let starting = null;
+  // Serialize transitions through process exit AND delayed VRAM release.
+  // A cancellation must only affect the launch observed by the caller.
+  let operation = null;
+  function begin(phase, config) {
+    const task = {
+      info: { id: randomUUID(), startedAt: Date.now(), phase,
+        modelPath: config?.modelPath || '', backend: config?.backend || '' },
+      controller: new AbortController(),
+      done: Promise.withResolvers(),
+    };
+    operation = task;
+    return task;
+  }
+
+  function finish(task) {
+    operation = null;
+    task.done.resolve();
+  }
   let activeConfig = null;
   let lastError = '';
   // KFD serves status and chat serially. Never reuse a snapshot across processes.
@@ -437,6 +454,26 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     }
   }
 
+  // Retry only the provider write. Never start or replace an engine here.
+  async function register(managedPid) {
+    const proc = child;
+    const live = proc && snapshots.get(proc);
+    if (operation || !live || proc.pid !== managedPid || !modelProviders) {
+      throw new Error('モデルの状態が変わりました。読み込み状態を確認してください。');
+    }
+    const selection = activeConfig.chatSelection;
+    if (!selection || !modelProviders.list().connections.some(c =>
+      c.id === selection.connectionId && c.models.some(m => m.id === selection.modelId))) {
+      delete activeConfig.chatSelection;
+      lastError = '';
+      ensureProviderRegistered(activeConfig.port, live, activeConfig.ctx);
+      if (!activeConfig.chatSelection) throw new Error(lastError || 'Chat registration failed');
+    }
+    const result = await status();
+    if (proc !== child || operation) throw new Error('モデルが切り替わりました。');
+    return result;
+  }
+
   async function status() {
     const binPath = findGlimmerBinary(repoRoot);
     const kfdBinPath = findGlimmerKfdBinary(repoRoot);
@@ -444,11 +481,13 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     const port = activeConfig?.port ?? DEFAULT_PORT;
     const proc = child;
     const [response, secondaryGpu] = await Promise.all([
-      probeLive(port),
+      // Only the startup loop may establish readiness. Polling the UI must
+      // not race it, or block behind a cold engine.
+      proc && snapshots.has(proc) ? probeLive(port) : null,
       probeSecondaryNvidiaGpu(),
     ]);
     const current = proc && child === proc && !proc.killed;
-    const fresh = child === proc && response?.status === 'ok' ? response : null;
+    const fresh = current && response?.status === 'ok' ? response : null;
     if (current && fresh) snapshots.set(proc, fresh);
     const live = fresh ?? (current ? snapshots.get(proc) : null) ?? null;
     const recommendedModel = selectPreferredGlimmerModel(assets.baseModels, {
@@ -474,26 +513,36 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       activeConfig,
       chatSelection: activeConfig?.chatSelection,
       logPath: dataDir ? join(dataDir, 'model-load.log') : undefined,
-      starting: Boolean(starting && !live),
+      starting: Boolean(operation && operation.info.phase !== 'stopping'),
+      operation: operation ? { ...operation.info } : null,
       lastError,
     };
   }
 
   async function start(opts = {}) {
-    if (starting) throw new Error('Glimmer is already starting.');
-    starting = new AbortController();
+    if (operation) throw new Error('A local model is already starting or stopping.');
+    const task = begin('checking', opts);
+    const { signal } = task.controller;
+    lastError = '';
     try {
-      const result = await launch(opts, starting.signal);
+      const result = await launch(opts, signal);
+      signal.throwIfAborted();
       modelLoadLog(dataDir, 'ready', result.activeConfig?.modelPath, result.live?.backend);
-      return result;
+      return { ...result, operation: null, starting: false };
     } catch (err) {
-      if (!starting.signal.aborted) {
-        lastError = err.message;
-        modelLoadLog(dataDir, 'start', opts.modelPath, err);
+      if (signal.aborted) {
+        // During checking the previous model still belongs to the user.
+        // Never stop it on behalf of a cancelled replacement.
+        if (task.proc && task.proc === child) await stopChild();
+        modelLoadLog(dataDir, 'cancelled', task.info.modelPath, signal.reason);
+        if (task.cancelled) return { ...await status(), cancelled: true, operation: null, starting: false };
+        throw signal.reason;
       }
+      lastError = err.message;
+      modelLoadLog(dataDir, 'start', opts.modelPath, err);
       throw err;
     } finally {
-      starting = null;
+      finish(task);
     }
   }
 
@@ -633,10 +682,15 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
 
   async function runManaged(signal, binPath, args, env, config) {
     signal.throwIfAborted();
+    Object.assign(operation.info, { modelPath: config.modelPath, backend: config.backend });
     const reusePort = child && activeConfig?.port === config.port;
     if (!reusePort) config.port = await checkPort(config.port);
     signal.throwIfAborted();
-    await stopChild();
+    if (child) {
+      operation.info.phase = 'releasing';
+      await stopChild();
+      signal.throwIfAborted();
+    }
     if (reusePort) await checkPort(config.port);
     signal.throwIfAborted();
     const { port, ctx, modelPath } = config;
@@ -647,6 +701,8 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     activeConfig = config;
     const proc = spawn(binPath, args, { env, stdio: ['ignore', 'ignore', 'pipe'] });
     child = proc;
+    operation.proc = proc;
+    operation.info.phase = 'loading';
 
     let stderrTail = '';
     let spawnErr = null;
@@ -682,8 +738,12 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       }
       if (child !== proc) throw new Error('Local model startup was superseded');
       const live = await probeLive(port);
+      signal.throwIfAborted();
       if (child === proc && live?.status === 'ok') {
         snapshots.set(proc, live);
+        // Registration commits this launch. A late cancel must not unload
+        // a model already made available to other chat windows.
+        operation.committed = true;
         ensureProviderRegistered(port, live, ctx);
         return await status();
       }
@@ -693,13 +753,40 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     throw new Error(`Timed out waiting for ${basename(binPath)} on port ${port}\n${stderrTail.trim()}`);
   }
 
+  async function cancel(id) {
+    const task = operation;
+    if (!task || task.info.id !== id || task.info.phase === 'stopping' || task.committed) {
+      throw new Error('この読み込みはすでに終了しています。');
+    }
+    task.info.phase = 'cancelling';
+    task.cancelled = true;
+    task.controller.abort(new Error('Local model startup cancelled.'));
+    await task.done.promise;
+    return { ...await status(), cancelled: true };
+  }
+
   async function stop() {
-    starting?.abort(new Error('Glimmer startup cancelled.'));
-    return stopChild();
+    if (operation) {
+      const task = operation;
+      if (task.info.phase !== 'stopping' && !task.committed) {
+        task.info.phase = 'cancelling';
+        task.controller.abort(new Error('Local model startup cancelled.'));
+      }
+      await task.done.promise;
+      return stop();
+    }
+    if (!child) return status();
+    const task = begin('stopping', activeConfig);
+    try {
+      await stopChild();
+    } finally {
+      finish(task);
+    }
+    return status();
   }
 
   async function stopChild() {
-    if (!child) return await status();
+    if (!child) return;
     const proc = child;
     const previous = baseline;
     child = null;
@@ -729,7 +816,6 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       await Promise.race([exited, new Promise(r => setTimeout(r, 500))]);
     }
     await waitForVramRelease(previous);
-    return await status();
   }
 
   async function updateLoraScale(index, scale) {
@@ -744,5 +830,5 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     return data;
   }
 
-  return { status, start, stop, updateLoraScale, basename };
+  return { status, start, register, cancel, stop, updateLoraScale, basename };
 }

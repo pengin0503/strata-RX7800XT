@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Select } from '../ui';
 import { api } from '../../lib/client';
+import { guiFailureText } from '../../lib/plain-errors';
 import {
   RX7800XT_OPTIMIZED_PRESETS,
   applyOptimizedPreset,
@@ -748,10 +749,9 @@ export const Rx7800XtMixDesktopBar = memo(function Rx7800XtMixDesktopBar({
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      const msg = e instanceof Error ? e.message : String(e);
       setToast({
         kind: 'error',
-        message: `モデル自動検出に失敗しました（API未接続またはエラー）: ${msg}`,
+        message: `モデル自動検出に失敗しました（API未接続またはエラー）。${guiFailureText(e, '接続を確認して再試行してください。')}`,
       });
     } finally {
       if (mountedRef.current) setDiscoveringModels(false);
@@ -788,10 +788,10 @@ export const Rx7800XtMixDesktopBar = memo(function Rx7800XtMixDesktopBar({
         setToast({
           kind: 'error',
           message:
-            registerResp.messageJa ||
-            registerResp.message ||
-            registerResp.error ||
-            'モデルフォルダの登録に失敗しました。',
+            guiFailureText(
+              registerResp.messageJa || registerResp.message || registerResp.error,
+              'モデルフォルダの登録に失敗しました。接続を確認して再試行してください。',
+            ),
         });
         return;
       }
@@ -799,10 +799,9 @@ export const Rx7800XtMixDesktopBar = memo(function Rx7800XtMixDesktopBar({
       await handleDiscoverModels();
     } catch (e) {
       if (!mountedRef.current) return;
-      const msg = e instanceof Error ? e.message : String(e);
       setToast({
         kind: 'error',
-        message: `フォルダ追加に失敗しました: ${msg}`,
+        message: `フォルダ追加に失敗しました。${guiFailureText(e, '接続を確認して再試行してください。')}`,
       });
     } finally {
       if (mountedRef.current) setAddingFolder(false);
@@ -844,10 +843,9 @@ export const Rx7800XtMixDesktopBar = memo(function Rx7800XtMixDesktopBar({
       });
     } catch (e) {
       if (!mountedRef.current) return;
-      const msg = e instanceof Error ? e.message : String(e);
       setToast({
         kind: 'error',
-        message: `ファイル選択に失敗しました: ${msg}`,
+        message: `ファイル選択に失敗しました。${guiFailureText(e, '接続を確認して再試行してください。')}`,
       });
     } finally {
       if (mountedRef.current) setPickingField(null);
@@ -929,10 +927,9 @@ export const Rx7800XtMixDesktopBar = memo(function Rx7800XtMixDesktopBar({
       });
     } catch (e) {
       if (!mountedRef.current) return;
-      const msg = e instanceof Error ? e.message : String(e);
       setToast({
         kind: 'error',
-        message: `GUIジョブの開始に失敗しました: ${msg}`,
+        message: `GUIジョブの開始に失敗しました。${guiFailureText(e, '接続を確認して再試行してください。')}`,
       });
     } finally {
       if (mountedRef.current) setStartingGuiJob(false);
@@ -1037,12 +1034,11 @@ export const Rx7800XtMixDesktopBar = memo(function Rx7800XtMixDesktopBar({
         }
       } catch (e) {
         if (mountedRef.current) {
-          const msg = e instanceof Error ? e.message : String(e);
           setToast({
             kind: 'error',
             message: reload
-              ? `適用・リロードに失敗しました: ${msg}`
-              : `プリセット適用に失敗しました: ${msg}`,
+              ? `適用・リロードに失敗しました。${guiFailureText(e, '接続を確認して再試行してください。')}`
+              : `プリセット適用に失敗しました。${guiFailureText(e, '接続を確認して再試行してください。')}`,
           });
         }
       } finally {

@@ -13,9 +13,12 @@ plus the live one cut by max tokens).
 """
 from __future__ import annotations
 
+import collections
 import json
 import random
 import sys
+import threading
+import types
 import unittest
 import urllib.request
 from pathlib import Path
@@ -281,6 +284,96 @@ class OverHttp(unittest.TestCase):
             with self.subTest(name):
                 a = self.ask( "ok</think>\n\n" + body)
                 self.assertEqual(set(a.values()), {want}, a)
+
+
+class ConversationScopedReasoning(unittest.TestCase):
+    """#11459 / #11656: replay is bound to exact prior turns, principal/chat/tools/system and unambiguous writes."""
+
+    def setUp(self):
+        self.svc = Service.__new__(Service)
+        self.svc.recent_reasoning = collections.OrderedDict()
+        self.svc.reasoning_lock = threading.Lock()
+        self.svc.TURN_REASONING_MAX = 16384
+        self.svc.tok = types.SimpleNamespace(decode=lambda ids: "")
+
+    def test_exact_digest_scope_and_conflict(self):
+        s1 = self.svc._reasoning_scope({}, "keyA", [])
+        s2 = self.svc._reasoning_scope({}, "keyB", [])
+        s3 = self.svc._reasoning_scope({"strata_conversation_id": "c1"}, "keyA", [])
+        self.assertNotEqual(s1, s2)
+        self.assertNotEqual(s1, s3)
+        m = [{"role": "system", "content": "shop"}, {"role": "user", "content": "count"},
+             {"role": "assistant", "content": "42"}]
+        d1 = self.svc._turn_digests(m, s1)
+        d2 = self.svc._turn_digests(m, s2)
+        self.assertNotEqual(d1, d2)
+        # Changing a system/developer instruction changes every later digest.
+        changed = self.svc._turn_digests([{**m[0], "content": "other"}, *m[1:]], s1)
+        self.assertNotEqual(d1, changed)
+        self.svc._remember_reasoning([1, 2], True, "42", [], "plan-one", thread=d1[-2])
+        seen = [{**x} for x in m]
+        self.svc._restore_reasoning(seen, s1)
+        self.assertEqual(seen[-1].get("reasoning_content"), "plan-one")
+        # A different principal or chat never sees the first one's thinking (no global text fallback).
+        for scope in (s2, s3):
+            other = [{**x} for x in m]
+            self.svc._restore_reasoning(other, scope)
+            self.assertNotIn("reasoning_content", other[-1])
+        # Two different hidden replies with the same visible answer become a miss (None), not a pick.
+        self.svc._remember_reasoning([1, 2], True, "42", [], "plan-two", thread=d1[-2])
+        self.assertIsNone(self.svc.recent_reasoning[self.svc._turn_key(d1[-2], "42")])
+        ambiguous = [{**x} for x in m]
+        self.svc._restore_reasoning(ambiguous, s1)
+        self.assertNotIn("reasoning_content", ambiguous[-1])
+
+    def test_eviction_and_preserve_false(self):
+        self.svc.TURN_REASONING_MAX = 1
+        m1 = [{"role": "system", "content": "A"}, {"role": "user", "content": "q"}, {"role": "assistant", "content": "42"}]
+        m2 = [{"role": "system", "content": "B"}, {"role": "user", "content": "q"}, {"role": "assistant", "content": "42"}]
+        self.svc._remember_reasoning([1], True, "42", [], "think-A", thread=self.svc._turn_digests(m1[:-1])[-1])
+        self.svc._remember_reasoning([1], True, "42", [], "think-B", thread=self.svc._turn_digests(m2[:-1])[-1])
+        self.assertEqual(len(self.svc.recent_reasoning), 1)
+        back = [{**x} for x in m1]
+        self.svc._restore_reasoning(back)
+        self.assertNotIn("reasoning_content", back[-1])
+
+        self.svc.TURN_REASONING_MAX = 16384
+        self.svc.recent_reasoning.clear()
+        hist = [{"role": "user", "content": "q1"}, {"role": "assistant", "content": "done1"},
+                {"role": "user", "content": "q2"}]
+        self.svc._remember_reasoning([1, 2], True, "done1", [], "think-q1",
+                                     thread=self.svc._turn_digests(hist[:1])[-1])
+        closed = [{**x} for x in hist]
+        self.svc._restore_reasoning(closed, preserve=False)
+        self.assertNotIn("reasoning_content", closed[1])
+        after_user = [*hist, {"role": "assistant", "content": "done2"}]
+        self.svc._remember_reasoning([1, 2], True, "done2", [], "think-q2",
+                                     thread=self.svc._turn_digests(after_user[:3])[-1])
+        # A closed assistant turn AFTER the last user turn is still restored with preserve=False.
+        self.svc._restore_reasoning(after_user, preserve=False)
+        self.assertNotIn("reasoning_content", after_user[1])
+        self.assertEqual(after_user[3].get("reasoning_content"), "think-q2")
+
+    def test_prepare_wires_scope_and_thread(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=8192), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        msgs = [{"role": "user", "content": "q1"}, {"role": "assistant", "content": "42"}]
+        cancel = threading.Event()
+        principal = "api-key-1"
+        cancel._strata_key = principal
+        req = {"strata_conversation_id": "chat-1"}
+        svc._remember_reasoning([1], True, "42", [], "my-plan",
+                                thread=svc._restore_reasoning(msgs[:1], svc._reasoning_scope(req, principal, [])))
+        msgs[1] = {"role": "assistant", "content": "42"}
+        svc.prepare(msgs, [], {}, req=req, cancel=cancel)
+        self.assertEqual(msgs[1].get("reasoning_content"), "my-plan")
+        self.assertEqual(cancel._strata_thread, svc._turn_digests(msgs, cancel._strata_reasoning_scope)[-1])
+        # A different key/chat with the same visible answer must not receive "my-plan".
+        other = threading.Event()
+        other._strata_key = "api-key-2"
+        msgs2 = [{"role": "user", "content": "q1"}, {"role": "assistant", "content": "42"}]
+        svc.prepare(msgs2, [], {}, req=req, cancel=other)
+        self.assertNotIn("reasoning_content", msgs2[1])
 
 
 if __name__ == "__main__":

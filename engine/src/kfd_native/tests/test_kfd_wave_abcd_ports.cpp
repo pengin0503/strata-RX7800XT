@@ -3525,6 +3525,33 @@ void test_fast_sse_host_path() {
     KFD_CHECK(slow_wire.ends_with("data: [DONE]\n\n"));
 }
 
+// 45b2. Direct HTTP JSON response framing matches the previous stream format
+// and reports the exact body byte length for UTF-8 and large payloads.
+void test_http_json_response_format() {
+    KFD_CHECK(http_serve::format_http_json_response(
+        200, "OK", "{\"ok\":true}") ==
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/json; charset=utf-8\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        "Content-Length: 11\r\n"
+        "Connection: close\r\n\r\n"
+        "{\"ok\":true}");
+    const std::string body = "{\"t\":\"日本語🚀\",\"pad\":\"" + std::string(4096u, 'x') + "\"}";
+    const std::string wire = http_serve::format_http_json_response(413, "Payload Too Large", body);
+    KFD_CHECK(wire.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
+    const std::string len = "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    KFD_CHECK(wire.find(len) != std::string::npos);
+    const size_t sep = wire.find("\r\n\r\n");
+    KFD_CHECK(sep != std::string::npos);
+    KFD_CHECK(wire.substr(sep + 4u) == body);
+    KFD_CHECK(http_serve::format_text_completion_json("id", "m", body, "stop",
+        strata::glimmer::serve_sse::StreamMetrics{}, false) ==
+        http_serve::format_text_completion_json("id", "m", body, "stop",
+        strata::glimmer::serve_sse::StreamMetrics{}, true));
+}
+
 // 45c. Model-independent GGUF load path: memory-backed GgufCursor, mapped
 // weight-map inspection and tokenizer load produce identical metadata/IDs to
 // the legacy file path (STRATA_KFD_GGUF_MMAP_PARSE=1, default OFF).
@@ -5217,7 +5244,9 @@ void test_stage_copy_rows() {
     }
     // Copying below the threaded size threshold stays on the raw row loop.
     std::vector<uint8_t> tiny(8u * kStride, 0x55u);
-    std::vector<uint8_t> tiny_out(8u * kRowBytes + 64u, 0x66u);
+    // align64() can advance up to 80 bytes from data()+32; keep that much
+    // guard space after the copied rows so the test buffer stays in bounds.
+    std::vector<uint8_t> tiny_out(8u * kRowBytes + 128u, 0x66u);
     uint8_t* tiny_dst = align64(tiny_out.data() + 32u);
     stage_copy_rows(tiny_dst, tiny.data(), 8u, kRowBytes, kStride, true, 4u);
     for (size_t r = 0u; r < 8u; ++r) {
@@ -5511,6 +5540,7 @@ int main() {
     test_port45_async_sse_writer();
     test_kfd_http_serve_tune_helpers();
     test_fast_sse_host_path();
+    test_http_json_response_format();
     test_gguf_memory_load_path();
     test_tokenizer_flat_vocab_hash();
     test_tokenizer_flat_merge_ranks();

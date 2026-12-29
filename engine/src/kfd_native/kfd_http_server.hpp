@@ -397,17 +397,27 @@ std::string stream_sse_response(
     return finish;
 }
 
+inline std::string format_http_json_response(int code, const char* status_text,
+                                              std::string_view body) {
+    std::string out;
+    out.reserve(body.size() + 224U);
+    out += "HTTP/1.1 ";
+    out += std::to_string(code);
+    out += ' ';
+    out += status_text;
+    out += "\r\nContent-Type: application/json; charset=utf-8\r\n"
+           "Access-Control-Allow-Origin: *\r\n"
+           "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+           "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+           "Content-Length: ";
+    out += std::to_string(body.size());
+    out += "\r\nConnection: close\r\n\r\n";
+    out += body;
+    return out;
+}
+
 inline void send_json(int fd, int code, const char* status_text, std::string_view body) {
-    std::ostringstream oss;
-    oss << "HTTP/1.1 " << code << " " << status_text << "\r\n"
-        << "Content-Type: application/json; charset=utf-8\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
-        << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-        << "Content-Length: " << body.size() << "\r\n"
-        << "Connection: close\r\n\r\n"
-        << body;
-    (void)send_all(fd, oss.str());
+    (void)send_all(fd, format_http_json_response(code, status_text, body));
 }
 
 inline std::string format_chat_completion_json(
@@ -421,8 +431,6 @@ inline std::string format_text_completion_json(
     std::string_view id, std::string_view model, std::string_view text,
     std::string_view finish_reason, const serve_sse::StreamMetrics& m,
     bool fast_sse = false) {
-    std::ostringstream oss;
-    oss.imbue(std::locale::classic());
     if (fast_sse) {
         std::string out;
         out.reserve(id.size() + model.size() + text.size() + finish_reason.size() + 320U);
@@ -441,15 +449,22 @@ inline std::string format_text_completion_json(
         out += "}";
         return out;
     }
-    oss << "{\"id\":\"" << serve_sse::json_escape(id) << "\","
-        << "\"object\":\"text_completion\","
-        << "\"created\":1766188800,"
-        << "\"model\":\"" << serve_sse::json_escape(model) << "\","
-        << "\"choices\":[{\"index\":0,\"text\":\"" << serve_sse::json_escape(text)
-        << "\",\"finish_reason\":\"" << serve_sse::json_escape(finish_reason) << "\"}],"
-        << "\"usage\":" << serve_sse::format_usage_json(m) << ","
-        << "\"timings\":" << serve_sse::format_timings_json(m) << "}";
-    return oss.str();
+    std::string out;
+    out.reserve(id.size() + model.size() + text.size() + finish_reason.size() + 320U);
+    out += "{\"id\":\"";
+    out += serve_sse::json_escape(id);
+    out += "\",\"object\":\"text_completion\",\"created\":1766188800,\"model\":\"";
+    out += serve_sse::json_escape(model);
+    out += "\",\"choices\":[{\"index\":0,\"text\":\"";
+    out += serve_sse::json_escape(text);
+    out += "\",\"finish_reason\":\"";
+    out += serve_sse::json_escape(finish_reason);
+    out += "\"}],\"usage\":";
+    out += serve_sse::format_usage_json(m);
+    out += ",\"timings\":";
+    out += serve_sse::format_timings_json(m);
+    out += "}";
+    return out;
 }
 
 struct ServerCallbacks {

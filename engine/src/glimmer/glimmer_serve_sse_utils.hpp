@@ -100,37 +100,10 @@ inline std::string utf8_sanitize(std::string_view s) {
   return out;
 }
 
-inline std::string json_escape(std::string_view s) {
-  const std::string clean = utf8_sanitize(s);
-  std::string out;
-  out.reserve(clean.size() + 16U);
-  for (unsigned char ch : clean) {
-    switch (ch) {
-      case '"':  out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\b': out += "\\b"; break;
-      case '\f': out += "\\f"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (ch < 0x20U) {
-          static constexpr char kHex[] = "0123456789abcdef";
-          out += "\\u00";
-          out.push_back(kHex[(ch >> 4U) & 0x0FU]);
-          out.push_back(kHex[ch & 0x0FU]);
-        } else {
-          out.push_back(static_cast<char>(ch));
-        }
-        break;
-    }
-  }
-  return out;
-}
-
-// Single-pass equivalent of json_escape() that appends directly into `out`.
-// Default-OFF callers opt in via STRATA_KFD_FAST_SSE=1; output bytes match
-// json_escape() exactly for valid and malformed UTF-8.
+// Single-pass JSON string escaping directly into `out`. Valid and malformed
+// UTF-8 produce exactly the same bytes as utf8_sanitize() followed by escaping.
+// Default-OFF callers opt in via STRATA_KFD_FAST_SSE=1 to skip the temporary
+// string that json_escape() returns.
 inline void append_json_escaped(std::string& out, std::string_view s) {
   out.reserve(out.size() + s.size() + 16U);
   size_t i = 0U;
@@ -190,6 +163,12 @@ inline void append_json_escaped(std::string& out, std::string_view s) {
     out += "\xEF\xBF\xBD";
     ++i;
   }
+}
+
+inline std::string json_escape(std::string_view s) {
+  std::string out;
+  append_json_escaped(out, s);
+  return out;
 }
 
 inline bool is_json_ws(char c) noexcept {
@@ -712,17 +691,23 @@ inline std::string format_non_stream_completion(
     out += "}";
     return out;
   }
-  std::ostringstream oss;
-  oss.imbue(std::locale::classic());
-  oss << "{\"id\":\"" << json_escape(cid)
-      << "\",\"object\":\"chat.completion\""
-      << ",\"model\":\"" << json_escape(model) << "\""
-      << ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
-      << json_escape(content) << "\"},\"finish_reason\":\""
-      << json_escape(finish_reason) << "\"}]"
-      << ",\"usage\":" << format_usage_json(m)
-      << ",\"timings\":" << format_timings_json(m) << "}";
-  return oss.str();
+  std::string out;
+  out.reserve(cid.size() + model.size() + content.size() + finish_reason.size() + 384U);
+  out += "{\"id\":\"";
+  out += json_escape(cid);
+  out += "\",\"object\":\"chat.completion\",\"model\":\"";
+  out += json_escape(model);
+  out += "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
+  out += json_escape(content);
+  out += "\"},\"finish_reason\":\"";
+  out += json_escape(finish_reason);
+  out += "\"}]";
+  out += ",\"usage\":";
+  out += format_usage_json(m);
+  out += ",\"timings\":";
+  out += format_timings_json(m);
+  out += "}";
+  return out;
 }
 
 #if !defined(_WIN32)

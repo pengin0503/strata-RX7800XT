@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { tr } from '../lib/i18n';
 import { Btn, Icon } from './ui';
 import { nativeAction, type NativeState } from '../lib/native';
+import { guiFailureText } from '../lib/plain-errors';
 
 /** Strata Control's last check found a newer engine than the one installed: its numbers come from the
  *  check kept on this PC (`update_available` of `strata components engine`), so showing the card reads no network. After an app or Control update this is how a
@@ -23,7 +24,7 @@ export function EngineUpdateCard({ native, busy }: { native: NativeState | null 
     try {
       await nativeAction('operations', { kind: 'update-engine' });
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(guiFailureText(e, tr("The engine could not be updated. Try again in a moment.")));
     } finally {
       setPending(false);
     }

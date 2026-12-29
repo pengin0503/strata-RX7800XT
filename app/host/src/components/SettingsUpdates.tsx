@@ -12,6 +12,7 @@ import { currentUpdateFailure, jobErrorText, updateFinishedAfter } from '../lib/
 import { appVersionLabel, releaseVersionBadge } from '../lib/app-version';
 import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions, useLastUpdateCheck } from '../lib/update-check';
 import { shownEngineVersion } from '../lib/engine-version';
+import { guiFailureText, plainFailureText } from '../lib/plain-errors';
 /** A check from an earlier day shows its date too, because the result is kept between visits. */
 function checkedLabel(at: string) {
     const when = new Date(at);
@@ -64,7 +65,7 @@ export function SettingsUpdates() {
         }
         catch (e) {
             if (mountedRef.current)
-                setError(e instanceof Error ? e.message : String(e));
+                setError(guiFailureText(e, tr('The update could not be started. Try again in a moment.')));
         }
         finally {
             operatingRef.current = false;
@@ -86,7 +87,7 @@ export function SettingsUpdates() {
         }
         catch (e) {
             if (!controller.signal.aborted && mountedRef.current)
-                setError(e instanceof Error ? e.message : 'Could not check for updates.');
+                setError(guiFailureText(e, tr('Could not check for updates.')));
         }
         finally {
             if (!controller.signal.aborted && mountedRef.current)
@@ -105,14 +106,14 @@ export function SettingsUpdates() {
     const rawFailureText = failure ? jobErrorText(failure, native?.jobs ?? []) : '';
     const failureText = /^A model is running, so nothing was changed\. Unload the model in Models, then press Update (?:Strata|engine) in Settings\.$/.test(rawFailureText)
         ? 'A model is running. Unload it in Models first, then try again.'
-        : rawFailureText;
+        : plainFailureText(rawFailureText).message || tr('The update could not be finished. Try again in a moment.');
     return <>
     <div className="settings-versions" aria-busy={checking}>
       {tr(versionRow('Strata', appVersion, result?.strata))}
       {tr(versionRow('Engine', native?.available ? (native.installed?.engine?.version ?? 'Not installed') : shownEngineVersion(native, engineVersion), result?.engine))}
       <div className="settings-update-actions"><Btn size="sm" icon="refresh" disabled={checking} className={checking ? 'settings-update-checking' : undefined} onClick={() => void check()}>{tr(checking ? 'Checking…' : error || result?.strata?.status === 'error' ? 'Try again' : result ? 'Check again' : 'Check for updates')}</Btn></div>
-      <div className="settings-update-inline" role="status" aria-live="polite">{tr(checking ? 'Checking for new versions…' : error ? <span className="inline-error">{tr(error)}</span> : result ? <><span className="sr-only">{tr(result.strata?.message ?? '')} {tr(result.engine?.message ?? '')} </span>{tr("Checked at ")}{tr(checkedLabel(result.checkedAt ?? ''))}</> : null)}</div>
-      {tr(failure ? <div role="alert" key={failure.id} className="settings-update-notice"><Icon name="info" size={14}/><span>{tr(failureText)}</span></div> : null)}
+      <div className="settings-update-inline" role="status" aria-live="polite">{tr(checking ? 'Checking for new versions…' : error ? <span className="inline-error">{error}</span> : result ? <><span className="sr-only">{tr(result.strata?.message ?? '')} {tr(result.engine?.message ?? '')} </span>{tr("Checked at ")}{tr(checkedLabel(result.checkedAt ?? ''))}</> : null)}</div>
+      {tr(failure ? <div role="alert" key={failure.id} className="settings-update-notice"><Icon name="info" size={14}/><span>{tr(failureText)}</span>{rawFailureText && rawFailureText !== failureText ? <details className="native-settings-diagnostic"><summary className="small">{tr("Details")}</summary><p className="small muted">{rawFailureText}</p></details> : null}</div> : null)}
     </div>
     {tr(active ? <NativeProgress job={active}/> : null)}
     <EngineUpdateDialog open={confirm === 'update-engine' && withModel} onClose={() => setConfirm('')}/>

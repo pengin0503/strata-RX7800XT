@@ -1147,12 +1147,6 @@ def _config_component_id(source) -> str:
     return ec.COMPONENT_ID
 
 
-def _is_shape_engine_config(source) -> bool:
-    """True when a saved run config targets a shape engine (Hy4-Flash, Inkling-2-Mini, or another `component:strata-<shape>`):
-    updating the general `strata-engine` must never pass Hy4 (`--engram`) or Inkling (`--dspark`) flags to `strata` (#6589, #6623)."""
-    return _config_component_id(source) != ec.COMPONENT_ID
-
-
 def discover_run_config(environ=None, *, component_id: str = ec.COMPONENT_ID) -> Path | None:
     """A saved model's run config for the test start: the one a saved profile uses if its files are all present, otherwise any
     installed model whose files are present and match `component_id`. DeepSeek models and configs belonging to another engine

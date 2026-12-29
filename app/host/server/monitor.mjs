@@ -381,20 +381,6 @@ export function setContext(parts) {
   state.context.pct = clamp((state.context.usedTokens / Math.max(state.context.maxTokens, 1)) * 100, 0, 100);
 }
 
-export function resetContext() {
-  state.context.usedTokens = 0;
-  state.context.pct = 0;
-  state.contextParts = { system: 0, tools: 0, messages: 0 };
-}
-
-export function setExpertCache(used, total = 64) {
-  const u = Number(used), t = Number(total);
-  state.expertCache = {
-    used: Number.isFinite(u) && u >= 0 ? u : 0,
-    total: Number.isFinite(t) && t > 0 ? t : 64,
-  };
-}
-
 export async function setModel(id) {
   state.variantId = id;
   if (!id) {
@@ -412,15 +398,6 @@ export async function setModel(id) {
   if (Number.isFinite(vram) && vram > 0) state.hardware.vramTotalGb = Math.round(vram);
   const ram = Number(hw?.memory?.totalGb);
   if (Number.isFinite(ram) && ram > 0) state.hardware.ramTotalGb = Math.round(ram);
-}
-
-export async function beginLoading(id) {
-  state.variantId = id;
-  state.phase = 'loading';
-  state.phaseLabel = 'Loading model into memory';
-  state.prompt = { done: 0, total: 0, pct: 0 };
-  state.queue.waiting = 0;
-  emitMonitor();
 }
 
 export function beginReading(tokens, id) {
@@ -494,8 +471,4 @@ export function record(metrics = {}) {
 export function queueWaiting(n) {
   const num = Number(n);
   state.queue.waiting = Number.isFinite(num) && num >= 0 ? Math.trunc(num) : 0;
-}
-
-export function currentOutputTps() {
-  return state.target.outputTps;
 }

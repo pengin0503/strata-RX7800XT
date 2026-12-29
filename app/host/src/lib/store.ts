@@ -17,6 +17,7 @@ import { applyStatusFrame, clearStatus } from './live-status';
 import { approvalNeeded, questionAsked, workFinished } from './attention';
 import { applyGoalFrame } from './goal';
 import { tidyAnswer } from './answer-text';
+import { markdownFilename, parseMarkdownConversation } from './markdown-import';
 import { appendText, mergeDeliverable, readDeliverable, readGroup, readSkills, upsertGroup } from './deliverables';
 import { applyPlanFrame, applyQueueFrame, queueMessage } from './plan';
 import { timeSkipPrompt } from './time-skip';
@@ -102,7 +103,6 @@ export type { AppState, ChatDefaults, Prefs, Toast };
 
 const CTRL_CHARS_RE = /[\x00-\x1f]/g;
 const CURRENCY_CODE_RE = /^[A-Za-z]{3}$/;
-const SAFE_FILENAME_RE = /[<>:"/\\|?*\x00-\x1f]/g;
 
 const PREFS_DEFAULTS: Prefs = {
   language: 'en',
@@ -250,7 +250,11 @@ function markTurn(sessionId: string, turn: LiveTurn | null, expected?: LiveTurn)
   } else if (!expected || liveTurns.get(sessionId) === expected) {
     liveTurns.delete(sessionId);
   }
-  set({ streaming: !!state.activeSession && liveTurns.has(state.activeSession), liveChats: liveTurns.size });
+  const localLiveChats = [...liveTurns.keys()].filter(id => {
+    const sess = state.sessions.find(s => s.id === id);
+    return !sess?.preferences?.remoteModel && !sess?.messages?.at(-1)?.remoteModel;
+  }).length;
+  set({ streaming: !!state.activeSession && liveTurns.has(state.activeSession), liveChats: liveTurns.size, localLiveChats });
   if (typeof document !== 'undefined') {
     document.documentElement.dataset.streaming = liveTurns.size ? 'true' : 'false';
   }
@@ -350,12 +354,13 @@ export function setHideFailedTools(hideFailedTools: boolean) {
 const core: StoreCore = { getState, set, liveTurns, markTurn, savePrefs, applyPrefs, fixSession };
 
 export function lifecycleStatus(s = state) {
-  return lifecyclePolicy({ connected: s.connection === 'live', streaming: !!s.streaming || s.liveChats > 0, stats: s.serving?.stats, busy: s.busy });
+  const localStreaming = s.localLiveChats > 0 || (!!s.streaming && !s.remoteModel);
+  return lifecyclePolicy({ connected: s.connection === 'live', streaming: localStreaming, stats: s.serving?.stats, busy: s.busy });
 }
 
 export function useLifecycle() {
   const connected = useStore(s => s.connection === 'live');
-  const streaming = useStore(s => !!s.streaming || s.liveChats > 0);
+  const streaming = useStore(s => s.localLiveChats > 0 || (!!s.streaming && !s.remoteModel));
   const stats = useStore(s => s.serving?.stats);
   const busy = useStore(s => s.busy);
   return lifecyclePolicy({ connected, streaming, stats, busy });
@@ -619,9 +624,7 @@ export function exportConversation() {
   if (!session) return;
   const text = '# ' + session.title + '\n\n' + session.messages.map(m => '## ' + m.role + '\n\n' + (m.role === 'assistant' ? tidyAnswer(m.content) : m.content)).join('\n\n');
   const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown' }));
-  const rawSafeName = session.title.replace(SAFE_FILENAME_RE, '').trim().slice(0, 60);
-  const safeName = !rawSafeName || rawSafeName === '.' || rawSafeName === '..' ? 'conversation' : rawSafeName;
-  const a = document.createElement('a'); a.href = url; a.download = safeName + '.md'; a.style.display = 'none';
+  const a = document.createElement('a'); a.href = url; a.download = markdownFilename(session.title); a.style.display = 'none';
   try {
     document.body.append(a);
     a.click();
@@ -629,6 +632,25 @@ export function exportConversation() {
     a.remove();
     setTimeout(() => { try { URL.revokeObjectURL(url); } catch { } }, 1000);
   }
+}
+
+/** Import a Strata Markdown conversation as a new local chat (upstream v0.2.45 Web UI R4). */
+export function importMarkdownConversation(text: string): string | null {
+  const parsed = parseMarkdownConversation(text);
+  if (!parsed) {
+    pushToast('error', tr('Could not import Markdown'), tr('No conversation messages were found in that file.'));
+    return null;
+  }
+  const session = newSession();
+  const now = new Date().toISOString();
+  const messages = parsed.messages.map((m, i) => ({
+    id: uid('m'), role: m.role, content: m.content,
+    at: new Date(Date.parse(now) - (parsed.messages.length - i) * 1000).toISOString(),
+  }));
+  patchSession(session.id, s => ({ ...s, title: parsed.title, defaultTitle: false, updatedAt: now, messages }));
+  go('chat', session.id);
+  pushToast('success', tr('Conversation imported'), tr('{0} messages imported from Markdown.', [String(messages.length)]));
+  return session.id;
 }
 
 /* --------------------------------------------------------------- streaming */
@@ -1004,4 +1026,3 @@ if (typeof matchMedia === 'function') {
   if (typeof mq?.addEventListener === 'function') mq.addEventListener('change', onScheme);
   else mq?.addListener?.(onScheme);
 }
-

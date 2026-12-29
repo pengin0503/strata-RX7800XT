@@ -3,7 +3,7 @@ import { bindingFor, bindingEqual, eventBinding, type Binding } from './shortcut
 import type { IconName } from '../components/ui';
 import type { Route } from './router';
 import {
-  exportConversation, getState, go, newSession, pushToast,
+  exportConversation, getState, go, importMarkdownConversation, newSession, pushToast,
   selectSession,
   restartEngine, setFocus, setNavOpen, setPalette, setShortcuts, setTheme,
   toggleFocus, toggleRail, unloadModel,
@@ -51,6 +51,20 @@ export const APP_COMMANDS: AppCommand[] = [
   { id: 'monitor', label: 'Open Monitor', group: 'Engine', key: 'm', shift: true, icon: 'activity', palette: false, run: () => go('monitor') },
   { id: 'focus', label: 'Focus on the conversation', group: 'Session', key: 'f', shift: true, icon: 'chat', run: () => { go('chat', getState().activeSession ?? undefined); toggleFocus(); } },
   { id: 'export', label: 'Export conversation', hint: 'Download the active conversation as Markdown', keywords: 'save download markdown', group: 'Session', icon: 'download', slash: ['export'], available: () => getState().sessions.some(s => s.id === getState().activeSession && s.messages.length > 0), unavailable: 'Open a conversation with messages first.', run: () => exportConversation() },
+  { id: 'import-md', label: 'Import conversation from Markdown', hint: 'Open a .md conversation exported by Strata', keywords: 'import markdown md file chat', group: 'Session', icon: 'new-chat', slash: ['import', 'import-md'], run: () => {
+    if (typeof document === 'undefined') return;
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.md,.markdown,text/markdown,text/plain';
+    input.style.display = 'none';
+    input.addEventListener('change', () => {
+      const file = input.files?.[0];
+      if (file) void file.text().then(text => importMarkdownConversation(text)).catch(() => undefined);
+      input.remove();
+    });
+    document.body.append(input);
+    input.click();
+  } },
   { id: 'setup', label: 'Run setup', hint: 'Check computer, pick a version and load', keywords: 'wizard onboarding install resume', group: 'Engine', icon: 'bolt', slash: ['setup'], run: () => go('setup') },
 ];
 

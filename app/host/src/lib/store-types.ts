@@ -120,6 +120,8 @@ export interface AppState {
   agentAsks: Record<string, AgentAsk[]>;
   /** Chats with a turn in flight. `streaming` is about the open chat; this is about all of them. */
   liveChats: number;
+  /** Local (non-remote-model) chats with a turn in flight: remote/cloud turns must not block local model loads. */
+  localLiveChats: number;
   toasts: Toast[];
   /** Files the model has been granted read access to, and when. */
   touchedPaths: Record<string, string>;
@@ -440,6 +442,7 @@ export function createInitialAppState(
     activeSession: null,
     streaming: false,
     liveChats: 0,
+    localLiveChats: 0,
     toasts: [],
     touchedPaths: (() => {
       try {

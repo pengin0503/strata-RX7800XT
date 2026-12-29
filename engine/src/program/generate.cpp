@@ -23889,6 +23889,7 @@ int main(int argc, char** argv) {
             int tr_k = 0, tr_match = 0;
             std::vector<int32_t> sbuf((size_t) S, 0);
             if (lookup_enabled) sfx.set_prompt(ids);
+            if (lookup_enabled) policy.reset_lookup_ema();   // per-request lookup acceptance EMAs start fresh (D3/#8501)
             if (o.lookup_chain > 0) {
                 extra_sources_reset();
                 extra_sources_append(sfx.history().data(), sfx.size());

@@ -104,6 +104,26 @@ int main() {
         check(!p.choose(4, 5, 4).lookup, "D3: the declined counter resets after the re-probe");
     }
     {
+        // reset_lookup_ema clears per-request lookup/chain acceptance EMAs without disturbing measured costs or MTP stats.
+        DraftPolicy p(8);
+        const double q_prior = p.lookup_rate(20);
+        const double c_prior = p.chain_rate(20);
+        for (int i = 0; i < 40; ++i) {
+            p.observe(true, 8, 0, 20, 7.0);
+            p.observe_chain(4, 4, 3, 20, 9.0);
+            p.observe(false, 4, 2, 0, 5.0);
+        }
+        const double cost8_before = p.cost_ms(8);
+        const double cost4_before = p.cost_ms(4);
+        check(p.lookup_rate(20) < q_prior * 0.5, "reset_lookup_ema: poisoned lookup rate drops sharply");
+        check(p.chain_rate(20) < c_prior * 0.5, "reset_lookup_ema: poisoned chain rate drops sharply");
+        p.reset_lookup_ema();
+        check(std::fabs(p.lookup_rate(20) - q_prior) < 1e-12, "reset_lookup_ema: lookup rate restores prior");
+        check(std::fabs(p.chain_rate(20) - c_prior) < 1e-12, "reset_lookup_ema: chain rate restores prior");
+        check(std::fabs(p.cost_ms(8) - cost8_before) < 1e-12 && std::fabs(p.cost_ms(4) - cost4_before) < 1e-12,
+              "reset_lookup_ema: measured round costs preserved");
+    }
+    {
         DraftPolicy p(6);
         for (int i = 0; i < 50; ++i) p.observe(false, 4, 3, 0, cost(4));      // a near-perfect MTP, only size 4 seen
         const DraftPolicy::Pick k = p.choose(4, 5, 40);

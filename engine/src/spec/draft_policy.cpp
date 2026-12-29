@@ -1001,6 +1001,13 @@ void DraftPolicy::reset_learning() {
     forced_.fill(0);
 }
 
+void DraftPolicy::reset_lookup_ema() {
+    ok_.fill(0.0);
+    bad_.fill(0.0);
+    cok_.fill(0.0);
+    cbad_.fill(0.0);
+}
+
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
     // Capture/prefill-contended batch rounds have no reliable per-slot cost.
     // They still spend one lookup probe; do not record a zero-millisecond cost.

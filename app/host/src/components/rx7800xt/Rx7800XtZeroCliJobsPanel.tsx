@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Btn, Panel, PanelHead, Pill } from '../ui';
+import { guiFailureText } from '../../lib/plain-errors';
 
 export type ZeroCliJobType =
   | 'apply_patch_gz'
@@ -418,8 +419,7 @@ export const Rx7800XtZeroCliJobsPanel = memo(function Rx7800XtZeroCliJobsPanel({
         return nextJobs;
       } catch (err) {
         if (!mountedRef.current || signal?.aborted || ticket !== fetchTicketRef.current) return null;
-        const msg = err instanceof Error ? err.message : String(err);
-        setError((prev) => prev ?? `ジョブ一覧の取得に失敗しました: ${msg}`);
+        setError((prev) => prev ?? `ジョブ一覧の取得に失敗しました。${guiFailureText(err, '接続を確認して再試行してください。')}`);
         return null;
       } finally {
         if (mountedRef.current && !signal?.aborted && ticket === fetchTicketRef.current) {
@@ -496,8 +496,7 @@ export const Rx7800XtZeroCliJobsPanel = memo(function Rx7800XtZeroCliJobsPanel({
         await fetchJobs();
       } catch (err) {
         if (!mountedRef.current) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        setError(`${label} の開始に失敗しました: ${msg}`);
+        setError(`${label} の開始に失敗しました。${guiFailureText(err, '接続を確認して再試行してください。')}`);
       } finally {
         busyRef.current = false;
         if (mountedRef.current) setBusyAction(null);
@@ -546,9 +545,9 @@ export const Rx7800XtZeroCliJobsPanel = memo(function Rx7800XtZeroCliJobsPanel({
       if (inspected?.ok === false || inspected?.valid === false) {
         const reason =
           typeof inspected.error === 'string' && inspected.error.trim().length > 0
-            ? inspected.error.trim()
-            : 'パッチ形式または整合性チェックに失敗しました';
-        setError(`パッチ検証に失敗しました: ${reason}`);
+            ? guiFailureText(inspected.error, 'パッチ形式または整合性チェックに失敗しました。')
+            : 'パッチ形式または整合性チェックに失敗しました。';
+        setError(`パッチ検証に失敗しました。${reason}`);
         setNotice(null);
         return;
       }
@@ -581,8 +580,7 @@ export const Rx7800XtZeroCliJobsPanel = memo(function Rx7800XtZeroCliJobsPanel({
       await fetchJobs();
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      setError(`パッチ適用処理に失敗しました: ${msg}`);
+      setError(`パッチ適用処理に失敗しました。${guiFailureText(err, '接続を確認して再試行してください。')}`);
       setNotice(null);
     } finally {
       busyRef.current = false;
@@ -605,8 +603,7 @@ export const Rx7800XtZeroCliJobsPanel = memo(function Rx7800XtZeroCliJobsPanel({
         await fetchJobs();
       } catch (err) {
         if (!mountedRef.current) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        setError(`ジョブの中止に失敗しました (ID: ${jobId}): ${msg}`);
+        setError(`ジョブの中止に失敗しました (ID: ${jobId})。${guiFailureText(err, '接続を確認して再試行してください。')}`);
       } finally {
         if (mountedRef.current) setCancellingId(null);
       }

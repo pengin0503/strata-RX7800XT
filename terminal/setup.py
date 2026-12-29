@@ -135,6 +135,17 @@ def hf_endpoint() -> str:
     return (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or HF_DEFAULT
 
 
+HF_MIRROR_DEFAULT = "https://hf-mirror.com"
+
+
+def hf_rehost(url: str) -> str:
+    """A huggingface.co URL on the hf_endpoint() host (#8039, #8041: a mirror in HF_ENDPOINT); any other URL as it is."""
+    ep = hf_endpoint()
+    if ep == HF_DEFAULT or not url.startswith(HF_DEFAULT + "/"):
+        return url
+    return ep + url[len(HF_DEFAULT):]
+
+
 def hf(repo: str) -> str:
     """The download folder of a Hugging Face repository at its pinned revision."""
     return f"{hf_endpoint()}/{repo}/resolve/{HF_REVISIONS[repo]}/"
@@ -268,6 +279,72 @@ def ms_meta(repo: str, path: str):
         except (OSError, ValueError, KeyError, TypeError):
             return None
     return _ms_files[repo].get(path)
+
+
+def failover_enabled() -> bool:
+    """STRATA_DL_FAILOVER=1: opt-in unified mirror failover (#11924); default OFF, zero behavior change."""
+    return (os.environ.get("STRATA_DL_FAILOVER") or "").strip() == "1"
+
+
+def _canonical_hf_url(url: str) -> str | None:
+    """Recover canonical `https://huggingface.co/<repo>/resolve/<rev>/<path>` from an HF, hf-mirror, or HF_ENDPOINT URL."""
+    if not isinstance(url, str):
+        return None
+    if url.startswith(HF_DEFAULT + "/"):
+        return url if HF_FILE.match(url) else None
+    for host in (hf_endpoint(), HF_MIRROR_DEFAULT):
+        if host != HF_DEFAULT and url.startswith(host + "/"):
+            cand = HF_DEFAULT + url[len(host):]
+            return cand if HF_FILE.match(cand) else None
+    return None
+
+
+def _is_failover_error(exc: BaseException) -> bool:
+    """True when `exc` represents a host/network/mirror problem worth failing over to the next mirror."""
+    if isinstance(exc, (netpolicy.NetFailure, TimeoutError, ConnectionError, http.client.HTTPException)):
+        return True
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (408, 429, 500, 502, 503, 504)
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, BaseException):
+            return netpolicy.kind(reason) in ("offline", "no_answer", "retry")
+        return "timed out" in str(reason).lower()
+    msg = str(exc).lower()
+    return "html challenge" in msg or "html page" in msg or "redirected to unreachable host" in msg
+
+
+def _model_download_candidates(orig_url: str, *, pin_here=None, expect=None) -> list[tuple[str, tuple | None]]:
+    """Ordered `[(url, ms_tuple_or_None), ...]` honoring `STRATA_SOURCE`, `HF_ENDPOINT`, and automatic fallback
+    (`huggingface.co` <-> `modelscope.cn` <-> `hf-mirror.com`) for real HuggingFace file URLs only."""
+    canon_hf = _canonical_hf_url(orig_url)
+    if canon_hf is None:
+        return [(orig_url, None)]
+    ms_mode = model_source() == "modelscope"
+    explicit_hf = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
+    ms = ms_file(canon_hf)
+    rehosted = hf_rehost(canon_hf)
+    hm_url = HF_MIRROR_DEFAULT + canon_hf[len(HF_DEFAULT):]
+    me = (ms_url(*ms), ms) if ms is not None else None
+
+    def _append(out, entry):
+        if entry is not None and all(u != entry[0] for u, _ in out):
+            out.append(entry)
+
+    if ms_mode:
+        out = []
+        _append(out, me)
+        _append(out, (rehosted, None))
+        if not explicit_hf:
+            _append(out, (hm_url, None))
+        _append(out, (canon_hf, None))
+        return out
+    out = [(rehosted, None)]
+    _append(out, me)
+    _append(out, (hm_url, None))
+    if explicit_hf:
+        _append(out, (canon_hf, None))
+    return out
 
 
 HF = hf("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF")
@@ -3163,18 +3240,29 @@ def _save_pieces(part: Path, total: int, done: set) -> bool:
         return False
 
 
-def _claim_part(part: Path, url: str, etag: str | None = None):
+def _claim_part(part: Path, url: str, etag: str | None = None, mirrors: tuple = ()):
     """Record where a .part's bytes come from (<name>.part.src: the address asked, and the file's ETag when the server
     names one).  A .part written from another address (the other mirror, another revision) or from another version of
     the file is dropped with its piece list: two sources are not mixed inside one file, even when they should hold the
-    same bytes.  A .part from an older setup has no record and is kept as before."""
+    same bytes.  `mirrors`: other addresses known to hold the SAME pinned bytes, so a .part from one of them is
+    continued from another.  A .part from an older setup has no record and is kept as before."""
     src = part.with_name(part.name + ".src")
     try:
         old = json.loads(src.read_text(encoding="utf-8")) if src.is_file() else None
     except (OSError, ValueError):
         old = {}
     if old is not None:
-        same = isinstance(old, dict) and old.get("url") == url and not (old.get("etag") and etag and old.get("etag") != etag)
+        old_url = old.get("url") if isinstance(old, dict) else None
+        if old_url == url:
+            same = not (old.get("etag") and etag and old.get("etag") != etag)
+        else:
+            same = bool(old_url) and old_url in mirrors and url in mirrors
+            if same:
+                old = dict(old, url=url, etag=None)
+                try:
+                    src.write_text(json.dumps({"url": url, "etag": etag}, allow_nan=False), encoding="utf-8")
+                except OSError:
+                    pass
         if not same:
             part.unlink(missing_ok=True)
             part.with_name(part.name + ".chunks").unlink(missing_ok=True)
@@ -3699,9 +3787,11 @@ def range_total(url: str) -> int:
         return 0
 
 
-def download(url, dst: Path, what=None, expect: tuple | None = None):
+def download(url, dst: Path, what=None, expect: tuple | None = None, mirrors: tuple = ()):
     """Resumable HTTP(S) download with a progress line; `file://` and plain paths are copied (tests, mirrors).
-    A finished file gets a <name>.done mark, so a later run skips it without asking the server."""
+    A finished file gets a <name>.done mark, so a later run skips it without asking the server.
+    `mirrors`: other addresses of the same bytes (a .part is continued from one of them, see _claim_part).
+    STRATA_DL_FAILOVER=1 adds the unified mirror candidate chain (#11924): HF_ENDPOINT <-> ModelScope <-> hf-mirror."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and done(dst):
         ok(f"{what or dst.name} already downloaded")
@@ -3760,85 +3850,121 @@ def download(url, dst: Path, what=None, expect: tuple | None = None):
         else:
             warn(f"{what or dst.name}: ModelScope does not answer; downloading it from {hf_endpoint()}")
             ms = None
-    part = dst.with_name(dst.name + ".part")
-    total = 0
-    # the file's pinned size and SHA-256, when it has them (ModelScope's copy is checked against the same pin)
-    pin = REPO_PINS.get(ms[0], {}).get(ms[1].rsplit("/", 1)[-1]) if ms is not None else file_pin(url)
-    for _unpinned in range(2):                         # the size: one request under the network rule (no more 5 x 60 s in silence)
-        try:
-            req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "strata-setup"})
-            with _open_net(req) as r:
-                total = int(r.headers.get("Content-Length", 0) or 0)
-            break
-        except urllib.error.HTTPError as e:
-            if e.code == 404 and hf_unpinned(url) != url:  # the pinned revision is gone from the repository
-                if not allow_unpinned():
-                    fail(f"the pinned version of {what or dst.name} is no longer on Hugging Face",
-                         "update Strata: a newer version pins the files that are there now")
-                warn(f"{what or dst.name}: not at the pinned revision any more; downloading the repository's "
-                     "current file (not checked against a SHA-256)")
-                url = hf_unpinned(url)
-                pin = None
+    orig_url = url
+    candidates = _model_download_candidates(orig_url, pin_here=pin_here, expect=expect) if failover_enabled() else [(url, ms)]
+    cand_urls = tuple(u for u, _ in candidates)
+    eff_mirrors = mirrors or (cand_urls if (failover_enabled() and pin_here and len(cand_urls) > 1) else ())
+    for cand_idx, (cur_url, ms) in enumerate(candidates):
+        has_fallback = cand_idx + 1 < len(candidates)
+        if cand_idx > 0 and ms is not None:            # skip a ModelScope mirror whose published copy drifted from the pin
+            _pin_size = pin_here[0] if pin_here else (int(expect[0]) if expect and expect[0] else 0)
+            _ms_m = ms_meta(*ms) if _pin_size else None
+            if _ms_m is not None and _ms_m[0] and _ms_m[0] != _pin_size:
+                warn(f"{what or dst.name}: ModelScope's copy is {_ms_m[0]:,} bytes, not the pinned {_pin_size:,}; "
+                     f"switching to {netpolicy.host_of(candidates[cand_idx + 1][0])}")
                 continue
-            fail(f"cannot reach {url.split('/')[2]} ({e})",
-                 "check your internet connection and run it again" + proxy_hint() + source_hint(url))
-        except tls.CertificateProblem as e:           # the same answer every time: no retry
-            fail(f"cannot download from {url.split('/')[2]}: its security certificate was not accepted", str(e))
-        except netpolicy.NetFailure as e:
-            net_fail(e, url, what)
-        except (OSError, http.client.HTTPException) as e:
-            fail(f"cannot reach {url.split('/')[2]} ({e})",
-                 "check your internet connection and run it again" + proxy_hint() + source_hint(url))
-    if not total:
-        total = range_total(url)
-    meta = ms_meta(*ms) if ms is not None else None
-    if not total:                                  # published size also governs partial-file completion
-        total = pin[0] if pin else (meta[0] if meta else 0)
-    if pin and total and total != pin[0]:              # not the pinned file: stop before the download, not after
-        fail(f"{what or dst.name} is {total:,} bytes on {url.split('/')[2]}, not the pinned {pin[0]:,}",
-             "update Strata (the file there has changed since this version pinned it)")
-    label = what or dst.name
-    if bad.is_file() and not dst.exists() and total:
+        part = dst.with_name(dst.name + ".part")
+        total = 0
+        # the file's pinned size and SHA-256, when it has them (ModelScope's copy is checked against the same pin)
+        pin = REPO_PINS.get(ms[0], {}).get(ms[1].rsplit("/", 1)[-1]) if ms is not None else file_pin(cur_url)
+        probe_failed = False
+        for _unpinned in range(2):                     # the size: one request under the network rule (no more 5 x 60 s in silence)
+            try:
+                req = urllib.request.Request(cur_url, method="HEAD", headers={"User-Agent": "strata-setup"})
+                with _open_net(req) as r:
+                    total = int(r.headers.get("Content-Length", 0) or 0)
+                break
+            except urllib.error.HTTPError as e:
+                if e.code == 404 and hf_unpinned(cur_url) != cur_url:  # the pinned revision is gone from the repository
+                    if not allow_unpinned():
+                        fail(f"the pinned version of {what or dst.name} is no longer on Hugging Face",
+                             "update Strata: a newer version pins the files that are there now")
+                    warn(f"{what or dst.name}: not at the pinned revision any more; downloading the repository's "
+                         "current file (not checked against a SHA-256)")
+                    cur_url = hf_unpinned(cur_url)
+                    pin = None
+                    continue
+                if has_fallback and _is_failover_error(e):
+                    probe_failed = True
+                    warn(f"{what or dst.name}: {netpolicy.host_of(cur_url)} answered HTTP {e.code}; "
+                         f"switching to {netpolicy.host_of(candidates[cand_idx + 1][0])}")
+                    break
+                fail(f"cannot reach {cur_url.split('/')[2]} ({e})",
+                     "check your internet connection and run it again" + proxy_hint() + source_hint(cur_url))
+            except tls.CertificateProblem as e:       # the same answer every time: no retry
+                fail(f"cannot download from {cur_url.split('/')[2]}: its security certificate was not accepted", str(e))
+            except netpolicy.NetFailure as e:
+                if has_fallback:
+                    probe_failed = True
+                    warn(f"{what or dst.name}: {e.host} could not be reached ({e.kind}); "
+                         f"switching to {netpolicy.host_of(candidates[cand_idx + 1][0])}")
+                    break
+                net_fail(e, cur_url, what)
+            except (OSError, http.client.HTTPException) as e:
+                if has_fallback and _is_failover_error(e):
+                    probe_failed = True
+                    warn(f"{what or dst.name}: {netpolicy.host_of(cur_url)} failed ({e}); "
+                         f"switching to {netpolicy.host_of(candidates[cand_idx + 1][0])}")
+                    break
+                fail(f"cannot reach {cur_url.split('/')[2]} ({e})",
+                     "check your internet connection and run it again" + proxy_hint() + source_hint(cur_url))
+        if probe_failed:
+            continue
+        if not total:
+            total = range_total(cur_url)
+        meta = ms_meta(*ms) if ms is not None else None
+        if not total:                                  # published size also governs partial-file completion
+            total = pin[0] if pin else (meta[0] if meta else 0)
+        if pin and total and total != pin[0]:              # not the pinned file: stop before the download, not after
+            if has_fallback and ms is not None:
+                warn(f"{what or dst.name}: {netpolicy.host_of(cur_url)} has {total:,} bytes instead of "
+                     f"{pin[0]:,}; switching to {netpolicy.host_of(candidates[cand_idx + 1][0])}")
+                continue
+            fail(f"{what or dst.name} is {total:,} bytes on {cur_url.split('/')[2]}, not the pinned {pin[0]:,}",
+                 "update Strata (the file there has changed since this version pinned it)")
+        label = what or dst.name
+        if bad.is_file() and not dst.exists() and total:
+            try:
+                if shutil.disk_usage(dst.parent).free < total + (1 << 30):
+                    bad.unlink()                       # no room for the new copy beside the kept one
+                    say(f"  Not enough free space for a new copy of {dst.name} beside the kept one ({bad.name}): the kept file was removed.")
+            except OSError:
+                pass
+        conns = dl_connections()
+        fixed = pin if pin else (meta if meta is not None and meta[1] else None)
+        again = (lambda: repair_download(cur_url, dst, total, label, conns)) if total >= DL_MIN_PARALLEL and conns > 1 else None
+        if dst.exists() and total and dst.stat().st_size == total:    # finished by an older setup (no mark yet), or stopped before the check
+            if fixed:                                  # a file that has a fixed hash is checked, not just marked
+                verify_sha256(dst, *fixed, repair=again)
+                drop_bad(dst)
+            else:
+                mark(dst)
+            ok(f"{what or dst.name} already downloaded")
+            return
+        if not (total >= DL_MIN_PARALLEL and conns > 1 and parallel_download(cur_url, part, total, label, conns, dst.name)):
+            _claim_part(part, cur_url, mirrors=eff_mirrors)
+            download_single(cur_url, part, total, label)
+        if total and part.stat().st_size != total:
+            fail(f"could not finish downloading {dst.name}: {part.stat().st_size:,} bytes on disk, the server says {total:,}",
+                 "check your internet connection and run it again (the download resumes where it stopped)")
         try:
-            if shutil.disk_usage(dst.parent).free < total + (1 << 30):
-                bad.unlink()                           # no room for the new copy beside the kept one
-                say(f"  Not enough free space for a new copy of {dst.name} beside the kept one ({bad.name}): the kept file was removed.")
-        except OSError:
-            pass
-    conns = dl_connections()
-    fixed = pin if pin else (meta if meta is not None and meta[1] else None)
-    again = (lambda: repair_download(url, dst, total, label, conns)) if total >= DL_MIN_PARALLEL and conns > 1 else None
-    if dst.exists() and total and dst.stat().st_size == total:    # finished by an older setup (no mark yet), or stopped before the check
-        if fixed:                                      # a file that has a fixed hash is checked, not just marked
-            verify_sha256(dst, *fixed, repair=again)
+            atomic.replace(part, dst)                  # waits a moment for a virus scanner or indexer that holds the file
+        except OSError as e:
+            fail(f"cannot finish {dst.name}: {e}", "close any program that has the file open and run setup again")
+        for side in (".chunks", ".src"):
+            part.with_name(part.name + side).unlink(missing_ok=True)
+        if pin:
+            verify_sha256(dst, *pin, repair=again)     # the fixed hash: a wrong file is repaired, else kept as .bad and setup stops
+            drop_bad(dst)
+        elif meta is not None and meta[1]:
+            verify_sha256(dst, meta[0], meta[1], repair=again)   # ModelScope's published hash; kept in the finish mark
             drop_bad(dst)
         else:
+            if ms is not None:
+                warn(f"{what or dst.name}: ModelScope publishes no SHA-256 for it: the file is not verified")
             mark(dst)
-        ok(f"{what or dst.name} already downloaded")
+        ok(f"{what or dst.name} downloaded")
         return
-    if not (total >= DL_MIN_PARALLEL and conns > 1 and parallel_download(url, part, total, label, conns, dst.name)):
-        _claim_part(part, url)
-        download_single(url, part, total, label)
-    if total and part.stat().st_size != total:
-        fail(f"could not finish downloading {dst.name}: {part.stat().st_size:,} bytes on disk, the server says {total:,}",
-             "check your internet connection and run it again (the download resumes where it stopped)")
-    try:
-        atomic.replace(part, dst)                      # waits a moment for a virus scanner or indexer that holds the file
-    except OSError as e:
-        fail(f"cannot finish {dst.name}: {e}", "close any program that has the file open and run setup again")
-    for side in (".chunks", ".src"):
-        part.with_name(part.name + side).unlink(missing_ok=True)
-    if pin:
-        verify_sha256(dst, *pin, repair=again)         # the fixed hash: a wrong file is repaired, else kept as .bad and setup stops
-        drop_bad(dst)
-    elif meta is not None and meta[1]:
-        verify_sha256(dst, meta[0], meta[1], repair=again)   # ModelScope's published hash; kept in the finish mark
-        drop_bad(dst)
-    else:
-        if ms is not None:
-            warn(f"{what or dst.name}: ModelScope publishes no SHA-256 for it: the file is not verified")
-        mark(dst)
-    ok(f"{what or dst.name} downloaded")
 
 
 def whole_shard(s: Path) -> bool:
@@ -13201,4 +13327,3 @@ if __name__ == "__main__":
         say("\nstopped.")
         event("error", message="stopped", exit_code=1, kind="interrupted")
         sys.exit(1)
-

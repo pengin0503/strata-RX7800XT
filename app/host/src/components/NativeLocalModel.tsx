@@ -249,6 +249,9 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     const usable = !!checked?.preview && !!selection && !hasStructuralFileError;
     const version = selection ? nativeCatalogModels(native?.catalog?.families ?? []).flatMap(f => f.sizes).find(s => s.sourceFamily === selection.family && s.model === selection.model) : undefined;
     const family = selection ? nativeCatalogModels(native?.catalog?.families ?? []).find(f => f.sizes.some(s => s.sourceFamily === selection.family && s.model === selection.model)) : undefined;
+    const localStage = discovering ? 'Rescanning local models…'
+        : presetBusy ? 'Saving RX 7800 XT optimization settings…'
+        : pending && selected && !checked ? 'Checking the model file…' : '';
     function choose(model: LocalChoice, scroll = true) {
         ++checkSeqRef.current;
         setPending(false);
@@ -391,6 +394,7 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     const presetList = Object.values(presets);
     return <Screen plainHeader title={tr("Models")} actions={<Btn onClick={onBack}>{tr("Back")}</Btn>}>
   <div className="local-picker">
+   <span className="sr-only" role="status" aria-live="polite" key={localStage}>{localStage}</span>
    <div className="st-card local-panel local-library">
     <div className="local-line">
      <h2 className="h3">{choices.length ? 'フォルダー内のモデル' : 'ローカルモデル'} <span className="muted small">{rows.length}</span></h2>

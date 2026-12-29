@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -161,6 +162,122 @@ inline void stage_copy_bytes_single(void* dst, const void* src, size_t bytes,
 #endif
 }
 
+// Reusable worker set for the opt-in multi-threaded host staging copy. A
+// caller thread keeps one pool alive so repeated 16 MiB upload chunks do not
+// create and join up to seven threads for every chunk. Workers sleep on their
+// own condition variable between chunks.
+class StageCopyPool {
+public:
+    StageCopyPool() = default;
+    ~StageCopyPool() { shutdown(); }
+
+    StageCopyPool(const StageCopyPool&) = delete;
+    StageCopyPool& operator=(const StageCopyPool&) = delete;
+
+    [[nodiscard]] size_t ensure_workers(size_t wanted) noexcept {
+        while (workers_.size() < wanted) {
+            try {
+                auto worker = std::make_unique<Worker>();
+                Worker* raw = worker.get();
+                worker->thread = std::thread([raw]() noexcept { worker_loop(*raw); });
+                workers_.push_back(std::move(worker));
+            } catch (...) {
+                break;
+            }
+        }
+        return workers_.size();
+    }
+
+    // Workers take partitions [1, parts); the caller runs partition 0.
+    void dispatch(uint8_t* out, const uint8_t* in,
+                  const std::array<size_t, kMaxStagingCopyThreads + 1u>& bounds,
+                  size_t parts, bool stream_copy) noexcept {
+        std::array<uint64_t, kMaxStagingCopyThreads> targets{};
+        const size_t workers = parts > 0u ? parts - 1u : 0u;
+        for (size_t i = 0u; i < workers; ++i) {
+            Worker& w = *workers_[i];
+            {
+                std::lock_guard<std::mutex> lk(w.mu);
+                w.dst = out + bounds[i + 1u];
+                w.src = in + bounds[i + 1u];
+                w.bytes = bounds[i + 2u] - bounds[i + 1u];
+                w.stream = stream_copy;
+                w.seq += 1u;
+                targets[i] = w.seq;
+            }
+            w.cv.notify_one();
+        }
+        stage_copy_bytes_single(out + bounds[0], in + bounds[0], bounds[1] - bounds[0],
+                                stream_copy);
+        for (size_t i = 0u; i < workers; ++i) {
+            Worker& w = *workers_[i];
+            while (w.completed.load(std::memory_order_acquire) != targets[i]) {
+#if defined(__x86_64__) || defined(_M_X64)
+                _mm_pause();
+#endif
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+
+    void shutdown() noexcept {
+        for (auto& w : workers_) {
+            {
+                std::lock_guard<std::mutex> lk(w->mu);
+                w->stop = true;
+            }
+            w->cv.notify_one();
+        }
+        for (auto& w : workers_) {
+            if (w->thread.joinable()) w->thread.join();
+        }
+        workers_.clear();
+    }
+
+private:
+    struct Worker {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::thread thread;
+        uint8_t* dst{nullptr};
+        const uint8_t* src{nullptr};
+        size_t bytes{0};
+        bool stream{false};
+        bool stop{false};
+        uint64_t seq{0};
+        std::atomic<uint64_t> completed{0};
+    };
+
+    static void worker_loop(Worker& w) noexcept {
+        uint64_t seen = 0u;
+        while (true) {
+            uint8_t* dst = nullptr;
+            const uint8_t* src = nullptr;
+            size_t bytes = 0u;
+            bool stream = false;
+            {
+                std::unique_lock<std::mutex> lk(w.mu);
+                w.cv.wait(lk, [&] { return w.stop || w.seq != seen; });
+                if (w.seq == seen) break;
+                seen = w.seq;
+                dst = w.dst;
+                src = w.src;
+                bytes = w.bytes;
+                stream = w.stream;
+            }
+            stage_copy_bytes_single(dst, src, bytes, stream);
+            w.completed.store(seen, std::memory_order_release);
+        }
+    }
+
+    std::vector<std::unique_ptr<Worker>> workers_;
+};
+
+inline StageCopyPool& stage_copy_pool_for_thread() {
+    thread_local StageCopyPool pool;
+    return pool;
+}
+
 inline void stage_copy_bytes(void* dst, const void* src, size_t bytes,
                              bool stream_copy, uint32_t threads = 1u) noexcept {
     if (!bytes || dst == nullptr || src == nullptr) return;
@@ -170,9 +287,16 @@ inline void stage_copy_bytes(void* dst, const void* src, size_t bytes,
         return;
     }
 #if defined(__x86_64__) || defined(_M_X64)
-    const size_t parts = std::min<size_t>(
+    const size_t wanted_parts = std::min<size_t>(
         static_cast<size_t>(std::min<uint32_t>(threads, kMaxStagingCopyThreads)),
         bytes / 256u);
+    if (wanted_parts <= 1u) {
+        stage_copy_bytes_single(dst, src, bytes, stream_copy);
+        return;
+    }
+    StageCopyPool& pool = stage_copy_pool_for_thread();
+    const size_t workers = pool.ensure_workers(wanted_parts - 1u);
+    const size_t parts = std::min(wanted_parts, workers + 1u);
     if (parts <= 1u) {
         stage_copy_bytes_single(dst, src, bytes, stream_copy);
         return;
@@ -183,31 +307,7 @@ inline void stage_copy_bytes(void* dst, const void* src, size_t bytes,
     }
     auto* out = static_cast<uint8_t*>(dst);
     const auto* in = static_cast<const uint8_t*>(src);
-    std::array<std::thread, kMaxStagingCopyThreads> workers{};
-    std::array<bool, kMaxStagingCopyThreads> started{};
-    size_t spawned = 0u;
-    try {
-        for (size_t i = 1u; i < parts; ++i) {
-            const size_t begin = bounds[i];
-            const size_t end = bounds[i + 1u];
-            workers[spawned] = std::thread([=]() noexcept {
-                stage_copy_bytes_single(out + begin, in + begin, end - begin, stream_copy);
-            });
-            started[spawned] = true;
-            ++spawned;
-        }
-    } catch (...) {
-        // Thread creation is best effort; ranges not started run below.
-    }
-    for (size_t i = 0u; i < parts; ++i) {
-        if (i > 0u && started[i - 1u]) continue;
-        stage_copy_bytes_single(out + bounds[i], in + bounds[i],
-                                bounds[i + 1u] - bounds[i], stream_copy);
-    }
-    for (size_t i = 0u; i < spawned; ++i) {
-        if (workers[i].joinable()) workers[i].join();
-    }
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    pool.dispatch(out, in, bounds, parts, stream_copy);
 #else
     (void)stream_copy;
     (void)threads;

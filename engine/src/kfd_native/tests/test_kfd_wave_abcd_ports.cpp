@@ -4510,6 +4510,40 @@ void test_repack_stream_slot_config() {
     }
 }
 
+void test_stage_copy_pool_reuse() {
+    constexpr size_t kLen = (3u << 20) + 333u;
+    std::vector<uint8_t> src(kLen);
+    const auto align64 = [](const uint8_t* p) -> uint8_t* {
+        return reinterpret_cast<uint8_t*>(
+            (reinterpret_cast<uintptr_t>(p) + 63u) & ~uintptr_t{63u});
+    };
+    for (bool stream : {false, true}) {
+        for (int round = 0; round < 2; ++round) {
+            for (size_t i = 0u; i < src.size(); ++i) {
+                src[i] = static_cast<uint8_t>((i * (17u + 6u * round) + 31u) & 0xFFu);
+            }
+            for (uint32_t threads : {8u, 2u, 5u, 8u, 1u, 4u, 7u, 3u, 2u, 8u}) {
+                std::vector<uint8_t> out(kLen + 256u, 0x3Cu);
+                uint8_t* dst = align64(out.data() + 64u);
+                stage_copy_bytes(dst, src.data(), kLen, stream, threads);
+                KFD_CHECK(std::equal(dst, dst + kLen, src.begin()));
+                KFD_CHECK(dst[-1] == 0x3Cu && dst[kLen] == 0x3Cu);
+            }
+        }
+    }
+    // Per-thread pools must cleanly wake and join their workers on exit.
+    bool worker_ok = false;
+    std::thread caller([&]() {
+        std::vector<uint8_t> out(kLen + 128u, 0x7Eu);
+        uint8_t* dst = align64(out.data() + 64u);
+        stage_copy_bytes(dst, src.data(), kLen, true, 6u);
+        worker_ok = std::equal(dst, dst + kLen, src.begin()) &&
+                    dst[-1] == 0x7Eu && dst[kLen] == 0x7Eu;
+    });
+    caller.join();
+    KFD_CHECK(worker_ok);
+}
+
 } // namespace
 
 int main() {
@@ -4564,6 +4598,7 @@ int main() {
     test_staging_copy_threads();
     test_sdma_staging_slot_config();
     test_repack_stream_slot_config();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (51/51, 0 HIP, 0 ROCr)\n";
+    test_stage_copy_pool_reuse();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (52/52, 0 HIP, 0 ROCr)\n";
     return 0;
 }

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { tr } from '../lib/i18n';
-import { activeStatusWords, formatTurnElapsed, isPlayful, useLiveStatus } from '../lib/live-status';
+import { activeStatusWords, formatTurnElapsed, useLiveStatus } from '../lib/live-status';
 import { extractNativePrefill } from '../lib/live-prefill';
 import { useNative } from '../lib/native';
 import { getState } from '../lib/store';
@@ -49,7 +49,6 @@ export function StatusLine({
   const engineSpeed = Number.isFinite(parsedEngineSpeed) && parsedEngineSpeed > 0 ? parsedEngineSpeed : null;
 
   const [now, setNow] = useState(() => Date.now());
-  const [rotation, setRotation] = useState(0);
   const lastActivityRef = useRef<number>(Date.now());
   const count = frame?.tokens ?? tokens;
 
@@ -68,13 +67,6 @@ export function StatusLine({
     };
   }, [!!frame]);
 
-  const playful = !!frame && isPlayful(frame);
-  useEffect(() => {
-    if (!playful) { setRotation(0); return; }
-    const spin = setInterval(() => { if (!isHidden()) setRotation(r => r + 1); }, 3500);
-    return () => clearInterval(spin);
-  }, [playful]);
-
   if (!frame) return null;
 
   const silentSec = Math.floor(Math.max(0, now - lastActivityRef.current) / 1000);
@@ -83,7 +75,7 @@ export function StatusLine({
     ? (typeof tps === 'number' && Number.isFinite(tps) && tps > 0 ? tps : engineSpeed)
     : null;
   const effectivePhase = (frame.phase === 'answering' && hasContent === false && hasReasoning) ? 'thinking' : frame.phase;
-  const label = activeStatusWords(frame, rotation, {
+  const label = activeStatusWords(frame, 0, {
     stageTitle,
     completedStages,
     enginePhase: enginePhase || null,
@@ -106,7 +98,7 @@ export function StatusLine({
         </> : <span className="live-prefill__label">{tr('Queued')}{prefill.waitingCount > 1 ? ` (${prefill.waitingCount})` : ''}</span>}
       </div> : null)}
       <span className="live-status__pulse" aria-hidden="true"><i/><i/></span>
-      <span className="live-status__verb" role="status" aria-live="polite" key={playful ? rotation : frame.code + String(frame.args?.target ?? '') + (stalled ? ':stalled' : '')} title={label}>{label}</span>
+      <span className="live-status__verb" role="status" aria-live="polite" key={frame.code + String(frame.args?.target ?? '') + (stalled ? ':stalled' : '')} title={label}>{label}</span>
       {shownTps && (frame.phase === 'thinking' || frame.phase === 'preparing' || frame.phase === 'answering' || enginePhase === 'prompt' || enginePhase === 'generating')
         ? <span className="live-status__speed">{shownTps.toFixed(1)} tok/s</span>
         : null}

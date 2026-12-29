@@ -14,6 +14,7 @@ import { SHOWCASE_AGENTS } from './chat-showcase';
 import { settleAgents, updateAgent } from './agents';
 import { parseLoop } from './loop';
 import { applyStatusFrame, clearStatus } from './live-status';
+import { clearTurnPrefillMemory } from './live-prefill';
 import { approvalNeeded, questionAsked, workFinished } from './attention';
 import { applyGoalFrame } from './goal';
 import { tidyAnswer } from './answer-text';
@@ -959,6 +960,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
         scheduleAutoChatTitle(core, sessionId, assistantId, provisionalTitle, body, renameSession);
       }
       clearStatus(sessionId);
+      clearTurnPrefillMemory();
     }
     markTurn(sessionId, null, turn);
     if (owned) {

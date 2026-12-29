@@ -1271,12 +1271,17 @@ int main(int argc, char** argv) {
     // Allocate GTT control slot, SDMA queue, and 2 x 16 MiB staging ring for pipelined weight uploads
     auto gtt_buf = drv.alloc_buffer(MemoryDomain::GttCoherent, 4096, true);
     auto sq_res  = drv.create_sdma_queue(65536u);
+    const uint64_t staging_alloc_bytes =
+        direct_slab_host ? abi::kGpuPageSize : *staging_slot_bytes;
+    const uint64_t staging_align =
+        direct_slab_host ? abi::kGpuPageSize : abi::kHugePage2MiB;
     // Every SDMA copy drains only the bytes written by the host copy, so the
     // staging slots never need an initial zero fill.
-    auto stg_a   = drv.alloc_buffer(MemoryDomain::GttCoherent, *staging_slot_bytes, true,
-                                    abi::kHugePage2MiB, false, /*zero_init=*/false);
-    auto stg_b   = drv.alloc_buffer(MemoryDomain::GttCoherent, *staging_slot_bytes, true,
-                                    abi::kHugePage2MiB, false, /*zero_init=*/false);
+    // Direct slab loads only use copy_back(), which never touches the slots.
+    auto stg_a   = drv.alloc_buffer(MemoryDomain::GttCoherent, staging_alloc_bytes, true,
+                                    staging_align, false, /*zero_init=*/false);
+    auto stg_b   = drv.alloc_buffer(MemoryDomain::GttCoherent, staging_alloc_bytes, true,
+                                    staging_align, false, /*zero_init=*/false);
     if (!gtt_buf || !sq_res || !stg_a || !stg_b) {
         std::cerr << "[FAIL] SDMA staging buffer/queue alloc failed\n";
         return 1;
@@ -1528,16 +1533,16 @@ int main(int argc, char** argv) {
     std::chrono::steady_clock::time_point stream_start{};
     if (stream_repack) {
         auto sib = drv.alloc_buffer(MemoryDomain::GttCoherent, 256u << 10, true,
-                                    abi::kGpuPageSize, true, zero_init);
+                                    abi::kGpuPageSize, true, /*zero_init=*/false);
         auto stmp = drv.alloc_buffer(MemoryDomain::VramData, 2ull * *repack_stream_slot_bytes,
                                      direct_vram_load, abi::kGpuPageSize, false,
-                                     direct_vram_load ? false : zero_init);
+                                     /*zero_init=*/false);
         auto sfence = drv.alloc_buffer(MemoryDomain::GttCoherent, abi::kGpuPageSize, true,
-                                       abi::kGpuPageSize, false, /*zero_init=*/true);
+                                       abi::kGpuPageSize, false, /*zero_init=*/false);
         auto sq = drv.create_compute_queue(65536u, 7u);
         if (!sib || !stmp || !sfence || !sq ||
             (direct_vram_load && stmp->host_ptr == nullptr) ||
-            !stream_arena.init(drv, 4ull << 20, MemoryDomain::GttCoherent, zero_init)) {
+            !stream_arena.init(drv, 4ull << 20, MemoryDomain::GttCoherent, /*zero_init=*/false)) {
             std::cerr << "[FAIL] Stream repack setup failed\n";
             return 1;
         }
@@ -1977,7 +1982,9 @@ int main(int argc, char** argv) {
     constexpr uint32_t decode_bytes = 1u << 20;
     enable_pf384 = enable_pf384 && (max_prefill_m >= 512);
     const auto ib_bytes = decode_bytes + prefill_ib_bytes(max_prefill_m, split_hot, enable_pf384);
-    auto ib_decode   = drv.alloc_buffer(MemoryDomain::VramData, ib_bytes, true, abi::kGpuPageSize, true, zero_init);
+    // Command buffers are fully emitted by the host before any dispatch; an
+    // initial zero fill cannot be observed by the queue.
+    auto ib_decode   = drv.alloc_buffer(MemoryDomain::VramData, ib_bytes, true, abi::kGpuPageSize, true, /*zero_init=*/false);
     // The inline GTT token array covers up to 128 rows. Wider streams must
     // never fall back to it on allocation failure.
     KfdBuffer d_pf_btoks{};
@@ -1990,9 +1997,9 @@ int main(int argc, char** argv) {
         }
         d_pf_btoks = *buf;
     }
-    auto ib_v16_pre  = drv.alloc_buffer(MemoryDomain::VramData, 1u << 20, true, abi::kGpuPageSize, true, zero_init);
-    auto ib_v16_post = drv.alloc_buffer(MemoryDomain::VramData, 256u << 10, true, abi::kGpuPageSize, true, zero_init);
-    auto ib_repack   = drv.alloc_buffer(MemoryDomain::GttCoherent, 256u << 10, true, abi::kGpuPageSize, true, zero_init);
+    auto ib_v16_pre  = drv.alloc_buffer(MemoryDomain::VramData, 1u << 20, true, abi::kGpuPageSize, true, /*zero_init=*/false);
+    auto ib_v16_post = drv.alloc_buffer(MemoryDomain::VramData, 256u << 10, true, abi::kGpuPageSize, true, /*zero_init=*/false);
+    auto ib_repack   = drv.alloc_buffer(MemoryDomain::GttCoherent, 256u << 10, true, abi::kGpuPageSize, true, /*zero_init=*/false);
     if (!d_x || !d_norm || !d_xf16 || !d_xi8 || !d_xscale || !d_attn_out ||
         !d_part_val || !d_part_idx || !d_btaps_f16 ||
         !ib_decode || !ib_v16_pre || !ib_v16_post || !ib_repack) {
@@ -2053,7 +2060,7 @@ int main(int argc, char** argv) {
     const uint64_t state_va  = gtt_buf->gpu_va; // token_id + pos at offset 0 == StepStateDev!
 
     KernargArena arena;
-    if (!arena.init(drv, 8ull << 20, MemoryDomain::GttCoherent, zero_init)) return 1;
+    if (!arena.init(drv, 8ull << 20, MemoryDomain::GttCoherent, /*zero_init=*/false)) return 1;
 
     Df2KfdEngine df2_engine;
 
@@ -3878,7 +3885,7 @@ int main(int argc, char** argv) {
                                   profile_df2, tree32_mode, keep_swa ? d_btaps_f16->size : 0,
                                   static_cast<uint32_t>(swa_cap - swa_ar),
                                   row_prefill ? &*layer_buf : nullptr, max_prefill_m,
-                                  zero_init)) return 1;
+                                  /*zero_init_ib=*/false)) return 1;
         if (tree_mode) commit.finalize();
     }
 
@@ -4118,7 +4125,7 @@ int main(int argc, char** argv) {
         auto dl = drv.alloc_buffer(MemoryDomain::GttCoherent, 16ull * static_cast<uint64_t>(V) * sizeof(float),
                                    true, abi::kGpuPageSize, false, zero_init);
         auto di = drv.alloc_buffer(MemoryDomain::GttCoherent, 4096ull, true, abi::kGpuPageSize, true, zero_init);
-        if (!dl || !di || !dump_arena.init(drv, 4096ull, MemoryDomain::GttCoherent, zero_init)) {
+        if (!dl || !di || !dump_arena.init(drv, 4096ull, MemoryDomain::GttCoherent, /*zero_init=*/false)) {
             std::cerr << "[FAIL] --dump-logits GTT buffer init failed\n";
             return 1;
         }

@@ -21,6 +21,7 @@ import { useKept } from '../lib/kept-state';
 import type { Hardware, MonitorState, ServeRequest } from '../lib/types';
 import { useNative, nativeRouting, type NativeState } from '../lib/native';
 import { nativeMonitorData, withHostSensors } from '../lib/native-monitor';
+import { createVisibilityPoll } from '../lib/monitor-poll';
 const number = (value: number | null | undefined, digits = 0) => { if (!hasReading(value)) return '—'; try { return value.toLocaleString(localeTag(), { maximumFractionDigits: digits, minimumFractionDigits: digits }); } catch { return value.toFixed(digits); } };
 const percent = (used: number | null | undefined, total: number | null | undefined) => hasReading(used) && hasReading(total) && total > 0 ? Math.max(0, Math.min(100, used / total * 100)) : null;
 const sourceLabel = (source: string | undefined) => source === 'demo' ? 'Illustrative' : source === 'sensor' || source === 'engine' || source === 'reported' ? 'Measured' : source === 'estimated' ? 'Estimated' : 'Unavailable';
@@ -68,26 +69,14 @@ function requestStatus(request: ServeRequest) {
 }
 export function MonitorScreen() {
     const native = useNative();
-    // While this screen is open and visible the host reads the graphics card every 3 s; otherwise it asks only every 30 s (#4066).
+    // Poll only while this screen is open and visible (#4066, v0.2.45 P1a); hide clears the timer and aborts any in-flight read.
     useEffect(() => {
-        let controller: AbortController | null = null;
-        const ask = () => {
-            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-            controller?.abort();
-            controller = new AbortController();
-            void api.get('/api/monitor?drives=1', controller.signal).catch(() => undefined);
-        };
-        const onVisible = () => {
-            if (typeof document !== 'undefined' && document.visibilityState === 'visible') ask();
-        };
-        ask();
-        const timer = setInterval(ask, 10000);
-        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
-        return () => {
-            clearInterval(timer);
-            controller?.abort();
-            if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
-        };
+        const poll = createVisibilityPoll({
+            intervalMs: 10000,
+            document: typeof document !== 'undefined' ? document : null,
+            request: signal => { void api.get('/api/monitor?drives=1', signal).catch(() => undefined); },
+        });
+        return poll.attach();
     }, []);
     return <LegacyMonitorScreen native={native?.instances.length ? native : null}/>;
 }

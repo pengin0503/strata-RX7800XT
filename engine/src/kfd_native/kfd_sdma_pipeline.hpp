@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -117,8 +118,8 @@ inline constexpr size_t kMinThreadedStageCopyBytes = 1ull << 20;
     return threads;
 }
 
-inline void stage_copy_bytes_single(void* dst, const void* src, size_t bytes,
-                                    bool stream_copy) noexcept {
+inline void stage_copy_bytes_body(void* dst, const void* src, size_t bytes,
+                                  bool stream_copy) noexcept {
     if (!bytes || dst == nullptr || src == nullptr) return;
     if (!stream_copy || bytes < 256u) {
         std::memcpy(dst, src, bytes);
@@ -162,6 +163,34 @@ inline void stage_copy_bytes_single(void* dst, const void* src, size_t bytes,
 #endif
 }
 
+inline void stage_copy_bytes_single(void* dst, const void* src, size_t bytes,
+                                    bool stream_copy) noexcept {
+    if (!bytes || dst == nullptr || src == nullptr) return;
+    stage_copy_bytes_body(dst, src, bytes, stream_copy);
+#if defined(__x86_64__) || defined(_M_X64)
+    if (stream_copy && bytes >= 256u) _mm_sfence();
+#endif
+}
+
+// Copy `rows` contiguous destination rows from strided source rows. The
+// source round-trips through an active repack/direct-VRAM slice when the
+// destination is the packed AMD half of a row-strided GGUF matrix.
+inline void stage_copy_rows_raw(void* dst, const void* src, size_t rows,
+                                size_t row_bytes, size_t src_stride,
+                                bool stream_copy) noexcept {
+    if (!rows || !row_bytes || dst == nullptr || src == nullptr ||
+        src_stride < row_bytes) return;
+    auto* out = static_cast<uint8_t*>(dst);
+    const auto* in = static_cast<const uint8_t*>(src);
+    for (size_t r = 0u; r < rows; ++r) {
+        stage_copy_bytes_body(out + r * row_bytes, in + r * src_stride, row_bytes,
+                              stream_copy);
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (stream_copy && row_bytes >= 256u) _mm_sfence();
+#endif
+}
+
 // Reusable worker set for the opt-in multi-threaded host staging copy. A
 // caller thread keeps one pool alive so repeated 16 MiB upload chunks do not
 // create and join up to seven threads for every chunk. Workers sleep on their
@@ -198,6 +227,7 @@ public:
             Worker& w = *workers_[i];
             {
                 std::lock_guard<std::mutex> lk(w.mu);
+                w.kind = CopyKind::Bytes;
                 w.dst = out + bounds[i + 1u];
                 w.src = in + bounds[i + 1u];
                 w.bytes = bounds[i + 2u] - bounds[i + 1u];
@@ -209,6 +239,45 @@ public:
         }
         stage_copy_bytes_single(out + bounds[0], in + bounds[0], bounds[1] - bounds[0],
                                 stream_copy);
+        for (size_t i = 0u; i < workers; ++i) {
+            Worker& w = *workers_[i];
+            while (w.completed.load(std::memory_order_acquire) != targets[i]) {
+#if defined(__x86_64__) || defined(_M_X64)
+                _mm_pause();
+#endif
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+
+    // Row-strided variant: workers take row ranges [1, parts). Bounds are
+    // row indices; destination rows are contiguous, source rows use stride.
+    void dispatch_rows(uint8_t* out, const uint8_t* in,
+                       const std::array<size_t, kMaxStagingCopyThreads + 1u>& row_bounds,
+                       size_t parts, size_t row_bytes, size_t src_stride,
+                       bool stream_copy) noexcept {
+        std::array<uint64_t, kMaxStagingCopyThreads> targets{};
+        const size_t workers = parts > 0u ? parts - 1u : 0u;
+        for (size_t i = 0u; i < workers; ++i) {
+            Worker& w = *workers_[i];
+            {
+                std::lock_guard<std::mutex> lk(w.mu);
+                w.kind = CopyKind::Rows;
+                w.dst = out + row_bounds[i + 1u] * row_bytes;
+                w.src = in + row_bounds[i + 1u] * src_stride;
+                w.rows = row_bounds[i + 2u] - row_bounds[i + 1u];
+                w.row_bytes = row_bytes;
+                w.src_stride = src_stride;
+                w.stream = stream_copy;
+                w.seq += 1u;
+                targets[i] = w.seq;
+            }
+            w.cv.notify_one();
+        }
+        stage_copy_rows_raw(out + row_bounds[0] * row_bytes,
+                            in + row_bounds[0] * src_stride,
+                            row_bounds[1] - row_bounds[0], row_bytes, src_stride,
+                            stream_copy);
         for (size_t i = 0u; i < workers; ++i) {
             Worker& w = *workers_[i];
             while (w.completed.load(std::memory_order_acquire) != targets[i]) {
@@ -235,13 +304,19 @@ public:
     }
 
 private:
+    enum class CopyKind : uint8_t { Bytes = 0, Rows = 1 };
+
     struct Worker {
         std::mutex mu;
         std::condition_variable cv;
         std::thread thread;
+        CopyKind kind{CopyKind::Bytes};
         uint8_t* dst{nullptr};
         const uint8_t* src{nullptr};
         size_t bytes{0};
+        size_t rows{0};
+        size_t row_bytes{0};
+        size_t src_stride{0};
         bool stream{false};
         bool stop{false};
         uint64_t seq{0};
@@ -254,18 +329,30 @@ private:
             uint8_t* dst = nullptr;
             const uint8_t* src = nullptr;
             size_t bytes = 0u;
+            size_t rows = 0u;
+            size_t row_bytes = 0u;
+            size_t src_stride = 0u;
+            CopyKind kind = CopyKind::Bytes;
             bool stream = false;
             {
                 std::unique_lock<std::mutex> lk(w.mu);
                 w.cv.wait(lk, [&] { return w.stop || w.seq != seen; });
                 if (w.seq == seen) break;
                 seen = w.seq;
+                kind = w.kind;
                 dst = w.dst;
                 src = w.src;
                 bytes = w.bytes;
+                rows = w.rows;
+                row_bytes = w.row_bytes;
+                src_stride = w.src_stride;
                 stream = w.stream;
             }
-            stage_copy_bytes_single(dst, src, bytes, stream);
+            if (kind == CopyKind::Rows) {
+                stage_copy_rows_raw(dst, src, rows, row_bytes, src_stride, stream);
+            } else {
+                stage_copy_bytes_single(dst, src, bytes, stream);
+            }
             w.completed.store(seen, std::memory_order_release);
         }
     }
@@ -312,6 +399,52 @@ inline void stage_copy_bytes(void* dst, const void* src, size_t bytes,
     (void)stream_copy;
     (void)threads;
     stage_copy_bytes_single(dst, src, bytes, stream_copy);
+#endif
+}
+
+inline void stage_copy_rows(void* dst, const void* src, size_t rows, size_t row_bytes,
+                            size_t src_stride, bool stream_copy,
+                            uint32_t threads = 1u) noexcept {
+    if (!rows || !row_bytes || dst == nullptr || src == nullptr ||
+        src_stride < row_bytes) return;
+    auto* out = static_cast<uint8_t*>(dst);
+    const auto* in = static_cast<const uint8_t*>(src);
+    if (src_stride == row_bytes && rows <= (std::numeric_limits<size_t>::max() / row_bytes)) {
+        stage_copy_bytes(out, in, rows * row_bytes, stream_copy, threads);
+        return;
+    }
+    if (rows > (std::numeric_limits<size_t>::max() / row_bytes) ||
+        rows > (std::numeric_limits<size_t>::max() / src_stride)) {
+        return;
+    }
+    const size_t total_bytes = rows * row_bytes;
+    if (threads <= 1u || total_bytes < kMinThreadedStageCopyBytes ||
+        (reinterpret_cast<uintptr_t>(dst) & 63u) != 0u || rows < 2u) {
+        stage_copy_rows_raw(out, in, rows, row_bytes, src_stride, stream_copy);
+        return;
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    const size_t wanted_parts = std::min<size_t>(
+        static_cast<size_t>(std::min<uint32_t>(threads, kMaxStagingCopyThreads)), rows);
+    if (wanted_parts <= 1u) {
+        stage_copy_rows_raw(out, in, rows, row_bytes, src_stride, stream_copy);
+        return;
+    }
+    StageCopyPool& pool = stage_copy_pool_for_thread();
+    const size_t workers = pool.ensure_workers(wanted_parts - 1u);
+    const size_t parts = std::min(wanted_parts, workers + 1u);
+    if (parts <= 1u) {
+        stage_copy_rows_raw(out, in, rows, row_bytes, src_stride, stream_copy);
+        return;
+    }
+    std::array<size_t, kMaxStagingCopyThreads + 1u> row_bounds{};
+    for (size_t i = 0u; i <= parts; ++i) {
+        row_bounds[i] = (i == parts) ? rows : (rows * i / parts);
+    }
+    pool.dispatch_rows(out, in, row_bounds, parts, row_bytes, src_stride, stream_copy);
+#else
+    (void)threads;
+    stage_copy_rows_raw(out, in, rows, row_bytes, src_stride, stream_copy);
 #endif
 }
 

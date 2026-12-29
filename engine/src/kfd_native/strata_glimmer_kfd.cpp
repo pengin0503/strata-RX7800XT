@@ -1286,8 +1286,9 @@ int main(int argc, char** argv) {
             std::cerr << "[FAIL] token_embd direct VRAM mapping unavailable\n";
             return 1;
         }
-        std::memcpy(tok_embd_buf->host_ptr, embd_tv->host_ptr,
-                    static_cast<size_t>(embd_tv->byte_size));
+        stage_copy_bytes(tok_embd_buf->host_ptr, embd_tv->host_ptr,
+                         static_cast<size_t>(embd_tv->byte_size),
+                         stage_stream_copy, *staging_copy_threads);
         flush_cpu_vram_writes(tok_embd_buf->host_ptr);
         direct_load_bytes += embd_tv->byte_size;
     } else if (!staging.upload_tensor(embd_tv->host_ptr, tok_embd_buf->gpu_va,
@@ -1565,13 +1566,13 @@ int main(int argc, char** argv) {
                 auto* slot_host = static_cast<uint8_t*>(stream_tmp.host_ptr) +
                     static_cast<uint64_t>(s) * stream_slot_bytes;
                 if (stride == row_bytes) {
-                    std::memcpy(slot_host, chunk_src, static_cast<size_t>(nbytes));
+                    stage_copy_bytes(slot_host, chunk_src, static_cast<size_t>(nbytes),
+                                     stage_stream_copy, *staging_copy_threads);
                 } else {
-                    for (int32_t r = 0; r < rows; ++r) {
-                        std::memcpy(slot_host + static_cast<uint64_t>(r) * row_bytes,
-                                    chunk_src + static_cast<uint64_t>(r) * stride,
-                                    static_cast<size_t>(row_bytes));
-                    }
+                    stage_copy_rows(slot_host, chunk_src, static_cast<size_t>(rows),
+                                    static_cast<size_t>(row_bytes),
+                                    static_cast<size_t>(stride),
+                                    stage_stream_copy, *staging_copy_threads);
                 }
                 flush_cpu_vram_writes(slot_host);
                 direct_load_bytes += nbytes;

@@ -4544,6 +4544,59 @@ void test_stage_copy_pool_reuse() {
     KFD_CHECK(worker_ok);
 }
 
+void test_stage_copy_rows() {
+    constexpr size_t kRows = 300u;
+    constexpr size_t kRowBytes = 4099u;  // odd length exercises per-row tails
+    constexpr size_t kStride = kRowBytes + 13u;
+    const auto align64 = [](const uint8_t* p) -> uint8_t* {
+        return reinterpret_cast<uint8_t*>(
+            (reinterpret_cast<uintptr_t>(p) + 63u) & ~uintptr_t{63u});
+    };
+    std::vector<uint8_t> src(kRows * kStride + 64u, 0xC7u);
+    for (size_t i = 0u; i < src.size(); ++i) {
+        src[i] = static_cast<uint8_t>((i * 23u + (i >> 5) * 7u) & 0xFFu);
+    }
+    const auto* src_rows = src.data() + 16u;
+    for (bool stream : {false, true}) {
+        for (uint32_t threads : {1u, 2u, 3u, 4u, 8u}) {
+            std::vector<uint8_t> out(kRows * kRowBytes + 256u, 0x91u);
+            uint8_t* dst = align64(out.data() + 64u);
+            stage_copy_rows(dst, src_rows, kRows, kRowBytes, kStride, stream, threads);
+            for (size_t r = 0u; r < kRows; ++r) {
+                KFD_CHECK(std::equal(dst + r * kRowBytes,
+                                     dst + (r + 1u) * kRowBytes,
+                                     src_rows + r * kStride));
+            }
+            KFD_CHECK(dst[-1] == 0x91u && dst[kRows * kRowBytes] == 0x91u);
+        }
+        // Contiguous source delegates to the bytes path.
+        std::vector<uint8_t> contig(kRows * kRowBytes);
+        for (size_t i = 0u; i < contig.size(); ++i) {
+            contig[i] = static_cast<uint8_t>((i * 11u + 5u) & 0xFFu);
+        }
+        std::vector<uint8_t> out(kRows * kRowBytes + 128u, 0x42u);
+        uint8_t* dst = align64(out.data() + 64u);
+        stage_copy_rows(dst, contig.data(), kRows, kRowBytes, kRowBytes, stream, 4u);
+        KFD_CHECK(std::equal(dst, dst + contig.size(), contig.begin()));
+        KFD_CHECK(dst[-1] == 0x42u && dst[contig.size()] == 0x42u);
+    }
+    // Copying below the threaded size threshold stays on the raw row loop.
+    std::vector<uint8_t> tiny(8u * kStride, 0x55u);
+    std::vector<uint8_t> tiny_out(8u * kRowBytes + 64u, 0x66u);
+    uint8_t* tiny_dst = align64(tiny_out.data() + 32u);
+    stage_copy_rows(tiny_dst, tiny.data(), 8u, kRowBytes, kStride, true, 4u);
+    for (size_t r = 0u; r < 8u; ++r) {
+        KFD_CHECK(std::equal(tiny_dst + r * kRowBytes,
+                             tiny_dst + (r + 1u) * kRowBytes,
+                             tiny.data() + r * kStride));
+    }
+    // Invalid stride must not touch the destination.
+    std::vector<uint8_t> untouched(1024u, 0xA9u);
+    stage_copy_rows(untouched.data(), src_rows, 8u, 64u, 32u, false, 4u);
+    KFD_CHECK(std::all_of(untouched.begin(), untouched.end(),
+                          [](uint8_t v) { return v == 0xA9u; }));
+}
+
 } // namespace
 
 int main() {
@@ -4599,6 +4652,7 @@ int main() {
     test_sdma_staging_slot_config();
     test_repack_stream_slot_config();
     test_stage_copy_pool_reuse();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (52/52, 0 HIP, 0 ROCr)\n";
+    test_stage_copy_rows();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (53/53, 0 HIP, 0 ROCr)\n";
     return 0;
 }

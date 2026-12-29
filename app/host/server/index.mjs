@@ -45,6 +45,8 @@ import * as serving from './serving.mjs';
 import { createRequestGuard } from './request-guard.mjs';
 import * as store from './store.mjs';
 import { createChatStore, drainChatStore } from './chat-store.mjs';
+import { openHistoryDb } from './history-db.mjs';
+import { createUiResumeRoute } from './ui-resume.mjs';
 import { busyHelper, createHelperRecords } from './chat-helper-records.mjs';
 import { makePrivateDir } from './private-file.mjs';
 import * as supervisor from './supervisor.mjs';
@@ -136,6 +138,8 @@ const insideApp = path => { const rel = relative(ROOT, resolve(path)); return re
 const hub = new EventHub();
 /** The chats, as files in the profile's data folder (chat-store.mjs). */
 const chatStore = createChatStore({ dir: store.DATA_DIR, privateDir: makePrivateDir });
+const historyDb = openHistoryDb(store.DATA_DIR);
+const uiResume = createUiResumeRoute(historyDb);
 const inFlightChatSaves = new Set();
 const trackChatSave = fn => {
   const p = Promise.resolve().then(fn);
@@ -601,7 +605,7 @@ const staticFile = createStaticHandler({ distDir: DIST, guard });
 
 const handleCoreApi = createCoreApiRoutes({
   HERE, ROOT, DIST, PORT, HOST, WORKSPACE,
-  hub, store, chatStore, trackChatSave, helperRecords, modelProviders, withPictureAnswers, imageModels,
+  hub, store, chatStore, historyDb, uiResume, trackChatSave, helperRecords, modelProviders, withPictureAnswers, imageModels,
   control, appUi, appVersion, appUpdater, shellNotifier, shellState, native, agent, agentTools,
   visualBrowser, visualBrowserToken, activeVisualTurns, cognitiveMemoryToken, cognitiveMemoryStore,
   workspaceIndexManager, executeCognitiveMemoryTool, hardware, models, engine, monitor, serving,
@@ -913,6 +917,7 @@ const shutdown = async () => {
   await Promise.allSettled([localShare.stop(),cloudflare.stop(),handleCoreApi.stopGlimmer?.(),native.close(),agent.close(),visualBrowser.close(),localRlhf.shutdown()]);
   cognitiveMemoryStore.close();
   workspaceIndexManager.close();
+  historyDb.close();
   await drainChatStore(chatStore, { timeoutMs: 1000 });
   process.exit(0);
 };

@@ -148,8 +148,9 @@ export function getSavedDraftRaw(key: string): string | null {
 }
 
 function flushDraftToStorage(key: string, value: string): void {
+  const previous = getSavedDraftRaw(key);
   writeSavedDraft(key, value);
-  try { syncDraftToResume(key, value); } catch { }
+  try { syncDraftToResume(key, value, previous); } catch { }
 }
 
 export function cleanQuotePreview(raw: string): string {

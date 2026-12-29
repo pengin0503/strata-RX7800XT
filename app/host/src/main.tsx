@@ -8,6 +8,7 @@ import { App } from './app/App';
 import { installDropGuard } from './components/DropZone';
 import { startRecovery } from './lib/recovery';
 import { translationsReady } from './lib/i18n';
+import { prepareUiResume } from './lib/ui-resume';
 
 const el = document.getElementById('root');
 if (!el) throw new Error('#root missing');
@@ -22,12 +23,16 @@ const syncWindowVisibility = () => {
 syncWindowVisibility();
 document.addEventListener('visibilitychange', syncWindowVisibility);
 
-void translationsReady().then(() => {
-  createRoot(el).render(
-    <StrictMode>
-      <App />
-    </StrictMode>,
-  );
+// Upstream v0.2.45 Web UI R4: read the host's SQLite draft journal before the
+// router/composer mount, then let hydrateInitialUiResume restore unsent input.
+void prepareUiResume().finally(() => {
+  void translationsReady().then(() => {
+    createRoot(el).render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+  });
 });
 
 import './styles/annotation-fixes.css';

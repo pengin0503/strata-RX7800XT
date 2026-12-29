@@ -75,6 +75,8 @@ export function createCoreApiRoutes(ctx) {
     hub,
     store,
     chatStore,
+    historyDb,
+    uiResume,
     trackChatSave,
     helperRecords,
     modelProviders,
@@ -685,6 +687,22 @@ export function createCoreApiRoutes(ctx) {
 
   const handleCoreApi = async function handleCoreApi(req, res, path, method, url) {
     if (path === '/api/fonts' && method === 'GET') return json(res, 200, await systemFonts());
+
+    // --- persistent UI resume journal (Web UI R4): unsent drafts and location.
+    if (path === '/api/ui-resume') {
+      if (req.headers['x-strata-client'] !== 'ui') return error(res, 403, 'Not allowed.');
+      if (method !== 'GET' && method !== 'PUT') return error(res, 405, 'Method not allowed.');
+      const profile = req.headers['x-strata-window'];
+      try {
+        const edit = method === 'PUT' ? JSON.parse((await readRaw(req, 400 * 1024)).toString('utf8') || 'null') : undefined;
+        return json(res, 200, uiResume(profile, edit));
+      } catch (e) {
+        const failure = (e instanceof SyntaxError || e instanceof InvalidJsonError)
+          ? { status: 400, message: 'The request must be JSON.', code: 'bad-json' }
+          : storeFailure(e);
+        return error(res, failure.status, failure.message, { code: failure.code });
+      }
+    }
 
     // --- chats: one file each in the data folder -----------------------------
     // Not held back by a model folder move: saving a chat has nothing to do with the models. A page must name itself (x-strata-client), which

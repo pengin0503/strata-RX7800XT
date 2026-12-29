@@ -88,6 +88,22 @@ int main() {
         check(!p.choose(3, 7, 8).lookup, "a mediocre lookup does not replace a strong MTP window");
     }
     {
+        // D3 (#8501): 24 consecutive declined lookup offers in a match bucket re-probe suffix lookup once.
+        DraftPolicy p(6);
+        for (int i = 0; i < 50; ++i) p.observe(false, 4, 2, 0, cost(4));
+        for (int t = 2; t <= 6; ++t) p.observe(false, t, 0, 0, cost(t));
+        for (int i = 0; i < 40; ++i) p.observe(true, 6, 0, 4, cost(6));      // short matches, all rejected
+        int declined = 0;
+        for (int i = 0; i < 23; ++i) {
+            if (p.choose(4, 5, 4).lookup) break;
+            ++declined;
+        }
+        check(declined == 23, "D3: first 23 consecutive declined lookup offers do not probe");
+        const DraftPolicy::Pick probe = p.choose(4, 5, 4);
+        check(probe.lookup && probe.t == 6, "D3: the 24th consecutive declined offer re-probes suffix lookup");
+        check(!p.choose(4, 5, 4).lookup, "D3: the declined counter resets after the re-probe");
+    }
+    {
         DraftPolicy p(6);
         for (int i = 0; i < 50; ++i) p.observe(false, 4, 3, 0, cost(4));      // a near-perfect MTP, only size 4 seen
         const DraftPolicy::Pick k = p.choose(4, 5, 40);

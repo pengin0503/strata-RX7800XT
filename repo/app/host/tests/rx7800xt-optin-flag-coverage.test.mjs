@@ -25,6 +25,8 @@ const KFD_GUI_OPTINS = Object.freeze([
   'STRATA_KFD_ROTG4_FP16_BUDGET',
   'STRATA_KFD_GGUF_FAST_SKIP',
   'STRATA_KFD_OVERLAP_TOKENIZER',
+  'STRATA_KFD_DIRECT_VRAM_LOAD',
+  'STRATA_KFD_STAGING_STREAM_COPY',
 ]);
 
 test('every opt-in spec is default-OFF and covered by every preset', () => {

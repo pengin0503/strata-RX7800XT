@@ -147,6 +147,22 @@ export const OPTIN_FLAG_SPECS = Object.freeze([
     defaultValue: '0',
     category: 'transfer',
   }),
+  Object.freeze({
+    key: 'STRATA_KFD_DIRECT_VRAM_LOAD',
+    label: 'KFD Direct Host-Mapped VRAM Load',
+    pr: 'rx7800xt-opt',
+    description: 'Write target/head slabs and drafter bytes directly through CPU-mapped VRAM (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'transfer',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_STAGING_STREAM_COPY',
+    label: 'KFD Streaming Staging Copy',
+    pr: 'rx7800xt-opt',
+    description: 'Runtime-dispatched streaming stores into GTT staging slots (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'transfer',
+  }),
 ]);
 
 export const OPTIN_FLAG_KEYS = Object.freeze(OPTIN_FLAG_SPECS.map(spec => spec.key));

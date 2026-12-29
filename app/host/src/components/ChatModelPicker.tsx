@@ -167,8 +167,8 @@ function LegacyChatModelPicker() {
       {tr(version ? <div className="stack stack--sm"><p><strong>{tr(version.family)}</strong><br /><span className="small muted">{tr(version.name)} · {tr(version.quant)} · {tr(safeDiskGb(version.diskGb))}</span></p>
         <p className="small">{tr("This switches the model version for all chats. Your conversations stay saved.")}</p>
         {tr(status?.busy ? <Bar value={safePct} label={tr(version.progress?.stage ?? status.label)}/> : null)}
-        {tr(tooBig ? <p className="small inline-error">{tr("This version needs more memory at the current context. Choose a smaller version or reduce context in Engine.")}</p> : null)}
-        {tr(!lifecycle.allowed ? <p className="small muted">{tr(lifecycle.reason)}</p> : null)}
+        {tr(tooBig ? <p className="small inline-error" role="alert">{tr("This version needs more memory at the current context. Choose a smaller version or reduce context in Engine.")}</p> : null)}
+        {tr(!lifecycle.allowed ? <p className="small muted" role="status">{tr(lifecycle.reason)}</p> : null)}
         {tr(error || version.error ? <ErrorNotice message={error || version.error!}/> : null)}
       </div> : null)}
     </Dialog>

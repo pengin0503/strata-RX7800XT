@@ -6,6 +6,9 @@ Covered:
     engine/src/program/generate.cpp): extracted verbatim and compiled against
     a small fake CUDA/HIP runtime to check per-device non-blocking lanes,
     portable page-locked mirrors, growth, fallback and error propagation.
+  * #11641 tight-HIP Q8_0 in-place auto-selection policy
+    (native_dense_q8_tight_hip_inplace in engine/include/strata/core/native_dense.hpp)
+    and its live wiring in engine/src/core/native_dense.cpp.
 """
 
 from __future__ import annotations
@@ -356,6 +359,53 @@ class Upstream0245QwenNanoPortsTest(unittest.TestCase):
         self.assertIn("cudaMemcpyAsync", lam)
         self.assertIn("static std::map<int, Lane> lanes", lam)
 
+    def test_native_dense_q8_tight_hip_policy_11641(self):
+        gxx = shutil.which("g++")
+        if gxx is None:
+            self.skipTest("g++ not available")
+        harness = r"""
+#include "strata/core/native_dense.hpp"
+#include <cassert>
+#include <cstdint>
+using strata::core::native_dense_q8_tight_hip_inplace;
+int main() {
+    constexpr uint64_t GiB = 1ull << 30;
+    assert(!native_dense_q8_tight_hip_inplace(false, nullptr, 16 * GiB, true));   // not HIP
+    assert(!native_dense_q8_tight_hip_inplace(true, nullptr, 16 * GiB, false));   // packed off
+    assert(native_dense_q8_tight_hip_inplace(true, nullptr, 16 * GiB, true));
+    assert(native_dense_q8_tight_hip_inplace(true, "1", 16 * GiB, true));
+    assert(native_dense_q8_tight_hip_inplace(true, "", 16 * GiB, true));
+    assert(!native_dense_q8_tight_hip_inplace(true, "0", 16 * GiB, true));        // opt out
+    assert(!native_dense_q8_tight_hip_inplace(true, "00", 16 * GiB, true));       // starts with 0
+    assert(native_dense_q8_tight_hip_inplace(true, "false", 16 * GiB, true));
+    assert(!native_dense_q8_tight_hip_inplace(true, nullptr, 0, true));
+    assert(native_dense_q8_tight_hip_inplace(true, nullptr, 20 * GiB, true));     // boundary inclusive
+    assert(!native_dense_q8_tight_hip_inplace(true, nullptr, 20 * GiB + 1, true));
+    assert(native_dense_q8_tight_hip_inplace(true, nullptr, 8 * GiB, true));
+    assert(!native_dense_q8_tight_hip_inplace(true, nullptr, 24 * GiB, true));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src = pathlib.Path(td) / "nd.cpp"
+            exe = pathlib.Path(td) / "nd"
+            src.write_text(harness, encoding="utf-8")
+            cp = subprocess.run(
+                [gxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-I",
+                 str(REPO_ROOT / "engine" / "include"), str(src), "-o", str(exe)],
+                capture_output=True, text=True)
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            rp = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(rp.returncode, 0, rp.stdout + rp.stderr)
+
+        cpp = NATIVE_DENSE_CPP.read_text(encoding="utf-8")
+        # Live wiring: both pricing and upload use the helper; env opt-out and Q8_PACKED gate preserved.
+        self.assertIn("q8_tight_hip_auto_inplace", cpp)
+        self.assertGreaterEqual(cpp.count("q8_tight_hip_auto_inplace("), 3)
+        self.assertIn('std::getenv("STRATA_Q8_INPLACE")', cpp)
+        self.assertIn("native_q8_0_inplace_enabled()", cpp)
+        self.assertIn("native_q8_0_packed_enabled()", cpp)
+        self.assertIn("#11641", cpp)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,17 @@ namespace strata::core {
 class WeightTable;
 struct WeightRef;
 
+/// #11641: on <= 20 GiB discrete HIP cards (16 GB RX 7800 XT included), duplicating Q8_0 matrices for
+/// STRATA_Q8_PACKED costs ~1.9 GiB of expert-cache slots. Auto-select the in-place packed layout when the
+/// caller enables Q8_PACKED, unless STRATA_Q8_INPLACE=0 explicitly opts out. Pure policy helper (host-testable).
+inline bool native_dense_q8_tight_hip_inplace(bool hip_build, const char* q8_inplace_env,
+                                              uint64_t total_device_bytes, bool q8_packed_enabled) noexcept {
+    if (!hip_build || !q8_packed_enabled) return false;
+    if (q8_inplace_env != nullptr && q8_inplace_env[0] == '0') return false;
+    constexpr uint64_t kTightHipBytes = 20ull << 30;
+    return total_device_bytes > 0 && total_device_bytes <= kTightHipBytes;
+}
+
 // Experimental GDN/QSA/shared-expert projection overrides. Upload unchanged native GGUF
 // blocks once, then attach them to the matching canonical WeightRef. Unsupported
 // types retain their canonical paths. Owns one Q8_1 scratch vector shared by all

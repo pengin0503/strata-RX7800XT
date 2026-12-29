@@ -46,6 +46,34 @@ uint64_t alloc_bytes(uint64_t bytes) {
     return (bytes + kAllocGranule - 1) / kAllocGranule * kAllocGranule;
 }
 
+// #11641: cached tight-card probe for the automatic in-place Q8_0 packed layout.
+uint64_t q8_tight_hip_total_bytes() noexcept {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    static const uint64_t total = [] {
+        size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return uint64_t{0};
+        }
+        return static_cast<uint64_t>(total_bytes);
+    }();
+    return total;
+#else
+    return uint64_t{0};
+#endif
+}
+
+bool q8_tight_hip_auto_inplace(bool q8_packed_enabled) noexcept {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    static const bool tight = native_dense_q8_tight_hip_inplace(
+        true, std::getenv("STRATA_Q8_INPLACE"), q8_tight_hip_total_bytes(), true);
+    return tight && q8_packed_enabled;
+#else
+    (void) q8_packed_enabled;
+    return false;
+#endif
+}
+
 // Opt-in Qwen4-27B Dense 100%-VRAM fast-path guard (strictly default OFF => zero behavior change; dynamic env check).
 bool qwen4_27b_dense_vram_guard_enabled() noexcept {
     if (qwen4_27b_dense_planner_enabled()) return true;
@@ -311,7 +339,8 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
         std::unordered_set<const WeightRef*> seen;
         std::unordered_set<std::string> hc_seen;
         const bool q8_packed = strata::kernels::native_q8_0_packed_enabled();
-        const bool q8_inplace = q8_packed && strata::kernels::native_q8_0_inplace_enabled();
+        const bool q8_inplace = q8_packed && (strata::kernels::native_q8_0_inplace_enabled() ||
+                                               q8_tight_hip_auto_inplace(q8_packed));
         uint64_t total = 0;
         auto in_stage = [&](const std::string& name) {
             const int64_t l = blk_layer_index(name);
@@ -484,8 +513,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         const bool hc_q8 = hc_q8_env();
         const bool hc_q8_inject = hc_q8 && hc_q8_inject_env();
         const bool hc_stage_local = hc_q8 && hc_q8_stage_local();
-        const bool q8_inplace_on = strata::kernels::native_q8_0_inplace_enabled();
         const bool q8_packed_on = strata::kernels::native_q8_0_packed_enabled();
+        const bool q8_inplace_on = strata::kernels::native_q8_0_inplace_enabled() ||
+                                   q8_tight_hip_auto_inplace(q8_packed_on);
         const bool manifest_on = strata::core::manifest::enabled();
         std::vector<Pending> pending;
         pending.reserve(512);

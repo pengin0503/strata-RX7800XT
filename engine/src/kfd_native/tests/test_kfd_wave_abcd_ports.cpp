@@ -4970,6 +4970,85 @@ void test_sdma_staging_upload_rows() {
         }
     }
 }
+void test_sdma_staging_gap_fill() {
+    KFD_CHECK(!staging_gap_fill_enabled(nullptr));
+    KFD_CHECK(!staging_gap_fill_enabled(""));
+    KFD_CHECK(!staging_gap_fill_enabled("0"));
+    KFD_CHECK(!staging_gap_fill_enabled("true"));
+    KFD_CHECK(staging_gap_fill_enabled("1"));
+    using Packet = std::array<uint32_t, 11>;
+    struct Result {
+        std::vector<uint8_t> dest;
+        std::vector<Packet> packets;
+    };
+    const auto run = [&](size_t slot_bytes, uint64_t dst_va,
+                         uint64_t gap, uint64_t max_gap, bool cross_slot) {
+        alignas(64) std::array<uint8_t, 32> slot0{};
+        alignas(64) std::array<uint8_t, 32> slot1{};
+        constexpr uint64_t kSlot0Va = 0x1000ull;
+        const uint64_t kSlot1Va = kSlot0Va + slot_bytes;
+        std::vector<uint8_t> dest(64u, 0xEEu);
+        volatile uint32_t fence = 0u;
+        Result result;
+        std::array<SdmaStagingSlot, 2> slots{{
+            {slot0.data(), kSlot0Va, slot_bytes},
+            {slot1.data(), kSlot1Va, slot_bytes},
+        }};
+        SdmaStagingRing ring(
+            slots, &fence, 0x3000ull,
+            [&](const uint32_t* pkt, uint32_t count) {
+                KFD_CHECK(count == 11u);
+                Packet copy{};
+                std::copy_n(pkt, count, copy.begin());
+                const uint64_t src_va = (static_cast<uint64_t>(copy[4]) << 32) | copy[3];
+                const uint64_t dst = (static_cast<uint64_t>(copy[6]) << 32) | copy[5];
+                const auto* src = (src_va == kSlot0Va ? slot0.data() : slot1.data());
+                std::memcpy(dest.data() + (dst - dst_va), src, copy[1] + 1u);
+                result.packets.push_back(copy);
+            },
+            [&](uint32_t seq) { fence = seq; return true; });
+        const uint8_t a[6] = {1u, 2u, 3u, 4u, 5u, 6u};
+        const uint8_t b[5] = {11u, 12u, 13u, 14u, 15u};
+        KFD_CHECK(ring.upload_tensor(a, dst_va, cross_slot ? 6u : 3u, max_gap));
+        KFD_CHECK(ring.upload_tensor(b, dst_va + (cross_slot ? 6u : 3u) + gap,
+                                     cross_slot ? 5u : 2u, max_gap));
+        KFD_CHECK(ring.flush_all());
+        result.dest = std::move(dest);
+        return result;
+    };
+    {
+        // Small alignment gap: one staged run writes zero padding in place.
+        const auto filled = run(16u, 0x2000ull, 2u, kStagingGapFillMaxBytes, false);
+        KFD_CHECK(filled.packets.size() == 1u);
+        KFD_CHECK(filled.packets[0][1] + 1u == 7u);
+        const std::array<uint8_t, 8> expected{1u, 2u, 3u, 0u, 0u, 11u, 12u, 0xEEu};
+        KFD_CHECK(std::equal(expected.begin(), expected.end(), filled.dest.begin()));
+        // Original behavior with max_gap=0 keeps the gap untouched and splits.
+        const auto split = run(16u, 0x2000ull, 2u, 0u, false);
+        KFD_CHECK(split.packets.size() == 2u);
+        const std::array<uint8_t, 8> split_expected{1u, 2u, 3u, 0xEEu, 0xEEu, 11u, 12u, 0xEEu};
+        KFD_CHECK(std::equal(split_expected.begin(), split_expected.end(), split.dest.begin()));
+    }
+    {
+        // A gap larger than max_gap still ends the pending run without writing it.
+        const auto big = run(16u, 0x2000ull, 8u, 2u, false);
+        KFD_CHECK(big.packets.size() == 2u);
+        const std::array<uint8_t, 14> expected{
+            1u, 2u, 3u, 0xEEu, 0xEEu, 0xEEu, 0xEEu, 0xEEu, 0xEEu, 0xEEu, 0xEEu, 11u, 12u, 0xEEu};
+        KFD_CHECK(std::equal(expected.begin(), expected.end(), big.dest.begin()));
+    }
+    {
+        // Gap fill can cross a staging slot boundary; both chunks stay exact.
+        const auto cross = run(8u, 0x2000ull, 4u, kStagingGapFillMaxBytes, true);
+        KFD_CHECK(cross.packets.size() == 2u);
+        KFD_CHECK(cross.packets[0][1] + 1u == 8u);
+        KFD_CHECK(cross.packets[1][1] + 1u == 7u);
+        const std::array<uint8_t, 16> expected{
+            1u, 2u, 3u, 4u, 5u, 6u, 0u, 0u, 0u, 0u, 11u, 12u, 13u, 14u, 15u, 0xEEu};
+        KFD_CHECK(std::equal(expected.begin(), expected.end(), cross.dest.begin()));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -5030,6 +5109,7 @@ int main() {
     test_stage_copy_pool_reuse();
     test_stage_copy_rows();
     test_sdma_staging_upload_rows();
+    test_sdma_staging_gap_fill();
     std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (56/56, 0 HIP, 0 ROCr)\n";
     return 0;
 }

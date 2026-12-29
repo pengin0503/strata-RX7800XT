@@ -103,6 +103,16 @@ inline void flush_cpu_vram_writes(const void* addr) noexcept {
 inline constexpr uint32_t kMaxStagingCopyThreads = 8u;
 inline constexpr size_t kMinThreadedStageCopyBytes = 1ull << 20;
 
+// Default-OFF load-time experiment: continue a staged upload run across the
+// small 256-byte slab alignment gaps between consecutive tensors, writing
+// zeros into the unused padding instead of flushing a partial staging slot.
+// Existing callers pass max_gap=0 and keep the original packet boundaries.
+inline constexpr uint64_t kStagingGapFillMaxBytes = 256ull;
+
+[[nodiscard]] inline bool staging_gap_fill_enabled(const char* setting) noexcept {
+    return setting != nullptr && std::string_view(setting) == "1";
+}
+
 // Default-OFF load-time experiment: split large host staging copies across
 // up to 8 host threads. Unset or empty keeps the original single-thread copy.
 [[nodiscard]] inline std::optional<uint32_t> staging_copy_threads_from_env(
@@ -709,38 +719,22 @@ public:
 
     // Copy the source immediately. Adjacent layer weights can share the last
     // partial slot until a gap, repack or explicit flush ends the run.
-    [[nodiscard]] bool upload_tensor(const void* src, uint64_t dst_vram_va, uint64_t bytes) {
+    [[nodiscard]] bool upload_tensor(const void* src, uint64_t dst_vram_va, uint64_t bytes,
+                                     uint64_t max_gap = 0) {
         if (!bytes) return true;
         const auto cap = plan_.max_chunk_bytes();
         if (!src || !fence_ptr_ || !cap || bytes > UINT64_MAX - dst_vram_va) return false;
-        if (pending_bytes_ && dst_vram_va != pending_dst_ + pending_bytes_) submit_pending();
-
-        const auto* data = static_cast<const uint8_t*>(src);
-        while (bytes) {
-            const auto target = plan_.current_slot;
-            if (!pending_bytes_) {
-                const auto observed = *fence_ptr_;
-                std::atomic_thread_fence(std::memory_order_acquire);
-                plan_.mark_completed(observed);
-                if (plan_.slot_needs_wait(target, observed)) {
-                    if (telemetry_) telemetry_->record_stall();
-                    if (!wait_fn_(plan_.slot_fence[target])) return false;
-                    plan_.mark_completed(*fence_ptr_);
-                }
-                pending_dst_ = dst_vram_va;
+        if (pending_bytes_ && dst_vram_va != pending_dst_ + pending_bytes_) {
+            const uint64_t pending_end = pending_dst_ + pending_bytes_;
+            if (max_gap && dst_vram_va > pending_end &&
+                dst_vram_va - pending_end <= max_gap) {
+                if (!stage_span(pending_end, nullptr, dst_vram_va - pending_end,
+                                /*zero=*/true)) return false;
+            } else {
+                submit_pending();
             }
-
-            const auto chunk = std::min(bytes, cap - pending_bytes_);
-            auto* host = static_cast<uint8_t*>(slots_[target].host_ptr);
-            stage_copy_bytes(host + pending_bytes_, data, static_cast<size_t>(chunk),
-                             stream_copy_, copy_threads_);
-            pending_bytes_ += chunk;
-            if (pending_bytes_ == cap) submit_pending();
-            data += chunk;
-            dst_vram_va += chunk;
-            bytes -= chunk;
         }
-        return true;
+        return stage_span(dst_vram_va, static_cast<const uint8_t*>(src), bytes, /*zero=*/false);
     }
 
     // Row-strided source -> contiguous VRAM destination. The staged byte
@@ -827,6 +821,45 @@ public:
     [[nodiscard]] uint32_t last_submitted_seq() const noexcept { return plan_.next_seq; }
 
 private:
+    // Stage a contiguous destination span into the double-buffered slots.
+    // `zero` fills the span with zeroes (slab alignment padding) without
+    // touching the source.
+    [[nodiscard]] bool stage_span(uint64_t dst_vram_va, const uint8_t* data,
+                                  uint64_t bytes, bool zero) {
+        const auto cap = plan_.max_chunk_bytes();
+        while (bytes) {
+            if (pending_bytes_ && dst_vram_va != pending_dst_ + pending_bytes_) {
+                submit_pending();
+            }
+            const auto target = plan_.current_slot;
+            if (!pending_bytes_) {
+                const auto observed = *fence_ptr_;
+                std::atomic_thread_fence(std::memory_order_acquire);
+                plan_.mark_completed(observed);
+                if (plan_.slot_needs_wait(target, observed)) {
+                    if (telemetry_) telemetry_->record_stall();
+                    if (!wait_fn_(plan_.slot_fence[target])) return false;
+                    plan_.mark_completed(*fence_ptr_);
+                }
+                pending_dst_ = dst_vram_va;
+            }
+            const uint64_t chunk = std::min(bytes, cap - pending_bytes_);
+            auto* host = static_cast<uint8_t*>(slots_[target].host_ptr);
+            if (zero) {
+                std::memset(host + pending_bytes_, 0, static_cast<size_t>(chunk));
+            } else {
+                stage_copy_bytes(host + pending_bytes_, data, static_cast<size_t>(chunk),
+                                 stream_copy_, copy_threads_);
+                data += chunk;
+            }
+            pending_bytes_ += chunk;
+            if (pending_bytes_ == cap) submit_pending();
+            dst_vram_va += chunk;
+            bytes -= chunk;
+        }
+        return true;
+    }
+
     void submit_pending() {
         if (!pending_bytes_) return;
         const auto desc = plan_.next_chunk(0, pending_dst_, pending_bytes_);

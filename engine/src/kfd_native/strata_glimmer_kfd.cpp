@@ -672,6 +672,9 @@ int main(int argc, char** argv) {
         sdma_staging_slot_bytes_from_env(std::getenv("STRATA_KFD_SDMA_SLOT_MIB"));
     const auto repack_stream_slot_bytes =
         repack_stream_slot_bytes_from_env(std::getenv("STRATA_KFD_REPACK_STREAM_MIB"));
+    const uint64_t staging_upload_max_gap =
+        staging_gap_fill_enabled(std::getenv("STRATA_KFD_STAGING_GAP_FILL"))
+            ? kStagingGapFillMaxBytes : 0ull;
     const bool zero_init = !skip_zero_alloc_enabled(std::getenv("STRATA_KFD_SKIP_ZERO_ALLOC"));
     const bool step_exit_gl2_flush =
         pm4::step_exit_gl2_flush_enabled(std::getenv("STRATA_KFD_SKIP_STEP_GL2_FLUSH"));
@@ -1299,7 +1302,7 @@ int main(int argc, char** argv) {
         flush_cpu_vram_writes(tok_embd_buf->host_ptr);
         direct_load_bytes += embd_tv->byte_size;
     } else if (!staging.upload_tensor(embd_tv->host_ptr, tok_embd_buf->gpu_va,
-                                      embd_tv->byte_size)) {
+                                      embd_tv->byte_size, staging_upload_max_gap)) {
         std::cerr << "[FAIL] token_embd VRAM alloc/SDMA upload failed\n";
         return 1;
     }
@@ -1618,7 +1621,7 @@ int main(int argc, char** argv) {
         if (stream_repack && repack_kernel_for(qt)) {
             return stream_repack_upload(src, dst_va, qt, bytes, N, K, src_stride);
         }
-        return staging.upload_tensor(src, dst_va, bytes);
+        return staging.upload_tensor(src, dst_va, bytes, staging_upload_max_gap);
     };
 
     for (uint32_t l = 0; l < L; ++l) {
@@ -1697,7 +1700,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         auto copy_t = [&](uint64_t o, const loader::LoadedTensorView* tv) -> bool {
-            return staging.upload_tensor(tv->host_ptr, slab->gpu_va + o, tv->byte_size);
+            return staging.upload_tensor(tv->host_ptr, slab->gpu_va + o, tv->byte_size,
+                                         staging_upload_max_gap);
         };
         auto copy_q = [&](uint64_t o, const loader::LoadedTensorView* tv, int32_t rows, int32_t cols) -> bool {
             return upload_tensor_or_repack(
@@ -1761,7 +1765,8 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] Output head VRAM alloc failed\n";
         return 1;
     }
-    if (!staging.upload_tensor(t_out_norm->host_ptr, out_norm_buf->gpu_va, t_out_norm->byte_size) ||
+    if (!staging.upload_tensor(t_out_norm->host_ptr, out_norm_buf->gpu_va,
+                               t_out_norm->byte_size, staging_upload_max_gap) ||
         !upload_tensor_or_repack(static_cast<const uint8_t*>(t_out_w->host_ptr),
                                  out_w_buf->gpu_va, out_w_bytes_amd,
                                  static_cast<uint32_t>(t_out_w->ggml_type), lm_v_amd, H) ||
@@ -2062,7 +2067,8 @@ int main(int argc, char** argv) {
                     out_w_buf->gpu_va, tok_embd_buf->gpu_va, d_btaps_f16->gpu_va,
                     V, H, df2_path, staging, df2_rp, tok_embd_qt,
                     wmap.summary.model_name, wmap.summary.parsed_config.max_context,
-                    lm_v_amd, enable_gguf_mmap_parse, std::move(df2_stream))) {
+                    lm_v_amd, enable_gguf_mmap_parse, std::move(df2_stream),
+                    staging_upload_max_gap)) {
                 if (tmp_rp.size) drv.free_buffer(tmp_rp);
                 return 1;
             }

@@ -309,7 +309,8 @@ public:
                          uint32_t target_max_context = 0u,
                          int32_t target_out_w_rows = 0,
                          bool inspect_from_mapping = false,
-                         StreamRepackFn stream_repack = {}) {
+                         StreamRepackFn stream_repack = {},
+                         uint64_t upload_max_gap = 0) {
         drv_ = &drv;
         main_cq_ = &main_cq_ring;
         slot_ = gtt_slot;
@@ -463,14 +464,16 @@ public:
                     const size_t nb = std::min(kChunkBlocks, total_blocks - off);
                     df2_dequant_q8_0_blocks_to_bf16(src_bytes + off * 34ull, q8_bf16_chunk.data(), nb);
                     const uint64_t chunk_bytes = static_cast<uint64_t>(nb) * 64ull;
-                    if (!staging.upload_tensor(q8_bf16_chunk.data(), dst_va, chunk_bytes)) {
+                    if (!staging.upload_tensor(q8_bf16_chunk.data(), dst_va, chunk_bytes,
+                                               upload_max_gap)) {
                         std::cerr << "[FAIL] Df2 Q8_0->BF16 selector upload failed\n";
                         return false;
                     }
                     dst_va += chunk_bytes;
                 }
             } else {
-                if (!staging.upload_tensor(entry.tv->host_ptr, *entry.out_va, entry.tv->byte_size)) {
+                if (!staging.upload_tensor(entry.tv->host_ptr, *entry.out_va,
+                                           entry.tv->byte_size, upload_max_gap)) {
                     std::cerr << "[FAIL] Df2 weight upload failed\n";
                     return false;
                 }

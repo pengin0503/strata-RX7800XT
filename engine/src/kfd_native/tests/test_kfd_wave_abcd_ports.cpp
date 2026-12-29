@@ -4240,6 +4240,60 @@ void test_port_upstream_11615_swa_tail_checkpoint() {
     }
 }
 
+// 47. Stream repack planner (STRATA_KFD_STREAM_REPACK=1, default OFF).
+void test_stream_repack_planner() {
+    static_assert(kRepackStreamSlotBytes == (32ull << 20));
+    static_assert(kRepackStreamBytes == 2ull * kRepackStreamSlotBytes);
+    static_assert(kRepackStreamBytes < kRepackBytes);
+    KFD_CHECK(!repack_stream_enabled(nullptr));
+    KFD_CHECK(!repack_stream_enabled(""));
+    KFD_CHECK(!repack_stream_enabled("0"));
+    KFD_CHECK(!repack_stream_enabled("true"));
+    KFD_CHECK(repack_stream_enabled("1"));
+
+    constexpr uint32_t N = 202048u;
+    constexpr uint64_t row = 26ull * 210ull; // Q6_K H=6656 row
+    constexpr uint64_t bytes = row * N;
+    KFD_CHECK(repack_batch_rows_cap(bytes, N, kRepackBytes) == repack_batch_rows(bytes, N));
+    const uint32_t batch = repack_batch_rows_cap(bytes, N, kRepackStreamSlotBytes);
+    KFD_CHECK(batch >= 16u && batch % 16u == 0u);
+    KFD_CHECK(static_cast<uint64_t>(batch) * row <= kRepackStreamSlotBytes);
+    KFD_CHECK(static_cast<uint64_t>(batch + 16u) * row > kRepackStreamSlotBytes);
+    const uint32_t chunks = repack_chunk_count(bytes, N, kRepackStreamSlotBytes);
+    KFD_CHECK(chunks == (N + batch - 1u) / batch);
+
+    uint32_t row_next = 0u;
+    uint32_t slot = 0u;
+    uint32_t slot_counts[2] = {0u, 0u};
+    while (row_next < N) {
+        const uint32_t rows = std::min<uint32_t>(batch, N - row_next);
+        KFD_CHECK(rows % 16u == 0u);
+        KFD_CHECK(static_cast<uint64_t>(rows) * row <= kRepackStreamSlotBytes);
+        ++slot_counts[slot];
+        slot ^= 1u;
+        row_next += rows;
+    }
+    KFD_CHECK(row_next == N);
+    KFD_CHECK(slot_counts[0] + slot_counts[1] == chunks);
+    KFD_CHECK(slot_counts[0] - slot_counts[1] <= 1u);
+
+    // Smaller IQ3_S FFN rows still split into full 16-row tiles when capped.
+    constexpr uint32_t small_n = 1024u;
+    constexpr uint64_t iq3_row = 26ull * 110ull;
+    const uint32_t small_batch = repack_batch_rows_cap(iq3_row * small_n, small_n, kRepackStreamSlotBytes);
+    KFD_CHECK(small_batch == small_n); // whole tensor fits in one 32 MiB slot
+    KFD_CHECK(repack_chunk_count(iq3_row * small_n, small_n, kRepackStreamSlotBytes) == 1u);
+
+    // Invalid shapes/limits never yield a partial tile.
+    KFD_CHECK(repack_batch_rows_cap(0, 16u, kRepackStreamSlotBytes) == 0u);
+    KFD_CHECK(repack_batch_rows_cap(16u * 100u, 15u, kRepackStreamSlotBytes) == 0u);
+    KFD_CHECK(repack_batch_rows_cap(100u, 20u, kRepackStreamSlotBytes) == 0u);
+    KFD_CHECK(repack_batch_rows_cap(16u * 100u, 16u, 16u * 100u - 1u) == 0u);
+    KFD_CHECK(repack_batch_rows_cap(16u * 100u, 16u, 0u) == 0u);
+    KFD_CHECK(repack_chunk_count(16u * 100u, 16u, 16u * 100u) == 1u);
+    KFD_CHECK(repack_chunk_count(0u, 16u, kRepackStreamSlotBytes) == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -4288,6 +4342,7 @@ int main() {
     test_port35_system_prefix_checkpoint();
     test_rotg4_splitk_and_vocab_parallel_lm_head();
     test_port_upstream_11615_swa_tail_checkpoint();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (45/45, 0 HIP, 0 ROCr)\n";
+    test_stream_repack_planner();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (46/46, 0 HIP, 0 ROCr)\n";
     return 0;
 }

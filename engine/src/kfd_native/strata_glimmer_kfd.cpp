@@ -661,6 +661,8 @@ int main(int argc, char** argv) {
     const char* gguf_mmap_parse_env = std::getenv("STRATA_KFD_GGUF_MMAP_PARSE");
     const bool enable_gguf_mmap_parse =
         gguf_mmap_parse_env != nullptr && std::string_view(gguf_mmap_parse_env) == "1";
+    const bool enable_stream_repack =
+        repack_stream_enabled(std::getenv("STRATA_KFD_STREAM_REPACK"));
     const bool zero_init = !skip_zero_alloc_enabled(std::getenv("STRATA_KFD_SKIP_ZERO_ALLOC"));
     bool disable_head_screen = false;
     int32_t hs_hot         = 16;
@@ -1195,6 +1197,7 @@ int main(int argc, char** argv) {
     auto sdma_ring = sq_res->as_sdma_ring();
     auto* slot     = static_cast<GttControlSlot*>(gtt_buf->host_ptr);
     const uint64_t sdma_fva = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_ctx_done);
+    const uint64_t fence_va = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_verify_done);
     SdmaTelemetryCounters sdma_stats{};
     SdmaStagingRing staging(
         std::array<SdmaStagingSlot, 2>{{
@@ -1380,6 +1383,120 @@ int main(int argc, char** argv) {
     const bool hetero_on = hetero_plan.enabled;
     const int32_t I_amd  = hetero_on ? hetero_plan.I_amd : I;
 
+    // Experimental load-time path (STRATA_KFD_STREAM_REPACK=1, default OFF):
+    // stream each repacked matrix through two small VRAM slots and let the
+    // tile-SOA kernel write the final slab directly. This removes the initial
+    // final-slab upload and the temporary-to-slab SDMA copy-back, and overlaps
+    // the next chunk upload with the previous repack kernel. Restricted to the
+    // single-GPU target + output-head path so hetero and skip-repack keep their
+    // existing layout and ordering.
+    const bool stream_repack = enable_stream_repack && !hetero_on && !skip_repack;
+    if (enable_stream_repack && !stream_repack) {
+        std::cerr << "[WARN] STRATA_KFD_STREAM_REPACK=1 requires single-GPU target repack"
+                  << " (not hetero and not --skip-repack); using the default load path\n";
+    }
+    uint32_t rp_seq = slot->seq_verify_done;
+    auto repack_kernel_for = [&](uint32_t qt) -> const elf::ResolvedKernel* {
+        if (qt == 18u) return k_rep_iq3xxs;
+        if (qt == 12u) return k_rep_q4k;
+        if (qt == 21u) return k_rep_iq3s;
+        if (qt == 13u) return k_rep_q5k;
+        if (qt == 14u) return k_rep_q6k;
+        if (qt == 8u) return k_rep_q8_0;
+        return nullptr;
+    };
+    KernargArena stream_arena;
+    KfdQueue stream_queue{};
+    pm4::ComputeRing stream_cq_ring{};
+    KfdBuffer stream_ib{}, stream_tmp{};
+    std::array<pm4::StaticIB, 2> stream_ib_slots{};
+    std::array<uint32_t, 2> stream_pending_seq{0u, 0u};
+    uint32_t stream_next_slot = 0u;
+    uint32_t stream_chunks = 0u;
+    std::chrono::steady_clock::time_point stream_start{};
+    if (stream_repack) {
+        auto sib = drv.alloc_buffer(MemoryDomain::GttCoherent, 256u << 10, true,
+                                    abi::kGpuPageSize, true);
+        auto stmp = drv.alloc_buffer(MemoryDomain::VramData, kRepackStreamBytes, false);
+        auto sq = drv.create_compute_queue(65536u, 7u);
+        if (!sib || !stmp || !sq || !stream_arena.init(drv, 4ull << 20, MemoryDomain::GttCoherent)) {
+            std::cerr << "[FAIL] Stream repack setup failed\n";
+            return 1;
+        }
+        stream_ib = *sib;
+        stream_tmp = *stmp;
+        stream_queue = *sq;
+        stream_cq_ring = stream_queue.as_compute_ring();
+        constexpr uint32_t kSlotDw = static_cast<uint32_t>((128u << 10) / sizeof(uint32_t));
+        stream_ib_slots[0] = pm4::StaticIB{
+            static_cast<uint32_t*>(stream_ib.host_ptr), stream_ib.gpu_va, 0u, kSlotDw};
+        stream_ib_slots[1] = pm4::StaticIB{
+            static_cast<uint32_t*>(stream_ib.host_ptr) + kSlotDw,
+            stream_ib.gpu_va + (128u << 10), 0u, kSlotDw};
+        stream_start = std::chrono::steady_clock::now();
+    }
+    auto stream_wait_slot = [&](uint32_t s) -> bool {
+        const uint32_t seq = stream_pending_seq[s];
+        if (!seq) return true;
+        if (!spin_wait_gtt_seq(&slot->seq_verify_done, seq, 500'000'000u)) return false;
+        stream_pending_seq[s] = 0u;
+        return true;
+    };
+    auto stream_flush_all = [&]() -> bool {
+        return stream_wait_slot(0u) && stream_wait_slot(1u);
+    };
+    auto stream_repack_upload = [&](const uint8_t* src, uint64_t dst_va, uint32_t qt,
+                                    uint64_t bytes, int32_t N, int32_t K) -> bool {
+        const auto* rk = repack_kernel_for(qt);
+        if (!rk || N <= 0 || K <= 0 || (K & 255) || (N & 15) || !bytes || bytes % static_cast<uint64_t>(N)) {
+            return false;
+        }
+        const uint32_t nb = static_cast<uint32_t>(K / 256);
+        const uint64_t row_bytes = bytes / static_cast<uint64_t>(N);
+        const uint32_t batch = repack_batch_rows_cap(bytes, static_cast<uint32_t>(N),
+                                                     kRepackStreamSlotBytes);
+        if (!batch || (batch & 15u)) return false;
+        for (int32_t row = 0; row < N; row += static_cast<int32_t>(batch)) {
+            const int32_t rows = std::min<int32_t>(static_cast<int32_t>(batch), N - row);
+            if (rows <= 0 || (rows & 15)) return false;
+            const uint32_t s = stream_next_slot;
+            stream_next_slot ^= 1u;
+            if (!stream_wait_slot(s)) return false;
+            const uint64_t tmp_va = stream_tmp.gpu_va +
+                static_cast<uint64_t>(s) * kRepackStreamSlotBytes;
+            const uint64_t nbytes = static_cast<uint64_t>(rows) * row_bytes;
+            if (!staging.upload_tensor(src + static_cast<uint64_t>(row) * row_bytes,
+                                       tmp_va, nbytes) ||
+                !staging.flush_all()) {
+                return false;
+            }
+            auto& ib = stream_ib_slots[s];
+            ib.size_dw = 0u;
+            ib.emit_intra_chain_barrier();
+            if (!HsacoRegistry::emit_kernel(
+                    ib, stream_arena, drv, *rk,
+                    static_cast<uint32_t>(rows / 16), nb, 1u, 16u, 1u, 1u,
+                    RepackTile16Args{tmp_va,
+                                     dst_va + static_cast<uint64_t>(row) * row_bytes,
+                                     rows, static_cast<int32_t>(nb)})) {
+                return false;
+            }
+            ib.finalize();
+            const uint32_t seq = ++rp_seq;
+            stream_cq_ring.submit_ib_step(ib, fence_va, seq, /*send_irq=*/false);
+            stream_pending_seq[s] = seq;
+            ++stream_chunks;
+        }
+        return true;
+    };
+    auto upload_tensor_or_repack = [&](const uint8_t* src, uint64_t dst_va, uint64_t bytes,
+                                       uint32_t qt, int32_t N, int32_t K) -> bool {
+        if (stream_repack && repack_kernel_for(qt)) {
+            return stream_repack_upload(src, dst_va, qt, bytes, N, K);
+        }
+        return staging.upload_tensor(src, dst_va, bytes);
+    };
+
     for (uint32_t l = 0; l < L; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         const auto* t_an  = require_tv(p + "attn_norm.weight");
@@ -1458,18 +1575,28 @@ int main(int argc, char** argv) {
         auto copy_t = [&](uint64_t o, const loader::LoadedTensorView* tv) -> bool {
             return staging.upload_tensor(tv->host_ptr, slab->gpu_va + o, tv->byte_size);
         };
+        auto copy_q = [&](uint64_t o, const loader::LoadedTensorView* tv, int32_t rows, int32_t cols) -> bool {
+            return upload_tensor_or_repack(
+                static_cast<const uint8_t*>(tv->host_ptr), slab->gpu_va + o, tv->byte_size,
+                static_cast<uint32_t>(tv->ggml_type), rows, cols);
+        };
         auto upload_down = [&] {
             const auto dst = slab->gpu_va + o_fd;
-            if (!hetero_on) return staging.upload_tensor(fd_raw, dst, sz_fd_amd);
+            if (!hetero_on) {
+                return upload_tensor_or_repack(fd_raw, dst, sz_fd_amd, qt_fd, H, I_amd);
+            }
             return hetero::upload_weight_rows(
                 [&](const uint8_t* src, uint64_t va, uint64_t n) { return staging.upload_tensor(src, va, n); },
                 fd_raw, dst, H, sz_fd_amd / H, t_fd->byte_size / H);
         };
         if (!copy_t(o_an, t_an) || !copy_t(o_pan, t_pan) || !copy_t(o_fn, t_fn) || !copy_t(o_pfn, t_pfn) ||
             !copy_t(o_qn, t_qn) || !copy_t(o_kn, t_kn) ||
-            !copy_t(o_q, t_q) || !copy_t(o_k, t_k) || !copy_t(o_v, t_v) || !copy_t(o_g, t_g) || !copy_t(o_o, t_o) ||
-            !staging.upload_tensor(t_fg->host_ptr, slab->gpu_va + o_fg, sz_fg_amd) ||
-            !staging.upload_tensor(t_fu->host_ptr, slab->gpu_va + o_fu, sz_fu_amd) ||
+            !copy_q(o_q, t_q, Q, H) || !copy_q(o_k, t_k, KV, H) || !copy_q(o_v, t_v, KV, H) ||
+            !copy_q(o_g, t_g, Q, H) || !copy_q(o_o, t_o, H, Q) ||
+            !upload_tensor_or_repack(static_cast<const uint8_t*>(t_fg->host_ptr),
+                                     slab->gpu_va + o_fg, sz_fg_amd, qt_fg, I_amd, H) ||
+            !upload_tensor_or_repack(static_cast<const uint8_t*>(t_fu->host_ptr),
+                                     slab->gpu_va + o_fu, sz_fu_amd, qt_fu, I_amd, H) ||
             !upload_down()) {
             std::cerr << "[FAIL] SDMA upload failed at layer " << l << "\n";
             return 1;
@@ -1508,10 +1635,28 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!staging.upload_tensor(t_out_norm->host_ptr, out_norm_buf->gpu_va, t_out_norm->byte_size) ||
-        !staging.upload_tensor(t_out_w->host_ptr, out_w_buf->gpu_va, out_w_bytes_amd) ||
-        !staging.flush_all()) {
+        !upload_tensor_or_repack(static_cast<const uint8_t*>(t_out_w->host_ptr),
+                                 out_w_buf->gpu_va, out_w_bytes_amd,
+                                 static_cast<uint32_t>(t_out_w->ggml_type), lm_v_amd, H) ||
+        !staging.flush_all() ||
+        (stream_repack && !stream_flush_all())) {
         std::cerr << "[FAIL] Output head SDMA upload/flush failed\n";
         return 1;
+    }
+    if (stream_repack) {
+        if (!stream_flush_all()) {
+            std::cerr << "[FAIL] Stream repack kernel wait failed\n";
+            return 1;
+        }
+        const auto stream_end = std::chrono::steady_clock::now();
+        drv.destroy_queue(stream_queue);
+        stream_arena.destroy(drv);
+        drv.free_buffer(stream_ib);
+        drv.free_buffer(stream_tmp);
+        std::cout << "[KFD STREAM REPACK] upload+Tile-SOA via "
+                  << (kRepackStreamBytes >> 20) << " MiB double-buffer complete in "
+                  << std::chrono::duration<double, std::milli>(stream_end - stream_start).count()
+                  << " ms (chunks=" << stream_chunks << ")\n";
     }
 #ifdef STRATA_KFD_HAS_CUDA_SM86
     if (lm_split_on) {
@@ -1708,7 +1853,6 @@ int main(int argc, char** argv) {
         return 1;
     }
     auto cq_ring = cq_res->as_compute_ring();
-    const uint64_t fence_va  = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_verify_done);
     const uint64_t argmax_va = gtt_buf->gpu_va + offsetof(GttControlSlot, argmax);
     const uint64_t state_va  = gtt_buf->gpu_va; // token_id + pos at offset 0 == StepStateDev!
 
@@ -1720,31 +1864,25 @@ int main(int argc, char** argv) {
     // 7. One-shot Tile-SOA 16-row repack via KFD PM4 + SDMA v6 copy-back (0 B steady extra VRAM!)
     if (!skip_repack) {
         auto t_rp0 = std::chrono::steady_clock::now();
-        auto tmp_rp = drv.alloc_buffer(MemoryDomain::VramData, kRepackBytes, false);
+        const uint64_t repack_tmp_bytes = stream_repack ? kRepackStreamBytes : kRepackBytes;
+        auto tmp_rp = drv.alloc_buffer(MemoryDomain::VramData, repack_tmp_bytes, false);
         if (!tmp_rp) {
-            std::cerr << "[FAIL] Temp repack VRAM alloc failed (" << (kRepackBytes >> 20) << " MiB)\n";
+            std::cerr << "[FAIL] Temp repack VRAM alloc failed (" << (repack_tmp_bytes >> 20) << " MiB)\n";
             return 1;
         }
-        uint32_t rp_seq = 0;
         pm4::StaticIB rp_ib{static_cast<uint32_t*>(ib_repack->host_ptr), ib_repack->gpu_va, 0u, (256u << 10) / 4u};
 
         auto repack_one = [&](uint64_t w_va, uint32_t qt, uint64_t bytes, int32_t N, int32_t K) -> bool {
-            const elf::ResolvedKernel* rk = nullptr;
-            if (qt == 18u) rk = k_rep_iq3xxs;
-            else if (qt == 12u) rk = k_rep_q4k;
-            else if (qt == 21u) rk = k_rep_iq3s;
-            else if (qt == 13u) rk = k_rep_q5k;
-            else if (qt == 14u) rk = k_rep_q6k;
-            else if (qt == 8u) {
-                if (!k_rep_q8_0) {
+            const elf::ResolvedKernel* rk = repack_kernel_for(qt);
+            if (!rk) {
+                if (qt == 8u) {
                     std::cerr << "[FAIL] Q8_0 tensor repack requires rebuilt glimmer_hsaco_offline (29repack_q8_0_tile16_soa_kernel)\n";
                     return false;
                 }
-                rk = k_rep_q8_0;
+                return true;
             }
-            else return true;
 
-            const uint32_t batch = repack_batch_rows(bytes, N);
+            const uint32_t batch = repack_batch_rows_cap(bytes, N, tmp_rp->size);
             if (N <= 0 || !batch || K <= 0 || K % 256) return false;
             const auto nb = static_cast<uint32_t>(K / 256);
             const uint64_t row_bytes = bytes / N;
@@ -1767,26 +1905,31 @@ int main(int argc, char** argv) {
             return true;
         };
 
-        for (uint32_t l = 0; l < L; ++l) {
-            const auto& lv = layers[l];
-            if (!repack_one(lv.w_q, lv.qt_q, lv.sz_q, Q, H) ||
-                !repack_one(lv.w_k, lv.qt_k, lv.sz_k, KV, H) ||
-                !repack_one(lv.w_v, lv.qt_v, lv.sz_v, KV, H) ||
-                !repack_one(lv.w_gate, lv.qt_gate, lv.sz_gate, Q, H) ||
-                !repack_one(lv.w_o, lv.qt_o, lv.sz_o, H, Q) ||
-                !repack_one(lv.w_ffn_gate, lv.qt_ffn_gate, lv.sz_ffn_gate, I_amd, H) ||
-                !repack_one(lv.w_ffn_up, lv.qt_ffn_up, lv.sz_ffn_up, I_amd, H) ||
-                !repack_one(lv.w_ffn_down, lv.qt_ffn_down, lv.sz_ffn_down, H, I_amd)) {
-                std::cerr << "[FAIL] Tile16 repack failed at layer " << l << "\n";
+        // Target layers and output head were repacked inline during upload
+        // when the streaming path is enabled; this block only remains for the
+        // drafter payload and grid initialization.
+        if (!stream_repack) {
+            for (uint32_t l = 0; l < L; ++l) {
+                const auto& lv = layers[l];
+                if (!repack_one(lv.w_q, lv.qt_q, lv.sz_q, Q, H) ||
+                    !repack_one(lv.w_k, lv.qt_k, lv.sz_k, KV, H) ||
+                    !repack_one(lv.w_v, lv.qt_v, lv.sz_v, KV, H) ||
+                    !repack_one(lv.w_gate, lv.qt_gate, lv.sz_gate, Q, H) ||
+                    !repack_one(lv.w_o, lv.qt_o, lv.sz_o, H, Q) ||
+                    !repack_one(lv.w_ffn_gate, lv.qt_ffn_gate, lv.sz_ffn_gate, I_amd, H) ||
+                    !repack_one(lv.w_ffn_up, lv.qt_ffn_up, lv.sz_ffn_up, I_amd, H) ||
+                    !repack_one(lv.w_ffn_down, lv.qt_ffn_down, lv.sz_ffn_down, H, I_amd)) {
+                    std::cerr << "[FAIL] Tile16 repack failed at layer " << l << "\n";
+                    drv.free_buffer(*tmp_rp);
+                    return 1;
+                }
+            }
+            if (!repack_one(out_w_buf->gpu_va, static_cast<uint32_t>(t_out_w->ggml_type),
+                            out_w_bytes_amd, lm_v_amd, H)) {
+                std::cerr << "[FAIL] Output head Tile16 repack failed\n";
                 drv.free_buffer(*tmp_rp);
                 return 1;
             }
-        }
-        if (!repack_one(out_w_buf->gpu_va, static_cast<uint32_t>(t_out_w->ggml_type),
-                        out_w_bytes_amd, lm_v_amd, H)) {
-            std::cerr << "[FAIL] Output head Tile16 repack failed\n";
-            drv.free_buffer(*tmp_rp);
-            return 1;
         }
         if (dflash2_on) {
             auto df2_rp = [&](uint64_t w_va, uint32_t qt, int32_t N, int32_t K, uint64_t bytes) -> bool {
@@ -1806,7 +1949,8 @@ int main(int argc, char** argv) {
         }
         drv.free_buffer(*tmp_rp);
         auto t_rp1 = std::chrono::steady_clock::now();
-        std::cout << "[KFD REPACK16] Tile-SOA 16-row repack via PM4+SDMA6 complete in "
+        std::cout << (stream_repack ? "[KFD REPACK16] drafter Tile-SOA repack via PM4+SDMA6 complete in "
+                                    : "[KFD REPACK16] Tile-SOA 16-row repack via PM4+SDMA6 complete in ")
                   << std::chrono::duration<double, std::milli>(t_rp1 - t_rp0).count() << " ms\n";
 
         // Initialize g_iq3_signed_grid[4096] in GPU VRAM for INT8 WMMA IQ3_XXS/IQ3_S Verify kernels

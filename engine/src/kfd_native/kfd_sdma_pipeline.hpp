@@ -12,6 +12,7 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <string_view>
 #include <thread>
 
 namespace strata::kfd {
@@ -20,10 +21,36 @@ namespace strata::kfd {
 // a tile across copy-back commands or allocate a full vocabulary matrix.
 inline constexpr uint64_t kRepackBytes = 128ull << 20;
 
-constexpr uint32_t repack_batch_rows(uint64_t bytes, uint32_t rows) noexcept {
-    if (!bytes || !rows || rows % 16 || bytes % rows) return 0;
-    const uint64_t fit = kRepackBytes / (bytes / rows);
+// Default-OFF load-time experiment: upload each source tile chunk into one
+// of two small VRAM slots, then run the tile-SOA repack kernel directly into
+// the final weight slab. Removes the temporary-to-weight SDMA copy-back and
+// the initial final-slab upload for every repacked matrix.
+inline constexpr uint64_t kRepackStreamSlotBytes = 32ull << 20;
+inline constexpr uint64_t kRepackStreamBytes = 2ull * kRepackStreamSlotBytes;
+
+[[nodiscard]] inline bool repack_stream_enabled(const char* setting) noexcept {
+    return setting != nullptr && std::string_view(setting) == "1";
+}
+
+constexpr uint32_t repack_batch_rows_cap(uint64_t bytes, uint32_t rows,
+                                         uint64_t limit) noexcept {
+    if (!bytes || !rows || rows % 16 || bytes % rows || !limit) return 0;
+    const uint64_t row_bytes = bytes / rows;
+    if (!row_bytes) return 0;
+    const uint64_t fit = limit / row_bytes;
     return static_cast<uint32_t>(std::min<uint64_t>(fit, rows)) & ~15u;
+}
+
+constexpr uint32_t repack_batch_rows(uint64_t bytes, uint32_t rows) noexcept {
+    return repack_batch_rows_cap(bytes, rows, kRepackBytes);
+}
+
+// Number of repack calls for one tensor under the chosen chunk limit.
+constexpr uint32_t repack_chunk_count(uint64_t bytes, uint32_t rows,
+                                      uint64_t limit) noexcept {
+    const uint32_t batch = repack_batch_rows_cap(bytes, rows, limit);
+    if (!batch) return 0;
+    return (rows + batch - 1u) / batch;
 }
 
 struct SdmaTelemetrySnapshot {

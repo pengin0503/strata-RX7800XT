@@ -69,6 +69,32 @@ inline KvGrowStart kv_grow_start(bool pools_elastic, bool cache_vmm, bool reside
     return s;
 }
 
+/// #11426: on HIP, the minimum expert-cache floor guarding elastic K/V growth (>= 25% of the initial slots, at
+/// least 128, never above the lendable `top`; STRATA_KV_GROW_FLOOR still overrides in generate.cpp).
+inline int64_t kv_grow_hip_floor(int64_t slots, int64_t top) {
+    if (slots <= 0) return 128;
+    const int64_t cap = top > 0 ? top : slots;
+    return std::min<int64_t>(cap, std::max<int64_t>(128, slots / 4));
+}
+
+/// #11426: how many VMM chunks elastic K/V growth still needs from the expert cache after counting free device
+/// memory above the reserve (at least 960 MiB or `reserve_mib`) plus one granule of headroom. Fresh memory is
+/// used first so a full expert cache never loses hot slots while free VRAM is available.
+inline int64_t kv_grow_need_from_cache(int64_t need, uint64_t free_bytes, int64_t reserve_mib, uint64_t granule) {
+    if (need <= 0) return 0;
+    if (granule == 0) return need;
+    constexpr uint64_t kMiB = 1048576ull;
+    const uint64_t reserve = static_cast<uint64_t>(std::max<int64_t>(0, reserve_mib));
+    const uint64_t keep_mib = std::max<uint64_t>(reserve, 960ull);
+    const uint64_t keep = keep_mib > ((std::numeric_limits<uint64_t>::max)() - granule) / kMiB
+                              ? (std::numeric_limits<uint64_t>::max)()
+                              : keep_mib * kMiB + granule;
+    if (free_bytes <= keep) return need;
+    const uint64_t fresh = (free_bytes - keep) / granule;
+    if (fresh >= static_cast<uint64_t>(need)) return 0;
+    return need - static_cast<int64_t>(fresh);
+}
+
 /// The cells one grow maps for a request that needs `cells`: whole steps of `step` cells, at most the context.
 inline int64_t kv_grow_target(int64_t cells, int64_t step, int64_t max_context) {
     if (max_context <= 0 || cells <= 0) return 0;

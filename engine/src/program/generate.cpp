@@ -8381,9 +8381,23 @@ int main(int argc, char** argv) {
 #else
                             o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
 #endif
+#if defined(STRATA_USE_HIP)
+            // #11426: clear o.kv_grow when elastic K/V is declined (e.g. --kv-resident N --kv-grow or HIP VMM
+            // unavailable) so downstream prompt-buffer sizing does not treat --kv-grow as active and borrow expert
+            // cache slots when free VRAM is available.
+            o.kv_grow = on;
+            if (asked && !on) {
+                const char* why = o.kv_resident > 0
+                                      ? "--kv-resident is active"
+                                      : (!strata::core::vmm_available() ? "HIP VMM unavailable on this platform"
+                                                                        : "requires one GPU, a profile, whole K/V in VRAM, every expert in RAM, no --batch/--vram-elastic/--peer-device");
+                std::fprintf(stderr, "strata generate: --kv-grow is off (%s)\n", why);
+            }
+#else
             if (asked && !on)
                 std::fprintf(stderr, "strata generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
                                      "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
+#endif
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
             const int64_t iv_val = iv != nullptr ? env_cfg::parse_i64(iv, 0) : 0;
             strata::core::qsa_set_kv_elastic(on, iv_val > 0 ? iv_val : 16384);
@@ -12587,6 +12601,14 @@ int main(int argc, char** argv) {
     // only means the K/V grows from new VRAM (kv_grow_rules.hpp).  Before, such a start left the pools at their first
     // cells and a longer prompt wrote past them (an illegal memory access).
     auto kvg_start = [&](int64_t top) {
+#if defined(STRATA_USE_HIP)
+        // #11426 / #8367: on HIP, enforce a safe minimum expert-cache floor (>= 25% of initial slots, at least 128)
+        // for all models so elastic KV growth never evicts nearly all hot VRAM experts;
+        // STRATA_KV_GROW_FLOOR still overrides.
+        if (xcache.slots() > 0) kvg.floor = strata::core::kv_grow_hip_floor(xcache.slots(), top);
+#endif
+        // tests: the cache keeps this many slots (its size: the K/V grows into new VRAM only)
+        if (const char* v = std::getenv("STRATA_KV_GROW_FLOOR"); v != nullptr) { if (const int64_t n = env_cfg::parse_i64(v, 0); n > 0) kvg.floor = n; }
         const strata::core::KvGrowStart s = strata::core::kv_grow_start(
             strata::core::qsa_kv_elastic(), xcache.vmm_range() != nullptr, d_res != nullptr && !host_res.empty(),
             srcp != nullptr, top, kvg.floor);
@@ -12597,8 +12619,6 @@ int main(int argc, char** argv) {
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         if (const char* v = std::getenv("STRATA_KV_GROW_STEP"); v != nullptr) { if (const int64_t n = env_cfg::parse_i64(v, 0); n > 0) kvg.step = n; }
         if (!kvg.from_cache) return;
-        // tests: the cache keeps this many slots (its size: the K/V grows into new VRAM only)
-        if (const char* v = std::getenv("STRATA_KV_GROW_FLOOR"); v != nullptr) { if (const int64_t n = env_cfg::parse_i64(v, 0); n > 0) kvg.floor = n; }
         std::fprintf(stderr, "strata generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert "
                              "cache (%lld slots) gives the K/V room below slot %lld as the context grows\n",
                      (long long) kvg.cells, (long long) o.max_context,
@@ -12620,6 +12640,21 @@ int main(int argc, char** argv) {
         if (kvg.from_cache) {
             strata::core::VmmRange& r = *xcache.vmm_range();
             const uint64_t G = strata::core::vmm_granularity();
+#if defined(STRATA_USE_HIP)
+            // #11426: allocate elastic KV growth from free VRAM above reserve BEFORE evicting hot expert cache slots.
+            int64_t need_from_cache = need;
+            {
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                    need_from_cache = strata::core::kv_grow_need_from_cache(
+                        need, (uint64_t) free_b, (int64_t) o.vram_reserve_mib, G);
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+#else
+            const int64_t need_from_cache = need;
+#endif
             std::vector<int32_t> owner;   // slot -> residency index
             // The slots given up are the ones just below the prompt path's loan, and the loan is most of the cache: they
             // hold experts of middling heat.  So an expert there that is hotter than the coldest one in the loan region
@@ -12635,7 +12670,7 @@ int main(int argc, char** argv) {
             };
             const auto& lay = strata::kernels::cpu::expert_layout();
             const int64_t claim_lo = strata::core::kv_grow_donation_lo(
-                kvg.lo, kvg.top, kvg.floor, need - (int64_t) kvg.spare.size(), G,
+                kvg.lo, kvg.top, kvg.floor, need_from_cache - (int64_t) kvg.spare.size(), G,
                 [&](int64_t slot) { return xcache.slot_offset(slot); },
                 [&](int64_t c) { return r.mapped(c); });
             if (claim_lo < kvg.lo) {

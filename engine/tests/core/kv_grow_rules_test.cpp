@@ -39,6 +39,22 @@ int main() {
     // with retreat enabled, top == floor still allows growing from the prompt loan tail up to top_cap
     CHECK(kv_grow_start(true, true, true, true, 128, 128, 2000).from_cache);
     CHECK(!kv_grow_start(true, true, true, true, 253, 2106, 253).from_cache);   // STRATA_KV_GROW_FLOOR == slots
+    // #11426 HIP expert-cache floor (>=25%, at least 128, capped by lendable top) and free-VRAM-first need
+    CHECK(kv_grow_hip_floor(1000, 1000) == 250);
+    CHECK(kv_grow_hip_floor(1000, 200) == 200);
+    CHECK(kv_grow_hip_floor(200, 200) == 128);
+    CHECK(kv_grow_hip_floor(64, 64) == 64);
+    CHECK(kv_grow_hip_floor(0, 0) == 128);
+    {
+        const uint64_t G = 2ull << 20;
+        const uint64_t base = 960ull * 1048576ull + G;
+        CHECK(kv_grow_need_from_cache(10, base, 0, G) == 10);       // free == reserve+headroom: cache must give all
+        CHECK(kv_grow_need_from_cache(10, base + 3 * G, 0, G) == 7);
+        CHECK(kv_grow_need_from_cache(10, base + 20 * G, 0, G) == 0);   // free VRAM covers the whole growth
+        CHECK(kv_grow_need_from_cache(10, 4096ull * 1048576ull + G + 4 * G, 4096, G) == 6);
+        CHECK(kv_grow_need_from_cache(10, 2048ull * 1048576ull + G + 4 * G, 4096, G) == 10);
+        CHECK(kv_grow_need_from_cache(0, base + 20 * G, 0, G) == 0);
+    }
 
     // the grow target: whole steps, covering the request, at most the context (never a smaller context)
     CHECK(kv_grow_target(20256, 8192, 131072) == 24576);

@@ -15,6 +15,10 @@
 #include <string_view>
 #include <thread>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 namespace strata::kfd {
 
 // A REPACK16 tile covers 16 complete rows in both layouts. Never split
@@ -59,6 +63,59 @@ inline void flush_cpu_vram_writes(const void* addr) noexcept {
     if (addr != nullptr) {
         (void)*static_cast<const volatile uint8_t*>(addr);
     }
+}
+
+// Default-OFF load-time experiment: use non-temporal streaming stores for the
+// host copy into the GTT staging slots instead of a cached memcpy, avoiding
+// cache pollution/RFO for large one-use weight chunks. Output bytes match
+// memcpy exactly for any alignment and length.
+[[nodiscard]] inline bool staging_stream_copy_enabled(const char* setting) noexcept {
+    return setting != nullptr && std::string_view(setting) == "1";
+}
+
+inline void stage_copy_bytes(void* dst, const void* src, size_t bytes,
+                             bool stream_copy) noexcept {
+    if (!bytes || dst == nullptr || src == nullptr) return;
+    if (!stream_copy || bytes < 256u) {
+        std::memcpy(dst, src, bytes);
+        return;
+    }
+    auto* out = static_cast<uint8_t*>(dst);
+    const auto* in = static_cast<const uint8_t*>(src);
+#if defined(__x86_64__) || defined(_M_X64)
+    const uintptr_t misalign = reinterpret_cast<uintptr_t>(out) & 15u;
+    if (misalign) {
+        const size_t head = std::min(bytes, static_cast<size_t>(16u - misalign));
+        std::memcpy(out, in, head);
+        out += head;
+        in += head;
+        bytes -= head;
+    }
+    while (bytes >= 64u) {
+        const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in));
+        const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + 16));
+        const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + 32));
+        const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + 48));
+        _mm_stream_si128(reinterpret_cast<__m128i*>(out), a);
+        _mm_stream_si128(reinterpret_cast<__m128i*>(out + 16), b);
+        _mm_stream_si128(reinterpret_cast<__m128i*>(out + 32), c);
+        _mm_stream_si128(reinterpret_cast<__m128i*>(out + 48), d);
+        in += 64;
+        out += 64;
+        bytes -= 64;
+    }
+    while (bytes >= 16u) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in));
+        _mm_stream_si128(reinterpret_cast<__m128i*>(out), v);
+        in += 16;
+        out += 16;
+        bytes -= 16;
+    }
+    if (bytes) std::memcpy(out, in, bytes);
+    _mm_sfence();
+#else
+    std::memcpy(dst, src, bytes);
+#endif
 }
 
 constexpr uint32_t repack_batch_rows_cap(uint64_t bytes, uint32_t rows,
@@ -241,13 +298,15 @@ public:
                     uint64_t fence_gpu_va,
                     SubmitFn submit_fn,
                     WaitFn wait_fn,
-                    SdmaTelemetryCounters* telemetry = nullptr) noexcept
+                    SdmaTelemetryCounters* telemetry = nullptr,
+                    bool stream_copy = false) noexcept
         : slots_(slots),
           fence_ptr_(fence_ptr),
           fence_gpu_va_(fence_gpu_va),
           submit_fn_(std::move(submit_fn)),
           wait_fn_(std::move(wait_fn)),
           telemetry_(telemetry),
+          stream_copy_(stream_copy),
           plan_(std::min(slots[0].size_bytes, slots[1].size_bytes)) {
         assert(fence_ptr_ != nullptr);
         assert((fence_gpu_va_ & 0x3ull) == 0ull);
@@ -280,7 +339,8 @@ public:
 
             const auto chunk = std::min(bytes, cap - pending_bytes_);
             auto* host = static_cast<uint8_t*>(slots_[target].host_ptr);
-            std::memcpy(host + pending_bytes_, data, chunk);
+            stage_copy_bytes(host + pending_bytes_, data, static_cast<size_t>(chunk),
+                             stream_copy_);
             pending_bytes_ += chunk;
             if (pending_bytes_ == cap) submit_pending();
             data += chunk;
@@ -349,6 +409,7 @@ private:
     SubmitFn               submit_fn_;
     WaitFn                 wait_fn_;
     SdmaTelemetryCounters* telemetry_{nullptr};
+    bool                   stream_copy_{false};
     SdmaDoubleBufferPlan   plan_;
     uint64_t               pending_dst_{0};
     uint64_t               pending_bytes_{0};

@@ -4347,6 +4347,40 @@ void test_direct_vram_load_gate() {
     KFD_CHECK(probe[0] == 0u);
 }
 
+// 49. Streaming non-temporal copy into GTT staging slots
+// (STRATA_KFD_STAGING_STREAM_COPY=1, default OFF): byte-identical to memcpy
+// for every tested length, source alignment and destination alignment.
+void test_staging_stream_copy() {
+    KFD_CHECK(!staging_stream_copy_enabled(nullptr));
+    KFD_CHECK(!staging_stream_copy_enabled(""));
+    KFD_CHECK(!staging_stream_copy_enabled("0"));
+    KFD_CHECK(!staging_stream_copy_enabled("true"));
+    KFD_CHECK(staging_stream_copy_enabled("1"));
+    for (size_t bytes : {size_t{0}, size_t{1}, size_t{15}, size_t{16}, size_t{255},
+                         size_t{256}, size_t{257}, size_t{1023}, size_t{4096}}) {
+        for (size_t dst_off = 0u; dst_off < 8u; ++dst_off) {
+            for (size_t src_off = 0u; src_off < 8u; ++src_off) {
+                std::vector<uint8_t> src(bytes + 16u);
+                for (size_t i = 0u; i < src.size(); ++i) {
+                    src[i] = static_cast<uint8_t>((i * 37u + dst_off * 11u + src_off) & 0xFFu);
+                }
+                std::vector<uint8_t> out(bytes + 32u, 0xA5u);
+                stage_copy_bytes(out.data() + dst_off, src.data() + src_off, bytes, true);
+                for (size_t i = 0u; i < dst_off; ++i) KFD_CHECK(out[i] == 0xA5u);
+                for (size_t i = 0u; i < bytes; ++i) {
+                    KFD_CHECK(out[dst_off + i] == src[src_off + i]);
+                }
+                for (size_t i = dst_off + bytes; i < out.size(); ++i) KFD_CHECK(out[i] == 0xA5u);
+            }
+        }
+    }
+    // Zero/SMALL copy disabled stream path still copies exactly.
+    std::array<uint8_t, 64> a{}, b{};
+    for (size_t i = 0u; i < a.size(); ++i) a[i] = static_cast<uint8_t>(i);
+    stage_copy_bytes(b.data(), a.data(), a.size(), false);
+    KFD_CHECK(a == b);
+}
+
 } // namespace
 
 int main() {
@@ -4397,6 +4431,7 @@ int main() {
     test_port_upstream_11615_swa_tail_checkpoint();
     test_stream_repack_planner();
     test_direct_vram_load_gate();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (47/47, 0 HIP, 0 ROCr)\n";
+    test_staging_stream_copy();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (48/48, 0 HIP, 0 ROCr)\n";
     return 0;
 }

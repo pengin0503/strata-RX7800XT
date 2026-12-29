@@ -7859,6 +7859,16 @@ button.sent-quote__label { text-decoration: underline; text-underline-offset: 2p
 .live-prefill__speed { color: var(--st-accent-text); font-weight: 600; }
 .live-prefill[data-kind='queued'] .live-prefill__label { color: var(--st-ink-muted); }
 @media (prefers-reduced-motion: reduce) { .live-prefill__bar i { transition: none; } }
+.bench-card-visibility { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; font-size: var(--st-fs-xs); }
+.bench-card-visibility label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.bench-card-stage { display: grid; gap: 12px; width: 560px; max-width: 100%; padding: 20px 24px; border: 1px solid var(--st-line); border-radius: var(--st-r-lg); background: var(--st-surface-2); color: var(--st-ink); }
+.bench-card-stage__head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--st-line); padding-bottom: 8px; }
+.bench-card-stage__head strong { font-size: var(--st-fs-lg); color: var(--st-accent-text); }
+.bench-card-stage__head span { font-size: var(--st-fs-sm); color: var(--st-ink-soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bench-card-stage__rows { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; }
+.bench-card-stage__rows > div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
+.bench-card-stage__rows strong { font-size: var(--st-fs-lg); color: var(--st-ink); font-variant-numeric: tabular-nums; }
+.bench-card-stage__rows strong small { font-size: var(--st-fs-xs); font-weight: 400; color: var(--st-ink-muted); }
 .live-status[data-stalled='true'] .live-status__pulse i { background: var(--st-warn); }
 .live-status[data-stalled='true'] .live-status__verb { color: var(--st-warn-text); }
 .chat-folder-pill { display: inline-flex; align-items: center; gap: 5px; flex: 0 1 auto; min-width: 0; height: 28px; padding: 0 9px; border: 1px solid var(--st-line); border-radius: var(--st-r-pill); background: var(--st-surface-2); color: var(--st-ink-soft); font: 560 var(--st-fs-xs) var(--st-font); cursor: pointer; transition: background var(--st-t-control) var(--st-ease-standard), border-color var(--st-t-control) var(--st-ease-standard), color var(--st-t-control) var(--st-ease-standard); }

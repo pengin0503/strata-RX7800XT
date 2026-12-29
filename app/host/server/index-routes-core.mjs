@@ -15,6 +15,7 @@ import { saveSnapshot } from './snapshot.mjs';
 import { migrateSetup } from './setup.mjs';
 import { storeFailure } from './chat-store.mjs';
 import { indexChat, removeChatIndex, searchChatIndex, syncChatIndex } from './chat-search.mjs';
+import { benchmarkFilename, normalizeBenchmarkReport, sanitizeBenchmarkForCard } from './benchmark-card.mjs';
 import { browseLocalModels, inspectLocalModel } from './local-models.mjs';
 import { CONTEXT_TOKENS, VARIANTS, localModels, variant } from './catalog.mjs';
 import { checkUpdates, checkComponentUpdates, engineFirstRun } from './updates.mjs';
@@ -249,6 +250,17 @@ export function createCoreApiRoutes(ctx) {
       }
     }],
     ['GET /api/native/benchmark', (_req, res) => json(res, 200, native.benchmarkReport())],
+    ['GET /api/benchmark/card', (req, res, url) => {
+      if (!req.headers['x-strata-client']) return error(res, 403, 'Not allowed.');
+      const report = normalizeBenchmarkReport(native.benchmarkReport());
+      if (!report) return json(res, 200, { report: null, card: null, filename: 'Strata-Benchmark.png' });
+      const opts = {
+        showGpu: url.searchParams.get('showGpu') !== '0',
+        showCpu: url.searchParams.get('showCpu') !== '0',
+        showRam: url.searchParams.get('showRam') !== '0',
+      };
+      return json(res, 200, { report, card: sanitizeBenchmarkForCard(report, opts), filename: benchmarkFilename(report) });
+    }],
     /* The auto-tuner's saved tunings (Strata Control's presets, shared with the Terminal). Starting a tune or a re-check is POST /api/native/operations with kind autotune / recheck. */
     ['GET /api/native/tune/status', async (_req, res, url) => json(res, 200, await native.tuneStatus({ model: url.searchParams.get('model'), resourceProfile: url.searchParams.get('resourceProfile') || undefined, vision: url.searchParams.get('vision') || undefined }))],
     ['GET /api/native/tune/effective', async (_req, res, url) => json(res, 200, await native.tuneEffective({ model: url.searchParams.get('model'), resourceProfile: url.searchParams.get('resourceProfile') || undefined, vision: url.searchParams.get('vision') || undefined }))],

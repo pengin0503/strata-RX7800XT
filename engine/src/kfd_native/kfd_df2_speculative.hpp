@@ -3,6 +3,7 @@
 #include "kfd_df2_wave_bc.hpp"
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_driver.hpp"
+#include "kfd_sdma_pipeline.hpp"
 #include "kfd_hsaco_registry.hpp"
 #include "pm4_ib_engine.hpp"
 #include "vram_allocator.hpp"
@@ -310,7 +311,11 @@ public:
                          int32_t target_out_w_rows = 0,
                          bool inspect_from_mapping = false,
                          StreamRepackFn stream_repack = {},
-                         uint64_t upload_max_gap = 0) {
+                         uint64_t upload_max_gap = 0,
+                         bool direct_vram_load = false,
+                         bool stage_stream_copy = false,
+                         uint32_t stage_copy_threads = 1u,
+                         uint64_t* direct_vram_bytes = nullptr) {
         drv_ = &drv;
         main_cq_ = &main_cq_ring;
         slot_ = gtt_slot;
@@ -428,15 +433,33 @@ public:
                 !add_t(p + "ffn_conv_proj.weight", &lv.ffn_conv_proj, conv, &lv.qt_ffn_conv_proj)) return false;
         }
 
-        // Reuse the target model's double-buffered SDMA upload. The entire
-        // weight payload is overwritten, so avoid mapping and clearing it via BAR.
-        auto wslab = drv.alloc_buffer(MemoryDomain::VramData, slab_sz, /*cpu_map=*/false);
+        // Reuse the target model's double-buffered SDMA upload. With direct
+        // VRAM load the slab is mapped once and every written byte goes
+        // through the host mapping before repack; otherwise the SDMA path
+        // writes the GPU-only slab. No initial zero fill is needed because
+        // every payload byte is overwritten before use.
+        auto wslab = drv.alloc_buffer(MemoryDomain::VramData, slab_sz,
+                                      /*cpu_map=*/direct_vram_load,
+                                      abi::kGpuPageSize, false,
+                                      /*zero_init=*/false);
         if (!wslab) {
             std::cerr << "[FAIL] Df2 weight VRAM alloc (" << (slab_sz >> 20) << " MiB): "
                       << wslab.error().message << "\n";
             return false;
         }
         weight_slab_ = *wslab;
+        auto* slab_host = static_cast<uint8_t*>(weight_slab_.host_ptr);
+        auto direct_write = [&](uint64_t dst_va, const void* src, uint64_t bytes) -> bool {
+            if (!slab_host || dst_va < weight_slab_.gpu_va) return false;
+            const uint64_t offset = dst_va - weight_slab_.gpu_va;
+            if (bytes > weight_slab_.size || offset > weight_slab_.size - bytes) return false;
+            if (!direct_copy_bytes_to_vram(slab_host + offset, src, bytes,
+                                           stage_stream_copy, stage_copy_threads)) {
+                return false;
+            }
+            if (direct_vram_bytes) *direct_vram_bytes += bytes;
+            return true;
+        };
         std::vector<uint16_t> q8_bf16_chunk;
         const bool use_stream_repack = static_cast<bool>(stream_repack);
         double stream_repack_ms = 0.0;
@@ -464,22 +487,28 @@ public:
                     const size_t nb = std::min(kChunkBlocks, total_blocks - off);
                     df2_dequant_q8_0_blocks_to_bf16(src_bytes + off * 34ull, q8_bf16_chunk.data(), nb);
                     const uint64_t chunk_bytes = static_cast<uint64_t>(nb) * 64ull;
-                    if (!staging.upload_tensor(q8_bf16_chunk.data(), dst_va, chunk_bytes,
-                                               upload_max_gap)) {
+                    const bool uploaded = direct_vram_load
+                        ? direct_write(dst_va, q8_bf16_chunk.data(), chunk_bytes)
+                        : staging.upload_tensor(q8_bf16_chunk.data(), dst_va, chunk_bytes,
+                                                upload_max_gap);
+                    if (!uploaded) {
                         std::cerr << "[FAIL] Df2 Q8_0->BF16 selector upload failed\n";
                         return false;
                     }
                     dst_va += chunk_bytes;
                 }
             } else {
-                if (!staging.upload_tensor(entry.tv->host_ptr, *entry.out_va,
-                                           entry.tv->byte_size, upload_max_gap)) {
+                const bool uploaded = direct_vram_load
+                    ? direct_write(*entry.out_va, entry.tv->host_ptr, entry.tv->byte_size)
+                    : staging.upload_tensor(entry.tv->host_ptr, *entry.out_va,
+                                            entry.tv->byte_size, upload_max_gap);
+                if (!uploaded) {
                     std::cerr << "[FAIL] Df2 weight upload failed\n";
                     return false;
                 }
             }
         }
-        if (!staging.flush_all()) {
+        if (!direct_vram_load && !staging.flush_all()) {
             std::cerr << "[FAIL] Df2 weight upload timeout before repack\n";
             return false;
         }

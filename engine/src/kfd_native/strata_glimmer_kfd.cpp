@@ -847,19 +847,19 @@ int main(int argc, char** argv) {
     // Experimental load-time paths (default OFF):
     //   STRATA_KFD_STREAM_REPACK=1 streams each repacked matrix through two
     //   small VRAM slots and lets the tile-SOA kernel write the final slab.
-    //   STRATA_KFD_DIRECT_VRAM_LOAD=1 additionally writes those slots from the
-    //   host directly through the CPU mapping (ReBAR), skipping GTT staging
-    //   and SDMA for the same bytes. It requires the streaming repack path.
+    //   STRATA_KFD_DIRECT_VRAM_LOAD=1 writes target/head slabs and drafter
+    //   bytes from the host directly through their CPU mapping (ReBAR),
+    //   skipping GTT staging and SDMA for those bytes. With STREAM_REPACK=1
+    //   the streaming slots are written the same way.
     const bool stream_repack = enable_stream_repack && !skip_repack;
     const bool direct_vram_load =
         direct_vram_load_active(enable_direct_vram_load, stream_repack);
+    // The streaming path keeps its final weight slabs GPU-written; the
+    // default path writes the final slabs directly from host memory.
+    const bool direct_slab_host = direct_vram_load && !stream_repack;
     if (enable_stream_repack && !stream_repack) {
         std::cerr << "[WARN] STRATA_KFD_STREAM_REPACK=1 not used with --skip-repack;"
                   << " using the default load path\n";
-    }
-    if (enable_direct_vram_load && !direct_vram_load) {
-        std::cerr << "[WARN] STRATA_KFD_DIRECT_VRAM_LOAD=1 requires STRATA_KFD_STREAM_REPACK=1;"
-                  << " using the default upload path\n";
     }
     if (!staging_copy_threads) {
         std::cerr << "[FAIL] STRATA_KFD_STAGING_COPY_THREADS must be an integer in [1, "
@@ -1256,10 +1256,12 @@ int main(int argc, char** argv) {
     // Allocate GTT control slot, SDMA queue, and 2 x 16 MiB staging ring for pipelined weight uploads
     auto gtt_buf = drv.alloc_buffer(MemoryDomain::GttCoherent, 4096, true);
     auto sq_res  = drv.create_sdma_queue(65536u);
+    // Every SDMA copy drains only the bytes written by the host copy, so the
+    // staging slots never need an initial zero fill.
     auto stg_a   = drv.alloc_buffer(MemoryDomain::GttCoherent, *staging_slot_bytes, true,
-                                    abi::kHugePage2MiB, false, zero_init);
+                                    abi::kHugePage2MiB, false, /*zero_init=*/false);
     auto stg_b   = drv.alloc_buffer(MemoryDomain::GttCoherent, *staging_slot_bytes, true,
-                                    abi::kHugePage2MiB, false, zero_init);
+                                    abi::kHugePage2MiB, false, /*zero_init=*/false);
     if (!gtt_buf || !sq_res || !stg_a || !stg_b) {
         std::cerr << "[FAIL] SDMA staging buffer/queue alloc failed\n";
         return 1;
@@ -1619,11 +1621,24 @@ int main(int argc, char** argv) {
         }
         return true;
     };
-    auto upload_tensor_or_repack = [&](const uint8_t* src, uint64_t dst_va, uint64_t bytes,
-                                       uint32_t qt, int32_t N, int32_t K,
+    auto upload_tensor_or_repack = [&](const uint8_t* src, void* dst_host, uint64_t dst_va,
+                                       uint64_t bytes, uint32_t qt, int32_t N, int32_t K,
                                        uint64_t src_stride = 0) -> bool {
         if (stream_repack && repack_kernel_for(qt)) {
             return stream_repack_upload(src, dst_va, qt, bytes, N, K, src_stride);
+        }
+        if (direct_slab_host) {
+            const bool ok = src_stride && src_stride != bytes / static_cast<uint64_t>(std::max(N, 1))
+                ? direct_copy_rows_to_vram(dst_host, src,
+                                           static_cast<uint64_t>(std::max(N, 1)),
+                                           bytes / static_cast<uint64_t>(std::max(N, 1)),
+                                           src_stride, stage_stream_copy,
+                                           *staging_copy_threads)
+                : direct_copy_bytes_to_vram(dst_host, src, bytes, stage_stream_copy,
+                                            *staging_copy_threads);
+            if (!ok) return false;
+            direct_load_bytes += bytes;
+            return true;
         }
         return staging.upload_tensor(src, dst_va, bytes, staging_upload_max_gap);
     };
@@ -1698,28 +1713,54 @@ int main(int argc, char** argv) {
         const uint64_t o_q = place(t_q), o_k = place(t_k), o_v = place(t_v), o_g = place(t_g), o_o = place(t_o);
         const uint64_t o_fg = place_sz(sz_fg_amd), o_fu = place_sz(sz_fu_amd), o_fd = place_sz(sz_fd_amd);
 
-        auto slab = drv.alloc_buffer(MemoryDomain::VramData, off, /*cpu_map=*/false);
+        auto slab = drv.alloc_buffer(MemoryDomain::VramData, off,
+                                     /*cpu_map=*/direct_slab_host,
+                                     abi::kGpuPageSize, false, /*zero_init=*/false);
         if (!slab) {
             std::cerr << "[FAIL] VRAM alloc failed at layer " << l << ": " << slab.error().message << "\n";
             return 1;
         }
         auto copy_t = [&](uint64_t o, const loader::LoadedTensorView* tv) -> bool {
+            if (direct_slab_host) {
+                auto* dst = static_cast<uint8_t*>(slab->host_ptr) + o;
+                if (!direct_copy_bytes_to_vram(dst, tv->host_ptr, tv->byte_size,
+                                               stage_stream_copy, *staging_copy_threads)) {
+                    return false;
+                }
+                direct_load_bytes += tv->byte_size;
+                return true;
+            }
             return staging.upload_tensor(tv->host_ptr, slab->gpu_va + o, tv->byte_size,
                                          staging_upload_max_gap);
         };
         auto copy_q = [&](uint64_t o, const loader::LoadedTensorView* tv, int32_t rows, int32_t cols) -> bool {
             return upload_tensor_or_repack(
-                static_cast<const uint8_t*>(tv->host_ptr), slab->gpu_va + o, tv->byte_size,
+                static_cast<const uint8_t*>(tv->host_ptr),
+                direct_slab_host ? static_cast<uint8_t*>(slab->host_ptr) + o : nullptr,
+                slab->gpu_va + o, tv->byte_size,
                 static_cast<uint32_t>(tv->ggml_type), rows, cols);
         };
         auto upload_down = [&] {
             const auto dst = slab->gpu_va + o_fd;
             if (!hetero_on) {
-                return upload_tensor_or_repack(fd_raw, dst, sz_fd_amd, qt_fd, H, I_amd);
+                return upload_tensor_or_repack(
+                    fd_raw, direct_slab_host ? static_cast<uint8_t*>(slab->host_ptr) + o_fd : nullptr,
+                    dst, sz_fd_amd, qt_fd, H, I_amd);
             }
             const uint64_t full_stride = t_fd->byte_size / static_cast<uint64_t>(H);
             if (stream_repack && repack_kernel_for(qt_fd)) {
                 return stream_repack_upload(fd_raw, dst, qt_fd, sz_fd_amd, H, I_amd, full_stride);
+            }
+            if (direct_slab_host) {
+                auto* dst_host = static_cast<uint8_t*>(slab->host_ptr) + o_fd;
+                if (!direct_copy_rows_to_vram(
+                        dst_host, fd_raw, static_cast<uint64_t>(H),
+                        sz_fd_amd / static_cast<uint64_t>(H), full_stride,
+                        stage_stream_copy, *staging_copy_threads)) {
+                    return false;
+                }
+                direct_load_bytes += sz_fd_amd;
+                return true;
             }
             return staging.upload_rows(fd_raw, dst, static_cast<uint64_t>(H),
                                        sz_fd_amd / static_cast<uint64_t>(H), full_stride);
@@ -1729,8 +1770,10 @@ int main(int argc, char** argv) {
             !copy_q(o_q, t_q, Q, H) || !copy_q(o_k, t_k, KV, H) || !copy_q(o_v, t_v, KV, H) ||
             !copy_q(o_g, t_g, Q, H) || !copy_q(o_o, t_o, H, Q) ||
             !upload_tensor_or_repack(static_cast<const uint8_t*>(t_fg->host_ptr),
+                                     direct_slab_host ? static_cast<uint8_t*>(slab->host_ptr) + o_fg : nullptr,
                                      slab->gpu_va + o_fg, sz_fg_amd, qt_fg, I_amd, H) ||
             !upload_tensor_or_repack(static_cast<const uint8_t*>(t_fu->host_ptr),
+                                     direct_slab_host ? static_cast<uint8_t*>(slab->host_ptr) + o_fu : nullptr,
                                      slab->gpu_va + o_fu, sz_fu_amd, qt_fu, I_amd, H) ||
             !upload_down()) {
             std::cerr << "[FAIL] SDMA upload failed at layer " << l << "\n";
@@ -1763,15 +1806,32 @@ int main(int argc, char** argv) {
     const uint64_t out_w_bytes_amd = lm_split_on
         ? (static_cast<uint64_t>(lm_v_amd) * out_w_row_bytes)
         : t_out_w->byte_size;
-    auto out_norm_buf = drv.alloc_buffer(MemoryDomain::VramData, t_out_norm->byte_size, false);
-    auto out_w_buf    = drv.alloc_buffer(MemoryDomain::VramData, out_w_bytes_amd, false);
+    auto out_norm_buf = drv.alloc_buffer(MemoryDomain::VramData, t_out_norm->byte_size,
+                                         direct_slab_host, abi::kGpuPageSize, false,
+                                         /*zero_init=*/false);
+    auto out_w_buf    = drv.alloc_buffer(MemoryDomain::VramData, out_w_bytes_amd,
+                                         direct_slab_host, abi::kGpuPageSize, false,
+                                         /*zero_init=*/false);
     if (!out_norm_buf || !out_w_buf) {
         std::cerr << "[FAIL] Output head VRAM alloc failed\n";
         return 1;
     }
-    if (!staging.upload_tensor(t_out_norm->host_ptr, out_norm_buf->gpu_va,
-                               t_out_norm->byte_size, staging_upload_max_gap) ||
+    auto upload_out_norm = [&]() -> bool {
+        if (!direct_slab_host) {
+            return staging.upload_tensor(t_out_norm->host_ptr, out_norm_buf->gpu_va,
+                                         t_out_norm->byte_size, staging_upload_max_gap);
+        }
+        if (!direct_copy_bytes_to_vram(out_norm_buf->host_ptr, t_out_norm->host_ptr,
+                                       t_out_norm->byte_size, stage_stream_copy,
+                                       *staging_copy_threads)) {
+            return false;
+        }
+        direct_load_bytes += t_out_norm->byte_size;
+        return true;
+    };
+    if (!upload_out_norm() ||
         !upload_tensor_or_repack(static_cast<const uint8_t*>(t_out_w->host_ptr),
+                                 direct_slab_host ? out_w_buf->host_ptr : nullptr,
                                  out_w_buf->gpu_va, out_w_bytes_amd,
                                  static_cast<uint32_t>(t_out_w->ggml_type), lm_v_amd, H) ||
         !staging.flush_all()) {
@@ -2072,12 +2132,11 @@ int main(int argc, char** argv) {
                     V, H, df2_path, staging, df2_rp, tok_embd_qt,
                     wmap.summary.model_name, wmap.summary.parsed_config.max_context,
                     lm_v_amd, enable_gguf_mmap_parse, std::move(df2_stream),
-                    staging_upload_max_gap)) {
+                    staging_upload_max_gap, direct_slab_host, stage_stream_copy,
+                    *staging_copy_threads, &direct_load_bytes)) {
                 if (tmp_rp.size) drv.free_buffer(tmp_rp);
                 return 1;
             }
-            drv.free_buffer(*stg_a);
-            drv.free_buffer(*stg_b);
         }
         if (tmp_rp.size) drv.free_buffer(tmp_rp);
         auto t_rp1 = std::chrono::steady_clock::now();
@@ -2103,6 +2162,11 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    // The upload staging slots are only needed while weights and the drafter
+    // are copied; release their GTT backing before allocating KV caches and
+    // serving requests.
+    drv.free_buffer(*stg_a);
+    drv.free_buffer(*stg_b);
     if (stream_repack) {
         if (!stream_flush_all()) {
             std::cerr << "[FAIL] Stream repack kernel wait failed\n";
@@ -2122,6 +2186,9 @@ int main(int argc, char** argv) {
             std::cout << "[KFD DIRECT VRAM] host-mapped upload bytes=" << direct_load_bytes
                       << " (token_embd + stream repack slots)\n";
         }
+    } else if (direct_slab_host) {
+        std::cout << "[KFD DIRECT VRAM] host-mapped upload bytes=" << direct_load_bytes
+                  << " (token_embd + target slabs + head + drafter)\n";
     }
     if (enable_gguf_drop_cache) {
         const bool dropped = wmap.file.drop_page_cache();

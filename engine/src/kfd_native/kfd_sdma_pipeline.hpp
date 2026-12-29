@@ -63,20 +63,22 @@ inline constexpr uint64_t kMaxRepackStreamSlotBytes = 128ull << 20;
     return setting != nullptr && std::string_view(setting) == "1";
 }
 
-// Default-OFF load-time experiment paired with STRATA_KFD_STREAM_REPACK=1:
-// write each streaming repack chunk straight into the CPU-mapped VRAM slot
-// (Resizable BAR) instead of copying into GTT staging and issuing SDMA.
-// The repack kernel still reads the same final VRAM slot and writes the final
-// weight slab, so results are byte-identical when the writes are visible.
+// Default-OFF load-time experiment: write target/head slabs and drafter bytes
+// straight through their CPU-mapped VRAM (Resizable BAR) instead of copying
+// into GTT staging and issuing SDMA. With STRATA_KFD_STREAM_REPACK=1 the
+// streaming repack slots are written the same way and the repack kernel still
+// writes the final weight slab. The resulting bytes are identical when the
+// writes are visible.
 [[nodiscard]] inline bool direct_vram_load_enabled(const char* setting) noexcept {
     return setting != nullptr && std::string_view(setting) == "1";
 }
 
-// Direct VRAM writes only target the streaming repack slots; without the
-// stream path there is no CPU-mapped slot to write into.
+// Direct CPU-mapped VRAM writes apply to the default target slabs as well as
+// the streaming repack slots. The trailing stream_repack argument is retained
+// for call-site compatibility; the default path maps its own layer/head slabs.
 [[nodiscard]] constexpr bool direct_vram_load_active(bool requested,
-                                                     bool stream_repack) noexcept {
-    return requested && stream_repack;
+                                                     bool /*stream_repack*/) noexcept {
+    return requested;
 }
 
 // Publish host writes into a CPU-mapped VRAM range before a GPU dispatch.
@@ -456,6 +458,37 @@ inline void stage_copy_rows(void* dst, const void* src, size_t rows, size_t row_
     (void)threads;
     stage_copy_rows_raw(out, in, rows, row_bytes, src_stride, stream_copy);
 #endif
+}
+
+// Copy a contiguous range into CPU-mapped VRAM and publish it before the GPU
+// queue consumes the destination. Returns false for invalid arguments.
+[[nodiscard]] inline bool direct_copy_bytes_to_vram(
+    void* dst, const void* src, uint64_t bytes, bool stream_copy,
+    uint32_t threads) noexcept {
+    if (bytes && (dst == nullptr || src == nullptr)) return false;
+    if (bytes > std::numeric_limits<size_t>::max()) return false;
+    if (!bytes) return true;
+    stage_copy_bytes(dst, src, static_cast<size_t>(bytes), stream_copy, threads);
+    flush_cpu_vram_writes(dst);
+    return true;
+}
+
+// Row-strided variant for packed hetero slices written through their CPU
+// mapping. The destination rows are contiguous, matching SDMA upload_rows.
+[[nodiscard]] inline bool direct_copy_rows_to_vram(
+    void* dst, const void* src, uint64_t rows, uint64_t row_bytes,
+    uint64_t src_stride, bool stream_copy, uint32_t threads) noexcept {
+    if (!rows || !row_bytes) return true;
+    if (dst == nullptr || src == nullptr || src_stride < row_bytes ||
+        rows > std::numeric_limits<size_t>::max() / row_bytes ||
+        rows > std::numeric_limits<size_t>::max() / src_stride) {
+        return false;
+    }
+    stage_copy_rows(dst, src, static_cast<size_t>(rows),
+                    static_cast<size_t>(row_bytes),
+                    static_cast<size_t>(src_stride), stream_copy, threads);
+    flush_cpu_vram_writes(dst);
+    return true;
 }
 
 // Copy a byte range out of a row-strided source into a contiguous

@@ -4573,7 +4573,7 @@ void test_stream_repack_planner() {
 }
 
 // 48. Direct host-mapped VRAM load gate (STRATA_KFD_DIRECT_VRAM_LOAD=1,
-// default OFF; only active together with STRATA_KFD_STREAM_REPACK=1).
+// default OFF; works for the default slabs and the streaming repack slots).
 void test_direct_vram_load_gate() {
     KFD_CHECK(!direct_vram_load_enabled(nullptr));
     KFD_CHECK(!direct_vram_load_enabled(""));
@@ -4582,12 +4582,51 @@ void test_direct_vram_load_gate() {
     KFD_CHECK(direct_vram_load_enabled("1"));
     KFD_CHECK(!direct_vram_load_active(false, false));
     KFD_CHECK(!direct_vram_load_active(false, true));
-    KFD_CHECK(!direct_vram_load_active(true, false));
+    KFD_CHECK(direct_vram_load_active(true, false));
     KFD_CHECK(direct_vram_load_active(true, true));
     std::array<uint32_t, 4> probe{};
     flush_cpu_vram_writes(nullptr);
     flush_cpu_vram_writes(probe.data());
     KFD_CHECK(probe[0] == 0u);
+
+    // Direct CPU-mapped copy helpers: byte-exact contiguous and row-strided
+    // writes with and without the streaming-store path, plus invalid-input
+    // rejection matching stage_copy_* guards.
+    std::vector<uint8_t> src(4096u + 37u);
+    for (size_t i = 0u; i < src.size(); ++i) {
+        src[i] = static_cast<uint8_t>((i * 53u + 7u) & 0xFFu);
+    }
+    for (bool stream : {false, true}) {
+        for (uint32_t threads : {1u, 4u}) {
+            for (size_t bytes : {size_t{0}, size_t{1}, size_t{257}, size_t{4096}}) {
+                std::vector<uint8_t> dst(bytes + 16u, 0xA5u);
+                KFD_CHECK(direct_copy_bytes_to_vram(dst.data(), src.data(), bytes,
+                                                    stream, threads));
+                for (size_t i = 0u; i < bytes; ++i) KFD_CHECK(dst[i] == src[i]);
+                for (size_t i = bytes; i < dst.size(); ++i) KFD_CHECK(dst[i] == 0xA5u);
+            }
+            const size_t rows = 17u, row_bytes = 131u, stride = 197u;
+            std::vector<uint8_t> dst(rows * row_bytes + 8u, 0xA5u);
+            KFD_CHECK(direct_copy_rows_to_vram(dst.data(), src.data(), rows,
+                                               row_bytes, stride, stream, threads));
+            for (size_t r = 0u; r < rows; ++r) {
+                for (size_t i = 0u; i < row_bytes; ++i) {
+                    KFD_CHECK(dst[r * row_bytes + i] == src[r * stride + i]);
+                }
+            }
+            for (size_t i = rows * row_bytes; i < dst.size(); ++i) {
+                KFD_CHECK(dst[i] == 0xA5u);
+            }
+        }
+    }
+    KFD_CHECK(!direct_copy_bytes_to_vram(nullptr, src.data(), 1u, false, 1u));
+    KFD_CHECK(!direct_copy_bytes_to_vram(src.data(), nullptr, 1u, false, 1u));
+    KFD_CHECK(!direct_copy_rows_to_vram(nullptr, src.data(), 1u, 1u, 1u, false, 1u));
+    KFD_CHECK(!direct_copy_rows_to_vram(src.data(), src.data(), 1u, 4u, 2u, false, 1u));
+    std::vector<uint8_t> untouched(8u, 0x5Au);
+    KFD_CHECK(direct_copy_rows_to_vram(untouched.data(), src.data(), 0u, 4u, 4u,
+                                       false, 1u));
+    for (uint8_t v : untouched) KFD_CHECK(v == 0x5Au);
 }
 
 // 49. Streaming non-temporal copy into GTT staging slots

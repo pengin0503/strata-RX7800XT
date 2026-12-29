@@ -3733,6 +3733,10 @@ void test_gguf_memory_load_path() {
     const auto* tm = map_mem.find("test.tensor");
     KFD_CHECK(tf && tm && tf->payload().size() == tm->payload().size() &&
               std::memcmp(tf->payload().data(), tm->payload().data(), tf->payload().size()) == 0);
+    const std::string_view tensor_key = "test.tensor";
+    KFD_CHECK(map_file.find(tensor_key) == tf && map_mem.find(tensor_key) == tm);
+    KFD_CHECK(map_file.find("missing.tensor") == nullptr &&
+              map_mem.find("missing.tensor") == nullptr);
 
     // Tokenizer loaded from mapped bytes matches the file path on IDs and decode.
     TokenizerLimits tlim{};
@@ -3767,6 +3771,18 @@ void test_gguf_memory_load_path() {
     KFD_CHECK(tok_mem_flat.encode("hello the world <|eot|>", id_mf, true));
     KFD_CHECK(id_ff == id_f && id_mf == id_m);
     KFD_CHECK(tok_file_flat.decode(id_ff, true) == tok_file.decode(id_f, true));
+
+    // Buffered GGUF skip extends the existing opt-in to tokenizer file load.
+    KFD_CHECK(::setenv("STRATA_KFD_GGUF_FAST_SKIP", "1", 1) == 0);
+    GlimmerBpeTokenizer tok_file_fast;
+    KFD_CHECK(tok_file_fast.load_from_gguf_file(tmp.string(), tlim, &err));
+    KFD_CHECK(::unsetenv("STRATA_KFD_GGUF_FAST_SKIP") == 0);
+    KFD_CHECK(tok_file_fast.vocab_size() == tok_file.vocab_size() &&
+              tok_file_fast.bos_token_id() == tok_file.bos_token_id() &&
+              tok_file_fast.eos_token_id() == tok_file.eos_token_id());
+    std::vector<int32_t> id_fast;
+    KFD_CHECK(tok_file_fast.encode("hello the world <|eot|>", id_fast, true));
+    KFD_CHECK(id_fast == id_f && tok_file_fast.decode(id_fast, true) == tok_file.decode(id_f, true));
 
     // Opt-in background tokenizer loader publishes only through join() and
     // matches the synchronous tokenizer output.

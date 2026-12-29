@@ -28,6 +28,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <span>
 #include <string>
@@ -385,13 +386,19 @@ struct GlimmerModelWeightMap {
   GlimmerGgufSummary summary{};
   MappedGgufFile file;
   std::vector<LoadedTensorView> tensors;
-  std::unordered_map<std::string, size_t> by_name;
+  struct StringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view s) const noexcept {
+      return std::hash<std::string_view>{}(s);
+    }
+  };
+  std::unordered_map<std::string, size_t, StringHash, std::equal_to<>> by_name;
   uint64_t total_tensor_bytes = 0ULL;
   uint64_t gpu_assigned_bytes = 0ULL;
   uint64_t host_assigned_bytes = 0ULL;
 
   [[nodiscard]] const LoadedTensorView* find(std::string_view name) const noexcept {
-    auto it = by_name.find(std::string(name));
+    auto it = by_name.find(name);
     if (it == by_name.end()) return nullptr;
     return &tensors[it->second];
   }
@@ -423,7 +430,7 @@ struct GlimmerModelWeightMap {
     };
     std::vector<RangeCheck> ranges;
     std::vector<LoadedTensorView> staged_tensors;
-    std::unordered_map<std::string, size_t> staged_by_name;
+    std::unordered_map<std::string, size_t, StringHash, std::equal_to<>> staged_by_name;
     uint64_t staged_total_bytes = 0ULL;
     ranges.reserve(parsed.tensors.size());
     staged_tensors.reserve(parsed.tensors.size());

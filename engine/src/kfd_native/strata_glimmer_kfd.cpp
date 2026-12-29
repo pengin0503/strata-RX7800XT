@@ -1587,13 +1587,9 @@ int main(int argc, char** argv) {
                 if (stride == row_bytes) {
                     if (!staging.upload_tensor(chunk_src, tmp_va, nbytes)) return false;
                 } else {
-                    for (int32_t r = 0; r < rows; ++r) {
-                        if (!staging.upload_tensor(
-                                chunk_src + static_cast<uint64_t>(r) * stride,
-                                tmp_va + static_cast<uint64_t>(r) * row_bytes, row_bytes)) {
-                            return false;
-                        }
-                    }
+                    if (!staging.upload_rows(chunk_src, tmp_va,
+                                             static_cast<uint64_t>(rows),
+                                             row_bytes, stride)) return false;
                 }
                 if (!staging.flush_all()) return false;
             }
@@ -1717,9 +1713,8 @@ int main(int argc, char** argv) {
             if (stream_repack && repack_kernel_for(qt_fd)) {
                 return stream_repack_upload(fd_raw, dst, qt_fd, sz_fd_amd, H, I_amd, full_stride);
             }
-            return hetero::upload_weight_rows(
-                [&](const uint8_t* src, uint64_t va, uint64_t n) { return staging.upload_tensor(src, va, n); },
-                fd_raw, dst, H, sz_fd_amd / H, full_stride);
+            return staging.upload_rows(fd_raw, dst, static_cast<uint64_t>(H),
+                                       sz_fd_amd / static_cast<uint64_t>(H), full_stride);
         };
         if (!copy_t(o_an, t_an) || !copy_t(o_pan, t_pan) || !copy_t(o_fn, t_fn) || !copy_t(o_pfn, t_pfn) ||
             !copy_t(o_qn, t_qn) || !copy_t(o_kn, t_kn) ||

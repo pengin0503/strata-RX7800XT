@@ -4802,6 +4802,163 @@ void test_stage_copy_rows() {
                           [](uint8_t v) { return v == 0xA9u; }));
 }
 
+void test_sdma_staging_upload_rows() {
+    // A row crosses staging-slot boundaries; the staged byte stream and
+    // destination must match repeated upload_tensor() calls for each row.
+    constexpr size_t kSlotBytes = 8u;
+    constexpr uint64_t kSlot0Va = 0x1000ull;
+    constexpr uint64_t kSlot1Va = 0x1008ull;
+    constexpr uint64_t kDstVa = 0x2000ull;
+    constexpr size_t kRows = 20u;
+    constexpr size_t kRowBytes = 5u;
+    constexpr size_t kStride = 7u;
+    std::vector<uint8_t> source(kRows * kStride + 3u, 0xD3u);
+    for (size_t i = 0u; i < source.size(); ++i) {
+        source[i] = static_cast<uint8_t>((i * 29u + (i >> 3) * 11u) & 0xFFu);
+    }
+    struct Fingerprint {
+        std::vector<uint8_t> dest;
+        std::vector<std::array<uint32_t, 11>> packets;
+    };
+    const auto run = [&](bool use_rows, uint64_t dst_va, size_t rows) {
+        alignas(64) std::array<uint8_t, kSlotBytes> slot0{};
+        alignas(64) std::array<uint8_t, kSlotBytes> slot1{};
+        std::vector<uint8_t> dest(static_cast<size_t>(rows) * kRowBytes + 16u, 0xA7u);
+        volatile uint32_t fence = 0u;
+        Fingerprint fp;
+        std::array<SdmaStagingSlot, 2> slots{{
+            {slot0.data(), kSlot0Va, kSlotBytes},
+            {slot1.data(), kSlot1Va, kSlotBytes},
+        }};
+        SdmaStagingRing ring(
+            slots, &fence, 0x3000ull,
+            [&](const uint32_t* pkt, uint32_t count) {
+                KFD_CHECK(count == 11u);
+                std::array<uint32_t, 11> copy{};
+                std::copy_n(pkt, count, copy.begin());
+                const uint64_t src_va = (static_cast<uint64_t>(copy[4]) << 32) | copy[3];
+                const uint64_t dst = (static_cast<uint64_t>(copy[6]) << 32) | copy[5];
+                KFD_CHECK(src_va == kSlot0Va || src_va == kSlot1Va);
+                KFD_CHECK(dst >= dst_va && dst + copy[1] + 1u <= dst_va + dest.size());
+                const auto* src = (src_va == kSlot0Va ? slot0.data() : slot1.data());
+                std::memcpy(dest.data() + (dst - dst_va), src, copy[1] + 1u);
+                fp.packets.push_back(copy);
+            },
+            [&](uint32_t seq) {
+                fence = seq;
+                return true;
+            });
+        bool ok = true;
+        if (use_rows) {
+            ok = ring.upload_rows(source.data(), dst_va, rows, kRowBytes, kStride);
+        } else {
+            for (size_t r = 0u; r < rows; ++r) {
+                if (!ring.upload_tensor(source.data() + r * kStride,
+                                        dst_va + r * kRowBytes, kRowBytes)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) ok = ring.flush_all();
+        KFD_CHECK(ok);
+        fp.dest = std::move(dest);
+        return fp;
+    };
+    const auto by_rows = run(true, kDstVa, kRows);
+    const auto by_row_loop = run(false, kDstVa, kRows);
+    KFD_CHECK(by_rows.packets == by_row_loop.packets);
+    KFD_CHECK(by_rows.dest == by_row_loop.dest);
+    for (size_t r = 0u; r < kRows; ++r) {
+        KFD_CHECK(std::equal(by_rows.dest.begin() + r * kRowBytes,
+                             by_rows.dest.begin() + (r + 1u) * kRowBytes,
+                             source.begin() + r * kStride));
+    }
+    KFD_CHECK(by_rows.dest[kRows * kRowBytes] == 0xA7u);
+
+    // A destination gap breaks the pending staging run exactly like
+    // upload_tensor(); contiguous rows continue to share the partial slot.
+    {
+        alignas(64) std::array<uint8_t, kSlotBytes> slot0{};
+        alignas(64) std::array<uint8_t, kSlotBytes> slot1{};
+        volatile uint32_t fence = 0u;
+        std::array<SdmaStagingSlot, 2> slots{{
+            {slot0.data(), kSlot0Va, kSlotBytes},
+            {slot1.data(), kSlot1Va, kSlotBytes},
+        }};
+        std::vector<std::array<uint32_t, 11>> packets;
+        SdmaStagingRing ring(
+            slots, &fence, 0x3000ull,
+            [&](const uint32_t* pkt, uint32_t) {
+                std::array<uint32_t, 11> copy{};
+                std::copy_n(pkt, 11u, copy.begin());
+                packets.push_back(copy);
+            },
+            [&](uint32_t seq) { fence = seq; return true; });
+        KFD_CHECK(ring.upload_rows(source.data(), kDstVa, 2u, kRowBytes, kStride));
+        KFD_CHECK(packets.size() == 1u && packets[0][1] + 1u == 8u);
+        KFD_CHECK(ring.upload_rows(source.data(), kDstVa + 2u * kRowBytes, 0u, kRowBytes, kStride));
+        KFD_CHECK(ring.upload_rows(source.data(), kDstVa + 2u * kRowBytes, 2u, kRowBytes, kRowBytes));
+        KFD_CHECK(packets.size() == 2u); // last 4 bytes stay pending in slot 0
+        // A gap forces the pending tail out before the new run.
+        KFD_CHECK(ring.upload_rows(source.data(), kDstVa + 64u, 1u, kRowBytes, kStride));
+        KFD_CHECK(packets.size() == 3u);
+        KFD_CHECK(((static_cast<uint64_t>(packets[2][6]) << 32) | packets[2][5]) == kDstVa + 16u);
+        KFD_CHECK(packets[2][1] + 1u == 4u);
+        KFD_CHECK(ring.flush_all());
+        KFD_CHECK(ring.last_submitted_seq() == 4u);
+        KFD_CHECK(packets.size() == 4u);
+        KFD_CHECK(((static_cast<uint64_t>(packets[3][6]) << 32) | packets[3][5]) == kDstVa + 64u);
+        KFD_CHECK(packets[3][1] + 1u == 5u);
+    }
+    // Invalid arguments leave the ring untouched and report failure.
+    {
+        alignas(64) std::array<uint8_t, kSlotBytes> slot0{};
+        alignas(64) std::array<uint8_t, kSlotBytes> slot1{};
+        volatile uint32_t fence = 0u;
+        uint32_t submits = 0u;
+        std::array<SdmaStagingSlot, 2> slots{{
+            {slot0.data(), kSlot0Va, kSlotBytes},
+            {slot1.data(), kSlot1Va, kSlotBytes},
+        }};
+        SdmaStagingRing ring(
+            slots, &fence, 0x3000ull,
+            [&](const uint32_t*, uint32_t) { ++submits; },
+            [&](uint32_t seq) { fence = seq; return true; });
+        KFD_CHECK(ring.upload_rows(nullptr, kDstVa, 2u, kRowBytes, kStride) == false);
+        KFD_CHECK(ring.upload_rows(source.data(), kDstVa, 2u, kRowBytes, kRowBytes - 1u) == false);
+        KFD_CHECK(ring.upload_rows(source.data(), UINT64_MAX - 4u, 2u, kRowBytes, kStride) == false);
+        KFD_CHECK(ring.upload_rows(source.data(), kDstVa,
+                                   UINT64_MAX / kRowBytes + 1u, kRowBytes, kStride) == false);
+        KFD_CHECK(ring.upload_rows(source.data(), kDstVa, 0u, kRowBytes, kStride));
+        KFD_CHECK(ring.upload_rows(source.data(), kDstVa, 0u, 0u, 0u));
+        KFD_CHECK(submits == 0u);
+    }
+    // Unaligned destinations in the row helper preserve data under the
+    // threaded and non-temporal modes (the pending staging offset is not
+    // cache-line aligned for many row sizes).
+    constexpr size_t kBigRow = 4099u;
+    constexpr size_t kBigStride = kBigRow + 13u;
+    std::vector<uint8_t> big_source(12u * kBigStride + 32u);
+    for (size_t i = 0u; i < big_source.size(); ++i) {
+        big_source[i] = static_cast<uint8_t>((i * 37u + 9u) & 0xFFu);
+    }
+    for (bool stream : {false, true}) {
+        for (uint32_t threads : {1u, 4u, 8u}) {
+            std::vector<uint8_t> out(24u * kBigRow + 64u, 0x5Au);
+            uint8_t* dst = out.data() + 3u; // deliberately not 64-byte aligned
+            const size_t copied = 10u * kBigRow + 211u;
+            stage_copy_strided_bytes(dst, big_source.data(), 117u, kBigRow, kBigStride,
+                                     copied, stream, threads);
+            for (size_t i = 0u; i < copied; ++i) {
+                const size_t off = 117u + i;
+                KFD_CHECK(dst[i] == big_source[(off / kBigRow) * kBigStride +
+                                               (off % kBigRow)]);
+            }
+            KFD_CHECK(dst[-1] == 0x5Au && dst[copied] == 0x5Au);
+        }
+    }
+}
 } // namespace
 
 int main() {
@@ -4861,6 +5018,7 @@ int main() {
     test_repack_stream_slot_config();
     test_stage_copy_pool_reuse();
     test_stage_copy_rows();
+    test_sdma_staging_upload_rows();
     std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (56/56, 0 HIP, 0 ROCr)\n";
     return 0;
 }

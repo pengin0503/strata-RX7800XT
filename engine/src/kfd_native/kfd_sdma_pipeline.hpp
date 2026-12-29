@@ -119,7 +119,7 @@ inline constexpr size_t kMinThreadedStageCopyBytes = 1ull << 20;
 }
 
 inline void stage_copy_bytes_body(void* dst, const void* src, size_t bytes,
-                                  bool stream_copy) noexcept {
+                                  bool stream_copy, bool fence = true) noexcept {
     if (!bytes || dst == nullptr || src == nullptr) return;
     if (!stream_copy || bytes < 256u) {
         std::memcpy(dst, src, bytes);
@@ -157,7 +157,7 @@ inline void stage_copy_bytes_body(void* dst, const void* src, size_t bytes,
         bytes -= 16;
     }
     if (bytes) std::memcpy(out, in, bytes);
-    _mm_sfence();
+    if (fence) _mm_sfence();
 #else
     std::memcpy(dst, src, bytes);
 #endif
@@ -166,7 +166,7 @@ inline void stage_copy_bytes_body(void* dst, const void* src, size_t bytes,
 inline void stage_copy_bytes_single(void* dst, const void* src, size_t bytes,
                                     bool stream_copy) noexcept {
     if (!bytes || dst == nullptr || src == nullptr) return;
-    stage_copy_bytes_body(dst, src, bytes, stream_copy);
+    stage_copy_bytes_body(dst, src, bytes, stream_copy, /*fence=*/false);
 #if defined(__x86_64__) || defined(_M_X64)
     if (stream_copy && bytes >= 256u) _mm_sfence();
 #endif
@@ -184,7 +184,7 @@ inline void stage_copy_rows_raw(void* dst, const void* src, size_t rows,
     const auto* in = static_cast<const uint8_t*>(src);
     for (size_t r = 0u; r < rows; ++r) {
         stage_copy_bytes_body(out + r * row_bytes, in + r * src_stride, row_bytes,
-                              stream_copy);
+                              stream_copy, /*fence=*/false);
     }
 #if defined(__x86_64__) || defined(_M_X64)
     if (stream_copy && row_bytes >= 256u) _mm_sfence();
@@ -419,7 +419,7 @@ inline void stage_copy_rows(void* dst, const void* src, size_t rows, size_t row_
     }
     const size_t total_bytes = rows * row_bytes;
     if (threads <= 1u || total_bytes < kMinThreadedStageCopyBytes ||
-        (reinterpret_cast<uintptr_t>(dst) & 63u) != 0u || rows < 2u) {
+        rows < 2u) {
         stage_copy_rows_raw(out, in, rows, row_bytes, src_stride, stream_copy);
         return;
     }
@@ -446,6 +446,46 @@ inline void stage_copy_rows(void* dst, const void* src, size_t rows, size_t row_
     (void)threads;
     stage_copy_rows_raw(out, in, rows, row_bytes, src_stride, stream_copy);
 #endif
+}
+
+// Copy a byte range out of a row-strided source into a contiguous
+// destination. Full rows inside the range use the row copy helper (and the
+// persistent worker pool when enabled); only a leading/trailing partial row
+// uses the single-byte-range path. One fence is emitted per range, not per
+// row, for the non-temporal streaming mode.
+inline void stage_copy_strided_bytes(void* dst, const uint8_t* src_base,
+                                     size_t byte_offset, size_t row_bytes,
+                                     size_t src_stride, size_t bytes,
+                                     bool stream_copy, uint32_t threads) noexcept {
+    if (!bytes || dst == nullptr || src_base == nullptr || row_bytes == 0u ||
+        src_stride < row_bytes) return;
+    auto* out = static_cast<uint8_t*>(dst);
+    size_t row = byte_offset / row_bytes;
+    const size_t in_row = byte_offset % row_bytes;
+    if (in_row) {
+        const size_t first = std::min(bytes, row_bytes - in_row);
+        stage_copy_bytes_single(out, src_base + row * src_stride + in_row, first,
+                                stream_copy);
+        out += first;
+        bytes -= first;
+        if (!bytes) return;
+        ++row;
+    }
+    const size_t full_rows = bytes / row_bytes;
+    if (full_rows == 1u) {
+        stage_copy_bytes_single(out, src_base + row * src_stride, row_bytes,
+                                stream_copy);
+    } else if (full_rows > 1u) {
+        stage_copy_rows(out, src_base + row * src_stride, full_rows, row_bytes,
+                        src_stride, stream_copy, threads);
+    }
+    out += full_rows * row_bytes;
+    row += full_rows;
+    const size_t tail = bytes % row_bytes;
+    if (tail) {
+        stage_copy_bytes_single(out, src_base + row * src_stride, tail,
+                                stream_copy);
+    }
 }
 
 constexpr uint32_t repack_batch_rows_cap(uint64_t bytes, uint32_t rows,
@@ -699,6 +739,53 @@ public:
             data += chunk;
             dst_vram_va += chunk;
             bytes -= chunk;
+        }
+        return true;
+    }
+
+    // Row-strided source -> contiguous VRAM destination. The staged byte
+    // stream and slot boundaries match repeated upload_tensor() calls for
+    // each destination row, while the host copy uses the threaded/strided
+    // helpers (and one fence per staged chunk instead of one per row).
+    [[nodiscard]] bool upload_rows(const void* src, uint64_t dst_vram_va, uint64_t rows,
+                                   uint64_t row_bytes, uint64_t src_stride) {
+        if (!rows || !row_bytes) return true;
+        if (!src || !fence_ptr_ || src_stride < row_bytes ||
+            rows > UINT64_MAX / row_bytes || rows > UINT64_MAX / src_stride) return false;
+        const uint64_t total = rows * row_bytes;
+        if (total > UINT64_MAX - dst_vram_va) return false;
+        if (src_stride == row_bytes) return upload_tensor(src, dst_vram_va, total);
+        const auto cap = plan_.max_chunk_bytes();
+        if (!cap) return false;
+        const auto* base = static_cast<const uint8_t*>(src);
+        uint64_t copied = 0;
+        while (copied < total) {
+            if (pending_bytes_ && dst_vram_va + copied != pending_dst_ + pending_bytes_) {
+                submit_pending();
+            }
+            const auto target = plan_.current_slot;
+            if (!pending_bytes_) {
+                const auto observed = *fence_ptr_;
+                std::atomic_thread_fence(std::memory_order_acquire);
+                plan_.mark_completed(observed);
+                if (plan_.slot_needs_wait(target, observed)) {
+                    if (telemetry_) telemetry_->record_stall();
+                    if (!wait_fn_(plan_.slot_fence[target])) return false;
+                    plan_.mark_completed(*fence_ptr_);
+                }
+                pending_dst_ = dst_vram_va + copied;
+            }
+            const uint64_t chunk = std::min(total - copied, cap - pending_bytes_);
+            auto* host = static_cast<uint8_t*>(slots_[target].host_ptr);
+            stage_copy_strided_bytes(host + pending_bytes_, base,
+                                     static_cast<size_t>(copied),
+                                     static_cast<size_t>(row_bytes),
+                                     static_cast<size_t>(src_stride),
+                                     static_cast<size_t>(chunk),
+                                     stream_copy_, copy_threads_);
+            pending_bytes_ += chunk;
+            if (pending_bytes_ == cap) submit_pending();
+            copied += chunk;
         }
         return true;
     }

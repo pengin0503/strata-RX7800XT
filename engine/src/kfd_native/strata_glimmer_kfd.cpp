@@ -814,6 +814,11 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] STRATA_KFD_CHAT_CACHE_MIB must be an integer in [0, 1024]\n";
         return 1;
     }
+    const auto park_slots = chat_park_slots(serve_mode ? std::getenv("STRATA_KFD_CHAT_CACHE_SLOTS") : nullptr);
+    if (!park_slots) {
+        std::cerr << "[FAIL] STRATA_KFD_CHAT_CACHE_SLOTS must be an integer in [1, 16]\n";
+        return 1;
+    }
 
     // 1. Open RX 7800 XT directly via /dev/kfd (0 HIP, 0 ROCr)
     auto drv_res = KfdDriver::open();
@@ -4421,6 +4426,14 @@ int main(int argc, char** argv) {
         if (*park_mib && !park_limit) {
             std::cerr << "[KFD SERVE] Chat parking requires single-card FP16 row prefill and Tree16 or no draft\n";
         }
+        if (*park_slots > 1 && park_limit) {
+            // #11341 / #11286: multi-conversation LRU host-RAM (GTT) parking, opt-in via STRATA_KFD_CHAT_CACHE_SLOTS.
+            parked.set_slots(*park_slots, park_limit,
+                [&](size_t tokens) -> uint64_t {
+                    return ChatParkPlan::build(layers, swa_kv_bytes, glob_kv_bytes,
+                                               draft_kv.gpu_va, draft_kv.size, tokens).bytes;
+                });
+        }
         uint32_t park_seq = 0;
         const uint64_t park_fence = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_park_done);
         const bool snapshot_fg_fallback = dflash2_on && row_prefill;
@@ -4442,10 +4455,10 @@ int main(int argc, char** argv) {
             gpu_clears.fetch_add(1ull, std::memory_order_relaxed);
             return ParkTransfer::done;
         };
-        auto transfer_chat = [&](bool restore, size_t tokens) -> ParkTransfer {
+        auto transfer_chat = [&](bool restore, size_t tokens, uint64_t host_offset, uint64_t capacity) -> ParkTransfer {
             const auto plan = ChatParkPlan::build(layers, swa_kv_bytes, glob_kv_bytes,
                                                    draft_kv.gpu_va, draft_kv.size, tokens);
-            if (!plan.bytes || plan.bytes > park_limit) return ParkTransfer::skip;
+            if (!plan.bytes || plan.bytes > capacity) return ParkTransfer::skip;
             if (!parked_kv.size) {
                 // One reusable, GPU-addressable system RAM buffer. No file backing.
                 auto buf = drv.alloc_buffer(MemoryDomain::GttCoherent, park_limit, false);
@@ -4458,7 +4471,7 @@ int main(int argc, char** argv) {
             }
             if (!snapshot_worker.wait_idle()) return ParkTransfer::error;
             const uint32_t seq = ++park_seq;
-            const auto commands = plan.packets(parked_kv.gpu_va, parked_kv.size, restore,
+            const auto commands = plan.packets(parked_kv.gpu_va + host_offset, capacity, restore,
                                                park_fence, seq);
             if (!commands) return ParkTransfer::error;
             // All context projections were joined before the last generation

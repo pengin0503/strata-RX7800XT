@@ -637,6 +637,9 @@ int main(int argc, char** argv) {
     bool wmma_tail = false;
     const char* pf384_env = std::getenv("STRATA_KFD_PF384");
     bool enable_pf384 = (pf384_env != nullptr && std::string_view(pf384_env) == "1");
+    const char* pf128_hot_env = std::getenv("STRATA_KFD_PF128_HOT");
+    const bool enable_pf128_hot =
+        pf128_hot_env != nullptr && std::string_view(pf128_hot_env) == "1";
     const char* rotg4_fp16_env = std::getenv("STRATA_KFD_ROTG4_FP16_BUDGET");
     const bool enable_rotg4_fp16_budget =
         rotg4_fp16_env != nullptr && std::string_view(rotg4_fp16_env) == "1";
@@ -1099,7 +1102,17 @@ int main(int argc, char** argv) {
     }
     // Bound a compressed tile to one eviction group. Every row in the
     // tile sees the same cold block count and its own causal hot prefix.
-    if (cold) max_prefill_m = std::min(max_prefill_m, int(KvLayout::Config::kGroupSize));
+    // Experimental port 47 (default OFF): size the streams for a hot-only
+    // 128-row FP16 tile before the first eviction; selection still caps
+    // all other tiles at one eviction group (64 rows).
+    if (cold) {
+        const int cold_cap =
+            (enable_pf128_hot && row_prefill && has_wmma_pf_kernels)
+                ? 128
+                : int(KvLayout::Config::kGroupSize);
+        if (cold_cap == 128 && max_prefill_m < 128) max_prefill_m = 128;
+        max_prefill_m = std::min(max_prefill_m, cold_cap);
+    }
 
     if (wmma_tail && (!has_wmma_pf_kernels || !k_pf64_qknorm || !k_pf64_gqa16 || k_lm_q6k->kernarg_preload)) {
         std::cerr << "[FAIL] --wmma-tail requires WMMA and a mutable LM-head input pointer\n";
@@ -1597,7 +1610,12 @@ int main(int argc, char** argv) {
     auto d_part_val  = drv.alloc_buffer(MemoryDomain::VramData, scratch.verify * lm_tiles * 4, false);
     auto d_part_idx  = drv.alloc_buffer(MemoryDomain::VramData, scratch.verify * lm_tiles * 4, false);
     auto d_btaps_f16 = drv.alloc_buffer(MemoryDomain::VramData, (dflash2_on ? scratch.activation : scratch.verify) * 5 * H * 2, false);
-    const bool split_hot = cold && row_prefill && max_prefill_m == 64 && has_wmma_pf_kernels;
+    const bool hot_pf128_mode =
+        enable_pf128_hot && cold && row_prefill && has_wmma_pf_kernels &&
+        max_prefill_m >= 128;
+    const bool split_hot =
+        cold && row_prefill && (max_prefill_m == 64 || hot_pf128_mode) &&
+        has_wmma_pf_kernels;
     constexpr uint32_t decode_bytes = 1u << 20;
     enable_pf384 = enable_pf384 && (max_prefill_m >= 512);
     const auto ib_bytes = decode_bytes + prefill_ib_bytes(max_prefill_m, split_hot, enable_pf384);
@@ -1941,18 +1959,26 @@ int main(int argc, char** argv) {
     auto row_ib256 = pf_slice(3), row_ib512 = pf_slice(4);
     auto row_ib384 = enable_pf384 ? pf_slice(5) : pm4::StaticIB{};
     // Cold streams cap at 64 rows, leaving slice 2 free for the hot W12 prefix.
-    auto hot_ib64 = pf_slice(2);
+    // Port 47 builds both hot 64 and hot 128 streams, so the 64-row stream
+    // takes the extra slice provisioned by prefill_ib_bytes().
+    auto hot_ib64 = pf_slice((split_hot && max_prefill_m >= 128) ? 3u : 2u);
     pm4::StaticIB hot_kv64{};
     pm4::StaticIB row_kv{}, row_kv32{}, row_kv64{}, row_kv128{}, row_kv256{}, row_kv384{}, row_kv512{};
     // Full-size prompt tiles can precede the entire live draft window.
     // Save the packet boundaries once. The short KV prefix and the full
     // stream share the same five captures, all before the final layer.
     using TapRanges = std::array<pm4::IbRange, kTapLayers.size()>;
-    TapRanges prompt_taps{}, hot_taps{};
+    TapRanges prompt_taps{}, hot_taps{}, hot128_taps{};
     const auto emit_prompt_tap = [&](pm4::StaticIB& dst, int tap, uint32_t rows) {
-        if (rows != static_cast<uint32_t>(max_prefill_m)) return bool(emit_tap(dst, tap, rows));
+        const bool full_width = rows == static_cast<uint32_t>(max_prefill_m);
+        const bool cold64 = hot_pf128_mode && rows == 64u && &dst == &row_ib64;
+        const bool hot64_record = (&dst == &hot_ib64);
+        if (!full_width && !cold64 && !hot64_record) return bool(emit_tap(dst, tap, rows));
         // The PF128 and hot PF64 views can name the same physical slice.
-        auto& range = (&dst == &hot_ib64 ? hot_taps : prompt_taps)[tap];
+        const bool hot64_stream = hot64_record;
+        const bool hot128_stream = hot_pf128_mode && (&dst == &row_ib128);
+        auto& range = (hot128_stream ? hot128_taps :
+                       hot64_stream ? hot_taps : prompt_taps)[tap];
         dst.finalize();
         range.begin = dst.size_dw;
         if (!emit_tap(dst, tap, rows)) return false;
@@ -2829,11 +2855,15 @@ int main(int argc, char** argv) {
         (row_prefill && max_prefill_m >= 256 && has_wmma_pf_kernels && build_wmma_prefill(row_ib256, 256, &row_kv256, d256)) ||
         (enable_pf384 && row_prefill && max_prefill_m >= 512 && has_wmma_pf_kernels && build_wmma_prefill(row_ib384, 384, &row_kv384, d384)) ||
         (row_prefill && max_prefill_m >= 512 && has_wmma_pf_kernels && build_wmma_prefill(row_ib512, 512, &row_kv512, d512))) return 1;
-    // Full command lengths include any shorter KV-only views. The hot
-    // 64-row stream aliases the unused 128-row slice in compressed mode.
+    // Full command lengths include any shorter KV-only views. In the default
+    // compressed mode the hot 64-row stream aliases the unused 128-row slice;
+    // port 47 builds the 128-row stream too and gives the hot 64 its own slice.
     (void)d384;
+    const bool built_row128 = row_prefill && max_prefill_m >= 128 && has_wmma_pf_kernels;
     const auto prompt_args = arena.finish_static({&ib, &tail_ib, &row_ib, &row_ib32, &row_ib64,
-                                                   split_hot ? &hot_ib64 : &row_ib128, &row_ib256, &row_ib384, &row_ib512});
+                                                   split_hot ? &hot_ib64 : nullptr,
+                                                   built_row128 ? &row_ib128 : nullptr,
+                                                   &row_ib256, &row_ib384, &row_ib512});
     // Flush CPU Write-Combining buffers to VRAM (ReBAR) before first GPU fetch of StaticIB
     std::atomic_thread_fence(std::memory_order_seq_cst);
     (void)*reinterpret_cast<const volatile uint32_t*>(ib_decode->host_ptr);
@@ -3815,7 +3845,8 @@ int main(int argc, char** argv) {
                               size_t reuse_len,
                               bool verbose_cli,
                               const std::function<bool(std::string_view)>& on_delta,
-                              const std::function<bool(size_t, size_t, size_t, size_t)>& on_prompt_end) -> GenerationOutput {
+                              const std::function<bool(size_t, size_t, size_t, size_t)>& on_prompt_end,
+                              bool restore_active = false) -> GenerationOutput {
         GenerationOutput out{};
         const int prompt_n = static_cast<int>(req_prompt_ids.size());
         if (prompt_n <= 0 || static_cast<int>(reuse_len) >= prompt_n) {
@@ -3837,16 +3868,31 @@ int main(int argc, char** argv) {
         // since the next request can append to this prompt.
         const bool need_draft_context = dflash2_on && (serve_mode || req_max_tokens > 1);
         while (pos < prompt_n) {
-            int rows = row_prefill ? select_pf64_prefill_rows(prompt_n - pos, (cold ? ctx_len : glob_fp16_cap) - pos, max_prefill_m, tree_mode, enable_pf384) :
-                       prefill16 ? prefill_rows(prompt_n - pos, pos, swa_ar, tree_mode) : 1;
+            const int remaining = prompt_n - pos;
+            const int room = std::min(glob_fp16_cap, swa_cap) - pos;
+            const bool hot_pf128_ok = hot_pf128_eligible(HotPf128Gate{
+                .opt_in = enable_pf128_hot,
+                .cold = cold,
+                .row_prefill = row_prefill,
+                .has_wmma_pf_kernels = has_wmma_pf_kernels,
+                .restore_active = restore_active,
+                .max_prefill_m = max_prefill_m,
+                .pos = pos,
+                .remaining = remaining,
+                .cold_blocks = kv2b_cold_blocks,
+                .hot_capacity = glob_fp16_cap,
+                .swa_capacity = swa_cap,
+            });
+            const int select_width =
+                cold ? cold_prefill_select_width(max_prefill_m, hot_pf128_ok) : max_prefill_m;
+            int rows = row_prefill ? select_pf64_prefill_rows(remaining, (cold ? ctx_len : glob_fp16_cap) - pos, select_width, tree_mode, enable_pf384) :
+                       prefill16 ? prefill_rows(remaining, pos, swa_ar, tree_mode) : 1;
             if (rows > 1 && row_prefill && cold) {
                 const int tile_chk = pf64_tile_width(rows, max_prefill_m, enable_pf384);
                 if (KvLayout::blocks_for(pos + tile_chk) != KvLayout::blocks_for(pos + rows)) {
                     rows = 1; // Unaligned cold prefix reuse tail -> fall back safely to scalar step
                 }
             }
-            const int remaining = prompt_n - pos;
-            const int room = std::min(glob_fp16_cap, swa_cap) - pos;
             if (combine_tail && remaining > 32 && remaining <= max_prefill_m && remaining <= room) {
                 rows = wmma_tail ? single_wmma_tail(remaining, room, max_prefill_m, enable_pf384)
                                  : dual_prefill_tail(remaining, room, max_prefill_m, enable_pf384).live;
@@ -3892,9 +3938,13 @@ int main(int argc, char** argv) {
                 slot->accepted_len = rows;
                 slot->pos = pos;
                 std::atomic_thread_fence(std::memory_order_release);
-                const bool hot_tile = split_hot && tile == 64 && pos + tile <= glob_fp16_cap;
+                const bool hot_tile64 =
+                    split_hot && tile == 64 && pos + tile <= glob_fp16_cap;
+                const bool hot_tile128 =
+                    hot_pf128_mode && tile == 128 && pos + tile <= glob_fp16_cap;
+                const bool hot_tile = hot_tile64 || hot_tile128;
                 const auto& stream =
-                    hot_tile ? (last ? hot_ib64 : hot_kv64) :
+                    hot_tile64 ? (last ? hot_ib64 : hot_kv64) :
                     !last      ? (tile == 512 ? row_kv512 : (enable_pf384 && tile == 384) ? row_kv384 : tile == 256 ? row_kv256 : tile == 128 ? row_kv128 : tile == 64 ? row_kv64 : tile == 32 ? row_kv32 : row_kv) :
                     tile == 512 ? row_ib512 :
                     (enable_pf384 && tile == 384) ? row_ib384 :
@@ -3911,8 +3961,12 @@ int main(int argc, char** argv) {
                 if (!hetero_arm(pf_hetero_mode, tile, last ? L : (L - 1u), pf_lm_rows, pf_lm_off)) return out;
                 ++tap_seq;
                 std::span<const pm4::IbRange> skips;
-                if (dflash2_on && !project && tile == max_prefill_m)
-                    skips = hot_tile ? hot_taps : prompt_taps;
+                const bool full_tile =
+                    tile == max_prefill_m || (hot_pf128_mode && tile == 64);
+                if (dflash2_on && !project && full_tile) {
+                    skips = (hot_tile128 && tile == 128) ? hot128_taps :
+                            hot_tile ? hot_taps : prompt_taps;
+                }
                 if (!submit_store(eviction, stream, tap_fva, tap_seq, skips)) return out;
                 const auto ctx = (project && tile <= 16) ? df2_engine.launch_prefill_rows_async(tap_seq, pos, 0) : 0u;
                 int32_t* pf_lm_ids = !last ? nullptr : (tile <= 16 ? slot->argmax : slot->pf64_argmax);
@@ -4642,7 +4696,8 @@ int main(int argc, char** argv) {
             }
             const auto gen = run_generation(req_ids, eff_max_tokens, is_chat, decision.reuse_len,
                                             /*verbose_cli=*/false, on_text_delta,
-                                            save_swa_checkpoint_at_prompt);
+                                            save_swa_checkpoint_at_prompt,
+                                            swa_restore_candidate);
             if (!gen.ok) {
                 prefix_cache.invalidate(0u);
                 parked.clear();

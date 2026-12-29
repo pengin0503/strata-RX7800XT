@@ -203,6 +203,41 @@ struct LayerScratchLayout {
     return 1;
 }
 
+// Experimental Glimmer port 47 (default OFF): while no Global KV block has
+// been evicted yet, the first 2,112 FP16 rows can use the existing 128-row
+// W12 prefill stream instead of the compressed 64-row cap.  Boundary,
+// remainder and post-eviction tiles keep the existing selection.
+struct HotPf128Gate {
+    bool     opt_in{false};
+    bool     cold{false};
+    bool     row_prefill{false};
+    bool     has_wmma_pf_kernels{false};
+    bool     restore_active{false};
+    int32_t  max_prefill_m{0};
+    int32_t  pos{0};
+    int32_t  remaining{0};
+    uint32_t cold_blocks{0};
+    int32_t  hot_capacity{0};
+    int32_t  swa_capacity{0};
+};
+
+[[nodiscard]] constexpr bool hot_pf128_eligible(const HotPf128Gate& g) noexcept {
+    if (!g.opt_in || !g.cold || !g.row_prefill || !g.has_wmma_pf_kernels ||
+        g.restore_active) return false;
+    if (g.max_prefill_m < 128 || g.pos < 0 || g.remaining < 128 ||
+        g.cold_blocks != 0u) return false;
+    if (g.hot_capacity < 128 || g.swa_capacity < 128) return false;
+    return g.pos <= g.hot_capacity - 128 && g.pos <= g.swa_capacity - 128;
+}
+
+// Width passed to the existing selector: 128 only for an admitted hot tile,
+// otherwise the compressed one-group cap of 64 rows.
+[[nodiscard]] constexpr int32_t cold_prefill_select_width(int32_t max_prefill_m,
+                                                          bool hot_ok) noexcept {
+    if (hot_ok && max_prefill_m >= 128) return 128;
+    return max_prefill_m < 64 ? max_prefill_m : 64;
+}
+
 [[nodiscard]] constexpr int32_t single_wmma_tail(
     int32_t left, int32_t capacity, int32_t max_tile, bool enable_pf384 = false) noexcept {
     const bool pf384_ok = enable_pf384 && max_tile >= 512;
@@ -258,7 +293,10 @@ inline constexpr uint32_t kPrefillSliceBytes = 512u << 10;
     if (tile < 32) return 0;
     const auto streams = std::bit_width(static_cast<uint32_t>(tile / 32));
     const uint64_t extra_pf384 = (enable_pf384 && tile >= 512) ? 1u : 0u;
-    return (streams + (split_hot && tile == 64) + extra_pf384) * kPrefillSliceBytes;
+    // Port 47 keeps the independent hot 64-row stream when a 128-row stream
+    // is also built; the default 64-row mode aliases the unused 128 slice.
+    const uint64_t hot_stream = (split_hot && tile >= 64) ? 1u : 0u;
+    return (streams + hot_stream + extra_pf384) * kPrefillSliceBytes;
 }
 
 } // namespace strata::kfd

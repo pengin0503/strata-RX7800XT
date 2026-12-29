@@ -2838,6 +2838,78 @@ void test_port46_hetero_codec_kv_estimate() {
     KFD_CHECK(!screen_after.use_head_screen && screen_after.plan.split_blocks == 20u);
 }
 
+// Port 47 (default OFF): only the first 2,112 FP16 rows with no evicted cold
+// block and enough room for a full 128-row tile may use the hot PF128 stream.
+void test_port47_hot_pf128_gate() {
+    constexpr HotPf128Gate base{
+        .opt_in = true,
+        .cold = true,
+        .row_prefill = true,
+        .has_wmma_pf_kernels = true,
+        .restore_active = false,
+        .max_prefill_m = 128,
+        .pos = 0,
+        .remaining = 4096,
+        .cold_blocks = 0u,
+        .hot_capacity = 2112,
+        .swa_capacity = 2176,
+    };
+    static_assert(hot_pf128_eligible(base));
+    static_assert(hot_pf128_eligible(HotPf128Gate{
+        .opt_in = true, .cold = true, .row_prefill = true,
+        .has_wmma_pf_kernels = true, .restore_active = false,
+        .max_prefill_m = 128, .pos = 1984, .remaining = 128,
+        .cold_blocks = 0u, .hot_capacity = 2112, .swa_capacity = 2112}));
+    // First position whose 128-row tile crosses the 2,112-row hot window.
+    static_assert(!hot_pf128_eligible(HotPf128Gate{
+        .opt_in = true, .cold = true, .row_prefill = true,
+        .has_wmma_pf_kernels = true, .restore_active = false,
+        .max_prefill_m = 128, .pos = 1985, .remaining = 4096,
+        .cold_blocks = 0u, .hot_capacity = 2112, .swa_capacity = 2176}));
+    static_assert(!hot_pf128_eligible(HotPf128Gate{
+        .opt_in = true, .cold = true, .row_prefill = true,
+        .has_wmma_pf_kernels = true, .restore_active = false,
+        .max_prefill_m = 128, .pos = 2048, .remaining = 4096,
+        .cold_blocks = 0u, .hot_capacity = 2112, .swa_capacity = 2176}));
+    static_assert(!hot_pf128_eligible(HotPf128Gate{
+        .opt_in = true, .cold = true, .row_prefill = true,
+        .has_wmma_pf_kernels = true, .restore_active = false,
+        .max_prefill_m = 128, .pos = 1984, .remaining = 128,
+        .cold_blocks = 0u, .hot_capacity = 2111, .swa_capacity = 2176}));
+    // Remainder below 128 stays on the existing width selection.
+    static_assert(!hot_pf128_eligible(HotPf128Gate{
+        .opt_in = true, .cold = true, .row_prefill = true,
+        .has_wmma_pf_kernels = true, .restore_active = false,
+        .max_prefill_m = 128, .pos = 0, .remaining = 127,
+        .cold_blocks = 0u, .hot_capacity = 2112, .swa_capacity = 2176}));
+    // Every admission condition is required.
+    for (int bit = 0; bit < 11; ++bit) {
+        HotPf128Gate g = base;
+        switch (bit) {
+            case 0: g.opt_in = false; break;
+            case 1: g.cold = false; break;
+            case 2: g.row_prefill = false; break;
+            case 3: g.has_wmma_pf_kernels = false; break;
+            case 4: g.restore_active = true; break;
+            case 5: g.max_prefill_m = 64; break;
+            case 6: g.pos = -1; break;
+            case 7: g.remaining = 127; break;
+            case 8: g.cold_blocks = 1u; break;
+            case 9: g.hot_capacity = 127; break;
+            case 10: g.swa_capacity = 127; break;
+        }
+        KFD_CHECK(!hot_pf128_eligible(g));
+    }
+    static_assert(cold_prefill_select_width(128, true) == 128);
+    static_assert(cold_prefill_select_width(128, false) == 64);
+    static_assert(cold_prefill_select_width(32, false) == 32);
+    static_assert(cold_prefill_select_width(64, true) == 64);
+    // Port 47 adds the independent hot 64-row slice beside the 128-row stream.
+    static_assert(prefill_ib_bytes(64, true) == (1536ull << 10));
+    static_assert(prefill_ib_bytes(128, false) == (1536ull << 10));
+    static_assert(prefill_ib_bytes(128, true) == (2ull << 20));
+}
+
 // Experimental port 44 (default OFF): host-side guard/planner for one-time
 // qualification of the last 64 FP16 Global KV rows across a compression
 // boundary edit. KERNEL PART REMAINING: ordered same-CQ 832 KiB VRAM
@@ -3494,9 +3566,10 @@ int main() {
     test_df2_weight_layout();
     test_port36_single_shot_fp16_budget();
     test_port46_hetero_codec_kv_estimate();
+    test_port47_hot_pf128_gate();
     test_port44_compressed_rollback_guard();
     test_rotg4_splitk_and_vocab_parallel_lm_head();
     test_port_upstream_11615_swa_tail_checkpoint();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (38/38, 0 HIP, 0 ROCr)\n";
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (39/39, 0 HIP, 0 ROCr)\n";
     return 0;
 }

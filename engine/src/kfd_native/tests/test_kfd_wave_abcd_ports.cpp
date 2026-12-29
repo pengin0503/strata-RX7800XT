@@ -3525,6 +3525,68 @@ void test_fast_sse_host_path() {
     KFD_CHECK(slow_wire.ends_with("data: [DONE]\n\n"));
 }
 
+// 45b1. Reusing StepResult through push_into() matches push() across streams,
+// stops, malformed UTF-8 and repeated stopped calls.
+void test_stop_matcher_push_into_reuse() {
+    namespace sse = strata::glimmer::serve_sse;
+    const auto run = [](bool fast, bool reuse_into, const sse::StopSequenceConfig& cfg,
+                        const std::vector<std::string>& deltas) {
+        sse::StreamingStopMatcher matcher(cfg, fast);
+        std::string emitted;
+        bool stopped = false;
+        std::string matched;
+        std::vector<size_t> buffered;
+        sse::StreamingStopMatcher::StepResult reused;
+        for (const auto& delta : deltas) {
+            if (reuse_into) {
+                matcher.push_into(delta, reused);
+                emitted += reused.emit;
+                stopped = stopped || reused.stopped;
+                if (!reused.matched_stop.empty()) matched = reused.matched_stop;
+            } else {
+                auto r = matcher.push(delta);
+                emitted += r.emit;
+                stopped = stopped || r.stopped;
+                if (!r.matched_stop.empty()) matched = r.matched_stop;
+            }
+            buffered.push_back(matcher.buffered_bytes());
+        }
+        emitted += matcher.flush();
+        buffered.push_back(matcher.buffered_bytes());
+        return std::tuple{emitted, stopped, matched, buffered};
+    };
+    const sse::StopSequenceConfig no_stop{};
+    const sse::StopSequenceConfig with_stop{{"STOP", "終了"}};
+    const std::vector<std::vector<std::string>> streams = {
+        {"hello ", "world"}, {"日本語", "😀", "abc"},
+        {"ã", "", "", "a", "ð", "", "", ""},
+        {"aÿ", "b", "À", "¯"}, {"", "", "tail"},
+        {"abcSTOPdef", "after"}, {"abcST", "OPdef"}, {"日本語終", "了後"},
+        {"x", "y", "z"}, {"a", "STOP"},
+    };
+    for (bool fast : {false, true}) {
+        for (const auto& cfg : {no_stop, with_stop}) {
+            for (const auto& stream : streams) {
+                const auto ref = run(fast, false, cfg, stream);
+                const auto got = run(fast, true, cfg, stream);
+                KFD_CHECK(std::get<0>(ref) == std::get<0>(got));
+                KFD_CHECK(std::get<1>(ref) == std::get<1>(got));
+                KFD_CHECK(std::get<2>(ref) == std::get<2>(got));
+                KFD_CHECK(std::get<3>(ref) == std::get<3>(got));
+            }
+        }
+    }
+    // Reusing the same StepResult clears emitted/matched state on each call.
+    sse::StreamingStopMatcher matcher(with_stop);
+    sse::StreamingStopMatcher::StepResult step;
+    matcher.push_into("abc", step);
+    KFD_CHECK(step.emit == "abc" && !step.stopped && step.matched_stop.empty());
+    matcher.push_into("終了", step);
+    KFD_CHECK(step.emit.empty() && step.stopped && step.matched_stop == "終了");
+    matcher.push_into("more", step);
+    KFD_CHECK(step.emit.empty() && step.stopped && step.matched_stop == "終了");
+}
+
 // 45b2. Direct HTTP JSON response framing matches the previous stream format
 // and reports the exact body byte length for UTF-8 and large payloads.
 void test_http_json_response_format() {
@@ -5540,6 +5602,7 @@ int main() {
     test_port45_async_sse_writer();
     test_kfd_http_serve_tune_helpers();
     test_fast_sse_host_path();
+    test_stop_matcher_push_into_reuse();
     test_http_json_response_format();
     test_gguf_memory_load_path();
     test_tokenizer_flat_vocab_hash();

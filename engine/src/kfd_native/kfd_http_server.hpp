@@ -359,6 +359,7 @@ std::string stream_sse_response(
         ? serve_sse::clamp_keepalive_interval_ms(keepalive_interval_ms) : 0u;
     auto last_keepalive = std::chrono::steady_clock::now();
     std::string finish = "error";
+    serve_sse::StreamingStopMatcher::StepResult step;
     if (client_ok) {
         finish = generate([&](std::string_view fresh) -> bool {
             if (fresh.empty()) {
@@ -374,13 +375,13 @@ std::string stream_sse_response(
                 }
                 return true;
             }
-            auto sr = stop_matcher.push(fresh);
-            if (!sr.emit.empty()) {
-                client_ok = send_sse(chunks.delta(sr.emit));
+            stop_matcher.push_into(fresh, step);
+            if (!step.emit.empty()) {
+                client_ok = send_sse(chunks.delta(step.emit));
                 last_keepalive = std::chrono::steady_clock::now();
                 if (!client_ok) return false;
             }
-            return !sr.stopped;
+            return !step.stopped;
         }, metrics);
         if (writer && !writer->ok()) client_ok = false;
         if (stop_matcher.stopped()) {
@@ -734,7 +735,6 @@ private:
             }
             const std::string cid = "chatcmpl-kfd-" + std::to_string(++req_seq_);
             serve_sse::StreamMetrics metrics{};
-            serve_sse::StreamingStopMatcher stop_matcher(req.stop, fast_sse);
 
             if (cb.on_request_begin) cb.on_request_begin();
             struct ResponseSentGuard {
@@ -754,15 +754,17 @@ private:
                                            req.max_tokens, on_delta, m);
                     }, {}, fast_sse);
             } else {
+                serve_sse::StreamingStopMatcher stop_matcher(req.stop, fast_sse);
+                serve_sse::StreamingStopMatcher::StepResult step;
                 std::string full_text;
                 std::string finish = cb.generate
                     ? cb.generate(
                           /*is_chat=*/true, req.messages, std::string{}, req.max_tokens,
                           [&](std::string_view fresh) -> bool {
                               if (fresh.empty()) return true;
-                              auto sr = stop_matcher.push(fresh);
-                              full_text += sr.emit;
-                              return !sr.stopped;
+                              stop_matcher.push_into(fresh, step);
+                              full_text += step.emit;
+                              return !step.stopped;
                           },
                           metrics)
                     : "error";
@@ -788,7 +790,6 @@ private:
             }
             const std::string cid = "cmpl-kfd-" + std::to_string(++req_seq_);
             serve_sse::StreamMetrics metrics{};
-            serve_sse::StreamingStopMatcher stop_matcher(req.stop, fast_sse);
             const std::vector<std::pair<std::string, std::string>> no_msgs;
 
             if (cb.on_request_begin) cb.on_request_begin();
@@ -809,15 +810,17 @@ private:
                                            req.max_tokens, on_delta, m);
                     }, {}, fast_sse);
             } else {
+                serve_sse::StreamingStopMatcher stop_matcher(req.stop, fast_sse);
+                serve_sse::StreamingStopMatcher::StepResult step;
                 std::string full_text;
                 std::string finish = cb.generate
                     ? cb.generate(
                           /*is_chat=*/false, no_msgs, req.prompt, req.max_tokens,
                           [&](std::string_view fresh) -> bool {
                               if (fresh.empty()) return true;
-                              auto sr = stop_matcher.push(fresh);
-                              full_text += sr.emit;
-                              return !sr.stopped;
+                              stop_matcher.push_into(fresh, step);
+                              full_text += step.emit;
+                              return !step.stopped;
                           },
                           metrics)
                     : "error";

@@ -474,12 +474,15 @@ class StreamingStopMatcher {
   [[nodiscard]] const std::string& matched_stop() const noexcept { return matched_stop_; }
   [[nodiscard]] size_t buffered_bytes() const noexcept { return pending_.size(); }
 
-  StepResult push(std::string_view delta) {
-    StepResult res;
+  // Reuses caller storage in `res` so per-token emission does not reconstruct
+  // and reallocate its strings.
+  void push_into(std::string_view delta, StepResult& res) {
+    res.emit.clear();
+    res.stopped = stopped_;
+    res.matched_stop.clear();
     if (stopped_) {
-      res.stopped = true;
       res.matched_stop = matched_stop_;
-      return res;
+      return;
     }
     // Default-OFF opt-in: with no configured stop strings and no pending
     // UTF-8 tail, emit the safe prefix straight from `delta` instead of
@@ -490,7 +493,7 @@ class StreamingStopMatcher {
       if (safe_end < delta.size()) {
         pending_.assign(delta.data() + safe_end, delta.size() - safe_end);
       }
-      return res;
+      return;
     }
 
     const size_t offset = pending_.size();
@@ -515,25 +518,30 @@ class StreamingStopMatcher {
       }
 
       if (best_pos != std::string::npos && best_seq != nullptr) {
-        res.emit = pending_.substr(0U, best_pos);
+        res.emit.assign(pending_.data(), best_pos);
         pending_.clear();
         stopped_ = true;
         matched_stop_ = *best_seq;
         res.stopped = true;
         res.matched_stop = matched_stop_;
-        return res;
+        return;
       }
     }
 
-    if (pending_.size() <= hold) return res;
+    if (pending_.size() <= hold) return;
 
     const size_t candidate_end = pending_.size() - hold;
     const size_t safe_end = utf8_safe_prefix_len(
         std::string_view(pending_.data(), candidate_end));
-    if (safe_end == 0U) return res;
+    if (safe_end == 0U) return;
 
-    res.emit = pending_.substr(0U, safe_end);
+    res.emit.assign(pending_.data(), safe_end);
     pending_.erase(0U, safe_end);
+  }
+
+  StepResult push(std::string_view delta) {
+    StepResult res;
+    push_into(delta, res);
     return res;
   }
 

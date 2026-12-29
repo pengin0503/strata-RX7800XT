@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { tr } from '../lib/i18n';
 import { activeStatusWords, formatTurnElapsed, isPlayful, useLiveStatus } from '../lib/live-status';
+import { extractNativePrefill } from '../lib/live-prefill';
 import { useNative } from '../lib/native';
+import { getState } from '../lib/store';
 
 const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
 
@@ -29,16 +31,19 @@ export function StatusLine({
   hasReasoning?: boolean;
 }) {
   const frame = useLiveStatus(sessionId);
-  const engineSnap = useNative(n => {
-    const inst = n?.instances?.find(i => i.id === n.defaultId && i.status === 'ready')
-      ?? n?.instances?.find(i => i.status === 'ready');
+  const nativeSnap = useNative(n => n);
+  const engineSnap = (() => {
+    const inst = nativeSnap?.instances?.find(i => i.id === nativeSnap.defaultId && i.status === 'ready')
+      ?? nativeSnap?.instances?.find(i => i.status === 'ready');
     if (!inst) return '';
     const live = inst.metrics?.live as { state?: string; tps?: number; predicted_per_second?: number; prompt_per_second?: number } | undefined;
     const phase = live?.state ?? inst.phase ?? 'idle';
     const rawSpeed = Number(live?.tps ?? live?.predicted_per_second ?? live?.prompt_per_second ?? 0);
     const speed = Number.isFinite(rawSpeed) && rawSpeed > 0 ? rawSpeed : 0;
     return `${phase}|${speed > 0 ? speed.toFixed(1) : ''}`;
-  });
+  })();
+  const session = sessionId ? getState().sessions.find(s => s.id === sessionId) ?? null : null;
+  const prefill = extractNativePrefill(nativeSnap, session, getState().sessions);
   const [enginePhase, engineSpeedRaw] = engineSnap ? engineSnap.split('|') : ['', ''];
   const parsedEngineSpeed = engineSpeedRaw ? Number(engineSpeedRaw) : NaN;
   const engineSpeed = Number.isFinite(parsedEngineSpeed) && parsedEngineSpeed > 0 ? parsedEngineSpeed : null;
@@ -91,6 +96,15 @@ export function StatusLine({
 
   return (
     <div className="live-status" data-phase={effectivePhase} data-stalled={stalled ? 'true' : undefined} aria-live="off">
+      {tr(prefill && (prefill.kind === 'reading' || prefill.kind === 'queued') ? <div className="live-prefill" data-kind={prefill.kind} role="status">
+        {prefill.kind === 'reading' ? <>
+          <span className="live-prefill__label">{tr('Reading prompt')}{prefill.pct !== null ? ` ${prefill.pct}%` : ''}</span>
+          <span className="live-prefill__bar" aria-hidden="true"><i style={{ width: `${prefill.pct ?? 0}%` }}/></span>
+          {prefill.done !== null && prefill.total !== null ? <span className="live-prefill__count">{Math.round(prefill.done).toLocaleString()} / {Math.round(prefill.total).toLocaleString()}</span> : null}
+          {prefill.tokPerSec !== null ? <span className="live-prefill__speed">{Math.round(prefill.tokPerSec).toLocaleString()} tok/s</span> : null}
+          {prefill.reused !== null && prefill.reused > 0 ? <span className="live-prefill__reused">{Math.round(prefill.reused).toLocaleString()} {tr('cached')}</span> : null}
+        </> : <span className="live-prefill__label">{tr('Queued')}{prefill.waitingCount > 1 ? ` (${prefill.waitingCount})` : ''}</span>}
+      </div> : null)}
       <span className="live-status__pulse" aria-hidden="true"><i/><i/></span>
       <span className="live-status__verb" key={playful ? rotation : frame.code + String(frame.args?.target ?? '') + (stalled ? ':stalled' : '')} title={label}>{label}</span>
       {shownTps && (frame.phase === 'thinking' || frame.phase === 'preparing' || frame.phase === 'answering' || enginePhase === 'prompt' || enginePhase === 'generating')

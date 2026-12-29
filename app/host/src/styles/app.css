@@ -7851,6 +7851,14 @@ button.sent-quote__label { text-decoration: underline; text-underline-offset: 2p
 .working-file__cta { display: inline-flex; align-items: center; gap: 4px; color: var(--st-accent-text); font-weight: 600; }
 
 .live-status__speed { flex: none; font-size: var(--st-fs-xs); font-variant-numeric: tabular-nums; color: var(--st-accent-text); font-weight: 600; }
+.live-prefill { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 2px; font-size: var(--st-fs-xs); color: var(--st-ink-soft); font-variant-numeric: tabular-nums; }
+.live-prefill__label { font-weight: 600; color: var(--st-accent-text); }
+.live-prefill__bar { flex: 1 1 90px; min-width: 60px; max-width: 240px; height: 4px; border-radius: 999px; background: var(--st-line); overflow: hidden; }
+.live-prefill__bar i { display: block; height: 100%; background: var(--st-accent); border-radius: inherit; transition: width 180ms linear; }
+.live-prefill__count, .live-prefill__reused { color: var(--st-ink-muted); }
+.live-prefill__speed { color: var(--st-accent-text); font-weight: 600; }
+.live-prefill[data-kind='queued'] .live-prefill__label { color: var(--st-ink-muted); }
+@media (prefers-reduced-motion: reduce) { .live-prefill__bar i { transition: none; } }
 .live-status[data-stalled='true'] .live-status__pulse i { background: var(--st-warn); }
 .live-status[data-stalled='true'] .live-status__verb { color: var(--st-warn-text); }
 .chat-folder-pill { display: inline-flex; align-items: center; gap: 5px; flex: 0 1 auto; min-width: 0; height: 28px; padding: 0 9px; border: 1px solid var(--st-line); border-radius: var(--st-r-pill); background: var(--st-surface-2); color: var(--st-ink-soft); font: 560 var(--st-fs-xs) var(--st-font); cursor: pointer; transition: background var(--st-t-control) var(--st-ease-standard), border-color var(--st-t-control) var(--st-ease-standard), color var(--st-t-control) var(--st-ease-standard); }

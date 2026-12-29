@@ -2126,8 +2126,6 @@ int main(int argc, char** argv) {
     if (enable_gguf_drop_cache) {
         const bool dropped = wmap.file.drop_page_cache();
         wmap.file.close();
-        wmap.tensors.clear();
-        wmap.by_name.clear();
         std::cout << "[KFD] target GGUF mapping released (drop_cache="
                   << (dropped ? "ok" : "unsupported") << ")\n";
     }

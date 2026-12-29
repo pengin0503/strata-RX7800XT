@@ -3544,6 +3544,17 @@ void test_gguf_memory_load_path() {
     };
     using namespace strata::glimmer::tokenizer;
     ByteUnicodeTable bt;
+    for (uint32_t b = 0U; b < 256U; ++b) {
+        std::string bytes;
+        KFD_CHECK(bt.utf8_to_bytes(bt.byte_to_utf8(static_cast<uint8_t>(b)), bytes));
+        KFD_CHECK(bytes.size() == 1u && static_cast<uint8_t>(bytes[0]) == b);
+    }
+    {
+        // Outside the 0..323 GPT-2 codepoint map and malformed UTF-8 pass through.
+        const std::string raw = std::string("A\x80\xF0\x9F\x98\x80\xE3\x81", 8u);
+        std::string bytes;
+        KFD_CHECK(bt.utf8_to_bytes(raw, bytes) && bytes == raw);
+    }
     std::vector<std::string> tokens;
     tokens.reserve(268U);
     for (uint32_t i = 0; i < 256U; ++i) tokens.push_back(bt.byte_to_utf8(static_cast<uint8_t>(i)));

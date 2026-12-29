@@ -104,6 +104,7 @@ struct TokenizerLimits {
 class ByteUnicodeTable {
  public:
   ByteUnicodeTable() {
+    cp_to_byte_.fill(kUnmapped);
     bool is_direct[256] = {};
     for (int b = 33; b <= 126; ++b) is_direct[b] = true;
     for (int b = 161; b <= 172; ++b) is_direct[b] = true;
@@ -113,7 +114,7 @@ class ByteUnicodeTable {
     for (uint32_t b = 0U; b < 256U; ++b) {
       const uint32_t cp = is_direct[b] ? b : next_cp++;
       byte_to_utf8_[b] = encode_codepoint(cp);
-      cp_to_byte_[cp] = static_cast<uint8_t>(b);
+      if (cp < cp_to_byte_.size()) cp_to_byte_[cp] = static_cast<uint8_t>(b);
     }
   }
 
@@ -126,6 +127,13 @@ class ByteUnicodeTable {
     out.reserve(text.size());
     size_t i = 0U;
     while (i < text.size()) {
+      const uint8_t c0 = static_cast<uint8_t>(text[i]);
+      if (c0 < 0x80U) {
+        const uint16_t mapped = cp_to_byte_[c0];
+        out.push_back(static_cast<char>(mapped != kUnmapped ? mapped : c0));
+        ++i;
+        continue;
+      }
       uint32_t cp = 0U;
       size_t adv = 0U;
       if (!decode_one_utf8(text.substr(i), cp, adv)) {
@@ -133,9 +141,8 @@ class ByteUnicodeTable {
         ++i;
         continue;
       }
-      const auto it = cp_to_byte_.find(cp);
-      if (it != cp_to_byte_.end()) {
-        out.push_back(static_cast<char>(it->second));
+      if (cp < cp_to_byte_.size() && cp_to_byte_[cp] != kUnmapped) {
+        out.push_back(static_cast<char>(static_cast<uint8_t>(cp_to_byte_[cp])));
       } else {
         out.append(text.data() + i, adv);
       }
@@ -145,6 +152,7 @@ class ByteUnicodeTable {
   }
 
  private:
+  static constexpr uint16_t kUnmapped = 0x100U;
   static std::string encode_codepoint(uint32_t cp) {
     std::string s;
     if (cp <= 0x7FU) {
@@ -208,7 +216,10 @@ class ByteUnicodeTable {
   }
 
   std::array<std::string, 256> byte_to_utf8_{};
-  std::unordered_map<uint32_t, uint8_t> cp_to_byte_{};
+  // GPT-2's bijection uses codepoints 0..323 (bytes outside the visible
+  // ranges are placed from 256 upward), so a bounded table replaces an
+  // unordered_map lookup for every decoded codepoint.
+  std::array<uint16_t, 512> cp_to_byte_{};
 };
 
 // ============================================================================

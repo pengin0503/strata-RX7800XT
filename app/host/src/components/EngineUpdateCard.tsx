@@ -24,7 +24,7 @@ export function EngineUpdateCard({ native, busy }: { native: NativeState | null 
     try {
       await nativeAction('operations', { kind: 'update-engine' });
     } catch (e) {
-      setError(guiFailureText(e, tr("The engine could not be updated. Try again in a moment.")));
+      setError(guiFailureText(e, tr("The operation could not finish. Check the engine connection and try again.")));
     } finally {
       setPending(false);
     }

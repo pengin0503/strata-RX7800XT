@@ -23,9 +23,9 @@ test('engine update dialog routes action, restart and job errors through guiFail
 });
 
 test('engine update card and Settings > About use plain failure sentences', () => {
-  assert.match(card, /setError\(guiFailureText\(e, tr\("The engine could not be updated\. Try again in a moment\."\)\)\)/);
-  assert.match(settings, /setError\(guiFailureText\(e, tr\('The update could not be started\. Try again in a moment\.'\)\)\)/);
-  assert.match(settings, /setError\(guiFailureText\(e, tr\('Could not check for updates\.'\)\)\)/);
+  assert.match(card, /setError\(guiFailureText\(e, tr\("The operation could not finish\. Check the engine connection and try again\."\)\)\)/);
+  assert.match(settings, /setError\(guiFailureText\(e, tr\('The operation could not finish\. Check the engine connection and try again\.'\)\)\)/);
+  assert.match(settings, /setError\(guiFailureText\(e, tr\('Could not check for updates\. Try again\.'\)\)\)/);
   assert.match(settings, /: plainFailureText\(rawFailureText\)\.message/);
   assert.match(settings, /\{rawFailureText && rawFailureText !== failureText \? <details className="native-settings-diagnostic">/);
 });

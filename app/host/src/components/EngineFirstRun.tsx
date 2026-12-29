@@ -230,7 +230,7 @@ export function EngineFirstRun({ onDone }: { onDone: () => void }) {
     }
     const running = job?.state === 'running';
     const failed = !!job && (job.state === 'error' || job.state === 'cancelled');
-    const failureFallback = tr("The engine setup could not be finished. Check your connection and try again, or choose a downloaded engine file.");
+    const failureFallback = tr("The operation could not finish. Check the engine connection and try again.");
     const jobError = job?.error ?? job?.summary ?? '';
     const jobFailure = guiFailureText(jobError, failureFallback);
     const problemFailure = guiFailureText(problem, failureFallback);

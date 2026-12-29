@@ -65,7 +65,7 @@ export function SettingsUpdates() {
         }
         catch (e) {
             if (mountedRef.current)
-                setError(guiFailureText(e, tr('The update could not be started. Try again in a moment.')));
+                setError(guiFailureText(e, tr('The operation could not finish. Check the engine connection and try again.')));
         }
         finally {
             operatingRef.current = false;
@@ -87,7 +87,7 @@ export function SettingsUpdates() {
         }
         catch (e) {
             if (!controller.signal.aborted && mountedRef.current)
-                setError(guiFailureText(e, tr('Could not check for updates.')));
+                setError(guiFailureText(e, tr('Could not check for updates. Try again.')));
         }
         finally {
             if (!controller.signal.aborted && mountedRef.current)
@@ -106,7 +106,7 @@ export function SettingsUpdates() {
     const rawFailureText = failure ? jobErrorText(failure, native?.jobs ?? []) : '';
     const failureText = /^A model is running, so nothing was changed\. Unload the model in Models, then press Update (?:Strata|engine) in Settings\.$/.test(rawFailureText)
         ? 'A model is running. Unload it in Models first, then try again.'
-        : plainFailureText(rawFailureText).message || tr('The update could not be finished. Try again in a moment.');
+        : plainFailureText(rawFailureText).message || tr('The operation could not finish. Check the engine connection and try again.');
     return <>
     <div className="settings-versions" aria-busy={checking}>
       {tr(versionRow('Strata', appVersion, result?.strata))}

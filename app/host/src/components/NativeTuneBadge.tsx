@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Btn, Icon } from './ui';
 import { answerNotice, tunePresetAction, tuneOff, tuneStatus, type TuneStatus } from '../lib/native-tune';
 import { useNative } from '../lib/native';
+import { guiFailureText } from '../lib/plain-errors';
 
 /**
  * Which saved tuning a start will use, in plain words, and a way to switch it off (back to the standard settings) or on again.
@@ -26,12 +27,13 @@ export function NativeTuneBadge({ model, resourceProfile, vision }: { model: str
     }
     if (!status || (!status.active && !status.last_active)) return null;
     const active = status.active;
+    const badgeError = error ? guiFailureText(error, tr("The operation could not finish. Check the engine connection and try again.")) : '';
     return <p className="native-tune-line" data-tuning-active={!!active} role="status"><Icon name="gauge" size={15}/><span>
         {active ? <>{tr("Using your tuning '{0}'", [active.name])}{status.state === 'hard' ? <> {'·'} {tr("This PC changed since it was tuned, so these settings are not used until you tune again.")}</> : null}
             {active.answers && active.answers.class !== 'exact' ? <> {'·'} {tr(answerNotice(active.answers.class, active.answers.default_repeatable))}</> : null}{' '}
             <Btn size="sm" variant="ghost" disabled={busy} onClick={() => void flip(() => tuneOff(model, resourceProfile, vision))}>{tr("Switch off")}</Btn></>
             : <>{tr("Your tuning is off. The standard settings are used.")}{' '}
             <Btn size="sm" variant="ghost" disabled={busy} onClick={() => void flip(() => tunePresetAction(status.last_active!.id, 'apply'))}>{tr("Switch on")}</Btn></>}
-        {error ? <span className="inline-error" role="alert"> {error}</span> : null}
+        {badgeError ? <span className="inline-error" role="alert" title={error && error !== badgeError ? error : undefined}> {badgeError}</span> : null}
     </span></p>;
 }

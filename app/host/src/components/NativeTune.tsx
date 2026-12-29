@@ -7,6 +7,7 @@ import { go } from '../lib/store';
 import { useImeKeys } from '../lib/ime-keys';
 import { nativeAction, useNative, type NativeJob } from '../lib/native';
 import { TUNE_BLOCK_TEXT, answerNotice, tunePresetAction, tuneStartBlock, tuneStatus, tuneUndo, type TuneProgress, type TunePreset, type TuneResult, type TuneStatus } from '../lib/native-tune';
+import { guiFailureText } from '../lib/plain-errors';
 
 type Phase = 'idle' | 'running' | 'result';
 
@@ -95,6 +96,10 @@ export function NativeTune({ open, onClose, model, resourceProfile, vision, visi
         : 0;
     const active = status?.active ?? null;
     const block = tuneStartBlock({ busy, otherRunning: !!other, status, error });
+    const tuneFallback = tr("The operation could not finish. Check the engine connection and try again.");
+    const tuneError = error ? guiFailureText(error, tuneFallback) : '';
+    const tuneErrorBlock = tuneError ? <>{tuneError ? <p className="small inline-error" role="alert">{tuneError}</p> : null}
+        {error && error !== tuneError ? <details className="native-settings-diagnostic"><summary className="small">{tr("Details")}</summary><p className="small muted">{error}</p></details> : null}</> : null;
     // The one sentence beside a greyed-out Start tuning, in the footer so it is never below the fold of a scrolling body (the same line serves Tune again and Check again).
     const why = block === 'other' || block === 'loading' || block === 'unreadable' ? <p className="small muted tune-why" role="status">{tr(TUNE_BLOCK_TEXT[block])}</p> : null;
 
@@ -119,7 +124,7 @@ export function NativeTune({ open, onClose, model, resourceProfile, vision, visi
         const stale = active && status?.state && status.state !== 'fresh';
         const gainPct = typeof active?.gain_pct === 'number' && Number.isFinite(active.gain_pct) && active.gain_pct > 0 ? Math.round(active.gain_pct) : null;
         body = <div className="stack">
-            {error ? <p className="small inline-error" role="alert">{error}</p> : null}
+            {tuneErrorBlock}
             {block === 'loading' ? <p className="small muted">{tr("Checking for saved tunings\u2026")}</p> : active ? <div><p className="strong">{tr("Saved tuning in use: {0}", [active.name])}</p>
                 {gainPct !== null ? <p className="small muted">{tr("+{0}% faster answers", [gainPct])}</p> : null}
                 {notice(active.answers?.class, active.answers?.default_repeatable)}

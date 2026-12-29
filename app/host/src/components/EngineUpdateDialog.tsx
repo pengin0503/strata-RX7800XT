@@ -47,10 +47,10 @@ export function EngineUpdateDialog({ open, onClose }: { open: boolean; onClose: 
   const ended = job?.state === 'done' || job?.state === 'error';
   const visible = open || updating || restarting || showOffer || !!failedRestart || ended;
   if (!visible) return null;
-  const updateFallback = tr("The update could not be started. Check your connection and try again.");
+  const updateFallback = tr("The operation could not finish. Check the engine connection and try again.");
   const errorPlain = error ? guiFailureText(error, updateFallback) : '';
-  const failedRestartPlain = failedRestart?.error ? guiFailureText(failedRestart.error, tr("The model could not start again. Load it from Models instead.")) : '';
-  const jobErrorText = job?.state === 'error' ? guiFailureText(job.error ?? job.summary ?? '', tr("The engine could not be updated. Your old engine is unchanged. Try again.")) : '';
+  const failedRestartPlain = failedRestart?.error ? guiFailureText(failedRestart.error, tr("The model could not be loaded.")) : '';
+  const jobErrorText = job?.state === 'error' ? guiFailureText(job.error ?? job.summary ?? '', updateFallback) : '';
 
   async function start() {
     if (busy) return;

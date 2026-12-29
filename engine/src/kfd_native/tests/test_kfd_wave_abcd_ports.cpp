@@ -4447,6 +4447,36 @@ void test_staging_copy_threads() {
     KFD_CHECK(std::equal(s0, s0 + kSlot / 2u, bulk.begin() + 2u * kSlot));
 }
 
+void test_sdma_staging_slot_config() {
+    KFD_CHECK(sdma_staging_slot_bytes_from_env(nullptr) == SdmaDoubleBufferPlan::kSlotBytes);
+    KFD_CHECK(sdma_staging_slot_bytes_from_env("") == SdmaDoubleBufferPlan::kSlotBytes);
+    for (uint64_t mib : {4ull, 8ull, 16ull, 32ull, 64ull, 128ull}) {
+        const auto parsed = sdma_staging_slot_bytes_from_env(std::to_string(mib).c_str());
+        KFD_CHECK(parsed && *parsed == (mib << 20));
+        SdmaDoubleBufferPlan plan(*parsed);
+        KFD_CHECK(plan.max_chunk_bytes() == (mib << 20));
+        KFD_CHECK(plan.in_flight_bytes(0u) == 0ull);
+        const auto first = plan.next_chunk(0, 0x10000000ull, (*parsed) + 17ull);
+        KFD_CHECK(first.bytes == static_cast<uint32_t>(*parsed) && first.slot == 0u);
+        KFD_CHECK(!first.wraps_slot && first.fence_seq == 1u);
+        const auto second = plan.next_chunk(first.bytes, 0x10000000ull + *parsed, *parsed);
+        KFD_CHECK(second.bytes == static_cast<uint32_t>(*parsed) && second.slot == 1u);
+        KFD_CHECK(second.wraps_slot && second.fence_seq == 2u);
+        KFD_CHECK(plan.in_flight_bytes(0u) == 2ull * *parsed);
+        plan.mark_completed(1u);
+        KFD_CHECK(plan.in_flight_bytes(0u) == *parsed);
+        plan.mark_completed(2u);
+        KFD_CHECK(plan.in_flight_bytes(0u) == 0ull);
+    }
+    for (const char* bad : {"0", "1", "2", "3", "12", "256", "1024",
+                            "-16", "abc", "16x", " 16", "16 "}) {
+        KFD_CHECK(!sdma_staging_slot_bytes_from_env(bad));
+    }
+    // Requested slot sizes clamp to the SDMA hardware COPY_LINEAR 1 GiB limit.
+    SdmaDoubleBufferPlan huge(SdmaDoubleBufferPlan::kSdmaMaxCopy + 4096ull);
+    KFD_CHECK(huge.max_chunk_bytes() == SdmaDoubleBufferPlan::kSdmaMaxCopy);
+}
+
 } // namespace
 
 int main() {
@@ -4499,6 +4529,7 @@ int main() {
     test_direct_vram_load_gate();
     test_staging_stream_copy();
     test_staging_copy_threads();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (49/49, 0 HIP, 0 ROCr)\n";
+    test_sdma_staging_slot_config();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (50/50, 0 HIP, 0 ROCr)\n";
     return 0;
 }

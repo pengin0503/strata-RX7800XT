@@ -669,6 +669,8 @@ int main(int argc, char** argv) {
         staging_stream_copy_enabled(std::getenv("STRATA_KFD_STAGING_STREAM_COPY"));
     const auto staging_copy_threads =
         staging_copy_threads_from_env(std::getenv("STRATA_KFD_STAGING_COPY_THREADS"));
+    const auto staging_slot_bytes =
+        sdma_staging_slot_bytes_from_env(std::getenv("STRATA_KFD_SDMA_SLOT_MIB"));
     const bool zero_init = !skip_zero_alloc_enabled(std::getenv("STRATA_KFD_SKIP_ZERO_ALLOC"));
     bool disable_head_screen = false;
     int32_t hs_hot         = 16;
@@ -828,6 +830,7 @@ int main(int argc, char** argv) {
     (void)batch_jsonl_path; (void)batch_out_path; (void)multi_req_mode;
     (void)hsaco_dir; (void)prompt;
     (void)staging_copy_threads;
+    (void)staging_slot_bytes;
     std::cerr << "[SKIP] Built without Linux KFD ioctl headers (CPU-only CI build)\n";
     return 0;
 #else
@@ -857,6 +860,16 @@ int main(int argc, char** argv) {
     if (*staging_copy_threads > 1u) {
         std::cout << "[KFD STAGING COPY] host copy threads=" << *staging_copy_threads
                   << " (chunks >= " << (kMinThreadedStageCopyBytes >> 10) << " KiB)\n";
+    }
+    if (!staging_slot_bytes) {
+        std::cerr << "[FAIL] STRATA_KFD_SDMA_SLOT_MIB must be a power of two in ["
+                  << (kMinStagingSlotBytes >> 20) << ", "
+                  << (kMaxStagingSlotBytes >> 20) << "]\n";
+        return 1;
+    }
+    if (*staging_slot_bytes != SdmaDoubleBufferPlan::kSlotBytes) {
+        std::cout << "[KFD STAGING] slot=" << (*staging_slot_bytes >> 20)
+                  << " MiB x2 (default 16 MiB x2)\n";
     }
 
     const auto park_mib = chat_park_mib(serve_mode ? std::getenv("STRATA_KFD_CHAT_CACHE_MIB") : nullptr);
@@ -1220,9 +1233,9 @@ int main(int argc, char** argv) {
     // Allocate GTT control slot, SDMA queue, and 2 x 16 MiB staging ring for pipelined weight uploads
     auto gtt_buf = drv.alloc_buffer(MemoryDomain::GttCoherent, 4096, true);
     auto sq_res  = drv.create_sdma_queue(65536u);
-    auto stg_a   = drv.alloc_buffer(MemoryDomain::GttCoherent, SdmaDoubleBufferPlan::kSlotBytes, true,
+    auto stg_a   = drv.alloc_buffer(MemoryDomain::GttCoherent, *staging_slot_bytes, true,
                                     abi::kHugePage2MiB, false, zero_init);
-    auto stg_b   = drv.alloc_buffer(MemoryDomain::GttCoherent, SdmaDoubleBufferPlan::kSlotBytes, true,
+    auto stg_b   = drv.alloc_buffer(MemoryDomain::GttCoherent, *staging_slot_bytes, true,
                                     abi::kHugePage2MiB, false, zero_init);
     if (!gtt_buf || !sq_res || !stg_a || !stg_b) {
         std::cerr << "[FAIL] SDMA staging buffer/queue alloc failed\n";

@@ -355,6 +355,27 @@ struct SdmaDoubleBufferPlan {
     }
 };
 
+// Default-OFF load-time experiment: enlarge the two GTT staging slots so
+// fewer SDMA packets/fences are needed and adjacent weight uploads coalesce
+// across more tensors. Unset or empty keeps the original 2 x 16 MiB layout.
+inline constexpr uint64_t kMinStagingSlotBytes = 4ull << 20;
+inline constexpr uint64_t kMaxStagingSlotBytes = 128ull << 20;
+
+[[nodiscard]] inline std::optional<uint64_t> sdma_staging_slot_bytes_from_env(
+    const char* setting) noexcept {
+    if (setting == nullptr || setting[0] == '\0') return SdmaDoubleBufferPlan::kSlotBytes;
+    const std::string_view text(setting);
+    uint64_t mib = 0ull;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), mib);
+    if (ec != std::errc{} || end != text.data() + text.size() || mib == 0ull ||
+        (mib & (mib - 1ull)) != 0ull) {
+        return std::nullopt;
+    }
+    const uint64_t bytes = mib << 20;
+    if (bytes < kMinStagingSlotBytes || bytes > kMaxStagingSlotBytes) return std::nullopt;
+    return bytes;
+}
+
 struct SdmaStagingSlot {
     void*    host_ptr{nullptr};
     uint64_t gpu_va{0};

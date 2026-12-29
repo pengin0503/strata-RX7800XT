@@ -3727,6 +3727,77 @@ void test_gguf_memory_load_path() {
     KFD_CHECK(tok_file.decode(id_f, true) == tok_mem.decode(id_m, true));
     KFD_CHECK(tok_mem.decode(id_f, true) == "hello the world <|eot|>");
     KFD_CHECK(!tok_mem.load_from_gguf_bytes({}, tlim, &err));
+
+    // Opt-in flat vocabulary hash path loads the same file/bytes through both
+    // entry points and produces identical encoding/decoding.
+    KFD_CHECK(::setenv("STRATA_KFD_TOKENIZER_FLAT_HASH", "1", 1) == 0);
+    GlimmerBpeTokenizer tok_file_flat, tok_mem_flat;
+    KFD_CHECK(tok_file_flat.load_from_gguf_file(tmp.string(), tlim, &err));
+    KFD_CHECK(tok_mem_flat.load_from_gguf_bytes(bytes, tlim, &err));
+    KFD_CHECK(::unsetenv("STRATA_KFD_TOKENIZER_FLAT_HASH") == 0);
+    KFD_CHECK(tok_file_flat.vocab_size() == tok_file.vocab_size());
+    std::vector<int32_t> id_ff, id_mf;
+    KFD_CHECK(tok_file_flat.encode("hello the world <|eot|>", id_ff, true));
+    KFD_CHECK(tok_mem_flat.encode("hello the world <|eot|>", id_mf, true));
+    KFD_CHECK(id_ff == id_f && id_mf == id_m);
+    KFD_CHECK(tok_file_flat.decode(id_ff, true) == tok_file.decode(id_f, true));
+}
+
+// 44b. Opt-in flat tokenizer vocabulary hash (default OFF).
+void test_tokenizer_flat_vocab_hash() {
+    using namespace strata::glimmer::tokenizer;
+    KFD_CHECK(!flat_vocab_hash_enabled(nullptr));
+    KFD_CHECK(!flat_vocab_hash_enabled(""));
+    KFD_CHECK(!flat_vocab_hash_enabled("0"));
+    KFD_CHECK(!flat_vocab_hash_enabled("true"));
+    KFD_CHECK(flat_vocab_hash_enabled("1"));
+
+    ByteUnicodeTable bt;
+    std::vector<std::string> tokens;
+    std::vector<int32_t> types;
+    for (uint32_t b = 0; b < 256U; ++b) {
+        tokens.push_back(bt.byte_to_utf8(static_cast<uint8_t>(b)));
+        types.push_back(1);
+    }
+    for (const char* t : {"th", "the", "he", "llo", "hello", "ll", "ab", "ba",
+                          "<|eot|>", "<|eom|>"}) {
+        tokens.emplace_back(t);
+        types.push_back(std::strncmp(t, "<|", 2) == 0 ? 3 : 1);
+    }
+    // Duplicate spelling must retain the first ordinary-token id.
+    tokens.push_back("hello");
+    types.push_back(1);
+    const std::vector<std::string> merges = {
+        "t h", "th e", "h e", "l l", "ll o", "he llo", "ab ba", "a b",
+        "bad", " missing merge", "hello nope",
+    };
+    TokenizerLimits limits{};
+    limits.max_vocab_size = 512000u;
+    limits.max_merges = 1048576u;
+    std::string err_a, err_b;
+    GlimmerBpeTokenizer legacy, flat;
+    KFD_CHECK(legacy.load_from_vocab(tokens, merges, types, 266, 267, limits, &err_a, false));
+    KFD_CHECK(flat.load_from_vocab(tokens, merges, types, 266, 267, limits, &err_b, true));
+    KFD_CHECK(flat.vocab_size() == legacy.vocab_size());
+    KFD_CHECK(flat.bos_token_id() == legacy.bos_token_id() &&
+              flat.eos_token_id() == legacy.eos_token_id());
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        KFD_CHECK(flat.token_bytes(static_cast<int32_t>(i), true) ==
+                  legacy.token_bytes(static_cast<int32_t>(i), true));
+    }
+    const std::vector<std::string> samples = {
+        "", "a", "hello the world", "abba abba", "the llo",
+        "hello <|eot|> hello", "<|eom|>", std::string(512, 'l'),
+    };
+    for (const auto& sample : samples) {
+        for (bool allow_special : {false, true}) {
+            std::vector<int32_t> id_a, id_b;
+            const bool ok_a = legacy.encode(sample, id_a, allow_special, &err_a);
+            const bool ok_b = flat.encode(sample, id_b, allow_special, &err_b);
+            KFD_CHECK(ok_a == ok_b && id_a == id_b);
+            if (ok_a) KFD_CHECK(legacy.decode(id_a, true) == flat.decode(id_b, true));
+        }
+    }
 }
 
 // 45d. CPU-mapped allocation zero-init opt-in (default OFF).
@@ -5199,6 +5270,7 @@ int main() {
     test_kfd_http_serve_tune_helpers();
     test_fast_sse_host_path();
     test_gguf_memory_load_path();
+    test_tokenizer_flat_vocab_hash();
     test_skip_zero_alloc_policy();
     test_va_free_list_reuse();
     test_step_exit_gl2_flush_gate();

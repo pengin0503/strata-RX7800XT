@@ -27,6 +27,7 @@
 #endif
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -97,6 +98,12 @@ struct TokenizerLimits {
   uint64_t max_total_kv_bytes = 64ULL * 1024ULL * 1024ULL;
   size_t max_input_bytes = 1024U * 1024U;  // 1 MiB prompt DoS cap
 };
+
+// Default-OFF load-time optimization: build the vocabulary lookup with a flat
+// open-addressing table instead of std::unordered_map node allocations.
+[[nodiscard]] inline bool flat_vocab_hash_enabled(const char* setting) noexcept {
+  return setting != nullptr && std::string_view(setting) == "1";
+}
 
 // ============================================================================
 // GPT-2 Byte <-> Unicode Bijection (for Byte-Level BPE)
@@ -353,7 +360,8 @@ class GlimmerBpeTokenizer {
                                      int32_t bos_id = GlimmerConfig::kBosTokenId,
                                      int32_t eos_id = GlimmerConfig::kEosTokenId,
                                      const TokenizerLimits& limits = {},
-                                     std::string* err = nullptr) {
+                                     std::string* err = nullptr,
+                                     bool flat_hash = false) {
     if (tokens.empty() || tokens.size() > limits.max_vocab_size) {
       if (err) *err = "vocab size empty or exceeds TokenizerLimits::max_vocab_size";
       return false;
@@ -383,7 +391,7 @@ class GlimmerBpeTokenizer {
 
     for (auto& bucket : special_buckets_) bucket.clear();
     ByteUnicodeTable bytes;
-    build_merge_tables(merges, bytes);
+    build_merge_tables(merges, bytes, flat_hash);
 
     // Encoding now uses integer IDs only. Keep the raw bytes for decoding in
     // place of the GPT-2 spelling. Special tokens retain their literal spelling.
@@ -447,7 +455,9 @@ class GlimmerBpeTokenizer {
     clim.max_total_kv_bytes = limits.max_total_kv_bytes;
 
     strata::common::GgufCursor cursor(fp.get(), file_bytes, clim);
-    const bool ok = load_from_gguf_cursor(cursor, limits, err);
+    const bool ok = load_from_gguf_cursor(
+        cursor, limits, err,
+        flat_vocab_hash_enabled(std::getenv("STRATA_KFD_TOKENIZER_FLAT_HASH")));
     fp.reset();
     return ok;
   }
@@ -465,7 +475,9 @@ class GlimmerBpeTokenizer {
     clim.max_array_elements = std::max(limits.max_vocab_size, limits.max_merges);
     clim.max_total_kv_bytes = limits.max_total_kv_bytes;
     strata::common::GgufCursor cursor(bytes.data(), static_cast<uint64_t>(bytes.size()), clim);
-    return load_from_gguf_cursor(cursor, limits, err);
+    return load_from_gguf_cursor(
+        cursor, limits, err,
+        flat_vocab_hash_enabled(std::getenv("STRATA_KFD_TOKENIZER_FLAT_HASH")));
   }
 
 #ifdef GLIMMER_HAVE_PCRE2
@@ -595,7 +607,8 @@ class GlimmerBpeTokenizer {
  private:
   [[nodiscard]] bool load_from_gguf_cursor(strata::common::GgufCursor& cursor,
                                            const TokenizerLimits& limits,
-                                           std::string* err) {
+                                           std::string* err,
+                                           bool flat_hash = false) {
     strata::common::GgufHeader hdr{};
     if (!cursor.read_header(hdr, err)) {
       return false;
@@ -648,7 +661,7 @@ class GlimmerBpeTokenizer {
     }
 
     return load_from_vocab(std::move(tokens), std::move(merges), std::move(token_types),
-                           bos_id, eos_id, limits, err);
+                           bos_id, eos_id, limits, err, flat_hash);
   }
   static constexpr uint64_t pack_pair(uint32_t a, uint32_t b) noexcept {
     return (static_cast<uint64_t>(a) << 32U) | static_cast<uint64_t>(b);
@@ -716,7 +729,96 @@ class GlimmerBpeTokenizer {
     int32_t left, right, result;
   };
 
-  void build_merge_tables(const std::vector<std::string>& merges, const ByteUnicodeTable& bytes) {
+  // Flat open-addressing string_view -> token-id map over vocab_. Entries store
+  // the token index only while vocab_ is immutable during construction.
+  class FlatVocabIds {
+   public:
+    explicit FlatVocabIds(const std::vector<std::string>& vocab) : vocab_(&vocab) {
+      size_t cap = 1024U;
+      while (cap < vocab.size() * 2U) cap <<= 1U;
+      mask_ = cap - 1U;
+      slots_.assign(cap, Entry{0U, -1});
+    }
+
+    void emplace_first(std::string_view key, int32_t id) noexcept {
+      if (id < 0) return;
+      const uint32_t h = hash_key(key);
+      size_t i = h & mask_;
+      for (;;) {
+        Entry& e = slots_[i];
+        if (e.id < 0) {
+          e = Entry{h, id};
+          return;
+        }
+        if (e.hash == h && std::string_view((*vocab_)[static_cast<size_t>(e.id)]) == key) {
+          return; // Keep the first token id, matching unordered_map::emplace.
+        }
+        i = (i + 1U) & mask_;
+      }
+    }
+
+    [[nodiscard]] int32_t find(std::string_view key) const noexcept {
+      const uint32_t h = hash_key(key);
+      size_t i = h & mask_;
+      for (;;) {
+        const Entry& e = slots_[i];
+        if (e.id < 0) return -1;
+        if (e.hash == h && std::string_view((*vocab_)[static_cast<size_t>(e.id)]) == key) {
+          return e.id;
+        }
+        i = (i + 1U) & mask_;
+      }
+    }
+
+   private:
+    struct Entry {
+      uint32_t hash;
+      int32_t id;
+    };
+    [[nodiscard]] static uint32_t hash_key(std::string_view key) noexcept {
+      const uint64_t h = std::hash<std::string_view>{}(key);
+      return static_cast<uint32_t>(h ^ (h >> 32U));
+    }
+    const std::vector<std::string>* vocab_;
+    std::vector<Entry> slots_;
+    size_t mask_{0U};
+  };
+
+  void build_merge_tables(const std::vector<std::string>& merges,
+                          const ByteUnicodeTable& bytes,
+                          bool flat_hash = false) {
+    if (flat_hash) {
+      FlatVocabIds ids(vocab_);
+      for (size_t i = 0; i < vocab_.size(); ++i) {
+        if (!is_special(i)) ids.emplace_first(vocab_[i], static_cast<int32_t>(i));
+      }
+      for (size_t b = 0; b < byte_ids_.size(); ++b) {
+        byte_ids_[b] = ids.find(bytes.byte_to_utf8(static_cast<uint8_t>(b)));
+      }
+      rules_.clear();
+      rules_.reserve(merges.size());
+      merge_ranks_.clear();
+      merge_ranks_.reserve(merges.size());
+      std::string joined;
+      for (std::string_view m : merges) {
+        if (m.size() > limits_.max_merge_bytes) continue;
+        const size_t sp = m.find(' ');
+        if (sp == std::string_view::npos || sp == 0U || sp + 1U >= m.size()) continue;
+        const int32_t left_id = ids.find(m.substr(0U, sp));
+        const int32_t right_id = ids.find(m.substr(sp + 1U));
+        if (left_id < 0 || right_id < 0) continue;
+        joined.assign(vocab_[static_cast<size_t>(left_id)]);
+        joined.append(vocab_[static_cast<size_t>(right_id)]);
+        const int32_t result_id = ids.find(joined);
+        if (result_id < 0) continue;
+        const uint64_t key = pack_pair(static_cast<uint32_t>(left_id),
+                                       static_cast<uint32_t>(right_id));
+        if (merge_ranks_.emplace(key, static_cast<uint32_t>(rules_.size())).second) {
+          rules_.push_back({left_id, right_id, result_id});
+        }
+      }
+      return;
+    }
     // Views live only during construction, before vocab_ is decoded in place.
     std::unordered_map<std::string_view, int32_t> ids;
     ids.reserve(vocab_.size());

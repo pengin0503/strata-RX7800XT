@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-RX 7800 XT (gfx1101, 16 GB VRAM / 15,408 MiB WDDM / 14,848 MiB safe HIP cap)
+RX 7800 XT (gfx1101, 16 GB VRAM / 15,872 MiB headless ROCm 10.2 safe HIP cap)
 + Ryzen 7 9700X + 32 GB DDR5 Zero-SSD-I/O Multi-Model VRAM/RAM Planner.
 
 Enforces strict hardware & quality guardrails:
   - Zero SSD I/O (combined resident VRAM + RAM <= 40.0 GiB)
-  - Windows HIP safe cap <= 14848 MiB (14.50 GiB; pinned <= 13.42 GiB)
+  - Headless Linux ROCm 10.2 safe HIP cap = 15872 MiB (15.50 GiB; pinned <= 13.42 GiB)
   - Rejects FP8 on gfx1101 (no native FP8 WMMA -> Q8_0 strictly faster)
   - Blocks IQ2 quants under Fixed-Baseline KLD policy (>0.005 Reject)
   - Leaves GPU_MAX_HW_QUEUES strictly UNSET and enforces STRATA_HIP_GRAPH=0
@@ -290,7 +290,7 @@ def _emit(payload: Dict[str, object], json_only: bool) -> None:
 
 
 def run_self_test(json_only: bool = False) -> None:
-    assert SAFE_HIP_CAP_MIB == 14848 and abs(SAFE_HIP_CAP_GIB - 14.50) < 1e-9
+    assert SAFE_HIP_CAP_MIB == 15872 and abs(SAFE_HIP_CAP_GIB - 15.50) < 1e-9
     r1 = plan_deployment("qwen4-27b", "IQ3_S-GSQ", 131072, "octave_k3v3_compact")
     assert r1["mode"] == "100%_VRAM_ALL_RESIDENT" and r1["zero_ssd_io_verified"] and not r1["iq2_blocked"]
     assert "GPU_MAX_HW_QUEUES" not in r1["recommended_env"]

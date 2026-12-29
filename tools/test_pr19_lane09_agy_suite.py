@@ -79,14 +79,14 @@ class TestAgyKldGateLedgerPR19(unittest.TestCase):
         self.assertEqual(ledger.classify_kld_tier(0.005001), ledger.TIER_REJECT)
 
     def test_hardware_safety_invariants(self) -> None:
-        ok, violations = ledger.validate_hardware_safety(14848.0, env={"STRATA_HIP_GRAPH": "0"})
+        ok, violations = ledger.validate_hardware_safety(15872.0, env={"STRATA_HIP_GRAPH": "0"})
         self.assertTrue(ok)
         self.assertEqual(violations, [])
 
-        # Exceeding 14848 MiB VRAM cap
-        ok_vram, v_vram = ledger.validate_hardware_safety(14849.0, env={"STRATA_HIP_GRAPH": "0"})
+        # Exceeding 15872 MiB VRAM cap
+        ok_vram, v_vram = ledger.validate_hardware_safety(15873.0, env={"STRATA_HIP_GRAPH": "0"})
         self.assertFalse(ok_vram)
-        self.assertTrue(any("14848" in msg for msg in v_vram))
+        self.assertTrue(any("15872" in msg for msg in v_vram))
 
         # Forbidden GPU_MAX_HW_QUEUES
         ok_q, v_q = ledger.validate_hardware_safety(14000.0, env={"GPU_MAX_HW_QUEUES": "1"})
@@ -155,7 +155,7 @@ class TestAgyKldGateLedgerPR19(unittest.TestCase):
         self.assertTrue(summary["ok"])
         self.assertTrue(summary["gpu_max_hw_queues_unset"])
         self.assertTrue(summary["hip_graphs_off"])
-        self.assertEqual(summary["vram_safe_cap_mib"], 14848)
+        self.assertEqual(summary["vram_safe_cap_mib"], 15872)
         self.assertEqual(len(summary["pr19_lanes_verified"]), 10)
         self.assertTrue(all(summary["pr19_lanes_verified"].values()))
 
@@ -205,7 +205,7 @@ class TestAgyKldGateLedgerPR19(unittest.TestCase):
             out_json = json.loads(lines[0])
             self.assertFalse(out_json["ok"])
             self.assertIn("PR19_LANE_FAILED:lane07", out_json["failed_checks"])
-            self.assertEqual(out_json["vram_safe_cap_mib"], 14848)
+            self.assertEqual(out_json["vram_safe_cap_mib"], 15872)
 
 
 class TestPowerShellRunnerContract(unittest.TestCase):

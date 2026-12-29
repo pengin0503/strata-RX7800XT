@@ -12,14 +12,23 @@ import { Rx7800XtActiveOptStrip } from './Rx7800XtActiveOptStrip';
 import { Rx7800XtZeroCliWizard } from './Rx7800XtZeroCliWizard';
 import { Rx7800XtZeroCliJobsPanel } from './Rx7800XtZeroCliJobsPanel';
 import { Rx7800XtZeroCliDoctorPanel } from './Rx7800XtZeroCliDoctorPanel';
+import {
+  FALLBACK_OPTIN_SPECS,
+  flagsEqual,
+  isFlagTruthy,
+  normalizeOptinFlags,
+  parseOptinSpecs,
+  recoverOptinFlagSpecs,
+  serializeOptinFlags,
+  type OptinFlagSpec,
+  type OptinFlagsMap,
+} from './optin-flag-recovery';
 
 type DrawerTab = 'health' | 'tune' | 'tools';
 type UltraKpiLevel = 'GREEN' | 'YELLOW' | 'RED' | 'UNKNOWN';
 type GovernorState = 'normal' | 'guarded' | 'degraded' | 'critical';
 type Rx7800XtLocaleKey = keyof typeof en;
 type PillTone = 'accent' | 'warn' | 'danger' | 'plain';
-interface OptinFlagSpec { key: string; label?: string; pr?: string; description?: string; defaultValue?: string; category?: string; }
-type OptinFlagsMap = Record<string, boolean>;
 type OptinFlagsWireMap = Record<string, '0' | '1'>;
 type AbRunStatus = 'idle' | 'running' | 'completed' | 'failed';
 
@@ -231,7 +240,6 @@ const OPTIN_DESC_KEYS: Readonly<Record<string, Rx7800XtLocaleKey>> = {
   STRATA_PCIE_FAST_LINK: 'optinFlagPcieFastLinkDesc',
 };
 
-const OPTIN_SPECS_FALLBACK: readonly OptinFlagSpec[] = Object.keys(OPTIN_DESC_KEYS).map(key => ({ key }));
 const OPTIN_PRESET_LABEL_KEYS: Readonly<Record<string, Rx7800XtLocaleKey>> = {
   safe_default: 'optinPresetSafe',
   vram_saver: 'optinPresetVram',
@@ -239,7 +247,7 @@ const OPTIN_PRESET_LABEL_KEYS: Readonly<Record<string, Rx7800XtLocaleKey>> = {
 };
 const OPTIN_PRESET_ORDER: readonly string[] = ['safe_default', 'vram_saver', 'max_experimental'];
 const OPTIN_PRESETS_FALLBACK: Readonly<Record<string, OptinFlagsWireMap>> = {
-  safe_default: Object.fromEntries(OPTIN_SPECS_FALLBACK.map(spec => [spec.key, '0'])),
+  safe_default: Object.fromEntries(FALLBACK_OPTIN_SPECS.map(spec => [spec.key, '0'])),
 };
 
 const BASELINE_ACTIVE_FLAGS: readonly string[] = [
@@ -290,42 +298,6 @@ function firstFin(...vals: unknown[]): number | null {
     if (isFin(v)) return v;
   }
   return null;
-}
-
-function isFlagTruthy(v: unknown): boolean {
-  if (typeof v === 'boolean') return v;
-  if (typeof v === 'number') return v !== 0;
-  if (typeof v === 'string') {
-    const s = v.trim().toLowerCase();
-    return s === '1' || s === 'true' || s === 'on' || s === 'yes';
-  }
-  return false;
-}
-
-function normalizeOptinFlags(
-  raw?: Partial<Record<string, boolean | number | string>> | null,
-  specs: readonly OptinFlagSpec[] = OPTIN_SPECS_FALLBACK,
-): OptinFlagsMap {
-  const out: OptinFlagsMap = {};
-  for (const spec of specs) out[spec.key] = isFlagTruthy(raw?.[spec.key]);
-  return out;
-}
-
-function serializeOptinFlags(
-  flags: Readonly<OptinFlagsMap>,
-  specs: readonly OptinFlagSpec[] = OPTIN_SPECS_FALLBACK,
-): OptinFlagsWireMap {
-  const out: OptinFlagsWireMap = {};
-  for (const spec of specs) out[spec.key] = flags[spec.key] ? '1' : '0';
-  return out;
-}
-
-function flagsEqual(
-  a: Readonly<OptinFlagsMap>,
-  b: Readonly<OptinFlagsMap>,
-  specs: readonly OptinFlagSpec[] = OPTIN_SPECS_FALLBACK,
-): boolean {
-  return specs.every(({ key }) => Boolean(a[key]) === Boolean(b[key]));
 }
 
 function extractActiveFlagEntries(
@@ -500,8 +472,11 @@ export function Rx7800XtDrawer({
   const [ultraTelemetry, setUltraTelemetry] = useState<UltraTelemetryResponse | null>(null);
   const [governorStatus, setGovernorStatus] = useState<GovernorStatusResponse | null>(null);
   const [optinResp, setOptinResp] = useState<OptinFlagsResponse | null>(null);
-  const [savedOptinFlags, setSavedOptinFlags] = useState<OptinFlagsMap>(() => normalizeOptinFlags(null, OPTIN_SPECS_FALLBACK));
-  const [draftOptinFlags, setDraftOptinFlags] = useState<OptinFlagsMap>(() => normalizeOptinFlags(null, OPTIN_SPECS_FALLBACK));
+  const [lastOptinSpecs, setLastOptinSpecs] = useState<readonly OptinFlagSpec[]>(FALLBACK_OPTIN_SPECS);
+  const lastOptinSpecsRef = useRef<readonly OptinFlagSpec[]>(FALLBACK_OPTIN_SPECS);
+  const [optinLoadError, setOptinLoadError] = useState('');
+  const [savedOptinFlags, setSavedOptinFlags] = useState<OptinFlagsMap>(() => normalizeOptinFlags(null, FALLBACK_OPTIN_SPECS));
+  const [draftOptinFlags, setDraftOptinFlags] = useState<OptinFlagsMap>(() => normalizeOptinFlags(null, FALLBACK_OPTIN_SPECS));
   const [activeFlagsOpen, setActiveFlagsOpen] = useState(true);
   const [abModel, setAbModel] = useState('');
   const abModelPath = abModel.trim();
@@ -570,14 +545,22 @@ export function Rx7800XtDrawer({
         if (!mountedRef.current || sig?.aborted) return;
         const parsed = data && typeof data === 'object' ? data : null;
         setOptinResp(parsed);
-        const specs = Array.isArray(parsed?.specs) && parsed.specs.some(s => typeof s?.key === 'string' && s.key.trim())
-          ? parsed.specs.filter(s => typeof s?.key === 'string' && s.key.trim())
-          : OPTIN_SPECS_FALLBACK;
+        const specs = parseOptinSpecs(parsed?.specs) ?? FALLBACK_OPTIN_SPECS;
+        lastOptinSpecsRef.current = specs;
+        setLastOptinSpecs(specs);
         const normalized = normalizeOptinFlags(parsed?.flags, specs);
         setSavedOptinFlags(normalized);
         setDraftOptinFlags(normalized);
+        setOptinLoadError('');
       } catch {
-        if (mountedRef.current && !sig?.aborted) setOptinResp(null);
+        if (!mountedRef.current || sig?.aborted) return;
+        // Keep the last known spec set and unsaved draft coherent instead of
+        // silently shrinking to the 5-flag fallback while stale values linger.
+        const specs = recoverOptinFlagSpecs(lastOptinSpecsRef.current);
+        setOptinResp(null);
+        setSavedOptinFlags(prev => normalizeOptinFlags(prev, specs));
+        setDraftOptinFlags(prev => normalizeOptinFlags(prev, specs));
+        setOptinLoadError(plainFailureText('Could not load opt-in flags.').message);
       }
     },
     [],
@@ -819,10 +802,8 @@ export function Rx7800XtDrawer({
     ultraTelemetry?.pareto?.dominant ?? Boolean(ultraTelemetry?.overall?.allGreen);
 
   const optinSpecs = useMemo<readonly OptinFlagSpec[]>(
-    () => Array.isArray(optinResp?.specs) && optinResp.specs.some(s => typeof s?.key === 'string' && s.key.trim())
-      ? optinResp.specs.filter(s => typeof s?.key === 'string' && s.key.trim())
-      : OPTIN_SPECS_FALLBACK,
-    [optinResp],
+    () => parseOptinSpecs(optinResp?.specs) ?? recoverOptinFlagSpecs(lastOptinSpecs),
+    [optinResp, lastOptinSpecs],
   );
   const optinFlagKeySet = useMemo(() => new Set(optinSpecs.map(spec => spec.key)), [optinSpecs]);
   const optinPresets = useMemo(() => {
@@ -881,9 +862,9 @@ export function Rx7800XtDrawer({
               onRefreshHealth();
               if (tab === 'health') {
                 void loadTelemetry(ac.signal);
-                void loadBootCheck();
-                void loadUltraTelemetry();
-                void loadGovernorStatus();
+                void loadBootCheck(ac.signal);
+                void loadUltraTelemetry(ac.signal);
+                void loadGovernorStatus(ac.signal);
               }
               if (tab === 'tune') {
                 void loadOptinFlags(ac.signal);
@@ -1059,6 +1040,14 @@ export function Rx7800XtDrawer({
                     <PanelHead title={t('optinSectionTitle')} sub={t('optinSectionSub')} icon="sliders" />
                     {optinDirty ? <Pill badge tone="warn">{t('optinUnsaved')}</Pill> : null}
                   </div>
+                  {optinLoadError ? (
+                    <div className="row row--between" style={{ ...ALERT_HEADER_STYLE, ...MT10_STYLE }}>
+                      <p className="small inline-error" role="alert" style={M0_STYLE}>{optinLoadError}</p>
+                      <Btn size="sm" disabled={busy} aria-label={t('refresh')} onClick={() => void loadOptinFlags()}>
+                        {t('refresh')}
+                      </Btn>
+                    </div>
+                  ) : null}
                   <div className="row" style={ACTION_ROW_STYLE}>
                     {optinPresets.map((preset) => {
                       const isActive = flagsEqual(draftOptinFlags, preset.flags, optinSpecs);

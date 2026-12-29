@@ -2,6 +2,8 @@
 
 **Radeon RX 7800 XTで生成AIモデルをローカル実行する、Ubuntu向けの推論エンジンです。** [Strata](https://github.com/Niko1221/Strata) をベースに、ネイティブGGUFの推論をRDNA 3向けに最適化しています。デスクトップアプリとCLIで使えます。
 
+**Docs navigation:** [docs index](docs/README.md) · [next actions](docs/NEXT_ACTION.md) · [measured ledger](docs/RX7800XT_MEASURED_LEDGER.md) · [KFD guide](docs/KFD_RX7800XT.md)
+
 | 使いたいモデル | 最初に読む手順 |
 | --- | --- |
 | Muse Glimmer 1.5 30B IQ3_S | [RX 7800 XT 1 枚でのネイティブ KFD ビルド、速度・VRAM の比較](docs/KFD_RX7800XT.md) |

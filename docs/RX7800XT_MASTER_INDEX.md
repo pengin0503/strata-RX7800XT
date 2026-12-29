@@ -16,6 +16,9 @@
 
 ## 1. 現役 SSOT（起点セット）
 
+### 現在のエントリーポイント（ナビゲーション）
+- [Repository README](../README.md) · [docs/README.md ナビゲーション索引](README.md) · [NEXT_ACTION.md](NEXT_ACTION.md) · [RX7800XT_MEASURED_LEDGER.md](RX7800XT_MEASURED_LEDGER.md) · [KFD_RX7800XT.md](KFD_RX7800XT.md)
+
 | 役割 | ファイルパス | 内容 |
 | --- | --- | --- |
 | **機械可読エージェントマニフェスト** | `docs/rx7800xt_agent_manifest.json` | 1 回の読込でハード仕様・不変条件・正本ツール・Track 1–10・PR #25 差分・大容量目安を取得 |

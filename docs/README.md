@@ -2,6 +2,35 @@
 
 **New here? Start with [Install Strata](INSTALL.md).** Download the one installer for your system (Windows, Linux or Mac), or install the Terminal with one line. Both use released engine packages. This documentation is for version 0.2.24.
 
+## RX 7800 XT branch (`rx7800xt-opt`)
+
+### Getting started
+- [Repository README and headline measurements](../README.md)
+- [Current priorities and next actions](NEXT_ACTION.md)
+- [Desktop app quickstart for Ubuntu (JA)](DESKTOP_APP_RX7800XT_QUICKSTART_JA.md)
+
+### Measured results
+- [Measured ledger (RX 7800 XT results and dead ends)](RX7800XT_MEASURED_LEDGER.md)
+- [Swift long-context paired A/B suite](SWIFT_LONG_AB.md)
+- [Swift Q4Lite paired A/B suite](SWIFT_Q4LITE_AB.md)
+
+### Design and research
+- [Primary performance and quality specification](research/RX7800XT_DECODE_200_ARCHITECTURE_REDESIGN_2026_12_15.md)
+- [Architecture experiment protocol](ARCHITECTURE_EXPERIMENT_PROTOCOL.md)
+- [Glimmer ports 36–47 design](research/RX7800XT_GLIMMER_PORTS_36_47.md)
+- [Glimmer ports 01–35 review](research/RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md)
+
+### Runbooks
+- [Single-GPU native KFD guide](KFD_RX7800XT.md)
+- [KFD 2-GPU relay](KFD_2GPU_RELAY.md)
+- [iGPU headless Linux guide](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md)
+- [NVMe SSD KV cache guide (JA)](KV_DISK_RX7800XT_GUIDE_JA.md)
+- [Linux cold-start playbook](AGY_LINUX_COLDSTART_PLAYBOOK.md)
+- [ROCm 10.2 verification runbook](AGY_LINUX_ROCM102_VERIFICATION_RUNBOOK.md)
+
+### Historical status indexes
+- [2026-12-22 master index and status ledger](RX7800XT_MASTER_INDEX.md)
+
 ## Use Strata
 
 | I want to… | Guide |

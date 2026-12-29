@@ -12,6 +12,7 @@
 #include "vram_allocator.hpp"
 #include "kfd_sdma_pipeline.hpp"
 #include "kfd_hetero_2gpu.hpp"
+#include "kfd_hetero_codec_kv_estimate.hpp"
 #include "kfd_http_server.hpp"
 #include "kfd_batch.hpp"
 #include "kfd_chat_park.hpp"
@@ -626,6 +627,9 @@ int main(int argc, char** argv) {
     const char* rotg4_fp16_env = std::getenv("STRATA_KFD_ROTG4_FP16_BUDGET");
     const bool enable_rotg4_fp16_budget =
         rotg4_fp16_env != nullptr && std::string_view(rotg4_fp16_env) == "1";
+    const char* hetero_kv_env = std::getenv("STRATA_KFD_HETERO_CODEC_KV_ESTIMATE");
+    const bool enable_hetero_codec_kv_estimate =
+        hetero_kv_env != nullptr && std::string_view(hetero_kv_env) == "1";
     bool disable_head_screen = false;
     int32_t hs_hot         = 16;
     uint32_t v16_sk_down   = 4u;
@@ -1199,8 +1203,20 @@ int main(int argc, char** argv) {
         if (const auto* tv = wmap.find("output_norm.weight")) sum_non_ffn_bytes += tv->byte_size;
         if (const auto* tv = wmap.find("output.weight"))      sum_non_ffn_bytes += tv->byte_size;
         const uint64_t est_swa_kv = 39ull * 2ull * static_cast<uint64_t>(swa_cap) * static_cast<uint64_t>(KV) * 2ull;
-        const uint64_t est_glob_kv = cold ? kv2bit::RotG4KvLayout::bytes_for(ctx_len)
-                                          : (13ull * 2ull * static_cast<uint64_t>(glob_fp16_cap) * static_cast<uint64_t>(KV) * 2ull);
+        // Experimental port 46 (default OFF): pass the selected codec's actual
+        // slab bytes (or aligned FP16 rows) to the hetero 2-GPU split planner.
+        const auto kv_est = hetero::hetero_codec_kv_estimate(
+            static_cast<uint32_t>(ctx_len), cold, use_rotg4,
+            static_cast<uint32_t>(glob_fp16_cap), static_cast<uint32_t>(KV),
+            enable_hetero_codec_kv_estimate, amd_cap);
+        if (kv_est.rejected_codec_bytes) {
+            std::cerr << "[FAIL] Heterogeneous split cannot allocate selected Global KV codec slab="
+                      << hetero::selected_codec_slab_bytes(static_cast<uint32_t>(ctx_len), use_rotg4)
+                      << " B for ctx=" << ctx_len
+                      << " (0 or exceeds Global KV VRAM budget)\n";
+            return 1;
+        }
+        const uint64_t est_glob_kv = kv_est.bytes;
         uint64_t est_df2 = 0ull;
         if (dflash2_on) {
             std::error_code ec;
@@ -1222,6 +1238,14 @@ int main(int argc, char** argv) {
         if (gpu2_split_blocks == 0u && !plan_hs.use_head_screen) {
             disable_head_screen = true;
         }
+        if (kv_est.used_codec_bytes) {
+            std::cout << "[PORT46] est_glob_kv=" << kv_est.bytes
+                      << " compressed=" << cold
+                      << (cold ? (use_rotg4 ? " codec=rotg4:k5v4" : " codec=2bit") : " codec=fp16")
+                      << " fp16_rows=" << glob_fp16_cap
+                      << " split_blocks=" << hetero_plan.split_blocks
+                      << " head_screen=" << (plan_hs.use_head_screen ? 1 : 0) << "\n";
+        }
         if (!hetero_plan.enabled) {
             std::cerr << "[FAIL] Unable to compute valid heterogeneous 2-GPU split plan\n";
             return 1;
@@ -1242,6 +1266,7 @@ int main(int argc, char** argv) {
     }
 #else
     (void)gpu2_fp16_d2h;
+    (void)enable_hetero_codec_kv_estimate;
     if (gpu2_cuda) {
         if (gpu2_auto) {
             std::cout << "[HETERO 2GPU] --gpu2 auto: built without CUDA sm_86 support, falling back to 1-GPU RX 7800 XT\n";

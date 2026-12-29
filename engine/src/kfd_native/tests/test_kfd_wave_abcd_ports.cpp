@@ -10,6 +10,7 @@
 #include "kfd_global_kv_2bit.hpp"
 #include "kfd_single_shot_fp16_budget.hpp"
 #include "kfd_hetero_2gpu.hpp"
+#include "kfd_hetero_codec_kv_estimate.hpp"
 #include "kfd_http_server.hpp"
 #include "kfd_batch.hpp"
 #include "kfd_serve_prefix.hpp"
@@ -2609,6 +2610,138 @@ void test_port36_single_shot_fp16_budget() {
         KFD_CHECK(on_ctx.fp16_limit >= off.fp16_limit);
     }
 }
+
+// Experimental port 46 (default OFF): heterogeneous 2-GPU FFN split receives the
+// actually allocated Global KV bytes, not a codec-agnostic RotG4 estimate.
+// Docs: docs/research/RX7800XT_GLIMMER_PORTS_36_47.md#p46
+void test_port46_hetero_codec_kv_estimate() {
+    using namespace kv2bit;
+    using namespace hetero;
+    constexpr uint32_t kKvWidth = uint32_t{OskarKivi2BitConfig::kKvWidth}; // 256
+    constexpr uint64_t kHeadless = uint64_t{OskarKivi2BitConfig::kHeadlessVramMiB} << 20;
+    constexpr uint64_t kDisplay  = 15360ull << 20;
+    constexpr uint64_t kFixed    = uint64_t{OskarKivi2BitConfig::kFixedSubtotalMiB} << 20;
+    constexpr uint64_t kMib      = 1ull << 20;
+
+    static_assert(actual_fp16_glob_kv_bytes(0u, kKvWidth) == 0ull);
+    static_assert(actual_fp16_glob_kv_bytes(2112u, kKvWidth) ==
+                  13ull * 2ull * 2112ull * 256ull * sizeof(uint16_t)); // already 256 B aligned
+    static_assert(!fits_global_kv_slab_budget(0ull, kHeadless));
+    static_assert(fits_global_kv_slab_budget(RotG4KvLayout::bytes_for(262144u), kHeadless));
+    static_assert(!fits_global_kv_slab_budget(RotG4KvLayout::bytes_for(458752u), kDisplay));
+
+    // OFF path (default) is bit-identical to the pre-port46 startup expression.
+    const uint32_t ctxs[] = {0u, 1u, 2111u, 2112u, 2113u, 38912u, 65536u,
+                             131072u, 262144u, 458752u, 458753u, 524288u,
+                             1048576u, 1048577u};
+    const uint32_t caps[] = {0u, 2112u, 38679u, 83372u};
+    for (uint32_t ctx : ctxs) {
+        for (bool cold : {false, true}) {
+            for (bool rotg4 : {false, true}) {
+                for (uint32_t fp16_rows : caps) {
+                    const uint64_t legacy_expr = cold
+                        ? RotG4KvLayout::bytes_for(ctx)
+                        : (13ull * 2ull * uint64_t{fp16_rows} * uint64_t{kKvWidth} * sizeof(uint16_t));
+                    for (uint64_t cap : {kDisplay, kHeadless}) {
+                        const auto off = hetero_codec_kv_estimate(
+                            ctx, cold, rotg4, fp16_rows, kKvWidth, false, cap);
+                        KFD_CHECK(off.bytes == legacy_expr);
+                        KFD_CHECK(off.bytes == legacy_est_glob_kv_bytes(ctx, cold, fp16_rows, kKvWidth));
+                        KFD_CHECK(!off.used_codec_bytes && !off.rejected_codec_bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    // ON FP16 path: exact 13-layer x (K,V) allocation with 256 B plane alignment.
+    for (uint32_t fp16_rows : {0u, 1u, 15u, 16u, 2112u, 38679u, 38912u, 83372u}) {
+        const uint64_t plane = uint64_t{fp16_rows} * uint64_t{kKvWidth} * sizeof(uint16_t);
+        const uint64_t aligned = (plane + 255ull) & ~255ull;
+        const auto e = hetero_codec_kv_estimate(262144u, false, true, fp16_rows, kKvWidth, true, kHeadless);
+        KFD_CHECK(e.bytes == 13ull * 2ull * aligned);
+        KFD_CHECK(e.used_codec_bytes && !e.rejected_codec_bytes);
+    }
+
+    // ON compressed path: selected codec's slab, with 0 / over-budget rejection.
+    for (uint32_t ctx : ctxs) {
+        for (bool rotg4 : {false, true}) {
+            const uint64_t slab = selected_codec_slab_bytes(ctx, rotg4);
+            KFD_CHECK(slab == (rotg4 ? RotG4KvLayout::bytes_for(ctx)
+                                     : GlobalKvPool2BitLayout::bytes_for(ctx)));
+            for (uint64_t cap : {kDisplay, kHeadless}) {
+                const auto e = hetero_codec_kv_estimate(ctx, true, rotg4, 0u, kKvWidth, true, cap);
+                if (fits_global_kv_slab_budget(slab, cap)) {
+                    KFD_CHECK(e.bytes == slab && e.used_codec_bytes && !e.rejected_codec_bytes);
+                } else {
+                    KFD_CHECK(e.rejected_codec_bytes && !e.used_codec_bytes);
+                    KFD_CHECK(e.bytes == RotG4KvLayout::bytes_for(ctx));
+                }
+            }
+        }
+    }
+    // Tight cap boundary: exactly fixed + slab fits; one byte less rejects.
+    const uint64_t slab262k = RotG4KvLayout::bytes_for(262144u);
+    KFD_CHECK(hetero_codec_kv_estimate(262144u, true, true, 0u, kKvWidth, true,
+                                       kFixed + slab262k - 1ull).rejected_codec_bytes);
+    KFD_CHECK(hetero_codec_kv_estimate(262144u, true, true, 0u, kKvWidth, true,
+                                       kFixed + slab262k).used_codec_bytes);
+
+    // Design-doc synthetic table (doc section 46, k_old -> k_new, screen always OFF):
+    // I=19968, auto, Draft on, FFN 78x152 MiB, AMD base 7,000 MiB excluding
+    // Global+screen, screen 502 MiB, AMD cap 15,872 MiB, NV free 11,000 MiB.
+    struct DocRow { uint32_t ctx; bool rotg4; uint32_t k_before; uint32_t k_after; };
+    constexpr DocRow kDocRows[] = {
+        {262144u,   true,  28u, 28u},
+        {262144u,   false, 28u, 25u},
+        {524288u,   false, 21u, 28u},
+        {1048576u,  false, 21u, 34u},
+    };
+    constexpr int32_t kI = 19968;
+    constexpr uint64_t kFfn = 78ull * 152ull * kMib;
+    constexpr uint64_t kAmdBase = 7000ull * kMib;
+    constexpr uint64_t kHsReserve = 502ull * kMib;
+    constexpr uint64_t kNvFree = 11000ull * kMib;
+    for (const auto& r : kDocRows) {
+        const auto before = hetero_codec_kv_estimate(
+            r.ctx, true, r.rotg4, 0u, kKvWidth, false, kHeadless);
+        const auto after = hetero_codec_kv_estimate(
+            r.ctx, true, r.rotg4, 0u, kKvWidth, true, kHeadless);
+        KFD_CHECK(after.used_codec_bytes && !after.rejected_codec_bytes);
+        const auto plan_before = compute_hetero_split_with_optional_head_screen(
+            kI, 0u, true, kFfn, kAmdBase + before.bytes, kHsReserve,
+            true, kHeadless, kNvFree, true);
+        const auto plan_after = compute_hetero_split_with_optional_head_screen(
+            kI, 0u, true, kFfn, kAmdBase + after.bytes, kHsReserve,
+            true, kHeadless, kNvFree, true);
+        KFD_CHECK(plan_before.plan.split_blocks == r.k_before);
+        KFD_CHECK(plan_after.plan.split_blocks == r.k_after);
+        KFD_CHECK(!plan_before.use_head_screen && !plan_after.use_head_screen);
+    }
+
+    // Explicit split validity changes with the corrected capacity: k=21 on a
+    // 524,288-token legacy-2bit run is accepted by the wrongRotG4 estimate
+    // (0 B) but rejected by the real 959.04 MiB slab.
+    const auto wrong = hetero_codec_kv_estimate(524288u, true, false, 0u, kKvWidth, false, kHeadless);
+    const auto right = hetero_codec_kv_estimate(524288u, true, false, 0u, kKvWidth, true, kHeadless);
+    KFD_CHECK(wrong.bytes == 0ull && right.bytes == GlobalKvPool2BitLayout::bytes_for(524288u));
+    KFD_CHECK(HeteroSplitPlan::compute(kI, 21u, true, kFfn, kAmdBase + wrong.bytes,
+                                       kHeadless, kNvFree, true).enabled);
+    KFD_CHECK(!HeteroSplitPlan::compute(kI, 21u, true, kFfn, kAmdBase + right.bytes,
+                                        kHeadless, kNvFree, true).enabled);
+
+    // Head-screen eligibility can flip when the real slab replaces 0 B:
+    // AMD base 4,900 MiB, ctx=1,048,576 legacy 2-bit (1,895.04 MiB).
+    const uint64_t real1m = GlobalKvPool2BitLayout::bytes_for(1048576u);
+    const auto screen_before = compute_hetero_split_with_optional_head_screen(
+        kI, 0u, true, kFfn, 4900ull * kMib, kHsReserve,
+        true, kHeadless, kNvFree, true);
+    const auto screen_after = compute_hetero_split_with_optional_head_screen(
+        kI, 0u, true, kFfn, 4900ull * kMib + real1m, kHsReserve,
+        true, kHeadless, kNvFree, true);
+    KFD_CHECK(screen_before.use_head_screen && screen_before.plan.split_blocks == 20u);
+    KFD_CHECK(!screen_after.use_head_screen && screen_after.plan.split_blocks == 20u);
+}
 } // namespace
 
 int main() {
@@ -2645,6 +2778,7 @@ int main() {
     test_df2_q8_0_to_bf16_dequant_contract();
     test_df2_weight_layout();
     test_port36_single_shot_fp16_budget();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (33/33, 0 HIP, 0 ROCr)\n";
+    test_port46_hetero_codec_kv_estimate();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (34/34, 0 HIP, 0 ROCr)\n";
     return 0;
 }

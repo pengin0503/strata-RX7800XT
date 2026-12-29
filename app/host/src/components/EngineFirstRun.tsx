@@ -11,6 +11,7 @@ import { firstRunCard } from '../lib/first-run-card';
 import { connectOnly } from '../lib/connect-only';
 import { completeSetupStep, openSetup, setSettingsSection } from '../lib/store';
 import { navigate } from '../lib/router';
+import { guiFailureText } from '../lib/plain-errors';
 
 /** What the host says about this PC's engine (GET /api/engine/first-run). */
 export interface FirstRunInfo {
@@ -229,6 +230,11 @@ export function EngineFirstRun({ onDone }: { onDone: () => void }) {
     }
     const running = job?.state === 'running';
     const failed = !!job && (job.state === 'error' || job.state === 'cancelled');
+    const failureFallback = tr("The engine setup could not be finished. Check your connection and try again, or choose a downloaded engine file.");
+    const jobError = job?.error ?? job?.summary ?? '';
+    const jobFailure = guiFailureText(jobError, failureFallback);
+    const problemFailure = guiFailureText(problem, failureFallback);
+    const jobRawDetails = [job?.details, jobError && jobError !== jobFailure ? jobError : ''].filter(Boolean).join('\n');
     const rawPercent = Number(job?.result?.install?.download?.percent ?? 0);
     const percent = Number.isFinite(rawPercent) ? Math.max(0, Math.min(100, rawPercent)) : 0;
     const rawBytes = info?.offer?.bytes ?? 0;
@@ -286,10 +292,11 @@ export function EngineFirstRun({ onDone }: { onDone: () => void }) {
             actions = <><Btn variant="primary" disabled={busy} onClick={look}>{tr("Try again")}</Btn>{pick("Choose a downloaded file…")}<button type="button" className="onboard-continue-anyway" onClick={onDone}>{tr("Continue without an engine")}</button></>;
         }
         body = <><div className="onboard-welcome-copy"><h1 tabIndex={-1} data-initial-focus>{tr("Welcome to Strata")}</h1>{main}</div>
-            {failed ? <div className="onboard-error" style={{ maxWidth: 560, margin: '0 auto' }}><p role="alert" className="small inline-error">{job?.error ?? job?.summary}</p>
-                {job?.details ? <details className="error-detail"><summary className="small">{tr('Details')}</summary><pre className="small muted">{job.details}</pre></details> : null}
+            {failed ? <div className="onboard-error" style={{ maxWidth: 560, margin: '0 auto' }}><p role="alert" className="small inline-error">{jobFailure}</p>
+                {jobRawDetails ? <details className="error-detail"><summary className="small">{tr('Details')}</summary><pre className="small muted">{jobRawDetails}</pre></details> : null}
                 <p className="small muted">{percent >= 100 ? tr("The file was downloaded. Continue tries the install again.") : tr("The download stopped. Continue picks it up where it stopped.")}</p></div> : null}
-            {problem ? <div className="onboard-error" style={{ maxWidth: 560, margin: '0 auto' }}><p role="alert" className="small inline-error">{problem}</p></div> : null}
+            {problem ? <div className="onboard-error" style={{ maxWidth: 560, margin: '0 auto' }}><p role="alert" className="small inline-error">{problemFailure}</p>
+                {problem !== problemFailure ? <details className="error-detail"><summary className="small">{tr('Details')}</summary><pre className="small muted">{problem}</pre></details> : null}</div> : null}
             <footer className="onboard-footer onboard-footer--welcome">{actions}<Btn disabled={busy || running} onClick={() => void connectOnlyClick(true)}>この PC のモデルを使う</Btn><button type="button" className="onboard-continue-anyway" disabled={busy || running} onClick={() => void connectOnlyClick()}>{tr("Only connect to Strata on another computer")}</button><small>{tr("Nothing is downloaded. You can add the engine later from the Models page.")}</small></footer></>;
     }
     return <div className="setup guided-onboarding" data-step="engine">{hidden}<header className="onboard-header"><Brand variant="lockup" height={22}/><FirstRunLanguage/></header>{body}</div>;

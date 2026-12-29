@@ -1866,7 +1866,8 @@ int main(int argc, char** argv) {
     const int32_t lm_tiles = (lm_v_amd + 31) / 32; // bn_waves = 2 -> 32 rows/tile
     const int32_t max_width = std::max(H, I_amd);
     const auto xf16_bytes = fp16_activation_bytes(scratch.activation, std::max(H, Q), I_amd, all_wide_fused);
-    auto d_x         = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * H * 4, true,
+    const bool dx_cpu_map = activation_cpu_mapped(zero_init, bench_v16);
+    auto d_x         = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * H * 4, dx_cpu_map,
                                         abi::kGpuPageSize, false, zero_init);
     auto d_norm      = drv.alloc_buffer(MemoryDomain::VramData, scratch.norm * H * 4, false);
     auto d_xf16      = drv.alloc_buffer(MemoryDomain::VramData, xf16_bytes, false);

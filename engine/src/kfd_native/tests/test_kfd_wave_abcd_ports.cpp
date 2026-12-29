@@ -3707,6 +3707,10 @@ void test_skip_zero_alloc_policy() {
     KFD_CHECK(!skip_zero_alloc_enabled("0"));
     KFD_CHECK(!skip_zero_alloc_enabled("true"));
     KFD_CHECK(skip_zero_alloc_enabled("1"));
+    KFD_CHECK(activation_cpu_mapped(true, false));
+    KFD_CHECK(activation_cpu_mapped(true, true));
+    KFD_CHECK(!activation_cpu_mapped(false, false));
+    KFD_CHECK(activation_cpu_mapped(false, true));
 }
 
 // 46. Glimmer port 35: system-prefix ring checkpoint policy (default OFF).

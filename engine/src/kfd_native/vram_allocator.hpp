@@ -84,6 +84,15 @@ enum class MemoryDomain : uint8_t {
     return setting != nullptr && std::string_view(setting) == "1";
 }
 
+// The M=1 residual replay self-check is the only path that reads the
+// CPU-mapped activation buffer from the host. Without it the buffer is
+// GPU-only, so STRATA_KFD_SKIP_ZERO_ALLOC=1 avoids mapping and clearing a
+// 13 MiB ReBAR allocation at startup.
+[[nodiscard]] constexpr bool activation_cpu_mapped(bool zero_init,
+                                                   bool bench_residual_replay) noexcept {
+    return zero_init || bench_residual_replay;
+}
+
 [[nodiscard]] constexpr uint64_t available_vram_budget(uint64_t cap, uint64_t resident) noexcept {
     return resident < cap ? cap - resident : 0;
 }

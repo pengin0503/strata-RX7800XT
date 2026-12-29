@@ -345,6 +345,7 @@ export function Rx7800XtHeaderPill() {
           <span style={OPT_BADGE_STYLE} aria-hidden="true">{activeOpt.badge}</span>
         ) : null}
       </button>
+      <span className="sr-only" role="status" aria-live="polite">{tooltip}</span>
       {open ? (
         <Suspense fallback={null}>
           <LazyRx7800XtDrawer open={open} onClose={handleClose} health={health} onRefreshHealth={refreshHealth} />

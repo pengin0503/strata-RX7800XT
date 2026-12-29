@@ -341,7 +341,7 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
     c.id === selection.connectionId && c.models.some(m => m.id === selection.modelId));
   const canChat = registered && !statusError;
   const connectionIssue = !registered && (connectionError || (!selection && st.lastError)
-    || ((!selection || providers) && '接続一覧にモデルが見つかりません。'));
+    || '接続一覧にモデルが見つかりません。');
   const cancellable = operation === st.operation && operation?.phase !== 'cancelling' && operation?.phase !== 'stopping' ? st.operation : null;
   const phase = operation?.phase === 'connecting' ? 'チャットの接続を確認中' : operation ? operationLabels[operation.phase] : undefined;
   const elapsed = operation && Math.max(0, Math.floor((now - operation.startedAt) / 1000));
@@ -609,6 +609,8 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
               <span className="small" style={{ minWidth: '220px' }}>{l.path.split('/').pop()}</span>
               <input
                 type="range"
+                aria-label={`LoRA ${l.path.split('/').pop()} の強度`}
+                aria-valuetext={`${l.scale.toFixed(1)}×`}
                 min={0}
                 max={2}
                 step={0.1}

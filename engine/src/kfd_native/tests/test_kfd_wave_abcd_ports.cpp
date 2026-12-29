@@ -2347,6 +2347,98 @@ void test_kfd_http_server_loopback_and_prefix_reuse() {
     srv.close_listener();
 }
 
+// #11341 / #11286: multi-conversation LRU host-RAM (GTT) parking policy (offline, no GPU, no socket).
+void test_kfd_chat_park_multi_slot_lru() {
+    KFD_CHECK(chat_park_slots(nullptr) == 1 && chat_park_slots("1") == 1);
+    KFD_CHECK(chat_park_slots("3") == 3 && chat_park_slots("16") == 16);
+    for (auto bad : {"0", "17", "-1", "", "1.5", "abc", "1x"}) KFD_CHECK(!chat_park_slots(bad));
+
+    const auto bytes_of = [](size_t tokens) -> uint64_t { return 1024 + tokens; };
+    auto make_conv = [](size_t n, int32_t fill) {
+        std::vector<int32_t> ids(n, fill);
+        for (size_t i = 0; i < n; ++i) ids[i] = fill + static_cast<int32_t>(i % 13);
+        return ids;
+    };
+    auto a = make_conv(8192, 10), b = make_conv(4096, 100), side = make_conv(64, 900);
+    auto a2 = a; a2.push_back(7);                  // continued conversation A (strict prefix)
+    auto b2 = b; b2.push_back(7);                  // continued conversation B (strict prefix)
+    auto a3 = a2; a3.push_back(8);
+
+    constexpr uint64_t budget = 30000;
+    LiveSwaReuse::Cache cache;
+    LiveSwaReuse rings{2560, 2048, 2304};
+    ParkedChat parked;
+    parked.set_slots(3, budget, bytes_of);
+    int saves = 0, restores = 0;
+    auto copy = [&](bool restore, size_t tokens, uint64_t offset, uint64_t bytes) {
+        KFD_CHECK(tokens && bytes && bytes == bytes_of(tokens) && offset + bytes <= budget);
+        ++(restore ? restores : saves);
+        return ParkTransfer::done;
+    };
+    auto request = [&](const auto& ids) {
+        auto d = rings.plan(cache, ids);
+        KFD_CHECK(parked.prepare(cache, rings, ids, d, copy));
+        cache.record_turn_completion(ids, {}, d, 0);
+        rings.record(cache, d.reuse_len, ids.size(), ids.size());
+        return d;
+    };
+    auto seed = [&](const auto& ids) {
+        cache.record_turn_completion(ids, {}, 0, 0);
+        rings.record(cache, 0, ids.size(), ids.size());
+    };
+    seed(a);
+    KFD_CHECK(request(a).reuse_len == 8191);
+    KFD_CHECK(!saves && !restores && parked.slot_count() == 0);
+    KFD_CHECK(!request(side).hit && saves == 1 && parked.slot_count() == 1);
+    seed(b);
+    KFD_CHECK(!request(side).hit && saves == 2 && parked.slot_count() == 2);
+    const auto a_reuse = request(a2);              // A and B both parked: restore longest match from GTT
+    KFD_CHECK(a_reuse.reuse_len == 8192 && std::string_view(a_reuse.reason) == "parked_chat");
+    KFD_CHECK(!request(side).hit && restores == 1 && saves == 3 && parked.stats().upgrades == 1 && parked.slot_count() == 2);
+    const auto b_reuse = request(b2);              // B still parked after A2 replaced A
+    KFD_CHECK(b_reuse.reuse_len == 4096 && std::string_view(b_reuse.reason) == "parked_chat");
+    KFD_CHECK(!request(side).hit && restores == 2 && saves == 4 && parked.stats().upgrades == 2 && parked.slot_count() == 2);
+    const auto a3_reuse = request(a3);             // alternating back to A: still parked
+    KFD_CHECK(a3_reuse.reuse_len == 8193 && std::string_view(a3_reuse.reason) == "parked_chat");
+    KFD_CHECK(restores == 3 && parked.stats().hits == 3 && parked.slot_count() == 2);
+
+    // LRU byte-budget eviction: only the oldest conversation is dropped when the budget cannot fit both.
+    {
+        LiveSwaReuse::Cache c2;
+        LiveSwaReuse r2{2560, 2048, 2304};
+        ParkedChat p2;
+        p2.set_slots(3, 12000, bytes_of);          // A = 9216, B = 5120: never both
+        int ev_saves = 0, ev_restores = 0;
+        auto ev_copy = [&](bool restore, size_t, uint64_t offset, uint64_t bytes) {
+            KFD_CHECK(offset + bytes <= 12000);
+            ++(restore ? ev_restores : ev_saves);
+            return ParkTransfer::done;
+        };
+        auto ev_req = [&](const auto& ids) {
+            auto d = r2.plan(c2, ids);
+            KFD_CHECK(p2.prepare(c2, r2, ids, d, ev_copy));
+            c2.record_turn_completion(ids, {}, d, 0);
+            r2.record(c2, d.reuse_len, ids.size(), ids.size());
+            return d;
+        };
+        auto seed2 = [&](const auto& ids) {
+            c2.record_turn_completion(ids, {}, 0, 0);
+            r2.record(c2, 0, ids.size(), ids.size());
+        };
+        seed2(a);
+        KFD_CHECK(ev_req(a).reuse_len == 8191 && ev_saves == 0 && p2.slot_count() == 0);
+        KFD_CHECK(ev_req(side).reuse_len == 0 && ev_saves == 1);   // too short to park
+        seed2(b);
+        KFD_CHECK(ev_req(side).reuse_len == 0 && ev_saves == 2 && p2.stats().evictions == 1 && p2.slot_count() == 1);
+        seed2(a2);
+        KFD_CHECK(ev_req(side).reuse_len == 0 && ev_saves == 3 && p2.stats().evictions == 2);
+        // An entry larger than the whole budget is skipped without evicting others or transferring.
+        p2.set_slots(3, 4000, bytes_of);
+        seed2(a);
+        KFD_CHECK(ev_req(side).reuse_len == 0 && p2.stats().skipped_too_large == 1 && ev_saves == 3);
+    }
+}
+
 // 30. Single-load --batch-jsonl request parser & result JSONL formatter contract
 void test_batch_jsonl_contract() {
     http_serve::BatchPromptItem item{};
@@ -3032,6 +3124,7 @@ int main() {
     test_hetero_2gpu_q4km_quant_aware_split();
     test_q8_0_tile16_soa_and_suffix_neural_agree();
     test_kfd_http_server_loopback_and_prefix_reuse();
+    test_kfd_chat_park_multi_slot_lru();
     test_batch_jsonl_contract();
     test_df2_q8_0_to_bf16_dequant_contract();
     test_df2_weight_layout();
@@ -3039,6 +3132,6 @@ int main() {
     test_port46_hetero_codec_kv_estimate();
     test_port44_compressed_rollback_guard();
     test_rotg4_splitk_and_vocab_parallel_lm_head();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (36/36, 0 HIP, 0 ROCr)\n";
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (37/37, 0 HIP, 0 ROCr)\n";
     return 0;
 }

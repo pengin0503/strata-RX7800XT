@@ -464,12 +464,12 @@ inline void stage_copy_rows(void* dst, const void* src, size_t rows, size_t row_
 // queue consumes the destination. Returns false for invalid arguments.
 [[nodiscard]] inline bool direct_copy_bytes_to_vram(
     void* dst, const void* src, uint64_t bytes, bool stream_copy,
-    uint32_t threads) noexcept {
+    uint32_t threads, bool publish = true) noexcept {
     if (bytes && (dst == nullptr || src == nullptr)) return false;
     if (bytes > std::numeric_limits<size_t>::max()) return false;
     if (!bytes) return true;
     stage_copy_bytes(dst, src, static_cast<size_t>(bytes), stream_copy, threads);
-    flush_cpu_vram_writes(dst);
+    if (publish) flush_cpu_vram_writes(dst);
     return true;
 }
 
@@ -477,7 +477,8 @@ inline void stage_copy_rows(void* dst, const void* src, size_t rows, size_t row_
 // mapping. The destination rows are contiguous, matching SDMA upload_rows.
 [[nodiscard]] inline bool direct_copy_rows_to_vram(
     void* dst, const void* src, uint64_t rows, uint64_t row_bytes,
-    uint64_t src_stride, bool stream_copy, uint32_t threads) noexcept {
+    uint64_t src_stride, bool stream_copy, uint32_t threads,
+    bool publish = true) noexcept {
     if (!rows || !row_bytes) return true;
     if (dst == nullptr || src == nullptr || src_stride < row_bytes ||
         rows > std::numeric_limits<size_t>::max() / row_bytes ||
@@ -487,7 +488,7 @@ inline void stage_copy_rows(void* dst, const void* src, size_t rows, size_t row_
     stage_copy_rows(dst, src, static_cast<size_t>(rows),
                     static_cast<size_t>(row_bytes),
                     static_cast<size_t>(src_stride), stream_copy, threads);
-    flush_cpu_vram_writes(dst);
+    if (publish) flush_cpu_vram_writes(dst);
     return true;
 }
 

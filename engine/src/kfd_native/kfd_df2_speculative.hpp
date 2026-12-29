@@ -454,7 +454,8 @@ public:
             const uint64_t offset = dst_va - weight_slab_.gpu_va;
             if (bytes > weight_slab_.size || offset > weight_slab_.size - bytes) return false;
             if (!direct_copy_bytes_to_vram(slab_host + offset, src, bytes,
-                                           stage_stream_copy, stage_copy_threads)) {
+                                           stage_stream_copy, stage_copy_threads,
+                                           /*publish=*/false)) {
                 return false;
             }
             if (direct_vram_bytes) *direct_vram_bytes += bytes;
@@ -508,6 +509,8 @@ public:
                 }
             }
         }
+        // Publish all CPU-mapped drafter slab writes once before any reader.
+        if (direct_vram_load) flush_cpu_vram_writes(weight_slab_.host_ptr);
         if (!direct_vram_load && !staging.flush_all()) {
             std::cerr << "[FAIL] Df2 weight upload timeout before repack\n";
             return false;

@@ -4734,6 +4734,11 @@ void test_direct_vram_load_gate() {
                                                     stream, threads));
                 for (size_t i = 0u; i < bytes; ++i) KFD_CHECK(dst[i] == src[i]);
                 for (size_t i = bytes; i < dst.size(); ++i) KFD_CHECK(dst[i] == 0xA5u);
+                std::vector<uint8_t> batched(bytes + 16u, 0xA5u);
+                KFD_CHECK(direct_copy_bytes_to_vram(batched.data(), src.data(), bytes,
+                                                    stream, threads, /*publish=*/false));
+                flush_cpu_vram_writes(batched.data());
+                KFD_CHECK(batched == dst);
             }
             const size_t rows = 17u, row_bytes = 131u, stride = 197u;
             std::vector<uint8_t> dst(rows * row_bytes + 8u, 0xA5u);
@@ -4747,12 +4752,20 @@ void test_direct_vram_load_gate() {
             for (size_t i = rows * row_bytes; i < dst.size(); ++i) {
                 KFD_CHECK(dst[i] == 0xA5u);
             }
+            std::vector<uint8_t> batched(rows * row_bytes + 8u, 0xA5u);
+            KFD_CHECK(direct_copy_rows_to_vram(batched.data(), src.data(), rows,
+                                               row_bytes, stride, stream, threads,
+                                               /*publish=*/false));
+            flush_cpu_vram_writes(batched.data());
+            KFD_CHECK(batched == dst);
         }
     }
     KFD_CHECK(!direct_copy_bytes_to_vram(nullptr, src.data(), 1u, false, 1u));
     KFD_CHECK(!direct_copy_bytes_to_vram(src.data(), nullptr, 1u, false, 1u));
     KFD_CHECK(!direct_copy_rows_to_vram(nullptr, src.data(), 1u, 1u, 1u, false, 1u));
     KFD_CHECK(!direct_copy_rows_to_vram(src.data(), src.data(), 1u, 4u, 2u, false, 1u));
+    KFD_CHECK(!direct_copy_bytes_to_vram(nullptr, src.data(), 1u, false, 1u, false));
+    KFD_CHECK(!direct_copy_rows_to_vram(nullptr, src.data(), 1u, 1u, 1u, false, 1u, false));
     std::vector<uint8_t> untouched(8u, 0x5Au);
     KFD_CHECK(direct_copy_rows_to_vram(untouched.data(), src.data(), 0u, 4u, 4u,
                                        false, 1u));

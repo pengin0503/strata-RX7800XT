@@ -1697,14 +1697,15 @@ int main(int argc, char** argv) {
             return stream_repack_upload(src, dst_va, qt, bytes, N, K, src_stride);
         }
         if (direct_slab_host) {
+            // Publish once after the whole layer slab is filled.
             const bool ok = src_stride && src_stride != bytes / static_cast<uint64_t>(std::max(N, 1))
                 ? direct_copy_rows_to_vram(dst_host, src,
                                            static_cast<uint64_t>(std::max(N, 1)),
                                            bytes / static_cast<uint64_t>(std::max(N, 1)),
                                            src_stride, stage_stream_copy,
-                                           *staging_copy_threads)
+                                           *staging_copy_threads, /*publish=*/false)
                 : direct_copy_bytes_to_vram(dst_host, src, bytes, stage_stream_copy,
-                                            *staging_copy_threads);
+                                            *staging_copy_threads, /*publish=*/false);
             if (!ok) return false;
             direct_load_bytes += bytes;
             return true;
@@ -1793,7 +1794,8 @@ int main(int argc, char** argv) {
             if (direct_slab_host) {
                 auto* dst = static_cast<uint8_t*>(slab->host_ptr) + o;
                 if (!direct_copy_bytes_to_vram(dst, tv->host_ptr, tv->byte_size,
-                                               stage_stream_copy, *staging_copy_threads)) {
+                                               stage_stream_copy, *staging_copy_threads,
+                                               /*publish=*/false)) {
                     return false;
                 }
                 direct_load_bytes += tv->byte_size;
@@ -1825,7 +1827,7 @@ int main(int argc, char** argv) {
                 if (!direct_copy_rows_to_vram(
                         dst_host, fd_raw, static_cast<uint64_t>(H),
                         sz_fd_amd / static_cast<uint64_t>(H), full_stride,
-                        stage_stream_copy, *staging_copy_threads)) {
+                        stage_stream_copy, *staging_copy_threads, /*publish=*/false)) {
                     return false;
                 }
                 direct_load_bytes += sz_fd_amd;
@@ -1848,6 +1850,7 @@ int main(int argc, char** argv) {
             std::cerr << "[FAIL] SDMA upload failed at layer " << l << "\n";
             return 1;
         }
+        if (direct_slab_host) flush_cpu_vram_writes(slab->host_ptr);
 
         auto& lv = layers[l];
         lv.slab           = *slab;
@@ -1907,6 +1910,7 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] Output head SDMA upload/flush failed\n";
         return 1;
     }
+    if (direct_slab_host) flush_cpu_vram_writes(out_w_buf->host_ptr);
 #ifdef STRATA_KFD_HAS_CUDA_SM86
     if (lm_split_on) {
         std::string lerr;

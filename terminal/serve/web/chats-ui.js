@@ -103,10 +103,11 @@ function didWrite(id) {
   }
   if (failures.delete(id)) storageWarning();
 }
-function persist(c) {
+function persist(c, createOnly = false, strict = false) {
   sidebarCache = null;
   const id = c.id;
-  return chatStore.put(c).then((ok) => { if (ok) didWrite(id); });
+  const write = createOnly ? chatStore.restore(c) : chatStore.put(c, strict);
+  return write.then((ok) => { if (ok) didWrite(id); return ok; });
 }
 
 // The open chat owns this array. Never use an incomplete or delayed read to replace it during a turn.
@@ -305,7 +306,7 @@ function openChat(id) {
 }
 function addChat(c) {
   chats.push(c);
-  persist(H.cleanChat(c));
+  persist(H.cleanChat(c), true);
 }
 function startChat() {
   if (!canSwitch()) return;

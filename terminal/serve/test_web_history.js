@@ -235,6 +235,18 @@ function makeIdb(hooks = {}, seed = {}) {
       });
       return req;
     },
+    add(value) {
+      const req = request();
+      queueMicrotask(() => {
+        if (hooks.quota) { req.error = {name: "QuotaExceededError"}; req.onerror && req.onerror(); return; }
+        if (Object.prototype.hasOwnProperty.call(data, value.id)) {
+          current.error = {name: "ConstraintError"}; current.abort(); return;
+        }
+        if (hooks.abort) return;
+        data[value.id] = value; req.result = value; req.onsuccess && req.onsuccess();
+      });
+      return req;
+    },
     delete(key) {
       const req = request();
       queueMicrotask(() => { if (hooks.quota || hooks.abort) return; delete data[key]; req.result = true; req.onsuccess && req.onsuccess(); });
@@ -246,10 +258,12 @@ function makeIdb(hooks = {}, seed = {}) {
       return req;
     },
   };
-  const transaction = () => {
+  const transaction = (names, mode, options) => {
     let aborted = false;
     const t = {error: null, oncomplete: null, onerror: null, onabort: null, objectStore: () => store,
+      commit() { calls.committed = (calls.committed || 0) + 1; },
       abort() { aborted = true; queueMicrotask(() => { t.onabort && t.onabort(); }); }};
+    calls.lastOptions = options;
     current = t;
     setTimeout(() => {
       if (aborted) return;
@@ -338,6 +352,32 @@ Object.assign(cases, {
     assert.equal(a.idb.records.c1.title, "renamed"); assert.ok(a.idb.records.c0, "the other record is not rewritten");
     await a.store.remove("c0");
     assert.ok(!("c0" in a.idb.records));
+  },
+  async store_restore_uses_add_and_reports_conflict() {
+    const a = mk({}, {c0: chat("c0", {title: "other tab"})});
+    await a.store.start();
+    assert.equal(await a.store.restore(chat("c0", {title: "stale"})), false, "an existing record is never overwritten");
+    assert.deepEqual(a.problems, ["conflict"]);
+    assert.equal(a.idb.records.c0.title, "other tab");
+    assert.equal(a.store.current && typeof a.store.current, "function");
+    assert.equal((await a.store.current("c0")).title, "other tab", "the conflicting record can be inspected");
+    assert.equal(await a.store.current("missing"), undefined);
+    assert.equal(await a.store.restore(chat("fresh")), true, "a deliberate Undo can add back its own record");
+    assert.equal(a.idb.records.fresh.id, "fresh");
+    assert.ok(a.idb.calls.committed > 0, "the whole write is queued before a reload");
+  },
+  async store_current_rejects_when_unavailable() {
+    const a = mk({});
+    await assert.rejects(() => a.store.current("c0"), /Unavailable/);
+  },
+  async store_strict_requests_durable_transaction() {
+    const a = mk({}, {c0: chat("c0")});
+    await a.store.start();
+    await a.store.all();
+    assert.equal(await a.store.put(chat("c0"), true), true);
+    assert.deepEqual(a.idb.calls.lastOptions, {durability: "strict"});
+    await a.store.put(chat("c0"));
+    assert.equal(a.idb.calls.lastOptions, undefined);
   },
   async store_private_mode_is_memory_only_and_says_so_once() {
     const a = mk({throws: true});

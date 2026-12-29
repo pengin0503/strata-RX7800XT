@@ -99,14 +99,14 @@ export function StatusLine({
       {tr(prefill && (prefill.kind === 'reading' || prefill.kind === 'queued') ? <div className="live-prefill" data-kind={prefill.kind} role="status">
         {prefill.kind === 'reading' ? <>
           <span className="live-prefill__label">{tr('Reading prompt')}{prefill.pct !== null ? ` ${prefill.pct}%` : ''}</span>
-          <span className="live-prefill__bar" aria-hidden="true"><i style={{ width: `${prefill.pct ?? 0}%` }}/></span>
+          <span className="live-prefill__bar" role="progressbar" aria-label={tr('Reading prompt')} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.max(0, Math.min(100, Math.round(prefill.pct ?? 0)))}><i aria-hidden="true" style={{ transform: `scaleX(${Math.max(0, Math.min(100, prefill.pct ?? 0)) / 100})` }}/></span>
           {prefill.done !== null && prefill.total !== null ? <span className="live-prefill__count">{Math.round(prefill.done).toLocaleString()} / {Math.round(prefill.total).toLocaleString()}</span> : null}
           {prefill.tokPerSec !== null ? <span className="live-prefill__speed">{Math.round(prefill.tokPerSec).toLocaleString()} tok/s</span> : null}
           {prefill.reused !== null && prefill.reused > 0 ? <span className="live-prefill__reused">{Math.round(prefill.reused).toLocaleString()} {tr('cached')}</span> : null}
         </> : <span className="live-prefill__label">{tr('Queued')}{prefill.waitingCount > 1 ? ` (${prefill.waitingCount})` : ''}</span>}
       </div> : null)}
       <span className="live-status__pulse" aria-hidden="true"><i/><i/></span>
-      <span className="live-status__verb" key={playful ? rotation : frame.code + String(frame.args?.target ?? '') + (stalled ? ':stalled' : '')} title={label}>{label}</span>
+      <span className="live-status__verb" role="status" aria-live="polite" key={playful ? rotation : frame.code + String(frame.args?.target ?? '') + (stalled ? ':stalled' : '')} title={label}>{label}</span>
       {shownTps && (frame.phase === 'thinking' || frame.phase === 'preparing' || frame.phase === 'answering' || enginePhase === 'prompt' || enginePhase === 'generating')
         ? <span className="live-status__speed">{shownTps.toFixed(1)} tok/s</span>
         : null}

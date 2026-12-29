@@ -3833,6 +3833,53 @@ void test_va_free_list_reuse() {
     reused.release();
 }
 
+// 45f. Opt-in step-exit GL2 flush suppression (default ON = full STEP_EXIT).
+void test_step_exit_gl2_flush_gate() {
+    KFD_CHECK(pm4::step_exit_gl2_flush_enabled(nullptr));
+    KFD_CHECK(pm4::step_exit_gl2_flush_enabled(""));
+    KFD_CHECK(pm4::step_exit_gl2_flush_enabled("0"));
+    KFD_CHECK(pm4::step_exit_gl2_flush_enabled("true"));
+    KFD_CHECK(!pm4::step_exit_gl2_flush_enabled("1"));
+
+    std::array<uint32_t, 16> ib_words{};
+    pm4::StaticIB ib{ib_words.data(), 0x4000ull, 8u, 16u};
+
+    // Default release keeps the full STEP_EXIT GL2 writeback + invalidate.
+    std::array<uint32_t, 64> default_ring_mem{};
+    volatile uint64_t default_wptr = 0, default_db = 0;
+    pm4::ComputeRing default_ring{default_ring_mem.data(), 63u, &default_wptr,
+                                  &default_db, 0ull};
+    default_ring.submit_release(0x300000000ull, 42u);
+    KFD_CHECK((default_ring_mem[1] & pm4::REL_GCR_GL2_WB) != 0u);
+    KFD_CHECK((default_ring_mem[1] & pm4::REL_GCR_GL2_INV) != 0u);
+    KFD_CHECK(default_ring.submit_skipping(ib, {}, 0x300000000ull, 43u));
+    KFD_CHECK((default_ring_mem[13] & pm4::REL_GCR_GL2_WB) != 0u);
+
+    // Opt-in release omits GL2 but keeps GLV/GL1 invalidate for shader coherence.
+    std::array<uint32_t, 64> skip_ring_mem{};
+    volatile uint64_t skip_wptr = 0, skip_db = 0;
+    pm4::ComputeRing skip_ring{skip_ring_mem.data(), 63u, &skip_wptr, &skip_db, 0ull};
+    skip_ring.submit_release(0x300000000ull, 42u, false, 0u, false);
+    KFD_CHECK((skip_ring_mem[1] & (pm4::REL_GCR_GL2_WB | pm4::REL_GCR_GL2_INV)) == 0u);
+    KFD_CHECK((skip_ring_mem[1] & (pm4::REL_GCR_GLV_INV | pm4::REL_GCR_GL1_INV)) ==
+              (pm4::REL_GCR_GLV_INV | pm4::REL_GCR_GL1_INV));
+    KFD_CHECK(skip_ring.submit_skipping(ib, {}, 0x300000000ull, 43u, nullptr, false));
+    KFD_CHECK(skip_ring_mem[8] == pm4::pkt3(pm4::OP_INDIRECT_BUFFER, 3u, 0x00u));
+    KFD_CHECK((skip_ring_mem[13] & (pm4::REL_GCR_GL2_WB | pm4::REL_GCR_GL2_INV)) == 0u);
+    KFD_CHECK(skip_ring_mem[13] & (pm4::REL_GCR_GLV_INV | pm4::REL_GCR_GL1_INV));
+
+    // Split-tap pair propagates each side's flush flag independently.
+    std::array<uint32_t, 64> pair_ring_mem{};
+    volatile uint64_t pair_wptr = 0, pair_db = 0;
+    pm4::ComputeRing pair_ring{pair_ring_mem.data(), 63u, &pair_wptr, &pair_db, 0ull};
+    KFD_CHECK(pair_ring.submit_ib_pair_step(ib, 0x300000000ull, 44u, false,
+                                            ib, 0x300000004ull, 45u, true));
+    KFD_CHECK((pair_ring_mem[5] & (pm4::REL_GCR_GL2_WB | pm4::REL_GCR_GL2_INV)) == 0u);
+    KFD_CHECK(pair_ring_mem[5] & (pm4::REL_GCR_GLV_INV | pm4::REL_GCR_GL1_INV));
+    KFD_CHECK((pair_ring_mem[17] & pm4::REL_GCR_GL2_WB) != 0u);
+    KFD_CHECK((pair_ring_mem[17] & pm4::REL_GCR_GL2_INV) != 0u);
+}
+
 // 46. Glimmer port 35: system-prefix ring checkpoint policy (default OFF).
 void test_port35_system_prefix_checkpoint() {
     constexpr int swa_win = 2048;
@@ -4767,6 +4814,7 @@ int main() {
     test_gguf_memory_load_path();
     test_skip_zero_alloc_policy();
     test_va_free_list_reuse();
+    test_step_exit_gl2_flush_gate();
     test_port35_system_prefix_checkpoint();
     test_rotg4_splitk_and_vocab_parallel_lm_head();
     test_port_upstream_11615_swa_tail_checkpoint();
@@ -4778,6 +4826,6 @@ int main() {
     test_repack_stream_slot_config();
     test_stage_copy_pool_reuse();
     test_stage_copy_rows();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (54/54, 0 HIP, 0 ROCr)\n";
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (55/55, 0 HIP, 0 ROCr)\n";
     return 0;
 }

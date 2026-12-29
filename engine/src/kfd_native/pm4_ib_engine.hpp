@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstdint>
 #include <span>
+#include <string_view>
 
 namespace strata::kfd::pm4 {
 
@@ -72,6 +73,14 @@ inline constexpr uint32_t REL_GCR_SEQ_FWD          = 1u << 22;
 inline constexpr uint32_t REL_GCR_STEP_EXIT        =
     REL_GCR_GLM_WB | REL_GCR_GLM_INV | REL_GCR_GLV_INV |
     REL_GCR_GL1_INV | REL_GCR_GL2_INV | REL_GCR_GL2_WB | REL_GCR_SEQ_FWD;
+
+// Default-ON compatibility gate. STRATA_KFD_SKIP_STEP_GL2_FLUSH=1 keeps the
+// 64 MiB MALL hot across compute steps by using the non-GL2 release variant
+// already used by the DFlash-2 ACE/draft queues. Standalone drains before
+// SDMA copies keep their full STEP_EXIT flush.
+[[nodiscard]] inline bool step_exit_gl2_flush_enabled(const char* setting) noexcept {
+    return !(setting != nullptr && std::string_view(setting) == "1");
+}
 
 // RELEASE_MEM Word 2
 inline constexpr uint32_t REL_DATA_32              = 1u;
@@ -270,7 +279,8 @@ public:
     // Validate before touching the ring so a rejected plan can run in full.
     [[nodiscard]] bool submit_skipping(const StaticIB& ib, std::span<const IbRange> omitted,
                                        uint64_t fence_va, uint32_t fence_val,
-                                       const StaticIB* prefix = nullptr) noexcept {
+                                       const StaticIB* prefix = nullptr,
+                                       bool flush_gl2 = true) noexcept {
         auto valid = [](const StaticIB& stream) {
             return stream.size_dw && stream.size_dw <= IB_SIZE_MASK && !(stream.size_dw & 7u);
         };
@@ -290,7 +300,7 @@ public:
             from = end;
         }
         append_ib(ib.gpu_va + 4ull * from, ib.size_dw - from);
-        submit_release(fence_va, fence_val);
+        submit_release(fence_va, fence_val, false, 0u, flush_gl2);
         return true;
     }
 

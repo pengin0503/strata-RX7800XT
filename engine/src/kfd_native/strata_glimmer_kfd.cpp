@@ -673,6 +673,8 @@ int main(int argc, char** argv) {
     const auto repack_stream_slot_bytes =
         repack_stream_slot_bytes_from_env(std::getenv("STRATA_KFD_REPACK_STREAM_MIB"));
     const bool zero_init = !skip_zero_alloc_enabled(std::getenv("STRATA_KFD_SKIP_ZERO_ALLOC"));
+    const bool step_exit_gl2_flush =
+        pm4::step_exit_gl2_flush_enabled(std::getenv("STRATA_KFD_SKIP_STEP_GL2_FLUSH"));
     bool disable_head_screen = false;
     int32_t hs_hot         = 16;
     uint32_t v16_sk_down   = 4u;
@@ -833,6 +835,7 @@ int main(int argc, char** argv) {
     (void)staging_copy_threads;
     (void)staging_slot_bytes;
     (void)repack_stream_slot_bytes;
+    (void)step_exit_gl2_flush;
     std::cerr << "[SKIP] Built without Linux KFD ioctl headers (CPU-only CI build)\n";
     return 0;
 #else
@@ -3935,12 +3938,13 @@ int main(int argc, char** argv) {
     };
     auto submit_store = [&](const pm4::StaticIB* prefix, const pm4::StaticIB& stream,
                             uint64_t done, uint32_t seq, std::span<const pm4::IbRange> skips = {}) {
-        if (skips.empty() || !cq_ring.submit_skipping(stream, skips, done, seq, prefix)) {
+        const bool flush_gl2 = step_exit_gl2_flush || bench_v16;
+        if (skips.empty() || !cq_ring.submit_skipping(stream, skips, done, seq, prefix, flush_gl2)) {
             if (!prefix) {
-                cq_ring.submit_ib_step(stream, done, seq);
+                cq_ring.submit_ib_step(stream, done, seq, false, 0u, flush_gl2);
                 return true;
             }
-            if (!cq_ring.submit_skipping(stream, {}, done, seq, prefix)) return false;
+            if (!cq_ring.submit_skipping(stream, {}, done, seq, prefix, flush_gl2)) return false;
         }
         if (prefix) ++kv2b_cold_blocks;
         return true;
@@ -4498,7 +4502,7 @@ int main(int argc, char** argv) {
                 if (!hetero_arm(verify_hetero_mode, verify_m, last ? L : (L - 1u), last ? verify_m : 0, 0)) return out;
                 if (!cq_ring.submit_ib_pair_step(
                     ib_pre, tap_fva, ++tap_seq, false,
-                    last ? ib_post : kv16_post, fence_va, ++step_seq, true)) {
+                    last ? ib_post : kv16_post, fence_va, ++step_seq, step_exit_gl2_flush)) {
                     std::cerr << "[FAIL] Prefill PM4 pair rejected at pos=" << pos << "\n";
                     return out;
                 }
@@ -4707,7 +4711,7 @@ int main(int argc, char** argv) {
                 if (!hetero_arm(verify_hetero_mode, verify_m, L, verify_m, 0)) return out;
                 if (!cq_ring.submit_ib_pair_step(
                     ib_pre, tap_fva, t_tap, /*flush_gl2_a=*/false,
-                    ib_post, fence_va, t_ver, /*flush_gl2_b=*/true)) {
+                    ib_post, fence_va, t_ver, /*flush_gl2_b=*/step_exit_gl2_flush)) {
                     std::cerr << "[FAIL] DFlash2 PM4 pair rejected at round=" << rounds << "\n";
                     return out;
                 }
@@ -5329,7 +5333,7 @@ int main(int argc, char** argv) {
                 if (!hetero_arm(verify_hetero_mode, verify_m, L, verify_m, 0)) return -1.0;
                 if (!cq_ring.submit_ib_pair_step(
                     ib_pre, tap_fva, t_tap, /*flush_gl2_a=*/false,
-                    ib_post, fence_va, t_ver, /*flush_gl2_b=*/true)) return -1.0;
+                    ib_post, fence_va, t_ver, /*flush_gl2_b=*/step_exit_gl2_flush)) return -1.0;
                 if (!spin_wait_gtt_seq(&slot->seq_verify_done, t_ver, 500'000'000u) ||
                     !hetero_wait(tree32_mode ? tree32_slot->argmax : slot->argmax, verify_m)) {
                     std::cerr << "[FAIL] Verify16 timeout (tap=" << slot->seq_tap_done

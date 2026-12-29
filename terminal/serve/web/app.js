@@ -36,6 +36,14 @@ function expertsInVramPct(eng, hw) {
 }
 
 // ------------------------------------------------------------------ toasts
+// ------------------------------------------------------------------ toasts
+// Inside chat the stack takes its own space between navigation and the transcript.
+function placeToasts() {
+  const stack = $("toasts"), scroll = $("chat-scroll");
+  if (!$("view-chat").hidden) {
+    if (stack.nextElementSibling !== scroll) scroll.before(stack);
+  } else if (stack.parentElement !== document.body) document.body.append(stack);
+}
 function toast(kind, title, text = "", ms = 3500, action = null) {
   const names = {info: "info", success: "check", warn: "warning", error: "error"};
   const el = document.createElement("div");
@@ -58,6 +66,7 @@ function toast(kind, title, text = "", ms = 3500, action = null) {
   close.setAttribute("aria-label", tr("close", "Close"));
   close.innerHTML = icon("x", "st-icon st-icon--sm");
   close.onclick = () => el.remove();
+  placeToasts();
   const stack = $("toasts");
   el.append(close);
   for (const prior of stack.children) {
@@ -143,6 +152,7 @@ function showTab(name) {
     b.tabIndex = b.dataset.tab === tab ? 0 : -1;
     $(b.getAttribute("aria-controls")).hidden = b.dataset.tab !== tab;
   }
+  placeToasts();
   connectExperts();
   if (location.hash.slice(1) !== tab) history.replaceState(null, "", location.pathname + location.search + (tab === "chat" ? "" : `#${tab}`));
   if (tab === "monitor") { loadMcp(); refreshMetrics(); }

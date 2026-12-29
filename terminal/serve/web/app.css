@@ -641,13 +641,12 @@ h2.card-title .st-icon { width: 18px; height: 18px; color: var(--st-ink-muted); 
 .st-toast { padding: 10px 12px; align-items: center; gap: 8px; flex-wrap: wrap; }
 .st-toast .st-btn--icon { margin-inline-start: auto; }
 .st-toast .t-text { max-height: 22vh; overflow-y: auto; }
-/* Keep recovery actions clear of the composer, including the file the user needs to remove. */
-body:has(#view-chat:not([hidden])) .st-toasts { top: calc(74px + env(safe-area-inset-top)); bottom: auto;
-  max-height: min(32%, 300px); }
-@media (max-width: 930px) {
-  body:has(#view-chat:not([hidden])) .st-toasts { top: calc(114px + env(safe-area-inset-top)); }
-}
-.short body .st-toasts, .short body:has(#view-chat:not([hidden])) .st-toasts { top: max(4px, env(safe-area-inset-top)); bottom: auto; }
+/* Keep chat notices in the conversation column and out of the way of navigation and drafts. */
+.chat-main > .st-toasts { position: static; align-self: flex-end; align-items: flex-end; flex: none;
+  margin-inline: 12px; max-height: min(24%, 260px); z-index: auto; overscroll-behavior: contain; }
+.chat-main > .st-toasts:not(:empty) { padding-block: 4px; pointer-events: auto; }
+.empty:has(> .st-toasts:not(:empty)) .chat-top { position: static; }
+.short body > .st-toasts { top: max(4px, env(safe-area-inset-top)); bottom: auto; }
 #chat-shade { z-index: 20; }
 @media (max-width: 1100px) {
   .st-tabs { gap: 2px; margin-inline-start: 0; }

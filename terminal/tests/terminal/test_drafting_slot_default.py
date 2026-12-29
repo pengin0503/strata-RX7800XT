@@ -212,6 +212,8 @@ class TheStart(unittest.TestCase):
         none = ["[strata] Drafting: none in parallel slots (one token per request and step); a single request still drafts"]
         self.assertEqual(self.lines(self.cfg(parallel=3)), none)
         self.assertEqual(self.lines(self.cfg(parallel=2), STRATA_BATCH_DF2="0"), none)
+        # #11670: a config's own "env" overrides the process environment in the serve slot-draft check
+        self.assertEqual(self.lines(self.cfg(parallel=2, env={"STRATA_BATCH_DF2": "0"})), none)
         # request slots whose slots carry MTP drafts (--batch-mtp, or STRATA_BATCH_MTP): the line that was always printed there stays, and it is true (the MTP drafts, DFlash2 is not the drafter)
         self.assertEqual(self.lines(self.cfg(parallel=3, args=[*self.args, "--batch-mtp"])), [old_slots])
         self.assertEqual(self.lines(self.cfg(parallel=3), STRATA_BATCH_MTP="1"), [old_slots])
@@ -342,6 +344,30 @@ class TheStart(unittest.TestCase):
                     mock.patch.object(drafting_cmd, "_split_expected", return_value=False):
                 want = drafting_cmd._inputs(a)
             self.assertEqual(want["blocked"], expect_blocked, parallel)
+
+
+class EnvOverrideHelpers(unittest.TestCase):
+    """#11670: the drafting slot checks read an explicit env mapping (the config's env over os.environ)."""
+
+    def test_env_parameter_on_drafting_helpers(self):
+        flag = ["--batch-mtp"]
+        for name in ("STRATA_PIPED_MTP", "STRATA_BATCH_MTP_SERIAL"):
+            self.assertFalse(drafting.batch_mtp_dropped(flag, 4, 4, env={name: "1"}), name)
+            self.assertFalse(drafting.batch_mtp_dropped(flag, 4, 4, env={name: 1}), (name, "int"))
+            self.assertTrue(drafting.batch_mtp_dropped(flag, 4, 4, env={name: "0"}), (name, "0"))
+        self.assertFalse(drafting.slots_draft_nothing([], 3, env={"STRATA_BATCH_MTP": "1"}))
+        self.assertTrue(drafting.slots_draft_nothing([], 3, env={"STRATA_BATCH_MTP": "0"}))
+        self.assertTrue(drafting.batch_mtp_dropped([], 4, 4, env={"STRATA_BATCH_MTP": "1"}))
+        self.assertFalse(drafting.batch_mtp_dropped([], 4, 4, env={"STRATA_BATCH_MTP": "1", "STRATA_PIPED_MTP": "1"}))
+        self.assertFalse(drafting.slot_drafts_run([], 2, env={"STRATA_BATCH_DF2": "0"}))
+        self.assertFalse(drafting.slot_drafts_run([], 2, env={"STRATA_BATCH_DF2": 0}))
+        self.assertTrue(drafting.slot_drafts_run([], 2, env={"STRATA_BATCH_DF2": "1"}))
+        self.assertFalse(rule(env={"STRATA_BATCH_MTP": "1"}))
+        self.assertFalse(rule(env={"STRATA_BATCH_DF2": "0"}))
+        self.assertTrue(rule(env={"STRATA_BATCH_DF2": "1"}))
+        with mock.patch.dict(os.environ, {"STRATA_PIPED_MTP": "1"}):
+            self.assertEqual(drafting.merged_env({"env": {"STRATA_PIPED_MTP": 0}})["STRATA_PIPED_MTP"], "0")
+            self.assertEqual(drafting.merged_env({"env": "not-a-dict"})["STRATA_PIPED_MTP"], "1")
 
 
 if __name__ == "__main__":

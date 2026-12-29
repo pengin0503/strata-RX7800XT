@@ -393,6 +393,37 @@ struct Api {
 
 std::atomic<uint64_t> g_vmm_live_bytes{0};
 
+// #9409: On Linux kernels < 7.3.8 with Resizable BAR, amdgpu/AMDKFD does not flush GPU UTCL2 TLB entries after
+// hipMemUnmap, so a subsequent remap at the same VA can fault on stale translations. Track unmaps process-wide
+// (KV unmaps and expert-cache remaps live on distinct VmmRange instances) and issue a 4 MiB hipMalloc + hipFree
+// TLB flush on the next successful hipMemSetAccess (STRATA_HIP_VMM_FLUSH=0 disables).
+std::atomic<bool> g_hip_vmm_tlb_dirty{false};
+bool hip_vmm_flush_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_HIP_VMM_FLUSH");
+        if (e != nullptr && e[0] != '\0') return e[0] != '0';
+#if defined(__linux__)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+void hip_vmm_note_unmap() { g_hip_vmm_tlb_dirty.store(true, std::memory_order_release); }
+void hip_vmm_flush_tlb_if_dirty() {
+    if (!hip_vmm_flush_enabled() || !g_hip_vmm_tlb_dirty.exchange(false, std::memory_order_acq_rel)) return;
+    void* flush_ptr = nullptr;
+    constexpr size_t kTlbFlushBytes = 4u << 20;
+    const hipError_t fe = hipMalloc(&flush_ptr, kTlbFlushBytes);
+    if (fe == hipSuccess && flush_ptr != nullptr) {
+        (void) hipFree(flush_ptr);
+    } else {
+        (void) hipGetLastError();
+        g_hip_vmm_tlb_dirty.store(true, std::memory_order_release);
+    }
+}
+
 bool vmm_env_disabled() {
     const char* off = std::getenv("STRATA_HIP_VMM");
     return off != nullptr && off[0] == '0' && off[1] == '\0';
@@ -611,6 +642,7 @@ void VmmRange::release() {
                             if (e1 != hipSuccess) fail("hipMemUnmap", e1);
                         }
                     }
+                    hip_vmm_note_unmap();
                     for (int64_t i = run_lo; i < run_hi; ++i) {
                         const VmmChunk h = h_[static_cast<size_t>(i)];
                         h_[static_cast<size_t>(i)] = 0;
@@ -665,6 +697,7 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
     if (!current_device(a, dev)) return false;
 
     if (access_dev_ == dev && access_bits_.all_set(lo, hi)) {
+        hip_vmm_flush_tlb_if_dirty();
         return true;
     }
 
@@ -677,8 +710,9 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
         access_dev_ = dev;
     }
 
+    bool ok = true;
     if (access_dev_ == dev) {
-        return access_bits_.for_each_unset_run(lo, hi, [&](int64_t run_lo, int64_t run_hi) -> bool {
+        ok = access_bits_.for_each_unset_run(lo, hi, [&](int64_t run_lo, int64_t run_hi) -> bool {
             // #10938: map_one() maps each granule individually via hipMemMap; set RW access
             // per granule on ROCm/HIP so every newly mapped chunk updates its GPU page-table permissions.
             for (int64_t i = run_lo; i < run_hi; ++i) {
@@ -693,18 +727,20 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
             }
             return true;
         });
-    }
-
-    for (int64_t i = lo; i < hi; ++i) {
-        const hipError_t e = hipMemSetAccess(
-            (void*) (uintptr_t) (base_ + (uint64_t) i * gran),
-            (size_t) gran, &d, 1);
-        if (e != hipSuccess) {
-            fail("hipMemSetAccess", e);
-            return false;
+    } else {
+        for (int64_t i = lo; i < hi; ++i) {
+            const hipError_t e = hipMemSetAccess(
+                (void*) (uintptr_t) (base_ + (uint64_t) i * gran),
+                (size_t) gran, &d, 1);
+            if (e != hipSuccess) {
+                fail("hipMemSetAccess", e);
+                ok = false;
+                break;
+            }
         }
     }
-    return true;
+    if (ok) hip_vmm_flush_tlb_if_dirty();
+    return ok;
 }
 
 bool VmmRange::commit_run(int64_t lo, int64_t hi) {
@@ -729,6 +765,7 @@ VmmChunk VmmRange::unmap(int64_t i) {
     h_[(size_t) i] = 0;
     access_bits_.clear_bit(i);
     if (mapped_count_ > 0) --mapped_count_;
+    hip_vmm_note_unmap();
     return h;
 }
 
@@ -745,6 +782,7 @@ bool VmmRange::unmap_contiguous_va(int64_t lo, int64_t hi) {
         (void) hipGetLastError();
         return false;
     }
+    hip_vmm_note_unmap();
     return true;
 }
 

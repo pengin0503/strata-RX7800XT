@@ -16,6 +16,10 @@ import { ownFilesVision } from '../lib/own-files-vision';
 import { GlimmerLocalCard, LoadFailure, useLocalStatus, type LocalChoice } from './GlimmerLocalCard';
 
 import { cleanDisplayName, customTarget, suggestedDisplayName } from '../lib/custom-models';
+import { guiFailureText } from '../lib/plain-errors';
+
+const LOCAL_FAILURE_FALLBACK = 'The operation could not finish. Check the engine connection and try again.';
+const localFailureText = (raw: unknown) => guiFailureText(raw, tr(LOCAL_FAILURE_FALLBACK));
 
 /** `custom`: the files are not a build Strata publishes (a fine-tune, a merge, another maker's quantization) but have the layout of a model its engines run: they are used in place under a name the person chooses. */
 interface Preview { path: string; preview: { model_dir?: string; file_kind?: 'gguf' | 'strata' | 'mix'; plain_issues?: string[]; already_set_up?: { data_dir?: string | null; pack?: string | null } | null; file_count: number; total_bytes: number; file_set_status: string; issues: string[]; messages?: string[]; projectors?: { name: string; status: string; pinned: boolean; plain: string }[]; reads_pictures?: boolean; candidate_selection: { family: string; model: string; custom?: boolean; launch_only?: boolean; suggested_label?: string; family_title?: string; base_family?: string; base_model?: string } | null } }
@@ -543,8 +547,8 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
      </> : <>
       <LoadFailure detail={[...new Set([...previewIssues, ...(checked.preview?.messages ?? [])])].join('\n') || checked.path}/>
      </>)}</section> : null)}
-    {active ? <NativeProgress job={active}/> : job?.state === 'error' ? <LoadFailure detail={[job.error ?? job.summary, job.details].join('\n')}/> : job?.state === 'done' ? <p className="small" role="status"><Icon name="check" size={15}/> {tr(job.summary)}</p> : null}
-    {error && <LoadFailure detail={error}/>}
+    {active ? <NativeProgress job={active}/> : job?.state === 'error' ? <div className="local-failure-alert"><p className="small inline-error" role="alert">{localFailureText(job.error ?? job.summary ?? '')}</p><LoadFailure detail={[job.error ?? job.summary, job.details].filter(Boolean).join('\n')}/></div> : job?.state === 'done' ? <p className="small" role="status"><Icon name="check" size={15}/> {tr(job.summary)}</p> : null}
+    {error ? <div className="local-failure-alert"><p className="small inline-error" role="alert">{localFailureText(error)}</p><LoadFailure detail={error}/></div> : null}
     <details className="st-card local-panel"><summary>このコンピューター　{ramGb} GB RAM</summary>
 {combinedVramGb ? <p className="small"><strong>異種 2GPU 合計 VRAM: {combinedVramGb} GB</strong></p> : null}{tr(gpus.length ? gpus.map(g => <p className="small" key={g.index}>{tr(g.name)} · {tr(typeof g.vram_gb === 'number' && Number.isFinite(g.vram_gb) ? g.vram_gb : '—')}{tr(" GB")}</p>) : null)}
     </details>

@@ -3683,6 +3683,8 @@ void test_gguf_memory_load_path() {
               file_summary.tensors[0].data_offset == mem_summary.tensors[0].data_offset &&
               file_summary.tensors[0].ggml_type == mem_summary.tensors[0].ggml_type &&
               file_summary.tensors[0].dims == mem_summary.tensors[0].dims);
+    KFD_CHECK(file_summary.tokenizer_token_count == tokens.size() &&
+              mem_summary.tokenizer_token_count == tokens.size());
     KFD_CHECK(!strata::glimmer::gguf_fast_skip_enabled(nullptr));
     KFD_CHECK(!strata::glimmer::gguf_fast_skip_enabled(""));
     KFD_CHECK(!strata::glimmer::gguf_fast_skip_enabled("0"));
@@ -3697,6 +3699,7 @@ void test_gguf_memory_load_path() {
     KFD_CHECK(fast_summary.tensor_data_offset == file_summary.tensor_data_offset &&
               fast_summary.architecture == file_summary.architecture);
     KFD_CHECK(fast_summary.tensors.size() == file_summary.tensors.size());
+    KFD_CHECK(fast_summary.tokenizer_token_count == file_summary.tokenizer_token_count);
     for (size_t i = 0; i < fast_summary.tensors.size(); ++i) {
         KFD_CHECK(fast_summary.tensors[i].name == file_summary.tensors[i].name &&
                   fast_summary.tensors[i].data_offset == file_summary.tensors[i].data_offset &&
@@ -3763,6 +3766,34 @@ void test_gguf_memory_load_path() {
     KFD_CHECK(tok_mem_flat.encode("hello the world <|eot|>", id_mf, true));
     KFD_CHECK(id_ff == id_f && id_mf == id_m);
     KFD_CHECK(tok_file_flat.decode(id_ff, true) == tok_file.decode(id_f, true));
+
+    // Opt-in background tokenizer loader publishes only through join() and
+    // matches the synchronous tokenizer output.
+    KFD_CHECK(!overlap_tokenizer_load_enabled(nullptr));
+    KFD_CHECK(!overlap_tokenizer_load_enabled(""));
+    KFD_CHECK(!overlap_tokenizer_load_enabled("0"));
+    KFD_CHECK(!overlap_tokenizer_load_enabled("true"));
+    KFD_CHECK(overlap_tokenizer_load_enabled("1"));
+    {
+        AsyncGgufTokenizerLoader loader;
+        KFD_CHECK(loader.start(tmp.string(), tlim));
+        GlimmerBpeTokenizer tok_async;
+        std::string async_err;
+        KFD_CHECK(loader.join(tok_async, &async_err));
+        KFD_CHECK(!loader.joinable());
+        KFD_CHECK(tok_async.vocab_size() == tok_file.vocab_size());
+        std::vector<int32_t> id_a;
+        KFD_CHECK(tok_async.encode("hello the world <|eot|>", id_a, true));
+        KFD_CHECK(id_a == id_f);
+    }
+    {
+        AsyncGgufTokenizerLoader loader;
+        KFD_CHECK(loader.start(tmp.string() + ".missing", tlim));
+        GlimmerBpeTokenizer tok_bad;
+        std::string async_err;
+        KFD_CHECK(!loader.join(tok_bad, &async_err));
+        KFD_CHECK(!async_err.empty());
+    }
 }
 
 // 44b. Opt-in flat tokenizer vocabulary hash (default OFF).

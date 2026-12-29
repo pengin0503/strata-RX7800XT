@@ -36,6 +36,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -102,6 +103,13 @@ struct TokenizerLimits {
 // Default-OFF load-time optimization: build the vocabulary lookup with a flat
 // open-addressing table instead of std::unordered_map node allocations.
 [[nodiscard]] inline bool flat_vocab_hash_enabled(const char* setting) noexcept {
+  return setting != nullptr && std::string_view(setting) == "1";
+}
+
+// Default-OFF load-time overlap: parse the tokenizer on a worker thread while
+// the KFD runtime loads kernels and weights. The caller joins before any
+// tokenizer access.
+[[nodiscard]] inline bool overlap_tokenizer_load_enabled(const char* setting) noexcept {
   return setting != nullptr && std::string_view(setting) == "1";
 }
 
@@ -957,6 +965,59 @@ class GlimmerBpeTokenizer {
   std::vector<MergeRule> rules_;
   std::unordered_map<uint64_t, uint32_t> merge_ranks_;
   std::array<std::vector<std::pair<std::string, int32_t>>, 256> special_buckets_{};
+};
+
+// Starts GlimmerBpeTokenizer::load_from_gguf_file on a worker thread. The
+// loaded tokenizer is published only by join(); errors are returned from
+// join() instead of escaping the worker.
+class AsyncGgufTokenizerLoader {
+ public:
+  AsyncGgufTokenizerLoader() = default;
+  ~AsyncGgufTokenizerLoader() { if (worker_.joinable()) worker_.join(); }
+
+  AsyncGgufTokenizerLoader(const AsyncGgufTokenizerLoader&) = delete;
+  AsyncGgufTokenizerLoader& operator=(const AsyncGgufTokenizerLoader&) = delete;
+
+  [[nodiscard]] bool start(const std::string& path, const TokenizerLimits& limits) {
+    if (worker_.joinable()) worker_.join();
+    tok_ = GlimmerBpeTokenizer{};
+    path_ = path;
+    limits_ = limits;
+    err_.clear();
+    loaded_ = false;
+    try {
+      worker_ = std::jthread([this]() {
+        try {
+          loaded_ = tok_.load_from_gguf_file(path_, limits_, &err_);
+        } catch (...) {
+          loaded_ = false;
+          err_ = "tokenizer load exception";
+        }
+      });
+    } catch (...) {
+      loaded_ = false;
+      err_ = "tokenizer thread start failed";
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool join(GlimmerBpeTokenizer& out, std::string* err = nullptr) {
+    if (worker_.joinable()) worker_.join();
+    if (err && !loaded_) *err = err_;
+    if (loaded_) out = std::move(tok_);
+    return loaded_;
+  }
+
+  [[nodiscard]] bool joinable() const noexcept { return worker_.joinable(); }
+
+ private:
+  GlimmerBpeTokenizer tok_;
+  TokenizerLimits limits_{};
+  std::string path_;
+  std::string err_;
+  bool loaded_{false};
+  std::jthread worker_;
 };
 
 }  // namespace strata::glimmer::tokenizer

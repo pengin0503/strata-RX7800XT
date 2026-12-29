@@ -206,6 +206,7 @@ struct GlimmerGgufSummary {
   std::string model_name;
   std::string base_model_name;
   std::string tokenizer_pre;
+  uint64_t tokenizer_token_count = 0ULL;
   uint32_t dflash_context_length = 0;
   bool is_muse_glimmer = false;
   bool is_dflash_drafter = false;
@@ -292,6 +293,13 @@ struct GlimmerGgufSummary {
       if (!cursor.read_string(out.base_model_name, true, &err)) return false;
     } else if (key == GgufKeys::kTokenizerPre && vtype == strata::common::GgufValueType::String) {
       if (!cursor.read_string(out.tokenizer_pre, true, &err)) return false;
+    } else if (key == "tokenizer.ggml.tokens" &&
+               vtype == strata::common::GgufValueType::Array) {
+      uint32_t elem_type = 0U;
+      uint64_t count = 0ULL;
+      if (!cursor.read_array_header(elem_type, count, &err)) return false;
+      out.tokenizer_token_count = count;
+      if (!cursor.skip_array_elements(elem_type, count, 0U, &err)) return false;
     } else if (key == GgufKeys::kDFlashContextLength) {
       if (!read_u32_or_u64(out.dflash_context_length)) return false;
     } else if (key == GgufKeys::kGeneralAlignment &&

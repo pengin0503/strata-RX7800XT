@@ -903,6 +903,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Default-OFF load-time overlap: parse the tokenizer from its GGUF file on
+    // a worker thread while the KFD driver, HSACO images and target weights
+    // load. Only multi-request runs without --fit-batch-kv can defer tokenizer
+    // use past the weight upload; other modes join immediately after weights.
+    tokenizer::AsyncGgufTokenizerLoader async_tokenizer;
+    bool async_tokenizer_pending = false;
+    if (tokenizer::overlap_tokenizer_load_enabled(std::getenv("STRATA_KFD_OVERLAP_TOKENIZER")) &&
+        multi_req_mode && !fit_batch_kv && !enable_gguf_mmap_parse) {
+        tokenizer::TokenizerLimits tlim{};
+        tlim.max_vocab_size = 512000u;
+        tlim.max_merges = 1048576u;
+        async_tokenizer_pending = async_tokenizer.start(model_path, tlim);
+        if (async_tokenizer_pending) {
+            std::cout << "[KFD] Tokenizer load overlapped with startup\n";
+        }
+    }
+
     // 1. Open RX 7800 XT directly via /dev/kfd (0 HIP, 0 ROCr)
     auto drv_res = KfdDriver::open();
     if (!drv_res) {
@@ -1129,21 +1146,54 @@ int main(int argc, char** argv) {
     }
 
     tokenizer::GlimmerBpeTokenizer tok;
-    tokenizer::TokenizerLimits tlim{};
-    tlim.max_vocab_size = 512000u;
-    tlim.max_merges     = 1048576u;
-    const bool tok_loaded = enable_gguf_mmap_parse
-        ? tok.load_from_gguf_bytes(wmap.file.bytes(), tlim, &err)
-        : tok.load_from_gguf_file(model_path, tlim, &err);
-    if (!tok_loaded) {
-        std::cerr << "[FAIL] tokenizer load: " << err << "\n";
-        return 1;
-    }
-
-    // load_from_vocab resets the splitter. Apply the target's pre-tokenizer
-    // before encoding any CLI, batch or server request.
     const bool llama4_split = wmap.summary.tokenizer_pre == "llama4";
-    tok.enable_llama4_split(llama4_split);
+    if (!async_tokenizer_pending) {
+        tokenizer::TokenizerLimits tlim{};
+        tlim.max_vocab_size = 512000u;
+        tlim.max_merges     = 1048576u;
+        std::string tok_err;
+        const bool tok_loaded = enable_gguf_mmap_parse
+            ? tok.load_from_gguf_bytes(wmap.file.bytes(), tlim, &tok_err)
+            : tok.load_from_gguf_file(model_path, tlim, &tok_err);
+        if (!tok_loaded) {
+            std::cerr << "[FAIL] tokenizer load: " << tok_err << "\n";
+            return 1;
+        }
+        // load_from_vocab resets the splitter. Apply the target's pre-tokenizer
+        // before encoding any CLI, batch or server request.
+        tok.enable_llama4_split(llama4_split);
+    }
+    int32_t precomputed_V = 0;
+    bool meta_v_used = false;
+    if (async_tokenizer_pending) {
+        const uint64_t meta_v = wmap.summary.tokenizer_token_count;
+        if (meta_v > 0ULL &&
+            meta_v <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+            precomputed_V = static_cast<int32_t>(meta_v);
+            meta_v_used = true;
+        }
+    }
+    auto finish_async_tokenizer = [&]() -> bool {
+        if (!async_tokenizer_pending) return true;
+        async_tokenizer_pending = false;
+        std::string tok_err;
+        if (!async_tokenizer.join(tok, &tok_err)) {
+            std::cerr << "[FAIL] tokenizer load: " << tok_err << "\n";
+            return false;
+        }
+        if (meta_v_used && static_cast<size_t>(precomputed_V) != tok.vocab_size()) {
+            std::cerr << "[FAIL] tokenizer vocab size mismatch: metadata="
+                      << precomputed_V << " loaded=" << tok.vocab_size() << "\n";
+            return false;
+        }
+        tok.enable_llama4_split(llama4_split);
+        return true;
+    };
+    if (async_tokenizer_pending && !meta_v_used) {
+        if (!finish_async_tokenizer()) return 1;
+    }
+    const int32_t V = async_tokenizer_pending
+        ? precomputed_V : static_cast<int32_t>(tok.vocab_size());
 
     std::ifstream batch_file;
     BatchInput batch(batch_file, static_cast<size_t>(ctx_len), dflash2_on && !tree_mode,
@@ -1248,13 +1298,12 @@ int main(int argc, char** argv) {
     }
     const auto* t_out_w = wmap.find("output.weight");
     if (!t_out_w || t_out_w->ggml_type != mckp::GgmlType::kQ6_K ||
-        !valid_vocab_layout(embd_tv->dims, t_out_w->dims, tok.vocab_size(), dflash2_on)) {
+        !valid_vocab_layout(embd_tv->dims, t_out_w->dims, static_cast<size_t>(V), dflash2_on)) {
         std::cerr << "[FAIL] Expected matching token_embd.weight and Q6_K output.weight "
-                  << "with hidden=" << H << ", vocab=" << tok.vocab_size()
+                  << "with hidden=" << H << ", vocab=" << V
                   << " and addressable Glimmer special tokens\n";
         return 1;
     }
-    const int32_t V = static_cast<int32_t>(tok.vocab_size());
     const uint32_t L = GlimmerConfig::kNumLayers;
     const float eps_pre  = GlimmerConfig::kPreNormEps;
     const float eps_post = GlimmerConfig::kPostNormEps;
@@ -2224,6 +2273,7 @@ int main(int argc, char** argv) {
               << " packets=" << sdma_snap.copy_packets
               << " stalls=" << sdma_snap.ring_stalls
               << " peak_staging=" << (sdma_snap.peak_staging_bytes >> 20) << " MiB\n";
+    if (!finish_async_tokenizer()) return 1;
 
     // Neither target nor draft weight repacking uses the target KV addresses.
     // Allocate both caches after releasing kRepackBytes, before any attention

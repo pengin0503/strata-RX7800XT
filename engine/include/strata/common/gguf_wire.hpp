@@ -423,6 +423,46 @@ class GgufCursor {
     return true;
   }
 
+  bool read_array_header(uint32_t& elem_type, uint64_t& count,
+                         std::string* err = nullptr) {
+    if (!read_u32(elem_type, err) || !read_u64(count, err)) return false;
+    if (!is_valid_gguf_value_type(elem_type)) {
+      if (err) *err = "unknown GGUF array element value type";
+      return false;
+    }
+    if (count > limits_.max_array_elements) {
+      if (err) *err = "GGUF array element count exceeds safety bound";
+      return false;
+    }
+    return true;
+  }
+
+  bool skip_array_elements(uint32_t elem_type, uint64_t count,
+                           uint32_t depth = 0U,
+                           std::string* err = nullptr) {
+    if (const uint64_t fixed_elem = gguf_fixed_scalar_bytes(elem_type);
+        fixed_elem > 0ULL) {
+      uint64_t skip_n = 0ULL;
+      if (!checked_mul_u64(count, fixed_elem, skip_n)) {
+        if (err) *err = "GGUF array payload byte size overflow";
+        return false;
+      }
+      return skip_bytes(skip_n, err);
+    }
+    const uint64_t min_elem_bytes =
+        min_bytes_for_gguf_value_type(static_cast<GgufValueType>(elem_type));
+    uint64_t min_total_bytes = 0ULL;
+    if (!checked_mul_u64(count, min_elem_bytes, min_total_bytes) ||
+        min_total_bytes > remaining()) {
+      if (err) *err = "GGUF array payload exceeds remaining file bytes";
+      return false;
+    }
+    for (uint64_t i = 0ULL; i < count; ++i) {
+      if (!skip_value(elem_type, depth + 1U, err)) return false;
+    }
+    return true;
+  }
+
   bool skip_value(uint32_t vtype,
                   uint32_t depth = 0U,
                   std::string* err = nullptr) {
@@ -445,36 +485,8 @@ class GgufCursor {
     if (vtype == static_cast<uint32_t>(GgufValueType::Array)) {
       uint32_t elem_type = 0U;
       uint64_t count = 0ULL;
-      if (!read_u32(elem_type, err) || !read_u64(count, err)) return false;
-      if (!is_valid_gguf_value_type(elem_type)) {
-        if (err) *err = "unknown GGUF array element value type";
-        return false;
-      }
-      if (count > limits_.max_array_elements) {
-        if (err) *err = "GGUF array element count exceeds safety bound";
-        return false;
-      }
-      if (const uint64_t fixed_elem = gguf_fixed_scalar_bytes(elem_type);
-          fixed_elem > 0ULL) {
-        uint64_t skip_n = 0ULL;
-        if (!checked_mul_u64(count, fixed_elem, skip_n)) {
-          if (err) *err = "GGUF array payload byte size overflow";
-          return false;
-        }
-        return skip_bytes(skip_n, err);
-      }
-      const uint64_t min_elem_bytes =
-          min_bytes_for_gguf_value_type(static_cast<GgufValueType>(elem_type));
-      uint64_t min_total_bytes = 0ULL;
-      if (!checked_mul_u64(count, min_elem_bytes, min_total_bytes) ||
-          min_total_bytes > remaining()) {
-        if (err) *err = "GGUF array payload exceeds remaining file bytes";
-        return false;
-      }
-      for (uint64_t i = 0ULL; i < count; ++i) {
-        if (!skip_value(elem_type, depth + 1U, err)) return false;
-      }
-      return true;
+      if (!read_array_header(elem_type, count, err)) return false;
+      return skip_array_elements(elem_type, count, depth, err);
     }
     if (err) *err = "unknown GGUF value type";
     return false;

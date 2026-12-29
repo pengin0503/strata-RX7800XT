@@ -56,14 +56,22 @@ export function launchFailureMessage(detail: string, engine?: string) {
     return 'Glimmer の実行ファイルまたはカーネルがありません。ビルドと配置を確認してください。';
   if (/DFlash-2 model missing/i.test(detail))
     return 'ドラフトモデルがありません。別のドラフトモデルを選ぶか、DFlash-2 をオフにしてください。';
+  if (/LoRA adapters are unavailable on KFD/i.test(detail))
+    return 'この KFD エンジンでは LoRA を使えません。LoRA を外すか、別のエンジンを選んでください。';
+  if (/KV 圧縮には Glimmer KFD と 256K 以下のコンテキストが必要/i.test(detail))
+    return 'KV 圧縮を使うには Glimmer KFD と 256K 以下のコンテキストが必要です。コンテキスト長を短くするか、KV 圧縮をオフにしてください。';
+  if (/STRATA_KFD_CHAT_CACHE_MIB must be an integer/i.test(detail))
+    return '会話キャッシュの設定値が正しくありません。環境変数 STRATA_KFD_CHAT_CACHE_MIB を 0〜1024 の整数にしてください。';
   if (/Swift の起動に必要|pack が一致しません/.test(detail))
     return 'Swift のファイル構成が一致しません。詳細にあるファイルとモデルの組み合わせを確認してください。';
   if (/EACCES|permission denied/i.test(detail))
     return 'ファイルにアクセスできません。モデルと推論エンジンのアクセス権を確認してください。';
-  if (/out of memory|VRAM alloc failed|exceeds .*VRAM cap|insufficient (?:vram|memory)|(?:vram|memory).*(?:不足|exceeded)|failed to allocate|hipErrorOutOfMemory/i.test(detail))
+  if (/out of memory|VRAM alloc failed|exceeds .*VRAM cap|insufficient (?:vram|memory)|(?:vram|memory).*(?:不足|exceeded)|failed to allocate|hipErrorOutOfMemory|exited \((?:137|SIGKILL)\)/i.test(detail))
     return 'メモリが不足しています。' + (engine === 'swift'
       ? 'GPU を使う他のアプリを閉じるか、DFlash-2 をオフにしてください。'
       : 'コンテキスト長を短くするか、より小さいモデルを選んでください。');
+  if (/モデルの状態が変わりました|モデルが切り替わりました|この読み込みはすでに終了しています|Local model startup was superseded/i.test(detail))
+    return '読み込みの途中で状態が変わりました。現在の状態を確認して、もう一度お試しください。';
   if (/timed out|timeout/i.test(detail))
     return '起動がタイムアウトしました。GPU の空き容量と他のモデルの稼働状況を確認してください。';
   if (/EADDRINUSE|address already in use/i.test(detail))

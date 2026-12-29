@@ -4293,6 +4293,23 @@ void test_stream_repack_planner() {
     KFD_CHECK(repack_chunk_count(16u * 100u, 16u, 16u * 100u) == 1u);
     KFD_CHECK(repack_chunk_count(0u, 16u, kRepackStreamSlotBytes) == 0u);
 
+    // Hetero 2-GPU ffn_down AMD column slice: strided source rows, contiguous
+    // row_bytes per chunk in the stream slot.
+    {
+        constexpr uint32_t Hh = strata::glimmer::GlimmerConfig::kHiddenSize;
+        constexpr uint64_t amd_row_bytes = 40ull * 144ull; // Q4_K AMD slice of 40 blocks
+        constexpr uint64_t amd_bytes = amd_row_bytes * Hh;
+        const uint32_t b = repack_batch_rows_cap(amd_bytes, Hh, kRepackStreamSlotBytes);
+        KFD_CHECK(b >= 16u && (b % 16u) == 0u);
+        KFD_CHECK(static_cast<uint64_t>(b) * amd_row_bytes <= kRepackStreamSlotBytes);
+        uint32_t rem = Hh;
+        while (rem > 0u) {
+            const uint32_t rows = std::min<uint32_t>(b, rem);
+            KFD_CHECK(rows % 16u == 0u);
+            rem -= rows;
+        }
+    }
+
     // DFlash-2 drafter shapes hit the same stream repack callback.
     constexpr uint32_t H = strata::glimmer::GlimmerConfig::kHiddenSize;
     for (uint64_t block_bytes : {144ull, 272ull}) {

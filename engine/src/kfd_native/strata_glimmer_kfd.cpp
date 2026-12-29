@@ -1387,13 +1387,14 @@ int main(int argc, char** argv) {
     // stream each repacked matrix through two small VRAM slots and let the
     // tile-SOA kernel write the final slab directly. This removes the initial
     // final-slab upload and the temporary-to-slab SDMA copy-back, and overlaps
-    // the next chunk upload with the previous repack kernel. Restricted to the
-    // single-GPU target + output-head path so hetero and skip-repack keep their
-    // existing layout and ordering.
-    const bool stream_repack = enable_stream_repack && !hetero_on && !skip_repack;
+    // the next chunk upload with the previous repack kernel. Covers the AMD
+    // target layers, the AMD output-head slice and DFlash-2 drafter; NV FFN
+    // uploads still use the hetero CUDA path, and --skip-repack keeps its
+    // exact existing behavior.
+    const bool stream_repack = enable_stream_repack && !skip_repack;
     if (enable_stream_repack && !stream_repack) {
-        std::cerr << "[WARN] STRATA_KFD_STREAM_REPACK=1 requires single-GPU target repack"
-                  << " (not hetero and not --skip-repack); using the default load path\n";
+        std::cerr << "[WARN] STRATA_KFD_STREAM_REPACK=1 not used with --skip-repack;"
+                  << " using the default load path\n";
     }
     uint32_t rp_seq = slot->seq_verify_done;
     auto repack_kernel_for = [&](uint32_t qt) -> const elf::ResolvedKernel* {
@@ -1457,13 +1458,16 @@ int main(int argc, char** argv) {
         return stream_wait_slot(0u) && stream_wait_slot(1u);
     };
     auto stream_repack_upload = [&](const uint8_t* src, uint64_t dst_va, uint32_t qt,
-                                    uint64_t bytes, int32_t N, int32_t K) -> bool {
+                                    uint64_t bytes, int32_t N, int32_t K,
+                                    uint64_t src_stride = 0) -> bool {
         const auto* rk = repack_kernel_for(qt);
         if (!rk || N <= 0 || K <= 0 || (K & 255) || (N & 15) || !bytes || bytes % static_cast<uint64_t>(N)) {
             return false;
         }
         const uint32_t nb = static_cast<uint32_t>(K / 256);
         const uint64_t row_bytes = bytes / static_cast<uint64_t>(N);
+        const uint64_t stride = src_stride ? src_stride : row_bytes;
+        if (stride < row_bytes) return false;
         const uint32_t batch = repack_batch_rows_cap(bytes, static_cast<uint32_t>(N),
                                                      kRepackStreamSlotBytes);
         if (!batch || (batch & 15u)) return false;
@@ -1476,11 +1480,19 @@ int main(int argc, char** argv) {
             const uint64_t tmp_va = stream_tmp.gpu_va +
                 static_cast<uint64_t>(s) * kRepackStreamSlotBytes;
             const uint64_t nbytes = static_cast<uint64_t>(rows) * row_bytes;
-            if (!staging.upload_tensor(src + static_cast<uint64_t>(row) * row_bytes,
-                                       tmp_va, nbytes) ||
-                !staging.flush_all()) {
-                return false;
+            const uint8_t* chunk_src = src + static_cast<uint64_t>(row) * stride;
+            if (stride == row_bytes) {
+                if (!staging.upload_tensor(chunk_src, tmp_va, nbytes)) return false;
+            } else {
+                for (int32_t r = 0; r < rows; ++r) {
+                    if (!staging.upload_tensor(
+                            chunk_src + static_cast<uint64_t>(r) * stride,
+                            tmp_va + static_cast<uint64_t>(r) * row_bytes, row_bytes)) {
+                        return false;
+                    }
+                }
             }
+            if (!staging.flush_all()) return false;
             auto& ib = stream_ib_slots[s];
             ib.size_dw = 0u;
             ib.emit_intra_chain_barrier();
@@ -1501,9 +1513,10 @@ int main(int argc, char** argv) {
         return true;
     };
     auto upload_tensor_or_repack = [&](const uint8_t* src, uint64_t dst_va, uint64_t bytes,
-                                       uint32_t qt, int32_t N, int32_t K) -> bool {
+                                       uint32_t qt, int32_t N, int32_t K,
+                                       uint64_t src_stride = 0) -> bool {
         if (stream_repack && repack_kernel_for(qt)) {
-            return stream_repack_upload(src, dst_va, qt, bytes, N, K);
+            return stream_repack_upload(src, dst_va, qt, bytes, N, K, src_stride);
         }
         return staging.upload_tensor(src, dst_va, bytes);
     };
@@ -1596,9 +1609,13 @@ int main(int argc, char** argv) {
             if (!hetero_on) {
                 return upload_tensor_or_repack(fd_raw, dst, sz_fd_amd, qt_fd, H, I_amd);
             }
+            const uint64_t full_stride = t_fd->byte_size / static_cast<uint64_t>(H);
+            if (stream_repack && repack_kernel_for(qt_fd)) {
+                return stream_repack_upload(fd_raw, dst, qt_fd, sz_fd_amd, H, I_amd, full_stride);
+            }
             return hetero::upload_weight_rows(
                 [&](const uint8_t* src, uint64_t va, uint64_t n) { return staging.upload_tensor(src, va, n); },
-                fd_raw, dst, H, sz_fd_amd / H, t_fd->byte_size / H);
+                fd_raw, dst, H, sz_fd_amd / H, full_stride);
         };
         if (!copy_t(o_an, t_an) || !copy_t(o_pan, t_pan) || !copy_t(o_fn, t_fn) || !copy_t(o_pfn, t_pfn) ||
             !copy_t(o_qn, t_qn) || !copy_t(o_kn, t_kn) ||

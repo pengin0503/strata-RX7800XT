@@ -216,7 +216,8 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
 // `unbuffered` (Windows, experts_unbuffered): each chunk's 4 KiB-aligned window is read with FILE_FLAG_NO_BUFFERING into
 // an aligned buffer and scattered into the blobs - no copy through the file cache when the drive is read anyway.
 LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
-                            int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad) {
+                            int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad,
+                            bool drop_behind) {
     // where blob (l, e) goes in `dst`: packed (experts.bin) or the padded layout of pin by need
     auto dst_blob = [&lay, pad](int64_t l, int64_t e) -> uint64_t {
         return pad != nullptr ? pad->blob_off(l, e) : lay.blob_offset(l, e);
@@ -354,6 +355,13 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                     for (uint64_t k = 0; k < count; ++k) {
                         std::memcpy(dst + dst_blob(l, (int64_t) (e0 + k)) + at[r], buf.data() + k * per[r], (size_t) per[r]);
                     }
+#if defined(__linux__)
+                    // Q4-45 (#10221): drop clean file-cache pages behind buffered expert reads so they do not evict an
+                    // unlocked mapped PLE word table (or trigger kcompactd on integrated AMD GPUs).
+                    if (drop_behind) (void) strata::core::page_cache_drop::drop_range(fd, src + done, n);
+#else
+                    (void) drop_behind;
+#endif
                 }
 #if defined(__linux__)
                 if (unbuffered) {

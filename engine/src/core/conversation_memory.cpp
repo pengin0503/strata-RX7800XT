@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -102,6 +103,8 @@ ArenaCgroupRoom finalize_arena_room(uint64_t limit, uint64_t usage, uint64_t raw
 }
 
 std::atomic<uint64_t> g_locked_own_file_bytes{0};
+std::atomic<uint64_t> g_unlocked_ple_bytes{0};
+std::atomic<bool> g_unlocked_ple_lock_refused{false};
 std::atomic<uint64_t> g_memory_limit_bytes{0};
 
 #if !defined(_WIN32)
@@ -449,6 +452,22 @@ bool mem_credit_inactive_only(const char* env_value) {
     return env_value != nullptr && env_value[0] == '1';
 }
 
+bool mem_guard_subtract_ple(const char* env_value) {
+    if (env_value == nullptr || env_value[0] == '\0') return false;
+    return std::strcmp(env_value, "1") == 0 || std::strcmp(env_value, "true") == 0 || std::strcmp(env_value, "TRUE") == 0 ||
+           std::strcmp(env_value, "on") == 0 || std::strcmp(env_value, "ON") == 0 ||
+           std::strcmp(env_value, "yes") == 0 || std::strcmp(env_value, "YES") == 0;
+}
+
+bool mem_guard_subtract_ple_enabled() {
+    return mem_guard_subtract_ple(std::getenv("STRATA_MEM_GUARD_SUBTRACT_PLE"));
+}
+
+uint64_t adjust_available_for_unlocked_ple(uint64_t available, uint64_t unlocked_ple, bool subtract_enabled) {
+    if (!subtract_enabled || unlocked_ple == 0) return available;
+    return available > unlocked_ple ? available - unlocked_ple : 0;
+}
+
 uint64_t cache_credit_for_limit(const CacheCredit& credit, uint64_t limit, std::optional<uint64_t> mem_total,
                                 bool inactive_only, std::optional<uint64_t> own_mapped) {
     if (inactive_only || !mem_total || limit >= *mem_total || !own_mapped) return credit.inactive;
@@ -468,6 +487,19 @@ ArenaCgroupRoom arena_cgroup_room_v1(uint64_t limit, uint64_t usage, const std::
 
 void set_locked_own_file_bytes(uint64_t bytes) { g_locked_own_file_bytes.store(bytes, std::memory_order_relaxed); }
 uint64_t locked_own_file_bytes() { return g_locked_own_file_bytes.load(std::memory_order_relaxed); }
+
+void set_unlocked_ple_bytes(uint64_t bytes, bool lock_refused) {
+    g_unlocked_ple_lock_refused.store(lock_refused && bytes > 0, std::memory_order_release);
+    g_unlocked_ple_bytes.store(bytes, std::memory_order_release);
+}
+uint64_t unlocked_ple_bytes() { return g_unlocked_ple_bytes.load(std::memory_order_acquire); }
+bool unlocked_ple_lock_refused() { return g_unlocked_ple_lock_refused.load(std::memory_order_acquire); }
+
+bool mem_guard_subtract_ple_active() {
+    const char* env = std::getenv("STRATA_MEM_GUARD_SUBTRACT_PLE");
+    if (env != nullptr && env[0] != '\0') return mem_guard_subtract_ple(env);
+    return unlocked_ple_lock_refused();
+}
 
 std::optional<uint64_t> own_evictable_mapped_bytes(const std::string& status_text, uint64_t locked_file_bytes) {
     std::optional<uint64_t> rss;
@@ -535,6 +567,9 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
         available = sat_add(*available, arc);
         if (total && *available > *total) available = *total;
     }
+    // #11050 / Q4-45: Linux MemAvailable counts unlocked file-backed PLE pages as reclaimable; subtract before
+    // combining with cgroup limits (which already deduct own_evictable_mapped_bytes) so container room is never double-subtracted.
+    available = adjust_available_for_unlocked_ple(*available, unlocked_ple_bytes(), mem_guard_subtract_ple_active());
     CgroupScan cg;
     if (!scan_cgroups(paths, cg, scratch)) {
         // Without an operator cap the cgroup files are only an extra: the guard falls back to MemAvailable alone (what

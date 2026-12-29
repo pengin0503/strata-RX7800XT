@@ -68,7 +68,7 @@ __device__ __forceinline__ void moe_sync_lds() {
 
 // Wave s11p37: cache STRATA_MOE_DECOUPLED_K1 (0 dynamic toggles in tests).
 inline bool decoupled_skip_zero_enabled() {
-    static const bool s_on = []() {
+    const bool s_on = []() {
         const char* v = std::getenv("STRATA_MOE_DECOUPLED_K1");
         if (v == nullptr || v[0] == '\0') return false;
         char* end = nullptr;

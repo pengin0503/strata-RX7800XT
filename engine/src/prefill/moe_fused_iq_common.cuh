@@ -11,7 +11,7 @@ void ck(cudaError_t e, const char* what) {
 
 // STRATA_PF_SYNC_DEBUG=1 (a diagnostic, #7115): synchronize after each fused expert launch and print details on error.
 bool sync_debug() {
-    static const bool cached = []() noexcept {
+    const bool cached = []() noexcept {
         const char* v = std::getenv("STRATA_PF_SYNC_DEBUG");
         return v != nullptr && v[0] == '1';
     }();

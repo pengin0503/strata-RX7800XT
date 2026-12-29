@@ -17,9 +17,12 @@ import ddr5_moe_prefetch_sim as sim  # noqa: E402
 
 
 class TestInvariantsAndCompliance(unittest.TestCase):
-    """Verify strict 0-SSD, VRAM <= 14,848 MiB, free RAM, and SDMA inflight <= 2."""
+    """Verify strict 0-SSD, VRAM <= 15,872 MiB, free RAM, and SDMA inflight <= 2."""
 
-    def test_vram_cap_never_exceeds_14848_mib_across_contexts_and_quants(self) -> None:
+    # Cap update 14,848 -> 15,872 MiB (14.50 -> 15.50 GiB) from commit 2a76d38
+    # ("Merge Wave 6 with validated KFD history"), docs/NEXT_ACTION.md and AGENTS.md:
+    # STRATA_HIP_SAFE_CAP_MIB=15872 is the documented headless ROCm 10.2 cap.
+    def test_vram_cap_never_exceeds_15872_mib_across_contexts_and_quants(self) -> None:
         for quant in ("IQ4_XS", "IQ3_XXS", "IQ2_S"):
             for ctx_k in (32, 256, 512):
                 cfg = sim.SimulationConfig(
@@ -31,7 +34,7 @@ class TestInvariantsAndCompliance(unittest.TestCase):
                 )
                 rep = sim.simulate_prefetch(cfg)
                 self.assertTrue(rep.memory.vram_ok, f"{quant}@{ctx_k}K failed vram_ok")
-                self.assertLessEqual(rep.memory.total_vram_mib, 14848.0)
+                self.assertLessEqual(rep.memory.total_vram_mib, 15872.0)
                 self.assertGreaterEqual(rep.memory.vram_headroom_mib, 0.0)
 
     def test_zero_ssd_and_free_ram_compliance_at_32k_256k_512k(self) -> None:
@@ -162,7 +165,7 @@ class TestCliJsonOutput(unittest.TestCase):
         self.assertEqual(set(data["contexts"].keys()), {"32K", "256K", "512K"})
         for ctx_label in ("32K", "256K", "512K"):
             entry = data["contexts"][ctx_label]
-            self.assertLessEqual(entry["memory"]["total_vram_mib"], 14848.0)
+            self.assertLessEqual(entry["memory"]["total_vram_mib"], 15872.0)
             self.assertTrue(entry["memory"]["zero_ssd_ok"])
             self.assertLessEqual(entry["metrics"]["max_observed_sdma_inflight"], 2)
             self.assertLess(

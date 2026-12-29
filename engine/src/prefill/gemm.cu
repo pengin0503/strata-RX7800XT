@@ -163,7 +163,7 @@ int current_cc() {
 }
 // 0: cuBLAS's BF16 GEMM, 1: through FP16 (tensor cores), 2: through FP32 (Pascal)
 int bf16_path() {
-    static const int forced = []() {
+    const int forced = []() {
         const char* v = std::getenv("STRATA_BF16_TC");
         return (v != nullptr && v[0] != '\0') ? parse_int_safe(v, 0) : -1;
     }();
@@ -216,7 +216,7 @@ void f16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
 }
 int g_dense_f32 = -1;   // gemm_set_dense_f32 (the parity test: 0 / 1 on any card); -1 = STRATA_DENSE_F32
 bool dense_f32_on() {
-    static const bool env = []() {
+    const bool env = []() {
         const char* v = std::getenv("STRATA_DENSE_F32");
         return v != nullptr && parse_int_safe(v, 0) != 0;
     }();
@@ -303,7 +303,7 @@ void rdna2_widen(const uint16_t* in, float* out, int64_t n, bool bf16, cudaStrea
 }
 // whether this GEMM runs as an SGEMM (see above)
 bool rdna2_sgemm_on(int64_t N) {
-    static const int mode = []() {
+    const int mode = []() {
         const char* v_env = std::getenv("STRATA_RDNA2_SGEMM");
         return (v_env == nullptr || v_env[0] == '\0') ? 0
              : (std::strcmp(v_env, "all") == 0 ? 2 : (parse_int_safe(v_env, 0) > 0 ? 1 : 0));
@@ -480,7 +480,7 @@ WmmaEnvFlags wmma_gemm_flags() {
     if (const auto* snap = strata::prefill::env_cfg::active_run_env()) {
         return {snap->wmma_v2, snap->wmma_on, snap->wmma_bf16_on};
     }
-    static const WmmaEnvFlags cached = []() -> WmmaEnvFlags {
+    const WmmaEnvFlags cached = []() -> WmmaEnvFlags {
         const char* wmma_v = std::getenv("STRATA_WMMA_GEMM");
         const bool explicit_off = (wmma_v && wmma_v[0] == '0' && wmma_v[1] == '\0');
         const char* wmma_v2_env = std::getenv("STRATA_WMMA_GEMM_V2");
@@ -508,7 +508,7 @@ PfGemmEnv pf_gemm_env() {
     if (const auto* snap = strata::prefill::env_cfg::active_run_env()) {
         return {snap->pf_gemm_on, snap->pf_pad_on, snap->pf_switch_min_t};
     }
-    static const PfGemmEnv cached = []() -> PfGemmEnv {
+    const PfGemmEnv cached = []() -> PfGemmEnv {
         const char* pf_v = std::getenv("STRATA_PF_GEMM");
         const char* pad_v = std::getenv("STRATA_PF_PAD");
         const char* min_v = std::getenv("STRATA_PF_SWITCH_MIN_T");
@@ -835,7 +835,7 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
     if (snap != nullptr) {
         enabled = snap->dense_mmq_on;
     } else {
-        static const bool cached = []() {
+        const bool cached = []() {
             const char* e_mmq = std::getenv("STRATA_DENSE_MMQ");
             return e_mmq != nullptr && e_mmq[0] == '1';
         }();
@@ -933,7 +933,7 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
            "cublasGemmEx f16 out");
     }
     const auto* snap = strata::prefill::env_cfg::active_run_env();
-    static const bool dbg_nan_fallback = (std::getenv("STRATA_DBG_NAN") != nullptr);
+    const bool dbg_nan_fallback = (std::getenv("STRATA_DBG_NAN") != nullptr);
     const bool dbg_nan = snap != nullptr ? snap->dbg_nan_set : dbg_nan_fallback;
     widen_rows_f16<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y, N, ldy, dbg_nan ? 1 : 0);
     if (dbg_nan) {   // debug only: a sync per GEMM
@@ -976,7 +976,7 @@ bool Gemm::native_shared_pfg(const uint16_t* x, const void* gate, const void* up
         if (snap != nullptr) {
             control = snap->shared_pfg_is_zero;
         } else {
-            static const bool cached = []() {
+            const bool cached = []() {
                 const char* setting = std::getenv("STRATA_PF_SHARED_PFG");
                 return setting != nullptr && std::strcmp(setting, "0") == 0;
             }();
@@ -993,7 +993,7 @@ bool Gemm::native_shared_pfg(const uint16_t* x, const void* gate, const void* up
     const bool cache_on = snap != nullptr
         ? (snap->w16_cache_set ? snap->w16_cache_nonzero : w16_auto_default_().load())
         : ([&]() {
-            static const int cached = []() {
+            const int cached = []() {
                 const char* cache = std::getenv("STRATA_PF_W16_CACHE_MIB");
                 return cache != nullptr ? (std::strcmp(cache, "0") != 0 ? 1 : 0) : -1;
             }();

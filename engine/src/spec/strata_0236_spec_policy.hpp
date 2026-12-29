@@ -273,7 +273,7 @@ inline constexpr bool should_skip_spec_rollback(uint32_t accepted_draft_tokens,
 ///   - returns 1 for "1"
 ///   - returns -1 when unset or not explicitly 0/1
 inline int spec_cpu_env_override() noexcept {
-    static const int cached = []() noexcept {
+    const int cached = []() noexcept {
         const char* v = std::getenv("STRATA_SPEC_CPU");
         if (v == nullptr || v[0] == '\0' || v[1] != '\0') return -1;
         if (v[0] == '0') return 0;

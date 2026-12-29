@@ -70,7 +70,7 @@ inline bool verify_w2_parse_env(const char* val) noexcept {
 }
 
 inline bool verify_w2_enabled() noexcept {
-  static const bool s_enabled = verify_w2_parse_env(std::getenv("STRATA_GLIMMER_VERIFY_W2"));
+  const bool s_enabled = verify_w2_parse_env(std::getenv("STRATA_GLIMMER_VERIFY_W2"));
   return s_enabled;
 }
 

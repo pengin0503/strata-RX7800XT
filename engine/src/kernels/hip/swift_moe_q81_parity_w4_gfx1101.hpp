@@ -117,7 +117,7 @@ static_assert(offsetof(BlockQ8_1W4, qs) == 4u, "qs must be at offset 4");
 }
 
 [[nodiscard]] inline bool swift_moe_q81_parity_w4_enabled() noexcept {
-    static const bool cached = env_enabled_value(std::getenv("STRATA_SWIFT_MOE_Q81_PARITY_W4"));
+    const bool cached = env_enabled_value(std::getenv("STRATA_SWIFT_MOE_Q81_PARITY_W4"));
     return cached;
 }
 
@@ -191,10 +191,10 @@ static_assert(offsetof(BlockQ8_1W4, qs) == 4u, "qs must be at offset 4");
 #if defined(__HIPCC__)
 
 STRATA_W4_D float wave32_shfl_xor_max_f32(float v) noexcept {
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, true)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, true)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x168, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x164, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x162, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x161, 0xF, 0xF, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xFEDCBA98u, false, false)));
     return v;
 }

@@ -122,8 +122,8 @@ static void test_cu_source_wiring() {
         assert(src.find("../kernels/hip/gfx1101_cuh_kv_k5v4_dp4a_bridge.hpp") != std::string::npos);
         assert(src.find("inline int kv_sink_env_tokens()") != std::string::npos);
         assert(src.find("env_default_on(\"STRATA_KV_FP8\")") != std::string::npos);
-        // 1 definition + 2 callsites (attn_run + attn_window_dev)
-        assert(count_occurrences(src, "k5v4_flash_decode_sink_eligible(") == 3u);
+        // 1 definition; the two dead callsites were removed in a later wave.
+        assert(count_occurrences(src, "k5v4_flash_decode_sink_eligible(") == 1u);
     }
 
     // 2. engine/src/kernels/cuda/native_flash_attn.cu

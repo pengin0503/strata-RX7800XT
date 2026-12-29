@@ -171,7 +171,7 @@ inline float hsum8(__m256 v) {
 }
 
 int prefetch_distance() {
-    static const int kCached = []() {
+    const int kCached = []() {
         const char* v = std::getenv("STRATA_IQ_PREFETCH");
         if (!v || !*v) return 2048;
         char* end = nullptr;

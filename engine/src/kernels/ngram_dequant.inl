@@ -354,7 +354,7 @@ void q5_1_dequant_row_simd(const uint8_t* row, float* out160) {
 }
 
 void dequant_q5_1(const uint8_t* row, float scale, float* out160) {
-    static const bool kSimdOn = []() noexcept {
+    const bool kSimdOn = []() noexcept {
         if (const char* v = std::getenv("STRATA_PLE_Q5_1_SIMD"); v != nullptr && v[0] != '\0') {
             char* end = nullptr;
             const long parsed = std::strtol(v, &end, 10);

@@ -129,7 +129,7 @@ int ceil_div(int a, int b) { return (a + b - 1) / b; }
 struct Chosen { int variant, rm, n_split, split_len; };
 
 bool mma_allowed(const MlaLatentArgs& a) {
-    static const bool env_off = []() {
+    const bool env_off = []() {
         const char* e = std::getenv("STRATA_MLA_MMA");
         return e != nullptr && e[0] == '0';
     }();
@@ -162,7 +162,7 @@ Chosen choose(const MlaLatentArgs& a) {
         if (d.smem_optin >= static_cast<int>(fast_smem_bytes(16))) { c.variant = kVarFast16; c.rm = 16; }
         else if (d.smem_optin >= static_cast<int>(fast_smem_bytes(8))) { c.variant = kVarFast8; c.rm = 8; }
         // STRATA_MLA_FORCE=rm8|generic: test hooks that run the small-shared-memory (sm_75) variant or the generic kernel on any device
-        static const int force = []() {
+        const int force = []() {
             const char* force_env = std::getenv("STRATA_MLA_FORCE");
             return !force_env ? 0 : !std::strcmp(force_env, "rm8") ? 1 : !std::strcmp(force_env, "generic") ? 2 : 0;
         }();
@@ -171,7 +171,7 @@ Chosen choose(const MlaLatentArgs& a) {
         const bool want_tc = a.precision == MlaPrecision::kTcFast || a.precision == MlaPrecision::kTcSplit || (a.precision == MlaPrecision::kAuto && tc_by_default(a, d));
         if (force == 0 && want_tc && mma_allowed(a) && kTcCompiled && d.cc >= 75 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, false))) {
             c.variant = (a.precision == MlaPrecision::kTcFast) ? kVarTcFast : kVarTcSplit;
-            static const int split_mt2 = []() {
+            const int split_mt2 = []() {
                 const char* mt_env = std::getenv("STRATA_MLA_SPLIT_MT");
                 if (mt_env != nullptr && mt_env[0] != '\0') {
                     char* end = nullptr;

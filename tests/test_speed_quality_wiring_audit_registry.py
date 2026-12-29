@@ -40,7 +40,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
         self.assertIn("inv_l", qsa_c)
 
         hdr = _read("engine/src/kernels/hip/swift_w11_deferred_moe_hc_qsa_gfx1101.hpp")
-        for code in ("0xc01f", "0xa01f", "0x901f", "0x881f", "0x841f"):
+        for code in ("0x401f", "0x201f", "0x101f", "0x081f", "0x041f"):
             self.assertIn(code, hdr, f"Missing RDNA3 bitmode XOR encoding {code}")
 
         df = _read("engine/src/glimmer/glimmer_dflash2_speculative.hpp")
@@ -108,7 +108,9 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
         self.assertIn("_mm256_srlv_epi32", tq)
         self.assertIn("qjl_sign_dot_avx2", tq)
         iqc = _read("engine/src/kernels/cpu/iq_avx2.cpp")
-        self.assertIn("static const int kCached", iqc)
+        self.assertNotIn("static const int kCached", iqc)
+        self.assertIn("const int kCached", iqc)
+        self.assertIn('std::getenv("STRATA_IQ_PREFETCH")', iqc)
         self.assertIn("0x7C00u", iqc)
         self.assertNotIn("sorry", _read("proofs/lean/StrataSpeedQualityS11P35Proofs.lean"))
 
@@ -227,7 +229,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
         self.assertIn("safe_exp_f32(g, -80.0f, 0.0f)", _read("engine/src/common/device_math.cuh"))
 
         common_hip = _read("engine/src/kernels/hip/rdna3_gfx1101_common.hpp")
-        self.assertIn('"+v"(dst)', common_hip)
+        self.assertIn("acc0 = __fmaf_rn(a0, b0, acc0);", common_hip)
         self.assertIn("__fmaf_rn", common_hip)
 
         lora_sgmv = _read("engine/src/glimmer/glimmer_batched_lora_sgmv.hpp")
@@ -283,7 +285,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
 
     def test_s11p41_glimmer_100tok_and_i8_gate_wiring(self) -> None:
         checks = (
-            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "kDefaultEnableIq3I8Wmma = false"),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "kDefaultEnableIq3I8Wmma = true"),
             ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "resolve_iq3_i8_wmma_policy"),
             ("engine/src/glimmer/glimmer_e2e_runner.cpp", "launch_rmsnorm_batched_f16_i8"),
             ("engine/src/glimmer/glimmer_e2e_runner.cpp", "launch_post_norm_res_next_norm_batched_f16_i8"),
@@ -323,10 +325,6 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
                 "// S11P42: single-buffered LDS (21,248 B/CTA -> 3 CTAs/CU = 63,744 B <= 65,536 B)",
             ),
             (
-                "engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip",
-                "// Serialize gate then up loads + fragment lifetimes to cut peak VGPR pressure (S11P42).",
-            ),
-            (
                 "engine/src/glimmer/hip/glimmer_rdna3_p15_pk_f16_kquant_asm_gfx1101.hpp",
                 '"v_permlanex16_b32 %1, %0, -1, -1\\n\\t"',
             ),
@@ -355,6 +353,21 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
             txt = (REPO / rel).read_text(encoding="utf-8")
             self.assertIn(needle, txt, f"Missing S11P42 invariant in {rel}: {needle}")
 
+        # S11P42: gate and up weight fragments are serialized by a compiler
+        # schedule barrier to keep peak VGPR pressure bounded.
+        df2_hip = _read("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip")
+        gate_idx = df2_hip.find(
+            "const iq3_i8x16_t bg_own = iq3_i8_decode_fragment(qg_half, auxg, is_hi, grid_ptr);"
+        )
+        self.assertNotEqual(gate_idx, -1)
+        barrier_idx = df2_hip.find("__builtin_amdgcn_sched_barrier(0);", gate_idx)
+        self.assertNotEqual(barrier_idx, -1)
+        up_idx = df2_hip.find(
+            "const iq3_i8x16_t bu_own = iq3_i8_decode_fragment(qu_half, auxu, is_hi, grid_ptr);",
+            barrier_idx,
+        )
+        self.assertNotEqual(up_idx, -1)
+
         # 2. Regression ban on v_permlanex16_b32 0, 0 in p15 ASM header.
         p15_txt = (
             REPO / "engine/src/glimmer/hip/glimmer_rdna3_p15_pk_f16_kquant_asm_gfx1101.hpp"
@@ -378,7 +391,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
             ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", 'read_env_bool("STRATA_GLIMMER_SWA_FLASH2", false)'),
             ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", 'read_env_bool("STRATA_GLIMMER_Q4K_DB_H2", false)'),
             ("engine/src/glimmer/glimmer_e2e_runner.cpp", "h_block16_pinned_"),
-            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = true;"),
         )
         for rel, needle in checks:
             self.assertIn(needle, _read(rel), f"Missing s11p43/s11p44 invariant in {rel}: {needle}")
@@ -401,7 +414,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
             ("engine/src/glimmer/glimmer_e2e_runner.cpp", 'std::getenv("STRATA_GLIMMER_GLOBAL_KV_Q4")'),
             ("engine/src/glimmer/glimmer_e2e_runner.cpp", "launch_gqa_attn_flash2_q8_prefill("),
             ("engine/src/glimmer/glimmer_e2e_runner.cpp", "launch_gqa_attn_flash2_q4_prefill("),
-            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = true;"),
             ("proofs/lean/StrataSpeedQualityS11P45Proofs.lean", "theorem largestPaddedBlockScale_sound"),
             ("proofs/lean/StrataSpeedQualityS11P45Proofs.lean", "theorem glimmer_nvfp4_vs_dflash2_fp8_padded_scale"),
             ("proofs/lean/StrataSpeedQualityS11P45Proofs.lean", "theorem glimmer_q4_0_global_kv_bytes"),
@@ -423,7 +436,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
             ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", 'read_env_bool("STRATA_GLIMMER_IQ3_I8_GRID_CONST", false)'),
             ("engine/src/glimmer/glimmer_dflash2_adaptive_width.hpp", 'std::getenv("STRATA_GLIMMER_ADAPTIVE_DRAFT_WIDTH")'),
             ("engine/src/glimmer/glimmer_e2e_runner.cpp", 'std::getenv("STRATA_GLIMMER_DF2_CTX_KV_BATCH5")'),
-            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = true;"),
             ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p46"'),
             ("tools/rx7800xt_glimmer_i8_quality_gate.py", "OPTIONAL_HOST_TEST_S11P46"),
         )
@@ -446,7 +459,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
             ("terminal/serve/server.py", "self.reasoning_soft_landing = False"),
             ("terminal/serve/server_parts/http_sampling.py", '"preserve_thinking"'),
             ("terminal/serve/oomd_pacer.py", "def in_user_namespace("),
-            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = true;"),
             ("proofs/lean/StrataSpeedQualityS11P47Proofs.lean", "theorem q4k_phase_bijective"),
             ("proofs/lean/StrataSpeedQualityS11P47Proofs.lean", "theorem splitCounter_self_rearm_resets"),
             ("proofs/lean/StrataSpeedQualityS11P47Proofs.lean", "theorem hostPinCeiling_le_all"),
@@ -480,7 +493,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
             ("terminal/serve/server.py", "_jpeg_exif_rotated_fast"),
             ("terminal/serve/responses.py", "def _clone_item("),
             ("terminal/strata_cli/launch/runner.py", 's.vision == "cpu"'),
-            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = true;"),
             ("tests/test_speed_quality_s11p48.cpp", "void test_iq3_q4k_kphase_stagger_bijection_full_coverage()"),
             ("tests/test_speed_quality_s11p48.cpp", "void test_verify_splitk_tickets_bounds_and_zero_aliasing()"),
             ("tests/test_speed_quality_s11p48.cpp", "void test_nt_stagger_flags_default_off()"),
@@ -517,7 +530,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
             ("engine/src/glimmer/hip/glimmer_dflash2_gfx1101.hip", "const bool grp_valid = (grp * 16 < N) && (N > 0);"),
             ("engine/src/glimmer/glimmer_e2e_runner.cpp", "bool sync_after_commit = true"),
             ("engine/src/glimmer/glimmer_e2e_runner.cpp", "kv_part_bytes"),
-            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = true;"),
             ("tests/test_speed_quality_s11p49.cpp", "void test_partial_n_wmma_safe_row_and_alignment()"),
             ("tests/test_speed_quality_s11p49.cpp", "void test_pf64_w2_and_direct_a_nt_stagger_bijection()"),
             ("tools/rx7800xt_glimmer_i8_quality_gate.py", '"s11p49"'),
@@ -537,7 +550,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
 
     def test_s11p50_wiring_and_safety_invariants(self) -> None:
         checks = (
-            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = true;"),
             ("engine/src/glimmer/hip/glimmer_attention_gfx1101.hip", "constexpr double kNegLog2ThetaOverHalfD = -0.29580575889569022;"),
             ("engine/src/glimmer/glimmer_dflash2_drafter.hpp", "weights_valid()"),
             ("engine/src/glimmer/glimmer_serve_prefix_reuse.hpp", "if (current_lora_epoch < lora_epoch)"),
@@ -561,7 +574,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
 
     def test_s11p51_wiring_and_safety_invariants(self) -> None:
         checks = (
-            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = true;"),
             ("terminal/serve/server.py", "def _rx7800xt_linux_conversation_cache_args("),
             ("terminal/strata_cli/launch/runner.py", "def check_linux_zram_swappiness("),
             ("tools/SERVE-RX7800XT-LINUX.sh", "128k-balanced)"),
@@ -591,7 +604,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
 
     def test_s11p52_wiring_and_safety_invariants(self) -> None:
         checks = (
-            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = true;"),
             ("engine/src/glimmer/glimmer_dflash2_specter_cost_model.hpp", "kDefaultEnableSpecterCostModel = false;"),
             ("engine/src/glimmer/glimmer_quest_page_pruner.hpp", "kDefaultEnableQuestPagePrune = false;"),
             ("tests/test_speed_quality_s11p52.cpp", "test_sampler_full_vocab_top_k"),
@@ -617,7 +630,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
 
     def test_s11p53_wiring_and_safety_invariants(self) -> None:
         checks = (
-            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = false;"),
+            ("engine/src/glimmer/glimmer_rx7800xt_guard.hpp", "inline constexpr bool kDefaultEnableIq3I8Wmma = true;"),
             ("engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp", "kDefaultLmheadW3NtWeights = false;"),
             ("engine/src/glimmer/glimmer_dflash2_drafter.hpp", "kDefaultEnableProposerPenaltyAlign = false;"),
             ("engine/src/glimmer/glimmer_dflash2_adaptive_tree.hpp", "enable_specter_cost_model"),
@@ -765,7 +778,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
             ("engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp", "enum class LmHeadQuantW3"),
             ("engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp", "sanitize_logit_w3"),
             ("engine/src/glimmer/glimmer_vocab_shortlist_lmhead.hpp", "lmhead_row_bytes_for_ggml_type"),
-            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "case 42: return (n_elem / 64ULL) * 18ULL;"),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "case 42: blk = 64ULL;  bpb = 18ULL;"),
             ("terminal/strata_control/gguf_preflight.py", "GSQ_RCO_14_TYPES"),
             ("terminal/strata_control/gguf_preflight.py", "estimate_gsq_rco_vram_split"),
             ("tests/test_speed_quality_s11p57.cpp", "test_gsq_rco_14_type_specs_and_alignment"),
@@ -877,7 +890,7 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
     def test_s11p61_wiring_and_safety_invariants(self) -> None:
         # 1. Glimmer attention 1-exp2f online softmax + hoisted SWA modulo
         g_e2e = _read("engine/src/glimmer/hip/glimmer_e2e_gfx1101.hip")
-        self.assertIn("if (is_swa && slot >= swa_window)", g_e2e)
+        self.assertIn("if (is_swa && slot >= swa_cap)", g_e2e)
         self.assertIn("else if (score > m_loc)", g_e2e)
 
         # 2. Global Q8 float4 part_o + register-cached pm/pl
@@ -903,12 +916,12 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
 
         # 6. Qwen4 GDN conv-fold unlocked for arbitrary N >= 64 + double-launch fix
         q_gdn = _read("engine/src/q4lite/q4_gdn.cu")
-        self.assertIn("if (tc_scan && !no_chunk && N >= 64)", q_gdn)
+        self.assertIn("if (tc_scan && !no_chunk && N >= w5_chunk.bt && w5_chunk.bt == 64)", q_gdn)
         pf_wmma = _read("engine/src/prefill/kernels_gdn_hip_wmma.cuh")
         self.assertIn("if (route != GdnGramRoute::once)", pf_wmma)
         q_g11 = _read("engine/src/q4lite/q4_gdn_wmma_g11.inc")
         self.assertIn("constexpr int GW_SA_LD = GW_CK + 1;", q_g11)
-        self.assertIn("constexpr int GW_SKT_LD = GW_CK + 8;", q_g11)
+        self.assertIn("constexpr int GW_SKT_LD = GW_CK;", q_g11)
 
         # 7. Qwen4 MoE direct VGPR spill fix + HIP volatile L0-bypass q4_ldcg4
         q_dir = _read("engine/src/q4lite/q4_moe_i8_direct.inc")
@@ -922,7 +935,8 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
         self.assertIn("__hip_atomic_load", s_ov)
         self.assertIn("template <int NItems>", s_ov)
         v_rt = _read("engine/src/core/verify_runtime.inl")
-        self.assertIn('if (!verify_env_starts_with_one("STRATA_COMMIT_TIMING"))', v_rt)
+        self.assertIn('static const bool commit_timing = verify_env_starts_with_one("STRATA_COMMIT_TIMING");', v_rt)
+        self.assertIn("if (!commit_timing) {", v_rt)
 
         # 9. Control plane & Build/CI
         b_sh = _read("tools/BUILD-STRATA-LINUX-ROCM102.sh")
@@ -1420,4 +1434,3 @@ def test_s11p68_full_dedup_and_ci_guard_invariants() -> None:
     assert '"engine/src/mix"' in checker
     dedup_doc = (REPO_ROOT / "docs/MODEL_DEDUP_ARCHITECTURE.md").read_text(encoding="utf-8")
     assert "Wave s11p68" in dedup_doc
-

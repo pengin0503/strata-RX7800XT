@@ -531,11 +531,11 @@ void test_v0237_think_eos_ban_reasoning_content_and_suffix_drafter_reset() {
 // ----------------------------------------------------------------------------
 void test_s11p47_safety_guards() {
   using namespace strata::glimmer::guard;
-  static_assert(!kDefaultEnableIq3I8Wmma,
-                "kDefaultEnableIq3I8Wmma must remain false until RX 7800 XT GPU gate passes");
+  static_assert(kDefaultEnableIq3I8Wmma,
+                "kDefaultEnableIq3I8Wmma must remain true after validated default-ON promotion");
   const auto pol = resolve_iq3_i8_wmma_policy(
       Iq3I8WmmaMode::kAuto, {true, false, true, true, 16}, kDefaultEnableIq3I8Wmma);
-  assert(!pol.active);
+  assert(pol.active);
 
   const std::array<const char*, 5> new_flags = {
       "STRATA_GLIMMER_Q4K_NT_STAGGER",

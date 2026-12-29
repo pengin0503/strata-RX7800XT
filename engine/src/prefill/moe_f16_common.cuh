@@ -65,7 +65,7 @@ inline bool requested() {
 /// 4.76 / 4.59, 16384 9.19 / 8.46; Q5_1 down 2048 1.02 / 1.04, 4096 1.61 / 1.48, 16384 5.29 / 4.83.
 /// STRATA_PF_F16_BN=64|128 forces one.
 inline int pick_bn(int64_t n, int n_expert) {
-    static const int forced = []() noexcept {
+    const int forced = []() noexcept {
         const char* v = std::getenv("STRATA_PF_F16_BN");
         int t = 0;
         if (v != nullptr && v[0] != '\0') {

@@ -210,7 +210,7 @@ void native_rope_set_enabled(bool value) { enabled.store(value, std::memory_orde
 bool native_rope_enabled() { return enabled.load(std::memory_order_relaxed); }
 bool native_norm_rope_usable(int head_dim, int n_rot) {
     // Wave s11p37: cache STRATA_NO_NORM_ROPE (0 dynamic toggles; STRATA_ROPE_TABLE stays dynamic).
-    static const bool s_disabled = []() {
+    const bool s_disabled = []() {
         const char* off = std::getenv("STRATA_NO_NORM_ROPE");
         return off != nullptr && off[0] != '\0' && off[0] != '0';
     }();

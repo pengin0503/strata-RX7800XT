@@ -40,7 +40,7 @@ public:
 
     /// Opt-in runtime guard: STRATA_NGRAM_HYBRID_CTRL=1 enables hybrid arbitration (default: OFF).
     static bool enabled() noexcept {
-        static const bool on = [] {
+        const bool on = [] {
             const char* v = std::getenv("STRATA_NGRAM_HYBRID_CTRL");
             return v != nullptr && v[0] == '1' && v[1] == '\0';
         }();

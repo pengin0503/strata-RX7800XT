@@ -163,7 +163,7 @@ bool MtpDrafter::capture_fixed_pair(int T, std::string& err) {
 // The production flag still works outside measurement. Only these
 // ordinary serial round/step graphs may contribute to the A/B receipt.
 static MtpFrontTrial mtp_live_attention_probe() {
-    static const MtpFrontTrial cached = []() noexcept {
+    const MtpFrontTrial cached = []() noexcept {
         return env_flag_1("STRATA_AB_DECODE_PROBE")
             ? mtp_front_trial(std::getenv("STRATA_MTP_ATTN_LIVE_CHUNKS"))
             : MtpFrontTrial::None;
@@ -709,7 +709,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     bool joined_pair = false;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     const MtpRowFlow route{direct_rows_ && !cp, T};
-    static const char* const kRoundChainEnv = std::getenv("STRATA_MTP_ROUND_CHAIN");
+    const char* const kRoundChainEnv = std::getenv("STRATA_MTP_ROUND_CHAIN");
     static const bool kPairEnvBlocked =
         top2_env() ||
         env_flag_1("STRATA_QWEN4_DRAFT_HEAD2") ||

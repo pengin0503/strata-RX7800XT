@@ -36,7 +36,7 @@ namespace strata::spec {
 
 /// Opt-in environment gate: STRATA_SWIFT_DF2_OVERLAP_W3=0|1 (default 0 / false).
 inline bool swift_df2_overlap_w3_enabled() noexcept {
-    static const bool cached = strata::rdna3::env_enabled("STRATA_SWIFT_DF2_OVERLAP_W3", false);
+    const bool cached = strata::rdna3::env_enabled("STRATA_SWIFT_DF2_OVERLAP_W3", false);
     return cached;
 }
 

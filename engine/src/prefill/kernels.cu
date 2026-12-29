@@ -363,7 +363,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         return true;
     }
 #endif
-    static const bool v2_enabled = [] {
+    const bool v2_enabled = [] {
         const char* v2_env = std::getenv("STRATA_GR_UPMIX_V2");
         return !v2_env || v2_env[0] != '0';
     }();
@@ -848,7 +848,7 @@ int moe_route_wave8(const char* flag, const float* logits, int32_t* ids, float* 
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
     if (T <= 0 || n_expert <= 0 || !logits || !ids || !weights) return;
 #if defined(__HIPCC__) && defined(__linux__)
-    static const char* const wave8_mode = std::getenv("STRATA_PF_MOE_ROUTE_WAVE8");
+    const char* const wave8_mode = std::getenv("STRATA_PF_MOE_ROUTE_WAVE8");
     if (wave8_mode) {
         const int picked = moe_route_wave8(wave8_mode, logits, ids, weights, T, n_expert, stream);
         if (picked >= 0) {

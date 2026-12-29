@@ -848,7 +848,7 @@ bool hip_exp8_auto_enabled(int dev) {
         bool gfx11_defaults_off;
         bool gfx1030_on;
     };
-    static const Exp8EnvCache kEnv = []() noexcept {
+    const Exp8EnvCache kEnv = []() noexcept {
         auto env_is = [](const char* name, char ch) noexcept {
             const char* v = std::getenv(name);
             return v != nullptr && v[0] == ch;

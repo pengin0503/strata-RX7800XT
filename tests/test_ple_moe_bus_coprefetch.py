@@ -59,14 +59,16 @@ class TestPMBAPP(unittest.TestCase):
                 self.assertTrue(pm_res.dlc_mall_bypass_enabled)
 
     def test_hard_invariants_enforced_for_all_modes_and_contexts(self) -> None:
-        """Enforce sdmaInflight <= 2, VRAM <= 14,848 MiB, zero_ssd_ok, free_ram >= 6.50 GiB."""
+        """Enforce sdmaInflight <= 2, VRAM <= 15,872 MiB, zero_ssd_ok, free_ram >= 6.50 GiB."""
+        # Cap update 14,848 -> 15,872 MiB from commit 2a76d38 and docs/NEXT_ACTION.md
+        # (VRAM_WDDM_CAP_MIB = 15872.0, 15.50 GiB headless ROCm 10.2 cap).
         for ctx_k in sim.SUPPORTED_CONTEXTS:
             for mode in sim.MODES:
                 with self.subTest(ctx_k=ctx_k, mode=mode):
                     res = sim.simulate_mode(mode, ctx_k=ctx_k)
                     self.assertLessEqual(res.max_observed_sdma_inflight, 2)
                     self.assertTrue(res.sdma_invariant_ok)
-                    self.assertLessEqual(res.vram_used_mib, 14848.0)
+                    self.assertLessEqual(res.vram_used_mib, 15872.0)
                     self.assertTrue(res.vram_ok)
                     self.assertGreaterEqual(res.free_ram_gib, 6.50)
                     self.assertTrue(res.free_ram_ok)
@@ -145,7 +147,7 @@ class TestPMBAPP(unittest.TestCase):
                     self.assertEqual(pm["layer_0_2_cold_moe_misses"], 0)
                     self.assertEqual(pm["ple_deadline_misses"], 0)
                     self.assertLessEqual(pm["max_observed_sdma_inflight"], 2)
-                    self.assertLessEqual(pm["vram_used_mib"], 14848.0)
+                    self.assertLessEqual(pm["vram_used_mib"], 15872.0)
                     self.assertGreaterEqual(pm["free_ram_gib"], 6.50)
                     self.assertTrue(pm["zero_ssd_ok"])
 

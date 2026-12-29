@@ -82,7 +82,7 @@ inline bool asm_iq3xxs_w5_parse_env(const char* val) noexcept {
 }
 
 inline bool asm_iq3xxs_w5_enabled() noexcept {
-  static const bool s_enabled = asm_iq3xxs_w5_parse_env(std::getenv("STRATA_GLIMMER_ASM_IQ3XXS_W5"));
+  const bool s_enabled = asm_iq3xxs_w5_parse_env(std::getenv("STRATA_GLIMMER_ASM_IQ3XXS_W5"));
   return s_enabled;
 }
 

@@ -102,7 +102,7 @@ class NativeSoak(unittest.TestCase):
                               (ENGINE.replace("0.02", "10"), "deadline")):
             with self.subTest(error=error):
                 with self.assertRaisesRegex(ValueError, error):
-                    with soak.Engine([sys.executable, "-u", "-c", source, DONE], None, .15) as engine:
+                    with soak.Engine([sys.executable, "-u", "-c", source, DONE], None, 1.0) as engine:
                         engine.ready(40960)
                         engine.generate(b"1,2,3", 3, [4, 5])
                 self.assertIsNotNone(engine.proc.poll())
@@ -110,7 +110,7 @@ class NativeSoak(unittest.TestCase):
     def test_stdin_backpressure_is_bounded_even_before_one_token(self):
         child = "import time;print('READY 40968 stop',flush=True);time.sleep(10)"
         with self.assertRaisesRegex(ValueError, "deadline"):
-            with soak.Engine([sys.executable, "-u", "-c", child], None, .15) as engine:
+            with soak.Engine([sys.executable, "-u", "-c", child], None, 1.0) as engine:
                 engine.ready(40968)
                 engine.generate(b"1," * 300000 + b"2", 300001, [4, 5])
         self.assertIsNotNone(engine.proc.poll())

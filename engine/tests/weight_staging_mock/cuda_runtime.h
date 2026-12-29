@@ -35,6 +35,12 @@ inline int cudaSetDevice(int d) { staging_mock::device = d; return 0; }
 inline const char* cudaGetErrorString(int) { return "staging mock error"; }
 inline int cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, int) { std::abort(); }
 inline int cudaGetLastError() { return 0; }
+inline int cudaMemGetInfo(size_t* free_bytes, size_t* total_bytes) {
+    // Host-only mock: 16 GiB RX 7800 XT with a plausible headless free fraction.
+    if (free_bytes) *free_bytes = static_cast<size_t>(12) << 30;
+    if (total_bytes) *total_bytes = static_cast<size_t>(16) << 30;
+    return cudaSuccess;
+}
 inline int cudaMalloc(void** p, size_t n) { *p = std::malloc(n); return *p ? 0 : 1; }
 inline int cudaHostAlloc(void** p, size_t n, int) {
     staging_mock::pinned = n;

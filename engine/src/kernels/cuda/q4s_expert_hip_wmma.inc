@@ -1250,7 +1250,7 @@ k_q4s_grouped_act_i8_r97(const unsigned long long* __restrict__ grp_ptr,
 }
 
 inline bool q4s_r97_sdot4_env_enabled() {
-    static const bool on = [] {
+    const bool on = [] {
         const char* v = std::getenv("STRATA_Q4S_R97_SDOT4");
         return v != nullptr && v[0] == '1';
     }();
@@ -1446,7 +1446,7 @@ void launch_rdna2_sdot4_code(const unsigned long long* grp_ptr, const int32_t* g
 }
 
 inline bool q4s_rdna2_sdot4_enabled() {
-    static const bool on = [] {
+    const bool on = [] {
         const char* v = std::getenv("STRATA_Q4S_RDNA2_SDOT4");
         return v == nullptr || v[0] != '0';
     }();
@@ -1663,7 +1663,7 @@ void launch_rdna2_fdot2_code(const unsigned long long* grp_ptr, const int32_t* g
 }
 
 bool q4s_hw_env_off() {
-    static const bool off = [] {
+    const bool off = [] {
         const char* v = std::getenv("STRATA_Q4S_WMMA");
         return v != nullptr && v[0] == '0';
     }();
@@ -1671,7 +1671,7 @@ bool q4s_hw_env_off() {
 }
 
 bool q4s_hw_i8_enabled() {
-    static const bool on = [] {
+    const bool on = [] {
         const char* v = std::getenv("STRATA_Q4S_I8_WMMA");
         return v == nullptr || v[0] != '0';
     }();

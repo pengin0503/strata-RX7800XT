@@ -404,11 +404,11 @@ void test_df2_ctx_kv_inject_batched_5layer_and_qknorm_rope_parity() {
 // ----------------------------------------------------------------------------
 void test_s11p46_safety_guards() {
   using namespace strata::glimmer::guard;
-  static_assert(!kDefaultEnableIq3I8Wmma,
-                "kDefaultEnableIq3I8Wmma must remain false until RX 7800 XT GPU gate passes");
+  static_assert(kDefaultEnableIq3I8Wmma,
+                "kDefaultEnableIq3I8Wmma must remain true after validated default-ON promotion");
   const auto pol = resolve_iq3_i8_wmma_policy(
       Iq3I8WmmaMode::kAuto, {true, false, true, true, 16}, kDefaultEnableIq3I8Wmma);
-  assert(!pol.active);
+  assert(pol.active);
 
   const std::array<const char*, 6> new_flags = {
       "STRATA_GLIMMER_SPLITK_SINGLE_LAUNCH",

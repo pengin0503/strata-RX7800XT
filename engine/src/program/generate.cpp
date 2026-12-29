@@ -12620,7 +12620,7 @@ int main(int argc, char** argv) {
         if (!kvg.on || !kvg.from_cache) return true;   // new VRAM only: nothing to hand back to the cache
 #if defined(STRATA_USE_HIP) && !defined(_WIN32)
         // #7884 / #10938: match q4lite STRATA_Q4_ELASTIC_KEEP rule on Linux HIP (STRATA_Q4_ELASTIC_KEEP=0 restores hand-back).
-        static const bool hip_keep_kv = []() {
+        const bool hip_keep_kv = []() {
             const char* v = std::getenv("STRATA_Q4_ELASTIC_KEEP");
             return !(v != nullptr && v[0] == '0');
         }();
@@ -22840,7 +22840,7 @@ int main(int argc, char** argv) {
                     // DFlash2 only consumes prompt taps from [max(0, n - 2047), n). Pausing tap_layers_
                     // via set_taps({}) for the pre-tail prefix [q, min(r, n - 2047)) unlocks joint
                     // layer-major prefill (sp.run_multi) while RAII-restoring taps for the <= 2047-token tail.
-                    static const bool coalesce_cold_df2 = [] {
+                    const bool coalesce_cold_df2 = [] {
                         const char* env = std::getenv("STRATA_COALESCE_COLD_DF2");
                         return env != nullptr && env[0] != '\0' && env[0] != '0';
                     }();

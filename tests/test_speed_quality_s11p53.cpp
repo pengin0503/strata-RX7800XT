@@ -218,7 +218,7 @@ void test_glimmer_config_validation_bounds() {
 }
 
 void test_opt_in_default_off_invariants() {
-  assert(!strata::glimmer::guard::kDefaultEnableIq3I8Wmma);
+  assert(strata::glimmer::guard::kDefaultEnableIq3I8Wmma);
   assert(!strata::glimmer::df2_hip::lmhead_w3::kDefaultLmheadW3NtWeights);
   assert(!strata::glimmer::dflash2::kDefaultEnableProposerPenaltyAlign);
   assert(!strata::glimmer::specter_cost::kDefaultEnableSpecterCostModel);

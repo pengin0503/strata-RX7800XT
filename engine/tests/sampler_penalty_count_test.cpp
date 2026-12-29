@@ -1,6 +1,7 @@
 // CPU parity for the shared sampler's bitmap gate, not a GPU throughput test.
 #include "strata/kernels/sampler.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>

@@ -89,7 +89,7 @@ inline bool asm_verify_qkv_w6_parse_env(const char* val) noexcept {
 }
 
 inline bool asm_verify_qkv_w6_enabled() noexcept {
-  static const bool s_enabled = asm_verify_qkv_w6_parse_env(std::getenv("STRATA_GLIMMER_ASM_VERIFY_QKV_W6"));
+  const bool s_enabled = asm_verify_qkv_w6_parse_env(std::getenv("STRATA_GLIMMER_ASM_VERIFY_QKV_W6"));
   return s_enabled;
 }
 

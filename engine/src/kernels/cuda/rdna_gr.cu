@@ -1273,7 +1273,7 @@ inline bool rdna_gr_env_bool(const char* name, bool default_val) {
 }
 
 inline int gr_down_rw_requested() {
-    static const int rw = []() {
+    const int rw = []() {
         const int v = rdna_gr_parse_int(std::getenv("STRATA_RDNA_GR_DOWN_RW"), 2);
         return (v == 1 || v == 2) ? v : 2;
     }();
@@ -1628,7 +1628,7 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
 }  // namespace
 
 bool rdna_gr_enabled() {
-    static const bool enabled = []() {
+    const bool enabled = []() {
         if (const char* v = std::getenv("STRATA_GR_RDNA"); v != nullptr && v[0] != '\0') {
             return rdna_gr_parse_bool(v, false);
         }

@@ -214,7 +214,15 @@ class TestKldAndPrecisionLocks(unittest.TestCase):
             "test_rx7800xt_serve_vram_pacer_invariants.py": {
                 '{"STRATA_HC_Q8": "1", "STRATA_KV_FP8": "1", "STRATA_DRIVE_TEMP": "/tmp/bad", "KEEP": "yes"},',
                 'vram_ledger.assert_no_forbidden_flags({"STRATA_HC_Q8": "1", "STRATA_KV_FP8": "0"})'},
-
+            "rx7800xt_s11p23_ab_orchestrator.py": {
+                '("reject_kv_fp8_1", {"STRATA_KV_FP8": "1"}, {}, "INVARIANT_STRATA_KV_FP8"),',
+                '("reject_hc_q8_1", {"STRATA_HC_Q8": "1"}, {}, "INVARIANT_STRATA_HC_Q8"),'},
+            "rx7800xt_s11p24_ab_orchestrator.py": {
+                '("reject_kv_fp8_1", {"STRATA_KV_FP8": "1"}, {}, "INVARIANT_STRATA_KV_FP8"),',
+                '("reject_hc_q8_1", {"STRATA_HC_Q8": "1"}, {}, "INVARIANT_STRATA_HC_Q8"),'},
+            "rx7800xt_s11p25_ab_orchestrator.py": {
+                '("reject_kv_fp8_1", {"STRATA_KV_FP8": "1"}, {}, "INVARIANT_STRATA_KV_FP8"),',
+                '("reject_hc_q8_1", {"STRATA_HC_Q8": "1"}, {}, "INVARIANT_STRATA_HC_Q8"),'},
         }
         violations: list[str] = []
         for path in _iter_top_level_tools() + sorted(CONFIGS_DIR.glob("*")):

@@ -135,7 +135,7 @@ __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const 
 
 // Wave s11p37: cache STRATA_GR_NORM_VEC4 (0 dynamic toggles in tests).
 inline bool norm_vec4_enabled() {
-    static const bool s_on = []() {
+    const bool s_on = []() {
         const int state = strata::common::detail::env_flag_tristate("STRATA_GR_NORM_VEC4");
         if (state >= 0) return state == 1;
         const char* v = std::getenv("STRATA_GR_NORM_VEC4");

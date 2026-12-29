@@ -29,6 +29,14 @@ EXPECTED_GATE_IDS = (
     "streaming_gap_gate",
     "qwen4_rx7800xt_recipe_gate",
     "rdna3_elf_scr_audit_gate",
+    # Gates added in the KFD Wave A-D / Next-Gen / Lean 4 expansion (2a76d38+).
+    "kfd_wave_abcd_ports_cpp",
+    "kfd_wave_ports_lean_proofs",
+    "dual_gpu_hetero_lean_proofs",
+    "hetero_2gpu_lean_proofs",
+    "nextgen_static_parity",
+    "kfd_unified_bench_self_test",
+    "gen_hsaco_metadata_self_test",
     "python_unittests",
     "node_esm_tests",
 )
@@ -93,11 +101,71 @@ def extend_stub_with_required_gates(root: Path) -> None:
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("// fixture\n", encoding="utf-8")
-    lean = root / mod.LEAN_PROOFS_REL_PATH
-    lean.parent.mkdir(parents=True, exist_ok=True)
-    lean.write_text("".join(f"theorem t{i} : True := True.intro\n" for i in range(mod.MIN_LEAN_THEOREMS)))
+
+    def _lean_fixture(rel: str, min_theorems: int) -> None:
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(f"theorem t{i} : True := True.intro\n" for i in range(min_theorems)), encoding="utf-8")
+
+    _lean_fixture(mod.LEAN_PROOFS_REL_PATH, mod.MIN_LEAN_THEOREMS)
+    for suffix in range(47, 60):
+        _lean_fixture(
+            getattr(mod, f"S11P{suffix}_LEAN_PROOFS_REL_PATH"),
+            getattr(mod, f"MIN_S11P{suffix}_LEAN_THEOREMS"),
+        )
+    for rel in (
+        "proofs/lean/StrataKfdWavePortsProofs.lean",
+        "proofs/lean/StrataDualGpuHeteroProofs.lean",
+        "proofs/lean/StrataHetero2GpuProofs.lean",
+    ):
+        _lean_fixture(rel, 1)
     for name in ("streaming_gap_gate.py", "qwen4_rx7800xt_recipe_bench.py", "rdna3_elf_scr_audit.py"):
         (root / "tools" / name).write_text("import sys\nassert sys.argv[1:] == ['--self-test']\nprint('PASS')\n")
+    (root / "tools" / "kfd_unified_bench.py").write_text(
+        "import sys\nassert sys.argv[1:] == ['--self-test']\nprint('PASS')\n", encoding="utf-8"
+    )
+    for helper in ("check_lean_proofs.py", "verify_all_lean_proofs.py"):
+        (root / "tools" / helper).write_text(
+            (SCRIPT_PATH.parent / helper).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    gen_hsaco = root / "engine/src/kfd_native/tools/gen_hsaco_metadata.py"
+    gen_hsaco.parent.mkdir(parents=True, exist_ok=True)
+    gen_hsaco.write_text("import sys\nassert sys.argv[1:] == ['--self-test']\nprint('PASS')\n", encoding="utf-8")
+    cpp_fixture = root / "engine/src/kfd_native/tests/test_kfd_wave_abcd_ports.cpp"
+    cpp_fixture.parent.mkdir(parents=True, exist_ok=True)
+    cpp_fixture.write_text("int main() { return 0; }\n", encoding="utf-8")
+
+    hip_dir = root / "engine/src/glimmer/hip"
+    hip_dir.mkdir(parents=True, exist_ok=True)
+    nextgen_headers = {
+        "glimmer_mx_q8k_gfx1101.hpp": "static_assert(sizeof(MxQ8KBlock256) == 272);\n",
+        "glimmer_pf64_fa2_cuboid_gfx1101.hpp": "static_assert(kFa2LdsTotalBytes <= 32768u);\n",
+        "glimmer_tree32_lockstep_gfx1101.hpp": (
+            "static_assert(kLdsIq3sTotalBytes <= 32768u);\n"
+            "static_assert(kLdsIq3xxsTotalBytes <= 32768u);\n"
+        ),
+        "glimmer_wmma_gqa16_verify_gfx1101.hpp": "static_assert(kTotalLdsBytes <= 32768u);\n",
+    }
+    for name, guard in nextgen_headers.items():
+        (hip_dir / name).write_text(guard, encoding="utf-8")
+    launchers = (
+        "launch_nextgen_mx_q8k_quantize_f32",
+        "launch_nextgen_wmma_gqa16_verify",
+        "launch_nextgen_build_cuboid_pages16",
+        "launch_nextgen_pf64_fa2_cuboid_prefill",
+        "launch_nextgen_tree32_lockstep_splitrow_f16",
+    )
+    (hip_dir / "glimmer_dflash2_gfx1101.hip").write_text(
+        "".join(f"void {name}();\n" for name in launchers), encoding="utf-8"
+    )
+    kfd_dir = root / "engine/src/kfd_native"
+    (kfd_dir / "kfd_reasoning_guard.hpp").write_text(
+        "reserve_tokens = 384;\n"
+        "std::array<int32_t, 6> kNormalBridge;\n"
+        "std::array<int32_t, 4> kToolBridge;\n",
+        encoding="utf-8",
+    )
+    (kfd_dir / "strata_glimmer_kfd.cpp").write_text("MuseReasoningGuard reasoning_guard;\n", encoding="utf-8")
 
 
 def _create_stub_passing_repo(root: Path) -> None:
@@ -512,8 +580,10 @@ class TestCiHardwareFreeAll(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self._assert_valid_schema(payload)
             self.assertFalse(payload["ok"])
-            self.assertEqual(payload["summary"]["missing_gates"], 8)
-            self.assertEqual(payload["summary"]["failed"], 9)
+            # 8 original + 6 KFD/Lean self-test scripts added by 2a76d38+ (14 total);
+            # untouched_dirs passes and glimmer/nextgen fail static checks without missing scripts.
+            self.assertEqual(payload["summary"]["missing_gates"], 14)
+            self.assertEqual(payload["summary"]["failed"], 16)
             # untouched_dirs still passes in an empty overlay
             by_id = {g["id"]: g for g in payload["gates"]}
             self.assertEqual(by_id["untouched_dirs"]["status"], "PASS")

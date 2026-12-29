@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <vector>
@@ -31,7 +32,8 @@ class MockGpuVisionBackend final : public strata::glimmer::vision_pipeline::IVis
                           const strata::glimmer::vision::PerceptionConfig&,
                           strata::core::VisionOut&,
                           strata::glimmer::vision_pipeline::VisionDispatchStats&,
-                          std::string*) override {
+                          std::string*,
+                          const std::function<bool()>&) override {
     return true;
   }
   bool is_gpu_resident() const noexcept override { return resident; }

@@ -361,7 +361,7 @@ bool hip_dequant_wide_env() {
 }
 #endif
 bool dequant_wide_on() {
-    static const int env = []() {
+    const int env = []() {
         const char* v_env = std::getenv("STRATA_DEQUANT_WIDE");
         return (v_env != nullptr && v_env[0] != '\0') ? (parse_env_nonzero(v_env, false) ? 1 : 0) : -1;
     }();

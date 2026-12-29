@@ -207,11 +207,11 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
             throw std::invalid_argument("native GDN requires aligned input spans disjoint from state and output");
     }
     const float scale = 1.0f / sqrtf(float(S));
-    static const bool nan_guard = [] {
+    const bool nan_guard = [] {
         const char* ng_env = std::getenv("STRATA_GDN_NAN_GUARD");
         return ng_env == nullptr || ng_env[0] != '0' || ng_env[1] != '\0';
     }();
-    static const bool readonly = [] {
+    const bool readonly = [] {
         const char* ro_env = std::getenv("STRATA_GDN_READONLY");
         return ro_env != nullptr && ro_env[0] == '1' && ro_env[1] == '\0';
     }();

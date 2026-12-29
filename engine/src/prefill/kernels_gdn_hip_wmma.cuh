@@ -50,7 +50,7 @@ inline int64_t gdn_parse_env_i64(const char* v, int64_t def) {
 }
 
 inline int gdn_chunked_env() {   // -1 unset, else the number
-    static const int cached = [] {
+    const int cached = [] {
         const char* e = std::getenv("STRATA_GDN_CHUNKED");
         return (e == nullptr || e[0] == '\0') ? -1 : gdn_parse_env_int(e, 0);
     }();
@@ -71,7 +71,7 @@ inline bool gdn_chunked_auto(int64_t T) {
 // Opt-in Wave32 BF16->FP32 WMMA chunked GDN prefill on RDNA3 / gfx11 (default OFF, ΔKLD=0.0 when off).
 // Compile-time STRATA_GDN_MMA_DEFAULT=1 (CMake option STRATA_GDN_MMA) sets the default; runtime STRATA_GDN_MMA=1/0 overrides.
 inline bool gdn_mma_bf16_on() {
-    static const bool cached = [] {
+    const bool cached = [] {
         const char* e = std::getenv("STRATA_GDN_MMA");
         if (e != nullptr && e[0] != '\0') return gdn_parse_env_int(e, 0) != 0;
 #if defined(STRATA_GDN_MMA_DEFAULT) && STRATA_GDN_MMA_DEFAULT
@@ -85,7 +85,7 @@ inline bool gdn_mma_bf16_on() {
 // Wave AA (AA-7): Opt-in (default OFF, ΔKLD=0.0 when unset) RDNA3 gfx1101 WMMA GroupSize=8 tile swizzling
 // and s_setprio(1/0) wave priority bracketing.
 inline bool rdna3_wmma_swizzle_enabled() {
-    static const bool cached = gdn_parse_env_int(std::getenv("STRATA_RDNA3_WMMA_SWIZZLE"), 0) > 0;
+    const bool cached = gdn_parse_env_int(std::getenv("STRATA_RDNA3_WMMA_SWIZZLE"), 0) > 0;
     return cached;
 }
 __device__ __forceinline__ float gw_safe_exp(float x) {
@@ -902,7 +902,7 @@ void* gdn_split_tp_buf(size_t bytes, hipStream_t s) {
     return ptr;
 }
 bool gdn_chunked_split_on() {
-    static const bool cached = [] {
+    const bool cached = [] {
         const char* v = std::getenv("STRATA_GDN_CHUNKED_SPLIT");
         return v != nullptr && v[0] == '1';
     }();
@@ -912,7 +912,7 @@ bool gdn_chunked_split_on() {
 // Opt-in zero-hipMalloc D_v=128 -> 2x64 split (64 blocks across 60 CUs on RX 7800 XT gfx1101).
 // Default OFF (0) for safe A/B comparison; ΔKLD=0.0 when unset.
 inline bool gdn_wmma_dv_split_on() {
-    static const bool cached = [] {
+    const bool cached = [] {
         const char* v = std::getenv("STRATA_PF_GDN_WMMA_DV_SPLIT");
         return v != nullptr && v[0] != '\0' && gdn_parse_env_int(v, 0) > 0;
     }();
@@ -937,9 +937,9 @@ struct GdnFactorModes {
     GdnOnceRoute decay = GdnOnceRoute::other, factors = GdnOnceRoute::other;
 };
 [[maybe_unused]] GdnFactorModes gdn_factor_modes(bool gfx1101, bool swizzle, bool split, int64_t t) {
-    static const char* const env_gram = std::getenv("STRATA_PF_GDN_GRAM_ONCE");
-    static const char* const env_decay = std::getenv("STRATA_PF_GDN_DECAY_ONCE");
-    static const char* const env_factors = std::getenv("STRATA_PF_GDN_FACTORS_ONCE");
+    const char* const env_gram = std::getenv("STRATA_PF_GDN_GRAM_ONCE");
+    const char* const env_decay = std::getenv("STRATA_PF_GDN_DECAY_ONCE");
+    const char* const env_factors = std::getenv("STRATA_PF_GDN_FACTORS_ONCE");
     GdnFactorModes out;
     out.gram = gdn_gram_route(env_gram, gfx1101, swizzle, split, t, HK, HV);
     out.decay = gdn_once_route(env_decay, gfx1101, swizzle, split, t, HK, HV);
@@ -1043,9 +1043,9 @@ void gdn_launch_gfx11_wmma(float* state, const float* h, const _Float16* h16, co
         scan = fm.decay;
         factor_route = fm.factors;
         if (scan != GdnOnceRoute::once) {
-            static const char* const env_v_half = std::getenv("STRATA_PF_GDN_V_HALF");
-            static const char* const env_direct = std::getenv("STRATA_PF_GDN_DIRECT_OUT");
-            static const char* const env_causal = std::getenv("STRATA_PF_GDN_CAUSAL_P");
+            const char* const env_v_half = std::getenv("STRATA_PF_GDN_V_HALF");
+            const char* const env_direct = std::getenv("STRATA_PF_GDN_DIRECT_OUT");
+            const char* const env_causal = std::getenv("STRATA_PF_GDN_CAUSAL_P");
             half = gdn_once_route(env_v_half, gfx1101_wave32, swizzle, split, T, HK, HV);
             if (half != GdnOnceRoute::once) {
                 direct = gdn_once_route(env_direct, gfx1101_wave32, swizzle, split, T, HK, HV);
@@ -1199,7 +1199,7 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
     const bool gfx11 = (arch_bits & 2u) != 0;
     const bool gfx12 = (arch_bits & 4u) != 0;
     if (!gfx11 && !gfx12) return false;
-    static const bool gdn_fuse_disabled = [] {
+    const bool gdn_fuse_disabled = [] {
         const char* f = std::getenv("STRATA_GDN_FUSE");
         return f != nullptr && f[0] != '\0' && gdn_parse_env_int(f, 1) == 0;
     }();
@@ -1210,11 +1210,11 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
     const bool use_bf16_mma = gfx11 && mma_bf16;
     bool use_gfx11 = false;
     if (gfx11) {
-        static const bool fuse_gfx11_on = [] {
+        const bool fuse_gfx11_on = [] {
             const char* gf_v = std::getenv("STRATA_GDN_FUSE_GFX11");
             return gf_v != nullptr && gf_v[0] == '1';
         }();
-        static const int64_t gfx11_min_t = gdn_parse_env_i64(std::getenv("STRATA_GDN_CHUNKED_MIN"), (int64_t) 2048);
+        const int64_t gfx11_min_t = gdn_parse_env_i64(std::getenv("STRATA_GDN_CHUNKED_MIN"), (int64_t) 2048);
         if (fuse_gfx11_on) {
             use_gfx11 = T >= gfx11_min_t;
         }
@@ -1234,7 +1234,7 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
     GdnOnceRoute norm = GdnOnceRoute::other;
 #if defined(__linux__)
     if (use_gfx11 && !use_bf16_mma && S == 128 && HK == 16 && HV == 32) {
-        static const char* const env_conv_norm = std::getenv("STRATA_PF_GDN_CONV_NORM_ONCE");
+        const char* const env_conv_norm = std::getenv("STRATA_PF_GDN_CONV_NORM_ONCE");
         norm = gdn_once_route(env_conv_norm, gfx1101_wave32, swizzle, split, T, HK, HV);
     }
 #endif

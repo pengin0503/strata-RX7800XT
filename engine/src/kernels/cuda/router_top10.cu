@@ -1085,7 +1085,7 @@ template <bool LOGIT_FIRST, bool FAST_EXP = false>
 void launch_w32(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights, void* stream) {
     if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
     if constexpr (!LOGIT_FIRST && !FAST_EXP) {
-        static const bool use_8wave = []() {
+        const bool use_8wave = []() {
             const char* v = std::getenv("STRATA_ROUTER_8WAVE");
             return v != nullptr && v[0] == '1' && v[1] == '\0';
         }();

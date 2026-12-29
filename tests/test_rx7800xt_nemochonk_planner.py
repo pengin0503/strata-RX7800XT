@@ -175,7 +175,9 @@ class TestZeroSsdBoundaryAndHardwareProfiles(unittest.TestCase):
         u_prof, u_budget = planner.resolve_hardware_profile("ubuntu_rocm102")
         w_prof, w_budget = planner.resolve_hardware_profile("windows_wddm")
 
-        self.assertAlmostEqual(u_prof.total_zero_ssd_budget_gib, 42.5, places=4)
+        # VRAM usable 14.5 -> 15.5 GiB (total 42.5 -> 43.5 GiB) from commit 2a76d38
+        # and docs/NEXT_ACTION.md / AGENTS.md headless ROCm 10.2 budget.
+        self.assertAlmostEqual(u_prof.total_zero_ssd_budget_gib, 43.5, places=4)
         self.assertAlmostEqual(w_prof.total_zero_ssd_budget_gib, 37.7, places=4)
         self.assertEqual(u_prof.vram_bw_gbps, 624.0)
         self.assertEqual(u_prof.ram_bw_gbps, 75.0)

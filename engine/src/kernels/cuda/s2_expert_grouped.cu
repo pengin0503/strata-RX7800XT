@@ -92,7 +92,7 @@ std::atomic<int> g_last_path{-1};
 bool old_kernels() {
     const int s = g_select_old.load(std::memory_order_relaxed);
     if (s >= 0) return s != 0;
-    static const bool env_old = []() {
+    const bool env_old = []() {
         const char* e = std::getenv("STRATA_OLD_GROUPED");
         return e != nullptr && e[0] == '1';
     }();
@@ -101,7 +101,7 @@ bool old_kernels() {
 
 long long pair_min_hits() {
     if (g_select_old.load(std::memory_order_relaxed) >= 0) return 0;
-    static const long long env_min = []() {
+    const long long env_min = []() {
         const char* e = std::getenv("STRATA_GROUPED_PAIR_MIN_HITS");
         if (e == nullptr || e[0] == '\0') return 0LL;
         char* end = nullptr;
@@ -153,7 +153,7 @@ void launch_hit_gu(bool fast, const uint8_t* blob_base, const int32_t* slot_inde
 }
 
 bool swiglu_q8_on() {
-    static const bool v = []() {
+    const bool v = []() {
         const char* e = std::getenv("STRATA_S2_SWIGLU_Q8");
         return e == nullptr || e[0] != '0';
     }();

@@ -72,7 +72,7 @@ inline constexpr int kGfx1101Wgps = 30;
 //   - "0" -> disabled.
 // ============================================================================
 inline bool env_enabled() noexcept {
-    static const bool cached = []() noexcept {
+    const bool cached = []() noexcept {
         const char* v = std::getenv("STRATA_SWIFT_ASM_GR_HC_VOPD_W5");
         if (v == nullptr || v[0] == '\0') return true;
         return !(v[0] == '0' && v[1] == '\0');

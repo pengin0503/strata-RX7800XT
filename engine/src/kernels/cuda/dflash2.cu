@@ -62,7 +62,7 @@ inline int df2_env_gemm() noexcept {
 
 #if !defined(__HIPCC__)
 inline bool df2_env_attn_tc_ok() noexcept {
-    static const bool v = []() {
+    const bool v = []() {
         const char* e = std::getenv("STRATA_DF2_ATTN_TC");
         return !(e && e[0] == '0');
     }();
@@ -70,7 +70,7 @@ inline bool df2_env_attn_tc_ok() noexcept {
 }
 
 inline bool df2_env_gemm_tc_ok() noexcept {
-    static const bool v = []() {
+    const bool v = []() {
         const char* e = std::getenv("STRATA_DF2_GEMM_TC");
         return e != nullptr && e[0] != '\0' && e[0] != '0';
     }();

@@ -55,6 +55,7 @@ def _build_and_run_once(gpp: str, cpp_src: Path, repo_root: Path, extra_flags: l
             "-Werror",
             *extra_flags,
             f"-I{repo_root}",
+            f"-I{repo_root / 'engine' / 'include'}",
             str(cpp_src),
             "-o",
             binary,

@@ -77,7 +77,7 @@ inline GuardrailStatus check_guardrails(float tau = 0.0f) noexcept {
         bool async_launch;
         bool bad_prob_gate;
     };
-    static const GuardEnvCache kEnv = []() noexcept {
+    const GuardEnvCache kEnv = []() noexcept {
         const char* opt = std::getenv("STRATA_HIP_GFX1101_SPEC_VERIFY_SB");
         const bool fw = (opt != nullptr && std::strcmp(opt, "force") == 0);
         const bool en = fw || (opt != nullptr && opt[0] == '1' && opt[1] == '\0');
@@ -92,7 +92,6 @@ inline GuardrailStatus check_guardrails(float tau = 0.0f) noexcept {
             bad_gate,
         };
     }();
-    const bool force_w32 = kEnv.force_w32;
     if (!kEnv.enabled) {
         st.reason = "STRATA_HIP_GFX1101_SPEC_VERIFY_SB is OFF (default)";
         return st;
@@ -164,7 +163,7 @@ inline GuardrailStatus check_guardrails(float tau = 0.0f) noexcept {
         st.reason = "device is not Wave32";
         return st;
     }
-    if (!st.gfx1101_ok && !force_w32) {
+    if (!st.gfx1101_ok && !kEnv.force_w32) {
         st.reason = "device is not gfx1101 (set STRATA_HIP_GFX1101_SPEC_VERIFY_SB=force to override on Wave32)";
         return st;
     }
@@ -181,7 +180,7 @@ inline bool smallbatch_verify_enabled(float tau = 0.0f) noexcept {
 }
 
 inline bool swift_tree_spec_enabled() noexcept {
-    static const bool cached = []() noexcept {
+    const bool cached = []() noexcept {
         const char* v = std::getenv("STRATA_SWIFT_TREE_SPEC");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
@@ -189,7 +188,7 @@ inline bool swift_tree_spec_enabled() noexcept {
 }
 
 inline int swift_tree_max_nodes(int fallback = 16) noexcept {
-    static const int kParsed = []() noexcept {
+    const int kParsed = []() noexcept {
         const char* v = std::getenv("STRATA_SWIFT_TREE_MAX_NODES");
         if (v == nullptr || v[0] == '\0') return -1;
         char* end = nullptr;

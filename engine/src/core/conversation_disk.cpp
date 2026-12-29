@@ -59,7 +59,7 @@ constexpr uint64_t kFnvOffset = 14695981039346656037ull, kFnvPrime = 10995116282
 constexpr size_t kStreamBufBytes = 1024u * 1024u;
 
 const char* env_drive_temp() noexcept {
-    static const char* const cached = []() noexcept -> const char* {
+    const char* const cached = []() noexcept -> const char* {
         const char* v = std::getenv("STRATA_DRIVE_TEMP");
         return (v != nullptr && v[0] != '\0') ? v : nullptr;
     }();

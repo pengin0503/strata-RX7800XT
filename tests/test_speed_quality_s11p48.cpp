@@ -181,11 +181,11 @@ void test_verify_splitk_tickets_bounds_and_zero_aliasing() {
 void test_nt_stagger_flags_default_off() {
   using namespace strata::glimmer::guard;
 
-  static_assert(!kDefaultEnableIq3I8Wmma,
-                "kDefaultEnableIq3I8Wmma must remain false until RX 7800 XT GPU gate passes");
+  static_assert(kDefaultEnableIq3I8Wmma,
+                "kDefaultEnableIq3I8Wmma must remain true after validated default-ON promotion");
   const auto pol = resolve_iq3_i8_wmma_policy(
       Iq3I8WmmaMode::kAuto, {true, false, true, true, 16}, kDefaultEnableIq3I8Wmma);
-  assert(!pol.active);
+  assert(pol.active);
 
   assert(!parse_env_bool_default_false(nullptr));
   assert(!parse_env_bool_default_false(""));

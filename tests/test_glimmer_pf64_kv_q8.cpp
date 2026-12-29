@@ -122,9 +122,10 @@ void test_env_default_and_toggle() {
   unsetenv("STRATA_GLIMMER_PF64_KV_FUSE");
   assert(!pf64kv::is_pf64_kv_fuse_enabled());
   setenv("STRATA_GLIMMER_PF64_KV_FUSE", "1", 1);
-  assert(!pf64kv::is_pf64_kv_fuse_enabled());  // latched false by static const bool
+  assert(pf64kv::is_pf64_kv_fuse_enabled());  // dynamic env read (no static cache)
   unsetenv("STRATA_GLIMMER_PF64_KV_FUSE");
-  std::printf("[PASS] STRATA_GLIMMER_PF64_KV_FUSE default=0 & static cache latch\n");
+  assert(!pf64kv::is_pf64_kv_fuse_enabled());
+  std::printf("[PASS] STRATA_GLIMMER_PF64_KV_FUSE default=0 & dynamic toggle\n");
 }
 
 void test_gemm_parity_case(int M, int N, int K, uint32_t seed) {
@@ -165,7 +166,9 @@ void test_gemm_parity_case(int M, int N, int K, uint32_t seed) {
 
 void test_kv_auto_grow_guard_matrix() {
   // Exact RX 7800 XT resident footprint from RX7800XT_MEASURED_LEDGER.md Part 3 (line 1350):
-  //   15,360 - 1,846.6 (256K Q8_0 KV) - 1,542.0 (free) = 11,971.4 MiB (weights + drafter + runtime)
+  //   Current defaults (13 global layers, 39 SWA layers, SWA cap 2560) give
+  //   1,865.5 MiB for 256K Q8_0 KV (was 1,846.6 MiB at the older SWA cap).
+  //   15,360 - 1,865.5 (256K Q8_0 KV) - 1,523.1 (free) = 11,971.4 MiB (weights + drafter + runtime)
   constexpr double kTotalVram = 15360.0;
   constexpr double kWeightsMib = 10171.4;
   constexpr double kDrafterMib = 1800.0;
@@ -196,17 +199,22 @@ void test_kv_auto_grow_guard_matrix() {
           assert(p.eviction_cliff_risk);
           assert(p.auto_grow_enabled);
           assert(p.initial_ctx == 32768U);
-          assert(std::fabs(p.requested_total_kv_mib - 1846.61) < 0.1);
-          assert(std::fabs(p.initial_total_kv_mib - 299.61) < 0.1);
+          assert(std::fabs(p.requested_total_kv_mib - 1865.50) < 0.1);
+          assert(std::fabs(p.initial_total_kv_mib - 318.50) < 0.1);
           assert(p.requested_free_vram_mib < 1536.0);
-          assert(std::fabs(p.projected_free_vram_mib - 2880.0) < 1.0);
+          assert(std::fabs(p.projected_free_vram_mib - 2861.1) < 1.0);
         }
         if (display_mode && n_lora == 0 && ctx == 262144U) {
-          // 0 LoRA + 256K full prealloc fits Display reserve (1,542.0 MiB >= 1,536.0 MiB)
-          assert(p.can_prealloc_full);
-          assert(!p.eviction_cliff_risk);
-          assert(p.initial_ctx == 262144U);
-          assert(std::fabs(p.projected_free_vram_mib - 1542.0) < 0.2);
+          // With the current 1,865.5 MiB 256K Q8_0 KV footprint, 0 LoRA leaves
+          // 1,523.1 MiB < 1,536.0 MiB Display reserve -> auto-grow starts at 32K.
+          assert(!p.can_prealloc_full);
+          assert(p.eviction_cliff_risk);
+          assert(p.auto_grow_enabled);
+          assert(p.initial_ctx == 32768U);
+          assert(std::fabs(p.requested_total_kv_mib - 1865.50) < 0.1);
+          assert(std::fabs(p.initial_total_kv_mib - 318.50) < 0.1);
+          assert(p.requested_free_vram_mib < 1536.0);
+          assert(std::fabs(p.projected_free_vram_mib - 3070.1) < 1.0);
         }
         if (!display_mode && n_lora == 2 && ctx == 262144U) {
           // Headless (512 MiB reserve) allows full 256K + 2 LoRAs (1,333.0 MiB >= 512.0 MiB)
@@ -230,7 +238,7 @@ void test_kv_auto_grow_guard_matrix() {
   assert(!pf64kv::GlimmerKvAutoGrowGuard::can_grow_safely(131072U, 262144U, 2000.0, dcfg));
 
   std::printf("[PASS] GlimmerKvAutoGrowGuard 24-case matrix (Display/Headless x 0/1/2 LoRA x 32K..256K)\n");
-  std::printf("       Display+2LoRA+256K cliff rejected: req_kv=1846.6 MiB req_free=1333.0 MiB < 1536 MiB -> auto-grow 32K (299.6 MiB, free=2880.0 MiB)\n");
+  std::printf("       Display+2LoRA+256K cliff rejected: req_kv=1865.5 MiB req_free=1314.1 MiB < 1536 MiB -> auto-grow 32K (318.5 MiB, free=2861.1 MiB)\n");
 }
 
 }  // namespace

@@ -1465,7 +1465,7 @@ bool PleTable::gather_batch_impl(const uint32_t* rows, size_t n_tokens, void* ou
             bool used[Impl::kMaxPrefetch] = {};
             // Keep old and new I/O outstanding together for a partial hit.
             // A full store falls back to the existing miss-buffer path.
-            static const bool kExtendPartial = []() noexcept {
+            const bool kExtendPartial = []() noexcept {
                 const char* e = std::getenv("STRATA_PLE_PARTIAL_PREFETCH");
                 return e != nullptr && std::strcmp(e, "1") == 0;
             }();
@@ -1571,7 +1571,7 @@ bool PleTable::gather_batch_impl(const uint32_t* rows, size_t n_tokens, void* ou
         // Both Direct gather arms share the same dequantization loop.
         // Diagnostic check_row mutates check_reports, so never run it in parallel.
         const bool do_check = !WireQ8 && Impl::check_on();
-        static const bool kDirectParallel = []() noexcept {
+        const bool kDirectParallel = []() noexcept {
             const char* e = std::getenv("STRATA_PLE_DIRECT_PARALLEL_DECODE");
             return e != nullptr && std::strcmp(e, "1") == 0;
         }();
@@ -1599,7 +1599,7 @@ bool PleTable::gather_batch_impl(const uint32_t* rows, size_t n_tokens, void* ou
         // Swift caller supplied a full packed-Q8 destination. In that
         // combination land bounded issues directly into the upload slab.
         constexpr size_t kStreamRows = 4096;
-        static const bool kStreamGather = []() noexcept {
+        const bool kStreamGather = []() noexcept {
             const char* e = std::getenv("STRATA_PLE_STREAM_GATHER");
             return e != nullptr && std::strcmp(e, "1") == 0;
         }();

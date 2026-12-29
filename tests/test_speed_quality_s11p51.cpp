@@ -29,10 +29,10 @@ void test_prefix_reuse_max_cap_and_n_minus_1_checkpoint() {
 
   const auto d1 = cache.plan_reuse({10, 20, 30, 40}, 1ULL);
   cache.record_turn_completion({10, 20, 30, 40}, {50, 60, 70, 80}, d1, 1ULL);
-  // 4 + 4 = 8 tokens must be capped to max_cached_tokens = 6.
-  assert(cache.cached_tokens.size() == 6U);
-  assert(cache.cached_tokens[0] == 10);
-  assert(cache.cached_tokens[5] == 60);
+  // 4 + 4 = 8 tokens exceeds max_cached_tokens = 6; record_turn_completion
+  // intentionally clears instead of retaining a truncated live-KV view
+  // (glimmer_serve_prefix_reuse.hpp "Never retain a truncated view").
+  assert(cache.cached_tokens.empty());
 
   // N-1 prompt-end checkpoint planner (RedStrata 21ce403b).
   std::vector<int32_t> short_prompt(100U, 7);

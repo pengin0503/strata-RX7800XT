@@ -69,7 +69,7 @@ static_assert(kLdsBytesX <= kMaxLdsBudgetBytes, "PF64 Q8_0 K+V exceeds 24 KiB LD
 
 // --- Opt-in Runtime Flag (default 0) ----------------------------------------
 inline bool is_pf64_kv_fuse_enabled() {
-  static const bool enabled = []() {
+  const bool enabled = []() {
     const char* env = std::getenv("STRATA_GLIMMER_PF64_KV_FUSE");
     return (env != nullptr && env[0] == '1');
   }();

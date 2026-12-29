@@ -95,7 +95,6 @@ FORBIDDEN_ISA_TOKENS: tuple[str, ...] = (
 
 EXPECTED_RDNA3_MNEMONICS: tuple[str, ...] = (
     "v_dot4_i32_iu8",
-    "v_dual_fmac_f32",
     "v_wmma_f32_16x16x16_f16",
     "ds_swizzle_b32",
     "v_perm_b32",

@@ -32,6 +32,8 @@
 #include "../../../include/strata/gfx1101/fast_math_asm.cuh"
 #endif
 #include "nemochonk_hip_backend.hpp"
+#include "../nemochonk_rdna3_v0238_adapt.hpp"
+#include "../../glimmer/hip/nc_elastic_hip.hpp"
 
 #if defined(__has_include)
 #if __has_include("../../kernels/hip/gfx1101_hip_graph_aql_dispatch.cuh")

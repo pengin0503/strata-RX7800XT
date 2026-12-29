@@ -117,7 +117,7 @@ inline void finish_launch(const char* what, void* stream) {
 }
 
 inline bool universal_fused_act_enabled() {
-    static const bool s_on = [] {
+    const bool s_on = [] {
         const char* e = std::getenv("STRATA_UNIVERSAL_FUSED_ACT");
         if (!e || !e[0]) return false;
         auto eq_ci = [](const char* a, const char* b) {
@@ -809,7 +809,7 @@ void copy_swift_verify_packet(int rows, int pitch, int32_t* tok, const int32_t* 
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
     if (n <= 0 || copies == nullptr) return;
     if (n > 8) { std::fprintf(stderr, "copy_from_mapped_multi: at most 8 copies\n"); std::exit(1); }
-    static const bool s_disable_multi = [] {
+    const bool s_disable_multi = [] {
         const char* multi_e = std::getenv("STRATA_MTP_MULTI_COPY");
         return multi_e != nullptr && multi_e[0] == '0';
     }();
@@ -834,7 +834,7 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
         if (grid.total - start > widest) widest = grid.total - start;
     }
     if (!grid.total) return;
-    static const bool s_packed = [] {
+    const bool s_packed = [] {
         const char* packed = std::getenv("STRATA_MTP_MULTI_COPY_PACK_GRID");
         return packed != nullptr && packed[0] == '1' && packed[1] == '\0';
     }();

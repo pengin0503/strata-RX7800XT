@@ -74,7 +74,7 @@ inline constexpr float kSubnormalFloor = 1.17549435e-38f;  // FLT_MIN
 // Opt-in runtime flag helper: STRATA_GR_T26_LOWVGPR=0|1 (default: 0)
 // ============================================================================
 inline bool env_enabled() {
-    static const bool cached = []() noexcept {
+    const bool cached = []() noexcept {
         const char* v = std::getenv("STRATA_GR_T26_LOWVGPR");
         return (v != nullptr && v[0] == '1' && v[1] == '\0');
     }();

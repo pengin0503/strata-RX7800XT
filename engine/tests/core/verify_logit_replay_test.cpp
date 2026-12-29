@@ -89,12 +89,22 @@ void diagnostics_unchanged() {
             if (mode == 5 || mode == 6) row[shape / 2] = 2.0f;
             const float pivot = *std::max_element(row.begin(), row.end());
             for (int omit : {-7, -1, 0, shape / 2, shape - 1, shape}) {
-                double old_sum = 0, old_mask = 0;
+                // Wave s11p33 / 2a76d38: logprob_ordered_sums uses Neumaier compensated FP64
+                // summation; the oracle must use the same compensated accumulation (exact `==`),
+                // not naive `+=` which drifts by O(V*eps) over a 248k-262k vocab.
+                double old_sum = 0, old_sum_c = 0, old_mask = 0, old_mask_c = 0;
+                auto neumaier = [](double& s, double& c, double v) {
+                    const double t = s + v;
+                    c += (std::fabs(s) >= std::fabs(v)) ? ((s - t) + v) : ((v - t) + s);
+                    s = t;
+                };
                 for (int id = 0; id < shape; ++id) {
                     const double e = std::exp(double(row[id]) - pivot);
-                    old_sum += e;
-                    if (id != omit) old_mask += e;
+                    neumaier(old_sum, old_sum_c, e);
+                    if (id != omit) neumaier(old_mask, old_mask_c, e);
                 }
+                old_sum += old_sum_c;
+                old_mask += old_mask_c;
                 const int64_t extra = omit >= 0 && omit < shape ? omit : -1;
                 const auto sums = logprob_ordered_sums(row.data(), shape, pivot, extra);
                 check(sums.sum == old_sum && sums.without == (extra >= 0 ? old_mask : 0), "same ordered double sum/mask or dead zero");

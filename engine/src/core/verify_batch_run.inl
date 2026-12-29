@@ -598,7 +598,7 @@ std::atomic<long long> g_nf_windows{0};
 // STRATA_NAN_INJECT=<n>[,<n>...] (debug): the windows (counted from 1 over the process) the guard reports as non-finite.
 // Dynamic zero-allocation parse (reads env on demand, no heap vector).
 bool nan_inject_should_trigger(uint32_t nf_mask, long long& triggered_window) noexcept {
-    static const char* const e = std::getenv("STRATA_NAN_INJECT");
+    const char* const e = std::getenv("STRATA_NAN_INJECT");
     if (e == nullptr || *e == '\0') return false;
     bool has_pos = false;
     for (const char* q = e; *q != '\0';) {

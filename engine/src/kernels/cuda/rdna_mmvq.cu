@@ -964,7 +964,7 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
 #endif
     if (use_nt && !use_head_w32 && !use_v2 && n_out >= 65536 && (arch_flags & 8u)) {
         namespace qr = q6_head_reduce;
-        static const char* const mode = []() -> const char* {
+        const char* const mode = []() -> const char* {
             const char* m = std::getenv("STRATA_RDNA3_Q6K_HEAD_WIDE");
             if (!m || m[1] != '\0') return nullptr;
             if (m[0] == '0') return "0";

@@ -225,7 +225,11 @@ class TestHipProtoTurboQuantPolarQjl(unittest.TestCase):
         self.assertEqual(report["counts"]["P2"], 0, f"P2 findings: {report['findings']}")
 
     def test_cpp20_host_harness_verification(self) -> None:
-        exec_base = "/var/tmp" if os.path.isdir("/var/tmp") else None
+        exec_base = (
+            "/var/tmp"
+            if os.path.isdir("/var/tmp") and os.access("/var/tmp", os.W_OK)
+            else None
+        )
         with tempfile.TemporaryDirectory(prefix="turboquant_polar_qjl_", dir=exec_base) as tmpdir:
             tmp = Path(tmpdir)
             src, exe = tmp / "harness.cpp", tmp / "harness"

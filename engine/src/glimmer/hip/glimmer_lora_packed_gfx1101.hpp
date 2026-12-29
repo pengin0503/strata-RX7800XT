@@ -77,7 +77,7 @@ inline constexpr std::size_t kSlotTmpStrideFloats =
 // (`use_lora_packed_`). Both currently default OFF; flip BOTH together when
 // promoting STRATA_GLIMMER_LORA_PACKED=1 to default ON on RX 7800 XT.
 inline bool glimmer_lora_packed_enabled() noexcept {
-  static const bool s_enabled = []() -> bool {
+  const bool s_enabled = []() -> bool {
     const char* env = std::getenv("STRATA_GLIMMER_LORA_PACKED");
     if (env == nullptr || env[0] == '\0') return false;
     return env[0] == '1' || env[0] == 'y' || env[0] == 'Y' || env[0] == 't' || env[0] == 'T';

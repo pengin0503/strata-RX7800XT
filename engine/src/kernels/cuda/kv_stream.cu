@@ -576,7 +576,7 @@ static bool swift_clock_for(const KvStreamMap& m, const QsaShapes& s, int64_t ca
            s.idx_top_k == 2048 && s.idx_block == 4 && s.page_size == 4 && cap == 2051;
 }
 static void swift_clock_receipt(bool grouped) {
-    static const bool s_probe = []() {
+    const bool s_probe = []() {
         const char* flag = std::getenv("STRATA_SWIFT_KV_CLOCK_PROBE");
         return flag != nullptr && std::strcmp(flag, "1") == 0;
     }();

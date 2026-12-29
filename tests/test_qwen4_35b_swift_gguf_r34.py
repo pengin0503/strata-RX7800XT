@@ -27,7 +27,9 @@ class TestQwen435BSwiftGgufR34(unittest.TestCase):
         self.assertIn("wave32_reduce_sum_f32", router_cu)
         self.assertIn("q4_router_ld_f4(wp +", router_cu)
         self.assertNotIn("__builtin_nontemporal_load", router_cu)
-        self.assertIn("return *reinterpret_cast<const float4*>(p);", gemv_cu)
+        self.assertIn("const float4* xp = reinterpret_cast<const float4*>(p);", gemv_cu)
+        self.assertIn("xa = xp[0];", gemv_cu)
+        self.assertIn("xb = xp[1];", gemv_cu)
         self.assertNotIn("__builtin_nontemporal_load", gemv_cu)
         self.assertIn("d_router_env, router_n_env", spec_inl)
 

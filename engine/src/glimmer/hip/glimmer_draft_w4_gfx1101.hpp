@@ -48,7 +48,7 @@ inline bool draft_w4_parse_env(const char* val) noexcept {
 }
 
 inline bool draft_w4_enabled() noexcept {
-  static const bool s_enabled = draft_w4_parse_env(std::getenv("STRATA_GLIMMER_DRAFT_W4"));
+  const bool s_enabled = draft_w4_parse_env(std::getenv("STRATA_GLIMMER_DRAFT_W4"));
   return s_enabled;
 }
 

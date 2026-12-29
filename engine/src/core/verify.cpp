@@ -941,8 +941,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // the same place STRATA_DBG_NAN copies from).  One record is
     // {int32 magic, int32 T, int32 n_vocab, int32 record, int64 position}, then T * n_vocab FP32 rows; row 0 is
     // the window's first position (the last prompt token of a prefill), which is what a KL comparison wants.
-    static const char* const logits_path = std::getenv("STRATA_LOGITS_DUMP");
-    static const char* const range = std::getenv("STRATA_LOGITS_DUMP_RANGE");
+    const char* const logits_path = std::getenv("STRATA_LOGITS_DUMP");
+    const char* const range = std::getenv("STRATA_LOGITS_DUMP_RANGE");
     if (logits_path != nullptr && logits_path[0] != '\0') {
         if (range != nullptr) {
             bool captured = false;

@@ -1193,7 +1193,7 @@ constexpr uint64_t kPinnedZen5CacheLine = 64ULL;
 constexpr uint64_t kPinnedMallCapBytes = 52ULL * 1024ULL * 1024ULL;
 
 inline bool pinned_universal_async_prefetch_enabled() noexcept {
-    static const bool enabled = [] {
+    const bool enabled = [] {
         const char* v = std::getenv("STRATA_UNIVERSAL_ASYNC_PREFETCH");
         if (!v || !*v) return false;
         return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||

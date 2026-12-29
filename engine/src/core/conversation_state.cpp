@@ -145,7 +145,7 @@ void set_ple_prev_from_ids(SessionState& ss, const std::vector<int32_t>& ids) {
 }
 
 bool park_trace_on() {
-    static const bool cached = []() noexcept {
+    const bool cached = []() noexcept {
         const char* v = std::getenv("STRATA_PARK_TRACE");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
@@ -272,7 +272,7 @@ VramSlot* vram_slot_for(size_t n, int dev) {
     return best;
 }
 bool ckpt_async_on() {
-    static const bool cached = []() noexcept {
+    const bool cached = []() noexcept {
         const char* v = std::getenv("STRATA_CKPT_ASYNC");
         return v != nullptr && v[0] == '1';
     }();

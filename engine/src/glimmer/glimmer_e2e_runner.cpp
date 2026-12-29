@@ -23,6 +23,10 @@
 #include "hip/glimmer_w7_hotpath_dispatch_gfx1101.hpp"
 #include "glimmer_cpu_embd_lookup.hpp"
 #include "glimmer_vision_pipeline.hpp"
+#include "glimmer_host_pool.hpp"
+#include "hip/glimmer_cond_loop_hip.hpp"
+#include "hip/glimmer_dp4a_pp_gfx1101.cuh"
+#include "hip/glimmer_iq_repack_gfx1101.hpp"
 
 #ifdef STRATA_ENABLE_HIP
 #include <hip/hip_runtime.h>
@@ -2385,16 +2389,16 @@ class GlimmerE2EGpuRunner {
       }
     }
 
-    static const bool s_sudot4_m16_env = []() {
+    const bool s_sudot4_m16_env = []() {
       const char* e = std::getenv("STRATA_GLIMMER_M16_SUDOT4");
       return e != nullptr && e[0] != '\0' && e[0] != '0';
     }();
-    static const bool s_attn_fused_i8_epilogue = []() {
+    const bool s_attn_fused_i8_epilogue = []() {
       const char* e = std::getenv("STRATA_GLIMMER_ATTN_FUSED_I8_EPILOGUE");
       return e != nullptr && e[0] == '1';
     }();
     const bool s_diag_enabled = (std::getenv("STRATA_GLIMMER_DIAG") != nullptr);
-    static const bool s_iq3_i8_pf64_env = []() {
+    const bool s_iq3_i8_pf64_env = []() {
       const char* e = std::getenv("STRATA_GLIMMER_IQ3_I8_PF64");
       return e != nullptr && e[0] == '1';
     }();
@@ -3384,7 +3388,7 @@ class GlimmerE2EGpuRunner {
     df2_proj_by_qtype(df2_.d_fc, df2_.qtype_fc, taps_ptr, df2_.d_g_f32, L, H, 5 * H, s);
     df2_hip::launch_rmsnorm_batched_f16(df2_.d_g_f32, df2_.d_enc_norm, nullptr, df2_.d_g_f16,
                                         L, H, df2_.eps, s);
-    static const bool s_ctx_kv_batch5 = []() {
+    const bool s_ctx_kv_batch5 = []() {
       const char* e = std::getenv("STRATA_GLIMMER_DF2_CTX_KV_BATCH5");
       return (e != nullptr && e[0] == '1');
     }();
@@ -3582,7 +3586,7 @@ class GlimmerE2EGpuRunner {
     const int V = static_cast<int>(cfg_.vocab_size);
 
     // Wave s11p37: cache static DF2 env flags (0 dynamic toggles in tests).
-    static const int apply_emb_norm = []() {
+    const int apply_emb_norm = []() {
       const char* emb_env = std::getenv("STRATA_GLIMMER_DF2_EMBD_NORM");
       return (emb_env != nullptr && emb_env[0] == '1') ? 1 : 0;
     }();
@@ -3617,7 +3621,7 @@ class GlimmerE2EGpuRunner {
                                 apply_emb_norm, df2_.eps, stream_);
     }
 
-    static const int df2_neox = (std::getenv("STRATA_GLIMMER_DF2_ROPE_NORM") != nullptr) ? 0 : 1;
+    const int df2_neox = (std::getenv("STRATA_GLIMMER_DF2_ROPE_NORM") != nullptr) ? 0 : 1;
     bool attn_norm_ready = false;
     for (int l = 0; l < df2_.num_layers; ++l) {
       const auto& lw = df2_.layers[static_cast<size_t>(l)];
@@ -3703,7 +3707,7 @@ class GlimmerE2EGpuRunner {
 
     const int M_slots = M - 1;  // 15 slots (indices 1..15)
     const uint16_t* slots_f16 = df2_.d_norm_f16 + H;
-    static const int s_ls_mode = []() {
+    const int s_ls_mode = []() {
       const char* ls_env = std::getenv("STRATA_GLIMMER_DF2_LOGIT_SCALE");
       if (ls_env == nullptr || ls_env[0] == '0') return 0;
       return (ls_env[0] == '2') ? 2 : 1;
@@ -3711,7 +3715,7 @@ class GlimmerE2EGpuRunner {
     const bool use_tgt_scale = (s_ls_mode != 0);
     const float lm_mult = use_tgt_scale ? cfg_.output_multiplier : 1.0f;
     const float lm_cap = (s_ls_mode == 1) ? cfg_.final_logit_softcap : 0.0f;
-    static const int use_selector = []() {
+    const int use_selector = []() {
       const char* sel_env = std::getenv("STRATA_GLIMMER_DF2_SELECTOR");
       return (sel_env == nullptr || sel_env[0] != '0') ? 1 : 0;
     }();

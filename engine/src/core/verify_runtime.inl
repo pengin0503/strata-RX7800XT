@@ -233,7 +233,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
     // STRATA_FORCE_FAULT=<m>:<bias> (test only, off by default, no output): adds <bias> to the logit of every token id divisible by <m>
     // before the rows are scored, so the token-forcing checker (tools/force_check.py) can be shown to reject a faulty build
     {
-        static const std::pair<int64_t, float> fault = [] {
+        const std::pair<int64_t, float> fault = [] {
             const char* v = std::getenv("STRATA_FORCE_FAULT");
             long long m = 0;
             float b = 0.0f;

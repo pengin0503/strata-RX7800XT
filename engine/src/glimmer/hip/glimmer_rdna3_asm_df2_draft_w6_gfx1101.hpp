@@ -71,7 +71,7 @@ static_assert(kLdsBytes == 0U, "LDS must be 0 B");
 }
 
 [[nodiscard]] inline bool is_asm_df2_draft_w6_enabled() noexcept {
-    static const bool s_enabled = parse_asm_df2_draft_w6_env(std::getenv("STRATA_GLIMMER_ASM_DF2_DRAFT_W6"));
+    const bool s_enabled = parse_asm_df2_draft_w6_env(std::getenv("STRATA_GLIMMER_ASM_DF2_DRAFT_W6"));
     return s_enabled;
 }
 

@@ -169,8 +169,8 @@ void test_track8_splitk4_scratch_and_guard() {
   static_assert((kVocabBytes - kTotal) == 267520ULL);
 
   using namespace strata::glimmer::guard;
-  static_assert(!kDefaultEnableIq3I8Wmma,
-                "kDefaultEnableIq3I8Wmma must remain false before RX 7800 XT gate");
+  static_assert(kDefaultEnableIq3I8Wmma,
+                "kDefaultEnableIq3I8Wmma must remain true after validated default-ON promotion");
 
   Iq3I8WmmaRuntimeContext ctx{};
   ctx.repacked16 = true;

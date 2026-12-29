@@ -87,7 +87,9 @@ void mmq_j32_tile_full_unroll_i64_ref(
             const std::size_t idx = row * kCols + col;
             const float init = (bias_or_acc != nullptr) ? bias_or_acc[idx] : 0.0f;
             const float scale = a_scale[row] * b_scale[col];
-            out_f32[idx] = (static_cast<float>(acc_i32) * scale) + init;
+            // Match the production fused v_dual_fmac_f32 epilogue (`std::fmaf`),
+            // not a separate mul + add.
+            out_f32[idx] = std::fmaf(static_cast<float>(acc_i32), scale, init);
         }
     }
 }

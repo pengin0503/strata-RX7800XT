@@ -98,7 +98,7 @@ static_assert(kQ81BlockBytes == 36u, "Q8_1 block byte size must be 36");
 }
 
 [[nodiscard]] inline bool swift_asm_moe_iq3s_w5_enabled() noexcept {
-    static const bool cached = env_flag_default_on(std::getenv("STRATA_SWIFT_ASM_MOE_IQ3S_W5"));
+    const bool cached = env_flag_default_on(std::getenv("STRATA_SWIFT_ASM_MOE_IQ3S_W5"));
     return cached;
 }
 
@@ -166,12 +166,14 @@ static_assert(offsetof(BlockQ8_1W5, qs) == 4u, "qs must be at offset 4");
     const float denom = 1.0f + e;
     float inv_denom;
     asm("v_rcp_f32 %0, %1" : "=v"(inv_denom) : "v"(denom));
-    return xc * inv_denom;
+    // Only the exponent input is bounded; the numerator keeps original x so
+    // large positive inputs return ~x (silu(x) ~ x).
+    return x * inv_denom;
 #else
     const float e = std::exp2(exp2_arg);
     const float denom = 1.0f + e;
     const float inv_denom = 1.0f / denom;
-    return xc * inv_denom;
+    return x * inv_denom;
 #endif
 }
 

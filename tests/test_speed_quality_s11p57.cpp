@@ -172,7 +172,9 @@ void test_token_embd_cpu_resident_and_vram_headroom() {
   auto req_no_embd_ram = req_cpu;
   req_no_embd_ram.token_embd = mem::Residency::kGpuVram;
   const auto plan_no_ram = mem::plan_0ssd(mem::kRx7800XtDesktop, req_no_embd_ram);
-  assert(plan_cpu.vram_used == plan_no_ram.vram_used);  // CPU-resident embd adds 0 to GPU VRAM
+  // CPU-resident embd adds 0 to GPU VRAM; moving it to kGpuVram charges the
+  // full BF16 embedding once (Wave s11p62 token_embd residency accounting).
+  assert(plan_no_ram.vram_used - plan_cpu.vram_used == mem::ModelParams::kEmbedBf16Bytes);
   assert(plan_cpu.ram_pinned - plan_no_ram.ram_pinned == mem::ModelParams::kEmbedBf16Bytes);
 
   mem::WeightQuant parsed = mem::WeightQuant::kQ4_K;

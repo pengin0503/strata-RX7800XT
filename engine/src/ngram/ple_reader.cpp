@@ -83,6 +83,11 @@ inline bool env_flag_eq1(const char* name) noexcept {
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
+inline bool env_flag_default_on(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v == nullptr || v[0] != '0';
+}
+
 inline uint32_t ctz32(uint32_t mask) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
     return static_cast<uint32_t>(__builtin_ctz(mask));
@@ -222,6 +227,7 @@ void free_nopin_ram(uint8_t* ptr) noexcept {
 // host MemAvailable in excess of the cgroup's available room.
 bool resident_ram_fits(uint64_t bytes, std::string& reason) {
     uint64_t headroom = 2ull << 30;
+    bool headroom_overridden = false;
     if (const char* env = std::getenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB"); env && *env) {
         errno = 0;
         char* end = nullptr;
@@ -229,6 +235,7 @@ bool resident_ram_fits(uint64_t bytes, std::string& reason) {
         if (end != env && !*end && mib >= 0 && (errno == 0 || errno == ERANGE)) {
             const uint64_t max = (std::numeric_limits<uint64_t>::max)();
             headroom = uint64_t(mib) >= (max >> 20) ? max : uint64_t(mib) << 20;
+            headroom_overridden = true;
         }
     }
     uint64_t available = (std::numeric_limits<uint64_t>::max)();
@@ -253,6 +260,7 @@ bool resident_ram_fits(uint64_t bytes, std::string& reason) {
     available = std::min(available, room.available_bytes);
 #endif
     if (bytes <= available && headroom <= available - bytes) {
+        if (headroom_overridden) return true;
         if (!strata::core::rdna3_v0238::rdna23_keep_ple_direct(available, bytes, 0ull)) return true;
         char msg[192];
         std::snprintf(msg, sizeof msg,
@@ -1755,13 +1763,14 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
 
 #if defined(__linux__)
     impl_->pair_pages = true;
-    impl_->indexed_job_order = true;
+    impl_->indexed_job_order = env_flag_default_on("STRATA_PLE_INDEXED_JOB_ORDER");
     impl_->compact_plan = true;
-    impl_->compact_streamed = true;
+    impl_->compact_streamed = env_flag_default_on("STRATA_PLE_LAZY_COMPACT");
     impl_->lookahead_enabled = env_flag_eq1("STRATA_PLE_LOOKAHEAD");
     impl_->keep_demand_only = env_flag_eq1("STRATA_PLE_KEEPALIVE_DEMAND_ONLY");
-    // DirectFile native AIO accepts up to 128 requests in one syscall.
-    impl_->submit_batch_limit = 128u;
+    // DirectFile native AIO accepts up to 128 requests in one syscall; wide
+    // submission stays opt-in (STRATA_PLE_WIDE_SUBMIT=1), default 32.
+    impl_->submit_batch_limit = env_flag_eq1("STRATA_PLE_WIDE_SUBMIT") ? 128u : 32u;
 #endif
     if (nopin_requested && !nopin_refusal.empty())
         std::fprintf(stderr, "PleReader: resident PLE unavailable (%s); falling back to DirectFile\n", nopin_refusal.c_str());

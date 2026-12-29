@@ -154,9 +154,12 @@ class Test60CUTailEffectAndSearchSpace(unittest.TestCase):
 
 
 class TestMultiModelOSBudgetPlanner(unittest.TestCase):
+    # Cap update from commit 2a76d38 / docs/NEXT_ACTION.md:
+    # ubuntu_2404_headless safe cap 15,360 -> 15,872 MiB (display stays 14,848 MiB),
+    # so headless headroom over display is +1,024 MiB.
     OS_CAPS = {
         "ubuntu_2404_display": 14848,
-        "ubuntu_2404_headless": 15360,
+        "ubuntu_2404_headless": 15872,
         "windows_11_wddm": 14336,
     }
 
@@ -176,12 +179,12 @@ class TestMultiModelOSBudgetPlanner(unittest.TestCase):
             self.assertGreater(plan.vram_headroom_mib, 0)
             self.assertGreater(plan.ram_headroom_gib, 0)
 
-        # Verify Ubuntu headless has +512 MiB headroom over display, and display has +512 MiB over Win11 WDDM
+        # Verify Ubuntu headless has +1024 MiB headroom over display, and display has +512 MiB over Win11 WDDM
         p_win = lut_mod.plan_mix_s_budget("windows_11_wddm", context_k=128)
         p_disp = lut_mod.plan_mix_s_budget("ubuntu_2404_display", context_k=128)
         p_head = lut_mod.plan_mix_s_budget("ubuntu_2404_headless", context_k=128)
         self.assertAlmostEqual(p_disp.vram_headroom_mib - p_win.vram_headroom_mib, 512.0, places=1)
-        self.assertAlmostEqual(p_head.vram_headroom_mib - p_disp.vram_headroom_mib, 512.0, places=1)
+        self.assertAlmostEqual(p_head.vram_headroom_mib - p_disp.vram_headroom_mib, 1024.0, places=1)
 
     def test_qwen4_flash_across_all_three_os_profiles(self) -> None:
         for os_name in self.OS_CAPS:

@@ -62,7 +62,7 @@ inline uint64_t repack_reserve_bytes(uint64_t total_vram_bytes) noexcept {
 /// Returns false when GLIMMER_IQ_REPACK=0 disables repacking.
 inline bool iq_repack_enabled_from_env(const char* env_val = nullptr) noexcept {
   if (env_val == nullptr) {
-    static const bool s_env_default = []() noexcept {
+    const bool s_env_default = []() noexcept {
       const char* v = std::getenv("GLIMMER_IQ_REPACK");
       if (v == nullptr || v[0] == '\0') return true;
       return !(v[0] == '0' && v[1] == '\0');

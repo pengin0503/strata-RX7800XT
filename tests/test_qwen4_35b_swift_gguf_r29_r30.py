@@ -31,7 +31,7 @@ class TestQwen435BSwiftGgufR29R30(unittest.TestCase):
 
         # 2. kernels_gdn_base.cuh: Wave64/gfx906 guard on kWave32Readlane
         gdn_base = (ROOT / "engine/src/prefill/kernels_gdn_base.cuh").read_text()
-        self.assertIn("(__AMDGCN_WAVEFRONT_SIZE == 32) && !defined(STRATA_HIP_GFX906)", gdn_base)
+        self.assertRegex(gdn_base, r"\(__AMDGCN_WAVEFRONT_SIZE == 32\)\)\)&& !defined\(STRATA_HIP_GFX906\)")
         self.assertIn("if constexpr (kWave32Readlane)", gdn_base)
 
         # 3. fused_gr_base.cuh: bit-exact FMA contraction prevention & dead TQ3 removed

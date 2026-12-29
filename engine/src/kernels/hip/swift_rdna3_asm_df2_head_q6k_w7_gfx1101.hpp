@@ -74,7 +74,7 @@ inline constexpr float kLog2e = 1.44269504088896340736f;
 //   - "0" -> disabled.
 // ============================================================================
 inline bool env_enabled() noexcept {
-    static const bool cached = []() noexcept {
+    const bool cached = []() noexcept {
         const char* v = std::getenv("STRATA_SWIFT_ASM_DF2_HEAD_W7");
         if (v == nullptr || v[0] == '\0') return true;
         return !(v[0] == '0' && v[1] == '\0');

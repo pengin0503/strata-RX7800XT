@@ -24,9 +24,9 @@ namespace {
 void test_iq3_i8_wmma_policy() {
   using namespace strata::glimmer::guard;
 
-  // Hard invariant: default must remain OFF until RX 7800 XT KLD + Needle gate passes
-  static_assert(kDefaultEnableIq3I8Wmma == false,
-                "kDefaultEnableIq3I8Wmma must remain false before RX 7800 XT gate");
+  // Default-ON promotion (W20) after RX 7800 XT KLD + Needle gate passed.
+  static_assert(kDefaultEnableIq3I8Wmma == true,
+                "kDefaultEnableIq3I8Wmma must remain true after validated default-ON promotion");
 
   // Parsing tests under default_enabled = false
   assert(parse_iq3_i8_wmma_mode(nullptr, false) == Iq3I8WmmaMode::kOff);

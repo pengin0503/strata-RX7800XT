@@ -250,6 +250,14 @@ class SwiftLong(fixtures.SwiftFiles):
         _tp = patch.object(suite.bench.time, "perf_counter", side_effect=_virtual_perf_counter)
         _tp.start()
         self.addCleanup(_tp.stop)
+        # These tests run a synthetic engine; host swap counters must not leak
+        # into the hardware-free suite (as with the individually patched cases).
+        _sp = patch.object(suite.bench, "swap", return_value=(0, 0, 0))
+        _sp.start()
+        self.addCleanup(_sp.stop)
+        _su = patch.object(suite.bench, "swap_used_kib", return_value=0)
+        _su.start()
+        self.addCleanup(_su.stop)
 
     def test_pinned_decode_arms_plan_distinct_short_and_full_long_untraced(self):
         args, _ = fixtures.SwiftBench.setup_inplace(self, 95324)
@@ -397,7 +405,30 @@ print(f'native decode wall: committed={n} rounds={rounds} wall_us={int(ms*1000)+
         with patch.object(suite.bench, 'run', side_effect=replace):
             self.assertEqual(queue.main(args), 4)
         args[2] = 'run'
-        result = subprocess.run([sys.executable, '-B', queue.__file__, *args, '--max-arms', '1'],
+        queue_wrapper = p['out'].with_name('queue_wrapper.py')
+        child_wrapper = p['out'].with_name('queue_child_wrapper.py')
+        repo_root = Path(suite.__file__).resolve().parents[1]
+        child_wrapper.write_text(
+            "import sys\n"
+            f"sys.path.insert(0, {str(repo_root)!r})\n"
+            "from tools import bench_swift_q4lite as bench\n"
+            "bench.swap = lambda *a, **k: (0, 0, 0)\n"
+            "bench.swap_used_kib = lambda *a, **k: 0\n"
+            "raise SystemExit(bench.main(sys.argv[1:]))\n",
+            encoding="utf-8",
+        )
+        queue_wrapper.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(repo_root)!r})\n"
+            "from tools import swift_experiment_queue as queue\n"
+            "runner_sha = queue.runner_digest()\n"
+            f"queue.RUNNER = Path({str(child_wrapper)!r})\n"
+            "queue.runner_digest = lambda: runner_sha\n"
+            "raise SystemExit(queue.main(sys.argv[1:]))\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run([sys.executable, '-B', str(queue_wrapper), *args, '--max-arms', '1'],
                                 text=True, capture_output=True, timeout=90)
         self.assertEqual(result.returncode, 0, result.stderr)
         states = list(p['out'].glob('*/state.json'))

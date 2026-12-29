@@ -80,7 +80,7 @@ inline constexpr std::size_t kScratchBytes = 0u;
 }
 
 [[nodiscard]] inline bool asm_lmhead_lora_w5_enabled() noexcept {
-    static const bool cached =
+    const bool cached =
         parse_asm_lmhead_lora_w5_env(std::getenv("STRATA_GLIMMER_ASM_LMHEAD_LORA_W5"));
     return cached;
 }

@@ -54,7 +54,7 @@ inline bool df2_draft_fuse_parse_env(const char* val) noexcept {
 }
 
 inline bool df2_draft_fuse_enabled() noexcept {
-  static const bool enabled =
+  const bool enabled =
       df2_draft_fuse_parse_env(std::getenv("STRATA_GLIMMER_DF2_DRAFT_FUSE"));
   return enabled;
 }

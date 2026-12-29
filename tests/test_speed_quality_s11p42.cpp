@@ -119,8 +119,8 @@ void test_wave32_argmax_shuffle_equivalence() {
 }
 
 void test_default_off_guard_preserved() {
-  static_assert(!strata::glimmer::guard::kDefaultEnableIq3I8Wmma,
-                "kDefaultEnableIq3I8Wmma must remain false until RX 7800 XT gate passes");
+  static_assert(strata::glimmer::guard::kDefaultEnableIq3I8Wmma,
+                "kDefaultEnableIq3I8Wmma must remain true after validated default-ON promotion");
 }
 
 }  // namespace

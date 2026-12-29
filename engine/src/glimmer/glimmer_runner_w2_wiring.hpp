@@ -26,7 +26,7 @@ namespace strata::glimmer::runner_w2 {
 // Host-side mirror of df2_hip::verify_w2::verify_w2_enabled() (device header is
 // not host-includable). Opt-in STRATA_GLIMMER_VERIFY_W2, default off.
 inline bool verify_w2_enabled_host() noexcept {
-  static const bool cached = []() noexcept {
+  const bool cached = []() noexcept {
     const char* v = std::getenv("STRATA_GLIMMER_VERIFY_W2");
     if (v == nullptr || v[0] == '\0') return false;
     return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||

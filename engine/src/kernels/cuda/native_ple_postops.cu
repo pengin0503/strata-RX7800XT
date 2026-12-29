@@ -48,7 +48,7 @@ __device__ __forceinline__ void ple_lds_barrier() {
 
 // Wave s11p37: cache STRATA_UNIVERSAL_FUSED_ACT (0 dynamic toggles in tests).
 inline bool universal_fused_act_enabled() {
-    static const bool s_on = []() {
+    const bool s_on = []() {
         const char* e = std::getenv("STRATA_UNIVERSAL_FUSED_ACT");
         if (!e || !e[0]) return false;
         auto eq_ci = [](const char* a, const char* b) {

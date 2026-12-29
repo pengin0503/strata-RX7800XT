@@ -100,7 +100,7 @@ static_assert(sizeof(Float4W3) == 16u, "Float4W3 must be 16 bytes");
 }
 
 [[nodiscard]] inline bool swift_moe_dec_w3_enabled() noexcept {
-    static const bool cached = env_enabled_value(std::getenv("STRATA_SWIFT_MOE_DEC_W3"));
+    const bool cached = env_enabled_value(std::getenv("STRATA_SWIFT_MOE_DEC_W3"));
     return cached;
 }
 
@@ -174,10 +174,10 @@ static_assert(sizeof(Float4W3) == 16u, "Float4W3 must be 16 bytes");
 #if defined(__HIPCC__)
 
 STRATA_W3_D float wave32_shfl_xor_max_f32(float v) noexcept {
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, true)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, true)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x168, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x164, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x162, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x161, 0xF, 0xF, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xFEDCBA98u, false, false)));
     return v;
 }

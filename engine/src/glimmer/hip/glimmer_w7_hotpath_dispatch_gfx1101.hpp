@@ -145,20 +145,20 @@ inline constexpr const char* kMasterEnvVar = "STRATA_GLIMMER_W7_HOTPATH_WIRE";
 }
 
 [[nodiscard]] inline bool w7_hotpath_enabled() noexcept {
-  static const bool s_enabled = parse_env_default_on(std::getenv(kMasterEnvVar));
+  const bool s_enabled = parse_env_default_on(std::getenv(kMasterEnvVar));
   return s_enabled;
 }
 
 [[nodiscard]] inline bool nextgen_wmma_gqa16_verify_enabled() noexcept {
-  static const bool s_on = parse_env_default_off(std::getenv("STRATA_GLIMMER_NEXTGEN_WMMA_GQA16"));
+  const bool s_on = parse_env_default_off(std::getenv("STRATA_GLIMMER_NEXTGEN_WMMA_GQA16"));
   return s_on;
 }
 [[nodiscard]] inline bool nextgen_pf64_fa2_cuboid_enabled() noexcept {
-  static const bool s_on = parse_env_default_off(std::getenv("STRATA_GLIMMER_NEXTGEN_PF64_FA2"));
+  const bool s_on = parse_env_default_off(std::getenv("STRATA_GLIMMER_NEXTGEN_PF64_FA2"));
   return s_on;
 }
 [[nodiscard]] inline bool nextgen_tree32_lockstep_enabled() noexcept {
-  static const bool s_on = parse_env_default_off(std::getenv("STRATA_GLIMMER_NEXTGEN_TREE32_LOCKSTEP"));
+  const bool s_on = parse_env_default_off(std::getenv("STRATA_GLIMMER_NEXTGEN_TREE32_LOCKSTEP"));
   return s_on;
 }
 

@@ -125,7 +125,7 @@ constexpr int x_uint4_per_tile() { return kBM * (kBK / 8); }
 
 // --- Runtime environment switches (default OFF for safe silicon A/B) --------
 inline bool pf64_w2_enabled() {
-  static const bool s_enabled = []() {
+  const bool s_enabled = []() {
     const char* env = std::getenv("STRATA_GLIMMER_PF64_W2");
     return (env != nullptr && env[0] == '1');
   }();
@@ -133,7 +133,7 @@ inline bool pf64_w2_enabled() {
 }
 
 inline int pf64_w2_bn() {
-  static const int s_bn = []() {
+  const int s_bn = []() {
     const char* env = std::getenv("STRATA_GLIMMER_PF64_W2_BN");
     if (env == nullptr || env[0] == '\0') return 64;
     const int v = std::atoi(env);

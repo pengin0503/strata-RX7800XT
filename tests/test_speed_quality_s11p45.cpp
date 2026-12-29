@@ -418,13 +418,13 @@ void test_df2_bidir_flash2_gqa4_parity() {
 // 5. Safety & opt-in default guards
 // ---------------------------------------------------------------------------
 void test_s11p45_safety_guards() {
-  static_assert(!strata::glimmer::guard::kDefaultEnableIq3I8Wmma,
-                "kDefaultEnableIq3I8Wmma must remain false until RX 7800 XT GPU quality gate passes");
+  static_assert(strata::glimmer::guard::kDefaultEnableIq3I8Wmma,
+                "kDefaultEnableIq3I8Wmma must remain true after validated default-ON promotion");
   const auto p_auto = strata::glimmer::guard::resolve_iq3_i8_wmma_policy(
       strata::glimmer::guard::Iq3I8WmmaMode::kAuto,
       strata::glimmer::guard::Iq3I8WmmaRuntimeContext{true, false, true, true, 16},
       strata::glimmer::guard::kDefaultEnableIq3I8Wmma);
-  assert(!p_auto.active);
+  assert(p_auto.active);
 }
 
 }  // namespace

@@ -67,7 +67,9 @@ class TestNemoChonkSharedPackerReuse(unittest.TestCase):
         self.assertTrue(v_iq3.zero_ssd_ok)
         self.assertTrue(v_iq3.vram_ok)
         self.assertTrue(v_iq3.ram_ok)
-        self.assertLessEqual(v_iq3.vram_used_gib, 14.50)
+        # Cap update 14.50 -> 15.50 GiB (14,848 -> 15,872 MiB) from commit 2a76d38,
+        # docs/AGENTS.md and docs/NEXT_ACTION.md (headless ROCm 10.2 budget).
+        self.assertLessEqual(v_iq3.vram_used_gib, 15.50)
         self.assertLessEqual(v_iq3.ram_used_gib, 25.50)
         self.assertEqual(v_iq3.ssd_spill_gib, 0.0)
         self.assertGreater(v_iq3.moe_pin.pinned_slots, 0)
@@ -119,7 +121,7 @@ class TestNemoChonkSharedPackerReuse(unittest.TestCase):
         self.assertEqual(payload["model_key"], "nemochonk_nano_95b_a7b")
         self.assertEqual(payload["verdict"], "PASS")
         self.assertTrue(payload["zero_ssd_ok"])
-        self.assertLessEqual(payload["vram_used_gib"], 14.50)
+        self.assertLessEqual(payload["vram_used_gib"], 15.50)
         self.assertLessEqual(payload["ram_used_gib"], 25.50)
 
 

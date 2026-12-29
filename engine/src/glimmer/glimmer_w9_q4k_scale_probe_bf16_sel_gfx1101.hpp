@@ -37,7 +37,7 @@ inline constexpr std::size_t kQ8_0BlockElems = 32;
 // Default-ON kill-switch: returns true unless
 // STRATA_GLIMMER_W9_SCALE_PROBE_BF16 == "0".
 [[nodiscard]] inline bool env_w9_scale_probe_bf16_enabled() noexcept {
-  static const bool enabled = []() noexcept {
+  const bool enabled = []() noexcept {
     const char* val = std::getenv(kEnvScaleProbeBf16);
     if (val == nullptr || val[0] == '\0') {
       return true;

@@ -394,8 +394,8 @@ bool parse_env_bool_strict(const char* val, bool default_val) {
 
 void test_s11p44_env_and_safety_guards() {
   using namespace strata::glimmer::guard;
-  static_assert(!kDefaultEnableIq3I8Wmma,
-                "kDefaultEnableIq3I8Wmma must remain false before RX 7800 XT gate");
+  static_assert(kDefaultEnableIq3I8Wmma,
+                "kDefaultEnableIq3I8Wmma must remain true after validated default-ON promotion");
 
   assert(!parse_env_bool_strict(nullptr, false));
   assert(!parse_env_bool_strict("", false));

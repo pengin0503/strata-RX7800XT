@@ -65,7 +65,7 @@ class TestQwen435BSwiftGgufR25R26(unittest.TestCase):
         # Both activation schedules need the same workgroup barrier
         # after the current WMMA readers and before either LDS writer.
         self.assertRegex(work, r"nh_wmma\(.*?if \(s \+ 1 < NS\) \{ STRATA_HIP_LDS_BARRIER\(\); "
-                              r"if constexpr \(BSHORT\) \{ if \(b_on\) "
+                              r"if constexpr \(W2_DB\) \{.*?\} else if constexpr \(BSHORT\) \{ if \(b_on\) "
                               r"h11p_copy_b_stage\(bdst, bsrc, s \+ 1\); put\(raw\); "
                               r"if \(s \+ 2 < NS\) nh_load_unit<WT, WIDE_IQ3, IQ3SCALE>\(unit\(s \+ 2\), sub\(s \+ 2\), raw\); "
                               r"\} else \{ put\(raw\); if \(b_on\) \{ bdst\[0\] = b0;")

@@ -60,7 +60,7 @@ inline bool lmhead_w3_parse_env(const char* val) noexcept {
 }
 
 inline bool lmhead_w3_enabled() noexcept {
-  static const bool enabled =
+  const bool enabled =
       lmhead_w3_parse_env(std::getenv("STRATA_GLIMMER_LMHEAD_W3"));
   return enabled;
 }
@@ -68,7 +68,7 @@ inline bool lmhead_w3_enabled() noexcept {
 // Wave s11p53: opt-in non-temporal weight streaming for 750 MiB LM-Head (default: OFF).
 inline constexpr bool kDefaultLmheadW3NtWeights = false;
 inline bool lmhead_w3_nt_weights_enabled() noexcept {
-  static const bool enabled = []() noexcept {
+  const bool enabled = []() noexcept {
     const char* v = std::getenv("STRATA_GLIMMER_LMHEAD_W3_NT");
     if (v == nullptr) return kDefaultLmheadW3NtWeights;
     return lmhead_w3_parse_env(v);

@@ -195,7 +195,7 @@ size_t park_vram_budget() {
     return cached;
 }
 bool park_trace() {
-    static const bool cached = []() noexcept {
+    const bool cached = []() noexcept {
         const char* v = std::getenv("STRATA_PARK_TRACE");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
@@ -396,7 +396,7 @@ struct ParkAsync {
 ParkAsync& park_async() { static ParkAsync a; return a; }
 constexpr size_t kParkPiece = (size_t) 4 << 20;
 bool park_async_on() {
-    static const bool cached = []() noexcept {
+    const bool cached = []() noexcept {
         const char* v = std::getenv("STRATA_PARK_ASYNC");
         return v != nullptr && v[0] == '1';
     }();

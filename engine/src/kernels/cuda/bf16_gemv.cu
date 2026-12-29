@@ -66,7 +66,7 @@ __global__ void __launch_bounds__(THREADS, 4) bf16_gemv_naive_kernel(const uint1
 
 #if defined(__HIPCC__)
 bool hip_bf16_short_w32_enabled() {
-    static const bool s_on = []() {
+    const bool s_on = []() {
         const char* v = std::getenv("STRATA_HIP_BF16_SHORT_W32");
         return v && v[0] == '1' && v[1] == '\0';
     }();

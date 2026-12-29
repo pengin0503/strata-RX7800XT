@@ -489,7 +489,7 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_dp4a_mmvq_r2_kernel(
 }
 
 static inline bool dp4a_r2_on() {
-    static const bool cached = []() noexcept {
+    const bool cached = []() noexcept {
         const char* e = std::getenv("STRATA_DP4A_R2");
         return e != nullptr && e[0] == '1';
     }();
@@ -497,7 +497,7 @@ static inline bool dp4a_r2_on() {
 }
 
 static inline bool dp4a_k_dsy_on() {
-    static const bool cached = []() noexcept {
+    const bool cached = []() noexcept {
         const char* e = std::getenv("STRATA_DP4A_K_USE_DSY");
         return e != nullptr && e[0] == '1';
     }();
@@ -859,7 +859,7 @@ bool hip_unsloth_exp8_gu_fused(const HipExpertLayout& L, const unsigned long lon
     // Keep total LDS (dynamic + static res + optional sgrid) within 64 KiB RDNA limit.
     // STRATA_DP4A_LDS_PAD=1 (Wave 10 opt-in, default OFF): pad res[kLdsNt][64] -> [68] to eliminate RDNA3 LDS bank conflicts.
     if (sh + kLdsNt * 64u * sizeof(float) + 1024u > 32768u) return false;
-    static const bool lds_pad = []() noexcept {
+    const bool lds_pad = []() noexcept {
         const char* lds_pad_env = std::getenv("STRATA_DP4A_LDS_PAD");
         return lds_pad_env != nullptr && lds_pad_env[0] == '1';
     }();

@@ -226,7 +226,7 @@ static int gr_variant_for(GrReadDevice device) {
     const int v = dev >= 0 && dev < 64 ? g_variant[dev].load() : 0;
     if (v > 0) return v;
     // not checked on this card: the plain read, unless STRATA_HC_SPLIT names a variant (a test such as gr_parity)
-    static const int fallback_variant = []() {
+    const int fallback_variant = []() {
         const char* e = std::getenv("STRATA_HC_SPLIT");
         return e != nullptr && (e[0] == '1' || e[0] == '2') ? env_variant() : kHcPlain;
     }();

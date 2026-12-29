@@ -546,7 +546,7 @@ float* R = bb.R;
 namespace {
 
 inline bool ple_layer_predictive_prefetch_enabled() noexcept {
-    static const bool enabled = []() noexcept {
+    const bool enabled = []() noexcept {
         const char* v = std::getenv("STRATA_PLE_PREDICTIVE_PREFETCH");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
@@ -554,7 +554,7 @@ inline bool ple_layer_predictive_prefetch_enabled() noexcept {
 }
 
 inline uint64_t ple_layer_ram_cache_mib() noexcept {
-    static const uint64_t cached_mib = []() noexcept {
+    const uint64_t cached_mib = []() noexcept {
         constexpr uint64_t kDefaultMib = 512ull;
         constexpr uint64_t kMaxMib = 8192ull;
         const char* v = std::getenv("STRATA_PLE_RAM_CACHE_MIB");

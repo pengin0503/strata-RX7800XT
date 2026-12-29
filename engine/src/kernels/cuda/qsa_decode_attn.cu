@@ -107,7 +107,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "qsa_decode_attn RDNA3/RDNA4 path r
 
 #if !defined(STRATA_HIP_GFX906)
 int attn_v3_env() {
-    static const int env = [] {
+    const int env = [] {
         const char* v = std::getenv("STRATA_ATTN_V3");
         return (v && v[0] != '\0') ? (v[0] == '0' ? 0 : 1) : -1;
     }();
@@ -673,7 +673,7 @@ void launch_merge(int v2, const float* part_acc, const float* part_m, const floa
         return;
     }
 #if defined(__HIPCC__) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
-    static const int s_observe = [] {
+    const int s_observe = [] {
         const char* opt = std::getenv("STRATA_QSA_MERGE_OWNER");
         return opt && (opt[0] == '0' || opt[0] == '1') && !opt[1] ? opt[0] - '0' : -1;
     }();

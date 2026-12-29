@@ -41,7 +41,7 @@ inline constexpr uint64_t kMaxPcacheBudgetBytes = 8ULL * kGiB;  // Wave s11p65: 
 
 // Default-ON kill-switch: returns true unless STRATA_GLIMMER_W9_SSE_PCACHE_4G == "0".
 [[nodiscard]] inline bool env_sse_pcache_4g_enabled() noexcept {
-  static const bool enabled = []() noexcept {
+  const bool enabled = []() noexcept {
     const char* val = std::getenv(kEnvSsePcache4G);
     if (val == nullptr || val[0] == '\0') {
       return true;
@@ -53,7 +53,7 @@ inline constexpr uint64_t kMaxPcacheBudgetBytes = 8ULL * kGiB;  // Wave s11p65: 
 
 // Wave s11p65: Configurable DDR5 prompt/radix cache budget clamped to [1 GiB, 8 GiB] for 32 GiB RAM.
 [[nodiscard]] inline uint64_t env_pcache_budget_bytes() noexcept {
-  static const uint64_t budget = []() noexcept {
+  const uint64_t budget = []() noexcept {
     const char* val = std::getenv(kEnvPcacheBudgetMib);
     if (val == nullptr || val[0] == '\0' || val[0] == '-') {
       return env_sse_pcache_4g_enabled() ? kDefaultPcacheBudgetBytes : kMinPcacheBudgetBytes;

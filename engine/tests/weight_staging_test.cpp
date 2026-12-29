@@ -98,10 +98,12 @@ int main() {
         }
     }
     // Three contiguous verbatim planes cross two chunk boundaries.
-    constexpr size_t chunk = 4U << 20;
+    // 2a76d38: weights.cpp CHUNK raised 4 -> 16 MiB; match it so the
+    // "scale plane larger than CHUNK" and cross-boundary cases still exercise it.
+    constexpr size_t chunk = 16U << 20;
     Bytes raw(2 * chunk + 32);
     for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<unsigned char>(i * 31 + i / chunk);
-    const std::string multi = "raw 0 0 0 8388640 0 8388640 2048 4096 0 0 0 0 0 8388600 32 8 0 0\n";
+    const std::string multi = "raw 0 0 0 33554464 0 33554464 2048 4096 0 0 0 0 0 33554424 32 8 0 0\n";
     CHECK(load(multi, raw, raw.size()));
     CHECK(arena == raw && queue.empty());
 #if !defined(_WIN32)
@@ -119,7 +121,7 @@ int main() {
     Bytes wide(chunk + 8, 0);
     wide.front() = 42;
     wide[5] = wide[chunk + 5] = 60;
-    CHECK(load("w 0 0 0 4194312 0 8388620 1 1 0 0 0 0 0 4 8388616 0 1 0\n", wide, 2 * chunk + 12));
+    CHECK(load("w 0 0 0 16777224 0 33554444 1 1 0 0 0 0 0 4 33554440 0 1 0\n", wide, 2 * chunk + 12));
     // CPU-only conversion input is never DMA-visible; only the two upload slots are pinned.
     CHECK(copies == 3 && pinned == 4 * chunk);
     CHECK(arena[0] == 42 && arena[6] == 128 && arena[7] == 63);
@@ -227,15 +229,21 @@ int main() {
         "first 0 0 1048576 32768 1048576 32768 1 1 0 0 0 0 0 0 0 0 0 0\n"
         "last 0 0 1081344 32768 1081344 32768 1 1 0 0 0 0 0 0 0 0 0 0\n";
     CHECK(load(large_spans, grouped, grouped.size()));
-    CHECK(arena == grouped && copies == 2 && queue.empty());
+    // 2a76d38 kCoalesceMinSlot=4 MiB coalesces the three contiguous spans into
+    // one upload; two slots of align_up(grouped.size(), 256) are pinned.
+    CHECK(arena == grouped && copies == 1 && queue.empty());
 #if !defined(_WIN32)
     CHECK((hints == Hints{{0, full_slot}}));
 #endif
     grouped.pop_back();
     err.clear();
     CHECK(!load(large_spans, grouped, grouped.size() + 1));
-    CHECK(copies == 1 && err.find("short read") != std::string::npos && queue.empty());
-    CHECK(std::equal(grouped.begin(), grouped.begin() + full_slot, arena.begin()));
+    // With 4 MiB coalescing the missing tail byte aborts the single coalesced
+    // copy before any upload is submitted (0 DMAs instead of 1 partial DMA).
+    CHECK(copies == 0 && err.find("short read") != std::string::npos && queue.empty());
+    // 2a76d38 coalescing aborts before any DMA, so the failure is fully
+    // transactional: the whole arena remains at its 0xcd sentinel.
+    CHECK(std::all_of(arena.begin(), arena.begin() + full_slot, [](unsigned char b) { return b == 0xcd; }));
     CHECK(std::all_of(arena.begin() + full_slot, arena.end(), [](auto x) { return x == 0xcd; }));
 
     // Contiguous arena offsets cannot hide a hole in the source.
@@ -332,7 +340,9 @@ int main() {
     // A full first slot, in contrast, must drain on second-file failure.
     CHECK(!load("first 0 0 0 1048576 0 1048576 1 1 0 0 0 0 0 0 0 0 0 0\n"
                 "second 1 0 0 4 1048576 4 1 1 0 0 0 0 0 0 0 0 0 0\n", Bytes(full_slot, 19), full_slot + 4));
-    CHECK(copies == 1 && queue.empty() && err.find("cannot open") != std::string::npos);
+    // 2a76d38 4 MiB coalescing floor keeps both rows in one slot, so the
+    // missing second file aborts before any DMA (0 uploads, no pending queue).
+    CHECK(copies == 0 && queue.empty() && err.find("cannot open") != std::string::npos);
     CHECK(table.all().empty() && table.report().tensors == 0 && !table.find("first"));
     // The arena is large enough for these reads, but a Copy segment is
     // not a conversion: the recorded row span must equal the source span.

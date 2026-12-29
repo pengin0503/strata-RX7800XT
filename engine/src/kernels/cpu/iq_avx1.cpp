@@ -132,7 +132,7 @@ inline float hsum4(__m128 v) {
 
 // E-2 prefetching, the same knob as the AVX-2/512 kernels: STRATA_IQ_PREFETCH is the distance in bytes.
 inline int prefetch_distance() {
-    static const int kCached = []() noexcept {
+    const int kCached = []() noexcept {
         const char* v = std::getenv("STRATA_IQ_PREFETCH");
         if (v == nullptr || v[0] == '\0') return 2048;
         char* end = nullptr;

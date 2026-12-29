@@ -236,7 +236,7 @@ class IVisionEncoderBackend {
 };
 
 [[nodiscard]] inline bool vision_dynamic_offload_enabled() noexcept {
-  static const bool enabled = []() noexcept {
+  const bool enabled = []() noexcept {
     const char* v = std::getenv("STRATA_GLIMMER_VISION_DYNAMIC_OFFLOAD");
     return v != nullptr && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
   }();

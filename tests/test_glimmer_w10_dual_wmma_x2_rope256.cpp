@@ -290,8 +290,7 @@ static void test_fused_qknorm_rope256_i8(double& out_max_pre_quant_err,
 
 static void test_forbidden_patterns_absent() {
   const char* path =
-      "/working_dir/c_dcaa0d4509f66290/repo_latest/engine/src/glimmer/hip/"
-      "glimmer_w10_dual_wmma_x2_rope256_gfx1101.hpp";
+      "engine/src/glimmer/hip/glimmer_w10_dual_wmma_x2_rope256_gfx1101.hpp";
   std::ifstream ifs(path);
   check(ifs.good(), "header file readable for hygiene scan");
   if (!ifs.good()) {

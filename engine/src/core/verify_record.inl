@@ -43,7 +43,7 @@ inline bool vr_env_batch_slot_runs() noexcept {
 
 #if !defined(STRATA_GPU_METAL)
 inline bool vr_env_route_tail_renorm() noexcept {
-    static const bool cached = route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM"));
+    const bool cached = route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM"));
     return cached;
 }
 #endif
@@ -62,13 +62,13 @@ inline bool vr_env_swift_mall_cold_off() noexcept {
 }
 
 inline long vr_env_l2_pf_mib() noexcept {
-    static const long cached = vr_parse_long(std::getenv("STRATA_L2_PF_MIB"), 0L);
+    const long cached = vr_parse_long(std::getenv("STRATA_L2_PF_MIB"), 0L);
     return cached;
 }
 
 // 0 => '0' (off), 1 => '1' (legacy batched), 2 => unset/other (default on for kv batch)
 inline int vr_env_ple_batch_mode() noexcept {
-    static const int cached = []() noexcept {
+    const int cached = []() noexcept {
         const char* e = std::getenv("STRATA_PLE_BATCH");
         if (e == nullptr) return 2;
         if (e[0] == '0') return 0;

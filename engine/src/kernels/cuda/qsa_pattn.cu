@@ -37,7 +37,7 @@ namespace strata::kernels {
 
 // STRATA_PATTN_SM60=1 turns it on (a tester switch, read once).  In a build without the sm_6x kernels it says so and stays off.
 int pattn_mode() {
-    static const int x = []() {
+    const int x = []() {
         const char* v = std::getenv("STRATA_PATTN_SM60");
         if (v != nullptr && *v != '\0') {
             char* end = nullptr;
@@ -502,7 +502,7 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
     if (max_batch < 1) return false;
     const int64_t n_batches = (n_q + max_batch - 1) / max_batch;
     const int64_t batch = (n_q + n_batches - 1) / n_batches;
-    static const bool w32_butterfly = []() {
+    const bool w32_butterfly = []() {
         const char* w32_env = std::getenv("STRATA_QSA_PATTN_W32");
         return w32_env != nullptr && w32_env[0] == '1' && w32_env[1] == '\0';
     }();

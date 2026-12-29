@@ -72,7 +72,7 @@ enum class WeightFormat : int {
 
 /// Opt-in gate (default OFF -> Delta-KLD = 0.0 when unset or "0").
 inline bool universal_wmma_prefill_enabled() noexcept {
-    static const bool cached = []() noexcept {
+    const bool cached = []() noexcept {
         const char* v = std::getenv("STRATA_GFX1101_UNIVERSAL_WMMA_PREFILL");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
@@ -81,7 +81,7 @@ inline bool universal_wmma_prefill_enabled() noexcept {
 
 /// Optional deterministic Split-K upper bound (default 4; 1 disables Split-K).
 inline int universal_wmma_splitk_max() noexcept {
-    static const int cached = []() noexcept {
+    const int cached = []() noexcept {
         const char* v = std::getenv("STRATA_GFX1101_UNIVERSAL_WMMA_SPLITK_MAX");
         if (v == nullptr || v[0] == '\0') return 4;
         char* end = nullptr;
@@ -94,7 +94,7 @@ inline int universal_wmma_splitk_max() noexcept {
 
 /// Respects STRATA_PF_VRAM_CAP_MIB (default 2048 MiB ceiling when Split-K needs partials).
 inline std::size_t universal_wmma_splitk_budget_bytes() noexcept {
-    static const std::size_t cached = []() noexcept {
+    const std::size_t cached = []() noexcept {
         const char* v = std::getenv("STRATA_PF_VRAM_CAP_MIB");
         if (v == nullptr || v[0] == '\0') {
             // Conservative 64 MiB Split-K partial ceiling when STRATA_PF_VRAM_CAP_MIB is unset.

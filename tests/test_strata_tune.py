@@ -73,9 +73,11 @@ class TestStrataTune(unittest.TestCase):
                 TUNE.promote_lever(layout, lever="invalid_lever", new_lever_value={})
 
     def test_v0229_mtp_sidecar_kld_energy_and_wddm_invariants(self) -> None:
-        self.assertEqual(TUNE.VRAM_CAP_GIB, 14.50)
+        # Cap update 14.50 -> 15.50 GiB (14,848 -> 15,872 MiB) from commit 2a76d38,
+        # docs/AGENTS.md and docs/NEXT_ACTION.md (headless ROCm 10.2 budget).
+        self.assertEqual(TUNE.VRAM_CAP_GIB, 15.50)
         self.assertEqual(TUNE.RAM_CAP_GIB, 25.50)
-        self.assertEqual(TUNE.VRAM_CAP_MIB, 14848.0)
+        self.assertEqual(TUNE.VRAM_CAP_MIB, 15872.0)
         self.assertEqual(TUNE.RAM_CAP_MIB, 26112.0)
         self.assertEqual(TUNE.DEFAULT_JPY_PER_KWH, 31.0)
         self.assertEqual(TUNE.TARGET_GFX, "gfx1101")
@@ -98,7 +100,7 @@ class TestStrataTune(unittest.TestCase):
         self.assertEqual(
             TUNE.validate_rx7800xt_invariants({
                 "gfx": "gfx1101",
-                "vram_mib": 14848.0,
+                "vram_mib": 15872.0,
                 "ram_mib": 26112.0,
                 "shared_vram_mib": 0.0,
                 "pagefile_bytes": 0,
@@ -115,7 +117,7 @@ class TestStrataTune(unittest.TestCase):
         )
         bad_inv = TUNE.validate_rx7800xt_invariants({
             "gfx": "gfx1100",
-            "vram_mib": 14900.0,
+            "vram_mib": 15900.0,
             "ram_mib": 26200.0,
             "shared_vram_mib": 64.0,
             "pagefile_bytes": 1,

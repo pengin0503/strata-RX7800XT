@@ -65,6 +65,9 @@ static inline bool read_env_bool(const char* name, bool default_val) {
 #include "glimmer_w11_dflash2_flat_qsa_gfx1101.hpp"
 #include "glimmer_df2_int4_dispatch_gfx1101.hpp"
 #include "glimmer_w12_wmma_prefill_gfx1101.hpp"
+#include "glimmer_mx_q8k_gfx1101.hpp"
+#include "glimmer_wmma_gqa16_verify_gfx1101.hpp"
+#include "glimmer_tree32_lockstep_gfx1101.hpp"
 #ifdef STRATA_NATIVE_KFD_ONLY
 #include "glimmer_pf64_batch_gfx1101.hpp"
 #endif
@@ -8858,7 +8861,7 @@ static inline bool glimmer_iq3_skew_enabled() {
 }
 
 static inline bool glimmer_iq3_wave_copy_enabled() {
-  static const bool s_wave_copy = []() {
+  const bool s_wave_copy = []() {
     const char* env = std::getenv("STRATA_GLIMMER_IQ3_COPY_MODE");
     return (env != nullptr && (env[0] == 'w' || env[0] == 'W'));
   }();
@@ -11224,7 +11227,7 @@ static inline bool glimmer_lmhead_split_enabled() {
 }
 
 static inline int glimmer_lmhead_bn_waves() {
-  static const int s_waves = []() {
+  const int s_waves = []() {
     const char* env = std::getenv("STRATA_GLIMMER_LMHEAD_BN");
     return (env != nullptr && env[0] == '3' && env[1] == '2' && env[2] == '\0') ? 2 : 4;
   }();

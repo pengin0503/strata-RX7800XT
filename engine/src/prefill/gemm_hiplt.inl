@@ -263,7 +263,7 @@ bool cached_hip_dev_arch(int device, std::string& arch_base_out, char* arch_raw_
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
 inline bool hipblaslt_verbose() {
-    static const bool on = [] {
+    const bool on = [] {
         const char* v = std::getenv("STRATA_HIPBLASLT_VERBOSE");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
@@ -826,7 +826,7 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
 
 #if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
 inline bool rocblas_verbose() {
-    static const bool on = std::getenv("STRATA_ROCBLAS_VERBOSE") != nullptr;
+    const bool on = std::getenv("STRATA_ROCBLAS_VERBOSE") != nullptr;
     return on;
 }
 

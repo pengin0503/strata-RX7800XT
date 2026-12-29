@@ -313,7 +313,10 @@ class CiHardwareFreeParallelAndChangedOnlyTest(unittest.TestCase):
         cls.ci = mod
 
     def _create_stub_repo(self, root: Path) -> None:
-        from test_ci_hardware_free_all import extend_stub_with_required_gates
+        try:
+            from test_ci_hardware_free_all import extend_stub_with_required_gates
+        except ModuleNotFoundError:
+            from tests.test_ci_hardware_free_all import extend_stub_with_required_gates
         tools_dir = root / "tools"
         patches_dir = tools_dir / "patches" / "hip_prototypes"
         patches_dir.mkdir(parents=True, exist_ok=True)

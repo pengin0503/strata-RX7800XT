@@ -53,7 +53,7 @@ inline constexpr double kHostRamPinMaxFraction = 0.75;
 
 // Default-ON kill-switch: returns true unless STRATA_GLIMMER_W10_VRAM_CURVE_PINLOAD == "0".
 [[nodiscard]] inline bool env_w10_vram_curve_pinload_enabled() noexcept {
-  static const bool enabled = []() noexcept {
+  const bool enabled = []() noexcept {
     const char* val = std::getenv(kEnvVramCurvePinLoad);
     if (val == nullptr || val[0] == '\0') {
       return true;

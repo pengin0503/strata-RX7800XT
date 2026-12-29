@@ -24,7 +24,7 @@ inline double sanitize_unit(double v, double fallback = 0.0) noexcept {
 // Opt-in (default OFF): STRATA_SPEC_EWMA_FAST_THROTTLE=1 applies 2x asymmetric EWMA decay on
 // rejections so hard prompts throttle draft depth down faster without hurting steady-state recovery.
 bool ewma_fast_throttle_enabled() noexcept {
-    static const bool enabled = [] {
+    const bool enabled = [] {
         const char* e = std::getenv("STRATA_SPEC_EWMA_FAST_THROTTLE");
         return e != nullptr && e[0] == '1' && e[1] == '\0';
     }();
@@ -34,7 +34,7 @@ bool ewma_fast_throttle_enabled() noexcept {
 // Opt-in (default OFF): STRATA_SPEC_0236_POLICY=1 gates MTP depth extension using the
 // Strata 0.2.36 RenewalRewardDraftGate alongside the controller's baseline rate comparison.
 bool spec_0236_policy_enabled() noexcept {
-    static const bool enabled = [] {
+    const bool enabled = [] {
         const char* e = std::getenv("STRATA_SPEC_0236_POLICY");
         return e != nullptr && e[0] == '1' && e[1] == '\0';
     }();

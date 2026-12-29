@@ -57,7 +57,7 @@ public:
 
     /// Opt-in runtime guard: STRATA_NGRAM_SHARED_CACHE=1 enables cache (default: OFF).
     static bool enabled() noexcept {
-        static const bool on = [] {
+        const bool on = [] {
             const char* v = std::getenv("STRATA_NGRAM_SHARED_CACHE");
             return v != nullptr && v[0] == '1' && v[1] == '\0';
         }();

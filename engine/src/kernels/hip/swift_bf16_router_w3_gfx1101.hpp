@@ -69,7 +69,7 @@ inline bool env_enabled_value(const char* v) noexcept {
 }
 
 inline bool swift_bf16_router_w3_enabled() noexcept {
-    static const bool cached = env_enabled_value(std::getenv("STRATA_SWIFT_BF16_ROUTER_W3"));
+    const bool cached = env_enabled_value(std::getenv("STRATA_SWIFT_BF16_ROUTER_W3"));
     return cached;
 }
 

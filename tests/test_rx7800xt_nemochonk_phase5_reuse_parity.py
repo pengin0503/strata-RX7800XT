@@ -97,6 +97,19 @@ REUSED_QWEN4_ASSET_PATHS = (
     "tools/day0_universal_eval_harness.py",
 )
 
+# Additional gfx1101 HIP kernel headers present in the RX 7800 XT tree (authorized
+# by earlier Waves and the Phase 8-10 RDNA3 ISA/HIP Graph optimizations).
+ADDITIONAL_GFX1101_CUH_FILES = (
+    "engine/src/kernels/hip/gfx1101_bucketed_wmma_prefill.cuh",
+    "engine/src/kernels/hip/gfx1101_fused_gdp_verify_dedup.cuh",
+    "engine/src/kernels/hip/gfx1101_fused_gr_wmma.cuh",
+    "engine/src/kernels/hip/gfx1101_fused_qknorm_rope_kvquant.cuh",
+    "engine/src/kernels/hip/gfx1101_fused_swiglu_q8_quant.cuh",
+    "engine/src/kernels/hip/gfx1101_kv_k5v4_flash_decode.cuh",
+    "engine/src/kernels/hip/gfx1101_kv_k5v4_hadamard.cuh",
+    "engine/src/kernels/hip/gfx1101_moe_smallbatch_bitmask_csr.cuh",
+)
+
 REUSED_LEDGER_REFERENCES = (
     *REUSED_GFX1101_CUH_FILES,
     "engine/src/quant/",
@@ -211,7 +224,7 @@ class TestNemoChonkPhase5ReuseParity(unittest.TestCase):
             "engine/src/kernels/hip/gfx1101_rdna3_isa_primitives.cuh",
             "engine/src/kernels/hip/gfx1101_wave32_radix_sampler.cuh",
             "engine/src/kernels/hip/gfx1101_hip_graph_aql_dispatch.cuh",
-        }
+        } | set(ADDITIONAL_GFX1101_CUH_FILES)
         self.assertEqual(
             found_rel,
             expected_set,

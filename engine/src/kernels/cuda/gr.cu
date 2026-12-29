@@ -338,7 +338,7 @@ void launch_gr_read_fallback(const float* R, const float* w_norm, const uint16_t
 inline bool no_multi_gr() {
     const int state = strata::common::detail::env_flag_tristate("STRATA_NO_MULTI_GR");
     if (state >= 0) return state == 1;
-    static const bool fallback = []() {
+    const bool fallback = []() {
         const char* v = std::getenv("STRATA_NO_MULTI_GR");
         return (v != nullptr && v[0] != '\0') ? (std::strtol(v, nullptr, 10) != 0) : false;
     }();

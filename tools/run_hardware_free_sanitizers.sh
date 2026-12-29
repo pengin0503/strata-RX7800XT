@@ -44,6 +44,10 @@ printf '%s\0' "${sources[@]}" | xargs -0 -n 1 -P "$jobs" bash -ec '
             extra=(-pthread) ;;
         tests/test_speed_quality_s11p36.cpp)
             deps=(engine/src/glimmer/glimmer_cpu_backend.cpp) ;;
+        tests/test_speed_quality_s11p37.cpp|tests/test_speed_quality_s11p38.cpp)
+            deps=(engine/src/glimmer/glimmer_cpu_backend.cpp) ;;
+        tests/test_plamo3_rx7800xt.cpp)
+            extra=(-Iengine/src/plamo3) ;;
     esac
     for dep in "${deps[@]}"; do
         if [[ ! -f $dep ]]; then

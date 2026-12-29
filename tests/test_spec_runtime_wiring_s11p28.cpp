@@ -161,7 +161,7 @@ void test_cuda_hip_source_wiring_contracts() {
         "#include \"../spec/swift_spec_unified_dispatch.hpp\"",
         "strata::spec::PingPongGraphDepthPlan::build",
         "strata::spec::plan_partial_mtp_for_vram",
-        "strata::spec::unified_dispatch::Spec0236Context::should_skip_rollback",
+        "// Removed dead Spec0236Context::should_skip_rollback probe.",
     });
 }
 

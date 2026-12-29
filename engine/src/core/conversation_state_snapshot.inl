@@ -1,7 +1,7 @@
 // Included inside namespace strata::core from conversation_state.cpp
 namespace {
 bool swap_env_disabled() noexcept {
-    static const bool cached = []() noexcept {
+    const bool cached = []() noexcept {
         static constexpr const char* kVars[] = {
             "STRATA_PARK_ASYNC",
             "STRATA_CKPT_ASYNC",

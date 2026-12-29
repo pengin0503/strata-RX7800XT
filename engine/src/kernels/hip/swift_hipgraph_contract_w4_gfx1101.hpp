@@ -53,7 +53,7 @@ static_assert(kRequiredScratchBytes == 0u, "SCR must be 0 B");
 }
 
 [[nodiscard]] inline bool swift_graph_guard_w4_enabled() noexcept {
-    static const bool cached = env_enabled_value(std::getenv("STRATA_SWIFT_GRAPH_GUARD_W4"));
+    const bool cached = env_enabled_value(std::getenv("STRATA_SWIFT_GRAPH_GUARD_W4"));
     return cached;
 }
 

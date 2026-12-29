@@ -47,7 +47,7 @@ inline constexpr uint64_t kDefaultReplayChunkBytes = 4ULL * 1024ULL * 1024ULL;
 
 // Default-ON kill-switch: returns true unless env == "0".
 [[nodiscard]] inline bool env_w11_qsa_gen_skip_fadvise_enabled() noexcept {
-  static const bool enabled = []() noexcept {
+  const bool enabled = []() noexcept {
     const char* val = std::getenv(kEnvQsaGenSkipFadvise);
     if (val == nullptr || val[0] == '\0') {
       return true;

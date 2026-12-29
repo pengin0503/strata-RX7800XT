@@ -58,7 +58,7 @@ inline bool hybrid_attn_traits_env_enabled(const char* env_val) noexcept {
 }
 
 inline bool hybrid_attn_traits_enabled() noexcept {
-    static const bool cached = hybrid_attn_traits_env_enabled(std::getenv("STRATA_GFX1101_HYBRID_TRAITS"));
+    const bool cached = hybrid_attn_traits_env_enabled(std::getenv("STRATA_GFX1101_HYBRID_TRAITS"));
     return cached;
 }
 

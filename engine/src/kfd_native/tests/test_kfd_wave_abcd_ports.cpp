@@ -3555,6 +3555,23 @@ void test_gguf_memory_load_path() {
         std::string bytes;
         KFD_CHECK(bt.utf8_to_bytes(raw, bytes) && bytes == raw);
     }
+    {
+        // Reusing one output string with append_to matches feed() across tokens.
+        const std::vector<std::string> parts = {
+            "\xE3", "\x81", "\x82", "ab", "\xF0\x9F", "\x98\x80", "\xE3\x81",
+        };
+        Utf8StreamDecoder feed_dec, append_dec;
+        std::string expected, actual, scratch;
+        for (const auto& part : parts) {
+            expected += feed_dec.feed(part);
+            scratch.clear();
+            append_dec.append_to(scratch, part);
+            actual += scratch;
+        }
+        expected += feed_dec.flush();
+        actual += append_dec.flush();
+        KFD_CHECK(expected == actual);
+    }
     std::vector<std::string> tokens;
     tokens.reserve(268U);
     for (uint32_t i = 0; i < 256U; ++i) tokens.push_back(bt.byte_to_utf8(static_cast<uint8_t>(i)));

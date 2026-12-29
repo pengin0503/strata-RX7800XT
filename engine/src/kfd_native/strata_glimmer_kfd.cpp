@@ -23,7 +23,6 @@
 #include "hip/glimmer_verify_w2_gfx1101.hpp"
 #include "hip/glimmer_kv_batch.hpp"
 #include "glimmer_chat_prompt.hpp"
-#include "glimmer_cpu_embd_lookup.hpp"
 #include "glimmer_tokenizer.hpp"
 #include "glimmer_weight_loader.hpp"
 
@@ -1462,6 +1461,9 @@ int main(int argc, char** argv) {
     }
 #else
     (void)gpu2_fp16_d2h;
+    (void)gpu2_graph;
+    (void)lm_v_nv;
+    (void)k_lm_red_pair;
     (void)enable_hetero_codec_kv_estimate;
     if (gpu2_cuda) {
         if (gpu2_auto) {
@@ -4589,11 +4591,13 @@ int main(int argc, char** argv) {
         gen_ids.push_back(next_tok);
 
         tokenizer::Utf8StreamDecoder utf8_dec;
+        std::string piece;
         bool stream_cancelled = false;
         auto emit_token_delta = [&](int32_t tok_id) -> bool {
             if (!on_delta || stream_cancelled) return !stream_cancelled;
             if (req_chat && SpecialTokens::is_stop_token(tok_id)) return true;
-            const std::string piece = utf8_dec.feed(tok.token_bytes(tok_id));
+            piece.clear();
+            utf8_dec.append_to(piece, tok.token_bytes(tok_id));
             if (!piece.empty() && !on_delta(piece)) {
                 stream_cancelled = true;
                 return false;

@@ -640,6 +640,9 @@ int main(int argc, char** argv) {
     const char* pf128_hot_env = std::getenv("STRATA_KFD_PF128_HOT");
     const bool enable_pf128_hot =
         pf128_hot_env != nullptr && std::string_view(pf128_hot_env) == "1";
+    const char* prefill_cancel_env = std::getenv("STRATA_KFD_PREFILL_CANCEL");
+    const bool enable_prefill_cancel =
+        !(prefill_cancel_env != nullptr && std::string_view(prefill_cancel_env) == "0");
     const char* rotg4_fp16_env = std::getenv("STRATA_KFD_ROTG4_FP16_BUDGET");
     const bool enable_rotg4_fp16_budget =
         rotg4_fp16_env != nullptr && std::string_view(rotg4_fp16_env) == "1";
@@ -3835,6 +3838,7 @@ int main(int argc, char** argv) {
         double dec_ms{0.0};
         double avg_accept{0.0};
         bool stopped_eos{false};
+        bool cancelled{false};
         bool ok{false};
     };
 
@@ -4080,6 +4084,14 @@ int main(int argc, char** argv) {
                 }
                 if (last) next_tok = slot->argmax[rows - 1];
                 ++blocks;
+            }
+            // Port 34: the SSE callback receives an empty progress slice after
+            // this tile's target fence and draft projection have completed.
+            // It never reaches the tokenizer, stop matcher or usage counters.
+            if (enable_prefill_cancel && on_delta &&
+                !on_delta(std::string_view{})) {
+                out.cancelled = true;
+                return out;
             }
             if (last) last_pf_rows = rows;
             pos += rows;
@@ -4698,6 +4710,20 @@ int main(int argc, char** argv) {
                                             /*verbose_cli=*/false, on_text_delta,
                                             save_swa_checkpoint_at_prompt,
                                             swa_restore_candidate);
+            if (gen.cancelled) {
+                // Port 34: a cancelled prefill may have overwritten live KV
+                // rows. Do not publish any unsent IDs or reuse the partial
+                // prefix; the next request starts from position zero.
+                prefix_cache.invalidate(0u);
+                retained.tracked = false;
+                retained.target_first = 0;
+                retained.draft_first = 0;
+                retained.generation = prefix_cache.cache_generation;
+                swa_ckpt_state.clear();
+                if (cold) kv2b_cold_blocks = 0u;
+                std::cout << "[KFD SERVE] request cancelled during prefill\n";
+                return "cancelled";
+            }
             if (!gen.ok) {
                 prefix_cache.invalidate(0u);
                 parked.clear();

@@ -290,6 +290,7 @@ enum class HeteroStepMode : uint8_t { I8_F32, I8_F16 };
 struct HeteroGttLayout {
     uint64_t total_bytes{0};
     uint64_t off_sync{0};
+    uint64_t off_amd_lm_val{0};
     uint64_t off_x_i8[2]{};
     uint64_t off_x_sc[2]{};
     uint64_t off_y_f32[2]{};
@@ -305,6 +306,7 @@ struct HeteroGttLayout {
             return p;
         };
         L.off_sync = alloc(sizeof(GttHeteroSyncBlock));
+        L.off_amd_lm_val = alloc(32ull * sizeof(float));
         const uint64_t max_m  = static_cast<uint64_t>(max_pf_m > max_i8_m ? max_pf_m : max_i8_m);
         const uint64_t xi8_b  = max_m * static_cast<uint64_t>(H) * sizeof(int8_t);
         const uint64_t xsc_b  = max_m * static_cast<uint64_t>(H >> 5) * sizeof(float);
@@ -390,6 +392,19 @@ public:
         return cuda_eng_.upload_layer(desc, err);
     }
 
+    bool upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int32_t V_offset,
+                            float out_mult, std::string* err = nullptr) {
+        if (!active_) {
+            if (err) *err = "Hetero2GpuRuntime not active";
+            return false;
+        }
+        return cuda_eng_.upload_lm_head_q6k(raw_q6k, V_nv, V_offset, out_mult, err);
+    }
+
+    [[nodiscard]] bool lm_head_active() const noexcept {
+        return active_ && cuda_eng_.lm_head_ready();
+    }
+
     bool start_worker(std::string* err = nullptr, int32_t replay_rows = 0) {
         if (!active_ || worker_.joinable()) return false;
         if (!cuda_eng_.finalize_uploads(err, replay_rows)) return false;
@@ -402,7 +417,10 @@ public:
     }
 
     // Arm the background RTX 3060 relay thread BEFORE ringing RX 7800 XT's doorbell.
-    [[nodiscard]] bool arm_step(HeteroStepMode mode, int32_t M, uint32_t n_layers) noexcept {
+    // When lm_rows > 0 and n_layers == num_layers_ and LM-Head split is active, the worker
+    // also waits on in_ready[num_layers_] and computes the 30% NV LM-Head in parallel with RX 7800 XT.
+    [[nodiscard]] bool arm_step(HeteroStepMode mode, int32_t M, uint32_t n_layers,
+                                int32_t lm_rows = 0, int32_t lm_row_offset = 0) noexcept {
         if (!active_ || !worker_.joinable() || !n_layers || n_layers > num_layers_ ||
             M < 1 || M > max_rows_) return false;
         // A host fence timeout may return before the worker. Never reset
@@ -410,9 +428,17 @@ public:
         const auto previous = job_seq_.load(std::memory_order_relaxed);
         if (done_seq_.load(std::memory_order_acquire) != previous || !pending_ok_) return false;
         sync_->reset_round(n_layers);
-        pending_mode_   = mode;
-        pending_m_      = M;
-        pending_layers_ = n_layers;
+        const bool run_lm = (lm_rows > 0) && (n_layers == num_layers_) && cuda_eng_.lm_head_ready();
+        if (run_lm) {
+            if (lm_rows > 32 || lm_row_offset < 0 || lm_row_offset + lm_rows > M) return false;
+            __atomic_store_n(&sync_->in_ready[num_layers_].seq, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&sync_->out_ready[num_layers_].seq, 0u, __ATOMIC_RELAXED);
+        }
+        pending_mode_          = mode;
+        pending_m_             = M;
+        pending_layers_        = n_layers;
+        pending_lm_rows_       = run_lm ? lm_rows : 0;
+        pending_lm_row_offset_ = run_lm ? lm_row_offset : 0;
         const uint64_t next = previous + 1ull;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -420,6 +446,20 @@ public:
         }
         cv_.notify_one();
         return true;
+    }
+
+    // Exact KL=0 lexicographic merge of AMD [0, V_amd) and NV [V_amd, V) argmax pairs.
+    void merge_lm_argmax(int32_t* amd_ids, int32_t lm_rows) const noexcept {
+        if (!lm_head_active() || !amd_ids || lm_rows <= 0 || lm_rows > 32) return;
+        const auto* amd_vals = amd_lm_val_host();
+        for (int32_t m = 0; m < lm_rows; ++m) {
+            const auto nv = nv_lm_out_[static_cast<size_t>(m)];
+            const float av = amd_vals[m];
+            const int32_t ai = amd_ids[m];
+            if (nv.val > av || (nv.val == av && nv.idx < ai)) {
+                amd_ids[m] = nv.idx;
+            }
+        }
     }
 
     // Wait for the armed relay job to finish (usually already done when RX 7800 XT finishes!).
@@ -440,6 +480,12 @@ public:
     [[nodiscard]] uint64_t x_sc_va(uint32_t l) const noexcept  { return gtt_buf_.gpu_va + layout_.off_x_sc[l & 1u]; }
     [[nodiscard]] uint64_t y_f32_va(uint32_t l) const noexcept { return gtt_buf_.gpu_va + layout_.off_y_f32[l & 1u]; }
     [[nodiscard]] uint64_t y_f16_va(uint32_t l) const noexcept { return gtt_buf_.gpu_va + layout_.off_y_f16[l & 1u]; }
+    // Reuse idle slot 0 (layer L-1 reads slot 1) for final output_norm FP16 GTT mirror (0 extra GTT!)
+    [[nodiscard]] uint64_t lm_x_f16_va() const noexcept        { return gtt_buf_.gpu_va + layout_.off_y_f32[0]; }
+    [[nodiscard]] uint64_t amd_lm_val_va() const noexcept      { return gtt_buf_.gpu_va + layout_.off_amd_lm_val; }
+    [[nodiscard]] const float* amd_lm_val_host() const noexcept {
+        return reinterpret_cast<const float*>(static_cast<const uint8_t*>(gtt_buf_.host_ptr) + layout_.off_amd_lm_val);
+    }
 
     [[nodiscard]] uint64_t nv_vram_used_bytes() const noexcept { return cuda_eng_.vram_used_bytes(); }
     [[nodiscard]] double   nv_repack_ms() const noexcept       { return cuda_eng_.repack_ms(); }
@@ -497,9 +543,11 @@ private:
             }
             if (cur == handled) continue;
 
-            const HeteroStepMode mode = pending_mode_;
-            const int32_t        M    = pending_m_;
-            const uint32_t       L    = pending_layers_;
+            const HeteroStepMode mode      = pending_mode_;
+            const int32_t        M         = pending_m_;
+            const uint32_t       L         = pending_layers_;
+            const int32_t        lm_rows   = pending_lm_rows_;
+            const int32_t        lm_offset = pending_lm_row_offset_;
             bool ok = true;
 
             for (uint32_t l = 0; l < L; ++l) {
@@ -552,6 +600,34 @@ private:
                 __atomic_store_n(&sync_->out_ready[l].seq, 1u, __ATOMIC_RELEASE);
             }
 
+            // 4. Optional parallel 30% NV LM-Head argmax (runs concurrently with RX 7800 XT's 70% LM-Head!)
+            if (ok && lm_rows > 0 && cuda_eng_.lm_head_ready()) {
+                auto tw0 = std::chrono::steady_clock::now();
+                uint32_t spins = 0;
+                while (__atomic_load_n(&sync_->in_ready[num_layers_].seq, __ATOMIC_ACQUIRE) < 1u) {
+#if defined(__x86_64__) || defined(_M_X64)
+                    _mm_pause();
+#endif
+                    if (++spins == 1000000u) {
+                        spins = 0;
+                        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
+                        if (elapsed > 10.0 || stop_req_.load(std::memory_order_acquire)) {
+                            std::cerr << "[FAIL] Hetero2Gpu relay timeout waiting for RX 7800 XT LM-Head input\n";
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (ok) {
+                    const auto* x_f16 = reinterpret_cast<const uint16_t*>(base + layout_.off_y_f32[0])
+                                      + static_cast<size_t>(lm_offset) * static_cast<size_t>(H_);
+                    ok = cuda_eng_.run_lm_head_argmax(lm_rows, x_f16, nv_lm_out_.data());
+                    if (!ok) {
+                        std::cerr << "[FAIL] Hetero2Gpu RTX 3060 LM-Head execution failed (M=" << lm_rows << ")\n";
+                    }
+                }
+            }
+
             pending_ok_ = ok;
             handled = cur;
             done_seq_.store(handled, std::memory_order_release);
@@ -580,7 +656,10 @@ private:
     HeteroStepMode pending_mode_{HeteroStepMode::I8_F32};
     int32_t        pending_m_{1};
     uint32_t       pending_layers_{0};
+    int32_t        pending_lm_rows_{0};
+    int32_t        pending_lm_row_offset_{0};
     bool           pending_ok_{true};
+    std::array<cuda_ffn::LmHeadArgmaxPair, 32> nv_lm_out_{};
 
     uint64_t total_layers_run_{0};
     double   total_nv_ms_{0.0};

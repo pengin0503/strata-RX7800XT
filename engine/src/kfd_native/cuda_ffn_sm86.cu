@@ -1453,6 +1453,300 @@ ffn_down_mma_q6k_xor_kernel(
     store_projection(acc, Y, Y_f16, M, N, m_tile_base);
 }
 
+// ============================================================================
+// 70/30 Vocab-Parallel 202K Q6_K LM-Head Argmax Kernels (Pillar 2C, KL = 0)
+// ============================================================================
+
+__device__ __forceinline__ bool lm_argmax_is_better(float cv, int32_t ci, float bv, int32_t bi) {
+    return (cv > bv) || (cv == bv && ci < bi);
+}
+
+// M == 1 Q6_K LM-Head fused block argmax (32 vocab rows/block -> 1 (val, idx) pair/block, 0 B spills).
+__global__ void __launch_bounds__(128, 7)
+lm_head_m1_q6k_argmax_kernel(
+    const uint8_t* __restrict__ W,
+    const uint16_t* __restrict__ Xf16,
+    float* __restrict__ part_val,
+    int32_t* __restrict__ part_idx,
+    int V_nv, int K, float out_mult) {
+    __shared__ float   s_v[32];
+    __shared__ int32_t s_i[32];
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int k4   = lane & 3;
+
+    const int grp8 = blockIdx.x * 4 + warp;
+    const int row  = grp8 * 8 + g;
+    const int nb   = K >> 8;
+
+    float acc = 0.0f;
+    if (row < V_nv) {
+        const uint8_t* w_base = W + static_cast<size_t>(grp8) * nb * 1680ull;
+        for (int kb = 0; kb < nb; ++kb) {
+            const uint8_t* tile = w_base + static_cast<size_t>(kb) * 1680ull;
+            const float d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(tile)[g]));
+            const uint32_t* sc_arr = reinterpret_cast<const uint32_t*>(tile + 16);
+            uint32_t sc_u[4] = {sc_arr[g], sc_arr[8 + g], sc_arr[16 + g], sc_arr[24 + g]};
+            const int8_t* sc_p = reinterpret_cast<const int8_t*>(sc_u);
+            const uint32_t* ql_arr = reinterpret_cast<const uint32_t*>(tile + 144);
+            const uint32_t* qh_arr = reinterpret_cast<const uint32_t*>(tile + 1168);
+
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+#pragma unroll
+                for (int h16 = 0; h16 < 2; ++h16) {
+                    const uint32_t qw0 = ql_arr[(n * 4 + 0 * 2 + h16) * 32 + lane];
+                    const uint32_t qw1 = ql_arr[(n * 4 + 1 * 2 + h16) * 32 + lane];
+                    const uint32_t hw  = qh_arr[(n * 2 + h16) * 32 + lane];
+
+                    const float ds1 = d * static_cast<float>(sc_p[n * 8 + 0 + h16]);
+                    const float ds2 = d * static_cast<float>(sc_p[n * 8 + 2 + h16]);
+                    const float ds3 = d * static_cast<float>(sc_p[n * 8 + 4 + h16]);
+                    const float ds4 = d * static_cast<float>(sc_p[n * 8 + 6 + h16]);
+
+                    const int k0 = kb * 256 + n * 128 + h16 * 16;
+                    const int o0 = k4 * 2;
+                    const int o1 = o0 + 8;
+
+                    auto accum4 = [&](int base_k, float ds, uint32_t qw, int lo_shift, int hi_shift) {
+                        const auto codes = strata::glimmer::unpack_q6k_bytes(qw, hw, lo_shift, hi_shift);
+                        const float q0 = static_cast<float>(static_cast<int8_t>(codes >> 0));
+                        const float q1 = static_cast<float>(static_cast<int8_t>(codes >> 8));
+                        const float q2 = static_cast<float>(static_cast<int8_t>(codes >> 16));
+                        const float q3 = static_cast<float>(static_cast<int8_t>(codes >> 24));
+                        const float x0 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o0 + 0])));
+                        const float x1 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o0 + 1])));
+                        const float x2 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o1 + 0])));
+                        const float x3 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o1 + 1])));
+                        acc = fmaf(ds * q0, x0, acc);
+                        acc = fmaf(ds * q1, x1, acc);
+                        acc = fmaf(ds * q2, x2, acc);
+                        acc = fmaf(ds * q3, x3, acc);
+                    };
+                    accum4(k0 + 0,  ds1, qw0, 0, 0);
+                    accum4(k0 + 32, ds2, qw1, 0, 2);
+                    accum4(k0 + 64, ds3, qw0, 4, 4);
+                    accum4(k0 + 96, ds4, qw1, 4, 6);
+                }
+            }
+        }
+    }
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
+    if (k4 == 0) {
+        s_v[warp * 8 + g] = (row < V_nv) ? (acc * out_mult) : -INFINITY;
+        s_i[warp * 8 + g] = (row < V_nv) ? row : -1;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float   bv = s_v[lane];
+        int32_t bi = s_i[lane];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (lm_argmax_is_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) {
+            part_val[blockIdx.x] = bv;
+            part_idx[blockIdx.x] = bi;
+        }
+    }
+}
+
+// M >= 2 Q6_K LM-Head Ampere FP16 MMA + fused 32-vocab-row block argmax (0 extra SMEM, 0 B spills).
+__global__ void __launch_bounds__(128, 5)
+lm_head_mma_q6k_argmax_kernel(
+    const uint8_t* __restrict__ W,
+    const uint16_t* __restrict__ Xf16,
+    float* __restrict__ part_val,
+    int32_t* __restrict__ part_idx,
+    int M, int V_nv, int K, int n_tiles, float out_mult) {
+    __shared__ __align__(16) union {
+        uint16_t s_X[16][256];
+        struct {
+            float   v[16][4];
+            int32_t i[16][4];
+        } red;
+    } smem;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int k4   = lane & 3;
+
+    const int m_tile_base = blockIdx.y * 16;
+    const int grp8        = blockIdx.x * 4 + warp;
+    const bool valid      = (grp8 * 8 < V_nv);
+    const int nb          = K >> 8;
+
+    const uint8_t* w_base = valid ? (W + static_cast<size_t>(grp8) * nb * 1680ull) : nullptr;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int kb = 0; kb < nb; ++kb) {
+        const int k_base = kb * 256;
+        const int m_rem  = (M > m_tile_base) ? ((M - m_tile_base < 16) ? (M - m_tile_base) : 16) : 0;
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int idx = tid + it * 128;
+            const int r   = idx >> 5;
+            const int c8  = idx & 31;
+            uint4 v = {0u, 0u, 0u, 0u};
+            if (r < m_rem) {
+                v = *reinterpret_cast<const uint4*>(Xf16 + static_cast<size_t>(m_tile_base + r) * K + k_base + (c8 << 3));
+            }
+            *reinterpret_cast<uint4*>(&smem.s_X[r][(c8 ^ (r & 7)) << 3]) = v;
+        }
+        __syncthreads();
+
+        if (valid) {
+            const uint8_t* tile = w_base + static_cast<size_t>(kb) * 1680ull;
+            const float d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(tile)[g]));
+            const uint32_t* sc_arr = reinterpret_cast<const uint32_t*>(tile + 16);
+            uint32_t sc_u[4] = {sc_arr[g], sc_arr[8 + g], sc_arr[16 + g], sc_arr[24 + g]};
+            const int8_t* sc_p = reinterpret_cast<const int8_t*>(sc_u);
+            const uint32_t* ql_arr = reinterpret_cast<const uint32_t*>(tile + 144);
+            const uint32_t* qh_arr = reinterpret_cast<const uint32_t*>(tile + 1168);
+
+            auto mma_slice = [&](int c8_0, float ds, uint32_t qw, uint32_t hw, int lo_sh, int hi_sh) {
+                const int c8_1 = c8_0 + 1;
+                const auto codes = strata::glimmer::unpack_q6k_bytes(qw, hw, lo_sh, hi_sh);
+                const float q0 = static_cast<float>(static_cast<int8_t>(codes >> 0));
+                const float q1 = static_cast<float>(static_cast<int8_t>(codes >> 8));
+                const float q2 = static_cast<float>(static_cast<int8_t>(codes >> 16));
+                const float q3 = static_cast<float>(static_cast<int8_t>(codes >> 24));
+                const uint32_t b0 = pack_half2_u32(ds * q0, ds * q1);
+                const uint32_t b1 = pack_half2_u32(ds * q2, ds * q3);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smem.s_X[g][((c8_0 ^ g) << 3) + k4 * 2]);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&smem.s_X[g + 8][((c8_0 ^ g) << 3) + k4 * 2]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&smem.s_X[g][((c8_1 ^ g) << 3) + k4 * 2]);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&smem.s_X[g + 8][((c8_1 ^ g) << 3) + k4 * 2]);
+                mma_m16n8k16_f16(acc[0], acc[1], acc[2], acc[3],
+                                 a0, a1, a2, a3, b0, b1,
+                                 acc[0], acc[1], acc[2], acc[3]);
+            };
+
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+#pragma unroll
+                for (int h16 = 0; h16 < 2; ++h16) {
+                    const uint32_t qw0 = ql_arr[(n * 4 + 0 * 2 + h16) * 32 + lane];
+                    const uint32_t qw1 = ql_arr[(n * 4 + 1 * 2 + h16) * 32 + lane];
+                    const uint32_t hw  = qh_arr[(n * 2 + h16) * 32 + lane];
+                    const int base_k = n * 128 + h16 * 16;
+                    mma_slice((base_k + 0)  >> 3, d * static_cast<float>(sc_p[n * 8 + 0 + h16]), qw0, hw, 0, 0);
+                    mma_slice((base_k + 32) >> 3, d * static_cast<float>(sc_p[n * 8 + 2 + h16]), qw1, hw, 0, 2);
+                    mma_slice((base_k + 64) >> 3, d * static_cast<float>(sc_p[n * 8 + 4 + h16]), qw0, hw, 4, 4);
+                    mma_slice((base_k + 96) >> 3, d * static_cast<float>(sc_p[n * 8 + 6 + h16]), qw1, hw, 4, 6);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Reduce 8 vocab columns per warp for row g (acc[0..1]) and row g+8 (acc[2..3])
+    const int col0 = blockIdx.x * 32 + MmaOutput::column(tid);
+    const bool c0_ok = (col0 < V_nv);
+    const bool c1_ok = (col0 + 1 < V_nv);
+
+    float   v0 = c0_ok ? (acc[0] * out_mult) : -INFINITY;
+    int32_t i0 = c0_ok ? col0 : -1;
+    const float v0b = c1_ok ? (acc[1] * out_mult) : -INFINITY;
+    if (c1_ok && lm_argmax_is_better(v0b, col0 + 1, v0, i0)) { v0 = v0b; i0 = col0 + 1; }
+
+    float   v1 = c0_ok ? (acc[2] * out_mult) : -INFINITY;
+    int32_t i1 = c0_ok ? col0 : -1;
+    const float v1b = c1_ok ? (acc[3] * out_mult) : -INFINITY;
+    if (c1_ok && lm_argmax_is_better(v1b, col0 + 1, v1, i1)) { v1 = v1b; i1 = col0 + 1; }
+
+#pragma unroll
+    for (int off = 1; off <= 2; off <<= 1) {
+        const float   ov0 = __shfl_xor_sync(0xFFFFFFFFu, v0, off);
+        const int32_t oi0 = __shfl_xor_sync(0xFFFFFFFFu, i0, off);
+        if (lm_argmax_is_better(ov0, oi0, v0, i0)) { v0 = ov0; i0 = oi0; }
+        const float   ov1 = __shfl_xor_sync(0xFFFFFFFFu, v1, off);
+        const int32_t oi1 = __shfl_xor_sync(0xFFFFFFFFu, i1, off);
+        if (lm_argmax_is_better(ov1, oi1, v1, i1)) { v1 = ov1; i1 = oi1; }
+    }
+    if (k4 == 0) {
+        smem.red.v[g][warp]     = v0;
+        smem.red.i[g][warp]     = i0;
+        smem.red.v[g + 8][warp] = v1;
+        smem.red.i[g + 8][warp] = i1;
+    }
+    __syncthreads();
+    if (tid < 16) {
+        const int r = m_tile_base + tid;
+        if (r < M) {
+            float   bv = smem.red.v[tid][0];
+            int32_t bi = smem.red.i[tid][0];
+#pragma unroll
+            for (int w = 1; w < 4; ++w) {
+                const float   cv = smem.red.v[tid][w];
+                const int32_t ci = smem.red.i[tid][w];
+                if (lm_argmax_is_better(cv, ci, bv, bi)) { bv = cv; bi = ci; }
+            }
+            const size_t out_off = static_cast<size_t>(r) * n_tiles + blockIdx.x;
+            part_val[out_off] = bv;
+            part_idx[out_off] = bi;
+        }
+    }
+}
+
+// Final single-block-per-row reduction across all n_tiles (= V_nv / 32) -> LmHeadArgmaxPair[M] (8 B/row D2H).
+__global__ void __launch_bounds__(256)
+lm_head_reduce_argmax_kernel(
+    const float* __restrict__ part_val,
+    const int32_t* __restrict__ part_idx,
+    int n_tiles,
+    int32_t v_offset,
+    LmHeadArgmaxPair* __restrict__ out) {
+    __shared__ float   s_v[8];
+    __shared__ int32_t s_i[8];
+
+    const int m    = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const float*   rv = part_val + static_cast<size_t>(m) * n_tiles;
+    const int32_t* ri = part_idx + static_cast<size_t>(m) * n_tiles;
+
+    float   bv = -INFINITY;
+    int32_t bi = -1;
+    for (int t = tid; t < n_tiles; t += 256) {
+        const float   cv = rv[t];
+        const int32_t ci = ri[t];
+        if (lm_argmax_is_better(cv, ci, bv, bi)) { bv = cv; bi = ci; }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        if (lm_argmax_is_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { s_v[warp] = bv; s_i[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = (lane < 8) ? s_v[lane] : -INFINITY;
+        bi = (lane < 8) ? s_i[lane] : -1;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float   ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (lm_argmax_is_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) {
+            out[m].val = bv;
+            out[m].idx = (bi >= 0) ? (bi + v_offset) : v_offset;
+        }
+    }
+}
+
 // Fused Q4_K / Q5_K Gate + Up + SiLU with Bank-Conflict-Free XOR SMEM + MT=1/2/4 FP16 MMA!
 // Single X staging shared by Gate and Up, zero d_g_f32/d_u_f32 global writes across all Q4_K/Q5_K combos!
 // The 32-row Q4/Q5 pair needs a five-block target to stay at 96 registers.
@@ -1686,6 +1980,24 @@ struct CudaFfnEngine::Impl {
     uint16_t* d_y_f16[2]{nullptr, nullptr};
     uint8_t*  d_repack_tmp{nullptr};
     uint64_t  d_repack_cap{0};
+
+    // Optional 70/30 Vocab-Parallel Q6_K LM-Head slice on RTX 3060 (Pillar 2C)
+    static constexpr int32_t kLmMaxRows = 32;
+    uint8_t*          d_lm_w{nullptr};
+    uint64_t          lm_w_bytes{0};
+    int32_t           lm_v_nv{0};
+    int32_t           lm_v_offset{0};
+    int32_t           lm_n_tiles{0};
+    float             lm_out_mult{1.0f};
+    uint16_t*         h_lm_x_f16{nullptr};
+    uint16_t*         d_lm_x_f16{nullptr};
+    float*            d_lm_part_val{nullptr};
+    int32_t*          d_lm_part_idx{nullptr};
+    LmHeadArgmaxPair* d_lm_out{nullptr};
+    LmHeadArgmaxPair* h_lm_out{nullptr};
+    cudaGraphExec_t   lm_graph_m1{nullptr};
+    cudaGraphExec_t   lm_graph_m16{nullptr};
+    cudaGraphExec_t   lm_graph_m32{nullptr};
 
     std::vector<LayerDev> layers;
 
@@ -1974,6 +2286,17 @@ struct CudaFfnEngine::Impl {
         free_dev(d_g_f32); free_dev(d_u_f32);
         free_dev(d_repack_tmp);
         free_pin(h_upload_stg);
+        if (lm_graph_m1)  { (void)cudaGraphExecDestroy(lm_graph_m1);  lm_graph_m1  = nullptr; }
+        if (lm_graph_m16) { (void)cudaGraphExecDestroy(lm_graph_m16); lm_graph_m16 = nullptr; }
+        if (lm_graph_m32) { (void)cudaGraphExecDestroy(lm_graph_m32); lm_graph_m32 = nullptr; }
+        free_dev(d_lm_w);
+        free_dev(d_lm_x_f16);
+        free_dev(d_lm_part_val);
+        free_dev(d_lm_part_idx);
+        free_dev(d_lm_out);
+        free_pin(h_lm_x_f16);
+        free_pin(h_lm_out);
+        lm_w_bytes = 0; lm_v_nv = 0; lm_v_offset = 0; lm_n_tiles = 0;
         d_repack_cap = 0;
         repack_ms = 0.0;
         if (ev_t0) { (void)cudaEventDestroy(ev_t0); ev_t0 = nullptr; }
@@ -2206,6 +2529,166 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
     lv.uploaded = true;
     return true;
 }
+
+bool CudaFfnEngine::upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int32_t V_offset,
+                                       float out_mult, std::string* err) {
+    auto& d = *impl_;
+    if (!d.initialized) { if (err) *err = "CudaFfnEngine not initialized"; return false; }
+    if (!raw_q6k || V_nv <= 0 || (V_nv & 31) != 0 || V_offset < 0 || (d.H & 255) != 0) {
+        if (err) *err = "Invalid Q6_K LM-Head slice geometry (V_nv must be multiple of 32)";
+        return false;
+    }
+    cudaError_t ce = cudaSetDevice(d.device_index);
+    if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaSetDevice"); return false; }
+
+    auto free_lm = [&]() {
+        if (d.lm_graph_m1)  { (void)cudaGraphExecDestroy(d.lm_graph_m1);  d.lm_graph_m1  = nullptr; }
+        if (d.lm_graph_m16) { (void)cudaGraphExecDestroy(d.lm_graph_m16); d.lm_graph_m16 = nullptr; }
+        if (d.lm_graph_m32) { (void)cudaGraphExecDestroy(d.lm_graph_m32); d.lm_graph_m32 = nullptr; }
+        if (d.d_lm_w)        { (void)cudaFree(d.d_lm_w);        d.d_lm_w        = nullptr; }
+        if (d.d_lm_x_f16)    { (void)cudaFree(d.d_lm_x_f16);    d.d_lm_x_f16    = nullptr; }
+        if (d.d_lm_part_val) { (void)cudaFree(d.d_lm_part_val); d.d_lm_part_val = nullptr; }
+        if (d.d_lm_part_idx) { (void)cudaFree(d.d_lm_part_idx); d.d_lm_part_idx = nullptr; }
+        if (d.d_lm_out)      { (void)cudaFree(d.d_lm_out);      d.d_lm_out      = nullptr; }
+        if (d.h_lm_x_f16)    { (void)cudaFreeHost(d.h_lm_x_f16); d.h_lm_x_f16   = nullptr; }
+        if (d.h_lm_out)      { (void)cudaFreeHost(d.h_lm_out);   d.h_lm_out     = nullptr; }
+        if (d.lm_w_bytes && d.vram_used >= d.lm_w_bytes) d.vram_used -= d.lm_w_bytes;
+        d.lm_w_bytes = 0; d.lm_v_nv = 0; d.lm_v_offset = 0; d.lm_n_tiles = 0;
+    };
+    free_lm();
+
+    const int32_t nb = d.H / 256;
+    const uint64_t row_bytes = static_cast<uint64_t>(nb) * raw_block_bytes(kGgmlQ6K);
+    const uint64_t total_bytes = static_cast<uint64_t>(V_nv) * row_bytes;
+    const int32_t n_tiles = V_nv / 32;
+
+    if ((ce = cudaMalloc(&d.d_lm_w, total_bytes)) != cudaSuccess ||
+        (ce = cudaMalloc(&d.d_lm_x_f16, static_cast<size_t>(Impl::kLmMaxRows) * d.H * sizeof(uint16_t))) != cudaSuccess ||
+        (ce = cudaMalloc(&d.d_lm_part_val, static_cast<size_t>(Impl::kLmMaxRows) * n_tiles * sizeof(float))) != cudaSuccess ||
+        (ce = cudaMalloc(&d.d_lm_part_idx, static_cast<size_t>(Impl::kLmMaxRows) * n_tiles * sizeof(int32_t))) != cudaSuccess ||
+        (ce = cudaMalloc(&d.d_lm_out, static_cast<size_t>(Impl::kLmMaxRows) * sizeof(LmHeadArgmaxPair))) != cudaSuccess ||
+        (ce = cudaHostAlloc(&d.h_lm_x_f16, static_cast<size_t>(Impl::kLmMaxRows) * d.H * sizeof(uint16_t), cudaHostAllocDefault)) != cudaSuccess ||
+        (ce = cudaHostAlloc(&d.h_lm_out, static_cast<size_t>(Impl::kLmMaxRows) * sizeof(LmHeadArgmaxPair), cudaHostAllocDefault)) != cudaSuccess) {
+        free_lm();
+        if (err) *err = cuda_err_str(ce, "LM-Head alloc");
+        return false;
+    }
+
+    // Chunked streaming upload + Tile-8-SOA repack (only ~21 MiB peak scratch VRAM!)
+    constexpr int32_t kChunkRows = 4096; // multiple of 8
+    const size_t chunk_bytes = static_cast<size_t>(std::min(V_nv, kChunkRows)) * row_bytes;
+    uint8_t* d_tmp = nullptr;
+    uint8_t* h_tmp = nullptr;
+    if ((ce = cudaMalloc(&d_tmp, chunk_bytes)) != cudaSuccess ||
+        (ce = cudaHostAlloc(&h_tmp, chunk_bytes, cudaHostAllocDefault)) != cudaSuccess) {
+        if (d_tmp) (void)cudaFree(d_tmp);
+        if (h_tmp) (void)cudaFreeHost(h_tmp);
+        free_lm();
+        if (err) *err = cuda_err_str(ce, "LM-Head repack scratch alloc");
+        return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int32_t r0 = 0; r0 < V_nv; r0 += kChunkRows) {
+        const int32_t cnt = std::min(kChunkRows, V_nv - r0);
+        const size_t bytes = static_cast<size_t>(cnt) * row_bytes;
+        std::memcpy(h_tmp, raw_q6k + static_cast<size_t>(r0) * row_bytes, bytes);
+        ce = cudaMemcpyAsync(d_tmp, h_tmp, bytes, cudaMemcpyHostToDevice, d.stream_comp);
+        if (ce != cudaSuccess) break;
+        const dim3 grid(static_cast<uint32_t>(cnt / 8), static_cast<uint32_t>(nb));
+        uint8_t* dst = d.d_lm_w + static_cast<size_t>(r0 / 8) * static_cast<size_t>(nb) * 1680ull;
+        repack_q6k_tile8_kernel<<<grid, 32, 0, d.stream_comp>>>(d_tmp, dst, cnt, nb);
+        ce = cudaStreamSynchronize(d.stream_comp);
+        if (ce != cudaSuccess) break;
+    }
+    (void)cudaFree(d_tmp);
+    (void)cudaFreeHost(h_tmp);
+    if (ce != cudaSuccess) {
+        free_lm();
+        if (err) *err = cuda_err_str(ce, "LM-Head repack");
+        return false;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    d.repack_ms  += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    d.lm_w_bytes  = total_bytes;
+    d.vram_used  += total_bytes;
+    d.lm_v_nv     = V_nv;
+    d.lm_v_offset = V_offset;
+    d.lm_n_tiles  = n_tiles;
+    d.lm_out_mult = out_mult;
+
+    // Pre-capture CUDA graphs for M=1, M=16, M=32 so LM-Head launches in 1 driver call!
+    auto capture_lm = [&](int32_t M, cudaGraphExec_t& out_exec) -> bool {
+        cudaGraph_t g{nullptr};
+        if (cudaStreamBeginCapture(d.stream_comp, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
+        const size_t x_b = static_cast<size_t>(M) * d.H * sizeof(uint16_t);
+        (void)cudaMemcpyAsync(d.d_lm_x_f16, d.h_lm_x_f16, x_b, cudaMemcpyHostToDevice, d.stream_comp);
+        if (M == 1) {
+            lm_head_m1_q6k_argmax_kernel<<<static_cast<uint32_t>(d.lm_n_tiles), 128, 0, d.stream_comp>>>(
+                d.d_lm_w, d.d_lm_x_f16, d.d_lm_part_val, d.d_lm_part_idx, d.lm_v_nv, d.H, d.lm_out_mult);
+        } else {
+            const dim3 grid(static_cast<uint32_t>(d.lm_n_tiles), static_cast<uint32_t>((M + 15) / 16));
+            lm_head_mma_q6k_argmax_kernel<<<grid, 128, 0, d.stream_comp>>>(
+                d.d_lm_w, d.d_lm_x_f16, d.d_lm_part_val, d.d_lm_part_idx,
+                M, d.lm_v_nv, d.H, d.lm_n_tiles, d.lm_out_mult);
+        }
+        lm_head_reduce_argmax_kernel<<<static_cast<uint32_t>(M), 256, 0, d.stream_comp>>>(
+            d.d_lm_part_val, d.d_lm_part_idx, d.lm_n_tiles, d.lm_v_offset, d.d_lm_out);
+        (void)cudaMemcpyAsync(d.h_lm_out, d.d_lm_out, static_cast<size_t>(M) * sizeof(LmHeadArgmaxPair),
+                              cudaMemcpyDeviceToHost, d.stream_comp);
+        if (cudaStreamEndCapture(d.stream_comp, &g) != cudaSuccess || !g) return false;
+        const cudaError_t ie = cudaGraphInstantiate(&out_exec, g, nullptr, nullptr, 0);
+        (void)cudaGraphDestroy(g);
+        return ie == cudaSuccess;
+    };
+    (void)capture_lm(1,  d.lm_graph_m1);
+    (void)capture_lm(16, d.lm_graph_m16);
+    (void)capture_lm(32, d.lm_graph_m32);
+    return true;
+}
+
+bool CudaFfnEngine::run_lm_head_argmax(int32_t M, const uint16_t* host_x_f16,
+                                       LmHeadArgmaxPair* host_out, double* elapsed_ms) {
+    auto& d = *impl_;
+    if (!d.initialized || !d.d_lm_w || !host_x_f16 || !host_out || M < 1 || M > Impl::kLmMaxRows) return false;
+    const auto t0 = elapsed_ms ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const size_t x_b = static_cast<size_t>(M) * d.H * sizeof(uint16_t);
+    std::memcpy(d.h_lm_x_f16, host_x_f16, x_b);
+
+    cudaGraphExec_t graph = (M == 1) ? d.lm_graph_m1 : ((M == 16) ? d.lm_graph_m16 : ((M == 32) ? d.lm_graph_m32 : nullptr));
+    cudaError_t ce = cudaSuccess;
+    if (graph) {
+        ce = cudaGraphLaunch(graph, d.stream_comp);
+    } else {
+        ce = cudaMemcpyAsync(d.d_lm_x_f16, d.h_lm_x_f16, x_b, cudaMemcpyHostToDevice, d.stream_comp);
+        if (ce == cudaSuccess) {
+            if (M == 1) {
+                lm_head_m1_q6k_argmax_kernel<<<static_cast<uint32_t>(d.lm_n_tiles), 128, 0, d.stream_comp>>>(
+                    d.d_lm_w, d.d_lm_x_f16, d.d_lm_part_val, d.d_lm_part_idx, d.lm_v_nv, d.H, d.lm_out_mult);
+            } else {
+                const dim3 grid(static_cast<uint32_t>(d.lm_n_tiles), static_cast<uint32_t>((M + 15) / 16));
+                lm_head_mma_q6k_argmax_kernel<<<grid, 128, 0, d.stream_comp>>>(
+                    d.d_lm_w, d.d_lm_x_f16, d.d_lm_part_val, d.d_lm_part_idx,
+                    M, d.lm_v_nv, d.H, d.lm_n_tiles, d.lm_out_mult);
+            }
+            lm_head_reduce_argmax_kernel<<<static_cast<uint32_t>(M), 256, 0, d.stream_comp>>>(
+                d.d_lm_part_val, d.d_lm_part_idx, d.lm_n_tiles, d.lm_v_offset, d.d_lm_out);
+            ce = cudaMemcpyAsync(d.h_lm_out, d.d_lm_out, static_cast<size_t>(M) * sizeof(LmHeadArgmaxPair),
+                                 cudaMemcpyDeviceToHost, d.stream_comp);
+        }
+    }
+    if (ce == cudaSuccess) ce = cudaStreamSynchronize(d.stream_comp);
+    if (ce != cudaSuccess) return false;
+    std::memcpy(host_out, d.h_lm_out, static_cast<size_t>(M) * sizeof(LmHeadArgmaxPair));
+    if (elapsed_ms) {
+        *elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    return true;
+}
+
+bool    CudaFfnEngine::lm_head_ready() const noexcept    { return impl_ && impl_->d_lm_w != nullptr; }
+int32_t CudaFfnEngine::lm_head_v_nv() const noexcept     { return impl_ ? impl_->lm_v_nv : 0; }
+int32_t CudaFfnEngine::lm_head_v_offset() const noexcept { return impl_ ? impl_->lm_v_offset : 0; }
 
 bool CudaFfnEngine::finalize_uploads(std::string* err, int32_t replay_rows) {
     auto& d = *impl_;

@@ -299,7 +299,8 @@ public:
                          const RepackFn& repack_fn,
                          uint32_t target_tok_embd_qt = 21u,
                          std::string_view target_model_name = {},
-                         uint32_t target_max_context = 0u) {
+                         uint32_t target_max_context = 0u,
+                         int32_t target_out_w_rows = 0) {
         drv_ = &drv;
         main_cq_ = &main_cq_ring;
         slot_ = gtt_slot;
@@ -309,6 +310,7 @@ public:
         target_tok_embd_qt_ = target_tok_embd_qt;
         d_btaps_f16_va_ = d_btaps_f16_va;
         V_ = V;
+        V_out_w_ = (target_out_w_rows > 0 && target_out_w_rows <= V) ? target_out_w_rows : V;
         H_ = H;
 
         // 1. Load DFlash-2 GGUF (pure C++, 0 HIP) & upload single VRAM slab
@@ -474,10 +476,10 @@ public:
                    uint64_t tap_bytes = 0, uint32_t target_slack = 0,
                    const KfdBuffer* prefill_workspace = nullptr, int prefill_rows = 0) {
         KfdDriver& drv = *drv_;
-        const int32_t V = V_;
-        const int32_t V_draft = (draft_vocab_limit >= 1024 && draft_vocab_limit < V)
-                                    ? std::min(V, (draft_vocab_limit + 63) & ~63)
-                                    : V;
+        const int32_t V_out = V_out_w_;
+        const int32_t V_draft = (draft_vocab_limit >= 1024 && draft_vocab_limit < V_out)
+                                    ? std::min(V_out, (draft_vocab_limit + 63) & ~63)
+                                    : V_out;
         const int32_t H = H_;
         const uint64_t target_out_w_va = target_out_w_va_;
         const uint64_t target_tok_embd_va = target_tok_embd_va_;
@@ -579,8 +581,8 @@ public:
         // A single prompt can bake an identity map into the IB as nullptr.
         // Batch/serve build the IB before reading prompts. Both the sliced
         // head and the top-k merge must use the same per-request indices.
-        const bool per_request = prompt_ids.empty() && V_draft < V;
-        const auto tiles = draft_tiles(V, V_draft, prompt_ids);
+        const bool per_request = prompt_ids.empty() && V_draft < V_out;
+        const auto tiles = draft_tiles(V_out, V_draft, prompt_ids);
         uint64_t d_tiles = 0;
         if (per_request || !tiles.empty()) {
             const auto count = static_cast<size_t>(V_draft / 16);
@@ -1062,7 +1064,7 @@ public:
     // ReBAR write before launching this request's first speculative round.
     void prepare_shortlist(std::span<const int32_t> prompt) {
         if (request_tiles_.empty()) return;
-        prepare_draft_tiles(request_tiles_, V_, prompt);
+        prepare_draft_tiles(request_tiles_, V_out_w_, prompt);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         (void)*static_cast<const volatile int32_t*>(request_tiles_.data());
     }
@@ -1228,6 +1230,7 @@ private:
     uint64_t         slab_sz_{0};
     double           repack_ms_{0.0};
     int32_t          V_{0};
+    int32_t          V_out_w_{0};
     int32_t          H_{0};
     bool             initialized_{false};
 

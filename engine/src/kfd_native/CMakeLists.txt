@@ -77,6 +77,15 @@ set_target_properties(bench_kfd_glimmer_52layer_gfx1101 PROPERTIES
 )
 target_link_libraries(bench_kfd_glimmer_52layer_gfx1101 PRIVATE strata_kfd_native)
 
+# Fast RX 7800 XT RotG4:k5v4 Global Attention A/B & bit-exact microbenchmark (0 HIP, 0 ROCr)
+add_executable(bench_kfd_rotg4_gfx1101 bench/bench_kfd_rotg4_gfx1101.cpp)
+set_target_properties(bench_kfd_rotg4_gfx1101 PROPERTIES
+  CXX_STANDARD 23
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
+)
+target_link_libraries(bench_kfd_rotg4_gfx1101 PRIVATE strata_kfd_native)
+
 # Full 0-HIP / 0-ROCr Native KFD Muse-Glimmer-1.5-30B E2E Inference Binary
 find_package(Threads REQUIRED)
 add_executable(strata-glimmer-kfd strata_glimmer_kfd.cpp)

@@ -2962,6 +2962,44 @@ void test_port44_compressed_rollback_guard() {
                   RollbackStatus::BlocksMismatch);
     }
 }
+
+void test_rotg4_splitk_and_vocab_parallel_lm_head() {
+    using namespace strata::kfd::kv2bit;
+    using namespace strata::kfd::hetero;
+
+    // 1. RotG4 Split-K ABI & scratch-size invariants (matches Lean 4 Section 9)
+    static_assert(sizeof(Gqa16GlobalRotG4SplitP1Args) == 80);
+    static_assert(sizeof(Gqa16GlobalRotG4SplitP2Args) == 112);
+    auto split_count = [](int32_t rows) -> int32_t {
+        return (rows == 1) ? 32 : (rows <= 16 ? 16 : (rows <= 64 ? 4 : 0));
+    };
+    for (int32_t rows : {1, 4, 8, 16, 32, 64}) {
+        const int32_t s = split_count(rows);
+        KFD_CHECK(s > 0);
+        KFD_CHECK(rows * 32 * s <= 8192);
+    }
+
+    // 2. HeteroGttLayout::off_amd_lm_val & idle slot-0 lm_x_f16 reuse invariants
+    const auto lay = HeteroGttLayout::compute(4096, 32, 512);
+    KFD_CHECK(lay.off_amd_lm_val >= lay.off_sync + sizeof(GttHeteroSyncBlock));
+    KFD_CHECK((lay.off_amd_lm_val & 255ull) == 0ull);
+    KFD_CHECK(lay.off_amd_lm_val + 32ull * sizeof(float) <= lay.off_x_i8[0]);
+    KFD_CHECK(lay.off_x_i8[1] - lay.off_y_f32[0] >= 512ull * 4096ull * sizeof(uint16_t));
+
+    // 3. 65/35 Vocab-Parallel LM-Head partition & exact KL=0 tie-breaking merge (matches Lean 4 Section 10)
+    constexpr int32_t kVTotal = 202048;
+    constexpr int32_t kVAmd   = 131328;
+    constexpr int32_t kVNv    = kVTotal - kVAmd;
+    static_assert(kVAmd + kVNv == kVTotal);
+    static_assert((kVAmd % 128) == 0 && (kVAmd % 16) == 0 && (kVNv % 32) == 0);
+    static_assert(static_cast<uint64_t>(kVNv) * 5460ull >= (368ull << 20));
+    auto merge_pair = [](float av, int32_t ai, float nv, int32_t ni) -> int32_t {
+        return (nv > av || (nv == av && ni < ai)) ? ni : ai;
+    };
+    KFD_CHECK(merge_pair(12.5f, 42, 12.6f, 172936) == 172936);
+    KFD_CHECK(merge_pair(12.5f, 42, 12.4f, 172936) == 42);
+    KFD_CHECK(merge_pair(12.5f, 42, 12.5f, 172936) == 42); // exact tie keeps lower vocab ID (AMD)
+}
 } // namespace
 
 int main() {
@@ -3000,6 +3038,7 @@ int main() {
     test_port36_single_shot_fp16_budget();
     test_port46_hetero_codec_kv_estimate();
     test_port44_compressed_rollback_guard();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (35/35, 0 HIP, 0 ROCr)\n";
+    test_rotg4_splitk_and_vocab_parallel_lm_head();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (36/36, 0 HIP, 0 ROCr)\n";
     return 0;
 }

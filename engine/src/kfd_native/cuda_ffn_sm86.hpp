@@ -75,6 +75,13 @@ struct LayerTimingStats {
     double total_ms{0.0};
 };
 
+// Exact (max_logit, global_vocab_id) pair returned per row by RTX 3060 202K LM-Head split (8 B/row).
+struct alignas(8) LmHeadArgmaxPair {
+    float   val{0.0f};
+    int32_t idx{0};
+};
+static_assert(sizeof(LmHeadArgmaxPair) == 8);
+
 // Pure C++ opaque wrapper around the RTX 3060 (sm_86) CUDA FFN slice engine.
 // Zero <cuda_runtime.h> leakage into C++23 KFD translation units; uses ONLY safe
 // cudaHostAlloc pinned memory + cudaMemcpyAsync (never cudaHostRegister).
@@ -97,6 +104,20 @@ public:
 
     // Upload raw GGML slices for one layer and repack on RTX 3060 into Warp32 Tile-8-SOA.
     bool upload_layer(const LayerUploadDesc& desc, std::string* err = nullptr);
+
+    // Upload a contiguous Q6_K vocabulary slice [V_offset, V_offset + V_nv) of output.weight
+    // (V_nv must be a positive multiple of 32) and repack into Warp32 Tile-8-SOA on RTX 3060.
+    bool upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int32_t V_offset,
+                            float out_mult, std::string* err = nullptr);
+
+    // Compute exact (max_logit, global_vocab_id) over the NV vocabulary slice for M rows (1..32).
+    // Transfers only M * H * 2 B H2D and M * 8 B D2H (128 B at M=16); uses CUDA Graph replay for M=1/16/32.
+    bool run_lm_head_argmax(int32_t M, const uint16_t* host_x_f16,
+                            LmHeadArgmaxPair* host_out, double* elapsed_ms = nullptr);
+
+    [[nodiscard]] bool    lm_head_ready() const noexcept;
+    [[nodiscard]] int32_t lm_head_v_nv() const noexcept;
+    [[nodiscard]] int32_t lm_head_v_offset() const noexcept;
 
     // Record at most one fixed row count per layer before starting the worker.
     // Zero leaves all launches direct. Scalar output is always FP32.

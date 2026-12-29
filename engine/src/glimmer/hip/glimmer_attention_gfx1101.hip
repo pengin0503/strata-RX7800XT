@@ -1592,4 +1592,60 @@ extern "C" __global__ void __launch_bounds__(32)
 glimmer_commit_tree_layers_kernel(strata::glimmer::kv_batch::Commit args) {
     strata::glimmer::kv_batch::copy_lane<uint4>(args, blockIdx.x, blockIdx.y, threadIdx.x);
 }
+
+// 70/30 Vocab-Parallel LM-Head AMD-side tile argmax reducer writing both (id, max_val)
+// for exact KL=0 merge with RTX 3060's 30% vocabulary slice (0 B scratch, Wave32, 64 B LDS).
+extern "C" __global__ void __launch_bounds__(256)
+glimmer_reduce_lmhead_argmax_pair_kernel(
+    const float* __restrict__ part_val,
+    const int32_t* __restrict__ part_idx,
+    int32_t num_tiles,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_vals) {
+    const int m = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const float* rv = part_val + static_cast<size_t>(m) * static_cast<size_t>(num_tiles);
+    const int32_t* ri = part_idx + static_cast<size_t>(m) * static_cast<size_t>(num_tiles);
+
+    auto is_better = [](float cv, int32_t ci, float bv, int32_t bi) -> bool {
+        return (cv > bv) || (cv == bv && ci < bi);
+    };
+
+    float bv = -INFINITY;
+    int32_t bi = -1;
+    for (int t = tid; t < num_tiles; t += 256) {
+        const float cv = rv[t];
+        const int32_t ci = ri[t];
+        if (is_better(cv, ci, bv, bi)) { bv = cv; bi = ci; }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float ov = __shfl_xor(bv, offset, 32);
+        const int32_t oi = __shfl_xor(bi, offset, 32);
+        if (is_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (lane == 0) {
+        s_v[warp] = bv;
+        s_i[warp] = bi;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        bv = (lane < 8) ? s_v[lane] : -INFINITY;
+        bi = (lane < 8) ? s_i[lane] : -1;
+#pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            const float ov = __shfl_xor(bv, offset, 32);
+            const int32_t oi = __shfl_xor(bi, offset, 32);
+            if (is_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) {
+            out_ids[m]  = (bi >= 0) ? bi : 0;
+            out_vals[m] = bv;
+        }
+    }
+}
 #endif

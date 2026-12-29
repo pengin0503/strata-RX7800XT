@@ -1,10 +1,43 @@
 # RX 7800 XT (`gfx1101`) Measured Optimization Ledger (Wins, Failures & Traps)
 
-**Last Updated:** 2026-12-28 (Remote 40-commit + Citri v3 silicon validation, DRM `Writeback` `+512 MiB` headless fix, Infinity Cache 64 MiB MALL X-Group Swizzle [`GU=16` / `QK_DOWN=8` + Lean 4 general bijection], `Q6_K` LM-Head `NT_STAGGER+LDS+VGPR115`, Spill-aware `head_screen` planner + Lean 4 Section 8, & 38.4K `RotG4:k5v4` profiling: `1-GPU IQ3_S` PF512 `982.3 → 1,004.1 tok/s`, Draft `4.83 → 4.58 ms/r`, V16 `38.94 ms/r`; `2-GPU Q4_K_M` auto-k V16 `38.49 → 35.31 ms/r`, PF512 `896.2 → 1,066.3 tok/s`, 10K Prefill `785.2 → 905.4 tok/s` — Ubuntu 24.04.5 LTS ROCm 10.2 `gfx1101` + CUDA 13.2 `sm_86`, PCIe `Replays=0`, `SWAP=(0,0)`)
+**Last Updated:** 2026-12-29 (`RotG4:k5v4` Cooperative Multi-Q + Block-Wise Softmax + Split-K Decode [`6.72×–20.23×` microbench, `1-GPU IQ3_S` compressed 11K Verify16 `132.30 → 67.90 ms/r` / Decode `54.46 → 102.22 tok/s (+87.7%)` / Prefill `+28.3%`, exact `16/16` Token IDs & Needle 3/3] + `65/35` Vocab-Parallel 202K `Q6_K` LM-Head on 2-GPU [`lm_head_q6k+red 2.081 → 1.383 ms (-33.5%)`, `Verify16 34.001 → 33.508 ms/r (min 33.406)`, `-368.5 MiB` AMD VRAM reclaimed, `100%` exact Token ID parity, `KL=0`, combined 256K `compressed=1` `2-GPU Q4_K_M` Needle 3/3 `104.59 tok/s` decode / `488.93 tok/s` prefill] + Lean 4 Sections 9–10 — Ubuntu 24.04.5 LTS ROCm 10.2 `gfx1101` + CUDA 13.2 `sm_86`, `Rollovers=0`, `SWAP=(0,0)`)
 **Active Consolidated Branch:** `rx7800xt-opt`  
 **Active Target Machine (Stock-Clocked, No OC):** Ubuntu 24.04.5 LTS · Ryzen 7 9700X (8C/16T Zen 5 AVX-512) · 32 GB DDR5-5600 · Radeon RX 7800 XT (`gfx1101`, 60 CUs, 16 GB VRAM, Display `15360 MiB` / Headless `15872 MiB`; historical Win11 `14848 MiB` preserved below as separate reference)
 
 > **Purpose:** Single source of truth for `agy` and future optimization sessions. Every entry below is backed by real silicon measurements on the target PC or verified upstream data. **Update this ledger after every real-hardware run (both wins and failures).**
+
+---
+
+<a id="hetero-2gpu-20261229"></a>
+
+## 2026-12-29 — `RotG4:k5v4` Cooperative Split-K Decode (`6.7×–20.2×`), `65/35` Vocab-Parallel 202K `Q6_K` LM-Head (`KL=0`), & Fast Dev-Loop Microbenchmarks [Linux-ROCm10.2-headless-iGPU-cable]
+
+Target: AMD Radeon RX 7800 XT (`gfx1101`, headless iGPU display, `174 MiB` desktop resident → `15,697 MiB` startup VRAM budget; `0-HIP / 0-ROCr` direct `/dev/kfd`) + NVIDIA GeForce RTX 3060 LHR (`sm_86`, `12,047.8 MiB` free, ClosedRM `595.112.07`, PCIe Gen3 x4, **`Rollovers = 0`, `SWAP = (0, 0)`**).
+
+- **1. Design 1 — `RotG4:k5v4` Cooperative Multi-Q + Block-Wise Softmax + 2-Pass Split-K Decode (`glimmer_global_kv_2bit_gfx1101.hpp`, `kfd_global_kv_2bit.hpp`, `strata_glimmer_kfd.cpp`, `bench_kfd_rotg4_gfx1101.cpp`, Lean 4 Section 9):**
+  - Replaced single-wave redundant `RotG4` decode with 2-pass Split-K (`S=32` for `M=1`, `S=16` for `M≤16`, `S=4` for `M≤64`, `4.06 MiB` VRAM scratch allocated only when `cold=1`, opt-out `STRATA_KFD_ROTG4_LEGACY=1`):
+    - P1 (`glimmer_gqa16_global_rotg4_splitk_p1_kernel`): `VGPR=114, SGPR=30, LDS=8192 B` (0-bank-conflict `s_k[8][4][32]` + `s_v[8][4][32]`), `scratch=0 B`, Wave32, `strata::gfx1101::isa::lds_barrier()` (0 `buffer_gl0_inv`), SGPR uniform header (`readfirstlane`) + Wave32 `__shfl` register LUT + 8-token block-wise online softmax.
+    - P2 (`glimmer_gqa16_global_rotg4_splitk_p2_kernel`): `VGPR=61, SGPR=51, LDS=0 B`, `scratch=0 B`, Wave32, deterministic ascending Split-K merge in rotated space + single inverse WHT-128 + 4-Q shared Sink-64/Recent-2048/Tree + gate.
+  - **Real RX 7800 XT Microbench (`bench_kfd_rotg4_gfx1101`, DPM boosted, all PASS `max_diff ≤ 4.75e-6`):**
+    - `38.4K M=1 AR`: `1L 25.202 → 1.611 ms` (`13L 327.6 → 20.9 ms`, **`15.64×`**, `max_diff=3.46e-7`)
+    - `38.4K M=16 Tree`: `1L 25.509 → 3.797 ms` (`13L 331.6 → 49.4 ms`, **`6.72×`**, `max_diff=6.78e-7`)
+    - `38.4K M=64 PF64`: `1L 53.694 → 11.287 ms` (`13L 698.0 → 146.7 ms`, **`4.76×`**, `max_diff=7.45e-7`)
+    - `128K M=16 Tree`: `1L 85.899 → 10.000 ms` (`13L 1,116.7 → 130.0 ms`, **`8.59×`**, `max_diff=1.75e-6`)
+    - `256K M=16 Tree`: `1L 420.712 → 20.796 ms` (`13L 5,469.3 → 270.3 ms`, **`20.23×`**, `max_diff=3.89e-6`)
+    - `256K M=64 PF64`: `1L 828.390 → 70.694 ms` (`13L 10,769.1 → 919.0 ms`, **`11.72×`**, `max_diff=4.75e-6`)
+  - **Real RX 7800 XT E2E 1-Var A/B (`1-GPU IQ3_S`, `--ctx 262144 --kv-2bit --chat`, `compressed=1 codec=rotg4:k5v4`, 11,143 tok Needle 3/3, `cold_blocks=142`, `SWAP=(0,0)`):**
+    - Verify16: **`132.30 → 67.90 ms/r` (`1.95×`)**; Decode: **`54.46 → 102.22 tok/s` (`+87.7%`, `1.88×`)**; Prefill: **`332.37 → 426.33 tok/s` (`+28.3%`)**; Needle **3/3 PASS** (`COBALT-9184, Takahashi, 418.75 mV`), **16/16 exact Token IDs match**.
+
+- **2. Design 2 (Pillar 2C) — `65/35` Vocab-Parallel 202K `Q6_K` LM-Head (`cuda_ffn_sm86.cu/hpp`, `glimmer_attention_gfx1101.hip`, `kfd_hetero_2gpu.hpp`, `kfd_df2_speculative.hpp`, `strata_glimmer_kfd.cpp`, Lean 4 Section 10):**
+  - Splits 202,048-row `Q6_K` LM-Head at the measured hardware equilibrium **`V_amd = 131,328` (65.00%, `683.8 MiB`) / `V_nv = 70,720` (35.00%, `368.2 MiB`)** (opt-out `STRATA_KFD_NO_LM_SPLIT=1`, override `STRATA_KFD_LM_V_AMD`).
+  - RTX 3060 runs CUDA Graph-captured Tile-8-SOA `lm_head_m1_q6k_argmax_kernel` / `lm_head_mma_q6k_argmax_kernel` + `lm_head_reduce_argmax_kernel` (`0 B` ptxas spills across all 68 kernels; `--lm-only` `M=1 1.003 ms / 330.5 GB/s [91.8% peak]`, `M=16 1.130 ms / 293.4 GB/s`, exact CPU FP32 argmax match) in parallel with RX 7800 XT `k_lm_q6k_4` + `glimmer_reduce_lmhead_argmax_pair_kernel` (`VGPR=10, SGPR=18, 0 B scratch, Wave32`), returning only `M × 8 B` (`128 B` for Verify16) for exact `KL=0` lexicographic argmax merge (with matching `sign_mul = ±1.0f` scaling and `Df2KfdEngine` `V_out_w_` clamp preserving full-202K selector weights).
+  - **Real 2-GPU `Q4_K_M` 1-Var A/B (`--gpu2 cuda --dflash2 tree --profile-v16`, `k=20`, exact `27/27` rounds & `100%` identical Token IDs incl. `200007`/`172936`/`200008`, `Argmax 16/16`, `M=1 BOS replay 3/3`):**
+    - `OFF` (100% AMD `202,048`): `lm_head_q6k+red = 2.0807 ms`, Verify16 **`34.0006 ms/r` (`min 33.9982`)**, DFlash2 `39.0265 ms/r` (`59.79 tok/s`), `amd_vram = 14,999.9 MiB`.
+    - `70/30` (`141,440 / 60,608`): `lm_head_q6k+red = 1.4820 ms (-28.8%)`, Verify16 **`33.6089 ms/r` (`min 33.4908`)**, DFlash2 `38.5339 ms/r` (`60.55 tok/s`), `amd_vram = 14,684.1 MiB (-315.8 MiB)`.
+    - **`65/35` (`131,328 / 70,720`, ADOPTED):** `lm_head_q6k+red = 1.3829 ms (-33.5%, -698 µs)`, Verify16 **`33.5083 ms/r` (`min 33.4062`, `-0.492 ms/r`)**, DFlash2 `38.4642 ms/r` (`60.66 tok/s`), `amd_vram = 14,631.4 MiB (-368.5 MiB)`.
+  - **Combined 256K `compressed=1` (`RotG4 Split-K` + `65/35 LM-Head`) on `2-GPU Q4_K_M` (`11,143` tok Needle 3/3, `--ctx 262144 --kv-2bit --chat --max-tokens 32000`):**
+    - `Prefill = 488.93 tok/s`, `Decode = 104.59 tok/s` (`verify = 66.20 ms/r`, `avg_accept = 7.5 tok/r`), `amd_vram = 15,204.6 MiB` (`<= 15,872 MiB`), `nv_vram = 4,006.2 MiB`, Needle **3/3 PASS** (`COBALT-9184, Takahashi, 418.75 mV`), **16/16 exact Token IDs** matching uncompressed FP16.
+  - **Verification Gates:** `test_kfd_native_cxx23` PASS, `test_kfd_wave_abcd_ports` **36/36 PASS**, `test_citri_ports_cxx23` **9/9 PASS**, `bench_cuda_ffn_sm86 --self-test` PASS, `ci_hardware_free_all.py --kfd-fast` **11 PASS / 0 FAIL**, Lean 4 (`StrataCitriPortsProofs.lean` incl. Sections 9–10, `StrataHetero2GpuProofs.lean`, `StrataKfdWavePortsProofs.lean`, `StrataDualGpuHeteroProofs.lean`) **ALL PASS (`0 sorry / 0 axiom / 0 warnings`)**, `SWAP = (0, 0)`, `Rollovers = 0`.
 
 ---
 

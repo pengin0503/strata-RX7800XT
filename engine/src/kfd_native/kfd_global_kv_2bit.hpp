@@ -348,4 +348,52 @@ static_assert(offsetof(Gqa16Global2BitArgs, masks) == 96);
 static_assert(offsetof(Gqa16Global2BitArgs, attn_scale) == 104);
 static_assert(sizeof(Gqa16Global2BitArgs) == 112);
 
+// Pass 1: Cooperative 8-wave Block-Wise Softmax Split-K over Cold RotG4:k5v4 only.
+// Grid: (2, ceil(rows / 2), num_splits), Block: (256, 1, 1), LDS: 8192 B (0 bank conflict).
+struct alignas(8) Gqa16GlobalRotG4SplitP1Args {
+    uint64_t q_in;
+    uint64_t k_cold_q;
+    uint64_t v_cold_q;
+    uint64_t part_a;      // [rows, 32, num_splits, 128] float (rotated V accumulator)
+    uint64_t part_m;      // [rows, 32, num_splits] float (base-2 max score)
+    uint64_t part_l;      // [rows, 32, num_splits] float (unnormalized weight sum)
+    uint64_t base_pos;    // const int32_t*
+    uint64_t masks;       // const uint16_t* (nullptr for causal prefill/AR)
+    float    attn_scale;
+    uint32_t total_rows;
+    uint32_t num_splits;
+    uint32_t pad0;
+};
+static_assert(alignof(Gqa16GlobalRotG4SplitP1Args) == 8);
+static_assert(offsetof(Gqa16GlobalRotG4SplitP1Args, base_pos) == 48);
+static_assert(offsetof(Gqa16GlobalRotG4SplitP1Args, attn_scale) == 64);
+static_assert(offsetof(Gqa16GlobalRotG4SplitP1Args, num_splits) == 72);
+static_assert(sizeof(Gqa16GlobalRotG4SplitP1Args) == 80);
+
+// Pass 2: Deterministic ascending Split-K merge in rotated space + single inverse WHT-128
+// + Sink-64 + Recent-2048 + Tree suffix (Q_GRP=4, 0 B LDS). Grid: (8, rows, 1), Block: (32, 1, 1).
+struct alignas(8) Gqa16GlobalRotG4SplitP2Args {
+    uint64_t q_in;
+    uint64_t gate_in;
+    uint64_t k_sink_fp16;
+    uint64_t v_sink_fp16;
+    uint64_t part_a;
+    uint64_t part_m;
+    uint64_t part_l;
+    uint64_t out_f32;
+    uint64_t base_pos;
+    uint64_t tree_k;
+    uint64_t tree_v;
+    uint64_t masks;
+    float    attn_scale;
+    uint32_t total_rows;
+    uint32_t num_splits;
+    uint32_t pad0;
+};
+static_assert(alignof(Gqa16GlobalRotG4SplitP2Args) == 8);
+static_assert(offsetof(Gqa16GlobalRotG4SplitP2Args, out_f32) == 56);
+static_assert(offsetof(Gqa16GlobalRotG4SplitP2Args, masks) == 88);
+static_assert(offsetof(Gqa16GlobalRotG4SplitP2Args, num_splits) == 104);
+static_assert(sizeof(Gqa16GlobalRotG4SplitP2Args) == 112);
+
 } // namespace strata::kfd::kv2bit

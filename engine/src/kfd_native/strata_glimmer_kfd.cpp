@@ -660,6 +660,8 @@ int main(int argc, char** argv) {
     const char* gguf_mmap_parse_env = std::getenv("STRATA_KFD_GGUF_MMAP_PARSE");
     const bool enable_gguf_mmap_parse =
         gguf_mmap_parse_env != nullptr && std::string_view(gguf_mmap_parse_env) == "1";
+    const bool enable_gguf_drop_cache =
+        loader::gguf_drop_cache_enabled(std::getenv("STRATA_KFD_DROP_GGUF_CACHE"));
     const bool enable_stream_repack =
         repack_stream_enabled(std::getenv("STRATA_KFD_STREAM_REPACK"));
     const bool enable_direct_vram_load =
@@ -2118,6 +2120,14 @@ int main(int argc, char** argv) {
             std::cout << "[KFD DIRECT VRAM] host-mapped upload bytes=" << direct_load_bytes
                       << " (token_embd + stream repack slots)\n";
         }
+    }
+    if (enable_gguf_drop_cache) {
+        const bool dropped = wmap.file.drop_page_cache();
+        wmap.file.close();
+        wmap.tensors.clear();
+        wmap.by_name.clear();
+        std::cout << "[KFD] target GGUF mapping released (drop_cache="
+                  << (dropped ? "ok" : "unsupported") << ")\n";
     }
     const auto sdma_snap = sdma_stats.snapshot();
     std::cout << "[SDMA UPLOAD] bytes=" << sdma_snap.bytes_copied

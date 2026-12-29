@@ -3898,6 +3898,11 @@ void test_gguf_prefetch_gate() {
     KFD_CHECK(!strata::glimmer::loader::gguf_prefetch_enabled("0"));
     KFD_CHECK(!strata::glimmer::loader::gguf_prefetch_enabled("true"));
     KFD_CHECK(strata::glimmer::loader::gguf_prefetch_enabled("1"));
+    KFD_CHECK(!strata::glimmer::loader::gguf_drop_cache_enabled(nullptr));
+    KFD_CHECK(!strata::glimmer::loader::gguf_drop_cache_enabled(""));
+    KFD_CHECK(!strata::glimmer::loader::gguf_drop_cache_enabled("0"));
+    KFD_CHECK(!strata::glimmer::loader::gguf_drop_cache_enabled("true"));
+    KFD_CHECK(strata::glimmer::loader::gguf_drop_cache_enabled("1"));
 
     const auto tmp = std::filesystem::temp_directory_path() /
         ("strata_gguf_prefetch_test_" + std::to_string(::getpid()) + ".bin");
@@ -3920,9 +3925,14 @@ void test_gguf_prefetch_gate() {
 #if defined(POSIX_MADV_WILLNEED)
     KFD_CHECK(file.prefetch_willneed());
 #endif
+#if defined(__linux__)
+    KFD_CHECK(file.drop_page_cache());
+    KFD_CHECK(file.is_open() && file.data()[0] == 0u); // mapping remains readable
+#endif
     strata::glimmer::loader::MappedGgufFile mem;
     mem.open_from_memory(std::vector<uint8_t>(64u, 0u));
     KFD_CHECK(!mem.prefetch_willneed());
+    KFD_CHECK(!mem.drop_page_cache());
 }
 
 // 46. Glimmer port 35: system-prefix ring checkpoint policy (default OFF).

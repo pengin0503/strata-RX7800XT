@@ -56,6 +56,14 @@ inline constexpr uint64_t kDefaultMlockMaxBytes = 12ULL * 1024ULL * 1024ULL * 10
   return setting != nullptr && std::string_view(setting) == "1";
 }
 
+// Default-OFF load-time experiment: after weights are uploaded, release the
+// read-only GGUF mapping and drop its clean page-cache pages. Serving never
+// touches the mapped weights again, so the 15 GB host mapping is not kept
+// resident for the process lifetime.
+[[nodiscard]] inline bool gguf_drop_cache_enabled(const char* setting) noexcept {
+  return setting != nullptr && std::string_view(setting) == "1";
+}
+
 enum class ArtifactKind : uint8_t {
   kTargetModel = 0,
   kDFlash2Drafter = 1,
@@ -281,6 +289,21 @@ class MappedGgufFile {
     return {mapped_ptr_, mapped_size_};
   }
   [[nodiscard]] const std::string& path() const noexcept { return path_; }
+
+  // Best-effort drop of the file's clean page-cache pages. The mapping stays
+  // readable (subsequent accesses fault from the file again).
+  [[nodiscard]] bool drop_page_cache() const noexcept {
+#if defined(__linux__)
+    if (!using_mmap_ || path_.empty()) return false;
+    const int fd = ::open(path_.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    const int rc = ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    ::close(fd);
+    return rc == 0;
+#else
+    return false;
+#endif
+  }
 
  private:
   void move_from(MappedGgufFile&& other) noexcept {

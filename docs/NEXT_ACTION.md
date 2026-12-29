@@ -2,7 +2,7 @@
 
 [Single-GPU KFD guide (日本語)](KFD_RX7800XT.md) · [Swift build](#pre-flight-verification-commands-linux-strata) · [Hardware measurements](RX7800XT_MEASURED_LEDGER.md) · [Rejected experiments](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) · [History](#history)
 
-## 移植設計（2026-12-28・未実装、実機未測定）
+## 移植設計（2026-12-28・36 は既定 OFF で実装済み／37〜47 は未実装、実機未測定）
 
 **[36〜47 の追加設計](research/RX7800XT_GLIMMER_PORTS_36_47.md)** · [01〜35 の適用条件と実験順](research/RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md) · [全47件の移植元](research/RX7800XT_GLIMMER_EXTERNAL_PORTS.md)
 
@@ -12,6 +12,8 @@
 2. **単体で配置を比較**。[36 入力38,401・生成上限512で FP16 と RotG4 を比較](research/RX7800XT_GLIMMER_PORTS_36_47.md#measure) は現行バイナリで試せる。その後、FP16 は [28 同じ行の2ヘッド](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#fp16)、RotG4 は設計 A の4行共有を評価。
 3. **圧縮サーバー**では [44 境界をまたぐ編集](research/RX7800XT_GLIMMER_PORTS_36_47.md#p44) と、新規入力の [47 先頭の広いタイル](research/RX7800XT_GLIMMER_PORTS_36_47.md#p47)・[29 圧縮開始後の行列積128行](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#pf128) を別々に調べる。通常のチャットは [34 入力中の切断](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#cancel) と [35 同じ指示の再利用](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#system)。
 4. **混成2枚**で旧2ビットを使う場合は [46 分割前の容量見積もりと実確保の差](research/RX7800XT_GLIMMER_PORTS_36_47.md#p46) を先に確認。会話退避は設計 B、LM-Head 分割前に Draft の上位語彙タイルを保護するのは設計 C。
+
+- **実装状況（2026-12-29 `b854a65`）:** 36 は `STRATA_KFD_ROTG4_FP16_BUDGET=1` の既定 OFF 実験オプションとして実装済み（`engine/src/kfd_native/strata_glimmer_kfd.cpp:626-627,1047-1050`、`engine/src/kfd_native/kfd_single_shot_fp16_budget.hpp`）。実機測定は未実施。37〜47 は設計のみ。
 
 ## Current records
 
@@ -30,15 +32,15 @@
     3. **Design 4 (User-Approved `sudo` Mutter iGPU Primary Rule):** Reclaim `720–1,170 MiB` Wayland desktop EGL VRAM currently resident on `0000:03:00.0` despite iGPU DP connection.
     4. **Design 3 (Citri v3 Wiring):** Calibrate & wire `select_verify_width` (PR #25) post-Design-1; probe `Q4_K_M` uniform scale ratio before deciding on `track9_q4k_strips16`.
 
-- **RX 7800 XT Infinity Cache — PF512 verified (`G=16` adopted), KV reuse promoted to Design 1** · [Measure the current runner first](research/RX7800XT_INFINITY_CACHE_AND_GPU_CONTROL.md#measure). Check the share of `ffn_gu128_*` on a fresh 8K prompt with `--gpu2 off`. The first candidate [groups output columns during PF512](research/RX7800XT_INFINITY_CACHE_AND_GPU_CONTROL.md#prefill). Evaluate [long-context KV reuse](research/RX7800XT_INFINITY_CACHE_AND_GPU_CONTROL.md#kv) separately. [Shelf GPU-MCU](research/RX7800XT_INFINITY_CACHE_AND_GPU_CONTROL.md#control) is a reference for completion and cancellation. No resident worker is planned.
+- **RX 7800 XT Infinity Cache — PF512 verified (`G=16` adopted), KV reuse promoted to Design 1** · [Measure the current runner first](research/RX7800XT_INFINITY_CACHE_AND_GPU_CONTROL.md#measure). **DONE (2026-12-28, [ledger](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261228) §3):** `ffn_gu128_*` on a fresh 8K `--gpu2 off` PF512 prompt was swept (`G=16` adopted: `521.2 → 509.9 ms/tile`). The first candidate [groups output columns during PF512](research/RX7800XT_INFINITY_CACHE_AND_GPU_CONTROL.md#prefill). Evaluate [long-context KV reuse](research/RX7800XT_INFINITY_CACHE_AND_GPU_CONTROL.md#kv) separately. [Shelf GPU-MCU](research/RX7800XT_INFINITY_CACHE_AND_GPU_CONTROL.md#control) is a reference for completion and cancellation. No resident worker is planned.
 
-- **GPU residency** — [Check static argument placement](KFD_RX7800XT.md#gpu-residency) with the same runner and HSACOs, with and without `--gtt-kernargs`. Start with `--gpu2 off`. In dual-GPU tests, keep the FFN split fixed and account for PCIe traffic separately.
+- **GPU residency — DONE (2026-12-28, [ledger](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261228) §1, `07a75b498`)** — [Static argument placement](KFD_RX7800XT.md#gpu-residency) was A/B-tested with the same runner and HSACOs, with and without `--gtt-kernargs` (`1-GPU IQ3_S` Draft `4.83 → 4.58 ms/r` for VRAM default). Start with `--gpu2 off`. In dual-GPU tests, keep the FFN split fixed and account for PCIe traffic separately.
 
 - **Single RX, KV writes and compression** — [Check dispatch counts](KFD_RX7800XT.md#kv-dispatch) against `1f3603cdc`. Rebuild both the runner and Attention HSACO. Test Tree16 and Tree32 in FP16, then compressed Tree16 across 2,112 rows and in an 8K chat with edits. Hardware timing and output parity are pending.
 
 - **Single RX, hardware verification pending** — [DFlash-2 prompt projection and compressed chat edits](KFD_RX7800XT.md#chat-reuse). Compare with `7e41bba33` at 8K and the 2,048-row draft boundary. Test 2- and 65-token edits separately in compressed serving.
 
-- **2-GPU CUDA Graph and draft Top-16** — [Run the three-way comparison](KFD_2GPU_RELAY.md) against `53f7e5939`, then the new runner with and without `--gpu2-no-graph`. First rebuild with ROCm 10.2 and pass strict HSACO checks. Clang 19 still reports the same 59 failures outside the changed kernels. Check RTX graph byte parity, `topk_part+merge`, launch latency, startup, peak VRAM, output hashes, KLD, Needle and swap. No GPU speedup has been measured.
+- **2-GPU CUDA Graph and draft Top-16 — CUDA Graph DONE (2026-12-28, [ledger](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261228) §1, `3d3d4f16b`); Top-16 three-way A/B pending** — [Run the three-way comparison](KFD_2GPU_RELAY.md) against `53f7e5939`, then the new runner with and without `--gpu2-no-graph`. ROCm 10.2 strict HSACO checks passed on 2026-12-28 (the 59 Clang 19 failures are an older offline note). RTX graph byte parity (`M=1/16/32`) and GPU speedups were measured (`M=64 blk.36` `0.931 → 0.697 ms`, E2E V16 `38.61 → 38.49 ms/r`); still check `topk_part+merge`, launch latency, startup, peak VRAM, output hashes, KLD, Needle and swap.
 
 - **2-GPU performance A/B pending** — [Compare against `3a84f60e9`](KFD_2GPU_RELAY.md). Measure Tree16 candidate selection, layer workspace reuse and RTX Q5_K with identical splits and output hashes. Use `CTX=32768 PF=prefill512` and `CTX=262144 PF=prefill128`. Rebuild the runner and HSACOs together.
 
@@ -62,7 +64,7 @@
 - [The 8K run](RX7800XT_MEASURED_LEDGER.md#split-ffn) reached 709.75 fresh prefill tok/s with automatic width.
 - [The 2026-12-26 results](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261226) include a second GPU.
 
-## Next action queue
+## Historical queue (2026-12-16; superseded by `Current records` and `移植設計` above)
 
 - [Check FFN routing and DFlash-2 loading against `f2310fb92`](KFD_RX7800XT.md#ffn-review). Rebuild the binary and HSACOs together. The post-norm kernel names changed. Cloud Clang 19 failed the zero-scratch check on the same 66 kernels in both builds. Run the strict ROCm 10.2 check before any hardware trial.
 - Prioritize wrong outputs, stability and frequent inference costs. Compare against `a4a1957c9` first, especially 2,048/2,049 and 8,192-token prompts, Tree16/32, short tails and strict appends. Verify the combined ACE command and vector tap layout on hardware. Check CPU detokenization timing separately.
@@ -76,7 +78,7 @@
 
 ## History
 
-The dated notes below retain their original priorities and measurements. Use the queue above for new runs.
+The dated notes below retain their original priorities and measurements. Use `Current records` and `移植設計` above for new runs.
 
 > **External references**: Performance-first external repository list (multi-GPU + RDNA3, incl. previously surveyed known references) is in [`docs/EXTERNAL_REFERENCES.md`](EXTERNAL_REFERENCES.md). Check it before surveying new external engines or kernels.
 

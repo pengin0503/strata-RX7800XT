@@ -21,7 +21,7 @@
 
 KFD の直接起動とデスクトップ起動は、`STRATA_HIP_SAFE_CAP_MIB`、`STRATA_VRAM_CAP_MIB`、旧名の `STRATA_SAFE_HIP_CAP_MIB` のうち、指定された最小値を使う。指定できるのは 1〜15,872 の整数 MiB。空文字を含む不正値は起動エラーになる。デスクトップでは、使用中のモデルを停止する前に検査する。
 
-選択した RX の DRM コネクタが接続中または状態不明なら、上限を 15,360 MiB に絞る。iGPU 側の画面は対象外。DRM の対応関係を取得できず RX から映像を出している場合は、`STRATA_DGPU_DISPLAY=1` または `STRATA_OS_PROFILE=linux_rocm_display` を指定する。起動ログの `[KFD] VRAM budget` は、この上限から起動前に使用中の VRAM を差し引いた値。
+選択した RX の DRM コネクタのうち仮想 `Writeback*` を除いて接続中または状態不明なら、上限を 15,360 MiB に絞る。仮想 Writeback は実画面ではないため、状態が `unknown` でも上限を絞らない。iGPU 側の画面は対象外。DRM の対応関係を取得できず RX から映像を出している場合は、`STRATA_DGPU_DISPLAY=1` または `STRATA_OS_PROFILE=linux_rocm_display` を指定する。起動ログの `[KFD] VRAM budget` は、この上限から起動前に使用中の VRAM を差し引いた値。
 
 起動時は重みの並べ替え用の 128 MiB を解放してから本体の KV を確保する。たとえば 32K・PF512 の FP16 構成では、グローバル 416 MiB と SWA 97.5 MiB がこの一時領域と同時に存在しなくなる。起動後の KV 容量は変わらない。ボード全体のピークはドラフトモデルや他の確保にも依存する。
 

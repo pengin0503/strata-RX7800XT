@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useId, useRef, useState, type CSSProperties } from 'react';
 import { api } from '../../lib/client';
+import { guiFailureText } from '../../lib/plain-errors';
 
 export type Rx7800XtLinuxPreflightStatus = 'READY' | 'WARN' | 'ERROR';
 
@@ -308,7 +309,7 @@ export const Rx7800XtLinuxPreflightCard = memo(function Rx7800XtLinuxPreflightCa
       if (resp?.ok === false) {
         setTtmFeedback({
           kind: 'error',
-          message: respMessage || resp?.error || 'TTM 85% のGUI設定に失敗しました。',
+          message: respMessage || guiFailureText(resp?.error, 'TTM 85% のGUI設定に失敗しました。接続を確認して再試行してください。'),
         });
         return;
       }
@@ -330,7 +331,7 @@ export const Rx7800XtLinuxPreflightCard = memo(function Rx7800XtLinuxPreflightCa
       } else {
         setTtmFeedback({
           kind: 'error',
-          message: `TTM 85% のGUI設定に失敗しました: ${msg}`,
+          message: `TTM 85% のGUI設定に失敗しました。${guiFailureText(e, '接続を確認して再試行してください。')}`,
         });
       }
     } finally {

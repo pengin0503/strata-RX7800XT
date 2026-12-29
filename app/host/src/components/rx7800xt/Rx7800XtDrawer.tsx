@@ -1233,7 +1233,7 @@ export function Rx7800XtDrawer({
                     </Btn>
                   </div>
                   {abStatus?.error ? (
-                    <p className="small inline-error" role="alert" style={MT10_STYLE}>{abStatus.error}</p>
+                    <p className="small inline-error" role="alert" style={MT10_STYLE}>{plainFailureText(abStatus.error).message}</p>
                   ) : null}
                   {abWinners.length > 0 ? (
                     <p className="small muted" style={MT10_STYLE}>

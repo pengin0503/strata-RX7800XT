@@ -3,6 +3,7 @@ import { Btn, Dialog, Panel, PanelHead, Pill, Seg } from '../ui';
 import { api } from '../../lib/client';
 import { tr } from '../../lib/i18n';
 import { useStore } from '../../lib/store';
+import { plainFailureText } from '../../lib/plain-errors';
 import en from '../../locales/rx7800xt-en.json';
 import ja from '../../locales/rx7800xt-ja.json';
 import type { Rx7800XtHealth, Rx7800XtHealthLevel } from './Rx7800XtHeaderPill';
@@ -704,7 +705,7 @@ export function Rx7800XtDrawer({
       const customMessage = await fn();
       if (mountedRef.current) setNotice(typeof customMessage === 'string' && customMessage.trim() ? customMessage : okMessage);
     } catch (e) {
-      if (mountedRef.current) setError(e instanceof Error ? e.message : String(e));
+      if (mountedRef.current) setError(plainFailureText(e instanceof Error ? e.message : String(e)).message);
     } finally {
       busyRef.current = false;
       if (mountedRef.current) setBusy(false);

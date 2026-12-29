@@ -47,6 +47,9 @@ class ToastPlacement(unittest.TestCase):
         css = (WEB / "app.css").read_text(encoding="utf-8")
         self.assertIn(".chat-main > .st-toasts {", css)
         self.assertNotIn("body:has(#view-chat:not([hidden])) .st-toasts", css)
+        self.assertIn(".compact .chat-parent > span {", css, "a long chat parent stays a single readable line")
+        self.assertIn("inset-inline-end:12px", (WEB / "components.css").read_text(encoding="utf-8"),
+                      "the toast stack stays on the right in LTR and on the left in RTL")
 
 
 if __name__ == "__main__":

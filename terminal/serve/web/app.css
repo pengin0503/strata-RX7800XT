@@ -802,6 +802,7 @@ h2.card-title .st-icon { width: 18px; height: 18px; color: var(--st-ink-muted); 
 .compact .chat-top .st-btn { width: 36px; min-height: 34px; height: 34px; }
 .compact .st-composer__bar { gap: 1px; }
 .compact .chat-parent { padding-block: 2px; max-height: 42px; overflow-y: auto; }
+.compact .chat-parent > span { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .compact .st-drawer__head, .compact .drawer-actions { padding: 4px 10px; }
 @media(max-width: 570px) {
   .compact .st-header { padding-inline: 5px; }

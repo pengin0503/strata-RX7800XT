@@ -36,32 +36,19 @@
 - **Protected Evidence**: All engine paths are editable; preserve historical benchmark, research and progress evidence. Inkling is frozen, not forbidden.
 - **Adoption Gates**: Experimental branches may replace implementations; adoption requires measured gains, KLD <= 0.006, Needle 3/3, stability and zero unintended spill.
 
-## Current Records
-- **2026-12-27 [Linux-ROCm10.2-headless]** — [Glimmer desktop and dual-GPU verification](bench-results/kfd-desktop-prefill-20261227/README.md). The merged Q4_K_M path passed Needle 3/3 at 256K and 32K with llama4 splitting and the new prefill tail plan. Chat decode measured 83.395 and 111.815 tok/s respectively. The 32K fixed-length run fell from 144.908 to 128.031 tok/s. Next on `rx7800xt-opt`, profile draft rejection positions on held-out code edits with the splitter enabled, comparing full and shortlisted draft heads at the same FFN split. Preserve the transfer, KLD and memory checks. Long-context testing at the full 256K length remains open.
-- **2026-12-27 (`rx7800xt-opt` real-HW verified, RX 7800 XT + RTX 3060 Gen3 x4 `+0` replays, `SWAP=(0,0)`, Lean 4 53/53 PASS, CI `--kfd-fast` 11/11 PASS):** See [2026-12-27 measured ledger](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261227) and [Rejected SSOT](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md).
-- **2-GPU `Q4_K_M` Verify16 (`k=19`):** **`36.51 → 33.60 ms/r`** (`-2.91 ms/r`, `min=33.29 ms/r`, `Argmax 16/16` exact, full-vocab KLD **`0.000400` GOLD**); **2K Prefill (`k=20`):** **`806.3 → 870.4 tok/s`** (`PF512 1,133.3 tok/s`, `Q6_K PF128` KLD **`0.000014` GOLD**); **14-prompt Fixed Decode:** **`125.80 → 143.00 tok/s` (`+13.68%`)** (even under ~1.2 GiB display load; `vram_ok=true` via live external VRAM cap guard).
-- **1-GPU `IQ3_S`:** Verify16 **`39.61 → 39.30 ms/r`**, DFlash-2 Draft **`4.867 → 4.709 ms/r` (`-3.3%`)**, Fixed Decode **`136.62 → 139.38 tok/s` (`+2.02%`)**, Needle `3/3`.
-- **Full 49-tensor `DFlash-2 Q8_0`** + `[WARN] [DF2 BASE-MODEL MISMATCH]` guard wired and verified (on-disk `Muse-Glimmer-30B-DFlash2-Q8_0.gguf` confirmed v1.0 `context_length=131072`; use v1.5 `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`).
-- **Immediate next actions:**
+## Current Records / Next Action Queue / Historical Failures — superseded pointer
+
+This 2026-12-27 handoff copied the active records, next action queue and historical failures verbatim into this page. Those bodies are now superseded by the single-source canonical pages (untouched):
+
+- **Current records & next action queue**: [NEXT_ACTION.md](NEXT_ACTION.md) (now includes 2026-12-28 records and the active queue).
+- **Measured results & rejected experiments**: [RX7800XT_MEASURED_LEDGER.md](RX7800XT_MEASURED_LEDGER.md) and [RX7800XT_REJECTED_EXPERIMENTS_SSOT.md](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md).
+- **2026-12-27 measurement entry**: [measured ledger §hetero-2gpu-20261227](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261227) and [Glimmer desktop/dual-GPU verification](bench-results/kfd-desktop-prefill-20261227/README.md).
+
+Snapshot-only action items from this handoff that are not in the canonical queue (preserved for no content loss; historical, no longer active):
 - Replug display cable to Ryzen 7 9700X iGPU (`gfx1036`) to reclaim `~1.0–1.2 GiB` VRAM on RX 7800 XT so `2-GPU Q4_K_M + DFlash-2` auto-plans `k=22` instead of `k=30` (headless `15,872 MiB` full cap).
 - With explicit user approval (`sudo`), A/B benchmark RTX 3060 power limits (`150 W → 100 / 110 / 120 W` via `sudo nvidia-smi -pl`) for optimal `tok/s` vs `tok/J` and JPY/1M tokens.
 
-## Next Action Queue
-- [Check FFN routing and DFlash-2 loading against `f2310fb92`](KFD_RX7800XT.md#ffn-review). Rebuild the binary and HSACOs together. The post-norm kernel names changed. Cloud Clang 19 failed the zero-scratch check on the same 66 kernels in both builds. Run the strict ROCm 10.2 check before any hardware trial.
-- Prioritize wrong outputs, stability and frequent inference costs. Compare against `a4a1957c9` first, especially 2,048/2,049 and 8,192-token prompts, Tree16/32, short tails and strict appends. Verify the combined ACE command and vector tap layout on hardware. Check CPU detokenization timing separately.
-- Rerun `python3 tools/ci_hardware_free_all.py -j 2` on the saved revision. The clean baseline failed the Python and Node gates. Compare failures before investigating lower-priority cases.
-- Rebuild both host binary and HSACOs on ROCm 10.2. Verify Wave32, zero private scratch and LDS ≤ 32 KiB.
-- Check SDMA startup and repeated loads. Compare load+repack+IB time separately from generation.
-- [Compare against ef15fc3d5](KFD_RX7800XT.md#compare) on one RX 7800 XT using the current runner on both sides.
-- Check isolated, batch and streaming modes with Japanese prompts. Investigate any changed output hashes.
-- Exercise Tree32 upper branches and compressed Tree16 ring wrap separately. Check prompt replay near SWA wrap.
-
-## Historical Failures (Reassess Changed Mechanisms)
-- **`STRATA_HC_EXACT_Q8_FUSED=1` (Exact-Q8 Down + Compact Up, `+20 MiB` net VRAM):** Even without GTT paging (`free = 1,482–1,958 MiB`), consistently slower than BF16 Down + Compact Up across all 6 cases (`115.84 → 115.13`, `194.68 → 191.51`, `230.27 → 223.95`, `174.25 → 173.47`) because Exact-Q8 Down unpack is VALU-bound on RDNA3. Keep OFF.
-- **`STRATA_MMVQ_NT_WEIGHTS=1` (`rdna_mmvq.cu` unaligned K-quant dense projections):** `-0.3 to -1.1 tok/s` across T=1, MTP, DF2. Keep OFF.
-- **`STRATA_GDN_STATE_VEC4=1`**, **`STRATA_HEAD_SCREEN_WAVE_RESCORE/WAVE_PICK/X_CACHE=1`**, **`STRATA_GR_FUSED_BLOCKS=60/90`**, **`STRATA_DF2_GEMM_TC=1`**, **`STRATA_PLE_BATCH_PREFETCH=1`**, **`STRATA_VERIFY_EARLY_PLE_FLAG=1`** (`-0.47 ms/r`), **`STRATA_PF_GEMM=0`** (`1,668 tok/s`): neutral or slower. Keep OFF.
-- **CI & Formal Verification:** `~/.elan/bin/lean proofs/lean/StrataOptProofs.lean` (`LEAN_OK`, 22/22 theorems), `python3 tools/ci_hardware_free_all.py --quick` (`8/8 PASS`).
-- **Remaining Gap to Theoretical-Limit Spec (`260 plain / 1,000 spec / 12,000 8K prefill / 1M ctx`):** Plain `T=1` `115.84 tok/s` (`2.24×` gap), Spec `226.83` (peak `230.27`) Code / `174.30` (peak `177.91`) JA (`4.41×` gap), 8K Prefill `3,783.5 tok/s` (`3.17×` gap). Next highest-leverage fronts: (1) Heretic/Agent-matched DFlash2 drafters (`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`, `BlackwellBoy/Qwen4-35B-A3B-BE-DFlash2` to push `tpr` `3.60 → 5.0+` = `300–450+ tok/s`), (2) 8K Prefill top-4 kernels (`native_h11p` `494.5 ms`, `pfg::kernel_bk64` `385.7 ms`, `gr_upmix+norm+hcdown` `378.0 ms`, `prompt_attn_wmma` `250.8 ms`), (3) `server.py` DFlash2 enablement for Qwen4 Swift, and (4) headless iGPU (`15872 MiB`) + native 1M context.
+The handoff snapshot metadata above (Git State, OS Profile, Linux Live Probes, Hard Invariants) and the Available Skills list below are unique to this page and are kept. Filename unchanged for external link stability.
 
 ## Available Skills
 - `dead-end-audit` (`.agents/skills/dead-end-audit`): Mandatory pre-flight audit BEFORE implementing, toggling, or benchmarking any new Strata RX 7800 XT optimization hypothesis. Checks historical ledgers, historical failures, and OS-specific failure boundaries so zero-history agy sessions avoid unchanged retries.

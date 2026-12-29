@@ -257,11 +257,7 @@ python3 tools/rx7800xt_s11p${N}_ab_orchestrator.py \
 
 ## 5. Wave `s11p31` 追補: NVMe SSD KV キャッシュ（`--kv-disk DIR`）
 
-- 詳細ガイド: `docs/KV_DISK_RX7800XT_GUIDE_JA.md`（移植元: `jesdga95/basalt` PR #2705、2026-12-19 マージ）
-- 仕組み: Linux `O_DIRECT` + `io_uring`（512 SQ/CQ、`pread` フォールバック）、`unlink-on-open` スパースファイル、循環ピン留めホストリング（512 blocks/layer = 2,048 tok/layer）+ FP16 スケール、zero-miss GPU fast path、64 ブロック（256 tok）バッチフラッシュ、`wait_abort` fail-closed
-- 必須制約（既存不変条件に追加）: **`INT8` KV のみ**、**`--kv-resident >= 20480`**、**単一アクティブ会話専用**（conversation parking / split mode 非対応）
-- 検証開示: サンドボックス検証は **CPU のみ**（`g++ -std=c++20` / Lean 4 / 静的監査）。RX 7800 XT 実機での `hipcc` ビルド・`llvm-readelf`/`llvm-objdump`・ライブ `tok/s` 計測は未実施（`UNMEASURED`）。
-- 上流参考 RAM 削減（RTX 5070 Ti 16 GB / 32 GB RAM / Qwen4-35B-A3B）: 128k `-1.20 GiB`（`1.29 GiB -> 94.3 MiB`）、256k `-2.45 GiB`、512k `-4.95 GiB`、1M `-9.95 GiB`（`10.31 GiB -> 374.3 MiB`、MoE 用に `13.96 GiB` 維持）。
+- **正本**: [KV_DISK_RX7800XT_GUIDE_JA.md](KV_DISK_RX7800XT_GUIDE_JA.md)（`docs/KV_DISK_RX7800XT_GUIDE_JA.md`、Wave `s11p31`）。旧 §5 に記載していた仕組み（`O_DIRECT` + `io_uring` 512 SQ/CQ、`pread` フォールバック、`unlink-on-open`、512 blocks/layer = 2,048 tok/layer 循環リング + FP16 スケール、zero-miss fast path、64 ブロック／256 tok バッチフラッシュ、`wait_abort` fail-closed）、必須制約（`INT8` KV のみ、`--kv-resident >= 20480`、単一アクティブ会話専用／parking・split 非対応）、上流 PR #2705（2026-12-19 マージ）の RAM 削減表、および CPU のみ検証・実機 `UNMEASURED` 開示は、すべて正本に完全に収録済みです。重複を解消するため本章はポインタへ置換しました（リンク安定性のためセクション番号は維持）。
 
 ## 6. Wave `s11p42`–`s11p59` 追補: Glimmer 1.5-30B 最適化 & GSQ-RCO 14種混合精度 E2E 実行（2026-12-22）
 

@@ -77,3 +77,54 @@ The runner automatically chains:
 - [`NEXT_ACTION.md`](NEXT_ACTION.md) — Dual-OS authoritative runbook & preserved Win11 `2026-12-07` records
 - [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md) — ASUS B650 TUF BIOS & permanent DP 1.4 wiring
 - [`WIN11_TO_LINUX_TOOL_MATRIX.md`](WIN11_TO_LINUX_TOOL_MATRIX.md) — 98 reusable `.py` tools + Wave 1–4 `.sh` ports
+
+## 5. Detailed Priority 1–5 commands, thermal gate and KLD/A/B guard (merged from Wave 3 operations guide)
+
+The older [`RX7800XT_WAVE3_OPERATIONS_GUIDE.md`](RX7800XT_WAVE3_OPERATIONS_GUIDE.md) covered the same Linux Day-1 → Priority 5 pipeline in more command-level detail. Its unique operational details are consolidated here; that page is now a historical pointer.
+
+**Dual-OS strict separation rule.** Never overwrite the Windows 11 `[Win11-WDDM-ROCm10.2]` `2026-12-07` measurement anchor (`14,848 MiB`, `STRATA_HIP_GRAPH=0`). Record Linux runs under `[Linux-ROCm10.2-headless]` (`15,872 MiB`) or `[Linux-ROCm10.2-display]` (`15,360 MiB`). `amdgpu-install` and `HSA_OVERRIDE_GFX_VERSION` are forbidden. Separating display onto the 9700X iGPU (`gfx1036`) frees `+512 MiB` over dGPU display and `+1,024 MiB` over Win11; wiring/BIOS: [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md).
+
+**Priority 1 pre-flight and Day-1 stages (Stage 1–4):**
+
+```bash
+bash tools/ROCM-ENV-DOCTOR-LINUX.sh --json
+bash tools/DETECT-GFX1101-HEADLESS-LINUX.sh
+bash tools/LINUX-DAY1-FULL-SUITE.sh --dry-run --stage all
+bash tools/LINUX-DAY1-FULL-SUITE.sh --execute --stage all --profile headless
+```
+
+- Stage 1: headless `gfx1101` detection + ROCm 10.2 Env Doctor.
+- Stage 2: clean Linux ROCm 10.2 build check (`engine/src/q4lite/*.cu` unchanged).
+- Stage 3: `STRATA_HIP_GRAPH=0` vs `1` sweep (`tools/ROCM-HIPGRAPH-AB-LINUX.sh`).
+- Stage 4: 40-layer Verify Window profiling + power/temperature/electricity cost + Win11 A/B report + session record.
+
+**Power, thermal gate and electricity cost (`31 JPY/kWh`):** ROCm 10.2 `amd-smi` ([AMD SMI CLI Docs](https://rocm.docs.amd.com/projects/amdsmi/en/latest/how-to/amdsmi-cli-tool.html)) + `lm-sensors` (`sensors -j`, [sensors-linux-cpu-temperature](https://www.linuxmaster.jp/linux_skill/2026/12/sensors-linux-cpu-temperature.html)), 1-hour / 24-hour / monthly / per-1M-token cost and `tok/J`:
+
+```bash
+python3 tools/rocm_power_thermal_cost.py --live --tok-s 135.0 --jpy-per-kwh 31
+```
+
+Safe thermal limits (exit 2 on violation): 9700X `Tctl <= 90°C`, iGPU `edge <= 80°C`, RX 7800 XT `edge <= 85°C`, `junction <= 105°C`, `mem <= 95°C`.
+
+**Priority 5 long context (96K / 192K / 256K + Needle 3/3):**
+
+```bash
+bash tools/LINUX-LONGCTX-NEEDLE-BENCH.sh \
+  --execute --contexts 96k,192k,256k \
+  --vram-cap-mib 15872 --needles 3 \
+  --json-out /tmp/longctx_summary.json
+```
+
+Check `/proc/vmstat` `pswpin`/`pswpout` before and after each context; require **Swap delta = 0** (strict 0-SSD).
+
+**KLD / Needle regression guard and Linux vs Win11 A/B report:**
+
+```bash
+python3 tools/agy_kld_regression_guard.py \
+  --kld 0.0018 --needle-passed 3 --needle-total 3 \
+  --swap-in-delta 0 --swap-out-delta 0 \
+  --os-tag "[Linux-ROCm10.2-headless]" --context-len 256k
+
+python3 tools/linux_vs_win11_ab_reporter.py --input /tmp/linux_runs.jsonl --format markdown
+python3 tools/agy_pr24_readiness_report.py --format markdown
+```

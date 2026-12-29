@@ -23,25 +23,28 @@
 
 ## 2. RX 7800 XT ハード不変条件（Hard Invariants）
 
-Wave 5 の全 10 レーン移植コードおよび既定設定は、以下のハード不変条件を厳守する。
+Wave 5 の全 10 レーン移植コードおよび既定設定、ならびに同じ上流タグ `xe0.2.23-3` の [Wave 4 移植マニフェスト](XESTRATA_XE0223_PORT_MANIFEST.md) は、以下のハード不変条件を厳守する（Wave 4 の §2/§3 は本節へ統合済み）。
 
 1. **16 GiB Dual-OS VRAM 上限（`docs/rx7800xt_agent_manifest.json` 正本）**
    - `ubuntu_2404_display`: Total Cap `15,360 MiB` / Safe Ceiling `14,848 MiB`
    - `ubuntu_2404_headless`: Total Cap `15,872 MiB` / Safe Ceiling `15,360 MiB`
    - `windows_11_wddm`: Total Cap `14,848 MiB` / Safe Ceiling `14,336 MiB`
    - Lane 2（75% 圧縮）・Lane 4（3 階層 Elastic Context）・Lane 6（VRAM Ledger）・Lane 7（Vision Splice）は、上記安全天井を超過しない。
+   - Wave 4 の Dynamic Vision Loan（Feature 4）と Parked K/V `mlock`（Feature 2）も、同じ安全天井を侵害しない範囲でのみ借用・ロックを実行する。
 
 2. **30 層 GDN Linear-Only ガード（Lane 3 / Lane 8）**
    - Qwen4-35B-A3B の 30 層 GDN（再帰状態 `61.4 MiB`）に対し、分岐ロールバックを伴う Tree-Verify を拒否し、線形ブロック検証（Linear-Only Exact Speculative Sampling）のみ許可する。
+   - 拒否時のガード文字列: `Hard lock violation: Tree-Verify is rejected for 30-layer GDN (61.4 MiB state)`。
 
 3. **`mix-s` 厳格 `0-SSD` デフォルト OFF ガード（Lane 10: `disk_watch` ほか全レーン）**
    - `pswpin_delta == 0`、`pswpout_delta == 0`、`pgmajfault_delta == 0` を維持する。
    - `STRATA_DRIVE_TEMP` は既定で **未設定（unset / empty）** とし、Wave 5 非テストファイルでデフォルト ON 代入を一切禁止する。
    - `terminal/serve/disk_watch.py` は既定 OFF（`STRATA_DISK_WATCH` 未設定時は起動しない・I/O ゼロ）であり、明示 opt-in 時も読み取り専用の容量監視のみを行い既定では状態ファイルやロックファイルを書き出さない。
+   - Wave 4 の `ConversationDisk` 非同期退避キュー（`--conversation-save` / `--conversation-save-queue-mib` / `--conversation-save-min-tokens`）は、物理的に VRAM+RAM を超過する超大型モデル例外または明示的ユーザー opt-in 時のみ動作する。
 
 4. **量子化・品質ハードロック**
-   - `STRATA_HC_Q8=0`（`STRATA_HC_Q8` の既定有効化を禁止）
-   - `STRATA_KV_FP8=0`（`STRATA_KV_FP8` の既定有効化を禁止。KV 量子化は `fp16` / `int8` / `k8v4` のみ）
+   - `STRATA_HC_Q8=0`（`STRATA_HC_Q8=1` の設定・既定有効化を禁止）
+   - `STRATA_KV_FP8=0`（`STRATA_KV_FP8=1` の設定・既定有効化を禁止。KV 量子化は `fp16` / `int8` / `k8v4` のみ）
    - 品質劣化許容上限: **`cumulative ΔKLD <= 0.01`**（単体トラックゲート `ΔKLD <= 0.005`、Needle `3/3`）
 
 5. **保護対象領域のゼロタッチ**
@@ -54,9 +57,12 @@ Wave 5 の全 10 レーン移植コードおよび既定設定は、以下のハ
 
 - **Intel SYCL / Xe / oneMKL / oneDNN 専用カーネル・ランタイム**:
   - `src/kernels/xe/` 配下の SYCL/Xe 固有カーネル（`src/kernels/xe/sampler.cpp`, `src/kernels/xe/dflash2.cpp` 等）、oneMKL / oneDNN 依存コード、Intel Arc A770 専用最適化パス。
+   - Intel Arc A770 前提のベンチマーク・ドキュメント・ランチャー固有設定（`docs/INTEL*.md`, `docs/A770*.md`, `terminal/strata_control/intel_*.py` 相当）も対象外。
 - **画像・動画生成 DiT / VAE パイプラインおよび学習（Training）パイプライン**:
   - DiT / VAE ベースの画像・動画生成エンジン、`serve/image_aux.py`、LoRA 学習・ファインチューニング系パイプラインおよび `serve/train_vram_models.inc` 相当の学習用 VRAM モデル定義。
 - **`mix-m` デフォルト昇格（`mix-m` default promotion）**:
-  - `mix-m`（`15.23 GiB`）を既定プロファイルに昇格する上流変更は、16 GiB VRAM（特に Win11 WDDM `14,848 MiB`）で VRAM 超過・RAM 流出を引き起こすため不採用とし、`strata-RX7800XT` は `mix-s`（`12.437 GiB`）を正本として維持する。
+   - 上流コミット `68eb6fe`（`setup.py`）および `ff73e30`（`.claude/skills/release/SKILL.md`, `podman-bench.sh`）。
+   - `mix-m`（`15.23 GiB`）を既定プロファイルに昇格する上流変更は、16 GiB VRAM（特に Win11 WDDM `14,848 MiB`）で VRAM 超過・RAM 流出を引き起こすため不採用とし、`strata-RX7800XT` は `mix-s`（`12.437 GiB`）を正本として維持する。
 - **GitHub Actions ワークフロー（`.github/workflows/*`）**:
   - Wave 5 上流 XeStrata 移植では、責務分離と安全制約のため既存の `.github/workflows/*` ワークフローファイルを変更しない。
+   - Wave 4 移植スコープでも MCP push 制限および責務分離のため、`rx7800xt-invariants.yml` / `intel-runner.yml` 等を変更しない。

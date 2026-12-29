@@ -192,3 +192,32 @@
 ### 6.4 進め方
 
 PC agy 用 brief: `docs/AGY_BRIEF_MAYAINK.md`（M-A → M-B → M-D(chunk のみ) → M-C の順、M-E は M-A の結果を見て判断）。全ステップ bit-identical ゲート（M-E のみリファレンス合意率ゲート）+ 交互 A/B 計測 + 2 回失敗で停止。
+
+---
+
+## 7. 前段 7e2744623 のベースラインと第 3 段階設計（旧 Stage 3 Plan から統合）
+
+本レポート（ベース `2f3de354d`）は同日・同一モデル（`Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ3_S.gguf` + DFlash 2 + KV `fp8`）の [`RX7800XT_STAGE3_PLAN.md`](RX7800XT_STAGE3_PLAN.md)（ベース `7e2744623`）を新コミット側から網羅し直したものです。旧ページの固有値と設計案は以下に保存し、旧ページは履歴ポインタへ置換しました。
+
+### 7.1 第 2 段階完了時点の実測（`7e2744623`）
+
+- Prefill (4096 tok): `1,391.9` → **`2,143.8 tok/s` (+54.0%)**
+- Plain Decode (4096 tok 後 `--bench`): `42.5` → **`50.8 tok/s` (+19.5%)**
+- Plain Decode (`inkling_probe` code / chat): `49.8 / 49.7` → **`57.8 / 58.4 tok/s` (+16.0% / +17.5%)**
+- DFlash 2 Decode (`inkling_probe` code / chat): `72.8 / 45.7` → **`75.9 / 51.7 tok/s`**
+- `--selfcheck --kv fp8`: `PASS`
+
+`STRATA_HIP_PROF=2`（`prompt=4096`, `kv=fp8`）:
+
+| 経路 | 内訳 |
+| --- | --- |
+| Prefill (`B=2048`, 後半チャンク `tot=920.1ms`) | `moe_w13` 361.3ms (39.3%), `moe_w2_post` 176.7ms (19.2%) → MoE 合計 538.0ms (58.5%); `attn` 137.0ms (14.9%), `qkvrg` 102.9ms (11.2%), `wo_post` 60.4ms (6.6%), `res_ctrl` 58.0ms (6.3%) |
+| Decode (`B=1`, pos 4096, `tot=21.8ms`) | `moe_w13` 5.35ms (24.5%), `moe_w2_post` 3.05ms (14.0%) → MoE 合計 8.40ms (38.5%); `qkvrg` 3.35ms (15.4%), `attn` 2.85ms (13.1%), `wo_post` 2.40ms (11.0%), `res_ctrl` 2.10ms (9.6%), `unemb` 1.90ms (8.7%) |
+
+### 7.2 旧設計ターゲット A–D と現在の判定（新しいコミット／コードで解決）
+
+- **A. Prefill MoE（IQ3_S）LDS LUT ＆ 16 要素一括デコード**: Prefill 時間の **58.5%（538ms / 920ms）** を占める Grouped WMMA MoE が `CODE_GGUF_RAW`（IQ3_S）重み展開で汎用 `hip_gguf_decode_8_f16()` を 1 スレッドあたり 2 回呼び、`kInkIq3SGrid`（512 × 4B = 2 KB）を 16 要素展開（`col` と `col + 8`）ごとに 4 回ランダムロード。両列は同一 32 要素サブブロック（`ib = (col & 255) >> 5`）に属するのに `d` / `sc` / `qh` を重複ロードしていた。該当箇所: `engine/src/inkling2/hip/ink_hip_codecs.hip.h` の `k_moe_grouped_w13_wmma` (L4683-4684), `k_moe_grouped_w2_wmma` (L4939-4940), `k_moe_grouped_w13_wmma_128` (L6736-6737), `k_moe_grouped_w2_wmma_128`。既存 LDS（`s_e4m3` / `s_sf4`）と `union` で `uint32_t iq3s[512]`（2,048 B）を共有（追加 LDS ゼロ）し、`desc.gu_code == CODE_GGUF_RAW && hdr->gu_type == 21u`（`w2` は `dn_type == 21u`）でブロック先頭 256 スレッド並列 2 命令ロード＋`hip_iq3s_decode_16_f16_lds(wr, col, ext_sc, s_iq3s, out0, out1)` を適用する案（計算式は元関数と等価、`--selfcheck` 検証、期待 2,144 → 2,500〜2,800 tok/s）。**判定: 本レポート §0・§6.2 のとおり type 21 専用 LDS LUT は既に実施済み（48/48 テンソル型別カーネル完了）**。
+- **B. Decode Split-KV の 8 分割化**: `7e2744623` では `sc_splitkv_part_` は `KSPLITS = 4` 固定（`engine/src/inkling2/hip/ink_hip_backend.hip.cpp` L5260, L6430/6443、`k3_flash_splitkv_part<FP8, 4>` / `reduce<4>` を `dim3(c_.n_head, B, 4)` で起動）。`B=1, n_head=16` では 64 ブロックのみで 60 CU に 1 ウェーブ＋4 ブロックの tail effect があり、16K〜64K で Global Attention 8 層の `attn` が支配的になるため、`std::max(B, 4) * c_.n_head * 8 * 130 * 4`（増分 ~133 KiB）確保＋`B == 1 && !is_swa` で 8 分割（`16 × 8 = 128 blocks` = 60 CU × 2.13 wave、短い SWA window 1024 や `B > 1` は `KSPLITS = 4` 維持、数値誤差はオンライン softmax 結合誤差のみで KLD 実質ゼロ）を提案。**判定: 新しい `2f3de354d` では `KSPLITS = 8` 固定（§A1）に進展し、現行コードも `KSPLITS=8`（任意で 16、[`ink_hip_backend.hip.cpp:9515-9519`](../engine/src/inkling2/hip/ink_hip_backend.hip.cpp)）**。`4 → 8` の矛盾はコミットの新旧＋現行コードで解決済み。
+- **C. `trunk_q8` 後の BF16 重み解放**: `ink_hip_backend.hip.cpp` L2198 で `q8_qkvrg` / `q8_wo`（約 435 MiB）生成後も BF16 `trunk_qkvrg_` / `trunk_bf16_[wo]`（約 820 MiB）が残存（参照 L6074, L6146, L7963, L8035, L9301, L9325 は Prefill `B > 16` と `exact_rows_` のみ）。Prefill 側 Q8 WMMA カーネルを追加できれば VRAM 約 -820 MiB 純減し、IQ3_S のまま 128K（KV `fp8` 2.0 GiB + DFlash 2 0.55 GiB）完全 VRAM 常駐が可能。A・B の後で検討、未実施。
+- **D. `unemb`（1.90ms / 8.7%, 優先度低）**: `engine/src/inkling2/hip/ink_hip_ops.hip.h` L3288 `k_unembed_softcap` は語彙 200,058 × 2304 を読み、624 GB/s に対し既に約 70〜80% の実効帯域。単体改善余地は小さい。
+- **旧推奨実施順**: A（4096 / 16384 tok prefill A/B + `--selfcheck`）→ B（16K / 32K / 64K Decode A/B + `--selfcheck`）→（128K 必要時）C。

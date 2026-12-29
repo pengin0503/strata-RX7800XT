@@ -4,7 +4,7 @@
  * passes through here: a known failure becomes a sentence and a next step, and the original text stays one click away under
  * "Details" for experts. Strings are fixed so every language has them.
  */
-import { tr } from './i18n';
+import { tr } from './i18n.ts';
 
 export interface PlainFailure { message: string; next?: string; detail?: string; kind: string }
 
@@ -55,7 +55,7 @@ const RULES: Rule[] = [
   { kind: 'file-missing', match: /\bENOENT\b|no such file or directory|cannot find the (?:file|path)|0x80070002|exit code 127|file not found/i, message: 'Strata could not find a file it needs to start the engine.', next: 'Reinstall Strata or press Repair.' },
   // The engine says it in its own log (the start error carries the last lines): no room left on the card after the weights and the conversation cache (#3723).
   { kind: 'vram', match: /no VRAM is left|not enough (?:free )?(?:VRAM|graphics memory|GPU memory|video memory)|out of (?:VRAM|GPU memory|video memory)|VRAM (?:is )?(?:full|exhausted)/i, message: 'The model did not fit in your graphics card’s memory.', next: 'Lower the conversation context, or set Context memory to Q4 in Expert settings, then try again.' },
-  { kind: 'memory', match: /out of memory|memory guard|\boom\b|\bkilled\b|exit code 137|cannot allocate memory|not enough memory|bad_alloc|pinned-memory-exhausted|mapped staging|cudaErrorMemoryAllocation|insufficient memory/i, message: MEMORY, next: MEMORY_NEXT },
+  { kind: 'memory', match: /out of memory|memory guard|\boom\b|\bkilled\b|exit code 137|exit(?:ed)?(?: early)? \((?:137|SIGKILL)\)|\bSIGKILL\b|cannot allocate memory|not enough memory|bad_alloc|pinned-memory-exhausted|mapped staging|cudaErrorMemoryAllocation|insufficient memory/i, message: MEMORY, next: MEMORY_NEXT },
   { kind: 'previous-session', match: /lost host child is still present|retry after it exits/i, message: 'The last Strata session is still closing down.', next: 'Wait a moment and try again. If it keeps happening, restart the computer.' },
   { kind: 'start-failed', match: /server_exited|engine stopped|exited before|died before/i, message: 'The model stopped while starting.', next: 'Try again. If it keeps happening, open Details and share them when you ask for help.' },
   { kind: 'slow-load', match: /loading took more than/i, message: 'Loading is taking too long.', next: 'The PC may be short on memory. Close other programs and try again.' },

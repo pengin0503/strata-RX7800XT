@@ -66,7 +66,7 @@ export function launchFailureMessage(detail: string, engine?: string) {
     return 'Swift のファイル構成が一致しません。詳細にあるファイルとモデルの組み合わせを確認してください。';
   if (/EACCES|permission denied/i.test(detail))
     return 'ファイルにアクセスできません。モデルと推論エンジンのアクセス権を確認してください。';
-  if (/out of memory|VRAM alloc failed|exceeds .*VRAM cap|insufficient (?:vram|memory)|(?:vram|memory).*(?:不足|exceeded)|failed to allocate|hipErrorOutOfMemory|exited \((?:137|SIGKILL)\)/i.test(detail))
+  if (/out of memory|VRAM alloc failed|exceeds .*VRAM cap|insufficient (?:vram|memory)|(?:vram|memory).*(?:不足|exceeded)|failed to allocate|hipErrorOutOfMemory|exited(?: early)? \((?:137|SIGKILL)\)/i.test(detail))
     return 'メモリが不足しています。' + (engine === 'swift'
       ? 'GPU を使う他のアプリを閉じるか、DFlash-2 をオフにしてください。'
       : 'コンテキスト長を短くするか、より小さいモデルを選んでください。');

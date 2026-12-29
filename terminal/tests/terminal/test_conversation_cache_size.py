@@ -117,6 +117,59 @@ class Args(unittest.TestCase):
         self.assertEqual(C.model_mib(["--native", "/no/such/file.gguf"]), 0.0)
         self.assertEqual(C.model_mib(["--max-context", "4096"]), 0.0)
 
+    def test_ple_gguf_is_deducted_from_the_budget(self):
+        trunk = self.with_model(1)
+        ple = self.with_model(4096)  # a 4 GiB mlock-able n-gram table, sparse on disk
+        base = ["--native", trunk]
+        with_ple = [*base, "--ple-gguf", ple]
+        self.assertAlmostEqual(C.model_mib(with_ple), 4097.0, places=3)
+        ram = (256.0 * GIB, 100.0 * GIB)  # share of free binds, not the quarter-of-RAM cap
+        without = int(C.args_with_budget(base, ram=ram)[-1])
+        reduced = int(C.args_with_budget(with_ple, ram=ram)[-1])
+        self.assertLess(reduced, without)
+        # the PLE file takes the same MiB off the budget as a second trunk of that size
+        self.assertEqual(reduced, int(C.args_with_budget(["--native", trunk, "--native", ple], ram=ram)[-1]))
+
+    def test_distinct_paths_count_once_and_relative_paths_use_cwd(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        with open(Path(d.name) / "trunk.gguf", "wb") as h:
+            h.truncate(2 * (1 << 20))
+        with open(Path(d.name) / "table.gguf", "wb") as h:
+            h.truncate(3 * (1 << 20))
+        args = ["--native=trunk.gguf", "--ple-gguf", "table.gguf"]
+        self.assertAlmostEqual(C.model_mib(args, cwd=d.name), 5.0, places=3)
+        # same file on both flags, via two different relative spellings: counted once
+        self.assertAlmostEqual(C.model_mib(["--native=trunk.gguf", "--ple-gguf", "./trunk.gguf"], cwd=d.name), 2.0, places=3)
+        self.assertEqual(int(C.args_with_budget(args, ram=self.BIG, cwd=d.name)[-1]),
+                         int(C.args_with_budget(["--native=trunk.gguf", "--ple-gguf", "table.gguf"], ram=self.BIG, cwd=d.name)[-1]))
+        # explicit cwd beats the process cwd when both contain different files
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        with open(Path(other.name) / "trunk.gguf", "wb") as h:
+            h.truncate(100 * (1 << 20))
+        self.assertAlmostEqual(C.model_mib(["--native=trunk.gguf"], cwd=d.name), 2.0, places=3)
+        self.assertAlmostEqual(C.model_mib(["--native=trunk.gguf"], cwd=other.name), 100.0, places=3)
+
+    def test_split_shards_and_ple_shards_are_summed_without_double_counting(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        for i in (1, 2):
+            with open(Path(d.name) / f"trunk-{i:05d}-of-00002.gguf", "wb") as h:
+                h.truncate(10 * (1 << 20))
+        for i in (1, 2):
+            with open(Path(d.name) / f"ple-{i:05d}-of-00002.gguf", "wb") as h:
+                h.truncate(4 * (1 << 20))
+        args = ["--native", str(Path(d.name) / "trunk-00001-of-00002.gguf"),
+                "--ple-gguf", str(Path(d.name) / "ple-00002-of-00002.gguf")]
+        self.assertAlmostEqual(C.model_mib(args), 28.0, places=3)
+        # naming both shards explicitly must not double-count the trunk
+        self.assertAlmostEqual(C.model_mib([*args, "--native", str(Path(d.name) / "trunk-00002-of-00002.gguf")]), 28.0, places=3)
+
+    def test_nonfinite_floor_leaves_the_engine_to_size(self):
+        args = ["--native", self.with_model(1), "--conversation-cache-min-free-mib", "nan"]
+        self.assertIs(C.args_with_budget(args, ram=self.BIG), args)
+
 
 if __name__ == "__main__":
     unittest.main()

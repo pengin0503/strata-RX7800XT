@@ -15,6 +15,11 @@ an unreadable RAM figure and every explicit setting of the person behave as befo
 The free RAM is read before the model is loaded, so the model's file size (the most it can take) is taken off it; the engine's own gate
 (`--conversation-cache-min-free-mib`, 2560 MiB) still refuses a park that would leave less than the floor free, whatever the budget.  Inside a
 container the limit of its memory counts as the RAM (strata_control/cgroup_memory.py).
+
+The model's size is the files the start names on `--native` and `--ple-gguf`, each distinct path counted once (relative paths are resolved
+against the launch cwd).  A `--ple-gguf` n-gram table can be locked whole in RAM (`--ple-io ram`: mlock, never returned), so counting it as
+free RAM over-commits the PC and can have the kernel OOM-kill the engine.  Split GGUF shards named by `--native` (or `--ple-gguf`) are summed
+as one model.
 """
 from __future__ import annotations
 
@@ -59,32 +64,47 @@ def _value(args: list, name: str) -> str | None:
     return None
 
 
-def model_mib(args: list) -> float:
-    """The size of the model file (or all split GGUF shards) named by `--native`, in MiB; 0 when it cannot be read."""
-    path = _value(list(args), "--native")
-    if not path:
-        return 0.0
-    p = Path(path)
-    try:
-        m = _GGUF_SHARD_RE.match(p.name)
-        if m:
-            stem, _idx_s, total_s, ext = m.groups()
-            total_shards = int(total_s)
-            if 1 <= total_shards <= 512:
-                total_bytes = 0
-                found_any = False
-                for shard_i in range(1, total_shards + 1):
-                    shard_p = p.parent / f"{stem}-{shard_i:05d}-of-{total_shards:05d}{ext}"
-                    try:
-                        total_bytes += shard_p.stat().st_size
-                        found_any = True
-                    except OSError:
-                        pass
-                if found_any:
-                    return total_bytes / (1 << 20)
-        return p.stat().st_size / (1 << 20)
-    except OSError:
-        return 0.0
+def _model_paths(raw: str, base: Path):
+    """The file(s) one `--native` / `--ple-gguf` argument names, resolved against `base`."""
+    p = Path(raw)
+    if not p.is_absolute():
+        p = base / p
+    m = _GGUF_SHARD_RE.match(p.name)
+    if m:
+        stem, _idx_s, total_s, ext = m.groups()
+        total_shards = int(total_s)
+        if 1 <= total_shards <= 512:
+            for shard_i in range(1, total_shards + 1):
+                yield p.parent / f"{stem}-{shard_i:05d}-of-{total_shards:05d}{ext}"
+            return
+    yield p
+
+
+def model_mib(args: list, *, cwd: str | os.PathLike | None = None) -> float:
+    """The size in MiB of the trunk `--native` names plus a `--ple-gguf` n-gram table if one is named.
+    Split GGUF shards are summed; each distinct resolved path counts once; relative paths resolve against `cwd`
+    (the launch cwd when omitted); a file that cannot be read adds 0."""
+    base = Path(cwd) if cwd is not None else Path(os.getcwd())
+    total_bytes = 0
+    seen: set[str] = set()
+    args = list(args)
+    for flag in ("--native", "--ple-gguf"):
+        raw = _value(args, flag)
+        if not raw:
+            continue
+        for p in _model_paths(raw, base):
+            try:
+                key = os.path.normcase(str(p.resolve()))
+            except (OSError, RuntimeError):
+                key = str(p)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                total_bytes += p.stat().st_size
+            except OSError:
+                pass
+    return total_bytes / (1 << 20)
 
 
 def wanted(args: list) -> bool:
@@ -109,9 +129,11 @@ def host_ram_mib() -> tuple[float, float]:
         return 0.0, 0.0
 
 
-def args_with_budget(args: list, *, ram: tuple[float, float] | None = None, say=None) -> list:
+def args_with_budget(args: list, *, ram: tuple[float, float] | None = None, say=None,
+                     cwd: str | os.PathLike | None = None) -> list:
     """`args` with `--conversation-cache-mib N` added when N is above the engine's 8 GiB and the start did not set it; else `args` as they are.
-    `ram` is (total, available) MiB (tests; default: this PC).  `say` gets the one line that tells the person what was set."""
+    `ram` is (total, available) MiB (tests; default: this PC).  `say` gets the one line that tells the person what was set.
+    `cwd` resolves relative `--native` / `--ple-gguf` paths (default: the launch cwd)."""
     if os.environ.get("STRATA_NO_AUTO_CONVERSATION_CACHE") == "1" or not wanted(list(args)):
         return args
     total, free = ram if ram is not None else host_ram_mib()
@@ -120,7 +142,7 @@ def args_with_budget(args: list, *, ram: tuple[float, float] | None = None, say=
         floor_mib = float(floor) if floor is not None else DEFAULT_FLOOR_MIB
     except ValueError:
         floor_mib = DEFAULT_FLOOR_MIB
-    mib = budget_mib(total, free, model_mib(args), floor_mib)
+    mib = budget_mib(total, free, model_mib(args, cwd=cwd), floor_mib)
     if mib is None:
         return args
     if say:

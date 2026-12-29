@@ -495,6 +495,7 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
     if (!hisparse_cfg_overridden_) {
       hcfg.sparse_block_tokens = cfg.hisparse_sparse_block_tokens;
       hcfg.gpu_hot_cache_rows = cfg.hisparse_gpu_hot_cache_rows;
+      hcfg.kv_grow = cfg.hisparse_kv_grow;
       hcfg.local_window_tokens = cfg.hisparse_local_window_tokens;
       hcfg.top_k = cfg.hisparse_top_k;
       hcfg.allocate_backing_storage = false;

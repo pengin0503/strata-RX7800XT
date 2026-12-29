@@ -204,6 +204,7 @@ struct NemoChonkLoopConfig {
   bool enable_mtp_shortcut_pre_norm_guard = true;
   uint32_t hisparse_sparse_block_tokens = kHiSparseDefaultSparseBlockTokens;
   uint32_t hisparse_gpu_hot_cache_rows = 4096U;
+  bool hisparse_kv_grow = false;
   uint32_t hisparse_local_window_tokens = kHiSparseDefaultLocalWindowTokens;
   uint32_t hisparse_top_k = kDsaTopK;
   uint32_t snapshot_cache_block_size_tokens = 64U;

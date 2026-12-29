@@ -360,6 +360,131 @@ void test_sparse_mqa_prefill_rebase() {
   std::printf("[PASS] test_sparse_mqa_prefill_rebase\n");
 }
 
+void test_kv_resident_and_grow_plan() {
+  {
+    const NanoKvResidentGrowPlan p = plan_nano_kv_resident_grow(-1, -1, 131072U);
+    assert(!p.host_kv_enabled && !p.kv_grow && p.gpu_hot_cache_rows == 4096U);
+  }
+  {
+    const NanoKvResidentGrowPlan p = plan_nano_kv_resident_grow(0, 1, 131072U);
+    assert(!p.host_kv_enabled && !p.kv_grow);  // explicit --kv-resident 0 wins over --kv-grow
+  }
+  {
+    const NanoKvResidentGrowPlan p = plan_nano_kv_resident_grow(32768, -1, 131072U);
+    assert(p.host_kv_enabled && !p.kv_grow && p.gpu_hot_cache_rows == 32768U);
+    assert(std::strcmp(p.reason, "explicit (--kv-resident)") == 0);
+  }
+  {
+    const NanoKvResidentGrowPlan p = plan_nano_kv_resident_grow(100, -1, 131072U);
+    assert(p.host_kv_enabled && p.gpu_hot_cache_rows == kNanoKvResidentMinCells);
+  }
+  {
+    const NanoKvResidentGrowPlan p = plan_nano_kv_resident_grow(4097, -1, 131072U);
+    assert(p.host_kv_enabled && p.gpu_hot_cache_rows == 4352U);  // rounded up to 256 cells
+  }
+  {
+    const NanoKvResidentGrowPlan p = plan_nano_kv_resident_grow(16384, 1, 131072U);
+    assert(p.host_kv_enabled && p.kv_grow && p.gpu_hot_cache_rows == 16384U);
+  }
+  {
+    const NanoKvResidentGrowPlan p = plan_nano_kv_resident_grow(-1, 1, 131072U);
+    assert(p.host_kv_enabled && p.kv_grow && p.gpu_hot_cache_rows == 4096U);
+    assert(std::strcmp(p.reason, "explicit (--kv-grow)") == 0);
+  }
+  {
+    const NanoKvResidentGrowPlan p = plan_nano_kv_resident_grow(-1, 0, 131072U, 2048U);
+    assert(p.host_kv_enabled && !p.kv_grow && p.gpu_hot_cache_rows == 2048U);
+    assert(std::strcmp(p.reason, "explicit (--no-kv-grow)") == 0);
+  }
+  {
+    const NanoKvResidentGrowPlan p = plan_nano_kv_resident_grow(131072, -1, 131072U);
+    assert(!p.host_kv_enabled && !p.kv_grow);  // resident >= ctx -> VRAM KV path
+    assert(std::strcmp(p.reason, "resident >= ctx (using VRAM KV)") == 0);
+  }
+
+  HiSparsePoolConfig base{};
+  base.sparse_block_tokens = 256U;
+  base.indexer_page_tokens = 64U;
+  base.top_k = 16U;
+  base.local_window_tokens = 8U;
+  base.gpu_hot_cache_rows = 16U;
+  base.max_gpu_hot_cache_rows = 64U;
+  base.kv_dtype = HiSparseKvDtype::Fp8E4M3;
+  base.max_host_ram_bytes = 64ULL * kMiB;
+  base.max_gpu_vram_bytes = 64ULL * 528ULL * 8ULL;  // exactly 64 rows of 8 sparse layers
+  base.allocate_backing_storage = true;
+
+  {
+    HiSparsePoolConfig cfg = base;
+    cfg.kv_grow = true;
+    HiSparseHostKvPool pool(cfg);
+    assert(pool.is_valid());
+    const size_t row_sz = static_cast<size_t>(pool.row_bytes_all_layers());
+    assert(pool.gpu_hot_cache_bytes() == 16ULL * row_sz);
+    std::vector<uint8_t> row(row_sz);
+    for (uint32_t tok = 0U; tok < 20U; ++tok) {
+      std::fill(row.begin(), row.end(), static_cast<uint8_t>(tok));
+      std::memcpy(row.data(), &tok, sizeof(tok));
+      assert(pool.append_token_row(row, /*promote_to_gpu_hot=*/true));
+    }
+    // 16 -> 32 on the first append needing a 17th slot (doubling growth up to the cap).
+    assert(pool.gpu_hot_cache_bytes() == 32ULL * row_sz);
+    assert(pool.config().gpu_hot_cache_rows == 32U);
+    for (uint32_t tok = 0U; tok < 20U; ++tok) {
+      assert(pool.is_token_in_gpu_hot(tok));
+    }
+    // Grow to the 64-row cap and then keep capacity capped while LRU evicts.
+    for (uint32_t tok = 20U; tok < 80U; ++tok) {
+      std::fill(row.begin(), row.end(), static_cast<uint8_t>(tok));
+      std::memcpy(row.data(), &tok, sizeof(tok));
+      assert(pool.append_token_row(row, /*promote_to_gpu_hot=*/true));
+    }
+    assert(pool.gpu_hot_cache_bytes() == 64ULL * row_sz);
+    assert(pool.config().gpu_hot_cache_rows == 64U);
+    assert(pool.seq_len() == 80U);
+    // Tail local window remains hot after eviction pressure.
+    for (uint32_t tok = 72U; tok < 80U; ++tok) {
+      assert(pool.is_token_in_gpu_hot(tok));
+    }
+    // Gather larger than the initial 16-row capacity grows/fits inside the 64-row cap.
+    std::vector<uint32_t> rows;
+    for (uint32_t tok = 0U; tok < 48U; ++tok) rows.push_back(tok);
+    const HiSparseGatherPlan plan = attend_paged_hisparse(pool, rows, false);
+    assert(plan.valid && plan.total_selected_rows == 48U);
+  }
+  {
+    HiSparsePoolConfig cfg = base;
+    cfg.kv_grow = false;
+    HiSparseHostKvPool pool(cfg);
+    assert(pool.is_valid());
+    const size_t row_sz = static_cast<size_t>(pool.row_bytes_all_layers());
+    std::vector<uint8_t> row(row_sz);
+    for (uint32_t tok = 0U; tok < 20U; ++tok) {
+      std::fill(row.begin(), row.end(), static_cast<uint8_t>(tok));
+      assert(pool.append_token_row(row, true));
+    }
+    assert(pool.gpu_hot_cache_bytes() == 16ULL * row_sz);
+    assert(pool.config().gpu_hot_cache_rows == 16U);
+    assert(!pool.is_token_in_gpu_hot(0U));  // fixed ring evicted oldest
+    assert(pool.is_token_in_gpu_hot(19U));
+  }
+  {
+    HiSparsePoolConfig cfg = base;
+    cfg.kv_grow = true;
+    cfg.max_gpu_hot_cache_rows = 24U;
+    HiSparseHostKvPool pool(cfg);
+    assert(pool.is_valid());
+    const size_t row_sz = static_cast<size_t>(pool.row_bytes_all_layers());
+    std::vector<uint8_t> row(row_sz);
+    for (uint32_t tok = 0U; tok < 30U; ++tok) {
+      assert(pool.append_token_row(row, true));
+    }
+    assert(pool.gpu_hot_cache_bytes() == 24ULL * row_sz);  // growth respects max_gpu_hot_cache_rows
+    assert(pool.config().gpu_hot_cache_rows == 24U);
+  }
+  std::printf("[PASS] test_kv_resident_and_grow_plan\n");
+}
+
 } // namespace
 
 int main() {
@@ -368,6 +493,7 @@ int main() {
   test_vram_budget_80k_and_1m_rx7800xt();
   test_host_kv_pool_and_gather_hits_misses();
   test_sparse_mqa_prefill_rebase();
+  test_kv_resident_and_grow_plan();
   std::printf("ALL HISPARSE HOST KV TESTS PASSED\n");
   return 0;
 }

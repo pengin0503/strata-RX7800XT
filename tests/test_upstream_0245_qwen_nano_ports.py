@@ -9,6 +9,8 @@ Covered:
   * #11641 tight-HIP Q8_0 in-place auto-selection policy
     (native_dense_q8_tight_hip_inplace in engine/include/strata/core/native_dense.hpp)
     and its live wiring in engine/src/core/native_dense.cpp.
+  * Nano --kv-resident / --kv-grow support: pure planner and growable
+    GPU hot-cache ring in nemochonk_hisparse_host_kv.hpp, plus CLI/config wiring.
 """
 
 from __future__ import annotations
@@ -406,6 +408,115 @@ int main() {
         self.assertIn("native_q8_0_inplace_enabled()", cpp)
         self.assertIn("native_q8_0_packed_enabled()", cpp)
         self.assertIn("#11641", cpp)
+
+    def test_nano_kv_resident_grow_support(self):
+        gxx = shutil.which("g++")
+        if gxx is None:
+            self.skipTest("g++ not available")
+        harness = r"""
+#include "nemochonk_hisparse_host_kv.hpp"
+#include <cassert>
+#include <cstring>
+using namespace strata::nemochonk;
+int main() {
+    auto def = plan_nano_kv_resident_grow(-1, -1, 131072U);
+    assert(!def.host_kv_enabled && !def.kv_grow && def.gpu_hot_cache_rows == 4096U);
+    auto off = plan_nano_kv_resident_grow(0, 1, 131072U);
+    assert(!off.host_kv_enabled && !off.kv_grow);
+    auto r = plan_nano_kv_resident_grow(32768, -1, 131072U);
+    assert(r.host_kv_enabled && !r.kv_grow && r.gpu_hot_cache_rows == 32768U);
+    auto rmin = plan_nano_kv_resident_grow(100, -1, 131072U);
+    assert(rmin.host_kv_enabled && rmin.gpu_hot_cache_rows == kNanoKvResidentMinCells);
+    auto rround = plan_nano_kv_resident_grow(4097, -1, 131072U);
+    assert(rround.host_kv_enabled && rround.gpu_hot_cache_rows == 4352U);
+    auto rctx = plan_nano_kv_resident_grow(131072, -1, 131072U);
+    assert(!rctx.host_kv_enabled);
+    auto grow = plan_nano_kv_resident_grow(-1, 1, 131072U);
+    assert(grow.host_kv_enabled && grow.kv_grow && grow.gpu_hot_cache_rows == 4096U);
+    auto nogrow = plan_nano_kv_resident_grow(-1, 0, 131072U, 2048U);
+    assert(nogrow.host_kv_enabled && !nogrow.kv_grow && nogrow.gpu_hot_cache_rows == 2048U);
+    auto combo = plan_nano_kv_resident_grow(16384, 1, 131072U);
+    assert(combo.host_kv_enabled && combo.kv_grow && combo.gpu_hot_cache_rows == 16384U);
+
+    HiSparsePoolConfig cfg{};
+    cfg.sparse_block_tokens = 256U;
+    cfg.indexer_page_tokens = 64U;
+    cfg.top_k = 16U;
+    cfg.local_window_tokens = 8U;
+    cfg.gpu_hot_cache_rows = 16U;
+    cfg.max_gpu_hot_cache_rows = 64U;
+    cfg.kv_dtype = HiSparseKvDtype::Fp8E4M3;
+    cfg.max_host_ram_bytes = 64ULL * kMiB;
+    cfg.max_gpu_vram_bytes = 64ULL * 528ULL * 8ULL;
+    cfg.allocate_backing_storage = true;
+    cfg.kv_grow = true;
+    HiSparseHostKvPool pool(cfg);
+    assert(pool.is_valid());
+    const size_t row_sz = static_cast<size_t>(pool.row_bytes_all_layers());
+    assert(pool.gpu_hot_cache_bytes() == 16ULL * row_sz);
+    std::vector<uint8_t> row(row_sz);
+    for (uint32_t tok = 0U; tok < 20U; ++tok) {
+        std::fill(row.begin(), row.end(), static_cast<uint8_t>(tok));
+        std::memcpy(row.data(), &tok, sizeof(tok));
+        assert(pool.append_token_row(row, true));
+    }
+    assert(pool.gpu_hot_cache_bytes() == 32ULL * row_sz);  // 16 -> 32 doubling growth
+    assert(pool.config().gpu_hot_cache_rows == 32U);
+    for (uint32_t tok = 0U; tok < 20U; ++tok) assert(pool.is_token_in_gpu_hot(tok));
+    for (uint32_t tok = 20U; tok < 80U; ++tok) {
+        std::fill(row.begin(), row.end(), static_cast<uint8_t>(tok));
+        assert(pool.append_token_row(row, true));
+    }
+    assert(pool.gpu_hot_cache_bytes() == 64ULL * row_sz);  // capped at 64
+    assert(pool.config().gpu_hot_cache_rows == 64U);
+    for (uint32_t tok = 72U; tok < 80U; ++tok) assert(pool.is_token_in_gpu_hot(tok));
+    std::vector<uint32_t> rows;
+    for (uint32_t tok = 0U; tok < 48U; ++tok) rows.push_back(tok);
+    const HiSparseGatherPlan plan = attend_paged_hisparse(pool, rows, false);
+    assert(plan.valid && plan.total_selected_rows == 48U);
+
+    HiSparsePoolConfig fixed = cfg;
+    fixed.kv_grow = false;
+    HiSparseHostKvPool fixed_pool(fixed);
+    assert(fixed_pool.is_valid());
+    for (uint32_t tok = 0U; tok < 20U; ++tok) assert(fixed_pool.append_token_row(row, true));
+    assert(fixed_pool.gpu_hot_cache_bytes() == 16ULL * row_sz);
+    assert(!fixed_pool.is_token_in_gpu_hot(0U));
+    assert(fixed_pool.is_token_in_gpu_hot(19U));
+
+    HiSparsePoolConfig capped = cfg;
+    capped.max_gpu_hot_cache_rows = 24U;
+    HiSparseHostKvPool capped_pool(capped);
+    assert(capped_pool.is_valid());
+    for (uint32_t tok = 0U; tok < 30U; ++tok) assert(capped_pool.append_token_row(row, true));
+    assert(capped_pool.gpu_hot_cache_bytes() == 24ULL * row_sz);
+    assert(capped_pool.config().gpu_hot_cache_rows == 24U);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src = pathlib.Path(td) / "hs.cpp"
+            exe = pathlib.Path(td) / "hs"
+            src.write_text(harness, encoding="utf-8")
+            cp = subprocess.run(
+                [gxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(REPO_ROOT / "engine" / "src" / "nemochonk"),
+                 "-I", str(REPO_ROOT / "engine" / "include"), str(src), "-o", str(exe)],
+                capture_output=True, text=True)
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            rp = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(rp.returncode, 0, rp.stdout + rp.stderr)
+
+        main_src = (REPO_ROOT / "engine" / "src" / "nemochonk" / "nemochonk_main.cpp").read_text(encoding="utf-8")
+        self.assertIn('arg == "--kv-resident"', main_src)
+        self.assertIn('arg == "--kv-grow"', main_src)
+        self.assertIn('arg == "--no-kv-grow"', main_src)
+        self.assertIn("plan_nano_kv_resident_grow", main_src)
+        pipe_src = (REPO_ROOT / "engine" / "src" / "nemochonk" / "nemochonk_engine_pipeline.hpp").read_text(encoding="utf-8")
+        self.assertIn("pcfg.kv_grow = cfg.kv_grow", pipe_src)
+        self.assertIn("lcfg.hisparse_kv_grow = config_.kv_grow", pipe_src)
+        loop_src = (REPO_ROOT / "engine" / "src" / "nemochonk" / "nemochonk_loop.cpp").read_text(encoding="utf-8")
+        self.assertIn("hcfg.kv_grow = cfg.hisparse_kv_grow", loop_src)
 
 
 if __name__ == "__main__":

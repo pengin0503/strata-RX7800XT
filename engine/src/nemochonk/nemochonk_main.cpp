@@ -79,6 +79,8 @@ struct CliOptions {
   PrefixCachingMode prefix_caching_mode = PrefixCachingMode::Block;
   DraftLmHeadQuant draft_lm_head_quant = DraftLmHeadQuant::None;
   bool enable_hisparse_host_kv = false;
+  int kv_resident = -1;   // upstream --kv-resident: -1 auto/unset, 0 off (VRAM KV), >0 resident cells
+  int kv_grow = -1;       // upstream --kv-grow/--no-kv-grow: -1 unset, 0 off, 1 on
   bool enable_mall_64mib_residency = false;
   bool enable_direct_file_io = false;
   bool enable_sam_cascade = true;
@@ -130,6 +132,9 @@ void print_usage(const char* argv0) {
       "  --draft-lm-head-quant none|fp8|mxfp4|q4_0\n"
       "                                   Draft LM head quantization format (default: none)\n"
       "  --hisparse-host-kv               Enable HiSparse host KV cache offloading\n"
+      "  --kv-resident N                  VRAM-resident DSA KV cells for Nano host KV (0 = off/VRAM KV, >0 = cells)\n"
+      "  --kv-grow                        Grow the GPU-resident Nano KV hot cache on demand (elastic KV)\n"
+      "  --no-kv-grow                     Keep the Nano GPU KV hot cache fixed (default)\n"
       "  --mall-64mib                     Enable RX 7800 XT 64 MiB MALL residency mode\n"
       "  --direct-file-io                 Enable direct file I/O streaming bridge\n"
       "  --sam-cascade                    Enable Zero-VRAM SAM cascade ahead of blk.40 MTP\n"
@@ -217,6 +222,20 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--hisparse-host-kv") {
       if (!reject_inline_val(arg)) return false;
       opts.enable_hisparse_host_kv = true;
+    } else if (arg == "--kv-resident") {
+      if (!need_val(arg, val)) return false;
+      uint64_t v = 0;
+      if (!parse_u64_strict_range(val, 0ULL, static_cast<uint64_t>(kMaxPositionEmbeddings), v)) {
+        err = "invalid --kv-resident value (expected integer in 0..1048576): " + std::string(val);
+        return false;
+      }
+      opts.kv_resident = static_cast<int>(v);
+    } else if (arg == "--kv-grow") {
+      if (!reject_inline_val(arg)) return false;
+      opts.kv_grow = 1;
+    } else if (arg == "--no-kv-grow") {
+      if (!reject_inline_val(arg)) return false;
+      opts.kv_grow = 0;
     } else if (arg == "--mall-64mib") {
       if (!reject_inline_val(arg)) return false;
       opts.enable_mall_64mib_residency = true;
@@ -501,6 +520,20 @@ EnginePipelineConfig build_engine_pipeline_config(const CliOptions& opts) {
   cfg.prefix_caching_mode = opts.prefix_caching_mode;
   cfg.draft_lm_head_quant = opts.draft_lm_head_quant;
   cfg.enable_hisparse_host_kv = opts.enable_hisparse_host_kv;
+  if (opts.kv_resident >= 0 || opts.kv_grow >= 0) {
+    const NanoKvResidentGrowPlan kv_plan =
+        plan_nano_kv_resident_grow(opts.kv_resident, opts.kv_grow, opts.ctx);
+    if (kv_plan.host_kv_enabled) {
+      cfg.enable_hisparse_host_kv = true;
+      cfg.kv_host_kv_disabled = false;
+      cfg.hisparse_gpu_hot_cache_rows = kv_plan.gpu_hot_cache_rows;
+      cfg.kv_grow = kv_plan.kv_grow;
+    } else {
+      cfg.enable_hisparse_host_kv = false;
+      cfg.kv_host_kv_disabled = true;
+      cfg.kv_grow = false;
+    }
+  }
   cfg.enable_mall_64mib_residency = opts.enable_mall_64mib_residency;
   cfg.enable_direct_file_io = opts.enable_direct_file_io;
   cfg.enable_sam_cascade = opts.enable_sam_cascade;
@@ -790,6 +823,10 @@ int run_plan_only(const CliOptions& opts) {
   constexpr double kMiB = 1024.0 * 1024.0;
   const std::string_view pmode = prefix_caching_mode_name(opts.prefix_caching_mode);
   const std::string_view dquant = draft_lm_head_quant_name(opts.draft_lm_head_quant);
+  const NanoKvResidentGrowPlan kv_plan =
+      plan_nano_kv_resident_grow(opts.kv_resident, opts.kv_grow, opts.ctx);
+  const bool effective_hisparse_host_kv =
+      (opts.kv_resident >= 0 || opts.kv_grow >= 0) ? kv_plan.host_kv_enabled : opts.enable_hisparse_host_kv;
 
   std::printf("[plan-only] model=%.*s ctx=%u effort=%.*s mtp_max=%u\n",
               static_cast<int>(kModelName.size()), kModelName.data(),
@@ -805,12 +842,17 @@ int run_plan_only(const CliOptions& opts) {
               "hisparse_host_kv=%s mall_64mib=%s direct_file_io=%s sam_cascade=%s no_vision=%s warmup_tiles=%s\n",
               static_cast<int>(pmode.size()), pmode.data(),
               static_cast<int>(dquant.size()), dquant.data(),
-              opts.enable_hisparse_host_kv ? "true" : "false",
+              effective_hisparse_host_kv ? "true" : "false",
               opts.enable_mall_64mib_residency ? "true" : "false",
               opts.enable_direct_file_io ? "true" : "false",
               opts.enable_sam_cascade ? "true" : "false",
               opts.no_vision ? "true" : "false",
               opts.warmup_tiles ? "true" : "false");
+  std::printf("[plan-only] nano_kv: host_kv=%s resident_cells=%u kv_grow=%s reason=%s\n",
+              effective_hisparse_host_kv ? "true" : "false",
+              kv_plan.gpu_hot_cache_rows,
+              kv_plan.kv_grow ? "true" : "false",
+              kv_plan.reason);
   std::printf("[plan-only] VRAM: %.2f GiB / %.2f GiB (%s) [trunk=%.2f GiB, hot_exp=%.2f GiB, dsa_kv=%.1f MiB, gdp=%.1f MiB]\n",
               static_cast<double>(res.total_vram_bytes) / kGiB,
               static_cast<double>(budget.vram_budget_bytes) / kGiB,

@@ -692,6 +692,8 @@ struct HiSparsePoolConfig {
   uint32_t top_k = kDsaTopK;                                 // 2048
   uint32_t local_window_tokens = kHiSparseDefaultLocalWindowTokens; // 2048
   uint32_t gpu_hot_cache_rows = 4096U;                       // Active GPU hot slots (>= top_k)
+  bool kv_grow = false;                                      // --kv-grow: grow GPU-resident slots on demand up to max_gpu_hot_cache_rows / VRAM cap
+  uint32_t max_gpu_hot_cache_rows = 0U;                      // 0: bounded by max_gpu_vram_bytes and kMaxPositionEmbeddings
   HiSparseKvDtype kv_dtype = HiSparseKvDtype::Fp8E4M3;
   uint64_t max_host_ram_bytes = kDefaultMaxHostKvRamBytes;   // Bounded safely inside 32 GiB RAM
   uint64_t max_gpu_vram_bytes = kDefaultMaxGpuKvVramBytes;   // Bounded safely inside 16 GiB VRAM
@@ -699,6 +701,60 @@ struct HiSparsePoolConfig {
   bool shared_host_pool = true;
   bool allocate_backing_storage = true; // Set false for dry-run metadata-only sizing
 };
+
+// Pure planner for upstream Nano --kv-resident / --kv-grow CLI semantics on the HiSparse host-KV pool.
+// cli_kv_resident: -1 = auto/unset, 0 = force off host streaming (VRAM KV), >0 = requested VRAM resident cells.
+// cli_kv_grow: -1 = auto/unset, 0 = fixed GPU hot cache, 1 = grow the GPU hot cache on demand as context grows.
+struct NanoKvResidentGrowPlan {
+  bool host_kv_enabled = false;
+  bool kv_grow = false;
+  uint32_t gpu_hot_cache_rows = 4096U;
+  const char* reason = "default";
+};
+
+inline constexpr uint32_t kNanoKvResidentMinCells = 4096U;  // 2x DSA top-k=2048 window floor (upstream kKvResidentMinCells)
+
+inline NanoKvResidentGrowPlan plan_nano_kv_resident_grow(
+    int cli_kv_resident,
+    int cli_kv_grow,
+    uint32_t max_context_tokens,
+    uint32_t default_hot_rows = 4096U) noexcept {
+  NanoKvResidentGrowPlan p{};
+  p.gpu_hot_cache_rows = (default_hot_rows == 0U) ? 4096U : default_hot_rows;
+  const uint32_t ctx = std::max<uint32_t>(
+      1U, std::min<uint32_t>(max_context_tokens, kMaxPositionEmbeddings));
+  if (cli_kv_resident == 0) {
+    p.reason = "disabled (--kv-resident 0)";
+    return p;
+  }
+  if (cli_kv_resident > 0) {
+    uint64_t cells = (static_cast<uint64_t>(cli_kv_resident) + 255ULL) & ~255ULL;
+    if (cells < static_cast<uint64_t>(kNanoKvResidentMinCells)) cells = kNanoKvResidentMinCells;
+    if (cells > static_cast<uint64_t>(ctx)) cells = ctx;
+    if (cells >= static_cast<uint64_t>(ctx)) {
+      p.reason = "resident >= ctx (using VRAM KV)";
+      return p;
+    }
+    p.host_kv_enabled = true;
+    p.kv_grow = (cli_kv_grow > 0);
+    p.gpu_hot_cache_rows = static_cast<uint32_t>(cells);
+    p.reason = "explicit (--kv-resident)";
+    return p;
+  }
+  if (cli_kv_grow > 0) {
+    p.host_kv_enabled = true;
+    p.kv_grow = true;
+    p.reason = "explicit (--kv-grow)";
+    return p;
+  }
+  if (cli_kv_grow == 0) {
+    p.host_kv_enabled = true;
+    p.kv_grow = false;
+    p.reason = "explicit (--no-kv-grow)";
+    return p;
+  }
+  return p;
+}
 
 struct GatherSlotEntry {
   uint32_t global_token_idx = 0U;
@@ -752,6 +808,20 @@ class HiSparseHostKvPool {
       return;
     }
 
+    uint64_t max_gpu_rows = static_cast<uint64_t>(cfg_.max_gpu_vram_bytes / row_bytes_all_layers_);
+    if (max_gpu_rows > static_cast<uint64_t>(kMaxPositionEmbeddings)) {
+      max_gpu_rows = static_cast<uint64_t>(kMaxPositionEmbeddings);
+    }
+    if (cfg_.max_gpu_hot_cache_rows != 0U &&
+        max_gpu_rows > static_cast<uint64_t>(cfg_.max_gpu_hot_cache_rows)) {
+      max_gpu_rows = static_cast<uint64_t>(cfg_.max_gpu_hot_cache_rows);
+    }
+    if (max_gpu_rows < static_cast<uint64_t>(cfg_.gpu_hot_cache_rows)) {
+      max_gpu_rows = static_cast<uint64_t>(cfg_.gpu_hot_cache_rows);
+    }
+    max_gpu_hot_cache_rows_ = static_cast<uint32_t>(max_gpu_rows);
+    gpu_capacity_rows_ = cfg_.gpu_hot_cache_rows;
+
     max_host_pages_ = static_cast<uint32_t>(
         std::min<uint64_t>(cfg_.max_host_ram_bytes / effective_page_budget,
                            static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
@@ -783,7 +853,7 @@ class HiSparseHostKvPool {
   }
 
   uint64_t gpu_hot_cache_bytes() const noexcept {
-    return static_cast<uint64_t>(cfg_.gpu_hot_cache_rows) * row_bytes_all_layers_;
+    return static_cast<uint64_t>(gpu_capacity_rows_) * row_bytes_all_layers_;
   }
 
   // Append a single token's [K | V] row (across all sparse layers) to host DDR5 storage,
@@ -884,7 +954,7 @@ class HiSparseHostKvPool {
 
   // Read back a GPU hot-cache slot's [K | V] row.
   std::span<const uint8_t> read_gpu_hot_slot(uint32_t gpu_slot) const noexcept {
-    if (!valid_ || !cfg_.allocate_backing_storage || gpu_slot >= cfg_.gpu_hot_cache_rows) {
+    if (!valid_ || !cfg_.allocate_backing_storage || gpu_slot >= gpu_capacity_rows_) {
       return {};
     }
     const uint8_t* ptr = gpu_hot_buffer_.data() +
@@ -924,7 +994,14 @@ class HiSparseHostKvPool {
     std::sort(rows.begin(), rows.end());
     rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
 
-    if (rows.empty() || rows.size() > static_cast<size_t>(cfg_.gpu_hot_cache_rows)) {
+    if (rows.empty()) {
+      return plan;
+    }
+    if (rows.size() > static_cast<size_t>(gpu_capacity_rows_) &&
+        !ensure_gpu_capacity(static_cast<uint32_t>(rows.size()))) {
+      return plan;
+    }
+    if (rows.size() > static_cast<size_t>(gpu_capacity_rows_)) {
       return plan;
     }
 
@@ -993,6 +1070,29 @@ class HiSparseHostKvPool {
     return true;
   }
 
+  bool ensure_gpu_capacity(uint32_t need_rows) {
+    if (need_rows <= gpu_capacity_rows_) return true;
+    if (!cfg_.kv_grow || need_rows > max_gpu_hot_cache_rows_) return false;
+    uint64_t target = std::min<uint64_t>(
+        static_cast<uint64_t>(max_gpu_hot_cache_rows_),
+        std::max<uint64_t>(need_rows, static_cast<uint64_t>(gpu_capacity_rows_) * 2ULL));
+    if (target < need_rows) return false;
+    const uint64_t new_bytes = target * row_bytes_all_layers_;
+    if (new_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return false;
+    try {
+      gpu_slot_to_token_.resize(static_cast<size_t>(target), kInvalidToken);
+      gpu_slot_lru_it_.resize(static_cast<size_t>(target));
+      if (cfg_.allocate_backing_storage) {
+        gpu_hot_buffer_.resize(static_cast<size_t>(new_bytes), 0U);
+      }
+    } catch (...) {
+      return false;
+    }
+    gpu_capacity_rows_ = static_cast<uint32_t>(target);
+    cfg_.gpu_hot_cache_rows = gpu_capacity_rows_;
+    return true;
+  }
+
   void copy_host_row_to_gpu_slot(uint32_t token_idx, uint32_t slot) noexcept {
     if (!cfg_.allocate_backing_storage) {
       return;
@@ -1030,8 +1130,14 @@ class HiSparseHostKvPool {
 
     if (out_was_hit != nullptr) *out_was_hit = false;
 
+    // 0. --kv-grow: grow the GPU resident ring on demand up to the VRAM/context cap.
+    if (next_free_slot_ >= gpu_capacity_rows_ && cfg_.kv_grow &&
+        ensure_gpu_capacity(gpu_capacity_rows_ + 1U)) {
+      // Fall through to the free-slot path below.
+    }
+
     // 1. Prefer a free slot first.
-    if (next_free_slot_ < cfg_.gpu_hot_cache_rows) {
+    if (next_free_slot_ < gpu_capacity_rows_) {
       const uint32_t slot = next_free_slot_++;
       gpu_slot_to_token_[slot] = token_idx;
       lru_order_.push_back(slot);
@@ -1079,6 +1185,8 @@ class HiSparseHostKvPool {
   uint64_t row_bytes_all_layers_ = 0ULL;
   uint64_t page_bytes_all_layers_ = 0ULL;
   uint32_t max_host_pages_ = 0U;
+  uint32_t max_gpu_hot_cache_rows_ = 0U;
+  uint32_t gpu_capacity_rows_ = 0U;
   uint32_t seq_len_ = 0U;
   uint32_t next_free_slot_ = 0U;
   std::vector<std::vector<uint8_t>> host_pages_{};

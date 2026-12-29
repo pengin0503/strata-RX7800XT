@@ -218,6 +218,9 @@ struct NemoChonkRuntimeConfig {
   PrefixCachingMode prefix_caching_mode = PrefixCachingMode::Block;
   DraftLmHeadQuant draft_lm_head_quant = DraftLmHeadQuant::None;
   bool enable_hisparse_host_kv = false;
+  bool kv_grow = false;                       // upstream --kv-grow: elastic GPU-resident KV hot cache
+  bool kv_host_kv_disabled = false;           // upstream --kv-resident 0: force host offload off (VRAM KV)
+  uint32_t hisparse_gpu_hot_cache_rows = 0U;  // 0: existing default; >0: --kv-resident cells
   bool enable_mall_64mib_residency = false;
   bool enable_direct_file_io = false;
   bool enable_sam_cascade = true;
@@ -727,7 +730,7 @@ class NemoChonk95BEngine {
       t.snapshot_allocated_state_blocks = snapshot_prefix_cache_->pool().allocated_count(BlockKind::GdpState);
     }
 
-    t.hisparse_enabled = config_.enable_hisparse_host_kv;
+    t.hisparse_enabled = config_.enable_hisparse_host_kv && !config_.kv_host_kv_disabled;
     if (hisparse_kv_pool_) {
       t.hisparse_pool_valid = hisparse_kv_pool_->is_valid();
       t.hisparse_sparse_layers = hisparse_kv_pool_->config().num_sparse_layers;
@@ -1005,7 +1008,7 @@ class NemoChonk95BEngine {
       }
       logical_seq_len = start_pos + static_cast<uint32_t>(tokens.size());
 
-      if (hisparse_kv_pool_ && hisparse_kv_pool_->is_valid()) {
+      if (!config_.kv_host_kv_disabled && hisparse_kv_pool_ && hisparse_kv_pool_->is_valid()) {
         if (logical_seq_len > hisparse_kv_pool_->seq_len()) {
           (void)hisparse_kv_pool_->append_bulk_rows(logical_seq_len - hisparse_kv_pool_->seq_len(), true);
         }
@@ -1126,6 +1129,15 @@ class NemoChonk95BEngine {
     lcfg.enable_prefix_cache = use_prefix_cache;
     lcfg.cache_prompt_prefix = use_prefix_cache;
     lcfg.stop_token_ids = {tokenizer_.eos_id()};
+    if (config_.kv_host_kv_disabled) {
+      lcfg.enable_hisparse_kv = false;
+    } else if (config_.hisparse_gpu_hot_cache_rows != 0U || config_.kv_grow) {
+      lcfg.enable_hisparse_kv = true;
+      if (config_.hisparse_gpu_hot_cache_rows != 0U) {
+        lcfg.hisparse_gpu_hot_cache_rows = config_.hisparse_gpu_hot_cache_rows;
+      }
+      lcfg.hisparse_kv_grow = config_.kv_grow;
+    }
 
     NemoChonkLoop loop(std::move(loop_backend), use_prefix_cache ? &prefix_cache_ : nullptr);
     const NemoChonkResult loop_res = loop.run(prompt_tokens, lcfg, loop_stream_cb);
@@ -1287,7 +1299,9 @@ class NemoChonk95BEngine {
     pcfg.indexer_page_tokens = kHiSparseIndexerPageTokens;
     pcfg.top_k = kDsaTopK;
     pcfg.local_window_tokens = kHiSparseDefaultLocalWindowTokens;
-    pcfg.gpu_hot_cache_rows = 2048U;
+    pcfg.gpu_hot_cache_rows =
+        (cfg.hisparse_gpu_hot_cache_rows != 0U) ? cfg.hisparse_gpu_hot_cache_rows : 2048U;
+    pcfg.kv_grow = cfg.kv_grow;
     pcfg.kv_dtype = cfg.fp8_dsa_kv ? HiSparseKvDtype::Fp8E4M3 : HiSparseKvDtype::Bf16;
     pcfg.max_host_ram_bytes = std::min<uint64_t>(kDefaultMaxHostKvRamBytes, cfg.ram_usable_bytes);
     pcfg.max_gpu_vram_bytes = std::min<uint64_t>(kDefaultMaxGpuKvVramBytes, cfg.vram_usable_bytes);
@@ -1321,6 +1335,9 @@ class NemoChonk95BEngine {
     vcfg.kv_dtype = gcfg.kv_dtype;
     vcfg.sparse_block_tokens =
         hisparse_geometry_.valid ? hisparse_geometry_.sparse_kv_block_tokens : kHiSparseDefaultSparseBlockTokens;
+    if (config_.hisparse_gpu_hot_cache_rows != 0U) {
+      vcfg.hot_cache_rows = config_.hisparse_gpu_hot_cache_rows;
+    }
     hisparse_vram_plan_ = plan_hisparse_vram_budget(vcfg);
 
     HiSparsePoolConfig pcfg = make_hisparse_pool_config(config_);

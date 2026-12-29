@@ -499,7 +499,8 @@ public:
                    pm4::StaticIB* tree_commit = nullptr,
                    bool profile_df2 = false, bool host_tree32 = false,
                    uint64_t tap_bytes = 0, uint32_t target_slack = 0,
-                   const KfdBuffer* prefill_workspace = nullptr, int prefill_rows = 0) {
+                   const KfdBuffer* prefill_workspace = nullptr, int prefill_rows = 0,
+                   bool zero_init_ib = true) {
         KfdDriver& drv = *drv_;
         const int32_t V_out = V_out_w_;
         const int32_t V_draft = (draft_vocab_limit >= 1024 && draft_vocab_limit < V_out)
@@ -566,7 +567,8 @@ public:
         bool scratch_failed = false;
         auto alloc_v = [&](uint64_t bytes, bool map = false, bool exec = false) -> uint64_t {
             if (scratch_failed) return 0ull;
-            auto r = drv.alloc_buffer(MemoryDomain::VramData, bytes, map, abi::kGpuPageSize, exec);
+            auto r = drv.alloc_buffer(MemoryDomain::VramData, bytes, map,
+                                      abi::kGpuPageSize, exec, zero_init_ib);
             if (!r) {
                 scratch_failed = true;
                 std::cerr << "[FAIL] Df2 scratch allocation failed (" << bytes << " bytes)\n";
@@ -649,9 +651,12 @@ public:
         }
 
         constexpr uint32_t ctx_bytes = 64u << 10;
-        auto b_ctx1   = drv.alloc_buffer(MemoryDomain::VramData, ctx_bytes, true, abi::kGpuPageSize, true);
-        auto b_ctx16  = drv.alloc_buffer(MemoryDomain::VramData, host_tree32 ? 2 * ctx_bytes : ctx_bytes, true, abi::kGpuPageSize, true);
-        auto b_draft  = drv.alloc_buffer(MemoryDomain::VramData, 256u << 10, true, abi::kGpuPageSize, true);
+        auto b_ctx1   = drv.alloc_buffer(MemoryDomain::VramData, ctx_bytes, true,
+                                         abi::kGpuPageSize, true, zero_init_ib);
+        auto b_ctx16  = drv.alloc_buffer(MemoryDomain::VramData, host_tree32 ? 2 * ctx_bytes : ctx_bytes,
+                                         true, abi::kGpuPageSize, true, zero_init_ib);
+        auto b_draft  = drv.alloc_buffer(MemoryDomain::VramData, 256u << 10, true,
+                                         abi::kGpuPageSize, true, zero_init_ib);
         if (!b_ctx1 || !b_ctx16 || !b_draft) {
             std::cerr << "[FAIL] Df2 IB VRAM alloc failed\n";
             return false;

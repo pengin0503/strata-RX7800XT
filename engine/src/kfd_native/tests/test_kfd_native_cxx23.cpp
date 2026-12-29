@@ -889,7 +889,13 @@ static void test_split_upload() {
 static void test_static_kernargs() {
     struct HostStorage {
         alignas(64) std::array<uint8_t, 4096> bytes{};
+        bool zero_init_seen{false};
         Result<KfdBuffer> alloc_buffer(MemoryDomain domain, uint64_t size, bool) {
+            return KfdBuffer{0x1'8000'0000ull, 0, size, bytes.data(), domain};
+        }
+        Result<KfdBuffer> alloc_buffer(MemoryDomain domain, uint64_t size, bool,
+                                       uint64_t, bool, bool zero_init) {
+            zero_init_seen = zero_init;
             return KfdBuffer{0x1'8000'0000ull, 0, size, bytes.data(), domain};
         }
     } host;
@@ -940,6 +946,10 @@ static void test_static_kernargs() {
             (first <= i && i < stream.capacity_dw)) continue;
         KFD_CHECK(cmd[i] == before[i]);
     }
+    KFD_CHECK(arena.init(host, host.bytes.size(), MemoryDomain::GttCoherent, false));
+    KFD_CHECK(!host.zero_init_seen);
+    KFD_CHECK(arena.init(host, host.bytes.size()));
+    KFD_CHECK(host.zero_init_seen);
 }
 
 int main() {

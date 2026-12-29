@@ -22,10 +22,22 @@ namespace strata::kfd {
 class KernargArena {
 public:
     Result<void> init(auto& drv, uint64_t bytes = 4ull << 20,
-                      MemoryDomain domain = MemoryDomain::GttCoherent) {
-        auto b = drv.alloc_buffer(domain, bytes, /*cpu_map=*/true);
-        if (!b) return Unexpected(b.error());
-        buf_ = *b;
+                      MemoryDomain domain = MemoryDomain::GttCoherent,
+                      bool zero_init = true) {
+        if constexpr (requires {
+                          drv.alloc_buffer(domain, bytes, true, abi::kGpuPageSize,
+                                           false, false);
+                      }) {
+            auto b = drv.alloc_buffer(domain, bytes, /*cpu_map=*/true,
+                                      abi::kGpuPageSize, /*executable=*/false,
+                                      zero_init);
+            if (!b) return Unexpected(b.error());
+            buf_ = *b;
+        } else {
+            auto b = drv.alloc_buffer(domain, bytes, /*cpu_map=*/true);
+            if (!b) return Unexpected(b.error());
+            buf_ = *b;
+        }
         cursor_ = 0;
         return {};
     }
@@ -70,7 +82,8 @@ public:
                 ++result.placed;
             }
         }
-        std::vector<Pending>().swap(pending_);
+        // Retain the recording buffer capacity for the next begin_static().
+        pending_.clear();
         recording_ = false;
         return result;
     }

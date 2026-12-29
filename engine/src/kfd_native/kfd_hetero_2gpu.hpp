@@ -357,7 +357,8 @@ public:
     Hetero2GpuRuntime& operator=(const Hetero2GpuRuntime&) = delete;
 
     bool init(KfdDriver& drv, int cuda_dev, uint32_t num_layers, int32_t H, int32_t I_nv,
-              int32_t max_i8_m, int32_t max_pf_m, bool verify_fp16_d2h, std::string* err = nullptr) {
+              int32_t max_i8_m, int32_t max_pf_m, bool verify_fp16_d2h,
+              std::string* err = nullptr, bool zero_init = true) {
         destroy();
         if (!num_layers || num_layers > kMaxHeteroLayers || max_pf_m <= 0 || max_i8_m <= 0) {
             if (err) *err = "Invalid relay layer or batch capacity";
@@ -370,7 +371,11 @@ public:
         I_nv_       = I_nv;
         layout_     = HeteroGttLayout::compute(H, max_i8_m, max_pf_m);
 
-        auto gres = drv.alloc_buffer(MemoryDomain::GttCoherent, layout_.total_bytes, /*cpu_map=*/true);
+        // Every byte read from this exchange layout is written before use
+        // (sync lines by reset_round, slots by the target/NV kernels).
+        auto gres = drv.alloc_buffer(MemoryDomain::GttCoherent, layout_.total_bytes,
+                                     /*cpu_map=*/true, abi::kGpuPageSize, false,
+                                     zero_init);
         if (!gres) {
             if (err) *err = "GttHeteroExchange alloc failed: " + gres.error().message;
             return false;

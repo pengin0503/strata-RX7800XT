@@ -11,9 +11,9 @@
 
 The C++20 lanes are header-level experiments, not an integrated inference path. The target is Wave32, 64 KiB LDS per CTA and 128 KiB per WGP. The headless cap above is not the display cap (15,360 MiB). HOST checks do not exercise HIP/HSA queues or measure GPU throughput, KLD, stability, or disk spill.
 
-- Phase 1: [01 CU/WGP partition](LANE_01_GFX1101_CU_PARTITION.md) · [02 AQL publication and chains](LANE_02_AQL_DOORBELL_CHAIN.md) · [03 Micro-FSM and lifecycle](LANE_03_MICRO_FSM_LIFECYCLE.md) · [04 Spill and plan gates](LANE_04_SPILL_ZERO_AND_CERT.md)
-- Phase 2: [05 Autonomous burst](LANE_05_AUTONOMOUS_DECODE_BURST.md) · [06 Dynamic MoE](LANE_06_IN_WGP_DYNAMIC_MOE.md) · [07 Constrained sampling](LANE_07_IN_WGP_CONSTRAINED_SAMPLING.md)
-- Phase 3: [08 Speculative loop](LANE_08_SPEC_AUTONOMOUS_LOOP.md) · [09 Hidden monitor and steering](LANE_09_ONLINE_HIDDEN_MONITOR_STEERING.md) · [10 Runtime flags](../../engine/gpu_mcu/r24_gpu_mcu_runtime_flags.hpp) and [Roofline model](../../tools/r24_gpu_mcu_roofline_ledger.py)
+- Phase 1: 01 CU/WGP partition · 02 AQL publication and chains · 03 Micro-FSM and lifecycle · 04 Spill and plan gates
+- Phase 2: 05 Autonomous burst · 06 Dynamic MoE · 07 Constrained sampling
+- Phase 3: 08 Speculative loop · 09 Hidden monitor and steering · [10 Runtime flags](../../engine/gpu_mcu/r24_gpu_mcu_runtime_flags.hpp) and [Roofline model](../../tools/r24_gpu_mcu_roofline_ledger.py)
 
 Lanes use `strata::r24::gpu_mcu`; the flag registry uses `strata::gpu_mcu`. The [registry test](../../tests/r24_gpu_mcu_runtime_flags_test.cpp) compiles all nine headers together. Geometry comes from [Gfx1101HardwareSpec](../../engine/include/strata/common/rdna3_wave32_primitives.hpp) and the partition contract. The FSM and MoE rewriter share the 16-byte-aligned `AqlKernelDispatchPacket` image. Do not cast it to `RetainedPacket<>`: the publication template requires 64-byte alignment and a packed first word.
 

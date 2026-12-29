@@ -36,16 +36,16 @@ python3 tools/bench_swift_long.py "${args[@]}" --dry-run
 python3 tools/bench_swift_long.py "${args[@]}"
 ```
 
-For gfx1101 at the same 40,960-cell cap, [`--arm qsa-prefix`](research/swift_qsa_prefix_2026_12_14.md)
+For gfx1101 at the same 40,960-cell cap, `--arm qsa-prefix`
 compares the normal register selector with exact early exit. A matching host
 dispatch marker is required in B only; confirm device execution separately.
-[`--arm shelf-qsa-wave`](research/shelf_qsa_wave_2026_12_15.md) instead
+`--arm shelf-qsa-wave` instead
 keeps prefix enabled for A and B. Both markers are required, with the
 new first-byte wave aggregation on B only.
-[`--arm qsa-compact`](research/SWIFT_QSA_COMPACT_2026_12_16.md) likewise
+`--arm qsa-compact` likewise
 keeps prefix enabled and measures the compact suffix and DPP scan on B.
 Do not combine these contrasts.
-The [Swift QSA phase diagnostic](research/swift_qsa_phases_2026_12_14.md)
+The [Swift QSA phase diagnostic](../tools/profile_swift_qsa.py)
 matches a separate synchronized ROCm capture against this completed suite.
 It also describes the independent scorer parity check and two-build test.
 Never mix profiler timings into this suite.
@@ -75,7 +75,7 @@ python3 tools/bench_swift_long.py "${args[@]}" --dry-run > swift-live-plan.json
 python3 tools/bench_swift_long.py "${args[@]}" --require-plan swift-live-plan.json
 ```
 
-Use the [source/route inventory](research/SWIFT_ROUTE_INVENTORY.md) for
+Use the [source/route inventory](../tools/swift_route_inventory.py) for
 the list of fixed-placement and standalone-only contrasts. Wide QSA masks
 deliberately remain standalone: the 2K short controls cannot exercise the
 same 131K+ selector. No arm is a default promotion.

@@ -9,7 +9,7 @@ made to historical benchmarks, model files, the server or launch defaults.
 ## Run
 
 For the pinned in-place Swift T1/T3 **Q6_K, MTP and QSA replay arms**, use the
-[new route-checked recipes](research/SWIFT_DECODE_WIRING_AND_REUSE_2026_12_16.md),
+new route-checked recipes,
 not the older packed-expert/Q4_0 command below.
 
 
@@ -159,7 +159,7 @@ standalone harness only checks the sampled exact-logit window; use the
 [stability harness](SWIFT_NATIVE_STABILITY.md) for separate acceptance evidence.
 
 
-See the [route inventory](research/SWIFT_ROUTE_INVENTORY.md) for the
+See the [route inventory](../tools/swift_route_inventory.py) for the
 R27 additions and their scope: `mtp-attn-live-chunks`, `qsa-wide-masks`,
 `pf-shared-pfg`, `pf-shared-pfg-padded`, `h11p-iq3-scale-reuse`,
 `mtp-q4-packed-ids`, `gdn-gram-gate`, and `gdn-conv-bundle-norm`.
@@ -184,16 +184,16 @@ controlled environment settings. Use the same binary containing the relevant por
 | T1-3 | `commit-batch`, `mtp-copy`, `wait`, `hits`, `one-token`, `early-ple` | one switch 0→1 each, except early PLE 1→2 |
 | T1-4 | `shared`, `mixer`, `hc` | SH_STREAM 0→1, SIDE_MIXER 0→2, QFUSE_HC 0→1 |
 | T1-5 | `resident-router` | Swift 256×8 rank 7/8 swaps with margin 0.125; both sides use `--pcie-frac 0`, and B must log the actual dispatch |
-| T1-6 | [`nibble-layer`](research/STRATA_SWIFT_GFX1101_NIBBLE_MIRROR.md) | Pass `--nibble-layer 0..39` and use the optional gfx1101 build. B adds a single checked mirror; compare total throughput and reduced cache headroom. |
+| T1-6 | `nibble-layer` | Pass `--nibble-layer 0..39` and use the optional gfx1101 build. B adds a single checked mirror; compare total throughput and reduced cache headroom. |
 | T2 | `dense-fusion`, `autosam` | projection fusion or AutoSAM 0→1; suffix min 4 on both AutoSAM arms; use repeated code and inspect suffix drafts |
 | T2 | `q4-head`, `q4-packed` | native → generic Q4_0 head; **separately** generic Q4_0 → packed Wave32 with `--mtp-q4 head` on both (requires MTP Q4 build) |
 | T2-4 | `topk-mid`, `topk-mass` | Fixed K=6 or mass 0.92 on Swift middle layers, only on the partial-residency device-hit plan; both arms use `--pcie-frac 0` |
 | T2-5 | `kv-hot`, `kv-cold-q4` | First compare INT8 CLOCK → 8192 recent + 16 sink cells; separately compare INT8 → Q4_64 cold prompt pages with the same hot policy. Use a longer prompt and an explicit streaming window, e.g. `--max-context 131072 --kv-resident 32768` |
-| Shelf/RDNA3 | [`shelf-qsa-wave`](research/shelf_qsa_wave_2026_12_15.md) | Prefix selector on both sides; B alone aggregates three first-byte bins per wave on gfx1101 |
-| Shelf/RDNA3 | [`shelf-qsa-dense`](research/shelf_rdna3_port_2026_12_15.md) | Keep IDs identical; skip scoring full all-visible prefill batches on gfx1101 |
-| Shelf/RDNA3 | [`shelf-ngram`](research/shelf_rdna3_port_2026_12_15.md) | Standard trigram lookup → fixed 2/4-gram index; same verifier |
-| Shelf/RDNA3 | [`shelf-periodic`](research/shelf_rdna3_port_2026_12_15.md) | One witnessed period → bounded repetition; same verifier capacity |
-| T3-2 | [`lt-warm`](research/SWIFT_HIPBLASLT_WARM.md) | `--lt-tuning` calibrated on gfx1101, same file on both sides; lazy → pre-resolved Lt descriptors |
+| Shelf/RDNA3 | `shelf-qsa-wave` | Prefix selector on both sides; B alone aggregates three first-byte bins per wave on gfx1101 |
+| Shelf/RDNA3 | `shelf-qsa-dense` | Keep IDs identical; skip scoring full all-visible prefill batches on gfx1101 |
+| Shelf/RDNA3 | `shelf-ngram` | Standard trigram lookup → fixed 2/4-gram index; same verifier |
+| Shelf/RDNA3 | `shelf-periodic` | One witnessed period → bounded repetition; same verifier capacity |
+| T3-2 | `lt-warm` | `--lt-tuning` calibrated on gfx1101, same file on both sides; lazy → pre-resolved Lt descriptors |
 | T3-2 | `compute-profile` | Supply `--compute-card cardN` explicitly; only B temporarily applies the driver's COMPUTE mode and the runner verifies restoration |
 | T4-1 | `q6k`, `q6k-v2`, `kquant-all` | Q6_K switch, V2 with Q6_K enabled, or KQ_ALL **unset**→1 with Q6_K enabled |
 | T4-2/3 | `swiglu`, `dpp` | fused shared SwiGLU or attention DPP 0→1 |

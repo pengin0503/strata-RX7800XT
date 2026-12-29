@@ -164,7 +164,7 @@ python3 tools/rocm_measured_roofline.py --trace timeline.json --counters counter
   --calibration calibration.json --target-tok-s 260
 ```
 
-Use [the measured-window schema](SWIFT_MEASURED_CAMPAIGN_2026_12_14.md#phase-4-measured-roofline-not-static-peak-estimates).
+Use [the measured-window schema](../../tools/rocm_measured_roofline.py).
 For target inversion require calibration `agent` equal to trace agent and
 matching non-empty `clock_profile` in counters and calibration. Supply
 exactly one of `committed_tokens` or `fresh_prefill_tokens` for the

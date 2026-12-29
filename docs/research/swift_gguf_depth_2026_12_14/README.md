@@ -46,7 +46,7 @@ wは行列内の論理wave番号0..255、lはlane 0..31、jは0..3。各群番�
 
 例えばgu16はt, t+32の和とt+16, t+48の和を先に作り、これらを加えてから8,4,2,1で縮約する。d16は別出力4行、d8は2行で、別の行を一緒に加算しない。物理的なCTAの連続番号がそのままwとは限らない。gu16では同じwaveがgateとupを別々に持つ。[既存の縮約](../../../engine/src/kernels/cuda/iq_kernels_rowdot.cuh#L469-L571)を維持し、downでも活性化を並べ替えない。
 
-[QUICK](https://arxiv.org/abs/2402.10076)のような事前インターリーブ自体は既知。[Braid8](../swift_deep_device_2026_12_14/README.md)が調整するLDS上の格子ID配置は使わない。ここで試す差は、**4群の9 bit索引・奇数符号・d共有を局所和の木に合わせ、既存110 B/ブロックに収めたままロードをまとめる**点。量子化境界を動かす第2集Q06/Q09、4 bitに広げる[鏡像](../STRATA_SWIFT_GFX1101_NIBBLE_MIRROR.md)、HCのSixRail、出力headのQuarterDot、索引採点のCutlineとは別で、推定利得は足さない。世界初という主張はしない。
+[QUICK](https://arxiv.org/abs/2402.10076)のような事前インターリーブ自体は既知。[Braid8](../swift_deep_device_2026_12_14/README.md)が調整するLDS上の格子ID配置は使わない。ここで試す差は、**4群の9 bit索引・奇数符号・d共有を局所和の木に合わせ、既存110 B/ブロックに収めたままロードをまとめる**点。量子化境界を動かす第2集Q06/Q09、4 bitに広げる鏡像、HCのSixRail、出力headのQuarterDot、索引採点のCutlineとは別で、推定利得は足さない。世界初という主張はしない。
 
 ## 3. 再現できたこと、逆効果の条件
 

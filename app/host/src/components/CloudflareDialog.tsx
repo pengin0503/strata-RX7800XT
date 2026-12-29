@@ -7,6 +7,10 @@ import { api } from '../lib/client';
 import { useImeKeys } from '../lib/ime-keys';
 import { setCloudflare, useStore } from '../lib/store';
 import type { TunnelState } from '../lib/types';
+import { guiFailureText } from '../lib/plain-errors';
+
+const TUNNEL_FAILURE_FALLBACK = 'Check your internet connection, then retry.';
+const tunnelFailureText = (raw: unknown) => guiFailureText(raw, tr(TUNNEL_FAILURE_FALLBACK));
 export function CloudflareDialog({ open, onClose, onCreateKey }: {
     open: boolean;
     onClose: () => void;
@@ -137,6 +141,8 @@ export function CloudflareDialog({ open, onClose, onCreateKey }: {
     const titles = ['Choose your address', installed ? 'Connector ready' : 'Preparing your connector', 'Protect your connection', ...(mode === 'domain' ? ['Set up your domain'] : []), 'Ready to connect'];
     const otherOwn = other?.own ?? [];
     const otherOthers = other?.others ?? [];
+    const rawFailure = error || tunnel?.error || '';
+    const plainFailure = rawFailure ? tunnelFailureText(rawFailure) : '';
     return <Dialog open={open} title={tr("Connect with Cloudflare")} onClose={dismiss} actions={<>
     {tr(active ? <><Btn onClick={dismiss}>{tr("Done")}</Btn><Btn disabled={pending || tunnel?.status === 'stopping'} onClick={() => void stop()}>{tr(tunnel?.status === 'stopping' ? 'Stopping…' : 'Stop tunnel')}</Btn></> : <><Btn disabled={pending} onClick={back}>{tr(step ? 'Back' : 'Cancel')}</Btn>{tr(step === last ? <Btn variant="primary" disabled={pending || !installed || (mode === 'domain' && (!hostname.trim() || !token.trim()))} onClick={() => void connect()}>{tr(pending ? 'Connecting…' : (error || tunnel?.error) ? 'Try again' : mode === 'quick' ? 'Create temporary URL' : 'Connect domain')}</Btn> : <Btn variant="primary" disabled={pending || !canContinue} onClick={next}>{tr("Continue")}<Icon name="chevron" className="wizard-next" size={14}/></Btn>)}</>)}
   </>}>
@@ -158,7 +164,7 @@ export function CloudflareDialog({ open, onClose, onCreateKey }: {
         {tr(mode === 'domain' && step === 3 ? <><p className="small muted">{tr("Create a tunnel in your ")}<a href="https://dash.cloudflare.com/" target="_blank" rel="noreferrer">{tr("Cloudflare dashboard \u2197")}</a>{tr(". Copy the token from its connector setup.")}</p><label className="input-field"><span>{tr("Tunnel token")}</span><input type="password" className="st-input" autoComplete="off" spellCheck={false} value={token} {...ime.events} onKeyDown={guardImeKeyDown} onChange={e => setToken(e.target.value)} placeholder={tr("Paste only the token after --token")}/></label><label className="input-field"><span>{tr("Your hostname")}</span><input className="st-input" autoComplete="off" spellCheck={false} value={hostname} {...ime.events} onKeyDown={guardImeKeyDown} onChange={e => setHostname(e.target.value)} placeholder={tr("ai.example.com")}/></label><div><p className="small muted">{tr("Add a published application route for this hostname with this service URL:")}</p><div className="install-command"><code>{tunnel?.originUrl ?? 'Loading…'}</code><CopyBtn text={tunnel?.originUrl ?? ''} label="Tunnel service URL" title="Copy tunnel service URL" disabled={!tunnel?.originUrl}/></div></div><p className="xs muted">{tr("The token is used for this connection only and is not saved.")}</p></> : null)}
         {tr(step === last ? <><p className="small muted">{tr(mode === 'quick' ? 'Cloudflare will create your address when you connect.' : 'Start the connector for the domain you configured.')}</p><dl className="tunnel-review"><div><dt>{tr("Address")}</dt><dd>{tr(mode === 'quick' ? 'Free temporary URL' : hostname)}</dd></div><div><dt>{tr("Connector")}</dt><dd><Icon name="check" size={14}/>{tr(tunnel?.connector?.version ? "Installed · cloudflared {0}" : "Installed", tunnel?.connector?.version ? [tunnel.connector.version] : undefined)}</dd></div><div><dt>{tr("Access")}</dt><dd><Icon name="shield" size={14}/>{tr(keyReady ? "API key required" : "No API key: anyone with the link can use it")}</dd></div></dl><p className="small muted">{tr(mode === 'quick' ? 'The address changes each time. Turn off streaming in your client; replies arrive all at once.' : 'Use this hostname and your Strata API key in your client. Streaming is supported.')}</p><p className="xs muted">{tr("Only the inference API is shared. Your computer and Strata must stay on.")}</p></> : null)}
       </section>)}
-      {tr(error || tunnel?.error ? <ErrorNotice message={error || tunnel?.error || 'Connection failed'} next={tr("Check your internet connection, then retry.")}/> : null)}
+      {tr(rawFailure ? <ErrorNotice message={plainFailure} detail={plainFailure !== rawFailure ? rawFailure : undefined} next={tr(TUNNEL_FAILURE_FALLBACK)}/> : null)}
     </div>
   </Dialog>;
 }

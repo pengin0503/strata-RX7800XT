@@ -671,6 +671,8 @@ int main(int argc, char** argv) {
         staging_copy_threads_from_env(std::getenv("STRATA_KFD_STAGING_COPY_THREADS"));
     const auto staging_slot_bytes =
         sdma_staging_slot_bytes_from_env(std::getenv("STRATA_KFD_SDMA_SLOT_MIB"));
+    const auto repack_stream_slot_bytes =
+        repack_stream_slot_bytes_from_env(std::getenv("STRATA_KFD_REPACK_STREAM_MIB"));
     const bool zero_init = !skip_zero_alloc_enabled(std::getenv("STRATA_KFD_SKIP_ZERO_ALLOC"));
     bool disable_head_screen = false;
     int32_t hs_hot         = 16;
@@ -831,6 +833,7 @@ int main(int argc, char** argv) {
     (void)hsaco_dir; (void)prompt;
     (void)staging_copy_threads;
     (void)staging_slot_bytes;
+    (void)repack_stream_slot_bytes;
     std::cerr << "[SKIP] Built without Linux KFD ioctl headers (CPU-only CI build)\n";
     return 0;
 #else
@@ -870,6 +873,16 @@ int main(int argc, char** argv) {
     if (*staging_slot_bytes != SdmaDoubleBufferPlan::kSlotBytes) {
         std::cout << "[KFD STAGING] slot=" << (*staging_slot_bytes >> 20)
                   << " MiB x2 (default 16 MiB x2)\n";
+    }
+    if (!repack_stream_slot_bytes) {
+        std::cerr << "[FAIL] STRATA_KFD_REPACK_STREAM_MIB must be a power of two in ["
+                  << (kMinRepackStreamSlotBytes >> 20) << ", "
+                  << (kMaxRepackStreamSlotBytes >> 20) << "]\n";
+        return 1;
+    }
+    if (stream_repack && *repack_stream_slot_bytes != kRepackStreamSlotBytes) {
+        std::cout << "[KFD STREAM REPACK] slot=" << (*repack_stream_slot_bytes >> 20)
+                  << " MiB x2 (default 32 MiB x2)\n";
     }
 
     const auto park_mib = chat_park_mib(serve_mode ? std::getenv("STRATA_KFD_CHAT_CACHE_MIB") : nullptr);
@@ -1485,7 +1498,7 @@ int main(int argc, char** argv) {
     if (stream_repack) {
         auto sib = drv.alloc_buffer(MemoryDomain::GttCoherent, 256u << 10, true,
                                     abi::kGpuPageSize, true, zero_init);
-        auto stmp = drv.alloc_buffer(MemoryDomain::VramData, kRepackStreamBytes,
+        auto stmp = drv.alloc_buffer(MemoryDomain::VramData, 2ull * *repack_stream_slot_bytes,
                                      direct_vram_load, abi::kGpuPageSize, false,
                                      direct_vram_load ? false : zero_init);
         auto sfence = drv.alloc_buffer(MemoryDomain::GttCoherent, abi::kGpuPageSize, true,
@@ -1535,8 +1548,9 @@ int main(int argc, char** argv) {
         const uint64_t row_bytes = bytes / static_cast<uint64_t>(N);
         const uint64_t stride = src_stride ? src_stride : row_bytes;
         if (stride < row_bytes) return false;
+        const uint64_t stream_slot_bytes = *repack_stream_slot_bytes;
         const uint32_t batch = repack_batch_rows_cap(bytes, static_cast<uint32_t>(N),
-                                                     kRepackStreamSlotBytes);
+                                                     stream_slot_bytes);
         if (!batch || (batch & 15u)) return false;
         for (int32_t row = 0; row < N; row += static_cast<int32_t>(batch)) {
             const int32_t rows = std::min<int32_t>(static_cast<int32_t>(batch), N - row);
@@ -1545,12 +1559,12 @@ int main(int argc, char** argv) {
             stream_next_slot ^= 1u;
             if (!stream_wait_slot(s)) return false;
             const uint64_t tmp_va = stream_tmp.gpu_va +
-                static_cast<uint64_t>(s) * kRepackStreamSlotBytes;
+                static_cast<uint64_t>(s) * stream_slot_bytes;
             const uint64_t nbytes = static_cast<uint64_t>(rows) * row_bytes;
             const uint8_t* chunk_src = src + static_cast<uint64_t>(row) * stride;
             if (direct_vram_load) {
                 auto* slot_host = static_cast<uint8_t*>(stream_tmp.host_ptr) +
-                    static_cast<uint64_t>(s) * kRepackStreamSlotBytes;
+                    static_cast<uint64_t>(s) * stream_slot_bytes;
                 if (stride == row_bytes) {
                     std::memcpy(slot_host, chunk_src, static_cast<size_t>(nbytes));
                 } else {
@@ -2089,7 +2103,7 @@ int main(int argc, char** argv) {
         drv.free_buffer(stream_tmp);
         drv.free_buffer(stream_fence);
         std::cout << "[KFD STREAM REPACK] target+drafter upload+Tile-SOA via "
-                  << (kRepackStreamBytes >> 20) << " MiB double-buffer complete in "
+                  << (2ull * *repack_stream_slot_bytes >> 20) << " MiB double-buffer complete in "
                   << std::chrono::duration<double, std::milli>(stream_end - stream_start).count()
                   << " ms (chunks=" << stream_chunks << ")\n";
         if (direct_vram_load) {

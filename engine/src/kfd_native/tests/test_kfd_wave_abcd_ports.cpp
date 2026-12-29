@@ -4477,6 +4477,39 @@ void test_sdma_staging_slot_config() {
     KFD_CHECK(huge.max_chunk_bytes() == SdmaDoubleBufferPlan::kSdmaMaxCopy);
 }
 
+void test_repack_stream_slot_config() {
+    KFD_CHECK(repack_stream_slot_bytes_from_env(nullptr) == kRepackStreamSlotBytes);
+    KFD_CHECK(repack_stream_slot_bytes_from_env("") == kRepackStreamSlotBytes);
+    const uint64_t rows = 256000ull;
+    const uint64_t row_bytes = 210ull;
+    const uint64_t bytes = rows * row_bytes;
+    for (uint64_t mib : {8ull, 16ull, 32ull, 64ull, 128ull}) {
+        const auto parsed = repack_stream_slot_bytes_from_env(std::to_string(mib).c_str());
+        KFD_CHECK(parsed && *parsed == (mib << 20));
+        const uint32_t batch = repack_batch_rows_cap(bytes, static_cast<uint32_t>(rows), *parsed);
+        KFD_CHECK(batch >= 16u && (batch % 16u) == 0u && batch <= rows);
+        KFD_CHECK(static_cast<uint64_t>(batch) * row_bytes <= *parsed);
+        if (batch < rows) {
+            KFD_CHECK((static_cast<uint64_t>(batch) + 16ull) * row_bytes > *parsed);
+        }
+        const uint32_t chunks = repack_chunk_count(bytes, static_cast<uint32_t>(rows), *parsed);
+        KFD_CHECK(chunks == (rows + batch - 1ull) / batch);
+        KFD_CHECK(chunks >= 1u);
+        uint64_t covered = 0ull;
+        for (uint32_t c = 0u; c < chunks; ++c) {
+            const uint32_t chunk_rows = static_cast<uint32_t>(
+                std::min<uint64_t>(batch, rows - static_cast<uint64_t>(c) * batch));
+            KFD_CHECK((chunk_rows % 16u) == 0u);
+            KFD_CHECK(static_cast<uint64_t>(chunk_rows) * row_bytes <= *parsed);
+            covered += chunk_rows;
+        }
+        KFD_CHECK(covered == rows);
+    }
+    for (const char* bad : {"0", "4", "256", "12", "abc", "8x", " 32", "32 "}) {
+        KFD_CHECK(!repack_stream_slot_bytes_from_env(bad));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4530,6 +4563,7 @@ int main() {
     test_staging_stream_copy();
     test_staging_copy_threads();
     test_sdma_staging_slot_config();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (50/50, 0 HIP, 0 ROCr)\n";
+    test_repack_stream_slot_config();
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (51/51, 0 HIP, 0 ROCr)\n";
     return 0;
 }

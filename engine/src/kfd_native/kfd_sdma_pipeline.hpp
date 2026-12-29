@@ -34,6 +34,29 @@ inline constexpr uint64_t kRepackBytes = 128ull << 20;
 inline constexpr uint64_t kRepackStreamSlotBytes = 32ull << 20;
 inline constexpr uint64_t kRepackStreamBytes = 2ull * kRepackStreamSlotBytes;
 
+// Default-OFF load-time experiment: override the per-slot streaming repack
+// slice size. Larger slices cut repack dispatches/waits; smaller slices keep
+// upload and repack overlap finer. Unset or empty keeps 2 x 32 MiB.
+inline constexpr uint64_t kMinRepackStreamSlotBytes = 8ull << 20;
+inline constexpr uint64_t kMaxRepackStreamSlotBytes = 128ull << 20;
+
+[[nodiscard]] inline std::optional<uint64_t> repack_stream_slot_bytes_from_env(
+    const char* setting) noexcept {
+    if (setting == nullptr || setting[0] == '\0') return kRepackStreamSlotBytes;
+    const std::string_view text(setting);
+    uint64_t mib = 0ull;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), mib);
+    if (ec != std::errc{} || end != text.data() + text.size() || mib == 0ull ||
+        (mib & (mib - 1ull)) != 0ull) {
+        return std::nullopt;
+    }
+    const uint64_t bytes = mib << 20;
+    if (bytes < kMinRepackStreamSlotBytes || bytes > kMaxRepackStreamSlotBytes) {
+        return std::nullopt;
+    }
+    return bytes;
+}
+
 [[nodiscard]] inline bool repack_stream_enabled(const char* setting) noexcept {
     return setting != nullptr && std::string_view(setting) == "1";
 }

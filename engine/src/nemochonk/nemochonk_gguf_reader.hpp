@@ -56,7 +56,8 @@ struct GgufReaderLimits {
   uint64_t max_tensors = 65536ULL;
   uint64_t max_string_bytes = 4ULL * 1024ULL * 1024ULL;
   uint64_t max_array_elements = 1000000ULL;
-  uint64_t max_total_kv_bytes = 64ULL * 1024ULL * 1024ULL;
+  // Includes in-memory GgufValue objects for 1.3M Nano tokenizer entries.
+  uint64_t max_total_kv_bytes = 128ULL * 1024ULL * 1024ULL;
   uint32_t max_array_depth = kGgufMaxArrayDepth;
   bool strict_tensor_bounds = true;
   bool strict_tensor_alignment = true;
@@ -459,13 +460,11 @@ class BoundedFileCursor {
 
 class GgufReader {
  public:
-  GgufReader() { register_default_ggml_types(); }
+  GgufReader() = default;
 
   // Runtime registration of future or custom GGML type IDs -> QuantCodecRegistry codec name.
   bool register_ggml_type_mapping(uint32_t type_id, std::string codec_name) {
-    if (codec_name.empty()) return false;
-    ggml_type_map_[type_id] = std::move(codec_name);
-    return true;
+    return ggml_type_map_.register_type_id(type_id, std::move(codec_name));
   }
 
   // Convenience helper to register both a new QuantFormatSpec and its GGML type ID mapping.
@@ -475,9 +474,7 @@ class GgufReader {
   }
 
   std::optional<std::string> resolve_ggml_type_name(uint32_t type_id) const {
-    auto it = ggml_type_map_.find(type_id);
-    if (it == ggml_type_map_.end()) return std::nullopt;
-    return it->second;
+    return ggml_type_map_.resolve(type_id);
   }
 
   std::optional<QuantFormatSpec> resolve_quant_codec(uint32_t type_id) const {
@@ -653,10 +650,15 @@ class GgufReader {
         t.byte_size = 0ULL;
       } else {
         t.codec_name = *mapped_codec;
-        if (!compute_tensor_byte_size(t.num_elements, t.codec_name, t.byte_size,
-                                      t.reasoning_quality_warning, err)) {
+        const TensorExtent extent{t.name, t.codec_name, t.dims};
+        const auto validated = detail::validate_tensor_extent_impl(
+            extent, codec_registry_, 0, /*check_payload_bounds=*/false, /*gguf=*/true);
+        if (!validated.valid) {
+          if (err) *err = validated.error;
           return false;
         }
+        t.byte_size = validated.expected_min_bytes;
+        t.reasoning_quality_warning = validated.reasoning_quality_warning;
       }
 
       t.tier = classify_gguf_tensor_tier(t.name);
@@ -874,25 +876,6 @@ class GgufReader {
   }
 
  private:
-  void register_default_ggml_types() {
-    // Matches GgufTypeMapper in nemochonk_checkpoint_loader.hpp for full consistency.
-    ggml_type_map_[0] = "F32";
-    ggml_type_map_[1] = "FP16";
-    ggml_type_map_[8] = "Q8_0";
-    ggml_type_map_[12] = "Q4_K_M";
-    ggml_type_map_[17] = "IQ2_XXS";
-    ggml_type_map_[18] = "IQ2_XS";
-    ggml_type_map_[19] = "IQ3_XXS";
-    ggml_type_map_[21] = "IQ3_S";
-    ggml_type_map_[22] = "IQ2_S";
-    ggml_type_map_[23] = "IQ3_XS";
-    ggml_type_map_[24] = "IQ3_M";
-    ggml_type_map_[25] = "IQ2_M";
-    ggml_type_map_[30] = "BF16";
-    ggml_type_map_[39] = "MXFP4";
-    ggml_type_map_[40] = "MXFP8";
-  }
-
   void reset_parsed_state() {
     parsed_ = false;
     file_.close();
@@ -908,46 +891,8 @@ class GgufReader {
     tensor_index_.clear();
   }
 
-  bool compute_tensor_byte_size(uint64_t num_elements,
-                                std::string_view codec_name,
-                                uint64_t& out_bytes,
-                                bool& out_reasoning_warning,
-                                std::string* err) const {
-    out_bytes = 0ULL;
-    out_reasoning_warning = false;
-
-    if (auto prim = primitive_dtype_bytes(codec_name)) {
-      bool ovf = false;
-      const uint64_t total = checked_mul_u64(num_elements, *prim, &ovf);
-      if (ovf) {
-        if (err) *err = "primitive tensor byte size overflow for codec: " + std::string(codec_name);
-        return false;
-      }
-      out_bytes = total;
-      return true;
-    }
-
-    const std::string_view lookup_name = (codec_name == "F16") ? std::string_view("FP16") : codec_name;
-    auto spec = codec_registry_.find(lookup_name);
-    if (!spec) {
-      if (err) *err = "unknown quantization codec in QuantCodecRegistry: " + std::string(codec_name);
-      return false;
-    }
-    out_reasoning_warning = !spec->reasoning_quality_safe;
-    QuantFormatSpec unaligned_spec = *spec;
-    unaligned_spec.alignment_bytes = 1;
-    bool ovf = false;
-    const uint64_t total = packed_weight_bytes(num_elements, unaligned_spec, &ovf);
-    if (ovf) {
-      if (err) *err = "packed tensor byte size overflow for codec: " + std::string(codec_name);
-      return false;
-    }
-    out_bytes = total;
-    return true;
-  }
-
   QuantCodecRegistry codec_registry_;
-  std::unordered_map<uint32_t, std::string> ggml_type_map_;
+  GgufTypeMapper ggml_type_map_;
 
   bool parsed_ = false;
   std::string path_;

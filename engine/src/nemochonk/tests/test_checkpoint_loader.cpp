@@ -326,12 +326,12 @@ void test_gguf_validation_future_codecs_and_moe_placement() {
     add_kv_u32("nemochonk.expert_count", kMoeNumRoutedExperts);
     add_kv_u32("nemochonk.expert_used_count", kMoeTopK);
 
-    // Tensor 0: trunk weight in Q4_K_M (ggml_type_id=12), shape [256, 4] = 1024 elems -> 621B min
+    // Tensor 0: trunk weight in Q4_K (ggml_type_id=12), shape [256, 4] = 1024 elems -> 576 bytes
     write_gguf_str(buf, "blk.0.attn_q.weight");
     write_le_u32(buf, 2U);
     write_le_u64(buf, 256ULL);
     write_le_u64(buf, 4ULL);
-    write_le_u32(buf, 12U); // Q4_K_M
+    write_le_u32(buf, 12U); // Q4_K
     write_le_u64(buf, 0ULL);
 
     // Tensor 1: late MoE expert weight at sublayer 67 in FutureTernary_1_58b (id=250), shape [64, 8]
@@ -361,16 +361,29 @@ void test_gguf_validation_future_codecs_and_moe_placement() {
   const auto vres = validate_gguf_metadata(parsed, reg, mapper);
   CHECK(vres.valid);
   CHECK(vres.validated_tensors == 2U);
+  CHECK(vres.total_tensor_bytes == 576U + 118U);
   CHECK(vres.placement_plan.valid);
   CHECK(vres.placement_plan.moe_sublayers_covered == 28U);
   CHECK(!vres.reasoning_quality_warning);
 
   // Verify IQ2_XXS triggers reasoning_quality_warning
   GgufMetadata warn_meta = parsed;
-  warn_meta.tensors[1].ggml_type_id = 17U; // IQ2_XXS
+  warn_meta.tensors[1].ggml_type_id = 16U; // IQ2_XXS
+  warn_meta.tensors[1].dims = {256, 2};
   const auto wres = validate_gguf_metadata(warn_meta, reg, mapper);
   CHECK(wres.valid);
   CHECK(wres.reasoning_quality_warning);
+  CHECK(wres.total_tensor_bytes == 576U + 132U);
+
+  auto exact = parsed;
+  exact.tensors[1].ggml_type_id = 18U;
+  exact.tensors[1].dims = {256, 32};
+  exact.tensor_data_size = 1024U + 3136U;
+  CHECK(validate_gguf_metadata(exact, reg).valid);
+  --exact.tensor_data_size;
+  CHECK(!validate_gguf_metadata(exact, reg).valid);
+  exact.tensors[1].dims = {128, 2};
+  CHECK(!validate_gguf_metadata(exact, reg).valid);
 
   // Wrong architecture rejected
   GgufMetadata bad_arch = parsed;

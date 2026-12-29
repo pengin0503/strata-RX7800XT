@@ -377,10 +377,13 @@ inline std::optional<uint64_t> primitive_dtype_bytes(std::string_view dtype) {
   return std::nullopt;
 }
 
-inline TensorValidationResult validate_tensor_extent(const TensorExtent& t,
-                                                     const QuantCodecRegistry& reg,
-                                                     uint64_t payload_size_bytes,
-                                                     bool check_payload_bounds = false) {
+namespace detail {
+
+inline TensorValidationResult validate_tensor_extent_impl(const TensorExtent& t,
+                                                         const QuantCodecRegistry& reg,
+                                                         uint64_t payload_size_bytes,
+                                                         bool check_payload_bounds,
+                                                         bool gguf) {
   TensorValidationResult res{};
   if (t.name.empty()) {
     res.error = "tensor has empty name";
@@ -389,6 +392,11 @@ inline TensorValidationResult validate_tensor_extent(const TensorExtent& t,
   if (!checked_tensor_num_elements(t.shape, res.num_elements)) {
     res.overflow_detected = true;
     res.error = "tensor shape element product overflow for " + t.name;
+    return res;
+  }
+
+  if (gguf && (t.shape.empty() || res.num_elements == 0)) {
+    res.error = "empty GGUF tensor shape for " + t.name;
     return res;
   }
 
@@ -412,10 +420,31 @@ inline TensorValidationResult validate_tensor_extent(const TensorExtent& t,
     res.resolved_codec = spec->name;
     res.reasoning_quality_warning = !spec->reasoning_quality_safe;
 
-    QuantFormatSpec unaligned_spec = *spec;
-    unaligned_spec.alignment_bytes = 1;
-    res.expected_min_bytes = packed_weight_bytes(res.num_elements, unaligned_spec, &ovf);
-    res.expected_aligned_bytes = packed_weight_bytes(res.num_elements, *spec, &ovf);
+    // Look up by resolved name so custom IDs aliased to a standard type
+    // also validate with the exact physical layout.
+    const GgmlBlockLayout* wire = nullptr;
+    if (gguf) {
+      for (const auto& layout : kGgmlBlockLayouts) {
+        if (layout.name == t.dtype_or_codec) {
+          wire = &layout;
+          break;
+        }
+      }
+    }
+    if (wire) {
+      const auto bytes = ggml_tensor_bytes(wire->id, t.shape.front(), res.num_elements);
+      if (!bytes) {
+        res.error = "invalid GGML row width or byte count for " + t.name;
+        return res;
+      }
+      res.expected_min_bytes = *bytes;
+      res.expected_aligned_bytes = *bytes;
+    } else {
+      QuantFormatSpec unaligned_spec = *spec;
+      unaligned_spec.alignment_bytes = 1;
+      res.expected_min_bytes = packed_weight_bytes(res.num_elements, unaligned_spec, &ovf);
+      res.expected_aligned_bytes = packed_weight_bytes(res.num_elements, *spec, &ovf);
+    }
     if (ovf) {
       res.overflow_detected = true;
       res.error = "packed tensor byte size overflow for " + t.name;
@@ -444,6 +473,15 @@ inline TensorValidationResult validate_tensor_extent(const TensorExtent& t,
 
   res.valid = true;
   return res;
+}
+
+} // namespace detail
+
+inline TensorValidationResult validate_tensor_extent(const TensorExtent& t,
+                                                     const QuantCodecRegistry& reg,
+                                                     uint64_t payload_size_bytes,
+                                                     bool check_payload_bounds = false) {
+  return detail::validate_tensor_extent_impl(t, reg, payload_size_bytes, check_payload_bounds, false);
 }
 
 // ============================================================================
@@ -1256,21 +1294,7 @@ class GgufTypeMapper {
 
  private:
   void register_defaults() {
-    id_to_codec_[0] = "F32";
-    id_to_codec_[1] = "FP16";
-    id_to_codec_[8] = "Q8_0";
-    id_to_codec_[12] = "Q4_K_M";
-    id_to_codec_[17] = "IQ2_XXS";
-    id_to_codec_[18] = "IQ2_XS";
-    id_to_codec_[19] = "IQ3_XXS";
-    id_to_codec_[21] = "IQ3_S";
-    id_to_codec_[22] = "IQ2_S";
-    id_to_codec_[23] = "IQ3_XS";
-    id_to_codec_[24] = "IQ3_M";
-    id_to_codec_[25] = "IQ2_M";
-    id_to_codec_[30] = "BF16";
-    id_to_codec_[39] = "MXFP4";
-    id_to_codec_[40] = "MXFP8";
+    for (const auto& layout : kGgmlBlockLayouts) id_to_codec_[layout.id] = layout.name;
   }
 
   std::unordered_map<uint32_t, std::string> id_to_codec_;
@@ -1458,7 +1482,7 @@ inline GgufValidationResult validate_gguf_metadata(
     ext.data_size = t.declared_bytes;
 
     const TensorValidationResult tv =
-        validate_tensor_extent(ext, reg, meta.tensor_data_size, /*check_payload_bounds=*/true);
+        detail::validate_tensor_extent_impl(ext, reg, meta.tensor_data_size, true, /*gguf=*/true);
     if (!tv.valid) {
       res.errors.push_back(tv.error);
       continue;

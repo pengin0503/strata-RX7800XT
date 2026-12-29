@@ -241,17 +241,17 @@ std::vector<SyntheticKv> build_standard_95b_kvs(std::string quantized_by) {
 }
 
 // ============================================================================
-// Test 1: Mixed IQ3_M / IQ3_XS / IQ3_XXS 95B GGUF (ox-ox) -> 0-SSD Feasible,
+// Test 1: Mixed IQ3_S / IQ3_XXS 95B GGUF (ox-ox) -> 0-SSD Feasible,
 //         All 28 MoE Sublayers Mapped (Including All 18 Late Blocks Past 27)
 // ============================================================================
 
 void test_mixed_iq3_95b_zero_ssd_and_late_moe_mapping(const ScopedTempDir& dir) {
   const std::string path = dir.file("nemochonk_95b_oxox_iq3_mixed.gguf");
-  // GGML IDs: 12=Q4_K_M, 24=IQ3_M, 23=IQ3_XS, 19=IQ3_XXS
+  // GGML IDs: 12=Q4_K, 21=IQ3_S, 18=IQ3_XXS
   const auto kvs = build_standard_95b_kvs("ox-ox");
   const auto tensors = build_realistic_95b_tensors(
-      /*embd=*/12U, /*trunk=*/24U, /*shared=*/24U,
-      /*routed_gate=*/23U, /*routed_up=*/24U, /*routed_down=*/19U);
+      /*embd=*/12U, /*trunk=*/21U, /*shared=*/21U,
+      /*routed_gate=*/21U, /*routed_up=*/21U, /*routed_down=*/18U);
   write_synthetic_gguf(path, kvs, tensors, /*write_payloads=*/false);
 
   Gguf95bMapper mapper;
@@ -294,7 +294,7 @@ void test_mixed_iq3_95b_zero_ssd_and_late_moe_mapping(const ScopedTempDir& dir) 
   CHECK(!res.reasoning_loop_risk);
   CHECK(!res.uniform_2bit_routed_experts);
   CHECK(res.min_routed_expert_bpw_x1000 == 3060U); // IQ3_XXS
-  CHECK(res.max_routed_expert_bpw_x1000 == 3660U); // IQ3_M
+  CHECK(res.max_routed_expert_bpw_x1000 == 3440U); // IQ3_S
 
   // Exact 0-SSD VRAM + RAM split computed from actual parsed GGUF byte sizes
   CHECK(res.placement.valid);
@@ -320,11 +320,11 @@ void test_mixed_iq3_95b_zero_ssd_and_late_moe_mapping(const ScopedTempDir& dir) 
 
 void test_uniform_iq2_xxs_warning(const ScopedTempDir& dir) {
   const std::string path = dir.file("nemochonk_95b_unsloth_iq2_xxs.gguf");
-  // GGML IDs: 24=IQ3_M trunk, 17=IQ2_XXS routed experts (2.063 bpw <= 2.1)
+  // GGML IDs: 21=IQ3_S trunk, 16=IQ2_XXS routed experts (2.063 bpw <= 2.1)
   const auto kvs = build_standard_95b_kvs("unsloth");
   const auto tensors = build_realistic_95b_tensors(
-      /*embd=*/24U, /*trunk=*/24U, /*shared=*/24U,
-      /*routed_gate=*/17U, /*routed_up=*/17U, /*routed_down=*/17U);
+      /*embd=*/21U, /*trunk=*/21U, /*shared=*/21U,
+      /*routed_gate=*/16U, /*routed_up=*/16U, /*routed_down=*/16U);
   write_synthetic_gguf(path, kvs, tensors, /*write_payloads=*/false);
 
   Gguf95bMapper mapper;

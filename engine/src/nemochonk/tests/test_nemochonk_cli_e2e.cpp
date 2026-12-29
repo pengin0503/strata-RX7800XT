@@ -142,21 +142,6 @@ struct SyntheticTensor {
   std::vector<uint8_t> payload;
 };
 
-uint64_t expected_gguf_tensor_bytes(const GgufReader& reader,
-                                    uint64_t num_elems,
-                                    uint32_t tid) {
-  auto cname = reader.resolve_ggml_type_name(tid);
-  CHECK(cname.has_value());
-  if (!cname) return 0ULL;
-  if (auto prim = primitive_dtype_bytes(*cname)) {
-    return num_elems * (*prim);
-  }
-  auto spec = reader.codec_registry().find(*cname);
-  CHECK(spec.has_value());
-  if (!spec) return 0ULL;
-  return packed_weight_bytes(num_elems, *spec);
-}
-
 void write_synthetic_gguf(const std::string& path,
                           const std::vector<SyntheticKv>& kvs,
                           const std::vector<SyntheticTensor>& tensors,
@@ -204,8 +189,7 @@ void write_synthetic_gguf(const std::string& path,
   ofs.flush();
 }
 
-std::vector<SyntheticTensor> build_synthetic_95b_tensors(const GgufReader& reader,
-                                                         uint32_t trunk_tid,
+std::vector<SyntheticTensor> build_synthetic_95b_tensors(uint32_t trunk_tid,
                                                          uint32_t routed_tid) {
   std::vector<SyntheticTensor> ts;
   ts.reserve(420);
@@ -213,12 +197,14 @@ std::vector<SyntheticTensor> build_synthetic_95b_tensors(const GgufReader& reade
   auto add = [&](std::string name, std::vector<uint64_t> dims, uint32_t tid) {
     uint64_t elems = 1ULL;
     for (uint64_t d : dims) elems *= d;
-    const uint64_t nbytes = expected_gguf_tensor_bytes(reader, elems, tid);
+    const auto nbytes = ggml_tensor_bytes(tid, dims.front(), elems);
+    CHECK(nbytes.has_value());
+    if (!nbytes) return;
     SyntheticTensor t{};
     t.name = std::move(name);
     t.dims = std::move(dims);
     t.ggml_type_id = tid;
-    t.payload.assign(static_cast<size_t>(nbytes), uint8_t{0});
+    t.payload.assign(static_cast<size_t>(*nbytes), uint8_t{0});
     ts.push_back(std::move(t));
   };
 
@@ -722,7 +708,7 @@ void test_strata_manifest_json() {
 void test_gguf_inspection(const std::string& good_gguf_path,
                           const std::string& low_2bit_gguf_path) {
   Gguf95bMapper mapper;
-  const auto good_tensors = build_synthetic_95b_tensors(mapper.reader(), /*IQ3_M=*/24U, /*IQ3_XXS=*/19U);
+  const auto good_tensors = build_synthetic_95b_tensors(/*IQ3_S=*/21U, /*IQ3_XXS=*/18U);
   write_synthetic_gguf(good_gguf_path, build_synthetic_95b_kvs("unsloth"), good_tensors);
 
   const Gguf95bMapResult good_res = mapper.map_and_plan_from_file(good_gguf_path);
@@ -744,7 +730,7 @@ void test_gguf_inspection(const std::string& good_gguf_path,
   CHECK(good_res.placement.zero_ssd_feasible);
   CHECK(good_res.placement.ssd_spill_bytes == 0ULL);
 
-  const auto low_tensors = build_synthetic_95b_tensors(mapper.reader(), /*IQ3_M=*/24U, /*IQ2_XXS=*/17U);
+  const auto low_tensors = build_synthetic_95b_tensors(/*IQ3_S=*/21U, /*IQ2_XXS=*/16U);
   write_synthetic_gguf(low_2bit_gguf_path, build_synthetic_95b_kvs("bartowski"), low_tensors);
 
   Gguf95bMapper mapper2;

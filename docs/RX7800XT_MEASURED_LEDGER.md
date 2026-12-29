@@ -8,6 +8,18 @@
 
 ---
 
+## 2026-12-29 · NemoChonk KFD host verification · GPU UNMEASURED
+
+Baseline `b809dd6`, candidate `67d774a`. [Reproduction, model links, byte estimates and next board check](NEMOCHONK_KFD.md). Original inspector rejected all four real headers on metadata budget. The fixed reader matched 4,192 tensor names, wire types, absolute offsets and sizes in the independent Python reader. Used sparse fixtures containing the first 32 MiB of each GGUF. Only the runs below included selected expert payloads. No complete checkpoint was loaded.
+
+| Distribution | Block | GGML up/down | Max absolute difference across 10 output rows | Combined max absolute difference |
+| --- | ---: | --- | ---: | ---: |
+| ISTA-DASLab GSQ-RCO IQ3_XXS | 4 | IQ2_XS / IQ2_XXS | 1.49012e-07 | 5.96046e-08 |
+| ISTA-DASLab GSQ-RCO IQ3_S | 3 | IQ3_S / IQ3_XXS | 1.78814e-07 | 5.96046e-08 |
+| CreeJee Derisked GSQ-RCO IQ3_S | 12 | MXFP4 / IQ2_S | 1.19209e-07 | 5.96046e-08 |
+
+Host wave reduction vs independent dequantization and FP64 dot products, fixed BF16 input, expert IDs 0–9 and synthetic coefficients. Unsloth UD-IQ3_XXS contains unsupported Q3_K and Q2_K routed projections and is rejected. Both offline targets built. The gfx1101 code object passed the host descriptor checks. Block 4 of GSQ-RCO IQ3_XXS scheduled 6 rows on RX and 4 on RTX. Device execution stopped at missing KFD topology on the Cloud host. No throughput, memory residency, quality, spill or adoption claims.
+
 <a id="hetero-2gpu-20261228"></a>
 
 ## 2026-12-28 — Remote 40-Commit / Citri v3 Silicon Audit, DRM `Writeback` `+512 MiB` Fix, 64 MiB MALL X-Group Swizzle, `Q6_K` LM-Head `NT_STAGGER+LDS`, Spill-Aware `head_screen` Planner, & 38.4K `RotG4` Profile [Linux-ROCm10.2-headless-iGPU-cable]

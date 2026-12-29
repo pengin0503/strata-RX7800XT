@@ -2,6 +2,10 @@
 
 [Single-GPU KFD guide (日本語)](KFD_RX7800XT.md) · [Swift build](#pre-flight-verification-commands-linux-strata) · [Hardware measurements](RX7800XT_MEASURED_LEDGER.md) · [Rejected experiments](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) · [History](#history)
 
+## NemoChonk Nano 95B A7B の KFD 実機照合（2026-12-29）
+
+[配置表と再現手順](NEMOCHONK_KFD.md) に従い、GSQ-RCO IQ3_XXS のブロック 4 で専門家 0 と固定 10 件を確認する。GPU での誤差と処理時間は未測定。次は常駐バッファと本家 ncx の中間値照合、GDP・DSA を含めた全層の接続。
+
 ## 移植設計（2026-12-28・36 は既定 OFF で実装済み／37〜47 は未実装、実機未測定）
 
 **[36〜47 の追加設計](research/RX7800XT_GLIMMER_PORTS_36_47.md)** · [01〜35 の適用条件と実験順](research/RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md) · [全47件の移植元](research/RX7800XT_GLIMMER_EXTERNAL_PORTS.md)

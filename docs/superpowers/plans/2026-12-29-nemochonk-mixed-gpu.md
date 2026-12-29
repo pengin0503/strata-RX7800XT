@@ -24,14 +24,14 @@ No AMD HIP or ROCr runtime. RX caps 15360/15872 MiB, RTX cap 11 GiB, host cap 28
 
 ## 1. GGUF decoding
 
-- [ ] In engine/src/nemochonk/tests/test_gguf_reader.cpp assert type 18 maps to IQ3_XXS and 256 elements consume 98 bytes. Test bad row widths, type 16 and 23, and existing malformed files. Reproduce with the original --inspect-gguf.
-- [ ] Share the exact type table in nemochonk_checkpoint_loader.hpp and nemochonk_gguf_reader.hpp, separate from estimated codec bits. Update tests that encode fictional type identifiers. Run the reader, checkpoint and mapper tests and commit.
+- [x] In engine/src/nemochonk/tests/test_gguf_reader.cpp assert type 18 maps to IQ3_XXS and 256 elements consume 98 bytes. Test bad row widths, type 16 and 23, and existing malformed files. Reproduce with the original --inspect-gguf.
+- [x] Share the exact type table in nemochonk_checkpoint_loader.hpp and nemochonk_gguf_reader.hpp, separate from estimated codec bits. Update tests that encode fictional type identifiers. Run the reader, checkpoint and mapper tests and commit.
 
 ## 2. KFD placement and routing
 
-- [ ] In engine/src/kfd_native/tests/test_nemochonk.cpp exercise missing/duplicate experts, overflow, unequal projection strides, and budgets including a one-byte deficit. Compile with g++ -std=c++23 -Iengine/include and observe failure.
-- [ ] Add kfd_nemochonk.hpp with a placement builder consuming the GGUF directory and byte caps. Store both absolute ranges per expert and its tier. Dispatch Top-10 via the immutable table and restore FP32 rows in router order. Test all-local, all-peer, mixed, duplicate and invalid inputs.
-- [ ] Add a dedicated strata_nemochonk_kfd.cpp and CMake target. Compare per-category totals with terminal/tools/gguf_reader.py on all candidate headers. Report planned bytes separately from measured residency. Commit code and tests.
+- [x] In engine/src/kfd_native/tests/test_nemochonk.cpp exercise missing/duplicate experts, overflow, unequal projection strides, and budgets including a one-byte deficit. Compile with g++ -std=c++23 -Iengine/include and observe failure.
+- [x] Add kfd_nemochonk.hpp with a placement builder consuming the GGUF directory and byte caps. Store both absolute ranges per expert and its tier. Dispatch Top-10 via the immutable table and restore FP32 rows in router order. Test all-local, all-peer, mixed, duplicate and invalid inputs.
+- [x] Add a dedicated strata_nemochonk_kfd.cpp and CMake target. Compare per-category totals with terminal/tools/gguf_reader.py on all candidate headers. Report planned bytes separately from measured residency. Commit code and tests.
 
 ## 3. Device execution and quality
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // Diagnostic only. Run the same expert once on each board against the same input.
 #include "nano_board.hpp"
+#include "kfd_nemochonk.hpp"
 #include "nano_expert.hpp"
 #include "kfd_hsaco_registry.hpp"
 
@@ -19,11 +20,12 @@ using namespace strata::kfd::nano;
 struct Options {
     std::string model, hsaco, cubin;
     uint32_t block{}, expert{};
+    bool top10{};
 };
 
 Options parse(int argc, char** argv) {
     const std::string usage = std::string("Usage: ") + argv[0] +
-        " --model MODEL.gguf --block 3 --expert 0 --hsaco nano_expert.hsaco --cubin nano_expert.cubin";
+        " --model MODEL.gguf --block 3 --expert 0|top10 --hsaco nano_expert.hsaco --cubin nano_expert.cubin";
     if (argc != 11) throw std::runtime_error(usage);
     auto index = [&](std::string_view s, uint32_t limit) {
         uint32_t n{};
@@ -42,7 +44,7 @@ Options parse(int argc, char** argv) {
         else if (key == "--hsaco") { o.hsaco = value; seen |= 2; }
         else if (key == "--cubin") { o.cubin = value; seen |= 4; }
         else if (key == "--block") { o.block = index(value, 40); seen |= 8; }
-        else if (key == "--expert") { o.expert = index(value, 512); seen |= 16; }
+        else if (key == "--expert") { o.top10 = value == "top10"; if (!o.top10) o.expert = index(value, 512); seen |= 16; }
         else throw std::runtime_error(usage);
     }
     if (seen != 31) throw std::runtime_error(usage);
@@ -56,10 +58,7 @@ struct Fixture {
     Output expected;
 };
 
-Fixture load(const Options& o) {
-    strata::nemochonk::GgufReader reader;
-    std::string error;
-    if (!reader.open_and_parse(o.model, &error)) throw std::runtime_error(error);
+Fixture load(const Options& o, const strata::nemochonk::GgufReader& reader) {
     auto projection = [&](bool up) {
         auto name = "blk." + std::to_string(o.block) + (up ? ".ffn_up_exps.weight" : ".ffn_down_exps.weight");
         const auto* t = reader.find_tensor(name);
@@ -136,7 +135,10 @@ Args args(uint64_t weights, uint64_t input, uint64_t output, uint32_t type) {
             reinterpret_cast<float*>(output), type, 0};
 }
 
-Output run_rx(const Fixture& f, const std::string& hsaco) {
+using Batch = std::array<Output,10>;
+using Fixtures = std::array<Fixture,10>;
+
+Batch run_rx(const Fixtures& data, std::span<const unsigned> ranks, const std::string& hsaco) {
     auto driver = checked(KfdDriver::open());
     const auto& t = driver->topology();
     if (t.cu_count() != abi::kGfx1101CuCount)
@@ -147,32 +149,39 @@ Output run_rx(const Fixture& f, const std::string& hsaco) {
     RxResources rx{*driver};
     checked(rx.registry.load_file(*driver, hsaco));
     checked(rx.arena.init(*driver, 4096));
-    const auto up = rx.upload(f.up.data(), f.up.size());
-    const auto down = rx.upload(f.down.data(), f.down.size());
-    const auto input = rx.upload(f.input.data(), sizeof(Input));
-    const auto hidden = rx.upload(poison<Hidden>().data(), sizeof(Hidden));
-    auto result = poison<Output>();
-    const auto output = rx.upload(result.data(), sizeof(Output));
-    const auto fence = rx.upload(nullptr, 4096);
-    const auto cmd = rx.upload(nullptr, 4096, true);
-    pm4::StaticIB ib{static_cast<uint32_t*>(cmd.host_ptr), cmd.gpu_va, 0, 1024};
-    auto emit = [&](const char* symbol, unsigned rows, Args a) {
-        const auto* kernel = rx.registry.find(symbol);
-        if (!kernel || kernel->symbol != symbol || !kernel->wave32 ||
-            kernel->kernarg_size != sizeof(Args) || !(kernel->kernel_code_properties & (1u << 3)))
-            throw std::runtime_error(std::string("Missing or incompatible HSACO kernel ") + symbol);
-        checked(HsacoRegistry::emit_kernel(ib, rx.arena, *driver, *kernel, rows, 1, 1, 32, 1, 1, a));
-    };
-    emit("nano_expert_up.kd", 4096, args(up.gpu_va, input.gpu_va, hidden.gpu_va, f.up_type));
-    ib.emit_intra_chain_barrier();
-    emit("nano_expert_down.kd", 768, args(down.gpu_va, hidden.gpu_va, output.gpu_va, f.down_type));
-    ib.finalize();
     rx.queue = checked(driver->create_compute_queue(65536, 7));
-    constexpr uint32_t generation = 1; // one submission per fresh, zeroed fence
-    rx.queue.as_compute_ring().submit_ib_step(ib, fence.gpu_va, generation);
-    check_fence(static_cast<volatile uint32_t*>(fence.host_ptr), generation, 500'000'000);
-    std::memcpy(result.data(), output.host_ptr, sizeof(result));
-    return result;
+    auto ring = rx.queue.as_compute_ring(); // preserve put_dw across all experts
+    Batch results{};
+    for (auto rank : ranks) {
+        const auto& f = data[rank];
+        rx.arena.reset();
+        const auto up = rx.upload(f.up.data(), f.up.size());
+        const auto down = rx.upload(f.down.data(), f.down.size());
+        const auto input = rx.upload(f.input.data(), sizeof(Input));
+        const auto hidden = rx.upload(poison<Hidden>().data(), sizeof(Hidden));
+        auto result = poison<Output>();
+        const auto output = rx.upload(result.data(), sizeof(Output));
+        const auto fence = rx.upload(nullptr, 4096);
+        const auto cmd = rx.upload(nullptr, 4096, true);
+        pm4::StaticIB ib{static_cast<uint32_t*>(cmd.host_ptr), cmd.gpu_va, 0, 1024};
+        auto emit = [&](const char* symbol, unsigned rows, Args a) {
+            const auto* kernel = rx.registry.find(symbol);
+            if (!kernel || kernel->symbol != symbol || !kernel->wave32 ||
+                kernel->kernarg_size != sizeof(Args) || !(kernel->kernel_code_properties & (1u << 3)))
+                throw std::runtime_error(std::string("Missing or incompatible HSACO kernel ") + symbol);
+            checked(HsacoRegistry::emit_kernel(ib, rx.arena, *driver, *kernel, rows, 1, 1, 32, 1, 1, a));
+        };
+        emit("nano_expert_up.kd", 4096, args(up.gpu_va, input.gpu_va, hidden.gpu_va, f.up_type));
+        ib.emit_intra_chain_barrier();
+        emit("nano_expert_down.kd", 768, args(down.gpu_va, hidden.gpu_va, output.gpu_va, f.down_type));
+        ib.finalize();
+        constexpr uint32_t generation = 1; // one submission per fresh, zeroed fence
+        ring.submit_ib_step(ib, fence.gpu_va, generation);
+        check_fence(static_cast<volatile uint32_t*>(fence.host_ptr), generation, 500'000'000);
+        std::memcpy(result.data(), output.host_ptr, sizeof(result));
+        results[rank] = result;
+    }
+    return results;
 }
 
 // Linux x86-64 CUDA driver ABI. The board checker needs neither a CUDA SDK on
@@ -201,7 +210,7 @@ public:
     }
 };
 
-Output run_rtx(const Fixture& f, const std::string& cubin) {
+Batch run_rtx(const Fixtures& data, std::span<const unsigned> ranks, const std::string& cubin) {
     Cuda cu;
     cu.call<unsigned>("cuInit", 0);
     int count = 0, device = -1;
@@ -227,38 +236,43 @@ Output run_rtx(const Fixture& f, const std::string& cubin) {
     std::unique_ptr<void, decltype(destroy)> context(raw, destroy);
     void* module{};
     cu.call<void**, const char*>("cuModuleLoad", &module, cubin.c_str());
-    size_t free{}, total{};
-    cu.call<size_t*, size_t*>("cuMemGetInfo_v2", &free, &total);
-    constexpr size_t cap = 11ull << 30;
-    const size_t required = f.up.size() + f.down.size() + sizeof(Input) + sizeof(Hidden) + sizeof(Output);
-    if (required > free || total - free > cap - required)
-        throw std::runtime_error("RTX expert exceeds available memory or 11 GiB cap");
+    Batch results{};
+    for (auto rank : ranks) {
+        const auto& f = data[rank];
+        size_t free{}, total{};
+        cu.call<size_t*, size_t*>("cuMemGetInfo_v2", &free, &total);
+        constexpr size_t cap = 11ull << 30;
+        const size_t required = f.up.size() + f.down.size() + sizeof(Input) + sizeof(Hidden) + sizeof(Output);
+        if (required > free || total - free > cap - required)
+            throw std::runtime_error("RTX expert exceeds available memory or 11 GiB cap");
 
-    auto upload = [&](const void* src, size_t size) {
-        uint64_t ptr{};
-        cu.call<uint64_t*, size_t>("cuMemAlloc_v2", &ptr, size);
-        cu.call<uint64_t, const void*, size_t>("cuMemcpyHtoD_v2", ptr, src, size);
-        return ptr;
-    };
-    const auto up = upload(f.up.data(), f.up.size());
-    const auto down = upload(f.down.data(), f.down.size());
-    const auto input = upload(f.input.data(), sizeof(Input));
-    const auto hidden = upload(poison<Hidden>().data(), sizeof(Hidden));
-    auto result = poison<Output>();
-    const auto output = upload(result.data(), sizeof(Output));
-    auto launch = [&](const char* name, unsigned rows, Args a) {
-        void* fn{};
-        cu.call<void**, void*, const char*>("cuModuleGetFunction", &fn, module, name);
-        void* params[] = {&a}; // one by-value Args parameter
-        cu.call<void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
-                unsigned, void*, void**, void**>("cuLaunchKernel", fn, rows, 1, 1, 32, 1, 1,
-                                                  0, nullptr, params, nullptr);
-    };
-    launch("nano_expert_up", 4096, args(up, input, hidden, f.up_type));
-    launch("nano_expert_down", 768, args(down, hidden, output, f.down_type));
-    cu.call<>("cuCtxSynchronize");
-    cu.call<void*, uint64_t, size_t>("cuMemcpyDtoH_v2", result.data(), output, sizeof(Output));
-    return result;
+        auto upload = [&](const void* src, size_t size) {
+            uint64_t ptr{};
+            cu.call<uint64_t*, size_t>("cuMemAlloc_v2", &ptr, size);
+            cu.call<uint64_t, const void*, size_t>("cuMemcpyHtoD_v2", ptr, src, size);
+            return ptr;
+        };
+        const auto up = upload(f.up.data(), f.up.size());
+        const auto down = upload(f.down.data(), f.down.size());
+        const auto input = upload(f.input.data(), sizeof(Input));
+        const auto hidden = upload(poison<Hidden>().data(), sizeof(Hidden));
+        auto result = poison<Output>();
+        const auto output = upload(result.data(), sizeof(Output));
+        auto launch = [&](const char* name, unsigned rows, Args a) {
+            void* fn{};
+            cu.call<void**, void*, const char*>("cuModuleGetFunction", &fn, module, name);
+            void* params[] = {&a}; // one by-value Args parameter
+            cu.call<void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
+                    unsigned, void*, void**, void**>("cuLaunchKernel", fn, rows, 1, 1, 32, 1, 1,
+                                                      0, nullptr, params, nullptr);
+        };
+        launch("nano_expert_up", 4096, args(up, input, hidden, f.up_type));
+        launch("nano_expert_down", 768, args(down, hidden, output, f.down_type));
+        cu.call<>("cuCtxSynchronize");
+        cu.call<void*, uint64_t, size_t>("cuMemcpyDtoH_v2", result.data(), output, sizeof(Output));
+        results[rank] = result;
+    }
+    return results;
 }
 
 bool report(const char* device, const Output& expected, const Output& actual) {
@@ -270,8 +284,19 @@ bool report(const char* device, const Output& expected, const Output& actual) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    const auto options = parse(argc, argv);
-    const auto fixture = load(options);
+    auto options = parse(argc, argv);
+    strata::nemochonk::GgufReader reader;
+    std::string error;
+    if (!reader.open_and_parse(options.model, &error)) throw std::runtime_error(error);
+    if (reader.get_string("general.architecture") != "nemochonk" || reader.get_u64("nemochonk.block_count") != 40)
+        throw std::runtime_error("Expected Nano 40-block GGUF");
+    Fixtures data{};
+    if (options.top10) {
+        for (unsigned k=0; k<10; ++k) {
+            options.expert=k;
+            data[k]=load(options,reader);
+        }
+    } else data[0]=load(options,reader);
     // Bound the whole device check, including blocking driver synchronization
     // and context teardown if either device stops responding.
     std::signal(SIGALRM, [](int) {
@@ -280,10 +305,44 @@ int main(int argc, char** argv) try {
         std::_Exit(124);
     });
     ::alarm(30);
-    const bool rx = report("gfx1101", fixture.expected, run_rx(fixture, options.hsaco));
-    const bool rtx = report("sm_86", fixture.expected, run_rtx(fixture, options.cubin));
+    constexpr std::array<unsigned,1> one{0};
+    if (!options.top10) {
+        const bool rx = report("gfx1101",data[0].expected,run_rx(data,one,options.hsaco)[0]);
+        const bool rtx = report("sm_86",data[0].expected,run_rtx(data,one,options.cubin)[0]);
+        ::alarm(0);
+        return rx && rtx ? 0 : 1;
+    }
+
+    // Exercise actual cross-device selection with a fixed router fixture.
+    // Only the selected weights are loaded. The RX reads them via coherent GTT.
+    const auto plan = place(reader.tensors(),{13312ull<<20,10752ull<<20,26624ull<<20});
+    const std::array<uint32_t,10> ids{0,1,2,3,4,5,6,7,8,9};
+    const auto jobs = route(plan,options.block,ids);
+    std::vector<unsigned> local, remote;
+    for (unsigned i=0; i<10; ++i)
+        (plan.at(options.block,i).owner == Rtx ? remote : local).push_back(i);
+    if (local.empty() || remote.empty())
+        throw std::runtime_error("fixed IDs do not exercise both cards, choose a different block");
+    std::cout << "fixed_ids=0..9 rx_rows=" << local.size() << " rtx_rows=" << remote.size()
+              << " host_reduction=true" << std::endl;
+    std::array<float,10> weights{};
+    Results expected(1);
+    for (unsigned k=0; k<10; ++k) {
+        weights[k]=float(k+1)/55;
+        expected.put(1,k,data[k].expected);
+    }
+    auto worker = [&](auto run, const auto& ranks, const std::string& binary) {
+        return [&,run,batch=std::optional<Batch>{}](unsigned k) mutable {
+            if (!batch) batch=run(data,ranks,binary);
+            if (compare(data[k].expected,(*batch)[k]).errors)
+                throw std::runtime_error("expert mismatch at rank " + std::to_string(k));
+            return (*batch)[k];
+        };
+    };
+    auto combined = run_split(jobs,weights,worker(run_rx,local,options.hsaco),
+                              worker(run_rtx,remote,options.cubin));
     ::alarm(0);
-    return rx && rtx ? 0 : 1;
+    return report("mixed",expected.combine(weights),combined) ? 0 : 1;
 } catch (const std::exception& e) {
     std::cerr << "Nano expert board check failed: " << e.what() << '\n';
     return 1;

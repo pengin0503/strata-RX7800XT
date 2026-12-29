@@ -411,7 +411,8 @@ public:
     Result<KfdBuffer> alloc_buffer(MemoryDomain domain, uint64_t bytes,
                                    bool cpu_map = false,
                                    uint64_t align = abi::kGpuPageSize,
-                                   bool executable = false) {
+                                   bool executable = false,
+                                   bool zero_init = true) {
         const uint64_t sz = abi::align_up(bytes, abi::kGpuPageSize);
         auto va_res = arena_.alloc_va(domain, bytes, align);
         if (!va_res) return Unexpected(va_res.error());
@@ -467,7 +468,7 @@ public:
             }
             buf.host_ptr   = cpu_map ? p : nullptr;
             buf.cpu_mapped = true;
-            if (cpu_map) {
+            if (cpu_map && zero_init) {
                 std::memset(buf.host_ptr, 0, sz);
             }
         }

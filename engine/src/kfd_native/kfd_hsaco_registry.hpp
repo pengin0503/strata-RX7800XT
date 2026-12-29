@@ -5,6 +5,7 @@
 #include "pm4_ib_engine.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <initializer_list>
@@ -156,10 +157,12 @@ public:
         }
 
         KfdBuffer code_buf{};
+        const bool skip_zero = skip_zero_alloc_enabled(std::getenv("STRATA_KFD_SKIP_ZERO_ALLOC"));
         auto loaded = elf::load_hsaco_pt_load(
             elf_bytes,
             [&](uint64_t alloc_sz, uint64_t align) -> std::pair<uint64_t, uint8_t*> {
-                auto b = drv.alloc_buffer(MemoryDomain::ExecutableHsaco, alloc_sz, true, align, true);
+                auto b = drv.alloc_buffer(MemoryDomain::ExecutableHsaco, alloc_sz, true, align, true,
+                                          !skip_zero);
                 if (!b) return {0ull, nullptr};
                 code_buf = *b;
                 return {code_buf.gpu_va, static_cast<uint8_t*>(code_buf.host_ptr)};

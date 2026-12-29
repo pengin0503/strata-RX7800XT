@@ -661,6 +661,7 @@ int main(int argc, char** argv) {
     const char* gguf_mmap_parse_env = std::getenv("STRATA_KFD_GGUF_MMAP_PARSE");
     const bool enable_gguf_mmap_parse =
         gguf_mmap_parse_env != nullptr && std::string_view(gguf_mmap_parse_env) == "1";
+    const bool zero_init = !skip_zero_alloc_enabled(std::getenv("STRATA_KFD_SKIP_ZERO_ALLOC"));
     bool disable_head_screen = false;
     int32_t hs_hot         = 16;
     uint32_t v16_sk_down   = 4u;
@@ -1183,8 +1184,10 @@ int main(int argc, char** argv) {
     // Allocate GTT control slot, SDMA queue, and 2 x 16 MiB staging ring for pipelined weight uploads
     auto gtt_buf = drv.alloc_buffer(MemoryDomain::GttCoherent, 4096, true);
     auto sq_res  = drv.create_sdma_queue(65536u);
-    auto stg_a   = drv.alloc_buffer(MemoryDomain::GttCoherent, SdmaDoubleBufferPlan::kSlotBytes, true, abi::kHugePage2MiB);
-    auto stg_b   = drv.alloc_buffer(MemoryDomain::GttCoherent, SdmaDoubleBufferPlan::kSlotBytes, true, abi::kHugePage2MiB);
+    auto stg_a   = drv.alloc_buffer(MemoryDomain::GttCoherent, SdmaDoubleBufferPlan::kSlotBytes, true,
+                                    abi::kHugePage2MiB, false, zero_init);
+    auto stg_b   = drv.alloc_buffer(MemoryDomain::GttCoherent, SdmaDoubleBufferPlan::kSlotBytes, true,
+                                    abi::kHugePage2MiB, false, zero_init);
     if (!gtt_buf || !sq_res || !stg_a || !stg_b) {
         std::cerr << "[FAIL] SDMA staging buffer/queue alloc failed\n";
         return 1;
@@ -1610,7 +1613,8 @@ int main(int argc, char** argv) {
     const int32_t lm_tiles = (lm_v_amd + 31) / 32; // bn_waves = 2 -> 32 rows/tile
     const int32_t max_width = std::max(H, I_amd);
     const auto xf16_bytes = fp16_activation_bytes(scratch.activation, std::max(H, Q), I_amd, all_wide_fused);
-    auto d_x         = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * H * 4, true);
+    auto d_x         = drv.alloc_buffer(MemoryDomain::VramData, scratch.activation * H * 4, true,
+                                        abi::kGpuPageSize, false, zero_init);
     auto d_norm      = drv.alloc_buffer(MemoryDomain::VramData, scratch.norm * H * 4, false);
     auto d_xf16      = drv.alloc_buffer(MemoryDomain::VramData, xf16_bytes, false);
     auto d_xi8       = drv.alloc_buffer(MemoryDomain::VramData, scratch.quant * max_width, false);

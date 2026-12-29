@@ -77,6 +77,13 @@ enum class MemoryDomain : uint8_t {
     return cap;
 }
 
+// Default-OFF opt-in for callers that fully overwrite CPU-mapped buffers
+// immediately after allocation (upload staging, activation scratch, HSACO
+// image already zeroed by load_hsaco_pt_load).
+[[nodiscard]] inline bool skip_zero_alloc_enabled(const char* setting) noexcept {
+    return setting != nullptr && std::string_view(setting) == "1";
+}
+
 [[nodiscard]] constexpr uint64_t available_vram_budget(uint64_t cap, uint64_t resident) noexcept {
     return resident < cap ? cap - resident : 0;
 }

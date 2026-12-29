@@ -3700,6 +3700,15 @@ void test_gguf_memory_load_path() {
     KFD_CHECK(!tok_mem.load_from_gguf_bytes({}, tlim, &err));
 }
 
+// 45d. CPU-mapped allocation zero-init opt-in (default OFF).
+void test_skip_zero_alloc_policy() {
+    KFD_CHECK(!skip_zero_alloc_enabled(nullptr));
+    KFD_CHECK(!skip_zero_alloc_enabled(""));
+    KFD_CHECK(!skip_zero_alloc_enabled("0"));
+    KFD_CHECK(!skip_zero_alloc_enabled("true"));
+    KFD_CHECK(skip_zero_alloc_enabled("1"));
+}
+
 // 46. Glimmer port 35: system-prefix ring checkpoint policy (default OFF).
 void test_port35_system_prefix_checkpoint() {
     constexpr int swa_win = 2048;
@@ -4275,9 +4284,10 @@ int main() {
     test_kfd_http_serve_tune_helpers();
     test_fast_sse_host_path();
     test_gguf_memory_load_path();
+    test_skip_zero_alloc_policy();
     test_port35_system_prefix_checkpoint();
     test_rotg4_splitk_and_vocab_parallel_lm_head();
     test_port_upstream_11615_swa_tail_checkpoint();
-    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (44/44, 0 HIP, 0 ROCr)\n";
+    std::cout << "[PASS] test_kfd_wave_abcd_ports C++23 verification suite (45/45, 0 HIP, 0 ROCr)\n";
     return 0;
 }

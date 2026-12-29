@@ -2196,13 +2196,91 @@ $("new-btn").onclick = () => {
     messages = backup; renderAttachments(); autosize(); saveChat(); renderChat();
   }});
 };
-$("export-btn").onclick = () => {
+// Use the native focus trap and Escape behavior, including over the mobile sidebar.
+function markdownDialog(title, content, action, opener) {
+  const dialog = node("dialog", "snapshot snapshot-text");
+  dialog.setAttribute("aria-label", title);
+  dialog.onkeydown = (e) => e.stopPropagation();
+  const head = node("div", "snapshot-head");
+  head.append(node("h2", "", title));
+  const buttons = node("div", "snapshot-actions");
+  const cancel = node("button", "st-btn st-btn--secondary", tr("cancel", "Cancel"));
+  const accept = node("button", "st-btn snapshot-primary", action);
+  cancel.onclick = () => dialog.close();
+  accept.onclick = () => dialog.close("accept");
+  buttons.append(cancel, accept);
+  dialog.append(head, content, buttons);
+  document.body.append(dialog);
+  return new Promise((resolve) => {
+    dialog.onclose = () => {
+      dialog.remove();
+      opener.focus({preventScroll: true});
+      resolve(dialog.returnValue === "accept");
+    };
+    dialog.showModal();
+  });
+}
+
+async function reviewLegacyChat(c) {
+  const content = node("div");
+  content.append(node("p", "", c.title), node("p", "", tr("import.check",
+    "Older files use headings for speakers and sections. Check each heading before importing.")));
+  const choices = [
+    ["user", tr("chat.you", "You")],
+    ["assistant", tr("import.assistant", "Assistant")],
+    ["section", tr("import.section", "Keep in previous message")]
+  ];
+  for (const [i, section] of c.review.entries()) {
+    const label = node("label");
+    label.style.display = "block";
+    const role = node("select", "st-input");
+    role.style.width = "100%";
+    for (const [value, text] of choices) {
+      if (i || value !== "section") role.add(new Option(text, value));
+    }
+    role.value = section.role;
+    role.onchange = () => { section.role = role.value; };
+    const heading = node("p", "", section.heading);
+    heading.dir = "auto";
+    label.append(heading, role);
+    const body = node("p", "", section.body.trim());
+    body.dir = "auto";
+    body.style.whiteSpace = "pre-wrap";
+    content.append(label, body);
+  }
+  if (!await markdownDialog(tr("import.review", "Review speakers"), content,
+      tr("import.confirm", "Import chat"), $("sidebar-import"))) return false;
+  c.messages = H.legacyMessages(c.review, c.time);
+  delete c.review;
+  return true;
+}
+
+$("export-btn").onclick = async () => {
   if (!messages.length) { toast("info", tr("export.nothing", "Nothing to save yet")); return; }
-  const tools = (m) => (m.tools || []).filter((t) => t.result != null).map((t) =>
-    `<details><summary>Tool ${t.server ? `${t.server} / ` : ""}${t.tool || t.name}${t.ok ? "" : " (error)"}</summary>\n\n` +
-    `\`\`\`json\n${JSON.stringify(t.arguments || {}, null, 2)}\n\`\`\`\n\n\`\`\`\n${t.result}\n\`\`\`\n\n</details>\n\n`).join("");
-  const md = messages.map((m) => m.role === "user" ? `## You\n\n${m.text}\n` :
-    `## ${health.model}\n\n${m.reasoning ? `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n` : ""}${tools(m)}${m.text || m.error || ""}\n`).join("\n");
+  // Freeze scope at the click even if a reply is still arriving during the choice.
+  const snapshot = messages.map((m) => m === busy?.msg
+    ? {...m, stopped: true, interrupted: true, tools: m.tools?.map((t) => ({...t}))} : m);
+  const model = health.model;
+  let includeDetails = false;
+  if (snapshot.some((m) => m.reasoning || m.tools?.length)) {
+    const content = node("div");
+    for (const [details, text] of [[false, tr("export.messages", "Messages only")],
+        [true, tr("export.details", "Include thinking and tool inputs and results")]]) {
+      const label = node("label");
+      const radio = node("input");
+      radio.type = "radio";
+      radio.name = "export-scope";
+      radio.checked = !details;
+      radio.onchange = () => { includeDetails = details; };
+      label.append(radio, text);
+      content.append(label);
+    }
+    content.append(node("p", "", tr("export.privacy",
+      "These details may contain private data. Import restores messages only. The download excludes attachments.")));
+    if (!await markdownDialog(tr("composer.saveLabel", "Save this chat"), content,
+        tr("export.download", "Download Markdown"), $("export-btn"))) return;
+  }
+  const md = H.chatMarkdown(snapshot, model, includeDetails);
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([md], {type: "text/markdown"}));
   a.download = `strata-chat-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`;

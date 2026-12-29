@@ -334,6 +334,9 @@ async function importChats(files) {
     const c = H.parseChatMarkdown(text);
     if (!c) { toast("warn", tr("sidebar.importFailed", "Nothing to bring back"), tr("sidebar.importFailedText", "This file has no chat turns in it. Choose a file saved with “Save this chat as Markdown”."), 6000); continue; }
     c.title = file.name.replace(/\.(md|markdown|txt)$/i, "");
+    if (c.review && !await reviewLegacyChat(c)) continue;
+    if (!listOn || chatsLoading) return;
+    for (const m of c.messages) if (m.interrupted) m.meta = tr("chat.interrupted", "Interrupted");
     addChat(c);
     last = c;
     toast("info", tr("sidebar.imported", "Chat brought back"), file.name, 6000);

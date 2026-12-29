@@ -808,3 +808,20 @@ body:has(#view-chat:not([hidden])) .st-toasts { top: calc(74px + env(safe-area-i
   .compact .st-header { padding-inline: 5px; }
   .compact .st-header__brand, .compact #pill { display: none; }
 }
+
+/* Sharing and recovery each have two distinct keyboard actions. */
+.snapshot.snapshot-text .snapshot-actions:has(button + button) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--st-s-2);
+}
+.snapshot.snapshot-text .snapshot-actions:has(button + button) .st-btn {
+  flex: 1 1 10rem;
+  width: auto;
+  min-height: 40px;
+  height: auto;
+  padding-block: 8px;
+  white-space: normal;
+}
+.snapshot.snapshot-text label { overflow-wrap: anywhere; }
+.snapshot.snapshot-text input[type="radio"] { flex-shrink: 0; }

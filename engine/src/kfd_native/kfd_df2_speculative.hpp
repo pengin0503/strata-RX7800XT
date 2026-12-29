@@ -283,6 +283,12 @@ public:
     };
 
     using RepackFn = std::function<bool(uint64_t w_va, uint32_t qt, int32_t N, int32_t K, uint64_t bytes)>;
+    // Optional default-OFF load-time path: upload each repacked drafter
+    // matrix chunk into a temp slot and run its Tile-SOA kernel directly into
+    // the final slab (no final-slab upload + copy-back round trip).
+    using StreamRepackFn = std::function<bool(const uint8_t* src, uint64_t dst_va,
+                                             uint32_t qt, int32_t N, int32_t K,
+                                             uint64_t bytes)>;
 
     template <class StagingRing>
     bool load_and_repack(KfdDriver& drv,
@@ -301,7 +307,8 @@ public:
                          std::string_view target_model_name = {},
                          uint32_t target_max_context = 0u,
                          int32_t target_out_w_rows = 0,
-                         bool inspect_from_mapping = false) {
+                         bool inspect_from_mapping = false,
+                         StreamRepackFn stream_repack = {}) {
         drv_ = &drv;
         main_cq_ = &main_cq_ring;
         slot_ = gtt_slot;
@@ -426,9 +433,21 @@ public:
         }
         weight_slab_ = *wslab;
         std::vector<uint16_t> q8_bf16_chunk;
+        const bool use_stream_repack = static_cast<bool>(stream_repack);
+        double stream_repack_ms = 0.0;
         for (auto& entry : plan) {
             *entry.out_va += weight_slab_.gpu_va;
-            if (entry.upload == Upload::ExpandBf16) {
+            if (use_stream_repack && entry.upload == Upload::Repack) {
+                const auto st0 = std::chrono::steady_clock::now();
+                if (!stream_repack(static_cast<const uint8_t*>(entry.tv->host_ptr),
+                                   *entry.out_va, static_cast<uint32_t>(entry.tv->ggml_type),
+                                   entry.layout.rows, entry.layout.cols, entry.tv->byte_size)) {
+                    std::cerr << "[FAIL] Df2 stream repack upload failed\n";
+                    return false;
+                }
+                stream_repack_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - st0).count();
+            } else if (entry.upload == Upload::ExpandBf16) {
                 const size_t total_blocks = static_cast<size_t>(entry.tv->byte_size / 34ull);
                 constexpr size_t kChunkBlocks = 16384u; // 1 MiB BF16 per chunk
                 if (q8_bf16_chunk.size() < kChunkBlocks * 32u) {
@@ -459,14 +478,18 @@ public:
         }
 
         // Reuse the checked N and K, including quantized conv and selector projections.
-        auto rp0 = std::chrono::steady_clock::now();
-        for (const auto& entry : plan) {
-            if (entry.upload != Upload::Repack) continue;
-            if (!repack_fn(*entry.out_va, static_cast<uint32_t>(entry.tv->ggml_type),
-                           entry.layout.rows, entry.layout.cols, entry.tv->byte_size)) return false;
+        if (use_stream_repack) {
+            repack_ms_ = stream_repack_ms;
+        } else {
+            auto rp0 = std::chrono::steady_clock::now();
+            for (const auto& entry : plan) {
+                if (entry.upload != Upload::Repack) continue;
+                if (!repack_fn(*entry.out_va, static_cast<uint32_t>(entry.tv->ggml_type),
+                               entry.layout.rows, entry.layout.cols, entry.tv->byte_size)) return false;
+            }
+            auto rp1 = std::chrono::steady_clock::now();
+            repack_ms_ = std::chrono::duration<double, std::milli>(rp1 - rp0).count();
         }
-        auto rp1 = std::chrono::steady_clock::now();
-        repack_ms_ = std::chrono::duration<double, std::milli>(rp1 - rp0).count();
         slab_sz_ = slab_sz;
         return true;
     }

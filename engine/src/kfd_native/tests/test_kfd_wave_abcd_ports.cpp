@@ -4292,6 +4292,24 @@ void test_stream_repack_planner() {
     KFD_CHECK(repack_batch_rows_cap(16u * 100u, 16u, 0u) == 0u);
     KFD_CHECK(repack_chunk_count(16u * 100u, 16u, 16u * 100u) == 1u);
     KFD_CHECK(repack_chunk_count(0u, 16u, kRepackStreamSlotBytes) == 0u);
+
+    // DFlash-2 drafter shapes hit the same stream repack callback.
+    constexpr uint32_t H = strata::glimmer::GlimmerConfig::kHiddenSize;
+    for (uint64_t block_bytes : {144ull, 272ull}) {
+        const uint64_t row_bytes = (5ull * H / 256ull) * block_bytes; // fc.weight Q4_K/Q8_0
+        const uint64_t total = row_bytes * H;
+        const uint32_t b = repack_batch_rows_cap(total, H, kRepackStreamSlotBytes);
+        KFD_CHECK(b >= 16u && (b % 16u) == 0u);
+        KFD_CHECK(static_cast<uint64_t>(b) * row_bytes <= kRepackStreamSlotBytes);
+        uint32_t remaining = H;
+        while (remaining > 0u) {
+            const uint32_t rows = std::min<uint32_t>(b, remaining);
+            KFD_CHECK(rows % 16u == 0u);
+            KFD_CHECK(static_cast<uint64_t>(rows) * row_bytes <= kRepackStreamSlotBytes);
+            remaining -= rows;
+        }
+        KFD_CHECK(repack_chunk_count(total, H, kRepackStreamSlotBytes) > 0u);
+    }
 }
 
 } // namespace

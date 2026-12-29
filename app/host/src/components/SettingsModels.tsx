@@ -6,6 +6,10 @@ import { useImeKeys } from '../lib/ime-keys';
 import { removeModelConnection, saveModelConnection, useStore } from '../lib/store';
 import type { ApiModel, ModelConnection, ModelConnectionDraft, ModelProtocol, ModelReasoningFormat } from '../lib/types';
 import { Btn, Dialog, ErrorNotice, Icon, IconBtn, Select } from './ui';
+import { guiFailureText } from '../lib/plain-errors';
+
+const MODELS_FAILURE_FALLBACK = 'The operation could not finish. Check the engine connection and try again.';
+const modelsFailureText = (raw: unknown) => guiFailureText(raw, tr(MODELS_FAILURE_FALLBACK));
 const protocols: {
     value: ModelProtocol;
     label: string;
@@ -110,7 +114,7 @@ export function SettingsModels() {
         }
         catch (err) {
             if (mounted.current && !controller.signal.aborted)
-                setError(err instanceof Error ? err.message : 'Could not fetch models. You can add a model ID below.');
+                setError(err instanceof Error ? err.message : modelsFailureText('Could not fetch models. You can add a model ID below.'));
         }
         finally {
             if (mounted.current && discovery.current === controller)
@@ -132,7 +136,7 @@ export function SettingsModels() {
         }
         catch (err) {
             if (mounted.current)
-                setError(err instanceof Error ? err.message : 'Could not save the connection.');
+                setError(err instanceof Error ? err.message : modelsFailureText('Could not save the connection.'));
         }
         finally {
             if (mounted.current)
@@ -146,6 +150,8 @@ export function SettingsModels() {
         {draft.protocol === 'openai-chat' ? <div className="input-field"><span>{tr("Reasoning format")}</span><Select ariaLabel={tr("Reasoning format")} value={draft.reasoningFormat ?? 'auto'} options={reasoningFormats} onChange={value => update({ reasoningFormat: value })}/></div> : null}
   </div> : null;
     const trimmedModelId = modelId.trim();
+    const plainError = error ? modelsFailureText(error) : '';
+    const errorDetail = plainError && plainError !== error ? error : undefined;
     return <div className="stack stack--lg settings-models">
     <div><h2 className="h3">{tr("Models")}</h2><p className="small muted settings-models__intro">{tr("Connect an API provider or a model server on another computer.")}</p></div>
     {tr(providers?.connections?.length ? <div className="stack stack--sm">{tr(providers.connections.map(connection => { const modelCount = Array.isArray(connection.models) ? connection.models.length : 0; return <div className="st-card provider-card" key={connection.id}>
@@ -180,11 +186,11 @@ export function SettingsModels() {
             }}/></label><label className="input-field"><span>{tr("Model name ")}<span className="muted">{tr("(optional)")}</span></span><input className="st-input" value={modelName} placeholder={tr("Name shown in chat")} onChange={e => setModelName(e.target.value)} {...ime.events} onKeyDown={e => { guardImeKey(e); }}/></label><Btn size="sm" icon="plus" disabled={!trimmedModelId || draft.models.some(m => m.id === trimmedModelId)} onClick={addManualModel}>{tr("Add model")}</Btn></div>
         </div>
       </fieldset>
-      {tr(error ? <ErrorNotice message={error}/> : null)}
+      {tr(error ? <ErrorNotice message={plainError} detail={errorDetail}/> : null)}
       <div className="provider-actions">{tr(draft.id ? <Btn variant="ghost" size="sm" disabled={pending || streaming} onClick={() => setRemove(true)}>{tr("Remove connection")}</Btn> : null)}<span className="spacer"/><Btn disabled={pending} onClick={() => { reset(); setDraft(null); }}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={pending || fetching || !draft.models.length || !draft.name.trim() || !draft.baseUrl.trim()} onClick={() => void apply()}>{tr(pending ? 'Saving…' : 'Apply')}</Btn></div>
     </div>)}
     {tr(!draft && notice ? <p role="status" className="small muted">{tr(notice)}</p> : null)}
-    {tr(!draft && error ? <ErrorNotice message={error}/> : null)}
+    {tr(!draft && error ? <ErrorNotice message={plainError} detail={errorDetail}/> : null)}
     <Dialog open={remove} compact title={tr("Remove {0}?", [draft?.name ?? ''])} onClose={() => !pending && setRemove(false)} actions={<><Btn disabled={pending} onClick={() => setRemove(false)}>{tr("Keep connection")}</Btn><Btn variant="danger" disabled={pending} onClick={async () => {
                 if (!draft?.id || pending)
                     return;
@@ -200,7 +206,7 @@ export function SettingsModels() {
                 catch (err) {
                     if (mounted.current) {
                         setRemove(false);
-                        setError(err instanceof Error ? err.message : 'Could not remove connection.');
+                        setError(err instanceof Error ? err.message : modelsFailureText('Could not remove connection.'));
                     }
                 }
                 finally {

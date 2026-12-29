@@ -6,6 +6,10 @@ import { addLocalModel } from '../lib/store';
 import { sizeGb } from '../lib/format';
 import { useImeKeys } from '../lib/ime-keys';
 import type { LocalModelFolder, LocalModelPreview } from '../lib/types';
+import { guiFailureText } from '../lib/plain-errors';
+
+const IMPORT_FAILURE_FALLBACK = 'The operation could not finish. Check the engine connection and try again.';
+const importFailureText = (raw: unknown) => guiFailureText(raw, tr(IMPORT_FAILURE_FALLBACK));
 
 const fileSize = (bytes: number) => {
     const safe = Number.isFinite(bytes) && bytes >= 0 ? bytes : 0;
@@ -117,6 +121,7 @@ export function LocalModelImport({ open, directory, onClose, onChoose }: {
     const totalPreviewBytes = preview ? preview.variant.local!.files.reduce((n, f) => n + (Number.isFinite(f.bytes) && f.bytes >= 0 ? f.bytes : 0), 0) : 0;
     const rawContextLength = preview?.variant.local?.contextLength ?? 0;
     const contextK = Number.isFinite(rawContextLength) && rawContextLength > 0 ? Math.floor(rawContextLength / 1024).toLocaleString(localeTag()) : '0';
+    const plainError = error ? importFailureText(error) : '';
 
     return <Dialog open={open} title={tr("Use a local model")} className="local-model-dialog" onClose={close} actions={<><Btn disabled={pending} onClick={preview ? () => { setPreview(null); setError(''); } : close}>{tr(preview ? 'Choose another file' : 'Cancel')}</Btn>{preview ? <Btn variant="primary" icon="models" disabled={pending || !name.trim()} onClick={() => void useModel()}>{tr(pending ? 'Adding…' : 'Use this model')}</Btn> : null}</>}>
   {preview ? <div className="local-model-review">
@@ -139,6 +144,6 @@ export function LocalModelImport({ open, directory, onClose, onChoose }: {
    {folder?.truncated ? <p className="small muted">{tr("Showing the first 1,000 items. Enter a path to open a specific file.")}</p> : null}
    <p className="xs muted">{tr("Only folders and .strata or .gguf files are shown. LoRA adapters and image projectors need separate support.")}</p>
   </div>}
-  {error ? <ErrorNotice message={error} next={tr("Choose a complete text model file (.strata or .gguf).")}/> : null}
+  {error ? <ErrorNotice message={plainError} detail={plainError !== error ? error : undefined} next={tr("Choose a complete text model file (.strata or .gguf).")}/> : null}
  </Dialog>;
 }

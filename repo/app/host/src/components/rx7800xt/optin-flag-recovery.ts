@@ -132,6 +132,29 @@ export function flagsEqual(
   return specs.every(({ key }) => Boolean(a[key]) === Boolean(b[key]));
 }
 
+export interface OptinFlagFilter {
+  query?: string;
+  onlyEnabled?: boolean;
+}
+
+/**
+ * Narrow the opt-in toggle list in the GUI by keyword (key, label, description,
+ * category, PR) and/or enabled state without changing the saved/draft flag maps.
+ */
+export function filterOptinSpecs(
+  specs: readonly OptinFlagSpec[],
+  flags: Readonly<OptinFlagsMap>,
+  { query = '', onlyEnabled = false }: OptinFlagFilter = {},
+): readonly OptinFlagSpec[] {
+  const needle = typeof query === 'string' ? query.trim().toLowerCase() : '';
+  return specs.filter(spec => {
+    if (onlyEnabled && !flags[spec.key]) return false;
+    if (!needle) return true;
+    return [spec.key, spec.label, spec.description, spec.category, spec.pr]
+      .some(v => typeof v === 'string' && v.toLowerCase().includes(needle));
+  });
+}
+
 /**
  * Rebase an unsaved opt-in draft onto freshly loaded saved flags: keep toggles the
  * person changed, and adopt server values for toggles they did not touch, so a

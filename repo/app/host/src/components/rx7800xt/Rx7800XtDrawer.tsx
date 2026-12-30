@@ -16,6 +16,7 @@ import {
   deriveFallbackOptinPresets,
   FALLBACK_OPTIN_SPECS,
   flagsEqual,
+  filterOptinSpecs,
   isFlagTruthy,
   liveAbortSignal,
   normalizeOptinFlags,
@@ -492,6 +493,8 @@ export function Rx7800XtDrawer({
     setDraftOptinFlags(next);
   };
   const [activeFlagsOpen, setActiveFlagsOpen] = useState(true);
+  const [optinFilterQuery, setOptinFilterQuery] = useState('');
+  const [optinOnlyEnabled, setOptinOnlyEnabled] = useState(false);
   const [abModel, setAbModel] = useState('');
   const abModelPath = abModel.trim();
   const abModelValid = /^\/.+\.mix1?$/i.test(abModelPath);
@@ -850,6 +853,13 @@ export function Rx7800XtDrawer({
   }, [optinResp, optinSpecs]);
 
   const optinDirty = !flagsEqual(draftOptinFlags, savedOptinFlags, optinSpecs);
+  const visibleOptinSpecs = useMemo(
+    () => filterOptinSpecs(optinSpecs, draftOptinFlags, {
+      query: optinFilterQuery,
+      onlyEnabled: optinOnlyEnabled,
+    }),
+    [optinSpecs, draftOptinFlags, optinFilterQuery, optinOnlyEnabled],
+  );
   const activeFlagEntries = useMemo(
     () => extractActiveFlagEntries(optinResp, savedOptinFlags, optinFlagKeySet),
     [optinResp, savedOptinFlags, optinFlagKeySet],
@@ -1103,8 +1113,29 @@ export function Rx7800XtDrawer({
                       );
                     })}
                   </div>
+                  <div className="row" style={ROW_WRAP_8}>
+                    <input
+                      className="st-input"
+                      type="search"
+                      value={optinFilterQuery}
+                      disabled={busy}
+                      placeholder={t('optinFilterPlaceholder')}
+                      aria-label={t('optinFilterPlaceholder')}
+                      onChange={e => setOptinFilterQuery(e.target.value)}
+                    />
+                    <label className="small muted" style={ROW_WRAP_8}>
+                      <input
+                        type="checkbox"
+                        checked={optinOnlyEnabled}
+                        disabled={busy}
+                        onChange={e => setOptinOnlyEnabled(e.target.checked)}
+                      />
+                      {t('optinOnlyEnabled')}
+                    </label>
+                    <span className="small muted">{t('optinFilterCount', [String(visibleOptinSpecs.length), String(optinSpecs.length)])}</span>
+                  </div>
                   <div className="stack" style={PROFILES_LIST_STYLE}>
-                    {optinSpecs.map((flag) => {
+                    {visibleOptinSpecs.map((flag) => {
                       const checked = draftOptinFlags[flag.key];
                       const descKey = OPTIN_DESC_KEYS[flag.key];
                       return (
@@ -1131,6 +1162,9 @@ export function Rx7800XtDrawer({
                       );
                     })}
                   </div>
+                  {visibleOptinSpecs.length === 0 ? (
+                    <p className="small muted" role="status" style={MT10_STYLE}>{t('optinFilterEmpty')}</p>
+                  ) : null}
                   <div className="row" style={ACTION_ROW_STYLE}>
                     <Btn
                       variant="primary"

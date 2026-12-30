@@ -3666,6 +3666,76 @@ void test_fast_sse_host_path() {
     KFD_CHECK(slow_wire.ends_with("data: [DONE]\n\n"));
 }
 
+// 45a. Fast SSE escaping (STRATA_KFD_FAST_SSE=1) matches append_json_escaped()
+// for exhaustive 1/2-byte inputs, random byte strings, control characters,
+// valid and invalid UTF-8 across SIMD block boundaries.
+void test_fast_sse_json_escape_fast_parity() {
+    namespace sse = strata::glimmer::serve_sse;
+    const auto check = [](std::string_view s) {
+        std::string ref;
+        std::string fast;
+        sse::append_json_escaped(ref, s);
+        sse::append_json_escaped_fast(fast, s);
+        KFD_CHECK(ref == fast);
+        std::string ref_pre = "pre:";
+        std::string fast_pre = "pre:";
+        sse::append_json_escaped(ref_pre, s);
+        sse::append_json_escaped_fast(fast_pre, s);
+        KFD_CHECK(ref_pre == fast_pre);
+        KFD_CHECK(ref_pre == "pre:" + ref);
+    };
+    for (int a = 0; a < 256; ++a) {
+        const std::string one(1, static_cast<char>(a));
+        check(one);
+        for (int b = 0; b < 256; ++b) {
+            const char two[2] = {static_cast<char>(a), static_cast<char>(b)};
+            check(std::string_view(two, 2));
+        }
+    }
+    uint64_t state = 0x9E3779B97F4A7C15ULL;
+    const auto next = [&]() {
+        state ^= state >> 12U;
+        state ^= state << 25U;
+        state ^= state >> 27U;
+        return state * 2685821657736338717ULL;
+    };
+    for (int t = 0; t < 4000; ++t) {
+        const size_t len = static_cast<size_t>(next() % 200U);
+        std::string s(len, '\0');
+        for (size_t i = 0; i < len; ++i) s[i] = static_cast<char>(next() & 0xFFU);
+        check(s);
+    }
+    const char specials[] = {'"', '\\', '\n', '\r', '\t', '\b', '\f', '\x01'};
+    for (size_t off = 0; off < 40; ++off) {
+        for (char sp : specials) {
+            std::string s(64, 'a');
+            s[off] = sp;
+            s[off + 1] = 'z';
+            check(s);
+        }
+    }
+    const std::vector<std::string> utf8 = {
+        "日本語とコード 😀 改行\n終了",
+        "\xE3\x81", "\xF0\x9F\x98\x80", "\xA2", "\xE2\x82\xAC",
+        "\xE0\x80\x80", "\xED\xA0\x80", "\xF0\x80\x80\x80", "\xF4\x90\x80\x80",
+        "\xC0\xAF", "\x80\x80", "\xFF\xFE\xFD",
+    };
+    for (const auto& tail : utf8) {
+        for (size_t prefix = 0; prefix <= 32; ++prefix) {
+            std::string s(prefix, 'x');
+            s += tail;
+            check(s);
+        }
+    }
+    const std::string long_ascii(4096, 'q');
+    check(long_ascii);
+    std::string long_mixed = long_ascii;
+    long_mixed[100] = '"';
+    long_mixed[1024] = '\\';
+    long_mixed.insert(2000, "日本語\n");
+    check(long_mixed);
+}
+
 // 45b1. Reusing StepResult through push_into() matches push() across streams,
 // stops, malformed UTF-8 and repeated stopped calls.
 void test_stop_matcher_push_into_reuse() {
@@ -6365,6 +6435,7 @@ int main() {
     test_sse_async_writer_coalescing();
     test_kfd_http_serve_tune_helpers();
     test_fast_sse_host_path();
+    test_fast_sse_json_escape_fast_parity();
     test_stop_matcher_push_into_reuse();
     test_http_json_response_format();
     test_http_content_length_parse();

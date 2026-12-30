@@ -424,10 +424,20 @@ std::string stream_sse_response(
         return client_ok;
     };
     if (client_ok && kind == serve_sse::CompletionKind::Chat) {
-        const std::string role = "data: {\"id\":\"" + serve_sse::json_escape(cid) +
-            "\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
-            serve_sse::json_escape(model) +
-            "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+        std::string role;
+        if (fast_sse) {
+            role.reserve(cid.size() + model.size() + 192U);
+            role += "data: {\"id\":\"";
+            serve_sse::append_json_escaped_fast(role, cid);
+            role += "\",\"object\":\"chat.completion.chunk\",\"model\":\"";
+            serve_sse::append_json_escaped_fast(role, model);
+            role += "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+        } else {
+            role = "data: {\"id\":\"" + serve_sse::json_escape(cid) +
+                "\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
+                serve_sse::json_escape(model) +
+                "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+        }
         client_ok = send_sse(role);
     }
     const uint64_t ka_ms = keepalive_interval_ms > 0u
@@ -511,13 +521,13 @@ inline std::string format_text_completion_json(
         std::string out;
         out.reserve(id.size() + model.size() + text.size() + finish_reason.size() + 320U);
         out += "{\"id\":\"";
-        serve_sse::append_json_escaped(out, id);
+        serve_sse::append_json_escaped_fast(out, id);
         out += "\",\"object\":\"text_completion\",\"created\":1766188800,\"model\":\"";
-        serve_sse::append_json_escaped(out, model);
+        serve_sse::append_json_escaped_fast(out, model);
         out += "\",\"choices\":[{\"index\":0,\"text\":\"";
-        serve_sse::append_json_escaped(out, text);
+        serve_sse::append_json_escaped_fast(out, text);
         out += "\",\"finish_reason\":\"";
-        serve_sse::append_json_escaped(out, finish_reason);
+        serve_sse::append_json_escaped_fast(out, finish_reason);
         out += "\"}],\"usage\":";
         out += serve_sse::format_usage_json(m);
         out += ",\"timings\":";

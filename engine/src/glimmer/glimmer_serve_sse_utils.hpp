@@ -15,6 +15,7 @@
 // ============================================================================
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,9 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #if !defined(_WIN32)
 #include <cerrno>
 #include <sys/socket.h>
@@ -156,6 +160,104 @@ inline void append_json_escaped(std::string& out, std::string_view s) {
       if (valid_lead && (c1 & 0xC0U) == 0x80U && (c2 & 0xC0U) == 0x80U &&
           (c3 & 0xC0U) == 0x80U) {
         out.append(s.data() + i, 4U);
+        i += 4U;
+        continue;
+      }
+    }
+    out += "\xEF\xBF\xBD";
+    ++i;
+  }
+}
+
+#if defined(__SSE2__)
+// One bit per byte: set for controls (<0x20), high bytes (>=0x80), quote or backslash.
+[[nodiscard, gnu::always_inline]] inline unsigned json_unsafe_ascii_mask16(
+    const char* p) noexcept {
+  const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+  const __m128i lt20 = _mm_cmplt_epi8(v, _mm_set1_epi8(0x20));
+  const __m128i quote = _mm_cmpeq_epi8(v, _mm_set1_epi8('"'));
+  const __m128i slash = _mm_cmpeq_epi8(v, _mm_set1_epi8('\\'));
+  return static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(lt20, _mm_or_si128(quote, slash))));
+}
+#endif
+
+// Same bytes as append_json_escaped(), but scans whole safe ASCII runs with
+// SIMD and appends them in one call instead of pushing per byte. Selected only
+// by the default-OFF STRATA_KFD_FAST_SSE=1 opt-in.
+inline void append_json_escaped_fast(std::string& out, std::string_view s) {
+  out.reserve(out.size() + s.size() + 16U);
+  const char* const data = s.data();
+  const size_t n = s.size();
+  size_t i = 0U;
+  while (i < n) {
+    const size_t run = i;
+#if defined(__SSE2__)
+    while (i + 16U <= n) {
+      const unsigned unsafe = json_unsafe_ascii_mask16(data + i);
+      if (unsafe == 0U) {
+        i += 16U;
+        continue;
+      }
+      i += static_cast<size_t>(std::countr_zero(unsafe));
+      break;
+    }
+#endif
+    while (i < n) {
+      const unsigned char c = static_cast<unsigned char>(data[i]);
+      if (c >= 0x20U && c < 0x80U && c != '"' && c != '\\') {
+        ++i;
+        continue;
+      }
+      break;
+    }
+    if (i > run) out.append(data + run, i - run);
+    if (i >= n) break;
+    const unsigned char c0 = static_cast<unsigned char>(data[i]);
+    if (c0 < 0x80U) {
+      switch (c0) {
+        case '"':  out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default: {
+          static constexpr char kHex[] = "0123456789abcdef";
+          out += "\\u00";
+          out.push_back(kHex[(c0 >> 4U) & 0x0FU]);
+          out.push_back(kHex[c0 & 0x0FU]);
+          break;
+        }
+      }
+      ++i;
+      continue;
+    }
+    const size_t remain = n - i;
+    if (c0 >= 0xC2U && c0 <= 0xDFU && remain >= 2U) {
+      const unsigned char c1 = static_cast<unsigned char>(data[i + 1U]);
+      if ((c1 & 0xC0U) == 0x80U) {
+        out.append(data + i, 2U);
+        i += 2U;
+        continue;
+      }
+    } else if (c0 >= 0xE0U && c0 <= 0xEFU && remain >= 3U) {
+      const unsigned char c1 = static_cast<unsigned char>(data[i + 1U]);
+      const unsigned char c2 = static_cast<unsigned char>(data[i + 2U]);
+      const bool valid_lead = (c0 != 0xE0U || c1 >= 0xA0U) && (c0 != 0xEDU || c1 < 0xA0U);
+      if (valid_lead && (c1 & 0xC0U) == 0x80U && (c2 & 0xC0U) == 0x80U) {
+        out.append(data + i, 3U);
+        i += 3U;
+        continue;
+      }
+    } else if (c0 >= 0xF0U && c0 <= 0xF4U && remain >= 4U) {
+      const unsigned char c1 = static_cast<unsigned char>(data[i + 1U]);
+      const unsigned char c2 = static_cast<unsigned char>(data[i + 2U]);
+      const unsigned char c3 = static_cast<unsigned char>(data[i + 3U]);
+      const bool valid_lead = (c0 != 0xF0U || c1 >= 0x90U) && (c0 != 0xF4U || c1 < 0x90U);
+      if (valid_lead && (c1 & 0xC0U) == 0x80U && (c2 & 0xC0U) == 0x80U &&
+          (c3 & 0xC0U) == 0x80U) {
+        out.append(data + i, 4U);
         i += 4U;
         continue;
       }
@@ -663,7 +765,7 @@ class SseChunkFormatter {
 
  private:
   void append_escaped(std::string_view text) {
-    if (fast_escape_) append_json_escaped(frame_, text);
+    if (fast_escape_) append_json_escaped_fast(frame_, text);
     else frame_ += json_escape(text);
   }
 
@@ -684,13 +786,13 @@ inline std::string format_non_stream_completion(
     std::string out;
     out.reserve(cid.size() + model.size() + content.size() + finish_reason.size() + 384U);
     out += "{\"id\":\"";
-    append_json_escaped(out, cid);
+    append_json_escaped_fast(out, cid);
     out += "\",\"object\":\"chat.completion\",\"model\":\"";
-    append_json_escaped(out, model);
+    append_json_escaped_fast(out, model);
     out += "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
-    append_json_escaped(out, content);
+    append_json_escaped_fast(out, content);
     out += "\"},\"finish_reason\":\"";
-    append_json_escaped(out, finish_reason);
+    append_json_escaped_fast(out, finish_reason);
     out += "\"}]";
     out += ",\"usage\":";
     out += format_usage_json(m);

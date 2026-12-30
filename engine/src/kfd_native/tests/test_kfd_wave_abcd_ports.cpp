@@ -3867,7 +3867,7 @@ void test_fast_utf8_validator_parity() {
     const std::vector<std::string> fragments = {
         "a", "\xC3\xA9", "\xE6\x97\xA5", "\xF0\x9F\x9A\x80", "\xE2\x80\x94", "xyz",
     };
-    for (size_t off = 0; off < 40; ++off) {
+    for (size_t off = 0; off < 80; ++off) {
         for (const auto& frag : fragments) {
             std::string s(off, 'a');
             s += frag;
@@ -3898,13 +3898,13 @@ void test_fast_utf8_validator_parity() {
     for (int iter = 0; iter < 20000; ++iter) {
         std::string s;
         if ((iter & 1) == 0) {
-            const size_t len = static_cast<size_t>(next() % 96U);
+            const size_t len = static_cast<size_t>(next() % 192U);
             while (s.size() < len) s += fragments[static_cast<size_t>(next() % fragments.size())];
             while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0U) == 0x80U) {
                 s.pop_back();
             }
         } else {
-            const size_t len = static_cast<size_t>(next() % 96U);
+            const size_t len = static_cast<size_t>(next() % 192U);
             s.resize(len);
             for (char& c : s) c = static_cast<char>(next() & 0xFFU);
         }

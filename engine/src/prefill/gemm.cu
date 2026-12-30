@@ -1,5 +1,6 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
+#include "strata/prefill/w16_cache_reserve.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
@@ -13,6 +14,17 @@
 #include "wmma_gemm.h"
 #endif
 #include "prefill_env_config.hpp"
+
+namespace strata::prefill {
+int64_t Gemm::w16_device_reserve_by_device_[Gemm::kW16MaxDevices] = {};
+void Gemm::set_w16_device_reserve_mib(int device, int64_t mib) {
+    if (device < 0 || device >= kW16MaxDevices) return;
+    w16_device_reserve_by_device_[device] = std::clamp<int64_t>(mib, 0, 1ll << 30);
+}
+int64_t Gemm::w16_device_reserve_mib(int device) {
+    return (device >= 0 && device < kW16MaxDevices) ? w16_device_reserve_by_device_[device] : 0;
+}
+} // namespace strata::prefill
 #if defined(STRATA_WMMA_GFX11)
 #include "strata/prefill/shared_pfg.hpp"
 #endif
@@ -1158,6 +1170,12 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     // prompt path uses (~6 GB for Qwen3.8).  STRATA_PF_W16_CACHE_MIB=N is an explicit budget (2 GiB kept free, as before),
     // =0 turns it off.
     if (w16_budget_ < 0) {
+        int w16_dev = -1;
+        (void) cudaGetDevice(&w16_dev);
+        w16_device_reserve_ = w16_device_reserve_mib(w16_dev) << 20;
+        if (const char* dr = std::getenv("STRATA_PF_W16_DEVICE_RESERVE_MIB")) {
+            w16_device_reserve_ = std::clamp<int64_t>(parse_i64_safe(dr, 0), 0, 1ll << 30) << 20;
+        }
         const char* v = std::getenv("STRATA_PF_W16_CACHE_MIB");
         if (v != nullptr && std::strcmp(v, "auto") == 0) {
             // STRATA_PF_W16_CACHE_MIB=auto (tester switch, round0212 item 7): the automatic sizing - weights are cached while the card
@@ -1188,9 +1206,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) { cw = e.d; break; }
         if (cw == nullptr && bytes_ok && bytes > 0 && w16_used_ <= w16_budget_ - bytes) {
             size_t fb = 0, tb = 0;
-            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) w16_reserve_ &&
-                fb - (size_t) w16_reserve_ > (size_t) bytes &&
-                cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
+            const bool info_ok = cudaMemGetInfo(&fb, &tb) == cudaSuccess;
+            const auto add = strata::prefill::w16_cache_add_decision(
+                true, info_ok ? (int64_t) fb : 0, bytes, w16_device_reserve_, w16_reserve_);
+            if (info_ok && add.allow_add && cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
                 strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
                 w16_.push_back({W_blocks, ggml_type, N, K, cw});
                 w16_used_ += bytes;
@@ -1200,7 +1219,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 if (w16_budget_ > 0 && !w16_logged_) {
                     w16_logged_ = true;
                     std::fprintf(stderr, "strata prefill: FP16 weight cache %lld MiB (the card keeps %lld MiB free; STRATA_PF_W16_CACHE_MIB=0 turns it off)\n",
-                                 (long long) (w16_used_ >> 20), (long long) (w16_reserve_ >> 20));
+                                 (long long) (w16_used_ >> 20), (long long) (add.effective_reserve_bytes >> 20));
                 }
                 w16_budget_ = w16_used_ > 0 ? w16_used_ : 0;   // out of room: stop trying
             }

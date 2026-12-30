@@ -113,14 +113,24 @@ private:
     int64_t w16_budget_ = -1;   // bytes; -1: env not read yet, 0: off
     int64_t w16_used_ = 0;
     int64_t w16_reserve_ = 2ll << 30;   // VRAM kept free after a cached weight
+    int64_t w16_device_reserve_ = 0;    // X30: target GPU's effective reserve (bytes); per Gemm, never inherited on reload
     bool w16_logged_ = false;
     static constexpr int64_t kW16AutoReserve = 3ll << 30;
 public:
+    static constexpr int kW16MaxDevices = 8;
     /// The engine's own default for the FP16 weight cache when STRATA_PF_W16_CACHE_MIB is not set: true -> sized by the card (weights are cached while
     /// kW16AutoReserve stays free).  generate.cpp sets it on Linux CUDA when the engine runs batch slots (round0212 item 7).  =0 in the environment wins.
     static void set_w16_auto_default(bool on) { w16_auto_default_().store(on); }
+    /// X30 (#10833): per-device effective VRAM reserve for the W16 cache decision, keyed by GPU ordinal so a
+    /// model reload on another GPU cannot inherit a stale reserve.  Negative values are ignored, `mib` is clamped.
+    static void set_w16_device_reserve_mib(int device, int64_t mib);
+    static int64_t w16_device_reserve_mib(int device);
+    /// Per-instance override for the target GPU's reserve in bytes (0: use the device table / W16 reserve only).
+    void set_w16_device_reserve(int64_t bytes) { w16_device_reserve_ = bytes > 0 ? bytes : 0; }
+    int64_t w16_device_reserve() const { return w16_device_reserve_; }
 private:
     static std::atomic<bool>& w16_auto_default_() { static std::atomic<bool> v{false}; return v; }
+    static int64_t w16_device_reserve_by_device_[kW16MaxDevices];
     void* hipblaslt_state_ = nullptr;
     void* rocblas_state_ = nullptr;   // HIP: the rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING)
     void* mxfp8_state_ = nullptr;     // CUDA 12.8+ sm_120+: cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill state

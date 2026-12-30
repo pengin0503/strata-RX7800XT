@@ -10485,6 +10485,13 @@ int main(int argc, char** argv) {
     // form (gemm_w16_parity, greedy identity 12/12, first-token KL 0); +3.8% (c=1) .. +6.6% (c=8) total tokens/s on l620.  It takes only VRAM beyond
     // 3 GiB kept free; STRATA_PF_W16_CACHE_MIB=0 turns it off, =N is an explicit budget.
     if (o.batch >= 2) strata::prefill::Gemm::set_w16_auto_default(true);
+    // X30 (#10833): the target GPU's effective reserve is the floor the W16 weight-cache addition must leave.
+    // Keyed by device ordinal, so reloading a model on another GPU never inherits this device's reserve.
+    {
+        int w16_dev = -1;
+        if (cudaGetDevice(&w16_dev) == cudaSuccess)
+            strata::prefill::Gemm::set_w16_device_reserve_mib(w16_dev, o.vram_reserve_mib);
+    }
 #endif
     // #533: --vram-elastic: the caches in physical segments (the VRAM command resizes them between requests).  Serve
     // mode, no helper caches; a layer split resizes every card's segmented cache with its own reserve (address-stable

@@ -163,6 +163,22 @@ export const OPTIN_FLAG_SPECS = Object.freeze([
     defaultValue: '0',
     category: 'transfer',
   }),
+  Object.freeze({
+    key: 'STRATA_KFD_FAST_SSE',
+    label: 'KFD Single-Pass SSE JSON Escaping',
+    pr: 'rx7800xt-opt',
+    description: 'Escape SSE JSON payloads in-place without a temporary string (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'transfer',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_GGUF_MMAP_PARSE',
+    label: 'KFD Mmap GGUF Parse Path',
+    pr: 'rx7800xt-opt',
+    description: 'Memory-backed GGUF cursor and mapped weight-map inspection during KFD load (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'transfer',
+  }),
 ]);
 
 export const OPTIN_FLAG_KEYS = Object.freeze(OPTIN_FLAG_SPECS.map(spec => spec.key));

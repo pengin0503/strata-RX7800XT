@@ -33,6 +33,37 @@ inline int64_t root_turn_boundary(const std::vector<T>& ids, int64_t last, int64
     return -1;
 }
 
+/// X21 (upstream #9729 / #7919 / #11531): start index of the first non-system turn after a run of
+/// leading consecutive system sections (tools and system instructions), strictly before `limit`
+/// (the final turn boundary).  Unlike a bare leading-role match, this never crosses a user or other
+/// non-system turn.  Returns -1 when the system role is unknown, the prompt does not open with a
+/// system turn, or a system section has no known closing turn boundary below `limit`.
+template <typename T>
+inline int64_t consecutive_system_root_boundary(const std::vector<T>& ids, int64_t limit,
+                                                int64_t turn_token, int64_t system_role) {
+    if (turn_token < 0 || system_role < 0 || limit <= 1 || limit > int64_t(ids.size())) return -1;
+    int64_t at = 0;
+    while (at < limit) {
+        if (int64_t(ids[std::size_t(at)]) != turn_token) return -1;
+        if (at + 1 >= limit || int64_t(ids[std::size_t(at + 1)]) != system_role) return at > 0 ? at : -1;
+        int64_t next = -1;
+        for (int64_t i = at + 2; i < limit; ++i)
+            if (int64_t(ids[std::size_t(i)]) == turn_token) { next = i; break; }
+        if (next < 0) return -1;   // boundary unknown: keep the current root search
+        at = next;
+    }
+    return -1;
+}
+
+/// X21: apply a candidate root boundary only when it still meets `minimum` and improves on `legacy`.
+/// With all experts resident (or exact checkpoint comparison) `chunk <= 0` keeps the exact position;
+/// otherwise the candidate is floored to a `chunk` boundary before the threshold and monotonicity checks.
+inline int64_t root_candidate_effective(int64_t candidate, int64_t legacy, int64_t minimum, int64_t chunk) {
+    if (candidate <= 0 || minimum <= 0) return legacy;
+    const int64_t c = chunk > 1 ? (candidate / chunk) * chunk : candidate;
+    return (c >= minimum && c > legacy) ? c : legacy;
+}
+
 inline int64_t message_checkpoint_boundary(const std::vector<int64_t>& ids, int64_t resume,
         int64_t turn_at, int64_t turn_token, int64_t min_prefix = 8192, int64_t max_tail = 1024) {
     if (resume < 0 || turn_token < 0 || turn_at <= resume || turn_at >= int64_t(ids.size()) ||

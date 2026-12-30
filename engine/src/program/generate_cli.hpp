@@ -228,6 +228,7 @@ struct Options {
     int64_t prompt_cache_root = 2048;
     int64_t turn_token = 248045;
     int64_t tail_role_token = -1;
+    int64_t system_role_token = -1;   // X21: known system role id after --turn-token, -1: unknown
     int64_t short_read = 64;
     bool short_read_set = false;
     bool prefill_head_alias = false;

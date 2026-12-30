@@ -4094,6 +4094,7 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, next_i64("--prompt-cache-root"));
         else if (a == "--turn-token") o.turn_token = next_i64("--turn-token");
         else if (a == "--tail-role-token") o.tail_role_token = next_i64("--tail-role-token");
+        else if (a == "--system-role-token") o.system_role_token = next_i64("--system-role-token");
         else if (a == "--short-read") { o.short_read = std::max(0LL, next_i64("--short-read")); o.short_read_set = true; }
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
         else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, next_int("--pipeline-windows")));
@@ -23782,6 +23783,20 @@ int main(int argc, char** argv) {
                         if (i >= o.prompt_cache_root) root_at = i;
                         break;
                     }
+            // X21 (upstream #9729 / #7919 / #11531, default-OFF opt-in): tools and system instructions
+            // may occupy several consecutive system sections; advance the shared chain root to the first
+            // non-system turn so both are reused.  Requires a known system role token, no images and a
+            // known boundary; a non-resident expert cache floors to a chunk boundary, and a candidate
+            // below --prompt-cache-root or not past the existing root is ignored.
+            if (env_atoi_ne0("STRATA_ROOT_CONSECUTIVE_SYSTEM") && req_imgs.empty() && last_turn > 1 &&
+                o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0)) {
+                const int64_t system_role = o.system_role_token >= 0 ? o.system_role_token : o.tail_role_token;
+                const int64_t candidate = strata::program::consecutive_system_root_boundary(
+                    ids, last_turn, o.turn_token, system_role);
+                const int64_t chunk = (all_experts_resident || env_atoi_ne0("STRATA_ROOT_CKPT_EXACT"))
+                                      ? 0 : std::max<int64_t>(1, sp.chunk());
+                root_at = strata::program::root_candidate_effective(candidate, root_at, o.prompt_cache_root, chunk);
+            }
             const bool message_checkpoint = env_atoi_ne0("STRATA_CACHE_MESSAGE_BOUNDARY");
             // Only add a snapshot; the existing token and image checks still decide reuse.
             // #6533: allow final turns up to 16384 tokens so branching follow-ups still find the message boundary.

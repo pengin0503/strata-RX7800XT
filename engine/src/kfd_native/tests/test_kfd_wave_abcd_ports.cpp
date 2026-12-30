@@ -4146,6 +4146,36 @@ void test_engine_host_dead_code_cleanup() {
     KFD_CHECK(rendered.find("hello") != std::string::npos);
 }
 
+// 44x. Deletion duty: surviving shared-row geometry, PM4 dispatch and SDMA v6
+// command-writer helpers remain usable after removing zero-consumer helpers.
+void test_host_dead_code_cleanup_wave18() {
+    using namespace strata::kfd;
+    static_assert(select_shared_row_splits(1, kSharedRowSwaWindow, 4096) == kSharedRowMinSplits);
+    static_assert(select_shared_row_splits(0, kSharedRowSwaWindow, 4096) == kSharedRowMaxSplits);
+    constexpr auto scratch = shared_row_scratch_bytes(true, kSharedRowSwaWindow, 4096, false);
+    static_assert(scratch.total == scratch.output + 2u * scratch.stats &&
+                  scratch.output > 0u && scratch.stats > 0u);
+    static_assert(SwaRingChunkHelper::position_of(100, 100, 2048) == 100);
+    static_assert(SwaRingChunkHelper::chunk_is_whole(0, 64, 100, 2048, 63, 0, 2048));
+
+    std::array<uint32_t, 256> words{};
+    pm4::StaticIB ib{words.data(), 0x100000ull, 0u, static_cast<uint32_t>(words.size())};
+    const pm4::KernelDispatchDesc kd{0x100100ull, 1u, 2u, 3u, 0u, true};
+    uint32_t* payload = ib.emit_dispatch(kd, 1u, 1u, 1u, 256u, 1u, 1u, {});
+    KFD_CHECK(payload == nullptr);
+    ib.emit_intra_chain_barrier();
+    ib.finalize();
+    KFD_CHECK(ib.size_dw > 0u && (ib.size_dw & 7u) == 0u);
+
+    std::array<uint32_t, 32> s{};
+    sdma6::CommandWriter w{s.data(), static_cast<uint32_t>(s.size()), 0u};
+    w.copy_linear(0x1000ull, 0x2000ull, 16u);
+    w.const_fill(0x3000ull, 0u, 64u);
+    w.fence32(0x4000ull, 1u);
+    w.trap(0u);
+    KFD_CHECK(w.count_dw == 7u + 5u + 4u + 2u);
+}
+
 // 45c. Model-independent GGUF load path: memory-backed GgufCursor, mapped
 // weight-map inspection and tokenizer load produce identical metadata/IDs to
 // the legacy file path (STRATA_KFD_GGUF_MMAP_PARSE=1, default OFF).
@@ -6552,6 +6582,7 @@ int main() {
     test_openai_request_single_pass_parity();
     test_fast_utf8_validator_parity();
     test_engine_host_dead_code_cleanup();
+    test_host_dead_code_cleanup_wave18();
     test_gguf_memory_load_path();
     test_tokenizer_flat_vocab_hash();
     test_tokenizer_flat_merge_ranks();

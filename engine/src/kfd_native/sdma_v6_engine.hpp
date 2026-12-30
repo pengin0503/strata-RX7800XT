@@ -7,16 +7,13 @@ namespace strata::kfd::sdma6 {
 
 // Verified against torvalds/linux drivers/gpu/drm/amd/amdgpu/sdma_v6_0_0_pkt_open.h
 // and drm-misc commit c379dcf797e5 (CONST_FILL CPV shift = 28).
-inline constexpr uint32_t OP_NOP         = 0u;
 inline constexpr uint32_t OP_COPY        = 1u;
 inline constexpr uint32_t OP_FENCE       = 5u;
 inline constexpr uint32_t OP_TRAP        = 6u;
 inline constexpr uint32_t OP_POLL_REGMEM = 8u;
 inline constexpr uint32_t OP_CONST_FILL  = 11u; // 0xB
-inline constexpr uint32_t OP_TIMESTAMP   = 13u; // 0xD
 
 inline constexpr uint32_t SUBOP_COPY_LINEAR          = 0u;
-inline constexpr uint32_t SUBOP_TIMESTAMP_GET_GLOBAL = 2u;
 inline constexpr uint32_t MTYPE_UC                   = 3u;
 
 enum class PollFunc : uint32_t {
@@ -31,11 +28,6 @@ struct CommandWriter {
     constexpr void emit(uint32_t dw) noexcept {
         assert(count_dw < capacity_dw);
         ptr[count_dw++] = dw;
-    }
-
-    constexpr void nop(uint32_t extra_dw = 0u) noexcept {
-        emit((OP_NOP & 0xFFu) | ((extra_dw & 0x3FFFu) << 16));
-        for (uint32_t i = 0; i < extra_dw; ++i) emit(0u);
     }
 
     // 7 DWORDs; HW count = byte_count - 1
@@ -117,19 +109,6 @@ struct CommandWriter {
         emit(static_cast<uint32_t>(interval) | ((static_cast<uint32_t>(retry_count) & 0xFFFu) << 16));
     }
 
-    // 3 DWORDs (8B-aligned destination)
-    constexpr void timestamp_global(uint64_t addr_va, uint32_t l2_policy = 0u,
-                                    bool llc_policy = false, bool cpv = false) noexcept {
-        assert((addr_va & 0x7ull) == 0);
-        const uint32_t hdr = (OP_TIMESTAMP & 0xFFu)
-                           | ((SUBOP_TIMESTAMP_GET_GLOBAL & 0xFFu) << 8)
-                           | ((l2_policy & 0x3u) << 24)
-                           | (static_cast<uint32_t>(llc_policy) << 26)
-                           | (static_cast<uint32_t>(cpv) << 28);
-        emit(hdr);
-        emit(static_cast<uint32_t>(addr_va) & ~0x7u);
-        emit(static_cast<uint32_t>(addr_va >> 32));
-    }
 };
 
 struct TimelineSignals {

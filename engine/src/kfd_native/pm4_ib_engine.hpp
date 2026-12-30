@@ -14,7 +14,6 @@ inline constexpr uint32_t pkt3(uint32_t op, uint32_t n_payload_dw, uint32_t low 
     return (3u << 30) | (((n_payload_dw - 1u) & 0x3FFFu) << 16) | ((op & 0xFFu) << 8) | (low & 0xFFu);
 }
 
-inline constexpr uint32_t OP_NOP             = 0x10u;
 inline constexpr uint32_t OP_DISPATCH_DIRECT = 0x15u;
 inline constexpr uint32_t OP_WAIT_REG_MEM    = 0x3Cu;
 inline constexpr uint32_t OP_INDIRECT_BUFFER = 0x3Fu;
@@ -26,10 +25,8 @@ inline constexpr uint32_t OP_SET_SH_REG      = 0x76u;
 // Compute SH Registers (base 0x2C00)
 inline constexpr uint32_t SH_REG_BASE              = 0x2C00u;
 inline constexpr uint32_t REG_COMPUTE_START_X      = 0x2E04u;
-inline constexpr uint32_t REG_COMPUTE_NUM_THREAD_X = 0x2E07u;
 inline constexpr uint32_t REG_COMPUTE_PGM_LO       = 0x2E0Cu;
 inline constexpr uint32_t REG_COMPUTE_PGM_RSRC1    = 0x2E12u;
-inline constexpr uint32_t REG_COMPUTE_PGM_RSRC2    = 0x2E13u;
 inline constexpr uint32_t REG_COMPUTE_RES_LIMITS   = 0x2E15u;
 inline constexpr uint32_t REG_COMPUTE_PGM_RSRC3    = 0x2E28u;
 inline constexpr uint32_t REG_COMPUTE_USER_DATA_0  = 0x2E40u;
@@ -39,9 +36,7 @@ inline constexpr uint32_t RSRC1_PRIV_GFX1101       = 1u << 20;
 
 // COMPUTE_DISPATCH_INITIATOR bitfields
 inline constexpr uint32_t DI_COMPUTE_SHADER_EN     = 1u << 0;
-inline constexpr uint32_t DI_PARTIAL_TG_EN         = 1u << 1;
 inline constexpr uint32_t DI_FORCE_START_AT_000    = 1u << 2;
-inline constexpr uint32_t DI_USE_THREAD_DIMS       = 1u << 5;
 inline constexpr uint32_t DI_ORDER_UNORDERED       = 1u << 6;
 inline constexpr uint32_t DI_CS_W32_EN             = 1u << 15;
 
@@ -95,7 +90,6 @@ inline constexpr uint32_t rel_w2(uint32_t data_sel, uint32_t int_sel, uint32_t d
 }
 
 // INDIRECT_BUFFER Word 3
-inline constexpr uint32_t IB_CHAIN                 = 1u << 20;
 inline constexpr uint32_t IB_VALID                 = 1u << 23;
 inline constexpr uint32_t IB_SIZE_MASK             = 0xFFFFFu;
 
@@ -158,21 +152,6 @@ struct alignas(64) StaticIB {
         emit(ref_val);
         emit(mask);
         emit(poll_interval);
-    }
-
-    // Step/tap completion signal (replaces hipEventRecord & hipStreamSynchronize)
-    constexpr void emit_release_mem64(uint64_t fence_va, uint64_t fence_val,
-                                      bool flush_gl2 = true, bool send_irq = false,
-                                      uint32_t int_ctxid = 0u) noexcept {
-        const uint32_t gcr = flush_gl2 ? REL_GCR_STEP_EXIT : (REL_GCR_GLV_INV | REL_GCR_GL1_INV);
-        emit(pkt3(OP_RELEASE_MEM, 7u, 0x00u));
-        emit(gcr | (EV_IDX_EOP << 8) | EV_BOTTOM_OF_PIPE_TS);
-        emit(rel_w2(REL_DATA_64, send_irq ? REL_INT_IRQ_WC : REL_INT_WC_NO_IRQ, 1u));
-        emit(static_cast<uint32_t>(fence_va) & ~7u);
-        emit(static_cast<uint32_t>(fence_va >> 32));
-        emit(static_cast<uint32_t>(fence_val));
-        emit(static_cast<uint32_t>(fence_val >> 32));
-        emit(int_ctxid);
     }
 
     // Hardware GPU clock timestamp written at EOP into GTT (8B aligned, 0 CPU overhead)
@@ -243,7 +222,6 @@ struct alignas(64) StaticIB {
         return *this;
     }
 
-    constexpr void patch_u32(uint32_t dw_idx, uint32_t val) noexcept { cpu_ptr[dw_idx] = val; }
 };
 
 // Aligned half-open range of complete PM4 packets, in DWORDs.

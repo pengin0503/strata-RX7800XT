@@ -22,13 +22,11 @@ namespace strata::kfd {
 
 inline constexpr int32_t kSharedRowSplitKeys    = 64;   // 4 x 16-key WMMA tiles per split
 inline constexpr int32_t kSharedRowTileKeys     = 16;   // RDNA3 WMMA 16x16x16
-inline constexpr int32_t kSharedRowQHeadsPerCta = 4;    // 4 Wave32 = 128 threads/CTA
 inline constexpr int32_t kSharedRowQHeadGroups  = 8;    // 32 Q-heads / 4 Q-heads per CTA
 inline constexpr int32_t kSharedRowMinSplits    = 16;   // live_range <= 2048
 inline constexpr int32_t kSharedRowMaxSplits    = 64;   // live_range > 2048
 inline constexpr int32_t kSharedRowHeadDim      = 128;
 inline constexpr int32_t kSharedRowNumQHeads    = 32;
-inline constexpr int32_t kSharedRowNumKvHeads   = 2;
 inline constexpr int32_t kSharedRowSwaWindow    = 2048; // exact 32 x 64-key splits
 inline constexpr uint32_t kSharedRowLdsBytes    = 27904u; // W12 upper bound; actual shared_row CTA uses 10,688 B
 
@@ -151,26 +149,6 @@ struct SharedRowScratchBytes {
     const auto stats = rows * kSharedRowNumQHeads * splits * sizeof(float);
     const auto output = stats * kSharedRowHeadDim;
     return {output, stats, output + 2 * stats};
-}
-
-struct SharedRowSplitBounds {
-    int32_t k_min{0};
-    int32_t k_limit{0};
-    int32_t s_begin{0};
-    int32_t s_end{0};
-};
-
-[[nodiscard]] constexpr SharedRowSplitBounds compute_shared_row_bounds(
-    int32_t q_min_pos, int32_t q_max_pos, int32_t is_swa,
-    int32_t swa_window, int32_t kv_cap) noexcept {
-    const int32_t k_min = (is_swa && q_min_pos >= swa_window) ? (q_min_pos - swa_window + 1) : 0;
-    const int32_t k_limit = (!is_swa && q_max_pos >= kv_cap) ? (kv_cap - 1) : q_max_pos;
-    return SharedRowSplitBounds{
-        .k_min = k_min,
-        .k_limit = k_limit,
-        .s_begin = k_min / kSharedRowSplitKeys,
-        .s_end = (k_limit >= 0) ? (k_limit / kSharedRowSplitKeys) : -1,
-    };
 }
 
 using glimmer::df2_hip::shared_row::first_owned_split;

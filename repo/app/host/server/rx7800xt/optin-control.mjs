@@ -880,7 +880,10 @@ export function createOptinAbRunner({
 
       child.on('close', code => {
         if (settled) return;
-        if (cancelRequested) {
+        // A benchmark that exited 0 wrote its report before the GUI cancel landed:
+        // never discard a successful run as canceled. A SIGTERM-killed child closes
+        // with code === null and is still reported as canceled.
+        if (cancelRequested && code !== 0) {
           finish({
             ...state,
             status: 'canceled',
@@ -989,6 +992,9 @@ export function createOptinAbRunner({
   function cancel() {
     if (state.status !== 'running' || !activeChild) return false;
     const child = activeChild;
+    // Only 'close' is pending for an already-terminated child; signalling its
+    // process group could hit a recycled PID and rewrite a completed run.
+    if (child.exitCode != null || child.signalCode != null) return false;
     cancelRequested = true;
     const killWith = (sig) => {
       // The Python A/B harness can spawn engine children; on Linux it leads its

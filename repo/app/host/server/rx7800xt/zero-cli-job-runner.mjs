@@ -633,6 +633,10 @@ export function createZeroCliJobRunner({
     const job = jobsById.get(id);
     if (!job) return null;
     if (job.status === 'running') {
+      const proc = activeProcs.get(id);
+      // A child that already exited (possibly via a signal) is only waiting for
+      // 'close'; never signal its process group or mark a finished job canceled.
+      if (proc && (proc.exitCode != null || proc.signalCode != null)) return toSnapshot(job);
       job.status = 'canceled';
       job.finishedAt = new Date().toISOString();
       job.summaryJa = `${job.labelJa}はキャンセルされました`;
@@ -643,7 +647,6 @@ export function createZeroCliJobRunner({
       if (handlers) {
         for (const handler of handlers) handler.flush();
       }
-      const proc = activeProcs.get(id);
       activeProcs.delete(id);
       if (proc && typeof proc.kill === 'function') {
         const killGroup = (sig) => {
@@ -654,7 +657,7 @@ export function createZeroCliJobRunner({
         };
         killGroup('SIGTERM');
         const forceTimer = setTimeout(() => {
-          if (proc.exitCode === null) killGroup('SIGKILL');
+          if (proc.exitCode == null && proc.signalCode == null) killGroup('SIGKILL');
         }, 3000);
         forceTimer.unref?.();
         proc.once?.('exit', () => clearTimeout(forceTimer));

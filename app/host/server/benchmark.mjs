@@ -137,6 +137,120 @@ export function stagePayload(id, instance, { maxContext, now = Date.now } = {}) 
 
 const round1 = n => Math.round(n * 10) / 10;
 
+const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const finiteNumber = value => {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string' && /^-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+};
+const positiveNumber = value => {
+  const n = finiteNumber(value);
+  return n !== null && n > 0 ? n : null;
+};
+const nonNegativeNumber = value => {
+  const n = finiteNumber(value);
+  return n !== null && n >= 0 ? n : null;
+};
+const nonNegativeCount = value => {
+  const n = finiteNumber(value);
+  return n !== null && Number.isInteger(n) && n >= 0 ? n : null;
+};
+const positiveCount = value => {
+  const n = nonNegativeCount(value);
+  return n !== null && n > 0 ? n : null;
+};
+
+/**
+ * Read one response frame (SSE terminal chunk or non-streaming JSON body) into the
+ * per-request timing state. Timings are only combined with usage from the same request:
+ * frames carrying another request id are ignored once the first id is seen.
+ */
+export function absorbEngineFrame(payload, state) {
+  if (!isRecord(payload) || !isRecord(state)) return state;
+  const frameId = typeof payload.id === 'string' && payload.id ? payload.id : null;
+  if (state.requestId && frameId && frameId !== state.requestId) return state;
+  if (frameId && !state.requestId) state.requestId = frameId;
+  if (isRecord(payload.timings)) state.timings = payload.timings;
+  if (isRecord(payload.usage)) state.usage = payload.usage;
+  return state;
+}
+
+/**
+ * Normalize engine timings/usage into one shape for both the upstream OpenAI-style
+ * fields (`prompt_per_second`, `predicted_per_second`, `prompt_n`, `predicted_n`,
+ * `draft_n`, `draft_n_accepted`) and the KFD streaming format (`prefill_ms`,
+ * `decode_ms`, `tok_per_s`, `cached_tokens`, `df2_avg_accept`).
+ *
+ * Total input, reused and fresh tokens stay separate; fresh prefill speed is
+ * `1000 * (prompt_tokens - cached_tokens) / prefill_ms` only when both counts and
+ * the duration are valid. KFD's `prefill_ms` includes park time (`parkIncluded`).
+ * Non-finite values, zero durations, conflicting/out-of-range cache counts and
+ * all-hit prompts never produce an exact fresh speed.
+ */
+export function deriveEngineMetrics(stageKind, timings, usage) {
+  const t = isRecord(timings) ? timings : {};
+  const u = isRecord(usage) ? usage : {};
+  const details = isRecord(u.prompt_tokens_details) ? u.prompt_tokens_details : {};
+
+  const promptN = positiveCount(t.prompt_n) ?? positiveCount(u.prompt_tokens) ?? null;
+  const predictedN = positiveCount(t.predicted_n) ?? positiveCount(u.completion_tokens) ?? null;
+  const usageCached = nonNegativeCount(details.cached_tokens) ?? nonNegativeCount(u.cached_tokens);
+  const timingCached = nonNegativeCount(t.cached_tokens);
+  let cachedN = null;
+  let cacheConflict = false;
+  if (usageCached !== null && timingCached !== null) {
+    if (usageCached === timingCached) cachedN = timingCached;
+    else cacheConflict = true;
+  } else {
+    cachedN = timingCached ?? usageCached;
+  }
+  if (cachedN !== null && promptN !== null && cachedN > promptN) cachedN = null;
+  const freshN = promptN !== null && cachedN !== null ? promptN - cachedN : null;
+
+  const prefillMs = positiveNumber(t.prefill_ms);
+  const decodeMs = positiveNumber(t.decode_ms);
+  const parkMs = nonNegativeNumber(t.park_ms);
+  const tokPerS = positiveNumber(t.tok_per_s);
+  const predictedPerSecond = positiveNumber(t.predicted_per_second);
+  const promptPerSecond = positiveNumber(t.prompt_per_second);
+  const df2AvgAcceptRaw = nonNegativeNumber(t.df2_avg_accept);
+
+  const freshTpsRaw = freshN !== null && freshN > 0 && prefillMs !== null
+    ? (freshN * 1000) / prefillMs
+    : null;
+  const freshTps = freshTpsRaw !== null && Number.isFinite(freshTpsRaw) && freshTpsRaw > 0 ? freshTpsRaw : null;
+  const decodeTps = tokPerS ?? predictedPerSecond;
+  const decodeSource = tokPerS !== null
+    ? 'engine:tok_per_s'
+    : predictedPerSecond !== null
+      ? 'engine:predicted_per_second'
+      : null;
+
+  return {
+    promptN,
+    predictedN,
+    cachedN,
+    freshN,
+    cacheConflict,
+    prefillMs,
+    decodeMs,
+    parkMs,
+    parkIncluded: prefillMs !== null,
+    tokPerS,
+    predictedPerSecond,
+    promptPerSecond,
+    df2AvgAccept: df2AvgAcceptRaw,
+    freshTps,
+    freshSource: freshTps !== null ? 'engine:prefill_ms' : null,
+    decodeTps,
+    decodeSource,
+    stageKind,
+  };
+}
+
 /** Remove directory paths, drive letters, file extensions, tokens, and control characters from a display string. */
 export function sanitizeLabel(raw, { max = 96, fallback = '' } = {}) {
   if (typeof raw !== 'string') return fallback;
@@ -401,6 +515,28 @@ export function sanitizeBenchmarkForCard(result, { showGpu = true, showCpu = tru
     if (row?.est === true) cleanRow.est = true;
     const n = Number(row?.n);
     if (Number.isFinite(n) && n > 0) cleanRow.n = Math.round(n);
+    const promptN = Number(row?.promptN);
+    if (Number.isFinite(promptN) && promptN > 0) cleanRow.promptN = Math.round(promptN);
+    const cachedN = Number(row?.cachedN);
+    if (Number.isFinite(cachedN) && cachedN >= 0) cleanRow.cachedN = Math.round(cachedN);
+    const freshN = Number(row?.freshN);
+    if (Number.isFinite(freshN) && freshN >= 0) cleanRow.freshN = Math.round(freshN);
+    const freshTps = Number(row?.freshTps);
+    if (Number.isFinite(freshTps) && freshTps > 0) {
+      cleanRow.freshTps = stage.id === 'prefill' ? Math.round(freshTps) : round1(freshTps);
+    }
+    const df2AvgAccept = Number(row?.df2AvgAccept);
+    if (Number.isFinite(df2AvgAccept) && df2AvgAccept >= 0) cleanRow.df2AvgAccept = round1(df2AvgAccept);
+    const decodeMs = Number(row?.decodeMs);
+    if (Number.isFinite(decodeMs) && decodeMs > 0) cleanRow.decodeMs = Math.round(decodeMs);
+    const draftN = Number(row?.draftN);
+    if (Number.isFinite(draftN) && draftN > 0) cleanRow.draftN = Math.round(draftN);
+    const draftAccepted = Number(row?.draftAccepted);
+    if (Number.isFinite(draftAccepted) && draftAccepted >= 0) cleanRow.draftAccepted = Math.round(draftAccepted);
+    if (typeof row?.tpsSource === 'string' && /^(?:engine(?::[a-z_]+)?|wall-clock)$/.test(row.tpsSource)) {
+      cleanRow.tpsSource = row.tpsSource;
+    }
+    if (row?.parkIncluded === true) cleanRow.parkIncluded = true;
     rows[stage.id] = cleanRow;
   }
   const atMs = typeof result?.at === 'number' && Number.isFinite(result.at)
@@ -473,8 +609,7 @@ async function runSingleStage({
   let lastTokenAt = null;
   let chunks = 0;
   let chars = 0;
-  let timings = null;
-  let usage = null;
+  const timingState = { timings: null, usage: null, requestId: null };
   let lastTickAt = 0;
 
   const armWriteCap = () => {
@@ -505,16 +640,19 @@ async function runSingleStage({
     lastTickAt = t;
     const elapsedMs = t - startedAt;
     const decodeMs = firstTokenAt !== null ? t - firstTokenAt : 0;
-    const tokens = usage?.completion_tokens > 0 ? usage.completion_tokens : estimateTokens();
+    const tokens = timingState.usage?.completion_tokens > 0 ? timingState.usage.completion_tokens : estimateTokens();
+    const liveTimings = timingState.timings;
     let liveTps = null;
     if (stage.kind === 'write') {
-      if (Number.isFinite(timings?.predicted_per_second) && timings.predicted_per_second > 0) {
-        liveTps = round1(timings.predicted_per_second);
+      if (Number.isFinite(liveTimings?.tok_per_s) && liveTimings.tok_per_s > 0) {
+        liveTps = round1(liveTimings.tok_per_s);
+      } else if (Number.isFinite(liveTimings?.predicted_per_second) && liveTimings.predicted_per_second > 0) {
+        liveTps = round1(liveTimings.predicted_per_second);
       } else if (tokens > 0 && decodeMs >= 150) {
         liveTps = round1(tokens / (decodeMs / 1000));
       }
-    } else if (Number.isFinite(timings?.prompt_per_second) && timings.prompt_per_second > 0) {
-      liveTps = Math.round(timings.prompt_per_second);
+    } else if (Number.isFinite(liveTimings?.prompt_per_second) && liveTimings.prompt_per_second > 0) {
+      liveTps = Math.round(liveTimings.prompt_per_second);
     }
     const pct = stage.kind === 'write'
       ? Math.min(99, Math.max(
@@ -557,8 +695,7 @@ async function runSingleStage({
     // Support non-streaming JSON fallback if a test or engine ignores stream:true.
     if (!response.body || contentType.includes('application/json')) {
       const body = await response.json();
-      if (body?.timings) timings = body.timings;
-      if (body?.usage) usage = body.usage;
+      absorbEngineFrame(body, timingState);
       const content = body?.choices?.[0]?.message?.content ?? '';
       if (typeof content === 'string' && content.length > 0) {
         firstTokenAt = startedAt;
@@ -578,8 +715,7 @@ async function runSingleStage({
         let parsed;
         try { parsed = JSON.parse(trimmed); } catch { return false; }
         if (parsed?.error) throw new Error(parsed.error.message ?? 'Benchmark stage failed.');
-        if (parsed?.timings) timings = parsed.timings;
-        if (parsed?.usage) usage = parsed.usage;
+        absorbEngineFrame(parsed, timingState);
         const choice = parsed?.choices?.[0];
         const delta = choice?.delta;
         const piece = (typeof delta?.content === 'string' ? delta.content : '')
@@ -653,45 +789,74 @@ async function runSingleStage({
   if (userSignal?.aborted) throw Object.assign(new Error('Benchmark stopped.'), { name: 'AbortError', cancelled: true });
 
   const endedAt = now();
-  const predictedN = Number(timings?.predicted_n) > 0
-    ? Number(timings.predicted_n)
-    : Number(usage?.completion_tokens) > 0
-      ? Number(usage.completion_tokens)
-      : estimateTokens();
-  const promptN = Number(timings?.prompt_n) > 0
-    ? Number(timings.prompt_n)
-    : Number(usage?.prompt_tokens) > 0
-      ? Number(usage.prompt_tokens)
-      : estimatedPromptTokens;
+  const derived = deriveEngineMetrics(stage.kind, timingState.timings, timingState.usage);
+  const estimatedN = estimateTokens();
+  const predictedN = derived.predictedN ?? (estimatedN > 0 ? estimatedN : 0);
+  const promptN = derived.promptN ?? (Number(estimatedPromptTokens) > 0 ? Number(estimatedPromptTokens) : 0);
+  const sharedFields = {};
+  if (promptN > 0) sharedFields.promptN = Math.round(promptN);
+  if (derived.cachedN !== null) sharedFields.cachedN = derived.cachedN;
+  if (derived.freshN !== null) sharedFields.freshN = derived.freshN;
+  if (derived.df2AvgAccept !== null) sharedFields.df2AvgAccept = derived.df2AvgAccept;
+  if (derived.parkIncluded) sharedFields.parkIncluded = true;
+  const shortenedField = shortened ? { shortened: true } : {};
 
   if (stage.kind === 'read') {
-    const enginePromptTps = Number(timings?.prompt_per_second);
     const n = Number.isFinite(promptN) && promptN > 0 ? Math.round(promptN) : null;
-    if (Number.isFinite(enginePromptTps) && enginePromptTps > 0) {
+    if (!capped && derived.promptPerSecond !== null) {
       return {
-        tps: Math.round(enginePromptTps),
+        tps: Math.round(derived.promptPerSecond),
         ...(n ? { n } : {}),
-        ...(shortened ? { shortened: true } : {}),
+        ...sharedFields,
+        tpsSource: 'engine:prompt_per_second',
+        ...shortenedField,
       };
+    }
+    if (!capped && derived.freshTps !== null) {
+      const freshTps = Math.round(derived.freshTps);
+      if (freshTps > 0) {
+        return {
+          tps: freshTps,
+          ...(n ? { n } : {}),
+          ...sharedFields,
+          freshTps: round1(derived.freshTps),
+          tpsSource: 'engine:prefill_ms',
+          ...shortenedField,
+        };
+      }
+    }
+    if (derived.freshN === 0) {
+      // All-hit prompt: there is no fresh prefill speed to report; leave the row blank.
+      return null;
     }
     if (n && n > 0) {
       const readMs = Math.max(10, (firstTokenAt ?? endedAt) - startedAt);
       const tps = Math.round(n / (readMs / 1000));
-      if (tps > 0) return { tps, n, est: true, ...(shortened ? { shortened: true } : {}) };
+      if (tps > 0) {
+        return {
+          tps,
+          n,
+          est: true,
+          tpsSource: 'wall-clock',
+          ...sharedFields,
+          ...shortenedField,
+        };
+      }
     }
     return null;
   }
 
   // Writing stage (conv / struct / prose)
-  const engineDecodeTps = Number(timings?.predicted_per_second);
-  if (Number.isFinite(engineDecodeTps) && engineDecodeTps > 0) {
-    const row = { tps: round1(engineDecodeTps) };
+  if (!capped && derived.decodeTps !== null) {
+    const row = { tps: round1(derived.decodeTps), tpsSource: derived.decodeSource, ...sharedFields };
     if (predictedN > 0) row.n = Math.round(predictedN);
-    const draftN = Number(timings?.draft_n);
-    const draftAccepted = Number(timings?.draft_n_accepted);
-    if (Number.isFinite(draftN) && draftN > 0) {
-      row.draftN = Math.round(draftN);
-      if (Number.isFinite(draftAccepted) && draftAccepted >= 0) row.draftAccepted = Math.round(draftAccepted);
+    if (derived.decodeMs !== null) row.decodeMs = derived.decodeMs;
+    const rawTimings = isRecord(timingState.timings) ? timingState.timings : {};
+    const draftN = nonNegativeCount(rawTimings.draft_n);
+    const draftAccepted = nonNegativeCount(rawTimings.draft_n_accepted);
+    if (draftN !== null && draftN > 0) {
+      row.draftN = draftN;
+      if (draftAccepted !== null) row.draftAccepted = draftAccepted;
     }
     return row;
   }
@@ -699,7 +864,15 @@ async function runSingleStage({
     const decodeEnd = lastTokenAt && lastTokenAt > (firstTokenAt ?? startedAt) ? lastTokenAt : endedAt;
     const decodeMs = Math.max(50, decodeEnd - (firstTokenAt ?? startedAt));
     const tps = round1(predictedN / (decodeMs / 1000));
-    if (tps > 0) return { tps, n: Math.round(predictedN), est: true };
+    if (tps > 0) {
+      return {
+        tps,
+        n: Math.round(predictedN),
+        est: true,
+        tpsSource: 'wall-clock',
+        ...sharedFields,
+      };
+    }
   }
   return null;
 }

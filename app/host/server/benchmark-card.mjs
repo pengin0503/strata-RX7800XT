@@ -72,6 +72,28 @@ export function sanitizeBenchmarkForCard(result, { showGpu = true, showCpu = tru
     if (row?.est === true) cleanRow.est = true;
     const n = Number(row?.n);
     if (Number.isFinite(n) && n > 0) cleanRow.n = Math.round(n);
+    const promptN = Number(row?.promptN);
+    if (Number.isFinite(promptN) && promptN > 0) cleanRow.promptN = Math.round(promptN);
+    const cachedN = Number(row?.cachedN);
+    if (Number.isFinite(cachedN) && cachedN >= 0) cleanRow.cachedN = Math.round(cachedN);
+    const freshN = Number(row?.freshN);
+    if (Number.isFinite(freshN) && freshN >= 0) cleanRow.freshN = Math.round(freshN);
+    const freshTps = Number(row?.freshTps);
+    if (Number.isFinite(freshTps) && freshTps > 0) {
+      cleanRow.freshTps = stage.id === 'prefill' ? Math.round(freshTps) : round1(freshTps);
+    }
+    const df2AvgAccept = Number(row?.df2AvgAccept);
+    if (Number.isFinite(df2AvgAccept) && df2AvgAccept >= 0) cleanRow.df2AvgAccept = round1(df2AvgAccept);
+    const decodeMs = Number(row?.decodeMs);
+    if (Number.isFinite(decodeMs) && decodeMs > 0) cleanRow.decodeMs = Math.round(decodeMs);
+    const draftN = Number(row?.draftN);
+    if (Number.isFinite(draftN) && draftN > 0) cleanRow.draftN = Math.round(draftN);
+    const draftAccepted = Number(row?.draftAccepted);
+    if (Number.isFinite(draftAccepted) && draftAccepted >= 0) cleanRow.draftAccepted = Math.round(draftAccepted);
+    if (typeof row?.tpsSource === 'string' && /^(?:engine(?::[a-z_]+)?|wall-clock)$/.test(row.tpsSource)) {
+      cleanRow.tpsSource = row.tpsSource;
+    }
+    if (row?.parkIncluded === true) cleanRow.parkIncluded = true;
     rows[stage.id] = cleanRow;
   }
   const atMs = typeof result?.at === 'number' && Number.isFinite(result.at)

@@ -10,7 +10,21 @@ export const BENCHMARK_STAGES = [
   { id: 'prefill', label: 'Prefill' },
 ] as const;
 
-export interface BenchCardRow { tps: number; est?: boolean; n?: number }
+export interface BenchCardRow {
+  tps: number;
+  est?: boolean;
+  n?: number;
+  promptN?: number;
+  cachedN?: number;
+  freshN?: number;
+  freshTps?: number;
+  df2AvgAccept?: number;
+  decodeMs?: number;
+  draftN?: number;
+  draftAccepted?: number;
+  tpsSource?: string;
+  parkIncluded?: boolean;
+}
 export interface BenchCard {
   at: number;
   model: string;
@@ -44,7 +58,7 @@ export async function fetchBenchmarkCard(visibility: CardVisibility, signal?: Ab
 export function buildBenchShareText(card: BenchCard): string {
   const rows = BENCHMARK_STAGES.map(s => {
     const row = card.rows[s.id];
-    return row ? `${s.label}: ${row.tps}${row.est ? '~' : ''} tok/s` : null;
+    return row ? `${s.label}: ${row.tps}${row.est ? '~' : ''} tok/s${row.parkIncluded ? ' (park included)' : ''}` : null;
   }).filter(Boolean);
   const parts = [
     `My local ${card.model} benchmark with Strata:`,

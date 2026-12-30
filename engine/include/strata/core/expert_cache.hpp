@@ -226,6 +226,8 @@ public:
     /// Host bytes are copied into pinned staging before returning (safe for unbuffered/reused buffers).
     /// Always call `drain_pipelined_fills` before reading VRAM (`verify_slot` or compute).
     bool fill_slot_pipelined(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
+    /// Pipelined pinned H2D from split mmap BlobParts directly into the pinned staging ring (zero intermediate vector).
+    bool fill_slot_pipelined_parts(int32_t slot, const BlobPart* parts, int n, std::string& err);
     bool drain_pipelined_fills(std::string& err);
     /// perf-review D-4: `fill_slot_blocking`'s copy on the same (legacy) stream, but queued: many slots are refilled
     /// with one `sync_queued` at the end instead of a wait per slot. Same ordering against earlier work, same bytes.
@@ -277,7 +279,7 @@ private:
     bool ensure_blocking_staging(std::size_t bytes, std::string& err);
     uint8_t* blocking_staging_ = nullptr;
     std::size_t blocking_staging_bytes_ = 0;
-    static constexpr int kPipeRing = 4;
+    static constexpr int kPipeRing = 8;
     void* pipe_stream_ = nullptr;
     void* pipe_ev_[kPipeRing] = {};
     uint8_t* pipe_buf_[kPipeRing] = {};

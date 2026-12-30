@@ -305,10 +305,16 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     }
     if (!wmma_on || !sel_gfx12_device()) return false;
     {
+        const char* fast_e = std::getenv("STRATA_SELECT_WMMA_FAST");
+        const bool wmma_fast = !(fast_e != nullptr && fast_e[0] == '0');
         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
         const int64_t per = (int64_t) 4 * WITER * 16;
         const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + WQT - 1) / WQT));
-        block_scores_wmma_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        if (wmma_fast) {
+            block_scores_wmma_fast_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        } else {
+            block_scores_wmma_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        }
         block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc: %s\n", cudaGetErrorString(e)); std::exit(1); }
@@ -687,7 +693,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 // STRATA_SCORES_DX: 0 off, 1 on for any CUDA or ROCm/HIP Wave32 card; unset: on for CUDA cc 6.x/7.0 only,
 // default-OFF on ROCm/HIP (__HIP_PLATFORM_AMD__ / gfx1101) so default ΔKLD=0.0.
 // `sms`: the device's multiprocessors / CUs (the grid: as many CTAs as fit on each).
-static bool scores_dx_device(int& sms) {
+static bool scores_dx_device(int& sms, int64_t max_blocks) {
     const int env = [] {
         const char* v = std::getenv("STRATA_SCORES_DX");
         if (v == nullptr || *v == '\0') return -1;
@@ -696,11 +702,13 @@ static bool scores_dx_device(int& sms) {
         return end != v ? static_cast<int>(parsed) : -1;
     }();
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-    if (env <= 0) return false;
+    if (env == 0) return false;
+    if (env < 0 && max_blocks < 16384) return false;
     const auto* p = qsa_current_device_props();
     sms = (p != nullptr && p->warp_size == 32) ? p->multi_processor_count : 0;
     return sms > 0;
 #else
+    (void) max_blocks;
     if (env == 0) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
@@ -776,7 +784,7 @@ static bool scores_dx_launch(const float* pooled, const float* q_idx, const int3
 static bool qsa_block_scores_dx(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                 int64_t nq, int64_t max_blocks, float* scores, void* stream, bool nq16_checked) {
     int sms = 0;
-    if (nq < 1 || (nq > MQ && !(nq == 2 * MQ && nq16_checked)) || max_blocks <= 0 || !scores_dx_device(sms))
+    if (nq < 1 || (nq > MQ && !(nq == 2 * MQ && nq16_checked)) || max_blocks <= 0 || !scores_dx_device(sms, max_blocks))
         return false;
     const cudaStream_t st = (cudaStream_t) stream;
     bool launched = false;
@@ -810,9 +818,10 @@ static int topk_multi_mode() {
         return end != v ? static_cast<int>(parsed) : -1;
     }();
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-    if (env <= 0) return 0;
+    if (env == 0) return 0;
     const auto* p = qsa_current_device_props();
-    return (p != nullptr && p->warp_size == 32) ? 1 : 0;
+    if (p == nullptr || p->warp_size != 32) return 0;
+    return env > 0 ? 1 : 2;
 #else
     if (env >= 0) return env != 0 ? 1 : 0;
     int dev = 0;
@@ -873,7 +882,12 @@ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, 
     if (multi_scratch != nullptr && !old && active_blocks <= 0 && nq <= MT_MAXQ && s.idx_block == R &&
         cap >= qsa_selection_width(kTopkMaxCells, s)) {
         const int mode = topk_multi_mode();
-        if ((mode == 1 || (mode == 2 && max_blocks > (int64_t) TK_T * TK_PER)) &&
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+        constexpr int64_t kAutoMultiMinBlocks = 16384;
+#else
+        constexpr int64_t kAutoMultiMinBlocks = (int64_t) TK_T * TK_PER;
+#endif
+        if ((mode == 1 || (mode == 2 && max_blocks > kAutoMultiMinBlocks)) &&
             qsa_block_topk_multi(scores, steps, nq, max_blocks, cap, ids, stream, multi_scratch))
             return;
     }

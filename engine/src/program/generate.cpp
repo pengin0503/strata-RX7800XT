@@ -10053,7 +10053,13 @@ int main(int argc, char** argv) {
             if (cudaMemGetInfo(&fb_lv, &tb_lv) == cudaSuccess) {
                 int lv_res = strata::core::low_vram_auto_reserve_mib(true, o.vram_reserve_given, o.vram_reserve_mib, (uint64_t) tb_lv);
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-                if (lv_res > (int) kVramSafeMib) lv_res = (int) kVramSafeMib;
+                int hip_auto_res = (int) kVramSafeMib;
+#if defined(STRATA_HAVE_DFLASH2)
+                // Headless RX 7800 XT + RTX 3060 CUDA DFlash2 offload: 0 MiB DFlash2 on AMD leaves ~536 MiB free
+                // after 6-token graph capture at 384 MiB reserve, unlocking 10,240/10,240 zero-doorbell at 256K Q4_0.
+                if (use_df2 && df2.cuda_offload_active() && hip_auto_res > 384) hip_auto_res = 384;
+#endif
+                if (lv_res > hip_auto_res) lv_res = hip_auto_res;
 #endif
                 if (lv_res < o.vram_reserve_mib) {
                     std::fprintf(stderr, "strata generate: discrete Linux card (%.1f GiB): automatic reserve %d MiB (was %d MiB) to expand the expert cache (--vram-reserve-mib N sets it)\n",
@@ -10798,9 +10804,17 @@ int main(int argc, char** argv) {
                     (void) src.advise_pairs(sorted_pairs.data() + i + (size_t) fill_ahead, 1);
                 }
                 const auto& j = jobs[i];
-                const uint8_t* b = srcp->blob_stable(j.layer, j.expert);
                 const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(j.layer);
-                if (b == nullptr || !xcache.fill_slot_pipelined(j.slot, b, err, nb)) {
+                strata::core::BlobPart parts[3];
+                const int np = srcp->blob_parts(j.layer, j.expert, parts);
+                bool ok_fill = false;
+                if (np > 0) {
+                    ok_fill = xcache.fill_slot_pipelined_parts(j.slot, parts, np, err);
+                } else {
+                    const uint8_t* b = srcp->blob_stable(j.layer, j.expert);
+                    ok_fill = (b != nullptr) && xcache.fill_slot_pipelined(j.slot, b, err, nb);
+                }
+                if (!ok_fill) {
                     std::fprintf(stderr, "strata generate: the profile fill failed at sorted pair %zu: %s\n",
                                  i, err.c_str());
                     return 1;
@@ -26758,18 +26772,60 @@ int main(int argc, char** argv) {
         if (!lent.empty()) {
             const Clock::time_point tr = Clock::now();
             const bool blocking_refill = refill_blocking();
-            for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
-                const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
-                const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
-                if (b == nullptr || !(blocking_refill ? xcache.fill_slot_blocking(slot, b, err, nb)
-                                                      : xcache.fill_slot_queued(slot, b, err, nb))) {
+            std::vector<std::pair<int32_t, int32_t>> lent_pairs;
+            const int64_t rf_ahead = 256;
+            if (!blocking_refill && srcp == &src && lent.size() > 64) {
+                lent_pairs.reserve(lent.size());
+                for (const auto& [idx, sl] : lent) {
+                    (void) sl;
+                    lent_pairs.emplace_back((int32_t) (idx / g.n_expert), (int32_t) (idx % g.n_expert));
+                }
+                (void) src.advise_pairs(lent_pairs.data(), std::min<int64_t>(rf_ahead, (int64_t) lent_pairs.size()));
+            }
+            bool used_pipe = false;
+            bool used_queued = false;
+            for (size_t li = 0; li < lent.size(); ++li) {
+                if (!lent_pairs.empty() && li + (size_t) rf_ahead < lent_pairs.size()) {
+                    (void) src.advise_pairs(lent_pairs.data() + li + (size_t) rf_ahead, 1);
+                }
+                const int32_t i = lent[li].first;
+                const int32_t slot = lent[li].second;
+                const int64_t lay = i / g.n_expert;
+                const int64_t exp = i % g.n_expert;
+                const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(lay);
+                bool ok_rf = false;
+                if (blocking_refill) {
+                    const uint8_t* b = srcp->blob_stable(lay, exp);
+                    ok_rf = (b != nullptr) && xcache.fill_slot_blocking(slot, b, err, nb);
+                } else {
+                    const uint8_t* rb = (srcp == &src) ? src.resident_blob(lay, exp) : nullptr;
+                    if (rb != nullptr) {
+                        ok_rf = xcache.fill_slot_queued(slot, rb, err, nb);
+                        if (ok_rf) { srcp->note_async_read(rb, nullptr); used_queued = true; }
+                    } else {
+                        strata::core::BlobPart parts[3];
+                        const int np = srcp->blob_parts(lay, exp, parts);
+                        if (np > 0) {
+                            ok_rf = xcache.fill_slot_pipelined_parts(slot, parts, np, err);
+                            if (ok_rf) used_pipe = true;
+                        } else {
+                            const uint8_t* b = srcp->blob_stable(lay, exp);
+                            ok_rf = (b != nullptr) && xcache.fill_slot_pipelined(slot, b, err, nb);
+                            if (ok_rf) used_pipe = true;
+                        }
+                    }
+                }
+                if (!ok_rf) {
                     std::fprintf(stderr, "strata generate: refilling a lent slot failed: %s\n", err.c_str());
                     return 1;
                 }
-                if (!blocking_refill) srcp->note_async_read(b, nullptr);   // #1237
                 host_res[(size_t) i] = slot;
             }
-            if (!xcache.sync_queued(err)) {
+            if (used_pipe && !xcache.drain_pipelined_fills(err)) {
+                std::fprintf(stderr, "strata generate: refilling the lent slots (pipe) failed: %s\n", err.c_str());
+                return 1;
+            }
+            if (used_queued && !xcache.sync_queued(err)) {
                 std::fprintf(stderr, "strata generate: refilling the lent slots failed: %s\n", err.c_str());
                 return 1;
             }

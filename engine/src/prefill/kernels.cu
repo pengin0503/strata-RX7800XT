@@ -641,7 +641,9 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     if (variant == 1) {
         if (T > 0) {
             const int pp = pf_env_gdn_pp();
-            if (pp == 2)
+            // On 60-CU gfx1101, HV=32 x (S/C2CB=2) = 64 blocks leaves a 4-block tail wave (56 CUs idle),
+            // making quad_pp (128 balanced blocks, bit-exact) 11.7% faster than quad2c. Keep quad2c for HV>=48 or pp==3.
+            if (pp == 3 || (pp == 2 && HV * (S / C2CB) > 64))
                 gdn_rec_quad2c_kernel<<<HV * (S / C2CB), QTH, 0, hs>>>(state, h, gate, beta, y, T);
             else if (pp)
                 gdn_rec_quad_pp_kernel<<<HV * (S / QCB), QTH, 0, hs>>>(state, h, gate, beta, y, T);

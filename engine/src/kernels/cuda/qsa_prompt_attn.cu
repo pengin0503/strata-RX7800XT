@@ -15,6 +15,7 @@
 #include "strata/gfx1101/rdna3_external_kernels_adapt.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/octave_kv_gfx1101.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -823,11 +824,23 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     return false;   // gfx906: the tensor-core and WMMA kernels are not for it; the FP32 kernel runs
 #elif defined(__HIPCC__)
     // Direct HIP RDNA3/4 WMMA fast path: skip CUDA compute-capability attribute queries completely.
-    if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
-        pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head_kv > 0 && s.page_size > 0 &&
+    if (s.head_dim == HD && s.n_head_kv > 0 && s.page_size > 0 &&
         s.n_head == (int64_t) G * s.n_head_kv && cap > 0 && ids && steps && pools.page_table &&
-        hip_wmma_usable(policy_rows > 0 ? policy_rows : n_q, cap))
-        return launch_wmma(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream, nullptr, nullptr, 0, policy_rows);
+        hip_wmma_usable(policy_rows > 0 ? policy_rows : n_q, cap)) {
+        if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
+            pools.k_q4 == nullptr && pools.v_q4 == nullptr)
+            return launch_wmma(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream, nullptr, nullptr, 0, policy_rows);
+        const char* q4_off = std::getenv("STRATA_PROMPT_ATTN_Q4");
+        if (!(q4_off != nullptr && q4_off[0] == '0')) {
+            if (pools.k_q4 != nullptr && pools.v_q4 != nullptr)
+                return launch_wmma_q4(2, q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream, policy_rows);
+            if (pools.k_q != nullptr && pools.k_scale != nullptr && pools.v_q4 != nullptr) {
+                const char* tq4_e = std::getenv("STRATA_KV_V_TQ4");
+                const bool tq4 = tq4_e != nullptr && (tq4_e[0] == '1' || tq4_e[0] == 't' || tq4_e[0] == 'T');
+                return launch_wmma_q4(tq4 ? 4 : 3, q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream, policy_rows);
+            }
+        }
+    }
     return false;
 #else
     bool volta = false, turing = false, t75 = false;   // per call, from the CURRENT device (a layer split can mix Turing with newer cards)

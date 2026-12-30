@@ -632,11 +632,17 @@ function createBoundedOutputBuffer(maxChars = MAX_CAPTURED_OUTPUT_BYTES) {
       if (Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk)) {
         appendText(decoder.write(chunk));
       } else {
-        appendText(decoder.end() + String(chunk ?? ''));
+        // A string chunk cannot complete pending partial UTF-8 bytes; drop the
+        // trailing U+FFFD produced by decoder.end() instead of showing it in
+        // the GUI A/B diagnostics (pristine emitted '警告: 本語ログ' as '警告: ���語ログ').
+        appendText(decoder.end().replace(/\uFFFD$/, '') + String(chunk ?? ''));
       }
     },
     toString() {
-      const tail = decoder.end();
+      // An incomplete multi-byte sequence at stream end (killed subprocess)
+      // yields a trailing U+FFFD from decoder.end(); drop it rather than
+      // adding a replacement character to the GUI error text.
+      const tail = decoder.end().replace(/\uFFFD$/, '');
       if (tail) appendText(tail);
       if (totalChars === 0 || head >= chunks.length) return '';
       let out = head === 0 ? chunks.join('') : chunks.slice(head).join('');

@@ -105,3 +105,46 @@ test('string chunks and mixed byte/string output stay readable', async () => {
     rmSync(repoRoot, { recursive: true, force: true });
   }
 });
+
+test('string chunk after an incomplete UTF-8 byte sequence drops trailing U+FFFD', async () => {
+  const repoRoot = fakeAbRepo();
+  const child = fakeChild();
+  try {
+    const runner = createOptinAbRunner({ repoRoot, spawnFn: () => child });
+    const started = runner.start({ runs: 1, dryRun: true });
+    assert.equal(started.ok, true);
+
+    const partial = Buffer.from('警告: 本', 'utf8');
+    child.stderr.emit('data', partial.subarray(0, Buffer.byteLength('警告: ', 'utf8') + 1));
+    child.stderr.emit('data', '語ログ 50%\n');
+    child.emit('close', 1);
+
+    const done = await started.done;
+    assert.equal(done.status, 'error');
+    assert.equal(done.error, '警告: 語ログ 50%');
+    assert.ok(!done.error.includes('\uFFFD'));
+  } finally {
+    rmSync(repoRoot, { recursive: true, force: true });
+  }
+});
+
+test('incomplete multibyte tail at stream end does not add U+FFFD to GUI error', async () => {
+  const repoRoot = fakeAbRepo();
+  const child = fakeChild();
+  try {
+    const runner = createOptinAbRunner({ repoRoot, spawnFn: () => child });
+    const started = runner.start({ runs: 1, dryRun: true });
+    assert.equal(started.ok, true);
+
+    const bytes = Buffer.from('完了: 日本語', 'utf8');
+    child.stderr.emit('data', bytes.subarray(0, Buffer.byteLength('完了: ', 'utf8') + 1));
+    child.emit('close', 1);
+
+    const done = await started.done;
+    assert.equal(done.status, 'error');
+    assert.equal(done.error, '完了:');
+    assert.ok(!done.error.includes('\uFFFD'));
+  } finally {
+    rmSync(repoRoot, { recursive: true, force: true });
+  }
+});

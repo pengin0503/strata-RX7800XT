@@ -4,6 +4,7 @@
 #include "glimmer_utf8.hpp"
 #include "glimmer_serve_sse_utils.hpp"
 
+#include <cstdlib>
 #include <initializer_list>
 #include <utility>
 
@@ -65,7 +66,9 @@ inline bool read_fields(std::string_view src, size_t& pos, std::initializer_list
 inline bool read_request(std::string_view body, std::initializer_list<Field> fields) {
     size_t pos = 0;
     // Validate raw bytes once. The JSON parser checks escaped UTF-16 pairs.
-    if (!json::valid_utf8(body) || !read_fields(body, pos, fields)) return false;
+    const bool fast_utf8 =
+        json::simd_utf8_enabled(std::getenv("STRATA_KFD_FAST_UTF8"));
+    if (!json::valid_utf8(body, fast_utf8) || !read_fields(body, pos, fields)) return false;
     json::skip_json_ws(body, pos);
     return pos == body.size();
 }
@@ -213,7 +216,10 @@ template <bool IsChat, class Request>
 inline bool parse_openai_request(std::string_view body, Request& out, TokenLimits limits) {
     out = Request{};
     out.max_tokens = limits.default_tokens;
-    if (!json::valid_utf8(body)) return false;
+    if (!json::valid_utf8(
+            body, json::simd_utf8_enabled(std::getenv("STRATA_KFD_FAST_UTF8")))) {
+        return false;
+    }
 
     size_t pos = 0;
     json::skip_json_ws(body, pos);

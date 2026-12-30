@@ -3838,6 +3838,115 @@ void test_openai_request_single_pass_parity() {
     }
 }
 
+// 44h. SIMD RFC 3629 validator opt-in (STRATA_KFD_FAST_UTF8=1, default OFF)
+// must match the scalar reference on valid, invalid, boundary-straddling and
+// truncated sequences, and both request parsers must accept identical bodies.
+void test_fast_utf8_validator_parity() {
+    using namespace strata::glimmer::detail;
+    using namespace strata::glimmer::openai;
+    KFD_CHECK(!simd_utf8_enabled(nullptr));
+    KFD_CHECK(!simd_utf8_enabled(""));
+    KFD_CHECK(!simd_utf8_enabled("0"));
+    KFD_CHECK(!simd_utf8_enabled("true"));
+    KFD_CHECK(simd_utf8_enabled("1"));
+    const auto same_validity = [](std::string_view text) {
+        KFD_CHECK(valid_utf8(text, false) == valid_utf8(text, true));
+    };
+    same_validity("");
+    for (int a = 0; a < 256; ++a) {
+        std::string one(1, static_cast<char>(a));
+        same_validity(one);
+        for (int b = 0; b < 256; ++b) {
+            std::string two;
+            two.push_back(static_cast<char>(a));
+            two.push_back(static_cast<char>(b));
+            same_validity(two);
+        }
+    }
+    // Keep valid and truncated/straddling multibyte sequences at block edges.
+    const std::vector<std::string> fragments = {
+        "a", "\xC3\xA9", "\xE6\x97\xA5", "\xF0\x9F\x9A\x80", "\xE2\x80\x94", "xyz",
+    };
+    for (size_t off = 0; off < 40; ++off) {
+        for (const auto& frag : fragments) {
+            std::string s(off, 'a');
+            s += frag;
+            for (int trim = 0; trim < 6 && !s.empty(); ++trim) {
+                same_validity(s);
+                s.pop_back();
+            }
+        }
+    }
+    // Explicit invalid boundary sequences and overlong/surrogate/range edges.
+    const std::vector<std::string> invalid = {
+        "\xC0\x80", "\xC1\xBF", "\xE0\x80\x80", "\xE0\x9F\x80",
+        "\xED\xA0\x80", "\xED\xBF\xBF", "\xF0\x80\x80\x80",
+        "\xF0\x8F\xBF\xBF", "\xF4\x90\x80\x80", "\xF5\x80\x80\x80",
+        "\xFE", "\xFF", "\x80", "\xE6\x97", "\xF0\x9F\x9A",
+        std::string(16, 'a') + "\xF0\x9F\x9A",
+        std::string(15, 'a') + "\xF0\x9F\x9A\x80",
+        std::string(16, 'a') + "\xE0\xA0",
+    };
+    for (const auto& s : invalid) same_validity(s);
+    uint64_t state = 0x123456789ABCDEF0ULL;
+    const auto next = [&]() {
+        state ^= state << 13U;
+        state ^= state >> 7U;
+        state ^= state << 17U;
+        return state;
+    };
+    for (int iter = 0; iter < 20000; ++iter) {
+        std::string s;
+        if ((iter & 1) == 0) {
+            const size_t len = static_cast<size_t>(next() % 96U);
+            while (s.size() < len) s += fragments[static_cast<size_t>(next() % fragments.size())];
+            while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0U) == 0x80U) {
+                s.pop_back();
+            }
+        } else {
+            const size_t len = static_cast<size_t>(next() % 96U);
+            s.resize(len);
+            for (char& c : s) c = static_cast<char>(next() & 0xFFU);
+        }
+        same_validity(s);
+    }
+    // Long realistic prompts, including all-ASCII fast blocks.
+    std::string long_mixed;
+    for (int i = 0; i < 512; ++i) long_mixed += "int x = 42; // 日本語 🚀 hello ";
+    same_validity(long_mixed);
+    same_validity(std::string(4096, 'a') + "日本語" + std::string(31, 'b'));
+
+    const std::string chat_body =
+        R"({"messages":[{"role":"user","content":")" + long_mixed +
+        R"("}],"max_tokens":32,"stream":true})";
+    const std::string completion_body =
+        R"({"prompt":")" + long_mixed + R"(","max_tokens":16})";
+    const std::vector<std::string> bad_chat = {
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"ok\xFF\"}]}",
+        std::string(31, 'a') + "{\"messages\":[{\"role\":\"user\",\"content\":\"\xF0\x9F\x9A\"}]}",
+    };
+    ::unsetenv("STRATA_KFD_FAST_UTF8");
+    strata::glimmer::openai::ParsedChatReq chat_ref{};
+    strata::glimmer::openai::ParsedCompletionReq comp_ref{};
+    KFD_CHECK(strata::glimmer::openai::parse_openai_chat_request(chat_body, chat_ref));
+    KFD_CHECK(strata::glimmer::openai::parse_openai_completion_request(completion_body, comp_ref));
+    KFD_CHECK(::setenv("STRATA_KFD_FAST_UTF8", "1", 1) == 0);
+    strata::glimmer::openai::ParsedChatReq chat_fast{};
+    strata::glimmer::openai::ParsedCompletionReq comp_fast{};
+    KFD_CHECK(strata::glimmer::openai::parse_openai_chat_request(chat_body, chat_fast));
+    KFD_CHECK(strata::glimmer::openai::parse_openai_completion_request(completion_body, comp_fast));
+    KFD_CHECK(chat_fast.messages == chat_ref.messages &&
+              chat_fast.max_tokens == chat_ref.max_tokens &&
+              chat_fast.stream == chat_ref.stream);
+    KFD_CHECK(comp_fast.prompt == comp_ref.prompt &&
+              comp_fast.max_tokens == comp_ref.max_tokens);
+    for (const auto& bad : bad_chat) {
+        strata::glimmer::openai::ParsedChatReq got{};
+        KFD_CHECK(!strata::glimmer::openai::parse_openai_chat_request(bad, got));
+    }
+    ::unsetenv("STRATA_KFD_FAST_UTF8");
+}
+
 // 45c. Model-independent GGUF load path: memory-backed GgufCursor, mapped
 // weight-map inspection and tokenizer load produce identical metadata/IDs to
 // the legacy file path (STRATA_KFD_GGUF_MMAP_PARSE=1, default OFF).
@@ -6130,6 +6239,7 @@ int main() {
     test_http_json_response_format();
     test_http_content_length_parse();
     test_openai_request_single_pass_parity();
+    test_fast_utf8_validator_parity();
     test_gguf_memory_load_path();
     test_tokenizer_flat_vocab_hash();
     test_tokenizer_flat_merge_ranks();

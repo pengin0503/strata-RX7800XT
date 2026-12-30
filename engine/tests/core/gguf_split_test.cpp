@@ -238,6 +238,33 @@ int main(int argc, char** argv) {
         check(!error_of(paths).empty(), "a shard of another model (split.tensors.count differs) is refused");
     }
     {
+        // M1 (#12271): a swapped shard may carry an older total than shard 1's authoritative baseline.
+        TempDir d;
+        const auto paths = write_model(d.path, [](int i, auto& kv, auto&, uint64_t&) {
+            if (i == 3) kv = fixture::split_keys(3, 4, 5);    // older total from before the swap
+        });
+        check(error_of(paths).empty(), "a later shard with an older split.tensors.count is accepted");
+        check(strata::GgufModel(paths).find("output.weight", nullptr) != nullptr,
+              "the accepted swapped shard still owns its tensors");
+    }
+    {
+        // M1: a later shard may omit split.tensors.count entirely when shard 1 declares the baseline.
+        TempDir d;
+        const auto paths = write_model(d.path, [](int i, auto& kv, auto&, uint64_t&) {
+            if (i == 3) kv = {fixture::u16("split.no", 3), fixture::u16("split.count", 4)};
+        });
+        check(error_of(paths).empty(), "a later shard that omits split.tensors.count is accepted");
+    }
+    {
+        // M1: relaxing later totals keeps every other split check: directory mismatch, bad ordinal, duplicate name.
+        TempDir d;
+        const auto paths = write_model(d.path, [](int i, auto& kv, auto& ts, uint64_t&) {
+            if (i == 3) { kv = fixture::split_keys(3, 4, 5); ts.clear(); }
+        });
+        check(error_of(paths).find("split.tensors.count is 7") != std::string::npos,
+              "an older total still cannot hide a short tensor directory");
+    }
+    {
         TempDir d;
         const auto paths = write_model(d.path, [](int i, auto&, auto& ts, uint64_t&) {
             if (i == 3) ts.clear();                         // a directory short of split.tensors.count

@@ -41,6 +41,7 @@
 #include <algorithm>
 
 #include "strata/artifact/gguf_split.hpp"
+#include "strata/artifact/gguf_split_tensors.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/artifact/model_family.hpp"
 
@@ -698,7 +699,8 @@ private:
             const MetaValue* no = field(g, "split.no");
             const MetaValue* tc = field(g, "split.tensors.count");
             if (!count || !no || count->u != n || no->u != i ||
-                (total ? (!tc || tc->u != total->u) : tc != nullptr))
+                !strata::artifact::split_tensors_count_ok(total ? total->u : 0, total != nullptr,
+                                                          tc != nullptr, tc ? tc->u : 0))
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
                                          " of " + std::to_string(n) + " of this model (split.count / split.no / "
                                          "split.tensors.count)");

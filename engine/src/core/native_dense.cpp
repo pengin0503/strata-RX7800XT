@@ -5,6 +5,7 @@
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/gguf_split_tensors.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/hc_exact_q8.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -707,7 +708,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             return st;
         };
-        uint64_t split_count = 0, split_tensors = 0;
+        uint64_t split_count = 0, split_tensors = 0, actual_tensors = 0;
+        bool split_tensors_declared = false;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
         struct Projection {
@@ -735,13 +737,16 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (count && number && tensors && number->u == 0 && count->u > 1) {
                     split_count = count->u;
                     split_tensors = tensors->u;
+                    split_tensors_declared = true;
                 }
-            } else if (!have_architecture || !split_count || !count || !number || !tensors ||
+            } else if (!have_architecture || !split_count || !count || !number ||
                        count->u != split_count || number->u == 0 || number->u >= split_count ||
-                       tensors->u != split_tensors) {
+                       !strata::artifact::split_tensors_count_ok(split_tensors, split_tensors_declared,
+                                                                 tensors != nullptr, tensors ? tensors->u : 0)) {
                 err = "native dense: additional shard must match the architecture-validated first shard's split metadata";
                 return false;
             }
+            actual_tensors += gguf.tensors().size();
             if (number && !split_numbers.insert(number->u).second) {
                 err = "native dense: duplicate split shard number"; return false;
             }
@@ -978,6 +983,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 err = "native dense: shard async upload sync failed";
                 return false;
             }
+        }
+        if (!strata::artifact::split_full_set_tensors_ok(split_tensors, split_tensors_declared,
+                                                        actual_tensors, split_numbers.size() == split_count)) {
+            err = "native dense: the " + std::to_string(split_count) + " shards hold " + std::to_string(actual_tensors) +
+                  " tensors, but split.tensors.count is " + std::to_string(split_tensors);
+            return false;
         }
         if (manifest_on) {
             const char* v = std::getenv("STRATA_HC_Q8");

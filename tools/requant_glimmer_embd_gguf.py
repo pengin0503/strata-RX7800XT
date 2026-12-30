@@ -16,11 +16,14 @@ Exact Glimmer 1.5-30B `token_embd.weight` (V=202,048, H=6,656) footprint:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import math
 import os
+import stat
 import struct
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -174,6 +177,7 @@ class GgufIndex:
     kv_end_offset: int
     data_start_offset: int
     file_size: int
+    source_identity: Tuple[int, ...]
     tensors: List[TensorInfo]
 
 
@@ -186,6 +190,8 @@ def tensor_nbytes(dims: List[int], ggml_type: int) -> int:
     if ggml_type not in GGML_TYPE_INFO:
         raise ValueError(f"Unsupported GGML tensor type ID: {ggml_type}")
     bs, ts = GGML_TYPE_INFO[ggml_type]
+    if not dims or any(d <= 0 for d in dims) or dims[0] % bs:
+        raise ValueError(f"Invalid row shape {dims} for block size {bs}")
     ne = 1
     for d in dims:
         ne *= d
@@ -211,7 +217,7 @@ def _read_u64(f) -> int:
 
 def _read_string(f) -> str:
     n = _read_u64(f)
-    return _read_exact(f, n).decode("utf-8", errors="replace")
+    return _read_exact(f, n).decode("utf-8")
 
 
 def _skip_kv_value(f, vtype: int) -> None:
@@ -232,9 +238,20 @@ def _skip_kv_value(f, vtype: int) -> None:
         raise ValueError(f"Unknown GGUF metadata value type: {vtype}")
 
 
+def _identity(stream):
+    st = os.fstat(stream.fileno())
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _same_source(stream, expected):
+    if expected is not None and _identity(stream) != expected:
+        raise ValueError("Input GGUF changed since indexing")
+
+
 def parse_gguf_index(path: Path) -> GgufIndex:
-    file_size = path.stat().st_size
     with path.open("rb") as f:
+        identity = _identity(f)
+        file_size = identity[2]
         magic = _read_exact(f, 4)
         if magic != GGUF_MAGIC:
             raise ValueError(f"Not a GGUF file (magic={magic!r})")
@@ -245,9 +262,15 @@ def parse_gguf_index(path: Path) -> GgufIndex:
         n_kv = _read_u64(f)
 
         alignment = DEFAULT_ALIGNMENT
+        keys = set()
         for _ in range(n_kv):
             key = _read_string(f)
+            if key in keys:
+                raise ValueError(f"Duplicate GGUF metadata key: {key}")
+            keys.add(key)
             vtype = _read_u32(f)
+            if key == "general.alignment" and vtype != GGUF_VAL_UINT32:
+                raise ValueError("general.alignment must be UINT32")
             if key == "general.alignment" and vtype == GGUF_VAL_UINT32:
                 alignment = _read_u32(f)
                 if alignment <= 0 or (alignment & (alignment - 1)) != 0:
@@ -258,29 +281,33 @@ def parse_gguf_index(path: Path) -> GgufIndex:
         kv_end_offset = f.tell()
 
         tensors: List[TensorInfo] = []
+        names = set()
         for _ in range(n_tensors):
             name = _read_string(f)
             n_dims = _read_u32(f)
+            if name in names or not 1 <= n_dims <= 4:
+                raise ValueError(f"Duplicate tensor name or invalid rank: {name!r} ({n_dims})")
+            names.add(name)
             dims = [_read_u64(f) for _ in range(n_dims)]
+            if any(d == 0 for d in dims):
+                raise ValueError(f"Empty tensor dimension: {name}")
             ggml_type = _read_u32(f)
             offset = _read_u64(f)
             tensors.append(TensorInfo(name=name, dims=dims, ggml_type=ggml_type, offset=offset))
 
         data_start_offset = align_up(f.tell(), alignment)
+        _same_source(f, identity)
 
     # Derive exact byte sizes from type table (falling back to offset delta for unknown future types)
     sorted_by_off = sorted(range(len(tensors)), key=lambda i: tensors[i].offset)
     for pos, idx in enumerate(sorted_by_off):
         t = tensors[idx]
-        if t.ggml_type in GGML_TYPE_INFO:
-            t.n_bytes = tensor_nbytes(t.dims, t.ggml_type)
-        else:
-            next_off = (
-                tensors[sorted_by_off[pos + 1]].offset
-                if pos + 1 < len(sorted_by_off)
-                else (file_size - data_start_offset)
-            )
-            t.n_bytes = next_off - t.offset
+        end = (tensors[sorted_by_off[pos + 1]].offset if pos + 1 < len(sorted_by_off)
+               else file_size - data_start_offset)
+        span = end - t.offset
+        t.n_bytes = tensor_nbytes(t.dims, t.ggml_type) if t.ggml_type in GGML_TYPE_INFO else span
+        if t.offset % alignment or not 0 < t.n_bytes <= span or end > file_size - data_start_offset:
+            raise ValueError(f"Misaligned, overlapping or truncated tensor: {t.name}")
 
     return GgufIndex(
         version=version,
@@ -290,6 +317,7 @@ def parse_gguf_index(path: Path) -> GgufIndex:
         kv_end_offset=kv_end_offset,
         data_start_offset=data_start_offset,
         file_size=file_size,
+        source_identity=identity,
         tensors=tensors,
     )
 
@@ -319,7 +347,7 @@ def decode_rows_to_f32_np(raw: bytes, src_type: int, n_rows: int, cols: int):
     if src_type == GGML_TYPE_F16:
         return np.frombuffer(raw, dtype="<f2").reshape(n_rows, cols).astype(np.float32)
     if src_type == GGML_TYPE_F32:
-        return np.frombuffer(raw, dtype="<f4").reshape(n_rows, cols).copy()
+        return np.frombuffer(raw, dtype="<f4").reshape(n_rows, cols)
     raise ValueError(f"Unsupported source tensor type {src_type} (expected BF16=30, F16=1, or F32=0)")
 
 
@@ -592,6 +620,10 @@ def dequantize_q4_k_py(raw: bytes) -> List[float]:
 # ---------------------------------------------------------------------------
 
 
+def _reciprocal_nonzero(scale):
+    return np.divide(1.0, scale, out=np.zeros_like(scale), where=scale != 0.0)
+
+
 def quantize_q8_0_np(x_f32) -> bytes:
     # x_f32: shape (n_rows, cols), cols % 32 == 0
     blk = x_f32.reshape(-1, 32)
@@ -599,7 +631,7 @@ def quantize_q8_0_np(x_f32) -> bytes:
     amax = np.max(np.abs(blk), axis=1)
     d_f16 = np.clip(amax / 127.0, 0.0, 65504.0).astype("<f2")
     d_f32 = d_f16.astype(np.float32)
-    inv_d = np.where(d_f32 != 0.0, 1.0 / d_f32, 0.0)[:, None]
+    inv_d = _reciprocal_nonzero(d_f32)[:, None]
     qs = np.clip(np.rint(blk * inv_d), -127, 127).astype(np.int8)
     out = np.empty((n_blk, 34), dtype=np.uint8)
     out[:, :2] = d_f16.view(np.uint8).reshape(n_blk, 2)
@@ -616,10 +648,10 @@ def quantize_q6_k_np(x_f32) -> bytes:
     max_sc = np.max(sub_scales, axis=1)  # (N,)
     d_f16 = np.clip(max_sc / 127.0, 0.0, 65504.0).astype("<f2")
     d_f32 = d_f16.astype(np.float32)
-    inv_d = np.where(d_f32 != 0.0, 1.0 / d_f32, 0.0)[:, None]
+    inv_d = _reciprocal_nonzero(d_f32)[:, None]
     scales_i8 = np.clip(np.rint(sub_scales * inv_d), -128, 127).astype(np.int8)
     eff_sc = d_f32[:, None] * scales_i8.astype(np.float32)
-    inv_eff = np.where(eff_sc != 0.0, 1.0 / eff_sc, 0.0)[:, :, None]
+    inv_eff = _reciprocal_nonzero(eff_sc)[:, :, None]
     q = np.clip(np.rint(blk * inv_eff) + 32.0, 0.0, 63.0).astype(np.uint8).reshape(n_blk, 2, 4, 32)
 
     q1 = q[:, :, 0, :]
@@ -657,8 +689,8 @@ def quantize_q4_k_np(x_f32) -> bytes:
     dmin_f16 = np.clip(np.max(mins, axis=1) / 63.0, 0.0, 65504.0).astype("<f2")
     d_f32 = d_f16.astype(np.float32)
     dmin_f32 = dmin_f16.astype(np.float32)
-    inv_d = np.where(d_f32 > 0.0, 1.0 / d_f32, 0.0)[:, None]
-    inv_dm = np.where(dmin_f32 > 0.0, 1.0 / dmin_f32, 0.0)[:, None]
+    inv_d = _reciprocal_nonzero(d_f32)[:, None]
+    inv_dm = _reciprocal_nonzero(dmin_f32)[:, None]
     sc_u6 = np.clip(np.rint(scales * inv_d), 0, 63).astype(np.uint8)
     mn_u6 = np.clip(np.rint(mins * inv_dm), 0, 63).astype(np.uint8)
 
@@ -669,7 +701,7 @@ def quantize_q4_k_np(x_f32) -> bytes:
 
     eff_d = d_f32[:, None] * sc_u6.astype(np.float32)
     eff_m = dmin_f32[:, None] * mn_u6.astype(np.float32)
-    inv_eff = np.where(eff_d > 0.0, 1.0 / eff_d, 0.0)[:, :, None]
+    inv_eff = _reciprocal_nonzero(eff_d)[:, :, None]
     q = np.clip(np.rint((blk + eff_m[:, :, None]) * inv_eff), 0, 15).astype(np.uint8)
     q_pairs = q.reshape(n_blk, 4, 2, 32)
     qs = ((q_pairs[:, :, 0, :] & 0x0F) | ((q_pairs[:, :, 1, :] & 0x0F) << 4)).reshape(n_blk, 128)
@@ -685,6 +717,8 @@ def quantize_q4_k_np(x_f32) -> bytes:
 def quantize_chunk(raw_in: bytes, src_type: int, dst_type: int, n_rows: int, cols: int) -> bytes:
     if HAS_NUMPY:
         x = decode_rows_to_f32_np(raw_in, src_type, n_rows, cols)
+        if not np.isfinite(x).all():
+            raise ValueError("Nonfinite embedding value")
         if dst_type == GGML_TYPE_Q8_0:
             return quantize_q8_0_np(x)
         if dst_type == GGML_TYPE_Q6_K:
@@ -693,6 +727,8 @@ def quantize_chunk(raw_in: bytes, src_type: int, dst_type: int, n_rows: int, col
             return quantize_q4_k_np(x)
     else:
         vals = decode_rows_to_f32_py(raw_in, src_type, n_rows * cols)
+        if not all(map(math.isfinite, vals)):
+            raise ValueError("Nonfinite embedding value")
         if dst_type == GGML_TYPE_Q8_0:
             return quantize_q8_0_py(vals)
         if dst_type == GGML_TYPE_Q6_K:
@@ -717,67 +753,83 @@ def dequantize_bytes(raw: bytes, qtype: int) -> List[float]:
 # ---------------------------------------------------------------------------
 
 
-def _stream_copy(src_f, dst_f, n_bytes: int) -> None:
+def _stream_copy(src_f, dst_f, n_bytes: int, digest=None) -> None:
     rem = n_bytes
     while rem > 0:
         chunk = src_f.read(min(COPY_CHUNK_BYTES, rem))
         if not chunk:
             raise EOFError(f"Unexpected EOF during streaming copy ({rem} bytes remaining)")
         dst_f.write(chunk)
+        if digest is not None:
+            digest.update(chunk)
         rem -= len(chunk)
 
 
-def compute_quality_metrics(
-    src_path: Path,
-    src_offset: int,
-    src_type: int,
-    dst_type: int,
-    cols: int,
-    n_rows_total: int,
-    sample_rows: int,
-) -> Dict[str, float]:
-    n_sample = min(sample_rows, n_rows_total)
-    if n_sample <= 0:
-        return {"rows": 0.0, "rmse": 0.0, "max_abs": 0.0, "cos_sim": 1.0}
-    src_bs, src_ts = GGML_TYPE_INFO[src_type]
-    row_bytes_in = (cols // src_bs) * src_ts
-    stride = max(1, n_rows_total // n_sample)
+def _sample_indices(rows, requested):
+    count = min(rows, requested)
+    return (i * (rows - 1) // max(1, count - 1) for i in range(count))
 
-    sum_sq_err = 0.0
-    max_abs = 0.0
-    dot_xy = 0.0
-    norm_x2 = 0.0
-    norm_y2 = 0.0
-    total_elems = 0
 
+class _Quality:
+    def __init__(self):
+        self.rows = self.elems = 0
+        self.sse = self.peak = self.dot = self.norm_x = self.norm_y = 0.0
+
+    def add(self, raw, encoded, src, dst, cols):
+        ref = decode_rows_to_f32_py(raw, src, cols)
+        rec = dequantize_bytes(encoded, dst)
+        for x, y in zip(ref, rec):
+            d = x - y
+            self.sse += d * d
+            self.peak = max(self.peak, abs(d))
+            self.dot += x * y
+            self.norm_x += x * x
+            self.norm_y += y * y
+        self.rows += 1
+        self.elems += cols
+
+    def report(self):
+        denom = math.sqrt(self.norm_x * self.norm_y)
+        return {"rows": float(self.rows), "rmse": math.sqrt(self.sse / max(1, self.elems)),
+                "max_abs": self.peak,
+                "cos_sim": self.dot / denom if denom else float(self.norm_x == self.norm_y)}
+
+
+def compute_quality_metrics(src_path, src_offset, src_type, dst_type, cols, n_rows_total, sample_rows, *, identity=None):
+    quality = _Quality()
+    bs, ts = GGML_TYPE_INFO[src_type]
+    row_bytes = cols // bs * ts
     with src_path.open("rb") as f:
-        for i in range(n_sample):
-            row_idx = (i * stride) % n_rows_total
-            f.seek(src_offset + row_idx * row_bytes_in)
-            raw_row = _read_exact(f, row_bytes_in)
-            ref = decode_rows_to_f32_py(raw_row, src_type, cols)
-            q_bytes = quantize_chunk(raw_row, src_type, dst_type, 1, cols)
-            rec = dequantize_bytes(q_bytes, dst_type)
-            for a, b in zip(ref, rec):
-                diff = a - b
-                ad = abs(diff)
-                if ad > max_abs:
-                    max_abs = ad
-                sum_sq_err += diff * diff
-                dot_xy += a * b
-                norm_x2 += a * a
-                norm_y2 += b * b
-            total_elems += cols
+        _same_source(f, identity)
+        for i in _sample_indices(n_rows_total, sample_rows):
+            f.seek(src_offset + i * row_bytes)
+            raw = _read_exact(f, row_bytes)
+            quality.add(raw, quantize_chunk(raw, src_type, dst_type, 1, cols), src_type, dst_type, cols)
+        _same_source(f, identity)
+    return quality.report()
 
-    rmse = math.sqrt(sum_sq_err / max(1, total_elems))
-    denom = math.sqrt(norm_x2 * norm_y2)
-    cos_sim = (dot_xy / denom) if denom > 0.0 else 1.0
-    return {
-        "rows": float(n_sample),
-        "rmse": rmse,
-        "max_abs": max_abs,
-        "cos_sim": cos_sim,
-    }
+
+@contextmanager
+def _publication(path, force):
+    """Verify the entire sibling staging file before an atomic publication."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    os.close(fd)
+    staged = Path(name)
+    try:
+        yield staged
+        if force:
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                pass
+            else:
+                if stat.S_ISREG(mode):
+                    staged.chmod(mode & 0o777)
+            os.replace(staged, path)
+        else:
+            os.link(staged, path)  # atomic no-replace even if a competing writer arrived
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def requantize_gguf(
@@ -794,6 +846,16 @@ def requantize_gguf(
     if key not in TARGET_TYPES:
         raise ValueError(f"Unsupported --type {target_type_name!r} (expected q6_k|q8_0|q4_k)")
     dst_type = TARGET_TYPES[key]
+
+    if rmse_rows < 0:
+        raise ValueError("--rmse-rows cannot be negative")
+    if not dry_run:
+        if out_path is None:
+            raise ValueError("output_gguf is required unless --dry-run is specified")
+        if in_path.resolve() == out_path.resolve() or (out_path.exists() and in_path.samefile(out_path)):
+            raise ValueError("Refusing in-place overwrite (input and output paths are identical)")
+        if out_path.exists() and not force:
+            raise FileExistsError(f"Output file already exists: {out_path} (pass --force to overwrite)")
 
     idx = parse_gguf_index(in_path)
     target_idx = next((i for i, t in enumerate(idx.tensors) if t.name == tensor_name), None)
@@ -833,7 +895,7 @@ def requantize_gguf(
         "numpy": HAS_NUMPY,
     }
 
-    if rmse_rows > 0:
+    if dry_run and rmse_rows > 0:
         summary["quality"] = compute_quality_metrics(
             in_path,
             idx.data_start_offset + target.offset,
@@ -841,18 +903,11 @@ def requantize_gguf(
             dst_type,
             cols,
             n_rows,
-            rmse_rows,
+            rmse_rows, identity=idx.source_identity,
         )
 
     if dry_run:
         return summary
-
-    if out_path is None:
-        raise ValueError("output_gguf is required unless --dry-run is specified")
-    if in_path.resolve() == out_path.resolve():
-        raise ValueError("Refusing in-place overwrite (input and output paths are identical)")
-    if out_path.exists() and not force:
-        raise FileExistsError(f"Output file already exists: {out_path} (pass --force to overwrite)")
 
     # Build new tensor table with exact alignment
     new_offsets: List[int] = []
@@ -867,76 +922,89 @@ def requantize_gguf(
     rows_per_chunk = max(1, (8 * 1024 * 1024) // max(1, row_bytes_in))  # ~8 MiB chunks
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with in_path.open("rb") as fin, out_path.open("wb") as fout:
-        # 1. Copy GGUF header + all KV metadata verbatim
-        fin.seek(0)
-        _stream_copy(fin, fout, idx.kv_end_offset)
+    quality = _Quality()
+    samples = iter(_sample_indices(n_rows, rmse_rows))
+    sample = next(samples, None)
+    row_bytes_out = new_bytes // n_rows
+    header_digest = hashlib.sha256() if verify_out else None
+    digests = [hashlib.sha256() for _ in idx.tensors] if verify_out else []
+    with _publication(out_path, force) as staged:
+        with in_path.open("rb") as fin, staged.open("wb") as fout:
+            _same_source(fin, idx.source_identity)
+            # 1. Copy GGUF header + all KV metadata verbatim
+            fin.seek(0)
+            _stream_copy(fin, fout, idx.kv_end_offset, header_digest)
 
-        # 2. Write updated tensor info entries
-        for i, t in enumerate(idx.tensors):
-            name_b = t.name.encode("utf-8")
-            fout.write(struct.pack("<Q", len(name_b)))
-            fout.write(name_b)
-            fout.write(struct.pack("<I", len(t.dims)))
-            for d in t.dims:
-                fout.write(struct.pack("<Q", d))
-            out_type = dst_type if i == target_idx else t.ggml_type
-            fout.write(struct.pack("<I", out_type))
-            fout.write(struct.pack("<Q", new_offsets[i]))
+            # 2. Write updated tensor info entries
+            for i, t in enumerate(idx.tensors):
+                name_b = t.name.encode("utf-8")
+                fout.write(struct.pack("<Q", len(name_b)))
+                fout.write(name_b)
+                fout.write(struct.pack("<I", len(t.dims)))
+                for d in t.dims:
+                    fout.write(struct.pack("<Q", d))
+                out_type = dst_type if i == target_idx else t.ggml_type
+                fout.write(struct.pack("<I", out_type))
+                fout.write(struct.pack("<Q", new_offsets[i]))
 
-        # 3. Pad to data_start alignment
-        cur_pos = fout.tell()
-        new_data_start = align_up(cur_pos, idx.alignment)
-        if new_data_start > cur_pos:
-            fout.write(b"\x00" * (new_data_start - cur_pos))
+            # 3. Pad to data_start alignment
+            cur_pos = fout.tell()
+            new_data_start = align_up(cur_pos, idx.alignment)
+            if new_data_start > cur_pos:
+                fout.seek(new_data_start)
 
-        # 4. Write all tensor payloads in order
-        for i, t in enumerate(idx.tensors):
-            pad_needed = (new_data_start + new_offsets[i]) - fout.tell()
-            if pad_needed > 0:
-                fout.write(b"\x00" * pad_needed)
-            fin.seek(idx.data_start_offset + t.offset)
-            if i == target_idx:
-                rem_rows = n_rows
-                while rem_rows > 0:
-                    take = min(rows_per_chunk, rem_rows)
-                    raw_in = _read_exact(fin, take * row_bytes_in)
-                    fout.write(quantize_chunk(raw_in, target.ggml_type, dst_type, take, cols))
-                    rem_rows -= take
-            else:
-                _stream_copy(fin, fout, t.n_bytes)
-
-    if verify_out:
-        out_idx = parse_gguf_index(out_path)
-        if out_idx.n_tensors != idx.n_tensors or out_idx.n_kv != idx.n_kv:
-            raise RuntimeError("Output GGUF tensor/KV count mismatch")
-        out_t = out_idx.tensors[target_idx]
-        if out_t.name != tensor_name or out_t.ggml_type != dst_type or out_t.n_bytes != new_bytes:
-            raise RuntimeError("Output target tensor header verification failed")
-        # Verify non-target tensor SHA-256 parity on small/medium files or header/tail check
-        mismatches = 0
-        with in_path.open("rb") as f1, out_path.open("rb") as f2:
-            for i, (t1, t2) in enumerate(zip(idx.tensors, out_idx.tensors)):
+            # 4. Write all tensor payloads in order
+            for i, t in enumerate(idx.tensors):
+                pad_needed = (new_data_start + new_offsets[i]) - fout.tell()
+                if pad_needed > 0:
+                    fout.seek(pad_needed, os.SEEK_CUR)
+                fin.seek(idx.data_start_offset + t.offset)
                 if i == target_idx:
-                    continue
-                if t1.name != t2.name or t1.ggml_type != t2.ggml_type or t1.n_bytes != t2.n_bytes:
-                    mismatches += 1
-                    continue
-                h1, h2 = hashlib.sha256(), hashlib.sha256()
-                f1.seek(idx.data_start_offset + t1.offset)
-                f2.seek(out_idx.data_start_offset + t2.offset)
-                rem = t1.n_bytes
-                while rem > 0:
-                    n = min(COPY_CHUNK_BYTES, rem)
-                    h1.update(_read_exact(f1, n))
-                    h2.update(_read_exact(f2, n))
-                    rem -= n
-                if h1.digest() != h2.digest():
-                    mismatches += 1
-        if mismatches > 0:
-            raise RuntimeError(f"Output verification failed: {mismatches} non-target tensor mismatches")
-        summary["verified"] = True
+                    rem_rows = n_rows
+                    while rem_rows > 0:
+                        take = min(rows_per_chunk, rem_rows)
+                        raw_in = _read_exact(fin, take * row_bytes_in)
+                        encoded = quantize_chunk(raw_in, target.ggml_type, dst_type, take, cols)
+                        fout.write(encoded)
+                        if verify_out:
+                            digests[i].update(encoded)
+                        first = n_rows - rem_rows
+                        while sample is not None and sample < first + take:
+                            row = sample - first
+                            quality.add(raw_in[row * row_bytes_in:(row + 1) * row_bytes_in],
+                                        encoded[row * row_bytes_out:(row + 1) * row_bytes_out],
+                                        target.ggml_type, dst_type, cols)
+                            sample = next(samples, None)
+                        rem_rows -= take
+                else:
+                    _stream_copy(fin, fout, t.n_bytes, digests[i] if verify_out else None)
+            _same_source(fin, idx.source_identity)
 
+        if verify_out:
+            out_idx = parse_gguf_index(staged)
+            if (out_idx.n_tensors, out_idx.n_kv, out_idx.kv_end_offset) != (idx.n_tensors, idx.n_kv, idx.kv_end_offset):
+                raise RuntimeError("Output GGUF tensor/KV count mismatch")
+            with staged.open("rb") as f:
+                def check_digest(offset, size, expected, label):
+                    f.seek(offset)
+                    digest = hashlib.sha256()
+                    while size:
+                        n = min(size, COPY_CHUNK_BYTES)
+                        digest.update(_read_exact(f, n))
+                        size -= n
+                    if digest.digest() != expected.digest():
+                        raise RuntimeError(f"Output verification failed: {label}")
+                check_digest(0, idx.kv_end_offset, header_digest, "metadata")
+                for i, (t, actual) in enumerate(zip(idx.tensors, out_idx.tensors)):
+                    kind, size = (dst_type, new_bytes) if i == target_idx else (t.ggml_type, t.n_bytes)
+                    if (actual.name, actual.dims, actual.ggml_type, actual.offset, actual.n_bytes) != (
+                            t.name, t.dims, kind, new_offsets[i], size):
+                        raise RuntimeError(f"Output descriptor mismatch: {t.name}")
+                    check_digest(out_idx.data_start_offset + actual.offset, size, digests[i], t.name)
+            summary["verified"] = True
+
+    if rmse_rows:
+        summary["quality"] = quality.report()
     return summary
 
 
@@ -950,7 +1018,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--tensor", default="token_embd.weight", help="Tensor name to requantize")
     parser.add_argument("--dry-run", action="store_true", help="Inspect and report savings without writing")
     parser.add_argument("--rmse-rows", type=int, default=256, help="Rows to sample for RMSE/cosine check (0=skip)")
-    parser.add_argument("--verify-out", action="store_true", help="Verify output GGUF and SHA-256 of untouched tensors")
+    parser.add_argument("--verify-out", action="store_true", help="Verify GGUF metadata, all tensor descriptors and payload digests before publication")
     parser.add_argument("--force", action="store_true", help="Overwrite existing output_gguf")
     args = parser.parse_args(argv)
 
@@ -980,7 +1048,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"max_abs={q['max_abs']:.6f} | cos_sim={q['cos_sim']:.6f}"
         )
     if res.get("verified"):
-        print("  Verify: OK (output header + all non-target tensors SHA-256 identical)")
+        print("  Verify: OK (metadata and all written tensor payloads verified)")
     return 0
 
 

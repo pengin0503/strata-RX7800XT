@@ -119,6 +119,20 @@ int main(int argc, char** argv) {
     std::printf("gguf_split_test\n");
     {
         TempDir d;
+        const auto check_arch = [&](const fixture::Kv& k) {
+            return error_of(write_model(d.path, [&](int i, auto& kv, auto&, uint64_t&) {
+                if (i == 1) kv.push_back(k);
+            }));
+        };
+        check(check_arch(fixture::str("general.architecture", "qwen4exp")).empty(),
+              "matching replicated shard architecture accepted");
+        check(!check_arch(fixture::str("general.architecture", "glimmer")).empty(),
+              "shard from another architecture rejected before indexing");
+        check(!check_arch(fixture::u32("general.architecture", 1)).empty(),
+              "ill-typed replicated architecture rejected");
+    }
+    {
+        TempDir d;
         using namespace fixture;
         const auto path = d.path / "single.gguf";
         auto error = [&](const std::vector<Kv>& keys) {

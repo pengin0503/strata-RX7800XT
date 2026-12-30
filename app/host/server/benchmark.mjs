@@ -5,6 +5,8 @@
  * Prompts and filler() match strata-cards (32,700 chars, SHA-256
  * ce2ee52182e24b6a7297421ba346f74c7f40194f36ac7e016ecbadac2811cef3).
  */
+import { cleanModelName, sanitizeLabel } from './benchmark-card.mjs';
+export { cleanModelName, sanitizeLabel, benchmarkFilename, sanitizeBenchmarkForCard, normalizeBenchmarkReport } from './benchmark-card.mjs';
 import { randomInt } from 'node:crypto';
 import { effortWord } from './effort-word.mjs';
 import { readCompletionStream } from './completion-stream.mjs';
@@ -156,7 +158,7 @@ const nonNegativeNumber = value => {
 };
 const nonNegativeCount = value => {
   const n = finiteNumber(value);
-  return n !== null && Number.isInteger(n) && n >= 0 ? n : null;
+  return n !== null && Number.isSafeInteger(n) && n >= 0 ? n : null;
 };
 const positiveCount = value => {
   const n = nonNegativeCount(value);
@@ -197,17 +199,12 @@ export function deriveEngineMetrics(stageKind, timings, usage) {
 
   const promptN = positiveCount(t.prompt_n) ?? positiveCount(u.prompt_tokens) ?? null;
   const predictedN = positiveCount(t.predicted_n) ?? positiveCount(u.completion_tokens) ?? null;
-  const usageCached = nonNegativeCount(details.cached_tokens) ?? nonNegativeCount(u.cached_tokens);
-  const timingCached = nonNegativeCount(t.cached_tokens);
-  let cachedN = null;
-  let cacheConflict = false;
-  if (usageCached !== null && timingCached !== null) {
-    if (usageCached === timingCached) cachedN = timingCached;
-    else cacheConflict = true;
-  } else {
-    cachedN = timingCached ?? usageCached;
-  }
-  if (cachedN !== null && promptN !== null && cachedN > promptN) cachedN = null;
+  // Producers use any combination of the three layouts. Never combine inconsistent
+  // or malformed counters into an apparently exact cache measurement.
+  const cacheInputs = [details.cached_tokens, u.cached_tokens, t.cached_tokens].filter(v => v != null);
+  const cacheCounts = cacheInputs.map(nonNegativeCount);
+  const cacheConflict = cacheCounts.some(v => v === null || (promptN !== null && v > promptN)) || new Set(cacheCounts).size > 1;
+  const cachedN = cacheConflict ? null : cacheCounts[0] ?? null;
   const freshN = promptN !== null && cachedN !== null ? promptN - cachedN : null;
 
   const prefillMs = positiveNumber(t.prefill_ms);
@@ -249,62 +246,6 @@ export function deriveEngineMetrics(stageKind, timings, usage) {
     decodeSource,
     stageKind,
   };
-}
-
-/** Remove directory paths, drive letters, file extensions, tokens, and control characters from a display string. */
-export function sanitizeLabel(raw, { max = 96, fallback = '' } = {}) {
-  if (typeof raw !== 'string') return fallback;
-  let text = raw.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '').trim();
-  if (!text) return fallback;
-  // Strip Windows drive paths or Unix paths (keep basename only if it looks like a filesystem path).
-  if (/^[a-zA-Z]:[\\/]/.test(text) || /^\\\\/.test(text) || /^\/(?:home|users|var|tmp|opt|mnt|Volumes|private|root)\b/i.test(text) || text.includes('\\')) {
-    const parts = text.split(/[\\/]+/).filter(Boolean);
-    text = parts.at(-1) ?? '';
-  }
-  // Never keep raw bearer/API key fragments.
-  text = text.replace(/\b(?:sk|ghp|hf)_[A-Za-z0-9_-]{8,}\b/g, '').trim();
-  // Strip local weight file extensions & multi-shard suffixes.
-  text = text
-    .replace(/-\d{5}-of-\d{5}(?=\.(?:gguf|strata|safetensors)\b|$)/i, '')
-    .replace(/\.(?:gguf|strata|safetensors|bin|part)$/i, '')
-    .trim();
-  if (!text) return fallback;
-  return text.slice(0, max);
-}
-
-/** Build a clean model display name (never a file path) for cards & filenames. */
-export function cleanModelName(rawModel, { catalog, installedModel } = {}) {
-  if (catalog?.families && installedModel) {
-    for (const family of catalog.families) {
-      const hit = (family.sizes ?? []).find(s => s.id === installedModel);
-      if (hit && !hit.custom) {
-        return sanitizeLabel(family.title || hit.model || installedModel, { max: 96, fallback: 'Local model' });
-      }
-    }
-  }
-  const raw = String(rawModel ?? '').trim();
-  // Preserve org/model format like "Qwen/Qwen3.8-Flash-Next" when it has exactly one slash and is not a path.
-  if (/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(raw) && !/\.(?:gguf|strata|safetensors)$/i.test(raw)) {
-    return raw.slice(0, 96);
-  }
-  return sanitizeLabel(raw, { max: 96, fallback: 'Local model' });
-}
-
-/** Build a clean filename for saved Benchmark cards (never "Monitor"). */
-export function benchmarkFilename(result) {
-  const modelRaw = cleanModelName(result?.model ?? 'Model');
-  const modelPart = modelRaw
-    .replace(/^[^/]+\//, '')
-    .replace(/[^A-Za-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48) || 'Model';
-  const at = typeof result?.at === 'number' && Number.isFinite(result.at)
-    ? new Date(result.at)
-    : typeof result?.at === 'string' && Number.isFinite(Date.parse(result.at))
-      ? new Date(Date.parse(result.at))
-      : new Date();
-  const date = at.toISOString().slice(0, 10);
-  return `Strata-Benchmark-${modelPart}-${date}.png`;
 }
 
 function normalizeVendor(value) {
@@ -504,85 +445,6 @@ export function resolveActiveHardware({ instance, nativeHardware, hostHardware, 
   return { gpu, memory, cpu, ram };
 }
 
-/** Produce a strictly sanitized payload safe to pass to `strata-cards` (no paths, hostnames, or keys). */
-export function sanitizeBenchmarkForCard(result, { showGpu = true, showCpu = true, showRam = true } = {}) {
-  const rows = {};
-  for (const stage of BENCHMARK_STAGES) {
-    const row = result?.rows?.[stage.id];
-    const tps = Number(row?.tps);
-    if (!Number.isFinite(tps) || tps <= 0) continue;
-    const cleanRow = { tps: stage.id === 'prefill' ? Math.round(tps) : round1(tps) };
-    if (row?.est === true) cleanRow.est = true;
-    const n = Number(row?.n);
-    if (Number.isFinite(n) && n > 0) cleanRow.n = Math.round(n);
-    const promptN = Number(row?.promptN);
-    if (Number.isFinite(promptN) && promptN > 0) cleanRow.promptN = Math.round(promptN);
-    const cachedN = Number(row?.cachedN);
-    if (Number.isFinite(cachedN) && cachedN >= 0) cleanRow.cachedN = Math.round(cachedN);
-    const freshN = Number(row?.freshN);
-    if (Number.isFinite(freshN) && freshN >= 0) cleanRow.freshN = Math.round(freshN);
-    const freshTps = Number(row?.freshTps);
-    if (Number.isFinite(freshTps) && freshTps > 0) {
-      cleanRow.freshTps = stage.id === 'prefill' ? Math.round(freshTps) : round1(freshTps);
-    }
-    const df2AvgAccept = Number(row?.df2AvgAccept);
-    if (Number.isFinite(df2AvgAccept) && df2AvgAccept >= 0) cleanRow.df2AvgAccept = round1(df2AvgAccept);
-    const decodeMs = Number(row?.decodeMs);
-    if (Number.isFinite(decodeMs) && decodeMs > 0) cleanRow.decodeMs = Math.round(decodeMs);
-    const draftN = Number(row?.draftN);
-    if (Number.isFinite(draftN) && draftN > 0) cleanRow.draftN = Math.round(draftN);
-    const draftAccepted = Number(row?.draftAccepted);
-    if (Number.isFinite(draftAccepted) && draftAccepted >= 0) cleanRow.draftAccepted = Math.round(draftAccepted);
-    if (typeof row?.tpsSource === 'string' && /^(?:engine(?::[a-z_]+)?|wall-clock)$/.test(row.tpsSource)) {
-      cleanRow.tpsSource = row.tpsSource;
-    }
-    if (row?.parkIncluded === true) cleanRow.parkIncluded = true;
-    rows[stage.id] = cleanRow;
-  }
-  const atMs = typeof result?.at === 'number' && Number.isFinite(result.at)
-    ? result.at
-    : typeof result?.at === 'string' && Number.isFinite(Date.parse(result.at))
-      ? Date.parse(result.at)
-      : Date.now();
-  const rawBuild = sanitizeLabel(String(result?.build ?? ''), { max: 40 });
-  const build = rawBuild ? (rawBuild.startsWith('v') ? rawBuild : `v${rawBuild}`) : '';
-  return {
-    at: atMs,
-    model: cleanModelName(result?.model ?? 'Local model'),
-    quant: sanitizeLabel(String(result?.quant ?? ''), { max: 48 }),
-    gpu: showGpu ? sanitizeLabel(String(result?.gpu ?? ''), { max: 160 }) : '',
-    memory: showGpu ? sanitizeLabel(String(result?.memory ?? ''), { max: 32 }) : '',
-    cpu: showCpu ? sanitizeLabel(String(result?.cpu ?? ''), { max: 96 }) : '',
-    ram: showRam ? sanitizeLabel(String(result?.ram ?? ''), { max: 32 }) : '',
-    build,
-    rows,
-  };
-}
-
-/** Normalize either v2 (4-stage) or legacy (single 200-token) native-benchmark.json for API callers. */
-export function normalizeBenchmarkReport(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  if (raw.rows && typeof raw.rows === 'object') {
-    const seed = Number.isInteger(raw.seed) && raw.seed > 0 ? raw.seed : 1;
-    return { ...raw, seed };
-  }
-  // Legacy 200-token format: preserve existing fields AND synthesize a readable conv/prefill view if tps is present.
-  const outTps = Number(raw.outputTps);
-  const promptTps = Number(raw.promptTps);
-  const rows = {};
-  if (Number.isFinite(outTps) && outTps > 0) rows.conv = { tps: round1(outTps) };
-  if (Number.isFinite(promptTps) && promptTps > 0) rows.prefill = { tps: Math.round(promptTps), ...(raw.tokensIn > 0 ? { n: Math.round(raw.tokensIn) } : {}) };
-  const at = typeof raw.at === 'number' ? raw.at : Number.isFinite(Date.parse(raw.at)) ? Date.parse(raw.at) : Date.now();
-  return {
-    ...raw,
-    legacy: true,
-    seed: Number.isInteger(raw.seed) && raw.seed > 0 ? raw.seed : 1,
-    at,
-    model: cleanModelName(raw.model ?? 'Local model'),
-    rows,
-  };
-}
-
 /** Stream one stage over SSE with optional writing-stage time cap (returns null if stage produced no measurable speed). */
 async function runSingleStage({
   stage,
@@ -602,6 +464,7 @@ async function runSingleStage({
   userSignal?.addEventListener('abort', onUserAbort, { once: true });
 
   let capped = false;
+  let outputFinished = false;
   let capTimer = null;
   let guardTimer = null;
   const startedAt = now();
@@ -613,7 +476,7 @@ async function runSingleStage({
   let lastTickAt = 0;
 
   const armWriteCap = () => {
-    if (stage.kind !== 'write' || capTimer || stageBudgetMs <= 0) return;
+    if (outputFinished || stage.kind !== 'write' || capTimer || stageBudgetMs <= 0) return;
     capTimer = setTimeout(() => {
       capped = true;
       stageController.abort(new Error('stage_budget_reached'));
@@ -694,10 +557,16 @@ async function runSingleStage({
     // Support non-streaming JSON fallback if a test or engine ignores stream:true.
     if (!response.body || contentType.includes('application/json')) {
       const body = await response.json();
+      const choice = body?.choices?.[0];
+      if (body?.error || !isRecord(choice) || (choice.finish_reason != null &&
+        !['stop', 'length', 'tool_calls'].includes(choice.finish_reason))) {
+        throw new Error('Unsuccessful benchmark response.');
+      }
       absorbEngineFrame(body, timingState);
-      const content = body?.choices?.[0]?.message?.content ?? '';
+      const content = [choice.message?.content, choice.message?.reasoning_content ?? choice.message?.reasoning]
+        .filter(v => typeof v === 'string').join('');
       if (typeof content === 'string' && content.length > 0) {
-        firstTokenAt = startedAt;
+        // Buffered JSON has no observable first-token timestamp. Keep it unknown.
         lastTokenAt = now();
         chars = content.length;
         chunks = Math.max(1, Math.ceil(content.length / 4));
@@ -708,11 +577,18 @@ async function runSingleStage({
         const stream = await readCompletionStream({
           reader, signal: stageController.signal, fatalUtf8: true, strictFrames: true,
           onEvent: parsed => {
+            if (parsed.error || (timingState.requestId && parsed.id && parsed.id !== timingState.requestId)) {
+              throw new Error('Benchmark stream contains an error or mixed request IDs.');
+            }
             absorbEngineFrame(parsed, timingState);
             const choice = parsed?.choices?.[0];
             const reason = choice?.finish_reason;
             if (reason != null && !['stop', 'length', 'tool_calls'].includes(reason)) {
               throw new Error('Benchmark stage returned an unsuccessful finish reason.');
+            }
+            if (reason != null) {
+              outputFinished = true;
+              clearTimeout(capTimer); // trailer wait is not part of the generation budget
             }
             const delta = choice?.delta;
             const piece = (typeof delta?.content === 'string' ? delta.content : '')
@@ -764,7 +640,8 @@ async function runSingleStage({
 
   if (stage.kind === 'read') {
     const n = Number.isFinite(promptN) && promptN > 0 ? Math.round(promptN) : null;
-    if (!capped && derived.promptPerSecond !== null) {
+    if (derived.freshN === 0 || (!chunks && derived.predictedN === null && derived.promptN === null)) return null;
+    if (!capped && !derived.cacheConflict && derived.promptPerSecond !== null) {
       return {
         tps: Math.round(derived.promptPerSecond),
         ...(n ? { n } : {}),
@@ -786,13 +663,9 @@ async function runSingleStage({
         };
       }
     }
-    if (derived.freshN === 0) {
-      // All-hit prompt: there is no fresh prefill speed to report; leave the row blank.
-      return null;
-    }
     if (n && n > 0) {
       const readMs = Math.max(10, (firstTokenAt ?? endedAt) - startedAt);
-      const tps = Math.round(n / (readMs / 1000));
+      const tps = Math.round((derived.freshN ?? n) / (readMs / 1000));
       if (tps > 0) {
         return {
           tps,
@@ -817,7 +690,7 @@ async function runSingleStage({
     const draftAccepted = nonNegativeCount(rawTimings.draft_n_accepted);
     if (draftN !== null && draftN > 0) {
       row.draftN = draftN;
-      if (draftAccepted !== null) row.draftAccepted = draftAccepted;
+      if (draftAccepted !== null && draftAccepted <= draftN) row.draftAccepted = draftAccepted;
     }
     return row;
   }

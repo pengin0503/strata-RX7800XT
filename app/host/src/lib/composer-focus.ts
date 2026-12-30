@@ -18,7 +18,7 @@ export interface FocusDocument {
 }
 
 export function shouldFocusComposerOnReturn(doc: FocusDocument | null | undefined, composer: unknown): boolean {
-  if (!doc) return false;
+  if (!doc || !composer) return false;
   if (typeof doc.querySelector === 'function' && doc.querySelector(OPEN_SURFACE_SELECTOR)) return false;
   const active = doc.activeElement as { isComposing?: boolean; keyCode?: number } | null | undefined;
   if (active && (active.isComposing === true || active.keyCode === 229)) return false;

@@ -1,3 +1,4 @@
+import { chmodSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -109,6 +110,7 @@ test('Heretic desktop profile checks the selected pack and only requires the cho
   for (const file of ['build-linux-gfx1101-q4lite/strata', 'terminal/serve/server.py',
     'qwen4-mix-s/Qwen4-35B-A3B-PLE-Q8_0.gguf', 'heretic-iq3xxs/expert-profile-swift-heretic.bin',
     ...['index.txt', 'dense.bin', 'tokenizer/vocab.json', 'tokenizer/merges.txt'].map(f => 'heretic-iq3xxs/pack-heretic-iq3xxs/' + f)]) put(file);
+  chmodSync(join(dir, 'build-linux-gfx1101-q4lite/strata'), 0o755);
   assert.throws(() => launch('off'), /pack が一致しません/);
   writeFileSync(join(dir, 'heretic-iq3xxs/pack-heretic-iq3xxs/native_experts.txt'),
     '# absolute offsets in heretic-iq3xxs-trunk40.gguf,');

@@ -21,6 +21,7 @@ const doc = (activeElement, open = []) => ({
 const el = (tagName, extra = {}) => ({ tagName, ...extra });
 
 test('an unfocused page hands focus to the composer', () => {
+  assert.equal(shouldFocusComposerOnReturn(doc(body), null), false, 'composer not mounted');
   assert.equal(shouldFocusComposerOnReturn(doc(body), composer), true);
   assert.equal(shouldFocusComposerOnReturn(doc(html), composer), true);
   assert.equal(shouldFocusComposerOnReturn(doc(null), composer), true);

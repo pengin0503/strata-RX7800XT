@@ -1075,6 +1075,7 @@ class StrataEngine:
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
         # the all-cards split engine (sFNX, strata-split-N[-arch]): its GEN parser accepts fewer keys than Strata's engine (tests/split/test_split_gen_keys.py pins them)
         self.split_engine = os.path.basename(str(exe)).startswith("strata-split")
+        self.muse_burst_grace = _env_flag("STRATA_MUSE_BURST_GRACE")
         self.hy4_engine = hy4_kind.is_hy4_exe(exe)     # the Hy4-Flash engine (serve/hy4_kind.py): one request at a time, no logprobs, no logit bias
         self.inkling_engine = inkling or inkling_kind.is_inkling_exe(exe)   # #6984: the config's arch (the model) says it too, not the exe name alone
         self._shape_inkling = inkling   # restart() and the retries below build again from this instance
@@ -2718,7 +2719,8 @@ class StrataEngine:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
-                if solo and not embeddings and self.muse_burst_grace and getattr(self, "muse_engine", False) and self.batch > 1:
+                if (solo and not embeddings and self.batch > 1 and getattr(self, "muse_burst_grace", False)
+                        and self._is_glimmer_engine()):
                     # PR #11650 (opt-in via STRATA_MUSE_BURST_GRACE): concurrent arrivals encode prompts a few ms apart.
                     if self._get_encode_pending() <= 0:
                         time.sleep(0.05)
@@ -5603,6 +5605,7 @@ class Service:
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
         self.think_eos_ban = False                    # #10013/#5839/#9245 (opt-in): reactively ban stop tokens for one step on mid-thinking EOS
         self.reasoning_soft_landing = False           # #7148 (opt-in): a note before the budget, the wrap-up at a sentence's end
+        self.prompt_tool_cache = responses_api.PromptToolCache()
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
@@ -5678,7 +5681,6 @@ class Service:
         self._encode_lock = threading.Lock()             # PR #11650: serialize prompt rendering/tokenization
         self._encode_pending = 0                         # prompts rendering/tokenizing right now (for the burst solo grace)
         self._encode_pending_lock = threading.Lock()
-        self.muse_burst_grace = _env_flag("STRATA_MUSE_BURST_GRACE")
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.offline = False                             # no image URL fetch or MCP subprocess in strict local mode
         self.telemetry_key = ""                         # optional read-only key, valid only on /v1/telemetry
@@ -7074,6 +7076,12 @@ class Service:
 
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
         """Serialize rendering/tokenization across concurrent requests and track pending encodes (PR #11650)."""
+        with self._encode_turn():
+            return self._encode_prompt_locked(messages, tools, kwargs, store)
+
+    @contextlib.contextmanager
+    def _encode_turn(self):
+        """Both count() and encode() may consult the same mutable PromptEncoder."""
         engine = getattr(self, "engine", None)
         owner = engine if engine is not None and hasattr(engine, "_encode_pending") else self
         lock = getattr(owner, "_encode_pending_lock", None)
@@ -7083,7 +7091,7 @@ class Service:
             owner._encode_pending = getattr(owner, "_encode_pending", 0) + 1
         try:
             with self._encode_lock:
-                return self._encode_prompt_locked(messages, tools, kwargs, store)
+                yield
         finally:
             with lock:
                 owner._encode_pending = max(0, getattr(owner, "_encode_pending", 1) - 1)
@@ -7112,16 +7120,20 @@ class Service:
             self.tok.encode(prompt, parse_special=True)
 
     @staticmethod
-    def _fetch_images(images, fetched, cancel):
-        """An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
-        for as long as urlopen waited.  `fetched`: URLs already downloaded."""
-        def fetch(src):
-            if cancel is not None and cancel.is_set():
-                raise ClientGone()
-            if src.lower().startswith(("http://", "https://")):
-                return fetched[src] if fetched is not None and src in fetched else Vision.download(src)
+    def _fetch_image(src, fetched, cancel):
+        if cancel is not None and cancel.is_set():
+            raise ClientGone()
+        if not src.lower().startswith(("http://", "https://")):
             return src
-        return [fetch(src) for src in images]
+        if src not in fetched:
+            fetched[src] = Vision.download(src)
+        return fetched[src]
+
+    @classmethod
+    def _fetch_images(cls, images, fetched, cancel):
+        # Cache only within this request: a URL can change between requests.
+        fetched = {} if fetched is None else fetched
+        return [cls._fetch_image(src, fetched, cancel) for src in images]
 
     def expand_image_tokens(self, images, ids, cancel=None, fetched=None, count_only=False):
         """-> (ids, encoded).  The rendered prompt's ids with each image placeholder replaced by the run of image
@@ -7170,6 +7182,10 @@ class Service:
 
     def count_prompt_tokens(self, messages, tools, kwargs) -> int:
         """Token count of the prompt encode_prompt() would return, without building its id list."""
+        with self._encode_lock:
+            return self._count_prompt_locked(messages, tools, kwargs)
+
+    def _count_prompt_locked(self, messages, tools, kwargs):
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         plain = ()
@@ -7225,7 +7241,7 @@ class Service:
                         if self.offline and src.lower().startswith(("http://", "https://")):
                             raise ValueError("offline mode cannot download an image URL")
                         if src.lower().startswith(("http://", "https://")):
-                            src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
+                            src = self._fetch_image(src, fetched, cancel)   # outside the FIFO, as in prepare()
                         if self.vision is not None:
                             with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
                                 if not self._vision_all_cached([src], strict=True):
@@ -7347,12 +7363,7 @@ class Service:
                                  "'vision'), so it cannot read images")
             # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
             # for as long as urlopen waited.
-            def fetch(src):
-                if cancel is not None and cancel.is_set():
-                    raise ClientGone()
-                return fetched[src] if src in fetched else Vision.download(src) \
-                    if src.lower().startswith(("http://", "https://")) else src
-            images = [fetch(src) for src in images]
+            images = self._fetch_images(images, fetched, cancel)
             if isinstance(self.vision, Hy4FlashPictures):
                 ids, self.embeddings.path = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
                 images = []
@@ -7769,22 +7780,79 @@ class Service:
                 gate.acquire(getattr(cancel, "_strata_key", None), cancel=cancel,
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
+            thread = getattr(cancel, "_strata_thread", None)
+            if raw or not isinstance(thread, bytes):
+                # No conversation-scoped replay entry will be stored; stream without
+                # retaining a second copy of every fragment for the lifetime of the reply.
+                yield from self._run_opencc(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+                                            **({"raw": True} if raw else {}))
+                return
             reasoning, content, calls = [], [], []
-            for item in self._run_opencc(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
-                                         **({"raw": True} if raw else {})):
+            for item in self._run_opencc(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred):
                 if item[0] == "event" and item[1].kind in ("reasoning", "content"):
                     (reasoning if item[1].kind == "reasoning" else content).append(item[1].text or "")
                 elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
                     calls.append(item[1].call)
-                elif item[0] == "done" and not raw:
-                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip(),
-                                             thread=getattr(cancel, "_strata_thread", None))
+                elif item[0] == "done":
+                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip(), thread=thread)
                 yield item
         finally:
             if counted:
                 gate.release(getattr(cancel, "_strata_key", None))
             if ka is not None:
                 ka.release()
+
+    def _inkling_channel_ids(self):
+        tok = self.tok
+        cached = getattr(self, "_inkling_ids_cache", None)
+        if cached is not None and cached[0] is tok:
+            return cached[1]
+        types = getattr(tok, "token_types", None)
+        tokens = getattr(tok, "tokens", None)
+        ids = (frozenset(i for i, ty in enumerate(types)
+                         if ty == 3 and i < len(tokens) and tokens[i] in inkling_dialect.ALL_CHANNEL_TAGS)
+               if types and tokens else None)
+        self._inkling_ids_cache = (tok, ids)
+        return ids
+
+    def _think_end_token_id(self):
+        tok, marker = self.tok, self.think_end
+        cached = getattr(self, "_think_end_id_cache", None)
+        if cached is not None and cached[0] is tok and cached[1] == marker:
+            return cached[2]
+        try:
+            special = tok.encode(marker, parse_special=True)
+            token = special[0] if len(special) == 1 and special != tok.encode(marker, parse_special=False) else None
+        except Exception:
+            return None
+        self._think_end_id_cache = (tok, marker, token)
+        return token
+
+    def _without_tool_opener(self, sampling):
+        """Only suppress a *dedicated* native call token on a backend advertising token biases.
+        Unknown dialects and text-only tokenizers retain output-side no-call parsing."""
+        engine = self.engine
+        if (getattr(engine, "split_engine", False)
+                or (getattr(engine, "info", None) or {}).get("logit_bias") != 1):
+            return sampling
+        if self.parser_cls in (OutputParser, JsonOutputParser):
+            openers = (CALL_START,)
+        elif self.parser_cls is InklingOutputParser:
+            openers = (inkling_dialect.CONTENT_TOOL_JSON, inkling_dialect.CONTENT_TOOL_TEXT)
+        else:
+            return sampling
+        specials = getattr(self.tok, "special_tokens", None)
+        n = len(getattr(self.tok, "tokens", ()))
+        if not n or not isinstance(specials, dict):
+            return sampling
+        bans = {i: -100.0 for tag in openers if type(i := specials.get(tag)) is int and 0 <= i < n}
+        if not bans:
+            return sampling
+        bias = bias_api.normalize((sampling or {}).get("logit_bias"), n)
+        bias.update(bans)
+        if sum(v == -100.0 for v in bias.values()) >= n:
+            return sampling
+        return {**(sampling or {}), "logit_bias": bias}
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
              declared_only=False, deferred=False, *, raw=False) -> Iterator[tuple[str, object]]:
@@ -7843,31 +7911,24 @@ class Service:
         # This request's transcript and declared tool schemas do not change
         # across generation passes; take a single snapshot for classification
         # and for a parser rebuilt after a markup retry.
-        effective_tools = with_history_tools(tools, sampling)
+        parse_tools = not raw and tool_choice_of((sampling or {}).get("tool_choice"))[0] != "none"
+        if not raw and not parse_tools:
+            sampling = self._without_tool_opener(sampling)
+        effective_tools = with_history_tools(tools, sampling) if parse_tools else None
         parser = RawCompletionParser(thinking) if raw else self.parser_cls(
                                  thinking=thinking, tools=effective_tools, stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
+        if not raw and not parse_tools:
+            # No undeclared or historical tool can be revived, including through recovery.
+            parser.parse_tools = parser.recover = parser.deferred = False
+            parser.declared_only = True
         if self.opencc is not None and not raw:
             parser.display_filter = ToolArgDisplayFilter(self.opencc)
-        inkling_special_ids = None
-        if self.inkling and hasattr(parser, "feed_token"):
-            types = getattr(self.tok, "token_types", None)
-            toks = getattr(self.tok, "tokens", None)
-            if types and toks:
-                inkling_special_ids = {
-                    i for i, ty in enumerate(types)
-                    if ty == 3 and i < len(toks) and toks[i] in inkling_dialect.ALL_CHANNEL_TAGS
-                }
-        think_end_special_id = None
-        if self.family == "qwen4" and hasattr(parser, "feed_token") and getattr(self, "think_end", None):
-            try:
-                te_special = self.tok.encode(self.think_end, parse_special=True)
-                te_plain = self.tok.encode(self.think_end, parse_special=False)
-                if len(te_special) == 1 and te_special != te_plain:
-                    think_end_special_id = te_special[0]
-            except Exception:
-                think_end_special_id = None
+        token_aware = hasattr(parser, "feed_token")
+        inkling_special_ids = self._inkling_channel_ids() if self.inkling and token_aware else None
+        think_end_special_id = (self._think_end_token_id() if self.family == "qwen4" and token_aware
+                                and getattr(self, "think_end", None) else None)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -10804,13 +10865,13 @@ def make_handler(svc: Service):
             messages, tools, kw = openai_to_messages(req, qwen4_effort=svc.qwen4_effort)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
             self._no_local_images(messages)
-            if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
-                tools = None
+            # Keep declared schemas in the rendered prompt across auto/none toggles.
+            # Whether an emitted call can run is a separate, request-local policy.
+            no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
-            messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools))
-            if validator is not None and req.get("strata_mcp"):
+            messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools) and not no_tools)
+            if validator is not None and req.get("strata_mcp") and not no_tools:
                 raise ValueError("structured response_format with MCP is not supported")
-            svc.load()
             limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
             limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
             max_req = max_new = limit_new or limit_old or 0                   # 0/-1: the rest
@@ -10818,23 +10879,25 @@ def make_handler(svc: Service):
             # max_tokens (by the rest of the context when it is not sent), which is the only bound OpenAI and vLLM
             # put on it either.  A reply that is not streamed does hold every entry (its token, bytes and up to 20
             # alternatives) until it ends, so a long one holds a lot: streaming hands each entry out with its chunk.
+            svc.reasoning_budget(req)
+            stop_strings(req)
+            check_request_sampling(req)
+            lp_count = top_logprobs(req)
+            if lp_count is not None and n_vocab:
+                bad = next((i for i in allowed_ids(req) if i >= n_vocab), None)
+                if bad is not None:
+                    raise ValueError(f"allowed_token_ids: {bad} is outside the vocabulary (0..{n_vocab - 1})")
+            svc.load()                               # only capability checks need a live engine
             refuse_for_split(svc.engine, req)                 # (before the batch-slot rule below: its message would say to run without --parallel)
-            if top_logprobs(req) is not None and batch_slots_on(svc.engine) and max_req != 1:
+            if lp_count is not None and batch_slots_on(svc.engine) and max_req != 1:
                 # --parallel/--batch: a slot's "BT <slot> <id>" lines carry no LP line, and the batched loop never
                 # calls emit_lp_line (src/program/generate.cpp); an admission -- a max_tokens 1 request -- is read
                 # as GEN 1, which does write them.  Past that one token a reply would hold entries for a prefix
                 # only, which a client cannot tell from the model's own answer, so the longer one is refused.
                 raise ValueError('logprobs is available with "parallel" (batch slots) only for max_tokens 1; '
                                  'run the server without "--parallel" for longer replies')
-            if top_logprobs(req) is not None and n_vocab:
-                # emit_lp_line indexes the logits row with each named id as given, so an id past the vocabulary
-                # would read out of bounds: refused here, before anything is sent
-                bad = [i for i in allowed_ids(req) if i >= n_vocab]
-                if bad:
-                    raise ValueError(f"allowed_token_ids: {bad[0]} is outside the vocabulary "
-                                     f"(0..{n_vocab - 1})")
             bias_api.validate_request(req, svc.engine, n_vocab)
-            use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
+            use_mcp = not no_tools and req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
             if use_mcp:
                 if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
@@ -10845,9 +10908,6 @@ def make_handler(svc: Service):
                 tools = (tools or []) + extra or None
             if force and use_mcp:
                 raise ValueError("a forced tool_choice with MCP tools is not supported")
-            svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
-            stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
-            check_request_sampling(req)                       # ... and a sampling field of the wrong type
             if isinstance(req.get("rx7800xtAutoTune"), dict):
                 req = apply_rx7800xt_autotune_request_overrides(req, req)
             cancel = threading.Event()
@@ -11086,7 +11146,8 @@ def make_handler(svc: Service):
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
             messages = responses_api.input_messages(req)
-            tools, names, skipped = responses_api.request_tools(req)
+            tools, names, skipped = responses_api.request_tools(req, keep_prompt_tools=True)
+            no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()}, qwen4_effort=svc.qwen4_effort)
             try:
@@ -11094,7 +11155,7 @@ def make_handler(svc: Service):
             except ValueError as e:
                 raise ResponsesError(str(e), "input") from None
             try:
-                messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools))
+                messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools) and not no_tools)
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request
@@ -11120,7 +11181,8 @@ def make_handler(svc: Service):
             svc.load()
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
-            shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
+            principal = getattr(cancel, "_strata_key", None)
+            shown = svc.prompt_tool_cache.lookup(req, tools, principal) if svc.codex_compaction_cache else tools
             try:
                 try:
                     ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
@@ -11137,14 +11199,16 @@ def make_handler(svc: Service):
                 raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
                     from None
             if svc.codex_compaction_cache:
-                responses_api.prompt_made(req, shown)
+                svc.prompt_tool_cache.remember(req, shown, principal)
             _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
             # #4621 / #1917: what the client's own tool_search returned in THIS request's input is declared in the
             # conversation where the search answered; after the prompt is made (so its start, and the conversation
             # cache, stay as they were) the parser and the response accept exactly those names as declared - never a
             # guessed one.  tool_choice "none" (tools None) hides the found tools too.
-            found, found_names = responses_api.client_found_tools(req)
-            if tools is not None and found:
+            if no_tools:
+                tools, names = None, {}
+            found, found_names = responses_api.client_found_tools(req) if tools is not None else ([], {})
+            if found:
                 tools = tools + [t for t in found if t["name"] not in names]
                 names = {**found_names, **names}
             include = req.get("include") if isinstance(req.get("include"), list) else []
@@ -11178,14 +11242,13 @@ def make_handler(svc: Service):
                 req = svc.with_shared(req, "openai")
                 messages, tools, kw = openai_to_messages(req, qwen4_effort=svc.qwen4_effort)
                 require_messages(messages)
-                if req.get("strata_mcp") is True and svc.mcp is not None:
+                no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
+                if not no_tools and req.get("strata_mcp") is True and svc.mcp is not None:
                     raise ValueError("strata_mcp is not counted: the MCP tools a chat request adds are not part of this "
                                      "count; send the request without it")
-                if tool_choice_of(req.get("tool_choice"))[0] == "none":
-                    tools = None
                 force = svc.force_text(forced_call(req.get("tool_choice"), tools))
-                messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools))
-                if validator is not None and req.get("strata_mcp"):
+                messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools) and not no_tools)
+                if validator is not None and req.get("strata_mcp") and not no_tools:
                     raise ValueError("structured response_format with MCP is not supported")
                 kw["add_generation_prompt"] = bool(req.get("add_generation_prompt", True))
                 ids = svc.encode_prompt(messages, tools, kw, store=False)
@@ -11204,11 +11267,11 @@ def make_handler(svc: Service):
             if not isinstance(ids, list) or not all(type(t) is int and t >= 0 for t in ids):
                 raise ValueError("tokens: a list of token ids")
             n_vocab = len(getattr(svc.tok, "tokens", ())) or None
-            bad = [t for t in ids if (n_vocab and t >= n_vocab) or t > (1 << 31) - 1]
-            if bad:
+            bad = next((t for t in ids if (n_vocab and t >= n_vocab) or t > (1 << 31) - 1), None)
+            if bad is not None:
                 if n_vocab:
-                    raise ValueError(f"tokens: {bad[0]} is outside the vocabulary (0..{n_vocab - 1})")
-                raise ValueError(f"tokens: {bad[0]} is out of range")
+                    raise ValueError(f"tokens: {bad} is outside the vocabulary (0..{n_vocab - 1})")
+                raise ValueError(f"tokens: {bad} is out of range")
             try:
                 text = svc.tok.decode(ids)
             except (IndexError, ValueError) as e:
@@ -11225,13 +11288,12 @@ def make_handler(svc: Service):
             self._json(200, {"input_tokens": svc.count_prompt_tokens(messages, tools, kw)})
 
         def _anthropic(self, req):
-            svc.load()
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, qwen4_effort=svc.qwen4_effort)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
-                tools = callable_tools = None
+                callable_tools, deferred = None, False
             force = svc.force_text(forced_call(req.get("tool_choice"), tools, callable_tools))   # "any" / {"type": "tool", "name": N}
             req_max = max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0   # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
@@ -11239,6 +11301,7 @@ def make_handler(svc: Service):
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             if isinstance(req.get("rx7800xtAutoTune"), dict):
                 req = apply_rx7800xt_autotune_request_overrides(req, req)
+            svc.load()
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:

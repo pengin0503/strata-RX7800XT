@@ -195,6 +195,27 @@ int main() {
     CHECK(!dense.load(split, table, err, true) && err == "native dense: duplicate tensor " + q);
     CHECK(!table.find(q)->native_data && staging_mock::queue.empty());
 
+    // Replicated architectures must agree even if a foreign shard's geometry happens
+    // to fit. Reject bad field types instead of interpreting their zero-initialized .u.
+    auto later = fixture::split_keys(1, 2, 4);
+    later.push_back(fixture::str("general.architecture", "glimmer"));
+    fixture::write(second, later, {ts.front()});
+    CHECK(!dense.load(split, table, err, true) && err.find("inconsistent architecture") != std::string::npos);
+    later.back() = fixture::str("general.architecture", "qwen4exp");
+    later[0] = fixture::str(later[0].key, "1");
+    fixture::write(second, later, {ts.front()});
+    CHECK(!dense.load(split, table, err, true) && err.find("integer split metadata") != std::string::npos);
+    // Omitted total is valid when omitted consistently; use a metadata-only
+    // second shard to keep the real upload and rollback oracle exercised.
+    first.pop_back();
+    later = fixture::split_keys(1, 2, 4);
+    later.pop_back();
+    fixture::write(path, first, ts);
+    fixture::write(second, later, {});
+    CHECK(prepare(false));
+    CHECK(dense.load(split, table, err, true) && exact(q, 1) && exact(key, 2));
+    CHECK(prepare(false));
+
     // A later error in the SAME shard must drain earlier DMA before unmapping.
     fixture::write(path, arch, {ts.front(), {"blk.0.attn_k.weight", {256,4}, 8, 3}});
     staging_mock::fail_stream = true;

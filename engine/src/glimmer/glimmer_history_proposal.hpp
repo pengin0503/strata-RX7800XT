@@ -60,7 +60,7 @@ class HistoryProposal {
 
   // Commit the verified prefix and one target bonus token, never the rejected tail.
   int commit(std::span<const int32_t> block, std::span<const int32_t> target) {
-    if (block.empty() || target.size() < block.size()) return 0;
+    if (block.empty() || block.size() > DFlash2Config::kBlockSize || target.size() < block.size()) return 0;
     size_t count = 1;
     while (count < block.size() && block[count] == target[count - 1]) ++count;
     if (enabled_) {

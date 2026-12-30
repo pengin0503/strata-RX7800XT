@@ -700,6 +700,22 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view a(argv[i]);
+        // Reject malformed numeric options before allocating GPU state or benchmarking
+        // a silently different configuration. from_chars also rejects trailing text.
+        int32_t number = 0;
+        const bool numeric = a == "--df2-shortlist" || a == "--port" || a == "--hs-hot" ||
+            a == "--reasoning-guard-reserve" || a == "--v16-sk-down" || a == "--v16-sk-o" ||
+            a == "--ffn-split-nv" || a == "--ctx" || a == "--max-tokens";
+        if (numeric) {
+            const std::string_view raw(i+1 < argc ? argv[i+1] : "");
+            const auto parsed = std::from_chars(raw.data(), raw.data()+raw.size(), number);
+            if (parsed.ec != std::errc{} || parsed.ptr != raw.data()+raw.size() || number < 0 ||
+                (a == "--hs-hot" && !number)) {
+                std::cerr << "[FAIL] Invalid integer for " << a << "\n";
+                return 1;
+            }
+            ++i;
+        }
         if (a == "--dflash2" && i + 1 < argc) {
             dflash2_mode_explicit = true;
             const std::string_view mode(argv[++i]);
@@ -714,14 +730,14 @@ int main(int argc, char** argv) {
         } else if ((a == "--dflash2-model" || a == "--dflash-model") && i + 1 < argc) {
             df2_path = argv[++i];
             dflash2_on = true;
-        } else if (a == "--df2-shortlist" && i + 1 < argc) {
-            df2_shortlist = std::atoi(argv[++i]);
+        } else if (a == "--df2-shortlist") {
+            df2_shortlist = number;
         } else if (a == "--serve") {
             serve_mode = true;
         } else if (a == "--host" && i + 1 < argc) {
             serve_host = argv[++i];
-        } else if (a == "--port" && i + 1 < argc) {
-            const int p = std::atoi(argv[++i]);
+        } else if (a == "--port") {
+            const int p = number;
             if (p < 1 || p > 65535) { std::cerr << "[FAIL] --port must be in 1..65535\n"; return 1; }
             serve_port = static_cast<uint16_t>(p);
         } else if (a == "--batch-jsonl" && i + 1 < argc) {
@@ -729,7 +745,8 @@ int main(int argc, char** argv) {
         } else if (a == "--batch-out" && i + 1 < argc) {
             batch_out_path = argv[++i];
         } else if (a == "--lora" && i + 1 < argc) {
-            std::cerr << "[WARN] --lora is not yet wired on strata-glimmer-kfd; ignoring " << argv[++i] << "\n";
+            std::cerr << "[FAIL] --lora is not supported on strata-glimmer-kfd; refusing base-model substitution\n";
+            return 1;
         }
         else if (a == "--fit-batch-kv") fit_batch_kv = true;
         else if (a == "--wmma-tail") wmma_tail = true;
@@ -744,25 +761,25 @@ int main(int argc, char** argv) {
         else if (a == "--gtt-kernargs") vram_kernargs = false;
         else if (a == "--kv-2bit") kv_2bit = true;
         else if (a == "--no-head-screen") disable_head_screen = true;
-        else if (a == "--hs-hot" && i + 1 < argc) hs_hot = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--hs-hot") hs_hot = std::max(1, number);
         else if (a == "--chat") chat = true;
         else if (a == "--no-reasoning-guard") no_reasoning_guard = true;
         else if (a == "--reasoning-guard-tools") reasoning_guard_tools = true;
-        else if (a == "--reasoning-guard-reserve" && i + 1 < argc) reasoning_guard_reserve = std::max(0, std::atoi(argv[++i]));
+        else if (a == "--reasoning-guard-reserve") reasoning_guard_reserve = std::max(0, number);
         else if (a == "--bench-verify16") bench_v16 = true;
         else if (a == "--profile-v16") { profile_v16 = true; bench_v16 = true; }
         else if (a == "--profile-pf") { profile_pf = true; }
         else if (a == "--profile-df2") { profile_df2 = true; }
-        else if (a == "--v16-sk-down" && i + 1 < argc) v16_sk_down = static_cast<uint32_t>(std::atoi(argv[++i]));
-        else if (a == "--v16-sk-o" && i + 1 < argc) v16_sk_o = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--v16-sk-down") v16_sk_down = static_cast<uint32_t>(number);
+        else if (a == "--v16-sk-o") v16_sk_o = static_cast<uint32_t>(number);
         else if (a == "--gpu2" && i + 1 < argc) {
             const std::string_view m2(argv[++i]);
             if (m2 == "cuda") { gpu2_cuda = true; gpu2_auto = false; }
             else if (m2 == "auto") { gpu2_cuda = true; gpu2_auto = true; }
             else if (m2 == "off") { gpu2_cuda = false; gpu2_auto = false; }
             else { std::cerr << "Expected --gpu2 off|cuda|auto\n"; return 1; }
-        } else if (a == "--ffn-split-nv" && i + 1 < argc) {
-            gpu2_split_blocks = static_cast<uint32_t>(std::max(0, std::atoi(argv[++i])));
+        } else if (a == "--ffn-split-nv") {
+            gpu2_split_blocks = static_cast<uint32_t>(std::max(0, number));
             if (gpu2_split_blocks > 0u) { gpu2_cuda = true; gpu2_auto = false; }
         } else if (a == "--gpu2-no-graph") {
             gpu2_graph = false;
@@ -781,12 +798,55 @@ int main(int argc, char** argv) {
             if (!pfs) { std::cerr << "[FAIL] Cannot open --prompt-file\n"; return 1; }
             prompt.assign(std::istreambuf_iterator<char>(pfs), std::istreambuf_iterator<char>());
         }
-        else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
-        else if (a == "--ctx" && i + 1 < argc) ctx_len = std::stoi(argv[++i]);
+        else if (a == "--max-tokens") max_tokens = number;
+        else if (a == "--ctx") ctx_len = number;
         else if (a == "--skip-repack") skip_repack = true;
+        else {
+            std::cerr << "[FAIL] Unknown or incomplete option: " << a << "\n";
+            return 1;
+        }
     }
 
     const bool multi_req_mode = serve_mode || !batch_jsonl_path.empty();
+    std::ifstream batch_file;
+    if (!batch_jsonl_path.empty()) {
+        if (serve_mode) {
+            std::cerr << "[FAIL] --serve and --batch-jsonl are different execution modes\n";
+            return 1;
+        }
+        batch_file.open(batch_jsonl_path);
+        if (!batch_file) {
+            std::cerr << "[FAIL] Cannot open --batch-jsonl input: " << batch_jsonl_path << "\n";
+            return 1;
+        }
+    }
+    if (!dump_logits_path.empty()) {
+        if (multi_req_mode) {
+            std::cerr << "[FAIL] --dump-logits requires single-prompt mode\n";
+            return 1;
+        }
+        for (const auto* in : {&model_path, &df2_path}) {
+            std::error_code ec;
+            if (std::filesystem::equivalent(*in, dump_logits_path, ec)) {
+                std::cerr << "[FAIL] --dump-logits aliases input: " << *in << "\n";
+                return 1;
+            }
+        }
+    }
+    if (!batch_out_path.empty()) {
+        if (serve_mode || batch_jsonl_path.empty()) {
+            std::cerr << "[FAIL] --batch-out requires --batch-jsonl without --serve\n";
+            return 1;
+        }
+        // Detect aliases (including hard links) before opening output with truncation.
+        for (const auto* in : {&batch_jsonl_path, &model_path, &df2_path}) {
+            std::error_code ec;
+            if (std::filesystem::equivalent(*in, batch_out_path, ec)) {
+                std::cerr << "[FAIL] --batch-out aliases input: " << *in << "\n";
+                return 1;
+            }
+        }
+    }
     if (fit_batch_kv && (serve_mode || batch_jsonl_path.empty() || kv_2bit)) {
         std::cerr << "[FAIL] --fit-batch-kv requires --batch-jsonl with FP16 KV and no --serve\n";
         return 1;
@@ -910,7 +970,7 @@ int main(int argc, char** argv) {
     tokenizer::AsyncGgufTokenizerLoader async_tokenizer;
     bool async_tokenizer_pending = false;
     if (tokenizer::overlap_tokenizer_load_enabled(std::getenv("STRATA_KFD_OVERLAP_TOKENIZER")) &&
-        multi_req_mode && !fit_batch_kv && !enable_gguf_mmap_parse) {
+        !enable_gguf_mmap_parse) {
         tokenizer::TokenizerLimits tlim{};
         tlim.max_vocab_size = 512000u;
         tlim.max_merges = 1048576u;
@@ -1189,24 +1249,24 @@ int main(int argc, char** argv) {
         tok.enable_llama4_split(llama4_split);
         return true;
     };
-    if (async_tokenizer_pending && !meta_v_used) {
+    if (async_tokenizer_pending && (!meta_v_used || !multi_req_mode || fit_batch_kv)) {
         if (!finish_async_tokenizer()) return 1;
     }
     const int32_t V = async_tokenizer_pending
         ? precomputed_V : static_cast<int32_t>(tok.vocab_size());
 
-    std::ifstream batch_file;
+    tokenizer::GlimmerBpeTokenizer::EncodeWorkspace batch_tokenizer_workspace;
     BatchInput batch(batch_file, static_cast<size_t>(ctx_len), dflash2_on && !tree_mode,
         [&](const http_serve::BatchPromptItem& item, std::vector<int32_t>& ids, std::string& error) {
-            const std::string formatted = item.chat
-                ? render_direct_answer_prompt(item.prompt, ReasoningEffort::kLow) : item.prompt;
-            if (!tok.encode(formatted, ids, item.chat, &error)) return false;
+            std::string formatted;
+            if (item.chat) formatted = render_direct_answer_prompt(item.prompt, ReasoningEffort::kLow);
+            const std::string_view text = item.chat ? formatted : item.prompt;
+            if (!tok.encode_with_workspace(text, ids, item.chat, &error, batch_tokenizer_workspace)) return false;
             ids.insert(ids.begin(), SpecialTokens::kBos);
             return true;
         });
     if (fit_batch_kv) {
-        batch_file.open(batch_jsonl_path);
-        if (!batch_file || !batch.prepare(err)) {
+        if (!batch.prepare(err)) {
             std::cerr << "[FAIL] Cannot plan batch KV for " << batch_jsonl_path << ": " << err << "\n";
             return 1;
         }
@@ -4410,7 +4470,7 @@ int main(int argc, char** argv) {
 
     struct GenerationOutput {
         std::vector<int32_t> gen_ids;
-        std::vector<int32_t> committed_gen_ids; // exact generated tokens written into KV (length == end_pos - prompt_n)
+        size_t committed_gen_n{}; // prefix of gen_ids actually written into KV
         int32_t verify_start_pos{0};
         int32_t last_pf_rows{1};
         size_t prefill_store_end{};
@@ -4729,7 +4789,7 @@ int main(int argc, char** argv) {
         if (verbose_cli && prefill16) std::cout << "  [PREFILL16] blocks=" << blocks << "\n";
 
         auto& gen_ids = out.gen_ids;
-        gen_ids.reserve(static_cast<size_t>(req_max_tokens + 16));
+        gen_ids.reserve(static_cast<size_t>(req_max_tokens) + 16u);
         gen_ids.push_back(next_tok);
 
         tokenizer::Utf8StreamDecoder utf8_dec;
@@ -5039,10 +5099,9 @@ int main(int argc, char** argv) {
         }
         out.dec_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
         out.stopped_eos = req_chat && !gen_ids.empty() && SpecialTokens::is_stop_token(gen_ids.back());
-        const size_t committed_gen_n = (pos > prompt_n)
+        out.committed_gen_n = (pos > prompt_n)
             ? std::min<size_t>(static_cast<size_t>(pos - prompt_n), gen_ids.size())
             : 0u;
-        out.committed_gen_ids.assign(gen_ids.begin(), gen_ids.begin() + static_cast<std::ptrdiff_t>(committed_gen_n));
         out.ok = true;
         return out;
     };
@@ -5087,18 +5146,16 @@ int main(int argc, char** argv) {
         CompressedRollbackState rollback_state{};
         rollback_state.enabled = enable_compressed_rollback;
         const auto& draft_kv = df2_engine.context_kv();
-        uint64_t park_limit = keep_swa && !hetero_on
-            ? std::min<uint64_t>(uint64_t{*park_mib} << 20, kv_slab->size + draft_kv.size) : 0;
-        if (*park_mib && !park_limit) {
-            std::cerr << "[KFD SERVE] Chat parking requires single-card FP16 row prefill and Tree16 or no draft\n";
-        }
-        if (*park_slots > 1 && park_limit) {
-            // #11341 / #11286: multi-conversation LRU host-RAM (GTT) parking, opt-in via STRATA_KFD_CHAT_CACHE_SLOTS.
-            parked.set_slots(*park_slots, park_limit,
-                [&](size_t tokens) -> uint64_t {
+        uint64_t park_limit = 0;
+        if (*park_mib && keep_swa && !hetero_on) {
+            park_limit = parked.configure(*park_slots, uint64_t{*park_mib} << 20,
+                kv_slab->size + draft_kv.size, [&](size_t tokens) -> uint64_t {
                     return ChatParkPlan::build(layers, swa_kv_bytes, glob_kv_bytes,
                                                draft_kv.gpu_va, draft_kv.size, tokens).bytes;
                 });
+        }
+        if (*park_mib && !park_limit) {
+            std::cerr << "[KFD SERVE] Chat parking requires single-card FP16 row prefill and Tree16 or no draft\n";
         }
         uint32_t park_seq = 0;
         const uint64_t park_fence = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_park_done);
@@ -5221,13 +5278,9 @@ int main(int argc, char** argv) {
             }
             const auto& req_ids = is_chat ? chat_prompts.encode(messages) : raw_ids;
             if (req_ids.empty()) return "error";
-            const size_t lin_reserve = (dflash2_on && !tree_mode) ? 15u : 0u;
-            if (req_ids.size() + 1u + lin_reserve > static_cast<size_t>(ctx_len)) {
-                return "length";
-            }
-            const int32_t avail_gen = static_cast<int32_t>(
-                static_cast<size_t>(ctx_len) - req_ids.size() - lin_reserve);
-            const int32_t eff_max_tokens = std::clamp(req_max_tokens, 1, std::max(1, avail_gen));
+            const int32_t eff_max_tokens = serve_generation_limit(req_ids.size(),
+                static_cast<size_t>(ctx_len), req_max_tokens, dflash2_on && !tree_mode);
+            if (!eff_max_tokens) return "context_length_exceeded";
 
             // Port 35 (default OFF): a checkpoint is only usable while the new
             // prompt begins with the identical system-message token prefix.
@@ -5251,8 +5304,8 @@ int main(int argc, char** argv) {
             SwaCheckpointRestore swa_restore{};
             bool swa_restore_candidate = false;
             if (swa_ckpt_active && !decision.hit) {
-                auto ck_d = swa_ckpt_state.plan_restore(
-                    retained, prefix_cache, req_ids, kv2b_cold_blocks, swa_restore);
+                auto ck_d = swa_ckpt_state.plan_after_live(
+                    decision, retained, prefix_cache, req_ids, kv2b_cold_blocks, swa_restore);
                 if (ck_d.hit && swa_restore.hit) {
                     decision = ck_d;
                     swa_restore_candidate = true;
@@ -5262,7 +5315,7 @@ int main(int argc, char** argv) {
             bool sys_restore_candidate = false;
             if (sys_prefix_active && !decision.hit && system_boundary > 0u &&
                 system_boundary == sys_prefix_ckpt.boundary() &&
-                sys_prefix_ckpt.reuse_eligible(req_ids)) {
+                sys_prefix_ckpt.occupied()) {
                 auto sys_d = sys_prefix_ckpt.plan_restore(
                     decision, retained, prefix_cache, req_ids, sys_restore);
                 if (sys_d.hit && sys_restore.hit) {
@@ -5350,7 +5403,7 @@ int main(int argc, char** argv) {
             const size_t prefix_capture_boundary =
                 (sys_prefix_active && system_boundary > 0u && !sys_prefix_ckpt.occupied())
                     ? system_boundary : 0u;
-            const auto gen = run_generation(req_ids, eff_max_tokens, is_chat, decision.reuse_len,
+            auto gen = run_generation(req_ids, eff_max_tokens, is_chat, decision.reuse_len,
                                             /*verbose_cli=*/false, on_text_delta,
                                             save_swa_checkpoint_at_prompt,
                                             swa_restore_candidate || sys_restore_candidate,
@@ -5384,9 +5437,10 @@ int main(int argc, char** argv) {
                 return "error";
             }
 
-            prefix_cache.record_turn_completion(req_ids, gen.committed_gen_ids, decision, 0u);
+            const size_t comp_n = gen.gen_ids.size();  // includes the last emitted prediction
+            gen.gen_ids.resize(gen.committed_gen_n);   // KV owns only the consumed prefix
+            prefix_cache.record_turn_completion(req_ids, gen.gen_ids, decision, 0u);
             retained.record(prefix_cache, decision.reuse_len, req_ids.size(), gen.prefill_store_end);
-            const size_t comp_n = gen.gen_ids.size();
             metrics.prompt_tokens = req_ids.size();
             metrics.completion_tokens = comp_n;
             metrics.cached_tokens = decision.reuse_len;
@@ -5416,11 +5470,6 @@ int main(int argc, char** argv) {
         std::cout << "[KFD SERVE] Shutdown complete (requests=" << prefix_cache.total_requests
                   << ", prefix_hit_rate=" << (prefix_cache.prefix_hit_rate() * 100.0) << "%)\n";
     } else if (!batch_jsonl_path.empty()) {
-        if (!fit_batch_kv) batch_file.open(batch_jsonl_path);
-        if (!batch_file.is_open()) {
-            std::cerr << "[FAIL] Cannot open --batch-jsonl input: " << batch_jsonl_path << "\n";
-            return 1;
-        }
         std::ofstream bofs;
         if (!batch_out_path.empty()) {
             bofs.open(batch_out_path, std::ios::binary | std::ios::trunc);
@@ -5459,6 +5508,10 @@ int main(int argc, char** argv) {
                 bofs << jline << "\n" << std::flush;
             } else {
                 std::cout << "[KFD BATCH JSON] " << jline << "\n" << std::flush;
+            }
+            if (!(bofs.is_open() ? static_cast<std::ostream&>(bofs) : std::cout)) {
+                std::cerr << "[FAIL] Cannot write batch result for " << item.id << "\n";
+                return 1;
             }
             std::cout << "  [BATCH " << (idx + 1u) << "] " << rec.id
                       << " | prefill=" << rec.prefill_tok << " tok (" << rec.prefill_ms << " ms)"
@@ -5602,6 +5655,10 @@ int main(int argc, char** argv) {
             ofs.write(reinterpret_cast<const char*>(dumped_logits.data()),
                       static_cast<std::streamsize>(dumped_logits.size() * sizeof(float)));
             ofs.close();
+            if (!ofs) {
+                std::cerr << "[FAIL] Incomplete --dump-logits file: " << dump_logits_path << "\n";
+                return 1;
+            }
             std::cout << "  [DUMP-LOGITS] Wrote " << dumped_rows << " rows x " << V
                       << " vocab to " << dump_logits_path << "\n";
         }

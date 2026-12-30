@@ -24,6 +24,7 @@
 #include <cstdint>
 #include "../spec/hybrid_ngram_ctrl.hpp"
 #include <random>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -157,19 +158,26 @@ namespace detail {
     std::mt19937_64& rng) {
   VerifyResult res{};
   const uint32_t eff_draft_len = std::min<uint32_t>(draft.draft_len, DFlash2Config::kMaxDraftTokens);
-  if (target_probs.size() < static_cast<size_t>(eff_draft_len) + 1U) {
+  // Reject a partial transaction before consuming random draws or producing a
+  // synthetic token 0. All verify rows belong to the same target vocabulary.
+  const size_t row_count = static_cast<size_t>(eff_draft_len) + 1U;
+  if (draft.draft_len != eff_draft_len || target_probs.size() < row_count ||
+      base_pos > std::numeric_limits<uint32_t>::max() - row_count ||
+      target_probs[0].empty() || target_probs[0].size() > UINT32_MAX) {
     res.committed_len = base_pos;
     return res;
+  }
+  for (size_t i = 1; i < row_count; ++i) {
+    if (target_probs[i].size() != target_probs[0].size()) {
+      res.committed_len = base_pos;
+      return res;
+    }
   }
 
   std::uniform_real_distribution<float> uni(0.0f, 1.0f);
 
   for (uint32_t i = 0; i < eff_draft_len; ++i) {
     const auto& p_row = target_probs[i];
-    if (p_row.empty()) {
-      res.committed_len = base_pos + res.accepted_count + 1U;
-      return res;
-    }
     const uint32_t tok = draft.tokens[i];
     if (tok >= p_row.size()) {
       res.bonus_token = detail::safe_argmax_probs(p_row);
@@ -204,23 +212,20 @@ namespace detail {
     // eliminating O(V * kSelectorTopK) inner scan per rejection).
     struct QEntry { uint32_t tok; double prob; };
     std::array<QEntry, DFlash2Config::kSelectorTopK> q_sorted{};
-    uint32_t q_n = 0U;
+    uint32_t q_uniq = 0;
     const auto& qd = draft.proposal_dists[i];
     const uint32_t q_lim = std::min<uint32_t>(qd.count, DFlash2Config::kSelectorTopK);
-    for (uint32_t j = 0U; j < q_lim; ++j) {
+    for (uint32_t j = 0; j < q_lim; ++j) {
+      const uint32_t id = qd.token_ids[j];
+      auto last = q_sorted.begin() + q_uniq;
+      auto at = std::lower_bound(q_sorted.begin(), last, id,
+          [](const QEntry& e, uint32_t token) { return e.tok < token; });
+      if (at != last && at->tok == id) continue;
+      // Keep the first entry even if invalid, exactly as prob_of does.
       const float qp = qd.probs[j];
-      if (std::isfinite(qp) && qp > 0.0f) {
-        q_sorted[q_n++] = QEntry{qd.token_ids[j], static_cast<double>(qp)};
-      }
-    }
-    std::sort(q_sorted.begin(), q_sorted.begin() + static_cast<std::ptrdiff_t>(q_n),
-              [](const QEntry& a, const QEntry& b) noexcept { return a.tok < b.tok; });
-    // Keep first occurrence per token_id to match prob_of(v) semantics.
-    uint32_t q_uniq = 0U;
-    for (uint32_t j = 0U; j < q_n; ++j) {
-      if (q_uniq == 0U || q_sorted[j].tok != q_sorted[q_uniq - 1U].tok) {
-        q_sorted[q_uniq++] = q_sorted[j];
-      }
+      std::move_backward(at, last, last + 1);
+      *at = QEntry{id, std::isfinite(qp) && qp > 0.0f ? static_cast<double>(qp) : 0.0};
+      ++q_uniq;
     }
 
     double residual_sum = 0.0;

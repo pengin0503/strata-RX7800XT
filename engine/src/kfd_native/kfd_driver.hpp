@@ -466,8 +466,9 @@ public:
                              prot, MAP_SHARED | MAP_FIXED,
                              drm_fd_.get(), static_cast<off_t>(alloc.mmap_offset));
             if (p == MAP_FAILED) {
+                const int saved_errno = errno;
                 free_buffer(buf);
-                return make_error(KfdErrc::MmapFailed, errno, "DRM mmap_offset MAP_FIXED failed");
+                return make_error(KfdErrc::MmapFailed, saved_errno, "DRM mmap_offset MAP_FIXED failed");
             }
             buf.host_ptr   = cpu_map ? p : nullptr;
             buf.cpu_mapped = true;
@@ -482,10 +483,12 @@ public:
         map_args.device_ids_array_ptr = reinterpret_cast<uint64_t>(&dev_id);
         map_args.n_devices            = 1u;
         map_args.n_success            = 0u;
-        if (::ioctl(kfd_fd_.get(), AMDKFD_IOC_MAP_MEMORY_TO_GPU, &map_args) != 0 ||
-            map_args.n_success != 1u) {
+        const int map_rc = ::ioctl(kfd_fd_.get(), AMDKFD_IOC_MAP_MEMORY_TO_GPU, &map_args);
+        if (map_rc != 0 || map_args.n_success != 1u) {
+            const int saved_errno = map_rc == 0 ? EIO : errno;
+            buf.mapped_to_gpu = map_args.n_success == 1u;
             free_buffer(buf);
-            return make_error(KfdErrc::IoctlFailed, errno, "AMDKFD_IOC_MAP_MEMORY_TO_GPU failed");
+            return make_error(KfdErrc::IoctlFailed, saved_errno, "AMDKFD_IOC_MAP_MEMORY_TO_GPU failed");
         }
         buf.mapped_to_gpu = true;
         return buf;

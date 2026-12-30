@@ -72,13 +72,27 @@ def frontier(points):
                   if not any(dominates(q, p) for q in points.values()))
 
 
+def _finite_prefix(values):
+    # Retain stdlib-only support, and cap temporary boolean arrays for multi-GiB prompts.
+    if len(values) >= 16384:
+        try:
+            import numpy as np
+        except ImportError:
+            pass
+        else:
+            floats = np.frombuffer(values, dtype=np.float32)
+            chunk = 262144
+            return all(np.isfinite(floats[i:i + chunk]).all() for i in range(0, len(floats), chunk))
+    return all(map(math.isfinite, values))
+
+
 def _answer_dump(path, prompt_length, answer_length, *, retain=False):
     dump = gate.load_logit_dump(path, fmt="headered", map_readonly=True)
     start = prompt_length - 1
     if dump.rows != start + answer_length:
         raise ValueError("Expected one unstrided logit row per replay input")
     offset = start * dump.vocab_size
-    if not all(map(math.isfinite, dump.values[:offset])):
+    if not _finite_prefix(dump.values[:offset]):
         raise ValueError("Non-finite prompt logits")
     # The last prompt row predicts answer token zero. Slice bytes as well as
     # values so the byte-exact shortcut compares the same interval.
@@ -120,6 +134,7 @@ def _native_rows(logs, path, stdout, start, count):
 
 def _case(binary, args, prompt, tokens, repeats, directory, timeout):
     ids_file = directory / "tokens"
+    history_file = directory / "history"
     follow = directory / "answer"
     dump_path = directory / "rows.bin"
     logs = directory / "windows"
@@ -127,32 +142,38 @@ def _case(binary, args, prompt, tokens, repeats, directory, timeout):
     for key in ("STRATA_LOGITS_DUMP", "STRATA_LOGITS_DUMP_RANGE", "STRATA_DUMP_FIRST_LOGITS"):
         env.pop(key, None)
 
-    def invoke(name, ids, count, extra=(), native=False):
-        ids_file.write_text(" ".join(map(str, ids)))
-        cmd = [str(binary), *args[name], "--tokens-file", str(ids_file),
+    def invoke(name, ids, path, count, extra=(), native=False):
+        cmd = [str(binary), *args[name], "--tokens-file", str(path),
                "--max-new", str(count), "--greedy", *extra]
         child_env = dict(env, STRATA_LOGITS_DUMP=str(logs)) if native else env
         stdout = subprocess.run(cmd, check=True, timeout=timeout, env=child_env,
                                 stdout=subprocess.PIPE, text=True).stdout
         return summary(stdout, ids, count), stdout
 
-    answer, _ = invoke("reference", prompt, tokens)
+    ids_file.write_text(" ".join(map(str, prompt)))
+    answer, _ = invoke("reference", prompt, ids_file, tokens)
     history = prompt + answer[:-1]
-    follow.write_text(" ".join(map(str, answer)))
+    max_id = max(max(prompt), max(answer))
+    if tokens == 1:
+        history_file = ids_file
+    elif any("--spec" not in flags for flags in args.values()):
+        history_file.write_text(" ".join(map(str, history)))
+    if any("--spec" in flags for flags in args.values()):
+        follow.write_text(" ".join(map(str, answer)))
 
     def replay(name, *, retain=False):
         if "--spec" in args[name]:
-            emitted, stdout = invoke(name, prompt, tokens, ["--spec-follow", str(follow)], native=True)
+            emitted, stdout = invoke(name, prompt, ids_file, tokens, ["--spec-follow", str(follow)], native=True)
             if emitted != answer:
                 raise ValueError("Native replay diverged from reference IDs")
             _native_rows(logs, dump_path, stdout, len(prompt) - 1, tokens)
             dump = _answer_dump(dump_path, 1, tokens)
         else:
-            emitted, _ = invoke(name, history, 1, ["--dump-logits", str(dump_path)])
+            emitted, _ = invoke(name, history, history_file, 1, ["--dump-logits", str(dump_path)])
             dump = _answer_dump(dump_path, len(prompt), tokens, retain=retain)
         # Unlink after mapping so a missing writer cannot reuse stale rows.
         dump_path.unlink()
-        if max(max(history), answer[-1], emitted[-1]) >= dump.vocab_size:
+        if max(max_id, emitted[-1]) >= dump.vocab_size:
             raise ValueError("Token outside replay vocabulary")
         return dump
 

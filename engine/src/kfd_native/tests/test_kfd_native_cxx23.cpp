@@ -114,6 +114,14 @@ static void test_vram_arena_zero_swap_cap() {
     auto res = arena.reserve(cap);
     assert(res.has_value());
 
+    for (bool reuse : {false, true}) {
+        arena.set_va_reuse(reuse);
+        auto gtt = arena.alloc_va(MemoryDomain::GttCoherent, 1);
+        KFD_CHECK(gtt && !arena.reserve(cap));  // a live GTT-only VMA is not idle
+        arena.release_va(MemoryDomain::GttCoherent, *gtt, 1);
+        KFD_CHECK(arena.reserve(cap));
+    }
+    arena.set_va_reuse(false);
     auto a1 = arena.alloc_va(MemoryDomain::VramData, 32ull << 20);
     assert(a1.has_value());
     assert((*a1 & (abi::kGpuPageSize - 1ull)) == 0);
@@ -131,7 +139,9 @@ static void test_vram_arena_zero_swap_cap() {
     KFD_CHECK(arena.vram_used_bytes() == (32ull << 20) + abi::kGpuPageSize);
     KFD_CHECK(!arena.alloc_va(MemoryDomain::ScratchRing, 32ull << 20));
     KFD_CHECK(arena.alloc_va(MemoryDomain::ScratchRing, (32ull << 20) - abi::kGpuPageSize));
-    KFD_CHECK(arena.alloc_va(MemoryDomain::GttCoherent, 1));
+    const auto control = arena.alloc_va(MemoryDomain::GttCoherent, 1);
+    KFD_CHECK(control);
+    arena.release_va(MemoryDomain::GttCoherent, *control, 1);
     KFD_CHECK(arena.vram_used_bytes() == cap);
     KFD_CHECK(!arena.alloc_va(MemoryDomain::ExecutableHsaco, 1));
     arena.release_vram_accounting(cap);

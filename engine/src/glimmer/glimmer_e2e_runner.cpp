@@ -8,6 +8,7 @@
 #include "glimmer_dflash2_zero_entropy_tree.hpp"
 #include "glimmer_dflash2_adaptive_width.hpp"
 #include "glimmer_history_proposal.hpp"
+#include "glimmer_generation_integrity.hpp"
 #include "glimmer_serve_prefix_reuse.hpp"
 #include "glimmer_serve_sse_utils.hpp"
 #include "glimmer_config.hpp"
@@ -1167,6 +1168,12 @@ class GlimmerE2EGpuRunner {
     return false;
   }
 
+  // A failed readback must not turn into token zero or a previous pinned ID.
+  int32_t read_scalar_argmax() {
+    int32_t local = -1;
+    return read_ids(d_argmax_id_, &local, 1) ? local : -1;
+  }
+
   int32_t forward_token(int32_t token_id, int pos, bool compute_logits) {
     const int H = static_cast<int>(cfg_.hidden_size);
     const int Q = static_cast<int>(cfg_.num_q_heads * cfg_.head_dim);
@@ -1365,7 +1372,8 @@ class GlimmerE2EGpuRunner {
         {
           const e2e_hip::StepStateDev* st_src = &st;
           if (h_step_state_pinned_) { *h_step_state_pinned_ = st; st_src = h_step_state_pinned_; }
-          (void)hipMemcpyAsync(d_step_state_, st_src, sizeof(st), hipMemcpyHostToDevice, stream_);
+          if (hipMemcpyAsync(d_step_state_, st_src, sizeof(st), hipMemcpyHostToDevice, stream_) != hipSuccess)
+            return -1;
         }
         if (decode_graph_exec_ == nullptr) {
           hipGraph_t g = nullptr;
@@ -1387,20 +1395,12 @@ class GlimmerE2EGpuRunner {
         } else {
           emit_q8_1_body(true);
         }
-        int32_t next_id = 0;
-        int32_t* dst_argmax = h_verify_argmax_pinned_ ? &h_verify_argmax_pinned_[0] : &next_id;
-        (void)hipMemcpyAsync(dst_argmax, d_argmax_id_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
-        (void)hipStreamSynchronize(stream_);
-        return *dst_argmax;
+        return read_scalar_argmax();
       }
 
       emit_q8_1_body(false);
       if (!compute_logits) return -1;
-      int32_t next_id = 0;
-      int32_t* dst_argmax = h_verify_argmax_pinned_ ? &h_verify_argmax_pinned_[0] : &next_id;
-      (void)hipMemcpyAsync(dst_argmax, d_argmax_id_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
-      (void)hipStreamSynchronize(stream_);
-      return *dst_argmax;
+      return read_scalar_argmax();
     }
 
     // Wave 3 RDNA3 fdot2 + 4 KiB FP16-LUT + Branchless XOR-Sign Path (default ON)
@@ -1473,10 +1473,7 @@ class GlimmerE2EGpuRunner {
           cfg_.output_multiplier, cfg_.final_logit_softcap, stream_);
       e2e_hip::launch_argmax_f32(d_logits_, V, d_argmax_id_, d_argmax_val_, stream_);
 
-      int32_t next_id = 0;
-      (void)hipMemcpyAsync(&next_id, d_argmax_id_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
-      (void)hipStreamSynchronize(stream_);
-      return next_id;
+      return read_scalar_argmax();
     }
 
     // Wave 2 FP32 Exact Path: fused K+V + fused PostNorm/Res/NextPreNorm + 2-row/warp IQ3_XXS & Q4_K
@@ -1544,10 +1541,7 @@ class GlimmerE2EGpuRunner {
         cfg_.output_multiplier, cfg_.final_logit_softcap, stream_);
     e2e_hip::launch_argmax_f32(d_logits_, V, d_argmax_id_, d_argmax_val_, stream_);
 
-    int32_t next_id = 0;
-    (void)hipMemcpyAsync(&next_id, d_argmax_id_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
-    (void)hipStreamSynchronize(stream_);
-    return next_id;
+    return read_scalar_argmax();
   }
 
   bool verify_gpu_vs_cpu(int32_t token_id) {
@@ -2934,13 +2928,23 @@ class GlimmerE2EGpuRunner {
     }
   }
 
+  bool read_ids(const int32_t* device, int32_t* out, size_t count) {
+    return generation_integrity::read_ids({out, count}, h_verify_argmax_pinned_, cfg_.vocab_size,
+        [&](int32_t* dst, size_t bytes) {
+          return hipMemcpyAsync(dst, device, bytes, hipMemcpyDeviceToHost, stream_) == hipSuccess;
+        }, [&] { return hipStreamSynchronize(stream_) == hipSuccess; });
+  }
+
   bool forward_batched(const int32_t* tokens, int M, int start_pos,
                        bool capture_df2_taps, bool logits_all,
                        std::vector<int32_t>& out_argmax,
                        bool use_tree = false) {
+    // Check before signed addition, graph/scratch access, or host staging.
+    if (!tokens || start_pos < 0 || M <= 0 || M > INT32_MAX - start_pos ||
+        static_cast<uint32_t>(start_pos + M) > max_ctx_ || (logits_all && M > 16)) return false;
     const int needed_pos_end = start_pos + M;
     if (needed_pos_end > static_cast<int>(glob_kv_cap_) && glob_kv_cap_ < max_ctx_) {
-      uint32_t new_cap = glob_kv_cap_;
+      uint32_t new_cap = std::max(1U, glob_kv_cap_);
       while (new_cap < static_cast<uint32_t>(needed_pos_end) && new_cap < max_ctx_) {
         const uint32_t step = (new_cap < 65536U) ? new_cap : 65536U;
         new_cap = std::min<uint32_t>(max_ctx_, new_cap + step);
@@ -2962,8 +2966,8 @@ class GlimmerE2EGpuRunner {
       std::memcpy(h_block16_pinned_, tokens, static_cast<size_t>(M) * sizeof(int32_t));
       btoks_src = h_block16_pinned_;
     }
-    (void)hipMemcpyAsync(d_btoks_, btoks_src, static_cast<size_t>(M) * sizeof(int32_t),
-                         hipMemcpyHostToDevice, stream_);
+    if (hipMemcpyAsync(d_btoks_, btoks_src, static_cast<size_t>(M) * sizeof(int32_t),
+                       hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
 
     const int tap50_layer = df2_.target_layers[4];
     const int pre_tap_end = std::min(tap50_layer + 1, static_cast<int>(cfg_.num_layers));
@@ -2991,16 +2995,27 @@ class GlimmerE2EGpuRunner {
                             (use_tree || w5_slice.use_zero_copy_spec_prefix));
 
     if (ctx_inflight_) {
-      (void)hipStreamWaitEvent(stream_, ev_ctx_done_, 0);
+      if (hipStreamWaitEvent(stream_, ev_ctx_done_, 0) != hipSuccess) return false;
       ctx_inflight_ = false;
     }
+    const auto overlap_taps = [&]() {
+      if (hipEventRecord(ev_tap_ready_, stream_) != hipSuccess ||
+          hipStreamWaitEvent(stream_ctx_, ev_tap_ready_, 0) != hipSuccess) return false;
+      df2_commit_context_on_stream(16, start_pos, 0, stream_ctx_);
+      if (hipEventRecord(ev_ctx_done_, stream_ctx_) != hipSuccess) {
+        (void)hipStreamSynchronize(stream_ctx_); // no usable completion event
+        return false;
+      }
+      ctx_inflight_ = true;
+      return true;
+    };
     if (can_overlap_ctx) {
       if (can_graph) {
         e2e_hip::StepStateDev st{0, start_pos};
         {
       const e2e_hip::StepStateDev* st_src = &st;
       if (h_step_state_pinned_) { *h_step_state_pinned_ = st; st_src = h_step_state_pinned_; }
-      (void)hipMemcpyAsync(d_step_state_, st_src, sizeof(st), hipMemcpyHostToDevice, stream_);
+      if (hipMemcpyAsync(d_step_state_, st_src, sizeof(st), hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
     }
         if (!verify_pre_tap_graph_exec_) {
           hipGraph_t g1 = nullptr;
@@ -3035,11 +3050,7 @@ class GlimmerE2EGpuRunner {
             enqueue_forward_batched_body(16, start_pos, true, false, false, nullptr,
                                          0, pre_tap_end, true, true, false);
           }
-          (void)hipEventRecord(ev_tap_ready_, stream_);
-          (void)hipStreamWaitEvent(stream_ctx_, ev_tap_ready_, 0);
-          df2_commit_context_on_stream(16, start_pos, 0, stream_ctx_);
-          (void)hipEventRecord(ev_ctx_done_, stream_ctx_);
-          ctx_inflight_ = true;
+          if (!overlap_taps()) return false;
           if (hipGraphLaunch(verify_post_tap_graph_exec_, stream_) != hipSuccess) {
             enqueue_forward_batched_body(16, start_pos, false, true, false, nullptr,
                                          tap50_layer, -1, false, false, true);
@@ -3047,22 +3058,14 @@ class GlimmerE2EGpuRunner {
         } else {
           enqueue_forward_batched_body(16, start_pos, true, false, false, nullptr,
                                        0, pre_tap_end, true, true, false);
-          (void)hipEventRecord(ev_tap_ready_, stream_);
-          (void)hipStreamWaitEvent(stream_ctx_, ev_tap_ready_, 0);
-          df2_commit_context_on_stream(16, start_pos, 0, stream_ctx_);
-          (void)hipEventRecord(ev_ctx_done_, stream_ctx_);
-          ctx_inflight_ = true;
+          if (!overlap_taps()) return false;
           enqueue_forward_batched_body(16, start_pos, false, true, false, nullptr,
                                        tap50_layer, -1, false, false, true);
         }
       } else {
         enqueue_forward_batched_body(16, start_pos, true, false, false, nullptr,
                                      0, pre_tap_end, true, true, false);
-        (void)hipEventRecord(ev_tap_ready_, stream_);
-        (void)hipStreamWaitEvent(stream_ctx_, ev_tap_ready_, 0);
-        df2_commit_context_on_stream(16, start_pos, 0, stream_ctx_);
-        (void)hipEventRecord(ev_ctx_done_, stream_ctx_);
-        ctx_inflight_ = true;
+        if (!overlap_taps()) return false;
         enqueue_forward_batched_body(16, start_pos, false, true, false, nullptr,
                                      tap50_layer, -1, false, false, true, false,
                                      dump_logits_active);
@@ -3072,7 +3075,7 @@ class GlimmerE2EGpuRunner {
       {
       const e2e_hip::StepStateDev* st_src = &st;
       if (h_step_state_pinned_) { *h_step_state_pinned_ = st; st_src = h_step_state_pinned_; }
-      (void)hipMemcpyAsync(d_step_state_, st_src, sizeof(st), hipMemcpyHostToDevice, stream_);
+      if (hipMemcpyAsync(d_step_state_, st_src, sizeof(st), hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
     }
       hipGraphExec_t& target_graph = use_tree
           ? verify_tree_graph_exec_
@@ -3109,46 +3112,22 @@ class GlimmerE2EGpuRunner {
     if (logits_all) {
       const size_t copy_m = std::min<size_t>(static_cast<size_t>(M), 16ULL);
       out_argmax.resize(copy_m);
-      if (h_verify_argmax_pinned_) {
-        (void)hipMemcpyAsync(h_verify_argmax_pinned_, d_bargmax_, copy_m * sizeof(int32_t),
-                             hipMemcpyDeviceToHost, stream_);
-        if (hipStreamSynchronize(stream_) != hipSuccess) return false;
-        std::memcpy(out_argmax.data(), h_verify_argmax_pinned_, copy_m * sizeof(int32_t));
-      } else {
-        (void)hipMemcpyAsync(out_argmax.data(), d_bargmax_, copy_m * sizeof(int32_t),
-                             hipMemcpyDeviceToHost, stream_);
-        if (hipStreamSynchronize(stream_) != hipSuccess) return false;
-      }
+      if (!read_ids(d_bargmax_, out_argmax.data(), copy_m)) return false;
       if (dump_logits_active) {
         const size_t V = cfg_.vocab_size;
         std::vector<float> h_logits(copy_m * V);
         if (hipMemcpy(h_logits.data(), d_blogits_, h_logits.size() * sizeof(float),
-                      hipMemcpyDeviceToHost) == hipSuccess) {
-          FILE* fp = std::fopen(dump_logits_path_.c_str(),
-                                dump_logits_rows_written_ == 0 ? "wb" : "r+b");
-          if (fp != nullptr) {
-            const int32_t new_rows = dump_logits_rows_written_ + static_cast<int32_t>(copy_m);
-            const int32_t hdr[2] = {static_cast<int32_t>(V), new_rows};
-            std::fseek(fp, 0, SEEK_SET);
-            (void)std::fwrite(hdr, sizeof(int32_t), 2, fp);
-            std::fseek(fp, 0, SEEK_END);
-            (void)std::fwrite(h_logits.data(), sizeof(float), h_logits.size(), fp);
-            std::fclose(fp);
-            dump_logits_rows_written_ = new_rows;
-            ++dump_logits_rounds_done_;
-          }
+                      hipMemcpyDeviceToHost) != hipSuccess ||
+            !generation_integrity::append_logits(dump_logits_path_.c_str(), static_cast<int32_t>(V),
+                          dump_logits_rows_written_, static_cast<int32_t>(copy_m), h_logits)) {
+          std::fprintf(stderr, "[glimmer] verify logits dump incomplete\n");
+          return false;
         }
+        dump_logits_rows_written_ += static_cast<int32_t>(copy_m);
+        ++dump_logits_rounds_done_;
       }
     } else if (!out_argmax.empty()) {
-      if (h_verify_argmax_pinned_) {
-        (void)hipMemcpyAsync(h_verify_argmax_pinned_, d_bargmax_, sizeof(int32_t),
-                             hipMemcpyDeviceToHost, stream_);
-        if (hipStreamSynchronize(stream_) != hipSuccess) return false;
-        out_argmax[0] = h_verify_argmax_pinned_[0];
-      } else {
-        (void)hipMemcpyAsync(out_argmax.data(), d_bargmax_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
-        if (hipStreamSynchronize(stream_) != hipSuccess) return false;
-      }
+      if (!read_ids(d_bargmax_, out_argmax.data(), 1)) return false;
     } else {
       const w5::PrefillHostLengthGuard pf_guard{true, true};
       if (!pf_guard.can_avoid_d2h_sync()) {
@@ -3487,7 +3466,10 @@ class GlimmerE2EGpuRunner {
   bool try_build_ze_tree(int32_t anchor_tok,
                          const std::vector<int32_t>& block16,
                          df2_tree::TreeSpec16& out_tree) {
-    if (!use_ze_tree_ || ze_tree_max_branches_ == 0 || !df2_.d_top16_v || !df2_.d_top16_i) {
+    // The fixed 16-node tree consumes 15 top-k rows. Narrow adaptive drafts
+    // initialized fewer rows; never build children from a previous round.
+    if (block16.size() != df2_tree::kNumDraftPositions + 1 ||
+        !use_ze_tree_ || !(ze_tree_margin_ > 0.0f) || ze_tree_max_branches_ == 0 || !df2_.d_top16_v || !df2_.d_top16_i) {
       return false;
     }
     constexpr size_t kSlots = df2_tree::kNumDraftPositions;  // 15
@@ -3545,11 +3527,14 @@ class GlimmerE2EGpuRunner {
     for (uint32_t i = 0; i < df2_tree::kMaxTreeNodes; ++i) {
       h_depth[i] = static_cast<int32_t>(tree.depth[i]);
     }
-    (void)hipMemcpyAsync(d_tree_depth_, h_depth.data(), sizeof(h_depth),
-                         hipMemcpyHostToDevice, stream_);
-    (void)hipMemcpyAsync(d_tree_masks_, tree.ancestor_mask.data(),
-                         df2_tree::kMaxTreeNodes * sizeof(uint16_t),
-                         hipMemcpyHostToDevice, stream_);
+    if (hipMemcpyAsync(d_tree_depth_, h_depth.data(), sizeof(h_depth),
+                       hipMemcpyHostToDevice, stream_) != hipSuccess ||
+        hipMemcpyAsync(d_tree_masks_, tree.ancestor_mask.data(),
+                       df2_tree::kMaxTreeNodes * sizeof(uint16_t),
+                       hipMemcpyHostToDevice, stream_) != hipSuccess) {
+      (void)hipStreamSynchronize(stream_);
+      return std::chrono::steady_clock::now();
+    }
     const bool fb_ok = forward_batched(tree.tokens.data(), static_cast<int>(tree.num_nodes), pos,
                                        /*capture_taps=*/true, /*logits_all=*/true, verify_argmax,
                                        /*use_tree=*/true);
@@ -3565,14 +3550,15 @@ class GlimmerE2EGpuRunner {
       h_acc_nodes[static_cast<size_t>(i)] =
           static_cast<int32_t>(out_vr.accepted_node_indices[static_cast<size_t>(i)]);
     }
-    (void)hipMemcpyAsync(d_accepted_nodes_, h_acc_nodes.data(),
-                         static_cast<size_t>(L) * sizeof(int32_t),
-                         hipMemcpyHostToDevice, stream_);
+    if (!L || hipMemcpyAsync(d_accepted_nodes_, h_acc_nodes.data(),
+                             static_cast<size_t>(L) * sizeof(int32_t),
+                             hipMemcpyHostToDevice, stream_) != hipSuccess) {
+      out_vr = {};
+      return td2;
+    }
     compact_tree_kv_accepted(pos, L);
     df2_commit_tree_context(out_vr, pos);
-    if (sync_after_commit) {
-      (void)hipStreamSynchronize(stream_);
-    }
+    if (sync_after_commit && hipStreamSynchronize(stream_) != hipSuccess) out_vr = {};
     return td2;
   }
 
@@ -3728,8 +3714,11 @@ class GlimmerE2EGpuRunner {
     } else if (df2_lmhead_fused_ >= 1 && qtype_lm_head_ == 12U) {
       df2_hip::launch_gemm_wmma_q4k_direct_a(
           d_lm_head_, slots_f16, df2_.d_logits, M_slots, V, H, lm_mult, lm_cap, stream_, repacked16_);
-      df2_hip::launch_gemm_wmma_bf16(df2_.d_sel_hidden, slots_f16, df2_.d_sel_gate,
-                                     M_slots, df2_.selector_rank, H, stream_);
+      // Both selector kernels return top-1 before reading gate when disabled.
+      if (use_selector) {
+        df2_hip::launch_gemm_wmma_bf16(df2_.d_sel_hidden, slots_f16, df2_.d_sel_gate,
+                                       M_slots, df2_.selector_rank, H, stream_);
+      }
       df2_hip::launch_df2_topk16_and_select(
           df2_.d_logits, df2_.d_sel_gate, df2_.d_sel_pred, df2_.d_sel_succ,
           anchor_tok, M_slots, V, df2_.selector_rank,
@@ -3742,8 +3731,11 @@ class GlimmerE2EGpuRunner {
         dispatch_proj_batched_by_qtype(d_lm_head_, qtype_lm_head_, slots_f16, df2_.d_norm + H,
                                        df2_.d_logits, M_slots, V, H);
       }
-      df2_hip::launch_gemm_wmma_bf16(df2_.d_sel_hidden, slots_f16, df2_.d_sel_gate,
-                                     M_slots, df2_.selector_rank, H, stream_);
+      // Both selector kernels return top-1 before reading gate when disabled.
+      if (use_selector) {
+        df2_hip::launch_gemm_wmma_bf16(df2_.d_sel_hidden, slots_f16, df2_.d_sel_gate,
+                                       M_slots, df2_.selector_rank, H, stream_);
+      }
       df2_hip::launch_df2_topk16_and_select(
           df2_.d_logits, df2_.d_sel_gate, df2_.d_sel_pred, df2_.d_sel_succ,
           anchor_tok, M_slots, V, df2_.selector_rank,
@@ -3773,21 +3765,21 @@ class GlimmerE2EGpuRunner {
   }
 
   // Run 5-layer non-causal DFlash-2 block-diffusion drafter -> 16-token block [anchor, d_1..d_15]
-  void df2_draft_block(int32_t anchor_tok, int ctx_len, std::vector<int32_t>& out_block16,
+  bool df2_draft_block(int32_t anchor_tok, int ctx_len, std::vector<int32_t>& out_block16,
                        int active_m = 0) {
+    out_block16.clear();
     if (!df2_.loaded || df2_.slab_offloaded || !df2_.d_slab) {
-      out_block16.assign(1, anchor_tok);
-      return;
+      return false;
     }
     if (!df2_.d_logits && !ensure_batched_scratch(std::max(16, df2_.block_size))) {
-      out_block16.assign(1, anchor_tok);
-      return;
+      return false;
     }
     if (ctx_inflight_) {
-      (void)hipStreamWaitEvent(stream_, ev_ctx_done_, 0);
+      if (hipStreamWaitEvent(stream_, ev_ctx_done_, 0) != hipSuccess) return false;
       ctx_inflight_ = false;
     }
     const int M = (active_m > 0 && active_m <= df2_.block_size) ? active_m : df2_.block_size;
+    if (M < 2 || M > 16) return false;
     std::array<int32_t, 16> inp_toks;
     inp_toks[0] = anchor_tok;
     for (int i = 1; i < M; ++i) inp_toks[static_cast<size_t>(i)] = df2_.mask_token_id;
@@ -3796,15 +3788,18 @@ class GlimmerE2EGpuRunner {
       std::memcpy(h_block16_pinned_, inp_toks.data(), static_cast<size_t>(M) * sizeof(int32_t));
       df2_inp_src = h_block16_pinned_;
     }
-    (void)hipMemcpyAsync(df2_.d_toks, df2_inp_src, static_cast<size_t>(M) * sizeof(int32_t),
-                         hipMemcpyHostToDevice, stream_);
+    if (hipMemcpyAsync(df2_.d_toks, df2_inp_src, static_cast<size_t>(M) * sizeof(int32_t),
+                       hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
 
+    e2e_hip::StepStateDev st{anchor_tok, ctx_len}; // keep pageable source alive until retirement
     if (use_df2_draft_graph_) {
-      e2e_hip::StepStateDev st{anchor_tok, ctx_len};
       {
       const e2e_hip::StepStateDev* st_src = &st;
       if (h_step_state_pinned_) { *h_step_state_pinned_ = st; st_src = h_step_state_pinned_; }
-      (void)hipMemcpyAsync(d_step_state_, st_src, sizeof(st), hipMemcpyHostToDevice, stream_);
+      if (hipMemcpyAsync(d_step_state_, st_src, sizeof(st), hipMemcpyHostToDevice, stream_) != hipSuccess) {
+        (void)hipStreamSynchronize(stream_);
+        return false;
+      }
     }
       const bool draft_bucket_ok =
           is_in_capture_buckets(w5_capture_buckets_, static_cast<uint32_t>(M)) ||
@@ -3839,21 +3834,26 @@ class GlimmerE2EGpuRunner {
         /*pin_memory_available=*/(h_block16_pinned_ != nullptr && M <= 16),
         /*has_non_chunked_req=*/true,
         /*has_dsa_indices=*/false);
-    if (d2h_plan.copy_topk_index) {
-      (void)hipMemcpyAsync(h_block16_pinned_, df2_.d_toks, static_cast<size_t>(M) * sizeof(int32_t),
-                           hipMemcpyDeviceToHost, stream_);
-      if (d2h_plan.record_single_retire_event && ev_draft_retire_) {
-        (void)hipEventRecord(ev_draft_retire_, stream_);
-        (void)hipEventSynchronize(ev_draft_retire_);
-      } else {
-        (void)hipStreamSynchronize(stream_);
-      }
-      std::memcpy(out_block16.data(), h_block16_pinned_, static_cast<size_t>(M) * sizeof(int32_t));
+    auto* dst = d2h_plan.copy_topk_index ? h_block16_pinned_ : out_block16.data();
+    const size_t nbytes = static_cast<size_t>(M) * sizeof(*dst);
+    const auto copy = hipMemcpyAsync(dst, df2_.d_toks, nbytes, hipMemcpyDeviceToHost, stream_);
+    bool retired;
+    if (d2h_plan.copy_topk_index && d2h_plan.record_single_retire_event && ev_draft_retire_) {
+      retired = hipEventRecord(ev_draft_retire_, stream_) == hipSuccess &&
+                hipEventSynchronize(ev_draft_retire_) == hipSuccess;
+      if (!retired) (void)hipStreamSynchronize(stream_);
     } else {
-      (void)hipMemcpyAsync(out_block16.data(), df2_.d_toks, static_cast<size_t>(M) * sizeof(int32_t),
-                           hipMemcpyDeviceToHost, stream_);
-      (void)hipStreamSynchronize(stream_);
+      retired = hipStreamSynchronize(stream_) == hipSuccess;
     }
+    if (copy != hipSuccess || !retired || dst[0] != anchor_tok ||
+        std::any_of(dst, dst + M, [&](int32_t id) {
+          return id < 0 || static_cast<uint32_t>(id) >= cfg_.vocab_size;
+        })) {
+      out_block16.clear();
+      return false;
+    }
+    if (dst != out_block16.data()) std::copy_n(dst, M, out_block16.data());
+    return true;
   }
 
   void run_gsq_wmma_selftest() {
@@ -4039,7 +4039,7 @@ class GlimmerE2EGpuRunner {
   bool forward_ar(int32_t token, int pos, int32_t& next) {
     if (!repacked16_) {
       next = forward_token(token, pos, true);
-      return true;
+      return next >= 0;
     }
     // A width-one verify shares the fused final norm and optional logits dump.
     if (!forward_batched(&token, 1, pos, false, true, ar_argmax_)) return false;
@@ -4048,31 +4048,37 @@ class GlimmerE2EGpuRunner {
     return true;
   }
 
+  size_t prompt_limit() const noexcept {
+    return max_ctx_ > 32U ? static_cast<size_t>(max_ctx_) - 32U : 1U;
+  }
+
   bool generate_and_bench(const std::string& prompt, uint32_t max_new_tokens, bool show_text, bool direct_answer) {
     if (std::getenv("STRATA_GLIMMER_GSQ_WMMA_TEST") != nullptr) run_gsq_wmma_selftest();
+    if (!max_new_tokens) {
+      std::cerr << "Error: generation benchmark requires at least one output token\n";
+      return false;
+    }
     prefix_cache_.invalidate(lora_epoch_);
     std::vector<int32_t> prompt_ids;
     prompt_ids.push_back(GlimmerConfig::kBosTokenId);
     if (tokenizer_loaded_) {
       std::vector<int32_t> enc;
-      if (tokenizer_.encode(prompt, enc, true)) {
-        prompt_ids.insert(prompt_ids.end(), enc.begin(), enc.end());
+      if (!tokenizer_.encode(prompt, enc, true) || (!prompt.empty() && enc.empty())) {
+        std::cerr << "Error: unable to tokenize benchmark prompt\n";
+        return false;
       }
+      prompt_ids.insert(prompt_ids.end(), enc.begin(), enc.end());
     }
-    if (prompt_ids.size() == 1) {
-      if (direct_answer) {
-        std::cerr << "Error: unable to tokenize ATEM prompt\n";
+    if (prompt_ids.size() == 1 && (direct_answer || !tokenizer_loaded_)) {
+      if (direct_answer || !prompt.empty()) {
+        std::cerr << "Error: no tokenizer available for requested prompt\n";
         return false;
       }
       prompt_ids.push_back(954);  // "The"
     }
-    const size_t max_p_bench = static_cast<size_t>(std::max(1, static_cast<int>(max_ctx_) - 32));
-    if (prompt_ids.size() > max_p_bench) {
-      if (direct_answer) {
-        std::cerr << "Error: ATEM prompt exceeds available context. Increase --ctx.\n";
-        return false;
-      }
-      prompt_ids.resize(max_p_bench);
+    if (prompt_ids.size() > prompt_limit()) {
+      std::cerr << "Error: prompt exceeds available context. Increase --ctx.\n";
+      return false;
     }
 
     if (show_text) {
@@ -4098,6 +4104,7 @@ class GlimmerE2EGpuRunner {
       for (size_t i = 0; i < prompt_ids.size(); ++i) {
         const bool last = (i + 1 == prompt_ids.size());
         next_tok = forward_token(prompt_ids[i], static_cast<int>(i), last);
+        if (last && next_tok < 0) return false;
       }
     }
     if (hipStreamSynchronize(stream_) != hipSuccess) return false;
@@ -4108,7 +4115,7 @@ class GlimmerE2EGpuRunner {
     (void)hipMemGetInfo(&free_b, &total_b);
 
     std::vector<int32_t> gen_ids;
-    gen_ids.reserve(max_new_tokens + 16);
+    gen_ids.reserve(std::min<size_t>(max_new_tokens, max_ctx_));
     gen_ids.push_back(next_tok);
 
     auto t_dec0 = std::chrono::steady_clock::now();
@@ -4128,7 +4135,10 @@ class GlimmerE2EGpuRunner {
         if (next_tok == GlimmerConfig::kEosTokenId || next_tok == GlimmerConfig::kEotTokenId) break;
         const int active_m = adaptive_width_ctrl_.current_width(df2_.block_size);
         auto td0 = std::chrono::steady_clock::now();
-        if (!history.propose(active_m, block16)) df2_draft_block(next_tok, pos, block16, active_m);
+        if (!history.propose(active_m, block16) && !df2_draft_block(next_tok, pos, block16, active_m)) {
+          verify_ok = false;
+          break;
+        }
         auto td1 = std::chrono::steady_clock::now();
         df2_tree::TreeSpec16 tree{};
         const bool tree_active = try_build_ze_tree(next_tok, block16, tree);
@@ -4247,7 +4257,8 @@ class GlimmerE2EGpuRunner {
         return true;
       }
       std::vector<float> h_logits(cfg_.vocab_size);
-      (void)hipMemcpy(h_logits.data(), d_logits_, cfg_.vocab_size * sizeof(float), hipMemcpyDeviceToHost);
+      if (hipMemcpy(h_logits.data(), d_logits_, h_logits.size() * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
+        return false;
       std::vector<int32_t> idx(cfg_.vocab_size);
       for (uint32_t i = 0; i < cfg_.vocab_size; ++i) idx[i] = static_cast<int32_t>(i);
       const size_t top_n = std::min<size_t>(8U, idx.size());
@@ -4257,8 +4268,8 @@ class GlimmerE2EGpuRunner {
                           const float lb = std::isfinite(h_logits[b]) ? h_logits[b] : -1e30f;
                           return la > lb;
                         });
-      std::printf("  [DIAG] Top-8 logits (last step): ");
-      for (int k = 0; k < 8; ++k) {
+      std::printf("  [DIAG] Top-%zu logits (last step): ", top_n);
+      for (size_t k = 0; k < top_n; ++k) {
         std::printf("(%d:%.3f) ", idx[k], h_logits[idx[k]]);
       }
       if (cfg_.vocab_size > 40171U) {
@@ -4267,7 +4278,8 @@ class GlimmerE2EGpuRunner {
         std::printf("\n");
       }
       std::vector<float> h_x(cfg_.hidden_size);
-      (void)hipMemcpy(h_x.data(), d_x_, cfg_.hidden_size * sizeof(float), hipMemcpyDeviceToHost);
+      if (hipMemcpy(h_x.data(), d_x_, h_x.size() * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
+        return false;
       double ss = 0.0; float mx = 0.0f; int nans = 0;
       for (float v : h_x) { if (!std::isfinite(v)) ++nans; else { ss += double(v)*v; mx = std::max(mx, std::abs(v)); } }
       std::printf("  [DIAG] final d_x rms=%.4f max=%.4f nans=%d\n", std::sqrt(ss / cfg_.hidden_size), mx, nans);
@@ -4396,12 +4408,11 @@ class GlimmerE2EGpuRunner {
     out_gen_count = 0;
     if (prompt_ids.empty() || max_new_tokens == 0) return "stop";
 
+    // Refuse oversized requests before mutating model layout or touching cached KV.
+    if (prompt_ids.size() > prompt_limit()) return "error";
     if (!prepare_generation_layout()) return "error";
-    // Truncate if prompt exceeds max_ctx_ - 32
-    const int max_p = std::max(1, static_cast<int>(max_ctx_) - 32);
-    const int total_p = std::min(static_cast<int>(prompt_ids.size()), max_p);
-    const std::vector<int32_t> active_prompt(
-        prompt_ids.begin(), prompt_ids.begin() + total_p);
+    const int total_p = static_cast<int>(prompt_ids.size());
+    const auto& active_prompt = prompt_ids;
 
     prefix_cache_.has_q8_global_kv = (use_q8_global_kv_ || use_q4_global_kv_);
     const auto reuse = prefix_cache_.plan_reuse(active_prompt, lora_epoch_);
@@ -4410,8 +4421,12 @@ class GlimmerE2EGpuRunner {
     const auto t_prefill_start = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
     const bool prefill_ok = run_prefill_chunks(active_prompt, start_off, next_tok, on_prefill_keepalive, true);
-    (void)hipStreamSynchronize(stream_);
-    if (!prefill_ok) {
+    const bool prefill_retired = hipStreamSynchronize(stream_) == hipSuccess;
+    if (!prefill_ok || !prefill_retired) {
+      if (ctx_inflight_) {
+        (void)hipStreamSynchronize(stream_ctx_);
+        ctx_inflight_ = false;
+      }
       prefix_cache_.invalidate(lora_epoch_);
       return "error";
     }
@@ -4422,14 +4437,15 @@ class GlimmerE2EGpuRunner {
     uint64_t df2_accepted = 0;
 
     std::vector<int32_t> kv_gen_tokens;
-    kv_gen_tokens.reserve(static_cast<size_t>(max_new_tokens) + 16U);
+    kv_gen_tokens.reserve(std::min<size_t>(max_new_tokens, max_ctx_));
 
     auto finish_turn = [&](const char* reason) -> std::string {
       if (ctx_inflight_) {
-        (void)hipStreamSynchronize(stream_ctx_);
+        if (hipStreamSynchronize(stream_ctx_) != hipSuccess) reason = "error";
         ctx_inflight_ = false;
       }
       if (reason != nullptr && std::strcmp(reason, "error") == 0) {
+        (void)hipStreamSynchronize(stream_);
         prefix_cache_.invalidate(lora_epoch_);
       } else {
         prefix_cache_.record_turn_completion(active_prompt, kv_gen_tokens, reuse, lora_epoch_);
@@ -4467,7 +4483,8 @@ class GlimmerE2EGpuRunner {
       chunk.reserve(static_cast<size_t>(df2_.block_size));
       while (out_gen_count < max_new_tokens && pos + df2_.block_size < static_cast<int>(max_ctx_)) {
         const int active_m = adaptive_width_ctrl_.current_width(df2_.block_size);
-        if (!history.propose(active_m, block16)) df2_draft_block(next_tok, pos, block16, active_m);
+        if (!history.propose(active_m, block16) && !df2_draft_block(next_tok, pos, block16, active_m))
+          return finish_turn("error");
         df2_tree::TreeSpec16 tree{};
         const bool tree_active = try_build_ze_tree(next_tok, block16, tree);
         if (tree_active) {
@@ -4533,8 +4550,7 @@ class GlimmerE2EGpuRunner {
       while (out_gen_count < max_new_tokens && pos + 1 < static_cast<int>(max_ctx_)) {
         const int32_t fed_tok = next_tok;
         if (!forward_ar(fed_tok, pos++, next_tok)) {
-          prefix_cache_.invalidate(lora_epoch_);
-          return "error";
+          return finish_turn("error");
         }
         kv_gen_tokens.push_back(fed_tok);
         if (is_stop(next_tok)) return finish_turn("stop");

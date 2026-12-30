@@ -4,7 +4,10 @@ import struct
 import tempfile
 import unittest
 
-from tools import bench_swift_q4lite as bench
+if __package__:
+    from . import bench_swift_q4lite as bench
+else:
+    import bench_swift_q4lite as bench
 
 BASE = 110
 COUNT = 30

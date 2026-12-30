@@ -61,6 +61,10 @@ static void test_host_bridge_execution() {
     assert(plan.reconstruct_expert(0, 2) == 1);
     assert(plan.reconstruct_expert(1, 1) == -1);
 
+    static_assert(bridge::gdp_fused_stride(INT32_MAX) == 0);
+    assert(bridge::launch_fused_gdp_t1_to_8_wave32(
+        nullptr, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, 1, -5.0f, 1e-6f) != 0);
     constexpr int H = 1;
     constexpr int T = 2;
     const int stride = bridge::gdp_fused_stride(H);
@@ -80,11 +84,21 @@ static void test_host_bridge_execution() {
     std::vector<float> v_st(static_cast<std::size_t>(dv) * 3, 0.0f);
     std::vector<float> ssm(static_cast<std::size_t>(H) * 64 * 128, 0.0f);
     std::vector<float> out(static_cast<std::size_t>(T) * dg, 0.0f);
+    // Compare one T-token call with T sequential single-token calls, including
+    // the state that the next round will consume (not merely return status).
+    auto qs = q_st, ks = k_st, vs = v_st, ss = ssm, expected = out;
+    for (int i = 0; i < T; ++i) {
+        fused_in[static_cast<std::size_t>(i) * stride] += 0.5f * i;
+        assert(bridge::launch_fused_gdp_t1_to_8_wave32(
+            fused_in.data() + i * stride, 1, qs.data(), q_w.data(), ks.data(), k_w.data(),
+            vs.data(), v_w.data(), A_log.data(), dt_bias.data(), ss.data(), o_norm_w.data(),
+            expected.data() + i * dg, H, -5.0f, 1e-6f) == 0);
+    }
     const int rc = bridge::launch_fused_gdp_t1_to_8_wave32(
         fused_in.data(), T, q_st.data(), q_w.data(), k_st.data(), k_w.data(),
         v_st.data(), v_w.data(), A_log.data(), dt_bias.data(), ssm.data(),
         o_norm_w.data(), out.data(), H, -5.0f, 1e-6f);
-    assert(rc == 0);
+    assert(rc == 0 && out == expected && ssm == ss && q_st == qs && k_st == ks && v_st == vs);
 
     // 3. Fused SwiGLU Q8_1 quantizer (FP16 + BF16)
     assert(bridge::q8_1_row_bytes(19968u) == 22464u);
@@ -131,7 +145,7 @@ static void test_cu_source_wiring() {
         assert(src.find("#if defined(__HIP_PLATFORM_AMD__)") != std::string::npos);
         assert(src.find("gfx1101_cuh_prefill_gdp_swiglu_bridge.hpp") != std::string::npos);
         assert(src.find("build_verify_expert_dedup_plan(") != std::string::npos);
-        assert(src.find("launch_fused_gdp_t1_to_8_wave32(") != std::string::npos);
+        // GDP is a standalone bridge primitive tested above, not a dispatch in this TU.
     }
     // quantize_act.cu
     {

@@ -128,7 +128,8 @@ test('non-Linux platforms do not inject RX 7800 XT Linux defaults', () => {
     { STRATA_KV_FP8: '1' },
     { platform: 'win32', autoOpt: true },
   );
-  assert.equal(env.STRATA_KV_FP8, '1');
+  assert.equal(env.STRATA_KV_FP8, '0'); // global backend invariant, not an RX-only default
+  assert.equal(env.LD_LIBRARY_PATH, undefined);
   assert.equal(env.STRATA_NO_ARENA_THP, undefined);
   assert.equal(env.STRATA_GLIMMER_FUSED_LORA16, undefined);
   assert.equal(env.STRATA_GLIMMER_IQ3_NOBANK, undefined);
@@ -266,7 +267,7 @@ if (get('--hsaco-dir') !== ${JSON.stringify(hsaco)}) { console.error('missing ab
 if (get('--dflash2') !== 'off' || !args.includes('--kv-2bit')) process.exit(3);
 let probes = 0;
 require('node:http').createServer((req, res) => {
-  if (++probes === 3) { res.writeHead(503).end(); return; }
+  if (++probes === 2) { res.writeHead(503).end(); return; }
   res.end(JSON.stringify({
   status: 'ok', backend: 'kfd-native', model: 'example-Q4_K_M', max_ctx: Number(get('--ctx')),
   model_path: get('--model'), dflash2: false, gpu2: { enabled: false }

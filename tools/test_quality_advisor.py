@@ -44,7 +44,16 @@ else:
             config = dict(prompts={"ja": [0, 0]}, reference=[], candidates={"b": ["--other"], "native": ["--spec", "2"]},
                           performance={"b": dict(decode_tps=10, peak_vram_mib=50),
                                        "native": dict(decode_tps=9, peak_vram_mib=50)})
-            report = qa.run(binary, config, tokens=3, repeats=2, scratch=Path(tmp))
+            from unittest.mock import patch
+            writes = []
+            original = Path.write_text
+            def track(path, text, *a, **kw):
+                writes.append(text)
+                return original(path, text, *a, **kw)
+            with patch.object(Path, "write_text", track):
+                report = qa.run(binary, config, tokens=3, repeats=2, scratch=Path(tmp))
+            self.assertEqual(writes.count("0 0"), 1)
+            self.assertEqual(writes.count("0 0 1 0"), 1)
             self.assertEqual(report["noise"]["kl_mean"], 0)
             self.assertEqual(report["cases"]["ja"]["anchor_mismatches"], [])
             self.assertEqual(report["quality_frontier"], ["native"])

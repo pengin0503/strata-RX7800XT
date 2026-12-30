@@ -1,4 +1,5 @@
 #include "test_history_proposal.hpp"
+#include "test_round_integrity.hpp"
 #include <array>
 #include <bit>
 #include <cmath>
@@ -5613,12 +5614,12 @@ void test_phase9_flash_prefill_swa() {
   FlashPrefillConfig default_cfg{};
   assert(default_cfg.is_valid());
   assert(default_cfg.br == 64U);
-  assert(default_cfg.bc == 64U);
+  assert(default_cfg.bc == 32U);
   assert(default_cfg.head_dim == 128U);
   assert(default_cfg.num_q_heads == 32U);
   assert(default_cfg.num_kv_heads == 2U);
   assert(default_cfg.gqa_group_size() == 16U);
-  assert(default_cfg.swa_window == 4096U);
+  assert(default_cfg.swa_window == strata::glimmer::GlimmerConfig::kSwaWindow);
   assert(default_cfg.apply_attn_gate);
 
   const FlashPrefillLdsBreakdown lds = estimate_flash_prefill_lds_breakdown(default_cfg);
@@ -5634,6 +5635,7 @@ void test_phase9_flash_prefill_swa() {
   // 2. Exact upper-triangular causal tile skip ratio for M=512 (Br=64, Bc=64)
   FlashPrefillConfig global_cfg = default_cfg;
   global_cfg.is_global_layer = true;
+  global_cfg.bc = 64U; // test this explicitly named 64x64 geometry, not the default
   const FlashPrefillStats causal_512 =
       compute_tile_skip_stats(512U, 512U, 0U, global_cfg);
   assert(causal_512.total_tiles == 64U);
@@ -14093,6 +14095,7 @@ void test_iq3_i8_wmma_policy() {
 
 int main() {
   test_history_proposal();
+  test_glimmer_round_integrity();
   test_config_and_recipe();
   test_gguf_tensor_classification_and_reader();
   test_memory_planner_rx7800xt_and_rtx3060();

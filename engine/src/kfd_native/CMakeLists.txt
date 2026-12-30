@@ -4,7 +4,9 @@ cmake_minimum_required(VERSION 3.22)
 project(strata_kfd_native LANGUAGES CXX)
 
 add_library(strata_kfd_native INTERFACE)
-target_include_directories(strata_kfd_native INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(strata_kfd_native INTERFACE
+  "${CMAKE_CURRENT_SOURCE_DIR}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
 target_compile_features(strata_kfd_native INTERFACE cxx_std_23)
 # Ubuntu 24.04 GCC 13 detects the 9700X with -march=native but has no znver5 flag.
 target_compile_options(strata_kfd_native INTERFACE -O3 -march=native -Wall -Wextra -Wconversion)
@@ -101,10 +103,35 @@ target_include_directories(strata-glimmer-kfd PRIVATE
 )
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(KFD_PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8)
+# Exercise the production tokenizer splitter rather than silently skipping its
+# parity fixtures in the offline Wave suite.
+target_compile_definitions(test_kfd_wave_abcd_ports PRIVATE GLIMMER_HAVE_PCRE2=1)
+target_link_libraries(test_kfd_wave_abcd_ports PRIVATE PkgConfig::KFD_PCRE2)
 target_compile_definitions(bench_host_pipeline PRIVATE GLIMMER_HAVE_PCRE2=1)
 target_link_libraries(bench_host_pipeline PRIVATE PkgConfig::KFD_PCRE2)
 target_compile_definitions(strata-glimmer-kfd PRIVATE GLIMMER_HAVE_PCRE2=1)
 target_link_libraries(strata-glimmer-kfd PRIVATE strata_kfd_native Threads::Threads PkgConfig::KFD_PCRE2)
+
+# Focused edit-to-result loop: standalone CTest needs no HIP, model, or board.
+# Also expose a single target that rebuilds only the binary/test dependencies.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  include(CTest)
+  if(BUILD_TESTING)
+    add_test(NAME kfd_native_host COMMAND test_kfd_native_cxx23)
+    add_test(NAME kfd_wave_host COMMAND test_kfd_wave_abcd_ports)
+    add_test(NAME kfd_citri_host COMMAND test_citri_ports_cxx23)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+      add_test(NAME kfd_cli_preflight COMMAND "${Python3_EXECUTABLE}"
+               "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli_preflight.py"
+               $<TARGET_FILE:strata-glimmer-kfd>)
+    endif()
+    add_custom_target(check-kfd-host
+      COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure -R "^kfd_"
+      DEPENDS test_kfd_native_cxx23 test_kfd_wave_abcd_ports test_citri_ports_cxx23 strata-glimmer-kfd
+      USES_TERMINAL VERBATIM)
+  endif()
+endif()
 
 # Optional Heterogeneous 2-GPU RTX 3060 (sm_86) CUDA FFN Backend
 option(STRATA_KFD_ENABLE_CUDA_SM86 "Enable heterogeneous RTX 3060 (sm_86) CUDA FFN slice engine" OFF)

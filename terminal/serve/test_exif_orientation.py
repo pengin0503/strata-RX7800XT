@@ -98,7 +98,11 @@ class DecoderAllowlist(unittest.TestCase):
         data = self.sample("WEBP")
         with mock.patch.object(Image, "open", spy):
             Vision.normalize(data)
-            Vision._exif_rotated(jpeg((8, 8), 6))
+            rotated = jpeg((8, 8), 6)
+            self.assertTrue(Vision._exif_rotated(rotated))       # fast APP1 metadata path, no decoder
+            self.assertEqual(len(seen), 1)
+            with mock.patch.object(Vision, "_jpeg_exif_rotated_fast", return_value=None):
+                self.assertTrue(Vision._exif_rotated(rotated))   # exercise the fallback decoder policy too
         self.assertEqual(len(seen), 2)
         self.assertTrue(all(f and "JPEG2000" not in f and "JPEG" in f for f in seen), seen)
 

@@ -4,6 +4,7 @@
 #include "kfd_error.hpp"
 #include "kfd_ioctl_abi.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <array>
 #include <bit>
@@ -115,6 +116,10 @@ struct VaArenaPartition {
     uint64_t cursor{0};
 
     [[nodiscard]] Result<uint64_t> bump_alloc(uint64_t bytes, uint64_t align) noexcept {
+        if (!bytes || !align || (align & (align - 1)) || cursor > size_bytes ||
+            size_bytes > UINT64_MAX - base_va) {
+            return make_error(KfdErrc::VaArenaExhausted, 0, "Invalid GPU VA partition or request");
+        }
         const uint64_t aligned = abi::align_up(base_va + cursor, align);
         if (aligned < base_va + cursor || bytes > size_bytes || aligned - base_va > size_bytes - bytes) {
             return make_error(KfdErrc::VaArenaExhausted, 0, "GPU VA partition exhausted");
@@ -141,25 +146,25 @@ public:
     void add(uint64_t base, uint64_t bytes) noexcept {
         if (!base || !bytes) return;
         if (bytes > UINT64_MAX - base) bytes = UINT64_MAX - base;
-        if (!bytes || count_ >= kMaxRanges) return;
-        ranges_[count_++] = Range{base, bytes};
-        for (size_t i = count_ - 1u; i > 0u && ranges_[i].base < ranges_[i - 1u].base; --i) {
-            const Range tmp = ranges_[i];
-            ranges_[i] = ranges_[i - 1u];
-            ranges_[i - 1u] = tmp;
+        if (!bytes) return;
+        uint64_t end = base + bytes;
+        size_t i = 0;
+        while (i < count_ && ranges_[i].base + ranges_[i].size < base) ++i;
+        size_t j = i;
+        while (j < count_ && ranges_[j].base <= end) {
+            base = std::min(base, ranges_[j].base);
+            end = std::max(end, ranges_[j].base + ranges_[j].size);
+            ++j;
         }
-        size_t out = 1u;
-        for (size_t i = 1u; i < count_; ++i) {
-            Range& prev = ranges_[out - 1u];
-            const uint64_t prev_end = prev.base + prev.size;
-            if (ranges_[i].base <= prev_end) {
-                const uint64_t cur_end = ranges_[i].base + ranges_[i].size;
-                if (cur_end > prev_end) prev.size = cur_end - prev.base;
-            } else {
-                ranges_[out++] = ranges_[i];
-            }
+        if (i == j) {
+            if (count_ == kMaxRanges) return;  // non-adjacent range, no spare slot
+            std::move_backward(ranges_.begin()+i, ranges_.begin()+count_, ranges_.begin()+count_+1);
+            ++count_;
+        } else if (j > i + 1) {
+            std::move(ranges_.begin()+j, ranges_.begin()+count_, ranges_.begin()+i+1);
+            count_ -= j-i-1;
         }
-        count_ = out;
+        ranges_[i] = {base, end-base};
     }
 
     [[nodiscard]] std::optional<uint64_t> allocate(uint64_t bytes,
@@ -215,9 +220,9 @@ public:
     GpuVaArena& operator=(const GpuVaArena&) = delete;
 
     Result<void> reserve(uint64_t vram_cap_bytes = uint64_t{abi::kVramCapHeadlessMiB} << 20) {
-        if (raw_mmap_ != nullptr && vram_used_bytes_.load(std::memory_order_acquire) != 0u) {
+        if (raw_mmap_ != nullptr && (gtt_live_ != 0 || vram_used_bytes_.load(std::memory_order_acquire) != 0u)) {
             return make_error(KfdErrc::ArenaBusy, EBUSY,
-                              "Cannot re-reserve GPU VA arena while VRAM allocations are live");
+                              "Cannot re-reserve GPU VA arena while GPU allocations are live");
         }
         release();
         // Reserve 2 MiB-aligned 48-bit VA range via PROT_NONE MAP_NORESERVE
@@ -254,9 +259,11 @@ public:
         const uint64_t sz = abi::align_up(bytes, abi::kGpuPageSize);
         if (!uses_vram(domain)) {
             if (reuse_va_) {
-                if (auto reused = free_gtt_.allocate(sz, align)) return *reused;
+                if (auto reused = free_gtt_.allocate(sz, align)) { ++gtt_live_; return *reused; }
             }
-            return gtt_.bump_alloc(sz, align);
+            auto got = gtt_.bump_alloc(sz, align);
+            if (got) ++gtt_live_;
+            return got;
         }
         const uint64_t prev = vram_used_bytes_.fetch_add(sz, std::memory_order_acq_rel);
         if (prev + sz > vram_cap_bytes_) {
@@ -287,7 +294,7 @@ public:
     [[nodiscard]] bool va_reuse() const noexcept { return reuse_va_; }
 
     void release_va(MemoryDomain domain, uint64_t va, uint64_t bytes) noexcept {
-        if (!reuse_va_ || !va || !bytes || (va & (abi::kGpuPageSize - 1ull)) != 0ull) return;
+        if (!va || !bytes || (va & (abi::kGpuPageSize - 1ull)) != 0ull) return;
         const uint64_t sz = abi::align_up(bytes, abi::kGpuPageSize);
         if (sz < bytes) return;
         const VaArenaPartition& part = domain == MemoryDomain::GttCoherent ? gtt_
@@ -295,7 +302,8 @@ public:
                                      : domain == MemoryDomain::ExecutableHsaco ? exec_ : scratch_;
         if (va < part.base_va || va - part.base_va > part.size_bytes ||
             sz > part.size_bytes - (va - part.base_va)) return;
-        free_list_for(domain).add(va, sz);
+        if (domain == MemoryDomain::GttCoherent && gtt_live_) --gtt_live_;
+        if (reuse_va_) free_list_for(domain).add(va, sz);
     }
 
     [[nodiscard]] uint64_t vram_used_bytes() const noexcept {
@@ -314,6 +322,7 @@ public:
         vram_used_bytes_.store(0, std::memory_order_relaxed);
         vram_ = {};
         gtt_ = {};
+        gtt_live_ = 0;
         exec_ = {};
         scratch_ = {};
         free_vram_.clear();
@@ -345,6 +354,7 @@ private:
     VaFreeList free_gtt_{};
     VaFreeList free_exec_{};
     VaFreeList free_scratch_{};
+    size_t gtt_live_{0};  // same serialized ownership as gtt_ and free_gtt_
     bool reuse_va_{false};
 };
 

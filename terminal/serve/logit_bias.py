@@ -49,19 +49,16 @@ def _normalize(value, vocab_size=None):
 # A long list (a standing ban of a whole script is tens of thousands of IDs) is sent with every request and used to be
 # normalized five times per request: in the OpenAI route, twice in validate_request and twice in engine_key (sampling_keys
 # runs for the cache key and again for the GEN line), about 170 ms for 65,929 entries.  A list is now normalized once:
-#  - the same object again in one request is answered from `_last`;
-#  - an equal list in a later request is found by its JSON text, an exact key that tells False from 0 and "1" from 1.
+# an equal list is found by its JSON text, an exact key that tells False from 0 and "1" from 1.
 # Only a list that normalized without an error is stored, so a bad list still raises on every call.  Short lists skip the
 # cache: they cost less than the key.
 _CACHE_MIN = 64
 _CACHE_MAX = 4
 _cache = OrderedDict()   # (vocab_size, JSON text) -> [normalized dict, engine key or None]
-_last = None             # [raw value, its length, {vocab_size: entry}]: the object the previous call was given
 _lock = threading.Lock()
 
 
 def _entry(value, vocab_size):
-    global _last
     if not isinstance(value, (dict, list)) or len(value) < _CACHE_MIN:
         return [_normalize(value, vocab_size), None]
     try:
@@ -81,12 +78,6 @@ def _entry(value, vocab_size):
                 _cache[key] = entry
                 while len(_cache) > _CACHE_MAX:
                     _cache.popitem(last=False)
-    if key is not None:
-        with _lock:
-            if _last is not None and _last[0] is value and _last[1] == len(value):
-                _last[2][vocab_size] = entry
-            else:
-                _last = [value, len(value), {vocab_size: entry}]
     return entry
 
 

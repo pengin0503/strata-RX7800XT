@@ -130,8 +130,8 @@ class TestKfdAbRunner(unittest.TestCase):
         commands = [shlex.split(line[2:]) for line in result.stdout.splitlines() if line.startswith("+ cmake ")]
         self.assertEqual(len(commands), 4)
         for configure, build, directory, target, cuda in [
-            (*commands[:2], self.hsaco_build, "glimmer_hsaco_offline", "OFF"),
-            (*commands[2:], self.native_build, "strata-glimmer-kfd", "ON"),
+            (commands[0], commands[2], self.hsaco_build, "glimmer_hsaco_offline", "OFF"),
+            (commands[1], commands[3], self.native_build, "strata-glimmer-kfd", "ON"),
         ]:
             self.check_option(configure, "-S", REPO_ROOT / "engine/src/kfd_native")
             self.check_option(configure, "-B", directory)
@@ -141,8 +141,48 @@ class TestKfdAbRunner(unittest.TestCase):
             self.check_option(build, "--target", target)
         self.assertFalse(self.reports.exists())
 
+    def test_shared_middle_uses_only_the_previous_arm_report(self):
+        proc = self.run_wrapper("--mode", "full", "--share-middle", "--dry-run", "--skip-build")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        cmds = [shlex.split(line[2:]) for line in proc.stdout.splitlines() if line.startswith("+ ")]
+        suites = [c for c in cmds if "--compare-ab" not in c]
+        diffs = [c for c in cmds if "--compare-ab" in c]
+        self.assertEqual(len(suites), 4)
+        self.assertEqual(len(diffs), 2)
+        self.assertEqual(diffs[0][4], diffs[1][3])  # first candidate is second baseline
+
+    def test_invalid_campaigns_do_not_build(self):
+        for args in (("--ctx", "0"), ("--variant", "bogus"), ("--share-middle",)):
+            proc = self.run_wrapper(*args)
+            self.assertEqual(proc.returncode, 2)
+            self.assertNotIn("+ cmake", proc.stdout)
+        self.install_hardware_stub()
+        missing = self.models / "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"
+        missing.unlink()
+        proc = self.run_wrapper("--mode", "full")
+        self.assertIn(str(missing), proc.stderr)
+        self.assertNotIn("+ cmake", proc.stdout)
+        self.assertNotIn("Baseline ===", proc.stdout)
+
+    def test_alias_build_directories_and_job_limits(self):
+        self.env["CMAKE_BUILD_PARALLEL_LEVEL"] = "2"
+        proc = self.run_wrapper("--dry-run")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.count("-j2"), 2)
+        self.env["STRATA_KFD_HSACO_BUILD_DIR"] = str(self.native_build / ".." / self.native_build.name)
+        proc = self.run_wrapper("--dry-run")
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("+ cmake", proc.stdout)
+
     def install_hardware_stub(self):
         # The real wrapper runs, and the real comparator consumes reports from the stub.
+        for name in ("KLDQ-v4/Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf",
+                     "KLDQ-v4/Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-Q4_K_M.gguf",
+                     "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                     "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"):
+            path = self.models / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture")
         bin_dir = self.work / "bin"
         bin_dir.mkdir()
         python_stub = bin_dir / "python3"

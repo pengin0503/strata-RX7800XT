@@ -1,5 +1,5 @@
 import { backendEnvironment } from './rx7800xt/os-runtime-profile.mjs';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, closeSync, existsSync, mkdtempSync, openSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { inspectGgufSet } from './local-models.mjs';
@@ -13,17 +13,18 @@ export function isSwiftTrunk({ file, arch, count, quant, bytes }) {
 
 /** Verified Swift profile settings (D2): one source for --max-context, config max_ctx and the UI badge. */
 export const SWIFT_DEFAULT_CTX = 32768;
-export const SWIFT_SUPPORTED_CTX = [32768, 65536, 131072];
+export const SWIFT_SUPPORTED_CTX = Object.freeze([32768, 65536, 131072]);
 export const SWIFT_SUPPORTED_KV = 'int8';
 
 export function swiftLaunchContext(opts = {}) {
   const raw = opts?.ctx;
-  const ctx = raw === undefined || raw === null || raw === '' ? SWIFT_DEFAULT_CTX : Number(raw);
+  const ctx = raw === undefined || raw === null || raw === '' ? SWIFT_DEFAULT_CTX :
+    typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : NaN;
   if (!SWIFT_SUPPORTED_CTX.includes(ctx)) {
     throw new Error(`Swift のコンテキスト長は ${SWIFT_SUPPORTED_CTX.map(n => `${n / 1024}K`).join(' / ')} のみ対応しています。`);
   }
   const rawKv = opts?.kv;
-  const kv = rawKv === undefined || rawKv === null || rawKv === '' ? SWIFT_SUPPORTED_KV : String(rawKv);
+  const kv = rawKv === undefined || rawKv === null || rawKv === '' ? SWIFT_SUPPORTED_KV : rawKv;
   if (kv !== SWIFT_SUPPORTED_KV) throw new Error('Swift の KV 形式は INT8 のみ対応しています。');
   return { ctx, kv };
 }
@@ -54,8 +55,19 @@ export function swiftLaunch(root, opts) {
     return !stat?.isFile() || !stat.size;
   });
   if (missing.length) throw new Error('Swift の起動に必要なファイルがありません。\n' + missing.join('\n'));
-  if (!readFileSync(index, 'utf8').split('\n', 1)[0].includes('absolute offsets in ' + basename(model.file) + ','))
-    throw new Error('選択したモデルと pack が一致しません。\n' + index);
+  try { accessSync(exe, constants.X_OK); } catch { throw new Error('Swift バイナリを実行できません。\n' + exe); }
+  // Only the bounded first line identifies the trunk. Never read the whole expert table
+  // or look for the model name outside the index header.
+  const fd = openSync(index, 'r');
+  try {
+    const prefix = Buffer.alloc(4096);
+    const n = readSync(fd, prefix, 0, prefix.length, 0);
+    const head = prefix.subarray(0,n);
+    const eol = head.indexOf(10);
+    if ((eol < 0 && n === prefix.length) ||
+      !head.subarray(0, eol < 0 ? n : eol).toString('utf8').includes('absolute offsets in ' + basename(model.file) + ','))
+      throw new Error('選択したモデルと pack が一致しません。\n' + index);
+  } finally { closeSync(fd); }
   const alias = 'strata-local-swift-heretic';
   // Native IQ requires a multi-row verifier even with no drafter (bench_swift_q4lite).
   const args = ['--pack', pack, '--native', model.file, '--ple-gguf', ple, '--ple-io', 'direct',
@@ -78,13 +90,13 @@ export function swiftLaunch(root, opts) {
   // Never pass CUDA_VISIBLE_DEVICES to a HIP process (masks ROCm devices).
   const cudaPleLib = join(repo, 'build-kfd-native/libstrata_cuda_ple_sm86.so');
   const cudaDf2Lib = join(repo, 'build-kfd-native/libstrata_cuda_dflash2_sm86.so');
-  if (existsSync(cudaPleLib)) {
+  if (statSync(cudaPleLib, { throwIfNoEntry: false })?.isFile()) {
     delete env.CUDA_VISIBLE_DEVICES;
     env.STRATA_PLE_CUDA_VRAM ||= '1';
     env.STRATA_PLE_CUDA_RESERVE_MIB ||= '2048';
     env.STRATA_STRICT_ZERO_SSD ||= '1';
   }
-  if (draft && ctx >= 65536 && existsSync(cudaDf2Lib)) {
+  if (draft && ctx >= 65536 && statSync(cudaDf2Lib, { throwIfNoEntry: false })?.isFile()) {
     delete env.CUDA_VISIBLE_DEVICES;
     env.STRATA_DFLASH2_CUDA ||= '1';
     env.STRATA_DF2_GEMM_TC ||= '1';

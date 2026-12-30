@@ -34,6 +34,13 @@ class EnvBlockToUser(unittest.TestCase):
             "Here is some useful information about the environment you are running in:\n<env>\n  Working directory: C:/a"))
         self.assertTrue(msgs[1]["content"].endswith("</env>\n\nhi"))
 
+    def test_unrelated_instruction_before_env_keeps_system_role(self):
+        intro = "Use only approved sources for the environment you are running in:"
+        original = "You are opencode.\n" + intro + "\n<env>\nDate: now\n</env>\nOther rules."
+        msgs = self.convert(True, system=original)
+        self.assertIn(intro, msgs[0]["content"])
+        self.assertNotIn(intro, msgs[1]["content"])
+
     def test_two_folders_share_the_system_turn(self):
         a = self.convert(True)[0]["content"]
         b = self.convert(True, system=SYS.replace("C:/a", "D:/b"))[0]["content"]

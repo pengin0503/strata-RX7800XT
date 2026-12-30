@@ -69,7 +69,6 @@ class LogitBiasCache(unittest.TestCase):
     def setUp(self):
         from serve import logit_bias
         logit_bias._cache.clear()
-        logit_bias._last = None
 
     def test_same_answers_as_the_plain_function(self):
         from serve.logit_bias import _normalize
@@ -133,7 +132,6 @@ class LogitBiasCache(unittest.TestCase):
         b = json.loads(json.dumps(a))
         self.assertIsNot(a, b)
         key_a = engine_key(a)
-        logit_bias._last = None                       # a later request: the previous object is gone
         key_b = engine_key(b)
         self.assertIs(key_a, key_b)                   # one entry, one key string
         self.assertEqual(len(logit_bias._cache), 1)

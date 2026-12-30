@@ -31,6 +31,8 @@ import math
 import re
 import time
 import uuid
+import threading
+from collections import OrderedDict
 
 from serve.server_parts.core import usage_counts
 from serve.frontend import Event, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs
@@ -432,10 +434,16 @@ def _declare(tool, param, tools, names, namespace=None, ns_description=""):
         raise ResponsesError("a tool needs a name", param + ".name")
     flat = f"{namespace}.{name}" if namespace else name
     description = tool.get("description") or ""
+    if not isinstance(description, str):
+        raise ResponsesError("a tool description must be text", param + ".description")
     if ns_description:
         description = ns_description + ("\n\n" + description if description else "")
     if kind in _FUNC_OR_SEARCH_TYPES:
-        params = tool.get("parameters") or {"type": "object", "properties": {}}
+        params = tool.get("parameters")
+        if params is not None and not isinstance(params, dict):
+            raise ResponsesError("parameters must be a schema object", param + ".parameters")
+        if not params:
+            params = {"type": "object", "properties": {}}
     else:                                            # custom: free-form text, maybe in a grammar the model reads
         fmt = tool.get("format") or {}
         if isinstance(fmt, dict) and fmt.get("type") == "grammar" and fmt.get("definition"):
@@ -455,17 +463,26 @@ def _declare_tools(given, prefix, tools, names, skipped, ns_descriptions=None):
         if not isinstance(tool, dict):
             raise ResponsesError("expected a tool object", param)
         kind = tool.get("type")
+        if not isinstance(kind, str):
+            raise ResponsesError("a tool needs a type", param + ".type")
         if kind in _DECLARED_TOOL_TYPES:
             _declare(tool, param, tools, names)
         elif kind == "namespace":
             ns_name = tool.get("name")
             ns_description = tool.get("description") or ""
+            if not isinstance(ns_name, str) or not ns_name:
+                raise ResponsesError("a namespace needs a name", param + ".name")
+            if not isinstance(ns_description, str):
+                raise ResponsesError("a namespace description must be text", param + ".description")
+            members = tool.get("tools")
+            if members is not None and not isinstance(members, list):
+                raise ResponsesError("namespace tools must be an array", param + ".tools")
             if ns_descriptions is not None:
                 if ns_description and isinstance(ns_name, str) and ns_name:
                     ns_descriptions.setdefault(ns_name, ns_description)
                 ns_description = ""
-            for j, member in enumerate(tool.get("tools") or ()):
-                if not isinstance(member, dict) or member.get("type", "function") not in _DECLARED_TOOL_TYPES:
+            for j, member in enumerate(members or ()):
+                if not isinstance(member, dict) or member.get("type", "function") not in ("function", "custom"):
                     raise ResponsesError("a namespace holds function tools", f"{param}.tools[{j}]")
                 _declare({"type": "function", **member}, f"{param}.tools[{j}]", tools, names, tool.get("name"),
                          ns_description)
@@ -473,13 +490,11 @@ def _declare_tools(given, prefix, tools, names, skipped, ns_descriptions=None):
             # #1917: the client runs this search itself, so the model gets an ordinary function to call; one is enough
             if CLIENT_TOOL_SEARCH not in names:
                 _declare(tool, param, tools, names)
-        elif kind in _HOSTED_TOOLS_SET or isinstance(kind, str):
-            skipped.append(kind)                     # the model cannot run OpenAI's hosted tools: left out
         else:
-            raise ResponsesError("a tool needs a type", param + ".type")
+            skipped.append(kind)                     # the model cannot run OpenAI's hosted tools: left out
 
 
-def request_tools(req: dict):
+def request_tools(req: dict, *, keep_prompt_tools=False):
     """-> (template tools or None, {template name: (namespace, name, kind)}, names of hosted tools left out)."""
     tools, names, skipped = [], {}, []
     given = req.get("tools") or []
@@ -493,7 +508,7 @@ def request_tools(req: dict):
              for t in item["tools"]] if isinstance(req_input, list) else []
     _declare_tools(list(given) + extra if extra else given, "tools", tools, names, skipped)
     choice = req.get("tool_choice")
-    if choice == "none":
+    if choice == "none" and not keep_prompt_tools:
         return None, names, skipped
     return tools or None, names, skipped
 
@@ -636,50 +651,66 @@ def thread_title_events(req: dict, model: str):
 # client_metadata["x-codex-turn-metadata"] (a JSON string, Codex 0.140 and later): `request_kind` and the
 # conversation's `session_id` and `thread_id` (a sub-agent shares its parent's session, not its thread; a fork gets
 # its own).  `prompt_cache_key` is not used: it groups requests for caching, and Codex gives sub-agents and ephemeral
-# forks their parent's.  A request without that metadata is rendered as sent and changes nothing.  One entry, replaced
-# by each prompt of a Codex conversation: nothing grows, and a compaction of any other conversation finds a different
-# (session_id, thread_id) and renders its request as sent.  Lost (a restart): the prompt is read again, as without it.
-_kept_prompt_tools = (None, None)                    # ((session_id, thread_id), its prompt's tools as JSON or None)
+# forks their parent's. Do not share schema history between separately served models or API principals.
+class PromptToolCache:
+    """Bounded, service-local schema snapshots, only used by opt-in Codex compaction."""
+    def __init__(self, max_entries=4, max_bytes=1 << 20):
+        self.max_entries, self.max_bytes = max_entries, max_bytes
+        self.entries = OrderedDict()
+        self.size = 0
+        self.lock = threading.Lock()
 
+    @staticmethod
+    def _key(turn, principal):
+        if not turn:
+            return None
+        sid, tid = turn.get("session_id"), turn.get("thread_id")
+        if not all(isinstance(k, str) and 0 < len(k) <= 512 for k in (sid, tid)):
+            return None
+        return principal, sid, tid
 
-def _codex_turn(req: dict):
-    """-> (request_kind, (session_id, thread_id)) from Codex's turn metadata; the conversation is None without both."""
-    turn = _turn_body(req)
-    if turn is None:
-        return None, None
-    conversation = (turn.get("session_id"), turn.get("thread_id"))
-    return turn.get("request_kind"), conversation if all(isinstance(x, str) and x for x in conversation) else None
+    def lookup(self, req, tools, principal=None):
+        if tools is not None or req.get("tools"):
+            return tools
+        turn = _turn_body(req)
+        key = self._key(turn, principal)
+        if key is None or turn.get("request_kind") != "compaction":
+            return tools
+        with self.lock:
+            saved = self.entries.get(key)
+            if saved is not None:
+                self.entries.move_to_end(key)
+        return _json_loads(saved) if saved is not None else tools
 
-
-def prompt_tools(req: dict, tools):
-    """-> the tools the prompt is rendered with: request_tools' `tools`, or for a Codex compaction request without
-    tools the ones its own conversation's last prompt was rendered with (so its prompt starts as that one did)."""
-    kind, conversation = _codex_turn(req)
-    owner, kept = _kept_prompt_tools
-    if kind != "compaction" or conversation is None or owner != conversation or kept is None or req.get("tools"):
-        return tools
-    return _json_loads(kept)                         # a fresh copy: the kept one is nobody's to change
-
-
-def prompt_made(req: dict, tools):
-    """The prompt of `req` was rendered with `tools` and goes to the engine: a Codex request that is not a compaction
-    leaves its conversation and those tools for that conversation's compaction. A thread-title turn is another
-    session Codex sends beside the real one, and it does not replace this entry."""
-    global _kept_prompt_tools
-    turn = _turn_body(req)
-    if turn is None or turn.get("thread_source") == "thread_title":
-        return
-    kind = turn.get("request_kind")
-    if kind == "compaction":
-        return
-    sid, tid = turn.get("session_id"), turn.get("thread_id")
-    if isinstance(sid, str) and sid and isinstance(tid, str) and tid:
-        conversation = (sid, tid)
+    def remember(self, req, tools, principal=None):
+        turn = _turn_body(req)
+        key = self._key(turn, principal)
+        if key is None or turn.get("request_kind") == "compaction" or turn.get("thread_source") == "thread_title":
+            return
         try:
-            dumped = _JSON_STRICT_ENCODE(tools) if tools else None
-        except (TypeError, ValueError):
-            dumped = None
-        _kept_prompt_tools = (conversation, dumped)
+            data = _JSON_STRICT_ENCODE(tools).encode("utf-8") if tools else b""
+        except (TypeError, ValueError, UnicodeError, RecursionError):
+            data = b""
+        with self.lock:
+            self.size -= len(self.entries.pop(key, b""))
+            if data and len(data) <= self.max_bytes:
+                self.entries[key] = data
+                self.size += len(data)
+            while self.size > self.max_bytes or len(self.entries) > self.max_entries:
+                self.size -= len(self.entries.popitem(last=False)[1])
+
+
+# Standalone/offline tools need no service. Keep their historical one-slot policy;
+# the server never uses this module cache.
+_offline_prompt_tools = PromptToolCache(max_entries=1)
+
+
+def prompt_tools(req, tools):
+    return _offline_prompt_tools.lookup(req, tools)
+
+
+def prompt_made(req, tools):
+    _offline_prompt_tools.remember(req, tools)
 
 
 def text_format(req: dict):
@@ -698,6 +729,8 @@ def text_format(req: dict):
     if kind in (None, "text"):
         return None
     extra = {"repair_latex_escapes": True} if fmt.get("repair_latex_escapes") is True else {}   # #2893, opt-in
+    if fmt.get("directive_position") == "end":
+        extra["directive_position"] = "end"
     if kind == "json_object":
         return {"type": "json_object", **extra}
     if kind == "json_schema":

@@ -2212,32 +2212,34 @@ def _detect_changed_paths(repo_root: Path, *, timeout_sec: int = 30) -> set[str]
     """Return normalized POSIX paths changed in git working tree/index, or None if unavailable."""
     if not (repo_root / ".git").exists():
         return None
-    changed: set[str] = set()
-    diff_rc, diff_out, _, _, diff_err = _run_subprocess(
-        ["git", "diff", "--name-only"], cwd=repo_root, timeout_sec=timeout_sec
+    # One snapshot covers index, worktree, and untracked paths. With -z,
+    # renamed/copied files occupy two raw path records (destination, source).
+    rc, out, _, _, err = _run_subprocess(
+        ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all",
+         "--ignore-submodules=none"], cwd=repo_root, timeout_sec=timeout_sec
     )
-    if diff_err is not None or diff_rc != 0:
+    if err or rc != 0 or "\ufffd" in out or "\n...[truncated]...\n" in out:
         return None
-    for line in diff_out.splitlines():
-        norm = _normalize_rel_posix_path(line)
-        if norm:
-            changed.add(norm)
-    for extra_cmd in (
-        ["git", "diff", "--cached", "--name-only"],
-        ["git", "ls-files", "--others", "--exclude-standard"],
-    ):
-        rc, out, _, _, err = _run_subprocess(extra_cmd, cwd=repo_root, timeout_sec=timeout_sec)
-        if err is None and rc == 0:
-            for line in out.splitlines():
-                norm = _normalize_rel_posix_path(line)
-                if norm:
-                    changed.add(norm)
+    records = out.split("\0")
+    if records.pop() != "":
+        return None
+    changed: set[str] = set()
+    records = iter(records)
+    for record in records:
+        if len(record) < 4 or record[2] != " ":
+            return None
+        changed.add(record[3:])
+        if "R" in record[:2] or "C" in record[:2]:
+            source = next(records, "")
+            if not source:
+                return None
+            changed.add(source)
     return changed
 
 
 def _gate_matches_changed_paths(gate_id: str, changed_paths: set[str]) -> bool:
     """Return True if `gate_id` must execute given `changed_paths`."""
-    if gate_id in ALWAYS_RUN_GATE_IDS:
+    if "tools/ci_hardware_free_all.py" in changed_paths or gate_id in ALWAYS_RUN_GATE_IDS:
         return True
     watched = GATE_WATCHED_PATHS.get(gate_id)
     if watched is None:
@@ -2451,7 +2453,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--changed-only",
         action="store_true",
-        help="Inspect git diff --name-only and skip unrelated gates whose watched paths did not change (untouched_dirs always runs)",
+        help="Inspect the Git index and worktree and skip unrelated gates whose watched paths did not change (untouched_dirs always runs)",
     )
     return parser
 

@@ -5,8 +5,12 @@ from __future__ import annotations
 
 import unittest
 
-from tools import bench_swift_q4lite as bench
-from tools import rx7800xt_r19_roofline_triage as r19
+if __package__:
+    from . import bench_swift_q4lite as bench
+    from . import rx7800xt_r19_roofline_triage as r19
+else:
+    import bench_swift_q4lite as bench
+    import rx7800xt_r19_roofline_triage as r19
 
 
 class TestR19RooflineTriage(unittest.TestCase):

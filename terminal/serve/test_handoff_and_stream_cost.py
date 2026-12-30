@@ -182,7 +182,8 @@ class StreamAssembly(unittest.TestCase):
                     {"type": "tool_use", "input": {}} if key == "partial_json" else {"type": key, key: ""})}
                 for s in parts:
                     yield None
-                    yield "content_block_delta", {"delta": {"type": key + "_delta", key: self.Piece(s)}}
+                    dtype = "input_json_delta" if key == "partial_json" else key + "_delta"
+                    yield "content_block_delta", {"delta": {"type": dtype, key: self.Piece(s)}}
                 yield "content_block_stop", {}
         self.assertEqual(server.anthropic_collect(events())["content"], [
             {"type": "thinking", "thinking": "AB"}, {"type": "text", "text": "CD"},

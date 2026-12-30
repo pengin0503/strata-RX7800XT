@@ -72,6 +72,18 @@ validate_clean_dir() {
       exit 2
       ;;
   esac
+  # Only CMake's cache for *this* source checkout proves that a nonempty
+  # path is a disposable build tree. A typo must not erase sources/models.
+  if [[ -L "$target" || -e "$norm" && ! -d "$norm" ]]; then
+    echo "[ERROR] Refusing symlink/non-directory clean target: $target" >&2; exit 2
+  fi
+  if [[ -d "$norm" && -n "$(find "$norm" -mindepth 1 -maxdepth 1 -printf x -quit)" ]]; then
+    if [[ "$norm" == "$REPO_ROOT/engine" || -L "$norm/CMakeCache.txt" ]] ||
+       ! grep -Fxq -- "CMAKE_HOME_DIRECTORY:INTERNAL=$REPO_ROOT/engine" "$norm/CMakeCache.txt" 2>/dev/null ||
+       ! grep -Fxq -- "CMAKE_CACHEFILE_DIR:INTERNAL=$norm" "$norm/CMakeCache.txt" 2>/dev/null; then
+      echo "[ERROR] Refusing nonempty non-project-build directory: $norm" >&2; exit 2
+    fi
+  fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -136,6 +148,8 @@ CMAKE_ARGS=(
 
 if [[ "${USE_CCACHE}" -eq 1 ]] && command -v ccache >/dev/null 2>&1; then
   CMAKE_ARGS+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+else
+  CMAKE_ARGS+=(-DCMAKE_C_COMPILER_LAUNCHER= -DCMAKE_CXX_COMPILER_LAUNCHER=)
 fi
 
 if [[ "${USE_ZNVER5}" -eq 1 ]]; then
@@ -149,6 +163,12 @@ if [[ "${ENABLE_NEW_DTAGS}" -eq 1 ]]; then
     "-DCMAKE_EXE_LINKER_FLAGS=-Wl,--enable-new-dtags"
     "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--enable-new-dtags"
   )
+else
+  for key in CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS; do
+    if [[ -f "$BUILD_DIR/CMakeCache.txt" ]] && grep -Eq "^${key}:[^=]+=-Wl,--enable-new-dtags$" "$BUILD_DIR/CMakeCache.txt"; then
+      CMAKE_ARGS+=("-U$key")
+    fi
+  done
 fi
 
 printf '[INFO] Strata Linux ROCm 10.2 Build | Arch=gfx1101 | Generator=%s | BuildDir=%s | Jobs=%s | Znver5=%s | NewDtags=%s | Mode=%s\n' \

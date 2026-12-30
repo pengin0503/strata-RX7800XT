@@ -21,6 +21,8 @@
 #endif
 
 #include <cerrno>
+#include <charconv>
+#include <string_view>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1018,13 +1020,23 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             return false;
         }
 
-        int32_t dev_idx = 0;
-        if (const char* d_env = std::getenv("STRATA_PLE_CUDA_DEVICE"); d_env && d_env[0]) {
-            dev_idx = std::atoi(d_env);
-        }
-        uint64_t reserve_mib = 512ull;
-        if (const char* r_env = std::getenv("STRATA_PLE_CUDA_RESERVE_MIB"); r_env && r_env[0]) {
-            reserve_mib = std::strtoull(r_env, nullptr, 10);
+        // Reject malformed explicit overrides; treating "junk" as device 0 or
+        // wrapping a MiB reservation to zero can put weights on the wrong GPU.
+        auto read_limit = [](const char* text, uint64_t limit, uint64_t& value) {
+            if (!text || !*text) return true;
+            const std::string_view v(text);
+            uint64_t parsed{};
+            auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), parsed);
+            if (ec != std::errc{} || end != v.data() + v.size() || parsed > limit) return false;
+            value = parsed;
+            return true;
+        };
+        uint64_t dev_idx = 0, reserve_mib = 512;
+        if (!read_limit(std::getenv("STRATA_PLE_CUDA_DEVICE"), INT32_MAX, dev_idx) ||
+            !read_limit(std::getenv("STRATA_PLE_CUDA_RESERVE_MIB"), UINT64_MAX >> 20, reserve_mib)) {
+            err = "PLE: invalid STRATA_PLE_CUDA_DEVICE or STRATA_PLE_CUDA_RESERVE_MIB";
+            close();
+            return false;
         }
         const uint64_t table_offset = impl_->file->data_start() + t->offset;
         const uint64_t n_rows = impl_->n_rows;
@@ -1034,7 +1046,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->file = nullptr;
 
         char cerr[256] = {};
-        impl_->cuda_handle = fn_open(dev_idx, gguf_path.c_str(), table_offset, n_rows,
+        impl_->cuda_handle = fn_open(static_cast<int32_t>(dev_idx), gguf_path.c_str(), table_offset, n_rows,
                                      static_cast<uint32_t>(PLE_HEAD_DIM), impl_->rb, cfmt,
                                      reserve_mib << 20, cerr, sizeof(cerr));
         if (!impl_->cuda_handle) {

@@ -1,3 +1,4 @@
+import { chmodSync } from 'node:fs';
 /**
  * D2: Swift desktop profile context and KV format come from one saved setting.
  * Pure fixture test — sparse GGUF metadata, no GPU, no localhost bind.
@@ -64,10 +65,11 @@ test('swiftLaunch derives --max-context, config max_ctx and active ctx from one 
   truncateSync(modelPath, 15051128064); // sparse, no weights
   put('heretic-iq3xxs/pack-heretic-iq3xxs/native_experts.txt');
   writeFileSync(join(dir, 'heretic-iq3xxs/pack-heretic-iq3xxs/native_experts.txt'),
-    '# absolute offsets in heretic-iq3xxs-trunk40.gguf,');
+    '# strata native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard] (n_expert 256, total 1234; absolute offsets in heretic-iq3xxs-trunk40.gguf, or in the named shard beside it)\n');
   for (const file of ['build-linux-gfx1101-q4lite/strata', 'terminal/serve/server.py',
     'qwen4-mix-s/Qwen4-35B-A3B-PLE-Q8_0.gguf', 'heretic-iq3xxs/expert-profile-swift-heretic.bin',
     ...['index.txt', 'dense.bin', 'tokenizer/vocab.json', 'tokenizer/merges.txt'].map(f => 'heretic-iq3xxs/pack-heretic-iq3xxs/' + f)]) put(file);
+  chmodSync(join(dir, 'build-linux-gfx1101-q4lite/strata'), 0o755);
 
   const original = process.env.HSA_OVERRIDE_GFX_VERSION;
   process.env.HSA_OVERRIDE_GFX_VERSION = '11.0.0';

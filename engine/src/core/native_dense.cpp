@@ -67,9 +67,8 @@ uint64_t q8_tight_hip_total_bytes() noexcept {
 
 bool q8_tight_hip_auto_inplace(bool q8_packed_enabled) noexcept {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    static const bool tight = native_dense_q8_tight_hip_inplace(
+    return q8_packed_enabled && native_dense_q8_tight_hip_inplace(
         true, std::getenv("STRATA_Q8_INPLACE"), q8_tight_hip_total_bytes(), true);
-    return tight && q8_packed_enabled;
 #else
     (void) q8_packed_enabled;
     return false;
@@ -711,7 +710,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t split_count = 0, split_tensors = 0, actual_tensors = 0;
         bool split_tensors_declared = false;
         std::set<uint64_t> split_numbers;
-        bool have_architecture = false;
+        std::string split_architecture;
         struct Projection {
             const TensorInfo* tensor;
             WeightRef* ref;
@@ -729,17 +728,27 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             const auto* count = gguf.get("split.count");
             const auto* number = gguf.get("split.no");
             const auto* tensors = gguf.get("split.tensors.count");
-            if (gguf.get("general.architecture") && (!number || number->u == 0)) {
+            const auto* arch = gguf.get("general.architecture");
+            if ((number && !strata::meta_is_int_type(number->type)) ||
+                (count && !strata::meta_is_int_type(count->type)) ||
+                (tensors && !strata::meta_is_int_type(tensors->type))) {
+                err = "native dense: expected integer split metadata"; return false;
+            }
+            if (arch && !split_architecture.empty() &&
+                (arch->type != strata::MetaType::STRING || arch->s != split_architecture)) {
+                err = "native dense: inconsistent architecture between shards"; return false;
+            }
+            if (arch && (!number || number->u == 0)) {
                 // splitter may copy general.architecture into every shard (Huihui abliterated re-split)
                 err = strata::check_engine_architecture(gguf);
                 if (!err.empty()) return false;
-                have_architecture = true;
-                if (count && number && tensors && number->u == 0 && count->u > 1) {
+                split_architecture = arch->s;
+                if (count && number && number->u == 0 && count->u > 1) {
                     split_count = count->u;
-                    split_tensors = tensors->u;
-                    split_tensors_declared = true;
+                    split_tensors = tensors ? tensors->u : 0;
+                    split_tensors_declared = tensors != nullptr;
                 }
-            } else if (!have_architecture || !split_count || !count || !number ||
+            } else if (split_architecture.empty() || !split_count || !count || !number ||
                        count->u != split_count || number->u == 0 || number->u >= split_count ||
                        !strata::artifact::split_tensors_count_ok(split_tensors, split_tensors_declared,
                                                                  tensors != nullptr, tensors ? tensors->u : 0)) {

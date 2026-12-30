@@ -699,7 +699,7 @@ def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> t
 # Moved to the front of the first user message, the system turn (and the tools the template writes into it) is the same
 # for every session and the disk prefix cache restores it.  The model still sees the same lines, one turn later.
 ENV_TO_USER = False
-_ENV_INTRO = "environment you are running in:\n"
+_ENV_INTRO = "Here is some useful information about the environment you are running in:\n"
 
 
 def _env_to_user(messages: list[dict]) -> list[dict]:
@@ -719,8 +719,9 @@ def _env_to_user(messages: list[dict]) -> list[dict]:
     end = close + len("\n</env>")
     if sys_text.startswith("\n", end):
         end += 1
-    if start > 0 and sys_text[start - 1] != "\n" and sys_text.endswith(_ENV_INTRO, 0, start):
-        start = sys_text.rfind("\n", 0, start - len(_ENV_INTRO)) + 1
+    intro = start - len(_ENV_INTRO)
+    if intro >= 0 and (intro == 0 or sys_text[intro - 1] == "\n") and sys_text.startswith(_ENV_INTRO, intro):
+        start = intro
     for i in range(1, len(messages)):
         if messages[i].get("role") != "user":
             continue
@@ -1756,6 +1757,8 @@ def tool_choice_of(tool_choice) -> tuple[str, str | None]:
         return (tool_choice, None) if tool_choice in _TOOL_CHOICE_STR else ("unknown", None)
     if isinstance(tool_choice, dict):
         kind = tool_choice.get("type")
+        if not isinstance(kind, str):
+            return "unknown", None
         if kind in _TOOL_CHOICE_DIRECT:
             return kind, None
         if kind in _TOOL_CHOICE_REQ:
@@ -1777,12 +1780,12 @@ def forced_call(tool_choice, tools: list[dict] | None, callable_tools: list[dict
     `callable_tools` (Anthropic: the tools added in the conversation and the deferred ones as well, #5952): a name
     among them may be named too; "required" still picks from the prompt's own list."""
     kind, name = tool_choice_of(tool_choice)
+    if kind in ("auto", "none"):
+        return None
     names = {t.get("name") for t in tools or [] if isinstance(t, dict)}
     if kind == "named" and name not in names and any(
             isinstance(t, dict) and t.get("name") == name for t in callable_tools or []):
         return CALL_START + f"\n<function={name}>\n"
-    if kind in ("auto", "none"):
-        return None
     if kind == "required" and len(names) == 1:     # one tool to call: name it, the model cannot invent another
         kind, name = "named", next(iter(names))
     if kind == "required" and names:               # the model writes "<function=NAME>": from a written "<function=", Qwen3.8 went on with names no tool has
@@ -2275,6 +2278,7 @@ class OutputParser:
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     display_filter = None
+    parse_tools = True
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False):
@@ -2329,6 +2333,18 @@ class OutputParser:
                             aliases.setdefault("mcp__" + rest.rsplit("__", 1)[1], set()).add(name)
                     elif not has_dunder:
                         aliases.setdefault("mcp__" + name, set()).add(name)
+        # Upstream #11406: accept a complete underscore-delimited prefix only
+        # if it resolves uniquely. Existing namespace aliases and exact names win.
+        prefixes = {}
+        for name in schema_names:
+            if "." in name or "__" in name:
+                continue
+            for index, ch in enumerate(name):
+                if ch == "_" and index >= 3:
+                    prefix = name[:index]
+                    if prefix not in aliases and prefix not in self.schemas:
+                        prefixes.setdefault(prefix, set()).add(name)
+        aliases.update(prefixes)
         self.aliases = _AliasMap({alias: next(iter(names)) for alias, names in aliases.items()
                         if len(names) == 1 and alias not in self.schemas}, declared=self.schemas)
         self._schema_names = tuple(schema_names)
@@ -3299,7 +3315,7 @@ class OutputParser:
                         self.buf = ""
                         return out
                     self.buf, self.lead = stripped, False
-                i = self.buf.find(CALL_START)
+                i = self.buf.find(CALL_START) if self.parse_tools else -1
                 stray = self._stray_think_at() if self.after_think else -1
                 if stray >= 0 and (i < 0 or stray < i):
                     # #4077: the reasoning ended at a `</think>` the model wrote while thinking (quoting the format on a
@@ -3352,7 +3368,9 @@ class OutputParser:
                 if i < 0:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
-                    tags = (CALL_START, THINK_END) if self.after_think else (CALL_START,)
+                    tags = (CALL_START,) if self.parse_tools else ()
+                    if self.after_think:
+                        tags += (THINK_END,)
                     if self.recover and self.schemas:
                         tags += (FUNCTION_CALLS_START, "<invoke ")
                     j = len(self.buf) - self._hold(self.buf, tags)

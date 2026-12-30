@@ -689,12 +689,16 @@ private:
                 throw std::runtime_error("GGUF: inconsistent split metadata on " + shards_[0]->path());
             return;
         }
-        if (!shards_[0]->get("general.architecture"))
+        const auto* arch = shards_[0]->get("general.architecture");
+        if (!arch || arch->type != MetaType::STRING || arch->s.empty())
             throw std::runtime_error("GGUF: " + shards_[0]->path() + " has no general.architecture; the first shard "
                                      "of a split model carries the metadata");
         uint64_t tensors = 0;
         for (size_t i = 0; i < n; ++i) {
             const GgufFile& g = *shards_[i];
+            const auto* repeated = g.get("general.architecture");
+            if (repeated && (repeated->type != MetaType::STRING || repeated->s != arch->s))
+                throw std::runtime_error("GGUF: conflicting shard architecture on " + g.path());
             const MetaValue* count = field(g, "split.count");
             const MetaValue* no = field(g, "split.no");
             const MetaValue* tc = field(g, "split.tensors.count");

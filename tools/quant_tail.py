@@ -14,11 +14,6 @@ import sys
 
 import numpy as np
 
-if __package__:
-    from .verify_kld_gate import tail_mean
-else:
-    from verify_kld_gate import tail_mean
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine/third_party/strata-gguf-py"))
 import gguf
 
@@ -45,6 +40,23 @@ def _energy(matrix):
     return np.einsum("ij,ij->i", matrix, matrix)
 
 
+def _tails(values):
+    """Consume this private error buffer, retaining the exact fractional CVaR convention."""
+    n = len(values)
+    k = (n + 9) // 10
+    values.partition(n - k)
+    top = values[-k:]
+    top.sort()
+    worst = top[::-1]
+    def mean(p):
+        whole, rem = divmod(n * p, 100)
+        selected = list(worst[:whole])
+        if rem:
+            selected.append(worst[whole] * (rem / 100))
+        return math.fsum(selected) / (n * p / 100)
+    return mean(1), mean(10)
+
+
 def evaluate(reference, candidates, tensor, *, activations=None, ids=None, expert=None,
              max_bytes=None, max_tail=None):
     """Accumulate squared output norms per sample without materializing a full head."""
@@ -54,6 +66,9 @@ def evaluate(reference, candidates, tensor, *, activations=None, ids=None, exper
         raise ValueError("Invalid byte budget")
     if not candidates or len(set(candidates)) != len(candidates) or reference in candidates:
         raise ValueError("Provide distinct candidates")
+    files = [Path(p).stat() for p in [reference, *candidates]]
+    if len({(s.st_dev, s.st_ino) for s in files}) != len(files):
+        raise ValueError("Provide distinct model files (found alias)")
     arch, base = _read(reference, tensor)
     shape = tuple(map(int, base.shape))
     if expert is None:
@@ -75,6 +90,9 @@ def evaluate(reference, candidates, tensor, *, activations=None, ids=None, exper
                 or activations.dtype.kind != "f"):
             raise ValueError(f"Expected finite projection inputs [tokens, {width}]")
         samples = len(activations)
+        for i in range(0, samples, 512):
+            if not np.isfinite(activations[i:i + 512]).all():
+                raise ValueError("Nonfinite calibration input")
 
     alternatives = []
     for path in candidates:
@@ -83,10 +101,16 @@ def evaluate(reference, candidates, tensor, *, activations=None, ids=None, exper
             raise ValueError(f"{path}: architecture or {tensor} dimensions differ")
         alternatives.append(other)
 
-    signal = np.zeros(samples)
-    errors = np.zeros((len(candidates), samples))
+    # A repeated token is still an independent calibration sample for the tail metric,
+    # but its deterministic row only has to be decoded once per model.
+    inverse = None
+    if ids is not None:
+        ids, inverse = np.unique(ids, return_inverse=True)
+    count = samples if ids is None else len(ids)
+    signal = np.zeros(count)
+    errors = np.zeros((len(candidates), count))
     # Stream output channels. Reuse each reference tile across all candidates.
-    for start in range(0, samples if ids is not None else outputs, 128):
+    for start in range(0, count if ids is not None else outputs, 128):
         block = slice(start, start + 128)
         indices = ids[block] if ids is not None else block
         ref = _rows(base, expert, indices)
@@ -99,25 +123,29 @@ def evaluate(reference, candidates, tensor, *, activations=None, ids=None, exper
             for pos in range(0, samples, 512):
                 batch = slice(pos, pos + 512)
                 x = activations[batch].astype(np.float64, copy=False)
-                if start == 0 and not np.isfinite(x).all():
-                    raise ValueError("Nonfinite calibration input")
                 signal[batch] += _energy(x @ ref.T)
                 for err, delta in zip(errors, deltas):
                     err[batch] += _energy(x @ delta.T)
 
+    if inverse is not None:
+        signal = signal[inverse]
     power = float(signal.mean())
     if not math.isfinite(power) or power <= 0 or not np.isfinite(errors).all():
         raise ValueError("Invalid calibration output or zero reference energy")
     results = []
     for path, other, squared in zip(candidates, alternatives, errors):
+        if inverse is not None:
+            squared = squared[inverse]
         relative = np.sqrt(squared) / math.sqrt(power)
-        tail = tail_mean(relative, 1)
+        worst_sample = int(relative.argmax())
+        peak = float(relative[worst_sample])
+        tail, tail10 = _tails(relative)
         eligible = ((max_bytes is None or other.n_bytes <= max_bytes)
                     and (max_tail is None or tail <= max_tail))
         results.append(dict(path=str(path), dtype=other.tensor_type.name, tensor_bytes=other.n_bytes,
-                            cvar01=tail, cvar10=tail_mean(relative, 10),
+                            cvar01=tail, cvar10=tail10,
                             rms=math.sqrt(float(squared.mean()) / power),
-                            peak=float(relative.max()), worst_sample=int(relative.argmax()),
+                            peak=peak, worst_sample=worst_sample,
                             eligible=eligible))
 
     def order(row):

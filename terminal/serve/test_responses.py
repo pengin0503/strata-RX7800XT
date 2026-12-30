@@ -258,7 +258,7 @@ def tools_of(req):
 
 class CodexCompaction(unittest.TestCase):
     def setUp(self):
-        responses._kept_prompt_tools = (None, None)
+        responses._offline_prompt_tools = responses.PromptToolCache(max_entries=1)
 
     def test_a_compaction_prompt_starts_as_its_conversations_last_prompt(self):
         turn = codex_request("turn", tools=TOOLS)
@@ -305,13 +305,13 @@ class CodexCompaction(unittest.TestCase):
 
     def test_a_thread_title_turn_does_not_replace_the_kept_tools(self):
         tools_of(codex_request("turn", tools=TOOLS))
-        kept = responses._kept_prompt_tools
+        kept = responses._offline_prompt_tools.entries.copy()
         title = codex_request("turn", ("019a-title", "019a-title"))
         meta = json.loads(title["client_metadata"]["x-codex-turn-metadata"])
         meta["thread_source"] = "thread_title"
         title["client_metadata"]["x-codex-turn-metadata"] = json.dumps(meta)
         prompt_made(title, None)
-        self.assertEqual(responses._kept_prompt_tools, kept)
+        self.assertEqual(responses._offline_prompt_tools.entries, kept)
         self.assertEqual(tools_of(codex_request("compaction"))[1], request_tools({"tools": TOOLS})[0])
 
     def test_a_custom_compact_prompt_is_a_compaction_when_codex_says_so(self):
@@ -329,12 +329,12 @@ class CodexCompaction(unittest.TestCase):
                      {"x-codex-turn-metadata": json.dumps({"request_kind": "turn", "session_id": "019a-a"})},
                      {"x-codex-turn-metadata": json.dumps({"request_kind": "turn", "thread_id": "019a-a"})}):
             tools_of(codex_request("turn", tools=TOOLS, meta=meta))
-            self.assertEqual(responses._kept_prompt_tools, (None, None))
+            self.assertEqual(responses._offline_prompt_tools.entries, {})
         tools_of(codex_request("turn", tools=TOOLS))
-        kept = responses._kept_prompt_tools
+        kept = responses._offline_prompt_tools.entries.copy()
         compaction = {"x-codex-turn-metadata": json.dumps({"request_kind": "compaction"})}
         self.assertEqual(tools_of(codex_request("compaction", meta=compaction)), (None, None))
-        self.assertEqual(responses._kept_prompt_tools, kept)
+        self.assertEqual(responses._offline_prompt_tools.entries, kept)
 
     def test_malformed_metadata_is_no_error_and_no_reuse(self):
         first = tools_of(codex_request("turn", tools=TOOLS))[1]
@@ -1110,9 +1110,9 @@ class ForcedToolChoice(Server):
                 raise ValueError("too long for the context")
             return prepare(*args, **kw)
         self.svc.prepare = too_long_once
-        shown = responses.prompt_tools
-        responses.prompt_tools = lambda req, tools: list(tools)      # a list of its own: not the request's
-        self.addCleanup(setattr, responses, "prompt_tools", shown)
+        shown = self.svc.prompt_tool_cache.lookup
+        self.svc.prompt_tool_cache.lookup = lambda req, tools, principal: list(tools)   # not the request's list
+        self.addCleanup(setattr, self.svc.prompt_tool_cache, "lookup", shown)
         r = self.final(self.request(tool_choice=self.NAMED, **self.NO_THINKING))
         self.assertEqual(calls, ["<tool_call>\n<function=exec_command>\n"] * 2)
         self.assertEqual([o["type"] for o in r["output"]], ["function_call"])
@@ -1163,7 +1163,7 @@ class CodexCompactionOverHttp(Server):
 
     def setUp(self):
         super().setUp()
-        responses._kept_prompt_tools = (None, None)
+        responses._offline_prompt_tools = responses.PromptToolCache(max_entries=1)
         self.svc.codex_compaction_cache = True       # opt-in (#924)
         self.parser_tools = []
         run = self.svc.run

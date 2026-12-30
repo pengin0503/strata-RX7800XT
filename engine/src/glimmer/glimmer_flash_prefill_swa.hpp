@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================================
 // Meta Muse Glimmer 1.5 30B — Tiled Online-Softmax FlashAttention-2 Prefill
-// Engine (Br=64, Bc=64) with Hybrid SWA-4096 + Global NoPE + Per-Head
+// Engine (Br=64, Bc=32) with Hybrid SWA-4096 + Global NoPE + Per-Head
 // sigmoid(attn_gate) Fusion.
 //
 // Drop-in C++20 header (namespace strata::glimmer::flash_prefill).
@@ -17,7 +17,7 @@
 //
 // Glimmer 1.5 30B defaults:
 //   head_dim = 128, num_q_heads = 32, num_kv_heads = 2 (16:1 GQA),
-//   Br = 64, Bc = 64, swa_window = 4096, attn_scale = 3.87 / sqrt(128).
+//   Br = 64, Bc = 32, swa_window = 4096, attn_scale = 3.87 / sqrt(128).
 // ============================================================================
 
 #include "glimmer_config.hpp"
@@ -170,7 +170,30 @@ struct FlashPrefillStats {
 }
 
 [[nodiscard]] constexpr uint32_t ceil_div_u32(uint32_t num, uint32_t den) noexcept {
-  return (den == 0U) ? 0U : ((num + den - 1U) / den);
+  return (den == 0U || num == 0U) ? 0U : (1U + (num - 1U) / den);
+}
+
+struct ActiveTileSpan { uint32_t begin, end; };
+
+[[nodiscard]] constexpr ActiveTileSpan active_tile_span(uint64_t q_first, uint64_t q_last,
+    uint32_t seq_kv, uint32_t tiles, const FlashPrefillConfig& cfg) noexcept {
+  const auto end = cfg.causal
+      ? static_cast<uint32_t>(std::min<uint64_t>(tiles, q_last / cfg.bc + 1))
+      : tiles;
+  const uint64_t low = !cfg.is_global_layer && cfg.swa_window && q_first >= cfg.swa_window
+      ? q_first - cfg.swa_window + 1 : 0;
+  // Last KV tile can be partial. A lower bound past the final real key
+  // excludes it too, even when low still lies inside its padded storage.
+  const auto begin = low >= seq_kv ? end :
+      static_cast<uint32_t>(std::min<uint64_t>(end, low / cfg.bc));
+  return {begin, end};
+}
+
+constexpr void count_tiles(FlashPrefillStats& s, ActiveTileSpan span, uint32_t count) noexcept {
+  s.total_tiles += count;
+  s.skipped_causal_tiles += count - span.end;
+  s.skipped_swa_tiles += span.begin;
+  s.active_tiles += span.end - span.begin;
 }
 
 [[nodiscard]] constexpr FlashPrefillStats
@@ -188,28 +211,9 @@ compute_tile_skip_stats(uint32_t seq_q,
   for (uint32_t qt = 0U; qt < num_q_tiles; ++qt) {
     const uint64_t q_start =
         static_cast<uint64_t>(q_pos_offset) + static_cast<uint64_t>(qt) * cfg.br;
-    const uint32_t q_local_end =
-        std::min(seq_q - 1U, qt * cfg.br + cfg.br - 1U);
-    const uint64_t q_end =
-        static_cast<uint64_t>(q_pos_offset) + static_cast<uint64_t>(q_local_end);
-
-    for (uint32_t kt = 0U; kt < num_kv_tiles; ++kt) {
-      const uint64_t kv_start = static_cast<uint64_t>(kt) * cfg.bc;
-      const uint64_t kv_end = static_cast<uint64_t>(
-          std::min(seq_kv - 1U, kt * cfg.bc + cfg.bc - 1U));
-      ++stats.total_tiles;
-
-      if (cfg.causal && kv_start > q_end) {
-        ++stats.skipped_causal_tiles;
-        continue;
-      }
-      if (!cfg.is_global_layer && cfg.swa_window > 0U &&
-          q_start >= kv_end + static_cast<uint64_t>(cfg.swa_window)) {
-        ++stats.skipped_swa_tiles;
-        continue;
-      }
-      ++stats.active_tiles;
-    }
+    const uint64_t q_end = q_pos_offset + std::min<uint64_t>(seq_q - 1U,
+        static_cast<uint64_t>(qt) * cfg.br + cfg.br - 1);
+    count_tiles(stats, active_tile_span(q_start, q_end, seq_kv, num_kv_tiles, cfg), num_kv_tiles);
   }
   return stats;
 }
@@ -227,12 +231,12 @@ namespace detail {
   if (!cfg.is_valid()) {
     return false;
   }
-  const size_t q_elems = static_cast<size_t>(seq_q) *
-                         static_cast<size_t>(cfg.num_q_heads) *
-                         static_cast<size_t>(cfg.head_dim);
-  const size_t kv_elems = static_cast<size_t>(seq_kv) *
-                          static_cast<size_t>(cfg.num_kv_heads) *
-                          static_cast<size_t>(cfg.head_dim);
+  const uint64_t q_rows = uint64_t(seq_q) * cfg.num_q_heads;
+  const uint64_t kv_rows = uint64_t(seq_kv) * cfg.num_kv_heads;
+  const auto max_rows = std::numeric_limits<size_t>::max() / sizeof(float) / cfg.head_dim;
+  if (q_rows > max_rows || kv_rows > max_rows) return false;
+  const size_t q_elems = static_cast<size_t>(q_rows) * cfg.head_dim;
+  const size_t kv_elems = static_cast<size_t>(kv_rows) * cfg.head_dim;
   if (q.size() != q_elems || out.size() != q_elems ||
       k.size() != kv_elems || v.size() != kv_elems) {
     return false;
@@ -250,7 +254,7 @@ namespace detail {
 }  // namespace detail
 
 // ============================================================================
-// Tiled Online-Softmax FlashAttention-2 Prefill Engine (Br=64, Bc=64)
+// Tiled Online-Softmax FlashAttention-2 Prefill Engine (Br=64, Bc=32)
 // ============================================================================
 // Processes Q tiles of height Br and KV tiles of width Bc with exact
 // FlashAttention-2 online-softmax rescaling:
@@ -304,34 +308,32 @@ namespace detail {
 
   // Wave s11p37: zero-alloc thread_local scratch + contiguous [c_begin, c_end) clamp + AVX2/FMA dot/scale/axpy.
   struct FlashPrefillScratch {
-    std::vector<float> acc, m_row, l_row, scores, probs;
+    std::vector<float> acc, m_row, l_row, scores;
     void ensure(uint32_t br_in, uint32_t bc_in, uint32_t d_in) {
       const size_t acc_n = static_cast<size_t>(br_in) * static_cast<size_t>(d_in);
       if (acc.size() < acc_n) acc.resize(acc_n);
       if (m_row.size() < br_in) m_row.resize(br_in);
       if (l_row.size() < br_in) l_row.resize(br_in);
       if (scores.size() < bc_in) scores.resize(bc_in);
-      if (probs.size() < bc_in) probs.resize(bc_in);
     }
   };
   thread_local FlashPrefillScratch scratch;
-  scratch.ensure(br, bc, d);
+  scratch.ensure(std::min(br, seq_q), std::min(bc, seq_kv), d);
   auto& acc = scratch.acc;
   auto& m_row = scratch.m_row;
   auto& l_row = scratch.l_row;
   auto& scores = scratch.scores;
-  auto& probs = scratch.probs;
   const bool use_swa = !cfg.is_global_layer && cfg.swa_window > 0U;
   const uint64_t swa_w = static_cast<uint64_t>(cfg.swa_window);
   auto dot_f32 = [](const float* a, const float* b, uint32_t n) noexcept -> float {
 #if defined(__AVX2__) && defined(__FMA__)
     __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
     uint32_t i = 0U;
-    for (; i + 16U <= n; i += 16U) {
+    for (; n - i >= 16U; i += 16U) {
       v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), v0);
       v1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8U), _mm256_loadu_ps(b + i + 8U), v1);
     }
-    for (; i + 8U <= n; i += 8U) {
+    for (; n - i >= 8U; i += 8U) {
       v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), v0);
     }
     v0 = _mm256_add_ps(v0, v1);
@@ -351,7 +353,7 @@ namespace detail {
 #if defined(__AVX2__) && defined(__FMA__)
     const __m256 vs = _mm256_set1_ps(s);
     uint32_t i = 0U;
-    for (; i + 8U <= n; i += 8U) _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_loadu_ps(dst + i), vs));
+    for (; n - i >= 8U; i += 8U) _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_loadu_ps(dst + i), vs));
     for (; i < n; ++i) dst[i] *= s;
 #else
     for (uint32_t i = 0U; i < n; ++i) dst[i] *= s;
@@ -361,7 +363,7 @@ namespace detail {
 #if defined(__AVX2__) && defined(__FMA__)
     const __m256 vp = _mm256_set1_ps(p);
     uint32_t i = 0U;
-    for (; i + 8U <= n; i += 8U) _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(vp, _mm256_loadu_ps(src + i), _mm256_loadu_ps(dst + i)));
+    for (; n - i >= 8U; i += 8U) _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(vp, _mm256_loadu_ps(src + i), _mm256_loadu_ps(dst + i)));
     for (; i < n; ++i) dst[i] += p * src[i];
 #else
     for (uint32_t i = 0U; i < n; ++i) dst[i] += p * src[i];
@@ -382,26 +384,11 @@ namespace detail {
       std::fill_n(m_row.begin(), q_tile_len, neg_inf);
       std::fill_n(l_row.begin(), q_tile_len, 0.0f);
 
-      for (uint32_t kt = 0U; kt < num_kv_tiles; ++kt) {
+      const auto span = active_tile_span(q_abs_start, q_abs_end, seq_kv, num_kv_tiles, cfg);
+      count_tiles(local_stats, span, num_kv_tiles);
+      for (uint32_t kt = span.begin; kt < span.end; ++kt) {
         const uint32_t kv_tile_start = kt * bc;
         const uint32_t kv_tile_len = std::min(bc, seq_kv - kv_tile_start);
-        const uint64_t kv_abs_start = kv_tile_start;
-        const uint64_t kv_abs_end = kv_abs_start + (kv_tile_len - 1U);
-
-        ++local_stats.total_tiles;
-
-        // Upper-triangular causal tile skip
-        if (cfg.causal && kv_abs_start > q_abs_end) {
-          ++local_stats.skipped_causal_tiles;
-          continue;
-        }
-        // Lower-band SWA window tile skip
-        if (!cfg.is_global_layer && cfg.swa_window > 0U &&
-            q_abs_start >= kv_abs_end + static_cast<uint64_t>(cfg.swa_window)) {
-          ++local_stats.skipped_swa_tiles;
-          continue;
-        }
-        ++local_stats.active_tiles;
 
         // Process each query row inside the Br tile against this Bc KV tile
         for (uint32_t r = 0U; r < q_tile_len; ++r) {
@@ -460,20 +447,20 @@ namespace detail {
           const float l_old = l_row[r];
           const float m_new = std::max(m_old, m_ij);
           const bool need_rescale = (l_old > 0.0f);
-          const float alpha = need_rescale ? std::exp(m_old - m_new) : 0.0f;
+          const float alpha = !need_rescale ? 0.0f : (m_old == m_new ? 1.0f : std::exp(m_old - m_new));
 
           float sum_p = 0.0f;
           for (uint32_t c = c_begin; c < c_end; ++c) {
             if (!std::isfinite(scores[c])) {
-              probs[c] = 0.0f;
+              scores[c] = 0.0f;
               continue;
             }
             const float p = std::exp(scores[c] - m_new);
             if (!std::isfinite(p)) {
-              probs[c] = 0.0f;
+              scores[c] = 0.0f;
               ++local_stats.non_finite_guards_triggered;
             } else {
-              probs[c] = p;
+              scores[c] = p;
               sum_p += p;
             }
           }
@@ -484,7 +471,7 @@ namespace detail {
             scale_f32(row_acc, alpha, d);
           }
           for (uint32_t c = c_begin; c < c_end; ++c) {
-            const float p = probs[c];
+            const float p = scores[c];
             if (p == 0.0f) {
               continue;
             }

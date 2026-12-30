@@ -11,12 +11,17 @@ export const BENCHMARK_STAGES = Object.freeze([
 ]);
 
 const round1 = n => Math.round(n * 10) / 10;
+const numeric = v => typeof v === 'number' || (typeof v === 'string' && v.trim() !== '') ? Number(v) : NaN;
+const timestamp = value => {
+  const ms = typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(new Date(ms).getTime()) ? ms : Date.now();
+};
 
 export function sanitizeLabel(raw, { max = 96, fallback = '' } = {}) {
   if (typeof raw !== 'string') return fallback;
   let text = raw.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '').trim();
   if (!text) return fallback;
-  if (/^[a-zA-Z]:[\\/]/.test(text) || /^\\\\/.test(text) || /^\/(?:home|users|var|tmp|opt|mnt|Volumes|private|root)\b/i.test(text) || text.includes('\\')) {
+  if (/^[a-zA-Z]:[\\/]/.test(text) || /^\\\\/.test(text) || text.startsWith('/') || text.includes('\\')) {
     const parts = text.split(/[\\/]+/).filter(Boolean);
     text = parts.at(-1) ?? '';
   }
@@ -53,11 +58,7 @@ export function benchmarkFilename(result) {
     .replace(/[^A-Za-z0-9._-]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 48) || 'Model';
-  const at = typeof result?.at === 'number' && Number.isFinite(result.at)
-    ? new Date(result.at)
-    : typeof result?.at === 'string' && Number.isFinite(Date.parse(result.at))
-      ? new Date(Date.parse(result.at))
-      : new Date();
+  const at = new Date(timestamp(result?.at));
   return `Strata-Benchmark-${modelPart}-${at.toISOString().slice(0, 10)}.png`;
 }
 
@@ -66,41 +67,37 @@ export function sanitizeBenchmarkForCard(result, { showGpu = true, showCpu = tru
   const rows = {};
   for (const stage of BENCHMARK_STAGES) {
     const row = result?.rows?.[stage.id];
-    const tps = Number(row?.tps);
+    const tps = numeric(row?.tps);
     if (!Number.isFinite(tps) || tps <= 0) continue;
     const cleanRow = { tps: stage.id === 'prefill' ? Math.round(tps) : round1(tps) };
     if (row?.est === true) cleanRow.est = true;
-    const n = Number(row?.n);
-    if (Number.isFinite(n) && n > 0) cleanRow.n = Math.round(n);
-    const promptN = Number(row?.promptN);
-    if (Number.isFinite(promptN) && promptN > 0) cleanRow.promptN = Math.round(promptN);
-    const cachedN = Number(row?.cachedN);
-    if (Number.isFinite(cachedN) && cachedN >= 0) cleanRow.cachedN = Math.round(cachedN);
-    const freshN = Number(row?.freshN);
-    if (Number.isFinite(freshN) && freshN >= 0) cleanRow.freshN = Math.round(freshN);
-    const freshTps = Number(row?.freshTps);
+    const n = numeric(row?.n);
+    if (Number.isSafeInteger(n) && n > 0) cleanRow.n = Math.round(n);
+    const promptN = numeric(row?.promptN);
+    if (Number.isSafeInteger(promptN) && promptN > 0) cleanRow.promptN = Math.round(promptN);
+    const cachedN = numeric(row?.cachedN);
+    if (Number.isSafeInteger(cachedN) && cachedN >= 0) cleanRow.cachedN = Math.round(cachedN);
+    const freshN = numeric(row?.freshN);
+    if (Number.isSafeInteger(freshN) && freshN >= 0) cleanRow.freshN = Math.round(freshN);
+    const freshTps = numeric(row?.freshTps);
     if (Number.isFinite(freshTps) && freshTps > 0) {
       cleanRow.freshTps = stage.id === 'prefill' ? Math.round(freshTps) : round1(freshTps);
     }
-    const df2AvgAccept = Number(row?.df2AvgAccept);
+    const df2AvgAccept = numeric(row?.df2AvgAccept);
     if (Number.isFinite(df2AvgAccept) && df2AvgAccept >= 0) cleanRow.df2AvgAccept = round1(df2AvgAccept);
-    const decodeMs = Number(row?.decodeMs);
+    const decodeMs = numeric(row?.decodeMs);
     if (Number.isFinite(decodeMs) && decodeMs > 0) cleanRow.decodeMs = Math.round(decodeMs);
-    const draftN = Number(row?.draftN);
-    if (Number.isFinite(draftN) && draftN > 0) cleanRow.draftN = Math.round(draftN);
-    const draftAccepted = Number(row?.draftAccepted);
-    if (Number.isFinite(draftAccepted) && draftAccepted >= 0) cleanRow.draftAccepted = Math.round(draftAccepted);
+    const draftN = numeric(row?.draftN);
+    if (Number.isSafeInteger(draftN) && draftN > 0) cleanRow.draftN = Math.round(draftN);
+    const draftAccepted = numeric(row?.draftAccepted);
+    if (Number.isSafeInteger(draftAccepted) && draftAccepted >= 0 && draftAccepted <= draftN) cleanRow.draftAccepted = Math.round(draftAccepted);
     if (typeof row?.tpsSource === 'string' && /^(?:engine(?::[a-z_]+)?|wall-clock)$/.test(row.tpsSource)) {
       cleanRow.tpsSource = row.tpsSource;
     }
     if (row?.parkIncluded === true) cleanRow.parkIncluded = true;
     rows[stage.id] = cleanRow;
   }
-  const atMs = typeof result?.at === 'number' && Number.isFinite(result.at)
-    ? result.at
-    : typeof result?.at === 'string' && Number.isFinite(Date.parse(result.at))
-      ? Date.parse(result.at)
-      : Date.now();
+  const atMs = timestamp(result?.at);
   const rawBuild = sanitizeLabel(String(result?.build ?? ''), { max: 40 });
   const build = rawBuild ? (rawBuild.startsWith('v') ? rawBuild : `v${rawBuild}`) : '';
   return {

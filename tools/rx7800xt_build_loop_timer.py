@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tempfile
 from typing import Any, Callable, Sequence
 
 
@@ -172,7 +173,7 @@ def compute_and_verify_cache_key(
     raw_hip_clang = os.environ.get("HIP_CLANG_PATH", "") if hip_clang_path is None else hip_clang_path
     norm_hip_clang = os.path.normpath(raw_hip_clang) if raw_hip_clang else ""
     norm_targets = gpu_targets.strip()
-    norm_flags = tuple(sorted(f.strip() for f in extra_flags if f.strip()))
+    norm_flags = tuple(extra_flags)  # CMake -D/-U order and whitespace are significant.
 
     hipcc_ver = (
         hipcc_version_override
@@ -195,6 +196,7 @@ def compute_and_verify_cache_key(
         "build_type": build_type,
         "extra_flags": list(norm_flags),
         "launcher": launcher_name or "none",
+        "launcher_path": launcher_path,
     }
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -452,6 +454,21 @@ def read_swap_used_kb(meminfo_path: Path = Path("/proc/meminfo")) -> int | None:
     return max(0, swap_total - swap_free)
 
 
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    # Board handoff and cache stamps may be read while a build completes.
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(payload, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 def write_last_build_meta(
     build_dir: Path,
     *,
@@ -478,7 +495,7 @@ def write_last_build_meta(
         "object_files_recompiled": object_files_recompiled,
         "target_binary_sizes_bytes": target_binary_sizes_bytes,
     }
-    meta_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _write_json_atomic(meta_path, payload)
     return meta_path
 
 
@@ -500,6 +517,18 @@ def get_git_commit(repo_root: Path, run_cmd: RunFn = subprocess.run) -> str:
     return "unknown"
 
 
+def _managed_defines(args: Sequence[str]) -> set[str]:
+    """Exact cache keys under -D control; never hand a user pattern to -U."""
+    keys = set()
+    tokens = iter(args)
+    for token in tokens:
+        expression = next(tokens, "") if token == "-D" else token[2:] if token.startswith("-D") else ""
+        match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(?::[^=]+)?=", expression)
+        if match:
+            keys.add(match[1])
+    return keys
+
+
 def build_configure_command(
     *,
     repo_root: Path,
@@ -514,6 +543,7 @@ def build_configure_command(
     znver5: bool,
     build_tests: bool,
     extra_cmake_args: Sequence[str],
+    previous_extra_defines: Sequence[str] = (),
 ) -> list[str]:
     cmd = [
         "cmake",
@@ -523,6 +553,9 @@ def build_configure_command(
         str(build_dir),
         "-G",
         generator,
+        *(f"-U{k}" for k in sorted({k for k in previous_extra_defines if isinstance(k, str)
+                                    and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)}
+                                   - _managed_defines(extra_cmake_args))),
         f"-DCMAKE_BUILD_TYPE={build_type}",
         "-DSTRATA_ENABLE_HIP=ON",
         "-DSTRATA_ENABLE_CUDA=OFF",
@@ -543,6 +576,9 @@ def build_configure_command(
                 f"-DCMAKE_HIP_COMPILER_LAUNCHER={cache_report.launcher_path}",
             ]
         )
+    else:
+        # Empty values override both stale CMakeCache entries and launcher env defaults.
+        cmd.extend(f"-DCMAKE_{lang}_COMPILER_LAUNCHER=" for lang in ("C", "CXX", "HIP"))
     if linker_flag:
         cmd.extend(
             [
@@ -550,6 +586,14 @@ def build_configure_command(
                 f"-DCMAKE_SHARED_LINKER_FLAGS={linker_flag}",
             ]
         )
+    else:
+        # Do not discard unrelated linker options from a pre-existing cache.
+        cache_path = build_dir / "CMakeCache.txt"
+        if cache_path.is_file():
+            for line in cache_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                m = re.fullmatch(r"(CMAKE_(?:EXE|SHARED)_LINKER_FLAGS):[^=]+=-fuse-ld=(?:mold|lld)", line)
+                if m:
+                    cmd.append("-U" + m[1])
     cmd.extend(extra_cmake_args)
     return cmd
 
@@ -611,6 +655,7 @@ def build_precheck_commands(
         cmds.append(
             [
                 "ctest",
+                "--no-tests=error",
                 "--test-dir",
                 str(precheck_build_dir),
                 "-R",
@@ -643,10 +688,13 @@ def sanitized_build_env(cache_report: CacheKeyReport) -> dict[str, str]:
     env.pop("GPU_MAX_HW_QUEUES", None)
     env["STRATA_CACHE_KEY_SHA256"] = cache_report.fingerprint_sha256
     if cache_report.verified and cache_report.launcher == "ccache":
-        # Avoid empty CCACHE_EXTRAFILES path and bind ccache directly to the verified
-        # ROCm/HIP key (works identically for hipcc wrapper scripts and amdclang++).
-        env.pop("CCACHE_EXTRAFILES", None)
-        env["CCACHE_COMPILERCHECK"] = f"string:{cache_report.fingerprint_sha256}"
+        # Namespace isolates our ROCm profile without replacing the actual
+        # compiler identity or the user's auxiliary dependency hashes.
+        prefix = env.get("CCACHE_NAMESPACE", "")
+        env["CCACHE_NAMESPACE"] = f"{prefix}:strata:{cache_report.fingerprint_sha256}"
+        env["CCACHE_COMPILERCHECK"] = "content"
+        if not env.get("CCACHE_EXTRAFILES"):
+            env.pop("CCACHE_EXTRAFILES", None)
     return env
 
 
@@ -661,7 +709,21 @@ def validate_clean_target(target_dir: Path, repo_root: Path) -> str | None:
         return f"refusing to delete home directory: {resolved}"
     if resolved == repo_resolved or resolved in repo_resolved.parents:
         return f"refusing to delete repository root or ancestor: {resolved}"
-    return None
+    try:
+        if target_dir.is_symlink():
+            return f"refusing to clean a symlink: {target_dir}"
+        if not resolved.exists() or (resolved.is_dir() and not any(resolved.iterdir())):
+            return None
+        cache = resolved / "CMakeCache.txt"
+        if cache.is_file() and not cache.is_symlink():
+            metadata = set(cache.read_text(encoding="utf-8").splitlines())
+            ownership = {f"CMAKE_HOME_DIRECTORY:INTERNAL={repo_resolved / 'engine'}",
+                         f"CMAKE_CACHEFILE_DIR:INTERNAL={resolved}"}
+            if ownership <= metadata and resolved != repo_resolved / "engine":
+                return None
+    except (OSError, UnicodeError) as exc:
+        return f"cannot verify build directory {resolved}: {exc}"
+    return f"refusing to clean nonempty directory not owned by this CMake project: {resolved}"
 
 
 def read_cache_stamp(build_dir: Path) -> dict[str, Any] | None:
@@ -669,8 +731,9 @@ def read_cache_stamp(build_dir: Path) -> dict[str, Any] | None:
     if not stamp_path.is_file():
         return None
     try:
-        return json.loads(stamp_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        value = json.loads(stamp_path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else None
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return None
 
 
@@ -681,11 +744,10 @@ def write_cache_stamp(build_dir: Path, cache_report: CacheKeyReport, generator: 
         "cache_mode": cache_report.cache_mode,
         "generator": generator,
         "linker": linker,
+        "extra_defines": sorted(_managed_defines(cache_report.extra_flags)),
         "recorded_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
-    (build_dir / CACHE_STAMP_FILENAME).write_text(
-        json.dumps(stamp, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    _write_json_atomic(build_dir / CACHE_STAMP_FILENAME, stamp)
 
 
 def append_ledger_entry(ledger_path: Path, entry: dict[str, Any]) -> None:
@@ -972,8 +1034,15 @@ def run_build_loop(
         else collect_cache_stats(cache_report.launcher, cache_report.launcher_path, run_cmd=run_cmd)
     )
 
+    if do_clean:
+        target = args.build_dir if args.clean and args.build_dir and not args.clean_check else active_build_dir
+        clean_err = validate_clean_target(target, repo_root)
+        if clean_err is not None:
+            print(f"[ERROR] {clean_err}", file=sys.stderr)
+            status = "invalid_clean_target"
+
     # Phase 1: Optional host-side pre-gate (before GPU/board build time).
-    if args.precheck:
+    if args.precheck and status != "invalid_clean_target":
         pre_cmds, lean_status = build_precheck_commands(
             repo_root=repo_root,
             precheck_build_dir=precheck_dir,
@@ -1021,6 +1090,8 @@ def run_build_loop(
                 znver5=args.znver5,
                 build_tests=build_tests,
                 extra_cmake_args=args.extra_cmake_args,
+                previous_extra_defines=(existing_stamp["extra_defines"] if existing_stamp and
+                                        isinstance(existing_stamp.get("extra_defines"), list) else ()),
             )
             planned_commands.append(cfg_cmd)
             if not args.dry_run:
@@ -1097,7 +1168,7 @@ def run_build_loop(
             target_binary_sizes_bytes=target_binary_sizes_bytes,
         )
         last_build_meta_path = str(meta_path)
-    elif not args.dry_run and status != "ok":
+    elif not args.dry_run and status not in ("ok", "invalid_clean_target"):
         # Remove any stale handoff metadata so downstream board runners never consume
         # timestamps from an older successful build after a failed build.
         stale_meta = active_build_dir / LAST_BUILD_META_FILENAME
@@ -1138,7 +1209,7 @@ def run_build_loop(
         "commands": planned_commands,
     }
 
-    if ledger_path is not None:
+    if ledger_path is not None and status != "invalid_clean_target":
         append_ledger_entry(ledger_path, entry)
 
     if args.dry_run:

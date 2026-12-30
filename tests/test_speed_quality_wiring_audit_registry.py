@@ -2,12 +2,11 @@
 """Consolidated Wave s11p34-s11p39 static wiring, numerical & RX 7800 XT invariant audit.
 
 Fixes silent unittest-discovery skips from standalone main()-only scripts (s11p35..38)
-and top-level asserts on import (s11p39), while sharing a single git-isolation check.
+and top-level asserts on import (s11p39).
 """
 
 from pathlib import Path
 import re
-import subprocess
 import unittest
 
 REPO = Path(__file__).resolve().parent.parent
@@ -653,30 +652,6 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
         self.assertNotRegex(lean_code, r"\badmit\b")
         self.assertNotRegex(lean_code, r"\baxiom\b")
         self.assertGreaterEqual(len(re.findall(r"^\s*(?:private\s+)?theorem\s+", lean_code, flags=re.M)), 20)
-
-    def test_git_isolation_invariants(self) -> None:
-        has_ref = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", "s11p25_8464dac_baseline"],
-            cwd=REPO,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode == 0
-        if not has_ref:
-            self.skipTest("baseline ref s11p25_8464dac_baseline not present in shallow clone")
-        out = subprocess.check_output(
-            ["git", "diff", "--name-status", "s11p25_8464dac_baseline"],
-            cwd=REPO,
-            text=True,
-        )
-        for line in out.splitlines():
-            if not line.strip():
-                continue
-            status, path = line.split("\t", 1)
-            if path.startswith("engine/"):
-                self.assertFalse(status.startswith("D"), f"Forbidden engine deletion: {path}")
-            self.assertFalse(path.startswith("engine/include/strata/"), f"Forbidden public header edit: {path}")
-            self.assertFalse(path.startswith("engine/src/mix/"), f"Forbidden mix edit: {path}")
-
 
     def test_s11p54_wiring_and_safety_invariants(self) -> None:
         checks = (

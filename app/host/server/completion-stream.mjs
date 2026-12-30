@@ -39,6 +39,7 @@ export async function readCompletionStream({
 }) {
   const decoder = new TextDecoder('utf-8', { fatal: fatalUtf8 });
   let pending = '';
+  let endedWithCR = false;
   let eventParts = [];
   let eventChars = 0;
   let doneSignal = false;
@@ -173,6 +174,14 @@ export async function readCompletionStream({
         chunk = done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
       } catch {
         throw new Error('Partial output is preserved: invalid UTF-8 in engine stream.');
+      }
+      // SSE permits CR, LF or CRLF. A CRLF split across network reads is
+      // one separator, not a blank line that prematurely flushes a multi-line event.
+      if (chunk.length) {
+        const followsCR = endedWithCR;
+        endedWithCR = chunk.endsWith('\r');
+        if (followsCR && chunk.startsWith('\n')) chunk = chunk.slice(1);
+        if (chunk.includes('\r')) chunk = chunk.replace(/\r\n?/g, '\n');
       }
       if (done && !doneSignal && !trailTimedOut) eofBeforeDone = true;
       signal?.throwIfAborted();

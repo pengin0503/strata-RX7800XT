@@ -7,8 +7,10 @@ import numpy as np
 
 if __package__:
     from . import quant_tail as qt
+    from .verify_kld_gate import tail_mean
 else:
     import quant_tail as qt
+    from verify_kld_gate import tail_mean
 
 
 class QuantTail(unittest.TestCase):
@@ -61,3 +63,39 @@ class QuantTail(unittest.TestCase):
         for ids in ([-1], [9], []):
             with self.assertRaises(ValueError):
                 lookup(ids)
+
+    def test_same_model_inode_rejected(self):
+        import os
+        path = self.root / "alias.gguf"
+        os.link(self.paths[0], path)
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            qt.evaluate(self.paths[0], [path], "output.weight", activations=self.x)
+
+    def test_repeated_ids_are_dequantized_once_but_remain_weighted(self):
+        from unittest.mock import patch
+        ids = np.array([8, 8, 1, 8, 1] * 60)
+        with patch.object(qt, "_rows", wraps=qt._rows) as read:
+            report = qt.evaluate(self.paths[0], self.paths[1:], "token_embd.weight", ids=ids)
+        self.assertEqual(sum(len(x.args[2]) for x in read.call_args_list), 2 * 3)
+        self.assertEqual(report["samples"], len(ids))
+        dtype = qt.gguf.GGMLQuantizationType.Q4_0
+        alt = qt.gguf.dequantize(qt.gguf.quantize(self.weights, dtype), dtype).astype(float)[ids]
+        ref = self.weights.astype(float)[ids]
+        e = qt._energy(alt - ref)
+        self.assertEqual(report["candidates"][0]["worst_sample"], int(e.argmax()))
+        self.assertAlmostEqual(report["candidates"][0]["rms"], np.sqrt(e.mean() / qt._energy(ref).mean()))
+
+    def test_joint_tail_matches_fractional_reference(self):
+        # Includes tiny panels, repeated maxima and fractional 1%/10% tails.
+        values = np.random.default_rng(22).integers(0, 17, 1001).astype(float)
+        for n in (1, 2, 9, 10, 11, 99, 100, 101, 999, 1001):
+            with self.subTest(n=n):
+                self.assertEqual(qt._tails(values[:n].copy()), tuple(tail_mean(values[:n], p) for p in (1, 10)))
+
+    def test_bad_calibration_fails_before_candidate_io(self):
+        from unittest.mock import patch
+        bad = self.x.copy()
+        bad[-1, -1] = np.nan
+        with patch.object(qt, "_read", wraps=qt._read) as read, self.assertRaisesRegex(ValueError, "Nonfinite calibration"):
+            qt.evaluate(self.paths[0], self.paths[1:], "output.weight", activations=bad)
+        self.assertEqual(read.call_count, 1)

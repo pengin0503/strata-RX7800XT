@@ -182,5 +182,135 @@ class TestRequantGlimmerEmbdGguf(unittest.TestCase):
                 )
 
 
+class RequantPublication(unittest.TestCase):
+    def setUp(self):
+        from unittest import mock
+        self.mock = mock
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.src = self.root / "in.gguf"
+        self.out = self.root / "out.gguf"
+        _write_synthetic_gguf(self.src, rows=9)
+
+    def test_conversion_failure_preserves_existing_output_and_cleans_up(self):
+        self.out.write_bytes(b"existing")
+        with self.mock.patch.object(rq, "quantize_chunk", side_effect=ValueError("fixture")), self.assertRaises(ValueError):
+            rq.requantize_gguf(self.src, self.out, force=True, rmse_rows=0)
+        self.assertEqual(self.out.read_bytes(), b"existing")
+        self.assertEqual(set(self.root.iterdir()), {self.src, self.out})
+
+    def test_conflict_precedes_sampling(self):
+        self.out.touch()
+        with self.mock.patch.object(rq, "compute_quality_metrics", side_effect=AssertionError("sampled")), self.assertRaises(FileExistsError):
+            rq.requantize_gguf(self.src, self.out)
+
+    def test_hard_link_alias_preserves_input(self):
+        os.link(self.src, self.out)
+        before = self.src.read_bytes()
+        with self.assertRaises(ValueError):
+            rq.requantize_gguf(self.src, self.out, rmse_rows=0, force=True)
+        self.assertEqual(self.src.read_bytes(), before)
+
+    def test_truncated_final_tensor_checked_during_dry_run(self):
+        with self.src.open("r+b") as f:
+            f.truncate(self.src.stat().st_size - 1)
+        with self.assertRaises(ValueError):
+            rq.requantize_gguf(self.src, None, dry_run=True, rmse_rows=0)
+
+    def test_block_alignment_required_per_row(self):
+        with self.assertRaises(ValueError):
+            rq.tensor_nbytes([16, 2], rq.GGML_TYPE_Q8_0)
+
+    def test_sample_includes_tail_and_detects_collapse(self):
+        self.src.write_bytes(bytes(8 * 32 * 4) + struct.pack("<32f", *([1e-10] * 32)))
+        q = rq.compute_quality_metrics(self.src, 0, rq.GGML_TYPE_F32, rq.GGML_TYPE_Q8_0, 32, 9, 5)
+        self.assertGreater(q["rmse"], 0)
+        self.assertEqual(q["cos_sim"], 0)
+
+    @unittest.skipUnless(rq.HAS_NUMPY, "numpy optional")
+    def test_zero_scale_valid_in_strict_fp_mode(self):
+        with rq.np.errstate(divide="raise", invalid="raise"):
+            for dst in rq.TARGET_TYPES.values():
+                raw = rq.quantize_chunk(bytes(4 * 256), rq.GGML_TYPE_F32, dst, 1, 256)
+                self.assertEqual(set(rq.dequantize_bytes(raw, dst)), {0})
+
+    def test_nonfinite_source_rejected(self):
+        with self.assertRaisesRegex(ValueError, "(?i)finite"):
+            rq.quantize_chunk(struct.pack("<32f", *([float("nan")] * 32)), rq.GGML_TYPE_F32, rq.GGML_TYPE_Q8_0, 1, 32)
+
+    def test_target_type_negative_sample_count(self):
+        with self.assertRaises(ValueError):
+            rq.requantize_gguf(self.src, None, dry_run=True, rmse_rows=-1)
+
+    def test_writer_does_not_requantize_sample_rows(self):
+        with self.mock.patch.object(rq, "quantize_chunk", wraps=rq.quantize_chunk) as q:
+            actual = rq.requantize_gguf(self.src, self.out, rmse_rows=5, verify_out=True)
+        self.assertEqual(sum(c.args[3] for c in q.call_args_list), 9)
+        dry = rq.requantize_gguf(self.src, None, dry_run=True, rmse_rows=5)
+        self.assertEqual(actual["quality"], dry["quality"])
+
+    def test_disk_target_and_metadata_verified_before_publication(self):
+        parse = rq.parse_gguf_index
+        self.out.write_bytes(b"previous")
+        for payload in (True, False):
+            def altered(path):
+                idx = parse(path)
+                if path != self.src:
+                    with path.open("r+b") as f:
+                        f.seek(idx.data_start_offset + idx.tensors[0].offset if payload else 0)
+                        byte = f.read(1)
+                        f.seek(-1, os.SEEK_CUR)
+                        f.write(bytes([byte[0] ^ 1]))
+                return idx
+            with self.mock.patch.object(rq, "parse_gguf_index", side_effect=altered), self.assertRaises(RuntimeError):
+                rq.requantize_gguf(self.src, self.out, verify_out=True, force=True, rmse_rows=0)
+            self.assertEqual(self.out.read_bytes(), b"previous")
+
+    def test_competing_writer_not_overwritten_without_force(self):
+        convert = rq.quantize_chunk
+        def publish_first(*args):
+            self.out.write_bytes(b"arrived")
+            return convert(*args)
+        with self.mock.patch.object(rq, "quantize_chunk", side_effect=publish_first), self.assertRaises(FileExistsError):
+            rq.requantize_gguf(self.src, self.out, rmse_rows=0)
+        self.assertEqual(self.out.read_bytes(), b"arrived")
+
+    def test_quant_geometry_and_exact_opaque_non_target_preserved(self):
+        # Give one existing non-target tensor a future opaque type. Its wire
+        # span including trailing alignment must survive a real verified rewrite.
+        buf = bytearray(self.src.read_bytes())
+        key = _pack_string("blk.0.ffn_down.weight")
+        at = buf.index(key) + len(key) + 4 + 16
+        struct.pack_into("<I", buf, at, 123456)
+        self.src.write_bytes(buf)
+        rq.requantize_gguf(self.src, self.out, verify_out=True)
+        src, dst = (rq.parse_gguf_index(p) for p in (self.src, self.out))
+        def raw(p, idx):
+            t = idx.tensors[1]
+            a = idx.data_start_offset + t.offset
+            return p.read_bytes()[a:a+t.n_bytes]
+        self.assertEqual(raw(self.src, src), raw(self.out, dst))
+
+    def test_source_replaced_after_index_is_not_published(self):
+        parse = rq.parse_gguf_index
+        def switch(path):
+            result = parse(path)
+            if path == self.src:
+                repl = self.root / "replacement"
+                repl.write_bytes(path.read_bytes())
+                os.replace(repl, path)
+            return result
+        with self.mock.patch.object(rq, "parse_gguf_index", side_effect=switch), self.assertRaisesRegex(ValueError, "changed"):
+            rq.requantize_gguf(self.src, self.out, rmse_rows=0)
+        self.assertFalse(self.out.exists())
+
+    def test_forced_output_retains_file_permission(self):
+        self.out.touch(mode=0o640)
+        self.out.chmod(0o640)
+        rq.requantize_gguf(self.src, self.out, rmse_rows=0, force=True)
+        self.assertEqual(self.out.stat().st_mode & 0o777, 0o640)
+
+
 if __name__ == "__main__":
     unittest.main()

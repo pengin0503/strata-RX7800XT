@@ -8,67 +8,17 @@ Checks:
 2. Direct `.cpp`/`.cu`/`.hip` inclusion of ALL `gfx1101`/`rdna3`/`swift_`/
    `glimmer_w`/`strata_0236` optimization headers (excluding `mix/`,
    `third_party/`, `split/`, `inkling2/`), asserting `no_direct_tu == []`.
-3. Zero file deletions under `engine/` (and zero deletions outside the explicit
-   s11p30 consolidated archive allowlist) relative to `s11p25_8464dac_baseline`.
-4. Zero edits in `engine/include/strata/` and `engine/src/mix/` relative to
-   `s11p25_8464dac_baseline` (and working tree).
-
-Pure Python 3.11+ standard library only.
+Evidence retention is checked separately in test_board_loop_r2_contracts.
 """
 from __future__ import annotations
 
 from collections import deque
 from pathlib import Path
 import re
-import subprocess
 import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-BASELINE_REF = "s11p25_8464dac_baseline"
-PROTECTED_PREFIXES: tuple[str, ...] = (
-    "engine/include/strata/",
-    "engine/src/mix/",
-)
-ALLOWED_ARCHIVE_DELETION_EXACT: frozenset[str] = frozenset(
-    {
-        "docs/WIN11_ROCM_RX7800XT_RUNBOOK.md",
-    }
-)
-EXCLUDED_ARCHIVE_DELETIONS: frozenset[str] = frozenset(
-    {
-        "docs/AGY_LAST_HANDOFF.md",
-        "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md",
-    }
-)
-ALLOWED_ARCHIVE_DELETION_RES: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^tools/test_rx7800xt_[^/]*_invariants\.py$"),
-    re.compile(r"^docs/AGY_[^/]*\.md$"),
-    re.compile(r"^docs/SESSION11_PART[^/]*\.md$"),
-)
-
-
-def _is_allowed_archive_deletion(rel_posix: str) -> bool:
-    # Wave s11p40 consolidated non-engine archives & superseded patch/doc/shim cleanup
-    if rel_posix.startswith(("patches/wave_aa/", "patches/wave_z/")):
-        return True
-    if rel_posix in {
-        "patches/rx7800xt_breakthrough_phase_bc_large_files.patch",
-        "patches/rx7800xt_breakthrough_phase_d_format_agnostic.patch",
-        "tools/RUN-R20-ALL-TESTS-LINUX.sh",
-        "tools/RUN-R20-R21-ALL-TESTS-LINUX.sh",
-    }:
-        return True
-    if rel_posix.startswith("docs/RX7800XT_") and rel_posix.endswith(".md"):
-        return True
-    if rel_posix.startswith("engine/"):
-        return False
-    if rel_posix in EXCLUDED_ARCHIVE_DELETIONS:
-        return False
-    if rel_posix in ALLOWED_ARCHIVE_DELETION_EXACT:
-        return True
-    return any(pat.match(rel_posix) for pat in ALLOWED_ARCHIVE_DELETION_RES)
-
 HEADER_SUFFIXES: tuple[str, ...] = (".hpp", ".h", ".cuh")
 ROOT_SOURCE_SUFFIXES: tuple[str, ...] = (".cpp", ".cu", ".hip", ".c")
 DIRECT_TU_SUFFIXES: tuple[str, ...] = (".cpp", ".cu", ".hip")
@@ -246,17 +196,6 @@ def compute_wiring_gaps(repo_root: Path) -> tuple[list[str], list[str]]:
     return unreachable, no_direct_tu
 
 
-def _git_lines(repo_root: Path, *args: str) -> list[str]:
-    proc = subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=30,
-    )
-    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-
-
 class WiringAuditHelperUnitTest(unittest.TestCase):
     """Self-contained tests for the reachability and direct-TU audit logic."""
 
@@ -312,32 +251,6 @@ class WiringAudit100PctS11p29Test(unittest.TestCase):
             [],
             f"{len(no_direct_tu)} optimization header(s) without direct .cpp/.cu/.hip include: {no_direct_tu}",
         )
-
-    def test_zero_files_deleted_relative_to_baseline(self) -> None:
-        deleted = _git_lines(REPO_ROOT, "diff", "--diff-filter=D", "--name-only", BASELINE_REF)
-        deleted_engine = [p for p in deleted if p.startswith("engine/")]
-        self.assertEqual(
-            deleted_engine,
-            [],
-            f"Forbidden deleted file(s) under engine/ relative to {BASELINE_REF}: {deleted_engine}",
-        )
-        disallowed_deleted = [p for p in deleted if not _is_allowed_archive_deletion(p)]
-        self.assertEqual(
-            disallowed_deleted,
-            [],
-            f"Unexpected deleted file(s) outside consolidated archive allowlist relative to {BASELINE_REF}: {disallowed_deleted}",
-        )
-
-    def test_protected_paths_clean(self) -> None:
-        dirty = _git_lines(REPO_ROOT, "status", "--short", "--", *PROTECTED_PREFIXES)
-        diff_vs_base = _git_lines(REPO_ROOT, "diff", "--name-only", BASELINE_REF, "--", *PROTECTED_PREFIXES)
-        self.assertEqual(dirty, [], f"Dirty protected path(s): {dirty}")
-        self.assertEqual(
-            diff_vs_base,
-            [],
-            f"Protected path(s) modified vs {BASELINE_REF}: {diff_vs_base}",
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

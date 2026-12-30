@@ -2272,6 +2272,9 @@ void test_kfd_http_server_loopback_and_prefix_reuse() {
                       int32_t /*max_tokens*/,
                       const std::function<bool(std::string_view)>& on_delta,
                       strata::glimmer::serve_sse::StreamMetrics& metrics) -> std::string {
+        const auto& probe = is_chat && !messages.empty() ? messages.front().second : raw_prompt;
+        if (probe == "context-probe") return "context_length_exceeded";
+        if (probe == "backend-probe") return "error";
         // Deterministic byte-level token IDs so Turn 2 strictly extends Turn 1!
         std::vector<int32_t> ids;
         ids.push_back(200000);
@@ -2400,9 +2403,25 @@ void test_kfd_http_server_loopback_and_prefix_reuse() {
         KFD_CHECK(r.find("data: [DONE]") != std::string::npos);
     }
 
+    // Backend failures must not become successful completions or usage records.
+    for (bool chat : {false, true}) for (bool stream : {false, true})
+        for (std::string probe : {"context-probe", "backend-probe"}) {
+            const std::string payload = chat
+                ? R"("messages":[{"role":"user","content":")" + probe + R"("}])"
+                : R"("prompt":")" + probe + R"(")";
+            const std::string body = "{"+payload+",\"stream\":"+(stream?"true":"false")+"}";
+            const auto res = http_exchange(port, std::string("POST /v1/") + (chat?"chat/completions":"completions") +
+                " HTTP/1.1\r\nHost: localhost\r\nContent-Length: "+std::to_string(body.size())+"\r\n\r\n"+body);
+            KFD_CHECK(res.find(probe=="context-probe"?"context_length_exceeded":"generation_failed") != res.npos);
+            KFD_CHECK(res.find("completion_tokens") == res.npos && res.find("[DONE]") == res.npos);
+            if (!stream) KFD_CHECK(res.find(probe=="context-probe"?"400 Bad Request":"500 Internal Server Error")!=res.npos);
+        }
     stop.store(true, std::memory_order_release);
     server_thr.join();
+    static_assert(!std::is_copy_constructible_v<http_serve::KfdHttpServer>);
+    KFD_CHECK((::fcntl(srv.listen_fd(), F_GETFD) & FD_CLOEXEC) != 0);
     srv.close_listener();
+    KFD_CHECK(srv.bound_port() == 0);
 }
 
 // #11341 / #11286: multi-conversation LRU host-RAM (GTT) parking policy (offline, no GPU, no socket).
@@ -2460,6 +2479,54 @@ void test_kfd_chat_park_multi_slot_lru() {
     KFD_CHECK(a3_reuse.reuse_len == 8193 && std::string_view(a3_reuse.reason) == "parked_chat");
     KFD_CHECK(restores == 3 && parked.stats().hits == 3 && parked.slot_count() == 2);
 
+    // Production configuration, default slot count and real four-argument
+    // transfer contract. The single-slot path must not receive capacity zero.
+    {
+        ParkedChat policy;
+        KFD_CHECK(policy.configure(3, 25000, 10000, bytes_of) == 25000);
+        KFD_CHECK(policy.configure(2, UINT64_MAX, UINT64_MAX, bytes_of) == UINT64_MAX);
+        KFD_CHECK(policy.configure(*chat_park_slots(nullptr), 30000, 10000, bytes_of) == 10000);
+        LiveSwaReuse::Cache c;
+        LiveSwaReuse r{2560, 2048, 2304};
+        c.record_turn_completion(a,{},0,0);
+        r.record(c,0,a.size(),a.size());
+        auto d = r.plan(c,side);
+        size_t seen=0;
+        KFD_CHECK(policy.prepare(c,r,side,d,[&](bool restore,size_t n,uint64_t off,uint64_t cap) {
+            KFD_CHECK(!restore && n==8192 && off==0 && cap==10000); ++seen;
+            return bytes_of(n)<=cap ? ParkTransfer::done : ParkTransfer::skip;
+        }));
+        KFD_CHECK(seen==1);
+    }
+    // Repeat the same resident image: the prior 4-Ki token snapshot is valid,
+    // so do not copy it again. An errored reservation must also be reusable.
+    {
+        LiveSwaReuse::Cache c;
+        LiveSwaReuse r{2560, 2048, 2304};
+        ParkedChat p;
+        p.set_slots(4, 16, [](size_t n){return n > 4096 ? 5u : 4u;});
+        size_t writes = 0, reads = 0;
+        bool simulate_error = true;
+        auto copy_slot = [&](bool restore, size_t, uint64_t off, uint64_t n) {
+            KFD_CHECK(off+n <= 16);
+            if (simulate_error) { simulate_error = false; return ParkTransfer::error; }
+            ++(restore ? reads : writes);
+            return ParkTransfer::done;
+        };
+        const auto save = [&](const auto& ids) {
+            c.record_turn_completion(ids, {}, 0, 0);
+            r.record(c, 0, ids.size(), ids.size());
+            auto d = r.plan(c, side);
+            return p.prepare(c, r, side, d, copy_slot);
+        };
+        auto c_ids = make_conv(4096,200), a_ids = make_conv(4096,300), d_ids = make_conv(4097,400);
+        KFD_CHECK(!save(a_ids) && p.slot_count()==0);
+        KFD_CHECK(save(a_ids) && save(b) && save(c_ids) && writes==3);
+        KFD_CHECK(save(a_ids) && writes==3);  // promotes A, B (middle span) now LRU
+        KFD_CHECK(save(d_ids) && writes==4 && !reads); // fragmented 4 + 4 requires coalescing
+        KFD_CHECK(p.stats().evictions==2 && p.slot_count()==2);
+        KFD_CHECK(save(a_ids) && writes==4);  // A survived
+    }
     // LRU byte-budget eviction: only the oldest conversation is dropped when the budget cannot fit both.
     {
         LiveSwaReuse::Cache c2;
@@ -2511,6 +2578,15 @@ void test_batch_jsonl_contract() {
     http_serve::BatchPromptItem bad{};
     KFD_CHECK(!http_serve::parse_batch_prompt_jsonl_line("{\"id\":\"missing_prompt\"}", bad));
 
+    for (auto malformed : {R"({"id":7,"prompt":"a"})", R"({"prompt":"a","chat":"false"})",
+                           R"({"prompt":"a","chat":null})"})
+        KFD_CHECK(!http_serve::parse_batch_prompt_jsonl_line(malformed, bad));
+    for (bool linear : {false, true}) for (int n=1;n<=40;++n) for(int req=1;req<=40;++req) {
+        const int got=serve_generation_limit(static_cast<size_t>(n),32,req,linear);
+        int want=0;
+        for(int k=1;k<=req;++k) if(n+k-1+(linear && k>1 ? 15:0)<=32) want=k;
+        KFD_CHECK(got==want);
+    }
     // BOS, chat formatting and decode allowance all affect the bound.
     int encodes = 0;
     const auto encode = [&](const http_serve::BatchPromptItem& request,
@@ -2520,7 +2596,7 @@ void test_batch_jsonl_contract() {
         return request.prompt != "fail";
     };
     const std::string cases =
-        R"({"prompt":"abcdef","chat":true,"max_tokens":1})" "\n\n"
+        R"({"prompt":"abcdef","chat":true,"max_tokens":1})" "\r\n \t\r\n"
         R"({"id":"b","prompt":"z","max_tokens":16})" "\n";
     for (bool linear : {false, true}) {
         for (size_t cache_bytes : {0u, 8192u}) {
@@ -4897,7 +4973,7 @@ void test_tokenizer_llama4_jit_split_parity() {
         "a/b /c// d\r\ne\n\n f  g\t\th",
         "«»—…“quoted” (paren) [brackets] {braces}!?.,;:",
         "e\u0301 A\u0308 \uAC00 \u0645\u0631\u062D\u0628\u0627",
-        std::string("x", 257) + "🌟" + std::string("y", 129),
+        std::string(257, 'x') + "🌟" + std::string(129, 'y'),
     };
     for (const auto& sample : samples) {
         std::vector<std::string_view> want;
@@ -4954,7 +5030,7 @@ void test_tokenizer_fast_encode_parity() {
         "日本語 don't mixed",
         "e\u0301 A\u0308 \uAC00",
         "Привет мир",
-        std::string("l", 300) + " hello " + std::string("l", 130),
+        std::string(300, 'l') + " hello " + std::string(130, 'l'),
         std::string(64, 'l'),
         std::string(65, 'l'),
     };
@@ -5343,6 +5419,11 @@ void test_port35_system_prefix_checkpoint() {
     KFD_CHECK(r.draft_rows == static_cast<int32_t>(P) - need_start);
     KFD_CHECK(r.draft_first_after == need_start);
 
+    auto displaced = cache;
+    displaced.cached_tokens[P/2] ^= 1;
+    auto mismatched = displaced.plan_reuse(prompt, 0u);
+    SwaCheckpointRestore rejected{};
+    KFD_CHECK(!ckpt.plan_restore(mismatched,live,displaced,prompt,rejected).hit && !rejected.hit);
     // Long suffix fills the whole draft window after P: no saved draft rows needed.
     std::vector<int32_t> long_prompt = sys;
     for (int32_t i = 0; i < draft_win + 100; ++i) long_prompt.push_back(8000 + i);
@@ -6542,6 +6623,17 @@ void test_sdma_staging_gap_fill() {
 } // namespace
 
 int main() {
+    {
+        strata::kfd::VaFreeList f;
+        for(unsigned i=0;i<64;++i) f.add(100+4*i,1);
+        f.add(101,3);                         // boundary bridge with no spare slot
+        KFD_CHECK(f.size()==63 && f.allocate(5,1)==100u);
+        strata::kfd::VaArenaPartition v{UINT64_MAX-3,8,4};
+        KFD_CHECK(!v.bump_alloc(1,1));
+        strata::kfd::VaArenaPartition w{64,32,0};
+        KFD_CHECK(!w.bump_alloc(0,1) && !w.bump_alloc(1,3) && w.cursor==0);
+    }
+
     test_swa_2048_wrap_boundaries();
     test_repack_tiles();
     test_suffix_frontier();

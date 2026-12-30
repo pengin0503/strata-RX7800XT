@@ -201,7 +201,8 @@ class TestRx7800XtFastBuildLoop(unittest.TestCase):
                 build_tests=False,
                 extra_cmake_args=[],
             )
-            self.assertFalse(any("COMPILER_LAUNCHER" in arg for arg in cfg_unverified))
+            self.assertEqual([arg for arg in cfg_unverified if "COMPILER_LAUNCHER" in arg],
+                             [f"-DCMAKE_{lang}_COMPILER_LAUNCHER=" for lang in ("C", "CXX", "HIP")])
 
             bld = timer.build_compile_command(
                 build_dir=tmp_path / "b",
@@ -608,7 +609,8 @@ class TestRx7800XtFastBuildLoop(unittest.TestCase):
         self.assertNotIn("HSA_OVERRIDE_GFX_VERSION", env)
         self.assertNotIn("GPU_MAX_HW_QUEUES", env)
         self.assertNotIn("CCACHE_EXTRAFILES", env)
-        self.assertEqual(env["CCACHE_COMPILERCHECK"], f"string:{rep_a.fingerprint_sha256}")
+        self.assertEqual(env["CCACHE_COMPILERCHECK"], "content")
+        self.assertIn(rep_a.fingerprint_sha256, env["CCACHE_NAMESPACE"])
 
     def test_adversarial_failed_build_invalidates_stale_handoff_meta(self) -> None:
         with tempfile.TemporaryDirectory() as td:

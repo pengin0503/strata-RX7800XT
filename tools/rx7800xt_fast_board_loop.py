@@ -41,6 +41,8 @@ import re
 import os
 from pathlib import Path
 import shlex
+import signal
+import tempfile
 import statistics
 import subprocess
 import sys
@@ -101,6 +103,7 @@ FORBIDDEN_PROFILER_ENV_KEYS = FORBIDDEN_PROFILER_ENV_VARS
 HAZARDOUS_ENV_KEYS = (
     "HSA_OVERRIDE_GFX_VERSION",
     "GPU_MAX_HW_QUEUES",
+    "STRATA_DRIVE_TEMP",
 )
 
 # Student-t critical values (two-tailed 95% CI) for df=1..30
@@ -275,7 +278,6 @@ def probe_git_provenance(repo_root: Path) -> Tuple[str, bool]:
 def probe_rocm_version(rocm_path: str = "/opt/rocm") -> str:
     candidates = [
         Path(rocm_path) / ".info" / "version",
-        Path("/opt/rocm/.info/version"),
     ]
     for path in candidates:
         try:
@@ -291,8 +293,11 @@ def probe_rocm_version(rocm_path: str = "/opt/rocm") -> str:
 def read_gpu_snapshot(drm_root: Path = Path("/sys/class/drm")) -> GpuSnapshot:
     """Delegate AMDGPU busy%/VRAM/GTT snapshot to rx7800xt_telemetry_common."""
     sample = tc.read_gpu_telemetry_sample(drm_root=drm_root, use_rocm_smi_fallback=False)
-    if sample.source == "unavailable":
-        return GpuSnapshot(source="unavailable")
+    required = (sample.gpu_busy_percent, sample.vram_total_mib, sample.vram_used_mib, sample.vram_free_mib)
+    if (sample.source == "unavailable" or any(x is None or not math.isfinite(x) or x < 0 for x in required)
+            or sample.gpu_busy_percent > 100 or sample.vram_total_mib <= 0
+            or max(sample.vram_used_mib, sample.vram_free_mib) > sample.vram_total_mib):
+        return GpuSnapshot(source="unavailable", vram_total_mib=0., vram_used_mib=0., vram_free_mib=0.)
     return GpuSnapshot(
         gpu_busy_pct=sample.gpu_busy_percent if sample.gpu_busy_percent is not None else 0.0,
         vram_total_mib=sample.vram_total_mib if sample.vram_total_mib is not None else 0.0,
@@ -672,7 +677,15 @@ class SubprocessRunner(BaseRunner):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            start_new_session=True,
         )
+
+        def kill_owned_group() -> None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
         try:
             if self._live_telemetry:
                 sampler = tc.BackgroundTelemetrySampler(
@@ -688,7 +701,7 @@ class SubprocessRunner(BaseRunner):
                 stdout, stderr = proc.communicate(timeout=self._timeout_s)
                 returncode = proc.returncode if proc.returncode is not None else 0
             except subprocess.TimeoutExpired:
-                proc.kill()
+                kill_owned_group()
                 try:
                     out_tail, err_tail = proc.communicate(timeout=5.0)
                 except subprocess.TimeoutExpired:
@@ -700,7 +713,7 @@ class SubprocessRunner(BaseRunner):
         finally:
             try:
                 if proc.poll() is None:
-                    proc.kill()
+                    kill_owned_group()
                     try:
                         proc.wait(timeout=5.0)
                     except subprocess.TimeoutExpired:
@@ -724,7 +737,7 @@ class SubprocessRunner(BaseRunner):
             gpu_busy_mean = live_summary.gpu_busy_mean_pct
             gpu_busy_p95 = live_summary.gpu_busy_p95_pct
             gpu_busy_max = live_summary.gpu_busy_max_pct
-            vram_peak = parsed["peak_vram_mib"] if parsed["peak_vram_mib"] > 0 else live_summary.vram_peak_mib
+            vram_peak = max(parsed["peak_vram_mib"], live_summary.vram_peak_mib)
             free_vram = parsed["free_vram_mib"] if parsed["free_vram_mib"] != 0 else live_summary.vram_min_free_mib
             gpu_busy_scalar = gpu_busy_mean
         else:
@@ -732,7 +745,7 @@ class SubprocessRunner(BaseRunner):
             gpu_busy_mean = gpu_post.gpu_busy_pct
             gpu_busy_p95 = gpu_post.gpu_busy_pct
             gpu_busy_max = gpu_post.gpu_busy_pct
-            vram_peak = parsed["peak_vram_mib"] if parsed["peak_vram_mib"] > 0 else gpu_post.vram_used_mib
+            vram_peak = max(parsed["peak_vram_mib"], gpu_post.vram_used_mib)
             free_vram = parsed["free_vram_mib"] if parsed["free_vram_mib"] != 0 else gpu_post.vram_free_mib
             gpu_busy_scalar = gpu_post.gpu_busy_pct
 
@@ -1051,6 +1064,11 @@ def _build_arm_cmd(
 
 
 def _build_clean_env(base_os_env: Dict[str, str], overrides: Dict[str, str], vram_cap_mib: int) -> Dict[str, str]:
+    forbidden = set(overrides).intersection(HAZARDOUS_ENV_KEYS)
+    if overrides.get("STRATA_HIP_SAFE_CAP_MIB", str(vram_cap_mib)) != str(vram_cap_mib):
+        forbidden.add("STRATA_HIP_SAFE_CAP_MIB")
+    if forbidden:
+        raise PreflightError(f"arm may not override board safety controls: {', '.join(sorted(forbidden))}")
     env = {k: v for k, v in base_os_env.items() if k not in HAZARDOUS_ENV_KEYS}
     env["STRATA_HIP_SAFE_CAP_MIB"] = str(vram_cap_mib)
     env.update(overrides)
@@ -1167,6 +1185,17 @@ def run_board_loop(
     if cfg.rounds < 1:
         raise ValueError(f"--rounds must be >= 1 (got {cfg.rounds})")
 
+    for name, value, lo, hi in (
+        ("max-idle-gpu-pct", cfg.max_idle_gpu_pct, 0, 100),
+        ("min-vram-free-mib", cfg.min_vram_free_mib, 0, math.inf),
+        ("kld-max", cfg.kld_max, 0, math.inf),
+        ("telemetry-interval-s", cfg.telemetry_interval_s, 0, math.inf),
+    ):
+        if not math.isfinite(value) or not lo <= value <= hi or (name == "telemetry-interval-s" and not value):
+            raise PreflightError(f"invalid --{name}: {value}")
+    if cfg.profile_stage and not cfg.profiler_cmd:
+        raise PreflightError("--profile-stage requires a profiler command")
+
     native = not cfg.mock_runner
     prompt_tokens: List[int] = []
     prompt_sha: Optional[str] = None
@@ -1207,10 +1236,10 @@ def run_board_loop(
     t_pre0 = time.monotonic()
 
     # Strictly forbid profiler flags/env in timing runs BEFORE anything else.
-    validate_no_profiler_in_timing(
-        [cfg.base_flags, cfg.cand_flags, cfg.extra_args],
-        {**active_os_env, **cfg.base_env, **cfg.cand_env},
-    )
+    base_env = _build_clean_env(active_os_env, cfg.base_env, cfg.vram_cap_mib)
+    cand_env = _build_clean_env(active_os_env, cfg.cand_env, cfg.vram_cap_mib)
+    for flags, env in ((cfg.base_flags, base_env), (cfg.cand_flags, cand_env)):
+        validate_no_profiler_in_timing([flags, cfg.extra_args], env)
 
     git_commit, git_dirty = probe_git_provenance(cfg.repo_root)
     rocm_version = probe_rocm_version(cfg.rocm_path)
@@ -1324,6 +1353,20 @@ def run_board_loop(
     if preflight_errors:
         raise PreflightError("; ".join(preflight_errors))
 
+    # Reserve the report destination before taking board time. Independent
+    # invocations in the same second must never overwrite one another.
+    try:
+        if cfg.out_dir:
+            out_dir = Path(cfg.out_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            root = cfg.repo_root / "bench-results" / "fast_board_loop"
+            root.mkdir(parents=True, exist_ok=True)
+            prefix = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ-")
+            out_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
+    except OSError as exc:
+        raise PreflightError(f"cannot prepare board report directory: {exc}") from exc
+
     # Select runner
     if runner is None:
         if cfg.mock_runner:
@@ -1345,6 +1388,7 @@ def run_board_loop(
 
     early_stop_reason: Optional[str] = None
     smoke_result: Optional[RunExecutionResult] = None
+    ab_attempts: List[RunExecutionResult] = []
     arm_a_results: List[RunExecutionResult] = []
     arm_b_results: List[RunExecutionResult] = []
     qualify_results: List[RunExecutionResult] = []
@@ -1352,9 +1396,6 @@ def run_board_loop(
     profile_result: Optional[RunExecutionResult] = None
     qualify_checklist: Dict[str, Any] = {}
     dry_run_plan: List[Dict[str, Any]] = []
-
-    base_env = _build_clean_env(active_os_env, cfg.base_env, cfg.vram_cap_mib)
-    cand_env = _build_clean_env(active_os_env, cfg.cand_env, cfg.vram_cap_mib)
 
     # ------------------------------------------------------------------
     # Dry-run plan generation (no GPU execution)
@@ -1437,6 +1478,7 @@ def run_board_loop(
                         env=env,
                         is_timed=True,
                     )
+                    ab_attempts.append(res)
                     ab_cold_accum += res.cold_load_warmup_s
                     gpu_active_s += res.wall_s
                     reason = evaluate_early_stop(
@@ -1471,6 +1513,7 @@ def run_board_loop(
             ab_s = max(0.0, ab_wall - ab_cold_accum)
             if early_stop_reason is None and arm_a_results and arm_b_results:
                 ab_summary = compute_paired_ab_summary(arm_a_results, arm_b_results)
+                ab_summary["schedule_order"] = [r.label for r in ab_attempts]
 
         # --------------------------------------------------------------
         # Full Qualification Checklist (--mode qualify ONLY)
@@ -1576,11 +1619,18 @@ def run_board_loop(
     t_rep0 = time.monotonic()
     swap_end = swap_probe()
 
+    if not cfg.dry_run and not cfg.allow_swap_for_debug and not early_stop_reason and (
+        swap_end.swap_used_kb > 0 or swap_end.pswpin != swap_pre.pswpin or swap_end.pswpout != swap_pre.pswpout
+    ):
+        early_stop_reason = "swap_activity_across_board_loop"
     if cfg.dry_run:
         status = "DRY_RUN"
         release_gate_eligible = False
     elif early_stop_reason is not None:
         status = "EARLY_STOP"
+        release_gate_eligible = False
+    elif profile_result is not None and profile_result.returncode:
+        status = "PROFILE_FAIL"
         release_gate_eligible = False
     elif cfg.mode == "qualify":
         all_gates_ok = bool(qualify_checklist) and all(
@@ -1612,8 +1662,7 @@ def run_board_loop(
 
     executed_timed_runs: List[RunExecutionResult] = (
         ([smoke_result] if smoke_result is not None else [])
-        + arm_a_results
-        + arm_b_results
+        + ab_attempts
         + qualify_results
     )
     hw_telemetry, inf_telemetry = _aggregate_run_telemetry(
@@ -1653,6 +1702,9 @@ def run_board_loop(
         },
         "smoke": asdict(smoke_result) if smoke_result is not None else None,
         "ab": ab_summary,
+        "ab_attempts": [{"label": r.label, "arm": r.arm, "returncode": r.returncode,
+                         "wall_s": r.wall_s, "command": r.command,
+                         "stderr_tail": r.stderr[-2048:] if r.returncode else ""} for r in ab_attempts],
         "release_gate_checklist": qualify_checklist if cfg.mode == "qualify" else None,
         "profile": {
             "executed": profile_result is not None,
@@ -1676,11 +1728,6 @@ def run_board_loop(
         "loop_comparison": loop_comparison,
     }
 
-    out_dir = Path(cfg.out_dir) if cfg.out_dir else (
-        cfg.repo_root / "bench-results" / "fast_board_loop"
-        / _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    )
-    out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / "fast_board_loop_report.json"
     md_path = out_dir / "fast_board_loop_report.md"
 
@@ -1923,7 +1970,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"release_gate_eligible={report['release_gate_eligible']} "
         f"report={report['artifacts']['json']}"
     )
-    if report["status"] in ("EARLY_STOP", "QUALIFY_FAIL"):
+    if report["status"] in ("EARLY_STOP", "QUALIFY_FAIL", "PROFILE_FAIL"):
         return 1
     return 0
 

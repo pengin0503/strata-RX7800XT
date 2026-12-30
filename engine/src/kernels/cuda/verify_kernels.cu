@@ -1188,7 +1188,7 @@ void route_marginal_stats(const int32_t* ids, int n, int k, unsigned long long* 
 
 #if defined(__HIP_PLATFORM_AMD__)
 // Track 4: Real runtime callsite hooks into gfx1101_cuh_prefill_gdp_swiglu_bridge.hpp
-// (verify expert deduplication plan + fused GDP T=1..8 Wave32 dispatch).
+// (verify expert deduplication plan). GDP is a separate bridge primitive.
 bool gfx1101_build_verify_dedup_plan(const int32_t* expert_ids, int n_tokens, int k_per_token,
                                      strata::gfx1101::cuh_bridge_a::VerifyExpertDedupPlan& out_plan) noexcept {
     return strata::gfx1101::cuh_bridge_a::build_verify_expert_dedup_plan(

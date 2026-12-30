@@ -392,6 +392,14 @@ private:
 // Stream one OpenAI SSE response (chat or text). Shared between the chat and
 // completion endpoints; with async_sse=false it keeps the original synchronous
 // send path byte-for-byte.
+inline std::string_view generation_error_json(std::string_view finish) {
+    if (finish == "context_length_exceeded")
+        return R"({"error":{"message":"Prompt exceeds context capacity","code":"context_length_exceeded"}})";
+    if (finish == "error")
+        return R"({"error":{"message":"Native generation failed","code":"generation_failed"}})";
+    return {};
+}
+
 template <typename GenerateFn>
 std::string stream_sse_response(
         int cfd, std::string_view cid, std::string_view model,
@@ -469,6 +477,11 @@ std::string stream_sse_response(
             return !step.stopped;
         }, metrics);
         if (writer && !writer->ok()) client_ok = false;
+        if (auto error = generation_error_json(finish); !error.empty()) {
+            if (client_ok) (void)send_sse(std::string("data: ") + std::string(error) + "\n\n");
+            if (writer) writer->close();
+            return finish;
+        }
         if (stop_matcher.stopped()) {
             finish = "stop";
         } else if (client_ok) {
@@ -577,11 +590,14 @@ struct ServerCallbacks {
 
 class KfdHttpServer {
 public:
+    KfdHttpServer() = default;
+    KfdHttpServer(const KfdHttpServer&) = delete;
+    KfdHttpServer& operator=(const KfdHttpServer&) = delete;
     ~KfdHttpServer() { close_listener(); }
 
     bool bind_and_listen(const std::string& host, uint16_t port, std::string* err = nullptr) {
         close_listener();
-        listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        listen_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (listen_fd_ < 0) {
             if (err) *err = "socket() failed";
             return false;
@@ -625,6 +641,7 @@ public:
             ::close(listen_fd_);
             listen_fd_ = -1;
         }
+        bound_port_ = 0;
     }
 
     // Serve at most one incoming connection if ready within poll_timeout_ms.
@@ -817,6 +834,11 @@ private:
                           },
                           metrics)
                     : "error";
+                if (auto error = generation_error_json(finish); !error.empty()) {
+                    if (finish == "context_length_exceeded") send_json(cfd, 400, "Bad Request", error);
+                    else send_json(cfd, 500, "Internal Server Error", error);
+                    return;
+                }
                 if (stop_matcher.stopped()) {
                     finish = "stop";
                 } else {
@@ -873,6 +895,11 @@ private:
                           },
                           metrics)
                     : "error";
+                if (auto error = generation_error_json(finish); !error.empty()) {
+                    if (finish == "context_length_exceeded") send_json(cfd, 400, "Bad Request", error);
+                    else send_json(cfd, 500, "Internal Server Error", error);
+                    return;
+                }
                 if (stop_matcher.stopped()) finish = "stop";
                 else full_text += stop_matcher.flush();
                 send_json(cfd, 200, "OK", format_text_completion_json(
@@ -914,8 +941,9 @@ inline bool parse_batch_prompt_jsonl_line(std::string_view line, BatchPromptItem
     out = BatchPromptItem{};
     std::string_view prompt, id, chat, limit;
     if (!openai::read_request(line, {{"prompt", prompt}, {"id", id}, {"chat", chat}, {"max_tokens", limit}})) return false;
-    if (id.starts_with('"') && !openai::read_string(id, out.id)) return false;
-    if (!chat.empty()) out.chat = chat == "true";
+    if (!id.empty() && !openai::read_string(id, out.id)) return false;
+    if (!chat.empty() && chat != "true" && chat != "false") return false;
+    out.chat = chat == "true";
     return openai::read_string(prompt, out.prompt) && openai::read_limit(limit, out.max_tokens);
 }
 

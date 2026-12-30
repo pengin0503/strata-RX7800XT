@@ -16,6 +16,15 @@ namespace strata::kfd {
 
 // JSONL requests reuse the same KV space, starting at position zero each time.
 // The encoder must include the chat template and BOS, exactly as in generation.
+constexpr int32_t serve_generation_limit(size_t prompt, size_t context, int32_t requested,
+                                         bool linear) noexcept {
+    if (!prompt || prompt > context || requested <= 0) return 0;
+    const size_t free = context - prompt, reserve = linear ? 15u : 0u;
+    // The first output comes from prefill even if no decode position fits.
+    const size_t extra = std::min(static_cast<size_t>(requested - 1), free > reserve ? free - reserve : 0);
+    return static_cast<int32_t>(extra) + 1;
+}
+
 class BatchInput {
 public:
     struct Item {
@@ -90,16 +99,15 @@ private:
 
     bool read(Item& item, std::string& error) {
         error.clear();
-        std::string line;
-        while (std::getline(input_, line)) {
+        while (std::getline(input_, line_buffer_)) {
             ++line_;
-            if (line.empty()) continue;
+            if (line_buffer_.find_first_not_of(" \t\r") == std::string::npos) continue;
             http_serve::BatchPromptItem request;
-            if (!http_serve::parse_batch_prompt_jsonl_line(line, request)) {
+            if (!http_serve::parse_batch_prompt_jsonl_line(line_buffer_, request)) {
                 error = "Invalid JSONL at line " + std::to_string(line_);
                 return false;
             }
-            item = {};
+            item.ids.clear();
             item.id = request.id.empty() ? "case_" + std::to_string(index_) : std::move(request.id);
             item.max_tokens = request.max_tokens;
             item.chat = request.chat;
@@ -118,6 +126,7 @@ private:
         return false;
     }
 
+    std::string line_buffer_;
     std::istream& input_;
     Encoder encode_;
     bool linear_;

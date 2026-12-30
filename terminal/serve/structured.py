@@ -226,12 +226,15 @@ def prepare_format(response_format, messages, with_tools=False):
     if response_format.get("repair_latex_escapes") is True:
         validator = _Repairing(validator)
     messages = [dict(message) for message in messages]
-    if messages and messages[0].get("role") == "system":
-        content = messages[0].get("content") or ""
-        if isinstance(content, list):
-            messages[0]["content"] = content + [{"type": "text", "text": directive}]
-        else:
-            messages[0]["content"] = content + "\n\n" + directive
+    target = None
+    if response_format.get("directive_position") == "end":
+        target = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+    if target is None and messages and messages[0].get("role") == "system":
+        target = messages[0]
+    if target is not None:
+        content = target.get("content") or ""
+        target["content"] = (content + [{"type": "text", "text": directive}] if isinstance(content, list)
+                             else content + "\n\n" + directive)
     else:
         messages.insert(0, {"role": "system", "content": directive})
     return messages, validator

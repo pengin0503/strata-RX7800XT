@@ -42,7 +42,7 @@ interface SecondaryGpuInfo {
   available: boolean;
   name: string;
   totalMib: number;
-  freeMib: number;
+  freeMib: number | null;
 }
 
 interface GlimmerLiveLora {
@@ -416,15 +416,15 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
       } : llama ? {
         backend: 'llama', modelPath: effectiveModelPath, ctx,
       } : {
-        backend: kfd ? 'kfd' : undefined,
+        backend: kfd ? 'kfd' : 'hip',
         compressedKv: useCompression,
         ctx,
         modelPath: effectiveModelPath || st?.assets.baseModel || undefined,
         dflashModelPath: dflash2 ? (dflashModelPath || st?.assets.dflashModel || undefined) : undefined,
-        gpu2,
-        dflash2: dflash2 && Boolean(dflashModelPath),
+        gpu2: kfd ? gpu2 : 'off',
+        dflash2: dflash2 && Boolean(dflashModelPath || st?.assets.dflashModel),
         reasoningGuard,
-        loras,
+        loras: kfd ? [] : loras,
       });
       if (!current()) return;
       if (data.cancelled) {

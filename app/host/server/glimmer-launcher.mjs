@@ -12,42 +12,37 @@ import { createServer } from 'node:net';
 import { createHash, randomUUID } from 'node:crypto';
 import { modelLoadLog } from './model-load-log.mjs';
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
-let cachedSecondaryGpu = { ts: 0, value: null };
+function fileStat(path) {
+  try { const st = statSync(path); return st.isFile() ? st : null; } catch { return null; }
+}
+function executable(path) {
+  if (!fileStat(path)) return false;
+  try { accessSync(path, constants.X_OK); return true; } catch { return false; }
+}
 
+let cachedSecondaryGpu = { ts: 0, value: null };
+let gpuProbe;
 export function probeSecondaryNvidiaGpu() {
-  const now = Date.now();
-  if (now - cachedSecondaryGpu.ts < 15000) return Promise.resolve(cachedSecondaryGpu.value);
-  return new Promise(resolveProbe => {
-    execFile(
-      'nvidia-smi',
-      ['--query-gpu=name,memory.total,memory.free', '--format=csv,noheader,nounits'],
-      { timeout: 1200 },
-      (err, stdout) => {
-        if (err || !stdout) {
-          cachedSecondaryGpu = { ts: Date.now(), value: null };
-          return resolveProbe(null);
-        }
-        const line = stdout.trim().split('\n')[0]?.trim();
-        if (!line) {
-          cachedSecondaryGpu = { ts: Date.now(), value: null };
-          return resolveProbe(null);
-        }
-        const parts = line.split(',').map(s => s.trim());
-        const name = parts[0] || 'NVIDIA GPU';
-        const totalMib = Number.parseFloat(parts[1] || '0');
-        const freeMib = Number.parseFloat(parts[2] || '0');
-        const info = Number.isFinite(totalMib) && totalMib > 0
-          ? { available: true, name, totalMib: Math.round(totalMib), freeMib: Math.round(freeMib) }
+  if (Date.now() - cachedSecondaryGpu.ts < 15000) return Promise.resolve(cachedSecondaryGpu.value);
+  return gpuProbe ??= new Promise(done => {
+    execFile('nvidia-smi', ['--query-gpu=name,memory.total,memory.free', '--format=csv,noheader,nounits'],
+      { timeout: 1200 }, (err, stdout) => {
+        // The launcher uses device 0, not whichever other device has the most VRAM.
+        const parts = !err && stdout?.trim().split('\n', 1)[0].split(',').map(s => s.trim());
+        const mib = raw => /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : null;
+        const totalMib = parts && mib(parts[1]);
+        const freeMib = parts && mib(parts[2]);
+        const value = parts?.length === 3 && parts[0] && totalMib > 0
+          ? { available: true, name: parts[0], totalMib, freeMib: freeMib !== null && freeMib <= totalMib ? freeMib : null }
           : null;
-        cachedSecondaryGpu = { ts: Date.now(), value: info };
-        resolveProbe(info);
-      },
-    );
-  });
+        cachedSecondaryGpu = { ts: Date.now(), value };
+        done(value);
+      });
+  }).finally(() => { gpuProbe = undefined; });
 }
 
 const DEFAULT_HOST = '127.0.0.1';
@@ -79,10 +74,9 @@ export function buildGlimmerLinuxLaunchEnv(
   { platform = process.platform, autoOpt = true } = {},
 ) {
   const env = backendEnvironment(baseEnv);
-  const rocmLibs = '/opt/rocm/lib:/opt/rocm/core-10.2/lib';
-  env.LD_LIBRARY_PATH = env.LD_LIBRARY_PATH ? `${rocmLibs}:${env.LD_LIBRARY_PATH}` : rocmLibs;
-
   if (platform === 'linux') {
+    const libs = ['/opt/rocm/lib', '/opt/rocm/core-10.2/lib'];
+    env.LD_LIBRARY_PATH = [...new Set([...libs, ...(env.LD_LIBRARY_PATH ? env.LD_LIBRARY_PATH.split(':') : [])])].join(':');
     if (autoOpt) {
       for (const [key, value] of Object.entries(RX7800XT_LINUX_GLIMMER_ENV_DEFAULTS)) {
         if (key === 'STRATA_KV_FP8') continue;
@@ -96,12 +90,12 @@ export function buildGlimmerLinuxLaunchEnv(
   return env;
 }
 
-export function findGlimmerBinary(repoRoot) {
+export function findGlimmerBinary(repoRoot, { hipOnly = false } = {}) {
   const envBin = process.env.STRATA_GLIMMER_BIN;
-  if (envBin && existsSync(envBin)) return envBin;
-  if (process.platform === 'linux' && process.env.STRATA_GLIMMER_FORCE_HIP !== '1') {
+  if (envBin && executable(envBin)) return envBin;
+  if (!hipOnly && process.platform === 'linux' && process.env.STRATA_GLIMMER_FORCE_HIP !== '1') {
     const kfdBin = findGlimmerKfdBinary(repoRoot);
-    if (kfdBin && existsSync(kfdBin)) return kfdBin;
+    if (kfdBin && executable(kfdBin)) return kfdBin;
   }
   const candidates = [
     join(repoRoot, 'build-glimmer-ninja', 'strata-glimmer'),
@@ -109,20 +103,20 @@ export function findGlimmerBinary(repoRoot) {
     join(homedir(), 'Strata', 'build-glimmer-ninja', 'strata-glimmer'),
   ];
   for (const p of candidates) {
-    if (existsSync(p)) return p;
+    if (executable(p)) return p;
   }
   return candidates[0];
 }
 
 export function findGlimmerKfdBinary(repoRoot) {
   const envBin = process.env.STRATA_GLIMMER_KFD_BIN;
-  if (envBin && existsSync(envBin)) return envBin;
+  if (envBin && executable(envBin)) return envBin;
   const candidates = [
     join(repoRoot, 'build-kfd-native', 'strata-glimmer-kfd'),
     join(homedir(), 'Strata', 'build-kfd-native', 'strata-glimmer-kfd'),
   ];
   for (const p of candidates) {
-    if (existsSync(p)) return p;
+    if (executable(p)) return p;
   }
   return candidates[0];
 }
@@ -136,7 +130,7 @@ function kfdKernelDir(binary) {
     resolve(build, '..', 'build-kfd-native-hsaco', 'hsaco'),
   ];
   const kernels = ['glimmer_e2e', 'glimmer_dflash2', 'glimmer_attention'];
-  const dir = dirs.find(d => kernels.every(k => existsSync(join(d, k + '_gfx1101.gfx1101.hsaco'))));
+  const dir = dirs.find(d => kernels.every(k => fileStat(join(d, k + '_gfx1101.gfx1101.hsaco'))));
   if (!dir) throw new Error(`KFD kernels missing in ${dirs.join(' or ')}. Build glimmer_hsaco_offline with the runner.`);
   return dir;
 }
@@ -205,116 +199,44 @@ export function discoverGlimmerAssets(modelDir) {
     dflashModels: [],
     loras: [],
   };
-  if (!modelDir || !existsSync(modelDir)) return assets;
-  const preferredBaseCandidates = [
-    join(modelDir, 'KLDQ-v4', 'Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf'),
-    join(modelDir, 'IQ3_XXS', 'Muse-Glimmer-1.5-30B-IQ3_XXS.gguf'),
-  ];
-  for (const candidate of preferredBaseCandidates) {
-    if (existsSync(candidate)) {
-      assets.baseModel = candidate;
-      break;
+  if (!modelDir) return assets;
+  const list = dir => {
+    try { return readdirSync(dir).filter(name => /\.gguf$/i.test(name)).sort(); } catch { return []; }
+  };
+  const rootEntries = list(modelDir);
+  const describe = (dir, name, re) => {
+    const path = join(dir, name);
+    const st = fileStat(path);
+    return st && { name: name.replace(/\.gguf$/i, ''), path, quant: name.match(re)?.[0].toUpperCase() || 'GGUF',
+      sizeGib: Math.round(st.size / 1024 ** 3 * 100) / 100 };
+  };
+  const baseQuant = /IQ\d_[A-Z0-9]+|Q\d_K(?:_[MSL])?|Q8_0|BF16|F16/i;
+  for (const sub of ['KLDQ-v4', 'IQ3_XXS', 'Q4_K_M', '']) {
+    const dir = sub ? join(modelDir, sub) : modelDir;
+    for (const name of sub ? list(dir) : rootEntries) {
+      if (/(?:dflash|lora|mmproj)/i.test(name)) continue;
+      const entry = describe(dir, name, baseQuant);
+      if (entry) assets.baseModels.push(entry);
     }
   }
-  const seenBase = new Set();
-  const scanDirs = [join(modelDir, 'KLDQ-v4'), join(modelDir, 'Q4_K_M'), modelDir];
-  for (const dir of scanDirs) {
-    if (!existsSync(dir)) continue;
-    try {
-      const entries = readdirSync(dir)
-        .filter(e => /\.gguf$/i.test(e) && !/(?:dflash|lora|mmproj)/i.test(e))
-        .sort();
-      for (const entry of entries) {
-        const full = join(dir, entry);
-        if (seenBase.has(full)) continue;
-        seenBase.add(full);
-        let sizeGib = 0;
-        try {
-          sizeGib = Math.round((statSync(full).size / (1024 ** 3)) * 100) / 100;
-        } catch {
-          // ignore stat errors
-        }
-        const quantMatch = entry.match(/(IQ\d_[A-Z0-9]+|Q\d_K(?:_[MSL])?|Q8_0|BF16|F16)/i);
-        assets.baseModels.push({
-          name: entry.replace(/\.gguf$/i, ''),
-          path: full,
-          quant: quantMatch ? quantMatch[1].toUpperCase() : 'GGUF',
-          sizeGib,
-        });
-        if (!assets.baseModel) assets.baseModel = full;
-      }
-    } catch {
-      // ignore read errors
-    }
-  }
-  assets.baseModels.sort((a, b) => {
-    if (a.path === assets.baseModel) return -1;
-    if (b.path === assets.baseModel) return 1;
-    return a.name.localeCompare(b.name);
-  });
-  const dfPreferred = [
-    join(modelDir, 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf'),
-    join(modelDir, 'dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf'),
-  ];
-  const seenDf = new Set();
-  for (const dfCandidate of dfPreferred) {
-    if (existsSync(dfCandidate)) {
-      seenDf.add(dfCandidate);
-      if (!assets.dflashModel) assets.dflashModel = dfCandidate;
-      let sizeGib = 0;
-      try {
-        sizeGib = Math.round((statSync(dfCandidate).size / (1024 ** 3)) * 100) / 100;
-      } catch {
-        // ignore stat errors
-      }
-      const quantMatch = basename(dfCandidate).match(/(Q8_0|Q\d_K(?:_[MSL])?|INT4-Q4_K)/i);
-      assets.dflashModels.push({
-        name: basename(dfCandidate).replace(/\.gguf$/i, ''),
-        path: dfCandidate,
-        quant: quantMatch ? quantMatch[1].toUpperCase() : 'GGUF',
-        sizeGib,
-      });
-    }
-  }
-  try {
-    for (const entry of readdirSync(modelDir).sort()) {
-      if (/dflash/i.test(entry) && /\.gguf$/i.test(entry)) {
-        const full = join(modelDir, entry);
-        if (seenDf.has(full)) continue;
-        seenDf.add(full);
-        if (!assets.dflashModel) assets.dflashModel = full;
-        let sizeGib = 0;
-        try {
-          sizeGib = Math.round((statSync(full).size / (1024 ** 3)) * 100) / 100;
-        } catch {
-          // ignore
-        }
-        const quantMatch = entry.match(/(Q8_0|Q\d_K(?:_[MSL])?|INT4-Q4_K)/i);
-        assets.dflashModels.push({
-          name: entry.replace(/\.gguf$/i, ''),
-          path: full,
-          quant: quantMatch ? quantMatch[1].toUpperCase() : 'GGUF',
-          sizeGib,
-        });
-      }
-    }
-  } catch {
-    // ignore read errors
-  }
+  const preferred = ['KLDQ-v4/Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf',
+    'IQ3_XXS/Muse-Glimmer-1.5-30B-IQ3_XXS.gguf'].map(p => join(modelDir, p));
+  assets.baseModel = preferred.find(p => assets.baseModels.some(m => m.path === p)) || assets.baseModels[0]?.path || '';
+  assets.baseModels.sort((a,b) => Number(b.path === assets.baseModel) - Number(a.path === assets.baseModel) || a.name.localeCompare(b.name));
 
-  try {
-    for (const entry of readdirSync(modelDir)) {
-      if (/lora/i.test(entry) && /\.gguf$/i.test(entry)) {
-        assets.loras.push({
-          name: entry.replace(/\.gguf$/i, ''),
-          path: join(modelDir, entry),
-        });
-      }
+  const dfPreferred = ['dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', 'dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf'];
+  for (const name of rootEntries) {
+    if (/dflash/i.test(name)) {
+      const entry = describe(modelDir, name, /INT4-Q4_K|Q8_0|Q\d_K(?:_[MSL])?/i);
+      if (entry) assets.dflashModels.push(entry);
+    } else if (/lora/i.test(name) && fileStat(join(modelDir, name))) {
+      assets.loras.push({ name: name.replace(/\.gguf$/i, ''), path: join(modelDir, name) });
     }
-  } catch {
-    // ignore read errors
   }
-  assets.loras.sort((a, b) => a.name.localeCompare(b.name));
+  const priority = name => { const i = dfPreferred.indexOf(name + '.gguf'); return i < 0 ? dfPreferred.length : i; };
+  assets.dflashModels.sort((a,b) => priority(a.name) - priority(b.name) || a.name.localeCompare(b.name));
+  assets.dflashModel = assets.dflashModels[0]?.path || '';
+  assets.loras.sort((a,b) => a.name.localeCompare(b.name));
   return assets;
 }
 
@@ -324,7 +246,7 @@ function findLlamaServer() {
   if (process.env.STRATA_LLAMA_SERVER_BIN) return resolve(process.env.STRATA_LLAMA_SERVER_BIN);
   const bins = [join(homedir(), 'llama.cpp/build/bin/llama-server'),
     ...(process.env.PATH || '').split(':').filter(p => p.startsWith('/')).map(p => join(p, 'llama-server'))];
-  return bins.find(p => existsSync(p)) ?? bins[0];
+  return bins.find(executable) ?? bins[0];
 }
 
 function checkPort(port) {
@@ -472,16 +394,26 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     return result;
   }
 
-  async function status() {
+  function status() { return collectStatus(null, null); }
+
+  const pendingStatus = new WeakMap();
+  function sharedStatus(proc, port) {
+    if (!proc || !snapshots.has(proc)) return null;
+    if (!pendingStatus.has(proc)) pendingStatus.set(proc, probeLive(port).finally(() => pendingStatus.delete(proc)));
+    return pendingStatus.get(proc);
+  }
+
+  async function collectStatus(readyProc, readyLive) {
     const binPath = findGlimmerBinary(repoRoot);
     const kfdBinPath = findGlimmerKfdBinary(repoRoot);
+    const nativeKfd = resolve(binPath) === resolve(kfdBinPath) || /strata-glimmer-kfd$/.test(binPath);
     const assets = discoverAssets(findModelDir());
     const port = activeConfig?.port ?? DEFAULT_PORT;
     const proc = child;
     const [response, secondaryGpu] = await Promise.all([
       // Only the startup loop may establish readiness. Polling the UI must
       // not race it, or block behind a cold engine.
-      proc && snapshots.has(proc) ? probeLive(port) : null,
+      proc === readyProc && readyLive ? readyLive : sharedStatus(proc, port),
       probeSecondaryNvidiaGpu(),
     ]);
     const current = proc && child === proc && !proc.killed;
@@ -489,7 +421,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     if (current && fresh) snapshots.set(proc, fresh);
     const live = fresh ?? (current ? snapshots.get(proc) : null) ?? null;
     const recommendedModel = selectPreferredGlimmerModel(assets.baseModels, {
-      secondaryGpu,
+      secondaryGpu: nativeKfd ? secondaryGpu : null,
       gpu2Mode: activeConfig?.gpu2 ?? 'auto',
       fallbackBaseModel: assets.baseModel,
     });
@@ -498,10 +430,10 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       statusPending: Boolean(live && !fresh),
       managedPid: child && !child.killed ? child.pid : null,
       binPath,
-      binExists: existsSync(binPath),
-      binKind: /strata-glimmer-kfd$/.test(binPath) ? 'kfd' : 'hip',
+      binExists: executable(binPath),
+      binKind: nativeKfd ? 'kfd' : 'hip',
       kfdBinPath,
-      kfdBinExists: existsSync(kfdBinPath),
+      kfdBinExists: executable(kfdBinPath),
       port,
       baseUrl: `${baseUrlOf(port)}/v1`,
       assets,
@@ -545,6 +477,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
   }
 
   async function launch(opts, signal) {
+    if (opts.backend != null && !['auto','glimmer','hip','kfd','swift','llama'].includes(opts.backend)) throw new Error('Unknown local model backend.');
     if (opts.backend === 'swift') {
       const swift = swiftLaunch(repoRoot, opts);
       try {
@@ -556,7 +489,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     if (opts.backend === 'llama') {
       const modelPath = resolve(opts.modelPath || '');
       if (!/\.gguf$/i.test(modelPath) || !statSync(modelPath).isFile()) throw new Error('Expected a GGUF file: ' + modelPath);
-      if (!existsSync(llamaBin)) throw new Error('llama-server missing at ' + llamaBin + '. Set STRATA_LLAMA_SERVER_BIN.');
+      if (!executable(llamaBin)) throw new Error('llama-server missing at ' + llamaBin + '. Set STRATA_LLAMA_SERVER_BIN.');
       const ctx = Number.isSafeInteger(opts.ctx) && opts.ctx > 0 ? opts.ctx : 4096;
       const port = Number.isInteger(opts.port) ? opts.port : 8089;
       const alias = 'strata-local-' + createHash('sha256').update(modelPath).digest('hex').slice(0, 20);
@@ -567,18 +500,21 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
         '--ctx-size', String(ctx), '--parallel', '1', '--no-webui', '--no-warmup'];
       return runManaged(signal, llamaBin, args, env, { backend: 'llama', alias, port, ctx, modelPath, dflash2: false });
     }
-    const binPath = opts.backend === 'kfd' ? findGlimmerKfdBinary(repoRoot) : findGlimmerBinary(repoRoot);
-    if (opts.backend === 'kfd' && !existsSync(binPath)) {
+    const binPath = opts.backend === 'kfd' ? findGlimmerKfdBinary(repoRoot) : findGlimmerBinary(repoRoot, { hipOnly: opts.backend === 'hip' });
+    if (opts.backend === 'kfd' && !executable(binPath)) {
       throw new Error('Glimmer KFD が見つかりません。' + binPath);
     }
-    if (!existsSync(binPath)) {
+    if (!executable(binPath)) {
       throw new Error(`strata-glimmer binary not found at ${binPath}. Build with tools/FAST-BUILD-GLIMMER-LINUX.sh.`);
     }
     const assets = discoverAssets(findModelDir());
     const gpu2Mode = opts.gpu2 === 'cuda' || opts.gpu2 === 'off' || opts.gpu2 === 'auto'
       ? opts.gpu2
       : 'auto';
-    const secondaryGpu = gpu2Mode === 'off' ? null : await probeSecondaryNvidiaGpu();
+    const isKfdBin = resolve(binPath) === resolve(findGlimmerKfdBinary(repoRoot)) || /strata-glimmer-kfd$/.test(binPath);
+    if (opts.backend === 'hip' && isKfdBin) throw new Error('Explicit HIP backend resolved to KFD.');
+    if (!isKfdBin && gpu2Mode === 'cuda') throw new Error('CUDA layer split requires the KFD backend.');
+    const secondaryGpu = !isKfdBin || gpu2Mode === 'off' ? null : await probeSecondaryNvidiaGpu();
     let modelPath = opts.modelPath && opts.modelPath !== 'auto' ? opts.modelPath : '';
     if (!modelPath) {
       const preferred = selectPreferredGlimmerModel(assets.baseModels, {
@@ -588,11 +524,10 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       });
       modelPath = preferred.path || assets.baseModel;
     }
-    if (!modelPath || !existsSync(modelPath)) {
+    if (!modelPath || !fileStat(modelPath)) {
       throw new Error(`Muse Glimmer GGUF model not found: ${modelPath || '(unset)'}`);
     }
     const port = Number.isInteger(opts.port) && opts.port > 0 ? opts.port : DEFAULT_PORT;
-    const isKfdBin = /strata-glimmer-kfd$/.test(binPath);
     const defaultCtx = isKfdBin && !secondaryGpu?.available ? 32768 : DEFAULT_CTX;
     const ctx = Number.isSafeInteger(opts.ctx) && opts.ctx > 0 ? opts.ctx : defaultCtx;
     const compressedKv = opts.compressedKv === true;
@@ -614,7 +549,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     const args = ['--serve', '--host', DEFAULT_HOST, '--port', String(port), '--ctx', String(ctx), '--model', modelPath];
     // Only strata-glimmer-kfd parses --no-reasoning-guard / --reasoning-guard-reserve / --gpu2;
     // passing them to strata-glimmer triggers unknown-argument exit in glimmer_main.cpp:672.
-    if (useDflash2 && (!dflashPath || !existsSync(dflashPath))) {
+    if (useDflash2 && (!dflashPath || !fileStat(dflashPath))) {
       throw new Error('DFlash-2 model missing. Select a drafter or disable DFlash-2.');
     }
     if (isKfdBin) {
@@ -632,15 +567,15 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
         if (gpu2Fp32D2h) args.push('--gpu2-fp32-d2h');
       }
     }
-    if (dflashPath && existsSync(dflashPath)) {
+    if (dflashPath) {
       args.push('--dflash-model', dflashPath);
     }
     for (const item of loras) {
       const p = typeof item === 'string' ? item : item?.path;
-      const sc = typeof item === 'object' && Number.isFinite(item?.scale) ? item.scale : 1.0;
-      if (p && existsSync(p)) {
-        args.push('--lora', sc === 1.0 ? p : `${p}:${sc}`);
-      }
+      const sc = typeof item === 'object' && item?.scale !== undefined ? item.scale : 1.0;
+      if (!p || !fileStat(p)) throw new Error('LoRA adapter not found: ' + (p || '(unset)'));
+      if (!Number.isFinite(sc) || sc < 0 || sc > 2) throw new Error('LoRA scale must be between 0 and 2.');
+      args.push('--lora', sc === 1.0 ? p : `${p}:${sc}`);
     }
 
     const env = buildGlimmerLinuxLaunchEnv(process.env, {
@@ -670,7 +605,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       dflash2: useDflash2,
       reasoningGuard: useReasoningGuard,
       reasoningGuardReserve,
-      gpu2: gpu2Mode,
+      gpu2: isKfdBin ? gpu2Mode : 'off',
       ffnSplitNv,
       gpu2Fp32D2h,
       loras: loras.map(l => (typeof l === 'string' ? { path: l, scale: 1.0 } : l)),
@@ -742,7 +677,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
         // a model already made available to other chat windows.
         operation.committed = true;
         ensureProviderRegistered(port, live, ctx);
-        return await status();
+        return await collectStatus(proc, live);
       }
       await new Promise(r => setTimeout(r, 250));
     }
@@ -789,7 +724,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     child = null;
     activeConfig = null;
     const exited = new Promise(resolve => {
-      if (proc.exitCode !== null || proc.killed) return resolve();
+      if (proc.exitCode !== null || proc.signalCode) return resolve();
       proc.once('exit', () => resolve());
       proc.once('error', () => resolve());
     });
@@ -804,7 +739,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       new Promise(r => { timer = setTimeout(r, 2000); }),
     ]);
     if (timer) clearTimeout(timer);
-    if (proc.exitCode === null) {
+    if (proc.exitCode === null && !proc.signalCode) {
       try {
         proc.kill('SIGKILL');
       } catch {
@@ -816,14 +751,20 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
   }
 
   async function updateLoraScale(index, scale) {
-    const port = activeConfig?.port ?? DEFAULT_PORT;
+    const proc = child;
+    if (!proc || operation || activeConfig?.backend !== 'hip' || !snapshots.has(proc)) throw new Error('No ready managed HIP model for LoRA.');
+    if (!Number.isInteger(index) || index < 0 || index >= activeConfig.loras.length) throw new Error('Invalid LoRA index.');
+    if (!Number.isFinite(scale) || scale < 0 || scale > 2) throw new Error('Invalid LoRA scale.');
+    const port = activeConfig.port;
     const res = await fetch(`${baseUrlOf(port)}/v1/lora`, {
-      method: 'POST',
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(3000),
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ index, scale }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data?.error?.message || 'Failed to update LoRA scale');
+    if (child !== proc || operation) throw new Error('Model changed during LoRA update.');
+    activeConfig.loras[index] = { ...activeConfig.loras[index], scale };
     return data;
   }
 

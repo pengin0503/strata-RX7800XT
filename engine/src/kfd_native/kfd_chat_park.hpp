@@ -147,18 +147,20 @@ class ParkedChat {
     ChatParkSlotStats stats_{};
 
     void add_free(uint64_t off, uint64_t n) {
-        free_.push_back({off, n});
-        free_.sort();
-        for (auto a = free_.begin(); a != free_.end() && std::next(a) != free_.end();) {
-            auto b = std::next(a);
-            if (a->first + a->second == b->first) {
-                a->second += b->second;
-                free_.erase(b);
-            } else {
-                ++a;
+        if (!n) return;
+        auto next = std::find_if(free_.begin(), free_.end(), [&](auto r) { return r.first >= off; });
+        if (next != free_.end() && off + n == next->first) {
+            n += next->second;
+            next = free_.erase(next);
+        }
+        if (next != free_.begin()) {
+            auto prev = std::prev(next);
+            if (prev->first + prev->second == off) {
+                prev->second += n;
+                return;
             }
         }
-        if (slots_.empty()) free_ = {{0, budget_}};     // no live GTT references: compact
+        free_.insert(next, {off, n});
     }
 
     void free_slot(std::list<Slot>::iterator it) {
@@ -194,7 +196,8 @@ public:
     void clear() noexcept {
         saved_.cached_tokens.clear();
         slots_.clear();
-        free_ = {{0, budget_}};
+        free_.clear();
+        if (max_slots_ > 1 && budget_) free_.emplace_back(0, budget_);
         used_ = 0;
     }
 
@@ -206,6 +209,15 @@ public:
         clear();
     }
 
+    uint64_t configure(uint32_t slots, uint64_t requested, uint64_t one_snapshot,
+                       std::function<uint64_t(size_t)> footprint) {
+        // Saturate at the user budget without overflowing an intermediate product.
+        const uint64_t count = std::max<uint32_t>(1, slots);
+        const uint64_t cap = one_snapshot > requested/count ? requested : one_snapshot*count;
+        set_slots(slots, cap, std::move(footprint));
+        return cap;
+    }
+
     [[nodiscard]] size_t slot_count() const noexcept { return slots_.size(); }
     [[nodiscard]] const ChatParkSlotStats& stats() const noexcept { return stats_; }
 
@@ -213,28 +225,17 @@ public:
     [[nodiscard]] bool prepare_multi(Cache& cache, LiveSwaReuse& live,
             const std::vector<int32_t>& prompt, glimmer::serve_prefix::PrefixReuseDecision& d,
             Transfer&& transfer) {
-        if (saved_.lora_epoch != cache.lora_epoch) clear();
-        if (d.invalidated_by_lora || cache.has_q8_global_kv || !live.target_capacity) return true;
-        const uint64_t parked = saved_.cached_tokens.size();
-        if (parked > d.reuse_len) {
-            const auto candidate = rings_.plan(saved_, prompt);
-            if (candidate.reuse_len > d.reuse_len && candidate.reuse_len >= 2048) {
-                if (do_transfer(transfer, true, parked, 0, budget_) != ParkTransfer::done) return false;
-                cache.cached_tokens = std::move(saved_.cached_tokens);
-                clear();
-                live = rings_;
-                live.generation = ++cache.cache_generation;
-                d = candidate;
-                d.cache_generation = cache.cache_generation;
-                d.reason = "parked_chat";
-                return true;
-            }
+        if (saved_.lora_epoch != cache.lora_epoch) {
+            clear();
+            saved_.lora_epoch = cache.lora_epoch;
         }
+        if (d.invalidated_by_lora || cache.has_q8_global_kv || !live.target_capacity) return true;
         // Pick the parked conversation with the longest valid strict-prefix and SWA-covered reuse.
         std::list<Slot>::iterator best = slots_.end();
         glimmer::serve_prefix::PrefixReuseDecision best_d{};
         for (auto it = slots_.begin(); it != slots_.end(); ++it) {
-            if (it->saved.lora_epoch != cache.lora_epoch || it->bytes > budget_) continue;
+            if (it->saved.lora_epoch != cache.lora_epoch ||
+                it->saved.cached_tokens.size() <= std::max(best_d.reuse_len, d.reuse_len)) continue;
             const auto candidate = it->rings.plan(it->saved, prompt);
             if (candidate.reuse_len > best_d.reuse_len && candidate.reuse_len > d.reuse_len &&
                 candidate.reuse_len >= 2048) {
@@ -269,24 +270,29 @@ public:
             const auto& older = it->saved.cached_tokens;
             if (it->saved.lora_epoch == cache.lora_epoch && older.size() <= size &&
                 std::equal(older.begin(), older.end(), cache.cached_tokens.begin())) {
+                // Same immutable IDs, same geometry and no weaker retained history:
+                // the published copy can be reused without a second full GTT save.
+                if (older.size() == size && it->rings.target_first <= live.target_first &&
+                    it->rings.draft_first <= live.draft_first && it->rings.target_capacity == live.target_capacity &&
+                    it->rings.draft_capacity == live.draft_capacity && it->rings.draft_window == live.draft_window &&
+                    it->saved.swa_window == cache.swa_window) {
+                    slots_.splice(slots_.begin(), slots_, it);
+                    return true;
+                }
                 free_slot(it++);
                 ++stats_.upgrades;
             } else {
                 ++it;
             }
         }
-        // LRU eviction until both the entry count and the byte budget fit.
-        while ((slots_.size() >= max_slots_ || used_ + bytes > budget_) && !slots_.empty()) {
+        // A fragmented arena can have enough free bytes but no contiguous span.
+        uint64_t offset = 0;
+        while (slots_.size() >= max_slots_ || !alloc_slot(bytes, offset)) {
+            if (slots_.empty()) { ++stats_.skipped_too_large; return true; }
             free_slot(std::prev(slots_.end()));
             ++stats_.evictions;
         }
-        uint64_t offset = 0;
-        if (!alloc_slot(bytes, offset)) {
-            ++stats_.skipped_too_large;
-            return true;
-        }
         const auto result = do_transfer(transfer, false, size, offset, bytes);
-        if (result == ParkTransfer::error) return false;
         if (result == ParkTransfer::done) {
             slots_.push_front(Slot{cache, live, bytes, offset});
             ++stats_.parks;
@@ -294,7 +300,7 @@ public:
             used_ = (used_ >= bytes) ? used_ - bytes : 0;
             add_free(offset, bytes);
         }
-        return true;
+        return result != ParkTransfer::error;
     }
 
     // Caller serializes requests and drains both compute queues first.
@@ -327,7 +333,11 @@ public:
         if (d.hit || prompt.empty() || !live.tracked || live.generation != cache.cache_generation ||
             size < 4096 || size < parked) return true;
         const auto result = do_transfer(transfer, false, size, 0, budget_);
-        if (result == ParkTransfer::error) return false;
+        if (result == ParkTransfer::error) {
+            // The old slot may already contain a partial overwrite.
+            clear();
+            return false;
+        }
         if (result == ParkTransfer::done) {
             saved_.cached_tokens = cache.cached_tokens;
             saved_.swa_window = cache.swa_window;

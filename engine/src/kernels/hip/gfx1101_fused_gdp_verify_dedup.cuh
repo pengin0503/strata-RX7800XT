@@ -69,13 +69,8 @@ inline constexpr std::size_t kKernelScratchBytes = 0u;
 
 // Packed fused_in stride helper for a given number of heads H.
 inline constexpr int gdp_fused_stride(int H) noexcept {
-    const int dq = H * kGdpNq;
-    const int dk = H * kGdpNk;
-    const int dv = H * kGdpNv;
-    const int dg = H * kGdpDv;
-    const int dd = H;
-    const int db = H * kGdpNhh;
-    return dq + dk + dv + dg + dd + db;
+    constexpr int per_head = kGdpNq + kGdpNk + kGdpNv + kGdpDv + 1 + kGdpNhh;
+    return H > 0 && H <= INT32_MAX / per_head ? H * per_head : 0;
 }
 
 // ============================================================================
@@ -267,6 +262,8 @@ inline void gdp_step_scalar_ref_f32(
     int H,
     float decay_lower_bound,
     float eps) noexcept {
+    if (!gdp_fused_stride(H) || !row_in || !q_st || !q_w || !k_st || !k_w ||
+        !v_st || !v_w || !A_log || !dt_bias || !ssm_state || !o_norm_w || !out_row) return;
     const int dq = H * kGdpNq;
     const int dk = H * kGdpNk;
     const int dv = H * kGdpNv;
@@ -398,7 +395,9 @@ inline bool fused_gdp_t1_to_8_ref_f32(
     float* k_hist = nullptr,
     float* v_hist = nullptr,
     float* ssm_hist = nullptr) noexcept {
-    if (T < 1 || T > kGdpMaxT || H <= 0) return false;
+    if (T < 1 || T > kGdpMaxT || !gdp_fused_stride(H) || !fused_in ||
+        !q_st || !q_w || !k_st || !k_w || !v_st || !v_w || !A_log || !dt_bias ||
+        !ssm_state || !o_norm_w || !out) return false;
 
     const int dq = H * kGdpNq;
     const int dk = H * kGdpNk;
@@ -1046,7 +1045,9 @@ inline hipError_t launch_fused_gdp_t1_to_8_wave32(
     __hip_bfloat16* v_hist,
     float* ssm_hist,
     hipStream_t stream) noexcept {
-    if (T < 1 || T > kGdpMaxT || n_heads <= 0) {
+    if (T < 1 || T > kGdpMaxT || !gdp_fused_stride(n_heads) || !fused_in ||
+        !q_st || !q_w || !k_st || !k_w || !v_st || !v_w || !A_log || !dt_bias ||
+        !ssm_state || !o_norm_w || !out) {
         return hipErrorInvalidValue;
     }
     hipLaunchKernelGGL(

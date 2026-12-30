@@ -167,7 +167,7 @@ struct SystemPrefixCheckpoint {
         restore = {};
         const size_t p = tokens.size();
         if (!slot.occupied || p < min_tokens || p > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
-            cache.has_q8_global_kv || prompt.size() <= p || !starts_with(prompt) ||
+            cache.has_q8_global_kv || prompt.size() <= p || d.lcp < p || !starts_with(prompt) ||
             d.invalidated_by_lora || !live.tracked ||
             live.generation != cache.cache_generation || cache.swa_window <= 0 ||
             live.target_capacity <= static_cast<size_t>(cache.swa_window) ||
@@ -254,8 +254,16 @@ public:
             const std::vector<int32_t>& prompt,
             std::optional<uint32_t> evicted_blocks,
             SwaCheckpointRestore& restore) const noexcept {
+        return plan_after_live(live.plan(cache, prompt, evicted_blocks), live, cache,
+                               prompt, evicted_blocks, restore);
+    }
+
+    [[nodiscard]] glimmer::serve_prefix::PrefixReuseDecision plan_after_live(
+            glimmer::serve_prefix::PrefixReuseDecision d,
+            const LiveSwaReuse& live, const Cache& cache,
+            const std::vector<int32_t>& prompt, std::optional<uint32_t> evicted_blocks,
+            SwaCheckpointRestore& restore) const noexcept {
         restore = {};
-        auto d = live.plan(cache, prompt, evicted_blocks);
         if (d.hit || !d.invalidated_by_swa_wrap || prompt.empty()) return d;
         if (!live.tracked || live.generation != cache.cache_generation ||
             cache.swa_window <= 0 ||

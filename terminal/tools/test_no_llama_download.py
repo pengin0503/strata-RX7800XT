@@ -14,12 +14,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-SCRIPTS = ["tools/packaging/build_cuda_linux.sh", "tools/packaging/build_cuda_linux_aarch64.sh", "tools/packaging/build_cuda_windows.py", "tools/packaging/build_hip_linux.sh", "tools/packaging/build_hip_gfx1103.sh",
+SCRIPTS = ["tools/packaging/build_cuda_linux.sh", "tools/packaging/build_cuda_linux_aarch64.sh", "tools/packaging/build_hip_linux.sh", "tools/packaging/build_hip_gfx1103.sh",
            "tools/packaging/build_sycl_linux.sh", "tools/packaging/build_split_cuda.sh", "tools/packaging/build_split_hip.sh",
-           "tools/packaging/build_vision_windows.bat", "tools/packaging/build_vision_mac.sh",
+           "tools/packaging/build_vision_mac.sh",
            "tools/packaging/mac/build_engine.sh", "engine/spark/build_engine.sh",
-           "terminal/tools/hip/build_windows.bat", "tools/docker/Dockerfile.src", "tools/docker/Dockerfile", "tools/docker/entrypoint.sh", ".github/workflows/backends.yml",
-           ".github/workflows/metal-build.yml", "engine/metal/setup_mac.py", "engine/sycl/setup_intel.py"]
+           "tools/docker/Dockerfile.src", "tools/docker/Dockerfile", "tools/docker/entrypoint.sh", ".github/workflows/backends.yml",
+           ".github/workflows/metal-build.yml"]
 # a download of llama.cpp: its git remote or archive URL, setup's fetch function, the downloaded folder as a requirement
 FETCH = [r"ggml-org/llama\.cpp(\.git|/archive)", r"get_llama_cpp\s*\(", r"LLAMA_CPP_ZIP", r"FETCHCONTENT_SOURCE_DIR_STRATA_LLAMACPP"]
 REQUIRED = [r"third_party[/\\]llama\.cpp", r":\?[^}]*llama\.cpp", r"set STRATA_GGML_DIR to"]
@@ -45,12 +45,16 @@ class NoLlamaDownload(unittest.TestCase):
         self.assertIn("tools/vision", setup.VISION_SOURCES)
         self.assertIn("third_party/stb", setup.VISION_SOURCES)
 
-    def test_tools_vision_has_no_llama_cpp_tree_in_the_repository(self):
-        """The picture reader's two oracle programs need an external llama.cpp checkout (-DLLAMA_DIR=...); none is vendored."""
+    def test_tools_vision_does_not_link_a_llama_tree_in_production(self):
+        """The separate vendored reference tree is not a normal reader dependency."""
         cm = (ROOT / "tools" / "vision" / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertNotIn("strata-llama", cm)
         self.assertIn("STRATA_VISION_ORACLES", cm)
-        self.assertFalse((ROOT.parent / "engine" / "third_party" / "strata-llama").exists())
+        self.assertRegex(cm, r"option\(STRATA_VISION_ORACLES[^\n]+ OFF\)")
+        production, oracle = cm.split("if(STRATA_VISION_ORACLES)", 1)
+        self.assertNotIn("add_subdirectory(${LLAMA_DIR}", production)
+        self.assertIn("target_link_libraries(strata-vision PRIVATE strata_vit_own)", production)
+        self.assertIn("add_subdirectory(${LLAMA_DIR} llama EXCLUDE_FROM_ALL)", oracle)
         self.assertFalse((ROOT / "tools" / "vision" / "gguf_meta.h").exists())
 
     def test_the_nvfp4_tools_take_the_vendored_converter(self):

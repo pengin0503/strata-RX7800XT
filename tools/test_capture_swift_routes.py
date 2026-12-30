@@ -6,8 +6,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tools import capture_swift_routes as collect
-from tools import bench_swift_q4lite as bench
+if __package__:
+    from . import capture_swift_routes as collect
+    from . import bench_swift_q4lite as bench
+else:
+    import capture_swift_routes as collect
+    import bench_swift_q4lite as bench
 
 ENGINE = r"""#!/usr/bin/env python3
 import os, struct, sys
@@ -95,7 +99,10 @@ class CaptureRoutes(unittest.TestCase):
         self.assertFalse(self.args.out.exists())
 
     def test_real_pinned_asset_preflight_rejects_a_swapped_model(self):
-        from tools.test_bench_swift_q4lite import SwiftBench
+        if __package__:
+            from .test_bench_swift_q4lite import SwiftBench
+        else:
+            from test_bench_swift_q4lite import SwiftBench
         fixture = SwiftBench("runTest")
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()

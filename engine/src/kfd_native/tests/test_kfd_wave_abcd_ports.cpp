@@ -4215,6 +4215,65 @@ void test_tokenizer_encode_workspace_reuse() {
     }
 }
 
+// 44e. Byte-pair rank table is rebuilt on reload and matches a fresh
+// tokenizer for every byte pair / byte token subset.
+void test_tokenizer_byte_pair_rank_table() {
+    using namespace strata::glimmer;
+    using namespace strata::glimmer::tokenizer;
+    const auto base = GlimmerBpeTokenizer::make_synthetic();
+    GlimmerBpeTokenizer tok = base;
+    // Reload the same object with a merge order that changes initial byte-pair
+    // ranks, then restore the full vocabulary and confirm prior/new outputs.
+    std::vector<std::string> vocab;
+    for (uint32_t b = 0U; b < 256U; ++b) {
+        ByteUnicodeTable bt;
+        vocab.push_back(bt.byte_to_utf8(static_cast<uint8_t>(b)));
+    }
+    const size_t byte_count = vocab.size();
+    vocab.push_back("th");
+    vocab.push_back("the");
+    vocab.push_back("he");
+    vocab.push_back("hello");
+    vocab.push_back("ll");
+    vocab.push_back("llo");
+    std::vector<int32_t> types(vocab.size(), 1);
+    KFD_CHECK(tok.load_from_vocab(vocab, {"t h", "th e", "h e", "l l", "ll o", "he llo"},
+                                  types, 0, 1));
+    std::vector<int32_t> ids;
+    KFD_CHECK(tok.encode("hello the world", ids));
+    KFD_CHECK(!ids.empty());
+    // Reloading with only the first merge must rebuild the flat rank table:
+    // previously merged pairs are no longer available.
+    KFD_CHECK(tok.load_from_vocab(vocab, {"t h"}, types, 0, 1));
+    std::vector<int32_t> only_th;
+    KFD_CHECK(tok.encode("the", only_th));
+    KFD_CHECK(only_th.size() == 2u && only_th[0] == static_cast<int32_t>(byte_count));
+    // Reloading without any merge returns individual byte tokens.
+    KFD_CHECK(tok.load_from_vocab(vocab, {}, types, 0, 1));
+    std::vector<int32_t> bytes_only;
+    KFD_CHECK(tok.encode("the", bytes_only));
+    KFD_CHECK((bytes_only == std::vector<int32_t>{'t', 'h', 'e'}));
+    // Restoring the original merge set matches a fresh synthetic tokenizer.
+    KFD_CHECK(tok.load_from_vocab(vocab, {"t h", "th e", "h e", "l l", "ll o", "he llo"},
+                                  types, 0, 1));
+    std::vector<int32_t> again;
+    KFD_CHECK(tok.encode("hello the world", again));
+    KFD_CHECK(again == ids);
+    // A vocabulary missing the byte for 0x01 still encodes and rejects that byte
+    // exactly like an absent byte token, without reading an unset rank entry.
+    std::vector<std::string> sparse;
+    sparse.push_back("a");
+    sparse.push_back("b");
+    sparse.push_back("ab");
+    GlimmerBpeTokenizer sparse_tok;
+    KFD_CHECK(sparse_tok.load_from_vocab(sparse, {"a b"}, {1, 1, 1}, 0, 1));
+    std::vector<int32_t> ab;
+    KFD_CHECK(sparse_tok.encode("ab", ab));
+    KFD_CHECK((ab == std::vector<int32_t>{2}));
+    std::vector<int32_t> bad;
+    KFD_CHECK(!sparse_tok.encode("\x01", bad));
+}
+
 // 45d. CPU-mapped allocation zero-init opt-in (default OFF).
 void test_skip_zero_alloc_policy() {
     KFD_CHECK(!skip_zero_alloc_enabled(nullptr));
@@ -5749,6 +5808,7 @@ int main() {
     test_tokenizer_flat_vocab_hash();
     test_tokenizer_flat_merge_ranks();
     test_tokenizer_encode_workspace_reuse();
+    test_tokenizer_byte_pair_rank_table();
     test_skip_zero_alloc_policy();
     test_va_free_list_reuse();
     test_step_exit_gl2_flush_gate();

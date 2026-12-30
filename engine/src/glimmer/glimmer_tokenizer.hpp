@@ -400,6 +400,7 @@ class GlimmerBpeTokenizer {
     for (auto& bucket : special_buckets_) bucket.clear();
     ByteUnicodeTable bytes;
     build_merge_tables(merges, bytes, flat_hash);
+    rebuild_byte_pair_ranks();
 
     // Encoding now uses integer IDs only. Keep the raw bytes for decoding in
     // place of the GPT-2 spelling. Special tokens retain their literal spelling.
@@ -956,6 +957,23 @@ class GlimmerBpeTokenizer {
   bool llama4_split_ = false;
 #endif
 
+  // Direct rank lookup for the initial byte-pair scan (256 KiB table).
+  // Initial heap candidates are always adjacent raw byte nodes, so the hash
+  // table probe can be replaced by a flat 256x256 index.
+  void rebuild_byte_pair_ranks() {
+    constexpr size_t kPairCount = 256u * 256u;
+    byte_pair_ranks_.assign(kPairCount, FlatMergeRanks::kNotFound);
+    for (size_t a = 0U; a < 256U; ++a) {
+      if (byte_ids_[a] < 0) continue;
+      for (size_t b = 0U; b < 256U; ++b) {
+        if (byte_ids_[b] < 0) continue;
+        const uint64_t key = pack_pair(static_cast<uint32_t>(byte_ids_[a]),
+                                       static_cast<uint32_t>(byte_ids_[b]));
+        byte_pair_ranks_[(a << 8U) | b] = merge_ranks_.find(key);
+      }
+    }
+  }
+
   bool encode_bpe_segment(std::string_view seg, std::vector<int32_t>& out_ids,
                           EncodeWorkspace& scratch) const {
 #ifdef GLIMMER_HAVE_PCRE2
@@ -1002,7 +1020,17 @@ class GlimmerBpeTokenizer {
       const uint32_t rank = merge_ranks_.find(key);
       if (rank != FlatMergeRanks::kNotFound) heap.push_back(pack_pair(rank, i));
     };
-    for (int32_t i = 0; i < static_cast<int32_t>(nodes.size()) - 1; ++i) add_pair(i);
+    if (byte_pair_ranks_.size() == 256u * 256u) {
+      for (int32_t i = 0; i < static_cast<int32_t>(nodes.size()) - 1; ++i) {
+        const size_t idx =
+            (static_cast<size_t>(static_cast<unsigned char>(seg[static_cast<size_t>(i)])) << 8U) |
+            static_cast<size_t>(static_cast<unsigned char>(seg[static_cast<size_t>(i) + 1U]));
+        const uint32_t rank = byte_pair_ranks_[idx];
+        if (rank != FlatMergeRanks::kNotFound) heap.push_back(pack_pair(rank, i));
+      }
+    } else {
+      for (int32_t i = 0; i < static_cast<int32_t>(nodes.size()) - 1; ++i) add_pair(i);
+    }
     constexpr std::greater<uint64_t> earlier{};
     std::make_heap(heap.begin(), heap.end(), earlier);
     const auto enqueue = [&](int32_t i) {
@@ -1043,6 +1071,7 @@ class GlimmerBpeTokenizer {
   std::vector<int32_t> token_types_;
   std::vector<MergeRule> rules_;
   FlatMergeRanks merge_ranks_;
+  std::vector<uint32_t> byte_pair_ranks_;
   std::array<std::vector<std::pair<std::string, int32_t>>, 256> special_buckets_{};
 };
 

@@ -1,6 +1,7 @@
 """Exercise actual binary readers, distinct from the internal Swift LOGS parser."""
 import contextlib
 import io
+import json
 from pathlib import Path
 import struct
 import tempfile
@@ -130,6 +131,40 @@ class FixedBaseline(unittest.TestCase):
         for size in (-1, 3):
             with self.assertRaises(ValueError):
                 kld.load_logit_dump(path, vocab_size=size)
+
+    def test_tail_ranking_and_rejection_inside_silver(self):
+        # Both changes have the same worst KL. Only one affects ten positions.
+        base = self.base / "ja.bin"
+        def dump(path, n):
+            path.write_bytes(struct.pack("<ii200f", 2, 100, *([-.06, 0.] * n + [.06, 0.] * (100-n))))
+        dump(base, 0)
+        args = ["--baseline", str(base), "--format", "headered", "--quiet",
+                "--fail-on-reject", "--out-json", str(self.base / "out.json")]
+        for n in (10, 1):
+            path = self.cand / f"q{n}.bin"
+            dump(path, n)
+            args += ["--candidate", str(path)]
+        def report():
+            return json.loads((self.base / "out.json").read_text())
+        self.assertEqual(kld.main(args), 0)
+        self.assertEqual(report()["summary"]["quality_ranking"], ["q1", "q10"])
+        row = report()["arms"][1]["cases"][0]
+        self.assertAlmostEqual(row["tv_cvar01"], 0.029991, places=6)
+        self.assertAlmostEqual(row["tv_cvar10"], row["tv_cvar01"] / 10)
+        self.assertEqual(row["confident_flips"], 0)
+        self.assertEqual(kld.main(args + ["--max-tv-cvar-1", ".02"]), 1)
+        self.assertEqual(report()["summary"]["quality_ranking"], [])
+        self.assertEqual(report()["summary"]["reject_arms"], 2)
+
+    def test_confident_flip_and_fractional_tail(self):
+        self.assertAlmostEqual(kld.tail_mean([1.] + [0.] * 149, 1), 2/3)
+        a, b = self.base / "ref.bin", self.cand / "q.bin"
+        a.write_bytes(struct.pack("<2f", .12, 0))
+        b.write_bytes(struct.pack("<2f", 0., .01))
+        args = ["--baseline", str(a), "--candidate", str(b), "--format", "raw",
+                "--vocab-size", "2", "--fail-on-reject", "--quiet"]
+        self.assertEqual(kld.main(args), 0)
+        self.assertEqual(kld.main(args + ["--max-confident-flips", "0"]), 1)
 
     def test_empty_report_not_gold(self):
         with self.assertRaises(ValueError):

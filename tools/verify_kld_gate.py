@@ -8,7 +8,11 @@ logit difference, and grades each case/arm:
 
   - GOLD   : KL <= 0.001
   - SILVER : 0.001 < KL <= 0.005
-  - REJECT : KL > 0.005
+  - REJECT : KL > 0.005 or an explicitly configured per-case tail limit fails
+
+Also ranks passing candidates using confident top-1 changes and the worst
+1% / 10% of full-vocabulary TV distances. Compare identical input histories.
+See docs/QUANT_TAIL.md for reference replay and quantization selection.
 
 Supported binary float32 dump formats (auto-detected by default):
   1. Strata `--dump-logits` headered format:
@@ -48,7 +52,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 # Policy & Grading Constants
 # ---------------------------------------------------------------------------
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
+CONFIDENT_MARGIN = 0.05
 DEFAULT_GOLD_MAX_KL = 0.001
 DEFAULT_SILVER_MAX_KL = 0.005
 
@@ -98,6 +103,13 @@ class CaseResult:
     max_abs_logit_diff: float
     byte_exact: bool
     grade: str
+    tv_mean: float = 0.0
+    tv_cvar01: float = 0.0
+    tv_cvar10: float = 0.0
+    worst_tv_row: int = 0
+    confident_flips: int = 0
+    first_flip_row: int | None = None
+    tail_failures: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -323,21 +335,16 @@ def compute_row_kl_tv_top(
 
 def _top5_overlap(base_row, cand_row, fixed=None):
     k = min(5, len(base_row))
-    b_top = frozenset(_topk_indices(base_row, k)) if fixed is None else fixed
+    b_top = frozenset(_topk_indices(base_row, k) if fixed is None else fixed)
     return len(b_top.intersection(_topk_indices(cand_row, k))) / float(k)
 
 
 def compute_row_metrics(
-    base_row: Sequence[float],
-    cand_row: Sequence[float],
-    *,
-    _fixed: Tuple[Tuple[float, float, int], frozenset[int]] | None = None,
+    base_row: Sequence[float], cand_row: Sequence[float]
 ) -> Tuple[float, bool, float, float]:
     """Compute (kl, top1_match, top5_overlap, max_abs_diff) for one vocab row."""
-    kl, top1_match, max_abs_diff, _ = _row_divergence(
-        base_row, cand_row, base_normalizer=_fixed[0] if _fixed is not None else None)
-    top5_overlap = _top5_overlap(base_row, cand_row, None if _fixed is None else _fixed[1])
-    return kl, top1_match, top5_overlap, max_abs_diff
+    kl, top1_match, max_abs_diff, _ = _row_divergence(base_row, cand_row)
+    return kl, top1_match, _top5_overlap(base_row, cand_row), max_abs_diff
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -398,17 +405,48 @@ def worst_grade(grades: Sequence[str]) -> str:
     return max(grades, key=lambda g: GRADE_RANK.get(g, 99))
 
 
+def tail_mean(values: Sequence[float], percent: int) -> float:
+    """Empirical upper CVaR, with fractional mass at the cutoff."""
+    if not len(values) or not 1 <= percent <= 100:
+        raise ValueError("Tail requires samples and a percentage in [1,100]")
+    whole, remainder = divmod(len(values) * percent, 100)
+    worst = heapq.nlargest(whole + int(bool(remainder)), values)
+    if remainder:
+        worst[-1] *= remainder / 100
+    return math.fsum(worst) / (len(values) * percent / 100)
+
+
+@dataclass(frozen=True)
+class TailLimits:
+    max_tv_cvar01: float | None = None
+    max_confident_flips: int | None = None
+
+    def __post_init__(self):
+        if self.max_tv_cvar01 is not None and not 0 <= self.max_tv_cvar01 <= 1:
+            raise ValueError("--max-tv-cvar-1 must be in [0,1]")
+        if self.max_confident_flips is not None and self.max_confident_flips < 0:
+            raise ValueError("--max-confident-flips must be nonnegative")
+
+    def failures(self, tv: float, flips: int) -> tuple[str, ...]:
+        reasons = []
+        if self.max_tv_cvar01 is not None and tv > self.max_tv_cvar01:
+            reasons.append("tv_cvar01")
+        if self.max_confident_flips is not None and flips > self.max_confident_flips:
+            reasons.append("confident_flips")
+        return tuple(reasons)
+
+
 class _FixedBaseline:
     """Invocation-local evidence from immutable baseline bytes, not candidate rows."""
 
     def __init__(self, dump: LogitDump):
         self.dump = dump
-        self.rows: Dict[int, Tuple[Tuple[float, float, int], frozenset[int]]] = {}
+        self.rows: Dict[int, Tuple[Tuple[float, float, int], tuple[int, ...]]] = {}
 
     def prepare(self, index: int, row: Sequence[float]):
         found = self.rows.get(index)
         if found is None:
-            found = _log_normalizer(row), frozenset(_topk_indices(row, min(5, len(row))))
+            found = _log_normalizer(row), tuple(_topk_indices(row, 5))
             self.rows[index] = found
         return found
 
@@ -422,6 +460,7 @@ def compare_dumps(
     silver_max: float = DEFAULT_SILVER_MAX_KL,
     *,
     _fixed: _FixedBaseline | None = None,
+    limits: TailLimits = TailLimits(),
 ) -> CaseResult:
     """Compare two loaded LogitDump objects row-by-row."""
     if _fixed is not None and _fixed.dump is not base_dump:
@@ -464,6 +503,10 @@ def compare_dumps(
 
     base_mv = memoryview(base_dump.values)
     cand_mv = memoryview(cand_dump.values)
+    prepared = _fixed or _FixedBaseline(base_dump)
+    tvs: List[float] = []
+    confident_flips = 0
+    first_flip = None
     kls: List[float] = []
     top1_hits = 0
     top5_sum = 0.0
@@ -473,11 +516,18 @@ def compare_dumps(
         start = r * vocab
         end = start + vocab
         base_row = base_mv[start:end]
-        kl, top1_ok, top5_ov, row_max_abs = compute_row_metrics(
-            base_row,
-            cand_mv[start:end],
-            _fixed=_fixed.prepare(r, base_row) if _fixed is not None else None,
-        )
+        cand_row = cand_mv[start:end]
+        normalizer, top = prepared.prepare(r, base_row)
+        kl, top1_ok, row_max_abs, tv = _row_divergence(
+            base_row, cand_row, base_normalizer=normalizer, with_tv=True)
+        top5_ov = _top5_overlap(base_row, cand_row, top)
+        tvs.append(min(1.0, tv))
+        if not top1_ok:
+            if first_flip is None:
+                first_flip = r
+            peak, log_z, _ = normalizer
+            margin = math.exp(-log_z) * -math.expm1(base_row[top[1]] - peak)
+            confident_flips += int(margin >= CONFIDENT_MARGIN)
         kls.append(kl)
         if top1_ok:
             top1_hits += 1
@@ -490,6 +540,8 @@ def compare_dumps(
     # Fixed-baseline gate grades on worst-row KL (kl_max) so a single-token blowup
     # cannot hide behind kl_mean; for 1-row dumps kl_mean == kl_max.
     grade = grade_kld(kl_max, gold_max=gold_max, silver_max=silver_max)
+    cvar01 = tail_mean(tvs, 1)
+    failures = limits.failures(cvar01, confident_flips)
 
     return CaseResult(
         arm=arm_name,
@@ -508,7 +560,14 @@ def compare_dumps(
         top5_agreement=top5_sum / float(rows),
         max_abs_logit_diff=max_abs,
         byte_exact=False,
-        grade=grade,
+        grade=GRADE_REJECT if failures else grade,
+        tv_mean=math.fsum(tvs) / rows,
+        tv_cvar01=cvar01,
+        tv_cvar10=tail_mean(tvs, 10),
+        worst_tv_row=tvs.index(max(tvs)),
+        confident_flips=confident_flips,
+        first_flip_row=first_flip,
+        tail_failures=failures,
     )
 
 
@@ -562,11 +621,20 @@ def evaluate_arms(
     vocab_size: Optional[int] = None,
     gold_max: float = DEFAULT_GOLD_MAX_KL,
     silver_max: float = DEFAULT_SILVER_MAX_KL,
+    *, limits: TailLimits = TailLimits(),
 ) -> List[ArmResult]:
     """Evaluate one or more candidate arms against a fixed baseline file or directory."""
     if not baseline.exists():
         raise FileNotFoundError(f"Baseline path not found: {baseline}")
 
+    if limits != TailLimits() and fmt != "headered":
+        # Auto mode can silently reinterpret two identically truncated headers as raw.
+        if fmt == "auto":
+            fmt = "headered"
+        elif vocab_size is None:
+            raise ValueError("Raw tail gating requires --vocab-size to establish row boundaries")
+    if len({name for name, _ in candidate_specs}) != len(candidate_specs):
+        raise ValueError("Duplicate arm name, use distinct NAME=PATH labels")
     arm_results: List[ArmResult] = []
     base_cache: Dict[Path, _FixedBaseline] = {}
 
@@ -620,6 +688,7 @@ def evaluate_arms(
                     case_name=cf.stem,
                     base_dump=prepared.dump,
                     _fixed=prepared,
+                    limits=limits,
                     cand_dump=load_logit_dump(cf, fmt=fmt, vocab_size=vocab_size),
                     gold_max=gold_max,
                     silver_max=silver_max,
@@ -655,11 +724,20 @@ def _aggregate_arm(arm_name: str, cases: List[CaseResult]) -> ArmResult:
 # ---------------------------------------------------------------------------
 
 
+def _quality_key(arm: ArmResult):
+    return (sum(c.confident_flips for c in arm.cases),
+            max(c.tv_cvar01 for c in arm.cases),
+            max(c.tv_cvar10 for c in arm.cases),
+            sum(c.rows - c.top1_matches for c in arm.cases),
+            arm.kl_mean, arm.kl_max, arm.arm)
+
+
 def build_report(
     baseline: Path,
     arms: Sequence[ArmResult],
     gold_max: float = DEFAULT_GOLD_MAX_KL,
     silver_max: float = DEFAULT_SILVER_MAX_KL,
+    *, limits: TailLimits = TailLimits(),
 ) -> Dict[str, object]:
     counts = {GRADE_GOLD: 0, GRADE_SILVER: 0, GRADE_REJECT: 0}
     total_cases = 0
@@ -670,6 +748,9 @@ def build_report(
     if not total_cases:
         raise ValueError("Cannot grade a KLD report without cases")
     overall = worst_grade([a.grade for a in arms])
+    coverage = {tuple(sorted(c.baseline_file for c in a.cases)) for a in arms}
+    eligible = [a for a in arms if a.grade != GRADE_REJECT]
+    ranking = [a.arm for a in sorted(eligible, key=_quality_key)] if len(coverage) == 1 else None
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
@@ -677,8 +758,11 @@ def build_report(
         "thresholds": {
             "gold_max_kl": gold_max,
             "silver_max_kl": silver_max,
+            "confident_probability_margin": CONFIDENT_MARGIN,
+            **asdict(limits),
         },
         "summary": {
+            "quality_ranking": ranking,
             "total_arms": len(arms),
             "total_cases": total_cases,
             "gold_arms": counts[GRADE_GOLD],
@@ -721,6 +805,25 @@ def render_markdown(report: Dict[str, object]) -> str:
                 f"{c['max_abs_logit_diff']:.6f} | {exact_str} | **{c['grade']}** |"
             )
 
+    ranking = summary["quality_ranking"]
+    lines.extend([
+        "",
+        "## Distribution tails",
+        "",
+        f"- Per-case limits (None = off): TV CVaR 1% {thresholds['max_tv_cvar01']}, "
+        f"confident flips {thresholds['max_confident_flips']}",
+        "- Passing arms, best first: " + ("incomparable repeat counts" if ranking is None
+                                         else " > ".join(ranking) or "none"),
+        "",
+        "| Arm | Case | Mean TV | CVaR 1% | CVaR 10% | Worst row | Confident flips | First flip | Tail failures |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---|",
+    ])
+    for arm in arms:
+        for c in arm["cases"]:
+            lines.append(
+                f"| {c['arm']} | {c['case']} | {c['tv_mean']:.6f} | {c['tv_cvar01']:.6f} | "
+                f"{c['tv_cvar10']:.6f} | {c['worst_tv_row']} | {c['confident_flips']} | "
+                f"{c['first_flip_row']} | {', '.join(c['tail_failures'])} |")
     return "\n".join(lines) + "\n"
 
 
@@ -988,7 +1091,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--format",
         choices=("auto", "headered", "raw"),
         default="auto",
-        help="Logit dump binary format (default: auto).",
+        help="Logit dump format (auto assumes headered when tail limits are enabled).",
     )
     p.add_argument(
         "--vocab-size",
@@ -1008,6 +1111,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_SILVER_MAX_KL,
         help=f"Maximum KL for SILVER grade (default: {DEFAULT_SILVER_MAX_KL}).",
     )
+    p.add_argument("--max-tv-cvar-1", type=float,
+                   help="Reject a case above this worst 1%% mean TV (0..1).")
+    p.add_argument("--max-confident-flips", type=int,
+                   help="Per-case top-1 flip budget when reference probability lead >= 0.05.")
     p.add_argument(
         "--fail-on-reject",
         action="store_true",
@@ -1083,7 +1190,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("Provide at least one --candidate or --candidates-dir with logit dumps.")
 
     try:
+        limits = TailLimits(args.max_tv_cvar_1, args.max_confident_flips)
         arms = evaluate_arms(
+            limits=limits,
             baseline=args.baseline,
             candidate_specs=candidate_specs,
             fmt=args.format,
@@ -1096,6 +1205,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     report = build_report(
+        limits=limits,
         baseline=args.baseline,
         arms=arms,
         gold_max=args.gold_threshold,

@@ -1,6 +1,6 @@
 # Next Action — RX 7800 XT (`gfx1101`) + RTX 3060 (`sm_86`) Linux Runbook
 
-[Single-GPU KFD guide (日本語)](KFD_RX7800XT.md) · [2-GPU Relay](KFD_2GPU_RELAY.md) · [Swift build](#pre-flight-verification-commands-linux-strata) · [Hardware measurements](RX7800XT_MEASURED_LEDGER.md) · [Rejected experiments](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) · [History](#history)
+[Single-GPU KFD guide (日本語)](KFD_RX7800XT.md) · [2-GPU Relay](KFD_2GPU_RELAY.md) · [Swift build](#pre-flight-verification-commands-linux-strata) · [Hardware measurements](RX7800XT_MEASURED_LEDGER.md) · [Rejected experiments](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) · [History](#history) · [量子化選定と分布の品質ゲート](QUANT_TAIL.md)
 
 > **Active Machine & Status Snapshot (as of 2026-12-30, branch `rx7800xt-opt`):**
 > - **Host:** Ubuntu 24.04.5 LTS ONLY, Ryzen 7 9700X (Zen 5 AVX-512, iGPU `gfx1036` display — headless dGPU active; `0 B` swap `SWAP=(0,0)`).

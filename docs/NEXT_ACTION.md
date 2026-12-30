@@ -2,9 +2,13 @@
 
 [Single-GPU KFD guide (日本語)](KFD_RX7800XT.md) · [Swift build](#pre-flight-verification-commands-linux-strata) · [Hardware measurements](RX7800XT_MEASURED_LEDGER.md) · [Rejected experiments](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) · [History](#history)
 
-## 本家 Strata v0.2.45 の移植順（設計のみ）
+## 本家 Strata v0.2.45・v0.2.46 の移植順（設計のみ）
 
-**[全体の移植設計・優先順位・検証条件](superpowers/specs/2026-12-29-strata-v0.2.45-port-design.md)** を参照。まず Swift のツール指定変更による再 prefill を減らす。続いて RTX 3060 の DFlash2 で KV 記録の待ち時間を確認し、Swift と KFD それぞれの会話キャッシュ境界を検証する。
+**[統合設計・優先順位・再現結果](superpowers/specs/2026-12-30-strata-v0.2.45-46-port-design.md)** に26件を整理した。[前回の設計](superpowers/specs/2026-12-29-strata-v0.2.45-port-design.md)から進んだ移植は重複させない。
+
+1. **GPU なしで進める**　S1 のツール切替時の再 prefill、M1 の分割 GGUF（本家18検査中2件に差）、R1 の更新候補の起動検査に着手する。
+2. **実機比較の前に**　D1 で KFD の実測時間・再利用量をベンチに接続し、D2 で Swift の32K固定と保存設定を揃える。
+3. **実機で判断する**　G1 の RTX 3060 側 KV 記録待ちを短文・64K・128K で分けて測る。G2 の Q8 レイアウトは gfx1101 で実際に通る読取経路を確認する。
 
 ## Glimmer 移植設計（2026-12-28 の候補。36・46 は既定 OFF、44 はホスト側ガードまで）
 

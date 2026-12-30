@@ -56,6 +56,7 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         // Decode (bitwise-exact)
         {"STRATA_Q8_PACKED", "1"},
         {"STRATA_Q6_PACKED", "1"},
+        {"STRATA_Q6_PACKED_INPLACE", "1"},
         // STRATA_MMVF_ROWS omitted on discrete RDNA3 (64 MiB MALL + 60 CUs): bf16_f32_mmvf_multi_kernel
         // beats bf16_f32_mmvf_rows_kernel by -21% to -50% across n_in={2048,2560,4096}, n_out=128..8192, T=2..6 (0 ULP exact).
 #if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
@@ -67,6 +68,10 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         {"STRATA_SELECT_LONG", "1"},
         {"STRATA_EXPERT_V2", "1"},
         {"STRATA_EXPERT_V2K", "1"},
+        {"STRATA_GU_FUSED_N64", "1"},
+        {"STRATA_GU_FUSED_OCC", "4"},
+        {"STRATA_SIDE_MIXER", "2"},
+        {"STRATA_DF_BRANCH", "1"},
         {"STRATA_EXPDEC", "1"},
         {"STRATA_TSUM", "1"},
         {"STRATA_LFUSE", "1"},

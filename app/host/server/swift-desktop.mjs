@@ -70,7 +70,25 @@ export function swiftLaunch(root, opts) {
   env.STRATA_HC_MTP_COMPACT_Q8 = '1';
   env.STRATA_HC_Q8 = '0';
   env.STRATA_KV_FP8 = '0';
-  env.STRATA_HIP_SAFE_CAP_MIB ||= '15360';
+  env.STRATA_HIP_SAFE_CAP_MIB ||= '15872';
+  // Proven Stage 2/3 RX 7800 XT (gfx1101) head screening & exact kernel defaults.
+  env.STRATA_HEAD_SCREEN_2BIT ||= '1';
+  if (draft) env.STRATA_DF2_HEAD_SCREEN_2BIT ||= '1';
+  // Auto-wire 28 GB 2-GPU (RTX 3060 sm_86 CUDA PLE & long-ctx DFlash2) when built libraries are present.
+  // Never pass CUDA_VISIBLE_DEVICES to a HIP process (masks ROCm devices).
+  const cudaPleLib = join(repo, 'build-kfd-native/libstrata_cuda_ple_sm86.so');
+  const cudaDf2Lib = join(repo, 'build-kfd-native/libstrata_cuda_dflash2_sm86.so');
+  if (existsSync(cudaPleLib)) {
+    delete env.CUDA_VISIBLE_DEVICES;
+    env.STRATA_PLE_CUDA_VRAM ||= '1';
+    env.STRATA_PLE_CUDA_RESERVE_MIB ||= '2048';
+    env.STRATA_STRICT_ZERO_SSD ||= '1';
+  }
+  if (draft && ctx >= 65536 && existsSync(cudaDf2Lib)) {
+    delete env.CUDA_VISIBLE_DEVICES;
+    env.STRATA_DFLASH2_CUDA ||= '1';
+    env.STRATA_DF2_GEMM_TC ||= '1';
+  }
   const temp = mkdtempSync(join(tmpdir(), 'strata-swift-'));
   const cleanup = () => rmSync(temp, { recursive: true, force: true });
   const config = join(temp, 'swift.json');

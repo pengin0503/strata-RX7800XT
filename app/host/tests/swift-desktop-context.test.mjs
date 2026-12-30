@@ -85,7 +85,33 @@ test('swiftLaunch derives --max-context, config max_ctx and active ctx from one 
     assert.equal(plan.config.ctx, ctx);
     assert.equal(plan.env.HSA_OVERRIDE_GFX_VERSION, undefined);
     assert.equal(plan.env.STRATA_DRIVE_TEMP, undefined);
+    assert.equal(plan.env.STRATA_HEAD_SCREEN_2BIT, '1');
+    assert.equal(plan.env.STRATA_PLE_CUDA_VRAM, undefined);
   }
+  // 28 GB 2-GPU auto-wiring when RTX 3060 sm_86 CUDA shared libraries are built.
+  put('build-kfd-native/libstrata_cuda_ple_sm86.so');
+  put('build-kfd-native/libstrata_cuda_dflash2_sm86.so');
+  put('heretic-iq3xxs/draft_vocab_ja_code_95k.bin');
+  put('heretic-iq3xxs/dflash2-q8.df2p');
+  const origCudaVis = process.env.CUDA_VISIBLE_DEVICES;
+  process.env.CUDA_VISIBLE_DEVICES = '0';
+  t.after(() => {
+    if (origCudaVis === undefined) delete process.env.CUDA_VISIBLE_DEVICES;
+    else process.env.CUDA_VISIBLE_DEVICES = origCudaVis;
+  });
+  const plan32 = swiftLaunch(dir, { modelPath, preset: 'code', ctx: 32768, kv: 'int8' });
+  t.after(plan32.cleanup);
+  assert.equal(plan32.env.STRATA_PLE_CUDA_VRAM, '1');
+  assert.equal(plan32.env.STRATA_PLE_CUDA_RESERVE_MIB, '2048');
+  assert.equal(plan32.env.STRATA_STRICT_ZERO_SSD, '1');
+  assert.equal(plan32.env.STRATA_DF2_HEAD_SCREEN_2BIT, '1');
+  assert.equal(plan32.env.STRATA_DFLASH2_CUDA, undefined);
+  assert.equal(plan32.env.CUDA_VISIBLE_DEVICES, undefined);
+  const plan64 = swiftLaunch(dir, { modelPath, preset: 'code', ctx: 65536, kv: 'int8' });
+  t.after(plan64.cleanup);
+  assert.equal(plan64.env.STRATA_DFLASH2_CUDA, '1');
+  assert.equal(plan64.env.STRATA_DF2_GEMM_TC, '1');
+  assert.equal(plan64.env.CUDA_VISIBLE_DEVICES, undefined);
   assert.throws(() => swiftLaunch(dir, { modelPath, preset: 'off', ctx: 8192 }), /コンテキスト長/);
   assert.throws(() => swiftLaunch(dir, { modelPath, preset: 'off', kv: 'fp16' }), /KV 形式/);
 });

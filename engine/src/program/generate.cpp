@@ -10763,29 +10763,80 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        for (int64_t i = 0; i < want; ++i) {
-            if (!per_layer && srcp == &src && src.unbuffered() && i % 64 == 0) {
-                if (ahead.valid()) ahead.get();
-                else read_batch(i);
-                if (i + 64 < want) ahead = std::async(std::launch::async, [&read_batch](int64_t b) { strata::aux_cpus::pin_current_thread(); read_batch(b); }, i + 64);
+        // Fast sequential (layer, expert) fill for mmap/in-memory sources: admit in exact profile order (preserving
+        // identical slot indices & residency table), then sort copy order by ascending (layer, expert) — which matches
+        // ascending GGUF tensor file offsets without touching blob_stable() before copy — turning random QD=1 mmap
+        // faults into sequential NVMe reads + pipelined SDMA H2D.
+        const bool seq_offset_fill = (srcp != &src || !src.unbuffered()) && !nib_x.active();
+        if (seq_offset_fill) {
+            struct SeqFill {
+                int32_t slot;
+                int32_t layer;
+                int32_t expert;
+            };
+            std::vector<SeqFill> jobs;
+            jobs.reserve((size_t) want);
+            for (int64_t i = 0; i < want; ++i) {
+                const int32_t slot = xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second);
+                if (slot == strata::core::kNotResident) {
+                    if (per_layer) continue;
+                    break;
+                }
+                jobs.push_back(SeqFill{slot, profile[(size_t) i].first, profile[(size_t) i].second});
             }
-            if (fill_ahead > 0 && i + fill_ahead < want) (void) src.advise_pairs(profile.data() + i + fill_ahead, 1);
-            const int32_t slot = xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second);
-            if (slot == strata::core::kNotResident) {
-                if (per_layer) continue;
-                break;
+            std::sort(jobs.begin(), jobs.end(), [](const SeqFill& a, const SeqFill& b) {
+                return a.layer != b.layer ? (a.layer < b.layer) : (a.expert < b.expert);
+            });
+            std::vector<std::pair<int32_t, int32_t>> sorted_pairs;
+            if (fill_ahead > 0 && srcp == &src) {
+                sorted_pairs.reserve(jobs.size());
+                for (const auto& j : jobs) sorted_pairs.emplace_back(j.layer, j.expert);
+                (void) src.advise_pairs(sorted_pairs.data(), std::min<int64_t>(fill_ahead, (int64_t) sorted_pairs.size()));
             }
-            const uint8_t* b = srcp->blob_stable(profile[(size_t) i].first, profile[(size_t) i].second);
-            const bool nib_pair = nib_x.active() && nib::layer(profile[(size_t) i].first).on;   // STRATA_EXPERT_NIBBLE
-            if (b == nullptr || !(nib_pair ? nib_x.add(profile[(size_t) i].first, profile[(size_t) i].second, slot, b, err)
-                                           : xcache.fill_slot_blocking(slot, b, err,
-                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first)))) {
-                std::fprintf(stderr, "strata generate: the profile fill failed at pair %lld: %s\n",
-                             (long long) i, err.c_str());
-                return 1;
+            for (size_t i = 0; i < jobs.size(); ++i) {
+                if (!sorted_pairs.empty() && i + (size_t) fill_ahead < sorted_pairs.size()) {
+                    (void) src.advise_pairs(sorted_pairs.data() + i + (size_t) fill_ahead, 1);
+                }
+                const auto& j = jobs[i];
+                const uint8_t* b = srcp->blob_stable(j.layer, j.expert);
+                const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(j.layer);
+                if (b == nullptr || !xcache.fill_slot_pipelined(j.slot, b, err, nb)) {
+                    std::fprintf(stderr, "strata generate: the profile fill failed at sorted pair %zu: %s\n",
+                                 i, err.c_str());
+                    return 1;
+                }
+                fill_bytes += (uint64_t) nb;
+                ++prefilled;
             }
-            fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
-            ++prefilled;
+        } else {
+            for (int64_t i = 0; i < want; ++i) {
+                if (!per_layer && srcp == &src && src.unbuffered() && i % 64 == 0) {
+                    if (ahead.valid()) ahead.get();
+                    else read_batch(i);
+                    if (i + 64 < want) ahead = std::async(std::launch::async, [&read_batch](int64_t b) { strata::aux_cpus::pin_current_thread(); read_batch(b); }, i + 64);
+                }
+                if (fill_ahead > 0 && i + fill_ahead < want) (void) src.advise_pairs(profile.data() + i + fill_ahead, 1);
+                const int32_t slot = xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second);
+                if (slot == strata::core::kNotResident) {
+                    if (per_layer) continue;
+                    break;
+                }
+                const uint8_t* b = srcp->blob_stable(profile[(size_t) i].first, profile[(size_t) i].second);
+                const bool nib_pair = nib_x.active() && nib::layer(profile[(size_t) i].first).on;   // STRATA_EXPERT_NIBBLE
+                if (b == nullptr || !(nib_pair ? nib_x.add(profile[(size_t) i].first, profile[(size_t) i].second, slot, b, err)
+                                               : xcache.fill_slot_pipelined(slot, b, err,
+                        (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first)))) {
+                    std::fprintf(stderr, "strata generate: the profile fill failed at pair %lld: %s\n",
+                                 (long long) i, err.c_str());
+                    return 1;
+                }
+                fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
+                ++prefilled;
+            }
+        }
+        if (!xcache.drain_pipelined_fills(err)) {
+            std::fprintf(stderr, "strata generate: the profile fill drain failed: %s\n", err.c_str());
+            return 1;
         }
         if (nib_x.active() && !nib_x.finish(err)) {
             std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA0: %s\n", err.c_str());
@@ -10804,6 +10855,9 @@ int main(int argc, char** argv) {
                     if (nib::layer(fl).on) continue;
                     const int32_t sl = xcache.slot_of(fl, fe);
                     if (sl != strata::core::kNotResident) check_pairs.emplace_back(fl, fe);
+                }
+                if (srcp != &src || !src.unbuffered()) {
+                    std::sort(check_pairs.begin(), check_pairs.end());
                 }
                 const auto pstats = strata::core::hip_preempt::verify_and_repair(
                     check_pairs.begin(), check_pairs.end(),

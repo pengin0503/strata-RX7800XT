@@ -222,6 +222,11 @@ public:
     /// against a `cudaStreamNonBlocking` one.  The first version used the async form and `verify_slot` refused
     /// the whole run with "slot 0 differs from the arena at byte 0" - which is the check doing its job.
     bool fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
+    /// Pipelined startup fill: 4-buffer pinned staging ring + dedicated async copy stream on HIP.
+    /// Host bytes are copied into pinned staging before returning (safe for unbuffered/reused buffers).
+    /// Always call `drain_pipelined_fills` before reading VRAM (`verify_slot` or compute).
+    bool fill_slot_pipelined(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
+    bool drain_pipelined_fills(std::string& err);
     /// perf-review D-4: `fill_slot_blocking`'s copy on the same (legacy) stream, but queued: many slots are refilled
     /// with one `sync_queued` at the end instead of a wait per slot. Same ordering against earlier work, same bytes.
     bool fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
@@ -272,6 +277,13 @@ private:
     bool ensure_blocking_staging(std::size_t bytes, std::string& err);
     uint8_t* blocking_staging_ = nullptr;
     std::size_t blocking_staging_bytes_ = 0;
+    static constexpr int kPipeRing = 4;
+    void* pipe_stream_ = nullptr;
+    void* pipe_ev_[kPipeRing] = {};
+    uint8_t* pipe_buf_[kPipeRing] = {};
+    std::size_t pipe_buf_bytes_ = 0;
+    int pipe_idx_ = 0;
+    bool pipe_armed_[kPipeRing] = {};
 #endif
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
     bool open_storage(uint64_t bytes, int64_t slots, int64_t layers, int64_t experts,

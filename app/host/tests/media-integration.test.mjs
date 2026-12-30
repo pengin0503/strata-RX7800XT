@@ -17,6 +17,7 @@ test('backend catalog declares comparison facts and verification status', () => 
   }
   assert.ok(MODELS.length >= 10);
   assert.ok(modelById('qwen-image-2512').primary);
+  assert.ok(modelById('qwen-image-edit-2511').primary);
   assert.ok(modelById('qwen3-tts-1.7b').primary);
   assert.ok(modelById('wan22-a14b').primary);
   assert.equal(modelById('missing'), null);
@@ -47,16 +48,16 @@ test('VRAM placement enforces LLM exclusion/eviction and 0-swap guard', () => {
 test('model/quant selection gates unverified Japanese, voice clone and editing', () => {
   assert.equal(estimatePhaseMib(modelById('wan22-a14b'), 'int4'), 9650 + 254 + 2048);
   assert.equal(estimatePhaseMib(modelById('qwen-image-2.1-turbo'), 'fp8'), null);
-  const blocked = selectMediaModel({ modality: 'tts', modelId: 'qwen3-tts-1.7b', quant: 'int4' });
-  assert.equal(blocked.ok, false);
-  assert.match(blocked.reason, /not verified from primary source/);
-  const allowed = selectMediaModel({ modality: 'tts', modelId: 'qwen3-tts-1.7b', quant: 'int4', allowUnverified: true });
+  const allowed = selectMediaModel({ modality: 'tts', modelId: 'qwen3-tts-1.7b', quant: 'int4' });
   assert.equal(allowed.ok, true);
   assert.equal(allowed.backend, 'qwentts');
-  assert.ok(allowed.warnings.some(w => w.includes('japanese: unverified')));
-  assert.ok(allowed.warnings.some(w => w.includes('voiceClone: unverified')));
+  assert.deepEqual(allowed.warnings, []);
+  const smallClone = selectMediaModel({ modality: 'tts', task: 'tts-voice-clone', modelId: 'qwen3-tts-0.6b', quant: 'int4' });
+  assert.equal(smallClone.ok, true);
+  assert.equal(selectMediaModel({ modality: 'image', task: 'image-edit', modelId: 'qwen-image-edit-2511', quant: 'int4' }).ok, true);
   const edit = selectMediaModel({ modality: 'image', task: 'image-inpaint', modelId: 'qwen-image-2512', quant: 'int4' });
   assert.equal(edit.ok, false);
+  assert.match(edit.reason, /does not support image-inpaint/);
   assert.equal(selectMediaModel({ modality: 'image', task: 'image-edit', modelId: 'qwen-image-2.1-turbo', quant: 'int4', allowUnverified: true }).ok, true);
   const clone = selectMediaModel({ modality: 'tts', task: 'tts-voice-clone', modelId: 'kokoro-82m', quant: 'fp16', allowUnverified: true });
   assert.equal(clone.ok, false);

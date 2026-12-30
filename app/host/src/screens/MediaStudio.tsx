@@ -7,14 +7,32 @@ import { api } from '../lib/client';
 import { useImeKeys } from '../lib/ime-keys';
 
 type Modality = 'image' | 'tts' | 'video';
+type MediaDownload = {
+    state: string; path: string; bytes: number; progress: number | null;
+    updatedAt: number | null; note: string;
+};
+type MediaFit = {
+    ok: boolean; peakMib: number; requiredDiskMib: number; diskFreeMib: number | null;
+    fitsRx: boolean; fitsRtx: boolean; swapGuard: boolean; zeroSwapGuard: boolean;
+    reason: string; warnings: string[];
+};
+type MediaBackend = {
+    id: string; title: string; envVar: string;
+    binary: { ok: boolean; path?: string; reason: string };
+};
 type MediaModel = {
     id: string; title: string; modality: Modality; backend: string; primary: boolean;
     license: string; caps: string[]; quants: Record<string, number | null>;
-    verification: string; note: string;
+    hfId?: string; defaultQuant?: string; verification: string; note: string;
+    download?: MediaDownload; fit?: MediaFit;
 };
 type MediaConfig = {
-    enabled: boolean; runnerAvailable: boolean;
-    models: MediaModel[]; verificationNote: string;
+    enabled: boolean; runnerAvailable: boolean; runnerMode: string;
+    backends: MediaBackend[]; models: MediaModel[];
+    rxCapMib?: number; rtxCapMib?: number; ramMib?: number;
+    diskFreeMib: number | null; swapBytes: number;
+    swapGuard: boolean; zeroSwapGuard: boolean; downloadEnabled: boolean;
+    verifiedAt?: string; verificationNote: string;
 };
 type MediaJob = {
     id: string; modality: Modality; task: string; model: string; backend: string;
@@ -43,6 +61,7 @@ export function MediaStudioScreen() {
     const [maskPath, setMaskPath] = useState('');
     const [error, setError] = useState('');
     const [pending, setPending] = useState(false);
+    const [fitResult, setFitResult] = useState<MediaFit | null>(null);
     const ime = useImeKeys();
     const load = useCallback(async () => {
         try {
@@ -82,6 +101,47 @@ export function MediaStudioScreen() {
         <p className="small muted">{tr("Medias run through external backends (stable-diffusion.cpp / qwentts.cpp); Strata schedules jobs, selects models and enforces VRAM exclusion. No media binary is bundled, and no GPU measurement has been run here.")}</p>
         {config && !config.enabled ? <ErrorNotice message={tr("Media integration is off. Set STRATA_MEDIA_STUDIO=1 and provide a backend runner to enable it.")}/> : null}
         {config && !config.runnerAvailable ? <ErrorNotice message={tr("No media backend binary configured; jobs cannot start until a runner is attached.")}/> : null}
+        {config && config.swapGuard === false ? <ErrorNotice message={tr(`OS swap is active (${config.swapBytes} bytes); the zero-swap invariant blocks media jobs.`)}/> : null}
+        <section className="stack" style={{ gap: 8 }}>
+          <h2 className="h3">{tr("Models and backends")}</h2>
+          <p className="small muted">{tr(`Budgets: RX 7800 XT ${config?.rxCapMib ?? 15872} MiB · RTX 3060 ${config?.rtxCapMib ?? 12288} MiB · RAM ${config?.ramMib ?? 32768} MiB · disk free ${config?.diskFreeMib === null || config?.diskFreeMib === undefined ? 'unknown' : `${config.diskFreeMib} MiB`} · swap ${config?.swapBytes ?? 0} B (0 B required)`)}</p>
+          <p className="xs muted">{tr("Downloads are not automated in this offline build: place SHA-pinned GGUF packs in the media-models folder, then refresh to see download state. Verified tags come from HF API metadata (2026-12-30); MiB sizes are estimates, not hardware measurements.")}</p>
+          {(config?.backends ?? []).map(b => <p key={b.id} className="small muted">
+            {tr(`${b.title}: `)}{b.binary.ok
+              ? tr(`found ${b.binary.path}`)
+              : tr(`not configured — set ${b.envVar}`)}
+          </p>)}
+          <div className="stack" style={{ gap: 6 }}>
+            {(config?.models ?? []).map(m => {
+              const dl = m.download;
+              const fit = m.fit;
+              return <div key={m.id} className="card">
+                <div className="row" style={{ gap: 8, justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                  <strong>{tr(m.title)}{m.primary ? ' ★' : ''}</strong>
+                  <span className="xs muted">{tr(dl?.state ?? 'not-downloaded')}</span>
+                </div>
+                <p className="xs muted">{tr(`${m.hfId ?? 'HF id unverified'} · ${m.license} · ${m.verification}`)}</p>
+                <p className="xs muted">{tr(`Caps: ${m.caps.join(', ')} · download: ${dl?.state ?? 'not-downloaded'}${fit ? ` · peak ${fit.peakMib} MiB · disk need ${fit.requiredDiskMib} MiB · RX ${fit.fitsRx ? 'fits' : 'no'} / RTX ${fit.fitsRtx ? 'fits' : 'no'} · swap guard ${fit.swapGuard ? '0 B' : 'FAILED'}` : ''}`)}</p>
+                {fit && !fit.ok ? <p className="xs muted">{tr(fit.reason)}</p> : null}
+                <div className="row" style={{ gap: 8 }}>
+                  <Btn size="sm" disabled={!fit?.ok || !config?.enabled} onClick={() => void operation(async () => {
+                    const result = await api.post<MediaFit>('/api/media/models/check-fit', { modelId: m.id, quant: m.defaultQuant });
+                    setFitResult(result);
+                  })}>{tr("Check fit")}</Btn>
+                  <Btn size="sm" disabled={!fit?.ok} onClick={() => {
+                    setModality(m.modality);
+                    setTask(m.caps[0] ?? TASKS[m.modality][0].value);
+                    setModelId(m.id);
+                    setQuant(m.defaultQuant ?? 'int4');
+                    setFitResult(fit ?? null);
+                    setError('');
+                  }}>{tr("Use model")}</Btn>
+                </div>
+              </div>;
+            })}
+          </div>
+          {fitResult ? <p className="small muted">{tr(fitResult.reason)}{fitResult.warnings.length ? ` · ${tr(fitResult.warnings.join(' · '))}` : ''}</p> : null}
+        </section>
         <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
           <Select ariaLabel={tr("Media type")} value={modality} options={[{ value: 'image', label: 'Image' }, { value: 'tts', label: 'TTS' }, { value: 'video', label: 'Video' }]} onChange={v => {
             setModality(v as Modality); setTask(TASKS[v as Modality][0].value); setModelId(''); setError('');

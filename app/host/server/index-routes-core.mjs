@@ -600,6 +600,29 @@ export function createCoreApiRoutes(ctx) {
       const result = await mediaIntegration.start(body);
       return json(res, result.ok ? 200 : 400, result);
     }],
+    ['GET /api/media/models', (_req, res) => {
+      if (!mediaIntegration?.enabled) return error(res, 404, 'Media integration is disabled.');
+      const c = mediaIntegration.catalog();
+      return json(res, 200, {
+        enabled: c.enabled, models: c.models, backends: c.backends,
+        rxCapMib: c.rxCapMib, rtxCapMib: c.rtxCapMib, ramMib: c.ramMib,
+        diskFreeMib: c.diskFreeMib, swapBytes: c.swapBytes,
+        swapGuard: c.swapGuard, zeroSwapGuard: c.zeroSwapGuard,
+        downloadEnabled: c.downloadEnabled,
+        verifiedAt: c.verifiedAt, verifiedSources: c.verifiedSources,
+        downloadStates: c.downloadStates,
+      });
+    }],
+    ['POST /api/media/models/check-fit', async (req, res) => {
+      if (!mediaIntegration?.enabled) return error(res, 404, 'Media integration is disabled.');
+      return json(res, 200, mediaIntegration.checkFit(await readJsonObject(req)));
+    }],
+    ['POST /api/media/download-state', async (req, res) => {
+      if (!mediaIntegration?.enabled) return error(res, 404, 'Media integration is disabled.');
+      const body = await readJsonObject(req);
+      const result = mediaIntegration.setDownloadState(body.modelId, body.quant ?? '', body);
+      return json(res, result.ok ? 200 : 400, result);
+    }],
     ['GET /api/runtime', (_req, res) => json(res, 200, runtimeState())],
     ['POST /api/runtime/plan', async (req, res) => json(res, 200, runtimeModels.plan(await readJsonObject(req)))],
     ['POST /api/runtime/load', async (req, res) => {

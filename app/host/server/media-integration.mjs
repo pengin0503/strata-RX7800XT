@@ -19,6 +19,13 @@
  * GPU NOT RUN; no performance claims.
  */
 
+import {
+  VERIFIED_AT, VERIFICATION_TAG, VERIFIED_SOURCES, ADDITIONAL_MODELS,
+  applyVerifiedCatalog, defaultQuantFor, checkModelFit, createDownloadStateStore,
+  diskFreeMibOf, RX_CAP_MIB as CATALOG_RX_CAP, RTX_CAP_MIB as CATALOG_RTX_CAP,
+  RAM_CAP_MIB as CATALOG_RAM_CAP,
+} from './media-catalog.mjs';
+
 export const RX_CAP_MIB = 15872;   // headless cap (15360 display)
 export const RTX_CAP_MIB = 12288;  // RTX 3060 12 GiB
 export const RAM_CAP_MIB = 32768;  // 32 GiB DDR5, 0 B swap
@@ -27,6 +34,7 @@ export const BACKENDS = Object.freeze({
   sdcpp: Object.freeze({
     id: 'sdcpp',
     title: 'stable-diffusion.cpp (sd-cli)',
+    envVar: 'STRATA_SDCPP_BIN',
     modality: ['image', 'video'],
     weights: 'GGUF',
     vendors: 'Vulkan / CUDA (ROCm path unverified)',
@@ -37,6 +45,7 @@ export const BACKENDS = Object.freeze({
   qwentts: Object.freeze({
     id: 'qwentts',
     title: 'qwentts.cpp / llama.cpp Qwen3-TTS (GGML)',
+    envVar: 'STRATA_QWENTTS_BIN',
     modality: ['tts'],
     weights: 'GGUF',
     vendors: 'Vulkan / ROCm / CUDA (Japanese support unverified)',
@@ -58,7 +67,8 @@ export const BACKENDS = Object.freeze({
 
 // Each entry: caps (task ids), quants (analytic MiB estimates), requirements
 // (primary-source verification status of Japanese / voice cloning / editing).
-export const MODELS = Object.freeze([
+// Verified HF API facts (2026-12-30) are applied in MODELS below.
+const RAW_MODELS = [
   {
     id: 'qwen-image-2512', modality: 'image', backend: 'sdcpp', primary: true,
     title: 'Qwen-Image-2512 (20B MMDiT + Qwen2.5-VL-7B)',
@@ -203,7 +213,14 @@ export const MODELS = Object.freeze([
     verification: 'PRIMARY-UNVERIFIED',
     note: 'Alternative single-DiT video model; license, exact topology and sd.cpp support unverified.',
   },
+];
+
+export const MODELS = Object.freeze([
+  ...applyVerifiedCatalog(RAW_MODELS),
+  ...ADDITIONAL_MODELS,
 ]);
+
+export { VERIFIED_AT, VERIFICATION_TAG, VERIFIED_SOURCES, checkModelFit, createDownloadStateStore, defaultQuantFor };
 
 export const MODALITY_TASK = Object.freeze({
   image: 'image-t2i',
@@ -303,7 +320,7 @@ export function selectMediaModel({
   const peakMib = estimatePhaseMib(model, quant, scratchMib);
   const placement = planVramPlacement({ peakMib, llmVramMib, policy, backend: model.backend });
   const warnings = [];
-  if (model.verification !== 'REPO-DOC')
+  if (model.verification !== 'REPO-DOC' && model.verification !== VERIFICATION_TAG)
     warnings.push(`${modelId}: architecture/size/license not confirmed from primary source`);
   for (const key of ['editing', 'japanese', 'voiceClone']) {
     const status = model.requirements[key];
@@ -385,11 +402,47 @@ export function createMediaIntegration({
   rtxCapMib = RTX_CAP_MIB,
   ramMib = RAM_CAP_MIB,
   llmVramMib = 0,
+  llmRtxVramMib = 0,
+  modelsDir = '',
+  diskFreeMib = null,
+  swapBytes = 0,
+  statfs,
+  exists,
+  now,
 } = {}) {
   const jobs = [];
   const cancels = new Map();
   let seq = 0;
   let activeId = null;
+  const downloads = createDownloadStateStore({ modelsDir, statfs, exists, now });
+  const freeDiskMib = () => Number.isFinite(diskFreeMib) ? diskFreeMib : downloads.diskFreeMib();
+
+  const backendBinaries = () => {
+    const discovered = runner?.snapshot?.().binaries ?? null;
+    return Object.fromEntries(Object.values(BACKENDS).map(b => [b.id,
+      discovered?.[b.id] ?? {
+        ok: false, backend: b.id,
+        reason: `Backend executable not configured; set ${b.envVar} after building ${b.title}.`,
+      },
+    ]));
+  };
+
+  const checkFit = ({
+    modelId, quant, diskFreeMib: overrideDisk = null,
+    llmVramMib: overrideLlm = llmVramMib,
+    llmRtxVramMib: overrideLlmRtx = llmRtxVramMib,
+    swapBytes: overrideSwap = swapBytes,
+    policy = 'auto',
+  } = {}) => {
+    const model = modelById(modelId);
+    const q = quant ?? defaultQuantFor(model);
+    return checkModelFit({
+      model, quant: q,
+      diskFreeMib: overrideDisk ?? freeDiskMib(),
+      llmVramMib: overrideLlm, llmRtxVramMib: overrideLlmRtx,
+      swapBytes: overrideSwap, rxCapMib, rtxCapMib, ramMib, policy,
+    });
+  };
 
   const snapshot = () => ({
     enabled,
@@ -398,15 +451,41 @@ export function createMediaIntegration({
     runnerMode,
     jobs: jobs.slice(-32),
   });
-  const catalog = () => ({
-    enabled,
-    runnerAvailable: !!runner,
-    runnerMode,
-    backends: Object.values(BACKENDS),
-    models: MODELS,
-    caps: RX_CAP_MIB,
-    verificationNote: 'PRIMARY-UNVERIFIED items require model-card / official README / license confirmation before download; no GPU measurements.',
-  });
+  const catalog = () => {
+    const binaries = backendBinaries();
+    const free = freeDiskMib();
+    return {
+      enabled,
+      runnerAvailable: !!runner,
+      runnerMode,
+      backends: Object.values(BACKENDS).map(b => ({ ...b, binary: binaries[b.id] })),
+      models: MODELS.map(m => {
+        const quant = defaultQuantFor(m);
+        return {
+          ...m,
+          defaultQuant: quant,
+          download: downloads.snapshot(m.id, quant),
+          fit: checkModelFit({
+            model: m, quant, diskFreeMib: free,
+            llmVramMib, llmRtxVramMib, swapBytes,
+            rxCapMib, rtxCapMib, ramMib,
+          }),
+        };
+      }),
+      caps: rxCapMib,
+      rxCapMib, rtxCapMib, ramMib,
+      diskFreeMib: free,
+      swapBytes,
+      swapGuard: Number(swapBytes) === 0,
+      zeroSwapGuard: true,
+      downloadEnabled: false,
+      verifiedAt: VERIFIED_AT,
+      verifiedSources: VERIFIED_SOURCES,
+      downloadStates: downloads.states,
+      binaries,
+      verificationNote: `${VERIFICATION_TAG}: HF repo id, task and license verified for listed models; all MiB figures are [ESTIMATE]. Remaining PRIMARY-UNVERIFIED items require model-card / official README / license confirmation before download; no GPU measurements.`,
+    };
+  };
 
   function cancel(id) {
     const job = jobs.find(j => j.id === id);
@@ -425,6 +504,9 @@ export function createMediaIntegration({
     if (!enabled) return { ok: false, reason: 'media integration is disabled' };
     if (!runner) return { ok: false, reason: 'no media backend runner configured (binary not bundled)' };
     if (activeId) return { ok: false, reason: `job ${activeId} is already running`, activeId };
+    const swap = Number(swapBytes);
+    if (!Number.isFinite(swap) || swap !== 0)
+      return { ok: false, reason: `OS swap is active (${swapBytes} bytes); 0 B swap invariant violated` };
     const modality = request.modality;
     if (!['image', 'tts', 'video'].includes(modality))
       return { ok: false, reason: 'modality must be image, tts or video' };
@@ -434,6 +516,8 @@ export function createMediaIntegration({
       allowUnverified: !!request.allowUnverified, llmVramMib, policy: request.gpuPolicy || 'auto',
     });
     if (!selection.ok) return selection;
+    const fit = checkFit({ modelId: selection.model, quant: selection.quant });
+    if (freeDiskMib() !== null && !fit.diskOk) return { ok: false, reason: fit.reason, fit };
     const args = buildBackendArgs({
       backend: selection.backend,
       model: modelById(selection.model),
@@ -481,5 +565,11 @@ export function createMediaIntegration({
     return { ok: job.state === 'done', job };
   }
 
-  return { enabled, catalog, snapshot, start, cancel };
+  return {
+    enabled, catalog, snapshot, start, cancel,
+    checkFit,
+    downloadState: (modelId, quant) => downloads.snapshot(modelId, quant),
+    setDownloadState: (modelId, quant, patch) => downloads.set(modelId, quant, patch),
+    downloadEntries: () => downloads.entries(),
+  };
 }

@@ -156,6 +156,13 @@ const imageModels = createImageModels({ dataDir: store.DATA_DIR, modelsDir: () =
 /* Default-OFF backend integration: STRATA_MEDIA_STUDIO=1 exposes the GUI/API,
    and STRATA_MEDIA_RUNNER=real additionally enables spawning a discovered or
    configured sd-cli / qwentts binary. No binary is bundled. */
+function readSwapBytes() {
+  try {
+    const info = readFileSync('/proc/meminfo', 'utf8');
+    const kb = name => { const m = new RegExp(`^${name}:\\s+(\\d+)\\s+kB`, 'm').exec(info); return m ? Number(m[1]) : 0; };
+    return Math.max(0, kb('SwapTotal') - kb('SwapFree')) * 1024;
+  } catch { return 0; }
+}
 const mediaEnabled = process.env.STRATA_MEDIA_STUDIO === '1';
 const mediaRunnerMode = mediaEnabled && process.env.STRATA_MEDIA_RUNNER === 'real' ? 'real' : 'off';
 const mediaIntegration = createMediaIntegration({
@@ -164,6 +171,8 @@ const mediaIntegration = createMediaIntegration({
   runner: mediaRunnerMode === 'real'
     ? createRealMediaRunner({ env: process.env })
     : null,
+  modelsDir: join(store.DATA_DIR, 'media-models'),
+  swapBytes: readSwapBytes(),
   emit: value => hub.send('media-jobs', value),
 });
 /* The installed app ships Strata Control (python + strata_control) next to the host; a source checkout has none and keeps its older paths. */

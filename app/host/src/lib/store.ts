@@ -37,6 +37,7 @@ import { purgeMigratedBrowserSessions, readBrowserSessions, HOST_FLAG_KEY } from
 import { hydrateChats } from './chat-sync';
 import { setTranslationLanguage, tr, validLanguage } from './i18n';
 import { api, ApiError, streamPost } from './client';
+import { recentlyAbsent, recordAbsent, saveAbsent } from './attach-misses';
 import type { ChatMessage, RemoteModelSelection, ServingState, Session, ToolCall } from './types';
 import {
   ARCHIVED_CHAT_RETENTION_MS,
@@ -658,6 +659,15 @@ export function importMarkdownConversation(text: string): string | null {
 
 export async function sendMessage(text: string, options: { fromLoop?: boolean; goalAction?: 'resume'; planId?: string; shown?: string; title?: string; markdown?: boolean; reattach?: string; requestId?: string; wake?: boolean } = {}) {
   const reattach = options.reattach;
+  if (reattach && options.requestId && !options.wake && recentlyAbsent(reattach, options.requestId)) {
+    // This exact turn was already confirmed gone in this window: keep the
+    // partial reply settled instead of asking again on every reload.
+    const cached = state.sessions.find((s) => s.id === reattach);
+    const last = cached?.messages.at(-1);
+    if (last?.role === 'assistant' && last.streaming)
+      patchSession(reattach, (s) => ({ ...s, messages: s.messages.map((m) => (m.id === last.id ? { ...m, streaming: false, drafts: undefined } : m)) }));
+    return;
+  }
   if (state.streaming && !reattach) {
     const waiting = state.activeSession, line = text.trim();
     if (waiting && line && !options.planId && !options.goalAction) {
@@ -937,6 +947,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     if (isCurrentTurn()) {
       flushWaiting();
       if (reattach && (err as { status?: number } | null)?.status === 404) {
+        if (options.requestId && !options.wake) { recordAbsent(reattach, options.requestId); saveAbsent(); }
         patchAssistant((m) => ({ ...m, streaming: false, drafts: undefined }));
       } else if (!turnAbort.signal.aborted && (err as { name?: string } | null)?.name !== 'AbortError') {
         // A thrown stream error is the same failure as an SSE error frame: show plain words with a next step,
@@ -1021,7 +1032,8 @@ async function runTakeOverTurns() {
   for (const [chatId, requestIds] of wokenByChat) if (!liveTurns.has(chatId)) void requestIds.reduce<Promise<unknown>>((before, requestId) => before.then(() => sendMessage('', { reattach: chatId, requestId, wake: true })), Promise.resolve());
   const cut = state.sessions.filter(s => !live.has(s.id) && !liveTurns.has(s.id)).slice().sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1)).slice(0, 12).flatMap(s => {
     const last = s.messages[s.messages.length - 1];
-    return last?.role === 'assistant' && last.requestId && last.usageSource === undefined && !last.local ? [{ id: s.id, requestId: last.requestId }] : [];
+    return last?.role === 'assistant' && last.requestId && last.usageSource === undefined && !last.local && !recentlyAbsent(s.id, last.requestId)
+      ? [{ id: s.id, requestId: last.requestId }] : [];
   });
   await Promise.allSettled(cut.map(c => sendMessage('', { reattach: c.id, requestId: c.requestId })));
 }

@@ -152,8 +152,9 @@ inline bool send_all(int fd, std::string_view data) noexcept {
 }
 
 // KFD HTTP serve socket/read tuning opt-in (default OFF): parity with the HIP
-// Glimmer HTTP server's TCP_NODELAY, plus a 64 KiB recv buffer and one-shot
-// request-body reserve for long prompts instead of 4 KiB recv + growth copies.
+// Glimmer HTTP server's TCP_NODELAY and a 64 KiB recv buffer instead of the
+// default 4 KiB recv chunks. The one-shot request-body reserve happens for
+// every request once Content-Length is known.
 [[nodiscard]] inline bool http_tune_enabled(const char* value) noexcept {
     return value != nullptr && std::string_view(value) == "1";
 }
@@ -165,6 +166,59 @@ inline bool send_all(int fd, std::string_view data) noexcept {
 
 [[nodiscard]] constexpr size_t http_read_buffer_bytes(bool tuned) noexcept {
     return tuned ? (64u * 1024u) : 4096u;
+}
+
+[[nodiscard]] inline bool ascii_header_iequals(std::string_view a,
+                                               std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0u; i < a.size(); ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+// Parse Content-Length / reject Transfer-Encoding without allocating a lower
+// case key string for every header line. Same semantics as the original loop.
+inline bool parse_http_content_length(std::string_view headers, size_t& out_len,
+                                      bool& bad_te) noexcept {
+    out_len = 0;
+    bad_te = false;
+    size_t cur = headers.find("\r\n");
+    if (cur == std::string_view::npos) return true;
+    cur += 2u;
+    while (cur < headers.size()) {
+        const size_t next = headers.find("\r\n", cur);
+        const std::string_view line = (next == std::string_view::npos)
+            ? headers.substr(cur) : headers.substr(cur, next - cur);
+        const size_t colon = line.find(':');
+        if (colon != std::string_view::npos) {
+            const std::string_view key = line.substr(0u, colon);
+            std::string_view val = line.substr(colon + 1u);
+            while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1u);
+            while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.remove_suffix(1u);
+            if (ascii_header_iequals(key, "transfer-encoding")) {
+                bad_te = true;
+                return false;
+            }
+            if (ascii_header_iequals(key, "content-length")) {
+                if (val.empty()) return false;
+                size_t parsed = 0;
+                for (char c : val) {
+                    if (c < '0' || c > '9') return false;
+                    if (parsed > (static_cast<size_t>(4u * 1024u * 1024u)) / 10u) return false;
+                    parsed = parsed * 10u + static_cast<size_t>(c - '0');
+                }
+                out_len = parsed;
+            }
+        }
+        if (next == std::string_view::npos) break;
+        cur = next + 2u;
+    }
+    return true;
 }
 
 // KFD SSE fast-path opt-in (default OFF): single-pass JSON escaping directly
@@ -569,48 +623,6 @@ public:
     }
 
 private:
-    static bool parse_content_length(std::string_view headers, size_t& out_len, bool& bad_te) noexcept {
-        out_len = 0;
-        bad_te = false;
-        size_t cur = headers.find("\r\n");
-        if (cur == std::string_view::npos) return true;
-        cur += 2u;
-        while (cur < headers.size()) {
-            const size_t next = headers.find("\r\n", cur);
-            const std::string_view line = (next == std::string_view::npos)
-                ? headers.substr(cur) : headers.substr(cur, next - cur);
-            const size_t colon = line.find(':');
-            if (colon != std::string_view::npos) {
-                std::string key;
-                key.reserve(colon);
-                for (size_t i = 0; i < colon; ++i) {
-                    const char ch = line[i];
-                    key.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch);
-                }
-                std::string_view val = line.substr(colon + 1u);
-                while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1u);
-                while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.remove_suffix(1u);
-                if (key == "transfer-encoding") {
-                    bad_te = true;
-                    return false;
-                }
-                if (key == "content-length") {
-                    if (val.empty()) return false;
-                    size_t parsed = 0;
-                    for (char c : val) {
-                        if (c < '0' || c > '9') return false;
-                        if (parsed > (static_cast<size_t>(4u * 1024u * 1024u)) / 10u) return false;
-                        parsed = parsed * 10u + static_cast<size_t>(c - '0');
-                    }
-                    out_len = parsed;
-                }
-            }
-            if (next == std::string_view::npos) break;
-            cur = next + 2u;
-        }
-        return true;
-    }
-
     void handle_client(int cfd, const ServerCallbacks& cb) {
         const bool http_tune = http_tune_enabled(std::getenv("STRATA_KFD_HTTP_TUNE"));
         const bool fast_sse = fast_sse_enabled(std::getenv("STRATA_KFD_FAST_SSE"));
@@ -658,7 +670,8 @@ private:
                     return;
                 }
                 if (header_end != std::string::npos) {
-                    if (!parse_content_length(std::string_view(raw).substr(0, header_end), content_len, bad_te)) {
+                    if (!parse_http_content_length(std::string_view(raw).substr(0, header_end),
+                                                   content_len, bad_te)) {
                         bad_hdr = true;
                         break;
                     }
@@ -667,7 +680,9 @@ private:
                                   "{\"error\":{\"message\":\"Request body exceeds 4 MiB limit\"}}");
                         return;
                     }
-                    if (http_tune) raw.reserve(header_end + 4u + content_len);
+                    // Reserve the exact body size once instead of growing and
+                    // copying the request buffer through several powers of two.
+                    raw.reserve(header_end + 4u + content_len);
                 }
             }
             if (header_end != std::string::npos && raw.size() >= header_end + 4u + content_len) {

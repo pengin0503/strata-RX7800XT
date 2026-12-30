@@ -3652,6 +3652,52 @@ void test_http_json_response_format() {
         strata::glimmer::serve_sse::StreamMetrics{}, true));
 }
 
+// 45b2b. Allocation-free HTTP header scan matches the original Content-Length
+// and Transfer-Encoding rules.
+void test_http_content_length_parse() {
+    using http_serve::parse_http_content_length;
+    size_t len = 0u;
+    bool bad_te = false;
+    KFD_CHECK(parse_http_content_length(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 123\r\n\r\n",
+        len, bad_te));
+    KFD_CHECK(len == 123u && !bad_te);
+    KFD_CHECK(parse_http_content_length("GET / HTTP/1.1\r\n\r\n", len, bad_te));
+    KFD_CHECK(len == 0u && !bad_te);
+    KFD_CHECK(parse_http_content_length(
+        "POST / HTTP/1.1\r\ncOnTeNt-LeNgTh:\t 42 \r\nX: y\r\n\r\n", len, bad_te));
+    KFD_CHECK(len == 42u && !bad_te);
+    // Last Content-Length wins; missing colon lines are ignored.
+    KFD_CHECK(parse_http_content_length(
+        "POST / HTTP/1.1\r\nBrokenLine\r\nContent-Length: 7\r\ncontent-length: 9\r\n\r\n",
+        len, bad_te));
+    KFD_CHECK(len == 9u && !bad_te);
+    // Transfer-Encoding is rejected case-insensitively regardless of position.
+    bad_te = false;
+    KFD_CHECK(!parse_http_content_length(
+        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n",
+        len, bad_te));
+    KFD_CHECK(bad_te);
+    bad_te = false;
+    KFD_CHECK(!parse_http_content_length(
+        "POST / HTTP/1.1\r\nCONTENT-LENGTH: 4\r\nTRANSFER-ENCODING: identity\r\n\r\n",
+        len, bad_te));
+    KFD_CHECK(bad_te);
+    // Invalid or oversized lengths fail, matching the 4 MiB cap.
+    bad_te = false;
+    KFD_CHECK(!parse_http_content_length("POST / HTTP/1.1\r\nContent-Length:\r\n\r\n", len, bad_te));
+    KFD_CHECK(!parse_http_content_length("POST / HTTP/1.1\r\nContent-Length: 12a\r\n\r\n", len, bad_te));
+    KFD_CHECK(!parse_http_content_length("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", len, bad_te));
+    KFD_CHECK(!parse_http_content_length(
+        "POST / HTTP/1.1\r\nContent-Length: 41943050\r\n\r\n", len, bad_te));
+    KFD_CHECK(parse_http_content_length(
+        "POST / HTTP/1.1\r\nContent-Length: 4194304\r\n\r\n", len, bad_te));
+    KFD_CHECK(len == 4194304u && !bad_te);
+    // Header-only input without a CRLF terminator yields no body length.
+    KFD_CHECK(parse_http_content_length("POST / HTTP/1.1", len, bad_te));
+    KFD_CHECK(len == 0u && !bad_te);
+}
+
 // 45b3. One-pass OpenAI request parser matches the generic read_fields pipeline
 // for chat and completion bodies, including duplicates, escapes and failures.
 void test_openai_request_single_pass_parity() {
@@ -5955,6 +6001,7 @@ int main() {
     test_fast_sse_host_path();
     test_stop_matcher_push_into_reuse();
     test_http_json_response_format();
+    test_http_content_length_parse();
     test_openai_request_single_pass_parity();
     test_gguf_memory_load_path();
     test_tokenizer_flat_vocab_hash();

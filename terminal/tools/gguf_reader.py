@@ -215,6 +215,33 @@ class GGUFFile:
             raise ValueError(f"unknown metadata value type {t}")
         return GGUF_META[t]
 
+    def _strings(self, fh, count, keep):
+        # Every remaining string needs at least an eight-byte length. Reading
+        # that much (capped at 64 KiB) never consumes the next field or tensor.
+        values = [] if keep else None
+        length = struct.Struct("<Q").unpack_from
+        while count:
+            block = self._read(fh, min(count * 8, 65536))
+            pos = 0
+            while pos < len(block):
+                # A prefix or its body may straddle the block boundary.
+                if pos + 8 > len(block):
+                    block = block[pos:] + self._read(fh, pos + 8 - len(block))
+                    pos = 0
+                n = length(block, pos)[0]
+                pos += 8
+                end = pos + n
+                if keep:
+                    raw = block[pos:end]
+                    if end > len(block):
+                        raw += self._read(fh, end - len(block))
+                    values.append(raw.decode("utf-8", "replace"))
+                elif end > len(block):
+                    self._skip(fh, end - len(block))
+                pos = end
+                count -= 1
+        return values
+
     def _value(self, fh, keep=True):
         (t,) = self._unpack(fh, "<I")
         name, size = self._meta_type(t)
@@ -231,12 +258,7 @@ class GGUFFile:
                 raise ValueError("nested metadata arrays are not supported")
             if ename == "string":
                 self._count(fh, count, 8, "array strings")
-                if keep:
-                    return [self._str(fh) for _ in range(count)]
-                for _ in range(count):
-                    (n,) = self._unpack(fh, "<Q")
-                    self._skip(fh, n)
-                return None
+                return self._strings(fh, count, keep)
             self._count(fh, count, esize, "array elements")
             if keep:
                 return list(self._unpack(fh, f"<{count}{_META_FMT[ename]}"))

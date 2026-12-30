@@ -145,6 +145,7 @@ class ReaderCompatibility(unittest.TestCase):
             projected = GGUFFile(self.path, keep_metadata={"general.name"}.__contains__)
         self.assertEqual(projected.metadata, {"general.name": "Swift", "general.alignment": 64})
         self.assertEqual((projected.tensors, projected.data_start), (full.tensors, full.data_start))
+        self.assertLess(read.call_count, 100)  # batch length prefixes even for omitted vocabularies
         self.assertTrue(all(c.args[-1] != 4096 for c in read.call_args_list))
         self.assertEqual(sum(c.args[-1] == 3 for c in read.call_args_list), 1)  # tensor name only
 

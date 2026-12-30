@@ -276,6 +276,30 @@ export const OPTIN_FLAG_SPECS = Object.freeze([
     defaultValue: '0',
     category: 'transfer',
   }),
+  Object.freeze({
+    key: 'STRATA_KFD_QUIET_LEND',
+    label: 'KFD No-Lend Prompt Buffers',
+    pr: 'rx7800xt-opt',
+    description: 'Keep prompt buffers instead of lending cache slots, avoiding per-prompt copy-back on the no-lend KFD class (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'prefill',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_SYSTEM_PREFIX',
+    label: 'KFD System-Prefix Checkpoint',
+    pr: 'rx7800xt-opt',
+    description: 'Arm the GTT system-prefix ring checkpoint for repeated system prompts on uncompressed FP16 KV (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'prefill',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_COMPRESSED_ROLLBACK',
+    label: 'KFD Compressed-KV Rollback Guard',
+    pr: 'rx7800xt-opt',
+    description: 'Enable the port 44 host-side compressed-KV rollback guard/planner (host guard only; unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'vram',
+  }),
 ]);
 
 export const OPTIN_FLAG_KEYS = Object.freeze(OPTIN_FLAG_SPECS.map(spec => spec.key));

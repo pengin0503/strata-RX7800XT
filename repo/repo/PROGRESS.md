@@ -668,3 +668,5 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
 # wave24-hy-host — GUI host implementation (2026-12-30)
 
 - **Item 1 — `549ab5d8317b7d9ef8a9788a2b8179a495d7f541`:** `app/host/server/completion-stream.mjs` (new), `app/host/server/inference.mjs`, `app/host/tests/completion-stream-trailing-wait.test.mjs` (new), `app/host/tests/proxy-completion-open-trail.test.mjs` (new): design-origin X02 — extracted pure SSE framing into `readCompletionStream()` and added a fixed 1 s trail deadline after the first `finish_reason` (never extended by duplicate finish reasons), with `[DONE]` immediate exit, bounded reader cancel, abort race, and full timer cleanup. Pristine reproduced the real hang when an engine keeps the SSE connection open without `[DONE]`. Targeted offline tests: 7/7 new + 59/59 owned PASS; `npm run typecheck` PASS; patch apply/reverse PASS. No perf claims; GPU NOT RUN.
+
+- **Followup `20261230T033558-345ad0ed` applied:** GitHub access is API ONLY (`gh_commit.py` / `strata-tip.sh`); no `git fetch`, `git ls-remote`, `git clone`, or https git remote operations from this point on.

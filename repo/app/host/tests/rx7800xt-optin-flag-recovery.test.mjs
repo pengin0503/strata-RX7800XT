@@ -13,6 +13,7 @@ import {
   isFlagTruthy,
   normalizeOptinFlags,
   parseOptinSpecs,
+  preserveOptinDraft,
   recoverOptinFlagSpecs,
   resolveOptinSpecPayload,
   serializeOptinFlags,
@@ -122,7 +123,24 @@ test('normalizing saved and draft flags against recovered specs preserves unsave
   assert.equal(isFlagTruthy('off'), false);
 });
 
+test('preserveOptinDraft keeps unsaved edits across a refresh and adopts untouched server values', () => {
+  const saved = normalizeOptinFlags({ STRATA_Q8_INPLACE: '0', STRATA_KFD_GGUF_PREFETCH: '0' }, SERVER_SPECS);
+  const draft = { ...saved, STRATA_Q8_INPLACE: true };
+  const nextSaved = normalizeOptinFlags({ STRATA_Q8_INPLACE: '0', STRATA_KFD_GGUF_PREFETCH: '1' }, SERVER_SPECS);
+  const rebased = preserveOptinDraft(draft, saved, nextSaved, SERVER_SPECS);
+
+  assert.equal(rebased.STRATA_Q8_INPLACE, true, 'unsaved toggle survives refresh');
+  assert.equal(rebased.STRATA_KFD_GGUF_PREFETCH, true, 'untouched toggle follows server');
+  assert.equal(Object.keys(rebased).length, SERVER_SPECS.length);
+  assert.equal(flagsEqual(rebased, nextSaved, SERVER_SPECS), false, 'dirty state stays visible');
+
+  const clean = preserveOptinDraft(saved, saved, nextSaved, SERVER_SPECS);
+  assert.deepEqual(clean, nextSaved, 'a clean draft matches the refreshed saved flags');
+});
+
 test('drawer wires recovery helper, plain-language alert, retry, and signaled refreshes', () => {
+  assert.match(drawer, /preserveOptinDraft\(/);
+  assert.match(drawer, /setDraftOptinFlagsNow\(nextDraft\)/);
   assert.match(drawer, /from '\.\/optin-flag-recovery';/);
   assert.match(drawer, /recoverOptinFlagSpecs\(lastOptinSpecsRef\.current\)/);
   assert.match(drawer, /resolveOptinSpecPayload\(parsed\?\.specs, lastOptinSpecsRef\.current\)/);

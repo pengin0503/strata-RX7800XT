@@ -114,3 +114,22 @@ export function flagsEqual(
 ): boolean {
   return specs.every(({ key }) => Boolean(a[key]) === Boolean(b[key]));
 }
+
+/**
+ * Rebase an unsaved opt-in draft onto freshly loaded saved flags: keep toggles the
+ * person changed, and adopt server values for toggles they did not touch, so a
+ * refresh never silently discards an in-progress edit.
+ */
+export function preserveOptinDraft(
+  previousDraft: Readonly<OptinFlagsMap>,
+  previousSaved: Readonly<OptinFlagsMap>,
+  nextSaved: Readonly<OptinFlagsMap>,
+  specs: readonly OptinFlagSpec[],
+): OptinFlagsMap {
+  const out: OptinFlagsMap = {};
+  for (const { key } of specs) {
+    const wasChanged = Boolean(previousDraft[key]) !== Boolean(previousSaved[key]);
+    out[key] = wasChanged ? Boolean(previousDraft[key]) : Boolean(nextSaved[key]);
+  }
+  return out;
+}

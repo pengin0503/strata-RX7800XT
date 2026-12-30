@@ -19,6 +19,7 @@ import {
   isFlagTruthy,
   normalizeOptinFlags,
   parseOptinSpecs,
+  preserveOptinDraft,
   recoverOptinFlagSpecs,
   resolveOptinSpecPayload,
   serializeOptinFlags,
@@ -476,6 +477,17 @@ export function Rx7800XtDrawer({
   const [optinLoadError, setOptinLoadError] = useState('');
   const [savedOptinFlags, setSavedOptinFlags] = useState<OptinFlagsMap>(() => normalizeOptinFlags(null, FALLBACK_OPTIN_SPECS));
   const [draftOptinFlags, setDraftOptinFlags] = useState<OptinFlagsMap>(() => normalizeOptinFlags(null, FALLBACK_OPTIN_SPECS));
+  const savedOptinFlagsRef = useRef<OptinFlagsMap>(savedOptinFlags);
+  const draftOptinFlagsRef = useRef<OptinFlagsMap>(draftOptinFlags);
+  const setSavedOptinFlagsNow = (next: OptinFlagsMap) => {
+    savedOptinFlagsRef.current = next;
+    setSavedOptinFlags(next);
+  };
+  const setDraftOptinFlagsNow = (patch: OptinFlagsMap | ((prev: OptinFlagsMap) => OptinFlagsMap)) => {
+    const next = typeof patch === 'function' ? patch(draftOptinFlagsRef.current) : patch;
+    draftOptinFlagsRef.current = next;
+    setDraftOptinFlags(next);
+  };
   const [activeFlagsOpen, setActiveFlagsOpen] = useState(true);
   const [abModel, setAbModel] = useState('');
   const abModelPath = abModel.trim();
@@ -546,8 +558,8 @@ export function Rx7800XtDrawer({
         lastOptinSpecsRef.current = specs;
         setLastOptinSpecs(specs);
         setOptinResp(null);
-        setSavedOptinFlags(prev => normalizeOptinFlags(prev, specs));
-        setDraftOptinFlags(prev => normalizeOptinFlags(prev, specs));
+        setSavedOptinFlagsNow(normalizeOptinFlags(savedOptinFlagsRef.current, specs));
+        setDraftOptinFlagsNow(normalizeOptinFlags(draftOptinFlagsRef.current, specs));
         setOptinLoadError(plainFailureText('Could not load opt-in flags.').message);
       };
       try {
@@ -563,8 +575,14 @@ export function Rx7800XtDrawer({
         lastOptinSpecsRef.current = specs;
         setLastOptinSpecs(specs);
         const normalized = normalizeOptinFlags(parsed?.flags, specs);
-        setSavedOptinFlags(normalized);
-        setDraftOptinFlags(normalized);
+        const nextDraft = preserveOptinDraft(
+          draftOptinFlagsRef.current,
+          savedOptinFlagsRef.current,
+          normalized,
+          specs,
+        );
+        setSavedOptinFlagsNow(normalized);
+        setDraftOptinFlagsNow(nextDraft);
         setOptinLoadError('');
       } catch {
         if (!mountedRef.current || sig?.aborted) return;
@@ -1070,7 +1088,7 @@ export function Rx7800XtDrawer({
                           disabled={busy}
                           aria-pressed={isActive}
                           aria-label={label}
-                          onClick={() => setDraftOptinFlags({ ...preset.flags })}
+                          onClick={() => setDraftOptinFlagsNow({ ...preset.flags })}
                         >
                           {label}
                         </Btn>
@@ -1095,7 +1113,7 @@ export function Rx7800XtDrawer({
                             className="st-toggle"
                             disabled={busy}
                             onClick={() =>
-                              setDraftOptinFlags((prev) => ({
+                              setDraftOptinFlagsNow((prev) => ({
                                 ...prev,
                                 [flag.key]: !prev[flag.key],
                               }))

@@ -3947,6 +3947,32 @@ void test_fast_utf8_validator_parity() {
     ::unsetenv("STRATA_KFD_FAST_UTF8");
 }
 
+// 44i. Host dead-code cleanup: surviving loader mapping, synthetic GGUF KV
+// builder, chat-template tool rendering and sampling defaults remain intact.
+void test_engine_host_dead_code_cleanup() {
+    using namespace strata::glimmer;
+    loader::MappedGgufFile mapped;
+    mapped.open_from_memory({1, 2, 3}, "mem");
+    KFD_CHECK(mapped.is_open() && mapped.size() == 3U && mapped.bytes()[1] == 2U);
+    loader::SyntheticGgufBuilder builder;
+    builder.add_kv_string("general.architecture", "muse-glimmer");
+    builder.add_kv_u32("muse-glimmer.block_count", 52U);
+    const auto gguf = builder.build();
+    KFD_CHECK(gguf.size() > 32U && gguf[0] == 'G' && gguf[3] == 'F');
+    SamplingDefaults sampling;
+    KFD_CHECK(sampling.temperature == 1.0f && sampling.top_p == 0.95f &&
+              sampling.top_k == 64);
+    ToolDef tool{"weather", "Get the weather", R"({"type":"object"})"};
+    ChatMessage user;
+    user.role = "user";
+    user.content.push_back({ContentPart::Type::kText, "hello"});
+    const std::string rendered = render_chat_template({user}, {tool}, {});
+    KFD_CHECK(rendered.find("Available tools:") != std::string::npos);
+    KFD_CHECK(rendered.find("weather") != std::string::npos);
+    KFD_CHECK(rendered.find("Get the weather") != std::string::npos);
+    KFD_CHECK(rendered.find("hello") != std::string::npos);
+}
+
 // 45c. Model-independent GGUF load path: memory-backed GgufCursor, mapped
 // weight-map inspection and tokenizer load produce identical metadata/IDs to
 // the legacy file path (STRATA_KFD_GGUF_MMAP_PARSE=1, default OFF).
@@ -6240,6 +6266,7 @@ int main() {
     test_http_content_length_parse();
     test_openai_request_single_pass_parity();
     test_fast_utf8_validator_parity();
+    test_engine_host_dead_code_cleanup();
     test_gguf_memory_load_path();
     test_tokenizer_flat_vocab_hash();
     test_tokenizer_flat_merge_ranks();

@@ -149,19 +149,7 @@ struct VocabBitmask202k {
 #endif
   }
 
-#if STRATA_JSON_MASK_HAS_EXT_WAVE2
-  [[nodiscard]] constexpr strata::core::ext_wave2::AdaptiveMaskStoreType
-  recommended_store_type(uint32_t accepted_count, uint32_t rejected_count) const noexcept {
-    return strata::core::ext_wave2::select_adaptive_mask_store(accepted_count, rejected_count);
-  }
-#endif
 };
-
-#if STRATA_JSON_MASK_HAS_EXT_WAVE2
-inline void heal_forced_json_tokens(std::vector<int32_t>& forced_tokens, bool last_is_prefix) {
-  strata::core::ext_wave2::heal_jump_forward_tokens(forced_tokens, last_is_prefix);
-}
-#endif
 
 static_assert(sizeof(VocabBitmask202k) == kBitmaskBytes,
               "VocabBitmask202k must have zero padding beyond 25,256 bytes");

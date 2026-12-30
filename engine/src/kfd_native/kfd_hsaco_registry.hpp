@@ -216,15 +216,6 @@ public:
         return nullptr;
     }
 
-    [[nodiscard]] uint64_t find_object_va(std::string_view substr) const noexcept {
-        for (const auto& m : modules_) {
-            for (const auto& [name, va] : m.image.objects) {
-                if (name.find(substr) != std::string::npos) return va;
-            }
-        }
-        return 0ull;
-    }
-
     // Packs explicit + COv5 implicit args and emits PM4 dispatch into a StaticIB.
     template <typename ExplicitArgsT>
     static Result<void> emit_kernel(pm4::StaticIB& ib,

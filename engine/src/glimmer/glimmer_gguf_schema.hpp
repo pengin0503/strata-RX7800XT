@@ -61,7 +61,6 @@ struct GgufKeys {
   static constexpr std::string_view kAttnHeadCount = "muse-glimmer.attention.head_count";
   static constexpr std::string_view kAttnHeadCountKv = "muse-glimmer.attention.head_count_kv";
   static constexpr std::string_view kAttnKeyLength = "muse-glimmer.attention.key_length";
-  static constexpr std::string_view kAttnValueLength = "muse-glimmer.attention.value_length";
   static constexpr std::string_view kAttnRmsEps = "muse-glimmer.attention.layer_norm_rms_epsilon";
   static constexpr std::string_view kAttnSlidingWindow = "muse-glimmer.attention.sliding_window";
   static constexpr std::string_view kAttnSlidingPattern =
@@ -73,8 +72,6 @@ struct GgufKeys {
   // DFlash-2 drafter ("dflash")
   static constexpr std::string_view kDFlashContextLength = "dflash.context_length";
   static constexpr std::string_view kDFlashBlockSize = "dflash.block_size";
-  static constexpr std::string_view kDFlashTargetLayers = "dflash.target_layers";
-  static constexpr std::string_view kDFlashMaskTokenId = "dflash.mask_token_id";
   static constexpr std::string_view kDFlashConvKernelSize = "dflash.conv_kernel_size";
   static constexpr std::string_view kDFlashSelectorRank = "dflash.selector_rank";
   static constexpr std::string_view kDFlashSelectorTopK = "dflash.selector_top_k";

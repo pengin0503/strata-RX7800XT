@@ -243,61 +243,6 @@ emit_parent_array(TreeTopologyPreset preset) noexcept {
   return true;
 }
 
-// Wave s11p74: ancestor-closed tree pruning wrapping ext_wave3::trim_ancestor_closed.
-// Always preserves root 0 and remaps parent indices into a compact topological parent[16].
-[[nodiscard]] inline uint32_t prune_parent_array_ancestor_closed(
-    std::array<int32_t, TreeTopologyShape::kMaxWmmaNodes>& parent,
-    uint32_t node_count,
-    std::span<const float> node_scores,
-    uint32_t max_keep) noexcept {
-  const uint32_t n = std::min<uint32_t>(node_count, TreeTopologyShape::kMaxWmmaNodes);
-  if (n <= 1U || max_keep <= 1U) {
-    parent.fill(tree_spec::SpecTokenTree::kNoParent);
-    return n > 0U ? 1U : 0U;
-  }
-  const uint32_t k = std::min<uint32_t>(max_keep, n);
-  std::vector<int32_t> pvec(parent.begin(), parent.begin() + static_cast<std::ptrdiff_t>(n));
-  // Select top-k nodes by score (always including root 0) to form keep_mask, then close ancestors.
-  std::vector<uint32_t> order(n);
-  for (uint32_t i = 0U; i < n; ++i) order[i] = i;
-  std::stable_sort(order.begin() + 1, order.end(), [&](uint32_t a, uint32_t b) {
-    const float sa = (a < node_scores.size() && std::isfinite(node_scores[a])) ? node_scores[a] : 0.0f;
-    const float sb = (b < node_scores.size() && std::isfinite(node_scores[b])) ? node_scores[b] : 0.0f;
-    return sa > sb;
-  });
-  std::vector<uint8_t> keep_mask(n, 0U);
-  keep_mask[0] = 1U;
-  for (uint32_t idx = 1U; idx < k; ++idx) {
-    int32_t cur = static_cast<int32_t>(order[idx]);
-    while (cur >= 0 && static_cast<uint32_t>(cur) < n && keep_mask[static_cast<size_t>(cur)] == 0U) {
-      keep_mask[static_cast<size_t>(cur)] = 1U;
-      cur = pvec[static_cast<size_t>(cur)];
-    }
-  }
-  const auto kept = ::strata::gfx1101::ext_wave3::trim_ancestor_closed(pvec, keep_mask, k);
-  std::array<int32_t, TreeTopologyShape::kMaxWmmaNodes> remap{};
-  remap.fill(tree_spec::SpecTokenTree::kNoParent);
-  std::array<int32_t, TreeTopologyShape::kMaxWmmaNodes> out{};
-  out.fill(tree_spec::SpecTokenTree::kNoParent);
-  uint32_t out_n = 0U;
-  for (int32_t old_idx : kept) {
-    if (old_idx < 0 || static_cast<uint32_t>(old_idx) >= n) continue;
-    if (out_n >= TreeTopologyShape::kMaxWmmaNodes) break;
-    remap[static_cast<size_t>(old_idx)] = static_cast<int32_t>(out_n);
-    const int32_t old_p = parent[static_cast<size_t>(old_idx)];
-    out[out_n] = (old_p >= 0 && static_cast<uint32_t>(old_p) < n)
-                     ? remap[static_cast<size_t>(old_p)]
-                     : tree_spec::SpecTokenTree::kNoParent;
-    ++out_n;
-  }
-  if (out_n == 0U) {
-    out[0] = tree_spec::SpecTokenTree::kNoParent;
-    out_n = 1U;
-  }
-  parent = out;
-  return out_n;
-}
-
 // Helper: constructs a SpecTokenTree directly from a preset and draft tokens.
 [[nodiscard]] inline tree_spec::SpecTokenTree build_spec_tree_from_preset(
     TreeTopologyPreset preset,
@@ -390,19 +335,6 @@ class AdaptiveTreeTopologyController {
     has_accept_sample_ = false;
     has_entropy_sample_ = false;
     specter_model_ = specter_cost::SpecterCostModel{};
-  }
-
-  void update_specter_cost(int32_t drafted, int32_t accepted, float draft_ms, float verify_ms,
-                           float cur_hit_rate, bool used_suffix = false,
-                           bool flushed_pending = false) noexcept {
-    if (!cfg_.enable_specter_cost_model) return;
-    specter_model_.update(drafted, accepted, draft_ms, verify_ms, cur_hit_rate,
-                          used_suffix, flushed_pending);
-  }
-
-  [[nodiscard]] int32_t choose_specter_depth(bool suffix_mode = false) noexcept {
-    if (!cfg_.enable_specter_cost_model) return 0;
-    return specter_model_.choose_depth(cfg_.specter_max_depth, suffix_mode);
   }
 
   [[nodiscard]] const specter_cost::SpecterCostModel& specter_cost_model() const noexcept {

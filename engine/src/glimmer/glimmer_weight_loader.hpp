@@ -288,8 +288,6 @@ class MappedGgufFile {
   }
 
   [[nodiscard]] bool is_open() const noexcept { return mapped_ptr_ != nullptr && mapped_size_ > 0U; }
-  [[nodiscard]] bool is_mmap() const noexcept { return using_mmap_; }
-  [[nodiscard]] bool is_mlocked() const noexcept { return mlocked_; }
   // Best-effort page-cache readahead for the current read-only mapping.
   [[nodiscard]] bool prefetch_willneed() const noexcept {
 #if (defined(__unix__) || defined(__APPLE__)) && defined(POSIX_MADV_WILLNEED)
@@ -360,24 +358,6 @@ struct LoadedTensorView {
 
   [[nodiscard]] std::span<const uint8_t> payload() const noexcept {
     return {host_ptr, static_cast<size_t>(byte_size)};
-  }
-
-  [[nodiscard]] mckp::TensorQuantBinding to_quant_binding() const noexcept {
-    mckp::TensorQuantBinding b{};
-    if (dims.empty() || dims[0] > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
-      return b;
-    }
-    const uint64_t rows = (dims.size() >= 2U) ? dims[1] : 1ULL;
-    if (rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
-      return b;
-    }
-    b.weight_ptr = host_ptr;
-    b.n_in = static_cast<int32_t>(dims[0]);
-    b.n_out = static_cast<int32_t>(rows);
-    b.type = ggml_type;
-    b.row_stride = mckp::row_bytes(ggml_type, static_cast<size_t>(dims[0]));
-    b.global_scale = 1.0f;
-    return b;
   }
 };
 
@@ -571,17 +551,12 @@ class SyntheticGgufBuilder {
 
   void add_kv_string(std::string key, std::string val) {
     kv_entries_.push_back(KvEntry{std::move(key), strata::common::GgufValueType::String,
-                                  std::move(val), 0U, 0.0f});
+                                  std::move(val), 0U});
   }
 
   void add_kv_u32(std::string key, uint32_t val) {
     kv_entries_.push_back(KvEntry{std::move(key), strata::common::GgufValueType::Uint32,
-                                  {}, val, 0.0f});
-  }
-
-  void add_kv_f32(std::string key, float val) {
-    kv_entries_.push_back(KvEntry{std::move(key), strata::common::GgufValueType::Float32,
-                                  {}, 0U, val});
+                                  {}, val});
   }
 
   void add_tensor(std::string name,
@@ -604,11 +579,6 @@ class SyntheticGgufBuilder {
       std::memcpy(b, &v, 8);
       out.insert(out.end(), b, b + 8);
     };
-    auto push_f32 = [&](float v) {
-      uint8_t b[4];
-      std::memcpy(b, &v, 4);
-      out.insert(out.end(), b, b + 4);
-    };
     auto push_str = [&](std::string_view s) {
       push_u64(static_cast<uint64_t>(s.size()));
       out.insert(out.end(), s.begin(), s.end());
@@ -629,8 +599,6 @@ class SyntheticGgufBuilder {
         push_str(kv.str_val);
       } else if (kv.type == strata::common::GgufValueType::Uint32) {
         push_u32(kv.u32_val);
-      } else if (kv.type == strata::common::GgufValueType::Float32) {
-        push_f32(kv.f32_val);
       }
     }
 
@@ -678,7 +646,6 @@ class SyntheticGgufBuilder {
     strata::common::GgufValueType type;
     std::string str_val;
     uint32_t u32_val = 0U;
-    float f32_val = 0.0f;
   };
   struct TensorEntry {
     std::string name;

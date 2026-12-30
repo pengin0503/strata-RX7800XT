@@ -40,8 +40,6 @@ struct SpecialTokens {
   static constexpr std::string_view kVideoStr = "<|video|>";
   static constexpr std::string_view kPatchStr = "<|patch|>";
 
-  static constexpr std::array<int32_t, 2> kStopTokenIds = {kEos, kEot};
-
   [[nodiscard]] static constexpr bool is_stop_token(int32_t id) noexcept {
     return id == kEos || id == kEot;
   }
@@ -56,7 +54,6 @@ struct SpecialTokens {
 };
 
 struct SamplingDefaults {
-  bool do_sample = true;
   float temperature = 1.0f;
   float top_p = 0.95f;
   int32_t top_k = 64;
@@ -233,15 +230,6 @@ struct ToolDef {
   std::string name;
   std::string description;
   std::string parameters_json;
-  // Explicit tri-state replaces Jinja `d is sameas false` / `d is not sameas false`
-  std::optional<bool> defer_loading;
-
-  [[nodiscard]] bool is_eager() const noexcept {
-    return defer_loading.has_value() && (*defer_loading == false);
-  }
-  [[nodiscard]] bool is_deferred() const noexcept {
-    return !defer_loading.has_value() || (*defer_loading == true);
-  }
 };
 
 struct TemplateRenderOptions {

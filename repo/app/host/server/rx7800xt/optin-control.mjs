@@ -843,6 +843,7 @@ export function createOptinAbRunner({
           cwd: resolvedRepoRoot,
           shell: false,
           windowsHide: true,
+          detached: process.platform !== 'win32',
           stdio: ['ignore', 'pipe', 'pipe'],
         });
       } catch (err) {
@@ -990,6 +991,12 @@ export function createOptinAbRunner({
     const child = activeChild;
     cancelRequested = true;
     const killWith = (sig) => {
+      // The Python A/B harness can spawn engine children; on Linux it leads its
+      // own process group so cancel kills the whole group instead of leaving an
+      // orphaned benchmark/GPU process behind after GUI cancellation.
+      if (process.platform !== 'win32' && Number.isInteger(child.pid) && child.pid > 0) {
+        try { process.kill(-child.pid, sig); return; } catch { /* fall back to child */ }
+      }
       try { child.kill(sig); } catch { /* already exited */ }
     };
     killWith('SIGTERM');

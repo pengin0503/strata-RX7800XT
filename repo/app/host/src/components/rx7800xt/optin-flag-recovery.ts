@@ -20,6 +20,15 @@ export const FALLBACK_OPTIN_SPECS: readonly OptinFlagSpec[] = Object.freeze([
   'STRATA_PCIE_FAST_LINK',
 ].map(key => Object.freeze({ key })));
 
+/**
+ * Return an AbortSignal only while it is still live. An already-aborted refresh
+ * controller must never be reused by an explicit user retry/apply: passing it to
+ * a fetch would cancel the new request immediately and leave the GUI stuck.
+ */
+export function liveAbortSignal(signal?: AbortSignal | null): AbortSignal | undefined {
+  return signal && !signal.aborted ? signal : undefined;
+}
+
 export function isFlagTruthy(v: unknown): boolean {
   if (typeof v === 'boolean') return v;
   if (typeof v === 'number') return v !== 0;

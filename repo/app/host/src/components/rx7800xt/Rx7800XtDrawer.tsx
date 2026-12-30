@@ -17,6 +17,7 @@ import {
   FALLBACK_OPTIN_SPECS,
   flagsEqual,
   isFlagTruthy,
+  liveAbortSignal,
   normalizeOptinFlags,
   parseOptinSpecs,
   preserveOptinDraft,
@@ -509,7 +510,7 @@ export function Rx7800XtDrawer({
     setter: (v: T | null) => void,
     signal?: AbortSignal,
   ) => {
-    const sig = signal ?? refreshAbortRef.current?.signal;
+    const sig = signal ?? liveAbortSignal(refreshAbortRef.current?.signal);
     try {
       const data = await fetcher(sig);
       if (mountedRef.current && !sig?.aborted) setter(data && typeof data === 'object' ? data : null);
@@ -550,7 +551,7 @@ export function Rx7800XtDrawer({
 
   const loadOptinFlags = useCallback(
     async (signal?: AbortSignal) => {
-      const sig = signal ?? refreshAbortRef.current?.signal;
+      const sig = signal ?? liveAbortSignal(refreshAbortRef.current?.signal);
       const recover = () => {
         // Keep the last known spec set, saved flags and unsaved draft coherent
         // instead of silently shrinking to the 5-flag fallback while stale values linger.
@@ -595,7 +596,7 @@ export function Rx7800XtDrawer({
   const loadAbStatus = useCallback(
     async (signal?: AbortSignal) => {
       const ticket = ++abTicket.current;
-      const sig = signal ?? refreshAbortRef.current?.signal;
+      const sig = signal ?? liveAbortSignal(refreshAbortRef.current?.signal);
       try {
         const status = await api.get<OptinAbStatusResponse>('/api/rx7800xt/optin-ab/status', sig);
         if (mountedRef.current && ticket === abTicket.current && !sig?.aborted) setAbStatus(status);
@@ -616,6 +617,7 @@ export function Rx7800XtDrawer({
       return;
     }
     const ac = new AbortController();
+    refreshAbortRef.current = ac;
     setNotice('');
     setError('');
     if (tab === 'health') {
@@ -629,7 +631,11 @@ export function Rx7800XtDrawer({
       void loadAbStatus(ac.signal);
     }
     if (tab === 'tools') void loadProfiles(ac.signal);
-    return () => ac.abort();
+    return () => {
+      ac.abort();
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
+    };
   }, [open, tab, loadAbStatus, loadBootCheck, loadGovernorStatus, loadOptinFlags, loadProfiles, loadTelemetry, loadUltraTelemetry]);
 
   const abState = normalizeAbStatus(abStatus?.status);

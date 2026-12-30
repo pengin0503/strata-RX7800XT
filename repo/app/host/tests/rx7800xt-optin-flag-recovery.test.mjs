@@ -11,6 +11,7 @@ import {
   FALLBACK_OPTIN_SPECS,
   flagsEqual,
   isFlagTruthy,
+  liveAbortSignal,
   normalizeOptinFlags,
   parseOptinSpecs,
   preserveOptinDraft,
@@ -179,4 +180,25 @@ test('drawer wires recovery helper, plain-language alert, retry, and signaled re
   assert.match(drawer, /setOptinLoadError\(plainFailureText\(/);
   assert.match(drawer, /\{optinLoadError \? \([\s\S]*?role="alert"[\s\S]*?void loadOptinFlags\(\)/);
   assert.match(drawer, /void loadBootCheck\(ac\.signal\);\s*void loadUltraTelemetry\(ac\.signal\);\s*void loadGovernorStatus\(ac\.signal\);/);
+  assert.match(drawer, /liveAbortSignal\(refreshAbortRef\.current\?\.signal\)/);
+  assert.match(drawer, /refreshAbortRef\.current = ac;/);
+  assert.match(drawer, /refreshAbortRef\.current\?\.abort\(\);\s*refreshAbortRef\.current = null;/);
+  assert.equal((drawer.match(/liveAbortSignal\(refreshAbortRef\.current\?\.signal\)/g) || []).length, 3,
+    'every loader drops an already-aborted refresh signal');
+});
+
+test('liveAbortSignal drops an aborted refresh controller but keeps a live one', () => {
+  assert.equal(liveAbortSignal(undefined), undefined);
+  assert.equal(liveAbortSignal(null), undefined);
+
+  const aborted = new AbortController();
+  aborted.abort();
+  assert.equal(liveAbortSignal(aborted.signal), undefined,
+    'explicit retry/apply must fetch fresh instead of reusing an aborted refresh');
+
+  const live = new AbortController();
+  assert.equal(liveAbortSignal(live.signal), live.signal,
+    'an active refresh stays cancellable');
+  live.abort();
+  assert.equal(liveAbortSignal(live.signal), undefined);
 });

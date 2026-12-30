@@ -7,6 +7,55 @@
                         // Hoist per-layer env checks for staged fused native batches (zero static const).
                         const bool fz_need_fp16_in = fz_staged && !fz_fp4 && (fused::h11p_wanted() || fused::p1a_wanted());
                         bool fr_q_done = false;   // the layer's rows quantized to q8_1 (once per layer)
+                        struct DqGrpItem { int64_t o0; int64_t ne; int q; };
+                        DqGrpItem dq_grp[DQ];
+                        int dq_grp_n = 0;
+                        const bool dq_grp_on = [&]() -> bool {
+#if defined(STRATA_USE_HIP)
+                            const char* e = std::getenv("STRATA_PF_DQ_GROUP");
+                            if (e && e[0] == '0') return false;
+                            return T >= 128 && m.dq_gu[0] != nullptr && m.dq_d[0] != nullptr &&
+                                   (N % 64 == 0) && (kFF % 64 == 0) && kFF2 >= 256 && N >= 256;
+#else
+                            return false;
+#endif
+                        }();
+                        auto flush_dq_grp = [&]() {
+                            if (dq_grp_n <= 0) return;
+                            StrataPfGemmGroupedDesc gu_d{}, dn_d{};
+                            gu_d.N = (int) kFF2; gu_d.K = (int) N;
+                            dn_d.N = (int) N;    dn_d.K = (int) kFF;
+                            for (int gi = 0; gi < dq_grp_n; ++gi) {
+                                const auto& it = dq_grp[gi];
+                                if (it.ne <= 0) continue;
+                                gu_d.t[gu_d.n_tasks++] = {m.Xs + it.o0 * N, m.dq_gu[it.q], m.GU + it.o0 * kFF2, (int) it.ne, 0, 0};
+                                dn_d.t[dn_d.n_tasks++] = {m.Hh + it.o0 * kFF, m.dq_d[it.q], m.Dm + it.o0 * N, (int) it.ne, 0, 0};
+                            }
+                            pt.mark(kPfGemmGU, cs);
+                            if (gu_d.n_tasks < 2 || !strata_pf_gemm_f16_grouped(gu_d, m.cs)) {
+                                for (int gi = 0; gi < dq_grp_n; ++gi) {
+                                    const auto& it = dq_grp[gi];
+                                    if (it.ne > 0) m.gemm.f16(m.Xs + it.o0 * N, m.dq_gu[it.q], m.GU + it.o0 * kFF2, it.ne, kFF2, N);
+                                }
+                            }
+                            for (int gi = 0; gi < dq_grp_n; ) {
+                                int64_t r0 = dq_grp[gi].o0, rn = dq_grp[gi].ne;
+                                ++gi;
+                                while (gi < dq_grp_n && dq_grp[gi].o0 == r0 + rn) { rn += dq_grp[gi].ne; ++gi; }
+                                if (rn > 0) {
+                                    swiglu_interleaved(m.GU + r0 * kFF2, m.Hh + r0 * kFF, rn, m.cs);
+                                    if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + r0 * kFF, rn, kFF, had_block, had_sh, m.cs);
+                                }
+                            }
+                            pt.mark(kPfGemmD, cs);
+                            if (dn_d.n_tasks < 2 || !strata_pf_gemm_f16_grouped(dn_d, m.cs)) {
+                                for (int gi = 0; gi < dq_grp_n; ++gi) {
+                                    const auto& it = dq_grp[gi];
+                                    if (it.ne > 0) m.gemm.f16(m.Hh + it.o0 * kFF, m.dq_d[it.q], m.Dm + it.o0 * N, it.ne, N, kFF);
+                                }
+                            }
+                            dq_grp_n = 0;
+                        };
                         auto compute = [&](size_t j, const uint8_t* blob_dev, int slot, int32_t cslot) -> bool {
                             const int32_t e = order[j];
 #if STRATA_EXPERT_NIBBLE_BUILT
@@ -304,7 +353,7 @@
                                     return true;
                                 }
                             }
-                            const int q = (int) (j % DQ);
+                            const int q = dq_grp_on ? dq_grp_n : (int) (j % DQ);
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
@@ -319,6 +368,11 @@
                             }
                             if (slot >= 0) { if (!pf_copy_ok(cudaEventRecord(m.used[slot], m.cs), err, "expert slot release")) return false; m.used_of[slot] = slot; }
                             const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
+                            if (dq_grp_on) {
+                                dq_grp[dq_grp_n++] = {o0, ne, q};
+                                if (dq_grp_n == DQ || j + 1 == order.size()) flush_dq_grp();
+                                return true;
+                            }
                             pt.mark(kPfGemmGU, cs);
                             m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * kFF2, ne, kFF2, N);
                             swiglu_interleaved(m.GU + o0 * kFF2, m.Hh + o0 * kFF, ne, m.cs);
@@ -444,3 +498,4 @@
                             }
                             if (!release_to(m.g->n_expert)) return false;
                         }
+                        if (dq_grp_n > 0) flush_dq_grp();

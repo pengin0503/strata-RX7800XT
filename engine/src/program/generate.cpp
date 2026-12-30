@@ -12523,7 +12523,16 @@ int main(int argc, char** argv) {
         }
         const uint64_t ram_reserve_mib = strata::core::prefill_ram_reserve_mib(
             std::getenv("STRATA_PREFILL_RAM_RESERVE_MIB"), o.resident_cpu_experts);
-        if (avail_mib > 0 && avail_mib < pin_mib + extra_mib + ram_reserve_mib && !(force16 != nullptr && std::strcmp(force16, "1") == 0)) {
+        // Wave 4D-2 (Linux discrete gfx11 mmap): a 32K loan (~8.6 GiB) that exceeds available Linux page cache
+        // thrashes NVMe SSD on every chunk + refill (~43 s dead stall at 256K), whereas 16K (~4.4 GiB) fits in
+        // page cache at ~19 GB/s (refill 4.25 s -> 0.23 s). Step down until the full loan fits with 1 GiB margin.
+        const uint64_t full_loan_mib =
+            ((uint64_t) std::max<int64_t>(0, lend_slots(cand)) * strata::kernels::cpu::expert_layout().max_blob) >> 20;
+        const bool linux_gfx11_thrash =
+            !o.resident_cpu_experts && std::strcmp(o.prefill_raise_who, "gfx11") == 0 &&
+            avail_mib > 0 && full_loan_mib + 1024ull > avail_mib;
+        if (avail_mib > 0 && (avail_mib < pin_mib + extra_mib + ram_reserve_mib || linux_gfx11_thrash) &&
+            !(force16 != nullptr && std::strcmp(force16, "1") == 0)) {
             const int64_t next = strata::core::gfx12_chunk_step_down(cand);
             auto_ceiling = std::min<int64_t>(auto_ceiling, next);
             o.prefill_auto_max = std::min<int64_t>(o.prefill_auto_max, next);

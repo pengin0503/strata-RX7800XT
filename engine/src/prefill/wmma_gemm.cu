@@ -856,6 +856,16 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     if (N >= 1024 && bk64 && K % 64 == 0) {
         const int64_t grid64 = mt * ((N + 255) / 256);
         if (grid64 <= 0 || grid64 > 0x7FFFFFFFLL) return false;
+        // Wave 4D-1: for low-tile / 60-CU tail-wave single GEMMs (g128 <= 16 or 61..68), 2-WG/CU 64x128x64
+        // beats 1-WG/CU 128x256x64 by 1.09x-1.81x with 0.0 error on gfx1101 (opt-out STRATA_PF_SB64=0).
+        const char* sb64_env = std::getenv("STRATA_PF_SB64");
+        const bool sb64_on = !(sb64_env && sb64_env[0] == '0');
+        if (sb64_on && ldx == K && ldw == K && (grid64 <= 16 || (grid64 > 60 && grid64 <= 68))) {
+            dim3 block(256);
+            dim3 g_sb((uint32_t) ((N + 127) / 128), (uint32_t) ((T + 63) / 64), 1);
+            gemm_wmma_rdna3_sb_64x128x64<_Float16><<<g_sb, block, 0, s>>>(X, W, Y, T, N, K, ldy, beta);
+            return hipGetLastError() == hipSuccess;
+        }
         const unsigned grid = (unsigned) grid64;
         if (setprio) {
             pfg::kernel_bk64<true><<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K,
@@ -887,6 +897,28 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
                                                              (int) ldy, acc, (int) ldx, (int) ldw);
         }
     }
+    return hipGetLastError() == hipSuccess;
+}
+
+bool strata_pf_gemm_f16_grouped(const StrataPfGemmGroupedDesc& in_desc, void* stream) {
+    if (in_desc.n_tasks <= 0 || in_desc.n_tasks > StrataPfGemmGroupedDesc::kMaxTasks) return false;
+    if (in_desc.N < 256 || in_desc.K < 64 || (in_desc.K % 64) != 0) return false;
+    if (!strata_wmma_gfx11_device()) return false;
+    StrataPfGemmGroupedDesc d = in_desc;
+    const int nt = (d.N + 255) / 256;
+    int64_t tot = 0;
+    for (int i = 0; i < d.n_tasks; ++i) {
+        auto& tk = d.t[i];
+        if (!tk.X || !tk.W || !tk.Y || tk.M <= 0) return false;
+        if (((reinterpret_cast<uintptr_t>(tk.X) | reinterpret_cast<uintptr_t>(tk.W)) & 15u) != 0u) return false;
+        const int64_t tc = ((int64_t) tk.M + pfg::BM - 1) / pfg::BM * nt;
+        if (tc <= 0 || tot + tc > 0x7FFFFFFFLL) return false;
+        tk.tile_start = (int) tot;
+        tk.tile_count = (int) tc;
+        tot += tc;
+    }
+    if (tot <= 0) return false;
+    pfg::kernel_bk64_grouped<<<(unsigned) tot, 256, 0, static_cast<hipStream_t>(stream)>>>(d);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -1013,6 +1045,9 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     (void) X; (void) ldx; (void) W; (void) ldw; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) stream;
     return false;
 #endif
+}
+bool strata_pf_gemm_f16_grouped(const StrataPfGemmGroupedDesc&, void*) {
+    return false;
 }
 #if defined(__HIP_PLATFORM_AMD__)
 bool strata_pf_fuse_qkvz_enabled() {

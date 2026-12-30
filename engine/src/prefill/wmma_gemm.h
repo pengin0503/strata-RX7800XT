@@ -60,6 +60,30 @@ bool strata_pf_hcdown_exact_bf16(const uint16_t* X, int64_t ldx, const uint16_t*
                                  int64_t K, void* stream = nullptr);
 bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream = nullptr);
+
+/// Wave 4D-1 (opt-out STRATA_PF_DQ_GROUP=0, HIP gfx11): grouped FP16 WMMA PFG GEMM (128x256x64, SCR=0).
+/// Launches up to kMaxTasks dequantized MoE experts in a single kernel grid to eliminate 60-CU starvation
+/// and tail waves across per-expert gate/up and down GEMMs (bit-exact same WMMA arithmetic as pfg::kernel_bk64).
+struct StrataPfGemmGroupedTask {
+    const uint16_t* X;
+    const uint16_t* W;
+    float* Y;
+    int M;
+    int tile_start;
+    int tile_count;
+};
+struct StrataPfGemmGroupedDesc {
+    static constexpr int kMaxTasks = 16;
+    StrataPfGemmGroupedTask t[kMaxTasks];
+    int n_tasks;
+    int N;
+    int K;
+};
+#if defined(STRATA_USE_HIP)
+bool strata_pf_gemm_f16_grouped(const StrataPfGemmGroupedDesc& desc, void* stream = nullptr);
+#else
+inline bool strata_pf_gemm_f16_grouped(const StrataPfGemmGroupedDesc&, void* = nullptr) { return false; }
+#endif
 /// Opt-in (STRATA_PF_FUSE_QKVZ=1, default 0, HIP-only): dual-output FP16 WMMA PFG GEMM (BK=64, BN=256).
 /// Routes grouped tiles with n0 < N0 to (W0, Y0) and n0 >= N0 to (W1, Y1) in one launch, requiring
 /// N0 % 256 == 0 so every block stays purely on one operand pair with zero extra VGPRs and SCR=0.

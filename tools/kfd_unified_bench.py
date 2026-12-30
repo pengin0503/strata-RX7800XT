@@ -62,8 +62,11 @@ DFLASH_RE = re.compile(
     r"avg_accept=([\d.]+)\s+tok/r\s*\|\s*([\d.]+)\s+ms/r\s*\(draft=([\d.]+)\s+verify=([\d.]+)"
 )
 
+WRAP_ID = "swa_wrap_2132"
+WRAP_ANSWER = "STONE-4057"
+SWA_WINDOW = 2048
 WRAP_PROMPT = (
-    "The passphrase is STONE-4057. Retain it.\n"
+    f"The passphrase is {WRAP_ANSWER}. Retain it.\n"
     + "idle " * 2060
     + "\nWhat was the passphrase? Reply only with the passphrase."
 )
@@ -193,6 +196,10 @@ def resolve_vram_cap(
         cap = min(cap, 15360)
     # Inspect only this card. DISPLAY may belong to the Ryzen iGPU.
     for connector in drm.glob(f"{card}-*"):
+        # Match the native KFD driver: Writeback is a virtual output whose
+        # "unknown" status says nothing about a monitor on this card.
+        if connector.name.startswith(f"{card}-Writeback"):
+            continue
         try:
             if (connector / "status").read_text().strip() == "disconnected":
                 continue
@@ -290,7 +297,7 @@ def integrate_power_window(
     return energy if positive_finite(energy) else None
 
 
-def process_energy_record(peak: dict[str, Any], output_tokens: int, label: str) -> dict[str, Any]:
+def process_energy_record(peak: dict[str, Any], output_tokens: int | None, label: str) -> dict[str, Any]:
     return {
         "id": label,
         "output_tokens": output_tokens,
@@ -306,17 +313,19 @@ PROCESS_ENERGY_SCOPE = "selected_gpu_boards_whole_process_including_load_prefill
 
 
 def summarize_process_energy(records: list[dict[str, Any]]) -> dict[str, Any]:
-    tokens = sum(r["output_tokens"] for r in records)
+    counts = [r.get("output_tokens") for r in records]
+    tokens = sum(counts) if counts and all(type(n) is int and n >= 0 for n in counts) else None
     joules = (math.fsum(r["gpu_energy_j_estimate"] for r in records)
               if records and all(positive_finite(r.get("gpu_energy_j_estimate")) for r in records)
               else None)
     return {
         "scope": PROCESS_ENERGY_SCOPE,
+        "token_basis": "all_generated_ids_including_first",
         "method": "timestamped_board_power_trapezoid_estimate; not wall-plug or decode-only",
         "processes": records,
         "output_tokens": tokens,
         "gpu_energy_j_estimate": joules,
-        "output_tokens_per_gpu_joule_estimate": (tokens / joules if joules is not None and tokens > 0 else None),
+        "output_tokens_per_gpu_joule_estimate": (tokens / joules if joules is not None and tokens is not None and tokens > 0 else None),
     }
 
 
@@ -425,6 +434,22 @@ def run_with_telemetry(
 
 def positive_finite(value: Any) -> bool:
     return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def complete_timings(row: dict[str, Any]) -> bool:
+    """Require actual numeric observations. EOS after token one may have zero decode steps."""
+    pt, dt = row.get("prefill_tok"), row.get("decode_tok")
+    ms, rate = row.get("decode_ms"), row.get("decode_tok_s")
+    return (type(pt) is int and pt > 0 and positive_finite(row.get("prefill_ms"))
+            and positive_finite(row.get("prefill_tok_s")) and type(dt) is int and dt >= 0
+            and (positive_finite(ms) and positive_finite(rate) if dt else
+                 type(ms) in (int, float) and math.isfinite(ms) and ms >= 0
+                 and type(rate) in (int, float) and rate == 0))
+
+
+def check_wrap(prefill_tok: int, text: str) -> bool:
+    # Do not credit the passphrase in a reasoning block with a wrong final answer.
+    return prefill_tok > SWA_WINDOW and text.rsplit("</think>", 1)[-1].strip() == WRAP_ANSWER
 
 
 def parse_load_repack_ib_s(log: str) -> float | None:
@@ -561,6 +586,9 @@ def parse_batch_jsonl_records(
             "avg_total_gpu_power_w": None,
             "decode_tok_per_joule": None,
         }
+        rec["timings_ok"] = complete_timings(row)
+        if cid == WRAP_ID:
+            rec["wrap_ok"] = check_wrap(rec["prefill_tok"], text)
         if cid in expect_substr_by_id:
             rec["needle_ok"] = expect_substr_by_id[cid] in text
         records.append(rec)
@@ -826,6 +854,9 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
             energy = report.get("process_energy") or {}
             if energy.get("scope") != PROCESS_ENERGY_SCOPE or not positive_finite(energy.get(key)):
                 return None
+            if (key == "output_tokens_per_gpu_joule_estimate"
+                    and energy.get("token_basis") != "all_generated_ids_including_first"):
+                return None
             return energy[key]
 
         b, c = value(base), value(cand)
@@ -932,9 +963,38 @@ def load_prompt_suites(depth_json: pathlib.Path) -> tuple[list[dict[str, Any]], 
     return fixed, chat
 
 
+def prepare_kl_cases(probe_dir: pathlib.Path, depth_json: pathlib.Path) -> list[tuple[str, str, list[int]]]:
+    """Validate the fixed-shape probe before the (potentially long) timing suite."""
+    if compute_row_kl is None:
+        raise ValueError("verify_kld_gate.compute_row_kl unavailable")
+    import numpy  # noqa: F401 -- require the optional dependency before taking board time
+    runner = probe_dir / "runner"
+    if not runner.is_file() or not os.access(runner, os.X_OK) or not any(probe_dir.glob("*.hsaco")):
+        raise ValueError("--probe-dir needs an executable runner and probe HSACO files")
+    data = json.loads(depth_json.read_text())
+    cases = []
+    seen = set()
+    for case in data["quality"]:
+        if "forced" not in case:
+            continue
+        name, ids = str(case["case"]), case["forced"]
+        prompts = [x["prompt"] for x in data["chat"] if x["run"] == f"chat-tree-{name}"]
+        if (name in seen or len(prompts) != 1 or not isinstance(prompts[0], str) or not prompts[0]
+                or not isinstance(ids, list) or len(ids) != 16
+                or any(type(i) is not int or not 0 <= i < VOCAB_SIZE for i in ids)):
+            raise ValueError(f"Invalid or duplicate KL case {name!r}: expected one prompt and 16 vocabulary IDs")
+        cases.append((name, prompts[0], ids))
+        seen.add(name)
+    if not cases:
+        raise ValueError("--probe-dir requested, but no forced KL cases were provided")
+    return cases
+
+
 def run_kl_probe(
     probe_dir: pathlib.Path,
-    depth_json: pathlib.Path,
+    cases: list[tuple[str, str, list[int]]],
+    common_args: list[str],
+    run_env: dict[str, str],
     cand_flags: list[str],
     kl_tol: float,
     require_exact_zero: bool,
@@ -943,16 +1003,12 @@ def run_kl_probe(
         raise RuntimeError("verify_kld_gate.compute_row_kl unavailable")
     import numpy as np  # local import so timing-only mode has zero numpy dependency
 
-    data = json.loads(depth_json.read_text())
     results: list[dict[str, Any]] = []
-    for case in data["quality"]:
-        if "forced" not in case:
-            continue
-        prompt = next(x["prompt"] for x in data["chat"] if x["run"] == f"chat-tree-{case['case']}")
-        seq = np.asarray(case["forced"], dtype="<i4")
+    for name, prompt, ids in cases:
+        seq = np.asarray(ids, dtype="<i4")
 
         def run_one(flags: list[str], full_head: bool) -> Any:
-            env = os.environ.copy()
+            env = run_env.copy()
             env.pop("FULL_HEAD", None)
             if full_head:
                 env["FULL_HEAD"] = "1"
@@ -960,6 +1016,7 @@ def run_kl_probe(
                 str(probe_dir / "runner"),
                 "--hsaco-dir",
                 str(probe_dir),
+                *common_args,
                 "--chat",
                 "--dflash2",
                 "tree",
@@ -972,7 +1029,7 @@ def run_kl_probe(
             p = subprocess.run(cmd, env=env, input=seq.tobytes(), capture_output=True, check=True)
             arr = np.frombuffer(p.stderr, dtype="<f4").reshape(17, VOCAB_SIZE)
             if not np.isfinite(arr).all():
-                raise ValueError(f"Non-finite logits on case {case['case']}")
+                raise ValueError(f"Non-finite logits on case {name}")
             return arr
 
         ref = run_one(["--prefill1"], full_head=True)
@@ -983,7 +1040,7 @@ def run_kl_probe(
         passed = (max_kl == 0.0 and identical == 17) if require_exact_zero else (max_kl <= kl_tol)
         results.append(
             {
-                "case": case["case"],
+                "case": name,
                 "max_kl": max_kl,
                 "identical_rows": identical,
                 "argmax_match": int((ref.argmax(1) == cand.argmax(1)).sum()),
@@ -1085,6 +1142,9 @@ def build_report(
             max_vram_mib=max_vram_mib,
         ),
     }
+    rep["gates"]["timings_ok"] = bool(all_runs) and all(
+        r.get("timings_ok", complete_timings(r)) is True for r in all_runs)
+    rep["gates"]["wrap_ok"] = all(r.get("wrap_ok") is True for r in wrap_runs) if wrap_runs else None
     if workload_sha256 is not None:
         rep["workload_sha256"] = workload_sha256
     if serve_bench is not None:
@@ -1152,14 +1212,14 @@ def run_self_test() -> int:
     failed = evaluate_report_gates([{"needle_ok": False}], baseline_mismatches=[], kl_results=[])
     assert failed["needle_ok"] is False and failed["kl_ok"] is None
     good_runs = [
-        {"id": "p0", "prefill_tok": 128, "prefill_ms": 500.0, "decode_tok": 128, "decode_ms": 1600.0, "avg_accept": 3.5, "output_sha256": "a" * 64, "peak_vram_mib": 15837.04, "swap_delta": 0, "vram_ok": True, "swap_ok": True},
-        {"id": "p1", "prefill_tok": 128, "prefill_ms": 500.0, "decode_tok": 128, "decode_ms": 1600.0, "avg_accept": 3.9, "output_sha256": "b" * 64, "peak_vram_mib": 15100.0, "swap_delta": 0, "vram_ok": True, "swap_ok": True},
+        {"id": "p0", "prefill_tok": 128, "prefill_ms": 500.0, "prefill_tok_s": 256.0, "decode_tok": 128, "decode_ms": 1600.0, "decode_tok_s": 80.0, "avg_accept": 3.5, "output_sha256": "a" * 64, "peak_vram_mib": 15837.04, "swap_delta": 0, "vram_ok": True, "swap_ok": True},
+        {"id": "p1", "prefill_tok": 128, "prefill_ms": 500.0, "prefill_tok_s": 256.0, "decode_tok": 128, "decode_ms": 1600.0, "decode_tok_s": 80.0, "avg_accept": 3.9, "output_sha256": "b" * 64, "peak_vram_mib": 15100.0, "swap_delta": 0, "vram_ok": True, "swap_ok": True},
     ]
     faster_runs = [
         {**good_runs[0], "prefill_ms": 250.0, "decode_ms": 1000.0, "peak_nv_vram_mib": 3336.0},
         {**good_runs[1], "prefill_ms": 250.0, "decode_ms": 1000.0, "peak_nv_vram_mib": 3336.0},
     ]
-    needle_runs = [{"id": "n0", "needle_ok": True, "output_sha256": "c" * 64, "peak_vram_mib": 15100.0, "swap_delta": 0}]
+    needle_runs = [{**good_runs[0], "id": "n0", "needle_ok": True, "output_sha256": "c" * 64, "peak_vram_mib": 15100.0, "swap_delta": 0}]
     rep = build_report(
         variant="default", dflash2="tree", ctx=4096, shortlist=49152,
         hashes={"model": EXPECTED_TARGET_SHA256, "draft_model": EXPECTED_DRAFT_SHA256},
@@ -1173,7 +1233,7 @@ def run_self_test() -> int:
         workload_sha256="d" * 64, fixed_runs=faster_runs, chat_runs=[], needle_runs=needle_runs,
         wrap_runs=[], kl_results=[], baseline_mismatches=[],
     )
-    assert all(rep["gates"].values()), f"Expected all gates pass: {rep['gates']}"
+    assert all(ok for ok in rep["gates"].values() if ok is not None), f"Expected all gates pass: {rep['gates']}"
     ab = compare_ab_reports(rep, rep_fast)
     assert ab["fixed_decode_tok_s"]["delta_pct"] == 60.0 and ab["hash_parity"] == "3/3"
     assert ab["hash_parity_ok"]
@@ -1322,6 +1382,16 @@ def main() -> int:
             f"FORBIDDEN ENV: GPU_MAX_HW_QUEUES={os.environ['GPU_MAX_HW_QUEUES']} must be unset (see SSOT ledger)"
         )
 
+    if not math.isfinite(args.kl_tol) or args.kl_tol < 0:
+        ap.error("--kl-tol must be finite and nonnegative")
+    if args.kl_tol and not args.probe_dir:
+        ap.error("--kl-tol requires --probe-dir")
+    if args.probe_dir and args.dflash2 != "tree":
+        ap.error("This forced 17-row KL probe qualifies --dflash2 tree only")
+    try:
+        probe_cases = prepare_kl_cases(args.probe_dir, args.depth_json) if args.probe_dir else []
+    except (OSError, ImportError, KeyError, TypeError, ValueError) as exc:
+        ap.error(f"KL preflight: {exc}")
     try:
         args.card = resolve_card(args.card)
         args.max_vram_mib = resolve_vram_cap(args.card, os.environ, args.max_vram_mib)
@@ -1378,7 +1448,7 @@ def main() -> int:
         "fixed": [{**p, "chat": False, "max_tokens": 129} for p in fixed_prompts],
         "chat": [{**p, "chat": True, "max_tokens": 96} for p in chat_prompts],
         "needle": [{"id": nid, "prompt": prm, "chat": True, "max_tokens": 64} for nid, prm, _ in needle_specs],
-        "wrap": [{"id": "swa_wrap_2132", "prompt": WRAP_PROMPT, "chat": True, "max_tokens": 32}] if args.include_wrap else [],
+        "wrap": [{"id": WRAP_ID, "prompt": WRAP_PROMPT, "chat": True, "max_tokens": 32}] if args.include_wrap else [],
     }
     batch_items = [case for suite in RUN_SUITES for case in case_suites[suite]]
     expected_ids = {case["id"] for case in batch_items}
@@ -1438,8 +1508,12 @@ def main() -> int:
                 max_vram_mib=args.max_vram_mib,
                 expect_substr_by_id=expect_by_id,
             )
-            process_energy_records.append(process_energy_record(
-                peak, sum(r["decode_tok"] for r in all_parsed), "batch"))
+            # The native engine emits its first token from prefill; decode_tok is
+            # gen_ids.size() - 1 in both JSONL and isolated mode. Do not change
+            # decode throughput: this adjustment is for whole-process energy only.
+            output_n = (sum(r["decode_tok"] + 1 for r in all_parsed)
+                        if all_parsed and all(r["timings_ok"] for r in all_parsed) else None)
+            process_energy_records.append(process_energy_record(peak, output_n, "batch"))
         by_id = {r["id"]: r for r in all_parsed}
         if len(by_id) != len(all_parsed):
             raise ValueError("Batch output contains duplicate case IDs")
@@ -1470,8 +1544,8 @@ def main() -> int:
             load_repack_ib_s[cid] = stats.pop("load_repack_ib_s")
             if sample_nv:
                 gpu2_plans[cid] = parse_gpu2_plan(stdout)
-            process_energy_records.append(process_energy_record(
-                peak, int(stats.get("decode_tok", 0)), cid))
+            output_n = stats["decode_tok"] + 1 if complete_timings(stats) else None
+            process_energy_records.append(process_energy_record(peak, output_n, cid))
             rec: dict[str, Any] = {
                 "id": cid,
                 **{k: v for k, v in stats.items() if k != "output_text"},
@@ -1483,6 +1557,9 @@ def main() -> int:
                 "gpu_power_scope": "whole_process_including_load_prefill_decode",
                 "decode_tok_per_joule": None,
             }
+            rec["timings_ok"] = complete_timings(rec)
+            if cid == WRAP_ID:
+                rec["wrap_ok"] = check_wrap(rec.get("prefill_tok", 0), stats["output_text"])
             if cid in expect_by_id:
                 rec["needle_ok"] = expect_by_id[cid] in stats["output_text"]
             return rec
@@ -1541,7 +1618,10 @@ def main() -> int:
         _, baseline_mismatches = compare_case_hashes(baseline, run_suites)
 
     kl_results = (
-        run_kl_probe(args.probe_dir, args.depth_json, variant_flags, args.kl_tol, args.kl_tol == 0.0)
+        run_kl_probe(args.probe_dir, probe_cases,
+                     ["--model", str(args.model), "--dflash2-model", str(args.draft_model),
+                      "--ctx", str(args.ctx), "--df2-shortlist", str(args.shortlist)],
+                     env, variant_flags, args.kl_tol, args.kl_tol == 0.0)
         if args.probe_dir
         else []
     )

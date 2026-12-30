@@ -3,6 +3,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 import json
+import importlib.util
 import pathlib
 import sys
 import tempfile
@@ -48,6 +49,15 @@ class CompareReportsTest(unittest.TestCase):
                 self.assertIsNone(diff["process_gpu_j"]["delta_pct"])
                 self.assertIsNone(diff["process_output_tok_per_gpu_j"]["delta_pct"])
                 self.assertNotIn("+25.00%", bench.format_ab_markdown(diff))
+
+    def test_legacy_decode_only_numerator_is_not_compared_as_total_output(self):
+        energy = bench.summarize_process_energy([{"output_tokens": 11, "gpu_energy_j_estimate": 2}])
+        old = {**energy, "output_tokens": 10, "output_tokens_per_gpu_joule_estimate": 5}
+        old.pop("token_basis", None)
+        base = {**self.report, "execution_mode": "single_load", "process_energy": old}
+        diff = bench.compare_ab_reports(base, {**base, "process_energy": energy})
+        self.assertIsNone(diff["process_output_tok_per_gpu_j"]["delta_pct"])
+        self.assertEqual(diff["process_gpu_j"]["delta_pct"], 0.0)
 
     def test_gpu2_comparison_distinguishes_auto_splits_and_missing_samples(self):
         base = {**self.report, "gpu2": "auto", "gpu2_plans": {"batch": "cuda 22/78 FP16"}}
@@ -312,10 +322,12 @@ class BenchmarkCommandTest(unittest.TestCase):
             "    if '--fit-batch-kv' in sys.argv: print('[KFD BATCH KV] live_rows=133 fp16_rows=144')\n"
             "    src = pathlib.Path(sys.argv[sys.argv.index('--batch-jsonl') + 1])\n"
             "    dst = pathlib.Path(sys.argv[sys.argv.index('--batch-out') + 1])\n"
-            "    dst.write_text('\\n'.join(json.dumps({'id': json.loads(line)['id'], 'prefill_tok': 5, 'output_text': out})\n"
+            "    dst.write_text('\\n'.join(json.dumps({'id': json.loads(line)['id'], 'prefill_tok': 5, 'prefill_ms': 1, 'prefill_tok_s': 5000, 'decode_tok': 4, 'decode_ms': 2, 'decode_tok_s': 2000, 'output_text': ('wrap-answer' if json.loads(line)['id']=='swa_wrap_2132' else out)})\n"
             "                             for line in src.read_text().splitlines()))\n"
             "else:\n"
-            "    print('Output: ' + out)\n"
+            "    print('  Prefill: 5 tok in 1 ms (5000 tok/s)')\n"
+            "    print('  Decode : 4 tok in 2 ms (2000 tok/s, 0.5 ms/tok)')\n"
+            "    print('Output: ' + ('wrap-answer' if 'The passphrase is' in sys.argv[sys.argv.index('--prompt')+1] else out))\n"
         )
         core.chmod(0o755)
         self.depth = self.root / "depth.json"
@@ -349,6 +361,89 @@ class BenchmarkCommandTest(unittest.TestCase):
         base = self.root / "base.json"
         self.assertEqual(self.run_benchmark(base)[0], 0)
         return base
+
+    @unittest.skipUnless(importlib.util.find_spec('numpy'), 'optional KL probe needs NumPy')
+    def test_model_and_runtime_options_reach_both_kl_processes(self):
+        self.peak = 13000 * 1024**2
+        probe = self.root / "probe"
+        probe.mkdir()
+        (probe / "probe.hsaco").touch()
+        runner = probe / "runner"
+        runner.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, struct, sys\n"
+            "with pathlib.Path(__file__).with_name('observed').open('a') as f: "
+            " print(json.dumps([sys.argv[1:], os.environ.get('FULL_HEAD'), "
+            "os.environ.get('STRATA_VRAM_CAP_MIB')]), file=f)\n"
+            "assert len(sys.stdin.buffer.read()) == 64\n"
+            "sys.stderr.buffer.write(struct.pack('<3f', 3, 2, 1) * 17)\n"
+        )
+        runner.chmod(0o755)
+        conf = json.loads(self.depth.read_text())
+        conf['quality'] = [{'case': '0', 'forced': [1] * 16}]
+        self.depth.write_text(json.dumps(conf))
+        target = self.root / "probe-report.json"
+        with patch.object(bench, 'VOCAB_SIZE', 3):
+            rc, _, error = self.run_benchmark(target, '--ctx', '8192', '--shortlist', '48',
+                                               '--max-vram-mib', '14000', '--probe-dir', str(probe))
+        self.assertEqual(rc, 0, error)
+        self.assertTrue(json.loads(target.read_text())['gates']['kl_ok'])
+        ref, cand = [json.loads(line) for line in (probe / 'observed').read_text().splitlines()]
+        for args, _, cap in [ref, cand]:
+            for flag, expected in [('--model', str(self.root / 'model.gguf')),
+                                   ('--dflash2-model', str(self.root / 'draft.gguf')),
+                                   ('--ctx', '8192'), ('--df2-shortlist', '48')]:
+                self.assertIn(flag, args)
+                self.assertEqual(args[args.index(flag) + 1], expected)
+            self.assertEqual(cap, '14000')
+        self.assertEqual((ref[1], cand[1]), ('1', None))
+
+    def test_requested_probe_is_validated_before_any_model_launch(self):
+        probe = self.root / "probe"
+        probe.mkdir()
+        (probe / "runner").touch(mode=0o755)
+        (probe / "probe.hsaco").touch()
+        conf = json.loads(self.depth.read_text())
+        for quality, flags in [([], []), ([{'case':'0', 'forced':[0]*15}], []),
+                               ([{'case':'0', 'forced':[-1]*16}], []),
+                               ([{'case':'no-such-chat', 'forced':[0]*16}], []),
+                               ([{'case':'0', 'forced':[0]*16}], ['--kl-tol','inf']),
+                               ([{'case':'0', 'forced':[0]*16}], ['--dflash2','off'])]:
+            conf['quality'] = quality
+            self.depth.write_text(json.dumps(conf))
+            target = self.root / 'bad-probe.json'
+            with self.subTest(quality=quality, flags=flags), patch.object(bench, 'run_with_telemetry',
+                    side_effect=AssertionError('main suite launched before probe preflight')):
+                rc, _, _ = self.run_benchmark(target, '--probe-dir', str(probe), *flags)
+                self.assertEqual(rc, 2)
+                self.assertFalse(target.exists())
+
+    def test_no_timing_evidence_cannot_pass_even_with_matching_text(self):
+        core = self.root / 'test-runner'
+        core.write_text(core.read_text().replace('prefill_ms', 'ignored_pf').replace('Prefill:', 'Ignored:'))
+        for mode in ([], ['--isolated']):
+            target = self.root / 'no-timing.json'
+            rc, _, _ = self.run_benchmark(target, *mode)
+            self.assertEqual(rc, 1)
+            self.assertFalse(json.loads(target.read_text())['gates']['timings_ok'])
+
+    def test_wrap_answer_and_actual_swa_crossing_are_both_required(self):
+        core = self.root / 'test-runner'
+        for answer, length, valid in [('STONE-40', 2132, False), ('STONE-4057', 2048, False),
+                                     ('STONE-4057', 2132, True)]:
+            original = core.read_text()
+            modified = original.replace('wrap-answer', answer)
+            modified = modified.replace("'prefill_tok': 5", "'prefill_tok': " + str(length))
+            modified = modified.replace('Prefill: 5 tok', f'Prefill: {length} tok')
+            core.write_text(modified)
+            try:
+                for mode in ([], ['--isolated']):
+                    target = self.root / 'wrap.json'
+                    rc, _, _ = self.run_benchmark(target, '--include-wrap', *mode)
+                    self.assertEqual(rc, 0 if valid else 1)
+                    self.assertIs(json.loads(target.read_text())['gates']['wrap_ok'], valid)
+            finally:
+                core.write_text(original)
 
     def test_identical_workload_matches_across_execution_modes_with_crlf_output(self):
         base = self.make_baseline()
@@ -494,6 +589,9 @@ class BenchmarkCommandTest(unittest.TestCase):
             d = self.root / (card + "-DP-1")
             d.mkdir()
             (d / "status").write_text(status)
+        writeback = self.root / "card1-Writeback-1"
+        writeback.mkdir()
+        (writeback / "status").write_text("unknown")
         self.assertEqual(bench.resolve_vram_cap("card1", {}, 15872, self.root), 15872)
         self.assertEqual(bench.resolve_vram_cap("card0", {}, 15872, self.root), 15360)
         (self.root / "card1-DP-1/status").write_text("unknown")

@@ -13,6 +13,7 @@ import re
 import statistics
 import struct
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -71,7 +72,7 @@ def frontier(points):
                   if not any(dominates(q, p) for q in points.values()))
 
 
-def _answer_dump(path, prompt_length, answer_length):
+def _answer_dump(path, prompt_length, answer_length, *, retain=False):
     dump = gate.load_logit_dump(path, fmt="headered", map_readonly=True)
     start = prompt_length - 1
     if dump.rows != start + answer_length:
@@ -81,8 +82,17 @@ def _answer_dump(path, prompt_length, answer_length):
         raise ValueError("Non-finite prompt logits")
     # The last prompt row predicts answer token zero. Slice bytes as well as
     # values so the byte-exact shortcut compares the same interval.
-    return gate.LogitDump(str(path), dump.fmt, answer_length, dump.vocab_size,
-                          dump.values[offset:], dump.raw_bytes[8 + 4 * offset:])
+    raw = dump.raw_bytes[8 + 4 * offset:]
+    values = dump.values[offset:]
+    if retain and start >= answer_length:
+        # Unlinking a mapped tmpfs file does not reclaim its blocks. Keep only
+        # the immutable answer when the unused prefix is at least as large.
+        # Candidates are short-lived and stay zero-copy. On LE, both views
+        # share this one byte string; never materialize a Python list of floats.
+        raw = memoryview(bytes(raw))
+        values = (raw.cast("f") if sys.byteorder == "little"
+                  else memoryview(values.tobytes()).cast("f"))
+    return gate.LogitDump(str(path), dump.fmt, answer_length, dump.vocab_size, values, raw)
 
 
 def _native_rows(logs, path, stdout, start, count):
@@ -130,7 +140,7 @@ def _case(binary, args, prompt, tokens, repeats, directory, timeout):
     history = prompt + answer[:-1]
     follow.write_text(" ".join(map(str, answer)))
 
-    def replay(name):
+    def replay(name, *, retain=False):
         if "--spec" in args[name]:
             emitted, stdout = invoke(name, prompt, tokens, ["--spec-follow", str(follow)], native=True)
             if emitted != answer:
@@ -139,14 +149,14 @@ def _case(binary, args, prompt, tokens, repeats, directory, timeout):
             dump = _answer_dump(dump_path, 1, tokens)
         else:
             emitted, _ = invoke(name, history, 1, ["--dump-logits", str(dump_path)])
-            dump = _answer_dump(dump_path, len(prompt), tokens)
+            dump = _answer_dump(dump_path, len(prompt), tokens, retain=retain)
         # Unlink after mapping so a missing writer cannot reuse stale rows.
         dump_path.unlink()
         if max(max(history), answer[-1], emitted[-1]) >= dump.vocab_size:
             raise ValueError("Token outside replay vocabulary")
         return dump
 
-    anchor = replay("reference")
+    anchor = replay("reference", retain=True)
     fixed = gate._FixedBaseline(anchor)
     runs = {name: [] for name in args}
     for trial in range(repeats):

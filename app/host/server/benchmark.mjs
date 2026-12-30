@@ -7,7 +7,7 @@
  */
 import { randomInt } from 'node:crypto';
 import { effortWord } from './effort-word.mjs';
-import { cancelOnAbort } from './stream-abort.mjs';
+import { readCompletionStream } from './completion-stream.mjs';
 
 export const BENCHMARK_STAGES = Object.freeze([
   Object.freeze({ id: 'conv', label: 'Conversation', kind: 'write', maxTokens: 1200, temperature: 0.6 }),
@@ -625,7 +625,6 @@ async function runSingleStage({
     ? (stageBudgetMs > 0 ? Math.max(60_000, stageBudgetMs * 3) : DEFAULT_WRITE_TIMEOUT_MS)
     : prefillTimeoutMs;
   guardTimer = setTimeout(() => {
-    capped = true;
     stageController.abort(new Error('stage_timeout'));
   }, guardMs);
   guardTimer.unref?.();
@@ -705,76 +704,38 @@ async function runSingleStage({
       }
     } else {
       const reader = response.body.getReader();
-      const offAbort = cancelOnAbort(reader, stageController.signal);
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
-      let eventData = '';
-      const processEvent = raw => {
-        const trimmed = raw.trim();
-        if (!trimmed || trimmed === '[DONE]') return trimmed === '[DONE]';
-        let parsed;
-        try { parsed = JSON.parse(trimmed); } catch { return false; }
-        if (parsed?.error) throw new Error(parsed.error.message ?? 'Benchmark stage failed.');
-        absorbEngineFrame(parsed, timingState);
-        const choice = parsed?.choices?.[0];
-        const delta = choice?.delta;
-        const piece = (typeof delta?.content === 'string' ? delta.content : '')
-          + (typeof delta?.reasoning_content === 'string' ? delta.reasoning_content : '')
-          + (typeof delta?.reasoning === 'string' ? delta.reasoning : '');
-        if (piece.length > 0) {
-          const t = now();
-          if (firstTokenAt === null) {
-            firstTokenAt = t;
-            armWriteCap();
-          }
-          lastTokenAt = t;
-          chunks += 1;
-          chars += piece.length;
-          emitLive();
-        }
-        return false;
-      };
       try {
-        let doneStream = false;
-        while (!doneStream && !stageController.signal.aborted) {
-          const { done, value } = await reader.read();
-          if (stageController.signal.aborted) break;
-          if (done) {
-            buffer += decoder.decode() + '\n\n';
-          } else {
-            buffer += decoder.decode(value, { stream: true });
-          }
-          let nl;
-          while ((nl = buffer.indexOf('\n')) >= 0) {
-            const line = buffer.slice(0, nl).trimEnd();
-            buffer = buffer.slice(nl + 1);
-            if (!line) {
-              if (eventData) {
-                const isEnd = processEvent(eventData);
-                eventData = '';
-                if (isEnd) { doneStream = true; break; }
-              }
-            } else if (line.startsWith('data:')) {
-              const data = line.slice(5).trimStart();
-              if (eventData.endsWith('}') && (data.startsWith('{') || data === '[DONE]')) {
-                const isEnd = processEvent(eventData);
-                eventData = '';
-                if (isEnd) { doneStream = true; break; }
-              }
-              eventData += (eventData ? '\n' : '') + data;
-              if (eventData === '[DONE]') { eventData = ''; doneStream = true; break; }
+        const stream = await readCompletionStream({
+          reader, signal: stageController.signal, fatalUtf8: true, strictFrames: true,
+          onEvent: parsed => {
+            absorbEngineFrame(parsed, timingState);
+            const choice = parsed?.choices?.[0];
+            const reason = choice?.finish_reason;
+            if (reason != null && !['stop', 'length', 'tool_calls'].includes(reason)) {
+              throw new Error('Benchmark stage returned an unsuccessful finish reason.');
             }
-          }
-          if (done) break;
-        }
-        if (eventData && !stageController.signal.aborted) processEvent(eventData);
-      } catch (err) {
-        if (userSignal?.aborted) throw Object.assign(new Error('Benchmark stopped.'), { name: 'AbortError', cancelled: true });
-        if (!capped) throw err;
+            const delta = choice?.delta;
+            const piece = (typeof delta?.content === 'string' ? delta.content : '')
+              + (typeof delta?.reasoning_content === 'string' ? delta.reasoning_content : '')
+              + (typeof delta?.reasoning === 'string' ? delta.reasoning : '');
+            if (piece.length > 0) {
+              const t = now();
+              if (firstTokenAt === null) {
+                firstTokenAt = t;
+                armWriteCap();
+              }
+              lastTokenAt = t;
+              chunks += 1;
+              chars += piece.length;
+              emitLive();
+            }
+          },
+        });
+        if (!stream.doneSignal && !stream.finishReason) throw new Error('Incomplete benchmark stream.');
       } finally {
-        offAbort();
-        try { await reader.cancel(); } catch { /* ignore */ }
-        try { reader.releaseLock(); } catch { /* ignore */ }
+        // Do not let a stuck underlying cancel promise hold up the next stage.
+        try { void Promise.resolve(reader.cancel()).catch(() => {}); } catch { /* closed */ }
+        try { reader.releaseLock(); } catch { /* closed */ }
       }
     }
   } catch (err) {

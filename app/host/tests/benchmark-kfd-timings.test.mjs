@@ -306,3 +306,43 @@ test('shared card sanitizer keeps engine/wall-clock provenance and fresh/cache f
     assert.equal(card.rows.prefill.est, undefined);
   }
 });
+
+test('broken streams cannot publish engine timing rows even when a plausible trailer arrived', async () => {
+  const good = sseEvents('valid', { prompt_tokens: 40, completion_tokens: 3 }, { tok_per_s: 15 });
+  for (const invalid of [
+    [good[0], 'data: {"timings":{"tok_per_s":999}}\n\n'], // unconfirmed EOF
+    [good[0], 'data: {broken\n\n', ...good.slice(1)],
+    [good[0], 'data: {"choices":[{"finish_reason":"cancelled"}],"timings":{"tok_per_s":999}}\n\ndata: [DONE]\n\n'],
+  ]) {
+    let i = 0;
+    const result = await runFourStageBenchmark({ instance, fetcher: async () =>
+      sseResponse(i++ === 0 ? invalid : good) });
+    assert.equal(result.rows.conv, undefined, 'do not score a partial or failed stage');
+    assert.equal(result.rows.struct.tps, 15, 'the following independent stage still runs');
+  }
+});
+
+test('a finished stage does not wait for the full generation timeout on a kept-open socket', async () => {
+  const good = sseEvents('valid', { prompt_tokens: 40, completion_tokens: 3 }, { tok_per_s: 15 });
+  let i = 0, cancelled = false;
+  const ac = new AbortController();
+  // Guard only the broken implementation; a correct terminal deadline finishes first.
+  const guard = setTimeout(() => ac.abort(), 2700);
+  try {
+    const result = await runFourStageBenchmark({ instance, signal: ac.signal, fetcher: async () =>
+      i++ === 0 ? new Response(new ReadableStream({
+        start(c) { for (const frame of good.slice(0, -1)) c.enqueue(encoder.encode(frame)); },
+        cancel() { cancelled = true; },
+      }), { headers: { 'content-type': 'text/event-stream' } }) : sseResponse(good) });
+    assert.equal(result.rows.conv.tps, 15);
+    assert.ok(cancelled);
+  } finally { clearTimeout(guard); }
+});
+
+test('multi-line SSE events keep their usage and split token deltas', async () => {
+  const payload = ['data: {"choices":\r\ndata: [{"delta":{"content":"語"}}]}\r\n\r\n',
+    'data: {"timings":\ndata: {"tok_per_s":123},"choices":[{"finish_reason":"stop"}]}\n\n',
+    'data: [DONE]\n\n'];
+  const result = await runFourStageBenchmark({ instance, fetcher: async () => sseResponse(payload) });
+  assert.equal(result.rows.conv.tps, 123);
+});

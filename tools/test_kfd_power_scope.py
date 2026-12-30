@@ -87,6 +87,7 @@ class EnergyTest(unittest.TestCase):
             (p/"depth.json").write_text(json.dumps({"depth":[{"prompt":f"fixed {i}"} for i in range(16)],
                 "chat":[{"run":f"chat-tree-{i}","prompt":f"chat {i}"} for i in range(6)],"quality":[]}))
             def answer(prompt):
+                if prompt == m.WRAP_PROMPT: return m.WRAP_ANSWER
                 for c in m.NEEDLE_CASES:
                     if c[1] in prompt:return c[1]
                 return "fixture answer"
@@ -97,13 +98,13 @@ class EnergyTest(unittest.TestCase):
             def fake(cmd,env,card,sample_nv):
                 if "--batch-jsonl" in cmd:
                     cases=Path(cmd[cmd.index("--batch-jsonl")+1]).read_text().splitlines()
-                    rows=[{"id":c["id"],"prefill_tok":100,"prefill_ms":100.,"prefill_tok_s":1000.,"decode_tok":10,
+                    rows=[{"id":c["id"],"prefill_tok":2132,"prefill_ms":100.,"prefill_tok_s":21320.,"decode_tok":10,
                            "decode_ms":100.,"decode_tok_s":100.,"output_text":answer(c["prompt"])}
                           for c in (json.loads(x) for x in cases)]
                     Path(cmd[cmd.index("--batch-out")+1]).write_text("\n".join(map(json.dumps,rows)))
                     return "", "", peak
                 prompt=cmd[cmd.index("--prompt")+1]
-                return "Prefill: 100 tok in 100 ms (1000 tok/s)\nDecode : 10 tok in 100 ms (100 tok/s)\nOutput : "+answer(prompt)+"\n","",peak
+                return "Prefill: 2132 tok in 100 ms (21320 tok/s)\nDecode : 10 tok in 100 ms (100 tok/s)\nOutput : "+answer(prompt)+"\n","",peak
             for isolated in (False,True):
                 output=p/"result.json"
                 argv=["test","--model",str(p/"model.gguf"),"--draft-model",str(p/"draft.gguf"),
@@ -117,7 +118,8 @@ class EnergyTest(unittest.TestCase):
                 energy=report["process_energy"]
                 self.assertEqual(len(energy["processes"]),14 if isolated else 1)
                 self.assertEqual(energy["gpu_energy_j_estimate"],300*(14 if isolated else 1))
-                self.assertEqual(energy["output_tokens"],140)
+                self.assertEqual(energy["output_tokens"],154)  # each request also generated one token at prefill
+                self.assertEqual(energy["token_basis"], "all_generated_ids_including_first")
                 self.assertIsNone(report["fixed_aggregate"]["decode_tok_per_joule"])
 
 if __name__ == "__main__":

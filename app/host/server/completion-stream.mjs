@@ -39,6 +39,8 @@ export async function readCompletionStream({
 }) {
   const decoder = new TextDecoder('utf-8', { fatal: fatalUtf8 });
   let pending = '';
+  let eventParts = [];
+  let eventChars = 0;
   let doneSignal = false;
   let eofBeforeDone = false;
   let finishReason = null;
@@ -126,6 +128,33 @@ export async function readCompletionStream({
     }
   };
 
+  const invalidFrame = () => {
+    if (strictFrames) throw new Error('Partial output is preserved: invalid SSE frame in engine stream.');
+    invalidFrames++;
+  };
+  const dispatch = parsed => {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      invalidFrame();
+      return;
+    }
+    if (parsed.error) {
+      throw new Error(typeof parsed.error === 'string' ? parsed.error : (parsed.error.message ?? 'Inference failed.'));
+    }
+    frames++;
+    const reason = parsed.choices?.[0]?.finish_reason;
+    if (reason) finishReason = reason;
+    onEvent?.(parsed);
+    if (reason) armTrail();
+  };
+  const flushEvent = () => {
+    if (!eventParts.length) return;
+    const payload = eventParts.join('\n');
+    eventParts = [];
+    eventChars = 0;
+    let obj;
+    try { obj = JSON.parse(payload); } catch { invalidFrame(); return; }
+    dispatch(obj);
+  };
   try {
     for (;;) {
       signal?.throwIfAborted();
@@ -157,39 +186,37 @@ export async function readCompletionStream({
         const trimmed = (pending + chunk.slice(start, idx)).trim();
         pending = '';
         start = idx + 1;
+        if (!trimmed) { flushEvent(); continue; }
         if (!trimmed.startsWith('data:')) continue;
         const payload = trimmed.slice(5).trim();
         if (payload === '[DONE]') {
+          flushEvent();
           doneSignal = true;
           break;
         }
-        let parsed;
-        try {
-          parsed = JSON.parse(payload);
-        } catch {
-          if (strictFrames) throw new Error('Partial output is preserved: invalid SSE frame in engine stream.');
-          invalidFrames++;
-          continue;
+        // Complete JSON lines dispatch immediately (local engines may omit blank
+        // separators). Accumulate a fragmented SSE event until its blank line;
+        // parse it once rather than rescanning every prefix.
+        if (!eventParts.length) {
+          let obj;
+          try { obj = JSON.parse(payload); } catch { /* multi-line or invalid */ }
+          if (obj !== undefined) { dispatch(obj); continue; }
         }
-        if (!parsed || typeof parsed !== 'object') {
-          if (strictFrames) throw new Error('Partial output is preserved: invalid SSE frame in engine stream.');
-          invalidFrames++;
-          continue;
+        eventChars += payload.length + (eventParts.length ? 1 : 0);
+        if (eventChars > MAX_SSE_LINE_CHARS) {
+          throw new Error('Partial output is preserved: invalid stream event exceeded maximum line buffer size.');
         }
-        if (parsed.error) {
-          throw new Error(typeof parsed.error === 'string' ? parsed.error : (parsed.error.message ?? 'Inference failed.'));
-        }
-        frames++;
-        const reason = parsed.choices?.[0]?.finish_reason;
-        if (reason) finishReason = reason;
-        onEvent?.(parsed);
-        if (reason) armTrail();
+        eventParts.push(payload);
       }
+      if (done) flushEvent();
       if (done || doneSignal) break;
       if (start < chunk.length) pending += chunk.slice(start);
       if (pending.length > MAX_SSE_LINE_CHARS) {
         throw new Error('Partial output is preserved: invalid stream event exceeded maximum line buffer size.');
       }
+    }
+    if (trailTimedOut && strictFrames && (pending.trim() || eventParts.length)) {
+      throw new Error('Partial output is preserved: incomplete SSE trailer at deadline.');
     }
   } finally {
     clearTrail();

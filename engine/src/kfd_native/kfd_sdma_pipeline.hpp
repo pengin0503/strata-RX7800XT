@@ -111,11 +111,10 @@ inline void flush_cpu_vram_writes(const void* addr) noexcept {
 
 enum class StreamCopyBackend : uint8_t { Scalar = 0, Sse2 = 1, Avx2 = 2, Avx512 = 3 };
 
-// Default-OFF experiment selector for the AVX-512 streaming-store variant.
-// AVX2 is the measured host default on the online EPYC 9D64 test box (AVX-512
-// was ~8% slower there); target-Ryzen A/B can opt into AVX-512 explicitly.
+// ISA choice within the optional streaming-copy path: prefer AVX-512 when
+// supported; STRATA_KFD_STREAM_COPY_AVX512=0 selects the lower-ISA path.
 [[nodiscard]] inline bool stream_copy_avx512_preferred(const char* setting) noexcept {
-    return setting != nullptr && std::string_view(setting) == "1";
+    return !setting || setting[0] != '0';
 }
 
 #if defined(STRATA_KFD_X86_TARGET_ATTRS)
@@ -197,7 +196,7 @@ inline void stream_copy_bytes_avx2(uint8_t* out, const uint8_t* in,
         __builtin_cpu_init();
         // Zen 5 (Ryzen 7 9700X) has native full-rate 512-bit AVX-512 NT stores.
         const char* env = std::getenv("STRATA_KFD_STREAM_COPY_AVX512");
-        if ((!env || env[0] != '0') && __builtin_cpu_supports("avx512f")) {
+        if (stream_copy_avx512_preferred(env) && __builtin_cpu_supports("avx512f")) {
             return StreamCopyBackend::Avx512;
         }
         if (__builtin_cpu_supports("avx2")) return StreamCopyBackend::Avx2;

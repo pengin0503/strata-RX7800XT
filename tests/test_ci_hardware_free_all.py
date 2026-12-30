@@ -133,7 +133,10 @@ def extend_stub_with_required_gates(root: Path) -> None:
     gen_hsaco.write_text("import sys\nassert sys.argv[1:] == ['--self-test']\nprint('PASS')\n", encoding="utf-8")
     cpp_fixture = root / "engine/src/kfd_native/tests/test_kfd_wave_abcd_ports.cpp"
     cpp_fixture.parent.mkdir(parents=True, exist_ok=True)
-    cpp_fixture.write_text("int main() { return 0; }\n", encoding="utf-8")
+    wire = root / "engine/include/strata/common/gguf_wire.hpp"
+    wire.parent.mkdir(parents=True, exist_ok=True)
+    wire.write_text("#pragma once\n", encoding="utf-8")
+    cpp_fixture.write_text('#include "strata/common/gguf_wire.hpp"\nint main() { return 0; }\n', encoding="utf-8")
 
     hip_dir = root / "engine/src/glimmer/hip"
     hip_dir.mkdir(parents=True, exist_ok=True)

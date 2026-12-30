@@ -1815,7 +1815,14 @@ void test_hetero_2gpu_ffn_split_and_sync() {
     sync.reset_round(52u);
     for (uint32_t l = 0; l < 52u; ++l) {
         KFD_CHECK(sync.in_ready[l].seq == 0u && sync.out_ready[l].seq == 0u);
-        KFD_CHECK(GttHeteroSyncBlock::out_va(0x100000ull, l) - GttHeteroSyncBlock::in_va(0x100000ull, l) == 4096ull);
+    }
+    // The optional LM-head handoff occupies a slot after the last FFN layer.
+    // Verify actual host/PM4 field correspondence, including that slot, rather
+    // than the obsolete offset of a block containing only FFN slots.
+    const auto base = reinterpret_cast<uintptr_t>(&sync);
+    for (uint32_t l = 0; l <= kMaxHeteroLayers; ++l) {
+        KFD_CHECK(GttHeteroSyncBlock::in_va(base, l) == reinterpret_cast<uintptr_t>(&sync.in_ready[l].seq));
+        KFD_CHECK(GttHeteroSyncBlock::out_va(base, l) == reinterpret_cast<uintptr_t>(&sync.out_ready[l].seq));
     }
 
     // HeteroGttLayout non-overlapping 256B-aligned double buffers
@@ -6009,18 +6016,19 @@ void test_staging_stream_copy() {
     KFD_CHECK(!staging_stream_copy_enabled("0"));
     KFD_CHECK(!staging_stream_copy_enabled("true"));
     KFD_CHECK(staging_stream_copy_enabled("1"));
-    KFD_CHECK(!stream_copy_avx512_preferred(nullptr));
-    KFD_CHECK(!stream_copy_avx512_preferred(""));
+    KFD_CHECK(stream_copy_avx512_preferred(nullptr));
+    KFD_CHECK(stream_copy_avx512_preferred(""));
     KFD_CHECK(!stream_copy_avx512_preferred("0"));
-    KFD_CHECK(!stream_copy_avx512_preferred("true"));
+    KFD_CHECK(stream_copy_avx512_preferred("true"));
     KFD_CHECK(stream_copy_avx512_preferred("1"));
     const auto backend = staging_stream_copy_backend();
 #if defined(STRATA_KFD_X86_TARGET_ATTRS)
     __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx2")) {
-        KFD_CHECK(backend == StreamCopyBackend::Avx2);
-    } else if (__builtin_cpu_supports("avx512f")) {
+    if (stream_copy_avx512_preferred(std::getenv("STRATA_KFD_STREAM_COPY_AVX512")) &&
+        __builtin_cpu_supports("avx512f")) {
         KFD_CHECK(backend == StreamCopyBackend::Avx512);
+    } else if (__builtin_cpu_supports("avx2")) {
+        KFD_CHECK(backend == StreamCopyBackend::Avx2);
     } else {
         KFD_CHECK(backend == StreamCopyBackend::Sse2);
     }

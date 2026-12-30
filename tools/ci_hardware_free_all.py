@@ -150,6 +150,8 @@ GATE_WATCHED_PATHS: dict[str, tuple[str, ...]] = {
     ),
     "kfd_wave_abcd_ports_cpp": (
         "engine/src/kfd_native/",
+        "engine/src/glimmer/",
+        "engine/include/strata/common/",
     ),
     "kfd_wave_ports_lean_proofs": (
         "proofs/lean/StrataKfdWavePortsProofs.lean",
@@ -1612,6 +1614,7 @@ def run_kfd_wave_abcd_ports_cpp_gate(
             "-Wconversion",
             "-Werror",
             f"-I{repo_root / 'engine/src/kfd_native'}",
+            f"-I{repo_root / 'engine/include'}",
             str(src),
             "-o",
             str(bin_path),

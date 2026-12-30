@@ -70,3 +70,41 @@ else:
                     "prompt  : 0\noutput  : 1\noutput  : 2"):
             with self.assertRaises(ValueError):
                 qa.summary(raw, [0], 1)
+
+    def test_long_dense_reference_does_not_pin_the_discarded_prefix(self):
+        import math
+        import struct
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "logits"
+            prompt_rows, vocab, answers = 1025, 1024, 2
+            prefix_bytes = (prompt_rows - 1) * vocab * 4
+            full = struct.pack("<ii", vocab, prompt_rows - 1 + answers)
+            tail = struct.pack("<" + "f" * vocab, *range(vocab)) * answers
+            path.write_bytes(full + bytes(prefix_bytes) + tail)
+            # Exercise the real replay orchestration, intercept only engine I/O.
+            c = qa._answer_dump(path, prompt_rows, answers)
+            def fake_run(cmd, **kwargs):
+                ids = Path(cmd[cmd.index('--tokens-file')+1]).read_text()
+                count = int(cmd[cmd.index('--max-new')+1])
+                if '--dump-logits' in cmd:
+                    Path(cmd[cmd.index('--dump-logits')+1]).write_bytes(path.read_bytes())
+                from types import SimpleNamespace
+                return SimpleNamespace(stdout=f"prompt  : {ids}\noutput  : " + " ".join([str(vocab-1)]*count))
+            real_compare = qa.gate.compare_dumps
+            def check_anchor(*a, **kw):
+                anchor = a[2]
+                self.assertEqual(bytes(anchor.raw_bytes), tail)
+                self.assertEqual(tuple(anchor.values), tuple(c.values))
+                self.assertLessEqual(len(anchor.raw_bytes.obj), len(tail) + 8)
+                return real_compare(*a, **kw)
+            with patch.object(qa.subprocess, 'run', side_effect=fake_run), patch.object(
+                    qa.gate, 'compare_dumps', side_effect=check_anchor):
+                report = qa._case(path, {'reference': [], 'candidate': []}, [0]*prompt_rows,
+                                  answers, 1, Path(tmp), 3)
+            self.assertEqual(report['anchor_mismatches'], [])
+            # Discarding a prefix must not hide bad logits in it.
+            with path.open('r+b') as f:
+                f.seek(8); f.write(struct.pack('<f', math.nan))
+            with self.assertRaisesRegex(ValueError, 'Non-finite prompt logits'):
+                qa._answer_dump(path, prompt_rows, answers)

@@ -3200,6 +3200,7 @@
   "s3180": "„args“ muss eine Liste von Texteinträgen in Anführungszeichen sein, zum Beispiel [\"--ple-io\", \"mmap\"]. Auch Zahlen brauchen Anführungszeichen.",
   "s3181": "Strata verwaltet Netzwerkadresse, Port und API-Schlüssel selbst, daher werden --host, --port und --api-key in „args“ nicht beachtet.",
   "s3182": "„env“ muss ein Objekt aus STRATA_-Namen mit Textwerten in Anführungszeichen sein.",
+  "runConfigEnvName": "Ungültiger Umgebungsvariablenname „{0}“. Der Name darf weder leer sein noch „=“ oder NUL enthalten.",
   "s3183": "„env“-Eintrag {0} muss Text in Anführungszeichen sein, zum Beispiel \"1\".",
   "s3184": "„sampling“ muss ein Objekt sein, zum Beispiel { \"temperature\": 0.7 }.",
   "s3185": "„{0}“ muss true oder false sein, nicht {1}.",

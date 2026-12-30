@@ -141,7 +141,7 @@ test('every issue sentence exists in all nine languages and keeps its slots', as
     { code: 'json', line: 3, params: { line: 3 } }, { code: 'json', line: null, params: { line: 0 } }, { code: 'not-object', params: {} },
     { code: 'unknown-key-near', params: { key: 'paralel', near: 'parallel' } }, { code: 'unknown-key', params: { key: 'zzz' } },
     { code: 'args-type', params: {} }, { code: 'args-managed', params: {} }, { code: 'env-type', params: {} },
-    { code: 'env-value', params: { name: 'STRATA_X' } }, { code: 'sampling-type', params: {} }, { code: 'bool', params: { key: 'lazy_load', value: '"yes"' } },
+    { code: 'env-name', params: { name: 'BAD=NAME' } }, { code: 'env-value', params: { name: 'STRATA_X' } }, { code: 'sampling-type', params: {} }, { code: 'bool', params: { key: 'lazy_load', value: '"yes"' } },
     { code: 'number-range', params: { key: 'port', min: 1, max: 65535, value: '0' } }, { code: 'whole-range', params: { key: 'parallel', min: 1, max: 8, value: '12' } },
     { code: 'choice', params: { key: 'gpu_order', choices: 'auto, as_given', value: '"x"' } }, { code: 'text', params: { key: 'aliases' } },
     { code: 'sampling-alias', params: { alias: 'repeat_last_n', canonical: 'penalty_last_n' } },
@@ -266,10 +266,11 @@ test('linuxRocmEnv strips forbidden ROCm vars and propagates verified RX 7800 XT
   assert.equal('HSA_OVERRIDE_GFX_VERSION' in out, false);
   // Explicit user overrides win
   assert.equal(out.STRATA_HIP_SAFE_CAP_MIB, '15360');
+  assert.equal(out.STRATA_VRAM_CAP_MIB, '15360', 'both cap aliases honor the lower explicit limit');
   assert.equal(out.STRATA_HIP_GRAPH, '0');
   // Unset defaults are populated
   for (const [k, v] of Object.entries(LINUX_ROCM_RX7800XT_DEFAULTS)) {
-    if (k === 'STRATA_HIP_SAFE_CAP_MIB' || k === 'STRATA_HIP_GRAPH') continue;
+    if (k === 'STRATA_VRAM_CAP_MIB' || k === 'STRATA_HIP_SAFE_CAP_MIB' || k === 'STRATA_HIP_GRAPH') continue;
     assert.equal(out[k], v, `${k} should default to ${v}`);
   }
   // Input object is not mutated

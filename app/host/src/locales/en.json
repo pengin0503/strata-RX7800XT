@@ -3200,6 +3200,7 @@
   "s3180": "\"args\" must be a list of quoted text entries, for example [\"--ple-io\", \"mmap\"]. Numbers need quotes too.",
   "s3181": "Strata manages the network address, port and API key itself, so --host, --port and --api-key in \"args\" are not honoured.",
   "s3182": "\"env\" must be an object of STRATA_ names with quoted text values.",
+  "runConfigEnvName": "Invalid environment variable name \"{0}\". Use a nonempty name without \"=\" or NUL.",
   "s3183": "\"env\" entry {0} must be quoted text, for example \"1\".",
   "s3184": "\"sampling\" must be an object such as { \"temperature\": 0.7 }.",
   "s3185": "\"{0}\" must be true or false, not {1}.",

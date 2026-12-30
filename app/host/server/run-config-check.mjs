@@ -69,65 +69,36 @@ export function nearestKey(key, known = KNOWN_KEYS) {
 
 const stripBom = text => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 
+function isLineBreak(text, i) {
+  return text[i] === '\n' || (text[i] === '\r' && text[i + 1] !== '\n');
+}
+
 function lineAt(text, index) {
   let line = 1;
   const end = Math.min(index, text.length);
-  for (let i = 0; i < end; i++) if (text.charCodeAt(i) === 10) line++;
+  for (let i = 0; i < end; i++) if (isLineBreak(text, i)) line++;
   return line;
 }
 
-/** 1-based line of a top-level key in the text, or null.
- * Scans JSON tokens instead of matching line-start indentation, so compact single-line
- * configs and deeply indented keys still report the line in the plain-language notice. */
-function lineOf(text, key) {
-  if (typeof key !== 'string' || !key || key.length > 256) return null;
-  const n = text.length;
-  let i = 0;
-  const ws = () => {
-    while (i < n) {
-      const c = text.charCodeAt(i);
-      if (c === 32 || c === 9 || c === 10 || c === 13) i++;
-      else break;
-    }
-  };
-  ws();
-  if (i >= n || text[i] !== '{') return null;
-  i++;
-  let found = null;
-  while (i < n) {
-    ws();
-    if (text[i] === '}') break;
-    if (text[i] === ',') { i++; continue; }
-    if (text[i] !== '"') return null;
-    const keyStart = i;
-    i++;
-    while (i < n && text[i] !== '"') i += text[i] === '\\' ? 2 : 1;
-    if (i >= n) return null;
-    const raw = text.slice(keyStart, ++i);
-    ws();
-    if (text[i] !== ':') return null;
-    let name;
-    try { name = JSON.parse(raw); } catch { return null; }
-    if (name === key && found === null) found = lineAt(text, keyStart);
-    i++;
-    ws();
-    let depth = 0, inStr = false;
-    while (i < n) {
-      const c = text[i];
-      if (inStr) {
-        if (c === '\\') { i += 2; continue; }
-        if (c === '"') inStr = false;
-        i++;
-        continue;
-      }
-      if (c === '"') { inStr = true; i++; continue; }
-      if (c === '{' || c === '[') depth++;
-      else if (c === '}' || c === ']') { if (depth === 0) break; depth--; }
-      else if (c === ',' && depth === 0) break;
-      i++;
-    }
+// Called only after JSON.parse succeeds. A colon at depth one belongs to
+// the preceding string. Overwrite duplicates just as JSON.parse does.
+function topLevelLines(text) {
+  const lines = new Map();
+  let depth = 0, line = 1, start = 0, end = 0, keyLine = 1;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      start = i;
+      keyLine = line;
+      // Valid JSON strings contain no literal line breaks.
+      while (++i < text.length && text[i] !== '"') if (text[i] === '\\') i++;
+      end = i + 1;
+    } else if (c === '{' || c === '[') depth++;
+    else if (c === '}' || c === ']') depth--;
+    else if (c === ':' && depth === 1) lines.set(JSON.parse(text.slice(start, end)), keyLine);
+    else if (isLineBreak(text, i)) line++;
   }
-  return found;
+  return lines;
 }
 
 const show = v => { const t = JSON.stringify(v); return t === undefined ? 'nothing' : t.length > 40 ? `${t.slice(0, 37)}…` : t; };
@@ -170,7 +141,8 @@ function validateRunConfig(text, opts) {
   const { known = KNOWN_KEYS, hardware = null } = opts && typeof opts === 'object' ? opts : {};
   const clean = stripBom(String(text ?? ''));
   const issues = [];
-  const add = (level, code, key, params, message) => issues.push({ level, code, key, line: key ? lineOf(clean, key) : null, params, message });
+  let lines;
+  const add = (level, code, key, params, message) => issues.push({ level, code, key, line: (lines ??= topLevelLines(clean)).get(key) ?? null, params, message });
   const checkNumber = (key, field, n, [min, max], whole = false) => {
     if (Number.isFinite(n) && n >= min && n <= max && (!whole || Number.isInteger(n))) return;
     const value = show(n);
@@ -212,8 +184,15 @@ function validateRunConfig(text, opts) {
       if (!value || typeof value !== 'object' || Array.isArray(value)) add('error', 'env-type', key, {}, '"env" must be an object of names with quoted text values, for example { "STRATA_X": "1" }.');
       else {
         const reportedEnv = new Set();
+        const validEnv = Object.create(null);
         for (const [name, v] of Object.entries(value)) {
-          if (typeof v !== 'string' || name.includes('\0') || v.includes('\0')) add('error', 'env-value', key, { name }, `"env" entry ${name} must be quoted text, for example "1", not ${show(v)}.`);
+          if (!name || name.includes('=') || name.includes('\0')) {
+            add('error', 'env-name', key, { name }, 'Invalid environment variable name ' + show(name) + '. Use a nonempty name without "=" or NUL.');
+          } else if (typeof v !== 'string' || v.includes('\0')) {
+            add('error', 'env-value', key, { name }, '"env" entry ' + name + ' must be quoted text without NUL characters.');
+          } else {
+            validEnv[name] = v;
+          }
         }
         if (profile?.platform === 'win32') {
           for (const w of checkRx7800XtWin11Env(value, { profile })) {
@@ -235,7 +214,7 @@ function validateRunConfig(text, opts) {
         // D2 + gfx1101 invariants: check ALL forbidden env entries in a hand-edited config,
         // not just GPU_MAX_HW_QUEUES / Windows STRATA_HIP_GRAPH. The operating profile is used
         // when hardware is known; universal all-OS invariants apply even without hardware context.
-        for (const v of validateRuntimeEnvForProfile(profile ?? 'linux_rocm_headless', value).violations) {
+        for (const v of validateRuntimeEnvForProfile(profile ?? 'linux_rocm_headless', validEnv).violations) {
           if (reportedEnv.has(v.key)) continue;
           add('warning', 'rx7800xt-env-invariant', key, { name: v.key, value: v.value, reason: v.reasonEn },
               `"${v.key}" (${v.value}) violates an RX 7800 XT (gfx1101) runtime invariant: ${v.reasonEn}`);

@@ -16,6 +16,7 @@ export function issueText(issue: RunConfigIssue): string {
       case 'args-type': return tr('"args" must be a list of quoted text entries, for example ["--ple-io", "mmap"]. Numbers need quotes too.');
       case 'args-managed': return tr('Strata manages the network address, port and API key itself, so --host, --port and --api-key in "args" are not honoured.');
       case 'env-type': return tr('"env" must be an object of STRATA_ names with quoted text values.');
+      case 'env-name': return tr('Invalid environment variable name "{0}". Use a nonempty name without "=" or NUL.', [p.name]);
       case 'env-value': return tr('"env" entry {0} must be quoted text, for example "1".', [p.name]);
       case 'rx7800xt-env-invariant': return tr('"{0}" ({1}) breaks an RX 7800 XT (gfx1101) runtime invariant: {2}', [p.name, p.value, p.reason]);
       case 'sampling-alias': return tr('"{0}" and "{1}" are the same setting. Keep only one.', [p.alias, p.canonical]);

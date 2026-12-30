@@ -3200,6 +3200,7 @@
   "s3180": "\"args\" doit être une liste d’entrées de texte entre guillemets, par exemple [\"--ple-io\", \"mmap\"]. Les nombres doivent aussi être entre guillemets.",
   "s3181": "Strata gère lui-même l’adresse réseau, le port et la clé API : --host, --port et --api-key dans \"args\" ne sont donc pas pris en compte.",
   "s3182": "\"env\" doit être un objet de noms STRATA_ avec des valeurs de texte entre guillemets.",
+  "runConfigEnvName": "Nom de variable d’environnement « {0} » invalide. Le nom doit être non vide et sans « = » ni NUL.",
   "s3183": "L’entrée \"env\" {0} doit être un texte entre guillemets, par exemple \"1\".",
   "s3184": "\"sampling\" doit être un objet tel que { \"temperature\": 0.7 }.",
   "s3185": "\"{0}\" doit être true ou false, pas {1}.",

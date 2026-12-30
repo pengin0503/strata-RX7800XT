@@ -42,3 +42,13 @@ test('BOM, escaped JSON key text and broken JSON keep accurate line reporting', 
   const broken = '{\n  "args": ["--ple-io" "mmap"],\n  "port": 8080\n}';
   assert.equal(checkRunConfig(broken).issues[0].line, 2);
 });
+
+test('duplicate keys report the last decoded occurrence used by JSON.parse', () => {
+  const text = '{\n"port": 8080,\n"p\\u006frt": 70000\n}';
+  assert.deepEqual(checkRunConfig(text).issues.map(i => [i.code, i.line]), [['number-range', 3]]);
+});
+
+test('mixed CR, CRLF and LF each count as one line break', () => {
+  const text = '{\r"ui_note": ["a",\r\n"b"],\n"port": 70000}';
+  assert.equal(checkRunConfig(text).issues[0].line, 4);
+});

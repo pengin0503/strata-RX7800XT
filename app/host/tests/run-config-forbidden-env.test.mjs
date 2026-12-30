@@ -60,3 +60,22 @@ test('safe env values and real type errors keep their existing behavior', () => 
   assert.equal(badType.ok, false);
   assert.equal(badType.issues.find(i => i.code === 'env-value')?.params.name, 'STRATA_KV_FP8');
 });
+
+test('invalid env objects return errors without suppressing independent warnings', () => {
+  const env = { STRATA_DRIVE_TEMP: { toString: false }, STRATA_KV_FP8: '1' };
+  const result = checkRunConfig(JSON.stringify({ env }));
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.issues.map(i => [i.code, i.params.name]), [
+    ['env-value', 'STRATA_DRIVE_TEMP'],
+    ['rx7800xt-env-invariant', 'STRATA_KV_FP8'],
+  ]);
+});
+
+test('environment names cannot be empty or contain the assignment delimiter', () => {
+  const env = { '': 'bad', 'STRATA_DRIVE_TEMP=tmp': 'bad', CUSTOM: 'x=y' };
+  const result = checkRunConfig(JSON.stringify({ env }));
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.issues.map(i => [i.code, i.params.name]), [
+    ['env-name', ''], ['env-name', 'STRATA_DRIVE_TEMP=tmp'],
+  ]);
+});

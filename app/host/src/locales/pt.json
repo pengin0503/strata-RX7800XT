@@ -3200,6 +3200,7 @@
   "s3180": "«args» deve ser uma lista de textos entre aspas, por exemplo [\"--ple-io\", \"mmap\"]. Números também levam aspas.",
   "s3181": "O Strata gerencia sozinho o endereço de rede, a porta e a chave de API, então --host, --port e --api-key em «args» não são respeitados.",
   "s3182": "«env» deve ser um objeto de nomes STRATA_ com valores de texto entre aspas.",
+  "runConfigEnvName": "Nome de variável de ambiente inválido: “{0}”. O nome não pode estar vazio nem conter “=” ou NUL.",
   "s3183": "A entrada «env» {0} deve ser texto entre aspas, por exemplo \"1\".",
   "s3184": "«sampling» deve ser um objeto como { \"temperature\": 0.7 }.",
   "s3185": "«{0}» deve ser true ou false, não {1}.",

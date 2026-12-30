@@ -3200,6 +3200,7 @@
   "s3180": "«args» debe ser una lista de entradas de texto entre comillas, por ejemplo [\"--ple-io\", \"mmap\"]. Los números también llevan comillas.",
   "s3181": "Strata gestiona por sí mismo la dirección de red, el puerto y la clave de API, así que --host, --port y --api-key en «args» no se tienen en cuenta.",
   "s3182": "«env» debe ser un objeto de nombres STRATA_ con valores de texto entre comillas.",
+  "runConfigEnvName": "Nombre de variable de entorno «{0}» no válido. El nombre no puede estar vacío ni contener «=» o NUL.",
   "s3183": "La entrada «env» {0} debe ser texto entre comillas, por ejemplo \"1\".",
   "s3184": "«sampling» debe ser un objeto como { \"temperature\": 0.7 }.",
   "s3185": "«{0}» debe ser true o false, no {1}.",

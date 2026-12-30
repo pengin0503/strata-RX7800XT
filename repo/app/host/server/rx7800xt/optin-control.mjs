@@ -204,6 +204,30 @@ export const OPTIN_FLAG_SPECS = Object.freeze([
     defaultValue: '0',
     category: 'prefill',
   }),
+  Object.freeze({
+    key: 'STRATA_KFD_SKIP_ZERO_ALLOC',
+    label: 'KFD Skip GPU-Only Zero Alloc',
+    pr: 'rx7800xt-opt',
+    description: 'Skip CPU mapping and zeroing of GPU-only activation and HSACO buffers at KFD startup (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'vram',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_STREAM_COPY_AVX512',
+    label: 'KFD AVX-512 Staging Stream Copy',
+    pr: 'rx7800xt-opt',
+    description: 'Prefer AVX-512 streaming stores when copying into GTT staging slots (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'transfer',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_PF384',
+    label: 'KFD 384-Row WMMA Prefill Tile',
+    pr: 'rx7800xt-opt',
+    description: 'Enable the 384-row WMMA prefill tile path when prefill width is at least 512 (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'prefill',
+  }),
 ]);
 
 export const OPTIN_FLAG_KEYS = Object.freeze(OPTIN_FLAG_SPECS.map(spec => spec.key));

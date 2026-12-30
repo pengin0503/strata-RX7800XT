@@ -558,9 +558,20 @@ export function createJobLifecycle({
     }
   }
 
-  async function cancel(id) {
-    const job = jobs.get(id);
-    if (!job || job.state !== 'running') throw new Error('This operation is no longer running.');
+  // X19: suppress duplicate cancel operations on the same job while a cancel is in flight.
+  // The Stop button, a destination change, or an app quit can all request cancel at once; a
+  // second call shares the pending promise instead of sending another strata_install cancel or
+  // starting a second graceful process stop.
+  const cancelling = new Map();
+  function cancelOnce(job) {
+    const inFlight = cancelling.get(job.id);
+    if (inFlight) return inFlight;
+    const pending = cancelRunning(job).finally(() => { cancelling.delete(job.id); });
+    cancelling.set(job.id, pending);
+    return pending;
+  }
+
+  async function cancelRunning(job) {
     job.engineAbort?.abort();
     if (job.kind === 'install') { await tool('strata_install', { cancel: true }); }
     else if (job.kind === 'models-move') {
@@ -577,6 +588,13 @@ export function createJobLifecycle({
     job.summary = job.kind === 'install' ? 'Stopped. Completed downloads are kept.' : 'Stopped.';
     emit();
     return getState();
+  }
+
+  async function cancel(id) {
+    const job = jobs.get(id);
+    if (!job) throw new Error('This operation is no longer running.');
+    if (job.state !== 'running' && !cancelling.has(job.id)) throw new Error('This operation is no longer running.');
+    return cancelOnce(job);
   }
 
   async function close() {

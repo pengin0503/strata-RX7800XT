@@ -3,6 +3,8 @@ export const launchKey = (path: string, engine: string) => 'strata.local.launch.
 export const standaloneLaunchKey = 'strata.local.launch.v1:standalone';
 
 export const contextSizes = [262144, 131072, 65536, 32768, 8192, 4096];
+export const swiftContextSizes = [32768, 65536, 131072];
+export const defaultSwiftCtx = 32768;
 export type Gpu2Mode = 'auto' | 'cuda' | 'off';
 
 // Only restore controls, never executable paths or arbitrary engine arguments.
@@ -13,10 +15,12 @@ export function launchSettings(raw: string | null) {
     if (parsed && typeof parsed === 'object') value = parsed;
   } catch { /* Ignore incomplete browser storage. */ }
   const context = (n: unknown) => typeof n === 'number' && contextSizes.includes(n) ? n : undefined;
+  const swiftContext = (n: unknown) => typeof n === 'number' && swiftContextSizes.includes(n) ? n : defaultSwiftCtx;
   const gpu2: Gpu2Mode = value.gpu2 === 'cuda' || value.gpu2 === 'off' ? value.gpu2 : 'auto';
   return {
     gpu2,
     contexts: { single: context(value.single), dual: context(value.dual) },
+    swiftCtx: swiftContext(value.swiftCtx),
     dflash2: value.dflash2 !== false,
     draft: typeof value.draft === 'string' ? value.draft : '',
     reasoningGuard: value.reasoningGuard !== false,

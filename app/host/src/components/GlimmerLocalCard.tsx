@@ -1,4 +1,4 @@
-import { contextSizes, lastModelKey, launchKey, standaloneLaunchKey, launchSettings, launchFailureMessage, operationLabels, type LocalOperation, type Gpu2Mode } from '../lib/local-launch';
+import { contextSizes, swiftContextSizes, lastModelKey, launchKey, standaloneLaunchKey, launchSettings, launchFailureMessage, operationLabels, type LocalOperation, type Gpu2Mode } from '../lib/local-launch';
 import { safeLocalStorageGet, safeLocalStorageSet } from '../lib/store-types';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../lib/client';
@@ -327,7 +327,8 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
   const dualGpuActive = kfd && Boolean(st?.secondaryGpu?.available) && gpu2 !== 'off';
   const topology = dualGpuActive ? 'dual' : 'single';
   const [llamaCtx, setLlamaCtx] = useState(saved.llamaCtx);
-  const ctx = swift ? 32768 : llama ? Number(llamaCtx) : contexts[topology] ?? (st?.binKind === 'kfd' && !dualGpuActive ? 32768 : 262144);
+  const [swiftCtx, setSwiftCtx] = useState(saved.swiftCtx);
+  const ctx = swift ? swiftCtx : llama ? Number(llamaCtx) : contexts[topology] ?? (st?.binKind === 'kfd' && !dualGpuActive ? 32768 : 262144);
   const recommendedPath = st
     ? resolveRecommendedModelPath(
         st.assets?.baseModels,
@@ -411,7 +412,7 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
     try {
       const loras = Object.entries(selectedLoras).map(([path, scale]) => ({ path, scale }));
       const data = await api.post<GlimmerStatusPayload>('/api/glimmer/start', swift ? {
-        backend: 'swift', modelPath: effectiveModelPath, preset,
+        backend: 'swift', modelPath: effectiveModelPath, preset, ctx, kv: 'int8',
       } : llama ? {
         backend: 'llama', modelPath: effectiveModelPath, ctx,
       } : {
@@ -438,13 +439,13 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
           safeLocalStorageSet(lastModelKey, effectiveModelPath);
           safeLocalStorageSet(launchKey(effectiveModelPath, selected.engine), JSON.stringify({
             ...contexts, gpu2, dflash2, draft: dflashModelPath, compressedKv: useCompression,
-            reasoningGuard, preset, llamaCtx,
+            reasoningGuard, preset, llamaCtx, swiftCtx,
           }));
         } else {
           safeLocalStorageSet(lastModelKey, effectiveModelPath);
           safeLocalStorageSet(standaloneLaunchKey, JSON.stringify({
             modelPath: effectiveModelPath, ...contexts, gpu2, dflash2, draft: dflashModelPath,
-            compressedKv: useCompression, reasoningGuard, preset, llamaCtx,
+            compressedKv: useCompression, reasoningGuard, preset, llamaCtx, swiftCtx,
           }));
         }
         if (chat) return connectChat(data);
@@ -550,7 +551,11 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
             { value: 'code', label: 'コード · DFlash-2 Q8' },
             { value: 'off', label: 'DFlash-2 オフ' },
           ]}/>
-          <small className="muted">RX 7800 XT · 32K コンテキスト · KV INT8 · PLE Q8_0 を直接読み込み</small>
+          <small className="muted">RX 7800 XT · {Math.round(swiftCtx / 1024)}K コンテキスト · KV INT8 · PLE Q8_0 を直接読み込み</small>
+        </label> : null}
+        {swift ? <label className="input-field"><span>コンテキスト長（Swift）</span>
+          <Select ariaLabel="Swift コンテキスト長" value={String(swiftCtx)} onChange={v => setSwiftCtx(Number(v))}
+            options={swiftContextSizes.map(n => ({ value: String(n), label: `${n / 1024}K トークン` }))}/>
         </label> : llama ? <label className="input-field"><span>コンテキスト長（トークン）</span>
           <input className="st-input" type="number" min="1" value={llamaCtx} onChange={e => setLlamaCtx(e.target.value)}/>
           <small className="muted">この PC の llama-server を使用します。GPU への配置は自動です。</small>

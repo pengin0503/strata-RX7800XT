@@ -10,7 +10,25 @@ export function isSwiftTrunk({ file, arch, count, quant, bytes }) {
     basename(file) === 'heretic-iq3xxs-trunk40.gguf';
 }
 
+/** Verified Swift profile settings (D2): one source for --max-context, config max_ctx and the UI badge. */
+export const SWIFT_DEFAULT_CTX = 32768;
+export const SWIFT_SUPPORTED_CTX = [32768, 65536, 131072];
+export const SWIFT_SUPPORTED_KV = 'int8';
+
+export function swiftLaunchContext(opts = {}) {
+  const raw = opts?.ctx;
+  const ctx = raw === undefined || raw === null || raw === '' ? SWIFT_DEFAULT_CTX : Number(raw);
+  if (!SWIFT_SUPPORTED_CTX.includes(ctx)) {
+    throw new Error(`Swift のコンテキスト長は ${SWIFT_SUPPORTED_CTX.map(n => `${n / 1024}K`).join(' / ')} のみ対応しています。`);
+  }
+  const rawKv = opts?.kv;
+  const kv = rawKv === undefined || rawKv === null || rawKv === '' ? SWIFT_SUPPORTED_KV : String(rawKv);
+  if (kv !== SWIFT_SUPPORTED_KV) throw new Error('Swift の KV 形式は INT8 のみ対応しています。');
+  return { ctx, kv };
+}
+
 export function swiftLaunch(root, opts) {
+  const { ctx, kv } = swiftLaunchContext(opts);
   const model = inspectGgufSet(resolve(opts.modelPath));
   if (!isSwiftTrunk(model)) throw new Error('Swift 用の Heretic IQ3_XXS trunk40 を選択してください。');
   const dir = dirname(model.file);
@@ -37,12 +55,11 @@ export function swiftLaunch(root, opts) {
   if (missing.length) throw new Error('Swift の起動に必要なファイルがありません。\n' + missing.join('\n'));
   if (!readFileSync(index, 'utf8').split('\n', 1)[0].includes('absolute offsets in ' + basename(model.file) + ','))
     throw new Error('選択したモデルと pack が一致しません。\n' + index);
-  const ctx = 32768;
   const alias = 'strata-local-swift-heretic';
   // Native IQ requires a multi-row verifier even with no drafter (bench_swift_q4lite).
   const args = ['--pack', pack, '--native', model.file, '--ple-gguf', ple, '--ple-io', 'direct',
     '--expert-profile', profile, '--expert-cache', 'auto', '--expert-cache-per-layer', '--resident-experts',
-    '--kv', 'int8', '--prefill', '8192', '--max-context', String(ctx), '--conversation-spill-mib', '0',
+    '--kv', kv, '--prefill', '8192', '--max-context', String(ctx), '--conversation-spill-mib', '0',
     ...(draft ? ['--draft', 'dflash2', '--draft-model', draft, '--draft-fallback', 'none',
       '--mtp-draft-vocab', vocab, '--draft-tap', 'block-input', '--spec', '6', '--draft-cap', '6',
       '--mtp-max-t', '6', '--draft-conf', '0', '--spec-min-p', '0', '--lookup-chain', '0',

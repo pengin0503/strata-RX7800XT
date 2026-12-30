@@ -68,6 +68,7 @@ import { createAppUi } from './app-ui.mjs';
 import { appVersionFrom } from './app-version.mjs';
 import { createImageModels } from './image-models.mjs';
 import { createMediaIntegration } from './media-integration.mjs';
+import { createRealMediaRunner } from './media-runner.mjs';
 import { createRuntimeModels } from './runtime-models.mjs';
 import { createNativeControl } from './native-control.mjs';
 import { installBundledEngine, cleanupAfterInstall } from './bundled-engine.mjs';
@@ -152,9 +153,17 @@ const trackChatSave = fn => {
 const helperRecords = createHelperRecords(chatStore.root);
 const modelProviders = createModelProviders({ directory: store.DATA_DIR, knownThinks: (connection, modelId) => visionProbe.knownThinks(connection, modelId), changed: value => hub.send('providers', withPictureAnswers(value)) });
 const imageModels = createImageModels({ dataDir: store.DATA_DIR, modelsDir: () => store.MODELS_DIR, real: models.REAL, changed: value => hub.send('image-models', value) });
-/* Default-OFF backend integration (no media binary is bundled; enable with STRATA_MEDIA_STUDIO=1). */
+/* Default-OFF backend integration: STRATA_MEDIA_STUDIO=1 exposes the GUI/API,
+   and STRATA_MEDIA_RUNNER=real additionally enables spawning a discovered or
+   configured sd-cli / qwentts binary. No binary is bundled. */
+const mediaEnabled = process.env.STRATA_MEDIA_STUDIO === '1';
+const mediaRunnerMode = mediaEnabled && process.env.STRATA_MEDIA_RUNNER === 'real' ? 'real' : 'off';
 const mediaIntegration = createMediaIntegration({
-  enabled: process.env.STRATA_MEDIA_STUDIO === '1',
+  enabled: mediaEnabled,
+  runnerMode: mediaRunnerMode,
+  runner: mediaRunnerMode === 'real'
+    ? createRealMediaRunner({ env: process.env })
+    : null,
   emit: value => hub.send('media-jobs', value),
 });
 /* The installed app ships Strata Control (python + strata_control) next to the host; a source checkout has none and keeps its older paths. */

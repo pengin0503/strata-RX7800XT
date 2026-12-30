@@ -379,6 +379,7 @@ export function buildBackendArgs({ backend, model, quant, request = {}, placemen
 export function createMediaIntegration({
   enabled = false,
   runner = null,
+  runnerMode = runner ? 'injected' : 'off',
   emit = () => {},
   rxCapMib = RX_CAP_MIB,
   rtxCapMib = RTX_CAP_MIB,
@@ -394,11 +395,13 @@ export function createMediaIntegration({
     enabled,
     activeId,
     runnerAvailable: !!runner,
+    runnerMode,
     jobs: jobs.slice(-32),
   });
   const catalog = () => ({
     enabled,
     runnerAvailable: !!runner,
+    runnerMode,
     backends: Object.values(BACKENDS),
     models: MODELS,
     caps: RX_CAP_MIB,
@@ -468,7 +471,7 @@ export function createMediaIntegration({
       job.finishedAt = Date.now();
     } catch (err) {
       job.state = token.cancelled ? 'cancelled' : 'error';
-      job.error = err instanceof Error ? err.message : String(err);
+      job.error = token.cancelled ? '' : (err instanceof Error ? err.message : String(err));
       job.finishedAt = Date.now();
     } finally {
       cancels.delete(id);

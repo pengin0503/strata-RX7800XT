@@ -1,154 +1,187 @@
-import { cancelOnAbort } from './stream-abort.mjs';
+/**
+ * SSE completion framing and end-of-stream decision (upstream v0.2.45/46 X01/X02).
+ *
+ * Two failure modes this isolates from the transport:
+ *  - an engine sends `finish_reason` and keeps the HTTP connection open for its final
+ *    `usage` / `timings` frame (or never closes at all): the reader must wait a bounded
+ *    time for those trailers and then let go, not hang the turn forever;
+ *  - a truncated or malformed stream must not be mistaken for a clean `[DONE]` finish.
+ *
+ * Pure over an injected reader: no sockets, no host state, no timers left behind.
+ */
+export const MAX_SSE_LINE_CHARS = 4 * 1024 * 1024;
+/** Milliseconds to wait for trailing frames after the first finish_reason (X02). */
+export const TRAIL_WAIT_MS = 1000;
+/** Bounded wait for reader.cancel() when the deadline wins a blocked read. */
+export const CANCEL_WAIT_MS = 1000;
 
-export const interrupted = (message = 'The response ended early. Partial output is preserved.') =>
-  Object.assign(new Error(message), { interrupted: true });
+/**
+ * Read an OpenAI-style SSE completion from `reader`.
+ *
+ * `onEvent(parsed)` receives each valid JSON `data:` frame; malformed frames are
+ * counted and skipped so a partial line never kills an otherwise good answer.
+ * Returns `{ doneSignal, finishReason, trailTimedOut, frames, invalidFrames }`.
+ *
+ * The trail deadline starts on the FIRST frame with a `finish_reason` and is never
+ * extended by duplicate finish reasons or later frames. `[DONE]` ends the stream at
+ * once. `signal` aborts immediately. Every timer is cleared on every exit path.
+ */
+export async function readCompletionStream({
+  reader,
+  signal,
+  onEvent,
+  trailWaitMs = TRAIL_WAIT_MS,
+  timer = setTimeout,
+  clearTimer = clearTimeout,
+  now = Date.now,
+}) {
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let doneSignal = false;
+  let finishReason = null;
+  let trailDeadline = null;
+  let trailTimer = null;
+  let wakeTrail = null;
+  let abortCleanup = null;
+  let trailTimedOut = false;
+  let frames = 0;
+  let invalidFrames = 0;
 
-/** 'length': the reply is cut at its limit. That is an end, not a fault: status.mjs says it and how to go on. */
-export function checkFinish(reason) {
-  if (['stop', 'end_turn', 'stop_sequence'].includes(reason)) return 'stop';
-  if (['length', 'max_tokens', 'model_length', 'model_context_window_exceeded'].includes(reason)) return 'length';
-  if (['aborted', 'cancelled', 'canceled', 'stopped'].includes(reason))
-    throw Object.assign(interrupted('Request cancelled. Partial output is preserved.'), { cancelled: true });
-  throw interrupted('The response ended early. Partial output is preserved.');
-}
-
-const MAX_EVENT_CHARS = 4 * 1024 * 1024;
-const invalid = () => interrupted('The model sent an invalid stream event. Partial output is preserved.');
-const record = value => value && typeof value === 'object' && !Array.isArray(value);
-
-/** Consume SSE data until the protocol terminator, even when the HTTP connection
- * stays open. Answers how the reply ended: 'stop' or 'length'. Some local engines send one JSON event per line without blank lines. */
-export async function readCompletion(body, signal, consume, { chat = true, lost = () => interrupted() } = {}) {
-  const reader = body.getReader();
-  const off = cancelOnAbort(reader, signal);
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  let buffer = '', event = '', finished = false, terminal = false, trailerTimer = null, end_ = 'stop';
-  function dispatch() {
-    signal?.throwIfAborted();
-    if (!event) return;
-    const raw = event.trim();
-    event = '';
-    if (chat && raw === '[DONE]') { terminal = true; return; }
-    let data;
-    try { data = JSON.parse(raw); } catch { throw invalid(); }
-    if (!record(data)) throw invalid();
-    if (finished && data.choices?.length) {
-      // A duplicate terminal frame is harmless, but late answer text after the
-      // finish reason must never be spliced into the completed reply.
-      const late = data.choices.some(c => !record(c) || (c.delta != null && (!record(c.delta)
-        || ['content', 'reasoning_content', 'reasoning', 'refusal'].some(k => typeof c.delta[k] === 'string' && c.delta[k]))));
-      if (late) throw invalid();
+  const clearTrail = () => {
+    if (trailTimer !== null) {
+      clearTimer(trailTimer);
+      trailTimer = null;
     }
-    const reason = consume(data);
-    if (reason != null) {
-      if (checkFinish(reason) === 'length') end_ = 'length';
-      if (!finished) {
-        finished = true;
-        // A verified stop can precede a separate usage/timings trailer and [DONE].
-        // Bound only this optional tail, never the wait for model output.
-        if (!chat) terminal = true;
-        // Start the wait once on the first valid finish reason; duplicate finish
-        // reasons or trailers never extend it.
-        else trailerTimer = setTimeout(() => { void reader.cancel().catch(() => {}); }, 1000);
-      }
-    }
-  }
-  try {
-    while (!terminal) {
-      let chunk;
-      try { chunk = await reader.read(); }
-      catch (cause) { signal?.throwIfAborted(); throw lost(cause); }
-      signal?.throwIfAborted();
-      try { buffer += chunk.done ? decoder.decode() + '\n\n' : decoder.decode(chunk.value, { stream: true }); }
-      catch { throw invalid(); }
-      let end;
-      while (!terminal && (end = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, end).trimEnd();
-        buffer = buffer.slice(end + 1);
-        if (!line) dispatch();
-        else if (line.startsWith('data:')) {
-          const value = line.slice(5).trimStart();
-          if (chat && event.endsWith('}') && (value.startsWith('{') || value === '[DONE]')) dispatch();
-          event += (event ? '\n' : '') + value;
-          if (chat && event === '[DONE]') dispatch();
-        } else if (!/^(?:event|id|retry)?:/.test(line)) throw invalid();
-        if (event.length > MAX_EVENT_CHARS) throw invalid();
-      }
-      if (buffer.length > MAX_EVENT_CHARS) throw invalid();
-      if (chunk.done) break;
-    }
-    signal?.throwIfAborted();
-    if (!terminal && !finished) throw lost();
-    return end_;
-  } finally {
-    if (trailerTimer !== null) clearTimeout(trailerTimer);
-    off();
-    void reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-}
-
-/** Structured reasoning wins. For engines using inline thinking, recognize
- * only the opening prefix. Tags inside answer text and code are literal. */
-export function chatOutput(emit, inline) {
-  const open = '<think>', close = '</think>';
-  let mode = inline ? 'prefix' : 'answer', pending = '', answered = false;
-  function output(type, value) {
-    if (!value) return;
-    if (type === 'delta' && value.trim()) answered = true;
-    emit(type, value);
-  }
-  function content(value) {
-    if (mode === 'answer') return output('delta', value);
-    pending += value;
-    if (mode === 'prefix') {
-      const prefix = pending.trimStart();
-      if (open.startsWith(prefix) && prefix !== open) return;
-      if (!prefix.startsWith(open)) {
-        mode = 'answer';
-        output('delta', pending);
-        pending = '';
-        return;
-      }
-      pending = prefix.slice(open.length);
-      mode = 'thinking';
-    }
-    const end = pending.indexOf(close);
-    if (end >= 0) {
-      output('reasoning', pending.slice(0, end));
-      output('delta', pending.slice(end + close.length));
-      pending = '';
-      mode = 'answer';
-    } else {
-      let keep = Math.min(close.length - 1, pending.length);
-      while (keep && !pending.endsWith(close.slice(0, keep))) keep--;
-      output('reasoning', pending.slice(0, pending.length - keep));
-      pending = pending.slice(pending.length - keep);
-    }
-  }
-  return {
-    accept(data) {
-      if (data.choices != null && !Array.isArray(data.choices)) throw invalid();
-      const choice = data.choices?.find(c => c?.index === 0) ?? data.choices?.[0];
-      if (!choice && (data.usage || data.timings || data.strata_mcp)) return;
-      if (!record(choice) || (choice.delta == null ? choice.finish_reason == null : !record(choice.delta))) throw invalid();
-      const delta = choice.delta ?? {};
-      const thought = delta.reasoning_content ?? delta.reasoning;
-      const text = delta.content ?? delta.refusal;
-      if ((thought != null && typeof thought !== 'string') || (text != null && typeof text !== 'string')) throw invalid();
-      if (thought) {
-        if (mode === 'prefix' && !pending) mode = 'answer';
-        output('reasoning', thought);
-      }
-      if (text) content(text);
-      return choice.finish_reason;
-    },
-    /** `cut`: the limit came first, perhaps while the model still thought. */
-    finish(toolResult = false, cut = false) {
-      if (pending) output(mode === 'thinking' ? 'reasoning' : 'delta', pending);
-      if (cut) return;
-      if (mode === 'thinking' || (!answered && !toolResult))
-        throw interrupted('The model returned no final answer. Partial output is preserved.');
-    },
+    wakeTrail = null;
   };
+
+  const armTrail = () => {
+    if (trailDeadline !== null) return;
+    trailDeadline = now() + trailWaitMs;
+  };
+
+  const scheduleTrailTimer = () => {
+    if (trailDeadline === null || trailTimer !== null) return;
+    const remaining = trailDeadline - now();
+    if (remaining <= 0) return;
+    trailTimer = timer(() => { wakeTrail?.(); }, remaining);
+    trailTimer?.unref?.();
+  };
+
+  // The user's abort wins over a blocked read even when no external abort
+  // listener cancels the reader for us.
+  const raceWithAbort = (promise) => {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.reject(signal.reason ?? new Error('Aborted'));
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        abortCleanup = null;
+        reject(signal.reason ?? new Error('Aborted'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      abortCleanup = () => signal.removeEventListener('abort', onAbort);
+      promise.then(
+        (value) => { abortCleanup?.(); abortCleanup = null; resolve(value); },
+        (err) => { abortCleanup?.(); abortCleanup = null; reject(err); },
+      );
+    });
+  };
+
+  // Race one read against the fixed deadline. When the deadline wins, the
+  // underlying read is cancelled below so no reader or socket is left dangling.
+  const readWithDeadline = (readPromise) => {
+    if (trailDeadline === null) return readPromise;
+    const remaining = trailDeadline - now();
+    if (remaining <= 0) return Promise.resolve({ trailTimeout: true });
+    return new Promise((resolve, reject) => {
+      wakeTrail = () => {
+        wakeTrail = null;
+        trailTimer = null;
+        resolve({ trailTimeout: true });
+      };
+      scheduleTrailTimer();
+      readPromise.then(
+        (value) => { wakeTrail = null; resolve(value); },
+        (err) => { clearTrail(); reject(err); },
+      );
+    });
+  };
+
+  const cancelBounded = async () => {
+    if (typeof reader.cancel !== 'function') return;
+    let cancelTimer = null;
+    try {
+      await Promise.race([
+        Promise.resolve(reader.cancel()).catch(() => {}),
+        new Promise((resolve) => {
+          cancelTimer = timer(resolve, CANCEL_WAIT_MS);
+          cancelTimer?.unref?.();
+        }),
+      ]);
+    } catch { /* already closed */ } finally {
+      if (cancelTimer !== null) clearTimer(cancelTimer);
+    }
+  };
+
+  try {
+    for (;;) {
+      signal?.throwIfAborted();
+      if (trailDeadline !== null && now() >= trailDeadline) {
+        trailTimedOut = true;
+        break;
+      }
+      const next = await raceWithAbort(readWithDeadline(Promise.resolve(reader.read())));
+      if (next.trailTimeout) {
+        trailTimedOut = true;
+        break;
+      }
+      const { done, value } = next;
+      buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
+      signal?.throwIfAborted();
+      let start = 0, idx;
+      while ((idx = buffer.indexOf('\n', start)) >= 0) {
+        if (idx - start > MAX_SSE_LINE_CHARS) {
+          throw new Error('Engine SSE stream exceeded maximum line buffer size.');
+        }
+        const trimmed = buffer.slice(start, idx).trim();
+        start = idx + 1;
+        if (!trimmed.startsWith('data:')) continue;
+        const payload = trimmed.slice(5).trim();
+        if (payload === '[DONE]') {
+          doneSignal = true;
+          break;
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse(payload);
+        } catch {
+          invalidFrames++;
+          continue;
+        }
+        if (!parsed || typeof parsed !== 'object') {
+          invalidFrames++;
+          continue;
+        }
+        if (parsed.error) {
+          throw new Error(typeof parsed.error === 'string' ? parsed.error : (parsed.error.message ?? 'Inference failed.'));
+        }
+        frames++;
+        const reason = parsed.choices?.[0]?.finish_reason;
+        if (reason) finishReason = reason;
+        onEvent?.(parsed);
+        if (reason) armTrail();
+      }
+      buffer = start >= buffer.length ? '' : buffer.slice(start);
+      if (buffer.length > MAX_SSE_LINE_CHARS) {
+        throw new Error('Engine SSE stream exceeded maximum line buffer size.');
+      }
+      if (done || doneSignal) break;
+    }
+  } finally {
+    clearTrail();
+    abortCleanup?.();
+    abortCleanup = null;
+    if (trailTimedOut || signal?.aborted) await cancelBounded();
+  }
+  return { doneSignal, finishReason, trailTimedOut, frames, invalidFrames };
 }

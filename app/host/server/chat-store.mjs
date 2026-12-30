@@ -18,6 +18,7 @@
 import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { open, readFile, rename, unlink, mkdir, copyFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { sameInterruptedSnapshot } from './interrupted-snapshot.mjs';
 
 export const CHAT_FORMAT = 1;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
@@ -178,7 +179,20 @@ export function createChatStore(opts = {}) {
         const current = index.get(id);
         const rev = (current?.rev ?? 0) + 1;
         let conflict = false;
-        if (current && baseRev !== null && Number(baseRev) !== current.rev) { conflict = true; await keepDisplaced(id, current.rev); }
+        if (current && baseRev !== null && Number(baseRev) !== current.rev) {
+          // X15: a generating host copy displaced by the same request's interrupted local copy is one chat, not a conflict.
+          let sameInterrupted = false;
+          if (typeof io.readFile === 'function') {
+            let displacedText;
+            try { displacedText = await io.readFile(fileOf(id), 'utf8'); }
+            catch (e) { if (e?.code !== 'ENOENT') throw storeFailure(e); }
+            if (displacedText) {
+              try { sameInterrupted = sameInterruptedSnapshot(JSON.parse(displacedText).session, session); }
+              catch { /* damaged displaced file: keep it as a conflict */ }
+            }
+          }
+          if (!sameInterrupted) { conflict = true; await keepDisplaced(id, current.rev); }
+        }
         const text = `{"v":${CHAT_FORMAT},"rev":${rev},"savedAt":${JSON.stringify(now().toISOString())},"session":${body}}`;
         const sync = durable !== false;
         try { await writeAtomic(fileOf(id), text, { sync }); } catch (e) { throw storeFailure(e); }

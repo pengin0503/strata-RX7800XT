@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import collections
 import copy
+import math
 import os
 import subprocess
 import sys
@@ -57,6 +58,8 @@ BLOCK = 64                          # tokens per hashed block of a prompt
 LOAD_TOKENS = 3000                  # the cost of one request already running on a replica, in prompt tokens
 INDEX_MAX = 262144                  # block hashes kept (about 17M tokens of prompts)
 HEAL_COOLDOWN_S = 60.0              # a replica that died is started again at most this often
+# X17 (upstream #8991): opt-in speed-weighted replica routing + unclaim of over-claimed reuse.  Default OFF.
+SPEED_ROUTE = os.environ.get("STRATA_REPLICAS_SPEED_ROUTE") == "1"
 
 
 class ReplicaConfigError(ValueError):
@@ -491,6 +494,26 @@ class Router:
             for h in to_del:
                 del blocks[h]
 
+    def unclaim(self, r: int, ids, kept: int) -> None:
+        """X17: the engine reused fewer tokens than the router claimed for replica r; clear r's bit from the
+        blocks past `kept` so the next request does not expect a cache hit that is not there."""
+        hashes = self.chain(ids)
+        first = max(0, int(kept)) // BLOCK
+        if first >= len(hashes):
+            return
+        bit = 1 << r
+        inv = ~bit
+        with self.lock:
+            for h in hashes[first:]:
+                m = self.blocks.get(h)
+                if m is None:
+                    continue
+                nm = m & inv
+                if nm:
+                    self.blocks[h] = nm
+                else:
+                    del self.blocks[h]
+
 
 class ReplicaEngine:
     """Stands in for one engine (the interface Service uses), over several."""
@@ -512,6 +535,9 @@ class ReplicaEngine:
         d["healing"] = {}
         d["heal_at"] = [0.0] * len(engines)
         d["routed"] = [0] * len(engines)
+        d["speeds"] = [None] * len(engines)   # X17: EMA of measured prefill tok/s
+        d["claimed"] = [0] * len(engines)     # X17: reuse the router claimed for the in-flight request
+        d["speed_route"] = SPEED_ROUTE
 
     # ---- attribute plumbing
     @property
@@ -701,13 +727,44 @@ class ReplicaEngine:
             load_tokens = self.load_tokens
             inflight = self.inflight
             routed = self.routed
+            if self.speed_route:
+                # X17: divide unreused tokens by each replica's measured prefill speed (normalised to the
+                # fastest known speed, so the cost stays in equivalent tokens); unmeasured replicas use 1.0.
+                known = [s for s in self.speeds if isinstance(s, (int, float)) and s > 0 and math.isfinite(s)]
+                ref = min(known) if known else None
+
+                def cost(i):
+                    s = self.speeds[i]
+                    factor = (ref / s) if (ref and isinstance(s, (int, float)) and s > 0 and math.isfinite(s)) else 1.0
+                    return (n_ids - got[i]) * factor + load_tokens * inflight[i]
+            else:
+                def cost(i):
+                    return n_ids - got[i] + load_tokens * inflight[i]
             # the least loaded wins a tie of cost (equal cards, nothing cached): spread, do not pile on replica 0
-            k = min(alive, key=lambda i: (n_ids - got[i] + load_tokens * inflight[i], inflight[i], routed[i]))
+            k = min(alive, key=lambda i: (cost(i), inflight[i], routed[i]))
             self.inflight[k] += 1
             self.routed[k] += 1
+            self.claimed[k] = got[k]
         if len(alive) < len(self.engines):
             self.heal()
         return k
+
+    def _learn_speed(self, k: int, last) -> None:
+        """X17: moving average of the replica's measured prefill tok/s; cancelled, invalid or zero-work replies
+        are excluded from the sample."""
+        if not isinstance(last, dict) or (last.get("finish") or "") == "cancel":
+            return
+        ms, read = last.get("prompt_ms"), last.get("prompt_read")
+        if read is None:
+            pt, reused = last.get("prompt_tokens"), last.get("reused", 0)
+            if isinstance(pt, (int, float)) and isinstance(reused, (int, float)):
+                read = max(0.0, pt - reused)
+        if (not isinstance(read, (int, float)) or not isinstance(ms, (int, float))
+                or not math.isfinite(read) or not math.isfinite(ms) or read <= 0 or ms <= 0):
+            return
+        v = 1000.0 * read / ms
+        old = self.speeds[k]
+        self.speeds[k] = v if old is None else 0.7 * old + 0.3 * v
 
     def heal(self) -> None:
         """Start a replica that died again, in the background (the others keep serving)."""
@@ -801,12 +858,24 @@ class ReplicaEngine:
                         self.run_locks[k].release()
                     with self.lock:
                         self.inflight[k] -= 1
+                    cancelled = cancel is not None and cancel.is_set()
+                    claimed = self.claimed[k] if self.speed_route else None
+                    if self.speed_route:
+                        self.claimed[k] = 0
+                        if not nonfinite and not cancelled:
+                            self._learn_speed(k, e.last)
                     if nonfinite:                       # #879: the engine dropped every cached conversation
                         self.router.forget(k)
                     elif produced:
                         full = list(ids)
                         full.extend(produced)
                         self.router.note(k, full)
+                    # X17: after note() (which records what was actually served), drop the router's stale claim
+                    # past the reused prefix; only when no other in-flight request on k still relies on it.
+                    if (claimed is not None and not nonfinite and not cancelled and self.inflight[k] == 0
+                            and isinstance(e.last, dict) and isinstance(e.last.get("reused"), int)
+                            and e.last["reused"] < claimed):
+                        self.router.unclaim(k, ids, e.last["reused"])
 
     def quarantine(self, k: int) -> None:
         """A replica whose pipe could not be drained is out of the routing until it has been started again: its process

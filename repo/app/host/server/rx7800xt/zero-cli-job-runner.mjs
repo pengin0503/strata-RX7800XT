@@ -447,6 +447,7 @@ export function createZeroCliJobRunner({
   const jobs = [];
   const jobsById = new Map();
   const activeProcs = new Map();
+  const streamHandlersById = new Map();
 
   function appendLogLine(job, rawLine) {
     const line = String(rawLine);
@@ -455,9 +456,13 @@ export function createZeroCliJobRunner({
       job.logs.splice(0, job.logs.length - logCap + 1);
     }
     job.logs.push(line);
-    const hint = extractProgressHint(line);
-    if (hint) {
-      job.progressHint = hint;
+    // A canceled job's displayed progress must stay at its last running value;
+    // a child that keeps writing after SIGTERM must not show new percentages.
+    if (job.status === 'running') {
+      const hint = extractProgressHint(line);
+      if (hint) {
+        job.progressHint = hint;
+      }
     }
   }
 
@@ -568,6 +573,7 @@ export function createZeroCliJobRunner({
 
     const stdoutHandler = createStreamLineHandler(job);
     const stderrHandler = createStreamLineHandler(job);
+    streamHandlersById.set(id, [stdoutHandler, stderrHandler]);
 
     child?.stdout?.on?.('data', (chunk) => stdoutHandler.push(chunk));
     child?.stderr?.on?.('data', (chunk) => stderrHandler.push(chunk));
@@ -579,6 +585,7 @@ export function createZeroCliJobRunner({
       stdoutHandler.flush();
       stderrHandler.flush();
       activeProcs.delete(id);
+      streamHandlersById.delete(id);
       if (job.status === 'canceled') {
         if (job.exitCode === null && typeof code === 'number') {
           job.exitCode = code;
@@ -626,6 +633,13 @@ export function createZeroCliJobRunner({
       job.status = 'canceled';
       job.finishedAt = new Date().toISOString();
       job.summaryJa = `${job.labelJa}はキャンセルされました`;
+      // Emit any buffered partial line right away: if the child ignores SIGTERM
+      // (or keeps stdio open), its last diagnostic would otherwise never appear
+      // in the GUI job log.
+      const handlers = streamHandlersById.get(id);
+      if (handlers) {
+        for (const handler of handlers) handler.flush();
+      }
       const proc = activeProcs.get(id);
       activeProcs.delete(id);
       if (proc && typeof proc.kill === 'function') {

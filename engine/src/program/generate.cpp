@@ -130,6 +130,7 @@
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/own_only_switches.hpp"
+#include "strata/prefill/dedicated_prefill_recalc.hpp"
 #include "strata/prefill/gp100_prompt_default.hpp"
 #include "strata/core/sm120_series.hpp"
 #if defined(STRATA_PREFILL_MMQ)
@@ -5283,6 +5284,9 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    // X22 (upstream #9281): remember whether the chunk came from auto before the
+    // own-buffer rule clears prefill_auto; only auto chunks may be halved below.
+    const bool x22_prefill_auto_requested = o.prefill_auto;
     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         // 0.2.8 Strix Halo: the gfx1151 rule above chose a chunk that fits this box; the "keep them small" 2048 would throw
@@ -10059,7 +10063,7 @@ int main(int argc, char** argv) {
                 (void) cudaGetLastError();
             }
         }
-        const int64_t prefill_mib = owned_prefill_mib();
+        int64_t prefill_mib = owned_prefill_mib();
         // the draft layer's head and logits are allocated when it binds, after this: 0.1.27's CJK subset made them
         // ~110-180 MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)
         int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
@@ -10072,7 +10076,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && !df2.cuda_offload_active() && native_head.loaded()) mtp_bind += df2_head_bytes() + (48LL << 20) + (o.serve ? (112LL << 20) : 0LL);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
 #endif
-        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+        int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
         // Heterogeneous Unsloth packs (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS, etc.) mix ~5 MiB Q8_0 outlier layers with
         // smaller K/IQ layers (1.3-3.1 MiB). Sizing auto slots from max_blob under-counts capacity by 40-150% and can
@@ -10121,6 +10125,43 @@ int main(int argc, char** argv) {
         post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
         post_cache_extra_b = (prefill_mib << 20) + mtp_bind + post_cache_late_b;
         int64_t slots = auto_slots.slots;
+        // X22 (upstream v0.2.45 #9281, default OFF via STRATA_PF_DEDICATED_RECALC=1):
+        // before declaring an auto expert cache unstartable, reprice the dedicated
+        // prefill buffers from the actual owned bytes up to the same chunk
+        // (ceil(bytes / MiB) + 64), before the reserve-lowering logic below.
+        // Only a candidate that fits changes the effective chunk / later estimates /
+        // allocation; an explicit reserve is kept unchanged; manual chunks are tried once.
+        const char* x22_env = std::getenv("STRATA_PF_DEDICATED_RECALC");
+        if (auto_cache && !pf_borrow && slots < min_slots && x22_env != nullptr && x22_env[0] == '1') {
+            strata::prefill::DedicatedPrefillRecalcInput x22;
+            x22.auto_expert_cache = auto_cache;
+            x22.dedicated_prefill = o.prefill_chunk > 0 && !pf_borrow;
+            x22.auto_chunk = x22_prefill_auto_requested;
+            x22.exact_reserve_given = o.vram_reserve_given;
+            x22.chunk = o.prefill_chunk;
+            x22.free_bytes = (int64_t) free_b;
+            x22.base_reserve_bytes = (((int64_t) o.vram_reserve_mib) << 20) + mtp_bind + pipe_first;
+            x22.estimate_prefill_mib = prefill_mib;
+            x22.blob_bytes = blob;
+            x22.min_slots = min_slots;
+            x22.late_bytes = (int64_t) late_mib << 20;
+            const auto x22_res = strata::prefill::recalc_dedicated_prefill(x22, [&](int64_t c) -> int64_t {
+                return (int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr);
+            });
+            if (x22_res.applied) {
+                prefill_mib = x22_res.prefill_mib;
+                o.prefill_chunk = x22_res.chunk;
+                reserve = x22.base_reserve_bytes + (prefill_mib << 20);
+                auto_slots = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, late_mib);
+                post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
+                post_cache_extra_b = (prefill_mib << 20) + mtp_bind + post_cache_late_b;
+                slots = auto_slots.slots;
+                std::fprintf(stderr,
+                             "strata generate: X22 exact dedicated prefill: %lld MiB (was %lld), chunk %lld, %lld slots (%s)\n",
+                             (long long) prefill_mib, (long long) x22.estimate_prefill_mib,
+                             (long long) x22_res.chunk, (long long) slots, x22_res.reason);
+            }
+        }
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
 #if defined(STRATA_GPU_METAL)
         // Metal: the decode window reads its experts from its own arena (metal/src/engine/window.cpp), and the device copies the shared host

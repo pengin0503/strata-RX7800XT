@@ -308,7 +308,7 @@ private:
 
     void writer_loop() noexcept {
         for (;;) {
-            std::string chunk;
+            std::string batch;
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [&] {
@@ -316,15 +316,36 @@ private:
                 });
                 if (failed_ || closed_ || (queue_.empty() && closing_)) break;
                 if (queue_.empty()) continue;
-                chunk = std::move(queue_.front());
+                batch = std::move(queue_.front());
                 queue_.pop_front();
-                queued_bytes_ -= chunk.size();
+                queued_bytes_ -= batch.size();
+                // Coalesce frames that are already queued into one send. The
+                // producer-visible byte cap is unchanged: draining moves bytes
+                // from queued_bytes_ to in_flight_bytes_ without reducing the
+                // total unsent count. An oversized frame is sent alone so its
+                // producer wakes as soon as that frame completes.
+                if (batch.size() <= max_queued_bytes_ && !queue_.empty()) {
+                    const size_t reserve_target =
+                        std::min(max_queued_bytes_, batch.size() + queued_bytes_);
+                    if (reserve_target > batch.capacity()) batch.reserve(reserve_target);
+                    while (!queue_.empty()) {
+                        const std::string& next = queue_.front();
+                        if (next.size() > max_queued_bytes_ ||
+                            batch.size() + next.size() > max_queued_bytes_) {
+                            break;
+                        }
+                        const size_t next_size = next.size();
+                        batch.append(next);
+                        queued_bytes_ -= next_size;
+                        queue_.pop_front();
+                    }
+                }
                 in_flight_ = true;
-                in_flight_bytes_ = chunk.size();
+                in_flight_bytes_ = batch.size();
             }
             bool sent = false;
             try {
-                sent = send_ && send_(chunk);
+                sent = send_ && send_(batch);
             } catch (...) {
                 sent = false;
             }

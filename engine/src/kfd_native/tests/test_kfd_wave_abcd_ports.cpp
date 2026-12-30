@@ -3309,19 +3309,36 @@ void test_port45_async_sse_writer() {
     // dropped rather than partially delivered, and close() joins the writer.
     {
         std::mutex mu;
+        std::condition_variable cv;
+        bool entered = false;
+        bool release = false;
         std::string got;
         int calls = 0;
         http_serve::SseAsyncWriter writer(
             [&](std::string_view bytes) {
-                std::lock_guard<std::mutex> lk(mu);
+                std::unique_lock<std::mutex> lk(mu);
                 ++calls;
-                if (calls == 2) return false;
-                got.append(bytes);
-                return true;
+                if (calls == 1) {
+                    got.append(bytes);
+                    entered = true;
+                    cv.notify_all();
+                    cv.wait(lk, [&] { return release; });
+                    return true;
+                }
+                return false;
             }, 64u);
         KFD_CHECK(writer.enqueue("one"));
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return entered; });
+        }
         KFD_CHECK(writer.enqueue("two"));
         KFD_CHECK(writer.enqueue("three"));
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release = true;
+        }
+        cv.notify_all();
         writer.close();
         KFD_CHECK(!writer.ok());
         KFD_CHECK(!writer.enqueue("four"));
@@ -3380,6 +3397,92 @@ void test_port45_async_sse_writer() {
         KFD_CHECK(sync_wire.find("world") == std::string::npos);
         KFD_CHECK(sync_wire.find("\"finish_reason\":\"stop\"") != std::string::npos);
         KFD_CHECK(sync_wire.ends_with("data: [DONE]\n\n"));
+    }
+}
+
+void test_sse_async_writer_coalescing() {
+    // Frames queued while a previous send is blocked are coalesced into one
+    // following send. Wire bytes, ordering and the producer-visible byte cap
+    // are unchanged.
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool entered = false;
+        bool release = false;
+        std::vector<std::string> sends;
+        http_serve::SseAsyncWriter writer(
+            [&](std::string_view bytes) {
+                std::unique_lock<std::mutex> lk(mu);
+                sends.emplace_back(bytes);
+                entered = true;
+                cv.notify_all();
+                cv.wait(lk, [&] { return release; });
+                return true;
+            }, 256u);
+        KFD_CHECK(writer.enqueue(std::string(16u, 'a')));
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return entered; });
+        }
+        KFD_CHECK(writer.enqueue(std::string(16u, 'b')));
+        KFD_CHECK(writer.enqueue(std::string(16u, 'c')));
+        KFD_CHECK(writer.enqueue(std::string(16u, 'd')));
+        KFD_CHECK(writer.enqueue(std::string(16u, 'e')));
+        KFD_CHECK(writer.pending_bytes() == 80u);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release = true;
+        }
+        cv.notify_all();
+        writer.close();
+        KFD_CHECK(writer.ok());
+        std::lock_guard<std::mutex> lk(mu);
+        KFD_CHECK(sends.size() == 2u);
+        KFD_CHECK(sends[0] == std::string(16u, 'a'));
+        KFD_CHECK(sends[1] == std::string(16u, 'b') + std::string(16u, 'c') +
+                                   std::string(16u, 'd') + std::string(16u, 'e'));
+    }
+
+    // A frame larger than the cap is never merged with queued frames and its
+    // producer still blocks until that frame is fully sent.
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool entered = false;
+        bool release = false;
+        std::vector<std::string> sends;
+        std::atomic<bool> enqueue_done{false};
+        std::atomic<bool> enqueue_ok{false};
+        http_serve::SseAsyncWriter writer(
+            [&](std::string_view bytes) {
+                std::unique_lock<std::mutex> lk(mu);
+                sends.emplace_back(bytes);
+                entered = true;
+                cv.notify_all();
+                cv.wait(lk, [&] { return release; });
+                return true;
+            }, 32u);
+        const std::string big(40u, 'Q');
+        std::thread producer([&] {
+            enqueue_ok.store(writer.enqueue(big));
+            enqueue_done.store(true);
+        });
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return entered; });
+        }
+        KFD_CHECK(!enqueue_done.load());
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release = true;
+        }
+        cv.notify_all();
+        producer.join();
+        KFD_CHECK(enqueue_ok.load());
+        writer.close();
+        std::lock_guard<std::mutex> lk(mu);
+        KFD_CHECK(sends.size() == 1u);
+        KFD_CHECK(sends[0] == big);
     }
 }
 
@@ -6259,6 +6362,7 @@ int main() {
     test_port47_hot_pf128_gate();
     test_port44_compressed_rollback_guard();
     test_port45_async_sse_writer();
+    test_sse_async_writer_coalescing();
     test_kfd_http_serve_tune_helpers();
     test_fast_sse_host_path();
     test_stop_matcher_push_into_reuse();

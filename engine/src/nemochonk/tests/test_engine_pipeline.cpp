@@ -85,7 +85,7 @@ std::string write_synthetic_95b_gguf_file(const ScopedTempDir& dir) {
   constexpr uint32_t kTypeF32 = 0U;
   constexpr uint32_t kTypeQ4K = 12U;
   constexpr uint32_t kTypeQ3K = 11U;
-  constexpr uint32_t kTypeIQ2M = 23U;
+  constexpr uint32_t kTypeIQ3XXS = 18U;
 
   std::vector<TensorDesc> tensors;
   tensors.reserve(320U);
@@ -122,8 +122,8 @@ std::string write_synthetic_95b_gguf_file(const ScopedTempDir& dir) {
       case SublayerKind::MoeFfn:
         add(pfx + "ffn_gate_inp.weight", {3072ULL, 512ULL}, kTypeF32, 6ULL * kBytesPerMiB);
         add(pfx + "ffn_up_shexp.weight", {3072ULL, 4096ULL}, kTypeQ4K, 7ULL * kBytesPerMiB);
-        add(pfx + "ffn_up_exps.weight", {768ULL, 4096ULL, 512ULL}, kTypeIQ2M, 425ULL * kBytesPerMiB);
-        add(pfx + "ffn_down_exps.weight", {4096ULL, 768ULL, 512ULL}, kTypeIQ2M, 425ULL * kBytesPerMiB);
+        add(pfx + "ffn_up_exps.weight", {768ULL, 4096ULL, 512ULL}, kTypeIQ3XXS, 588ULL * kBytesPerMiB);
+        add(pfx + "ffn_down_exps.weight", {4096ULL, 768ULL, 512ULL}, kTypeIQ3XXS, 588ULL * kBytesPerMiB);
         break;
       case SublayerKind::DenseFfn:
         add(pfx + "ffn_up.weight", {3072ULL, 12288ULL}, kTypeQ4K, 22ULL * kBytesPerMiB);
@@ -230,6 +230,7 @@ void test_synthetic_gguf_load_and_0ssd_placement() {
   CHECK(mapped.qscale_guard.passed);
 
   CHECK(mapped.placement.valid);
+  CHECK(mapped.placement.total_routed_expert_bytes == 56ULL * 588ULL * kBytesPerMiB);
   CHECK(mapped.placement.fits_vram);
   CHECK(mapped.placement.fits_ram);
   CHECK(mapped.placement.zero_ssd_feasible);

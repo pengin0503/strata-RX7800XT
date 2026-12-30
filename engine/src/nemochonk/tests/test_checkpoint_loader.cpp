@@ -266,6 +266,66 @@ void test_mistral_safetensors_validation_and_io() {
 
 }
 
+void test_folded_gguf_feed_forward_lengths() {
+  const test_util::ScopedTempDir dir("nemochonk_folded_checkpoint");
+  const auto path = dir.file("folded.gguf");
+  auto write_header = [&](uint32_t blocks, uint32_t elem_type, const std::vector<uint32_t>& lengths) {
+    std::vector<uint8_t> buf;
+    write_le_u32(buf, kGgufMagic);
+    write_le_u32(buf, 3);
+    write_le_u64(buf, 0); // no tensor payload needed for metadata validation
+    write_le_u64(buf, 7);
+    write_gguf_str(buf, "general.architecture");
+    write_le_u32(buf, 8);
+    write_gguf_str(buf, "nemochonk");
+    // Array precedes block_count to exercise order-independent validation.
+    write_gguf_str(buf, "nemochonk.feed_forward_length");
+    write_le_u32(buf, 9);
+    write_le_u32(buf, elem_type);
+    write_le_u64(buf, lengths.size());
+    for (auto length : lengths) write_le_u32(buf, length);
+    auto add = [&](std::string_view key, uint32_t value) {
+      write_gguf_str(buf, key);
+      write_le_u32(buf, 4);
+      write_le_u32(buf, value);
+    };
+    add("nemochonk.block_count", blocks);
+    add("nemochonk.embedding_length", 3072);
+    add("nemochonk.vocab_size", 262144);
+    add("nemochonk.expert_count", 512);
+    add("nemochonk.expert_used_count", 10);
+    while (buf.size() % 32) buf.push_back(0);
+    std::ofstream file(path, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+  };
+
+  GgufMetadata meta;
+  std::vector<uint32_t> lengths(40, 0);
+  for (unsigned i : {0U, 1U, 38U, 39U}) lengths[i] = 12288;
+  write_header(40, 5, lengths); // ARRAY(INT32, 40)
+  CHECK(parse_gguf_file_header(path, meta));
+  CHECK(meta.block_count == 40 && meta.feed_forward_length == 12288);
+  const auto res = validate_gguf_metadata(meta, QuantCodecRegistry{});
+  CHECK(res.valid && res.placement_plan.moe_sublayers_covered == 28);
+  CHECK(res.placement_plan.per_layer_rules.front().ot_pattern.starts_with("blk\\.3\\."));
+  CHECK(res.placement_plan.per_layer_rules.back().ot_pattern.starts_with("blk\\.37\\."));
+
+  write_header(72, 5, lengths);
+  CHECK(!parse_gguf_file_header(path, meta));
+  write_header(40, 6, lengths); // float array
+  CHECK(!parse_gguf_file_header(path, meta));
+  lengths[12] = 12288;
+  write_header(40, 5, lengths);
+  CHECK(!parse_gguf_file_header(path, meta));
+  lengths[12] = 0;
+  lengths[39] = 0;
+  write_header(40, 5, lengths);
+  CHECK(!parse_gguf_file_header(path, meta));
+  lengths.pop_back();
+  write_header(40, 5, lengths);
+  CHECK(!parse_gguf_file_header(path, meta));
+}
+
 void test_gguf_validation_future_codecs_and_moe_placement() {
   // 1. Full-layer MoE CPU placement across all 28 MoE sublayers up to sublayer 69
   const auto plan = generate_full_layer_moe_cpu_placement(kHybridPattern);
@@ -326,12 +386,12 @@ void test_gguf_validation_future_codecs_and_moe_placement() {
     add_kv_u32("nemochonk.expert_count", kMoeNumRoutedExperts);
     add_kv_u32("nemochonk.expert_used_count", kMoeTopK);
 
-    // Tensor 0: trunk weight in Q4_K_M (ggml_type_id=12), shape [256, 4] = 1024 elems -> 621B min
+    // Tensor 0: trunk weight in Q4_K (ggml_type_id=12), shape [256, 4] = 1024 elems -> 576 bytes
     write_gguf_str(buf, "blk.0.attn_q.weight");
     write_le_u32(buf, 2U);
     write_le_u64(buf, 256ULL);
     write_le_u64(buf, 4ULL);
-    write_le_u32(buf, 12U); // Q4_K_M
+    write_le_u32(buf, 12U); // Q4_K
     write_le_u64(buf, 0ULL);
 
     // Tensor 1: late MoE expert weight at sublayer 67 in FutureTernary_1_58b (id=250), shape [64, 8]
@@ -361,16 +421,29 @@ void test_gguf_validation_future_codecs_and_moe_placement() {
   const auto vres = validate_gguf_metadata(parsed, reg, mapper);
   CHECK(vres.valid);
   CHECK(vres.validated_tensors == 2U);
+  CHECK(vres.total_tensor_bytes == 576U + 118U);
   CHECK(vres.placement_plan.valid);
   CHECK(vres.placement_plan.moe_sublayers_covered == 28U);
   CHECK(!vres.reasoning_quality_warning);
 
   // Verify IQ2_XXS triggers reasoning_quality_warning
   GgufMetadata warn_meta = parsed;
-  warn_meta.tensors[1].ggml_type_id = 17U; // IQ2_XXS
+  warn_meta.tensors[1].ggml_type_id = 16U; // IQ2_XXS
+  warn_meta.tensors[1].dims = {256, 2};
   const auto wres = validate_gguf_metadata(warn_meta, reg, mapper);
   CHECK(wres.valid);
   CHECK(wres.reasoning_quality_warning);
+  CHECK(wres.total_tensor_bytes == 576U + 132U);
+
+  auto exact = parsed;
+  exact.tensors[1].ggml_type_id = 18U;
+  exact.tensors[1].dims = {256, 32};
+  exact.tensor_data_size = 1024U + 3136U;
+  CHECK(validate_gguf_metadata(exact, reg).valid);
+  --exact.tensor_data_size;
+  CHECK(!validate_gguf_metadata(exact, reg).valid);
+  exact.tensors[1].dims = {128, 2};
+  CHECK(!validate_gguf_metadata(exact, reg).valid);
 
   // Wrong architecture rejected
   GgufMetadata bad_arch = parsed;
@@ -393,6 +466,7 @@ int main() {
   test_overflow_and_strict_parsing();
   test_mistral_safetensors_validation_and_io();
   test_gguf_validation_future_codecs_and_moe_placement();
+  test_folded_gguf_feed_forward_lengths();
 
   if (g_failures == 0) {
     std::cout << "ALL CHECKPOINT LOADER TESTS PASSED\n";

@@ -236,22 +236,76 @@ std::vector<uint8_t> make_kv_u32_array(std::string_view k, const std::vector<uin
   return b;
 }
 
-uint64_t expected_packed_bytes(const QuantCodecRegistry& reg,
-                               std::string_view codec,
-                               uint64_t num_elems) {
-  if (auto p = primitive_dtype_bytes(codec)) {
-    return num_elems * (*p);
+void test_ggml_wire_layouts(const ScopedTempDir& dir) {
+  // Hand-sized blocks from GGML, independent of planning estimates in QuantFormatSpec.
+  struct Case {
+    uint32_t id;
+    const char* name;
+    uint64_t width;
+    size_t bytes;
+  };
+  constexpr Case cases[] = {
+      {10, "Q2_K", 256, 84},    {11, "Q3_K", 256, 110},   {12, "Q4_K", 256, 144},
+      {13, "Q5_K", 256, 176},   {14, "Q6_K", 256, 210},   {16, "IQ2_XXS", 256, 66},
+      {17, "IQ2_XS", 256, 74},  {18, "IQ3_XXS", 256, 98}, {19, "IQ1_S", 256, 50},
+      {20, "IQ4_NL", 32, 18},   {21, "IQ3_S", 256, 110},  {22, "IQ2_S", 256, 82},
+      {23, "IQ4_XS", 256, 136}, {24, "I8", 1, 1},         {25, "I16", 1, 2},
+      {26, "I32", 1, 4},        {39, "MXFP4", 32, 17},    {40, "NVFP4", 64, 36},
+  };
+  const auto path = dir.file("wire.gguf");
+  GgufReader reader;
+  GgufTypeMapper mapper;
+  for (const auto& [id, name, width, bytes] : cases) {
+    CHECK(reader.resolve_ggml_type_name(id) == name);
+    CHECK(mapper.resolve(id) == name);
+    const SyntheticTensorDef t{"x", {width}, id, std::vector<uint8_t>(bytes, 0x42)};
+    write_bytes_to_file(path, build_synthetic_gguf(3, 32, {}, {t}));
+    CHECK(reader.open_and_parse(path));
+    const auto* x = reader.find_tensor("x");
+    CHECK(x && x->byte_size == bytes);
   }
-  auto spec = reg.find(codec);
-  if (!spec) return 0ULL;
-  QuantFormatSpec unaligned = *spec;
-  unaligned.alignment_bytes = 1;
-  return packed_weight_bytes(num_elems, unaligned);
+
+  // 32 IQ3_XXS blocks occupy exactly 3136 bytes, even with no final padding.
+  const SyntheticTensorDef matrix{"matrix", {512, 16}, 18, std::vector<uint8_t>(3136)};
+  auto data = build_synthetic_gguf(3, 32, {}, {matrix});
+  write_bytes_to_file(path, data);
+  CHECK(reader.open_and_parse(path));
+  CHECK(reader.find_tensor("matrix") && reader.find_tensor("matrix")->byte_size == 3136U);
+  data.pop_back();
+  write_bytes_to_file(path, data);
+  CHECK(!reader.open_and_parse(path));
+
+  // Rows cannot share a block even when the element product is divisible by 256.
+  const SyntheticTensorDef partial{"partial", {128, 2}, 18, std::vector<uint8_t>(98)};
+  write_bytes_to_file(path, build_synthetic_gguf(3, 32, {}, {partial}));
+  CHECK(!reader.open_and_parse(path));
+
+  // The final two tensors overlap by two bytes (offsets are 32-byte aligned).
+  const SyntheticTensorDef first{"first", {8}, 0, std::vector<uint8_t>(32)};
+  const SyntheticTensorDef middle{"middle", {256}, 18, std::vector<uint8_t>(96)};
+  const SyntheticTensorDef last{"last", {8}, 0, std::vector<uint8_t>(32)};
+  write_bytes_to_file(path, build_synthetic_gguf(3, 32, {}, {first, middle, last}));
+  CHECK(!reader.open_and_parse(path));
+}
+
+void test_tokenizer_metadata_budget(const ScopedTempDir& dir) {
+  // Nano has 262144 tokens and over twice as many merges. The memory limit
+  // includes the materialized GgufValue for every entry in these four arrays.
+  const auto path = dir.file("tokenizer.gguf");
+  const auto data = build_synthetic_gguf(3, 32, {
+      make_kv_string_array("tokenizer.ggml.tokens", std::vector<std::string>(262144, "token")),
+      make_kv_string_array("tokenizer.ggml.merges", std::vector<std::string>(532391, "a b")),
+      make_kv_u32_array("tokenizer.ggml.token_type", std::vector<uint32_t>(262144, 1)),
+      make_kv_u32_array("tokenizer.ggml.scores", std::vector<uint32_t>(262144, 0))}, {});
+  write_bytes_to_file(path, data);
+  GgufReader reader;
+  CHECK(reader.open_and_parse(path));
+  GgufReaderLimits limits{};
+  limits.max_total_kv_bytes = 64ULL * 1024 * 1024;
+  CHECK(!reader.open_and_parse(path, nullptr, limits));
 }
 
 void test_valid_gguf_v3_and_v2_parsing(const ScopedTempDir& dir) {
-  QuantCodecRegistry reg;
-
   std::vector<std::vector<uint8_t>> kvs;
   kvs.push_back(make_kv_string("general.architecture", "nemochonk"));
   kvs.push_back(make_kv_string("nemochonk.hybrid_pattern", kHybridPattern));
@@ -269,13 +323,10 @@ void test_valid_gguf_v3_and_v2_parsing(const ScopedTempDir& dir) {
   kvs.push_back(make_kv_string_array("tokenizer.ggml.special_tokens", {"[THINK]", "[/THINK]"}));
   kvs.push_back(make_kv_u32_array("nemochonk.sample_indices", {6U, 60U, 62U, 65U, 67U}));
 
-  // Tensors spanning BF16, FP16, Q8_0, MXFP4, Q4_K_M, IQ3_XS, IQ2_XXS
+  // Tensors spanning BF16, FP16, Q8_0, MXFP4, Q4_K, IQ3_XXS, IQ2_XXS
   std::vector<SyntheticTensorDef> tensors;
   auto add_tensor = [&](std::string name, std::vector<uint64_t> dims, uint32_t tid,
-                        std::string_view codec, uint8_t fill_byte) {
-    uint64_t elems = 1ULL;
-    for (uint64_t d : dims) elems *= d;
-    const uint64_t nbytes = expected_packed_bytes(reg, codec, elems);
+                        size_t nbytes, uint8_t fill_byte) {
     SyntheticTensorDef td{};
     td.name = std::move(name);
     td.dims = std::move(dims);
@@ -288,13 +339,13 @@ void test_valid_gguf_v3_and_v2_parsing(const ScopedTempDir& dir) {
     tensors.push_back(std::move(td));
   };
 
-  add_tensor("token_embd.weight", {32, 8}, 30U, "BF16", 0x11U);
-  add_tensor("blk.0.gdp_proj.weight", {32, 4}, 1U, "FP16", 0x22U);
-  add_tensor("blk.5.dsa_q.weight", {64, 4}, 8U, "Q8_0", 0x33U);
-  add_tensor("blk.6.ffn.exps.gate.weight", {64, 8}, 39U, "MXFP4", 0x44U);
-  add_tensor("blk.6.ffn_gate_shexp.weight", {256, 2}, 12U, "Q4_K_M", 0x55U);
-  add_tensor("blk.67.ffn_down_exps.weight", {256, 2}, 23U, "IQ3_XS", 0x66U);
-  add_tensor("blk.65.ffn_up_exps.weight", {256, 2}, 17U, "IQ2_XXS", 0x77U);
+  add_tensor("token_embd.weight", {32, 8}, 30U, 512, 0x11U);
+  add_tensor("blk.0.gdp_proj.weight", {32, 4}, 1U, 256, 0x22U);
+  add_tensor("blk.5.dsa_q.weight", {64, 4}, 8U, 272, 0x33U);
+  add_tensor("blk.6.ffn.exps.gate.weight", {64, 8}, 39U, 272, 0x44U);
+  add_tensor("blk.6.ffn_gate_shexp.weight", {256, 2}, 12U, 288, 0x55U);
+  add_tensor("blk.67.ffn_down_exps.weight", {256, 2}, 18U, 196, 0x66U);
+  add_tensor("blk.65.ffn_up_exps.weight", {256, 2}, 16U, 132, 0x77U);
 
   const auto bytes_v3 = build_synthetic_gguf(3U, 32ULL, kvs, tensors);
   const std::string path_v3 = dir.file("valid_v3.gguf");
@@ -360,7 +411,7 @@ void test_valid_gguf_v3_and_v2_parsing(const ScopedTempDir& dir) {
     CHECK(raw == expected.payload);
   }
 
-  // Verify reasoning_quality_warning on IQ2_XXS vs IQ3_XS
+  // Verify reasoning_quality_warning on IQ2_XXS vs IQ3_XXS
   const GgufParsedTensor* iq2 = reader.find_tensor("blk.65.ffn_up_exps.weight");
   const GgufParsedTensor* iq3 = reader.find_tensor("blk.67.ffn_down_exps.weight");
   CHECK(iq2 != nullptr && iq2->reasoning_quality_warning);
@@ -390,9 +441,6 @@ void test_future_ggml_type_registration(const ScopedTempDir& dir) {
   ternary_spec.supports_zen5_avx512 = true;
   ternary_spec.reasoning_quality_safe = true;
 
-  QuantCodecRegistry temp_reg;
-  CHECK(temp_reg.register_codec(ternary_spec));
-
   std::vector<std::vector<uint8_t>> kvs;
   kvs.push_back(make_kv_string("general.architecture", "nemochonk"));
 
@@ -402,8 +450,7 @@ void test_future_ggml_type_registration(const ScopedTempDir& dir) {
     t.name = "blk.60.ffn.exps.w1.weight";
     t.dims = {64, 4}; // 256 elements
     t.ggml_type_id = kFutureTypeIdBlockGtq;
-    t.payload.assign(static_cast<size_t>(expected_packed_bytes(temp_reg, "BlockGTQ_2_75b", 256ULL)),
-                     uint8_t{0xABU});
+    t.payload.assign(88, uint8_t{0xABU});
     tensors.push_back(std::move(t));
   }
   {
@@ -411,8 +458,7 @@ void test_future_ggml_type_registration(const ScopedTempDir& dir) {
     t.name = "blk.67.ffn.exps.w2.weight";
     t.dims = {128, 4}; // 512 elements
     t.ggml_type_id = kFutureTypeIdTernary;
-    t.payload.assign(static_cast<size_t>(expected_packed_bytes(temp_reg, "Ternary_1_58b", 512ULL)),
-                     uint8_t{0xCDU});
+    t.payload.assign(118, uint8_t{0xCDU});
     tensors.push_back(std::move(t));
   }
 
@@ -742,6 +788,8 @@ void test_malformed_truncated_and_adversarial_files(const ScopedTempDir& dir) {
 int main() {
   ScopedTempDir dir("nemochonk_test_gguf_reader");
 
+  test_ggml_wire_layouts(dir);
+  test_tokenizer_metadata_budget(dir);
   test_valid_gguf_v3_and_v2_parsing(dir);
   test_future_ggml_type_registration(dir);
   test_zero_ssd_72_sublayer_placement_classifier(dir);

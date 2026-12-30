@@ -241,17 +241,17 @@ std::vector<SyntheticKv> build_standard_95b_kvs(std::string quantized_by) {
 }
 
 // ============================================================================
-// Test 1: Mixed IQ3_M / IQ3_XS / IQ3_XXS 95B GGUF (ox-ox) -> 0-SSD Feasible,
+// Test 1: Mixed IQ3_S / IQ3_XXS 95B GGUF (ox-ox) -> 0-SSD Feasible,
 //         All 28 MoE Sublayers Mapped (Including All 18 Late Blocks Past 27)
 // ============================================================================
 
 void test_mixed_iq3_95b_zero_ssd_and_late_moe_mapping(const ScopedTempDir& dir) {
   const std::string path = dir.file("nemochonk_95b_oxox_iq3_mixed.gguf");
-  // GGML IDs: 12=Q4_K_M, 24=IQ3_M, 23=IQ3_XS, 19=IQ3_XXS
+  // GGML IDs: 12=Q4_K, 21=IQ3_S, 18=IQ3_XXS
   const auto kvs = build_standard_95b_kvs("ox-ox");
   const auto tensors = build_realistic_95b_tensors(
-      /*embd=*/12U, /*trunk=*/24U, /*shared=*/24U,
-      /*routed_gate=*/23U, /*routed_up=*/24U, /*routed_down=*/19U);
+      /*embd=*/12U, /*trunk=*/21U, /*shared=*/21U,
+      /*routed_gate=*/21U, /*routed_up=*/21U, /*routed_down=*/18U);
   write_synthetic_gguf(path, kvs, tensors, /*write_payloads=*/false);
 
   Gguf95bMapper mapper;
@@ -294,7 +294,7 @@ void test_mixed_iq3_95b_zero_ssd_and_late_moe_mapping(const ScopedTempDir& dir) 
   CHECK(!res.reasoning_loop_risk);
   CHECK(!res.uniform_2bit_routed_experts);
   CHECK(res.min_routed_expert_bpw_x1000 == 3060U); // IQ3_XXS
-  CHECK(res.max_routed_expert_bpw_x1000 == 3660U); // IQ3_M
+  CHECK(res.max_routed_expert_bpw_x1000 == 3440U); // IQ3_S
 
   // Exact 0-SSD VRAM + RAM split computed from actual parsed GGUF byte sizes
   CHECK(res.placement.valid);
@@ -320,11 +320,11 @@ void test_mixed_iq3_95b_zero_ssd_and_late_moe_mapping(const ScopedTempDir& dir) 
 
 void test_uniform_iq2_xxs_warning(const ScopedTempDir& dir) {
   const std::string path = dir.file("nemochonk_95b_unsloth_iq2_xxs.gguf");
-  // GGML IDs: 24=IQ3_M trunk, 17=IQ2_XXS routed experts (2.063 bpw <= 2.1)
+  // GGML IDs: 21=IQ3_S trunk, 16=IQ2_XXS routed experts (2.063 bpw <= 2.1)
   const auto kvs = build_standard_95b_kvs("unsloth");
   const auto tensors = build_realistic_95b_tensors(
-      /*embd=*/24U, /*trunk=*/24U, /*shared=*/24U,
-      /*routed_gate=*/17U, /*routed_up=*/17U, /*routed_down=*/17U);
+      /*embd=*/21U, /*trunk=*/21U, /*shared=*/21U,
+      /*routed_gate=*/16U, /*routed_up=*/16U, /*routed_down=*/16U);
   write_synthetic_gguf(path, kvs, tensors, /*write_payloads=*/false);
 
   Gguf95bMapper mapper;
@@ -558,12 +558,30 @@ void test_custom_future_quant_id_and_naming_variants(const ScopedTempDir& dir) {
   }
 }
 
+// The public 40-block file stores mixer 5 and routed FFN 6 together in block 3.
+void test_folded_block(const ScopedTempDir& dir) {
+  const auto path = dir.file("folded.gguf");
+  std::vector<SyntheticTensor> tensors;
+  for (auto name : {"blk.3.attn_q.weight", "blk.3.ffn_up_exps.weight",
+                    "blk.3.ffn_down_shexp.weight", "blk.3.ffn_gate_inp.weight"}) {
+    tensors.push_back({name, {8}, 0, 0, std::vector<uint8_t>(32)});
+  }
+  write_synthetic_gguf(path, {{"nemochonk.block_count", GgufValueType::Uint32, "", 40}},
+                       tensors, true);
+  const auto result = Gguf95bMapper{}.map_and_plan_from_file(path);
+  CHECK(result.valid);
+  CHECK(result.mapped_tensors.size() == 4 && result.mapped_tensors.front().sublayer_index == 5);
+  CHECK(result.sublayers[6].routed_expert_bytes == 32);
+  CHECK(result.sublayers[6].has_shared_expert && result.sublayers[6].has_router);
+}
+
 } // namespace
 
 int main() {
   ScopedTempDir tmp("strata_test_gguf_95b_mapper");
 
   test_mixed_iq3_95b_zero_ssd_and_late_moe_mapping(tmp);
+  test_folded_block(tmp);
   test_uniform_iq2_xxs_warning(tmp);
   test_oversized_q8_0_spill_rejection(tmp);
   test_qscale_weight_e4m3_guard(tmp);
@@ -573,6 +591,6 @@ int main() {
     std::cerr << "test_gguf_95b_mapper FAILED with " << g_failures << " failure(s).\n";
     return 1;
   }
-  std::cout << "test_gguf_95b_mapper PASSED (all 5 test suites).\n";
+  std::cout << "test_gguf_95b_mapper PASSED.\n";
   return 0;
 }

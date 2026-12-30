@@ -361,8 +361,6 @@ inline uint64_t compute_hot_bytes_for_k(
 // Direct community-GGUF 95B tensor mapper & auto-0-SSD placement planner.
 class Gguf95bMapper {
  public:
-  Gguf95bMapper() { register_community_ggml_types(); }
-
   bool register_custom_quant_type(uint32_t ggml_type_id, const QuantFormatSpec& spec) {
     return reader_.register_future_quant_codec(ggml_type_id, spec);
   }
@@ -437,6 +435,8 @@ class Gguf95bMapper {
       res.errors.push_back("nemochonk.expert_count mismatch (expected 512)");
     }
 
+    const bool folded = reader.get_u64(kKeyBlockCount) == kUpstreamTrunkBlockCount;
+    const auto layout = folded ? fold_hybrid_pattern_to_upstream_blocks(pattern_str) : UpstreamFoldedLayout{};
     res.mapped_tensors.reserve(reader.tensors().size());
     uint64_t routed_elem_sum = 0ULL, vram_trunk_bytes = 0ULL, total_routed_expert_bytes = 0ULL;
     long double routed_bpw_weighted_sum = 0.0L;
@@ -454,7 +454,7 @@ class Gguf95bMapper {
       m.byte_size = t.byte_size;
       m.absolute_offset = t.absolute_offset;
 
-      classify_and_map_tensor(t, kinds, m, res);
+      classify_and_map_tensor(t, kinds, folded ? &layout : nullptr, m, res);
 
       if (m.is_qscale_grid_marker) {
         ++res.qscale_guard.qscale_tensor_count;
@@ -560,27 +560,9 @@ class Gguf95bMapper {
   }
 
  private:
-  void register_community_ggml_types() {
-    struct Entry {
-      uint32_t id;
-      const char* name;
-      uint32_t block_size;
-      uint32_t bpw_x1000;
-      bool quality_ok;
-    };
-    static constexpr std::array<Entry, 8> kExtra = {{
-        {10U, "Q2_K", 256, 3350, true},   {11U, "Q3_K", 256, 3890, true},
-        {13U, "Q5_K", 256, 5500, true},   {14U, "Q6_K", 256, 6563, true},
-        {16U, "IQ4_NL", 32, 4500, true},  {20U, "IQ1_S", 256, 1563, false},
-        {26U, "IQ4_XS", 256, 4250, true}, {29U, "IQ1_M", 256, 1750, false},
-    }};
-    for (const auto& e : kExtra) {
-      reader_.register_future_quant_codec(e.id, {e.name, e.block_size, e.bpw_x1000, 0, 64, true, true, e.quality_ok});
-    }
-  }
-
   static void classify_and_map_tensor(const GgufParsedTensor& t,
                                       const std::vector<SublayerKind>& kinds,
+                                      const UpstreamFoldedLayout* layout,
                                       MappedGgufTensor& m,
                                       Gguf95bMapResult& res) {
     const std::string_view name = t.name;
@@ -635,6 +617,23 @@ class Gguf95bMapper {
     if (!detail::split_sublayer_name(name, sl_idx, suffix)) {
       m.canonical_name = std::string(name);
       return;
+    }
+    // Public GGUF files fold each optional FFN into its preceding mixer block.
+    if (layout) {
+      if (sl_idx >= layout->blocks.size()) {
+        res.errors.push_back("out-of-range folded GGUF block: " + t.name);
+        return;
+      }
+      const auto& block = layout->blocks[sl_idx];
+      const bool ffn = suffix.starts_with("ffn_") || suffix.starts_with("hc_ffn_") ||
+                       suffix.starts_with("hc_moe_") || suffix.starts_with("moe_") ||
+                       suffix == "exp_probs_b.bias";
+      const auto index = ffn ? block.ffn_sublayer_index : block.mixer_sublayer_index;
+      if (!index) {
+        res.errors.push_back("unexpected FFN on mixer-only block: " + t.name);
+        return;
+      }
+      sl_idx = *index;
     }
     if (sl_idx >= kNumSublayers) {
       if (sl_idx == kNumSublayers) {

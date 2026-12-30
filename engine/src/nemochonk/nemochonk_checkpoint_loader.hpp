@@ -377,10 +377,13 @@ inline std::optional<uint64_t> primitive_dtype_bytes(std::string_view dtype) {
   return std::nullopt;
 }
 
-inline TensorValidationResult validate_tensor_extent(const TensorExtent& t,
-                                                     const QuantCodecRegistry& reg,
-                                                     uint64_t payload_size_bytes,
-                                                     bool check_payload_bounds = false) {
+namespace detail {
+
+inline TensorValidationResult validate_tensor_extent_impl(const TensorExtent& t,
+                                                         const QuantCodecRegistry& reg,
+                                                         uint64_t payload_size_bytes,
+                                                         bool check_payload_bounds,
+                                                         bool gguf) {
   TensorValidationResult res{};
   if (t.name.empty()) {
     res.error = "tensor has empty name";
@@ -389,6 +392,11 @@ inline TensorValidationResult validate_tensor_extent(const TensorExtent& t,
   if (!checked_tensor_num_elements(t.shape, res.num_elements)) {
     res.overflow_detected = true;
     res.error = "tensor shape element product overflow for " + t.name;
+    return res;
+  }
+
+  if (gguf && (t.shape.empty() || res.num_elements == 0)) {
+    res.error = "empty GGUF tensor shape for " + t.name;
     return res;
   }
 
@@ -412,10 +420,31 @@ inline TensorValidationResult validate_tensor_extent(const TensorExtent& t,
     res.resolved_codec = spec->name;
     res.reasoning_quality_warning = !spec->reasoning_quality_safe;
 
-    QuantFormatSpec unaligned_spec = *spec;
-    unaligned_spec.alignment_bytes = 1;
-    res.expected_min_bytes = packed_weight_bytes(res.num_elements, unaligned_spec, &ovf);
-    res.expected_aligned_bytes = packed_weight_bytes(res.num_elements, *spec, &ovf);
+    // Look up by resolved name so custom IDs aliased to a standard type
+    // also validate with the exact physical layout.
+    const GgmlBlockLayout* wire = nullptr;
+    if (gguf) {
+      for (const auto& layout : kGgmlBlockLayouts) {
+        if (layout.name == t.dtype_or_codec) {
+          wire = &layout;
+          break;
+        }
+      }
+    }
+    if (wire) {
+      const auto bytes = ggml_tensor_bytes(wire->id, t.shape.front(), res.num_elements);
+      if (!bytes) {
+        res.error = "invalid GGML row width or byte count for " + t.name;
+        return res;
+      }
+      res.expected_min_bytes = *bytes;
+      res.expected_aligned_bytes = *bytes;
+    } else {
+      QuantFormatSpec unaligned_spec = *spec;
+      unaligned_spec.alignment_bytes = 1;
+      res.expected_min_bytes = packed_weight_bytes(res.num_elements, unaligned_spec, &ovf);
+      res.expected_aligned_bytes = packed_weight_bytes(res.num_elements, *spec, &ovf);
+    }
     if (ovf) {
       res.overflow_detected = true;
       res.error = "packed tensor byte size overflow for " + t.name;
@@ -444,6 +473,15 @@ inline TensorValidationResult validate_tensor_extent(const TensorExtent& t,
 
   res.valid = true;
   return res;
+}
+
+} // namespace detail
+
+inline TensorValidationResult validate_tensor_extent(const TensorExtent& t,
+                                                     const QuantCodecRegistry& reg,
+                                                     uint64_t payload_size_bytes,
+                                                     bool check_payload_bounds = false) {
+  return detail::validate_tensor_extent_impl(t, reg, payload_size_bytes, check_payload_bounds, false);
 }
 
 // ============================================================================
@@ -1256,21 +1294,7 @@ class GgufTypeMapper {
 
  private:
   void register_defaults() {
-    id_to_codec_[0] = "F32";
-    id_to_codec_[1] = "FP16";
-    id_to_codec_[8] = "Q8_0";
-    id_to_codec_[12] = "Q4_K_M";
-    id_to_codec_[17] = "IQ2_XXS";
-    id_to_codec_[18] = "IQ2_XS";
-    id_to_codec_[19] = "IQ3_XXS";
-    id_to_codec_[21] = "IQ3_S";
-    id_to_codec_[22] = "IQ2_S";
-    id_to_codec_[23] = "IQ3_XS";
-    id_to_codec_[24] = "IQ3_M";
-    id_to_codec_[25] = "IQ2_M";
-    id_to_codec_[30] = "BF16";
-    id_to_codec_[39] = "MXFP4";
-    id_to_codec_[40] = "MXFP8";
+    for (const auto& layout : kGgmlBlockLayouts) id_to_codec_[layout.id] = layout.name;
   }
 
   std::unordered_map<uint32_t, std::string> id_to_codec_;
@@ -1284,6 +1308,47 @@ struct GgufTensorInfo {
   uint64_t offset = 0;
   uint64_t declared_bytes = 0; // Optional; if 0, validated from codec packed size
 };
+
+namespace detail {
+
+// The upstream file folds each FFN into the preceding GDP or DSA mixer.
+inline constexpr uint32_t kCheckpointMixerCount = kNumGdpLayers + kNumDsaLayers;
+inline constexpr auto kCheckpointBlockIds = [] {
+  std::array<uint32_t, kNumSublayers> ids{};
+  uint32_t mixers = 0;
+  for (size_t i = 0; i < kHybridPattern.size(); ++i) {
+    if (kHybridPattern[i] == 'M' || kHybridPattern[i] == '*') ++mixers;
+    ids[i] = mixers - 1U;
+  }
+  return ids;
+}();
+static_assert(kCheckpointBlockIds.back() + 1U == kCheckpointMixerCount);
+
+inline bool read_folded_ffn_lengths(strata::common::GgufCursor& cursor, std::string* err) {
+  uint32_t elem_type = 0;
+  uint64_t count = 0;
+  if (!cursor.read_u32(elem_type, err) || !cursor.read_u64(count, err)) return false;
+  if (elem_type != static_cast<uint32_t>(strata::common::GgufValueType::Int32) ||
+      count != kCheckpointMixerCount) {
+    if (err) *err = "expected 40 INT32 entries for nemochonk.feed_forward_length";
+    return false;
+  }
+  std::array<int32_t, kCheckpointMixerCount> expected{};
+  for (size_t i = 0; i < kHybridPattern.size(); ++i) {
+    if (kHybridPattern[i] == '-') expected[kCheckpointBlockIds[i]] = kHiddenDim;
+  }
+  for (size_t block = 0; block < expected.size(); ++block) {
+    int32_t length = 0;
+    if (!cursor.read_i32(length, err)) return false;
+    if (length != expected[block]) {
+      if (err) *err = "nemochonk.feed_forward_length mismatch at block " + std::to_string(block);
+      return false;
+    }
+  }
+  return true;
+}
+
+} // namespace detail
 
 struct GgufMetadata {
   uint32_t version = 3;
@@ -1403,8 +1468,9 @@ inline GgufValidationResult validate_gguf_metadata(
     res.errors.push_back("GGUF nemochonk.hybrid_pattern does not match 72-sublayer layout");
   }
 
-  if (meta.block_count != kNumSublayers) {
-    res.errors.push_back("GGUF nemochonk.block_count mismatch (expected 72)");
+  const bool folded = meta.block_count == detail::kCheckpointMixerCount;
+  if (!folded && meta.block_count != kNumSublayers) {
+    res.errors.push_back("GGUF nemochonk.block_count mismatch (expected 40 or 72)");
   }
   if (meta.embedding_length != kDim) {
     res.errors.push_back("GGUF nemochonk.embedding_length mismatch (expected 3072)");
@@ -1426,6 +1492,12 @@ inline GgufValidationResult validate_gguf_metadata(
   res.placement_plan = generate_full_layer_moe_cpu_placement(pat);
   if (!res.placement_plan.valid) {
     res.errors.push_back(res.placement_plan.error);
+  } else if (folded && pat == kHybridPattern) {
+    // Keep logical sublayer indices, but match the physical blk.N tensor names.
+    for (auto& rule : res.placement_plan.per_layer_rules) {
+      const auto block = detail::kCheckpointBlockIds[rule.sublayer_index];
+      rule.ot_pattern = "blk\\." + std::to_string(block) + "\\.ffn_.*_exps\\.=CPU";
+    }
   }
 
   std::set<std::string> codec_set;
@@ -1458,7 +1530,7 @@ inline GgufValidationResult validate_gguf_metadata(
     ext.data_size = t.declared_bytes;
 
     const TensorValidationResult tv =
-        validate_tensor_extent(ext, reg, meta.tensor_data_size, /*check_payload_bounds=*/true);
+        detail::validate_tensor_extent_impl(ext, reg, meta.tensor_data_size, true, /*gguf=*/true);
     if (!tv.valid) {
       res.errors.push_back(tv.error);
       continue;
@@ -1607,6 +1679,7 @@ inline bool parse_gguf_file_header(const std::string& path,
   }
   out.version = hdr.version;
   uint64_t data_align = strata::common::kGgufDefaultAlignment;
+  bool folded_ffn = false;
 
   for (uint64_t i = 0; i < kv_count; ++i) {
     std::string key;
@@ -1645,6 +1718,11 @@ inline bool parse_gguf_file_header(const std::string& path,
         return false;
       }
       data_align = aval;
+    } else if (key == "nemochonk.feed_forward_length" &&
+               vtype == static_cast<uint32_t>(strata::common::GgufValueType::Array)) {
+      if (!detail::read_folded_ffn_lengths(cursor, err)) return false;
+      folded_ffn = true;
+      out.feed_forward_length = kHiddenDim;
     } else if (vtype == static_cast<uint32_t>(strata::common::GgufValueType::Uint32) &&
                (key == "nemochonk.block_count" || key == "nemochonk.embedding_length" ||
                 key == "nemochonk.feed_forward_length" || key == "nemochonk.vocab_size" ||
@@ -1666,6 +1744,11 @@ inline bool parse_gguf_file_header(const std::string& path,
         return false;
       }
     }
+  }
+
+  if (folded_ffn != (out.block_count == detail::kCheckpointMixerCount)) {
+    if (err) *err = "nemochonk.feed_forward_length encoding inconsistent with block_count";
+    return false;
   }
 
   {

@@ -391,14 +391,19 @@ export function normalizeOptinFlagsWithDefaults(savedFlags = {}) {
 }
 
 function extractArmEnv(armRow) {
-  const c0 = armRow?.arm?.env_overrides;
-  if (c0 && typeof c0 === 'object' && !Array.isArray(c0)) return c0;
-  const c1 = armRow?.env_overrides;
-  if (c1 && typeof c1 === 'object' && !Array.isArray(c1)) return c1;
-  const c2 = armRow?.env;
-  if (c2 && typeof c2 === 'object' && !Array.isArray(c2)) return c2;
-  const c3 = armRow?.flags;
-  if (c3 && typeof c3 === 'object' && !Array.isArray(c3)) return c3;
+  // Prefer the first *populated* mapping: a nested `arm.env_overrides: {}`
+  // metadata container must not mask the arm's real flat `env_overrides`
+  // (which would reject a promoted winner as `no_optin_flags_enabled`).
+  const candidates = [
+    armRow?.arm?.env_overrides,
+    armRow?.env_overrides,
+    armRow?.env,
+    armRow?.flags,
+  ];
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    if (c && typeof c === 'object' && !Array.isArray(c) && Object.keys(c).length > 0) return c;
+  }
   return EMPTY_ARM_ENV;
 }
 
@@ -467,7 +472,8 @@ export function evaluateAbWinners(report) {
   const paired = Array.isArray(report?.summary?.arms);
   const expectedRuns = report.config?.runs;
   const complete = row => row.all_runs_ok === true && Number.isInteger(row.runs_completed)
-    && row.runs_completed > 0 && row.runs_completed === expectedRuns;
+    && row.runs_completed > 0
+    && (!Number.isInteger(expectedRuns) || expectedRuns <= 0 || row.runs_completed === expectedRuns);
 
   // Single pre-pass separates baseline rows from non-baseline rows without calling extractArmName/isBaselineArm twice
   let baselineCount = 0;

@@ -228,6 +228,30 @@ export const OPTIN_FLAG_SPECS = Object.freeze([
     defaultValue: '0',
     category: 'prefill',
   }),
+  Object.freeze({
+    key: 'STRATA_KFD_PF128_HOT',
+    label: 'KFD PF128 Hot Row Prefill',
+    pr: 'rx7800xt-opt',
+    description: 'Enable the hot PF128 WMMA row-prefill path when KV codec and prefill gates are eligible (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'prefill',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_HETERO_CODEC_KV_ESTIMATE',
+    label: 'KFD Hetero Codec KV Estimate',
+    pr: 'port 46',
+    description: 'Pass the selected Global KV codec slab bytes to the heterogeneous 2-GPU split planner (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'vram',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_SWA_CHECKPOINT',
+    label: 'KFD SWA Tail Checkpoints',
+    pr: 'port 44',
+    description: 'Reserve GTT SWA ring tail checkpoints for serving prefix reuse (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'prefill',
+  }),
 ]);
 
 export const OPTIN_FLAG_KEYS = Object.freeze(OPTIN_FLAG_SPECS.map(spec => spec.key));

@@ -28,7 +28,7 @@ export const KNOWN_KEYS = new Set([
   'codex_thread_titles', 'expert_profile_save', 'expert_profile_save_every', 'images', 'vision', 'mmproj', 'draft_vocab', 'ui_resource_profile',
   'nemochonk_dmtp5', 'nemochonk_vision', 'nemochonk_vision_device', 'vision_device', 'vision_mode', 'family', 'nemochonk_plan', 'nemochonk_vision_ram_gib', 'nemochonk_tier', 'conversation_cache_mib',
   'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
-, 'opencc']);
+  'opencc']);
 
 const NATIVE_FIELD_MAP = new Map(NATIVE_FIELDS.map(f => [f.id, f]));
 const MANAGED_ARGS = new Set(['--host', '--port', '--api-key']);
@@ -59,6 +59,7 @@ export function nearestKey(key, known = KNOWN_KEYS) {
   let best = null, score = Infinity;
   const lower = key.toLowerCase().replace(/[-\s]/g, '_');
   for (const candidate of known) {
+    if (typeof candidate !== 'string' || !candidate) continue;
     if (Math.abs(lower.length - candidate.length) > Math.min(maxDist, score)) continue;
     const d = lower === candidate ? 0 : distance(lower, candidate);
     if (d < score) { score = d; best = candidate; if (score === 0) break; }

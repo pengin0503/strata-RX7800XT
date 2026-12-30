@@ -83,6 +83,30 @@ function argFlagValue(args, flag) {
   return '';
 }
 
+/** Conversion folder segments a Qwen4 .strata tier setup adds under the family folder (D4 / #12220). */
+const CONVERSION_DIRS = new Set(['main', 'metal']);
+/** The folder of the model's own files for the installer's --gguf_dir when setup fetches the MTP layer.
+ *  `own_gguf_dir` (a person's own GGUF folder) wins when it exists. For a converted Qwen4 tier the
+ *  --native path sits inside `<family>/main/<tier>` (or `metal/<tier>`), and a config can already hold
+ *  a repeated conversion suffix such as `main/balanced/main/balanced`: setup appends the conversion
+ *  again, so return the family folder instead. Repeated suffixes collapse; applying the rule twice
+ *  gives the same answer. */
+export function mtpSourceDir(config, native, exists = existsSync) {
+  const own = config?.own_gguf_dir;
+  if (typeof own === 'string' && own && exists(own)) return own;
+  if (typeof native !== 'string' || !native) return undefined;
+  const dir = dirname(native);
+  const root = dir.startsWith('/') ? '/' : (/^[A-Za-z]:[\\/]/.test(dir) ? dir.slice(0, 3) : '');
+  const parts = dir.slice(root.length).split(/[\\/]+/).filter(Boolean);
+  while (parts.length >= 4 && CONVERSION_DIRS.has(parts[parts.length - 2].toLowerCase())) {
+    parts.length -= 2;
+  }
+  if (parts.length >= 2 && CONVERSION_DIRS.has(parts[parts.length - 2].toLowerCase())) {
+    return root + parts.slice(0, -2).join('/') || '.';
+  }
+  return root + parts.join('/') || '.';
+}
+
 export const MTP_OFFLINE_NOTE = "There is no internet connection, so the draft layer can't be downloaded now. The model starts without it.";
 export const DRAFTER_DOWNLOAD_SUMMARY = 'Downloading a small helper that makes answers faster. This happens once.';
 export function drafterDownloadStart(job, drafts) {
@@ -456,7 +480,8 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     job.summary='Downloading the MTP drafter…';emit();
     const native = argFlagValue(config.args, '--native');
     try{
-      await install(job,{family:fam.family,model:size.model,drafter:'mtp',context:contextForDrafter(args.context,config),vision:args.vision??(config.vision?'yes':'no'),...(native?{gguf_dir:dirname(native)}:{})});
+      const ggufDir = mtpSourceDir(config, native);
+      await install(job,{family:fam.family,model:size.model,drafter:'mtp',context:contextForDrafter(args.context,config),vision:args.vision??(config.vision?'yes':'no'),...(ggufDir?{gguf_dir:ggufDir}:{})});
       const layer = argFlagValue(config.args, '--mtp');
       if(layer&&!existsSync(join(layer,'experts.bin'))&&!existsSync(join(dirname(layer),'mtp-q2_0.gguf'))){if(job.state==='running'){job.drafterNote=MTP_OFFLINE_NOTE;emit();}return false;}
       return true;

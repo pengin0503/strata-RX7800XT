@@ -4,5 +4,9 @@
  "gf03": "Cierre otros programas e inténtelo de nuevo, o elija «Dejar espacio para mi trabajo». En el modo experto también puede activar la opción de poca RAM, para que una parte del modelo se lea desde el SSD.",
  "gf04": "Entregado en",
  "gf05": "Carpeta de trabajo",
- "gf06": "{0} archivos"
+ "gf06": "{0} archivos",
+ "gf07": "Strata no tiene permiso para usar este archivo o carpeta.",
+ "gf08": "Compruebe el propietario del archivo, sus permisos y que la carpeta o la unidad esté montada con acceso de escritura, e inténtelo de nuevo.",
+ "gf09": "Esta ubicación es de solo lectura, así que Strata no puede escribir aquí.",
+ "gf10": "Haga que la carpeta o la unidad se pueda escribir e inténtelo de nuevo."
 }

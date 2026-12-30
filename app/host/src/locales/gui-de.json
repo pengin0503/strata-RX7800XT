@@ -4,5 +4,9 @@
  "gf03": "Schließen Sie andere Programme und versuchen Sie es erneut, oder wählen Sie „Platz für meine Arbeit lassen“. Im Expertenmodus können Sie außerdem die Option für wenig Arbeitsspeicher aktivieren, sodass ein Teil des Modells von der SSD gelesen wird.",
  "gf04": "Geliefert nach",
  "gf05": "Arbeitsordner",
- "gf06": "{0} Dateien"
+ "gf06": "{0} Dateien",
+ "gf07": "Strata hat keine Berechtigung, diesen Ordner oder diese Datei zu verwenden.",
+ "gf08": "Prüfen Sie den Dateieigentümer, die Berechtigungen und ob der Ordner oder das Laufwerk mit Schreibzugriff eingebunden ist, und versuchen Sie es erneut.",
+ "gf09": "Dieser Ort ist schreibgeschützt, daher kann Strata hier nicht schreiben.",
+ "gf10": "Machen Sie den Ordner oder das Laufwerk beschreibbar und versuchen Sie es erneut."
 }

@@ -4,5 +4,9 @@
  "gf03": "Feche outros programas e tente novamente, ou escolha “Deixar espaço para o meu trabalho”. No modo especialista, você também pode ativar a opção de pouca RAM, para que parte do modelo seja lida do SSD.",
  "gf04": "Entregue em",
  "gf05": "Pasta de trabalho",
- "gf06": "{0} arquivos"
+ "gf06": "{0} arquivos",
+ "gf07": "O Strata não tem permissão para usar este arquivo ou pasta.",
+ "gf08": "Verifique o proprietário do arquivo, as permissões e se a pasta ou a unidade está montada com acesso de gravação e tente novamente.",
+ "gf09": "Este local é somente leitura, então o Strata não pode gravar aqui.",
+ "gf10": "Torne a pasta ou a unidade gravável e tente novamente."
 }

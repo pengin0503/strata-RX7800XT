@@ -44,6 +44,10 @@ const RULES: Rule[] = [
   { kind: 'connector-old', match: /cloudflared at .* is version .* too old/i, message: 'The Cloudflare connector on this computer is too old.', next: 'Update cloudflared to a newer version, then press Retry setup.' },
   { kind: 'connector-broken', match: /did not run as cloudflared/i, message: 'The file found as cloudflared did not run.', next: 'Reinstall cloudflared, then press Retry setup.' },
   { kind: 'picture-reading', match: /vision files|enabling picture reading/i, message: 'Picture reading isn’t available for this model.', next: 'Turn off picture reading and try again.' },
+  // Linux storage errors: EACCES/EPERM name owner, permissions and mount, EROFS says read-only.
+  // Never suggest deleting model or chat files for a permission error (D7).
+  { kind: 'read-only-filesystem', match: /\bEROFS\b|read-only file system/i, message: 'Strata cannot write here because this location is read-only.', next: 'Make the folder or drive writable, then try again.' },
+  { kind: 'linux-permission', match: /\bEACCES\b|\bEPERM\b|Permission denied|operation not permitted/i, message: 'Strata does not have permission to use this file or folder.', next: 'Check the file owner, its permissions and that the folder or drive is mounted with write access, then try again.' },
   { kind: 'access', match: /PermissionError|access is denied|can.t open its settings file/i, message: 'Strata can’t open its settings file.', next: 'Run Strata once as yourself (not as administrator) or press Repair.' },
   // A start that died: the exit code or the engine's own last line says why. Say "low on memory" only when that evidence is there
   // (2026-10-17: a missing DLL, 0xC0000135, was reported as "ran low on memory" and told the tester to free RAM).

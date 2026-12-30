@@ -4,5 +4,9 @@
  "gf03": "Fermez les autres programmes et réessayez, ou choisissez « Garder de la place pour mon travail ». En mode expert, vous pouvez aussi activer l’option de faible RAM : une partie du modèle est alors lue depuis le SSD.",
  "gf04": "Livré dans",
  "gf05": "Dossier de travail",
- "gf06": "{0} fichiers"
+ "gf06": "{0} fichiers",
+ "gf07": "Strata n’a pas la permission d’utiliser ce fichier ou ce dossier.",
+ "gf08": "Vérifiez le propriétaire du fichier, ses permissions et que le dossier ou le lecteur est monté en écriture, puis réessayez.",
+ "gf09": "Cet emplacement est en lecture seule, Strata ne peut donc pas y écrire.",
+ "gf10": "Rendez le dossier ou le lecteur inscriptible, puis réessayez."
 }

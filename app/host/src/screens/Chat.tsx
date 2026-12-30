@@ -9,6 +9,7 @@ import { ChatToolbar } from '../components/ChatToolbar';
 import { endPreviewDeferral, previewsDeferred } from '../lib/recovery';
 import { messageArtifacts, openItem, syncArtifacts } from '../lib/preview-merge';
 import { createImeGuard } from '../lib/ime-enter';
+import { shouldFocusComposerOnReturn } from '../lib/composer-focus';
 import { allCodePreviews, mainCodePreview } from '../lib/code-preview';
 import { ArtifactPanel } from '../components/ArtifactPanel';
 import { LiveBrowserPanel } from '../components/LiveBrowserPanel';
@@ -400,7 +401,9 @@ export function ChatScreen() {
   const readyForChat = !!loaded || nativeReady;
   useEffect(() => {
     if (setupVisible || !readyForChat || messageCount) return;
-    if (scroller.current?.querySelector('.usage-home')) textarea.current?.focus({ preventScroll: true });
+    if (scroller.current?.querySelector('.usage-home') && shouldFocusComposerOnReturn(document, textarea.current)) {
+      textarea.current?.focus({ preventScroll: true });
+    }
   }, [setupVisible, readyForChat, session?.id, messageCount]);
 
   const submit = useCallback((rawDraft: string, actions: { setDraft: (v: string) => void; clearAttachments: () => void; getDraft: () => string }, attachments?: ComposerAttachment[]) => {

@@ -637,7 +637,9 @@ export function createOptinAbRunner({
   onReload = null,
   spawnFn = spawn,
   env = process.env,
+  cancelKillGraceMs = 3000,
 } = {}) {
+  const killGraceMs = Math.max(1, Math.floor(Number(cancelKillGraceMs) || 3000));
   let state = {
     status: 'idle',
     startedAt: null,
@@ -652,6 +654,15 @@ export function createOptinAbRunner({
   let applying = false;
   let activeChild = null;
   let activeDone = null;
+  let cancelRequested = false;
+  let cancelTimer = null;
+
+  function clearCancelTimer() {
+    if (cancelTimer !== null) {
+      clearTimeout(cancelTimer);
+      cancelTimer = null;
+    }
+  }
 
   function getState() {
     return {
@@ -712,6 +723,8 @@ export function createOptinAbRunner({
     if (modelArg) args.push('--model', modelArg);
     if (engineArg) args.push('--engine', engineArg);
 
+    clearCancelTimer();
+    cancelRequested = false;
     state = {
       status: 'running',
       startedAt: new Date().toISOString(),
@@ -732,6 +745,8 @@ export function createOptinAbRunner({
       const finish = (nextState) => {
         if (settled) return;
         settled = true;
+        clearCancelTimer();
+        cancelRequested = false;
         activeChild = null;
         try { rmSync(outJsonPath, { force: true }); } catch { /* ignore */ }
         state = nextState;
@@ -761,6 +776,15 @@ export function createOptinAbRunner({
       child.stderr?.on('data', chunk => { stderrBuf.append(chunk); });
 
       child.on('error', err => {
+        if (cancelRequested) {
+          finish({
+            ...state,
+            status: 'canceled',
+            finishedAt: new Date().toISOString(),
+            error: 'A/B benchmark was canceled.',
+          });
+          return;
+        }
         finish({
           ...state,
           status: 'error',
@@ -771,6 +795,15 @@ export function createOptinAbRunner({
 
       child.on('close', code => {
         if (settled) return;
+        if (cancelRequested) {
+          finish({
+            ...state,
+            status: 'canceled',
+            finishedAt: new Date().toISOString(),
+            error: 'A/B benchmark was canceled.',
+          });
+          return;
+        }
         let parsedReport = null;
         try {
           if (existsSync(outJsonPath)) {
@@ -869,9 +902,24 @@ export function createOptinAbRunner({
   }
 
   function cancel() {
-    if (!activeChild) return false;
-    try { activeChild.kill('SIGTERM'); } catch { /* already exited */ }
-    activeChild = null;
+    if (state.status !== 'running' || !activeChild) return false;
+    const child = activeChild;
+    cancelRequested = true;
+    const killWith = (sig) => {
+      try { child.kill(sig); } catch { /* already exited */ }
+    };
+    killWith('SIGTERM');
+    // Keep the child attached until 'close'/'error' so isRunning() and start()
+    // stay accurate while termination is pending, and escalate if SIGTERM is ignored.
+    if (cancelTimer === null) {
+      cancelTimer = setTimeout(() => {
+        cancelTimer = null;
+        if (cancelRequested && activeChild === child && state.status === 'running') {
+          killWith('SIGKILL');
+        }
+      }, killGraceMs);
+      cancelTimer.unref?.();
+    }
     return true;
   }
 

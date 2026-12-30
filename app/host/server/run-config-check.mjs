@@ -67,7 +67,6 @@ export function nearestKey(key, known = KNOWN_KEYS) {
   return score <= maxDist ? best : null;
 }
 
-const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const stripBom = text => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 
 function lineAt(text, index) {
@@ -77,11 +76,58 @@ function lineAt(text, index) {
   return line;
 }
 
-/** 1-based line of a top-level key in the text, or null. */
+/** 1-based line of a top-level key in the text, or null.
+ * Scans JSON tokens instead of matching line-start indentation, so compact single-line
+ * configs and deeply indented keys still report the line in the plain-language notice. */
 function lineOf(text, key) {
   if (typeof key !== 'string' || !key || key.length > 256) return null;
-  const m = new RegExp(`^[ \\t]{0,8}"${escape(key)}"\\s*:`, 'm').exec(text);
-  return m ? lineAt(text, m.index) : null;
+  const n = text.length;
+  let i = 0;
+  const ws = () => {
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 10 || c === 13) i++;
+      else break;
+    }
+  };
+  ws();
+  if (i >= n || text[i] !== '{') return null;
+  i++;
+  let found = null;
+  while (i < n) {
+    ws();
+    if (text[i] === '}') break;
+    if (text[i] === ',') { i++; continue; }
+    if (text[i] !== '"') return null;
+    const keyStart = i;
+    i++;
+    while (i < n && text[i] !== '"') i += text[i] === '\\' ? 2 : 1;
+    if (i >= n) return null;
+    const raw = text.slice(keyStart, ++i);
+    ws();
+    if (text[i] !== ':') return null;
+    let name;
+    try { name = JSON.parse(raw); } catch { return null; }
+    if (name === key && found === null) found = lineAt(text, keyStart);
+    i++;
+    ws();
+    let depth = 0, inStr = false;
+    while (i < n) {
+      const c = text[i];
+      if (inStr) {
+        if (c === '\\') { i += 2; continue; }
+        if (c === '"') inStr = false;
+        i++;
+        continue;
+      }
+      if (c === '"') { inStr = true; i++; continue; }
+      if (c === '{' || c === '[') depth++;
+      else if (c === '}' || c === ']') { if (depth === 0) break; depth--; }
+      else if (c === ',' && depth === 0) break;
+      i++;
+    }
+  }
+  return found;
 }
 
 const show = v => { const t = JSON.stringify(v); return t === undefined ? 'nothing' : t.length > 40 ? `${t.slice(0, 37)}…` : t; };

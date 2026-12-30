@@ -179,6 +179,30 @@ export const OPTIN_FLAG_SPECS = Object.freeze([
     defaultValue: '0',
     category: 'transfer',
   }),
+  Object.freeze({
+    key: 'STRATA_KFD_STREAM_REPACK',
+    label: 'KFD Stream Repack Load',
+    pr: 'rx7800xt-opt',
+    description: 'Stream each repacked matrix through two small VRAM slots and let the tile-SOA kernel write the final slab (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'transfer',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_SSE_ASYNC',
+    label: 'KFD Async SSE Writer',
+    pr: 'Glimmer port 45',
+    description: 'Move confirmed SSE bytes off the generation thread onto a bounded single-writer queue (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'transfer',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_TOKENIZER_FLAT_HASH',
+    label: 'KFD Flat Tokenizer Hash',
+    pr: 'rx7800xt-opt',
+    description: 'Flat vocabulary hash path for GGUF BPE tokenizer load (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'prefill',
+  }),
 ]);
 
 export const OPTIN_FLAG_KEYS = Object.freeze(OPTIN_FLAG_SPECS.map(spec => spec.key));

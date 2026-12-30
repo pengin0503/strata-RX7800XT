@@ -279,6 +279,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 
 #include "generate_cli.hpp"
 #include "generate_logprobs.hpp"
+#include "deterministic_config.hpp"
 #include "swift_routing_writer.hpp"
 #include "generate_env_config.hpp"
 
@@ -1718,6 +1719,9 @@ bool launch_blocking() {
 /// #2065: the VRAM free when the current request began (-1 before the first); the stall report prints it, because a
 /// card this full is the one measured cause of a window that never finishes (the driver pages GPU memory).
 std::atomic<int64_t> g_req_vram_free_mib{-1};
+/// X29 (deterministic mode): stop the serve path's early BYIELD give_way in generate_batched,
+/// so a reproducibility check never gives way at a timing-dependent chunk boundary.
+static bool g_deterministic_no_yield = false;
 /// The free VRAM the serve start-up line reported ("MiB of VRAM free with everything loaded"; -1 before it or when it did not run): the first
 /// request's note is said only when the free memory fell since then or is under 512 MiB (strata/core/vram_request_notice.hpp).
 std::atomic<int64_t> g_startup_vram_free_mib{-1};
@@ -3935,6 +3939,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-ple-prefetch") o.no_ple_prefetch = true;
         else if (a == "--coupled-draft") o.coupled_draft = true;
         else if (a == "--no-coupled-draft") o.coupled_draft = false;
+        else if (a == "--deterministic" || a == "--repeatable") parsed = true;   // X29: resolved once after all args
         else parsed = false;
         // The chain continues here in a second statement: one chain of 120+ `else if` passed MSVC's limit of 128
         // nested blocks (C1061).  The order of the tests and what each does are unchanged.
@@ -4279,6 +4284,40 @@ int main(int argc, char** argv) {
             usage();
             return 2;
         }
+        }
+    }
+    {   // X29 (v0.2.45/46 deterministic settings): resolve --deterministic / STRATA_DETERMINISTIC /
+        // STRATA_REPEATABLE once here, apply the placement/window/yield policy when on, and record the
+        // effective values.  Mode is off by default; when on, an explicit conflicting setting is never
+        // reported as a reproducibility guarantee.
+        const auto det = strata::program::deterministic::resolve(argc, argv);
+        if (det.on) {
+            const bool pcie_explicit = o.pcie_frac >= 0.0;
+            if (!pcie_explicit) o.pcie_frac = 1.0;              // all experts on the card unless user chose --pcie-frac
+            ::setenv("STRATA_PREFILL_CPU_SHARE", "0", 0);      // no CPU prefill share unless user set it
+            ::setenv("STRATA_SPEC_FIXED", "1", 0);             // fixed verify window table unless user set it
+            if (!o.adapt_swaps_given && o.peer_adapt_swaps < 0) o.adapt_swaps = 0;
+            g_deterministic_no_yield = true;
+            const char* pf = std::getenv("STRATA_PREFILL_CPU_SHARE");
+            const char* sf = std::getenv("STRATA_SPEC_FIXED");
+            std::string extra;
+            const char* dh = std::getenv("STRATA_VERIFY_DEVICE_HITS");
+            if (dh != nullptr && env_cfg::parse_int(dh, 0) != 0)
+                extra = "STRATA_VERIFY_DEVICE_HITS forces pcie_frac 0";
+            else if (env_eq1("STRATA_PCIE_BALANCE"))
+                extra = "STRATA_PCIE_BALANCE measured placement";
+            strata::program::deterministic::Observed obs;
+            obs.spec = o.spec;
+            obs.pcie_frac = o.pcie_frac;
+            obs.pcie_frac_explicit = pcie_explicit;
+            obs.adapt_swaps = o.adapt_swaps;
+            obs.pipeline_windows = o.pipeline_windows;
+            obs.early_yield = false;                    // disabled above for this mode
+            obs.prefill_cpu_share = pf == nullptr ? "" : pf;
+            obs.spec_fixed = sf == nullptr ? "" : sf;
+            obs.extra_reason = std::move(extra);
+            const auto audit = strata::program::deterministic::evaluate(det, obs);
+            std::fprintf(stderr, "%s\n", strata::program::deterministic::format_line(det, obs, audit).c_str());
         }
     }
     // Resolve policy before the serve path can fingerprint, adopt, clean
@@ -23219,6 +23258,7 @@ int main(int argc, char** argv) {
                 // where the rest is read the same way after it (more than a chunk and more than a short read left),
                 // text only, and into a slot that is not decoding.
                 auto give_way = [&](int ys, int64_t q, std::string& err) -> bool {
+                    if (g_deterministic_no_yield) return false;   // X29: reproducible checks do not yield early
                     const bool can = ys >= 0 && ys < (int) bs.size() && !bs[(size_t) ys].active &&
                                      (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
                                      b0 - q > std::max<int64_t>(C_read, o.short_read);

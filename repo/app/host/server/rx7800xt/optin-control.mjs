@@ -252,6 +252,30 @@ export const OPTIN_FLAG_SPECS = Object.freeze([
     defaultValue: '0',
     category: 'prefill',
   }),
+  Object.freeze({
+    key: 'STRATA_KFD_FAST_UTF8',
+    label: 'KFD SIMD UTF-8 Request Validation',
+    pr: 'rx7800xt-opt',
+    description: 'Validate OpenAI request bodies with the SIMD RFC 3629 block validator (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'transfer',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_TOKENIZER_FAST_ENCODE',
+    label: 'KFD Fast Tokenizer Pre-Encode',
+    pr: 'rx7800xt-opt',
+    description: 'Use the self-contained llama4 pre-tokenizer splitter with exact PCRE2 fallback (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'prefill',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_HTTP_TUNE',
+    label: 'KFD HTTP TCP_NODELAY',
+    pr: 'rx7800xt-opt',
+    description: 'Apply TCP_NODELAY on KFD HTTP client sockets (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'transfer',
+  }),
 ]);
 
 export const OPTIN_FLAG_KEYS = Object.freeze(OPTIN_FLAG_SPECS.map(spec => spec.key));

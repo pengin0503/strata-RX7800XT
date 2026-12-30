@@ -38,6 +38,9 @@ const KFD_GUI_OPTINS = Object.freeze([
   'STRATA_KFD_PF128_HOT',
   'STRATA_KFD_HETERO_CODEC_KV_ESTIMATE',
   'STRATA_KFD_SWA_CHECKPOINT',
+  'STRATA_KFD_FAST_UTF8',
+  'STRATA_KFD_TOKENIZER_FAST_ENCODE',
+  'STRATA_KFD_HTTP_TUNE',
 ]);
 
 test('every opt-in spec is default-OFF and covered by every preset', () => {

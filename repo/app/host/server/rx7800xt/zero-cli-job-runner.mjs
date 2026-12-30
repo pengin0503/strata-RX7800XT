@@ -489,7 +489,10 @@ export function createZeroCliJobRunner({
         }
       },
       flush() {
-        remainder += decoder.end();
+        // A truncated multi-byte sequence at stream end (e.g. a killed child)
+        // yields U+FFFD from decoder.end(); drop it instead of adding a
+        // replacement-character line to the GUI job log.
+        remainder += decoder.end().replace(/\uFFFD$/, '');
         if (remainder.length > 0) {
           appendLogLine(job, remainder);
           remainder = '';
@@ -500,7 +503,8 @@ export function createZeroCliJobRunner({
 
   function pruneHistory() {
     while (jobs.length > historyCap) {
-      // Remove the oldest finished job first so active jobs remain visible.
+      // Remove the oldest finished job first so active jobs remain visible
+      // and cancellable even when more than historyCap jobs run concurrently.
       let removeIdx = -1;
       for (let i = jobs.length - 1; i >= 0; i--) {
         if (jobs[i].status !== 'running') {
@@ -508,9 +512,7 @@ export function createZeroCliJobRunner({
           break;
         }
       }
-      if (removeIdx === -1) {
-        removeIdx = jobs.length - 1;
-      }
+      if (removeIdx === -1) return;
       const [removed] = jobs.splice(removeIdx, 1);
       if (removed) {
         jobsById.delete(removed.id);

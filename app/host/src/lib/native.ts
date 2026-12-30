@@ -140,12 +140,16 @@ export async function nativeAction<T=unknown>(path:string,body:unknown={}):Promi
   const key=`${path} ${JSON.stringify(body)}`;
   const pending=activeActions.get(key) as Promise<T>|undefined;
   if(pending)return pending;
+  const generationBefore=nativeState()?.generation??null;
   const run=(async()=>{
     const result=await api.post<T>(`/api/native/${path}`,body);
     // A started operation is a job: show it at once instead of waiting for the next read (the owner saw download progress only after switching tabs).
+    // X19: only insert it while the host generation is unchanged — a newer SSE/poll snapshot that
+    // arrived during the POST is authoritative, and inserting a pre-restart job would resurrect it.
     const job=result as unknown as NativeJob|undefined;
     const current=nativeState();
-    if(current&&job&&typeof job.id==='string'&&path==='operations'&&!(current.jobs??[]).some(j=>j.id===job.id)){
+    const sameGeneration=(current?.generation??null)===generationBefore;
+    if(sameGeneration&&current&&job&&typeof job.id==='string'&&path==='operations'&&!(current.jobs??[]).some(j=>j.id===job.id)){
       store.put({ ...current, jobs: [...(current.jobs ?? []), job] });
     }
     await refreshNative(true);

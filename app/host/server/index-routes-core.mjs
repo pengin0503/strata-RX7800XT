@@ -684,7 +684,7 @@ export function createCoreApiRoutes(ctx) {
   ]);
 
   const exactAnyMethodRoutes = new Map([
-    ['/api/events', (_req, res) => hub.add(res)],
+    ['/api/events', (_req, res, url) => hub.add(res, { monitorDelta: url.searchParams.get('monitor') === 'delta' })],
     ['/api/health', (_req, res) => json(res, 200, {
       ok: true,
       uptimeSec: Math.round(process.uptime()),
@@ -701,6 +701,7 @@ export function createCoreApiRoutes(ctx) {
     ['/api/monitor', (_req, res, url) => {
       monitor.watch();
       if (url.searchParams.get('drives') === '1') monitor.watchDrives();
+      if (url.searchParams.get('monitor') === 'delta') return json(res, 200, hub.monitorSnapshot(monitor.snapshot()));
       return json(res, 200, monitor.snapshot());
     }],
   ]);

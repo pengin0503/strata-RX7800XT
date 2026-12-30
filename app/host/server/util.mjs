@@ -132,11 +132,29 @@ export const EVENT_CLIENTS_MAX = 64;
 /** Events that are a full snapshot of the current state: a client that is behind loses nothing by missing one. */
 const REPLACEABLE = new Set(['monitor']);
 
+// X14 (v0.2.46): immutable history samples let a delta stream send only the new tail.
+// Other sources can replace history wholesale, so never infer an overlap from timestamps alone.
+function monitorUpdate(previous, value, seq) {
+  const { history } = value;
+  if (!previous || !history?.length) return;
+  if (previous === history) return { seq, keep: history.length, value: { ...value, history: [] } };
+  const keep = history.length - 1;
+  if (keep > previous.length) return;
+  const start = previous.length - keep;
+  for (let i = 0; i < keep; ++i) if (previous[start + i] !== history[i]) return;
+  return { seq, keep, value: { ...value, history: [history.at(-1)] } };
+}
+
+const sse = (event, payload) => `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+
 /** Minimal SSE hub. */
 export class EventHub {
-  #clients = new Set();
+  // Map of res -> last monitor sequence written (-1 for a fresh delta reader, null for legacy readers).
+  #clients = new Map();
   #pings = new Map();
   #cleanups = new Map();
+  #monitorSeq = 0;
+  #history;
 
   #drop(res) {
     const ping = this.#pings.get(res);
@@ -153,10 +171,10 @@ export class EventHub {
     this.#clients.delete(res);
   }
 
-  add(res) {
+  add(res, { monitorDelta = false } = {}) {
     if (!res || res.destroyed || res.writableEnded) return;
     if (this.#clients.size >= EVENT_CLIENTS_MAX) {
-      const oldest = this.#clients.values().next().value;
+      const oldest = this.#clients.keys().next().value;
       if (oldest) {
         this.#drop(oldest);
         try { oldest.destroy?.(); } catch {}
@@ -170,7 +188,7 @@ export class EventHub {
     });
     res.write(': connected\n\n');
     if (res.destroyed || res.writableEnded) return;
-    this.#clients.add(res);
+    this.#clients.set(res, monitorDelta ? -1 : null);
     const ping = setInterval(() => {
       if (res.destroyed || res.writableEnded) { this.#drop(res); return; }
       if (res.writableNeedDrain) return;
@@ -187,21 +205,39 @@ export class EventHub {
   send(event, payload) {
     if (!this.#clients.size) return;
     const safeEvent = String(event).replace(/[\r\n]+/g, '');
-    const frame = `event: ${safeEvent}\ndata: ${JSON.stringify(payload ?? null)}\n\n`;
-    for (const res of this.#clients) {
+    const monitor = safeEvent === 'monitor';
+    const seq = monitor ? ++this.#monitorSeq : 0;
+    let frame, snapshot, update;
+    for (const [res, last] of [...this.#clients]) {
       try {
         if (res.destroyed || res.writableEnded) { this.#drop(res); continue; }
         if (res.writableNeedDrain && REPLACEABLE.has(safeEvent)) continue;
         if (res.writableLength > EVENT_BACKLOG_MAX) { this.#drop(res); res.destroy?.(); continue; }
-        res.write(frame);
+        if (!monitor || last === null) {
+          res.write(frame ??= sse(safeEvent, payload ?? null));
+          continue;
+        }
+        if (last === seq - 1 && update === undefined) {
+          const delta = monitorUpdate(this.#history, payload, seq);
+          update = delta ? sse('monitor-update', delta) : null;
+        }
+        if (last === seq - 1 && update) res.write(update);
+        else res.write(snapshot ??= sse('monitor-update', { seq, value: payload }));
+        this.#clients.set(res, seq);
       } catch {
         this.#drop(res);
       }
     }
+    if (monitor) this.#history = payload?.history;
   }
 
   get size() {
     return this.#clients.size;
+  }
+
+  /** Authoritative base frame for a delta reader that missed a sequence. */
+  monitorSnapshot(value) {
+    return { seq: this.#monitorSeq, value };
   }
 }
 

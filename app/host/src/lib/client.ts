@@ -1,4 +1,5 @@
 import { userError } from './format';
+import { monitorStream } from './monitor-stream';
 /** Thin HTTP client for the Strata host. Zero deps, works in browser and Electron renderer. */
 
 const BASE = (globalThis as { __STRATA_HOST__?: string }).__STRATA_HOST__ ?? '';
@@ -86,6 +87,12 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
     if (wakeTimer !== undefined) { clearTimeout(wakeTimer); wakeTimer = undefined; }
   };
   const names = ['engine', 'monitor', 'models', 'native', 'image-models', 'runtime', 'providers', 'serving', 'download', 'log', 'setup', 'skills', 'task', 'goal', 'timeskip', 'plan', 'queue', 'chats', 'chat-wake', 'browser-view'];
+  // X14 (v0.2.46): monitor deltas are default-OFF; opt in with ?monitor=delta.
+  const monitorDelta = typeof location !== 'undefined' && new URLSearchParams(location.search).get('monitor') === 'delta';
+  const monitor = monitorStream(
+    data => handler({ event: 'monitor', data }),
+    signal => api.get('/api/monitor?monitor=delta', signal),
+  );
   const scheduleReconnect = () => {
     if (closed || reconnectTimer !== undefined) return;
     const delay = reconnectDelayMs;
@@ -100,12 +107,13 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
     if (reconnectTimer !== undefined) { clearTimeout(reconnectTimer); reconnectTimer = undefined; }
     source?.close();
     source = undefined;
+    if (monitorDelta) monitor.reset();
     seenAt = Date.now();
     wakeGraceUntil = 0;
     clearWakeTimer();
     let current: EventSource;
     try {
-      current = new EventSource(`${BASE}/api/events`);
+      current = new EventSource(`${BASE}/api/events${monitorDelta ? '?monitor=delta' : ''}`);
     } catch {
       onStatus?.('offline');
       scheduleReconnect();
@@ -121,6 +129,16 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
         reconnectDelayMs = 2000;
         const data = parseObjectFrame(String(ev.data ?? ''));
         if (data) handler({ event: name, data });
+      }) as EventListener);
+    }
+    if (monitorDelta) {
+      current.addEventListener('monitor-update', ((ev: MessageEvent) => {
+        if (closed || source !== current) return;
+        seenAt = Date.now();
+        wakeGraceUntil = 0;
+        clearWakeTimer();
+        reconnectDelayMs = 2000;
+        try { monitor.receive(JSON.parse(String(ev.data ?? ''))); } catch { /* Retry on the next base frame. */ }
       }) as EventListener);
     }
     current.addEventListener('open', () => {
@@ -180,6 +198,7 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
   return () => {
     closed = true;
+    if (monitorDelta) monitor.reset();
     clearInterval(watchdog);
     clearWakeTimer();
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);

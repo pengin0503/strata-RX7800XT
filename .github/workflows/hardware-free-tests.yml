@@ -3,11 +3,9 @@ name: Hardware-Free CI Tests
 on:
   push:
     branches:
-      - main
       - rx7800xt-opt
   pull_request:
     branches:
-      - main
       - rx7800xt-opt
   workflow_dispatch:
 

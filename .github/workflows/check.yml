@@ -6,11 +6,11 @@ name: Checks
 
 on:
   push:
-    branches: [main]
+    branches: [rx7800xt-opt]
     paths:
       - .github/workflows/check.yml
       - tools/check
-      - requirements*.txt
+      - terminal/requirements*.txt
       - engine/CMakeLists.txt
       - engine/CMakePresets.json
       - engine/cmake/**
@@ -35,7 +35,7 @@ on:
     paths:
       - .github/workflows/check.yml
       - tools/check
-      - requirements*.txt
+      - terminal/requirements*.txt
       - engine/CMakeLists.txt
       - engine/CMakePresets.json
       - engine/cmake/**
@@ -109,6 +109,7 @@ jobs:
           retention-days: 7
 
   windows:
+    if: github.event_name != 'push'
     name: Windows / ${{ matrix.name }}
     runs-on: windows-2022
     timeout-minutes: 120
@@ -169,6 +170,7 @@ jobs:
           retention-days: 7
 
   macos:
+    if: github.event_name != 'push'
     # Cheap and useful (the audit found the host and Python fixtures reading the Mac's own paths), but this job has not run on a
     # Mac runner yet: it reports and does not block until its first green run.
     name: macOS / ${{ matrix.name }}

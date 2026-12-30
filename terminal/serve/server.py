@@ -538,6 +538,18 @@ try:
 except ValueError:
     ADMIT_SHORT_FIRST = 0
 ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
+# X26 (upstream v0.2.45 #10904 / #10814): how often one request's prompt read gives way to a shorter waiting one.
+# Unset, empty, non-integer or negative -> 2 (the existing default); 0 -> never give way; positive -> that cap.
+def _yields_max_env(raw) -> int:
+    if raw is None or not str(raw).strip():
+        return 2
+    try:
+        v = int(str(raw).strip())
+    except ValueError:
+        return 2
+    return v if v >= 0 else 2
+
+DEFAULT_YIELDS_MAX = _yields_max_env(os.environ.get("STRATA_YIELDS_MAX"))
 
 
 VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
@@ -2233,7 +2245,7 @@ class StrataEngine:
             self.slot_cv.notify_all()
         return freed
 
-    YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
+    YIELDS_MAX = DEFAULT_YIELDS_MAX   # #656 / X26: per-request BYIELD cap, opt-in via STRATA_YIELDS_MAX
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
@@ -2529,6 +2541,12 @@ class StrataEngine:
         with self.slot_cv:
             return any(e[0] * 2 <= plen for e in self.wait_lens)
 
+    def _may_yield(self, plen: int, yields: int, *, embeddings=None, already_reserved: bool = False) -> bool:
+        """X26 (#10904 / #10814): the per-request BYIELD cap.  `yields` lives in generate_batched, so the cap applies
+        across legs of one request (including after re-entry), and BYIELD is never sent to an engine without it."""
+        return (self._supports_byield() and not already_reserved and not embeddings
+                and yields < self.YIELDS_MAX and self._shorter_waiting(plen))
+
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
         - and when another request arrives meanwhile, this one is STOPped and continues in a batch slot (BGEN with
@@ -2661,8 +2679,8 @@ class StrataEngine:
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
-                        if (self._supports_byield() and reserved is None and not out and not embeddings
-                                and yields < self.YIELDS_MAX and self._shorter_waiting(len(prompt))):
+                        if (not out and self._may_yield(len(prompt), yields, embeddings=embeddings,
+                                                        already_reserved=reserved is not None)):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
                                 if reserved is not None:
@@ -2812,8 +2830,7 @@ class StrataEngine:
 
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
-                        if (self._supports_byield() and not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                        if not asked and self._may_yield(len(prompt), yields, embeddings=embeddings):
                             self._send_for(born, f"BYIELD {slot}")
                             asked = True
 

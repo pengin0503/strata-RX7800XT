@@ -32,7 +32,7 @@ __device__ __forceinline__ float lds_wave32_sum_f32(float v) {
     return v;
 #endif
 }
-template<int TD, bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = STRATA_LDS_DEFAULT_NT(TD), int MIN_BLOCKS = 2>
+template<int TD, bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = STRATA_LDS_DEFAULT_NT(TD), int MIN_BLOCKS = 4>
 __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_n16_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,

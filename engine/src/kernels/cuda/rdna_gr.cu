@@ -1327,13 +1327,15 @@ int fused_gr_safe_blocks(int dev) {
     if (cudaDeviceGetAttribute(&units, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, TH, 0) == hipSuccess &&
         hipFuncGetAttributes(&attr, reinterpret_cast<const void*>(kernel)) == hipSuccess) {
-        if (T == 1 && rdna_gr_is_gfx1101(dev) && rdna_gr_env_bool("STRATA_GR_128_BLOCKS", true) &&
-            units > 6 && active >= 6 && attr.numRegs <= 96 && attr.sharedSizeBytes > 0 && attr.sharedSizeBytes <= 8192) {
-            // Lean 4 Theorem 51: T==1 only (regs<=96, lds<=8192 B, active>=6/WGP, 6 WGPs reserved -> 24*6=144 >= 128).
-            // Runs all UB=128 Phase-2 Up blocks in 1 single wave with exact FP32 xs (Delta-KLD=0). T>=2 keeps compact_blocks.
-            const int by_lds = int(65536 / ((attr.sharedSizeBytes + 511u) & ~size_t(511)));
+        if (rdna_gr_is_gfx1101(dev) && rdna_gr_env_bool("STRATA_GR_128_BLOCKS", true) &&
+            units > 6 && active >= 2 && attr.localSizeBytes == 0 && attr.sharedSizeBytes > 0 && attr.sharedSizeBytes <= 65536) {
+            // gfx1101 (30 WGPs = 60 CUs, 64 KiB LDS/CU = 128 KiB LDS/WGP): reserve 6 WGPs (24 active WGPs)
+            // for concurrent side-stream kernels. 72 = 9*8 blocks is the exact 2-wave sweet spot for both
+            // Phase 1 (n_rg=17 -> 9+8) and Phase 2 (UB=128 -> 72+56) with minimal stage_down_xs overhead.
+            const int cus_per_unit = (units <= 30) ? 2 : 1;
+            const int by_lds = cus_per_unit * int(65536 / ((attr.sharedSizeBytes + 511u) & ~size_t(511)));
             const int cap = (std::min(30, units) - 6) * std::min(active, by_lds);
-            blocks = std::min(128, cap) / 8 * 8;
+            blocks = std::min(72, cap) / 8 * 8;
         } else {
             blocks = hc_up_exact_q8::compact_blocks(units, active, attr.sharedSizeBytes);
         }
@@ -1349,8 +1351,8 @@ int fused_gr_safe_blocks(int dev) {
                 std::fprintf(stderr, "strata rdna_gr_compact_q8_fused<T=%d,pf=%d>: enabled (%d co-resident blocks, active=%d regs=%d lds=%zu)\n",
                              T, int(UpPrefetch), blocks, active, attr.numRegs, attr.sharedSizeBytes);
             } else if constexpr (!ExactDown && !ExactUp) {
-                std::fprintf(stderr, "strata rdna_gr_bf16_fused<T=%d>: enabled (%d co-resident blocks, active=%d regs=%d lds=%zu)\n",
-                             T, blocks, active, attr.numRegs, attr.sharedSizeBytes);
+                std::fprintf(stderr, "strata rdna_gr_bf16_fused<T=%d>: enabled (%d co-resident blocks, active=%d regs=%d lds=%zu local=%zu)\n",
+                             T, blocks, active, attr.numRegs, attr.sharedSizeBytes, attr.localSizeBytes);
             }
         }
     } else {

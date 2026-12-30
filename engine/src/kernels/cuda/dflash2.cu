@@ -990,6 +990,14 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         variant = gv != 0 ? gv : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows);
     } else {
         const int tune = df2_env_gemm();
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+        const Df2DevicePropsEntry* rdna_props = (gv == 0 && tune != 0) ? df2_current_device_props() : nullptr;
+        if (rdna_props != nullptr && rdna_props->is_rdna34) {
+            // gfx1101/RDNA34 verified via dflash2_gemm_bench (0 ULP bitwise): v19 (4w,R=4,U=4) & v15 (4w,R=2,U=4)
+            // beat legacy v1 (V=232), v13, and v20 across all Q8 shapes (-9.6% qkv, -31% akp/sel).
+            variant = (rows <= 512) ? 15 : 19;
+        } else
+#endif
         variant = gv != 0 ? gv
                   : tune == 0         ? (rows % 32 == 0 ? 1 : 2)
                   : rows <= 1024      ? 20

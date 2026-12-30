@@ -77,6 +77,7 @@ static_assert(::strata::gfx1101::ext_wave5::rdna3_0_mmvq_ncols1_rows(
 
 namespace strata::kernels {
 
+bool rdna_q6k_enabled();
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
@@ -775,7 +776,9 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
             return;
         }
     }
-    const int max_chunk = gfx1101 ? w5_mmvq_max_batch(ggml_type, MAX_NCOLS) : MAX_NCOLS;
+    const bool rdna_wide_batch = gfx1101 && rdna_q6k_enabled() &&
+        (ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 21 || ggml_type == 23);
+    const int max_chunk = (gfx1101 && !rdna_wide_batch) ? w5_mmvq_max_batch(ggml_type, MAX_NCOLS) : MAX_NCOLS;
     if (ncols > max_chunk) {
         if (!x_q8_1 || !y || n_in <= 0 || n_in % Q8K != 0 || n_out <= 0)
             throw std::invalid_argument("native_mmvq: invalid dimensions or null buffer");

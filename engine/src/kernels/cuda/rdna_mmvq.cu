@@ -303,7 +303,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) rdna_q6k_wide_kernel(
 }
 
 template <int NC, bool NT = false, int UNR = (NC <= 2 ? 5 : NC <= 4 ? 3 : 2)>
-__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_kernel(
+__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) rdna_q6k_kernel(
     const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -557,8 +557,8 @@ __device__ __forceinline__ void rdna_kq_row_body(
     [[maybe_unused]] const int iq4xs_q_off = 8 + 16 * j + (l0 & 15);
     [[maybe_unused]] const int iq4xs_ls_off = 4 + (j >> 1);
     [[maybe_unused]] const int iq4xs_sh_sh = 2 * j;
-    [[maybe_unused]] const int kq_q_off    = (FMT == 12 ? 16 : 48) + (j >> 1) * 32 + l0;
-    [[maybe_unused]] const int kq_h_off    = 16 + l0;
+    [[maybe_unused]] const int kq_q_lane   = (FMT == 12 ? 2 : 6) + (j >> 1) * 4 + l;
+    [[maybe_unused]] const int kq_h_lane   = 2 + l;
     [[maybe_unused]] const int kq_sc_shift = (j & 3) << 3;
     float acc[NC];
 #pragma unroll
@@ -588,17 +588,26 @@ __device__ __forceinline__ void rdna_kq_row_body(
             const int ls = ((ld8w<false>(b + iq4xs_ls_off) >> nibble_sh) & 0xf) | (((sh >> iq4xs_sh_sh) & 3) << 4);
             f1 = __half2float(__ushort_as_half(ld16w<false>(b))) * (float) (ls - 32);
         } else {
-            const uint64_t q64 = ld64w<NT>(b + kq_q_off);
+            // Coalesced zero-duplication warp load: Q4_K 144 B = 18 x 8 B, Q5_K 176 B = 22 x 8 B.
+            // Eliminates 2x qs, 8x qh, and 32x header duplicate loads per superblock (4-byte aligned guaranteed).
+            constexpr int kWords = (FMT == 12) ? 18 : 22;
+            using U64A4 = uint64_t __attribute__((aligned(4), may_alias));
+            const unsigned long long data = (lane < kWords) ? *reinterpret_cast<const U64A4*>(b + lane * 8) : 0ull;
+            const uint64_t hdr0 = __shfl(data, 0, 32);
+            const uint64_t hdr1 = __shfl(data, 1, 32);
+            const uint64_t q64  = __shfl(data, kq_q_lane, 32);
             uint32_t v0 = ((uint32_t) q64 >> nibble_sh) & 0x0f0f0f0fu;
             uint32_t v1 = ((uint32_t) (q64 >> 32) >> nibble_sh) & 0x0f0f0f0fu;
             if constexpr (FMT == 13) {
-                const uint64_t h64 = ld64w<NT>(b + kq_h_off);
+                const uint64_t h64 = __shfl(data, kq_h_lane, 32);
                 v0 |= (((uint32_t) h64 >> j) & 0x01010101u) << 4;
                 v1 |= (((uint32_t) (h64 >> 32) >> j) & 0x01010101u) << 4;
             }
             w0 = (int) v0;
             w1 = (int) v1;
-            const uint32_t s0 = ld32w<false>(b + 4), s1 = ld32w<false>(b + 8);
+            const uint32_t dm_raw = (uint32_t) hdr0;
+            const uint32_t s0 = (uint32_t) (hdr0 >> 32);
+            const uint32_t s1 = (uint32_t) hdr1;
             const uint32_t b0 = (s0 >> kq_sc_shift) & 0xffu;
             const uint32_t b1 = (s1 >> kq_sc_shift) & 0xffu;
             int sc, m;
@@ -606,11 +615,10 @@ __device__ __forceinline__ void rdna_kq_row_body(
                 sc = (int) (b0 & 63u);
                 m = (int) (b1 & 63u);
             } else {
-                const uint32_t b2 = (ld32w<false>(b + 12) >> kq_sc_shift) & 0xffu;
+                const uint32_t b2 = ((uint32_t) (hdr1 >> 32) >> kq_sc_shift) & 0xffu;
                 sc = (int) ((b2 & 0x0Fu) | ((b0 >> 6) << 4));
                 m = (int) ((b2 >> 4) | ((b1 >> 6) << 4));
             }
-            const uint32_t dm_raw = ld32w<false>(b);
             const float2 dm = make_float2(__half2float(__ushort_as_half((uint16_t) dm_raw)),
                                           __half2float(__ushort_as_half((uint16_t) (dm_raw >> 16))));
             f1 = dm.x * (float) sc;
@@ -628,10 +636,10 @@ __device__ __forceinline__ void rdna_kq_row_body(
                 acc[c] = fmaf(d8 * f1, (float) s1, acc[c]);
             } else if constexpr (UseDsY) {
                 // Lean 4 Theorem 50: reuse precomputed Q8_1::ds.y = d8 * sum(qs[0..31]) once on lane l==0,
-                // eliminating all 2*NC per-lane dot4_s8(0x01010101, ...) instructions for Q4_K / Q5_K.
+                // branchless (zero s_and_saveexec inside inner loop) eliminating all 2*NC dot4_s8(0x01010101).
                 const float2 ds = __half22float2(xb8->ds);
                 acc[c] = fmaf(ds.x * f1, (float) s1, acc[c]);
-                if (l == 0) acc[c] = fmaf(-f2, ds.y, acc[c]);
+                acc[c] = fmaf(l == 0 ? -f2 : 0.0f, ds.y, acc[c]);
             } else {
                 const float d8 = __low2float(xb8->ds);
                 int s2 = dot4_s8(0x01010101, xq0, 0);
@@ -648,7 +656,7 @@ __device__ __forceinline__ void rdna_kq_row_body(
 }
 
 template <int FMT, int NC, bool NT = false, int UNR = (FMT == 21 ? 2 : (NC <= 2 ? 5 : NC <= 4 ? 3 : 2)), bool UseDsY = false>
-__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel(
+__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, 2) rdna_kq_kernel(
     const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -920,7 +928,7 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
         return true;
     }
 #endif
-    if ((type == 12 || type == 13) && ncols < 4 && !kq_all) return false;
+    if ((type == 12 || type == 13) && !kq_all && (ncols < 2 || (n_out < 4096 && ncols < 3))) return false;
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
         const Q81* xc = x + (size_t) c0 * xs;

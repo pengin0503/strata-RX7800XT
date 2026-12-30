@@ -14,7 +14,7 @@ const tensorSizes = Object.assign(Object.create(null), {
   36:[32,18], 37:[32,18], 38:[32,18], 39:[32,17], 40:[64,36], 41:[128,18], 42:[64,18], 43:[1,1],
   143:[128,28], 144:[128,34], 145:[128,26], 146:[128,30], 147:[128,42], 148:[128,50], 149:[128,58],
 });
-export function readGGUF(file) {
+export function readGGUF(file, names = new Set()) {
  const fd=openSync(file,'r');
  try {
   const stat=fstatSync(fd);if(!stat.isFile())throw new Error('Choose a GGUF file.');
@@ -22,7 +22,19 @@ export function readGGUF(file) {
   const bounded=n=>{if(!Number.isSafeInteger(n)||n<0||n>stat.size-p||n>MAX_HEADER-p)throw new Error('The GGUF header is truncated or exceeds the supported metadata size.');};
   function readExact(buf,len,pos){let got=0;while(got<len){const r=readSync(fd,buf,got,len-got,pos+got);if(r<=0)throw new Error('Could not read GGUF metadata.');got+=r;}}
   function bytes(n){bounded(n);if(n===0)return Buffer.alloc(0);if(n>cache.length){const b=Buffer.alloc(n);readExact(b,n,p);p+=n;return b;}if(p<cacheStart||p+n>cacheStart+cacheBytes){cacheStart=p;const want=Math.min(cache.length,stat.size-p);cacheBytes=readSync(fd,cache,0,want,p);while(cacheBytes<n){const r=readSync(fd,cache,cacheBytes,want-cacheBytes,p+cacheBytes);if(r<=0)throw new Error('Could not read GGUF metadata.');cacheBytes+=r;}}const b=cache.subarray(p-cacheStart,p-cacheStart+n);p+=n;return b;}
-  function u64(){const n=bytes(8).readBigUInt64LE();if(n>MAX_SAFE_BIGINT)throw new Error('GGUF metadata contains an unsupported integer.');return Number(n);}
+  // Tokenizer vocabularies contain hundreds of thousands of length prefixes.
+  // Read these directly from the current window without a Buffer view or BigInt per token.
+  function u64() {
+    bounded(8);
+    const offset = p - cacheStart;
+    const hit = offset >= 0 && offset + 8 <= cacheBytes;
+    const buf = hit ? cache : bytes(8);
+    const at = hit ? offset : 0;
+    if (hit) p += 8;
+    const high = buf.readUInt32LE(at + 4);
+    if (high > 0x1fffff) throw new Error('GGUF metadata contains an unsupported integer.');
+    return high * 0x100000000 + buf.readUInt32LE(at);
+  }
   const u32=()=>bytes(4).readUInt32LE();
   function string(keep=true,limit=8*1024**2){const n=u64();if(n>limit)throw new Error('GGUF metadata contains an oversized string.');bounded(n);if(!keep){p+=n;return null;}return bytes(n).toString('utf8');}
   function value(type,keep,depth=0){
@@ -33,15 +45,19 @@ export function readGGUF(file) {
   }
   if(bytes(4).toString()!=='GGUF')throw new Error('This is not a GGUF model file.');
   const version=u32();if(version<2||version>16)throw new Error('This GGUF version or byte order is not supported.');
-  const tensorCount=u64(),count=u64();if(tensorCount>MAX_COUNT||count>100_000)throw new Error('GGUF metadata contains too many entries.');
+  const tensorCount=u64(),count=u64();if(tensorCount>MAX_COUNT-names.size||count>100_000)throw new Error('GGUF metadata contains too many entries.');
   const metadata=Object.create(null),keys=new Set();
   for(let i=0;i<count;i++){
    const key=string(true,65535);if(keys.has(key))throw new Error('GGUF metadata contains a duplicate key.');keys.add(key);
    const keep=/^(general\.(architecture|name|type|file_type|alignment|size_label)|split\.(no|count|tensors\.count)|tokenizer\.(ggml\.model|ggml\.tokens|chat_template))$/.test(key)||/\.(context_length|block_count|embedding_length|expert_count|attention\.(head_count|head_count_kv|key_length|value_length))$/.test(key);
-   const item=value(u32(),keep);if(keep)metadata[key]=key==='tokenizer.chat_template'?!!item:item;
+   const type = u32();
+   if (key.startsWith('split.') && keep && ![0,1,2,3,4,5,10,11].includes(type)) {
+     throw new Error('GGUF split metadata must contain integers.');
+   }
+   const item=value(type,keep);if(keep)metadata[key]=key==='tokenizer.chat_template'?!!item:item;
   }
   const alignment=metadata['general.alignment']??32;if(!Number.isInteger(alignment)||alignment<1||alignment>4096||(alignment&(alignment-1)))throw new Error('GGUF tensor alignment is invalid.');
-  let tensorEnd=0n,parameters=0n;const names=new Set(),unknownTypes=new Set();
+  let tensorEnd=0n,parameters=0n;const unknownTypes=new Set();
   for(let i=0;i<tensorCount;i++){
    const name=string(true,1024);if(names.has(name))throw new Error('GGUF contains duplicate tensor names.');names.add(name);
    const dims=u32();if(dims<1||dims>4)throw new Error('GGUF tensor dimensions are invalid.');let elements=1n;for(let d=0;d<dims;d++){const size=u64();if(size<1)throw new Error('GGUF tensor dimensions are invalid.');elements*=BigInt(size);if(elements>MAX_SAFE_BIGINT)throw new Error('GGUF tensor dimensions are invalid.');}

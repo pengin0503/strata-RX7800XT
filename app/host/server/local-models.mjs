@@ -54,22 +54,26 @@ export function inspectGgufSet(file) {
   if (/^mmproj/i.test(basename(file))) throw new Error('This is a picture reader (mmproj), not a model. Choose the model’s own .gguf file; a model that reads pictures needs its reader in the same folder.');
   if (!statSync(file).isFile()) throw new Error('Select the model’s .gguf file, rather than its folder.');
   accessSync(file, constants.R_OK);
-  let selected = readGGUF(file);
+  const tensorNames = new Set();
   const split = basename(file).match(/^(.*)-(\d{5})-of-(\d{5})\.gguf$/i);
-  const declared = selected.metadata['split.count'] ?? 1;
-  if (declared > 1 || split) {
-    if (!split || Number(split[3]) !== declared) throw new Error('Split GGUF filenames must include 00001-of-000NN and match their metadata.');
-    const firstShard = join(dirname(file), `${split[1]}-00001-of-${split[3]}.gguf`);
+  const requested = file;
+  if (split) {
+    const ordinal = Number(split[2]), count = Number(split[3]);
+    if (ordinal < 1 || ordinal > count || count > 256) throw new Error('Invalid GGUF shard number.');
+    file = join(dirname(file), `${split[1]}-00001-of-${split[3]}.gguf`);
     try {
-      file = realpathSync(firstShard);
+      file = realpathSync(file);
       if (!statSync(file).isFile()) throw new Error('not a file');
-      accessSync(file, constants.R_OK);
-      selected = readGGUF(file);
     } catch {
       throw new Error('The first shard is missing or invalid. Keep all model shards in the same folder.');
     }
   }
+  const selected = readGGUF(file, tensorNames);
   const m = selected.metadata;
+  const declared = m['split.tensors.count'];
+  if ((m['split.count'] ?? 1) !== (split ? Number(split[3]) : 1) || (m['split.no'] ?? 0) !== 0) {
+    throw new Error('Split GGUF filenames must include 00001-of-000NN and match their metadata.');
+  }
   const rawArch = m['general.architecture'];
   const arch = typeof rawArch === 'string' && rawArch.trim() ? rawArch.trim() : 'custom';
   if (/^(?:clip|dflash2?|mtp|mmproj|draft)$/i.test(arch)) {
@@ -87,11 +91,18 @@ export function inspectGgufSet(file) {
     let realShard;
     try {
       realShard = realpathSync(path);
-      info = i === 0 ? selected : readGGUF(realShard);
+      if (split && i + 1 === Number(split[2]) && realShard !== realpathSync(requested)) {
+        throw new Error('The selected shard belongs to a different set.');
+      }
+      info = i === 0 ? selected : readGGUF(realShard, tensorNames);
     } catch (e) {
       throw new Error(`${basename(path)}: ${e.message} Keep every shard in the same folder.`);
     }
-    if (count > 1 && ((info.metadata['split.no'] !== i) || (info.metadata['split.count'] !== count) || (info.metadata['split.tensors.count'] !== m['split.tensors.count']))) {
+    // Like gguf_split_tensors.hpp, trust the first total. Swapped shards may
+    // retain an older total or omit it, but cannot claim a larger model.
+    const total = info.metadata['split.tensors.count'];
+    if (count > 1 && (info.metadata['split.no'] !== i || info.metadata['split.count'] !== count ||
+        (total !== undefined && (total < 0 || total > (declared ?? 0))))) {
       throw new Error('The model shards do not form a matching set. Re-download the missing or mismatched shard.');
     }
     if (info.metadata['general.architecture'] && info.metadata['general.architecture'] !== arch) {
@@ -103,7 +114,7 @@ export function inspectGgufSet(file) {
     totalTensors += safeNonNeg(info.tensorCount);
     parameters += safeNonNeg(info.parameters);
   }
-  if (totalTensors < 1 || (count > 1 && totalTensors !== m['split.tensors.count'])) {
+  if (totalTensors < 1 || (declared !== undefined && totalTensors !== declared)) {
     throw new Error('This model is missing tensors or model shards.');
   }
   const bytes = files.reduce((sum, f) => sum + f.bytes, 0);

@@ -46,8 +46,20 @@ test('choosing any shard finds the first, validates every shard and catches miss
  const root=fixture(t),first=join(root,'Orca-00001-of-00002.gguf'),second=join(root,'Orca-00002-of-00002.gguf');
  ggufFixture(first,{splitNo:0,splitCount:2,tensorName:'a.weight'});ggufFixture(second,{splitNo:1,splitCount:2,tensorName:'b.weight'});
  const model=inspectLocalModel(second);assert.equal(model.variant.local.shards,2);assert.ok(model.variant.local.path.endsWith('00001-of-00002.gguf'));assert.equal(model.variant.source.bytes,statSync(first).size+statSync(second).size);
+ for (const splitTotal of [null, 1]) {
+   ggufFixture(second,{splitNo:1,splitCount:2,splitTotal});
+   assert.equal(inspectLocalModel(second).variant.local.shards,2);
+ }
+ ggufFixture(second,{splitNo:1,splitCount:2,splitTotal:3});
+ assert.throws(()=>inspectLocalModel(first),/matching set/);
+ ggufFixture(second,{splitNo:1,splitCount:2,tensorName:'a.weight'});
+ assert.throws(()=>inspectLocalModel(first),/duplicate tensor/);
+ ggufFixture(first,{splitNo:0,splitCount:2,splitTotal:3});
+ ggufFixture(second,{splitNo:1,splitCount:2,splitTotal:null});
+ assert.throws(()=>inspectLocalModel(first),/missing tensors/);
+ ggufFixture(first,{splitNo:0,splitCount:2});
  rmSync(second);assert.throws(()=>inspectLocalModel(first),/Keep every shard/);
- ggufFixture(second,{splitNo:0,splitCount:2});assert.throws(()=>inspectLocalModel(first),/matching set/);
+ ggufFixture(second,{splitNo:0,splitCount:2,tensorName:'b.weight'});assert.throws(()=>inspectLocalModel(first),/matching set/);
  ggufFixture(second,{splitNo:1,splitCount:2,arch:'llama'});assert.throws(()=>inspectLocalModel(first),/different architectures/);
  rmSync(first);assert.throws(()=>inspectLocalModel(second),/first shard/);
 });

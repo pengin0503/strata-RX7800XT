@@ -1,6 +1,6 @@
 # Wave 30 — Image / TTS / Video Model Support Design + Generic Kernels (2026-12-30)
 
-> **Status**: design + generic offline-verified library code. **GPU NOT RUN. No performance claims, no speedup numbers, no measured latencies.** All VRAM/RAM figures below are *analytic byte estimates* (`params × bytes/param`, decimal GB for published weight sizes; MiB/GiB for budgets), not hardware measurements.
+> **Status**: design (amended by §8: integrate existing backends, no in-Strata DiT/VAE/vocoder) + generic offline-verified C++ libraries and default-OFF backend integration layer. **GPU NOT RUN. No performance claims, no speedup numbers, no measured latencies.** All VRAM/RAM figures below are *analytic byte estimates* (`params × bytes/param`, decimal GB for published weight sizes; MiB/GiB for budgets), not hardware measurements.
 > **Target HW**: AMD Radeon RX 7800 XT (`gfx1101`, 60 CU, Wave32, 64 MiB MALL, 15,872 MiB headless / 15,360 MiB display cap) + NVIDIA RTX 3060 12 GiB (`sm_86`, OCuLink Gen3 x4) + Ryzen 7 9700X + 32 GiB DDR5-5600 + Ubuntu 24.04.5 LTS / ROCm 10.2 + **0 B swap**. Desktop GUI only for the pen; all work here is CPU/offline.
 > **Base**: fork head `6b6d2c0` family (`rx7800xt-opt`).
 
@@ -171,3 +171,64 @@ All gates below are **pass/fail conditions to be measured later on real hardware
 8. **Wan 2.2 / LTX-2.5 / Qwen-Image-2.1**: verified from repo docs cited inline, but *no upstream model card re-check in this wave*; quant pack availability on Hugging Face remains as listed in those docs.
 
 No network access beyond `api.github.com` (for pushing via `gh_commit.py`) was used in this wave, and no GPU was run.
+
+---
+
+## 8. Followup amendment (pen decisions, 2026-12-30 14:59–15:01 JST)
+
+> This section supersedes §1.2's TTS runner-up, §1.3's video scope, and §5's "native engine plan" where they conflict with pen's later decisions. **No in-Strata DiT / VAE / vocoder implementation.** Integrate the current best *existing* backends and verify claims from primary sources; report unverified claims honestly.
+
+### 8.1 Mandatory conditions (owner)
+
+| Modality | Hard condition from pen | Consequence |
+| :--- | :--- | :--- |
+| **Image** | txt2img **plus editing** (img2img / inpainting / instruction editing) is a condition for the primary candidate | Fixed-T2I-only models cannot be primary; editing capability must be verified from the model card / official README before choosing |
+| **TTS** | **Japanese + voice cloning are mandatory**; recent small models are expected, fixed-voice-only candidates must not be primary | Kokoro-82M is explicitly **dropped as primary**; Japanese and voice cloning must be confirmed from the official card, else marked `[UNVERIFIED]` and gated in code |
+| **Video** | No resolution/length specified; pick the best realistic ceiling on RX 7800 XT 16 GB + RTX 3060 12 GB + 32 GB RAM | Quality ceiling = Wan 2.2 A14B (single-expert phase, Apache 2.0 `[REPO-DOC]`); A/V ceiling = LTX-2.5 Distilled `[REPO-DOC]` |
+| **All** | GUI only; VRAM coexistence/exclusion with the LLM; do not waste time/money; no perf claims; GPU NOT RUN | Model/quant-independent integration layer + offline tests; no backend binary bundled, no hardware measurements |
+
+### 8.2 Primary-source verification status (network constraint)
+
+This workspace has **no outbound network except `api.github.com` for `gh_commit.py` pushes**. Therefore no Hugging Face model card, official repository README or LICENSE text could be fetched in this wave. Tag semantics here:
+
+- **[REPO-DOC]** — stated in a spec file/fixture already inside `repo/` (e.g. `docs/MEDIA_MODEL_SPEC_WAN_2_2.md`, `docs/MEDIA_MODEL_SPEC_LTX_2_5.md`, `docs/MEDIA_MODEL_SPEC_QWEN_IMAGE_2_1.md`, `app/host/server/image-catalog.json`). Verified locally, not re-checked externally.
+- **[PRIMARY-UNVERIFIED]** — known from public model cards / search snippets / agent knowledge but **not verified against a primary source in this session**. Must be checked on the official model card, official repo README and LICENSE before any download. All weight sizes marked `[ESTIMATE]` are byte algebra, not measurements.
+- **[UNVERIFIED]** — neither repo-doc nor card checked (license, exact topology, quant availability unknown).
+
+**Candidate decision table (minimum set requested by pen):**
+
+| Modality | Primary | Runner-up | Dropped / conditional and why |
+| :--- | :--- | :--- | :--- |
+| **Image** | **Qwen-Image-2512** (quality + editing family, ~20B MMDiT + VL-TE, INT4 ~11–13 GB DiT `[ESTIMATE]`, editing **PRIMARY-UNVERIFIED**). Ready-to-wire repo baseline: **Qwen-Image-2.1-Turbo** 7.115B `[REPO-DOC]` with T2I/I2I/RGBA edit and pinned Q4/Q8 GGUF in `app/host/server/image-catalog.json` `[REPO-DOC]` | **Z-Image-Turbo** (6B distilled, ~3.5–6 GB INT4/FP8 DiT `[ESTIMATE]`, editing support **PRIMARY-UNVERIFIED**); **FLUX.2 Klein** 4B/9B (Apache-2.0 **PRIMARY-UNVERIFIED**, TE-heavy) | T2I-only or unverified-edit packs cannot be primary under pen's editing condition |
+| **TTS** | **Qwen3-TTS 1.7B** (voice design + clone; ~3.4 GB FP16 / ~1.0 GB INT4 `[ESTIMATE]`; Japanese + voice clone + Apache-2.0 **PRIMARY-UNVERIFIED**) | **Chatterbox Multilingual** (multilingual + voice clone; exact size, Japanese and backend support **PRIMARY-UNVERIFIED**) | **Kokoro-82M** — **dropped as primary**: fixed style voices, no voice cloning; Japanese **PRIMARY-UNVERIFIED**. **Pocket TTS** — conditional: Japanese, voice cloning, license and size all **UNVERIFIED** |
+| **Video** | **Wan 2.2 T2V/I2V-A14B** (Apache 2.0, 14B active single-expert MoE, `Q4_K_M` 9.65 GB/expert `[REPO-DOC]`; no resolution/length ceiling imposed) | **Wan 2.2 TI2V-5B** (`Q8_0` 5.40 GB / `Q4_K_M` 3.43 GB, 1280×704 `[REPO-DOC]`); **LTX-2.5 Distilled** (`UD-Q3_K_XL` 12.00 GB, synchronized A/V + 48 kHz BWE vocoder, community license obligations `[REPO-DOC]`) | **HunyuanVideo 1.5** — alternative only: license, topology and sd.cpp support **PRIMARY-UNVERIFIED** |
+
+### 8.3 Build-in-Strata vs integrate-existing-backend comparison
+
+| Axis | Custom DiT/VAE/vocoder in Strata | **stable-diffusion.cpp (`sd-cli`)** | **qwentts.cpp / llama.cpp Qwen3-TTS** | **ComfyUI** |
+| :--- | :--- | :--- | :--- | :--- |
+| Heterogeneous 2-GPU (RX 7800 XT + RTX 3060) | Theoretical phase/split control (§4), needs full multi-GPU scheduler + relay from scratch | Sidecar/single-card only; native multi-GPU split **PRIMARY-UNVERIFIED / likely unsupported** | RTX 3060 sidecar while RX runs image/video; no split needed | External Python process; multi-GPU placement via env/CUDA/Vulkan **PRIMARY-UNVERIFIED** |
+| GUI-only UX | Full native GUI, but must build all UI from scratch | Process-per-job behind Strata GUI; progress/error parsed from CLI | Process-per-job behind Strata GUI; WAV/PCM output | External node GUI (Python stack), not Strata-native |
+| LLM VRAM coexistence / exclusion | Custom phase barriers + packer integration | Host `gpu_policy` keep/shrink/unload before spawn; process exit frees VRAM cleanly | Tiny sidecar fits RTX 3060, avoids RX/LLM contention | Python process lifetime + cached models obscure VRAM ownership |
+| Model-follow speed | Poor: every new architecture/DiT/VAE/vocoder needs new kernels | Good: GGUF/quant packs land quickly in upstream sd.cpp | Good: GGML/GGUF Qwen3-TTS in upstream repo | Best: node/comfy packs follow releases fastest |
+| Optimization leverage | Full stack control, but huge maintenance and no near-term bring-up | Integration layer + targeted fork for multi-GPU/FP8 dequant/MoE switch | Integration layer + streaming chunking | Integration layer only; fork means maintaining Python stack |
+| Maintenance | Very high (DiT/TE/VAE/vocoder + quant + 2-GPU) | Moderate (CLI contract + GGUF packs) | Low–moderate | High (Python env, ROCm wheels, node graph compatibility) |
+| Verification status | n/a | sd.cpp features from search snippets **PRIMARY-UNVERIFIED**; existing repo serving path `terminal/serve/images.py` **[REPO-DOC]** | qwentts.cpp / llama.cpp Vulkan/ROCm + 10-language claims **PRIMARY-UNVERIFIED** | ROCm support from search snippets **PRIMARY-UNVERIFIED** |
+
+**Recommendation:** **integrate existing backends — `stable-diffusion.cpp` for image + video and `qwentts.cpp`/`llama.cpp` for TTS — behind a Strata-owned, model/quant-independent integration layer.** ComfyUI stays an optional alternative only if a required model cannot be served by sd.cpp; custom in-Strata DiT/VAE/vocoder implementation is explicitly rejected per pen's decision. This maximizes following current models and avoids duplicating upstream work while keeping placement, tiling/chunk planning, job scheduling and VRAM exclusion under Strata control.
+
+### 8.4 Implemented integration layer (default-OFF, offline verified)
+
+Pushed together with this design amendment:
+
+- `app/host/server/media-integration.mjs` — backend/model catalog with `[REPO-DOC]` vs `[PRIMARY-UNVERIFIED]` tags; capability gating (Japanese / voice cloning / editing require `allowUnverified` when card confirmation is missing, with explicit warnings); `planVramPlacement` (LLM `keep`/`shrink`/`unload` exclusion, RX 15,872 MiB / RTX 12,288 MiB / RAM 32 GiB / 0-swap guard); CLI arg builder (`--vae-tiling`, `--image`, `--mask`, `--sigmas`, `--ref-audio`); `parseProgressLine`; single-flight `createMediaIntegration` with cancel, progress and error snapshots, injected `runner` (fake backend in tests).
+- `app/host/server/index-routes-core.mjs` + `app/host/server/index.mjs` — `/api/media/config`, `/api/media/jobs`, `/api/media/start`, `/api/media/:id/cancel`, all 404 when `STRATA_MEDIA_STUDIO !== '1'`; no runner/binary is instantiated by default.
+- `app/host/src/screens/MediaStudio.tsx`, `app/host/src/app/App.tsx`, `app/host/src/app/Sidebar.tsx`, `app/host/src/lib/features.ts` (`MEDIA_STUDIO_VISIBLE = false`), `app/host/src/lib/router.ts`, `app/host/src/lib/client.ts` — GUI entry for image gen/edit, TTS, video with model/quant selection, VRAM policy and job progress/error display; hidden by default until a real backend runner is attached.
+- `app/host/tests/media-integration.test.mjs` — **8/8 offline `node --test` checks PASS** (no GPU, no process spawn, no localhost bind); plus the 3 C++20/23 offline header test suites in §3 items 6–8.
+
+**Cannot be done in this environment (not mixed with the above):** bundling `sd-cli` / `qwentts.cpp` / ComfyUI binaries; downloading or verifying upstream model cards, official READMEs and LICENSE files (no network); any GPU run, VRAM measurement, latency or quality claim. **Remaining work:** attach and smoke-test real backend binaries on target hardware, confirm primary-source claims for each primary/runner-up candidate, download SHA-pinned packs, wire the GUI flag and host runner once verified, then run the hardware gates in §6.
+
+### 8.5 Optimization split
+
+- **Model/quant-independent integration layer (owned by Strata, done/planned here):** flow sigma scheduling, feathered VAE tiling and 3D frame chunking, audio crossfade chunk planning, A/V sync anchors (`flow_scheduler.hpp`, `vae_tile_planner.hpp`, `audio_chunk_planner.hpp`); backend placement via `gpu_policy` keep/shrink/unload, single-flight job scheduling, progress/error abstraction, model/quant selection with verification gating, cache/phase release between jobs.
+- **Backend-fork-only optimizations (listed, not implemented):** heterogeneous 2-GPU phase/FFN split inside `stable-diffusion.cpp`; Wan A14B single monotonic MoE expert swap and `SdmaBlockStreamer`; RDNA3 FP8→BF16/FP16 dequant WMMA path; VL text-encoder + RGBA editing pipeline in sd.cpp; qwentts.cpp ROCm/streaming audio chunk output. Each requires a fork of the upstream backend and is tracked separately from the integration layer.

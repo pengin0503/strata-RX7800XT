@@ -604,3 +604,11 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
 - **Item 2 — `5d4956b554eb84fe2c46de111ba2bb7838b88601`:** `app/host/src/components/rx7800xt/Rx7800XtDrawer.tsx` + new `optin-flag-recovery.ts` + `tests/rx7800xt-optin-flag-recovery.test.mjs`: on opt-in spec fetch failure, retain the last known spec set and unsaved draft instead of silently shrinking to the 5-flag fallback; show a plain-language alert with a Retry button; pass the refresh AbortSignal consistently. Targeted tests 26/26 PASS; patch apply/reverse PASS. Hardware/GPU NOT RUN.
 - **Item 3 — `e308d88cf6ce14c096742cde0dd417f3eb041f38`:** Deleted zero-consumer `app/host/src/app/TaskTree.tsx` (superseded by Sidebar + TaskBoard) and cleaned orphan assertions from `tests/split-qa2-dialogs.test.mjs` and `tests/ui4-fixes.test.mjs`. Targeted tests 6/6 PASS; `npm run typecheck` PASS; patch apply/reverse PASS.
 - **Item 4 — `1124780b75a25223ebd5d4d5c76a4b1bf1263e6e`:** `app/host/src/lib/model-picker.ts`, `ChatModelPicker.tsx`, `tests/model-picker-default-fallback.test.mjs`: added `pickerEffectiveInstance` so an errored default instance never appears as the active chat model (falls back to a ready instance), and deduped installed entries lacking a model/config path. Targeted tests 9/9 PASS; `npm run typecheck` PASS; patch apply/reverse PASS.
+
+---
+
+# wave26-hy-host — GUI host implementation (2026-12-30)
+
+Fork base `a149f4a1` (synced via api.github.com to branch head before each push; API-only GitHub access per followup `20261230T033558-345ad0ed`).
+
+- **Item 1 — `8cad3084eed6857dd5d4bcc1a7438c44a6ce5631`:** design-origin X15 (interrupted snapshot identity) — new `app/host/server/interrupted-snapshot.mjs`, `app/host/server/chat-store.mjs`, new `app/host/tests/interrupted-snapshot.test.mjs`: a stale local save that only differs from the still-generating host copy by timing and the generating -> interrupted marker advances the revision without creating a conflict copy; any durable difference in messages, tools, permissions, attachments, preferences, title or workspace still keeps both versions. 4/4 new + 16/16 `chat-store.test.mjs` PASS; patch apply/reverse PASS. GPU NOT RUN; no perf claims.

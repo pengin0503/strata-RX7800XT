@@ -196,6 +196,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     engine_has_text,
     engine_silence_s,
     experts_loading_words,
+    explain_hip_device_map,
     gpu_all_off,
     gpu_list,
     gpu_roles_active,
@@ -5041,6 +5042,54 @@ def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
     return visible
 
 
+def hip_resolve_card_devices(cfg: dict, env: dict, selected: list[int]) -> list[int] | None:
+    """Translate OS/UI GPU indices (`gpu_roles` / `gpu` + `gpu_cards`) to HIP runtime ordinals via `strata-device --list-devices`.
+    Display-adapter order can differ from HIP's ordinal order (e.g. RX 6700S=0, RX 9060 XT=1 in WMI vs RX 9060 XT=0, RX 6700S=1 in HIP).
+    Returns None to keep `selected` unchanged when no translation is needed or available."""
+    if cfg.get("backend") != "hip" or not selected or not gpu_roles_active(cfg):
+        return None
+    gpu_cards = cfg.get("gpu_cards")
+    if not isinstance(gpu_cards, dict) or not gpu_cards:
+        return None
+    cfg_env = cfg.get("env") or {}
+    if cfg_env.get("HIP_VISIBLE_DEVICES") or cfg_env.get("ROCR_VISIBLE_DEVICES"):
+        return None
+    ordinal = cfg.get("hip_ordinal")
+    if ordinal is not None and str(ordinal).strip() != "" and len(gpu_list(cfg)) <= 1:
+        return None
+    exe = cfg.get("exe")
+    if not isinstance(exe, str) or not exe or engine_component.is_reference(exe):
+        return None
+    probe = Path(exe).with_name("strata-device.exe" if os.name == "nt" else "strata-device")
+    if not probe.is_file():
+        return None
+    probe_env = {k: v for k, v in env.items() if k not in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")}
+    try:
+        done = subprocess.run([str(probe), "--list-devices"], capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=60,
+                              cwd=str(probe.parent), env=probe_env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    devices = parse_hip_devices(done.stdout)
+    mapped, reason = explain_hip_device_map(selected, gpu_cards, devices)
+    if reason:
+        keep = ",".join(str(i) for i in selected)
+        print(
+            f"[strata] HIP device order: cannot map OS {selected} automatically ({reason}); "
+            f'keeping HIP_VISIBLE_DEVICES={keep} - set "hip_ordinal" or "env": {{"HIP_VISIBLE_DEVICES": "..."}} '
+            f"in the config if HIP orders the cards differently",
+            flush=True,
+        )
+        return None
+    if mapped is None or mapped == selected:
+        return None
+    by_hip = {d["index"]: d["name"] for d in devices}
+    names = ", ".join(f"{i} ({by_hip.get(i, '?')})" for i in mapped)
+    print(f"[strata] HIP device order: OS {selected} -> HIP_VISIBLE_DEVICES={','.join(str(i) for i in mapped)} [{names}]", flush=True)
+    return mapped
+
+
 # 0.2.10: the two parts that need the card's free VRAM are the ENGINE's own, never an environment variable of ours: the FP16 weight
 # cache (bit-exact; takes only VRAM beyond 3 GiB kept free) and no loan of cache slots (only when every expert is resident and the
 # prompt path's own buffers fit beside 3 GiB; KL 0.006, QUAL-PAR2).  STRATA_PF_W16_CACHE_MIB=0 and STRATA_AUTO_NOBORROW=0 turn them off.
@@ -5166,6 +5215,7 @@ def child_env(cfg: dict, *, offline: bool = False, mixed_replica: bool = False) 
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
     env = arena_env(quiet_crash_env(dict(os.environ)))   # no debugger on a user's machine (ggml's abort path forks gdb); glibc arenas capped (strata_control/childenv.py)
+    hip_sel: list[int] = []
     if gpu_all_off(cfg):                             # every card Off: the engine sees none (a CPU engine runs; the others say so at start)
         env["CUDA_VISIBLE_DEVICES"] = ""
         env["HIP_VISIBLE_DEVICES"] = ""
@@ -5180,6 +5230,7 @@ def child_env(cfg: dict, *, offline: bool = False, mixed_replica: bool = False) 
             env.setdefault("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu")
     elif cfg.get("backend") == "hip":                # AMD: numbered as HIP numbers them (hip_visible)
         hv = hip_visible(cfg)
+        hip_sel = hv
         if hv:
             env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in hv)
     elif gpu_list(cfg):                              # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
@@ -5227,6 +5278,9 @@ def child_env(cfg: dict, *, offline: bool = False, mixed_replica: bool = False) 
         note = sh_stream_warning(env, cfg)
         if note:
             print(note, flush=True)
+        resolved = hip_resolve_card_devices(cfg, env, hip_sel)
+        if resolved:
+            env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in resolved)
         auto = hip_auto_devices(cfg, env)
         if auto:
             env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in auto)

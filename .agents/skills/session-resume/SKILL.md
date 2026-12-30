@@ -1,7 +1,7 @@
 ---
 name: session-resume
 description: Zero-history cold-start workflow for continuing RX 7800 XT (gfx1101) optimization in pengin0503/strata-RX7800XT across Ubuntu 24.04.5 LTS (ROCm 10.2) and Windows 11. Automatically activates on fresh chats or when the user says "resume", "continue optimization", "pick up where we left off", "cold start", "続きから", "最適化を再開", "チャット履歴なし", or "Linux移行".
-compatibility: Requires Python 3 and git in the Strata repository root on Ubuntu 24.04.5 LTS (ROCm 10.2 KFD) or Windows 11 (WDDM).
+compatibility: Requires Python 3 and git in the Strata repository root on Ubuntu 24.04.5 LTS (ROCm 10.2 KFD + CUDA sm_86 2-GPU).
 metadata:
   repo: pengin0503/strata-RX7800XT
   target: gfx1101
@@ -21,9 +21,9 @@ python3 tools/agy_context_pack.py --compact
 ```
 
 Confirm all eight fields in the output before proceeding:
-- **OS**: Ubuntu 24.04.5 LTS (Linux KFD) vs. Windows 11 (WDDM)
+- **OS**: Ubuntu 24.04.5 LTS ONLY (Linux KFD + NVIDIA CUDA `sm_86` 2-GPU hetero; no active Windows/WDDM)
 - **ROCm 10.2 status**: driver/runtime availability (`amdrocm10.2-gfx1101` on Linux)
-- **Model mount**: `/mnt/win-k-models` mounted read-only (Linux) or `K:\Models` accessible (Win11)
+- **Model mount**: `/mnt/win-k-models` (or local Linux model path) accessible
 - **Swap / 0-SSD status**: zero SSD swap/paging/spill invariants intact
 - **Git state**: current branch and `HEAD` commit
 - **Latest benchmarks**: most recent measured tok/s and latency records
@@ -58,24 +58,23 @@ Select the workflow matching the OS detected in Step 1—never mix OS toolchains
   1. `/linux-build` — compile targeting `gfx1101`
   2. `/linux-bench` — run standardized Linux benchmark suite
   3. `/linux-profile` — capture kernel/ROCm profiler traces when optimizing hotspots
-- **Windows 11 (WDDM)**:
-  1. `/win11-build` — compile Windows HIP/ROCm build
-  2. `/win11-bench` — run standardized Windows 11 benchmark suite
+- **2-GPU Hetero (RX 7800 XT + RTX 3060 `sm_86`)**:
+  1. Verify RX 7800 XT (`gfx1101`, headless iGPU display, `15872 MiB` cap) + RTX 3060 12 GB (`sm_86`, OCuLink Gen3 x4, `--gpu2`, `28 GB` combined).
+  2. Run `python3 tools/check_context_ssot.py` whenever modifying docs, rules, or skills.
 
-## Step 5: Enforce Strict OS Profile Separation
+## Step 5: Enforce Active Linux & 2-GPU Hardware Invariants
 
-Linux KFD and Windows 11 WDDM have different VRAM allocation limits and HIP Graph stability. Keep profiles strictly isolated:
+Active development is **Ubuntu 24.04.5 LTS Linux-only** (Windows/WDDM is dropped; historical Win11 baselines in `docs/bench-results/` remain read-only archive):
 
-| Parameter | Ubuntu 24.04.5 LTS (KFD, dGPU Display) | Ubuntu 24.04.5 LTS (KFD, Headless iGPU) | Windows 11 (WDDM) |
+| Parameter | Primary: Headless iGPU Display (`9700X gfx1036`) | Fallback: Display on RX 7800 XT | Second GPU: RTX 3060 (`sm_86`, `--gpu2`) |
 | --- | --- | --- | --- |
-| VRAM Budget | `15360 MiB` (`15.00 GiB`) | `15872 MiB` (`15.50 GiB`) | `14848 MiB` (`14.50 GiB`) |
-| HIP Graph | opt-in A/B (`0` vs `1`) | opt-in A/B (`0` vs `1`) | `STRATA_HIP_GRAPH=0` |
-| Model Path | `/mnt/win-k-models` (read-only) | `/mnt/win-k-models` (read-only) | `K:\Models` |
+| VRAM Budget | **`15872 MiB`** (`15.50 GiB`, default) | `15360 MiB` (`15.00 GiB`) | **`12 GB`** (OCuLink PCIe Gen3 x4; `28 GB` combined) |
+| Graph / Kernel | `STRATA_HIP_GRAPH` A/B (`0` vs `1`, native KFD) | `STRATA_HIP_GRAPH` A/B (`0` vs `1`) | CUDA `sm_86` kernels (`0 B` spills) |
+| Model Path | `/mnt/win-k-models` (read-only) | `/mnt/win-k-models` (read-only) | Same host |
 
 **Hard rules:**
-- Never copy Win11's `14848 MiB` / `STRATA_HIP_GRAPH=0` defaults blindly onto Linux KFD.
-- Never push Linux's `15360`/`15872 MiB` or `STRATA_HIP_GRAPH=1` settings onto Win11 WDDM.
-- Preserve 0-SSD invariants on both OSes (no SSD swap activation, no unintended disk-backed KV spill; explicit PLE SSD placement is allowed).
+- Quality / memory gates: `ΔKLD <= 0.005` (hard cap `0.006`), Needle `3/3`, `0 B` OS swap, `0 B` unintended SSD spill (explicit PLE SSD placement is allowed).
+- Zero protected or frozen engine paths; actively keep and optimize both RX 7800 XT (`gfx1101`) and RTX 3060 (`sm_86`, `--gpu2`) paths.
 
 ## Step 6: Close Every Optimization Wave Cleanly
 

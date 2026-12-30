@@ -257,7 +257,7 @@ __device__ __forceinline__ bool attn_prep_common(const float* qg, const float* k
     if (i < n_rot && i < HD) {
         const int p = i < half ? i : i - half;
         const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
-        const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
+        const float theta = (float) rp * exp2f((-2.0f * (float) p / (float) n_rot) * log2f(base));
         float sn, cs;
         sincosf(theta, &sn, &cs);
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
@@ -371,8 +371,10 @@ __global__ void __launch_bounds__(kThreads, 2) k_attn_prep_q4(const float* qg, c
     const size_t cell_base = (size_t) kh * ctx + pos;
     auto quant4_store = [&](float val, int8_t* dst, __half* dst_sc) {
         const float am = q36_warp_max_f32(fabsf(val));
-        const float sc_f = (am > 1e-6f && isfinite(am)) ? am / 7.f : 1.f;
-        const int qv = max(-8, min(7, __float2int_rn(val / sc_f)));
+        const float raw_sc = (am > 0.f && isfinite(am)) ? (am / 7.f) : 0.f;
+        const __half sc_h = __float2half(raw_sc);
+        const float sc_f = __half2float(sc_h);
+        const int qv = (sc_f > 0.f && isfinite(sc_f)) ? max(-8, min(7, __float2int_rn(val / sc_f))) : 0;
         const int qvp = q36_warp_pair_hi_i32(qv);
         if (i < HD && (lane & 1) == 0) dst[cell_base * (size_t) (HD >> 1) + (size_t) (i >> 1)] = (int8_t) ((qv & 0xF) | ((qvp & 0xF) << 4));
         if (i < HD && lane == 0) dst_sc[cell_base * (size_t) (HD >> 5) + (size_t) (i >> 5)] = __float2half(sc_f);

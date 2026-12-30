@@ -49,7 +49,7 @@ Run from the repository root. Uses `-S engine -B build-linux-gfx1101` to keep Li
 cmake -S engine -B build-linux-gfx1101 -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_HIP=ON \
-  -DSTRATA_ENABLE_CUDA=OFF \
+  -DSTRATA_ENABLE_CUDA=OFF \ # HIP/ROCm gfx1101 build tree; build active RTX 3060 sm_86 CUDA libs (cuda_ffn_sm86, libstrata_cuda_ple_sm86, libstrata_cuda_dflash2_sm86) in separate build-linux-sm86
   -DCMAKE_PREFIX_PATH="${ROCM_ROOT}" \
   -DCMAKE_HIP_COMPILER="${ROCM_ROOT}/llvm/bin/clang++" \
   -DCMAKE_HIP_ARCHITECTURES=gfx1101 \

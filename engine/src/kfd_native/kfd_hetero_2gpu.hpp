@@ -259,8 +259,9 @@ struct alignas(64) GttHeteroSyncBlock {
         volatile uint32_t seq;
         uint32_t          pad[15];
     };
-    Line in_ready[kMaxHeteroLayers];  // RX 7800 XT RELEASE_MEM -> Host Relay
-    Line out_ready[kMaxHeteroLayers]; // Host Relay -> RX 7800 XT WAIT_REG_MEM
+    // +1 slot reserved for optional parallel LM-Head handoff at index num_layers_
+    Line in_ready[kMaxHeteroLayers + 1];  // RX 7800 XT RELEASE_MEM -> Host Relay
+    Line out_ready[kMaxHeteroLayers + 1]; // Host Relay -> RX 7800 XT WAIT_REG_MEM
 
     [[nodiscard]] static constexpr uint64_t in_va(uint64_t base_va, uint32_t l) noexcept {
         return base_va + offsetof(GttHeteroSyncBlock, in_ready) + static_cast<uint64_t>(l) * sizeof(Line);
@@ -281,7 +282,7 @@ struct alignas(64) GttHeteroSyncBlock {
     }
 };
 static_assert(sizeof(GttHeteroSyncBlock::Line) == 64);
-static_assert(sizeof(GttHeteroSyncBlock) == 8192);
+static_assert(sizeof(GttHeteroSyncBlock) == (kMaxHeteroLayers + 1) * 128);
 
 // All active paths mirror INT8 inputs with row-major scales. The CUDA
 // relay selects a single stream or pipelined chunks from the live row count.
@@ -432,10 +433,10 @@ public:
         // live flags, overwrite its job, or reuse a failed CUDA stream.
         const auto previous = job_seq_.load(std::memory_order_relaxed);
         if (done_seq_.load(std::memory_order_acquire) != previous || !pending_ok_) return false;
-        sync_->reset_round(n_layers);
         const bool run_lm = (lm_rows > 0) && (n_layers == num_layers_) && cuda_eng_.lm_head_ready();
+        if (run_lm && (lm_rows > 32 || lm_row_offset < 0 || lm_row_offset + lm_rows > M)) return false;
+        sync_->reset_round(n_layers);
         if (run_lm) {
-            if (lm_rows > 32 || lm_row_offset < 0 || lm_row_offset + lm_rows > M) return false;
             __atomic_store_n(&sync_->in_ready[num_layers_].seq, 0u, __ATOMIC_RELAXED);
             __atomic_store_n(&sync_->out_ready[num_layers_].seq, 0u, __ATOMIC_RELAXED);
         }
@@ -485,8 +486,8 @@ public:
     [[nodiscard]] uint64_t x_sc_va(uint32_t l) const noexcept  { return gtt_buf_.gpu_va + layout_.off_x_sc[l & 1u]; }
     [[nodiscard]] uint64_t y_f32_va(uint32_t l) const noexcept { return gtt_buf_.gpu_va + layout_.off_y_f32[l & 1u]; }
     [[nodiscard]] uint64_t y_f16_va(uint32_t l) const noexcept { return gtt_buf_.gpu_va + layout_.off_y_f16[l & 1u]; }
-    // Reuse idle slot 0 (layer L-1 reads slot 1) for final output_norm FP16 GTT mirror (0 extra GTT!)
-    [[nodiscard]] uint64_t lm_x_f16_va() const noexcept        { return gtt_buf_.gpu_va + layout_.off_y_f32[0]; }
+    // Reuse the slot NOT used by layer L-1 (idle slot = num_layers_ & 1u) for final output_norm FP16 GTT mirror (0 extra GTT!)
+    [[nodiscard]] uint64_t lm_x_f16_va() const noexcept        { return gtt_buf_.gpu_va + layout_.off_y_f32[num_layers_ & 1u]; }
     [[nodiscard]] uint64_t amd_lm_val_va() const noexcept      { return gtt_buf_.gpu_va + layout_.off_amd_lm_val; }
     [[nodiscard]] const float* amd_lm_val_host() const noexcept {
         return reinterpret_cast<const float*>(static_cast<const uint8_t*>(gtt_buf_.host_ptr) + layout_.off_amd_lm_val);
@@ -624,7 +625,7 @@ private:
                     }
                 }
                 if (ok) {
-                    const auto* x_f16 = reinterpret_cast<const uint16_t*>(base + layout_.off_y_f32[0])
+                    const auto* x_f16 = reinterpret_cast<const uint16_t*>(base + layout_.off_y_f32[num_layers_ & 1u])
                                       + static_cast<size_t>(lm_offset) * static_cast<size_t>(H_);
                     ok = cuda_eng_.run_lm_head_argmax(lm_rows, x_f16, nv_lm_out_.data());
                     if (!ok) {

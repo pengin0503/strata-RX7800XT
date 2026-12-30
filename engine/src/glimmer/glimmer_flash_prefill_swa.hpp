@@ -35,10 +35,10 @@
 
 namespace strata::glimmer::flash_prefill {
 
-inline constexpr size_t kRdna3LdsBudgetBytes = 65536U;  // 64 KiB RDNA3 LDS
+inline constexpr size_t kRdna3LdsBudgetBytes = 32768U;  // 32 KiB/WG RDNA3 gfx1101 LDS cap
 inline constexpr uint32_t kDefaultBr = 64U;
-inline constexpr uint32_t kDefaultBc = 64U;
-inline constexpr uint32_t kDefaultSwaWindow = 4096U;
+inline constexpr uint32_t kDefaultBc = 32U;
+inline constexpr uint32_t kDefaultSwaWindow = GlimmerConfig::kSwaWindow;
 
 // ============================================================================
 // Configuration & RDNA3 LDS Estimation

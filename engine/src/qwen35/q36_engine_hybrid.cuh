@@ -155,11 +155,11 @@
         }
         gsH[ng] = n_peer;
         ((int32_t*) tabH)[0] = ng;
-        // Wait via ROCr HSA signal instead of busy-polling hipEventQuery (avoids burning a CPU core and mutex contention).
-        CK(cudaEventSynchronize(P.ev_xq));
         int prev = 0;
         if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); prev = 0; }
         CK(cudaSetDevice(P.device));
+        // Order peer transfers behind primary quant(h) on the GPU stream without stalling the host CPU.
+        CK(cudaStreamWaitEvent(P.comp, P.ev_xq, 0));
         CK(cudaMemcpyAsync(P.tab, P.tab_h, P.off_et + 4 * (size_t) n_peer, cudaMemcpyHostToDevice, P.comp));
         CK(cudaMemcpyAsync((uint8_t*) P.tab + P.off_gp, tabH + P.off_gp, 8 * (size_t) ng, cudaMemcpyHostToDevice, P.comp));
         {

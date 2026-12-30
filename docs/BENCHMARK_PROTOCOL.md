@@ -1,5 +1,7 @@
 # Strata standard benchmark protocol
 
+> **`rx7800xt-opt` Fork Note:** This document specifies the upstream community benchmark draft. For this branch's active Ubuntu 24.04.5 LTS RX 7800 XT (`gfx1101`) + RTX 3060 (`sm_86`) 2-GPU optimization protocol and quality gates (`ΔKLD <= 0.005` / hard cap `0.006`, Needle `3/3`, `0 B` swap), follow [`AGENTS.md`](../AGENTS.md) and [`ARCHITECTURE_EXPERIMENT_PROTOCOL.md`](ARCHITECTURE_EXPERIMENT_PROTOCOL.md).
+
 **Status: draft, implemented in `strata bench run`; pilot validation pending.** Protocol ID: `strata-qwen38-thinking-v1-draft.1`.
 Result format: `strata-standard-benchmark`, schema version `1`.
 

@@ -27,7 +27,8 @@ void plamo3_sandwich_rmsnorm_residual_kernel(
     const float* __restrict__ next_pre_w,
     float* __restrict__ next_norm_out,
     int32_t H, float eps, float post_offset, float next_pre_offset) {
-    __shared__ float s_wave[8];  // 256 / 32 = 8 waves (32 B LDS)
+    __shared__ float s_wave[8];       // 256 / 32 = 8 waves (32 B LDS)
+    __shared__ float s_wave_next[8];  // Separate buffer avoids WAR race (64 B total LDS)
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int32_t lane = tid & 31;
     const int32_t wave = tid >> 5;
@@ -54,9 +55,9 @@ void plamo3_sandwich_rmsnorm_residual_kernel(
 
     if (next_pre_w != nullptr && next_norm_out != nullptr) {
         next_sq = wave32_sum(next_sq);
-        if (lane == 0) s_wave[wave] = next_sq;
+        if (lane == 0) s_wave_next[wave] = next_sq;
         __syncthreads();
-        float total_next = (lane < 8) ? s_wave[lane] : 0.0f;
+        float total_next = (lane < 8) ? s_wave_next[lane] : 0.0f;
         total_next = wave32_sum(total_next);
         const float inv_rms_next = rsqrtf(total_next / static_cast<float>(H) + eps);
         for (int32_t i = tid; i < H; i += 256) {

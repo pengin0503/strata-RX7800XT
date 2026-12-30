@@ -16,7 +16,7 @@ rg -i "<kernel|flag|technique>" docs/RX7800XT_MEASURED_LEDGER.md tools/agy_kld_g
 ```
 Check:
 - Was this exact flag/kernel already tested?
-- Which OS tag was it tested on (`[Linux-ROCm10.2-display]`, `[Linux-ROCm10.2-headless]`, or `[Win11-WDDM-ROCm10.2]`)?
+- Which active Linux tag was it tested on (`[Linux-ROCm10.2-headless]` `15872 MiB` default, `[Linux-ROCm10.2-display]` `15360 MiB` fallback, or 2-GPU RX 7800 XT + RTX 3060 `sm_86` `--gpu2`)? (Note: `[Win11-WDDM-ROCm10.2]` entries are historical archive-only; active machine is Ubuntu 24.04.5 LTS Linux-only.)
 - Did it fail throughput, VRAM/0-SSD invariants, stability/TDR, or KLD quality gating?
 
 ### 2. Screen Against Known Historical Failures
@@ -25,7 +25,8 @@ Check:
 - `GPU_MAX_HW_QUEUES=1` or `GPU_MAX_HW_QUEUES=6` — confirmed regression / queue contention; keep default hardware queues.
 - `STRATA_HC_Q8=1` — confirmed quality/throughput dead end.
 - `STRATA_KV_FP8=1` — confirmed regression / KLD quality gate failure on RX 7800 XT.
-- `STRATA_HIP_GRAPH=1` **on Win11 WDDM** (`[Win11-WDDM-ROCm10.2]`) — confirmed dead end under WDDM (see Step 3 for Linux KFD exception).
+- `STRATA_HIP_GRAPH=1` **on historical Win11 WDDM** (`[Win11-WDDM-ROCm10.2]`) — WDDM-only historical dead end (NOT a blocker on active Ubuntu 24.04.5 LTS Linux KFD).
+- **2-GPU PCIe / DMA traps**: BIOS `PCIEX16_2` Gen4 x4 (causes replay storm; keep OCuLink Gen3 x4) and `cudaHostRegisterMapped` zero-copy GPU writes on RTX 3060 (`sm_86`).
 - **Wide per-thread register arrays** (e.g., `lm_head_lora_proj_b_kernel MAX_T=8`) — causes VGPR spilling and severe occupancy collapse on RDNA 3 (`gfx1101`).
 - **Global LDS-staged MoE on long prefill without batch-size gating** — regresses on long-prefill prompts unless explicitly gated to small-batch/decode regimes.
 

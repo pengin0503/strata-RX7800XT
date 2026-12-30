@@ -1,7 +1,9 @@
-# SUMMARY.md — Qwen4-35B-A3B Wave 9 on `rx7800xt-opt`
+# SUMMARY.md — [HISTORICAL / ARCHIVED] Qwen4-35B-A3B Wave 9 on `rx7800xt-opt`
+
+> **⚠️ ARCHIVED SNAPSHOT (superseded by 2026-12-29 28 GB 2-GPU records).** This file is NOT the current repo status. For active hardware (RX 7800 XT 16 GB + RTX 3060 12 GB), rules, and current priorities, read **[AGENTS.md](AGENTS.md)**, **[docs/NEXT_ACTION.md](docs/NEXT_ACTION.md)**, and **[docs/RX7800XT_MEASURED_LEDGER.md](docs/RX7800XT_MEASURED_LEDGER.md)**.
 
 ## Status
-**TASK_DONE**: Completed Step 0 (`w9_base` baseline lock), Step 1 (dequant path audit, tail audit, zero-code A/B), Step 2 (`STRATA_PF_MOE_FUSED_DEQUANT=1` fused dequant+WMMA GEMM implementation & A/B), and Step 3 (`w9_final` full suite including 256K 192K-needle 3/3 recall).
+**HISTORICAL TASK_DONE (Wave 9):** Completed Step 0 (`w9_base` baseline lock), Step 1 (dequant path audit, tail audit, zero-code A/B), Step 2 (`STRATA_PF_MOE_FUSED_DEQUANT=1` fused dequant+WMMA GEMM implementation & A/B), and Step 3 (`w9_final` full suite including 256K 192K-needle 3/3 recall).
 
 ## Key Highlights (`docs/research/qwen4-wave9-results.md`)
 - **Step 1 (Audit & Zero-Code A/B)**:

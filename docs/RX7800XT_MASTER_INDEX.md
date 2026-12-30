@@ -1,7 +1,7 @@
 # `strata-RX7800XT` 統合マスターインデックス & ステータス台帳（SSOT）
 
-- **最終更新**: `2026-12-22`
-- **対象環境**: AMD Radeon RX 7800 XT（`gfx1101`, 16 GiB VRAM, `60 CU`, `L2 4 MiB`, `MALL 64 MiB`）+ Ryzen 7 9700X + 64 GiB DDR5 + **Ubuntu 24.04.5 LTS + apt ROCm 10.2**
+- **最終更新**: `2026-12-30`
+- **対象環境**: **Ubuntu 24.04.5 LTS 専用**・Ryzen 7 9700X（Zen 5 AVX-512, `gfx1036` iGPU 表示）+ 32 GB DDR5-5600 + **AMD Radeon RX 7800 XT（`gfx1101`, 16 GB, `15872 MiB` ヘッドレス上限, `60 CU`, `MALL 64 MiB`, apt ROCm 10.2 KFD Native）+ NVIDIA RTX 3060（`sm_86`, 12 GB, OCuLink Gen3 x4, `--gpu2` 現役 2-GPU 混成）** = 28 GB 2-GPU
 - **目的**: `docs/`（160+ 件）、`docs/research/`（45+ 件）、`tools/`（175 件）、`tests/`（100 件）に点在する資料・コードの現在地を一覧化し、**「まず読むと早い正本」「実装済み」「未実装」「調査・参照」「上流専用」**を一目で判別できるようにする。
 
 ---
@@ -38,8 +38,8 @@
 
 ### 不変条件（全タスク共通・再確認用）
 - **0-SSD**: `pswpin_delta == 0 && pswpout_delta == 0`、`STRATA_DRIVE_TEMP` 未設定
-- **品質・量子化**: `STRATA_HC_Q8=0`、`STRATA_KV_FP8=0`、`累積 ΔKLD <= 0.01（単体 <= 0.005）`、Needle `3/3`
-- **Dual-OS VRAM 上限**: `ubuntu_2404_display = 15,360 MiB`（安全天井 `14,848 MiB`） / `ubuntu_2404_headless = 15,872 MiB`（`15,360 MiB`） / `windows_11_wddm = 14,848 MiB`（`14,336 MiB`）
+- **品質・量子化**: **ΔKLD ≤ 0.005（hard cap 0.006）**、**Needle 3/3**、安定動作、意図しない SSD スピル・OS スワップ 0 B（エンジンソースの凍結パスなし）
+- **Linux 2-GPU VRAM 上限**: RX 7800 XT ヘッドレス（9700X iGPU 常時表示）`STRATA_HIP_SAFE_CAP_MIB=15872`（dGPU 表示時のみ `15360`）+ RTX 3060 12 GB（`sm_86`, OCuLink Gen3 x4, `--gpu2` 現役）
 - **設計前チェック 5 項目（統合済み）**: (1) `k8v4` レート `7.68 MiB/1K`（192K `1.44 GiB` / 256K `1.92 GiB`）、(2) 256K 時の動的 prefill chunk キャップ（`<= safe_cap - 512 MiB`）、(3) `temperature > 0` 時の MTP rejection sampling、(4) マルチターン `RESUME n` は厳密延長時のみ再利用、(5) `STRATA_HIP_GRAPH` は Ubuntu で A/B ゲート通過後のみ有効。
 
 ---
@@ -85,11 +85,11 @@
 
 ## 5. 上流専用・非対象ドキュメント（RX 7800 XT Ubuntu では通常対象外）
 
-upstream Strata 由来であり、本フォークの RX 7800 XT（単GPU・Linux ROCm・Qwen4 `mix-s`）では通常対象外です（上流挙動の比較が必要な時のみ参照）：
+upstream Strata 由来であり、本フォークの Linux 2-GPU 構成（RX 7800 XT `gfx1101` + RTX 3060 `sm_86` `--gpu2`）では通常対象外です（**CUDA `sm_86` / `--gpu2` / 2-GPU 混成経路は現役対象のため `docs/KFD_2GPU_RELAY.md` を参照**）：
 
 - **Intel / SYCL 専用**: `docs/A770_SPEED_SPEC.md`, `docs/INTEL.md`, `docs/INTEL_ARC.md`, `docs/INTEL_INT8_EXPERTS.md`
 - **Apple / Mac / Metal 専用**: `docs/MAC.md`, `docs/DEEPSEEK_MAC.md`
-- **NVIDIA / CUDA / Blackwell / V100 / SM120 / DGX Spark 専用**: `docs/DGX_SPARK_LINUX.md`, `docs/INKLING_SM120.md`, `docs/NVFP4.md`, `docs/NVIDIA_V100.md`, `docs/OLDER_GPUS.md`
-- **AMD APU / Multi-GPU 専用**: `docs/RADEON_780M.md`, `docs/STRIX_HALO.md`, `docs/STRIX_HALO_WINDOWS.md`, `docs/MULTI_GPU.md`, `docs/SECOND_GPU.md`
+- **非対象 NVIDIA 世代専用（Blackwell / V100 / SM120 / DGX Spark）**: `docs/DGX_SPARK_LINUX.md`, `docs/INKLING_SM120.md`, `docs/NVFP4.md`, `docs/NVIDIA_V100.md`, `docs/OLDER_GPUS.md`
+- **AMD APU / 上流マルチ GPU 参考**: `docs/RADEON_780M.md`, `docs/STRIX_HALO.md`, `docs/STRIX_HALO_WINDOWS.md`（上流参照のみ: `docs/MULTI_GPU.md`, `docs/SECOND_GPU.md`）
 - **非対象モデル / 旧量子化専用**: `docs/DEEPSEEK41.md`, `docs/QWEN36.md`, `docs/ORCA.md`, `docs/ORCA_Q4_K_S.md`, `docs/INKLING_KV.md`, `docs/INKLING_TURBO.md`, `docs/GYRO.md`, `docs/EXPERTDEC.md`, `docs/UNSLOTH_Q4.md`, `docs/UNSLOTH_Q6.md`, `docs/research/inkling-*.md`, `docs/research/plamo3-*.md`, `docs/research/qwen4-flash-125b-*.md`, `docs/research/qwen4-neon-*.md`, `docs/research/qwen4-yasakani-*.md`, `docs/research/wave11-mega-sprint-strata-gemma4-*.md`
 - **上流一般リファレンス・大型ファイル**: `docs/DETAILS.md`（207 KB）, `docs/AMD_HIP.md`（70 KB）, `docs/BATCHING.md`（69 KB）, `docs/TERMINAL.md`（55 KB）, `docs/SETTINGS.md`（55 KB）, `docs/DEVELOPER_INTEGRATION_HANDOFF.md`（53 KB）, `docs/DOCKER.md`（37 KB）, `docs/MODELS.md`（31 KB）, `docs/TROUBLESHOOTING.md`（31 KB）, `docs/COMMUNITY_BENCHMARKS.md`, `docs/MEDIA_KIT.md`, `docs/release-notes-0.2.*.md`, `docs/lang/`, `docs/history/`, `docs/paper/`

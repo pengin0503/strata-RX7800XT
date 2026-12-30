@@ -141,10 +141,7 @@ __device__ __forceinline__ float block_sum(float v, float* sm) {
     if (lane == 0) sm[w] = v;
     STRATA_HIP_LDS_BARRIER();
     float t = lane < (blockDim.x >> 5) ? sm[lane] : 0.0f;
-    t = w32_reduce_sum(t);
-    t = w32_broadcast_lane0(t);
-    STRATA_HIP_LDS_BARRIER();
-    return t;
+    return w32_reduce_sum(t);
 }
 
 // dn[t, k] = (m[t, k] - x[t, k]) * rsqrt(mean_k (m - x)^2 + eps) * w1[k]     grid (N), 128-bit float4 vectorized

@@ -330,7 +330,7 @@ public:
                 return false;
             }
             const int32_t old = slot_owner_[static_cast<size_t>(slot)];
-            const int64_t old_stamp = slot_stamp_[static_cast<size_t>(slot)];
+            const uint64_t old_stamp = slot_stamp_[static_cast<size_t>(slot)];
             uint8_t* dst_host = ring_host_ + static_cast<size_t>(slot) * stride_;
             const uint8_t* dst_dev = ring_dev_ + static_cast<size_t>(slot) * stride_;
             std::string serr;

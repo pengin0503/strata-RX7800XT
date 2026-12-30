@@ -1,7 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
-project(strata_nemochonk LANGUAGES CXX)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  project(strata_nemochonk LANGUAGES CXX)
+endif()
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -36,10 +38,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 if(NEMOCHONK_ENABLE_HIP)
-  if(NOT DEFINED CMAKE_HIP_ARCHITECTURES AND "$ENV{HIPARCHS}" STREQUAL "")
-    set(CMAKE_HIP_ARCHITECTURES "gfx1101" CACHE STRING "Target RDNA3 gfx1101 architecture")
+  if((NOT DEFINED CMAKE_HIP_ARCHITECTURES OR "${CMAKE_HIP_ARCHITECTURES}" STREQUAL "")
+     AND "$ENV{HIPARCHS}" STREQUAL "")
+    set(CMAKE_HIP_ARCHITECTURES "gfx1101" CACHE STRING "Target RDNA3 gfx1101 architecture" FORCE)
   endif()
+  set(CMAKE_HIP_STANDARD 23)
+  set(CMAKE_HIP_STANDARD_REQUIRED ON)
   enable_language(HIP)
+  find_package(hip CONFIG REQUIRED)
   add_library(nemochonk_hip STATIC
     hip/nemochonk_gdp_householder3_gfx1101.hip
     hip/nemochonk_dsa_indexer_topk2048_gfx1101.hip
@@ -54,7 +60,8 @@ if(NEMOCHONK_ENABLE_HIP)
     hip/nemochonk_gdp_fused_gates_decode_gfx1101.hip
     hip/nemochonk_moe_wmma_mxfp4_rdna3_gfx1101.hip
   )
-  target_link_libraries(nemochonk_hip PUBLIC nemochonk_headers)
+  target_compile_options(nemochonk_hip PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-mno-wavefrontsize64>)
+  target_link_libraries(nemochonk_hip PUBLIC nemochonk_headers hip::host)
 endif()
 
 if(NEMOCHONK_BUILD_CLI)

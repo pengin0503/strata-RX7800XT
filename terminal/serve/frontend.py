@@ -518,7 +518,7 @@ class _LiteralMarker:
         if (pattern and all(t.startswith("<") and "<" not in t[1:] for t in tags)
                 and all(len(m) == 1 for m in tags.values())
                 and set(tags.values()).isdisjoint("".join(tags))):
-            self.sub = pattern.sub
+            self.sub = pattern.subn
 
     def may_contain(self, text: str) -> bool:
         return self.has_empty or any(c in text for c in self.first_chars)
@@ -527,11 +527,11 @@ class _LiteralMarker:
         if not self.may_contain(text):
             return text
         if self.search is not None and len(text) >= 512:
+            if self.sub is not None and text.count("<") * 64 <= len(text):
+                out, count = self.sub(lambda m: self.tags[m[0]], text)
+                return out if count else text
             if self.search(text) is None:
                 return text
-            # Dense markup favors C-level replace over a callback per tag.
-            if self.sub is not None and text.count("<") * 64 <= len(text):
-                return self.sub(lambda m: self.tags[m[0]], text)
         for tag, mark in self.tags.items():
             text = text.replace(tag, mark)
         return text
@@ -719,7 +719,7 @@ def _env_to_user(messages: list[dict]) -> list[dict]:
     end = close + len("\n</env>")
     if sys_text.startswith("\n", end):
         end += 1
-    if sys_text.endswith(_ENV_INTRO, 0, start):
+    if start > 0 and sys_text[start - 1] != "\n" and sys_text.endswith(_ENV_INTRO, 0, start):
         start = sys_text.rfind("\n", 0, start - len(_ENV_INTRO)) + 1
     for i in range(1, len(messages)):
         if messages[i].get("role") != "user":

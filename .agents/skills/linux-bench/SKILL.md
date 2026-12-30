@@ -9,12 +9,12 @@ Use this skill for all Ubuntu 24.04.5 LTS + ROCm 10.2 (`gfx1101`, Radeon RX 7800
 
 ## Strict Linux OS Profile
 
-NEVER mix Linux results or caps with the Windows WDDM profile (`14848 MiB`). Select the active Linux VRAM cap based on display routing:
+Active machine is **Ubuntu 24.04.5 LTS Linux-only** (display on Ryzen 7 9700X iGPU `gfx1036`, RX 7800 XT headless `15872 MiB` + RTX 3060 12 GB `sm_86` `--gpu2` 2-GPU hetero). Select the active Linux VRAM cap based on display routing:
 
 - **Display on RX 7800 XT (fallback):** `STRATA_HIP_SAFE_CAP_MIB=15360` (`15.00 GiB`)
 - **Headless (display moved to Ryzen 7 9700X iGPU):** `STRATA_HIP_SAFE_CAP_MIB=15872` (`15.50 GiB`)
 
-Always log which Linux profile (`display` vs `headless`) was active; never compare a `15360 MiB` run directly against a `15872 MiB` or Windows `14848 MiB` run.
+Always log which Linux profile (`headless` `15872 MiB` default vs `display` `15360 MiB` fallback, and 1-GPU vs 2-GPU `--gpu2` RTX 3060 `sm_86`) was active; never mix profiles in an A/B pair.
 
 ## Pre-Flight Checklist (Mandatory Every Session)
 
@@ -42,7 +42,7 @@ Always log which Linux profile (`display` vs `headless`) was active; never compa
 ### Recommended Baseline Opt-In Flags
 
 ```bash
-export STRATA_HIP_SAFE_CAP_MIB=15360   # set 15872 only when display is on Ryzen 7 9700X iGPU
+export STRATA_HIP_SAFE_CAP_MIB=15872   # active headless default (display on Ryzen 7 9700X iGPU); use 15360 only if display is on RX 7800 XT
 export STRATA_EXP_MODE_DEC=7
 export STRATA_DECODE_MEGA_FUSE=1
 export STRATA_QSA_DECODE_PERMLANE=1
@@ -67,7 +67,7 @@ export STRATA_GDN_FUSE_GFX11=1
 | `tools/BENCH-GSQ-RCO-IQ3XXS-LINUX.sh` | Core Qwen4-35B-A3B (`IQ3_XXS + PLE Q5_1 + GPU LoRA`) throughput and VRAM benchmark. |
 | `tools/BENCH-LONGCTX-RX7800XT-LINUX.sh` | Long-context prefill/decode scaling and needle recall verification. |
 | `tools/BENCH-WAVE-XY-AB-LINUX.sh` | Same-day interleaved A/B benchmark driver (`A -> B -> A -> B`). |
-| `tools/rx7800xt_dual_os_ab.py` | Dual-OS (Linux vs Windows) comparative summary keeping OS profiles strictly separated. |
+| `tools/rx7800xt_dual_os_ab.py` | Historical Linux vs archived Win11 baseline comparative summary (optional read-only reference). |
 | `tools/agy_kld_gate_ledger.py` | Fixed-baseline KLD gate runner and ledger check against `base_w9`. |
 
 ## Execution Protocol

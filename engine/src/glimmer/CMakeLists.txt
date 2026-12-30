@@ -86,9 +86,20 @@ endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(glimmer_runtime PRIVATE -O3 -Wall -Wextra -Wconversion $<$<BOOL:${_glimmer_werror}>:-Werror>)
   if(GLIMMER_ENABLE_ZEN5_AVX512 AND NOT STRATA_HOST_ZEN5)
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-march=znver5" _glimmer_has_znver5)
+    if(_glimmer_has_znver5)
+      set(_glimmer_march "-march=znver5")
+      set(_glimmer_mtune "-mtune=znver5")
+    else()
+      set(_glimmer_march "-march=znver4")
+      set(_glimmer_mtune "-mtune=znver4")
+    endif()
+    target_compile_options(glimmer_runtime PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:${_glimmer_march};${_glimmer_mtune};-mavx512f;-mavx512dq;-mavx512bw;-mavx512vl;-mavx512vbmi;-mavx512vnni;-mavx512bf16;-mf16c;-mfma;-mbmi2;-mprefer-vector-width=512>)
     target_compile_options(glimmer_headers INTERFACE
-      $<$<COMPILE_LANGUAGE:CXX>:-O3;-march=znver5;-mtune=znver5;-mavx512f;-mavx512dq;-mavx512bw;-mavx512vl;-mavx512vbmi;-mavx512vnni;-mavx512bf16;-mf16c;-mfma;-mbmi2;-mprefer-vector-width=512>
-      $<$<COMPILE_LANGUAGE:HIP>:-Xarch_host;-march=znver5;-Xarch_host;-O3>)
+      $<$<COMPILE_LANGUAGE:CXX>:${_glimmer_march};${_glimmer_mtune};-mavx512f;-mavx512dq;-mavx512bw;-mavx512vl;-mavx512vbmi;-mavx512vnni;-mavx512bf16;-mf16c;-mfma;-mbmi2;-mprefer-vector-width=512>
+      $<$<COMPILE_LANGUAGE:HIP>:-Xarch_host;${_glimmer_march}>)
   endif()
 endif()
 

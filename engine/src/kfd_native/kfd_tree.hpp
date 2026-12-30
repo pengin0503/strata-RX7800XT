@@ -234,9 +234,9 @@ template <uint32_t MaxNodes>
                 for (uint32_t i = 0u; i < count[d]; ++i) sum += std::exp(row[i].logp - max_lp);
                 const float z = max_lp + std::log(sum);
                 for (uint32_t i = 0u; i < count[d]; ++i) row[i].logp -= z;
-                // Keep choices descending by logp while preserving primary at index 0 if tied
-                std::sort(row.begin() + 1, row.begin() + static_cast<std::ptrdiff_t>(count[d]),
-                          [](const Choice& a, const Choice& b) { return a.logp > b.logp; });
+                // Sort all choices descending by logp (stable_sort preserves primary at index 0 on ties)
+                std::stable_sort(row.begin(), row.begin() + static_cast<std::ptrdiff_t>(count[d]),
+                                 [](const Choice& a, const Choice& b) { return a.logp > b.logp; });
             }
             if (next_child[p] >= count[d] || next_child[p] >= max_ch) continue;
             const float sc = tree.path_logp[p] + choices[d][next_child[p]].logp - cfg.depth_decay_logp;

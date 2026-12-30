@@ -88,8 +88,10 @@ inline constexpr uint64_t kMaxRepackStreamSlotBytes = 128ull << 20;
 inline void flush_cpu_vram_writes(const void* addr) noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
     __builtin_ia32_sfence();
-#endif
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+#else
     std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
     if (addr != nullptr) {
         (void)*static_cast<const volatile uint8_t*>(addr);
     }
@@ -193,12 +195,12 @@ inline void stream_copy_bytes_avx2(uint8_t* out, const uint8_t* in,
 #if defined(STRATA_KFD_X86_TARGET_ATTRS)
     static const StreamCopyBackend backend = []() noexcept {
         __builtin_cpu_init();
-        if (stream_copy_avx512_preferred(std::getenv("STRATA_KFD_STREAM_COPY_AVX512")) &&
-            __builtin_cpu_supports("avx512f")) {
+        // Zen 5 (Ryzen 7 9700X) has native full-rate 512-bit AVX-512 NT stores.
+        const char* env = std::getenv("STRATA_KFD_STREAM_COPY_AVX512");
+        if ((!env || env[0] != '0') && __builtin_cpu_supports("avx512f")) {
             return StreamCopyBackend::Avx512;
         }
         if (__builtin_cpu_supports("avx2")) return StreamCopyBackend::Avx2;
-        if (__builtin_cpu_supports("avx512f")) return StreamCopyBackend::Avx512;
         return StreamCopyBackend::Sse2;
     }();
     return backend;
@@ -1024,7 +1026,7 @@ private:
         uint32_t pkt[kMaxPacketDwords]{};
         sdma6::CommandWriter w{pkt, kMaxPacketDwords, 0u};
         w.copy_linear(src, dst, bytes);
-        w.fence32(fence_gpu_va_, seq);
+        w.fence32(fence_gpu_va_, seq, sdma6::MTYPE_UC, /*sys=*/true, /*snp=*/true);
         submit_fn_(pkt, w.count_dw);
     }
 

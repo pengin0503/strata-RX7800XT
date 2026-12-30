@@ -163,7 +163,7 @@ export function checkModelFit({
   const diskOk = diskKnown ? diskFreeMib >= requiredDiskMib : false;
   const fitsRx = peakMib <= rxCapMib;
   const fitsRtx = peakMib <= rtxCapMib - llmRtxVramMib;
-  const swap = Number(swapBytes);
+  const swap = swapBytes === null || swapBytes === undefined ? NaN : Number(swapBytes);
   const swapOk = Number.isFinite(swap) && swap === 0;
   const ramOk = Number.isFinite(ramMib) && ramMib >= peakMib * 0.5;
   const warnings = [];
@@ -211,7 +211,12 @@ export function createDownloadStateStore({
     const k = key(modelId, quant);
     const rec = states.get(k);
     const present = !!expectedPath(modelId, quant) && exists(expectedPath(modelId, quant));
-    if (rec) return { ...rec };
+    if (rec) {
+      if (rec.state === 'downloaded' && expectedPath(modelId, quant) && !present) {
+        return { ...rec, state: 'not-downloaded', bytes: 0, progress: null };
+      }
+      return { ...rec };
+    }
     return {
       model: modelId, quant,
       state: present ? 'downloaded' : 'not-downloaded',
@@ -221,12 +226,16 @@ export function createDownloadStateStore({
   }
 
   function set(modelId, quant, patch = {}) {
-    const state = patch.state ?? snapshot(modelId, quant).state;
+    const safeId = String(modelId ?? '');
+    const safeQuant = String(quant ?? '');
+    if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(safeId) || !/^[a-z0-9][a-z0-9._-]{0,31}$/i.test(safeQuant))
+      return { ok: false, reason: 'invalid modelId or quant' };
+    const state = patch.state ?? snapshot(safeId, safeQuant).state;
     if (!DOWNLOAD_STATES.includes(state))
       return { ok: false, reason: `unknown download state "${state}"` };
     const rec = {
-      model: modelId, quant, state,
-      path: patch.path ?? expectedPath(modelId, quant),
+      model: safeId, quant: safeQuant, state,
+      path: expectedPath(safeId, safeQuant),
       bytes: Number.isFinite(patch.bytes) ? Math.max(0, Number(patch.bytes)) : 0,
       progress: Number.isFinite(patch.progress) ? Math.min(100, Math.max(0, Number(patch.progress))) : null,
       updatedAt: now(),

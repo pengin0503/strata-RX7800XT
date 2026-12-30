@@ -153,7 +153,22 @@
                 std::fprintf(stderr, "strata-q36: run_rows group %d n=%d overflows kVerify=%d\n", g, gr[g].n, kVerify);
                 std::abort();
             }
+            if (gr[g].slot < 0 || gr[g].slot >= (int) sess.size()) {
+                std::fprintf(stderr, "strata-q36: run_rows slot=%d out of range [0, %zu)\n", gr[g].slot, sess.size());
+                std::abort();
+            }
+            for (int p = 0; p < g; ++p) {
+                if (gr[p].slot == gr[g].slot) {
+                    std::fprintf(stderr, "strata-q36: run_rows duplicate slot=%d in same window\n", gr[g].slot);
+                    std::abort();
+                }
+            }
             const Sess& ss = sess[(size_t) gr[g].slot];
+            if (ss.pos < 0 || ss.pos + gr[g].n > ctx) {
+                std::fprintf(stderr, "strata-q36: run_rows slot=%d pos=%lld n=%d exceeds ctx=%d\n",
+                             gr[g].slot, (long long) ss.pos, gr[g].n, ctx);
+                std::abort();
+            }
             meta.gslot[g] = gr[g].slot;
             meta.grow0[g] = T;
             meta.gcnt[g] = gr[g].n;

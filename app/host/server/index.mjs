@@ -159,9 +159,11 @@ const imageModels = createImageModels({ dataDir: store.DATA_DIR, modelsDir: () =
 function readSwapBytes() {
   try {
     const info = readFileSync('/proc/meminfo', 'utf8');
-    const kb = name => { const m = new RegExp(`^${name}:\\s+(\\d+)\\s+kB`, 'm').exec(info); return m ? Number(m[1]) : 0; };
-    return Math.max(0, kb('SwapTotal') - kb('SwapFree')) * 1024;
-  } catch { return 0; }
+    const kb = name => { const m = new RegExp(`^${name}:\\s+(\\d+)\\s+kB`, 'm').exec(info); return m ? Number(m[1]) : null; };
+    const total = kb('SwapTotal'), free = kb('SwapFree');
+    if (total === null || free === null) return null;
+    return Math.max(0, total - free) * 1024;
+  } catch { return null; }
 }
 const mediaEnabled = process.env.STRATA_MEDIA_STUDIO === '1';
 const mediaRunnerMode = mediaEnabled && process.env.STRATA_MEDIA_RUNNER === 'real' ? 'real' : 'off';
@@ -172,7 +174,7 @@ const mediaIntegration = createMediaIntegration({
     ? createRealMediaRunner({ env: process.env })
     : null,
   modelsDir: join(store.DATA_DIR, 'media-models'),
-  swapBytes: readSwapBytes(),
+  swapBytes: readSwapBytes,
   emit: value => hub.send('media-jobs', value),
 });
 /* The installed app ships Strata Control (python + strata_control) next to the host; a source checkout has none and keeps its older paths. */

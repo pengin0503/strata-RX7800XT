@@ -55,12 +55,13 @@ export function inspectGgufSet(file) {
   if (!statSync(file).isFile()) throw new Error('Select the model’s .gguf file, rather than its folder.');
   accessSync(file, constants.R_OK);
   const tensorNames = new Set();
-  const split = basename(file).match(/^(.*)-(\d{5})-of-(\d{5})\.gguf$/i);
+  const split = basename(file).match(/^(.*)-(\d{5})-of-(\d{5})(\.gguf)$/i);
   const requested = file;
+  const requestedShardDir = dirname(requested);
   if (split) {
     const ordinal = Number(split[2]), count = Number(split[3]);
     if (ordinal < 1 || ordinal > count || count > 256) throw new Error('Invalid GGUF shard number.');
-    file = join(dirname(file), `${split[1]}-00001-of-${split[3]}.gguf`);
+    file = join(requestedShardDir, `${split[1]}-00001-of-${split[3]}${split[4]}`);
     try {
       file = realpathSync(file);
       if (!statSync(file).isFile()) throw new Error('not a file');
@@ -82,15 +83,20 @@ export function inspectGgufSet(file) {
   if (m['general.type'] && m['general.type'] !== 'model') throw new Error('This is an adapter or auxiliary file. Choose the full model GGUF.');
   const count = m['split.count'] ?? 1;
   if (!Number.isInteger(count) || count < 1 || count > 256) throw new Error('This split model has an unsupported number of shards.');
-  const shardDir = dirname(file);
+  const shardDir = split ? requestedShardDir : dirname(file);
   const files = [], names = [];
+  const seenShards = new Set();
   let totalTensors = 0, parameters = 0;
   for (let i = 0; i < count; i++) {
-    const path = count === 1 ? file : join(shardDir, `${split[1]}-${String(i + 1).padStart(5, '0')}-of-${split[3]}.gguf`);
+    const path = count === 1 ? file : join(shardDir, `${split[1]}-${String(i + 1).padStart(5, '0')}-of-${split[3]}${split[4]}`);
     let info;
     let realShard;
     try {
       realShard = realpathSync(path);
+      if (seenShards.has(realShard)) {
+        throw new Error('Duplicate shard target detected.');
+      }
+      seenShards.add(realShard);
       if (split && i + 1 === Number(split[2]) && realShard !== realpathSync(requested)) {
         throw new Error('The selected shard belongs to a different set.');
       }

@@ -57,7 +57,7 @@
         "STRATA_ENABLE_CUDA": "OFF",
         "STRATA_BUILD_TESTS": "OFF",
         "STRATA_PORTABLE": "ON",
-        "CMAKE_HIP_ARCHITECTURES": "gfx1100;gfx1101;gfx1201"
+        "CMAKE_HIP_ARCHITECTURES": "gfx1101"
       }
     },
     {
@@ -177,7 +177,7 @@
       "name": "rx7800xt-host-fast",
       "displayName": "RX 7800 XT Host-Only Fast Verification Build",
       "description": "Opt-in host-only fast test preset (STRATA_CHECKS_ONLY=HOST, persistent build-host-fast dir, STRATA_FAST_INCREMENTAL=ON) for rapid host verification before GPU board time.",
-      "generator": "Unix Makefiles",
+      "generator": "Ninja",
       "binaryDir": "${sourceDir}/build-host-fast",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",

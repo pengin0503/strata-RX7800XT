@@ -211,9 +211,9 @@ endif()
 option(STRATA_BUILD_OFFLINE_HSACO "Compile Glimmer gfx1101 .hip kernels offline to standalone .hsaco ELFs" OFF)
 if(STRATA_BUILD_OFFLINE_HSACO)
   find_program(STRATA_OFFLINE_HIPCLANG NAMES amdclang++ clang++
-    HINTS "$ENV{ROCM_PATH}/llvm/bin" "$ENV{ROCM_PATH}/bin" "/opt/rocm/llvm/bin" "/opt/rocm/bin" "/opt/rocm-10.2/llvm/bin" "/opt/rocm-10.2/bin" REQUIRED)
+    HINTS "$ENV{ROCM_PATH}/llvm/bin" "$ENV{ROCM_PATH}/bin" "/opt/rocm/core-10.2/llvm/bin" "/opt/rocm/core-10.2/bin" "/opt/rocm/llvm/bin" "/opt/rocm/bin" "/opt/rocm-10.2/llvm/bin" "/opt/rocm-10.2/bin" REQUIRED)
   find_program(STRATA_LLVM_READOBJ NAMES llvm-readobj
-    HINTS "$ENV{ROCM_PATH}/llvm/bin" "$ENV{ROCM_PATH}/bin" "/opt/rocm/llvm/bin" "/opt/rocm/bin" "/opt/rocm-10.2/llvm/bin" "/opt/rocm-10.2/bin" REQUIRED)
+    HINTS "$ENV{ROCM_PATH}/llvm/bin" "$ENV{ROCM_PATH}/bin" "/opt/rocm/core-10.2/llvm/bin" "/opt/rocm/core-10.2/bin" "/opt/rocm/llvm/bin" "/opt/rocm/bin" "/opt/rocm-10.2/llvm/bin" "/opt/rocm-10.2/bin" REQUIRED)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
   set(_glimmer_dir "${CMAKE_CURRENT_SOURCE_DIR}/../glimmer")

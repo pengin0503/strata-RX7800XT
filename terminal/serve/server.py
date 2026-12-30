@@ -5290,11 +5290,11 @@ def _limit_rx7800xt_vram(env: dict, inherited: dict, *, set_default: bool) -> No
                 value = int(raw)
                 if 0 < value <= 1048576:
                     caps.append(value)
-        if (str(source.get("STRATA_OS_PROFILE", "")).strip() == "linux_rocm_display"
+        if (str(source.get("STRATA_OS_PROFILE", "")).strip().lower() in {"linux_rocm_display", "linux-display", "ubuntu_2404_display"}
                 or str(source.get("STRATA_DGPU_DISPLAY", "")).strip().lower() in {"1", "true", "yes", "on"}):
             caps.append(_RX7800XT_DISPLAY_CAP_MIB)
     # Opting out suppresses defaults, but an explicit limit must still be safe.
-    if set_default or any(key in source for source in (inherited, env) for key in _HIP_CAP_KEYS):
+    if set_default or any(str(source.get(key, "")).strip() for source in (inherited, env) for key in _HIP_CAP_KEYS):
         cap = str(min(_RX7800XT_HEADLESS_CAP_MIB, min(caps, default=_RX7800XT_DISPLAY_CAP_MIB)))
         for key in _HIP_CAP_KEYS:
             env[key] = cap
@@ -5517,8 +5517,10 @@ def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dic
             env["CUDA_VISIBLE_DEVICES"] = str(dev)
     env.update({str(k): str(v) for k, v in own.items()})
     env.pop("STRATA_DRIVE_TEMP", None)
-    if own and _is_rx7800xt_linux_hip_active(cfg):
-        _limit_rx7800xt_vram(env, inherited, set_default=False)
+    if _is_rx7800xt_linux_hip_active(cfg):
+        env.pop("HSA_OVERRIDE_GFX_VERSION", None)
+        if own:
+            _limit_rx7800xt_vram(env, inherited, set_default=False)
     return env
 
 
@@ -11985,12 +11987,18 @@ def _load_tokenizer_files(tpath: Path, native_config: dict | None = None):
     import strata_tokenizer as ST
     vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
     tokens = [None] * len(vocab)
+    seen_ids: set[int] = set()
     for t, i in vocab.items():
+        if type(i) is not int or not (0 <= i < len(tokens)) or i in seen_ids:
+            raise ST.UnknownPreTokenizer(f"invalid vocab.json token id for {t!r}: {i!r}")
+        seen_ids.add(i)
         tokens[i] = t
     types = json.loads((tpath / "token_type.json").read_text(encoding="utf-8"))
     tcfg = {}
     try:                                                # the pack's pre-tokenizer name and special ids
-        tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
+        loaded_cfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
+        if isinstance(loaded_cfg, dict):
+            tcfg = loaded_cfg
     except (OSError, ValueError):
         pass
     pre = tcfg.get("pre")

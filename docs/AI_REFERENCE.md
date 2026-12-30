@@ -1,5 +1,7 @@
 # Strata reference for AI tools and automated readers
 
+> **Fork scope notice (`pengin0503/strata-RX7800XT`, 2026-12-30):** The release/installer facts below reflect **upstream `Niko1221/Strata` 0.2.24**, not this fork's active target. For this repository (`rx7800xt-opt`, Ubuntu 24.04.5 LTS ONLY, RX 7800 XT `gfx1101` `15872 MiB` headless + RTX 3060 `sm_86` 12 GB `--gpu2` 2-GPU hetero), follow [AGENTS.md](../AGENTS.md) and [NEXT_ACTION.md](NEXT_ACTION.md).
+
 Last reviewed: 7 November 2026 against the 0.2.24 release tree (app and Terminal 0.2.24; Control 0.1.72, engines 0.1.72).
 App, Control and engine versions differ; use the release notes and the installed component information. This page
 holds the technical context behind the short [README](../README.md). Use [AI_SETUP.md](AI_SETUP.md) to install Strata for a user,

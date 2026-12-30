@@ -9,7 +9,7 @@
 | 変更前後で速度とメモリを比べる | [同じ条件で測る](#compare)・[結果の読み方](#interpret) |
 | GPU に置くデータと CPU との転送を確認する | [1 枚と 2 枚の違い](#gpu-residency) |
 | 変更点を追う | [KV 書き込みと圧縮](#kv-dispatch)・[今回の検証範囲](#evidence)・[次の作業](NEXT_ACTION.md) |
-| 過去の実機データを調べる | [1 枚の測定記録](bench-results/kfd-history-vocabulary-20261225/README.md)・[2 枚の測定記録](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261226)・[棄却した実験](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) |
+| 過去の実機データを調べる | [1 枚の測定記録](bench-results/kfd-history-vocabulary-20261225/README.md)・[2 枚の測定記録 (2026-12-29 `RotG4:k5v4` + `65/35` LM-Head + `--gpu2` RTX 3060)](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261229)・[棄却した実験](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) |
 
 <a id="chat-reuse"></a>
 

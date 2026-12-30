@@ -1,4 +1,4 @@
-# RX 7800 XT (`gfx1101`) Rejected & Neutral Experiments — SSOT Do-Not-Repeat Ledger
+# RX 7800 XT (`gfx1101`) + RTX 3060 (`sm_86`) Rejected & Neutral Experiments — SSOT Do-Not-Repeat Ledger
 
 **Branch:** `rx7800xt-opt` | **Base HEAD:** `2db59111f`+ | **Updated:** 2026-12-29
 **Scope:** Canonical do-not-repeat ledger shared by Codex and AGY covering **W12–W22** and **Wave A–D** (plus pre-W12 critical traps from `docs/RX7800XT_MEASURED_LEDGER.md`).

@@ -82,7 +82,7 @@ struct Plamo3Config {
     NormOffsets norm_offsets = NormOffsets::prefolded_gguf();
 
     constexpr bool is_full_attn(int64_t layer_idx) const noexcept {
-        return swa_period > 0 && ((layer_idx + 1) % swa_period == 0);
+        return swa_period <= 0 || ((layer_idx + 1) % swa_period == 0);
     }
 
     constexpr int64_t count_full_layers() const noexcept {
@@ -183,8 +183,8 @@ inline double yarn_inv_freq(int64_t pair_idx, int64_t head_dim, const Plamo3Conf
         return (d * std::log(cfg.yarn_orig_ctx / (num_rotations * kTwoPi))) /
                (2.0 * std::log(cfg.rope_theta_global));
     };
-    double low = find_correction_dim(cfg.yarn_beta_fast);
-    double high = find_correction_dim(cfg.yarn_beta_slow);
+    double low = std::floor(find_correction_dim(cfg.yarn_beta_fast));
+    double high = std::ceil(find_correction_dim(cfg.yarn_beta_slow));
     if (low < 0.0) low = 0.0;
     if (high > d - 1.0) high = d - 1.0;
     const double denom = (high - low) == 0.0 ? 0.001 : (high - low);

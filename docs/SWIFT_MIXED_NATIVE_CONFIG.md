@@ -1,5 +1,7 @@
 # RX 7800 XT + RTX 3060: experimental native Swift config
 
+> **Active vs. Experimental Clarification (`rx7800xt-opt`, 2026-12-29):** Same-process Stage 1/2 CUDA `dlopen` offload on RTX 3060 (`libstrata_cuda_ple_sm86.so` + `libstrata_cuda_dflash2_sm86.so`, keeping `gfx1101` as primary HIP engine) is **active and verified** on Ubuntu 24.04.5 LTS. The two-process prefix/tail split documented below remains an optional experimental mode.
+
 This option splits **one native Swift IQ3_XXS model** across two devices on Linux.
 The RTX 3060 runs the prefix layers in a CUDA process. The RX 7800 XT remains
 the main engine in HIP and runs the tail, output head and sampling. The boundary

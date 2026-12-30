@@ -14,6 +14,7 @@ the byte layer is lossless.  It is asserted over a corpus chosen to hit the boun
 emoji (4-byte), combining marks, whitespace runs, and C0 control bytes.
 """
 from __future__ import annotations
+import math
 import sys
 if sys.platform == "win32":
     # CPython 3.12's WMI helper (_wmi, behind platform.system() / uname()) takes an access violation in a worker thread when WMI refuses the
@@ -1101,8 +1102,12 @@ class Plamo3Tokenizer:
                  special_ids: dict[str, int] | None = None):
         self.tokens = list(tokens)
         self.vocab_size = len(self.tokens)
-        self.scores = list(scores) if scores and len(scores) == self.vocab_size else [0.0] * self.vocab_size
-        self.token_types = list(token_types) if token_types and len(token_types) == self.vocab_size else [1] * self.vocab_size
+        if scores is not None and len(scores) != self.vocab_size:
+            raise ValueError(f"scores length ({len(scores)}) must match vocab_size ({self.vocab_size})")
+        if token_types is not None and len(token_types) != self.vocab_size:
+            raise ValueError(f"token_types length ({len(token_types)}) must match vocab_size ({self.vocab_size})")
+        self.scores = list(scores) if scores is not None else [0.0] * self.vocab_size
+        self.token_types = list(token_types) if token_types is not None else [1] * self.vocab_size
         self.special_ids: dict[str, int] = {}
         for k, v in (special_ids or {}).items():
             short = k.removeprefix("tokenizer.ggml.").removesuffix("_token_id")
@@ -1123,13 +1128,12 @@ class Plamo3Tokenizer:
         for idx, tok in enumerate(self.tokens):
             tt = self.token_types[idx]
             if len(tok) == 6 and tok.startswith("<0x") and tok.endswith(">"):
-                try:
-                    bval = int(tok[3:5], 16)
+                h = tok[3:5]
+                if all(c in "0123456789abcdefABCDEF" for c in h):
+                    bval = int(h, 16)
                     self._byte_ids[bval] = idx
                     self._token_bytes[idx] = bytes([bval])
                     continue
-                except ValueError:
-                    pass
             self._token_bytes[idx] = tok.encode("utf-8", errors="replace")
             if tt == 3 or (tok.startswith("<|plamo:") and tok.endswith("|>")):
                 self._control_map[tok] = idx
@@ -1140,7 +1144,10 @@ class Plamo3Tokenizer:
                 self._always_map[tok] = idx
                 continue
             if tok:
-                qscore = int(round(float(self.scores[idx]) * 10000.0))
+                raw_score = float(self.scores[idx])
+                if not math.isfinite(raw_score):
+                    raise ValueError(f"non-finite score at token id {idx}: {raw_score}")
+                qscore = int(round(raw_score * 10000.0))
                 # Duplicate spellings prefer the highest score, then the first ID.
                 prev = self._pieces.get(tok)
                 if prev is None or qscore > prev[1]:
@@ -1149,7 +1156,7 @@ class Plamo3Tokenizer:
 
         # Probe one candidate per distinct length, not every vocabulary entry
         # starting with a common character. Longer pieces win equal DP costs.
-        self._lengths = {ch: sorted(sizes, reverse=True) for ch, sizes in lengths.items()}
+        self._lengths = {ch: sorted(sizes) for ch, sizes in lengths.items()}
         self.control_tokens = list(self._control_map)
         self.special_tokens = {**self._always_map, **self._control_map}
         self.max_special_len = max(map(len, self.special_tokens), default=1)
@@ -1168,33 +1175,37 @@ class Plamo3Tokenizer:
         dp_cost = [10**18] * (n + 1)
         lookup = self._pieces.get
         dp_tok = [-1] * n
+        dp_len = [1] * n
         dp_cost[n] = 0
 
         for i in range(n - 1, -1, -1):
             ch = chunk[i]
             best_cost = 10**18
             best_tok = -1
+            best_size = 1
             for size in self._lengths.get(ch, ()):
                 end = i + size
                 if end > n:
-                    continue
+                    break
                 match = lookup(ch if size == 1 else chunk[i:end])
                 if match is not None:
                     tid, score = match
                     cand = dp_cost[end] - score
-                    if cand < best_cost:
+                    if cand < best_cost or (cand == best_cost and size > best_size):
                         best_cost = cand
                         best_tok = tid
+                        best_size = size
             if best_tok < 0:
                 best_cost = dp_cost[i + 1] - self._UNKNOWN_SCORE
             dp_cost[i] = best_cost
             dp_tok[i] = best_tok
+            dp_len[i] = best_size
 
         out: list[int] = []
         i = 0
         while i < n:
             tid = dp_tok[i]
-            nxt = i + (len(self.tokens[tid]) if tid >= 0 else 1)
+            nxt = i + dp_len[i]
             if tid >= 0:
                 out.append(tid)
             else:
@@ -1207,26 +1218,28 @@ class Plamo3Tokenizer:
         if not text:
             return []
         # Split around consecutive spaces (>=2) and repeated chars (>=4) matching PLaMo 3
-        parts: list[str] = []
+        ids: list[int] = []
+        def _emit_segment(seg: str) -> None:
+            if len(seg) < 4:
+                ids.extend(self._encode_chunk_dp(seg))
+                return
+            spos = 0
+            for rm in self._REPEAT_RE.finditer(seg):
+                if rm.start() > spos:
+                    ids.extend(self._encode_chunk_dp(seg[spos:rm.start()]))
+                ids.extend(self._encode_chunk_dp(rm.group(0)))
+                spos = rm.end()
+            if spos < len(seg):
+                ids.extend(self._encode_chunk_dp(seg[spos:]))
+
         pos = 0
         for m in self._SPACES_RE.finditer(text):
             if m.start() > pos:
-                parts.append(text[pos:m.start()])
-            parts.append(m.group(0))
+                _emit_segment(text[pos:m.start()])
+            _emit_segment(m.group(0))
             pos = m.end()
         if pos < len(text):
-            parts.append(text[pos:])
-
-        ids: list[int] = []
-        for seg in parts:
-            spos = 0
-            for m in self._REPEAT_RE.finditer(seg):
-                if m.start() > spos:
-                    ids.extend(self._encode_chunk_dp(seg[spos:m.start()]))
-                ids.extend(self._encode_chunk_dp(m.group(0)))
-                spos = m.end()
-            if spos < len(seg):
-                ids.extend(self._encode_chunk_dp(seg[spos:]))
+            _emit_segment(text[pos:])
         return ids
 
     def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:

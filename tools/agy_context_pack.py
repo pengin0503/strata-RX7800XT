@@ -98,15 +98,15 @@ OS_PROFILES: dict[str, OSProfile] = {
     ),
     "linux-headless": OSProfile(
         profile_id="linux-headless",
-        platform_label="Ubuntu 24.04.5 LTS (Headless)",
-        driver_stack="ROCm KFD native",
+        platform_label="Ubuntu 24.04.5 LTS (Headless, 2-GPU Hetero)",
+        driver_stack="ROCm KFD native + CUDA sm_86 (--gpu2, OCuLink Gen3 x4)",
         safe_cap_mib=15872,
         safe_cap_gib="15.50 GiB",
         env_safe_cap="STRATA_HIP_SAFE_CAP_MIB=15872",
         hip_graph="opt-in A/B",
         env_hip_graph="STRATA_HIP_GRAPH=opt-in A/B",
         safety_notes=(
-            "KFD native headless reference budget (~0.50 GiB reserve, 15872 MiB); retune only with measured safe headroom.",
+            "Ubuntu 24.04.5 LTS only. RX 7800 XT (gfx1101) headless 15872 MiB cap (iGPU display) + RTX 3060 12 GB (sm_86, --gpu2).",
             "STRATA_HIP_GRAPH is opt-in A/B only (default OFF, requires KLD gate).",
         ),
     ),
@@ -130,12 +130,16 @@ HARD_INVARIANTS: tuple[dict[str, str], ...] = (
         "rule": "Reference baseline 0; controlled experiments may vary it, adoption requires quality gates.",
     },
     {
-        "key": "Protected Evidence",
-        "rule": "All engine paths are editable; preserve historical benchmark, research and progress evidence. Inkling is frozen, not forbidden.",
+        "key": "2-GPU Hetero Topology",
+        "rule": "Active: RX 7800 XT 16 GB (gfx1101, 15872 MiB headless cap) + RTX 3060 12 GB (sm_86, OCuLink Gen3 x4, --gpu2). iGPU drives display.",
+    },
+    {
+        "key": "No Frozen Paths",
+        "rule": "Zero protected/frozen engine source paths. Preserve historical benchmark/research/progress evidence.",
     },
     {
         "key": "Adoption Gates",
-        "rule": "Experimental branches may replace implementations; adoption requires measured gains, KLD <= 0.006, Needle 3/3, stability and zero unintended spill.",
+        "rule": "Adoption requires measured gains, KLD <= 0.006, Needle 3/3, stability, 0 PCIe replays/rollovers, and zero unintended spill.",
     },
 )
 
@@ -496,7 +500,15 @@ def parse_next_action(repo_root: Path) -> dict[str, Any]:
     )
     next_action_queue = _extract_section_bullets(
         text,
-        ("next action queue", "priority optimization queue", "next actions", "action queue", "priority "),
+        (
+            "移植順",
+            "移植設計",
+            "next action queue",
+            "priority optimization queue",
+            "next actions",
+            "action queue",
+            "priority ",
+        ),
         limit=8,
     )
 
@@ -756,7 +768,7 @@ def render_compact_markdown(pack: dict[str, Any]) -> str:
 
     lines.extend(["", "## Hard Invariants"])
     for inv in pack["invariants"]:
-        lines.append(f"- **{inv['key']}**: {_truncate(inv['rule'], 100)}")
+        lines.append(f"- **{inv['key']}**: {_truncate(inv['rule'], 150)}")
 
     _append_bullet_section(
         lines, "Current Records", next_actions.get("current_records", []),

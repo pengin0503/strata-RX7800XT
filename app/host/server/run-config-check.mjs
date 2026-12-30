@@ -199,15 +199,15 @@ function validateRunConfig(text, opts) {
             add(w.level, w.code, w.key, w.params, w.message);
             if (w.params?.name) reportedEnv.add(w.params.name);
           }
-        } else if (profile && typeof value.GPU_MAX_HW_QUEUES === 'string') {
+        } else if (profile && typeof validEnv.GPU_MAX_HW_QUEUES === 'string') {
           // Queue overrides are discouraged on all platforms; Linux ROCm 10.2 allows HIP graphs.
-          const queue = { GPU_MAX_HW_QUEUES: value.GPU_MAX_HW_QUEUES };
+          const queue = { GPU_MAX_HW_QUEUES: validEnv.GPU_MAX_HW_QUEUES };
           for (const v of validateRuntimeEnvForProfile(profile, queue).violations) {
             add('warning', 'rx7800xt-hip-hw-queues', key, { name: v.key, value: show(v.value) }, v.reasonEn);
             reportedEnv.add(v.key);
           }
-        } else if (typeof value.GPU_MAX_HW_QUEUES === 'string' && value.GPU_MAX_HW_QUEUES.trim() !== '') {
-          add('warning', 'rx7800xt-hip-hw-queues', key, { name: 'GPU_MAX_HW_QUEUES', value: show(value.GPU_MAX_HW_QUEUES) },
+        } else if (typeof validEnv.GPU_MAX_HW_QUEUES === 'string' && validEnv.GPU_MAX_HW_QUEUES.trim() !== '') {
+          add('warning', 'rx7800xt-hip-hw-queues', key, { name: 'GPU_MAX_HW_QUEUES', value: show(validEnv.GPU_MAX_HW_QUEUES) },
               'GPU_MAX_HW_QUEUES is set; leave it unset to avoid 16K prefill regression and ROCm HIP queue hangs (TheRock #9306).');
           reportedEnv.add('GPU_MAX_HW_QUEUES');
         }

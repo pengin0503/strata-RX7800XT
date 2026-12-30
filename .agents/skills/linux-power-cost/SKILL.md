@@ -37,7 +37,7 @@ Any reading above these limits causes `tools/rocm_power_thermal_cost.py` to exit
    ```
 3. **Log Results with Strict OS Tagging**:
    Always tag measurements as `[Linux-ROCm10.2-headless]` (`15872 MiB`) or
-   `[Linux-ROCm10.2-display]` (`15360 MiB`) — never merge into `[Win11-WDDM-ROCm10.2]`.
+   `[Linux-ROCm10.2-display]` (`15360 MiB` fallback). For 2-GPU `--gpu2` runs, also log RTX 3060 (`sm_86`) power/VRAM via `nvidia-smi`.
 
 ## Guardrails
 

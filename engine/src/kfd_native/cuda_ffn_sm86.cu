@@ -386,15 +386,26 @@ template <bool RowMajor>
 __global__ void dequant_i8_to_f16_kernel(
     const int8_t* __restrict__ Xq, const float* __restrict__ Xs,
     uint16_t* __restrict__ Xf16, int M, int K) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int tot = M * K;
-    if (idx >= tot) return;
-    const int m   = idx / K;
-    const int k   = idx - m * K;
-    const int blk = k >> 5;
-    const size_t off = RowMajor ? static_cast<size_t>(idx >> 5) : static_cast<size_t>(blk) * M + m;
-    const float v = static_cast<float>(Xq[idx]) * Xs[off];
-    Xf16[idx] = __half_as_ushort(__float2half(v));
+    const int vec_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tot4 = (M * K) >> 2;
+    if (vec_idx >= tot4) return;
+    const int idx = vec_idx << 2;
+    size_t off;
+    if constexpr (RowMajor) {
+        off = static_cast<size_t>(vec_idx >> 3); // 8 char4s per 32-elem scale block
+    } else {
+        const int m   = idx / K;
+        const int blk = (idx - m * K) >> 5;
+        off = static_cast<size_t>(blk) * M + m;
+    }
+    const char4 q4 = *reinterpret_cast<const char4*>(Xq + idx);
+    const float s = __ldg(Xs + off);
+    const __half2 h0 = __floats2half2_rn(static_cast<float>(q4.x) * s, static_cast<float>(q4.y) * s);
+    const __half2 h1 = __floats2half2_rn(static_cast<float>(q4.z) * s, static_cast<float>(q4.w) * s);
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&h0);
+    out.y = *reinterpret_cast<const uint32_t*>(&h1);
+    *reinterpret_cast<uint2*>(Xf16 + idx) = out;
 }
 
 // ============================================================================
@@ -771,10 +782,9 @@ ffn_down_m1_q6k_kernel(
                     const float q1 = static_cast<float>(static_cast<int8_t>(codes >> 8));
                     const float q2 = static_cast<float>(static_cast<int8_t>(codes >> 16));
                     const float q3 = static_cast<float>(static_cast<int8_t>(codes >> 24));
-                    const float x0 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o0 + 0])));
-                    const float x1 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o0 + 1])));
-                    const float x2 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o1 + 0])));
-                    const float x3 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o1 + 1])));
+                    const float2 x01 = __half22float2(__ldg(reinterpret_cast<const __half2*>(&Xf16[base_k + o0])));
+                    const float2 x23 = __half22float2(__ldg(reinterpret_cast<const __half2*>(&Xf16[base_k + o1])));
+                    const float x0 = x01.x, x1 = x01.y, x2 = x23.x, x3 = x23.y;
                     acc = fmaf(ds * q0, x0, acc);
                     acc = fmaf(ds * q1, x1, acc);
                     acc = fmaf(ds * q2, x2, acc);
@@ -1517,10 +1527,9 @@ lm_head_m1_q6k_argmax_kernel(
                         const float q1 = static_cast<float>(static_cast<int8_t>(codes >> 8));
                         const float q2 = static_cast<float>(static_cast<int8_t>(codes >> 16));
                         const float q3 = static_cast<float>(static_cast<int8_t>(codes >> 24));
-                        const float x0 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o0 + 0])));
-                        const float x1 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o0 + 1])));
-                        const float x2 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o1 + 0])));
-                        const float x3 = __half2float(__ushort_as_half(__ldg(&Xf16[base_k + o1 + 1])));
+                        const float2 x01 = __half22float2(__ldg(reinterpret_cast<const __half2*>(&Xf16[base_k + o0])));
+                        const float2 x23 = __half22float2(__ldg(reinterpret_cast<const __half2*>(&Xf16[base_k + o1])));
+                        const float x0 = x01.x, x1 = x01.y, x2 = x23.x, x3 = x23.y;
                         acc = fmaf(ds * q0, x0, acc);
                         acc = fmaf(ds * q1, x1, acc);
                         acc = fmaf(ds * q2, x2, acc);
@@ -2162,13 +2171,13 @@ struct CudaFfnEngine::Impl {
         }
 
         if (!x_f16_ready) {
-            const int tot = M * H;
+            const int tot4 = (M * H) >> 2;
             const auto* scales = device_scales(slot, M);
             if (row_major) {
-                dequant_i8_to_f16_kernel<true><<<(tot + 255) / 256, 256, 0, st>>>(
+                dequant_i8_to_f16_kernel<true><<<(tot4 + 255) / 256, 256, 0, st>>>(
                     d_x_i8[slot], scales, d_x_f16[slot], M, H);
             } else {
-                dequant_i8_to_f16_kernel<false><<<(tot + 255) / 256, 256, 0, st>>>(
+                dequant_i8_to_f16_kernel<false><<<(tot4 + 255) / 256, 256, 0, st>>>(
                     d_x_i8[slot], scales, d_x_f16[slot], M, H);
             }
         }
@@ -2728,11 +2737,15 @@ bool CudaFfnEngine::run_layer_i8_pinned(uint32_t layer_idx, int32_t M, bool out_
     if (!d.initialized || layer_idx >= d.num_layers || M < 1 || M > d.max_batch) return false;
     const auto& lv = d.layers[layer_idx];
 
-    const size_t x_i8_b = static_cast<size_t>(M) * d.H * sizeof(int8_t);
-    const size_t x_sc_b = static_cast<size_t>(M) * (d.H >> 5) * sizeof(float);
-
-    if (cudaMemcpyAsync(d.d_x_i8[0], d.h_x_i8[0], x_i8_b, cudaMemcpyHostToDevice, d.stream_comp) != cudaSuccess) return false;
-    if (cudaMemcpyAsync(d.device_scales(0, M), pinned_x_sc(), x_sc_b, cudaMemcpyHostToDevice, d.stream_comp) != cudaSuccess) return false;
+    const I8RelayChunk chunk{M, d.H};
+    const size_t x_i8_b = chunk.elements();
+    const size_t x_sc_b = (x_i8_b >> 5) * sizeof(float);
+    if (M == d.max_batch) {
+        if (cudaMemcpyAsync(d.d_x_i8[0], d.h_x_i8[0], chunk.bytes(), cudaMemcpyHostToDevice, d.stream_comp) != cudaSuccess) return false;
+    } else {
+        if (cudaMemcpyAsync(d.d_x_i8[0], d.h_x_i8[0], x_i8_b, cudaMemcpyHostToDevice, d.stream_comp) != cudaSuccess) return false;
+        if (cudaMemcpyAsync(d.device_scales(0, M), pinned_x_sc(), x_sc_b, cudaMemcpyHostToDevice, d.stream_comp) != cudaSuccess) return false;
+    }
 
     d.launch_gu(lv, M, /*x_f16_ready=*/false, 0, d.stream_comp);
     d.launch_down(lv, M, 0, d.stream_comp, out_f16);
@@ -2841,13 +2854,15 @@ bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
         if (cudaStreamWaitEvent(d.stream_comp, d.ev_h2d_done[s], 0) != cudaSuccess) return false;
         d.launch_gu(lv, mc, /*x_f16_ready=*/false, s, d.stream_comp, keep_rows);
         // Gate/up only touches shared intermediates. Down is the first
-        // writer to this output slot, so wait for its previous DMA here.
-        if (ci >= 2 && cudaEventSynchronize(d.ev_d2h_done[s]) != cudaSuccess) return false;
+        // writer to this output slot; order it on the GPU stream without stalling the host.
+        if (ci >= 2 && cudaStreamWaitEvent(d.stream_comp, d.ev_d2h_done[s], 0) != cudaSuccess) return false;
         d.launch_down(lv, mc, s, d.stream_comp, out_f16);
         if (cudaEventRecord(d.ev_comp_done[s], d.stream_comp) != cudaSuccess) return false;
-        // Finish reading the pinned output before scheduling its overwrite.
-        // All chunks preceding the final one have exactly max_batch rows.
-        if (ci >= 2) copy_out(s, (ci - 2) * d.max_batch, d.max_batch);
+        // Wait for the previous D2H before reading/overwriting pinned h_y[s] (overlaps with launch_down).
+        if (ci >= 2) {
+            if (cudaEventSynchronize(d.ev_d2h_done[s]) != cudaSuccess) return false;
+            copy_out(s, (ci - 2) * d.max_batch, d.max_batch);
+        }
 
         // Stage 3: D2H on stream_d2h (overlapped with next chunk's Compute + H2D!)
         if (cudaStreamWaitEvent(d.stream_d2h, d.ev_comp_done[s], 0) != cudaSuccess) return false;

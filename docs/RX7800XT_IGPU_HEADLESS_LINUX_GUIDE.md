@@ -1,7 +1,7 @@
 # RX 7800 XT Headless Linux 運用ガイド（Ryzen 7 9700X iGPU 表示分離）
 
 > **対象環境**: AMD Ryzen 7 9700X (8C/16T Zen 5 CCD 4nm + 2-CU RDNA 2 iGPU 6nm IOD, 65W TDP / 88W PPT) + 32 GB DDR5-5600 + AMD Radeon RX 7800 XT (`gfx1101`, 16 GiB VRAM)  
-> **OS構成**: Windows 11（ゲーム + Strata） / Ubuntu 24.04.5 LTS（ROCm 10.2 LLM 最適化専用・Linux ゲームなし）  
+> **OS構成**: **Ubuntu 24.04.5 LTS 専用**（Linux-only · ROCm 10.2 KFD + RTX 3060 12 GB `sm_86` OCuLink Gen3 x4 `--gpu2` 2-GPU ヘテロ構成）  
 > **目的**: Ubuntu の 2D デスクトップ表示を 9700X 内蔵 iGPU (`gfx1036`) へ移管し、RX 7800 XT を完全 Headless 化することで、Strata の VRAM 予算を `15360 MiB` (`15.00 GiB`) から **`15872 MiB` (`15.50 GiB`, `+512 MiB`)** へ引き上げる。
 
 ## 1. 発熱・寿命の安全性（9700X iGPU 2D表示）

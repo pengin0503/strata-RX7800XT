@@ -861,7 +861,11 @@ void dense_release() {
 void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s) {
     if (!idx || !w.perm || !w.tile_e || !w.tile_j || !w.exp_start || !w.exp_cnt || !w.ntiles || P <= 0 || w.n_exp <= 0) return;
     const size_t smem = sizeof(int) * 2 * static_cast<size_t>(w.n_exp);
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+    if (smem > 32768u) return;
+#else
     if (smem > 65536u) return;
+#endif
     const int force = moe_env_tc_tn();
     const int avg = P / std::max(1, w.n_exp);
 #if defined(STRATA_USE_HIP)

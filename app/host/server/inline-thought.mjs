@@ -13,6 +13,7 @@
 const OPEN = '<think>';
 const CLOSE = '</think>';
 
+const asciiLower = s => s.replace(/[A-Z]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 32));
 const closeTag = /<\/think>/i;
 
 export function createInlineThought(onReasoning, onAnswer) {
@@ -37,7 +38,7 @@ export function createInlineThought(onReasoning, onAnswer) {
       emitReasoning(combined);
       return;
     }
-    const idx = combined.search(closeTag);
+    const idx = asciiLower(combined).indexOf(CLOSE);
     if (idx >= 0) {
       held = '';
       emitReasoning(combined.slice(0, idx));
@@ -46,7 +47,7 @@ export function createInlineThought(onReasoning, onAnswer) {
     }
     const start = combined.lastIndexOf('<');
     const suffix = combined.length - start < CLOSE.length ? combined.slice(start) : '';
-    held = suffix && CLOSE.startsWith(suffix.toLowerCase()) ? suffix : '';
+    held = suffix && CLOSE.startsWith(asciiLower(suffix)) ? suffix : '';
     emitReasoning(held ? combined.slice(0, start) : combined);
   }
 
@@ -56,7 +57,7 @@ export function createInlineThought(onReasoning, onAnswer) {
       if (mode === 'answer') { emitAnswer(text); return; }
       if (mode === 'think') { consumeThink(text); return; }
       const combined = held + text;
-      const prefix = combined.slice(0, OPEN.length).toLowerCase();
+      const prefix = asciiLower(combined.slice(0, OPEN.length));
       if (combined.length < OPEN.length && OPEN.startsWith(prefix)) {
         held = combined; // still might turn out to be a leading <think>
         return;

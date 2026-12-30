@@ -1,24 +1,24 @@
-# Strata RX 7800 XT
+# Strata RX 7800 XT + RTX 3060 (28 GB 2-GPU)
 
-**Radeon RX 7800 XTで生成AIモデルをローカル実行する、Ubuntu向けの推論エンジンです。** [Strata](https://github.com/Niko1221/Strata) をベースに、ネイティブGGUFの推論をRDNA 3向けに最適化しています。デスクトップアプリとCLIで使えます。
+**AMD Radeon RX 7800 XT（16 GB, `gfx1101`）+ NVIDIA RTX 3060（12 GB, `sm_86`, OCuLink Gen3 x4）の28 GB 異種2-GPUで生成AIモデルをローカル実行する、Ubuntu専用推論エンジンです。** [Strata](https://github.com/Niko1221/Strata) をベースに、ネイティブGGUF推論をRDNA 3 KFD Native＋CUDA `--gpu2` 異種リレー向けに最適化しています。デスクトップアプリとCLIで使えます。
 
-**Docs navigation:** [docs index](docs/README.md) · [next actions](docs/NEXT_ACTION.md) · [measured ledger](docs/RX7800XT_MEASURED_LEDGER.md) · [KFD guide](docs/KFD_RX7800XT.md)
+**Docs navigation:** [AGENTS.md](AGENTS.md) · [docs index](docs/README.md) · [next actions](docs/NEXT_ACTION.md) · [measured ledger](docs/RX7800XT_MEASURED_LEDGER.md) · [KFD 1-GPU](docs/KFD_RX7800XT.md) · [KFD 2-GPU relay](docs/KFD_2GPU_RELAY.md)
 
 | 使いたいモデル | 最初に読む手順 |
 | --- | --- |
-| Muse Glimmer 1.5 30B IQ3_S | [RX 7800 XT 1 枚でのネイティブ KFD ビルド、速度・VRAM の比較](docs/KFD_RX7800XT.md) |
-| Qwen4-35B-A3B Swift IQ3_XXS | [Swift GGUF と追加ファイルの準備](docs/SWIFT_Q4LITE_AB.md)・[実測と再現手順](docs/SWIFT_LONG_AB.md) |
+| Muse Glimmer 1.5 30B（1-GPU IQ3_S / 2-GPU Q4_K_M） | [KFD 1-GPU ビルド・比較](docs/KFD_RX7800XT.md) · [2-GPU `--gpu2` リレー](docs/KFD_2GPU_RELAY.md) |
+| Qwen4-35B-A3B Swift IQ3_XXS（28 GB 2-GPU 実機検証済） | [Swift GGUF と追加ファイルの準備](docs/SWIFT_Q4LITE_AB.md)・[実測と再現手順](docs/SWIFT_LONG_AB.md)・[2026-12-29 実測](docs/NEXT_ACTION.md#current-records) |
 
 ## 対応環境
 
 | 項目 | 検証した構成 |
 | --- | --- |
-| GPU | AMD Radeon RX 7800 XT（gfx1101、VRAM 16 GiB） |
-| OS・GPUランタイム | Ubuntu 24.04.5 LTS、ROCm 10.2 |
-| CPU・メモリ | Ryzen 7 9700X、DDR5-5600 32 GB |
-| モデル | Muse Glimmer 1.5 30B IQ3_S、Qwen4-35B-A3B Swift IQ3_XXS（ネイティブGGUF） |
+| GPU（28 GB 2-GPU） | **AMD Radeon RX 7800 XT（`gfx1101`、16 GB、Wave32、LDS ≤ 32,768 B、ROCm 10.2 / KFD Native）** + **NVIDIA RTX 3060（`sm_86`、12 GB、OCuLink Gen3 x4、`--gpu2` CUDA FFN/PLE/DFlash2/LM-Head 異種リレー）** |
+| OS・GPUランタイム | Ubuntu 24.04.5 LTS（Linux専用）、ROCm 10.2 / KFD Native + CUDA ClosedRM `595.112.07` |
+| CPU・メモリ | Ryzen 7 9700X（Zen 5 AVX-512、`gfx1036` iGPU 画面出力）、DDR5-5600 32 GB、OS swap 0 B、意図しない SSD spill 0 B |
+| モデル | Muse Glimmer 1.5 30B（IQ3_S / Q4_K_M）、Qwen4-35B-A3B Swift IQ3_XXS（ネイティブGGUF） |
 
-Windowsは対象外です。RTX 3060を含むLinux CUDAとCPUの経路もありますが、下の数値はRX 7800 XTのものです。VRAM予算はRX 7800 XTで画面を出す場合15,360 MiB、[iGPUで画面を出してRX 7800 XTを推論専用にする場合](docs/ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md)15,872 MiBです。
+Windows/WDDM・SYCL・Metal・非 `gfx1101` AMD アーキテクチャ・ポータブル x86・C++17 への互換性維持義務はありません。**稼働中の RTX 3060（`sm_86`）CUDA / `--gpu2` / 2-GPU 異種経路は常に保持・最適化します。** 画面出力は Ryzen 7 9700X iGPU（`gfx1036`）に固定しており、RX 7800 XT のヘッドレス VRAM 予算は **15,872 MiB** です（[iGPU 固定手順](docs/ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md)。旧 dGPU 画面出力時は 15,360 MiB）。
 
 ## 動かす
 
@@ -35,11 +35,19 @@ bash tools/ROCM-ENV-DOCTOR-LINUX.sh
 
 Mistral 5 Nano 95Bは、対応GGUFを読み込んだllama.cppを[デスクトップのカスタムモデルAPIに接続](docs/NEMOCHONK_DESKTOP.md)して試せます。ネイティブ対応は準備中です。
 
-## RTX 3060を追加する場合（実験的）
+## 28 GB 2-GPU 実機検証済レコード（2026-12-29、`rx7800xt-opt`）
 
-Glimmer の [RX 7800 XT と RTX 3060 の実機測定](docs/RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261226)は 2 枚構成の記録です。[Swift の混在 GPU 設定](docs/SWIFT_MIXED_NATIVE_CONFIG.md)は実機での速度が未検証です。
+RX 7800 XT（15,872 MiB ヘッドレス、`gfx1101`）+ RTX 3060（12 GB、`sm_86`、OCuLink Gen3 x4、`Rollovers=0`、`SWAP=(0,0)`）は **本番稼働・実機検証済** です。全詳細は [2026-12-29 測定台帳](docs/RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261229) と [next actions](docs/NEXT_ACTION.md#current-records) を参照してください。
 
-## RX 7800 XTの実測
+| 構成 | 主な実測値（2026-12-29） | 品質 / メモリ |
+| --- | --- | --- |
+| **Glimmer 2-GPU `Q4_K_M`（256K `compressed=1`）** | Decode **`104.59 tok/s`**、Prefill **`488.93 tok/s`**、`65/35` LM-Head `2.081 → 1.383 ms` (`-33.5%`、`-368.5 MiB` AMD VRAM) | Needle 3/3、16/16 exact Token IDs、`amd_vram 15,204.6 MiB` |
+| **Glimmer 1-GPU `IQ3_S`（`RotG4:k5v4`）** | Verify16 `132.30 → 67.90 ms/r` (`1.95×`)、Decode `54.46 → 102.22 tok/s` (`+87.7%`)、Prefill `332.37 → 426.33 tok/s` | Needle 3/3（11.1K）、16/16 exact Token IDs |
+| **Swift Stage 1（`libstrata_cuda_ple_sm86.so`）** | 8K Prefill PLE stall `151.4 / 223.4 → 3.5 ms` (`-97.7% / -98.4%`)、8K Prefill `2,661 / 2,574 → 2,766 tok/s`、TTFT `-266.9 ms` | 0 SSD reads、DDR5 RAM **`-9.70 GiB`**、100% bit-exact |
+| **Swift Stage 2（`libstrata_cuda_dflash2_sm86.so`）** | 1,024-tok C++23 code **`232.14 tok/s`**（HIP DF2、`1,440 MiB` 空き）/ **`219.76 tok/s`**（CUDA DF2、`2,088 MiB` 空き、1.92 ms/r Q8 / 1.61 ms/r Q4） | `KL = 0.000000 GOLD`、`SCR=0B`、`0 B` ptxas spills |
+| **Swift 64K FP16 / 128K INT8 2-GPU** | 64K: **`117.46 tok/s`** (PF `1,599.9`) / 128K: **`112.26 tok/s`** (PF `1,781.3`) | Bilingual Needle 3/3、`10,240/10,240` 常駐、`0.0 MB` decode file reads |
+
+## 旧 1-GPU 実測（参考アーカイブ、2026-12-17〜18）
 
 Glimmer は [1 枚構成の Tree16 による生成](docs/bench-results/kfd-history-vocabulary-20261225/README.md)と [8K 入力の処理](docs/RX7800XT_MEASURED_LEDGER.md#split-ffn)を参照してください。[最新の変更と検証範囲](docs/KFD_RX7800XT.md#evidence)は別にまとめています。
 

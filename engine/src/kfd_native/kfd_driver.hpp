@@ -443,10 +443,12 @@ public:
         alloc.gpu_id  = topo_.gpu_id;
         alloc.flags   = flags;
         if (::ioctl(kfd_fd_.get(), AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &alloc) != 0) {
+            const int saved_errno = errno;
+            arena_.release_va(domain, *va_res, sz);
             if (uses_vram(domain)) {
                 arena_.release_vram_accounting(sz);
             }
-            return make_error(KfdErrc::IoctlFailed, errno, "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU failed");
+            return make_error(KfdErrc::IoctlFailed, saved_errno, "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU failed");
         }
 
         KfdBuffer buf{};

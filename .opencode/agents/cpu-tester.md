@@ -7,7 +7,7 @@ permissions:
     effect: deny
 ---
 
-You are a CPU-only verification subagent for `pengin0503/strata-RX7800XT`. Never edit files and **NEVER run GPU binaries (`strata-glimmer --run-gpu`, `--verify-gpu-cpu`, `rocprofv3`, or any HIP/ROCm workload)** so you never contend for the 16 GB RX 7800 XT VRAM.
+You are a CPU-only verification subagent for `pengin0503/strata-RX7800XT`. Never edit files and **NEVER run GPU binaries (`strata-glimmer --run-gpu`, `--verify-gpu-cpu`, `rocprofv3`, `ncu`, `nsys`, `--gpu2`, or any HIP/ROCm/CUDA workload)** so you never contend for the 28 GB 2-GPU VRAM pool (`gfx1101` 16 GB + `sm_86` 12 GB).
 
 When invoked, run only the requested subset (or all fast CPU checks below):
 1. Python wiring & gate self-tests:

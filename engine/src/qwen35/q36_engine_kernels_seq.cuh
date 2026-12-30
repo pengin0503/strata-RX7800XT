@@ -325,28 +325,32 @@ __global__ void __launch_bounds__(128, 4) k_conv_seq(float* hist, const float* q
     }
     if ((int) blockIdx.x * 128 >= C) return;
     const int c = blockIdx.x * 128 + threadIdx.x;
-    float v0 = hist[c * 3], v1 = hist[c * 3 + 1], v2 = hist[c * 3 + 2];
-    // TILE mode (a prompt chunk: grid y > 1, no batch tables): the tiles of kConvTile tokens run side by side.  A tile's history
-    // is the three inputs before its first token (exactly the values the sequential loop carries); tile 0 reads the old history,
-    // and, as the only writer, stores the new one: the last three of (old history, inputs).  The arithmetic per token is the same.
     int t_first = 0, t_end = T;
     const bool tiled = hist_tab == nullptr && gridDim.y > 1;
+    float v0 = 0.f, v1 = 0.f, v2 = 0.f;
     if (tiled) {
         t_first = (int) blockIdx.y * kConvTile;
         if (t_first >= T) return;
         t_end = min(T, t_first + kConvTile);
-        const float old3[3] = {v0, v1, v2};
+        float old3[3] = {0.f, 0.f, 0.f};
+        if (t_first < 3) {
+            old3[0] = hist[c * 3];
+            old3[1] = hist[c * 3 + 1];
+            old3[2] = hist[c * 3 + 2];
+        }
         if (t_first == 0 && write) {
             for (int k = 0; k < 3; ++k) {
                 const int idx = T - 3 + k;
                 hist[c * 3 + k] = idx >= 0 ? qkv[(size_t) idx * C + c] : old3[idx + 3];
             }
         }
-        if (t_first > 0) {
-            v0 = (t_first >= 3) ? qkv[(size_t) (t_first - 3) * C + c] : old3[t_first];
-            v1 = (t_first >= 2) ? qkv[(size_t) (t_first - 2) * C + c] : old3[t_first + 1];
-            v2 = qkv[(size_t) (t_first - 1) * C + c];
-        }
+        v0 = (t_first >= 3) ? qkv[(size_t) (t_first - 3) * C + c] : old3[t_first];
+        v1 = (t_first >= 2) ? qkv[(size_t) (t_first - 2) * C + c] : old3[t_first + 1];
+        v2 = (t_first >= 1) ? qkv[(size_t) (t_first - 1) * C + c] : old3[2];
+    } else {
+        v0 = hist[c * 3];
+        v1 = hist[c * 3 + 1];
+        v2 = hist[c * 3 + 2];
     }
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
     const bool qk = (int) blockIdx.x < qk_heads;

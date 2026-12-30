@@ -1,6 +1,12 @@
-# Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
+# Next Action — RX 7800 XT (`gfx1101`) + RTX 3060 (`sm_86`) Linux Runbook
 
-[Single-GPU KFD guide (日本語)](KFD_RX7800XT.md) · [Swift build](#pre-flight-verification-commands-linux-strata) · [Hardware measurements](RX7800XT_MEASURED_LEDGER.md) · [Rejected experiments](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) · [History](#history)
+[Single-GPU KFD guide (日本語)](KFD_RX7800XT.md) · [2-GPU Relay](KFD_2GPU_RELAY.md) · [Swift build](#pre-flight-verification-commands-linux-strata) · [Hardware measurements](RX7800XT_MEASURED_LEDGER.md) · [Rejected experiments](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) · [History](#history)
+
+> **Active Machine & Status Snapshot (as of 2026-12-30, branch `rx7800xt-opt`):**
+> - **Host:** Ubuntu 24.04.5 LTS ONLY, Ryzen 7 9700X (Zen 5 AVX-512, iGPU `gfx1036` display — headless dGPU active; `0 B` swap `SWAP=(0,0)`).
+> - **Active 2-GPU (28 GB):** **RX 7800 XT 16 GB** (`gfx1101`, `15,872 MiB` headless cap; `15,697 MiB` verified budget on 2026-12-29) + **RTX 3060 12 GB** (`sm_86`, OCuLink Gen3 x4, `--gpu2`, `Rollovers=0`).
+> - **Completed through 2026-12-29 (do not re-queue):** Display cable moved to iGPU (headless active), DRM Writeback `+512 MiB` fix, CUDA Graph replay parity (`3d3d4f16b`), Design 1 (`RotG4:k5v4` coop Split-K), Design 2 (`65/35` vocab-parallel `Q6_K` LM-Head), Qwen4-35B-A3B Stage 1 (CUDA PLE `sm_86`) & Stage 2 (CUDA DFlash2 `sm_86`).
+> - **Read order:** Check `## Current records` below for active verified state; the two `移植順/移植設計` sections immediately following are **design-only / unmeasured on HW** unless marked otherwise.
 
 ## 本家 Strata v0.2.45・v0.2.46 の移植順（設計のみ）
 
@@ -49,9 +55,9 @@
     5. **Spill-Aware Optional `head_screen` Planner (`kfd_hetero_2gpu.hpp` + `strata_glimmer_kfd.cpp` + Lean 4 Section 8 theorems + `test_kfd_wave_abcd_ports` 32/32 PASS):** Admits 502 MiB 3-bit screen iff it adds zero extra NV FFN blocks; on `2-GPU Q4_K_M` (`~736 MiB` desktop EGL resident), drops `k=26/27 → k=22/24`, cutting Verify16 **`36.20 → 35.31 ms/r`** and PF512 8K **`521.3 → 480.2 ms/tile` (`1,066.3 tok/s`)**, 10K Prefill **`848.9 → 905.4 tok/s` (`-742 ms / +6.7%`)**.
     6. **Verified Remote 40-Commit Optimizations on Silicon:** Static kernargs in VRAM (`07a75b498`) cut `1-GPU IQ3_S` Draft **`4.83 → 4.58 ms/r` (`-5.2%`)** & Verify16 `39.39 → 39.20 ms/r` (later `38.94 ms/r`); RTX 3060 CUDA Graph (`3d3d4f16b`) passed byte-exact parity on `M=1/16/32` with `M=64 blk.36` compute `0.931 → 0.697 ms (-25%)` and E2E V16 `38.61 → 38.49 ms/r (min 38.20)`.
     7. **38.4K profile (`--kv-2bit --ctx 262144`)** — `qknorm+attn` across 52 layers took `68.91 ms` of `104.80 ms/r` (65.76%). [Confirm the active KV path](superpowers/specs/2026-12-28-glimmer-kv-and-serving-ports-design.md#route) before attributing time to RotG4.
-  - **Next-Session Priority Queue (Design Complete in [`RX7800XT_ROTG4_COOP_AND_LMHEAD_2GPU_DESIGN_2026_12_28.md`](research/RX7800XT_ROTG4_COOP_AND_LMHEAD_2GPU_DESIGN_2026_12_28.md)):**
-    1. **Design 1** — Establish separate FP16 and RotG4 baselines. Test four-row reuse on confirmed RotG4, then evaluate Split-K separately because it changes the reduction order.
-    2. **Design 2 (Pillar 2C — 70/30 Vocab-Parallel 202K `Q6_K` LM-Head, `ΔKLD=0`):** `V_amd=141,440 / V_nv=60,608`, `128 B` D2H merge, frees `-316 MiB` AMD VRAM (`k=22→20`), target `2-GPU Q4_K_M` Verify16 `~32.2 ms/r` & PF512 `~1,150 tok/s`.
+  - **Next-Session Priority Queue (2026-12-28 snapshot; Design 1 & 2 SUPERSEDED — COMPLETE & ADOPTED 2026-12-29; see [`RX7800XT_ROTG4_COOP_AND_LMHEAD_2GPU_DESIGN_2026_12_28.md`](research/RX7800XT_ROTG4_COOP_AND_LMHEAD_2GPU_DESIGN_2026_12_28.md)):**
+    1. **[DONE 2026-12-29 — see `Current records` above] Design 1** — Establish separate FP16 and RotG4 baselines. Test four-row reuse on confirmed RotG4, then evaluate Split-K separately because it changes the reduction order.
+    2. **[DONE 2026-12-29 as `65/35` — see `Current records` above] Design 2 (Pillar 2C — 70/30 Vocab-Parallel 202K `Q6_K` LM-Head, `ΔKLD=0`):** `V_amd=141,440 / V_nv=60,608`, `128 B` D2H merge, frees `-316 MiB` AMD VRAM (`k=22→20`), target `2-GPU Q4_K_M` Verify16 `~32.2 ms/r` & PF512 `~1,150 tok/s`.
     3. **Design 4 (User-Approved `sudo` Mutter iGPU Primary Rule):** Reclaim `720–1,170 MiB` Wayland desktop EGL VRAM currently resident on `0000:03:00.0` despite iGPU DP connection.
     4. **Design 3 (Citri v3 Wiring):** Calibrate & wire `select_verify_width` (PR #25) post-Design-1; probe `Q4_K_M` uniform scale ratio before deciding on `track9_q4k_strips16`.
 
@@ -74,8 +80,8 @@
   - **2-GPU `Q4_K_M` Verify16 (`k=19`):** **`36.51 → 33.60 ms/r`** (`-2.91 ms/r`, `min=33.29 ms/r`, `Argmax 16/16` exact, full-vocab KLD **`0.000400` GOLD**); **2K Prefill (`k=20`):** **`806.3 → 870.4 tok/s`** (`PF512 1,133.3 tok/s`, `Q6_K PF128` KLD **`0.000014` GOLD**); **14-prompt Fixed Decode:** **`125.80 → 143.00 tok/s` (`+13.68%`)** (even under ~1.2 GiB display load; `vram_ok=true` via live external VRAM cap guard).
   - **1-GPU `IQ3_S`:** Verify16 **`39.61 → 39.30 ms/r`**, DFlash-2 Draft **`4.867 → 4.709 ms/r` (`-3.3%`)**, Fixed Decode **`136.62 → 139.38 tok/s` (`+2.02%`)**, Needle `3/3`.
   - **Full 49-tensor `DFlash-2 Q8_0`** + `[WARN] [DF2 BASE-MODEL MISMATCH]` guard wired and verified (on-disk `Muse-Glimmer-30B-DFlash2-Q8_0.gguf` confirmed v1.0 `context_length=131072`; use v1.5 `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`).
-- **Immediate next actions:**
-  1. Replug display cable to Ryzen 7 9700X iGPU (`gfx1036`) to reclaim `~1.0–1.2 GiB` VRAM on RX 7800 XT so `2-GPU Q4_K_M + DFlash-2` auto-plans `k=22` instead of `k=30` (headless `15,872 MiB` full cap).
+- **Historical next actions (2026-12-27 snapshot — partially superseded by 2026-12-28/29 `Current records` above):**
+  1. **[DONE — headless active on 2026-12-29]** Replug display cable to Ryzen 7 9700X iGPU (`gfx1036`) to reclaim `~1.0–1.2 GiB` VRAM on RX 7800 XT so `2-GPU Q4_K_M + DFlash-2` auto-plans `k=22` instead of `k=30` (headless `15,872 MiB` full cap).
   2. With explicit user approval (`sudo`), A/B benchmark RTX 3060 power limits (`150 W → 100 / 110 / 120 W` via `sudo nvidia-smi -pl`) for optimal `tok/s` vs `tok/J` and JPY/1M tokens.
   3. Execute the 5-pillar 28 GB 2-GPU architecture roadmap saved in [`docs/research/RX7800XT_HETERO_2GPU_28GB_ARCHITECTURE_DESIGN_2026_12_27.md`](research/RX7800XT_HETERO_2GPU_28GB_ARCHITECTURE_DESIGN_2026_12_27.md): (Stage 1) validate `cudaGraphExec_t` replay, then implement per-layer `k[l]` & `Q6_K`-only symmetric INT8 MMA on `sm_86`, (Stage 2) Vocab-Parallel 202K LM-Head (`70/30` AMD/NV, `128 B` D2H, frees `+833 MiB` AMD VRAM), (Stage 3) Full DFlash-2 Drafter on RTX 3060 + Async Tap/Pipelined Speculation (hides `4.71 ms/r` Draft + frees `1.8–2.9 GiB` AMD VRAM), (Stage 4) Parallel `attn_gate` / Row-Split `O-proj` + DMA-only zero-`memcpy` stress probe, (Stage 5) Context-Parallel Split-KV Attention (`256K–1M` exact Online-Softmax), Prefill Micro-Batch Pipeline, and 28 GB high-precision models (`Q5_K_M/Q6_K`, `Qwen4-35B-A3B` 100% NV PLE).
   4. Execute the CLI / Desktop inference unification roadmap saved in [`docs/research/STRATA_UNIFIED_CLI_DESKTOP_INFERENCE_DESIGN_2026_12_28.md`](research/STRATA_UNIFIED_CLI_DESKTOP_INFERENCE_DESIGN_2026_12_28.md): (Phase 1) consolidate model registry & RX 7800 XT runtime env SSOT (`configs/model_registry.json`, `configs/rx7800xt_runtime_env.json`) across Python and Node.js, (Phase 2) unify CLI and Desktop launch/lifecycle & VRAM guard entry points, (Phase 3) converge onto a 1-hop C++ native OpenAI-compatible HTTP/SSE server and retire redundant Python/Node inference wrappers.

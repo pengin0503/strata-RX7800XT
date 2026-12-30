@@ -370,14 +370,16 @@ export function createCoreApiRoutes(ctx) {
       catch (err) { return error(res, 400, err?.message ?? 'Failed to start Muse Glimmer.'); }
     }],
     ['POST /api/glimmer/register', async (req, res) => {
-      const { managedPid } = await readJsonObject(req);
-      try { return json(res, 200, await glimmerLauncher.register(managedPid)); }
-      catch (err) { return error(res, 409, err.message); }
+      try {
+        const { managedPid } = await readJsonObject(req);
+        return json(res, 200, await glimmerLauncher.register(managedPid));
+      } catch (err) { return error(res, 409, err?.message ?? 'Glimmer register failed.'); }
     }],
     ['POST /api/glimmer/cancel', async (req, res) => {
-      const { id } = await readJsonObject(req);
-      try { return json(res, 200, await glimmerLauncher.cancel(id)); }
-      catch (err) { return error(res, 409, err.message); }
+      try {
+        const { id } = await readJsonObject(req);
+        return json(res, 200, await glimmerLauncher.cancel(id));
+      } catch (err) { return error(res, 409, err?.message ?? 'Glimmer cancel failed.'); }
     }],
     ['POST /api/glimmer/stop', async (_req, res) => {
       try { return json(res, 200, await glimmerLauncher.stop()); }
@@ -386,6 +388,8 @@ export function createCoreApiRoutes(ctx) {
     ['POST /api/glimmer/lora', async (req, res) => {
       try {
         const body = await readJsonObject(req);
+        if (body.index === '' || body.index === null || body.scale === '' || body.scale === null)
+          return error(res, 400, 'LoRA index and scale must be numeric.');
         const index = Number(body.index ?? 0);
         const scale = Number(body.scale ?? 1.0);
         if (!Number.isInteger(index) || index < 0) return error(res, 400, 'LoRA index must be a non-negative integer.');
@@ -615,7 +619,9 @@ export function createCoreApiRoutes(ctx) {
     }],
     ['POST /api/media/models/check-fit', async (req, res) => {
       if (!mediaIntegration?.enabled) return error(res, 404, 'Media integration is disabled.');
-      return json(res, 200, mediaIntegration.checkFit(await readJsonObject(req)));
+      const body = await readJsonObject(req);
+      const { swapBytes: _ignoreSwap, diskFreeMib: _ignoreDisk, ...safeBody } = body ?? {};
+      return json(res, 200, mediaIntegration.checkFit(safeBody));
     }],
     ['POST /api/media/download-state', async (req, res) => {
       if (!mediaIntegration?.enabled) return error(res, 404, 'Media integration is disabled.');
@@ -956,8 +962,12 @@ export function createCoreApiRoutes(ctx) {
     if (method === 'DELETE' && path.startsWith('/api/memory/')) {
       const decodedMem = safeDecodeURIComponent(path.slice('/api/memory/'.length));
       if (!decodedMem.ok || !decodedMem.value) return error(res, 400, 'Invalid memory id.');
-      const out = cognitiveMemoryStore.forget({ id: decodedMem.value });
-      return json(res, 200, out);
+      try {
+        const out = cognitiveMemoryStore.forget({ id: decodedMem.value });
+        return json(res, 200, out);
+      } catch (err) {
+        return error(res, 400, err?.message ?? 'Failed to forget memory.');
+      }
     }
 
     if (method === 'DELETE' && path.startsWith('/api/model-providers/')) {
@@ -988,7 +998,8 @@ export function createCoreApiRoutes(ctx) {
       const mediaMatch = MEDIA_JOB_CANCEL_RE.exec(path);
       if (mediaMatch) {
         if (!mediaIntegration?.enabled) return error(res, 404, 'Media integration is disabled.');
-        return json(res, 200, mediaIntegration.cancel(mediaMatch[1]));
+        const cancelled = mediaIntegration.cancel(mediaMatch[1]);
+        return json(res, cancelled.ok ? 200 : 409, cancelled);
       }
     }
 

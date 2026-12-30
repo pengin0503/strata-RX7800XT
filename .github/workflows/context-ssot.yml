@@ -1,0 +1,72 @@
+name: Context SSOT Guard
+
+# Fast (~10s) hardware-free check ensuring AGENTS.md, CLAUDE.md, GEMINI.md,
+# opencode.json, .agents/rules, .agents/skills, core docs, and agy_context_pack.py
+# stay mutually consistent with zero stale contradictions or broken relative links.
+
+on:
+  push:
+    branches: [rx7800xt-opt]
+    paths:
+      - .github/workflows/context-ssot.yml
+      - AGENTS.md
+      - CLAUDE.md
+      - GEMINI.md
+      - README.md
+      - README-RX7800XT.md
+      - SUMMARY.md
+      - PROGRESS.md
+      - opencode.json
+      - .agents/**
+      - .opencode/**
+      - docs/**
+      - tools/check_context_ssot.py
+      - tools/agy_context_pack.py
+      - tools/agy_session_logger.py
+      - repo/PROGRESS.md
+      - repo/repo/PROGRESS.md
+  pull_request:
+    branches: [rx7800xt-opt]
+    paths:
+      - .github/workflows/context-ssot.yml
+      - AGENTS.md
+      - CLAUDE.md
+      - GEMINI.md
+      - README.md
+      - README-RX7800XT.md
+      - SUMMARY.md
+      - PROGRESS.md
+      - opencode.json
+      - .agents/**
+      - .opencode/**
+      - docs/**
+      - tools/check_context_ssot.py
+      - tools/agy_context_pack.py
+      - tools/agy_session_logger.py
+      - repo/PROGRESS.md
+      - repo/repo/PROGRESS.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: context-ssot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  context-ssot:
+    name: Context SSOT Integrity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run SSOT drift guard
+        run: python3 tools/check_context_ssot.py
+      - name: Verify context-pack & session-logger syntax
+        run: python3 -m py_compile tools/check_context_ssot.py tools/agy_context_pack.py tools/agy_session_logger.py

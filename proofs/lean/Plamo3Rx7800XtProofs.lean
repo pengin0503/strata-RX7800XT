@@ -31,13 +31,7 @@ theorem count_full_plus_sliding (period nLayers : Nat) :
   | zero => rfl
   | succ n ih =>
     unfold countFullAttn countSlidingAttn
-    cases h : isFullAttn period n with
-    | false =>
-      simp only [h]
-      omega
-    | true =>
-      simp only [h]
-      omega
+    cases isFullAttn period n <;> simp <;> omega
 
 theorem plamo3_is_full_attn_iff (layer : Nat) :
     isFullAttn plamo3SwaPeriod layer = true ↔ (layer + 1) % 8 = 0 := by

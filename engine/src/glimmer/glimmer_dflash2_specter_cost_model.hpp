@@ -164,8 +164,9 @@ struct SpecterCostModel {
     if (drafted <= 0 || drafted > kMaxDraftDepth) return;
     const int32_t vlen = drafted + 1;
     const float hit = std::isfinite(cur_hit_rate) ? std::clamp(cur_hit_rate, 0.0f, 1.0f) : ema_hit;
-    const bool shock = (std::fabs(hit - ema_hit) > 0.10f) || (hit < 0.58f);
-    if (shock) {
+    const bool sudden_shift = (std::fabs(hit - ema_hit) > 0.10f);
+    const bool shock = sudden_shift || (hit < 0.58f);
+    if (sudden_shift && steps_since_probe >= kRequiredWinStreak) {
       cold_shock = true;
     }
     ema_hit = 0.85f * ema_hit + 0.15f * hit;

@@ -240,6 +240,7 @@ export function forbiddenPresentEnvKeys() {
 export function backendEnvironment(baseEnv) {
   const env = { ...baseEnv };
   for (const rule of FORBIDDEN_PRESENT_ALL_OS_VARS) delete env[rule.key];
+  for (const rule of FORBIDDEN_TRUTHY_ALL_OS_FLAGS) env[rule.key] = '0';
   return env;
 }
 

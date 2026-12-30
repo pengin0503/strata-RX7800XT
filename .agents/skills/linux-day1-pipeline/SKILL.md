@@ -10,7 +10,7 @@ Use this skill when bringing up a fresh Ubuntu 24.04.5 LTS + apt ROCm 10.2 sessi
 ## Prerequisites & Hard Invariants
 
 - **Default Repository Path**: `~/Strata` on the current task branch based on `rx7800xt-opt`.
-- **OS Profile**: `[Linux-ROCm10.2-headless]` (`STRATA_HIP_SAFE_CAP_MIB=15872`, `15.50 GiB`). Fallback `[Linux-ROCm10.2-display]` (`15360`) only if monitor is attached to the RX 7800 XT.
+- **OS Profile**: `[Linux-ROCm10.2-headless]` (`STRATA_HIP_SAFE_CAP_MIB=15872`, `15.50 GiB`) + active RTX 3060 12 GB (`sm_86`, OCuLink Gen3 x4, `--gpu2`, `28 GB` combined). Fallback `[Linux-ROCm10.2-display]` (`15360`) only if monitor is attached to the RX 7800 XT.
 - **0-SSD Host Memory**: `vm.swappiness=0`, `SwapTotal=0`, 2 MiB HugePages, `memlock unlimited`, `STRATA_DRIVE_TEMP` UNSET.
 - **Precision reference settings**: `STRATA_HC_Q8=0`, `STRATA_KV_FP8=0`.
 
@@ -45,7 +45,7 @@ python3 tools/agy_priority_pipeline_runner.py \
 
 ### 3. Persist Verified Results into Ledger & `PROGRESS.md`
 
-After inspecting the KLD (`<= 0.006`), Needle (`3/3`), `0-SSD`, and `31 JPY/kWh` telemetry outputs:
+After inspecting the KLD (`<= 0.005` target / `<= 0.006` hard cap), Needle (`3/3`), `0-SSD`, and `31 JPY/kWh` telemetry outputs:
 
 ```bash
 python3 tools/agy_session_logger.py --os-profile "[Linux-ROCm10.2-headless]" --summary "Day-1 Priority 1-5 run"

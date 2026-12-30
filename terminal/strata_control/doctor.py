@@ -559,13 +559,24 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
         components[-1]["build_metadata"] = "unavailable"
 
     tokenizer = _location(cfg["tokenizer"], cfg, config_path, active_engine_dir=active_engine_dir)
+    tok_cfg_path = tokenizer / "tokenizer.json"
+    tok_cfg_invalid = False
     try:
-        token_config = json.loads((tokenizer / "tokenizer.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        token_config = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(token_config, dict):
+            tok_cfg_invalid = True
+            token_config = {}
+    except OSError:
         token_config = {}
-    scored = isinstance(token_config, dict) and token_config.get("model") in ("plamo2", "plamo3")
-    for child in ("vocab.json", "scores.json" if scored else "merges.txt", "token_type.json"):
-        components.append(_item(f"tokenizer/{child}", tokenizer / child, "file"))
+    except ValueError:
+        tok_cfg_invalid = True
+        token_config = {}
+    if tok_cfg_invalid:
+        components.append({"name": "tokenizer/tokenizer.json", "path": str(tok_cfg_path), "status": "invalid"})
+    else:
+        scored = token_config.get("model") in ("plamo2", "plamo3")
+        for child in ("vocab.json", "scores.json" if scored else "merges.txt", "token_type.json"):
+            components.append(_item(f"tokenizer/{child}", tokenizer / child, "file"))
 
     args = cfg.get("args") or []
     for index, arg in enumerate(args):

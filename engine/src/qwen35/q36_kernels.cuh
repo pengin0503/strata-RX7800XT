@@ -55,7 +55,12 @@ template <int O>
 __device__ __forceinline__ void wargmax_step(float& best, int& expert) {
     const float other = wshfl_xor_f32<O>(best);
     const int other_id = wshfl_xor_i32<O>(expert);
-    if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+    const bool best_nan = (best != best);
+    const bool other_nan = (other != other);
+    if (!other_nan && (best_nan || other > best || (other == best && other_id < expert))) {
+        best = other;
+        expert = other_id;
+    }
 }
 __device__ __forceinline__ void wargmax(float& best, int& expert) {
     ::strata::core::wave32_reduce_argmax_f32(best, expert);
@@ -217,13 +222,10 @@ __global__ void __launch_bounds__(1024, 1) k_sh_gu(const uint8_t* __restrict__ w
             u[c][warp] = ru[c];
         }
     __syncthreads();
-    if (warp == 0 && (int) (blockIdx.x << 5) + 32 <= n_out) {
-#pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            const float gi = g[c][lane];
-            const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), u[c][lane]);
-            q8_store(hq + (size_t) c * (n_out >> 5), (blockIdx.x << 5) + lane, xi, lane);
-        }
+    if (warp < NC && (int) (blockIdx.x << 5) + 32 <= n_out) {
+        const float gi = g[warp][lane];
+        const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), u[warp][lane]);
+        q8_store(hq + (size_t) warp * (n_out >> 5), (blockIdx.x << 5) + lane, xi, lane);
     }
 }
 
@@ -241,17 +243,18 @@ __global__ void __launch_bounds__(256, 4) k_add_rms_q(float* x, const float* y, 
         xr[i] = v;
         s += v * v;
     }
-    sh[threadIdx.x] = s;
+    const float ws = wsum(s);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = ws;
     __syncthreads();
-    for (int o = 128; o > 0; o >>= 1) {
-        if ((int) threadIdx.x < o) sh[threadIdx.x] += sh[threadIdx.x + o];
-        __syncthreads();
-    }
-    const float r = rsqrtf(sh[0] / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += 256) {
-        const float hv = __fmul_rn(__fmul_rn(xr[i], r), w[i]);   // no FMA with the quantizer's sums: the old h was stored first
-        hr[i] = hv;
-        q8_store(qr, i, ((volatile float*) hr)[i], threadIdx.x & 31);   // the stored value, as the standalone quantizer reads it
+    float tot = 0.f;
+#pragma unroll
+    for (int wk = 0; wk < 8; ++wk) tot += sh[wk];
+    const float r = rsqrtf(tot / (float) n + eps);
+    const int n_pad = (n + 31) & ~31;
+    for (int i = threadIdx.x; i < n_pad; i += 256) {
+        const float hv = (i < n) ? __fmul_rn(__fmul_rn(xr[i], r), w[i]) : 0.f;
+        if (i < n) hr[i] = hv;
+        q8_store(qr, i, hv, threadIdx.x & 31);
     }
 }
 
@@ -350,7 +353,10 @@ __global__ void __launch_bounds__(64, 4) k_group_small(const int32_t* ids, int n
                               unsigned long long blob, unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
                               int32_t* ent_dst, int32_t* ent_tok) {
     __shared__ alignas(16) int sid[64];
-    if (n_ent < 0 || n_ent > 64 || K_ <= 0 || n_expert <= 0) return;
+    if (n_ent < 0 || n_ent > 64 || K_ <= 0 || n_expert <= 0) {
+        if (threadIdx.x == 0) { grp_start[0] = 0; *n_groups = 0; }
+        return;
+    }
     group_small_body<HY>(ids, n_ent, n_expert, K_, threadIdx.x, slot_of, blobs, blob, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, sid);
 }
 
@@ -383,11 +389,12 @@ __global__ void __launch_bounds__(256, 2) k_route_group(const float* __restrict_
             values[i] = fexp_fm(values[i] - maximum);
             sum += values[i];
         }
-        const float reciprocal = frcp_fm(wsum(sum));
+        const float sum_all = wsum(sum);
+        const float reciprocal = (sum_all > 0.0f && isfinite(sum_all)) ? frcp_fm(sum_all) : 0.0f;
 #pragma unroll
         for (int i = 0; i < V; ++i) {
             values[i] *= reciprocal;
-            if (__isnanf(values[i])) values[i] = -FLT_MAX;
+            if (__isnanf(values[i])) values[i] = 0.0f;
         }
         float selected = 0.0f, selected_sum = 0.0f;
         for (int rank = 0; rank < K; ++rank) {
@@ -402,9 +409,9 @@ __global__ void __launch_bounds__(256, 2) k_route_group(const float* __restrict_
                 values[expert >> 5] = -INFINITY;
                 ids[(size_t) tk * K + rank] = expert;
                 sids[tk * K + rank] = expert;
-                selected_sum += best;
+                selected_sum += isfinite(best) ? best : 0.0f;
             }
-            if (rank == lane) selected = best;
+            if (rank == lane) selected = isfinite(best) ? best : 0.0f;
         }
         selected_sum = max(wsum(selected_sum), 6.103515625e-5f);
         const float inverse_selected_sum = frcp_fm(selected_sum);

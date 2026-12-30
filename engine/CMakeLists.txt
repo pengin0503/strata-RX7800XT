@@ -71,7 +71,7 @@ else()
 endif()
 
 # Opt-in Zen 5 host codegen, host ThinLTO, and sccache (strictly default-OFF so portable builds stay untouched)
-option(STRATA_HOST_ZEN5 "Opt-in: tune host C/C++ codegen for AMD Zen 5 (Ryzen 7 9700X, native 512-bit AVX-512)" ON)
+option(STRATA_HOST_ZEN5 "Tune host C/C++ codegen for AMD Zen 5 (Ryzen 7 9700X, native 512-bit AVX-512)" ON)
 if(STRATA_HOST_ZEN5)
   if(STRATA_PORTABLE OR STRATA_ISA_FLOOR)
     message(FATAL_ERROR "STRATA_HOST_ZEN5 is incompatible with STRATA_PORTABLE and STRATA_ISA_FLOOR")
@@ -1360,6 +1360,16 @@ endif()
 option(STRATA_BUILD_GLIMMER_KFD "Build pure C++23 native KFD/PM4/SDMA runtime for RX 7800 XT (zero HIP/ROCr)" ON)
 if(STRATA_BUILD_GLIMMER_KFD AND UNIX AND NOT APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kfd_native/CMakeLists.txt")
   add_subdirectory(src/kfd_native)
+endif()
+
+option(STRATA_BUILD_NEMOCHONK "Opt-in: build NemoChonk engine (src/nemochonk)" OFF)
+if(STRATA_BUILD_NEMOCHONK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/CMakeLists.txt")
+  add_subdirectory(src/nemochonk)
+endif()
+
+option(STRATA_BUILD_PLAMO3 "Opt-in: build PLaMo-3 engine (src/plamo3)" OFF)
+if(STRATA_BUILD_PLAMO3 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/plamo3/CMakeLists.txt")
+  add_subdirectory(src/plamo3)
 endif()
 
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Local pre-commit guard: runs tools/check_context_ssot.py whenever any
+# agent entrypoint, rule, skill, core doc, or context tool is staged.
+STAGED="$(git diff --cached --name-only --diff-filter=ACMRD || true)"
+if [[ -z "${STAGED}" ]]; then
+  exit 0
+fi
+
+if echo "${STAGED}" | grep -Eq '^(AGENTS\.md|CLAUDE\.md|GEMINI\.md|README.*\.md|SUMMARY\.md|PROGRESS\.md|opencode\.json|\.agents/|\.opencode/|docs/|tools/check_context_ssot\.py|tools/agy_context_pack\.py|tools/agy_session_logger\.py|repo/.*PROGRESS\.md)'; then
+  echo "[pre-commit] Running Context SSOT drift guard..."
+  python3 tools/check_context_ssot.py
+fi

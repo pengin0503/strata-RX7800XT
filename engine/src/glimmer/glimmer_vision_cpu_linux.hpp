@@ -54,7 +54,11 @@ inline void rms_norm_inplace_no_weight(float* x, int n, float eps = kPerceptionE
   for (int i = 0; i < n; ++i) ss += static_cast<double>(x[i]) * static_cast<double>(x[i]);
   const float safe_eps = (std::isfinite(eps) && eps > 1e-12f) ? eps : 1e-12f;
   const float denom = static_cast<float>(ss / static_cast<double>(n)) + safe_eps;
-  const float inv = (std::isfinite(denom) && denom > 0.0f) ? (1.0f / std::sqrt(denom)) : 0.0f;
+  if (!std::isfinite(denom) || denom <= 0.0f) {
+    for (int i = 0; i < n; ++i) x[i] = 0.0f;
+    return;
+  }
+  const float inv = 1.0f / std::sqrt(denom);
   for (int i = 0; i < n; ++i) x[i] *= inv;
 }
 

@@ -91,15 +91,14 @@ __device__ __forceinline__ void load_s8f_lane(const uint8_t* sbp, int g, int idx
 }
 
 __device__ __forceinline__ float dot8_s8(uint2 w, const float4& xa, const float4& xb) {
-    float s = 0.0f;
-    s += static_cast<float>(static_cast<int8_t>(w.x & 0xFFu)) * xa.x;
-    s += static_cast<float>(static_cast<int8_t>((w.x >> 8) & 0xFFu)) * xa.y;
-    s += static_cast<float>(static_cast<int8_t>((w.x >> 16) & 0xFFu)) * xa.z;
-    s += static_cast<float>(static_cast<int8_t>((w.x >> 24) & 0xFFu)) * xa.w;
-    s += static_cast<float>(static_cast<int8_t>(w.y & 0xFFu)) * xb.x;
-    s += static_cast<float>(static_cast<int8_t>((w.y >> 8) & 0xFFu)) * xb.y;
-    s += static_cast<float>(static_cast<int8_t>((w.y >> 16) & 0xFFu)) * xb.z;
-    s += static_cast<float>(static_cast<int8_t>((w.y >> 24) & 0xFFu)) * xb.w;
+    float s = static_cast<float>(static_cast<int8_t>(w.x)) * xa.x;
+    s = fmaf(static_cast<float>(static_cast<int8_t>(w.x >> 8)),  xa.y, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>(w.x >> 16)), xa.z, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>(w.x >> 24)), xa.w, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>(w.y)),       xb.x, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>(w.y >> 8)),  xb.y, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>(w.y >> 16)), xb.z, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>(w.y >> 24)), xb.w, s);
     return s;
 }
 
@@ -535,10 +534,6 @@ void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* o
 
 void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s, int nt_hip_opt) {
     if (N <= 0 || rows <= 0 || K <= 0 || !q || !ep || !x || !out) return;
-#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
-    const bool w9_split_env = strata::kernels::swift_w9_split_gate_up_mmvq::env_enabled();
-    (void) w9_split_env;
-#endif
     dispatch_s8<false>(q, ep, rows, K, x, N, out, out_stride, s, nt_hip_opt);
 }
 

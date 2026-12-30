@@ -4,8 +4,9 @@ import { basename, extname, join } from 'node:path';
 import { inspectGgufSet } from './local-models.mjs';
 
 function describe(input, inspected) {
+  const inputExt = extname(input).toLowerCase();
   const path = realpathSync(input);
-  const ext = extname(path).toLowerCase();
+  const ext = inputExt === '.gguf' ? '.gguf' : extname(path).toLowerCase();
   if (ext !== '.gguf') {
     if (!['.mix', '.mix1', '.strata'].includes(ext)) return null;
     const stat = statSync(path);
@@ -14,26 +15,42 @@ function describe(input, inspected) {
   }
   const { file, arch, bytes, count, quant, files } = inspectGgufSet(path);
   if (inspected) for (const shard of files) inspected.add(shard.path);
+  const archNorm = String(arch ?? '').toLowerCase();
+  const isGlimmerArch = archNorm === 'muse-glimmer' || archNorm === 'muse_glimmer' || archNorm === 'museglimmer';
+  const isSwift = isSwiftTrunk({ file, arch, count, quant, bytes });
+  const engine = isSwift ? 'swift' : isGlimmerArch && count === 1 ? 'glimmer' : 'llama';
+  const engineWarning = isGlimmerArch && count > 1
+    ? 'Split Muse Glimmer GGUF requires single-file pack for the native Glimmer engine.'
+    : /plamo[-_]?3/.test(archNorm)
+      ? 'PLaMo-3 uses the dedicated PLaMo-3 engine / pack.'
+      : (archNorm === 'qwen4exp' && !isSwift)
+        ? 'This Qwen4 GGUF does not match the pinned Swift trunk profile.'
+        : undefined;
   return {
     path: file, name: basename(file), architecture: arch, sizeBytes: bytes, shards: count, quant,
-    engine: isSwiftTrunk({ file, arch, count, quant, bytes }) ? 'swift' : arch === 'muse-glimmer' && count === 1 ? 'glimmer' : 'llama',
+    engine, ...(engineWarning ? { engineWarning } : {}),
   };
 }
 
 export function desktopModels(items) {
   const models = new Map();
   const inspected = new Set();
+  const rank = e => ({ glimmer: 0, swift: 1, native: 2, llama: 3 }[e] ?? 4);
   for (const item of items) {
-    if (item.kind !== 'model' || inspected.has(item.path) || models.has(item.path)) continue;
+    if (item.kind !== 'model') continue;
+    let realPath = item.path;
+    try { realPath = realpathSync(item.path); } catch { /* handled in describe */ }
+    if (inspected.has(realPath) || models.has(realPath)) continue;
     try {
       const model = describe(item.path, inspected);
       if (model) models.set(model.path, model);
+      else inspected.add(realPath);
     } catch {
-      // Stale entries and incomplete sets must not break discovery of other models.
+      // Memoize failed candidates so duplicate entries are not re-inspected.
+      inspected.add(realPath);
     }
   }
-  return [...models.values()].sort((a, b) =>
-    Number(b.engine === 'glimmer') - Number(a.engine === 'glimmer') || a.name.localeCompare(b.name));
+  return [...models.values()].sort((a, b) => rank(a.engine) - rank(b.engine) || a.name.localeCompare(b.name));
 }
 
 export async function previewDesktopModel(path, nativePreview) {

@@ -78,7 +78,7 @@ Log all headless results exclusively under the `[Linux-ROCm10.2-headless]` tag i
 | :--- | :--- | ---: |
 | `[Linux-ROCm10.2-headless]` | Ubuntu 24.04.5 LTS (9700X iGPU display, headless `gfx1101`) | `15872 MiB` |
 | `[Linux-ROCm10.2-display]` | Ubuntu 24.04.5 LTS (`gfx1101` driving display) | `15360 MiB` |
-| `[Win11-WDDM-ROCm10.2]` | Windows 11 WDDM (`gfx1101` driving display) | `14848 MiB` |
+| `[Linux-ROCm10.2-headless]` + `--gpu2` | Ubuntu 24.04.5 LTS (`gfx1101` headless + RTX 3060 12 GB `sm_86` OCuLink Gen3 x4) | `15872 MiB` + `12 GB` (`28 GB` total) |
 
 ### 6. Consult the Headless Guide for Hardware/BIOS/Thermal Details
 

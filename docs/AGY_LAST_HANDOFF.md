@@ -15,10 +15,10 @@
   - `8a26eeadd test(kfd): check RTX FP16 outputs against CPU-rounded FP32 projections`
   - `2cbf47592 perf(sm86): unpack four Q6_K weights together and bound register use`
 
-## OS Profile
+## OS Profile (2026-12-27 snapshot — regenerate via `python3 tools/agy_context_pack.py --write-handoff` on target HW)
 - **Profile ID**: `linux-headless` (simulated: `False`)
-- **Platform**: Ubuntu 24.04.5 LTS (Headless) (ROCm KFD native)
-- **Safe VRAM Cap**: `STRATA_HIP_SAFE_CAP_MIB=15872` (15.50 GiB)
+- **Platform**: Ubuntu 24.04.5 LTS (Headless, Ryzen 7 9700X iGPU display) — **RX 7800 XT (`gfx1101`, 16 GB, ROCm 10.2 KFD native) + RTX 3060 (`sm_86`, 12 GB, OCuLink Gen3 x4, `--gpu2` active 2-GPU hetero)** = 28 GB 2-GPU.
+- **Safe VRAM Cap**: `STRATA_HIP_SAFE_CAP_MIB=15872` (15.50 GiB, RX 7800 XT headless cap)
 - **HIP Graph Policy**: `STRATA_HIP_GRAPH=opt-in A/B`
 - **Note**: KFD native headless reference budget (~0.50 GiB reserve, 15872 MiB); retune only with measured safe headroom.
 - **Note**: STRATA_HIP_GRAPH is opt-in A/B only (default OFF, requires KLD gate).
@@ -33,14 +33,14 @@
 - **GPU_MAX_HW_QUEUES**: Must remain UNSET (do not export or override in launch scripts).
 - **STRATA_HC_Q8=0**: Reference baseline 0; controlled experiments may vary it, adoption requires quality gates.
 - **STRATA_KV_FP8=0**: Reference baseline 0; controlled experiments may vary it, adoption requires quality gates.
-- **Protected Evidence**: All engine paths are editable; preserve historical benchmark, research and progress evidence. Inkling is frozen, not forbidden.
+- **Protected Evidence**: No engine source paths are protected or frozen; all engine paths are editable. Preserve historical evidence (`docs/bench-results/`, `docs/history/`, `docs/research/`, `PROGRESS.md`).
 - **Adoption Gates**: Experimental branches may replace implementations; adoption requires measured gains, KLD <= 0.006, Needle 3/3, stability and zero unintended spill.
 
 ## Current Records / Next Action Queue / Historical Failures — superseded pointer
 
 This 2026-12-27 handoff copied the active records, next action queue and historical failures verbatim into this page. Those bodies are now superseded by the single-source canonical pages (untouched):
 
-- **Current records & next action queue**: [NEXT_ACTION.md](NEXT_ACTION.md) (now includes 2026-12-28 records and the active queue).
+- **Current records & next action queue**: [NEXT_ACTION.md](NEXT_ACTION.md) (includes 2026-12-28/29 real-HW verified 2-GPU records, Glimmer ports 01–47, and 2026-12-30 Strata v0.2.45–46 port order).
 - **Measured results & rejected experiments**: [RX7800XT_MEASURED_LEDGER.md](RX7800XT_MEASURED_LEDGER.md) and [RX7800XT_REJECTED_EXPERIMENTS_SSOT.md](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md).
 - **2026-12-27 measurement entry**: [measured ledger §hetero-2gpu-20261227](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261227) and [Glimmer desktop/dual-GPU verification](bench-results/kfd-desktop-prefill-20261227/README.md).
 

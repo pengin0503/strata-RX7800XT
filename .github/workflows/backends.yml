@@ -16,6 +16,7 @@ on:
       - terminal/setup.py
       - tools/packaging/build_hip_linux.sh
   pull_request:
+    branches: [rx7800xt-opt]
     paths:
       - .github/workflows/backends.yml
       - engine/CMakeLists.txt

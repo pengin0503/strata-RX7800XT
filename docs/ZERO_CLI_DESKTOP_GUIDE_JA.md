@@ -1,5 +1,7 @@
 # 🖱️ Strata RX 7800 XT ゼロCLI デスクトップ導入ガイド（Ubuntu 24.04）
 
+> **対象実機（Ubuntu 24.04.5 LTS 専用）:** Ryzen 7 9700X（iGPU `gfx1036` 画面出力）+ RX 7800 XT（16 GB / `gfx1101` / headless `15,872 MiB` 上限）+ 2-GPU 時は RTX 3060（12 GB / `sm_86` / OCuLink Gen3 x4 / `--gpu2`、合計 28 GB VRAM）+ 32 GB DDR5-5600。詳細は [`AGENTS.md`](../AGENTS.md) を参照してください。
+
 **もうターミナルを開く必要はありません！**  
 アイコンをダブルクリックするだけで、パッチ適用・環境構築・TTM 85% 安全上限設定・アプリ起動まですべて画面の案内に沿って完了できます。
 

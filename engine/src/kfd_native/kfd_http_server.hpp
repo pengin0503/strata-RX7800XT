@@ -639,11 +639,14 @@ public:
 
         sockaddr_in peer{};
         socklen_t plen = sizeof(peer);
-        const int cfd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &plen);
+        const int cfd = ::accept4(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &plen, SOCK_CLOEXEC);
         if (cfd < 0) return false;
+        struct FdCloser {
+            int fd;
+            ~FdCloser() { if (fd >= 0) ::close(fd); }
+        } closer{cfd};
 
         handle_client(cfd, cb);
-        ::close(cfd);
         return true;
     }
 

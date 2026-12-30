@@ -9,8 +9,8 @@
 | 項目 | 推奨環境 |
 |---|---|
 | OS | **Ubuntu 24.04 LTS**（Linux 専用） |
-| GPU / ドライバ | AMD Radeon RX 7800 XT（16 GB VRAM / `gfx1101`）+ **ROCm 10.2**（`/opt/rocm`） |
-| システムメモリ | 32 GB 以上（**48 GB 以上推奨** / TTM ピン留め上限の **85%** 以内で運用） |
+| GPU / ドライバ | AMD Radeon RX 7800 XT（16 GB VRAM / `gfx1101`, 9700X iGPU 表示時 `15,872 MiB` headless）+ **ROCm 10.2**（`/opt/rocm`） / 2-GPU 構成時は + **NVIDIA RTX 3060（12 GB / `sm_86` / OCuLink Gen3 x4 / `--gpu2`, 合計 28 GB）** |
+| システムメモリ | **32 GB DDR5-5600**（実機構成・`0 B` swap / TTM ピン留め安全上限内で運用） |
 | ストレージ | NVMe SSD（Qwen4 の PLE ダイレクト読み込みに推奨） |
 | ツール | `node`, `python3`, `cargo`, `rustc`, `pkg-config`, WebKitGTK 4.1 |
 

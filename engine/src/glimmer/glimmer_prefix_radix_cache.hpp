@@ -366,7 +366,8 @@ class RadixPrefixCache {
     while (curr != 0U && curr != kInvalidNode && curr < nodes_.size()) {
       Node& n = nodes_[curr];
       if (!n.alive) break;
-      if (n.ref_count > 0U) --n.ref_count;
+      if (n.ref_count == 0U) return false;
+      --n.ref_count;
       sync_lru_membership(curr);
       curr = n.parent;
     }

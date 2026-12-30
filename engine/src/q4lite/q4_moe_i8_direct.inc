@@ -29,7 +29,7 @@ __device__ __forceinline__ iu8frag_t dir_frag(const uint4* v, int j) {
 }
 
 template <int NQ, int NS>
-__global__ void __launch_bounds__(128) k_i8_dir(const int8_t* __restrict__ qp, const float* __restrict__ ep, int rows, int K, int N, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2,
+__global__ void __launch_bounds__(128, NQ <= 2 ? 4 : 2) k_i8_dir(const int8_t* __restrict__ qp, const float* __restrict__ ep, int rows, int K, int N, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2,
                                                 const float* __restrict__ xs, float* __restrict__ out, int out_stride, size_t zstride) {
 #if defined(__GFX11__) || defined(__GFX12__)
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;

@@ -304,14 +304,25 @@ def build_rx7800xt_vision_env(
 ) -> Tuple[Dict[str, str], Tuple[str, ...]]:
     """Build sanitized RX 7800 XT environment enforcing 0-SSD and precision invariants."""
     safe_cap_mib = get_safe_cap_mib(os_profile)
+    _DROP_KEYS = {"STRATA_DRIVE_TEMP", "HSA_OVERRIDE_GFX_VERSION", "GPU_MAX_HW_QUEUES"}
+    _CAP_KEYS = ("STRATA_VRAM_CAP_MIB", "STRATA_HIP_SAFE_CAP_MIB", "STRATA_SAFE_HIP_CAP_MIB")
     env: Dict[str, str] = (
-        {str(k): str(v) for k, v in base_env.items() if k != "STRATA_DRIVE_TEMP"}
+        {str(k): str(v) for k, v in base_env.items() if str(k) not in _DROP_KEYS}
         if base_env
         else {}
     )
+    caps = [safe_cap_mib]
+    for ck in _CAP_KEYS:
+        raw_c = env.get(ck, "").strip()
+        if raw_c.isdigit():
+            val_c = int(raw_c)
+            if 0 < val_c <= 1048576:
+                caps.append(val_c)
+    final_cap = str(min(caps))
     env["STRATA_HC_Q8"] = "0"
     env["STRATA_KV_FP8"] = "0"
-    env["STRATA_HIP_SAFE_CAP_MIB"] = str(safe_cap_mib)
+    for ck in _CAP_KEYS:
+        env[ck] = final_cap
     env["STRATA_VISION_VRAM_MARGIN_MIB"] = str(VISION_VRAM_SAFETY_MARGIN_MIB)
     env["STRATA_VISION_DYNAMIC"] = "1" if dynamic_enabled else "0"
 

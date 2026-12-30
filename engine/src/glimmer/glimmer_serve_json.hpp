@@ -31,6 +31,8 @@ inline void append_utf8_codepoint(std::string& out, uint32_t cp) {
   } else if (cp <= 0x7FFu) {
     out.push_back(static_cast<char>(0xC0u | ((cp >> 6u) & 0x1Fu)));
     out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  } else if (cp >= 0xD800u && cp <= 0xDFFFu) {
+    return;
   } else if (cp <= 0xFFFFu) {
     out.push_back(static_cast<char>(0xE0u | ((cp >> 12u) & 0x0Fu)));
     out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));

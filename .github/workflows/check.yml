@@ -29,9 +29,8 @@ on:
       - tools/docker/**
       - app/host/**
       - app/desktop/**
-      - engine/metal/**
-      - engine/sycl/**
   pull_request:
+    branches: [rx7800xt-opt]
     paths:
       - .github/workflows/check.yml
       - tools/check
@@ -54,8 +53,6 @@ on:
       - tools/docker/**
       - app/host/**
       - app/desktop/**
-      - engine/metal/**
-      - engine/sycl/**
   workflow_dispatch:
 
 permissions:

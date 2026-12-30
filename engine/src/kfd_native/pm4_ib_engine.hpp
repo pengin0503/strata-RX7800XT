@@ -300,6 +300,9 @@ public:
 
         std::atomic_thread_fence(std::memory_order_release);
         *wptr_mem   = put_dw;
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_sfence();
+#endif
         *doorbell64 = put_dw;
     }
 
@@ -345,6 +348,9 @@ public:
 
         std::atomic_thread_fence(std::memory_order_release);
         *wptr_mem   = put_dw;
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_sfence();
+#endif
         *doorbell64 = put_dw;
         return true;
     }
@@ -384,6 +390,9 @@ public:
 
         std::atomic_thread_fence(std::memory_order_release);
         *wptr_mem   = put_dw;
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_sfence();
+#endif
         *doorbell64 = put_dw;
     }
 };

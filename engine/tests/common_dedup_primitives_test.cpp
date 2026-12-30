@@ -1191,7 +1191,7 @@ void test_gguf_wire() {
     }
     {
         // Null file handle produces dedicated error message
-        GgufCursor cur(nullptr, 16ull);
+        GgufCursor cur(static_cast<std::FILE*>(nullptr), 16ull);
         std::string err;
         assert(!cur.skip_bytes(1ull, &err));
         assert(err.find("null") != std::string::npos);

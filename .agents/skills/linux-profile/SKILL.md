@@ -15,8 +15,8 @@ rocminfo | grep -E "Name:|Marketing Name:"   # Expect gfx1101 / AMD Radeon RX 78
 swapon --show                                 # Must be empty (strict 0-SSD invariant)
 ```
 
-- Keep OS profiles strictly separated: never mix Linux ROCm numbers into Win11 WDDM tables.
-- Linux VRAM ceiling: **`15360 MiB`** (15.00 GiB, display-attached) or **`15872 MiB`** (15.50 GiB, headless compute).
+- Active target is **Ubuntu 24.04.5 LTS Linux-only** (`gfx1101` headless + RTX 3060 12 GB `sm_86` `--gpu2` 2-GPU hetero; profile RTX 3060 side via `nvidia-smi`/`nsys`).
+- Linux VRAM ceiling: **`15872 MiB`** (`15.50 GiB`, active headless default with 9700X iGPU display) or `15360 MiB` (`15.00 GiB`, display-attached fallback).
 - Runtime invariants: `STRATA_HC_Q8=0`, `STRATA_KV_FP8=0`, `STRATA_DRIVE_TEMP` unset.
 
 ## 1. Kernel Hotspot Breakdown (`rocprofv3`)
@@ -129,7 +129,7 @@ awk '{printf "VRAM: %d MiB\n", $1/1048576}' "$CARD/mem_info_vram_used"
 
 - **PPT**: ~`212 W` target envelope; flag sustained throttling.
 - **Voltage**: ~`1050 mV` cap.
-- **VRAM**: must stay within `15360 MiB` (display-attached) or `15872 MiB` (headless).
+- **VRAM**: must stay within `15872 MiB` (active headless default; `15360 MiB` display-attached fallback) on RX 7800 XT, and within `12 GB` safe headroom on RTX 3060 (`sm_86`) for `--gpu2` runs.
 - **Thermals**: monitor `temp2_input` (junction) for clock droop under sustained decode/prefill.
 
 ## 4. Power-Efficiency & JPY Cost Report (`31 JPY/kWh`)

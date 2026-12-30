@@ -5,10 +5,10 @@ AGENTS.md is authoritative. This protocol applies to any coding agent.
 ## Experiment loop
 
 1. Select a measured bottleneck, or label the hypothesis unmeasured. Record baseline commit, model and quantization hashes, prompt, context, sampling/speculation settings, driver, clocks and memory placement.
-2. Identify the limiting resource and estimate the attainable end-to-end improvement. Prioritize eliminating work, bypassing runtime overhead (e.g. direct `/dev/kfd` + PM4 + SDMA), changing data layout, fusion, scheduling, quantization, and CPU/GPU partitioning before micro-tuning.
+2. Identify the limiting resource and estimate the attainable end-to-end improvement across both **RX 7800 XT (`gfx1101`, 16 GB, `15,872 MiB` headless)** and **RTX 3060 (`sm_86`, 12 GB, OCuLink Gen3 x4, `--gpu2` 2-GPU hetero partitioning)**. Prioritize eliminating work, bypassing runtime overhead (e.g. direct `/dev/kfd` + PM4 + SDMA), changing data layout, fusion, scheduling, quantization, and CPU/2-GPU partitioning before micro-tuning.
 3. Implement directly without keeping compatibility shims, legacy fallbacks, or default-OFF crutches. Git commits serve as rollback.
 4. Compare same-host baseline and candidate, alternating order where practical. Measure accepted decode tokens/s, prefill tokens/s, latency, peak RAM/VRAM, intentional SSD I/O and unintended spill.
-5. Apply `KLD <= 0.006`, Needle `3/3`, stability, and zero unintended spill gates. Adopt winning changes directly and delete superseded slow paths.
+5. Apply `ΔKLD <= 0.005` (hard cap `0.006`), Needle `3/3`, stability, and `0 B` swap / zero unintended spill gates. Adopt winning changes directly and delete superseded slow paths.
 6. Record the result in the measured ledger and update `docs/NEXT_ACTION.md` with the next highest-value experiment.
 
 ## Quality improvement experiments

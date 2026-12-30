@@ -1,5 +1,7 @@
 # Set up Strata for a user
 
+> **Fork scope notice (`pengin0503/strata-RX7800XT`, 2026-12-30):** This document covers **upstream `Niko1221/Strata` 0.2.24** release installation only. For working in this Ubuntu 24.04.5 LTS 2-GPU fork (`rx7800xt-opt`, RX 7800 XT `gfx1101` + RTX 3060 `sm_86` `--gpu2`), use [AGENTS.md](../AGENTS.md), [NEXT_ACTION.md](NEXT_ACTION.md), and [KFD_2GPU_RELAY.md](KFD_2GPU_RELAY.md) instead.
+
 Use this guide when a user asks an AI agent to install Strata (version 0.2.24). There are two release routes. Pick
 one; do not start from a source checkout.
 

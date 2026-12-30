@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Structured zero-history experiment logger for Strata RX 7800 XT benchmarking.
+"""Structured zero-history experiment logger for Strata RX 7800 XT (gfx1101) + RTX 3060 (sm_86) 2-GPU benchmarking.
 
 Records benchmark and optimization outcomes into an append-only JSONL log and
 emits a ready-to-paste Markdown ledger row for `docs/RX7800XT_MEASURED_LEDGER.md`,
@@ -100,6 +100,9 @@ class ExperimentRecord:
     swap_bytes: int
     allow_cross_os_cap: bool
     notes: str | None
+    gpu_topology: str = "2gpu-hetero"
+    gpu2_peak_vram_mib: float | None = None
+    pcie_replays: int | None = None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)

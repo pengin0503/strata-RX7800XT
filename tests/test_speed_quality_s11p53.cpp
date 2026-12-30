@@ -119,28 +119,29 @@ void test_adaptive_tree_specter_cost_model_wiring() {
   AdaptiveControllerConfig cfg_default{};
   assert(!cfg_default.enable_specter_cost_model);
   AdaptiveTreeTopologyController ctrl_default(cfg_default);
-  assert(ctrl_default.choose_specter_depth() == 0);
   const TopologyDecision dec_off = ctrl_default.evaluate(1.2f, 20.0f, 22.0f);
   assert(dec_off.specter_recommended_depth == 0);
+  assert(ctrl_default.specter_cost_model().obs[2] == 0U);
+
+  // Direct SpecterCostModel warmup sweep covers depths 1 -> 2 -> 3 and reset.
+  strata::glimmer::specter_cost::SpecterCostModel model{};
+  assert(model.choose_depth(3) == 1);
+  model.update(1, 1, 0.5f, 17.0f, 0.90f);
+  assert(model.choose_depth(3) == 2);
+  model.update(2, 2, 1.0f, 19.0f, 0.90f);
+  assert(model.choose_depth(3) == 3);
+  model.update(3, 3, 1.5f, 21.0f, 0.90f);
+  model = strata::glimmer::specter_cost::SpecterCostModel{};
+  assert(model.choose_depth(3) == 1);
 
   AdaptiveControllerConfig cfg_on{};
   cfg_on.enable_specter_cost_model = true;
   cfg_on.specter_max_depth = 3;
   AdaptiveTreeTopologyController ctrl_on(cfg_on);
-  // Warmup sweep covers depths 1 -> 2 -> 3
-  const int32_t d1 = ctrl_on.choose_specter_depth();
-  assert(d1 == 1);
-  ctrl_on.update_specter_cost(1, 1, 0.5f, 17.0f, 0.90f);
-  const int32_t d2 = ctrl_on.choose_specter_depth();
-  assert(d2 == 2);
-  ctrl_on.update_specter_cost(2, 2, 1.0f, 19.0f, 0.90f);
-  const int32_t d3 = ctrl_on.choose_specter_depth();
-  assert(d3 == 3);
-  ctrl_on.update_specter_cost(3, 3, 1.5f, 21.0f, 0.90f);
   const TopologyDecision dec_on = ctrl_on.evaluate(0.8f, 18.0f, 21.0f);
   assert(dec_on.specter_recommended_depth >= 1 && dec_on.specter_recommended_depth <= 3);
   ctrl_on.reset();
-  assert(ctrl_on.choose_specter_depth() == 1);
+  assert(ctrl_on.specter_cost_model().obs[2] == 0U);
 }
 
 void test_sse_wait_window_uint64_max_termination() {

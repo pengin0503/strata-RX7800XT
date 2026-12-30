@@ -12,7 +12,7 @@ Use this skill when profiling Ubuntu 24.04.5 LTS + apt ROCm 10.2 runs to locate 
 - **OS Profile**: Ubuntu 24.04.5 LTS + apt ROCm 10.2 (`amdrocm10.2-gfx1101`, `amdrocm-core-sdk10.2-gfx1101`).
 - **VRAM Cap**: `STRATA_HIP_SAFE_CAP_MIB=15872` (`15.50 GiB`, headless with Ryzen 7 9700X iGPU display) or `15360` (`15.00 GiB`, dGPU display). Never apply the Windows WDDM cap (`14848`) as a Linux target.
 - **Zero unintended spill & precision baselines**: `STRATA_DRIVE_TEMP` UNSET, `STRATA_HC_Q8=0`, `STRATA_KV_FP8=0`.
-- **Scope**: All engine paths may be rewritten; Inkling is frozen, not prohibited. Preserve historical evidence in `docs/bench-results/`.
+- **Scope**: All engine paths may be rewritten (**zero protected or frozen paths**), including active RX 7800 XT (`gfx1101`) + RTX 3060 (`sm_86`, `--gpu2`) 2-GPU hetero paths. Preserve historical evidence in `docs/bench-results/`.
 
 ## Step-by-Step Workflow
 
@@ -40,7 +40,7 @@ Reuse Strata's existing cross-platform `tools/*.py` suite (originally built on W
 - **40-Layer Verify Window Breakdown**: `python3 tools/rocm_verify_window_profiler.py`
 - **VRAM / RAM Packing**: `python3 tools/vram_planner_rx7800xt.py` and `python3 tools/universal_rx7800xt_packer.py`
 - **Power / Thermal / `31 JPY/kWh` Cost**: `python3 tools/rocm_power_thermal_cost.py`
-- **Dual-OS A/B Comparison**: `python3 tools/linux_vs_win11_ab_reporter.py`
+- **Historical Win11 Archive Comparison (optional)**: `python3 tools/linux_vs_win11_ab_reporter.py`
 
 ### 3. Screen Every Candidate Against Confirmed Dead Ends
 
@@ -58,7 +58,7 @@ Treat NO-GO as evidence against an unchanged experiment, not a permanent veto. R
 - **0-SSD spill verification**: `bash tools/ZERO-SPILL-AUDIT-LINUX.sh`
 - **10-minute sustained thermal/tok/s stability**: `bash tools/BENCH-SUSTAINED-10M-RX7800XT-LINUX.sh`
 - **20-turn multi-turn KV reuse**: `bash tools/BENCH-MULTITURN-20T-LINUX.sh`
-- **KLD & Needle Parity Gate**: `python3 tools/agy_kld_regression_guard.py` (`ΔKLD <= 0.006`, Needle `3/3`, `0-SSD`)
+- **KLD & Needle Parity Gate**: `python3 tools/agy_kld_regression_guard.py` (`ΔKLD <= 0.005` target / `0.006` hard cap, Needle `3/3`, `0-SSD`)
 
 ### 5. Persist Findings
 

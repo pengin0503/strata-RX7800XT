@@ -2,7 +2,9 @@
 
 **New here? Start with [Install Strata](INSTALL.md).** Download the one installer for your system (Windows, Linux or Mac), or install the Terminal with one line. Both use released engine packages. This documentation is for version 0.2.24.
 
-## RX 7800 XT branch (`rx7800xt-opt`)
+## RX 7800 XT + RTX 3060 2-GPU branch (`rx7800xt-opt`)
+
+> **Authoritative SSOT:** Read [`AGENTS.md`](../AGENTS.md) first (Ubuntu 24.04.5 LTS ONLY · RX 7800 XT 16 GB `gfx1101` headless `15,872 MiB` + RTX 3060 12 GB `sm_86` OCuLink Gen3 x4 `--gpu2` = 28 GB 2-GPU hetero · `ΔKLD <= 0.005` / hard cap `0.006` · zero frozen engine paths).
 
 ### Getting started
 - [Repository README and headline measurements](../README.md)

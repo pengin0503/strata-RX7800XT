@@ -3,7 +3,7 @@ name: linux-longctx
 description: >
   Run Priority 5 long-context 96K, 192K, and 256K VRAM-Fast + Needle-in-a-Haystack 3/3
   verification on Ubuntu 24.04.5 LTS headless RX 7800 XT (15872 MiB) with /proc/vmstat
-  0-SSD swap guard, KLD regression gate (<= 0.006), and Win11 2026-12-07 A/B comparison.
+  0-SSD swap guard, KLD regression gate (<= 0.005 target / <= 0.006 hard cap), and 2-GPU RX 7800 XT + RTX 3060 256K Needle 3/3 verification.
   長文コンテキスト（96K/192K/256K）、ニードル3/3、VRAM-Fast、0-SSD検証、KLD品質ゲートに使用。
 ---
 
@@ -41,6 +41,6 @@ headless RX 7800 XT `15872 MiB` (`15.50 GiB`) profile on Ubuntu 24.04.5 LTS + ap
 ## Hard Invariants
 
 - Strict `0-SSD` invariant: `/proc/vmstat` `pswpin` + `pswpout` delta MUST equal `0`.
-- Reject any candidate with `KLD > 0.006` or Needle `< 3/3`.
-- Keep `[Linux-ROCm10.2-headless]` strictly separated from `[Win11-WDDM-ROCm10.2]`.
+- Reject any candidate with `KLD > 0.006` (target `<= 0.005`) or Needle `< 3/3`.
+- Active profile is `[Linux-ROCm10.2-headless]` (`15872 MiB` + optional RTX 3060 `sm_86` `--gpu2`); treat historical `2026-12-07` Win11 anchors as read-only archive baselines.
 - Never run `amdgpu-install`, never set `HSA_OVERRIDE_GFX_VERSION`; engine changes are permitted under AGENTS.md.

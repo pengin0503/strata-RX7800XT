@@ -628,8 +628,17 @@ class TestForkBugRegressionInvariants(unittest.TestCase):
         # The Node flag-coverage test checks all generated presets. This
         # strata-mix benchmark covers HIP toggles, not the native KFD engine.
         optin_mjs = _read_text_cached(ROOT / "app/host/server/rx7800xt/optin-control.mjs")
-        optin_keys = {key for key in re.findall(r"key:\s*'([A-Z0-9_]+)'", optin_mjs)
+        m_specs = re.search(r"export const OPTIN_FLAG_SPECS\s*=\s*(?:Object\.freeze\()?\[(.*?)\](?:\))?;", optin_mjs, re.S)
+        self.assertIsNotNone(m_specs, "OPTIN_FLAG_SPECS block missing from optin-control.mjs")
+        specs_block = m_specs.group(1)
+        optin_keys = {key for key in re.findall(r"key:\s*'([A-Z0-9_]+)'", specs_block)
                       if not key.startswith("STRATA_KFD_")}
+        for m_obj in re.finditer(r"\{([^{}]*)\}", specs_block):
+            obj = m_obj.group(1)
+            mk = re.search(r"key:\s*'([A-Z0-9_]+)'", obj)
+            md = re.search(r"defaultValue:\s*'([^']*)'", obj)
+            if mk and not mk.group(1).startswith("STRATA_KFD_") and md:
+                self.assertEqual(md.group(1), "0", f"{mk.group(1)} defaultValue must be '0'")
 
         import sys
         tools_dir = str(ROOT / "tools")
@@ -668,7 +677,7 @@ class TestForkBugRegressionInvariants(unittest.TestCase):
             for other in controlled_keys - {flag}:
                 self.assertEqual(env.get(other), "0", f"Arm {arm_name} must keep {other}=0")
 
-        # 2. Verify all 11 HIP prototype guard macros default to 0, and check CMakeLists.txt
+        # 2. Verify all 12 HIP prototype guard macros default to 0, and check CMakeLists.txt
         #    once Stream A's rx7800xt_hip_optin_wiring.hpp is integrated.
         proto_dir = ROOT / "tools" / "patches" / "hip_prototypes"
         cuh_files = sorted(proto_dir.glob("*.cuh"))
@@ -692,6 +701,26 @@ class TestForkBugRegressionInvariants(unittest.TestCase):
                 )
                 self.assertIn(macro, wiring_text, f"{macro} missing from rx7800xt_hip_optin_wiring.hpp")
 
+
+    def test_context_ssot_guard_passes(self) -> None:
+        """Verify AGENTS.md, pointers, rules, skills, links, and context pack stay drift-free."""
+        import subprocess
+        import sys
+
+        script = ROOT / "tools" / "check_context_ssot.py"
+        self.assertTrue(script.is_file(), "Missing tools/check_context_ssot.py")
+        proc = subprocess.run(
+            [sys.executable, str(script)],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"tools/check_context_ssot.py failed:\n{proc.stdout}\n{proc.stderr}",
+        )
 
 if __name__ == "__main__":
     unittest.main()

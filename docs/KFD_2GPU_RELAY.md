@@ -1,5 +1,7 @@
 # RX 7800 XT と RTX 3060 の FFN 転送を検証する
 
+> **2026-12-29 実機検証済みステータス（Active 2-GPU Hetero）:** RX 7800 XT（`gfx1101` 16 GB, headless `15,872 MiB`）+ RTX 3060（`sm_86` 12 GB, OCuLink PCIe Gen3 x4, `--gpu2`）構成は現役の本番経路。2026-12-29 実測で **256K Needle 3/3 (`104.59 tok/s`)**・**`65/35` Vocab-Parallel LM-Head (`KL=0`, `-33.5%`, `-368.5 MiB` AMD VRAM)**・**CUDA `sm_86` 68 カーネル全本レジスタスピル `0 B`** を達成済み（詳細は [`RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261229`](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261229)）。以下の各節は個別コミット時点のオフライン検査ログを履歴として保持しています。
+
 Tree16 と作業領域、RTX の Q5_K の比較元は `3a84f60e9`。**変更後の速度と出力品質は未測定**。実機では PCIe Gen3 x4 の条件、モデルとドラフト、画面出力、分割数を揃える。過去の PF128 と Q6_K の比較元は `0e927b8d1`、CUDA 出力と読み込みは `5bd37eb21`、転送経路全体は `01d8b7687`。
 
 ## Citri の処理記録と Top-16 を取り入れた変更

@@ -382,7 +382,7 @@ struct SwaCheckpointPlan {
             w.copy_linear(restore ? s.host_va : s.gpu_va,
                           restore ? s.gpu_va : s.host_va, s.bytes);
         }
-        w.fence32(fence, seq);
+        w.fence32(fence, seq, sdma6::MTYPE_UC, /*sys=*/true, /*snp=*/true);
         p.count = w.count_dw;
         return p;
     }

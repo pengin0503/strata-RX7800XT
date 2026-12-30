@@ -231,13 +231,18 @@ class GGUFFile:
                 n = length(block, pos)[0]
                 pos += 8
                 end = pos + n
+                rem = end - len(block)
+                if rem > 0 and rem > self._size - self._pos:
+                    raise EOFError(f"truncated GGUF string array element ({rem} bytes remaining)")
                 if keep:
+                    if n > 8 * 1024 * 1024:
+                        raise ValueError(f"GGUF string array element exceeds 8 MiB limit ({n} bytes)")
                     raw = block[pos:end]
-                    if end > len(block):
-                        raw += self._read(fh, end - len(block))
+                    if rem > 0:
+                        raw += self._read(fh, rem)
                     values.append(raw.decode("utf-8", "replace"))
-                elif end > len(block):
-                    self._skip(fh, end - len(block))
+                elif rem > 0:
+                    self._skip(fh, rem)
                 pos = end
                 count -= 1
         return values

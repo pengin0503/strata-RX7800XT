@@ -1,5 +1,7 @@
 # CUDA1-3 expert caches and the peer tier (experimental)
 
+> **`rx7800xt-opt` Fork Pointer:** This document covers upstream homogeneous CUDA1–3 helper caches. For this branch's active **RX 7800 XT (`gfx1101`) + RTX 3060 (`sm_86`)** heterogeneous 2-GPU paths, see [`KFD_2GPU_RELAY.md`](KFD_2GPU_RELAY.md) (KFD Native `--gpu2` FFN/LM-Head) and [`SWIFT_MIXED_NATIVE_CONFIG.md`](SWIFT_MIXED_NATIVE_CONFIG.md) (Swift Stage 1/2 `dlopen` CUDA PLE/DFlash2).
+
 This page is for people who tune the engine by hand and want a second, third or fourth card to hold extra experts. These are
 experimental engine settings. For ordinary multi-GPU use in the app or `strata launch`, see [MULTI_GPU.md](MULTI_GPU.md). The
 settings go into the run config (`strata-*.json`) as `"args"` entries; they are engine flags, not `strata launch` flags.

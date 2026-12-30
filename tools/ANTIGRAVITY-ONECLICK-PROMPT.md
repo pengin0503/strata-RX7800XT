@@ -1,9 +1,9 @@
-# Google Antigravity (`agy`) ワンクリック検証プロンプト集 — RX 7800 XT Windows 11 (`K:\Strata`)
+# Google Antigravity (`agy`) ワンクリック検証プロンプト集 — RX 7800 XT + RTX 3060 Ubuntu 24.04.5 LTS
 
-> **主ターゲット環境**: **Windows 11 24H2+ (WDDM 3.x)** + AMD HIP SDK / ROCm 10.2 (`gfx1101`) + AMD Radeon RX 7800 XT 16 GB + AMD Ryzen 7 9700X (8C/16T) + 32 GB DDR5-5600  
-> **ローカルリポジトリ / ブランチ**: `K:\Strata` (`pengin0503/Strata`, branch `feat/rx7800xt-breakthrough-phase-abc`, PR #20)  
-> **必須 WDDM ハード不変条件**: `GPU_MAX_HW_QUEUES`・`HSA_OVERRIDE_GFX_VERSION`・`STRATA_LINUX_PLE_MLOCK` は**常に未設定**、`STRATA_HIP_GRAPH=0`、VRAM 上限 **`14.50 GiB`** (`STRATA_HIP_SAFE_CAP_MIB=14848`)、RAM 上限 **`25.50 GiB`** (`STRATA_RAM_SAFE_CAP_MIB=26112`)、厳密 **0-SSD**。  
-> **詳細 Runbook**: [`docs/WIN11_ROCM_RX7800XT_RUNBOOK.md`](../docs/WIN11_ROCM_RX7800XT_RUNBOOK.md)（Linux セカンダリ手順は末尾の付録を参照）
+> **主ターゲット環境**: **Ubuntu 24.04.5 LTS ONLY** + Ryzen 7 9700X (Zen 5 AVX-512, **iGPU display**) + **RX 7800 XT 16 GB (`gfx1101`, `15872 MiB` headless cap)** + **RTX 3060 12 GB (`sm_86`, OCuLink Gen3 x4, `--gpu2` active 2-GPU hetero)**  
+> **リポジトリ / ブランチ**: `pengin0503/strata-RX7800XT` (`rx7800xt-opt`)  
+> **必須ハード不変条件**: `GPU_MAX_HW_QUEUES`・`STRATA_DRIVE_TEMP` は**常に未設定**、`STRATA_HIP_SAFE_CAP_MIB=15872`（headless）、保護・凍結エンジンソースパスなし、0-SSD / 0 swap / `ΔKLD <= 0.005 (hard cap 0.006)` / Needle 3/3。  
+> **コールドスタート手順**: 最初に `AGENTS.md` を読み、`python3 tools/agy_context_pack.py --compact` を実行して `docs/NEXT_ACTION.md` と `docs/RX7800XT_MEASURED_LEDGER.md` を確認すること。（下の旧 Win11 セクションは歴史的参考のみ）
 
 各セクションのコードブロックをそのまま **Google Antigravity (`agy`)** にコピー＆ペーストして実行してください。上から **1 → 2 → 3 → 5** の順に実行し、異常発生時のみ **4** を貼り付けます。
 

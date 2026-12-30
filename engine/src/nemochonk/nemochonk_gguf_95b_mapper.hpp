@@ -620,6 +620,12 @@ class Gguf95bMapper {
     }
     // Public GGUF files fold each optional FFN into its preceding mixer block.
     if (layout) {
+      if (sl_idx == kUpstreamBuiltinMtpBlockId) {
+        m.role = MappedTensorRole::MtpDrafter;
+        m.canonical_name = "mtp." + std::string(suffix);
+        res.has_mtp_drafter = true;
+        return;
+      }
       if (sl_idx >= layout->blocks.size()) {
         res.errors.push_back("out-of-range folded GGUF block: " + t.name);
         return;

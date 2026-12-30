@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 
 export const ZERO_CLI_SETTINGS_FILENAME = '.strata-rx7800xt-zero-cli.json';
 export const ZERO_CLI_SETTINGS_SCHEMA_VERSION = 1;
@@ -15,6 +16,7 @@ const RE_UTF8_BOM = /^\uFEFF/;
 const GZIP_MAGIC_BYTE_0 = 0x1f;
 const GZIP_MAGIC_BYTE_1 = 0x8b;
 const MAX_PATCH_HEADER_BYTES = 64 * 1024;
+const MAX_GZIP_VALIDATE_BYTES = 32 * 1024 * 1024;
 
 function expandHome(rawPath, homeDir = homedir()) {
   const trimmed = rawPath.trim();
@@ -388,21 +390,55 @@ export function inspectPatchFile(patchPath, { fsApi = fs } = {}) {
     prefix[1] === GZIP_MAGIC_BYTE_1;
 
   if (isGzipExt) {
-    if (hasGzipMagic) {
+    if (!hasGzipMagic) {
       return {
-        ok: true,
-        format: 'gzip_patch',
+        ok: false,
+        format: 'invalid',
         sizeBytes,
         fileName,
-        messageJa: `有効なgzip圧縮パッチ (.patch.gz) です (${sizeBytes} バイト)。`,
+        messageJa: `gzipヘッダ (0x1f 0x8b) が見つかりません: ${fileName}`,
+      };
+    }
+    // A two-byte magic check alone accepts truncated/corrupt uploads and tells
+    // the GUI the patch is valid before `git apply` fails. Verify the gzip stream
+    // (CRC32 + ISIZE trailer) and a text diff header within bounded memory.
+    if (sizeBytes > MAX_GZIP_VALIDATE_BYTES) {
+      return {
+        ok: false,
+        format: 'invalid',
+        sizeBytes,
+        fileName,
+        messageJa: `gzipパッチが検証上限 (${MAX_GZIP_VALIDATE_BYTES} バイト) を超えています: ${fileName}`,
+      };
+    }
+    try {
+      const decompressed = gunzipSync(fsApi.readFileSync(resolvedPath), {
+        maxOutputLength: MAX_GZIP_VALIDATE_BYTES,
+      });
+      if (!hasTextDiffHeader(decompressed.subarray(0, MAX_PATCH_HEADER_BYTES).toString('utf8'))) {
+        return {
+          ok: false,
+          format: 'invalid',
+          sizeBytes,
+          fileName,
+          messageJa: `gzip内のテキストdiffヘッダ (diff --git / --- / +++ / @@) が見つかりません: ${fileName}`,
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        format: 'invalid',
+        sizeBytes,
+        fileName,
+        messageJa: `gzip圧縮パッチが破損しています: ${fileName}`,
       };
     }
     return {
-      ok: false,
-      format: 'invalid',
+      ok: true,
+      format: 'gzip_patch',
       sizeBytes,
       fileName,
-      messageJa: `gzipヘッダ (0x1f 0x8b) が見つかりません: ${fileName}`,
+      messageJa: `有効なgzip圧縮パッチ (.patch.gz) です (${sizeBytes} バイト)。`,
     };
   }
 

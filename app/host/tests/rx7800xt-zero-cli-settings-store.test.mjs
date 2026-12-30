@@ -226,4 +226,25 @@ describe('inspectPatchFile', () => {
     assert.equal(empty.ok, false);
     assert.equal(empty.format, 'invalid');
   });
+
+  it('rejects truncated or corrupt gzip patches that only carry the magic bytes', () => {
+    const patchPath = path.join(tmpDir, 'truncated.patch.gz');
+    const valid = gzipSync(Buffer.from('diff --git a/foo.c b/foo.c\n--- a/foo.c\n+++ b/foo.c\n'));
+    fs.writeFileSync(patchPath, valid.subarray(0, 8));
+
+    const res = inspectPatchFile(patchPath);
+    assert.equal(res.ok, false);
+    assert.equal(res.format, 'invalid');
+    assert.ok(res.messageJa.includes('破損'), 'plain-language corruption message for the GUI');
+  });
+
+  it('rejects a gzip archive that does not contain a unified diff', () => {
+    const patchPath = path.join(tmpDir, 'notes.patch.gz');
+    fs.writeFileSync(patchPath, gzipSync(Buffer.from('just some random notes\n', 'utf8')));
+
+    const res = inspectPatchFile(patchPath);
+    assert.equal(res.ok, false);
+    assert.equal(res.format, 'invalid');
+    assert.ok(res.messageJa.includes('diff'), 'plain-language diff header message for the GUI');
+  });
 });

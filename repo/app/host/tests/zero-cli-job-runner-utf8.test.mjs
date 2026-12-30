@@ -59,3 +59,38 @@ test('partial trailing lines and string chunks still flush cleanly on close', ()
   assert.deepEqual(done.logs, ['step 1/3', 'step 2/3', '警告: 途中']);
   assert.equal(done.progressHint, '2/3');
 });
+
+test('Uint8Array chunks decode as UTF-8 text instead of comma-separated bytes', () => {
+  const child = fakeChild();
+  const runner = createZeroCliJobRunner({
+    workspaceRoot: '/workspace',
+    spawnImpl: () => child,
+  });
+  const job = runner.startJob('rebuild_app', { target: 'build' });
+
+  const text = Buffer.from('日本語ログ\n', 'utf8');
+  child.stdout.emit('data', new Uint8Array(text.buffer, text.byteOffset, text.byteLength));
+  child.emit('close', 0);
+
+  assert.deepEqual(runner.getJob(job.id).logs, ['日本語ログ']);
+  assert.ok(!runner.getJob(job.id).logs[0].includes('\uFFFD'));
+});
+
+test('partial byte chunk followed by a string chunk does not show U+FFFD', () => {
+  const child = fakeChild();
+  const runner = createZeroCliJobRunner({
+    workspaceRoot: '/workspace',
+    spawnImpl: () => child,
+  });
+  const job = runner.startJob('rebuild_app', { target: 'build' });
+
+  const prefix = Buffer.from('警告: 日', 'utf8');
+  child.stdout.emit('data', prefix.subarray(0, prefix.length - 1));
+  child.stdout.emit('data', '本語ログ 50%\n');
+  child.emit('close', 0);
+
+  const done = runner.getJob(job.id);
+  assert.deepEqual(done.logs, ['警告: 本語ログ 50%']);
+  assert.ok(!done.logs[0].includes('\uFFFD'));
+  assert.equal(done.progressHint, '50%');
+});

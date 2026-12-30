@@ -468,9 +468,20 @@ export function createZeroCliJobRunner({
       push(chunk) {
         // Decode with a streaming UTF-8 decoder so a multi-byte Japanese character
         // split across two data chunks is assembled instead of becoming U+FFFD.
-        const text = remainder + (Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk)
-          ? decoder.write(chunk)
-          : String(chunk));
+        let text;
+        if (typeof chunk === 'string') {
+          // A pending partial UTF-8 byte sequence cannot be completed by a string
+          // chunk; drop decoder.end()'s replacement character instead of showing
+          // U+FFFD in the GUI job log.
+          text = remainder + decoder.end().replace(/\uFFFD$/, '') + chunk;
+        } else {
+          const bytes = Buffer.isBuffer(chunk)
+            ? chunk
+            : ArrayBuffer.isView(chunk)
+              ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+              : Buffer.from(String(chunk ?? ''), 'utf8');
+          text = remainder + decoder.write(bytes);
+        }
         const parts = text.split(/\r?\n/);
         remainder = parts.pop() ?? '';
         for (const line of parts) {

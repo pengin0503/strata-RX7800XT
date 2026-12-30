@@ -1795,6 +1795,16 @@ export function createRx7800xtRouter({
       });
     }],
 
+    ['/api/rx7800xt/optin-ab/cancel', async (_req, res) => {
+      const runner = getOptinAbRunner();
+      const canceled = runner.cancel();
+      return sendJson(res, canceled ? 200 : 409, {
+        ok: Boolean(canceled),
+        ...runner.getState(),
+        ...(canceled ? {} : { error: 'not_running', detail: 'No A/B benchmark run is in progress.' }),
+      });
+    }],
+
     ['/api/rx7800xt/optin-ab/apply-winners', async (req, res) => {
       const parsed = await readBodyOr400(req, res);
       if (!parsed.ok) return;

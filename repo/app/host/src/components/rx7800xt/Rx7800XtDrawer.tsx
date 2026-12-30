@@ -34,7 +34,7 @@ type GovernorState = 'normal' | 'guarded' | 'degraded' | 'critical';
 type Rx7800XtLocaleKey = keyof typeof en;
 type PillTone = 'accent' | 'warn' | 'danger' | 'plain';
 type OptinFlagsWireMap = Record<string, '0' | '1'>;
-type AbRunStatus = 'idle' | 'running' | 'completed' | 'failed';
+type AbRunStatus = 'idle' | 'running' | 'completed' | 'failed' | 'canceled';
 
 interface ProfileItem { id: string; name: string; labelKey?: Rx7800XtLocaleKey; active?: boolean; }
 interface ProfilesResponse { activeId?: string; mtpEnabled?: boolean; mtpRefreshDate?: string; profiles: ProfileItem[]; }
@@ -233,6 +233,7 @@ const AB_STATUS_KEYS: Readonly<Record<AbRunStatus, Rx7800XtLocaleKey>> = {
   running: 'abStatusRunning',
   completed: 'abStatusCompleted',
   failed: 'abStatusFailed',
+  canceled: 'abStatusCanceled',
 };
 
 /** Localized descriptions for the original five flags; newer server specs fall back to their own description. */
@@ -387,6 +388,7 @@ function normalizeAbStatus(raw?: string): AbRunStatus {
   if (s === 'running' || s === 'in_progress') return 'running';
   if (s === 'completed' || s === 'done' || s === 'ok' || s === 'passed') return 'completed';
   if (s === 'failed' || s === 'error') return 'failed';
+  if (s === 'canceled' || s === 'cancelled') return 'canceled';
   return 'idle';
 }
 
@@ -1221,6 +1223,22 @@ export function Rx7800XtDrawer({
                     >
                       {t('abDryRunBtn')}
                     </Btn>
+                    {abRunning ? (
+                      <Btn
+                        disabled={busy}
+                        aria-busy={busy}
+                        aria-label={t('abCancelBtn')}
+                        onClick={() =>
+                          void runAction(async () => {
+                            await api.post<OptinAbStatusResponse>('/api/rx7800xt/optin-ab/cancel', {});
+                            await loadAbStatus();
+                            return t('abCancelDone');
+                          }, t('abCancelDone'))
+                        }
+                      >
+                        {t('abCancelBtn')}
+                      </Btn>
+                    ) : null}
                     <Btn
                       variant="primary"
                       icon="check"
@@ -1244,7 +1262,9 @@ export function Rx7800XtDrawer({
                         : t('abApplyWinnersBtn')}
                     </Btn>
                   </div>
-                  {abStatus?.error ? (
+                  {abState === 'canceled' ? (
+                    <p className="small muted" role="status" style={MT10_STYLE}>{t('abCancelDone')}</p>
+                  ) : abStatus?.error ? (
                     <p className="small inline-error" role="alert" style={MT10_STYLE}>{plainFailureText(abStatus.error).message}</p>
                   ) : null}
                   {abWinners.length > 0 ? (

@@ -187,7 +187,7 @@ export function sanitizeFiniteNumber(
   }
   if (num > max) {
     if (stats) stats.sanitizedFieldsCount += 1;
-    return max;
+    return clampOutOfRange ? max : null;
   }
   return Object.is(num, -0) ? 0 : num;
 }

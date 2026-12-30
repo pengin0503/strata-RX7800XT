@@ -55,6 +55,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.request
 import uuid
 from http.client import HTTPException
@@ -550,6 +551,9 @@ def _yields_max_env(raw) -> int:
     return v if v >= 0 else 2
 
 DEFAULT_YIELDS_MAX = _yields_max_env(os.environ.get("STRATA_YIELDS_MAX"))
+# X25 (upstream v0.2.45 #11324 / #11411): opt-in unread-token queue estimate.  Default OFF: the queue keeps
+# full prompt lengths.  Only a yield-scheduling estimate; never used as KV-restore evidence.
+WAIT_UNREAD_TOKENS = os.environ.get("STRATA_SERVE_WAIT_UNREAD_TOKENS") == "1"
 
 
 VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
@@ -2251,7 +2255,11 @@ class StrataEngine:
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
-        entry = [plen, time.monotonic(), new, prompt, cancel]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for STRATA_COALESCE_PREFILL)
+        # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for
+        # STRATA_COALESCE_PREFILL; X25 estimated unread tokens and the engine generation that estimate used)
+        unread = (self._wait_unread_tokens(plen, prompt, cancel)
+                  if WAIT_UNREAD_TOKENS and new and prompt is not None else plen)
+        entry = [plen, time.monotonic(), new, prompt, cancel, unread, getattr(self, "gen", None)]
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -2324,6 +2332,52 @@ class StrataEngine:
             self.ctl_epoch += 1
             self.slot_cv.notify_all()
         return True
+
+    def _wait_unread_tokens(self, plen: int, prompt: list[int] | None, cancel) -> int:
+        """X25 (#11324 / #11411): estimate the tokens this waiting prompt still has to read from the valid cached
+        prefix of a free slot.  The slot tables are snapshotted under slot_cv; the heavier token comparison runs
+        outside it so a long match never blocks the queue.  Images/embeddings (no prompt) and a stale generation
+        fall back to the full length.  This is only a yield-scheduling estimate, never KV-restore evidence."""
+        if prompt is None or cancel is None or cancel.is_set():
+            return plen
+        with self.slot_cv:
+            gen = self.gen
+            busy = list(self.slot_busy)
+            all_held = [list(self.slot_held[b]) for b in range(self.batch)]
+            prompt_cache = dict(self.slot_prompt) if getattr(self, "inkling_engine", False) else {}
+        if getattr(cancel, "_strata_wait_gen", gen) != gen:
+            return plen
+        agreed: dict[int, int] = {}
+
+        def agree(b, p, cache):
+            if b not in cache:
+                cache[b] = self._matching_tokens(all_held[b], p, len(p))
+            return cache[b]
+
+        snap = types.SimpleNamespace(
+            slot_held=all_held, slot_prompt=prompt_cache, batch=self.batch,
+            inkling_engine=getattr(self, "inkling_engine", False),
+            TURN_ID=getattr(self, "TURN_ID", -1),
+            BRANCH_BOUNDARY_MIN=getattr(self, "BRANCH_BOUNDARY_MIN", 0),
+            tail_role_token=getattr(self, "tail_role_token", -1),
+            _slot_agree=agree,
+            _last_turn=lambda h, lo, hi: self._last_turn(h, lo, hi),
+            _matching_tokens=lambda h, p, n: self._matching_tokens(h, p, n),
+        )
+        matched = max((StrataEngine._slot_prefix(snap, b, prompt, {}) for b in range(self.batch)
+                       if not busy[b]), default=0)
+        return max(1, plen - matched)
+
+    def _runner_read(self, plen: int) -> int:
+        """X25: how many tokens of this exact prompt have already been read (PP progress), else 0."""
+        if not WAIT_UNREAD_TOKENS:
+            return 0
+        p = getattr(self, "progress", None)
+        if (isinstance(p, tuple) and len(p) == 2
+                and type(p[0]) is int and type(p[1]) is int
+                and p[1] == plen and 0 <= p[0] < plen):
+            return p[0]
+        return 0
 
     def _release_preslot(self, cancel):
         """STRATA_COALESCE_PREFILL: the request that was given a slot ahead of its turn left before using it."""
@@ -2537,9 +2591,14 @@ class StrataEngine:
             return 0
 
     def _shorter_waiting(self, plen: int) -> bool:
-        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
+        """#656 / X25: someone waits for the control lines with an estimated unread prompt under half this one's
+        remaining read.  Default (WAIT_UNREAD_TOKENS off) keeps the original full-length comparison."""
         with self.slot_cv:
-            return any(e[0] * 2 <= plen for e in self.wait_lens)
+            if not WAIT_UNREAD_TOKENS:
+                return any(e[0] * 2 <= plen for e in self.wait_lens)
+            rem = max(1, plen - self._runner_read(plen))
+            return any((e[5] if len(e) > 5 and (len(e) <= 6 or e[6] == self.gen) else e[0]) * 2 <= rem
+                       for e in self.wait_lens)
 
     def _may_yield(self, plen: int, yields: int, *, embeddings=None, already_reserved: bool = False) -> bool:
         """X26 (#10904 / #10814): the per-request BYIELD cap.  `yields` lives in generate_batched, so the cap applies
@@ -2598,7 +2657,8 @@ class StrataEngine:
         ok = False
         try:
             ok = yield from self._take_control(cancel, len(prompt), new=True,
-                                               prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+                                               prompt=prompt if (not embeddings and
+                                                                 (COALESCE_PREFILL > 1 or WAIT_UNREAD_TOKENS)) else None)
         finally:
             if not ok:  # cancellation, a queue deadline, or close() at a heartbeat
                 self._release_preslot(cancel)

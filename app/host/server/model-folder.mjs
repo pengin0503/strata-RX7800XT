@@ -103,18 +103,32 @@ const same = (a, b) => (process.platform === 'win32' || process.platform === 'da
   ? resolve(a).toLowerCase() === resolve(b).toLowerCase()
   : resolve(a) === resolve(b));
 
+const DENIED_CODES = new Set(['EACCES', 'EPERM', 'EROFS']);
+/** Permission denial is different from a missing folder: `existsSync` hides both behind `false`. */
+export function folderState(path, { stat = statSync, exists = path => existsSync(path) } = {}) {
+  try { stat(path); return 'present'; }
+  catch (error) {
+    if (DENIED_CODES.has(error?.code)) return 'denied';
+    return exists(path) ? 'present' : 'missing';
+  }
+}
+
 /**
  * One models folder for the app and the Terminal. The app keeps its choice in its own settings file (`appFile`), the Terminal in `terminalFile`;
  * whichever was changed last wins and the other file is brought up to date. Nothing is moved. A folder that is gone (a disk that is not
  * connected) is never adopted. `app` is the app's own answer when its file names none (`{ folder, at }`).
- * Returns `{ folder, from }`: the shared folder (null when neither names one) and `from` = 'terminal' when the app has to take over the
- * Terminal's folder, 'app' when the Terminal's file was updated, null when nothing changed.
+ * A permission-denied folder is offline, not missing: neither settings file is rewritten over it (D5).
+ * Returns `{ folder, from, offline? }`: the shared folder (null when neither names one) and `from` = 'terminal' when the app has to take over the
+ * Terminal's folder, 'app' when the Terminal's file was updated, null when nothing changed; `offline: true` marks an unreadable folder.
  */
-export function syncDataFolder({ appFile, terminalFile, app = null, exists = path => existsSync(path) }) {
+export function syncDataFolder({ appFile, terminalFile, app = null, exists = path => existsSync(path), stat = statSync }) {
   const mine = readDataFolder(appFile) ?? app;
   const theirs = readDataFolder(terminalFile);
-  const theirsUsable = theirs && exists(theirs.folder);
+  const theirsState = theirs ? folderState(theirs.folder, { stat, exists }) : 'missing';
+  if (theirsState === 'denied') return { folder: theirs.folder, from: null, offline: true };
+  const theirsUsable = theirsState === 'present';
   if (!theirsUsable) {
+    if (mine && folderState(mine.folder, { stat, exists }) === 'denied') return { folder: mine.folder, from: null, offline: true };
     if (mine && theirs && !same(mine.folder, theirs.folder)) { rememberDataFolder(terminalFile, mine.folder, mine.at); return { folder: mine.folder, from: 'app' }; }
     return { folder: mine?.folder ?? null, from: null };
   }

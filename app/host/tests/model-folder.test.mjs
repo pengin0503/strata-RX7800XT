@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
-import { alignModels, dataFolderFromPick, isDriveRoot, libraryFolderFromPick, makeFolder, rememberDataFolder, syncDataFolder, readDataFolder, terminalSettingsFile } from '../server/model-folder.mjs';
+import { alignModels, dataFolderFromPick, folderState, isDriveRoot, libraryFolderFromPick, makeFolder, rememberDataFolder, syncDataFolder, readDataFolder, terminalSettingsFile } from '../server/model-folder.mjs';
 import { nativeFixture } from './helpers/native-fixture.mjs';
 
 const scratch = t => { const dir = realpathSync(mkdtempSync(join(tmpdir(), 'strata-folder-'))); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; };
@@ -127,6 +127,42 @@ test('the app and the Terminal share one models folder: the one changed last win
   assert.equal(readdirSyncSafe(c), 0);
 });
 const readdirSyncSafe = folder => execFileSync(process.execPath, ['-e', `console.log(require('fs').readdirSync(${JSON.stringify(folder)}).length)`]).toString().trim() * 1;
+
+test('D5: a permission-denied models folder is offline, never treated as a disconnected drive', t => {
+  const dir = scratch(t), appFile = join(dir, 'app-settings.json'), terminalFile = join(dir, 'roaming', 'settings.json');
+  const c = join(dir, 'on-c'), d = join(dir, 'on-d'), denied = join(dir, 'mount-no-access');
+  mkdirSync(c); mkdirSync(d);
+  const seed = (file, folder, at) => { mkdirSync(join(file, '..'), { recursive: true }); writeFileSync(file, JSON.stringify({ data_dir: folder, data_dir_at: at, installs: ['keep'] })); };
+  const stat = path => {
+    if (path === denied) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    return statSync(path);
+  };
+  assert.equal(folderState(c, { stat }), 'present');
+  assert.equal(folderState(join(dir, 'gone'), { stat }), 'missing');
+  assert.equal(folderState(denied, { stat }), 'denied');
+  // The Terminal's folder exists on a mount the app cannot read: keep both files and show it offline.
+  seed(terminalFile, denied, 2000); seed(appFile, c, 1000);
+  assert.deepEqual(syncDataFolder({ appFile, terminalFile, stat, exists: path => path === denied ? false : existsSync(path) }),
+    { folder: denied, from: null, offline: true });
+  assert.equal(readDataFolder(terminalFile).folder, denied);
+  assert.equal(readDataFolder(appFile).folder, c);
+  assert.deepEqual(JSON.parse(readFileSync(terminalFile, 'utf8')).installs, ['keep']);
+  // EPERM / EROFS are denial too, not a missing drive.
+  for (const code of ['EPERM', 'EROFS']) {
+    const deny = path => { if (path === denied) throw Object.assign(new Error(code), { code }); return statSync(path); };
+    assert.equal(folderState(denied, { stat: deny }), 'denied');
+    assert.deepEqual(syncDataFolder({ appFile, terminalFile, stat: deny, exists: path => path === denied ? false : existsSync(path) }),
+      { folder: denied, from: null, offline: true });
+  }
+  // The app's own folder is unreadable while the Terminal's is gone: do not overwrite the Terminal's setting.
+  seed(terminalFile, join(dir, 'unplugged'), 500); seed(appFile, denied, 9999);
+  assert.deepEqual(syncDataFolder({ appFile, terminalFile, stat, exists: path => path === denied ? false : existsSync(path) }),
+    { folder: denied, from: null, offline: true });
+  assert.equal(readDataFolder(terminalFile).folder, join(dir, 'unplugged'));
+  // A truly disconnected drive (ENOENT) still hands over to the app's writable folder.
+  seed(terminalFile, join(dir, 'unplugged'), 9999); seed(appFile, c, 5);
+  assert.deepEqual(syncDataFolder({ appFile, terminalFile, stat }), { folder: c, from: 'app' });
+});
 
 test('the Terminal settings file is where setup.py and Control keep it', () => {
   assert.equal(terminalSettingsFile({ APPDATA: 'C:\R' }, 'win32'), join('C:\R', 'Strata', 'settings.json'));

@@ -458,9 +458,7 @@ export const Rx7800XtZeroCliWizard = memo(function Rx7800XtZeroCliWizard({
         if (!mountedRef.current || signal?.aborted) return;
         const completed = data.onboardingCompleted === true;
         setOnboardingCompleted(completed);
-        if (data.autostartEnabled === true) {
-          setAutostartChecked(true);
-        }
+        setAutostartChecked(data.autostartEnabled === true);
         if (completed && !forceOpen) {
           setMinimized(true);
         } else {

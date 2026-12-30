@@ -32,8 +32,8 @@ const RX7800XT_HARDWARE = Object.freeze({
 
 const EXPECTED_LINUX_ROCM_DEFAULTS = Object.freeze({
   STRATA_HIPBLASLT_TABLE: 'on',
-  STRATA_HIP_SAFE_CAP_MIB: '15360',
-  STRATA_VRAM_CAP_MIB: '15360',
+  STRATA_HIP_SAFE_CAP_MIB: '15872',
+  STRATA_VRAM_CAP_MIB: '15872',
   STRATA_HIP_GRAPH: '1',
   STRATA_HC_Q8: '0',
   STRATA_KV_FP8: '0',
@@ -210,7 +210,8 @@ test('linuxRocmEnv synchronizes a valid explicit cap and resolves conflicts cons
     [{ STRATA_SAFE_HIP_CAP_MIB: '14848' }, '14848'],
     [{ STRATA_HIP_SAFE_CAP_MIB: '15872', STRATA_VRAM_CAP_MIB: '15360' }, '15360'],
     [{ STRATA_HIP_SAFE_CAP_MIB: '15360', STRATA_VRAM_CAP_MIB: '15872' }, '15360'],
-    [{ STRATA_HIP_SAFE_CAP_MIB: 'NaN', STRATA_VRAM_CAP_MIB: '9e5' }, '15360'],
+    [{ STRATA_HIP_SAFE_CAP_MIB: 'NaN', STRATA_VRAM_CAP_MIB: '9e5' }, '15872'],
+    [{ STRATA_DGPU_DISPLAY: '1', STRATA_VRAM_CAP_MIB: '9e5' }, '15360'],
     [{ STRATA_HIP_SAFE_CAP_MIB: '0', STRATA_VRAM_CAP_MIB: '15872' }, '15872'],
   ]) {
     const env = linuxRocmEnv(input, { backend: 'hip' });
@@ -220,7 +221,7 @@ test('linuxRocmEnv synchronizes a valid explicit cap and resolves conflicts cons
 });
 
 test('neutral desktop spawn keeps the validated launcher cap without capping CUDA or CPU', { skip: !IS_LINUX }, async t => {
-  const keys = ['STRATA_VRAM_CAP_MIB', 'STRATA_HIP_SAFE_CAP_MIB', 'STRATA_SAFE_HIP_CAP_MIB', 'STRATA_RX7800XT_AUTO_OPT'];
+  const keys = ['STRATA_DGPU_DISPLAY', 'STRATA_OS_PROFILE', 'STRATA_VRAM_CAP_MIB', 'STRATA_HIP_SAFE_CAP_MIB', 'STRATA_SAFE_HIP_CAP_MIB', 'STRATA_RX7800XT_AUTO_OPT'];
   const initial = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   t.after(() => {
     for (const [key, value] of Object.entries(initial)) {
@@ -233,7 +234,7 @@ test('neutral desktop spawn keeps the validated launcher cap without capping CUD
     [{ STRATA_VRAM_CAP_MIB: '15872', STRATA_HIP_SAFE_CAP_MIB: '15872' }, '15872'],
   ]) {
     for (const key of keys) delete process.env[key];
-    Object.assign(process.env, inherit);
+    Object.assign(process.env, { STRATA_DGPU_DISPLAY: '0' }, inherit);
     const lines = [];
     const script = 'console.log(JSON.stringify([process.env.STRATA_VRAM_CAP_MIB, process.env.STRATA_HIP_SAFE_CAP_MIB]))';
     await spawnProgramProcess(spawn, { id: 'cap-probe' }, (_id, line) => lines.push(line),

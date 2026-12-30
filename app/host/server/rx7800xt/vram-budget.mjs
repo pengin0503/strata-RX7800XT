@@ -29,8 +29,8 @@ export function kfdVramCapEnv(env) {
       throw new RangeError(`${key} must be an integer in [1, ${max}]`);
     }
   }
-  const display = env.STRATA_OS_PROFILE === 'linux_rocm_display'
-    || /^(1|yes|true|on)$/i.test(env.STRATA_DGPU_DISPLAY ?? '');
+  const display = String(env.STRATA_OS_PROFILE ?? '').trim() === 'linux_rocm_display'
+    || /^(1|yes|true|on)$/i.test(String(env.STRATA_DGPU_DISPLAY ?? '').trim());
   const explicit = explicitVramCapMiB(env);
   if (!display && explicit === null) return {};
   const cap = Math.min(explicit ?? max, display ? OS_RUNTIME_PROFILES.linux_rocm_display.vramCapMiB : max);

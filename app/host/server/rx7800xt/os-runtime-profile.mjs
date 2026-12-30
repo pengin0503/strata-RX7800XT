@@ -236,6 +236,13 @@ export function forbiddenPresentEnvKeys() {
   return Object.freeze(FORBIDDEN_PRESENT_ALL_OS_VARS.map(rule => rule.key));
 }
 
+// Copy before applying backend-specific settings. Never mutate the parent environment.
+export function backendEnvironment(baseEnv) {
+  const env = { ...baseEnv };
+  for (const rule of FORBIDDEN_PRESENT_ALL_OS_VARS) delete env[rule.key];
+  return env;
+}
+
 /** For advisory displays only: never substitute another OS's limits when
  * the profile cannot be resolved. Runtime selection itself stays strict. */
 export function reportingOsRuntimeProfile(options) {

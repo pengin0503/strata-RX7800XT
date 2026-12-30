@@ -1,3 +1,4 @@
+import { backendEnvironment } from './rx7800xt/os-runtime-profile.mjs';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -65,10 +66,11 @@ export function swiftLaunch(root, opts) {
       '--mtp-max-t', '6', '--draft-conf', '0', '--spec-min-p', '0', '--lookup-chain', '0',
       '--lookup-max-t', '0', '--adapt-every', '0', '--adapt-swaps', '0', '--no-prefill-borrow',
       '--pipeline-windows', '0'] : ['--spec', '5', '--mtp-max-t', '1', '--suffix-draft', '0', '--lookup-max-t', '0'])];
-  const env = { ...process.env, STRATA_HC_MTP_COMPACT_Q8: '1', STRATA_HC_Q8: '0', STRATA_KV_FP8: '0',
-    STRATA_HIP_SAFE_CAP_MIB: process.env.STRATA_HIP_SAFE_CAP_MIB || '15360' };
-  delete env.STRATA_DRIVE_TEMP;
-  delete env.GPU_MAX_HW_QUEUES;
+  const env = backendEnvironment(process.env);
+  env.STRATA_HC_MTP_COMPACT_Q8 = '1';
+  env.STRATA_HC_Q8 = '0';
+  env.STRATA_KV_FP8 = '0';
+  env.STRATA_HIP_SAFE_CAP_MIB ||= '15360';
   const temp = mkdtempSync(join(tmpdir(), 'strata-swift-'));
   const cleanup = () => rmSync(temp, { recursive: true, force: true });
   const config = join(temp, 'swift.json');

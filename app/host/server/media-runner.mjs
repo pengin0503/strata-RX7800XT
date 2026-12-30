@@ -15,6 +15,7 @@
  * GPU NOT RUN; no performance claims.
  */
 
+import { backendEnvironment } from './rx7800xt/os-runtime-profile.mjs';
 import { spawn as defaultSpawn } from 'node:child_process';
 import { existsSync as defaultExists } from 'node:fs';
 import path from 'node:path';
@@ -196,8 +197,7 @@ export function createRealMediaRunner({
     if (!found.ok) throw new Error(found.reason);
 
     // Never pass STRATA_DRIVE_TEMP to a backend: SSD spill must remain 0 B.
-    const childEnv = { ...env };
-    delete childEnv.STRATA_DRIVE_TEMP;
+    const childEnv = backendEnvironment(env);
 
     return await new Promise((resolve, reject) => {
       let child;

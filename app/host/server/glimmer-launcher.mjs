@@ -1,3 +1,4 @@
+import { backendEnvironment } from './rx7800xt/os-runtime-profile.mjs';
 import { discoverRx7800XtCard } from './rx7800xt/linux-rocm-telemetry.mjs';
 import { readFile } from 'node:fs/promises';
 import { swiftLaunch } from './swift-desktop.mjs';
@@ -77,10 +78,7 @@ export function buildGlimmerLinuxLaunchEnv(
   baseEnv = process.env,
   { platform = process.platform, autoOpt = true } = {},
 ) {
-  const env = { ...baseEnv };
-  delete env.STRATA_DRIVE_TEMP;
-  delete env.GPU_MAX_HW_QUEUES;
-  delete env.HSA_OVERRIDE_GFX_VERSION;
+  const env = backendEnvironment(baseEnv);
   const rocmLibs = '/opt/rocm/lib:/opt/rocm/core-10.2/lib';
   env.LD_LIBRARY_PATH = env.LD_LIBRARY_PATH ? `${rocmLibs}:${env.LD_LIBRARY_PATH}` : rocmLibs;
 
@@ -562,8 +560,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       const ctx = Number.isSafeInteger(opts.ctx) && opts.ctx > 0 ? opts.ctx : 4096;
       const port = Number.isInteger(opts.port) ? opts.port : 8089;
       const alias = 'strata-local-' + createHash('sha256').update(modelPath).digest('hex').slice(0, 20);
-      const env = { ...process.env };
-      delete env.STRATA_DRIVE_TEMP;
+      const env = backendEnvironment(process.env);
       // Disable inherited server settings that could redirect the bind or select a remote model.
       for (const key of Object.keys(env)) if (key.startsWith('LLAMA_ARG_')) delete env[key];
       const args = ['--model', modelPath, '--host', DEFAULT_HOST, '--port', String(port), '--alias', alias,

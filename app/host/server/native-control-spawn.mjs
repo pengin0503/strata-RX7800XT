@@ -8,7 +8,7 @@ import { withoutParallel, FALLBACK_NOTE } from './native-parallel.mjs';
 import { saferStart } from './native-resources.mjs';
 import { plainError, PHASE_TEXT, UPDATE_WAITING_FOR_LOCK, APP_UPDATER_NOT_READY, APP_CHECK_FAILED, CONTROL_UPDATED } from './update-messages.mjs';
 import { engineRefusal } from './engine-version.mjs';
-import { detectOsRuntimeProfile, forbiddenPresentEnvKeys } from './rx7800xt/os-runtime-profile.mjs';
+import { detectOsRuntimeProfile, backendEnvironment } from './rx7800xt/os-runtime-profile.mjs';
 import { VRAM_CAP_KEYS, explicitVramCapMiB } from './rx7800xt/vram-budget.mjs';
 import { loadOptinFlags } from './rx7800xt/optin-control.mjs';
 import { applyRx7800xtLinuxOptimizations } from './rx7800xt/linux-spawn-optimizer.mjs';
@@ -18,7 +18,6 @@ const STARTUP_WAIT_EXPIRED_RE = /startup_wait_expired|runtime operation wait exp
 const ACCESS_DENIED_RE = /PermissionError|access is denied|EACCES/i;
 const OFFICIAL_STRATA_REMOTE_RE = /^https:\/\/github\.com\/Niko1221\/Strata(?:\.git)?\s*$/;
 const CUDA_ENV_KEYS = ['CUDA_HOME', 'CUDA_PATH'];
-const FORBIDDEN_SPAWN_ENV_KEYS = forbiddenPresentEnvKeys();
 
 export function sleep(ms) {
   return new Promise(resolve => {
@@ -49,7 +48,9 @@ export function linuxRocmCapEnv(env, useProfileDefault) {
   if (explicit === null && !useProfileDefault) return {};
   const profile = detectOsRuntimeProfile({ platform: 'linux', env });
   const cap = String(Math.min(profile.vramCapMiB, explicit ?? Infinity));
-  return { STRATA_VRAM_CAP_MIB: cap, STRATA_HIP_SAFE_CAP_MIB: cap };
+  const caps = { STRATA_VRAM_CAP_MIB: cap, STRATA_HIP_SAFE_CAP_MIB: cap };
+  if (Object.hasOwn(env, 'STRATA_SAFE_HIP_CAP_MIB')) caps.STRATA_SAFE_HIP_CAP_MIB = cap;
+  return caps;
 }
 
 /** Verified RX 7800 XT (gfx1101) Linux ROCm 10.2 optimization defaults (applied only when unset). */
@@ -110,11 +111,7 @@ function cachedDirExists(dir) {
 /** Propagate ROCm/HIP and optional CUDA library/binary paths plus verified RX 7800 XT ROCm defaults on Linux launches without clobbering user env. */
 export function linuxRocmEnv(baseEnv, { backend = null } = {}) {
   if (process.platform !== 'linux' || !baseEnv || typeof baseEnv !== 'object') return baseEnv;
-  const next = { ...baseEnv };
-  // Hard invariant (AGENTS.md, #7682 0-SSD guard): STRATA_DRIVE_TEMP must stay unset on every
-  // launch path, including a hand-edited run config's "env". Strip all all-OS forbidden present
-  // variables from the runtime profile SSOT so diagnostics and spawn cannot drift apart.
-  for (let i = 0; i < FORBIDDEN_SPAWN_ENV_KEYS.length; i++) delete next[FORBIDDEN_SPAWN_ENV_KEYS[i]];
+  const next = backendEnvironment(baseEnv);
   if (baseEnv.STRATA_RX7800XT_AUTO_OPT !== '0') {
     for (let i = 0; i < LINUX_ROCM_NON_CAP_DEFAULTS.length; i++) {
       const pair = LINUX_ROCM_NON_CAP_DEFAULTS[i];
@@ -126,11 +123,7 @@ export function linuxRocmEnv(baseEnv, { backend = null } = {}) {
     Object.assign(next, forced.env);
     // Generic control processes may later launch CUDA or CPU. Only a known
     // HIP server gets the implicit cap here; Terminal also checks its backend.
-    const capEnv = linuxRocmCapEnv(baseEnv, backend === 'hip');
-    if (capEnv.STRATA_VRAM_CAP_MIB !== undefined) {
-      next.STRATA_VRAM_CAP_MIB = capEnv.STRATA_VRAM_CAP_MIB;
-      next.STRATA_HIP_SAFE_CAP_MIB = capEnv.STRATA_HIP_SAFE_CAP_MIB;
-    }
+    Object.assign(next, linuxRocmCapEnv(baseEnv, backend === 'hip'));
     const optinFile = typeof baseEnv.STRATA_RX7800XT_OPTIN_FILE === 'string' && baseEnv.STRATA_RX7800XT_OPTIN_FILE.trim()
       ? baseEnv.STRATA_RX7800XT_OPTIN_FILE.trim()
       : undefined;
@@ -307,19 +300,32 @@ export function executeCommand(spawnProcess, append, cmd, args, cwd, { timeoutMs
     };
     const alarm = setTimeout(() => abortProc(`Command timed out after ${effectiveTimeoutMs}ms: ${cmd}`), effectiveTimeoutMs);
     alarm.unref?.();
+    const stdout = new StringDecoder('utf8');
+    const stderr = new StringDecoder('utf8');
     proc.stdout?.on('data', c => {
-      if (killed) return;
-      const chunk = Buffer.isBuffer(c) ? c.toString('utf8') : String(c ?? '');
-      if (output.length < 100000) output += chunk.slice(0, 100000 - output.length);
-      if (output.length >= 100000) abortProc(null);
+      if (settled || killed) return;
+      const chunk = typeof c === 'string' ? c : stdout.write(c);
+      if (output.length + chunk.length > 100000) {
+        abortProc('Command output exceeded the limit: ' + cmd);
+        return;
+      }
+      output += chunk;
     });
     proc.stderr?.on('data', c => {
-      const chunk = Buffer.isBuffer(c) ? c.toString('utf8') : String(c ?? '');
+      if (settled) return;
+      const chunk = typeof c === 'string' ? c : stderr.write(c);
       if (chunk) append('update', chunk.slice(0, 4096));
     });
-    proc.once?.('close', clearKillFallback);
     proc.on('error', err => { clearKillFallback(); done(reject, err); });
-    proc.on('exit', code => { clearKillFallback(); done(code === 0 ? resolveRun : reject, code === 0 ? output : new Error('Git could not update this installation. Open diagnostics.')); });
+    // exit can precede the final stdout read, including a dirty git status.
+    proc.once('close', code => {
+      clearKillFallback();
+      if (settled) return;
+      const tail = stderr.end();
+      if (tail) append('update', tail);
+      if (code === 0) done(resolveRun, output + stdout.end());
+      else done(reject, new Error('Git could not update this installation. Open diagnostics.'));
+    });
   });
 }
 
@@ -347,7 +353,7 @@ export function spawnProgramProcess(spawnProcess, job, append, emit, command, ar
       });
     }
     proc.on('error', err => done(reject, err));
-    proc.on('exit', code => {
+    proc.once('close', code => {
       if (code === 0) done(resolveRun, doneSummary !== undefined ? { summary: doneSummary } : undefined);
       else done(reject, new Error(`Operation stopped (exit ${code}). Open diagnostics for details.`));
     });

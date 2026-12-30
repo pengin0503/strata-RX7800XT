@@ -62,3 +62,12 @@ test('linuxRocmEnv still preserves explicit user overrides and injected ROCm def
   assert.equal(out.STRATA_KV_FP8, '0');
   assert.equal(out.STRATA_HC_Q8, '0');
 });
+
+test('a legacy cap cannot exceed the effective display limit at HIP launch', { skip: !LINUX }, () => {
+  const input = { STRATA_DGPU_DISPLAY: '1', STRATA_SAFE_HIP_CAP_MIB: '15872' };
+  const out = linuxRocmEnv(input, { backend: 'hip' });
+  for (const key of ['STRATA_SAFE_HIP_CAP_MIB', 'STRATA_HIP_SAFE_CAP_MIB', 'STRATA_VRAM_CAP_MIB']) {
+    assert.equal(out[key], '15360', key);
+  }
+  assert.equal(input.STRATA_SAFE_HIP_CAP_MIB, '15872');
+});

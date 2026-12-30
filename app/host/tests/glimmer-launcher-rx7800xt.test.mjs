@@ -15,6 +15,8 @@ import { kfdVramCapEnv, VRAM_CAP_KEYS } from '../server/rx7800xt/vram-budget.mjs
 test('KFD respects the tightest cap and leaves render-device detection to the driver', () => {
   assert.deepEqual(kfdVramCapEnv({ DISPLAY: ':0' }), {});
   for (const [env, expected] of [
+    [{ STRATA_DGPU_DISPLAY: ' yes ' }, '15360'],
+    [{ STRATA_OS_PROFILE: ' linux_rocm_display ' }, '15360'],
     [{ STRATA_DGPU_DISPLAY: 'YeS' }, '15360'],
     [{ STRATA_OS_PROFILE: 'linux_rocm_display', STRATA_VRAM_CAP_MIB: '15872' }, '15360'],
     [{ STRATA_VRAM_CAP_MIB: '14900', STRATA_HIP_SAFE_CAP_MIB: '15872', STRATA_SAFE_HIP_CAP_MIB: '014800' }, '14800'],
@@ -329,6 +331,12 @@ test('packaged host includes the preset bridge needed before Glimmer can start',
 
 test('a cancel targets one load, waits for cleanup and cannot stop the next model', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'local-launch-'));
+  const original = process.env.HSA_OVERRIDE_GFX_VERSION;
+  process.env.HSA_OVERRIDE_GFX_VERSION = '11.0.0';
+  t.after(() => {
+    if (original === undefined) delete process.env.HSA_OVERRIDE_GFX_VERSION;
+    else process.env.HSA_OVERRIDE_GFX_VERSION = original;
+  });
   const llamaBin = join(dir, 'llama-server');
   const modelPath = join(dir, 'first.gguf');
   const connections = [];
@@ -350,6 +358,7 @@ test('a cancel targets one load, waits for cleanup and cannot stop the next mode
   writeFileSync(llamaBin, `#!/usr/bin/env node
 const arg = key => process.argv[process.argv.indexOf(key) + 1];
 require('node:http').createServer((req, res) => {
+  require('node:fs').writeFileSync(arg('--model') + '.env', process.env.HSA_OVERRIDE_GFX_VERSION ?? 'unset');
   const ready = require('node:fs').existsSync(arg('--model') + '.ready');
   res.end(JSON.stringify({data: ready ? [{id:arg('--alias')}] : []}));
 }).listen(+arg('--port'), '127.0.0.1');
@@ -381,6 +390,7 @@ require('node:http').createServer((req, res) => {
   writeFileSync(modelPath + '.ready', 'ok');
   const retry = await launcher.start(opts);
   assert.equal(retry.running, true);
+  assert.equal(readFileSync(modelPath + '.env', 'utf8'), 'unset');
   assert.equal(retry.operation, null);
   assert.equal(retry.starting, false);
   assert.match(retry.lastError, /Chat registration failed/);

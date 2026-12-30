@@ -83,7 +83,7 @@ test('real runner streams line-buffered progress and extracts output path', asyn
     child = new FakeChild();
     return child;
   };
-  const env = { HOME: '/h', STRATA_DRIVE_TEMP: '/should-not-leak', STRATA_SDCPP_BIN: '/opt/bin/sd-cli' };
+  const env = { HOME: '/h', GPU_MAX_HW_QUEUES: '4', HSA_OVERRIDE_GFX_VERSION: '11.0.0', STRATA_DRIVE_TEMP: '/should-not-leak', STRATA_SDCPP_BIN: '/opt/bin/sd-cli' };
   const runner = createRealMediaRunner({ env, exists, spawn });
   const lines = [];
   const done = runner.run({
@@ -95,6 +95,9 @@ test('real runner streams line-buffered progress and extracts output path', asyn
   assert.equal(spawned.cmd, '/opt/bin/sd-cli');
   assert.deepEqual(spawned.args, ['-m', 'model.gguf', '-p', 'cat']);
   assert.equal('STRATA_DRIVE_TEMP' in spawned.opts.env, false, 'zero SSD spill guard must strip drive temp');
+  assert.equal(spawned.opts.env.GPU_MAX_HW_QUEUES, undefined);
+  assert.equal(spawned.opts.env.HSA_OVERRIDE_GFX_VERSION, undefined);
+  assert.equal(env.GPU_MAX_HW_QUEUES, '4');
   assert.equal(spawned.opts.stdio.join(','), 'ignore,pipe,pipe');
 
   child.stdout.write('loading model\n| 2/4 -');

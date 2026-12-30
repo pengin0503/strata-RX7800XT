@@ -69,6 +69,12 @@ test('swiftLaunch derives --max-context, config max_ctx and active ctx from one 
     'qwen4-mix-s/Qwen4-35B-A3B-PLE-Q8_0.gguf', 'heretic-iq3xxs/expert-profile-swift-heretic.bin',
     ...['index.txt', 'dense.bin', 'tokenizer/vocab.json', 'tokenizer/merges.txt'].map(f => 'heretic-iq3xxs/pack-heretic-iq3xxs/' + f)]) put(file);
 
+  const original = process.env.HSA_OVERRIDE_GFX_VERSION;
+  process.env.HSA_OVERRIDE_GFX_VERSION = '11.0.0';
+  t.after(() => {
+    if (original === undefined) delete process.env.HSA_OVERRIDE_GFX_VERSION;
+    else process.env.HSA_OVERRIDE_GFX_VERSION = original;
+  });
   for (const ctx of SWIFT_SUPPORTED_CTX) {
     const plan = swiftLaunch(dir, { modelPath, preset: 'off', ctx, kv: 'int8' });
     t.after(plan.cleanup);
@@ -77,6 +83,7 @@ test('swiftLaunch derives --max-context, config max_ctx and active ctx from one 
     assert.equal(written.args[written.args.indexOf('--kv') + 1], 'int8');
     assert.equal(written.max_ctx, ctx);
     assert.equal(plan.config.ctx, ctx);
+    assert.equal(plan.env.HSA_OVERRIDE_GFX_VERSION, undefined);
     assert.equal(plan.env.STRATA_DRIVE_TEMP, undefined);
   }
   assert.throws(() => swiftLaunch(dir, { modelPath, preset: 'off', ctx: 8192 }), /コンテキスト長/);

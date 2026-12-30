@@ -404,6 +404,10 @@ class GlimmerBpeTokenizer {
       if (err) *err = "merge count exceeds TokenizerLimits::max_merges";
       return false;
     }
+    if (tokens.size() >= (size_t{1} << 21U) || merges.size() > (size_t{1} << 21U)) {
+      if (err) *err = "vocab or merge count exceeds packed merge table limit";
+      return false;
+    }
     for (const auto& t : tokens) {
       if (t.size() > limits.max_token_bytes) {
         if (err) *err = "token byte length exceeds TokenizerLimits::max_token_bytes";
@@ -788,27 +792,49 @@ class GlimmerBpeTokenizer {
   };
 
   // Flat open-addressing string_view -> token-id map over vocab_. Entries store
-  // the token index only while vocab_ is immutable during construction.
+  // the token index only while vocab_ is immutable during construction. Each
+  // slot packs a 21-bit token id and an 11-bit hash fingerprint in one 32-bit
+  // word so the table is half the size of a {hash,id} pair array.
   class FlatVocabIds {
    public:
+    static constexpr uint32_t kIdBits = 21U;
+    static constexpr uint32_t kIdMask = (1U << kIdBits) - 1U;
+    static constexpr uint32_t kEmptyId = kIdMask;
+
     explicit FlatVocabIds(const std::vector<std::string>& vocab) : vocab_(&vocab) {
       size_t cap = 1024U;
       while (cap < vocab.size() * 2U) cap <<= 1U;
       mask_ = cap - 1U;
-      slots_.assign(cap, Entry{0U, -1});
+      slots_.assign(cap, kEmptyId);
+    }
+
+    [[nodiscard]] static uint32_t hash_key(std::string_view key) noexcept {
+      const uint64_t h = std::hash<std::string_view>{}(key);
+      return static_cast<uint32_t>(h ^ (h >> 32U));
+    }
+
+    void prefetch_hash(uint32_t h) const noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+      __builtin_prefetch(&slots_[h & mask_]);
+#else
+      (void)h;
+#endif
     }
 
     void emplace_first(std::string_view key, int32_t id) noexcept {
-      if (id < 0) return;
+      if (id < 0 || static_cast<uint32_t>(id) >= kEmptyId) return;
       const uint32_t h = hash_key(key);
+      const uint32_t fp = h >> kIdBits;
       size_t i = h & mask_;
       for (;;) {
-        Entry& e = slots_[i];
-        if (e.id < 0) {
-          e = Entry{h, id};
+        const uint32_t slot = slots_[i];
+        const uint32_t existing = slot & kIdMask;
+        if (existing == kEmptyId) {
+          slots_[i] = (fp << kIdBits) | static_cast<uint32_t>(id);
           return;
         }
-        if (e.hash == h && std::string_view((*vocab_)[static_cast<size_t>(e.id)]) == key) {
+        if ((slot >> kIdBits) == fp &&
+            std::string_view((*vocab_)[static_cast<size_t>(existing)]) == key) {
           return; // Keep the first token id, matching unordered_map::emplace.
         }
         i = (i + 1U) & mask_;
@@ -816,43 +842,45 @@ class GlimmerBpeTokenizer {
     }
 
     [[nodiscard]] int32_t find(std::string_view key) const noexcept {
-      const uint32_t h = hash_key(key);
+      return find_hashed(key, hash_key(key));
+    }
+
+    [[nodiscard]] int32_t find_hashed(std::string_view key, uint32_t h) const noexcept {
+      const uint32_t fp = h >> kIdBits;
       size_t i = h & mask_;
       for (;;) {
-        const Entry& e = slots_[i];
-        if (e.id < 0) return -1;
-        if (e.hash == h && std::string_view((*vocab_)[static_cast<size_t>(e.id)]) == key) {
-          return e.id;
+        const uint32_t slot = slots_[i];
+        const uint32_t existing = slot & kIdMask;
+        if (existing == kEmptyId) return -1;
+        if ((slot >> kIdBits) == fp &&
+            std::string_view((*vocab_)[static_cast<size_t>(existing)]) == key) {
+          return static_cast<int32_t>(existing);
         }
         i = (i + 1U) & mask_;
       }
     }
 
    private:
-    struct Entry {
-      uint32_t hash;
-      int32_t id;
-    };
-    [[nodiscard]] static uint32_t hash_key(std::string_view key) noexcept {
-      const uint64_t h = std::hash<std::string_view>{}(key);
-      return static_cast<uint32_t>(h ^ (h >> 32U));
-    }
     const std::vector<std::string>* vocab_;
-    std::vector<Entry> slots_;
+    std::vector<uint32_t> slots_;
     size_t mask_{0U};
   };
 
   // Flat open-addressing (left_id, right_id) -> merge-rank table. The key
-  // domain is the full 64-bit packed pair space, so occupancy is tracked by a
-  // sentinel rank rather than a reserved key. Duplicate merge pairs keep the
-  // first rank exactly like unordered_map::emplace.
+  // is two token ids (each < 2^21) and the rank fits 21 bits, so one 64-bit
+  // slot holds empty/occupied state, both ids and the rank. Duplicate merge
+  // pairs keep the first rank exactly like unordered_map::emplace.
   class FlatMergeRanks {
    public:
     static constexpr uint32_t kNotFound = 0xFFFFFFFFU;
+    static constexpr uint64_t kEmptySlot = ~uint64_t{0};
+    static constexpr uint64_t kIdMask = (uint64_t{1} << 21U) - 1U;
+    static constexpr uint32_t kRankBits = 21U;
+    static constexpr uint64_t kRankMask = (uint64_t{1} << kRankBits) - 1U;
 
     void clear() noexcept {
       count_ = 0U;
-      if (!ranks_.empty()) std::fill(ranks_.begin(), ranks_.end(), kNotFound);
+      if (!slots_.empty()) std::fill(slots_.begin(), slots_.end(), kEmptySlot);
     }
 
     void reserve(size_t expected) {
@@ -861,34 +889,46 @@ class GlimmerBpeTokenizer {
                               ? std::numeric_limits<size_t>::max()
                               : (expected * 2U + 1U);
       while (cap < want) cap <<= 1U;
-      keys_.assign(cap, 0ULL);
-      ranks_.assign(cap, kNotFound);
+      slots_.assign(cap, kEmptySlot);
       mask_ = cap - 1U;
     }
 
+    void prefetch(uint64_t key) const noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+      if (mask_ != 0U) __builtin_prefetch(&slots_[static_cast<size_t>(mix(key)) & mask_]);
+#else
+      (void)key;
+#endif
+    }
+
     [[nodiscard]] bool emplace_first(uint64_t key, uint32_t rank) noexcept {
-      if (mask_ == 0U) return false;
+      if (mask_ == 0U || static_cast<uint64_t>(rank) > kRankMask) return false;
+      const uint64_t compact = compact_key(key);
+      if (compact == ~uint64_t{0}) return false;
+      const uint64_t packed = (compact << kRankBits) | static_cast<uint64_t>(rank);
       size_t i = static_cast<size_t>(mix(key)) & mask_;
       for (;;) {
-        const uint32_t existing = ranks_[i];
-        if (existing == kNotFound) {
-          keys_[i] = key;
-          ranks_[i] = rank;
+        const uint64_t slot = slots_[i];
+        if (slot == kEmptySlot) {
+          slots_[i] = packed;
           ++count_;
           return true;
         }
-        if (keys_[i] == key) return false;
+        if ((slot >> kRankBits) == compact) return false;
         i = (i + 1U) & mask_;
       }
     }
 
     [[nodiscard]] uint32_t find(uint64_t key) const noexcept {
       if (mask_ == 0U) return kNotFound;
+      const uint64_t compact = compact_key(key);
       size_t i = static_cast<size_t>(mix(key)) & mask_;
       for (;;) {
-        const uint32_t existing = ranks_[i];
-        if (existing == kNotFound) return kNotFound;
-        if (keys_[i] == key) return existing;
+        const uint64_t slot = slots_[i];
+        if (slot == kEmptySlot) return kNotFound;
+        if ((slot >> kRankBits) == compact) {
+          return static_cast<uint32_t>(slot & kRankMask);
+        }
         i = (i + 1U) & mask_;
       }
     }
@@ -896,6 +936,15 @@ class GlimmerBpeTokenizer {
     [[nodiscard]] size_t size() const noexcept { return count_; }
 
    private:
+    // Missing high bits of a token id mean the key cannot come from the
+    // packed vocab (guarded by load_from_vocab), so mark it unrepresentable.
+    [[nodiscard]] static uint64_t compact_key(uint64_t key) noexcept {
+      const uint64_t a = key >> 32U;
+      const uint64_t b = key & 0xFFFFFFFFULL;
+      if (a > kIdMask || b > kIdMask) return ~uint64_t{0};
+      return (a << 21U) | b;
+    }
+
     [[nodiscard]] static uint64_t mix(uint64_t x) noexcept {
       x ^= x >> 33U;
       x *= 0xff51afd7ed558ccdULL;
@@ -905,8 +954,7 @@ class GlimmerBpeTokenizer {
       return x;
     }
 
-    std::vector<uint64_t> keys_;
-    std::vector<uint32_t> ranks_;
+    std::vector<uint64_t> slots_;
     size_t mask_{0U};
     size_t count_{0U};
   };
@@ -926,22 +974,68 @@ class GlimmerBpeTokenizer {
       rules_.reserve(merges.size());
       merge_ranks_.clear();
       merge_ranks_.reserve(merges.size());
-      std::string joined;
-      for (std::string_view m : merges) {
-        if (m.size() > limits_.max_merge_bytes) continue;
-        const size_t sp = m.find(' ');
-        if (sp == std::string_view::npos || sp == 0U || sp + 1U >= m.size()) continue;
-        const int32_t left_id = ids.find(m.substr(0U, sp));
-        const int32_t right_id = ids.find(m.substr(sp + 1U));
-        if (left_id < 0 || right_id < 0) continue;
-        joined.assign(vocab_[static_cast<size_t>(left_id)]);
-        joined.append(vocab_[static_cast<size_t>(right_id)]);
-        const int32_t result_id = ids.find(joined);
-        if (result_id < 0) continue;
-        const uint64_t key = pack_pair(static_cast<uint32_t>(left_id),
-                                       static_cast<uint32_t>(right_id));
-        if (merge_ranks_.emplace_first(key, static_cast<uint32_t>(rules_.size()))) {
-          rules_.push_back({left_id, right_id, result_id});
+      // Batch the random vocab/merge table probes so their cache misses can
+      // overlap via software prefetch. Results are still committed in exact
+      // merge order, preserving first-rank semantics.
+      struct PendingMerge {
+        std::string_view left;
+        std::string_view right;
+        uint32_t hl{0U};
+        uint32_t hr{0U};
+        uint32_t hresult{0U};
+        int32_t left_id{-1};
+        int32_t right_id{-1};
+        uint64_t pair_key{0U};
+        bool valid{false};
+      };
+      constexpr size_t kBatch = 64U;
+      std::array<PendingMerge, kBatch> batch{};
+      std::array<std::string, kBatch> joined_batch{};
+      for (size_t base = 0U; base < merges.size(); base += kBatch) {
+        const size_t n = std::min(kBatch, merges.size() - base);
+        for (size_t k = 0U; k < n; ++k) {
+          auto& p = batch[k];
+          p = PendingMerge{};
+          const std::string_view m = merges[base + k];
+          if (m.size() > limits_.max_merge_bytes) continue;
+          const size_t sp = m.find(' ');
+          if (sp == std::string_view::npos || sp == 0U || sp + 1U >= m.size()) continue;
+          p.left = m.substr(0U, sp);
+          p.right = m.substr(sp + 1U);
+          const uint32_t hl = FlatVocabIds::hash_key(p.left);
+          const uint32_t hr = FlatVocabIds::hash_key(p.right);
+          p.hl = hl;
+          p.hr = hr;
+          p.valid = true;
+          ids.prefetch_hash(hl);
+          ids.prefetch_hash(hr);
+        }
+        for (size_t k = 0U; k < n; ++k) {
+          auto& p = batch[k];
+          if (!p.valid) continue;
+          p.left_id = ids.find_hashed(p.left, p.hl);
+          p.right_id = ids.find_hashed(p.right, p.hr);
+          if (p.left_id < 0 || p.right_id < 0) {
+            p.valid = false;
+            continue;
+          }
+          auto& joined = joined_batch[k];
+          joined.assign(vocab_[static_cast<size_t>(p.left_id)]);
+          joined.append(vocab_[static_cast<size_t>(p.right_id)]);
+          p.hresult = FlatVocabIds::hash_key(joined);
+          p.pair_key = pack_pair(static_cast<uint32_t>(p.left_id),
+                                 static_cast<uint32_t>(p.right_id));
+          ids.prefetch_hash(p.hresult);
+          merge_ranks_.prefetch(p.pair_key);
+        }
+        for (size_t k = 0U; k < n; ++k) {
+          auto& p = batch[k];
+          if (!p.valid) continue;
+          const int32_t result_id = ids.find_hashed(joined_batch[k], p.hresult);
+          if (result_id < 0) continue;
+          if (merge_ranks_.emplace_first(p.pair_key, static_cast<uint32_t>(rules_.size()))) {
+            rules_.push_back({p.left_id, p.right_id, result_id});
+          }
         }
       }
       return;

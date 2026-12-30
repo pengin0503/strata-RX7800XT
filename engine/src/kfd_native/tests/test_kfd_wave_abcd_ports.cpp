@@ -4592,6 +4592,116 @@ void test_tokenizer_flat_merge_ranks() {
     KFD_CHECK(got == ref_encode("<|eot|>abc"));
 }
 
+// 44c1. Batched flat vocab/merge tables match the unordered_map builder across
+// multiple batches, duplicate ranks spanning batches, malformed entries and
+// special-token spellings.
+void test_tokenizer_flat_build_batched_parity() {
+    using namespace strata::glimmer::tokenizer;
+    ByteUnicodeTable bt;
+    std::vector<std::string> tokens;
+    std::vector<int32_t> types;
+    for (uint32_t b = 0; b < 256U; ++b) {
+        tokens.push_back(bt.byte_to_utf8(static_cast<uint8_t>(b)));
+        types.push_back(1);
+    }
+    const std::string alpha = "abcdxyz0123456789";
+    for (char a : alpha) {
+        tokens.emplace_back(1, a);
+        types.push_back(1);
+    }
+    for (char a : alpha) {
+        for (char b : alpha) {
+            std::string t{a, b};
+            tokens.push_back(t);
+            types.push_back(1);
+        }
+    }
+    for (char a : alpha) {
+        for (char b : alpha) {
+            for (char c : alpha) {
+                std::string t{a, b, c};
+                tokens.push_back(t);
+                types.push_back(1);
+            }
+        }
+    }
+    tokens.emplace_back("<|eot|>");
+    types.push_back(3);
+    tokens.emplace_back("<|eom|>");
+    types.push_back(3);
+    const size_t token_base = tokens.size();
+    tokens.emplace_back("cd");
+    types.push_back(1);  // duplicate of an earlier ordinary token: first id wins
+
+    uint64_t state = 0xD1B54A32D192ED03ULL;
+    const auto next = [&]() {
+        state ^= state >> 12U;
+        state ^= state << 25U;
+        state ^= state >> 27U;
+        return state * 2685821657736338717ULL;
+    };
+    const auto pick_token = [&]() -> const std::string& {
+        return tokens[static_cast<size_t>(next() % token_base)];
+    };
+    std::vector<std::string> merges;
+    merges.reserve(4200U);
+    for (size_t i = 0; i < 4200U; ++i) {
+        if (i == 3 || i == 4097) {
+            merges.push_back("bad");  // no separator
+        } else if (i == 70 || i == 4100) {
+            merges.push_back(" a b");  // empty left
+        } else if (i == 130 || i == 4101) {
+            merges.push_back("a b ");  // right includes trailing space, missing
+        } else if (i == 200 || i == 4102) {
+            merges.push_back("nope nope");  // missing tokens
+        } else if (i == 250 || i == 4103) {
+            merges.push_back(std::string(9000, 'a'));  // over max_merge_bytes
+        } else {
+            const std::string& l = pick_token();
+            const std::string& r = pick_token();
+            // Some entries duplicate earlier batches; first rank must win.
+            if (i > 64 && (next() & 7ULL) == 0ULL && merges.size() > 2U) {
+                merges.push_back(merges[static_cast<size_t>(next() % (merges.size() - 1U))]);
+            } else {
+                merges.push_back(l + " " + r);
+            }
+        }
+    }
+    TokenizerLimits limits{};
+    limits.max_vocab_size = 512000u;
+    limits.max_merges = 1048576u;
+    std::string err_a, err_b;
+    GlimmerBpeTokenizer legacy, flat;
+    KFD_CHECK(legacy.load_from_vocab(tokens, merges, types, 256, 257, limits, &err_a, false));
+    KFD_CHECK(flat.load_from_vocab(tokens, merges, types, 256, 257, limits, &err_b, true));
+    KFD_CHECK(flat.vocab_size() == legacy.vocab_size());
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        KFD_CHECK(flat.token_bytes(static_cast<int32_t>(i), true) ==
+                  legacy.token_bytes(static_cast<int32_t>(i), true));
+    }
+    std::string text;
+    for (int t = 0; t < 200; ++t) {
+        text.clear();
+        const size_t len = static_cast<size_t>(next() % 80U);
+        for (size_t i = 0; i < len; ++i) {
+            if ((next() & 31ULL) == 0ULL) {
+                const char utf[] = "\xE6\x97\xA5\xE6\x9C\xAC\xF0\x9F\x98\x80\"\\\n";
+                text.append(utf, 3U + (next() % 10U));
+            } else {
+                text.push_back(alpha[static_cast<size_t>(next() % alpha.size())]);
+            }
+        }
+        if ((t % 7) == 0) text += " <|eot|> cd <|eom|>";
+        for (bool allow_special : {false, true}) {
+            std::vector<int32_t> id_a, id_b;
+            const bool ok_a = legacy.encode(text, id_a, allow_special, &err_a);
+            const bool ok_b = flat.encode(text, id_b, allow_special, &err_b);
+            KFD_CHECK(ok_a == ok_b && id_a == id_b);
+            if (ok_a) KFD_CHECK(legacy.decode(id_a, true) == flat.decode(id_b, true));
+        }
+    }
+}
+
 // 44d. Reusable BPE encode workspace and incremental ChatPromptCache parity.
 void test_tokenizer_encode_workspace_reuse() {
     using namespace strata::glimmer;
@@ -6445,6 +6555,7 @@ int main() {
     test_gguf_memory_load_path();
     test_tokenizer_flat_vocab_hash();
     test_tokenizer_flat_merge_ranks();
+    test_tokenizer_flat_build_batched_parity();
     test_tokenizer_encode_workspace_reuse();
     test_tokenizer_byte_pair_rank_table();
 #ifdef GLIMMER_HAVE_PCRE2

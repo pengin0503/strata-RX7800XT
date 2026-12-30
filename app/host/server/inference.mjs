@@ -15,7 +15,7 @@
 import * as supervisor from './supervisor.mjs';
 import { get as getStore } from './store.mjs';
 import { which } from './util.mjs';
-import { cancelOnAbort } from './stream-abort.mjs';
+import { chatOutput, readCompletion } from './completion-stream.mjs';
 import { samplingFromExpert } from './agent/llm-shape.mjs';
 
 /** Where Strata's own API worker listens by default (`serve/server.py`, `--port 8095`). */
@@ -99,8 +99,6 @@ function strataUrl() {
  * server because it happens to hold the port is exactly the silent substitution the architecture
  * forbids, so the identity check is required.
  */
-const MAX_SSE_BUFFER_CHARS = 4 * 1024 * 1024;
-
 // Keep the deadline alive through the body read: a starting worker may send
 // headers and then stall. These small discovery requests have no caller signal.
 async function probeJson(url, timeoutMs) {
@@ -394,17 +392,14 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
     throw new Error(`Engine responded ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`);
   }
 
-  const reader = res.body.getReader();
-  const stopListening = cancelOnAbort(reader, signal);   // the engine's request ends when the person leaves, even if fetch's own abort is not heard (stream-abort.mjs)
-  const decoder = new TextDecoder();
-  let buffer = '';
   let out = null;
   let promptTokens = null;
   let cachedTokens = null;
   let firstTokenAt = null;
   let streaming = true;
-  let writing = false;
-  let timings=null,finishReason=null;
+  let phase = '';
+  let toolResult = false;
+  let timings = null;
   /* The speed shown while it streams is the decode speed of everything generated, reasoning included, from the first token: tokens
      (one per streamed chunk, or characters / 4 when the server batches) over the time since the first token, never the visible
      answer over the whole wall time. The engine's own numbers replace it when the answer is done. */
@@ -426,111 +421,67 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
     : null;
   metricsTicker?.unref?.();
 
-  let streamDone = false;
+  const output = chatOutput((type, text) => {
+    if (phase !== type) {
+      if (type === 'reasoning') engine?.beginThinking();
+      else engine?.beginGenerating();
+      phase = type;
+    }
+    if (firstTokenAt === null) firstTokenAt = Date.now();
+    chunks++;
+    chars += text.length;
+    emitFrame({ type, text });
+    signal?.throwIfAborted();
+    liveStats();
+    signal?.throwIfAborted();
+  }, true);
+
+  let finishReason = 'stop';
   try {
     signal?.throwIfAborted();
-    emitFrame({ type: 'start', demo: false });
-    readLoop: for (;;) {
-      const { done, value } = await reader.read();
-      if (done) streamDone = true;
-      signal?.throwIfAborted();
-      buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
-      // The limit is per line, not per network packet. Do not allocate an
-      // entire array of lines, including frames that follow [DONE].
-      let start = 0, idx;
-      while ((idx = buffer.indexOf('\n', start)) >= 0) {
-        if (idx - start > MAX_SSE_BUFFER_CHARS) throw new Error('Engine SSE stream exceeded maximum line buffer size.');
-        const trimmed = buffer.slice(start, idx).trim();
-        start = idx + 1;
-        if (!trimmed.startsWith('data:')) continue;
-        const payload = trimmed.slice(5).trim();
-        if (payload === '[DONE]') break readLoop;
-        let parsed;
-        try {
-          parsed = JSON.parse(payload);
-        } catch {
-          continue;
-        }
-        if (!parsed || typeof parsed !== 'object') continue;
-        if (parsed.error) throw new Error(typeof parsed.error === 'string' ? parsed.error : (parsed.error.message ?? 'Inference failed.'));
-        if (parsed.strata_mcp) {
-          emitFrame({ type: 'native-tool', event: parsed.strata_mcp });
-          signal?.throwIfAborted();
-        }
-        if (parsed.timings) timings = parsed.timings;
-        const choice0 = parsed.choices?.[0];
-        if (choice0?.finish_reason) finishReason = choice0.finish_reason;
-
-        if (parsed.usage) {
-          if (Number.isFinite(parsed.usage.prompt_tokens)) promptTokens = parsed.usage.prompt_tokens;
-          if (Number.isFinite(parsed.usage.completion_tokens)) out = parsed.usage.completion_tokens;
-          if (Number.isFinite(parsed.usage.prompt_tokens_details?.cached_tokens)) cachedTokens = parsed.usage.prompt_tokens_details.cached_tokens;
-        }
-
-        const delta = choice0?.delta;
-        if (!delta) continue;
-
-        // Qwen3-style thinking models stream reasoning separately.
-        if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
-          if (firstTokenAt === null) {
-            engine?.beginThinking();
-            firstTokenAt = Date.now();
-          }
-          chunks++; chars += delta.reasoning_content.length;
-          emitFrame({ type: 'reasoning', text: delta.reasoning_content });
-          signal?.throwIfAborted();
-          liveStats();
-          signal?.throwIfAborted();
-        }
-        if (typeof delta.content === 'string' && delta.content) {
-          if (!writing) { engine?.beginGenerating(); writing = true; }
-          if (firstTokenAt === null) firstTokenAt = Date.now();
-          chunks++; chars += delta.content.length;
-          emitFrame({ type: 'delta', text: delta.content });
-          signal?.throwIfAborted();
-          liveStats();
-          signal?.throwIfAborted();
-        }
-      }
-      if (start) buffer = start >= buffer.length ? '' : buffer.slice(start);
-      if (buffer.length > MAX_SSE_BUFFER_CHARS) throw new Error('Engine SSE stream exceeded maximum line buffer size.');
-      if (done) break;
+    try {
+      emitFrame({ type: 'start', demo: false });
+    } catch (err) {
+      await Promise.resolve(res.body.cancel?.()).catch(() => {});
+      throw err;
     }
+    finishReason = await readCompletion(res.body, signal, (parsed) => {
+      if (parsed.error) throw new Error(typeof parsed.error === 'string' ? parsed.error : (parsed.error.message ?? 'Inference failed.'));
+      if (parsed.strata_mcp) {
+        const event = parsed.strata_mcp;
+        if (event.id && event.event === 'result' && event.ok === true) toolResult = true;
+        emitFrame({ type: 'native-tool', event });
+        signal?.throwIfAborted();
+      }
+      if (parsed.timings) timings = parsed.timings;
+      const usage = parsed.usage;
+      if (Number.isSafeInteger(usage?.prompt_tokens) && usage.prompt_tokens >= 0) promptTokens = usage.prompt_tokens;
+      if (Number.isSafeInteger(usage?.completion_tokens) && usage.completion_tokens > 0) out = usage.completion_tokens;
+      if (Number.isFinite(usage?.prompt_tokens_details?.cached_tokens)) cachedTokens = usage.prompt_tokens_details.cached_tokens;
+      return output.accept(parsed);
+    });
+    output.finish(toolResult, finishReason === 'length');
   } finally {
     streaming = false;
     if (metricsTicker) clearInterval(metricsTicker);
-    stopListening();
-    if (!streamDone) {
-      let cancelTimer = null;
-      try {
-        await Promise.race([
-          Promise.resolve(reader.cancel()).catch(() => {}),
-          new Promise((r) => {
-            cancelTimer = setTimeout(r, 1000);
-            cancelTimer.unref?.();
-          }),
-        ]);
-      } catch { /* already closed */ } finally {
-        if (cancelTimer !== null) clearTimeout(cancelTimer);
-      }
-    }
-    try { reader.releaseLock(); } catch { /* already released */ }
   }
 
   signal?.throwIfAborted();
   const endedAt = Date.now();
   const durationMs = Math.max(0, endedAt - started);
-  const decodeMs = firstTokenAt !== null ? Math.max(0, endedAt - firstTokenAt) : durationMs;
-  const rawTps = Number.isFinite(timings?.predicted_per_second) && timings.predicted_per_second >= 0
+  const decodeMs = firstTokenAt !== null ? Math.max(0, endedAt - firstTokenAt) : 0;
+  const measured = Number.isFinite(timings?.predicted_per_second) && timings.predicted_per_second > 0;
+  const rawTps = measured
     ? timings.predicted_per_second
     : out !== null && decodeMs > 0
       ? Number((out / (decodeMs / 1000)).toFixed(1))
       : null;
   const tps = Number.isFinite(rawTps) ? rawTps : null;
   const usageSource = promptTokens !== null && out !== null ? 'reported' : 'unavailable';
+  const tpsEstimated = tps !== null && !measured;
 
-  const result = { tokensIn: promptTokens, tokensOut: out, cachedTokens, tps, promptTps:Number.isFinite(timings?.prompt_per_second)?timings.prompt_per_second:null,hitRate:Number.isFinite(timings?.hit_rate)?timings.hit_rate:null,pcieShare:Number.isFinite(timings?.pcie_share)?timings.pcie_share:null,finishReason,durationMs, usageSource, ttftMs: firstTokenAt === null ? null : Math.max(0, firstTokenAt - started) };
-  emitFrame({ type: 'done', ...result, demo: false });
+  const result = { tokensIn: promptTokens, tokensOut: out, cachedTokens, tps, tpsEstimated, promptTps:Number.isFinite(timings?.prompt_per_second)?timings.prompt_per_second:null,hitRate:Number.isFinite(timings?.hit_rate)?timings.hit_rate:null,pcieShare:Number.isFinite(timings?.pcie_share)?timings.pcie_share:null,finishReason,durationMs, usageSource, ttftMs: firstTokenAt === null ? null : Math.max(0, firstTokenAt - started) };
+  emitFrame({ type: 'done', ...result, demo: false, ...(tps !== null ? { source: measured ? 'engine' : 'stream' } : {}) });
   return result;
 }
 

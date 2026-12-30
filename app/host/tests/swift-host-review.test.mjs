@@ -66,6 +66,7 @@ test('the startup deadline includes reading a stalled JSON body, not just receiv
 });
 
 const sse = delta => 'data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n';
+const complete = 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
 const streamOptions = { message: 'x', baseUrl: 'http://127.0.0.1:8095/v1' };
 
 test('SSE [DONE] stops parsing the current packet and cancels a still-open body', async t => {
@@ -85,7 +86,7 @@ test('SSE [DONE] stops parsing the current packet and cancels a still-open body'
 
 test('SSE size guard applies per line even with a large batch of complete lines', async t => {
   const frames = [];
-  const batch = (':' + ' '.repeat(1022) + '\n').repeat(4096) + sse({ content: 'last' });
+  const batch = (':' + ' '.repeat(1022) + '\n').repeat(4096) + sse({ content: 'last' }) + 'data: [DONE]\n';
   t.mock.method(globalThis, 'fetch', async () => new Response(batch));
   await proxyCompletion({ ...streamOptions, onFrame: f => frames.push(f) });
   assert.equal(frames.find(f => f.type === 'delta').text, 'last');
@@ -94,7 +95,7 @@ test('SSE size guard applies per line even with a large batch of complete lines'
 test('SSE still rejects a single oversized line with or without a delimiter', async t => {
   let suffix;
   t.mock.method(globalThis, 'fetch', async () => new Response('x'.repeat(4 * 1024 * 1024 + 1) + suffix));
-  for (suffix of ['', '\n']) await assert.rejects(proxyCompletion(streamOptions), /maximum line/);
+  for (suffix of ['', '\n']) await assert.rejects(proxyCompletion(streamOptions), /invalid stream event/);
 });
 
 test('abort during a reasoning delta suppresses content in the same frame', async t => {
@@ -297,7 +298,7 @@ test('native desktop temperature, including greedy zero, beats proxy defaults bu
   const sent = [];
   t.mock.method(globalThis, 'fetch', async (_, init) => {
     sent.push(JSON.parse(init.body));
-    return new Response('data: [DONE]\n\n');
+    return new Response(complete);
   });
   for (const [hint, value] of [[0.12, 0.12], [0, 0], [10, 2], [-2, 0], [null, 0.6], ['0', 0.6]]) {
     await proxyCompletion({ ...streamOptions, extra: { rx7800xtAutoTune: { temperature: hint } } });
@@ -312,7 +313,7 @@ test('native turn can explicitly opt out of a configured reasoning cap; missing 
   const sent = [];
   t.mock.method(globalThis, 'fetch', async (_, init) => {
     sent.push(JSON.parse(init.body));
-    return new Response('data: [DONE]\n\n');
+    return new Response(complete);
   });
   const { runTurn } = createTurnSubsystem({
     HERE: join(import.meta.dirname, '..', 'server'), WORKSPACE: home, store: { DATA_DIR: home, get: () => ({}) },
@@ -337,7 +338,7 @@ test('an externally launched Strata keeps native request controls, including no-
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (!url.endsWith('/chat/completions')) return probe(url);
     sent.push(JSON.parse(init.body));
-    return new Response('data: [DONE]\n\n');
+    return new Response(complete);
   });
   for (const [thinking, thinkingBudget, effort, budget] of [
     ['Max', 0, 'high', 0], ['Off', 100, 'none', undefined], ['Medium', 8192, 'medium', 8192],

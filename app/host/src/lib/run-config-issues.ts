@@ -17,6 +17,7 @@ export function issueText(issue: RunConfigIssue): string {
       case 'args-managed': return tr('Strata manages the network address, port and API key itself, so --host, --port and --api-key in "args" are not honoured.');
       case 'env-type': return tr('"env" must be an object of STRATA_ names with quoted text values.');
       case 'env-value': return tr('"env" entry {0} must be quoted text, for example "1".', [p.name]);
+      case 'rx7800xt-env-invariant': return tr('"{0}" ({1}) breaks an RX 7800 XT (gfx1101) runtime invariant: {2}', [p.name, p.value, p.reason]);
       case 'sampling-alias': return tr('"{0}" and "{1}" are the same setting. Keep only one.', [p.alias, p.canonical]);
       case 'object': return tr('"{0}" must be an object.', [p.key]);
       case 'positive-range': return tr('"{0}" must be greater than 0 and at most {1}, not {2}.', [p.key, p.max, p.value]);

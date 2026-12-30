@@ -165,20 +165,34 @@ function validateRunConfig(text, opts) {
     } else if (key === 'env') {
       if (!value || typeof value !== 'object' || Array.isArray(value)) add('error', 'env-type', key, {}, '"env" must be an object of names with quoted text values, for example { "STRATA_X": "1" }.');
       else {
+        const reportedEnv = new Set();
         for (const [name, v] of Object.entries(value)) {
           if (typeof v !== 'string' || name.includes('\0') || v.includes('\0')) add('error', 'env-value', key, { name }, `"env" entry ${name} must be quoted text, for example "1", not ${show(v)}.`);
         }
         if (profile?.platform === 'win32') {
-          for (const w of checkRx7800XtWin11Env(value, { profile })) add(w.level, w.code, w.key, w.params, w.message);
+          for (const w of checkRx7800XtWin11Env(value, { profile })) {
+            add(w.level, w.code, w.key, w.params, w.message);
+            if (w.params?.name) reportedEnv.add(w.params.name);
+          }
         } else if (profile && typeof value.GPU_MAX_HW_QUEUES === 'string') {
           // Queue overrides are discouraged on all platforms; Linux ROCm 10.2 allows HIP graphs.
           const queue = { GPU_MAX_HW_QUEUES: value.GPU_MAX_HW_QUEUES };
           for (const v of validateRuntimeEnvForProfile(profile, queue).violations) {
             add('warning', 'rx7800xt-hip-hw-queues', key, { name: v.key, value: show(v.value) }, v.reasonEn);
+            reportedEnv.add(v.key);
           }
         } else if (typeof value.GPU_MAX_HW_QUEUES === 'string' && value.GPU_MAX_HW_QUEUES.trim() !== '') {
           add('warning', 'rx7800xt-hip-hw-queues', key, { name: 'GPU_MAX_HW_QUEUES', value: show(value.GPU_MAX_HW_QUEUES) },
               'GPU_MAX_HW_QUEUES is set; leave it unset to avoid 16K prefill regression and ROCm HIP queue hangs (TheRock #9306).');
+          reportedEnv.add('GPU_MAX_HW_QUEUES');
+        }
+        // D2 + gfx1101 invariants: check ALL forbidden env entries in a hand-edited config,
+        // not just GPU_MAX_HW_QUEUES / Windows STRATA_HIP_GRAPH. The operating profile is used
+        // when hardware is known; universal all-OS invariants apply even without hardware context.
+        for (const v of validateRuntimeEnvForProfile(profile ?? 'linux_rocm_headless', value).violations) {
+          if (reportedEnv.has(v.key)) continue;
+          add('warning', 'rx7800xt-env-invariant', key, { name: v.key, value: v.value, reason: v.reasonEn },
+              `"${v.key}" (${v.value}) violates an RX 7800 XT (gfx1101) runtime invariant: ${v.reasonEn}`);
         }
       }
     } else if (key === 'sampling') {

@@ -124,9 +124,12 @@ export function createNativeControl({ directory, requests = () => [], changed = 
 
   const packaged = !!control;
   let packagedInstall = null, defaultId = null, closing = false;
+  // X19: monotonic generation on every emitted native-state snapshot, so the page can discard
+  // delayed SSE frames or earlier HTTP polls that arrive after a newer snapshot.
+  let generation = 0;
   const updateLog = line => { try { console.log(`update · ${line}`); } catch { /* no console */ } };
   const jobStore = createJobStore(join(directory, 'native-jobs.json'));
-  const emit = () => { const value = state(); jobStore.save(value.jobs); changed(value); };
+  const emit = () => { generation += 1; const value = state(); jobStore.save(value.jobs); changed(value); };
   const append = (instanceId, line) => {
     const entry = { at: new Date().toISOString(), instanceId, line: String(line).slice(0, 2000) };
     if (logCount < LOG_RING_CAP) {
@@ -200,13 +203,16 @@ export function createNativeControl({ directory, requests = () => [], changed = 
   const { writeUpdateResume, consumeUpdateResume, reloadFromResumeSnapshot, program, dismissRestart } = updater;
 
   function state() {
-    return formatNativeState({
-      snapshot, everRead, failedReads, readTries: READ_TRIES, preferences, modelsDirectory,
-      diskSpace, sourceMeta, instances, defaultId, stoppedForUpdate: updater.getStoppedForUpdate(),
-      jobs, packaged, control, previousEngine,
-      dataFolderOffline: packaged && isDataFolderOffline(currentModelsFolder()),
-      dflash2Capabilities: {dflash2:dflash2Served===true,dflash2Support,dflash2Selq4,dflash2Split},
-    });
+    return {
+      ...formatNativeState({
+        snapshot, everRead, failedReads, readTries: READ_TRIES, preferences, modelsDirectory,
+        diskSpace, sourceMeta, instances, defaultId, stoppedForUpdate: updater.getStoppedForUpdate(),
+        jobs, packaged, control, previousEngine,
+        dataFolderOffline: packaged && isDataFolderOffline(currentModelsFolder()),
+        dflash2Capabilities: {dflash2:dflash2Served===true,dflash2Support,dflash2Selq4,dflash2Split},
+      }),
+      generation,
+    };
   }
   const modelArena = id => ({ arenaGb: findCatalogSizeById(snapshot.catalog, id)?.experts_gb, engineVersion: snapshot.engine?.version ?? snapshot.installed?.engine?.version ?? null });
 

@@ -1,6 +1,7 @@
 import type { RememberedModelRecord } from './mixServeDesktopBridge.mjs';
 import { useEffect, useSyncExternalStore } from 'react';
 import { api } from './client';
+import { createNativeStateStore } from './native-state-store.ts';
 import type { Hardware, RuntimeModels } from './types';
 export interface GpuChoiceOption {key:string;cards:number[];label:string;verdict:'fits'|'tight'|'spills'|'unknown';words:string;notes:string[];recommended:boolean}
 export interface GpuChoice {options:GpuChoiceOption[];recommended:string|null;ignored:{name?:string;why_ignored:string}[];cards:number}
@@ -12,55 +13,45 @@ export interface NativeInstance {id:string;apiModelId:string;model:string;label:
 export interface NativeState {
   /** The host has not had an answer from Control yet (it is still starting): not "nothing installed". */
   checking?: boolean;
+  /** Monotonic host snapshot generation (X19): stale SSE/poll results with an older generation are ignored. */
+  generation?: number;
   /** The picture reader (strata-vision) is installed with the engine, so models marked for pictures can read them here. */
   /** Strata Control's view of the engine for this computer (the app): usable false = none found or recognised; `notice` says why in plain words. */
   engine?:{usable:boolean;notice?:string|null;wrongMake?:boolean;version?:string|null;/** Installed shape engines (e.g. strata-inkling, strata-hy4) reported by Control. */shapes?:{shape:string;component:string;usable:boolean;version?:string|null;backend?:string|null;notice?:string|null}[];/** What the last update check found newer (kept on this PC, read without the network): the engine, the app. */updateAvailable?:{engine?:string|null;app?:string|null}|null};
   visionReader?: boolean;/** The installed app (Strata Control is bundled): picture files, engines and updates go through it. */packaged?: boolean;available:boolean;repo:string;downloadDirectory?:string;/** Free bytes on the drive that holds the models folder. */downloadFreeBytes?:number|null;downloadTotalBytes?:number|null;/** The models folder exists but cannot be read (D5): keep settings and model list, show an offline notice. */dataFolderOffline?:boolean;version?:string|null;summary:string;error:string|null;catalog:{families:NativeFamily[];contexts:number[];recommendation:{family:string|null;model:string|null;context?:number;why?:string};context_note:string}|null;installed:{models:{model:string;config:string;model_name:string;ready:boolean;/** A custom build kept in place (Control writes its own run config, with these fields): only the run config is removed, never the person's files. */custom?:boolean;display_name?:string;base_family?:string;base_model?:string;custom_bytes?:number;/** A DeepSeek model of an earlier Strata (Control's models list: no longer run): its one line and Control's refusal. */retired?:{line:string;refusal:string};/** The picture-reading files are on this computer (notes-split-agent8.md, item 8). */visionPrepared?:boolean;/** The picture choice saved was made with a reader present (ui_vision_chosen): an off holds even without the picture files. */visionChosen?:boolean;/** The data folder the model's own run config keeps its pack and draft layer in (not the app's models folder). */runDataFolder?:string;context?:number;kv?:string;images?:string;visionEnabled?:boolean;visionDevice?:string;lowRamMode?:string;/** The Main / Helper / Off per card the model was last started with (its run config's gpu_roles), when it has them. */gpuRoles?:Record<string,string>;resourceProfile?:'work'|'performance';/** The Drafting choice saved with the model: auto | mtp | dflash2 | off. */drafting?:string;/** The context was picked by a person (a marker saved with the model); a saved 32K without it is the old default. */contextChosen?:boolean;dataFolder?:string;diskGb?:number;diskBytes?:number;/** Files this model shares with another (the picture reader, the draft layer): counted once, in `usage`. */sharedBytes?:number;/** What Delete frees: files in Strata's own folders that no other model uses. */removableGb?:number;missing_files?:string[]}[];/** What all models take on disk, from their real files, shared files counted once. */usage?:{total_bytes:number;total_gb:number;shared_bytes:number;shared_gb:number;models:Record<string,{bytes:number;gb:number}>}|null;data_folder:string;engine:{version:string|null}}|null;hardware:{ram_gb:number;engine_vendor?:string;gpus:{index:number;name:string;vram_gb:number;usable:boolean;/** SMs x clock: only the order between cards matters (strata_control/gpu_roles.py). */speed?:number;vendor?:string;uma?:boolean;/** a unified-memory chip's BIOS carve-out (setup.py amd_apply_uma) */dedicated_gb?:number;integrated?:boolean;unified_gb?:number;problem?:string|null}[]}|null;fields:NativeField[];instances:NativeInstance[];defaultId:string|null;/** Models an engine update stopped, to offer starting them again with the same settings (updated: false = the update did not finish, the old engine is unchanged). */stoppedForUpdate?:{updated:boolean;at:string;models:{id:string;label:string}[]}|null;jobs:NativeJob[];capabilities:{/** The engine serves DFlash2 (Control says): the Drafting choice then offers it. */dflash2?:boolean;/** Control's word that DFlash2 uses the converted pack (the selector as Q4_0 rows, 175 MiB less graphics memory): the fit says 0.72 GB instead of 0.89 */dflash2Selq4?:boolean;/** Control's plan: the all-cards split engine takes an Auto start on this computer (it runs the MTP, so Auto is the MTP, not DFlash2) */dflash2Split?:boolean;/** What was measured on this kind of card, in Control's words (null until Control answers). */dflash2Support?:{level:'tested'|'slower'|'untested';line:string}|null;responses?:boolean;updates:boolean;rollback:boolean;calibration:boolean;componentUpdates?:boolean}}
-let state:NativeState|null=null;
-let lastStateJson='';
-const listeners=new Set<()=>void>();
+const store=createNativeStateStore();
+export const nativeState=():NativeState|null=>store.get() as NativeState|null;
 /** True once the first read of the native state has ended, whatever its answer: until then the Models page must not pick a model of its own (#3740). */
 let settled=false;
 export const nativeSettled=()=>settled;
-export function subscribeNative(fn:()=>void){listeners.add(fn);return()=>{listeners.delete(fn);};}
-// An event or a newer completed request must not be rolled back by a
-// previously started poll. A new poll alone does not invalidate a reply.
-let issued = 0, accepted = 0;
-function put(value: NativeState, revision = ++issued) {
-  if (revision < accepted) return;
-  accepted = revision;
-  const nextJson = JSON.stringify(value);
-  if (state && nextJson === lastStateJson) return;
-  lastStateJson = nextJson;
-  state = value;
-  listeners.forEach(fn => fn());
-}
+export function subscribeNative(fn:()=>void){return store.subscribe(fn);}
 /** The host pushes its whole native state (jobs included) at every progress step: the page shows it at once, without waiting for the next poll. */
-export function applyNativeEvent(value:unknown){if(value&&typeof value==='object'&&'available' in value&&'jobs' in value)put(value as NativeState);}
+export function applyNativeEvent(value:unknown){if(value&&typeof value==='object'&&'available' in value&&'jobs' in value)store.put(value as NativeState);}
 const READ_LIMIT_MS=60000;
 const activeLightControllers=new Set<AbortController>();
 function read(force:boolean):Promise<void>{
- const revision = ++issued;
- const controller=new AbortController();
- if(!force)activeLightControllers.add(controller);
- const request=api.get<NativeState>(`/api/native${force?'?refresh=1':''}`,controller.signal);
+  const revision = store.nextRevision();
+  const controller=new AbortController();
+  if(!force)activeLightControllers.add(controller);
+  const request=api.get<NativeState>(`/api/native${force?'?refresh=1':''}`,controller.signal);
  // A read that never answers must not freeze the page: after the limit the next poll starts a fresh one.
  let stop:ReturnType<typeof setTimeout>|undefined;
  let timedOut=false;
  const limit=new Promise<never>((_,reject)=>{stop=setTimeout(()=>{timedOut=true;controller.abort();reject(new Error('The host did not answer in time.'));},READ_LIMIT_MS);});
- return Promise.race([request, limit]).then(value => {
-   if (!controller.signal.aborted) put(value, revision);
- }).catch(error => {
-   if (revision < accepted || (!timedOut && controller.signal.aborted) || !state) return;
-   put({
-     ...state, error: error instanceof Error ? error.message : String(error),
-     instances: (state.instances ?? []).map(i => ({ ...i, metrics: null, phase: 'unavailable' })),
-   }, revision);
- }).finally(() => {
-   clearTimeout(stop);
-   activeLightControllers.delete(controller);
-   if (!settled) { settled = true; listeners.forEach(fn => fn()); }
- });
+  return Promise.race([request, limit]).then(value => {
+    if (!controller.signal.aborted) store.put(value, revision);
+  }).catch(error => {
+    const current = nativeState();
+    if (revision < store.acceptedRevision() || (!timedOut && controller.signal.aborted) || !current) return;
+    store.put({
+      ...current, error: error instanceof Error ? error.message : String(error),
+      instances: (current.instances ?? []).map(i => ({ ...i, metrics: null, phase: 'unavailable' })),
+    }, revision);
+  }).finally(() => {
+    clearTimeout(stop);
+    activeLightControllers.delete(controller);
+    if (!settled) { settled = true; store.notify(); }
+  });
 }
 /* Two kinds of read that never wait for each other: the light poll (the host answers at once with the jobs it holds) and the forced read after an action (the host
    re-reads the installation, which can take many seconds while a download is writing). A slow forced read used to hold every later poll, so a running download looked stuck. */
@@ -85,7 +76,7 @@ export const nativePollDelay=(value:NativeState|null,isHidden=false):number|null
 function schedule(){
  if(timeout){clearTimeout(timeout);timeout=null;}
  if(!users)return;
- const wait=nativePollDelay(state,hidden());
+  const wait=nativePollDelay(nativeState(),hidden());
  if(wait===null)return;
  timeout=setTimeout(()=>{timeout=null;void refreshNative().finally(schedule);},wait);
 }
@@ -93,8 +84,8 @@ const shown=()=>{if(!hidden()&&users){void refreshNative();schedule();}};
 const onVisibility=()=>{if(hidden()){if(timeout){clearTimeout(timeout);timeout=null;}}else shown();};
 const identityNative=<T,>(s:NativeState|null):T=>s as unknown as T;
 export function useNative<T=NativeState|null>(selector:(s:NativeState|null)=>T=identityNative):T{
- const slice=useSyncExternalStore(subscribeNative,()=>selector(state),()=>selector(state));
- const running=useSyncExternalStore(subscribeNative,()=>state?.jobs?.some(j=>j.state==='running')??false,()=>false);
+  const slice=useSyncExternalStore(subscribeNative,()=>selector(nativeState()),()=>selector(nativeState()));
+  const running=useSyncExternalStore(subscribeNative,()=>nativeState()?.jobs?.some(j=>j.state==='running')??false,()=>false);
  useEffect(()=>{
   users++;if(!hidden())void refreshNative().finally(schedule);
   if(!watching&&typeof document!=='undefined'){watching=true;document.addEventListener('visibilitychange',onVisibility);window.addEventListener('focus',shown);}
@@ -129,7 +120,6 @@ export function rememberedTarget(
   return matches.size === 1 ? matches.values().next().value ?? null : null;
 }
 
-export const nativeState=()=>state;
 /** QAGUI 0213: the engine answered but Control's list of installed models has not arrived yet (the first seconds after a start): a downloaded model must not be offered as a download. */
 export const installedListPending=(value:Pick<NativeState,'available'|'installed'|'error'|'checking'>|null|undefined):boolean=>!!value&&(value.checking===true||value.available===true&&!value.installed&&!value.error);
 /** FIX-APP A2: the first-run "Your model" step has no version list yet because the host is still reading the PC (nothing read yet, Control still starting, or the engine
@@ -144,8 +134,9 @@ export function nativeRouting(native:NativeState|null,hardware:Hardware|null):Ru
 }
 export async function nativeAction<T=unknown>(path:string,body:unknown={}){const result=await api.post<T>(`/api/native/${path}`,body);
  // A started operation is a job: show it at once instead of waiting for the next read (the owner saw download progress only after switching tabs).
- const job=result as unknown as NativeJob|undefined;
- if(state&&job&&typeof job.id==='string'&&path==='operations'&&!(state.jobs??[]).some(j=>j.id===job.id)){put({ ...state, jobs: [...(state.jobs ?? []), job] });}
- await refreshNative(true);return result;}
+  const job=result as unknown as NativeJob|undefined;
+  const current=nativeState();
+  if(current&&job&&typeof job.id==='string'&&path==='operations'&&!(current.jobs??[]).some(j=>j.id===job.id)){store.put({ ...current, jobs: [...(current.jobs ?? []), job] });}
+  await refreshNative(true);return result;}
 
 export {nativeVersionLabel} from './native-catalog';

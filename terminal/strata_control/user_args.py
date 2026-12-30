@@ -24,6 +24,16 @@ from typing import Any
 USER_KEY = "user_args"
 WRITTEN_KEY = "args_written"
 
+#: Context-length aliases the engines accept for the same option (run_context.CONTEXT_FLAGS).
+#: A hand edit under one spelling replaces, rather than duplicates, a generated flag under another (D2).
+CONTEXT_ALIASES = frozenset({"--max-context", "--max-ctx", "--ctx", "--context"})
+#: Precedence of the aliases, matching contextForDrafter and run_context.context_option.
+CONTEXT_PRIORITY = ("--max-ctx", "--max-context", "--ctx", "--context")
+
+
+def _canon(flag: str) -> str:
+    return "--max-context" if flag in CONTEXT_ALIASES else flag
+
 #: option groups the engine takes more than one of, or that make sense only together: kept whole
 #: (the control vector options of the experimental speed projection and the person's own vectors, #3216)
 USER_KEPT_FLAGS = frozenset({"--control-vector", "--control-vector-scaled", "--control-vector-layer-range", "--cvec-mode",
@@ -65,11 +75,22 @@ def flag_of(group: list[str]) -> str:
     return group[0] if group and group[0].startswith("--") else ""
 
 
+def _dedup_context(gs: list[list[str]]) -> list[list[str]]:
+    """Collapse conflicting context-alias groups: the highest-priority spelling wins (last of that spelling)."""
+    keep = next((i for flag in CONTEXT_PRIORITY
+                 for i in (max((j for j, g in enumerate(gs) if flag_of(g) == flag), default=-1),)
+                 if i >= 0), None)
+    if keep is None:
+        return gs
+    return [g for i, g in enumerate(gs) if flag_of(g) not in CONTEXT_ALIASES or i == keep]
+
+
 def merge(args: Any, user: Any) -> list[str]:
-    """``args`` with the person's options on top: every group of ``args`` whose option the person set is replaced."""
-    ug = groups(user)
-    mine = {flag_of(g) for g in ug if flag_of(g)}
-    kept = [g for g in groups(args) if flag_of(g) not in mine]
+    """``args`` with the person's options on top: every group of ``args`` whose option the person set is replaced.
+    Context aliases resolve by option, so ``--max-ctx`` in user_args removes a generated ``--max-context``."""
+    ug = _dedup_context(groups(user))
+    mine = {_canon(flag_of(g)) for g in ug if flag_of(g)}
+    kept = [g for g in _dedup_context(groups(args)) if _canon(flag_of(g)) not in mine]
     return flat(kept + ug)
 
 
@@ -97,12 +118,20 @@ def capture(cfg: dict, skip=frozenset()) -> list[str]:
     written = cfg.get(WRITTEN_KEY)
     if isinstance(written, list) and isinstance(cfg.get("args"), list):
         cur, was = _by_flag(groups(cfg["args"])), _by_flag(groups(written))
+        canon_was = {_canon(f) for f in was}
+        canon_cur = {_canon(f) for f in cur}
         for flag, gs in cur.items():
             if flag and flag not in skip and was.get(flag) != gs:
                 mine[flag] = gs                       # added, or its value changed, by hand
         for flag in list(mine):
-            if flag in was and flag not in cur:
+            c = _canon(flag)
+            if (c in CONTEXT_ALIASES and c in canon_was and c not in canon_cur) or (c not in CONTEXT_ALIASES and flag in was and flag not in cur):
                 del mine[flag]                        # taken out of "args" by hand: the person no longer wants it
+    # Conflicting context aliases in user_args / hand edits collapse to the highest-priority one, keeping its spelling.
+    chosen = {flag for flag in mine if flag in CONTEXT_ALIASES}
+    best = next((flag for flag in CONTEXT_PRIORITY if flag in chosen), None)
+    for flag in chosen - {best}:
+        del mine[flag]
     return flat([g for gs in mine.values() for g in gs])
 
 
@@ -128,7 +157,8 @@ def dropped_by_setup(old_args: Any, new_args: Any, setup_flags: set[str] | froze
 
 def set_flag(user: list[str], flag: str, value: Any) -> list[str]:
     """``user`` with ``flag`` set to ``value`` (None: the person's option removed)."""
-    rest = [g for g in groups(user) if flag_of(g) != flag]
+    want = _canon(flag)
+    rest = [g for g in groups(user) if _canon(flag_of(g)) != want]
     if value is not None:
         rest.append([flag, *value_tokens(flag, value)])
     return flat(rest)

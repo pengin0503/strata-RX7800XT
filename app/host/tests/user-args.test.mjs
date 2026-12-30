@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createNativeControl } from '../server/native-control.mjs';
 import { resourceSettings, explicitReserve } from '../server/native-resources.mjs';
-import { capture, merge, groups, contextForDrafter } from '../server/native-user-args.mjs';
+import { capture, merge, groups, setFlag, stamped, contextFlagValue, contextForDrafter } from '../server/native-user-args.mjs';
 
 test('drafter repair preserves the requested or saved context (#9972)', () => {
   assert.equal(contextForDrafter('32768', { args: ['--max-context', '131072'] }), 32768);
@@ -182,4 +182,33 @@ test('3216: without any resource preference the load keeps them too, and the per
     assert.equal(run.args[run.args.indexOf('--spec') + 1], '2', 'a hand-changed --spec is the person\'s');
     assert.deepEqual(f.read().user_args, ['--spec', '2']);
   } finally { await f.native.close(); f.cleanup(); }
+});
+
+// D2 (v0.2.45/46 managed run config): --max-context, --max-ctx, --ctx and --context are aliases of one engine option.
+// A hand edit under one spelling replaced, rather than duplicated, the generated flag under another.
+const CONTEXT_FLAGS = new Set(['--max-context', '--max-ctx', '--ctx', '--context']);
+test('D2: context flag aliases resolve against user_args without duplicate flags', () => {
+  assert.deepEqual(merge(['--max-context', '32768', '--kv', 'int8'], ['--max-ctx', '65536']),
+    ['--kv', 'int8', '--max-ctx', '65536'], 'a hand-written --max-ctx replaces the generated --max-context');
+  assert.deepEqual(merge(['--max-context', '32768', '--ctx', '65536'], []),
+    ['--max-context', '32768'], 'duplicate aliases in the generated args collapse to the higher-priority spelling');
+  assert.deepEqual(merge(['--max-context=32768'], ['--context', '8192']),
+    ['--context', '8192'], 'an = value is recognised as the same option');
+  assert.deepEqual(setFlag(['--max-ctx', '65536', '--spec', '4'], '--max-context', '32768'),
+    ['--spec', '4', '--max-context', '32768'], 'setting one alias clears the others');
+  assert.deepEqual(setFlag(['--max-ctx', '65536', '--spec', '4'], '--max-context', null),
+    ['--spec', '4'], 'clearing one alias clears the others');
+  const hand = capture({ args: ['--max-context', '32768', '--max-ctx', '65536'], args_written: ['--max-context', '32768'],
+    user_args: ['--max-ctx', '65536', '--ctx', '8192'] });
+  assert.deepEqual(hand, ['--max-ctx', '65536'], 'conflicting aliases collapse to the higher-priority hand edit');
+  const gone = capture({ args: ['--kv', 'int8'], args_written: ['--max-ctx', '32768', '--kv', 'int8'],
+    user_args: ['--max-ctx', '65536'] });
+  assert.deepEqual(gone, [], 'removing a context alias from args drops the saved override regardless of spelling');
+  const stampedCfg = stamped({ args: ['--max-context', '32768', '--kv', 'int8'], args_written: ['--max-context', '32768', '--kv', 'int8'] },
+    ['--max-ctx', '65536']);
+  assert.equal(stampedCfg.args.filter(a => CONTEXT_FLAGS.has(a)).length, 1);
+  assert.deepEqual(stampedCfg.args, ['--kv', 'int8', '--max-ctx', '65536']);
+  assert.equal(contextFlagValue(['--max-ctx', '16384', '--ctx', '8192']), '16384');
+  assert.equal(contextFlagValue(['--max-context=4096', '--context', '8192']), '4096');
+  assert.equal(contextForDrafter(undefined, { args: ['--max-context', '32768'], user_args: ['--ctx', '65536'] }), 65536);
 });

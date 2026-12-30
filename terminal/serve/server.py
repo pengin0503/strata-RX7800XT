@@ -551,6 +551,30 @@ def _yields_max_env(raw) -> int:
     return v if v >= 0 else 2
 
 DEFAULT_YIELDS_MAX = _yields_max_env(os.environ.get("STRATA_YIELDS_MAX"))
+
+
+def _yields_max_config(cfg, env_default: int = DEFAULT_YIELDS_MAX) -> int:
+    """X26 part 2 (#10814): optional `"yields_max"` in the run config, overriding STRATA_YIELDS_MAX.
+
+    Absent or null keeps the env default; 0 disables BYIELD; a bad value refuses to start
+    rather than silently falling back to the env cap.
+    """
+    raw = cfg.get("yields_max") if isinstance(cfg, dict) else None
+    if raw is None:
+        return env_default
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(f'config "yields_max" must be a whole number >= 0 (0: never yield), not {raw!r}')
+    return raw
+
+
+def _apply_yields_max_config(cfg, target=None, env_default: int = DEFAULT_YIELDS_MAX) -> int:
+    """Resolve the run-config BYIELD cap and apply it to the request handler class."""
+    cap = _yields_max_config(cfg, env_default)
+    if target is not None:
+        target.YIELDS_MAX = cap
+    return cap
+
+
 # X25 (upstream v0.2.45 #11324 / #11411): opt-in unread-token queue estimate.  Default OFF: the queue keeps
 # full prompt lengths.  Only a yield-scheduling estimate; never used as KV-restore evidence.
 WAIT_UNREAD_TOKENS = os.environ.get("STRATA_SERVE_WAIT_UNREAD_TOKENS") == "1"
@@ -12406,6 +12430,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         per_replica = requested if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0 else 1
         svc.requested_slots = per_replica * len(groups) if groups else per_replica
     svc.answer_room = cfg.get("answer_room") is not False
+    if cfg.get("yields_max") is not None:             # X26 part 2 (#10814): run-config BYIELD cap, overrides STRATA_YIELDS_MAX
+        try:
+            cap = _apply_yields_max_config(cfg, StrataEngine)
+        except ValueError as e:
+            raise SystemExit(f"[strata] config {e}")
+        print(f"[strata] yield cap: at most {cap} BYIELD pause(s) per request "
+              "('yields_max' in the run config; 0 disables)", flush=True)
     svc.config_output_cap = max_tokens_from_config(cfg)  # a bad cap refuses to start instead of quietly vanishing
     if svc.inkling:                                     # #7043: a cap on the pictures the CPU picture reader gets (the reader the run config names, else CUDA and cpu), its own setting, 0 = off
         svc.inkling_cfg = cfg

@@ -56,7 +56,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         // Decode (bitwise-exact)
         {"STRATA_Q8_PACKED", "1"},
         {"STRATA_Q6_PACKED", "1"},
-        {"STRATA_MMVF_ROWS", "1"},
+        // STRATA_MMVF_ROWS omitted on discrete RDNA3 (64 MiB MALL + 60 CUs): bf16_f32_mmvf_multi_kernel
+        // beats bf16_f32_mmvf_rows_kernel by -21% to -50% across n_in={2048,2560,4096}, n_out=128..8192, T=2..6 (0 ULP exact).
 #if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
         // Disabled in HIP Qwen4 (q4_lite) build (ported from upstream v0.2.38 642d27b6): +17-29% decode without it.
         {"STRATA_ATTN_LANECELL", "1"},

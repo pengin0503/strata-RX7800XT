@@ -146,11 +146,19 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
     for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
     if (fast != 0 && n == 2560) {
         // BW-DENSE (STRATA_SMALL_UNR bit 1): 10 constant passes, bitwise identical to general loop.
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#pragma unroll 2
+#else
 #pragma unroll
+#endif
         for (int jj = 0; jj < 10; ++jj) gdn_ab_accum_pass<MAX_T, EXACT_T>(w4, x, acc, lane + 32 * jj, n, T);
     } else if (fast != 0 && n == 2048) {
-        // q4_lite (n = 2048: 8 constant passes, bitwise identical to general loop)
+        // q4_lite (n = 2048: 8 constant passes, bitwise identical to general loop; unroll 2 caps VGPRs <= 96 on gfx1101)
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#pragma unroll 2
+#else
 #pragma unroll
+#endif
         for (int jj = 0; jj < 8; ++jj) gdn_ab_accum_pass<MAX_T, EXACT_T>(w4, x, acc, lane + 32 * jj, n, T);
     } else {
         for (int j = lane; j < n / 8; j += 32) gdn_ab_accum_pass<MAX_T, EXACT_T>(w4, x, acc, j, n, T);
@@ -171,13 +179,20 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
     }
 }
 
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+constexpr int kGdnAbRowsPerBlock = 1;
+#else
+constexpr int kGdnAbRowsPerBlock = 2;
+#endif
+
 template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false>
-__global__ void __launch_bounds__(64, 4) gdn_ab_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
-                                                          const uint16_t* __restrict__ wb,
-                                                          const float* __restrict__ dt,
-                                                          const float* __restrict__ ssm_a, float* __restrict__ gate,
-                                                          float* __restrict__ beta, int n, int h_v, int T, int fast) {
-    gdn_ab_body<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
+__global__ void __launch_bounds__(32 * kGdnAbRowsPerBlock, (kGdnAbRowsPerBlock == 1 ? 8 : 4))
+gdn_ab_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
+                    const uint16_t* __restrict__ wb,
+                    const float* __restrict__ dt,
+                    const float* __restrict__ ssm_a, float* __restrict__ gate,
+                    float* __restrict__ beta, int n, int h_v, int T, int fast) {
+    gdn_ab_body<MAX_T, EXACT_T, kGdnAbRowsPerBlock>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
 }
 
 // 143-amdk (STRATA_FUSE_CONVAB): the conv + L2 norm and the a/b projections in ONE launch.  Compact 1D grid:
@@ -1087,18 +1102,19 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         std::fprintf(stderr, "gdn_ab_multi: invalid arguments\n");
         std::exit(1);
     }
-    const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
+    const unsigned blocks = (unsigned) ((2 * h_v + kGdnAbRowsPerBlock - 1) / kGdnAbRowsPerBlock);
+    const unsigned threads = (unsigned) (32 * kGdnAbRowsPerBlock);
     const int fast = gdn_ab_fast();
     cudaStream_t st = (cudaStream_t) stream;
     switch (n_tok) {
-        case 1: gdn_ab_multi_kernel<1, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
-        case 2: gdn_ab_multi_kernel<2, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
-        case 3: gdn_ab_multi_kernel<3, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
-        case 4: gdn_ab_multi_kernel<4, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
-        case 5: gdn_ab_multi_kernel<5, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
-        case 6: gdn_ab_multi_kernel<6, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
-        case 7: case 8: gdn_ab_multi_kernel<kVerifyNarrowT, false><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
-        default: gdn_ab_multi_kernel<kVerifyMaxT, false><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 1: gdn_ab_multi_kernel<1, true><<<blocks, threads, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 2: gdn_ab_multi_kernel<2, true><<<blocks, threads, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 3: gdn_ab_multi_kernel<3, true><<<blocks, threads, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 4: gdn_ab_multi_kernel<4, true><<<blocks, threads, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 5: gdn_ab_multi_kernel<5, true><<<blocks, threads, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 6: gdn_ab_multi_kernel<6, true><<<blocks, threads, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 7: case 8: gdn_ab_multi_kernel<kVerifyNarrowT, false><<<blocks, threads, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        default: gdn_ab_multi_kernel<kVerifyMaxT, false><<<blocks, threads, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
     }
     check("gdn_ab_multi");
 }

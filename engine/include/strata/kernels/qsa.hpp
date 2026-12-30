@@ -398,4 +398,9 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
                     const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
                     const KvHostPools* host = nullptr);
 
+/// Batched FP16 KV append: writes `n_tok` independent token steps in one launch (0 ULP identical to per-token kv_append_step).
+void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
+                     int step_stride, const float* kcur, const float* vcur, int kv_stride, int n_tok,
+                     const QsaShapes& s, void* stream, const KvHostPools* host = nullptr);
+
 }  // namespace strata::kernels

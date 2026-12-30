@@ -147,7 +147,13 @@ __global__ void __launch_bounds__(THREADS, 4) kv_append_kernel(
     uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
     const float* __restrict__ kcur, const float* __restrict__ vcur,
-    int kv_heads, int head_dim, int page_size, KvHostPools host) {
+    int kv_heads, int head_dim, int page_size, KvHostPools host,
+    int step_stride = 0, int kv_stride = 0) {
+    if (blockIdx.y > 0u) {
+        step += (size_t) blockIdx.y * (size_t) step_stride;
+        kcur += (size_t) blockIdx.y * (size_t) kv_stride;
+        vcur += (size_t) blockIdx.y * (size_t) kv_stride;
+    }
     const long long pos = (long long) __ldg(step + kStepPos);
     if (pos < 0) return;
     long long log_page, pos_in_page;
@@ -737,6 +743,41 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
             k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, hp);
     }
     finish_launch("kv_append", stream);
+}
+
+void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
+                     int step_stride, const float* kcur, const float* vcur, int kv_stride, int n_tok,
+                     const QsaShapes& s, void* stream, const KvHostPools* host) {
+    if (n_tok <= 0) return;
+    if (n_tok == 1) { kv_append_step(k_pool, v_pool, page_table, step, kcur, vcur, s, stream, host); return; }
+    validate(s, "kv_append_steps");
+    if (step == nullptr) fail("kv_append_steps: step is null");
+    const KvHostPools hp = host ? *host : KvHostPools{};
+    const uintptr_t cur_mask = reinterpret_cast<uintptr_t>(kcur) | reinterpret_cast<uintptr_t>(vcur);
+    const uintptr_t pool_mask = reinterpret_cast<uintptr_t>(k_pool) | reinterpret_cast<uintptr_t>(v_pool) |
+                                (hp.k_pool != nullptr
+                                     ? (reinterpret_cast<uintptr_t>(hp.k_pool) | reinterpret_cast<uintptr_t>(hp.v_pool))
+                                     : uintptr_t{0});
+    const bool stride_al16 = (kv_stride % 4) == 0;
+    const bool vec8 = stride_al16 && (s.head_dim % 8 == 0) && ((cur_mask & 15u) == 0u) && ((pool_mask & 15u) == 0u);
+    const bool vec4 = !vec8 && stride_al16 && (s.head_dim % 4 == 0) && ((cur_mask & 15u) == 0u) && ((pool_mask & 7u) == 0u);
+    if (vec8) {
+        const long long n8 = s.n_head_kv * (s.head_dim / 8);
+        kv_append_kernel<8><<<dim3(grid_for(n8, THREADS), (unsigned) n_tok), THREADS, 0, (cudaStream_t) stream>>>(
+            k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, hp,
+            step_stride, kv_stride);
+    } else if (vec4) {
+        const long long n4 = s.n_head_kv * (s.head_dim / 4);
+        kv_append_kernel<4><<<dim3(grid_for(n4, THREADS), (unsigned) n_tok), THREADS, 0, (cudaStream_t) stream>>>(
+            k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, hp,
+            step_stride, kv_stride);
+    } else {
+        const long long n = s.n_head_kv * s.head_dim;
+        kv_append_kernel<1><<<dim3(grid_for(n, THREADS), (unsigned) n_tok), THREADS, 0, (cudaStream_t) stream>>>(
+            k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, hp,
+            step_stride, kv_stride);
+    }
+    finish_launch("kv_append_steps", stream);
 }
 
 void qsa_index_step(const float* pooled, const float* q_idx, const float* bias, const QsaShapes& s,

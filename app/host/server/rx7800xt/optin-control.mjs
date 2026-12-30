@@ -131,6 +131,56 @@ export const OPTIN_FLAG_SPECS = Object.freeze([
     defaultValue: '0',
     category: 'decode',
   }),
+  // Design-origin KFD flags from the 2026-12-30 flag audit: previously only in the
+  // unreachable nested opt-in spec. Promote to the live GUI panel, still default-OFF.
+  Object.freeze({
+    key: 'STRATA_KFD_HETERO_CODEC_KV_ESTIMATE',
+    label: 'KFD Hetero Codec KV Estimate',
+    pr: 'port 46',
+    description: 'Pass the selected Global KV codec slab bytes to the heterogeneous 2-GPU split planner (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'vram',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_COMPRESSED_ROLLBACK',
+    label: 'KFD Compressed-KV Rollback Guard',
+    pr: 'port 44',
+    description: 'Enable the port 44 host-side compressed-KV rollback guard/planner (host guard only; unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'vram',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_PF128_HOT',
+    label: 'KFD PF128 Hot Row Prefill',
+    pr: 'port 47',
+    description: 'Enable the hot PF128 WMMA row-prefill path when KV codec and prefill gates are eligible (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'prefill',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_PF384',
+    label: 'KFD 384-Row WMMA Prefill Tile',
+    pr: 'Citri wiring',
+    description: 'Enable the 384-row WMMA prefill tile path when prefill width is at least 512 (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'prefill',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_SWA_CHECKPOINT',
+    label: 'KFD SWA Tail Checkpoints',
+    pr: 'v0.2.45 #11615',
+    description: 'Reserve GTT SWA ring tail checkpoints for serving prefix reuse (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'prefill',
+  }),
+  Object.freeze({
+    key: 'STRATA_KFD_SYSTEM_PREFIX',
+    label: 'KFD System-Prefix Checkpoint',
+    pr: 'design #35',
+    description: 'Arm the GTT system-prefix ring checkpoint for repeated system prompts on uncompressed FP16 KV (unmeasured on target hardware)',
+    defaultValue: '0',
+    category: 'prefill',
+  }),
 ]);
 
 export const OPTIN_FLAG_KEYS = Object.freeze(OPTIN_FLAG_SPECS.map(spec => spec.key));

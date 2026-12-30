@@ -24,6 +24,15 @@ const KFD_GUI_OPTINS = Object.freeze([
   'STRATA_KFD_STAGING_GAP_FILL',
   'STRATA_KFD_ROTG4_FP16_BUDGET',
 ]);
+/** Design-origin KFD flags promoted from the nested audit list to the live GUI panel; all default-OFF opt-ins. */
+const DESIGN_ORIGIN_KFD_OPTINS = Object.freeze([
+  'STRATA_KFD_HETERO_CODEC_KV_ESTIMATE',
+  'STRATA_KFD_COMPRESSED_ROLLBACK',
+  'STRATA_KFD_PF128_HOT',
+  'STRATA_KFD_PF384',
+  'STRATA_KFD_SWA_CHECKPOINT',
+  'STRATA_KFD_SYSTEM_PREFIX',
+]);
 
 test('every opt-in spec is default-OFF and covered by every preset', () => {
   assert.ok(OPTIN_FLAG_SPECS.length > 0);
@@ -80,6 +89,47 @@ test('new KFD opt-in toggles validate and flow into the engine environment only 
 
       const onEnv = linuxRocmEnv({}, { backend: 'hip' });
       for (const key of KFD_GUI_OPTINS) assert.equal(onEnv[key], '1', `${key} reaches engine env`);
+    } finally {
+      if (prev === undefined) delete process.env.STRATA_RX7800XT_OPTIN_FILE;
+      else process.env.STRATA_RX7800XT_OPTIN_FILE = prev;
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('design-origin KFD flags are live GUI opt-ins, default-OFF, and reach the engine env only when enabled', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-optin-design-origin-'));
+  try {
+    const storePath = join(dir, 'optin-flags.json');
+    const prev = process.env.STRATA_RX7800XT_OPTIN_FILE;
+    process.env.STRATA_RX7800XT_OPTIN_FILE = storePath;
+    try {
+      for (const key of DESIGN_ORIGIN_KFD_OPTINS) {
+        assert.ok(OPTIN_FLAG_KEYS.includes(key), `${key} exposed to the live GUI panel`);
+        const spec = OPTIN_FLAG_SPECS.find(s => s.key === key);
+        assert.equal(spec.defaultValue, '0', `${key} default OFF`);
+        assert.ok(spec.description.includes('unmeasured'), `${key} states its measurement status`);
+        assert.equal(normalizeOptinFlagsWithDefaults({})[key], '0', `${key} OFF with no saved flags`);
+        assert.equal(OPTIN_PRESETS.safe_default[key], '0');
+        assert.equal(OPTIN_PRESETS.vram_saver[key], '0');
+        assert.equal(OPTIN_PRESETS.max_experimental[key], '1');
+      }
+      // Opt-outs of adopted optimizations must never be implicitly enabled by max_experimental.
+      for (const optOut of ['STRATA_KFD_ROTG4_LEGACY', 'STRATA_KFD_NO_LM_SPLIT', 'STRATA_KFD_PREFILL_CANCEL']) {
+        assert.equal(OPTIN_FLAG_KEYS.includes(optOut), false, `${optOut} stays out of the boolean opt-in panel`);
+      }
+
+      const offEnv = linuxRocmEnv({}, { backend: 'hip' });
+      for (const key of DESIGN_ORIGIN_KFD_OPTINS) {
+        assert.equal(offEnv[key], undefined, `${key} not injected when OFF`);
+        assert.deepEqual(validateOptinFlags({ [key]: '1' }), { [key]: '1' });
+      }
+
+      writeFileSync(storePath, JSON.stringify(Object.fromEntries(DESIGN_ORIGIN_KFD_OPTINS.map(k => [k, '1']))));
+      assert.equal(loadOptinFlags(storePath)[DESIGN_ORIGIN_KFD_OPTINS[0]], '1');
+      const onEnv = linuxRocmEnv({}, { backend: 'hip' });
+      for (const key of DESIGN_ORIGIN_KFD_OPTINS) assert.equal(onEnv[key], '1', `${key} reaches engine env`);
     } finally {
       if (prev === undefined) delete process.env.STRATA_RX7800XT_OPTIN_FILE;
       else process.env.STRATA_RX7800XT_OPTIN_FILE = prev;

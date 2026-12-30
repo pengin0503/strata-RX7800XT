@@ -45,8 +45,7 @@ inline Mode parse_mode(const char* env) noexcept {
 
 inline Mode configured_mode() noexcept {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-    static const Mode m = parse_mode(std::getenv("STRATA_HIP_PREEMPT_VERIFY"));
-    return m;
+    return parse_mode(std::getenv("STRATA_HIP_PREEMPT_VERIFY"));
 #else
     return Mode::Off;
 #endif

@@ -81,6 +81,35 @@ test('resolveOptinSpecPayload rejects a degraded subset of the last known specs'
   assert.equal(serializeOptinFlags(draft, specs).STRATA_KFD_DROP_GGUF_CACHE, '1');
 });
 
+test('resolveOptinSpecPayload rejects partial drops even when unknown specs pad the list', () => {
+  const degradedSameLength = [
+    ...SERVER_SPECS.slice(0, -1),
+    { key: 'STRATA_UNKNOWN_PADDED' },
+  ];
+  const degradedLonger = [
+    ...SERVER_SPECS.slice(0, -1),
+    { key: 'STRATA_UNKNOWN_PADDED' },
+    { key: 'STRATA_UNKNOWN_EXTRA' },
+  ];
+  for (const candidate of [degradedSameLength, degradedLonger]) {
+    assert.deepEqual(
+      resolveOptinSpecPayload(candidate, SERVER_SPECS),
+      { specs: SERVER_SPECS, usable: false },
+      'added unknown keys must not mask a dropped previously-known toggle');
+    const { specs } = resolveOptinSpecPayload(candidate, SERVER_SPECS);
+    assert.equal(Object.keys(serializeOptinFlags(normalizeOptinFlags({}, specs), specs)).length,
+      SERVER_SPECS.length);
+  }
+  assert.deepEqual(
+    resolveOptinSpecPayload([...SERVER_SPECS].reverse(), SERVER_SPECS),
+    { specs: [...SERVER_SPECS].reverse(), usable: true },
+    'reordering the full known set is a usable response');
+  assert.equal(
+    resolveOptinSpecPayload([{ key: 'STRATA_RENAMED_A' }, { key: 'STRATA_RENAMED_B' }], SERVER_SPECS).usable,
+    true,
+    'a zero-overlap replacement spec set is not a partially degraded response');
+});
+
 test('fallback presets match every recovered spec and the server preset policy', () => {
   const presets = deriveFallbackOptinPresets(SERVER_SPECS);
   assert.deepEqual(Object.keys(presets).sort(), ['max_experimental', 'safe_default', 'vram_saver']);

@@ -51,14 +51,22 @@ export function recoverOptinFlagSpecs(
   return parseOptinSpecs(previous) ?? FALLBACK_OPTIN_SPECS;
 }
 
-/** True when every key in `candidate` appears in `known`, and at least one known key is missing. */
-function isStrictSpecSubset(
+/**
+ * True when `candidate` looks like a partially degraded version of `known`:
+ * it retains some previously known toggles but drops at least one, regardless of
+ * whether added/unknown keys make it as long as or longer than `known`.
+ * A wholly distinct replacement spec set (zero overlap) is not a degraded response.
+ */
+function isDegradedSpecResponse(
   candidate: readonly OptinFlagSpec[],
   known: readonly OptinFlagSpec[],
 ): boolean {
-  if (candidate.length >= known.length) return false;
-  const knownKeys = new Set(known.map(spec => spec.key));
-  return candidate.every(spec => knownKeys.has(spec.key));
+  const candidateKeys = new Set(candidate.map(spec => spec.key));
+  let overlap = 0;
+  for (const spec of known) {
+    if (candidateKeys.has(spec.key)) overlap += 1;
+  }
+  return overlap > 0 && overlap < known.length;
 }
 
 /**
@@ -72,7 +80,7 @@ export function resolveOptinSpecPayload(
 ): { specs: readonly OptinFlagSpec[]; usable: boolean } {
   const parsed = parseOptinSpecs(raw);
   const previousSpecs = parseOptinSpecs(previous);
-  if (parsed && !(previousSpecs && isStrictSpecSubset(parsed, previousSpecs))) {
+  if (parsed && !(previousSpecs && isDegradedSpecResponse(parsed, previousSpecs))) {
     return { specs: parsed, usable: true };
   }
   return { specs: recoverOptinFlagSpecs(previous), usable: false };

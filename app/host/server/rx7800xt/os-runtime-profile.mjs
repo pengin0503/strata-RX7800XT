@@ -229,6 +229,13 @@ export function resolveOsRuntimeProfile(options = {}) {
   return detectOsRuntimeProfile(options);
 }
 
+/** Frozen keys of every all-OS forbidden present variable (`FORBIDDEN_VAR_ALL_OS`).
+ * Single source of truth for both run-config diagnostics and native spawn sanitization,
+ * so a hard invariant such as STRATA_DRIVE_TEMP unset (0 B SSD spill) cannot drift. */
+export function forbiddenPresentEnvKeys() {
+  return Object.freeze(FORBIDDEN_PRESENT_ALL_OS_VARS.map(rule => rule.key));
+}
+
 /** For advisory displays only: never substitute another OS's limits when
  * the profile cannot be resolved. Runtime selection itself stays strict. */
 export function reportingOsRuntimeProfile(options) {

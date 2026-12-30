@@ -8,7 +8,7 @@ import { withoutParallel, FALLBACK_NOTE } from './native-parallel.mjs';
 import { saferStart } from './native-resources.mjs';
 import { plainError, PHASE_TEXT, UPDATE_WAITING_FOR_LOCK, APP_UPDATER_NOT_READY, APP_CHECK_FAILED, CONTROL_UPDATED } from './update-messages.mjs';
 import { engineRefusal } from './engine-version.mjs';
-import { detectOsRuntimeProfile } from './rx7800xt/os-runtime-profile.mjs';
+import { detectOsRuntimeProfile, forbiddenPresentEnvKeys } from './rx7800xt/os-runtime-profile.mjs';
 import { VRAM_CAP_KEYS, explicitVramCapMiB } from './rx7800xt/vram-budget.mjs';
 import { loadOptinFlags } from './rx7800xt/optin-control.mjs';
 import { applyRx7800xtLinuxOptimizations } from './rx7800xt/linux-spawn-optimizer.mjs';
@@ -18,6 +18,7 @@ const STARTUP_WAIT_EXPIRED_RE = /startup_wait_expired|runtime operation wait exp
 const ACCESS_DENIED_RE = /PermissionError|access is denied|EACCES/i;
 const OFFICIAL_STRATA_REMOTE_RE = /^https:\/\/github\.com\/Niko1221\/Strata(?:\.git)?\s*$/;
 const CUDA_ENV_KEYS = ['CUDA_HOME', 'CUDA_PATH'];
+const FORBIDDEN_SPAWN_ENV_KEYS = forbiddenPresentEnvKeys();
 
 export function sleep(ms) {
   return new Promise(resolve => {
@@ -110,8 +111,10 @@ function cachedDirExists(dir) {
 export function linuxRocmEnv(baseEnv, { backend = null } = {}) {
   if (process.platform !== 'linux' || !baseEnv || typeof baseEnv !== 'object') return baseEnv;
   const next = { ...baseEnv };
-  delete next.GPU_MAX_HW_QUEUES;
-  delete next.HSA_OVERRIDE_GFX_VERSION;
+  // Hard invariant (AGENTS.md, #7682 0-SSD guard): STRATA_DRIVE_TEMP must stay unset on every
+  // launch path, including a hand-edited run config's "env". Strip all all-OS forbidden present
+  // variables from the runtime profile SSOT so diagnostics and spawn cannot drift apart.
+  for (let i = 0; i < FORBIDDEN_SPAWN_ENV_KEYS.length; i++) delete next[FORBIDDEN_SPAWN_ENV_KEYS[i]];
   if (baseEnv.STRATA_RX7800XT_AUTO_OPT !== '0') {
     for (let i = 0; i < LINUX_ROCM_NON_CAP_DEFAULTS.length; i++) {
       const pair = LINUX_ROCM_NON_CAP_DEFAULTS[i];

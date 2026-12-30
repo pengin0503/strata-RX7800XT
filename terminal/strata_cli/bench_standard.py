@@ -59,6 +59,9 @@ SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "prese
 TEMPLATE_KWARGS = {"enable_thinking": True, "preserve_thinking": True}
 PHASES = ("warmup", "performance", "sanity", "concurrency")
 PLANNED = {"warmup": 1, "performance": 9, "sanity": 12, "concurrency": 12}
+#: N10 (upstream v0.2.45): "strata" uses the engine's own timings; "other" uses the client's monotonic
+#: wall clock for BOTH prompt and decode, so any OpenAI-compatible server is measured on the same clock.
+ENGINE_MODES = ("strata", "other")
 PERFORMANCE_CASES = ("short", "prompt-4k", "prompt-16k")
 METRICS = (("prompt_tps", "tokens/s"), ("decode_tps", "tokens/s"), ("ttft_s", "s"),
            ("first_answer_s", "s"), ("total_s", "s"))
@@ -386,10 +389,13 @@ def _round(value: float | None) -> float | None:
     return round(float(value), 6)
 
 
-def record_of(spec: dict, raw: dict, meta: dict, why: facts.Why | None = None) -> tuple[dict, dict, dict]:
-    """-> (the report's request record, evidence for outputs.jsonl, extras for the report's `extensions`)."""
+def record_of(spec: dict, raw: dict, meta: dict, why: facts.Why | None = None, *, engine_mode: str = "strata") -> tuple[dict, dict, dict]:
+    """-> (the report's request record, evidence for outputs.jsonl, extras for the report's `extensions`).
+    N10: with `engine_mode='other'`, BOTH prompt and decode speeds come from the client's monotonic
+    wall clock (never engine-internal `timings`), so external OpenAI-compatible engines and Strata
+    are measured on the exact same clock."""
     usage = raw["usage"] if isinstance(raw.get("usage"), dict) else {}
-    timings = raw["timings"] if isinstance(raw.get("timings"), dict) else {}
+    timings = {} if engine_mode == "other" else (raw["timings"] if isinstance(raw.get("timings"), dict) else {})
     details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
     error = raw["error"]
     finish = raw["finish_reason"]
@@ -409,35 +415,52 @@ def record_of(spec: dict, raw: dict, meta: dict, why: facts.Why | None = None) -
 
     input_tokens, output_tokens = _count(usage.get("prompt_tokens")), _count(usage.get("completion_tokens"))
     cached, cached_source = _count(details.get("cached_tokens")), "usage.prompt_tokens_details.cached_tokens"
-    if cached is None:
+    if cached is None and engine_mode != "other":
         cached, cached_source = _count(timings.get("cache_n")), "timings.cache_n"
     read, read_source = _count(timings.get("prompt_n")), "timings.prompt_n"
     if read is None and input_tokens is not None and cached is not None and cached <= input_tokens:
         read, read_source = input_tokens - cached, "derived: usage.prompt_tokens - cached tokens"
-    prompt_s = _number(timings.get("prompt_ms"))
-    prompt_s = prompt_s / 1000 if prompt_s is not None else None
-    decode_s = _number(timings.get("predicted_ms"))
-    decode_s = decode_s / 1000 if decode_s is not None else None
-    rate, predicted_n = _number(timings.get("predicted_per_second")), _count(timings.get("predicted_n"))
-    decode_tokens, decode_source, note = None, None, None
-    if rate is not None and decode_s:
-        implied = round(rate * decode_s)
-        # the engine rounds its rate to 0.1 tokens/s, so the implied count is good to about 0.05 * decode_s tokens
-        if predicted_n is not None and abs(predicted_n - implied) <= 0.05 * decode_s + 1:
-            decode_tokens, decode_source = predicted_n, "timings.predicted_n (agrees with timings.predicted_per_second x predicted_ms)"
-        else:
-            decode_tokens = implied
-            decode_source = "derived: timings.predicted_per_second x timings.predicted_ms / 1000 (the count the engine's rate used)"
-            if predicted_n is not None:
-                note = (f"timings.predicted_n is {predicted_n} but the engine's decode rate and time imply {implied} tokens; "
-                        "the implied count is used because it is the one the rate was computed from")
-    elif predicted_n is not None:
-        decode_tokens, decode_source = predicted_n, "timings.predicted_n (no decode rate to check it against)"
-    if note is None and output_tokens is not None and decode_tokens is not None and output_tokens != decode_tokens:
-        note = (f"API usage.completion_tokens is {output_tokens}; the engine's decode count is {decode_tokens}. The engine count "
-                "feeds decode_tps; the API count feeds the concurrent aggregate")
-    prompt_tps = (read / prompt_s) if (read and prompt_s and prompt_s > 0 and math.isfinite(prompt_s)) else None
-    decode_tps = (decode_tokens / decode_s) if (decode_tokens and decode_s and decode_s > 0 and math.isfinite(decode_s)) else None
+    elif read is None and engine_mode == "other" and input_tokens is not None:
+        read, read_source = input_tokens, "usage.prompt_tokens (client-clock mode)"
+    note = None
+    if engine_mode == "other":
+        ttft_val = first[0] if first else None
+        total_val = round((raw["t_end"] - t0) / 1e9, 6)
+        prompt_s = ttft_val if (ttft_val is not None and ttft_val > 0) else None
+        decode_s = (total_val - ttft_val) if (ttft_val is not None and total_val > ttft_val) else None
+        decode_tokens = output_tokens
+        decode_source = "usage.completion_tokens (client-clock mode)" if output_tokens is not None else None
+        note = "client wall-clock timing used (--engine other)"
+        prompt_tps = (read / prompt_s) if (read and prompt_s and math.isfinite(prompt_s)) else None
+        # Exclude the first generated token from client-clock decode: TTFT already accounts for it
+        # (upstream N10), so both engines are compared on the same post-first-token decode clock.
+        decode_tps = ((max(0, decode_tokens - 1) / decode_s) if (decode_tokens and decode_tokens > 1 and decode_s)
+                      else (decode_tokens / decode_s if decode_tokens and decode_s else None))
+    else:
+        prompt_s = _number(timings.get("prompt_ms"))
+        prompt_s = prompt_s / 1000 if prompt_s is not None else None
+        decode_s = _number(timings.get("predicted_ms"))
+        decode_s = decode_s / 1000 if decode_s is not None else None
+        rate, predicted_n = _number(timings.get("predicted_per_second")), _count(timings.get("predicted_n"))
+        decode_tokens, decode_source, note = None, None, None
+        if rate is not None and decode_s:
+            implied = round(rate * decode_s)
+            # the engine rounds its rate to 0.1 tokens/s, so the implied count is good to about 0.05 * decode_s tokens
+            if predicted_n is not None and abs(predicted_n - implied) <= 0.05 * decode_s + 1:
+                decode_tokens, decode_source = predicted_n, "timings.predicted_n (agrees with timings.predicted_per_second x predicted_ms)"
+            else:
+                decode_tokens = implied
+                decode_source = "derived: timings.predicted_per_second x timings.predicted_ms / 1000 (the count the engine's rate used)"
+                if predicted_n is not None:
+                    note = (f"timings.predicted_n is {predicted_n} but the engine's decode rate and time imply {implied} tokens; "
+                            "the implied count is used because it is the one the rate was computed from")
+        elif predicted_n is not None:
+            decode_tokens, decode_source = predicted_n, "timings.predicted_n (no decode rate to check it against)"
+        if note is None and output_tokens is not None and decode_tokens is not None and output_tokens != decode_tokens:
+            note = (f"API usage.completion_tokens is {output_tokens}; the engine's decode count is {decode_tokens}. The engine count "
+                    "feeds decode_tps; the API count feeds the concurrent aggregate")
+        prompt_tps = (read / prompt_s) if (read and prompt_s and prompt_s > 0 and math.isfinite(prompt_s)) else None
+        decode_tps = (decode_tokens / decode_s) if (decode_tokens and decode_s and decode_s > 0 and math.isfinite(decode_s)) else None
     if prompt_tps is not None and not math.isfinite(prompt_tps):
         prompt_tps = None
     if decode_tps is not None and not math.isfinite(decode_tps):
@@ -510,8 +533,9 @@ def skipped_record(spec: dict, reason: str) -> tuple[dict, dict, dict]:
 class Collector:
     """Runs the scheduled requests in order and keeps their records."""
 
-    def __init__(self, target: Target, corpus: Corpus, model: str | None, log, timeout_s: float):
+    def __init__(self, target: Target, corpus: Corpus, model: str | None, log, timeout_s: float, *, engine_mode: str = "strata"):
         self.target, self.corpus, self.model, self.log, self.timeout_s = target, corpus, model, log, timeout_s
+        self.engine_mode = engine_mode
         self.meta = {row["id"]: row for row in corpus.build["requests"]}
         self.results: dict[str, tuple[dict, dict, dict]] = {}
         self.abort: str | None = None
@@ -519,12 +543,14 @@ class Collector:
         self.total = sum(PLANNED[p] for p in ("warmup", "performance", "sanity"))
 
     def finish(self, spec: dict, raw: dict) -> dict:
-        result = record_of(spec, raw, self.meta[spec["id"]])
+        result = record_of(spec, raw, self.meta[spec["id"]], engine_mode=self.engine_mode)
         self.results[spec["id"]] = result
         return result[0]
 
     def alive(self) -> bool:
         health = self.target.get("/health", timeout=5)
+        if self.engine_mode == "other":
+            return bool(health) or bool(self.target.get("/v1/models", timeout=5))
         return bool(health and health.get("service") == "strata")
 
     def one(self, spec: dict) -> None:
@@ -914,9 +940,12 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
         corpus: Corpus | None = None, declared: dict | None = None, plan: dict | None = None,
         engine_log: Path | None = None, engine_run_log: tuple[Path | None, int] | None = None, command: str = "strata bench run --suite standard-v1",
         log=lambda message: None, timeout_s: float = REQUEST_TIMEOUT_S, started_engine: bool = False,
-        hash_model: bool = True, profile: str | None = None) -> tuple[dict, Path]:
+        hash_model: bool = True, profile: str | None = None, engine_mode: str = "strata") -> tuple[dict, Path]:
     """Run the protocol against `target` and write the report into the new directory `out` (or a new folder named
-    <date>-standard-<gpu>-<run id> under `out_root`). -> (the result, the folder)."""
+    <date>-standard-<gpu>-<run id> under `out_root`). -> (the result, the folder).
+    N10: `engine_mode='other'` enables client-side wall-clock timing against any OpenAI-compatible server."""
+    if engine_mode not in ENGINE_MODES:
+        raise ProfileError(f"--engine must be one of {', '.join(ENGINE_MODES)}", 2)
     declared = {"track": "custom", "track_notes": "no notes given by the operator", **(declared or {})}
     if declared["track"] not in ("default", "custom"):
         raise ProfileError("--track must be default or custom", 2)
@@ -926,14 +955,25 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
     if out is None and out_root is None:
         raise ProfileError("benchmark needs an output directory", 2)
     health = target.get("/health", timeout=10)
-    if not health or health.get("service") != "strata":
-        raise ProfileError(no_server_text(target.root, profile), 5)
-    if health.get("loaded") is not True:
-        raise ProfileError("the server has no model loaded; the benchmark needs a loaded model", 5)
-    props = target.get("/props", timeout=15)
-    status = target.get("/v1/status", timeout=15) or {}
-    if props is None:
-        raise ProfileError("the server did not answer /props (an API key may be needed: STRATA_API_KEY)", 5)
+    if engine_mode == "other":
+        models_resp = target.get("/v1/models", timeout=10) or {}
+        if not health and not models_resp:
+            raise ProfileError(f"No OpenAI-compatible server answers at {target.root}.", 5)
+        props = target.get("/props", timeout=15) or {}
+        if not props.get("model_alias"):
+            mdata = models_resp.get("data") if isinstance(models_resp, dict) else None
+            if isinstance(mdata, list) and mdata and isinstance(mdata[0], dict) and mdata[0].get("id"):
+                props["model_alias"] = str(mdata[0]["id"])
+        status = target.get("/v1/status", timeout=10) or {}
+    else:
+        if not health or health.get("service") != "strata":
+            raise ProfileError(no_server_text(target.root, profile), 5)
+        if health.get("loaded") is not True:
+            raise ProfileError("the server has no model loaded; the benchmark needs a loaded model", 5)
+        props = target.get("/props", timeout=15)
+        status = target.get("/v1/status", timeout=15) or {}
+        if props is None:
+            raise ProfileError("the server did not answer /props (an API key may be needed: STRATA_API_KEY)", 5)
     redact = facts.redactor(target.key or "")
     why = facts.Why()
     reasons_nonconforming: list[str] = []
@@ -985,7 +1025,7 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
         out_root.mkdir(parents=True, exist_ok=True)
     _private_mkdir(out, parents=False, exist_ok=False)
     started_at = _now()
-    collector = Collector(target, corpus, served_model, log, timeout_s)
+    collector = Collector(target, corpus, served_model, log, timeout_s, engine_mode=engine_mode)
     by_phase = {p: [s for s in corpus.specs if s["phase"] == p] for p in PHASES}
     required_start = time.monotonic()
     interrupted = False
@@ -1085,7 +1125,7 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
                            for p in PHASES},
         "requests": records, "summaries": summaries, "concurrency_rounds": rounds if optional_concurrency else [],
         "quality": quality_of(records), "artifacts": artifacts, "missing": {},
-        "extensions": {"suite": SUITE, "runner": "strata_cli.bench_standard",
+        "extensions": {"suite": SUITE, "runner": "strata_cli.bench_standard", "engine_mode": engine_mode,
                        "status_reasons": reasons_nonconforming or (
                            [collector.abort] if collector.abort else []),
                        "started_engine": started_engine,

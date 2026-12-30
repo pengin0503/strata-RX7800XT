@@ -35,7 +35,7 @@ struct ParsedCompletionReq {
 namespace json = strata::glimmer::detail;
 
 // Collect borrowed value spans in one traversal. Only keys are decoded here.
-// Keep the first occurrence, as in find_top_level_key.
+// Keep the first occurrence, as in the single-pass request parsers.
 using Field = std::pair<std::string_view, std::string_view&>;
 inline bool read_fields(std::string_view src, size_t& pos, std::initializer_list<Field> fields) {
     json::skip_json_ws(src, pos);
@@ -114,45 +114,199 @@ inline bool parse_message_content(std::string_view value, std::string& out) {
     });
 }
 
-template<class Request>
-inline bool read_openai_request(std::string_view body, Request& out, std::string_view input_key,
-                                std::string_view& input, TokenLimits limits = {}) {
+namespace parse_detail {
+
+// Consume one already-proven JSON value and keep its first-occurrence span.
+inline bool take_span(std::string_view src, size_t& pos,
+                      std::string_view& dst, bool& seen) {
+    const size_t start = pos;
+    if (!json::skip_json_value(src, pos, 1)) return false;
+    if (!seen) {
+        seen = true;
+        dst = src.substr(start, pos - start);
+    }
+    return true;
+}
+
+// Parse one chat message object directly, decoding role/content strings in the
+// same traversal that skips unknown fields (validation matches read_fields).
+inline bool parse_message_object(std::string_view src, size_t& pos,
+                                 std::vector<std::pair<std::string, std::string>>& out) {
+    if (pos >= src.size() || src[pos] != '{') return false;
+    ++pos;
+    json::skip_json_ws(src, pos);
+    if (pos < src.size() && src[pos] == '}') return false;  // missing role
+
+    bool role_seen = false;
+    bool content_seen = false;
+    bool content_string = false;
+    bool calls_seen = false;
+    bool calls_is_array = false;
+    std::string role;
+    std::string content;
+    std::string_view content_span;
+    std::string key;
+    while (pos < src.size()) {
+        if (!json::parse_json_string_token(src, pos, &key)) return false;
+        json::skip_json_ws(src, pos);
+        if (pos >= src.size() || src[pos++] != ':') return false;
+        json::skip_json_ws(src, pos);
+        if (pos >= src.size()) return false;
+        if (key == "role" && !role_seen) {
+            role_seen = true;
+            if (src[pos] != '"' || !json::parse_json_string_token(src, pos, &role)) return false;
+        } else if (key == "content" && !content_seen) {
+            content_seen = true;
+            if (src[pos] == '"') {
+                content_string = true;
+                if (!json::parse_json_string_token(src, pos, &content)) return false;
+            } else {
+                const size_t start = pos;
+                if (!json::skip_json_value(src, pos, 3)) return false;
+                content_span = src.substr(start, pos - start);
+            }
+        } else if (key == "tool_calls" && !calls_seen) {
+            calls_seen = true;
+            const size_t start = pos;
+            if (!json::skip_json_value(src, pos, 3)) return false;
+            calls_is_array = src.substr(start, pos - start).starts_with('[');
+        } else {
+            if (!json::skip_json_value(src, pos, 3)) return false;
+        }
+        json::skip_json_ws(src, pos);
+        if (pos >= src.size()) return false;
+        if (src[pos] == '}') { ++pos; break; }
+        if (src[pos++] != ',') return false;
+        json::skip_json_ws(src, pos);
+    }
+    if (!role_seen) return false;
+    if (!content_seen) {
+        if (!(role == "assistant" && calls_is_array)) return false;
+    } else if (!content_string) {
+        if (!parse_message_content(content_span, content)) return false;
+    }
+    out.emplace_back(std::move(role), std::move(content));
+    return true;
+}
+
+inline bool parse_messages_array(std::string_view src, size_t& pos,
+                                 std::vector<std::pair<std::string, std::string>>& out) {
+    if (pos >= src.size() || src[pos] != '[') return false;
+    ++pos;
+    json::skip_json_ws(src, pos);
+    if (pos >= src.size()) return false;
+    if (src[pos] == ']') { ++pos; return true; }
+    while (pos < src.size()) {
+        if (!parse_message_object(src, pos, out)) return false;
+        json::skip_json_ws(src, pos);
+        if (pos >= src.size()) return false;
+        if (src[pos] == ']') { ++pos; return true; }
+        if (src[pos++] != ',') return false;
+        json::skip_json_ws(src, pos);
+    }
+    return false;
+}
+
+// One traversal over the top-level object: known fields are decoded directly
+// while unknown fields and duplicate values are still validated by skip_json_value.
+template <bool IsChat, class Request>
+inline bool parse_openai_request(std::string_view body, Request& out, TokenLimits limits) {
     out = Request{};
     out.max_tokens = limits.default_tokens;
+    if (!json::valid_utf8(body)) return false;
+
+    size_t pos = 0;
+    json::skip_json_ws(body, pos);
+    if (pos >= body.size() || body[pos++] != '{') return false;
+    json::skip_json_ws(body, pos);
+
     std::string_view model, limit, completion_limit, stream, options, stop;
-    if (!read_request(body, {{input_key, input}, {"model", model}, {"stream", stream},
-                             {"max_tokens", limit}, {"max_completion_tokens", completion_limit},
-                             {"stream_options", options}, {"stop", stop}})) return false;
-    if (model.starts_with('"') && model.size() > 2 && !read_string(model, out.model)) return false;
-    if (input_key == "messages" && !completion_limit.empty() && completion_limit != "null") {
-        limit = completion_limit;
+    bool model_seen = false, limit_seen = false, completion_seen = false;
+    bool stream_seen = false, options_seen = false, stop_seen = false;
+    bool input_seen = false;
+    std::string key;
+
+    if (pos < body.size() && body[pos] == '}') {
+        ++pos;
+    } else {
+        for (;;) {
+            if (!json::parse_json_string_token(body, pos, &key)) return false;
+            json::skip_json_ws(body, pos);
+            if (pos >= body.size() || body[pos++] != ':') return false;
+            json::skip_json_ws(body, pos);
+            if (pos >= body.size()) return false;
+
+            if (key == "model") {
+                if (!take_span(body, pos, model, model_seen)) return false;
+            } else if (key == "max_tokens") {
+                if (!take_span(body, pos, limit, limit_seen)) return false;
+            } else if (key == "max_completion_tokens") {
+                if (!take_span(body, pos, completion_limit, completion_seen)) return false;
+            } else if (key == "stream") {
+                if (!take_span(body, pos, stream, stream_seen)) return false;
+            } else if (key == "stream_options") {
+                if (!take_span(body, pos, options, options_seen)) return false;
+            } else if (key == "stop") {
+                if (!take_span(body, pos, stop, stop_seen)) return false;
+            } else if (key == "messages") {
+                if constexpr (IsChat) {
+                    if (!input_seen) {
+                        input_seen = true;
+                        if (!parse_messages_array(body, pos, out.messages)) return false;
+                    } else if (!json::skip_json_value(body, pos, 1)) {
+                        return false;
+                    }
+                } else if (!json::skip_json_value(body, pos, 1)) {
+                    return false;
+                }
+            } else if (key == "prompt") {
+                if constexpr (!IsChat) {
+                    if (!input_seen) {
+                        input_seen = true;
+                        if (body[pos] != '"' ||
+                            !json::parse_json_string_token(body, pos, &out.prompt)) return false;
+                    } else if (!json::skip_json_value(body, pos, 1)) {
+                        return false;
+                    }
+                } else if (!json::skip_json_value(body, pos, 1)) {
+                    return false;
+                }
+            } else {
+                if (!json::skip_json_value(body, pos, 1)) return false;
+            }
+
+            json::skip_json_ws(body, pos);
+            if (pos >= body.size()) return false;
+            if (body[pos] == '}') { ++pos; break; }
+            if (body[pos++] != ',') return false;
+            json::skip_json_ws(body, pos);
+        }
     }
+    json::skip_json_ws(body, pos);
+    if (pos != body.size()) return false;
+
+    if (model.starts_with('"') && model.size() > 2 && !read_string(model, out.model)) return false;
+    if (IsChat && !completion_limit.empty() && completion_limit != "null") limit = completion_limit;
     if (!read_limit(limit, out.max_tokens, limits.max_tokens)) return false;
     out.stream = stream == "true";
     out.include_usage = serve_sse::parse_include_usage_at(options, 0);
-    return stop.empty() || serve_sse::parse_stop_sequences_at(stop, 0, out.stop);
+    if (!stop.empty() && !serve_sse::parse_stop_sequences_at(stop, 0, out.stop)) return false;
+    if constexpr (IsChat) {
+        return input_seen && !out.messages.empty();
+    } else {
+        return input_seen;
+    }
 }
 
-inline bool parse_openai_chat_request(std::string_view body, ParsedChatReq& out, TokenLimits limits = {}) {
-    std::string_view messages;
-    if (!read_openai_request(body, out, "messages", messages, limits)) return false;
-    return read_objects(messages, [&](size_t& pos) {
-        std::string_view role, content, calls;
-        if (!read_fields(messages, pos, {{"role", role}, {"content", content}, {"tool_calls", calls}})) return false;
-        std::string r, c;
-        if (!read_string(role, r)) return false;
-        // Assistant tool calls may omit content. As with explicit null, the
-        // text-only chat template emits an empty message for that turn.
-        if (content.empty() && r == "assistant" && calls.starts_with('[')) content = "null";
-        if (!parse_message_content(content, c)) return false;
-        out.messages.emplace_back(std::move(r), std::move(c));
-        return true;
-    }) && !out.messages.empty();
+}  // namespace parse_detail
+
+inline bool parse_openai_chat_request(std::string_view body, ParsedChatReq& out,
+                                      TokenLimits limits = {}) {
+    return parse_detail::parse_openai_request<true>(body, out, limits);
 }
 
 inline bool parse_openai_completion_request(std::string_view body, ParsedCompletionReq& out) {
-    std::string_view prompt;
-    return read_openai_request(body, out, "prompt", prompt) && read_string(prompt, out.prompt);
+    return parse_detail::parse_openai_request<false>(body, out, TokenLimits{});
 }
 
 } // namespace strata::glimmer::openai

@@ -3614,6 +3614,146 @@ void test_http_json_response_format() {
         strata::glimmer::serve_sse::StreamMetrics{}, true));
 }
 
+// 45b3. One-pass OpenAI request parser matches the generic read_fields pipeline
+// for chat and completion bodies, including duplicates, escapes and failures.
+void test_openai_request_single_pass_parity() {
+    using namespace strata::glimmer::openai;
+    namespace sse = strata::glimmer::serve_sse;
+    const auto ref_chat = [](std::string_view body, ParsedChatReq& out, TokenLimits limits) {
+        out = ParsedChatReq{};
+        out.max_tokens = limits.default_tokens;
+        std::string_view messages, model, limit, completion_limit, stream, options, stop;
+        if (!read_request(body, {{"messages", messages}, {"model", model}, {"stream", stream},
+                                 {"max_tokens", limit}, {"max_completion_tokens", completion_limit},
+                                 {"stream_options", options}, {"stop", stop}})) return false;
+        if (model.starts_with('"') && model.size() > 2 && !read_string(model, out.model)) return false;
+        if (!completion_limit.empty() && completion_limit != "null") limit = completion_limit;
+        if (!read_limit(limit, out.max_tokens, limits.max_tokens)) return false;
+        out.stream = stream == "true";
+        out.include_usage = sse::parse_include_usage_at(options, 0);
+        if (!stop.empty() && !sse::parse_stop_sequences_at(stop, 0, out.stop)) return false;
+        return read_objects(messages, [&](size_t& pos) {
+            std::string_view role, content, calls;
+            if (!read_fields(messages, pos, {{"role", role}, {"content", content},
+                                             {"tool_calls", calls}})) return false;
+            std::string r, c;
+            if (!read_string(role, r)) return false;
+            if (content.empty() && r == "assistant" && calls.starts_with('[')) content = "null";
+            if (!parse_message_content(content, c)) return false;
+            out.messages.emplace_back(std::move(r), std::move(c));
+            return true;
+        }) && !out.messages.empty();
+    };
+    const auto ref_completion = [](std::string_view body, ParsedCompletionReq& out) {
+        out = ParsedCompletionReq{};
+        out.max_tokens = TokenLimits{}.default_tokens;
+        std::string_view prompt, model, limit, stream, options, stop;
+        if (!read_request(body, {{"prompt", prompt}, {"model", model}, {"stream", stream},
+                                 {"max_tokens", limit}, {"stream_options", options},
+                                 {"stop", stop}})) return false;
+        if (model.starts_with('"') && model.size() > 2 && !read_string(model, out.model)) return false;
+        if (!read_limit(limit, out.max_tokens, TokenLimits{}.max_tokens)) return false;
+        out.stream = stream == "true";
+        out.include_usage = sse::parse_include_usage_at(options, 0);
+        if (!stop.empty() && !sse::parse_stop_sequences_at(stop, 0, out.stop)) return false;
+        return read_string(prompt, out.prompt);
+    };
+    const std::vector<std::string> chat_bodies = {
+        R"({})",
+        R"({"messages":[]})",
+        R"({"messages":[{"role":"user","content":"hi"}]})",
+        R"({"meta":{"stream":false,"stop":"bad"},"messages":[{"content":[{"text":"a}b"},{"text":"\ud83d\ude80"}],"role":"user"}],"max_completion_tokens":17,"max_tokens":8,"str\u0065am":true,"stream_options":{"include_usage":true},"stop":["end"]})",
+        R"({"mess\u0061ges":[{"role":"user","content":"escaped key"}],"model":"m"})",
+        R"({"messages":[{"role":"user","content":"ok","content":"ignored"}],"stream":true,"stream":false})",
+        R"({"messages":[{"role":"user","content":"ok","metadata":{"role":"assistant","content":"no"}}],"meta":{"messages":[]}})",
+        R"({"messages":[{"role":"assistant","tool_calls":[{"id":"call_1"}]}]})",
+        R"({"messages":[{"role":"assistant","tool_calls":[]}],"max_tokens":null})",
+        R"({"messages":[{"role":"assistant"}]})",
+        R"({"messages":[{"role":"user"}]})",
+        R"({"messages":[{"role":"user","content":null}]})",
+        R"({"messages":[{"role":"user","content":""}]})",
+        R"({"messages":[{"role":"user","content":123}]})",
+        R"({"messages":[{"role":"user","content":[{"text":"a"},{"text":null},{"text":"b"},{"x":1}]}]})",
+        R"({"messages":[{"role":"user","content":[{"text":"a"},{"not_text":"b"}]}]})",
+        R"({"messages":[{"role":"user","content":["bad"]}]})",
+        R"({"messages":[{"role":123,"content":"x"}]})",
+        R"({"messages":[{"role":"user","content":"x"},]})",
+        R"({"messages":[{"role":"user","content":"x"}] , })",
+        R"({"messages":[{"role":"user","content":"x"}],"model":"m","max_tokens":8})",
+        R"({"messages":[{"role":"user","content":"x"}],"max_completion_tokens":null,"max_tokens":9})",
+        R"({"messages":[{"role":"user","content":"x"}],"max_completion_tokens":0})",
+        R"({"messages":[{"role":"user","content":"x"}],"max_tokens":-3})",
+        R"({"messages":[{"role":"user","content":"x"}],"max_tokens":"9"})",
+        R"({"messages":[{"role":"user","content":"x"}],"stop":"END"})",
+        R"({"messages":[{"role":"user","content":"x"}],"stop":["a","a","b"],"stream_options":{"include_usage":false}})",
+        R"({"messages":[{"role":"user","content":"x"}],"stop":["a","b","c","d","e"]})",
+        R"({"messages":[{"role":"user","content":"x"}],"stop":123})",
+        R"({"messages":[{"role":"user","content":"x"}],"stream_options":{"nested":{"include_usage":true}}})",
+        R"({"messages":[{"role":"user","content":"x"}],"model":""})",
+        R"({"messages":[{"role":"user","content":"x"}],"model":"a\"b"})",
+        R"({"messages":[{"role":"user","content":"x"}],"unknown":{"a":[1,2,{"b":null}]}})",
+        R"({"messages":[{"role":"user","content":"x"}],"unknown":01})",
+        R"({"messages":[{"role":"user","content":"x"}],"unknown":1e999})",
+        R"({"messages":[{"role":"user","content":"x"}],"bad":})",
+        R"({"messages":[{"role":"user","content":"x"}]} trailing)",
+        R"({"messages":[{"role":"user","content":"x"}")",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"x\xFF\"}]}",
+        R"({"messages":[{"role":"user","content":"truncated"})",
+    };
+    for (const auto& body : chat_bodies) {
+        ParsedChatReq got{}, want{};
+        const bool gok = parse_openai_chat_request(body, got);
+        const bool wok = ref_chat(body, want, TokenLimits{});
+        KFD_CHECK(gok == wok);
+        if (gok) {
+            KFD_CHECK(got.model == want.model && got.messages == want.messages &&
+                      got.max_tokens == want.max_tokens && got.stream == want.stream &&
+                      got.include_usage == want.include_usage &&
+                      got.stop.sequences == want.stop.sequences);
+        }
+    }
+    // Custom TokenLimits honors default_tokens / max_tokens for chat.
+    {
+        ParsedChatReq got{}, want{};
+        const std::string body = R"({"messages":[{"role":"user","content":"x"}],"max_tokens":1000})";
+        KFD_CHECK(!parse_openai_chat_request(body, got, {64, 512}));
+        KFD_CHECK(!ref_chat(body, want, {64, 512}));
+        KFD_CHECK(parse_openai_chat_request(
+            R"({"messages":[{"role":"user","content":"x"}]})", got, {64, 512}));
+        KFD_CHECK(ref_chat(R"({"messages":[{"role":"user","content":"x"}]})", want, {64, 512}));
+        KFD_CHECK(got.max_tokens == want.max_tokens && got.max_tokens == 64);
+    }
+    const std::vector<std::string> completion_bodies = {
+        R"({})",
+        R"({"prompt":""})",
+        R"({"prompt":"ok"})",
+        R"({"prompt":"\"stream\":false","prompt":"ignored","stream":true})",
+        R"({"prompt":123})",
+        R"({"prompt":null})",
+        R"({"prompt":["a"]})",
+        R"({"prompt":"ok","model":"m","max_tokens":12,"stream":true,"stop":"END"})",
+        R"({"pr\u006fmpt":"escaped"})",
+        R"({"prompt":"ok"} trailing)",
+        R"({"prompt":"ok","stream_options":{"include_usage":true}})",
+        R"({"meta":{"prompt":"no"},"prompt":"ok"})",
+        "{\"prompt\":\"ok\",\"ignored\":\"\xFF\"}",
+        R"({"prompt":"ok","max_tokens":0})",
+        R"({"prompt":"ok","max_tokens":null})",
+    };
+    for (const auto& body : completion_bodies) {
+        ParsedCompletionReq got{}, want{};
+        const bool gok = parse_openai_completion_request(body, got);
+        const bool wok = ref_completion(body, want);
+        KFD_CHECK(gok == wok);
+        if (gok) {
+            KFD_CHECK(got.model == want.model && got.prompt == want.prompt &&
+                      got.max_tokens == want.max_tokens && got.stream == want.stream &&
+                      got.include_usage == want.include_usage &&
+                      got.stop.sequences == want.stop.sequences);
+        }
+    }
+}
+
 // 45c. Model-independent GGUF load path: memory-backed GgufCursor, mapped
 // weight-map inspection and tokenizer load produce identical metadata/IDs to
 // the legacy file path (STRATA_KFD_GGUF_MMAP_PARSE=1, default OFF).
@@ -5604,6 +5744,7 @@ int main() {
     test_fast_sse_host_path();
     test_stop_matcher_push_into_reuse();
     test_http_json_response_format();
+    test_openai_request_single_pass_parity();
     test_gguf_memory_load_path();
     test_tokenizer_flat_vocab_hash();
     test_tokenizer_flat_merge_ranks();

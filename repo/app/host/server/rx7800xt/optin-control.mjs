@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname, join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 
 export const OPTIN_FLAG_SPECS = Object.freeze([
   Object.freeze({
@@ -539,46 +540,69 @@ function validateSafeCliArg(value, fieldName) {
 
 /**
  * O(1) amortized bounded output accumulator (avoids O(N * 64KiB) string copy per chunk).
+ * Decodes byte chunks with a streaming UTF-8 decoder so Japanese diagnostics split
+ * across stdout/stderr data chunks are shown intact in the GUI instead of U+FFFD.
  */
 function createBoundedOutputBuffer(maxChars = MAX_CAPTURED_OUTPUT_BYTES) {
   const chunks = [];
   let head = 0;
   let totalChars = 0;
+  const decoder = new StringDecoder('utf8');
+
+  const appendText = (text) => {
+    if (!text) return;
+    if (text.length >= maxChars) {
+      chunks.length = 0;
+      head = 0;
+      chunks.push(text.slice(-maxChars));
+      totalChars = maxChars;
+      return;
+    }
+    chunks.push(text);
+    totalChars += text.length;
+    while (totalChars > maxChars && head < chunks.length) {
+      const overflow = totalChars - maxChars;
+      const first = chunks[head];
+      if (first.length <= overflow) {
+        totalChars -= first.length;
+        chunks[head] = undefined;
+        head += 1;
+      } else {
+        chunks[head] = first.slice(overflow);
+        totalChars -= overflow;
+        break;
+      }
+    }
+    if (head > 64 && head * 2 >= chunks.length) {
+      chunks.splice(0, head);
+      head = 0;
+    }
+  };
 
   return {
     append(chunk) {
-      const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk ?? '');
-      if (!text) return;
-      if (text.length >= maxChars) {
-        chunks.length = 0;
-        head = 0;
-        chunks.push(text.slice(-maxChars));
-        totalChars = maxChars;
-        return;
-      }
-      chunks.push(text);
-      totalChars += text.length;
-      while (totalChars > maxChars && head < chunks.length) {
-        const overflow = totalChars - maxChars;
-        const first = chunks[head];
-        if (first.length <= overflow) {
-          totalChars -= first.length;
-          chunks[head] = undefined;
-          head += 1;
-        } else {
-          chunks[head] = first.slice(overflow);
-          totalChars -= overflow;
-          break;
-        }
-      }
-      if (head > 64 && head * 2 >= chunks.length) {
-        chunks.splice(0, head);
-        head = 0;
+      if (Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk)) {
+        appendText(decoder.write(chunk));
+      } else {
+        appendText(decoder.end() + String(chunk ?? ''));
       }
     },
     toString() {
+      const tail = decoder.end();
+      if (tail) appendText(tail);
       if (totalChars === 0 || head >= chunks.length) return '';
-      return head === 0 ? chunks.join('') : chunks.slice(head).join('');
+      let out = head === 0 ? chunks.join('') : chunks.slice(head).join('');
+      // Bounded slicing can land between the two halves of a surrogate pair;
+      // drop the orphan half instead of exposing an unpaired surrogate.
+      if (out.length > 0) {
+        const first = out.charCodeAt(0);
+        if (first >= 0xDC00 && first <= 0xDFFF) out = out.slice(1);
+      }
+      if (out.length > 0) {
+        const last = out.charCodeAt(out.length - 1);
+        if (last >= 0xD800 && last <= 0xDBFF) out = out.slice(0, -1);
+      }
+      return out;
     },
   };
 }

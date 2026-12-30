@@ -4,6 +4,7 @@
  * hang the turn forever. No localhost bind, no GPU, no real sockets.
  */
 import test from 'node:test';
+import { within } from './helpers/within.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -19,7 +20,7 @@ test('proxyCompletion finishes after the trail deadline when the engine never se
   try {
     const { proxyCompletion } = await import('../server/inference.mjs');
     const body = `data: ${JSON.stringify({ choices: [{ delta: { content: '答え' }, finish_reason: 'stop' }] })}\n\n`;
-    let controller = null;
+    let controller = null, cancelled = false;
     globalThis.fetch = async () => ({
       ok: true,
       body: {
@@ -30,7 +31,7 @@ test('proxyCompletion finishes after the trail deadline when the engine never se
               controller = {};
               return Promise.resolve({ done: false, value: Buffer.from(body, 'utf8') });
             },
-            cancel() { return Promise.resolve(); },
+            cancel() { cancelled = true; return Promise.resolve(); },
             releaseLock() {},
           };
         },
@@ -42,9 +43,9 @@ test('proxyCompletion finishes after the trail deadline when the engine never se
       onFrame: (f) => frames.push(f),
       signal: new AbortController().signal,
     });
-    // Pristine hangs indefinitely here; the fix ends the trail after 1 s.
-    const guard = new Promise((_, reject) => setTimeout(() => reject(new Error('proxyCompletion hung after finish_reason')), 2500));
-    const result = await Promise.race([work, guard]);
+    const result = await within(work, 2500, 'proxyCompletion after finish_reason');
+    assert.ok(cancelled);
+    assert.equal(frames.filter(f => f.type === 'done').length, 1);
     assert.equal(result.finishReason, 'stop');
     assert.equal(frames.filter(f => f.type === 'delta').map(f => f.text).join(''), '答え');
     assert.equal(frames.at(-1).type, 'done');

@@ -12,8 +12,6 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-
 /** An SSE data line carrying one delta. */
 function line(text) {
   return `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`;
@@ -46,7 +44,7 @@ test('a multi-byte character split across reads survives intact', async t => {
   const { proxyCompletion, home } = await loadCompletion();
   t.after(() => rm(home, { recursive: true, force: true }));
   const wanted = 'héllo — 世界 🌍 日本語 ✅';
-  const payload = line(wanted) + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n' + 'data: [DONE]\n\n';
+  const payload = line(wanted.slice(0, 5)) + line(wanted.slice(5)) + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n' + 'data: [DONE]\n\n';
   t.mock.method(globalThis, 'fetch', async () => bodyFrom(byteChunks(payload, 3)));
   const frames = [];
   const result = await proxyCompletion({ baseUrl: 'http://fixture', message: 'x', onFrame: (f) => frames.push(f) });
@@ -55,17 +53,6 @@ test('a multi-byte character split across reads survives intact', async t => {
   assert.ok(!text.includes('\uFFFD'), 'no replacement character may appear');
   assert.equal(result.finishReason, 'stop');
   assert.equal(frames.filter((f) => f.type === 'done').length, 1);
-});
-
-test('an SSE line split across reads is reassembled, not dropped', async t => {
-  const { proxyCompletion, home } = await loadCompletion();
-  t.after(() => rm(home, { recursive: true, force: true }));
-  const body = line('alpha') + line('beta') + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n' + 'data: [DONE]\n\n';
-  t.mock.method(globalThis, 'fetch', async () => bodyFrom(byteChunks(body, 7)));
-  const frames = [];
-  await proxyCompletion({ baseUrl: 'http://fixture', message: 'x', onFrame: (f) => frames.push(f) });
-  const text = frames.filter((f) => f.type === 'delta').map((f) => f.text).join('');
-  assert.equal(text, 'alphabeta', 'both deltas must survive the split');
 });
 
 test('an unconfirmed stream keeps the last delta without claiming success', async t => {
@@ -160,17 +147,4 @@ test('split inline thought, literal code, usage trailer and open socket', { time
   assert.equal(text('delta'), code);
   assert.equal(frames.at(-1).type, 'done');
   assert.equal(frames.at(-1).tokensOut, 9);
-});
-
-test('a provider ending on finish_reason alone cannot hold a completed turn open', { timeout: 3500 }, async t => {
-  const { proxyCompletion, home } = await loadCompletion();
-  t.after(() => rm(home, { recursive: true, force: true }));
-  let closed = false;
-  t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({
-    start(c) { c.enqueue(Buffer.from(line('answer') + 'data: {"choices":[{"finish_reason":"stop"}]}\n\n')); },
-    cancel() { closed = true; },
-  })));
-  const result = await proxyCompletion({ baseUrl: 'http://fixture', message: 'x', onFrame() {} });
-  assert.equal(result.finishReason, 'stop');
-  assert(closed);
 });

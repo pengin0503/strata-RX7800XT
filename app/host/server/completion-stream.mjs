@@ -38,7 +38,7 @@ export async function readCompletionStream({
   strictFrames = false,
 }) {
   const decoder = new TextDecoder('utf-8', { fatal: fatalUtf8 });
-  let buffer = '';
+  let pending = '';
   let doneSignal = false;
   let eofBeforeDone = false;
   let finishReason = null;
@@ -66,7 +66,7 @@ export async function readCompletionStream({
   const scheduleTrailTimer = () => {
     if (trailDeadline === null || trailTimer !== null) return;
     const remaining = trailDeadline - now();
-    if (remaining <= 0) return;
+    if (remaining <= 0) { wakeTrail?.(); return; }
     trailTimer = timer(() => { wakeTrail?.(); }, remaining);
     trailTimer?.unref?.();
   };
@@ -139,19 +139,23 @@ export async function readCompletionStream({
         break;
       }
       const { done, value } = next;
+      let chunk;
       try {
-        buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
+        chunk = done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
       } catch {
         throw new Error('Partial output is preserved: invalid UTF-8 in engine stream.');
       }
       if (done && !doneSignal && !trailTimedOut) eofBeforeDone = true;
       signal?.throwIfAborted();
       let start = 0, idx;
-      while ((idx = buffer.indexOf('\n', start)) >= 0) {
-        if (idx - start > MAX_SSE_LINE_CHARS) {
+      // Scan only new text. Searching the accumulated prefix on every read
+      // repeatedly flattens large, fragmented tool and content frames.
+      while ((idx = chunk.indexOf('\n', start)) >= 0) {
+        if (pending.length + idx - start > MAX_SSE_LINE_CHARS) {
           throw new Error('Partial output is preserved: invalid stream event exceeded maximum line buffer size.');
         }
-        const trimmed = buffer.slice(start, idx).trim();
+        const trimmed = (pending + chunk.slice(start, idx)).trim();
+        pending = '';
         start = idx + 1;
         if (!trimmed.startsWith('data:')) continue;
         const payload = trimmed.slice(5).trim();
@@ -181,11 +185,11 @@ export async function readCompletionStream({
         onEvent?.(parsed);
         if (reason) armTrail();
       }
-      buffer = start >= buffer.length ? '' : buffer.slice(start);
-      if (buffer.length > MAX_SSE_LINE_CHARS) {
+      if (done || doneSignal) break;
+      if (start < chunk.length) pending += chunk.slice(start);
+      if (pending.length > MAX_SSE_LINE_CHARS) {
         throw new Error('Partial output is preserved: invalid stream event exceeded maximum line buffer size.');
       }
-      if (done || doneSignal) break;
     }
   } finally {
     clearTrail();

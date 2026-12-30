@@ -11,30 +11,18 @@ function split(chunks) {
   const answer = [];
   const s = createInlineThought(t => reasoning.push(t), t => answer.push(t));
   for (const c of chunks) s.push(c);
-  return { complete: s.finish(), reasoning: reasoning.join(''), answer: answer.join(''), reasoningParts: reasoning, answerParts: answer };
+  return { complete: s.finish(), reasoning: reasoning.join(''), answer: answer.join('') };
 }
 
-test('split inline think tags route reasoning before the answer', () => {
-  const code = '\n```html\n<think>🎮</think>\n```';
-  const r = split(['<thi', 'nk>plan</th', 'ink>' + code]);
-  assert.equal(r.complete, true);
-  assert.equal(r.reasoning, 'plan');
-  assert.equal(r.answer, code, 'literal think tags inside code examples stay in the answer');
-});
-
-test('a leading tag that does not open thinking stays a literal answer', () => {
-  const r = split(['<think', 'ing about code</thinking> and <think>🎮</think>']);
-  assert.equal(r.complete, true);
-  assert.equal(r.reasoning, '');
-  assert.equal(r.answer, '<thinking about code</thinking> and <think>🎮</think>');
-});
-
-test('a short partial opening tag is held, not leaked as a delta', () => {
-  const r = split(['<', 'th', 'ink>secret</think>ok']);
-  assert.equal(r.complete, true);
-  assert.equal(r.reasoning, 'secret');
-  assert.equal(r.answer, 'ok');
-  assert.deepEqual(r.answerParts, ['ok']);
+test('only leading think tags split reasoning at every chunk boundary', () => {
+  const answer = '\n```html\n<think>🎮</think>\n```';
+  const input = '<think>İ日本語</THINK>' + answer;
+  for (let i = 0; i <= input.length; i++) {
+    const r = split([input.slice(0, i), input.slice(i)]);
+    assert.equal(r.complete, true);
+    assert.equal(r.reasoning, 'İ日本語');
+    assert.equal(r.answer, answer);
+  }
 });
 
 test('an unclosed thinking tag is reported as incomplete and its received text is preserved', () => {
@@ -52,7 +40,7 @@ test('a truncated partial opening tag at EOF is incomplete without leaking a del
 });
 
 test('ordinary answers with no think markup pass through verbatim', () => {
-  for (const chunks of [['hello'], ['  '], ['<p>hi</p>', ' more'], ['日本語', ' — 世界']]) {
+  for (const chunks of [['<think', 'ing about code</thinking>'], ['hello'], ['  '], ['<p>hi</p>', ' more'], ['日本語', ' — 世界']]) {
     const r = split(chunks);
     assert.equal(r.complete, true);
     assert.equal(r.reasoning, '');

@@ -425,7 +425,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   metricsTicker?.unref?.();
 
   let streamDone = false;
-  let answerText = '';
+  let hasAnswer = false;
   let toolSucceeded = false;
   let structuredReasoning = false;
   let inlineComplete = true;
@@ -447,7 +447,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
     if (!writing) { engine?.beginGenerating(); writing = true; }
     if (firstTokenAt === null) firstTokenAt = Date.now();
     chunks++; chars += text.length;
-    answerText += text;
+    hasAnswer ||= /\S/.test(text);
     emitFrame({ type: 'delta', text });
     signal?.throwIfAborted();
     liveStats();
@@ -487,8 +487,8 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
 
         const delta = choice0?.delta;
         if (!delta) return;
-        if ((delta.content !== undefined && typeof delta.content !== 'string') ||
-            (delta.reasoning_content !== undefined && typeof delta.reasoning_content !== 'string')) {
+        if ((delta.content != null && typeof delta.content !== 'string') ||
+            (delta.reasoning_content != null && typeof delta.reasoning_content !== 'string')) {
           throw new Error('Partial output is preserved: engine sent a non-string delta.');
         }
 
@@ -533,7 +533,6 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   // counted as a successful turn. `length` is a real terminal reason, reported distinctly.
   const successFinish = finishReason === null || finishReason === 'stop' ||
     finishReason === 'length' || finishReason === 'tool_calls';
-  const hasAnswer = /\S/.test(answerText);
   if (!inlineComplete || !successFinish || !(streamDone || finishReason !== null) || !(hasAnswer || toolSucceeded)) {
     throw new Error(PARTIAL);
   }

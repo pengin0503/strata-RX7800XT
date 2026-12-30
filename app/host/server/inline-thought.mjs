@@ -13,17 +13,7 @@
 const OPEN = '<think>';
 const CLOSE = '</think>';
 
-const isPrefixOf = (prefix, whole) =>
-  prefix.length > 0 && prefix.length < whole.length &&
-  whole.toLowerCase().startsWith(prefix.toLowerCase());
-
-/** Trailing suffix of `text` that still might be the beginning of `CLOSE`. */
-function heldCloseSuffix(text) {
-  for (let n = Math.min(CLOSE.length - 1, text.length); n > 0; n--) {
-    if (isPrefixOf(text.slice(-n), CLOSE)) return n;
-  }
-  return 0;
-}
+const closeTag = /<\/think>/i;
 
 export function createInlineThought(onReasoning, onAnswer) {
   let mode = 'start'; // 'start' (undecided), 'think' (inside <think>), 'answer' (literal)
@@ -41,16 +31,23 @@ export function createInlineThought(onReasoning, onAnswer) {
   }
   function consumeThink(text) {
     const combined = held + text;
-    const idx = combined.toLowerCase().indexOf(CLOSE.toLowerCase());
+    // Search original text: Unicode case folding can change string length.
+    if (!combined.includes('<')) {
+      held = '';
+      emitReasoning(combined);
+      return;
+    }
+    const idx = combined.search(closeTag);
     if (idx >= 0) {
       held = '';
       emitReasoning(combined.slice(0, idx));
       consumeAnswer(combined.slice(idx + CLOSE.length));
       return;
     }
-    const keep = heldCloseSuffix(combined);
-    emitReasoning(combined.slice(0, combined.length - keep));
-    held = combined.slice(combined.length - keep);
+    const start = combined.lastIndexOf('<');
+    const suffix = combined.length - start < CLOSE.length ? combined.slice(start) : '';
+    held = suffix && CLOSE.startsWith(suffix.toLowerCase()) ? suffix : '';
+    emitReasoning(held ? combined.slice(0, start) : combined);
   }
 
   return {
@@ -59,11 +56,12 @@ export function createInlineThought(onReasoning, onAnswer) {
       if (mode === 'answer') { emitAnswer(text); return; }
       if (mode === 'think') { consumeThink(text); return; }
       const combined = held + text;
-      if (OPEN.toLowerCase().startsWith(combined.toLowerCase()) && combined.length < OPEN.length) {
+      const prefix = combined.slice(0, OPEN.length).toLowerCase();
+      if (combined.length < OPEN.length && OPEN.startsWith(prefix)) {
         held = combined; // still might turn out to be a leading <think>
         return;
       }
-      if (combined.toLowerCase().startsWith(OPEN.toLowerCase())) {
+      if (prefix === OPEN) {
         held = '';
         mode = 'think';
         consumeThink(combined.slice(OPEN.length));

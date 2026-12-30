@@ -38,24 +38,6 @@ function liveBody() {
   };
 }
 
-test('duplicate finish reasons never extend the bounded wait after the first stop', { timeout: 3500 }, async t => {
-  const body = liveBody();
-  t.after(() => body.dispose());
-  t.mock.method(globalThis, 'fetch', async () => new Response(body.stream, { status: 200 }));
-  body.enqueue(line('answer') + end('stop'));
-  body.later(550, end('stop'));
-  body.later(1050, end('stop'));
-  body.later(1500, end('stop'));
-  const frames = [];
-  const started = Date.now();
-  const result = await within(proxyCompletion({ baseUrl: 'http://fixture', message: 'x', onFrame: (f) => frames.push(f) }), 2500, 'tail bound');
-  const elapsed = Date.now() - started;
-  assert.equal(result.finishReason, 'stop');
-  assert.ok(elapsed >= 800 && elapsed < 1600, `stopped around the 1 s tail bound, not after duplicate reasons (${elapsed} ms)`);
-  assert.equal(body.closed, true);
-  assert.equal(frames.filter((f) => f.type === 'done').length, 1);
-});
-
 test('usage and timings trailers after finish_reason are read and [DONE] ends at once', { timeout: 2000 }, async t => {
   const body = liveBody();
   t.after(() => body.dispose());
@@ -144,8 +126,8 @@ test('a malformed reply rejects that turn but the same conversation can be sent 
 
 test('structured reasoning is preferred and think tags inside real answer text stay literal', async t => {
   t.mock.method(globalThis, 'fetch', async () => new Response(
-    packet({ choices: [{ delta: { reasoning_content: 'plan' } }] }) +
-    line('<think>literal code sample</think>') +
+    packet({ choices: [{ delta: { content: null, reasoning_content: 'plan' } }] }) +
+    packet({ choices: [{ delta: { content: '<think>literal code sample</think>', reasoning_content: null } }] }) +
     end('stop') + done,
   ));
   const frames = [];

@@ -184,19 +184,24 @@ export function extractInstancePrefill(instance: PrefillInstanceLike | undefined
 function activeTurnRequestStats(instance: PrefillInstanceLike | undefined | null, turnStartedAt: number): { tokPerSec: number | null; promptTokens: number | null } {
   const list = Array.isArray(instance?.metrics?.requests) ? (instance!.metrics!.requests as Record<string, unknown>[]) : [];
   if (!list.length || !Number.isFinite(turnStartedAt) || turnStartedAt <= 0) return { tokPerSec: null, promptTokens: null };
-  for (const r of list) {
+  // Engine metrics.requests is chronological: scanning newest first avoids attributing an
+  // older request's prefill speed / prompt size to the current turn. Newest wins per field.
+  let tokPerSec: number | null = null, promptTokens: number | null = null;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const r = list[i];
     if (!r || typeof r !== 'object') continue;
     const at = engineTime(r.time);
     if (at !== undefined && at + 1000 < turnStartedAt) continue;
-    const promptTokens = posNum(r.prompt_tokens);
+    const prompt = posNum(r.prompt_tokens);
     const promptMs = posNum(r.prompt_ms);
     const reused = nonNegNum(r.reused) ?? 0;
-    const tokPerSec = promptTokens !== null && promptMs !== null && promptTokens > reused
-      ? Math.round(((promptTokens - reused) / (promptMs / 1000)) * 10) / 10
-      : null;
-    if (tokPerSec !== null || promptTokens !== null) return { tokPerSec, promptTokens };
+    if (promptTokens === null && prompt !== null) promptTokens = prompt;
+    if (tokPerSec === null && prompt !== null && promptMs !== null && prompt > reused) {
+      tokPerSec = Math.round(((prompt - reused) / (promptMs / 1000)) * 10) / 10;
+    }
+    if (tokPerSec !== null && promptTokens !== null) break;
   }
-  return { tokPerSec: null, promptTokens: null };
+  return { tokPerSec, promptTokens };
 }
 
 /** Live prefill progress for the currently streaming local chat turn. */

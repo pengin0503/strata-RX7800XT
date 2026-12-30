@@ -24,6 +24,7 @@
 #include "strata/core/run_manifest.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
+#include "strata/prefill/workspace_plan_guard.hpp"
 #include "strata/prefill/staged_group_rule.hpp"
 #include "strata/prefill/staged_fo_rule.hpp"
 #include "strata/prefill/plain_floor_rule.hpp"
@@ -431,4 +432,3 @@ bool prefill_dispatch_fused_kvq8_w6(
 }
 
 }  // namespace strata::prefill
-

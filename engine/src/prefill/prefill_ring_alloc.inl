@@ -397,10 +397,37 @@ struct Alloc {
     uint64_t cap = 0, used = 0;
     uint64_t failed_bytes = 0;          ///< the take that could not be allocated; the failure message names it
     uint64_t granule = 0;               ///< count_only: each take rounds up to this (cudaMalloc's 2 MiB pages: owned buffers)
+    uint64_t planned_bytes = 0;         ///< X10: cumulative bytes of the count_only estimate pass
+    bool plan_mismatch = false;         ///< X10: stop shrinking once actual allocation exceeds the plan
     bool count_only = false;
     bool spill = false, spilled = false;
     std::vector<void*>* owned = nullptr;
     template <typename T> T* take(size_t n, bool& ok) {
+        // X10 (upstream workspace_plan.hpp, default OFF via STRATA_PF_WORKSPACE_GUARD=1):
+        // checked count * sizeof(T), 256 B alignment, 2 MiB count_only granule,
+        // add/cap overflow and estimate-vs-actual mismatch (stop shrinking on mismatch).
+        if (::strata::prefill::workspace_plan_guard_enabled()) {
+            const uint64_t cap_check = count_only ? cap : (base != nullptr ? cap : ~uint64_t(0));
+            const auto chk = ::strata::prefill::checked_take_bytes(
+                (uint64_t) n, sizeof(T), used, cap_check, count_only ? granule : 0);
+            if (!chk.ok || plan_mismatch) {
+                if (!chk.ok && planned_bytes > 0 && !count_only) plan_mismatch = true;
+                ok = false;
+                failed_bytes = chk.failed_bytes ? chk.failed_bytes : chk.bytes;
+                return nullptr;
+            }
+            if (count_only) {
+                used = chk.next_used;
+                planned_bytes = used;
+                return nullptr;
+            }
+            if (planned_bytes > 0 && chk.next_used > planned_bytes) {
+                plan_mismatch = true;
+                ok = false;
+                failed_bytes = chk.bytes;
+                return nullptr;
+            }
+        }
         constexpr uint64_t kMaxBytes = ~uint64_t(0) - 511ull;
         if ((uint64_t) n > kMaxBytes / sizeof(T)) { ok = false; failed_bytes = ~uint64_t(0); return nullptr; }
         uint64_t bytes = ((uint64_t) n * sizeof(T) + 256ull + 255ull) & ~255ull;

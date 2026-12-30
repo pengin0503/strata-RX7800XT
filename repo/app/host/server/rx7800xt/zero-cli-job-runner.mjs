@@ -10,6 +10,7 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 
 export const ZERO_CLI_JOB_TYPES = Object.freeze([
   'lora_merge',
@@ -462,9 +463,14 @@ export function createZeroCliJobRunner({
 
   function createStreamLineHandler(job) {
     let remainder = '';
+    const decoder = new StringDecoder('utf8');
     return {
       push(chunk) {
-        const text = remainder + (Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk));
+        // Decode with a streaming UTF-8 decoder so a multi-byte Japanese character
+        // split across two data chunks is assembled instead of becoming U+FFFD.
+        const text = remainder + (Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk)
+          ? decoder.write(chunk)
+          : String(chunk));
         const parts = text.split(/\r?\n/);
         remainder = parts.pop() ?? '';
         for (const line of parts) {
@@ -472,6 +478,7 @@ export function createZeroCliJobRunner({
         }
       },
       flush() {
+        remainder += decoder.end();
         if (remainder.length > 0) {
           appendLogLine(job, remainder);
           remainder = '';

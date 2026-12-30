@@ -589,7 +589,7 @@ function quotedMessage(quotes: readonly Quote[], text: string, numbered = false)
 
 function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, onPreview, textareaRef }: ComposerProps) {
   const scheduleFocus = useFocusFrame();
-  const { draft, draftRef, setDraft, setDraftState, attachedFiles, attachedRef, setAttachedFiles, persistDraft, scheduleResize, actionsRef, clearDraft, clearAttachments } = useComposerDraft(session?.id, textareaRef, composerRef, () => composerCap(window.innerHeight));
+  const { draft, draftRef, setDraft, setDraftState, attachedFiles, attachedRef, setAttachedFiles, persistDraft, scheduleResize, actionsRef, clearDraft, clearAttachments, foldable, folded, toggleFold } = useComposerDraft(session?.id, textareaRef, composerRef, () => composerCap(window.innerHeight));
   const handleSend = useCallback(() => onSubmit(draftRef.current, { ...actionsRef.current, clearAttachments }, attachedRef.current), [onSubmit, clearAttachments, draftRef, actionsRef, attachedRef]);
 
   const photos = useChatPhotos(session?.id);
@@ -683,6 +683,7 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
               }}
             />
             <div className="st-composer__bar">
+              {tr(foldable ? <button type="button" className="st-btn composer__fold-toggle" aria-expanded={!folded} onClick={() => { toggleFold(); scheduleFocus(() => textareaRef.current?.focus()); }}>{tr(folded ? 'Show all' : 'Show less')}</button> : null)}
               <ComposerControls
                 draft={draft} onDraft={setDraft} session={session} onPreview={onPreview} streaming={streaming}
                 onSlash={() => { setSlashDismissed(false); setSlashOpen(true); scheduleFocus(() => textareaRef.current?.focus()); }}

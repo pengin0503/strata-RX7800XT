@@ -14,6 +14,7 @@ import { closeBrowserSession } from '../lib/browser-view';
 import { syncDraftToResume } from '../lib/ui-resume';
 import { timeSkipTabId, type TimeSkipRun } from '../lib/time-skip';
 import { FOLLOW_SLACK, PILL_DISTANCE, distanceFromBottom, promptPosition } from '../lib/follow-scroll';
+import { applyPromptHeight } from '../lib/collapsible-prompt';
 import type { IconName } from '../components/ui';
 import type { PreviewArtifact } from '../lib/artifacts';
 import type { ChatMessage, Session } from '../lib/types';
@@ -536,32 +537,36 @@ export function useComposerDraft(
   const resizeFrame = useRef(0);
   const getCapRef = useRef(getCap);
   getCapRef.current = getCap;
+  const expandedRef = useRef(false);
+  const foldStateRef = useRef({ foldable: false, folded: false });
+  const [foldState, setFoldState] = useState(foldStateRef.current);
 
   const scheduleResize = useCallback(() => {
     const el = textareaRef.current;
     if (!el || !el.isConnected) return;
     const cap = getCapRef.current();
-    if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content')) {
-      el.style.maxHeight = `${cap}px`;
-      return;
-    }
-    if (typeof requestAnimationFrame !== 'function') return;
-    if (resizeFrame.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(resizeFrame.current);
-    resizeFrame.current = requestAnimationFrame(() => {
-      resizeFrame.current = 0;
+    const apply = () => {
       const target = textareaRef.current;
       if (!target || !target.isConnected) return;
-      const nextCap = getCapRef.current();
-      if (target.scrollHeight > target.clientHeight) {
-        target.style.height = `${Math.min(nextCap, target.scrollHeight)}px`;
-        return;
+      const result = applyPromptHeight(target, {
+        cap,
+        style: typeof getComputedStyle === 'function' ? getComputedStyle(target) : null,
+        expanded: expandedRef.current,
+      });
+      if (result.foldable !== foldStateRef.current.foldable || result.folded !== foldStateRef.current.folded) {
+        foldStateRef.current = { foldable: result.foldable, folded: result.folded };
+        setFoldState(foldStateRef.current);
       }
-      const prev = target.style.height;
-      target.style.height = 'auto';
-      const next = `${Math.min(nextCap, target.scrollHeight)}px`;
-      target.style.height = prev === next ? prev : next;
-    });
+    };
+    if (typeof requestAnimationFrame !== 'function') { apply(); return; }
+    if (resizeFrame.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(resizeFrame.current);
+    resizeFrame.current = requestAnimationFrame(() => { resizeFrame.current = 0; apply(); });
   }, [textareaRef]);
+
+  const toggleFold = useCallback(() => {
+    expandedRef.current = !expandedRef.current;
+    scheduleResize();
+  }, [scheduleResize]);
 
   useEffect(() => {
     setDraftState(readSavedDraft(draftKey));
@@ -604,6 +609,7 @@ export function useComposerDraft(
   }, [draftKey]);
 
   const setDraft = useCallback((value: string) => {
+    if (!value) expandedRef.current = false;
     draftRef.current = value;
     setDraftState(value);
     persistDraft(value, value === '');
@@ -619,7 +625,7 @@ export function useComposerDraft(
 
   const clearDraft = useCallback(() => setDraft(''), [setDraft]);
   const clearAttachments = useCallback(() => setAttachedFiles([]), []);
-  return { draft, draftRef, setDraft, setDraftState, attachedFiles, attachedRef, setAttachedFiles, persistDraft, scheduleResize, actionsRef, clearDraft, clearAttachments };
+  return { draft, draftRef, setDraft, setDraftState, attachedFiles, attachedRef, setAttachedFiles, persistDraft, scheduleResize, actionsRef, clearDraft, clearAttachments, foldable: foldState.foldable, folded: foldState.folded, toggleFold };
 }
 
 export function useSplitPane(splitRef: RefObject<HTMLDivElement | null>, sessionId: string | undefined) {

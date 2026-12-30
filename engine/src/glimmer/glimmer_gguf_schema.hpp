@@ -478,6 +478,7 @@ struct GlimmerGgufSummary {
 
   strata::common::GgufCursorLimits limits;
   strata::common::GgufCursor cursor(fp.get(), file_size, limits);
+  cursor.set_buffered_read(true);
   cursor.set_buffered_skip(gguf_fast_skip_enabled(std::getenv("STRATA_KFD_GGUF_FAST_SKIP")));
   return inspect_glimmer_gguf_cursor(cursor, file_size, out, err);
 }

@@ -469,6 +469,7 @@ class GlimmerBpeTokenizer {
     clim.max_total_kv_bytes = limits.max_total_kv_bytes;
 
     strata::common::GgufCursor cursor(fp.get(), file_bytes, clim);
+    cursor.set_buffered_read(true);
     const char* fast_skip = std::getenv("STRATA_KFD_GGUF_FAST_SKIP");
     cursor.set_buffered_skip(fast_skip != nullptr && std::string_view(fast_skip) == "1");
     const bool ok = load_from_gguf_cursor(

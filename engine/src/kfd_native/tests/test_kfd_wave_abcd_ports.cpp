@@ -3894,6 +3894,41 @@ void test_gguf_memory_load_path() {
         KFD_CHECK(!mc.read_bytes(nullptr, 1u));
         std::fclose(fp);
     }
+    // Buffered file reads match memory reads across buffer boundaries, with
+    // mixed sizes, skips and reads that straddle buffer refills.
+    {
+        std::FILE* fp = std::fopen(tmp.c_str(), "rb");
+        KFD_CHECK(fp != nullptr);
+        strata::common::GgufCursorLimits lim{};
+        strata::common::GgufCursor fc(fp, static_cast<uint64_t>(bytes.size()), lim);
+        strata::common::GgufCursor mc(bytes.data(), static_cast<uint64_t>(bytes.size()), lim);
+        fc.set_buffered_read(true);
+        fc.set_buffered_skip(true);
+        const size_t schedule[] = {1u, 2u, 3u, 7u, 8u, 15u, 16u, 17u, 31u, 257u,
+                                   4095u, 4096u, 16383u, 16384u, 16385u, 5000u, 40000u};
+        size_t idx = 0u;
+        while (mc.pos() < bytes.size()) {
+            const size_t want = schedule[idx++ % (sizeof(schedule) / sizeof(schedule[0]))];
+            if ((idx % 7u) == 0u) {
+                const uint64_t skip = std::min<uint64_t>(want, bytes.size() - mc.pos());
+                KFD_CHECK(fc.skip_bytes(skip) && mc.skip_bytes(skip));
+                KFD_CHECK(fc.pos() == mc.pos());
+                continue;
+            }
+            const size_t take = std::min<size_t>(want, bytes.size() - static_cast<size_t>(mc.pos()));
+            std::vector<uint8_t> a(take, 0u), b(take, 0u);
+            KFD_CHECK(fc.read_bytes(take ? a.data() : nullptr, take));
+            KFD_CHECK(mc.read_bytes(take ? b.data() : nullptr, take));
+            KFD_CHECK(fc.pos() == mc.pos());
+            KFD_CHECK(a == b);
+            KFD_CHECK(take == 0u ||
+                      std::memcmp(a.data(), bytes.data() + mc.pos() - take, take) == 0);
+        }
+        uint8_t extra = 0u;
+        KFD_CHECK(!fc.read_bytes(&extra, 1u));
+        KFD_CHECK(fc.pos() == mc.pos());
+        std::fclose(fp);
+    }
 
     // Weight-map inspection from mapped bytes matches the path inspector.
     strata::glimmer::GlimmerGgufSummary file_summary{}, mem_summary{};

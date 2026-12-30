@@ -18,6 +18,7 @@
 #endif
 
 #include <array>
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -155,6 +156,18 @@ class GgufCursor {
   // bounds checks are identical to the direct-seek path.
   void set_buffered_skip(bool enabled) noexcept { buffered_skip_ = enabled; }
 
+  // Default-OFF optimization: read file-backed metadata through one reusable
+  // buffer instead of one stdio fread per scalar/string. Callers must enable
+  // this before the first read and must not share the FILE* until the cursor
+  // is discarded. Output bytes, logical position and errors match the
+  // unbuffered path.
+  void set_buffered_read(bool enabled) noexcept {
+    if (buffered_read_ == enabled) return;
+    buffered_read_ = enabled;
+    read_buf_len_ = 0U;
+    read_buf_start_ = 0ULL;
+  }
+
   bool charge_kv_bytes(uint64_t n, std::string* err = nullptr) {
     uint64_t next = 0ULL;
     if (!checked_add_u64(kv_bytes_used_, n, next) || next > limits_.max_total_kv_bytes) {
@@ -179,6 +192,69 @@ class GgufCursor {
       if (memory_) {
         std::memcpy(dst, memory_ + pos_, n);
         pos_ += n64;
+        return true;
+      }
+      if (buffered_read_) {
+        size_t done = 0U;
+        auto* out = static_cast<uint8_t*>(dst);
+        while (done < n) {
+          if (read_buf_len_ > 0U && pos_ >= read_buf_start_ &&
+              pos_ < read_buf_start_ + read_buf_len_) {
+            const size_t off = static_cast<size_t>(pos_ - read_buf_start_);
+            const size_t avail = read_buf_len_ - off;
+            const size_t need = n - done;
+            const size_t take = avail < need ? avail : need;
+            std::memcpy(out + done, read_buf_.data() + off, take);
+            pos_ += take;
+            done += take;
+            if (done == n) return true;
+          }
+          const uint64_t left = file_size_ - pos_;
+          if (left == 0ULL) {
+            if (err) *err = "unexpected EOF while reading GGUF file";
+            return false;
+          }
+          const size_t chunk = static_cast<size_t>(
+              left < kReadBufferBytes ? left : kReadBufferBytes);
+          const int saved_errno = errno;
+          errno = 0;
+          read_buf_len_ = 0U;
+          read_buf_start_ = pos_;
+          const size_t got = std::fread(read_buf_.data(), 1U, chunk, file_);
+          const int read_errno = errno;
+          errno = saved_errno;
+          if (got == 0U) {
+            if (err) {
+              if (std::feof(file_)) {
+                *err = "unexpected EOF while reading GGUF file";
+              } else if (std::ferror(file_)) {
+                *err = "I/O error while reading GGUF file (errno=" +
+                       std::to_string(read_errno) + ")";
+              } else {
+                *err = "short read from GGUF file";
+              }
+            }
+            return false;
+          }
+          read_buf_len_ = got;
+          if (got < n - done) {
+            std::memcpy(out + done, read_buf_.data(), got);
+            pos_ += got;
+            read_buf_len_ = 0U;
+            read_buf_start_ = 0ULL;
+            if (err) {
+              if (std::feof(file_)) {
+                *err = "unexpected EOF while reading GGUF file";
+              } else if (std::ferror(file_)) {
+                *err = "I/O error while reading GGUF file (errno=" +
+                       std::to_string(read_errno) + ")";
+              } else {
+                *err = "short read from GGUF file";
+              }
+            }
+            return false;
+          }
+        }
         return true;
       }
       const int saved_errno = errno;
@@ -218,6 +294,24 @@ class GgufCursor {
     if (!file_) {
       if (err) *err = "null GGUF file handle";
       return false;
+    }
+    if (buffered_read_) {
+      if (read_buf_len_ > 0U && pos_ >= read_buf_start_ &&
+          pos_ < read_buf_start_ + read_buf_len_) {
+        const uint64_t avail = read_buf_start_ + read_buf_len_ - pos_;
+        if (n <= avail) {
+          pos_ += n;
+          return true;
+        }
+        pos_ += avail;
+        n -= avail;
+        read_buf_len_ = 0U;
+        read_buf_start_ = 0ULL;
+        if (n == 0ULL) return true;
+      } else {
+        read_buf_len_ = 0U;
+        read_buf_start_ = 0ULL;
+      }
     }
     if (buffered_skip_ && n <= kBufferedSkipMaxBytes) {
       uint8_t scratch[4096];
@@ -494,6 +588,7 @@ class GgufCursor {
 
  private:
   static constexpr uint64_t kBufferedSkipMaxBytes = 64ULL * 1024ULL;
+  static constexpr size_t kReadBufferBytes = 16U * 1024U;
   std::FILE* file_ = nullptr;
   const uint8_t* memory_ = nullptr;
   uint64_t file_size_ = 0ULL;
@@ -501,6 +596,10 @@ class GgufCursor {
   uint64_t kv_bytes_used_ = 0ULL;
   GgufCursorLimits limits_{};
   bool buffered_skip_ = false;
+  bool buffered_read_ = false;
+  std::array<uint8_t, kReadBufferBytes> read_buf_{};
+  size_t read_buf_len_ = 0U;
+  uint64_t read_buf_start_ = 0ULL;
 };
 
 }  // namespace strata::common

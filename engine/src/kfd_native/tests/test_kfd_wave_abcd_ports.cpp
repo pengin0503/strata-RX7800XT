@@ -4274,6 +4274,85 @@ void test_tokenizer_byte_pair_rank_table() {
     KFD_CHECK(!sparse_tok.encode("\x01", bad));
 }
 
+// 44f. llama4 PCRE2 splitting uses direct JIT matching after the first
+// whole-subject UTF-8 check; output pieces match the interpreter path.
+#ifdef GLIMMER_HAVE_PCRE2
+void test_tokenizer_llama4_jit_split_parity() {
+    using namespace strata::glimmer::tokenizer;
+    constexpr char kRegex[] =
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*"
+        "[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+"
+        "[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+        "\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|"
+        "\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    const auto reference_split = [&](std::string_view text,
+                                     std::vector<std::string_view>& out) {
+        int error = 0;
+        PCRE2_SIZE offset = 0;
+        std::unique_ptr<pcre2_code_8, decltype(&pcre2_code_free_8)> code(
+            pcre2_compile_8(reinterpret_cast<PCRE2_SPTR8>(kRegex), sizeof(kRegex) - 1u,
+                            PCRE2_UTF | PCRE2_UCP | PCRE2_ANCHORED,
+                            &error, &offset, nullptr),
+            pcre2_code_free_8);
+        if (!code) return false;
+        std::unique_ptr<pcre2_match_data_8, decltype(&pcre2_match_data_free_8)> match(
+            pcre2_match_data_create_from_pattern_8(code.get(), nullptr),
+            pcre2_match_data_free_8);
+        if (!match) return false;
+        for (size_t pos = 0u; pos < text.size();) {
+            const uint32_t flags = pos ? PCRE2_NO_UTF_CHECK : 0;
+            const int rc = pcre2_match_8(code.get(),
+                reinterpret_cast<PCRE2_SPTR8>(text.data()), text.size(), pos,
+                flags, match.get(), nullptr);
+            if (rc < 1) return false;
+            const auto* bounds = pcre2_get_ovector_pointer_8(match.get());
+            if (bounds[0] != pos || bounds[1] <= pos) return false;
+            out.push_back(text.substr(pos, bounds[1] - pos));
+            pos = bounds[1];
+        }
+        return true;
+    };
+    const std::vector<std::string> samples = {
+        "",
+        "    timeout = 12345\n日本語",
+        "hello there hello the world ",
+        "int x = 42; // 日本語 🚀 hello ",
+        "don't I'M we'RE he'll she'd it's THEY'VE",
+        "1234567890 12 3456 7",
+        "a/b /c// d\r\ne\n\n f  g\t\th",
+        "«»—…“quoted” (paren) [brackets] {braces}!?.,;:",
+        "e\u0301 A\u0308 \uAC00 \u0645\u0631\u062D\u0628\u0627",
+        std::string("x", 257) + "🌟" + std::string("y", 129),
+    };
+    for (const auto& sample : samples) {
+        std::vector<std::string_view> want;
+        const bool ref_ok = reference_split(sample, want);
+        std::vector<std::string_view> got;
+        const bool got_ok = split_llama4(sample, [&](std::string_view piece) {
+            got.push_back(piece);
+        });
+        KFD_CHECK(got_ok == ref_ok);
+        KFD_CHECK(got == want);
+        // Repeated calls exercise the cached JIT path after the validation call.
+        for (int round = 0; round < 2; ++round) {
+            got.clear();
+            const bool again = split_llama4(sample, [&](std::string_view piece) {
+                got.push_back(piece);
+            });
+            KFD_CHECK(again == ref_ok);
+            KFD_CHECK(got == want);
+        }
+    }
+    // Invalid UTF-8 is rejected before any piece is emitted, as before.
+    for (const std::string bad : {"\xff", "hello world\xff", "\xE3\x81", "\xED\xA0\x80"}) {
+        std::vector<std::string_view> pieces;
+        KFD_CHECK(!split_llama4(bad, [&](std::string_view piece) { pieces.push_back(piece); }));
+        KFD_CHECK(pieces.empty());
+    }
+}
+#endif
+
 // 45d. CPU-mapped allocation zero-init opt-in (default OFF).
 void test_skip_zero_alloc_policy() {
     KFD_CHECK(!skip_zero_alloc_enabled(nullptr));
@@ -5809,6 +5888,9 @@ int main() {
     test_tokenizer_flat_merge_ranks();
     test_tokenizer_encode_workspace_reuse();
     test_tokenizer_byte_pair_rank_table();
+#ifdef GLIMMER_HAVE_PCRE2
+    test_tokenizer_llama4_jit_split_parity();
+#endif
     test_skip_zero_alloc_policy();
     test_va_free_list_reuse();
     test_step_exit_gl2_flush_gate();

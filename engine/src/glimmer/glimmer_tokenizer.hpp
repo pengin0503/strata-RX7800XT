@@ -64,23 +64,28 @@ template <typename Emit>
     Pattern code(pcre2_compile_8(reinterpret_cast<PCRE2_SPTR8>(regex), sizeof(regex) - 1,
                                  PCRE2_UTF | PCRE2_UCP | PCRE2_ANCHORED,
                                  &error, &offset, nullptr), pcre2_code_free_8);
-    // pcre2_match also works on builds without JIT or when executable
-    // memory is unavailable. Compile before publishing the shared pattern.
-    if (code) (void)pcre2_jit_compile_8(code.get(), PCRE2_JIT_COMPLETE);
     return code;
   }();
   if (!pattern) return false;
+  // Compile JIT once before the hot loop. pcre2_jit_match skips the
+  // interpreter-dispatch checks inside pcre2_match. It does not validate
+  // UTF-8, so the first call below still uses pcre2_match over the whole
+  // subject; later calls reuse that validated span.
+  static const bool jit_ready = pcre2_jit_compile_8(pattern.get(), PCRE2_JIT_COMPLETE) == 0;
   Match match(pcre2_match_data_create_from_pattern_8(pattern.get(), nullptr), pcre2_match_data_free_8);
   if (!match) return false;
   for (size_t pos = 0; pos < text.size();) {
     // First call validates the entire UTF-8 subject. Advance only by complete matches.
-    const auto run = [&](uint32_t flags) {
-      return pcre2_match_8(pattern.get(), reinterpret_cast<PCRE2_SPTR8>(text.data()),
-                           text.size(), pos, flags, match.get(), nullptr);
-    };
     const uint32_t flags = pos ? PCRE2_NO_UTF_CHECK : 0;
-    int rc = run(flags);
-    if (rc == PCRE2_ERROR_JIT_STACKLIMIT) rc = run(flags | PCRE2_NO_JIT);
+    int rc = (pos != 0 && jit_ready)
+        ? pcre2_jit_match_8(pattern.get(), reinterpret_cast<PCRE2_SPTR8>(text.data()),
+                            text.size(), pos, flags, match.get(), nullptr)
+        : pcre2_match_8(pattern.get(), reinterpret_cast<PCRE2_SPTR8>(text.data()),
+                        text.size(), pos, flags, match.get(), nullptr);
+    if (rc == PCRE2_ERROR_JIT_STACKLIMIT) {
+      rc = pcre2_match_8(pattern.get(), reinterpret_cast<PCRE2_SPTR8>(text.data()),
+                         text.size(), pos, flags | PCRE2_NO_JIT, match.get(), nullptr);
+    }
     if (rc < 1) return false;
     const auto* bounds = pcre2_get_ovector_pointer_8(match.get());
     if (bounds[0] != pos || bounds[1] <= pos) return false;

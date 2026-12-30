@@ -499,11 +499,8 @@ def _tag_first_chars(tags: dict[str, str]) -> tuple[str, ...]:
 
 
 @lru_cache(maxsize=16)
-def _literal_tag_search(keys: tuple[str, ...]):
-    # Only absence is used to skip replacements. Actual replacements stay
-    # in legacy order: two literals can overlap or a mark can match a
-    # later literal. The pattern is bounded and contains escaped literals.
-    return re.compile("|".join(map(re.escape, keys))).search
+def _literal_tag_pattern(keys: tuple[str, ...]):
+    return re.compile("|".join(map(re.escape, keys)))
 
 
 class _LiteralMarker:
@@ -511,9 +508,17 @@ class _LiteralMarker:
         self.tags = tags
         self.first_chars = _tag_first_chars(tags)
         self.has_empty = "" in tags
-        self.search = (_literal_tag_search(tuple(tags))
+        pattern = (_literal_tag_pattern(tuple(tags))
                        if not self.has_empty and 12 <= len(tags) <= 256 and sum(map(len, tags)) <= 8192
                        else None)
+        self.search = pattern.search if pattern else None
+        # If '<' occurs only at the start, matches cannot overlap at
+        # different positions. Disjoint sentinels cannot form another tag.
+        self.sub = None
+        if (pattern and all(t.startswith("<") and "<" not in t[1:] for t in tags)
+                and all(len(m) == 1 for m in tags.values())
+                and set(tags.values()).isdisjoint("".join(tags))):
+            self.sub = pattern.sub
 
     def may_contain(self, text: str) -> bool:
         return self.has_empty or any(c in text for c in self.first_chars)
@@ -521,8 +526,12 @@ class _LiteralMarker:
     def mark(self, text: str) -> str:
         if not self.may_contain(text):
             return text
-        if self.search is not None and len(text) >= 512 and self.search(text) is None:
-            return text
+        if self.search is not None and len(text) >= 512:
+            if self.search(text) is None:
+                return text
+            # Dense markup favors C-level replace over a callback per tag.
+            if self.sub is not None and text.count("<") * 64 <= len(text):
+                return self.sub(lambda m: self.tags[m[0]], text)
         for tag, mark in self.tags.items():
             text = text.replace(tag, mark)
         return text
@@ -690,7 +699,7 @@ def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> t
 # Moved to the front of the first user message, the system turn (and the tools the template writes into it) is the same
 # for every session and the disk prefix cache restores it.  The model still sees the same lines, one turn later.
 ENV_TO_USER = False
-_ENV_BLOCK = re.compile(r"(?:[^\n]*environment you are running in:\n)?<env>\n.*?\n</env>\n?", re.S)
+_ENV_INTRO = "environment you are running in:\n"
 
 
 def _env_to_user(messages: list[dict]) -> list[dict]:
@@ -699,13 +708,23 @@ def _env_to_user(messages: list[dict]) -> list[dict]:
     sys_text = messages[0].get("content")
     if not isinstance(sys_text, str):
         return messages
-    m = _ENV_BLOCK.search(sys_text)
-    if m is None:
+    # Search once for each delimiter. Retrying a greedy line prefix at
+    # every character was quadratic on long, unwrapped system prompts.
+    start = sys_text.find("<env>\n")
+    if start < 0:
         return messages
+    close = sys_text.find("\n</env>", start + len("<env>\n"))
+    if close < 0:
+        return messages
+    end = close + len("\n</env>")
+    if sys_text.startswith("\n", end):
+        end += 1
+    if sys_text.endswith(_ENV_INTRO, 0, start):
+        start = sys_text.rfind("\n", 0, start - len(_ENV_INTRO)) + 1
     for i in range(1, len(messages)):
         if messages[i].get("role") != "user":
             continue
-        block = m.group(0).rstrip("\n")
+        block = sys_text[start:end].rstrip("\n")
         c = messages[i].get("content")
         if isinstance(c, str):
             nc = block + "\n\n" + c
@@ -714,7 +733,7 @@ def _env_to_user(messages: list[dict]) -> list[dict]:
         else:
             return messages
         out = list(messages)
-        out[0] = dict(messages[0], content=sys_text[:m.start()] + sys_text[m.end():])
+        out[0] = dict(messages[0], content=sys_text[:start] + sys_text[end:])
         out[i] = dict(messages[i], content=nc)
         return out
     return messages

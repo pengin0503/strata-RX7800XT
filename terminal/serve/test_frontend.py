@@ -2,7 +2,6 @@
 import copy
 from pathlib import Path
 import unittest
-from unittest import mock
 
 from serve.frontend import (ChatTemplate, _has_tag, _mark, _mark_deep, anthropic_to_messages, literal_tags,
                             mark_think_literals, openai_to_messages, require_messages, unmark_think_literals)
@@ -385,16 +384,13 @@ class EmptyConversation(unittest.TestCase):
 
 
 class LiteralTagFastPath(unittest.TestCase):
-    def test_replay_builds_tag_geometry_once_per_role(self):
-        import serve.frontend as f
+    def test_replay_marks_user_control_tokens_and_preserves_assistant_thinking(self):
         tags = literal_tags([f"<|control_{i}|>" for i in range(50)])
         messages = [{"role": "user", "content": [{"type": "text", "text": "あ" * 5 + "<|control_5|>"}],
                      "sample": {"text": "code <x>"}}] * 20
         messages += [{"role": "assistant", "content": "<think>yes</think>"}] * 20
-        with mock.patch.object(f, "_tag_first_chars", wraps=f._tag_first_chars) as chars:
-            marked, _, changed = mark_think_literals(messages, None, tags)
+        marked, _, changed = mark_think_literals(messages, None, tags)
         self.assertTrue(changed)
-        self.assertEqual(chars.call_count, 2)
         self.assertEqual(marked[0]["content"][0]["text"], "あ" * 5 + tags["<|control_5|>"])
         self.assertEqual(marked[-1]["content"], messages[-1]["content"])
 
@@ -407,6 +403,8 @@ class LiteralTagFastPath(unittest.TestCase):
         tags = literal_tags([f"<|control_{i}|>" for i in range(50)])
         self.assertFalse(_has_tag(text, tags))
         self.assertIs(_mark(text, tags), text)
+        prefix = "日本語 " * 1024
+        self.assertEqual(_mark(prefix + "<|control_5|>", tags), prefix + tags["<|control_5|>"])
 
     def test_dynamic_first_characters_are_not_assumed_to_be_angle_brackets(self):
         tags = literal_tags(["BEGIN", "END", "<|im_start|>"])

@@ -168,6 +168,7 @@
 #include "strata/spec/draft_vocab.hpp"
 #include "strata/spec/window_rule.hpp"
 #include "strata/spec/df2_calibrated_prefix.hpp"
+#include "strata/spec/df2_effective_width.hpp"
 #include "strata/spec/mtp_lookup_handoff.hpp"
 #include "strata/spec/wide_lookup_chain.hpp"
 #include "strata/spec/mtp_no_unused_prob.hpp"
@@ -27558,6 +27559,13 @@ int main(int argc, char** argv) {
 #endif
         strata::spec::Df2CalibratedPrefix df2_prefix;
         bool df2_prefix_on = false;
+        // X24 (upstream v0.2.45/46 speculative_controller.hpp): default-OFF
+        // effective-width selection maximizing E(T) - R * C(T).  Separate
+        // instance per model/KV/2-GPU configuration; no graph warm-up samples.
+        const bool df2_dinkelbach =
+            env_eq1("STRATA_SPEC_DINKELBACH") && S_mtp >= 2;
+        strata::spec::Df2EffectiveWidth df2_eff_width(df2_dinkelbach);
+        bool df2_eff_on = false;
 #if defined(STRATA_HAVE_DFLASH2) && defined(STRATA_USE_HIP) && defined(__linux__)
         if (const char* costs = std::getenv("STRATA_DF2_CITRON_WINDOW_MS"); costs && costs[0]) {
             if (spec_uses_df2 && native_pack && !multi_gpu && stages.empty() && !peer.valid() && o.batch == 0 &&
@@ -27578,6 +27586,26 @@ int main(int argc, char** argv) {
                                        : "inactive (requires solo greedy gfx1101 Swift and measured costs for every width)");
         }
 #endif
+        if (df2_dinkelbach) {
+            const char* eff_costs = std::getenv("STRATA_DF2_EFFECTIVE_COSTS_MS");
+            if (eff_costs == nullptr || eff_costs[0] == '\0')
+                eff_costs = std::getenv("STRATA_DF2_CITRON_WINDOW_MS");
+            if (spec_uses_df2 && native_pack &&
+                t_cycle.empty() && follow.empty() && o.spec_oracle.empty() &&
+                o.spec_corrupt <= 0 && o.lookup_chain == 0 && o.suffix_draft == 0 &&
+                sp.greedy && !cli_phase.enabled && !phase_id && o.batch == 0 &&
+                o.pipeline_windows < 2 && S_mtp >= 2 &&
+                eff_costs != nullptr && eff_costs[0] != '\0' &&
+                df2_eff_width.load_costs(eff_costs) &&
+                S_mtp <= df2_eff_width.widths()) {
+                df2_eff_on = true;
+                std::fprintf(stderr, "strata: Swift DFlash2 effective window: active (E(T) - R*C(T), %s, widths <= %d)\n",
+                             multi_gpu ? "2-GPU" : "1-GPU", S_mtp);
+            } else if (eff_costs != nullptr && eff_costs[0] != '\0') {
+                std::fprintf(stderr, "strata: Swift DFlash2 effective window: inactive (requires linear greedy DFlash2 "
+                                     "and measured costs for every width)\n");
+            }
+        }
         int64_t df2_prefix_shortened = 0;
         strata::program::TerminalVerifyCommit terminal_commit;
         int terminal_width = 0, terminal_kept = 0;
@@ -27673,7 +27701,9 @@ int main(int argc, char** argv) {
             const int room = strata::spec::verify_room(win_cap, p, o.max_context);
             T = std::min(T, room);
             const int df2_baseline_t = T;
-            if (df2_prefix_on && !first_window)
+            if (df2_eff_on && !first_window)
+                T = df2_eff_width.choose(T, dwin.data());
+            else if (df2_prefix_on && !first_window)
                 T = df2_prefix.choose(T, dwin.data());
             if (chain_wide && !first_window && !from_sfx)
                 T = std::min(T, 1 + generation.generated);
@@ -27905,7 +27935,9 @@ int main(int argc, char** argv) {
             p += a + 1;
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
-            if (df2_prefix_on && !initial_round && (int64_t) produced.size() < max_new)
+            if (df2_eff_on && !initial_round && (int64_t) produced.size() < max_new)
+                df2_eff_width.observe(T, a, dwin.data(), round_ms);
+            else if (df2_prefix_on && !initial_round && (int64_t) produced.size() < max_new)
                 df2_prefix.observe(T, a, dwin.data());
             if (gated_proposal && !initial_round) source_policy.observe_committed(from_sfx, from_sfx ? T : std::min(S_mtp, room), a, sfx_match);
             if (gated_proposal && !initial_round && timed_round)   // p has advanced: the window was p - a - 1 ..
@@ -27982,6 +28014,9 @@ int main(int argc, char** argv) {
         if (df2_prefix_on)
             std::fprintf(stderr, "strata: Swift Citron DFlash2 window: observed=%llu shortened=%lld\n",
                          (unsigned long long) df2_prefix.rounds(), (long long) df2_prefix_shortened);
+        if (df2_eff_on)
+            std::fprintf(stderr, "strata: Swift DFlash2 effective window: observed=%llu rate=%.3f tok/ms\n",
+                         (unsigned long long) df2_eff_width.rounds(), df2_eff_width.effective_rate());
         if (o.spec_min_p > 0.0 || o.draft_conf > 0.0 || spec_cost) {   // (any rule that sets the width)
             std::printf("%-24s", "window sizes");
             for (size_t i = 1; i < window_hist.size(); ++i) std::printf(" T%zu:%lld", i, (long long) window_hist[i]);

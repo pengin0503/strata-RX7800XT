@@ -190,6 +190,7 @@
 #include "strata/core/stream_watch.hpp"
 #include "strata/core/gpu_pause_time.hpp"
 #include "strata/core/vram_request_notice.hpp"
+#include "strata/core/vram_reserve_shortfall.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/emulate.hpp"
 #ifndef NOMINMAX
@@ -20637,6 +20638,18 @@ int main(int argc, char** argv) {
                                      "the driver",
 #endif
                                      (long long) strata::core::vram_request_reserve_mib(o.vram_reserve_mib, vf, kVramSafeMib));
+                    }
+                    {   // X23: an explicit --vram-reserve-mib is a promise.  Say it when a request first falls
+                        // below that reserve, and again only after another >=128 MiB drop from the last note.
+                        // This card's free memory alone is compared; another card never offsets its shortfall.
+                        static strata::core::ReserveShortfallWatch reserve_watch;
+                        const int64_t explicit_reserve = o.vram_reserve_given ? (int64_t) o.vram_reserve_mib : -1;
+                        const auto note = reserve_watch.observe(vf, explicit_reserve);
+                        if (note.due)
+                            std::fprintf(stderr, "strata serve: %lld MiB of this card's memory are free at the start of "
+                                                 "this request, %lld MiB below the requested --vram-reserve-mib %lld%s\n",
+                                         (long long) vf, (long long) note.shortfall_mib, (long long) explicit_reserve,
+                                         note.first_below ? " (first below the reserve)" : " (128 MiB lower than the last note)");
                     }
                 }
             }

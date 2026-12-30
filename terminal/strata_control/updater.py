@@ -1241,6 +1241,63 @@ def _cards_seen(devices: list[dict], visible: str | None) -> str:
     return ", ".join(f"GPU {d['index']} ({d['name'] or 'graphics card'}, {d['arch'] or 'unknown'})" for d in shown)
 
 
+ISOLATED_RUNTIME_TIMEOUT = 30.0
+
+
+def isolated_runtime_probe(component: ec.EngineComponent, env: dict[str, str], *,
+                           timeout: float = ISOLATED_RUNTIME_TIMEOUT, ctx: "Context | None" = None,
+                           run=None) -> dict:
+    """R1: after --version, check that the candidate package's OWN GPU runtime initialises.
+
+    Only a `strata-device` shipped inside the candidate's root (or its `bin/`) is run,
+    with the isolated `env` from `binary_smoke` (its lib dirs first). The system's ROCm
+    is never invoked. A timeout or abnormal exit means the candidate must not be promoted.
+    Without the helper, on a native KFD binary (no HSA runtime), or on a GPU-less CI
+    machine the result is `unverified` and does not block --version.
+
+    The upstream package-level bad-hash list for a bundled libhsa-runtime64 is not part
+    of this fork; that half of R1 stays unverified rather than inventing hashes.
+    """
+    unverified = lambda reason: {"mode": "unverified", "reason": reason}
+    if sys.platform != "linux" or os.name == "nt":
+        return unverified("non-linux")
+    exe_name = str(getattr(component.exe, "name", "") or "").lower()
+    backend = str(getattr(component, "backend", "") or "").lower()
+    if "kfd" in exe_name or "kfd" in backend:
+        # The native /dev/kfd runner has no libhsa-runtime64; it needs its own check.
+        return unverified("kfd-native")
+    probe = None
+    for rel in ("strata-device", "bin/strata-device"):
+        candidate = component.root / rel
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                probe = candidate
+                break
+        except OSError:
+            continue
+    if probe is None:
+        return unverified("no-device-helper")
+    cmd = [str(probe), "--list-devices"]
+    runner = run if run is not None else _run_reaped
+    try:
+        done = runner(cmd, timeout=min(timeout, ISOLATED_RUNTIME_TIMEOUT), env=env, cwd=str(component.root))
+    except (OSError, subprocess.SubprocessError, TimeoutError) as exc:
+        text = f"$ {' '.join(cmd)}\n{type(exc).__name__}: {exc}\n"
+        kept = _keep_text(ctx, component, text)
+        where = f" The engine's log from this test is in {kept}." if kept else ""
+        return {"mode": "failed", "reason": f"the packaged runtime probe could not finish ({type(exc).__name__})",
+                "command": " ".join(cmd), "exit_code": None, "output": text.strip(), "kept": kept, "where": where}
+    if done.returncode != 0:
+        text = ((done.stderr or "") + "\n" + (done.stdout or "")).strip()
+        tail = text.splitlines()[-1:] or ["no output"]
+        kept = _keep_text(ctx, component, f"$ {' '.join(cmd)}\nexit code {done.returncode}\n{text}\n")
+        where = f" The engine's log from this test is in {kept}." if kept else ""
+        return {"mode": "failed", "reason": f"the packaged runtime probe exited {done.returncode}: {tail[0][:200]}",
+                "command": " ".join(cmd), "exit_code": done.returncode, "output": text, "kept": kept, "where": where}
+    return {"mode": "passed", "command": " ".join(cmd),
+            "device_lines": sum(1 for line in (done.stdout or "").splitlines() if line.strip())}
+
+
 def _same_failure_again(ctx: "Context | None", component: ec.EngineComponent, reason: str) -> bool:
     """Whether the last failed test start of this engine version failed with the same reason (#6015: "Continue" ran the same failing test
     again and again). Records this failure for the next call. False without a context or when nothing can be read or written."""
@@ -1305,8 +1362,16 @@ def binary_smoke(component: ec.EngineComponent, timeout: float = 60, ctx: "Conte
             raise TestStartFailed(component.version, reason, busy=False, hint=hint)
         hint = f"Run `strata update --force` to try again; if it fails again, report it with the log: {kept}" if kept else None
         raise TestStartFailed(component.version, reason, hint=hint)
+    probe = isolated_runtime_probe(component, env, ctx=ctx)
+    if probe["mode"] == "failed":
+        # R1: --version alone is not enough to promote an update whose own HSA/HIP runtime is broken.
+        reason = f"{probe['reason']}; the update was not promoted"
+        hint = ("Nothing was changed. Run `strata update --force` to try again; if it fails again, report it"
+                + (f" with the log: {probe['kept']}." if probe.get("kept") else "."))
+        raise TestStartFailed(component.version, reason, busy=False, hint=hint)
     return {"mode": "binary-only", "detail": "no model is installed yet, so the engine was run with --version only",
-            "output": done.stdout.strip()[:200]}
+            "output": done.stdout.strip()[:200],
+            "runtime_probe": probe}
 
 
 def _log_tail(sandbox: Path, component: ec.EngineComponent) -> str:

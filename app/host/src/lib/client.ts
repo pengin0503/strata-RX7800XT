@@ -86,7 +86,7 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
   const clearWakeTimer = () => {
     if (wakeTimer !== undefined) { clearTimeout(wakeTimer); wakeTimer = undefined; }
   };
-  const names = ['engine', 'monitor', 'models', 'native', 'image-models', 'runtime', 'providers', 'serving', 'download', 'log', 'setup', 'skills', 'task', 'goal', 'timeskip', 'plan', 'queue', 'chats', 'chat-wake', 'browser-view'];
+  const names = ['engine', 'monitor', 'models', 'native', 'image-models', 'media-jobs', 'runtime', 'providers', 'serving', 'download', 'log', 'setup', 'skills', 'task', 'goal', 'timeskip', 'plan', 'queue', 'chats', 'chat-wake', 'browser-view'];
   // X14 (v0.2.46): monitor deltas are default-OFF; opt in with ?monitor=delta.
   const monitorDelta = typeof location !== 'undefined' && new URLSearchParams(location.search).get('monitor') === 'delta';
   const monitor = monitorStream(

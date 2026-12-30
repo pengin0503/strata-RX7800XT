@@ -60,6 +60,7 @@ const LEADING_DOTS_RE = /^\.+/;
 const ENGINE_ARCHIVE_EXT_RE = /\.(tar\.gz|tgz|tar\.xz|zip)$/i;
 const CTRL_CHARS_RE = /[\x00-\x1f\x7f]/g;
 const IMAGE_MODEL_ACTION_RE = /^\/api\/image-models\/(q4|q5|q6|q8)\/(install|cancel)$/;
+const MEDIA_JOB_CANCEL_RE = /^\/api\/media\/([a-z0-9-]+)\/cancel$/;
 const RUNTIME_ACTION_RE = /^\/api\/runtime\/([^/]+)\/(unload|default)$/;
 const MODEL_ROUTE_RE = /^\/api\/models\/([^/]+)(?:\/(install|cancel|load))?$/;
 const SERVING_CANCEL_RE = /^\/api\/serving\/requests\/([^/]+)\/cancel$/;
@@ -84,6 +85,7 @@ export function createCoreApiRoutes(ctx) {
     modelProviders,
     withPictureAnswers,
     imageModels,
+    mediaIntegration,
     control,
     appUi,
     appVersion,
@@ -586,6 +588,18 @@ export function createCoreApiRoutes(ctx) {
       return json(res, 200, imageModels.select(body.selected));
     }],
     ['POST /api/image-models/apply', (_req, res) => json(res, 200, imageModels.apply())],
+    ['GET /api/media/config', (_req, res) => mediaIntegration?.enabled
+      ? json(res, 200, mediaIntegration.catalog())
+      : error(res, 404, 'Media integration is disabled.')],
+    ['GET /api/media/jobs', (_req, res) => mediaIntegration?.enabled
+      ? json(res, 200, mediaIntegration.snapshot())
+      : error(res, 404, 'Media integration is disabled.')],
+    ['POST /api/media/start', async (req, res) => {
+      if (!mediaIntegration?.enabled) return error(res, 404, 'Media integration is disabled.');
+      const body = await readJsonObject(req);
+      const result = await mediaIntegration.start(body);
+      return json(res, result.ok ? 200 : 400, result);
+    }],
     ['GET /api/runtime', (_req, res) => json(res, 200, runtimeState())],
     ['POST /api/runtime/plan', async (req, res) => json(res, 200, runtimeModels.plan(await readJsonObject(req)))],
     ['POST /api/runtime/load', async (req, res) => {
@@ -944,6 +958,14 @@ export function createCoreApiRoutes(ctx) {
       if (imageMatch) {
         const [, id, action] = imageMatch;
         return json(res, 200, action === 'install' ? imageModels.install(id) : await imageModels.cancel(id));
+      }
+    }
+
+    if (method === 'POST' && path.startsWith('/api/media/')) {
+      const mediaMatch = MEDIA_JOB_CANCEL_RE.exec(path);
+      if (mediaMatch) {
+        if (!mediaIntegration?.enabled) return error(res, 404, 'Media integration is disabled.');
+        return json(res, 200, mediaIntegration.cancel(mediaMatch[1]));
       }
     }
 

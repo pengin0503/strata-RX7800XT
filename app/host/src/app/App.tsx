@@ -18,6 +18,7 @@ import { Brand } from '../components/Brand';
 import { ChatScreen } from '../screens/Chat';
 import { SubagentRow } from '../components/SubagentRow';
 import { api } from '../lib/client';
+import { MEDIA_STUDIO_VISIBLE } from '../lib/features';
 import { appVersionLabel, formatWindowTitle } from '../lib/app-version';
 import { shownEngineVersion } from '../lib/engine-version';
 import { recordOf, useHelperRecords } from '../lib/helper-records';
@@ -31,6 +32,7 @@ const ServingScreen = lazyScreen(() => import('../screens/Serving'), (m) => m.Se
 const MonitorScreen = lazyScreen(() => import('../screens/Monitor'), (m) => m.MonitorScreen);
 const TasksScreen = lazyScreen(() => import('../screens/Tasks'), (m) => m.TasksScreen);
 const SkillsScreen = lazyScreen(() => import('../screens/Skills'), (m) => m.SkillsScreen);
+const MediaStudioScreen = lazyScreen(() => import('../screens/MediaStudio'), (m) => m.MediaStudioScreen);
 function AppShell() {
     useStore(s => s.language);
     const location = useLocation();
@@ -248,6 +250,8 @@ function RouteView({ route }: {
             return <TasksScreen />;
         case 'skills':
             return <SkillsScreen />;
+        case 'media':
+            return MEDIA_STUDIO_VISIBLE ? <MediaStudioScreen /> : <ChatScreen />;
         default:
             return <ChatScreen />;
     }

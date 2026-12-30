@@ -16,6 +16,7 @@ import { useAppMode } from '../lib/app-mode';
 import { href, useLocation, type Route } from '../lib/router';
 import { cx, relTime, relTimeShort } from '../lib/format';
 import { useMedia } from '../lib/responsive';
+import { MEDIA_STUDIO_VISIBLE } from '../lib/features';
 import { recentChats, recentChatDescription } from '../lib/recent-chats';
 import type { Session } from '../lib/types';
 import { MOD, getCommands, runCommand } from '../lib/commands';
@@ -174,6 +175,7 @@ export const Sidebar = memo(function Sidebar({ containerRef }: {
               <NavLink route="models" label="Models" icon="models" current={location.route === 'tuning' ? 'models' : location.route}/>
               <NavLink route="skills" label="Skills" icon="skills" current={location.route}/>
               <NavLink route="serving" label="Serving" icon="link" current={location.route}/>
+              {tr(MEDIA_STUDIO_VISIBLE ? <NavLink route="media" label="Media" icon="image" current={location.route}/> : null)}
             </> : null}
           </div>
         </> : null}

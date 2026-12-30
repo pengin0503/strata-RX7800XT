@@ -183,7 +183,7 @@ bool mapped(size_t bytes, void** h, void** d) {
     if (strata::core::host_alloc_guarded(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;
     if (bytes > 0) std::memset(*h, 0, bytes);
     if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) {
-        (void) cudaFreeHost(*h);
+        strata::core::host_free_guarded(*h);
         *h = nullptr;
         return false;
     }
@@ -384,9 +384,9 @@ MtpDrafter::~MtpDrafter() {
     if (cring_) cudaFree(cring_);
     if (dinv_ && !borrowed_inverse_) cudaFree(dinv_);
     if (cscratch_) cudaFree(cscratch_);
-    if (h_cparams_) cudaFreeHost(h_cparams_);
-    if (h_chist_) cudaFreeHost(h_chist_);
-    if (h_q_) cudaFreeHost(h_q_);
+    if (h_cparams_) strata::core::host_free_guarded(h_cparams_);
+    if (h_chist_) strata::core::host_free_guarded(h_chist_);
+    if (h_q_) strata::core::host_free_guarded(h_q_);
     if (cs_) cudaStreamDestroy(cs_);
     if (side_) cudaStreamDestroy(side_);
     if (sh_fork_) cudaEventDestroy(sh_fork_);
@@ -414,7 +414,7 @@ MtpDrafter::~MtpDrafter() {
     for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_, h_floor_,
                      h_bm_tok_, h_bm_step_, h_bm_pos_, h_bm_out_, h_bm_prob_};
-    for (void* h : hosts) if (h) cudaFreeHost(h);
+    for (void* h : hosts) if (h) strata::core::host_free_guarded(h);
 }
 
 const void* MtpDrafter::tensor_native(const char* name, std::string_view kind) const {

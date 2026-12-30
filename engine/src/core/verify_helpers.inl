@@ -776,7 +776,7 @@ bool mapped(size_t bytes, void** h, void** d) {
     std::memset(*h, 0, bytes);
     if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) {
         (void) cudaGetLastError();
-        (void) cudaFreeHost(*h);
+        strata::core::host_free_guarded(*h);
         *h = nullptr;
         *d = nullptr;
         return false;

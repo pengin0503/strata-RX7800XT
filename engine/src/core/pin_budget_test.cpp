@@ -69,7 +69,10 @@ int main() {
         CHECK(host_alloc_guarded(&c, 60u << 20, cudaHostAllocMapped) != cudaSuccess);   // truly out: reported, not hidden
         (void) cudaGetLastError();
         CHECK(pin_exhausted_hint().find("[pinned-memory-exhausted]") != std::string::npos);
+        host_free_guarded(a);
+        host_free_guarded(b);
         (void) pin_unregister(arena);
+        CHECK(pin_detail::st().sim_used == 0);
         std::free(arena);
     }
     std::printf(g_fail == 0 ? "pin_budget_test: OK\n" : "pin_budget_test: %d FAILED\n", g_fail);

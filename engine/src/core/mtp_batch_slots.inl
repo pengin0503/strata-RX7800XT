@@ -46,7 +46,7 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
     auto cleanup = [&]() {
         if (bm_arena_) { cudaFree(bm_arena_); bm_arena_ = nullptr; }
         void* hs[] = {h_bm_tok_, h_bm_step_, h_bm_pos_, h_bm_out_, h_bm_prob_};
-        for (void* h : hs) if (h) cudaFreeHost(h);
+        for (void* h : hs) if (h) strata::core::host_free_guarded(h);
         h_bm_tok_ = m_bm_tok_ = nullptr;
         h_bm_step_ = m_bm_step_ = nullptr;
         h_bm_pos_ = m_bm_pos_ = nullptr;

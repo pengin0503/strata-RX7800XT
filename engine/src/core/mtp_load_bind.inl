@@ -953,11 +953,11 @@ bool MtpDrafter::setup_coupled(std::string& err, const MtpDrafter* shared) {
         if (dinv_ && !borrowed_inverse_) (void) cudaFree(dinv_);
         dinv_ = nullptr;
         borrowed_inverse_ = false;
-        if (h_q_) (void) cudaFreeHost(h_q_);
+        if (h_q_) strata::core::host_free_guarded(h_q_);
         h_q_ = nullptr; m_q_ = nullptr;
-        if (h_chist_) (void) cudaFreeHost(h_chist_);
+        if (h_chist_) strata::core::host_free_guarded(h_chist_);
         h_chist_ = nullptr; m_chist_ = nullptr;
-        if (h_cparams_) (void) cudaFreeHost(h_cparams_);
+        if (h_cparams_) strata::core::host_free_guarded(h_cparams_);
         h_cparams_ = nullptr; m_cparams_ = nullptr;
         if (cscratch_) (void) cudaFree(cscratch_);
         cscratch_ = nullptr;

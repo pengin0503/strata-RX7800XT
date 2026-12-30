@@ -204,14 +204,14 @@ Verifier::~Verifier() {
     commit_bm_.clear();
     bm_used_.clear();
     if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
-    if (h_commitb_) { cudaFreeHost(h_commitb_); h_commitb_ = nullptr; m_commitb_ = nullptr; }
+    if (h_commitb_) { strata::core::host_free_guarded(h_commitb_); h_commitb_ = nullptr; m_commitb_ = nullptr; }
     for (auto* m : {&save_bm_, &dcommit_bm_}) {
         for (auto& kv : *m)
             if (kv.second) cudaGraphExecDestroy(kv.second);
         m->clear();
     }
     if (dc_arena_) { cudaFree(dc_arena_); dc_arena_ = nullptr; }
-    if (h_commitd_) { cudaFreeHost(h_commitd_); h_commitd_ = nullptr; m_commitd_ = nullptr; }
+    if (h_commitd_) { strata::core::host_free_guarded(h_commitd_); h_commitd_ = nullptr; m_commitd_ = nullptr; }
     qcnt_ = nullptr;   // carved in arena_
     if (d_spec_) { cudaFree(d_spec_); d_spec_ = nullptr; }
     if (tap_file_) { std::fclose(tap_file_); tap_file_ = nullptr; }
@@ -219,7 +219,7 @@ Verifier::~Verifier() {
     if (tap_dev_) { cudaFree(tap_dev_); tap_dev_ = nullptr; }
 #endif
     if (tap_scratch_) { cudaFree(tap_scratch_); tap_scratch_ = nullptr; }
-    if (h_tap_) { cudaFreeHost(h_tap_); h_tap_ = nullptr; m_tap_ = nullptr; }
+    if (h_tap_) { strata::core::host_free_guarded(h_tap_); h_tap_ = nullptr; m_tap_ = nullptr; }
     if (logit_bias_device_) { cudaFree(logit_bias_device_); logit_bias_device_ = nullptr; }
     for (float*& b : slot_bias_dev_) { if (b) { cudaFree(b); b = nullptr; } }
     if (slot_hist_d_) { cudaFree(slot_hist_d_); slot_hist_d_ = nullptr; slot_hist_cap_ = 0; }
@@ -252,7 +252,7 @@ Verifier::~Verifier() {
     // h_tok_..h_ymiss_ (17 staging buffers) are coalesced into one mapped allocation rooted at h_tok_.
     void* hosts[] = {h_tok_, h_plan_, herr_h_, hdrop_h_, h_bal_, trace_h_};
     for (void* h : hosts)
-        if (h) cudaFreeHost(h);
+        if (h) strata::core::host_free_guarded(h);
     h_tok_ = nullptr; m_tok_ = nullptr;
     h_plan_ = nullptr; m_plan_ = nullptr;
     herr_h_ = nullptr; herr_d_ = nullptr;

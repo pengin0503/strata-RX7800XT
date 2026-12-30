@@ -196,8 +196,7 @@ void kv_host_free(uint8_t* h, uint64_t bytes, bool via_register) {
         (void) bytes;
 #endif
     } else {
-        if (strata::core::amd_combined_pin_cap_enabled()) strata::core::host_free_guarded(h);
-        else (void) cudaFreeHost(h);
+        strata::core::host_free_guarded(h);
         (void) cudaGetLastError();
     }
 }
@@ -410,7 +409,7 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
         if (strata::kernels::KvDiskRegistry::instance().active_count() > 0)
             strata::kernels::KvDiskRegistry::instance().detach_layer(&st);
         st.host_step = nullptr;  // interior pointer into host_pos
-        if (st.host_pos != nullptr) { (void) cudaFreeHost(st.host_pos); st.host_pos = nullptr; }
+        if (st.host_pos != nullptr) { strata::core::host_free_guarded(st.host_pos); st.host_pos = nullptr; }
         if (st.host_cpu_base != nullptr) {
             kv_host_free(st.host_cpu_base, host_bytes_added, host_via_register);
             if (g_kv_host_bytes >= host_bytes_added) g_kv_host_bytes -= host_bytes_added;
@@ -653,7 +652,7 @@ static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, v
     }
     auto release_stage = [&]() {
         if (pinned_stage != nullptr) {
-            (void) cudaFreeHost(pinned_stage);
+            strata::core::host_free_guarded(pinned_stage);
             pinned_stage = nullptr;
         }
     };

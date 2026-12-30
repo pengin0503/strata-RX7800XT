@@ -988,11 +988,16 @@ HeadScreen2BitHandle* head_screen_2bit_create(const void* h_q6k_raw, const void*
     h->top_k = head_screen_topk_config();
     h->max_t = 8;
 #if defined(__HIP_PLATFORM_AMD__)
-    // Resolve once, before graph capture. Opting into these variants
-    // never enables approximate screening or extends its eligible widths.
-    const bool wave_rescore = head_screen::enabled(std::getenv("STRATA_HEAD_SCREEN_WAVE_RESCORE"));
-    const bool wave_pick = head_screen::enabled(std::getenv("STRATA_HEAD_SCREEN_WAVE_PICK"));
-    const bool cache_x = head_screen::enabled(std::getenv("STRATA_HEAD_SCREEN_X_CACHE"));
+    // Resolve once, before graph capture. On gfx1101, wave_rescore + wave_pick + cache_x + swift_route=3
+    // are 0 ULP bit-exact (-11.2 us at T=6 on 248K vocab); opt out via env =0.
+    auto env_default_on = [](const char* name) {
+        const char* v = std::getenv(name);
+        if (v == nullptr || v[0] == '\0') return true;
+        return !(v[0] == '0' && v[1] == '\0');
+    };
+    const bool wave_rescore = env_default_on("STRATA_HEAD_SCREEN_WAVE_RESCORE");
+    const bool wave_pick = env_default_on("STRATA_HEAD_SCREEN_WAVE_PICK");
+    const bool cache_x = env_default_on("STRATA_HEAD_SCREEN_X_CACHE");
     if (wave_rescore || wave_pick || cache_x) {
         int dev = -1;
         hipDeviceProp_t prop{};
@@ -1002,7 +1007,9 @@ HeadScreen2BitHandle* head_screen_2bit_create(const void* h_q6k_raw, const void*
             h->wave_rescore = wave_rescore;
             h->wave_pick = wave_pick;
             h->cache_x = cache_x;
-            h->swift_route = head_screen::swift_route(std::getenv("STRATA_SWIFT_SCREEN_ROUTE"),
+            const char* route_env = std::getenv("STRATA_SWIFT_SCREEN_ROUTE");
+            h->swift_route = head_screen::swift_route(
+                (route_env != nullptr && route_env[0] != '\0') ? route_env : "3",
                 swift_iq3 && n_out == 248320 && !(reinterpret_cast<uintptr_t>(d_q6k_exact) & 1u), wave_rescore);
         }
     }
@@ -1067,6 +1074,10 @@ HeadScreen2BitHandle* head_screen_2bit_create_view(const HeadScreen2BitHandle* p
     h->top_k = clamped_k;
     h->max_t = 8;
     h->owns_weights = pruned;
+    h->wave_rescore = parent->wave_rescore;
+    h->wave_pick = parent->wave_pick;
+    h->cache_x = parent->cache_x;
+    h->swift_route = pruned ? (parent->swift_route == 3 ? 3 : 0) : parent->swift_route;
 
     const size_t n_total_groups = (size_t)n_out * (size_t)h->n_groups;
     const size_t codes_b = pruned ? (n_total_groups * sizeof(uint4)) : 0u;

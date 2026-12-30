@@ -312,7 +312,7 @@ __device__ __forceinline__ void gdn_rolling_state(float* __restrict__ state, con
 }
 
 template<bool Layers>
-__global__ void __launch_bounds__(32 * RG, 2)
+__global__ void __launch_bounds__(32 * RG, 4)
 gdn_rolling_commit_kernel(float* __restrict__ state, long long state_stride,
                           const float* __restrict__ hbuf, long long h_stride, int C,
                           const float* __restrict__ gate, const float* __restrict__ beta,
@@ -333,7 +333,7 @@ gdn_rolling_commit_kernel(float* __restrict__ state, long long state_stride,
 // every state row and input (verified before capture); one thread owns
 // all three words of one channel. No early exit for excess threads: all
 // four waves must participate in the state-reduction barriers below.
-__global__ void __launch_bounds__(32 * RG, 2)
+__global__ void __launch_bounds__(32 * RG, 4)
 gdn_fused_commit_kernel(float* __restrict__ state, long long state_stride, long long conv_off,
                         const float* __restrict__ qkv, long long qkv_stride,
                         const float* __restrict__ hbuf, long long h_stride, int C,
@@ -647,7 +647,7 @@ __global__ void STRATA_GDN_STEP_LB gdn_step_norm_multi_kernel(float* __restrict_
 // the 128-thread version differed from the old kernel by 1 ulp in ~7% of the outputs.
 constexpr int GS_COLS = 32;
 template <bool Record, bool Replay = false>
-__global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* __restrict__ state,
+__global__ void __launch_bounds__(GS_COLS * RG, 4) gdn_step_split_kernel(float* __restrict__ state,
                                                                       const float* __restrict__ hbuf, int C,
                                                                       const float* __restrict__ gate,
                                                                       const float* __restrict__ beta,
@@ -806,7 +806,7 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* 
 // gdn_step_split_kernel<false>'s (gfx1151 harness: state bitwise equal; 44.5 -> 39.1 us at 1 row, 47.4 -> 40.5 at 2,
 // 53.8 -> 42.9 at 4, h_v 48). With outputs the prefetch lost (register pressure), so the window keeps the plain split.
 template<int MAXT>
-__global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_state_replay_kernel(float* __restrict__ state,
+__global__ void __launch_bounds__(GS_COLS * RG, 4) gdn_state_replay_kernel(float* __restrict__ state,
                                                                         const float* __restrict__ hbuf, int C,
                                                                         const float* __restrict__ gate,
                                                                         const float* __restrict__ beta, int h_k,

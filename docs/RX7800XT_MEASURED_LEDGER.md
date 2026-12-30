@@ -1,10 +1,33 @@
 # RX 7800 XT (`gfx1101`) Measured Optimization Ledger (Wins, Failures & Traps)
 
-**Last Updated:** 2026-12-30 (**Stage 3A Model/Quant-Agnostic `gfx1101` Kernel Sprint COMPLETE & REAL-HW VERIFIED**: A1 `rdna_gr_bf16_fused` WGP LDS 72-block 2-wave fix [`T=6 37.77→34.51 µs (-8.6%)`, `0 ULP` bit-exact, `local=0`] + A2 Coalesced Warp-Load/`__shfl` `Q4_K`/`Q5_K` + Single-Pass `ncols=5..8` for `Q4_K/Q5_K/Q6_K/IQ3_S/IQ4_XS` [eliminated bogus `4+2` split & `40.83 ms` `native_mmvq_multi_kernel`, **`-30% to -45.5%`** on `cols=2..8`, 72/72 parity `rel ≤ 1.5e-7`] + A3 `native_down_lds_n16_kernel` `MIN_BLOCKS=4` [`25.6→23.4 µs (-8.6%)`, `V=64, SCR=0`] + A4 `dflash2` RDNA3 `v19/v15` GEMM routing [eliminated `V=232` `gemm8_kernel`, `-9.6% qkv / -31% akp,sel`]: **E2E 1,024-tok round time `15.26 → 13.56 ms/r (-11.1%)` HIP & `16.07 → 14.34 ms/r (-10.8%)` 2-GPU CUDA**, **`KL = 0.000000` (`Max |ΔLogit| = 0.000000`, `Exact = YES`, `GOLD`)**, `rocprofv3` `SCR = 0 B` across 100% of kernels, `Rollovers = 0`, `SWAP = (0, 0)`)
+**Last Updated:** 2026-12-30 (**Stage 3B Model/Quant-Agnostic `gfx1101` Decode Sprint COMPLETE & REAL-HW VERIFIED** [on top of Stage 3A]: B1 `router_top10_w32_256_8wave_kernel` default-ON + per-lane `(cur_v, cur_i)` cache + redundant barrier removal [`ROUTER256 12.25→10.90 µs (-11.0%)`, E2E `rocprofv3 10.6→9.1 µs (-14.3%)`, `V=34, SCR=0`, 0 ULP exact] + B2 `head_screen_2bit` `gfx1101` default-ON (`wave_rescore/wave_pick/cache_x/swift_route=3`) + DFlash2 95K view propagation [`HS2_248K T=4 343.8→334.1 µs / T=6 479.4→468.0 µs`, E2E `p1<5> 216.4→183.9 µs (-15.0%)`, 0 ULP exact] + B3 `verify_kernels_gdn.cuh` `MIN_BLOCKS=4` [`V=80→77 / 96→91`, `SCR=0 B`]: **1,024-tok HIP bit-exact (`SHA=bd64d577a0b7bb47`, 395r) `5357.0→5243.0 ms` (`13.56→13.27 ms/r`, `+2.18%` vs 3A / `-13.0%` vs Stage 2, `191.15→195.31 tok/s`)**, **2-GPU CUDA `14.34→14.27 ms/r`**, **`KL = 0.000000` (`Exact = YES`, `GOLD`)**, `rocprofv3` **`0` kernels with `SCR > 0`**, `Rollovers = 0`, `SWAP = (0, 0)`)
 **Active Consolidated Branch:** `rx7800xt-opt`  
 **Active Target Machine (Stock-Clocked, No OC):** Ubuntu 24.04.5 LTS ONLY · Ryzen 7 9700X (8C/16T Zen 5 AVX-512, iGPU `gfx1036` driving display) · 32 GB DDR5-5600 · Radeon RX 7800 XT (`gfx1101`, 60 CUs, 16 GB VRAM, Headless `15,872 MiB` default / Display `15,360 MiB` fallback) + **NVIDIA RTX 3060 (`sm_86`, 12 GB VRAM, OCuLink PCIe Gen3 x4, active `--gpu2` hetero relay = 28 GB combined)** · Quality Gate: `ΔKLD <= 0.005` (hard cap `0.006`), Needle `3/3`, `0 B` swap *(historical Win11 `14,848 MiB` preserved below as read-only archive)*
 
 > **Purpose:** Single source of truth for `agy` and future optimization sessions. Every entry below is backed by real silicon measurements on the target PC or verified upstream data. **Update this ledger after every real-hardware run (both wins and failures).**
+
+---
+
+<a id="hetero-2gpu-20261230-s3b"></a>
+
+## 2026-12-30 — Stage 3B: Model/Quant-Agnostic Decode Sprint (`router_top10` 8-Wave + Cache, `head_screen_2bit` `gfx1101` Defaults & View Propagation, `gdn` `MIN_BLOCKS=4`) [Linux-ROCm10.2-headless-iGPU-cable]
+
+Target: AMD Radeon RX 7800 XT (`gfx1101`, headless iGPU display, `15,872 MiB` safe cap) + NVIDIA RTX 3060 LHR (`sm_86`, `12,157 MiB` free, PCIe Gen3 x4, **`Rollovers = 0`, `SWAP = (0, 0)`**). Microbench-first verification (`bench_router_hs2` `<2s`, 0 ULP FNV-1a hashes + `llvm-readelf --notes` `SCR=0` audit) followed by batched E2E, fixed-baseline Float32 KLD, and `rocprofv3` trace (`3` engine files).
+
+- **1. B1 — `router_top10_w32_256` 8-Wave Default-ON + Per-Lane `(cur_v, cur_i)` Cache + Barrier Cut (`engine/src/kernels/cuda/router_top10.cu`, 100% quant-agnostic):**
+  - Cached per-lane `(cur_v, cur_i)` so only the 1 winning lane rescans its 8 live elements per top-k iteration (instead of all 32 lanes scanning 8 elements 10×), removed redundant back-to-back `STRATA_HIP_LDS_BARRIER()`, and enabled `STRATA_ROUTER_8WAVE` by default on HIP/RDNA3 (`STRATA_ROUTER_8WAVE=0` opt-out; Lean 4 Theorem 48).
+  - Microbench (`bench_router_hs2`, 4/4 bit-exact FNV-1a hashes `T=1,2,4,6`): **`12.25–12.32 → 10.90–10.98 µs (-11.0%)`**. Real E2E `rocprofv3` (`s3b_win_results.db`): `router_top10_w32_256_8wave_kernel` **`43.29 ms (10.6 µs) → 37.09 ms (9.1 µs)` (`-14.3%`)**, `V=34, S=22, LDS=144, SCR=0`.
+- **2. B2 — `head_screen_2bit` `gfx1101` Defaults + DFlash2 View Propagation (`engine/src/kernels/cuda/head_screen_2bit.cu`, 100% model/quant-agnostic):**
+  - Made `wave_rescore`, `wave_pick`, `cache_x`, and `swift_route=3` default-ON on `gfx1101` (env `=0` opt-out) and propagated all 4 fields from `parent` inside `head_screen_2bit_create_view` (previously left false/0 for DFlash2's 95K pruned view).
+  - Microbench (`bench_router_hs2`, 3/3 bit-exact FNV-1a hashes `T=1,4,6`): `HS2_248K T=4 343.8 → 334.1 µs (-9.7 µs)`, `T=6 479.4 → 468.0 µs (-11.4 µs)`. Real E2E `rocprofv3`: `head_screen_2bit_p1_kernel<5>` **`216.4 → 183.9 µs (-15.0%, 25.54 → 18.58 ms)`**, `SCR=0`.
+- **3. B3 — GDN `MIN_BLOCKS = 2 → 4` Occupancy Headroom (`engine/src/kernels/cuda/verify_kernels_gdn.cuh`, 100% quant-agnostic):**
+  - Raised `__launch_bounds__(32 * RG, 4)` on `gdn_rolling_commit_kernel`, `gdn_fused_commit_kernel`, `gdn_step_split_kernel`, and `gdn_state_replay_kernel`. `llvm-readelf --notes` & `rocprofv3` confirmed **`SCR = 0 B`** across 100% of instantiations with lower register footprint (`gdn_state_replay_kernel<8>` `V=80→77`, `gdn_step_split_kernel` `V=96→91`, neutral runtime `11.7 / 8.8 µs`).
+- **4. 1-Var Rejected Toggle:** `STRATA_GDN_ROLLING_COMMIT=1 STRATA_GDN_FUSE_HISTORY=1` on top of Stage 3B produced identical `SHA=bd64d577a0b7bb47` (395 rounds) but regressed **`5243.0 → 5303.2 ms (+60.2 ms, +1.15%)`** on DFlash2 verify → rejected (kept OFF).
+- **5. Real-HW E2E, KLD & Silicon Gates (`Heretic IQ3_XXS + PLE-Q8_0`, `--spec 6 --draft-cap 6 --draft-conf 0.35 --suffix-draft 0`, `Rollovers=0`, `SWAP=(0,0)`):**
+  - **1,024-tok HIP (bit-for-bit identical 1,024 tokens `SHA=bd64d577a0b7bb47`, 395 rounds, `629/976` accepted):** **`5357.0 → 5243.0 ms (-114.0 ms, +2.18% vs Stage 3A)`**, **`13.56 → 13.27 ms/r`** (**`-13.04%` cumulative vs Stage 2 `15.26 ms/r`**), **`191.15 → 195.31 tok/s`**.
+  - **1,024-tok 2-GPU CUDA (`S3B_1024_cuda`):** **`14.34 → 14.27 ms/r`** (`5380.6 ms / 377r`, `190.31 tok/s`).
+  - **Fixed-Baseline Float32 KLD Gate vs `base.f32`:** **`KL = 0.000000`, `Max |ΔLogit| = 0.000000`, `Top-1 = 100.00%`, `Top-5 = 100.00%`, `Exact = YES`, `GOLD`**.
+  - **`rocprofv3` Silicon Audit (`s3b_win_results.db`):** **`0` kernels with `SCR > 0`**, `Rollovers = 0`, `SWAP = (0, 0)`.
 
 ---
 

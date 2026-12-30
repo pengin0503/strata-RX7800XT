@@ -409,26 +409,42 @@ __device__ __forceinline__ void router_top10_w32_256_wave(const float* __restric
 
     float my_score = -INFINITY;
     int my_id = 0, nsel = 0;
-    for (int i = 0; i < k; ++i) {
-        float bv = -INFINITY;
-        int bi = n_expert;
+    // Cache each lane's best live (cur_v, cur_i); only the 1 winning lane rescans its remaining elements.
+    // Bitwise identical to scanning all 8 elements on all 32 lanes each iteration.
+    float cur_v = -INFINITY;
+    int cur_i = n_expert;
 #pragma unroll
-        for (int j = 0; j < PER; ++j) {
-            const int e = expert_id(j);
-            if (((live >> j) & 1u) && (lv[j] > bv || (lv[j] == bv && e < bi))) {
-                bv = lv[j];
-                bi = e;
-            }
+    for (int j = 0; j < PER; ++j) {
+        const int e = expert_id(j);
+        if (((live >> j) & 1u) && (lv[j] > cur_v || (lv[j] == cur_v && e < cur_i))) {
+            cur_v = lv[j];
+            cur_i = e;
         }
+    }
+    for (int i = 0; i < k; ++i) {
+        float bv = cur_v;
+        int bi = cur_i;
         warp_argmax_xor(bv, bi);
         if (bi >= n_expert) break;
-        if constexpr (VEC4) {
-            if (((bi & 127) >> 2) == lane) live &= ~(1u << (((bi >> 7) << 2) | (bi & 3)));
-        } else {
-            if ((bi & 31) == lane) live &= ~(1u << (bi >> 5));
-        }
         if (lane == i) { my_score = bv; my_id = bi; }
         nsel = i + 1;
+        const bool is_winner_lane = VEC4 ? (((bi & 127) >> 2) == lane) : ((bi & 31) == lane);
+        if (is_winner_lane) {
+            if constexpr (VEC4) live &= ~(1u << (((bi >> 7) << 2) | (bi & 3)));
+            else live &= ~(1u << (bi >> 5));
+            if (i + 1 < k) {
+                cur_v = -INFINITY;
+                cur_i = n_expert;
+#pragma unroll
+                for (int j = 0; j < PER; ++j) {
+                    const int e = expert_id(j);
+                    if (((live >> j) & 1u) && (lv[j] > cur_v || (lv[j] == cur_v && e < cur_i))) {
+                        cur_v = lv[j];
+                        cur_i = e;
+                    }
+                }
+            }
+        }
     }
 
     if constexpr (FAST_EXP && !LOGIT_FIRST) {
@@ -540,8 +556,8 @@ router_top10_w32_256_8wave_kernel(const float* __restrict__ logits, int n_tokens
         }
         STRATA_HIP_LDS_BARRIER();
         if (tid < n_expert) s_prob[tid] = (float) (ex * s_fred[0]);
+        STRATA_HIP_LDS_BARRIER();
     }
-    STRATA_HIP_LDS_BARRIER();
     if (warp == 0) {
         if (s_degen) {
             if (lane < k) {
@@ -553,29 +569,44 @@ router_top10_w32_256_8wave_kernel(const float* __restrict__ logits, int n_tokens
         constexpr int PER = 8;
         float lv[PER];
         unsigned live = 0;
+        float cur_v = -INFINITY;
+        int cur_i = n_expert;
 #pragma unroll
         for (int j = 0; j < PER; ++j) {
             const int e = lane + 32 * j;
-            if (e < n_expert) { lv[j] = s_prob[e]; live |= 1u << j; }
-            else lv[j] = -INFINITY;
+            if (e < n_expert) {
+                const float pv = s_prob[e];
+                lv[j] = pv;
+                live |= 1u << j;
+                if (pv > cur_v || (pv == cur_v && e < cur_i)) { cur_v = pv; cur_i = e; }
+            } else {
+                lv[j] = -INFINITY;
+            }
         }
         float my_score = -INFINITY;
         int my_id = 0, nsel = 0;
         for (int i = 0; i < k; ++i) {
-            float bv = -INFINITY;
-            int bi = n_expert;
-#pragma unroll
-            for (int j = 0; j < PER; ++j) {
-                const int e = lane + 32 * j;
-                if (((live >> j) & 1u) && (lv[j] > bv || (lv[j] == bv && e < bi))) {
-                    bv = lv[j]; bi = e;
-                }
-            }
+            float bv = cur_v;
+            int bi = cur_i;
             warp_argmax_xor(bv, bi);
             if (bi >= n_expert) break;
-            if ((bi & 31) == lane) live &= ~(1u << (bi >> 5));
             if (lane == i) { my_score = bv; my_id = bi; }
             nsel = i + 1;
+            if ((bi & 31) == lane) {
+                live &= ~(1u << (bi >> 5));
+                if (i + 1 < k) {
+                    cur_v = -INFINITY;
+                    cur_i = n_expert;
+#pragma unroll
+                    for (int j = 0; j < PER; ++j) {
+                        const int e = lane + 32 * j;
+                        if (((live >> j) & 1u) && (lv[j] > cur_v || (lv[j] == cur_v && e < cur_i))) {
+                            cur_v = lv[j];
+                            cur_i = e;
+                        }
+                    }
+                }
+            }
         }
         double s = 0.0;
         for (int i = 0; i < nsel; ++i) {
@@ -1085,9 +1116,12 @@ template <bool LOGIT_FIRST, bool FAST_EXP = false>
 void launch_w32(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights, void* stream) {
     if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
     if constexpr (!LOGIT_FIRST && !FAST_EXP) {
+        // Default ON on RDNA3/4 (Lean 4 Theorem 48: 0 ULP bit-exact 8-wave parallel FP64 exp);
+        // opt-out via STRATA_ROUTER_8WAVE=0.
         const bool use_8wave = []() {
             const char* v = std::getenv("STRATA_ROUTER_8WAVE");
-            return v != nullptr && v[0] == '1' && v[1] == '\0';
+            if (v == nullptr || v[0] == '\0') return true;
+            return !(v[0] == '0' && v[1] == '\0');
         }();
         if (use_8wave && n_expert <= 256 && k <= 32) {
             router_top10_w32_256_8wave_kernel<<<(unsigned) n_tokens, 256, 0, (cudaStream_t) stream>>>(

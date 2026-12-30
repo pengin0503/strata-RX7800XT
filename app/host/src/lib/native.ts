@@ -132,11 +132,27 @@ export function nativeRouting(native:NativeState|null,hardware:Hardware|null):Ru
  if(!native?.instances?.length)return null;
  return {revision:Date.now(),mode:'real',capabilities:{multipleModels:true,deviceAssignment:true},defaultId:native.defaultId,instances:native.instances.filter(i=>i.status==='ready').map(i=>{const maxCtx=finNum(i.metrics?.engine?.max_context??i.context);const rawGpus=Array.isArray(i.gpus)&&i.gpus.length?i.gpus:(i.metrics?.hardware?.gpus??[]).map((g:{index:number})=>g.index);return {id:i.id,apiModelId:i.apiModelId,variantId:i.model,family:i.label,name:i.model,quant:i.model,loadedAt:i.loadedAt,status:'ready',phase:i.phase as RuntimeModels['instances'][number]['phase'],active:finNum(i.metrics?.live?.running),queued:finNum(i.metrics?.live?.queued),prompt:{done:0,total:0,pct:0},outputTps:finNum(i.metrics?.live?.tok_s),promptTps:finNum(i.metrics?.live?.prefill_tok_s_mean),context:{usedTokens:0,maxTokens:maxCtx,pct:0},gpuIds:/* Automatic placement names no card in the config: the cards the engine reports (or the only card) are the ones it runs on. */rawGpus.filter((n:unknown):n is number=>typeof n==='number'&&Number.isFinite(n)).map((index:number)=>{const g=hardware?.gpus?.find(g=>g.index===index);return g?.id??`${g?.vendor??'native'}:${index}`;}),memory:{context:maxCtx,ramGb:0,gpuGb:0,spillGb:0,reserveGb:0,totalGb:0,devices:[]}}; }),memory:{ramGb:0,budgetGb:0,reserveGb:0,totalGb:0,fits:true,devices:[]}};
 }
-export async function nativeAction<T=unknown>(path:string,body:unknown={}){const result=await api.post<T>(`/api/native/${path}`,body);
- // A started operation is a job: show it at once instead of waiting for the next read (the owner saw download progress only after switching tabs).
-  const job=result as unknown as NativeJob|undefined;
-  const current=nativeState();
-  if(current&&job&&typeof job.id==='string'&&path==='operations'&&!(current.jobs??[]).some(j=>j.id===job.id)){store.put({ ...current, jobs: [...(current.jobs ?? []), job] });}
-  await refreshNative(true);return result;}
+/** X19 (upstream files.ts downloadAction): share one in-flight POST for identical path+body clicks.
+ *  A double-click on Start/Select/Cancel must not send two overlapping engine operations — Control
+ *  rejects the second with "Finish or cancel the current engine operation first". */
+const activeActions=new Map<string,Promise<unknown>>();
+export async function nativeAction<T=unknown>(path:string,body:unknown={}):Promise<T>{
+  const key=`${path} ${JSON.stringify(body)}`;
+  const pending=activeActions.get(key) as Promise<T>|undefined;
+  if(pending)return pending;
+  const run=(async()=>{
+    const result=await api.post<T>(`/api/native/${path}`,body);
+    // A started operation is a job: show it at once instead of waiting for the next read (the owner saw download progress only after switching tabs).
+    const job=result as unknown as NativeJob|undefined;
+    const current=nativeState();
+    if(current&&job&&typeof job.id==='string'&&path==='operations'&&!(current.jobs??[]).some(j=>j.id===job.id)){
+      store.put({ ...current, jobs: [...(current.jobs ?? []), job] });
+    }
+    await refreshNative(true);
+    return result;
+  })();
+  activeActions.set(key,run);
+  try{return await run;}finally{if(activeActions.get(key)===run)activeActions.delete(key);}
+}
 
 export {nativeVersionLabel} from './native-catalog';

@@ -34,10 +34,13 @@ export async function readCompletionStream({
   timer = setTimeout,
   clearTimer = clearTimeout,
   now = Date.now,
+  fatalUtf8 = false,
+  strictFrames = false,
 }) {
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder('utf-8', { fatal: fatalUtf8 });
   let buffer = '';
   let doneSignal = false;
+  let eofBeforeDone = false;
   let finishReason = null;
   let trailDeadline = null;
   let trailTimer = null;
@@ -136,12 +139,17 @@ export async function readCompletionStream({
         break;
       }
       const { done, value } = next;
-      buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
+      try {
+        buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
+      } catch {
+        throw new Error('Partial output is preserved: invalid UTF-8 in engine stream.');
+      }
+      if (done && !doneSignal && !trailTimedOut) eofBeforeDone = true;
       signal?.throwIfAborted();
       let start = 0, idx;
       while ((idx = buffer.indexOf('\n', start)) >= 0) {
         if (idx - start > MAX_SSE_LINE_CHARS) {
-          throw new Error('Engine SSE stream exceeded maximum line buffer size.');
+          throw new Error('Partial output is preserved: invalid stream event exceeded maximum line buffer size.');
         }
         const trimmed = buffer.slice(start, idx).trim();
         start = idx + 1;
@@ -155,10 +163,12 @@ export async function readCompletionStream({
         try {
           parsed = JSON.parse(payload);
         } catch {
+          if (strictFrames) throw new Error('Partial output is preserved: invalid SSE frame in engine stream.');
           invalidFrames++;
           continue;
         }
         if (!parsed || typeof parsed !== 'object') {
+          if (strictFrames) throw new Error('Partial output is preserved: invalid SSE frame in engine stream.');
           invalidFrames++;
           continue;
         }
@@ -173,7 +183,7 @@ export async function readCompletionStream({
       }
       buffer = start >= buffer.length ? '' : buffer.slice(start);
       if (buffer.length > MAX_SSE_LINE_CHARS) {
-        throw new Error('Engine SSE stream exceeded maximum line buffer size.');
+        throw new Error('Partial output is preserved: invalid stream event exceeded maximum line buffer size.');
       }
       if (done || doneSignal) break;
     }
@@ -183,5 +193,5 @@ export async function readCompletionStream({
     abortCleanup = null;
     if (trailTimedOut || signal?.aborted) await cancelBounded();
   }
-  return { doneSignal, finishReason, trailTimedOut, frames, invalidFrames };
+  return { doneSignal, finishReason, trailTimedOut, eofBeforeDone, frames, invalidFrames };
 }

@@ -17,6 +17,7 @@ import { get as getStore } from './store.mjs';
 import { which } from './util.mjs';
 import { cancelOnAbort } from './stream-abort.mjs';
 import { readCompletionStream } from './completion-stream.mjs';
+import { createInlineThought } from './inline-thought.mjs';
 import { samplingFromExpert } from './agent/llm-shape.mjs';
 
 /** Where Strata's own API worker listens by default (`serve/server.py`, `--port 8095`). */
@@ -424,20 +425,59 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   metricsTicker?.unref?.();
 
   let streamDone = false;
+  let answerText = '';
+  let toolSucceeded = false;
+  let structuredReasoning = false;
+  let inlineComplete = true;
+  const PARTIAL = 'Partial output is preserved: the engine stream ended without a confirmed result.';
+  const emitReasoning = (text) => {
+    if (!text) return;
+    if (firstTokenAt === null) {
+      engine?.beginThinking();
+      firstTokenAt = Date.now();
+    }
+    chunks++; chars += text.length;
+    emitFrame({ type: 'reasoning', text });
+    signal?.throwIfAborted();
+    liveStats();
+    signal?.throwIfAborted();
+  };
+  const emitAnswer = (text) => {
+    if (!text) return;
+    if (!writing) { engine?.beginGenerating(); writing = true; }
+    if (firstTokenAt === null) firstTokenAt = Date.now();
+    chunks++; chars += text.length;
+    answerText += text;
+    emitFrame({ type: 'delta', text });
+    signal?.throwIfAborted();
+    liveStats();
+    signal?.throwIfAborted();
+  };
+  // X02: structured reasoning wins; only a leading inline <think> in a plain content stream
+  // is split into reasoning / answer frames, with split tags held and literal code preserved.
+  const inlineThought = createInlineThought(emitReasoning, emitAnswer);
   try {
     signal?.throwIfAborted();
     emitFrame({ type: 'start', demo: false });
     const stream = await readCompletionStream({
       reader,
       signal,
+      fatalUtf8: true,
+      strictFrames: true,
       onEvent: (parsed) => {
         if (parsed.strata_mcp) {
           emitFrame({ type: 'native-tool', event: parsed.strata_mcp });
+          if (parsed.strata_mcp.event === 'result' && parsed.strata_mcp.ok === true) toolSucceeded = true;
           signal?.throwIfAborted();
         }
         if (parsed.timings) timings = parsed.timings;
         const choice0 = parsed.choices?.[0];
-        if (choice0?.finish_reason) finishReason = choice0.finish_reason;
+        if (choice0?.finish_reason !== undefined && choice0.finish_reason !== null) {
+          if (typeof choice0.finish_reason !== 'string') {
+            throw new Error('Partial output is preserved: engine sent an invalid finish_reason.');
+          }
+          finishReason = choice0.finish_reason;
+        }
 
         if (parsed.usage) {
           if (Number.isFinite(parsed.usage.prompt_tokens)) promptTokens = parsed.usage.prompt_tokens;
@@ -447,65 +487,74 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
 
         const delta = choice0?.delta;
         if (!delta) return;
+        if ((delta.content !== undefined && typeof delta.content !== 'string') ||
+            (delta.reasoning_content !== undefined && typeof delta.reasoning_content !== 'string')) {
+          throw new Error('Partial output is preserved: engine sent a non-string delta.');
+        }
 
         // Qwen3-style thinking models stream reasoning separately.
         if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
-          if (firstTokenAt === null) {
-            engine?.beginThinking();
-            firstTokenAt = Date.now();
-          }
-          chunks++; chars += delta.reasoning_content.length;
-          emitFrame({ type: 'reasoning', text: delta.reasoning_content });
-          signal?.throwIfAborted();
-          liveStats();
-          signal?.throwIfAborted();
+          structuredReasoning = true;
+          emitReasoning(delta.reasoning_content);
         }
         if (typeof delta.content === 'string' && delta.content) {
-          if (!writing) { engine?.beginGenerating(); writing = true; }
-          if (firstTokenAt === null) firstTokenAt = Date.now();
-          chunks++; chars += delta.content.length;
-          emitFrame({ type: 'delta', text: delta.content });
-          signal?.throwIfAborted();
-          liveStats();
-          signal?.throwIfAborted();
+          if (structuredReasoning) emitAnswer(delta.content);
+          else inlineThought.push(delta.content);
         }
       },
     });
     streamDone = Boolean(stream.doneSignal || stream.trailTimedOut);
+    if (!structuredReasoning) inlineComplete = inlineThought.finish();
   } finally {
     streaming = false;
     if (metricsTicker) clearInterval(metricsTicker);
     stopListening();
-    if (!streamDone) {
-      let cancelTimer = null;
-      try {
-        await Promise.race([
-          Promise.resolve(reader.cancel()).catch(() => {}),
-          new Promise((r) => {
-            cancelTimer = setTimeout(r, 1000);
-            cancelTimer.unref?.();
-          }),
-        ]);
-      } catch { /* already closed */ } finally {
-        if (cancelTimer !== null) clearTimeout(cancelTimer);
-      }
+    // X01/X02: always release the underlying stream — on success after [DONE], on a bounded
+    // trail wait, on a parse failure, and on user abort — so no socket or reader is left behind.
+    let cancelTimer = null;
+    try {
+      await Promise.race([
+        Promise.resolve(reader.cancel()).catch(() => {}),
+        new Promise((r) => {
+          cancelTimer = setTimeout(r, 1000);
+          cancelTimer.unref?.();
+        }),
+      ]);
+    } catch { /* already closed */ } finally {
+      if (cancelTimer !== null) clearTimeout(cancelTimer);
     }
     try { reader.releaseLock(); } catch { /* already released */ }
   }
 
   signal?.throwIfAborted();
+  // X01: a clean terminal notice AND a substantive result (visible answer or successful tool
+  // result) are both required. Reasoning-only, whitespace-only, cancelled, failed-tool-only,
+  // unclosed reasoning tags and EOF before any terminal notice are preserved partials, never
+  // counted as a successful turn. `length` is a real terminal reason, reported distinctly.
+  const successFinish = finishReason === null || finishReason === 'stop' ||
+    finishReason === 'length' || finishReason === 'tool_calls';
+  const hasAnswer = /\S/.test(answerText);
+  if (!inlineComplete || !successFinish || !(streamDone || finishReason !== null) || !(hasAnswer || toolSucceeded)) {
+    throw new Error(PARTIAL);
+  }
+  if (finishReason === null) finishReason = 'stop';
   const endedAt = Date.now();
   const durationMs = Math.max(0, endedAt - started);
   const decodeMs = firstTokenAt !== null ? Math.max(0, endedAt - firstTokenAt) : durationMs;
-  const rawTps = Number.isFinite(timings?.predicted_per_second) && timings.predicted_per_second >= 0
+  // D1 / X02: an engine-reported timing frame is authoritative; a speed derived from stream
+  // text or wall time is always flagged as estimated, never shown as engine-measured.
+  const engineMeasured = Number.isFinite(timings?.predicted_per_second) && timings.predicted_per_second >= 0;
+  const rawTps = engineMeasured
     ? timings.predicted_per_second
     : out !== null && decodeMs > 0
       ? Number((out / (decodeMs / 1000)).toFixed(1))
       : null;
   const tps = Number.isFinite(rawTps) ? rawTps : null;
+  const tpsEstimated = !engineMeasured;
+  const source = engineMeasured ? 'engine' : 'stream';
   const usageSource = promptTokens !== null && out !== null ? 'reported' : 'unavailable';
 
-  const result = { tokensIn: promptTokens, tokensOut: out, cachedTokens, tps, promptTps:Number.isFinite(timings?.prompt_per_second)?timings.prompt_per_second:null,hitRate:Number.isFinite(timings?.hit_rate)?timings.hit_rate:null,pcieShare:Number.isFinite(timings?.pcie_share)?timings.pcie_share:null,finishReason,durationMs, usageSource, ttftMs: firstTokenAt === null ? null : Math.max(0, firstTokenAt - started) };
+  const result = { tokensIn: promptTokens, tokensOut: out, cachedTokens, tps, tpsEstimated, source, promptTps:Number.isFinite(timings?.prompt_per_second)?timings.prompt_per_second:null,hitRate:Number.isFinite(timings?.hit_rate)?timings.hit_rate:null,pcieShare:Number.isFinite(timings?.pcie_share)?timings.pcie_share:null,finishReason,durationMs, usageSource, ttftMs: firstTokenAt === null ? null : Math.max(0, firstTokenAt - started) };
   emitFrame({ type: 'done', ...result, demo: false });
   return result;
 }

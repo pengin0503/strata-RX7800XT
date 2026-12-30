@@ -22,6 +22,8 @@
 // outstanding, which is what the WDDM ceiling does on Windows.  It lets Linux reproduce the exhaustion.
 #pragma once
 
+#include "strata/core/hip_ttm_budget.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -67,6 +69,10 @@ struct State {
     uint64_t sim_used = 0;
     uint64_t sim_peak = 0;
     std::map<const void*, uint64_t> sim_ptrs;
+    // X05 combined AMD pinned-cap accounting (STRATA_PF_COMBINED_PIN_CAP=1).
+    struct CombinedEntry { uint64_t bytes; int owner; };
+    std::mutex combined_mu;
+    std::map<const void*, CombinedEntry> combined_ptrs;
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
     std::vector<void*> registered_ptrs;   // host ranges registered via pin_register (for WDDM quiet exit teardown)
 #endif
@@ -117,18 +123,56 @@ inline void sim_uncharge(State& s, const void* p) {
     s.sim_ptrs.erase(it);
 }
 
-inline cudaError_t alloc_locked(State& s, void** p, size_t bytes, unsigned flags) {
+inline bool x05_try_reserve(uint64_t bytes, int owner) {
+    if (!amd_combined_pin_cap_enabled()) return true;
+    auto& b = amd_pinned_budget();
+    if (b.cap() == 0) b.refresh_cap();  // size once unless the caller already set the cap
+    return b.reserve(owner, bytes);
+}
+inline void x05_release_bytes(uint64_t bytes, int owner) {
+    if (amd_combined_pin_cap_enabled())
+        amd_pinned_budget().release(owner, bytes);
+}
+inline void x05_track(State& s, const void* p, uint64_t bytes, int owner) {
+    if (!amd_combined_pin_cap_enabled() || p == nullptr) return;
+    std::lock_guard<std::mutex> g(s.combined_mu);
+    (void) s.combined_ptrs.erase(p);
+    try { s.combined_ptrs[p] = State::CombinedEntry{bytes, owner}; } catch (...) {}
+}
+inline void x05_untrack_release(State& s, const void* p) {
+    if (!amd_combined_pin_cap_enabled() || p == nullptr) return;
+    State::CombinedEntry e{0, -1};
+    {
+        std::lock_guard<std::mutex> g(s.combined_mu);
+        auto it = s.combined_ptrs.find(p);
+        if (it == s.combined_ptrs.end()) return;
+        e = it->second;
+        s.combined_ptrs.erase(it);
+    }
+    amd_pinned_budget().release(e.owner, e.bytes);
+}
+
+inline cudaError_t alloc_locked(State& s, void** p, size_t bytes, unsigned flags,
+                                int owner = PinnedBudget::kOwnerOther) {
     if (p == nullptr) return cudaErrorInvalidValue;
+    const uint64_t n = static_cast<uint64_t>(bytes);
     const uint64_t budget = s.sim_budget.load(std::memory_order_acquire);
-    if (budget != 0 && !sim_fits(s.sim_used, static_cast<uint64_t>(bytes), budget)) return cudaErrorMemoryAllocation;
+    if (budget != 0 && !sim_fits(s.sim_used, n, budget)) return cudaErrorMemoryAllocation;
+    if (!x05_try_reserve(n, owner)) return cudaErrorMemoryAllocation;
     const cudaError_t e = cudaHostAlloc(p, bytes, flags);
-    if (e == cudaSuccess) (void) sim_charge(s, *p, static_cast<uint64_t>(bytes));
+    if (e == cudaSuccess) {
+        (void) sim_charge(s, *p, n);
+        x05_track(s, *p, n, owner);
+    } else {
+        x05_release_bytes(n, owner);
+    }
     return e;
 }
 inline void free_locked(State& s, void* p) {
     if (p == nullptr) return;
-    (void) cudaFreeHost(p);
     sim_uncharge(s, p);
+    x05_untrack_release(s, p);
+    (void) cudaFreeHost(p);
 }
 
 inline uint64_t soft_reserve_default_mib() {
@@ -143,41 +187,70 @@ inline uint64_t soft_reserve_default_mib() {
 }
 }  // namespace pin_detail
 
-/// cudaHostRegister through the (test) budget.
-inline cudaError_t pin_register(void* p, size_t bytes, unsigned flags) {
+/// cudaHostRegister through the (test) budget, charging `owner` in the combined AMD cap.
+inline cudaError_t pin_register_owner(void* p, size_t bytes, unsigned flags,
+                                      int owner = PinnedBudget::kOwnerExpert) {
     auto& s = pin_detail::st();
+    const uint64_t n = static_cast<uint64_t>(bytes);
+    if (!pin_detail::x05_try_reserve(n, owner)) return cudaErrorMemoryAllocation;
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
     if (s.sim_budget.load(std::memory_order_acquire) == 0) {
         const cudaError_t e = cudaHostRegister(p, bytes, flags);
-        if (e == cudaSuccess && p != nullptr) {
+        if (e == cudaSuccess) {
+            pin_detail::x05_track(s, p, n, owner);
             std::lock_guard<std::mutex> g(s.mu);
             try { s.registered_ptrs.push_back(p); } catch (...) {}
+        } else {
+            pin_detail::x05_release_bytes(n, owner);
         }
         return e;
     }
     std::lock_guard<std::mutex> g(s.mu);
     const uint64_t budget = s.sim_budget.load(std::memory_order_acquire);
-    if (budget != 0 && !pin_detail::sim_fits(s.sim_used, static_cast<uint64_t>(bytes), budget)) return cudaErrorMemoryAllocation;
+    if (budget != 0 && !pin_detail::sim_fits(s.sim_used, n, budget)) {
+        pin_detail::x05_release_bytes(n, owner);
+        return cudaErrorMemoryAllocation;
+    }
     const cudaError_t e = cudaHostRegister(p, bytes, flags);
     if (e == cudaSuccess) {
-        (void) pin_detail::sim_charge(s, p, static_cast<uint64_t>(bytes));
+        (void) pin_detail::sim_charge(s, p, n);
+        pin_detail::x05_track(s, p, n, owner);
         if (p != nullptr) { try { s.registered_ptrs.push_back(p); } catch (...) {} }
+    } else {
+        pin_detail::x05_release_bytes(n, owner);
     }
     return e;
 #else
-    if (s.sim_budget.load(std::memory_order_acquire) == 0) return cudaHostRegister(p, bytes, flags);
+    if (s.sim_budget.load(std::memory_order_acquire) == 0) {
+        const cudaError_t e = cudaHostRegister(p, bytes, flags);
+        if (e == cudaSuccess) pin_detail::x05_track(s, p, n, owner);
+        else pin_detail::x05_release_bytes(n, owner);
+        return e;
+    }
     std::lock_guard<std::mutex> g(s.mu);
     const uint64_t budget = s.sim_budget.load(std::memory_order_acquire);
-    if (budget != 0 && !pin_detail::sim_fits(s.sim_used, static_cast<uint64_t>(bytes), budget)) return cudaErrorMemoryAllocation;
+    if (budget != 0 && !pin_detail::sim_fits(s.sim_used, n, budget)) {
+        pin_detail::x05_release_bytes(n, owner);
+        return cudaErrorMemoryAllocation;
+    }
     const cudaError_t e = cudaHostRegister(p, bytes, flags);
-    if (e == cudaSuccess) (void) pin_detail::sim_charge(s, p, static_cast<uint64_t>(bytes));
+    if (e == cudaSuccess) {
+        (void) pin_detail::sim_charge(s, p, n);
+        pin_detail::x05_track(s, p, n, owner);
+    } else {
+        pin_detail::x05_release_bytes(n, owner);
+    }
     return e;
 #endif
+}
+inline cudaError_t pin_register(void* p, size_t bytes, unsigned flags) {
+    return pin_register_owner(p, bytes, flags, PinnedBudget::kOwnerExpert);
 }
 inline cudaError_t pin_unregister(void* p) {
     const cudaError_t e = cudaHostUnregister(p);
     if (e != cudaSuccess) return e;
     auto& s = pin_detail::st();
+    pin_detail::x05_untrack_release(s, p);
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
     {
         std::lock_guard<std::mutex> g(s.mu);
@@ -315,12 +388,13 @@ inline void pin_sim_report(const char* when) {
 
 /// cudaHostAlloc for a buffer the engine cannot run without.  On a refusal it hands the reserves back and tries once
 /// more; the caller still reports a second refusal.
-inline cudaError_t host_alloc_guarded(void** p, size_t bytes, unsigned flags) {
+inline cudaError_t host_alloc_guarded_owner(void** p, size_t bytes, unsigned flags,
+                                            int owner = PinnedBudget::kOwnerOther) {
     if (p == nullptr) return cudaErrorInvalidValue;
     auto& s = pin_detail::st();
     {
         std::lock_guard<std::mutex> g(s.mu);
-        const cudaError_t e = pin_detail::alloc_locked(s, p, bytes, flags);
+        const cudaError_t e = pin_detail::alloc_locked(s, p, bytes, flags, owner);
         if (e == cudaSuccess) return e;
         (void) cudaGetLastError();
         if (e != cudaErrorMemoryAllocation || (s.hard == nullptr && s.soft == nullptr)) return e;
@@ -329,10 +403,21 @@ inline cudaError_t host_alloc_guarded(void** p, size_t bytes, unsigned flags) {
         ++s.hard_retries;
         std::fprintf(stderr, "strata: pinned-memory headroom: a %llu KiB pinned buffer was refused; the held headroom is handed back "
                              "and the allocation retried\n", (unsigned long long) (bytes >> 10));
-        const cudaError_t e2 = pin_detail::alloc_locked(s, p, bytes, flags);
+        const cudaError_t e2 = pin_detail::alloc_locked(s, p, bytes, flags, owner);
         if (e2 != cudaSuccess) (void) cudaGetLastError();
         return e2;
     }
+}
+inline cudaError_t host_alloc_guarded(void** p, size_t bytes, unsigned flags) {
+    return host_alloc_guarded_owner(p, bytes, flags, PinnedBudget::kOwnerOther);
+}
+/// Matching free for host_alloc_guarded / host_alloc_guarded_owner: returns
+/// the simulated-budget and combined-cap reservation exactly once.
+inline void host_free_guarded(void* p) {
+    if (p == nullptr) return;
+    auto& s = pin_detail::st();
+    std::lock_guard<std::mutex> g(s.mu);
+    pin_detail::free_locked(s, p);
 }
 
 /// The sentence every hard failure ends with, so the app can recognise it in the log.

@@ -1,4 +1,5 @@
 // Included by engine/src/core/layer.cpp inside namespace strata::core.
+#include "strata/core/hip_ttm_budget.hpp"
 // ================================ the QSA mixer ================================
 namespace {
 using strata::kernels::QsaIndexerBuffers;
@@ -93,7 +94,21 @@ uint8_t* kv_host_alloc(uint64_t bytes, bool* via_register_out = nullptr) {
     if (via_register_out) *via_register_out = false;
     if (bytes == 0 || bytes > (uint64_t) std::numeric_limits<size_t>::max()) return nullptr;
 #if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
-    {
+    if (strata::core::amd_combined_pin_cap_enabled()) {
+        // X05 (#11266): one shared KV+expert cap; an unreadable cap is never unlimited.
+        auto& b = strata::core::amd_pinned_budget();
+        b.refresh_cap();
+        const auto st = b.status();
+        if (st.state != strata::core::PinBudgetState::Ok || st.remaining_bytes < bytes) {
+            std::fprintf(stderr,
+                         "strata: KV streaming: combined pinned cap %s (cap %.2f GiB, pinned %.2f GiB) refuses %.2f GiB; "
+                         "lower --max-context or raise ttm.pages_limit (#11266)\n",
+                         st.state == strata::core::PinBudgetState::Unavailable ? "unavailable" : "exhausted",
+                         (double) st.cap_bytes / 1073741824.0, (double) st.pinned_bytes / 1073741824.0,
+                         (double) bytes / 1073741824.0);
+            return nullptr;
+        }
+    } else {
         const uint64_t cap = hip_linux_ttm_pin_cap_bytes();
         const uint64_t cur = g_hip_kv_pinned_bytes.load(std::memory_order_relaxed);
         if (cap > 0 && (cur >= cap || bytes > cap - cur)) {
@@ -107,7 +122,8 @@ uint8_t* kv_host_alloc(uint64_t bytes, bool* via_register_out = nullptr) {
 #endif
     auto host_alloc = [](uint64_t n) -> uint8_t* {
         uint8_t* h = nullptr;
-        if (strata::core::host_alloc_guarded((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+        if (strata::core::host_alloc_guarded_owner((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable,
+                                                   strata::core::PinnedBudget::kOwnerKv) == cudaSuccess) {
 #if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
             g_hip_kv_pinned_bytes.fetch_add(n, std::memory_order_relaxed);
 #endif
@@ -133,7 +149,11 @@ uint8_t* kv_host_alloc(uint64_t bytes, bool* via_register_out = nullptr) {
 #if defined(MADV_HUGEPAGE)
         if (n >= (2ULL << 20)) (void) madvise(m, (size_t) n, MADV_HUGEPAGE);
 #endif
-        if (cudaHostRegister(m, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+        const cudaError_t reg_e = strata::core::amd_combined_pin_cap_enabled()
+            ? strata::core::pin_register_owner(m, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped,
+                                               strata::core::PinnedBudget::kOwnerKv)
+            : cudaHostRegister(m, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped);
+        if (reg_e != cudaSuccess) {
             (void) cudaGetLastError();
             munmap(m, (size_t) n);
             return nullptr;
@@ -168,14 +188,16 @@ void kv_host_free(uint8_t* h, uint64_t bytes, bool via_register) {
 #endif
     if (via_register) {
 #ifndef _WIN32
-        (void) cudaHostUnregister(h);
+        if (strata::core::amd_combined_pin_cap_enabled()) (void) strata::core::pin_unregister(h);
+        else (void) cudaHostUnregister(h);
         (void) cudaGetLastError();
         munmap(h, (size_t) bytes);
 #else
         (void) bytes;
 #endif
     } else {
-        (void) cudaFreeHost(h);
+        if (strata::core::amd_combined_pin_cap_enabled()) strata::core::host_free_guarded(h);
+        else (void) cudaFreeHost(h);
         (void) cudaGetLastError();
     }
 }

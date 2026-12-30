@@ -402,17 +402,27 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
 #if defined(__linux__) && defined(STRATA_USE_HIP)
         // v0.2.37: Linux AMDGPU/TTM limits total pinned GTT pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
         // Cap auto pinned RAM to 85% of that limit so hipHostRegister never stalls (overflow stays safely in pageable RAM).
+        // X05 (#11266): with STRATA_PF_COMBINED_PIN_CAP=1 use the shared KV+expert cap
+        //   min(85% TTM, MemAvailable); actual pin_register reserves against it atomically.
         if (env_gib != 0) {
-            if (std::FILE* tf = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
-                unsigned long long pages = 0;
-                if (std::fscanf(tf, "%llu", &pages) == 1 && pages > 0 && pages < (1ull << 48)) {
-                    const uint64_t ttm_cap = static_cast<uint64_t>(0.85 * static_cast<double>(pages) * 4096.0);
-                    if (ttm_cap > 0 && (cap == 0 || ttm_cap < cap)) {
-                        cap = ttm_cap;
-                        cap_why = "by Linux AMDGPU ttm.pages_limit (85% safe cap; overflow uses pageable RAM)";
-                    }
+            if (strata::core::amd_combined_pin_cap_enabled()) {
+                const uint64_t combined = strata::core::amd_pinned_budget().refresh_cap();
+                if (combined > 0 && (cap == 0 || combined < cap)) {
+                    cap = combined;
+                    cap_why = "by combined AMD pinned cap (85% TTM and MemAvailable; #11266)";
                 }
-                std::fclose(tf);
+            } else {
+                if (std::FILE* tf = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
+                    unsigned long long pages = 0;
+                    if (std::fscanf(tf, "%llu", &pages) == 1 && pages > 0 && pages < (1ull << 48)) {
+                        const uint64_t ttm_cap = static_cast<uint64_t>(0.85 * static_cast<double>(pages) * 4096.0);
+                        if (ttm_cap > 0 && (cap == 0 || ttm_cap < cap)) {
+                            cap = ttm_cap;
+                            cap_why = "by Linux AMDGPU ttm.pages_limit (85% safe cap; overflow uses pageable RAM)";
+                        }
+                    }
+                    std::fclose(tf);
+                }
             }
         }
 #endif

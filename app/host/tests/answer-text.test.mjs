@@ -40,6 +40,21 @@ test('streaming: a tag that arrives in pieces is removed once it is complete', (
   assert.equal(lead, 'CEDAR-742');
 });
 
+test('literal reasoning tags inside fenced and inline code stay, including an unfinished fence', () => {
+  // Upstream v0.2.45: the wrapper cleanup must not rewrite code examples (X02 keeps literal code intact).
+  const fence = 'Use <think>plan</think> in your template:\n```html\n<think>🎮</think>\n```\nDone.';
+  assert.equal(tidyAnswer(fence), 'Use plan in your template:\n```html\n<think>🎮</think>\n```\nDone.');
+  const tilde = '~~~markdown\n<analysis>kept</analysis>\n~~~';
+  assert.equal(tidyAnswer(tilde), tilde);
+  const inline = 'Write `<think>reasoning</think>` literally, then <think>hidden</think>answer';
+  assert.equal(tidyAnswer(inline), 'Write `<think>reasoning</think>` literally, then hiddenanswer');
+  // Streaming: an unclosed code fence still protects its example.
+  let partial = '<think>hidden</think>Example:\n```html\n<think>still';
+  assert.equal(tidyAnswer(partial), 'hiddenExample:\n```html\n<think>still');
+  partial += ' streaming</think>\n```';
+  assert.equal(tidyAnswer(partial), 'hiddenExample:\n```html\n<think>still streaming</think>\n```');
+});
+
 test('the store applies it to the answer, the ordered pieces and the Markdown export', async () => {
   const store = await readFile(new URL('../src/lib/store.ts', import.meta.url), 'utf8');
   assert.match(store, /tidyAnswer\(m\.content\s*\+\s*text\)/);   // applyDelta, which the queued pieces go through

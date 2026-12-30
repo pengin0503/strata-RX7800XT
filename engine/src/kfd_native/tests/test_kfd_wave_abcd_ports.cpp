@@ -4472,6 +4472,133 @@ void test_tokenizer_llama4_jit_split_parity() {
 }
 #endif
 
+// 44g. Fast tokenizer encode opt-in: stack short-piece BPE workspace and the
+// manual llama4 splitter must produce the exact legacy token IDs.
+void test_tokenizer_fast_encode_parity() {
+    using namespace strata::glimmer::tokenizer;
+    KFD_CHECK(!fast_encode_enabled(nullptr));
+    KFD_CHECK(!fast_encode_enabled(""));
+    KFD_CHECK(!fast_encode_enabled("0"));
+    KFD_CHECK(!fast_encode_enabled("true"));
+    KFD_CHECK(fast_encode_enabled("1"));
+
+    auto tok = GlimmerBpeTokenizer::make_synthetic();
+#ifdef GLIMMER_HAVE_PCRE2
+    tok.enable_llama4_split(true);
+#endif
+    const std::vector<std::string> samples = {
+        "",
+        "a",
+        "ab",
+        "hello there hello the world",
+        "don't I'M we'RE he'll she'd it's THEY'VE",
+        "1234567890 12 3456 7",
+        "a/b /c// d\r\ne\n\n f  g\t\th",
+        "int x = 42; // 日本語 🚀 hello ",
+        "今日は良い天気ですね。太郎さんは「東京」に行きました。😀 ",
+        "日本語 don't mixed",
+        "e\u0301 A\u0308 \uAC00",
+        "Привет мир",
+        std::string("l", 300) + " hello " + std::string("l", 130),
+        std::string(64, 'l'),
+        std::string(65, 'l'),
+    };
+    for (const auto& sample : samples) {
+        for (bool allow_special : {false, true}) {
+            ::unsetenv("STRATA_KFD_TOKENIZER_FAST_ENCODE");
+            std::vector<int32_t> base_ids;
+            std::string base_err;
+            const bool base_ok = tok.encode(sample, base_ids, allow_special, &base_err);
+            KFD_CHECK(::setenv("STRATA_KFD_TOKENIZER_FAST_ENCODE", "1", 1) == 0);
+            std::vector<int32_t> fast_ids;
+            std::string fast_err;
+            const bool fast_ok = tok.encode(sample, fast_ids, allow_special, &fast_err);
+            KFD_CHECK(::unsetenv("STRATA_KFD_TOKENIZER_FAST_ENCODE") == 0);
+            KFD_CHECK(base_ok == fast_ok && base_ids == fast_ids);
+            if (base_ok) {
+                KFD_CHECK(tok.decode(base_ids, true) == tok.decode(fast_ids, true));
+            }
+        }
+    }
+    // Invalid UTF-8 falls through the same legacy paths.
+    for (const std::string bad : {"\xff", "hello world\xff", "\xE3\x81", "\xED\xA0\x80"}) {
+        ::unsetenv("STRATA_KFD_TOKENIZER_FAST_ENCODE");
+        std::vector<int32_t> base_ids;
+        const bool base_ok = tok.encode(bad, base_ids, false, nullptr);
+        KFD_CHECK(::setenv("STRATA_KFD_TOKENIZER_FAST_ENCODE", "1", 1) == 0);
+        std::vector<int32_t> fast_ids;
+        const bool fast_ok = tok.encode(bad, fast_ids, false, nullptr);
+        KFD_CHECK(::unsetenv("STRATA_KFD_TOKENIZER_FAST_ENCODE") == 0);
+        KFD_CHECK(base_ok == fast_ok && base_ids == fast_ids);
+    }
+
+#ifdef GLIMMER_HAVE_PCRE2
+    constexpr char kRegex[] =
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*"
+        "[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+"
+        "[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+        "\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|"
+        "\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    const auto reference_split = [&](std::string_view text,
+                                     std::vector<std::string_view>& out) {
+        int error = 0;
+        PCRE2_SIZE offset = 0;
+        std::unique_ptr<pcre2_code_8, decltype(&pcre2_code_free_8)> code(
+            pcre2_compile_8(reinterpret_cast<PCRE2_SPTR8>(kRegex), sizeof(kRegex) - 1u,
+                            PCRE2_UTF | PCRE2_UCP | PCRE2_ANCHORED,
+                            &error, &offset, nullptr),
+            pcre2_code_free_8);
+        if (!code) return false;
+        std::unique_ptr<pcre2_match_data_8, decltype(&pcre2_match_data_free_8)> match(
+            pcre2_match_data_create_from_pattern_8(code.get(), nullptr),
+            pcre2_match_data_free_8);
+        if (!match) return false;
+        for (size_t pos = 0u; pos < text.size();) {
+            const int rc = pcre2_match_8(code.get(),
+                reinterpret_cast<PCRE2_SPTR8>(text.data()), text.size(), pos,
+                pos ? PCRE2_NO_UTF_CHECK : 0, match.get(), nullptr);
+            if (rc < 1) return false;
+            const auto* bounds = pcre2_get_ovector_pointer_8(match.get());
+            if (bounds[0] != pos || bounds[1] <= pos) return false;
+            out.push_back(text.substr(pos, bounds[1] - pos));
+            pos = bounds[1];
+        }
+        return true;
+    };
+    if (manual_split_pcre2_compatible()) {
+        const std::vector<std::string> split_samples = {
+            "hello there hello the world ",
+            "int x = 42; // 日本語 🚀 hello ",
+            "今日は良い天気ですね。太郎さんは「東京」に行きました。😀 ",
+            "don't I'M we'RE he'll she'd it's THEY'VE",
+            "1234567890 12 3456 7 １２３４５６",
+            "a/b /c// d\r\ne\n\n f  g\t\th\u3000全角　スペース",
+            "«»—…“quoted” (paren) [brackets] {braces}!?.,;:",
+            "e\u0301 A\u0308 \uAC00 \uFF21\uFF41\uFF11",
+            "",
+            "a",
+            "日本",
+            "🚀🌟♥️🇯🇵",
+        };
+        for (const auto& sample : split_samples) {
+            std::vector<std::string_view> want;
+            const bool ref_ok = reference_split(sample, want);
+            std::vector<std::string_view> got;
+            const bool got_ok = manual_split::is_ascii(sample)
+                ? manual_split::split_ascii(sample, [&](std::string_view piece) {
+                      got.push_back(piece);
+                  })
+                : manual_split::split_unicode(sample, [&](std::string_view piece) {
+                      got.push_back(piece);
+                  });
+            KFD_CHECK(got_ok == ref_ok);
+            KFD_CHECK(got == want);
+        }
+    }
+#endif
+}
+
 // 45d. CPU-mapped allocation zero-init opt-in (default OFF).
 void test_skip_zero_alloc_policy() {
     KFD_CHECK(!skip_zero_alloc_enabled(nullptr));
@@ -6011,6 +6138,7 @@ int main() {
 #ifdef GLIMMER_HAVE_PCRE2
     test_tokenizer_llama4_jit_split_parity();
 #endif
+    test_tokenizer_fast_encode_parity();
     test_skip_zero_alloc_policy();
     test_va_free_list_reuse();
     test_step_exit_gl2_flush_gate();

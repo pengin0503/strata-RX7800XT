@@ -46,6 +46,7 @@
 #define PCRE2_CODE_UNIT_WIDTH 8
 #endif
 #include <pcre2.h>
+#include "glimmer_llama4_manual_split.hpp"
 #endif
 
 namespace strata::glimmer::tokenizer {
@@ -117,6 +118,26 @@ struct TokenizerLimits {
 [[nodiscard]] inline bool overlap_tokenizer_load_enabled(const char* setting) noexcept {
   return setting != nullptr && std::string_view(setting) == "1";
 }
+
+// Default-OFF encode-time optimization: use the manual logistic
+// llama4/llama4o piece splitter when the running PCRE2 Unicode tables match
+// the ones the compact property table was generated from, and use a
+// stack-resident BPE merge workspace for short pieces. Falls back to the
+// PCRE2 pattern / existing vector workspace on any mismatch or edge.
+[[nodiscard]] inline bool fast_encode_enabled(const char* setting) noexcept {
+  return setting != nullptr && std::string_view(setting) == "1";
+}
+
+#ifdef GLIMMER_HAVE_PCRE2
+[[nodiscard]] inline bool manual_split_pcre2_compatible() noexcept {
+  static const bool compatible = []() noexcept {
+    PCRE2_UCHAR version[64]{};
+    if (pcre2_config_8(PCRE2_CONFIG_UNICODE_VERSION, version) <= 0) return false;
+    return std::string_view(reinterpret_cast<const char*>(version)) == "14.0.0";
+  }();
+  return compatible;
+}
+#endif
 
 // ============================================================================
 // GPT-2 Byte <-> Unicode Bijection (for Byte-Level BPE)
@@ -536,8 +557,10 @@ class GlimmerBpeTokenizer {
       return false;
     }
 
+    const bool fast_encode =
+        fast_encode_enabled(std::getenv("STRATA_KFD_TOKENIZER_FAST_ENCODE"));
     auto append_segment = [&](std::string_view segment) {
-      if (encode_bpe_segment(segment, out_ids, scratch)) return true;
+      if (encode_bpe_segment(segment, out_ids, scratch, fast_encode)) return true;
       out_ids.clear();
       if (err) *err = "vocabulary lacks an ordinary token for an input byte";
       return false;
@@ -981,28 +1004,133 @@ class GlimmerBpeTokenizer {
   }
 
   bool encode_bpe_segment(std::string_view seg, std::vector<int32_t>& out_ids,
-                          EncodeWorkspace& scratch) const {
+                          EncodeWorkspace& scratch, bool fast_encode) const {
 #ifdef GLIMMER_HAVE_PCRE2
     if (llama4_split_) {
       const size_t start = out_ids.size();
       bool ok = true;
-      if (split_llama4(seg, [&](std::string_view piece) {
-            if (ok) ok = merge_bpe_piece(piece, out_ids, scratch);
-          })) return ok;
+      auto emit_piece = [&](std::string_view piece) {
+        if (ok) ok = merge_bpe_piece(piece, out_ids, scratch, fast_encode);
+      };
+      bool split_ok = false;
+      if (fast_encode && manual_split_pcre2_compatible()) {
+        if (manual_split::is_ascii(seg)) {
+          split_ok = manual_split::split_ascii(seg, emit_piece);
+        } else {
+          split_ok = manual_split::split_unicode(seg, emit_piece);
+        }
+        if (!split_ok) {
+          // Drop any partial pieces before retrying the reference pattern.
+          out_ids.erase(out_ids.begin() + static_cast<std::ptrdiff_t>(start), out_ids.end());
+          ok = true;
+        }
+      }
+      if (!split_ok) split_ok = split_llama4(seg, emit_piece);
+      if (split_ok) return ok;
       // Discard only this segment before retrying the original byte path.
       out_ids.erase(out_ids.begin() + static_cast<std::ptrdiff_t>(start), out_ids.end());
     }
 #endif
-    return merge_bpe_piece(seg, out_ids, scratch);
+    return merge_bpe_piece(seg, out_ids, scratch, fast_encode);
   }
 
   bool merge_bpe_piece(std::string_view seg, std::vector<int32_t>& out_ids,
-                       EncodeWorkspace& scratch) const {
+                       EncodeWorkspace& scratch, bool fast_encode) const {
     if (seg.empty()) return true;
     if (seg.size() == 1) {
       const int32_t id = byte_ids_[static_cast<unsigned char>(seg.front())];
       if (id < 0) return false;
       out_ids.push_back(id);
+      return true;
+    }
+    if (fast_encode && seg.size() <= 64u) {
+      // Stack-resident fast path for the short pieces produced by llama4
+      // splitting: no vector writes/capacity checks and no heap allocation.
+      const int32_t n = static_cast<int32_t>(seg.size());
+      BpeSymbolNode local_nodes[64];
+      for (int32_t i = 0; i < n; ++i) {
+        const int32_t id = byte_ids_[static_cast<unsigned char>(seg[static_cast<size_t>(i)])];
+        if (id < 0) return false;
+        local_nodes[i] = {id, i - 1, i + 1};
+      }
+      local_nodes[n - 1].next = -1;
+      if (n == 2) {
+        const size_t idx =
+            (static_cast<size_t>(static_cast<unsigned char>(seg[0])) << 8U) |
+            static_cast<size_t>(static_cast<unsigned char>(seg[1]));
+        const uint32_t rank = byte_pair_ranks_[idx];
+        if (rank != FlatMergeRanks::kNotFound) {
+          out_ids.push_back(rules_[rank].result);
+        } else {
+          out_ids.push_back(local_nodes[0].id);
+          out_ids.push_back(local_nodes[1].id);
+        }
+        return true;
+      }
+      uint64_t heap[64];
+      size_t heap_n = 0U;
+      const auto push_heap_key = [&](uint64_t key) {
+        size_t i = heap_n++;
+        while (i > 0U) {
+          const size_t parent = (i - 1U) >> 1U;
+          if (heap[parent] <= key) break;
+          heap[i] = heap[parent];
+          i = parent;
+        }
+        heap[i] = key;
+      };
+      const auto add_pair = [&](int32_t i) {
+        if (i < 0 || local_nodes[i].next < 0) return;
+        const uint64_t key = pack_pair(static_cast<uint32_t>(local_nodes[i].id),
+                                       static_cast<uint32_t>(local_nodes[local_nodes[i].next].id));
+        const uint32_t rank = merge_ranks_.find(key);
+        if (rank != FlatMergeRanks::kNotFound) {
+          push_heap_key(pack_pair(rank, static_cast<uint32_t>(i)));
+        }
+      };
+      if (byte_pair_ranks_.size() == 256u * 256u) {
+        for (int32_t i = 0; i < n - 1; ++i) {
+          const unsigned char b0 = static_cast<unsigned char>(seg[static_cast<size_t>(i)]);
+          const unsigned char b1 = static_cast<unsigned char>(seg[static_cast<size_t>(i) + 1U]);
+          const uint32_t rank = byte_pair_ranks_[(static_cast<size_t>(b0) << 8U) | b1];
+          if (rank != FlatMergeRanks::kNotFound) {
+            push_heap_key(pack_pair(rank, static_cast<uint32_t>(i)));
+          }
+        }
+      } else {
+        for (int32_t i = 0; i < n - 1; ++i) add_pair(i);
+      }
+      while (heap_n > 0U) {
+        const uint64_t item = heap[0];
+        const uint64_t last = heap[--heap_n];
+        if (heap_n > 0U) {
+          size_t i = 0U;
+          for (;;) {
+            const size_t left = (i << 1U) + 1U;
+            if (left >= heap_n) break;
+            const size_t right = left + 1U;
+            size_t child = left;
+            if (right < heap_n && heap[right] < heap[left]) child = right;
+            if (last <= heap[child]) break;
+            heap[i] = heap[child];
+            i = child;
+          }
+          heap[i] = last;
+        }
+        const auto& rule = rules_[item >> 32U];
+        const auto i = static_cast<int32_t>(item);
+        auto& left = local_nodes[i];
+        if (left.id != rule.left || left.next < 0) continue;
+        auto& right = local_nodes[left.next];
+        if (right.id != rule.right) continue;
+        left.id = rule.result;
+        left.next = right.next;
+        right.id = -1;
+        if (left.next >= 0) local_nodes[left.next].prev = i;
+        add_pair(left.prev);
+        add_pair(i);
+      }
+      for (int32_t i = 0; i >= 0; i = local_nodes[i].next) out_ids.push_back(local_nodes[i].id);
       return true;
     }
     auto& nodes = scratch.nodes;

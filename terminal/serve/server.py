@@ -3802,10 +3802,14 @@ class Vision:
 
     @staticmethod
     def token_limit(cfg: dict) -> int:
-        """The --max-tokens of a reader config: its max_tokens, else the default of its kind (GPU 1024, CPU 300)."""
-        if cfg.get("max_tokens") is not None:
+        """The --max-tokens of a reader config: its image_token_budget (preferred, #11655) or max_tokens (compat alias),
+        else the default of its kind (GPU 1024, CPU 300).  This is the image encoding resolution budget, NOT output length."""
+        raw = cfg.get("image_token_budget")
+        if raw is None:
+            raw = cfg.get("max_tokens")
+        if raw is not None:
             try:
-                return max(0, int(cfg["max_tokens"]))
+                return max(0, int(raw))
             except (TypeError, ValueError):
                 pass
         return Vision.DEFAULT_MAX_TOKENS["gpu" if cfg.get("gpu") else "cpu"]
@@ -5580,6 +5584,7 @@ class Service:
         self.reasoning_loop_recovery = False
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
+        self.reasoning_budget_by_effort: dict[str, int] = {}  # #11594: opt-in per-effort thinking budget map (e.g. {"low": 4096})
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
         self.undeclared_tool_calls = "text"               # #4622: config "undeclared_tool_calls": "call" hands a call of an undeclared name to the client
@@ -5997,7 +6002,12 @@ class Service:
                 value = req.get(alias)
         from_client = value is not None
         if value is None:
-            value = self.reasoning_budget_tokens
+            effort_key = str(req.get("strata_effort") or req.get("reasoning_effort") or "").strip().lower()
+            by_effort = getattr(self, "reasoning_budget_by_effort", None) or {}
+            if effort_key and effort_key in by_effort:
+                value = by_effort[effort_key]
+            else:
+                value = self.reasoning_budget_tokens
             if not value and not self.reasoning_budget_configured and getattr(self, "inkling", False):
                 value = self.inkling_default_budget(req.get("strata_effort"))   # Inkling: a default by level when neither the request nor the config says (0 = none)
         if isinstance(value, float) and value.is_integer():
@@ -11670,6 +11680,18 @@ def apply_vision_defaults(cfg: dict) -> dict:
     return cfg
 
 
+def _parse_reasoning_budget_by_effort(cfg: dict) -> dict[str, int]:
+    """#11594: opt-in per-effort thinking budget map (e.g. {"low": 4096, "high": 0}); invalid entries are ignored."""
+    raw = cfg.get("reasoning_budget_by_effort")
+    if not isinstance(raw, dict):
+        return {}
+    parsed: dict[str, int] = {}
+    for k, v in raw.items():
+        if v is not None and not isinstance(v, bool) and isinstance(v, (int, float)) and float(v).is_integer():
+            parsed[str(k).strip().lower()] = max(0, int(v))
+    return parsed
+
+
 def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
     """Serve until stopped. For as long as it runs this server holds the shared activity lease of the runtime folder (the same one `strata serve` and
     a runtime host take), so `strata update` and a calibration run see an engine that was started by running this file directly - the desktop app's
@@ -12474,6 +12496,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if budget:
             print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                   flush=True)
+    svc.reasoning_budget_by_effort = _parse_reasoning_budget_by_effort(cfg)
     recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
     if recovery is True:
         recovery = "recover"

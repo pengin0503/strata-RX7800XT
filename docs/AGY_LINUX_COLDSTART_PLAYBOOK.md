@@ -1,9 +1,9 @@
 # Google Antigravity (`agy`) Linux Cold-Start Playbook (JP / EN)
 
 **Date**: `2026-12-09`
-**Target**: `pengin0503/Strata` — RX 7800 XT (`gfx1101`) on Ubuntu 24.04.5 LTS + apt ROCm 10.2
+**Target**: `pengin0503/strata-RX7800XT` — RX 7800 XT (`gfx1101`) on Ubuntu 24.04.5 LTS + apt ROCm 10.2
 **Preferred Ubuntu Profile**: Ryzen 7 9700X iGPU Display + **Headless RX 7800 XT (`15872 MiB` / `15.50 GiB`)**
-**Active Stacked PR**: PR #24 (`docs/reorganize-rx7800xt-blueprint` → `rx7800xt-opt`, `RX 7800 XT Hardware-Free Invariants CI` 100% PASS)
+**Default branch**: `rx7800xt-opt`
 
 ## 1. なぜ過去のチャット履歴がゼロでも問題ないのか / Why 100% Repo-Backed Zero History Works
 
@@ -35,7 +35,7 @@ Ubuntu 24.04.5 LTS + apt ROCm 10.2 環境での初回コールドスタートで
 1. `AGENTS.md`、`.agents/rules/`、`.agents/skills/`、`docs/NEXT_ACTION.md`、`docs/RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md` を読む（または `/session-resume` ＋ `/linux-igpu-headless` を実行）
 2. `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh` を実行し、`tools/DETECT-GFX1101-HEADLESS-LINUX.sh` で 9700X iGPU ヘッドレス状態（`15872 MiB`）と `rocminfo`（`Agent 2 = gfx1101`）、`/mnt/win-k-models` の読み取り専用マウント状態を確認する
 3. `python3 tools/agy_context_pack.py --compact` を実行して最新コンテキストを取得する
-4. 現在のブランチ（PR #24: `docs/reorganize-rx7800xt-blueprint`）、`0-SSD` 不変条件、`15872 MiB` 適用可否を確認したうえで、Priority 2 に進む準備が整っているか簡潔に報告してください。
+4. 現在のブランチ（`rx7800xt-opt`）、`0-SSD` 不変条件、`15872 MiB` 適用可否を確認したうえで、Priority 2 に進む準備が整っているか簡潔に報告してください。
 ```
 
 ### Prompt 2: Linux ビルド＆初回ヘッドレスベースライン計測（vs Win11 A/B）

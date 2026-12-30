@@ -1,7 +1,7 @@
 # RX 7800 XT Wave 5 Auto-Pipeline & `~/Strata` Bring-Up Guide
 
 **Last Updated**: `2026-12-09`  
-**Default Ubuntu Repo Path**: `~/Strata` (branch `docs/reorganize-rx7800xt-blueprint`, PR #24)  
+**Default Ubuntu Repo Path**: `~/Strata` (branch `rx7800xt-opt`)
 **Target Topology**: **ASUS TUF GAMING B650-PLUS WIFI** rear DisplayPort 1.4 (Ryzen 7 9700X iGPU, permanent non-gaming desktop) + **headless RX 7800 XT (`15872 MiB` / `15.50 GiB`)**
 
 ---
@@ -11,10 +11,10 @@
 Once the DisplayPort cable is permanently routed to the **ASUS TUF GAMING B650-PLUS WIFI** rear DP 1.4 port (see [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md)), run:
 
 ```bash
-# 1. Clone & checkout PR #24 branch
-git clone https://github.com/pengin0503/Strata.git ~/Strata
+# 1. Clone the default branch
+git clone https://github.com/pengin0503/strata-RX7800XT.git ~/Strata
 cd ~/Strata
-git checkout docs/reorganize-rx7800xt-blueprint
+git checkout rx7800xt-opt
 
 # 2. Configure strict 0-SSD sysctl + 2 MiB HugePages + mlock unlimited
 bash tools/SETUP-LINUX-ZERO-SSD-SYSCTL.sh --dry-run

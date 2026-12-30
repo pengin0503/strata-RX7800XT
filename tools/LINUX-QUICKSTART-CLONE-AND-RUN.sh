@@ -3,14 +3,14 @@ set -euo pipefail
 
 # ==============================================================================
 # Strata Ubuntu 24.04.5 LTS Quickstart Helper (Default Target: ~/Strata)
-# Verifies/prepares ~/Strata on branch docs/reorganize-rx7800xt-blueprint,
+# Verifies/prepares ~/Strata on branch rx7800xt-opt,
 # checks /mnt/win-k-models RO mount, previews 0-SSD sysctl, and runs bootstrap.
 # Default mode is --dry-run (safe, side-effect free).
 # ==============================================================================
 
 TARGET_DIR="${HOME}/Strata"
-BRANCH="docs/reorganize-rx7800xt-blueprint"
-REPO_URL="https://github.com/pengin0503/Strata.git"
+BRANCH="rx7800xt-opt"
+REPO_URL="https://github.com/pengin0503/strata-RX7800XT.git"
 MODELS_MNT="/mnt/win-k-models"
 DRY_RUN=1
 
@@ -19,11 +19,11 @@ usage() {
 Usage: tools/LINUX-QUICKSTART-CLONE-AND-RUN.sh [OPTIONS]
 
 Prepares ~/Strata on Ubuntu 24.04.5 LTS for RX 7800 XT headless (15872 MiB)
-ROCm 10.2 optimization under PR #24.
+ROCm 10.2 optimization.
 
 Options:
   --dir <path>      Target clone directory (default: ~/Strata)
-  --branch <name>   Branch to checkout (default: docs/reorganize-rx7800xt-blueprint)
+  --branch <name>   Branch to checkout (default: rx7800xt-opt)
   --dry-run         Print planned commands without mutating filesystem (default)
   --execute         Execute clone/checkout and bootstrap checks
   --help, -h        Show help

@@ -306,8 +306,8 @@ check_ext4_repo_guidance() {
     log_pass "Native git clone found at ${REPO_DIR}."
   else
     log_info "Clone Strata natively on ext4 (never build on NTFS):"
-    log_info "  git clone https://github.com/pengin0503/Strata.git \"${REPO_DIR}\""
-    log_info "  cd \"${REPO_DIR}\" && git checkout docs/reorganize-rx7800xt-blueprint"
+    log_info "  git clone https://github.com/pengin0503/strata-RX7800XT.git \"${REPO_DIR}\""
+    log_info "  cd \"${REPO_DIR}\" && git checkout rx7800xt-opt"
   fi
   log_info "After cloning, run: ./tools/SETUP-UBUNTU2404-ROCM102-RX7800XT.sh --check-only"
 }

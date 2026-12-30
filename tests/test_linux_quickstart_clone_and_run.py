@@ -16,7 +16,8 @@ class TestLinuxQuickstartCloneAndRun(unittest.TestCase):
         self.assertEqual(subprocess.run(["bash", str(SCRIPT), "--help"], capture_output=True, text=True).returncode, 0)
         r = subprocess.run(["bash", str(SCRIPT), "--dry-run"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("docs/reorganize-rx7800xt-blueprint", r.stdout)
+        self.assertIn("pengin0503/strata-RX7800XT.git", r.stdout)
+        self.assertIn('checkout "rx7800xt-opt"', r.stdout)
         self.assertIn("SETUP-LINUX-ZERO-SSD-SYSCTL.sh", r.stdout)
         self.assertIn("agy_priority_pipeline_runner.py", r.stdout)
 

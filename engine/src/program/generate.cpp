@@ -278,6 +278,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #endif
 
 #include "generate_cli.hpp"
+#include "generate_logprobs.hpp"
 #include "swift_routing_writer.hpp"
 #include "generate_env_config.hpp"
 
@@ -338,17 +339,28 @@ static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token
         return;
     }
     if (k > 0) {
-        static std::vector<int32_t> ord;
-        ord.resize(row.size());
-        for (size_t v = 0; v < row.size(); ++v) ord[v] = (int32_t) v;
-        const int kk = std::min<int>(k, (int) row.size());
-        std::partial_sort(ord.begin(), ord.begin() + kk, ord.end(), [&](int32_t a, int32_t b) {
-            const float va = row[(size_t) a], vb = row[(size_t) b];
-            const bool fa = std::isfinite(va), fb = std::isfinite(vb);
-            return fa != fb ? fa : (fa && va > vb);
-        });
-        for (int j = 0; j < kk; ++j)
-            std::printf(" %d:%.6f", ord[(size_t) j], (double) row[(size_t) ord[(size_t) j]] - lse);
+        // X28 (#11529): keep at most 20 candidates in a fixed stack array instead of
+        // writing and partial_sort-ing a vocab-sized index vector on every token.
+        // Non-finite rows, ties, and k > 20 keep the exact legacy selection order.
+        std::vector<int32_t> top_id;
+        std::vector<float> top_val;
+        if (strata::program::logprobs::select_top_bounded(row, k, top_id, top_val) ==
+            strata::program::logprobs::SelectStatus::Bounded) {
+            for (size_t j = 0; j < top_id.size(); ++j)
+                std::printf(" %d:%.6f", top_id[j], (double) top_val[j] - lse);
+        } else {
+            static std::vector<int32_t> ord;
+            ord.resize(row.size());
+            for (size_t v = 0; v < row.size(); ++v) ord[v] = (int32_t) v;
+            const int kk = std::min<int>(k, (int) row.size());
+            std::partial_sort(ord.begin(), ord.begin() + kk, ord.end(), [&](int32_t a, int32_t b) {
+                const float va = row[(size_t) a], vb = row[(size_t) b];
+                const bool fa = std::isfinite(va), fb = std::isfinite(vb);
+                return fa != fb ? fa : (fa && va > vb);
+            });
+            for (int j = 0; j < kk; ++j)
+                std::printf(" %d:%.6f", ord[(size_t) j], (double) row[(size_t) ord[(size_t) j]] - lse);
+        }
     }
     std::printf("\n");
 }

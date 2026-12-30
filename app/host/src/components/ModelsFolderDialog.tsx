@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Bar, Btn, Dialog, Icon } from './ui';
 import { api, ApiError } from '../lib/client';
 import { nativeAction, refreshNative, useNative, type NativeJob, type NativeState } from '../lib/native';
+import { dataFolderOfflineNotice } from '../lib/data-folder-offline';
 import { nativeShortName } from '../lib/native-names';
 import { sizeGb } from '../lib/format';
 import { useImeKeys } from '../lib/ime-keys';
@@ -75,6 +76,7 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
     const [unfinished, setUnfinished] = useState<{ from: string; to: string } | null>(null);
     const [resumed, setResumed] = useState<{ from: string; to: string } | null>(null);
     const folder = native?.downloadDirectory ?? '';
+    const offlineNotice = dataFolderOfflineNotice(native);
     const free = native?.downloadFreeBytes ?? null;
     const usage = native?.installed?.usage?.total_bytes ?? 0;
     const moving = native?.jobs?.find(j => j.kind === 'models-move' && j.state === 'running') ?? null;
@@ -194,6 +196,7 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
       <p className="small muted">{tr('Strata saves the big model files here.')}</p>
       <code className="storage-directory__path">{folder || tr('Reading model directory…')}</code>
       {free !== null ? <div className="models-free"><Bar value={used} label={tr('Disk use')}/><div className="models-free__row small"><span><strong>{tr('{0} free', [gb(free)])}</strong> {tr('on this drive')}</span><span className="muted">{tr('Your models use {0}', [gb(usage)])}</span></div></div> : null}
+      {offlineNotice ? <div className="models-notice models-notice--warn" role="status"><Icon name="warning" size={18}/><div><strong>{tr(offlineNotice.message)}</strong><br/>{tr(offlineNotice.next)}</div></div> : null}
       {blocked && !moving ? <p className="small muted">{tr('Finish or stop the download to change the folder.')}</p> : null}
       {typing ? <form className="storage-directory__edit" onSubmit={e => { e.preventDefault(); if (!pending && typed.trim()) void pick(typed.trim()); }}>
         <label htmlFor="models-folder-path" className="small">{tr('Directory path')}</label>

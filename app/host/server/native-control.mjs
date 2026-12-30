@@ -16,7 +16,7 @@ import { venvPython } from './python-resolver.mjs';
 import { markPictures, runtimeVision } from './native-vision.mjs';
 import { sourceServerEnvironment } from './control-runtime.mjs';
 import { createEngineStep } from './engine-step.mjs';
-import { rememberDataFolder } from './model-folder.mjs';
+import { isDataFolderOffline, rememberDataFolder } from './model-folder.mjs';
 import { createAutoTune, withTuneConfig } from './native-autotune.mjs';
 import { CONTROL_UPDATED } from './update-messages.mjs';
 import { customLabel } from './local-models.mjs';
@@ -204,6 +204,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
       snapshot, everRead, failedReads, readTries: READ_TRIES, preferences, modelsDirectory,
       diskSpace, sourceMeta, instances, defaultId, stoppedForUpdate: updater.getStoppedForUpdate(),
       jobs, packaged, control, previousEngine,
+      dataFolderOffline: packaged && isDataFolderOffline(currentModelsFolder()),
       dflash2Capabilities: {dflash2:dflash2Served===true,dflash2Support,dflash2Selq4,dflash2Split},
     });
   }

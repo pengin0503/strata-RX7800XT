@@ -113,6 +113,9 @@ export function folderState(path, { stat = statSync, exists = path => existsSync
   }
 }
 
+/** D5: a folder that exists but cannot be stat'ed is offline, not an empty or deleted library. */
+export const isDataFolderOffline = (path, io) => !!path && folderState(path, io) === 'denied';
+
 /**
  * One models folder for the app and the Terminal. The app keeps its choice in its own settings file (`appFile`), the Terminal in `terminalFile`;
  * whichever was changed last wins and the other file is brought up to date. Nothing is moved. A folder that is gone (a disk that is not

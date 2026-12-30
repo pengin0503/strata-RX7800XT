@@ -436,7 +436,7 @@ export function buildHardwareSummary(installer) {
 export function formatNativeState({
   snapshot, everRead, failedReads, readTries, preferences, modelsDirectory,
   diskSpace, sourceMeta, instances, defaultId, stoppedForUpdate, jobs,
-  packaged, control, previousEngine, dflash2Capabilities,
+  packaged, control, previousEngine, dflash2Capabilities, dataFolderOffline = false,
 }) {
   const checking = !everRead && failedReads < readTries;
   const folder = preferences.downloadDirectory ?? (modelsDirectory ? modelsDirectory() : snapshot.installed?.data_folder);
@@ -457,6 +457,7 @@ export function formatNativeState({
     downloadDirectory: folder,
     downloadFreeBytes: space?.free ?? null,
     downloadTotalBytes: space?.total ?? null,
+    dataFolderOffline: dataFolderOffline === true,
     fields: meta.fields.map(f => ({ ...f })),
     instances: publicInstances,
     defaultId,

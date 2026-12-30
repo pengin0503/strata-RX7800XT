@@ -1018,6 +1018,24 @@ def extract(gguf_path, out_dir) -> dict:
     """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
     md = _load_gguf_metadata(gguf_path)
     tk = Tokenizer._from_gguf_metadata(md)
+    if isinstance(tk, Plamo3Tokenizer):
+        # PLaMo uses scored pieces, not merge ranks. Keep the usual pack
+        # filenames for discovery and preserve scores in vocabulary order.
+        out = pathlib.Path(out_dir) / "tokenizer"
+        vocab = {piece: i for i, piece in enumerate(tk.tokens)}
+        if len(vocab) != tk.vocab_size:
+            raise ValueError("PLaMo pack cannot represent duplicate vocabulary entries")
+        model = md["tokenizer.ggml.model"]
+        cfg = {"model": model, "pre": model, "vocab_size": tk.vocab_size,
+               "n_merges": 0, "special_ids": tk.special_ids}
+        out.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(out / "scores.json", json.dumps(tk.scores, allow_nan=False))
+        _atomic_write_text(out / "token_type.json", json.dumps(tk.token_types))
+        _atomic_write_text(out / "tokenizer.json", json.dumps(cfg, indent=1))
+        if md.get("tokenizer.chat_template"):
+            _atomic_write_text(out / "chat_template.jinja", md["tokenizer.chat_template"], newline="\n")
+        _atomic_write_text(out / "vocab.json", json.dumps(vocab, ensure_ascii=False))
+        return cfg
     is_o200k = pre_tokenizer_kind(tk.pre) == "o200k"
     source = ("o200k / Inkling-2-Mini pre_tokenizer" if is_o200k
               else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)")
@@ -1063,12 +1081,8 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
 class Plamo3Tokenizer:
-    """PLaMo 2 / PLaMo 3 backward-DP suffix-trie tokenizer with <0xXX> byte fallback.
+    """PLaMo 2 / PLaMo 3 backward-DP tokenizer with <0xXX> byte fallback.
 
     Matches pfnet/plamo-3-translate tokenization_plamo.py:
     - Backward dynamic programming minimizing (scores[i + len] - score) with longest-match tie-break
@@ -1102,8 +1116,9 @@ class Plamo3Tokenizer:
         self._byte_ids: dict[int, int] = {}
         self._control_map: dict[str, int] = {}
         self._always_map: dict[str, int] = {}
-        self._piece_by_first: dict[str, list[tuple[str, int, int]]] = {}
-        self.token_bytes: list[bytes] = [b""] * self.vocab_size
+        self._pieces: dict[str, tuple[int, int]] = {}
+        lengths: dict[str, set[int]] = {}
+        self._token_bytes: list[bytes] = [b""] * self.vocab_size
 
         for idx, tok in enumerate(self.tokens):
             tt = self.token_types[idx]
@@ -1111,11 +1126,11 @@ class Plamo3Tokenizer:
                 try:
                     bval = int(tok[3:5], 16)
                     self._byte_ids[bval] = idx
-                    self.token_bytes[idx] = bytes([bval])
+                    self._token_bytes[idx] = bytes([bval])
                     continue
                 except ValueError:
                     pass
-            self.token_bytes[idx] = tok.encode("utf-8", errors="replace")
+            self._token_bytes[idx] = tok.encode("utf-8", errors="replace")
             if tt == 3 or (tok.startswith("<|plamo:") and tok.endswith("|>")):
                 self._control_map[tok] = idx
                 if tt == 4:
@@ -1126,51 +1141,60 @@ class Plamo3Tokenizer:
                 continue
             if tok:
                 qscore = int(round(float(self.scores[idx]) * 10000.0))
-                self._piece_by_first.setdefault(tok[0], []).append((tok, idx, qscore))
+                # Duplicate spellings prefer the highest score, then the first ID.
+                prev = self._pieces.get(tok)
+                if prev is None or qscore > prev[1]:
+                    self._pieces[tok] = (idx, qscore)
+                lengths.setdefault(tok[0], set()).add(len(tok))
 
-        # Sort longest piece first for deterministic longest-match tie breaking
-        for lst in self._piece_by_first.values():
-            lst.sort(key=lambda item: (-len(item[0]), item[1]))
+        # Probe one candidate per distinct length, not every vocabulary entry
+        # starting with a common character. Longer pieces win equal DP costs.
+        self._lengths = {ch: sorted(sizes, reverse=True) for ch, sizes in lengths.items()}
+        self.control_tokens = list(self._control_map)
+        self.special_tokens = {**self._always_map, **self._control_map}
+        self.max_special_len = max(map(len, self.special_tokens), default=1)
+        self._special_re = Tokenizer._alt(list(self.special_tokens))
+        self._always_re = Tokenizer._alt(list(self._always_map))
 
-        self._special_re = Tokenizer._alt(list(self._control_map.keys()) + list(self._always_map.keys()))
-        self._always_re = Tokenizer._alt(list(self._always_map.keys()))
+    def token_bytes(self, i: int) -> bytes:
+        if not 0 <= i < self.vocab_size:
+            raise IndexError(f"token id {i} is outside the vocabulary ({self.vocab_size})")
+        return self._token_bytes[i]
 
     def _encode_chunk_dp(self, chunk: str) -> list[int]:
         n = len(chunk)
         if n == 0:
             return []
         dp_cost = [10**18] * (n + 1)
-        dp_next = [0] * n
+        lookup = self._pieces.get
         dp_tok = [-1] * n
         dp_cost[n] = 0
 
         for i in range(n - 1, -1, -1):
             ch = chunk[i]
             best_cost = 10**18
-            best_next = i + 1
             best_tok = -1
-            for piece, tid, qscore in self._piece_by_first.get(ch, ()):
-                plen = len(piece)
-                if i + plen <= n and chunk.startswith(piece, i):
-                    cand = dp_cost[i + plen] - qscore
+            for size in self._lengths.get(ch, ()):
+                end = i + size
+                if end > n:
+                    continue
+                match = lookup(ch if size == 1 else chunk[i:end])
+                if match is not None:
+                    tid, score = match
+                    cand = dp_cost[end] - score
                     if cand < best_cost:
                         best_cost = cand
-                        best_next = i + plen
                         best_tok = tid
             if best_tok < 0:
-                # Byte fallback for unknown codepoint
                 best_cost = dp_cost[i + 1] - self._UNKNOWN_SCORE
-                best_next = i + 1
-                best_tok = -1
             dp_cost[i] = best_cost
-            dp_next[i] = best_next
             dp_tok[i] = best_tok
 
         out: list[int] = []
         i = 0
         while i < n:
             tid = dp_tok[i]
-            nxt = dp_next[i]
+            nxt = i + (len(self.tokens[tid]) if tid >= 0 else 1)
             if tid >= 0:
                 out.append(tid)
             else:
@@ -1205,30 +1229,44 @@ class Plamo3Tokenizer:
                 ids.extend(self._encode_chunk_dp(seg[spos:]))
         return ids
 
-    def encode(self, text: str, parse_special: bool = False) -> list[int]:
-        if not text:
-            return []
+    def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:
+        return self._encode(text, parse_special, plain, None)
+
+    def encode_marked(self, text: str, parse_special: bool = False, plain=()):
+        marks = []
+        return self._encode(text, parse_special, plain, marks), marks
+
+    def _encode(self, text, parse_special, plain, marks):
         pat = self._special_re if parse_special else self._always_re
-        if pat is None:
+        if not text or pat is None:
             return self._encode_plain(text)
         out: list[int] = []
         pos = 0
+        spans = iter(sorted(plain or ()))
+        span = next(spans, None)
         for m in pat.finditer(text):
-            if m.start() > pos:
-                out.extend(self._encode_plain(text[pos:m.start()]))
-            tok = m.group(0)
-            if tok in self._control_map:
-                out.append(self._control_map[tok])
-            elif tok in self._always_map:
-                out.append(self._always_map[tok])
+            start = m.start()
+            while span and span[1] <= start:
+                span = next(spans, None)
+            if span and span[0] <= start:
+                continue
+            if start > pos:
+                out.extend(self._encode_plain(text[pos:start]))
+            out.append(self.special_tokens[m.group(0)])
             pos = m.end()
+            if marks is not None:
+                marks.append((pos, len(out)))
         if pos < len(text):
             out.extend(self._encode_plain(text[pos:]))
         return out
 
-    def decode(self, ids: list[int]) -> str:
+    def decode(self, ids: list[int], errors: str = "replace") -> str:
         raw = bytearray()
         for tid in ids:
             if 0 <= tid < self.vocab_size:
-                raw.extend(self.token_bytes[tid])
-        return raw.decode("utf-8", errors="replace")
+                raw.extend(self._token_bytes[tid])
+        return raw.decode("utf-8", errors=errors)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

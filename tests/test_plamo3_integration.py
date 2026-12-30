@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import sys
 import unittest
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -10,9 +12,9 @@ sys.path.insert(0, str(ROOT / "terminal"))
 
 from serve import plamo3_kind  # noqa: E402
 from serve.server_parts.http_sampling import FAMILY_MODEL_NAMES, MODEL_CARD_SAMPLING, model_card_sampling  # noqa: E402
-from serve.server_parts.core import end_token_ids  # noqa: E402
+from serve.server_parts.core import Detokenizer, end_token_ids  # noqa: E402
 from strata_control import custom_models, models, plamo3_family  # noqa: E402
-from tools.strata_tokenizer import Plamo3Tokenizer, Tokenizer  # noqa: E402
+from tools.strata_tokenizer import Plamo3Tokenizer, PromptEncoder, Tokenizer, extract  # noqa: E402
 
 
 class Plamo3IntegrationTest(unittest.TestCase):
@@ -47,6 +49,27 @@ class Plamo3IntegrationTest(unittest.TestCase):
         self.assertIn(12, ids)  # "世界"
         decoded = tok.decode(ids)
         self.assertEqual(decoded, "<|plamo:bos|><|plamo:tag|>input<|plamo:msg|>hello 世界!")
+
+        stream = Detokenizer(tok)
+        self.assertEqual("".join(stream.push(i) for i in tok.encode("hello 世界🌐")), "hello 世界🌐")
+        self.assertFalse(stream.pending())
+
+        # A literal tag in translated text must not become a prompt boundary.
+        prompt = "hello 世界<|plamo:msg|>" * 10
+        plain = [(8, 21)]
+        cache = PromptEncoder(tok)
+        self.assertNotIn(5, tok.encode(prompt[:21], parse_special=True, plain=plain))
+        for text in (prompt, prompt + "次の入力"):
+            self.assertEqual(cache.encode(text, plain), tok.encode(text, parse_special=True, plain=plain))
+        self.assertGreater(cache.last_reused, 0)
+
+        # Reload the scored vocabulary through the same path as the server.
+        from serve.server import _load_tokenizer_files
+        with TemporaryDirectory() as root, patch("tools.strata_tokenizer._load_gguf_metadata", return_value=md):
+            extract("fixture.gguf", root)
+            loaded, _ = _load_tokenizer_files(Path(root) / "tokenizer")
+            self.assertEqual(loaded.encode(decoded, parse_special=True), ids)
+            self.assertEqual(loaded.scores, scores)
 
         stops = end_token_ids(tok)
         self.assertIn(4, stops)  # <|plamo:tag|>

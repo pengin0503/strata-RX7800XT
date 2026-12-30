@@ -559,7 +559,12 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
         components[-1]["build_metadata"] = "unavailable"
 
     tokenizer = _location(cfg["tokenizer"], cfg, config_path, active_engine_dir=active_engine_dir)
-    for child in ("vocab.json", "merges.txt", "token_type.json"):
+    try:
+        token_config = json.loads((tokenizer / "tokenizer.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        token_config = {}
+    scored = isinstance(token_config, dict) and token_config.get("model") in ("plamo2", "plamo3")
+    for child in ("vocab.json", "scores.json" if scored else "merges.txt", "token_type.json"):
         components.append(_item(f"tokenizer/{child}", tokenizer / child, "file"))
 
     args = cfg.get("args") or []

@@ -11973,7 +11973,6 @@ def _load_tokenizer_files(tpath: Path, native_config: dict | None = None):
     tokens = [None] * len(vocab)
     for t, i in vocab.items():
         tokens[i] = t
-    merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
     types = json.loads((tpath / "token_type.json").read_text(encoding="utf-8"))
     tcfg = {}
     try:                                                # the pack's pre-tokenizer name and special ids
@@ -11981,6 +11980,16 @@ def _load_tokenizer_files(tpath: Path, native_config: dict | None = None):
     except (OSError, ValueError):
         pass
     pre = tcfg.get("pre")
+    if tcfg.get("model") in ("plamo2", "plamo3"):
+        try:
+            scores = json.loads((tpath / "scores.json").read_text(encoding="utf-8"))
+            if (not isinstance(scores, list) or not isinstance(types, list) or len(scores) != len(tokens)
+                    or len(types) != len(tokens) or len(tokens) != tcfg.get("vocab_size")):
+                raise ValueError("vocabulary, scores and token types must have equal lengths")
+            return ST.Plamo3Tokenizer(tokens, scores, types, tcfg.get("special_ids")), pre
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            raise ST.UnknownPreTokenizer(f"invalid PLaMo tokenizer pack: {exc}") from exc
+    merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
     tok = ST.Tokenizer(tokens, merges, types, pre or "qwen35", tcfg.get("special_ids") or None)
     if tcfg.get("swift_gguf_decimal_v1") is True:
         tok.enable_swift_decimal()

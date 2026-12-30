@@ -557,6 +557,9 @@ export function createZeroCliJobRunner({
         stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...process.env, ...spec.envOverrides },
       });
+      if (!child) {
+        throw new Error('spawn returned no child process');
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       appendLogLine(job, `[error] ${msg}`);

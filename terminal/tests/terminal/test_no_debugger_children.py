@@ -69,10 +69,11 @@ class SpawnEnvironments(unittest.TestCase):
 
     def test_the_vision_section_env_reaches_the_reader_alone(self):
         import serve.server as server
-        cfg = {"env": {"STRATA_X": "engine"}, "vision": {"env": {"GPU_MAX_HW_QUEUES": 1, "STRATA_X": "reader"}}}
+        cfg = {"env": {"STRATA_X": "engine"}, "vision": {"env": {"GPU_MAX_HW_QUEUES": 1, "STRATA_X": "reader", "STRATA_DRIVE_TEMP": "/tmp"}}}
         env = server.child_env(cfg)
         reader = server.vision_env(cfg, env)
         self.assertEqual(reader["GPU_MAX_HW_QUEUES"], "1")          # numbers become strings, as the top-level env's
+        self.assertNotIn("STRATA_DRIVE_TEMP", reader)
         self.assertEqual(reader["STRATA_X"], "reader")              # the section's value wins for the reader
         self.assertNotIn("GPU_MAX_HW_QUEUES", env)                  # and the engine's environment is untouched
         self.assertEqual(env["STRATA_X"], "engine")
@@ -173,7 +174,7 @@ class EntryPointsSetItForEveryChild(unittest.TestCase):
 # listed here (and, when it starts a Strata program - the engine, the picture reader, sd-cli, setup, a worker - it builds its environment with
 # quiet_crash_env or inherits the one an entry point set).
 STRATA_PROGRAMS = {
-    "serve/server.py": 6,              # the engine, the picture reader (env from child_env / vision_env), the strata-device probe, before_load commands, --export-tokenizer (quiet_crash_env)
+    "serve/server.py": 7,              # the engine, the picture reader (env from child_env / vision_env), both strata-device probes (auto and PCI), before_load commands, --export-tokenizer (quiet_crash_env)
     "serve/server_parts/engines.py": 2,   # (moved out of serve/server.py unchanged, file split)
     "serve/line_process.py": 2,       # two branches of the same spawn wrapper; caller provides env
     "serve/vision_dynamic_policy.py": 1,  # CPU vision sidecar (quiet_crash_env)

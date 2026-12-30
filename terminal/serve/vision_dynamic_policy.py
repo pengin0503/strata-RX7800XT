@@ -53,7 +53,7 @@ except ModuleNotFoundError:
     from terminal.strata_control.childenv import quiet_crash_env
 
 try:
-    from terminal.serve.mix_serve_adapter import (
+    from .mix_serve_adapter import (
         OS_VRAM_CAPS_MIB,
         PEAK_VRAM_SAFETY_MARGIN_MIB,
         get_safe_cap_mib,

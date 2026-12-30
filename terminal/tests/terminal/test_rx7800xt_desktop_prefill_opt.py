@@ -113,10 +113,12 @@ class TestServerChildEnvRx7800Xt(unittest.TestCase):
                 "HSA_OVERRIDE_GFX_VERSION": "11.0.0",
             },
             cfg_env={
+                "STRATA_DRIVE_TEMP": "/tmp/spill",
                 "GPU_MAX_HW_QUEUES": "4",
                 "HSA_OVERRIDE_GFX_VERSION": "11.0.1",
             },
         )
+        self.assertNotIn("STRATA_DRIVE_TEMP", env)
         self.assertNotIn("GPU_MAX_HW_QUEUES", env)
         self.assertNotIn("HSA_OVERRIDE_GFX_VERSION", env)
         for key, expected in EXPECTED_CHILD_ENV_DEFAULTS.items():
@@ -164,6 +166,9 @@ class TestServerChildEnvRx7800Xt(unittest.TestCase):
         keys = ("STRATA_HIP_SAFE_CAP_MIB", "STRATA_VRAM_CAP_MIB", "STRATA_SAFE_HIP_CAP_MIB")
         for key in keys:
             for launch, model, expected in (
+                ({}, {key: "65536"}, "15872"),
+                ({"STRATA_OS_PROFILE": " linux_rocm_display "}, {key: "15872"}, "15360"),
+                ({"STRATA_RX7800XT_AUTO_OPT": "0", key: "14400"}, {key: "15872"}, "14400"),
                 ({key: "14400"}, {key: "15872"}, "14400"),
                 ({key: "15872"}, {key: "14000"}, "14000"),
                 ({key: "14800"}, {key: "invalid"}, "14800"),
@@ -175,10 +180,15 @@ class TestServerChildEnvRx7800Xt(unittest.TestCase):
                     env = self._run_child_env(base_os_env={"PATH": "/usr/bin", **launch}, cfg_env=model)
                     self.assertEqual([env[k] for k in keys], [expected] * len(keys))
 
+        cfg = {"backend": "hip", "vision": {"env": dict.fromkeys(keys, "65536")}}
+        reader = server.vision_env(cfg, {"STRATA_VRAM_CAP_MIB": "14000"}, {})
+        self.assertEqual([reader[k] for k in keys], ["14000"] * len(keys))
+
     def test_respects_auto_opt_disabled_in_env_and_cfg(self) -> None:
         env_from_os = self._run_child_env(
-            base_os_env={"PATH": "/usr/bin", "STRATA_RX7800XT_AUTO_OPT": "0"},
+            base_os_env={"PATH": "/usr/bin", "STRATA_RX7800XT_AUTO_OPT": "0", "STRATA_DRIVE_TEMP": "/tmp"},
         )
+        self.assertNotIn("STRATA_DRIVE_TEMP", env_from_os)
         self.assertEqual(env_from_os.get("STRATA_RX7800XT_AUTO_OPT"), "0")
         for key in EXPECTED_CHILD_ENV_DEFAULTS:
             self.assertNotIn(

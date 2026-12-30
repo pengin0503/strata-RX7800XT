@@ -5258,6 +5258,7 @@ _RX7800XT_LINUX_OPT_DEFAULTS = (
     ("STRATA_GDN_VGPR_VERIFY", "0"),
 )
 
+_RX7800XT_HEADLESS_CAP_MIB = 15872
 _RX7800XT_DISPLAY_CAP_MIB = 15360
 _HIP_CAP_KEYS = ("STRATA_VRAM_CAP_MIB", "STRATA_HIP_SAFE_CAP_MIB", "STRATA_SAFE_HIP_CAP_MIB")
 
@@ -5278,29 +5279,36 @@ def _is_rx7800xt_linux_hip_active(cfg: dict) -> bool:
     return "gfx1101" in exe or "rocm" in exe
 
 
-def _apply_rx7800xt_linux_opt_env(env: dict, cfg: dict, *, inherited=None) -> None:
-    """Apply verified RX 7800 XT (gfx1101, Linux ROCm) prefill & decode optimizations."""
-    # Always drop env vars that degrade 16K prefill / hang or override native gfx1101.
-    env.pop("GPU_MAX_HW_QUEUES", None)
-    env.pop("HSA_OVERRIDE_GFX_VERSION", None)
-    if env.get("STRATA_RX7800XT_AUTO_OPT") == "0" or env.get("STRATA_DEFAULTS") == "026":
-        return
+def _limit_rx7800xt_vram(env: dict, inherited: dict, *, set_default: bool) -> None:
     # A saved model may replace the very same key set by the launcher.
     # Keep both limits and propagate the minimum to every engine spelling.
     caps = []
-    for source in (inherited or {}, env):
+    for source in (inherited, env):
         for key in _HIP_CAP_KEYS:
             raw = str(source.get(key, "")).strip().lstrip("0")
             if _UINT7_RE.fullmatch(raw):
                 value = int(raw)
                 if 0 < value <= 1048576:
                     caps.append(value)
-        if (source.get("STRATA_OS_PROFILE") == "linux_rocm_display"
+        if (str(source.get("STRATA_OS_PROFILE", "")).strip() == "linux_rocm_display"
                 or str(source.get("STRATA_DGPU_DISPLAY", "")).strip().lower() in {"1", "true", "yes", "on"}):
             caps.append(_RX7800XT_DISPLAY_CAP_MIB)
-    cap = str(min(caps, default=_RX7800XT_DISPLAY_CAP_MIB))
-    for key in _HIP_CAP_KEYS:
-        env[key] = cap
+    # Opting out suppresses defaults, but an explicit limit must still be safe.
+    if set_default or any(key in source for source in (inherited, env) for key in _HIP_CAP_KEYS):
+        cap = str(min(_RX7800XT_HEADLESS_CAP_MIB, min(caps, default=_RX7800XT_DISPLAY_CAP_MIB)))
+        for key in _HIP_CAP_KEYS:
+            env[key] = cap
+
+
+def _apply_rx7800xt_linux_opt_env(env: dict, cfg: dict, *, inherited=None) -> None:
+    """Apply verified RX 7800 XT (gfx1101, Linux ROCm) prefill & decode optimizations."""
+    # Always drop env vars that degrade 16K prefill / hang or override native gfx1101.
+    env.pop("GPU_MAX_HW_QUEUES", None)
+    env.pop("HSA_OVERRIDE_GFX_VERSION", None)
+    disabled = env.get("STRATA_RX7800XT_AUTO_OPT") == "0" or env.get("STRATA_DEFAULTS") == "026"
+    _limit_rx7800xt_vram(env, inherited or {}, set_default=not disabled)
+    if disabled:
+        return
     for k, v in _RX7800XT_LINUX_OPT_DEFAULTS:
         env.setdefault(k, v)
     table_mode = str(env.get("STRATA_HIPBLASLT_TABLE") or "").strip().lower()
@@ -5343,6 +5351,8 @@ def child_env(cfg: dict, *, offline: bool = False, mixed_replica: bool = False) 
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
+    # Saved model settings must not re-enable disk spill.
+    env.pop("STRATA_DRIVE_TEMP", None)
     # #6497: honor an explicit CPU thread cap (`--pool-workers N` or `threads`) in OpenMP/BLAS runtimes too unless
     # the user already set OMP_NUM_THREADS explicitly.
     pw = _configured_pool_workers(cfg)
@@ -5378,6 +5388,8 @@ def child_env(cfg: dict, *, offline: bool = False, mixed_replica: bool = False) 
         if rocm_dirs:
             existing = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
             env["LD_LIBRARY_PATH"] = os.pathsep.join(rocm_dirs + [p for p in existing if p not in rocm_dirs])
+    if _is_rx7800xt_linux_hip_active(cfg):
+        _apply_rx7800xt_linux_opt_env(env, cfg, inherited=os.environ)
     if cfg.get("backend") == "hip":
         hip_env_guard(env, cfg)
         note = sh_stream_warning(env, cfg)
@@ -5389,8 +5401,6 @@ def child_env(cfg: dict, *, offline: bool = False, mixed_replica: bool = False) 
         auto = hip_auto_devices(cfg, env)
         if auto:
             env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in auto)
-    if _is_rx7800xt_linux_hip_active(cfg):
-        _apply_rx7800xt_linux_opt_env(env, cfg, inherited=os.environ)
     # Wave s11p59: propagate GSQ-RCO preflight recommendations only when explicitly opted in.
     if cfg.get("gsq_rco_opt_in") is True:
         from strata_control import gguf_preflight
@@ -5490,8 +5500,9 @@ def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dic
     if dev is None and cfg.get("backend") == "hip":
         dev = vision_card_off_igpu(env, archs)
     own = vision.get("env") or {}
-    if dev is None and not own:
+    if dev is None and not own and "STRATA_DRIVE_TEMP" not in env:
         return env
+    inherited = env
     env = dict(env)
     if dev is not None:
         vis_backend = str(vision.get("backend") or "").lower()
@@ -5505,6 +5516,9 @@ def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dic
             env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
             env["CUDA_VISIBLE_DEVICES"] = str(dev)
     env.update({str(k): str(v) for k, v in own.items()})
+    env.pop("STRATA_DRIVE_TEMP", None)
+    if own and _is_rx7800xt_linux_hip_active(cfg):
+        _limit_rx7800xt_vram(env, inherited, set_default=False)
     return env
 
 

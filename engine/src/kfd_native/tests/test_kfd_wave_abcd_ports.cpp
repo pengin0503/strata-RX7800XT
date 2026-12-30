@@ -282,6 +282,44 @@ void test_suffix_index() {
     cfg.max_copy_horizon = 128;
     m = unique.find(cfg);
     KFD_CHECK(m.avail_len == 15 && m.block[15] == 18);
+
+    // Small initial capacity forces the append fallback while a later
+    // prepare_prompt takes the bulk-insert path; both match a fresh index and
+    // detect a change at the last reused token.
+    OnlineSuffixIndex growing;
+    std::vector<int32_t> long_prompt(3000);
+    for (size_t i = 0; i < long_prompt.size(); ++i)
+        long_prompt[i] = static_cast<int32_t>((i % 11) + 1);
+    KFD_CHECK(growing.prepare_prompt(long_prompt, 0, 0) == 0u);
+    OnlineSuffixIndex fresh_long(3000);
+    for (int32_t t : long_prompt) fresh_long.append(t);
+    for (int32_t t : {5, 6, 7, 8, 9, 10, 11, 1, 2, 3})
+        growing.append(t);
+    for (int32_t t : {5, 6, 7, 8, 9, 10, 11, 1, 2, 3})
+        fresh_long.append(t);
+    {
+        const auto a = growing.find({}, 37);
+        const auto b = fresh_long.find({}, 37);
+        KFD_CHECK(a.found == b.found && a.match_len == b.match_len &&
+                  a.avail_len == b.avail_len && a.common_len == b.common_len &&
+                  a.recency_dist == b.recency_dist &&
+                  std::equal(std::begin(a.block), std::end(a.block), std::begin(b.block)));
+    }
+    std::vector<int32_t> changed = long_prompt;
+    changed[2998] = 99;  // token inside the requested reused prefix changed
+    KFD_CHECK(growing.prepare_prompt(changed, changed.size() + 128,
+                                     changed.size() - 1) == 0u);
+    OnlineSuffixIndex fresh_changed(changed.size() + 128);
+    for (int32_t t : changed) fresh_changed.append(t);
+    const auto gm = growing.find({}, 37);
+    const auto fm = fresh_changed.find({}, 37);
+    KFD_CHECK(gm.found == fm.found && gm.match_len == fm.match_len &&
+              gm.avail_len == fm.avail_len && gm.common_len == fm.common_len &&
+              gm.recency_dist == fm.recency_dist &&
+              std::equal(std::begin(gm.block), std::end(gm.block), std::begin(fm.block)));
+    // Exact reuse validates the full contiguous prefix and truncates cleanly.
+    KFD_CHECK(fresh_changed.prepare_prompt(changed, changed.size() + 128,
+                                           changed.size() - 1) == changed.size() - 1);
 }
 
 void test_history_consensus() {

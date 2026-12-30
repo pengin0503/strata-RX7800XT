@@ -10,6 +10,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <numeric>
 #include <span>
 #include <vector>
@@ -364,8 +365,10 @@ struct ArbitratorStats {
 // One link per committed token. Store one-based end positions so zero is
 // an empty bucket and the match's successor starts at exactly 'end'.
 class OnlineSuffixIndex {
-    struct Entry { int32_t token; uint32_t prev; };
-    std::vector<Entry> entries_;
+    // Tokens and bucket links live in separate arrays so prefix validation is
+    // one contiguous memcmp and hash windows read contiguous tokens.
+    std::vector<int32_t> tokens_;
+    std::vector<uint32_t> prev_;
     std::vector<uint32_t> heads_;
 
 public:
@@ -374,7 +377,7 @@ public:
     [[nodiscard]] uint32_t hash4(uint32_t end) const noexcept {
         uint32_t h = 2166136261u;
         for (uint32_t i = end - 4u; i < end; ++i) {
-            h = (h ^ static_cast<uint32_t>(entries_[i].token)) * 16777619u;
+            h = (h ^ static_cast<uint32_t>(tokens_[i])) * 16777619u;
         }
         h ^= h >> 16;
         h *= 0x85ebca6bu;
@@ -385,10 +388,10 @@ public:
     void rehash(size_t new_buckets) {
         heads_.assign(new_buckets, 0u);
         const uint32_t mask = static_cast<uint32_t>(new_buckets - 1u);
-        const uint32_t n = static_cast<uint32_t>(entries_.size());
+        const uint32_t n = static_cast<uint32_t>(tokens_.size());
         for (uint32_t end = 4u; end <= n; ++end) {
             auto& head = heads_[hash4(end) & mask];
-            entries_[end - 1u].prev = head;
+            prev_[end - 1u] = head;
             head = end;
         }
     }
@@ -399,7 +402,8 @@ public:
 
     explicit OnlineSuffixIndex(size_t capacity = 0)
         : heads_(bucket_count(capacity)) {
-        entries_.reserve(capacity);
+        tokens_.reserve(capacity);
+        prev_.reserve(capacity);
     }
 
     // A server request may discard the last predicted token or edit earlier
@@ -407,52 +411,75 @@ public:
     // Bucket count affects bounded searches, so match a fresh index exactly.
     size_t prepare_prompt(std::span<const int32_t> prompt, size_t capacity, size_t reuse_hint) {
         const size_t buckets = bucket_count(capacity);
-        size_t keep = std::min({reuse_hint, prompt.size(), entries_.size()});
-        if (!keep || buckets != heads_.size() || keep < entries_.size() / 2 ||
-            !std::equal(prompt.begin(), prompt.begin() + keep, entries_.begin(),
-                        [](int32_t t, const Entry& e) { return t == e.token; })) {
+        size_t keep = std::min({reuse_hint, prompt.size(), tokens_.size()});
+        if (!keep || buckets != heads_.size() || keep < tokens_.size() / 2 ||
+            std::memcmp(prompt.data(), tokens_.data(), keep * sizeof(int32_t)) != 0) {
             keep = 0;
-            entries_.clear();
+            tokens_.clear();
+            prev_.clear();
             heads_.assign(buckets, 0u);
         } else {
-            while (entries_.size() > keep) {
-                const auto n = static_cast<uint32_t>(entries_.size());
-                if (n >= 4u) heads_[hash4(n) & (buckets - 1)] = entries_.back().prev;
-                entries_.pop_back();
+            while (tokens_.size() > keep) {
+                const auto n = static_cast<uint32_t>(tokens_.size());
+                if (n >= 4u) heads_[hash4(n) & (buckets - 1)] = prev_.back();
+                tokens_.pop_back();
+                prev_.pop_back();
             }
         }
-        entries_.reserve(std::max(buckets, capacity));
-        for (auto t : prompt.subspan(keep)) append(t);
+        const size_t reserve_cap = std::max(buckets, capacity);
+        tokens_.reserve(reserve_cap);
+        prev_.reserve(reserve_cap);
+        const size_t add = prompt.size() - keep;
+        if (tokens_.size() + add <= heads_.size() ||
+            heads_.size() >= kMaxBuckets) {
+            const size_t base = tokens_.size();
+            tokens_.insert(tokens_.end(), prompt.begin() + static_cast<std::ptrdiff_t>(keep),
+                           prompt.end());
+            const uint32_t mask = static_cast<uint32_t>(heads_.size() - 1u);
+            for (size_t j = 0u; j < add; ++j) {
+                const uint32_t n = static_cast<uint32_t>(base + j + 1u);
+                if (n < 4u) {
+                    prev_.push_back(0u);
+                    continue;
+                }
+                const uint32_t bucket = hash4(n) & mask;
+                prev_.push_back(heads_[bucket]);
+                heads_[bucket] = n;
+            }
+        } else {
+            for (auto t : prompt.subspan(keep)) append(t);
+        }
         return keep;
     }
 
     void append(int32_t token) {
-        entries_.push_back({token, 0});
-        const auto n = static_cast<uint32_t>(entries_.size());
+        tokens_.push_back(token);
+        prev_.push_back(0);
+        const auto n = static_cast<uint32_t>(tokens_.size());
         if (n < 4u) return;
         if (n > heads_.size() && heads_.size() < kMaxBuckets) {
             rehash(std::min(heads_.size() * 2u, kMaxBuckets));
             return;
         }
         auto& head = heads_[hash4(n) & static_cast<uint32_t>(heads_.size() - 1u)];
-        entries_.back().prev = head;
+        prev_.back() = head;
         head = n;
     }
 
     [[nodiscard]] HistoryMatch find(const ArbitratorConfig& cfg, uint32_t preferred = 0) const noexcept {
         HistoryMatch best{};
-        const auto n = static_cast<uint32_t>(entries_.size());
+        const auto n = static_cast<uint32_t>(tokens_.size());
         if (n < 5) return best;
         const uint32_t min_len = std::max(4u, cfg.min_match_len);
-        const int32_t last_tok = entries_[n - 1u].token;
+        const int32_t last_tok = tokens_[n - 1u];
         // Recheck the last verified continuation even if a repeated phrase
         // has pushed it out of the bounded chain. Prefer it on equal length.
         auto consider = [&](uint32_t end) {
-            if (entries_[end - 1u].token != last_tok) return;
+            if (tokens_[end - 1u] != last_tok) return;
             uint32_t len = 1u;
             const uint32_t lim = std::min(end, cfg.max_match_len);
             while (len < lim &&
-                   entries_[end - 1u - len].token == entries_[n - 1u - len].token) ++len;
+                   tokens_[end - 1u - len] == tokens_[n - 1u - len]) ++len;
             if (len < min_len || len < best.match_len) return;
             const uint32_t available = std::min({15u, cfg.max_copy_horizon, n - end});
             if (len > best.match_len) {
@@ -464,28 +491,28 @@ public:
                 // past the first conflicting or unobserved successor.
                 const uint32_t limit = std::min(best.common_len, available);
                 uint32_t shared = 0;
-                while (shared < limit && entries_[end + shared].token ==
-                       entries_[n - best.recency_dist + shared].token) ++shared;
+                while (shared < limit && tokens_[end + shared] ==
+                       tokens_[n - best.recency_dist + shared]) ++shared;
                 best.common_len = shared;
             }
         };
         if (preferred && preferred < n) consider(n - preferred);
-        uint32_t end = entries_.back().prev;
+        uint32_t end = prev_.back();
         // Identical boilerplate may hide a much longer match several hundred
         // records back. Cap traversal independent of the total context.
         constexpr unsigned kChainLimit = 512;
         for (unsigned hop = 0; end && hop < kChainLimit; ++hop) {
             consider(end);
             if (!best.common_len && best.match_len == cfg.max_match_len) break;
-            end = entries_[end - 1].prev;
+            end = prev_[end - 1u];
         }
         if (best.match_len == 0) return best;
         best.found = true;
         if (end) best.common_len = 0;
-        best.block[0] = entries_.back().token;
+        best.block[0] = tokens_.back();
         for (uint32_t i = 0; i < 15; ++i)
             best.block[i + 1] = i < best.avail_len
-                ? entries_[n - best.recency_dist + i].token : cfg.mask_token_id;
+                ? tokens_[n - best.recency_dist + i] : cfg.mask_token_id;
         return best;
     }
 };

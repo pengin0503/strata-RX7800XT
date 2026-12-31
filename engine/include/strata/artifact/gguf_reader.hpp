@@ -563,12 +563,9 @@ private:
         uint64_t align = 32;
         if (auto it = h.meta.find("general.alignment"); it != h.meta.end()) {
             const MetaValue* a = &it->second;
-            if (!meta_is_int_type(a->type)) throw std::runtime_error("GGUF: invalid general.alignment");
-            if (a->u != 0) {
-                if ((a->u & (a->u - 1)) != 0 || a->u > (1ULL << 30))
-                    throw std::runtime_error("GGUF: invalid general.alignment");
-                align = a->u;
-            }
+            if (!meta_is_int_type(a->type) || !a->u || (a->u & (a->u - 1)) != 0 || a->u > (1ULL << 30))
+                throw std::runtime_error("GGUF: invalid general.alignment");
+            align = a->u;
         }
         h.alignment = align;
         if (c.pos() > (std::numeric_limits<uint64_t>::max)() - (align - 1))

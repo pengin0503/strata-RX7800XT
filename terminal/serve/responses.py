@@ -303,8 +303,15 @@ def input_messages(req: dict) -> list[dict]:
             else:
                 content = _content(raw_content, f"input[{i}].content")
             if role == "assistant":
-                turn(content if isinstance(content, str) else "".join(
-                    p.get("text", "") for p in content if p.get("type") == "text"))
+                text = content if isinstance(content, str) else "".join(
+                    p.get("text", "") for p in content if p.get("type") == "text")
+                # Some adapters emit the commentary after the calls. Keep the
+                # results adjacent to their calls for name lookup and sorting.
+                if open_turn is not None and open_turn.get("tool_calls") and not thinking:
+                    if text:
+                        open_turn["content"] = f"{open_turn['content']}\n{text}" if open_turn["content"] else text
+                else:
+                    turn(text)
             else:
                 open_turn = None
                 thinking.clear()

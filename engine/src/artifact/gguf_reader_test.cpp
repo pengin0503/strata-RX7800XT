@@ -69,6 +69,27 @@ std::filesystem::path write_gguf(const std::vector<std::string>& names, bool hea
 
 int main() {
     std::printf("gguf_reader_test\n");
+    // An explicit zero is invalid. The default of 32 is for an absent key.
+    for (uint32_t alignment : {0u, 24u, 32u, 16384u}) {
+        std::vector<uint8_t> data;
+        put<uint32_t>(data, 0x46554747u);
+        put<uint32_t>(data, 3);
+        put<uint64_t>(data, 0);
+        put<uint64_t>(data, 1);
+        put_str(data, "general.alignment");
+        put<uint32_t>(data, static_cast<uint32_t>(strata::MetaType::U32));
+        put<uint32_t>(data, alignment);
+        const auto path = std::filesystem::temp_directory_path() / "strata_gguf_alignment_test.gguf";
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(data.data()), data.size());
+        const bool valid = alignment == 32 || alignment == 16384;
+        try {
+            strata::GgufFile file(path.string());
+            check(valid && file.alignment() == alignment, "honour power-of-two GGUF alignment");
+        } catch (const std::runtime_error& e) {
+            check(!valid && std::strstr(e.what(), "general.alignment"), "reject invalid GGUF alignment");
+        }
+        std::filesystem::remove(path);
+    }
     // Physical recognition must never imply legacy artifact/GPU admission.
     {
         const auto* q8k = strata::quant::gguf_wire_layout(15u);

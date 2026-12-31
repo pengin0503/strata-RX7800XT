@@ -46,6 +46,27 @@ FOUND = {"type": "tool_search_output", "call_id": "s1", "execution": "client", "
 
 # ------------------------------------------------------------------------------------------------ parsing
 class Parsing(unittest.TestCase):
+    def test_assistant_text_between_calls_and_outputs_keeps_the_tool_turn(self):
+        user = {"role": "user", "content": "調べて"}
+        calls = [{"type": "function_call", "call_id": name, "name": name, "arguments": "{}"}
+                 for name in ("read", "list")]
+        text = {"role": "assistant", "content": [{"type": "output_text", "text": "確認します。"}]}
+        results = [{"type": "function_call_output", "call_id": name, "output": name}
+                   for name in ("list", "read")]
+        before = input_messages({"input": [user, text, *calls, *results]})
+        after = input_messages({"input": [user, *calls, text, *results]})
+        self.assertEqual(after, before)
+        self.assertEqual([m["content"] for m in after[2:]], ["read", "list"])
+
+    def test_commentary_after_a_tool_result_begins_another_turn(self):
+        call = {"type": "function_call", "call_id": "c", "name": "read", "arguments": "{}"}
+        out = {"type": "function_call_output", "call_id": "c", "output": "file"}
+        msgs = input_messages({"input": [{"role": "user", "content": "go"}, call,
+                                         {"role": "assistant", "content": "one"},
+                                         {"role": "assistant", "content": "two"}, out,
+                                         {"role": "assistant", "content": "done"}]})
+        self.assertEqual([m["content"] for m in msgs], ["go", "one\ntwo", "file", "done"])
+
     def test_plain_replay_skips_tool_and_late_system_postpasses(self):
         req = {"instructions": "fixed", "input": [{"role": "user", "content": "a"}] * 512}
         with mock.patch.object(responses, "_order_tool_results", side_effect=AssertionError("no tools")), \

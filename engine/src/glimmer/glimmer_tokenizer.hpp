@@ -1164,6 +1164,40 @@ class GlimmerBpeTokenizer {
       out_ids.push_back(id);
       return true;
     }
+    const bool direct_pairs = byte_pair_ranks_.size() == 256u * 256u;
+    const auto append_unmerged = [&]() {
+      for (const unsigned char b : seg) {
+        const int32_t id = byte_ids_[b];
+        if (id < 0) return false;
+        out_ids.push_back(id);
+      }
+      return true;
+    };
+    const auto scan_initial_pairs = [&](auto&& push) {
+      // Roll the previous byte through the direct table; no linked-node
+      // construction is required to know the initial candidate set.
+      uint32_t prev = static_cast<unsigned char>(seg.front());
+      for (size_t i = 1; i < seg.size(); ++i) {
+        const uint32_t next = static_cast<unsigned char>(seg[i]);
+        const uint32_t rank = byte_pair_ranks_[(prev << 8U) | next];
+        if (rank != FlatMergeRanks::kNotFound) push(pack_pair(rank, static_cast<uint32_t>(i-1)));
+        prev = next;
+      }
+    };
+    // Exactly two bytes can merge at most once. Use the direct rank even
+    // on the default (non-stack) encoder and validate both byte IDs first.
+    if (direct_pairs && seg.size() == 2) {
+      const uint32_t a = static_cast<unsigned char>(seg[0]);
+      const uint32_t b = static_cast<unsigned char>(seg[1]);
+      if (byte_ids_[a] < 0 || byte_ids_[b] < 0) return false;
+      const uint32_t rank = byte_pair_ranks_[(a << 8U) | b];
+      if (rank != FlatMergeRanks::kNotFound) out_ids.push_back(rules_[rank].result);
+      else {
+        out_ids.push_back(byte_ids_[a]);
+        out_ids.push_back(byte_ids_[b]);
+      }
+      return true;
+    }
     constexpr size_t kShortNodes = 64;
     if (fast_encode && seg.size() <= kShortNodes) {
       // Stack-resident fast path for the short pieces produced by llama4
@@ -1176,19 +1210,6 @@ class GlimmerBpeTokenizer {
         local_nodes[i] = {id, i - 1, i + 1};
       }
       local_nodes[n - 1].next = -1;
-      if (n == 2) {
-        const size_t idx =
-            (static_cast<size_t>(static_cast<unsigned char>(seg[0])) << 8U) |
-            static_cast<size_t>(static_cast<unsigned char>(seg[1]));
-        const uint32_t rank = byte_pair_ranks_[idx];
-        if (rank != FlatMergeRanks::kNotFound) {
-          out_ids.push_back(rules_[rank].result);
-        } else {
-          out_ids.push_back(local_nodes[0].id);
-          out_ids.push_back(local_nodes[1].id);
-        }
-        return true;
-      }
       // Initially <= n-1 candidates. A successful pop can insert at most
       // two neighbors, for net +1, and there are at most n-1 successful
       // merges. Stale candidates may linger; max live candidates <= 2n-2.
@@ -1214,7 +1235,7 @@ class GlimmerBpeTokenizer {
           push_heap_key(pack_pair(rank, static_cast<uint32_t>(i)));
         }
       };
-      if (byte_pair_ranks_.size() == 256u * 256u) {
+      if (direct_pairs) {
         for (int32_t i = 0; i < n - 1; ++i) {
           const unsigned char b0 = static_cast<unsigned char>(seg[static_cast<size_t>(i)]);
           const unsigned char b1 = static_cast<unsigned char>(seg[static_cast<size_t>(i) + 1U]);
@@ -1259,6 +1280,14 @@ class GlimmerBpeTokenizer {
       for (int32_t i = 0; i >= 0; i = local_nodes[i].next) out_ids.push_back(local_nodes[i].id);
       return true;
     }
+    auto& heap = scratch.heap;
+    heap.clear();
+    if (direct_pairs) {
+      scan_initial_pairs([&](uint64_t key) { heap.push_back(key); });
+      // No adjacent merge exists, so no future merge is possible. Avoid
+      // the entire 12-byte-per-symbol linked-node allocation and writes.
+      if (heap.empty()) return append_unmerged();
+    }
     auto& nodes = scratch.nodes;
     nodes.clear();
     nodes.reserve(seg.size());
@@ -1272,23 +1301,13 @@ class GlimmerBpeTokenizer {
 
     // Packed (rank, left index) orders equal ranks left-to-right. Heapify
     // the initial candidates in one pass, then update only adjacent pairs.
-    auto& heap = scratch.heap;
-    heap.clear();
     const auto add_pair = [&](int32_t i) {
       if (i < 0 || nodes[i].next < 0) return;
       const auto key = pack_pair(nodes[i].id, nodes[nodes[i].next].id);
       const uint32_t rank = merge_ranks_.find(key);
       if (rank != FlatMergeRanks::kNotFound) heap.push_back(pack_pair(rank, i));
     };
-    if (byte_pair_ranks_.size() == 256u * 256u) {
-      for (int32_t i = 0; i < static_cast<int32_t>(nodes.size()) - 1; ++i) {
-        const size_t idx =
-            (static_cast<size_t>(static_cast<unsigned char>(seg[static_cast<size_t>(i)])) << 8U) |
-            static_cast<size_t>(static_cast<unsigned char>(seg[static_cast<size_t>(i) + 1U]));
-        const uint32_t rank = byte_pair_ranks_[idx];
-        if (rank != FlatMergeRanks::kNotFound) heap.push_back(pack_pair(rank, i));
-      }
-    } else {
+    if (!direct_pairs) {
       for (int32_t i = 0; i < static_cast<int32_t>(nodes.size()) - 1; ++i) add_pair(i);
     }
     constexpr std::greater<uint64_t> earlier{};

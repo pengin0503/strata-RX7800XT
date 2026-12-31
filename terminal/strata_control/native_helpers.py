@@ -24,6 +24,10 @@ import json
 import os
 import stat
 import subprocess
+import selectors
+import signal
+import sys
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -95,6 +99,63 @@ def parse(text: str) -> dict:
     return value
 
 
+def _bounded_linux_run(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
+    """Read at most the contract's output budget, not a whole untrusted pipe.
+
+    Both streams are drained fairly; stderr is counted but not retained. A
+    helper that hangs after writing or leaves pipe descriptors in a child
+    cannot extend the absolute deadline. Only this helper's new session is
+    terminated on failure.
+    """
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, start_new_session=True,
+                          bufsize=0) as proc:
+        output = bytearray()
+        stderr_bytes = 0
+        try:
+            with selectors.DefaultSelector() as selector:
+                for pipe in (proc.stdout, proc.stderr):
+                    os.set_blocking(pipe.fileno(), False)
+                    selector.register(pipe, selectors.EVENT_READ)
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise Unavailable("timeout")
+                    for key, _ in selector.select(remaining):
+                        pipe = key.fileobj
+                        is_stdout = pipe is proc.stdout
+                        used = len(output) if is_stdout else stderr_bytes
+                        try:
+                            chunk = os.read(pipe.fileno(), min(65536, MAX_OUTPUT - used + 1))
+                        except BlockingIOError:
+                            continue
+                        if not chunk:
+                            selector.unregister(pipe)
+                            pipe.close()
+                            continue
+                        if len(chunk) > MAX_OUTPUT - used:
+                            raise Unavailable("output_too_large")
+                        if is_stdout:
+                            output.extend(chunk)
+                        else:
+                            stderr_bytes += len(chunk)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Unavailable("timeout")
+            returncode = proc.wait(timeout=remaining)
+            return subprocess.CompletedProcess(argv, returncode, bytes(output), b"")
+        except BaseException:
+            # Do not call communicate(): it would collect remaining output
+            # without a bound and can hang on descendants holding the pipe.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise
+
+
 def call(name: str, command: str, args: list[str], *, validate: Callable[[object], bool], timeout: float | None = None,
          environ=None) -> dict:
     """Run one helper command under the contract and return its validated `result` (see the module text for Unavailable / Rejected)."""
@@ -104,8 +165,11 @@ def call(name: str, command: str, args: list[str], *, validate: Callable[[object
     argv = [str(exe), "--strata-protocol", str(PROTOCOL), command, *map(str, args)]
     timeout = DEFAULT_TIMEOUT if timeout is None else timeout
     try:
-        done = subprocess.run(argv, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if sys.platform == "linux":
+            done = _bounded_linux_run(argv, timeout)
+        else:
+            done = subprocess.run(argv, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired:
         raise Unavailable("timeout") from None
     except OSError:
@@ -114,9 +178,9 @@ def call(name: str, command: str, args: list[str], *, validate: Callable[[object
         raise Unavailable("output_too_large")
     try:
         answer = parse(done.stdout.decode("utf-8"))
-    except (UnicodeError, ValueError):
+    except (UnicodeError, ValueError, RecursionError):
         raise Unavailable("bad_output") from None
-    if answer.get("protocol") != PROTOCOL or type(answer.get("ok")) is not bool:
+    if type(answer.get("protocol")) is not int or answer["protocol"] != PROTOCOL or type(answer.get("ok")) is not bool:
         raise Unavailable("protocol_mismatch")
     if answer["ok"]:
         if done.returncode != 0 or set(answer) != {"protocol", "ok", "result"} or not validate(answer["result"]):

@@ -370,11 +370,19 @@ class QuantEngineBridgeRegistry {
          direct->second.activation_format != contract.activation_format)) return false;
     if (aliases_.find(contract.codec_id) != aliases_.end()) return false;
     if (contract.gguf_type_id != StrataGgufTypeId::kNone) {
-      const auto* physical = ggml_block_layout(static_cast<uint32_t>(contract.gguf_type_id));
+      const auto* physical = strata::quant::gguf_wire_layout(static_cast<uint32_t>(contract.gguf_type_id));
       if (physical && (physical->elements != contract.block_size ||
                        physical->bytes != contract.bytes_per_block)) return false;
       const auto* existing = find_by_gguf_type(contract.gguf_type_id);
       if (existing && existing->codec_id != contract.codec_id) return false;
+    }
+    if (contract.sk_code_id != StrataSkCodeId::kNone) {
+      const auto* existing = find_by_sk_code(contract.sk_code_id);
+      if (existing && existing->codec_id != contract.codec_id) return false;
+    }
+    if (const auto* already = dot_registry_.find(contract.codec_id)) {
+      if (already->block_size != contract.block_size ||
+          already->bytes_per_block != contract.bytes_per_block) return false;
     }
     if (contract.alignment_bytes == 0U) {
       contract.alignment_bytes = kStrataCacheLineBytes;
@@ -424,6 +432,8 @@ class QuantEngineBridgeRegistry {
     if (alias_name.empty() || canonical_codec_id.empty()) return false;
     if (contracts_.find(canonical_codec_id) == contracts_.end()) return false;
     if (contracts_.find(alias_name) != contracts_.end()) return alias_name == canonical_codec_id;
+    if (const auto existing = aliases_.find(alias_name); existing != aliases_.end())
+      return existing->second == canonical_codec_id;
     aliases_[std::move(alias_name)] = std::move(canonical_codec_id);
     return true;
   }
@@ -432,10 +442,19 @@ class QuantEngineBridgeRegistry {
     return std::string(resolve_canonical_view(codec_id));
   }
 
+  // A planning/metadata contract alone is not executable. Mutable raw
+  // registrations must agree with the contract's physical byte geometry.
+  // Borrowed entry is valid for synchronous execution before registration
+  // changes; callers must not mutate registries during execution.
+  const DotKernelEntry* executable_entry(const QuantEngineContract& c) const {
+    const auto* entry = dot_registry_.find(c.codec_id);
+    if (!entry || !entry->dot_row || entry->block_size != c.block_size ||
+        entry->bytes_per_block != c.bytes_per_block) return nullptr;
+    return entry;
+  }
   bool has_executable_kernel(std::string_view codec_id) const {
     const QuantEngineContract* c = find_contract(codec_id);
-    if (!c) return false;
-    return dot_registry_.has_kernel(c->codec_id);
+    return c && executable_entry(*c);
   }
 
   // Verifies block-size & cache-line alignment parity against `QuantCodecRegistry`.
@@ -747,11 +766,9 @@ class Zen5QuantBridgeExecutor {
                   uint32_t k) {
     const QuantEngineContract* c = bridge.find_contract(codec_id);
     if (!c) return false;
-    const uint64_t stride = (row_stride_bytes_override != 0ULL)
-                                ? row_stride_bytes_override
-                                : strata_ceil_row_bytes(*c, k);
-    return executor_.gemv_tiled(bridge.dot_registry(), c->codec_id, matrix_weights, stride,
-                                act, out, rows, k);
+    const auto* entry = bridge.executable_entry(*c);
+    return executor_.gemv_tiled_resolved(entry, matrix_weights, row_stride_bytes_override,
+                                         act, out, rows, k);
   }
 
   // Delegates bottleneck cold-expert FFN (latent -> hidden -> latent) with fixed reduction order.
@@ -767,8 +784,10 @@ class Zen5QuantBridgeExecutor {
                                    bool zero_init_output = true) {
     const QuantEngineContract* c = bridge.find_contract(codec_id);
     if (!c) return false;
-    return executor_.execute_cold_experts_latent(
-        bridge.dot_registry(), c->codec_id, picks, num_picks, expert_weights_table,
+    const auto* entry = num_picks ? bridge.executable_entry(*c) : nullptr;
+    if (num_picks && !entry) return false;
+    return executor_.execute_cold_experts_latent_resolved(
+        entry, picks, num_picks, expert_weights_table,
         num_experts_in_table, x_latent, y_latent_accum, dims, zero_init_output);
   }
 
@@ -787,8 +806,10 @@ class Zen5QuantBridgeExecutor {
                                  const FullMoeColdExpertDims& dims = FullMoeColdExpertDims{}) {
     const QuantEngineContract* c = bridge.find_contract(codec_id);
     if (!c) return false;
-    return executor_.execute_cold_experts_full(
-        bridge.dot_registry(), c->codec_id, proj_weights, picks, num_picks,
+    const auto* entry = num_picks ? bridge.executable_entry(*c) : nullptr;
+    if (num_picks && !entry) return false;
+    return executor_.execute_cold_experts_full_resolved(
+        entry, proj_weights, picks, num_picks,
         expert_weights_table, num_experts_in_table, x_model, y_model_out, dims);
   }
 

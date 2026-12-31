@@ -17,13 +17,29 @@ namespace strata::kfd::cuda_ffn {
 [[nodiscard]] constexpr bool ampere_fuse_q6_gu(bool enabled,uint32_t gate,uint32_t up) noexcept {
     return enabled && (gate==kGgmlQ6K || up==kGgmlQ6K) &&
            ffn_quant::format(gate).uses_fp16() && ffn_quant::format(up).uses_fp16() &&
-           gate!=kGgmlQ8_0 && up!=kGgmlQ8_0;
+           gate!=kGgmlQ8_0 && up!=kGgmlQ8_0 &&
+           gate!=kGgmlQ4_0 && up!=kGgmlQ4_0;
+}
+// Physical block32 weights all use the identical FP16 input/staging
+// contract and can share one fused gate/up activation tile.
+[[nodiscard]] constexpr bool ampere_block32_type(uint32_t qt) noexcept {
+    return qt==kGgmlQ8_0 || qt==kGgmlQ4_0;
+}
+[[nodiscard]] constexpr bool ampere_block32_pair(uint32_t gate,uint32_t up) noexcept {
+    return ampere_block32_type(gate)&&ampere_block32_type(up);
+}
+[[nodiscard]] constexpr bool ampere_block32_m1_share_eligible(int m,uint32_t gate,uint32_t up) noexcept {
+    return m==1&&ampere_block32_pair(gate,up);
+}
+[[nodiscard]] constexpr bool ampere_block32_mma_share_eligible(int m,uint32_t gate,uint32_t up) noexcept {
+    // MT1 already has virtually all activation fragment loads CSE-ed by ptxas.
+    return m>16&&m<=32&&ampere_block32_pair(gate,up);
 }
 // The same admission is used by dispatch, startup allocation and preflight.
 // M=1 is the least capable row shape; if it fuses, all supported M fuse.
 [[nodiscard]] constexpr bool ampere_needs_generic_gu(bool mixed_m1, int rows,
                                                        uint32_t gate, uint32_t up, bool q6_fuse=false) noexcept {
-    if(ampere_fuse_q6_gu(q6_fuse,gate,up) || (gate==kGgmlQ8_0 && up==kGgmlQ8_0))return false;
+    if(ampere_fuse_q6_gu(q6_fuse,gate,up) || ampere_block32_pair(gate,up))return false;
     const auto g = ffn_quant::format(gate), u = ffn_quant::format(up);
     return !((g.uses_i8() && u.uses_i8()) ||
              (g.family == ffn_quant::Family::q45 && u.family == ffn_quant::Family::q45 &&
@@ -39,7 +55,8 @@ namespace strata::kfd::cuda_ffn {
 // output DMA/fence completes. Counts are independent of row/condition counts.
 struct AmpereExecutionReceipt {
     bool active{};
-    uint64_t mixed_selected{},mixed_eligible{},cp_selected{},cp_eligible{},q6_selected{},q6_eligible{},row_selected{},row_eligible{},graph_selected{},graph_eligible{},tail_selected{},tail_eligible{};
+    uint64_t mixed_selected{},mixed_eligible{},cp_selected{},cp_eligible{},q6_selected{},q6_eligible{},row_selected{},row_eligible{},graph_selected{},graph_eligible{},tail_selected{},tail_eligible{},
+        block32_m1_selected{},block32_m1_eligible{},block32_mma_selected{},block32_mma_eligible{};
     constexpr explicit AmpereExecutionReceipt(bool enabled=false) noexcept:active(enabled){}
     constexpr void note_mixed(bool eligible,bool selected) noexcept {
         if(active && eligible){++mixed_eligible;if(selected)++mixed_selected;}
@@ -59,13 +76,21 @@ struct AmpereExecutionReceipt {
     constexpr void note_tail(bool eligible,bool selected) noexcept {
         if(active && eligible){++tail_eligible;if(selected)++tail_selected;}
     }
+    constexpr void note_block32_m1(bool eligible,bool selected) noexcept {
+        if(active&&eligible){++block32_m1_eligible;if(selected)++block32_m1_selected;}
+    }
+    constexpr void note_block32_mma(bool eligible,bool selected) noexcept {
+        if(active&&eligible){++block32_mma_eligible;if(selected)++block32_mma_selected;}
+    }
     constexpr void add_if_complete(const AmpereExecutionReceipt& r,bool completed) noexcept {
         if(active && r.active && completed){mixed_selected+=r.mixed_selected;mixed_eligible+=r.mixed_eligible;
             cp_selected+=r.cp_selected;cp_eligible+=r.cp_eligible;
             q6_selected+=r.q6_selected;q6_eligible+=r.q6_eligible;
             row_selected+=r.row_selected;row_eligible+=r.row_eligible;
             graph_selected+=r.graph_selected;graph_eligible+=r.graph_eligible;
-            tail_selected+=r.tail_selected;tail_eligible+=r.tail_eligible;}
+            tail_selected+=r.tail_selected;tail_eligible+=r.tail_eligible;
+            block32_m1_selected+=r.block32_m1_selected;block32_m1_eligible+=r.block32_m1_eligible;
+            block32_mma_selected+=r.block32_mma_selected;block32_mma_eligible+=r.block32_mma_eligible;}
     }
 };
 #if defined(__CUDACC__)
@@ -86,30 +111,52 @@ struct AmperePingPong {
     STRATA_AMPERE_HD constexpr AmperePingPong(int k, int blocks) noexcept
         : current(k&1), next(current^1), has_next(k+1<blocks) {}
 };
-// One physical Q8_0 block = 2-byte FP16 scale and 32 signed bytes.
-// Eight output rows x eight K-subblocks, no padding or promoted weight.
-// Per-subblock [16 B scales][128 B half16 lane words][128 B half16 lane words].
-// Lane words pack two adjacent values at k4*2 and k4*2+8 in MMA B order.
-struct Q8Tile8 {
-    static constexpr int physical_bytes=34,subblock_bytes=8*physical_bytes,
+struct Block32Fragment {
+    STRATA_AMPERE_HD static constexpr int column(int sub,int half,int k4,int i) noexcept {
+        return sub*32+half*16+k4*2+(i>=2?8:0)+(i&1);
+    }
+    STRATA_AMPERE_HD static constexpr int c8(int sub,int half) noexcept {return sub*4+half*2;}
+};
+// Common 32-element wire tile: exact byte size, 8 output rows and
+// 8 physical K subblocks. 16 B of per-subblock scales precede codes.
+template<int PhysicalBytes>
+struct Block32Tile8Base {
+    static constexpr int physical_bytes=PhysicalBytes,subblock_bytes=8*physical_bytes,
         tile_bytes=8*subblock_bytes;
-    static_assert(tile_bytes==2176 && tile_bytes%16==0);
+    static_assert(tile_bytes%16==0);
     STRATA_AMPERE_HD static constexpr size_t raw_offset(int row,int nb,int kb,int s) noexcept {
         return (static_cast<size_t>(row)*nb*8+kb*8+s)*physical_bytes;
     }
     STRATA_AMPERE_HD static constexpr int scale_offset(int s,int row) noexcept {
         return s*subblock_bytes+2*row;
     }
+    STRATA_AMPERE_HD static constexpr bool finite_scale(uint16_t x) noexcept {
+        return (x&0x7c00u)!=0x7c00u;
+    }
+    STRATA_AMPERE_HD static constexpr int code_index(int k4,int i) noexcept {
+        return k4*2+(i>=2?8:0)+(i&1);
+    }
+};
+// Q8: one lane word for each half16, containing four signed bytes.
+struct Q8Tile8:Block32Tile8Base<34> {
     STRATA_AMPERE_HD static constexpr int word_offset(int s,int half,int lane) noexcept {
         return s*subblock_bytes+16+half*128+lane*4;
     }
     STRATA_AMPERE_HD static constexpr int code_index(int half,int k4,int i) noexcept {
-        return half*16+k4*2+(i>=2?8:0)+(i&1);
-    }
-    STRATA_AMPERE_HD static constexpr bool finite_scale(uint16_t x) noexcept {
-        return (x&0x7c00u)!=0x7c00u;
+        return half*16+Block32Tile8Base::code_index(k4,i);
     }
 };
-static_assert(raw_block_bytes(kGgmlQ8_0)*8==Q8Tile8::tile_bytes);
+// Q4: one lane word includes both half16 sets via low/high nibbles.
+// Four raw bytes retain canonical Q4_0 nibble order, no expansion.
+struct Q4Tile8:Block32Tile8Base<18> {
+    STRATA_AMPERE_HD static constexpr int word_offset(int s,int lane) noexcept {
+        return s*subblock_bytes+16+lane*4;
+    }
+    STRATA_AMPERE_HD static constexpr int signed_code(uint32_t word,int half,int i) noexcept {
+        return int((word>>(i*8+half*4))&15u)-8;
+    }
+};
+static_assert(Q8Tile8::tile_bytes==2176 && raw_block_bytes(kGgmlQ8_0)*8==Q8Tile8::tile_bytes);
+static_assert(Q4Tile8::tile_bytes==1152 && raw_block_bytes(kGgmlQ4_0)*8==Q4Tile8::tile_bytes);
 #undef STRATA_AMPERE_HD
 } // namespace strata::kfd::cuda_ffn

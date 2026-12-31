@@ -68,6 +68,61 @@ class Reuse(unittest.TestCase):
                 self.assertTrue(third["executed_this_run"])
                 self.assertEqual(run.call_count,2)
 
+    def test_overlapping_exact_shapes_reuse_cases_and_batch_only_misses(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            exe=root/"native_dense_parity";exe.write_bytes(b"v2")
+            dep=root/"driver";dep.write_bytes(b"first")
+            fmt="Q4_1"
+            def reply(argv, **kwargs):
+                shape_args=argv[2:]
+                rows=[]
+                for arg in shape_args:
+                    k,n=map(int,arg.removeprefix("--shape=").split("x"))
+                    seed=plan.dense_case_seed(3,k,n)
+                    rows.append(f"{fmt} n_in {k} n_out {n} example ok")
+                    rows.append(f"[STRATA FIXTURE] dense-v2 format={fmt} k={k} n={n} seed={seed}")
+                rows.append(f"native_dense_parity: {len(shape_args)} cases, 0 failures")
+                return subprocess.CompletedProcess(argv,0,stdout="\n".join(rows)+"\n",stderr="")
+            with patch("tools.strata_mixed_native_config.gpu_pair",return_value=("AMD","NV","BDF")), \
+                 patch("tools.kfd_placement_screen.zero_swap_used",return_value=True), \
+                 patch("tools.kfd_unified_bench.read_pswp",return_value={"pswpin":0,"pswpout":0}), \
+                 patch.object(plan,"validate_backend"), patch.object(c,"boot_identity",return_value="boot"), \
+                 patch.object(c,"linked_dependencies",return_value=[dep]), \
+                 patch.object(plan.subprocess,"run",side_effect=reply) as run:
+                def execute(shapes):
+                    step=dict(argv=[str(exe),"--only="+fmt,*["--shape="+s for s in shapes]],env={})
+                    data=dict(fixture_commands=[step])
+                    self.assertEqual(plan.execute_steps(data,root,"hip","AMD","NV",60,root/"cache"),0)
+                    return data["results"]
+                first=execute(["1024x64","1024x65"])
+                self.assertEqual(run.call_count,1)
+                self.assertTrue(first[0]["executed_this_run"])
+                second=execute(["1024x65","1024x66","1024x64"])
+                self.assertEqual(run.call_count,2)
+                self.assertEqual(run.call_args.args[0][2:],["--shape=1024x66"])
+                self.assertEqual(sum(r["executed_this_run"] is False for r in second),2)
+                self.assertEqual(len(second),3)
+                third=execute(["1024x66","1024x65"])
+                self.assertEqual(run.call_count,2)
+                self.assertEqual(len(third),2)
+                self.assertTrue(all(r["wall_s"] is None for r in third))
+                dep.write_bytes(b"changed")
+                fourth=execute(["1024x65","1024x66"])
+                self.assertEqual(run.call_count,3)
+                self.assertEqual(len(fourth),1)
+                self.assertTrue(fourth[0]["executed_this_run"])
+
+    def test_case_receipt_requires_v2_stable_seed_and_complete_batch(self):
+        fmt="Q4_1";k,n=1024,65;seed=plan.dense_case_seed(3,k,n)
+        log=f"{fmt} n_in {k} n_out {n} example ok\n[STRATA FIXTURE] dense-v2 format={fmt} k={k} n={n} seed={seed}\nnative_dense_parity: 1 cases, 0 failures\n"
+        self.assertEqual(plan.dense_case_receipts(fmt,log),{(k,n)})
+        self.assertIsNone(plan.dense_case_receipts(fmt,log.replace(f"seed={seed}",f"seed={seed+1}")))
+        self.assertIsNone(plan.dense_case_receipts(fmt,log.replace("1 cases","2 cases")))
+        self.assertIsNone(plan.dense_case_receipts(fmt,log.splitlines()[0]+"\nnative_dense_parity: 1 cases, 0 failures\n"))
+        self.assertIsNone(plan.dense_case_receipts(fmt,log+log))
+        self.assertIsNone(plan.dense_case_receipts(fmt,log.replace("example ok","example FAIL")))
+
     def test_unknown_loader_inventory_does_not_reuse(self):
         exe=Path("/build/native_dense_parity")
         with patch.object(c.subprocess,"run",return_value=subprocess.CompletedProcess([],0,stdout="libgpu.so => not found\n",stderr="")):

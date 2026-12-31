@@ -11,6 +11,12 @@
 #include <limits>
 
 #include "strata/quant/dequant.hpp"
+#include "strata/quant/isa.hpp"
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#include <immintrin.h>
+#define STRATA_PREPARED_HALF_X86 1
+#endif
 
 namespace strata::quant {
 namespace {
@@ -702,6 +708,178 @@ void expand_bf16_row(const void* src, float* dst, int64_t n) {
     }
 }
 
+#if defined(STRATA_PREPARED_HALF_X86)
+
+__attribute__((target("avx2")))
+void expand_bf16_row_avx2(const void* src, float* dst, int64_t n) {
+    const auto* bytes = static_cast<const uint8_t*>(src);
+    int64_t i = 0;
+    for (; i <= n - 8; i += 8) {
+        const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bytes + 2*static_cast<size_t>(i)));
+        const __m256i bits = _mm256_slli_epi32(_mm256_cvtepu16_epi32(h),16);
+        _mm256_storeu_ps(dst+i,_mm256_castsi256_ps(bits));
+    }
+    expand_bf16_row(bytes+2*static_cast<size_t>(i),dst+i,n-i);
+}
+
+// Preserve the existing half conversion policy, including signaling NaN
+// and FP exception behavior. F16C conversion is exact for all finite
+// binary16 values; blocks containing non-finite data use the scalar oracle.
+template<bool PreserveNaN>
+__attribute__((target("avx2,f16c")))
+void expand_f16_row_avx2(const void* src, float* dst, int64_t n) {
+    const auto* bytes = static_cast<const uint8_t*>(src);
+    const __m128i exp = _mm_set1_epi16(0x7c00);
+    int64_t i = 0;
+    for (; i <= n - 8; i += 8) {
+        const auto* in = bytes+2*static_cast<size_t>(i);
+        const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(h,exp),exp))) [[unlikely]] {
+            expand_f16_row<PreserveNaN>(in,dst+i,8);
+        } else {
+            _mm256_storeu_ps(dst+i,_mm256_cvtph_ps(h));
+        }
+    }
+    expand_f16_row<PreserveNaN>(bytes+2*static_cast<size_t>(i),dst+i,n-i);
+}
+
+
+// Reusable packed-byte conversion primitives. Widen codes to signed int32,
+// convert exactly to FP32, then multiply by the existing wire scale.
+// No changed accumulation or activation quantization.
+__attribute__((target("avx2")))
+inline void store_scaled8(__m128i codes, __m256 scale, float* dst) {
+    _mm256_storeu_ps(dst, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(codes)),scale));
+}
+__attribute__((target("avx2")))
+inline void store_scaled16(__m128i codes, __m256 scale, float* dst) {
+    store_scaled8(codes,scale,dst);
+    store_scaled8(_mm_srli_si128(codes,8),scale,dst+8);
+}
+__attribute__((target("avx2")))
+inline void store_nibble16(__m128i packed, __m128i lut, float scale, float* dst) {
+    const __m128i mask = _mm_set1_epi8(15);
+    const __m256 d = _mm256_set1_ps(scale);
+    store_scaled16(_mm_shuffle_epi8(lut,_mm_and_si128(packed,mask)),d,dst);
+    store_scaled16(_mm_shuffle_epi8(lut,_mm_and_si128(_mm_srli_epi16(packed,4),mask)),d,dst+16);
+}
+__attribute__((target("avx2")))
+inline void store_nibble8(__m128i packed, __m128i lut, float scale, float* dst) {
+    const __m128i mask = _mm_set1_epi8(15);
+    const __m256 d = _mm256_set1_ps(scale);
+    store_scaled8(_mm_shuffle_epi8(lut,_mm_and_si128(packed,mask)),d,dst);
+    store_scaled8(_mm_shuffle_epi8(lut,_mm_and_si128(_mm_srli_epi16(packed,4),mask)),d,dst+8);
+}
+inline uint16_t load_half_bits(const uint8_t* src) {
+    uint16_t h;
+    std::memcpy(&h,src,sizeof(h));
+    return h;
+}
+inline bool nonfinite_half(uint16_t h) noexcept { return (h & 0x7c00u) == 0x7c00u; }
+
+__attribute__((target("avx2")))
+void dequant_prepared_iq4_nl_avx2(const void* src, float* dst, int64_t n) {
+    using Block = block_iq4_nl;
+    static_assert(sizeof(Block)==18 && offsetof(Block,qs)==2);
+    const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_iq4nl));
+    const auto* raw = static_cast<const uint8_t*>(src);
+    for (int64_t i=0; i<n; i+=32, raw+=sizeof(Block)) {
+        const uint16_t h = load_half_bits(raw);
+        if (nonfinite_half(h)) [[unlikely]] {
+            Block local;
+            std::memcpy(&local,raw,sizeof(local));
+            dequant_iq4_nl(&local,dst+i,32);
+            continue;
+        }
+        store_nibble16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(raw+offsetof(Block,qs))),
+                       lut,fp16_to_fp32(h),dst+i);
+    }
+}
+__attribute__((target("avx2")))
+void dequant_prepared_mxfp4_avx2(const void* src, float* dst, int64_t n) {
+    const auto* raw = static_cast<const uint8_t*>(src);
+    const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4));
+    for (int64_t i=0; i<n; i+=QK_MXFP4,raw+=sizeof(block_mxfp4)) {
+        store_nibble16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(raw+offsetof(block_mxfp4,qs))),
+                       lut,e8m0_to_fp32_half(raw[offsetof(block_mxfp4,e)]),dst+i);
+    }
+}
+__attribute__((target("avx2")))
+void dequant_prepared_nvfp4_avx2(const void* src, float* dst, int64_t n) {
+    const auto* raw = static_cast<const uint8_t*>(src);
+    const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4));
+    for (int64_t i=0; i<n; i+=QK_NVFP4,raw+=sizeof(block_nvfp4)) {
+        for (int sub=0; sub<QK_NVFP4/QK_NVFP4_SUB; ++sub) {
+            const auto* q = raw + offsetof(block_nvfp4,qs) + sub*(QK_NVFP4_SUB/2);
+            const auto scale = ue4m3_to_fp32(raw[offsetof(block_nvfp4,d)+sub]);
+            store_nibble8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(q)),lut,scale,dst+i+sub*QK_NVFP4_SUB);
+        }
+    }
+}
+__attribute__((target("avx2")))
+void dequant_prepared_iq4_xs_avx2(const void* src, float* dst, int64_t n) {
+    const auto* raw = static_cast<const uint8_t*>(src);
+    const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_iq4nl));
+    for (int64_t i=0; i<n; i+=QK_K,raw+=sizeof(block_iq4_xs)) {
+        const uint16_t h = load_half_bits(raw+offsetof(block_iq4_xs,d));
+        if (nonfinite_half(h)) [[unlikely]] {
+            block_iq4_xs local;
+            std::memcpy(&local,raw,sizeof(local));
+            dequant_iq4_xs(&local,dst+i,QK_K);
+            continue;
+        }
+        const float d = fp16_to_fp32(h);
+        const uint16_t scales_h = load_half_bits(raw+offsetof(block_iq4_xs,scales_h));
+        const auto* scales_l = raw+offsetof(block_iq4_xs,scales_l);
+        const auto* q = raw+offsetof(block_iq4_xs,qs);
+        for (int sub=0;sub<QK_K/32;++sub) {
+            const int ls = ((scales_l[sub/2] >> (4*(sub%2))) & 15) |
+                           (((scales_h >> (2*sub)) & 3) << 4);
+            store_nibble16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q+sub*16)),
+                           lut,d*(ls-32),dst+i+sub*32);
+        }
+    }
+}
+__attribute__((target("avx2")))
+void dequant_prepared_q2_0_avx2(const void* src, float* dst, int64_t n) {
+    const auto* raw = static_cast<const uint8_t*>(src);
+    const __m128i mask = _mm_set1_epi8(3), one = _mm_set1_epi8(1);
+    for (int64_t i=0; i<n; i+=QK2_0,raw+=sizeof(block_q2_0)) {
+        const uint16_t h = load_half_bits(raw);
+        if (nonfinite_half(h)) [[unlikely]] {
+            block_q2_0 local;
+            std::memcpy(&local,raw,sizeof(local));
+            dequant_q2_0(&local,dst+i,QK2_0);
+            continue;
+        }
+        const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(raw+offsetof(block_q2_0,qs)));
+        const __m128i a = _mm_sub_epi8(_mm_and_si128(q,mask),one);
+        const __m128i b = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q,2),mask),one);
+        const __m128i c = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q,4),mask),one);
+        const __m128i d = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q,6),mask),one);
+        const __m128i ab_lo = _mm_unpacklo_epi8(a,b), ab_hi = _mm_unpackhi_epi8(a,b);
+        const __m128i cd_lo = _mm_unpacklo_epi8(c,d), cd_hi = _mm_unpackhi_epi8(c,d);
+        const __m256 scale = _mm256_set1_ps(fp16_to_fp32(h));
+        store_scaled16(_mm_unpacklo_epi16(ab_lo,cd_lo),scale,dst+i);
+        store_scaled16(_mm_unpackhi_epi16(ab_lo,cd_lo),scale,dst+i+16);
+        store_scaled16(_mm_unpacklo_epi16(ab_hi,cd_hi),scale,dst+i+32);
+        store_scaled16(_mm_unpackhi_epi16(ab_hi,cd_hi),scale,dst+i+48);
+    }
+}
+DequantFn prepared_quant_avx2(Type type) noexcept {
+    switch(type) {
+    // Q8_0 / Q4_0's existing scalar loops are already efficiently
+    // auto-vectorized, and explicit variants did not improve measured time.
+    case Type::IQ4_NL: return dequant_prepared_iq4_nl_avx2;
+    case Type::MXFP4: return dequant_prepared_mxfp4_avx2;
+    case Type::NVFP4: return dequant_prepared_nvfp4_avx2;
+    case Type::IQ4_XS: return dequant_prepared_iq4_xs_avx2;
+    case Type::Q2_0: return dequant_prepared_q2_0_avx2;
+    default: return nullptr;
+    }
+}
+#endif
+
 }  // namespace
 
 bool can_dequant(Type t) noexcept {
@@ -734,6 +912,23 @@ PreparedF32RowDecoder prepare_f32_row_decoder(Type type, int64_t elements, HalfN
     else if (type == Type::BF16) fn = expand_bf16_row;
     else if (type == Type::F16) fn = half_nan == HalfNanPolicy::PreservePayload
                                       ? expand_f16_row<true> : expand_f16_row<false>;
+#if defined(STRATA_PREPARED_HALF_X86)
+    if (elements >= 8 && (type == Type::F16 || type == Type::BF16)) {
+        // Select once at plan construction, not per row. The same CPU
+        // capability probe also obeys STRATA_FORCE_ISA for parity tests.
+        const auto& c = caps();
+        // AVX2/F16C already saturates much of the streaming memory
+        // bandwidth. A 512-bit variant was slower in the controlled CPU
+        // comparison; use the 256-bit path even on wider CPUs.
+        if (c.avx2) {
+            if (type == Type::BF16) fn = expand_bf16_row_avx2;
+            else fn = half_nan == HalfNanPolicy::PreservePayload
+                         ? expand_f16_row_avx2<true> : expand_f16_row_avx2<false>;
+        }
+    } else if (const auto vector_fn = prepared_quant_avx2(type); vector_fn && caps().avx2) {
+        fn = vector_fn;
+    }
+#endif
     if (!fn) return plan;
     plan.fn_ = fn;
     plan.row_bytes_ = rb;

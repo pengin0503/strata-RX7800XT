@@ -1,6 +1,6 @@
 // This is a metadata preflight, never proof of correct output, runtime support,
 // or speed. The compiled loader and the actual device still have the last word.
-export function glimmerProfileMismatch({m,arch,version,nativeRoles: roles}) {
+export function glimmerProfileMismatch({m,arch,version,nativeRoles: roles}, {experimentalWires=[]}={}) {
   if(version!==2 && version!==3)return 'This GGUF version has not been qualified for native inference.';
   const alignment=m['general.alignment']??32;
   if((alignment&(alignment-1))!==0)return 'This GGUF alignment requires external engine validation.';
@@ -34,9 +34,21 @@ export function glimmerProfileMismatch({m,arch,version,nativeRoles: roles}) {
   }
   const shapes={attn_q:[6656,4096],attn_k:[6656,256],attn_v:[6656,256],attn_gate:[6656,4096],
     attn_output:[4096,6656],ffn_gate:[6656,19968],ffn_up:[6656,19968],ffn_down:[19968,6656]};
+  const projectionTypes=[12,13,14,18,21,...experimentalWires.filter(w=>w===2||w===8)];
   for(let l=0;l<52;l++) for(const [role,shape] of Object.entries(shapes)){
     const name=`blk.${l}.${role}.weight`;
-    if(!match(name,[12,13,14,18,21],shape))return `Native projection shape/encoding mismatch: ${name}`;
+    if(!match(name,projectionTypes,shape))return `Native projection shape/encoding mismatch: ${name}`;
   }
   return null;
+}
+
+// Recognizing a graph with a new projection codec does not admit it to a
+// runtime. Callers must independently check the compiled capability receipt.
+export function experimentalGlimmerWires(model) {
+  if(glimmerProfileMismatch(model)===null||glimmerProfileMismatch(model,{experimentalWires:[2,8]})!==null)return [];
+  const found=new Set();
+  for(const [name,row] of model.nativeRoles) {
+    if(/^blk\.\d+\.(?:attn_(?:q|k|v|gate|output)|ffn_(?:gate|up|down))\.weight$/.test(name)&&[2,8].includes(row.type))found.add(row.type);
+  }
+  return [...found].sort((a,b)=>a-b);
 }

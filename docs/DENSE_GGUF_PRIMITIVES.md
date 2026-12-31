@@ -104,6 +104,15 @@ identity, executable digest, resolved linked-library digests and visible GPU
 driver-library candidates. A changed dependency, configuration or reboot
 forces a fresh execution. Unresolved loader inventory, instrumentation
 preloads and nonprivate cache directories cannot provide reusable evidence.
+Exact-dimension dense cases use a versioned, deterministic seed derived from
+wire ID, K and N, independent of their batch order. With the private receipt
+cache enabled, an earlier complete same-board synthetic batch can therefore
+satisfy overlapping cases from a later model: only missing dimensions
+launch the next batch. A failed, partial, legacy or mismatched-seed log
+cannot supply individual case evidence. The prior full batch's raw receipt
+is retained and each reused case reports its original receipt time and batch
+dimensions; no old timing is credited. The legacy fixed suite's seeds and
+whole-batch evidence are unchanged.
 A valid cache hit is labeled `executed_this_run=false`, preserves the prior
 receipt date and has no measured wall time; the report explicitly says current
 board execution was not complete. No model data, generation output, throughput,
@@ -136,3 +145,84 @@ A single-backend execution now needs only that device's UUID; the unrelated
 runtime/GPU probe is not required. Both-device mode still validates both
 physical cards, and the configured positive fixtures are kept separate.
 This is primitive-level evidence, not a mixed-GPU execution or a model pass.
+
+
+### Native KFD Q8/Q4 block32 projection intake (no ROCm runtime)
+
+The same read-only inventory can select the fixed native KFD model-free
+Q8_0 or Q4_0 Tile16 projection fixture when an actual rank-two tensor has K divisible
+by 256 and N divisible by 16. Unknown operators are not thereby identified.
+No model payload is read. Q4 is new capability admission rather than an OFF/ON comparison; its M16 and M32 are both new primitives. The fixture checks the M16 implementation,
+M32, actual repacked bytes, and an independent CPU reference for every existing M/S case (145,840
+comparisons at fixed K=1024, N=80). It is not a full-model speed comparison,
+quality qualification or evidence of exact real-model shape coverage.
+
+```sh
+cmake -S engine/src/kfd_native -B build-kfd-native -DCMAKE_BUILD_TYPE=Release -DSTRATA_BUILD_OFFLINE_HSACO=ON
+python3 tools/model_kernel_plan.py /path/new-model.gguf --backend kfd
+python3 tools/model_kernel_plan.py /path/new-model.gguf --backend kfd --execute --build-dir build-kfd-native --build-selected
+```
+
+One selected-format target builds the shared benchmark and exactly its required offline
+HSACO files (two for Q8, one for Q4). Both formats may share one incremental build; the full inference executable/all offline objects are not
+required. The runner refuses ambiguous KFD boards and requires the uniquely
+identified RX 7800 XT (60 CU, 16 GB), its actual GPU/render ID receipt and
+zero swap. Add `--reuse-receipts /path/private-fixture-receipts` to reuse a
+successful same-boot synthetic result only when the consumed code object set, binary,
+dependencies, device identity and execution environment still match. Prior
+receipts do not represent current GPU execution or timing.
+
+
+### Native RTX 3060 FFN intake
+
+The native CUDA worker has its own model-free FFN fixture, distinct from
+the generic CUDA dense projection tests. Intake groups actual complete
+dense/shared-expert gate, up, and down tensor triplets by shape and GGUF
+wire IDs, including mixed Q4_0/Q8_0 formats. It does not infer these
+operators from rank or filenames. The fixture reports exact tested
+quantization combinations and other combinations, but always uses a
+fixed synthetic H=512, FF=256, not real model shapes. A disabled upload
+rejection is new-capability admission, not a speed A/B baseline.
+
+```sh
+cmake -S engine/src/kfd_native -B build-native-cuda -DCMAKE_BUILD_TYPE=Release -DSTRATA_KFD_ENABLE_CUDA_SM86=ON
+python3 tools/model_kernel_plan.py /path/new-model.gguf --backend native-cuda
+python3 tools/model_kernel_plan.py /path/new-model.gguf --backend native-cuda --execute \
+  --build-dir build-native-cuda --build-selected --nvidia-uuid GPU-...
+```
+
+One target builds the shared native FFN fixture; when both quantization
+families are needed, their suites execute serially on the verified RTX 3060
+12 GB only. All M rows, input/output modes and graph cases must pass their
+existing numerical thresholds and the actual GPU UUID receipt. The same
+optional private same-boot synthetic receipt cache is bound to executable,
+driver dependencies, device UUID/BDF, arguments and environment. No model
+load, AMD runtime, throughput claim, or automatic promotion is involved.
+
+The SM86 fixture precomputes the CPU FFN reference for all 129 input rows
+once and checks each requested M against the identical result prefix.
+The input vectors and row-major scale tables also share that prefix.
+The optional `bench_cuda_q8_ffn_sm86 --host-only --reference-check` (add
+`--q4` for all three mixed-Q4 triplets) independently recomputes the old
+reference at every M and performs bitwise comparisons; it emits no GPU
+qualification receipt. The default GPU suite retains every existing mode
+and numerical threshold.
+
+
+For the optional block32 direct-A M1 implementation add
+`--kfd-m1-direct` to the KFD intake command (or `--m1-direct` to the
+standalone benchmark). This retains the complete baseline projection fixture
+and checks eight distinct M=1/S=1 activation rows through the same production
+selector, the actual direct kernel and completed fence. Both candidate and
+M16 reference outputs are poisoned first to reject stale or incomplete
+writes. All 640 outputs per selected format must match M16 bitwise and the
+CPU reference. The additional module is built and fingerprinted only in this
+mode; its prior receipt cannot satisfy the baseline fixture or vice versa.
+This is synthetic numerical evidence, not a claim of full-model flag adoption
+or speed.
+
+The guarded incremental build records the top-level CMakeLists digest.
+A new standalone fixture target therefore triggers one configure before
+a multi-target GNU Make invocation, instead of hitting a stale Makefile's
+"no rule to make target" on the first run; stable subsequent builds still
+skip explicit configure and retain CMake's own dependency checks.

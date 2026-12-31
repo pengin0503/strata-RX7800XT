@@ -233,6 +233,60 @@ float dot_row_ternary158_g64(const uint8_t* weights, const float* act, uint32_t 
   return sanitize_finite_f32(static_cast<float>(total));
 }
 
+void test_executable_registry_geometry_lifetime() {
+  // A mutable executable registry is not authority to redefine a wire.
+  ExpertDequantDotRegistry raw;
+  assert(!raw.register_kernel("Q8_0", &dot_row_ternary158_g64,32,1));
+  assert(raw.row_stride_bytes("Q8_0",32)==34);
+  assert(raw.register_kernel("TernaryOnce",&dot_row_ternary158_g64,64,20));
+  assert(!raw.register_kernel("TernaryOnce",&dot_row_ternary158_g64,32,8));
+  assert(!raw.register_kernel("broken",&dot_row_ternary158_g64,0,8));
+  std::string isa(64,'x');
+  assert(raw.register_kernel("OwnedIsa",&dot_row_ternary158_g64,64,20,nullptr,isa.c_str()));
+  std::fill(isa.begin(),isa.end(),'y');
+  assert(std::string_view(raw.find("OwnedIsa")->active_isa)==std::string(64,'x'));
+
+  QuantEngineBridgeRegistry bridge;
+  assert(!bridge.register_alias("Q4_K_M","Q8_0"));
+  QuantEngineContract duplicate = *bridge.find_contract("S4_K");
+  duplicate.codec_id="AnotherS4";
+  assert(!bridge.register_custom_codec(duplicate));
+  // A physical external wire ID is recognized even if Nemo's metadata
+  // subset does not currently expose it.
+  QuantEngineContract invalid_wire;
+  invalid_wire.codec_id="WrongTQ";
+  invalid_wire.gguf_type_id=static_cast<StrataGgufTypeId>(34);
+  invalid_wire.block_size=64;
+  invalid_wire.bytes_per_block=20;
+  assert(!bridge.register_custom_codec(invalid_wire));
+
+  QuantEngineContract pending;
+  pending.codec_id="PendingExact";
+  pending.block_size=64;
+  pending.bytes_per_block=20;
+  assert(bridge.register_custom_codec(pending));
+  // The raw registry may contain separately named experimental kernels.
+  // A same-name but incompatible one must not claim this contract's plan.
+  assert(bridge.dot_registry().register_kernel("PendingExact",&dot_row_ternary158_g64,64,8));
+  assert(!bridge.has_executable_kernel("PendingExact"));
+  std::vector<uint8_t> packed(20,0U);
+  std::vector<float> x(64,1.f), out(1,77.f);
+  Zen5QuantBridgeExecutor exec(1);
+  assert(!exec.gemv_tiled(bridge,"PendingExact",packed.data(),0,x.data(),out.data(),1,64));
+  assert(out[0]==77.f);
+  QuantEngineContract raw_first;
+  raw_first.codec_id="RawFirst"; raw_first.block_size=64; raw_first.bytes_per_block=20;
+  assert(bridge.dot_registry().register_kernel("RawFirst",&dot_row_ternary158_g64,64,8));
+  assert(!bridge.register_custom_codec(raw_first));
+  // Metadata-only known formats still allow the existing zero-pick
+  // no-op, without pretending they have an executable kernel.
+  assert(!bridge.has_executable_kernel("Q4_K"));
+  std::vector<float> latent(64,1.f),zero(64,44.f);
+  assert(exec.execute_cold_experts_latent(bridge,"Q4_K",nullptr,0,nullptr,0,
+                                          latent.data(),zero.data(),{64,64},true));
+  assert(std::all_of(zero.begin(),zero.end(),[](float v){return v==0.f;}));
+}
+
 void test_custom_future_codec_registration_and_determinism() {
   QuantEngineBridgeRegistry bridge;
 
@@ -760,6 +814,7 @@ void test_phase10_nta_stride_zero_l3_pollution() {
 int main() {
   test_gguf_and_sk_contract_parity();
   test_dispatch_plan_95b_dims();
+  test_executable_registry_geometry_lifetime();
   test_custom_future_codec_registration_and_determinism();
   test_full_95b_pipeline_bit_identical_1_vs_4_vs_8_threads();
   test_phase10_vbmi_vnni_parity();

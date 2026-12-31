@@ -14,6 +14,9 @@ history in Hy4's spelling (the prompt side is not touched).
 """
 from __future__ import annotations
 
+import io
+import re
+
 HYTK = ":opensource"
 THINK, THINK_END = f"<think{HYTK}>", f"</think{HYTK}>"
 CALLS, CALLS_END = f"<tool_calls{HYTK}>", f"</tool_calls{HYTK}>"
@@ -30,6 +33,7 @@ _TAGS = {
     "value": (VAL_END,),
     "args": (KEY, CALL_END),
 }
+_TAG_SEARCH = {state: re.compile("|".join(map(re.escape, tags))).search for state, tags in _TAGS.items()}
 _MAX_TAG = max(len(t) for ts in _TAGS.values() for t in ts)
 
 
@@ -40,7 +44,7 @@ class Hy4Dialect:
         self.state = "text"
         self.buf = ""
         self.name = ""
-        self.acc = ""
+        self._field = io.StringIO()
         self.key = ""
         self.opened = False
         self.calls = 0
@@ -51,39 +55,31 @@ class Hy4Dialect:
         self.calls += 1
         return f"<tool_call>\n<function={self.name.strip()}>\n"
 
-    def _split(self, tags):
-        """-> (index of the earliest complete tag or -1, that tag, index where a possible partial tag starts or -1)."""
-        best, which = -1, None
-        for t in tags:
-            i = self.buf.find(t)
-            if i >= 0 and (best < 0 or i < best):
-                best, which = i, t
-        if best >= 0:
-            return best, which, -1
-        start = max(0, len(self.buf) - _MAX_TAG + 1)
-        j = self.buf.find("<", start)
-        while j >= 0:
-            tail = self.buf[j:]
-            if any(t.startswith(tail) for t in tags):
-                return -1, None, j
-            j = self.buf.find("<", j + 1)
-        return -1, None, -1
-
-    # ------------------------------------------------------------------ the stream
     def feed(self, text: str = "", final: bool = False) -> str:
-        self.buf += text
+        if not final and not self.buf and "<" not in text and self.state in ("text", "value"):
+            return text
+        buf, self.buf = self.buf + text, ""
         out: list[str] = []
-        while True:
-            tags = _TAGS[self.state]
-            i, tag, hold = self._split(tags)
-            if tag is None:
-                end = len(self.buf) if (hold < 0 or final) else hold
-                chunk, self.buf = self.buf[:end], self.buf[end:]
-                self._text(chunk, out)
+        i = 0
+        while i < len(buf):
+            # Each state consumes one match and advances an offset; do not
+            # repeatedly copy/search the remainder of a batch of tool calls.
+            match = _TAG_SEARCH[self.state](buf, i)
+            if match is None:
+                end = len(buf)
+                if not final:
+                    k = buf.find("<", max(i, end - _MAX_TAG + 1))
+                    while k >= 0:
+                        tail = buf[k:]
+                        if any(t.startswith(tail) for t in _TAGS[self.state]):
+                            end, self.buf = k, tail
+                            break
+                        k = buf.find("<", k + 1)
+                self._text(buf[i:end], out)
                 break
-            chunk, self.buf = self.buf[:i], self.buf[i + len(tag):]
-            self._text(chunk, out)
-            self._tag(tag, out)
+            self._text(buf[i:match.start()], out)
+            self._tag(match.group(), out)
+            i = match.end()
         if final:
             out.append(self._finish())
         return "".join(out)
@@ -94,7 +90,7 @@ class Hy4Dialect:
         if self.state in ("text", "value"):
             out.append(chunk)
         elif self.state in ("name", "key"):
-            self.acc += chunk
+            self._field.write(chunk)
         # "afterkey" / "args": the whitespace between the tags is dropped
 
     def _tag(self, tag: str, out: list) -> None:
@@ -105,10 +101,10 @@ class Hy4Dialect:
             elif tag == THINK_END:
                 out.append("</think>")
             elif tag == CALL:
-                self.state, self.acc, self.name, self.opened = "name", "", "", False
+                self.state, self._field, self.name, self.opened = "name", io.StringIO(), "", False
             # the tool_calls wrapper has no counterpart in the Qwen form
         elif s == "name":
-            self.name, self.acc = self.acc, ""
+            self.name, self._field = self._field.getvalue(), io.StringIO()
             out.append(self._open())
             if tag == KEY:
                 self.state = "key"
@@ -116,7 +112,7 @@ class Hy4Dialect:
                 out.append("</function>\n</tool_call>")
                 self.state = "text"
         elif s == "key":
-            self.key, self.acc, self.state = self.acc.strip(), "", "afterkey"
+            self.key, self._field, self.state = self._field.getvalue().strip(), io.StringIO(), "afterkey"
         elif s == "afterkey":
             out.append(f"<parameter={self.key}>\n")
             self.state = "value"
@@ -134,7 +130,7 @@ class Hy4Dialect:
         """The reply ended inside a call: say what was open, so the parser sees a cut call the way it would see a cut Qwen call."""
         tail = ""
         if self.state == "name":
-            self.name, self.acc = self.acc, ""
+            self.name, self._field = self._field.getvalue(), io.StringIO()
             tail = self._open().rstrip("\n")
         elif self.state == "value":
             tail = ""            # the parser's own rules for a cut value apply to the text that was passed on
@@ -142,9 +138,7 @@ class Hy4Dialect:
         return tail
 
 
-import re as _re
-
-_FORCE_CALL_RE = _re.compile(r"<tool_call>\n(?:<function=([^>\n]+)>\n)?")
+_FORCE_CALL_RE = re.compile(r"<tool_call>\n(?:<function=([^>\n]+)>\n)?")
 
 
 def force_text(force):

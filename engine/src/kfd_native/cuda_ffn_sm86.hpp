@@ -11,6 +11,7 @@ namespace strata::kfd::cuda_ffn {
 
 // Retain the CUDA API names while sharing the wire/activation contract with KFD.
 using ffn_quant::kGgmlQ8_0;
+using ffn_quant::kGgmlQ4_0;
 using ffn_quant::kGgmlQ4K;
 using ffn_quant::kGgmlQ5K;
 using ffn_quant::kGgmlQ6K;
@@ -22,13 +23,31 @@ inline constexpr uint64_t raw_block_bytes(uint32_t qt) noexcept {
 
 // Wire support alone never opts an unmeasured Q8 kernel into loading.
 #define STRATA_CUDA_SM86_Q8_FFN_IMPLEMENTED 1
-inline constexpr bool is_supported_quant(uint32_t qt, bool q8_enabled=false) noexcept {
+#define STRATA_CUDA_SM86_Q4_0_FFN_IMPLEMENTED 1
+inline constexpr bool is_supported_quant(uint32_t qt, bool q8_enabled=false,bool q4_0_enabled=false) noexcept {
     switch(qt) {
         case kGgmlQ8_0:return q8_enabled && raw_block_bytes(qt)==272;
+        case kGgmlQ4_0:return q4_0_enabled && raw_block_bytes(qt)==144;
         case kGgmlQ4K:case kGgmlQ5K:case kGgmlQ6K:case kGgmlIq3Xxs:case kGgmlIq3S:
             return raw_block_bytes(qt)!=0;
         default:return false;
     }
+}
+
+// CUDA returns binary UUID bytes. Never synthesize identity from ordinal
+// or model name; an unavailable/all-zero UUID cannot qualify a receipt.
+inline std::string cuda_gpu_uuid(const uint8_t* bytes) {
+    if(!bytes)return {};
+    bool nonzero=false;
+    for(int i=0;i<16;++i)nonzero|=bytes[i]!=0;
+    if(!nonzero)return {};
+    constexpr char hex[]="0123456789abcdef";
+    std::string out="GPU-";out.reserve(40);
+    for(int i=0;i<16;++i) {
+        if(i==4||i==6||i==8||i==10)out.push_back('-');
+        out.push_back(hex[bytes[i]>>4]);out.push_back(hex[bytes[i]&15]);
+    }
+    return out;
 }
 
 struct DeviceInfo {
@@ -40,6 +59,7 @@ struct DeviceInfo {
     uint64_t    total_vram_bytes{0};
     uint64_t    free_vram_bytes{0};
     std::string name{};
+    std::string uuid{};
     [[nodiscard]] bool supports_native_ffn() const noexcept {
         return available && cc_major == 8 && cc_minor == 6 &&
                total_vram_bytes > 0 && free_vram_bytes <= total_vram_bytes;

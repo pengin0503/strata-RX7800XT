@@ -423,43 +423,46 @@ class Router:
         self.lock = threading.Lock()
 
     @staticmethod
-    def chain(ids) -> list[int]:
-        limit = (len(ids) // BLOCK) * BLOCK
-        if not limit:
-            return []
-        t_ids = ids if type(ids) is tuple else tuple(ids)
-        out: list[int] = []
-        append = out.append
-        h = 0
-        for off in range(0, limit, BLOCK):
-            h = hash((h, t_ids[off:off + BLOCK]))
-            append(h)
+    def chain(ids, seed=0) -> list[int]:
+        # At most one token block, not the entire (often 32K+) prompt, is
+        # converted to a tuple. The chained hash is unchanged.
+        h, out = seed, []
+        for off in range(0, len(ids) - BLOCK + 1, BLOCK):
+            h = hash((h, tuple(ids[off:off + BLOCK])))
+            out.append(h)
         return out
 
     def matched(self, ids) -> list[int]:
-        """Per replica: how many leading tokens of `ids` it holds (a multiple of BLOCK)."""
+        """Per replica: how many leading tokens it holds (a multiple of BLOCK)."""
+        return self._matched_blocks(self.chain(ids))
+
+    def _matched_blocks(self, hashes) -> list[int]:
         got = [0] * self.n
-        hashes = self.chain(ids)
-        if not hashes:
-            return got
-        alive = (1 << self.n) - 1
+        alive, depth = (1 << self.n) - 1, 0
         with self.lock:
-            blocks_get = self.blocks.get
-            for k, h in enumerate(hashes):
-                m = blocks_get(h, 0) & alive
-                if not m:
-                    break
+            for h in hashes:
+                m = self.blocks.get(h, 0) & alive
+                # Write each result once, when it falls out or at the end,
+                # instead of updating every matching replica at every block.
+                dropped = alive ^ m
+                while dropped:
+                    bit = dropped & -dropped
+                    got[bit.bit_length() - 1] = depth
+                    dropped ^= bit
                 alive = m
-                toks = (k + 1) * BLOCK
-                rem = m
-                while rem:
-                    lsb = rem & -rem
-                    got[lsb.bit_length() - 1] = toks
-                    rem ^= lsb
+                if not alive:
+                    break
+                depth += BLOCK
+        while alive:
+            bit = alive & -alive
+            got[bit.bit_length() - 1] = depth
+            alive ^= bit
         return got
 
     def note(self, r: int, ids) -> None:
-        hashes = self.chain(ids)
+        self._note_blocks(r, self.chain(ids))
+
+    def _note_blocks(self, r: int, hashes) -> None:
         if not hashes:
             return
         bit = 1 << r
@@ -497,14 +500,17 @@ class Router:
     def unclaim(self, r: int, ids, kept: int) -> None:
         """X17: the engine reused fewer tokens than the router claimed for replica r; clear r's bit from the
         blocks past `kept` so the next request does not expect a cache hit that is not there."""
-        hashes = self.chain(ids)
+        self._unclaim_blocks(r, self.chain(ids), kept)
+
+    def _unclaim_blocks(self, r, hashes, kept):
         first = max(0, int(kept)) // BLOCK
         if first >= len(hashes):
             return
         bit = 1 << r
         inv = ~bit
         with self.lock:
-            for h in hashes[first:]:
+            for idx in range(first, len(hashes)):
+                h = hashes[idx]
                 m = self.blocks.get(h)
                 if m is None:
                     continue
@@ -536,7 +542,6 @@ class ReplicaEngine:
         d["heal_at"] = [0.0] * len(engines)
         d["routed"] = [0] * len(engines)
         d["speeds"] = [None] * len(engines)   # X17: EMA of measured prefill tok/s
-        d["claimed"] = [0] * len(engines)     # X17: reuse the router claimed for the in-flight request
         d["speed_route"] = SPEED_ROUTE
 
     # ---- attribute plumbing
@@ -718,12 +723,16 @@ class ReplicaEngine:
     # ---- routing
     def route(self, ids) -> int:
         """The replica for this prompt (and its running count raised): lowest cost among the living ones."""
-        got = self.router.matched(ids)
+        k, _ = self._route_claim(len(ids), self.router.chain(ids))
+        return k
+
+    def _route_claim(self, n_ids, hashes):
+        """Return the claim with the request, never in a shared per-replica slot."""
+        got = self.router._matched_blocks(hashes)
         with self.lock:
             alive = [k for k, e in enumerate(self.engines) if e.alive()]
             if not alive:
-                return -1
-            n_ids = len(ids)
+                return -1, 0
             load_tokens = self.load_tokens
             inflight = self.inflight
             routed = self.routed
@@ -744,10 +753,9 @@ class ReplicaEngine:
             k = min(alive, key=lambda i: (cost(i), inflight[i], routed[i]))
             self.inflight[k] += 1
             self.routed[k] += 1
-            self.claimed[k] = got[k]
         if len(alive) < len(self.engines):
             self.heal()
-        return k
+        return k, got[k]
 
     def _learn_speed(self, k: int, last) -> None:
         """X17: moving average of the replica's measured prefill tok/s; cancelled, invalid or zero-work replies
@@ -762,7 +770,11 @@ class ReplicaEngine:
         if (not isinstance(read, (int, float)) or not isinstance(ms, (int, float))
                 or not math.isfinite(read) or not math.isfinite(ms) or read <= 0 or ms <= 0):
             return
+        if isinstance(read, bool) or isinstance(ms, bool):
+            return
         v = 1000.0 * read / ms
+        if not math.isfinite(v):
+            return
         old = self.speeds[k]
         self.speeds[k] = v if old is None else 0.7 * old + 0.3 * v
 
@@ -800,7 +812,8 @@ class ReplicaEngine:
             from serve.server import EngineDied, EngineNonFinite
             _ENGINE_ERRORS = (EngineDied, EngineNonFinite)
         EngineDied, EngineNonFinite = _ENGINE_ERRORS
-        k = self.route(ids)
+        hashes = self.router.chain(ids)
+        k, claimed = self._route_claim(len(ids), hashes)
         if k < 0:
             raise EngineDied("no replica is running; this request was not sent")
         e = self.engines[k]
@@ -815,7 +828,7 @@ class ReplicaEngine:
             selected = getattr(cancel, "_strata_replica_selected", None)
             if selected is not None:
                 selected(k)
-            self.router.note(k, ids)
+            self.router._note_blocks(k, hashes)
             if not int(getattr(e, "batch", 0) or 0):          # no slots: this replica takes one request at a time
                 lock = self.run_locks[k]
                 while not lock.acquire(timeout=0.25):
@@ -851,31 +864,34 @@ class ReplicaEngine:
                 try:
                     # the figures of the DONE this caller's request read, copied while it still owns the replica; with
                     # no new DONE the caller's earlier object stays, so Service does not record an old result as new
+                    done = None
                     if gen is not None and e.last is not native_before:
-                        self.tl.last = dict(e.last)
+                        done = self.tl.last = dict(e.last)
                 finally:
                     if held:
                         self.run_locks[k].release()
                     with self.lock:
                         self.inflight[k] -= 1
-                    cancelled = cancel is not None and cancel.is_set()
-                    claimed = self.claimed[k] if self.speed_route else None
-                    if self.speed_route:
-                        self.claimed[k] = 0
-                        if not nonfinite and not cancelled:
-                            self._learn_speed(k, e.last)
-                    if nonfinite:                       # #879: the engine dropped every cached conversation
+                        if self.speed_route and not nonfinite and not (cancel and cancel.is_set()):
+                            self._learn_speed(k, done)
+                    if nonfinite:                       # the engine dropped every cached conversation
                         self.router.forget(k)
                     elif produced:
-                        full = list(ids)
-                        full.extend(produced)
-                        self.router.note(k, full)
-                    # X17: after note() (which records what was actually served), drop the router's stale claim
-                    # past the reused prefix; only when no other in-flight request on k still relies on it.
-                    if (claimed is not None and not nonfinite and not cancelled and self.inflight[k] == 0
-                            and isinstance(e.last, dict) and isinstance(e.last.get("reused"), int)
-                            and e.last["reused"] < claimed):
-                        self.router.unclaim(k, ids, e.last["reused"])
+                        # The prompt was already hashed on admission. Resume from
+                        # its last complete block with only the unaligned tail
+                        # and generated IDs (before unclaim, preserve LRU order).
+                        tail = len(ids) - len(hashes) * BLOCK
+                        complete = len(hashes)
+                        if tail + len(produced) >= BLOCK:
+                            more = list(ids[-tail:]) + produced if tail else produced
+                            hashes.extend(self.router.chain(more, hashes[-1] if hashes else 0))
+                        self.router._note_blocks(k, hashes)
+                        del hashes[complete:]          # unclaim concerns only the input prompt
+                    if (self.speed_route and not nonfinite and not (cancel and cancel.is_set())
+                            and done is not None and type(done.get("reused")) is int and done["reused"] < claimed):
+                        with self.lock:
+                            if not self.inflight[k]:
+                                self.router._unclaim_blocks(k, hashes, done["reused"])
 
     def quarantine(self, k: int) -> None:
         """A replica whose pipe could not be drained is out of the routing until it has been started again: its process

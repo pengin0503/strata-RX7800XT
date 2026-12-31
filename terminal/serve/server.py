@@ -2206,10 +2206,13 @@ class StrataEngine:
                     tail = []
                     break
                 end = time.monotonic() + self.QUARANTINE_S
-                if line.startswith("BT "):
+                if have_prompt and line.startswith("BT "):
                     try:
                         tail.append(int(line.split()[2]))
                     except (IndexError, ValueError):
+                        # A missing prediction breaks the prefix. Later valid
+                        # BTs cannot establish a new history for this slot.
+                        have_prompt = False
                         tail = []
                 if line.startswith("BDONE "):
                     confirmed = True
@@ -2368,11 +2371,19 @@ class StrataEngine:
             return plen
         with self.slot_cv:
             gen = self.gen
-            busy = list(self.slot_busy)
-            all_held = [list(self.slot_held[b]) for b in range(self.batch)]
-            prompt_cache = dict(self.slot_prompt) if getattr(self, "inkling_engine", False) else {}
-        if getattr(cancel, "_strata_wait_gen", gen) != gen:
-            return plen
+            if getattr(cancel, "_strata_wait_gen", gen) != gen:
+                return plen
+            # Writers replace complete slot histories; they never append to an
+            # already published list. Pin those references, not every token in
+            # every conversation, while holding the admission lock.
+            free = tuple(b for b, occupied in enumerate(self.slot_busy) if not occupied)
+            if not free:
+                return max(1, plen)
+            all_held = tuple(self.slot_held)
+            inkling = getattr(self, "inkling_engine", False)
+            # Production stores a LIST of prompts indexed by slot, not pairs
+            # suitable for dict(). The slots include empty and long prompts.
+            prompt_cache = tuple(self.slot_prompt) if inkling else ()
         agreed: dict[int, int] = {}
 
         def agree(b, p, cache):
@@ -2381,8 +2392,8 @@ class StrataEngine:
             return cache[b]
 
         snap = types.SimpleNamespace(
-            slot_held=all_held, slot_prompt=prompt_cache, batch=self.batch,
-            inkling_engine=getattr(self, "inkling_engine", False),
+            slot_held=all_held, slot_prompt=prompt_cache, batch=len(all_held),
+            inkling_engine=inkling,
             TURN_ID=getattr(self, "TURN_ID", -1),
             BRANCH_BOUNDARY_MIN=getattr(self, "BRANCH_BOUNDARY_MIN", 0),
             tail_role_token=getattr(self, "tail_role_token", -1),
@@ -2390,9 +2401,17 @@ class StrataEngine:
             _last_turn=lambda h, lo, hi: self._last_turn(h, lo, hi),
             _matching_tokens=lambda h, p, n: self._matching_tokens(h, p, n),
         )
-        matched = max((StrataEngine._slot_prefix(snap, b, prompt, {}) for b in range(self.batch)
-                       if not busy[b]), default=0)
-        return max(1, plen - matched)
+        matched = 0
+        maximum = len(prompt) - 1
+        for b in free:
+            if not all_held[b] or (not inkling and len(all_held[b]) <= matched):
+                continue
+            matched = max(matched, StrataEngine._slot_prefix(snap, b, prompt, agreed))
+            if matched >= maximum:
+                break
+        # A restart during the unlocked comparison invalidates an estimate just
+        # as surely as a restart before admission.
+        return plen if self.gen != gen or cancel.is_set() else max(1, plen - matched)
 
     def _runner_read(self, plen: int) -> int:
         """X25: how many tokens of this exact prompt have already been read (PP progress), else 0."""
@@ -5690,6 +5709,46 @@ class RawCompletionParser:
         return []
 
 
+def _image_scheme_prefix(src: str) -> str:
+    # The longest scheme marker we test is "https://". Never lowercase
+    # an entire base64 image merely to choose the URL handling path.
+    return src[:8].lower()
+
+
+def _expand_picture_ids(ids, pad, start, encoded, tok):
+    """Expand real vision markers in both inference and /tokenize.
+    Copy unchanged token intervals in bounded C-level chunks; keep isolated
+    pad tokens literal. Always return a fresh list, including identity maps."""
+    if not isinstance(ids, (list, tuple)):
+        ids = list(ids)
+    out, literal, cursor, k = [], None, 0, 0
+    n = len(ids)
+    while cursor < n:
+        try:
+            j = ids.index(pad, cursor)
+        except ValueError:
+            j = n
+        while cursor < j:
+            end = min(j, cursor + 8192)
+            out.extend(ids[cursor:end])
+            cursor = end
+        if j == n:
+            break
+        if j > 0 and ids[j - 1] == start:
+            if k == len(encoded):
+                raise ValueError("the prompt and its images do not match")
+            out.extend(itertools.repeat(pad, encoded[k][1]))
+            k += 1
+        else:
+            if literal is None:
+                literal = tok.encode(IMAGE_PAD, parse_special=False)
+            out.extend(literal)
+        cursor = j + 1
+    if k != len(encoded):
+        raise ValueError("the prompt and its images do not match")
+    return out
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -7304,7 +7363,7 @@ class Service:
     def _fetch_image(src, fetched, cancel):
         if cancel is not None and cancel.is_set():
             raise ClientGone()
-        if not src.lower().startswith(("http://", "https://")):
+        if not _image_scheme_prefix(src).startswith(("http://", "https://")):
             return src
         if src not in fetched:
             fetched[src] = Vision.download(src)
@@ -7319,7 +7378,7 @@ class Service:
     def expand_image_tokens(self, images, ids, cancel=None, fetched=None, count_only=False):
         """-> (ids, encoded).  The rendered prompt's ids with each image placeholder replaced by the run of image
         tokens its picture takes - shared by `prepare()` and POST /tokenize so both count the same prompt."""
-        if self.offline and any(src.lower().startswith(("http://", "https://")) for src in images):
+        if self.offline and any(_image_scheme_prefix(src).startswith(("http://", "https://")) for src in images):
             raise ValueError("offline mode cannot download an image URL; send a data: image instead")
         if self.vision is None:
             raise ValueError("this server was started without the vision encoder (run setup again and choose "
@@ -7346,20 +7405,7 @@ class Service:
                 finally:
                     self.last_image_at = time.time()
                     self._vision_post_encode()
-        literal = self.tok.encode(IMAGE_PAD, parse_special=False)
-        out, k = [], 0
-        for j, t in enumerate(ids):
-            if t == pad and j > 0 and ids[j - 1] == start:
-                if k == len(encoded):
-                    raise ValueError("the prompt and its images do not match")
-                out += [pad] * encoded[k][1]
-                k += 1
-            elif t == pad:
-                out += literal
-            else:
-                out.append(t)
-        if k != len(encoded):
-            raise ValueError("the prompt and its images do not match")
+        out = _expand_picture_ids(ids, pad, start, encoded, self.tok)
         return out, encoded
 
     def count_prompt_tokens(self, messages, tools, kwargs) -> int:
@@ -7421,9 +7467,9 @@ class Service:
                     try:
                         if cancel is not None and cancel.is_set():
                             raise ClientGone()
-                        if self.offline and src.lower().startswith(("http://", "https://")):
-                            raise ValueError("offline mode cannot download an image URL")
-                        if src.lower().startswith(("http://", "https://")):
+                        if _image_scheme_prefix(src).startswith(("http://", "https://")):
+                            if self.offline:
+                                raise ValueError("offline mode cannot download an image URL")
                             src = self._fetch_image(src, fetched, cancel)   # outside the FIFO, as in prepare()
                         if self.vision is not None:
                             with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
@@ -7502,7 +7548,7 @@ class Service:
             kind_mod = inkling_kind if self.inkling else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                 raise ValueError(kind_mod.NO_IMAGES_REPLY)
-            if self.offline and any(src.lower().startswith(("http://", "https://")) for src in images):
+            if self.offline and any(_image_scheme_prefix(src).startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
             sizes: list[int] = []
 
@@ -7542,7 +7588,7 @@ class Service:
                 self.embeddings.hy4 = written
             images = []
         if images:
-            if self.offline and any(src.lower().startswith(("http://", "https://")) for src in images):
+            if self.offline and any(_image_scheme_prefix(src).startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
@@ -7575,22 +7621,7 @@ class Service:
                 # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
                 # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
                 # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
-                literal = self.tok.encode(IMAGE_PAD, parse_special=False)
-                out, k = [], 0
-                for j, t in enumerate(ids):
-                    if t == pad and j > 0 and ids[j - 1] == start:
-                        # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
-                        if k == len(encoded):
-                            raise ValueError("the prompt and its images do not match")
-                        out += [pad] * encoded[k][1]
-                        k += 1
-                    elif t == pad:
-                        out += literal
-                    else:
-                        out.append(t)
-                if k != len(encoded):
-                    raise ValueError("the prompt and its images do not match")
-                ids = out
+                ids = _expand_picture_ids(ids, pad, start, encoded, self.tok)
             ctx = self.engine.max_context
             if ctx <= 0:
                 if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
@@ -10781,7 +10812,7 @@ def make_handler(svc: Service):
             page cors_origins lets in (["*"]: every page) could name any file and, CORS allowing, read what the model
             says about it.  data: and http(s) images are the page's own to send; files come from Strata's own page,
             a trusted origin or a local non-proxied client that is no browser.  ValueError (a 400)."""
-            has_local_img = any(not src.lower().startswith(("data:", "http://", "https://")) for src in images_of(messages))
+            has_local_img = any(not _image_scheme_prefix(src).startswith(("data:", "http://", "https://")) for src in images_of(messages))
             if not has_local_img:
                 return
             peer_ip = image_source_api.peer_of(getattr(self, "client_address", None))

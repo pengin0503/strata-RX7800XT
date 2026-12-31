@@ -3,6 +3,7 @@
 The chat template supplies the marker suffix. Tool names and argument keys can span chunks."""
 from __future__ import annotations
 
+import io
 import re
 
 from serve.frontend import OutputParser
@@ -48,6 +49,9 @@ class Markers:
         self.all = (self.think_open, self.think_close, self.calls_open, self.calls_close, self.call_open,
                     self.call_close, self.key_open, self.key_close, self.val_open, self.val_close) + self.turn
 
+        self.max_len = max(map(len, self.all))
+        self.by_text = frozenset(self.all)
+
     def could_still_be_a_tag(self, s: str) -> bool:
         """`s` starts with '<' and has no '>' yet: it is held only if it is the start of a real marker.
 
@@ -64,8 +68,7 @@ class HyTranslator:
         self.buf = ""
         # Parse tool names and arguments incrementally so delimiters may span input chunks.
         self.state = "text"
-        self.name = ""
-        self.key = ""
+        self._field = io.StringIO()
 
     @property
     def held(self) -> str:
@@ -73,6 +76,9 @@ class HyTranslator:
         return self.buf
 
     def feed(self, delta: str) -> str:
+        # Plain text/value deltas dominate and cannot start or finish a tag.
+        if not self.buf and "<" not in delta and self.state in ("text", "value"):
+            return delta
         self.buf += delta
         return self._run(final=False)
 
@@ -83,34 +89,38 @@ class HyTranslator:
     # ------------------------------------------------------------------------------------------------
     def _run(self, final: bool) -> str:
         out: list[str] = []
-        while self.buf:
-            lt = self.buf.find("<")
+        buf, self.buf = self.buf, ""
+        i, end = 0, len(buf)
+        while i < end:
+            lt = buf.find("<", i)
             if lt < 0:
-                self._text(self.buf, out)
-                self.buf = ""
+                self._text(buf[i:], out)
                 break
-            if lt:
-                self._text(self.buf[:lt], out)
-                self.buf = self.buf[lt:]
-            tag = self._tag(out)
-            if tag == "wait":
+            if lt > i:
+                self._text(buf[i:lt], out)
+            # A malformed literal "<" must not copy or scan the whole suffix.
+            # Keep the cap for a *partial* tag separate from complete-tag length.
+            gt = buf.find(">", lt + 1, lt + self.m.max_len)
+            if gt >= 0:
+                head = buf[lt:gt + 1]
+                if head in self.m.by_text and self._tag(head, out):
+                    i = gt + 1
+                    continue
+            elif end - lt <= _TAG_MAX and ">" not in buf[lt:] and self.m.could_still_be_a_tag(buf[lt:]):
                 if final:
-                    self._text(self.buf, out)
-                    self.buf = ""
+                    self._text(buf[lt:], out)
+                else:
+                    self.buf = buf[lt:]
                 break
-            if tag is None:                     # an ordinary '<'
-                self._text("<", out)
-                self.buf = self.buf[1:]
+            self._text("<", out)
+            i = lt + 1
         if final:
             self._close_open(out)
         return "".join(out)
 
     def _text(self, text: str, out: list[str]) -> None:
-        if self.state == "name":
-            self.name += text
-            return
-        if self.state == "key":
-            self.key += text
+        if self.state in ("name", "key"):
+            self._field.write(text)
             return
         if self.state in ("calls", "args", "afterkey"):
             if text.strip() == "":
@@ -121,8 +131,8 @@ class HyTranslator:
 
     def _open_call(self, out: list[str]) -> None:
         """Write the call's opening now that its name is complete."""
-        out.append(f"<tool_call>\n<function={self.name.strip()}>\n")
-        self.name = ""
+        out.append(f"<tool_call>\n<function={self._field.getvalue().strip()}>\n")
+        self._field = io.StringIO()
         self.state = "args"
 
     def _close_value(self, out: list[str]) -> None:
@@ -146,44 +156,30 @@ class HyTranslator:
             self._close_call(out)
             self.state = "text"
 
-    def _tag(self, outl: list[str]):
-        """Handle the marker at the start of self.buf. Returns True (one was consumed), "wait" (it may still
-        become one) or None (it is not one)."""
-        s = self.buf
-        gt = s.find(">")
-        if gt < 0:
-            return "wait" if self.m.could_still_be_a_tag(s) else None
-        head = s[:gt + 1]
-        if head not in self.m.all:
-            return None
+    def _tag(self, head: str, outl: list[str]):
+        """Consume an exact known marker if valid in the current state."""
         out = outl.append
-        eat = lambda: setattr(self, "buf", s[gt + 1:])   # noqa: E731 - one line, used a dozen times below
         m = self.m
 
         if head in m.turn:                      # a control marker: never text
-            eat()
             return True
         if head == m.think_open:
-            eat()
             out("<think>")
             return True
         if head == m.think_close:
             # Inside a call the reasoning cannot be ending; a stray close tag there is text.
             if self.state != "text":
                 return None
-            eat()
             out("</think>")
             return True
         if head == m.calls_open:
             if self.state != "text":
                 return None
-            eat()
             self.state = "calls"
             return True
         if head == m.calls_close:
             if self.state == "text":
                 return None
-            eat()
             self._close_call(outl)
             self.state = "text"
             return True
@@ -194,13 +190,11 @@ class HyTranslator:
                 self.state = "calls"
             elif self.state != "calls":
                 self._close_call(outl)           # the previous call's closing tag was left out
-            eat()
-            self.state, self.name = "name", ""
+            self.state, self._field = "name", io.StringIO()
             return True
         if head == m.call_close:
             if self.state == "text":
                 return None
-            eat()
             self._close_call(outl)
             return True
         if head == m.key_open:
@@ -210,13 +204,11 @@ class HyTranslator:
                 self._close_value(outl)          # the value's closing tag was left out
             if self.state != "args":
                 return None
-            eat()
-            self.state, self.key = "key", ""
+            self.state, self._field = "key", io.StringIO()
             return True
         if head == m.key_close:
             if self.state != "key":
                 return None
-            eat()
             self.state = "afterkey"
             return True
         if head == m.val_open:
@@ -224,15 +216,13 @@ class HyTranslator:
                 self.state = "afterkey"
             if self.state != "afterkey":
                 return None
-            eat()
             self.state = "value"
-            out(f"<parameter={self.key.strip()}>\n")
-            self.key = ""
+            out(f"<parameter={self._field.getvalue().strip()}>\n")
+            self._field = io.StringIO()
             return True
         if head == m.val_close:
             if self.state != "value":
                 return None
-            eat()
             self._close_value(outl)
             return True
         return None

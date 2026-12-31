@@ -128,7 +128,7 @@ class InklingGgufImportTests(unittest.TestCase):
         s1 = folder / "Inkling-2-Mini-Q8_0-00001-of-00002.gguf"
         s2 = folder / "Inkling-2-Mini-Q8_0-00002-of-00002.gguf"
         s1.write_bytes(make_inkling_gguf(architecture="inkling2_loop", expert_type=8))
-        s2.write_bytes(make_inkling_gguf(architecture=None, tokenizer=False, expert_type=8))
+        s2.write_bytes(make_inkling_gguf(architecture=None, tokenizer=False, expert_type=8).replace(b"blk.0.ffn_gate_exps.weight",b"blk.1.ffn_gate_exps.weight"))
 
         plan = models.plan_import(str(s2))
         self.assertEqual(plan["file_set_status"], "plausible", plan)

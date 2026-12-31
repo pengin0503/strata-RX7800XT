@@ -46,3 +46,33 @@ actual allocation and graph compatibility remain the server's responsibility.
 No hardware or throughput measurements are claimed for this new route. On the
 board, confirm GPU memory, no unintended spill, output quality and short/long
 inference using matched A/B before adopting a speed claim.
+
+## Experimental native Block32 projection admission
+
+The Q4_0 and Q8_0 projection adapters are recognized by graph/role geometry,
+not by the GGUF file's overall quantization label. They do not broaden the
+Glimmer graph, tokenizer, embedding or output-head contract.
+
+- Q4_0: `STRATA_KFD_Q4_0_PROJECTION=1`.
+- Q8_0: `STRATA_KFD_Q8_PROJECTION=1`.
+- A possible mixed CUDA split additionally requires
+  `STRATA_CUDA_SM86_Q4_0_FFN=1` or `STRATA_CUDA_SM86_Q8_FFN=1`, respectively,
+  and the corresponding compiled CUDA adapter. To test only AMD, select GPU2 off.
+
+With these explicit flags, the Desktop picker can display an experimental
+native candidate. Auto asks the installed KFD executable for
+`--native-projection-capabilities`, checks the concrete HSACO set, then
+revalidates the binary, HSACO and GGUF identities before transition. If the
+installed build cannot qualify the candidate, Auto can still use the local
+external GPU engine. Explicit native launch refuses the candidate before
+releasing the current model. The compiled receipt and files alone are **not**
+evidence of GPU execution, numerical quality or measured speed.
+
+The external engine's optional
+`STRATA_LLAMA_TARGET_BANDWIDTH_GBS=624,360` (AMD GB/s, CUDA GB/s; example
+inputs, not measured on the board) enables an analytical choice of either
+contiguous layer order and capacity-feasible boundary. Use measured sustained
+bandwidths if available. The score is serialized recognized wire+attention
+bytes divided by the input bandwidths, not predicted decode throughput.
+Unset retains the previous placement policy. The same full-offload receipts
+are still required, and unknown geometry never becomes a measured claim.

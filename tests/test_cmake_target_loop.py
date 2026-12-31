@@ -29,6 +29,21 @@ class Incremental(unittest.TestCase):
             d=c.run(src,build,["FEATURE=OFF"],["one"],2)
             self.assertEqual(d["configure_runs"],1)
             self.assertEqual((build/"configured.txt").read_text(),"OFF")
+    def test_changed_top_level_defines_new_make_target_before_multi_target_build(self):
+        import subprocess
+        if not shutil.which("make"):self.skipTest("requires Unix Makefiles")
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);src=self.make(root);build=root/"build"
+            subprocess.run(["cmake","-G","Unix Makefiles","-S",str(src),"-B",str(build)],
+                           check=True,capture_output=True)
+            c.run(src,build,["FEATURE=ON"],["one"],2)
+            with (src/"CMakeLists.txt").open("a") as f:
+                f.write('add_custom_target(three COMMAND ${CMAKE_COMMAND} -E touch "${CMAKE_BINARY_DIR}/three")\n')
+            result=c.run(src,build,["FEATURE=ON"],["one","three"],2)
+            self.assertEqual(result["configure_runs"],1)
+            self.assertTrue((build/"three").exists())
+            self.assertEqual(c.run(src,build,["FEATURE=ON"],["three"],2)["configure_runs"],0)
+
     def test_wrong_checkout_refused_and_manual_reconfigure_detected(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);src=self.make(root);build=root/"build"

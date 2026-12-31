@@ -65,6 +65,13 @@ def linked_dependencies(exe,env,backend):
             if not p.is_file():return None
             deps.append(p)
         if not deps:return None
+        if backend=="kfd":
+            # Pure KFD uses the kernel driver and explicit code objects, not a
+            # dynamically loaded HIP/ROCr or CUDA runtime. Refuse ambiguous linkage.
+            if any(p.name.startswith(("libamdhip64","libhsa-runtime","libcuda","libcudart"))
+                   for p in deps):
+                return None
+            return sorted(set(deps))
         # The runtime may load the GPU driver via dlopen rather than DT_NEEDED.
         # Include visible driver/runtime candidates; unresolved inventory => fresh run.
         prefixes=("libcuda.so","libnvidia-ml.so","libnvidia-ptxjitcompiler.so") if backend=="cuda" else (
@@ -134,8 +141,8 @@ class ReceiptStore:
             pass
         return None
 
-    def save(self,key,stdout):
-        payload=json.dumps(dict(version=1,key=key,created_utc=datetime.now(timezone.utc).isoformat(),stdout=stdout)).encode()
+    def save(self,key,stdout,*,created_utc=None):
+        payload=json.dumps(dict(version=1,key=key,created_utc=created_utc or datetime.now(timezone.utc).isoformat(),stdout=stdout)).encode()
         if len(payload)>MAX_RECEIPT:return
         tmp=None
         try:

@@ -160,6 +160,11 @@ class StaticThreadPool {
   void parallel_for_static_with_worker(uint32_t total_items, Fn&& fn) {
     if (total_items == 0u) return;
     if (num_threads_ == 1u || total_items == 1u) {
+      // A one-item job on a multiworker pool still owns worker 0 for
+      // its whole callback. Serialize it with the ordinary dispatcher.
+      // Preserve the direct, reentrant one-thread pool behavior.
+      std::unique_lock<std::mutex> dispatch_lock(dispatch_mutex_, std::defer_lock);
+      if (num_threads_ > 1u) dispatch_lock.lock();
       struct CountGuard {
         std::atomic<uint64_t>* counter;
         ~CountGuard() noexcept { counter->fetch_add(1ull, std::memory_order_relaxed); }
@@ -185,8 +190,19 @@ class StaticThreadPool {
     struct WaitGuard {
       StaticThreadPool* self;
       uint64_t gen;
+      bool published = false;
+      bool finished = false;
+      void finish() {
+        if (published && !finished) {
+          self->wait_all_workers_done(gen);
+          finished = true;
+        }
+      }
       ~WaitGuard() {
-        self->wait_all_workers_done(gen);
+        // A normally completed generation needs no second barrier scan.
+        // If publication failed before the generation store, no worker
+        // can ever see gen; waiting for it would deadlock during unwind.
+        finish();
         self->dispatch_.active_thunk = nullptr;
         self->dispatch_.active_ctx = nullptr;
         self->dispatch_.active_total_items = 0u;
@@ -199,9 +215,11 @@ class StaticThreadPool {
       if (dispatch_.sleeping_workers.load(std::memory_order_seq_cst) > 0u) {
         std::lock_guard<std::mutex> state_lock(state_mutex_);
         dispatch_.generation.store(next_gen, std::memory_order_seq_cst);
+        guard.published = true;
         cv_start_.notify_all();
       } else {
         dispatch_.generation.store(next_gen, std::memory_order_seq_cst);
+        guard.published = true;
         if (dispatch_.sleeping_workers.load(std::memory_order_seq_cst) > 0u) {
           std::lock_guard<std::mutex> state_lock(state_mutex_);
           cv_start_.notify_all();
@@ -222,7 +240,7 @@ class StaticThreadPool {
     worker_slots_[0].jobs_executed.fetch_add(1ull, std::memory_order_relaxed);
     worker_slots_[0].done_generation.store(next_gen, std::memory_order_release);
 
-    wait_all_workers_done(next_gen);
+    guard.finish();
     if (pending_exception_) {
       std::exception_ptr ex = pending_exception_;
       pending_exception_ = nullptr;
@@ -257,7 +275,9 @@ class StaticThreadPool {
 
   bool all_workers_done(uint64_t target_gen) const noexcept {
     for (uint32_t w = 1u; w < num_threads_; ++w) {
-      if (worker_slots_[w].done_generation.load(std::memory_order_seq_cst) < target_gen) {
+      // Dispatches are serialized, so a later generation cannot finish
+      // while waiting for this one. Equality also survives uint64 wrap.
+      if (worker_slots_[w].done_generation.load(std::memory_order_seq_cst) != target_gen) {
         return false;
       }
     }
@@ -266,16 +286,17 @@ class StaticThreadPool {
 
   void wait_all_workers_done(uint64_t target_gen) {
     uint32_t spins = 0u;
-    while (!all_workers_done(target_gen) && spins < spin_pause_iters_) {
+    for (;;) {
+      // No repeated full-worker scan once completion was observed.
+      if (all_workers_done(target_gen)) return;
+      if (spins == spin_pause_iters_) break;
       cpu_relax_pause();
       ++spins;
     }
-    if (!all_workers_done(target_gen)) {
-      std::unique_lock<std::mutex> lock(done_mutex_);
-      completion_.dispatcher_sleeping.store(true, std::memory_order_seq_cst);
-      cv_done_.wait(lock, [this, target_gen]() { return all_workers_done(target_gen); });
-      completion_.dispatcher_sleeping.store(false, std::memory_order_seq_cst);
-    }
+    std::unique_lock<std::mutex> lock(done_mutex_);
+    completion_.dispatcher_sleeping.store(true, std::memory_order_seq_cst);
+    cv_done_.wait(lock, [this, target_gen]() { return all_workers_done(target_gen); });
+    completion_.dispatcher_sleeping.store(false, std::memory_order_seq_cst);
   }
 
   void worker_loop(uint32_t worker_id) {

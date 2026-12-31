@@ -9,6 +9,11 @@
 #include "../../../include/strata/common/cpu_simd_utils.hpp"
 #include "../../../include/strata/common/owned_string_map.hpp"
 #endif
+#if __has_include("strata/quant/gguf_wire_layout.hpp")
+#include "strata/quant/gguf_wire_layout.hpp"
+#else
+#include "../../../include/strata/quant/gguf_wire_layout.hpp"
+#endif
 #if __has_include("strata/quant/scalar_codecs.hpp")
 #include "strata/quant/scalar_codecs.hpp"
 #else
@@ -1286,7 +1291,7 @@ struct DotKernelEntry {
   uint32_t bytes_per_block = 0;
   DotRowFn dot_row = nullptr;
   DotRowFn dot_row_scalar = nullptr;
-  const char* active_isa = "scalar";
+  std::string active_isa = "scalar";
 };
 
 // Byte geometry from an already-resolved executable kernel.  A codec with
@@ -1312,8 +1317,21 @@ class ExpertDequantDotRegistry {
   ExpertDequantDotRegistry() { register_builtins(); }
 
   bool register_kernel(const DotKernelEntry& entry) {
-    if (entry.codec_name.empty() || entry.dot_row == nullptr) return false;
-    kernels_[entry.codec_name] = entry;
+    if (entry.codec_name.empty() || entry.dot_row == nullptr || entry.block_size == 0U) return false;
+    // Rebinding an implementation may not reinterpret storage already
+    // planned for this codec or a known physical GGUF wire name.
+    if (const auto* physical = strata::quant::gguf_wire_layout(entry.codec_name)) {
+      if (entry.block_size != physical->elements || entry.bytes_per_block != physical->bytes)
+        return false;
+    }
+    auto existing = strata::common::find_string(kernels_, entry.codec_name);
+    if (existing != kernels_.end()) {
+      if (entry.block_size != existing->second.block_size ||
+          entry.bytes_per_block != existing->second.bytes_per_block) return false;
+      existing->second = entry;
+    } else {
+      kernels_.emplace(entry.codec_name, entry);
+    }
     return true;
   }
 
@@ -1324,7 +1342,7 @@ class ExpertDequantDotRegistry {
                        DotRowFn scalar_ref = nullptr,
                        const char* isa = "custom") {
     return register_kernel(DotKernelEntry{
-        std::move(codec_name), block_size, bytes_per_block, fn, scalar_ref, isa});
+        std::move(codec_name), block_size, bytes_per_block, fn, scalar_ref, isa ? isa : "custom"});
   }
 
   const DotKernelEntry* find(std::string_view codec_name) const {

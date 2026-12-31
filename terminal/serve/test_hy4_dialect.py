@@ -312,5 +312,34 @@ class Kind(unittest.TestCase):
             Path(req_b[0]).unlink(missing_ok=True)
 
 
+class BatchedDialectTests(unittest.TestCase):
+    def test_large_mixed_markup_preserves_dynamic_and_fixed_forms(self):
+        from serve.hytk import HyTranslator, Markers
+        suffix = ":opensource"
+        raw = ("λ<unknown>" * 400 + "<<" + CALL) * 13
+        fixed = D.translate(raw)
+        def dynamic(chunks):
+            translator = HyTranslator(Markers(suffix))
+            return "".join(translator.feed(s) for s in chunks) + translator.flush()
+        dynamic_whole = dynamic([raw])
+        for width in (1, 7, 32, 127, 1024, 4096):
+            self.assertEqual(stream(raw, width), fixed)
+            self.assertEqual(dynamic(pieces(raw, width)), dynamic_whole)
+        self.assertEqual(fixed.count("get_weather"), 13)
+        self.assertEqual(dynamic_whole.count("λ<unknown>"), 5200)
+
+    def test_incomplete_large_field_flushes_and_partial_markers_are_not_lost(self):
+        from serve.hytk import HyTranslator
+        hy = HyTranslator()
+        self.assertEqual(hy.feed("<tool_call>"), "")
+        for _ in range(256):
+            self.assertEqual(hy.feed("🙂" * 64), "")
+        self.assertIn("<function=" + "🙂" * 16384 + ">", hy.flush())
+        hy = HyTranslator()
+        self.assertEqual(hy.feed("visible<arg_ke"), "visible")
+        self.assertEqual(hy.held, "<arg_ke")
+        self.assertEqual(hy.flush(), "<arg_ke")
+
+
 if __name__ == "__main__":
     unittest.main()

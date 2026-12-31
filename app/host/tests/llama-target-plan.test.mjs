@@ -41,3 +41,17 @@ test('unequal layer weights and hybrid attention choose a feasible contiguous la
 test('target refuses configured swap even at zero usage, never edits the host',()=>{
  const hdr='Filename Type Size Used Priority\n';assert.doesNotThrow(()=>assertNoTargetSwap(hdr));assert.throws(()=>assertNoTargetSwap(hdr+'/swapfile file 4096 0 -2\n'),/swap is enabled/);assert.throws(()=>assertNoTargetSwap('unknown'),/validate/);
 });
+
+test('optional bandwidth model considers both layer orders without changing default placement',()=>{
+ const d=parseLocalDevices(devices);
+ const g={arch:'a',bytes:22000*MiB,knownWire:true,layerWireBytes:[8000,1500,2000,6500].map(n=>n*MiB),otherWireBytes:4000*MiB,m:{'a.block_count':4,'a.attention.head_count':8,'a.attention.head_count_kv':0,'a.attention.key_length':128,'a.attention.value_length':128}};
+ const base=planTargetGpu({devices:d,help,model:g,mode:'cuda',ctx:8192});
+ assert.deepEqual(base.devices,['ROCm0','CUDA0']);
+ const p=planTargetGpu({devices:d,help,model:g,mode:'cuda',ctx:8192,bandwidthGbs:[624,360]});
+ assert.deepEqual(p.devices,['CUDA0','ROCm0']);
+ assert.equal(p.partition.prefixLayers,1);
+ assert.equal(p.partition.evidence,'wire-bytes-plus-attention-bandwidth-model');
+ assert.equal(p.partition.bandwidthInputGbs[0],360);
+ assert.throws(()=>planTargetGpu({devices:d,help,model:g,mode:'cuda',ctx:8192,bandwidthGbs:[624,0]}),/bandwidth/i);
+ assert.equal(planTargetGpu({devices:d,help,model:{...g,knownWire:false},mode:'cuda',ctx:8192,bandwidthGbs:[624,360]}).partition,null);
+});

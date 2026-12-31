@@ -256,8 +256,8 @@ def _coerced(value: str, want: str | None):
     return _typed(value)
 
 
-def _scan(text: str):
-    """(start, end, name, value, closed) for every parameter or `<arguments>` block of `text`.
+def _scan_ranges(text: str):
+    """(start, end, name, value_start, value_end, closed) for every parameter or `<arguments>` block of `text`.
 
     A value is text up to the last closing tag before the next parameter or the call's own close, so a literal
     close tag the model writes inside a value stays part of the value.  A block still arriving is part of the
@@ -272,24 +272,24 @@ def _scan(text: str):
                  "</atem:parameter>" if m.group(1) is not None else "</parameter>")
         # The value ends at its close before the next parameter opener; an opener with no close before it sits
         # inside this value, so the window extends past it and the search repeats.
-        limit_pos = len(text)
-        search = m.end()
-        while True:
-            lim = _P_LIMIT.search(text, search)
-            if lim is None:
-                break
-            if text.rfind(close, m.end(), lim.start()) >= 0:
-                limit_pos = lim.start()
-                break
-            search = lim.end()
-        j = text.rfind(close, m.end(), limit_pos)
-        if j < 0:
-            j = text.find(close, m.end())
-            if j < 0:
-                yield m.start(), len(text), name, text[m.end():], False
-                return
-        yield m.start(), j + len(close), name, text[m.end():j], True
-        pos = j + len(close)          # an opener inside a value was consumed with it
+        begin = m.end()
+        first = text.find(close, begin)
+        if first < 0:
+            yield m.start(), len(text), name, begin, len(text), False
+            return
+        # Limits before the first possible close are literal value content.
+        # Find the next limit once rather than rescanning [begin:limit] at
+        # every apparent parameter in a generated file.
+        lim = _P_LIMIT.search(text, first + len(close))
+        end = lim.start() if lim is not None else len(text)
+        j = text.rfind(close, first, end)
+        pos = j + len(close)
+        yield m.start(), pos, name, begin, j, True
+
+
+def _scan(text: str):
+    for a, b, name, start, end, closed in _scan_ranges(text):
+        yield a, b, name, text[start:end], closed
 
 
 def _params(inner: str, types: dict | None = None, *, is_string=None, tool_name: str = "") -> dict:
@@ -343,6 +343,32 @@ def _lookup_tool_types(types: dict | None, name: str) -> dict | None:
     return matched[0] if len(matched) == 1 else None
 
 
+def _close_outside(buf: str, open_len: int, closes: tuple[str, ...]) -> tuple[int, str | None]:
+    """Find a real call close, never a spelling quoted inside its own arguments."""
+    hits = [buf.find(c, open_len) for c in closes]
+    if all(hit < 0 for hit in hits):
+        return -1, None
+    spans = iter(_scan_ranges(buf))
+    span = None
+    while True:
+        best = -1
+        for i, hit in enumerate(hits):
+            if hit >= 0 and (best < 0 or hit < hits[best]):
+                best = i
+        if best < 0:
+            return -1, None
+        pos = hits[best]
+        if span is None or pos >= span[1]:
+            span = next(spans, None)
+            while span is not None and pos >= span[1]:
+                span = next(spans, None)
+        if span is None or pos < span[0]:
+            return pos, closes[best]
+        for i, hit in enumerate(hits):
+            if 0 <= hit < span[1]:
+                hits[i] = buf.find(closes[i], span[1])
+
+
 def calls_in(block: str, types_or_is_string=None) -> list[str]:
     """Every call the block spells, in order, as the XML call texts OutputParser reads. Each opener (`<atem:invoke`,
     `<function=F`, `<function name=F`) takes the text up to the next opener, so whichever spelling of parameters follows is
@@ -351,14 +377,24 @@ def calls_in(block: str, types_or_is_string=None) -> list[str]:
     is_string = types_or_is_string if callable(types_or_is_string) else None
     types = None if is_string is not None else types_or_is_string
     out: list[str] = []
-    spans = [(a, b) for a, b, _, _, _ in _scan(block)]       # an opener inside a value is the value's text
-    inside = lambda i: any(a <= i < b for a, b in spans)
-    ms = [m for m in _OPENS.finditer(block) if not inside(m.start())]
+    # Both scans are sorted by position. Each span is visited at most once,
+    # and no copy of a long value is needed merely to classify its opener.
+    spans = iter(_scan_ranges(block))
+    span = None
+    ms = []
+    for match in _OPENS.finditer(block):
+        pos = match.start()
+        if span is None or pos >= span[1]:
+            span = next(spans, None)
+            while span is not None and pos >= span[1]:
+                span = next(spans, None)
+        if span is None or pos < span[0]:
+            ms.append(match)
     for i, m in enumerate(ms):
         name = next(g for g in m.groups() if g)
         inner = block[m.end(): ms[i + 1].start() if i + 1 < len(ms) else len(block)]
         closes = _CLOSES_ATEM if m.group(1) is not None else _CLOSES_FUNC
-        if not any(c in inner for c in closes):
+        if _close_outside(inner, 0, closes)[0] < 0:
             continue                                          # incomplete invocation: text, never a call
         params = _params(inner, _lookup_tool_types(types, name.strip()), is_string=is_string, tool_name=name.strip())
         out.append(call_text(name, json.dumps(params, ensure_ascii=False)))
@@ -379,12 +415,23 @@ def _earliest(buf: str, tags: tuple[str, ...]) -> tuple[int, str | None]:
 
 def _hold(buf: str, tags: tuple[str, ...]) -> int:
     """The index where a proper prefix of one of `tags` starts at the end of `buf` (-1: none): that tail waits for more text."""
-    longest = max(len(t) for t in tags)
-    for i in range(max(0, len(buf) - longest + 1), len(buf)):
-        tail = buf[i:]
-        if any(t.startswith(tail) and t != tail for t in tags):
-            return i
-    return -1
+    if not buf:
+        return -1
+    # A one-character delimiter cannot have a nonempty proper prefix. Scan
+    # only feasible starts of the remaining short delimiters in the tail.
+    longest = max(map(len, tags))
+    lo, best = max(0, len(buf) - longest + 1), -1
+    for tag in tags:
+        n = len(tag)
+        if n < 2:
+            continue
+        at = buf.find(tag[0], max(lo, len(buf) - n + 1))
+        while at >= 0 and (best < 0 or at < best):
+            if tag.startswith(buf[at:]):
+                best = at
+                break
+            at = buf.find(tag[0], at + 1)
+    return best
 
 
 def _hold_opener(buf: str) -> int:
@@ -610,23 +657,12 @@ class MuseDialect:
 
     def _block_end(self, close: str, start: int = 0) -> int:
         """`close`'s first index at or after `start` that is not inside a parameter or `<arguments>` value."""
-        spans = [(a, b) for a, b, _, _, _ in _scan(self.buf)]
-        j = self.buf.find(close, start)
-        while j >= 0 and any(a <= j < b for a, b in spans):
-            j = self.buf.find(close, j + 1)
-        return j
+        return self._block_end_any(start, (close,))[0]
 
     def _block_end_any(self, open_len: int, closes: tuple[str, ...]) -> tuple[int, str | None]:
-        """Earliest close tag in `closes` after `open_len` that is not inside a parameter value."""
-        spans = [(a, b) for a, b, _, _, _ in _scan(self.buf)]
-        best, which = -1, None
-        for c in closes:
-            j = self.buf.find(c, open_len)
-            while j >= 0 and any(a <= j < b for a, b in spans):
-                j = self.buf.find(c, j + 1)
-            if j >= 0 and (best < 0 or j < best):
-                best, which = j, c
-        return best, which
+        """Earliest close not inside a parameter. Don't parse the accumulated value at all until
+        an actual closing tag exists; then skip over whole protected parameter spans at once."""
+        return _close_outside(self.buf, open_len, closes)
 
     def _boundary_out(self, out: list, upto: int, tag: str) -> None:
         """Release `buf[:upto]` at a channel boundary (an unclosed call block is literal text), then the boundary."""
@@ -647,8 +683,7 @@ class MuseDialect:
             opens.append(m.start())
         fo = min(opens) if opens else -1
         # a wrapper's close with no open anywhere before it: a stray protocol tag, not text
-        _, close = _earliest(self.buf, (CALLS_CLOSE, TOOL_CLOSE))
-        j = self.buf.find(close) if close else -1
+        j, close = _earliest(self.buf, (CALLS_CLOSE, TOOL_CLOSE))
         if j >= 0 and (fo < 0 or j < fo) and (k < 0 or j < k):
             if j:
                 self._emit_content(out, self.buf[:j])

@@ -389,6 +389,7 @@ struct ParkAsync {
     size_t cap = 0, used = 0;
     void* host[2] = {nullptr, nullptr};   // pinned, 4 MiB each
     cudaStream_t stream = nullptr;
+    cudaEvent_t done[2] = {nullptr, nullptr};
     int dev = -1;
     bool active = false;
     VramKvSlot* slot = nullptr;   // STRATA_PARK_VRAM_MIB: the begun park's slot (the stage is not used then)
@@ -439,21 +440,15 @@ bool transfer_queued(void* dst, const void* src, size_t n, std::string& error) {
 }
 
 bool sync_queued(std::string& error) {
-    cudaStream_t s = nullptr;
-    cudaError_t e = conversation_detail::private_stream(s);
-    if (e == cudaSuccess) e = cudaStreamSynchronize(s);
-    if (e == cudaSuccess) {
-        core::progress_beat();
-        return true;
-    }
-    error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
-    return false;
+    (void)error;
+    conversation_detail::drain_existing_copy_stream("conversation KV DMA completion");
+    core::progress_beat();
+    return true;
 }
 
 void drain_queued_on_error() {
-    cudaStream_t s = nullptr;
-    if (conversation_detail::private_stream(s) == cudaSuccess) (void) cudaStreamSynchronize(s);
-    (void) cudaGetLastError();
+    conversation_detail::drain_existing_copy_stream("conversation KV DMA error cleanup");
+    (void)cudaGetLastError();
 }
 
 // STRATA_PARK_HOST_MEMCPY: for kv_mode != 0 (streamed/draft-ring K/V whose parts 0..3 live in pinned host memory
@@ -889,14 +884,15 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
 namespace {
 // After the authoritative pools were rewritten: the VRAM slots of a streamed state still hold the outgoing
 // conversation, so resolve must refill them before any attention reads (shared by restore and direct copy).
-bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
-    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
+bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error,
+                       cudaStream_t stream = nullptr) {
+    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
         const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
         strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
-                                        std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr);
+                                        std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, stream);
     }
     const auto status = cudaGetLastError();
     if (status == cudaSuccess) return true;
@@ -980,7 +976,8 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     // The same bytes conversation_kv_save + conversation_kv_restore move, without the host image: each part
     // straight from the source's authoritative pool into the target's (device or mapped host memory), through the
     // private non-blocking stream the other snapshot copies use (complete on return, before the residency refresh).
-    // `queued`: the copies are only queued, and a streamed state's refresh waits for them on the device (an event).
+    // `queued`: a streamed state's refresh follows its copies on the SAME private stream.
+    // The slot caller's existing device fence covers both, no cross-stream event handoff.
     if (&from == &to) return true;
     const auto src = pools(from);
     const auto dst = pools(to);
@@ -1027,14 +1024,6 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         }
     }
     if (!queued && any_enqueued && !sync_queued(error)) return false;
-    if (queued && any_enqueued && to.kv_mode != 0) {
-        const cudaError_t e = conversation_detail::order_after_queued();
-        if (e != cudaSuccess) {
-            if (any_enqueued) drain_queued_on_error();
-            error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e);
-            return false;
-        }
-    }
     bool resident = false;
     if (!copy_residency(from, to, g, queued, resident, error)) {
         if (any_enqueued) drain_queued_on_error();
@@ -1046,7 +1035,19 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         error = std::string("conversation snapshot residency copy: ") + cudaGetErrorString(status);
         return false;
     }
-    return refresh_residency(to, g, upto, error);
+    cudaStream_t refresh_stream=nullptr;
+    if (queued && any_enqueued && to.kv_mode != 0) {
+        const auto e=conversation_detail::private_stream(refresh_stream);
+        if (e!=cudaSuccess) {
+            drain_queued_on_error();
+            error=std::string("conversation snapshot refresh stream: ")+cudaGetErrorString(e);
+            return false;
+        }
+    }
+    // Both reset and ring refill already accept a stream. Placing them on
+    // the source-copy stream removes the event record + legacy wait for
+    // every layer, and avoids re-recording a still-pending HIP event.
+    return refresh_residency(to,g,upto,error,refresh_stream);
 }
 
 bool conversation_kv_available(const ConversationKv& image, std::string& error) {

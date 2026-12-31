@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
@@ -68,7 +69,7 @@ _WS_RUN_RE = re.compile(r"[ \t]+")
 _CACHE_MAX_ENTRIES = 256
 _CACHE_MAX_BYTES = 8 * 1024 * 1024
 _CACHE_LOCK = threading.Lock()
-_CACHE: OrderedDict[tuple[str, str, str], str] = OrderedDict()
+_CACHE: OrderedDict[tuple[str, str], tuple[str, int]] = OrderedDict()
 _CACHE_BYTES = 0
 
 
@@ -308,39 +309,34 @@ def _compress_diff(text: str, lines: list[str]) -> str | None:
         return None
     if not ("diff --git " in text or ("--- a/" in text and "+++ b/" in text)):
         return None
-    sections: list[list[str]] = []
-    cur: list[str] = []
-    for line in lines:
-        if line.startswith("diff --git ") and cur:
-            sections.append(cur)
-            cur = [line]
-        else:
-            cur.append(line)
-    if cur:
-        sections.append(cur)
-
+    # Use offsets into the original lines. Holding every section and copying an
+    # entire hunk just to report its first/last lines used to double large diffs.
     out: list[str] = []
-    for sec in sections:
-        header_end = 0
-        while header_end < len(sec) and not sec[header_end].startswith("@@"):
-            header_end += 1
-        body = sec[header_end:]
-        adds = 0
-        dels = 0
-        for ln in body:
-            if len(ln) >= 2:
-                if ln[0] == "+" and ln[1] != "+":
-                    adds += 1
-                elif ln[0] == "-" and ln[1] != "-":
-                    dels += 1
-        if adds + dels > 100 and len(body) > 70:
-            omitted = len(body) - 65
-            out.extend(sec[:header_end])
-            out.extend(body[:40])
-            out.append(f"[... {omitted} diff lines omitted (+{adds}/-{dels}) (context_compress BETA)]")
-            out.extend(body[-25:])
+    start = 0
+    body = None
+    adds = dels = 0
+
+    def emit(end: int) -> None:
+        if body is not None and adds + dels > 100 and end - body > 70:
+            out.extend(lines[start:body + 40])
+            out.append(f"[... {end - body - 65} diff lines omitted (+{adds}/-{dels}) (context_compress BETA)]")
+            out.extend(lines[end - 25:end])
         else:
-            out.extend(sec)
+            out.extend(lines[start:end])
+
+    for i, line in enumerate(lines):
+        if i > start and line.startswith("diff --git "):
+            emit(i)
+            start, body, adds, dels = i, None, 0, 0
+        if body is None:
+            if line.startswith("@@"):
+                body = i
+        elif len(line) >= 2:
+            if line[0] == "+" and line[1] != "+":
+                adds += 1
+            elif line[0] == "-" and line[1] != "-":
+                dels += 1
+    emit(len(lines))
     return "\n".join(out)
 
 
@@ -389,48 +385,44 @@ def _compress_log(lines: list[str]) -> str | None:
         return None
     threshold = max(5, int(n * 0.2))
     log_hits = 0
-    error_indices: list[int] = []
+    # Merge the protected intervals while scanning. A log consisting entirely
+    # of errors needs one interval, not N indices and N overlapping slice writes.
+    spans = [(0, min(25, n))]
+    def keep(lo: int, hi: int) -> None:
+        last_lo, last_hi = spans[-1]
+        if lo <= last_hi + 4:   # omission markers are only emitted for gaps >= 5
+            if hi > last_hi:
+                spans[-1] = (last_lo, hi)
+        else:
+            spans.append((lo, hi))
+
     error_search = _ERROR_LINE_RE.search
     log_search = _LOG_LINE_RE.search
     for i, ln in enumerate(lines):
         if error_search(ln):
             log_hits += 1
-            error_indices.append(i)
+            keep(max(0, i - 3), min(n, i + 4))
         elif log_search(ln):
             log_hits += 1
         elif log_hits + (n - 1 - i) < threshold:
             return None
     if log_hits < threshold:
         return None
-
-    keep = [False] * n
-    head_n = min(25, n)
-    keep[:head_n] = [True] * head_n
-    tail_lo = max(0, n - 35)
-    keep[tail_lo:n] = [True] * (n - tail_lo)
-    for i in error_indices:
-        lo = 0 if i < 3 else i - 3
-        hi = n if i + 4 > n else i + 4
-        keep[lo:hi] = [True] * (hi - lo)
-
-    out: list[str] = []
-    append = out.append
-    extend = out.extend
-    i = 0
-    while i < n:
-        if keep[i]:
-            append(lines[i])
-            i += 1
-            continue
-        j = i
-        while j < n and not keep[j]:
-            j += 1
-        span = j - i
-        if span >= 5:
-            append(f"[... {span} lines omitted (context_compress BETA)]")
-        else:
-            extend(lines[i:j])
-        i = j
+    # Errors near EOF can start after the tail window. Extend the final
+    # spans backwards to include ALL tail rows rather than only their end.
+    tail = max(0, n - 35)
+    while len(spans) > 1 and spans[-1][0] >= tail:
+        spans.pop()
+    keep(tail, n)
+    if len(spans) == 1:
+        return "\n".join(lines)
+    out = []
+    end = 0
+    for lo, hi in spans:
+        if lo != end:
+            out.append(f"[... {lo - end} lines omitted (context_compress BETA)]")
+        out.extend(lines[lo:hi])
+        end = hi
     return "\n".join(out)
 
 
@@ -474,12 +466,18 @@ def compress_text(text: str, mode: str, tool_name: str | None = None) -> str:
     if _is_excluded(tool_name):
         return text
 
-    key = (mode, tool_name or "", text)
-    with _CACHE_LOCK:
-        cached = _CACHE.get(key)
-        if cached is not None:
-            _CACHE.move_to_end(key)
-            return cached
+    # The name only selects the exclusion above. Non-excluded tools share
+    # exactly the same transform. Budget Python string storage, not character
+    # counts (one astral character can widen a whole string to four bytes/char).
+    # Do not hash or lock for an input that cannot possibly fit.
+    source_bytes = sys.getsizeof(text)
+    key = (mode, text) if source_bytes <= _CACHE_MAX_BYTES // 2 else None
+    if key is not None:
+        with _CACHE_LOCK:
+            cached = _CACHE.get(key)
+            if cached is not None:
+                _CACHE.move_to_end(key)
+                return cached[0]
 
     cur = _lossless(text)
     if mode == TOOL and len(cur) >= _MIN_LOSSY_CHARS:
@@ -508,15 +506,15 @@ def compress_text(text: str, mode: str, tool_name: str | None = None) -> str:
     else:
         result = cur
 
-    entry_bytes = len(text) + len(result)
-    if entry_bytes <= _CACHE_MAX_BYTES // 2:
+    entry_bytes = source_bytes + (sys.getsizeof(result) if result is not text else 0)
+    if key is not None and entry_bytes <= _CACHE_MAX_BYTES // 2:
         with _CACHE_LOCK:
             if key not in _CACHE:
-                _CACHE[key] = result
+                _CACHE[key] = (result, entry_bytes)
                 _CACHE_BYTES += entry_bytes
                 while len(_CACHE) > _CACHE_MAX_ENTRIES or _CACHE_BYTES > _CACHE_MAX_BYTES:
-                    old_k, old_v = _CACHE.popitem(last=False)
-                    _CACHE_BYTES -= len(old_k[2]) + len(old_v)
+                    _, (_, old_bytes) = _CACHE.popitem(last=False)
+                    _CACHE_BYTES -= old_bytes
     return result
 
 
@@ -691,18 +689,17 @@ def compress_messages(
                 "watermark_index": start_idx,
             }
         tool_names = None
-        out: list[dict[str, Any]] = []
+        out: list[dict[str, Any]] | None = None
         compressed = 0
         chars_before = 0
         chars_after = 0
-        for idx, msg in enumerate(messages):
-            if idx < start_idx or not isinstance(msg, dict) or msg.get("role") != "tool":
-                out.append(msg)
+        for idx in range(start_idx, len(messages)):
+            msg = messages[idx]
+            if not isinstance(msg, dict) or msg.get("role") != "tool":
                 continue
             content = msg.get("content")
             if isinstance(content, str):
                 if len(content) < _MIN_COMPRESS_CHARS:
-                    out.append(msg)
                     continue
                 if tool_names is None:
                     tool_names = _resolve_tool_names(messages)
@@ -711,30 +708,29 @@ def compress_messages(
                     compressed += 1
                     chars_before += len(content)
                     chars_after += len(new_text)
-                    out.append({**msg, "content": new_text})
-                else:
-                    out.append(msg)
+                    if out is None:
+                        out = messages.copy()
+                    out[idx] = {**msg, "content": new_text}
             elif isinstance(content, list):
-                new_parts: list[Any] = []
-                changed = False
-                for part in content:
+                new_parts = None
+                for pos, part in enumerate(content):
                     orig = part.get("text") if isinstance(part, dict) and part.get("type") == "text" else None
                     if isinstance(orig, str) and len(orig) >= _MIN_COMPRESS_CHARS:
                         if tool_names is None:
                             tool_names = _resolve_tool_names(messages)
                         new_text = compress_text(orig, eff_mode, tool_names[idx])
                         if new_text != orig:
-                            changed = True
                             compressed += 1
                             chars_before += len(orig)
                             chars_after += len(new_text)
-                            new_parts.append({**part, "text": new_text})
-                            continue
-                    new_parts.append(part)
-                out.append({**msg, "content": new_parts} if changed else msg)
-            else:
-                out.append(msg)
-        return out, {
+                            if new_parts is None:
+                                new_parts = content.copy()
+                            new_parts[pos] = {**part, "text": new_text}
+                if new_parts is not None:
+                    if out is None:
+                        out = messages.copy()
+                    out[idx] = {**msg, "content": new_parts}
+        return (out if out is not None else messages), {
             "applied": True,
             "compressed": compressed,
             "chars_before": chars_before,

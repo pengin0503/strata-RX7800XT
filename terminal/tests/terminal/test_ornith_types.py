@@ -151,13 +151,15 @@ class Importer(unittest.TestCase):
         self.assertEqual(code, 0, out.getvalue()[:500])
         self.assertEqual(plan["candidate_selection"]["family"], "ornith")
 
-    def test_an_unsupported_quant_is_refused_with_the_existing_words(self):
+    def test_unsupported_native_quant_is_recognized_without_setup_claim(self):
         types = self.small_table()
         down = next(n for n in types if n.endswith("ffn_down_exps.weight"))
         plan = models.plan_import(str(self.put("Ornith-1.5-35B-Q4_K_M.gguf", {**types, down: 1})))
-        self.assertIsNone(plan["candidate_selection"])
-        self.assertIn("unsupported_or_missing_architecture", plan["issues"])
-        self.assertIn(models.UNSUPPORTED_MODEL_TYPE, plan["messages"])
+        self.assertEqual(plan["issues"], [])
+        self.assertEqual(plan["execution_compatibility"], "unverified")
+        self.assertTrue(plan["candidate_selection"]["external_engine_candidate"])
+        self.assertNotIn("setup_args_hint", plan["candidate_selection"])
+        self.assertTrue(any("Native tensor contract does not match" in m for m in plan["messages"]))
 
 
 class FitFigures(unittest.TestCase):

@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <random>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -182,6 +183,33 @@ static bool test_prepared_row_decoder() {
             :std::bit_cast<uint32_t>(sq::fp16_to_fp32(static_cast<uint16_t>(i)));
         ok &= std::bit_cast<uint32_t>(out[i])==ref;
     }
+    // Every short tail through multiple SIMD widths, with nonfinite
+    // source at the vector boundary and guard floats after the destination.
+    for (size_t n=1; n<=65; ++n) {
+        std::vector<uint8_t> raw(1+2*n);
+        std::vector<float> dst(n+2, 987.25f);
+        for (size_t i=0;i<n;++i) {
+            uint16_t h=static_cast<uint16_t>(i*577u);
+            if (i==n/2) h=0x7c01u; // signaling NaN payload
+            std::memcpy(raw.data()+1+2*i,&h,2);
+        }
+        for (auto type : {sq::Type::F16,sq::Type::BF16}) {
+            for (auto policy : {sq::HalfNanPolicy::Arithmetic,sq::HalfNanPolicy::PreservePayload}) {
+                auto plan=sq::prepare_f32_row_decoder(type,static_cast<int64_t>(n),policy);
+                ok &= plan && plan.decode(raw.data()+1,dst.data()+1);
+                ok &= dst.front()==987.25f && dst.back()==987.25f;
+                for(size_t i=0;i<n;++i) {
+                    uint16_t h; std::memcpy(&h,raw.data()+1+2*i,2);
+                    uint32_t wanted;
+                    if (type==sq::Type::BF16) wanted=uint32_t(h)<<16;
+                    else if (policy==sq::HalfNanPolicy::PreservePayload && (h&0x7fffu)>0x7c00u)
+                        wanted=(uint32_t(h&0x8000u)<<16)|0x7f800000u|(uint32_t(h&0x3ffu)<<13);
+                    else wanted=std::bit_cast<uint32_t>(sq::fp16_to_fp32(h));
+                    ok &= std::bit_cast<uint32_t>(dst[i+1])==wanted;
+                }
+            }
+        }
+    }
     ok &= !bf.decode(nullptr,out.data());
 
     // Prepared packed rows remain bit-identical to the established decoder.
@@ -191,6 +219,30 @@ static bool test_prepared_row_decoder() {
     ok &= q && q.row_bytes()==packed.size() && q.decode(packed.data(),direct.data());
     ok &= sq::dequant_row(sq::Type::Q4_K,packed.data(),ref.data(),512);
     ok &= std::memcmp(direct.data(),ref.data(),512*sizeof(float))==0;
+    // All prepared SIMD code-layouts versus the unchanged scalar row
+    // oracle. Include sign-zero, subnormal, Inf/sNaN/qNaN scale blocks
+    // and every packed byte/code index across the randomized fixture.
+    std::mt19937 rng(9281);
+    constexpr uint16_t half_scales[] = {0,0x8000,1,0x8001,0x3c00,0xbc00,0x7bff,0x7c00,0x7c01,0xfe11};
+    for (auto type : {sq::Type::Q8_0,sq::Type::Q4_0,sq::Type::IQ4_NL,sq::Type::MXFP4,
+                      sq::Type::NVFP4,sq::Type::IQ4_XS,sq::Type::Q2_0}) {
+        const auto* info=sq::type_info(type);
+        const int64_t cols=int64_t(info->blck)*127;
+        const auto plan=sq::prepare_f32_row_decoder(type,cols);
+        std::vector<uint8_t> weights(plan.row_bytes());
+        for (auto& b:weights) b=uint8_t(rng());
+        if(type!=sq::Type::MXFP4 && type!=sq::Type::NVFP4) {
+            for(size_t b=0;b<127;++b) {
+                const uint16_t h=half_scales[b%(sizeof(half_scales)/sizeof(half_scales[0]))];
+                std::memcpy(weights.data()+b*info->bytes,&h,sizeof(h));
+            }
+        }
+        std::vector<float> baseline(size_t(cols),-7.0f),result(size_t(cols)+2,-7.0f);
+        ok &= plan && sq::dequant_row(type,weights.data(),baseline.data(),cols);
+        ok &= plan.decode(weights.data(),result.data()+1);
+        ok &= std::memcmp(baseline.data(),result.data()+1,size_t(cols)*sizeof(float))==0;
+        ok &= result.front()==-7.0f && result.back()==-7.0f;
+    }
     std::printf("prepared CPU row decoder all-half/shape/quant parity: %s\n",ok?"PASS":"FAIL");
     return ok;
 }

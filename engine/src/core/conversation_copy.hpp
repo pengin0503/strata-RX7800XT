@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strata/core/conversation_cache.hpp"
+#include "strata/core/device_error_exit.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/home_cpus.hpp"
@@ -34,9 +35,9 @@ void conversation_checkpoint_test_hook(void (*hook)(int point));
 }
 namespace strata::core::conversation_detail {
 
-/// The private copy streams and ordering events (below) belong to a thread, but a thread can be short-lived: the layer
+/// The private copy streams (below) belong to a thread, but a thread can be short-lived: the layer
 /// split's later stages run each prompt chunk on a fresh std::async thread, and a checkpoint part is saved on it.  The
-/// handles used to be created per thread and never destroyed, so every such thread left one stream and one event per
+/// handles used to be created per thread and never destroyed, so every such thread left a stream per
 /// device behind - a few MiB of VRAM per long cold prompt on the later cards, until a stream could not be created any
 /// more and the copy failed with "out of memory" (#3350, #3470).  Now a thread hands its handles back to a process-wide
 /// pool when it ends and the next thread takes them: the number of handles is the number of threads copying at once.
@@ -44,31 +45,24 @@ namespace strata::core::conversation_detail {
 struct CopyHandlePool {
     std::mutex mu;
     std::vector<std::vector<cudaStream_t>> streams;   // free ones, by device
-    std::vector<std::vector<cudaEvent_t>> events;
 #if defined(STRATA_USE_HIP)
     std::vector<void*> hip_bounces;                   // pooled 2 MiB pinned bounce buffers for pageable host <-> GPU copies (v0.2.37 #10402)
 #endif
-    long streams_created = 0, events_created = 0;
+    long streams_created = 0;
 };
 inline CopyHandlePool& copy_handle_pool() {
     static CopyHandlePool* p = new CopyHandlePool;
     return *p;
 }
-/// How many streams / events the process has created for these copies (tests: it stays at the peak number of threads
+/// How many streams the process has created for these copies (tests: it stays at the peak number of threads
 /// copying at once, not at the number of threads that ever copied).
 inline long copy_streams_created() {
     CopyHandlePool& p = copy_handle_pool();
     std::lock_guard<std::mutex> lk(p.mu);
     return p.streams_created;
 }
-inline long copy_events_created() {
-    CopyHandlePool& p = copy_handle_pool();
-    std::lock_guard<std::mutex> lk(p.mu);
-    return p.events_created;
-}
 struct ThreadCopyHandles {
     std::vector<cudaStream_t> streams;   // by device, nullptr = none yet
-    std::vector<cudaEvent_t> events;
 #if defined(STRATA_USE_HIP)
     void* hip_bounce = nullptr;
 #endif
@@ -79,11 +73,8 @@ struct ThreadCopyHandles {
         CopyHandlePool& p = copy_handle_pool();
         std::lock_guard<std::mutex> lk(p.mu);
         if (p.streams.size() < streams.size()) p.streams.resize(streams.size());
-        if (p.events.size() < events.size()) p.events.resize(events.size());
         for (size_t d = 0; d < streams.size(); ++d)
             if (streams[d]) p.streams[d].push_back(streams[d]);
-        for (size_t d = 0; d < events.size(); ++d)
-            if (events[d]) p.events[d].push_back(events[d]);
 #if defined(STRATA_USE_HIP)
         if (hip_bounce) p.hip_bounces.push_back(hip_bounce);
 #endif
@@ -116,7 +107,10 @@ inline cudaError_t private_stream_for_dev(int dev, cudaStream_t& s) {
             // for other threads' queued copies while those threads wait for this lock, deadlocking the pool.
             lk.unlock();
             cudaError_t e = cudaStreamCreateWithFlags(&streams[(size_t) dev], cudaStreamNonBlocking);
-            if (e != cudaSuccess) { streams[(size_t) dev] = nullptr; return e; }
+            if (e != cudaSuccess || !streams[(size_t)dev]) {
+                streams[(size_t)dev]=nullptr;
+                return e==cudaSuccess?cudaErrorInvalidValue:e;
+            }
             lk.lock();
             ++p.streams_created;
         }
@@ -130,6 +124,35 @@ inline cudaError_t private_stream(cudaStream_t& s) {
     cudaError_t e = cudaGetDevice(&dev);
     if (e != cudaSuccess) return e;
     return private_stream_for_dev(dev, s);
+}
+
+/// Error cleanup must never allocate a fresh stream as a substitute for
+/// the receipt of a previously queued DMA. No handle means no work was
+/// submitted by this thread/device in this private copy path.
+inline cudaError_t existing_private_stream(cudaStream_t& out) {
+    out=nullptr;
+    int dev=-1;
+    const auto e=cudaGetDevice(&dev);
+    if(e!=cudaSuccess) return e;
+    if(dev<0) return cudaErrorInvalidDevice;
+    const auto& streams=thread_copy_handles().streams;
+    if(size_t(dev)<streams.size()) out=streams[size_t(dev)];
+    return cudaSuccess;
+}
+
+// Returning a recoverable copy error is safe only after DMA completion
+// has been positively established. The caller may free its source/dst,
+// or the next thread may reuse our pinned bounce from the pool.
+inline void require_copy_stream_complete(cudaStream_t s,const char* where) {
+    if(!s) return;
+    const auto e=cudaStreamSynchronize(s);
+    if(e!=cudaSuccess) core::exit_device_error(where,cudaGetErrorString(e));
+}
+inline void drain_existing_copy_stream(const char* where) {
+    cudaStream_t s=nullptr;
+    const auto e=existing_private_stream(s);
+    if(e!=cudaSuccess) core::exit_device_error(where,cudaGetErrorString(e));
+    require_copy_stream_complete(s,where);
 }
 
 /// #2409: true when a copy on `dev` from this thread needs no new stream: the thread has one, or a thread that ended left
@@ -184,7 +207,7 @@ inline cudaError_t hip_bounce_buffer(void*& out) {
             slot = p.hip_bounces.back();
             p.hip_bounces.pop_back();
         } else {
-            lk.unlock();   // allocate outside the pool's lock, as stream/event creation (#9114 / #11313)
+            lk.unlock();   // allocate outside the pool's lock, as stream creation (#9114 / #11313)
             const hipError_t e = hipHostMalloc(&slot, kHipBounceBytes, hipHostMallocDefault);
             if (e != hipSuccess) { slot = nullptr; return e; }
         }
@@ -195,7 +218,7 @@ inline cudaError_t hip_bounce_buffer(void*& out) {
 #endif
 
 /// `queued`: the copy is only queued on the private stream, and the caller synchronizes the device (or orders a
-/// later launch after it with order_after_queued) before anything reads the target or writes the source.
+/// subsequent work on this same private stream) before anything reads the target or writes the source.
 inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bool queued = false) {
     if (const long at = test_copy_fail_at(); at > 0) {
         static std::atomic<long> copies{0};
@@ -233,14 +256,18 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
                     if (dst_dev) {
                         std::memcpy(bounce, sp, n);
                         e = hipMemcpyAsync(dp, bounce, n, hipMemcpyHostToDevice, s);
-                        if (e != hipSuccess) return e;
-                        e = hipStreamSynchronize(s);
-                        if (e != hipSuccess) return e;
+                        if (e != hipSuccess) {
+                            require_copy_stream_complete(s,"conversation HIP bounce submit failure");
+                            return e;
+                        }
+                        require_copy_stream_complete(s,"conversation HIP bounce completion");
                     } else {
                         e = hipMemcpyAsync(bounce, sp, n, hipMemcpyDeviceToHost, s);
-                        if (e != hipSuccess) return e;
-                        e = hipStreamSynchronize(s);
-                        if (e != hipSuccess) return e;
+                        if (e != hipSuccess) {
+                            require_copy_stream_complete(s,"conversation HIP bounce submit failure");
+                            return e;
+                        }
+                        require_copy_stream_complete(s,"conversation HIP bounce completion");
                         std::memcpy(dp, bounce, n);
                     }
                     dp += n;
@@ -254,10 +281,14 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
     }
 #endif
     e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, s);
-    if (e != cudaSuccess || queued) return e;
-    e = cudaStreamSynchronize(s);
+    if (e != cudaSuccess) {
+        require_copy_stream_complete(s,"conversation copy submit failure");
+        return e;
+    }
+    if (queued) return e;
+    require_copy_stream_complete(s,"conversation copy completion");
     core::progress_beat();   // #2049: a parked conversation is many of these; each one that lands is progress
-    return e;
+    return cudaSuccess;
 }
 
 /// #2049 #2065 #1971: a host-to-host copy that tells the watchdog it is moving.  Parked state (the running
@@ -371,37 +402,6 @@ inline std::vector<ConversationCheckpoint> copy_checkpoints_beating(const std::v
         }
     }
     return out;
-}
-
-/// Work queued on the legacy stream after this call starts after every copy this thread queued on the current
-/// device's private stream (an event the legacy stream waits for; no host wait).
-inline cudaError_t order_after_queued() {
-    int dev = 0;
-    cudaError_t e = cudaGetDevice(&dev);
-    if (e != cudaSuccess) return e;
-    cudaStream_t s = nullptr;
-    e = private_stream_for_dev(dev, s);
-    if (e != cudaSuccess) return e;
-    std::vector<cudaEvent_t>& events = thread_copy_handles().events;
-    if (dev < 0) dev = 0;
-    if ((size_t) dev >= events.size()) events.resize((size_t) dev + 1, nullptr);
-    if (!events[(size_t) dev]) {
-        CopyHandlePool& p = copy_handle_pool();
-        std::unique_lock<std::mutex> lk(p.mu);
-        if ((size_t) dev < p.events.size() && !p.events[(size_t) dev].empty()) {
-            events[(size_t) dev] = p.events[(size_t) dev].back();
-            p.events[(size_t) dev].pop_back();
-        } else {
-            lk.unlock();   // created outside the pool's lock, as the stream above (#9114 / #11313)
-            e = cudaEventCreateWithFlags(&events[(size_t) dev], cudaEventDisableTiming);
-            if (e != cudaSuccess) { events[(size_t) dev] = nullptr; return e; }
-            lk.lock();
-            ++p.events_created;
-        }
-    }
-    e = cudaEventRecord(events[(size_t) dev], s);
-    if (e != cudaSuccess) return e;
-    return cudaStreamWaitEvent(nullptr, events[(size_t) dev], 0);
 }
 
 } // namespace strata::core::conversation_detail

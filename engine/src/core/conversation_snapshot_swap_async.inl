@@ -230,33 +230,76 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
         error = "conversation snapshot: cannot verify failed K/V host transfer";
         return false;
     }
-    std::array<uint8_t, 65536> buffer;
-    uint64_t hash = 1469598103934665603ull;
-    auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash) {
-        if (bytes == 0) return true;
-        if (device == nullptr || expected == nullptr) {
-            error = "conversation snapshot: missing verification buffer";
+    // Read-only validation of a long prompt used to submit one D2H
+    // transfer + wait for every 64 KiB. Match the HIP VMM/bounce granule
+    // instead: at most 2 MiB reusable scratch, no full KV duplicate.
+    constexpr size_t kVerifyChunk=2u<<20;
+    std::array<uint8_t,65536> fallback;
+    thread_local std::unique_ptr<uint8_t[]> scratch;
+    uint8_t* buffer=nullptr;
+    size_t buffer_bytes=0;
+    uint64_t hash=1469598103934665603ull;
+    auto compare_bytes=[&](const uint8_t* actual,const uint8_t* expected,size_t n,bool include_hash) {
+        if(std::memcmp(actual,expected,n)!=0) {
+            error="conversation snapshot: restored K/V bytes differ";
             return false;
         }
-        for (size_t offset = 0; offset < bytes;) {
-            const size_t n = std::min(buffer.size(), bytes - offset);
-            if (!transfer(buffer.data(), static_cast<const uint8_t*>(device) + offset, n, error)) return false;
-            if (std::memcmp(buffer.data(), expected + offset, n) != 0) {
-                error = "conversation snapshot: restored K/V bytes differ";
-                return false;
+        if(include_hash) for(size_t i=0;i<n;++i){hash^=actual[i];hash*=1099511628211ull;}
+        return true;
+    };
+    auto compare=[&](const void* source,const uint8_t* expected,size_t bytes,bool include_hash,bool cpu=false) {
+        if(!bytes) return true;
+        if(!source || !expected) {error="conversation snapshot: missing verification buffer";return false;}
+        if(!cpu && !buffer) {
+            if(!scratch) scratch.reset(new(std::nothrow) uint8_t[kVerifyChunk]);
+            buffer=scratch?scratch.get():fallback.data();
+            buffer_bytes=scratch?kVerifyChunk:fallback.size();
+        }
+        const auto* src=static_cast<const uint8_t*>(source);
+        for(size_t offset=0;offset<bytes;) {
+            size_t n=(std::min)(cpu?kVerifyChunk:buffer_bytes,bytes-offset);
+#if defined(STRATA_USE_HIP)
+            // The bounce mechanism already splits at 2 MiB VMM boundaries.
+            // Use the same boundary here so a read-back chunk incurs only
+            // one driver submission rather than a hidden extra split.
+            if(!cpu) n=(std::min)(n,kVerifyChunk-(reinterpret_cast<uintptr_t>(src+offset)&(kVerifyChunk-1)));
+#endif
+            const uint8_t* actual=src+offset;
+            if(!cpu) {
+                if(!transfer(buffer,actual,n,error)) return false;
+                actual=buffer;
             }
-            if (include_hash) for (size_t i = 0; i < n; ++i) { hash ^= buffer[i]; hash *= 1099511628211ull; }
-            offset += n;
+            if(!compare_bytes(actual,expected+offset,n,include_hash)) return false;
+            core::progress_beat();
+            offset+=n;
         }
         return true;
     };
-    const std::array<const ConversationBuffer*, 5> saved = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
-    const auto authoritative = pools(st);
-    for (size_t i = 0; i < saved.size(); ++i) {
-        if (saved[i]->empty()) continue;
-        if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                const void* dev_ptr = authoritative[i] ? static_cast<const uint8_t*>(authoritative[i]) + at : nullptr;
-                return compare(dev_ptr, p, n, true);
+    const std::array<const ConversationBuffer*,5> saved={&image.k,&image.v,&image.k_scale,&image.v_scale,&image.pooled};
+    const auto authoritative=pools(st);
+    const std::array<size_t,5> sizes={image.k.size(),image.v.size(),image.k_scale.size(),image.v_scale.size(),image.pooled.size()};
+    std::array<uint8_t*,4> cpu_parts{};
+    // The four streamed planes are authoritative in registered host RAM.
+    // Use the same verified alias translation as save/restore, never cast
+    // an unproved GPU alias to a CPU pointer. One device fence establishes
+    // visibility before the CPU reads them.
+    const bool cpu_direct=park_host_memcpy_on() &&
+        std::any_of(sizes.begin(),sizes.begin()+4,[](size_t n){return n!=0;}) &&
+        host_parts(st,authoritative,sizes,cpu_parts);
+    if(cpu_direct) {
+        const auto rc=cudaDeviceSynchronize();
+        if(rc!=cudaSuccess) {
+            error=std::string("conversation snapshot: verification visibility: ")+cudaGetErrorString(rc);
+            return false;
+        }
+    }
+    for(size_t i=0;i<saved.size();++i) {
+        if(saved[i]->empty()) continue;
+        const bool cpu=cpu_direct && i<cpu_parts.size();
+        const void* base=cpu?cpu_parts[i]:authoritative[i];
+        if(!saved[i]->visit(0,saved[i]->size(),[&](const uint8_t* p,size_t n,size_t at) {
+                const void* src=base?static_cast<const uint8_t*>(base)+at:nullptr;
+                return compare(src,p,n,true,cpu);
             })) return false;
     }
     if (st.kv_mode == 2 && image.cells > 0) {
@@ -342,14 +385,21 @@ bool conversation_park_async_begin(size_t need) {
     }
     if (a.stream != nullptr && a.dev != dev) {
         const int cur = dev;
-        (void) cudaSetDevice(a.dev); (void) cudaStreamDestroy(a.stream);
-        (void) cudaFreeHost(a.host[0]); (void) cudaFreeHost(a.host[1]); (void) cudaSetDevice(cur);
+        auto check=[&](cudaError_t e) { if(e!=cudaSuccess) exit_device_error("conversation park device handoff",cudaGetErrorString(e)); };
+        check(cudaSetDevice(a.dev));
+        for(auto& event:a.done) if(event) { check(cudaEventDestroy(event));event=nullptr; }
+        check(cudaStreamDestroy(a.stream));
+        check(cudaFreeHost(a.host[0]));check(cudaFreeHost(a.host[1]));check(cudaSetDevice(cur));
         a.stream = nullptr; a.host[0] = a.host[1] = nullptr;
     }
     a.dev = dev;
     if (a.stream == nullptr &&
         (cudaStreamCreateWithFlags(&a.stream, cudaStreamNonBlocking) != cudaSuccess ||
-         cudaMallocHost(&a.host[0], kParkPiece) != cudaSuccess || cudaMallocHost(&a.host[1], kParkPiece) != cudaSuccess)) {
+         cudaMallocHost(&a.host[0], kParkPiece) != cudaSuccess || cudaMallocHost(&a.host[1], kParkPiece) != cudaSuccess ||
+         cudaEventCreateWithFlags(&a.done[0],cudaEventDisableTiming|cudaEventBlockingSync)!=cudaSuccess ||
+         cudaEventCreateWithFlags(&a.done[1],cudaEventDisableTiming|cudaEventBlockingSync)!=cudaSuccess ||
+         !a.stream || !a.host[0] || !a.host[1] || !a.done[0] || !a.done[1])) {
+        for(auto& event:a.done) if(event) { (void)cudaEventDestroy(event);event=nullptr; }
         if (a.host[0]) (void) cudaFreeHost(a.host[0]);
         if (a.host[1]) (void) cudaFreeHost(a.host[1]);
         if (a.stream) (void) cudaStreamDestroy(a.stream);
@@ -387,8 +437,9 @@ void conversation_park_async_abandon() {
     if (!a.active) return;
     a.active = false;
     a.items.clear();
-    cudaStream_t s = nullptr;
-    if (conversation_detail::private_stream(s) == cudaSuccess) (void) stream_sync_if_busy(s);   // nothing reads the stage after
+    // Do not release a stage/slot to another park until all its queued
+    // D2D writes have completed, even on an error-abandoned capture.
+    conversation_detail::drain_existing_copy_stream("conversation park abandon DMA receipt");
     (void) cudaGetLastError();
     if (a.slot != nullptr) { vram_kv_release(*a.slot); a.slot = nullptr; a.slot_tag = 0; }   // (STRATA_PARK_VRAM_MIB)
 }
@@ -399,13 +450,20 @@ bool conversation_park_async_launch(std::shared_future<int>& completion, std::st
     if (!a.active) return true;
     a.active = false;
     cudaStream_t s = nullptr;
-    cudaError_t e = conversation_detail::private_stream(s);
-    if (e == cudaSuccess) e = stream_sync_if_busy(s);   // the device-to-device copies into the stage
-    if (e != cudaSuccess) {
-        a.items.clear();
-        if (a.slot != nullptr) { vram_kv_release(*a.slot); a.slot = nullptr; a.slot_tag = 0; }   // (STRATA_PARK_VRAM_MIB)
-        error = std::string("conversation snapshot stage: ") + cudaGetErrorString(e);
-        return false;
+    cudaError_t e = conversation_detail::existing_private_stream(s);
+    if(e!=cudaSuccess) exit_device_error("conversation park stage receipt",cudaGetErrorString(e));
+    if(!s && !a.items.empty()) exit_device_error("conversation park stage receipt","missing stream for queued stage copies");
+    if(s) {
+        e=stream_sync_if_busy(s); // normal completion retains query-first path
+        if(e!=cudaSuccess) {
+            // A failed query/wait is not completion. Only a successful
+            // drain permits releasing the stage or slot on this error.
+            conversation_detail::require_copy_stream_complete(s,"conversation park stage failure cleanup");
+            a.items.clear();
+            if(a.slot!=nullptr) {vram_kv_release(*a.slot);a.slot=nullptr;a.slot_tag=0;}
+            error=std::string("conversation snapshot stage: ")+cudaGetErrorString(e);
+            return false;
+        }
     }
     // STRATA_PARK_VRAM_MIB: the host copies read the slot; it stays until the image and its K/V layers go (their tokens)
     const uint8_t* stage = a.slot != nullptr ? static_cast<const uint8_t*>(a.slot->p) : a.stage;
@@ -423,13 +481,12 @@ bool conversation_park_async_launch(std::shared_future<int>& completion, std::st
     const int dev = a.dev;
     std::lock_guard<std::mutex> lk(a.mu);
     // two pinned pieces in turn: the next piece's DMA runs while this one is copied into its segment
-    auto copy = [items = std::move(items), stage, h0 = host[0], h1 = host[1], st, dev] {
+    const std::array<cudaEvent_t,2> done{a.done[0],a.done[1]};
+    auto copy = [items = std::move(items), stage, h0 = host[0], h1 = host[1], st, dev,done] {
         void* host[2] = {h0, h1};
         conversation_detail::background_thread_placement();
-        cudaEvent_t done[2] = {nullptr, nullptr};
         cudaError_t e = cudaSetDevice(dev);
-        if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming | cudaEventBlockingSync);
-        if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming | cudaEventBlockingSync);
+        if(e!=cudaSuccess) return static_cast<int>(e); // no DMA was submitted by this worker
         struct Piece { uint8_t* dst; size_t n; };
         Piece held[2] = {{nullptr, 0}, {nullptr, 0}};
         int b = 0;
@@ -452,8 +509,11 @@ bool conversation_park_async_launch(std::shared_future<int>& completion, std::st
         }
         land(b);
         land(b ^ 1);
-        if (e != cudaSuccess) (void) stream_sync_if_busy(st);
-        for (cudaEvent_t d : done) if (d) (void) cudaEventDestroy(d);
+        if (e != cudaSuccess)
+            conversation_detail::require_copy_stream_complete(st,"conversation park worker failure cleanup");
+        // Each event is waited before reuse, and the worker is joined
+        // before another park. Retain the event pair for the lifetime of
+        // the stream rather than creating/destroying it on every park.
         return static_cast<int>(e);
     };
     try {

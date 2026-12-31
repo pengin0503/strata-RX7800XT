@@ -20,9 +20,11 @@ function fullPath(input, preserveGgufAlias = false) {
   }
   const path = input.trim().replace(/^~(?=$|[\\/])/, homedir());
   if (!isAbsolute(path)) throw new Error('Enter a full path.');
+  // GGUF intake resolves and validates the complete lexical set itself.
+  // Avoid a redundant filesystem walk before its cache/preflight.
+  if(preserveGgufAlias&&/\.gguf$/i.test(path))return path;
   try {
-    const real = realpathSync(path);
-    return preserveGgufAlias && /\.gguf$/i.test(path) ? path : real;
+    return realpathSync(path);
   } catch {
     throw new Error('This file or folder is unavailable. Check its location and permissions.');
   }
@@ -60,11 +62,17 @@ export function browseLocalModels(input) {
 // summary, never tensor names or weights. Revalidate *every* alias and inode
 // with nanosecond stamps before using it; users can replace/retarget GGUFs.
 const ggufSetCache = new Map();
-const MAX_GGUF_SETS = 16, MAX_GGUF_SUMMARY_BYTES = 2 * 1024 ** 2;
+const MAX_GGUF_SETS = 16, MAX_GGUF_SUMMARY_BYTES = 2 * 1024 ** 2, MAX_GGUF_CACHE_BYTES=8 * 1024 ** 2;
+let ggufCacheBytes=0;
+function deleteGgufSet(key){
+ const entry=ggufSetCache.get(key);
+ if(entry){ggufCacheBytes-=entry.charge;ggufSetCache.delete(key);}
+}
 function currentGgufFile(file) {
   try {
-    const alias = file.alias ?? file.path;
-    if (realpathSync(alias) !== file.path) return false;
+    // An originally canonical filename is bound by the inode/stat stamp;
+    // only a lexical alias needs its target resolved again.
+    if (file.alias && realpathSync(file.alias) !== file.path) return false;
     const s = statSync(file.path,{bigint:true});
     return s.isFile() && ggufStatIdentity(s) === file.identity;
   } catch { return false; }
@@ -84,17 +92,26 @@ function copyGgufSummary(model) {
   return {...model,m,nativeRoles,layerWireBytes:model.layerWireBytes.slice(),files:model.files.map(f=>({...f})),names:model.names.slice(),tensorTypes:model.tensorTypes.slice()};
 }
 function getGgufSet(key) {
-  const cached = ggufSetCache.get(key);
-  if (!cached) return null;
-  if (!cached.files.every(currentGgufFile)) { ggufSetCache.delete(key); return null; }
-  ggufSetCache.delete(key); ggufSetCache.set(key,cached);
-  return copyGgufSummary(cached);
+  const entry = ggufSetCache.get(key);
+  if (!entry) return null;
+  if (!entry.model.files.every(currentGgufFile)) { deleteGgufSet(key); return null; }
+  ggufSetCache.delete(key); ggufSetCache.set(key,entry);
+  return copyGgufSummary(entry.model);
 }
 function putGgufSet(key,model) {
-  const rough = JSON.stringify(model.m).length*2 + model.nativeRoles.size*256 + model.files.length*512;
+  // Estimate retained summary size without constructing a second serialized
+  // metadata document. Container overhead is deliberately conservative.
+  let rough=512+model.layerWireBytes.length*8+model.tensorTypes.length*8;
+  for(const [k,v] of Object.entries(model.m))rough+=128+k.length*2+
+    (typeof v==='string'?v.length*2:Array.isArray(v?.values)?v.values.length*8:0);
+  for(const [k,v] of model.nativeRoles)rough+=192+k.length*2+v.shape.length*8;
+  for(const f of model.files)rough+=512+2*(f.path.length+(f.alias?.length??0)+f.identity.length);
+  deleteGgufSet(key);
   if (rough > MAX_GGUF_SUMMARY_BYTES) return model;
-  if(ggufSetCache.size>=MAX_GGUF_SETS&&!ggufSetCache.has(key))ggufSetCache.delete(ggufSetCache.keys().next().value);
-  ggufSetCache.set(key,copyGgufSummary(model));
+  while(ggufSetCache.size>=MAX_GGUF_SETS||ggufCacheBytes+rough>MAX_GGUF_CACHE_BYTES)
+    deleteGgufSet(ggufSetCache.keys().next().value);
+  ggufSetCache.set(key,{model:copyGgufSummary(model),charge:rough});
+  ggufCacheBytes+=rough;
   return model;
 }
 
@@ -116,19 +133,27 @@ export function inspectGgufSet(file) {
   // not stat/access the requested shard and resolve the first shard twice.
   const cached = getGgufSet(firstAlias);
   if (cached) return cached;
-  if (!statSync(file).isFile()) throw new Error('Select the model’s .gguf file, rather than its folder.');
-  accessSync(file, constants.R_OK);
-  const tensorNames = new Set();
-  if (split) {
+  // A complete lexical set is a prerequisite for any expensive tokenizer
+  // scan. Resolve each member once, including actual inode identity so hard
+  // links cannot masquerade as multiple shards.
+  const shardPaths=[], seenInodes=new Set();
+  const namedCount=split?Number(split[3]):1;
+  for(let i=0;i<namedCount;i++){
+    const alias=split?join(requestedShardDir,`${split[1]}-${String(i+1).padStart(5,'0')}-of-${split[3]}${split[4]}`):firstAlias;
     try {
-      file = realpathSync(firstAlias);
-      if (!statSync(file).isFile()) throw new Error('not a file');
-    } catch {
-      throw new Error('The first shard is missing or invalid. Keep all model shards in the same folder.');
+      const path=realpathSync(alias), st=statSync(path,{bigint:true});
+      if(!st.isFile())throw new Error('not a file');
+      const inode=st.dev.toString()+':'+st.ino.toString();
+      if(seenInodes.has(inode))throw new Error('Duplicate shard target detected.');
+      seenInodes.add(inode);
+      shardPaths.push({alias,path,identity:ggufStatIdentity(st)});
+    }catch(e){
+      if(i===0&&split)throw new Error('The first shard is missing or invalid. Keep all model shards in the same folder.');
+      throw new Error(`${basename(alias)}: ${e.message} Keep every shard in the same folder.`);
     }
-  } else {
-    file = realpathSync(firstAlias);
   }
+  file=shardPaths[0].path;
+  const tensorNames=new Set();
   const selected = readGGUF(file, tensorNames);
   const m = selected.metadata;
   const declared = m['split.tensors.count'];
@@ -143,28 +168,17 @@ export function inspectGgufSet(file) {
   if (m['general.type'] && m['general.type'] !== 'model') throw new Error('This is an adapter or auxiliary file. Choose the full model GGUF.');
   const count = m['split.count'] ?? 1;
   if (!Number.isInteger(count) || count < 1 || count > 256) throw new Error('This split model has an unsupported number of shards.');
-  const shardDir = split ? requestedShardDir : dirname(firstAlias);
   const files = [], names = [], tensorTypes = new Set(), nativeRoles = new Map();
-  const seenShards = new Set();
   let totalTensors = 0, parameters = 0, otherWireBytes=0, knownWire=true;
   const layerCount=m[arch+'.block_count'];
   const layerWireBytes=Number.isSafeInteger(layerCount)&&layerCount>0&&layerCount<=4096?Array(layerCount).fill(0):[];
   for (let i = 0; i < count; i++) {
-    const path = count === 1 ? firstAlias : join(shardDir, `${split[1]}-${String(i + 1).padStart(5, '0')}-of-${split[3]}${split[4]}`);
+    const {alias:path,path:realShard,identity}=shardPaths[i];
     let info;
-    let realShard;
     try {
-      realShard = realpathSync(path);
-      if(i===0 && realShard!==file)throw new Error('GGUF changed during metadata inspection; try again.');
-      if (seenShards.has(realShard)) {
-        throw new Error('Duplicate shard target detected.');
-      }
-      seenShards.add(realShard);
-      if (split && i + 1 === Number(split[2]) && realShard !== realpathSync(requested)) {
-        throw new Error('The selected shard belongs to a different set.');
-      }
-      info = i === 0 ? selected : readGGUF(realShard, tensorNames);
-    } catch (e) {
+      info=i===0?selected:readGGUF(realShard,tensorNames);
+      if(info.identity!==identity)throw new Error('GGUF changed during metadata inspection; try again.');
+    }catch(e){
       throw new Error(`${basename(path)}: ${e.message} Keep every shard in the same folder.`);
     }
     // Like gguf_split_tensors.hpp, trust the first total. Swapped shards may

@@ -18,6 +18,22 @@ from serve import test_parallel as tp
 class ParallelServiceYield(tp.FakeEngineCase):
     """Requests that give way to each other, and what happens to a slot when the engine misbehaves."""
 
+    def test_invalid_token_while_draining_cannot_republish_a_false_prefix(self):
+        from types import SimpleNamespace
+        for stream in ([1, 2], None):
+            with self.subTest(stream=stream):
+                q = queue.Queue()
+                for line in ("BT 0 bad", "BT 0 10", "BT 0 11", "BDONE 0 0 stop"):
+                    q.put(line)
+                e = SimpleNamespace(slot_q=[q], gen=7, _send=lambda _: None, slot_busy=[True],
+                                    slot_held=[[9]], slot_releasing=set(), slot_claims={0},
+                                    slot_cv=threading.Condition(), QUARANTINE_S=2)
+                with mock.patch.object(tp.server.threading, "Thread",
+                                       side_effect=lambda target, daemon: SimpleNamespace(start=target)):
+                    tp.server.StrataEngine._release_slot_when_done(e, 0, stream, 7)
+                self.assertFalse(e.slot_busy[0])
+                self.assertEqual(e.slot_held[0], [])
+
     def test_cancelled_slot_keeps_its_next_owners_claim(self):
         """The BDONE waiter may finish before the cancelled request returns from handing it the slot.
 

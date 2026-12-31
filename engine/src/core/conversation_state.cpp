@@ -43,15 +43,10 @@ bool sync(std::string& error) {
 }
 
 bool sync_private_stream(std::string& error) {
-    cudaStream_t s = nullptr;
-    cudaError_t status = conversation_detail::private_stream(s);
-    if (status == cudaSuccess) status = cudaStreamSynchronize(s);
-    if (status == cudaSuccess) {
-        progress_beat();
-        return true;
-    }
-    error = std::string("conversation snapshot stream synchronize: ") + cudaGetErrorString(status);
-    return false;
+    (void)error;
+    conversation_detail::drain_existing_copy_stream("conversation running-state DMA completion");
+    progress_beat();
+    return true;
 }
 
 bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool queued = false) {
@@ -69,8 +64,7 @@ struct PrivateStreamGuard {
     bool armed = false;
     ~PrivateStreamGuard() {
         if (!armed) return;
-        cudaStream_t s = nullptr;
-        if (conversation_detail::private_stream(s) == cudaSuccess) (void) cudaStreamSynchronize(s);
+        conversation_detail::drain_existing_copy_stream("conversation running-state DMA error cleanup");
         (void) cudaGetLastError();
     }
 };

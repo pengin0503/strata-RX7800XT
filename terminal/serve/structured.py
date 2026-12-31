@@ -10,6 +10,7 @@ JSON object, and the server says so once.
 from collections import OrderedDict
 import json
 import re
+import sys
 import threading
 
 
@@ -68,6 +69,9 @@ _JSON_OBJECT_DIRECTIVE_TOOLS = _JSON_OBJECT_DIRECTIVE + _WITH_TOOLS_SUFFIX
 
 # Bounded thread-safe LRU cache for compiled json_schema validators and serialized schema directives.
 _SCHEMA_CACHE_MAX = 128
+# Entry count alone allows arbitrarily large schema text and validators to be
+# retained across requests. This limits serialized key storage, not total RSS.
+_SCHEMA_CACHE_MAX_KEY_BYTES = 64 * 1024
 _SCHEMA_CACHE_LOCK = threading.Lock()
 _SCHEMA_CACHE: OrderedDict[tuple[str, object], tuple[object, str]] = OrderedDict()
 
@@ -155,7 +159,8 @@ def _compile_schema(schema, modules):
     except (TypeError, ValueError):
         schema_json = None
 
-    cache_key = (schema_json, modules) if schema_json is not None else None
+    cache_key = ((schema_json, modules) if schema_json is not None
+                 and sys.getsizeof(schema_json) <= _SCHEMA_CACHE_MAX_KEY_BYTES else None)
     if cache_key is not None:
         with _SCHEMA_CACHE_LOCK:
             cached = _SCHEMA_CACHE.get(cache_key)
@@ -176,6 +181,10 @@ def _compile_schema(schema, modules):
             raise NoSuchResource(ref=uri)
 
         try:
+            if cache_key is not None:
+                # The compiled validator retains its schema: never publish a
+                # validator backed by mutable request-owned dicts/lists.
+                schema = _JSON_DECODER.decode(schema_json)
             cls = validators.validator_for(schema)
             cls.check_schema(schema)
             validator = cls(schema, registry=Registry(retrieve=no_remote))
@@ -258,8 +267,14 @@ def extract_json(text: str) -> str:
         return s
     if start > 0:
         pos = s.find("[", 0, start)
+        # Compute the suffix of only '[' and whitespace once. Replaying the
+        # same slice for every earlier bracket made prose before JSON quadratic.
+        lead = start
+        if pos != -1:
+            while lead > pos and (s[lead - 1] == "[" or s[lead - 1].isspace()):
+                lead -= 1
         while pos != -1:
-            if not s[pos + 1:start].replace("[", "").strip():
+            if pos >= lead:
                 return s[pos:]
             try:
                 value, end = _JSON_DECODER.raw_decode(s, pos)

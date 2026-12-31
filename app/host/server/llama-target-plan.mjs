@@ -70,8 +70,8 @@ function layerAttentionBytes(model,ctx) {
   if(kv.some((h,i)=>h>0&&(!heads[i]||!k[i]||!v[i]))||!bytes.every(Number.isSafeInteger))return null;
   return bytes;
 }
-function estimatePartition(model,ctx,budgets) {
-  const wire=model.layerWireBytes, kv=layerAttentionBytes(model,ctx);
+function estimatePartition(model,kv,budgets,bandwidth=null) {
+  const wire=model.layerWireBytes;
   if(!model.knownWire||!kv||wire.length!==kv.length||wire.length<2)return null;
   const weights=wire.map((n,i)=>n+kv[i]);
   const total=weights.reduce((a,b)=>a+b,model.otherWireBytes);
@@ -83,17 +83,25 @@ function estimatePartition(model,ctx,budgets) {
   for(let k=1;k<weights.length;k++){
     prefix+=weights[k-1];const suffix=total-prefix;
     const demand=Math.max(prefix/budgets[0],suffix/budgets[1]);
-    if(demand<=1&&(!best||demand<best.demand))best={prefixLayers:k,demand,prefixBytes:prefix,suffixBytes:suffix};
+    if(demand<=1){
+      const wireTime=bandwidth?prefix/(bandwidth[0]*1e9)+suffix/(bandwidth[1]*1e9):null;
+      const score=wireTime??demand;
+      if(!Number.isFinite(score))continue;
+      if(!best||score<best.score)best={prefixLayers:k,demand,prefixBytes:prefix,suffixBytes:suffix,score};
+    }
   }
   if(!best)return null;
   const all=weights.length+1;
   // Midpoint between two integer indices makes float rounding at an exact
   // split threshold impossible at the bounded layer counts.
-  return {...best,shares:[2*best.prefixLayers-1,2*all-2*best.prefixLayers+1],evidence:'wire-bytes-plus-attention-estimate'};
+  const {score,...boundary}=best;
+  return {...boundary,shares:[2*best.prefixLayers-1,2*all-2*best.prefixLayers+1],
+    ...(bandwidth?{wireTimeFloorSeconds:score,bandwidthInputGbs:[...bandwidth],evidence:'wire-bytes-plus-attention-bandwidth-model'}:{evidence:'wire-bytes-plus-attention-estimate'})};
 }
 
-export function planTargetGpu({devices,help,model,mode='auto',replacing=false,ctx=0,amdCapMib=OS_RUNTIME_PROFILES.linux_rocm_headless.vramCapMiB}) {
+export function planTargetGpu({devices,help,model,mode='auto',replacing=false,ctx=0,amdCapMib=OS_RUNTIME_PROFILES.linux_rocm_headless.vramCapMiB,bandwidthGbs=null}) {
   if(!['auto','off','cuda'].includes(mode))throw new Error('Unknown target GPU mode.');
+  if(bandwidthGbs!==null&&(!Array.isArray(bandwidthGbs)||bandwidthGbs.length!==2||!bandwidthGbs.every(n=>Number.isFinite(n)&&n>0)))throw new Error('Target bandwidth must be two positive finite GB/s values (AMD, CUDA).');
   const {amd,nvidia}=devices;
   if(!amd)throw new Error('The installed llama-server does not expose RX 7800 XT.');
   if(mode==='cuda'&&!nvidia)throw new Error('The installed llama-server does not expose RTX 3060 via CUDA.');
@@ -114,16 +122,26 @@ export function planTargetGpu({devices,help,model,mode='auto',replacing=false,ct
   const estimated=Number.isSafeInteger(kvTotal)&&Number.isSafeInteger(model.bytes+kvTotal)?model.bytes+kvTotal:null;
   const largeUnknownContext=estimated===null&&ctx>32768;
   const dual=mode==='cuda'||(mode==='auto'&&nvidia&&(largeUnknownContext||(estimated??model.bytes)>budget(amd)*MIB));
-  const selected=dual?[amd,nvidia]:[amd];
-  const args=['--device',selected.map(d=>d.id).join(','),'--split-mode',dual?'layer':'none','--gpu-layers',validLayers?String(layers+1):'all'];
-  let partition=null;
+  let selected=dual?[amd,nvidia]:[amd], free=null, partition=null;
   if(dual&&hasOption(help,'--tensor-split')) {
-    const free=selected.map(budget);
+    free=selected.map(budget);
     if(free.every(x=>x>0)){
-      partition=estimatePartition(model,ctx,free.map(n=>n*MIB));
-      args.push('--tensor-split',(partition?.shares??free).join(','));
-    }
+      const budgets=free.map(n=>n*MIB);
+      partition=estimatePartition(model,kv,budgets,bandwidthGbs);
+      // Only an explicit bandwidth input activates this analytical choice.
+      // Layer decode is serial; minimize estimated wire time subject to the
+      // existing capacity reserve. Non-block tensors remain charged to the
+      // suffix. This is not a physical latency or throughput prediction.
+      if(bandwidthGbs){
+        const reversed=estimatePartition(model,kv,[budgets[1],budgets[0]],[bandwidthGbs[1],bandwidthGbs[0]]);
+        if(reversed&&(!partition||reversed.wireTimeFloorSeconds<partition.wireTimeFloorSeconds)){
+          partition=reversed;selected=[nvidia,amd];free=[free[1],free[0]];
+        }
+      }
+    }else free=null;
   }
+  const args=['--device',selected.map(d=>d.id).join(','),'--split-mode',dual?'layer':'none','--gpu-layers',validLayers?String(layers+1):'all'];
+  if(free)args.push('--tensor-split',(partition?.shares??free).join(','));
   // Recent llama.cpp can silently reduce unset options for fit, and lazily
   // reload parts of embeddings. Disable these modes only when supported.
   if(hasOption(help,'--fit'))args.push('--fit','off');

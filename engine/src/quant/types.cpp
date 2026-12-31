@@ -62,9 +62,16 @@ constexpr bool table_invariants_ok() noexcept {
         if (kTable[i].blck <= 0 || kTable[i].bytes == 0) return false;
         // Implementation structs remain authoritative for CPU code; a
         // mismatching generated on-disk layout is a compile error.
-        const auto* wire = gguf_wire_layout(static_cast<uint32_t>(kTable[i].type));
-        if (!wire || wire->elements != static_cast<uint32_t>(kTable[i].blck) ||
-            wire->bytes != kTable[i].bytes) return false;
+        // Value iteration keeps this compile-time assertion valid even
+        // with GCC ASan instrumentation of the global lookup array.
+        bool matched = false;
+        for (const auto& wire : kGgufWireLayouts) {
+            if (wire.id != static_cast<uint32_t>(kTable[i].type)) continue;
+            matched = wire.elements == static_cast<uint32_t>(kTable[i].blck) &&
+                      wire.bytes == kTable[i].bytes;
+            break;
+        }
+        if (!matched) return false;
         if (i > 0 && static_cast<int32_t>(kTable[i - 1].type) >= static_cast<int32_t>(kTable[i].type)) {
             return false;
         }

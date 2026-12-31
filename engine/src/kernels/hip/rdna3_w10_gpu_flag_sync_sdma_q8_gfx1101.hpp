@@ -188,13 +188,15 @@ STRATA_W10_GFS_HD bool gpu_flag_signal_release_w10(
         return false;
     }
     uint64_t* ptr = ring.slot_ptr(slot);
-    const uint64_t cur = __atomic_load_n(ptr, __ATOMIC_RELAXED);
-    if (target_epoch <= cur) {
-        return false;
+    uint64_t cur = __atomic_load_n(ptr, __ATOMIC_RELAXED);
+    // A separate compare and store could regress a slot when two
+    // producers race. A successful release CAS publishes the epoch and
+    // all earlier writes; the failed CAS refreshes cur without advancing.
+    while (target_epoch > cur) {
+        if (__atomic_compare_exchange_n(ptr, &cur, target_epoch, false,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return true;
     }
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_store_n(ptr, target_epoch, __ATOMIC_RELEASE);
-    return true;
+    return false;
 }
 
 inline bool gpu_flag_signal_release_w10(
@@ -238,6 +240,17 @@ STRATA_W10_GFS_HD FlagWaitResult gpu_flag_wait_acquire_w10(
         backoff = next_backoff_ticks_w10(backoff);
     }
     return res;
+}
+
+// A monotonic completion fence may accept >= expected_epoch, but a
+// reusable ping/pong payload belongs to one exact generation. Never read
+// or acknowledge it using a later epoch as if it were the requested one.
+STRATA_W10_GFS_HD FlagWaitResult gpu_flag_wait_exact_w10(
+    const GpuAtomicFlagRing& ring, uint32_t slot, uint64_t expected_epoch,
+    uint32_t max_spins = kDefaultMaxWaitSpins, bool enabled = true) noexcept {
+    auto r = gpu_flag_wait_acquire_w10(ring, slot, expected_epoch, max_spins, enabled);
+    r.acquired = r.acquired && expected_epoch != 0u && r.observed_epoch == expected_epoch;
+    return r;
 }
 
 // ============================================================================

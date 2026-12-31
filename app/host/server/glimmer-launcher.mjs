@@ -5,6 +5,7 @@ import { swiftLaunch } from './swift-desktop.mjs';
 import { assertGgufSetCurrent, inspectGgufSet } from './local-models.mjs';
 import { assertNoTargetSwap, createOffloadReceipt, discoverLlamaTarget, llamaBinaryIdentity, planTargetGpu } from './llama-target-plan.mjs';
 import { classifyGguf } from './desktop-model-picker.mjs';
+import { probeNativeProjectionCapabilities, projectionFlagsEnabled } from './native-projection-capabilities.mjs';
 /**
  * Managed local launcher for `strata-glimmer --serve` (Muse Glimmer 1.5-30B on RX 7800 XT).
  * Exposes start/stop/status/LoRA scale controls for the Strata Desktop App and registers
@@ -498,15 +499,31 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     }
   }
 
-  async function launch(opts, signal) {
+  async function launch(opts, signal, prepared=null) {
     if (opts.backend != null && !['auto','glimmer','hip','kfd','swift','llama'].includes(opts.backend)) throw new Error('Unknown local model backend.');
     if (opts.backend==='auto'&&typeof opts.modelPath==='string'&&/\.gguf$/i.test(opts.modelPath)) {
       // Auto is explicit: use the same complete artifact/geometry classifier
       // as the picker, rather than accidentally launching Glimmer on any GGUF.
       const model=inspectGgufSet(resolve(opts.modelPath));
-      const {engine}=classifyGguf(model);
+      const {engine,experimentalWires}=classifyGguf(model);
+      if(engine==='glimmer'&&experimentalWires.length){
+        const bin=findGlimmerKfdBinary(repoRoot);
+        try{
+          if(!executable(bin))throw new Error('Native KFD binary not installed.');
+          const env=buildGlimmerLinuxLaunchEnv(process.env,{autoOpt:opts.autoOpt!==false});
+          const proof=await probeNativeProjectionCapabilities(bin,kfdKernelDir(bin),experimentalWires,env,signal,{mixed:(opts.gpu2??'auto')!=='off'});
+          assertGgufSetCurrent(model);
+          return launch({...opts,backend:'kfd',modelPath:model.file},signal,{model,proof,bin});
+        }catch(err){
+          signal.throwIfAborted();
+          // Auto may select the installed external GPU route when the local
+          // KFD build is too old. Explicit native selection never does so.
+          modelLoadLog(dataDir,'native-candidate',model.file,err.message);
+          return launch({...opts,backend:'llama',modelPath:model.file},signal,{model});
+        }
+      }
       const backend=engine==='glimmer'&&!executable(findGlimmerBinary(repoRoot))?'llama':engine;
-      return launch({...opts,backend,modelPath:model.file},signal);
+      return launch({...opts,backend,modelPath:model.file},signal,{model});
     }
     if (opts.backend === 'swift') {
       const swift = swiftLaunch(repoRoot, opts);
@@ -522,7 +539,8 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       // Even direct launch requests (without a picker preview) validate every
       // shard before releasing a currently running model. The warm validated
       // set cache makes this cheap; the external engine still owns admission.
-      const model=inspectGgufSet(requestedPath);
+      const model=prepared?.model??inspectGgufSet(requestedPath);
+      assertGgufSetCurrent(model);
       const modelPath=model.file;
       if (!executable(llamaBin)) throw new Error('llama-server missing at ' + llamaBin + '. Set STRATA_LLAMA_SERVER_BIN.');
       const declared=model.m[model.arch+'.context_length'];
@@ -554,7 +572,9 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       }
       const discovery=await discoverLlamaTarget(llamaBin,env,signal);
       const cap=explicitVramCapMiB(kfdVramCapEnv(env));
-      const placement=planTargetGpu({...discovery,model,mode:gpu2,replacing:Boolean(child),ctx,...(cap===null?{}:{amdCapMib:cap})});
+      const bandwidth=env.STRATA_LLAMA_TARGET_BANDWIDTH_GBS;
+      const bandwidthGbs=bandwidth===undefined?null:bandwidth.split(',').map(s=>s.trim()?Number(s):NaN);
+      const placement=planTargetGpu({...discovery,model,mode:gpu2,replacing:Boolean(child),ctx,bandwidthGbs,...(cap===null?{}:{amdCapMib:cap})});
       const args = ['--model', modelPath, '--host', DEFAULT_HOST, '--port', String(port), '--alias', alias,
         '--ctx-size', String(ctx), '--parallel', '1', '--no-webui', '--no-warmup', ...placement.args];
       return runManaged(signal, llamaBin, args, env, { backend: 'llama', alias, port, ctx, modelPath, dflash2: false, gpu2, placement },()=>{assertGgufSetCurrent(model);discovery.assertCurrent();},key);
@@ -654,6 +674,28 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       env.STRATA_REASONING_GUARD_RESERVE = String(reasoningGuardReserve);
     }
 
+    let nativeInputCheck=null;
+    // Explicit experimental choices must pass the same compiled/artifact
+    // contract. Legacy measured paths are unchanged when flags are absent.
+    if(prepared?.model){
+      const model=prepared.model;
+      nativeInputCheck=()=>{
+        assertGgufSetCurrent(model);
+        if(prepared.proof){
+          if(resolve(binPath)!==resolve(prepared.bin))throw new Error('Native projection binary selection changed.');
+          prepared.proof.assertCurrent();
+        }
+      };
+    }else if(/\.gguf$/i.test(modelPath)&&([2,8].some(w=>projectionFlagsEnabled([w],env)))){
+      const model=inspectGgufSet(resolve(modelPath));
+      const {experimentalWires}=classifyGguf(model,{env});
+      if(experimentalWires.length){
+        if(!isKfdBin)throw new Error('Experimental native projections require the KFD binary.');
+        const proof=await probeNativeProjectionCapabilities(binPath,kfdKernelDir(binPath),experimentalWires,env,signal,{mixed:gpu2Mode!=='off'});
+        nativeInputCheck=()=>{assertGgufSetCurrent(model);proof.assertCurrent();};
+      }
+    }
+
     return runManaged(signal, binPath, args, env, {
       backend: isKfdBin ? 'kfd' : 'hip',
       port,
@@ -668,7 +710,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       ffnSplitNv,
       gpu2Fp32D2h,
       loras: loras.map(l => (typeof l === 'string' ? { path: l, scale: 1.0 } : l)),
-    });
+    },nativeInputCheck);
   }
 
   async function runManaged(signal, binPath, args, env, config, assertInputs = null, key = null) {

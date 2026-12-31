@@ -168,6 +168,31 @@ class WaitUnreadConfigTest(unittest.TestCase):
         with mock.patch.object(S, "WAIT_UNREAD_TOKENS", True):
             self.assertEqual(e._wait_unread_tokens(32768, prompt, cancel), 1)
 
+    def test_real_inkling_prompt_table_not_dictionary_pairs(self):
+        e = StubEngine(held=[[1, 2, 8, 8], []], inkling_engine=True)
+        e.slot_prompt = [[1, 2, 7], []]
+        self.assertEqual(e._wait_unread_tokens(4, [1, 2, 9, 10], threading.Event()), 2)
+
+    def test_perfect_first_prefix_does_not_walk_all_histories(self):
+        e = StubEngine(held=[[1, 2, 3], [1, 2, 3]])
+        # Snapshot must be a vector of published references, not O(tokens)
+        # clones. Comparisons run after the lock, and stop at the exact maximum.
+        class PinnedList(list):
+            def __iter__(self):
+                raise AssertionError("copied a published history")
+        e.slot_held[0] = PinnedList(e.slot_held[0])
+        with mock.patch.object(e, "_matching_tokens", wraps=e._matching_tokens) as f:
+            self.assertEqual(e._wait_unread_tokens(4, [1, 2, 3, 4], threading.Event()), 1)
+            self.assertEqual(f.call_count, 1)
+
+    def test_generation_change_during_comparison_discards_scheduling_hint(self):
+        e = StubEngine(held=[[1, 2, 3], []])
+        def compare(*_):
+            e.gen += 1
+            return 3
+        with mock.patch.object(e, "_matching_tokens", side_effect=compare):
+            self.assertEqual(e._wait_unread_tokens(4, [1, 2, 3, 4], threading.Event()), 4)
+
     def test_estimate_falls_back_for_images_cancel_and_stale_generation(self):
         cancel = threading.Event()
         e = StubEngine(held=[[11] * 2048, []], busy=[False, False])

@@ -141,6 +141,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(test_shared_row_combine PRIVATE strata_kfd_native)
     target_compile_options(test_shared_row_combine PRIVATE -UNDEBUG)
     add_test(NAME kfd_shared_row_combine COMMAND test_shared_row_combine)
+    add_executable(test_kfd_q8_projection_fixture_ref "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_kfd_q8_projection_fixture_ref.cpp")
+    target_link_libraries(test_kfd_q8_projection_fixture_ref PRIVATE strata_kfd_native)
+    add_test(NAME kfd_q8_projection_fixture_ref COMMAND test_kfd_q8_projection_fixture_ref)
     add_test(NAME kfd_v247_host COMMAND test_v247_host_ports)
     add_test(NAME kfd_native_host COMMAND test_kfd_native_cxx23)
     add_test(NAME kfd_wave_host COMMAND test_kfd_wave_abcd_ports)
@@ -153,7 +156,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endif()
     add_custom_target(check-kfd-host
       COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure -R "^kfd_"
-      DEPENDS test_shared_row_combine test_shared_row_m1 test_scoria_sorted_merge test_generic_projection_contract test_v247_host_ports test_kfd_native_cxx23 test_kfd_wave_abcd_ports test_citri_ports_cxx23 strata-glimmer-kfd
+      DEPENDS test_kfd_q8_projection_fixture_ref test_shared_row_combine test_shared_row_m1 test_scoria_sorted_merge test_generic_projection_contract test_v247_host_ports test_kfd_native_cxx23 test_kfd_wave_abcd_ports test_citri_ports_cxx23 strata-glimmer-kfd
       USES_TERMINAL VERBATIM)
   endif()
 endif()
@@ -287,6 +290,8 @@ if(STRATA_BUILD_OFFLINE_HSACO)
     "${_glimmer_dir}/hip/glimmer_dflash2_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_native_norm_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_q8_projection_gfx1101.hip"
+    "${_glimmer_dir}/hip/glimmer_q4_0_projection_gfx1101.hip"
+    "${_glimmer_dir}/hip/glimmer_block32_m1_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_rotg4_prepared_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_rotg4_tree_pair_gfx1101.hip"
   )
@@ -330,7 +335,16 @@ if(STRATA_BUILD_OFFLINE_HSACO)
   add_custom_target(glimmer_attention_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_attention_gfx1101.gfx1101.hsaco")
   add_custom_target(glimmer_rotg4_tree_pair_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_rotg4_tree_pair_gfx1101.gfx1101.hsaco")
   add_custom_target(glimmer_rotg4_prepared_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_rotg4_prepared_gfx1101.gfx1101.hsaco")
+  add_custom_target(glimmer_block32_m1_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_block32_m1_gfx1101.gfx1101.hsaco")
+  add_custom_target(glimmer_q4_0_projection_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_q4_0_projection_gfx1101.gfx1101.hsaco")
   add_custom_target(glimmer_q8_projection_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_q8_projection_gfx1101.gfx1101.hsaco")
+  add_custom_target(glimmer_dflash2_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_dflash2_gfx1101.gfx1101.hsaco")
+  # Select exact per-format fixture artifacts; the shared benchmark binary is
+  # built once even if both formats are requested.
+  add_custom_target(build_kfd_q8_projection_fixture
+    DEPENDS bench_kfd_q8_projection glimmer_q8_projection_gfx1101_hsaco glimmer_dflash2_gfx1101_hsaco)
+  add_custom_target(build_kfd_q4_projection_fixture
+    DEPENDS bench_kfd_q8_projection glimmer_q4_0_projection_gfx1101_hsaco)
   add_custom_target(glimmer_native_norm_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_native_norm_gfx1101.gfx1101.hsaco")
   add_custom_target(glimmer_hsaco_offline ALL DEPENDS ${_hsaco_outputs} "${_meta_hdr}")
 endif()

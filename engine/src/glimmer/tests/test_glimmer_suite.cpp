@@ -1603,6 +1603,20 @@ void test_phase5_bpe_tokenizer_and_utf8_stream() {
   assert(ids.size() == 1U && ids[0] == 260);
   assert(tok.decode(ids) == "hello");
 
+  // A byte-only segment with no initial merge never needs linked nodes.
+  // This also applies to the non-stack default encoder.
+  {
+    const s11_common::ScopedEnvVar f("STRATA_KFD_TOKENIZER_FAST_ENCODE","0");
+    GlimmerBpeTokenizer::EncodeWorkspace ws;
+    const std::string plain(4096,'a');
+    assert(tok.encode_with_workspace(plain,ids,false,&err,ws));
+    assert(ids.size()==plain.size() && std::all_of(ids.begin(),ids.end(),[](int32_t x){return x=='a';}));
+    assert(ws.nodes.capacity()==0 && ws.heap.capacity()==0);
+    assert(tok.encode_with_workspace("he",ids,false,&err,ws));
+    assert(ids.size()==1 && tok.decode(ids)=="he");
+    assert(ws.nodes.capacity()==0 && ws.heap.capacity()==0);
+  }
+
   // Anti-forgery: allow_special=false must NOT emit control token 264 (<|eot|>)
   assert(tok.encode("hi<|eot|>", ids, false, &err));
   for (int32_t id : ids) assert(id != 264);

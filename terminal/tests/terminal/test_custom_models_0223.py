@@ -234,13 +234,14 @@ class StrataImportPlan(Base):
         self.assertTrue(plan["reads_pictures"])
         self.assertIn("HY-4 Flash", plan["projectors"][0]["plain"])
 
-    def test_an_unsupported_manifest_and_a_damaged_header_are_refused_with_words(self):
+    def test_unknown_manifest_is_unverified_and_damaged_header_is_refused(self):
         f = self.folder("bad")
         (f / "llama.strata").write_bytes(synthetic_strata({"arch": "llama"}))
         plan = models.plan_import(str(f / "llama.strata"))
-        self.assertEqual(plan["file_set_status"], "invalid_or_incomplete")
-        self.assertIn("unsupported_or_missing_architecture", plan["issues"])
-        self.assertTrue(any("Custom model API" in m for m in plan["messages"]))
+        self.assertEqual(plan["file_set_status"], "plausible")
+        self.assertEqual(plan["execution_compatibility"], "unverified")
+        self.assertTrue(plan["candidate_selection"]["requires_engine_validation"])
+        self.assertNotIn("setup_args_hint",plan["candidate_selection"])
         (f / "cut.strata").write_bytes(b"STRATA\x00\x01" + b"\0" * 5000)
         plan = models.plan_import(str(f / "cut.strata"))
         self.assertEqual(plan["file_set_status"], "invalid_or_incomplete")
@@ -316,7 +317,10 @@ class GgufImportPlan(Base):
         self.assertEqual((plan["issues"], cand["family"], cand["custom"]), ([], "qwen36", True), plan["issues"])
         self.assertEqual(cand["family_title"], "Qwen3.6-35B-A3B")
         (f / "bad.gguf").write_bytes(gguf_fixture(architecture="qwen35moe", expert_type=39))          # a type the loader does not take
-        self.assertIn("unsupported_or_missing_architecture", models.plan_import(str(f / "bad.gguf"))["issues"])
+        bad = models.plan_import(str(f / "bad.gguf"))
+        self.assertEqual(bad["issues"], [])
+        self.assertTrue(bad["candidate_selection"]["external_engine_candidate"])
+        self.assertNotIn("setup_args_hint", bad["candidate_selection"])
 
     def test_an_inkling_gguf_of_any_name_or_size_is_custom_and_a_published_name_with_another_size_too(self):
         f = self.folder("ink")
@@ -333,24 +337,27 @@ class GgufImportPlan(Base):
     def test_a_split_inkling_gguf_set_is_accepted_under_its_own_name(self):
         f = self.folder("split")
         (f / "tune-00001-of-00002.gguf").write_bytes(make_inkling_gguf(architecture="inkling2_loop", expert_type=8))
-        (f / "tune-00002-of-00002.gguf").write_bytes(make_inkling_gguf(architecture=None, tokenizer=False, expert_type=8))
+        (f / "tune-00002-of-00002.gguf").write_bytes(make_inkling_gguf(architecture=None, tokenizer=False, expert_type=8).replace(b"blk.0.ffn_gate_exps.weight",b"blk.1.ffn_gate_exps.weight"))
         plan = models.plan_import(str(f / "tune-00002-of-00002.gguf"))
         self.assertEqual((plan["file_set_status"], plan["file_count"], plan["candidate_selection"]["suggested_label"]), ("plausible", 2, "tune"))
 
-    def test_hy4_has_no_gguf_loader_so_a_hy4_gguf_is_refused_with_the_custom_api_words(self):
+    def test_generic_hy4_gguf_candidate_does_not_claim_native_setup(self):
         f = self.folder("hy4gguf")
         (f / "hy4.gguf").write_bytes(gguf_fixture(architecture="hy4flash", expert_type=42))
         plan = models.plan_import(str(f / "hy4.gguf"))
-        self.assertIn("hy4.gguf: unsupported_architecture", plan["issues"])
-        self.assertTrue(any("Custom model API" in m for m in plan["messages"]))
+        self.assertEqual(plan["issues"], [])
+        self.assertEqual(plan["execution_compatibility"], "unverified")
+        self.assertTrue(plan["candidate_selection"]["external_engine_candidate"])
+        self.assertNotIn("setup_args_hint",plan["candidate_selection"])
 
-    def test_an_unrelated_architecture_keeps_the_custom_model_api_guidance(self):
+    def test_an_unrelated_architecture_is_a_structural_external_candidate(self):
         f = self.folder("llama")
         (f / "x.gguf").write_bytes(gguf_fixture(architecture="llama"))
         plan = models.plan_import(str(f / "x.gguf"))
-        self.assertEqual(plan["file_set_status"], "invalid_or_incomplete")
-        self.assertIn("llama-server", models.UNSUPPORTED_MODEL_TYPE)
-        self.assertIn(models.UNSUPPORTED_MODEL_TYPE, plan["messages"])
+        self.assertEqual(plan["file_set_status"], "plausible")
+        self.assertEqual(plan["execution_compatibility"], "unverified")
+        self.assertTrue(plan["candidate_selection"]["external_engine_candidate"])
+        self.assertNotIn("setup_args_hint",plan["candidate_selection"])
 
 
 class FitWithTheRealSize(Base):

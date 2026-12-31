@@ -7,6 +7,8 @@ does not read tensor payloads or establish provenance.
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
+from threading import Lock
 import os
 import stat
 import struct
@@ -189,6 +191,41 @@ SCALAR_BYTES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1,
                 10: 8, 11: 8, 12: 8}
 CAPTURE_STRINGS = {"general.architecture", "tokenizer.ggml.model", "clip.projector_type"}
 PRESENCE_KEYS = {"tokenizer.ggml.tokens", "tokenizer.ggml.merges"}
+_SPLIT_KEYS = {"split.no","split.count","split.tensors.count"}
+_SPLIT_INT_FORMAT = {0:"<B",1:"<b",2:"<H",3:"<h",4:"<I",5:"<i",10:"<Q",11:"<q"}
+
+
+# A successful full inspection can be followed by a native profile scan and a
+# display-name lookup. Reuse only a descriptor-bound, validated directory.
+# Large directories retain just a checkpoint; small ones retain immutable
+# shapes/types within an aggregate bound (8 x 4096 tensor names <= 8 MiB of
+# UTF-8 names plus bounded geometry/entry overhead).
+_DIRECTORY_LIMIT = 8
+_DIRECTORY_TENSORS = 4096
+_NAME_NOT_CACHED = object()
+_directory_cache = OrderedDict()
+_directory_lock = Lock()
+
+def _get_directory(stamp):
+    with _directory_lock:
+        value = _directory_cache.get(stamp)
+        if value is not None:
+            _directory_cache.move_to_end(stamp)
+        return value
+
+def _remember_directory(stamp, value):
+    with _directory_lock:
+        _directory_cache[stamp] = value
+        _directory_cache.move_to_end(stamp)
+        while len(_directory_cache) > _DIRECTORY_LIMIT:
+            _directory_cache.popitem(last=False)
+
+def _source_current(stream, original, stamp):
+    try:
+        return (GGUFFile._stamp(os.fstat(stream.fileno())) == stamp and
+                GGUFFile._stamp(Path(original).stat()) == stamp)
+    except OSError:
+        return False
 
 
 class _Reader:
@@ -276,6 +313,17 @@ class _Reader:
         return None
 
 
+def _read_split_field(reader, kind):
+    # Structural preview doesn't reject an advisory wrong type in isolation;
+    # complete-set admission will reject it instead of interpreting it as an
+    # absent field. Keep the native helper's summary schema unchanged.
+    fmt=_SPLIT_INT_FORMAT.get(kind)
+    if fmt is None:
+        reader.value(kind)
+        return None
+    return struct.unpack(fmt,reader.take(SCALAR_BYTES[kind]))[0]
+
+
 def model_metadata_hints(path, *, architecture_only: bool = False) -> dict | None:
     """Read local identification hints without copying a fixed MiB or reading tokenizer words.
 
@@ -285,7 +333,7 @@ def model_metadata_hints(path, *, architecture_only: bool = False) -> dict | Non
     """
     facts = {"arch": None, "layers": None, "hidden": None, "vocab": None}
     try:
-        with open(path, "rb") as stream:
+        with open_regular(path) as stream:
             details = os.fstat(stream.fileno())
             if not stat.S_ISREG(details.st_mode):
                 return None
@@ -303,7 +351,7 @@ def model_metadata_hints(path, *, architecture_only: bool = False) -> dict | Non
                     if wanted:
                         facts["arch"] = value
                         if architecture_only:
-                            return facts
+                            return facts if _source_current(stream,path,GGUFFile._stamp(details)) else None
                 elif kind in (4, 5) and not architecture_only and key.endswith((".block_count", ".embedding_length")):
                     value = struct.unpack("<I" if kind == 4 else "<i", reader.take(4))[0]
                     if value > 0:
@@ -332,9 +380,9 @@ def model_metadata_hints(path, *, architecture_only: bool = False) -> dict | Non
                         break
                 else:
                     break
+            return facts if _source_current(stream,path,GGUFFile._stamp(details)) else None
     except (ProfileError, OSError, TypeError, ValueError, OverflowError, MemoryError, struct.error):
         return None
-    return facts
 
 
 def real_model_file(path: Path) -> Path:
@@ -358,8 +406,13 @@ def general_name(path: Path) -> str | None:
     header cannot be read. Read within the same bounds as inspect_metadata; never raises."""
     try:
         target = real_model_file(Path(path))
-        with open(target, "rb") as stream:
-            reader = _Reader(stream, os.fstat(stream.fileno()).st_size)
+        with open_regular(target) as stream:
+            details = os.fstat(stream.fileno())
+            stamp = GGUFFile._stamp(details)
+            cached = _get_directory(stamp)
+            if cached is not None and cached[2] is not _NAME_NOT_CACHED:
+                return cached[2] if _source_current(stream,path,stamp) else None
+            reader = _Reader(stream, details.st_size)
             if reader.take(4) != b"GGUF":
                 return None
             _version, _tensors, keys = reader.u32(), reader.u64(), reader.u64()
@@ -370,14 +423,58 @@ def general_name(path: Path) -> str | None:
                 kind = reader.u32()
                 if key == "general.name":
                     value = reader.value(kind, capture=True)
-                    return value if isinstance(value, str) else None
+                    return value if isinstance(value, str) and _source_current(stream,path,stamp) else None
                 reader.value(kind)
-    except (ProfileError, OSError, struct.error):
+    except (ProfileError, OSError, ValueError, struct.error):
         return None
     return None
 
 
-def tensor_types(path: Path, *, shapes: dict[str, tuple[int, ...]] | None = None) -> dict[str, int]:
+def validated_split_fields(path: Path, stamp) -> dict:
+    """Return split fields from a previously validated shard identity.
+
+    The Python full scan already cached the fields. Older/optional native
+    helpers return a summary only; scan metadata (not tensor data) in that
+    case without changing their protocol.
+    """
+    cached=_get_directory(stamp)
+    if cached is not None:
+        return dict(cached[4])
+    try:
+        with open_regular(real_model_file(path)) as stream:
+            details=os.fstat(stream.fileno())
+            if GGUFFile._stamp(details)!=stamp:
+                raise ProfileError("GGUF changed during split metadata inspection",5)
+            reader=_Reader(stream,details.st_size)
+            if reader.take(4)!=b"GGUF" or reader.u32() not in (2,3):
+                raise ProfileError("GGUF header version is not recognized",5)
+            reader.skip(8)
+            keys=reader.u64()
+            if keys>MAX_METADATA_KEYS:
+                raise ProfileError("GGUF metadata count exceeds the inspection limit",5)
+            fields={}
+            seen=set()
+            for _ in range(keys):
+                key=reader.string(capture=True,max_bytes=256)
+                if not key or key in seen:
+                    raise ProfileError("GGUF metadata key is empty or duplicated",5)
+                seen.add(key)
+                kind=reader.u32()
+                if key in _SPLIT_KEYS:
+                    fields[key]=_read_split_field(reader,kind)
+                else:
+                    reader.value(kind)
+            if not _source_current(stream,path,stamp):
+                raise ProfileError("GGUF changed during split metadata inspection",5)
+            return fields
+    except ProfileError:
+        raise
+    except (OSError,ValueError):
+        raise ProfileError("GGUF split metadata could not be read",5) from None
+
+
+def tensor_types(path: Path, *, shapes: dict[str, tuple[int, ...]] | None = None,
+                 split_fields: dict[str,int | None] | None = None) -> dict[str, int]:
     """name -> GGML type of every tensor in one GGUF v3 shard's directory (a link to one is followed), read within the same bounds as
     inspect_metadata; the metadata values are skipped. For the Qwen3.6 loader check (strata_control/q36_types.py)."""
     try:
@@ -388,21 +485,42 @@ def tensor_types(path: Path, *, shapes: dict[str, tuple[int, ...]] | None = None
             if not stat.S_ISREG(details.st_mode):
                 raise ProfileError("GGUF shard must be a regular file", 5)
             reader = _Reader(stream, details.st_size)
-            if reader.take(4) != b"GGUF":
-                raise ProfileError("file does not begin with a GGUF header", 5)
-            version, tensors, keys = reader.u32(), reader.u64(), reader.u64()
-            if version not in (2, 3):
-                raise ProfileError("Strata metadata preflight requires GGUF v2 or v3", 5)
-            if not 0 <= tensors <= MAX_TENSORS or keys > MAX_METADATA_KEYS:
-                raise ProfileError("GGUF tensor or metadata count exceeds the inspection limit", 5)
-            seen_keys=set()
-            for _ in range(keys):
-                key=reader.string(capture=True,max_bytes=256)
-                if not key or key in seen_keys:
-                    raise ProfileError("GGUF metadata key is empty or duplicated",5)
-                seen_keys.add(key)
-                reader.value(reader.u32())
+            stamp = GGUFFile._stamp(details)
+            cached = _get_directory(stamp)
+            local_split={}
+            if cached is not None:
+                directory_start, tensors, _, rows, local_split = cached
+                if rows is not None:
+                    out = {name: kind for name, (kind, _) in rows.items()}
+                    if not _source_current(stream,original,stamp):
+                        raise ProfileError("GGUF changed during metadata inspection",5)
+                    if shapes is not None:
+                        shapes.update((name, shape) for name, (_, shape) in rows.items())
+                    if split_fields is not None:
+                        split_fields.update(local_split)
+                    return out
+                reader.skip(directory_start)
+            else:
+                if reader.take(4) != b"GGUF":
+                    raise ProfileError("file does not begin with a GGUF header", 5)
+                version, tensors, keys = reader.u32(), reader.u64(), reader.u64()
+                if version not in (2, 3):
+                    raise ProfileError("Strata metadata preflight requires GGUF v2 or v3", 5)
+                if not 0 <= tensors <= MAX_TENSORS or keys > MAX_METADATA_KEYS:
+                    raise ProfileError("GGUF tensor or metadata count exceeds the inspection limit", 5)
+                seen_keys=set()
+                for _ in range(keys):
+                    key=reader.string(capture=True,max_bytes=256)
+                    if not key or key in seen_keys:
+                        raise ProfileError("GGUF metadata key is empty or duplicated",5)
+                    seen_keys.add(key)
+                    kind=reader.u32()
+                    if split_fields is not None and key in _SPLIT_KEYS:
+                        local_split[key]=_read_split_field(reader,kind)
+                    else:
+                        reader.value(kind)
             out: dict[str, int] = {}
+            local_shapes = {} if shapes is not None else None
             for _ in range(tensors):
                 name = reader.string(capture=True,max_bytes=256)
                 if not name or len(name) > 256:
@@ -415,12 +533,16 @@ def tensor_types(path: Path, *, shapes: dict[str, tuple[int, ...]] | None = None
                 if shapes is None:
                     reader.skip(8 * dimensions)
                 else:
-                    shapes[name] = tuple(reader.u64() for _ in range(dimensions))
+                    local_shapes[name] = tuple(reader.u64() for _ in range(dimensions))
                 out[name] = reader.u32()
                 reader.skip(8)
             if (GGUFFile._stamp(os.fstat(stream.fileno()))!=GGUFFile._stamp(details) or
                     GGUFFile._stamp(original.stat())!=GGUFFile._stamp(details)):
                 raise ProfileError("GGUF changed during metadata inspection",5)
+            if local_shapes is not None:
+                shapes.update(local_shapes)
+            if split_fields is not None:
+                split_fields.update(local_split)
             return out
     except ProfileError:
         raise
@@ -499,6 +621,8 @@ def inspect_metadata(path: Path) -> dict:
             if not 0 <= tensors <= MAX_TENSORS or keys > MAX_METADATA_KEYS:
                 raise ProfileError("GGUF tensor or metadata count exceeds the inspection limit", 5)
             found: dict[str, object] = {}
+            model_name = None
+            split_fields={}
             seen_keys=set()
             for _ in range(keys):
                 key = reader.string(capture=True,max_bytes=256)
@@ -508,6 +632,23 @@ def inspect_metadata(path: Path) -> dict:
                 value_type = reader.u32()
                 if key in CAPTURE_STRINGS and value_type != 8:
                     raise ProfileError("GGUF architecture or tokenizer model is not a string", 5)
+                if key in _SPLIT_KEYS:
+                    split_fields[key]=_read_split_field(reader,value_type)
+                    continue
+                if key == "general.name" and value_type == 8:
+                    length = reader.u64()
+                    if length > MAX_STRING_BYTES:
+                        raise ProfileError("GGUF metadata string is too large to inspect",5)
+                    if length <= 4096:
+                        raw = reader.take(length)
+                        try:
+                            model_name = raw.decode("utf-8")
+                        except UnicodeError:
+                            model_name = None
+                    else:
+                        reader.skip(length)
+                        model_name = _NAME_NOT_CACHED
+                    continue
                 value = reader.value(value_type, capture=key in CAPTURE_STRINGS or
                                      key == "general.alignment")
                 if key in CAPTURE_STRINGS:
@@ -526,7 +667,9 @@ def inspect_metadata(path: Path) -> dict:
             extents: list[tuple[int, int]] = []
             ordered=True
             previous_end=0
-            tensor_names: set[str] = set()
+            directory_start = reader.used
+            rows = {} if tensors <= _DIRECTORY_TENSORS else None
+            tensor_names = rows if rows is not None else set()
             has_unknown_geometry = False
             for _ in range(tensors):
                 name = reader.string(capture=True,max_bytes=256)
@@ -534,12 +677,14 @@ def inspect_metadata(path: Path) -> dict:
                     raise ProfileError("GGUF tensor name is invalid or too long", 5)
                 if name in tensor_names:
                     raise ProfileError("GGUF tensor name is duplicated", 5)
-                tensor_names.add(name)
+                if rows is None:
+                    tensor_names.add(name)
                 dimensions = reader.u32()
                 if not 1 <= dimensions <= GGUF_LIMITS["MAX_TENSOR_DIMS"]:
                     raise ProfileError("GGUF tensor dimension count is invalid", 5)
                 elements = 1
                 first_dim = 0
+                shape = [] if rows is not None else None
                 for axis in range(dimensions):
                     size = reader.u64()
                     if axis == 0:
@@ -547,7 +692,11 @@ def inspect_metadata(path: Path) -> dict:
                     if size == 0 or size > 1_000_000_000 or elements > ((1 << 63)-1) // size:
                         raise ProfileError("GGUF tensor shape is invalid", 5)
                     elements *= size
+                    if shape is not None:
+                        shape.append(size)
                 type_id, offset = reader.u32(), reader.u64()
+                if rows is not None:
+                    rows[name] = (type_id, tuple(shape))
                 layout = wire_layout(type_id)
                 type_name = layout[0] if layout else None
                 geometry = layout[1:] if layout else None
@@ -581,6 +730,7 @@ def inspect_metadata(path: Path) -> dict:
             if (GGUFFile._stamp(os.fstat(stream.fileno()))!=GGUFFile._stamp(details) or
                     GGUFFile._stamp(original.stat())!=GGUFFile._stamp(details)):
                 raise ProfileError("GGUF changed during metadata inspection",5)
+            _remember_directory(GGUFFile._stamp(details), (directory_start,tensors,model_name,rows,split_fields))
             return {"architecture": found.get("general.architecture"),
                     "projector_type": found.get("clip.projector_type"),
                     "tokenizer_model": found.get("tokenizer.ggml.model"),

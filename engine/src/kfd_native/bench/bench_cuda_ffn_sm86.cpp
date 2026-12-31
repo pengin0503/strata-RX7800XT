@@ -110,16 +110,20 @@ static void dequant_row_host(const uint8_t* row_ptr, uint32_t qt, int K, float* 
                 }
             }
         }
-    } else if (qt == kGgmlQ8_0) {
-        // Both GPU Q8 paths deliberately use FP16 rounded weights and
-        // treat a nonfinite wire scale as zero.
+    } else if (qt == kGgmlQ8_0 || qt==kGgmlQ4_0) {
+        // Both block32 GPU paths use FP16 rounded weights and
+        // treat a nonfinite wire scale as zero. The Q4 low/high
+        // nibbles encode physical positions 0..15 and 16..31.
+        const bool q4=qt==kGgmlQ4_0;
+        const int bytes=q4?18:34;
         for(int b=0;b<K/32;++b) {
-            const auto* blk=row_ptr+static_cast<size_t>(b)*34;
+            const auto* blk=row_ptr+static_cast<size_t>(b)*bytes;
             uint16_t bits;std::memcpy(&bits,blk,2);
             const float d=(bits&0x7c00u)==0x7c00u?0.0f:fp16_to_fp32(bits);
             for(int k=0;k<32;++k) {
-                const int q=blk[2+k];
-                out[b*32+k]=fp16_to_fp32(fp32_to_fp16(d*static_cast<float>(q<128?q:q-256)));
+                const int q=blk[2+(q4?k%16:k)];
+                const int signed_q=q4?((q>>(4*(k/16)))&15)-8:(q<128?q:q-256);
+                out[b*32+k]=fp16_to_fp32(fp32_to_fp16(d*static_cast<float>(signed_q)));
             }
         }
     } else if (qt == kGgmlQ6K) {
@@ -192,7 +196,7 @@ static void cpu_ref_ffn(
             double s = 0.0;
             for (int k = 0; k < H; ++k) {
                 const float x=X[m*H+k];
-                s+=static_cast<double>(wrow[k])*(qt_g==kGgmlQ8_0?fp16_to_fp32(fp32_to_fp16(x)):x);
+                s+=static_cast<double>(wrow[k])*((qt_g==kGgmlQ8_0||qt_g==kGgmlQ4_0)?fp16_to_fp32(fp32_to_fp16(x)):x);
             }
             g_val[m] = static_cast<float>(s);
         }
@@ -201,7 +205,7 @@ static void cpu_ref_ffn(
             double s = 0.0;
             for (int k = 0; k < H; ++k) {
                 const float x=X[m*H+k];
-                s+=static_cast<double>(wrow[k])*(qt_u==kGgmlQ8_0?fp16_to_fp32(fp32_to_fp16(x)):x);
+                s+=static_cast<double>(wrow[k])*((qt_u==kGgmlQ8_0||qt_u==kGgmlQ4_0)?fp16_to_fp32(fp32_to_fp16(x)):x);
             }
             const float u_val = static_cast<float>(s);
             const float g = g_val[m];

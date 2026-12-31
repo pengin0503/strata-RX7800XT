@@ -415,3 +415,57 @@ class ContextCompressUnitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class CommonCompressionStorageTests(unittest.TestCase):
+    def test_shared_nonexcluded_transform_and_unicode_budget(self):
+        from collections import OrderedDict
+        c = context_compress
+        content = "🙂abc" * 384
+        with mock.patch.object(c, "_CACHE", OrderedDict()), mock.patch.object(c, "_CACHE_BYTES", 0), \
+             mock.patch.object(c, "_CACHE_MAX_BYTES", 8 * sys.getsizeof(content)), \
+             mock.patch.object(c, "_lossless", wraps=c._lossless) as transform:
+            self.assertEqual(c.compress_text(content, c.LOSSLESS, "shell1"), content)
+            self.assertEqual(c.compress_text(content, c.LOSSLESS, "shell2"), content)
+            self.assertEqual(c.compress_text(content, c.LOSSLESS, "read_file"), content)
+            self.assertEqual(transform.call_count, 1)
+            for i in range(24):
+                c.compress_text(content + str(i), c.LOSSLESS, "x")
+            self.assertEqual(c._CACHE_BYTES, sum(v[1] for v in c._CACHE.values()))
+            self.assertLessEqual(c._CACHE_BYTES, c._CACHE_MAX_BYTES)
+            self.assertLess(len(c._CACHE), 10)
+            c.compress_text(content * 32, c.LOSSLESS, "x")
+            self.assertNotIn((c.LOSSLESS, content * 32), c._CACHE)
+
+    def test_sparse_log_ranges_match_line_mask(self):
+        import random
+        rng = random.Random(101)
+        for n in (60, 61, 79, 128, 256):
+            for _ in range(32):
+                lines = ["error: x" if rng.random() < 0.07 else "info ok" for _ in range(n)]
+                keep = [i < 25 or i >= n - 35 or "error: x" in lines[max(0, i-3):i+4] for i in range(n)]
+                out, i = [], 0
+                while i < n:
+                    j = i + 1
+                    while j < n and keep[j] == keep[i]:
+                        j += 1
+                    if keep[i] or j - i < 5:
+                        out.extend(lines[i:j])
+                    else:
+                        out.append(f"[... {j-i} lines omitted (context_compress BETA)]")
+                    i = j
+                self.assertEqual(context_compress._compress_log(lines), "\n".join(out))
+
+    def test_no_copy_when_nothing_changes_and_no_mutation_on_change(self):
+        c = context_compress
+        unchanged_parts = [{"type": "image"}, {"type": "text", "text": "small"}]
+        u = {"role": "tool", "content": unchanged_parts}
+        context = [u] * 100
+        self.assertIs(c.compress_messages(context, {"mode": c.LOSSLESS})[0], context)
+        long_part = {"type": "text", "text": ("repeat this sentence\n" * 240)}
+        context.append({"role": "tool", "content": [unchanged_parts[0], long_part]})
+        out, stats = c.compress_messages(context, {"mode": c.LOSSLESS})
+        self.assertEqual(stats["compressed"], 1)
+        self.assertIs(out[0], u)
+        self.assertIs(out[-1]["content"][0], unchanged_parts[0])
+        self.assertIs(context[-1]["content"][1], long_part)
+        self.assertNotEqual(out[-1]["content"][1]["text"], long_part["text"])

@@ -1,6 +1,10 @@
 // No GPU/weights: compare actual command geometry against the historical five kernel ABIs.
 #include "strata/common/gfx1101_projection.hpp"
 #include "kfd_prefill_receipt.hpp"
+#include "kfd_native_layer_preflight.hpp"
+#include <array>
+#include <map>
+#include <vector>
 #include "strata/gfx1101/rdna_fast_mmvq_rows.hpp"
 #include <cassert>
 #include <climits>
@@ -181,7 +185,90 @@ static void test_q8_native_projection() {
     assert(!row_projection(8,WeightLayout::Tile16,4096,6657,1,true));
     assert(!row_projection(8,WeightLayout::Tile16,4095,6656,1,true));
 }
+static void test_q4_0_native_projection() {
+    constexpr uint64_t dims[]{6656,4096};
+    constexpr NativeBlock32Caps q4_only{false,true},q8_only{true,false},both{true,true};
+    assert(!repack_for_row(2,dims,4096,6656));
+    assert(!repack_for_row(2,dims,4096,6656,q8_only));
+    assert(repack_for_row(2,dims,4096,6656,q4_only));
+    assert(!repack_for_row(8,dims,4096,6656,q4_only));
+    assert(repack_for_row(8,dims,4096,6656,both));
+    assert(!repack_for_row(2,dims,6656,4096,both));
+    for(uint32_t m:{1u,8u,16u,32u,64u}){
+      auto p=row_projection(2,WeightLayout::Tile16,4096,6656,m,q4_only);
+      assert(p&&p->slot==KernelSlot::Q4_0&&p->family==RowFamily::Block32Wmma);
+      assert(p->gx==64&&p->gy==(m<=16?1u:(m+31u)/32u)&&p->threads==128);
+      assert(!row_projection(2,WeightLayout::RawGguf,4096,6656,m,both));
+    }
+    constexpr KernelBank<int> b{1,2,3,4,5,6,7},missing{1,2,3,4,5,6};
+    constexpr WmmaPrefillBank<int> pf{7,0,0,0};
+    for(uint32_t m:{16u,32u})for(uint32_t sk:{1u,2u,4u}){
+      auto p=verify_projection(2,WeightLayout::Tile16,InputPrecision::F16,4096,6656,m,sk,b,both);
+      assert(p&&p->kernel==7&&p->abi==WmmaAbi::Block32F16&&p->gx==64&&p->gy==1&&p->gz==sk);
+      assert(!verify_projection(2,WeightLayout::Tile16,InputPrecision::F16,4096,6656,m,sk,missing,both));
+      assert(!verify_projection(2,WeightLayout::Tile16,InputPrecision::I8BlockScale,4096,6656,m,sk,b,both));
+    }
+    for(uint32_t m:{64u,128u,256u,384u,512u}){
+      auto p=prefill_projection(2,WeightLayout::Tile16,InputPrecision::F16,4096,6656,m,pf,q4_only);
+      assert(p&&p->kernel==7&&p->gy==m/32&&p->abi==WmmaAbi::Block32F16);
+    }
+    assert(!row_projection(2,WeightLayout::Tile16,4095,6656,1,both));
+    assert(!row_projection(2,WeightLayout::Tile16,4096,6657,1,both));
+}
+static void test_all_layer_projection_preflight() {
+    using namespace strata::kfd;
+    struct View {uint32_t ggml_type;std::vector<uint64_t> dims;uint64_t byte_size;const uint8_t* host_ptr;};
+    uint8_t payload=0;
+    constexpr int H=1024,Q=512,KV=256,I=2048,D=128;
+    constexpr auto specs=native_layer_role_specs(H,Q,KV,I,D);
+    std::map<std::string,View> map;
+    for(uint32_t l=0;l<3;++l)for(const auto& r:specs){
+        const std::string key="blk."+std::to_string(l)+"."+r.suffix;
+        if(r.k)map.emplace(key,View{12,{uint64_t(r.k),uint64_t(r.n)},
+            ffn_quant::matrix_bytes(12,r.n,r.k),&payload});
+        else map.emplace(key,View{0,{uint64_t(r.n)},uint64_t(r.n)*4,&payload});
+    }
+    auto lookup=[&](const std::string& n)->const View*{
+        auto it=map.find(n);return it==map.end()?nullptr:&it->second;
+    };
+    std::string error;
+    auto bind=[&](NativeBlock32Caps caps){return bind_native_layer_views<View>(3,specs,caps,lookup,error);};
+    const auto ok=bind({});
+    assert(ok&&ok->size()==3&&error.empty()&&(*ok)[2][kLayerFfnDown]==lookup("blk.2.ffn_down.weight"));
+    auto& last=map.at("blk.2.ffn_down.weight");
+    const View saved=last;
+    last.dims={H,I};assert(!bind({})&&error.find("blk.2.ffn_down.weight")!=std::string::npos);
+    last=saved;last.byte_size--;assert(!bind({}));
+    last=saved;last.ggml_type=2;last.byte_size=ffn_quant::matrix_bytes(2,H,I);
+    assert(!bind(NativeBlock32Caps{true,false}));
+    assert(bind(NativeBlock32Caps{false,true}));
+    last=saved;last.host_ptr=nullptr;assert(!bind({}));last=saved;
+    auto& norm=map.at("blk.2.attn_k_norm.weight");
+    const View norm_saved=norm;norm.ggml_type=1;assert(!bind({}));
+    norm=norm_saved;norm.dims={D,1};assert(bind({}));
+    norm.dims={D,2};norm.byte_size=uint64_t(D)*8;assert(!bind({}));
+    norm=norm_saved;map.erase("blk.2.post_ffw_norm.weight");assert(!bind({}));
+}
+static void test_block32_direct_m1_selection() {
+    constexpr NativeBlock32Caps caps{true,true};
+    for(uint32_t qt:{2u,8u,12u,13u,14u,18u,21u})for(uint32_t m:{1u,8u,16u,32u,64u}){
+        const auto plan=row_projection(qt,WeightLayout::Tile16,4096,6656,m,caps);
+        assert(plan);
+        const bool optional=qt==2||qt==8;
+        assert(select_block32_direct_m1(*plan,m,true,1,2,0x1000,0x2000,0x3000)==
+            (optional&&m==1?2:1));
+        assert(select_block32_direct_m1(*plan,m,false,1,2,0x1000,0x2000,0x3000)==1);
+        assert(select_block32_direct_m1(*plan,m,true,1,0,0x1000,0x2000,0x3000)==1);
+        assert(select_block32_direct_m1(*plan,m,true,0,2,0x1000,0x2000,0x3000)==0);
+        assert(select_block32_direct_m1(*plan,m,true,1,2,0x1004,0x2000,0x3000)==1);
+        assert(select_block32_direct_m1(*plan,m,true,1,2,0x1000,0x2002,0x3000)==1);
+        assert(select_block32_direct_m1(*plan,m,true,1,2,0x1000,0x2000,0x3001)==1);
+    }
+}
 int main() {
+ test_block32_direct_m1_selection();
+ test_all_layer_projection_preflight();
+ test_q4_0_native_projection();
  test_q8_native_projection();
  test_completed_projection_receipt();
  test_external_mmvq_rows();

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run the linked native executable's input checks; no model, DRM or /dev/kfd required."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +13,29 @@ def check(binary: Path) -> None:
         run = subprocess.run([binary, *argv], capture_output=True, text=True, timeout=10)
         assert run.returncode == 1 and message in run.stderr, (argv, run.returncode, run.stderr)
         assert "KfdDriver::open" not in run.stderr
+
+    cap = subprocess.run([binary, "--native-projection-capabilities"],
+                         capture_output=True, text=True, timeout=10)
+    assert cap.returncode == 0 and not cap.stderr, (cap.returncode, cap.stderr)
+    info = json.loads(cap.stdout)
+    assert info["schema"] == 1
+    assert info["scope"] == "compiled_native_projection_adapter"
+    assert info["runtime_verified"] is False and info["model_graph_verified"] is False
+    by_wire = {row["wire"]: row for row in info["formats"]}
+    assert set(by_wire) == {2, 8}
+    for wire, name, flag, files, cuda in [
+        (2, "Q4_0", "STRATA_KFD_Q4_0_PROJECTION",
+         ["glimmer_q4_0_projection_gfx1101.gfx1101.hsaco"], "STRATA_CUDA_SM86_Q4_0_FFN"),
+        (8, "Q8_0", "STRATA_KFD_Q8_PROJECTION",
+         ["glimmer_dflash2_gfx1101.gfx1101.hsaco", "glimmer_q8_projection_gfx1101.gfx1101.hsaco"],
+         "STRATA_CUDA_SM86_Q8_FFN")]:
+        row = by_wire[wire]
+        assert row["name"] == name and row["compiled_adapter"] is True
+        assert row["enable_env"] == flag and row["enable_value"] == "1"
+        assert row["required_hsaco"] == files and row["requires_repack"] is True
+        assert row["cuda_enable_env"] == cuda and isinstance(row["cuda_ffn_compiled"], bool)
+        assert len(row["required_symbols"]) == 3
+    reject("--native-projection-capabilities", "--ctx", "64", message="Unknown or incomplete option")
 
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "questions.jsonl"

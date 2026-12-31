@@ -35,7 +35,7 @@ import threading
 from collections import OrderedDict
 
 from serve.server_parts.core import usage_counts
-from serve.frontend import Event, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs
+from serve.frontend import Event, _late_system_to_user, _name_tool_results, _image_source, cut_arguments, declared_parameters, effort_kwargs
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
@@ -108,27 +108,43 @@ def _content(content, param):
         return content
     if not isinstance(content, list):
         raise ResponsesError("expected a string or an array of content parts", param)
-    parts = []
+    # Avoid building temporary part dicts and rescanning them merely to
+    # rejoin a text-only message. On the first image switch to the exact
+    # mixed prompt representation; keep text/image order and empty parts.
+    texts = []
+    parts = None
     for j, part in enumerate(content):
         if isinstance(part, str):
-            parts.append({"type": "text", "text": part})
-            continue
-        if not isinstance(part, dict):
+            text = part
+        elif not isinstance(part, dict):
             raise ResponsesError("expected a content part object", f"{param}[{j}]")
-        kind = part.get("type")
-        if kind in _TEXT_PART_TYPES:
-            parts.append({"type": "text", "text": part.get("text") or ""})
-        elif kind == "refusal":
-            parts.append({"type": "text", "text": part.get("refusal") or ""})
-        elif kind in _IMAGE_PART_TYPES:
-            if not part.get("image_url"):
-                raise ResponsesError("only images given as image_url (a data: or http(s) URL) are supported; "
-                                     "this server keeps no files", f"{param}[{j}]", "unsupported_parameter")
-            parts.append({"type": "input_image", "image_url": part["image_url"]})
         else:
-            raise ResponsesError(f"content parts of type {kind!r} are not supported (text and images are)",
-                                 f"{param}[{j}].type", "unsupported_parameter")
-    return _parts_of(parts)
+            kind = part.get("type")
+            if not isinstance(kind, str):
+                raise ResponsesError("expected a text content-part type", f"{param}[{j}].type")
+            if kind in _IMAGE_PART_TYPES:
+                if not part.get("image_url"):
+                    raise ResponsesError("only images given as image_url (a data: or http(s) URL) are supported; "
+                                         "this server keeps no files", f"{param}[{j}]", "unsupported_parameter")
+                if parts is None:
+                    parts = [{"type": "text", "text": t} for t in texts]
+                    texts = None
+                parts.append({"type": "image", "source": _image_source(part)})
+                continue
+            if kind not in _TEXT_PART_TYPES and kind != "refusal":
+                raise ResponsesError(f"content parts of type {kind!r} are not supported (text and images are)",
+                                     f"{param}[{j}].type", "unsupported_parameter")
+            field = "refusal" if kind == "refusal" else "text"
+            text = part.get(field)
+            if text is None:
+                text = ""
+            elif not isinstance(text, str):
+                raise ResponsesError(f"{field} must be text", f"{param}[{j}].{field}")
+        if parts is None:
+            texts.append(text)
+        else:
+            parts.append({"type": "text", "text": text})
+    return "".join(texts) if parts is None else parts
 
 
 def _reasoning_text(item, param) -> str:
@@ -264,16 +280,20 @@ def input_messages(req: dict) -> list[dict]:
         return open_turn
 
     req_tools = req.get("tools")
+    has_tool_records = has_found = has_system_message = False
     for i, item in enumerate(items):
         if not isinstance(item, dict):
             raise ResponsesError("expected an input item object", f"input[{i}]")
         kind = item.get("type") or ("message" if "role" in item else None)
+        if not isinstance(kind, str):
+            raise ResponsesError(f"input items of type {kind!r} are not supported", f"input[{i}].type",
+                                 "unsupported_parameter")
         if held and kind not in _HELD_KEEP_TYPES:
             flush_held()                             # the calls' outputs stopped coming: the held messages go here
             unanswered.clear()
         if kind == "message":
             role = item.get("role")
-            if role not in _VALID_ROLES:
+            if not isinstance(role, str) or role not in _VALID_ROLES:
                 raise ResponsesError(f"unknown message role {role!r}", f"input[{i}].role")
             raw_content = item.get("content")
             if isinstance(raw_content, str):
@@ -288,6 +308,8 @@ def input_messages(req: dict) -> list[dict]:
             else:
                 open_turn = None
                 thinking.clear()
+                if role in ("developer", "system"):
+                    has_system_message = True
                 messages.append({"role": "system" if role == "developer" else role, "content": content})
         elif kind == "reasoning":
             text = _reasoning_text(item, f"input[{i}]")
@@ -296,6 +318,7 @@ def input_messages(req: dict) -> list[dict]:
                     open_turn = None                 # thinking starts a new model turn
                 thinking.append(text)
         elif kind in _CALL_INPUT_TYPES:
+            has_tool_records = True
             # #5244: Codex multi-agent v2 also sends its agent calls as multi_agent_call items (the name may be "action")
             field = "action" if kind == "multi_agent_call" and "name" not in item else "name"
             name = item.get(field)
@@ -322,6 +345,7 @@ def input_messages(req: dict) -> list[dict]:
             if call_id:
                 unanswered.add(call_id)
         elif kind == "tool_search_call":
+            has_tool_records = True
             # #4621: the model wrote it as the function `tool_search`, so it goes back as that call
             target = open_turn if open_turn is not None and not thinking else turn()
             call_id = item.get("call_id")
@@ -332,8 +356,10 @@ def input_messages(req: dict) -> list[dict]:
             if call_id:
                 unanswered.add(call_id)
         elif kind in _OUTPUT_INPUT_TYPES:
+            has_tool_records = True
             call_id = item.get("call_id")
             if kind == "tool_search_output":         # declared below, once the results are in the model's order
+                has_found = True
                 messages.append({"role": "tool", "content": "", "_found": (item, f"input[{i}]"), "_call_id": call_id})
             else:
                 raw_out = item.get("output")
@@ -377,12 +403,17 @@ def input_messages(req: dict) -> list[dict]:
             raise ResponsesError(f"input items of type {kind!r} are not supported", f"input[{i}].type",
                                  "unsupported_parameter")
     flush_held()
-    _order_tool_results(messages)
-    searched = set()                                 # what earlier searches declared, in the order the model reads
-    for m in messages:
-        found = m.pop("_found", None)
-        if found is not None:
-            m["content"] = _found_declarations(*found, searched)
+    if has_tool_records:
+        _order_tool_results(messages)
+    if has_found:
+        searched = set()                             # use final (model) order, not arrival order
+        for m in messages:
+            found = m.pop("_found", None)
+            if found is not None:
+                m["content"] = _found_declarations(*found, searched)
+    if not has_system_message:
+        # At most one system turn, the separate leading instructions.
+        return messages
     # leading system/developer messages (Codex: instructions, then its developer message) become one system message
     # at the start; later ones become user messages in place, as on the chat path
     lead = 0

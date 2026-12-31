@@ -209,7 +209,17 @@ class Zen5ColdExpertExecutor {
                   float* out,
                   uint32_t rows,
                   uint32_t k) {
-    const auto* entry = registry.find(codec_name);
+    return gemv_tiled_resolved(registry.find(codec_name), matrix_weights,
+                               row_stride_bytes_override, act, out, rows, k);
+  }
+
+  // Synchronous use of a previously resolved immutable kernel descriptor.
+  // The registry must not be mutated while executing a dispatched row.
+  bool gemv_tiled_resolved(const DotKernelEntry* entry,
+                           const uint8_t* matrix_weights,
+                           uint64_t row_stride_bytes_override,
+                           const float* act, float* out,
+                           uint32_t rows, uint32_t k) {
     if (!entry || !entry->dot_row || !matrix_weights || !act || !out) return false;
     if (rows == 0U) return true;
     uint64_t stride = 0ULL;
@@ -275,6 +285,21 @@ class Zen5ColdExpertExecutor {
                                    float* y_latent_accum,
                                    const BottleneckExpertDims& dims = BottleneckExpertDims{},
                                    bool zero_init_output = true) {
+    return execute_cold_experts_latent_resolved(
+        num_picks ? registry.find(codec_name) : nullptr, picks, num_picks,
+        expert_weights_table, num_experts_in_table, x_latent, y_latent_accum,
+        dims, zero_init_output);
+  }
+
+  bool execute_cold_experts_latent_resolved(const DotKernelEntry* entry,
+                                   const RoutedExpertPick* picks,
+                                   uint32_t num_picks,
+                                   const BottleneckExpertWeights* expert_weights_table,
+                                   uint32_t num_experts_in_table,
+                                   const float* x_latent,
+                                   float* y_latent_accum,
+                                   const BottleneckExpertDims& dims,
+                                   bool zero_init_output) {
     if (!x_latent || !y_latent_accum || dims.latent_dim == 0U || dims.hidden_dim == 0U) {
       return false;
     }
@@ -301,7 +326,6 @@ class Zen5ColdExpertExecutor {
     }
     if (!picks || !expert_weights_table) return false;
 
-    const auto* entry = registry.find(codec_name);
     if (!entry || !entry->dot_row) return false;
     const DotRowFn fn = entry->dot_row;
 
@@ -484,6 +508,20 @@ class Zen5ColdExpertExecutor {
                                  const float* x_model,
                                  float* y_model_out,
                                  const FullMoeColdExpertDims& dims = FullMoeColdExpertDims{}) {
+    return execute_cold_experts_full_resolved(
+        num_picks ? registry.find(codec_name) : nullptr, proj_weights, picks,
+        num_picks, expert_weights_table, num_experts_in_table, x_model, y_model_out, dims);
+  }
+
+  bool execute_cold_experts_full_resolved(const DotKernelEntry* entry,
+                                 const FullMoeProjectionWeights& proj_weights,
+                                 const RoutedExpertPick* picks,
+                                 uint32_t num_picks,
+                                 const BottleneckExpertWeights* expert_weights_table,
+                                 uint32_t num_experts_in_table,
+                                 const float* x_model,
+                                 float* y_model_out,
+                                 const FullMoeColdExpertDims& dims) {
     if (!x_model || !y_model_out || !proj_weights.w_in_proj || !proj_weights.w_out_proj) {
       return false;
     }
@@ -496,6 +534,7 @@ class Zen5ColdExpertExecutor {
       return true;
     }
 
+    if (!entry || !entry->dot_row) return false;
     if (scratch_latent_in_.size() < dims.latent_dim) {
       scratch_latent_in_.resize(dims.latent_dim, 0.0f);
     }
@@ -504,7 +543,7 @@ class Zen5ColdExpertExecutor {
     }
 
     // 1. Model dim (3072) -> Bottleneck latent dim (768)
-    if (!gemv_tiled(registry, codec_name, proj_weights.w_in_proj,
+    if (!gemv_tiled_resolved(entry, proj_weights.w_in_proj,
                     proj_weights.in_proj_row_stride_bytes, x_model, scratch_latent_in_.data(),
                     dims.latent_dim, dims.model_dim)) {
       return false;
@@ -512,14 +551,14 @@ class Zen5ColdExpertExecutor {
 
     // 2. Top-10 cold experts in bottleneck space (768 -> 4096 -> 768) with fixed reduction order
     const BottleneckExpertDims bdims{dims.latent_dim, dims.hidden_dim};
-    if (!execute_cold_experts_latent(registry, codec_name, picks, num_picks, expert_weights_table,
+    if (!execute_cold_experts_latent_resolved(entry, picks, num_picks, expert_weights_table,
                                      num_experts_in_table, scratch_latent_in_.data(),
                                      scratch_latent_out_.data(), bdims, true)) {
       return false;
     }
 
     // 3. Bottleneck latent dim (768) -> Model dim (3072)
-    if (!gemv_tiled(registry, codec_name, proj_weights.w_out_proj,
+    if (!gemv_tiled_resolved(entry, proj_weights.w_out_proj,
                     proj_weights.out_proj_row_stride_bytes, scratch_latent_out_.data(), y_model_out,
                     dims.model_dim, dims.latent_dim)) {
       return false;

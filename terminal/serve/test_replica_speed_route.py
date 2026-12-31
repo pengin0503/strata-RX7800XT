@@ -30,6 +30,7 @@ class FakeEngine:
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         yield 7
+        self.last = dict(self.last)        # new DONE for this generation, not old telemetry
 
 
 class SpeedRouteTest(unittest.TestCase):
@@ -102,14 +103,63 @@ class SpeedRouteTest(unittest.TestCase):
         e.speed_route = True
         ids = list(range(R.BLOCK * 6))
         e.router.note(0, ids)               # router claims 6 blocks reused on replica 0
-        e.claimed[0] = R.BLOCK * 6           # route()'s claim for this in-flight request
-        e.inflight[0] = 1                    # route()'s running count
-        with mock.patch.object(e, "route", return_value=0):
-            list(e.generate(ids, 4, {}, threading.Event()))
+        list(e.generate(ids, 4, {}, threading.Event())) # let real routing claim the six cached blocks
         self.assertAlmostEqual(e.speeds[0], 4000.0)
         self.assertEqual(e.router.matched(ids)[0], R.BLOCK)   # blocks past 1 unclaimed
-        self.assertEqual(e.claimed[0], 0)
         self.assertEqual(e.inflight[0], 0)
+
+    def test_overlapping_generators_keep_separate_reuse_claims(self):
+        class Measured(FakeEngine):
+            def generate(self, ids, *args, **kw):
+                yield 1
+                self.last = {"reused": R.BLOCK if ids[0] == 0 else 0,
+                             "prompt_ms": 100, "prompt_read": 100, "finish": "stop"}
+        e = R.ReplicaEngine([Measured(), FakeEngine()])
+        e.speed_route = True
+        e.engines[1].up = False
+        e.heal = lambda: None
+        warm = list(range(4 * R.BLOCK))
+        e.router.note(0, warm)
+        a = e.generate(warm, 4, {}, threading.Event())
+        b = e.generate([99] * (3 * R.BLOCK), 4, {}, threading.Event())
+        self.assertEqual(next(a), 1)
+        self.assertEqual(next(b), 1)
+        self.assertEqual(list(b), [])
+        self.assertEqual(list(a), [])
+        # The second request's zero reuse claim cannot erase the first one's
+        # four-block claim; the actual one-block DONE corrects the estimate.
+        self.assertEqual(e.router.matched(warm), [R.BLOCK, 0])
+        self.assertEqual(e.inflight, [0, 0])
+
+    def test_no_new_done_does_not_train_with_the_prior_request(self):
+        class NoDone(FakeEngine):
+            def generate(self, ids, *args, **kw):
+                yield 7
+        e = R.ReplicaEngine([NoDone({"prompt_ms": 10, "prompt_read": 1000, "reused": 0}), FakeEngine()])
+        e.speed_route = True
+        ids = list(range(R.BLOCK * 3))
+        e.router.note(0, ids)
+        self.assertEqual(list(e.generate(ids, 4, {}, threading.Event())), [7])
+        self.assertIsNone(e.speeds[0])
+        self.assertEqual(e.router.matched(ids), [len(ids), 0])
+
+    def test_complete_hashes_preserved_at_partial_prompt_output_boundary(self):
+        for n in (0, 1, R.BLOCK - 1, R.BLOCK, R.BLOCK + 1, 2000):
+            for m in (1, R.BLOCK - 1, R.BLOCK + 1):
+                class Produced(FakeEngine):
+                    def generate(self, ids, *args, **kw):
+                        yield from range(m)
+                        self.last = {"finish": "stop", "reused": 0}
+                ids = list(range(n))
+                e = R.ReplicaEngine([Produced(), FakeEngine()])
+                with mock.patch.object(e.router, "chain", wraps=e.router.chain) as chain:
+                    self.assertEqual(list(e.generate(ids, m, {}, threading.Event())), list(range(m)))
+                    lengths = [len(args[0]) for args, kw in chain.call_args_list]
+                    self.assertEqual(lengths, [n] + ([n % R.BLOCK + m] if n % R.BLOCK + m >= R.BLOCK else []))
+                expected = R.Router(2)
+                expected.note(0, ids)
+                expected.note(0, ids + list(range(m)))
+                self.assertEqual(e.router.blocks, expected.blocks)
 
     def test_cancelled_generate_does_not_learn_or_unclaim(self):
         last = {"prompt_read": 4000, "prompt_ms": 1000.0, "finish": "cancel", "reused": 0}
@@ -118,15 +168,11 @@ class SpeedRouteTest(unittest.TestCase):
         e.speed_route = True
         ids = list(range(R.BLOCK * 6))
         e.router.note(0, ids)
-        e.claimed[0] = R.BLOCK * 6
-        e.inflight[0] = 1
         cancel = threading.Event()
         cancel.set()
-        with mock.patch.object(e, "route", return_value=0):
-            list(e.generate(ids, 4, {}, cancel))
+        list(e.generate(ids, 4, {}, cancel))
         self.assertIsNone(e.speeds[0])
         self.assertEqual(e.router.matched(ids)[0], R.BLOCK * 6)
-        self.assertEqual(e.claimed[0], 0)
 
 
 if __name__ == "__main__":

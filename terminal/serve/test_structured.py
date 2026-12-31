@@ -42,6 +42,36 @@ EXEC = [{"type": "function", "function": {"name": "exec_command", "description":
          "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}}]
 
 
+class SharedStructuredTests(unittest.TestCase):
+    def test_cached_validator_not_backed_by_mutable_request(self):
+        from serve import structured as mod
+        modules = mod.jsonschema_modules()
+        if modules is None:
+            self.skipTest("jsonschema not installed")
+        schema = {"type": "object", "required": ["save_cache_field"]}
+        validator, _ = mod._compile_schema(schema, modules)
+        schema["required"].clear()
+        self.assertTrue(list(validator.iter_errors({})))
+        again, _ = mod._compile_schema({"type": "object", "required": ["save_cache_field"]}, modules)
+        self.assertIs(again, validator)
+        self.assertTrue(list(again.iter_errors({})))
+
+    def test_large_schemas_work_without_global_retention(self):
+        from collections import OrderedDict
+        from serve import structured as mod
+        schema = {"type": "object", "description": "🙂" * 20000}
+        with mock.patch.object(mod, "_SCHEMA_CACHE", OrderedDict()):
+            _, text = mod._compile_schema(schema, None)
+            self.assertIn(schema["description"], text)
+            self.assertFalse(mod._SCHEMA_CACHE)
+
+    def test_long_bracket_preamble_preserves_array_root(self):
+        from serve.structured import extract_json
+        lead = "[reference] " * 6000
+        self.assertEqual(extract_json(lead + '{"x":1} footer'), '{"x":1}')
+        self.assertEqual(extract_json(lead + '[ [ {"x":1} ]]'), '[ [ {"x":1} ]]')
+
+
 class Structured(unittest.TestCase):
     def request(self, path, body=None, headers=None):
         req = urllib.request.Request(self.base + path, data=json.dumps(body).encode() if body is not None else None,

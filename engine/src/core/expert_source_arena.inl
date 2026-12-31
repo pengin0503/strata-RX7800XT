@@ -464,7 +464,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                 std::fprintf(stderr, "strata generate: shared expert arena: engine %llu is reading the experts; waiting for it "
                                      "instead of reading them again\n", (unsigned long long) cur);
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            arena_lease.wait_for_change(cur);
         }
     }
     std::string why;

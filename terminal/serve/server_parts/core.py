@@ -517,8 +517,9 @@ class ToolMarkupHold:
         self._near = ""
         self.closed = False                             # a closer (`</tool_call>` / `</function>`) is in the held text
         self.sent = io.StringIO()                       # do not retain each individual sent fragment
-        self.prev = ""                                  # the last characters sent (a line start at the reply's start)
-        self.fences = 0                                 # ``` marks sent so far
+        self.prev = ""                                  # last character other than space/tab (across deltas)
+        self.fences = 0                                 # non-overlapping ``` marks sent so far
+        self._ticks = ""                                # 0..2 trailing unconsumed backticks
         self.calls = False                              # a tool call came out: the reply does not end in dead markup
         self.started: set = set()                       # the ids of calls announced (tool_start) ...
         self.finished: set = set()                      # ... and of those whose final tool_call came
@@ -526,14 +527,32 @@ class ToolMarkupHold:
     def _send(self, ev: Event) -> Event:
         if ev.text:
             self.sent.write(ev.text)
-            self.prev = ev.text[-16:] if len(ev.text) >= 16 else (self.prev + ev.text)[-16:]
-            self.fences += ev.text.count("```")
+            significant = ev.text.rstrip(" \t")
+            if significant:
+                self.prev = significant[-1]
+            if "`" in ev.text:
+                chunk = self._ticks + ev.text if self._ticks else ev.text
+                self.fences += chunk.count("```")
+                self._ticks = ("`" * ((len(chunk) - len(chunk.rstrip("`"))) % 3)
+                               if chunk.endswith("`") else "")
+            else:
+                self._ticks = ""
         return ev
 
     def _opener(self, text: str) -> int:
+        # Preserve a fence split across deltas and never re-count a prefix
+        # from zero for each literal example inside a long fenced code block.
+        fenced = self._ticks + text if self._ticks else text
+        prefix = len(self._ticks)
+        counted, fences = 0, self.fences
         for m in _MARKUP_OPENER.finditer(text):
-            if _line_start(text, m.start(), self.prev) and (self.fences + text.count("```", 0, m.start())) % 2 == 0:
-                return m.start()
+            pos = m.start()
+            if _line_start(text, pos, self.prev):
+                end = prefix + pos
+                fences += fenced.count("```", counted, end)
+                if fences % 2 == 0:
+                    return pos
+                counted = end                         # a '<' separates tick runs here
         return -1
 
     def push(self, evs: list) -> list:

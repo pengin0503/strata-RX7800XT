@@ -254,7 +254,14 @@ int main(int argc, char** argv) {
         if (!shapes.empty()) {
             for (auto [n_in,n_out]:shapes) {
                 ++cases;
-                fails += run_case(t,n_in,n_out,seed++);
+                // A synthetic exact case is independent of its batch order.
+                // Keep the legacy sweep's seeds unchanged.
+                const int case_seed=(n_in*8193+n_out) ^ (int(t.type)*131071);
+                const int failed=run_case(t,n_in,n_out,case_seed);
+                fails += failed;
+                if (!failed)
+                    std::printf("[STRATA FIXTURE] dense-v2 format=%s k=%d n=%d seed=%d\n",
+                                t.name,n_in,n_out,case_seed);
             }
             continue;
         }

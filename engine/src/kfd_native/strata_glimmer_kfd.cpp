@@ -1,6 +1,8 @@
 #include "strata/common/gfx1101_projection.hpp"
 #include "kfd_driver.hpp"
 #include "kfd_model_contract.hpp"
+#include "kfd_native_projection_manifest.hpp"
+#include "kfd_native_layer_preflight.hpp"
 #include "kfd_rope_phase.hpp"
 #include "kfd_tree.hpp"
 #include "kfd_reasoning_guard.hpp"
@@ -595,6 +597,21 @@ struct LayerVram {
 } // namespace
 
 int main(int argc, char** argv) {
+    if(argc==2&&std::string_view(argv[1])=="--native-projection-capabilities") {
+#if defined(STRATA_KFD_HAS_CUDA_SM86) && defined(STRATA_CUDA_SM86_Q4_0_FFN_IMPLEMENTED) && STRATA_CUDA_SM86_Q4_0_FFN_IMPLEMENTED
+        constexpr bool compiled_cuda_q4_0=true;
+#else
+        constexpr bool compiled_cuda_q4_0=false;
+#endif
+#if defined(STRATA_KFD_HAS_CUDA_SM86) && defined(STRATA_CUDA_SM86_Q8_FFN_IMPLEMENTED) && STRATA_CUDA_SM86_Q8_FFN_IMPLEMENTED
+        constexpr bool compiled_cuda_q8=true;
+#else
+        constexpr bool compiled_cuda_q8=false;
+#endif
+        write_native_projection_capabilities(std::cout,compiled_cuda_q4_0,compiled_cuda_q8);
+        return 0;
+    }
+
     std::string model_path = "/home/pengin0503/muse-glimmer-1.5/KLDQ-v4/Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf";
     std::string df2_path   = "/home/pengin0503/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
     std::string hsaco_dir  = "build-kfd-native-hsaco/hsaco";
@@ -981,7 +998,7 @@ int main(int argc, char** argv) {
     // 2. Load offline gfx1101 .hsaco ELFs
     HsacoRegistry reg;
     auto n_e2e = reg.load_file(drv, hsaco_dir + "/glimmer_e2e_gfx1101.gfx1101.hsaco");
-    auto n_df2 = reg.load_file(drv, hsaco_dir + "/glimmer_dflash2_gfx1101.gfx1101.hsaco");
+    auto n_df2 = reg.load_file(drv, hsaco_dir + "/" + kNativeQ8.dependency_hsaco);
     if (!n_e2e || !n_df2) {
         std::cerr << "[FAIL] Failed to load offline .hsaco files from " << hsaco_dir << "\n";
         return 1;
@@ -1019,10 +1036,20 @@ int main(int argc, char** argv) {
     const bool has_rotg4_pair=rotg4_pair_requested&&has_attn_hsaco&&static_cast<bool>(
         reg.load_file(drv,hsaco_dir+"/glimmer_rotg4_tree_pair_gfx1101.gfx1101.hsaco"));
 
-    const char* q8_proj_env=std::getenv("STRATA_KFD_Q8_PROJECTION");
+    const char* q8_proj_env=std::getenv(kNativeQ8.enable_env);
     const bool q8_proj_requested=q8_proj_env&&std::strcmp(q8_proj_env,"1")==0;
     const bool has_q8_projection=q8_proj_requested&&!skip_repack&&static_cast<bool>(
-        reg.load_file(drv,hsaco_dir+"/glimmer_q8_projection_gfx1101.gfx1101.hsaco"));
+        reg.load_file(drv,hsaco_dir+"/"+kNativeQ8.projection_hsaco));
+
+    const char* q4_0_proj_env=std::getenv(kNativeQ4_0.enable_env);
+    const bool q4_0_proj_requested=q4_0_proj_env&&std::strcmp(q4_0_proj_env,"1")==0;
+    const bool has_q4_0_projection=q4_0_proj_requested&&!skip_repack&&static_cast<bool>(
+        reg.load_file(drv,hsaco_dir+"/"+kNativeQ4_0.projection_hsaco));
+
+    const char* block32_m1_env=std::getenv(kBlock32M1Flag);
+    const bool block32_m1_requested=block32_m1_env&&std::strcmp(block32_m1_env,"1")==0;
+    const bool has_block32_m1=block32_m1_requested&&(has_q8_projection||has_q4_0_projection)&&
+        static_cast<bool>(reg.load_file(drv,hsaco_dir+"/"+kBlock32M1Hsaco));
 
     // Resolve all required production Glimmer kernels (all verified 0-scratch & Wave32)
     const auto* k_embd_iq3s  = reg.find("24embd_iq3s_batched_kernel");
@@ -1139,16 +1166,33 @@ int main(int argc, char** argv) {
     const auto* k_rep_iq3s   = reg.find("29repack_iq3s_tile16_soa_kernel");
     const auto* k_rep_q5k    = reg.find("28repack_q5k_tile16_soa_kernel");
     const auto* k_rep_q6k    = reg.find("28repack_q6k_tile16_soa_kernel");
-    const auto* k_rep_q8_0   = reg.find("29repack_q8_0_tile16_soa_kernel");
+    const auto* k_rep_q8_0   = reg.find(kNativeQ8.repack_symbol);
 
-    const auto* k_q8_m16=has_q8_projection?reg.find("df2_gemm_wmma_q8_0_tile16_kernel"):nullptr;
-    const auto* k_q8_m32=has_q8_projection?reg.find("glimmer_q8_tile16_m32_kernel"):nullptr;
+    const auto* k_q8_m16=has_q8_projection?reg.find(kNativeQ8.m16_symbol):nullptr;
+    const auto* k_q8_m32=has_q8_projection?reg.find(kNativeQ8.m32_symbol):nullptr;
     constexpr size_t q8_karg=sizeof(strata::gfx1101::GemmWmmaQ4kArgs)+sizeof(elf::Cov5ImplicitArgs);
     const bool q8_native_ready=valid_native_variant(k_q8_m16,q8_karg)&&
         valid_native_variant(k_q8_m32,q8_karg)&&
         valid_native_variant(k_rep_q8_0,sizeof(RepackTile16Args));
     if(q8_proj_requested&&!q8_native_ready)
         std::cerr<<"[WARN] Q8_0 target projection ABI/layout unavailable; Q8 target weights will be rejected\n";
+
+    const auto* k_rep_q4_0=has_q4_0_projection?reg.find(kNativeQ4_0.repack_symbol):nullptr;
+    const auto* k_q4_0_m16=has_q4_0_projection?reg.find(kNativeQ4_0.m16_symbol):nullptr;
+    const auto* k_q4_0_m32=has_q4_0_projection?reg.find(kNativeQ4_0.m32_symbol):nullptr;
+    const bool q4_0_native_ready=valid_native_variant(k_q4_0_m16,q8_karg)&&
+        valid_native_variant(k_q4_0_m32,q8_karg)&&
+        valid_native_variant(k_rep_q4_0,sizeof(RepackTile16Args));
+    if(q4_0_proj_requested&&!q4_0_native_ready)
+        std::cerr<<"[WARN] Q4_0 native projection ABI/layout unavailable; Q4_0 target weights will be rejected\n";
+    const strata::gfx1101::NativeBlock32Caps block32_caps{q8_native_ready,q4_0_native_ready};
+    const auto* q8_m1_candidate=has_block32_m1&&q8_native_ready?reg.find(kQ8M1Direct):nullptr;
+    const auto* q4_0_m1_candidate=has_block32_m1&&q4_0_native_ready?reg.find(kQ4_0M1Direct):nullptr;
+    const auto eligible_direct_m1=[&](const elf::ResolvedKernel* k){
+        return valid_native_variant(k,q8_karg)&&k->group_segment_fixed_size==0u;
+    };
+    const auto* k_q8_m1=eligible_direct_m1(q8_m1_candidate)?q8_m1_candidate:nullptr;
+    const auto* k_q4_0_m1=eligible_direct_m1(q4_0_m1_candidate)?q4_0_m1_candidate:nullptr;
 
     const auto* k_post_f16_i8 = reg.find("55post_norm_res_next_norm_batched_f16_i8_vec4_1024_kernel");
     const auto* k_post_half_only=half_only_norm_requested&&has_native_norm?reg.find("glimmer_postnorm_half_i8_only_kernel"):nullptr;
@@ -1475,6 +1519,18 @@ int main(int argc, char** argv) {
         return 1;
     }
     const uint32_t L = GlimmerConfig::kNumLayers;
+    // Bind all target weights while they are still host metadata only.
+    // The final layer must not discover an unsupported codec after earlier
+    // layers, embedding or CUDA slices already occupied VRAM.
+    const auto layer_specs=native_layer_role_specs(H,Q,KV,I,GlimmerConfig::kHeadDim);
+    std::string layer_error;
+    const auto target_layers=bind_native_layer_views<loader::LoadedTensorView>(
+        L,layer_specs,block32_caps,[&](const std::string& name){return wmap.find(name);},layer_error);
+    const auto* t_out_norm=wmap.find("output_norm.weight");
+    if(!target_layers||!valid_native_norm(t_out_norm,H)){
+        std::cerr<<"[FAIL] "<<(!target_layers?layer_error:"Incompatible F32 norm vector: output_norm.weight")<<"\n";
+        return 1;
+    }
     const float eps_pre  = GlimmerConfig::kPreNormEps;
     const float eps_post = GlimmerConfig::kPostNormEps;
     const float out_mult = GlimmerConfig::kOutputMultiplier;
@@ -1553,12 +1609,6 @@ int main(int argc, char** argv) {
     std::vector<LayerVram> layers(L);
     uint64_t total_weight_bytes = tok_embd_buf->size;
 
-    auto require_tv = [&](const std::string& name) -> const loader::LoadedTensorView* {
-        const auto* tv = wmap.find(name);
-        if (!tv) std::cerr << "[FAIL] Missing tensor: " << name << "\n";
-        return tv;
-    };
-
     hetero::HeteroSplitPlan hetero_plan{};
     std::string nv_gpu_name;
     uint64_t nv_vram_total_bytes = 0ull;
@@ -1594,29 +1644,31 @@ int main(int argc, char** argv) {
         bool generic_gu = false;
 #if defined(STRATA_CUDA_SM86_Q8_FFN_IMPLEMENTED) && STRATA_CUDA_SM86_Q8_FFN_IMPLEMENTED
         const bool q8_hetero_ready=q8_native_ready&&
-            cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_Q8_FFN"));
+            cuda_ffn::ampere_opt_in(std::getenv(kNativeQ8.cuda_enable_env));
 #else
         const bool q8_hetero_ready=false;
+#endif
+#if defined(STRATA_CUDA_SM86_Q4_0_FFN_IMPLEMENTED) && STRATA_CUDA_SM86_Q4_0_FFN_IMPLEMENTED
+        const bool q4_0_hetero_ready=q4_0_native_ready&&
+            cuda_ffn::ampere_opt_in(std::getenv(kNativeQ4_0.cuda_enable_env));
+#else
+        const bool q4_0_hetero_ready=false;
 #endif
         uint64_t sum_ffn_bytes = 0;
         uint64_t sum_non_ffn_bytes = tok_embd_buf->size;
         for (uint32_t l = 0; l < L; ++l) {
-            const std::string p = "blk." + std::to_string(l) + ".";
-            for (const char* suf : {"attn_norm.weight", "post_attention_norm.weight", "ffn_norm.weight",
-                                    "post_ffw_norm.weight", "attn_q_norm.weight", "attn_k_norm.weight",
-                                    "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight",
-                                    "attn_output.weight"}) {
-                if (const auto* tv = wmap.find(p + suf)) sum_non_ffn_bytes += tv->byte_size;
-            }
+            const auto& weights=(*target_layers)[l];
+            for(size_t r=0;r<kLayerFfnGate;++r)sum_non_ffn_bytes+=weights[r]->byte_size;
             // Validate the complete model before allocating/uploading any CUDA FFN slices:
             // an unsupported late layer must not spend a full load on earlier layers.
-            auto account_ffn = [&](const char* suffix, int32_t rows, int32_t cols, uint32_t* type = nullptr) {
-                const auto* tv = wmap.find(p + suffix);
+            auto account_ffn = [&](size_t role, int32_t rows, int32_t cols, uint32_t* type = nullptr) {
+                const auto* tv=weights[role];
                 if (!tv || (static_cast<uint32_t>(tv->ggml_type)==ffn_quant::kGgmlQ8_0&&!q8_hetero_ready) ||
+                    (static_cast<uint32_t>(tv->ggml_type)==ffn_quant::kGgmlQ4_0&&!q4_0_hetero_ready) ||
                     !hetero::valid_split_weight(tv->dims, tv->byte_size,
                         static_cast<uint32_t>(tv->ggml_type), rows, cols) ||
                     tv->byte_size > std::numeric_limits<uint64_t>::max() - sum_ffn_bytes) {
-                    std::cerr << "[FAIL] Incompatible FFN split weight: " << p << suffix << "\n";
+                    std::cerr << "[FAIL] Incompatible FFN split weight: " << (tv?tv->name:layer_specs[role].suffix) << "\n";
                     return false;
                 }
                 sum_ffn_bytes += tv->byte_size;
@@ -1624,12 +1676,12 @@ int main(int argc, char** argv) {
                 return true;
             };
             uint32_t gate_type=0, up_type=0;
-            if (!account_ffn("ffn_gate.weight", I, H, &gate_type) ||
-                !account_ffn("ffn_up.weight", I, H, &up_type) ||
-                !account_ffn("ffn_down.weight", H, I)) return 1;
+            if (!account_ffn(kLayerFfnGate,I,H,&gate_type) ||
+                !account_ffn(kLayerFfnUp,I,H,&up_type) ||
+                !account_ffn(kLayerFfnDown,H,I)) return 1;
             generic_gu |= cuda_ffn::ampere_needs_generic_gu(fuse_mixed_m1,1,gate_type,up_type,fuse_q6_gu);
         }
-        if (const auto* tv = wmap.find("output_norm.weight")) sum_non_ffn_bytes += tv->byte_size;
+        sum_non_ffn_bytes += t_out_norm->byte_size;
         // Pillar 2C: 65/35 Vocab-Parallel 202K Q6_K LM-Head split (reclaims 368.2 MiB on RX 7800 XT, KL = 0)
         const char* no_lm_split_env = std::getenv("STRATA_KFD_NO_LM_SPLIT");
         const bool force_no_lm_split = no_lm_split_env && no_lm_split_env[0] == '1';
@@ -1816,7 +1868,8 @@ int main(int argc, char** argv) {
     // stream slots from the host through their CPU mapping instead.
     uint32_t rp_seq = slot->seq_verify_done;
     const strata::gfx1101::KernelBank<const elf::ResolvedKernel*> repack_kernels{
-        k_rep_q4k, k_rep_q5k, k_rep_q6k, k_rep_iq3xxs, k_rep_iq3s, k_rep_q8_0};
+        k_rep_q4k, k_rep_q5k, k_rep_q6k, k_rep_iq3xxs, k_rep_iq3s, k_rep_q8_0,
+        q4_0_native_ready?k_rep_q4_0:nullptr};
     const auto repack_kernel_for = [&](uint32_t qt) {
         return repack_kernels.get(strata::gfx1101::quant_op(qt).slot);
     };
@@ -1966,38 +2019,8 @@ int main(int argc, char** argv) {
     };
 
     for (uint32_t l = 0; l < L; ++l) {
-        const std::string p = "blk." + std::to_string(l) + ".";
-        const auto* t_an  = require_tv(p + "attn_norm.weight");
-        const auto* t_pan = require_tv(p + "post_attention_norm.weight");
-        const auto* t_fn  = require_tv(p + "ffn_norm.weight");
-        const auto* t_pfn = require_tv(p + "post_ffw_norm.weight");
-        const auto* t_qn  = require_tv(p + "attn_q_norm.weight");
-        const auto* t_kn  = require_tv(p + "attn_k_norm.weight");
-        const auto* t_q   = require_tv(p + "attn_q.weight");
-        const auto* t_k   = require_tv(p + "attn_k.weight");
-        const auto* t_v   = require_tv(p + "attn_v.weight");
-        const auto* t_g   = require_tv(p + "attn_gate.weight");
-        const auto* t_o   = require_tv(p + "attn_output.weight");
-        const auto* t_fg  = require_tv(p + "ffn_gate.weight");
-        const auto* t_fu  = require_tv(p + "ffn_up.weight");
-        const auto* t_fd  = require_tv(p + "ffn_down.weight");
-        if (!t_an || !t_pan || !t_fn || !t_pfn || !t_qn || !t_kn ||
-            !t_q || !t_k || !t_v || !t_g || !t_o || !t_fg || !t_fu || !t_fd) return 1;
-
-        // Validate the producer layout before any layer allocation, repack or
-        // RTX upload. A byte-equivalent transpose is not a supported matrix.
-        const auto valid_proj = [&](const auto* t, int32_t n, int32_t k) {
-            const auto qt=static_cast<uint32_t>(t->ggml_type);
-            const bool size_ok=qt!=ffn_quant::kGgmlQ8_0||
-                ffn_quant::matrix_bytes(qt,n,k)==t->byte_size;
-            if (size_ok&&strata::gfx1101::repack_for_row(qt,t->dims,n,k,q8_native_ready)) return true;
-            std::cerr << "[FAIL] Incompatible GGUF row projection: " << t->name << " expected K="
-                      << k << " N=" << n << " and a supported storage codec\n";
-            return false;
-        };
-        if (!valid_proj(t_q,Q,H) || !valid_proj(t_k,KV,H) || !valid_proj(t_v,KV,H) ||
-            !valid_proj(t_g,Q,H) || !valid_proj(t_o,H,Q) || !valid_proj(t_fg,I,H) ||
-            !valid_proj(t_fu,I,H) || !valid_proj(t_fd,H,I)) return 1;
+        const auto& [t_an,t_pan,t_fn,t_pfn,t_qn,t_kn,t_q,t_k,t_v,t_g,t_o,t_fg,t_fu,t_fd]=
+            (*target_layers)[l];
 
         const uint32_t qt_fg = static_cast<uint32_t>(t_fg->ggml_type);
         const uint32_t qt_fu = static_cast<uint32_t>(t_fu->ggml_type);
@@ -2133,8 +2156,6 @@ int main(int argc, char** argv) {
         total_weight_bytes += slab->size;
     }
 
-    const auto* t_out_norm = require_tv("output_norm.weight");
-    if (!t_out_norm) return 1;
     const uint64_t out_w_row_bytes = t_out_w->byte_size / static_cast<uint64_t>(V);
     const uint64_t out_w_bytes_amd = lm_split_on
         ? (static_cast<uint64_t>(lm_v_amd) * out_w_row_bytes)
@@ -2395,8 +2416,8 @@ int main(int argc, char** argv) {
         auto repack_one = [&](uint64_t w_va, uint32_t qt, uint64_t bytes, int32_t N, int32_t K) -> bool {
             const elf::ResolvedKernel* rk = repack_kernel_for(qt);
             if (!rk) {
-                if (qt == 8u) {
-                    std::cerr << "[FAIL] Q8_0 tensor repack requires rebuilt glimmer_hsaco_offline (29repack_q8_0_tile16_soa_kernel)\n";
+                if (qt == ffn_quant::kGgmlQ8_0 || qt==ffn_quant::kGgmlQ4_0) {
+                    std::cerr << "[FAIL] block32 tensor requires its exact native Tile16 repacker\n";
                     return false;
                 }
                 return true;
@@ -2642,8 +2663,10 @@ int main(int argc, char** argv) {
         if (!run_one("rmsnorm0", *k_rmsnorm, 1, 1, 1, 256, 1, 1, RmsNormArgs{d_x->gpu_va, 0ull, d_x->gpu_va, H, eps_pre})) return 1;
         if (!run_one("rmsnorm_an", *k_rmsnorm, 1, 1, 1, 256, 1, 1, RmsNormArgs{d_x->gpu_va, lv.attn_norm, d_norm->gpu_va, H, eps_pre})) return 1;
         if (!run_one("f32_to_f16", *k_f32_to_f16, ((H+1)/2+255)/256, 1, 1, 256, 1, 1, F32ToF16Args{d_norm->gpu_va, d_xf16->gpu_va, H})) return 1;
-        if(lv.qt_k==ffn_quant::kGgmlQ8_0) {
-            if(!q8_native_ready||!run_one("proj_k(q8)",*k_q8_m16,(KV+63)/64,1,1,128,1,1,
+        if(lv.qt_k==ffn_quant::kGgmlQ8_0||lv.qt_k==ffn_quant::kGgmlQ4_0) {
+            const auto* rk=lv.qt_k==ffn_quant::kGgmlQ8_0?k_q8_m16:k_q4_0_m16;
+            if(!block32_caps.allows(strata::gfx1101::quant_op(lv.qt_k).slot)||!rk||
+                !run_one("proj_k(block32)",*rk,(KV+63)/64,1,1,128,1,1,
                 strata::gfx1101::GemmWmmaQ4kArgs{lv.w_k,d_xf16->gpu_va,d_k_va,1,KV,H,1.f,0.f}))return 1;
         } else
         if (!run_one("proj_k(q4k/q5k)", *(lv.qt_k==12u ? k_gemv_q4k_single : k_gemv_q5k_single), (KV+31)/32, 1, 1, 64, 1, 1, GemvTile16KQuantArgs{lv.w_k, d_xf16->gpu_va, d_k_va, KV, H, 1.0f, 0.0f})) return 1;
@@ -2652,8 +2675,10 @@ int main(int argc, char** argv) {
         if (!run_one("post_f16", *k_post_f16, 1, 1, 1, 256, 1, 1, PostNormResNextNormF16Args{d_x->gpu_va, d_proj_out_va, lv.post_attn_norm, lv.ffn_norm, d_norm->gpu_va, d_xf16->gpu_va, H, eps_post, eps_pre})) return 1;
         if (!run_one("lm_q6k", *k_lm_q6k, static_cast<uint32_t>(lm_tiles), 1, 1, 64, 1, 1, LmHeadQ6kArgmaxArgs{out_w_buf->gpu_va, d_xf16->gpu_va, d_part_val->gpu_va, d_part_idx->gpu_va, 1, lm_v_amd, H, lm_tiles, out_mult})) return 1;
         if (!run_one("lm_red", *k_lm_red, 1, 1, 1, 256, 1, 1, ReduceLmHeadArgmaxArgs{d_part_val->gpu_va, d_part_idx->gpu_va, lm_tiles, 0, argmax_va})) return 1;
-        if(lv.qt_q==ffn_quant::kGgmlQ8_0) {
-            if(!q8_native_ready||!run_one("proj_q(q8)",*k_q8_m16,(Q+63)/64,1,1,128,1,1,
+        if(lv.qt_q==ffn_quant::kGgmlQ8_0||lv.qt_q==ffn_quant::kGgmlQ4_0) {
+            const auto* rk=lv.qt_q==ffn_quant::kGgmlQ8_0?k_q8_m16:k_q4_0_m16;
+            if(!block32_caps.allows(strata::gfx1101::quant_op(lv.qt_q).slot)||!rk||
+                !run_one("proj_q(block32)",*rk,(Q+63)/64,1,1,128,1,1,
                 strata::gfx1101::GemmWmmaQ4kArgs{lv.w_q,d_xf16->gpu_va,d_q_va,1,Q,H,1.f,0.f}))return 1;
         } else
         if (!run_one("proj_q(iq3xxs/iq3s)", *(lv.qt_q==18u ? k_wmma_iq3xx : k_wmma_iq3s), (Q+63)/64, 1, 1, 128, 1, 1, GemmWmmaTile16Args{lv.w_q, d_xf16->gpu_va, d_q_va, 1, Q, H})) return 1;
@@ -2970,17 +2995,18 @@ int main(int argc, char** argv) {
         }
         const strata::gfx1101::KernelBank<const elf::ResolvedKernel*> row_kernels{
             k_gemv_q4k, k_gemv_q5k, k_wmma_q6k, k_gemv_xxs, k_gemv_iq3s,
-            q8_native_ready?(rows<=16?k_q8_m16:k_q8_m32):nullptr};
+            q8_native_ready?(rows<=16?k_q8_m16:k_q8_m32):nullptr,
+            q4_0_native_ready?(rows<=16?k_q4_0_m16:k_q4_0_m32):nullptr};
         // A declared wire type is insufficient: bind liveness to the actual
         // selected shape/layout and projection kernel. Unknown remains live.
         const auto row_projection_ready=[&](uint32_t qt,int32_t N) {
             const auto plan=strata::gfx1101::row_projection(qt,
-                strata::gfx1101::WeightLayout::Tile16,N,H,rows,q8_native_ready);
+                strata::gfx1101::WeightLayout::Tile16,N,H,rows,block32_caps);
             return plan&&row_kernels.get(plan->slot);
         };
         const auto packed_projection_ready=[&](uint32_t qt,int32_t N) {
             const auto plan=strata::gfx1101::row_projection(qt,
-                strata::gfx1101::WeightLayout::Tile16,N,H,rows,q8_native_ready);
+                strata::gfx1101::WeightLayout::Tile16,N,H,rows,block32_caps);
             return plan&&plan->family==strata::gfx1101::RowFamily::IQ3I8&&row_kernels.get(plan->slot);
         };
         bool half_norm_compatible=half_only_norm_ready&&H>0&&H<=8160&&H%32==0;
@@ -2992,13 +3018,17 @@ int main(int argc, char** argv) {
         auto emit_row_proj = [&](uint64_t w_va, uint32_t qt, uint64_t x_f16_va, uint64_t x_i8_va, uint64_t x_sc_va,
                                 uint64_t y_f32_va, int32_t N, int32_t K) -> bool {
             using namespace strata::gfx1101;
-            const auto plan = row_projection(qt, WeightLayout::Tile16, N, K, rows,q8_native_ready);
+            const auto plan = row_projection(qt, WeightLayout::Tile16, N, K, rows,block32_caps);
             if (!plan || !row_kernels.get(plan->slot)) {
                 std::cerr << "[FAIL] Unsupported row projection: qtype=" << qt
                           << " M=" << rows << " N=" << N << " K=" << K << "\n";
                 return false;
             }
-            const auto& kernel = *row_kernels.get(plan->slot);
+            const auto* direct=plan->slot==KernelSlot::Q8?k_q8_m1:
+                plan->slot==KernelSlot::Q4_0?k_q4_0_m1:nullptr;
+            const auto* selected=select_block32_direct_m1(*plan,rows,block32_m1_requested,
+                row_kernels.get(plan->slot),direct,w_va,x_f16_va,y_f32_va);
+            const auto& kernel = *selected;
             const auto emit = [&](const auto& args) {
                 return HsacoRegistry::emit_kernel(ib, arena, drv, kernel, plan->gx, plan->gy,
                                                   1u, plan->threads, 1u, 1u, args);
@@ -3009,7 +3039,7 @@ int main(int argc, char** argv) {
                 r = emit(GemvTile16KQuantArgs{w_va, x_f16_va, y_f32_va, N, K, 1.0f, 0.0f}); break;
             case RowFamily::Q6Wmma:
                 r = emit(GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K}); break;
-            case RowFamily::Q8Wmma:
+            case RowFamily::Block32Wmma:
                 r = emit(strata::gfx1101::GemmWmmaQ4kArgs{w_va,x_f16_va,y_f32_va,m,N,K,1.f,0.f}); break;
             case RowFamily::IQ3I8:
                 r = emit(GemvTile16Iq3I8Args{w_va, 0ull, x_i8_va, x_sc_va, y_f32_va, 0ull, N, K}); break;
@@ -3457,7 +3487,8 @@ int main(int argc, char** argv) {
             {k_wmma_q6k_pf,k_wmma_q6k_pf128_128,k_wmma_q6k_pf128_256,nullptr},
             {k_wmma_xxs_pf64,k_wmma_xxs_xor128_128,k_wmma_xxs_xor128_256,nullptr},
             {k_wmma_iq3s_pf64,k_wmma_iq3s_pf128_128,k_wmma_iq3s_pf128_256,nullptr},
-            {q8_native_ready?k_q8_m32:nullptr,nullptr,nullptr,nullptr}};
+            {q8_native_ready?k_q8_m32:nullptr,nullptr,nullptr,nullptr},
+            {q4_0_native_ready?k_q4_0_m32:nullptr,nullptr,nullptr,nullptr}};
         const auto& topo=drv.topology();
         const uint32_t cu_count=topo.simd_per_cu && topo.simd_count%topo.simd_per_cu==0 ?
             topo.simd_count/topo.simd_per_cu : 0;
@@ -3469,7 +3500,7 @@ int main(int argc, char** argv) {
         };
         auto emit_wmma_proj = [&](uint64_t w_va, uint32_t qt, uint64_t x_f16_va, uint64_t y_f32_va, int32_t N, int32_t K) -> bool {
             const auto bank=pf_kernels.get(quant_op(qt).slot);
-            auto plan=prefill_projection(qt,WeightLayout::Tile16,InputPrecision::F16,N,K,rows,bank,q8_native_ready);
+            auto plan=prefill_projection(qt,WeightLayout::Tile16,InputPrecision::F16,N,K,rows,bank,block32_caps);
             bool receipt_eligible=false;
             if((tune_tail || (pf_receipt_on && cu_count==60)) && plan) {
                 const auto alternative=tune_prefill_cu_tail(*plan,bank,cu_count,
@@ -3910,14 +3941,15 @@ int main(int argc, char** argv) {
 
     const strata::gfx1101::KernelBank<const elf::ResolvedKernel*> verify_kernels{
         k_wmma_q4k,k_wmma_q5k,k_wmma_q6k,k_wmma_xxs_i8,k_wmma_iq3s_i8,
-        q8_native_ready?(verify_m<=16?k_q8_m16:k_q8_m32):nullptr};
+        q8_native_ready?(verify_m<=16?k_q8_m16:k_q8_m32):nullptr,
+        q4_0_native_ready?(verify_m<=16?k_q4_0_m16:k_q4_0_m32):nullptr};
     auto emit_proj_m16 = [&](pm4::StaticIB& dst_ib, uint64_t w_va, uint32_t qt,
                              uint64_t x_f16_va, uint64_t x_i8_va, uint64_t x_sc_va,
                              uint64_t y_f32_va, int32_t N, int32_t K, int32_t M = 16, uint32_t sk = 1u) -> bool {
         using namespace strata::gfx1101;
         const auto plan=verify_projection(qt,WeightLayout::Tile16,
             needs_iq3_input(qt)?InputPrecision::I8BlockScale:InputPrecision::F16,N,K,
-            static_cast<uint32_t>(M),sk,verify_kernels,q8_native_ready);
+            static_cast<uint32_t>(M),sk,verify_kernels,block32_caps);
         if(!plan || !plan->kernel->wave32) {
             std::cerr << "[FAIL] Unsupported WMMA verify qtype=" << qt << " M=" << M
                       << " N=" << N << " K=" << K << " SplitK=" << sk << "\n"; return false;

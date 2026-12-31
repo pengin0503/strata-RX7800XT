@@ -134,6 +134,28 @@ class DeadMarkupTail(unittest.TestCase):
             self.assertEqual(hold.reply_text(), "<tool_call>" + "値" * 629 + "🙂")
             self.assertFalse(hold.closed)
 
+    def test_fragmented_fences_and_long_indent_keep_literal_markup_literal(self):
+        opener = "<tool_call>\n<function=x>"
+        for k in range(1, 7):
+            for width in (1, 2, 3, 4):
+                h = ToolMarkupHold(True)
+                opening = "`" * k + "\n"
+                for i in range(0, len(opening), width):
+                    h.push([Event("content", opening[i:i + width])])
+                h.push([Event("content", opener)])
+                self.assertEqual(bool(h.held), (k // 3) % 2 == 0)
+        for before, should_hold in [("not at line start", False), ("line start\n", True)]:
+            h = ToolMarkupHold(True)
+            for text in (before, " " * 32, "\t" * 64, "<tool_call>"):
+                h.push([Event("content", text)])
+            self.assertEqual(bool(h.held), should_hold)
+
+    def test_one_chunk_many_literal_calls_and_a_real_trailing_call(self):
+        h = ToolMarkupHold(True)
+        examples = "```\n" + ("<tool_call>\n" * 1200) + "```\n"
+        self.assertEqual(h.push([Event("content", examples + "<tool_call>")])[0].text, examples)
+        self.assertEqual(h.text, "<tool_call>")
+
     def test_marker_free_content_avoids_opener_walk(self):
         hold = ToolMarkupHold(True)
         events = [Event("content", text) for text in ("日本語", "hello", "🙂 x", "the model is writing")]

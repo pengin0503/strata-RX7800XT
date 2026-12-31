@@ -46,6 +46,34 @@ FOUND = {"type": "tool_search_output", "call_id": "s1", "execution": "client", "
 
 # ------------------------------------------------------------------------------------------------ parsing
 class Parsing(unittest.TestCase):
+    def test_plain_replay_skips_tool_and_late_system_postpasses(self):
+        req = {"instructions": "fixed", "input": [{"role": "user", "content": "a"}] * 512}
+        with mock.patch.object(responses, "_order_tool_results", side_effect=AssertionError("no tools")), \
+             mock.patch.object(responses, "_late_system_to_user", side_effect=AssertionError("no late system")):
+            result = input_messages(req)
+        self.assertEqual(len(result), 513)
+        self.assertEqual(result[0], {"role": "system", "content": "fixed"})
+
+    def test_content_normalization_switches_only_at_first_image(self):
+        parts = ["a", {"type": "output_text", "text": "🙂"}, {"type": "input_image", "image_url": {"url": "x"}},
+                 {"type": "refusal", "refusal": "n"}, "b", {"type": "image_url", "image_url": "y"}]
+        self.assertEqual(responses._content(parts[:2], "P"), "a🙂")
+        content = responses._content(parts, "P")
+        self.assertEqual([(p["type"], p.get("text", p.get("source"))) for p in content],
+                         [("text", "a"), ("text", "🙂"), ("image", "x"), ("text", "n"), ("text", "b"), ("image", "y")])
+
+    def test_mistyped_fields_are_request_errors_with_the_path(self):
+        for content, path in [([{"type": [], "text": "x"}], "P[0].type"),
+                              ([{"type": "input_text", "text": 3}], "P[0].text")]:
+            with self.assertRaises(ResponsesError) as ctx:
+                responses._content(content, "P")
+            self.assertEqual(ctx.exception.param, path)
+        for item, field in [({"type": []}, "type"), ({"role": []}, "role")]:
+            with self.assertRaises(ResponsesError) as ctx:
+                input_messages({"input": [item]})
+            self.assertEqual(ctx.exception.param, f"input[0].{field}")
+
+
     def test_a_string_input_is_one_user_message(self):
         self.assertEqual(input_messages({"input": "hi", "instructions": "Be brief."}),
                          [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}])

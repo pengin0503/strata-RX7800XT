@@ -907,10 +907,10 @@ static void test_ffn_down_inputs() {
     std::cout<<"entry norm host epilogues: "<<compared<<" values exact\n";
 
 
-    constexpr uint32_t types[]={12,13,14,18,21,8,0xffffffffu};
+    constexpr uint32_t types[]={12,13,14,18,21,8,2,0xffffffffu};
     for(unsigned a:types)for(unsigned b:types)for(unsigned c:types)for(unsigned d:types){
         const bool all_iq=(a==18||a==21)&&(b==18||b==21)&&(c==18||c==21)&&(d==18||d==21);
-        const auto fp16=[](uint32_t t){return t==8||(t>=12&&t<=14);};
+        const auto fp16=[](uint32_t t){return t==2||t==8||(t>=12&&t<=14);};
         const bool all_fp16=fp16(a)&&fp16(b)&&fp16(c)&&fp16(d);
         auto demand=row_activation_demand(a,b,c,d);
         KFD_CHECK(demand.packed_only()==all_iq);
@@ -1035,6 +1035,101 @@ static void test_mma_outputs() {
     for (int r = 0; r < 16; ++r)
         for (int c = 0; c < 32; ++c)
             KFD_CHECK(tile[r][MmaOutput::shared_column(r, c)] == r * 32 + c + 1);
+}
+
+static void test_cuda_block32_shared_x_contract() {
+    using namespace cuda_ffn;
+    constexpr uint8_t uuid_bytes[]{0x12,0x34,0x56,0x78,0x90,0xab,0xcd,0xef,0x01,0x23,0x45,0x67,0x89,0xab,0xcd,0xef};
+    constexpr uint8_t no_uuid[16]{};
+    KFD_CHECK(cuda_gpu_uuid(uuid_bytes)=="GPU-12345678-90ab-cdef-0123-456789abcdef");
+    KFD_CHECK(cuda_gpu_uuid(no_uuid).empty()&&cuda_gpu_uuid(nullptr).empty());
+    constexpr uint32_t types[]{kGgmlQ4_0,kGgmlQ8_0,kGgmlQ4K,kGgmlQ5K,kGgmlQ6K,kGgmlIq3Xxs,kGgmlIq3S,255};
+    for(int m=0;m<=65;++m)for(auto g:types)for(auto u:types) {
+        const bool pair=(g==kGgmlQ4_0||g==kGgmlQ8_0)&&(u==kGgmlQ4_0||u==kGgmlQ8_0);
+        KFD_CHECK(ampere_block32_m1_share_eligible(m,g,u)==(pair&&m==1));
+        KFD_CHECK(ampere_block32_mma_share_eligible(m,g,u)==(pair&&m>16&&m<=32));
+    }
+    for(int sub=0;sub<8;++sub)for(int half=0;half<2;++half)for(int k4=0;k4<4;++k4)
+     for(int i=0;i<4;++i) {
+        const int k=Block32Fragment::column(sub,half,k4,i);
+        KFD_CHECK(k==sub*32+half*16+k4*2+(i>=2?8:0)+(i&1));
+    }
+    // The paired FMA schedule consumes the exact same k sequence per
+    // projection and never replaces two FMAs with a different rounding.
+    for(int seed=0;seed<64;++seed)for(int k4=0;k4<4;++k4) {
+        float a=0,b=0,pa=0,pb=0;
+        auto w=[](int k,int seed){return float((k*17+seed*31)%255-127)/512.0f;};
+        auto x=[](int k){return float((k*19)%97-48)/128.0f;};
+        for(int sub=0;sub<8;++sub)for(int h=0;h<2;++h)for(int i=0;i<4;++i) {
+            const int k=Block32Fragment::column(sub,h,k4,i);
+            a=std::fma(w(k,seed),x(k),a);
+        }
+        for(int sub=0;sub<8;++sub)for(int h=0;h<2;++h)for(int i=0;i<4;++i) {
+            const int k=Block32Fragment::column(sub,h,k4,i);
+            b=std::fma(w(k,seed+13),x(k),b);
+            const float xk=x(k);
+            pa=std::fma(w(k,seed),xk,pa);pb=std::fma(w(k,seed+13),xk,pb);
+        }
+        KFD_CHECK(std::bit_cast<uint32_t>(a)==std::bit_cast<uint32_t>(pa));
+        KFD_CHECK(std::bit_cast<uint32_t>(b)==std::bit_cast<uint32_t>(pb));
+    }
+    AmpereExecutionReceipt capture(true),out(true);
+    capture.note_block32_m1(true,true);capture.note_block32_mma(true,true);
+    out.add_if_complete(capture,false);
+    KFD_CHECK(out.block32_m1_eligible==0 && out.block32_mma_eligible==0);
+    out.add_if_complete(capture,true);
+    out.note_block32_m1(true,false);out.note_block32_mma(true,false);
+    KFD_CHECK(out.block32_m1_eligible==2 && out.block32_m1_selected==1);
+    KFD_CHECK(out.block32_mma_eligible==2 && out.block32_mma_selected==1);
+}
+
+static void test_cuda_q4_0_tile8_contract() {
+    using namespace cuda_ffn;
+    KFD_CHECK(kGgmlQ4_0==2 && raw_block_bytes(kGgmlQ4_0)==144);
+    KFD_CHECK(!is_supported_quant(kGgmlQ4_0) && !is_supported_quant(kGgmlQ4_0,true));
+    KFD_CHECK(is_supported_quant(kGgmlQ4_0,false,true));
+    KFD_CHECK(!is_supported_quant(kGgmlQ8_0,false,true));
+    KFD_CHECK(!is_supported_quant(255,true,true));
+    KFD_CHECK(ffn_quant::matrix_bytes(kGgmlQ4_0,256,512)==256u*288u);
+    KFD_CHECK(!ffn_quant::matrix_bytes(kGgmlQ4_0,256,32));
+    KFD_CHECK(!ampere_fuse_q6_gu(true,kGgmlQ6K,kGgmlQ4_0));
+    KFD_CHECK(ampere_needs_generic_gu(true,1,kGgmlQ6K,kGgmlQ4_0,true));
+    for(auto g:{kGgmlQ4_0,kGgmlQ8_0})for(auto u:{kGgmlQ4_0,kGgmlQ8_0})
+        KFD_CHECK(!ampere_needs_generic_gu(false,1,g,u,false));
+
+    std::array<uint8_t,Q4Tile8::tile_bytes> raw{},tile{},roundtrip{};
+    std::array<unsigned,Q4Tile8::tile_bytes> rs{},ts{};
+    for(size_t i=0;i<raw.size();++i)raw[i]=static_cast<uint8_t>(i*71+(i>>3));
+    auto move=[&](size_t a,size_t b) {
+        KFD_CHECK(a<raw.size()&&b<tile.size());++rs[a];++ts[b];
+        tile[b]=raw[a];roundtrip[a]=tile[b];
+    };
+    for(int s=0;s<8;++s) for(int lane=0;lane<32;++lane) {
+        const int row=lane/4,k4=lane%4;
+        if(k4==0)for(int i=0;i<2;++i)
+            move(Q4Tile8::raw_offset(row,1,0,s)+i,Q4Tile8::scale_offset(s,row)+i);
+        uint32_t word=0;
+        for(int i=0;i<4;++i) {
+            const int k=Q4Tile8::code_index(k4,i);
+            KFD_CHECK(k==k4*2+(i>=2?8:0)+(i&1));
+            move(Q4Tile8::raw_offset(row,1,0,s)+2+k,Q4Tile8::word_offset(s,lane)+i);
+            word|=uint32_t(raw[Q4Tile8::raw_offset(row,1,0,s)+2+k])<<(8*i);
+        }
+        for(int h=0;h<2;++h)for(int i=0;i<4;++i) {
+            const int k=Q4Tile8::code_index(k4,i);
+            const int q=(raw[Q4Tile8::raw_offset(row,1,0,s)+2+k]>>(h*4))&15;
+            KFD_CHECK(Q4Tile8::signed_code(word,h,i)==q-8);
+        }
+    }
+    KFD_CHECK(raw==roundtrip);
+    for(size_t i=0;i<raw.size();++i)KFD_CHECK(rs[i]==1&&ts[i]==1);
+    for(int r=0;r<32;++r)for(int kb=0;kb<3;++kb)for(int s=0;s<8;++s)
+        KFD_CHECK(Q4Tile8::raw_offset(r,3,kb,s)==(size_t(r)*24+kb*8+s)*18);
+    for(unsigned byte=0;byte<256;++byte)for(int h=0;h<2;++h)for(int i=0;i<4;++i)
+        KFD_CHECK(Q4Tile8::signed_code(byte<<(8*i),h,i)==int((byte>>(4*h))&15)-8);
+    constexpr uint64_t dims[]{512,256};
+    KFD_CHECK(hetero::valid_split_weight(dims,256u*288u,kGgmlQ4_0,256,512));
+    KFD_CHECK(!hetero::valid_split_weight(dims,256u*288u-1,kGgmlQ4_0,256,512));
 }
 
 static void test_cuda_q8_tile8_contract() {
@@ -1801,11 +1896,56 @@ static void test_hetero_relay() {
     }
 }
 
+static void test_weight_upload_layer_continuation() {
+    using namespace cuda_ffn;
+    constexpr size_t cap=256;
+    std::array<uint8_t,cap*2> staging{};
+    struct Pending {const uint8_t* p{};size_t offset{},size{},matrix{};};
+    Pending pending[2]{};
+    WeightUploadSlots cursor;
+    size_t submitted=0,waited=0;
+    // Gate / Up / Down different wire row sizes, including one strided
+    // column slice. The two slot owners persist across tensor boundaries.
+    const size_t rows[]{24,16,40}, row_b[]{24,16,28}, stride[]{24,16,48};
+    std::array<std::vector<uint8_t>,3> raw,got,expected;
+    auto consume=[&](int slot) {
+        auto& p=pending[slot];
+        KFD_CHECK(p.p && p.offset+p.size<=got[p.matrix].size());
+        std::memcpy(got[p.matrix].data()+p.offset,p.p,p.size);p={};++waited;
+        return true;
+    };
+    for(size_t m=0;m<3;++m) {
+        raw[m].resize(rows[m]*stride[m]);got[m].resize(rows[m]*row_b[m]);expected[m].resize(got[m].size());
+        for(size_t i=0;i<raw[m].size();++i)raw[m][i]=static_cast<uint8_t>(i*71+m*29+(i>>3));
+        copy_weight_rows(expected[m].data(),raw[m].data(),rows[m],row_b[m],stride[m]);
+        auto submit=[&,m](int slot,const uint8_t* p,size_t off,size_t n) {
+            KFD_CHECK(slot==static_cast<int>(submitted++&1) && !pending[slot].p);
+            KFD_CHECK(n%row_b[m]==0 && n/row_b[m]%8==0 && n<=cap);
+            pending[slot]={p,off,n,m};return true;
+        };
+        KFD_CHECK(stage_weight_upload(staging.data(),cap,raw[m].data(),rows[m],row_b[m],stride[m],
+                                      consume,submit,8,&cursor));
+    }
+    KFD_CHECK(submitted==9 && waited==submitted-2);
+    // Only the two final slot events remain live; the one GPU stream
+    // fence drains them (no tensor-boundary full stream sync).
+    for(int s=0;s<2;++s)if(pending[s].p)KFD_CHECK(consume(s));
+    KFD_CHECK(waited==submitted && got==expected);
+    auto no_wait=[](int){return false;};
+    auto no_submit=[](int,const uint8_t*,size_t,size_t){return false;};
+    WeightUploadSlots empty;
+    KFD_CHECK(!stage_weight_upload(nullptr,cap,raw[0].data(),8,16,16,no_wait,no_submit,8,&empty));
+    KFD_CHECK(!stage_weight_upload(staging.data(),cap,nullptr,8,16,16,no_wait,no_submit,8,&empty));
+    KFD_CHECK(!stage_weight_upload(staging.data(),cap,raw[0].data(),8,16,SIZE_MAX,no_wait,no_submit,8,&empty));
+    KFD_CHECK(!stage_weight_upload(staging.data(),cap,raw[0].data(),8,16,16,no_wait,no_submit,8,&empty));
+    KFD_CHECK(!empty.pending[0]&&!empty.pending[1]&&empty.next==0);
+}
+
 static void test_split_upload() {
     using namespace hetero;
     constexpr uint64_t dims[] = {1024, 8};
     constexpr uint64_t transposed[] = {8, 1024};
-    for (auto qt : {8u,12u, 13u, 14u, 18u, 21u}) {
+    for (auto qt : {2u,8u,12u, 13u, 14u, 18u, 21u}) {
         const auto block = ggml_raw_block_bytes(qt);
         const auto bytes = block * 4 * 8;
         KFD_CHECK(valid_split_weight(dims, bytes, qt, 8, 1024));
@@ -1978,9 +2118,12 @@ int main() {
     test_rotg4_prepared_query();
     test_static_kernargs();
     test_mma_outputs();
+    test_weight_upload_layer_continuation();
     test_split_upload();
     test_ampere_stage_contract();
     test_ampere_q6_fused_contract();
+    test_cuda_block32_shared_x_contract();
+    test_cuda_q4_0_tile8_contract();
     test_cuda_q8_tile8_contract();
     test_ampere_tail48_contract();
     test_ampere_dual_shape_graph();

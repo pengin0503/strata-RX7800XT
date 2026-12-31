@@ -277,13 +277,16 @@ def _gguf_header(path: Path) -> dict:
     """The first bytes of one model file (a link to it is followed: Hugging Face cache snapshots and Ollama blobs are links)."""
     real = real_model_file(path)
     try:
-        descriptor = os.open(real, os.O_RDONLY)
-        with os.fdopen(descriptor, "rb") as stream:
+        with gguf_preflight.open_regular(real) as stream:
             details = os.fstat(stream.fileno())
             if not stat.S_ISREG(details.st_mode) or details.st_size < 8:
                 raise ProfileError("GGUF shard is not a nonempty regular file", 5)
             header = stream.read(8)
-    except OSError:
+            if not gguf_preflight._source_current(stream,path,gguf_preflight.GGUFFile._stamp(details)):
+                raise ProfileError("GGUF changed during header inspection",5)
+    except ProfileError:
+        raise
+    except (OSError,ValueError):
         raise ProfileError("GGUF shard is unreadable", 5) from None
     if header[:4] != b"GGUF":
         raise ProfileError("file does not begin with a GGUF header", 5)
@@ -399,18 +402,22 @@ def _candidate_by_header(shards: list[Path], tensors: int, payload: int, experts
     return None
 
 
-def _qwen36_candidate(shards: list[Path], issues: list[str], notes: list[str]) -> dict | None:
+def _qwen36_candidate(shards: list[Path], issues: list[str], notes: list[str], *, types=None) -> dict | None:
     """A qwen35moe file set (#5869): every tensor's type checked against what the Qwen3.6 engine's loader takes (strata_control/q36_types.py);
     any tensor it would refuse makes the set unsupported (the existing words), otherwise family qwen36 at the size setup installs it as.
     An Ornith-1.5-35B file runs on the same engine path, so it is read as family ornith with its own sizes (strata_control/ornith_types.py)."""
     from strata_control import gguf_preflight, q36_types, ornith_types
-    types: dict[str, int] = {}
-    try:
-        for item in shards:
-            types.update(gguf_preflight.tensor_types(item))
-    except ProfileError as exc:
-        issues.append(f"{shards[0].name}: {exc}")
-        return None
+    if types is None:
+        types = {}
+        try:
+            for item in shards:
+                local = gguf_preflight.tensor_types(item)
+                if types.keys() & local.keys():
+                    raise ProfileError("duplicate tensor across GGUF shards",5)
+                types.update(local)
+        except ProfileError as exc:
+            issues.append(f"{shards[0].name}: {exc}")
+            return None
     tensor_problems = q36_types.problems(types)
     # the family by the file's own name first: Ornith's files are the same architecture under their own names and sizes
     is_ornith = str(shards[0].name).lower().startswith("ornith-1.5-35b")
@@ -431,9 +438,14 @@ def _qwen36_candidate(shards: list[Path], issues: list[str], notes: list[str]) -
                      f"{model}, so Strata uses them as that model. Check a few answers before you rely on them.")
     from tools.gguf_reader import GGML_TYPES
     experts = sorted({GGML_TYPES.get(t) or f"TYPE_{t}" for n, t in types.items() if n.endswith("_exps.weight") or ".experts." in n})
-    return {"family": family, "model": model, "basis": "qwen35moe_engine_types" if not published else "published_file_name",
-            "expected_expert_types": experts, "expected_tensor_count": len(types),
-            "setup_args_hint": ["--family", family, "--model", model, "--gguf-dir", str(shards[0].parent)]}
+    candidate = {"family": family, "model": model, "basis": "qwen35moe_engine_types" if not published else "published_file_name",
+                 "expected_expert_types": experts, "expected_tensor_count": len(types)}
+    if tensor_problems:
+        candidate["external_engine_candidate"] = True
+        notes.append("Native tensor contract does not match; this is a structural candidate only. Validate a compatible engine before running.")
+    else:
+        candidate["setup_args_hint"] = ["--family", family, "--model", model, "--gguf-dir", str(shards[0].parent)]
+    return candidate
 
 
 def _inkling_build_for_bytes(total_bytes: int, name: str = "") -> str:
@@ -627,8 +639,11 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
             arch = identity.get("arch") or "strata"
             basis = "custom_strata"
             official_strata = False
-        candidate = {"family": family, "model": build, "basis": basis, "expected_expert_types": [], "expected_tensor_count": None,
-                     "setup_args_hint": ["--family", family, "--model", build, "--gguf-dir", str(shards[0])]}
+        candidate = {"family": family, "model": build, "basis": basis, "expected_expert_types": [], "expected_tensor_count": None}
+        if basis == "custom_strata":
+            candidate["requires_engine_validation"] = True
+        else:
+            candidate["setup_args_hint"] = ["--family", family, "--model", build, "--gguf-dir", str(shards[0])]
         _custom_candidate_info(candidate, official=official_strata,
                                suggestion=_strata_label(shards[0], identity), kind="strata")
     title = custom_models.DISPLAY_FAMILY.get(family or "", "the model")
@@ -1219,21 +1234,67 @@ def plan_import(raw_path: str) -> dict:
             if sample and total <= MAX_IMPORT_SHARDS:        # #3478: name the files that are not there
                 missing_shards = [f"{sample.group(1)}-{i:05d}{sample.string[sample.end(2):]}" for i in range(1, total + 1) if i not in found]
     files = []
+    source_stamps = {}
+    source_inodes = set()
     for item in shards:
         try:
-            files.append(_gguf_header(item))
-        except ProfileError as exc:
+            stamp = gguf_preflight.GGUFFile._stamp(item.stat())
+            file_info = _gguf_header(item)
+            if gguf_preflight.GGUFFile._stamp(item.stat()) != stamp:
+                raise ProfileError("GGUF changed during header inspection",5)
+            if stamp[:2] in source_inodes:
+                raise ProfileError("duplicate GGUF shard target",5)
+            files.append(file_info)
+            source_stamps[item] = stamp
+            source_inodes.add(stamp[:2])
+        except (ProfileError,OSError) as exc:
             issues.append(f"{item.name}: {exc}")
     metadata = None
+    set_types = {} if len(shards)>1 else None
+    declared_architecture = None
+    declared_total = None
     observed_experts: set[str] = set()
     observed_tensor_count = 0
     observed_payload = 0
     # A missing sibling must not hide a damaged header on the shard the user did supply.
     if files and (not issues or (missing_shards and issues == ["incomplete_or_invalid_shard_set"])):
-        for item in shards:
+        for ordinal,item in enumerate(shards):
             try:
                 inspected = inspect_metadata(item)
-            except ProfileError as exc:
+                if not missing_shards and set_types is not None:
+                    arch = inspected["architecture"]
+                    if arch and declared_architecture and arch != declared_architecture:
+                        raise ProfileError("GGUF model shards declare different architectures",5)
+                    if arch:
+                        declared_architecture = arch
+                    # Each directory validated individually is not proof of a
+                    # complete model set: duplicated tensor identities must fail.
+                    split_fields={}
+                    types = gguf_preflight.tensor_types(item,split_fields=split_fields)
+                    if split_fields.get("split.no",ordinal)!=ordinal or split_fields.get("split.count",len(shards))!=len(shards):
+                        raise ProfileError("GGUF shard metadata does not match its filename",5)
+                    if "split.tensors.count" in split_fields:
+                        total=split_fields["split.tensors.count"]
+                        if type(total) is not int or not 0<total<=gguf_preflight.MAX_TENSORS:
+                            raise ProfileError("GGUF declared tensor count is invalid",5)
+                        if ordinal==0 or declared_total is None:
+                            declared_total=total
+                        elif total>declared_total:
+                            raise ProfileError("GGUF shard declares a larger tensor count than the model set",5)
+                    if len(types) != inspected["tensor_count_scanned"]:
+                        raise ProfileError("GGUF directory count changed",5)
+                    if len(set_types)+len(types) > gguf_preflight.MAX_TENSORS:
+                        raise ProfileError("GGUF model set exceeds tensor inspection limit",5)
+                    if any(name in set_types for name in types):
+                        raise ProfileError("duplicate tensor across GGUF shards",5)
+                    set_types.update(types)
+                elif not missing_shards:
+                    split_fields=gguf_preflight.validated_split_fields(item,source_stamps[item])
+                    if split_fields.get("split.no",0)!=0 or split_fields.get("split.count",1)!=1:
+                        raise ProfileError("GGUF declares missing sibling shards; select the complete named model set",5)
+                    if "split.tensors.count" in split_fields and split_fields["split.tensors.count"]!=inspected["tensor_count_scanned"]:
+                        raise ProfileError("GGUF shard does not match its declared tensor count",5)
+            except (ProfileError,OSError) as exc:
                 issues.append(f"{item.name}: {exc}")
                 continue
             if missing_shards:
@@ -1243,6 +1304,8 @@ def plan_import(raw_path: str) -> dict:
             observed_experts.update(inspected["expert_tensor_types"])
             observed_tensor_count += inspected["tensor_count_scanned"]
             observed_payload += int(inspected.get("payload_bytes_required") or 0)
+    if not issues and declared_total is not None and observed_tensor_count!=declared_total:
+        issues.append("GGUF model set does not match its declared tensor count")
     q36_candidate = None
     inkling_candidate = None
     total_bytes = sum(item["bytes"] for item in files)
@@ -1250,7 +1313,7 @@ def plan_import(raw_path: str) -> dict:
     if metadata is not None:
         arch = metadata["architecture"]
         if arch == "qwen35moe" and not issues:
-            q36_candidate = _qwen36_candidate(shards, issues, notes)       # #5869: Qwen3.6-35B-A3B, the files its engine loads
+            q36_candidate = _qwen36_candidate(shards, issues, notes, types=set_types)       # #5869: Qwen3.6-35B-A3B, the files its engine loads
         elif arch in INKLING_ARCHS and not issues:
             inkling_candidate = _inkling_candidate(shards, total_bytes, observed_experts, observed_tensor_count, model_dir, notes)
         tok_model = metadata.get("tokenizer_model")
@@ -1331,7 +1394,7 @@ def plan_import(raw_path: str) -> dict:
             "basis": "custom_gguf",
             "expected_expert_types": sorted(observed_experts),
             "expected_tensor_count": observed_tensor_count,
-            "setup_args_hint": ["--family", synth_family, "--model", synth_model, "--gguf-dir", str(shards[0].parent)],
+            "external_engine_candidate": True,
         }
     elif candidate is not None and metadata is not None and candidate.get("basis") not in ("inkling2_gguf", "custom_gguf", "hy4_flash_gguf"):
         expected = set(candidate["expected_expert_types"])
@@ -1341,6 +1404,8 @@ def plan_import(raw_path: str) -> dict:
             extra_notes.append(advisory)
             messages.append(advisory)
             candidate["basis"] = "custom_expert_quant"
+            candidate.pop("setup_args_hint", None)
+            candidate["external_engine_candidate"] = True
     if candidate is not None and not native:
         basis = candidate.get("basis")
         official = basis in ("known_shard_names_only", "header_size_and_tensors", "published_file_name") or \
@@ -1348,6 +1413,17 @@ def plan_import(raw_path: str) -> dict:
         stem = SHARD.sub(lambda m: m.group(1) + ".gguf", shards[0].name)
         _custom_candidate_info(candidate, official=official, kind="gguf",
                                suggestion=gguf_preflight.general_name(shards[0]) or re.sub(r"(?i)\.gguf\Z", "", stem))
+    for item, stamp in source_stamps.items():
+        try:
+            if gguf_preflight.GGUFFile._stamp(item.stat()) != stamp:
+                raise OSError("identity changed")
+        except OSError:
+            issues.append(f"{item.name}: GGUF changed during model-set inspection")
+    if issues:
+        candidate = None
+        if native and native["handoff"] in messages:
+            messages.remove(native["handoff"])
+        native = None
     return {"source": str(path), "model_dir": str(model_dir), "scope": "local_gguf_candidate", "files": files,
             "file_count": len(files), "total_bytes": total_bytes, "file_kind": "gguf",
             "custom": bool(candidate and candidate.get("custom")),

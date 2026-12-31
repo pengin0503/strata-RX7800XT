@@ -6,6 +6,7 @@ runtime promotion follows from the result.
 """
 from __future__ import annotations
 import argparse
+import hashlib
 from contextlib import redirect_stdout
 from collections import defaultdict, Counter
 import os
@@ -18,9 +19,10 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from terminal.tools.gguf_reader import GGUFFile, BLOCK_GEOMETRY
+from terminal.tools.gguf_reader import GGUFFile, BLOCK_GEOMETRY, GGML_TYPES
 
 EXPERT=re.compile(r"blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight")
+DENSE_FFN=re.compile(r"blk\.(\d+)\.ffn_(gate|up|down)(_shexp)?\.weight")
 DENSE=re.compile(r"blk\.\d+\.(?:attn_(?:q|k|v|qkv|output)|ffn_(?:gate|up|down)(?:_shexp)?)\.weight|output\.weight")
 # These are the actual native_dense_parity synthetic fixture dimensions.
 DENSE_WIDTHS={2560,640,4096,512,1024,2048,3072}
@@ -62,7 +64,7 @@ def file_stamp(path):
 
 def inventory(path, types=None, selectors=None, shared_headers=None, shared_keys=()):
     path=Path(path)
-    seen=set(); shapes=defaultdict(list); layers=defaultdict(dict); unknown=[]; unclassified=defaultdict(int)
+    seen=set(); shapes=defaultdict(list); layers=defaultdict(dict); dense_ffn=defaultdict(dict); unknown=[]; unclassified=defaultdict(int)
     paths=shard_paths(path); architecture=None
     stamps={p:file_stamp(p) for p in paths}
     types=registry() if types is None else types
@@ -108,6 +110,8 @@ def inventory(path, types=None, selectors=None, shared_headers=None, shared_keys
                 layers[int(m[1])][m[2]]=t
             elif DENSE.fullmatch(t.name) and len(t.shape)==2:
                 shapes[(t.type_id,t.type_name)].append(tuple(t.shape))
+                if m:=DENSE_FFN.fullmatch(t.name):
+                    dense_ffn[int(m[1]),"shared" if m[3] else "dense"][m[2]]=t
             else:
                 # No semantic guessing from only a rank or format. Keep one
                 # reviewable group for each unknown logical role/shape/type.
@@ -149,8 +153,22 @@ def inventory(path, types=None, selectors=None, shared_headers=None, shared_keys
     groups=[dict(hidden=h,ff=f,gate_up=gu,down=dn,layers=[n for n,e in rows],
                  actual_expert_counts=sorted({e for n,e in rows}))
             for (h,f,gu,dn),rows in sorted(experts.items())]
+    ffn_groups=defaultdict(list);ffn_unknown=[]
+    for (layer,kind),roles in sorted(dense_ffn.items()):
+        if roles.keys()!={"gate","up","down"}:
+            ffn_unknown.append(dict(layer=layer,kind=kind,reason="incomplete dense FFN triplet"))
+            continue
+        g,u,d=(roles[r] for r in ("gate","up","down"))
+        if u.shape!=g.shape or d.shape!=[g.shape[1],g.shape[0]]:
+            ffn_unknown.append(dict(layer=layer,kind=kind,reason="incompatible dense FFN triplet shape"))
+            continue
+        h,f=g.shape
+        ffn_groups[kind,h,f,g.type_id,u.type_id,d.type_id].append(layer)
     return dict(architecture=architecture,shards=[str(x) for x in paths],
                 dense=dense,experts=groups,uncovered=unknown,
+                native_ffn_triplets=[dict(kind=kind,hidden=h,ff=f,wire_ids=[g,u,d],layers=layers)
+                    for (kind,h,f,g,u,d),layers in sorted(ffn_groups.items())],
+                native_ffn_uncovered=ffn_unknown,
                 unclassified=[dict(role=r,wire_id=w,format=f,shape=list(s),tensors=n)
                               for (r,w,f,s),n in sorted(unclassified.items())],
                 model_supported=False,release_gate_eligible=False)
@@ -177,7 +195,7 @@ def inventory_many(paths):
     models=[inventory(path,types,selectors,header_cache,shared_keys) for path in retained]
     if any(file_stamp(path)!=stamp for path,stamp in stamps.items()):
         raise ValueError("model artifact set changed during joint intake")
-    dense={};experts={};unknown=[];unclassified=Counter()
+    dense={};experts={};unknown=[];unclassified=Counter();ffn={};ffn_unknown=[]
     for i,model in enumerate(models):
         for row in model["dense"]:
             key=row["wire_id"],row["format"]
@@ -194,11 +212,17 @@ def inventory_many(paths):
             e.setdefault("sources",[]).append(dict(model=i,layers=row["layers"],
                                                   actual_expert_counts=row["actual_expert_counts"]))
         unknown.extend({**r,"model":i} for r in model["uncovered"])
+        for row in model["native_ffn_triplets"]:
+            key=(row["kind"],row["hidden"],row["ff"],*row["wire_ids"])
+            slot=ffn.setdefault(key,{k:row[k] for k in ("kind","hidden","ff","wire_ids")})
+            slot.setdefault("sources",[]).append(dict(model=i,layers=row["layers"]))
+        ffn_unknown.extend({**r,"model":i} for r in model["native_ffn_uncovered"])
         for row in model["unclassified"]:
             unclassified[row["role"],row["wire_id"],row["format"],tuple(row["shape"])]+=row["tensors"]
     return dict(models=models,duplicate_model_inputs=duplicates,
                 dense=[dense[k] for k in sorted(dense)],experts=[experts[k] for k in sorted(experts)],
                 uncovered=unknown,shared_header_reuses=sum(counts[k]-1 for k in shared_keys),
+                native_ffn_triplets=[ffn[k] for k in sorted(ffn)],native_ffn_uncovered=ffn_unknown,
                 unclassified=[dict(role=r,wire_id=w,format=f,shape=list(s),tensors=n)
                               for (r,w,f,s),n in sorted(unclassified.items())],
                 model_supported=False,release_gate_eligible=False)
@@ -418,6 +442,53 @@ def receipt_ok(step,log):
     return False
 
 
+def dense_case_seed(wire,k,n):
+    """Must match the independent exact-shape seed in native_dense_parity."""
+    return (k*8193+n) ^ (wire*131071)
+
+
+def dense_case_receipts(fmt,log):
+    """Complete versioned batch receipt: no credit for a partial or legacy log."""
+    wire=next((i for i,name in GGML_TYPES.items() if name==fmt),None)
+    if wire is None:return None
+    footer=re.findall(r"^native_dense_parity: ([1-9]\d*) cases, 0 failures$",log,re.M)
+    rows=[tuple(map(int,m)) for m in re.findall(
+        r"^"+re.escape(fmt)+r"\s+n_in\s+(\d+)\s+n_out\s+(\d+) .*\bok$",log,re.M)]
+    raw=re.findall(r"^\[STRATA FIXTURE\] dense-v2 format=(\w+) k=([1-9]\d*) n=([1-9]\d*) seed=(\d+)$",log,re.M)
+    markers=[]
+    for name,k,n,seed in raw:
+        k,n,seed=map(int,(k,n,seed))
+        if name!=fmt or not bounded_shape((k,n),fmt) or seed!=dense_case_seed(wire,k,n):
+            return None
+        markers.append((k,n))
+    # No cache reuse from successful-looking fragments of a failed batch.
+    if len(footer)!=1 or not 1<=len(rows)<=DENSE_SHAPE_MAX_CASES:
+        return None
+    if int(footer[0])!=len(rows) or rows!=markers or len(set(rows))!=len(rows):
+        return None
+    return set(rows)
+
+
+def exact_step_cases(step):
+    args=step["argv"]
+    if Path(args[0]).name!="native_dense_parity" or len(args)<3 or not args[1].startswith("--only="):
+        return []
+    fmt=args[1].removeprefix("--only=")
+    out=[]
+    for token in args[2:]:
+        m=re.fullmatch(r"--shape=([1-9]\d*)x([1-9]\d*)",token)
+        if not m:return []
+        shape=tuple(map(int,m.groups()))
+        if not bounded_shape(shape,fmt) or shape in out:return []
+        out.append(shape)
+    return out if len(out)<=DENSE_SHAPE_MAX_CASES else []
+
+
+def case_key(identity):
+    # Different from a standalone command's ordinary whole-batch hash.
+    return hashlib.sha256(b"strata-dense-case-v2\0"+identity.key.encode("ascii")).hexdigest()
+
+
 def verify_fixture_devices(backend,amd,nv):
     from tools.strata_mixed_native_config import gpu_pair,verify_amd_gpu,verify_nv_gpu
     if amd and nv:
@@ -479,14 +550,53 @@ def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,ver
             if deps is not None:
                 proof=reuse.identity(exe,step["argv"],run_env,build_dir,backend,plan["gpu_uuid"],
                                      boot,deps,known=identity_by_path)
+        cases=exact_step_cases(step) if proof is not None and proof.current() else []
+        case_proofs={}
+        if cases:
+            fmt=step["argv"][1].removeprefix("--only=")
+            missing=[]
+            for k,n in cases:
+                one_arg=[*step["argv"][:2],f"--shape={k}x{n}"]
+                one=reuse.identity(exe,one_arg,run_env,build_dir,backend,plan["gpu_uuid"],
+                                   boot,deps,known=identity_by_path)
+                key=case_key(one)
+                case_proofs[k,n]=one,key
+                cached=store.find(key,lambda log,shape=(k,n):shape in (dense_case_receipts(fmt,log) or ()))
+                if cached is None or not one.current():
+                    missing.append((k,n))
+                    continue
+                if read_pswp()!=before or not zero_swap_used():
+                    raise ValueError("swap activity during synthetic receipt reuse")
+                plan["results"].append(dict(argv=one_arg,env=step["env"],binary_sha256=ident.sha256,
+                                            synthetic_receipt_ok=True,executed_this_run=False,wall_s=None,
+                                            prior_receipt_utc=cached["created_utc"],receipt_key=key,
+                                            reuse_scope="independent-exact-dense-case-v2",
+                                            prior_batch_shapes=[list(x) for x in sorted(dense_case_receipts(fmt,cached["stdout"]))],
+                                            reuse_check_s=time.monotonic()-start))
+            if not missing:
+                if not proof.current() or read_pswp()!=before or not zero_swap_used():
+                    raise ValueError("synthetic receipt inputs changed during reuse")
+                continue
+            if len(missing)!=len(cases):
+                step={**step,"argv":[*step["argv"][:2],*[f"--shape={k}x{n}" for k,n in missing]]}
+                proof=reuse.identity(exe,step["argv"],run_env,build_dir,backend,plan["gpu_uuid"],
+                                     boot,deps,known=identity_by_path)
+            cases=missing
         if proof is not None and proof.current():
             cached=store.find(proof.key,lambda log:receipt_ok(step,log))
             if cached is not None and proof.current() and read_pswp()==before and zero_swap_used():
+                if cases and dense_case_receipts(fmt,cached["stdout"])==set(cases):
+                    for shape in cases:
+                        one,key=case_proofs[shape]
+                        if one.current():store.save(key,cached["stdout"],created_utc=cached["created_utc"])
                 plan["results"].append(dict(argv=step["argv"],env=step["env"],binary_sha256=ident.sha256,
                                             synthetic_receipt_ok=True,executed_this_run=False,wall_s=None,
                                             prior_receipt_utc=cached["created_utc"],receipt_key=proof.key,
                                             reuse_check_s=time.monotonic()-start))
                 continue
+        if ((proof is not None and not proof.current()) or not ident.still_current(exe)
+                or read_pswp()!=before or not zero_swap_used()):
+            raise ValueError("synthetic fixture inputs changed before launch")
         try:
             run_start=time.monotonic()
             proc=subprocess.run(step["argv"],env=run_env,capture_output=True,text=True,
@@ -496,6 +606,10 @@ def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,ver
                     and (proof is None or proof.current()) and read_pswp()==before and zero_swap_used())
             if passed and proof is not None:
                 store.save(proof.key,proc.stdout)
+                if cases and dense_case_receipts(fmt,proc.stdout)==set(cases):
+                    for shape in cases:
+                        one,key=case_proofs[shape]
+                        if one.current():store.save(key,proc.stdout)
             plan["results"].append(dict(argv=step["argv"],env=step["env"],binary_sha256=ident.sha256,
                                         returncode=proc.returncode,synthetic_receipt_ok=passed,executed_this_run=True,
                                         wall_s=run_wall,stdout=proc.stdout,stderr=proc.stderr,
@@ -539,22 +653,48 @@ def main(argv=None):
     p.add_argument("--build-selected",action="store_true",help="incrementally build only selected positive fixture targets before execution")
     p.add_argument("--jobs",type=int,default=os.cpu_count() or 4)
     p.add_argument("--reuse-receipts",type=Path,help="opt-in private directory of prior same-boot synthetic evidence; never a current qualification")
-    p.add_argument("--backend",choices=("hip","cuda","both"))
+    p.add_argument("--backend",choices=("hip","cuda","both","kfd","native-cuda"))
     p.add_argument("--hip-build-dir",type=Path,help="configured gfx1101 fixture build for --backend both")
     p.add_argument("--cuda-build-dir",type=Path,help="configured sm_86 fixture build for --backend both")
     p.add_argument("--amd-uuid")
     p.add_argument("--nvidia-uuid")
     p.add_argument("--timeout",type=int,default=600)
+    p.add_argument("--kfd-m1-direct",action="store_true",help="also verify the opt-in native block32 M1 direct primitive; KFD only")
     p.add_argument("--exact-dense-limit",type=int,default=4,help="additional bounded actual shapes per format (0 preserves fixed legacy suite)")
     a=p.parse_args(argv)
     if (a.reuse_receipts or a.build_selected) and not a.execute:
         p.error("--reuse-receipts/--build-selected require --execute")
     if a.jobs<1:p.error("--jobs must be positive")
+    if a.kfd_m1_direct and a.backend!="kfd":p.error("--kfd-m1-direct requires --backend kfd")
     if not 0<=a.exact_dense_limit<=DENSE_SHAPE_MAX_CASES:p.error("--exact-dense-limit must be 0..8")
     try:
         plan=inventory_many([a.model,*a.related_model]) if a.related_model else inventory(a.model)
         plan["exact_dense_limit"]=a.exact_dense_limit
         rc=0
+        if a.backend=="native-cuda":
+            from tools import native_cuda_model_fixture
+            if a.ctest_json or a.hip_build_dir or a.cuda_build_dir or a.amd_uuid:
+                p.error("native CUDA uses its standalone build and NVIDIA UUID, not generic catalogs or AMD UUID")
+            plan["native_cuda_ffn"]=native_cuda_model_fixture.select(plan)
+            if a.execute:
+                if not a.build_dir or not a.nvidia_uuid or not 1<=a.timeout<=3600:
+                    p.error("native CUDA --execute requires standalone --build-dir, --nvidia-uuid and timeout 1..3600")
+                rc=native_cuda_model_fixture.run(plan,a.build_dir,a.nvidia_uuid,build_selected=a.build_selected,
+                                                 jobs=a.jobs,timeout=a.timeout,reuse_dir=a.reuse_receipts)
+            print(json.dumps(plan,indent=2))
+            return rc
+        if a.backend=="kfd":
+            from tools import kfd_model_fixture
+            if a.ctest_json or a.hip_build_dir or a.cuda_build_dir or a.amd_uuid or a.nvidia_uuid:
+                p.error("native KFD uses its uniquely identified sysfs board and standalone build, not HIP/CUDA catalogs or UUIDs")
+            kfd_model_fixture.describe(plan,a.kfd_m1_direct)
+            if a.execute:
+                if not a.build_dir or not 1<=a.timeout<=3600:
+                    p.error("native KFD --execute requires standalone --build-dir and timeout 1..3600")
+                rc=kfd_model_fixture.run(plan,a.build_dir,build_selected=a.build_selected,
+                                         jobs=a.jobs,timeout=a.timeout,reuse_dir=a.reuse_receipts,direct=a.kfd_m1_direct)
+            print(json.dumps(plan,indent=2))
+            return rc
         if a.execute:
             if a.ctest_json or not a.backend or not 1<=a.timeout<=3600:
                 p.error("--execute requires local configured builds and selected physical UUID(s); do not pass a saved catalog")

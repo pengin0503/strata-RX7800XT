@@ -106,6 +106,12 @@ class Contract(unittest.TestCase):
     def test_another_protocol(self):
         self.fallback(self.answer(self.python_answer()).replace("'protocol': 1", "'protocol': 2"))
 
+    def test_boolean_protocol_is_not_version_one(self):
+        self.fallback(self.answer({**self.python_answer(), "architecture": "wrong"}).replace("'protocol': 1", "'protocol': True"))
+
+    def test_deeply_nested_output_falls_back(self):
+        self.fallback("print('[' * 20000 + '0' + ']' * 20000)\n")
+
     def test_a_result_of_another_shape(self):
         self.fallback("print(json.dumps({'protocol': 1, 'ok': True, 'result': {'architecture': 'x'}}))\n")
 
@@ -115,6 +121,24 @@ class Contract(unittest.TestCase):
 
     def test_too_much_output(self):
         self.fallback("sys.stdout.write(' ' * (2 << 20) + '{}')\n")
+
+    @unittest.skipUnless(sys.platform == "linux", "bounded Linux pipe implementation")
+    def test_oversized_output_is_rejected_before_child_exits(self):
+        for field in ("stdout", "stderr"):
+            with self.subTest(field=field):
+                self.helper(f"sys.{field}.write('x' * (2 << 20)); sys.{field}.flush(); time.sleep(15)\n")
+                start = __import__("time").monotonic()
+                with self.assertRaises(native_helpers.Unavailable) as exc:
+                    native_helpers.call("gguf-preflight", "inspect", [str(self.model)],
+                                        validate=lambda r: True, timeout=4)
+                self.assertEqual(exc.exception.reason, "output_too_large")
+                self.assertLess(__import__("time").monotonic()-start, 3)
+
+    @unittest.skipUnless(sys.platform == "linux", "bounded Linux pipe implementation")
+    def test_stderr_is_drained_without_changing_success(self):
+        want = self.python_answer()
+        self.helper("sys.stderr.write('diagnostic' * 30000); sys.stderr.flush()\n" + self.answer(want))
+        self.assertEqual(gguf_preflight.inspect_metadata(self.model), want)
 
     # ---- a rejection within the contract stays a rejection
     def test_a_rejection_is_a_rejection(self):

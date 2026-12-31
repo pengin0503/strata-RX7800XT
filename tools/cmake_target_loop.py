@@ -102,6 +102,10 @@ def run(source,build,defines,targets,jobs,force=False,launch=subprocess.run):
         except BlockingIOError:raise ValueError("build directory is busy; another guarded build is running") from None
         snap=cache_snapshot(build,source)
         stamp=read_stamp(build)
+        # GNU Make parses its target list before running CMake's regeneration
+        # rule. A new target in a changed top-level CMakeLists can otherwise
+        # fail on the first multi-target invocation even after regenerating.
+        source_cmake=hashlib.sha256((source/"CMakeLists.txt").read_bytes()).hexdigest()
         initial={k:os.environ.get(k) for k in INITIAL_ENV}
         config={k:os.environ.get(k) for k in CONFIG_ENV}
         # Keep a stable cache on a warm build. Changing effective compiler
@@ -114,6 +118,7 @@ def run(source,build,defines,targets,jobs,force=False,launch=subprocess.run):
             if any(snap["toolchain"].get(k)!=v for k,v in prior.items()):
                 raise ValueError("toolchain executable changed; use a new build directory")
         matching=bool(snap and stamp and stamp.get("cache_sha256")==snap["cache_sha256"]
+                      and stamp.get("source_cmake_sha256")==source_cmake
                       and stamp.get("defines")==defines and stamp.get("config_env")==config
                       and matching_defines(snap["values"],want))
         configure=int(force or not matching)
@@ -126,10 +131,12 @@ def run(source,build,defines,targets,jobs,force=False,launch=subprocess.run):
         before=snap["toolchain"]
         invoke(["cmake","--build",str(build),"-j",str(jobs),"--target",*targets])
         after=cache_snapshot(build,source)
-        if after is None or before!=after["toolchain"] or not matching_defines(after["values"],want):
+        if (after is None or before!=after["toolchain"] or not matching_defines(after["values"],want)
+                or hashlib.sha256((source/"CMakeLists.txt").read_bytes()).hexdigest()!=source_cmake):
             raise ValueError("configuration or toolchain changed during build; artifact unusable")
         write_stamp(build,dict(version=1,cache_sha256=after["cache_sha256"],defines=defines,
-                               toolchain=after["toolchain"],initial_env=initial,config_env=config))
+                               source_cmake_sha256=source_cmake,toolchain=after["toolchain"],
+                               initial_env=initial,config_env=config))
         return dict(configure_runs=configure,build_runs=1,targets=targets)
 
 

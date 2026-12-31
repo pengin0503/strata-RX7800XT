@@ -1,32 +1,58 @@
 /** One active inference request; queued work is cancellable and never survives host exit. */
 export class RequestQueue {
-  #pending = [];
+  #head = null;
+  #tail = null;
+  #waiting = 0;
   #active = false;
   constructor(onChange = () => {}) { this.onChange = onChange; }
-  get waiting() { return this.#pending.length; }
+  get waiting() { return this.#waiting; }
+
+  #notify() {
+    // Telemetry is not part of inference admission. An unavailable observer
+    // must not strand an active request or discard the next queued entry.
+    try { this.onChange(this.waiting); } catch {}
+  }
+  #append(entry) {
+    entry.prev=this.#tail;
+    if(this.#tail)this.#tail.next=entry;
+    else this.#head=entry;
+    this.#tail=entry;
+    entry.queued=true;
+    this.#waiting++;
+  }
+  #unlink(entry) {
+    if(!entry.queued)return false;
+    if(entry.prev)entry.prev.next=entry.next;
+    else this.#head=entry.next;
+    if(entry.next)entry.next.prev=entry.prev;
+    else this.#tail=entry.prev;
+    entry.queued=false;
+    entry.prev=entry.next=null;
+    this.#waiting--;
+    return true;
+  }
   run(signal, task) {
     return new Promise((resolve, reject) => {
-      const entry = { signal, task, resolve, reject, abort: null };
+      const entry = { signal, task, resolve, reject, abort: null, prev:null, next:null, queued:false };
       entry.abort = () => {
-        const index = this.#pending.indexOf(entry);
-        if (index < 0) return;
-        this.#pending.splice(index, 1);
+        if(!this.#unlink(entry))return;
         reject(signal.reason ?? new DOMException('Request cancelled', 'AbortError'));
-        this.onChange(this.waiting);
+        this.#notify();
       };
       if (signal.aborted) { reject(signal.reason); return; }
       signal.addEventListener('abort', entry.abort, { once: true });
-      this.#pending.push(entry);
+      this.#append(entry);
       this.#drain();
     });
   }
   async #drain() {
-    if (this.#active) { this.onChange(this.waiting); return; }
-    const entry = this.#pending.shift();
-    if (!entry) { this.onChange(0); return; }
+    if (this.#active) { this.#notify(); return; }
+    const entry = this.#head;
+    if (!entry) { this.#notify(); return; }
+    this.#unlink(entry);
     this.#active = true;
     entry.signal.removeEventListener('abort', entry.abort);
-    this.onChange(this.waiting);
+    this.#notify();
     try { entry.signal.throwIfAborted(); entry.resolve(await entry.task()); }
     catch (error) { entry.reject(error); }
     finally { this.#active = false; this.#drain(); }

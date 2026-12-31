@@ -26,6 +26,7 @@ def build_gguf(
     include_merges: bool = True,
     tensors: list[tuple[str, tuple[int, ...], int, int]] | None = None,
     extra_payload_bytes: int = 0,
+    split_fields=None,
 ) -> bytes:
     """Build a minimal valid GGUF v2/v3 file with specified metadata and tensors.
 
@@ -42,6 +43,8 @@ def build_gguf(
         pairs.append(("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, 1) + _gguf_str("a")))
     if include_merges:
         pairs.append(("tokenizer.ggml.merges", 9, struct.pack("<IQ", 8, 1) + _gguf_str("a b")))
+    for key, value in (split_fields or {}).items():
+        pairs.append((key,4,struct.pack("<I",value)))
 
     if tensors is None:
         # Default: 1 expert tensor of type IQ3_XXS (type_id=18, block=256, bytes=98)
@@ -131,6 +134,59 @@ class UnrestrictedModelImportRX7800XTTests(unittest.TestCase):
         self.assertEqual(cand["family"], "qwen36")
         self.assertTrue(cand["custom"])
         self.assertTrue(any("differ from stock" in m or "multi-shard" in m for m in plan["messages"]))
+
+    def test_rejects_cross_shard_duplicate_and_mixed_architectures(self):
+        a=self.root/"New-00001-of-00002.gguf"
+        b=self.root/"New-00002-of-00002.gguf"
+        a.write_bytes(build_gguf(architecture="llama",tensors=[("blk.0.attn_q.weight",(32,),0,128)]))
+        b.write_bytes(build_gguf(architecture="llama",tensors=[("blk.0.attn_q.weight",(32,),0,128)]))
+        p=models.plan_import(str(a))
+        self.assertEqual(p["file_set_status"],"invalid_or_incomplete")
+        self.assertIsNone(p["candidate_selection"])
+        self.assertTrue(any("duplicate tensor" in i for i in p["issues"]))
+        b.write_bytes(build_gguf(architecture="qwen35moe",tensors=[("blk.1.attn_q.weight",(32,),0,128)]))
+        p=models.plan_import(str(a))
+        self.assertEqual(p["file_set_status"],"invalid_or_incomplete")
+        self.assertIsNone(p["candidate_selection"])
+        self.assertTrue(any("different architectures" in i for i in p["issues"]))
+
+    def test_explicit_split_metadata_must_match_complete_set(self):
+        a=self.root/"New-00001-of-00002.gguf"
+        b=self.root/"New-00002-of-00002.gguf"
+        def write(path,number,total,role):
+            path.write_bytes(build_gguf(architecture="llama",tensors=[(role,(32,),0,128)],
+               split_fields={"split.no":number,"split.count":2,"split.tensors.count":total}))
+        write(a,0,2,"a")
+        write(b,0,2,"b")
+        self.assertEqual(models.plan_import(str(a))["file_set_status"],"invalid_or_incomplete")
+        write(b,1,3,"b")
+        self.assertEqual(models.plan_import(str(a))["file_set_status"],"invalid_or_incomplete")
+        write(b,1,2,"b")
+        self.assertEqual(models.plan_import(str(a))["file_set_status"],"plausible")
+        write(a,0,3,"a")
+        self.assertEqual(models.plan_import(str(a))["file_set_status"],"invalid_or_incomplete")
+
+    def test_unnamed_split_does_not_masquerade_as_single_file(self):
+        p=self.root/"renamed.gguf"
+        p.write_bytes(build_gguf(architecture="llama",tensors=[("a",(32,),0,128)],
+                                  split_fields={"split.count":2,"split.no":0,"split.tensors.count":2}))
+        plan=models.plan_import(str(p))
+        self.assertEqual(plan["file_set_status"],"invalid_or_incomplete")
+        self.assertIsNone(plan["candidate_selection"])
+
+    def test_model_identity_change_after_summary_refuses_stale_candidate(self):
+        p=self.root/"new.gguf"
+        p.write_bytes(build_gguf(architecture="llama",tensors=[("a",(32,),0,128)]))
+        original=models.inspect_metadata
+        def replaced(path):
+            result=original(path)
+            p.write_bytes(build_gguf(architecture="llama",tensors=[("b",(32,),0,128)]))
+            return result
+        with mock.patch.object(models,"inspect_metadata",side_effect=replaced):
+            plan=models.plan_import(str(p))
+        self.assertEqual(plan["file_set_status"],"invalid_or_incomplete")
+        self.assertIsNone(plan["candidate_selection"])
+        self.assertTrue(any("changed" in i for i in plan["issues"]))
 
     def test_arbitrary_architectures_and_tokenizers_are_plausible(self) -> None:
         cases = [

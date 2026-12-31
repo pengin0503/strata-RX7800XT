@@ -1,5 +1,8 @@
 """A tokenizer's string arrays can dominate GGUF preview even though no string is needed."""
 import io
+import os
+import tempfile
+from pathlib import Path
 import random
 import struct
 import unittest
@@ -70,3 +73,35 @@ class TokenizerArray(unittest.TestCase):
                 gp._Reader(io.BytesIO(data), len(data)).value(9)
         with mock.patch.object(gp, "MAX_HEADER_BYTES", len(valid) - 1), self.assertRaises(ProfileError):
             gp._Reader(io.BytesIO(valid), len(valid)).value(9)
+
+
+class ValidatedDirectoryReuse(unittest.TestCase):
+    def test_followup_consumers_skip_reopening_metadata_and_directory(self):
+        from tests.terminal.test_models_unrestricted_rx7800xt import build_gguf
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"STRATA_NATIVE_HELPERS":"off"}):
+            p = Path(d)/"model.gguf"
+            p.write_bytes(build_gguf(architecture="llama", general_name="Reusable",
+                                     tokenizer_model="llama",include_merges=False,
+                                     tensors=[("blk.0.attn_q.weight",(32,),0,128)]))
+            gp.inspect_metadata(p)
+            with mock.patch.object(gp._Reader,"take",side_effect=AssertionError("unneeded header read")):
+                shapes={}
+                self.assertEqual(gp.tensor_types(p,shapes=shapes),{"blk.0.attn_q.weight":0})
+                self.assertEqual(shapes,{"blk.0.attn_q.weight":(32,)})
+                self.assertEqual(gp.general_name(p),"Reusable")
+            # Same size changed name and tensor identity must not return the old result.
+            before=p.stat()
+            p.write_bytes(build_gguf(architecture="llama",general_name="Changed!",
+                                     tokenizer_model="llama",include_merges=False,
+                                     tensors=[("blk.0.attn_k.weight",(32,),0,128)]))
+            os.utime(p,ns=(before.st_atime_ns,before.st_mtime_ns))
+            self.assertEqual(gp.tensor_types(p),{"blk.0.attn_k.weight":0})
+            self.assertEqual(gp.general_name(p),"Changed!")
+
+    @unittest.skipUnless(hasattr(os,"mkfifo"),"POSIX FIFO")
+    def test_advisory_hints_reject_nonregular_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"model.gguf"
+            os.mkfifo(p)
+            self.assertIsNone(gp.model_metadata_hints(p))
+            self.assertIsNone(gp.general_name(p))

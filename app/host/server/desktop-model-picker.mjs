@@ -1,4 +1,5 @@
-import { glimmerProfileMismatch } from './gguf-native-profile.mjs';
+import { glimmerProfileMismatch, experimentalGlimmerWires } from './gguf-native-profile.mjs';
+import { projectionFlagsEnabled } from './native-projection-capabilities.mjs';
 import { isSwiftTrunk } from './swift-desktop.mjs';
 import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
@@ -20,29 +21,32 @@ function describe(input, path = realpathSync(input), receipt = {}) {
   // Dedupe complete ordered backing sets, not the first shard. Distinct
   // quantized variants can share one metadata/weight shard via symlinks.
   receipt.key=JSON.stringify(files.map(shard=>shard.path));
-  const { engine, engineWarning }=classifyGguf(model);
+  const { engine, engineWarning, experimentalWires }=classifyGguf(model);
   return {
     path: file, name: basename(file), architecture: arch, sizeBytes: bytes, shards: count, quant,
-    engine, route: { evidence: 'candidate', tensorTypes }, ...(engineWarning ? { engineWarning } : {}),
+    engine, route: { evidence: 'candidate', tensorTypes, ...(experimentalWires.length?{experimentalWires}: {}) }, ...(engineWarning ? { engineWarning } : {}),
   };
 }
 
 // One metadata-driven classification for both the picker and API auto launch.
-export function classifyGguf(model) {
+export function classifyGguf(model, {env=process.env}={}) {
   const {arch,count}=model;
   const archNorm = String(arch ?? '').toLowerCase();
   const isGlimmerArch = archNorm === 'muse-glimmer' || archNorm === 'muse_glimmer' || archNorm === 'museglimmer';
   const isSwift = isSwiftTrunk(model);
   const mismatch = isGlimmerArch && count === 1 ? glimmerProfileMismatch(model) : null;
-  const engine = isSwift ? 'swift' : isGlimmerArch && count === 1 && !mismatch ? 'glimmer' : 'llama';
-  const engineWarning = isGlimmerArch && count > 1
+  const experimentalWires = isGlimmerArch&&count===1&&mismatch?experimentalGlimmerWires(model):[];
+  const experimentalEnabled=projectionFlagsEnabled(experimentalWires,env);
+  const engine = isSwift ? 'swift' : isGlimmerArch && count === 1 && (!mismatch||experimentalEnabled) ? 'glimmer' : 'llama';
+  const engineWarning = experimentalEnabled ? 'Experimental native projection candidate; the installed KFD binary and kernel artifacts must be validated before launch.'
+    : isGlimmerArch && count > 1
     ? 'Split Muse Glimmer GGUF requires single-file pack for the native Glimmer engine.'
     : mismatch || (/plamo[-_]?3/.test(archNorm)
       ? 'PLaMo-3 uses the dedicated PLaMo-3 engine / pack.'
       : (archNorm === 'qwen4exp' && !isSwift)
         ? 'This Qwen4 GGUF does not match the pinned Swift trunk profile.'
         : undefined);
-  return {engine,engineWarning};
+  return {engine,engineWarning,experimentalWires};
 }
 
 export function desktopModels(items) {

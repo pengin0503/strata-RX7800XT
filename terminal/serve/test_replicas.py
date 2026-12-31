@@ -302,7 +302,7 @@ class RouteChoice(unittest.TestCase):
         e.router.note(1, other)
         k = 0
         e.inflight[k] += 1                                          # as route() counts it
-        with mock.patch.object(e, "route", return_value=k):
+        with mock.patch.object(e, "_route_claim", return_value=(k, 0)):
             with self.assertRaises(EngineNonFinite):
                 list(e.generate(ids, 10, {}, threading.Event()))
         self.assertEqual(e.router.matched(ids)[k], 0)

@@ -32,6 +32,9 @@
 #include <array>
 #include <bit>
 #include <cassert>
+#include <chrono>
+#include <thread>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -561,6 +564,33 @@ void test_cpu_simd_and_thread_pool() {
         ++single_hit;
     });
     assert(single_hit == 1);
+
+    // A one-item dispatch cannot overlap worker 0 of another
+    // multiworker generation. The old fast path bypassed the mutex.
+    {
+        StaticThreadPool concurrent(4,0);
+        std::atomic<bool> entered{false},attempting{false},release{false},overlap{false};
+        std::thread full([&] {
+            concurrent.parallel_for_static_with_worker(8,[&](uint32_t w,uint32_t,uint32_t) {
+                if (w==0) {
+                    entered=true;
+                    while (!release.load()) std::this_thread::yield();
+                }
+            });
+        });
+        while (!entered.load()) std::this_thread::yield();
+        std::thread one([&] {
+            attempting=true;
+            concurrent.parallel_for_static_with_worker(1,[&](uint32_t,uint32_t,uint32_t) {
+                overlap=!release.load();
+            });
+        });
+        while (!attempting.load()) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        release=true;
+        full.join(); one.join();
+        assert(!overlap.load());
+    }
 
     // Exception propagation from background worker + pool recovery
     bool caught = false;

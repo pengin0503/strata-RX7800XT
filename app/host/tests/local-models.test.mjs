@@ -45,6 +45,27 @@ test('bounded reader gets real metadata and rejects fake extensions, partial ten
  const oversized=Buffer.alloc(24);oversized.write('GGUF');oversized.writeUInt32LE(3,4);oversized.writeBigUInt64LE(2n**63n,8);writeFileSync(file,oversized);assert.throws(()=>readGGUF(file),/unsupported integer/);
 });
 
+test('GGUF identity keys reject empty and invalid UTF-8 before assigning tensor roles',t=>{
+ const root=fixture(t),file=join(root,'identity.gguf');
+ writeRawGGUF(file,{entries:[['',8,'bad']],tensors:[{dims:[16],type:0}]});
+ assert.throws(()=>readGGUF(file),/invalid|empty/i);
+ const raw=writeRawGGUF(file,{tensors:[{name:'invalid.weight',dims:[16],type:0}]});
+ raw[raw.indexOf('invalid.weight')]=255;writeFileSync(file,raw);
+ assert.throws(()=>readGGUF(file),/UTF-8|invalid/i);
+ writeRawGGUF(file,{tensors:[{name:'',dims:[16],type:0}]});
+ assert.throws(()=>readGGUF(file),/invalid|empty/i);
+});
+
+test('ordinary ordered GGUF directories allocate no sortable extent storage',t=>{
+ const root=fixture(t),file=join(root,'ordered.gguf');
+ writeRawGGUF(file,{tensors:[{name:'a',dims:[8],type:0,offset:0},{name:'b',dims:[8],type:0,offset:32}]});
+ const Saved=globalThis.Float64Array;
+ let allocations=0;
+ globalThis.Float64Array=class extends Saved{constructor(...args){super(...args);allocations++;}};
+ try {assert.equal(readGGUF(file).tensorCount,2);assert.equal(allocations,0);}
+ finally{globalThis.Float64Array=Saved;}
+});
+
 test('portable intake recognizes rank eight and non-power-of-two GGUF alignment without broadening native execution admission',t=>{
  const root=fixture(t),file=join(root,'portable.gguf');
  for(const version of [2,3]){
@@ -75,6 +96,18 @@ test('choosing any shard finds the first, validates every shard and catches miss
  ggufFixture(second,{splitNo:0,splitCount:2,tensorName:'b.weight'});assert.throws(()=>inspectLocalModel(first),/matching set/);
  ggufFixture(second,{splitNo:1,splitCount:2,arch:'llama'});assert.throws(()=>inspectLocalModel(first),/different architectures/);
  rmSync(first);assert.throws(()=>inspectLocalModel(second),/first shard/);
+});
+
+test('missing or aliased GGUF siblings fail before any header reads',t=>{
+ const root=fixture(t),first=join(root,'x-00001-of-00003.gguf'),second=join(root,'x-00002-of-00003.gguf'),third=join(root,'x-00003-of-00003.gguf');
+ ggufFixture(first,{splitNo:0,splitCount:3,tensorName:'a.weight'});
+ ggufFixture(second,{splitNo:1,splitCount:3,tensorName:'b.weight'});
+ let reads=0;const original=fs.readSync;fs.readSync=(...a)=>{reads++;return original(...a);};syncBuiltinESMExports();
+ try {
+  assert.throws(()=>inspectGgufSet(first),/shard/i);assert.equal(reads,0);
+  fs.linkSync(second,third);
+  assert.throws(()=>inspectGgufSet(first),/duplicate.*shard/i);assert.equal(reads,0);
+ } finally{fs.readSync=original;syncBuiltinESMExports();}
 });
 
 test('warm model-set inspection reuses only unchanged descriptor identities', t => {

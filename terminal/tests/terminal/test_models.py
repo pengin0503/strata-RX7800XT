@@ -98,7 +98,11 @@ class ModelInventoryTests(unittest.TestCase):
             # Neither the filename nor count nor the producer name suffices.
             tensors["blk.39.ffn_down_exps.weight"] = ((640, 2560, 256), 21)
             write()
-            self.assertIsNone(models.plan_import(str(path))["candidate_selection"])
+            altered = models.plan_import(str(path))["candidate_selection"]
+            self.assertEqual(altered["basis"], "custom_gguf")
+            self.assertNotIn("native_args_hint", altered)
+            self.assertNotIn("setup_args_hint", altered)
+            self.assertNotIn("launch_only", altered)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -266,7 +270,8 @@ class ModelInventoryTests(unittest.TestCase):
         first = source / "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
         second = source / "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf"
         for path in (first, second):
-            path.write_bytes(gguf_fixture(tokenizer=path == first))
+            raw = gguf_fixture(tokenizer=path == first)
+            path.write_bytes(raw if path == first else raw.replace(b"blk.0.ffn_gate_exps.weight",b"blk.1.ffn_gate_exps.weight"))
         (source / "mmproj-Qwen3.8-Flash-Next-BF16.gguf").write_bytes(b"auxiliary")
         before = {path.name: (path.read_bytes(), path.stat().st_mtime_ns)
                   for path in source.iterdir()}
@@ -317,14 +322,17 @@ class ModelInventoryTests(unittest.TestCase):
             self.assertEqual(code, 5)
             self.assertFalse(json.loads(output.getvalue())["ok"])
 
-    def test_import_plan_rejects_other_architecture_and_bounded_metadata(self):
+    def test_import_plan_recognizes_other_architecture_but_rejects_unbounded_metadata(self):
         candidate = self.root / "other.gguf"
         candidate.write_bytes(gguf_fixture(architecture="llama"))
         output = io.StringIO()
         with redirect_stdout(output):
             code = main(["models", "import", str(candidate), "--plan", "--output", "json"])
-        self.assertEqual(code, 5)
-        self.assertIn("unsupported_or_missing_architecture", json.loads(output.getvalue())["plan"]["issues"])
+        self.assertEqual(code, 0)
+        plan = json.loads(output.getvalue())["plan"]
+        self.assertEqual(plan["execution_compatibility"], "unverified")
+        self.assertEqual(plan["candidate_selection"]["family"], "llama")
+        self.assertNotIn("setup_args_hint", plan["candidate_selection"])
         # A malicious metadata count must fail before allocating or reading tensor data.
         candidate.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 1, 1_000_000_000))
         output = io.StringIO()
@@ -335,7 +343,7 @@ class ModelInventoryTests(unittest.TestCase):
         key = b"tokenizer.ggml.tokens"
         candidate.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 1, 1) +
                               struct.pack("<Q", len(key)) + key +
-                              struct.pack("<IIQ", 9, 8, 500_001))
+                              struct.pack("<IIQ", 9, 8, 2_000_001))
         output = io.StringIO()
         with redirect_stdout(output):
             code = main(["models", "import", str(candidate), "--plan", "--output", "json"])
@@ -353,18 +361,20 @@ class ModelInventoryTests(unittest.TestCase):
         self.assertEqual(code, 5)
         self.assertIn("payload is shorter", json.dumps(json.loads(output.getvalue())["plan"]["issues"]))
 
-    def test_import_plan_rejects_unexpected_expert_quantization(self):
+    def test_import_plan_reports_custom_expert_quantization_without_setup_claim(self):
         source = self.root / "quant"
         source.mkdir()
         names = [source / f"Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-{i:05d}-of-00002.gguf" for i in (1, 2)]
         names[0].write_bytes(gguf_fixture(expert_type=12))  # Q4_K under a Q2_0 filename
-        names[1].write_bytes(gguf_fixture(tokenizer=False))
+        names[1].write_bytes(gguf_fixture(tokenizer=False).replace(b"blk.0.ffn_gate_exps.weight", b"blk.1.ffn_gate_exps.weight"))
         output = io.StringIO()
         with redirect_stdout(output):
             code = main(["models", "import", str(source), "--plan", "--output", "json"])
-        self.assertEqual(code, 5)
-        self.assertIn("missing_or_unexpected_expert_quantization",
-                      json.loads(output.getvalue())["plan"]["issues"])
+        self.assertEqual(code, 0)
+        plan=json.loads(output.getvalue())["plan"]
+        self.assertEqual(plan["execution_compatibility"],"unverified")
+        self.assertEqual(plan["candidate_selection"]["basis"],"custom_expert_quant")
+        self.assertNotIn("setup_args_hint",plan["candidate_selection"])
 
     def test_import_plan_rejects_overlapping_tensor_ranges(self):
         source = self.root / "overlap"
@@ -384,11 +394,12 @@ class ModelInventoryTests(unittest.TestCase):
         source.mkdir()
         for index in (1, 2):
             (source / f"Swift-Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-{index:05d}-of-00002.gguf").write_bytes(
-                gguf_fixture(tokenizer=index == 1))
+                gguf_fixture(tokenizer=index == 1).replace(b"blk.0.ffn_gate_exps.weight", f"blk.{index-1}.ffn_gate_exps.weight".encode()))
         output = io.StringIO()
         with redirect_stdout(output):
             code = main(["models", "import", str(source), "--plan", "--output", "json"])
-        self.assertEqual(code, 5)
+        self.assertEqual(code, 0)
         plan = json.loads(output.getvalue())["plan"]
-        self.assertIsNone(plan["candidate_selection"])
-        self.assertIn("unrecognized_or_unsupported_model_variant", plan["issues"])
+        self.assertEqual(plan["execution_compatibility"], "unverified")
+        self.assertEqual(plan["candidate_selection"]["basis"], "custom_gguf")
+        self.assertNotIn("setup_args_hint", plan["candidate_selection"])

@@ -10,8 +10,8 @@
 
 namespace strata::gfx1101 {
 enum class WeightLayout { RawGguf, Tile16 };
-enum class RowFamily { None, KQuantF16, IQ3I8, Q6Wmma, Q8Wmma };
-enum class KernelSlot { Missing, Q4K, Q5K, Q6K, IQ3XXS, IQ3S, Q8 };
+enum class RowFamily { None, KQuantF16, IQ3I8, Q6Wmma, Block32Wmma, Q8Wmma=Block32Wmma };
+enum class KernelSlot { Missing, Q4K, Q5K, Q6K, IQ3XXS, IQ3S, Q8, Q4_0 };
 struct QuantOp { KernelSlot slot; RowFamily row; bool repack; };
 [[nodiscard]] constexpr QuantOp quant_op(uint32_t wire) noexcept {
     if (wire > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) return {};
@@ -23,12 +23,26 @@ struct QuantOp { KernelSlot slot; RowFamily row; bool repack; };
     case Type::IQ3_XXS: return {KernelSlot::IQ3XXS, RowFamily::IQ3I8, true};
     case Type::IQ3_S: return {KernelSlot::IQ3S, RowFamily::IQ3I8, true};
     case Type::Q8_0:  return {KernelSlot::Q8, RowFamily::None, true};
+    case Type::Q4_0:  return {KernelSlot::Q4_0, RowFamily::None, true};
     default: return {KernelSlot::Missing, RowFamily::None, false};
     }
 }
+// Separate storage recognition from native execution admission: each
+// optional block32 codec needs its own resolved repacker and operator bank.
+struct NativeBlock32Caps {
+    bool q8_0{},q4_0{};
+    // Preserve the previous Q8-only boolean caller contract.
+    constexpr NativeBlock32Caps(bool q8=false,bool q4=false) noexcept : q8_0(q8),q4_0(q4) {}
+    [[nodiscard]] constexpr bool allows(KernelSlot slot) const noexcept {
+        return (slot==KernelSlot::Q8&&q8_0)||(slot==KernelSlot::Q4_0&&q4_0);
+    }
+};
+[[nodiscard]] constexpr bool is_block32(KernelSlot slot) noexcept {
+    return slot==KernelSlot::Q8||slot==KernelSlot::Q4_0;
+}
 // The driver supplies resolved handles. An absent symbol never falls back to another codec.
 template<class T> struct KernelBank {
-    T q4k{}, q5k{}, q6k{}, iq3xxs{}, iq3s{}, q8{};
+    T q4k{}, q5k{}, q6k{}, iq3xxs{}, iq3s{}, q8{}, q4_0{};
     [[nodiscard]] constexpr T get(KernelSlot slot) const noexcept {
         switch(slot) {
         case KernelSlot::Q4K: return q4k;
@@ -37,38 +51,51 @@ template<class T> struct KernelBank {
         case KernelSlot::IQ3XXS: return iq3xxs;
         case KernelSlot::IQ3S: return iq3s;
         case KernelSlot::Q8: return q8;
+        case KernelSlot::Q4_0: return q4_0;
         default: return T{};
         }
     }
 };
 struct RowProjection { KernelSlot slot; RowFamily family; uint32_t gx, gy, threads; };
 [[nodiscard]] constexpr std::optional<RowProjection> row_projection(
-        uint32_t wire, WeightLayout layout, int32_t n, int32_t k, uint32_t m,bool allow_q8=false) noexcept {
+        uint32_t wire, WeightLayout layout, int32_t n, int32_t k, uint32_t m,NativeBlock32Caps caps={}) noexcept {
     const auto op=quant_op(wire);
-    const bool q8=allow_q8&&op.slot==KernelSlot::Q8;
-    if (layout!=WeightLayout::Tile16 || (op.row==RowFamily::None&&!q8) || n<=0 || k<=0 ||
+    const bool block32=caps.allows(op.slot);
+    if (layout!=WeightLayout::Tile16 || (op.row==RowFamily::None&&!block32) || n<=0 || k<=0 ||
         n%16 || k%256 || (m!=1 && m!=8 && m!=16 && m!=32 && m!=64)) return {};
     // Row-specialized GPU code uses signed 32-bit element indexes for X/Y.
     if (static_cast<uint64_t>(n)*m>std::numeric_limits<int32_t>::max() ||
         static_cast<uint64_t>(k)*m>std::numeric_limits<int32_t>::max()) return {};
     const auto N=static_cast<uint32_t>(n);
-    if(q8)return RowProjection{op.slot,RowFamily::Q8Wmma,(N+63u)/64u,m<=16?1u:(m+31u)/32u,128};
+    if(block32)return RowProjection{op.slot,RowFamily::Block32Wmma,(N+63u)/64u,m<=16?1u:(m+31u)/32u,128};
     if (op.row==RowFamily::Q6Wmma) return RowProjection{op.slot,op.row,(N+63u)/64u,(m+15u)/16u,128};
     const auto groups=(op.row==RowFamily::IQ3I8)?(m+7u)/8u:m;
     return RowProjection{op.slot,op.row,((N+31u)/32u)*groups,1,64};
 }
+// M1 direct-A is an optional implementation of an already-admitted
+// block32 row plan. It cannot admit a missing baseline codec/symbol, a
+// padded multi-row operation or a different layout.
+template<class T> [[nodiscard]] constexpr T select_block32_direct_m1(
+    const RowProjection& plan,uint32_t rows,bool requested,T baseline,T direct,
+    uint64_t weights,uint64_t activations,uint64_t output) noexcept {
+    if(requested&&baseline&&direct&&plan.family==RowFamily::Block32Wmma&&
+       is_block32(plan.slot)&&rows==1&&plan.gy==1&&plan.threads==128&&
+       weights&&activations&&output&&!(weights&15u)&&!(activations&15u)&&!(output&3u))
+        return direct;
+    return baseline;
+}
 // GGUF stores the contracting dimension first; transposed tensors with the
 // same element count are not compatible. Repack input is not yet Tile16.
 [[nodiscard]] constexpr bool repack_for_row(uint32_t wire, std::span<const uint64_t> dims,
-        int32_t n, int32_t k,bool allow_q8=false) noexcept {
+        int32_t n, int32_t k,NativeBlock32Caps caps={}) noexcept {
     return dims.size()==2 && n>0 && k>0 && dims[0]==static_cast<uint64_t>(k) &&
            dims[1]==static_cast<uint64_t>(n) && quant_op(wire).repack &&
-           row_projection(wire,WeightLayout::Tile16,n,k,1,allow_q8).has_value();
+           row_projection(wire,WeightLayout::Tile16,n,k,1,caps).has_value();
 }
 // KFD WMMA operators use FP16 or signed I8 with block-major FP32 scales,
 // never interchange them. Plan eligibility does not imply graph/model support.
 enum class InputPrecision { F16, I8BlockScale };
-enum class WmmaAbi { F16, Q4F16, IQ3XXSI8, IQ3SI8, Q8F16 };
+enum class WmmaAbi { F16, Q4F16, IQ3XXSI8, IQ3SI8, Block32F16, Q8F16=Block32F16 };
 template<class T> struct WmmaPrefillBank {
     T base{}, pf128_narrow{}, pf128_wide{}, xor256{};
 };
@@ -79,22 +106,22 @@ template<class T> struct WmmaPlan {
     int32_t m,n,k;
 };
 [[nodiscard]] constexpr bool valid_wmma_shape(uint32_t wire, WeightLayout layout,
-        int32_t n, int32_t k, uint32_t m, uint32_t split=1,bool allow_q8=false) noexcept {
+        int32_t n, int32_t k, uint32_t m, uint32_t split=1,NativeBlock32Caps caps={}) noexcept {
     const auto op=quant_op(wire);
-    return layout==WeightLayout::Tile16 && (op.row!=RowFamily::None||(allow_q8&&op.slot==KernelSlot::Q8)) &&
+    return layout==WeightLayout::Tile16 && (op.row!=RowFamily::None||caps.allows(op.slot)) &&
            n>0 && k>0 && n%16==0 && k%256==0 && m>0 &&
            split>0 && static_cast<uint64_t>(n)*m<=static_cast<uint64_t>(std::numeric_limits<int32_t>::max())/split &&
            static_cast<uint64_t>(k)*m<=std::numeric_limits<int32_t>::max();
 }
 template<class T> [[nodiscard]] constexpr std::optional<WmmaPlan<T>> prefill_projection(
         uint32_t wire, WeightLayout layout, InputPrecision input,
-        int32_t n, int32_t k, uint32_t m, const WmmaPrefillBank<T>& kernels,bool allow_q8=false) noexcept {
-    if (!valid_wmma_shape(wire,layout,n,k,m,1,allow_q8) || input!=InputPrecision::F16 ||
+        int32_t n, int32_t k, uint32_t m, const WmmaPrefillBank<T>& kernels,NativeBlock32Caps caps={}) noexcept {
+    if (!valid_wmma_shape(wire,layout,n,k,m,1,caps) || input!=InputPrecision::F16 ||
         (m!=64 && m!=128 && m!=256 && m!=384 && m!=512)) return {};
     const auto op=quant_op(wire);
-    if(op.slot==KernelSlot::Q8) {
+    if(is_block32(op.slot)) {
         if(!kernels.base)return {};
-        return WmmaPlan<T>{kernels.base,WmmaAbi::Q8F16,(static_cast<uint32_t>(n)+63u)/64u,(m+31u)/32u,1,128,0,static_cast<int32_t>(m),n,k};
+        return WmmaPlan<T>{kernels.base,WmmaAbi::Block32F16,(static_cast<uint32_t>(n)+63u)/64u,(m+31u)/32u,1,128,0,static_cast<int32_t>(m),n,k};
     }
     bool iq=op.row==RowFamily::IQ3I8;
     const bool prefer_wide=m>=256 || (n>=16384 && m>=128);
@@ -154,16 +181,16 @@ template<class T> [[nodiscard]] constexpr WmmaPlan<T> tune_prefill_cu_tail(
 }
 template<class T> [[nodiscard]] constexpr std::optional<WmmaPlan<T>> verify_projection(
         uint32_t wire, WeightLayout layout, InputPrecision input,
-        int32_t n, int32_t k, uint32_t m, uint32_t split, const KernelBank<T>& kernels,bool allow_q8=false) noexcept {
+        int32_t n, int32_t k, uint32_t m, uint32_t split, const KernelBank<T>& kernels,NativeBlock32Caps caps={}) noexcept {
     if ((m!=16 && m!=32) || (split!=1 && split!=2 && split!=4) ||
-        !valid_wmma_shape(wire,layout,n,k,m,split,allow_q8)) return {};
+        !valid_wmma_shape(wire,layout,n,k,m,split,caps)) return {};
     const auto op=quant_op(wire);
     const bool iq=op.row==RowFamily::IQ3I8;
     if(input!=(iq?InputPrecision::I8BlockScale:InputPrecision::F16))return {};
     const auto handle=kernels.get(op.slot);
     if(!handle)return {};
-    if(op.slot==KernelSlot::Q8)
-        return WmmaPlan<T>{handle,WmmaAbi::Q8F16,(static_cast<uint32_t>(n)+63u)/64u,1,split,128,0,static_cast<int32_t>(m),n,k};
+    if(is_block32(op.slot))
+        return WmmaPlan<T>{handle,WmmaAbi::Block32F16,(static_cast<uint32_t>(n)+63u)/64u,1,split,128,0,static_cast<int32_t>(m),n,k};
     const auto abi=op.slot==KernelSlot::IQ3XXS?WmmaAbi::IQ3XXSI8:
                    op.slot==KernelSlot::IQ3S?WmmaAbi::IQ3SI8:
                    op.slot==KernelSlot::Q4K?WmmaAbi::Q4F16:WmmaAbi::F16;
@@ -221,7 +248,7 @@ bool emit_wmma_arguments(const WmmaPlan<T>& p, uint64_t w, uint64_t f16,
     switch(p.abi) {
     case WmmaAbi::IQ3XXSI8: return i8 && scales && emit(WmmaIq3xxsI8Args{w,i8,scales,0,y,m,n,k});
     case WmmaAbi::IQ3SI8: return i8 && scales && emit(WmmaIq3sI8Args{w,i8,scales,y,m,n,k});
-    case WmmaAbi::Q8F16:
+    case WmmaAbi::Block32F16:
     case WmmaAbi::Q4F16: return f16 && emit(GemmWmmaQ4kArgs{w,f16,y,m,n,k,1.f,0.f});
     case WmmaAbi::F16: return f16 && emit(GemmWmmaTile16Args{w,f16,y,m,n,k});
     }

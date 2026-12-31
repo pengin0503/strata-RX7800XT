@@ -5,36 +5,50 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <xmmintrin.h>
 
 namespace strata::kfd::cuda_ffn {
 
-// The caller orders repacking and the final drain on the same CUDA stream.
-// Only wait for a DMA before reusing its source slot, never while filling
-// the other slot. Whole rows let Down read directly from the GGUF mapping.
+// Optional continuation keeps the same two pinned host slot owners across
+// matrices; the caller's one ordered compute stream serializes device scratch.
+// Without a continuation the original single-matrix recipe is unchanged.
+struct WeightUploadSlots {
+    int next{};
+    bool pending[2]{};
+};
 template<class Wait, class Submit>
 [[nodiscard]] bool stage_weight_upload(uint8_t* slots, size_t capacity, const uint8_t* src,
                                        size_t rows, size_t row_bytes, size_t stride,
-                                       Wait wait, Submit submit, size_t row_group = 1) {
-    if (!row_group || !rows || rows % row_group || !row_bytes ||
-        row_bytes > capacity || (stride && stride < row_bytes)) return false;
-    // Tile8's repack cannot span a submission boundary. The original callers
-    // remain row-granular; GPU repacking requests complete eight-row groups.
-    const size_t per_slot = (capacity / row_bytes / row_group) * row_group;
-    if (!per_slot) return false;
-    if (!stride) stride = row_bytes;
-    size_t first = 0;
-    for (int chunk = 0; first < rows; ++chunk) {
-        const int s = chunk & 1;
-        if (chunk >= 2 && !wait(s)) return false;
-        const size_t count = std::min(per_slot, rows - first);
-        uint8_t* dst = slots + s * capacity;
-        if (stride == row_bytes)
-            std::memcpy(dst, src + first * stride, count * row_bytes);
-        else
-            copy_weight_rows(dst, src + first * stride, count, row_bytes, stride);
-        if (!submit(s, dst, first * row_bytes, count * row_bytes)) return false;
-        first += count;
+                                       Wait wait, Submit submit, size_t row_group=1,
+                                       WeightUploadSlots* continuation=nullptr) {
+    constexpr size_t limit=std::numeric_limits<size_t>::max();
+    if(!slots||!src||!row_group||!rows||rows%row_group||!row_bytes||
+       row_bytes>capacity||capacity>limit/2||(stride&&stride<row_bytes)||
+       rows>limit/row_bytes)return false;
+    if(!stride)stride=row_bytes;
+    if(rows-1>(limit-row_bytes)/stride)return false;
+    // Tile8 cannot span a submission boundary; also keep the exact original
+    // row-granular path for existing callers.
+    const size_t per_slot=(capacity/row_bytes/row_group)*row_group;
+    if(!per_slot)return false;
+    WeightUploadSlots local{};
+    auto& state=continuation?*continuation:local;
+    if(state.next<0||state.next>1)return false;
+    for(size_t first=0;first<rows;) {
+        const int s=state.next;
+        if(state.pending[s]) {
+            if(!wait(s))return false;
+            state.pending[s]=false;
+        }
+        const size_t count=std::min(per_slot,rows-first);
+        uint8_t* dst=slots+s*capacity;
+        if(stride==row_bytes)std::memcpy(dst,src+first*stride,count*row_bytes);
+        else copy_weight_rows(dst,src+first*stride,count,row_bytes,stride);
+        if(!submit(s,dst,first*row_bytes,count*row_bytes))return false;
+        state.pending[s]=true;
+        state.next^=1;
+        first+=count;
     }
     return true;
 }

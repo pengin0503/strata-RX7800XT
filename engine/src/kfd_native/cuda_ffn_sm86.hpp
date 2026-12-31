@@ -10,6 +10,7 @@
 namespace strata::kfd::cuda_ffn {
 
 // Retain the CUDA API names while sharing the wire/activation contract with KFD.
+using ffn_quant::kGgmlQ8_0;
 using ffn_quant::kGgmlQ4K;
 using ffn_quant::kGgmlQ5K;
 using ffn_quant::kGgmlQ6K;
@@ -19,8 +20,15 @@ inline constexpr uint64_t raw_block_bytes(uint32_t qt) noexcept {
     return ffn_quant::format(qt).bytes;
 }
 
-inline constexpr bool is_supported_quant(uint32_t qt) noexcept {
-    return raw_block_bytes(qt) != 0ull;
+// Wire support alone never opts an unmeasured Q8 kernel into loading.
+#define STRATA_CUDA_SM86_Q8_FFN_IMPLEMENTED 1
+inline constexpr bool is_supported_quant(uint32_t qt, bool q8_enabled=false) noexcept {
+    switch(qt) {
+        case kGgmlQ8_0:return q8_enabled && raw_block_bytes(qt)==272;
+        case kGgmlQ4K:case kGgmlQ5K:case kGgmlQ6K:case kGgmlIq3Xxs:case kGgmlIq3S:
+            return raw_block_bytes(qt)!=0;
+        default:return false;
+    }
 }
 
 struct DeviceInfo {
@@ -122,7 +130,7 @@ public:
     [[nodiscard]] int32_t lm_head_v_nv() const noexcept;
     [[nodiscard]] int32_t lm_head_v_offset() const noexcept;
 
-    // Record at most one fixed row count per layer before starting the worker.
+    // Record the fixed row count per layer before starting the worker (opt-in second M1 shape).
     // Zero leaves all launches direct. Scalar output is always FP32.
     bool finalize_uploads(std::string* err = nullptr, int32_t replay_rows = 0);
 

@@ -110,6 +110,18 @@ static void dequant_row_host(const uint8_t* row_ptr, uint32_t qt, int K, float* 
                 }
             }
         }
+    } else if (qt == kGgmlQ8_0) {
+        // Both GPU Q8 paths deliberately use FP16 rounded weights and
+        // treat a nonfinite wire scale as zero.
+        for(int b=0;b<K/32;++b) {
+            const auto* blk=row_ptr+static_cast<size_t>(b)*34;
+            uint16_t bits;std::memcpy(&bits,blk,2);
+            const float d=(bits&0x7c00u)==0x7c00u?0.0f:fp16_to_fp32(bits);
+            for(int k=0;k<32;++k) {
+                const int q=blk[2+k];
+                out[b*32+k]=fp16_to_fp32(fp32_to_fp16(d*static_cast<float>(q<128?q:q-256)));
+            }
+        }
     } else if (qt == kGgmlQ6K) {
         for (int kb = 0; kb < nb; ++kb) {
             const uint8_t* blk = row_ptr + kb * 210;
@@ -178,13 +190,19 @@ static void cpu_ref_ffn(
         std::vector<float> g_val(M, 0.0f);
         for (int m = 0; m < M; ++m) {
             double s = 0.0;
-            for (int k = 0; k < H; ++k) s += static_cast<double>(wrow[k]) * X[m * H + k];
+            for (int k = 0; k < H; ++k) {
+                const float x=X[m*H+k];
+                s+=static_cast<double>(wrow[k])*(qt_g==kGgmlQ8_0?fp16_to_fp32(fp32_to_fp16(x)):x);
+            }
             g_val[m] = static_cast<float>(s);
         }
         dequant_row_host(raw_u + n * ru_b, qt_u, H, wrow.data());
         for (int m = 0; m < M; ++m) {
             double s = 0.0;
-            for (int k = 0; k < H; ++k) s += static_cast<double>(wrow[k]) * X[m * H + k];
+            for (int k = 0; k < H; ++k) {
+                const float x=X[m*H+k];
+                s+=static_cast<double>(wrow[k])*(qt_u==kGgmlQ8_0?fp16_to_fp32(fp32_to_fp16(x)):x);
+            }
             const float u_val = static_cast<float>(s);
             const float g = g_val[m];
             h[m * I_nv + n] = (g / (1.0f + std::exp(-g))) * u_val;

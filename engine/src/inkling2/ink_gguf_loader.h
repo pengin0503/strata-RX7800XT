@@ -117,31 +117,31 @@ inline strata::quant::Type ggml_to_quant_type(uint32_t t) noexcept {
     return static_cast<strata::quant::Type>(t);
 }
 
-// Decode a single row of `cols` elements from a GGUF tensor into FP32
+// Decode with the same validated row contract used by the CPU experts.
+inline strata::quant::PreparedF32RowDecoder gguf_prepare_row_decode(uint32_t ggml_type, int64_t cols) {
+    int be = 0, bb = 0;
+    if (!strata::block_geometry(ggml_type, be, bb)) return {};
+    return strata::quant::prepare_f32_row_decoder(ggml_to_quant_type(ggml_type), cols);
+}
 inline bool gguf_dequant_row_f32(uint32_t ggml_type, const uint8_t* src, float* dst, int64_t cols) {
-    if (ggml_type == 0) { // F32
-        std::memcpy(dst, src, static_cast<size_t>(cols) * 4);
-        return true;
-    }
-    if (ggml_type == 1) { // F16
-        const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
-        for (int64_t i = 0; i < cols; ++i) dst[i] = fp16_to_f32(p[i]);
-        return true;
-    }
-    if (ggml_type == 30) { // BF16
-        const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
-        for (int64_t i = 0; i < cols; ++i) dst[i] = bf16_to_f32(p[i]);
-        return true;
-    }
-    auto qt = ggml_to_quant_type(ggml_type);
-    if (!strata::quant::can_dequant(qt)) return false;
-    return strata::quant::dequant_row(qt, src, dst, cols);
+    return gguf_prepare_row_decode(ggml_type, cols).decode(src, dst);
 }
 
 inline size_t gguf_row_bytes(uint32_t ggml_type, int64_t cols) {
     int be = 0, bb = 0;
-    if (!strata::block_geometry(ggml_type, be, bb) || be <= 0) return 0;
-    return static_cast<size_t>(cols / be) * static_cast<size_t>(bb);
+    if (cols <= 0 || !strata::block_geometry(ggml_type, be, bb)) return 0;
+    const auto wire = strata::quant::fixed_block_wire_bytes(
+        static_cast<uint32_t>(be), static_cast<uint32_t>(bb), uint64_t(cols), uint64_t(cols));
+    if (!wire || *wire > std::numeric_limits<size_t>::max()) return 0;
+    return static_cast<size_t>(*wire);
+}
+
+// A caller may request a row prefix (e.g. vocab padding), never more rows
+// than physically present, or a different row width.
+inline bool gguf_has_rows(const strata::TensorInfo& t, int64_t rows, int64_t cols) {
+    if (rows <= 0 || cols <= 0 || t.shape.empty() || t.shape[0] != uint64_t(cols)) return false;
+    const uint64_t elements = t.elements();
+    return elements && elements % uint64_t(cols) == 0 && uint64_t(rows) <= elements / uint64_t(cols);
 }
 
 // Bit-exact lossless repack of one row of GGUF block_nvfp4 (64 values = 4 UE4M3 scales + 32B E2M1 split-half nibbles)
@@ -350,14 +350,25 @@ struct GgufAdapter {
         const strata::TensorInfo* ti = nullptr;
         const uint8_t* ptr = tensor_ptr(gm, name, ti);
         if (!ti || !ptr) { err = "GGUF: missing tensor " + name; return false; }
+        if (ti->shape.empty() || ti->shape[0] == 0 || ti->shape[0] > uint64_t(INT64_MAX)) {
+            err = "GGUF: invalid tensor shape for " + name;
+            return false;
+        }
+        const uint64_t elements = ti->elements();
         const int64_t cols = static_cast<int64_t>(ti->shape[0]);
-        const int64_t rows = static_cast<int64_t>(ti->elements() / static_cast<uint64_t>(cols));
-        const size_t rb = gguf_detail::gguf_row_bytes(ti->type, cols);
-        if (rb == 0) { err = "GGUF: unsupported tensor type " + std::string(ti->type_name()) + " for " + name; return false; }
-        out.resize(static_cast<size_t>(rows) * static_cast<size_t>(cols));
-        for (int64_t r = 0; r < rows; ++r) {
-            if (!gguf_detail::gguf_dequant_row_f32(ti->type, ptr + static_cast<size_t>(r) * rb,
-                                                   out.data() + static_cast<size_t>(r) * cols, cols)) {
+        if (!elements || elements > out.max_size() || elements % uint64_t(cols)) {
+            err = "GGUF: invalid tensor element count for " + name;
+            return false;
+        }
+        const size_t rows = static_cast<size_t>(elements / uint64_t(cols));
+        const auto decoder = gguf_detail::gguf_prepare_row_decode(ti->type, cols);
+        if (!decoder || rows > std::numeric_limits<size_t>::max() / decoder.row_bytes()) {
+            err = "GGUF: unsupported tensor type/geometry " + std::string(ti->type_name()) + " for " + name;
+            return false;
+        }
+        out.resize(static_cast<size_t>(elements));
+        for (size_t r = 0; r < rows; ++r) {
+            if (!decoder.decode(ptr + r * decoder.row_bytes(), out.data() + r * static_cast<size_t>(cols))) {
                 err = "GGUF: dequant failed for " + name;
                 return false;
             }
@@ -519,18 +530,28 @@ struct GgufAdapter {
             const strata::TensorInfo* ti = nullptr;
             const uint8_t* ptr = tensor_ptr(*model, gguf_name, ti);
             if (!ti || !ptr) { err = "GGUF: missing tensor " + gguf_name; return false; }
+            if (!gguf_detail::gguf_has_rows(*ti, rows, cols) ||
+                uint64_t(rows) > std::numeric_limits<size_t>::max() / sizeof(uint16_t) / uint64_t(cols)) {
+                err = "GGUF: invalid BF16 destination shape for " + gguf_name; return false;
+            }
+            const auto decoder = gguf_detail::gguf_prepare_row_decode(ti->type, cols);
+            if (!decoder || uint64_t(rows) > std::numeric_limits<size_t>::max() / decoder.row_bytes()) {
+                err = "GGUF: unsupported dense type " + std::string(ti->type_name()) + " for " + gguf_name; return false;
+            }
             size_t off = align64(sec1_arena.size());
             size_t nb = static_cast<size_t>(rows) * static_cast<size_t>(cols) * sizeof(uint16_t);
+            if (off > sec1_arena.max_size() || nb > sec1_arena.max_size() - off) {
+                err = "GGUF: BF16 destination exceeds arena capacity " + gguf_name; return false;
+            }
             sec1_arena.resize(off + nb, 0);
             uint16_t* dst = reinterpret_cast<uint16_t*>(sec1_arena.data() + off);
             if (ti->type == 30) { // Already BF16!
                 std::memcpy(dst, ptr, nb);
             } else {
-                const size_t rb = gguf_detail::gguf_row_bytes(ti->type, cols);
-                if (rb == 0) { err = "GGUF: unsupported dense type " + std::string(ti->type_name()) + " for " + gguf_name; return false; }
+                const size_t rb = decoder.row_bytes();
                 std::vector<float> row(static_cast<size_t>(cols));
                 for (int64_t r = 0; r < rows; ++r) {
-                    if (!gguf_detail::gguf_dequant_row_f32(ti->type, ptr + static_cast<size_t>(r) * rb, row.data(), cols)) {
+                    if (!decoder.decode(ptr + static_cast<size_t>(r) * rb, row.data())) {
                         err = "GGUF: dequant failed for " + gguf_name;
                         return false;
                     }
@@ -554,16 +575,27 @@ struct GgufAdapter {
             const strata::TensorInfo* ti = nullptr;
             const uint8_t* ptr = tensor_ptr(*model, gguf_name, ti);
             if (!ti || !ptr) { err = "GGUF: missing tensor " + gguf_name; return false; }
-            const size_t rbs = gguf_detail::gguf_row_bytes(ti->type, cols);
-            if (rbs == 0) { err = "GGUF: unsupported dense type " + std::string(ti->type_name()) + " for " + gguf_name; return false; }
-            const size_t nb = static_cast<size_t>(n_pad) * 4u + static_cast<size_t>(n_pad) * static_cast<size_t>(cols);
+            if (!gguf_detail::gguf_has_rows(*ti, n_src, cols) || n_pad < n_src ||
+                uint64_t(cols) > std::numeric_limits<size_t>::max() - 4u ||
+                uint64_t(n_pad) > std::numeric_limits<size_t>::max() / (uint64_t(cols)+4u)) {
+                err = "GGUF: invalid Q8 row destination shape for " + gguf_name; return false;
+            }
+            const auto decoder = gguf_detail::gguf_prepare_row_decode(ti->type, cols);
+            if (!decoder || uint64_t(n_src) > std::numeric_limits<size_t>::max() / decoder.row_bytes()) {
+                err = "GGUF: unsupported dense type " + std::string(ti->type_name()) + " for " + gguf_name; return false;
+            }
+            const size_t rbs = decoder.row_bytes();
+            const size_t nb = static_cast<size_t>(n_pad) * (4u + static_cast<size_t>(cols));
             size_t off = align64(sec1_arena.size());
+            if (off > sec1_arena.max_size() || nb > sec1_arena.max_size() - off) {
+                err = "GGUF: Q8 destination exceeds arena capacity " + gguf_name; return false;
+            }
             sec1_arena.resize(off + nb, 0);
             float* sc = reinterpret_cast<float*>(sec1_arena.data() + off);
             int8_t* qd = reinterpret_cast<int8_t*>(sec1_arena.data() + off + static_cast<size_t>(n_pad) * 4u);
             std::vector<float> rowf(static_cast<size_t>(cols));
             for (int64_t r = 0; r < n_src; ++r) {
-                if (!gguf_detail::gguf_dequant_row_f32(ti->type, ptr + static_cast<size_t>(r) * rbs, rowf.data(), cols)) {
+                if (!decoder.decode(ptr + static_cast<size_t>(r) * rbs, rowf.data())) {
                     err = "GGUF: dequant failed for " + gguf_name;
                     return false;
                 }

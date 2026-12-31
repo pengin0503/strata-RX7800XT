@@ -5,6 +5,8 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/inkling2/inkling2_loop.hpp"
 #include "strata/quant/sk_codecs.hpp"
+#include "strata/quant/dot.hpp"
+#include "strata/quant/act.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -160,9 +162,56 @@ void check(const Expert& e, const std::vector<float>& x) {
     if (nonfinite > kHidden / 2) std::printf("note: %s: %zu of %zu outputs not finite (test is weak for it)\n", e.label.c_str(), nonfinite, kHidden);
 }
 
+void test_prepared_dot_contract() {
+    namespace sq = strata::quant;
+    auto expect = [](bool ok) {
+        ++g_checks;
+        if (!ok) { ++g_fails; std::fprintf(stderr, "FAIL prepared dot/shape contract check\n"); }
+    };
+    const auto q4=sq::prepare_quantized_row_dot(sq::Type::Q4_K,256,sq::Arith::Generic,sq::Isa::Scalar);
+    expect(q4 && q4.weight_row_bytes==144 && q4.activation_row_bytes==292 &&
+           q4.activation->act==sq::Type::Q8_K && q4.activation->arith==q4.dot->arith);
+    expect(!sq::prepare_quantized_row_dot(sq::Type::Q4_K,255,sq::Arith::Generic));
+    expect(!sq::prepare_quantized_row_dot(sq::Type::Q4_K,INT64_MAX,sq::Arith::Generic));
+    expect(!sq::prepare_quantized_row_dot(sq::Type::F32,256,sq::Arith::Generic));
+    expect(bool(sq::prepare_quantized_row_dot(sq::Type::Q8_0,256,sq::Arith::Generic)));
+    expect(!sq::prepare_quantized_row_dot(sq::Type::Q8_0,256,sq::Arith::Generic,false));
+
+    // Force a missing hardware contract; only a consistent Generic dot
+    // with its own rounding activation is admissible.
+    const char* prev=std::getenv("STRATA_QUANT_SAFE_FALLBACK");
+    const bool had_prev=prev!=nullptr;
+    const std::string saved=prev?prev:"";
+#ifdef _WIN32
+    _putenv_s("STRATA_QUANT_SAFE_FALLBACK","1");
+#else
+    setenv("STRATA_QUANT_SAFE_FALLBACK","1",1);
+#endif
+    const auto fallback=sq::prepare_quantized_row_dot(sq::Type::Q4_K,256,sq::Arith::Avx2,sq::Isa::Scalar);
+    expect(fallback && fallback.dot->arith==sq::Arith::Generic &&
+           fallback.activation->arith==sq::Arith::Generic && !fallback.dot_x4);
+#ifdef _WIN32
+    _putenv_s("STRATA_QUANT_SAFE_FALLBACK",saved.c_str());
+#else
+    if(had_prev) setenv("STRATA_QUANT_SAFE_FALLBACK",saved.c_str(),1);
+    else unsetenv("STRATA_QUANT_SAFE_FALLBACK");
+#endif
+
+    // Header-only failure cases must not approve a truncated row or a
+    // physical type with no executable CPU dot or dequant implementation.
+    GgufExpertHeader hdr{};
+    hdr.gu_type=8;hdr.dn_type=8;
+    const uint8_t* wire=reinterpret_cast<const uint8_t*>(&hdr);
+    expect(expert_m1_splittable(SkCode::GGUF_RAW,SkCode::GGUF_RAW,wire,256,256));
+    expect(!expert_m1_splittable(SkCode::GGUF_RAW,SkCode::GGUF_RAW,wire,255,256));
+    hdr.gu_type=143;
+    expect(!expert_m1_splittable(SkCode::GGUF_RAW,SkCode::GGUF_RAW,wire,256,256));
+}
+
 }  // namespace
 
 int main() {
+    test_prepared_dot_contract();
     std::mt19937 rng(12345);
     std::vector<float> x(kHidden);
     for (auto& v : x) v = (static_cast<int>(rng() % 2001) - 1000) / 500.0f;

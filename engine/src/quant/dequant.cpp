@@ -671,6 +671,37 @@ inline DequantFn dequant_fn_for(Type t) noexcept {
     return nullptr;
 }
 
+void copy_f32_row(const void* src, float* dst, int64_t n) {
+    std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(float));
+}
+template<bool PreserveNaN>
+void expand_f16_row(const void* src, float* dst, int64_t n) {
+    const auto* bytes = static_cast<const uint8_t*>(src);
+    for (int64_t i = 0; i < n; ++i) {
+        uint16_t h;
+        // File payloads need not be naturally aligned.
+        std::memcpy(&h, bytes + 2*static_cast<size_t>(i), sizeof(h));
+        if constexpr (PreserveNaN) {
+            if ((h & 0x7fffu) > 0x7c00u) {
+                const uint32_t bits = (uint32_t(h & 0x8000u) << 16) | 0x7f800000u |
+                                      (uint32_t(h & 0x03ffu) << 13);
+                std::memcpy(dst + i, &bits, sizeof(bits));
+                continue;
+            }
+        }
+        dst[i] = fp16_to_fp32(h);
+    }
+}
+void expand_bf16_row(const void* src, float* dst, int64_t n) {
+    const auto* bytes = static_cast<const uint8_t*>(src);
+    for (int64_t i = 0; i < n; ++i) {
+        uint16_t h;
+        std::memcpy(&h, bytes + 2*static_cast<size_t>(i), sizeof(h));
+        const uint32_t bits = uint32_t(h) << 16;
+        std::memcpy(dst + i, &bits, sizeof(bits));
+    }
+}
+
 }  // namespace
 
 bool can_dequant(Type t) noexcept {
@@ -691,6 +722,23 @@ bool dequant_row(Type t, const void* src, float* dst, int64_t n) {
     if (ti->bytes > 0 && nb > (std::numeric_limits<size_t>::max() / ti->bytes)) [[unlikely]] return false;
     fn(src, dst, n);
     return true;
+}
+
+PreparedF32RowDecoder prepare_f32_row_decoder(Type type, int64_t elements, HalfNanPolicy half_nan) noexcept {
+    PreparedF32RowDecoder plan;
+    if (elements <= 0 || uint64_t(elements) > std::numeric_limits<size_t>::max() / sizeof(float)) return plan;
+    const size_t rb = row_bytes(static_cast<int>(type), elements);
+    if (!rb) return plan;
+    auto fn = dequant_fn_for(type);
+    if (type == Type::F32) fn = copy_f32_row;
+    else if (type == Type::BF16) fn = expand_bf16_row;
+    else if (type == Type::F16) fn = half_nan == HalfNanPolicy::PreservePayload
+                                      ? expand_f16_row<true> : expand_f16_row<false>;
+    if (!fn) return plan;
+    plan.fn_ = fn;
+    plan.row_bytes_ = rb;
+    plan.elements_ = elements;
+    return plan;
 }
 
 }  // namespace strata::quant

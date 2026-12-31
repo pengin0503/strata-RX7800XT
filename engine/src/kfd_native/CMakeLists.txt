@@ -88,6 +88,11 @@ set_target_properties(bench_kfd_rotg4_gfx1101 PROPERTIES
 )
 target_link_libraries(bench_kfd_rotg4_gfx1101 PRIVATE strata_kfd_native)
 
+# Model-free Q8_0 native projection qualification; build only when requested.
+add_executable(bench_kfd_q8_projection EXCLUDE_FROM_ALL bench/bench_kfd_q8_projection.cpp)
+target_include_directories(bench_kfd_q8_projection PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
+target_link_libraries(bench_kfd_q8_projection PRIVATE strata_kfd_native)
+
 # Full 0-HIP / 0-ROCr Native KFD Muse-Glimmer-1.5-30B E2E Inference Binary
 find_package(Threads REQUIRED)
 add_executable(strata-glimmer-kfd strata_glimmer_kfd.cpp)
@@ -193,6 +198,14 @@ if(STRATA_KFD_ENABLE_CUDA_SM86)
   )
   target_link_libraries(bench_cuda_ffn_sm86 PRIVATE strata_kfd_native strata_cuda_ffn_sm86)
 
+  # Lightweight model-free Q8 qualification without GGUF or AMD hardware.
+  add_executable(bench_cuda_q8_ffn_sm86 bench/bench_cuda_q8_ffn_sm86.cpp)
+  set_target_properties(bench_cuda_q8_ffn_sm86 PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+  target_include_directories(bench_cuda_q8_ffn_sm86 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
+  target_link_libraries(bench_cuda_q8_ffn_sm86 PRIVATE strata_cuda_ffn_sm86)
+
+
   # Stage 1 Qwen4 2-GPU: RTX 3060 12 GB VRAM Resident / Tiered PLE Engine (dlopen C ABI)
   add_library(strata_cuda_ple_sm86 SHARED ../ngram/cuda_ple_sm86.cu)
   set_target_properties(strata_cuda_ple_sm86 PROPERTIES
@@ -273,6 +286,9 @@ if(STRATA_BUILD_OFFLINE_HSACO)
     "${_glimmer_dir}/hip/glimmer_e2e_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_dflash2_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_native_norm_gfx1101.hip"
+    "${_glimmer_dir}/hip/glimmer_q8_projection_gfx1101.hip"
+    "${_glimmer_dir}/hip/glimmer_rotg4_prepared_gfx1101.hip"
+    "${_glimmer_dir}/hip/glimmer_rotg4_tree_pair_gfx1101.hip"
   )
   set(_hsaco_outputs "")
   foreach(_src IN LISTS _hip_sources)
@@ -312,6 +328,9 @@ if(STRATA_BUILD_OFFLINE_HSACO)
     VERBATIM
   )
   add_custom_target(glimmer_attention_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_attention_gfx1101.gfx1101.hsaco")
+  add_custom_target(glimmer_rotg4_tree_pair_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_rotg4_tree_pair_gfx1101.gfx1101.hsaco")
+  add_custom_target(glimmer_rotg4_prepared_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_rotg4_prepared_gfx1101.gfx1101.hsaco")
+  add_custom_target(glimmer_q8_projection_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_q8_projection_gfx1101.gfx1101.hsaco")
   add_custom_target(glimmer_native_norm_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_native_norm_gfx1101.gfx1101.hsaco")
   add_custom_target(glimmer_hsaco_offline ALL DEPENDS ${_hsaco_outputs} "${_meta_hdr}")
 endif()

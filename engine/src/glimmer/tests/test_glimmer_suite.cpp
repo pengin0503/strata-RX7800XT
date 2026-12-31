@@ -1612,6 +1612,43 @@ void test_phase5_bpe_tokenizer_and_utf8_stream() {
   assert(tok.encode("hello<|image|><|eot|>", ids, true, &err));
   assert(ids.size() == 3U && ids[0] == 260 && ids[1] == 266 && ids[2] == 264);
 
+  // A dense 64-byte piece can leave stale heap entries: initial 63
+  // candidates plus two new adjacent candidates per successful merge.
+  {
+    GlimmerBpeTokenizer dense;
+    assert(dense.load_from_vocab({"a","b","c","d","bc","ab","cd","da","abc","bcd"},
+                                {"b c","a b","c d","d a","a bc","bc d"}));
+    std::string text;
+    for(int i=0;i<16;++i) text+="abcd";
+    std::vector<int32_t> reference, fast;
+    {
+      const s11_common::ScopedEnvVar f("STRATA_KFD_TOKENIZER_FAST_ENCODE","0");
+      assert(dense.encode(text,reference));
+    }
+    {
+      const s11_common::ScopedEnvVar f("STRATA_KFD_TOKENIZER_FAST_ENCODE","1");
+      assert(dense.encode(text,fast));
+    }
+    assert(fast==reference);
+    assert(dense.encode(text,fast,true) && fast==reference); // no special entries
+  }
+  // ID-only special buckets survive copies/moves/reloads and retain
+  // single-byte scanning, longest-match, and overlap behavior.
+  {
+    GlimmerBpeTokenizer one;
+    assert(one.load_from_vocab({"a","b","<","x",">","<x>","<x><x>"}, {},
+                               {1,1,1,1,1,3,3},1000,1001));
+    GlimmerBpeTokenizer copy=one;
+    assert(copy.encode("a<<x><x>b<x>",ids,true) &&
+           (ids==std::vector<int32_t>{0,2,6,1,5}));
+    assert(copy.encode("a<x>b",ids,false) && (ids==std::vector<int32_t>{0,2,3,4,1}));
+    GlimmerBpeTokenizer moved=std::move(copy);
+    assert(moved.encode("a<x>b",ids,true) && (ids==std::vector<int32_t>{0,5,1}));
+    assert(moved.load_from_vocab({"a","b","<","x",">","<x>","b<x>"}, {},
+                                  {1,1,1,1,1,3,3},1000,1001));
+    assert(moved.encode("ab<x><x>",ids,true) && (ids==std::vector<int32_t>{0,6,5}));
+  }
+
   // Normal BPE must not emit control IDs, even for a valid merge rule.
   GlimmerBpeTokenizer custom;
   assert(custom.load_from_vocab({"a", "b", "ab"}, {"a b"}, {1, 1, 3}));

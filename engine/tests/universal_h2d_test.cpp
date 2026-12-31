@@ -2,6 +2,7 @@
 // No SDK, GPU, model or filesystem access; the pack test restores its environment.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/stage_read_fence.hpp"
+#include <unordered_map>
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -437,7 +438,49 @@ void growth_cases() {
     CHECK(!pinned && dma.empty());
 }
 } // namespace
+void stage_multiple_stream_receipts() {
+    using namespace strata::core;
+    StageReadEvents bank;
+    void* a=reinterpret_cast<void*>(uintptr_t(1));
+    void* b=reinterpret_cast<void*>(uintptr_t(2));
+    int creates=0,records=0,queries=0,completions=0,retires=0,syncs=0;
+    std::unordered_map<void*,bool> busy;
+    bool mark_ready=false,fail_create=false,fail_record=false,fail_sync=false,fail_complete=false;
+    auto note=[&](int dev,void* stream) {
+        return record_stage_read(bank,dev,stream,0,1,9,
+            [&](StageReadEvent& old){++queries;if(mark_ready)busy[old.event]=false;return busy[old.event]?1:0;},
+            [&](StageReadEvent& old){++completions;if(fail_complete)return 7;busy[old.event]=false;old.live=0;return 0;},
+            [&](StageReadEvent& old){++retires;if(fail_complete)return 7;busy.erase(old.event);old.live=0;return 0;},
+            [&](void*& out){++creates;out=fail_create?nullptr:reinterpret_cast<void*>(uintptr_t(100+creates));return fail_create?4:0;},
+            [&](void* ev,void*){CHECK(!busy[ev]);++records;busy[ev]=true;return fail_record?5:0;},
+            [&](void*){++syncs; if(fail_sync)return 8;for(auto& kv:busy)kv.second=false;return 0;});
+    };
+    CHECK(note(0,a)==0 && creates==1 && records==1 && !queries && !completions && !syncs);
+    CHECK(note(0,a)==0 && creates==2 && records==2 && queries==1 && !completions && !syncs);
+    CHECK(note(0,b)==0 && creates==3 && records==3 && !completions && !syncs);
+    CHECK(note(1,nullptr)==0 && creates==4 && records==4 && !retires && !syncs);
+    CHECK(note(0,nullptr)==0 && creates==4 && records==5 && completions==1 && !syncs);
+    CHECK(note(1,nullptr)==0 && retires==1 && creates==5 && records==6 && !syncs);
+    fail_complete=true;
+    CHECK(note(0,b)==7 && records==6);
+    fail_complete=false;
+    mark_ready=true;
+    CHECK(note(0,b)==0 && creates==5 && records==7); // finished receipt reuses existing handle
+    fail_record=true;
+    CHECK(note(0,b)==0 && syncs==1);
+    fail_sync=true;
+    CHECK(note(0,b)==8);
+    CHECK(bank.slots[0].live || bank.slots[1].live || bank.slots[2].live || bank.slots[3].live);
+    fail_record=fail_sync=false;
+    StageReadEvents empty;
+    bank=empty;
+    fail_create=true;
+    CHECK(note(1,b)==0 && syncs==3);
+    fail_sync=true;
+    CHECK(note(1,b)==8);
+}
 int main() {
+    stage_multiple_stream_receipts();
     {
         // Source lifetime is not transferable after any unsuccessful fence.
         for (int query : {0, 1, 2}) for (int sync : {0, 2}) {

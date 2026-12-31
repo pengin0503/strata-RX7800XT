@@ -113,6 +113,31 @@ print(f'decode                   {a.max_new} tokens in 10.0 ms  ->  100.00 tok/s
         report = fbl.run_board_loop(cfg, swap_probe=_zero_swap, gpu_probe=_idle_gpu, os_env={})
         self.assertIn("missing_output_token_ids", report["early_stop_reason"])
 
+    def test_native_prompt_mutation_stops_before_ab(self) -> None:
+        prompt = self.fake_bin.parent / "mutating_prompt.txt"
+        prompt.write_text("7 8 9", encoding="utf-8")
+        self.fake_bin.write_text(f"""#!{sys.executable}
+import argparse
+from pathlib import Path
+p = argparse.ArgumentParser()
+for opt in ('native', 'tokens-file', 'draft', 'draft-model', 'draft-fallback'):
+    p.add_argument('--' + opt, required=True)
+p.add_argument('--max-context', type=int)
+p.add_argument('--max-new', type=int)
+a = p.parse_args()
+assert a.max_new == 8
+print('prompt  : 7 8 9')
+print('output  :' + ' 42' * a.max_new)
+print(f'decode {{a.max_new}} tokens in 10.0 ms -> 100.00 tok/s')
+Path(a.tokens_file).write_text('1 2 3')
+""", encoding="utf-8")
+        cfg = self._base_cfg(mode="ab", rounds=1, mock_runner=False, live_telemetry=False,
+                             tokens_file=str(prompt), max_new=12)
+        report = fbl.run_board_loop(cfg, swap_probe=_zero_swap, gpu_probe=_idle_gpu, os_env={})
+        self.assertEqual(report["early_stop_reason"], "artifact_changed_during_run:tokens_file")
+        self.assertEqual(report["status"], "EARLY_STOP")
+        self.assertIsNone(report["ab"])
+
     def test_native_qualify_refuses_mock_gates(self) -> None:
         cfg = self._base_cfg(mode="qualify", mock_runner=False)
         with self.assertRaisesRegex(fbl.PreflightError, "standalone KLD"):

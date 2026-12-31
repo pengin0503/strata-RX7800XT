@@ -47,6 +47,64 @@ class Fingerprints(unittest.TestCase):
             self.assertEqual(p["drafter_sha256"], hashlib.sha256(head+b"b").hexdigest())
             self.assertFalse(r["release_gate_eligible"])
 
+    def test_split_model_all_shards_ordered_and_missing_checked_before_hash(self):
+        import artifact_fingerprint as af
+        with tempfile.TemporaryDirectory() as d:
+            a, b = (Path(d)/f"model-{i:05d}-of-00002.GGUF" for i in (1, 2))
+            a.write_bytes(b"first")
+            b.write_bytes(b"second")
+            x = af.fingerprint_group(a, split_gguf=True, cache_path=None)
+            y = af.fingerprint_group(b, split_gguf=True, cache_path=None)
+            self.assertEqual(x.sha256, y.sha256)
+            self.assertEqual(x.head_sha256, hashlib.sha256(b"first").hexdigest())
+            self.assertEqual(len(x.parts), 2)
+            b.write_bytes(b"changed")
+            self.assertFalse(x.still_current())
+            self.assertNotEqual(x.sha256, af.fingerprint_group(a, split_gguf=True,
+                                                               cache_path=None).sha256)
+            b.unlink()
+            with patch.object(af, "_hash_stream", side_effect=AssertionError("too early")), self.assertRaises(OSError):
+                af.fingerprint_group(a, split_gguf=True, cache_path=None)
+
+    def test_group_memo_reuses_same_inode_but_validates_alias(self):
+        import artifact_fingerprint as af
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d)/"blob"
+            source.write_bytes(b"same")
+            a, b = (Path(d)/f"snapshot-{i:05d}-of-00002.gguf" for i in (1, 2))
+            a.symlink_to(source)
+            b.symlink_to(source)
+            memo = {}
+            with patch.object(af, "_hash_stream", wraps=af._hash_stream) as stream:
+                group = af.fingerprint_group(a, split_gguf=True, cache_path=None, memo=memo)
+                self.assertEqual(stream.call_count, 1)
+            replacement = Path(d)/"other"
+            replacement.write_bytes(b"other")
+            b.unlink()
+            b.symlink_to(replacement)
+            self.assertFalse(group.still_current())
+
+    def test_board_changed_nonfirst_shard_stops_before_ab_load(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            a, b = (d/f"model-{i:05d}-of-00002.gguf" for i in (1, 2))
+            a.write_bytes(b"first")
+            b.write_bytes(b"second")
+            class MutatingRunner(board.MockRunner):
+                def run_step(self, **kwargs):
+                    result = super().run_step(**kwargs)
+                    if kwargs["label"] == "smoke":
+                        b.write_bytes(b"modified")
+                    else:
+                        raise AssertionError("must not load subsequent arms")
+                    return result
+            r = board.run_board_loop(board.LoopConfig(mock_runner=True, mode="ab",
+                    model=str(a), out_dir=str(d)), runner=MutatingRunner(), os_env={},
+                    gpu_probe=board.GpuSnapshot, swap_probe=board.SwapSnapshot)
+            self.assertEqual(r["status"], "EARLY_STOP")
+            self.assertEqual(r["early_stop_reason"], "artifact_changed_during_run:model")
+            self.assertEqual(len(r["provenance"]["model_shards"]), 2)
+
     def test_cache_hits_skip_payload_and_bad_cache_falls_back(self):
         import artifact_fingerprint as af
         with tempfile.TemporaryDirectory() as d:

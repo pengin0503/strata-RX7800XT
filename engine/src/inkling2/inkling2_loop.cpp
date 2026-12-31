@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace strata::inkling2 {
 
@@ -45,6 +46,31 @@ inline float fp16_bits_to_f32(uint16_t h) noexcept {
 
 inline float dot_f32(const float* a, const float* b, size_t n) noexcept {
     return strata::quant::sk::dot_f32(a, b, n);   // the run-time ISA tier (AVX-512 / AVX2 / NEON; plain C++ on a CPU with none)
+}
+
+// Both whole-expert and sliced rows share one selection policy. Retain
+// Q8_0 dequant-to-FP32 (same-weight activation was historically disabled
+// in Inkling2) instead of silently changing its numerical contract.
+struct GgufDot {
+    const strata::quant::DotKernel* dk = nullptr;
+    const strata::quant::DotX4Kernel* dk4 = nullptr;
+    const strata::quant::ActKernel* ak = nullptr;
+    size_t row_b = 0, act_rb = 0;
+    bool ok = false;
+    strata::quant::PreparedF32RowDecoder decoder{};
+};
+
+GgufDot gguf_dot_for(uint32_t type, size_t cols) noexcept {
+    int be = 0, bb = 0;
+    if (!cols || cols > uint64_t(INT64_MAX) || !strata::block_geometry(type, be, bb)) return {};
+    const auto qt = static_cast<strata::quant::Type>(type);
+    const auto dot = strata::quant::prepare_quantized_row_dot(qt,
+        static_cast<int64_t>(cols), strata::quant::default_arith(), false);
+    if (dot) return {dot.dot, dot.dot_x4, dot.activation, dot.weight_row_bytes, dot.activation_row_bytes, true, {}};
+    const auto decoder = strata::quant::prepare_f32_row_decoder(qt, static_cast<int64_t>(cols),
+        strata::quant::HalfNanPolicy::PreservePayload);
+    if (!decoder) return {};
+    return {nullptr, nullptr, nullptr, decoder.row_bytes(), 0, false, decoder};
 }
 
 }  // namespace
@@ -221,23 +247,16 @@ void eval_inkling2_expert_batch(
             std::memcpy(&hdr, body, sizeof(hdr));
             w_base = body + sizeof(GgufExpertHeader);
         }
-        int be = 0, bb = 0;
-        strata::block_geometry(hdr.gu_type, be, bb);
-        const size_t row_b = (be > 0) ? (hidden / static_cast<size_t>(be)) * static_cast<size_t>(bb) : 0;
+        const GgufDot g = gguf_dot_for(hdr.gu_type, hidden);
+        if (!g.row_b) return; // unsupported or malformed CPU row geometry
+        const size_t row_b = g.row_b, act_rb = g.act_rb;
         const bool interleaved = (hdr.flags & 1u) != 0;
-        // Split layout: gate rows are at w_base; up rows follow gate in a fused gate_up tensor, or live in the
-        // separate ffn_up_exps tensor a view names.
         const uint8_t* up_base = (view && view->up) ? view->up : w_base + inter * row_b;
+        const auto* dk = g.dk;
+        const auto* dk4 = g.dk4;
+        const auto* ak = g.ak;
 
-        const auto qt = static_cast<strata::quant::Type>(hdr.gu_type);
-        const auto* ti = strata::quant::type_info(qt);
-        const auto arith = strata::quant::default_arith();
-        const auto* dk = (ti && ti->has_dot) ? strata::quant::dot_kernel(qt, arith) : nullptr;
-        const auto* dk4 = (ti && ti->has_dot) ? strata::quant::dot_x4_kernel(qt, arith) : nullptr;
-        const auto* ak = (dk && ti && ti->act != qt) ? strata::quant::act_kernel(ti->act, arith) : nullptr;
-        const size_t act_rb = ak ? strata::quant::row_bytes(static_cast<int>(ti->act), static_cast<int64_t>(hidden)) : 0;
-
-        if (dk && ak && act_rb > 0 && row_b > 0) {
+        if (g.ok) {
             std::vector<uint8_t> qa(m * act_rb);
             for (size_t t = 0; t < m; ++t) {
                 ak->fn(x_in + t * hidden, qa.data() + t * act_rb, static_cast<int64_t>(hidden));
@@ -303,20 +322,7 @@ void eval_inkling2_expert_batch(
         } else {
             std::vector<float> wrow(hidden);
             auto deq_row = [&](const uint8_t* src) {
-                if (hdr.gu_type == 0) {
-                    std::memcpy(wrow.data(), src, hidden * 4);
-                } else if (hdr.gu_type == 1) {
-                    const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
-                    for (size_t c = 0; c < hidden; ++c) wrow[c] = fp16_bits_to_f32(p[c]);
-                } else if (hdr.gu_type == 30) {
-                    const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
-                    for (size_t c = 0; c < hidden; ++c) {
-                        uint32_t u = static_cast<uint32_t>(p[c]) << 16;
-                        std::memcpy(&wrow[c], &u, 4);
-                    }
-                } else {
-                    strata::quant::dequant_row(qt, src, wrow.data(), static_cast<int64_t>(hidden));
-                }
+                (void)g.decoder.decode(src, wrow.data());
             };
             if (interleaved) {
                 for (size_t r = 0; r < 2 * inter; ++r) {
@@ -411,19 +417,14 @@ void eval_inkling2_expert_batch(
             std::memcpy(&hdr, body, sizeof(hdr));
             w2_base = body + dn_offset;
         }
-        int be = 0, bb = 0;
-        strata::block_geometry(hdr.dn_type, be, bb);
-        const size_t row_b = (be > 0) ? (inter / static_cast<size_t>(be)) * static_cast<size_t>(bb) : 0;
+        const GgufDot g = gguf_dot_for(hdr.dn_type, inter);
+        if (!g.row_b) return;
+        const size_t row_b = g.row_b, act_rb = g.act_rb;
+        const auto* dk = g.dk;
+        const auto* dk4 = g.dk4;
+        const auto* ak = g.ak;
 
-        const auto qt = static_cast<strata::quant::Type>(hdr.dn_type);
-        const auto* ti = strata::quant::type_info(qt);
-        const auto arith = strata::quant::default_arith();
-        const auto* dk = (ti && ti->has_dot) ? strata::quant::dot_kernel(qt, arith) : nullptr;
-        const auto* dk4 = (ti && ti->has_dot) ? strata::quant::dot_x4_kernel(qt, arith) : nullptr;
-        const auto* ak = (dk && ti && ti->act != qt) ? strata::quant::act_kernel(ti->act, arith) : nullptr;
-        const size_t act_rb = ak ? strata::quant::row_bytes(static_cast<int>(ti->act), static_cast<int64_t>(inter)) : 0;
-
-        if (dk && ak && act_rb > 0 && row_b > 0) {
+        if (g.ok) {
             std::vector<uint8_t> qa(m * act_rb);
             for (size_t t = 0; t < m; ++t) {
                 ak->fn(act.data() + t * inter, qa.data() + t * act_rb, static_cast<int64_t>(inter));
@@ -455,20 +456,7 @@ void eval_inkling2_expert_batch(
             std::vector<float> wrow(inter);
             for (size_t r = 0; r < hidden; ++r) {
                 const uint8_t* src = w2_base + r * row_b;
-                if (hdr.dn_type == 0) {
-                    std::memcpy(wrow.data(), src, inter * 4);
-                } else if (hdr.dn_type == 1) {
-                    const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
-                    for (size_t c = 0; c < inter; ++c) wrow[c] = fp16_bits_to_f32(p[c]);
-                } else if (hdr.dn_type == 30) {
-                    const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
-                    for (size_t c = 0; c < inter; ++c) {
-                        uint32_t u = static_cast<uint32_t>(p[c]) << 16;
-                        std::memcpy(&wrow[c], &u, 4);
-                    }
-                } else {
-                    strata::quant::dequant_row(qt, src, wrow.data(), static_cast<int64_t>(inter));
-                }
+                (void)g.decoder.decode(src, wrow.data());
                 for (size_t t = 0; t < m; ++t) {
                     y_out[t * hidden + r] = dot_f32(wrow.data(), act.data() + t * inter, inter) * hdr.dn_scale;
                 }
@@ -530,53 +518,6 @@ void eval_inkling2_expert_batch(
     }
 }
 
-namespace {
-
-// The GGUF_RAW kernels eval_inkling2_expert_batch picks for one tensor type (quantized dot with an activation quantizer).
-struct GgufDot {
-    const strata::quant::DotKernel* dk = nullptr;
-    const strata::quant::DotX4Kernel* dk4 = nullptr;
-    const strata::quant::ActKernel* ak = nullptr;
-    size_t row_b = 0, act_rb = 0;
-    bool ok = false;
-};
-
-GgufDot gguf_dot_for(uint32_t type, size_t cols) noexcept {
-    GgufDot g;
-    int be = 0, bb = 0;
-    strata::block_geometry(type, be, bb);
-    g.row_b = (be > 0) ? (cols / static_cast<size_t>(be)) * static_cast<size_t>(bb) : 0;
-    const auto qt = static_cast<strata::quant::Type>(type);
-    const auto* ti = strata::quant::type_info(qt);
-    const auto arith = strata::quant::default_arith();
-    g.dk = (ti && ti->has_dot) ? strata::quant::dot_kernel(qt, arith) : nullptr;
-    g.dk4 = (ti && ti->has_dot) ? strata::quant::dot_x4_kernel(qt, arith) : nullptr;
-    g.ak = (g.dk && ti && ti->act != qt) ? strata::quant::act_kernel(ti->act, arith) : nullptr;
-    g.act_rb = g.ak ? strata::quant::row_bytes(static_cast<int>(ti->act), static_cast<int64_t>(cols)) : 0;
-    g.ok = g.dk && g.ak && g.act_rb > 0 && g.row_b > 0;
-    return g;
-}
-
-// One weight row -> floats, as the dequantize fallback of eval_inkling2_expert_batch does it.
-void gguf_deq_row(uint32_t type, const uint8_t* src, float* wrow, size_t n) noexcept {
-    if (type == 0) {
-        std::memcpy(wrow, src, n * 4);
-    } else if (type == 1) {
-        const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
-        for (size_t c = 0; c < n; ++c) wrow[c] = fp16_bits_to_f32(p[c]);
-    } else if (type == 30) {
-        const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
-        for (size_t c = 0; c < n; ++c) {
-            uint32_t u = static_cast<uint32_t>(p[c]) << 16;
-            std::memcpy(&wrow[c], &u, 4);
-        }
-    } else {
-        strata::quant::dequant_row(static_cast<strata::quant::Type>(type), src, wrow, static_cast<int64_t>(n));
-    }
-}
-
-}  // namespace
-
 bool expert_m1_splittable(SkCode gu_code, SkCode dn_code, const uint8_t* body, size_t hidden, size_t inter) noexcept {
     if (gu_code != SkCode::GGUF_RAW && dn_code != SkCode::GGUF_RAW) return true;
     if (gu_code != dn_code || !body) return false;
@@ -602,20 +543,21 @@ void expert_m1_gu_rows(const uint8_t* body, SkCode gu_code, const float* x_in, s
             w_base = body + sizeof(GgufExpertHeader);
         }
         const GgufDot g = gguf_dot_for(hdr.gu_type, hidden);
+        if (!g.row_b) return;
         const uint8_t* up_base = (view && view->up) ? view->up : w_base + inter * g.row_b;
         if (!g.ok) {   // dequantize fallback (Q8_0 ...): one decoded row at a time, dot in float
             static thread_local std::vector<float> wrow;
             wrow.resize(hidden);
             if ((hdr.flags & 1u) != 0) {
                 for (size_t r = r0; r < r1; ++r) {
-                    gguf_deq_row(hdr.gu_type, w_base + r * g.row_b, wrow.data(), hidden);
+                    (void)g.decoder.decode(w_base + r * g.row_b, wrow.data());
                     gu[r] = dot_f32(wrow.data(), x_in, hidden) * (((r & 1u) == 0) ? hdr.gate_scale : hdr.up_scale);
                 }
             } else {
                 for (size_t j = r0 / 2; j < r1 / 2; ++j) {
-                    gguf_deq_row(hdr.gu_type, w_base + j * g.row_b, wrow.data(), hidden);
+                    (void)g.decoder.decode(w_base + j * g.row_b, wrow.data());
                     gu[2 * j + 0] = dot_f32(wrow.data(), x_in, hidden) * hdr.gate_scale;
-                    gguf_deq_row(hdr.gu_type, up_base + j * g.row_b, wrow.data(), hidden);
+                    (void)g.decoder.decode(up_base + j * g.row_b, wrow.data());
                     gu[2 * j + 1] = dot_f32(wrow.data(), x_in, hidden) * hdr.up_scale;
                 }
             }
@@ -714,11 +656,12 @@ void expert_m1_dn_rows(const uint8_t* body, SkCode dn_code, uint32_t dn_offset, 
             w2_base = body + dn_offset;
         }
         const GgufDot g = gguf_dot_for(hdr.dn_type, inter);
+        if (!g.row_b) return;
         if (!g.ok) {
             static thread_local std::vector<float> wrow;
             wrow.resize(inter);
             for (size_t r = r0; r < r1; ++r) {
-                gguf_deq_row(hdr.dn_type, w2_base + r * g.row_b, wrow.data(), inter);
+                (void)g.decoder.decode(w2_base + r * g.row_b, wrow.data());
                 y[r] = dot_f32(wrow.data(), act, inter) * hdr.dn_scale;
             }
             return;

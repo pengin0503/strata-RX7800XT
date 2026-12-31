@@ -170,3 +170,27 @@ python3 tools/kfd_quick_search.py --binary build-kfd-native-hsaco/strata-glimmer
 長文という名前だけで実際に特定のトークン数があるとはみなさない。
 モデルが処理したPrefill/Decodeトークン数と正しい出力を各レポートで確認し、
 長文のEOSが早すぎてdecode観測がなければ倍率は認定しない。
+
+#### Several independent runtime flags against one fresh baseline
+
+`kfd_quick_search.py --flags FLAG_A,FLAG_B,... --gpu2 cuda --ffn-split-nv 22`
+uses the same explicit model/draft/binary/HSACO/ctx/prompt options as the placement
+search, but fixes placement and changes exactly one listed runtime flag per
+candidate. `--plan` reports the model-load upper bound before board work.
+For N flags and R rounds the upper bound is (N+1)R loads, instead of 2NR;
+each round has its own fresh all-OFF baseline. An OFF receipt with zero or
+unobserved eligible work removes that flag from this screen before a candidate
+model load is attempted. Other already-qualified environment options remain
+fixed, and receipt instrumentation is identical across all arms. An ON no-op
+without a receipt cannot acquire a speed ratio. Genuine quality, timing or
+safety failures stop the search.
+
+Example flags are `STRATA_GLIMMER_DF2_SORTED_MERGE`, `STRATA_KFD_PF_CU_TAIL`,
+`STRATA_CUDA_SM86_FUSE_Q45_M1`, `STRATA_CUDA_SM86_CP_ASYNC_MT1`, and
+`STRATA_CUDA_SM86_FUSE_Q6_GU`, and `STRATA_CUDA_SM86_ROW_SCALE_NATIVE` (with its matching R7 producer binary). Select only the flags relevant to the current
+GPU placement. PF candidates need PF128+ and an actual long prompt;
+the CUDA candidates need a matching real kernel shape/quantization. The
+underlying reports preserve per-flag completed-operation receipts, actual
+short/long token counts and output hashes. Candidate order alternates by round,
+but the shared baseline is always first: this is a screening optimization, not
+an independent ABBA qualification, and it never promotes or combines flags.

@@ -1097,7 +1097,7 @@ public:
         { uint32_t t1 = dp_mark(); dp_rec("sel_walk", dp_cur, t1); df2_prof_t1_ = t1; }
         ib_draft_.finalize();
         const char* receipt_flag = std::getenv("STRATA_BENCH_FLAG_RECEIPT");
-        sorted_receipt_ = receipt_flag && std::strcmp(receipt_flag, "STRATA_GLIMMER_DF2_SORTED_MERGE") == 0;
+        sorted_receipt_ = receipt_flag && (std::strcmp(receipt_flag, "STRATA_GLIMMER_DF2_SORTED_MERGE") == 0 || std::strcmp(receipt_flag, "all") == 0);
         sorted_receipt_selected_ = sorted_merge;
         sorted_receipt_neural_ = 0;
 

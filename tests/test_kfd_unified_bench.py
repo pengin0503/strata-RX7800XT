@@ -357,6 +357,35 @@ class BenchmarkCommandTest(unittest.TestCase):
                 rc = exc.code
         return rc, stdout.getvalue(), stderr.getvalue()
 
+    def test_multi_observation_baseline_missing_opportunity_does_not_fail_other_flags(self):
+        sorted_name="STRATA_GLIMMER_DF2_SORTED_MERGE"
+        pf_name="STRATA_KFD_PF_CU_TAIL"
+        names=sorted_name+","+pf_name
+        exe=self.root/"test-runner"
+        source=exe.read_text().replace("'decode_tok': 4,","'rounds': 2, 'decode_tok': 4,")
+        exe.write_text(source+f"\nimport os\nassert os.getenv('STRATA_BENCH_FLAG_RECEIPT')=='all'\n"
+                       f"v=14 if os.getenv({sorted_name!r})=='1' else 0\n"
+                       f"print('[STRATA FLAG] {sorted_name} selected='+str(v)+' neural=14')\n")
+        a,b=self.root/"base-multi.json",self.root/"cand-multi.json"
+        with patch.dict(bench.os.environ,{sorted_name:"0",pf_name:"0"}):
+            rc,_,err=self.run_benchmark(a,"--screen","--observe-flags",names)
+            self.assertEqual(rc,0,err)
+            doc=json.loads(a.read_text())
+            self.assertIsNone(doc["active_trial"])
+            self.assertFalse(doc["flag_trials"][pf_name]["observed_processes"])
+            self.assertNotIn("flag_adoption_ok",doc["gates"])
+        with patch.dict(bench.os.environ,{sorted_name:"1",pf_name:"0"}):
+            rc,_,err=self.run_benchmark(b,"--screen","--observe-flags",names,"--baseline-json",str(a))
+            self.assertEqual(rc,0,err)
+            doc=json.loads(b.read_text())
+            self.assertEqual(doc["active_trial"],sorted_name)
+            self.assertTrue(doc["gates"]["flag_adoption_ok"])
+        with patch.dict(bench.os.environ,{sorted_name:"1",pf_name:"1"}), \
+             patch.object(bench,"run_with_telemetry",side_effect=AssertionError("multiple ONs must not launch")):
+            rc,_,err=self.run_benchmark(b,"--screen","--observe-flags",names)
+            self.assertEqual(rc,2)
+            self.assertIn("at most one",err)
+
     def test_observe_sorted_flag_records_completed_receipt_not_env_alone(self):
         name="STRATA_GLIMMER_DF2_SORTED_MERGE"
         exe=self.root/"test-runner"

@@ -6,10 +6,28 @@ import re
 
 SORTED="STRATA_GLIMMER_DF2_SORTED_MERGE"
 PF_TAIL="STRATA_KFD_PF_CU_TAIL"
-COUNTER_FLAGS=("STRATA_CUDA_SM86_FUSE_Q45_M1","STRATA_CUDA_SM86_CP_ASYNC_MT1","STRATA_CUDA_SM86_FUSE_Q6_GU")
+COUNTER_FLAGS=("STRATA_CUDA_SM86_FUSE_Q45_M1","STRATA_CUDA_SM86_CP_ASYNC_MT1","STRATA_CUDA_SM86_FUSE_Q6_GU","STRATA_CUDA_SM86_ROW_SCALE_NATIVE","STRATA_CUDA_SM86_DUAL_SHAPE_GRAPH","STRATA_CUDA_SM86_TAIL48")
 FLAGS=(SORTED,PF_TAIL,*COUNTER_FLAGS)
 OBSERVABLE_FLAGS=FLAGS  # CUDA completion receipts supplied by the paired R6 engine patch
 DIGEST=re.compile(r"[a-f0-9]{64}")
+
+
+def parse_observed_flags(value):
+    flags=value.split(",")
+    if len(flags)!=len(set(flags)) or any(f not in OBSERVABLE_FLAGS for f in flags):
+        raise ValueError("use distinct supported runtime receipt flag names")
+    return flags
+
+
+def recorded_trial(report,name):
+    """Legacy single trial or one explicitly observed member of a shared run."""
+    if "flag_trials" in report:
+        rows=report.get("flag_trials") or {}
+        names=report.get("observed_flags")
+        if not isinstance(names,list) or len(set(names))!=len(names) or set(names)!=set(rows):
+            return {}
+        return rows.get(name) or {}
+    return report.get("flag_trial") or {}
 
 
 def request_info(name,env):
@@ -71,7 +89,7 @@ def evaluate(base,cand,name,compare,suites):
         neural_counts=[]
         eligible_counts=[]
         for side, rep, requested in (("baseline",base,0),("candidate",cand,1)):
-            trial=rep.get("flag_trial") or {}
+            trial=recorded_trial(rep,name)
             need(trial.get("name")==name and type(trial.get("requested")) is int
                  and trial["requested"]==requested,f"{side}: flag request missing or wrong")
             rest=trial.get("other_env_sha256")
@@ -118,7 +136,7 @@ def evaluate(base,cand,name,compare,suites):
         if name!=SORTED: need(eligible_counts[0]==eligible_counts[1],"completed eligible operation count changed")
         need(envs[0]==envs[1],"other environment changed")
         need(originals[0]!=originals[1],"full environment did not change")
-        for key in ("scope","gpu2","ffn_split_nv","gpu2_plans","gpu2_graph_disabled","dflash2",
+        for key in ("observed_flags","scope","gpu2","ffn_split_nv","gpu2_plans","gpu2_graph_disabled","dflash2",
                     "variant","kv_2bit","batch_kv","wmma_tail","max_vram_mib"):
             need(base.get(key)==cand.get(key),f"different {key}")
         for suite in suites:

@@ -5,6 +5,11 @@
 #else
 #include "../../include/strata/common/owned_string_map.hpp"
 #endif
+#if __has_include("strata/quant/gguf_wire_layout.hpp")
+#include "strata/quant/gguf_wire_layout.hpp"
+#else
+#include "../../include/strata/quant/gguf_wire_layout.hpp"
+#endif
 #include "nemochonk_config.hpp"
 #if __has_include("strata/common/checked_io.hpp")
 #include "strata/common/checked_io.hpp"
@@ -33,52 +38,34 @@ namespace strata::nemochonk {
 
 // GGUF stores whole blocks per row. File type labels such as Q4_K_M and
 // rounded bits-per-weight estimates used in residency plans are not wire types.
-struct GgmlBlockLayout {
-  uint32_t id;
-  const char* name;
-  uint32_t elements;
-  uint32_t bytes;
-};
-
-inline constexpr GgmlBlockLayout kGgmlBlockLayouts[] = {
-    {0, "F32", 1, 4},         {1, "F16", 1, 2},         {2, "Q4_0", 32, 18},
-    {3, "Q4_1", 32, 20},      {6, "Q5_0", 32, 22},      {7, "Q5_1", 32, 24},
-    {8, "Q8_0", 32, 34},      {9, "Q8_1", 32, 36},      {10, "Q2_K", 256, 84},
-    {11, "Q3_K", 256, 110},   {12, "Q4_K", 256, 144},   {13, "Q5_K", 256, 176},
-    {14, "Q6_K", 256, 210},   {15, "Q8_K", 256, 292},   {16, "IQ2_XXS", 256, 66},
-    {17, "IQ2_XS", 256, 74},  {18, "IQ3_XXS", 256, 98}, {19, "IQ1_S", 256, 50},
-    {20, "IQ4_NL", 32, 18},   {21, "IQ3_S", 256, 110},  {22, "IQ2_S", 256, 82},
-    {23, "IQ4_XS", 256, 136}, {24, "I8", 1, 1},         {25, "I16", 1, 2},
-    {26, "I32", 1, 4},        {27, "I64", 1, 8},        {28, "F64", 1, 8},
-    {29, "IQ1_M", 256, 56},   {30, "BF16", 1, 2},       {39, "MXFP4", 32, 17},
-    {40, "NVFP4", 64, 36},     {41, "Q1_0", 128, 18},       {42, "Q2_0", 64, 18},
-};
+using GgmlBlockLayout = strata::quant::GgufWireLayout;
+// Nemo's existing metadata/legacy registry role. Extending this mask is
+// independent of adding physical geometry and never adds a compute kernel.
+inline constexpr bool nemo_wire_geometry_admitted(uint32_t id) noexcept {
+  return (id <= 30 && id != 4 && id != 5) || (id >= 39 && id <= 42);
+}
+inline constexpr auto kGgmlBlockLayouts = [] {
+  constexpr size_t count = [] {
+    size_t n = 0;
+    for (const auto& r : strata::quant::kGgufWireLayouts)
+      if (nemo_wire_geometry_admitted(r.id)) ++n;
+    return n;
+  }();
+  std::array<GgmlBlockLayout, count> layouts{};
+  size_t i = 0;
+  for (const auto& r : strata::quant::kGgufWireLayouts)
+    if (nemo_wire_geometry_admitted(r.id)) layouts[i++] = r;
+  return layouts;
+}();
 
 inline constexpr const GgmlBlockLayout* ggml_block_layout(uint32_t id) noexcept {
-  for (const auto& layout : kGgmlBlockLayouts)
-    if (layout.id == id) return &layout;
-  return nullptr;
+  return nemo_wire_geometry_admitted(id) ? strata::quant::gguf_wire_layout(id) : nullptr;
 }
 inline constexpr const GgmlBlockLayout* ggml_block_layout(std::string_view name) noexcept {
-  for (const auto& layout : kGgmlBlockLayouts)
-    if (layout.name == name) return &layout;
-  return nullptr;
+  const auto* r = strata::quant::gguf_wire_layout(name);
+  return r && nemo_wire_geometry_admitted(r->id) ? r : nullptr;
 }
-
-// Physical fixed-block bytes are a different contract from nominal bpw or
-// executable-kernel support. row_width==0 is a flat packed wire (tail block
-// allowed); nonzero row_width is GGUF where every row must own full blocks.
-inline std::optional<uint64_t> fixed_block_wire_bytes(uint32_t block_elements, uint32_t block_bytes,
-                                                       uint64_t elements,
-                                                       uint64_t row_width = 0) noexcept {
-  if (!block_elements || !block_bytes) return std::nullopt;
-  if (row_width && (!elements || elements % row_width != 0 || row_width % block_elements != 0))
-    return std::nullopt;
-  const uint64_t blocks = elements / block_elements + (elements % block_elements != 0);
-  uint64_t bytes = 0;
-  if (!strata::common::checked_mul_u64(blocks, block_bytes, bytes)) return std::nullopt;
-  return bytes;
-}
+using strata::quant::fixed_block_wire_bytes;
 
 inline std::optional<uint64_t> ggml_tensor_bytes(uint32_t type_id, uint64_t row_width,
                                                  uint64_t num_elements) noexcept {

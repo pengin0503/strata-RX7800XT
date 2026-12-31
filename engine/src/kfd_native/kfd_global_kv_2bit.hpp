@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <optional>
 
 namespace strata::kfd::kv2bit {
 
@@ -350,6 +351,29 @@ static_assert(sizeof(Gqa16Global2BitArgs) == 112);
 
 // Pass 1: Cooperative 8-wave Block-Wise Softmax Split-K over Cold RotG4:k5v4 only.
 // Grid: (2, ceil(rows / 2), num_splits), Block: (256, 1, 1), LDS: 8192 B (0 bank conflict).
+// Prepared queries live in the dead F32 attention output until P1 finishes;
+// P2 is the next writer and still receives the original unrotated query.
+// This contract is specific to the existing 32Q/2KV/D128 RotG4 split route,
+// not a new model or codec admission.
+struct PreparedRotG4QPlan { uint32_t heads, rows; uint64_t bytes; };
+[[nodiscard]] constexpr std::optional<PreparedRotG4QPlan> prepared_rotg4_q_plan(
+    bool ready,uint32_t qheads,uint32_t kvheads,uint32_t dim,
+    uint32_t rows,uint32_t splits,uint64_t q,uint64_t q_cap,
+    uint64_t out,uint64_t out_cap) noexcept {
+    if(!ready||qheads!=32||kvheads!=2||dim!=128||!rows||rows>16||
+       (splits!=16&&splits!=32)||uint64_t(rows)*qheads*splits>8192||
+       !q||!out||(q&3u)||(out&3u))return {};
+    const uint64_t bytes=uint64_t(rows)*qheads*dim*sizeof(float);
+    if(bytes>q_cap||bytes>out_cap||bytes>UINT64_MAX-q||bytes>UINT64_MAX-out||
+       !(q+bytes<=out||out+bytes<=q))return {};
+    return PreparedRotG4QPlan{qheads,rows,bytes};
+}
+struct alignas(8) PrepareRotG4QArgs {
+    uint64_t q,prepared,base_pos,masks;
+    float attn_scale;
+    uint32_t rows;
+};
+static_assert(sizeof(PrepareRotG4QArgs)==40);
 struct alignas(8) Gqa16GlobalRotG4SplitP1Args {
     uint64_t q_in;
     uint64_t k_cold_q;
@@ -370,6 +394,16 @@ static_assert(offsetof(Gqa16GlobalRotG4SplitP1Args, attn_scale) == 64);
 static_assert(offsetof(Gqa16GlobalRotG4SplitP1Args, num_splits) == 72);
 static_assert(sizeof(Gqa16GlobalRotG4SplitP1Args) == 80);
 
+// Tree verification rows share the same committed hot prefix. Only the
+// per-row suffix ancestry differs. Pairing even rows avoids a padded query.
+struct RotG4TreePairPlan { uint32_t grid_x,grid_y; };
+[[nodiscard]] constexpr std::optional<RotG4TreePairPlan> rotg4_tree_pair_plan(
+    bool ready,uint32_t qheads,uint32_t kvheads,uint32_t dim,uint32_t rows,
+    uint64_t masks,uint64_t tree_k,uint64_t tree_v) noexcept {
+    if(!ready||qheads!=32||kvheads!=2||dim!=128||rows!=16||
+       !masks||(masks&1u)||!tree_k||!tree_v||((tree_k|tree_v)&7u))return {};
+    return RotG4TreePairPlan{8,8};
+}
 // Pass 2: Deterministic ascending Split-K merge in rotated space + single inverse WHT-128
 // + Sink-64 + Recent-2048 + Tree suffix (Q_GRP=4, 0 B LDS). Grid: (8, rows, 1), Block: (32, 1, 1).
 struct alignas(8) Gqa16GlobalRotG4SplitP2Args {

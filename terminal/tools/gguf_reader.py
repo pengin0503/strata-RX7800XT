@@ -16,7 +16,9 @@ if sys.platform == "win32":
 
 import dataclasses
 import io
+import math
 import os
+import stat
 import pathlib
 import struct
 from typing import Any, Callable
@@ -80,6 +82,37 @@ GGUF_FILE_TYPE_LABELS: dict[int, str] = {
 }
 
 
+# Shared bounded structural inspection policy. These limits do not admit any
+# native kernel or model architecture; keep a separate native capability gate.
+GGUF_LIMITS = {
+    "MAX_HEADER_BYTES": 256 * 1024 * 1024,
+    "MAX_METADATA_KEYS": 100_000,
+    "MAX_STRING_BYTES": 8 * 1024 * 1024,
+    "MAX_ARRAY_ITEMS": 2_000_000,
+    "MAX_TENSORS": 2_000_000,
+    "MAX_TENSOR_DIMS": 8,
+    "MAX_ALIGNMENT": 4096,
+}
+WIRE_GEOMETRY_BY_ID = {i:(name,*BLOCK_GEOMETRY[name]) for i,name in GGML_TYPES.items() if name in BLOCK_GEOMETRY}
+
+
+def wire_layout(type_id: int):
+    """Exact physical wire contract; the display name cannot override its ID."""
+    return WIRE_GEOMETRY_BY_ID.get(type_id)
+
+
+def open_regular(path):
+    """A malformed local selection must not block on a FIFO/device."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("GGUF source must be a regular file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 @dataclasses.dataclass
 class TensorInfo:
     name: str
@@ -90,20 +123,16 @@ class TensorInfo:
 
     @property
     def elements(self) -> int:
-        n = 1
-        for d in self.shape:
-            n *= d
-        return n
+        return math.prod(self.shape)
 
     def expected_bytes(self) -> int | None:
-        geom = BLOCK_GEOMETRY.get(self.type_name)
-        if geom is None:
+        layout = wire_layout(self.type_id)
+        if layout is None:
             return None
-        block_elems, block_bytes = geom
+        _, block_elems, block_bytes = layout
         if not self.shape or any(d <= 0 for d in self.shape) or self.shape[0] % block_elems:
             return None
-        if self.elements % block_elems:
-            return None
+        # First-axis divisibility implies total divisibility for positive dims.
         return self.elements // block_elems * block_bytes
 
 
@@ -123,19 +152,18 @@ class GGUFFile:
         self.tensors: list[TensorInfo] = []
         self.version = 0
         self.alignment = 32
-        with self.path.open("rb") as fh:
-            opened = os.fstat(fh.fileno())
-            self._size = opened.st_size
-            self._source_stamp = self._stamp(opened)
-            self._pos = 0
-            try:
+        try:
+            with open_regular(self.path) as fh:
+                opened = os.fstat(fh.fileno())
+                self._size = opened.st_size
+                self._source_stamp = self._stamp(opened)
+                self._pos = 0
                 self._parse(fh, keep_metadata)
-                if keep_metadata is not None:
-                    closed = os.fstat(fh.fileno())
-                    if self._stamp(closed) != self._source_stamp:
-                        raise ValueError("GGUF changed while parsing its projected header")
-            except (ValueError, EOFError) as e:
-                raise ValueError(f"{self.path.name}: {e}") from None
+                if (self._stamp(os.fstat(fh.fileno())) != self._source_stamp or
+                        self._stamp(self.path.stat()) != self._source_stamp):
+                    raise ValueError("GGUF changed while parsing its header")
+        except (ValueError, EOFError) as e:
+            raise ValueError(f"{self.path.name}: {e}") from None
         self.data_start = self._data_start
 
     @classmethod
@@ -144,13 +172,13 @@ class GGUFFile:
         if not keys or not 24 <= budget <= 65536:
             return {}
         try:
-            with pathlib.Path(path).open("rb") as source:
+            with open_regular(pathlib.Path(path)) as source:
                 prefix = source.read(budget)
             with io.BytesIO(prefix) as fh:
                 reader = cls.__new__(cls)
                 reader._size, reader._pos = len(prefix), 0
                 magic, version, _, count = reader._unpack(fh, "<IIQQ")
-                if magic != GGUF_MAGIC or version != 3:
+                if magic != GGUF_MAGIC or version not in (2, 3) or count > GGUF_LIMITS["MAX_METADATA_KEYS"]:
                     return {}
                 found: dict[str, Any] = {}
                 for _ in range(count):
@@ -163,15 +191,15 @@ class GGUFFile:
                             return found
                     else:
                         GGUFFile._value(reader, fh, False)
-        except (OSError, ValueError):
+        except (OSError, ValueError, EOFError):
             pass
         return {}
 
     # ------------------------------------------------------------------ internals
     def _read(self, fh, n: int) -> bytes:
-        left = self._size - self._pos
+        left = min(self._size, GGUF_LIMITS["MAX_HEADER_BYTES"]) - self._pos
         if n < 0 or n > left:
-            raise ValueError(f"header ends early: {n:,} bytes needed at offset {self._pos:,}, {left:,} left")
+            raise ValueError(f"header ends early or exceeds bound: {n:,} bytes needed at offset {self._pos:,}, {left:,} left")
         raw = fh.read(n)
         self._pos += len(raw)
         if len(raw) != n:
@@ -182,8 +210,9 @@ class GGUFFile:
         return struct.unpack(fmt, self._read(fh, struct.calcsize(fmt)))
 
     def _count(self, fh, count: int, min_bytes: int, what: str) -> int:
-        if count * min_bytes > self._size - self._pos:
-            raise ValueError(f"{count:,} {what} cannot fit in the {self._size - self._pos:,} bytes left")
+        left = min(self._size, GGUF_LIMITS["MAX_HEADER_BYTES"]) - self._pos
+        if count < 0 or count * min_bytes > left:
+            raise ValueError(f"{count:,} {what} cannot fit in the {left:,} bytes left within the header bound")
         return count
 
     def _skip(self, fh, n: int) -> None:
@@ -197,10 +226,16 @@ class GGUFFile:
         if magic != GGUF_MAGIC:
             raise ValueError(f"not a GGUF file (magic {magic:#x})")
         self.version, n_tensors, n_kv = self._unpack(fh, "<IQQ")
-        if self.version != 3:
-            raise ValueError(f"GGUF v{self.version}, this reader handles v3")
-        for _ in range(self._count(fh, n_kv, 12, "metadata entries")):      # key length (8) + value type (4)
-            key = self._str(fh)
+        if self.version not in (2,3):
+            raise ValueError(f"GGUF v{self.version}, this reader handles v2/v3")
+        if n_kv > GGUF_LIMITS["MAX_METADATA_KEYS"] or n_tensors > GGUF_LIMITS["MAX_TENSORS"]:
+            raise ValueError("GGUF tensor or metadata count exceeds the inspection limit")
+        seen_keys = set()
+        for _ in range(self._count(fh, n_kv, 12, "metadata entries")):
+            key = self._str(fh, limit=65535, errors="strict")
+            if not key or key in seen_keys:
+                raise ValueError("duplicate or empty GGUF metadata key")
+            seen_keys.add(key)
             keep = keep_metadata is None or key == "general.alignment" or keep_metadata(key)
             if keep:
                 # Retain the legacy _value(fh) override hook used by GGUF
@@ -209,23 +244,27 @@ class GGUFFile:
             else:
                 GGUFFile._value(self, fh, False)
         for _ in range(self._count(fh, n_tensors, 24, "tensors")):           # name length, n_dims, type, offset
-            name = self._str(fh)
+            name = self._str(fh, limit=1024, errors="strict")
             (n_dims,) = self._unpack(fh, "<I")
-            shape = list(self._unpack(fh, f"<{self._count(fh, n_dims, 8, 'dimensions')}Q"))
+            if not 1 <= n_dims <= GGUF_LIMITS["MAX_TENSOR_DIMS"]:
+                raise ValueError("GGUF tensor dimension count is invalid")
+            shape = list(self._unpack(fh, f"<{n_dims}Q"))
             type_id, offset = self._unpack(fh, "<IQ")
             self.tensors.append(TensorInfo(name, shape, type_id,
                                            GGML_TYPES.get(type_id, f"type{type_id}"), offset))
         align = self.metadata.get("general.alignment")
         if align is not None:
-            if type(align) is not int or align <= 0 or align % 8:
-                raise ValueError("general.alignment must be a positive multiple of 8")
+            if type(align) is not int or not 8 <= align <= GGUF_LIMITS["MAX_ALIGNMENT"] or align % 8:
+                raise ValueError("general.alignment must be a bounded positive multiple of 8")
             self.alignment = align
         pos = self._pos
         self._data_start = (pos + self.alignment - 1) // self.alignment * self.alignment
 
-    def _str(self, fh) -> str:
+    def _str(self, fh, *, limit=None, errors="replace") -> str:
         (n,) = self._unpack(fh, "<Q")
-        return self._read(fh, n).decode("utf-8", "replace")
+        if n > (GGUF_LIMITS["MAX_STRING_BYTES"] if limit is None else limit):
+            raise ValueError("GGUF string exceeds bounded inspection limit")
+        return self._read(fh, n).decode("utf-8", errors)
 
     def _meta_type(self, t: int) -> tuple[str, int | None]:
         if t not in GGUF_META:
@@ -252,7 +291,7 @@ class GGUFFile:
                 if rem > 0 and rem > self._size - self._pos:
                     raise EOFError(f"truncated GGUF string array element ({rem} bytes remaining)")
                 if keep:
-                    if n > 8 * 1024 * 1024:
+                    if n > GGUF_LIMITS["MAX_STRING_BYTES"]:
                         raise ValueError(f"GGUF string array element exceeds 8 MiB limit ({n} bytes)")
                     raw = block[pos:end]
                     if rem > 0:
@@ -276,6 +315,8 @@ class GGUFFile:
         if name == "array":
             et, count = self._unpack(fh, "<IQ")
             ename, esize = self._meta_type(et)
+            if count > GGUF_LIMITS["MAX_ARRAY_ITEMS"]:
+                raise ValueError("GGUF metadata array exceeds the inspection limit")
             if ename == "array":
                 raise ValueError("nested metadata arrays are not supported")
             if ename == "string":
@@ -312,7 +353,9 @@ class GGUFFile:
         if not self.tensors:
             return min(self.data_start,self._size),True
         names=set()
-        ranges=[]
+        ordered=True
+        previous_end=0
+        max_end=0
         exact=True
         for t in self.tensors:
             if not t.name or t.name in names:
@@ -322,17 +365,21 @@ class GGUFFile:
                 raise ValueError("GGUF tensor shape or offset is invalid")
             n=t.expected_bytes()
             if n is None:
-                if t.type_name in BLOCK_GEOMETRY:
+                if wire_layout(t.type_id) is not None:
                     raise ValueError("GGUF quantized first-axis row is invalid")
                 n=1
                 exact=False
-            ranges.append((t.offset,t.offset+n))
-        # Normal GGUF tensor order is by offset; Python's stable adaptive sort
-        # is linear on that case and still handles reordered valid directories.
-        ranges.sort()
-        if any(start < end for (_,end),(start,_) in zip(ranges,ranges[1:])):
-            raise ValueError("GGUF tensor byte ranges overlap")
-        return self.data_start+ranges[-1][1],exact
+            if t.offset < previous_end:
+                ordered=False
+            previous_end=t.offset+n
+            max_end=max(max_end,previous_end)
+        # Ordered directories need no span list/sort. Reconstruct ranges only
+        # for actual nonmonotonic/overlap cases; still reject all overlaps.
+        if not ordered:
+            ranges=sorted((t.offset,t.offset+(t.expected_bytes() or 1)) for t in self.tensors)
+            if any(ranges[i+1][0] < ranges[i][1] for i in range(len(ranges)-1)):
+                raise ValueError("GGUF tensor byte ranges overlap")
+        return self.data_start+max_end,exact
 
     # ------------------------------------------------------------------ helpers
     def by_type(self) -> dict[str, int]:

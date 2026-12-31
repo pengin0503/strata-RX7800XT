@@ -1,19 +1,21 @@
-//! Bounded, constant-memory read of GGUF v3 metadata needed for Strata import preview.
+//! Bounded structural read of GGUF v2/v3 metadata needed for Strata import preview.
 //!
 //! Reads tensor directory entries and checks their declared byte ranges without
 //! reading tensor payloads or establishing provenance. Mirrors `strata_control/gguf_preflight.py`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-pub const MAX_HEADER_BYTES: u64 = 64 * 1024 * 1024;
-pub const MAX_METADATA_KEYS: u64 = 4096;
-pub const MAX_STRING_BYTES: u64 = 1024 * 1024;
-pub const MAX_ARRAY_ITEMS: u64 = 500_000;
-pub const MAX_TENSORS: u64 = 100_000;
+pub const MAX_HEADER_BYTES: u64 = 268_435_456;
+pub const MAX_METADATA_KEYS: u64 = 100_000;
+pub const MAX_STRING_BYTES: u64 = 8_388_608;
+pub const MAX_ARRAY_ITEMS: u64 = 2_000_000;
+pub const MAX_TENSORS: u64 = 2_000_000;
+pub const MAX_TENSOR_DIMS: u64 = 8;
+pub const MAX_ALIGNMENT: u64 = 4_096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreflightError {
@@ -298,6 +300,41 @@ impl<R: Read + Seek> BoundedReader<R> {
             .map_err(|_| PreflightError::new("GGUF metadata has invalid UTF-8"))
     }
 
+    fn skip_strings(&mut self, mut count: u64) -> Result<(), PreflightError> {
+        // Every remaining string needs at least eight length bytes. Read no
+        // more than that into a bounded window, process many prefixes per
+        // read, and seek past a body that extends outside that window.
+        let mut window = Vec::with_capacity(65_536);
+        while count > 0 {
+            let tail = window.len();
+            let want = (count.checked_mul(8).ok_or_else(|| PreflightError::new("GGUF array length overflow"))?).min(65_536) as usize;
+            if want < tail {
+                return Err(PreflightError::new("GGUF string array framing is invalid"));
+            }
+            window.resize(want, 0);
+            self.take_exact(&mut window[tail..])?;
+            let mut pos = 0usize;
+            while pos + 8 <= window.len() {
+                let length_bytes = window[pos..pos+8].try_into()
+                    .map_err(|_| PreflightError::new("GGUF string array length is truncated"))?;
+                let size = u64::from_le_bytes(length_bytes);
+                if size > MAX_STRING_BYTES {
+                    return Err(PreflightError::new("GGUF metadata string is too large to inspect"));
+                }
+                pos += 8 + size as usize;
+                count -= 1;
+            }
+            if pos > window.len() {
+                self.skip((pos-window.len()) as u64)?;
+                window.clear();
+            } else {
+                window.copy_within(pos..,0);
+                window.truncate(want-pos);
+            }
+        }
+        Ok(())
+    }
+
     fn skip_or_capture_value(
         &mut self,
         kind: u32,
@@ -315,9 +352,7 @@ impl<R: Read + Seek> BoundedReader<R> {
                     ));
                 }
                 if elem_type == 8 {
-                    for _ in 0..count {
-                        self.string(false)?;
-                    }
+                    self.skip_strings(count)?;
                 } else if let Some(sz) = scalar_bytes(elem_type) {
                     let total = count.checked_mul(sz).ok_or_else(|| {
                         PreflightError::new("GGUF metadata exceeds the bounded inspection limit")
@@ -378,9 +413,29 @@ pub fn real_model_file(path: &Path) -> Result<PathBuf, PreflightError> {
     Ok(target)
 }
 
+#[cfg(unix)]
+fn same_file(a: &fs::Metadata,b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(),a.ino(),a.size(),a.mtime(),a.mtime_nsec(),a.ctime(),a.ctime_nsec()) ==
+    (b.dev(),b.ino(),b.size(),b.mtime(),b.mtime_nsec(),b.ctime(),b.ctime_nsec())
+}
+#[cfg(not(unix))]
+fn same_file(a: &fs::Metadata,b: &fs::Metadata) -> bool {
+    a.len()==b.len() && a.modified().ok()==b.modified().ok() && a.created().ok()==b.created().ok()
+}
+
 pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> {
     let target = real_model_file(path)?;
-    let file = File::open(&target).map_err(|_| PreflightError::new("GGUF metadata could not be read"))?;
+    let mut options=fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os="linux")]
+    {
+        // Linux O_NONBLOCK: a path replaced by a FIFO after the regular-file
+        // precheck cannot hang while opening. The descriptor is checked below.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x800);
+    }
+    let file = options.open(&target).map_err(|_| PreflightError::new("GGUF metadata could not be read"))?;
     let details = file
         .metadata()
         .map_err(|_| PreflightError::new("GGUF metadata could not be read"))?;
@@ -398,8 +453,8 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
     let version = reader.u32()?;
     let tensors = reader.u64()?;
     let keys = reader.u64()?;
-    if version != 3 {
-        return Err(PreflightError::new("Strata metadata preflight requires GGUF v3"));
+    if version != 2 && version != 3 {
+        return Err(PreflightError::new("Strata metadata preflight requires GGUF v2 or v3"));
     }
     if tensors > MAX_TENSORS || keys > MAX_METADATA_KEYS {
         return Err(PreflightError::new(
@@ -417,8 +472,12 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
 
     let mut name_buf: Vec<u8> = Vec::with_capacity(256);
 
+    let mut seen_keys = HashSet::new();
     for _ in 0..keys {
         let key = reader.read_str_into(&mut name_buf, 256, "GGUF metadata key is invalid or too long")?;
+        if key.is_empty() || !seen_keys.insert(key.to_owned()) {
+            return Err(PreflightError::new("GGUF metadata key is empty or duplicated"));
+        }
         let value_type = reader.u32()?;
         let is_capture_str = matches!(
             key,
@@ -470,15 +529,19 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
         return Err(PreflightError::new("GGUF tensor alignment is invalid"));
     }
     let alignment = alignment.unwrap_or(32);
-    if !(1..=4096).contains(&alignment) || (alignment & (alignment - 1)) != 0 {
+    if !(8..=MAX_ALIGNMENT).contains(&alignment) || alignment % 8 != 0 {
         return Err(PreflightError::new("GGUF tensor alignment is invalid"));
     }
 
-    let mut tensor_types: BTreeMap<String, u64> = BTreeMap::new();
-    let mut expert_tensor_types: BTreeMap<String, u64> = BTreeMap::new();
+    // Count by numeric ID during the scan; resolve names once per distinct
+    // encoding, rather than two ordered string map lookups per expert tensor.
+    let mut counts: HashMap<u32,(u64,u64)> = HashMap::new();
+    let mut unknown_geometry=false;
     let mut required_payload_bytes: u64 = 0;
     let mut extents: Vec<(u64, u64)> = Vec::with_capacity((tensors as usize).min(1024));
-    let mut tensor_names = std::collections::HashSet::new();
+    let mut tensor_names = HashSet::new();
+    let mut ordered=true;
+    let mut previous_end=0;
 
     for _ in 0..tensors {
         let name = reader.read_str_into(&mut name_buf, 256, "GGUF tensor name is invalid or too long")?;
@@ -492,7 +555,7 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
         }
         let is_expert = name.contains("_exps") || name.contains(".experts.");
         let dimensions = reader.u32()?;
-        if !(1..=8).contains(&dimensions) {
+        if !(1..=MAX_TENSOR_DIMS).contains(&(dimensions as u64)) {
             return Err(PreflightError::new(
                 "GGUF tensor dimension count is invalid",
             ));
@@ -511,36 +574,32 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
         }
         let type_id = reader.u32()?;
         let offset = reader.u64()?;
-        let (type_name, block_elems, block_bytes) = ggml_type_geometry(type_id)
-            .ok_or_else(|| PreflightError::new("GGUF tensor has an unsupported encoding or shape"))?;
-        if first_dim % block_elems != 0 || elements % block_elems != 0 {
-            return Err(PreflightError::new(
-                "GGUF tensor has an unsupported encoding or shape",
-            ));
-        }
         if offset % alignment != 0 {
             return Err(PreflightError::new("GGUF tensor offset is not aligned"));
         }
-        let byte_len = (elements / block_elems)
-            .checked_mul(block_bytes)
-            .ok_or_else(|| PreflightError::new("GGUF tensor shape is invalid"))?;
+        let byte_len = if let Some((_, block_elems, block_bytes))=ggml_type_geometry(type_id) {
+            if first_dim % block_elems != 0 {
+                return Err(PreflightError::new("GGUF tensor has an unsupported encoding or shape"));
+            }
+            (elements / block_elems).checked_mul(block_bytes)
+                .ok_or_else(|| PreflightError::new("GGUF tensor shape is invalid"))?
+        } else {
+            // Same as Python metadata preflight: unknown wire is visible,
+            // not a validated byte geometry or a native admission. Its start
+            // must still be within the file and not overlap a known extent.
+            unknown_geometry=true;
+            1
+        };
         let needed = offset
             .checked_add(byte_len)
             .ok_or_else(|| PreflightError::new("GGUF tensor shape is invalid"))?;
         required_payload_bytes = required_payload_bytes.max(needed);
+        if offset < previous_end { ordered=false; }
+        previous_end=needed;
         extents.push((offset, needed));
-        if let Some(count) = tensor_types.get_mut(type_name) {
-            *count += 1;
-        } else {
-            tensor_types.insert(type_name.to_string(), 1);
-        }
-        if is_expert {
-            if let Some(count) = expert_tensor_types.get_mut(type_name) {
-                *count += 1;
-            } else {
-                expert_tensor_types.insert(type_name.to_string(), 1);
-            }
-        }
+        let count=counts.entry(type_id).or_insert((0,0));
+        count.0+=1;
+        if is_expert { count.1+=1; }
     }
 
     let data_start = reader
@@ -549,10 +608,12 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
         .map(|v| (v / alignment) * alignment)
         .ok_or_else(|| PreflightError::new("GGUF tensor alignment is invalid"))?;
 
-    extents.sort_unstable();
-    for pair in extents.windows(2) {
-        if pair[1].0 < pair[0].1 {
-            return Err(PreflightError::new("GGUF tensor byte ranges overlap"));
+    if !ordered {
+        extents.sort_unstable();
+        for pair in extents.windows(2) {
+            if pair[1].0 < pair[0].1 {
+                return Err(PreflightError::new("GGUF tensor byte ranges overlap"));
+            }
         }
     }
     if tensors > 0
@@ -564,7 +625,7 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
             "GGUF tensor payload is shorter than its directory requires",
         ));
     }
-    if tensors == 1 {
+    if tensors == 1 && !unknown_geometry {
         let end = data_start.saturating_add(required_payload_bytes);
         if file_size.saturating_sub(end) >= 64 {
             return Err(PreflightError::new(
@@ -573,6 +634,18 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
         }
     }
 
+    let after=reader.stream.get_ref().metadata().map_err(|_|PreflightError::new("GGUF metadata could not be read"))?;
+    let named=fs::metadata(path).map_err(|_|PreflightError::new("GGUF source changed during inspection"))?;
+    if !same_file(&details,&after)||!same_file(&details,&named) {
+        return Err(PreflightError::new("GGUF source changed during inspection"));
+    }
+    let mut tensor_types=BTreeMap::new();
+    let mut expert_tensor_types=BTreeMap::new();
+    for (id,(all,experts)) in counts {
+        let name=ggml_type_geometry(id).map(|r|r.0.to_owned()).unwrap_or_else(||format!("TYPE_{id}"));
+        if experts>0 { expert_tensor_types.insert(name.clone(),experts); }
+        tensor_types.insert(name,all);
+    }
     Ok(PreflightReport {
         architecture,
         projector_type,
@@ -592,6 +665,7 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -700,6 +774,53 @@ mod tests {
             err.message,
             "single-tensor GGUF shard has unexplained trailing bytes"
         );
+    }
+
+    #[test]
+    fn future_wire_is_lower_bound_and_v2_matches_python() {
+        let p=temp_path("future_v2");
+        let mut data=build_gguf(&[("new", &[64], 999, 0)],None,128);
+        data[4..8].copy_from_slice(&2u32.to_le_bytes());
+        fs::write(&p,&data).unwrap();
+        let rep=inspect_metadata(&p).unwrap();
+        assert_eq!(rep.tensor_types.get("TYPE_999"),Some(&1));
+        assert_eq!(rep.payload_bytes_required,1);
+        data.truncate(data.len()-128);
+        fs::write(&p,&data).unwrap();
+        assert!(inspect_metadata(&p).is_err());
+        let _=fs::remove_file(&p);
+    }
+
+    #[test]
+    fn non_power_of_two_alignment_and_duplicate_metadata() {
+        let p=temp_path("alignment24");
+        let mut data=b"GGUF".to_vec();
+        data.extend_from_slice(&3u32.to_le_bytes());
+        data.extend_from_slice(&1u64.to_le_bytes());
+        data.extend_from_slice(&1u64.to_le_bytes());
+        push_str(&mut data,"general.alignment");data.extend_from_slice(&4u32.to_le_bytes());data.extend_from_slice(&24u32.to_le_bytes());
+        push_str(&mut data,"w");data.extend_from_slice(&1u32.to_le_bytes());data.extend_from_slice(&4u64.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());data.extend_from_slice(&0u64.to_le_bytes());
+        let aligned=data.len().div_ceil(24)*24;data.resize(aligned+16,0);
+        fs::write(&p,&data).unwrap();assert_eq!(inspect_metadata(&p).unwrap().payload_bytes_required,16);
+        let mut dup=b"GGUF".to_vec();dup.extend_from_slice(&3u32.to_le_bytes());dup.extend_from_slice(&0u64.to_le_bytes());dup.extend_from_slice(&2u64.to_le_bytes());
+        for _ in 0..2 {push_str(&mut dup,"ignored");dup.extend_from_slice(&4u32.to_le_bytes());dup.extend_from_slice(&0u32.to_le_bytes());}
+        fs::write(&p,&dup).unwrap();assert!(inspect_metadata(&p).unwrap_err().message.contains("duplicated"));
+        let _=fs::remove_file(&p);
+    }
+
+    #[test]
+    fn batched_string_skip_preserves_boundary_and_rejects_truncation() {
+        use std::io::Cursor;
+        for n in [0usize,1,7,8191,8192,131072] {
+            let mut buf=Vec::new();
+            for i in 0..n {let len=if i%101==0 {17} else {i%7};buf.extend_from_slice(&(len as u64).to_le_bytes());buf.resize(buf.len()+len,0xff);}
+            let end=buf.len();buf.extend_from_slice(b"NEXT");
+            let mut reader=BoundedReader::new(Cursor::new(buf.clone()),buf.len() as u64);
+            reader.skip_strings(n as u64).unwrap();assert_eq!(reader.used,end as u64);
+            let mut marker=[0;4];reader.take_exact(&mut marker).unwrap();assert_eq!(&marker,b"NEXT");
+            if n>0 {let mut bad=BoundedReader::new(Cursor::new(buf), (end-1) as u64);assert!(bad.skip_strings(n as u64).is_err());}
+        }
     }
 
     #[test]

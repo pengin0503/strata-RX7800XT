@@ -145,7 +145,44 @@ static void test_completed_projection_receipt() {
  assert(!cut.valid());
 }
 
+static void test_q8_native_projection() {
+    constexpr uint64_t dims[]{6656,4096};
+    assert(!repack_for_row(8,dims,4096,6656));
+    assert(repack_for_row(8,dims,4096,6656,true));
+    assert(!repack_for_row(8,dims,6656,4096,true));
+    for(uint32_t m:{1u,8u,16u,32u,64u}) {
+        auto row=row_projection(8,WeightLayout::Tile16,4096,6656,m,true);
+        assert(row&&row->slot==KernelSlot::Q8&&row->family==RowFamily::Q8Wmma);
+        assert(row->gx==64&&row->gy==(m<=16?1u:(m+31)/32)&&row->threads==128);
+    }
+    constexpr KernelBank<int> bank{1,2,3,4,5,6};
+    constexpr WmmaPrefillBank<int> pf{6,0,0,0};
+    for(uint32_t m:{16u,32u})for(uint32_t sk:{1u,2u,4u}) {
+        auto v=verify_projection(8,WeightLayout::Tile16,InputPrecision::F16,4096,6656,m,sk,bank,true);
+        assert(v&&v->kernel==6&&v->abi==WmmaAbi::Q8F16&&v->gx==64&&v->gy==1&&v->gz==sk);
+        assert(!verify_projection(8,WeightLayout::Tile16,InputPrecision::I8BlockScale,4096,6656,m,sk,bank,true));
+        assert(!verify_projection(8,WeightLayout::Tile16,InputPrecision::F16,4096,6656,m,sk,bank));
+    }
+    for(uint32_t m:{64u,128u,256u,384u,512u}) {
+        auto p=prefill_projection(8,WeightLayout::Tile16,InputPrecision::F16,4096,6656,m,pf,true);
+        assert(p&&p->kernel==6&&p->abi==WmmaAbi::Q8F16&&p->gx==64&&p->gy==m/32);
+        bool scaled=false;
+        assert(emit_wmma_arguments(*p,0x1000,0x2000,0,0,0x3000,[&](const auto& a){
+            if constexpr(std::is_same_v<std::decay_t<decltype(a)>,GemmWmmaQ4kArgs>) {
+                scaled=a.d_w==0x1000&&a.d_x_f16==0x2000&&a.d_y_f32==0x3000&&
+                    a.M==int32_t(m)&&a.N==4096&&a.K==6656&&a.output_mult==1.f&&a.softcap==0.f;
+            }
+            return scaled;
+        }));
+        assert(scaled);
+    }
+    assert(!prefill_projection(8,WeightLayout::Tile16,InputPrecision::F16,4096,6656,64,WmmaPrefillBank<int>{},true));
+    assert(!row_projection(8,WeightLayout::RawGguf,4096,6656,1,true));
+    assert(!row_projection(8,WeightLayout::Tile16,4096,6657,1,true));
+    assert(!row_projection(8,WeightLayout::Tile16,4095,6656,1,true));
+}
 int main() {
+ test_q8_native_projection();
  test_completed_projection_receipt();
  test_external_mmvq_rows();
  test_rdna_cu_tail();

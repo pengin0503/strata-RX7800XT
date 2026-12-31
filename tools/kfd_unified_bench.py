@@ -1401,6 +1401,7 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true", help="Run hardware-free unit self-test and exit")
     ap.add_argument("--compare-ab", nargs=2, metavar=("BASE_JSON", "CAND_JSON"), type=pathlib.Path, default=None,
                     help="Compare two benchmark JSON reports and print Markdown A/B diff")
+    ap.add_argument("--observe-flags", help="Comma-separated receipts for shared-baseline screening; at most one observed flag ON")
     ap.add_argument("--observe-flag", choices=flag_screen.FLAGS,
                     help="Record actual adoption receipt and identity of all other env vars in a single-load run")
     ap.add_argument("--require-flag-speed", choices=flag_screen.FLAGS,
@@ -1454,17 +1455,26 @@ def main() -> int:
     ap.add_argument("--output", type=pathlib.Path, default=None)
     args = ap.parse_args()
 
+    try:
+        observed_flags=(flag_screen.parse_observed_flags(args.observe_flags) if args.observe_flags is not None
+                        else [args.observe_flag] if args.observe_flag else [])
+    except ValueError as exc:
+        ap.error(str(exc))
+    if args.observe_flag and args.observe_flags is not None:
+        ap.error("choose --observe-flag or --observe-flags, not both")
+    if args.observe_flags is not None and not args.screen:
+        ap.error("shared flag observation is screening only; use --screen")
     if args.fail_fast and (args.isolated or args.serve_bench or args.probe_dir):
         ap.error("--fail-fast applies to a single-load batch, not isolated/serve/probe")
     if args.screen and (args.fit_batch_kv or args.isolated or args.serve_bench or args.probe_dir):
         ap.error("--screen requires single-load fixed allocation and no separate quality/serve test")
-    if args.require_flag_speed and (not args.compare_ab or args.require_matched_speed or args.observe_flag):
+    if args.require_flag_speed and (not args.compare_ab or args.require_matched_speed or observed_flags):
         ap.error("--require-flag-speed needs --compare-ab and is separate from placement comparison/observation")
-    if args.observe_flag==flag_screen.PF_TAIL and args.variant in ("prefill1","prefill16","prefill32","prefill64"):
+    if flag_screen.PF_TAIL in observed_flags and args.variant in ("prefill1","prefill16","prefill32","prefill64"):
         ap.error("PF CU tail screening requires a >=128-row prefill variant")
-    if args.observe_flag and args.observe_flag not in flag_screen.OBSERVABLE_FLAGS:
+    if any(f not in flag_screen.OBSERVABLE_FLAGS for f in observed_flags):
         ap.error("this flag has no runtime execution receipt yet; no board time taken")
-    if args.observe_flag and (args.compare_ab or args.isolated or args.serve_bench or args.probe_dir):
+    if observed_flags and (args.compare_ab or args.isolated or args.serve_bench or args.probe_dir):
         ap.error("--observe-flag is supported on a single-load batch only")
     if args.require_matched_speed and not args.compare_ab:
         ap.error("--require-matched-speed needs --compare-ab BASE CAND")
@@ -1539,18 +1549,23 @@ def main() -> int:
     env["STRATA_HIP_SAFE_CAP_MIB"] = env["STRATA_VRAM_CAP_MIB"] = str(args.max_vram_mib)
     env.pop("STRATA_BENCH_FLAG_RECEIPT",None)
     env.pop("STRATA_CUDA_SM86_RECEIPTS",None)
-    flag_trial=None
-    if args.observe_flag:
-        env["STRATA_BENCH_FLAG_RECEIPT"]=args.observe_flag
-        if args.observe_flag in flag_screen.COUNTER_FLAGS:
+    flag_trials={}
+    active_trial=None
+    if observed_flags:
+        env["STRATA_BENCH_FLAG_RECEIPT"]="all" if args.observe_flags is not None else observed_flags[0]
+        if any(f in flag_screen.COUNTER_FLAGS for f in observed_flags):
             env["STRATA_CUDA_SM86_RECEIPTS"]="1"
         try:
-            flag_trial=flag_screen.request_info(args.observe_flag,env)
+            flag_trials={f:flag_screen.request_info(f,env) for f in observed_flags}
         except ValueError as exc:
             ap.error(str(exc))
-        if args.observe_flag==flag_screen.SORTED and args.dflash2=="off":
+        active=[f for f,t in flag_trials.items() if t["requested"]==1]
+        if len(active)>1:
+            ap.error("single-flag comparison allows at most one observed flag ON")
+        active_trial=active[0] if active else None
+        if flag_screen.SORTED in observed_flags and args.dflash2=="off":
             ap.error("sorted merge needs DFlash2 enabled")
-        if args.observe_flag.startswith("STRATA_CUDA_") and args.gpu2=="off":
+        if any(f.startswith("STRATA_CUDA_") for f in observed_flags) and args.gpu2=="off":
             ap.error("selected CUDA flag requires CUDA placement")
     sample_nv = args.gpu2 != "off"
     # Only placement settings may differ for the optional matched comparison.
@@ -1605,18 +1620,19 @@ def main() -> int:
             ap.error("Regenerate the baseline with this benchmark runner to record the workload fingerprint")
         if not workload_match:
             ap.error("Baseline workload differs. Use matching prompts and --include-wrap settings or regenerate the baseline")
-    if flag_trial is not None and baseline is not None:
-        previous=baseline.get("flag_trial") or {}
+    if flag_trials and baseline is not None:
+        previous=flag_screen.recorded_trial(baseline,active_trial)
         prev_hw=baseline.get("placement_context") or {}
-        if (flag_trial["requested"]!=1 or previous.get("name")!=args.observe_flag
-                or previous.get("requested")!=0
-                or previous.get("other_env_sha256")!=flag_trial["other_env_sha256"]
+        if (active_trial is None or previous.get("name")!=active_trial or previous.get("requested")!=0
+                or previous.get("other_env_sha256")!=flag_trials[active_trial]["other_env_sha256"]
+                or not (previous.get("observed_processes") or {}).get("batch")
+                or baseline.get("observed_flags")!=(observed_flags if args.observe_flags is not None else None)
                 or {k:v for k,v in prev_hw.items() if k!="env_sha256"} !=
                    {k:v for k,v in host_context.items() if k!="env_sha256"}
                 or baseline.get("gpu2")!=args.gpu2
                 or baseline.get("ffn_split_nv")!=args.ffn_split_nv
                 or baseline.get("gpu2_graph_disabled",False)!=args.gpu2_no_graph
-                or baseline.get("gates",{}).get("flag_adoption_ok") is not True):
+                or any(v is False for v in baseline.get("gates",{}).values())):
             ap.error("flag baseline does not match requested OFF trial, environment or static placement")
     baseline_hashes = None
     if args.fail_fast and baseline is not None:
@@ -1702,9 +1718,9 @@ def main() -> int:
                 max_vram_mib=args.max_vram_mib,
                 expect_substr_by_id=expect_by_id,
             )
-            if flag_trial is not None:
-                receipt=flag_screen.observe(args.observe_flag,flag_trial["requested"],stdout+"\n"+stderr,all_parsed)
-                flag_trial["observed_processes"]={"batch":receipt} if receipt is not None else {}
+            for name, trial in flag_trials.items():
+                receipt=flag_screen.observe(name,trial["requested"],stdout+"\n"+stderr,all_parsed)
+                trial["observed_processes"]={"batch":receipt} if receipt is not None else {}
             # The native engine emits its first token from prefill; decode_tok is
             # gen_ids.size() - 1 in both JSONL and isolated mode. Do not change
             # decode throughput: this adjustment is for whole-process energy only.
@@ -1835,9 +1851,17 @@ def main() -> int:
     report["scope"] = "short-placement-screen" if args.screen else "standard-benchmark"
     report["release_gate_eligible"] = False  # qualification is separate
     report["zero_swap_at_bounds"] = zero_swap_start and placement.zero_swap_used()
-    if flag_trial is not None:
-        report["flag_trial"] = flag_trial
-        report["gates"]["flag_adoption_ok"] = bool(flag_trial["observed_processes"])
+    if args.observe_flags is not None:
+        report["observed_flags"]=observed_flags
+        report["flag_trials"]=flag_trials
+        report["active_trial"]=active_trial
+        # An all-OFF baseline screens opportunities; unavailable flags are
+        # deliberately not failures of the underlying workload.
+        if active_trial is not None:
+            report["gates"]["flag_adoption_ok"]=bool(flag_trials[active_trial]["observed_processes"])
+    elif args.observe_flag:
+        report["flag_trial"]=flag_trials[args.observe_flag]
+        report["gates"]["flag_adoption_ok"]=bool(flag_trials[args.observe_flag]["observed_processes"])
     report["placement_context"] = host_context
     report["artifact_set_stable"] = (all(fp.still_current(path) for path, fp in artifacts.items())
              and {p.name for p in args.hsaco_dir.glob("*.hsaco")} == set(hashes["hsaco"]))

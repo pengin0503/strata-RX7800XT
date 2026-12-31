@@ -201,54 +201,6 @@ bool pwrite_exact(int fd, const void* buf, size_t n, off_t off) {
     return true;
 }
 
-// MemAvailable and, in a cgroup v2 group with a limit, the room left under it; ~0 when neither can be read
-uint64_t free_ram_room() {
-    uint64_t room = ~uint64_t{0};
-    if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
-        char line[256];
-        while (std::fgets(line, sizeof line, f) != nullptr) {
-            unsigned long long kb = 0;
-            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
-                room = (uint64_t) kb > UINT64_MAX / 1024ull ? UINT64_MAX : (uint64_t) kb * 1024ull;
-                break;
-            }
-        }
-        std::fclose(f);
-    }
-    char cg[512] = {0};
-    if (std::FILE* f = std::fopen("/proc/self/cgroup", "r")) {
-        char line[512];
-        while (std::fgets(line, sizeof line, f) != nullptr) {
-            if (std::strncmp(line, "0::", 3) == 0) {
-                std::snprintf(cg, sizeof cg, "%s", line + 3);
-                break;
-            }
-        }
-        std::fclose(f);
-    }
-    size_t cgl = std::strlen(cg);
-    while (cgl > 0 && (cg[cgl - 1] == '\n' || cg[cgl - 1] == '\r')) cg[--cgl] = '\0';
-    if (cgl > 0) {
-        unsigned long long lim = 0, cur = 0;
-        bool have_lim = false;
-        char path[640];
-        std::snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.max", cg);
-        if (std::FILE* f = std::fopen(path, "r")) {
-            have_lim = std::fscanf(f, "%llu", &lim) == 1;   // ("max" does not parse: no limit)
-            std::fclose(f);
-        }
-        if (have_lim) {
-            std::snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.current", cg);
-            if (std::FILE* f = std::fopen(path, "r")) {
-                if (std::fscanf(f, "%llu", &cur) != 1) cur = 0;
-                std::fclose(f);
-            }
-            room = std::min<uint64_t>(room, lim > cur ? (uint64_t) (lim - cur) : 0);
-        }
-    }
-    return room;
-}
-
 // bytes in free blocks of 2 MiB or more (/proc/buddyinfo, order >= 9): what MADV_HUGEPAGE can get without compaction
 uint64_t free_huge_bytes() {
     uint64_t total = 0;
@@ -466,9 +418,21 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             return nullptr;
         }
         const uint64_t file_bytes = kSharedArenaHeaderBytes + bytes;
-        const int fd = open(shared_file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        const int fd = open(shared_file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NONBLOCK, 0600);
         if (fd < 0) {
             note = "cannot open shared arena " + shared_file + ": " + std::strerror(errno);
+            return nullptr;
+        }
+        // One initializer owns the header and backing allocation, across
+        // both threads and processes. A crashed creator releases flock
+        // automatically; no guessing whether a zero header is still being
+        // written by another engine, and no 10-second recovery poll.
+        int lock_rc;
+        do { lock_rc = flock(fd, LOCK_EX); } while (lock_rc != 0 && errno == EINTR);
+        if (lock_rc != 0) {
+            const int e=errno;
+            close(fd);
+            note="cannot lock shared arena " + shared_file + ": " + std::strerror(e);
             return nullptr;
         }
         struct stat st{};
@@ -476,6 +440,12 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             const int e = errno;
             close(fd);
             note = "cannot stat shared arena " + shared_file + ": " + std::strerror(e);
+            return nullptr;
+        }
+
+        if (!S_ISREG(st.st_mode)) {
+            close(fd);
+            note = "shared arena is not a regular file: " + shared_file;
             return nullptr;
         }
 
@@ -508,19 +478,15 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             }
             SharedArenaHeader hdr{};
             bool got_header = pread_exact(fd, &hdr, sizeof hdr, 0);
-            // the creator sizes the file first and writes the header right after: an engine that starts in that gap waits
-            // for it (up to 10 s) instead of calling the file broken
-            for (int w = 0; w < 100 && got_header &&
-                                std::memcmp(hdr.magic, kSharedArenaMagic, sizeof hdr.magic) != 0 &&
-                                hdr.magic[0] == 0 && hdr.magic[1] == 0; ++w) {
-                usleep(100 * 1000);
-                got_header = pread_exact(fd, &hdr, sizeof hdr, 0);
-            }
-            if (got_header && std::memcmp(hdr.magic, kSharedArenaMagic, sizeof hdr.magic) != 0 &&
-                hdr.magic[0] == 0 && hdr.magic[1] == 0) {
-                // Still no header after 10 s: creator died before writing it; initialize as creator would.
-                hdr = make_shared_header(bytes, shared_pack_hash);
-                got_header = pwrite_exact(fd, &hdr, sizeof hdr, 0);
+            // The exclusive fd lock proves no new-code initializer is
+            // active. Recover only an entirely empty header from a dead
+            // creator; a partially written nonzero header is incompatible.
+            if (got_header) {
+                const auto* raw=reinterpret_cast<const uint8_t*>(&hdr);
+                if (std::all_of(raw,raw+sizeof hdr,[](uint8_t v){return v==0;})) {
+                    hdr = make_shared_header(bytes, shared_pack_hash);
+                    got_header = pwrite_exact(fd, &hdr, sizeof hdr, 0);
+                }
             }
             if (!got_header ||
                 std::memcmp(hdr.magic, kSharedArenaMagic, sizeof hdr.magic) != 0 ||
@@ -556,19 +522,23 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                     : 0;
                 const uint64_t need = file_bytes > have ? file_bytes - have : 0;
                 if (need > 0) {
-                    const uint64_t room = free_ram_room();
-                    if (room != ~uint64_t{0} &&
-                        (need > UINT64_MAX - (2ull << 30) || need + (2ull << 30) > room)) {
+                    const auto room = ::strata::platform::raw_host_memory_room();
+                    if (!room) {
+                        close(fd);
+                        note = "cannot verify RAM/cgroup room for the shared arena " + shared_file;
+                        return nullptr;
+                    }
+                    if (need > UINT64_MAX - (2ull << 30) || need + (2ull << 30) > *room) {
                         close(fd);
                         note = "not enough free RAM for the shared arena " + shared_file + ": it needs " +
                                std::to_string((unsigned long long) (need >> 20)) + " MiB more and " +
-                               std::to_string((unsigned long long) (room >> 20)) + " MiB are free (2 GiB are kept back)";
+                               std::to_string((unsigned long long) (*room >> 20)) + " MiB are free (2 GiB are kept back)";
                         return nullptr;
                     }
                 }
                 int fe = 0;
                 do { fe = posix_fallocate(fd, 0, (off_t) file_bytes); } while (fe == EINTR);
-                if (fe != 0 && fe != EOPNOTSUPP && fe != EINVAL) {
+                if (fe != 0) {
                     close(fd);
                     note = "not enough room for the shared arena " + shared_file + " (" +
                            std::to_string((unsigned long long) (file_bytes >> 20)) + " MiB): " + std::strerror(fe);
@@ -582,11 +552,24 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
 #endif
         void* map = mmap(nullptr, (size_t) file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         const int e = errno;
-        close(fd);
         if (map == MAP_FAILED) {
+            close(fd);
             note = "cannot map shared arena " + shared_file + ": " + std::strerror(e);
             return nullptr;
         }
+        // mmap itself retains an open-file reference. Closing only the
+        // descriptor can leave its flock held until munmap, blocking every
+        // replica for the entire leader's model lifetime.
+        int unlock_rc;
+        do { unlock_rc = flock(fd, LOCK_UN); } while (unlock_rc != 0 && errno == EINTR);
+        if (unlock_rc != 0) {
+            const int ue=errno;
+            munmap(map,(size_t)file_bytes);
+            close(fd);
+            note="cannot unlock shared arena " + shared_file + ": " + std::strerror(ue);
+            return nullptr;
+        }
+        close(fd);
         mapping_base = map;
         mapping_bytes = file_bytes;
         got = PageBacking::NormalPages;

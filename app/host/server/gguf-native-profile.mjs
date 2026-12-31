@@ -2,6 +2,8 @@
 // or speed. The compiled loader and the actual device still have the last word.
 export function glimmerProfileMismatch({m,arch,version,nativeRoles: roles}) {
   if(version!==2 && version!==3)return 'This GGUF version has not been qualified for native inference.';
+  const alignment=m['general.alignment']??32;
+  if((alignment&(alignment-1))!==0)return 'This GGUF alignment requires external engine validation.';
   const expected = {block_count:52, embedding_length:6656, feed_forward_length:19968,
     'attention.head_count':32, 'attention.head_count_kv':2};
   if (Object.entries(expected).some(([key,v])=>m[arch+'.'+key]!==v))

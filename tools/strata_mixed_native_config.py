@@ -106,9 +106,8 @@ def probe(args: list[str]) -> str:
     return res.stdout
 
 
-def gpu_pair(amd: str, nv: str) -> tuple[str, str, str]:
+def verify_amd_gpu(amd: str) -> str:
     require(AMD_UUID.fullmatch(amd) is not None, "provide a full GPU-xxxxxxxxxxxxxxxx UUID from rocminfo")
-    require(NVIDIA_UUID.fullmatch(nv) is not None, "provide a full NVIDIA GPU UUID from nvidia-smi -L")
     rocminfo = Path(os.environ.get("ROCM_PATH") or "/opt/rocm") / "bin" / "rocminfo"
     amd_text = probe([str(rocminfo) if rocminfo.is_file() else "rocminfo"])
     rows = []
@@ -124,6 +123,11 @@ def gpu_pair(amd: str, nv: str) -> tuple[str, str, str]:
     require(card.get("Name", "").strip() == "gfx1101" and card.get("Device Type", "").strip() == "GPU"
             and bool(re.search(r"\b7800\s+XT\b", card.get("Marketing Name", ""), re.I)),
             "ROCm UUID does not name the RX 7800 XT gfx1101; iGPU or another board refused")
+    return "GPU-" + card["Uuid"][4:]
+
+
+def verify_nv_gpu(nv: str) -> tuple[str,str]:
+    require(NVIDIA_UUID.fullmatch(nv) is not None, "provide a full NVIDIA GPU UUID from nvidia-smi -L")
     table = csv.reader(probe(["nvidia-smi", "--query-gpu=uuid,name,compute_cap,memory.total,pci.bus_id",
                               "--format=csv,noheader,nounits"]).splitlines(), skipinitialspace=True)
     selected_nv = [[field.strip() for field in row] for row in table if row and row[0].strip().lower() == nv.lower()]
@@ -133,7 +137,15 @@ def gpu_pair(amd: str, nv: str) -> tuple[str, str, str]:
             "CUDA UUID does not name the desktop RTX 3060 sm_86")
     require(re.fullmatch(r"[0-9]{1,7}", row[3]) is not None and int(row[3]) >= 11 * 1024,
             "mixed Swift expects the RTX 3060 12 GB, not the 8 GB model or an unknown memory size")
-    return "GPU-" + card["Uuid"][4:], "GPU-" + row[0][4:], row[4]
+    return "GPU-" + row[0][4:], row[4]
+
+
+def gpu_pair(amd: str, nv: str) -> tuple[str,str,str]:
+    require(AMD_UUID.fullmatch(amd) is not None, "provide a full GPU-xxxxxxxxxxxxxxxx UUID from rocminfo")
+    require(NVIDIA_UUID.fullmatch(nv) is not None, "provide a full NVIDIA GPU UUID from nvidia-smi -L")
+    rx=verify_amd_gpu(amd)
+    cuda,bdf=verify_nv_gpu(nv)
+    return rx,cuda,bdf
 
 
 def pcie_address(value: str) -> str | None:

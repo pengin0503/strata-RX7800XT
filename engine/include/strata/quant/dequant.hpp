@@ -4,6 +4,7 @@
 // arithmetic as ggml's `dequantize_row_*`, scalar; not a hot path.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "strata/quant/types.hpp"
@@ -15,5 +16,32 @@ bool can_dequant(Type t) noexcept;
 
 /// n elements (a whole number of the type's blocks) of the row at `src` -> dst.  False (nothing written) for a type it does not handle.
 bool dequant_row(Type t, const void* src, float* dst, int64_t n);
+
+// A resolved CPU FP32 row decoder. Geometry and implementation are
+// selected once per matrix, not for every row. Floats are accepted here
+// in addition to dequant_row's historic quantized-only API. The half
+// NaN policy lets a raw-storage caller preserve payload bits if required.
+enum class HalfNanPolicy { Arithmetic, PreservePayload };
+class PreparedF32RowDecoder {
+public:
+    explicit operator bool() const noexcept { return fn_ != nullptr; }
+    size_t row_bytes() const noexcept { return row_bytes_; }
+    int64_t elements() const noexcept { return elements_; }
+
+    bool decode(const void* src, float* dst) const {
+        if (!fn_ || !src || !dst) return false;
+        fn_(src, dst, elements_);
+        return true;
+    }
+private:
+    using Fn = void (*)(const void*, float*, int64_t);
+    Fn fn_ = nullptr;
+    size_t row_bytes_ = 0;
+    int64_t elements_ = 0;
+    friend PreparedF32RowDecoder prepare_f32_row_decoder(Type, int64_t, HalfNanPolicy) noexcept;
+};
+
+PreparedF32RowDecoder prepare_f32_row_decoder(Type type, int64_t elements,
+    HalfNanPolicy half_nan = HalfNanPolicy::Arithmetic) noexcept;
 
 }  // namespace strata::quant

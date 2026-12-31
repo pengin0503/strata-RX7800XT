@@ -73,6 +73,27 @@ class ModelKernelPlan(unittest.TestCase):
             self.assertEqual(len(bound["unsupported_expert_groups"]),1)
             self.assertFalse(bound["dense_fixture_registered"])
 
+    def test_related_quantizations_share_identical_primitive_trials(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            a=file(root/"a.gguf",expert(0)+[("blk.0.attn_q.weight",[2048,512],3,2048*512//32*20)])
+            b=file(root/"b.gguf",expert(3)+[("blk.5.attn_q.weight",[2048,512],3,2048*512//32*20)])
+            with patch.object(p,"GGUFFile",wraps=p.GGUFFile) as scan:
+                merged=p.inventory_many([a,b,a])
+            self.assertEqual(scan.call_count,2)
+            self.assertEqual(len(merged["models"]),2)
+            self.assertEqual(merged["duplicate_model_inputs"],[str(a)])
+            self.assertEqual(len(merged["experts"]),1)
+            self.assertEqual([r["layers"] for r in merged["experts"][0]["sources"]],[[0],[3]])
+            self.assertEqual(len(merged["dense"]),1)
+            self.assertEqual(merged["dense"][0]["tensors"],2)
+            self.assertEqual(len(p.dense_steps(merged,root/"native_dense_parity")),1)
+            steps,_=p.expert_steps(merged,root/"native_expert_parity",{"q4_0/q8_0":"q4_0/q8_0"})
+            self.assertEqual(len(steps),1)
+            self.assertEqual(steps[0]["argv"][2:],["q4_0/q8_0"])
+            self.assertFalse(merged["model_supported"])
+
     def test_build_targets_from_unbuilt_fixture_catalog_ignores_refusal(self):
         data={"dense":[{"selector_available":True}],
               "experts":[{"gate_up":"Q6_K","down":"Q8_0"},{"gate_up":"Q4_K","down":"Q8_0"}]}
@@ -92,6 +113,52 @@ class ModelKernelPlan(unittest.TestCase):
         self.assertFalse(p.receipt_ok(d,"native_dense_parity: 7 cases, 0 failures"))
         log="".join(f"Q4_1 n_in {n} n_out 512 example ok\n" for n in p.DENSE_WIDTHS)
         self.assertTrue(p.receipt_ok(d,log+"native_dense_parity: 7 cases, 0 failures\n"))
+
+    def test_any_named_shard_and_case_preserved_and_unclassified_only_selects_target(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            a=file(root/"model-00001-of-00002.GGUF",[
+                ("blk.0.mystery.weight",[2048,251],3,2048*251//32*20)],
+                {"split.count":2,"split.no":0})
+            b=file(root/"model-00002-of-00002.GGUF",[
+                ("blk.1.mystery.weight",[2048,251],3,2048*251//32*20)],
+                {"split.count":2,"split.no":1})
+            plan=p.inventory(b)
+            self.assertEqual(plan["shards"],[str(a),str(b)])
+            self.assertEqual(plan["dense"],[])
+            plan["exact_dense_limit"]=4
+            self.assertEqual(p.selected_unbuilt_targets(plan,{"tests":[{"name":"native_dense_parity"}]}),
+                             ["native_dense_parity"])
+            steps=p.dense_steps(plan,root/"native_dense_parity")
+            self.assertEqual(steps[0]["argv"][1:],["--only=Q4_1","--shape=2048x251"])
+            self.assertFalse(plan["model_supported"])
+
+    def test_bounded_actual_dense_shapes_and_unknown_roles_choose_ranked_unique_cases(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=file(Path(d)/"m.gguf",[
+                ("blk.0.attn_q.weight",[2048,768],3,2048*768//32*20),
+                ("blk.1.attn_q.weight",[2048,768],3,2048*768//32*20),
+                ("blk.0.new_op.weight",[2048,257],3,2048*257//32*20),
+                ("blk.1.new_op.weight",[2048,257],3,2048*257//32*20),
+                ("blk.2.new_op.weight",[2048,257],3,2048*257//32*20),
+                ("blk.0.attn_k.weight",[2048,2048],3,2048*2048//32*20)])
+            plan=p.inventory(path)
+            plan["exact_dense_limit"]=2
+            steps=p.dense_steps(plan,Path(d)/"native_dense_parity")
+            self.assertEqual(len(steps),2)
+            self.assertEqual(steps[0]["argv"][1:],["--only=Q4_1"])
+            self.assertEqual(steps[1]["argv"][1:],["--only=Q4_1","--shape=2048x257","--shape=2048x768"])
+            self.assertEqual(steps[1]["env"],{"STRATA_DENSE_Q4_1":"1"})
+            self.assertTrue(plan["dense_shape_selection"]["skipped"])
+            self.assertFalse(plan["model_supported"])
+
+    def test_explicit_dense_receipt_requires_all_shapes_and_exact_case_count(self):
+        step={"argv":["/tmp/native_dense_parity","--only=Q4_1","--shape=2048x257","--shape=2048x768"]}
+        good="Q4_1 n_in 2048 n_out 257 example ok\nQ4_1 n_in 2048 n_out 768 example ok\nnative_dense_parity: 2 cases, 0 failures\n"
+        self.assertTrue(p.receipt_ok(step,good))
+        self.assertFalse(p.receipt_ok(step,good.replace("768","512")))
+        self.assertFalse(p.receipt_ok(step,good.replace("2 cases","3 cases")))
+        self.assertFalse(p.receipt_ok(step,good+good))
 
     def test_trial_dense_format_uses_its_own_toggle_and_shape_coverage_is_explicit(self):
         with tempfile.TemporaryDirectory() as d:

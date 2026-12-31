@@ -10,8 +10,10 @@
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
+#include <filesystem>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -68,11 +70,40 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Optional third argument: exact paired prepared-query microbenchmark.
+    // The old split for the same S is the reference, not legacy 1Q.
+    const bool check_prepared=argc>=4&&std::string_view(argv[3])=="--prepared-q";
+    const bool check_pair=argc>=4&&std::string_view(argv[3])=="--tree-pair";
+    if(check_prepared) {
+        const auto path=std::filesystem::path(hsaco_path).parent_path()/
+            "glimmer_rotg4_prepared_gfx1101.gfx1101.hsaco";
+        if(!reg.load_file(drv,path.string())) {
+            std::cerr<<"[FAIL] prepared-Q code object unavailable\n"; return 1;
+        }
+    }
+    if(check_pair) {
+        const auto path=std::filesystem::path(hsaco_path).parent_path()/
+            "glimmer_rotg4_tree_pair_gfx1101.gfx1101.hsaco";
+        if(!reg.load_file(drv,path.string())) {
+            std::cerr<<"[FAIL] Tree pair code object unavailable\n";return 1;
+        }
+    }
+    const auto* k_pair=check_pair?reg.find("glimmer_gqa16_global_rotg4_splitk_tree_pair_p2_kernel"):nullptr;
+    if(check_pair&&(!k_pair||k_pair->kernarg_size!=sizeof(kv2bit::Gqa16GlobalRotG4SplitP2Args))) {
+        std::cerr<<"[FAIL] Tree pair ABI unavailable\n";return 1;
+    }
+    const auto* k_prepare=check_prepared?reg.find("glimmer_rotg4_prepare_query_kernel"):nullptr;
+    const auto* k_prepared_p1=check_prepared?reg.find("glimmer_gqa16_global_rotg4_splitk_prepared_p1_kernel"):nullptr;
+    if(check_prepared&&(!k_prepare||!k_prepared_p1||
+       k_prepare->kernarg_size!=sizeof(kv2bit::PrepareRotG4QArgs)||
+       k_prepared_p1->kernarg_size!=sizeof(kv2bit::Gqa16GlobalRotG4SplitP1Args)+sizeof(elf::Cov5ImplicitArgs))) {
+        std::cerr<<"[FAIL] prepared-Q ABI unavailable\n"; return 1;
+    }
     const auto* k_evict = reg.find("glimmer_kv_evict_fp16_to_rotg4_kernel");
     const auto* k_base  = reg.find("glimmer_gqa16_global_rotg4_rows_kernel");
     const auto* k_sk_p1 = reg.find("glimmer_gqa16_global_rotg4_splitk_p1_kernel");
     const auto* k_sk_p2 = reg.find("glimmer_gqa16_global_rotg4_splitk_p2_kernel");
-    if (!k_evict || !k_base) {
+    if (!k_evict || !k_base || ((check_prepared||check_pair)&&(!k_sk_p1||!k_sk_p2))) {
         std::cerr << "[FAIL] Missing baseline RotG4 kernels in " << hsaco_path << "\n";
         return 1;
     }
@@ -100,7 +131,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    for (const auto* rk : {k_sk_p1, k_sk_p2}) {
+    for (const auto* rk : {k_sk_p1, k_sk_p2,k_prepare,k_prepared_p1,k_pair}) {
         if (!rk) continue;
         std::cout << "  " << std::left << std::setw(42) << rk->symbol
                   << " lds=" << rk->group_segment_fixed_size
@@ -369,6 +400,13 @@ int main(int argc, char** argv) {
             else if (tc.rows <= 16u) splits = {2u, 4u, 8u, 16u};
             else                     splits = {2u, 4u};
             for (uint32_t S : splits) {
+              std::vector<float> split_ref;
+              const bool can_prepare=bool(kv2bit::prepared_rotg4_q_plan(
+                  check_prepared,32,2,128,tc.rows,S,q_buf->gpu_va,q_buf->size,
+                  out_cand_b->gpu_va,out_cand_b->size));
+              const auto pair=kv2bit::rotg4_tree_pair_plan(check_pair,32,2,128,tc.rows,
+                  tc.tree?mask_buf->gpu_va:0,tc.tree?tk_buf->gpu_va:0,tc.tree?tv_buf->gpu_va:0);
+              for(unsigned mode=0;mode<((can_prepare||pair)?2u:1u);++mode) {
                 arena.reset();
                 pm4::StaticIB ib{static_cast<uint32_t*>(ib_buf->host_ptr), ib_buf->gpu_va, 0u, 16384u};
                 kv2bit::Gqa16GlobalRotG4SplitP1Args p1{
@@ -384,11 +422,20 @@ int main(int argc, char** argv) {
                     tc.tree ? mask_buf->gpu_va : 0ull,
                     0.08838834764831845f, tc.rows, S, 0u};
                 const uint32_t gy_p1 = (tc.rows + 1u) / 2u;
-                if (!HsacoRegistry::emit_kernel(ib, arena, drv, *k_sk_p1, 2u, gy_p1, S, 256u, 1u, 1u, p1)) {
+                if(mode&&can_prepare) {
+                    if(!HsacoRegistry::emit_kernel(ib,arena,drv,*k_prepare,8u,tc.rows,1u,128u,1u,1u,
+                        kv2bit::PrepareRotG4QArgs{p1.q_in,p2.out_f32,p1.base_pos,p1.masks,p1.attn_scale,tc.rows})) {
+                        std::cerr<<"[FAIL] prepare query dispatch\n";return 1;
+                    }
+                    ib.emit_intra_chain_barrier();
+                    p1.q_in=p2.out_f32;
+                }
+                if (!HsacoRegistry::emit_kernel(ib, arena, drv, *(mode&&can_prepare?k_prepared_p1:k_sk_p1), 2u, gy_p1, S, 256u, 1u, 1u, p1)) {
                     std::cerr << "[FAIL] emit splitk p1 failed\n"; return 1;
                 }
                 ib.emit_intra_chain_barrier();
-                if (!HsacoRegistry::emit_kernel(ib, arena, drv, *k_sk_p2, 8u, tc.rows, 1u, 32u, 1u, 1u, p2)) {
+                if (!HsacoRegistry::emit_kernel(ib, arena, drv, *(mode&&pair?k_pair:k_sk_p2),
+                    mode&&pair?pair->grid_x:8u,mode&&pair?pair->grid_y:tc.rows,1u,32u,1u,1u,p2)) {
                     std::cerr << "[FAIL] emit splitk p2 failed\n"; return 1;
                 }
                 ib.emit_intra_chain_barrier();
@@ -417,15 +464,20 @@ int main(int argc, char** argv) {
                     const float d = std::fabs(ref_host[i] - b);
                     if (d > max_abs) max_abs = d;
                 }
-                const bool pass = (nan_cnt == 0 && max_abs <= 1e-4f);
+                if(!mode&&(can_prepare||pair))split_ref.assign(cand_h,cand_h+n);
+                const bool exact=!mode||(split_ref.size()==n&&
+                    std::memcmp(cand_h,split_ref.data(),n*sizeof(float))==0);
+                const bool pass = (nan_cnt == 0 && max_abs <= 1e-4f && exact);
                 if (!pass) all_ok = false;
-                const std::string lbl = "splitk_S" + std::to_string(S);
+                const std::string lbl = (mode?(can_prepare?"prepared_S":"treepair_S"):"splitk_S") + std::to_string(S);
                 std::cout << "  " << std::left << std::setw(16) << lbl
                           << " 1L=" << std::fixed << std::setprecision(3) << std::setw(7) << med_ms << " ms"
                           << "  13L=" << std::setw(7) << (med_ms * 13.0) << " ms"
                           << "  speedup=" << std::setprecision(2) << (base_ms / med_ms) << "x"
                           << "  max_diff=" << std::scientific << std::setprecision(2) << max_abs
+                          << (mode?(exact?" bitwise=PASS":" bitwise=FAIL"):"")
                           << (pass ? "  [PASS]" : "  [FAIL]") << "\n";
+              }
             }
         }
     }

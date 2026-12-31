@@ -427,61 +427,35 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                    : deferred ? new PinnedArena(packed_arena_bytes, bounds, PinnedArena::Deferred{})
                               : new PinnedArena(packed_arena_bytes, bounds, max_pinned_bytes,
                                                 shared_arena_file, pack_hash);
+    std::unique_ptr<PinnedArena> arena_owner(a);
     if (!a->valid()) {
         const std::string why = a->note;
-        delete a;
         err = "ArenaExpertSource: the arena could not be reserved (" +
               std::to_string(by_need ? reserve_bytes : packed_arena_bytes) + " B)" +
               (why.empty() ? std::string{} : ": " + why);
         return false;
     }
-    // #285: unbuffered when the drive is read anyway and the file cache could not keep the experts for the next
-    // start either (a 64 GB PC); otherwise the buffered readers, which a warm restart serves from the cache
-    std::vector<std::string> files;
-    if (from_gguf) {
-        std::unordered_set<std::string> seen_files;
-        for (int64_t l = 0; l < n_layers; ++l)
-            for (int r = 0; r < 3; ++r) {
-                std::string f = expert_gguf_file(gguf_, lay, l, r);
-                if (seen_files.insert(f).second) files.push_back(std::move(f));
-            }
-    } else {
-        files.push_back(path);
-    }
-    std::string why;
-    const bool unbuffered = experts_unbuffered(files, packed_arena_bytes, why);
-    const int readers = unbuffered ? std::max(threads, 16) : threads;   // 16 keep a PCIe 5 drive's queue full
     LoadStats st;
-    // A shared arena (--shared-expert-arena, the replicas): ONE engine reads the experts into it, the others wait and skip the
-    // read.  The state word in the file's header says who: 0 nobody, a pid loading, ~0 filled.  An engine that finds a
-    // pid that is gone takes the load over (the previous one died mid-read: the arena is read again from the start), so a
-    // dead loader never leaves the others waiting, and an engine that waits too long loads it itself.
-    constexpr uint64_t kArenaFilled = ~uint64_t{0};
+    // Exactly one reader, including multiple caller threads in one PID.
+    // An abandoned leader returns ownership before the mapping is freed;
+    // filled replicas need not repeat the reader-selection/drive probe.
     std::atomic<uint64_t>* arena_state = padded_ ? nullptr : a->shared_state;
+    SharedArenaReaderLease arena_lease(arena_state,arena_this_pid());
     bool arena_leader = false, arena_skip = false;
     if (arena_state != nullptr) {
-        const uint64_t me = arena_this_pid();
         const auto t_begin = std::chrono::steady_clock::now();
         bool said = false;
         for (;;) {
-            uint64_t cur = arena_state->load(std::memory_order_acquire);
-            if (cur == kArenaFilled) { arena_skip = true; break; }
-            if (cur == 0 || cur == me) {
-                if (arena_state->compare_exchange_strong(cur, me, std::memory_order_acq_rel)) { arena_leader = true; break; }
-                continue;
-            }
-            const bool alive = arena_pid_alive(cur);
-            if (!alive) {
-                if (arena_state->compare_exchange_strong(cur, me, std::memory_order_acq_rel)) {
-                    std::fprintf(stderr, "strata generate: shared expert arena: engine %llu died while reading it; reading it again\n",
-                                 (unsigned long long) cur);
-                    arena_leader = true;
-                    break;
-                }
-                continue;
+            uint64_t cur=0;
+            const auto claim=arena_lease.try_claim(arena_pid_alive,cur);
+            if (claim==SharedArenaReaderLease::Result::ready) { arena_skip=true; break; }
+            if (claim==SharedArenaReaderLease::Result::acquired) {
+                arena_leader=true;
+                if (cur!=0) std::fprintf(stderr,"strata generate: shared expert arena: engine %llu died while reading it; reading it again\n",
+                                         (unsigned long long) cur);
+                break;
             }
             if (std::chrono::steady_clock::now() - t_begin > std::chrono::minutes(45)) {
-                delete a;
                 err = "ArenaExpertSource: timed out waiting for shared expert arena leader (pid " + std::to_string(cur) + ")";
                 return false;
             }
@@ -493,6 +467,21 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
     }
+    std::string why;
+    bool unbuffered=false;
+    if (!arena_skip) {
+        std::vector<std::string> files;
+        if (from_gguf) {
+            std::unordered_set<std::string> seen_files;
+            for (int64_t l=0;l<n_layers;++l)
+                for(int r=0;r<3;++r) {
+                    std::string f=expert_gguf_file(gguf_,lay,l,r);
+                    if(seen_files.insert(f).second) files.push_back(std::move(f));
+                }
+        } else files.push_back(path);
+        unbuffered=experts_unbuffered(files,packed_arena_bytes,why);
+    }
+    const int readers=unbuffered?std::max(threads,16):threads;
     std::atomic<int> ready{0};
     std::thread reg;
     struct RegJoinGuard {
@@ -532,18 +521,21 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     std::fprintf(stderr, "strata generate: expert arena read %s (%s)\n", unbuffered ? "unbuffered" : "through the file cache",
                  why.c_str());
     if (!st.ok) {
-        if (arena_leader) arena_state->store(0, std::memory_order_release);   // (somebody else may try)
-        delete a;
+        // The lease releases on scope exit before the arena_owner unmaps.
+
         err = "ArenaExpertSource: the expert load was refused: " + (st.error.empty() ? std::string("unknown") : st.error);
         return false;
     }
     if (st.bytes != want) {
-        if (arena_leader) arena_state->store(0, std::memory_order_release);
-        delete a;
+        // Failed byte-count validation cannot publish shared readiness.
+
         err = "ArenaExpertSource: the load read " + std::to_string(st.bytes) + " B of " + std::to_string(want);
         return false;
     }
-    if (arena_leader) arena_state->store(kArenaFilled, std::memory_order_release);   // the others may use (and skip reading) it
+    if (arena_leader && !arena_lease.publish()) {
+        err = "ArenaExpertSource: shared reader ownership changed before publication";
+        return false;
+    }
     if (std::getenv("STRATA_VERIFY_ARENA") != nullptr) {   // tests: the loaded arena's checksum, any loader
         std::fprintf(stderr, "strata generate: expert arena checksum %016llx (%.2f GiB)\n",
                      (unsigned long long) fnv1a64(a->data(), want), (double) want / (1ull << 30));
@@ -595,7 +587,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         std::fprintf(stderr, "strata generate: STRATA_ARENA_MMAP: %s %s (the next start maps it)\n",
                      ok ? "wrote" : "could NOT write", path.c_str());
     }
-    arena_ = a;
+    arena_ = arena_owner.release();
     base_ = a->data();
     pinned_bytes_ = a->registered_bytes;
     // plan v0.3 P6: device aliases of the mapped registration, for the PCIe share of the misses

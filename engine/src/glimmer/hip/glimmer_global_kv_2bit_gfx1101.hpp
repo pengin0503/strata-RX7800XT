@@ -130,6 +130,7 @@ __device__ __forceinline__ void glimmer_kv_evict_fp16_to_2bit_body(
   cold_q[q_off + 3] = q_words[3];
 }
 
+#if !defined(STRATA_ROTG4_PREPARED_ONLY) && !defined(STRATA_ROTG4_TREE_PAIR_ONLY)
 extern "C" __global__ __launch_bounds__(128)
 void glimmer_kv_evict_fp16_to_2bit_kernel(
     const __half* __restrict__ recent_fp16,
@@ -141,9 +142,11 @@ void glimmer_kv_evict_fp16_to_2bit_kernel(
   glimmer_kv_evict_fp16_to_2bit_body(recent_fp16, cold_q, cold_scale,
       recent_read_head, cold_block_idx, apply_fwht);
 }
+#endif
 
 // One independent Z slice per global K/V plane. Keep all arithmetic and
 // the X/Y geometry identical to the single-plane entry point.
+#if !defined(STRATA_ROTG4_PREPARED_ONLY) && !defined(STRATA_ROTG4_TREE_PAIR_ONLY)
 extern "C" __global__ __launch_bounds__(128)
 void glimmer_kv_evict_fp16_to_2bit_layers_kernel(kv_batch::Evict args) {
   const uint32_t z = blockIdx.z;
@@ -152,6 +155,7 @@ void glimmer_kv_evict_fp16_to_2bit_layers_kernel(kv_batch::Evict args) {
       reinterpret_cast<uint32_t*>(plane.q), reinterpret_cast<uint16_t*>(plane.scale),
       args.read_head(), args.block, args.mode(z, false));
 }
+#endif
 
 // ----------------------------------------------------------------------------
 // 3-Region GQA-16 Online-Softmax Attention over Global 2-bit KV:
@@ -160,6 +164,7 @@ void glimmer_kv_evict_fp16_to_2bit_layers_kernel(kv_batch::Evict args) {
 //   Region 2: recent_fp16 ring [recent_start, +recent_count <= 2048)
 // Grid: (32, rows, 1), Block: (32, 1, 1), LDS: 512 B, 0 B scratch.
 // ----------------------------------------------------------------------------
+#if !defined(STRATA_ROTG4_PREPARED_ONLY) && !defined(STRATA_ROTG4_TREE_PAIR_ONLY)
 extern "C" __global__ __launch_bounds__(32)
 void glimmer_gqa16_global_2bit_rows_kernel(
     const float* __restrict__ q_in,
@@ -353,6 +358,7 @@ void glimmer_gqa16_global_2bit_rows_kernel(
     op[lane + 96] = strata::gfx1101::math::sanitize_finite_f32(acc[3] * inv_l);
   }
 }
+#endif
 
 // ============================================================================
 // Shelf-ported RotG4:k5v4 Global KV Kernels for RX 7800 XT (gfx1101 Wave32)
@@ -738,6 +744,7 @@ __device__ __forceinline__ void glimmer_kv_evict_fp16_to_rotg4_body(
   }
 }
 
+#if !defined(STRATA_ROTG4_PREPARED_ONLY) && !defined(STRATA_ROTG4_TREE_PAIR_ONLY)
 extern "C" __global__ __launch_bounds__(32)
 void glimmer_kv_evict_fp16_to_rotg4_kernel(
     const __half* __restrict__ recent_fp16,
@@ -749,9 +756,11 @@ void glimmer_kv_evict_fp16_to_rotg4_kernel(
   glimmer_kv_evict_fp16_to_rotg4_body(recent_fp16, cold_q, scale,
       recent_read_head, cold_block_idx, bits);
 }
+#endif
 
 // One independent Z slice per global K/V plane. Keep all arithmetic and
 // the X/Y geometry identical to the single-plane entry point.
+#if !defined(STRATA_ROTG4_PREPARED_ONLY) && !defined(STRATA_ROTG4_TREE_PAIR_ONLY)
 extern "C" __global__ __launch_bounds__(32)
 void glimmer_kv_evict_fp16_to_rotg4_layers_kernel(kv_batch::Evict args) {
   const uint32_t z = blockIdx.z;
@@ -760,10 +769,12 @@ void glimmer_kv_evict_fp16_to_rotg4_layers_kernel(kv_batch::Evict args) {
       reinterpret_cast<uint32_t*>(plane.q), reinterpret_cast<uint16_t*>(plane.scale),
       args.read_head(), args.block, args.mode(z, true));
 }
+#endif
 
 // 3-Region GQA-16 Online-Softmax Attention over Global RotG4:k5v4 KV (0 B LDS, 0 B scratch).
 // Contiguous lane*4+0..3 layout matches verify_gated_attention bit-for-bit when cold_blocks == 0.
 // Grid: (32, rows, 1), Block: (32, 1, 1).
+#if !defined(STRATA_ROTG4_PREPARED_ONLY) && !defined(STRATA_ROTG4_TREE_PAIR_ONLY)
 extern "C" __global__ __launch_bounds__(32)
 void glimmer_gqa16_global_rotg4_rows_kernel(
     const float* __restrict__ q_in,
@@ -928,6 +939,7 @@ void glimmer_gqa16_global_rotg4_rows_kernel(
     for (int j = 0; j < 4; ++j) out_f32[q_off + j] = vals[j];
   }
 }
+#endif
 
 namespace rotg4 {
 
@@ -972,7 +984,7 @@ __device__ __forceinline__ void decode_128_rot4_fast(
   }
 }
 
-template <uint32_t kQPerWave>
+template <uint32_t kQPerWave,uint32_t kBegin=0u,uint32_t kCount=kQPerWave>
 __device__ __forceinline__ void update_fp16_multiq(
     const __half* kp_base, const __half* vp_base,
     const float (&q)[kQPerWave][4],
@@ -993,7 +1005,7 @@ __device__ __forceinline__ void update_fp16_multiq(
   const float v2 = __half2float(__low2half(vh1));
   const float v3 = __half2float(__high2half(vh1));
 #pragma unroll
-  for (uint32_t qi = 0u; qi < kQPerWave; ++qi) {
+  for (uint32_t qi = kBegin; qi < kBegin+kCount; ++qi) {
     float dot = q[qi][0] * k0 + q[qi][1] * k1 + q[qi][2] * k2 + q[qi][3] * k3;
     dot = strata::gfx1101::wave32::reduce_sum_f32(dot);
     if (!isfinite(dot)) continue;
@@ -1053,6 +1065,7 @@ __device__ __forceinline__ void finalize_and_store_multiq(
 
 // Stage 1B: Zero-LDS Register-Resident Q_GRP=4 Cooperative Wave32 (4x fewer decodes, bit-exact).
 // Grid: (8, rows, 1), Block: (32, 1, 1). ABI identical to glimmer_gqa16_global_rotg4_rows_kernel.
+#if !defined(STRATA_ROTG4_PREPARED_ONLY) && !defined(STRATA_ROTG4_TREE_PAIR_ONLY)
 extern "C" __global__ __launch_bounds__(32)
 void glimmer_gqa16_global_rotg4_qgrp4_kernel(
     const float* __restrict__ q_in,
@@ -1188,6 +1201,7 @@ void glimmer_gqa16_global_rotg4_qgrp4_kernel(
 
   rotg4::finalize_and_store_multiq<4u>(gate_in, out_f32, row, qh_base, lane, l_sum, o);
 }
+#endif
 
 // Templated Cooperative RotG4 Kernel Body:
 //   - kNumWaves=4, kRowsPerBlk=1, kQPerWave=4  -> 16x decode reduction (block=128, grid=(2, rows))
@@ -1395,6 +1409,7 @@ __device__ __forceinline__ void glimmer_gqa16_global_rotg4_coop_body(
 }
 
 // Stage 1C-1: 4-Wave 16-Q x 1-Row Cooperative (16x decode reduction, 8 KiB LDS, grid=(2, rows), block=128)
+#if !defined(STRATA_ROTG4_PREPARED_ONLY) && !defined(STRATA_ROTG4_TREE_PAIR_ONLY)
 extern "C" __global__ __launch_bounds__(128)
 void glimmer_gqa16_global_rotg4_coop16q_kernel(
     const float* __restrict__ q_in,
@@ -1416,8 +1431,10 @@ void glimmer_gqa16_global_rotg4_coop16q_kernel(
       q_in, gate_in, k_sink_fp16, v_sink_fp16, k_cold_q, v_cold_q,
       out_f32, base_pos, tree_k, tree_v, masks, attn_scale, total_rows);
 }
+#endif
 
 // Stage 1C-2: 8-Wave 16-Q x 2-Row Cooperative (32x decode reduction, 8 KiB LDS, grid=(2, ceil(rows/2)), block=256)
+#if !defined(STRATA_ROTG4_PREPARED_ONLY) && !defined(STRATA_ROTG4_TREE_PAIR_ONLY)
 extern "C" __global__ __launch_bounds__(256)
 void glimmer_gqa16_global_rotg4_coop16q_r2_kernel(
     const float* __restrict__ q_in,
@@ -1439,8 +1456,10 @@ void glimmer_gqa16_global_rotg4_coop16q_r2_kernel(
       q_in, gate_in, k_sink_fp16, v_sink_fp16, k_cold_q, v_cold_q,
       out_f32, base_pos, tree_k, tree_v, masks, attn_scale, total_rows);
 }
+#endif
 
 // Stage 1C-3: 8-Wave 16-Q x 4-Row Cooperative (64x decode reduction, 8 KiB LDS, grid=(2, ceil(rows/4)), block=256)
+#if !defined(STRATA_ROTG4_PREPARED_ONLY) && !defined(STRATA_ROTG4_TREE_PAIR_ONLY)
 extern "C" __global__ __launch_bounds__(256)
 void glimmer_gqa16_global_rotg4_coop16q_r4_kernel(
     const float* __restrict__ q_in,
@@ -1462,9 +1481,11 @@ void glimmer_gqa16_global_rotg4_coop16q_r4_kernel(
       q_in, gate_in, k_sink_fp16, v_sink_fp16, k_cold_q, v_cold_q,
       out_f32, base_pos, tree_k, tree_v, masks, attn_scale, total_rows);
 }
+#endif
 
 // Stage 1E Pass 1: Cold-only Split-K 8-Wave Cooperative Block-Wise Softmax (32x decode reduction + full 60-CU saturation).
 // Grid: (2, ceil(rows / 2), num_splits), Block: (256, 1, 1), LDS: 8192 B (0 bank conflict, 0 buffer_gl0_inv).
+#if !defined(STRATA_ROTG4_PREPARED_ONLY) && !defined(STRATA_ROTG4_TREE_PAIR_ONLY)
 extern "C" __global__ __launch_bounds__(256)
 void glimmer_gqa16_global_rotg4_splitk_p1_kernel(
     const float* __restrict__ q_in,
@@ -1479,142 +1500,60 @@ void glimmer_gqa16_global_rotg4_splitk_p1_kernel(
     uint32_t total_rows,
     uint32_t num_splits,
     uint32_t /*pad0*/) {
-  if (q_in == nullptr || part_a == nullptr || part_m == nullptr || part_l == nullptr ||
-      base_pos == nullptr || *base_pos < 0 || num_splits == 0u) return;
-
-  const uint32_t kvh  = static_cast<uint32_t>(blockIdx.x);
-  const uint32_t by   = static_cast<uint32_t>(blockIdx.y);
-  const uint32_t s    = static_cast<uint32_t>(blockIdx.z);
-  const uint32_t tid  = static_cast<uint32_t>(threadIdx.x);
-  const uint32_t wave = tid >> 5u;
-  const uint32_t lane = tid & 31u;
-  if (kvh >= KV2B_NUM_KV_HEADS || s >= num_splits || wave >= 8u) return;
-
-  const uint32_t r_in_blk = wave >> 2u;  // 0 or 1
-  const uint32_t q_grp    = wave & 3u;   // 0..3
-  const uint32_t qh_base  = kvh * 16u + q_grp * 4u;
-  const uint32_t rows     = (total_rows != 0u) ? total_rows : (static_cast<uint32_t>(gridDim.y) * 2u);
-  const uint32_t row      = by * 2u + r_in_blk;
-  const bool row_valid    = (row < rows);
-
-  constexpr uint32_t kRotG4MaxColdBlks = (458752u - KV2B_SINK_TOKENS - KV2B_RECENT_TOKENS) / KV2B_GROUP_SIZE;
-  const uint32_t base = static_cast<uint32_t>(*base_pos);
-  const uint32_t stored = base + (masks ? 0u : rows);
-  constexpr uint32_t hot = KV2B_SINK_TOKENS + KV2B_RECENT_TOKENS;
-  const uint32_t cold_blocks = min(stored > hot ? (stored - hot + 63u) / 64u : 0u, kRotG4MaxColdBlks);
-
-  const uint32_t beg_blk = (s * cold_blocks) / num_splits;
-  const uint32_t end_blk = ((s + 1u) * cold_blocks) / num_splits;
-
-  if (beg_blk >= end_blk || k_cold_q == nullptr || v_cold_q == nullptr) {
-    if (row_valid && lane == 0u) {
-#pragma unroll
-      for (uint32_t qi = 0u; qi < 4u; ++qi) {
-        const size_t idx = (static_cast<size_t>(row) * KV2B_NUM_Q_HEADS + (qh_base + qi)) * num_splits + s;
-        part_m[idx] = -1e30f;
-        part_l[idx] = 0.0f;
-      }
-    }
-    return;
-  }
-
-  constexpr float kRcpLn2 = 1.44269504088896340736f;
-  const float scale_log2 = attn_scale * kRcpLn2;
-
-  float q[4][4];
-  float m_rot[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
-  float l_rot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  float a_rot[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
-                       {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-
-  if (row_valid) {
-    rotg4::load_q_scaled<4u>(q_in, row, qh_base, lane, scale_log2, q);
-    const float sgn_k0 = rotg4::sign_of(lane * 4u + 0u, rotg4::kSaltKQ);
-    const float sgn_k1 = rotg4::sign_of(lane * 4u + 1u, rotg4::kSaltKQ);
-    const float sgn_k2 = rotg4::sign_of(lane * 4u + 2u, rotg4::kSaltKQ);
-    const float sgn_k3 = rotg4::sign_of(lane * 4u + 3u, rotg4::kSaltKQ);
-#pragma unroll
-    for (uint32_t qi = 0u; qi < 4u; ++qi) {
-      q[qi][0] *= sgn_k0; q[qi][1] *= sgn_k1; q[qi][2] *= sgn_k2; q[qi][3] *= sgn_k3;
-      rotg4::wht128_warp(q[qi], lane);
-    }
-  }
-
-  __shared__ float s_k[8][4][32];
-  __shared__ float s_v[8][4][32];
-
-  const float lut_g5 = rotg4::kG5F32[lane];
-  const float lut_g4 = rotg4::kG4F32[lane & 15u];
-  const uint8_t* k_u8 = reinterpret_cast<const uint8_t*>(k_cold_q);
-  const uint8_t* v_u8 = reinterpret_cast<const uint8_t*>(v_cold_q);
-
-  const uint32_t beg_tok = beg_blk * KV2B_GROUP_SIZE;
-  const uint32_t end_tok = end_blk * KV2B_GROUP_SIZE;
-
-  for (uint32_t t0 = beg_tok; t0 < end_tok; t0 += 8u) {
-    const uint64_t vidx = static_cast<uint64_t>(t0 + wave) * KV2B_NUM_KV_HEADS + kvh;
-    float kr[4], vr[4];
-    rotg4::decode_128_rot4_fast<5u>(k_u8 + vidx * 88ULL, lane, lut_g5, lut_g4, kr);
-    rotg4::decode_128_rot4_fast<4u>(v_u8 + vidx * 72ULL, lane, lut_g5, lut_g4, vr);
-    s_k[wave][0][lane] = kr[0]; s_k[wave][1][lane] = kr[1];
-    s_k[wave][2][lane] = kr[2]; s_k[wave][3][lane] = kr[3];
-    s_v[wave][0][lane] = vr[0]; s_v[wave][1][lane] = vr[1];
-    s_v[wave][2][lane] = vr[2]; s_v[wave][3][lane] = vr[3];
-    strata::gfx1101::isa::lds_barrier();
-
-    if (row_valid) {
-#pragma unroll
-      for (uint32_t qi = 0u; qi < 4u; ++qi) {
-        float d[8];
-        float m_blk = -1e30f;
-#pragma unroll
-        for (uint32_t ti = 0u; ti < 8u; ++ti) {
-          float dot = q[qi][0] * s_k[ti][0][lane] + q[qi][1] * s_k[ti][1][lane] +
-                      q[qi][2] * s_k[ti][2][lane] + q[qi][3] * s_k[ti][3][lane];
-          dot = strata::gfx1101::wave32::reduce_sum_f32(dot);
-          d[ti] = dot;
-          m_blk = fmaxf(m_blk, dot);
-        }
-        const float m_new = fmaxf(m_rot[qi], m_blk);
-        const float alpha = exp2f(m_rot[qi] - m_new);
-        l_rot[qi] *= alpha;
-        a_rot[qi][0] *= alpha;
-        a_rot[qi][1] *= alpha;
-        a_rot[qi][2] *= alpha;
-        a_rot[qi][3] *= alpha;
-        m_rot[qi] = m_new;
-#pragma unroll
-        for (uint32_t ti = 0u; ti < 8u; ++ti) {
-          const float p = exp2f(d[ti] - m_new);
-          l_rot[qi] += p;
-          a_rot[qi][0] = fmaf(p, s_v[ti][0][lane], a_rot[qi][0]);
-          a_rot[qi][1] = fmaf(p, s_v[ti][1][lane], a_rot[qi][1]);
-          a_rot[qi][2] = fmaf(p, s_v[ti][2][lane], a_rot[qi][2]);
-          a_rot[qi][3] = fmaf(p, s_v[ti][3][lane], a_rot[qi][3]);
-        }
-      }
-    }
-    strata::gfx1101::isa::lds_barrier();
-  }
-
-  if (!row_valid) return;
-#pragma unroll
-  for (uint32_t qi = 0u; qi < 4u; ++qi) {
-    const size_t idx = (static_cast<size_t>(row) * KV2B_NUM_Q_HEADS + (qh_base + qi)) * num_splits + s;
-    const size_t a_off = idx * KV2B_HEAD_DIM + static_cast<size_t>(lane) * 4ULL;
-    part_a[a_off + 0] = a_rot[qi][0];
-    part_a[a_off + 1] = a_rot[qi][1];
-    part_a[a_off + 2] = a_rot[qi][2];
-    part_a[a_off + 3] = a_rot[qi][3];
-    if (lane == 0u) {
-      part_m[idx] = m_rot[qi];
-      part_l[idx] = l_rot[qi];
-    }
-  }
+#include "glimmer_rotg4_splitk_p1.inl"
 }
+#endif
+
+// Once-per-row/head query preparation. No extra allocation; P1 reads the
+// F32 output workspace, then P2 overwrites it only after the existing fence.
+// Skip the query transform entirely when P1 has no cold blocks.
+#ifdef STRATA_ROTG4_PREPARED_ONLY
+extern "C" __global__ __launch_bounds__(128)
+void glimmer_rotg4_prepare_query_kernel(const float* __restrict__ q_in,
+    float* __restrict__ out,const int32_t* base_pos,const uint16_t* masks,
+    float attn_scale,uint32_t rows) {
+  if(!q_in||!out||!base_pos||*base_pos<0)return;
+  const uint32_t stored=static_cast<uint32_t>(*base_pos)+(masks?0u:rows);
+  if(stored<=KV2B_SINK_TOKENS+KV2B_RECENT_TOKENS)return;
+  const uint32_t row=blockIdx.y,head=blockIdx.x*4u+(threadIdx.x>>5u),lane=threadIdx.x&31u;
+  if(row>=rows||head>=KV2B_NUM_Q_HEADS)return;
+  constexpr float kRcpLn2=1.44269504088896340736f;
+  const float scale_log2=attn_scale*kRcpLn2;
+  float q[1][4];
+  rotg4::load_q_scaled<1u>(q_in,row,head,lane,scale_log2,q);
+#pragma unroll
+  for(uint32_t d=0;d<4;++d)q[0][d]*=rotg4::sign_of(lane*4u+d,rotg4::kSaltKQ);
+  rotg4::wht128_warp(q[0],lane);
+  const size_t off=(static_cast<size_t>(row)*KV2B_NUM_Q_HEADS+head)*KV2B_HEAD_DIM+lane*4u;
+#pragma unroll
+  for(uint32_t d=0;d<4;++d)out[off+d]=q[0][d];
+}
+#endif
+
+#ifdef STRATA_ROTG4_PREPARED_ONLY
+extern "C" __global__ __launch_bounds__(256)
+void glimmer_gqa16_global_rotg4_splitk_prepared_p1_kernel(
+    const float* __restrict__ q_in,
+    const uint32_t* __restrict__ k_cold_q,
+    const uint32_t* __restrict__ v_cold_q,
+    float* __restrict__ part_a,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    const int32_t* base_pos,
+    const uint16_t* __restrict__ masks,
+    float    attn_scale,
+    uint32_t total_rows,
+    uint32_t num_splits,
+    uint32_t /*pad0*/) {
+#define STRATA_ROTG4_PREPARED_QUERY 1
+#include "glimmer_rotg4_splitk_p1.inl"
+#undef STRATA_ROTG4_PREPARED_QUERY
+}
+#endif
 
 // Stage 1E Pass 2: Deterministic Split-K combine in rotated space + single inverse WHT-128
 // + Sink-64 + Recent-2048 + Tree suffix (Q_GRP=4, 0 B LDS). Grid: (8, rows, 1), Block: (32, 1, 1).
+#if !defined(STRATA_ROTG4_PREPARED_ONLY) && !defined(STRATA_ROTG4_TREE_PAIR_ONLY)
 extern "C" __global__ __launch_bounds__(32)
 void glimmer_gqa16_global_rotg4_splitk_p2_kernel(
     const float* __restrict__ q_in,
@@ -1676,55 +1615,8 @@ void glimmer_gqa16_global_rotg4_splitk_p2_kernel(
 
   // Region 1: Combine Split-K rotated cold partials (single inverse WHT-128 per Q head)
   if (cold_blocks > 0u && num_splits > 0u && part_a != nullptr && part_m != nullptr && part_l != nullptr) {
-    const float sgn_v0 = rotg4::sign_of(lane * 4u + 0u, rotg4::kSaltVO);
-    const float sgn_v1 = rotg4::sign_of(lane * 4u + 1u, rotg4::kSaltVO);
-    const float sgn_v2 = rotg4::sign_of(lane * 4u + 2u, rotg4::kSaltVO);
-    const float sgn_v3 = rotg4::sign_of(lane * 4u + 3u, rotg4::kSaltVO);
-#pragma unroll
-    for (uint32_t qi = 0u; qi < 4u; ++qi) {
-      float mr = -1e30f;
-      float lr = 0.0f;
-      float ar[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      const size_t base_idx = (static_cast<size_t>(row) * KV2B_NUM_Q_HEADS + (qh_base + qi)) * num_splits;
-      for (uint32_t s = 0u; s < num_splits; ++s) {
-        const size_t idx = base_idx + s;
-        const float ls = part_l[idx];
-        if (!(ls > 0.0f) || !isfinite(ls)) continue;
-        const float ms = part_m[idx];
-        const size_t a_off = idx * KV2B_HEAD_DIM + static_cast<size_t>(lane) * 4ULL;
-        const float pa0 = part_a[a_off + 0];
-        const float pa1 = part_a[a_off + 1];
-        const float pa2 = part_a[a_off + 2];
-        const float pa3 = part_a[a_off + 3];
-        if (lr <= 0.0f) {
-          mr = ms; lr = ls;
-          ar[0] = pa0; ar[1] = pa1; ar[2] = pa2; ar[3] = pa3;
-        } else {
-          const float mn = fmaxf(mr, ms);
-          const float w0 = exp2f(mr - mn);
-          const float w1 = exp2f(ms - mn);
-          lr = lr * w0 + ls * w1;
-          ar[0] = fmaf(pa0, w1, ar[0] * w0);
-          ar[1] = fmaf(pa1, w1, ar[1] * w0);
-          ar[2] = fmaf(pa2, w1, ar[2] * w0);
-          ar[3] = fmaf(pa3, w1, ar[3] * w0);
-          mr = mn;
-        }
-      }
-      if (lr > 0.0f) {
-        rotg4::wht128_warp(ar, lane);
-        ar[0] *= sgn_v0; ar[1] *= sgn_v1; ar[2] *= sgn_v2; ar[3] *= sgn_v3;
-        const float m_new = fmaxf(m_max[qi], mr);
-        const float a_hot = exp2f(m_max[qi] - m_new);
-        const float a_cld = exp2f(mr - m_new);
-        l_sum[qi] = l_sum[qi] * a_hot + lr * a_cld;
-        o[qi][0] = fmaf(ar[0], a_cld, o[qi][0] * a_hot);
-        o[qi][1] = fmaf(ar[1], a_cld, o[qi][1] * a_hot);
-        o[qi][2] = fmaf(ar[2], a_cld, o[qi][2] * a_hot);
-        o[qi][3] = fmaf(ar[3], a_cld, o[qi][3] * a_hot);
-        m_max[qi] = m_new;
-      }
-    }
+    constexpr uint32_t kMergeQueries=4u;
+#include "glimmer_rotg4_splitk_merge.inl"
   }
 
   // Region 2: Recent-2048 FP16 ring + Tree suffix (4-Q shared)
@@ -1743,5 +1635,96 @@ void glimmer_gqa16_global_rotg4_splitk_p2_kernel(
 
   rotg4::finalize_and_store_multiq<4u>(gate_in, out_f32, row, qh_base, lane, l_sum, o);
 }
+#endif
+
+#ifdef STRATA_ROTG4_TREE_PAIR_ONLY
+extern "C" __global__ __launch_bounds__(32)
+void glimmer_gqa16_global_rotg4_splitk_tree_pair_p2_kernel(
+    const float* __restrict__ q_in,
+    const float* __restrict__ gate_in,
+    const __half* __restrict__ k_sink_fp16,
+    const __half* __restrict__ v_sink_fp16,
+    const float* __restrict__ part_a,
+    const float* __restrict__ part_m,
+    const float* __restrict__ part_l,
+    float* __restrict__ out_f32,
+    const int32_t* base_pos,
+    const __half* __restrict__ tree_k,
+    const __half* __restrict__ tree_v,
+    const uint16_t* __restrict__ masks,
+    float    attn_scale,
+    uint32_t total_rows,
+    uint32_t num_splits,
+    uint32_t /*pad0*/) {
+  if(!q_in||!out_f32||!base_pos||*base_pos<0||!masks||!tree_k||!tree_v||
+      total_rows!=16u||!k_sink_fp16||!v_sink_fp16)return;
+  const uint32_t bx=blockIdx.x,row=blockIdx.y*2u,lane=threadIdx.x;
+  if(bx>=8u||row+1u>=total_rows||lane>=32u)return;
+  const uint32_t qh_base=bx*4u,kvh=bx>>2u;
+  // Tree verify: both rows see exactly the same committed prefix, independent
+  // of their suffix masks. Preserve the reference ordering and ring indexing.
+  constexpr uint32_t kRotG4MaxColdBlks=(458752u-KV2B_SINK_TOKENS-KV2B_RECENT_TOKENS)/KV2B_GROUP_SIZE;
+  const uint32_t len=static_cast<uint32_t>(*base_pos);
+  constexpr uint32_t hot=KV2B_SINK_TOKENS+KV2B_RECENT_TOKENS;
+  const uint32_t cold_blocks=min(len>hot?(len-hot+63u)/64u:0u,kRotG4MaxColdBlks);
+  const uint32_t sink_len=min(len,KV2B_SINK_TOKENS);
+  const uint32_t cold_tokens=cold_blocks*KV2B_GROUP_SIZE;
+  const uint32_t recent_count=len>sink_len+cold_tokens?len-sink_len-cold_tokens:0u;
+  const uint32_t recent_head=(len-sink_len)&KV2B_RECENT_MASK;
+  const __half* k_recent_fp16=k_sink_fp16+KV2B_SINK_TOKENS*KV2B_KV_WIDTH;
+  const __half* v_recent_fp16=v_sink_fp16+KV2B_SINK_TOKENS*KV2B_KV_WIDTH;
+  const size_t kv_lane_off=static_cast<size_t>(kvh)*KV2B_HEAD_DIM+lane*4ULL;
+  constexpr float kRcpLn2=1.44269504088896340736f;
+  const float scale_log2=attn_scale*kRcpLn2;
+  float q[8][4];
+  float m_max[8],l_sum[8],o[8][4];
+#pragma unroll
+  for(uint32_t qi=0;qi<8;++qi){
+    const size_t off=(static_cast<size_t>(row+qi/4u)*KV2B_NUM_Q_HEADS+qh_base+qi%4u)
+        *KV2B_HEAD_DIM+lane*4ULL;
+#pragma unroll
+    for(uint32_t d=0;d<4;++d){q[qi][d]=q_in[off+d]*scale_log2;o[qi][d]=0.f;}
+    m_max[qi]=-1e30f;l_sum[qi]=0.f;
+  }
+  for(uint32_t t=0;t<sink_len;++t){
+    const size_t off=static_cast<size_t>(t)*KV2B_KV_WIDTH+kv_lane_off;
+    rotg4::update_fp16_multiq<8u>(k_sink_fp16+off,v_sink_fp16+off,q,m_max,l_sum,o);
+  }
+  if(cold_blocks>0u&&num_splits>0u&&part_a&&part_m&&part_l){
+    constexpr uint32_t kMergeQueries=8u;
+#include "glimmer_rotg4_splitk_merge.inl"
+  }
+  const uint32_t r_start=(recent_head+KV2B_RECENT_TOKENS-recent_count)&KV2B_RECENT_MASK;
+  for(uint32_t t=0;t<recent_count;++t){
+    const uint32_t slot=(r_start+t)&KV2B_RECENT_MASK;
+    const size_t off=static_cast<size_t>(slot)*KV2B_KV_WIDTH+kv_lane_off;
+    rotg4::update_fp16_multiq<8u>(k_recent_fp16+off,v_recent_fp16+off,q,m_max,l_sum,o);
+  }
+  // Keep each row's ancestry order independent; the masks may disagree.
+  uint32_t active=masks[row];
+  while(active){
+    const uint32_t slot=static_cast<uint32_t>(__ffs(active)-1);active&=active-1u;
+    const size_t off=static_cast<size_t>(slot)*KV2B_KV_WIDTH+kv_lane_off;
+    rotg4::update_fp16_multiq<8u,0u,4u>(tree_k+off,tree_v+off,q,m_max,l_sum,o);
+  }
+  active=masks[row+1u];
+  while(active){
+    const uint32_t slot=static_cast<uint32_t>(__ffs(active)-1);active&=active-1u;
+    const size_t off=static_cast<size_t>(slot)*KV2B_KV_WIDTH+kv_lane_off;
+    rotg4::update_fp16_multiq<8u,4u,4u>(tree_k+off,tree_v+off,q,m_max,l_sum,o);
+  }
+#pragma unroll
+  for(uint32_t r=0;r<2;++r){
+    float lo[4],out[4][4];
+#pragma unroll
+    for(uint32_t qi=0;qi<4;++qi){
+      lo[qi]=l_sum[r*4+qi];
+#pragma unroll
+      for(uint32_t d=0;d<4;++d)out[qi][d]=o[r*4+qi][d];
+    }
+    rotg4::finalize_and_store_multiq<4u>(gate_in,out_f32,row+r,qh_base,lane,lo,out);
+  }
+}
+#endif
 
 }  // namespace strata::glimmer::hip_kernels

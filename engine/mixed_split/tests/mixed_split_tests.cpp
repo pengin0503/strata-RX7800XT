@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -90,6 +91,21 @@ void test_shared_region() {
     CHECK(!SharedRegion::create({}, c, err));
     CHECK(!SharedRegion::create({0}, c, err));
     CHECK(!SharedRegion::adopt(-1, {64}, c, err));
+#if defined(MFD_ALLOW_SEALING) && defined(F_GET_SEALS)
+    CHECK((::fcntl(a.descriptor(), F_GET_SEALS) & (F_SEAL_SHRINK | F_SEAL_GROW)) ==
+          (F_SEAL_SHRINK | F_SEAL_GROW));
+    CHECK(::ftruncate(a.descriptor(), 0) == -1 && errno == EPERM);
+    CHECK(::ftruncate(a.descriptor(), (off_t)a.bytes() + 4096) == -1 && errno == EPERM);
+    // A same-size unsealed memfd was previously accepted and could later
+    // be truncated underneath a registered GPU mapping.
+    int unsealed = ::memfd_create("strata-unsealed-test", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    CHECK(unsealed >= 0 && ::ftruncate(unsealed, (off_t)a.bytes()) == 0);
+    const void* old = b.base();
+    CHECK(!SharedRegion::adopt(unsealed, {100,8192,64}, b, err));
+    CHECK(err.find("sealed") != std::string::npos);
+    CHECK(b.valid() && b.base() == old && static_cast<uint8_t*>(b.slot(0))[7] == 42);
+    CHECK(::fcntl(unsealed, F_GETFD) == -1 && errno == EBADF);
+#endif
 }
 
 void test_link_round_trip() {
@@ -544,6 +560,42 @@ void test_send_deadline_when_worker_stops_reading() {
     CHECK(!send_frame(s.host, req, -1, 40, err));
     CHECK(err == "front link: timed out");
     cleanup.join();
+}
+
+void test_control_frame_contract() {
+    for (bool fd_violation : {false,true}) {
+        Pair s;
+        StubBackend backend;
+        int rc=-1;
+        std::string serr,err;
+        std::thread worker([&] { rc=serve_front(s.worker,backend,serr); });
+        SharedRegion region;
+        CHECK(make_region(region));
+        RemoteFrontStage front(s.host,2000);
+        CHECK(front.hello(test_identity(),region,err));
+        Frame bad;
+        bad.op=Op::Session;
+        bad.seq=900;
+        bad.a=(int64_t)SessionOp::Reset;
+        if(!fd_violation) bad.payload={0xaa};
+        CHECK(send_frame(s.host,bad,fd_violation?region.descriptor():-1,2000,err));
+        Frame reply;
+        CHECK(recv_frame(s.host,reply,nullptr,2000,err)==Recv::Ok);
+        CHECK(reply.seq==bad.seq && reply.a!=0);
+        worker.join();
+        CHECK(rc==1);
+        CHECK(serr.find(fd_violation?"descriptor outside hello":"unexpected control payload")!=std::string::npos);
+        CHECK(backend.calls==std::vector<std::string>({"attach"}));
+    }
+    // A zero-timeout call is genuinely nonblocking, not forbidden: a full
+    // frame already on the socket must still be read successfully.
+    Pair s;
+    std::string err;
+    Frame ready;
+    ready.op=Op::Reply;ready.seq=77;ready.payload={1,2,3,4};
+    CHECK(send_frame(s.host,ready,-1,0,err));
+    Frame got;
+    CHECK(recv_frame(s.worker,got,nullptr,0,err)==Recv::Ok && got.payload==ready.payload && got.seq==77);
 }
 
 void test_worker_device_env(const std::string& mock) {
@@ -1397,6 +1449,7 @@ int main(int argc, char** argv) {
     test_multiple_received_fds();
     test_worker_lost_and_timeout();
     test_send_deadline_when_worker_stops_reading();
+    test_control_frame_contract();
     test_send_coalesced_frame_partial_writes();
     {   // R44: sustained T=1 decode round-trip reusing serve_loop buffers + optimistic nonblocking I/O
         Pair s;

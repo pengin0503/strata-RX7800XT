@@ -57,6 +57,16 @@ class MalformedHeader(unittest.TestCase):
         self.assertIn(self.path.name, str(cm.exception))
         return str(cm.exception)
 
+    def test_metadata_prefix_v2_and_v3(self):
+        key = b"general.architecture"
+        kv = gstr(key) + struct.pack("<I", 8) + gstr(b"llama")
+        for version in (2, 3):
+            self.path.write_bytes(struct.pack("<IIQQ", 0x46554747, version, 0, 1) + kv)
+            self.assertEqual(GGUFFile.metadata_prefix(self.path, {key.decode()}, 1024),
+                             {key.decode(): "llama"})
+        self.path.write_bytes(struct.pack("<IIQQ", 0x46554747, 3, 0, 100001) + kv)
+        self.assertEqual(GGUFFile.metadata_prefix(self.path, {key.decode()}, 1024), {})
+
     def test_unknown_metadata_value_type(self):
         self.refused(pad(header(0, gstr(b"k") + struct.pack("<I", 99), 1), 0))
 
@@ -230,3 +240,38 @@ class ReaderCompatibility(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class FutureHeaderContract(unittest.TestCase):
+    def test_duplicate_keys_rejected_even_when_projected_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'future.gguf';entry=gstr(b'ignored')+struct.pack('<II',4,1)
+            p.write_bytes(header(0,entry+entry,2))
+            for keep in (None, lambda _:False):
+                with self.assertRaisesRegex(ValueError,'duplicate'):
+                    GGUFFile(p,keep_metadata=keep)
+
+    def test_unknown_or_deprecated_wire_id_cannot_borrow_other_name_geometry(self):
+        from gguf_reader import TensorInfo
+        self.assertIsNone(TensorInfo('unknown',[32],999,'F32',0).expected_bytes())
+        self.assertEqual(TensorInfo('q',[32],2,'F32',0).expected_bytes(),18)
+
+    def test_header_max_bound_is_independent_of_sparse_weight_file_size(self):
+        from gguf_reader import GGUF_LIMITS
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'huge.gguf';data=header(0,gstr(b'ignored')+struct.pack('<IQ',8,GGUF_LIMITS['MAX_HEADER_BYTES']),1)
+            p.write_bytes(data)
+            # Sparse file, no actual model allocation/download.
+            with p.open('r+b') as f:f.truncate(GGUF_LIMITS['MAX_HEADER_BYTES']+len(data)+16)
+            with self.assertRaisesRegex(ValueError,'bound'):
+                GGUFFile(p,keep_metadata=lambda _:False)
+
+    def test_rank_eight_is_recognized_but_rank_nine_and_empty_shape_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'future.gguf'
+            for rank in (0,8,9):
+                desc=gstr(b'w')+struct.pack('<I',rank)+struct.pack('<'+'Q'*rank,*([1]*rank))+struct.pack('<IQ',0,0)
+                p.write_bytes(pad(header(1)+desc,4))
+                if rank==8:self.assertEqual(GGUFFile(p).tensors[0].shape,[1]*8)
+                else:
+                    with self.assertRaisesRegex(ValueError,'dimension'):
+                        GGUFFile(p)

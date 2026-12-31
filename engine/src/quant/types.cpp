@@ -1,5 +1,6 @@
 // src/quant/types.cpp - the quant type table.
 #include "strata/quant/types.hpp"
+#include "strata/quant/gguf_wire_layout.hpp"
 
 #include <array>
 #include <algorithm>
@@ -59,6 +60,11 @@ constexpr bool table_invariants_ok() noexcept {
     for (size_t i = 0; i < kTableCount; ++i) {
         if (kTable[i].name == nullptr || kTable[i].name[0] == '\0') return false;
         if (kTable[i].blck <= 0 || kTable[i].bytes == 0) return false;
+        // Implementation structs remain authoritative for CPU code; a
+        // mismatching generated on-disk layout is a compile error.
+        const auto* wire = gguf_wire_layout(static_cast<uint32_t>(kTable[i].type));
+        if (!wire || wire->elements != static_cast<uint32_t>(kTable[i].blck) ||
+            wire->bytes != kTable[i].bytes) return false;
         if (i > 0 && static_cast<int32_t>(kTable[i - 1].type) >= static_cast<int32_t>(kTable[i].type)) {
             return false;
         }
@@ -66,7 +72,7 @@ constexpr bool table_invariants_ok() noexcept {
     return true;
 }
 
-static_assert(table_invariants_ok(), "kTable must be strictly sorted by id with valid names and positive geometry");
+static_assert(table_invariants_ok(), "CPU quant descriptors must be sorted and match generated wire geometry");
 
 // Compact wire-ID -> table-index mapping derived exclusively from kTable.
 constexpr size_t kLastWireId=static_cast<size_t>(kTable[kTableCount-1].type);

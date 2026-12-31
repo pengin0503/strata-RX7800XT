@@ -12,15 +12,9 @@ struct OffsetEntry {
 };
 
 inline uint64_t payload_bytes_from_geometry(const strata::TensorInfo& t, int el, int by) noexcept {
-    if (el <= 0 || by <= 0 || t.shape.empty()) return 0;
-    const uint64_t be = static_cast<uint64_t>(el);
-    const uint64_t bb = static_cast<uint64_t>(by);
-    if (t.shape[0] % be != 0) return 0;
-    const uint64_t elements = t.elements();
-    if (elements == 0 || (elements % be) != 0) return 0;
-    const uint64_t blocks = elements / be;
-    if (blocks > (std::numeric_limits<uint64_t>::max)() / bb) return 0;
-    return blocks * bb;
+    if (el <= 0 || by <= 0 || t.shape.empty() || !t.shape[0]) return 0;
+    return strata::quant::fixed_block_wire_bytes(static_cast<uint32_t>(el), static_cast<uint32_t>(by),
+                                                 t.elements(), t.shape[0]).value_or(0);
 }
 
 inline bool is_aligned_offset(uint64_t offset, uint64_t align, bool align_is_pot) noexcept {

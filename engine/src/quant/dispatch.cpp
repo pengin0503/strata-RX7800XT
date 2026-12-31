@@ -3,6 +3,7 @@
 // R46 Stream 3: O(1) immutable direct-indexed lookup table + zero hot-path std::getenv on satisfied AVX-512 CPUs.
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #include "registry.hpp"
 #include "strata/quant/act.hpp"
@@ -285,5 +286,24 @@ const ActKernel* act_kernel(Type act, Arith a, Isa max_isa) noexcept {
 }
 
 const ActKernel* act_kernel(Type act, Arith a) noexcept { return act_kernel(act, a, best_isa()); }
+
+QuantizedRowDotPlan prepare_quantized_row_dot(Type weight, int64_t elements,
+    Arith preferred, Isa max_isa, bool allow_same_type_act) noexcept {
+    if (elements <= 0 || elements > std::numeric_limits<int>::max()) return {};
+    const TypeInfo* ti = type_info(weight);
+    if (!ti || !ti->has_dot || (!allow_same_type_act && ti->act == weight)) return {};
+    const size_t wr = row_bytes(static_cast<int>(weight), elements);
+    const size_t ar = row_bytes(static_cast<int>(ti->act), elements);
+    if (!wr || !ar) return {};
+    const auto* dk = dot_kernel(weight, preferred, max_isa);
+    if (!dk || !dk->fn || dk->weight != weight || dk->act != ti->act) return {};
+    // dot_kernel can opt into generic fallback; activation must then use
+    // Generic rounding too. Never mix two independently resolved modes.
+    const auto* ak = act_kernel(dk->act, dk->arith, max_isa);
+    if (!ak || !ak->fn || ak->act != dk->act || ak->arith != dk->arith) return {};
+    const auto* x4 = dot_x4_kernel(weight, dk->arith, max_isa);
+    if (x4 && (!x4->fn || x4->weight != weight || x4->act != dk->act || x4->arith != dk->arith)) x4 = nullptr;
+    return {dk, x4, ak, wr, ar, static_cast<int>(elements)};
+}
 
 }  // namespace strata::quant

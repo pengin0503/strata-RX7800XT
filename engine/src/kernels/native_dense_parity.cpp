@@ -1,7 +1,7 @@
 // src/kernels/native_dense_parity.cpp - the dense GGUF projections of the Unsloth v3.1 Qwen3.8-Flash-Next sets
 // (Q5_0, Q6_K, Q5_K, Q4_K, Q8_0, IQ4_XS, IQ4_NL, Q2_0 ...) on synthetic weights quantized by ggml, no model files.
 //
-//     build/native_dense_parity [--only=NAME]
+//     build/native_dense_parity [--only=NAME [--shape=KxN ...]]
 //
 // Decode: the GPU's q8_1 quantizer and native_mmvq (1, 2, 3, 4 and 8 columns) against a double-precision product of
 // ggml's own dequantized weights (to_float) and the FP32 activations.  The only difference is the activations'
@@ -20,6 +20,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <charconv>
+#include <string_view>
+#include <utility>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -92,7 +95,7 @@ int run_case(const T& t, int n_in, int n_out, int seed) {
         }
 
     cudaStream_t s;
-    cudaStreamCreate(&s);
+    if (!ck(cudaStreamCreate(&s), "stream")) return 1;
     void *dw = nullptr, *dxq = nullptr;
     float *dx = nullptr, *dy = nullptr, *df = nullptr;
     uint16_t *dh = nullptr, *db = nullptr;
@@ -101,9 +104,16 @@ int run_case(const T& t, int n_in, int n_out, int seed) {
               ck(cudaMalloc(&dxq, k::native_q8_1_bytes(n_in, NC)), "xq") && ck(cudaMalloc((void**) &dy, (size_t) NC * n_out * 4), "y") &&
               ck(cudaMalloc((void**) &df, welems * 4), "f32") && ck(cudaMalloc((void**) &dh, welems * 2), "f16") &&
               ck(cudaMalloc((void**) &db, welems * 2), "bf16");
-    if (!ok) return 1;
-    cudaMemcpy(dw, blob.data(), blob.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    auto release = [&]() {
+        cudaFree(dw); cudaFree(dx); cudaFree(dxq); cudaFree(dy);
+        cudaFree(df); cudaFree(dh); cudaFree(db);
+        cudaStreamDestroy(s);
+    };
+    if (!ok || !ck(cudaMemcpy(dw, blob.data(), blob.size(), cudaMemcpyHostToDevice), "weight copy")
+            || !ck(cudaMemcpy(dx, x.data(), x.size()*4, cudaMemcpyHostToDevice), "activation copy")) {
+        release();
+        return 1;
+    }
 
     char line[256];
     std::string res;
@@ -119,12 +129,15 @@ int run_case(const T& t, int n_in, int n_out, int seed) {
         ++fails;
     } else {
         for (int nc : {1, 2, 3, 4, 8}) {
-            cudaMemset(dy, 0xff, (size_t) NC * n_out * 4);
+            if (!ck(cudaMemset(dy, 0xff, (size_t) NC * n_out * 4), "output init")) { ++fails; break; }
             k::native_quantize_q8_1(dx, dxq, n_in, nc, s);
             k::native_mmvq((int) t.type, dw, dxq, dy, n_in, n_out, nc, s);
-            cudaStreamSynchronize(s);
             std::vector<float> got((size_t) nc * n_out);
-            cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost);
+            if (!ck(cudaStreamSynchronize(s), "decode sync")
+                    || !ck(cudaMemcpy(got.data(), dy, got.size()*4, cudaMemcpyDeviceToHost), "decode copy")) {
+                ++fails;
+                break;
+            }
             std::vector<double> rr(ref.begin(), ref.begin() + (ptrdiff_t) got.size());
             const double e = rel_l1(got, rr);
             worst = std::max(worst, e);
@@ -146,10 +159,13 @@ int run_case(const T& t, int n_in, int n_out, int seed) {
         k::dequant_f32((int) t.type, dw, 0, n_out, n_in, df, s);
         k::dequant_f16((int) t.type, dw, 0, n_out, n_in, dh, s);
         k::dequant_bf16((int) t.type, dw, 0, n_out, n_in, db, s);
-        cudaStreamSynchronize(s);
-        cudaMemcpy(gf.data(), df, welems * 4, cudaMemcpyDeviceToHost);
-        cudaMemcpy(gh.data(), dh, welems * 2, cudaMemcpyDeviceToHost);
-        cudaMemcpy(gb.data(), db, welems * 2, cudaMemcpyDeviceToHost);
+        if (!ck(cudaStreamSynchronize(s), "dequant sync")
+                || !ck(cudaMemcpy(gf.data(), df, welems*4, cudaMemcpyDeviceToHost), "f32 copy")
+                || !ck(cudaMemcpy(gh.data(), dh, welems*2, cudaMemcpyDeviceToHost), "f16 copy")
+                || !ck(cudaMemcpy(gb.data(), db, welems*2, cudaMemcpyDeviceToHost), "bf16 copy")) {
+            release();
+            return fails + 1;
+        }
         if (t.type == GGML_TYPE_Q4_1 || t.type == GGML_TYPE_Q2_K) {
             // Exercise the real padded-prefill entry, a nonzero source row and the
             // promise not to write into the inter-row padding. Reuse FP16 scratch.
@@ -187,8 +203,7 @@ int run_case(const T& t, int n_in, int n_out, int seed) {
                       d16, dbf);
         res += line;
     }
-    cudaFree(dw); cudaFree(dx); cudaFree(dxq); cudaFree(dy); cudaFree(df); cudaFree(dh); cudaFree(db);
-    cudaStreamDestroy(s);
+    release();
     std::printf("%-8s n_in %-5d n_out %-4d %s  %s\n", t.name, n_in, n_out, res.c_str(), fails ? "FAIL" : "ok");
     return fails;
 }
@@ -197,12 +212,38 @@ int run_case(const T& t, int n_in, int n_out, int seed) {
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const char* only = nullptr;
-    for (int i = 1; i < argc; ++i)
-        if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7;
+    std::vector<std::pair<int,int>> shapes;
+    auto invalid = [](const char* message) {
+        std::fprintf(stderr, "native_dense_parity: %s\n", message);
+        return 2;
+    };
+    auto positive = [](std::string_view text, int& value) {
+        if (text.empty() || text.front()<'1' || text.front()>'9') return false;
+        auto r=std::from_chars(text.data(), text.data()+text.size(), value);
+        return r.ec==std::errc{} && r.ptr==text.data()+text.size();
+    };
+    for (int i = 1; i < argc; ++i) {
+        std::string_view arg(argv[i]);
+        if (arg.substr(0,7)=="--only=" && only==nullptr) only=argv[i]+7;
+        else if (arg.substr(0,8)=="--shape=") {
+            auto spec=arg.substr(8);
+            auto split=spec.find('x');
+            int k=0,n=0;
+            if (split==std::string_view::npos || !positive(spec.substr(0,split),k)
+                    || !positive(spec.substr(split+1),n) || k<32 || k>8192 || k%32
+                    || n<4 || n>8192 || int64_t(k)*n>2097152 || shapes.size()>=8
+                    || std::find(shapes.begin(),shapes.end(),std::make_pair(k,n))!=shapes.end())
+                return invalid("invalid/duplicate --shape=KxN; max 8 bounded exact shapes");
+            shapes.emplace_back(k,n);
+        } else return invalid("unknown or repeated argument");
+    }
+    if (!shapes.empty() && !only) return invalid("--shape requires --only=NAME");
     if (only) {
-        bool found=false;
-        for (const T& t:kTypes) if (std::strcmp(only,t.name)==0) found=true;
-        if (!found) { std::fprintf(stderr,"native_dense_parity: unknown --only format '%s'\n",only); return 2; }
+        const T* selected=nullptr;
+        for (const T& t:kTypes) if (std::strcmp(only,t.name)==0) selected=&t;
+        if (!selected) return invalid("unknown --only format");
+        for (auto [k,n]:shapes)
+            if (k%ggml_blck_size(selected->type)) return invalid("--shape incompatible with format block");
     }
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) { std::printf("no CUDA device\n"); return 77; }
@@ -210,6 +251,13 @@ int main(int argc, char** argv) {
     for (const T& t : kTypes) {
         if (!only && (t.type == GGML_TYPE_Q4_1 || t.type == GGML_TYPE_Q2_K) && !k::native_mmvq_supported(t.type)) continue;
         if (only && std::strcmp(only, t.name) != 0) continue;
+        if (!shapes.empty()) {
+            for (auto [n_in,n_out]:shapes) {
+                ++cases;
+                fails += run_case(t,n_in,n_out,seed++);
+            }
+            continue;
+        }
         for (int n_in : {2560, 640, 4096, 512, 1024, 2048, 3072}) {
             if (n_in == 640 && ggml_blck_size(t.type) > 64) continue;   // (K-quants and IQ4_XS: 256-value blocks; 640 is not a multiple)
             if (n_in == 640 && ggml_blck_size(t.type) == 256) continue;

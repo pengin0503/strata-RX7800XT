@@ -42,11 +42,13 @@ class Response(io.BytesIO):
 def serve(files: dict[str, bytes]):
     def urlopen(req, timeout=None):
         url = req if isinstance(req, str) else req.full_url
+        if "/revision/" in url:
+            r=Response(json.dumps({"sha":"ab"*20}).encode());r.headers={};return r
         if "/api/models/" in url:
-            return Response(json.dumps([{"type": "file", "path": p, "size": len(b)} for p, b in files.items()]).encode())
+            r=Response(json.dumps([{"type": "file", "path": "dir/"+p, "size": len(b)} for p, b in files.items()]).encode());r.headers={};return r
         name = url.rsplit("/", 1)[1]
         lo, hi = map(int, re.match(r"bytes=([0-9]+)-([0-9]+)", req.get_header("Range")).groups())
-        return Response(files[name][lo:hi + 1])
+        r=Response(files[name][lo:hi+1]);r.status=206;r.headers={"Content-Range":f"bytes {lo}-{hi}/{len(files[name])}"};return r
     return mock.patch.object(Q.urllib.request, "urlopen", urlopen)
 
 
@@ -72,3 +74,81 @@ class HfHeaders(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class RangeAdmission(unittest.TestCase):
+    def test_refuses_200_before_reading_a_whole_model(self):
+        class Forbidden(Response):
+            status=200; headers={}
+            def read(self, *a): raise AssertionError('must not read an ignored-range response')
+        with mock.patch.object(Q.urllib.request,'urlopen',return_value=Forbidden()):
+            with self.assertRaisesRegex(ValueError,'range'):
+                Q.RangeFile('https://huggingface.co/file',100000000).read(24)
+
+    def test_exact_ranges_bounded_retention_and_seek_without_download(self):
+        size=24*1024*1024;calls=[]
+        def urlopen(req,timeout=None):
+            lo,hi=map(int,re.fullmatch(r'bytes=(\d+)-(\d+)',req.get_header('Range')).groups());calls.append((lo,hi))
+            r=Response(bytes([lo%251])*(hi-lo+1));r.status=206;r.headers={'Content-Range':f'bytes {lo}-{hi}/{size}'};return r
+        with mock.patch.object(Q.urllib.request,'urlopen',side_effect=urlopen):
+            f=Q.RangeFile('https://huggingface.co/file',size)
+            self.assertEqual(len(f.read(24)),24)
+            self.assertLessEqual(sum(hi-lo+1 for lo,hi in calls),Q.RangeFile.FIRST_CHUNK)
+            f.seek(20*1024*1024)
+            self.assertEqual(len(f.read(24)),24)
+            self.assertEqual(calls[-1][0],20*1024*1024)
+            self.assertLessEqual(len(f.buf),f.CHUNK)
+            self.assertEqual(len(calls),2)
+
+    def test_rejects_wrong_content_range_and_oversize_body(self):
+        size=100
+        for header,body in [('bytes 1-99/100',bytes(100)),('bytes 0-99/100',bytes(101)),('bytes 0-99/101',bytes(100))]:
+            r=Response(body);r.status=206;r.headers={'Content-Range':header}
+            with mock.patch.object(Q.urllib.request,'urlopen',return_value=r):
+                with self.assertRaisesRegex(ValueError,'range|body'):
+                    Q.RangeFile('https://huggingface.co/file',size).read(1)
+
+class PinnedHeaderGroups(unittest.TestCase):
+    def test_pagination_pinned_revision_and_complete_set(self):
+        data=shard();calls=[];sha='cd'*20
+        def urlopen(req,timeout=None):
+            url=req if isinstance(req,str) else req.full_url;calls.append(url)
+            if '/revision/' in url:
+                r=Response(json.dumps({'sha':sha}).encode());r.headers={};return r
+            if '/tree/' in url:
+                self.assertIn('/'+sha+'/',url)
+                second='cursor=2' in url
+                name=f'dir/m-{2 if second else 1:05}-of-00002.gguf'
+                r=Response(json.dumps([{'type':'file','path':name,'size':len(data)}]).encode())
+                r.headers={} if second else {'Link':f'<https://huggingface.co/api/models/org/repo/tree/{sha}/dir?cursor=2>; rel="next"'}
+                return r
+            self.assertIn('/resolve/'+sha+'/',url)
+            lo,hi=map(int,re.fullmatch(r'bytes=(\d+)-(\d+)',req.get_header('Range')).groups())
+            r=Response(data[lo:hi+1]);r.status=206;r.headers={'Content-Range':f'bytes {lo}-{hi}/{len(data)}'};return r
+        with mock.patch.object(Q.urllib.request,'urlopen',side_effect=urlopen):
+            heads=Q.hf_headers('org/repo','main','dir')
+        self.assertEqual(len(heads),2);self.assertTrue(all(h.resolved_revision==sha for h in heads));self.assertEqual(len(calls),5)
+        # Two fixture copies share a tensor name, which must not turn into a double-counted model.
+        with self.assertRaisesRegex(ValueError,'duplicate tensor'):Q.summarize(heads)
+
+    def test_incomplete_name_set_stops_before_header_range(self):
+        data=shard()
+        with serve({'m-00001-of-00002.gguf':data}):
+            with self.assertRaisesRegex(ValueError,'incomplete'):
+                Q.hf_headers('org/repo','rev','dir')
+
+    def test_local_selects_siblings_and_routing_actual_shapes(self):
+        import tempfile
+        def build(name, layer):
+            meta=[(b'general.architecture',8,b'new'),(b'new.expert_used_count',4,2)]
+            b=struct.pack('<IIQQ',0x46554747,3,3,len(meta))
+            for k,t,v in meta:b+=gstr(k)+struct.pack('<I',t)+(gstr(v) if t==8 else struct.pack('<I',v))
+            for idx,role in enumerate(('gate','up','down')):
+                b+=gstr(f'blk.{layer}.ffn_{role}_exps.weight'.encode())+struct.pack('<IQQQIQ',3,32,2,4,8,idx*288)
+            b+=bytes(-len(b)%32)+bytes(2*288+8*34);return b
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'m-00001-of-00002.gguf';q=Path(tmp)/'m-00002-of-00002.gguf';p.write_bytes(build(p.name,0));q.write_bytes(build(q.name,1))
+            heads=Q.local_headers([str(q)]);self.assertEqual(len(heads),2)
+            result=Q.summarize(heads);self.assertTrue(result['wire_exact']);self.assertEqual(result['model_groups'],1)
+            self.assertTrue(result['routing_layers'][0]['complete']);self.assertEqual(result['routing_layers'][0]['expert_count'],4);self.assertEqual(result['routing_layers'][0]['experts_used'],2)
+            p.unlink()
+            with self.assertRaisesRegex(ValueError,'missing'):Q.local_headers([str(q)])

@@ -63,6 +63,21 @@ struct Tile8Codes {
     }
 };
 
+// Row-native scale staging: eight consecutive quant scale values from
+// each of four rows per warp. XOR swizzle is bijective in the 16 x 8
+// shared tile, avoids write bank conflicts and separates the eight
+// consumer row groups for each fixed quant block.
+struct Iq3ScaleTileLayout {
+    STRATA_MMA_HD static constexpr int row_thread(int tid) noexcept {return tid>>3;}
+    STRATA_MMA_HD static constexpr int block_thread(int tid) noexcept {return tid&7;}
+    STRATA_MMA_HD static constexpr int shared_slot(int block,int row) noexcept {
+        return row*8+(block^(row&7));
+    }
+    STRATA_MMA_HD static constexpr size_t global_index(int row,int block,int blocks) noexcept {
+        return static_cast<size_t>(row)*blocks+block;
+    }
+};
+
 // Four adjacent m16n8 fragments per CTA. Each lane owns two consecutive
 // columns in each of two rows. Host tests exhaust the same address mapping.
 struct MmaOutput {
@@ -86,6 +101,22 @@ struct I8ReplayShape {
     [[nodiscard]] constexpr bool matches(int32_t m, bool fp16, bool keep_rows, bool profile) const noexcept {
         return !profile && rows > 0 && rows == m && out_f16 == fp16 && row_scales == keep_rows;
     }
+    [[nodiscard]] static constexpr int32_t secondary_rows(int32_t primary,bool enabled) noexcept {
+        return enabled && primary>1 ? 1 : 0;
+    }
+    [[nodiscard]] static constexpr bool secondary_eligible(const I8ReplayShape& primary,const I8ReplayShape& secondary,
+        int32_t m,bool fp16,bool keep_rows,bool profile,bool direct) noexcept {
+        return !direct && primary.rows>1 && secondary.matches(m,fp16,keep_rows,profile);
+    }
+    // -1 means the exact, ordinary enqueue recipe; never replay a graph
+    // with different row count, scale layout, precision or profiling needs.
+    [[nodiscard]] static constexpr int select(const I8ReplayShape& primary,bool primary_ready,
+        const I8ReplayShape& secondary,bool secondary_ready,int32_t m,bool fp16,bool keep_rows,
+        bool profile,bool direct) noexcept {
+        if(direct)return -1;
+        if(primary_ready && primary.matches(m,fp16,keep_rows,profile))return 0;
+        return secondary_ready && secondary_eligible(primary,secondary,m,fp16,keep_rows,profile,direct)?1:-1;
+    }
 };
 
 // One pinned H2D payload per chunk. H is a multiple of 256, so the scale
@@ -99,16 +130,20 @@ struct I8RelayChunk {
         return reinterpret_cast<float*>(data + elements());
     }
 
-    // Only the K-quant dequantizer can consume the contiguous [row, block]
-    // mirror directly. Any IQ3 projection needs [block, row], including
-    // mixed pairs sharing their input with a K-quant projection.
-    static constexpr bool keep_rows_for(uint32_t gate, uint32_t up) noexcept {
-        return ffn_quant::format(gate).uses_fp16() && ffn_quant::format(up).uses_fp16();
+    // Existing K-quant dequantizers consume row-major scales directly. IQ3
+    // uses block-major unless its native row-scale candidate is admitted.
+    static constexpr bool keep_rows_for(uint32_t gate,uint32_t up,bool native_rows=false) noexcept {
+        const auto gf=ffn_quant::format(gate),uf=ffn_quant::format(up);
+        return (gf.uses_fp16() && uf.uses_fp16()) ||
+               (native_rows && (gf.uses_i8() || uf.uses_i8()) && gf.bytes && uf.bytes);
+    }
+    static constexpr bool row_native_eligible(int rows,bool input_row_major,uint32_t gate,uint32_t up) noexcept {
+        return rows>1 && input_row_major && (ffn_quant::format(gate).uses_i8() || ffn_quant::format(up).uses_i8());
     }
 
     [[nodiscard]] bool stage(int8_t* dst, const int8_t* x, const float* sc,
                              int32_t total_rows, int32_t first, bool row_major,
-                             uint32_t gate, uint32_t up) const noexcept {
+                             uint32_t gate, uint32_t up, bool native_rows=false) const noexcept {
         const int blocks = width >> 5;
         const size_t scale_bytes = (elements() >> 5) * sizeof(float);
         std::memcpy(dst, x + static_cast<size_t>(first) * width, elements());
@@ -124,7 +159,7 @@ struct I8RelayChunk {
             return false;
         }
         sc += static_cast<size_t>(first) * blocks;
-        const bool keep_rows = keep_rows_for(gate, up);
+        const bool keep_rows = keep_rows_for(gate,up,native_rows && rows>1);
         if (keep_rows || rows == 1) {
             std::memcpy(out, sc, scale_bytes);
             return keep_rows;

@@ -10,7 +10,7 @@
 
 namespace strata::gfx1101 {
 enum class WeightLayout { RawGguf, Tile16 };
-enum class RowFamily { None, KQuantF16, IQ3I8, Q6Wmma };
+enum class RowFamily { None, KQuantF16, IQ3I8, Q6Wmma, Q8Wmma };
 enum class KernelSlot { Missing, Q4K, Q5K, Q6K, IQ3XXS, IQ3S, Q8 };
 struct QuantOp { KernelSlot slot; RowFamily row; bool repack; };
 [[nodiscard]] constexpr QuantOp quant_op(uint32_t wire) noexcept {
@@ -43,14 +43,16 @@ template<class T> struct KernelBank {
 };
 struct RowProjection { KernelSlot slot; RowFamily family; uint32_t gx, gy, threads; };
 [[nodiscard]] constexpr std::optional<RowProjection> row_projection(
-        uint32_t wire, WeightLayout layout, int32_t n, int32_t k, uint32_t m) noexcept {
+        uint32_t wire, WeightLayout layout, int32_t n, int32_t k, uint32_t m,bool allow_q8=false) noexcept {
     const auto op=quant_op(wire);
-    if (layout!=WeightLayout::Tile16 || op.row==RowFamily::None || n<=0 || k<=0 ||
+    const bool q8=allow_q8&&op.slot==KernelSlot::Q8;
+    if (layout!=WeightLayout::Tile16 || (op.row==RowFamily::None&&!q8) || n<=0 || k<=0 ||
         n%16 || k%256 || (m!=1 && m!=8 && m!=16 && m!=32 && m!=64)) return {};
     // Row-specialized GPU code uses signed 32-bit element indexes for X/Y.
     if (static_cast<uint64_t>(n)*m>std::numeric_limits<int32_t>::max() ||
         static_cast<uint64_t>(k)*m>std::numeric_limits<int32_t>::max()) return {};
     const auto N=static_cast<uint32_t>(n);
+    if(q8)return RowProjection{op.slot,RowFamily::Q8Wmma,(N+63u)/64u,m<=16?1u:(m+31u)/32u,128};
     if (op.row==RowFamily::Q6Wmma) return RowProjection{op.slot,op.row,(N+63u)/64u,(m+15u)/16u,128};
     const auto groups=(op.row==RowFamily::IQ3I8)?(m+7u)/8u:m;
     return RowProjection{op.slot,op.row,((N+31u)/32u)*groups,1,64};
@@ -58,15 +60,15 @@ struct RowProjection { KernelSlot slot; RowFamily family; uint32_t gx, gy, threa
 // GGUF stores the contracting dimension first; transposed tensors with the
 // same element count are not compatible. Repack input is not yet Tile16.
 [[nodiscard]] constexpr bool repack_for_row(uint32_t wire, std::span<const uint64_t> dims,
-        int32_t n, int32_t k) noexcept {
+        int32_t n, int32_t k,bool allow_q8=false) noexcept {
     return dims.size()==2 && n>0 && k>0 && dims[0]==static_cast<uint64_t>(k) &&
            dims[1]==static_cast<uint64_t>(n) && quant_op(wire).repack &&
-           row_projection(wire,WeightLayout::Tile16,n,k,1).has_value();
+           row_projection(wire,WeightLayout::Tile16,n,k,1,allow_q8).has_value();
 }
 // KFD WMMA operators use FP16 or signed I8 with block-major FP32 scales,
 // never interchange them. Plan eligibility does not imply graph/model support.
 enum class InputPrecision { F16, I8BlockScale };
-enum class WmmaAbi { F16, Q4F16, IQ3XXSI8, IQ3SI8 };
+enum class WmmaAbi { F16, Q4F16, IQ3XXSI8, IQ3SI8, Q8F16 };
 template<class T> struct WmmaPrefillBank {
     T base{}, pf128_narrow{}, pf128_wide{}, xor256{};
 };
@@ -77,18 +79,23 @@ template<class T> struct WmmaPlan {
     int32_t m,n,k;
 };
 [[nodiscard]] constexpr bool valid_wmma_shape(uint32_t wire, WeightLayout layout,
-        int32_t n, int32_t k, uint32_t m, uint32_t split=1) noexcept {
-    return layout==WeightLayout::Tile16 && quant_op(wire).row!=RowFamily::None &&
+        int32_t n, int32_t k, uint32_t m, uint32_t split=1,bool allow_q8=false) noexcept {
+    const auto op=quant_op(wire);
+    return layout==WeightLayout::Tile16 && (op.row!=RowFamily::None||(allow_q8&&op.slot==KernelSlot::Q8)) &&
            n>0 && k>0 && n%16==0 && k%256==0 && m>0 &&
            split>0 && static_cast<uint64_t>(n)*m<=static_cast<uint64_t>(std::numeric_limits<int32_t>::max())/split &&
            static_cast<uint64_t>(k)*m<=std::numeric_limits<int32_t>::max();
 }
 template<class T> [[nodiscard]] constexpr std::optional<WmmaPlan<T>> prefill_projection(
         uint32_t wire, WeightLayout layout, InputPrecision input,
-        int32_t n, int32_t k, uint32_t m, const WmmaPrefillBank<T>& kernels) noexcept {
-    if (!valid_wmma_shape(wire,layout,n,k,m) || input!=InputPrecision::F16 ||
+        int32_t n, int32_t k, uint32_t m, const WmmaPrefillBank<T>& kernels,bool allow_q8=false) noexcept {
+    if (!valid_wmma_shape(wire,layout,n,k,m,1,allow_q8) || input!=InputPrecision::F16 ||
         (m!=64 && m!=128 && m!=256 && m!=384 && m!=512)) return {};
     const auto op=quant_op(wire);
+    if(op.slot==KernelSlot::Q8) {
+        if(!kernels.base)return {};
+        return WmmaPlan<T>{kernels.base,WmmaAbi::Q8F16,(static_cast<uint32_t>(n)+63u)/64u,(m+31u)/32u,1,128,0,static_cast<int32_t>(m),n,k};
+    }
     bool iq=op.row==RowFamily::IQ3I8;
     const bool prefer_wide=m>=256 || (n>=16384 && m>=128);
     const bool long_batch=m>=128 && m%128==0 && n>=4096;
@@ -147,14 +154,16 @@ template<class T> [[nodiscard]] constexpr WmmaPlan<T> tune_prefill_cu_tail(
 }
 template<class T> [[nodiscard]] constexpr std::optional<WmmaPlan<T>> verify_projection(
         uint32_t wire, WeightLayout layout, InputPrecision input,
-        int32_t n, int32_t k, uint32_t m, uint32_t split, const KernelBank<T>& kernels) noexcept {
+        int32_t n, int32_t k, uint32_t m, uint32_t split, const KernelBank<T>& kernels,bool allow_q8=false) noexcept {
     if ((m!=16 && m!=32) || (split!=1 && split!=2 && split!=4) ||
-        !valid_wmma_shape(wire,layout,n,k,m,split)) return {};
+        !valid_wmma_shape(wire,layout,n,k,m,split,allow_q8)) return {};
     const auto op=quant_op(wire);
     const bool iq=op.row==RowFamily::IQ3I8;
     if(input!=(iq?InputPrecision::I8BlockScale:InputPrecision::F16))return {};
     const auto handle=kernels.get(op.slot);
     if(!handle)return {};
+    if(op.slot==KernelSlot::Q8)
+        return WmmaPlan<T>{handle,WmmaAbi::Q8F16,(static_cast<uint32_t>(n)+63u)/64u,1,split,128,0,static_cast<int32_t>(m),n,k};
     const auto abi=op.slot==KernelSlot::IQ3XXS?WmmaAbi::IQ3XXSI8:
                    op.slot==KernelSlot::IQ3S?WmmaAbi::IQ3SI8:
                    op.slot==KernelSlot::Q4K?WmmaAbi::Q4F16:WmmaAbi::F16;
@@ -212,6 +221,7 @@ bool emit_wmma_arguments(const WmmaPlan<T>& p, uint64_t w, uint64_t f16,
     switch(p.abi) {
     case WmmaAbi::IQ3XXSI8: return i8 && scales && emit(WmmaIq3xxsI8Args{w,i8,scales,0,y,m,n,k});
     case WmmaAbi::IQ3SI8: return i8 && scales && emit(WmmaIq3sI8Args{w,i8,scales,y,m,n,k});
+    case WmmaAbi::Q8F16:
     case WmmaAbi::Q4F16: return f16 && emit(GemmWmmaQ4kArgs{w,f16,y,m,n,k,1.f,0.f});
     case WmmaAbi::F16: return f16 && emit(GemmWmmaTile16Args{w,f16,y,m,n,k});
     }

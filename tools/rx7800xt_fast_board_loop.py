@@ -53,7 +53,7 @@ _TOOLS_DIR = Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
-from artifact_fingerprint import DEFAULT_CACHE, HEAD_BYTES, fingerprint, stat_identity
+from artifact_fingerprint import DEFAULT_CACHE, HEAD_BYTES, ArtifactGroup, Fingerprint, fingerprint_group, stat_identity
 import rx7800xt_telemetry_common as tc  # noqa: E402
 
 
@@ -1188,6 +1188,7 @@ def run_board_loop(
     native = not cfg.mock_runner
     prompt_tokens: List[int] = []
     prompt_sha: Optional[str] = None
+    prompt_fp: Optional[Fingerprint] = None
     if native:
         if cfg.mode == "qualify":
             raise PreflightError("native qualify is not wired: use the standalone KLD, 32K Needle and long-context gates")
@@ -1198,7 +1199,13 @@ def run_board_loop(
                         "--draft", "--draft-model", "--draft-fallback", "--serve", "--stop-eos", "--help", "-h"}:
                 raise PreflightError(f"{arg} may not override the native screening workload")
         try:
-            prompt_data = Path(cfg.tokens_file).read_bytes()
+            prompt_path = Path(cfg.tokens_file)
+            with prompt_path.open("rb") as prompt_fd:
+                prompt_stamp = stat_identity(os.fstat(prompt_fd.fileno()))
+                prompt_data = prompt_fd.read()
+                if (prompt_stamp != stat_identity(os.fstat(prompt_fd.fileno()))
+                        or prompt_stamp != stat_identity(prompt_path.stat())):
+                    raise OSError("prompt changed while reading")
             fields = re.findall(rb"[^, \t\r\n\v\f]+", prompt_data)
             if any(not t.isdigit() for t in fields):
                 raise ValueError("nondecimal token ID")
@@ -1212,6 +1219,8 @@ def run_board_loop(
         if cfg.drafter and not Path(cfg.drafter).is_file():
             raise PreflightError(f"DFlash2 pack not found: {cfg.drafter}")
         prompt_sha = hashlib.sha256(prompt_data).hexdigest()
+        prompt_fp = Fingerprint(prompt_sha, hashlib.sha256(prompt_data[:HEAD_BYTES]).hexdigest(),
+                                prompt_stamp, False)
 
     loop_start_wall = time.time()
     loop_start_mono = time.monotonic()
@@ -1340,20 +1349,39 @@ def run_board_loop(
         raise PreflightError("; ".join(preflight_errors))
 
     # Only touch large artifacts after cheap preflight. A plan is not a measurement.
-    artifacts = {}
+    artifacts: dict[str, ArtifactGroup] = {}
     if not cfg.dry_run:
+        memo: dict = {}
+        if prompt_fp is not None:
+            artifacts["tokens_file"] = ArtifactGroup(prompt_fp.sha256,
+                                                     ((Path(cfg.tokens_file), prompt_fp),))
+            memo[prompt_fp.identity] = prompt_fp
         for name, path in (("binary", binary_path), ("model", model_path), ("drafter", drafter_path)):
             if path is None or (cfg.mock_runner and not path.is_file()):
                 continue
             try:
-                fp = fingerprint(path, cache_path=None if cfg.no_sha_cache else DEFAULT_CACHE)
+                fp = fingerprint_group(path, split_gguf=name == "model", memo=memo,
+                                       cache_path=None if cfg.no_sha_cache else DEFAULT_CACHE)
             except OSError as exc:
                 raise PreflightError(f"cannot verify {name}: {exc}") from exc
-            artifacts[name] = (path, fp)
+            artifacts[name] = fp
             provenance[name + "_sha256"] = fp.sha256
             if name != "binary":
                 provenance[name + "_sha256_head"] = fp.head_sha256
-    provenance["artifact_digest_cache_hits"] = {name: fp.cache_hit for name, (_, fp) in artifacts.items()}
+            if name == "model":
+                provenance["model_shards"] = fp.manifest()
+                provenance["model_digest_schema"] = "sha256" if len(fp.parts) == 1 else "strata-gguf-shards-v1"
+    provenance["artifact_digest_cache_hits"] = {name: fp.cache_hit for name, fp in artifacts.items()}
+
+    def changed_artifact() -> Optional[str]:
+        for name, fp in artifacts.items():
+            if not fp.still_current():
+                return f"artifact_changed_during_run:{name}"
+        return None
+
+    changed = changed_artifact()
+    if changed:
+        raise PreflightError(changed)
     preflight_s = time.monotonic() - t_pre0
 
     # Reserve the report destination before taking board time. Independent
@@ -1434,6 +1462,9 @@ def run_board_loop(
         # --------------------------------------------------------------
         t_smoke0 = time.monotonic()
         smoke_cmd = _build_arm_cmd(cfg, cfg.cand_flags, ["--smoke"])
+        changed = changed_artifact()
+        if changed:
+            raise PreflightError(changed)
         smoke_result = runner.run_step(
             label="smoke",
             arm="smoke",
@@ -1455,6 +1486,7 @@ def run_board_loop(
         )
         if early_stop_reason is None and native:
             early_stop_reason = _native_timing_evidence(smoke_result, prompt_tokens, min(8, cfg.max_new))
+        early_stop_reason = changed_artifact() or early_stop_reason
         if early_stop_reason is None:
             first_valid_mono = time.monotonic()
 
@@ -1474,6 +1506,9 @@ def run_board_loop(
 
                 round_results: Dict[str, RunExecutionResult] = {}
                 for label, arm, cmd, env in schedule:
+                    early_stop_reason = changed_artifact()
+                    if early_stop_reason:
+                        break
                     res = runner.run_step(
                         label=label,
                         arm=arm,
@@ -1491,6 +1526,9 @@ def run_board_loop(
                     )
                     if reason is None and native:
                         reason = _native_timing_evidence(res, prompt_tokens, cfg.max_new)
+                    early_stop_reason = changed_artifact()
+                    if early_stop_reason:
+                        break
                     if reason is not None:
                         early_stop_reason = f"{label}:{reason}"
                         break
@@ -1626,13 +1664,11 @@ def run_board_loop(
         swap_end.swap_used_kb > 0 or swap_end.pswpin != swap_pre.pswpin or swap_end.pswpout != swap_pre.pswpout
     ):
         early_stop_reason = "swap_activity_across_board_loop"
-    if not early_stop_reason:
-        for name, (path, fp) in artifacts.items():
-            if not fp.still_current(path):
-                early_stop_reason = f"artifact_changed_during_run:{name}"
-                ab_summary = None
-                first_valid_mono = None
-                break
+    changed = changed_artifact()
+    if changed or (early_stop_reason or "").startswith("artifact_changed_during_run:"):
+        early_stop_reason = changed or early_stop_reason
+        ab_summary = None
+        first_valid_mono = None
     if cfg.dry_run:
         status = "DRY_RUN"
         release_gate_eligible = False

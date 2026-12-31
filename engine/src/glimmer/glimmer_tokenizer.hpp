@@ -428,6 +428,8 @@ class GlimmerBpeTokenizer {
     limits_ = limits;
 
     for (auto& bucket : special_buckets_) bucket.clear();
+    special_start_count_ = 0;
+    only_special_start_ = 0;
     ByteUnicodeTable bytes;
     build_merge_tables(merges, bytes, flat_hash);
     rebuild_byte_pair_ranks();
@@ -438,8 +440,16 @@ class GlimmerBpeTokenizer {
     for (size_t i = 0; i < vocab_.size(); ++i) {
       if (is_special(i)) {
         if (!vocab_[i].empty()) {
-          special_buckets_[static_cast<uint8_t>(vocab_[i][0])].emplace_back(
-              vocab_[i], static_cast<int32_t>(i));
+          const auto first = static_cast<uint8_t>(vocab_[i][0]);
+          auto& bucket = special_buckets_[first];
+          if (bucket.empty()) {
+            ++special_start_count_;
+            only_special_start_ = first;
+          }
+          // The literal spelling already lives in vocab_. Keeping only its
+          // ID avoids a second string allocation and remains valid on copy,
+          // move or reload (no string_view lifetime dependency).
+          bucket.push_back(static_cast<int32_t>(i));
         }
       } else {
         (void)bytes.utf8_to_bytes(vocab_[i], raw);
@@ -447,9 +457,9 @@ class GlimmerBpeTokenizer {
       }
     }
     for (auto& bucket : special_buckets_) {
-      std::sort(bucket.begin(), bucket.end(), [](const auto& a, const auto& b) {
-        return a.first.size() > b.first.size();  // longest-match first
-      });
+      std::sort(bucket.begin(), bucket.end(), [&](int32_t a, int32_t b) {
+        return vocab_[static_cast<size_t>(a)].size() > vocab_[static_cast<size_t>(b)].size();
+      }); // longest-match first; same insertion/tie order as before.
     }
 
     loaded_ = true;
@@ -560,6 +570,10 @@ class GlimmerBpeTokenizer {
       if (err) *err = "input text exceeds TokenizerLimits::max_input_bytes";
       return false;
     }
+    if (text.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      if (err) *err = "input text exceeds packed BPE node index capacity";
+      return false;
+    }
 
     const bool fast_encode =
         fast_encode_enabled(std::getenv("STRATA_KFD_TOKENIZER_FAST_ENCODE"));
@@ -571,11 +585,21 @@ class GlimmerBpeTokenizer {
     };
     size_t pos = 0U;
     size_t seg_start = 0U;
-    while (allow_special && pos < text.size()) {
+    while (allow_special && special_start_count_ != 0 && pos < text.size()) {
+      // Common control vocabularies use a single first byte (e.g. '<').
+      // Locate it in the remaining text with libc's vectorized byte scan
+      // instead of probing an empty bucket at every ordinary UTF-8 byte.
+      if (special_start_count_ == 1) {
+        const auto* next = static_cast<const char*>(
+            std::memchr(text.data() + pos, only_special_start_, text.size() - pos));
+        if (!next) break;
+        pos = static_cast<size_t>(next - text.data());
+      }
       const auto& bucket = special_buckets_[static_cast<uint8_t>(text[pos])];
       int32_t matched_id = -1;
       size_t matched_len = 0U;
-      for (const auto& [sp_str, sp_id] : bucket) {
+      for (const int32_t sp_id : bucket) {
+        const auto& sp_str = vocab_[static_cast<size_t>(sp_id)];
         if (text.size() - pos >= sp_str.size() &&
             std::memcmp(text.data() + pos, sp_str.data(), sp_str.size()) == 0) {
           matched_id = sp_id;
@@ -752,13 +776,13 @@ class GlimmerBpeTokenizer {
     out.clear();
     out.reserve(static_cast<size_t>(count));
     for (uint64_t i = 0; i < count; ++i) {
-      std::string s;
-      if (!cursor.read_string(s, true, err)) return false;
-      if (s.size() > max_str_bytes) {
-        if (err) *err = "GGUF tokenizer string element exceeds byte cap";
+      // Write directly into the array's owned string (no SSO move/copy).
+      // The per-token/merge cap is checked before allocating payload bytes.
+      auto& value = out.emplace_back();
+      if (!cursor.read_string_bounded(value, max_str_bytes, true, err)) {
+        out.pop_back();
         return false;
       }
-      out.push_back(std::move(s));
     }
     return true;
   }
@@ -1140,11 +1164,12 @@ class GlimmerBpeTokenizer {
       out_ids.push_back(id);
       return true;
     }
-    if (fast_encode && seg.size() <= 64u) {
+    constexpr size_t kShortNodes = 64;
+    if (fast_encode && seg.size() <= kShortNodes) {
       // Stack-resident fast path for the short pieces produced by llama4
       // splitting: no vector writes/capacity checks and no heap allocation.
       const int32_t n = static_cast<int32_t>(seg.size());
-      BpeSymbolNode local_nodes[64];
+      BpeSymbolNode local_nodes[kShortNodes];
       for (int32_t i = 0; i < n; ++i) {
         const int32_t id = byte_ids_[static_cast<unsigned char>(seg[static_cast<size_t>(i)])];
         if (id < 0) return false;
@@ -1164,7 +1189,11 @@ class GlimmerBpeTokenizer {
         }
         return true;
       }
-      uint64_t heap[64];
+      // Initially <= n-1 candidates. A successful pop can insert at most
+      // two neighbors, for net +1, and there are at most n-1 successful
+      // merges. Stale candidates may linger; max live candidates <= 2n-2.
+      // A 64-item heap is NOT sufficient for a 64-byte piece.
+      uint64_t heap[2*kShortNodes - 2];
       size_t heap_n = 0U;
       const auto push_heap_key = [&](uint64_t key) {
         size_t i = heap_n++;
@@ -1303,7 +1332,9 @@ class GlimmerBpeTokenizer {
   std::vector<MergeRule> rules_;
   FlatMergeRanks merge_ranks_;
   std::vector<uint32_t> byte_pair_ranks_;
-  std::array<std::vector<std::pair<std::string, int32_t>>, 256> special_buckets_{};
+  std::array<std::vector<int32_t>, 256> special_buckets_{};
+  uint16_t special_start_count_ = 0; // 0..256
+  uint8_t only_special_start_ = 0;
 };
 
 // Starts GlimmerBpeTokenizer::load_from_gguf_file on a worker thread. The

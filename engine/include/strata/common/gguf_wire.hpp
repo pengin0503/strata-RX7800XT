@@ -512,18 +512,31 @@ class GgufCursor {
   bool read_string(std::string& out,
                    bool charge_kv_budget = true,
                    std::string* err = nullptr) {
+    return read_string_bounded(out, limits_.max_string_bytes, charge_kv_budget, err);
+  }
+
+  // Apply the tighter field-specific bound before reading any payload,
+  // charging its metadata budget, or reserving a string allocation.
+  bool read_string_bounded(std::string& out,
+                           uint64_t field_max_bytes,
+                           bool charge_kv_budget = true,
+                           std::string* err = nullptr) {
     uint64_t len = 0ULL;
     if (!read_u64(len, err)) return false;
     if (len > limits_.max_string_bytes) {
       if (err) *err = "GGUF string length exceeds safety bound";
       return false;
     }
+    if (len > field_max_bytes) {
+      if (err) *err = "GGUF string element exceeds field-specific byte cap";
+      return false;
+    }
     if (len > remaining()) {
       if (err) *err = "GGUF string length exceeds remaining file bytes";
       return false;
     }
-    if (len > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-      if (err) *err = "GGUF string length exceeds addressable size_t";
+    if (len > static_cast<uint64_t>(out.max_size())) {
+      if (err) *err = "GGUF string length exceeds output string capacity";
       return false;
     }
     const uint64_t prev_kv_bytes_used = kv_bytes_used_;
@@ -533,6 +546,13 @@ class GgufCursor {
         if (err && err->empty()) *err = "GGUF string budget size overflow";
         return false;
       }
+    }
+    if (memory_) {
+      // Already-bounded bytes in an immutable mapping/span: construct the
+      // owned string directly instead of zero-filling and copying.
+      out.assign(reinterpret_cast<const char*>(memory_ + pos_), static_cast<size_t>(len));
+      pos_ += len;
+      return true;
     }
     out.assign(static_cast<size_t>(len), '\0');
     if (len > 0ULL && !read_bytes(out.data(), static_cast<size_t>(len), err)) {

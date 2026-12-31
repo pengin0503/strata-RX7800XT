@@ -556,12 +556,9 @@ private:
 // blocks, or the count overflows.
 inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
     int be = 0, bb = 0;
-    if (t.shape.empty() || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be) return 0;
-    const uint64_t elements = t.elements();
-    if (elements == 0) return 0;
-    const uint64_t blocks = elements / (uint64_t) be;
-    if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t) bb) return 0;
-    return blocks * (uint64_t) bb;
+    if (t.shape.empty() || !t.shape[0] || !block_geometry(t.type, be, bb)) return 0;
+    return quant::fixed_block_wire_bytes(static_cast<uint32_t>(be), static_cast<uint32_t>(bb),
+                                         t.elements(), t.shape[0]).value_or(0);
 }
 
 /// The family of the model whose metadata shard is `g` (Unknown when it has no or another architecture).

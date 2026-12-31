@@ -32,25 +32,36 @@ constexpr size_t kImagesHeader = 4 + 4 + 8 + 8 + 8 + 8;
 using Clock = std::chrono::steady_clock;
 
 struct Deadline {
-    bool bounded;
+    int timeout;
     Clock::time_point at;
     explicit Deadline(int timeout_ms)
-        : bounded(timeout_ms >= 0), at(Clock::now() + std::chrono::milliseconds(timeout_ms < 0 ? 0 : timeout_ms)) {}
-    /// poll()'s timeout argument: what is left, -1 without a limit
+        : timeout(timeout_ms), at(timeout_ms > 0 ? Clock::now() + std::chrono::milliseconds(timeout_ms)
+                                                : Clock::time_point{}) {}
+    // A zero timeout still permits data that is ready immediately, but
+    // cannot wait for a nonblocking operation that already returned EAGAIN.
+    bool expired() const { return timeout > 0 && Clock::now() >= at; }
+    bool check(std::string& err) const {
+        if (!expired()) return true;
+        err = "front link: timed out";
+        return false;
+    }
+    /// poll()'s timeout: ceiling of the remaining fraction, or no limit.
     int left() const {
-        if (!bounded) return -1;
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(at - Clock::now()).count();
+        if (timeout <= 0) return timeout < 0 ? -1 : 0;
+        const auto ms = std::chrono::ceil<std::chrono::milliseconds>(at - Clock::now()).count();
         return ms <= 0 ? 0 : (int) ms;
     }
 };
 
 bool wait_io(int fd, short events, const Deadline& d, std::string& err) {
+    if (d.timeout == 0) { err = "front link: timed out"; return false; }
     for (;;) {
+        if (!d.check(err)) return false;
         struct pollfd p {};
         p.fd = fd;
         p.events = events;
         const int rc = ::poll(&p, 1, d.left());
-        if (rc > 0) return true;   // readable/writable, or hung up: the read or write that follows reports it
+        if (rc > 0) return d.check(err);   // readable/writable, or hung up: the read or write reports it
         if (rc == 0) { err = "front link: timed out"; return false; }
         if (errno != EINTR) { err = std::string("front link: poll: ") + std::strerror(errno); return false; }
     }
@@ -61,6 +72,7 @@ template <typename T> T get(const uint8_t*& p) { T v; std::memcpy(&v, p, sizeof 
 
 bool write_rest(int fd, const uint8_t* p, size_t n, const Deadline& d, std::string& err) {
     while (n > 0) {
+        if (!d.check(err)) return false;
         // Optimistic nonblocking send avoids a redundant poll() syscall on ready
         // AF_UNIX sockets while preserving the exact deadline on partial writes.
         const ssize_t w = ::send(fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -77,7 +89,7 @@ bool write_rest(int fd, const uint8_t* p, size_t n, const Deadline& d, std::stri
         p += w;
         n -= (size_t) w;
     }
-    return true;
+    return d.check(err);
 }
 
 /// Reads exactly `n` bytes.  `eof_at_start` (may be null) is set when the peer closed before the first byte.
@@ -85,6 +97,7 @@ bool read_exact(int fd, uint8_t* p, size_t n, const Deadline& d, int* got_fd, bo
     size_t have = 0;
     if (eof_at_start != nullptr) *eof_at_start = false;
     while (have < n) {
+        if (!d.check(err)) return false;
         struct iovec iov {};
         iov.iov_base = p + have;
         iov.iov_len = n - have;
@@ -134,7 +147,7 @@ bool read_exact(int fd, uint8_t* p, size_t n, const Deadline& d, int* got_fd, bo
         }
         have += (size_t) r;
     }
-    return true;
+    return d.check(err);
 }
 
 bool send_frame_raw(int fd, Op op, uint64_t seq, int64_t a, int64_t b, int64_t c,
@@ -186,6 +199,7 @@ bool send_frame_raw(int fd, Op op, uint64_t seq, int64_t a, int64_t b, int64_t c
             std::memcpy(CMSG_DATA(cm), &pass_fd, sizeof pass_fd);
         }
         for (;;) {
+            if (!d.check(err)) return false;
             const ssize_t w = ::sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
             if (w < 0) {
                 if (errno == EINTR) continue;
@@ -206,7 +220,7 @@ bool send_frame_raw(int fd, Op op, uint64_t seq, int64_t a, int64_t b, int64_t c
         if (!write_rest(fd, segments[i] + sent, lengths[i] - sent, d, err)) return false;
         sent = 0;
     }
-    return true;
+    return d.check(err);
 }
 
 bool send_reply(int fd, uint64_t seq, bool ok, const std::string& text, std::string& err) {
@@ -461,7 +475,6 @@ int serve_loop(int fd, FrontBackend& backend, std::string& err, bool greeted, Li
         const Recv r = recv_frame_impl(fd, f, &got, -1, err, &tok, payload_len);
         if (r == Recv::Eof) return 0;   // the host closed the socket: a clean end
         if (r == Recv::Error) return 1;
-        if (f.op != Op::Hello && got >= 0) { (void) ::close(got); got = -1; }
         std::string e;
         auto fatal = [&](const std::string& why) {
             std::string ignored;
@@ -469,6 +482,12 @@ int serve_loop(int fd, FrontBackend& backend, std::string& err, bool greeted, Li
             err = "front link: " + why;
             return 1;
         };
+        if (f.op != Op::Hello && got >= 0) {
+            (void) ::close(got);
+            return fatal("descriptor outside hello");
+        }
+        if (f.op != Op::Hello && f.op != Op::Images && !is_token_op(f.op) && payload_len != 0)
+            return fatal("unexpected control payload");
         if (f.op == Op::Hello) {
             if (greeted) { if (got >= 0) (void) ::close(got); return fatal("a second hello"); }
             SharedRegion region;

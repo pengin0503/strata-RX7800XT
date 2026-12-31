@@ -9,6 +9,8 @@ import { inspectGgufSet } from './local-models.mjs';
 export function isSwiftTrunk({ file, arch, count, quant, bytes, m, version, nativeRoles }) {
   if (arch !== 'qwen4exp' || count !== 1 || quant !== 'IQ3_XXS' || bytes !== 15051128064 ||
       basename(file) !== 'heretic-iq3xxs-trunk40.gguf' || (version!==2 && version!==3)) return false;
+  const alignment=m?.['general.alignment']??32;
+  if((alignment&(alignment-1))!==0)return false;
   if (m?.['qwen4exp.block_count'] !== 40 || m['qwen4exp.embedding_length'] !== 2048 ||
       m['qwen4exp.expert_count'] !== 256 || m['qwen4exp.expert_used_count'] !== 8) return false;
   // In-place IQ expert packs are three matrices per layer. A label and sparse

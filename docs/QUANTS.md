@@ -9,7 +9,12 @@ the Q8_0 reference. Setup and the per-file details: [UD-Q4_K_XL](UNSLOTH_Q4.md),
 ## What each file stores
 
 Read from the GGUF headers alone with `terminal/tools/quant_formats.py --hf unsloth/Qwen3.8-Flash-Next-GGUF 38bb39ee... <dir>`
-(HTTP range requests, nothing else is downloaded; on local shards: `terminal/tools/quant_formats.py <shard glob>`).
+(bounded HTTP range windows on a pinned revision; the last window may include a small payload prefix, but no whole model download;
+on local shards: `terminal/tools/quant_formats.py <any shard>` discovers the full sibling set).
+For a different architecture, add `--json layout.json` to extract its actual per-layer wire sizes and routed-expert geometry.
+`python3 tools/gguf_routing_bounds.py layout.json --ram-gbs <measured> --vram-gbs <measured>` yields an analytical optimistic
+bound only when the role ledger is sufficient, with explicit expert-hit and union parameters available. Unknown/unclassified
+roles remain visibly incomplete rather than becoming zero-cost native support.
 
 The routed experts (gate, up, down; 512 per layer, 10 used per token) are where the files differ:
 

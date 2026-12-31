@@ -539,24 +539,36 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
 #endif
         }
         if (raw == nullptr) return false;
-        const size_t want_cap = stage_buf_.empty() ? 64u : (n_stage + 1u);
-        if (stage_buf_.capacity() < want_cap) stage_buf_.reserve(want_cap);
-        if (stage_ev_.capacity() < want_cap) stage_ev_.reserve(want_cap);
-        if (stage_ev_live_.capacity() < want_cap) stage_ev_live_.reserve(want_cap);
-        if (stage_key_.capacity() < want_cap) stage_key_.reserve(want_cap);
-        if (stage_epoch_.capacity() < want_cap) stage_epoch_.reserve(want_cap);
-        if (stage_used_.capacity() < want_cap) stage_used_.reserve(want_cap);
-        if (stage_busy_.capacity() < want_cap) stage_busy_.reserve(want_cap);
-        if (stage_pf_.capacity() < want_cap) stage_pf_.reserve(want_cap);
-        if (stage_buf_.empty()) {
-            stage_of_.reserve(64);
-            stage_idx_.reserve(64);
+        // Own the payload before any metadata allocation can fail.
+        std::unique_ptr<uint8_t[],StageBufFree> owned(raw,StageBufFree{pinned});
+        const size_t want_cap=stage_directory_capacity(stage_buf_.capacity(),n_stage+1);
+        try {
+            // Grow geometrically rather than relocating seven parallel
+            // directories at every miss beyond the first 64 blobs.
+            if (stage_buf_.capacity()<want_cap) stage_buf_.reserve(want_cap);
+            if (stage_of_.bucket_count()<want_cap) stage_of_.reserve(want_cap);
+            if (stage_idx_.bucket_count()<want_cap) stage_idx_.reserve(want_cap);
+            // A previous allocation failure may have grown only some of
+            // these vectors. Check each before publishing any directory.
+            if (stage_ev_.capacity() < want_cap) stage_ev_.reserve(want_cap);
+            if (stage_key_.capacity() < want_cap) stage_key_.reserve(want_cap);
+            if (stage_epoch_.capacity() < want_cap) stage_epoch_.reserve(want_cap);
+            if (stage_used_.capacity() < want_cap) stage_used_.reserve(want_cap);
+            if (stage_busy_.capacity() < want_cap) stage_busy_.reserve(want_cap);
+            if (stage_pf_.capacity() < want_cap) stage_pf_.reserve(want_cap);
+            if (!stage_idx_.emplace(raw,n_stage).second) return false;
+            if (!rekey_stage_directory(stage_of_,int64_t(-1),key,n_stage)) {
+                stage_idx_.erase(raw);
+                return false;
+            }
+        } catch (const std::bad_alloc&) {
+            stage_idx_.erase(raw);
+            return false;
         }
-        stage_idx_.reserve(n_stage + 1u);
-        stage_buf_.emplace_back(raw, StageBufFree{pinned});
-        stage_idx_[raw] = stage_buf_.size() - 1;
-        stage_ev_.push_back(nullptr);
-        stage_ev_live_.push_back(0);
+        // All vector pushes below are capacity-proven and nonthrowing;
+        // only now publish the stable payload address to the slot arrays.
+        stage_buf_.push_back(std::move(owned));
+        stage_ev_.emplace_back();
         if (pinned && !stage_pin_said_) {
             stage_pin_said_ = true;
             std::fprintf(stderr, "FileExpertSource: the stage buffers are pinned (cudaHostAlloc)\n");
@@ -578,24 +590,27 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
     } else {
         // #1237: prove DMA completion before changing even the victim's
         // identity. A failed fence leaves the original buffer/cache entry intact.
-        if (v >= stage_ev_live_.size() || v >= stage_ev_.size())
+        if (v >= stage_ev_.size())
             exit_device_error("FileExpertSource: invalid stage event directory", "DMA completion state missing");
-        const auto status = complete_stage_read(stage_ev_live_[v], stage_ev_[v] != nullptr,
-            cudaSuccess, cudaErrorNotReady, cudaErrorInvalidValue,
-            [&] { return cudaEventQuery((cudaEvent_t) stage_ev_[v]); },
-            [&] {
-                stage_fence_waits_.fetch_add(1, std::memory_order_relaxed);
-                return cudaEventSynchronize((cudaEvent_t) stage_ev_[v]);
-            });
-        if (status != cudaSuccess) { (void) cudaGetLastError(); return false; }
-        stage_of_.erase(stage_key_[v]);
+        for (auto& f:stage_ev_[v].slots) {
+            const auto status = complete_stage_read(f.live, f.event != nullptr,
+                cudaSuccess, cudaErrorNotReady, cudaErrorInvalidValue,
+                [&] { return cudaEventQuery((cudaEvent_t) f.event); },
+                [&] {
+                    stage_fence_waits_.fetch_add(1, std::memory_order_relaxed);
+                    return cudaEventSynchronize((cudaEvent_t) f.event);
+                });
+            if (status != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        }
+        // Transfer the victim's existing hash node to the new identity,
+        // preserving the old slot on failure. No hot eviction allocation.
+        if (!rekey_stage_directory(stage_of_,stage_key_[v],key,v)) return false;
         if (stage_pf_[v]) { stage_pf_[v] = 0; io_pf_unused_.fetch_add(1, std::memory_order_relaxed); }
     }
     stage_key_[v] = key;
     stage_epoch_[v] = epoch_;
     stage_used_[v] = seq;
     stage_busy_[v] = 1;
-    stage_of_[key] = v;
     fill = true;
     return false;
 }
@@ -789,50 +804,67 @@ void FileExpertSource::note_async_read(const uint8_t* blob, void* stream) {
     if (it == stage_idx_.end()) return;                 // not a stage buffer: the mapping or the resident arena
     const size_t v = it->second;
     if (!stage_buf_[v].get_deleter().pinned) return;    // pageable: the driver copied it before the call returned
-    // A failed event can fall back to a blocking stream fence, but an
-    // unfenced read cannot be ignored: the caller's interface returns void.
-    // Use the engine's fatal-GPU protocol rather than recycle uncertain RAM.
-    const auto fence_stream = [&] {
-        const auto status = cudaStreamSynchronize((cudaStream_t) stream);
-        if (status != cudaSuccess)
-            exit_device_error("FileExpertSource: unable to fence pinned DMA source", cudaGetErrorString(status));
+    if (v >= stage_ev_.size())
+        exit_device_error("FileExpertSource: invalid stage event directory", "DMA completion state missing");
+    auto sync = [&](void* st) { return cudaStreamSynchronize((cudaStream_t) st); };
+    int dev=-1;
+    auto fail_fatal = [](cudaError_t e) {
+        if (e!=cudaSuccess)
+            exit_device_error("FileExpertSource: unable to fence pinned DMA source", cudaGetErrorString(e));
     };
-    if (stage_ev_[v] == nullptr) {
-        cudaEvent_t ev = nullptr;
-        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
-            (void) cudaGetLastError();
-            fence_stream();   // no event: wait for the copy itself
-            return;
-        }
-        stage_ev_[v] = ev;
-    }
-    if (cudaEventRecord((cudaEvent_t) stage_ev_[v], (cudaStream_t) stream) != cudaSuccess) {
-        (void) cudaGetLastError();
-        fence_stream();
+    if (cudaGetDevice(&dev)!=cudaSuccess || dev<0) {
+        (void)cudaGetLastError();
+        fail_fatal(sync(stream)); // old receipt remains intact
         return;
     }
-    stage_ev_live_[v] = 1;
+    auto complete = [&](StageReadEvent& f) {
+        return complete_stage_read(f.live,f.event!=nullptr,cudaSuccess,cudaErrorNotReady,cudaErrorInvalidValue,
+            [&]{return cudaEventQuery((cudaEvent_t)f.event);},
+            [&]{return cudaEventSynchronize((cudaEvent_t)f.event);});
+    };
+    const auto status=record_stage_read(stage_ev_[v],dev,stream,cudaSuccess,cudaErrorNotReady,cudaErrorInvalidValue,
+        [&](StageReadEvent& f) { return cudaEventQuery((cudaEvent_t)f.event); },
+        complete,
+        [&](StageReadEvent& f) {
+            auto switched=cudaSetDevice(f.device);
+            if(switched!=cudaSuccess) return switched;
+            auto r=complete(f);
+            if(r==cudaSuccess) r=cudaEventDestroy((cudaEvent_t)f.event);
+            const auto back=cudaSetDevice(dev);
+            return back==cudaSuccess?r:back;
+        },
+        [&](void*& event) {
+            cudaEvent_t e=nullptr;
+            auto r=cudaEventCreateWithFlags(&e,cudaEventDisableTiming);
+            event=e;
+            if(r!=cudaSuccess) (void)cudaGetLastError();
+            return r;
+        },
+        [&](void* e,void* st) {
+            auto r=cudaEventRecord((cudaEvent_t)e,(cudaStream_t)st);
+            if(r!=cudaSuccess) (void)cudaGetLastError();
+            return r;
+        },sync);
+    fail_fatal(status);
 }
 
 void FileExpertSource::stage_free_events() {
     // Both startup release and close retire the same owned pinned buffers.
     // An incomplete fence must never be turned into a successful free.
-    if (stage_ev_live_.size() != stage_ev_.size())
+    if (stage_buf_.size() != stage_ev_.size())
         exit_device_error("FileExpertSource: invalid stage event directory", "DMA completion state missing");
-    for (size_t i = 0; i < stage_ev_.size(); ++i) {
-        const auto status = complete_stage_read(stage_ev_live_[i], stage_ev_[i] != nullptr,
+    for (auto& bank : stage_ev_) for (auto& f : bank.slots) {
+        const auto status = complete_stage_read(f.live, f.event != nullptr,
             cudaSuccess, cudaErrorNotReady, cudaErrorInvalidValue,
-            [&] { return cudaEventQuery((cudaEvent_t) stage_ev_[i]); },
-            [&] { return cudaEventSynchronize((cudaEvent_t) stage_ev_[i]); });
+            [&] { return cudaEventQuery((cudaEvent_t) f.event); },
+            [&] { return cudaEventSynchronize((cudaEvent_t) f.event); });
         if (status != cudaSuccess)
             exit_device_error("FileExpertSource: unable to retire pinned DMA source", cudaGetErrorString(status));
     }
-    for (void*& e : stage_ev_)
-        if (e != nullptr) { (void) cudaEventDestroy((cudaEvent_t) e); e = nullptr; }
+    for (auto& bank : stage_ev_) for (auto& f : bank.slots)
+        if (f.event != nullptr) { (void) cudaEventDestroy((cudaEvent_t) f.event); f = {}; }
     stage_ev_.clear();
     stage_ev_.shrink_to_fit();
-    stage_ev_live_.clear();
-    stage_ev_live_.shrink_to_fit();
     std::unordered_map<const uint8_t*, size_t>().swap(stage_idx_);
 }
 

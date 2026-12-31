@@ -22,6 +22,7 @@
 #pragma once
 
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/stage_read_fence.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
@@ -1253,8 +1254,7 @@ private:
     bool stage_pin_said_ = false, stage_pin_failed_said_ = false;   ///< the one-time notes in claim_stage
     // #1237: per stage buffer, the event recorded after the last asynchronous copy out of it (note_async_read); a
     // buffer is refilled only once that event has completed.  cudaEvent_t, stored untyped (no cuda_runtime.h here).
-    std::vector<void*> stage_ev_;
-    std::vector<char> stage_ev_live_;                 ///< a copy was queued since the buffer was last waited for
+    std::vector<StageReadEvents> stage_ev_;            ///< bounded receipts for overlapping reads on any device
     std::unordered_map<const uint8_t*, size_t> stage_idx_;   ///< buffer address -> index (the buffers never move)
     void stage_free_events();
     std::atomic<uint64_t> stage_fence_waits_{0};      ///< refills that had to wait for a queued copy

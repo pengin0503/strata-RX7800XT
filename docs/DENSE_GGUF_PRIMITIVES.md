@@ -70,8 +70,18 @@ negative/refusal tests. Use an incremental build only for the listed targets
 when they need rebuilding. The expert fixture can consume multiple unique
 pairs at one H/FF size in one process with its existing dimension overrides;
 no model weights are loaded. A dense fixture with a matching format but a
-different shape remains explicitly a coverage gap. For independent Q4_1
-and Q2_K candidates the test receives only that format's trial toggle.
+different shape is still a coverage gap in the legacy fixed sweep. The
+intake now keeps that sweep intact and additionally chooses up to four exact
+dimensions per format (use `--exact-dense-limit 0` to run only the legacy
+sweep, maximum eight). It ranks deduplicated dimensions across layers and
+related models by tensor count, then reference size. Each additional shape
+must satisfy the actual format block, K alignment, 8,192 per dimension and
+2,097,152 element reference budget. Unknown rank-two `.weight` roles can
+suggest bounded synthetic shapes, **without** identifying their operators.
+Budget exclusions and untested shapes remain in `dense_shape_selection`;
+the receipt must identify every requested K and N exactly once. Q4_1 and
+Q2_K candidates receive only that format's trial toggle. This checks
+primitive numerical parity, not the real tensor values or graph semantics.
 
 Optional `--execute --backend hip --build-dir build-rx --amd-uuid GPU-... --nvidia-uuid GPU-...`
 re-reads the *local* current CTest inventory, checks the configured target
@@ -109,3 +119,20 @@ builds just those targets once, then reads the catalog again to get the actual
 executables. No unrelated full build or CUDA test on a HIP-only configuration
 is requested. The optional same-boot receipt cache can still avoid repeating
 successful synthetic execution after CMake confirms its binary is unchanged.
+
+For a new model's quantization variants, pass additional GGUFs with
+`--related-model /path/another.gguf` (up to eight distinct artifact sets).
+Each model retains its own inventory, missing/unsupported roles and layer IDs;
+the joint fixture list deduplicates the actual dense wire IDs and expert
+H/FF/format pairs across every input. Exact duplicate artifact sets and shared
+shard headers are read once. Unclassified logical tensor roles are grouped by
+real format and shape, not automatically treated as dense or expert support.
+
+With `--execute --backend both --hip-build-dir build-rx --cuda-build-dir build-nv`
+and both UUIDs, a single intake verifies the configuration of each separate
+backend and runs its matching synthetic fixtures serially. `--build-selected`
+optionally builds those targets and `--reuse-receipts` remains available.
+A single-backend execution now needs only that device's UUID; the unrelated
+runtime/GPU probe is not required. Both-device mode still validates both
+physical cards, and the configured positive fixtures are kept separate.
+This is primitive-level evidence, not a mixed-GPU execution or a model pass.

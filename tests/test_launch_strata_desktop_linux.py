@@ -115,6 +115,7 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
         self.rocminfo_file = write_text(self.base / "rocminfo.txt", ROCMINFO_AGENT2_DGPU)
         self.drm_root = create_dual_gpu_drm(self.base / "drm", dgpu_connected=True, igpu_connected=False)
         self.swappiness_file = write_text(self.base / "swappiness", "0\n")
+        self.proc_swaps = write_text(self.base / "swaps", "Filename Type Size Used Priority\n")
         self.proc_mounts = write_text(
             self.base / "mounts",
             f"/dev/nvme1n1p1 {self.models_dir} ntfs3 ro,relatime 0 0\n",
@@ -140,6 +141,8 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
                 str(self.models_dir),
                 "--mock-swappiness-file",
                 str(self.swappiness_file),
+                "--mock-proc-swaps",
+                str(self.proc_swaps),
                 "--mock-proc-mounts",
                 str(self.proc_mounts),
                 "--mock-memlock",
@@ -342,6 +345,14 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
         self.assertEqual(res_headless.returncode, 0, msg=res_headless.stderr)
         self.assertIn("Neither DISPLAY nor WAYLAND_DISPLAY is set", res_headless.stdout)
         self.assertIn("Preflight summary: 0 fail(s), 1 warning(s)", res_headless.stdout)
+
+        # The production zram warning remains tested, but runner swap cannot
+        # leak into the deterministic no-swap fixture.
+        zram=write_text(self.base/"swaps_zram", "Filename Type Size Used Priority\n/dev/zram0 partition 4096 0 100\n")
+        res_zram=self.run_launcher(["--check-only","--mock-proc-swaps",str(zram)])
+        self.assertEqual(res_zram.returncode,0,msg=res_zram.stderr)
+        self.assertIn("with zram-only swap",res_zram.stdout)
+        self.assertIn("Preflight summary: 0 fail(s), 1 warning(s)",res_zram.stdout)
 
         # Warnings: rw mount, swappiness=60, low memlock
         rw_mounts = write_text(

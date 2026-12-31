@@ -1104,6 +1104,34 @@ void test_gguf_wire() {
         assert(!cut.read_le_integral_array(got,SIZE_MAX/sizeof(int32_t)+1));
         assert(cut.read_le_integral_array<int32_t>(nullptr,0));
     }
+    {
+        // Field-limit rejection happens after only the wire length; no
+        // output allocation/write and no metadata budget charge.
+        std::vector<uint8_t> blob;
+        append_le_u64(blob, 6);
+        blob.insert(blob.end(), {'a','b',0,'c','d','e'});
+        GgufCursorLimits limits;
+        limits.max_total_kv_bytes=14;
+        GgufCursor rejected(blob.data(),blob.size(),limits);
+        std::string out="sentinel",error;
+        assert(!rejected.read_string_bounded(out,5,true,&error));
+        assert(rejected.pos()==8 && out=="sentinel" && rejected.charge_kv_bytes(14));
+        GgufCursor mem(blob.data(),blob.size(),limits);
+        assert(mem.read_string_bounded(out,6,true,&error));
+        assert(out==std::string("ab\0cde",6) && mem.pos()==blob.size());
+        assert(!mem.charge_kv_bytes(1));
+        for (bool buffered : {false,true}) {
+            auto* f=std::tmpfile(); assert(f);
+            assert(std::fwrite(blob.data(),1,blob.size(),f)==blob.size()); std::rewind(f);
+            GgufCursor file(f,blob.size(),limits); file.set_buffered_read(buffered);
+            std::string file_out;
+            assert(file.read_string_bounded(file_out,6,true,&error));
+            assert(file_out==out && file.pos()==mem.pos());
+            std::fclose(f);
+        }
+        GgufCursor truncated(blob.data(),blob.size()-1,limits);
+        assert(!truncated.read_string_bounded(out,6,true,&error) && out==std::string("ab\0cde",6));
+    }
     static_assert(is_valid_gguf_value_type(0u));
     static_assert(is_valid_gguf_value_type(12u));
     static_assert(!is_valid_gguf_value_type(13u));

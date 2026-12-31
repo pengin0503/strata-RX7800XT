@@ -49,6 +49,27 @@ const DotX4Kernel* dot_x4_kernel(Type w, Arith a) noexcept;
 /// Every kernel the layer has for (w, a), best first, whether or not this CPU can run it (tests, benches, the oracle tool).
 int dot_kernels(Type w, Arith a, const DotKernel** out, int cap) noexcept;
 
+struct ActKernel;
+// Resolve the complete compatible CPU dot/activation contract before
+// touching any buffers. Fallback selection has to use the *actual* dot
+// arithmetic, not an independently selected preferred activation type.
+// The optional x4 kernel must share that same contract.
+struct QuantizedRowDotPlan {
+    const DotKernel* dot = nullptr;
+    const DotX4Kernel* dot_x4 = nullptr;
+    const ActKernel* activation = nullptr;
+    size_t weight_row_bytes = 0;
+    size_t activation_row_bytes = 0;
+    int elements = 0;
+    explicit operator bool() const noexcept { return dot && activation; }
+};
+QuantizedRowDotPlan prepare_quantized_row_dot(Type weight, int64_t elements,
+    Arith preferred, Isa max_isa, bool allow_same_type_act = true) noexcept;
+inline QuantizedRowDotPlan prepare_quantized_row_dot(Type weight, int64_t elements,
+    Arith preferred, bool allow_same_type_act = true) noexcept {
+    return prepare_quantized_row_dot(weight, elements, preferred, best_isa(), allow_same_type_act);
+}
+
 /// The Generic scalar reference.  Aborts for a type without one.
 void dot_ref(Type w, int n, float* s, const void* wrow, const void* act);
 

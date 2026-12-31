@@ -24,7 +24,8 @@ function writeRawGGUF(file,{version=3,entries=[],tensors=[],payloadBytes=64}={})
   ...entries.map(([key,type,value])=>Buffer.concat([str(key),u32(type),scalar(type,value)])),
   ...tensors.map(({name='test.weight',dims=[16],type=0,offset=0})=>Buffer.concat([str(name),u32(dims.length),...dims.map(u64),u32(type),u64(offset)])),
  ]);
- const pad=Buffer.alloc((32-header.length%32)%32);
+ const alignment=entries.find(([key])=>key==='general.alignment')?.[2] ?? 32;
+ const pad=Buffer.alloc((alignment-header.length%alignment)%alignment);
  const bytes=Buffer.concat([header,pad,Buffer.alloc(payloadBytes)]);
  writeFileSync(file,bytes);
  return bytes;
@@ -42,6 +43,16 @@ test('bounded reader gets real metadata and rejects fake extensions, partial ten
  const mmproj=join(root,'mmproj-model-f16.gguf');ggufFixture(mmproj);assert.throws(()=>inspectLocalModel(mmproj),/mmproj/);
  const adapter=join(root,'lora.gguf');writeRawGGUF(adapter,{entries:[['general.architecture',8,'llama'],['general.type',8,'adapter']],tensors:[{dims:[16],type:0,offset:0}]});assert.throws(()=>inspectLocalModel(adapter),/adapter/);
  const oversized=Buffer.alloc(24);oversized.write('GGUF');oversized.writeUInt32LE(3,4);oversized.writeBigUInt64LE(2n**63n,8);writeFileSync(file,oversized);assert.throws(()=>readGGUF(file),/unsupported integer/);
+});
+
+test('portable intake recognizes rank eight and non-power-of-two GGUF alignment without broadening native execution admission',t=>{
+ const root=fixture(t),file=join(root,'portable.gguf');
+ for(const version of [2,3]){
+  writeRawGGUF(file,{version,entries:[['general.alignment',4,24]],tensors:[{dims:[16,1,1,1,1,1,1,1],type:0,offset:0}]});
+  assert.equal(readGGUF(file).parameters,16);
+ }
+ writeRawGGUF(file,{tensors:[{dims:[16,1,1,1,1,1,1,1,1],type:0,offset:0}]});
+ assert.throws(()=>readGGUF(file),/dimension|rank/i);
 });
 
 test('choosing any shard finds the first, validates every shard and catches missing or mismatched sets',t=>{

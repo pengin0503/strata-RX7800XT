@@ -1,7 +1,9 @@
 // engine/tests/quant/ink_gguf_transcode_test.cpp - Unit tests for GGUF_RAW -> S_K streaming expert transcoder
 // and Level Zero V1 default guard (Battlemage B70 oneMKL crash fix).
 // MIT License - Copyright (c) 2026 Strata contributors
+#include <bit>
 #include <cmath>
+#include <limits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -140,8 +142,61 @@ static bool test_gguf_raw_expert_transcode(uint32_t ggml_type, SkCode want_code,
     return c >= min_cos;
 }
 
-int main() {
+static bool test_prepared_row_decoder() {
+    namespace sq = strata::quant;
     bool ok = true;
+    // Whole-row geometry must not silently floor alignment or wrap a
+    // negative width into a huge positive size_t.
+    ok &= ink2::gguf_detail::gguf_row_bytes(19, 2305) == 0;
+    ok &= ink2::gguf_detail::gguf_row_bytes(0, -1) == 0;
+    ok &= !sq::prepare_f32_row_decoder(sq::Type::Q4_K, 257);
+    ok &= !sq::prepare_f32_row_decoder(static_cast<sq::Type>(43), 256);
+    ok &= !sq::prepare_f32_row_decoder(sq::Type::F32, INT64_MAX);
+    strata::TensorInfo ti;
+    ti.shape={256,4};
+    ok &= ink2::gguf_detail::gguf_has_rows(ti,3,256);
+    ok &= !ink2::gguf_detail::gguf_has_rows(ti,5,256);
+    ok &= !ink2::gguf_detail::gguf_has_rows(ti,4,128);
+
+    // Deliberately unaligned source for scalar formats; all possible BF16
+    // and FP16 bit patterns with both previous NaN semantics.
+    std::vector<uint8_t> bytes(1+65536*2);
+    std::vector<float> out(65536);
+    for (uint32_t i=0;i<65536;++i) {
+        const uint16_t h=static_cast<uint16_t>(i);
+        std::memcpy(bytes.data()+1+2*i,&h,2);
+    }
+    auto bf=sq::prepare_f32_row_decoder(sq::Type::BF16,65536);
+    ok &= bf && bf.row_bytes()==65536*2 && bf.decode(bytes.data()+1,out.data());
+    for(uint32_t i=0;i<65536;++i) ok &= std::bit_cast<uint32_t>(out[i])==(i<<16);
+    auto f16=sq::prepare_f32_row_decoder(sq::Type::F16,65536);
+    ok &= f16 && f16.decode(bytes.data()+1,out.data());
+    for(uint32_t i=0;i<65536;++i) {
+        const float ref=sq::fp16_to_fp32(static_cast<uint16_t>(i));
+        ok &= std::bit_cast<uint32_t>(out[i])==std::bit_cast<uint32_t>(ref);
+    }
+    auto rawhalf=sq::prepare_f32_row_decoder(sq::Type::F16,65536,sq::HalfNanPolicy::PreservePayload);
+    ok &= rawhalf && rawhalf.decode(bytes.data()+1,out.data());
+    for(uint32_t i=0;i<65536;++i) {
+        const uint32_t ref=(i&0x7fffu)>0x7c00u ? ((i&0x8000u)<<16)|0x7f800000u|((i&0x3ffu)<<13)
+            :std::bit_cast<uint32_t>(sq::fp16_to_fp32(static_cast<uint16_t>(i)));
+        ok &= std::bit_cast<uint32_t>(out[i])==ref;
+    }
+    ok &= !bf.decode(nullptr,out.data());
+
+    // Prepared packed rows remain bit-identical to the established decoder.
+    std::vector<uint8_t> packed(144*2,0x11);
+    const auto q=sq::prepare_f32_row_decoder(sq::Type::Q4_K,512);
+    std::vector<float> direct(512),ref(512);
+    ok &= q && q.row_bytes()==packed.size() && q.decode(packed.data(),direct.data());
+    ok &= sq::dequant_row(sq::Type::Q4_K,packed.data(),ref.data(),512);
+    ok &= std::memcmp(direct.data(),ref.data(),512*sizeof(float))==0;
+    std::printf("prepared CPU row decoder all-half/shape/quant parity: %s\n",ok?"PASS":"FAIL");
+    return ok;
+}
+
+int main() {
+    bool ok = test_prepared_row_decoder();
     ok &= test_sk_roundtrip(SkCode::S4_K, 0.994f);
     ok &= test_sk_roundtrip(SkCode::S6_K, 0.9997f);
     ok &= test_sk_roundtrip(SkCode::S8_K, 0.99997f);

@@ -622,7 +622,12 @@ class TestForkBugRegressionInvariants(unittest.TestCase):
         self.assertIn("call_raw(", fl_hpp)
         self.assertIn("send_frame_raw(", fl_cpp)
         self.assertIn("call_raw(", fl_cpp)
-        self.assertIn("iovec iov[2]", fl_cpp)
+        # R6 generalizes the original header+payload iovec to one header
+        # and up to three existing contiguous source regions; no repacking.
+        self.assertIn("struct iovec iov[4]", fl_cpp)
+        self.assertIn("segments[] = {head, payload, payload2, payload3}", fl_cpp)
+        self.assertIn("msg.msg_iovlen = niov", fl_cpp)
+        self.assertIn("::sendmsg(fd, &msg", fl_cpp)
 
     def test_r47_1to1_optin_wiring_and_hip_prototypes(self):
         # The Node flag-coverage test checks all generated presets. This

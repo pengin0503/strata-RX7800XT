@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -94,3 +95,75 @@ def fingerprint(path: Path, *, cache_path: Path | None = DEFAULT_CACHE) -> Finge
             except (sqlite3.Error, OSError):
                 pass
     return Fingerprint(full, head, ident, hit)
+
+# Match native gguf_split_paths, preserving symlink spelling and extension case.
+_SPLIT_GGUF = re.compile(r"(.+)-([0-9]{5})-of-([0-9]{5})(\.[gG][gG][uU][fF])")
+
+
+def gguf_artifact_paths(path: Path) -> tuple[Path, ...]:
+    match = _SPLIT_GGUF.fullmatch(path.name)
+    if match:
+        stem, ordinal, total, suffix = match.groups()
+        if 1 <= int(ordinal) <= int(total):
+            return tuple(path.with_name(f"{stem}-{i:05d}-of-{total}{suffix}")
+                         for i in range(1, int(total) + 1))
+    return (path,)
+
+
+@dataclass(frozen=True)
+class ArtifactGroup:
+    sha256: str
+    parts: tuple[tuple[Path, Fingerprint], ...]
+
+    @property
+    def head_sha256(self) -> str:
+        return self.parts[0][1].head_sha256
+
+    @property
+    def cache_hit(self) -> bool:
+        return all(fp.cache_hit for _, fp in self.parts)
+
+    def still_current(self) -> bool:
+        return all(fp.still_current(path) for path, fp in self.parts)
+
+    def manifest(self) -> list[dict]:
+        return [{"path": str(path), "sha256": fp.sha256, "bytes": fp.identity[2]}
+                for path, fp in self.parts]
+
+
+def fingerprint_group(path: Path, *, split_gguf: bool = False,
+                      cache_path: Path | None = DEFAULT_CACHE,
+                      memo: dict | None = None) -> ArtifactGroup:
+    """Fingerprint the complete ordered model, not only its metadata shard.
+
+    Preflight every member before touching multi-GB weights. The aggregate is
+    domain-separated and path-independent, while single-file hashes retain
+    their previous meaning. Record original paths to catch symlink retargets.
+    """
+    paths = gguf_artifact_paths(Path(path)) if split_gguf else (Path(path),)
+    stamps = []
+    for member in paths:
+        st = member.stat()
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"not a regular artifact: {member}")
+        stamps.append(stat_identity(st))
+    if memo is None:
+        memo = {}
+    parts = []
+    for member, stamp in zip(paths, stamps):
+        fp = memo.get(stamp)
+        if fp is None:
+            fp = fingerprint(member, cache_path=cache_path)
+            memo[stamp] = fp
+        if fp.identity != stamp or not fp.still_current(member):
+            raise OSError(f"artifact changed while verifying: {member}")
+        parts.append((member, fp))
+    digest = parts[0][1].sha256
+    if len(parts) > 1:
+        ordered = [[fp.identity[2], fp.sha256] for _, fp in parts]
+        digest = hashlib.sha256(b"strata-gguf-shards-v1\0" +
+                                json.dumps(ordered, separators=(",", ":")).encode("ascii")).hexdigest()
+    group = ArtifactGroup(digest, tuple(parts))
+    if not group.still_current():
+        raise OSError(f"artifact set changed while verifying: {path}")
+    return group

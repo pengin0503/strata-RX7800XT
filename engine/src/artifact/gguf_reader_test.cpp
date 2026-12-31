@@ -69,6 +69,34 @@ std::filesystem::path write_gguf(const std::vector<std::string>& names, bool hea
 
 int main() {
     std::printf("gguf_reader_test\n");
+    // Physical recognition must never imply legacy artifact/GPU admission.
+    {
+        const auto* q8k = strata::quant::gguf_wire_layout(15u);
+        const auto* fp8 = strata::quant::gguf_wire_layout(43u);
+        check(q8k && q8k->elements == 256 && q8k->bytes == 292, "physical-only Q8_K geometry");
+        check(fp8 && fp8->elements == 1 && fp8->bytes == 1, "physical-only F8_E4M3 geometry");
+        for (uint32_t id = 0; id < 256; ++id) {
+            const bool expected = (id <= 24 && id != 4 && id != 5 && id != 15) ||
+                id == 29 || id == 30 || id == 39 || id == 40 || id == 42 ||
+                (id >= 143 && id <= 149);
+            int ne=-7, nb=-9;
+            const bool admitted = strata::block_geometry(id, ne, nb);
+            check(admitted == expected, "legacy artifact geometry role unchanged");
+            const auto* wire = strata::quant::gguf_wire_layout(id);
+            if (admitted) check(wire && uint32_t(ne)==wire->elements && uint32_t(nb)==wire->bytes,
+                                "legacy artifact geometry equals physical layout");
+            else check(ne==-7 && nb==-9, "failed geometry does not publish output");
+        }
+        check(!strata::quant::gguf_wire_layout(255u) && !strata::quant::gguf_wire_layout(UINT32_MAX),
+              "unknown physical wire IDs are closed");
+        check(strata::quant::fixed_block_wire_bytes(256,98,512,256) == 196,
+              "two complete fixed block rows");
+        check(!strata::quant::fixed_block_wire_bytes(256,98,512,128),
+              "physical shape must not share blocks between rows");
+        check(!strata::quant::fixed_block_wire_bytes(1,8,UINT64_MAX),
+              "physical byte count overflow is closed");
+    }
+
     {
         const auto path = write_gguf({"blk.0.attn_q.weight", "blk.0.attn_k.weight"});
         std::string err;

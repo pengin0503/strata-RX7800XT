@@ -239,6 +239,15 @@ std::vector<uint8_t> make_kv_u32_array(std::string_view k, const std::vector<uin
 }
 
 void test_ggml_wire_layouts(const ScopedTempDir& dir) {
+  // All Nemo metadata-enabled wire IDs match generated physical geometry.
+  for (uint32_t id=0;id<256;++id) {
+    const auto* physical=strata::quant::gguf_wire_layout(id);
+    const auto* nemo=ggml_block_layout(id);
+    const bool expected=(id<=30 && id!=4 && id!=5) || (id>=39 && id<=42);
+    CHECK((nemo!=nullptr)==expected);
+    if(nemo) CHECK(nemo==physical && ggml_block_layout(nemo->name)==nemo);
+  }
+  CHECK(!ggml_block_layout(43) && strata::quant::gguf_wire_layout(43));
   // Hand-sized blocks from GGML, independent of planning estimates in QuantFormatSpec.
   struct Case {
     uint32_t id;

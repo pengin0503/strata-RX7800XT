@@ -79,10 +79,10 @@ def pareto(rows):
         for other, w in rows)]
 
 
-def _run(cmd, timeout):
+def _run(cmd, timeout, env=None):
     # Kill the entire benchmark process group if the model load stalls or the
     # operator stops. A leftover GPU child would bias every subsequent arm.
-    p = subprocess.Popen(cmd, start_new_session=True)
+    p = subprocess.Popen(cmd, start_new_session=True, env=env)
     try:
         return p.wait(timeout=timeout)
     except (subprocess.TimeoutExpired, KeyboardInterrupt):
@@ -173,12 +173,102 @@ def run_search(common, output, candidates, rounds, timeout, compare, launch=_run
     return 0 if summary["complete"] else 1
 
 
+def run_flag_search(common,output,flags,rounds,timeout,compare,compare_self,launch=_run,parent_env=None):
+    """Shared *fresh* OFF baseline per round; never reuse timings across campaigns."""
+    from kfd_flag_screen import recorded_trial
+    output.mkdir(parents=True,exist_ok=False)
+    env=dict(os.environ if parent_env is None else parent_env)
+    env.update({f:"0" for f in flags})
+    common=common+["--observe-flags",",".join(flags)]
+    axes=[list(x) for x in AXES] + [[f"long_{i}",stage]
+             for i in range(common.count("--long-prompt-file")) for stage in ("prefill","decode")]
+    summary=dict(scope="shared-baseline-single-flag-screen",release_gate_eligible=False,complete=False,
+                 axes=axes,trials=[],ratios={},pareto=[],skipped={},model_load_attempts=0,
+                 independent_pair_loads=2*len(flags)*rounds,shared_upper_bound=(len(flags)+1)*rounds)
+    values={f:[] for f in flags}
+    def save():
+        tmp=output/"summary.tmp"
+        tmp.write_text(json.dumps(summary,indent=2)+"\n")
+        tmp.replace(output/"summary.json")
+    def run_arm(n,name,kwargs,ref=None):
+        dest=output/f"round-{n+1}-{name}.json"
+        cmd=common+["--output",str(dest)]
+        if ref is not None:cmd+=["--baseline-json",str(ref)]
+        t=time.monotonic()
+        summary["model_load_attempts"]+=1  # attempted load; preflight may reject earlier
+        rc=launch(cmd,timeout,kwargs)
+        summary["trials"].append(dict(round=n+1,arm=name,returncode=rc,
+                                      wall_s=time.monotonic()-t,report=dest.name if dest.is_file() else None))
+        save()
+        if not dest.is_file():
+            raise ValueError(f"{name}: no observation report")
+        doc=json.loads(dest.read_text())
+        if doc.get("observed_flags")!=flags or doc.get("scope")!="short-placement-screen":
+            raise ValueError(f"{name}: incorrect observation scope")
+        return rc,dest,doc
+    save()
+    try:
+        for n in range(rounds):
+            rc,ref,base=run_arm(n,"baseline",env.copy())
+            if rc or base.get("active_trial") is not None or not compare_self(base,base).get("comparable"):
+                raise ValueError("baseline rejected; further board time stopped")
+            order=flags if n%2==0 else list(reversed(flags))
+            for name in order:
+                if name in summary["skipped"]:continue
+                receipt=(recorded_trial(base,name).get("observed_processes") or {}).get("batch")
+                if receipt is None:
+                    summary["skipped"][name]=f"round {n+1}: no completed eligible OFF opportunities; candidate not loaded"
+                    save()
+                    continue
+                rc,_,cand=run_arm(n,name,{**env,name:"1"},ref)
+                if cand.get("active_trial")!=name:
+                    raise ValueError(f"{name}: wrong active flag")
+                if rc:
+                    # A clean but unadopted alternative cannot give a speed
+                    # ratio. Only that candidate is discarded; any genuine
+                    # workload/VRAM/swap/quality failure stops the campaign.
+                    gates=cand.get("gates") or {}
+                    if (gates.get("flag_adoption_ok") is False
+                            and all(v is not False for k,v in gates.items() if k!="flag_adoption_ok")
+                            and cand.get("zero_swap_at_bounds") is True and cand.get("artifact_set_stable") is True):
+                        summary["skipped"][name]="candidate not adopted; no measured ratio"
+                        save()
+                        continue
+                    raise ValueError(f"{name}: failed measurement/safety gate")
+                v=vector(base,cand,lambda a,b:compare(a,b,name))
+                if v is None or len(v)!=len(axes):
+                    raise ValueError(f"{name}: comparison was not matched")
+                values[name].append(v)
+                save()
+            if not any(f not in summary["skipped"] for f in flags):break
+        eligible=[]
+        for name in flags:
+            rows=values[name]
+            if name not in summary["skipped"] and len(rows)==rounds:
+                med=[statistics.median(x) for x in zip(*rows)]
+                summary["ratios"][name]=dict(medians=med,minima=[min(x) for x in zip(*rows)],
+                                             maxima=[max(x) for x in zip(*rows)])
+                eligible.append((name,med))
+        summary["pareto"]=pareto(eligible)
+        summary["complete"]=bool(eligible)
+        save()
+        return 0 if eligible else 1
+    except (OSError,ValueError,KeyError,TypeError,subprocess.TimeoutExpired,KeyboardInterrupt) as exc:
+        summary["failure"]=str(exc) or "interrupted"
+        save()
+        return 1
+
+
 def main(argv=None):
-    from kfd_unified_bench import matched_placement_screen
+    from kfd_unified_bench import matched_placement_screen,matched_flag_screen
+    from kfd_flag_screen import parse_observed_flags,PF_TAIL,SORTED,COUNTER_FLAGS
     p=argparse.ArgumentParser(description=__doc__)
     for key in ("binary","hsaco-dir","model","draft-model","depth-json","output-dir"):
         p.add_argument("--"+key, type=Path, required=True)
-    p.add_argument("--splits", default="off,auto")
+    p.add_argument("--splits", help="placement candidates (default off,auto)")
+    p.add_argument("--flags",help="single-runtime-flag candidates; share one OFF baseline per round")
+    p.add_argument("--gpu2",choices=("off","cuda","auto"),help="fixed placement for flag search (default auto)")
+    p.add_argument("--ffn-split-nv",type=int,default=0,help="fixed explicit CUDA split for flag search")
     p.add_argument("--rounds", type=int, default=2)
     p.add_argument("--timeout", type=float, default=600., help="per arm, including model load")
     p.add_argument("--ctx", type=int, default=4096)
@@ -195,12 +285,25 @@ def main(argv=None):
     p.add_argument("--plan",action="store_true",help="show exact work, no files or GPU runs")
     a=p.parse_args(argv)
     try:
-        candidates=splits(a.splits)
+        if a.flags:
+            if a.splits is not None:raise ValueError("choose placement or single-flag search")
+            candidates=parse_observed_flags(a.flags)
+            gpu2=a.gpu2 or "auto"
+            if gpu2=="off" and (a.ffn_split_nv or any(f in COUNTER_FLAGS for f in candidates)):
+                raise ValueError("CUDA flag search needs fixed CUDA placement")
+            if PF_TAIL in candidates and a.variant in ("prefill1","prefill16","prefill32","prefill64"):
+                raise ValueError("PF tail requires PF128+")
+            if SORTED in candidates and a.dflash2=="off":
+                raise ValueError("sorted merge needs DFlash2")
+        else:
+            if a.gpu2 is not None or a.ffn_split_nv:
+                raise ValueError("fixed GPU placement applies only to --flags")
+            candidates=splits(a.splits or "off,auto")
         long_cases(a.long_prompt_file,a.long_max_new)  # validate cheap inputs before starting any board work
     except (OSError,ValueError) as exc:
         p.error(str(exc))
-    if not (2<=len(candidates)<=16 and 1<=a.rounds<=5 and math.isfinite(a.timeout) and a.timeout>0
-            and a.ctx>0 and a.shortlist>0 and a.max_vram_mib>0 and a.long_max_new<=a.ctx):
+    if not ((1 if a.flags else 2)<=len(candidates)<=16 and 1<=a.rounds<=5 and math.isfinite(a.timeout) and a.timeout>0
+            and a.ctx>0 and a.shortlist>0 and a.max_vram_mib>0 and a.long_max_new<=a.ctx and a.ffn_split_nv>=0):
         p.error("2..16 placements and 1..5 rounds; finite positive timeout, context and limits required")
     common=[sys.executable,str(Path(__file__).with_name("kfd_unified_bench.py")),"--screen","--fail-fast"]
     for key in ("binary","hsaco-dir","model","draft-model","depth-json","ctx","shortlist","dflash2","card","max-vram-mib","expected-model-sha256","expected-draft-sha256","variant"):
@@ -211,11 +314,20 @@ def main(argv=None):
         common.extend(("--long-prompt-file",str(path)))
     if a.long_prompt_file:
         common.extend(("--long-max-new",str(a.long_max_new)))
+    if a.flags:
+        common.extend(("--gpu2",gpu2))
+        if a.ffn_split_nv:
+            common.extend(("--ffn-split-nv",str(a.ffn_split_nv)))
+    loads=(len(candidates)+1 if a.flags else len(candidates))*a.rounds
     if a.plan:
         print(json.dumps(dict(common=common,candidates=candidates,rounds=a.rounds,
-                              model_loads=len(candidates)*a.rounds, max_prompt_runs=((8 if a.include_wrap else 7)+len(a.long_prompt_file))*len(candidates)*a.rounds,
+                              model_loads=loads, max_prompt_runs=((8 if a.include_wrap else 7)+len(a.long_prompt_file))*loads,
+                              independent_pair_loads=2*len(candidates)*a.rounds if a.flags else None,
                               timeout_per_arm_s=a.timeout,release_gate_eligible=False),indent=2))
         return 0
+    if a.flags:
+        return run_flag_search(common,a.output_dir,candidates,a.rounds,a.timeout,
+                               matched_flag_screen,matched_placement_screen)
     return run_search(common,a.output_dir,candidates,a.rounds,a.timeout,matched_placement_screen)
 
 

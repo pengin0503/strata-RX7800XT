@@ -10,6 +10,7 @@
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_model_contract.hpp"
 #include "kfd_rope_phase.hpp"
+#include "kfd_global_kv_2bit.hpp"
 #include "../glimmer/hip/glimmer_post_norm_contract.hpp"
 #include <bit>
 #include "kfd_hetero_2gpu.hpp"
@@ -909,7 +910,8 @@ static void test_ffn_down_inputs() {
     constexpr uint32_t types[]={12,13,14,18,21,8,0xffffffffu};
     for(unsigned a:types)for(unsigned b:types)for(unsigned c:types)for(unsigned d:types){
         const bool all_iq=(a==18||a==21)&&(b==18||b==21)&&(c==18||c==21)&&(d==18||d==21);
-        const bool all_fp16=(a>=12&&a<=14)&&(b>=12&&b<=14)&&(c>=12&&c<=14)&&(d>=12&&d<=14);
+        const auto fp16=[](uint32_t t){return t==8||(t>=12&&t<=14);};
+        const bool all_fp16=fp16(a)&&fp16(b)&&fp16(c)&&fp16(d);
         auto demand=row_activation_demand(a,b,c,d);
         KFD_CHECK(demand.packed_only()==all_iq);
         KFD_CHECK(demand.f16_only()==all_fp16);
@@ -1033,6 +1035,96 @@ static void test_mma_outputs() {
     for (int r = 0; r < 16; ++r)
         for (int c = 0; c < 32; ++c)
             KFD_CHECK(tile[r][MmaOutput::shared_column(r, c)] == r * 32 + c + 1);
+}
+
+static void test_cuda_q8_tile8_contract() {
+    using namespace cuda_ffn;
+    // Admission is separate from wire geometry. Existing five formats are
+    // unchanged, Q8 requires explicit capability and unknown remains closed.
+    KFD_CHECK(raw_block_bytes(kGgmlQ8_0)==272);
+    KFD_CHECK(!is_supported_quant(kGgmlQ8_0) && is_supported_quant(kGgmlQ8_0,true));
+    KFD_CHECK(!is_supported_quant(255,true));
+    KFD_CHECK(ffn_quant::matrix_bytes(kGgmlQ8_0,64,512)==64u*544u);
+    KFD_CHECK(!ffn_quant::matrix_bytes(kGgmlQ8_0,64,32));
+    KFD_CHECK(!ampere_fuse_q6_gu(true,kGgmlQ6K,kGgmlQ8_0));
+    KFD_CHECK(ampere_needs_generic_gu(true,1,kGgmlQ6K,kGgmlQ8_0,true));
+    KFD_CHECK(!ampere_needs_generic_gu(false,1,kGgmlQ8_0,kGgmlQ8_0,false));
+    // Every raw byte has exactly one tile destination, and each coalesced
+    // lane word corresponds to the expected signed weight fragment.
+    std::array<uint8_t,Q8Tile8::tile_bytes> raw{},tile{},from_tile{};
+    std::array<unsigned,Q8Tile8::tile_bytes> src_seen{},dst_seen{};
+    for(unsigned i=0;i<raw.size();++i)raw[i]=static_cast<uint8_t>(i*71+(i>>3));
+    auto move=[&](size_t a,size_t b) {
+        KFD_CHECK(a<raw.size()&&b<tile.size()); ++src_seen[a]; ++dst_seen[b];
+        tile[b]=raw[a];from_tile[a]=tile[b];
+    };
+    for(int s=0;s<8;++s)for(int lane=0;lane<32;++lane) {
+        const int row=lane/4,k4=lane%4;
+        if(k4==0)for(int i=0;i<2;++i)
+            move(Q8Tile8::raw_offset(row,1,0,s)+i,Q8Tile8::scale_offset(s,row)+i);
+        for(int h=0;h<2;++h)for(int i=0;i<4;++i) {
+            const int k=Q8Tile8::code_index(h,k4,i);
+            KFD_CHECK(k==h*16+k4*2+(i>1?8:0)+(i&1));
+            move(Q8Tile8::raw_offset(row,1,0,s)+2+k,Q8Tile8::word_offset(s,h,lane)+i);
+        }
+    }
+    KFD_CHECK(raw==from_tile);
+    for(unsigned i=0;i<raw.size();++i) KFD_CHECK(src_seen[i]==1&&dst_seen[i]==1);
+    // Verify larger raw matrix addressing and exact tile row-group offsets.
+    for(int r=0;r<32;++r)for(int kb=0;kb<3;++kb)for(int s=0;s<8;++s)
+        KFD_CHECK(Q8Tile8::raw_offset(r,3,kb,s)==(size_t(r)*24+kb*8+s)*34);
+    for(int bits=0;bits<65536;++bits)
+        KFD_CHECK(Q8Tile8::finite_scale(uint16_t(bits))==((bits&0x7c00)!=0x7c00));
+    // Matrix slicing uses the exact wire size; the 32-element wire
+    // physical block is regrouped into 256-element execution blocks.
+    constexpr uint64_t dims[]{512,256};
+    KFD_CHECK(hetero::valid_split_weight(dims,256u*544u,kGgmlQ8_0,256,512));
+    KFD_CHECK(!hetero::valid_split_weight(dims,256u*544u-1,kGgmlQ8_0,256,512));
+}
+
+static void test_ampere_tail48_contract() {
+    using namespace cuda_ffn;
+    for(int m=1;m<=128;++m) {
+        const int expected=m<=16?1:m<=32?2:4;
+        KFD_CHECK(ampere_m_tiles(m,false)==expected);
+        KFD_CHECK(ampere_m_tiles(m,true)==(m>=33&&m<=48?3:expected));
+    }
+    // 48-row CTA covers each live row once, same owner/accum order as MT4,
+    // and does no work for tile 3. M1 remains its scalar special case.
+    for(int m=33;m<=48;++m) {
+        int writes[64][32]{};
+        for(int t=0;t<128;++t)for(int mt=0;mt<3;++mt)for(int half=0;half<2;++half) {
+            const int r=MmaOutput::row(t,mt,half),c=MmaOutput::column(t);
+            if(r<m){++writes[r][c];++writes[r][c+1];}
+        }
+        for(int r=0;r<64;++r)for(int c=0;c<32;++c)KFD_CHECK(writes[r][c]==(r<m?1:0));
+    }
+}
+
+static void test_ampere_dual_shape_graph() {
+    using namespace cuda_ffn;
+    for(int rows=0;rows<=64;++rows) for(bool enabled:{false,true}) {
+        KFD_CHECK(I8ReplayShape::secondary_rows(rows,enabled)==(enabled&&rows>1?1:0));
+    }
+    const I8ReplayShape primary{16,true,true}, secondary{1,false,false};
+    for(int rows=1;rows<=64;++rows) for(bool fp16:{false,true})
+     for(bool keep:{false,true}) for(bool profile:{false,true})
+      for(bool direct:{false,true}) for(bool ready:{false,true}) {
+        const bool eligible=rows==1&&!fp16&&!keep&&!profile&&!direct;
+        KFD_CHECK(I8ReplayShape::secondary_eligible(primary,secondary,rows,fp16,keep,profile,direct)==eligible);
+        const auto chosen=I8ReplayShape::select(primary,true,secondary,ready,rows,fp16,keep,profile,direct);
+        const int expected=direct||profile?-1:rows==16&&fp16&&keep?0:eligible&&ready?1:-1;
+        KFD_CHECK(chosen==expected);
+    }
+    KFD_CHECK(!I8ReplayShape::secondary_eligible({1,false,false},secondary,1,false,false,false,false));
+    KFD_CHECK(!I8ReplayShape::secondary_eligible({},secondary,1,false,false,false,false));
+    AmpereExecutionReceipt capture(true),process(true);
+    capture.note_graph(true,true);
+    process.add_if_complete(capture,false);
+    KFD_CHECK(process.graph_selected==0 && process.graph_eligible==0);
+    process.add_if_complete(capture,true);
+    process.note_graph(true,false);
+    KFD_CHECK(process.graph_selected==1 && process.graph_eligible==2);
 }
 
 static void test_ampere_execution_receipt() {
@@ -1601,6 +1693,57 @@ static void test_hetero_repack_budget() {
                                   [](int) { return true; }, submit, 8));
 }
 
+static void test_iq3_row_native_scales() {
+    using namespace cuda_ffn;
+    int seen[128]{};
+    for(int t=0;t<128;++t) {
+        const int r=Iq3ScaleTileLayout::row_thread(t),b=Iq3ScaleTileLayout::block_thread(t);
+        ++seen[Iq3ScaleTileLayout::shared_slot(b,r)];
+    }
+    for(auto n:seen)KFD_CHECK(n==1);
+    // Each warp covers four rows * eight blocks. Both direct shared writes
+    // and the eight consumer row groups for a fixed block hit unique banks.
+    for(int w=0;w<4;++w) {
+        bool banks[32]{};
+        for(int t=w*32;t<(w+1)*32;++t) {
+            const int bank=Iq3ScaleTileLayout::shared_slot(Iq3ScaleTileLayout::block_thread(t),Iq3ScaleTileLayout::row_thread(t))%32;
+            KFD_CHECK(!banks[bank]);banks[bank]=true;
+        }
+    }
+    for(int b=0;b<8;++b)for(int half=0;half<2;++half) {
+        bool banks[32]{};
+        for(int r=half*8;r<half*8+8;++r) {
+            const int bank=Iq3ScaleTileLayout::shared_slot(b,r)%32;
+            KFD_CHECK(!banks[bank]);banks[bank]=true;
+        }
+    }
+    for(int h:{256,4096,6656}) for(int m:{1,8,16,65,128,511}) {
+        const int blocks=h/32;
+        std::vector<int8_t> x(static_cast<size_t>(h)*m,17);
+        std::vector<float> rm(m*blocks),bm(m*blocks);
+        for(int r=0;r<m;++r)for(int b=0;b<blocks;++b)rm[r*blocks+b]=bm[b*m+r]=float(r*blocks+b+1);
+        for(int first=0;first<m;first+=64) {
+            const int rows=std::min(64,m-first);const I8RelayChunk c{rows,h};
+            for(auto [g,u]:{std::pair{18u,21u},{12u,21u},{18u,14u},{12u,13u}}) {
+                for(bool native:{false,true}) for(bool input_rm:{false,true}) {
+                    std::vector<int8_t> buf(c.bytes()+32,-1);
+                    const bool got=c.stage(buf.data(),x.data(),input_rm?rm.data():bm.data(),m,first,input_rm,g,u,native);
+                    const bool expect=input_rm&&((g<=14 && u<=14)||(native&&rows>1));
+                    KFD_CHECK(got==expect);
+                    const float* sc=c.scales(buf.data());
+                    for(int r=0;r<rows;++r)for(int b=0;b<blocks;++b) {
+                        const size_t i=got?Iq3ScaleTileLayout::global_index(r,b,blocks):size_t(b)*rows+r;
+                        KFD_CHECK(sc[i]==rm[(first+r)*blocks+b]);
+                    }
+                    for(size_t i=c.bytes();i<buf.size();++i)KFD_CHECK(buf[i]==-1);
+                    const I8ReplayShape replay{rows,true,I8RelayChunk::keep_rows_for(g,u,native&&rows>1)};
+                    KFD_CHECK(replay.matches(rows,true,got,false)==(input_rm||!replay.row_scales));
+                }
+            }
+        }
+    }
+}
+
 static void test_hetero_relay() {
     using namespace cuda_ffn;
     hetero::GttHeteroSyncBlock sync{};
@@ -1662,7 +1805,7 @@ static void test_split_upload() {
     using namespace hetero;
     constexpr uint64_t dims[] = {1024, 8};
     constexpr uint64_t transposed[] = {8, 1024};
-    for (auto qt : {12u, 13u, 14u, 18u, 21u}) {
+    for (auto qt : {8u,12u, 13u, 14u, 18u, 21u}) {
         const auto block = ggml_raw_block_bytes(qt);
         const auto bytes = block * 4 * 8;
         KFD_CHECK(valid_split_weight(dims, bytes, qt, 8, 1024));
@@ -1790,12 +1933,57 @@ static void test_static_kernargs() {
     KFD_CHECK(host.zero_init_seen);
 }
 
+static void test_rotg4_prepared_query() {
+    using namespace strata::kfd::kv2bit;
+    constexpr uint64_t q=0x100000, out=0x200000, cap=16*32*128*4;
+    KFD_CHECK(!prepared_rotg4_q_plan(false,32,2,128,1,32,q,cap,out,cap));
+    for (uint32_t rows=1;rows<=64;++rows) {
+        for(uint32_t splits: {4u,8u,16u,32u}) {
+            const auto plan=prepared_rotg4_q_plan(true,32,2,128,rows,splits,q,cap,out,cap);
+            KFD_CHECK(bool(plan)==(rows<=16&&splits>=16&&rows*32*splits<=8192));
+            if(plan) {
+                KFD_CHECK(plan->bytes==uint64_t(rows)*32*128*sizeof(float));
+                KFD_CHECK(plan->heads==32&&plan->rows==rows);
+            }
+        }
+    }
+    KFD_CHECK(!prepared_rotg4_q_plan(true,32,2,128,1,32,q,cap,q,cap));
+    KFD_CHECK(!prepared_rotg4_q_plan(true,32,2,128,1,32,q,cap,q+4,cap));
+    KFD_CHECK(!prepared_rotg4_q_plan(true,32,2,128,1,32,q,cap,out,16383));
+    KFD_CHECK(!prepared_rotg4_q_plan(true,32,2,128,1,32,q,16383,out,cap));
+    KFD_CHECK(!prepared_rotg4_q_plan(true,32,2,128,1,32,q,cap,UINT64_MAX-3,cap));
+    KFD_CHECK(!prepared_rotg4_q_plan(true,32,2,128,1,32,0,cap,out,cap));
+    KFD_CHECK(!prepared_rotg4_q_plan(true,32,2,128,1,32,q,cap,out+2,cap));
+    KFD_CHECK(!prepared_rotg4_q_plan(true,32,4,128,1,32,q,cap,out,cap));
+    KFD_CHECK(!prepared_rotg4_q_plan(true,32,2,64,1,32,q,cap,out,cap));
+    KFD_CHECK(!prepared_rotg4_q_plan(true,32,2,128,0,32,q,cap,out,cap));
+}
+static void test_rotg4_tree_pair_plan() {
+    using namespace strata::kfd::kv2bit;
+    for(uint32_t rows=0;rows<=32;++rows) {
+        for(bool flag:{false,true}) for(bool masks:{false,true}) for(bool tree:{false,true}) {
+            const auto plan=rotg4_tree_pair_plan(flag,32,2,128,rows,masks?0x1000:0,
+                tree?0x2000:0,tree?0x3000:0);
+            KFD_CHECK(bool(plan)==(flag&&masks&&tree&&rows==16));
+            if(plan) KFD_CHECK(plan->grid_x==8&&plan->grid_y==8);
+        }
+    }
+    KFD_CHECK(!rotg4_tree_pair_plan(true,32,4,128,16,0x1000,0x2000,0x3000));
+    KFD_CHECK(!rotg4_tree_pair_plan(true,32,2,64,16,0x1000,0x2000,0x3000));
+    KFD_CHECK(!rotg4_tree_pair_plan(true,32,2,128,16,0x1001,0x2000,0x3000));
+    KFD_CHECK(!rotg4_tree_pair_plan(true,32,2,128,16,0x1000,0x2002,0x3000));
+}
 int main() {
+    test_rotg4_tree_pair_plan();
+    test_rotg4_prepared_query();
     test_static_kernargs();
     test_mma_outputs();
     test_split_upload();
     test_ampere_stage_contract();
     test_ampere_q6_fused_contract();
+    test_cuda_q8_tile8_contract();
+    test_ampere_tail48_contract();
+    test_ampere_dual_shape_graph();
     test_ampere_execution_receipt();
     test_cuda_ple_compact();
     test_df2_relay_packet();
@@ -1811,6 +1999,7 @@ int main() {
     test_df2_sorted_runs();
     test_hetero_repack_budget();
     test_hetero_relay();
+    test_iq3_row_native_scales();
     test_board_vram_budget();
     test_k_quant_bytes();
     test_reusable_rope_phase();

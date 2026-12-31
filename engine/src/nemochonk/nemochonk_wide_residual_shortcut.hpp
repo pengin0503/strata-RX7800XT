@@ -217,19 +217,26 @@ inline RouteTop10Result route_top10_upstream(const float* logits, const float* b
   }
 
   struct Candidate { uint32_t id; float selection; float sig; };
-  std::vector<Candidate> cands(num_experts);
+  std::array<Candidate, kMoeTopK> cands{};
+  const auto better = [](const Candidate& a, const Candidate& b) {
+    return (a.selection != b.selection) ? (a.selection > b.selection) : (a.id < b.id);
+  };
+  const size_t k = cfg.top_k;
+  size_t used = 0;
   for (uint32_t e = 0U; e < num_experts; ++e) {
     const float l = std::isfinite(logits[e]) ? logits[e] : -80.0f;
     const float b = (bias && std::isfinite(bias[e])) ? bias[e] : 0.0f;
     const float sig = safe_sigmoid(l);
-    cands[e] = {e, (cfg.bias_space == RouterBiasSpace::Logit) ? (l + b) : (sig + b), sig};
+    Candidate cand{e, (cfg.bias_space == RouterBiasSpace::Logit) ? (l + b) : (sig + b), sig};
+    if (used == k && !better(cand, cands[k - 1])) continue;
+    size_t i = std::min(used, k - 1);
+    while (i > 0U && better(cand, cands[i - 1])) {
+      cands[i] = cands[i - 1];
+      --i;
+    }
+    cands[i] = cand;
+    if (used < k) ++used;
   }
-
-  const std::size_t k = static_cast<std::size_t>(cfg.top_k);
-  std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cands.end(),
-                    [](const Candidate& a, const Candidate& b) {
-                      return (a.selection != b.selection) ? (a.selection > b.selection) : (a.id < b.id);
-                    });
 
   double sig_sum = 0.0;
   for (std::size_t i = 0; i < k; ++i) {
@@ -332,10 +339,9 @@ inline bool run_wide_residual_shortcut_block(WideResidualState& state,
     return false;
   }
 
-  std::vector<float> moe_out(state.dim, 0.0f);
-  for (uint32_t d = 0U; d < state.dim; ++d) moe_out[d] = moe.routed_out[d] + moe.shared_out[d];
+  for (uint32_t d = 0U; d < state.dim; ++d) moe.routed_out[d] += moe.shared_out[d];
   return write_from_logits(state, params.ffn_retention_logits.data(),
-                           params.ffn_write_logits.data(), params.max_forget, moe_out.data());
+                           params.ffn_write_logits.data(), params.max_forget, moe.routed_out.data());
 }
 
 } // namespace strata::nemochonk

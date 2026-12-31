@@ -609,9 +609,43 @@ void test_exact_5kib_memory_accounting_up_to_512k() {
               static_cast<unsigned long long>(compute_dsa_fp8_memory_stats(cfg, 524288ULL).total_cache_bytes));
 }
 
+void test_bounded_selector_exact() {
+  std::vector<float> scores(1048576);
+  uint32_t rng = 12345U;
+  for (auto& score : scores) {
+    rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+    score = static_cast<float>(rng % 3000U);
+  }
+  scores[0] = std::numeric_limits<float>::quiet_NaN();
+  scores[1] = std::numeric_limits<float>::infinity();
+  scores[2] = -std::numeric_limits<float>::infinity();
+  std::vector<uint32_t> ref(scores.size());
+  std::iota(ref.begin(),ref.end(),0U);
+  auto cmp = [&](uint32_t a,uint32_t b) {
+    auto normal = [&](uint32_t id) { return std::isfinite(scores[id]) ? scores[id] : -std::numeric_limits<float>::infinity(); };
+    return normal(a)!=normal(b) ? normal(a)>normal(b) : a<b;
+  };
+  std::sort(ref.begin(),ref.end(),cmp);
+  std::vector<uint32_t> scratch;
+  for (uint32_t k : {1048576U,1U,7U,2048U}) {
+    std::vector<uint32_t> expected(ref.begin(),ref.begin()+k);
+    std::sort(expected.begin(),expected.end());
+    require(select_dsa_topk_positions(scores,k)==expected, "bounded frontier exact oracle");
+    select_dsa_topk_positions(scores,k,scratch);
+    require(scratch==expected, "bounded frontier reusable scratch exact oracle");
+  }
+  for (size_t b=0;b<256;++b) {
+    const auto got=std::bit_cast<uint32_t>(kFp8E4m3Decode[b]);
+    const auto want=std::bit_cast<uint32_t>(fp8_e4m3_to_f32(static_cast<uint8_t>(b)));
+    require(got==want,"FP8 decode lookup exact bits");
+  }
+  std::printf("[PASS] bounded selector 1M tokens, ties/nonfinites, FP8 all 256 bit patterns\n");
+}
+
 } // namespace
 
 int main() {
+  test_bounded_selector_exact();
   test_fp8_e4m3_indexer_key_roundtrip();
   test_fast_bypass_up_to_2048();
   run_sparse_selection_and_causal_test(4096U, 1000U, 3000U, 0x1111ULL);

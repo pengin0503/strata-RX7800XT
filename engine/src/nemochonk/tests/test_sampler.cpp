@@ -545,10 +545,58 @@ void test_wave32_radix_gpu_resident_parity_and_telemetry() {
             << "B (avoided " << full_telem.avoided_logits_d2h_bytes << "B)\n";
 }
 
+
+// Compare the eager probability reference against lazy logits verification,
+// including exact RNG continuation and malformed unused suffix rows.
+void test_lazy_verification_parity() {
+  const auto inf = std::numeric_limits<float>::infinity();
+  const auto nan = std::numeric_limits<float>::quiet_NaN();
+  for (float temperature : {0.0f, 0.5f, 1.0f, 2.0f}) {
+    for (float top_p : {0.4f, 0.95f, 1.0f}) {
+      for (float min_p : {0.0f, 0.005f, 0.5f}) {
+        SamplingConfig cfg{};
+        cfg.temperature = temperature; cfg.top_p = top_p; cfg.min_p = min_p;
+        for (bool onehot : {false, true}) {
+          for (uint32_t seed = 1; seed <= 64; ++seed) {
+            Xoshiro256PlusPlus generate(seed), ref(seed * 3ULL), opt(seed * 3ULL);
+            std::vector<uint32_t> drafts(4);
+            std::vector<std::vector<float>> target(5, std::vector<float>(61)), draft(4, std::vector<float>(61));
+            std::vector<std::vector<float>> p(5), q(4);
+            auto make_row = [&](auto& row) {
+              for (float& x : row) x = static_cast<float>(static_cast<int>(generate.next_u64() % 17U) - 8);
+              if (seed % 5U == 0U) row[0] = nan;
+              if (seed % 7U == 0U) row[1] = inf;
+              if (seed % 11U == 0U) row[2] = -inf;
+            };
+            for (size_t i=0; i<target.size(); ++i) {
+              make_row(target[i]); assert(compute_filtered_probs(target[i], cfg, p[i]));
+            }
+            for (size_t i=0; i<draft.size(); ++i) {
+              make_row(draft[i]); drafts[i] = static_cast<uint32_t>(generate.next_u64()%61U);
+              if (onehot) { q[i].assign(61, 0.0f); q[i][drafts[i]]=1.0f; }
+              else assert(compute_filtered_probs(draft[i], cfg, q[i]));
+            }
+            const auto expected = verify_mtp_draft_step(drafts, p, q, ref);
+            const auto actual = verify_draft_logits_lazy(drafts, target, onehot ? nullptr : &draft, cfg, opt);
+            assert(expected.valid && actual.valid && expected.emitted_tokens == actual.emitted_tokens);
+            assert(expected.num_accepted == actual.num_accepted && expected.first_rejected_index == actual.first_rejected_index);
+            assert(ref.state() == opt.state());
+            target.back().clear();
+            const auto before = opt.state();
+            assert(!verify_draft_logits_lazy(drafts, target, onehot ? nullptr : &draft, cfg, opt).valid);
+            assert(before == opt.state());
+          }
+        }
+      }
+    }
+  }
+  std::cout << "[PASS] 4608 lazy draft/SAM exact RNG parity cases\n";
+}
 } // namespace
 
 int main() {
   test_xoshiro256pp_determinism_and_uniformity();
+  test_lazy_verification_parity();
   test_softmax_nan_inf_and_filtering();
   test_speculative_monte_carlo_exact_target_distribution();
   test_speculative_multistep_and_greedy_exact_match();

@@ -517,7 +517,9 @@ class DirectFileZeroCopyBridge {
                                ((static_cast<uint64_t>(length) % align_u64) == 0ULL) &&
                                ((dst_addr % static_cast<uintptr_t>(sector_align_)) == 0U);
 
-    if (fully_aligned) {
+    // A buffered descriptor does not need any sector-aligned bounce
+    // memory. Use the caller destination and exact requested bytes.
+    if (fully_aligned || !using_o_direct_) {
       uint8_t* out_ptr = static_cast<uint8_t*>(dst);
       size_t done = 0;
       while (done < length) {

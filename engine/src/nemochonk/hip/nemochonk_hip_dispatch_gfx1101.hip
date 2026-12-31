@@ -2140,10 +2140,11 @@ hipError_t dispatch_dequant_gemv(
   if (d_weights == nullptr || d_x == nullptr || d_y == nullptr) {
     return hipErrorInvalidValue;
   }
-  constexpr uint32_t kDeqWavesPerBlock = kDispatchBlock256 / kDispatchWave32;
-  const uint32_t grid_x = (M + kDeqWavesPerBlock - 1U) / kDeqWavesPerBlock;
+  constexpr uint32_t kDeqThreads = 128U;
+  constexpr uint32_t kDeqWavesPerBlock = kDeqThreads / kDispatchWave32;
+  const uint32_t grid_x = 1U + (M - 1U) / kDeqWavesPerBlock;
   const dim3 grid(grid_x, 1U, 1U);
-  const dim3 block(kDispatchBlock256, 1U, 1U);
+  const dim3 block(kDeqThreads, 1U, 1U);
   const hipError_t dim_err = validate_hip_launch_dims(grid, block);
   if (dim_err != hipSuccess) {
     return dim_err;
@@ -2185,10 +2186,10 @@ hipError_t dispatch_dequant_gemv(
   if (err == hipSuccess) {
     {
       std::lock_guard<std::mutex> lock(global_hip_dispatch_stats_mutex());
-      ++global_hip_dispatch_stats().total_dispatches;
+      ++global_hip_dispatch_stats().dequant_gemv_calls;
     }
     if (stats != nullptr && stats != &global_hip_dispatch_stats()) {
-      ++stats->total_dispatches;
+      ++stats->dequant_gemv_calls;
     }
   }
   return err;
@@ -2255,10 +2256,10 @@ hipError_t dispatch_wide_residual_rope(
     if (err != hipSuccess) return err;
     {
       std::lock_guard<std::mutex> lock(global_hip_dispatch_stats_mutex());
-      ++global_hip_dispatch_stats().total_dispatches;
+      ++global_hip_dispatch_stats().rope_calls;
     }
     if (stats != nullptr && stats != &global_hip_dispatch_stats()) {
-      ++stats->total_dispatches;
+      ++stats->rope_calls;
     }
   }
   return hipSuccess;
@@ -2326,10 +2327,10 @@ hipError_t dispatch_decode_step_graph_or_aql(
   auto bump_dispatch_stats = [stats](uint64_t count) noexcept {
     {
       std::lock_guard<std::mutex> lock(global_hip_dispatch_stats_mutex());
-      global_hip_dispatch_stats().total_dispatches += count;
+      global_hip_dispatch_stats().decode_fastpath_submissions += count;
     }
     if (stats != nullptr && stats != &global_hip_dispatch_stats()) {
-      stats->total_dispatches += count;
+      stats->decode_fastpath_submissions += count;
     }
   };
 

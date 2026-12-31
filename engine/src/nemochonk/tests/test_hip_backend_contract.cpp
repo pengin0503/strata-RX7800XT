@@ -958,6 +958,14 @@ void test_phase6_descriptors_capabilities_and_telemetry() {
   coord.reset_dispatch_stats();
   check(coord.dispatch_stats().total_dispatches() == 0ULL,
         "reset_dispatch_stats must zero all telemetry counters");
+  HipDispatchStats counts;
+  counts.dequant_gemv_calls=1;
+  counts.rope_calls=2;
+  counts.decode_fastpath_submissions=3;
+  check(counts.total_dispatches()==6ULL,"GPU submission counters counted once");
+  counts.reset();
+  check(counts.total_dispatches()==0ULL,"GPU submission counters reset");
+
 }
 
 void test_phase6_live_wired_gdp_wmma_and_dsa_splitk_safe() {

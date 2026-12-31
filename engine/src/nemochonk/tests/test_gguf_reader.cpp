@@ -733,9 +733,9 @@ void test_malformed_truncated_and_adversarial_files(const ScopedTempDir& dir) {
     CHECK(!reader.open_and_parse(p, &err));
   }
 
-  // 10. Invalid general.alignment (non-power-of-2: 48)
+  // 10. Invalid general.alignment (not a multiple of eight: 7)
   {
-    const auto b = build_synthetic_gguf(3U, 32ULL, {make_kv_u32("general.alignment", 48U)}, {});
+    const auto b = build_synthetic_gguf(3U, 32ULL, {make_kv_u32("general.alignment", 7U)}, {});
     const std::string p = dir.file("bad_align.gguf");
     write_bytes_to_file(p, b);
     CHECK(!reader.open_and_parse(p, &err));
@@ -826,6 +826,63 @@ void test_malformed_truncated_and_adversarial_files(const ScopedTempDir& dir) {
 }
 
 
+void test_large_directory_and_alignment(const ScopedTempDir& dir) {
+  std::vector<SyntheticTensorDef> defs;
+  for (uint32_t i=0;i<65537U;++i) {
+    defs.push_back({"experts."+std::to_string(i),{1},0,{0,0,128,63}});
+  }
+  auto path=dir.file("unfused.gguf");
+  write_bytes_to_file(path,build_synthetic_gguf(3,32,{},defs));
+  GgufReader r;
+  CHECK(r.open_and_parse(path));
+  CHECK(r.tensor_count()==defs.size());
+  auto* t=r.find_tensor("experts.65536");
+  uint8_t data[4]{};
+  CHECK(t && r.read_tensor_range(*t,0,data,4) && data[2]==128);
+  CHECK(t && !r.read_tensor_range(*t,1,data,4));
+  for (uint32_t a : {48U,16384U,2097152U}) {
+    auto p=dir.file("aligned.gguf");
+    write_bytes_to_file(p,build_synthetic_gguf(3,a,{make_kv_u32("general.alignment",a)},{defs.front()}));
+    CHECK(r.open_and_parse(p));
+    CHECK(r.alignment()==a);
+    auto* first=r.find_tensor("experts.0");
+    CHECK(first && r.read_tensor_range(*first,0,data,4));
+  }
+}
+
+void test_projected_sibling_metadata(const ScopedTempDir& dir) {
+  const auto first=dir.file("split-00001-of-00002.gguf");
+  const auto second=dir.file("split-00002-of-00002.gguf");
+  auto base=[](uint32_t n) {
+    return std::vector<std::vector<uint8_t>>{
+      make_kv_u32("split.no",n), make_kv_u32("split.count",2),
+      make_kv_u32("split.tensors.count",2)};
+  };
+  auto h=base(0), tail=base(1);
+  // A sibling may carry a duplicate tokenizer-sized metadata table; the
+  // whole reader preserves only first-shard values and sibling geometry.
+  tail.push_back(make_kv_u32_array("tokenizer.ggml.token_type",std::vector<uint32_t>(262144,123)));
+  auto d1=SyntheticTensorDef{"a.weight",{1},0,{0,0,128,63}};
+  auto d2=SyntheticTensorDef{"b.weight",{1},0,{0,0,0,64}};
+  write_bytes_to_file(first,build_synthetic_gguf(3,32,h,{d1}));
+  write_bytes_to_file(second,build_synthetic_gguf(3,32,tail,{d2}));
+  GgufReader r;
+  GgufReaderLimits budgets;
+  budgets.max_total_kv_bytes=1U<<20;
+  CHECK(!r.open_and_parse(second,nullptr,budgets));
+  CHECK(r.open_pack_and_parse(first,nullptr,budgets));
+  CHECK(r.tensor_count()==2U);
+  std::vector<uint8_t> data;
+  CHECK(r.read_tensor_bytes("b.weight",data) && data==d2.payload);
+  CHECK(r.get_kv("tokenizer.ggml.token_type")==nullptr);
+  // Even elided metadata must be well formed.
+  std::vector<uint8_t> bad;
+  push_gguf_string(bad,"bad.bool");push_u32(bad,static_cast<uint32_t>(GgufValueType::Bool));push_u8(bad,2);
+  tail.push_back(bad);
+  write_bytes_to_file(second,build_synthetic_gguf(3,32,tail,{d2}));
+  CHECK(!r.open_pack_and_parse(first,nullptr,budgets));
+}
+
 void test_parallel_payload_reads(const ScopedTempDir& dir) {
 #if !defined(_WIN32)
   std::vector<SyntheticTensorDef> tensors;
@@ -874,6 +931,8 @@ int main() {
 
   test_ggml_wire_layouts(dir);
   test_tokenizer_metadata_budget(dir);
+  test_large_directory_and_alignment(dir);
+  test_projected_sibling_metadata(dir);
   test_valid_gguf_v3_and_v2_parsing(dir);
   test_parallel_payload_reads(dir);
   test_future_ggml_type_registration(dir);

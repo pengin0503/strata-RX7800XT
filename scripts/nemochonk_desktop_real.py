@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Run a local llama-server for Strata Desktop's Custom model API (Linux)."""
 import argparse
+import json
 import math
 import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 
+MIB = 1024 ** 2
+# llama.cpp accepts signed int32 arguments; no model-specific caps here.
+INT_MAX = 2**31 - 1
 ALIAS = "nemochonk-nano-95b"
 HOST = "127.0.0.1"
 
@@ -26,7 +31,7 @@ def bounded(low, high):
 
 
 def gpu_layers(value):
-    return value if value in ("auto", "all") else str(bounded(0, 1024)(value))
+    return value if value in ("auto", "all") else str(bounded(0, INT_MAX)(value))
 
 
 def device_name(value):
@@ -52,8 +57,8 @@ def local_weights(parser, model):
         prefix, first, total, suffix = split.groups()
         if first != "00001":
             parser.error("select the first shard (-00001-of-XXXXX.gguf)")
-        if not 1 <= int(total) <= 1024:
-            parser.error("unsupported number of GGUF shards (expected 1..1024)")
+        if int(total) == 0:
+            parser.error("GGUF shard count must be positive")
         paths = tuple(model.with_name(f"{prefix}-{n:05d}-of-{total}{suffix}")
                       for n in range(1, int(total) + 1))
     else:
@@ -75,14 +80,27 @@ def validate_pack(paths, builtin_mtp):
 
     keys = {"general.architecture", "nemochonk.block_count", "nemochonk.nextn_predict_layers",
             "split.no", "split.count", "split.tensors.count"}
-    seen, missing = set(), set()
+    seen, missing, identities = set(), set(), set()
+    packed_bytes, exact_extent = 0, True
     total = architecture = None
     trunk_seen = False
     for index, path in enumerate(paths):
+        info = path.stat()
+        identity = (info.st_dev, info.st_ino)
+        if identity in identities:
+            raise ValueError(f"duplicate physical GGUF shard: {path.name}")
+        identities.add(identity)
         gguf = GGUFFile(path, keep_metadata=keys.__contains__)
+        extent, exact = gguf.minimum_payload_extent()
+        if extent > info.st_size:
+            raise ValueError(f"{path.name}: tensor outside its shard")
+        packed_bytes += info.st_size
+        exact_extent &= exact
         meta = gguf.metadata
         if index == 0:
             architecture = meta.get("general.architecture")
+            if not isinstance(architecture, str) or not architecture:
+                raise ValueError("missing GGUF architecture")
             if builtin_mtp:
                 n = meta.get("nemochonk.block_count")
                 if (architecture != "nemochonk" or type(meta.get("nemochonk.nextn_predict_layers")) is not int or
@@ -90,6 +108,8 @@ def validate_pack(paths, builtin_mtp):
                     raise ValueError("expected a NemoChonk GGUF with one built-in MTP block")
                 missing = {f"blk.{n-1}.nextn.{k}.weight" for k in
                            ("eh_proj", "enorm", "hnorm", "shared_head_norm")}
+        if len(paths) == 1 and (meta.get("split.count", 1) != 1 or meta.get("split.no", 0) != 0):
+            raise ValueError("GGUF split metadata requires its original shard set")
         if len(paths) > 1:
             if type(meta.get("split.no")) is not int or meta["split.no"] != index:
                 raise ValueError(f"{path.name}: shard index does not match its filename")
@@ -107,18 +127,73 @@ def validate_pack(paths, builtin_mtp):
             seen.add(t.name)
             trunk_seen |= t.name.startswith("blk.0.")
             missing.discard(t.name)
-            if not t.shape or not all(t.shape) or t.offset % gguf.alignment:
-                raise ValueError(f"{path.name}: invalid tensor layout ({t.name})")
-            payload = gguf._size - gguf.data_start
-            size = t.expected_bytes()
-            if t.offset >= payload or (size is not None and size > payload - t.offset):
-                raise ValueError(f"{path.name}: tensor outside its shard ({t.name})")
     if total is not None and len(seen) != total:
         raise ValueError("incomplete GGUF tensor set")
+    if not seen:
+        raise ValueError("GGUF pack has no model tensors")
     if missing:
         raise ValueError(f"missing built-in MTP tensors: {', '.join(sorted(missing))}")
     if builtin_mtp and not trunk_seen:
         raise ValueError("expected a combined Nano model, not a separate draft-only GGUF")
+    return {"architecture": architecture, "tensor_count": len(seen),
+            "file_bytes": packed_bytes, "exact_wire_extent": exact_extent}
+
+
+def swap_status(text):
+    lines = text.splitlines()
+    if not lines or lines[0].split() != ["Filename", "Type", "Size", "Used", "Priority"]:
+        raise ValueError("could not verify Linux swap status")
+    # /proc/swaps names may contain escaped spaces; numeric columns are final.
+    used = 0
+    for row in lines[1:]:
+        fields = row.rsplit(None, 4)
+        if len(fields) != 5:
+            raise ValueError("invalid /proc/swaps entry")
+        size, pages = int(fields[-3]), int(fields[-2])
+        if not 0 <= pages <= size:
+            raise ValueError("invalid /proc/swaps usage")
+        used += pages
+    return {"configured": len(lines)-1, "used_kib": used}
+
+
+def launch_env():
+    # Never inherit argument/RPC overrides or CUDA unified-memory spill.
+    prefixes = ("LLAMA_ARG_", "LLAMA_SERVER_", "LLAMA_RPC_", "GGML_RPC_")
+    spill = {"GGML_CUDA_ENABLE_UNIFIED_MEMORY"}
+    return {k:v for k,v in os.environ.items()
+            if not k.upper().startswith(prefixes) and k.upper() not in spill}
+
+
+def auto_split(binary, env, devices, reserve):
+    # Explicit device IDs; do not infer support from model/vendor labels.
+    result = subprocess.run([binary, "--list-devices"], env=env, check=False,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, errors="replace", timeout=20)
+    if result.returncode:
+        raise ValueError(f"device enumeration failed (exit {result.returncode})")
+    rows = {}
+    for line in result.stdout.splitlines():
+        match = re.fullmatch(r"\s*([A-Za-z][A-Za-z0-9_]*): (.+) \(([0-9]+) MiB, ([0-9]+) MiB free\)\s*", line)
+        if not match or match[1] not in devices:
+            continue
+        key, name, total, free = match.groups()
+        total, free = int(total), int(free)
+        if key in rows or not 0 <= free <= total:
+            raise ValueError(f"ambiguous device memory report for {key}")
+        rows[key] = {"id":key, "name":name, "total_mib":total, "free_mib":free}
+    if any(d not in rows for d in devices):
+        raise ValueError("missing selected device or readable VRAM; use --list-devices or explicit --tensor-split")
+    weights = [rows[d]["free_mib"]-reserve for d in devices]
+    if min(weights) <= 0:
+        raise ValueError("reserve leaves no free memory on a selected GPU")
+    # This is only a ratio; layer granularity, KV, and scratch remain backend costs.
+    return [str(n) for n in weights], [rows[d] for d in devices]
+
+
+def cache_type(value):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value):
+        raise argparse.ArgumentTypeError("expected a backend cache type")
+    return value
 
 
 def main():
@@ -131,21 +206,28 @@ def main():
     mode.add_argument("--list-devices", action="store_true",
                       help="List backends/devices without loading a model")
     parser.add_argument("--port", default=18088, type=bounded(1, 65535))
-    parser.add_argument("--ctx", default=2048, type=bounded(1, 1048576))
-    parser.add_argument("--threads", default=8, type=bounded(1, 256))
-    parser.add_argument("--kv-type", choices=("f16", "bf16", "q8_0", "q4_0"),
+    parser.add_argument("--ctx", default=2048, type=bounded(1, INT_MAX))
+    parser.add_argument("--threads", default=8, type=bounded(1, INT_MAX))
+    parser.add_argument("--kv-type", type=cache_type,
                         help="Opt in to matching K/V cache formats supported by your llama-server")
-    parser.add_argument("--prefill-batch", type=bounded(1, 1048576),
+    parser.add_argument("--prefill-batch", type=bounded(1, INT_MAX),
                         help="Maximum logical prompt batch (default: use server default)")
-    parser.add_argument("--prefill-ubatch", type=bounded(1, 1048576),
+    parser.add_argument("--prefill-ubatch", type=bounded(1, INT_MAX),
                         help="Physical prompt microbatch; smaller values limit prefill workspace")
     parser.add_argument("--gpu-layers", default="auto", type=gpu_layers)
-    parser.add_argument("--cpu-moe-layers", type=bounded(0, 1024),
+    parser.add_argument("--cpu-moe-layers", type=bounded(0, INT_MAX),
                         help="Store expert weights on CPU for the first N GGUF blocks")
     parser.add_argument("--device", type=device_name, action="append", default=[],
                         help="Explicit ID from --list-devices; repeat for layer splitting")
     parser.add_argument("--tensor-split", type=split_weights,
                         help="One positive relative weight per explicit device")
+    parser.add_argument("--plan", action="store_true", help="Inspect local headers and print launch argv, without loading weights")
+    parser.add_argument("--auto-split", action="store_true", help="Use free-VRAM ratios from the selected IDs; no fit guarantee")
+    parser.add_argument("--reserve-mib", type=bounded(0, INT_MAX), default=2048,
+                        help="Per-device free-memory reserve for --auto-split")
+    parser.add_argument("--fixed-placement", action="store_true",
+                        help="Opt in to llama-server --fit off (no automatic placement changes)")
+    parser.add_argument("--no-mmap", action="store_true", help="Opt in to eagerly reading weights into RAM instead of file-backed mmap")
     parser.add_argument("--builtin-mtp", action="store_true",
                         help="Opt in to an embedded Nano MTP head (requires llama.cpp #35052)")
     args = parser.parse_args()
@@ -155,8 +237,7 @@ def main():
         parser.error("--llama-server must be an absolute path")
     if not Path(binary).is_file() or not shutil.which(binary):
         parser.error("--llama-server must be an executable file")
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith("LLAMA_ARG_")}
+    env = launch_env()
 
     if args.list_devices:
         try:
@@ -165,8 +246,6 @@ def main():
             parser.exit(1, f"Could not list llama-server devices: {exc}\n")
     if args.prefill_ubatch is not None and args.prefill_batch is None:
         parser.error("--prefill-ubatch requires an explicit --prefill-batch")
-    if args.prefill_batch is not None and args.prefill_batch > args.ctx:
-        parser.error("--prefill-batch cannot exceed --ctx")
     if args.prefill_ubatch is not None and args.prefill_ubatch > args.prefill_batch:
         parser.error("--prefill-ubatch cannot exceed --prefill-batch")
     if len(args.device) != len(set(args.device)):
@@ -177,21 +256,23 @@ def main():
                                           len(args.tensor_split) != len(args.device)):
         parser.error("--tensor-split needs one weight per explicit device (at least two devices)")
 
+    if args.auto_split and (args.tensor_split is not None or len(args.device) < 2):
+        parser.error("--auto-split needs at least two explicit devices and no --tensor-split")
+    rows = None
     try:
         paths = local_weights(parser, args.model)
-        if args.builtin_mtp or len(paths) > 1:
-            try:
-                validate_pack(paths, args.builtin_mtp)
-            except (OSError, ValueError) as exc:
-                purpose = "built-in MTP" if args.builtin_mtp else "split GGUF"
-                parser.error(f"could not validate {purpose}: {exc}")
-        swaps = Path("/proc/swaps").read_text().splitlines()
-    except OSError as exc:
-        parser.error(str(exc))
-    if not swaps or not swaps[0].startswith("Filename"):
-        parser.error("could not verify Linux swap status")
-    if len(swaps) != 1:
-        parser.error("Linux swap is active; stop here rather than paging model data")
+        model = validate_pack(paths, args.builtin_mtp)
+        swap = swap_status(Path("/proc/swaps").read_text())
+        if args.auto_split:
+            args.tensor_split, rows = auto_split(binary, env, args.device, args.reserve_mib)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        purpose = "built-in MTP" if args.builtin_mtp else "local GGUF or placement"
+        parser.error(f"could not validate {purpose}: {exc}")
+    if swap["used_kib"] and not args.plan:
+        parser.error("Linux swap is already in use; free memory before starting inference")
+    if swap["configured"] and not args.plan:
+        print("Linux swap is configured but unused; verify no paging during inference with --strict-live.",
+              file=sys.stderr)
 
     # llama.cpp finds the remaining shards by the supplied first-shard name.
     # Keep a symlink's basename and directory, not its content-addressed target.
@@ -217,7 +298,19 @@ def main():
         cmd += ["--tensor-split", ",".join(args.tensor_split)]
     if args.builtin_mtp:
         cmd += ["--spec-type", "draft-mtp"]
+    if args.fixed_placement:
+        cmd += ["--fit", "off"]
+    if args.no_mmap:
+        cmd += ["--no-mmap"]
     cmd += ["--jinja"]
+
+    if args.plan:
+        print(json.dumps({"mode":"plan-only", "engine":"local llama-server (not native Strata)",
+                          "model":model, "shards":[str(p.absolute()) for p in paths],
+                          "swap":swap, "devices":rows, "argv":cmd,
+                          "notice":"Header/device inspection only; VRAM, CPU residency, backend support and speed are unverified."},
+                         indent=2))
+        return
 
     print(f"Strata Desktop: http://{HOST}:{args.port}/v1  |  Model ID: {ALIAS}",
           file=sys.stderr, flush=True)

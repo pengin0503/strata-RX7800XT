@@ -752,42 +752,30 @@ class Gguf95bMapper {
       return;
     }
 
-    std::vector<uint8_t> q_bytes, w_bytes;
-    if (!reader.read_tensor_bytes(qscale_t.name, q_bytes, nullptr, 16ULL) || q_bytes.size() != sizeof(float) ||
-        !reader.read_tensor_bytes(weight_t->name, w_bytes, nullptr, kMaxInspectBytes) ||
-        w_bytes.size() != weight_t->byte_size) {
-      return;
-    }
-
     float qscale = 0.0f, max_abs_w = 0.0f;
-    std::memcpy(&qscale, q_bytes.data(), sizeof(float));
-    if (is_f32) {
-      for (size_t i = 0; i < w_bytes.size() / sizeof(float); ++i) {
-        float v = 0.0f;
-        std::memcpy(&v, w_bytes.data() + i * sizeof(float), sizeof(float));
+    if (!reader.read_tensor_range(qscale_t,0,&qscale,sizeof(qscale))) return;
+    std::array<uint8_t, 64U*1024U> tile;
+    const size_t stride = is_f32 ? 4U : 2U;
+    for (uint64_t pos=0; pos<weight_t->byte_size;) {
+      const size_t len=static_cast<size_t>(std::min<uint64_t>(tile.size(),weight_t->byte_size-pos));
+      if (!reader.read_tensor_range(*weight_t,pos,tile.data(),len)) return;
+      for (size_t i=0; i<len; i+=stride) {
+        float v=0.0f;
+        if (is_f32) std::memcpy(&v,tile.data()+i,4);
+        else {
+          uint16_t raw=0; std::memcpy(&raw,tile.data()+i,2);
+          const uint32_t bits=static_cast<uint32_t>(raw)<<16U;
+          std::memcpy(&v,&bits,4);
+        }
         if (!std::isfinite(v)) {
-          res.qscale_guard.passed = false;
-          res.qscale_guard.error = "non-finite weight detected in F32 tensor " + weight_t->name;
+          res.qscale_guard.passed=false;
+          res.qscale_guard.error="non-finite weight detected in "+weight_t->codec_name+" tensor "+weight_t->name;
           res.errors.push_back(res.qscale_guard.error);
           return;
         }
-        max_abs_w = std::max(max_abs_w, std::fabs(v));
+        max_abs_w=std::max(max_abs_w,std::fabs(v));
       }
-    } else {
-      for (size_t i = 0; i < w_bytes.size() / sizeof(uint16_t); ++i) {
-        uint16_t raw = 0;
-        std::memcpy(&raw, w_bytes.data() + i * sizeof(uint16_t), sizeof(uint16_t));
-        const uint32_t bits = static_cast<uint32_t>(raw) << 16U;
-        float v = 0.0f;
-        std::memcpy(&v, &bits, sizeof(float));
-        if (!std::isfinite(v)) {
-          res.qscale_guard.passed = false;
-          res.qscale_guard.error = "non-finite weight detected in BF16 tensor " + weight_t->name;
-          res.errors.push_back(res.qscale_guard.error);
-          return;
-        }
-        max_abs_w = std::max(max_abs_w, std::fabs(v));
-      }
+      pos+=len;
     }
 
     const TrunkQscaleInspection insp = enforce_qscale_e4m3_guard(

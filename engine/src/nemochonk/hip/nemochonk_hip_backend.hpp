@@ -999,6 +999,11 @@ struct Phase6DispatchHooks {
 };
 
 struct HipDispatchStats {
+  // Stage-7/10 submissions have separate accounting: a graph submission
+  // is not a measured completion nor the number of layers executed.
+  uint64_t dequant_gemv_calls = 0ULL;
+  uint64_t rope_calls = 0ULL;
+  uint64_t decode_fastpath_submissions = 0ULL;
   uint64_t gdp_conv4_calls = 0ULL;
   uint64_t gdp_householder3_calls = 0ULL;
   uint64_t dsa_indexer_score_calls = 0ULL;
@@ -1077,7 +1082,8 @@ struct HipDispatchStats {
   }
 
   uint64_t total_dispatches() const noexcept {
-    return gdp_conv4_calls + gdp_householder3_calls + dsa_indexer_score_calls +
+    return dequant_gemv_calls + rope_calls + decode_fastpath_submissions +
+           gdp_conv4_calls + gdp_householder3_calls + dsa_indexer_score_calls +
            dsa_sparse_mqa_decode_calls + moe_router_top10_calls + moe_sqrelu_tanh16_calls +
            moe_combine_shortcut_calls + wide_residual3_accum_calls + gdp_bf16_conv_fused_calls +
            gdp_bf16_conv_f32_rollback_calls + gdp_bf16_prologue_calls + gdp_rms_norm_gated_calls +

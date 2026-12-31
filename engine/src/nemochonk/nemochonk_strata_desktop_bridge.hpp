@@ -619,7 +619,7 @@ struct DesktopGpuInfo {
 
 struct StrataDesktopStatusSnapshot {
   StrataDesktopLaunchConfig config{};
-  bool loaded = true;
+  bool loaded = false;
   uint32_t active_context_tokens = 0;
   std::string backend = "rocm";
   std::vector<std::string> backends = {"rocm", "cpu"};
@@ -644,13 +644,7 @@ inline std::string generate_strata_desktop_status_json(const StrataDesktopStatus
   const auto& cfg = snap.config;
   const auto& safe = cfg.safety;
 
-  std::vector<DesktopGpuInfo> gpus = snap.gpus;
-  if (gpus.empty() && snap.backend == "rocm") {
-    DesktopGpuInfo rx7800xt{};
-    rx7800xt.vram_budget_gib = safe.vram_cap_gib;
-    rx7800xt.vram_used_gib = safe.total_vram_gib;
-    gpus.push_back(std::move(rx7800xt));
-  }
+  const auto& gpus = snap.gpus;  // Do not report a planned budget as measured usage.
 
   std::ostringstream oss;
   oss << "{"
@@ -733,7 +727,8 @@ inline std::string generate_sidecar_registration_manifest_json(
       << "\"family\":" << json_string(kDesktopFamily) << ","
       << "\"model\":" << json_string(cfg.model) << ","
       << "\"version\":" << json_string(kEngineVersion) << ","
-      << "\"usable\":true,"
+      << "\"usable\":false,\"synthetic\":true,"
+      << "\"note\":\"Native HTTP serves demo data only; use scripts/nemochonk_desktop_real.py for inference\","
       << "\"backend\":" << json_string(backend) << ","
       << "\"backends\":" << format_string_json_array(backends) << ","
       << "\"dialects\":[\"openai\"],"

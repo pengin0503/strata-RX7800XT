@@ -79,6 +79,14 @@ inline bool validate_prefix_cache_config(const PrefixCacheConfig& cfg,
   return true;
 }
 
+struct TokenChunkView {
+  const TokenId* data;
+  size_t size;
+  uint64_t hash;
+  TokenChunkView(const TokenId* p, size_t n) noexcept
+    : data(p), size(n), hash(strata::common::hash_token_chunk_splitmix64(p,n)) {}
+};
+
 struct TokenChunkKey {
   std::vector<TokenId> tokens;
   uint64_t hash = 0;
@@ -98,9 +106,21 @@ struct TokenChunkKey {
 };
 
 struct TokenChunkKeyHash {
+  using is_transparent = void;
+  size_t operator()(TokenChunkView key) const noexcept { return static_cast<size_t>(key.hash); }
   size_t operator()(const TokenChunkKey& key) const noexcept {
     return static_cast<size_t>(key.hash);
   }
+};
+
+struct TokenChunkEqual {
+  using is_transparent = void;
+  bool operator()(const TokenChunkKey& a, const TokenChunkKey& b) const noexcept { return a == b; }
+  bool operator()(const TokenChunkKey& a, TokenChunkView b) const noexcept {
+    return a.hash == b.hash && a.tokens.size() == b.size &&
+      std::equal(a.tokens.begin(), a.tokens.end(), b.data);
+  }
+  bool operator()(TokenChunkView a, const TokenChunkKey& b) const noexcept { return (*this)(b,a); }
 };
 
 struct PrefixCacheStats {
@@ -230,19 +250,13 @@ class CoupledHybridPrefixCache {
     const uint32_t num_pages = static_cast<uint32_t>(num_pages_sz);
 
     // Phase 1: Walk existing matching prefix.
-    std::vector<TokenChunkKey> chunk_keys;
-    chunk_keys.reserve(num_pages);
-    for (uint32_t p = 0; p < num_pages; ++p) {
-      const size_t off = static_cast<size_t>(p) * static_cast<size_t>(cfg_.page_size_tokens);
-      chunk_keys.emplace_back(tokens.data() + off, static_cast<size_t>(cfg_.page_size_tokens));
-    }
-
     RadixNode* curr = root_.get();
     uint32_t matched_pages = 0;
     std::vector<RadixNode*> existing_path;
     existing_path.reserve(num_pages);
     while (matched_pages < num_pages) {
-      auto it = curr->children.find(chunk_keys[matched_pages]);
+      const size_t off = static_cast<size_t>(matched_pages) * cfg_.page_size_tokens;
+      auto it = curr->children.find(TokenChunkView(tokens.data()+off, cfg_.page_size_tokens));
       if (it == curr->children.end()) break;
       curr = it->second.get();
       existing_path.push_back(curr);
@@ -255,11 +269,8 @@ class CoupledHybridPrefixCache {
     if (need_gdp_on_existing_terminal) {
       new_gdp_snapshots = 1;
     } else if (new_pages > 0) {
-      for (uint32_t depth = matched_pages + 1; depth <= num_pages; ++depth) {
-        if ((depth % cfg_.gdp_snapshot_stride_pages == 0U) || (depth == num_pages)) {
-          ++new_gdp_snapshots;
-        }
-      }
+      const uint32_t stride = cfg_.gdp_snapshot_stride_pages;
+      new_gdp_snapshots = num_pages/stride - matched_pages/stride + (num_pages%stride != 0U);
     }
 
     if (new_pages == 0 && !need_gdp_on_existing_terminal) {
@@ -327,7 +338,8 @@ class CoupledHybridPrefixCache {
       auto child = std::make_unique<RadixNode>();
       child->node_id = next_node_id_++;
       child->parent = curr;
-      child->chunk_key = std::move(chunk_keys[p]);
+      const size_t off = static_cast<size_t>(p) * cfg_.page_size_tokens;
+      child->chunk_key = TokenChunkKey(tokens.data()+off, cfg_.page_size_tokens);
       child->depth_pages = p + 1U;
       child->dsa_page_id = next_dsa_page_id_++;
       child->dsa_kv_bytes = dsa_page_bytes_;
@@ -367,12 +379,13 @@ class CoupledHybridPrefixCache {
     RadixNode* best_coupled = nullptr;
     size_t best_coupled_pages = 0;
     std::vector<DsaPageId> dsa_pages;
-    dsa_pages.reserve(num_pages_sz);
+    // Do not allocate for the entire request when only a short prefix exists.
+    dsa_pages.reserve(std::min<uint64_t>(num_pages_sz, stats_.live_dsa_pages));
 
     for (size_t p = 0; p < num_pages_sz; ++p) {
       const size_t off = p * static_cast<size_t>(cfg_.page_size_tokens);
       auto it = curr->children.find(
-          TokenChunkKey(tokens.data() + off, static_cast<size_t>(cfg_.page_size_tokens)));
+          TokenChunkView(tokens.data() + off, static_cast<size_t>(cfg_.page_size_tokens)));
       if (it == curr->children.end()) break;
       curr = it->second.get();
       dsa_pages.push_back(curr->dsa_page_id);
@@ -557,7 +570,7 @@ class CoupledHybridPrefixCache {
     uint32_t ref_count = 0;
     uint64_t last_access_tick = 0;
     bool in_evictable_lru = false;
-    std::unordered_map<TokenChunkKey, std::unique_ptr<RadixNode>, TokenChunkKeyHash> children;
+    std::unordered_map<TokenChunkKey, std::unique_ptr<RadixNode>, TokenChunkKeyHash, TokenChunkEqual> children;
   };
 
   struct EvictableSubtreeSummary {
@@ -658,45 +671,34 @@ class CoupledHybridPrefixCache {
 
   EvictableSubtreeSummary summarize_evictable_subtree(const RadixNode* root_node) const {
     if (!root_node) return {};
-    struct Frame {
-      const RadixNode* node = nullptr;
-      bool expanded = false;
-    };
+    // Explicit postorder stack; a child summary is folded into its parent
+    // immediately, not stored in a temporary hash table for every subtree.
+    using ChildIter = decltype(RadixNode::children)::const_iterator;
+    struct Frame { const RadixNode* node; ChildIter next; EvictableSubtreeSummary sum; };
+    auto frame = [](const RadixNode* n) { return Frame{n,n->children.begin(),{n->ref_count>0U,0,0}}; };
     std::vector<Frame> stack;
-    stack.push_back({root_node, false});
-    std::unordered_map<const RadixNode*, EvictableSubtreeSummary> summaries;
+    stack.push_back(frame(root_node));
     while (!stack.empty()) {
-      Frame f = stack.back();
-      stack.pop_back();
-      if (!f.expanded) {
-        stack.push_back({f.node, true});
-        for (const auto& kv : f.node->children) {
-          stack.push_back({kv.second.get(), false});
-        }
-      } else {
-        EvictableSubtreeSummary sum{};
-        sum.has_pin = (f.node->ref_count > 0U);
-        for (const auto& kv : f.node->children) {
-          auto it = summaries.find(kv.second.get());
-          if (it != summaries.end()) {
-            sum.has_pin = sum.has_pin || it->second.has_pin;
-            sum.evictable_vram += it->second.evictable_vram;
-            sum.evictable_ram += it->second.evictable_ram;
-            summaries.erase(it);
-          }
-        }
-        if (!sum.has_pin && f.node != root_.get()) {
-          sum.evictable_vram += f.node->dsa_kv_bytes;
-          if (f.node->has_gdp_snapshot) {
-            (f.node->gdp_tier == StateTier::Vram ? sum.evictable_vram : sum.evictable_ram) +=
-                f.node->gdp_state_bytes;
-          }
-        }
-        summaries.emplace(f.node, sum);
+      Frame& f = stack.back();
+      if (f.next != f.node->children.end()) {
+        const RadixNode* child = (f.next++)->second.get();
+        stack.push_back(frame(child));
+        continue;
       }
+      auto sum = f.sum;
+      if (!sum.has_pin && f.node != root_.get()) {
+        sum.evictable_vram += f.node->dsa_kv_bytes;
+        if (f.node->has_gdp_snapshot)
+          (f.node->gdp_tier == StateTier::Vram ? sum.evictable_vram : sum.evictable_ram) += f.node->gdp_state_bytes;
+      }
+      stack.pop_back();
+      if (stack.empty()) return sum;
+      auto& parent = stack.back().sum;
+      parent.has_pin = parent.has_pin || sum.has_pin;
+      parent.evictable_vram += sum.evictable_vram;
+      parent.evictable_ram += sum.evictable_ram;
     }
-    auto it = summaries.find(root_node);
-    return (it != summaries.end()) ? it->second : EvictableSubtreeSummary{};
+    return {};
   }
 
   bool can_fit_after_eviction(uint64_t needed_vram, uint64_t needed_ram) const {

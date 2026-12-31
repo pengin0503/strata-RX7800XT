@@ -123,6 +123,27 @@ void test_streaming_char_by_char_think_and_tool_calls_utf8() {
   assert(parser.accumulated_tool_calls().size() == 1U);
 }
 
+void test_long_tool_arguments_quote_state() {
+  std::string payload = R"([{"name":"test","arguments":{"q":")";
+  for (size_t i=0;i<1000;++i) payload += R"(a\"[THINK][/TOOL_CALLS]</s>日本\\)";
+  payload += R"("}}])";
+  const std::string raw = "[TOOL_CALLS]" + payload + "[/TOOL_CALLS]answer</s>";
+  const auto expected = Mistral5StreamParser::parse_tool_calls_payload(payload);
+  assert(expected.size() == 1);
+  for (size_t chunk : {1U, 7U, 127U, 4096U}) {
+    Mistral5StreamParser parser;
+    for (size_t i=0;i<raw.size();i+=chunk) parser.feed(std::string_view(raw).substr(i,chunk));
+    parser.flush();
+    assert(parser.eos_seen());
+    assert(parser.accumulated_content() == "answer");
+    assert(parser.accumulated_tool_calls().size() == 1);
+    assert(parser.accumulated_tool_calls()[0].arguments_json == expected[0].arguments_json);
+    parser.reset();
+    parser.feed(raw);
+    assert(parser.accumulated_tool_calls().size() == 1);
+  }
+}
+
 void test_streaming_tekken_inline_tool_calls_and_brackets() {
   // Tekken v15 inline format: [TOOL_CALLS]fn[CALL_ID]id[ARGS]{...}
   // Also test ordinary square brackets [1, 2] and [TH] in content so they are not dropped.
@@ -288,6 +309,7 @@ int main() {
   test_multiturn_prompt_formatting();
   test_streaming_char_by_char_think_and_tool_calls_utf8();
   test_streaming_tekken_inline_tool_calls_and_brackets();
+  test_long_tool_arguments_quote_state();
   test_effort_controller_guards();
   test_repetition_loop_detector_precision_and_no_false_positives();
   std::cout << "test_mistral5_chat: PASS\n";

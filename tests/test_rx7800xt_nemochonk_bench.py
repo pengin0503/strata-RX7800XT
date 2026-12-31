@@ -28,6 +28,7 @@ class _MockSSEServer:
     def __init__(
         self,
         handler_fn: Callable[[Dict[str, Any], int], Tuple[List[Tuple[float, Dict[str, Any]]], Optional[Callable[[], None]]]],
+        *, synthetic: bool = False,
     ) -> None:
         self._handler_fn = handler_fn
         self.received_requests: List[Dict[str, Any]] = []
@@ -53,6 +54,8 @@ class _MockSSEServer:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
+                if synthetic:
+                    self.send_header("X-Strata-Synthetic", "true")
                 self.end_headers()
 
                 hook_called = False
@@ -258,6 +261,71 @@ class TestSafeStatsAndVmstat(unittest.TestCase):
 
 
 class TestMockSSEServerEndToEnd(unittest.TestCase):
+    def test_server_timing_counts_and_matched_prompt_file_mock(self):
+        final = _chunk(finish_reason="stop", usage={"prompt_tokens": 8, "completion_tokens": 4})
+        final["timings"] = {"prompt_n": 6, "prompt_ms": 2, "predicted_n": 4, "predicted_ms": 20}
+        events = [(0,_chunk(content="answer")), (0,final)]
+        requests = []
+        def handler(req, idx):
+            requests.append(req)
+            return events, None
+        with tempfile.TemporaryDirectory() as td, _MockSSEServer(handler) as srv:
+            root=Path(td)
+            prompt=root/"long.txt"
+            text="長文のテスト "*8192
+            prompt.write_text(text,encoding="utf-8")
+            vm=root/"vm"
+            vm.write_text("pswpin 0\npswpout 0\n")
+            args=["--strict-live","--base-url",srv.base_url,"--runs","2",
+                  "--comparison-id","paired-mock","--prompt-file",str(prompt),
+                  "--vmstat-path",str(vm),"--out-json",str(root/"r.json"),"--out-md",str(root/"r.md")]
+            self.assertEqual(bench.main(args),0)
+            first=json.loads((root/"r.json").read_text())
+            self.assertEqual(bench.main(args),0)
+            second=json.loads((root/"r.json").read_text())
+            self.assertEqual(len(requests),4)
+            self.assertTrue(all(req["messages"][-1]["content"].endswith(text) for req in requests))
+            hashes=[run["request_sha256"] for report in (first,second) for run in report["efforts"][0]["runs"]]
+            self.assertEqual(len(set(hashes)),1)
+            self.assertEqual(first["efforts"][0]["server_prefill_tok_s"]["median"],3000)
+            self.assertEqual(first["efforts"][0]["server_decode_tok_s"]["median"],200)
+            self.assertIn("unverified",first["placement_evidence"])
+            # Mismatched server token count is not a claimed model-work rate.
+            final["timings"]["predicted_n"]=400
+            self.assertEqual(bench.main(args),0)
+            invalid=json.loads((root/"r.json").read_text())
+            self.assertIsNone(invalid["efforts"][0]["server_decode_tok_s"]["median"])
+
+    def test_stop_on_invalid_cuts_short_a_mock_sweep(self):
+        calls=[]
+        def handler(req, idx):
+            calls.append(req)
+            return [(0,_chunk(content="incomplete"))], None
+        with tempfile.TemporaryDirectory() as td, _MockSSEServer(handler) as srv:
+            root=Path(td)
+            vm=root/"vm"
+            vm.write_text("pswpin 0\npswpout 0\n")
+            rc=bench.main(["--strict-live","--stop-on-invalid","--base-url",srv.base_url,
+                           "--runs","3","--effort","all","--vmstat-path",str(vm),
+                           "--out-json",str(root/"r.json"),"--out-md",str(root/"r.md")])
+            self.assertEqual(rc,3)
+            self.assertEqual(len(calls),1)
+            report=json.loads((root/"r.json").read_text())
+            self.assertEqual(report["overall"]["complete_stream_runs"],0)
+            self.assertEqual(len(report["efforts"]),1)
+
+    def test_synthetic_header_and_event_are_not_live_throughput(self) -> None:
+        good = [(0, _chunk(content="answer")),
+                (0, _chunk(finish_reason="stop", usage={"prompt_tokens": 4, "completion_tokens": 2}))]
+        for header,events in ((True,good),(False,[(0,dict(good[0][1],synthetic=True)),good[1]])):
+            with self.subTest(header=header),_MockSSEServer(lambda _,__: (events,None),synthetic=header) as srv:
+                result=bench.run_single_benchmark(base_url=srv.base_url,model="test",prompt="hello",
+                         effort="low",run_index=0,strict_live=True)
+                self.assertTrue(result["synthetic_response"])
+                self.assertFalse(result["stream_complete"])
+                self.assertIsNone(result["decode_tok_s"])
+                self.assertIsNone(result["server_decode"])
+
     def test_strict_live_rejects_incomplete_or_errored_sse(self) -> None:
         good = [(0, _chunk(content="answer")),
                 (0, _chunk(finish_reason="stop", usage={"prompt_tokens": 4, "completion_tokens": 2}))]

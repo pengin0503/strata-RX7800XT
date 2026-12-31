@@ -185,6 +185,22 @@ inline void apply_rope_inplace_mtp(float* vec,
   }
 }
 
+// One set of angles per position, shared across Q and K heads. Precompute
+// denominators at load; division (not reciprocal multiplication) retains parity.
+inline void apply_rope_angles_mtp(float* vec, uint32_t n_heads, uint32_t head_dim,
+                                 std::span<const double> cosine,
+                                 std::span<const double> sine) noexcept {
+  for (uint32_t h = 0; h < n_heads; ++h) {
+    float* head = vec + static_cast<size_t>(h) * head_dim;
+    for (uint32_t j = 0; j < head_dim / 2U; ++j) {
+      const double c = cosine[j], s = sine[j];
+      const double x0 = head[2U * j], x1 = head[2U * j + 1U];
+      head[2U * j] = sanitize_f32_mtp(static_cast<float>(x0 * c - x1 * s));
+      head[2U * j + 1U] = sanitize_f32_mtp(static_cast<float>(x0 * s + x1 * c));
+    }
+  }
+}
+
 } // namespace detail
 
 // Resolves active MTP mode from BuiltinMtpConfig:
@@ -675,25 +691,22 @@ class BuiltinMtpDrafter {
       return res;
     }
 
+    if (pos >= kMaxPositionEmbeddings || pos > k_cache_.size()) {
+      res.error = "MTP position out of bounds or non-contiguous with KV cache.";
+      return res;
+    }
+
     const size_t dim = cfg_.dim;
     const size_t q_dim = static_cast<size_t>(cfg_.n_heads) * cfg_.head_dim;
     const size_t kv_dim = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
 
     // 1. e = rms_norm(tok_embd[tok], nextn.enorm)
-    scratch_e_.resize(dim);
-    const float* tok_vec = weights_.tok_embd.data() + static_cast<size_t>(tok) * dim;
-    detail::rms_norm_f32_mtp(tok_vec, weights_.nextn_enorm.data(), scratch_e_.data(), dim, cfg_.rms_eps);
-
-    // 2. h = rms_norm(trunk_hidden, nextn.hnorm)
-    scratch_h_.resize(dim);
-    detail::rms_norm_f32_mtp(trunk_hidden.data(), weights_.nextn_hnorm.data(), scratch_h_.data(), dim,
-                             cfg_.rms_eps);
-
-    // 3. x = eh_proj(concat(e, h))
+    // Norm directly into the consumer's concatenated input.
     scratch_concat_eh_.resize(2U * dim);
-    std::copy(scratch_e_.begin(), scratch_e_.end(), scratch_concat_eh_.begin());
-    std::copy(scratch_h_.begin(), scratch_h_.end(),
-              scratch_concat_eh_.begin() + static_cast<std::ptrdiff_t>(dim));
+    const float* tok_vec = weights_.tok_embd.data() + static_cast<size_t>(tok) * dim;
+    detail::rms_norm_f32_mtp(tok_vec, weights_.nextn_enorm.data(), scratch_concat_eh_.data(), dim, cfg_.rms_eps);
+    detail::rms_norm_f32_mtp(trunk_hidden.data(), weights_.nextn_hnorm.data(),
+                             scratch_concat_eh_.data() + dim, dim, cfg_.rms_eps);
 
     scratch_x_.resize(dim);
     detail::gemv_f32_mtp(weights_.nextn_eh_proj.data(), scratch_concat_eh_.data(), scratch_x_.data(),
@@ -711,23 +724,38 @@ class BuiltinMtpDrafter {
     detail::gemv_f32_mtp(weights_.attn_k.data(), scratch_x_attn_norm_.data(), k.data(), kv_dim, dim);
     detail::gemv_f32_mtp(weights_.attn_v.data(), scratch_x_attn_norm_.data(), v.data(), kv_dim, dim);
 
-    detail::apply_rope_inplace_mtp(scratch_q_.data(), cfg_.n_heads, cfg_.head_dim, pos, cfg_.rope_theta);
-    detail::apply_rope_inplace_mtp(k.data(), cfg_.n_kv_heads, cfg_.head_dim, pos, cfg_.rope_theta);
+    const uint32_t half = cfg_.head_dim / 2U;
+    if (rope_denominators_.size() != half || rope_theta_cached_ != cfg_.rope_theta ||
+        rope_dim_cached_ != cfg_.head_dim) {
+      rope_denominators_.resize(half);
+      const double theta = static_cast<double>(cfg_.rope_theta > 0.0f ? cfg_.rope_theta : kRopeTheta);
+      for (uint32_t j = 0; j < half; ++j) {
+        rope_denominators_[j] = std::pow(theta, (2.0 * static_cast<double>(j)) / cfg_.head_dim);
+      }
+      rope_theta_cached_ = cfg_.rope_theta;
+      rope_dim_cached_ = cfg_.head_dim;
+    }
+    rope_cos_.resize(half);
+    rope_sin_.resize(half);
+    for (uint32_t j = 0; j < half; ++j) {
+      const double angle = static_cast<double>(pos) / rope_denominators_[j];
+      rope_cos_[j] = std::cos(angle);
+      rope_sin_[j] = std::sin(angle);
+    }
+    detail::apply_rope_angles_mtp(scratch_q_.data(), cfg_.n_heads, cfg_.head_dim, rope_cos_, rope_sin_);
+    detail::apply_rope_angles_mtp(k.data(), cfg_.n_kv_heads, cfg_.head_dim, rope_cos_, rope_sin_);
 
-    // Update MTP layer KV cache at `pos` (truncate any stale speculative tail >= pos)
-    if (pos >= kMaxPositionEmbeddings || pos > k_cache_.size()) {
-      res.ok = false;
-      res.error = "MTP position out of bounds or non-contiguous with KV cache.";
-      return res;
-    }
+    // Reuse an existing speculative slot on replacement. Do not reserve
+    // exactly size+1; geometric growth avoids quadratic vector relocation.
     if (pos < k_cache_.size()) {
-      k_cache_.resize(pos);
-      v_cache_.resize(pos);
+      k_cache_.resize(static_cast<size_t>(pos) + 1U);
+      v_cache_.resize(static_cast<size_t>(pos) + 1U);
+      k_cache_[pos].swap(k);
+      v_cache_[pos].swap(v);
+    } else {
+      k_cache_.push_back(std::move(k));
+      v_cache_.push_back(std::move(v));
     }
-    k_cache_.reserve(k_cache_.size() + 1U);
-    v_cache_.reserve(v_cache_.size() + 1U);
-    k_cache_.push_back(std::move(k));
-    v_cache_.push_back(std::move(v));
 
     const size_t seq_len = k_cache_.size();
     const uint32_t heads_per_kv = cfg_.n_heads / cfg_.n_kv_heads;
@@ -740,12 +768,14 @@ class BuiltinMtpDrafter {
       const uint32_t hkv = hq / heads_per_kv;
       const float* q_ptr = scratch_q_.data() + static_cast<size_t>(hq) * cfg_.head_dim;
 
+      double max_s = -std::numeric_limits<double>::infinity();
       for (size_t t = 0; t < seq_len; ++t) {
         const float* k_ptr = k_cache_[t].data() + static_cast<size_t>(hkv) * cfg_.head_dim;
         const double sc = static_cast<double>(detail::dot_f32_mtp(q_ptr, k_ptr, cfg_.head_dim)) *
                           inv_sqrt_d;
         scratch_scores_[t] = std::isfinite(sc) ? sc : -std::numeric_limits<double>::infinity();
         scratch_active_pos_[t] = t;
+        max_s = std::max(max_s, scratch_scores_[t]);
       }
 
       size_t keep_len = seq_len;
@@ -762,13 +792,6 @@ class BuiltinMtpDrafter {
                           });
       }
 
-      double max_s = -std::numeric_limits<double>::infinity();
-      for (size_t i = 0; i < keep_len; ++i) {
-        if (scratch_scores_[scratch_active_pos_[i]] > max_s) {
-          max_s = scratch_scores_[scratch_active_pos_[i]];
-        }
-      }
-
       double sum_exp = 0.0;
       scratch_weights_attn_.resize(keep_len);
       for (size_t i = 0; i < keep_len; ++i) {
@@ -781,15 +804,16 @@ class BuiltinMtpDrafter {
 
       float* ctx_ptr = scratch_attn_ctx_.data() + static_cast<size_t>(hq) * cfg_.head_dim;
       const double inv_sum = (sum_exp > 0.0) ? (1.0 / sum_exp) : 0.0;
-      for (uint32_t d = 0; d < cfg_.head_dim; ++d) {
-        double acc = 0.0;
-        for (size_t i = 0; i < keep_len; ++i) {
-          const size_t t = scratch_active_pos_[i];
-          const float* v_ptr = v_cache_[t].data() + static_cast<size_t>(hkv) * cfg_.head_dim;
-          acc += (scratch_weights_attn_[i] * inv_sum) * static_cast<double>(v_ptr[d]);
+      scratch_value_acc_.assign(cfg_.head_dim, 0.0);
+      for (size_t i = 0; i < keep_len; ++i) {
+        const float* v_ptr = v_cache_[scratch_active_pos_[i]].data() + static_cast<size_t>(hkv) * cfg_.head_dim;
+        const double w = scratch_weights_attn_[i] * inv_sum;
+        for (uint32_t d = 0; d < cfg_.head_dim; ++d) {
+          scratch_value_acc_[d] += w * static_cast<double>(v_ptr[d]);
         }
-        ctx_ptr[d] = detail::sanitize_f32_mtp(static_cast<float>(acc));
       }
+      for (uint32_t d = 0; d < cfg_.head_dim; ++d)
+        ctx_ptr[d] = detail::sanitize_f32_mtp(static_cast<float>(scratch_value_acc_[d]));
     }
 
     scratch_attn_out_.resize(dim);
@@ -1090,8 +1114,9 @@ class BuiltinMtpDrafter {
   BuiltinMtpWeights weights_{};
   std::vector<std::vector<float>> k_cache_;
   std::vector<std::vector<float>> v_cache_;
-  std::vector<float> scratch_e_;
-  std::vector<float> scratch_h_;
+  std::vector<double> rope_denominators_, rope_cos_, rope_sin_, scratch_value_acc_;
+  float rope_theta_cached_ = 0.0f;
+  uint32_t rope_dim_cached_ = 0U;
   std::vector<float> scratch_concat_eh_;
   std::vector<float> scratch_x_;
   std::vector<float> scratch_x_attn_norm_;

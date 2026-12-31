@@ -1059,14 +1059,12 @@ class TekkenTokenizer {
       if (it != special_str_to_id_.end()) {
         out.push_back(it->second);
       } else {
-        const auto enc = encode(tok, /*add_bos=*/false, /*add_eos=*/false, /*parse_special=*/false);
-        out.insert(out.end(), enc.begin(), enc.end());
+        encode_bytes_bpe(tok, out);
       }
     };
     auto append_plain = [&](std::string_view text) {
       if (text.empty()) return;
-      const auto enc = encode(text, /*add_bos=*/false, /*add_eos=*/false, /*parse_special=*/false);
-      out.insert(out.end(), enc.begin(), enc.end());
+      encode_bytes_bpe(text, out);
     };
 
     append_special(kTokBos);

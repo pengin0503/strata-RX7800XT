@@ -712,22 +712,22 @@ class SnapshotIndex {
 
   // Assemble the full root-to-node KV block chain by walking parent_id links.
   std::vector<BlockId> assemble_kv_chain(NodeId node_id) const {
-    std::vector<const SnapshotNode*> chain;
-    NodeId cur_id = node_id;
-    size_t total_blocks = 0;
-    while (cur_id != kInvalidNodeId && cur_id != kSnapshotRootNodeId) {
-      const SnapshotNode* n = get_node(cur_id);
-      if (n == nullptr) return {};
-      chain.push_back(n);
-      total_blocks += n->incremental_kv_blocks.size();
-      cur_id = n->parent_id;
+    const SnapshotNode* n = get_node(node_id);
+    if (!n || n->is_root()) return {};
+    // Block position is the exact full-chain length. Fill each incremental
+    // segment backwards directly into its final destination.
+    std::vector<BlockId> out(n->block_pos);
+    size_t remaining = out.size();
+    while (n && !n->is_root()) {
+      const auto& inc = n->incremental_kv_blocks;
+      if (n->block_pos != remaining || inc.empty() || inc.size() > remaining) return {};
+      remaining -= inc.size();
+      std::copy(inc.begin(), inc.end(), out.begin()+static_cast<std::ptrdiff_t>(remaining));
+      if (n->parent_id == kSnapshotRootNodeId || n->parent_id == kInvalidNodeId) break;
+      n = get_node(n->parent_id);
+      if (!n) return {};
     }
-    std::vector<BlockId> out;
-    out.reserve(total_blocks);
-    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-      const auto& inc = (*it)->incremental_kv_blocks;
-      out.insert(out.end(), inc.begin(), inc.end());
-    }
+    if (remaining != 0) return {};
     return out;
   }
 

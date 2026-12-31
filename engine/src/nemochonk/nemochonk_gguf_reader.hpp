@@ -57,10 +57,13 @@ using strata::common::kGgufMaxTensorDims;
 using strata::common::kGgufMaxArrayDepth;
 
 struct GgufReaderLimits {
-  uint64_t max_kv_entries = 65536ULL;
-  uint64_t max_tensors = 65536ULL;
+  uint64_t max_kv_entries = std::numeric_limits<uint64_t>::max();
+  // Unfused experts can exceed 65,536 descriptors on an otherwise
+  // compatible checkpoint. Counts remain bounded by the actual file and
+  // the shared structural memory budget below; callers can lower this.
+  uint64_t max_tensors = std::numeric_limits<uint64_t>::max();
   uint64_t max_string_bytes = 4ULL * 1024ULL * 1024ULL;
-  uint64_t max_array_elements = 1000000ULL;
+  uint64_t max_array_elements = std::numeric_limits<uint64_t>::max();
   // Includes in-memory GgufValue objects for 1.3M Nano tokenizer entries.
   uint64_t max_total_kv_bytes = 128ULL * 1024ULL * 1024ULL;
   uint32_t max_array_depth = kGgufMaxArrayDepth;
@@ -331,6 +334,8 @@ class BoundedFileCursor {
     return cursor_.read_string(out, charge_kv_budget, err);
   }
 
+  bool skip_value(uint32_t t, std::string* err) { return cursor_.skip_value(t,0,err); }
+
   bool read_value(GgufValueType vtype, GgufValue& out, uint32_t depth, std::string* err) {
     if (depth >= limits_.max_array_depth) {
       if (err) *err = "GGUF array nesting depth exceeds safety limit";
@@ -443,6 +448,32 @@ class BoundedFileCursor {
         GgufArray arr{};
         arr.elem_type = elem_type;
         arr.elements.reserve(static_cast<size_t>(count));
+        // Numeric metadata arrays (notably tokenizer token_type and
+        // scores) need one bounded read/charge per tile, not per element.
+        if (elem_type == GgufValueType::Uint32 || elem_type == GgufValueType::Int32 ||
+            elem_type == GgufValueType::Float32) {
+          if ((count && depth + 1U >= limits_.max_array_depth) ||
+              !charge_kv_bytes(min_total, err)) return false;
+          std::array<uint32_t, 1024> words{};
+          for (uint64_t done=0; done<count;) {
+            const size_t n=static_cast<size_t>(std::min<uint64_t>(words.size(),count-done));
+            if (!cursor_.read_le_integral_array(words.data(),n,err)) return false;
+            for (size_t j=0;j<n;++j) {
+              GgufValue elem{};
+              elem.type=elem_type;
+              if (elem_type==GgufValueType::Uint32) elem.data=words[j];
+              else if (elem_type==GgufValueType::Int32) {
+                int32_t v; std::memcpy(&v,&words[j],sizeof(v)); elem.data=v;
+              } else {
+                float v; std::memcpy(&v,&words[j],sizeof(v)); elem.data=v;
+              }
+              arr.elements.push_back(std::move(elem));
+            }
+            done+=n;
+          }
+          out.data=std::move(arr);
+          return true;
+        }
         for (uint64_t i = 0; i < count; ++i) {
           GgufValue elem{};
           if (!read_value(elem_type, elem, depth + 1U, err)) return false;
@@ -504,6 +535,12 @@ class GgufReader {
   bool open_and_parse(const std::string& path,
                       std::string* err = nullptr,
                       const GgufReaderLimits& limits = GgufReaderLimits{}) {
+    return open_and_parse_impl(path,err,limits,true);
+  }
+
+ private:
+  bool open_and_parse_impl(const std::string& path, std::string* err,
+                           const GgufReaderLimits& limits, bool retain_metadata) {
     reset_parsed_state();
 
     ScopedFile f = ScopedFile::open_read(path, err);
@@ -560,7 +597,18 @@ class GgufReader {
       return false;
     }
 
+    // Charge descriptor structures before reserve. A physical tensor count
+    // cannot force unbounded allocations even on a sparse malformed file.
+    const uint64_t descriptor_bytes = checked_mul_u64(tensor_count,
+        sizeof(GgufParsedTensor) + sizeof(std::pair<const std::string,size_t>), &ovf);
+    if (ovf || tensor_count > tensors_.max_size() ||
+        !cursor.charge_kv_bytes(descriptor_bytes, err)) return false;
+    const uint64_t kv_structural = checked_mul_u64(kv_count,
+        sizeof(GgufValue)+sizeof(std::string)*2, &ovf);
+    if (ovf || kv_count > kv_order_.max_size() ||
+        !cursor.charge_kv_bytes(kv_structural, err)) return false;
     // Parse all typed metadata KV entries.
+    kv_map_.reserve(static_cast<size_t>(kv_count));
     kv_order_.reserve(static_cast<size_t>(kv_count));
     for (uint64_t i = 0; i < kv_count; ++i) {
       std::string key;
@@ -576,13 +624,16 @@ class GgufReader {
         return false;
       }
       GgufValue val{};
-      if (!cursor.read_value(static_cast<GgufValueType>(raw_vtype), val, 0U, err)) {
-        return false;
-      }
       if (kv_map_.find(key) != kv_map_.end()) {
         if (err) *err = "duplicate GGUF metadata key: " + key;
         return false;
       }
+      if (retain_metadata || key=="general.alignment" || key=="split.count" ||
+          key=="split.no" || key=="split.tensors.count") {
+        if (!cursor.read_value(static_cast<GgufValueType>(raw_vtype), val, 0U, err)) return false;
+      } else if (!cursor.skip_value(raw_vtype,err)) return false;
+      // For sibling shards retain only keys for duplicate detection and
+      // the fields needed for directory geometry. Values are never exposed.
       kv_order_.push_back(key);
       kv_map_.emplace(std::move(key), std::move(val));
     }
@@ -591,7 +642,7 @@ class GgufReader {
     uint64_t alignment = kGgufDefaultAlignment;
     if (const GgufValue* align_kv = get_kv("general.alignment")) {
       auto a = align_kv->as_u64_widening();
-      if (!a || !detail::is_power_of_two_u64(*a) || *a > kGgufMaxAlignment) {
+      if (!a || *a < 8U || *a % 8U || *a > std::numeric_limits<uint32_t>::max()) {
         if (err) *err = "invalid general.alignment value in GGUF metadata";
         return false;
       }
@@ -600,6 +651,7 @@ class GgufReader {
 
     // Parse all tensor descriptors.
     tensors_.reserve(static_cast<size_t>(tensor_count));
+    tensor_index_.reserve(static_cast<size_t>(tensor_count));
     for (uint64_t i = 0; i < tensor_count; ++i) {
       GgufParsedTensor t{};
       if (!cursor.read_string(t.name, /*charge_kv_budget=*/true, err)) return false;
@@ -777,6 +829,7 @@ class GgufReader {
     return true;
   }
 
+ public:
   // #11455: combined placement and payload lookup for standard split GGUF.
   // Parse siblings sequentially; retain only each descriptor and its already-open
   // payload file, not another tokenizer/metadata table per shard.
@@ -802,27 +855,30 @@ class GgufReader {
         path.find_first_not_of("0123456789",n-19) == n-14 && path.find_first_not_of("0123456789",n-10) == n-5;
     if (!count && !numbered && !get_kv("split.no") && !get_kv("split.count") && !get_kv("split.tensors.count"))
       return true;
-    if (!count || !*count || *count > 1024 || get_u64("split.no") != 0ULL) return fail("invalid first GGUF shard");
+    if (!count || !*count || *count > 99999 || get_u64("split.no") != 0ULL) return fail("invalid first GGUF shard");
     auto total = declared(*this);
     if (!total || !*total || *total > limits.max_tensors || tensor_count() > *total)
       return fail("invalid total GGUF tensor count");
+    if (*total > limits.max_total_kv_bytes / (sizeof(GgufParsedTensor) +
+                                            sizeof(std::pair<const std::string,size_t>)))
+      return fail("split tensor directory exceeds configurable metadata memory budget");
     auto five = [](uint32_t x) {
       std::string out(5, '0'); for (int i=4;i>=0;--i) { out[static_cast<size_t>(i)]=char('0' + x%10U); x/=10U; }
       return out;
     };
     if ((*count > 1 || numbered) && (!numbered || path.compare(n-19,5,"00001") ||
         path.compare(n-10,5,five(static_cast<uint32_t>(*count))))) return fail("start from the first named GGUF shard");
-    const auto arch = get_string("general.architecture");
+    // Architectural labels are advisory here; the native execution
+    // contract verifies required tensors and physical geometry separately.
     for (uint32_t id=1; id<*count; ++id) {
       std::string sibling = path; sibling.replace(n-19,5,five(id+1U));
       GgufReader part;
       part.codec_registry_ = codec_registry_; part.ggml_type_map_ = ggml_type_map_;
       auto remaining = limits;
       remaining.max_tensors = *total - tensor_count();
-      if (!part.open_and_parse(sibling, err, remaining)) { reset_parsed_state(); return false; }
+      if (!part.open_and_parse_impl(sibling, err, remaining, false)) { reset_parsed_state(); return false; }
       if (part.get_u64("split.no") != id || part.get_u64("split.count") != count ||
-          declared(part) != total || (part.get_kv("general.architecture") &&
-          part.get_string("general.architecture") != arch)) return fail("inconsistent GGUF shard metadata");
+          declared(part) != total) return fail("inconsistent GGUF shard metadata");
       for (auto& t : part.tensors_) {
         if (!tensor_index_.emplace(t.name,tensors_.size()).second) return fail("duplicate tensor across GGUF shards");
         t.shard_index = id;
@@ -895,6 +951,17 @@ class GgufReader {
     return &tensors_[it->second];
   }
 
+  bool read_tensor_range(const GgufParsedTensor& t, uint64_t relative, void* dst,
+                         size_t n) const {
+    if (!parsed_ || relative > t.byte_size || n > t.byte_size-relative ||
+        t.shard_index > other_shards_.size()) return false;
+    const uint64_t file_size=tensor_file_size(t);
+    if (t.absolute_offset>file_size || relative>file_size-t.absolute_offset ||
+        n>file_size-t.absolute_offset-relative) return false;
+    const auto& payload=t.shard_index ? other_shards_[t.shard_index-1U].file : file_;
+    return payload.read_exact_at(dst,n,t.absolute_offset+relative);
+  }
+
   // Reads a parsed tensor's raw payload bytes safely using RAII ScopedFile.
   bool read_tensor_bytes(std::string_view tensor_name,
                          std::vector<uint8_t>& out,
@@ -929,13 +996,8 @@ class GgufReader {
       return false;
     }
 
-    auto& payload = t->shard_index ? other_shards_[t->shard_index-1U].file : file_;
-    if (!payload.is_open()) {
-      if (err) *err = "GGUF file handle is not open";
-      return false;
-    }
     out.resize(static_cast<size_t>(t->byte_size));
-    if (!payload.read_exact_at(out.data(), out.size(), t->absolute_offset)) {
+    if (!read_tensor_range(*t,0,out.data(),out.size())) {
       out.clear();
       if (err) *err = "short read while reading GGUF tensor payload";
       return false;

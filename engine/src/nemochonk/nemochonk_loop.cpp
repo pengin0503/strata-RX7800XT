@@ -123,16 +123,26 @@ TokenId default_sample_token(std::span<const float> logits, const SamplingConfig
   const float inv_sum = static_cast<float>(1.0 / sum_exp);
   for (auto& c : candidates) c.first *= inv_sum;
 
-  // Deterministic descending sort (tie-break by lower TokenId) for min_p + top_p nucleus filtering.
-  std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+  const auto better = [](const auto& a, const auto& b) {
     if (a.first != b.first) return a.first > b.first;
     return a.second < b.second;
-  });
-
-  const float max_prob = candidates.front().first;
+  };
+  // The maximum exponential is exactly 1 before normalization. Screen
+  // min-p before sorting so sparse nuclei never sort the entire vocabulary.
+  const float max_prob = inv_sum;
   const float min_p_thresh = (std::isfinite(sampling.min_p) && sampling.min_p > 0.0f)
                                  ? (sampling.min_p * max_prob)
                                  : 0.0f;
+  if (min_p_thresh > max_prob) {
+    // Original ordering always keeps the best token, even for min-p > 1.
+    return std::min_element(candidates.begin(), candidates.end(), better)->second;
+  }
+  if (min_p_thresh > 0.0f) {
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+        [=](const auto& c) { return c.first < min_p_thresh; }), candidates.end());
+  }
+  std::sort(candidates.begin(), candidates.end(), better);
+
   const bool apply_top_p =
       std::isfinite(sampling.top_p) && sampling.top_p > 0.0f && sampling.top_p < 1.0f;
 
@@ -439,6 +449,8 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
 
   NemoChonkResult result{};
   result.sampling_warnings = audit_sampling_config(cfg.sampling);
+  if (cfg.enable_mtp && !backend_.rollback_state && (backend_.mtp_draft || backend_.mtp_draft_hidden))
+    result.sampling_warnings.emplace_back("MTP bypass: backend does not expose speculative rollback.");
 
   // Per-request SnapshotPrefixCache lifecycle state (always finalized on exit/error).
   const bool snap_enabled = cfg.enable_prefix_cache && cfg.enable_snapshot_prefix_cache &&
@@ -729,7 +741,8 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
       const BlockId st_id = snapshot_prefix_cache_->allocate_state_block();
       if (st_id != kInvalidBlockId) {
         req_snap_state.active_state_blocks.push_back(st_id);
-        req_snap_state.prefix_hashes = compute_chained_prefix_hashes(snap_token_seq, snap_blk);
+        if (req_snap_state.prefix_hashes.size() < aligned_blocks)
+          req_snap_state.prefix_hashes = compute_chained_prefix_hashes(snap_token_seq, snap_blk);
         if (req_snap_state.prefix_hashes.size() >= static_cast<size_t>(aligned_blocks)) {
           SnapshotCandidate cand{};
           cand.prefix_hash = req_snap_state.prefix_hashes[static_cast<size_t>(aligned_blocks - 1U)];
@@ -866,7 +879,13 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
       const BlockId st_id = snapshot_prefix_cache_->allocate_state_block();
       if (st_id != kInvalidBlockId) {
         req_snap_state.active_state_blocks.push_back(st_id);
-        req_snap_state.prefix_hashes = compute_chained_prefix_hashes(snap_token_seq, snap_blk);
+        auto& hashes = req_snap_state.prefix_hashes;
+        constexpr PrefixHash128 root_hash{0x243F6A8885A308D3ULL, 0x13198A2E03707344ULL};
+        PrefixHash128 parent = hashes.empty() ? root_hash : hashes.back();
+        for (size_t b = hashes.size(); b < total_blocks; ++b) {
+          parent = detail::chain_block_hash(parent, snap_token_seq.data() + b * snap_blk, snap_blk);
+          hashes.push_back(parent);
+        }
         if (req_snap_state.prefix_hashes.size() >= static_cast<size_t>(total_blocks)) {
           SnapshotCandidate cand{};
           cand.prefix_hash = req_snap_state.prefix_hashes[static_cast<size_t>(total_blocks - 1U)];
@@ -878,6 +897,12 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
           cand.gdp_state_checksum = backend_.compute_gdp_checksum
                                         ? backend_.compute_gdp_checksum(aligned_tokens)
                                         : static_cast<uint64_t>(aligned_tokens);
+          if (req_snap_state.has_decode_candidate) {
+            const auto old = req_snap_state.decode_candidate.gdp_state_block;
+            (void)snapshot_prefix_cache_->pool().dec_ref(old);
+            auto& blocks = req_snap_state.active_state_blocks;
+            blocks.erase(std::remove(blocks.begin(), blocks.end(), old), blocks.end());
+          }
           req_snap_state.has_decode_candidate = true;
           req_snap_state.decode_candidate = std::move(cand);
         }
@@ -903,7 +928,9 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
 
     const bool has_quant_draft_path =
         quant_draft_lm_head_.is_packed() && static_cast<bool>(backend_.mtp_draft_hidden);
-    const bool has_any_drafter = has_quant_draft_path || static_cast<bool>(backend_.mtp_draft);
+    // A stateful backend must be able to undo a rejected speculative suffix.
+    const bool has_any_drafter = backend_.rollback_state &&
+        (has_quant_draft_path || static_cast<bool>(backend_.mtp_draft));
 
     uint32_t want_k = 0U;
     if (cfg.enable_mtp && has_any_drafter && remaining_output >= 2U && remaining_ctx >= 2U) {
@@ -957,18 +984,6 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
 
       if (!run_shortcut_guard_step(current_token, cur_seq)) {
         return fail("Mistral5#13 MTP shortcut pre-norm ordering invariant failed during MTP step.");
-      }
-
-      // SnapshotPrefixCache per-token MTP rollback checkpoint before speculative verify.
-      const size_t pre_verify_snap_len = snap_token_seq.size();
-      const size_t pre_verify_kv_blocks = req_snap_state.active_kv_blocks.size();
-      const size_t pre_verify_state_blocks = req_snap_state.active_state_blocks.size();
-      const bool pre_verify_had_decode = req_snap_state.has_decode_candidate;
-      const SnapshotCandidate pre_verify_decode_cand = req_snap_state.decode_candidate;
-      if (snap_enabled) {
-        for (TokenId t : verify_batch) {
-          snap_token_seq.push_back(t);
-        }
       }
 
       if (!session.checkpoint().advance_commit(1U)) {
@@ -1064,26 +1079,13 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
         }
       }
 
-      // Per-token SnapshotPrefixCache MTP rollback on partial/full draft rejection.
+      // Publish only committed inputs, once after rollback. No speculative
+      // vector copies, page allocation, state snapshots or later undo.
       if (snap_enabled) {
-        if (rolled_back > 0U) {
-          const size_t committed_len = pre_verify_snap_len + 1U + static_cast<size_t>(emitted_accepted);
-          snap_token_seq.resize(committed_len);
-          const size_t kept_kv_blocks = std::max<size_t>(
-              pre_verify_kv_blocks,
-              committed_len / static_cast<size_t>(snapshot_prefix_cache_->block_size_tokens()));
-          while (req_snap_state.active_kv_blocks.size() > kept_kv_blocks) {
-            (void)snapshot_prefix_cache_->pool().dec_ref(req_snap_state.active_kv_blocks.back());
-            req_snap_state.active_kv_blocks.pop_back();
-          }
-          while (req_snap_state.active_state_blocks.size() > pre_verify_state_blocks) {
-            (void)snapshot_prefix_cache_->pool().dec_ref(req_snap_state.active_state_blocks.back());
-            req_snap_state.active_state_blocks.pop_back();
-          }
-          req_snap_state.has_decode_candidate = pre_verify_had_decode;
-          req_snap_state.decode_candidate = pre_verify_decode_cand;
-          ++phase6_telemetry_.snapshot_mtp_rollbacks;
-        }
+        snap_token_seq.push_back(current_token);
+        snap_token_seq.insert(snap_token_seq.end(), drafts.begin(),
+                              drafts.begin() + emitted_accepted);
+        if (rolled_back > 0U) ++phase6_telemetry_.snapshot_mtp_rollbacks;
         advance_snapshot_decode_candidate();
       }
 
@@ -1100,7 +1102,7 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
         record_mall_step_activity(current_token, session.checkpoint().seq_len() - 1U);
       }
 
-      session.mtp_controller().observe(actual_k, accepted);
+      session.mtp_controller().observe(actual_k, emitted_accepted);
       normal_steps_since_disable = 0;
 
       if (!stopped && has_corr_token) {

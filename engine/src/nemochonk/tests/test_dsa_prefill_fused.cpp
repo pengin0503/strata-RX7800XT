@@ -305,6 +305,37 @@ void naive_full_causal_indexer_topk(
   }
 }
 
+void test_large_causal_positions_and_nan_order() {
+  const uint32_t q_offset=std::numeric_limits<uint32_t>::max()-1u;
+  // Offset+token must not wrap to zero after crossing 2^32.
+  const std::vector<float> q(3,1.f), k{0.f,1.f,2.f}, v{0.f,0.f,1.f};
+  const std::vector<int32_t> idx{0,1,2,0,1,2,0,1,2};
+  std::vector<float> out(3);
+  dsa_sparse_mqa_prefill_w32_host(q.data(),k.data(),v.data(),idx.data(),out.data(),
+      3,1,1,3,1,3,q_offset,1.f,true);
+  const float expected=std::exp(2.f)/(1.f+std::exp(1.f)+std::exp(2.f));
+  for(float x:out) check(std::fabs(x-expected)<1e-6f,"causal sparse offset wrapped");
+  std::vector<int32_t> order(9);
+  std::vector<float> key{1.f,std::numeric_limits<float>::quiet_NaN(),1.f};
+  dsa_indexer_scores_tiled_w32_host(q.data(),key.data(),nullptr,order.data(),nullptr,
+      3,3,q_offset,1,1,3,false,false,true);
+  for (size_t i=0;i<order.size();i+=3) {
+    check(order[i]==0 && order[i+1]==2 && order[i+2]==1,"NaN must sort after valid equal scores");
+  }
+
+  // Reuse two tiles with differing values. Poisoning by the first tile would
+  // change the second tile's winners if it read any unwritten score.
+  const uint32_t n=kIndexerQTile+2u;
+  std::vector<float> queries(n,1.f);
+  queries[n-1]=-1.f;
+  std::vector<int32_t> got(n*2);
+  dsa_indexer_scores_tiled_w32_host(queries.data(),k.data(),nullptr,got.data(),nullptr,
+      n,3,0u,1,1,2,false,false,true);
+  check(got[0]==0 && got[1]==-1,"partial causal prefix output");
+  check(got[(n-2)*2]==2 && got[(n-2)*2+1]==1,"reused score positive row");
+  check(got[(n-1)*2]==0 && got[(n-1)*2+1]==1,"reused score negative row");
+}
+
 void test_dsa_indexer_scores_tiled() {
   std::mt19937 rng(185302u);
   std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -650,6 +681,7 @@ void test_gdp_conv_silu_l2_strided() {
 int main() {
   test_dsa_sparse_mqa_prefill();
   test_dsa_indexer_scores_tiled();
+  test_large_causal_positions_and_nan_order();
   test_gdp_conv_silu_l2_strided();
 
   if (g_failures != 0) {

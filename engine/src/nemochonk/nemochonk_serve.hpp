@@ -1154,7 +1154,8 @@ class NemoChonkServer {
 
   void append_common_status_fields(std::ostringstream& oss, bool include_max_context) const {
     constexpr double kMiB = 1024.0 * 1024.0;
-    oss << "\"host\":" << json_string(cfg_.host) << ","
+    oss << "\"synthetic\":true,\"memory_values\":\"planned_budget\","
+        << "\"host\":" << json_string(cfg_.host) << ","
         << "\"port\":" << cfg_.port << ","
         << "\"zero_ssd_feasible\":" << (plan_result_.zero_ssd_feasible ? "true" : "false") << ","
         << "\"trunk_codec\":" << json_string(cfg_.quant_plan.trunk_codec) << ","
@@ -1187,7 +1188,7 @@ class NemoChonkServer {
   HttpResponse handle_status() const {
     HttpResponse resp{200, "OK", "application/json", {}};
     std::ostringstream oss;
-    oss << "{\"service\":\"strata\",\"loaded\":true,\"status\":\"ok\","
+    oss << "{\"service\":\"strata\",\"loaded\":false,\"status\":\"ok\","
         << "\"engine\":\"strata-nemochonk\","
         << "\"version\":" << json_string(kEngineVersion) << ","
         << "\"model\":" << json_string(cfg_.model_id) << ","
@@ -1210,7 +1211,7 @@ class NemoChonkServer {
         << "\"id\":" << json_string(cfg_.model_id) << ","
         << "\"object\":\"model\","
         << "\"created\":1766016000,"
-        << "\"owned_by\":\"mistralai\","
+        << "\"owned_by\":\"strata-synthetic-demo\",\"synthetic\":true,"
         << "\"architecture\":\"nemochonk-hybrid-72\","
         << "\"max_context_length\":" << cfg_.quant_plan.context_tokens << ","
         << "\"zero_ssd_feasible\":" << (plan_result_.zero_ssd_feasible ? "true" : "false")

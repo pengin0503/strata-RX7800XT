@@ -2,7 +2,7 @@
 
 Nano 95BのGGUFをダウンロードせずに、**Nano専用HIPカーネル**をRX 7800 XT上で動かし、CPU参照と照合できます。Swift、他モデル、ネイティブの未完成サーバーは起動しません。
 
-Ubuntuの端末で、ROCm HIP SDKとCMake 3.21以上を使います。スワップはOFF、`HSA_OVERRIDE_GFX_VERSION` は未設定にします。
+Ubuntuの端末で、ROCm HIP SDKとCMake 3.21以上を使います。実際のスワップ使用量と試験中のページイン・アウトはゼロ（設定済みでも未使用なら可）、`HSA_OVERRIDE_GFX_VERSION` は未設定にします。
 
 ```bash
 bash tools/RUN-NEMOCHONK-BOARD-LINUX.sh
@@ -15,6 +15,8 @@ bash tools/RUN-NEMOCHONK-BOARD-LINUX.sh
 | MoE router / SqReLU | 512 expertのTop-10 ID、同点の順番、score bias、非有限値、重みの正規化、ベクトル化境界と端数の出力 |
 | GDP | conv4の履歴、Householder-3の再帰状態と出力、複数バッチ・24ヘッドでの3ステップ連続更新 |
 | FP8 DSA | ページの並べ替え、部分ページと非16B境界、FP8スコア、上限2,048の閾値による抽出、選択位置に対する疎アテンション |
+| Prefill | 長文の scalar/ベクトル経路と softmax マージ、因果マスク、タイル境界 |
+| Dequant GEMV | IQ2_XS・IQ3_XXS・IQ3_S・MXFP4 の実ワイヤーデコードを CPU 参照と照合、実際の launch 幅 |
 
 同点で上限を超える閾値抽出は、**条件に合う位置だけを上限内で返すこと**を確認します。スコアの順位付きTop-Kそのものではなく、同点での抽出順は保証しません。
 

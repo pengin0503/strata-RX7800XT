@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <span>
 #include <vector>
 
 namespace strata::nemochonk {
@@ -53,17 +54,25 @@ inline DsaKvLayout compute_dsa_kv_layout(const DsaKvConfig& cfg) {
 // Host-side reference implementation of DSA Top-K=2048 sparse position selector.
 // Given per-token indexer scores (length = current_seq_len), returns up to min(seq_len, top_k)
 // sorted token indices with highest indexer scores (ties broken deterministically by smaller index).
-inline std::vector<uint32_t> select_dsa_topk_positions(const std::vector<float>& indexer_scores,
-                                                       uint32_t top_k = kDsaTopK) {
+inline void select_dsa_topk_positions(std::span<const float> indexer_scores,
+                                      uint32_t top_k, std::vector<uint32_t>& indices) {
+  indices.clear();
   const size_t n = indexer_scores.size();
-  if (n == 0 || top_k == 0) return {};
+  if (n == 0 || top_k == 0) return;
   const size_t k = std::min<size_t>(n, static_cast<size_t>(top_k));
 
-  std::vector<uint32_t> indices(n);
-  std::iota(indices.begin(), indices.end(), 0U);
-  if (k == n) return indices; // all positions already in output order
+  // Keep only a bounded candidate frontier (at most 2K) instead of an
+  // index for every historical position. Each discarded position was ranked
+  // below K already and can never become a winner after adding more rows.
+  if (n > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) return;
+  const size_t batch = k + std::min(k, n-k);
+  indices.reserve(batch);
+  if (k == n) {
+    indices.resize(k);
+    std::iota(indices.begin(), indices.end(), 0U);
+    return;
+  }
 
-  // Non-finite entries rank as the lowest score with the same tie rule.
   auto cmp = [&indexer_scores](uint32_t a, uint32_t b) {
     const float sa = std::isfinite(indexer_scores[a]) ? indexer_scores[a]
                                                     : -std::numeric_limits<float>::infinity();
@@ -72,14 +81,31 @@ inline std::vector<uint32_t> select_dsa_topk_positions(const std::vector<float>&
     if (sa != sb) return sa > sb;
     return a < b;
   };
-
-  if (k < n) {
+  indices.resize(k);
+  std::iota(indices.begin(), indices.end(), 0U);
+  uint32_t threshold = *std::max_element(indices.begin(), indices.end(), cmp);
+  auto trim = [&] {
+    if (indices.size() <= k) return;
     std::nth_element(indices.begin(), indices.begin() + static_cast<std::ptrdiff_t>(k),
                      indices.end(), cmp);
     indices.resize(k);
+    threshold = *std::max_element(indices.begin(), indices.end(), cmp);
+  };
+  for (size_t i = k; i < n; ++i) {
+    const uint32_t id = static_cast<uint32_t>(i);
+    if (!cmp(id, threshold)) continue;
+    indices.push_back(id);
+    if (indices.size() == batch) trim();
   }
+  trim();
   std::sort(indices.begin(), indices.end());
-  return indices;
+}
+
+inline std::vector<uint32_t> select_dsa_topk_positions(const std::vector<float>& indexer_scores,
+                                                       uint32_t top_k = kDsaTopK) {
+  std::vector<uint32_t> out;
+  select_dsa_topk_positions(indexer_scores,top_k,out);
+  return out;
 }
 
 // Lightweight transaction/checkpoint manager for coupled DSA KV length + GDP 32-layer recurrent state.

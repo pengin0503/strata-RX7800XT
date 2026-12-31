@@ -320,7 +320,7 @@ void test_status_json_schema_and_http_handler() {
          backends->arr_val.size() == 2U);
 
   const auto* gpus = root.find("gpus");
-  assert(gpus && gpus->kind == detail::JsonValue::Kind::Array && gpus->arr_val.size() == 1U);
+  assert(gpus && gpus->kind == detail::JsonValue::Kind::Array && gpus->arr_val.empty());
 
   const auto* zero_ssd = root.find("zero_ssd");
   assert(zero_ssd && zero_ssd->kind == detail::JsonValue::Kind::Object);
@@ -396,7 +396,8 @@ void test_sidecar_registration_manifest_generation() {
   assert(family && family->str_val == "nemochonk-nano-95b");
 
   const auto* usable = root.find("usable");
-  assert(usable && usable->kind == detail::JsonValue::Kind::Bool && usable->bool_val);
+  assert(usable && usable->kind == detail::JsonValue::Kind::Bool && !usable->bool_val);
+  assert(root.find("synthetic") && root.find("synthetic")->bool_val);
 
   const auto* endpoints = root.find("endpoints");
   assert(endpoints && endpoints->kind == detail::JsonValue::Kind::Object);

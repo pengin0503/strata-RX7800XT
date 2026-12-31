@@ -623,10 +623,6 @@ class SparseMqaPrefillRebase {
     }
 
     const uint32_t q_global = prefix_cached_tokens_ + local_query_idx;
-    res.query_global_pos = q_global;
-    res.chunk_start_offset = prefix_cached_tokens_;
-    res.chunk_len = chunk_len_;
-
     std::vector<uint32_t> filtered;
     filtered.reserve(std::min<size_t>(raw_global_candidates.size(), static_cast<size_t>(top_k)));
     for (uint32_t pos : raw_global_candidates) {
@@ -635,7 +631,18 @@ class SparseMqaPrefillRebase {
       }
     }
 
-    std::sort(filtered.begin(), filtered.end());
+    return finish_selection(local_query_idx, std::move(filtered), top_k);
+  }
+
+ private:
+  RebasedChunkSelection finish_selection(uint32_t local_query_idx, std::vector<uint32_t> filtered,
+                                         uint32_t top_k) const {
+    RebasedChunkSelection res{};
+    res.query_global_pos = prefix_cached_tokens_ + local_query_idx;
+    res.chunk_start_offset = prefix_cached_tokens_;
+    res.chunk_len = chunk_len_;
+    if (!std::is_sorted(filtered.begin(), filtered.end()))
+      std::sort(filtered.begin(), filtered.end());
     filtered.erase(std::unique(filtered.begin(), filtered.end()), filtered.end());
     if (filtered.size() > static_cast<size_t>(top_k)) {
       // Keep the most recent causal positions if caller passed more than top_k.
@@ -657,6 +664,7 @@ class SparseMqaPrefillRebase {
     return res;
   }
 
+ public:
   // Rebase a chunk-relative index list [0, chunk_len) into global coordinates and map to pages.
   RebasedChunkSelection rebase_local_indices(uint32_t local_query_idx,
                                              std::span<const uint32_t> local_indices,
@@ -664,14 +672,12 @@ class SparseMqaPrefillRebase {
     if (!is_valid() || local_query_idx >= chunk_len_) {
       return {};
     }
+    if (top_k == 0U) return {};
     std::vector<uint32_t> global_candidates;
     global_candidates.reserve(local_indices.size());
-    for (uint32_t idx : local_indices) {
-      if (idx <= local_query_idx) {
-        global_candidates.push_back(prefix_cached_tokens_ + idx);
-      }
-    }
-    return rebase_selection(local_query_idx, global_candidates, top_k);
+    for (uint32_t idx : local_indices)
+      if (idx <= local_query_idx) global_candidates.push_back(prefix_cached_tokens_ + idx);
+    return finish_selection(local_query_idx, std::move(global_candidates), top_k);
   }
 
  private:
@@ -1060,18 +1066,18 @@ class HiSparseHostKvPool {
     rows.reserve(selected_topk_rows.size() +
                  (include_local_window ? static_cast<size_t>(seq_len_ - local_window_start) : 0U));
     for (uint32_t tok : selected_topk_rows) {
-      if (tok < seq_len_) {
+      if (tok < (include_local_window ? local_window_start : seq_len_)) {
         rows.push_back(tok);
       }
     }
-    if (include_local_window) {
-      for (uint32_t tok = local_window_start; tok < seq_len_; ++tok) {
-        rows.push_back(tok);
-      }
-    }
-
-    std::sort(rows.begin(), rows.end());
+    // The local window is already sorted and disjoint from filtered IDs.
+    // Do not sort/duplicate its potentially thousands of rows.
+    if (!std::is_sorted(rows.begin(), rows.end()))
+      std::sort(rows.begin(), rows.end());
     rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    if (include_local_window)
+      for (uint32_t tok = local_window_start; tok < seq_len_; ++tok)
+        rows.push_back(tok);
 
     if (rows.empty()) {
       return plan;
@@ -1084,20 +1090,17 @@ class HiSparseHostKvPool {
       return plan;
     }
 
-    // Build a quick lookup set of protected tokens for this step so we never evict
-    // a row that is also needed by the current gather call.
-    std::unordered_map<uint32_t, bool> protected_this_step;
-    protected_this_step.reserve(rows.size() * 2U);
-    for (uint32_t tok : rows) {
-      protected_this_step.emplace(tok, true);
-    }
+    // Lazily scan LRU only when the first miss actually needs a victim.
+    // Every inserted/touched row belongs to this request, so the relative
+    // order of unprotected victims remains unchanged throughout the gather.
+    GatherVictims victims{rows, {}, {}, 0, 0, false};
 
     plan.entries.reserve(rows.size());
     for (uint32_t tok : rows) {
       const bool in_local = (tok >= local_window_start);
       bool was_hit = false;
       const uint32_t slot = touch_or_insert_gpu_hot_protected(
-          tok, local_window_start, protected_this_step, &was_hit);
+          tok, local_window_start, &victims, &was_hit);
       if (slot == kInvalidSlot) {
         return HiSparseGatherPlan{};
       }
@@ -1225,15 +1228,20 @@ class HiSparseHostKvPool {
   uint32_t touch_or_insert_gpu_hot(uint32_t token_idx, bool, bool* out_was_hit) {
     const uint32_t local_window_start =
         (seq_len_ > cfg_.local_window_tokens) ? (seq_len_ - cfg_.local_window_tokens) : 0U;
-    static const std::unordered_map<uint32_t, bool> kEmptyProtected;
     return touch_or_insert_gpu_hot_protected(
-        token_idx, local_window_start, kEmptyProtected, out_was_hit);
+        token_idx, local_window_start, nullptr, out_was_hit);
   }
 
+  struct GatherVictims {
+    std::span<const uint32_t> protected_rows;
+    std::vector<uint32_t> outside, inside;
+    size_t outside_at = 0, inside_at = 0;
+    bool built = false;
+  };
   uint32_t touch_or_insert_gpu_hot_protected(
       uint32_t token_idx,
       uint32_t local_window_start,
-      const std::unordered_map<uint32_t, bool>& protected_this_step,
+      GatherVictims* victims,
       bool* out_was_hit) {
     auto it = token_to_gpu_slot_.find(token_idx);
     if (it != token_to_gpu_slot_.end()) {
@@ -1263,25 +1271,32 @@ class HiSparseHostKvPool {
       return slot;
     }
 
-    // 2. O(1) amortized LRU eviction from oldest front, preferring non-local-window rows first.
-    uint32_t victim_any = kInvalidSlot;
+    // Preserve the same oldest-outside-window, then oldest-inside-window
+    // preference. A large gather scans cache residents at most once.
     uint32_t victim = kInvalidSlot;
-    for (uint32_t s : lru_order_) {
-      const uint32_t resident = gpu_slot_to_token_[s];
-      if (!protected_this_step.empty() &&
-          protected_this_step.find(resident) != protected_this_step.end()) {
-        continue;
+    if (victims) {
+      if (!victims->built) {
+        victims->built = true;
+        // Slot IDs are dense even at 1M token positions; one byte per
+        // live slot replaces thousands of binary searches and node allocations.
+        std::vector<uint8_t> protected_slots(next_free_slot_, 0);
+        for (uint32_t tok : victims->protected_rows) {
+          auto it = token_to_gpu_slot_.find(tok);
+          if (it != token_to_gpu_slot_.end()) protected_slots[it->second] = 1;
+        }
+        for (uint32_t s : lru_order_) {
+          const uint32_t resident = gpu_slot_to_token_[s];
+          if (protected_slots[s]) continue;
+          (resident < local_window_start ? victims->outside : victims->inside).push_back(s);
+        }
       }
-      if (resident < local_window_start) {
-        victim = s;
-        break;
+      if (victims->outside_at < victims->outside.size()) victim = victims->outside[victims->outside_at++];
+      else if (victims->inside_at < victims->inside.size()) victim = victims->inside[victims->inside_at++];
+    } else {
+      for (uint32_t s : lru_order_) {
+        if (victim == kInvalidSlot) victim = s;
+        if (gpu_slot_to_token_[s] < local_window_start) { victim=s; break; }
       }
-      if (victim_any == kInvalidSlot) {
-        victim_any = s;
-      }
-    }
-    if (victim == kInvalidSlot) {
-      victim = victim_any;
     }
     if (victim == kInvalidSlot) {
       return kInvalidSlot;

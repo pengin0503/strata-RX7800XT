@@ -1,3 +1,4 @@
+#include <array>
 #include "nemochonk_test_util.hpp"
 #include "nemochonk_safetensors_reader.hpp"
 
@@ -79,12 +80,18 @@ void write_file_text(const std::filesystem::path& p, std::string_view text) {
 void write_safetensors_file(const std::filesystem::path& p,
                             std::string_view header_json,
                             const std::vector<uint8_t>& payload) {
-  std::vector<uint8_t> out;
-  out.reserve(8U + header_json.size() + payload.size());
-  append_le_u64(out, static_cast<uint64_t>(header_json.size()));
-  out.insert(out.end(), header_json.begin(), header_json.end());
-  out.insert(out.end(), payload.begin(), payload.end());
-  write_file_bytes(p, out);
+  // Write the fixture without assembling a second copy of the weights.
+  // The 8-byte wire prefix is fixed, then the header and payload follow.
+  std::array<uint8_t,8> prefix{};
+  const uint64_t length=static_cast<uint64_t>(header_json.size());
+  for (size_t i=0;i<prefix.size();++i)
+    prefix[i]=static_cast<uint8_t>((length>>(i*8U))&0xffU);
+  std::ofstream ofs(p,std::ios::binary|std::ios::trunc);
+  CHECK(ofs.good());
+  ofs.write(reinterpret_cast<const char*>(prefix.data()),static_cast<std::streamsize>(prefix.size()));
+  ofs.write(header_json.data(),static_cast<std::streamsize>(header_json.size()));
+  if(!payload.empty()) ofs.write(reinterpret_cast<const char*>(payload.data()),static_cast<std::streamsize>(payload.size()));
+  CHECK(ofs.good());
 }
 
 void test_bf16_in_place_widen_all_values() {

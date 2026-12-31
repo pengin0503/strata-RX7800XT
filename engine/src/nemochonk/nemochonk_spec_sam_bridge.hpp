@@ -1118,32 +1118,7 @@ class NemoChonkSpecSamBridge {
     }
 
     if (draft.stage == CascadeStage::SamSuffix) {
-      // Exact lossless rejection for deterministic SAM proposal: one-hot draft_probs q_i(x_i) = 1.0.
-      const size_t vocab = target_logits[0].size();
-      if (vocab == 0U) {
-        out.ok = false;
-        out.error = "Empty vocabulary logits in SAM verification.";
-        return out;
-      }
-      std::vector<std::vector<float>> target_probs(k + 1U);
-      std::vector<std::vector<float>> draft_probs(k);
-      for (size_t i = 0U; i <= k; ++i) {
-        if (!compute_filtered_probs(target_logits[i], sampling, target_probs[i])) {
-          out.ok = false;
-          out.error = "Failed to compute target probabilities for SAM verification.";
-          return out;
-        }
-      }
-      for (size_t i = 0U; i < k; ++i) {
-        if (draft.draft_tokens[i] >= vocab) {
-          out.ok = false;
-          out.error = "SAM draft token ID out of vocabulary range.";
-          return out;
-        }
-        draft_probs[i].assign(vocab, 0.0f);
-        draft_probs[i][draft.draft_tokens[i]] = 1.0f;
-      }
-      out.verify = verify_mtp_draft_step(draft.draft_tokens, target_probs, draft_probs, rng);
+      out.verify = verify_draft_logits_lazy(draft.draft_tokens, target_logits, nullptr, sampling, rng);
     } else {
       // Exact lossless rejection for FR-Spec pruned blk.40 MTP draft logits.
       out.verify = verify_mtp_draft_step_from_logits(
@@ -1226,12 +1201,13 @@ class NemoChonkSpecSamBridge {
     out.gdp_checkpoint_restores = 0ULL;
     for (GdpRecurrentReplayLayer* layer : gdp_layers) {
       if (layer == nullptr) continue;
+      const uint64_t before = layer->replayed_updates();
       if (!layer->replay_accepted(n_rep)) {
         out.ok = false;
         out.error = "GDP recurrent replay_accepted() failed for pending speculative window.";
         return false;
       }
-      const uint64_t upd = static_cast<uint64_t>(n_rep) * static_cast<uint64_t>(layer->config().n_upd);
+      const uint64_t upd = layer->replayed_updates() - before;
       out.gdp_replayed_updates += upd;
       out.gdp_checkpoint_restores += layer->checkpoint_restores();
       ++stats_.gdp_replay_calls;

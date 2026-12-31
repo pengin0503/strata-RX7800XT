@@ -23,46 +23,46 @@ struct RoutedExpertPick {
 // Reference NORMALIZED_SIGMOID router with load-balancing bias and routed_scale=3.16.
 // Selection uses (sigmoid(logit) + bias), while output weights normalize sigmoid(logit) over Top-10
 // and multiply by routed_scale (matching Mistral 5 Nano router semantics).
+// Keep only winners in score order. This removes three heap allocations and
+// all-expert intermediate writes while preserving tie-breaking and the exact
+// float normalization order. A smaller valid top-k uses the same primitive.
+inline std::array<RoutedExpertPick, kMoeTopK> route_topk_normalized_sigmoid(
+    const float* logits, const float* load_balance_bias, uint32_t num_experts,
+    uint32_t top_k, float routed_scale = kMoeRoutedScale) noexcept {
+  std::array<RoutedExpertPick, kMoeTopK> out{};
+  if (!logits || top_k == 0U || top_k > kMoeTopK || num_experts < top_k ||
+      num_experts > 65536U) return out;
+  struct Winner { uint16_t id; float sigmoid, score; };
+  std::array<Winner, kMoeTopK> best{};
+  uint32_t used=0;
+  for (uint32_t i=0;i<num_experts;++i) {
+    const float x=std::isfinite(logits[i]) ? logits[i] : -80.0f;
+    const float e=std::exp(x >= 0.0f ? -x : x);
+    const float sig=x >= 0.0f ? 1.0f/(1.0f+e) : e/(1.0f+e);
+    const float bias=load_balance_bias && std::isfinite(load_balance_bias[i]) ? load_balance_bias[i] : 0.0f;
+    const float score=sig+bias;
+    // IDs are visited in increasing order, so a tied candidate never
+    // displaces an earlier winner.
+    if (used==top_k && score <= best[used-1].score) continue;
+    uint32_t pos=used < top_k ? used++ : top_k-1U;
+    while (pos && score > best[pos-1U].score) {
+      best[pos]=best[pos-1U]; --pos;
+    }
+    best[pos]={static_cast<uint16_t>(i),sig,score};
+  }
+  float sum_sig=0.0f;
+  for (uint32_t k=0;k<top_k;++k) sum_sig+=best[k].sigmoid;
+  const float inv_sum=sum_sig>1e-12f ? routed_scale/sum_sig : 0.0f;
+  for (uint32_t k=0;k<top_k;++k) out[k]={best[k].id,best[k].sigmoid*inv_sum};
+  return out;
+}
+
 inline std::array<RoutedExpertPick, kMoeTopK> route_512_top10_normalized_sigmoid(
     const float* logits,
     const float* load_balance_bias,
     uint32_t num_experts = kMoeNumRoutedExperts,
-    float routed_scale = kMoeRoutedScale) {
-  std::array<RoutedExpertPick, kMoeTopK> out{};
-  if (!logits || num_experts < kMoeTopK || num_experts > 65536U) return out;
-
-  std::vector<float> sig(num_experts, 0.0f);
-  std::vector<float> score(num_experts, -std::numeric_limits<float>::infinity());
-  std::vector<uint16_t> idx(num_experts);
-
-  for (uint32_t i = 0; i < num_experts; ++i) {
-    idx[i] = static_cast<uint16_t>(i);
-    const float x = std::isfinite(logits[i]) ? logits[i] : -80.0f;
-    const float s = (x >= 0.0f) ? (1.0f / (1.0f + std::exp(-x)))
-                                : (std::exp(x) / (1.0f + std::exp(x)));
-    const float b = (load_balance_bias && std::isfinite(load_balance_bias[i]))
-                        ? load_balance_bias[i]
-                        : 0.0f;
-    sig[i] = s;
-    score[i] = s + b;
-  }
-
-  auto cmp = [&score](uint16_t a, uint16_t b) {
-    if (score[a] != score[b]) return score[a] > score[b];
-    return a < b;
-  };
-  std::nth_element(idx.begin(), idx.begin() + kMoeTopK, idx.end(), cmp);
-  std::sort(idx.begin(), idx.begin() + kMoeTopK, cmp);
-
-  float sum_sig = 0.0f;
-  for (uint32_t k = 0; k < kMoeTopK; ++k) sum_sig += sig[idx[k]];
-  const float inv_sum = (sum_sig > 1e-12f) ? (routed_scale / sum_sig) : 0.0f;
-
-  for (uint32_t k = 0; k < kMoeTopK; ++k) {
-    out[k].expert_id = idx[k];
-    out[k].weight = sig[idx[k]] * inv_sum;
-  }
-  return out;
+    float routed_scale = kMoeRoutedScale) noexcept {
+  return route_topk_normalized_sigmoid(logits,load_balance_bias,num_experts,kMoeTopK,routed_scale);
 }
 
 // Squared-ReLU with tanh clamp 16: (clamp_tanh(max(0, x), 16))^2
@@ -86,6 +86,8 @@ class ZeroSsdExpertTierCache {
     tier_.fill(ExpertResidencyTier::RamCold);
     last_used_.fill(0);
     hit_count_.fill(0);
+    prev_.fill(kNoExpert);
+    next_.fill(kNoExpert);
   }
 
   uint32_t hot_capacity() const { return capacity_; }
@@ -113,6 +115,7 @@ class ZeroSsdExpertTierCache {
     if (!decaying_heat_ && hit_count_[expert_id] < std::numeric_limits<uint32_t>::max()) ++hit_count_[expert_id];
 
     if (tier_[expert_id] == ExpertResidencyTier::VramHot) {
+      if (!decaying_heat_) { unlink_hot(expert_id); push_recent(expert_id); }
       ++vram_hits_;
       return true;
     }
@@ -137,6 +140,18 @@ class ZeroSsdExpertTierCache {
   }
 
  private:
+  static constexpr uint16_t kNoExpert=std::numeric_limits<uint16_t>::max();
+  void unlink_hot(uint16_t id) noexcept {
+    const auto p=prev_[id],n=next_[id];
+    if (p!=kNoExpert) next_[p]=n; else oldest_hot_=n;
+    if (n!=kNoExpert) prev_[n]=p; else newest_hot_=p;
+    prev_[id]=next_[id]=kNoExpert;
+  }
+  void push_recent(uint16_t id) noexcept {
+    prev_[id]=newest_hot_; next_[id]=kNoExpert;
+    if (newest_hot_!=kNoExpert) next_[newest_hot_]=id; else oldest_hot_=id;
+    newest_hot_=id;
+  }
   void promote_to_vram(uint16_t expert_id) {
     if (tier_[expert_id] == ExpertResidencyTier::VramHot || capacity_ == 0) return;
     if (hot_count_ >= capacity_) {
@@ -144,24 +159,29 @@ class ZeroSsdExpertTierCache {
       uint16_t victim = 0;
       uint64_t oldest = std::numeric_limits<uint64_t>::max();
       bool found = false;
-      for (uint16_t i = 0; i < kMoeNumRoutedExperts; ++i) {
-        if (tier_[i] == ExpertResidencyTier::VramHot &&
-            (!found || (decaying_heat_ && hit_count_[i] != hit_count_[victim]
-                         ? hit_count_[i] < hit_count_[victim] : last_used_[i] < oldest))) {
-          oldest = last_used_[i];
-          victim = i;
-          found = true;
+      if (!decaying_heat_) {
+        victim=oldest_hot_;
+        found=victim!=kNoExpert;
+      } else {
+        for (uint16_t i = 0; i < kMoeNumRoutedExperts; ++i) {
+          if (tier_[i] == ExpertResidencyTier::VramHot &&
+              (!found || (hit_count_[i] != hit_count_[victim]
+                           ? hit_count_[i] < hit_count_[victim] : last_used_[i] < oldest))) {
+            oldest = last_used_[i]; victim = i; found = true;
+          }
         }
       }
       if (found) {
         // Moving a slab over PCIe costs work. Require >1.2*victim heat
         // plus two selections before replacing an already resident expert.
         if (decaying_heat_ && 5U * hit_count_[expert_id] <= 6U * hit_count_[victim] + 160U) return;
+        if (!decaying_heat_) unlink_hot(victim);
         tier_[victim] = ExpertResidencyTier::RamCold;
         --hot_count_;
       }
     }
     tier_[expert_id] = ExpertResidencyTier::VramHot;
+    if (!decaying_heat_) push_recent(expert_id);
     ++hot_count_;
   }
 
@@ -174,6 +194,8 @@ class ZeroSsdExpertTierCache {
   std::array<ExpertResidencyTier, kMoeNumRoutedExperts> tier_{};
   std::array<uint64_t, kMoeNumRoutedExperts> last_used_{};
   std::array<uint32_t, kMoeNumRoutedExperts> hit_count_{};
+  std::array<uint16_t,kMoeNumRoutedExperts> prev_{},next_{};
+  uint16_t oldest_hot_=kNoExpert,newest_hot_=kNoExpert;
 };
 
 // Returns the exact sublayer indices (0..71) of all 28 MoE layers so offload rules never miss

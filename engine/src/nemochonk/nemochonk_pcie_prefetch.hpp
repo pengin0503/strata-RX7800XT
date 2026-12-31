@@ -144,48 +144,8 @@ inline std::array<RoutedExpertPick, kMoeTopK> route_512_top10_noalloc(
     const float* load_balance_bias,
     uint32_t num_experts = kMoeNumRoutedExperts,
     float routed_scale = kMoeRoutedScale) noexcept {
-  std::array<RoutedExpertPick, kMoeTopK> out{};
-  if (!logits || num_experts < kMoeTopK || num_experts > kMoeNumRoutedExperts) {
-    return out;
-  }
-
-  std::array<float, kMoeNumRoutedExperts> sig{};
-  std::array<float, kMoeNumRoutedExperts> score{};
-  std::array<uint16_t, kMoeNumRoutedExperts> idx{};
-
-  for (uint32_t i = 0; i < num_experts; ++i) {
-    idx[i] = static_cast<uint16_t>(i);
-    const float x = std::isfinite(logits[i]) ? logits[i] : -80.0f;
-    const float s = (x >= 0.0f) ? (1.0f / (1.0f + std::exp(-x)))
-                                : (std::exp(x) / (1.0f + std::exp(x)));
-    const float b = (load_balance_bias && std::isfinite(load_balance_bias[i]))
-                        ? load_balance_bias[i]
-                        : 0.0f;
-    sig[i] = s;
-    score[i] = s + b;
-  }
-
-  auto cmp = [&score](uint16_t a, uint16_t b) noexcept {
-    if (score[a] != score[b]) return score[a] > score[b];
-    return a < b;
-  };
-  std::nth_element(idx.begin(),
-                   idx.begin() + static_cast<std::ptrdiff_t>(kMoeTopK),
-                   idx.begin() + static_cast<std::ptrdiff_t>(num_experts),
-                   cmp);
-  std::sort(idx.begin(), idx.begin() + static_cast<std::ptrdiff_t>(kMoeTopK), cmp);
-
-  float sum_sig = 0.0f;
-  for (uint32_t k = 0; k < kMoeTopK; ++k) {
-    sum_sig += sig[idx[k]];
-  }
-  const float inv_sum = (sum_sig > 1e-12f) ? (routed_scale / sum_sig) : 0.0f;
-
-  for (uint32_t k = 0; k < kMoeTopK; ++k) {
-    out[k].expert_id = idx[k];
-    out[k].weight = sig[idx[k]] * inv_sum;
-  }
-  return out;
+  if (!logits || num_experts < kMoeTopK || num_experts > kMoeNumRoutedExperts) return {};
+  return route_512_top10_normalized_sigmoid(logits, load_balance_bias, num_experts, routed_scale);
 }
 
 struct PciePrefetchConfig {

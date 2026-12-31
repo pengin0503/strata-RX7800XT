@@ -254,6 +254,9 @@ nemochonk_dsa_indexer_score_paged_gfx1101(
   const float q3_3 = s_q_idx[3][3][lane];
 
   const uint32_t slot_begin = wave_id * kTokensPerWave;
+  // Full-wave return after the CTA barrier is safe. No query-dot staging is
+  // necessary for a wave wholly outside the final partial page.
+  if (page_token_base + slot_begin >= seq_len) return;
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
   // RDNA3 gfx1101 path: stream 8 consecutive cold FP8 indexer keys (1,024 B/wave)
@@ -439,11 +442,8 @@ nemochonk_dsa_indexer_topk_compact_gfx1101(
   const float score = in_bounds ? scores[pos] : -FLT_MAX;
   const bool keep = in_bounds && (score >= threshold);
 
-  // Quick wave-level max check: skip compaction entirely if no lane meets threshold.
-  const float wmax = wave32_max(score);
-  if (wmax < threshold) {
-    return;
-  }
+  // The ballot already returns zero for an empty wave. A preceding wave
+  // max reduction duplicated that test and adds shuffle traffic at every token.
 
   uint32_t wave_count = 0U;
   const uint32_t lane_rank = wave32_ballot_compact_rank(keep, wave_count);

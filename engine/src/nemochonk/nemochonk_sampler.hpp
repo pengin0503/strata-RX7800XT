@@ -61,7 +61,8 @@ inline uint32_t argmax_logits(std::span<const float> logits, bool* out_has_valid
 // - If all logits are NaN or -Inf, falls back to a uniform distribution over [0, V).
 inline bool compute_softmax_probs(std::span<const float> logits,
                                   float temperature,
-                                  std::vector<float>& out_probs) {
+                                  std::vector<float>& out_probs,
+                                  std::vector<double>* exp_workspace = nullptr) {
   out_probs.assign(logits.size(), 0.0f);
   if (logits.empty()) return false;
 
@@ -107,10 +108,12 @@ inline bool compute_softmax_probs(std::span<const float> logits,
   }
 
   double sum_exp = 0.0;
-  std::vector<double> tmp(logits.size(), 0.0);
+  std::vector<double> local_tmp;
+  auto& tmp = exp_workspace ? *exp_workspace : local_tmp;
+  tmp.resize(logits.size());
   for (size_t i = 0; i < logits.size(); ++i) {
     const float v = logits[i];
-    if (!std::isfinite(v)) continue;
+    if (!std::isfinite(v)) { tmp[i] = 0.0; continue; }
     const double scaled = static_cast<double>(v) * inv_temp - max_scaled;
     const double e = std::exp(scaled);
     tmp[i] = e;
@@ -135,8 +138,10 @@ inline bool compute_softmax_probs(std::span<const float> logits,
 // Greedy mode (temperature <= 0.0f) yields an exact one-hot distribution at argmax.
 inline bool compute_filtered_probs(std::span<const float> logits,
                                    const SamplingConfig& cfg,
-                                   std::vector<float>& out_probs) {
-  if (!compute_softmax_probs(logits, cfg.temperature, out_probs)) {
+                                   std::vector<float>& out_probs,
+                                   std::vector<double>* exp_workspace = nullptr,
+                                   std::vector<uint32_t>* top_p_workspace = nullptr) {
+  if (!compute_softmax_probs(logits, cfg.temperature, out_probs, exp_workspace)) {
     return false;
   }
   if (!std::isfinite(cfg.temperature) || cfg.temperature <= 0.0f) {
@@ -180,7 +185,9 @@ inline bool compute_filtered_probs(std::span<const float> logits,
 
   // 2. top_p (nucleus) truncation (no-op when top_p >= 1.0f, Mistral's recommended default).
   if (std::isfinite(cfg.top_p) && cfg.top_p > 0.0f && cfg.top_p < 1.0f) {
-    std::vector<uint32_t> active;
+    std::vector<uint32_t> local_active;
+    auto& active = top_p_workspace ? *top_p_workspace : local_active;
+    active.clear();
     active.reserve(n);
     for (size_t i = 0; i < n; ++i) {
       if (out_probs[i] > 0.0f) active.push_back(static_cast<uint32_t>(i));
@@ -542,42 +549,105 @@ inline SpeculativeVerifyResult verify_mtp_draft_step(
 
 // End-to-end speculative verification directly from raw target and draft logits under SamplingConfig.
 // Handles both stochastic sampling (Delta-KLD = 0.0) and greedy mode (temperature <= 0.0f).
+// Verify rows lazily until first rejection; SAM's deterministic proposal needs
+// only a token ID, not a vocabulary-sized one-hot array. Validate all shapes
+// before advancing RNG. Keep exactly the old accept/reject and correction draws.
+inline SpeculativeVerifyResult verify_draft_logits_lazy(
+    std::span<const uint32_t> draft_tokens,
+    const std::vector<std::vector<float>>& target_logits,
+    const std::vector<std::vector<float>>* draft_logits,
+    const SamplingConfig& cfg, Xoshiro256PlusPlus& rng) {
+  SpeculativeVerifyResult res{};
+  const size_t k = draft_tokens.size();
+  res.num_drafted = static_cast<uint32_t>(k);
+  auto invalid = [&](const char* msg) {
+    res.valid = false;
+    res.error = msg;
+    return res;
+  };
+  if (target_logits.size() != k + 1U || (draft_logits && draft_logits->size() != k))
+    return invalid("Speculative logits verify dimension mismatch: expected K+1 target and K draft rows.");
+  const size_t vocab = target_logits[0].size();
+  if (vocab == 0) return invalid("Empty vocabulary logits.");
+  for (size_t i = 0; i <= k; ++i) {
+    if (target_logits[i].size() != vocab ||
+        (i < k && ((draft_logits && (*draft_logits)[i].size() != vocab) || draft_tokens[i] >= vocab)))
+      return invalid("Speculative logits vocabulary or draft token mismatch.");
+  }
+
+  res.emitted_tokens.reserve(k + 1U);
+  if (!std::isfinite(cfg.temperature) || cfg.temperature <= 0.0f) {
+    // Both distributions are one-hot; target argmax fixes every outcome.
+    // Consume the exact old RNG sequence even when correction is deterministic.
+    for (size_t i = 0; i < k; ++i) {
+      const uint32_t target = argmax_logits(target_logits[i]);
+      (void)rng.next_uniform_double();
+      if (target == draft_tokens[i]) {
+        res.emitted_tokens.push_back(target);
+        ++res.num_accepted;
+      } else {
+        res.first_rejected_index = static_cast<int32_t>(i);
+        (void)rng.next_uniform_double();
+        res.bonus_or_correction_token = target;
+        res.emitted_tokens.push_back(target);
+        return res;
+      }
+    }
+    res.all_accepted = true;
+    res.bonus_or_correction_token = argmax_logits(target_logits[k]);
+    (void)rng.next_uniform_double();
+    res.emitted_tokens.push_back(res.bonus_or_correction_token);
+    return res;
+  }
+
+  std::vector<float> p, q;
+  std::vector<double> exp_workspace;
+  std::vector<uint32_t> sort_workspace;
+  auto probs = [&](std::span<const float> logits, std::vector<float>& dst) {
+    return compute_filtered_probs(logits, cfg, dst, &exp_workspace, &sort_workspace);
+  };
+  for (size_t i = 0; i < k; ++i) {
+    (void)probs(target_logits[i], p);
+    if (draft_logits) (void)probs((*draft_logits)[i], q);
+    const uint32_t x = draft_tokens[i];
+    const double px = detail::sanitize_prob(p[x]);
+    const double qx = draft_logits ? detail::sanitize_prob(q[x]) : 1.0;
+    const double accept = qx <= 0.0 ? (px > 0.0 ? 1.0 : 0.0) : std::min(1.0, px/qx);
+    if (rng.next_uniform_double() < accept) {
+      res.emitted_tokens.push_back(x);
+      ++res.num_accepted;
+      continue;
+    }
+    res.first_rejected_index = static_cast<int32_t>(i);
+    uint32_t correction = 0;
+    if (draft_logits) {
+      correction = detail::sample_residual_distribution(p, q, rng);
+    } else {
+      // For q=one_hot(x), residual max(p-q,0) is p with x excluded.
+      // Retain the original degenerate fallback (all residuals zero).
+      const float old = p[x];
+      p[x] = 0.0f;
+      if (std::none_of(p.begin(), p.end(), [](float y) { return y > 0.0f; })) p[x] = old;
+      correction = sample_from_probs(p, rng);
+    }
+    res.bonus_or_correction_token = correction;
+    res.emitted_tokens.push_back(correction);
+    return res;
+  }
+  res.all_accepted = true;
+  (void)probs(target_logits[k], p);
+  res.bonus_or_correction_token = sample_from_probs(p, rng);
+  res.emitted_tokens.push_back(res.bonus_or_correction_token);
+  return res;
+}
+
 inline SpeculativeVerifyResult verify_mtp_draft_step_from_logits(
     std::span<const uint32_t> draft_tokens,
     const std::vector<std::vector<float>>& target_logits,
     const std::vector<std::vector<float>>& draft_logits,
     const SamplingConfig& cfg,
     Xoshiro256PlusPlus& rng) {
-  const size_t k = draft_tokens.size();
-  if (target_logits.size() != k + 1U || draft_logits.size() != k) {
-    SpeculativeVerifyResult res{};
-    res.num_drafted = static_cast<uint32_t>(k);
-    res.valid = false;
-    res.error = "Speculative logits verify dimension mismatch: expected K+1 target and K draft rows.";
-    return res;
-  }
-
-  std::vector<std::vector<float>> target_probs(k + 1U);
-  std::vector<std::vector<float>> draft_probs(k);
-  for (size_t i = 0; i <= k; ++i) {
-    if (!compute_filtered_probs(target_logits[i], cfg, target_probs[i])) {
-      SpeculativeVerifyResult res{};
-      res.num_drafted = static_cast<uint32_t>(k);
-      res.valid = false;
-      res.error = "Failed to compute target probabilities from logits.";
-      return res;
-    }
-  }
-  for (size_t i = 0; i < k; ++i) {
-    if (!compute_filtered_probs(draft_logits[i], cfg, draft_probs[i])) {
-      SpeculativeVerifyResult res{};
-      res.num_drafted = static_cast<uint32_t>(k);
-      res.valid = false;
-      res.error = "Failed to compute draft probabilities from logits.";
-      return res;
-    }
-  }
-  return verify_mtp_draft_step(draft_tokens, target_probs, draft_probs, rng);
+  return verify_draft_logits_lazy(draft_tokens, target_logits, &draft_logits, cfg, rng);
 }
 
 // Stateful NemoChonk sampler combining SamplingConfig + deterministic Xoshiro256PlusPlus PRNG.
@@ -587,7 +657,10 @@ class NemoChonkSampler {
       : cfg_(cfg), rng_(seed) {}
 
   uint32_t sample(std::span<const float> logits) {
-    return sample_token(logits, cfg_, rng_);
+    if (logits.empty()) return 0U;
+    if (!std::isfinite(cfg_.temperature) || cfg_.temperature <= 0.0f) return argmax_logits(logits);
+    compute_filtered_probs(logits, cfg_, prob_workspace_, &exp_workspace_, &top_p_workspace_);
+    return sample_from_probs(prob_workspace_, rng_);
   }
 
   uint32_t sample_wave32_radix_gpu_resident(
@@ -628,6 +701,9 @@ class NemoChonkSampler {
   SamplingConfig cfg_{};
   Xoshiro256PlusPlus rng_;
   Wave32RadixSampleTelemetry last_gpu_resident_telemetry_{};
+  std::vector<float> prob_workspace_;
+  std::vector<double> exp_workspace_;
+  std::vector<uint32_t> top_p_workspace_;
 };
 
 // Lightweight rolling n-gram repetition & reasoning-loop detector delegated to

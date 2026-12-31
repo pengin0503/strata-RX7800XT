@@ -1,4 +1,5 @@
 """Executable dispatch and non-production native serving guard for Nano Desktop."""
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -36,7 +37,7 @@ class DesktopLaunch(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.dir = Path(scratch.name)
         self.model = self.dir / "local model.gguf"
-        self.model.write_bytes(b"GGUF")
+        self.model.write_bytes(split_image(0, 1, ["blk.0.weight"], 1, "future_nano_quant"))
         self.server = self.dir / "llama server"
         self.server.write_text(
             "#!/usr/bin/env python3\n"
@@ -97,7 +98,7 @@ class DesktopLaunch(unittest.TestCase):
 
     def test_kv_and_prompt_caps_are_only_forwarded_when_requested(self):
         for params in (("--prefill-ubatch","32"), ("--prefill-batch","32","--prefill-ubatch","64"),
-                       ("--ctx","32","--prefill-batch","64"), ("--kv-type","INT8-KV-ish")):
+                       ("--kv-type","--unsupported")):
             self.assertEqual(self.launch(None,*params).returncode,2)
         if not Path("/proc/swaps").exists() or len(Path("/proc/swaps").read_text().splitlines())!=1:
             self.skipTest("launcher intentionally refuses active Linux swap")
@@ -107,6 +108,59 @@ class DesktopLaunch(unittest.TestCase):
         for opt,val in (("--cache-type-k","q8_0"),("--cache-type-v","q8_0"),
                         ("--batch-size","512"),("--ubatch-size","64")):
             self.assertEqual(args[args.index(opt)+1],val)
+
+    def test_plan_accepts_new_architecture_and_cache_geometry_without_loading(self):
+        p = self.launch(None, "--plan", "--ctx", "2097152", "--gpu-layers", "2048",
+                        "--kv-type", "future_wire_v2", "--prefill-batch", "4096",
+                        "--fixed-placement", "--no-mmap")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        plan = json.loads(p.stdout)
+        self.assertEqual(plan["mode"], "plan-only")
+        self.assertEqual(plan["model"]["architecture"], "future_nano_quant")
+        argv = plan["argv"]
+        for option,value in (("--ctx-size","2097152"),("--n-gpu-layers","2048"),
+                             ("--cache-type-k","future_wire_v2"),("--fit","off")):
+            self.assertEqual(argv[argv.index(option)+1],value)
+        self.assertIn("--no-mmap", argv)
+        self.assertNotIn("Strata Desktop:", p.stderr)
+
+    def test_plan_dual_gpu_ratio_from_current_free_vram_not_marketing_size(self):
+        self.server.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "assert sys.argv[1:] == ['--list-devices']\n"
+            "print('Available devices:')\n"
+            "print('ROCm0: AMD RX 7800 XT (16384 MiB, 15200 MiB free)')\n"
+            "print('CUDA0: NVIDIA RTX 3060 (12288 MiB, 9900 MiB free)')\n")
+        p=self.launch(None, "--plan", "--device", "ROCm0", "--device", "CUDA0", "--auto-split")
+        self.assertEqual(p.returncode,0,p.stderr)
+        plan=json.loads(p.stdout)
+        argv=plan["argv"]
+        self.assertEqual(argv[argv.index("--tensor-split")+1],"13152,7852")
+        self.assertEqual(argv[argv.index("--split-mode")+1],"layer")
+        self.assertEqual([d["id"] for d in plan["devices"]],["ROCm0","CUDA0"])
+        invalid=self.launch(None,"--plan","--device","ROCm0","--device","CUDA1","--auto-split")
+        self.assertEqual(invalid.returncode,2)
+        self.assertIn("missing selected device",invalid.stderr)
+
+    def test_swap_configuration_is_not_usage(self):
+        spec=importlib.util.spec_from_file_location("launch",REAL)
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        hdr="Filename Type Size Used Priority\n"
+        self.assertEqual(module.swap_status(hdr+"/swapfile file 2048 0 -2\n"),
+                         {"configured":1,"used_kib":0})
+        self.assertEqual(module.swap_status(hdr+"/swapfile file 2048 100 -2\n")["used_kib"],100)
+        self.assertRaises(ValueError,module.swap_status,"")
+
+    def test_single_file_header_directory_is_checked_before_exec(self):
+        self.model.write_bytes(b"GGUF")
+        p=self.launch(None)
+        self.assertEqual(p.returncode,2,p.stderr)
+        self.assertEqual(p.stdout,"")
+        self.model.write_bytes(split_image(0,2,["blk.0.w"],2,"nemochonk"))
+        p=self.launch(None)
+        self.assertEqual(p.returncode,2,p.stderr)
+        self.assertIn("split metadata",p.stderr)
 
     def test_device_listing_does_not_require_weights(self):
         p = subprocess.run(["python3", REAL, "--llama-server", self.server, "--list-devices"],
@@ -170,7 +224,7 @@ class DesktopLaunch(unittest.TestCase):
             (other, (), "GGUF"),
             (late_shard, (), "first shard"),
             (None, ("--port", "0"), "1..65535"),
-            (None, ("--ctx", "1048577"), "1..1048576"),
+            (None, ("--ctx", "2147483648"), "1..2147483647"),
             (None, ("--host", "0.0.0.0"), "unrecognized"),
         ]:
             with self.subTest(path=path, args=args):

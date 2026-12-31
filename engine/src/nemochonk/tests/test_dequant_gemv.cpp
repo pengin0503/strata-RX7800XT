@@ -144,12 +144,12 @@ void ref_fp64_iq3_gemv(const uint8_t* weights,
           const uint32_t sb = q >> 3u;
           const uint32_t q_in_sb = q & 7u;
           const uint32_t aux32 = load_le_u32_unaligned(sc_signs + sb * 4u);
-          const double sub_scale = d * (0.5 + static_cast<double>(aux32 & 0x0Fu));
-          const uint32_t s7 = (aux32 >> (4u + (q_in_sb >> 1u) * 7u)) & 0x7Fu;
+          const double sub_scale = d * (0.5 + static_cast<double>(aux32 >> 28u)) / 2.0;
+          const uint32_t s7 = (aux32 >> ((q_in_sb >> 1u) * 7u)) & 0x7Fu;
           const uint8_t sign8 = iq_expand_7bit_signs(s7);
           const uint32_t sign4 = (q_in_sb & 1u) != 0u ? ((sign8 >> 4u) & 0x0Fu) : (sign8 & 0x0Fu);
           float mag[4];
-          iq3_decode_grid_quad(static_cast<uint32_t>(qs[q]), mag);
+          for (unsigned j=0;j<4;++j) mag[j]=float((iq3xxs_grid[qs[q]]>>(8*j))&255u);
           for (uint32_t i = 0u; i < 4u; ++i) {
             const double w = sub_scale * (((sign4 & (1u << i)) != 0u) ? -static_cast<double>(mag[i])
                                                                       : static_cast<double>(mag[i]));
@@ -172,7 +172,7 @@ void ref_fp64_iq3_gemv(const uint8_t* weights,
           const uint8_t sbyte = signs[q >> 1u];
           const uint32_t sign4 = ((q & 1u) != 0u) ? ((sbyte >> 4u) & 0x0Fu) : (sbyte & 0x0Fu);
           float mag[4];
-          iq3_decode_grid_quad(grid9, mag);
+          for (unsigned j=0;j<4;++j) mag[j]=float((iq3s_grid[grid9]>>(8*j))&255u);
           for (uint32_t i = 0u; i < 4u; ++i) {
             const double w = sub_scale * (((sign4 & (1u << i)) != 0u) ? -static_cast<double>(mag[i])
                                                                       : static_cast<double>(mag[i]));
@@ -207,8 +207,8 @@ void ref_fp64_mxfp4_gemv(const uint8_t* weights,
         const double w0 = static_cast<double>(fp4_e2m1_decode(static_cast<uint8_t>(p & 0x0Fu))) * scale;
         const double w1 =
             static_cast<double>(fp4_e2m1_decode(static_cast<uint8_t>((p >> 4u) & 0x0Fu))) * scale;
-        const float rx0 = x[b * kMxfp4BlockElems + 2u * i];
-        const float rx1 = x[b * kMxfp4BlockElems + 2u * i + 1u];
+        const float rx0 = x[b * kMxfp4BlockElems + i];
+        const float rx1 = x[b * kMxfp4BlockElems + 16u + i];
         acc += w0 * (std::isfinite(rx0) ? static_cast<double>(rx0) : 0.0);
         acc += w1 * (std::isfinite(rx1) ? static_cast<double>(rx1) : 0.0);
       }
@@ -515,7 +515,62 @@ void test_iq3_s_m_and_iq2_xs() {
   for (uint32_t r = 0u; r < M; ++r) {
     check(std::isfinite(y[r]), "IQ2_XS finite output");
   }
+  std::vector<double> iq2_ref(M,0.);
+  for (uint32_t r=0;r<M;++r) for (uint32_t b=0;b<K/256;++b) {
+    const uint8_t* p=w_iq2.data()+(size_t(r)*(K/256)+b)*74;
+    const double d=fp16_to_fp32_safe(load_le_u16_unaligned(p));
+    for (uint32_t i=0;i<256;++i) {
+      const uint32_t sub=i/32, l=(i%32)/8, j=i%8;
+      const uint16_t packed=load_le_u16_unaligned(p+2+2*(4*sub+l));
+      const uint8_t signs=ksigns_iq2xs[packed>>9];
+      const double mag=double((iq2xs_grid[packed&511u]>>(8*j))&255u);
+      const uint32_t sc=(p[66+sub]>>(4*(l/2)))&15u;
+      const double w=d*(.5+sc)/4.*mag*((signs&(1u<<j))?-1.:1.);
+      iq2_ref[r]+=w*x[b*256+i];
+    }
+  }
+  verify_against_fp64(y,iq2_ref,1e-4,1e-3,"IQ2_XS GGUF wire");
   std::cout << "[PASS] IQ2_XS 768->32 finite & Wave32 parity\n";
+}
+
+// Independent little-endian wire fixtures; deliberately not generated from
+// the candidate grid decoder or its scaling formulas.
+void test_known_gguf_blocks() {
+  std::vector<float> x(256,0.f);
+  float y=0;
+  {
+    uint8_t w[98]={0,0x3c}; // d=1
+    w[66]=1; w[69]=0x30; // sign index 1; scale nibble 3 (upper nibble)
+    x[0]=1;
+    check(host_sim_dequant_gemv_iq3_wave32(w,x.data(),&y,1,256,Iq3Variant::IQ3_XXS)&&y==-7.f,
+      "IQ3_XXS upper scale nibble and low sign bits");
+    x[0]=0;x[1]=1;
+    check(host_sim_dequant_gemv_iq3_wave32(w,x.data(),&y,1,256,Iq3Variant::IQ3_XXS)&&y==7.f,
+      "IQ3_XXS true codebook");
+    x[1]=0;
+  }
+  {
+    uint8_t w[110]={0,0x3c}; w[2]=1;w[106]=2;
+    x[0]=1;
+    check(host_sim_dequant_gemv_iq3_wave32(w,x.data(),&y,1,256,Iq3Variant::IQ3_S)&&y==15.f,
+      "IQ3_S low index must use distinct codebook");
+    x[0]=0;
+  }
+  {
+    uint8_t w[74]={0,0x3c};w[2]=1;w[66]=2;x[0]=1;
+    check(host_sim_dequant_gemv_iq2_xs_wave32(w,x.data(),&y,1,256)&&y==26.875f,
+      "IQ2_XS true grid and quarter-scale");
+    x[0]=0;
+  }
+  {
+    uint8_t w[17]={127,0x72};x[0]=1;
+    check(host_sim_dequant_gemv_mxfp4_wave32(w,x.data(),&y,1,32)&&y==1.f,
+      "MXFP4 low-half code");
+    x[0]=0;x[16]=1;
+    check(host_sim_dequant_gemv_mxfp4_wave32(w,x.data(),&y,1,32)&&y==6.f,
+      "MXFP4 high-half code");
+    x[16]=0;
+  }
 }
 
 void test_nan_inf_zero_scale_edge_cases() {
@@ -651,6 +706,7 @@ int main() {
   test_nemochonk_95b_shapes();
   test_iq3_s_m_and_iq2_xs();
   test_nan_inf_zero_scale_edge_cases();
+  test_known_gguf_blocks();
 
   if (g_failures != 0) {
     std::cerr << "FAILED with " << g_failures << " error(s).\n";

@@ -44,6 +44,7 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -204,7 +205,7 @@ class ScopedFile {
       return false;
     }
     out.resize(static_cast<size_t>(sz));
-    if (sz > 0 && !read_exact(out.data(), static_cast<size_t>(sz))) {
+    if (sz > 0 && !read_exact_at(out.data(), static_cast<size_t>(sz), 0)) {
       out.clear();
       if (err) *err = "short read while reading file";
       return false;
@@ -1300,7 +1301,7 @@ inline MistralCheckpointValidationResult validate_mistral_checkpoint(
   if (index.weight_map.empty()) {
     res.errors.push_back("consolidated.safetensors.index.json weight_map is empty");
   } else {
-    std::set<std::string> shards;
+    std::unordered_set<std::string_view> shards;
     for (const auto& [tname, shard] : index.weight_map) {
       shards.insert(shard);
       if (tname.find("qscale_weight") != std::string::npos) {

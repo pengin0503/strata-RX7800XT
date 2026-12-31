@@ -10,7 +10,7 @@
 //
 // Supported community GGUF & OCP MX quantization formats:
 //   - Q4_K (QK_K=256, 144 B/block, 6-bit sub-block scales & mins)
-//   - IQ3 family (QK_K=256): IQ3_XXS (98 B/block), IQ3_XS / IQ3_S / IQ3_M (110 B/block)
+//   - IQ3 family (QK_K=256): IQ3_XXS (98 B/block), IQ3_S (110 B/block; also used by mixed quantization recipes)
 //   - IQ2_XS (QK_K=256, 74 B/block)
 //   - MXFP4 (OCP E2M1 + E8M0 micro-scaling, block=32, 17 B/block)
 //   - Pluggable CustomQuantUnpackFn codec-ID dispatch contract for future quant formats
@@ -65,6 +65,15 @@
 #define NEMOCHONK_DQ_D inline
 #endif
 
+// Single source of truth for GGUF's nonuniform IQ codebooks. The device
+// pass embeds device tables; normal C++ builds keep the same host values.
+#if defined(__HIP_DEVICE_COMPILE__)
+#define GGML_COMMON_IMPL_HIP
+#else
+#define GGML_COMMON_IMPL_CPP
+#endif
+#include "strata/quant/strata-quant-common.h"
+
 namespace strata::nemochonk::hip_gfx1101 {
 
 // ---------------------------------------------------------------------------
@@ -103,11 +112,12 @@ static_assert(kNemoChonkExpertLatent % kQkK == 0u,
 
 enum class QuantCodecId : uint16_t {
   Q4_K = 12u,
-  IQ2_XS = 18u,
-  IQ3_XXS = 19u,
+  IQ2_XS = 17u,
+  IQ3_XXS = 18u,
   IQ3_S = 21u,
-  IQ3_XS = 23u,
-  IQ3_M = 24u,
+  // These quantization recipe names use IQ3_S blocks, not distinct GGUF type IDs.
+  IQ3_XS = IQ3_S,
+  IQ3_M = IQ3_S,
   MXFP4 = 39u,
   CustomBase = 1000u,
 };
@@ -273,24 +283,14 @@ NEMOCHONK_DQ_HD uint8_t iq_expand_7bit_signs(uint32_t s7) noexcept {
   return static_cast<uint8_t>(low7 | bit7);
 }
 
-// Register-only (zero-LUT) bijective 8-bit / 9-bit IQ3 quad magnitude decoder:
-//   - grid_idx in [0, 255]: 4 odd magnitudes in {1, 3, 5, 7}
-//   - grid_idx in [256, 511] (9th bit set): 4 shifted odd magnitudes in {3, 5, 7, 9}
-NEMOCHONK_DQ_HD void iq3_decode_grid_quad(uint32_t grid_idx, float out_mag[4]) noexcept {
-  const float base_shift = ((grid_idx & 0x100u) != 0u) ? 2.0f : 0.0f;
-  out_mag[0] = static_cast<float>(2u * ((grid_idx >> 0u) & 3u) + 1u) + base_shift;
-  out_mag[1] = static_cast<float>(2u * ((grid_idx >> 2u) & 3u) + 1u) + base_shift;
-  out_mag[2] = static_cast<float>(2u * ((grid_idx >> 4u) & 3u) + 1u) + base_shift;
-  out_mag[3] = static_cast<float>(2u * ((grid_idx >> 6u) & 3u) + 1u) + base_shift;
+// IQ3_XXS and IQ3_S are distinct codebooks even for the same 8-bit ID.
+NEMOCHONK_DQ_HD void iq3_decode_grid_quad(uint32_t grid_idx, float out_mag[4], bool xxs) noexcept {
+  const uint32_t packed = xxs ? iq3xxs_grid[grid_idx] : iq3s_grid[grid_idx];
+  for (uint32_t i = 0; i < 4; ++i) out_mag[i] = float((packed >> (8*i)) & 255u);
 }
-
-// Register-only IQ2_XS 9-bit grid decoder for 8 weights (4 pairs of 2-bit codes + 1-bit range shift).
 NEMOCHONK_DQ_HD void iq2_xs_decode_grid8(uint32_t grid9, float out_mag[8]) noexcept {
-  const float shift = ((grid9 & 0x100u) != 0u) ? 1.0f : 0.0f;
-  for (uint32_t i = 0u; i < 8u; ++i) {
-    const uint32_t bit = (grid9 >> i) & 1u;
-    out_mag[i] = static_cast<float>(2u * bit + 1u) + shift;
-  }
+  const uint64_t packed = iq2xs_grid[grid9];
+  for (uint32_t i = 0; i < 8; ++i) out_mag[i] = float((packed >> (8*i)) & 255u);
 }
 
 NEMOCHONK_DQ_HD uint32_t load_le_u32_unaligned(const uint8_t* p) noexcept {
@@ -581,14 +581,14 @@ __global__ __launch_bounds__(kDeqGemvThreadsPerBlock, 6) void nemochonk_dequant_
         const uint32_t quad_in_sb = quad_idx & 7u;    // 0..7
 
         const uint32_t aux32 = load_le_u32_unaligned(sc_signs + sb * 4u);
-        const float sub_scale = d * (0.5f + static_cast<float>(aux32 & 0x0Fu));
+        const float sub_scale = d * (0.5f + static_cast<float>(aux32 >> 28u)) * 0.5f;
 
-        const uint32_t s7 = (aux32 >> (4u + (quad_in_sb >> 1u) * 7u)) & 0x7Fu;
+        const uint32_t s7 = (aux32 >> ((quad_in_sb >> 1u) * 7u)) & 0x7Fu;
         const uint8_t sign8 = iq_expand_7bit_signs(s7);
         const uint32_t sign4 = (quad_in_sb & 1u) != 0u ? ((sign8 >> 4u) & 0x0Fu) : (sign8 & 0x0Fu);
 
         float mag[4];
-        iq3_decode_grid_quad(static_cast<uint32_t>(qs[quad_idx]), mag);
+        iq3_decode_grid_quad(static_cast<uint32_t>(qs[quad_idx]), mag, true);
 
         const float4 xv = load_x_float4_safe(x, b * 64u + quad_idx);
         const float w0 = ((sign4 & 1u) != 0u) ? -mag[0] : mag[0];
@@ -647,7 +647,7 @@ __global__ __launch_bounds__(kDeqGemvThreadsPerBlock, 6) void nemochonk_dequant_
         const uint32_t sign4 = ((quad_idx & 1u) != 0u) ? ((sbyte >> 4u) & 0x0Fu) : (sbyte & 0x0Fu);
 
         float mag[4];
-        iq3_decode_grid_quad(grid9, mag);
+        iq3_decode_grid_quad(grid9, mag, false);
 
         const float4 xv = load_x_float4_safe(x, b * 64u + quad_idx);
         const float w0 = ((sign4 & 1u) != 0u) ? -mag[0] : mag[0];
@@ -728,7 +728,7 @@ __global__ __launch_bounds__(kDeqGemvThreadsPerBlock, 6) void nemochonk_dequant_
     const uint32_t sb16 = lane >> 1u; // 0..15 (16 weights per sub-scale)
     const uint8_t sc_byte = scales[sb16 >> 1u];
     const uint32_t sc4 = ((sb16 & 1u) != 0u) ? ((sc_byte >> 4u) & 0x0Fu) : (sc_byte & 0x0Fu);
-    const float sub_scale = d * (0.5f + static_cast<float>(sc4));
+    const float sub_scale = d * (0.5f + static_cast<float>(sc4)) * 0.25f;
 
     float mag[8];
     iq2_xs_decode_grid8(grid9, mag);
@@ -819,8 +819,9 @@ __global__ __launch_bounds__(kDeqGemvThreadsPerBlock, 8) void nemochonk_dequant_
         const float w2 = fp4_e2m1_decode(static_cast<uint8_t>(p1 & 0x0Fu));
         const float w3 = fp4_e2m1_decode(static_cast<uint8_t>((p1 >> 4u) & 0x0Fu));
 
-        const float4 xv = load_x_float4_safe(x, base_b * 8u + lane);
-        const float dot4 = w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w;
+        const float* a = x + uint64_t(b)*kMxfp4BlockElems + byte_in_blk;
+        const float dot4 = w0 * sanitize_finite_f32(a[0]) + w1 * sanitize_finite_f32(a[16]) +
+                           w2 * sanitize_finite_f32(a[1]) + w3 * sanitize_finite_f32(a[17]);
         acc += sanitize_finite_f32(dot4 * scale);
       }
     }
@@ -940,14 +941,9 @@ inline hipError_t launch_nemochonk_dequant_gemv_gfx1101(QuantCodecId codec,
       return hipGetLastError();
 
     case QuantCodecId::IQ3_XXS:
-    case QuantCodecId::IQ3_XS:
-    case QuantCodecId::IQ3_S:
-    case QuantCodecId::IQ3_M: {
+    case QuantCodecId::IQ3_S: {
       if ((K % kQkK) != 0u) return hipErrorInvalidValue;
-      Iq3Variant v = Iq3Variant::IQ3_XXS;
-      if (codec == QuantCodecId::IQ3_XS) v = Iq3Variant::IQ3_XS;
-      else if (codec == QuantCodecId::IQ3_S) v = Iq3Variant::IQ3_S;
-      else if (codec == QuantCodecId::IQ3_M) v = Iq3Variant::IQ3_M;
+      const Iq3Variant v = codec == QuantCodecId::IQ3_XXS ? Iq3Variant::IQ3_XXS : Iq3Variant::IQ3_S;
       hipLaunchKernelGGL(nemochonk_dequant_gemv_iq3_gfx1101, grid, block, 0u, stream,
                          weights, x, y, M, K, v);
       return hipGetLastError();
@@ -1101,14 +1097,14 @@ inline bool host_sim_dequant_gemv_iq3_wave32(const uint8_t* weights,
             const uint32_t quad_in_sb = quad_idx & 7u;
 
             const uint32_t aux32 = load_le_u32_unaligned(sc_signs + sb * 4u);
-            const float sub_scale = d * (0.5f + static_cast<float>(aux32 & 0x0Fu));
-            const uint32_t s7 = (aux32 >> (4u + (quad_in_sb >> 1u) * 7u)) & 0x7Fu;
+            const float sub_scale = d * (0.5f + static_cast<float>(aux32 >> 28u)) * 0.5f;
+            const uint32_t s7 = (aux32 >> ((quad_in_sb >> 1u) * 7u)) & 0x7Fu;
             const uint8_t sign8 = iq_expand_7bit_signs(s7);
             const uint32_t sign4 =
                 (quad_in_sb & 1u) != 0u ? ((sign8 >> 4u) & 0x0Fu) : (sign8 & 0x0Fu);
 
             float mag[4];
-            iq3_decode_grid_quad(static_cast<uint32_t>(qs[quad_idx]), mag);
+            iq3_decode_grid_quad(static_cast<uint32_t>(qs[quad_idx]), mag, true);
 
             const uint32_t x_off = b * kQkK + quad_idx * 4u;
             const float x0 = sanitize_finite_f32(x[x_off + 0u]);
@@ -1144,7 +1140,7 @@ inline bool host_sim_dequant_gemv_iq3_wave32(const uint8_t* weights,
                 ((quad_idx & 1u) != 0u) ? ((sbyte >> 4u) & 0x0Fu) : (sbyte & 0x0Fu);
 
             float mag[4];
-            iq3_decode_grid_quad(grid9, mag);
+            iq3_decode_grid_quad(grid9, mag, false);
 
             const uint32_t x_off = b * kQkK + quad_idx * 4u;
             const float x0 = sanitize_finite_f32(x[x_off + 0u]);
@@ -1199,7 +1195,7 @@ inline bool host_sim_dequant_gemv_iq2_xs_wave32(const uint8_t* weights,
         const uint32_t sb16 = lane >> 1u;
         const uint8_t sc_byte = scales[sb16 >> 1u];
         const uint32_t sc4 = ((sb16 & 1u) != 0u) ? ((sc_byte >> 4u) & 0x0Fu) : (sc_byte & 0x0Fu);
-        const float sub_scale = d * (0.5f + static_cast<float>(sc4));
+        const float sub_scale = d * (0.5f + static_cast<float>(sc4)) * 0.25f;
 
         float mag[8];
         iq2_xs_decode_grid8(grid9, mag);
@@ -1255,11 +1251,11 @@ inline bool host_sim_dequant_gemv_mxfp4_wave32(const uint8_t* weights,
         const float w2 = fp4_e2m1_decode(static_cast<uint8_t>(p1 & 0x0Fu));
         const float w3 = fp4_e2m1_decode(static_cast<uint8_t>((p1 >> 4u) & 0x0Fu));
 
-        const uint32_t x_off = (base_b * 8u + lane) * 4u;
+        const uint64_t x_off = uint64_t(b)*kMxfp4BlockElems + byte_in_blk;
         const float x0 = sanitize_finite_f32(x[x_off + 0u]);
-        const float x1 = sanitize_finite_f32(x[x_off + 1u]);
-        const float x2 = sanitize_finite_f32(x[x_off + 2u]);
-        const float x3 = sanitize_finite_f32(x[x_off + 3u]);
+        const float x1 = sanitize_finite_f32(x[x_off + 16u]);
+        const float x2 = sanitize_finite_f32(x[x_off + 1u]);
+        const float x3 = sanitize_finite_f32(x[x_off + 17u]);
 
         lane_acc[lane] += sanitize_finite_f32((w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3) * scale);
       }

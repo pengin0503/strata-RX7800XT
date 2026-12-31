@@ -69,7 +69,6 @@ void cache_tests(unsigned pad) {
       for (unsigned t = length; t <= ctx; ++t) require(scores[t] == poison, "DSA wrote beyond seq_len");
     }
   }
-  if (pad != 0) return; // sparse MQA's uint2 loads need 8-byte alignment
 
   std::vector<uint32_t> picks{192, 0, 65, 191, 127, 64, 61, 2, 128, 175, 10, 132};
   Device<uint32_t> selected(picks);
@@ -77,7 +76,7 @@ void cache_tests(unsigned pad) {
   for (unsigned h = 0; h < 16; ++h) for (unsigned d = 0; d < kd; ++d) queries[h*kd+d] = query(h,d);
   Device<float> d_queries(queries), output(std::vector<float>(16*kd+1, poison));
   constexpr float sm = .0625f, ks = .25f, vs = .125f;
-  hip_check(k::launch_dsa_sparse_mqa_decode_gfx1101(d_queries.data(), d_pool.data(),
+  hip_check(k::launch_dsa_sparse_mqa_decode_gfx1101(d_queries.data(), d_pool.data()+pad,
       table.data(), selected.data(), output.data(), ctx, static_cast<uint32_t>(picks.size()), layer,
       sm, ks, vs, nullptr), "sparse MQA launch");
   hip_check(hipDeviceSynchronize(), "sparse MQA completion");
@@ -129,6 +128,6 @@ void compact() {
 
 int main() {
   return nano_board::run("Nano paged FP8 DSA scores, threshold compaction and MQA", [] {
-    cache_tests(0); cache_tests(4); compact();
+    cache_tests(0); cache_tests(1); cache_tests(4); compact();
   });
 }

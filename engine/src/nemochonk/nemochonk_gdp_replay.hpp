@@ -110,7 +110,8 @@ struct GdpLayerWeights {
 // Telemetry counters for recurrent replay verification.
 struct GdpReplayStats {
   uint64_t checkpoint_restores = 0; // Must remain 0 under recurrent replay
-  uint64_t replayed_updates = 0;    // Exact count of delta-rule updates replayed in-place (n_rep * 3)
+  uint64_t replayed_updates = 0;    // Actual delta-rule updates recomputed on partial acceptance
+  uint64_t full_accept_swaps = 0;  // Commit already-computed recurrent state without replay
   uint64_t accepted_tokens = 0;     // Total committed/accepted tokens
   uint64_t speculative_calls = 0;   // Number of step_speculative() calls
   uint64_t speculative_drafted = 0; // Total speculative draft tokens evaluated
@@ -222,7 +223,7 @@ inline void gemv_f32(const float* mat,
 //
 // During step_speculative(x_draft, n_draft, weights, y_draft_out), the committed state S and
 // committed conv_window are NOT overwritten. On partial acceptance of n_rep tokens (0 <= n_rep <= n_draft),
-// replay_accepted(n_rep) replays exactly n_rep * 3 updates from (pk, pv, pgb) directly in-place onto S
+// replay_accepted(n_rep) commits the accepted prefix (replays partial or adopts full verified state)
 // and shifts conv_window across [window | pending] by n_rep tokens, with 0 full state checkpoint restores.
 class GdpRecurrentReplayLayer {
  public:
@@ -376,22 +377,12 @@ class GdpRecurrentReplayLayer {
       project_token(x_t, scratch_conv_out_.data(), weights);
 
       // 3. Store the 3 updates for token t into pending ring/slot buffers (pk_, pv_, pgb_)
-      for (uint32_t u = 0U; u < n_upd; ++u) {
-        const uint32_t slot_upd = slot_tok * n_upd + u;
-        const size_t k_stride = static_cast<size_t>(cfg_.num_qk_heads) * cfg_.qk_dim;
-        const size_t v_stride = static_cast<size_t>(cfg_.num_v_heads) * cfg_.v_dim;
-        const size_t gb_stride = static_cast<size_t>(cfg_.num_v_heads) * 2U;
-
-        std::copy_n(scratch_k_hat_.data() + static_cast<size_t>(u) * k_stride,
-                    k_stride,
-                    pk_.data() + static_cast<size_t>(slot_upd) * k_stride);
-        std::copy_n(scratch_v_.data() + static_cast<size_t>(u) * v_stride,
-                    v_stride,
-                    pv_.data() + static_cast<size_t>(slot_upd) * v_stride);
-        std::copy_n(scratch_gb_.data() + static_cast<size_t>(u) * gb_stride,
-                    gb_stride,
-                    pgb_.data() + static_cast<size_t>(slot_upd) * gb_stride);
-      }
+      const size_t k_stride = static_cast<size_t>(cfg_.num_qk_heads) * cfg_.qk_dim * n_upd;
+      const size_t v_stride = static_cast<size_t>(cfg_.num_v_heads) * cfg_.v_dim * n_upd;
+      const size_t gb_stride = static_cast<size_t>(cfg_.num_v_heads) * 2U * n_upd;
+      std::copy_n(scratch_k_hat_.data(), k_stride, pk_.data() + slot_tok * k_stride);
+      std::copy_n(scratch_v_.data(), v_stride, pv_.data() + slot_tok * v_stride);
+      std::copy_n(scratch_gb_.data(), gb_stride, pgb_.data() + slot_tok * gb_stride);
 
       // 4. Advance transient work_state_ and compute speculative output y_t
       apply_token_updates_with_readout(work_state_.data(),
@@ -411,7 +402,7 @@ class GdpRecurrentReplayLayer {
   }
 
   // Commit partial (or full/zero) acceptance of n_rep tokens (0 <= n_rep <= pending_tokens_).
-  // Replays exactly n_rep * 3 updates from (pk, pv, pgb) directly in-place onto committed state_
+  // Partial acceptance replays n_rep * 3 updates; full acceptance swaps in the verified state
   // with 0 full state checkpoint restores, and aligns conv_window_ across [window | pending].
   bool replay_accepted(uint32_t n_rep) {
     if (!valid_ || n_rep > pending_tokens_) {
@@ -427,8 +418,14 @@ class GdpRecurrentReplayLayer {
     const size_t v_stride = static_cast<size_t>(cfg_.num_v_heads) * cfg_.v_dim;
     const size_t gb_stride = static_cast<size_t>(cfg_.num_v_heads) * 2U;
 
-    // 1. In-place replay of exactly n_rep * 3 updates onto committed state_ (0 checkpoint restores)
-    for (uint32_t t = 0U; t < n_rep; ++t) {
+    // Fully accepted windows already have the exact committed recurrent state.
+    const bool full_accept = n_rep != 0U && n_rep == pending_tokens_;
+    if (full_accept) {
+      state_.swap(work_state_);
+      ++stats_.full_accept_swaps;
+    }
+    // Partial acceptance recomputes only the accepted updates.
+    if (!full_accept) for (uint32_t t = 0U; t < n_rep; ++t) {
       const uint32_t slot_tok = (pending_head_tok_ + t) % cap_tok;
       for (uint32_t u = 0U; u < n_upd; ++u) {
         const uint32_t slot_upd = slot_tok * n_upd + u;
@@ -444,18 +441,19 @@ class GdpRecurrentReplayLayer {
       for (uint32_t j = 0U; j < win_len; ++j) {
         const uint32_t src_idx = n_rep + j;
         float* dst_row = scratch_new_window_.data() + static_cast<size_t>(j) * dim;
-        for (uint32_t c = 0U; c < dim; ++c) {
-          dst_row[c] = read_window_or_pending(src_idx, c);
-        }
+        const float* src_row = src_idx < win_len
+            ? conv_window_.data() + static_cast<size_t>(src_idx) * dim
+            : conv_pending_.data() + static_cast<size_t>((pending_head_tok_ + src_idx - win_len) % cap_tok) * dim;
+        std::copy_n(src_row, dim, dst_row);
       }
-      std::copy(scratch_new_window_.begin(), scratch_new_window_.end(), conv_window_.begin());
+      conv_window_.swap(scratch_new_window_);
     }
 
     // 3. Advance ring head and clear pending window
     pending_head_tok_ = (pending_head_tok_ + n_rep) % cap_tok;
     pending_tokens_ = 0U;
 
-    stats_.replayed_updates += static_cast<uint64_t>(n_rep) * static_cast<uint64_t>(n_upd);
+    if (!full_accept) stats_.replayed_updates += static_cast<uint64_t>(n_rep) * static_cast<uint64_t>(n_upd);
     stats_.accepted_tokens += static_cast<uint64_t>(n_rep);
     return true;
   }
@@ -514,7 +512,6 @@ class GdpRecurrentReplayLayer {
     scratch_gb_.assign(static_cast<size_t>(cfg_.n_upd) * cfg_.num_v_heads * 2U, 0.0f);
     scratch_gate_raw_.assign(static_cast<size_t>(cfg_.num_v_heads) * cfg_.v_dim, 0.0f);
     scratch_gate_.assign(static_cast<size_t>(cfg_.num_v_heads) * cfg_.v_dim, 0.0f);
-    scratch_zero_q_.assign(static_cast<size_t>(cfg_.num_qk_heads) * cfg_.qk_dim, 0.0f);
     scratch_head_read_.assign(static_cast<size_t>(cfg_.num_v_heads) * cfg_.v_dim, 0.0f);
     scratch_head_out_.assign(static_cast<size_t>(cfg_.num_v_heads) * cfg_.v_dim, 0.0f);
 
@@ -654,7 +651,7 @@ class GdpRecurrentReplayLayer {
     }
   }
 
-  // Runs all 3 updates for 1 token (with q zero-padded on u=0..1, state read on u=2),
+  // Runs all 3 updates for 1 token (only the final state readout is needed),
   // followed by per-head RMSNorm + ssm_norm + silu(wo_gate(x)) + w_out projection.
   void apply_token_updates_with_readout(float* state_ptr,
                                         const float* q_hat,
@@ -678,9 +675,11 @@ class GdpRecurrentReplayLayer {
       const float* k_u = k_hat_3 + static_cast<size_t>(u) * k_stride;
       const float* v_u = v_3 + static_cast<size_t>(u) * v_stride;
       const float* gb_u = gb_3 + static_cast<size_t>(u) * gb_stride;
-      // q zero-padded for updates 0..1; actual q_hat read on update 2
-      const float* q_u = (u + 1U == n_upd) ? q_hat : scratch_zero_q_.data();
-      apply_single_update_in_place(state_ptr, k_u, v_u, gb_u, q_u, scratch_head_read_.data());
+      // Intermediate readouts were overwritten before use; only the final
+      // query is visible to the output projection.
+      const bool last = u + 1U == n_upd;
+      apply_single_update_in_place(state_ptr, k_u, v_u, gb_u,
+                                   last ? q_hat : nullptr, last ? scratch_head_read_.data() : nullptr);
     }
 
     // Per-head RMSNorm + ssm_norm + silu(wo_gate(x))
@@ -738,7 +737,6 @@ class GdpRecurrentReplayLayer {
   std::vector<float> scratch_gb_;
   std::vector<float> scratch_gate_raw_;
   std::vector<float> scratch_gate_;
-  std::vector<float> scratch_zero_q_;
   std::vector<float> scratch_head_read_;
   std::vector<float> scratch_head_out_;
 };

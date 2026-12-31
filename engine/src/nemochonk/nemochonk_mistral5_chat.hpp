@@ -607,13 +607,23 @@ class Mistral5ChatFormatter {
         kTagToolCallsOpen, kTagToolCallsClose,
         kTagToolResultsOpen, kTagToolResultsClose,
     };
-    std::string out(text);
-    for (std::string_view tag : kControlTags) {
-      size_t pos = 0U;
-      while ((pos = out.find(tag, pos)) != std::string::npos) {
-        out.insert(pos + 1U, " ");
-        pos += tag.size() + 1U;
+    std::string out;
+    out.reserve(text.size());
+    size_t cursor = 0;
+    while (cursor < text.size()) {
+      const size_t pos = text.find_first_of("[<", cursor);
+      if (pos == std::string_view::npos) {
+        out.append(text.substr(cursor));
+        break;
       }
+      out.append(text.substr(cursor, pos-cursor+1));
+      for (auto tag : kControlTags) {
+        if (text.substr(pos, tag.size()) == tag) {
+          out.push_back(' ');
+          break;
+        }
+      }
+      cursor = pos+1;
     }
     return out;
   }
@@ -642,6 +652,7 @@ class Mistral5StreamParser {
     eos_seen_ = false;
     pending_.clear();
     tool_calls_buf_.clear();
+    tool_in_string_ = tool_escaped_ = false;
     total_reasoning_.clear();
     total_content_.clear();
     total_tool_calls_.clear();
@@ -805,6 +816,14 @@ class Mistral5StreamParser {
     return false;
   }
 
+  static void advance_quote(char c, bool& in_str, bool& esc) noexcept {
+    if (in_str) {
+      if (esc) esc = false;
+      else if (c == '\\') esc = true;
+      else if (c == '"') in_str = false;
+    } else if (c == '"') in_str = true;
+  }
+
   void emit_for_state(std::string_view sv, Mistral5StreamDelta& delta) {
     if (sv.empty()) return;
     if (state_ == State::Content) {
@@ -815,6 +834,7 @@ class Mistral5StreamParser {
       total_reasoning_.append(sv.data(), sv.size());
     } else {
       tool_calls_buf_.append(sv.data(), sv.size());
+      for (char c : sv) advance_quote(c, tool_in_string_, tool_escaped_);
     }
   }
 
@@ -824,6 +844,7 @@ class Mistral5StreamParser {
       delta.tool_calls.push_back(std::move(tc));
     }
     tool_calls_buf_.clear();
+    tool_in_string_ = tool_escaped_ = false;
   }
 
   void drain(Mistral5StreamDelta& delta, bool is_flush) {
@@ -833,36 +854,24 @@ class Mistral5StreamParser {
                                   : (state_ == State::Reasoning) ? kTagThinkClose
                                                                  : kTagToolCallsClose;
       const std::string_view t2 = (state_ == State::ToolCalls) ? kTagThinkOpen : kTagToolCallsOpen;
-      auto find_tag = [&](std::string_view tag) -> size_t {
-        if (state_ != State::ToolCalls) return view.find(tag);
-        // Track JSON string literals across tool_calls_buf_ + view so tags inside JSON strings do not split tool calls.
-        bool in_str = false;
-        bool esc = false;
-        for (char c : tool_calls_buf_) {
-          if (in_str) {
-            if (esc) { esc = false; }
-            else if (c == '\\') { esc = true; }
-            else if (c == '"') { in_str = false; }
-          } else if (c == '"') {
-            in_str = true;
+      size_t p1 = std::string_view::npos, p2 = p1, p_eos = p1;
+      if (state_ != State::ToolCalls) {
+        p1 = view.find(t1);
+        p2 = view.find(t2);
+        p_eos = view.find(kTekkenEos);
+      } else {
+        // Persist state only for committed input. Held tag/UTF-8 suffixes
+        // are examined next time, with the same quote state.
+        bool in_str = tool_in_string_, esc = tool_escaped_;
+        for (size_t i = 0; i < view.size(); ++i) {
+          if (!in_str) {
+            if (view.substr(i,t1.size()) == t1) { p1=i; break; }
+            if (view.substr(i,t2.size()) == t2) { p2=i; break; }
+            if (view.substr(i,kTekkenEos.size()) == kTekkenEos) { p_eos=i; break; }
           }
+          advance_quote(view[i], in_str, esc);
         }
-        for (size_t i = 0U; i < view.size(); ++i) {
-          if (!in_str && i + tag.size() <= view.size() && view.substr(i, tag.size()) == tag) {
-            return i;
-          }
-          const char c = view[i];
-          if (in_str) {
-            if (esc) { esc = false; }
-            else if (c == '\\') { esc = true; }
-            else if (c == '"') { in_str = false; }
-          } else if (c == '"') {
-            in_str = true;
-          }
-        }
-        return std::string_view::npos;
-      };
-      const size_t p1 = find_tag(t1), p2 = find_tag(t2), p_eos = find_tag(kTekkenEos);
+      }
       const size_t earliest = std::min({p1, p2, p_eos});
 
       if (earliest != std::string_view::npos) {
@@ -910,6 +919,7 @@ class Mistral5StreamParser {
   bool eos_seen_ = false;
   std::string pending_;
   std::string tool_calls_buf_;
+  bool tool_in_string_ = false, tool_escaped_ = false;
   std::string total_reasoning_;
   std::string total_content_;
   std::vector<Mistral5ToolCall> total_tool_calls_;

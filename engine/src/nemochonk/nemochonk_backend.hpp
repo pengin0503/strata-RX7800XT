@@ -466,6 +466,7 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
 
   struct DsaLayerKvCache {
     uint32_t seq_len = 0U;
+    uint32_t allocated_rows = 0U;
     std::vector<uint8_t> k_fp8;      // [max_ctx * dsa_head_dim]
     std::vector<uint8_t> v_fp8;      // [max_ctx * dsa_head_dim]
     std::vector<uint8_t> idx_k_fp8;  // [max_ctx * dsa_indexer_head_dim]
@@ -521,6 +522,16 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
   std::vector<float> scratch_dsa_idx_k_deq_;
   std::vector<float> scratch_dsa_k_deq_;
   std::vector<float> scratch_dsa_attn_logits_;
+  std::vector<float> scratch_dsa_v_deq_;
+  std::vector<float> scratch_dsa_max_logits_;
+  std::vector<uint32_t> scratch_dsa_selected_;
+  uint32_t rope_cache_head_dim_ = 0U;
+  uint32_t rope_cache_pos_ = 0U;
+  float rope_cache_theta_ = 0.0f;
+  bool rope_cache_valid_ = false;
+  std::vector<double> rope_cache_freq_;
+  std::vector<float> rope_cache_cos_, rope_cache_sin_;
+  bool ensure_dsa_rows(DsaLayerKvCache& cache, uint32_t needed);
 };
 
 std::unique_ptr<INemoChonkBackend> make_cpu_backend();

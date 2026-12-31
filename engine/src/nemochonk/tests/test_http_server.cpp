@@ -181,6 +181,8 @@ int main() {
     HttpStreamDelta d1{};
     d1.reasoning_content = "Thinking...";
     if (!emit(d1)) return;
+    if (req.messages.back().content == "throw") throw std::runtime_error("internal details");
+    if (req.messages.back().content == "eof") return;
 
     if (req.has_tools) {
       HttpStreamDelta d2{};
@@ -229,7 +231,7 @@ int main() {
   {
     const auto rep = http_get(port, "/health");
     assert(rep.status_code == 200);
-    assert(rep.body == "{\"status\":\"ok\"}");
+    assert(rep.body == "{\"status\":\"ok\",\"synthetic\":true}");
   }
 
   // 2. GET /v1/status
@@ -239,6 +241,8 @@ int main() {
     const auto j = parse_json_or_fail(rep.body);
     assert(j.find("service") != nullptr && j.find("service")->str_val == "strata");
     assert(j.find("ready") != nullptr && j.find("ready")->bool_val == true);
+    assert(j.find("synthetic")->bool_val);
+    assert(!j.find("loaded")->bool_val);
     assert(j.find("model") != nullptr && j.find("model")->str_val == "NemoChonk-Nano-95B-A7B-Preview");
     assert(j.find("arch") != nullptr && j.find("arch")->str_val == "nemochonk_95b");
     assert(j.find("zero_ssd_feasible") != nullptr && j.find("zero_ssd_feasible")->bool_val == true);
@@ -257,6 +261,7 @@ int main() {
     assert(j.find("object") != nullptr && j.find("object")->str_val == "list");
     const auto* data = j.find("data");
     assert(data != nullptr && data->kind == http_detail::JsonValue::Kind::Array && data->arr_val.size() == 1U);
+    assert(data->arr_val[0].find("synthetic")->bool_val);
     assert(data->arr_val[0].find("id")->str_val == "NemoChonk-Nano-95B-A7B-Preview");
   }
 
@@ -351,6 +356,19 @@ int main() {
     assert(rep.body.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
     assert(rep.body.find("data: [DONE]\n\n") != std::string::npos);
   }
+
+  // Truncated and exception-terminated streams must never imply a valid completion.
+  for (std::string_view msg : {"throw", "eof"}) {
+    const auto rep = http_post_json(port, "/v1/chat/completions",
+        std::string(R"({"stream":true,"messages":[{"role":"user","content":")") + std::string(msg) + R"("}]})");
+    assert(rep.status_code == 200);
+    assert(rep.headers.find("X-Strata-Synthetic: true") != std::string::npos);
+    assert(rep.body.find("\"error\"") != std::string::npos);
+    assert(rep.body.find("data: [DONE]") == std::string::npos);
+    assert(rep.body.find("\"finish_reason\":\"stop\"") == std::string::npos);
+    assert(rep.body.find("internal details") == std::string::npos);
+  }
+  assert(http_detail::parse_headers("GET /health HTTP/1.0", 0).ok);
 
   // 9. 4 MiB body rejection -> 413 Payload Too Large
   {

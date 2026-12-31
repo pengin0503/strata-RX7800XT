@@ -90,25 +90,26 @@ class ThinkStreamTracker {
     if (!chunk.empty()) text.append(chunk.data(), chunk.size());
     pending_.clear();
 
-    while (!text.empty()) {
+    std::string_view remaining(text);
+    while (!remaining.empty()) {
       const std::string_view tag = in_think_ ? kCloseTag : kOpenTag;
-      const size_t pos = text.find(tag);
-      std::string head;
+      const size_t pos = remaining.find(tag);
+      std::string_view head;
       if (pos != std::string::npos) {
-        head = text.substr(0, pos);
-        text.erase(0, pos + tag.size());
+        head = remaining.substr(0, pos);
+        remaining.remove_prefix(pos + tag.size());
       } else {
         size_t keep = 0;
         for (size_t n = tag.size() - 1; n > 0; --n) {
-          if (text.size() >= n && text.compare(text.size() - n, n, tag.data(), n) == 0) {
+          if (remaining.size() >= n && remaining.substr(remaining.size() - n) == tag.substr(0, n)) {
             keep = n;
             break;
           }
         }
-        const size_t cut = text.size() - keep;
-        head = text.substr(0, cut);
-        pending_ = text.substr(cut);
-        text.clear();
+        const size_t cut = remaining.size() - keep;
+        head = remaining.substr(0, cut);
+        pending_ = remaining.substr(cut);
+        remaining = {};
       }
 
       if (in_think_) {

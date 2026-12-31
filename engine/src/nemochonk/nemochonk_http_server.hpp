@@ -125,6 +125,8 @@ struct HttpServerConfig {
   int poll_timeout_ms = 50;
   int client_io_timeout_ms = 5000;
   size_t max_concurrent_connections = 32U;
+  // Callback hosts opt in only after real model execution is wired.
+  bool model_inference = false;
 };
 
 struct HttpServerCallbacks {
@@ -443,8 +445,8 @@ inline ParsedHeaders parse_headers(std::string_view header_block, size_t max_bod
   if (header_block.find('\0') != std::string_view::npos) return fail(400, "NUL byte rejected in HTTP headers");
   if (header_block.size() > kHttpMaxHeaderBytes) return fail(431, "HTTP header section exceeds 64 KiB limit");
 
-  const size_t first_crlf = header_block.find("\r\n");
-  if (first_crlf == std::string_view::npos || first_crlf == 0U) return fail(400, "malformed HTTP request line");
+  const size_t first_crlf = std::min(header_block.find("\r\n"), header_block.size());
+  if (first_crlf == 0U) return fail(400, "malformed HTTP request line");
 
   const std::string_view req_line = header_block.substr(0U, first_crlf);
   if (has_disallowed_control_chars(req_line)) return fail(400, "control character rejected in HTTP request line");
@@ -868,7 +870,7 @@ class NemoChonkHttpServer {
       buf.append(chunk, nbytes);
 
       if (!headers_parsed) {
-        const size_t sep = buf.find("\r\n\r\n");
+        const size_t sep = buf.find("\r\n\r\n", buf.size() > nbytes+3 ? buf.size()-nbytes-3 : 0U);
         if (sep == std::string::npos) {
           if (buf.size() > kHttpMaxHeaderBytes) return send_err(431, "HTTP header section exceeds 64 KiB limit");
           continue;
@@ -913,7 +915,8 @@ class NemoChonkHttpServer {
 
     if (req.path == "/health") {
       if (require_method("GET", "/health")) {
-        (void)write_all(fd, http_detail::build_http_response(200, "application/json", "{\"status\":\"ok\"}"));
+        (void)write_all(fd, http_detail::build_http_response(200, "application/json",
+            cfg_.model_inference ? R"({"status":"ok","synthetic":false})" : R"({"status":"ok","synthetic":true})"));
       }
     } else if (req.path == "/v1/status") {
       if (require_method("GET", "/v1/status")) (void)write_all(fd, build_status_response());
@@ -932,8 +935,9 @@ class NemoChonkHttpServer {
   std::string build_status_response() const {
     const bool is_ready = ready_.load(std::memory_order_acquire);
     std::ostringstream oss;
-    oss << "{\"service\":\"strata\",\"loaded\":" << (is_ready ? "true" : "false")
-        << ",\"ready\":" << (is_ready ? "true" : "false")
+    oss << "{\"service\":\"strata\",\"loaded\":" << (is_ready && cfg_.model_inference ? "true" : "false")
+        << ",\"synthetic\":" << (cfg_.model_inference ? "false" : "true")
+        << ",\"memory_values\":\"planned_budget\",\"ready\":" << (is_ready ? "true" : "false")
         << ",\"model\":" << http_detail::json_string(cfg_.model)
         << ",\"arch\":" << http_detail::json_string(cfg_.arch)
         << ",\"zero_ssd_feasible\":" << (cfg_.zero_ssd_feasible ? "true" : "false")
@@ -949,7 +953,10 @@ class NemoChonkHttpServer {
   std::string build_models_response() const {
     std::ostringstream oss;
     oss << "{\"object\":\"list\",\"data\":[{\"id\":" << http_detail::json_string(cfg_.model)
-        << ",\"object\":\"model\",\"created\":1766016000,\"owned_by\":\"mistralai\",\"arch\":"
+        << ",\"object\":\"model\",\"created\":1766016000,\"synthetic\":"
+        << (cfg_.model_inference ? "false" : "true")
+        << ",\"owned_by\":" << http_detail::json_string(cfg_.model_inference ? "strata" : "strata-synthetic-demo")
+        << ",\"arch\":"
         << http_detail::json_string(cfg_.arch) << ",\"max_context\":" << cfg_.max_context << "}]}";
     return http_detail::build_http_response(200, "application/json", oss.str());
   }
@@ -1160,6 +1167,12 @@ class NemoChonkHttpServer {
       return;
     }
 
+    if (cfg_.model_inference &&
+        (!ready_.load(std::memory_order_acquire) ||
+         (!callbacks_.chat_completion && (!req.stream || !callbacks_.chat_stream)))) {
+      (void)write_all(fd, http_detail::build_json_error(503, "model inference callback is not ready"));
+      return;
+    }
     const uint64_t seq = req_counter_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
     const std::string id = "chatcmpl-nemochonk-" + std::to_string(seq);
     const int64_t created = static_cast<int64_t>(
@@ -1171,18 +1184,24 @@ class NemoChonkHttpServer {
           "Content-Type: text/event-stream\r\n"
           "Cache-Control: no-cache\r\n"
           "X-Content-Type-Options: nosniff\r\n"
-          "Connection: close\r\n\r\n";
-      if (!write_all(fd, kSseHeaders)) return;
+          "Connection: close\r\n";
+      if (!write_all(fd, std::string(kSseHeaders) +
+                 (cfg_.model_inference ? "\r\n" : "X-Strata-Synthetic: true\r\n\r\n"))) return;
       if (!write_all(fd, http_detail::format_sse_frame(
                              http_detail::format_sse_chunk(id, created, req.model, "{\"role\":\"assistant\"}")))) return;
 
-      bool saw_finish = false;
+      bool saw_finish = false, disconnected = false;
       auto emit = [&](const HttpStreamDelta& delta) -> bool {
-        if (stop_requested_.load(std::memory_order_acquire)) return false;
+        if (disconnected || saw_finish || stop_requested_.load(std::memory_order_acquire)) {
+          disconnected = disconnected || stop_requested_.load(std::memory_order_acquire);
+          return false;
+        }
         std::optional<std::string_view> fr;
         if (delta.finish_reason.has_value()) { fr = *delta.finish_reason; saw_finish = true; }
-        return write_all(fd, http_detail::format_sse_frame(
+        const bool sent = write_all(fd, http_detail::format_sse_frame(
                                  http_detail::format_sse_chunk(id, created, req.model, build_delta_json(delta), fr)));
+        disconnected = !sent;
+        return sent;
       };
 
       try {
@@ -1198,13 +1217,17 @@ class NemoChonkHttpServer {
           if (!emit(fin)) return;
         }
       } catch (...) {
-        // Headers are already committed as 200 OK text/event-stream; terminate stream cleanly without writing HTTP 500.
-        (void)write_all(fd, "data: [DONE]\n\n");
+        if (!disconnected && !saw_finish) {
+          (void)write_all(fd, http_detail::format_sse_frame(
+              R"({"error":{"message":"generation interrupted","type":"server_error"}})"));
+        }
         return;
       }
 
-      if (!saw_finish && !write_all(fd, http_detail::format_sse_frame(
-                                            http_detail::format_sse_chunk(id, created, req.model, "{}", std::string_view("stop"))))) {
+      if (disconnected || stop_requested_.load(std::memory_order_acquire)) return;
+      if (!saw_finish) {
+        (void)write_all(fd, http_detail::format_sse_frame(
+            R"({"error":{"message":"generation ended without a finish reason","type":"server_error"}})"));
         return;
       }
       (void)write_all(fd, "data: [DONE]\n\n");
@@ -1217,6 +1240,7 @@ class NemoChonkHttpServer {
 
     std::ostringstream oss;
     oss << "{\"id\":" << http_detail::json_string(id)
+        << ",\"synthetic\":" << (cfg_.model_inference ? "false" : "true")
         << ",\"object\":\"chat.completion\",\"created\":" << created
         << ",\"model\":" << http_detail::json_string(req.model)
         << ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"reasoning_content\":"

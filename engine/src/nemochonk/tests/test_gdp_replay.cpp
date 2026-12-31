@@ -294,8 +294,8 @@ void test_partial_mtp_rollback_case(uint32_t n_rep) {
   check(replay_layer.replay_accepted(n_rep), "replay_accepted(n_rep)");
 
   check(replay_layer.checkpoint_restores() == 0ULL, "checkpoint_restores == 0");
-  check(replay_layer.replayed_updates() == static_cast<uint64_t>(n_rep) * 3ULL,
-        "replayed_updates == n_rep * 3");
+  check(replay_layer.replayed_updates() == (n_rep == kDraftTokens ? 0ULL : static_cast<uint64_t>(n_rep) * 3ULL),
+        "replay only partial accept");
   check(replay_layer.accepted_tokens() == static_cast<uint64_t>(kPrefillTokens + n_rep),
         "accepted_tokens == prefill + n_rep");
 
@@ -385,7 +385,7 @@ void test_multi_round_ring_wraparound_and_gqa() {
           "multi-round step_speculative");
     check(replay_layer.replay_accepted(rp.n_rep), "multi-round replay_accepted");
 
-    expected_replayed += static_cast<uint64_t>(rp.n_rep) * 3ULL;
+    if (rp.n_rep != rp.n_draft) expected_replayed += static_cast<uint64_t>(rp.n_rep) * 3ULL;
     expected_accepted += static_cast<uint64_t>(rp.n_rep);
 
     for (uint32_t t = 0U; t < rp.n_rep; ++t) {

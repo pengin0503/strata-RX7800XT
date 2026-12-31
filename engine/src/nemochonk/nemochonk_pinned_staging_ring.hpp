@@ -169,15 +169,8 @@ class PinnedStagingRing {
   }
 
   bool is_transfer_pinned(const SwapTransferRequest& req) const noexcept {
-    if (req.bytes == 0 || req.src_host == nullptr) return false;
     std::lock_guard<std::recursive_mutex> lk(mu_);
-    if (req.use_offset_check) {
-      if (offset_extents_.contains(req.src_offset, static_cast<uint64_t>(req.bytes))) {
-        return true;
-      }
-    }
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(req.src_host);
-    return spare_extents_.contains(addr, static_cast<uintptr_t>(req.bytes));
+    return transfer_pinned_locked(req);
   }
 
   size_t offset_extent_count() const noexcept {
@@ -257,7 +250,7 @@ class PinnedStagingRing {
     for (size_t i = 0; i < count; ++i) {
       const SwapTransferRequest& req = reqs[i];
       if (!is_valid_request(req)) continue;
-      if (!is_transfer_pinned(req)) {
+      if (!transfer_pinned_locked(req)) {
         any_evict_pageable = true;
         break;
       }
@@ -335,7 +328,7 @@ class PinnedStagingRing {
       }
 
       // Pinned transfers inside a mixed round still take the zero-copy direct DMA fast path.
-      if (is_transfer_pinned(req)) {
+      if (transfer_pinned_locked(req)) {
         if (invoke_submit_async(req.dst_device, req.src_host, req.bytes, 0U, false)) {
           ++res.direct_pinned_dma;
           ++res.deferred_enqueued;
@@ -452,6 +445,19 @@ class PinnedStagingRing {
   }
 
  private:
+  // execute_swap_round owns the mutex already. Avoid a recursive lock on
+  // every extent probe on both the initial scan and the mixed-copy path.
+  bool transfer_pinned_locked(const SwapTransferRequest& req) const noexcept {
+    if (req.bytes == 0 || req.src_host == nullptr) return false;
+    if (req.use_offset_check) {
+      if (offset_extents_.contains(req.src_offset, static_cast<uint64_t>(req.bytes))) {
+        return true;
+      }
+    }
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(req.src_host);
+    return spare_extents_.contains(addr, static_cast<uintptr_t>(req.bytes));
+  }
+
   static bool is_valid_request(const SwapTransferRequest& req) noexcept {
     return req.dst_device != nullptr && req.src_host != nullptr && req.bytes > 0;
   }

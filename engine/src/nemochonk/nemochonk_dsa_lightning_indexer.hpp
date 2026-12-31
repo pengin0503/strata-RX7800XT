@@ -9,6 +9,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -21,7 +22,7 @@ namespace strata::nemochonk {
 // Upstream ggml-org/llama.cpp#35028 DSA Lightning Indexer (`build_indexer_mask`)
 // + OCP FP8 E4M3FN KV/Indexer cache accounting (8 DSA layers, 5 KiB/tok).
 
-inline float fp8_e4m3_to_f32(uint8_t bits) noexcept {
+inline constexpr float fp8_e4m3_to_f32(uint8_t bits) noexcept {
   const uint32_t sign = (static_cast<uint32_t>(bits) & 0x80U) << 24;
   const uint32_t exp = (static_cast<uint32_t>(bits) >> 3) & 0x0FU;
   const uint32_t mant = static_cast<uint32_t>(bits) & 0x07U;
@@ -63,8 +64,13 @@ inline void quantize_f32_to_fp8_e4m3(const float* src, uint8_t* dst, size_t coun
   for (size_t i = 0; i < count; ++i) dst[i] = f32_to_fp8_e4m3(src[i]);
 }
 
+inline constexpr auto kFp8E4m3Decode = [] {
+  std::array<float,256> table{};
+  for (size_t i=0;i<table.size();++i) table[i]=fp8_e4m3_to_f32(static_cast<uint8_t>(i));
+  return table;
+}();
 inline void dequantize_fp8_e4m3_to_f32(const uint8_t* src, float* dst, size_t count) noexcept {
-  for (size_t i = 0; i < count; ++i) dst[i] = fp8_e4m3_to_f32(src[i]);
+  for (size_t i = 0; i < count; ++i) dst[i] = kFp8E4m3Decode[src[i]];
 }
 
 inline void layer_norm_f32(const float* x, const float* weight, const float* bias,
@@ -303,14 +309,14 @@ class DsaLightningIndexer {
     if (n_tokens == 0U) return true;
 
     std::vector<float> k_raw(static_cast<size_t>(cfg_.indexer_dim));
-    std::vector<float> k_norm(static_cast<size_t>(cfg_.indexer_dim));
     for (uint32_t t = 0U; t < n_tokens; ++t) {
       const float* x_tok = x + static_cast<size_t>(t) * static_cast<size_t>(cfg_.hidden_dim);
       linear_project_f32(x_tok, w.indexer_attn_k, w.indexer_attn_k_bias,
                          k_raw.data(), cfg_.hidden_dim, cfg_.indexer_dim);
+      // LayerNorm's complete reductions precede writes, so normalize in place.
       layer_norm_f32(k_raw.data(), w.k_norm_w, w.k_norm_b,
-                     k_norm.data(), cfg_.indexer_dim, cfg_.norm_eps);
-      if (!cache_.append_key_f32(layer_idx, k_norm.data())) return false;
+                     k_raw.data(), cfg_.indexer_dim, cfg_.norm_eps);
+      if (!cache_.append_key_f32(layer_idx, k_raw.data())) return false;
     }
     return true;
   }
@@ -344,7 +350,8 @@ class DsaLightningIndexer {
     std::vector<float> x_norm(static_cast<size_t>(cfg_.hidden_dim));
     std::vector<float> q_vec(static_cast<size_t>(q_out_dim));
     std::vector<float> head_weights(static_cast<size_t>(cfg_.indexer_heads));
-    std::vector<float> k_dequant(static_cast<size_t>(cfg_.indexer_dim));
+    std::vector<double> k_dequant(static_cast<size_t>(cfg_.indexer_dim));
+    std::vector<double> q_double(static_cast<size_t>(q_out_dim));
     std::vector<float> row_scores;
 
     for (uint32_t qi = 0U; qi < n_tokens; ++qi) {
@@ -379,17 +386,18 @@ class DsaLightningIndexer {
       linear_project_f32(x_tok, w.indexer_proj, w.indexer_proj_bias,
                          head_weights.data(), cfg_.hidden_dim, cfg_.indexer_heads);
       for (uint32_t h = 0U; h < cfg_.indexer_heads; ++h) head_weights[h] *= w_scale;
+      std::copy(q_vec.begin(), q_vec.end(), q_double.begin());
 
       row_scores.resize(static_cast<size_t>(n_visible));
       for (uint32_t t = 0U; t < n_visible; ++t) {
-        dequantize_fp8_e4m3_to_f32(cache_.key_fp8(layer_idx, t), k_dequant.data(),
-                                   static_cast<size_t>(cfg_.indexer_dim));
+        const uint8_t* key = cache_.key_fp8(layer_idx,t);
+        for (size_t d=0;d<k_dequant.size();++d) k_dequant[d]=kFp8E4m3Decode[key[d]];
         double total_score = 0.0;
         for (uint32_t h = 0U; h < cfg_.indexer_heads; ++h) {
-          const float* q_h = q_vec.data() + static_cast<size_t>(h) * static_cast<size_t>(cfg_.indexer_dim);
+          const double* q_h = q_double.data() + static_cast<size_t>(h) * static_cast<size_t>(cfg_.indexer_dim);
           double dot = 0.0;
           for (uint32_t d = 0U; d < cfg_.indexer_dim; ++d) {
-            dot += static_cast<double>(q_h[d]) * static_cast<double>(k_dequant[d]);
+            dot += q_h[d] * k_dequant[d];
           }
           if (!std::isfinite(dot)) {
             total_score = std::numeric_limits<double>::quiet_NaN();

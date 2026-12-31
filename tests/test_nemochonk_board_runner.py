@@ -45,4 +45,4 @@ class NanoBoardRunner(unittest.TestCase):
             self.assertEqual(compile_[0][1:3], ["--build", str(build)])
             self.assertEqual(ctest[1], "1")
             self.assertIn("--no-tests=error", ctest[0])
-            self.assertIn("^nemochonk_board_(router|gdp|dsa)$", ctest[0])
+            self.assertIn("^nemochonk_board_(router|gdp|dsa|prefill|dequant)$", ctest[0])

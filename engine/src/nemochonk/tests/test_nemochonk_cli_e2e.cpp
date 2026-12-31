@@ -661,7 +661,8 @@ void verify_manifest_json(std::string_view manifest_json) {
   CHECK(exe && exe->kind == http_detail::JsonValue::Kind::String && exe->str_val == "component:strata-nemochonk");
   CHECK(arch && arch->kind == http_detail::JsonValue::Kind::String && arch->str_val == "nemochonk_95b");
   CHECK(family && family->kind == http_detail::JsonValue::Kind::String && family->str_val == "nemochonk-nano-95b");
-  CHECK(usable && usable->kind == http_detail::JsonValue::Kind::Bool && usable->bool_val);
+  CHECK(usable && usable->kind == http_detail::JsonValue::Kind::Bool && !usable->bool_val);
+  CHECK(root.find("synthetic") && root.find("synthetic")->bool_val);
   CHECK(endpoints && endpoints->kind == http_detail::JsonValue::Kind::Object);
   if (endpoints) {
     const auto* st = endpoints->find("status");
@@ -782,7 +783,8 @@ void verify_live_http_endpoints(uint16_t port, const TekkenTokenizer& expected_t
     const auto* arch = st.find("arch");
     const auto* zssd = st.find("zero_ssd_feasible");
     CHECK(svc && svc->str_val == "strata");
-    CHECK(loaded && loaded->kind == http_detail::JsonValue::Kind::Bool && loaded->bool_val);
+    CHECK(loaded && loaded->kind == http_detail::JsonValue::Kind::Bool && !loaded->bool_val);
+    CHECK(st.find("synthetic") && st.find("synthetic")->bool_val);
     CHECK(arch && arch->str_val == "nemochonk_95b");
     CHECK(zssd && zssd->kind == http_detail::JsonValue::Kind::Bool && zssd->bool_val);
   }

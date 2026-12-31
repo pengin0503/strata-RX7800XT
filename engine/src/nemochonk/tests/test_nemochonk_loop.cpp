@@ -756,6 +756,48 @@ void test_phase6_snapshot_prefix_cache_hit_miss_and_mtp_rollback() {
   assert(loop.snapshot_prefix_cache().check_invariants(&inv_err));
 }
 
+void test_long_snapshot_frontier_and_missing_rollback() {
+  StatefulHybridMockBackend mock;
+  uint32_t draft_calls = 0;
+  NemoChonkBackend backend{};
+  backend.step_forward = [&](uint32_t pos, std::span<const TokenId> toks, bool all,
+                             std::vector<std::vector<float>>& out) {
+    return mock.step_forward(pos, toks, all, out);
+  };
+  backend.mtp_draft = [&](uint32_t pos, TokenId tok, uint32_t k) {
+    return mock.draft_mixed_accuracy(pos, tok, k, &draft_calls);
+  };
+  backend.compute_gdp_checksum = [&](uint32_t n) { return mock.compute_checksum(n); };
+  NemoChonkLoop loop(backend, nullptr);
+  SnapshotPrefixCacheConfig scfg{};
+  scfg.mode = PrefixCachingMode::Snapshot;
+  scfg.block_size_tokens = 64U;
+  scfg.max_kv_blocks = 128U;
+  scfg.max_state_blocks = 3U;
+  loop.configure_snapshot_prefix_cache(scfg);
+  NemoChonkLoopConfig cfg{};
+  cfg.dsa_kv.max_context_tokens = 2048U;
+  cfg.sampling.temperature = 0.0f;
+  cfg.sampling.max_tokens = 640U;
+  cfg.enable_mtp = true;
+  cfg.enable_prefix_cache = true;
+  cfg.enable_snapshot_prefix_cache = true;
+  cfg.cache_prompt_prefix = true;
+  cfg.prefill_chunk_size = 64U;
+  const auto prompt = make_prompt(128, 9);
+  const auto res = loop.run(prompt, cfg);
+  assert(res.ok && res.generated_tokens == 640U && draft_calls == 0U);
+  assert(std::any_of(res.sampling_warnings.begin(), res.sampling_warnings.end(), [](const auto& w) {
+    return w.find("rollback") != std::string::npos;
+  }));
+  const auto hashes = compute_chained_prefix_hashes(mock.kv_tokens, 64U);
+  const auto& cache = loop.snapshot_prefix_cache();
+  const auto match = cache.index().match(hashes, static_cast<uint32_t>(mock.kv_tokens.size()));
+  assert(match.hit && match.matched_tokens == mock.kv_tokens.size() / 64U * 64U);
+  assert(match.gdp_state_checksum == mock.gdp_history[match.matched_tokens]);
+  assert(cache.check_invariants());
+}
+
 void test_phase6_quant_draft_lm_head_live_proposals_and_zero_delta_kld() {
   constexpr uint32_t kVocab = 64U;
   constexpr uint32_t kHidden = 64U; // Divisible by 32 for MXFP4_Block32
@@ -1021,9 +1063,10 @@ int main() {
   test_guardrails_and_early_cancellation();
   test_phase6_hisparse_host_kv_live_long_context_prefill_and_decode();
   test_phase6_snapshot_prefix_cache_hit_miss_and_mtp_rollback();
+  test_long_snapshot_frontier_and_missing_rollback();
   test_phase6_quant_draft_lm_head_live_proposals_and_zero_delta_kld();
   test_phase6_mall_64mib_residency_and_telemetry_bounds();
   test_mistral5_13_mtp_shortcut_pre_norm_ordering_bugfix();
-  std::cout << "test_nemochonk_loop: ALL 11 TESTS PASSED\n";
+  std::cout << "test_nemochonk_loop: ALL 12 TESTS PASSED\n";
   return 0;
 }

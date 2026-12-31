@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -314,6 +315,7 @@ def run_single_benchmark(
     http_error: Optional[str] = None
     stream_error: Optional[str] = None
     done = False
+    synthetic_response = False
     malformed_frames = 0
     response_models: set[str] = set()
     open_request = urllib.request.urlopen
@@ -328,7 +330,10 @@ def run_single_benchmark(
     try:
         with open_request(req, timeout=timeout_s) as resp:
             t_headers = time.perf_counter()
-            for raw_line in resp:
+            synthetic_response = str(resp.headers.get("X-Strata-Synthetic", "")).strip().lower() in {"true", "1"}
+            if synthetic_response:
+                stream_error = "server explicitly identified this as synthetic demo output, not model inference"
+            for raw_line in resp if not synthetic_response else ():
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line or line.startswith(":") or not line.startswith("data:"):
                     continue
@@ -348,6 +353,10 @@ def run_single_benchmark(
                 if not isinstance(ev, dict):
                     malformed_frames += 1
                     continue
+                if ev.get("synthetic") is True:
+                    synthetic_response = True
+                    stream_error = "server explicitly identified this as synthetic demo output, not model inference"
+                    break
                 if ev.get("error") is not None:
                     stream_error = "server emitted an SSE error"
                     break
@@ -420,6 +429,23 @@ def run_single_benchmark(
                        and completion_tokens > 0 and prompt_tokens > 0 and ttft_first_ms is not None)
     decode_tok_s = round_opt(safe_div(completion_tokens, decode_s), 2) if stream_complete else None
 
+    # Server counters measure model work and avoid HTTP framing/first chunk
+    # ambiguity. Keep reported and client-side estimates distinct.
+    def timing_rate(n_key, ms_key):
+        n, ms = timings.get(n_key), safe_float(timings.get(ms_key))
+        if not stream_complete or type(n) is not int or n <= 0 or ms is None or ms <= 0:
+            return None
+        return {"tokens": n, "ms": ms, "tok_s": round_opt(n * 1000 / ms, 2)}
+
+    server_prefill = timing_rate("prompt_n", "prompt_ms")
+    server_decode = timing_rate("predicted_n", "predicted_ms")
+    if server_prefill and server_prefill["tokens"] > prompt_tokens:
+        server_prefill = None
+    if server_decode and server_decode["tokens"] != completion_tokens:
+        # Draft evaluations, reused tokens or malformed telemetry are not a
+        # measured generated-token rate unless the counts agree with usage.
+        server_decode = None
+
     answer_text = parser.answer_text
     reasoning_text = parser.reasoning_text
     visible_answer_chars = len(answer_text.strip())
@@ -488,6 +514,7 @@ def run_single_benchmark(
         "parse_mode": parse_mode,
         "sse_events": sse_events,
         "stream_complete": stream_complete,
+        "synthetic_response": synthetic_response,
         "sse_done": done,
         "response_models": sorted(response_models),
         "ingress_headers_ms": ingress_headers_ms,
@@ -500,7 +527,12 @@ def run_single_benchmark(
         "cached_tokens": cached_tokens,
         "completion_tokens": completion_tokens,
         "reasoning_tokens": reasoning_tokens,
-        "decode_tok_s": decode_tok_s,
+        "decode_tok_s": decode_tok_s,  # client stream estimate (includes framing)
+        "server_prefill": server_prefill,
+        "server_decode": server_decode,
+        "end_to_end_tok_s": round_opt(safe_div(completion_tokens, t_end-t_submit), 2) if stream_complete else None,
+        "request_sha256": hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                                      ensure_ascii=False).encode("utf-8")).hexdigest(),
         "visible_answer_chars": visible_answer_chars,
         "reasoning_chars": reasoning_chars,
         "saw_think_open": parser.saw_think_open,
@@ -568,6 +600,9 @@ def aggregate_effort_runs(
         "all_ttft_first_token_ms": all_first_stats,
         "all_ttft_first_visible_answer_ms": all_visible_stats,
         "decode_tok_s": decode_stats,
+        "server_prefill_tok_s": summarize_series([(r.get("server_prefill") or {}).get("tok_s") for r in complete]),
+        "server_decode_tok_s": summarize_series([(r.get("server_decode") or {}).get("tok_s") for r in complete]),
+        "end_to_end_tok_s": summarize_series([r.get("end_to_end_tok_s") for r in complete]),
         "budget_exhausted_runs": exhausted_runs,
         "zero_ssd_violation_count": swap_violations,
         "vmstat_available_runs": vmstat_available_runs,
@@ -595,6 +630,8 @@ def run_benchmark_suite(
     api_key: Optional[str] = None,
     timeout_s: float = 600.0,
     isolate_effort_prefix: bool = True,
+    comparison_id: Optional[str] = None,
+    stop_on_invalid: bool = False,
     strict_live: bool = False,
     vmstat_path: Path = Path("/proc/vmstat"),
 ) -> Dict[str, Any]:
@@ -609,7 +646,8 @@ def run_benchmark_suite(
         effort_warnings = validate_effort_budget(effort, max_tokens)
         # Keep the prompt identical across runs within an effort so run 0 is cold and runs 1..N-1 are warm.
         if isolate_effort_prefix:
-            nonce = uuid.uuid4().hex[:12]
+            nonce = (hashlib.sha256(comparison_id.encode("utf-8")).hexdigest()[:12]
+                     if comparison_id is not None else uuid.uuid4().hex[:12])
             effort_prompt = f"[bench_effort={effort} nonce={nonce}]\n{prompt}"
         else:
             effort_prompt = prompt
@@ -634,8 +672,14 @@ def run_benchmark_suite(
                 strict_live=strict_live,
             )
             runs_data.append(res)
+            invalid = stop_on_invalid and (
+                not res["stream_complete"] or not res["vmstat"]["available"] or res["vmstat"]["zero_ssd_violation"])
+            if stop_on_invalid and invalid:
+                break
 
         effort_summaries.append(aggregate_effort_runs(effort, runs_data, effort_warnings))
+        if stop_on_invalid and invalid:
+            break
 
     total_swap_violations = sum(e["zero_ssd_violation_count"] for e in effort_summaries)
     total_exhausted = sum(e["budget_exhausted_runs"] for e in effort_summaries)
@@ -648,7 +692,8 @@ def run_benchmark_suite(
         "schema_version": "nemochonk_rx7800xt_bench_v1",
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "host_platform": platform.system(),
-        "target_hardware": "AMD Radeon RX 7800 XT (gfx1101, 16GB GDDR6, 0-SSD)",
+        "target_hardware": "RX 7800 XT (gfx1101, 16 GiB), optional RTX 3060 (sm_86, 12 GiB)",
+        "placement_evidence": "unverified (HTTP telemetry alone does not identify GPU use)",
         "model": model,
         "base_url": base_url,
         "config": {
@@ -660,6 +705,8 @@ def run_benchmark_suite(
             "min_p": min_p,
             "seed": seed,
             "isolate_effort_prefix": isolate_effort_prefix,
+            "comparison_id": comparison_id,
+            "stop_on_invalid": stop_on_invalid,
         },
         "overall": {
             "zero_ssd_passed": total_swap_violations == 0,
@@ -721,13 +768,23 @@ def render_markdown_summary(report: Dict[str, Any]) -> str:
             lines.append(f"- **[{sev}] `{code}`**: {msg}")
         lines.append("")
 
+    lines += ["## Server model work (when reported)", "",
+              "Model timings require matching usage; client wall rates include request, prefill and generation.",
+              "", "| Effort | Server Prefill Med (tok/s) | Server Decode Med (tok/s) | End-to-End Med (tok/s) |",
+              "|---|---:|---:|---:|"]
+    for e in report.get("efforts") or []:
+        rates = [_fmt((e.get(k) or {}).get("median")) for k in
+                 ("server_prefill_tok_s", "server_decode_tok_s", "end_to_end_tok_s")]
+        lines.append(f"| {e['effort']} | " + " | ".join(rates) + " |")
+    lines.append("")
+
     lines.append("## Effort Summary (First vs Repeat)")
     lines.append("")
     lines.append("Cache speedups require a reported first-run miss and matching repeat hits.")
     lines.append("")
     lines.append(
         "| Effort | Runs | First 1st-Tok (ms) | Repeat 1st-Tok Med (ms) | Cache 1st-Tok Ratio | "
-        "First Visible (ms) | Repeat Visible Med (ms) | Cache Visible Ratio | Decode Med (tok/s) | 0-SSD |"
+        "First Visible (ms) | Repeat Visible Med (ms) | Cache Visible Ratio | Client Decode Med (tok/s) | 0-SSD |"
     )
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
     for e in report.get("efforts") or []:
@@ -1358,7 +1415,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--base-url", default=DEFAULT_BASE_URL, help="OpenAI-compatible server base URL")
     ap.add_argument("--model", default=DEFAULT_MODEL, help="Model identifier")
-    ap.add_argument("--prompt", default=DEFAULT_PROMPT, help="User prompt text")
+    prompt = ap.add_mutually_exclusive_group()
+    prompt.add_argument("--prompt", default=DEFAULT_PROMPT, help="User prompt text")
+    prompt.add_argument("--prompt-file", type=Path, help="UTF-8 long-context prompt file (no truncation)")
+    ap.add_argument("--comparison-id", help="Stable per-effort prefix for matching A/B requests; restart/verify cache state")
+    ap.add_argument("--stop-on-invalid", action="store_true", help="Stop expensive sweeps at first invalid stream or missing/violated swap evidence")
     ap.add_argument("--system-prompt", default=None, help="Optional system prompt")
     ap.add_argument(
         "--effort",
@@ -1480,11 +1541,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         url = urllib.parse.urlsplit(args.base_url)
         if url.scheme != "http" or url.hostname not in {"127.0.0.1", "::1"} or url.username is not None:
             ap.error("--strict-live requires a numeric loopback HTTP URL (127.0.0.1 or ::1)")
+    if args.comparison_id is not None and args.no_effort_nonce:
+        ap.error("--comparison-id and --no-effort-nonce are incompatible")
+    if args.stop_on_invalid and not args.strict_live:
+        ap.error("--stop-on-invalid requires --strict-live so incomplete sweeps cannot pass")
+    try:
+        prompt_text = args.prompt_file.read_text(encoding="utf-8") if args.prompt_file else args.prompt
+    except (OSError, UnicodeError) as exc:
+        ap.error(f"could not read prompt file: {exc}")
     efforts = parse_efforts(args.effort)
     report = run_benchmark_suite(
         base_url=args.base_url,
         model=args.model,
-        prompt=args.prompt,
+        prompt=prompt_text,
         efforts=efforts,
         runs_per_effort=args.runs,
         max_tokens=args.max_tokens,
@@ -1497,6 +1566,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         strict_live=args.strict_live,
         timeout_s=args.timeout,
         isolate_effort_prefix=not args.no_effort_nonce,
+        comparison_id=args.comparison_id,
+        stop_on_invalid=args.stop_on_invalid,
         vmstat_path=args.vmstat_path,
     )
 

@@ -197,7 +197,7 @@ __device__ __forceinline__ bool prefill_find_next_valid_kv(
     uint32_t s_step,
     uint32_t effective_k,
     uint32_t t_all,
-    uint32_t q_pos,
+    uint64_t q_pos,
     uint32_t causal,
     uint32_t& out_k_pos) noexcept {
   while (s_cursor < effective_k) {
@@ -277,18 +277,20 @@ void dsa_sparse_mqa_prefill_w32(
 
   const uint32_t effective_k = (topk < kPrefillDsaTopK) ? topk : kPrefillDsaTopK;
   const uint64_t idx_row_base = static_cast<uint64_t>(tok) * topk;
-  const uint32_t q_pos = q_offset + tok;
+  const uint64_t q_pos = static_cast<uint64_t>(q_offset) + tok;
 
   const float sm_scale_log2 = sm_scale * ::strata::gfx1101::ext_wave5::kRcpLn2;
   float m_running = -FLT_MAX;
   float l_running = 0.0f;
 
+  bool merge_log2 = false;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
   const bool use_vec128_dbuf =
       (elems_per_lane == kMaxElemsPerLane) &&
       ((kv_stride & 3u) == 0u) &&
       ((reinterpret_cast<uintptr_t>(k_cache) & 15u) == 0u) &&
       ((reinterpret_cast<uintptr_t>(v_cache) & 15u) == 0u);
+  merge_log2 = use_vec128_dbuf;
   if (use_vec128_dbuf) {
     uint32_t s_cursor = wave_id;
     uint32_t cur_k_pos = 0u;
@@ -440,7 +442,9 @@ void dsa_sparse_mqa_prefill_w32(
     for (uint32_t w = 0u; w < kPrefillWavesPerBlock; ++w) {
       const float lw = s_l[w];
       if (lw > 0.0f) {
-        const float scale_w = prefill_rdna3_exp2_f32(s_m[w] - m_global);
+        // The vector path saves maxima in log2 units, the scalar path in natural logits.
+        const float scale_w = merge_log2 ? prefill_rdna3_exp2_f32(s_m[w] - m_global)
+                                         : prefill_rdna3_exp_f32(s_m[w] - m_global);
         l_global = fmaf(lw, scale_w, l_global);
 #pragma unroll
         for (uint32_t j = 0u; j < kMaxElemsPerLane; ++j) {
@@ -516,7 +520,7 @@ void dsa_sparse_mqa_prefill_mtp_fast_w32(
 
   const uint32_t effective_k = (topk < kPrefillDsaTopK) ? topk : kPrefillDsaTopK;
   const uint64_t idx_row_base = static_cast<uint64_t>(tok) * topk;
-  const uint32_t q_pos = q_offset + tok;
+  const uint64_t q_pos = static_cast<uint64_t>(q_offset) + tok;
 
   const float sm_scale_log2 = sm_scale * ::strata::gfx1101::ext_wave5::kRcpLn2;
   float m_running = -FLT_MAX;
@@ -1285,7 +1289,7 @@ inline DsaSparseMqaPrefillStats dsa_sparse_mqa_prefill_w32_host(
     std::vector<float> acc(head_dim, 0.0f);
 
     for (uint32_t tok = 0u; tok < num_q_tokens; ++tok) {
-      const uint32_t q_pos = q_offset + tok;
+      const uint64_t q_pos = static_cast<uint64_t>(q_offset) + tok;
       const int32_t* idx_row = k_idx + static_cast<size_t>(tok) * topk;
 
       for (uint32_t h = 0u; h < num_heads; ++h) {
@@ -1343,7 +1347,7 @@ inline DsaSparseMqaPrefillStats dsa_sparse_mqa_prefill_w32_host(
   float wave_l[kPrefillWavesPerBlock];
 
   for (uint32_t tok = 0u; tok < num_q_tokens; ++tok) {
-    const uint32_t q_pos = q_offset + tok;
+    const uint64_t q_pos = static_cast<uint64_t>(q_offset) + tok;
     const int32_t* idx_row = k_idx + static_cast<size_t>(tok) * topk;
 
     for (uint32_t h = 0u; h < num_heads; ++h) {
@@ -1451,7 +1455,7 @@ inline DsaIndexerTiledStats dsa_indexer_scores_tiled_w32_host(
 
   const uint32_t q_tile_cap = compute_bounded_indexer_q_tile(t_all);
   const uint32_t q_tile_rows = std::min(q_tile_cap, num_q_tokens);
-  const uint32_t num_kv_tiles = (t_all + kIndexerKvTile - 1u) / kIndexerKvTile;
+  const uint32_t num_kv_tiles = 1u + (t_all - 1u) / kIndexerKvTile;
 
   stats.q_tile_size = q_tile_cap;
   stats.kv_tile_size = kIndexerKvTile;
@@ -1465,16 +1469,15 @@ inline DsaIndexerTiledStats dsa_indexer_scores_tiled_w32_host(
 
   for (uint32_t q_start = 0u; q_start < num_q_tokens; q_start += q_tile_cap) {
     const uint32_t q_len = std::min(q_tile_cap, num_q_tokens - q_start);
-    const uint32_t max_q_pos_in_tile = q_offset + q_start + q_len - 1u;
+    const uint64_t max_q_pos_in_tile = static_cast<uint64_t>(q_offset) + q_start + q_len - 1u;
 
-    std::fill_n(tile_scores.begin(),
-                static_cast<size_t>(q_len) * t_all,
-                -std::numeric_limits<float>::max());
+    // Every score in the causal prefix (or the full row if noncausal) is
+    // overwritten below. Selection never reads the rest, including tile tails.
 
     for (uint32_t kv_tile = 0u; kv_tile < num_kv_tiles; ++kv_tile) {
       ++stats.total_tile_pairs;
       const uint32_t k_start = kv_tile * kIndexerKvTile;
-      const uint32_t k_end = std::min(k_start + kIndexerKvTile, t_all);
+      const uint32_t k_end = k_start + std::min(kIndexerKvTile, t_all - k_start);
 
       // Early causal tile-skip: entire KV tile lies strictly after max_q_pos_in_tile.
       if (causal && k_start > max_q_pos_in_tile) {
@@ -1488,12 +1491,12 @@ inline DsaIndexerTiledStats dsa_indexer_scores_tiled_w32_host(
 
       for (uint32_t q_local = 0u; q_local < q_len; ++q_local) {
         const uint32_t q_tok = q_start + q_local;
-        const uint32_t q_pos = q_offset + q_tok;
+        const uint64_t q_pos = static_cast<uint64_t>(q_offset) + q_tok;
         if (causal && k_start > q_pos) {
           continue;
         }
         const uint32_t valid_k_end =
-            causal ? std::min(k_end, q_pos + 1u) : k_end;
+            causal ? static_cast<uint32_t>(std::min<uint64_t>(k_end, q_pos + 1u)) : k_end;
         const size_t q_tok_base =
             static_cast<size_t>(q_tok) * num_idx_heads * idx_head_dim;
         float* score_row = tile_scores.data() + static_cast<size_t>(q_local) * t_all;
@@ -1529,8 +1532,8 @@ inline DsaIndexerTiledStats dsa_indexer_scores_tiled_w32_host(
     // Extract deterministic top-k per query in this tile.
     for (uint32_t q_local = 0u; q_local < q_len; ++q_local) {
       const uint32_t q_tok = q_start + q_local;
-      const uint32_t q_pos = q_offset + q_tok;
-      const uint32_t avail = causal ? std::min(t_all, q_pos + 1u) : t_all;
+      const uint64_t q_pos = static_cast<uint64_t>(q_offset) + q_tok;
+      const uint32_t avail = causal ? static_cast<uint32_t>(std::min<uint64_t>(t_all, q_pos + 1u)) : t_all;
       const uint32_t take = std::min(topk, avail);
       const float* score_row = tile_scores.data() + static_cast<size_t>(q_local) * t_all;
 
@@ -1539,9 +1542,12 @@ inline DsaIndexerTiledStats dsa_indexer_scores_tiled_w32_host(
       }
 
       auto cmp = [score_row](uint32_t a, uint32_t b) {
-        if (score_row[a] != score_row[b]) {
-          return score_row[a] > score_row[b];
-        }
+        const float lhs = score_row[a], rhs = score_row[b];
+        // Keep the comparator total even if a malformed input yields NaN.
+        // Non-NaNs rank before NaNs; equal scores retain token-index order.
+        if (std::isnan(lhs) != std::isnan(rhs)) return !std::isnan(lhs);
+        if (lhs > rhs) return true;
+        if (lhs < rhs) return false;
         return a < b;
       };
 

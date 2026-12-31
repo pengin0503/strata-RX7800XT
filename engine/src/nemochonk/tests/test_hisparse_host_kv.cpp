@@ -533,7 +533,32 @@ void test_kv_resident_and_grow_plan() {
 
 } // namespace
 
+static void test_large_gather_slot_identity() {
+  using namespace strata::nemochonk;
+  HiSparsePoolConfig cfg{};
+  cfg.gpu_hot_cache_rows=4096; cfg.local_window_tokens=2048; cfg.allocate_backing_storage=false;
+  HiSparseHostKvPool pool(cfg);
+  assert(pool.is_valid() && pool.append_bulk_rows(131072));
+  uint32_t rng=33U;
+  auto next=[&]{rng^=rng<<13; rng^=rng>>17; rng^=rng<<5; return rng;};
+  // Same RNG history as the original LRU reference experiment, including
+  // the 1M score samples; checksum covers actual slot, token and hit flag.
+  for (uint32_t i=0;i<1048576;++i) (void)next();
+  uint64_t checksum=0;
+  std::vector<uint32_t> ids(2048);
+  for (int i=0;i<500;++i) {
+    for(auto& x:ids)x=next()%131072U;
+    const auto plan=pool.attend_paged_hisparse(ids,true);
+    assert(plan.valid);
+    for(const auto& e:plan.entries)
+      checksum=checksum*31U+e.gpu_hot_slot+e.global_token_idx+e.is_gpu_hit;
+  }
+  assert(checksum==14029769796102323924ULL);
+  std::puts("[PASS] 500 large gather exact original LRU slot/hit identities");
+}
+
 int main() {
+  test_large_gather_slot_identity();
   {
     HiSparsePoolConfig c{}; c.num_sparse_layers = 1; c.gpu_hot_cache_rows = 4;
     c.top_k = 2; c.local_window_tokens = 2; c.sparse_block_tokens = 4; c.indexer_page_tokens = 2;

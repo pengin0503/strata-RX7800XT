@@ -817,7 +817,7 @@ class ConsolidatedSafetensorsReader {
       return false;
     }
 
-    std::set<std::string> unique_shard_names;
+    std::set<std::string_view> unique_shard_names;
     for (const auto& [tensor_name, shard_name] : parsed_index.weight_map) {
       if (tensor_name.empty()) {
         if (err) *err = "weight_map contains empty tensor name";
@@ -832,12 +832,12 @@ class ConsolidatedSafetensorsReader {
 
     std::unordered_map<std::string, SafetensorsShardReader> opened_shards;
     opened_shards.reserve(unique_shard_names.size());
-    for (const std::string& shard_name : unique_shard_names) {
+    for (std::string_view shard_name : unique_shard_names) {
       SafetensorsShardReader shard;
-      if (!shard.open(base + shard_name, err, max_header_bytes, codec_reg)) {
+      if (!shard.open(base + std::string(shard_name), err, max_header_bytes, codec_reg)) {
         return false;
       }
-      opened_shards.emplace(shard_name, std::move(shard));
+      opened_shards.emplace(std::string(shard_name), std::move(shard));
     }
 
     // Resolve every indexed tensor once against the immutable open shard

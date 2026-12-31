@@ -804,6 +804,147 @@ void test_custom_future_quant_codec() {
               static_cast<double>(max_err));
 }
 
+void test_router_and_intrusive_lru_reference_parity() {
+  Rng rng{0xE6213A01U};
+  for (uint32_t count : {10U,16U,512U,1025U,65536U}) {
+    std::vector<float> logits(count), bias(count), sig(count), score(count);
+    std::vector<uint16_t> idx(count);
+    for(uint32_t trial=0;trial<(count>4096U?4U:200U);++trial) {
+      for(uint32_t i=0;i<count;++i) {
+        logits[i]=trial%7U==0U ? 0.0f : rng.uniform(-100.0f,100.0f);
+        bias[i]=trial%3U==0U ? 0.0f : rng.uniform(-1.0f,1.0f);
+        if(i%113U==0U) logits[i]=std::numeric_limits<float>::quiet_NaN();
+        if(i%307U==0U) bias[i]=std::numeric_limits<float>::infinity();
+        const float x=std::isfinite(logits[i])?logits[i]:-80.0f;
+        sig[i]=x>=0.0f?1.0f/(1.0f+std::exp(-x)):std::exp(x)/(1.0f+std::exp(x));
+        score[i]=sig[i]+(std::isfinite(bias[i])?bias[i]:0.0f);
+        idx[i]=static_cast<uint16_t>(i);
+      }
+      const auto cmp=[&](uint16_t a,uint16_t b){return score[a]!=score[b]?score[a]>score[b]:a<b;};
+      std::partial_sort(idx.begin(),idx.begin()+kMoeTopK,idx.end(),cmp);
+      float sum=0.0f;
+      for(uint32_t k=0;k<kMoeTopK;++k) sum+=sig[idx[k]];
+      const float inv=sum>1e-12f?kMoeRoutedScale/sum:0.0f;
+      const auto got=route_512_top10_normalized_sigmoid(logits.data(),bias.data(),count);
+      for(uint32_t k=0;k<kMoeTopK;++k) {
+        CHECK(got[k].expert_id==idx[k]);
+        CHECK(std::bit_cast<uint32_t>(got[k].weight)==std::bit_cast<uint32_t>(sig[idx[k]]*inv));
+      }
+    }
+  }
+  // Exact slow reference for the ordinary LRU tier. Include capacity 0,
+  // single resident, full cache, threshold and promotion-disabled cases.
+  for(uint32_t cap:{0U,1U,4U,32U,512U}) {
+    ZeroSsdExpertTierCache actual(cap);
+    std::array<uint64_t,512> last{};
+    std::array<uint32_t,512> hits{};
+    std::array<bool,512> hot{};
+    uint32_t live=0; uint64_t rh=0,vh=0;
+    for(uint64_t t=1;t<=12000;++t) {
+      const uint16_t id=static_cast<uint16_t>(rng.next_u32()%512U);
+      const uint32_t threshold=1U+rng.next_u32()%4U;
+      const bool allow=(rng.next_u32()%5U)!=0U;
+      last[id]=t; ++hits[id];
+      const bool hit=hot[id];
+      if(hit) ++vh; else {
+        ++rh;
+        if(allow&&cap&&hits[id]>=threshold) {
+          if(live>=cap) {
+            uint16_t victim=0;uint64_t oldest=UINT64_MAX;
+            for(uint16_t i=0;i<512U;++i) if(hot[i]&&last[i]<oldest){victim=i;oldest=last[i];}
+            hot[victim]=false; --live;
+          }
+          hot[id]=true;++live;
+        }
+      }
+      CHECK(actual.access(id,threshold,allow)==hit);
+      CHECK(actual.hot_count()==live);
+      if(t%64U==0U) for(uint16_t i=0;i<512U;++i)
+        CHECK((actual.tier_of(i)==ExpertResidencyTier::VramHot)==hot[i]);
+    }
+    CHECK(actual.ram_hits()==rh&&actual.vram_hits()==vh&&actual.verify_zero_ssd_conservation());
+  }
+  std::printf("[PASS] test_router_and_intrusive_lru_reference_parity\n");
+}
+
+void test_dsa_lazy_capacity_and_causal_overwrite() {
+  const auto dims = NemoChonkModelDims::compact_synthetic(1U << 16, 16U);
+  Synthetic72LayerModel model(dims, 0xFEEDU);
+  NemoChonkBackendOpts opts{};
+  opts.max_context_tokens=1U << 16;
+  CpuNemoChonkBackend a, b;
+  CHECK(a.init(dims,opts));
+  CHECK(b.init(dims,opts));
+  // No context-sized allocation before even one DSA token is written.
+  CHECK(a.stats().dsa_kv_allocated_bytes==0U);
+  std::vector<float> x(dims.dim,0.2f),y(dims.dim),ref(dims.dim);
+  auto w=model.dsa_layers[0].view();
+  const auto full=w;
+  w.w_idx_q=nullptr; // selection is all positions until top-k is exceeded
+  CHECK(a.dsa_sparse_mqa_step(0,0,x.data(),w,y.data()));
+  CHECK(b.dsa_sparse_mqa_step(0,0,x.data(),full,ref.data()));
+  CHECK(std::memcmp(y.data(),ref.data(),y.size()*sizeof(float))==0);
+  CHECK(a.stats().dsa_kv_allocated_bytes < 64*1024U);
+  const auto before=a.stats().dsa_kv_allocated_bytes;
+  CHECK(!a.dsa_sparse_mqa_step(0,9,x.data(),w,y.data())); // actual causal gap
+  CHECK(a.stats().dsa_kv_allocated_bytes==before);
+  for(uint32_t pos=1;pos<20;++pos) {
+    x[0]=float(pos)*0.012f;
+    CHECK(a.dsa_sparse_mqa_step(0,pos,x.data(),full,y.data()));
+    CHECK(b.dsa_sparse_mqa_step(0,pos,x.data(),full,ref.data()));
+    CHECK(std::memcmp(y.data(),ref.data(),y.size()*sizeof(float))==0);
+  }
+  // Restore to a fresh stack must grow only to the materialized prefix.
+  NemoChonkStateSnapshot snap;
+  CHECK(a.snapshot_state(snap));
+  CpuNemoChonkBackend c;
+  CHECK(c.init(dims,opts)&&c.restore_state(snap));
+  CHECK(c.stats().dsa_kv_allocated_bytes < 64*1024U);
+  x[0]=0.4f;
+  DsaStepDiagnostics diag{};
+  CHECK(a.dsa_sparse_mqa_step(0,2,x.data(),w,y.data(),&diag));
+  CHECK(diag.seq_len==3U && diag.selected_count==3U);
+  CHECK(std::all_of(diag.selected_positions.begin(),diag.selected_positions.end(),
+    [](uint32_t p){return p<3;}));
+  CHECK(a.snapshot_state(snap));
+  CHECK(snap.dsa_layer_seq_lens[0]==3U);
+  a.reset_state();
+  CHECK(a.current_seq_len()==0U);
+  CHECK(a.dsa_sparse_mqa_step(0,0,x.data(),w,y.data()));
+  CpuNemoChonkBackend fresh;
+  CHECK(fresh.init(dims,opts)&&fresh.dsa_sparse_mqa_step(0,0,x.data(),full,ref.data()));
+  CHECK(std::memcmp(y.data(),ref.data(),y.size()*sizeof(float))==0);
+  // FP32 reference does not allocate an unused quantized cache and
+  // reports the actual stored representation.
+  opts.fp8_dsa_kv=false;
+  CHECK(fresh.init(dims,opts));
+  CHECK(fresh.stats().dsa_kv_allocated_bytes==0U);
+  CHECK(fresh.dsa_sparse_mqa_step(0,0,x.data(),full,ref.data()));
+  CHECK(fresh.stats().dsa_kv_allocated_bytes >=
+    uint64_t(dims.dsa_page_size_tokens)*(2*dims.dsa_head_dim+dims.dsa_indexer_head_dim)*sizeof(float));
+  CHECK(fresh.stats().dsa_kv_allocated_bytes < 64*1024U);
+  std::printf("[PASS] test_dsa_lazy_capacity_and_causal_overwrite\n");
+}
+
+void test_small_valid_moe_geometry() {
+  auto dims=NemoChonkModelDims::compact_synthetic(16U,4U);
+  dims.moe_top_k=2U;
+  Synthetic72LayerModel model(dims,0xACEDU);
+  CpuNemoChonkBackend backend;
+  NemoChonkBackendOpts opts{};
+  opts.max_context_tokens=16;
+  CHECK(backend.init(dims,opts));
+  std::vector<float> x(dims.dim,0.2f),y(dims.dim);
+  MoeStepWeights w=model.moe_layers[0].view(nullptr);
+  MoeStepDiagnostics diag{};
+  CHECK(backend.moe_512_top10_step(0,x.data(),w,y.data(),&diag));
+  CHECK(diag.num_picks==2U);
+  CHECK(diag.picks[0].expert_id!=diag.picks[1].expert_id);
+  CHECK(diag.picks[0].weight>0&&diag.picks[1].weight>0);
+  CHECK(std::fabs(diag.picks[0].weight+diag.picks[1].weight-w.routed_scale)<1e-5f);
+  std::printf("[PASS] test_small_valid_moe_geometry\n");
+}
+
 } // namespace
 
 int main() {
@@ -811,6 +952,9 @@ int main() {
   test_full_72_sublayer_forward_pass();
   test_mtp_snapshot_rollback_exactness();
   test_custom_future_quant_codec();
+  test_router_and_intrusive_lru_reference_parity();
+  test_dsa_lazy_capacity_and_causal_overwrite();
+  test_small_valid_moe_geometry();
   std::printf("ALL CPU BACKEND TESTS PASSED\n");
   return (strata::nemochonk::test_util::g_failures == 0) ? 0 : 1;
 }

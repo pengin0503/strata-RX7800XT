@@ -12,6 +12,8 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace strata::nemochonk {
@@ -73,6 +75,10 @@ inline std::string neutralize_v15_control_tags(std::string_view sv) {
   out.reserve(sv.size());
   size_t i = 0U;
   while (i < sv.size()) {
+    const size_t next = sv.find_first_of("[<", i);
+    if (next == std::string_view::npos) { out.append(sv.substr(i)); break; }
+    out.append(sv.substr(i, next-i));
+    i=next;
     size_t matched = 0U;
     for (const std::string_view tag : kControlTags) {
       if (i + tag.size() <= sv.size() && sv.compare(i, tag.size(), tag) == 0) {
@@ -209,7 +215,7 @@ class Mistral5V15Template {
     };
 
     bool first_user = true;
-    std::vector<V15ToolCall> pending_calls;
+    std::vector<const V15ToolCall*> pending_calls;
     std::vector<const V15Message*> pending_results;
     ContentState ns_state{};
 
@@ -285,12 +291,12 @@ class Mistral5V15Template {
         }
         if (!append_content(message, ns_state, res.prompt, res.error)) return fail();
         if (is_first) pending_calls.clear();
-        pending_calls.insert(pending_calls.end(), message.tool_calls.begin(), message.tool_calls.end());
+        for (const auto& call : message.tool_calls) pending_calls.push_back(&call);
         if (is_last) {
-          for (const auto& call : pending_calls) {
-            const std::string_view args_trimmed = m5_detail::trim_ascii_ws(call.arguments_json);
+          for (const auto* call : pending_calls) {
+            const std::string_view args_trimmed = m5_detail::trim_ascii_ws(call->arguments_json);
             res.prompt += kV15TagToolCalls;
-            res.prompt += v15_detail::neutralize_v15_control_tags(call.name);
+            res.prompt += v15_detail::neutralize_v15_control_tags(call->name);
             res.prompt += kV15TagArgs;
             res.prompt += args_trimmed.empty()
                               ? std::string("{}")
@@ -301,13 +307,11 @@ class Mistral5V15Template {
       } else if (message.role == "tool") {
         pending_results.push_back(&message);
         if (is_last) {
-          std::vector<std::string_view> call_ids;
-          call_ids.reserve(pending_calls.size());
-          for (const auto& call : pending_calls) {
-            if (!call.id.empty() &&
-                std::find(call_ids.begin(), call_ids.end(), std::string_view(call.id)) == call_ids.end()) {
-              call_ids.emplace_back(call.id);
-            }
+          std::unordered_map<std::string_view, std::vector<size_t>> results;
+          if (!pending_calls.empty()) {
+            results.reserve(pending_results.size());
+            for (size_t i=0; i<pending_results.size(); ++i)
+              results[pending_results[i]->tool_call_id].push_back(i);
           }
 
           auto emit_result = [&](const V15Message* result_msg) -> bool {
@@ -319,13 +323,15 @@ class Mistral5V15Template {
           };
 
           std::vector<bool> emitted(pending_results.size(), false);
-          for (const std::string_view id : call_ids) {
-            for (size_t ri = 0; ri < pending_results.size(); ++ri) {
-              if (!emitted[ri] && pending_results[ri]->tool_call_id == id) {
-                if (!emit_result(pending_results[ri])) return fail();
-                emitted[ri] = true;
-              }
+          for (const auto* call : pending_calls) {
+            if (call->id.empty()) continue;
+            const auto it = results.find(call->id);
+            if (it == results.end()) continue;
+            for (size_t ri : it->second) {
+              if (!emit_result(pending_results[ri])) return fail();
+              emitted[ri] = true;
             }
+            results.erase(it);
           }
           for (size_t ri = 0; ri < pending_results.size(); ++ri) {
             if (!emitted[ri] && !emit_result(pending_results[ri])) return fail();

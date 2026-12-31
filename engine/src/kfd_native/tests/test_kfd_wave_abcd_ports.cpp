@@ -1445,6 +1445,27 @@ void test_wave2_sdma_double_buffer_ring() {
 
 // 12. Wave 2 — Shared-Row Attention LDS (27,904 B <= 32 KiB) & 16.25 MiB scratch alignment
 void test_wave2_shared_row_attn_lds_and_scratch() {
+    const SharedRowGeometry geometry{32,2,128,SharedRowPrecision::F32QF16KV,SharedRowGate::Sigmoid};
+    SharedRowAttnSplitArgs a{};
+    a.q=1;a.k_cache_f16=2;a.v_cache_f16=3;a.part_o=4;a.part_m=5;a.part_l=6;
+    SharedRowAttnCombineArgs b{};
+    b.gate=7;b.part_o=4;b.part_m=5;b.part_l=6;b.out_f32=8;
+    for(int m:{1,8,16}) for(int ns:{16,64}){
+        a.m=b.m=m;a.num_splits=b.num_splits=ns;
+        const auto plan=shared_row_attention_plan(geometry,a,b);
+        KFD_CHECK(plan && plan->gx==8 && plan->gy==1 && plan->gz==uint32_t(ns) &&
+                  plan->combine_x==32 && plan->combine_y==uint32_t(m));
+    }
+    b.num_splits=32; KFD_CHECK(!shared_row_attention_plan(geometry,a,b));b.num_splits=a.num_splits;
+    b.part_m=9; KFD_CHECK(!shared_row_attention_plan(geometry,a,b));b.part_m=a.part_m;
+    b.m=1; KFD_CHECK(!shared_row_attention_plan(geometry,a,b));b.m=a.m;
+    auto wrong=geometry;wrong.kv_heads=4;KFD_CHECK(!shared_row_attention_plan(wrong,a,b));
+    wrong=geometry;wrong.gate=SharedRowGate::None;KFD_CHECK(!shared_row_attention_plan(wrong,a,b));
+    wrong=geometry;wrong.precision=SharedRowPrecision::Other;KFD_CHECK(!shared_row_attention_plan(wrong,a,b));
+    a.is_tree=1; KFD_CHECK(!shared_row_attention_plan(geometry,a,b));
+    a.tree_k_f16=10;a.tree_v_f16=11;a.depth=12;a.masks=13;
+    KFD_CHECK(shared_row_attention_plan(geometry,a,b));
+
     static_assert(shared_row_scratch_bytes(true, 2048, 4096, false).total == 16640 * 1024);
     static_assert(shared_row_scratch_bytes(true, 2048, 2048, false).total == 4160 * 1024);
     static_assert(shared_row_scratch_bytes(true, 2048, 262144, true).total == 4160 * 1024);
@@ -1779,6 +1800,29 @@ void test_hetero_2gpu_ffn_split_and_sync() {
     // New intermediate widths reuse the calibrated share, not the absolute block count.
     const auto p_small = HeteroSplitPlan::compute(4096, 0u, false, 256ull << 20, 512ull << 20, kAmdCap, kNvFree, true);
     KFD_CHECK(p_small.enabled && p_small.split_blocks == 5u && p_small.I_amd == 2816 && p_small.I_nv == 1280);
+
+    // Actual CUDA batch and width govern scratch and traffic. Verify returns
+    // FP16 but AR returns FP32; each layer mirrors INT8 plus FP32 scales.
+    constexpr HeteroExecutionShape sample{4096, 52, 64};
+    static_assert(sample.relay_bytes(1, false) == 52ull * (4608ull + 16384));
+    static_assert(sample.relay_bytes(16, true) == 52ull * 16 * (4608ull + 8192));
+    static_assert(sample.cuda_scratch_bytes(6656) ==
+                  64ull * (2 * (4608 + 8192 + 16384 + 8192) +
+                           6656 + 6656 / 8 + 2*6656 + 8*6656));
+    static_assert(sample.cuda_host_bytes() == (8ull<<20) + 64ull * 2 * (4608+8192+16384+8192));
+    static_assert(sample.lm_host_bytes(70720, 3360) == 32ull * (8192 + 8) + 4096ull * 3360);
+    static_assert(sample.lm_device_extra_bytes(70720, 3360) ==
+                  sample.lm_host_bytes(70720, 3360) + 32ull*(70720/32)*8);
+    KFD_CHECK(sample.cuda_reserve(6656) >= (384ull << 20));
+    KFD_CHECK(HeteroSplitPlan::compute(19968, 0, false, kFfnBytes, 0, kAmdCap,
+                                     kNvFree, true, sample).split_blocks == 26);
+    // Asymmetric new geometry: actual scratch can exceed the legacy fixed margin.
+    constexpr HeteroExecutionShape giant{1048576, 32, 64};
+    const auto oversized = HeteroSplitPlan::compute(8192, 4, false, 32ull << 20,
+        0, kAmdCap, 900ull << 20, true, giant);
+    KFD_CHECK(!oversized.enabled);
+    // For a new AR shape, a low-weight matrix cannot amortize relay cost.
+    KFD_CHECK(sample.decode_seed(16, 16ull << 20) < sample.decode_seed(16, 4096ull << 20));
 
     // A fixed split is not permission to oversubscribe an optional head screen.
     constexpr uint64_t mib = 1ull << 20;

@@ -5,6 +5,7 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/iq_format_contract.hpp"
 #include "strata/prefill/swift_embedding.hpp"
 #if !defined(__HIP_PLATFORM_AMD__)
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
@@ -54,6 +55,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "iq_kernels requires Wave32 on RX 7
 #include <map>
 #include <mutex>
 #include <tuple>
+#include <stdexcept>
 #include <type_traits>
 
 namespace strata::kernels {
@@ -113,40 +115,8 @@ bool iq_old_kernels() { return g_old_kernels; }
 
 bool iq_supported(int t) noexcept { return is_iq(t); }
 // BF16 and Q6_K: embedding only (dq_dispatch has them; no expert or prompt-path kernels take them)
-bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 30 || t == 14; }
-
-size_t iq_row_bytes(int t, int64_t n) noexcept {
-    switch (t) {
-        case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
-        case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
-        case 18: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
-        case 20: return (size_t) (n / 32) * sizeof(block_iq4_nl);
-        case 21: return (size_t) (n / 256) * sizeof(block_iq3_s);
-        case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
-        case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
-        case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
-        case 10: return (size_t) (n / 256) * sizeof(block_q2_K);
-        case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
-        case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
-        case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
-        case 13: return (size_t) (n / 256) * sizeof(block_q5_K);
-        case 14: return (size_t) (n / 256) * sizeof(block_q6_K);
-        case 7: return (size_t) (n / 32) * sizeof(block_q5_1);
-        case 6: return (size_t) (n / 32) * sizeof(block_q5_0);
-        case 2: return (size_t) (n / 32) * sizeof(block_q4_0);
-        case 3: return (size_t) (n / 32) * sizeof(block_q4_1);
-        case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
-        case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
-        case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
-        case 144: return (size_t) (n / 128) * sizeof(block_tq2_t);   // APR trellis types
-        case 145: return (size_t) (n / 128) * sizeof(block_tqk6);
-        case 146: return (size_t) (n / 128) * sizeof(block_tqk7);
-        case 147: return (size_t) (n / 128) * sizeof(block_tqp5);
-        case 148: return (size_t) (n / 128) * sizeof(block_tqp6);
-        case 149: return (size_t) (n / 128) * sizeof(block_tqp7);
-        default: return 0;
-    }
-}
+bool embed_type_supported(int t) noexcept { return iq_contract::roles(t).embed; }
+size_t iq_row_bytes(int t, int64_t n) noexcept { return iq_contract::row_bytes(t,n); }
 
 void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
     if (n_rows <= 0 || n_cols <= 0 || (n_cols % 32) != 0 || !x || !y) return;
@@ -157,6 +127,9 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
 
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     const size_t rb = iq_row_bytes(t, n_in);
+    if (!rb || n_in % 32 || n_out<=0 || n_out>INT_MAX-3 || ncols<=0 || !w || !x_q8_1 || !y) {
+        std::fprintf(stderr, "iq_mmvq: invalid matrix/activation geometry\n"); std::exit(1);
+    }
     cudaStream_t s = (cudaStream_t) stream;
     const auto* W = (const uint8_t*) w;
     const auto* X = (const block_q8_1*) x_q8_1;
@@ -170,7 +143,7 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
 }
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
-    if (n <= 0 || n % 256 != 0 || !src || !dst || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
+    if (!iq_contract::flat_grid(n,2) || !src || !dst || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
     check("iq_dequant_f16");
 }
@@ -195,7 +168,7 @@ int ty, const uint8_t* __restrict__ table, size_t row_bytes,
 void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
                    float* out, void* stream) {
     if (n_tok <= 0) return;
-    if (n_embd <= 0 || n_embd % 256 != 0 || n_tok > 65535 || !table || !tokens || !out || !embed_type_supported(t)) { std::fprintf(stderr, "iq_embed_rows: bad arguments\n"); std::exit(1); }
+    if (!iq_contract::flat_grid(n_embd,4) || n_tok > 65535 || row_bytes < iq_row_bytes(t,n_embd) || !table || !tokens || !out || !embed_type_supported(t)) { std::fprintf(stderr, "iq_embed_rows: bad arguments\n"); std::exit(1); }
     embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) n_tok), 32, 0, (cudaStream_t) stream>>>(
         t, (const uint8_t*) table, row_bytes, tokens, n_embd, out);
     check("iq_embed_rows");
@@ -269,7 +242,7 @@ void iq_embed_swift_residual(int t, const void* table, size_t row_bytes, const i
 #endif
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
-    if (n <= 0 || n % 256 != 0 || !src || !dst || !embed_type_supported(t)) { std::fprintf(stderr, "iq_dequant_f32: bad arguments\n"); std::exit(1); }
+    if (!iq_contract::flat_grid(n,4) || !src || !dst || !embed_type_supported(t)) { std::fprintf(stderr, "iq_dequant_f32: bad arguments\n"); std::exit(1); }
     dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst, nullptr);
     check("iq_dequant_f32");
 }
@@ -277,7 +250,7 @@ void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream)
 void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
                        const float* tail) {
     // checked like the other entry points: an unknown type used to leave `dst` unwritten, a wrong prompt and no error
-    if (n_ff <= 0 || n_embd <= 0 || n_embd % 256 != 0 || !gate || !up || !dst || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); std::exit(1); }
+    if (n_ff <= 0 || !iq_contract::flat_grid(n_embd,2) || n_embd/256 > INT_MAX/n_ff || !gate || !up || !dst || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); std::exit(1); }
     const int64_t per_row = n_embd / 256;
     dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
                                                                                            (__half*) dst, tail);
@@ -366,29 +339,17 @@ const float* hadamard_device_signs(const float* host, int width) {
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
-    const int qg = gu_qk(gu_type), qd = d_qk(d_type);
-    // a type without row bytes would make every row (and the up/down offsets) 0: refused, not run wrong
-    return n_embd > 0 && n_ff > 0 && qg > 0 && qd > 0 && iq_row_bytes(gu_type, n_embd) > 0 && iq_row_bytes(d_type, n_ff) > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0 &&
-           n_embd % 256 == 0 && (n_ff * n_embd) % 256 == 0;
+    return iq_contract::blob(gu_type,d_type,n_embd,n_ff).bytes != 0;
 }
 
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
+    const auto blob=iq_contract::blob(gu_type,d_type,n_embd,n_ff);
+    if (!blob.bytes) throw std::invalid_argument("unsupported native expert pair or overflowing blob geometry");
     NativeExpertLayout L;
-    L.gu_type = gu_type;
-    L.d_type = d_type;
-    L.n_embd = n_embd;
-    L.n_ff = n_ff;
-    L.gu_row = iq_row_bytes(gu_type, n_embd);
-    L.d_row = iq_row_bytes(d_type, n_ff);
-    L.up_off = (size_t) n_ff * L.gu_row;
-    L.down_off = 2 * L.up_off;
-    L.bytes = L.down_off + (size_t) n_embd * L.d_row;
-    // NVFP4: {s_gate, s_up, s_down, 0} after down (tools/iq_pack.py) whenever any projection is NVFP4; a mixed
-    // expert's other projection has 1.0 there, so the kernels below multiply by it unconditionally
-    if (gu_type == 40 || d_type == 40) {
-        L.tail_off = L.bytes;
-        L.bytes += 16;
-    }
+    L.gu_type=gu_type; L.d_type=d_type;
+    L.n_embd=n_embd; L.n_ff=n_ff;
+    L.gu_row=blob.gu_row; L.d_row=blob.d_row;
+    L.up_off=blob.up_off; L.down_off=blob.down_off; L.bytes=blob.bytes; L.tail_off=blob.tail_off;
     return L;
 }
 

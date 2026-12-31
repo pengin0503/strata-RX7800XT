@@ -18,6 +18,7 @@ it('applies the smallest HIP and topology cap without injecting a cap for generi
     assert.deepEqual(linuxRocmCapEnv(env, true), {
       STRATA_VRAM_CAP_MIB: String(expected),
       STRATA_HIP_SAFE_CAP_MIB: String(expected),
+      ...(Object.hasOwn(env, 'STRATA_SAFE_HIP_CAP_MIB') ? { STRATA_SAFE_HIP_CAP_MIB: String(expected) } : {}),
     }, JSON.stringify(env));
   }
 });

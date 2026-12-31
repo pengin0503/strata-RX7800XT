@@ -1762,9 +1762,11 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     }
 
 #if defined(__linux__)
-    impl_->pair_pages = true;
+    // Keep both production defaults enabled; explicit zero selects the
+    // original read/planner path for reproducible DirectFile A/Bs.
+    impl_->pair_pages = env_flag_default_on("STRATA_PLE_PAIR_PAGES");
     impl_->indexed_job_order = env_flag_default_on("STRATA_PLE_INDEXED_JOB_ORDER");
-    impl_->compact_plan = true;
+    impl_->compact_plan = env_flag_default_on("STRATA_PLE_COMPACT_PLAN");
     impl_->compact_streamed = env_flag_default_on("STRATA_PLE_LAZY_COMPACT");
     impl_->lookahead_enabled = env_flag_eq1("STRATA_PLE_LOOKAHEAD");
     impl_->keep_demand_only = env_flag_eq1("STRATA_PLE_KEEPALIVE_DEMAND_ONLY");

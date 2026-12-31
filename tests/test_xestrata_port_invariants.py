@@ -157,6 +157,11 @@ class TestXeStrataPortInvariants(unittest.TestCase):
     def test_port_manifest_documents_rx7800xt_invariants_and_exclusions(self) -> None:
         text = MANIFEST_PATH.read_text(encoding="utf-8")
 
+        # Wave 4 keeps feature-specific mappings; Wave 5 now owns the shared
+        # requirements. Make both the pointer and its actual target mandatory.
+        canonical = "XESTRATA_XE0223_WAVE5_PORT_MANIFEST.md"
+        self.assertIn(f"]({canonical})", text)
+        shared = MANIFEST_PATH.with_name(canonical).read_text(encoding="utf-8")
         # RX 7800 XT adaptations & hard invariants
         for invariant_token in (
             "15,360 MiB",
@@ -172,7 +177,7 @@ class TestXeStrataPortInvariants(unittest.TestCase):
             "STRATA_KV_FP8=0",
             "cumulative ΔKLD <= 0.01",
         ):
-            self.assertIn(invariant_token, text, f"Manifest missing RX 7800 XT invariant: {invariant_token}")
+            self.assertIn(invariant_token, shared, f"Manifest missing RX 7800 XT invariant: {invariant_token}")
 
         # Explicitly excluded upstream items
         for excluded_token in (
@@ -183,7 +188,7 @@ class TestXeStrataPortInvariants(unittest.TestCase):
             "engine/src/split/",
             "engine/src/inkling2/",
         ):
-            self.assertIn(excluded_token, text, f"Manifest missing exclusion documentation: {excluded_token}")
+            self.assertIn(excluded_token, shared, f"Manifest missing exclusion documentation: {excluded_token}")
 
     def test_overlay_paths_are_clean(self) -> None:
         dirty = _git_status_porcelain(*PROTECTED_ZERO_TOUCH_DIRS)

@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -151,6 +152,35 @@ struct SharedRowScratchBytes {
     return {output, stats, output + 2 * stats};
 }
 
+// Bind the existing gated GQA 16:1 kernel only when semantic geometry,
+// precision and the split/combine scratch views agree. A new graph may reuse
+// this operator, but another head ratio/rotary layout needs its own operator.
+enum class SharedRowPrecision { F32QF16KV, Other };
+enum class SharedRowGate { Sigmoid, None };
+struct SharedRowGeometry {
+    uint32_t q_heads, kv_heads, head_dim;
+    SharedRowPrecision precision;
+    SharedRowGate gate;
+};
+struct SharedRowDispatchPlan { uint32_t gx,gy,gz,combine_x,combine_y; };
+[[nodiscard]] constexpr std::optional<SharedRowDispatchPlan> shared_row_attention_plan(
+        SharedRowGeometry g, const SharedRowAttnSplitArgs& a, const SharedRowAttnCombineArgs& b) noexcept {
+    if (g.q_heads!=kSharedRowNumQHeads || g.kv_heads!=2 || g.head_dim!=kSharedRowHeadDim ||
+        g.precision!=SharedRowPrecision::F32QF16KV || g.gate!=SharedRowGate::Sigmoid ||
+        a.m<1 || a.m>16 || a.m!=b.m || a.num_splits!=b.num_splits ||
+        (a.num_splits!=kSharedRowMinSplits && a.num_splits!=kSharedRowMaxSplits) ||
+        a.kv_cap<=0 || (a.is_swa!=0 && a.is_swa!=1) ||
+        (a.is_swa && (a.swa_window<=0 || a.swa_window>a.kv_cap)) ||
+        (a.is_tree!=0 && a.is_tree!=1) ||
+        (a.is_tree && (!a.tree_k_f16 || !a.tree_v_f16 || !a.depth || !a.masks)) ||
+        (!a.d_pos_ptr && a.start_pos<0) || !a.q || !a.k_cache_f16 || !a.v_cache_f16 ||
+        !a.part_o || !a.part_m || !a.part_l || a.part_o!=b.part_o ||
+        a.part_m!=b.part_m || a.part_l!=b.part_l || !b.gate || (!b.out_f32 && !b.out_f16)) return {};
+    return SharedRowDispatchPlan{static_cast<uint32_t>(kSharedRowQHeadGroups),
+        static_cast<uint32_t>((a.m+15)/16),static_cast<uint32_t>(a.num_splits),
+        g.q_heads,static_cast<uint32_t>(b.m)};
+}
+
 using glimmer::df2_hip::shared_row::first_owned_split;
 using glimmer::df2_hip::shared_row::publish_empty_split;
 
@@ -164,19 +194,16 @@ template <typename MidHook>
     const KfdDriver& drv,
     const elf::ResolvedKernel& rk_split,
     const elf::ResolvedKernel& rk_combine,
+    SharedRowGeometry geometry,
     const SharedRowAttnSplitArgs& split_args,
     const SharedRowAttnCombineArgs& combine_args,
     MidHook&& mid_hook) {
-    if (split_args.m <= 0 || split_args.num_splits <= 0 || combine_args.m <= 0) {
-        return make_error(KfdErrc::ParityMismatch, EINVAL, "Shared-row attention dims must be > 0");
-    }
-    const uint32_t gy = static_cast<uint32_t>((split_args.m + 15) / 16);
-    const uint32_t ns = static_cast<uint32_t>(split_args.num_splits);
+    const auto plan=shared_row_attention_plan(geometry,split_args,combine_args);
+    if(!plan || !rk_split.wave32 || !rk_combine.wave32)
+        return make_error(KfdErrc::ParityMismatch, EINVAL, "Shared-row geometry, scratch view or kernel incompatible");
     if (auto r = HsacoRegistry::emit_kernel(
-            ib, arena, drv, rk_split,
-            static_cast<uint32_t>(kSharedRowQHeadGroups), gy, ns,
-            128u, 1u, 1u,
-            split_args, /*dynamic_lds_bytes=*/0u); !r) {
+            ib, arena, drv, rk_split, plan->gx, plan->gy, plan->gz,
+            128u, 1u, 1u, split_args, /*dynamic_lds_bytes=*/0u); !r) {
         return r;
     }
     if (!mid_hook()) {
@@ -185,8 +212,7 @@ template <typename MidHook>
     ib.emit_intra_chain_barrier();
     return HsacoRegistry::emit_kernel(
         ib, arena, drv, rk_combine,
-        static_cast<uint32_t>(kSharedRowNumQHeads),
-        static_cast<uint32_t>(combine_args.m), 1u,
+        plan->combine_x, plan->combine_y, 1u,
         128u, 1u, 1u,
         combine_args, /*dynamic_lds_bytes=*/0u);
 }
@@ -197,10 +223,11 @@ template <typename MidHook>
     const KfdDriver& drv,
     const elf::ResolvedKernel& rk_split,
     const elf::ResolvedKernel& rk_combine,
+    SharedRowGeometry geometry,
     const SharedRowAttnSplitArgs& split_args,
     const SharedRowAttnCombineArgs& combine_args) noexcept {
     return emit_shared_row_attention_with_hook(
-        ib, arena, drv, rk_split, rk_combine, split_args, combine_args,
+        ib, arena, drv, rk_split, rk_combine, geometry, split_args, combine_args,
         []() noexcept { return true; });
 }
 

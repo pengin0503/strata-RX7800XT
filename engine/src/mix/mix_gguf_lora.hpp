@@ -11,6 +11,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <map>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -338,8 +339,16 @@ private:
         uint64_t offset = 0;
     };
 
+    // GGUF metadata lookup only. Heterogeneous unordered_map::find arrived in
+    // C++20; the MIX header also has standalone C++17 consumers. Preserve
+    // allocation-free string_view lookups and the owning keys in both modes.
+    // Newer standard libraries retain the original expected-O(1) hash path.
+#if defined(__cpp_lib_generic_unordered_lookup) && __cpp_lib_generic_unordered_lookup >= 201811L
     using AlphaOverrideMap =
         std::unordered_map<std::string, float, lora_detail::TransparentStringHash, std::equal_to<>>;
+#else
+    using AlphaOverrideMap = std::map<std::string, float, std::less<>>;
+#endif
 
     struct ParsedHeader {
         float alpha_default = 0.0f;

@@ -15,6 +15,7 @@
 //     RX 7800 XT VRAM while accelerating M=1 AR decode and M=16/M=32 speculative verify.
 
 #include "ffn_quant_contract.hpp"
+#include "hetero_execution_cost.hpp"
 #include "kfd_driver.hpp"
 #include "pm4_ib_engine.hpp"
 
@@ -104,7 +105,8 @@ struct HeteroSplitPlan {
         uint64_t amd_non_ffn_plus_kv_plus_overhead_bytes,
         uint64_t amd_vram_cap_bytes,
         uint64_t nv_free_vram_bytes,
-        bool verify_fp16_d2h = true) noexcept {
+        bool verify_fp16_d2h = true,
+        HeteroExecutionShape execution = {}) noexcept {
         HeteroSplitPlan plan{};
         if (I_total <= 0 || (I_total % 256) != 0) return plan;
         const uint32_t total_blocks = static_cast<uint32_t>(I_total / 256);
@@ -122,8 +124,24 @@ struct HeteroSplitPlan {
         const uint64_t amd_budget = amd_vram_cap_bytes - safety - amd_non_ffn_plus_kv_plus_overhead_bytes;
         const auto amd_fit = static_cast<uint32_t>(std::min<uint64_t>(total_blocks, amd_budget / bytes_per_blk));
         const auto min_blocks_for_vram = std::max(1u, total_blocks - amd_fit);
-        const auto max_blocks_for_nv = static_cast<uint32_t>(std::min<uint64_t>(
+        auto max_blocks_for_nv = static_cast<uint32_t>(std::min<uint64_t>(
             total_blocks - 4u, (nv_free_vram_bytes - nv_reserve) / bytes_per_blk));
+
+        if ((execution.hidden || execution.layers || execution.cuda_batch) && !execution.valid())
+            return plan;
+        if (execution.valid()) {
+            // Monotone in k: each extra block adds resident weights and
+            // intermediates. Find the true contiguous feasible range in O(log I).
+            uint32_t low = 0, high = max_blocks_for_nv;
+            while (low < high) {
+                const uint32_t mid = low + (high - low + 1u)/2u;
+                const uint64_t reserve = execution.cuda_reserve(mid * kQkBlockSize);
+                if (reserve <= nv_free_vram_bytes &&
+                    mid <= (nv_free_vram_bytes - reserve)/bytes_per_blk) low = mid;
+                else high = mid - 1u;
+            }
+            max_blocks_for_nv = low;
+        }
 
         uint32_t chosen = requested_blocks;
         if (chosen == 0u) {
@@ -143,7 +161,9 @@ struct HeteroSplitPlan {
                 : (dflash2_on ? (verify_fp16_d2h ? 17u : 16u) : 26u);
             // k was measured at 78 blocks. Other widths inherit a starting
             // fraction, not a measured optimum or an absolute block count.
-            const auto k_speed = static_cast<uint32_t>((uint64_t{total_blocks} * reference_blocks + 39u) / 78u);
+            const auto k_speed = (total_blocks != 78u && !dflash2_on && execution.valid())
+                ? execution.decode_seed(total_blocks, total_ffn_bytes)
+                : static_cast<uint32_t>((uint64_t{total_blocks} * reference_blocks + 39u) / 78u);
             chosen = std::min(std::max(k_speed, min_blocks_for_vram), max_blocks_for_nv);
         }
         if (chosen < min_blocks_for_vram || chosen > max_blocks_for_nv || chosen >= total_blocks) {
@@ -178,10 +198,11 @@ struct HeteroHeadScreenPlan {
     bool allow_head_screen,
     uint64_t amd_vram_cap_bytes,
     uint64_t nv_free_vram_bytes,
-    bool verify_fp16_d2h = true) noexcept {
+    bool verify_fp16_d2h = true,
+    HeteroExecutionShape execution = {}) noexcept {
     const auto plan_no_hs = HeteroSplitPlan::compute(
         I_total, requested_blocks, dflash2_on, total_ffn_bytes,
-        amd_base_overhead_bytes, amd_vram_cap_bytes, nv_free_vram_bytes, verify_fp16_d2h);
+        amd_base_overhead_bytes, amd_vram_cap_bytes, nv_free_vram_bytes, verify_fp16_d2h, execution);
     if (!allow_head_screen || head_screen_reserve_bytes == 0ull) {
         return {plan_no_hs, allow_head_screen && plan_no_hs.enabled};
     }
@@ -190,7 +211,7 @@ struct HeteroHeadScreenPlan {
     const auto plan_with_hs = HeteroSplitPlan::compute(
         I_total, requested_blocks, dflash2_on, total_ffn_bytes,
         amd_base_overhead_bytes + head_screen_reserve_bytes,
-        amd_vram_cap_bytes, nv_free_vram_bytes, verify_fp16_d2h);
+        amd_vram_cap_bytes, nv_free_vram_bytes, verify_fp16_d2h, execution);
     if (plan_with_hs.enabled && (!plan_no_hs.enabled || plan_with_hs.split_blocks <= plan_no_hs.split_blocks)) {
         return {plan_with_hs, true};
     }
@@ -372,7 +393,7 @@ public:
         sync_    = reinterpret_cast<GttHeteroSyncBlock*>(static_cast<uint8_t*>(gtt_buf_.host_ptr) + layout_.off_sync);
         sync_->reset_round(num_layers);
 
-        if (!cuda_eng_.init(cuda_dev, num_layers, H, I_nv, /*max_batch=*/64, verify_fp16_d2h, err)) {
+        if (!cuda_eng_.init(cuda_dev, num_layers, H, I_nv, /*max_batch=*/kCudaFfnBatch, verify_fp16_d2h, err)) {
             drv.free_buffer(gtt_buf_);
             gtt_buf_ = {};
             return false;

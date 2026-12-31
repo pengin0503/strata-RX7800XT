@@ -41,8 +41,13 @@ class TestRound33SwiftQ4LiteAndAstraMerge(unittest.TestCase):
         self.assertIn("detail::write_logprob_rows(", vr)
 
         nt = (ROOT / "app/host/src/lib/native.ts").read_text(encoding="utf-8")
-        self.assertIn("lastStateJson", nt)
-        self.assertIn("revision < accepted", nt)
+        # The React adapter delegates ordering + duplicate suppression to
+        # the shared state store (also used by the SSE listener).
+        self.assertIn("createNativeStateStore()", nt)
+        self.assertIn("store.put(value, revision)", nt)
+        native_store = (ROOT / "app/host/src/lib/native-state-store.ts").read_text(encoding="utf-8")
+        self.assertIn("revision < accepted", native_store)
+        self.assertIn("lastStateJson", native_store)
 
     def test_shared_align_audit_zero_findings(self):
         res = subprocess.run(

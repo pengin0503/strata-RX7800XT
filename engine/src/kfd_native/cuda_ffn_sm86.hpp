@@ -32,6 +32,14 @@ struct DeviceInfo {
     uint64_t    total_vram_bytes{0};
     uint64_t    free_vram_bytes{0};
     std::string name{};
+    [[nodiscard]] bool supports_native_ffn() const noexcept {
+        return available && cc_major == 8 && cc_minor == 6 &&
+               total_vram_bytes > 0 && free_vram_bytes <= total_vram_bytes;
+    }
+    [[nodiscard]] bool better_than(const DeviceInfo& other) const noexcept {
+        return supports_native_ffn() &&
+               (!other.supports_native_ffn() || free_vram_bytes > other.free_vram_bytes);
+    }
 };
 
 struct LayerUploadDesc {
@@ -88,6 +96,7 @@ public:
     CudaFfnEngine& operator=(const CudaFfnEngine&) = delete;
 
     static DeviceInfo probe(int device_index = 0);
+    static DeviceInfo probe_best();
 
     // Initialize CUDA context, pinned staging buffers (safe cudaHostAlloc), streams,
     // and weight tables for num_layers layers with hidden H and NV intermediate slice I_nv.

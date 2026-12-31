@@ -28,3 +28,40 @@ an unsupported architecture or GGUF quant ID to enter an existing kernel.
   feasible two-GPU placements on the actual host. Keep the model, prompt,
   context, output length and precision fixed; record prefill, decode, waits and
   memory separately. No host-only result proves a throughput gain.
+
+## Memory and transfer preflight (native relay)
+
+The native entry point also uses `HeteroExecutionShape` before initialization:
+
+* The physical AMD VRAM total caps the configured policy budget; snapshot
+  resident VRAM is subtracted. CUDA chooses the compatible visible sm_86
+  device with most actual free VRAM (ties preserve enumeration order).
+  Restrict visible CUDA devices with CUDA_VISIBLE_DEVICES. Other architectures
+  are not routed into an sm_86-only implementation.
+* Each feasible split pays its two live input/output slots and intermediate
+  scratch allocations. The 384 MiB legacy reserve remains a floor, not a
+  fixed size for every hidden dimension. The separately selected Q6_K head
+  pays its full upload peak. Actual allocation may still fail due to concurrent
+  VRAM use, allocator fragmentation, or driver overhead.
+* Device raw FFN repack scratch now tops out at 4 MiB instead of a second
+  raw matrix. Each chunk contains whole groups of eight rows, repacks into
+  its original Tile8 byte interval and serializes scratch reuse with the
+  same CUDA stream. The two pinned host slots still pipeline staging.
+  For H=4096, I_nv=6656, a full Q6_K temporary used 21.33 MiB; the new
+  bound is 4 MiB. This is an allocation reduction, **not** a measured
+  loading or inference speed gain. LM head uses its separate chunked loader.
+* Input/output staging and GTT relay allocations must fit the existing
+  available-host/cgroup pin budget; no pageable or SSD substitution is used.
+  This is not proof that the whole OS has swap disabled.
+* For AR at an unseen intermediate width, the planner's seed estimates
+  per-token weight reads at 624/360 GB/s and serialized relay bytes at the
+  measured stable 3.19 GB/s Gen3 x4 rate. It clamps that estimate to feasible
+  capacity and retains the original measured 78-block settings. The
+  estimate is deliberately optimistic and cannot model latency, layer
+  variance, compute or overlap. Compare AMD-only against the candidate on
+  the target board. Speculative verify retains the scaled reference share.
+* Startup prints predicted FFN relay bytes for AR, Verify16 and the configured
+  prefill tile, separately accounting FP16 and FP32 returns. These are
+  whole-layer payload predictions, excluding LM-head/other traffic;
+  they are not profiler timings or a claim that Prefill throughput is
+  memory-bound. No new route has been physically timed here.

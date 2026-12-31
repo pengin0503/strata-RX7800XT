@@ -783,6 +783,41 @@ static void test_mma_outputs() {
             KFD_CHECK(tile[r][MmaOutput::shared_column(r, c)] == r * 32 + c + 1);
 }
 
+static void test_hetero_repack_budget() {
+    using namespace cuda_ffn;
+    DeviceInfo small{}, large{}, incompatible{};
+    small.available = true; small.cc_major = 8; small.cc_minor = 6;
+    small.total_vram_bytes = 8ull << 30; small.free_vram_bytes = 7ull << 30;
+    large = small; large.device_index = 1; large.total_vram_bytes = 12ull << 30;
+    large.free_vram_bytes = 11ull << 30;
+    incompatible = large; incompatible.cc_minor = 0; incompatible.free_vram_bytes = 12ull << 30;
+    KFD_CHECK(large.better_than(small) && !small.better_than(large));
+    KFD_CHECK(!incompatible.better_than(small) && !small.better_than(small));
+    large.free_vram_bytes = large.total_vram_bytes + 1;
+    KFD_CHECK(!large.supports_native_ffn());
+
+    constexpr size_t row = 97, rows = 40, stride = 151;
+    constexpr size_t cap = row * 17;
+    std::vector<uint8_t> source(rows * stride), stage(2 * cap), result(rows * row);
+    for (size_t i = 0; i < source.size(); ++i) source[i] = static_cast<uint8_t>(i * 41);
+    size_t count = 0;
+    auto submit = [&](int slot, const uint8_t* data, size_t offset, size_t bytes) {
+        KFD_CHECK(slot == static_cast<int>(count++ % 2));
+        KFD_CHECK(offset % (8 * row) == 0 && bytes % (8 * row) == 0 && bytes <= cap);
+        std::memcpy(result.data() + offset, data, bytes);
+        return true;
+    };
+    KFD_CHECK(stage_weight_upload(stage.data(), cap, source.data(), rows, row, stride,
+                                  [](int) { return true; }, submit, 8));
+    KFD_CHECK(count == 3);
+    for (size_t r = 0; r < rows; ++r)
+        KFD_CHECK(std::memcmp(result.data() + r * row, source.data() + r * stride, row) == 0);
+    KFD_CHECK(!stage_weight_upload(stage.data(), row * 7, source.data(), rows, row, stride,
+                                  [](int) { return true; }, submit, 8));
+    KFD_CHECK(!stage_weight_upload(stage.data(), cap, source.data(), rows - 1, row, stride,
+                                  [](int) { return true; }, submit, 8));
+}
+
 static void test_hetero_relay() {
     using namespace cuda_ffn;
     hetero::GttHeteroSyncBlock sync{};
@@ -976,6 +1011,7 @@ int main() {
     test_static_kernargs();
     test_mma_outputs();
     test_split_upload();
+    test_hetero_repack_budget();
     test_hetero_relay();
     test_board_vram_budget();
     test_k_quant_bytes();

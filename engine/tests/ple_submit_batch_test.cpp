@@ -175,6 +175,37 @@ int main() {
     unsetenv("STRATA_PLE_RAM_NOPIN");
     unsetenv("STRATA_PLE_CP2_PATH");
     unsetenv("STRATA_PLE_PAIR_PAGES");
+    // Open each A/B independently. The tracker must observe the real DirectFile
+    // read count / planner, not merely two different environment snapshots.
+    struct ReadControls { const char* pair; const char* compact; };
+    const ReadControls modes[] = {{nullptr, nullptr}, {"0", "0"}, {"0", "1"}, {"1", "0"}, {"1", "1"}};
+    for (const auto& setting : modes) {
+        if (setting.pair) setenv("STRATA_PLE_PAIR_PAGES", setting.pair, 1);
+        else unsetenv("STRATA_PLE_PAIR_PAGES");
+        if (setting.compact) setenv("STRATA_PLE_COMPACT_PLAN", setting.compact, 1);
+        else unsetenv("STRATA_PLE_COMPACT_PLAN");
+        std::string err;
+        strata::ngram::PleReader reader;
+        mode = Mode::Normal;
+        CHECK(reader.open("mock", kOffset, 550000, kDepth, 0, err, false, kRow));
+        std::vector<uint32_t> ids{0, 30}; // distinct adjacent pages, no straddling row
+        auto check = [&] {
+            std::vector<uint8_t> bytes(ids.size() * kRow);
+            if (!reader.collect(reader.issue(ids.data(), ids.size(), bytes.data()), err)) return false;
+            for (size_t i = 0; i < ids.size(); ++i)
+                for (size_t j = 0; j < kRow; ++j)
+                    if (bytes[i*kRow+j] != pattern(kOffset + uint64_t(ids[i])*kRow+j)) return false;
+            return true;
+        };
+        CHECK(check());
+        CHECK(reader.snapshot().reads == (setting.pair && *setting.pair == '0' ? 2u : 1u));
+        ids.resize(4096, 0);
+        CHECK(check());
+        CHECK(reader.snapshot().compact_plans == (setting.compact && *setting.compact == '0' ? 0u : 1u));
+    }
+    unsetenv("STRATA_PLE_PAIR_PAGES");
+    unsetenv("STRATA_PLE_COMPACT_PLAN");
+
     unsetenv("STRATA_PLE_INDEXED_JOB_ORDER");
     unsetenv("STRATA_STRICT_ZERO_SSD");
     {

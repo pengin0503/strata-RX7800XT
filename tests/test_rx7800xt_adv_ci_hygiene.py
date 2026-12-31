@@ -575,13 +575,14 @@ class TestAdvR2T10TestsSpeedup(unittest.TestCase):
         self.assertIn("await f.native.poll()", src)
 
     def test_http_and_tempdir_host_tests_hygiene(self) -> None:
-        for fname in ("stream-framing.test.mjs", "stream-speed.test.mjs"):
-            src = (HOST_TESTS_DIR / fname).read_text(encoding="utf-8")
-            self.assertIn(
-                "closeAllConnections?.()",
-                src,
-                f"{fname} must call closeAllConnections?.() to avoid HTTP keep-alive close stalls",
-            )
+        speed = (HOST_TESTS_DIR / "stream-speed.test.mjs").read_text(encoding="utf-8")
+        self.assertIn("closeAllConnections?.()", speed, "close the loopback fixture without keep-alive stalls")
+        framing = (HOST_TESTS_DIR / "stream-framing.test.mjs").read_text(encoding="utf-8")
+        # Framing now tests chunk boundaries via a fake fetch: it must not
+        # open a listening socket, and each temporary home needs cleanup.
+        self.assertNotRegex(framing, r"\.listen\s*\(")
+        self.assertIn("t.mock.method(globalThis, 'fetch'", framing)
+        self.assertIn("t.after(() => rm(home", framing)
         run_admin_src = (HOST_TESTS_DIR / "run-as-admin.test.mjs").read_text(encoding="utf-8")
         self.assertIn("rmSync", run_admin_src, "run-as-admin.test.mjs must clean up temporary directories with rmSync")
 

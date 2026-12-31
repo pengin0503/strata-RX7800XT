@@ -561,13 +561,13 @@ class TablesMatchTheSources(unittest.TestCase):
                          {k for k, _ in Q.PINNED} - {"expert_shared_feed_forward_length"})
 
     def test_cuda_and_hip_lists(self):
-        iq = "\n".join(_read("src/kernels/cuda/" + name) for name in
-                       ("iq_kernels.cu", "iq_kernels_split.cuh", "iq_kernels_dequant.cuh"))
+        iq = _read("include/strata/kernels/iq_format_list.hpp")
         L = Q.BACKEND_LISTS["cuda"]
-        self.assertEqual(_define(iq, "STRATA_GU_FMTS"), L["gu"])
-        self.assertEqual(_define(iq, "STRATA_D_FMTS"), L["down"])
-        self.assertEqual(_is_iq_ints(iq), L["is_iq"])
-        self.assertEqual(_ints(_func(iq, "bool embed_type_supported"), r"t == (\d+)"), L["embed_extra"])
+        entries = re.findall(r"M\(X, (\d+), [^,]+, [^,]+, (\w+), (\w+), [01], (\w+)\)", iq)
+        self.assertEqual({int(t) for t,g,d,q in entries if g != "0"}, L["gu"])
+        self.assertEqual({int(t) for t,g,d,q in entries if d != "0"}, L["down"])
+        self.assertEqual({int(t) for t,g,d,q in entries if q != "0"}, L["is_iq"])
+        self.assertEqual({int(t) for t,g,d,q in entries if q != "1"}, L["embed_extra"])
         self.assertIs(Q.BACKEND_LISTS["hip"], L)
         # HIP compiles the same file: nothing in it narrows the lists to one vendor
         self.assertNotIn("__HIPCC__", "\n".join(re.findall(r"#define STRATA_(?:GU|D)_FMTS[^\n]*", iq)))
@@ -609,8 +609,10 @@ class TablesMatchTheSources(unittest.TestCase):
     def test_expert_pair_rule_matches_the_cuda_function(self):
         iq = _read("src/kernels/cuda/iq_kernels.cu")
         body = _func(iq, "bool native_expert_supported")
-        for frag in ("n_embd % qg == 0", "n_ff % qd == 0", "n_embd % 256 == 0", "(n_ff * n_embd) % 256 == 0", "is_iq(gu_type) && is_iq(d_type)"):
-            self.assertIn(frag, body)
+        self.assertIn("iq_contract::blob", body)
+        contract = _read("include/strata/kernels/iq_format_contract.hpp")
+        for frag in ("roles(gu).gu", "roles(dn).down", "hidden % 256", "row_bytes(gu,hidden)", "row_bytes(dn,ff)"):
+            self.assertIn(frag, contract)
         # Flash-Next shape: IQ4_XS (qk 256) cannot be a down at n_ff 640; at Qwen3.6's n_ff 512 it can
         self.assertFalse(Q.expert_pair_ok("cuda", 21, 23, 2560, 640))
         self.assertTrue(Q.expert_pair_ok("cuda", 21, 23, 2048, 512))

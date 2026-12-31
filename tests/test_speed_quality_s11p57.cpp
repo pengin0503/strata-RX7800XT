@@ -26,6 +26,8 @@ namespace {
 using namespace strata::glimmer;
 
 void test_gsq_rco_14_type_specs_and_alignment() {
+  static_assert(static_cast<uint32_t>(mckp::GgmlType::kQ2_0) == 42U);
+  static_assert(mckp::quant_spec(static_cast<mckp::GgmlType>(42)).block_bytes == 18U);
   struct ExpectedSpec {
     mckp::GgmlType type;
     uint32_t raw_id;

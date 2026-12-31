@@ -430,33 +430,9 @@ __device__ void dq_tqp(const void* vx, int64_t ibs, dst_t* yy, int tid) {
 template<typename dst_t>
 __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
     switch (ty) {
-        case 16: dq_iq2_xxs(vx, ibs, y, tid); break;
-        case 17: dq_iq2_xs(vx, ibs, y, tid); break;
-        case 18: dq_iq3_xxs(vx, ibs, y, tid); break;
-        case 20: dq_iq4_nl(vx, ibs, y, tid); break;
-        case 21: dq_iq3_s(vx, ibs, y, tid); break;
-        case 22: dq_iq2_s(vx, ibs, y, tid); break;
-        case 29: dq_iq1_m(vx, ibs, y, tid); break;
-        case 23: dq_iq4_xs(vx, ibs, y, tid); break;
-        case 10: dq_q2_k(vx, ibs, y, tid); break;
-        case 11: dq_q3_k(vx, ibs, y, tid); break;
-        case 42: dq_q2_0(vx, ibs, y, tid); break;
-        case 12: dq_q4_k(vx, ibs, y, tid); break;
-        case 13: dq_q5_k(vx, ibs, y, tid); break;
-        case 14: dq_q6_k(vx, ibs, y, tid); break;   // the Q6K_EXPERTS kernels, and the token embedding (Gyro-S)
-        case 7: dq_q5_1(vx, ibs, y, tid); break;
-        case 6: dq_q5_0(vx, ibs, y, tid); break;
-        case 2: dq_q4_0(vx, ibs, y, tid); break;
-        case 3: dq_q4_1(vx, ibs, y, tid); break;
-        case 40: dq_nvfp4(vx, ibs, y, tid); break;
-        case 8: dq_q8_0(vx, ibs, y, tid); break;
-        case 30: dq_bf16(vx, ibs, y, tid); break;
-        case 144: dq_tq<144>(vx, ibs, y, tid); break;
-        case 145: dq_tq<145>(vx, ibs, y, tid); break;
-        case 146: dq_tq<146>(vx, ibs, y, tid); break;
-        case 147: dq_tqp<147>(vx, ibs, y, tid); break;
-        case 148: dq_tqp<148>(vx, ibs, y, tid); break;
-        case 149: dq_tqp<149>(vx, ibs, y, tid); break;
+#define ROW(X,T,B,F,G,D,V,Q) case T: F(vx, ibs, y, tid); break;
+        STRATA_IQ_FORMATS(ROW, unused)
+#undef ROW
         default: break;
     }
 }
@@ -511,37 +487,13 @@ __global__ void STRATA_IQ_DQ_LAUNCH_BOUNDS dequant_gu_kernel(int ty, const void*
 }
 
 // the types dq_dispatch dequantizes
-bool is_iq(int t) {
-    return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
-#ifdef STRATA_Q6K_EXPERTS
-           t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
-#else
-           t == 12 || t == 13 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
-#endif
-}
-// values per block of the types the grouped expert kernels take (0 = none)
-int gu_qk(int t) {
-    switch (t) {
-#define STRATA_QK(T) case T: return Fmt<T>::qk;
-        STRATA_GU_FMTS(STRATA_QK)
-#undef STRATA_QK
-        default: return 0;
-    }
-}
+bool is_iq(int t) { return iq_contract::roles(t).dequant; }
 // the calls a gate/up row of n_embd values takes (Fmt<T>::ipb per qk values); 0 for a type outside the list
 int gu_calls(int t, int64_t n_embd) {
     switch (t) {
 #define STRATA_GC(T) case T: return (int) ((n_embd / Fmt<T>::qk) * Fmt<T>::ipb);
         STRATA_GU_FMTS(STRATA_GC)
 #undef STRATA_GC
-        default: return 0;
-    }
-}
-int d_qk(int t) {
-    switch (t) {
-#define STRATA_QK(T) case T: return Fmt<T>::qk;
-        STRATA_D_FMTS(STRATA_QK)
-#undef STRATA_QK
         default: return 0;
     }
 }

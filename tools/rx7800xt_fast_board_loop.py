@@ -4,7 +4,7 @@
 Implements the 4-stage board validation loop from docs/NEXT_ACTION.md:
   Stage 1 — Preflight:
     Captures exact provenance (git_commit, git_dirty, binary_sha256, model_id,
-    model_sha256_head, drafter_id, prompt_ids, context_len, flags, rocm_version),
+    model_sha256, drafter_id, prompt_ids, context_len, flags, rocm_version),
     verifies GPU idle / VRAM headroom and strict 0-swap (SwapUsed == 0 unless
     --allow-swap-for-debug), and fails fast on invalid setup or profiler-in-timing.
   Stage 2 — Focused Smoke (Early Stop):
@@ -53,13 +53,14 @@ _TOOLS_DIR = Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
+from artifact_fingerprint import DEFAULT_CACHE, HEAD_BYTES, fingerprint
 import rx7800xt_telemetry_common as tc  # noqa: E402
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DISPLAY_CAP_MIB = 15360
 HEADLESS_CAP_MIB = 15872
-MODEL_HEAD_HASH_BYTES = 4 * 1024 * 1024  # 4 MiB head hash for fast model identity
+MODEL_HEAD_HASH_BYTES = HEAD_BYTES  # compatibility field; not an artifact identity
 LAST_BUILD_META_FILENAME = ".strata_last_build_meta.json"
 
 # Profiler executables and CLI flags forbidden during timing runs.
@@ -232,25 +233,6 @@ class RunExecutionResult:
 # ---------------------------------------------------------------------------
 # System / Provenance Probes
 # ---------------------------------------------------------------------------
-
-def sha256_file(path: Path, max_bytes: Optional[int] = None) -> Optional[str]:
-    if not path.is_file():
-        return None
-    h = hashlib.sha256()
-    remaining = max_bytes
-    with path.open("rb") as f:
-        while True:
-            chunk_size = 1024 * 1024 if remaining is None else min(1024 * 1024, remaining)
-            if chunk_size <= 0:
-                break
-            buf = f.read(chunk_size)
-            if not buf:
-                break
-            h.update(buf)
-            if remaining is not None:
-                remaining -= len(buf)
-    return h.hexdigest()
-
 
 def probe_git_provenance(repo_root: Path) -> Tuple[str, bool]:
     try:
@@ -1024,6 +1006,7 @@ class LoopConfig:
     profiler_cmd: List[str] = field(default_factory=lambda: ["rocprofv3", "--hip-trace", "--"])
     live_telemetry: bool = True
     telemetry_interval_s: float = 0.2
+    no_sha_cache: bool = False
     dry_run: bool = False
     mock_runner: bool = False
     mock_scenario: str = "ok"
@@ -1252,17 +1235,15 @@ def run_board_loop(
         "git_commit": git_commit,
         "git_dirty": git_dirty,
         "binary_path": cfg.binary,
-        "binary_sha256": sha256_file(binary_path) if binary_path else None,
+        "binary_sha256": None,
         "model_id": cfg.model_id or (model_path.name if model_path and cfg.model else "unspecified"),
         "model_path": cfg.model,
-        "model_sha256_head": (
-            sha256_file(model_path, max_bytes=MODEL_HEAD_HASH_BYTES) if model_path and cfg.model else None
-        ),
+        "model_sha256_head": None,
+        "model_sha256": None,
         "drafter_id": cfg.drafter_id or (drafter_path.name if drafter_path and cfg.drafter else "none"),
         "drafter_path": cfg.drafter,
-        "drafter_sha256_head": (
-            sha256_file(drafter_path, max_bytes=MODEL_HEAD_HASH_BYTES) if drafter_path and cfg.drafter else None
-        ),
+        "drafter_sha256_head": None,
+        "drafter_sha256": None,
         "prompt_ids": [cfg.tokens_file] if native else list(cfg.prompt_ids),
         "tokens_file_sha256": prompt_sha,
         "max_new": cfg.max_new if native else None,
@@ -1349,9 +1330,25 @@ def run_board_loop(
             preflight_checks.append({"check": "model_exists", "status": "FAIL", "detail": msg})
             preflight_errors.append(msg)
 
-    preflight_s = time.monotonic() - t_pre0
     if preflight_errors:
         raise PreflightError("; ".join(preflight_errors))
+
+    # Only touch large artifacts after cheap preflight. A plan is not a measurement.
+    artifacts = {}
+    if not cfg.dry_run:
+        for name, path in (("binary", binary_path), ("model", model_path), ("drafter", drafter_path)):
+            if path is None or (cfg.mock_runner and not path.is_file()):
+                continue
+            try:
+                fp = fingerprint(path, cache_path=None if cfg.no_sha_cache else DEFAULT_CACHE)
+            except OSError as exc:
+                raise PreflightError(f"cannot verify {name}: {exc}") from exc
+            artifacts[name] = (path, fp)
+            provenance[name + "_sha256"] = fp.sha256
+            if name != "binary":
+                provenance[name + "_sha256_head"] = fp.head_sha256
+    provenance["artifact_digest_cache_hits"] = {name: fp.cache_hit for name, (_, fp) in artifacts.items()}
+    preflight_s = time.monotonic() - t_pre0
 
     # Reserve the report destination before taking board time. Independent
     # invocations in the same second must never overwrite one another.
@@ -1623,6 +1620,13 @@ def run_board_loop(
         swap_end.swap_used_kb > 0 or swap_end.pswpin != swap_pre.pswpin or swap_end.pswpout != swap_pre.pswpout
     ):
         early_stop_reason = "swap_activity_across_board_loop"
+    if not early_stop_reason:
+        for name, (path, fp) in artifacts.items():
+            if not fp.still_current(path):
+                early_stop_reason = f"artifact_changed_during_run:{name}"
+                ab_summary = None
+                first_valid_mono = None
+                break
     if cfg.dry_run:
         status = "DRY_RUN"
         release_gate_eligible = False
@@ -1901,6 +1905,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable background sysfs/proc telemetry sampling during subprocess execution",
     )
+    p.add_argument("--no-sha-cache", action="store_true", help="Rehash full artifacts even if local file identity is unchanged")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--mock-runner", action="store_true")
     p.add_argument("--mock-scenario", default="ok")
@@ -1952,6 +1957,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         live_telemetry=not args.no_live_telemetry,
         telemetry_interval_s=args.telemetry_interval_s,
         dry_run=args.dry_run,
+        no_sha_cache=args.no_sha_cache,
         mock_runner=args.mock_runner,
         mock_scenario=args.mock_scenario,
         edit_timestamp=args.edit_timestamp,

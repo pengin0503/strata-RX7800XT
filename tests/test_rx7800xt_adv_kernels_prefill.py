@@ -78,8 +78,14 @@ class TestTrack02AdversarialKernelsPrefill(unittest.TestCase):
 
     def test_05_qsa_prompt_attn_wmma_pair_and_stat_safety(self) -> None:
         pa = read_text("engine/src/kernels/cuda/qsa_prompt_attn_wmma.cuh")
-        # Short-prompt n_q >= 256 guard intact
-        self.assertIn("G == 8 && n_q >= 256", pa)
+        # The pair specialization must be discarded at compile time for
+        # Flash-Next; short prompts still use the ordinary kernel on Swift.
+        pair = pa.split("bool launch_wmma(", 1)[1].split("bool launch_wmma_q4(", 1)[0]
+        self.assertRegex(pair, r"if constexpr \(Group == 8\) \{[^}]+n_q >= 256;\s*if \(use_pair\)")
+        self.assertIn("prompt_attn_wmma_pair_kernel<Group,", pair)
+        q4 = pa.split("bool launch_wmma_q4(", 1)[1]
+        self.assertRegex(q4, r"if constexpr \(Group != 8\) \{\s*return false;")
+
         # Pair kernel guards qi0 >= n_q
         self.assertRegex(
             pa,

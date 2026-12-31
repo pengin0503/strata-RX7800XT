@@ -33,7 +33,7 @@ namespace k = strata::kernels;
 namespace {
 struct T { const char* name; ggml_type type; };
 const T kTypes[] = {
-    {"Q4_1", GGML_TYPE_Q4_1}, {"Q2_0", GGML_TYPE_Q2_0},   {"Q4_0", GGML_TYPE_Q4_0}, {"Q5_0", GGML_TYPE_Q5_0},   {"Q8_0", GGML_TYPE_Q8_0},
+    {"Q2_K", GGML_TYPE_Q2_K}, {"Q4_1", GGML_TYPE_Q4_1}, {"Q2_0", GGML_TYPE_Q2_0},   {"Q4_0", GGML_TYPE_Q4_0}, {"Q5_0", GGML_TYPE_Q5_0},   {"Q8_0", GGML_TYPE_Q8_0},
     {"IQ4_NL", GGML_TYPE_IQ4_NL}, {"IQ4_XS", GGML_TYPE_IQ4_XS}, {"Q3_K", GGML_TYPE_Q3_K}, {"Q4_K", GGML_TYPE_Q4_K},
     {"Q5_K", GGML_TYPE_Q5_K},   {"Q6_K", GGML_TYPE_Q6_K},
 };
@@ -150,7 +150,7 @@ int run_case(const T& t, int n_in, int n_out, int seed) {
         cudaMemcpy(gf.data(), df, welems * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(gh.data(), dh, welems * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(gb.data(), db, welems * 2, cudaMemcpyDeviceToHost);
-        if (t.type == GGML_TYPE_Q4_1) {
+        if (t.type == GGML_TYPE_Q4_1 || t.type == GGML_TYPE_Q2_K) {
             // Exercise the real padded-prefill entry, a nonzero source row and the
             // promise not to write into the inter-row padding. Reuse FP16 scratch.
             const int ld = n_in + 8, slice_rows = 3;
@@ -199,18 +199,25 @@ int main(int argc, char** argv) {
     const char* only = nullptr;
     for (int i = 1; i < argc; ++i)
         if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7;
+    if (only) {
+        bool found=false;
+        for (const T& t:kTypes) if (std::strcmp(only,t.name)==0) found=true;
+        if (!found) { std::fprintf(stderr,"native_dense_parity: unknown --only format '%s'\n",only); return 2; }
+    }
     int dev = 0;
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) { std::printf("no CUDA device\n"); return 77; }
-    int fails = 0, seed = 0;
+    int fails = 0, seed = 0, cases = 0;
     for (const T& t : kTypes) {
-        if (!only && t.type == GGML_TYPE_Q4_1 && !k::native_mmvq_supported(t.type)) continue;
+        if (!only && (t.type == GGML_TYPE_Q4_1 || t.type == GGML_TYPE_Q2_K) && !k::native_mmvq_supported(t.type)) continue;
         if (only && std::strcmp(only, t.name) != 0) continue;
         for (int n_in : {2560, 640, 4096, 512, 1024, 2048, 3072}) {
             if (n_in == 640 && ggml_blck_size(t.type) > 64) continue;   // (K-quants and IQ4_XS: 256-value blocks; 640 is not a multiple)
             if (n_in == 640 && ggml_blck_size(t.type) == 256) continue;
+            ++cases;
             fails += run_case(t, n_in, 512, seed++);
         }
     }
-    std::printf("native_dense_parity: %d failures\n", fails);
+    if (!cases) { std::fprintf(stderr,"native_dense_parity: no cases executed\n"); return 2; }
+    std::printf("native_dense_parity: %d cases, %d failures\n", cases, fails);
     return fails ? 1 : 0;
 }

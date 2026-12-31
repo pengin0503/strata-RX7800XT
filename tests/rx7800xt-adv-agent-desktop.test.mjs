@@ -1,9 +1,9 @@
 import test, { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, chmodSync, realpathSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, chmodSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve, relative, sep } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -384,13 +384,8 @@ test('repack-appimage.sh: syntax valid and --check without OUT does not consume 
 // 7. stage-harness.mjs: symlink-safe realDir filter avoids false node_modules skip
 // ---------------------------------------------------------------------------
 
-test('stage-harness.mjs: uses realDir for relative() filter in browser MCP copy', () => {
-  const src = readFileSync(join(REPO_ROOT, 'app/desktop/scripts/stage-harness.mjs'), 'utf8');
-  assert.match(src, /const realDir = realpathSync\(dir\);/);
-  assert.match(src, /cpSync\(realDir,\s*to,\s*\{[\s\S]*?relative\(realDir,\s*f\)/);
-
-  // Verify why the bug mattered: when `dir` is a symlink into `node_modules/.pnpm/...`,
-  // `relative(dir, realFile)` produces `../../...node_modules/...`, whereas `relative(realDir, realFile)` does not.
+test('stage-harness.mjs: copies symlinked packages but not nested dependencies', async () => {
+  const { copyPackageTree } = await import('../app/desktop/scripts/copy-package-tree.mjs');
   const tmp = mkdtempSync(join(tmpdir(), 'strata-t06-harness-'));
   try {
     const storePkg = join(tmp, 'node_modules', '.pnpm', 'playwright', 'pkg');
@@ -400,11 +395,13 @@ test('stage-harness.mjs: uses realDir for relative() filter in browser MCP copy'
     const linkDir = join(tmp, 'link-pkg');
     symlinkSync(storePkg, linkDir);
 
-    const realDir = realpathSync(linkDir);
-    const realEntry = realpathSync(entryFile);
-    assert.equal(relative(linkDir, realEntry).split(sep).includes('node_modules'), true);
-    assert.equal(relative(realDir, realEntry).split(sep).includes('node_modules'), false);
-    assert.equal(existsSync(realEntry), true);
+    const nested = join(storePkg, 'node_modules', 'ignore');
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(join(nested, 'index.js'), 'nested');
+    const out = join(tmp, 'out');
+    copyPackageTree(linkDir, out);
+    assert.equal(readFileSync(join(out, 'index.js'), 'utf8'), 'export default 1;\n');
+    assert.equal(existsSync(join(out, 'node_modules')), false);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

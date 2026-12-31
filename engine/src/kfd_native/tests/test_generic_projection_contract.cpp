@@ -3,9 +3,101 @@
 #include <cassert>
 #include <climits>
 #include <initializer_list>
+#include <cstdio>
+#include <type_traits>
 
 using namespace strata::gfx1101;
+// Reproduce the historical dispatch's priority (wide-only IQ fallbacks
+// differ from K-quants). IDs 1/2/3/4 represent distinct resolved symbols.
+static int legacy_pf(unsigned t,unsigned m,int n,bool base,bool narrow,bool wide,bool xor256) {
+ const bool bn128=m>=256 || (n>=16384&&m>=128);
+ if(t==21) {
+   if(m>=128&&m%128==0&&n>=4096) {if(bn128&&wide)return 3;if(narrow)return 2;}
+ } else if(t==18) {
+   if(m>=256&&m%128==0&&n>=4096&&(bn128?wide:narrow))return bn128&&wide?3:2;
+ } else {
+   if(m>=128&&m%128==0&&n>=4096&&(wide||narrow)) {
+      if(bn128&&wide)return 3;
+      if(narrow)return 2;
+      return 3;
+   }
+   if(t==12&&bn128&&n>=4096&&xor256)return 4;
+ }
+ return base?1:0;
+}
+static void test_wmma() {
+ unsigned pf_cases=0,verify_cases=0;
+ for(unsigned t:{12u,13u,14u,18u,21u}) for(unsigned m:{64u,128u,256u,384u,512u})
+ for(int n:{16,256,4080,4096,6656,16368,16384,19968,32768})
+ for(int k:{256,1024,2048,6656,19968})
+ for(unsigned mask=0;mask<16;mask++){
+   bool base=mask&1,narrow=mask&2,wide=mask&4,xor256=mask&8;
+   WmmaPrefillBank<int> kernels{base?1:0,narrow?2:0,wide?3:0,xor256?4:0};
+   const auto p=prefill_projection(t,WeightLayout::Tile16,InputPrecision::F16,n,k,m,kernels);
+   const int want=legacy_pf(t,m,n,base,narrow,wide,xor256);
+   assert(bool(p)==bool(want));
+   if(p){
+      assert(p->kernel==want);
+      const bool w=want>=3, iq=t==18||t==21;
+      const unsigned tile=want==2||want==3?128:iq?64:32;
+      assert(p->gx==static_cast<uint32_t>((n+(w?127:63))/(w?128:64))&&p->gy==(m+tile-1)/tile);
+      assert(p->threads==(w?256u:128u)&&p->gz==1&&p->dynamic_lds==0);
+      assert(p->abi==(t==12&&want!=2&&want!=3?WmmaAbi::Q4F16:WmmaAbi::F16));
+   }
+   ++pf_cases;
+ }
+ constexpr KernelBank<int> kernels{1,2,3,4,5,6};
+ for(unsigned t:{12u,13u,14u,18u,21u}) for(unsigned m:{16u,32u})
+ for(unsigned sk:{1u,2u,4u}) for(int n:{256,4096,6656,19968}) for(int k:{256,2048,6656,19968}){
+   const auto p=verify_projection(t,WeightLayout::Tile16,t==18||t==21?InputPrecision::I8BlockScale:InputPrecision::F16,n,k,m,sk,kernels);
+   assert(p && p->kernel==kernels.get(quant_op(t).slot));
+   assert(p->gx==(n+63u)/64&&p->gy==m/16&&p->gz==sk&&p->threads==128);
+   assert(p->dynamic_lds==(t==18?16384:0));
+   assert(p->abi==(t==18?WmmaAbi::IQ3XXSI8:t==21?WmmaAbi::IQ3SI8:t==12?WmmaAbi::Q4F16:WmmaAbi::F16));
+   ++verify_cases;
+ }
+ assert(!prefill_projection(8,WeightLayout::Tile16,InputPrecision::F16,256,256,64,WmmaPrefillBank<int>{1,2,3,4}));
+ assert(!prefill_projection(18,WeightLayout::RawGguf,InputPrecision::F16,256,256,64,WmmaPrefillBank<int>{1,2,3,4}));
+ assert(!prefill_projection(18,WeightLayout::Tile16,InputPrecision::I8BlockScale,256,256,64,WmmaPrefillBank<int>{1,2,3,4}));
+ assert(!prefill_projection(18,WeightLayout::Tile16,InputPrecision::F16,256,256,65,WmmaPrefillBank<int>{1,2,3,4}));
+ assert(!verify_projection(18,WeightLayout::Tile16,InputPrecision::F16,256,256,16,1,kernels));
+ assert(!verify_projection(8,WeightLayout::Tile16,InputPrecision::F16,256,256,16,1,kernels));
+ assert(!verify_projection(12,WeightLayout::Tile16,InputPrecision::F16,256,256,16,3,kernels));
+ assert(!verify_projection(12,WeightLayout::Tile16,InputPrecision::F16,1<<28,256,32,4,kernels));
+ assert(!verify_projection(12,WeightLayout::Tile16,InputPrecision::F16,256,256,16,1,KernelBank<int>{}));
+ std::printf("WMMA prefill %u legacy route comparisons, verify %u ABI/grid comparisons\n",pf_cases,verify_cases);
+}
+
+static void test_wmma_wire_args() {
+ constexpr KernelBank<int> kernels{1,2,3,4,5,6};
+ for(unsigned wire:{12u,13u,14u,18u,21u}) {
+   const bool iq=wire==18||wire==21;
+   const auto p=verify_projection(wire,WeightLayout::Tile16,iq?InputPrecision::I8BlockScale:InputPrecision::F16,4096,2048,32,4,kernels);
+   assert(p);
+   int calls=0;
+   auto emit=[&]<class Args>(const Args& a) {
+      ++calls;
+      assert(a.d_w==100 && a.M==32 && a.N==4096 && a.K==2048);
+      if constexpr(std::is_same_v<Args,WmmaIq3xxsI8Args>) {
+          assert(wire==18 && a.d_grid==0 && a.d_xq8==300 && a.d_xscale==400 && a.d_y==500);
+      } else if constexpr(std::is_same_v<Args,WmmaIq3sI8Args>) {
+          assert(wire==21 && a.d_xq8==300 && a.d_xscale==400 && a.d_y==500);
+      } else if constexpr(std::is_same_v<Args,GemmWmmaQ4kArgs>) {
+          assert(wire==12 && a.output_mult==1.f && a.softcap==0.f && a.d_x_f16==200 && a.d_y_f32==500);
+      } else {
+          assert((wire==13||wire==14) && a.d_x_f16==200 && a.d_y_f32==500);
+      }
+      return true;
+   };
+   assert(emit_wmma_arguments(*p,100,200,300,400,500,emit) && calls==1);
+   assert(!emit_wmma_arguments(*p,0,200,300,400,500,emit) && calls==1);
+   assert(!emit_wmma_arguments(*p,100,iq?200:0,iq?0:300,400,500,emit) && calls==1);
+   assert(!emit_wmma_arguments(*p,100,200,300,400,0,emit) && calls==1);
+ }
+}
 int main() {
+ test_wmma();
+ test_wmma_wire_args();
  constexpr KernelBank<int> handles{1,2,3,4,5,6};
  static_assert(handles.get(quant_op(8).slot)==6 && handles.get(quant_op(21).slot)==5 &&
                handles.get(quant_op(13).slot)==2 && handles.get(quant_op(145).slot)==0);

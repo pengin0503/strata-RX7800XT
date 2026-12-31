@@ -457,8 +457,16 @@ void test_per_tensor_alpha_overrides(const std::string& dir) {
         path,
         {
             {"adapter.lora.alpha", 6, kGlobalAlpha},            // global F32 = 16.0
-            {"blk.0.attn_q.weight.alpha", 6, 32.0},             // per-tensor F32 override = 32.0
-            {"blk.1.attn_v.weight.alpha", 12, 6.0},             // per-tensor F64 override = 6.0
+            // Exact-name priority and repeated metadata use the same semantics
+            // with transparent hash (C++20+) and ordered lookup (C++17).
+            {"blk.0.attn_q.weight.alpha", 6, 20.0},
+            {"blk.0.attn_q.weight.alpha", 6, 32.0},             // last identical key wins
+            {"blk.0.attn_q.alpha", 6, 2.0},                     // lower priority
+            {"adapter.lora.alpha.blk.0.attn_q.weight", 6, 4.0}, // lower priority
+            {"adapter.lora.alpha.blk.0.attn_q", 6, 8.0},        // lower priority
+            {"adapter.lora.alpha.attn_q", 6, 12.0},             // suffix fallback
+            {"adapter.lora.alpha.attn_v", 12, 6.0},             // suffix-only F64 override
+            {"adapter.lora.alpha.attn_out", 6, 2.0},            // unknown suffix, no false match
             {"output.weight.alpha", 4, 48.0},                   // per-tensor U32 override = 48.0
             {"blk.2.attn_qkv.weight.alpha", 6, 24.0},           // split GDN QKV override = 24.0 (gdn_z uses global 16.0)
         },

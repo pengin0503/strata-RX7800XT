@@ -2,7 +2,7 @@
 """Unified Codex + AGY KFD Benchmark & Gate Runner (gfx1101 + optional RTX 3060 2-GPU).
 
 Enforces identical conditions across Codex and AGY so benchmark numbers never diverge:
-  - Target + draft GGUF SHA-256 verification with (path, size, mtime_ns) stat cache
+  - Target + draft GGUF SHA-256 verification with stable file-identity cache
   - Binary + HSACO SHA-256 recording
   - One model load for 13 prompts (14 with --include-wrap), or one per prompt with --isolated
   - Native load+repack+IB seconds per process, separate from generation
@@ -39,6 +39,9 @@ from typing import Any
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
+from artifact_fingerprint import DEFAULT_CACHE, fingerprint
+import kfd_placement_screen as placement
+
 try:
     from rx7800xt_glimmer_i8_quality_gate import NEEDLE_CASES  # noqa: E402
 except ImportError:
@@ -52,7 +55,7 @@ except ImportError:
 EXPECTED_TARGET_SHA256 = "ba47aae11691b819069a15b79110d75e0d8444dddf0fa4d62d2155dbea3a4e50"
 EXPECTED_DRAFT_SHA256 = "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2"
 VOCAB_SIZE = 202048
-DEFAULT_SHA_CACHE_PATH = pathlib.Path(tempfile.gettempdir()) / "strata_kfd_sha256_cache.json"
+DEFAULT_SHA_CACHE_PATH = DEFAULT_CACHE
 RUN_SUITES = ("fixed", "chat", "needle", "wrap")
 SWAP_COUNTERS = ("pswpin", "pswpout")
 
@@ -86,38 +89,8 @@ def sha256_file_cached(
     cache_path: pathlib.Path | None = DEFAULT_SHA_CACHE_PATH,
     use_cache: bool = True,
 ) -> str:
-    """Stat-keyed (resolved_path, size, mtime_ns) SHA-256 cache to skip re-hashing 18+ GiB GGUFs."""
-    resolved = path.resolve()
-    st = resolved.stat()
-    key = str(resolved)
-    cache: dict[str, Any] = {}
-    if use_cache and cache_path is not None:
-        try:
-            if cache_path.is_file():
-                cache = json.loads(cache_path.read_text(encoding="utf-8"))
-                entry = cache.get(key)
-                if (
-                    isinstance(entry, dict)
-                    and entry.get("size") == st.st_size
-                    and entry.get("mtime_ns") == st.st_mtime_ns
-                    and isinstance(entry.get("sha256"), str)
-                    and len(entry["sha256"]) == 64
-                ):
-                    return str(entry["sha256"])
-        except (OSError, ValueError):
-            cache = {}
-
-    digest = sha256_file(resolved)
-    if use_cache and cache_path is not None:
-        try:
-            cache[key] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest}
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = cache_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(cache, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp, cache_path)
-        except OSError:
-            pass
-    return digest
+    """Shared exact digest; --no-sha-cache always reads the complete file."""
+    return fingerprint(path, cache_path=cache_path if use_cache else None).sha256
 
 
 def resolve_expected_sha256(path: pathlib.Path, requested: str, default_iq3_sha: str, iq3_hint: str) -> str:
@@ -906,6 +879,12 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
     }
 
 
+def matched_placement_screen(base, cand):
+    return placement.evaluate(base, cand, complete_timings=complete_timings,
+                              compare_case_hashes=compare_case_hashes, aggregate_rates=aggregate_rates,
+                              suites=RUN_SUITES)
+
+
 def format_ab_markdown(diff: dict[str, Any]) -> str:
     base_load = diff["median_load_repack_ib_s"]["base"]
     cand_load = diff["median_load_repack_ib_s"]["cand"]
@@ -1309,13 +1288,15 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true", help="Run hardware-free unit self-test and exit")
     ap.add_argument("--compare-ab", nargs=2, metavar=("BASE_JSON", "CAND_JSON"), type=pathlib.Path, default=None,
                     help="Compare two benchmark JSON reports and print Markdown A/B diff")
+    ap.add_argument("--require-matched-speed", action="store_true",
+                    help="With --compare-ab, compare placement only; emit no speed ratios on incomplete/mismatched evidence")
     ap.add_argument("--model", type=pathlib.Path, default=None)
     ap.add_argument("--draft-model", type=pathlib.Path, default=None)
     ap.add_argument("--expected-model-sha256", default="auto",
                     help="Expected target SHA-256 ('auto' enforces pinned IQ3_S SHA and auto-records Q4_K_M; '' skips)")
     ap.add_argument("--expected-draft-sha256", default="auto",
                     help="Expected draft SHA-256 ('auto' enforces pinned INT4-Q4_K SHA and auto-records Q8_0; '' skips)")
-    ap.add_argument("--no-sha-cache", action="store_true", help="Disable (path, size, mtime_ns) SHA-256 stat cache")
+    ap.add_argument("--no-sha-cache", action="store_true", help="Read every artifact in full instead of reusing stable local file digests")
     ap.add_argument(
         "--depth-json",
         type=pathlib.Path,
@@ -1352,6 +1333,8 @@ def main() -> int:
     ap.add_argument("--output", type=pathlib.Path, default=None)
     args = ap.parse_args()
 
+    if args.require_matched_speed and not args.compare_ab:
+        ap.error("--require-matched-speed needs --compare-ab BASE CAND")
     if args.fit_batch_kv and (args.isolated or args.serve_bench or args.kv_2bit):
         ap.error("--fit-batch-kv requires a single-load batch with FP16 KV and no server")
     if args.self_test:
@@ -1359,6 +1342,10 @@ def main() -> int:
     if args.compare_ab is not None:
         base_doc = json.loads(args.compare_ab[0].read_text(encoding="utf-8"))
         cand_doc = json.loads(args.compare_ab[1].read_text(encoding="utf-8"))
+        if args.require_matched_speed:
+            screen = matched_placement_screen(base_doc, cand_doc)
+            print(json.dumps(screen, indent=2))
+            return 0 if screen["comparable"] else 1
         diff = compare_ab_reports(base_doc, cand_doc)
         print(format_ab_markdown(diff))
         print("\n" + json.dumps(diff, indent=2))
@@ -1398,8 +1385,13 @@ def main() -> int:
     except ValueError as exc:
         ap.error(str(exc))
     use_sha_cache = not args.no_sha_cache
-    model_sha = sha256_file_cached(args.model, use_cache=use_sha_cache)
-    draft_sha = sha256_file_cached(args.draft_model, use_cache=use_sha_cache)
+    artifacts = {}
+    def record(path):
+        fp = fingerprint(path, cache_path=DEFAULT_CACHE if use_sha_cache else None)
+        artifacts[path] = fp
+        return fp.sha256
+    model_sha = record(args.model)
+    draft_sha = record(args.draft_model)
     exp_model_sha = resolve_expected_sha256(args.model, args.expected_model_sha256, EXPECTED_TARGET_SHA256, "iq3_s")
     exp_draft_sha = resolve_expected_sha256(args.draft_model, args.expected_draft_sha256, EXPECTED_DRAFT_SHA256, "int4-q4_k")
     if exp_model_sha and model_sha != exp_model_sha:
@@ -1410,8 +1402,8 @@ def main() -> int:
     hashes = {
         "model": model_sha,
         "draft_model": draft_sha,
-        "binary": sha256_file_cached(args.binary, use_cache=use_sha_cache),
-        "hsaco": {p.name: sha256_file_cached(p, use_cache=use_sha_cache) for p in sorted(args.hsaco_dir.glob("*.hsaco"))},
+        "binary": record(args.binary),
+        "hsaco": {p.name: record(p) for p in sorted(args.hsaco_dir.glob("*.hsaco"))},
     }
 
     variant_flags = [] if args.variant == "default" else [f"--{args.variant}"]
@@ -1431,6 +1423,11 @@ def main() -> int:
     env = os.environ.copy()
     env["STRATA_HIP_SAFE_CAP_MIB"] = env["STRATA_VRAM_CAP_MIB"] = str(args.max_vram_mib)
     sample_nv = args.gpu2 != "off"
+    # Only placement settings may differ for the optional matched comparison.
+    common_options = [args.dflash2, args.ctx, args.shortlist, args.variant, args.wmma_tail,
+                      args.kv_2bit, args.fit_batch_kv, args.max_vram_mib]
+    zero_swap_start = placement.zero_swap_used()
+    host_context = placement.placement_context(args.card, common_options, env)
 
     if len(NEEDLE_CASES) != 3:
         raise RuntimeError("Expected all three Needle cases")
@@ -1635,6 +1632,11 @@ def main() -> int:
         baseline_mismatches=baseline_mismatches, max_vram_mib=args.max_vram_mib,
         serve_bench=serve_bench_res, workload_sha256=workload_sha256,
     )
+    report["zero_swap_at_bounds"] = zero_swap_start and placement.zero_swap_used()
+    report["placement_context"] = host_context
+    report["artifact_set_stable"] = (all(fp.still_current(path) for path, fp in artifacts.items())
+             and {p.name for p in args.hsaco_dir.glob("*.hsaco")} == set(hashes["hsaco"]))
+    report["gates"]["artifact_set_stable"] = report["artifact_set_stable"]
     report["process_energy"] = summarize_process_energy(process_energy_records)
     report["card"] = args.card
     report["wmma_tail"] = args.wmma_tail

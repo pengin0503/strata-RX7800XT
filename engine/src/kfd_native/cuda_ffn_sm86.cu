@@ -17,6 +17,7 @@
 
 #include "cuda_ffn_sm86.hpp"
 #include "cuda_ffn_relay.hpp"
+#include "hetero_execution_cost.hpp"
 #include "../glimmer/glimmer_q6k_bytes.hpp"
 
 #include <cuda_fp16.h>
@@ -29,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifndef GGML_COMMON_DECL_CUDA
@@ -1976,7 +1978,7 @@ struct CudaFfnEngine::Impl {
     float*    h_y_f32[2]{nullptr, nullptr};
     uint16_t* h_y_f16[2]{nullptr, nullptr};
     uint8_t*  h_upload_stg{nullptr};
-    static constexpr size_t kUploadSlotBytes = 4u << 20;
+    static constexpr size_t kUploadSlotBytes = hetero::kCudaUploadSlotBytes;
 
     int8_t*   d_x_i8[2]{nullptr, nullptr};
     uint16_t* d_x_f16[2]{nullptr, nullptr};
@@ -1991,7 +1993,7 @@ struct CudaFfnEngine::Impl {
     uint64_t  d_repack_cap{0};
 
     // Optional 70/30 Vocab-Parallel Q6_K LM-Head slice on RTX 3060 (Pillar 2C)
-    static constexpr int32_t kLmMaxRows = 32;
+    static constexpr int32_t kLmMaxRows = hetero::kCudaLmMaxRows;
     uint8_t*          d_lm_w{nullptr};
     uint64_t          lm_w_bytes{0};
     int32_t           lm_v_nv{0};
@@ -2350,11 +2352,33 @@ DeviceInfo CudaFfnEngine::probe(int device_index) {
     return info;
 }
 
+DeviceInfo CudaFfnEngine::probe_best() {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess) return {};
+    DeviceInfo best{};
+    for (int i = 0; i < count; ++i) {
+        // Never allocate a context on an unsupported device.
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, i) != cudaSuccess ||
+            prop.major != 8 || prop.minor != 6) continue;
+        auto candidate = probe(i);
+        if (candidate.better_than(best)) best = std::move(candidate);
+    }
+    if (best.supports_native_ffn() && cudaSetDevice(best.device_index) != cudaSuccess) return {};
+    return best;
+}
+
 bool CudaFfnEngine::init(int device_index, uint32_t num_layers, int32_t H, int32_t I_nv,
                          int32_t max_batch, bool use_fp16_d2h, std::string* err) {
     destroy();
     if (num_layers == 0 || H <= 0 || I_nv <= 0 || (H & 255) != 0 || (I_nv & 255) != 0 || max_batch < 1) {
         if (err) *err = "Invalid CudaFfnEngine dimensions (H and I_nv must be positive multiples of 256)";
+        return false;
+    }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device_index) != cudaSuccess ||
+        prop.major != 8 || prop.minor != 6) {
+        if (err) *err = "Native FFN requires a CUDA device with sm_86";
         return false;
     }
     auto& d = *impl_;
@@ -2469,7 +2493,14 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
     cudaError_t ce = cudaSetDevice(d.device_index);
     if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaSetDevice"); return false; }
 
-    const uint64_t max_b = std::max({desc.bytes_gate, desc.bytes_up, desc.bytes_down});
+    // Every Tile8 group is independent; a full-matrix raw duplicate is unnecessary.
+    const uint64_t max_b = std::min<uint64_t>(Impl::kUploadSlotBytes,
+                                              std::max({desc.bytes_gate, desc.bytes_up, desc.bytes_down}));
+    if (std::max({desc.bytes_gate / d.I_nv, desc.bytes_up / d.I_nv,
+                  desc.bytes_down / d.H}) > Impl::kUploadSlotBytes / 8) {
+        if (err) *err = "FFN row group exceeds tiled upload capacity";
+        return false;
+    }
     if (!d.h_upload_stg) {
         ce = cudaHostAlloc(&d.h_upload_stg, 2 * Impl::kUploadSlotBytes, cudaHostAllocDefault);
         if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaHostAlloc upload_stg"); return false; }
@@ -2494,28 +2525,37 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
             ce = cudaEventSynchronize(d.ev_h2d_done[s]);
             return ce == cudaSuccess;
         };
-        auto submit = [&](int s, const uint8_t* data, size_t offset, size_t size) {
-            ce = cudaMemcpyAsync(d.d_repack_tmp + offset, data, size, cudaMemcpyHostToDevice, d.stream_comp);
-            if (ce == cudaSuccess) ce = cudaEventRecord(d.ev_h2d_done[s], d.stream_comp);
+        const auto row_b = bytes / N;
+        auto submit = [&](int slot, const uint8_t* data, size_t offset, size_t size) {
+            // CUDA consumes chunks in-order on one stream. The event is for
+            // reusing the host slot only; the next DMA cannot overwrite this
+            // device scratch until its repack has consumed it.
+            ce = cudaMemcpyAsync(d.d_repack_tmp, data, size, cudaMemcpyHostToDevice, d.stream_comp);
+            if (ce != cudaSuccess) return false;
+            ce = cudaEventRecord(d.ev_h2d_done[slot], d.stream_comp);
+            if (ce != cudaSuccess) return false;
+            const auto rows = static_cast<int32_t>(size / row_b);
+            const dim3 grid(static_cast<uint32_t>(rows / 8), static_cast<uint32_t>(K / 256));
+            auto* dst = dst_dev + offset;
+            if (qt == kGgmlIq3Xxs)
+                repack_iq3xxs_tile8_kernel<<<grid, 32, 0, d.stream_comp>>>(d.d_repack_tmp, dst, rows, K / 256);
+            else if (qt == kGgmlIq3S)
+                repack_iq3s_tile8_kernel<<<grid, 32, 0, d.stream_comp>>>(d.d_repack_tmp, dst, rows, K / 256);
+            else if (qt == kGgmlQ4K)
+                repack_q4k_tile8_kernel<<<grid, 32, 0, d.stream_comp>>>(d.d_repack_tmp, dst, rows, K / 256);
+            else if (qt == kGgmlQ5K)
+                repack_q5k_tile8_kernel<<<grid, 32, 0, d.stream_comp>>>(d.d_repack_tmp, dst, rows, K / 256);
+            else if (qt == kGgmlQ6K)
+                repack_q6k_tile8_kernel<<<grid, 32, 0, d.stream_comp>>>(d.d_repack_tmp, dst, rows, K / 256);
+            else return false;
+            ce = cudaGetLastError();
             return ce == cudaSuccess;
         };
-        if (!stage_weight_upload(d.h_upload_stg, Impl::kUploadSlotBytes, raw, N, bytes / N, stride,
-                                 wait, submit)) {
+        if (!stage_weight_upload(d.h_upload_stg, Impl::kUploadSlotBytes, raw, N, row_b, stride,
+                                 wait, submit, 8)) {
             (void)cudaStreamSynchronize(d.stream_comp);
-            if (err) *err = ce == cudaSuccess ? "Invalid CUDA upload row" : cuda_err_str(ce, "H2D repack_tmp");
+            if (err) *err = ce == cudaSuccess ? "Invalid CUDA upload row group" : cuda_err_str(ce, "H2D repack_tmp");
             return false;
-        }
-        const dim3 grid(static_cast<uint32_t>(N / 8), static_cast<uint32_t>(K / 256));
-        if (qt == kGgmlIq3Xxs) {
-            repack_iq3xxs_tile8_kernel<<<grid, 32, 0, d.stream_comp>>>(d.d_repack_tmp, dst_dev, N, K / 256);
-        } else if (qt == kGgmlIq3S) {
-            repack_iq3s_tile8_kernel<<<grid, 32, 0, d.stream_comp>>>(d.d_repack_tmp, dst_dev, N, K / 256);
-        } else if (qt == kGgmlQ4K) {
-            repack_q4k_tile8_kernel<<<grid, 32, 0, d.stream_comp>>>(d.d_repack_tmp, dst_dev, N, K / 256);
-        } else if (qt == kGgmlQ5K) {
-            repack_q5k_tile8_kernel<<<grid, 32, 0, d.stream_comp>>>(d.d_repack_tmp, dst_dev, N, K / 256);
-        } else if (qt == kGgmlQ6K) {
-            repack_q6k_tile8_kernel<<<grid, 32, 0, d.stream_comp>>>(d.d_repack_tmp, dst_dev, N, K / 256);
         }
         ce = cudaStreamSynchronize(d.stream_comp);
         if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "repack sync"); return false; }
@@ -2582,7 +2622,7 @@ bool CudaFfnEngine::upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int
     }
 
     // Chunked streaming upload + Tile-8-SOA repack (only ~21 MiB peak scratch VRAM!)
-    constexpr int32_t kChunkRows = 4096; // multiple of 8
+    constexpr int32_t kChunkRows = hetero::kCudaLmChunkRows; // multiple of 8
     const size_t chunk_bytes = static_cast<size_t>(std::min(V_nv, kChunkRows)) * row_bytes;
     uint8_t* d_tmp = nullptr;
     uint8_t* h_tmp = nullptr;

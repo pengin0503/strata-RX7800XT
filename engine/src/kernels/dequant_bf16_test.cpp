@@ -32,6 +32,14 @@ bool cpu_block(int type, const uint8_t* b, float* out) {
     case 6: dequantize_q5_0(b, out); return true;
     case 7: dequantize_q5_1(b, out); return true;
     case 8: dequantize_q8_0(b, out); return true;
+    case 10: {
+        const float d=fp16_to_fp32(read_u16(b+80)), dm=fp16_to_fp32(read_u16(b+82));
+        for(int i=0;i<256;++i) {
+            const int sc=b[i/16], code=(b[16+32*(i/128)+i%32]>>(2*((i/32)%4))) & 3;
+            out[i]=d*(sc&15)*float(code)-dm*(sc>>4);
+        }
+        return true;
+    }
     case 11: dequantize_q3_K(b, out); return true;
     case 12: dequantize_q4_K(b, out); return true;
     case 13: dequantize_q5_K(b, out); return true;

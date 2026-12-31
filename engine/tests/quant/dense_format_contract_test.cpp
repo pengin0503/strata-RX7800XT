@@ -2,6 +2,7 @@
 // from a wire geometry, or a model name. No runtime SDK, GPU or model.
 #include "strata/kernels/dense_formats.hpp"
 #include "strata/kernels/dense_q4_1_group.hpp"
+#include "strata/kernels/dense_q2_k_group.hpp"
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/fp16.hpp"
 #include <array>
@@ -24,7 +25,7 @@ int main(int argc, char** argv) {
         const auto* ref = quant::type_info(t);
         int be = 0, bb = 0;
         check(ref && block_geometry(t, be, bb) && be == ref->blck && size_t(bb) == ref->bytes);
-        check(f.trial == (t == 3) && (f.trial || d::admitted(t)));
+        check(f.trial == (t == 3 || t == 10) && (f.trial || d::admitted(t)));
         check(d::valid_slice(t, 1, 3, be, be, 2));
         check(!d::valid_slice(t, -1, 1, be, be, 2));
         check(!d::valid_slice(t, 0, 0, be, be, 2));
@@ -35,9 +36,10 @@ int main(int argc, char** argv) {
         check(!d::valid_slice(t, 0, INT64_MAX, be, be, 4));
         check(d::valid_slice(t, 0, 3, be, be + 8, 2) == d::group(f.expansion));
     }
-    check(count >= 18 && trial == 1);
+    check(count == 19 && trial == 2);
     const bool expect_trial = argc == 2 && std::strcmp(argv[1], "--q4-1-opt-in") == 0;
     check(d::admitted(3) == expect_trial);
+    check(d::admitted(10) == (argc == 2 && std::strcmp(argv[1], "--q2-k-opt-in")==0));
     // 4 distinct rows; group offsets matter. Independent scalar decoder owns
     // the half/minimum conversion and wire interpretation.
     std::array<uint8_t, 80> wire{};
@@ -55,5 +57,14 @@ int main(int argc, char** argv) {
             kernels::dense_q4_1_group(wire.data(),g,half,[&](int k,float x){got[g*32+k]=x;});
         check(std::memcmp(reference,got,sizeof(got)) == 0);
     }
-    std::printf("dense format contract: %d checks, %d formats, 32768 Q4_1 values match\n",checks,count);
+    std::array<uint8_t,168> q2{};
+    for(int i=0;i<256;++i) {
+        for(int k=0;k<168;++k) q2[k]=uint8_t(i*17+31*k);
+        for (int b=0;b<2;++b) { q2[b*84+81]=uint8_t(0x2c+b*4); q2[b*84+83]=0x40; }
+        float got[512],ref[512];
+        check(quant::dequant_row(quant::Type::Q2_K,q2.data(),ref,512));
+        for(int g=0;g<16;++g) kernels::dense_q2_k_group(q2.data(),g,half,[&](int j,float x){got[g*32+j]=x;});
+        check(std::memcmp(got,ref,sizeof(got))==0);
+    }
+    std::printf("dense format contract: %d checks, %d formats, 32768 Q4_1 and 131072 Q2_K values match\n",checks,count);
 }

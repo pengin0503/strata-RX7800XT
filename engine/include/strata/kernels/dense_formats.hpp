@@ -20,8 +20,10 @@ inline bool admitted(int t) noexcept {
     const auto f = get(t);
     if (f.expansion == Expansion::none) return false;
     if (!f.trial) return true; // Existing formats do not read the environment.
-    if (t != static_cast<int>(quant::Type::Q4_1)) return false; // never opt in an unrelated future wire type
-    const char* value = std::getenv("STRATA_DENSE_Q4_1");
+    const char* flag = t == int(quant::Type::Q4_1) ? "STRATA_DENSE_Q4_1" :
+                       t == int(quant::Type::Q2_K) ? "STRATA_DENSE_Q2_K" : nullptr;
+    if (!flag) return false;
+    const char* value = std::getenv(flag);
     return value && value[0] == '1' && value[1] == '\0';
 }
 constexpr bool group(Expansion e) noexcept { return e == Expansion::group || e == Expansion::wide; }

@@ -20,7 +20,13 @@ class TestQwen435BSwiftGgufR27R28(unittest.TestCase):
         session = (ROOT / "engine/src/core/session.cpp").read_text()
         self.assertIn("(!overlap || dump_layers != nullptr) && cudaStreamSynchronize(cs)", session)
         gen = (ROOT / "engine/src/program/generate.cpp").read_text()
-        self.assertIn("if (lv_res > (int) kVramSafeMib) lv_res = (int) kVramSafeMib;", gen)
+        # Only an active CUDA DFlash2 offload may reduce the ordinary HIP reserve;
+        # both branches clamp rather than raising a smaller request.
+        begin = gen.index("int hip_auto_res = (int) kVramSafeMib;")
+        end = gen.index("if (lv_res < o.vram_reserve_mib)", begin)
+        reserve = gen[begin:end]
+        self.assertIn("if (use_df2 && df2.cuda_offload_active() && hip_auto_res > 384) hip_auto_res = 384;", reserve)
+        self.assertIn("if (lv_res > hip_auto_res) lv_res = hip_auto_res;", reserve)
         self.assertIn("cudaMemcpyAsync(final_r_host.data(), ss.R", gen)
 
     def test_r27_iq3s_native_b64_nt_and_down_dual_row(self):

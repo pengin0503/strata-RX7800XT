@@ -18,7 +18,9 @@
  */
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, lstatSync, mkdtempSync, renameSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { copyPackageTree } from './copy-package-tree.mjs';
 import { createHash } from 'node:crypto';
 import { flattenPnpm } from './flatten-pnpm.mjs';
 import { lostPackages, missingHarnessImports, pruneStaged, stagedPackages } from './harness-prune.mjs';
@@ -38,7 +40,8 @@ import { stageStrata, smokeStage } from './stage-strata-harness.mjs';
 const args = process.argv.slice(2);
 const opt = (name, fallback) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : fallback; };
 const src = resolve(opt('src', process.env.STRATA_HARNESS_SRC ?? ''));
-const destination = resolve(opt('out', join(import.meta.dirname, '..', 'src-tauri', 'resources', 'harness')));
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const destination = resolve(opt('out', join(scriptDir, '..', 'src-tauri', 'resources', 'harness')));
 if (!opt('src', process.env.STRATA_HARNESS_SRC) || !existsSync(join(src, 'apps', 'cli', 'lib', 'bin.js'))) {
   console.error('Give --src <a built Harness checkout> (apps/cli/lib/bin.js must exist).');
   process.exit(2);
@@ -51,7 +54,7 @@ const platform = process.platform;
 // both filed by Windows users, were fixed in the repo but never reached the Windows installer). The commit is decided here, before anything is
 // built: the checkout's own HEAD, which must agree with STRATA_HARNESS_COMMIT when that is set, and which must be the pinned commit unless
 // --allow-other-commit is given (a try-out of a newer Harness; its BUNDLE.json then fails tools/packaging/check_harness_bundle.py on purpose).
-const pin = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'harness-pin.json'), 'utf8'));
+const pin = JSON.parse(readFileSync(join(scriptDir, '..', 'harness-pin.json'), 'utf8'));
 const legacy = args.includes('--legacy-harness');
 let commit = null;
 {
@@ -139,8 +142,7 @@ while (queue.length) {
   if (!existsSync(from)) continue; // an optional package for another platform, or not installed in the source: nothing to copy
   const to = join(out, 'node_modules', ...name.split('/'));
   mkdirSync(join(to, '..'), { recursive: true });
-  const realFrom = realpathSync(from);
-  cpSync(realFrom, to, { recursive: true, dereference: true, filter: f => !relative(realFrom, f).split(sep).includes('node_modules') });
+  copyPackageTree(from, to);
   added.push(name);
   queue.push(...requirementsOf(join(to, 'package.json')).filter(n => !resolvable(n)));
 }
@@ -169,7 +171,7 @@ if (browserDir) {
     for (const [name, dir] of parts) {
       const to = join(out, 'node_modules', ...name.split('/'));
       mkdirSync(join(to, '..'), { recursive: true });
-      cpSync(realpathSync(dir), to, { recursive: true, dereference: true, filter: f => !relative(dir, f).split(sep).includes('node_modules') });
+      copyPackageTree(dir, to);
     }
     console.log(`browser tool server added: ${parts.map(([n]) => n).join(', ')}`);
   } else if (pin.browser) throw Error('Pinned Playwright libraries missing from the package store.');

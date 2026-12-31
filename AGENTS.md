@@ -9,6 +9,7 @@
 - A trusted, installed local engine is an interim route when the native graph is incompatible. Keep recognized, runnable, correct and measured-fast separate. Use explicit RX/RTX placement, reject unsupported paths, and never silently substitute CPU, swap or SSD.
 - Retain the [performance and quality specification][spec] as the historical stretch target for applicable workloads: **260 tok/s ordinary decode, 1,000 committed tok/s speculative decode, 12,000 tok/s fresh 8K prefill, native 1,048,576-token context**. Do not imply these numbers for new artifacts. Measure short/long quality, reasoning, coding, Japanese and stability independently of speed.
 - Prioritize first valid local inference and first trustworthy benchmark. Reuse incremental Linux builds and checked hardware fixtures; compare identical artifacts and record unavailable metrics as unknown. Prefer native KFD for AMD and CUDA for NVIDIA; do not replace a proven route with an unmeasured generic fallback.
+- **Remote validation (owner, 2026-12-31):** full builds are optional in Dot cloud; prefer affected kernel/TU compilation and focused regression tests. The owner builds and measures on the target board. State any unverified full build or runtime explicitly.
 - Profile, implement, build, measure and iterate autonomously. Reversible in-scope changes, including breaking changes and deletions of superseded paths, need no approval. Escalate only irreversible user data loss or physical hardware damage risks.
 
 ## Target hardware & Ubuntu profile
@@ -27,6 +28,8 @@ Stock RX 7800 XT (`gfx1101`, 60 CUs, Wave32, LDS <= 32,768 B, 64 MiB MALL, 16 GB
 4. Check KLD, Needle and zero unintended spill with `tools/agy_kld_regression_guard.py`; record via `tools/agy_session_logger.py`. Remote agents: run hardware-free verification, leave hardware reproduction commands, and never fabricate hardware measurements.
 
 ## Hard invariants
+
+- On the Linux board, check that the runtime user can open `/dev/kfd` and the RX 7800 XT render node. A cloud compile without these devices verifies the build, not GPU execution.
 
 - OS swap and unintended SSD spill: **0 B**. Keep `STRATA_DRIVE_TEMP` UNSET. Deliberate RAM/SSD PLE placement is allowed when measured.
 - Adopt reproducible target-hardware gains with **ΔKLD ≤ 0.005 (hard cap 0.006)**, **Needle 3/3**, stability, and zero unintended spill. Delete superseded paths directly after validation; Git history is the rollback mechanism.

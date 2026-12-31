@@ -171,16 +171,7 @@ struct alignas(8) RmsNormBatchedF16I8Args {
     float    eps;
 };
 
-struct alignas(8) WmmaIq3xxsI8Args {
-    uint64_t d_w;
-    uint64_t d_xq8;
-    uint64_t d_xscale;
-    uint64_t d_grid;
-    uint64_t d_y;
-    int32_t  M;
-    int32_t  N;
-    int32_t  K;
-};
+using strata::gfx1101::WmmaIq3xxsI8Args;
 
 struct alignas(8) WmmaIq3xxsI8PairArgs {
     uint64_t d_w0;
@@ -210,15 +201,7 @@ struct alignas(8) WmmaIq3xxsI8FusedGuArgs {
     int32_t  K;
 };
 
-struct alignas(8) WmmaIq3sI8Args {
-    uint64_t d_w;
-    uint64_t d_xq8;
-    uint64_t d_xscale;
-    uint64_t d_y;
-    int32_t  M;
-    int32_t  N;
-    int32_t  K;
-};
+using strata::gfx1101::WmmaIq3sI8Args;
 
 struct alignas(8) WmmaIq3sI8FusedGuArgs {
     uint64_t d_wg;
@@ -274,16 +257,7 @@ struct alignas(8) QkNormRopeKvStoreBatchedArgs {
     int32_t  part_stride;
 };
 
-struct alignas(8) GemmWmmaQ4kArgs {
-    uint64_t d_w;
-    uint64_t d_x_f16;
-    uint64_t d_y_f32;
-    int32_t  M;
-    int32_t  N;
-    int32_t  K;
-    float    output_mult;
-    float    softcap;
-};
+using strata::gfx1101::GemmWmmaQ4kArgs;
 
 struct alignas(8) QkNormRopeKvStoreIndirectArgs {
     uint64_t d_q;
@@ -365,14 +339,7 @@ struct alignas(8) KvPairSplitk1WaveArgs {
 };
 static_assert(sizeof(KvPairSplitk1WaveArgs) == 56);
 
-struct alignas(8) GemmWmmaTile16Args {
-    uint64_t d_w;
-    uint64_t d_x_f16;
-    uint64_t d_y_f32;
-    int32_t  M;
-    int32_t  N;
-    int32_t  K;
-};
+using strata::gfx1101::GemmWmmaTile16Args;
 
 struct alignas(8) GemmWmmaPairPf64Args {
     uint64_t d_w0;
@@ -396,16 +363,7 @@ struct alignas(8) GemmWmmaFusedGuPf64Args {
     int32_t  K;
 };
 
-struct alignas(8) GemmWmmaQ4kPfArgs {
-    uint64_t d_w;
-    uint64_t d_x_f16;
-    uint64_t d_y_f32;
-    int32_t  M;
-    int32_t  N;
-    int32_t  K;
-    float    output_mult;
-    float    softcap;
-};
+
 
 struct alignas(8) PostNormResNextNormBatchedF16Args {
     uint64_t d_res;
@@ -1467,13 +1425,13 @@ int main(int argc, char** argv) {
             std::cerr << "[FAIL] --gpu2 cuda requires rebuilt glimmer_hsaco_offline with hetero post-norm kernels\n";
             return 1;
         }
-        nv_dev = cuda_ffn::CudaFfnEngine::probe(0);
+        nv_dev = cuda_ffn::CudaFfnEngine::probe_best();
         if (!nv_dev.available) {
             if (gpu2_auto) {
                 std::cout << "[HETERO 2GPU] --gpu2 auto: no CUDA device found, falling back to 1-GPU RX 7800 XT\n";
                 gpu2_cuda = false;
             } else {
-                std::cerr << "[FAIL] --gpu2 cuda requested but no CUDA device was found\n";
+                std::cerr << "[FAIL] --gpu2 cuda requested but no compatible sm_86 CUDA device was found\n";
                 return 1;
             }
         }
@@ -1511,6 +1469,9 @@ int main(int argc, char** argv) {
         // Pillar 2C: 65/35 Vocab-Parallel 202K Q6_K LM-Head split (reclaims 368.2 MiB on RX 7800 XT, KL = 0)
         const char* no_lm_split_env = std::getenv("STRATA_KFD_NO_LM_SPLIT");
         const bool force_no_lm_split = no_lm_split_env && no_lm_split_env[0] == '1';
+        const hetero::HeteroExecutionShape exec_shape{
+            static_cast<uint32_t>(H), static_cast<uint32_t>(L), hetero::kCudaFfnBatch};
+        uint64_t nv_lm_host_bytes = 0;
         uint64_t nv_lm_reserve_bytes = 0ull;
         if (!force_no_lm_split && dump_logits_path.empty() &&
             k_lm_red_pair && k_lm_red_pair->private_segment_fixed_size == 0u &&
@@ -1531,7 +1492,9 @@ int main(int argc, char** argv) {
                 lm_split_on = true;
                 lm_v_amd = kVAmd;
                 lm_v_nv  = kVNv;
-                nv_lm_reserve_bytes = nv_lm_b + (32ull << 20);
+                nv_lm_reserve_bytes = nv_lm_b + std::max<uint64_t>(32ull << 20,
+                    exec_shape.lm_device_extra_bytes(kVNv, lm_row_b));
+                nv_lm_host_bytes = exec_shape.lm_host_bytes(kVNv, lm_row_b);
                 // 70/30 exact split supersedes the 502 MiB 3-bit screen on RX 7800 XT.
                 disable_head_screen = true;
                 sum_non_ffn_bytes += static_cast<uint64_t>(lm_v_amd) * lm_row_b;
@@ -1572,7 +1535,7 @@ int main(int argc, char** argv) {
             I, gpu2_split_blocks, dflash2_on, sum_ffn_bytes,
             sum_non_ffn_bytes + est_swa_kv + est_glob_kv + est_df2 + est_scratch,
             hs_reserve, !disable_head_screen,
-            amd_cap, nv_free_for_ffn, gpu2_fp16_d2h);
+            amd_cap, nv_free_for_ffn, gpu2_fp16_d2h, exec_shape);
         hetero_plan = plan_hs.plan;
         if (!plan_hs.use_head_screen) {
             disable_head_screen = true;
@@ -1589,8 +1552,28 @@ int main(int argc, char** argv) {
             std::cerr << "[FAIL] Unable to compute valid heterogeneous 2-GPU split plan\n";
             return 1;
         }
+        const auto relay_layout = hetero::HeteroGttLayout::compute(H, 32, std::max<int32_t>(max_prefill_m, 64));
+        const uint64_t additional_pin = exec_shape.cuda_host_bytes() + nv_lm_host_bytes + relay_layout.total_bytes;
+        const auto host_budget = probe_host_ram_budget();
+        // Existing system/cgroup pin policy; no pageable/SSD fallback when
+        // these mandatory CUDA and KFD relay allocations cannot fit.
+        if (additional_pin > host_budget.safe_pin_ceiling_bytes) {
+            std::cerr << "[FAIL] Heterogeneous relay requires " << additional_pin
+                      << " pinned host bytes, safe budget " << host_budget.safe_pin_ceiling_bytes << "\n";
+            return 1;
+        }
+        std::cout << "[HETERO PLAN] predicted wire only (not inference timing): "
+                  << "AR " << exec_shape.relay_bytes(1, false) << " B/"
+                  << exec_shape.relay_ms(1, false) << " ms; Verify16 "
+                  << exec_shape.relay_bytes(16, gpu2_fp16_d2h) << " B/"
+                  << exec_shape.relay_ms(16, gpu2_fp16_d2h) << " ms; PF"
+                  << max_prefill_m << " FP16/FP32 return "
+                  << exec_shape.relay_bytes(max_prefill_m, true) << "/"
+                  << exec_shape.relay_bytes(max_prefill_m, false) << " B; CUDA scratch "
+                  << (exec_shape.cuda_scratch_bytes(hetero_plan.I_nv) >> 20) << " MiB; host pin +"
+                  << (additional_pin >> 20) << " MiB\n";
         std::string herr;
-        if (!hetero_rt.init(drv, 0, L, H, hetero_plan.I_nv, /*max_i8_m=*/32,
+        if (!hetero_rt.init(drv, nv_dev.device_index, L, H, hetero_plan.I_nv, /*max_i8_m=*/32,
                             std::max<int32_t>(max_prefill_m, 64), hetero_plan.verify_fp16_d2h,
                             &herr, zero_init)) {
             std::cerr << "[FAIL] Hetero2GpuRuntime init: " << herr << "\n";
@@ -2775,6 +2758,9 @@ int main(int argc, char** argv) {
             } else if (use_shared_row && rows <= 16) {
                 // Allocation length must not change the floating-point reduction order.
                 const int32_t ns = select_shared_row_splits(is_swa, swa_ar, ctx_len);
+                constexpr SharedRowGeometry geometry{GlimmerConfig::kNumQHeads,
+                    GlimmerConfig::kNumKvHeads,GlimmerConfig::kHeadDim,
+                    SharedRowPrecision::F32QF16KV,SharedRowGate::Sigmoid};
                 SharedRowAttnSplitArgs sargs{};
                 sargs.q = d_q_va; sargs.k_cache_f16 = lv.k_cache; sargs.v_cache_f16 = lv.v_cache;
                 sargs.part_o = part_o; sargs.part_m = part_m; sargs.part_l = part_l;
@@ -2787,7 +2773,7 @@ int main(int argc, char** argv) {
                     // Overlap independent gate projection with k_sr_split (does not read d_gate_va)
                     // while preserving exact validated grid dimensions for both split and combine.
                     if (!emit_shared_row_attention_with_hook(
-                            ib, arena, drv, *k_sr_split, *k_sr_combine, sargs, cargs,
+                            ib, arena, drv, *k_sr_split, *k_sr_combine, geometry, sargs, cargs,
                             [&]() -> bool {
                                 return emit_row_proj(lv.w_gate, lv.qt_gate,
                                                      d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
@@ -2795,7 +2781,7 @@ int main(int argc, char** argv) {
                             })) return 1;
                     dispatches += 2u;
                 } else {
-                    if (!emit_shared_row_attention(ib, arena, drv, *k_sr_split, *k_sr_combine, sargs, cargs)) return 1;
+                    if (!emit_shared_row_attention(ib, arena, drv, *k_sr_split, *k_sr_combine, geometry, sargs, cargs)) return 1;
                     dispatches += 2u;
                 }
             } else if (rows > 1 && k_pf64_gqa16) {
@@ -2999,117 +2985,30 @@ int main(int argc, char** argv) {
         };
         const int m = static_cast<int>(rows);
         const uint32_t gy64 = (rows + 63u) / 64u;
-        const uint32_t gy32 = (rows + 31u) / 32u;
+        using namespace strata::gfx1101;
+        using Handle = const elf::ResolvedKernel*;
+        // All kernel slots are resolved by exact symbol above, not a model name.
+        const KernelBank<WmmaPrefillBank<Handle>> pf_kernels{
+            {k_wmma_q4k_pf,k_wmma_q4k_pf128_128,k_wmma_q4k_pf128_256,k_wmma_q4k_xor256},
+            {k_wmma_q5k_pf,k_wmma_q5k_pf128_128,k_wmma_q5k_pf128_256,nullptr},
+            {k_wmma_q6k_pf,k_wmma_q6k_pf128_128,k_wmma_q6k_pf128_256,nullptr},
+            {k_wmma_xxs_pf64,k_wmma_xxs_xor128_128,k_wmma_xxs_xor128_256,nullptr},
+            {k_wmma_iq3s_pf64,k_wmma_iq3s_pf128_128,k_wmma_iq3s_pf128_256,nullptr},
+            {}};
         auto emit_wmma_proj = [&](uint64_t w_va, uint32_t qt, uint64_t x_f16_va, uint64_t y_f32_va, int32_t N, int32_t K) -> bool {
-            Result<void> r{};
-            const uint32_t gx64  = static_cast<uint32_t>((N + 63) / 64);
-            const uint32_t gx128 = static_cast<uint32_t>((N + 127) / 128);
-            const bool use_bn128 = (rows >= 256u) || (N >= 16384 && rows >= 128u);
-            if (qt == 21u) {
-                if (rows >= 128u && (rows % 128u == 0u) && N >= 4096) {
-                    if (use_bn128 && k_wmma_iq3s_pf128_256) {
-                        r = HsacoRegistry::emit_kernel(
-                            ib, arena, drv, *k_wmma_iq3s_pf128_256, gx128, rows / 128u, 1u, 256u, 1u, 1u,
-                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                    } else if (k_wmma_iq3s_pf128_128) {
-                        r = HsacoRegistry::emit_kernel(
-                            ib, arena, drv, *k_wmma_iq3s_pf128_128, gx64, rows / 128u, 1u, 128u, 1u, 1u,
-                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                    } else {
-                        r = HsacoRegistry::emit_kernel(
-                            ib, arena, drv, *k_wmma_iq3s_pf64, gx64, gy64, 1u, 128u, 1u, 1u,
-                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                    }
-                } else {
-                    r = HsacoRegistry::emit_kernel(
-                        ib, arena, drv, *k_wmma_iq3s_pf64, gx64, gy64, 1u, 128u, 1u, 1u,
-                        GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                }
-            } else if (qt == 18u) {
-                if (rows >= 256u && (rows % 128u == 0u) && N >= 4096 && (use_bn128 ? k_wmma_xxs_xor128_256 : k_wmma_xxs_xor128_128)) {
-                    if (use_bn128 && k_wmma_xxs_xor128_256) {
-                        r = HsacoRegistry::emit_kernel(
-                            ib, arena, drv, *k_wmma_xxs_xor128_256, gx128, rows / 128u, 1u, 256u, 1u, 1u,
-                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                    } else {
-                        r = HsacoRegistry::emit_kernel(
-                            ib, arena, drv, *k_wmma_xxs_xor128_128, gx64, rows / 128u, 1u, 128u, 1u, 1u,
-                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                    }
-                } else {
-                    r = HsacoRegistry::emit_kernel(
-                        ib, arena, drv, *k_wmma_xxs_pf64, gx64, gy64, 1u, 128u, 1u, 1u,
-                        GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                }
-            } else if (qt == 12u) {
-                if (rows >= 128u && (rows % 128u == 0u) && N >= 4096 && (k_wmma_q4k_pf128_256 || k_wmma_q4k_pf128_128)) {
-                    if (use_bn128 && k_wmma_q4k_pf128_256) {
-                        r = HsacoRegistry::emit_kernel(
-                            ib, arena, drv, *k_wmma_q4k_pf128_256, gx128, rows / 128u, 1u, 256u, 1u, 1u,
-                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                    } else if (k_wmma_q4k_pf128_128) {
-                        r = HsacoRegistry::emit_kernel(
-                            ib, arena, drv, *k_wmma_q4k_pf128_128, gx64, rows / 128u, 1u, 128u, 1u, 1u,
-                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                    } else {
-                        r = HsacoRegistry::emit_kernel(
-                            ib, arena, drv, *k_wmma_q4k_pf128_256, gx128, rows / 128u, 1u, 256u, 1u, 1u,
-                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                    }
-                } else if (use_bn128 && N >= 4096 && k_wmma_q4k_xor256) {
-                    r = HsacoRegistry::emit_kernel(
-                        ib, arena, drv, *k_wmma_q4k_xor256, gx128, gy32, 1u, 256u, 1u, 1u,
-                        GemmWmmaQ4kPfArgs{w_va, x_f16_va, y_f32_va, m, N, K, 1.0f, 0.0f});
-                } else {
-                    r = HsacoRegistry::emit_kernel(
-                        ib, arena, drv, *k_wmma_q4k_pf, gx64, gy32, 1u, 128u, 1u, 1u,
-                        GemmWmmaQ4kPfArgs{w_va, x_f16_va, y_f32_va, m, N, K, 1.0f, 0.0f});
-                }
-            } else if (qt == 13u) {
-                if (rows >= 128u && (rows % 128u == 0u) && N >= 4096 && (k_wmma_q5k_pf128_256 || k_wmma_q5k_pf128_128)) {
-                    if (use_bn128 && k_wmma_q5k_pf128_256) {
-                        r = HsacoRegistry::emit_kernel(
-                            ib, arena, drv, *k_wmma_q5k_pf128_256, gx128, rows / 128u, 1u, 256u, 1u, 1u,
-                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                    } else if (k_wmma_q5k_pf128_128) {
-                        r = HsacoRegistry::emit_kernel(
-                            ib, arena, drv, *k_wmma_q5k_pf128_128, gx64, rows / 128u, 1u, 128u, 1u, 1u,
-                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                    } else {
-                        r = HsacoRegistry::emit_kernel(
-                            ib, arena, drv, *k_wmma_q5k_pf128_256, gx128, rows / 128u, 1u, 256u, 1u, 1u,
-                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                    }
-                } else {
-                    r = HsacoRegistry::emit_kernel(
-                        ib, arena, drv, *k_wmma_q5k_pf, gx64, gy32, 1u, 128u, 1u, 1u,
-                        GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                }
-            } else if (qt == 14u) {
-                if (rows >= 128u && (rows % 128u == 0u) && N >= 4096 && (k_wmma_q6k_pf128_256 || k_wmma_q6k_pf128_128)) {
-                    if (use_bn128 && k_wmma_q6k_pf128_256) {
-                        r = HsacoRegistry::emit_kernel(
-                            ib, arena, drv, *k_wmma_q6k_pf128_256, gx128, rows / 128u, 1u, 256u, 1u, 1u,
-                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                    } else if (k_wmma_q6k_pf128_128) {
-                        r = HsacoRegistry::emit_kernel(
-                            ib, arena, drv, *k_wmma_q6k_pf128_128, gx64, rows / 128u, 1u, 128u, 1u, 1u,
-                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                    } else {
-                        r = HsacoRegistry::emit_kernel(
-                            ib, arena, drv, *k_wmma_q6k_pf128_256, gx128, rows / 128u, 1u, 256u, 1u, 1u,
-                            GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                    }
-                } else {
-                    r = HsacoRegistry::emit_kernel(
-                        ib, arena, drv, *k_wmma_q6k_pf, gx64, gy32, 1u, 128u, 1u, 1u,
-                        GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-                }
-            } else {
-                std::cerr << "[FAIL] Unsupported WMMA prefill qtype=" << qt << "\n";
-                return false;
+            const auto plan=prefill_projection(qt,WeightLayout::Tile16,InputPrecision::F16,N,K,rows,
+                                               pf_kernels.get(quant_op(qt).slot));
+            if(!plan || !plan->kernel->wave32) {
+                std::cerr << "[FAIL] Unsupported WMMA prefill qtype=" << qt << " M=" << rows
+                          << " N=" << N << " K=" << K << "\n"; return false;
             }
-            if (!r) { std::cerr << "[FAIL] emit_wmma_proj: " << r.error().message << "\n"; return false; }
+            const auto emit = [&](const auto& args) {
+                const auto r=HsacoRegistry::emit_kernel(ib,arena,drv,*plan->kernel,plan->gx,plan->gy,
+                                        plan->gz,plan->threads,1u,1u,args,plan->dynamic_lds);
+                if(!r)std::cerr << "[FAIL] emit_wmma_proj: " << r.error().message << "\n";
+                return bool(r);
+            };
+            if(!emit_wmma_arguments(*plan,w_va,x_f16_va,0,0,y_f32_va,emit))return false;
             ++dispatches;
             return true;
         };
@@ -3496,38 +3395,26 @@ int main(int argc, char** argv) {
     const uint64_t verify_btoks_va = tree32_mode ? (gtt_tree32_buf.gpu_va + offsetof(GttTreeControl32, btoks)) : btoks_va;
     const uint64_t verify_argmax_va = tree32_mode ? (gtt_tree32_buf.gpu_va + offsetof(GttTreeControl32, argmax)) : argmax_va;
 
+    const strata::gfx1101::KernelBank<const elf::ResolvedKernel*> verify_kernels{
+        k_wmma_q4k,k_wmma_q5k,k_wmma_q6k,k_wmma_xxs_i8,k_wmma_iq3s_i8,nullptr};
     auto emit_proj_m16 = [&](pm4::StaticIB& dst_ib, uint64_t w_va, uint32_t qt,
                              uint64_t x_f16_va, uint64_t x_i8_va, uint64_t x_sc_va,
                              uint64_t y_f32_va, int32_t N, int32_t K, int32_t M = 16, uint32_t sk = 1u) -> bool {
-        Result<void> r{};
-        const uint32_t gx = static_cast<uint32_t>((N + 63) / 64);
-        const uint32_t gy = static_cast<uint32_t>((M + 15) / 16);
-        const uint32_t gz = (sk == 2u || sk == 4u) ? sk : 1u;
-        if (qt == 18u) {
-            r = HsacoRegistry::emit_kernel(
-                dst_ib, arena, drv, *k_wmma_xxs_i8, gx, gy, gz, 128u, 1u, 1u,
-                WmmaIq3xxsI8Args{w_va, x_i8_va, x_sc_va, 0ull, y_f32_va, M, N, K},
-                /*dynamic_lds_bytes=*/4096u * 4u);
-        } else if (qt == 21u) {
-            r = HsacoRegistry::emit_kernel(
-                dst_ib, arena, drv, *k_wmma_iq3s_i8, gx, gy, gz, 128u, 1u, 1u,
-                WmmaIq3sI8Args{w_va, x_i8_va, x_sc_va, y_f32_va, M, N, K});
-        } else if (qt == 12u) {
-            r = HsacoRegistry::emit_kernel(
-                dst_ib, arena, drv, *k_wmma_q4k, gx, gy, gz, 128u, 1u, 1u,
-                GemmWmmaQ4kArgs{w_va, x_f16_va, y_f32_va, M, N, K, 1.0f, 0.0f});
-        } else if (qt == 13u) {
-            r = HsacoRegistry::emit_kernel(
-                dst_ib, arena, drv, *k_wmma_q5k, gx, gy, gz, 128u, 1u, 1u,
-                GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, M, N, K});
-        } else if (qt == 14u) {
-            r = HsacoRegistry::emit_kernel(
-                dst_ib, arena, drv, *k_wmma_q6k, gx, gy, gz, 128u, 1u, 1u,
-                GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, M, N, K});
-        } else {
-            return false;
+        using namespace strata::gfx1101;
+        const auto plan=verify_projection(qt,WeightLayout::Tile16,
+            needs_iq3_input(qt)?InputPrecision::I8BlockScale:InputPrecision::F16,N,K,
+            static_cast<uint32_t>(M),sk,verify_kernels);
+        if(!plan || !plan->kernel->wave32) {
+            std::cerr << "[FAIL] Unsupported WMMA verify qtype=" << qt << " M=" << M
+                      << " N=" << N << " K=" << K << " SplitK=" << sk << "\n"; return false;
         }
-        if (!r) { std::cerr << "[FAIL] emit_proj_m16: " << r.error().message << "\n"; return false; }
+        const auto emit = [&](const auto& args) {
+            const auto r=HsacoRegistry::emit_kernel(dst_ib,arena,drv,*plan->kernel,plan->gx,plan->gy,
+                                      plan->gz,plan->threads,1u,1u,args,plan->dynamic_lds);
+            if(!r)std::cerr << "[FAIL] emit_proj_m16: " << r.error().message << "\n";
+            return bool(r);
+        };
+        if(!emit_wmma_arguments(*plan,w_va,x_f16_va,x_i8_va,x_sc_va,y_f32_va,emit))return false;
         ++v16_kernels;
         return true;
     };

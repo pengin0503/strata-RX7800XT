@@ -30,10 +30,10 @@ NATIVE_DENSE_CPP = REPO_ROOT / "engine" / "src" / "core" / "native_dense.cpp"
 
 def _extract_res_put_lambda() -> str:
     src = GENERATE_CPP.read_text(encoding="utf-8")
-    start = src.find("auto res_put = [&host_res](int32_t* dst) -> cudaError_t {")
-    if start < 0:
+    match = re.search(r"\bauto\s+res_put\s*=\s*\[[^\]]*\]\s*\(int32_t\s*\*\s*dst\)\s*->\s*cudaError_t\s*\{", src)
+    if match is None:
         raise AssertionError("res_put lambda not found in generate.cpp")
-    brace = src.find("{", start)
+    start, brace = match.start(), match.end() - 1
     depth = 0
     for i in range(brace, len(src)):
         if src[i] == "{":
@@ -79,6 +79,7 @@ struct FakeState {
     bool fail_async = false;
     bool fail_sync = false;
     bool fail_plain = false;
+    int device_queries = 0;
     int create_calls = 0;
     int host_alloc_calls = 0;
     int host_free_calls = 0;
@@ -99,6 +100,7 @@ static FakeState g_state;
 
 extern "C" {
 cudaError_t cudaGetDevice(int* dev) {
+    ++g_state.device_queries;
     if (g_state.fail_get_device) return cudaErrorInvalidValue;
     *dev = g_state.device;
     return cudaSuccess;
@@ -284,6 +286,21 @@ def _run_res_put_scenario(scenario: str, hip_build: bool) -> None:
         assert(res_put(dst) == cudaErrorInvalidValue);
         assert(g_state.plain_calls == 1 && g_state.sync_calls == 0);
         """
+    elif scenario == "hip_solo":
+        body = r"""
+        host_res = {21, 22, 23};
+        int32_t dst[3] = {};
+        assert(res_put(dst) == cudaSuccess);
+        assert(dst[0] == 21 && dst[1] == 22 && dst[2] == 23);
+        assert(g_state.sync_calls == 1 && g_state.last_sync_stream == nullptr);
+        g_state.fail_sync = true;
+        assert(res_put(dst) == cudaErrorLaunchFailure);
+        g_state.fail_plain = true;
+        assert(res_put(dst) == cudaErrorInvalidValue);
+        assert(g_state.plain_calls == 3 && g_state.sync_calls == 2);
+        assert(g_state.device_queries == 0 && g_state.create_calls == 0 && g_state.host_alloc_calls == 0);
+        assert(g_state.async_calls == 0 && g_state.get_last_error_calls == 0);
+        """
     elif scenario == "non_hip":
         body = r"""
         host_res = {21, 22, 23};
@@ -308,12 +325,11 @@ def _run_res_put_scenario(scenario: str, hip_build: bool) -> None:
     else:
         raise ValueError(scenario)
 
-    program = FAKE_HIP_HEADER + "\nint main() {\n" + body + "\nreturn 0;\n}\n"
     # lambda_text uses host_res from main; inject after g_state and before main body via wrapper
     program = FAKE_HIP_HEADER + r"""
 int run_case() {
     std::vector<int32_t> host_res;
-    """ + lambda_text + "\n" + body + "\n    return 0;\n}\nint main(){ return run_case(); }\n"
+    const bool solo_res_default = """ + ("true" if scenario == "hip_solo" else "false") + ";\n" + lambda_text + "\n" + body + "\n    return 0;\n}\nint main(){ return run_case(); }\n"
 
     with tempfile.TemporaryDirectory() as td:
         src = pathlib.Path(td) / "case.cpp"
@@ -334,6 +350,7 @@ class Upstream0245QwenNanoPortsTest(unittest.TestCase):
     def test_res_put_11025_hip(self):
         for sc in (
             "hip_normal",
+            "hip_solo",
             "hip_lane_growth",
             "hip_devices",
             "hip_stream_fail_fallback",

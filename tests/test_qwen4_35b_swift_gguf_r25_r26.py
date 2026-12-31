@@ -1,4 +1,5 @@
 import pathlib
+import subprocess
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -87,7 +88,15 @@ class TestQwen435BSwiftGgufR25R26(unittest.TestCase):
         self.assertIn("kMaxBudgetMib = 15872", nib)
         self.assertIn("codes_for(", nib)
         self.assertIn("kMaxWarmLengths = 8", lt)
-        self.assertIn('case 29: return "IQ1_M";', gguf)
+        self.assertIn("return ggml_type_name(type);", gguf)
+        # Verify the shared wire contract, not its location or switch formatting.
+        subprocess.run(["c++", "-std=c++17", "-fsyntax-only", "-x", "c++", "-",
+                        "-I", str(pathlib.Path(__file__).resolve().parents[1] / "engine/include")],
+                       input="""#include "strata/artifact/gguf_block_geometry.hpp"
+#include <string_view>
+static_assert(std::string_view(strata::ggml_type_name(29)) == "IQ1_M");
+static_assert([]{ int n=0, b=0; return strata::block_geometry(29,n,b) && n==256 && b==56; }());
+""", text=True, check=True)
         self.assertIn("MADV_HUGEPAGE", gguf)
         self.assertIn("std::unordered_map", gguf)
         self.assertIn("qwen35moe.nextn_predict_layers", pack)

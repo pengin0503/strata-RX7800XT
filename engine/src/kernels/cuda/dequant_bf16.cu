@@ -5,6 +5,7 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/dense_formats.hpp"
 #include "strata/kernels/dense_q4_1_group.hpp"
+#include "strata/kernels/dense_q2_k_group.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #if !defined(__HIP_PLATFORM_AMD__)
@@ -112,6 +113,9 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             put(out, j, d * (float) kv_iq4nl[b[2 + j] & 0xf]);
             put(out, j + 16, d * (float) kv_iq4nl[b[2 + j] >> 4]);
         }
+    } else if constexpr (TYPE == 10) {                            // Q2_K: 16 scale/min pairs, 64 code bytes, two fp16 scales
+        dense_q2_k_group(row_blocks, gi_in_row, [](const uint8_t* p) { return h2f(p); },
+                         [out](int idx,float v) { put(out,idx,v); });
     } else if constexpr (TYPE == 11) {                             // Q3_K: hmask[32] qs[64] scales[12] d
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 110;
         const int gi = gi_in_row % 8, n = gi / 4, jj = gi % 4;

@@ -11,9 +11,14 @@ import serve.server as server
 
 
 def handler(raise_this, answer_started=False):
-    svc = SimpleNamespace(begin_request=lambda path, req: None, drop_embeddings=lambda: None, reserve_inference=lambda: True, release_inference=lambda: None)
+    svc = SimpleNamespace(
+        caller_detail=False, request_trace=SimpleNamespace(caller="prior"),
+        begin_request=lambda path, req: None, drop_embeddings=lambda: None,
+        reserve_inference=lambda: True, release_inference=lambda: None,
+    )
     H = server.make_handler(svc)
     h = H.__new__(H)
+    h.trace = svc.request_trace
     h.path = "/v1/chat/completions"
     h.record, h.watch_done, h.answer_started = None, None, answer_started
     h._authorized = lambda: True
@@ -42,6 +47,7 @@ class InternalError(unittest.TestCase):
         h._post()
         self.assertEqual(h.sent[0][0], 500)
         self.assertIn("boom", h.sent[0][1]["error"]["message"])
+        self.assertIsNone(h.trace.caller)
 
     def test_client_gone_is_still_raised(self):
         h = handler(ConnectionResetError())

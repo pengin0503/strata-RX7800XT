@@ -100,8 +100,8 @@ describe('R32-T3: Rx7800XtDrawer Ultra 5-KPI & Multitask Governor UI', () => {
       drawer.includes("'/api/rx7800xt/governor/status'"),
       'Rx7800XtDrawer.tsx must fetch /api/rx7800xt/governor/status',
     );
-    assert.match(drawer, /void loadUltraTelemetry\(\)/);
-    assert.match(drawer, /void loadGovernorStatus\(\)/);
+    assert.match(drawer, /void loadUltraTelemetry\(ac\.signal\)/);
+    assert.match(drawer, /void loadGovernorStatus\(ac\.signal\)/);
 
     // All 5 KPI bindings
     for (const kpiBinding of [

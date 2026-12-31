@@ -293,12 +293,18 @@ public:
 
         // Snapshot before our first KFD allocation. The arena, split planner
         // and optional head screen must all use the same remaining budget.
-        const auto usage_path = "/sys/class/drm/renderD" + std::to_string(topo->drm_render_minor)
-                              + "/device/mem_info_vram_used";
-        uint64_t resident = 0;
+        const auto device_path = "/sys/class/drm/renderD" + std::to_string(topo->drm_render_minor)
+                                 + "/device/";
+        const auto usage_path = device_path + "mem_info_vram_used";
+        const auto total_path = device_path + "mem_info_vram_total";
+        uint64_t resident = 0, physical_total = 0;
         if (!(std::ifstream(usage_path) >> resident)) {
             return make_error(KfdErrc::SysfsParseError, 0, "Cannot read " + usage_path);
         }
+        if (!(std::ifstream(total_path) >> physical_total) || !physical_total) {
+            return make_error(KfdErrc::SysfsParseError, 0, "Cannot read " + total_path);
+        }
+        vram_cap_bytes = std::min(vram_cap_bytes, physical_total);
         if (display_on_render_device(topo->drm_render_minor)) {
             vram_cap_bytes = std::min<uint64_t>(vram_cap_bytes, abi::kVramCapDisplayMiB << 20);
         }

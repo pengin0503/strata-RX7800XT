@@ -14,9 +14,13 @@ namespace strata::kfd::cuda_ffn {
 template<class Wait, class Submit>
 [[nodiscard]] bool stage_weight_upload(uint8_t* slots, size_t capacity, const uint8_t* src,
                                        size_t rows, size_t row_bytes, size_t stride,
-                                       Wait wait, Submit submit) {
-    if (!row_bytes || row_bytes > capacity || (stride && stride < row_bytes)) return false;
-    const size_t per_slot = capacity / row_bytes;
+                                       Wait wait, Submit submit, size_t row_group = 1) {
+    if (!row_group || !rows || rows % row_group || !row_bytes ||
+        row_bytes > capacity || (stride && stride < row_bytes)) return false;
+    // Tile8's repack cannot span a submission boundary. The original callers
+    // remain row-granular; GPU repacking requests complete eight-row groups.
+    const size_t per_slot = (capacity / row_bytes / row_group) * row_group;
+    if (!per_slot) return false;
     if (!stride) stride = row_bytes;
     size_t first = 0;
     for (int chunk = 0; first < rows; ++chunk) {

@@ -63,4 +63,131 @@ struct RowProjection { KernelSlot slot; RowFamily family; uint32_t gx, gy, threa
            dims[1]==static_cast<uint64_t>(n) && quant_op(wire).repack &&
            row_projection(wire,WeightLayout::Tile16,n,k,1).has_value();
 }
+// KFD WMMA operators use FP16 or signed I8 with block-major FP32 scales,
+// never interchange them. Plan eligibility does not imply graph/model support.
+enum class InputPrecision { F16, I8BlockScale };
+enum class WmmaAbi { F16, Q4F16, IQ3XXSI8, IQ3SI8 };
+template<class T> struct WmmaPrefillBank {
+    T base{}, pf128_narrow{}, pf128_wide{}, xor256{};
+};
+template<class T> struct WmmaPlan {
+    T kernel;
+    WmmaAbi abi;
+    uint32_t gx, gy, gz, threads, dynamic_lds;
+    int32_t m,n,k;
+};
+[[nodiscard]] constexpr bool valid_wmma_shape(uint32_t wire, WeightLayout layout,
+        int32_t n, int32_t k, uint32_t m, uint32_t split=1) noexcept {
+    return layout==WeightLayout::Tile16 && quant_op(wire).row!=RowFamily::None &&
+           n>0 && k>0 && n%16==0 && k%256==0 && m>0 &&
+           split>0 && static_cast<uint64_t>(n)*m<=static_cast<uint64_t>(std::numeric_limits<int32_t>::max())/split &&
+           static_cast<uint64_t>(k)*m<=std::numeric_limits<int32_t>::max();
+}
+template<class T> [[nodiscard]] constexpr std::optional<WmmaPlan<T>> prefill_projection(
+        uint32_t wire, WeightLayout layout, InputPrecision input,
+        int32_t n, int32_t k, uint32_t m, const WmmaPrefillBank<T>& kernels) noexcept {
+    if (!valid_wmma_shape(wire,layout,n,k,m) || input!=InputPrecision::F16 ||
+        (m!=64 && m!=128 && m!=256 && m!=384 && m!=512)) return {};
+    const auto op=quant_op(wire);
+    bool iq=op.row==RowFamily::IQ3I8;
+    const bool prefer_wide=m>=256 || (n>=16384 && m>=128);
+    const bool long_batch=m>=128 && m%128==0 && n>=4096;
+    T handle= kernels.base;
+    uint32_t nn=64, mm=iq?64:32;
+    bool perf128=false;
+    // Preserve existing measured choices and optional-symbol fallback order:
+    // XXS needs the wide variant at >=256 rows; S admits narrow fallback.
+    if(long_batch) {
+        if(op.slot==KernelSlot::IQ3XXS) {
+            if(m>=256 && prefer_wide && kernels.pf128_wide) {
+                handle=kernels.pf128_wide; nn=128; mm=128; perf128=true;
+            }
+        } else if (prefer_wide && kernels.pf128_wide) {
+            handle=kernels.pf128_wide; nn=128; mm=128; perf128=true;
+        } else if (kernels.pf128_narrow) {
+            handle=kernels.pf128_narrow; mm=128; perf128=true;
+        } else if (!iq && kernels.pf128_wide) {
+            handle=kernels.pf128_wide; nn=128; mm=128; perf128=true;
+        }
+    }
+    if(!perf128 && op.slot==KernelSlot::Q4K && prefer_wide && n>=4096 && kernels.xor256) {
+        handle=kernels.xor256; nn=128;
+    }
+    if(!handle)return {};
+    const auto abi=op.slot==KernelSlot::Q4K && !perf128 ? WmmaAbi::Q4F16 : WmmaAbi::F16;
+    return WmmaPlan<T>{handle,abi,(static_cast<uint32_t>(n)+nn-1)/nn,(m+mm-1)/mm,1,
+                       nn==128?256u:128u,0,static_cast<int32_t>(m),n,k};
+}
+template<class T> [[nodiscard]] constexpr std::optional<WmmaPlan<T>> verify_projection(
+        uint32_t wire, WeightLayout layout, InputPrecision input,
+        int32_t n, int32_t k, uint32_t m, uint32_t split, const KernelBank<T>& kernels) noexcept {
+    if ((m!=16 && m!=32) || (split!=1 && split!=2 && split!=4) ||
+        !valid_wmma_shape(wire,layout,n,k,m,split)) return {};
+    const auto op=quant_op(wire);
+    const bool iq=op.row==RowFamily::IQ3I8;
+    if(input!=(iq?InputPrecision::I8BlockScale:InputPrecision::F16))return {};
+    const auto handle=kernels.get(op.slot);
+    if(!handle)return {};
+    const auto abi=op.slot==KernelSlot::IQ3XXS?WmmaAbi::IQ3XXSI8:
+                   op.slot==KernelSlot::IQ3S?WmmaAbi::IQ3SI8:
+                   op.slot==KernelSlot::Q4K?WmmaAbi::Q4F16:WmmaAbi::F16;
+    return WmmaPlan<T>{handle,abi,(static_cast<uint32_t>(n)+63)/64,m/16,split,128,
+                       abi==WmmaAbi::IQ3XXSI8?16384u:0u,static_cast<int32_t>(m),n,k};
+}
+
+// Exact explicit COv5 argument layouts shared by actual PM4 emitters.
+struct alignas(8) WmmaIq3xxsI8Args {
+    uint64_t d_w;
+    uint64_t d_xq8;
+    uint64_t d_xscale;
+    uint64_t d_grid;
+    uint64_t d_y;
+    int32_t  M;
+    int32_t  N;
+    int32_t  K;
+};
+struct alignas(8) WmmaIq3sI8Args {
+    uint64_t d_w;
+    uint64_t d_xq8;
+    uint64_t d_xscale;
+    uint64_t d_y;
+    int32_t  M;
+    int32_t  N;
+    int32_t  K;
+};
+struct alignas(8) GemmWmmaTile16Args {
+    uint64_t d_w;
+    uint64_t d_x_f16;
+    uint64_t d_y_f32;
+    int32_t  M;
+    int32_t  N;
+    int32_t  K;
+};
+struct alignas(8) GemmWmmaQ4kArgs {
+    uint64_t d_w;
+    uint64_t d_x_f16;
+    uint64_t d_y_f32;
+    int32_t  M;
+    int32_t  N;
+    int32_t  K;
+    float    output_mult;
+    float    softcap;
+};
+static_assert(sizeof(WmmaIq3xxsI8Args)==56 && sizeof(WmmaIq3sI8Args)==48 &&
+              sizeof(GemmWmmaTile16Args)==40 && sizeof(GemmWmmaQ4kArgs)==48);
+// The callback can emit a PM4 command or inspect the exact arguments in a
+// hardware-free fixture. All addresses are from the adapter's bound buffers.
+template<class T, class Emit>
+bool emit_wmma_arguments(const WmmaPlan<T>& p, uint64_t w, uint64_t f16,
+        uint64_t i8, uint64_t scales, uint64_t y, Emit&& emit) {
+    if(!p.kernel || !w || !y) return false;
+    const auto m=p.m,n=p.n,k=p.k;
+    switch(p.abi) {
+    case WmmaAbi::IQ3XXSI8: return i8 && scales && emit(WmmaIq3xxsI8Args{w,i8,scales,0,y,m,n,k});
+    case WmmaAbi::IQ3SI8: return i8 && scales && emit(WmmaIq3sI8Args{w,i8,scales,y,m,n,k});
+    case WmmaAbi::Q4F16: return f16 && emit(GemmWmmaQ4kArgs{w,f16,y,m,n,k,1.f,0.f});
+    case WmmaAbi::F16: return f16 && emit(GemmWmmaTile16Args{w,f16,y,m,n,k});
+    }
+    return false;
+}
 } // namespace strata::gfx1101

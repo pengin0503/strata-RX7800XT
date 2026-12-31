@@ -574,14 +574,14 @@ struct alignas(16) SmemPair {
     int32_t u_p1;
 };
 
-template <bool GATE, bool NT_KV>
+template <int Group, bool GATE, bool NT_KV>
 __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_kernel(
         const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
         const int32_t* __restrict__ steps, int n_kv_heads, int page_size, float scale_log2,
         float* __restrict__ attn, int cap, const float* __restrict__ qf,
         uint16_t* __restrict__ o16, int64_t ld16, int n_q) {
 #if STRATA_PA_RDNA3_DEVICE
-    static_assert(G == 8, "prompt_attn_wmma_pair_kernel requires G == 8");
+    static_assert(Group == G && Group == 8, "prompt_attn_wmma_pair_kernel requires G == 8");
     __shared__ __align__(16) SmemPair S;
     static_assert(sizeof(S) <= 65536u, "prompt_attn_wmma_pair_kernel LDS exceeds 64 KiB/CU");
     const int qi0 = 2 * (int) blockIdx.x;
@@ -1044,13 +1044,13 @@ __device__ __forceinline__ void pa_unpack_q4_64_to_i8(
     }
 }
 
-template <int KV_MODE, bool NT_KV>
+template <int Group, int KV_MODE, bool NT_KV>
 __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_q4_kernel(
         const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
         const int32_t* __restrict__ steps, int n_kv_heads, int page_size, float scale_log2,
         float* __restrict__ attn, int cap, int n_q) {
 #if STRATA_PA_RDNA3_DEVICE
-    static_assert(G == 8, "prompt_attn_wmma_pair_q4_kernel requires G == 8");
+    static_assert(Group == G && Group == 8, "prompt_attn_wmma_pair_q4_kernel requires G == 8");
     static_assert(KV_MODE == 2 || KV_MODE == 3 || KV_MODE == 4, "KV_MODE must be 2 (Q4_0), 3 (K8V4), or 4 (K8+TQ4)");
     __shared__ __align__(16) SmemPairQ4 S;
     static_assert(sizeof(S) <= 65536u, "prompt_attn_wmma_pair_q4_kernel LDS exceeds 64 KiB/CU");
@@ -1708,6 +1708,7 @@ void pa_launch_exact_map(dim3 grid, cudaStream_t st, const float* q, const QsaAt
 }
 #endif
 
+template <int Group = G>
 bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                  const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* gate_qf = nullptr,
                  uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0, int64_t policy_rows = 0) {
@@ -1753,33 +1754,36 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     const int64_t min_t = pa_switch_min_t_env();
     const int64_t logical_rows = policy_rows > 0 ? policy_rows : n_q;
 #if defined(__linux__) && !defined(STRATA_HIP_GFX906)
-    const char* pair_env = std::getenv("STRATA_PA_PAIR");
-    const bool use_pair = (!pair_env || pair_env[0] != '0') && fast && logical_rows >= min_t &&
-                          !rdna3_bf16_fa_on() && G == 8 && n_q >= 256;
-    if (use_pair) {
-        constexpr uint64_t kInt8BytesPerCell = 2ULL * (static_cast<uint64_t>(HD) + static_cast<uint64_t>(HD / KV_Q8_GROUP) * 2ULL);
-        for (int64_t q0 = 0; q0 < n_q; q0 += 65534) {
-            const int64_t nb = n_q - q0 < 65534 ? n_q - q0 : 65534;
-            const dim3 grid((unsigned) ((nb + 1) / 2), (unsigned) s.n_head_kv);
-            const float* qq = q + q0 * s.n_head * HD;
-            const int32_t* idq = ids + q0 * cap;
-            const int32_t* stq = steps + q0 * kStepCount;
-            const uint64_t active_bytes = estimate_kv_working_set_bytes(nb, cap, s.n_head_kv, kInt8BytesPerCell);
-            const bool nt_kv = kv_mall_stream_nt(active_bytes);
-            if (gate_qf != nullptr) {
-                const float* qfq = gate_qf + (size_t) q0 * s.n_head * 2 * HD;
-                uint16_t* o16q = gate_o16 + (size_t) q0 * gate_ld;
-                if (nt_kv) prompt_attn_wmma_pair_kernel<true, true><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld, (int) nb);
-                else       prompt_attn_wmma_pair_kernel<true, false><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld, (int) nb);
-            } else {
-                float* aq = attn + q0 * s.n_head * HD;
-                if (nt_kv) prompt_attn_wmma_pair_kernel<false, true><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap, nullptr, nullptr, 0, (int) nb);
-                else       prompt_attn_wmma_pair_kernel<false, false><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap, nullptr, nullptr, 0, (int) nb);
+    // A runtime-only check still instantiates the G=8 kernel for Flash-Next (G=12).
+    if constexpr (Group == 8) {
+        const char* pair_env = std::getenv("STRATA_PA_PAIR");
+        const bool use_pair = (!pair_env || pair_env[0] != '0') && fast && logical_rows >= min_t &&
+                              !rdna3_bf16_fa_on() && n_q >= 256;
+        if (use_pair) {
+            constexpr uint64_t kInt8BytesPerCell = 2ULL * (static_cast<uint64_t>(HD) + static_cast<uint64_t>(HD / KV_Q8_GROUP) * 2ULL);
+            for (int64_t q0 = 0; q0 < n_q; q0 += 65534) {
+                const int64_t nb = n_q - q0 < 65534 ? n_q - q0 : 65534;
+                const dim3 grid((unsigned) ((nb + 1) / 2), (unsigned) s.n_head_kv);
+                const float* qq = q + q0 * s.n_head * HD;
+                const int32_t* idq = ids + q0 * cap;
+                const int32_t* stq = steps + q0 * kStepCount;
+                const uint64_t active_bytes = estimate_kv_working_set_bytes(nb, cap, s.n_head_kv, kInt8BytesPerCell);
+                const bool nt_kv = kv_mall_stream_nt(active_bytes);
+                if (gate_qf != nullptr) {
+                    const float* qfq = gate_qf + (size_t) q0 * s.n_head * 2 * HD;
+                    uint16_t* o16q = gate_o16 + (size_t) q0 * gate_ld;
+                    if (nt_kv) prompt_attn_wmma_pair_kernel<Group, true, true><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld, (int) nb);
+                    else       prompt_attn_wmma_pair_kernel<Group, true, false><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld, (int) nb);
+                } else {
+                    float* aq = attn + q0 * s.n_head * HD;
+                    if (nt_kv) prompt_attn_wmma_pair_kernel<Group, false, true><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap, nullptr, nullptr, 0, (int) nb);
+                    else       prompt_attn_wmma_pair_kernel<Group, false, false><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap, nullptr, nullptr, 0, (int) nb);
+                }
             }
+            const cudaError_t e = cudaGetLastError();
+            if (e == cudaSuccess) return true;
+            std::fprintf(stderr, "qsa_prompt_attn_batch (wmma pair): %s; falling back\n", cudaGetErrorString(e));
         }
-        const cudaError_t e = cudaGetLastError();
-        if (e == cudaSuccess) return true;
-        std::fprintf(stderr, "qsa_prompt_attn_batch (wmma pair): %s; falling back\n", cudaGetErrorString(e));
     }
 #endif
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
@@ -1809,41 +1813,46 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     return true;
 }
 
+template <int Group = G>
 bool launch_wmma_q4(int kv_mode, const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                     int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, int64_t policy_rows = 0) {
 #if defined(__linux__) && !defined(STRATA_HIP_GFX906)
     (void) policy_rows;
-    if (G != 8 || n_q <= 0 || attn == nullptr) return false;
-    const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
-    const uint64_t cell_bytes = (kv_mode == 2) ? 288ULL : 408ULL;
-    for (int64_t q0 = 0; q0 < n_q; q0 += 65534) {
-        const int64_t nb = n_q - q0 < 65534 ? n_q - q0 : 65534;
-        const dim3 grid((unsigned) ((nb + 1) / 2), (unsigned) s.n_head_kv);
-        const float* qq = q + q0 * s.n_head * HD;
-        const int32_t* idq = ids + q0 * cap;
-        const int32_t* stq = steps + q0 * kStepCount;
-        float* aq = attn + q0 * s.n_head * HD;
-        const uint64_t active_bytes = estimate_kv_working_set_bytes(nb, cap, s.n_head_kv, cell_bytes);
-        const bool nt_kv = kv_mall_stream_nt(active_bytes);
-        if (kv_mode == 2) {
-            if (nt_kv) prompt_attn_wmma_pair_q4_kernel<2, true><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap, (int) nb);
-            else       prompt_attn_wmma_pair_q4_kernel<2, false><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap, (int) nb);
-        } else if (kv_mode == 3) {
-            if (nt_kv) prompt_attn_wmma_pair_q4_kernel<3, true><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap, (int) nb);
-            else       prompt_attn_wmma_pair_q4_kernel<3, false><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap, (int) nb);
-        } else if (kv_mode == 4) {
-            if (nt_kv) prompt_attn_wmma_pair_q4_kernel<4, true><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap, (int) nb);
-            else       prompt_attn_wmma_pair_q4_kernel<4, false><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap, (int) nb);
-        } else {
+    if constexpr (Group != 8) {
+        return false;  // Caller retains the non-paired attention path.
+    } else {
+        if (n_q <= 0 || attn == nullptr) return false;
+        const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
+        const uint64_t cell_bytes = (kv_mode == 2) ? 288ULL : 408ULL;
+        for (int64_t q0 = 0; q0 < n_q; q0 += 65534) {
+            const int64_t nb = n_q - q0 < 65534 ? n_q - q0 : 65534;
+            const dim3 grid((unsigned) ((nb + 1) / 2), (unsigned) s.n_head_kv);
+            const float* qq = q + q0 * s.n_head * HD;
+            const int32_t* idq = ids + q0 * cap;
+            const int32_t* stq = steps + q0 * kStepCount;
+            float* aq = attn + q0 * s.n_head * HD;
+            const uint64_t active_bytes = estimate_kv_working_set_bytes(nb, cap, s.n_head_kv, cell_bytes);
+            const bool nt_kv = kv_mall_stream_nt(active_bytes);
+            if (kv_mode == 2) {
+                if (nt_kv) prompt_attn_wmma_pair_q4_kernel<Group, 2, true><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap, (int) nb);
+                else       prompt_attn_wmma_pair_q4_kernel<Group, 2, false><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap, (int) nb);
+            } else if (kv_mode == 3) {
+                if (nt_kv) prompt_attn_wmma_pair_q4_kernel<Group, 3, true><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap, (int) nb);
+                else       prompt_attn_wmma_pair_q4_kernel<Group, 3, false><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap, (int) nb);
+            } else if (kv_mode == 4) {
+                if (nt_kv) prompt_attn_wmma_pair_q4_kernel<Group, 4, true><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap, (int) nb);
+                else       prompt_attn_wmma_pair_q4_kernel<Group, 4, false><<<grid, THREADS, 0, st>>>(qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, aq, (int) cap, (int) nb);
+            } else {
+                return false;
+            }
+        }
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "qsa_prompt_attn_batch (wmma q4): %s; falling back\n", cudaGetErrorString(e));
             return false;
         }
+        return true;
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_prompt_attn_batch (wmma q4): %s; falling back\n", cudaGetErrorString(e));
-        return false;
-    }
-    return true;
 #else
     (void) kv_mode; (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) attn; (void) n_q; (void) st; (void) policy_rows;
     return false;

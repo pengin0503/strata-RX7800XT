@@ -740,7 +740,8 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
         """Wave s11p57: GSQ-RCO 14-type mixed-precision GGUF support, CPU-resident BF16 token_embd,
         IQ4_XS/IQ3_S/Q3_K LM-Head, opt-in Wave32 HIP header, and 20 pure Core Lean 4 theorems."""
         checks = (
-            ("engine/src/glimmer/glimmer_mckp_quant_dispatch.hpp", "kQ2_0 = 42"),
+            # The C++ suite below exercises the GGUF wire ID and block layout
+            # directly; the source need not spell the value as a literal.
             ("engine/src/glimmer/glimmer_mckp_quant_dispatch.hpp", "is_gsq_rco_14_type"),
             ("engine/src/glimmer/glimmer_mckp_quant_dispatch.hpp", "sizeof(block_q2_0)"),
             ("engine/src/glimmer/glimmer_mckp_quant_dispatch.hpp", "sizeof(block_iq1_m)"),

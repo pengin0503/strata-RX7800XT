@@ -50,14 +50,11 @@ def q36_gguf(types: dict[str, int]) -> bytes:
 
 class MirrorEqualsTheEngine(unittest.TestCase):
     def test_the_type_sets_are_the_cuda_sources(self):
-        iq = (ROOT.parent / "engine" / "src" / "kernels" / "cuda" / "iq_kernels_split.cuh").read_text(encoding="utf-8", errors="replace")
-        # each list is defined twice: first under #ifdef STRATA_Q6K_EXPERTS (the release build), then without the Q6_K kernels
-        gu = re.findall(r"^#define STRATA_GU_FMTS\(X\)(.*)$", iq, re.M)
-        dn = re.findall(r"^#define STRATA_D_FMTS\(X\)(.*)$", iq, re.M)
-        self.assertEqual((len(gu), len(dn)), (2, 2))
-        self.assertEqual(numbers(gu[0]), set(q36_types.EXPERT_GATE_UP))
-        self.assertEqual(numbers(dn[0]), set(q36_types.EXPERT_DOWN))
-        self.assertLess(iq.index("#ifdef STRATA_Q6K_EXPERTS"), iq.index("#define STRATA_GU_FMTS"))
+        iq = (ROOT.parent / "engine/include/strata/kernels/iq_format_list.hpp").read_text(encoding="utf-8")
+        entries = re.findall(r"M\(X, (\d+), [^,]+, [^,]+, (\w+), (\w+), [01], \w+\)", iq)
+        self.assertEqual({int(t) for t,g,d in entries if g != "0"}, set(q36_types.EXPERT_GATE_UP))
+        self.assertEqual({int(t) for t,g,d in entries if d != "0"}, set(q36_types.EXPERT_DOWN))
+        self.assertIn("#ifdef STRATA_Q6K_EXPERTS", iq)
         registry = (ROOT.parent / "engine/include/strata/kernels/dense_formats.def").read_text(encoding="utf-8")
         stable = {int(x) for x in re.findall(r"^STRATA_DENSE_FORMAT\((\d+),[^)]+, stable\)$", registry, re.M)}
         self.assertEqual(stable, set(q36_types.MATRIX))  # importer plans the default route, never an opt-in

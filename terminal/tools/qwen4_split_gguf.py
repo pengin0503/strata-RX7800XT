@@ -17,7 +17,8 @@ alone, with those tensors apart.  This tool writes one GGUF that is exactly that
     python tools/qwen4_split_gguf.py --gguf model-00001-of-00002.gguf --out model-trunk40.gguf
 
 The output is a normal single-shard GGUF.  Use it as `--native` (and `--native-dense-gguf` where that is wanted);
-`--ple-gguf` keeps pointing at the original shard 1 so the PLE table is still found in shard 2.
+start with shard 1 of a numbered set. Sibling tensors are streamed directly from their files.
+Keep the original PLE table for `--ple-gguf`. A shared PLE-only second shard may be stored separately.
 """
 from __future__ import annotations
 
@@ -78,15 +79,21 @@ def merged_splits(meta: dict) -> dict:
 STREAM_CHUNK_BYTES = 8 << 20  # one reusable buffer even for multi-GiB tensors
 
 
-def _stream_write_gguf(w, src_path: Path, plan: list[tuple[int, int]]) -> None:
-    """Write header, KV and tensor-info table, then stream each (src_offset, nbytes)."""
+def _stream_write_gguf(w, sources: list[Path], plan: list[tuple[int, int, int]]) -> None:
+    """Write header, KV and tensor-info table, then stream each (shard index, src_offset, nbytes)."""
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_ti_data_to_file()
     w._pad(w.fout.tell())
-    buf = memoryview(bytearray(min(STREAM_CHUNK_BYTES, max((size for _, size in plan), default=0))))
-    with open(src_path, "rb") as fin:
-        for src_off, nbytes in plan:
+    buf = memoryview(bytearray(min(STREAM_CHUNK_BYTES, max((size for _, _, size in plan), default=0))))
+    current = None
+    with ExitStack() as source:
+        for index, src_off, nbytes in plan:
+            if current != index:
+                source.close()
+                src_path = sources[index]
+                fin = source.enter_context(src_path.open("rb"))
+                current = index
             fin.seek(src_off)
             start = w.fout.tell()
             rem = nbytes
@@ -124,6 +131,55 @@ def _write_outputs(src, outputs):
             temp.replace(dest)
 
 
+def _source_shards(src, first, meta, trunk, block_count, destinations):
+    """Validate the split directory before creating any output or allocating per-layer plans."""
+    match = re.fullmatch(r"(.*)-(\d{5})-of-(\d{5})\.gguf", src.name)
+    count = meta.get("split.count", 1)
+    total = meta.get("split.tensors.count")
+    if type(count) is not int or count < 1 or meta.get("split.no", 0) != 0:
+        raise ValueError("expected the first shard")
+    if match and (int(match[2]) != 1 or int(match[3]) != count):
+        raise ValueError("shard filename disagrees with split metadata")
+    if count == 1:
+        return [src], [first]
+    if not match or meta.get("split.no") != 0:
+        raise ValueError("expected numbered shard 1 with split.no=0")
+    paths = [src.with_name(f"{match[1]}-{i:05d}-of-{count:05d}.gguf") for i in range(1, count + 1)]
+    for path in paths[1:]:
+        if any(_aliases(path, dest) for dest in destinations):
+            raise ValueError("output aliases a source GGUF shard")
+
+    # Catalog packs can store the one shared PLE tensor under a different name.
+    names = {t.name for t in first.tensors}
+    if (count == 2 and total == len(names) + 1 and not paths[1].exists()
+            and "per_layer_token_embd.weight" not in names
+            and {"token_embd.weight", "output.weight"} <= names
+            and {"output_norm.weight", "output_hc_norm.weight"} & names
+            and 0 < trunk <= block_count <= len(names)
+            and set(range(block_count)) <= {int(m[1]) for name in names if (m := re.match(r"blk\.(\d+)\.", name))}):
+        return [src], [first]
+
+    readers = [first]
+    for i, path in enumerate(paths[1:], 1):
+        reader = gguf.GGUFReader(str(path))
+        fields = reader.fields
+        for key, expected in (("split.count", count), ("split.no", i), ("split.tensors.count", total)):
+            value = fields[key].contents() if key in fields else None
+            if value != expected:
+                raise ValueError(f"{path.name}: inconsistent {key}")
+        for key in ("general.architecture", "qwen4exp.block_count", "qwen4exp.embedding_length"):
+            if key in fields and fields[key].contents() != meta[key]:
+                raise ValueError(f"{path.name}: inconsistent {key}")
+        for t in reader.tensors:
+            if t.name in names:
+                raise ValueError(f"{path.name}: duplicate tensor {t.name}")
+            names.add(t.name)
+        readers.append(reader)
+    if total is not None and len(names) != total:
+        raise ValueError("inconsistent split.tensors.count")
+    return paths, readers
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
@@ -135,16 +191,12 @@ def main() -> int:
     if any(_aliases(path, other) for i, path in enumerate(paths) for other in paths[:i]):
         print("--gguf, --out and --mtp-out must be different files")
         return 1
-    # The other original shard may hold the only copy of the PLE table.
-    family = re.fullmatch(r"(.*)-\d{5}-of-(\d{5})\.gguf", src.name)
-    if family:
-        prefix, total = family.groups()
-        siblings = (src.with_name(f"{prefix}-{i:05d}-of-{total}.gguf") for i in range(1, int(total) + 1))
-        if any(_aliases(sibling, dest) for sibling in siblings if sibling.exists() for dest in paths[1:]):
-            print("output aliases a source GGUF shard")
-            return 1
-    r = gguf.GGUFReader(str(src))
-    meta = {k: f.contents() for k, f in r.fields.items() if not k.startswith("GGUF.")}
+    try:
+        r = gguf.GGUFReader(str(src))
+        meta = {k: f.contents() for k, f in r.fields.items() if not k.startswith("GGUF.")}
+    except (OSError, KeyError, ValueError) as exc:
+        print("cannot read source GGUF:", exc)
+        return 1
     arch = meta.get("general.architecture")
     if arch != "qwen4exp":
         print("this is %r, not a qwen4exp file" % (arch,))
@@ -157,11 +209,12 @@ def main() -> int:
         if a.mtp_out and n_mtp <= 0:
             print("the file has no in-file MTP block (block_count %d); nothing to cut" % block_count)
             return 1
-        if trunk > len(r.tensors):
+        sources, readers = _source_shards(src, r, meta, trunk, block_count, paths[1:])
+        if trunk > sum(len(reader.tensors) for reader in readers):
             print("not enough tensors for %d trunk blocks" % trunk)
             return 1
         splits = merged_splits(meta)
-    except (KeyError, ValueError, TypeError) as exc:
+    except (OSError, KeyError, ValueError, TypeError) as exc:
         print("cannot determine merged tensor geometry:", exc)
         return 1
     trunk_blocks, mtp_blocks = set(), set()
@@ -196,11 +249,11 @@ def main() -> int:
             val = list(val)[:trunk]
         w.add_key_value(key, val, vtype, subtype)
 
-    trunk_plan: list[tuple[int, int]] = []
-    mtp_plan: list[tuple[int, int]] = []
+    trunk_plan: list[tuple[int, int, int]] = []
+    mtp_plan: list[tuple[int, int, int]] = []
     written = 0
     mtp_written = 0
-    for t in r.tensors:
+    for shard, t in ((i, t) for i, reader in enumerate(readers) for t in reader.tensors):
         src_off = int(t.data_offset)
         nbytes = int(t.n_bytes)
         if t.name == "per_layer_token_embd.weight":
@@ -215,7 +268,7 @@ def main() -> int:
                 if w_mtp is None:
                     continue
                 w_mtp.add_tensor_info(t.name, t.data.shape, t.data.dtype, nbytes, raw_dtype=t.tensor_type)
-                mtp_plan.append((src_off, nbytes))
+                mtp_plan.append((shard, src_off, nbytes))
                 mtp_written += 1
                 continue
             trunk_blocks.add(int(block))
@@ -232,16 +285,16 @@ def main() -> int:
                 part_nbytes = (r1 - r0) * row_bytes
                 part_off = src_off + r0 * row_bytes
                 w.add_tensor_info(name, (r1 - r0, row_bytes), np.uint8, part_nbytes, raw_dtype=t.tensor_type)
-                trunk_plan.append((part_off, part_nbytes))
+                trunk_plan.append((shard, part_off, part_nbytes))
                 written += 1
         else:
             w.add_tensor_info(t.name, t.data.shape, t.data.dtype, nbytes, raw_dtype=t.tensor_type)
-            trunk_plan.append((src_off, nbytes))
+            trunk_plan.append((shard, src_off, nbytes))
             written += 1
         if written % 64 == 0:
             print("%d tensors" % written, flush=True)
 
-    del r
+    del readers, r
     if len(trunk_blocks) != trunk:
         print("partial trunk: found %d of %d blocks in the input shard" % (len(trunk_blocks), trunk))
         return 1
@@ -251,7 +304,7 @@ def main() -> int:
             print("missing in-file MTP tensors: found %d of %d blocks" % (len(mtp_blocks), n_mtp))
             return 1
         outputs.append((w_mtp, mtp_plan))
-    _write_outputs(src, outputs)
+    _write_outputs(sources, outputs)
     if w_mtp is not None:
         print("wrote MTP %s: %d tensors" % (a.mtp_out, mtp_written))
     print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits"

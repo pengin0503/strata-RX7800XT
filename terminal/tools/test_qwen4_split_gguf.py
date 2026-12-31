@@ -50,9 +50,6 @@ def write_fixture(path: Path, *, second_head=False, omit_block=False) -> dict[st
                     gguf.GGUFValueType.UINT32)
     w.add_key_value("qwen4exp.attention.recurrent_layers", [1, 0, 1], gguf.GGUFValueType.ARRAY,
                     gguf.GGUFValueType.UINT32)
-    w.add_key_value("split.count", 2, gguf.GGUFValueType.UINT32)
-    w.add_key_value("split.no", 0, gguf.GGUFValueType.UINT32)
-    w.add_key_value("split.tensors.count", 5, gguf.GGUFValueType.UINT32)
     # numpy rows are the GGUF ne1 (output) rows; dim 0 (ne0) is the contiguous row width
     vals = {
         "blk.0.attn_qkv_gate.weight": np.arange(N * (QKV + GATE), dtype=np.float32).reshape(QKV + GATE, N),
@@ -80,6 +77,71 @@ class TrunkView(unittest.TestCase):
         argv = ["split", "--gguf", str(src), "--out", str(out), *map(str, args)]
         with patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
             return SPLIT.main()
+
+    def write_shards(self, folder, *, fault=None, separate_ple=False):
+        rows = np.arange(N * (QKV + GATE), dtype=np.float32).reshape(-1, N)
+        parts = [
+            {"blk.0.plain.weight": rows[:1]},
+            {"blk.1.attn_qkv_gate.weight": rows, "output.weight": rows[:2]},
+            {"blk.2.mtp.weight": rows[-3:], "per_layer_token_embd.weight": rows[-1:]},
+        ]
+        if separate_ple:
+            parts = [{**parts[0], **parts[1], "blk.2.mtp.weight": rows[-3:],
+                      "token_embd.weight": rows[:2], "output_norm.weight": rows[0]},
+                     {"per_layer_token_embd.weight": rows[-1:]}]
+        paths = []
+        for i, tensors in enumerate(parts):
+            path = folder / f"swift-{i+1:05d}-of-{len(parts):05d}.gguf"
+            paths.append(path)
+            if i and fault == "missing":
+                continue
+            w = gguf.GGUFWriter(str(path), arch="qwen4exp")
+            meta = {**(META if not i else {}), "split.no": i, "split.count": len(parts),
+                    "split.tensors.count": sum(map(len, parts))}
+            if i == 1 and fault == "duplicate":
+                tensors["blk.0.plain.weight"] = tensors.pop("output.weight")
+            if i == 1 and fault == "ordinal":
+                meta["split.no"] = 0
+            if fault == "total":
+                meta["split.tensors.count"] += 1
+            for key, val in meta.items():
+                w.add_key_value(key, val, gguf.GGUFValueType.UINT32)
+            for name, data in tensors.items():
+                w.add_tensor(name, data)
+            w.write_header_to_file()
+            w.write_kv_data_to_file()
+            w.write_tensors_to_file()
+            w.close()
+        return paths, rows
+
+    def test_stream_three_shards_with_merged_rows_and_separate_mtp(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths, rows = self.write_shards(Path(td))
+            out, mtp = Path(td) / "trunk", Path(td) / "mtp"
+            with patch.object(SPLIT, "STREAM_CHUNK_BYTES", 13):
+                self.assertEqual(self.run_split(paths[0], out, "--mtp-out", mtp), 0)
+            trunk = gguf.GGUFReader(out)
+            tensors = {t.name: t.data for t in trunk.tensors}
+            self.assertNotIn("split.count", trunk.fields)
+            self.assertNotIn("per_layer_token_embd.weight", tensors)
+            np.testing.assert_array_equal(tensors["blk.1.attn_gate.weight"], rows[QKV:])
+            np.testing.assert_array_equal(tensors["output.weight"], rows[:2])
+            np.testing.assert_array_equal(gguf.GGUFReader(mtp).tensors[0].data, rows[-3:])
+
+    def test_separate_catalog_ple_does_not_need_standard_sibling_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths, _ = self.write_shards(Path(td), separate_ple=True)
+            paths[1].rename(Path(td) / "shared-ple.gguf")
+            self.assertEqual(self.run_split(paths[0], Path(td) / "trunk"), 0)
+
+    def test_invalid_shards_leave_existing_output_intact(self):
+        for fault in ("missing", "ordinal", "duplicate", "total", "start-at-two"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as td:
+                paths, _ = self.write_shards(Path(td), fault=fault)
+                out = Path(td) / "trunk"
+                out.write_bytes(b"old")
+                self.assertEqual(self.run_split(paths[1 if fault == "start-at-two" else 0], out), 1)
+                self.assertEqual(out.read_bytes(), b"old")
 
     def test_rejects_inconsistent_row_plan_before_writing(self):
         with tempfile.TemporaryDirectory() as td:
@@ -156,7 +218,7 @@ class TrunkView(unittest.TestCase):
 
     def test_trunk_metadata_and_splits(self):
         with tempfile.TemporaryDirectory() as td:
-            src, out = Path(td) / "model-00001-of-00002.gguf", Path(td) / "trunk.gguf"
+            src, out = Path(td) / "model.gguf", Path(td) / "trunk.gguf"
             vals = write_fixture(src)
             argv = sys.argv
             sys.argv = ["qwen4_split_gguf.py", "--gguf", str(src), "--out", str(out)]
@@ -200,7 +262,7 @@ class TrunkView(unittest.TestCase):
 
     def test_streaming_sha256_and_mtp_out(self):
         with tempfile.TemporaryDirectory() as td:
-            src = Path(td) / "model-00001-of-00002.gguf"
+            src = Path(td) / "model.gguf"
             out_a = Path(td) / "trunk_a.gguf"
             out_b = Path(td) / "trunk_b.gguf"
             mtp_out = Path(td) / "mtp.gguf"

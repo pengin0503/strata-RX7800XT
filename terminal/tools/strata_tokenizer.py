@@ -770,7 +770,7 @@ class Tokenizer:
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain)
 
     def encode_marked(self, text: str, parse_special: bool = False, plain=()) -> tuple[list[int], list[tuple[int, int]]]:
-        """encode() and its resume points: (end offset in `text`, ids so far) after every special-token match."""
+        """Return IDs and (character offset, ID count) for special tokens and safe line breaks."""
         marks: list[tuple[int, int]] = []
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, marks), marks
 
@@ -910,8 +910,8 @@ class PromptEncoder:
 
     A chat client sends the whole conversation every turn, and the rendered prompt of turn n+1 starts with most of
     turn n's.  Running BPE over all of it again costs hundreds of milliseconds at 100K tokens, even when the engine
-    reuses the whole prefix.  So the ids up to a SPECIAL-TOKEN BOUNDARY both prompts share are taken as they were,
-    and only the rest is encoded.
+    reuses the whole prefix.  Reuse the IDs through a shared special token or a safe line boundary
+    and encode the rest.
 
     WHY THAT IS EXACT.  Encoding splits the text at special-token matches and BPE-encodes each stretch between two
     matches on its own (`_encode_matching`): nothing crosses a match.  Whether a match is taken at position q
@@ -920,8 +920,9 @@ class PromptEncoder:
     decision the scan makes at a position before c = the end of some match, with c + max_special_len - 1 <= L, is
     the same for both - the same matches, the same stretches, the same ids up to c - and from c the scan starts
     afresh, exactly as it does on text[c:] with the spans shifted by c.  Hence encode(new) == ids_old[:ids at c] +
-    encode(new[c:]).  The margin matters only for a vocabulary where a literal overlaps another's end; it costs
-    re-encoding one short stretch.
+    encode(new[c:]).  For a line boundary the next character must also agree. The BPE tokenizer records
+    such a mark only between whole pieces after a newline followed by a non-space character, and only
+    when no special token can cross that newline.
 
     A few recent prompts are kept (one per conversation: a prompt replaces the one it continues, that is, one whose
     text it reuses for more than half; a prompt that shares only the template's head with every entry is a new

@@ -131,8 +131,27 @@ class TrunkView(unittest.TestCase):
     def test_separate_catalog_ple_does_not_need_standard_sibling_name(self):
         with tempfile.TemporaryDirectory() as td:
             paths, _ = self.write_shards(Path(td), separate_ple=True)
-            paths[1].rename(Path(td) / "shared-ple.gguf")
-            self.assertEqual(self.run_split(paths[0], Path(td) / "trunk"), 0)
+            shared = paths[1].rename(Path(td) / "shared-ple.gguf")
+            original = shared.read_bytes()
+            out = Path(td) / "trunk"
+            out.write_bytes(b"old")
+            self.assertEqual(self.run_split(paths[0], out), 1)
+            self.assertEqual(out.read_bytes(), b"old")
+            self.assertEqual(self.run_split(paths[0], shared, "--ple-gguf", shared), 1)
+            self.assertEqual(shared.read_bytes(), original)
+            self.assertEqual(self.run_split(paths[0], out, "--ple-gguf", shared), 0)
+            self.assertEqual(shared.read_bytes(), original)
+
+    def test_unconfirmed_ple_cannot_mask_a_missing_tensor(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths, _ = self.write_shards(Path(td), separate_ple=True, fault="missing")
+            out = Path(td) / "trunk"
+            self.assertEqual(self.run_split(paths[0], out), 1)
+            self.assertFalse(out.exists())
+            wrong = Path(td) / "other.gguf"
+            write_fixture(wrong)
+            self.assertEqual(self.run_split(paths[0], out, "--ple-gguf", wrong), 1)
+            self.assertFalse(out.exists())
 
     def test_invalid_shards_leave_existing_output_intact(self):
         for fault in ("missing", "ordinal", "duplicate", "total", "start-at-two"):

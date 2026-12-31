@@ -12518,7 +12518,8 @@ def _load_tokenizer_files(tpath: Path, native_config: dict | None = None):
         except (OSError, ValueError, TypeError, OverflowError) as exc:
             raise ST.UnknownPreTokenizer(f"invalid PLaMo tokenizer pack: {exc}") from exc
     merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
-    tok = ST.Tokenizer(tokens, merges, types, pre or "qwen35", tcfg.get("special_ids") or None)
+    tok = ST.Tokenizer(tokens, merges, types, pre or "qwen35", tcfg.get("special_ids") or None,
+                       ignore_merges=tcfg.get("ignore_merges"))
     if tcfg.get("swift_gguf_decimal_v1") is True:
         tok.enable_swift_decimal()
     elif native_config and tok.pre in ("qwen4", "qwen35"):

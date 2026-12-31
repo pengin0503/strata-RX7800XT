@@ -722,6 +722,15 @@ class LongPromptReuse(unittest.TestCase):
             self.assertEqual(one.result(), two.result())
         self.assertEqual(len(calls), 1)
 
+    def test_pack_loader_preserves_ignore_merges(self):
+        from serve.server import _load_tokenizer_files
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            tok = ST.Tokenizer(["a", "b", "ab", "aa"], ["a a"], [1] * 4, pre="qwen4", ignore_merges=False)
+            ST._write_tokenizer_pack(folder, tok, "fixture")
+            restored, _ = _load_tokenizer_files(Path(folder) / "tokenizer")
+            self.assertEqual(restored.encode("ab"), tok.encode("ab"))
+
     def test_hf_explicit_ignore_merges_overrides_default(self):
         import tempfile
         with tempfile.TemporaryDirectory() as folder:

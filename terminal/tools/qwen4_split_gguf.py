@@ -18,7 +18,7 @@ alone, with those tensors apart.  This tool writes one GGUF that is exactly that
 
 The output is a normal single-shard GGUF.  Use it as `--native` (and `--native-dense-gguf` where that is wanted);
 start with shard 1 of a numbered set. Sibling tensors are streamed directly from their files.
-Keep the original PLE table for `--ple-gguf`. A shared PLE-only second shard may be stored separately.
+Keep the original PLE table for `--ple-gguf`. For a renamed PLE-only second shard, pass its path as `--ple-gguf`.
 """
 from __future__ import annotations
 
@@ -131,7 +131,7 @@ def _write_outputs(src, outputs):
             temp.replace(dest)
 
 
-def _source_shards(src, first, meta, trunk, block_count, destinations):
+def _source_shards(src, first, meta, destinations, ple):
     """Validate the split directory before creating any output or allocating per-layer plans."""
     match = re.fullmatch(r"(.*)-(\d{5})-of-(\d{5})\.gguf", src.name)
     count = meta.get("split.count", 1)
@@ -140,6 +140,8 @@ def _source_shards(src, first, meta, trunk, block_count, destinations):
         raise ValueError("expected the first shard")
     if match and (int(match[2]) != 1 or int(match[3]) != count):
         raise ValueError("shard filename disagrees with split metadata")
+    if ple and count != 2:
+        raise ValueError("--ple-gguf is only for a renamed PLE-only second shard")
     if count == 1:
         return [src], [first]
     if not match or meta.get("split.no") != 0:
@@ -149,20 +151,20 @@ def _source_shards(src, first, meta, trunk, block_count, destinations):
         if any(_aliases(path, dest) for dest in destinations):
             raise ValueError("output aliases a source GGUF shard")
 
-    # Catalog packs can store the one shared PLE tensor under a different name.
     names = {t.name for t in first.tensors}
-    if (count == 2 and total == len(names) + 1 and not paths[1].exists()
-            and "per_layer_token_embd.weight" not in names
-            and {"token_embd.weight", "output.weight"} <= names
-            and {"output_norm.weight", "output_hc_norm.weight"} & names
-            and 0 < trunk <= block_count <= len(names)
-            and set(range(block_count)) <= {int(m[1]) for name in names if (m := re.match(r"blk\.(\d+)\.", name))}):
-        return [src], [first]
+    if ple:
+        if paths[1].exists() and not _aliases(ple, paths[1]):
+            raise ValueError("cannot substitute an existing numbered shard")
+        if any(_aliases(ple, dest) for dest in destinations):
+            raise ValueError("output aliases the PLE file")
+        paths[1] = ple
 
     readers = [first]
     for i, path in enumerate(paths[1:], 1):
         reader = gguf.GGUFReader(str(path))
         fields = reader.fields
+        if ple and [t.name for t in reader.tensors] != ["per_layer_token_embd.weight"]:
+            raise ValueError("--ple-gguf must contain only the PLE tensor")
         for key, expected in (("split.count", count), ("split.no", i), ("split.tensors.count", total)):
             value = fields[key].contents() if key in fields else None
             if value != expected:
@@ -185,6 +187,7 @@ def main() -> int:
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
     ap.add_argument("--out", required=True)
     ap.add_argument("--mtp-out", default=None, help="optional path to write the in-file MTP block (blk.<trunk>.*) as a separate GGUF")
+    ap.add_argument("--ple-gguf", type=Path, help="renamed second shard containing only the PLE table")
     a = ap.parse_args()
     src = Path(a.gguf)
     paths = [src, Path(a.out)] + ([Path(a.mtp_out)] if a.mtp_out else [])
@@ -209,7 +212,7 @@ def main() -> int:
         if a.mtp_out and n_mtp <= 0:
             print("the file has no in-file MTP block (block_count %d); nothing to cut" % block_count)
             return 1
-        sources, readers = _source_shards(src, r, meta, trunk, block_count, paths[1:])
+        sources, readers = _source_shards(src, r, meta, paths[1:], a.ple_gguf)
         if trunk > sum(len(reader.tensors) for reader in readers):
             print("not enough tensors for %d trunk blocks" % trunk)
             return 1

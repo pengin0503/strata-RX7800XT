@@ -1071,6 +1071,8 @@ if(STRATA_NATIVE_EXPERTS)
       target_include_directories(native_dense_parity PRIVATE ${_strata_gpu_include_directories})
       target_link_libraries(native_dense_parity PRIVATE strata_kernels ggml-base ${_strata_gpu_runtime_target})
       add_test(NAME native_dense_parity COMMAND native_dense_parity)
+      add_test(NAME native_dense_q4_1_parity COMMAND native_dense_parity --only=Q4_1)
+      set_tests_properties(native_dense_q4_1_parity PROPERTIES ENVIRONMENT "STRATA_DENSE_Q4_1=1" SKIP_RETURN_CODE 77 TIMEOUT 180)
       set_tests_properties(native_dense_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
       # APR: the trellis expert types and the Hadamard activation rotation, when ggml comes from the agention fork
       # (the only tree with these types; marked by its ggml-cuda/tq.cuh)

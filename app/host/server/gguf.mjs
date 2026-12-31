@@ -49,7 +49,7 @@ export function readGGUF(file, names = new Set()) {
   const metadata=Object.create(null),keys=new Set();
   for(let i=0;i<count;i++){
    const key=string(true,65535);if(keys.has(key))throw new Error('GGUF metadata contains a duplicate key.');keys.add(key);
-   const keep=/^(general\.(architecture|name|type|file_type|alignment|size_label)|split\.(no|count|tensors\.count)|tokenizer\.(ggml\.model|ggml\.tokens|chat_template))$/.test(key)||/\.(context_length|block_count|embedding_length|expert_count|attention\.(head_count|head_count_kv|key_length|value_length))$/.test(key);
+   const keep=/^(general\.(architecture|name|type|file_type|alignment|size_label)|split\.(no|count|tensors\.count)|tokenizer\.(ggml\.model|ggml\.tokens|chat_template))$/.test(key)||/\.(context_length|block_count|embedding_length|expert_count|expert_used_count|feed_forward_length|final_logit_softcapping|logit_scale|rope\.freq_base|attention\.(head_count|head_count_kv|key_length|value_length|sliding_window|sliding_window_pattern|layer_norm_rms_epsilon))$/.test(key);
    const type = u32();
    if (key.startsWith('split.') && keep && ![0,1,2,3,4,5,10,11].includes(type)) {
      throw new Error('GGUF split metadata must contain integers.');
@@ -57,25 +57,30 @@ export function readGGUF(file, names = new Set()) {
    const item=value(type,keep);if(keep)metadata[key]=key==='tokenizer.chat_template'?!!item:item;
   }
   const alignment=metadata['general.alignment']??32;if(!Number.isInteger(alignment)||alignment<1||alignment>4096||(alignment&(alignment-1)))throw new Error('GGUF tensor alignment is invalid.');
-  let tensorEnd=0n,parameters=0n;const unknownTypes=new Set();
+  let tensorEnd=0n,parameters=0n;const unknownTypes=new Set(), tensorTypes=new Set(), nativeRoles=new Map();
   for(let i=0;i<tensorCount;i++){
    const name=string(true,1024);if(names.has(name))throw new Error('GGUF contains duplicate tensor names.');names.add(name);
-   const dims=u32();if(dims<1||dims>4)throw new Error('GGUF tensor dimensions are invalid.');let elements=1n;for(let d=0;d<dims;d++){const size=u64();if(size<1)throw new Error('GGUF tensor dimensions are invalid.');elements*=BigInt(size);if(elements>MAX_SAFE_BIGINT)throw new Error('GGUF tensor dimensions are invalid.');}
+   const dims=u32();if(dims<1||dims>4)throw new Error('GGUF tensor dimensions are invalid.');// Keep only the bounded profile inputs; do not retain every shape in a large directory.
+   const role = /^(?:token_embd|output(?:_norm)?|blk\.(?:[0-9]|[1-4][0-9]|5[01])\.(?:attn_norm|post_attention_norm|ffn_norm|post_ffw_norm|attn_[qk]_norm|ffn_(?:gate|up|down)(?:_exps)?|attn_(?:q|k|v|gate|output)))\.weight$/.test(name);
+   const shape=role?[]:null;
+   let firstDim=0, elements=1n;for(let d=0;d<dims;d++){const size=u64();if(size<1)throw new Error('GGUF tensor dimensions are invalid.');if(d===0)firstDim=size;if(shape)shape.push(size);elements*=BigInt(size);if(elements>MAX_SAFE_BIGINT)throw new Error('GGUF tensor dimensions are invalid.');}
    const type=u32(),offset=u64(),block=Object.hasOwn(tensorSizes,type)?tensorSizes[type]:null;
+   tensorTypes.add(type);if(shape)nativeRoles.set(name,{type,shape});
+   if(offset%alignment)throw new Error('GGUF tensor layout is invalid.');
    if(block){
     const blockElems=BigInt(block[0]),blockBytes=BigInt(block[1]);
-    if(offset%alignment||elements%blockElems!==0n)throw new Error('GGUF tensor layout is invalid.');
+    if(firstDim%block[0]!==0||elements%blockElems!==0n)throw new Error('GGUF tensor layout is invalid.');
     const end=BigInt(offset)+(elements/blockElems)*blockBytes;
     if(end>tensorEnd)tensorEnd=end;
    }else{
     unknownTypes.add(type);
-    const start=BigInt(offset);
+    const start=BigInt(offset)+1n; // even an unknown encoding needs nonempty payload
     if(start>tensorEnd)tensorEnd=start;
    }
    parameters+=elements;if(parameters>MAX_SAFE_BIGINT)throw new Error('GGUF tensor dimensions are invalid.');
   }
   const dataOffset=BigInt(Math.ceil(p/alignment)*alignment);
   if(tensorEnd+dataOffset>BigInt(stat.size))throw new Error('The GGUF file is incomplete. Download all of its weights before adding it.');
-  return {metadata,version,tensorCount,parameters:Number(parameters),size:stat.size,mtimeMs:stat.mtimeMs,ctimeMs:stat.ctimeMs,unknownTypes:[...unknownTypes]};
+  return {metadata,version,tensorCount,parameters:Number(parameters),size:stat.size,mtimeMs:stat.mtimeMs,ctimeMs:stat.ctimeMs,unknownTypes:[...unknownTypes],tensorTypes:[...tensorTypes],nativeRoles};
  } finally {try{closeSync(fd);}catch{/* never mask original error */}}
 }

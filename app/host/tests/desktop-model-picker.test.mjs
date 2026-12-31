@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { ggufFixture } from './helpers/local-gguf.mjs';
+import { ggufFixture, nativeGgufFixture } from './helpers/local-gguf.mjs';
 import { desktopModels, previewDesktopModel } from '../server/desktop-model-picker.mjs';
 
 function files(t) {
@@ -23,7 +23,8 @@ const noImport = () => assert.fail('unexpected native import');
 
 test('renamed Glimmer is routed by metadata from file and folder, never by display name', async t => {
   const { dir, add } = files(t);
-  const path = add('renamed.gguf', 'muse-glimmer');
+  const path = join(dir, 'renamed.gguf');
+  nativeGgufFixture(path,'glimmer');
   add('side.gguf', 'dflash');
   for (const input of [path, dir]) {
     const result = await previewDesktopModel(input, noImport);
@@ -100,7 +101,7 @@ test('Heretic desktop profile checks the selected pack and only requires the cho
     writeFileSync(join(dir, path), 'fixture');
   };
   put('heretic-iq3xxs/pack-heretic-iq3xxs/native_experts.txt');
-  ggufFixture(modelPath, { arch: 'qwen4exp', fileType: 23 });
+  nativeGgufFixture(modelPath, 'swift');
   assert.equal((await previewDesktopModel(modelPath, noImport)).localModel.engine, 'llama');
   truncateSync(modelPath, 15051128064); // sparse, no weights
   assert.equal((await previewDesktopModel(modelPath, noImport)).localModel.engine, 'swift');

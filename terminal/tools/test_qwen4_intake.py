@@ -575,8 +575,10 @@ class TablesMatchTheSources(unittest.TestCase):
         self.assertRegex(_read("CMakeLists.txt"), r'option\(STRATA_Q6K_EXPERTS "[^"]*" ON\)')
 
     def test_mmvq_lists(self):
-        for be, rel in (("cuda", "src/kernels/cuda/native_mmvq.cu"),
-                        ("sycl", "sycl/src/kernels/cuda/native_mmvq.dp.cpp"),
+        stable = _ints(_read("include/strata/kernels/dense_formats.def"),
+                       r"STRATA_DENSE_FORMAT\((\d+),[^)]+, stable\)")
+        self.assertEqual(stable, Q.BACKEND_LISTS["cuda"]["mmvq"])
+        for be, rel in (("sycl", "sycl/src/kernels/cuda/native_mmvq.dp.cpp"),
                         ("metal", "metal/src/engine/mmvq_host.cpp")):
             with self.subTest(rel):
                 self.assertEqual(_ints(_func(_read(rel), "bool native_mmvq_supported"), r"ggml_type == (\d+)"),

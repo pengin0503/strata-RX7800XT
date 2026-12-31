@@ -6,9 +6,20 @@ import { inspectGgufSet } from './local-models.mjs';
 
 // This profile uses offsets from the matching split pack. Never apply it to
 // the unsplit shards or another quantization just because it says Qwen4.
-export function isSwiftTrunk({ file, arch, count, quant, bytes }) {
-  return arch === 'qwen4exp' && count === 1 && quant === 'IQ3_XXS' && bytes === 15051128064 &&
-    basename(file) === 'heretic-iq3xxs-trunk40.gguf';
+export function isSwiftTrunk({ file, arch, count, quant, bytes, m, version, nativeRoles }) {
+  if (arch !== 'qwen4exp' || count !== 1 || quant !== 'IQ3_XXS' || bytes !== 15051128064 ||
+      basename(file) !== 'heretic-iq3xxs-trunk40.gguf' || (version!==2 && version!==3)) return false;
+  if (m?.['qwen4exp.block_count'] !== 40 || m['qwen4exp.embedding_length'] !== 2048 ||
+      m['qwen4exp.expert_count'] !== 256 || m['qwen4exp.expert_used_count'] !== 8) return false;
+  // In-place IQ expert packs are three matrices per layer. A label and sparse
+  // file length are not enough to route a different layout into the Swift runner.
+  for (let layer=0; layer<40; layer++) for(const part of ['gate','up','down']) {
+    const t=nativeRoles?.get(`blk.${layer}.ffn_${part}_exps.weight`);
+    if (!t || ![16,17,18,21,22,29].includes(t.type) || t.shape.length!==3 ||
+        t.shape[0] !== (part==='down'?512:2048) || t.shape[1] !== (part==='down'?2048:512) ||
+        t.shape[2]!==256) return false;
+  }
+  return true;
 }
 
 /** Verified Swift profile settings (D2): one source for --max-context, config max_ctx and the UI badge. */

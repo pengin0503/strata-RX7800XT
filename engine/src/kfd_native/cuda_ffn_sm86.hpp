@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ffn_quant_contract.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -7,22 +9,14 @@
 
 namespace strata::kfd::cuda_ffn {
 
-// GGML quantization type IDs supported by the RTX 3060 (sm_86) FFN engine.
-inline constexpr uint32_t kGgmlQ4K    = 12u;
-inline constexpr uint32_t kGgmlQ5K    = 13u;
-inline constexpr uint32_t kGgmlQ6K    = 14u;
-inline constexpr uint32_t kGgmlIq3Xxs = 18u;
-inline constexpr uint32_t kGgmlIq3S   = 21u;
-
+// Retain the CUDA API names while sharing the wire/activation contract with KFD.
+using ffn_quant::kGgmlQ4K;
+using ffn_quant::kGgmlQ5K;
+using ffn_quant::kGgmlQ6K;
+using ffn_quant::kGgmlIq3Xxs;
+using ffn_quant::kGgmlIq3S;
 inline constexpr uint64_t raw_block_bytes(uint32_t qt) noexcept {
-    switch (qt) {
-        case kGgmlQ4K:    return 144ull;
-        case kGgmlQ5K:    return 176ull;
-        case kGgmlQ6K:    return 210ull;
-        case kGgmlIq3Xxs: return 98ull;
-        case kGgmlIq3S:   return 110ull;
-        default:          return 0ull;
-    }
+    return ffn_quant::format(qt).bytes;
 }
 
 inline constexpr bool is_supported_quant(uint32_t qt) noexcept {

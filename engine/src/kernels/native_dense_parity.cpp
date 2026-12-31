@@ -33,7 +33,7 @@ namespace k = strata::kernels;
 namespace {
 struct T { const char* name; ggml_type type; };
 const T kTypes[] = {
-    {"Q2_0", GGML_TYPE_Q2_0},   {"Q4_0", GGML_TYPE_Q4_0}, {"Q5_0", GGML_TYPE_Q5_0},   {"Q8_0", GGML_TYPE_Q8_0},
+    {"Q4_1", GGML_TYPE_Q4_1}, {"Q2_0", GGML_TYPE_Q2_0},   {"Q4_0", GGML_TYPE_Q4_0}, {"Q5_0", GGML_TYPE_Q5_0},   {"Q8_0", GGML_TYPE_Q8_0},
     {"IQ4_NL", GGML_TYPE_IQ4_NL}, {"IQ4_XS", GGML_TYPE_IQ4_XS}, {"Q3_K", GGML_TYPE_Q3_K}, {"Q4_K", GGML_TYPE_Q4_K},
     {"Q5_K", GGML_TYPE_Q5_K},   {"Q6_K", GGML_TYPE_Q6_K},
 };
@@ -150,6 +150,25 @@ int run_case(const T& t, int n_in, int n_out, int seed) {
         cudaMemcpy(gf.data(), df, welems * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(gh.data(), dh, welems * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(gb.data(), db, welems * 2, cudaMemcpyDeviceToHost);
+        if (t.type == GGML_TYPE_Q4_1) {
+            // Exercise the real padded-prefill entry, a nonzero source row and the
+            // promise not to write into the inter-row padding. Reuse FP16 scratch.
+            const int ld = n_in + 8, slice_rows = 3;
+            const size_t count = size_t(slice_rows) * ld;
+            std::vector<uint16_t> padded(count);
+            bool pass = count <= welems &&
+                        ck(cudaMemsetAsync(dh, 0xa5, count * 2, s), "Q4_1 padded init") &&
+                        k::dequant_f16_ld(t.type, dw, 1, slice_rows, n_in, ld, dh, s) &&
+                        ck(cudaStreamSynchronize(s), "Q4_1 padded sync") &&
+                        ck(cudaMemcpy(padded.data(), dh, count * 2, cudaMemcpyDeviceToHost), "Q4_1 padded copy");
+            for (int r = 0; pass && r < slice_rows; ++r)
+                for (int c = 0; c < ld; ++c) {
+                    const auto expected = c < n_in ? gh[size_t(1 + r) * n_in + c] : uint16_t(0xa5a5);
+                    if (padded[size_t(r) * ld + c] != expected) { pass = false; break; }
+                }
+            if (!pass) ++fails;
+            res += pass ? " padded FP16 ok;" : " padded FP16 FAIL;";
+        }
         double num = 0, den = 0;
         size_t d32 = 0, d16 = 0, dbf = 0;
         for (size_t i = 0; i < welems; ++i) {
@@ -184,6 +203,7 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) { std::printf("no CUDA device\n"); return 77; }
     int fails = 0, seed = 0;
     for (const T& t : kTypes) {
+        if (!only && t.type == GGML_TYPE_Q4_1 && !k::native_mmvq_supported(t.type)) continue;
         if (only && std::strcmp(only, t.name) != 0) continue;
         for (int n_in : {2560, 640, 4096, 512, 1024, 2048, 3072}) {
             if (n_in == 640 && ggml_blck_size(t.type) > 64) continue;   // (K-quants and IQ4_XS: 256-value blocks; 640 is not a multiple)

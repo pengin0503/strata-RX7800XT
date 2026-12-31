@@ -2135,16 +2135,16 @@ struct CudaFfnEngine::Impl {
 
     void launch_gu(const LayerDev& lv, int32_t M, bool x_f16_ready, int slot, cudaStream_t st,
                    bool row_major = false) {
-        const bool need_f16 = (lv.qt_down == kGgmlQ4K || lv.qt_down == kGgmlQ5K || lv.qt_down == kGgmlQ6K);
+        const bool need_f16 = ffn_quant::format(lv.qt_down).uses_fp16();
         const bool need_i8  = !need_f16;
         uint16_t* h_f16_out = need_f16 ? d_h_f16 : nullptr;
         int8_t*   h_i8_out  = need_i8  ? d_h_i8  : nullptr;
         float*    h_sc_out  = need_i8  ? d_h_sc  : nullptr;
 
-        const bool g_iq3 = (lv.qt_gate == kGgmlIq3Xxs || lv.qt_gate == kGgmlIq3S);
-        const bool u_iq3 = (lv.qt_up == kGgmlIq3Xxs || lv.qt_up == kGgmlIq3S);
+        const auto gate = ffn_quant::format(lv.qt_gate);
+        const auto up = ffn_quant::format(lv.qt_up);
 
-        if (g_iq3 && u_iq3) {
+        if (gate.uses_i8() && up.uses_i8()) {
             if (M == 1) {
                 const uint32_t gx = static_cast<uint32_t>((I_nv + 31) / 32);
                 if (lv.qt_gate == kGgmlIq3Xxs && lv.qt_up == kGgmlIq3Xxs) {
@@ -2181,9 +2181,7 @@ struct CudaFfnEngine::Impl {
                     d_x_i8[slot], scales, d_x_f16[slot], M, H);
             }
         }
-        const bool g_q45 = (lv.qt_gate == kGgmlQ4K || lv.qt_gate == kGgmlQ5K);
-        const bool u_q45 = (lv.qt_up == kGgmlQ4K || lv.qt_up == kGgmlQ5K);
-        if (g_q45 && u_q45) {
+        if (gate.family == ffn_quant::Family::q45 && up.family == ffn_quant::Family::q45) {
             if (M == 1 && lv.qt_gate == kGgmlQ4K && lv.qt_up == kGgmlQ4K) {
                 const uint32_t gx = static_cast<uint32_t>((I_nv + 31) / 32);
                 ffn_gu_silu_m1_q4k_kernel<<<gx, 128, 0, st>>>(
@@ -2458,10 +2456,10 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
         if (err) *err = "Unsupported GGML quant type for RTX 3060 FFN";
         return false;
     }
-    const uint64_t exp_g = static_cast<uint64_t>(d.I_nv) * static_cast<uint64_t>(d.H >> 8) * raw_block_bytes(desc.qt_gate);
-    const uint64_t exp_u = static_cast<uint64_t>(d.I_nv) * static_cast<uint64_t>(d.H >> 8) * raw_block_bytes(desc.qt_up);
-    const uint64_t exp_d = static_cast<uint64_t>(d.H)    * static_cast<uint64_t>(d.I_nv >> 8) * raw_block_bytes(desc.qt_down);
-    if (desc.bytes_gate != exp_g || desc.bytes_up != exp_u || desc.bytes_down != exp_d ||
+    const uint64_t exp_g = ffn_quant::matrix_bytes(desc.qt_gate, d.I_nv, d.H);
+    const uint64_t exp_u = ffn_quant::matrix_bytes(desc.qt_up, d.I_nv, d.H);
+    const uint64_t exp_d = ffn_quant::matrix_bytes(desc.qt_down, d.H, d.I_nv);
+    if (!exp_g || !exp_u || !exp_d || desc.bytes_gate != exp_g || desc.bytes_up != exp_u || desc.bytes_down != exp_d ||
         !desc.raw_gate || !desc.raw_up || !desc.raw_down ||
         (desc.down_stride && desc.down_stride < exp_d / d.H)) {
         if (err) *err = "Layer slice byte size mismatch";

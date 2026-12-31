@@ -14,6 +14,7 @@
 //   - Unlocks 256K UNCOMPRESSED FP16 Global KV (3,328 MiB, KL=0, 0-SSD) inside 15,872 MiB
 //     RX 7800 XT VRAM while accelerating M=1 AR decode and M=16/M=32 speculative verify.
 
+#include "ffn_quant_contract.hpp"
 #include "kfd_driver.hpp"
 #include "pm4_ib_engine.hpp"
 
@@ -42,17 +43,10 @@
 namespace strata::kfd::hetero {
 
 inline constexpr uint32_t kMaxHeteroLayers = 64u;
-inline constexpr uint32_t kQkBlockSize     = 256u;
+inline constexpr uint32_t kQkBlockSize     = ffn_quant::kBlockElements;
 
 inline constexpr uint64_t ggml_raw_block_bytes(uint32_t qt) noexcept {
-    switch (qt) {
-        case 12u: return 144ull; // Q4_K
-        case 13u: return 176ull; // Q5_K
-        case 14u: return 210ull; // Q6_K
-        case 18u: return 98ull;  // IQ3_XXS
-        case 21u: return 110ull; // IQ3_S
-        default:  return 0ull;
-    }
+    return ffn_quant::format(qt).bytes;
 }
 
 // Exact COv5 kernarg structs for the 4 hetero post-norm kernels in glimmer_dflash2_gfx1101.hsaco
@@ -116,31 +110,20 @@ struct HeteroSplitPlan {
         const uint32_t total_blocks = static_cast<uint32_t>(I_total / 256);
         if (total_blocks < 8u) return plan;
 
-        // Compute minimum blocks needed on NV so AMD stays <= amd_vram_cap_bytes (with 192 MiB safety margin)
-        uint32_t min_blocks_for_vram = 1u;
-        const uint64_t safety = 192ull << 20;
-        const uint64_t amd_total_no_split = amd_non_ffn_plus_kv_plus_overhead_bytes + total_ffn_bytes;
-        const uint64_t bytes_per_blk_floor = total_ffn_bytes / total_blocks;
-        if (amd_total_no_split + safety > amd_vram_cap_bytes && total_ffn_bytes > 0) {
-            const uint64_t need_offload = (amd_total_no_split + safety) - amd_vram_cap_bytes;
-            if (bytes_per_blk_floor > 0) {
-                min_blocks_for_vram = static_cast<uint32_t>((need_offload + bytes_per_blk_floor - 1ull) / bytes_per_blk_floor);
-            }
-        }
-
-        // Compute maximum blocks that fit inside RTX 3060 VRAM (with 384 MiB scratch/driver headroom)
-        uint32_t max_blocks_for_nv = total_blocks - 4u;
-        const uint64_t nv_reserve = 384ull << 20;
-        if (nv_free_vram_bytes > nv_reserve && total_ffn_bytes > 0) {
-            const uint64_t nv_budget = nv_free_vram_bytes - nv_reserve;
-            const uint64_t bytes_per_blk = (total_ffn_bytes + total_blocks - 1ull) / total_blocks;
-            if (bytes_per_blk > 0) {
-                const uint32_t cap_blks = static_cast<uint32_t>(nv_budget / bytes_per_blk);
-                if (cap_blks < max_blocks_for_nv) max_blocks_for_nv = cap_blks;
-            }
-        } else {
-            return plan;
-        }
+        // Ceil each side independently; actual well-formed FFN tensors divide
+        // exactly. Subtract reserves before arithmetic and intersect with the
+        // shape before narrowing. Untrusted sizes must never wrap into a fit.
+        constexpr uint64_t safety = 192ull << 20, nv_reserve = 384ull << 20;
+        if (!total_ffn_bytes || amd_vram_cap_bytes < safety ||
+            amd_non_ffn_plus_kv_plus_overhead_bytes > amd_vram_cap_bytes - safety ||
+            nv_free_vram_bytes <= nv_reserve) return plan;
+        const auto bytes_per_blk_floor = total_ffn_bytes / total_blocks;
+        const auto bytes_per_blk = bytes_per_blk_floor + (total_ffn_bytes % total_blocks != 0u);
+        const uint64_t amd_budget = amd_vram_cap_bytes - safety - amd_non_ffn_plus_kv_plus_overhead_bytes;
+        const auto amd_fit = static_cast<uint32_t>(std::min<uint64_t>(total_blocks, amd_budget / bytes_per_blk));
+        const auto min_blocks_for_vram = std::max(1u, total_blocks - amd_fit);
+        const auto max_blocks_for_nv = static_cast<uint32_t>(std::min<uint64_t>(
+            total_blocks - 4u, (nv_free_vram_bytes - nv_reserve) / bytes_per_blk));
 
         uint32_t chosen = requested_blocks;
         if (chosen == 0u) {
@@ -155,9 +138,12 @@ struct HeteroSplitPlan {
             //     simultaneous sweet spot across PF512 (1,135 tok/s, 1.05% wait), Verify16 (0.11 ms wait),
             //     and M=1 AR (28.44 tok/s); clamped naturally by min_blocks_for_vram (k=22 at 4K+DF2, k=44 at 256K).
             const bool heavy_ffn = (bytes_per_blk_floor >= (132ull << 20));
-            const uint32_t k_speed = heavy_ffn
+            const uint32_t reference_blocks = heavy_ffn
                 ? 20u
                 : (dflash2_on ? (verify_fp16_d2h ? 17u : 16u) : 26u);
+            // k was measured at 78 blocks. Other widths inherit a starting
+            // fraction, not a measured optimum or an absolute block count.
+            const auto k_speed = static_cast<uint32_t>((uint64_t{total_blocks} * reference_blocks + 39u) / 78u);
             chosen = std::min(std::max(k_speed, min_blocks_for_vram), max_blocks_for_nv);
         }
         if (chosen < min_blocks_for_vram || chosen > max_blocks_for_nv || chosen >= total_blocks) {
@@ -196,11 +182,13 @@ struct HeteroHeadScreenPlan {
     const auto plan_no_hs = HeteroSplitPlan::compute(
         I_total, requested_blocks, dflash2_on, total_ffn_bytes,
         amd_base_overhead_bytes, amd_vram_cap_bytes, nv_free_vram_bytes, verify_fp16_d2h);
-    if (!allow_head_screen || head_screen_reserve_bytes == 0ull || requested_blocks != 0u) {
+    if (!allow_head_screen || head_screen_reserve_bytes == 0ull) {
         return {plan_no_hs, allow_head_screen && plan_no_hs.enabled};
     }
+    if (head_screen_reserve_bytes > amd_vram_cap_bytes ||
+        amd_base_overhead_bytes > amd_vram_cap_bytes - head_screen_reserve_bytes) return {plan_no_hs, false};
     const auto plan_with_hs = HeteroSplitPlan::compute(
-        I_total, 0u, dflash2_on, total_ffn_bytes,
+        I_total, requested_blocks, dflash2_on, total_ffn_bytes,
         amd_base_overhead_bytes + head_screen_reserve_bytes,
         amd_vram_cap_bytes, nv_free_vram_bytes, verify_fp16_d2h);
     if (plan_with_hs.enabled && (!plan_no_hs.enabled || plan_with_hs.split_blocks <= plan_no_hs.split_blocks)) {
@@ -211,9 +199,8 @@ struct HeteroHeadScreenPlan {
 
 [[nodiscard]] inline bool valid_split_weight(std::span<const uint64_t> dims, uint64_t bytes,
                                              uint32_t qt, uint64_t rows, uint64_t cols) noexcept {
-    const auto block = ggml_raw_block_bytes(qt);
-    return block && rows && cols && cols % 256 == 0 && dims.size() == 2 &&
-           dims[0] == cols && dims[1] == rows && bytes == rows * (cols / 256) * block;
+    return bytes && dims.size() == 2 && dims[0] == cols && dims[1] == rows &&
+           ffn_quant::matrix_bytes(qt, rows, cols) == bytes;
 }
 
 // Consecutive destination rows coalesce in the SDMA ring. No intermediate

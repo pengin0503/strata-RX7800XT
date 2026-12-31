@@ -1,0 +1,59 @@
+// Storage, admission and expansion are distinct: do not infer GPU capability
+// from a wire geometry, or a model name. No runtime SDK, GPU or model.
+#include "strata/kernels/dense_formats.hpp"
+#include "strata/kernels/dense_q4_1_group.hpp"
+#include "strata/quant/dequant.hpp"
+#include "strata/quant/fp16.hpp"
+#include <array>
+#include <cstdio>
+#include <cstring>
+
+using namespace strata;
+namespace d = kernels::dense_formats;
+int main(int argc, char** argv) {
+    int checks = 0;
+    auto check = [&](bool ok) { ++checks; if (!ok) {
+        std::fprintf(stderr, "dense_format_contract failed at check %d\n", checks); std::exit(1);
+    }};
+    int count = 0, trial = 0;
+    for (int t = -8; t < 265; ++t) {
+        const auto f = d::get(t);
+        if (f.expansion == d::Expansion::none) { check(!d::admitted(t)); continue; }
+        ++count;
+        trial += f.trial;
+        const auto* ref = quant::type_info(t);
+        int be = 0, bb = 0;
+        check(ref && block_geometry(t, be, bb) && be == ref->blck && size_t(bb) == ref->bytes);
+        check(f.trial == (t == 3) && (f.trial || d::admitted(t)));
+        check(d::valid_slice(t, 1, 3, be, be, 2));
+        check(!d::valid_slice(t, -1, 1, be, be, 2));
+        check(!d::valid_slice(t, 0, 0, be, be, 2));
+        check(!d::valid_slice(t, 0, 2, be - 1, be, 2)); // even if flattened count fits
+        check(!d::valid_slice(t, 0, 2, be / 2, be, 2));
+        check(!d::valid_slice(t, 0, 2, be, be - 1, 2));
+        check(!d::valid_slice(t, INT64_MAX, 1, be, be, 2));
+        check(!d::valid_slice(t, 0, INT64_MAX, be, be, 4));
+        check(d::valid_slice(t, 0, 3, be, be + 8, 2) == d::group(f.expansion));
+    }
+    check(count >= 18 && trial == 1);
+    const bool expect_trial = argc == 2 && std::strcmp(argv[1], "--q4-1-opt-in") == 0;
+    check(d::admitted(3) == expect_trial);
+    // 4 distinct rows; group offsets matter. Independent scalar decoder owns
+    // the half/minimum conversion and wire interpretation.
+    std::array<uint8_t, 80> wire{};
+    auto half = [](const uint8_t* p){return quant::fp16_to_fp32(uint16_t(p[0]) | (uint16_t(p[1]) << 8));};
+    for (int i = 0; i < 256; ++i) {
+        for (int g = 0; g < 4; ++g) {
+            uint8_t* p = wire.data() + 20*g;
+            p[0]=uint8_t(i); p[1]=uint8_t(0x20 + 4*g);
+            p[2]=uint8_t(255-i); p[3]=uint8_t(0xc0-g);
+            for (int j=0; j<16; ++j) p[4+j]=uint8_t(i+j*17+9*g);
+        }
+        float reference[128], got[128];
+        check(quant::dequant_row(quant::Type::Q4_1, wire.data(), reference, 128));
+        for (int g = 0; g < 4; ++g)
+            kernels::dense_q4_1_group(wire.data(),g,half,[&](int k,float x){got[g*32+k]=x;});
+        check(std::memcmp(reference,got,sizeof(got)) == 0);
+    }
+    std::printf("dense format contract: %d checks, %d formats, 32768 Q4_1 values match\n",checks,count);
+}

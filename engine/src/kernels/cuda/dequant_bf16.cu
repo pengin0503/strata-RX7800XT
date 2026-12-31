@@ -3,6 +3,8 @@
 // Arithmetic transcribed from ggml/src/ggml-quants.c at the pinned llama.cpp (MIT License, Copyright (c) 2023-2026
 // The ggml authors): dequantize_row_q2_0/q4_0/q5_0/q8_0/q3_K/q4_K/q5_K/q6_K/iq4_nl/iq4_xs.
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/kernels/dense_formats.hpp"
+#include "strata/kernels/dense_q4_1_group.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #if !defined(__HIP_PLATFORM_AMD__)
@@ -75,6 +77,9 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             put(out, j, (float) ((b[2 + j] & 0x0F) - 8) * d);
             put(out, j + 16, (float) ((b[2 + j] >> 4) - 8) * d);
         }
+    } else if constexpr (TYPE == 3) {                              // Q4_1: fp16 scale + minimum, split nibbles
+        dense_q4_1_group(row_blocks, gi_in_row, [](const uint8_t* p) { return h2f(p); },
+                         [out](int idx, float v) { put(out, idx, v); });
     } else if constexpr (TYPE == 6) {                              // Q5_0
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 22;
         const float d = h2f(b);
@@ -180,6 +185,8 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             put(out, j, dl * (float) kv_iq4nl[qs[j] & 0xf]);
             put(out, j + 16, dl * (float) kv_iq4nl[qs[j] >> 4]);
         }
+    } else {
+        static_assert(TYPE < 0, "registered dense format lacks a dequant specialization");
     }
 }
 
@@ -329,6 +336,8 @@ __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, 
             const int lb = (int) (qs >> (8 * k)) & 0xFF;
             put(v, k, dl * (float) kv_iq4nl[piece >= 2 ? (lb >> 4) : (lb & 0xf)]);
         }
+    } else {
+        static_assert(TYPE < 0, "registered dense format lacks a dequant specialization");
     }
 }
 template <int TYPE, typename T>
@@ -345,7 +354,7 @@ __global__ void STRATA_DEQ_LAUNCH_BOUNDS(256, 4) dequant_wide_kernel(const uint8
     for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
 }
 bool wide_type(int type) {
-    return type == 2 || type == 6 || type == 7 || type == 12 || type == 13 || type == 14 || type == 20 || type == 23;
+    return dense_formats::get(type).expansion == dense_formats::Expansion::wide;
 }
 std::atomic<int> g_dequant_wide{-1};   // dequant_set_wide (the parity test); -1 = STRATA_DEQUANT_WIDE, else the card's default
 inline bool parse_env_nonzero(const char* v, bool dflt) {
@@ -472,33 +481,21 @@ __global__ void STRATA_DEQ_LAUNCH_BOUNDS(256, 4) dequant_q8_0_packed_kernel(cons
 }
 
 bool geometry(int type, int& block_elems, int& block_bytes) {
-    switch (type) {
-    case 2: block_elems = 32; block_bytes = 18; return true;
-    case 6: block_elems = 32; block_bytes = 22; return true;
-    case 7: block_elems = 32; block_bytes = 24; return true;
-    case 8: block_elems = 32; block_bytes = 34; return true;
-    case 20: block_elems = 32; block_bytes = 18; return true;
-    case 11: block_elems = 256; block_bytes = 110; return true;
-    case 12: block_elems = 256; block_bytes = 144; return true;
-    case 13: block_elems = 256; block_bytes = 176; return true;
-    case 14: block_elems = 256; block_bytes = 210; return true;
-    case 23: block_elems = 256; block_bytes = 136; return true;
-    case 42: block_elems = 64; block_bytes = 18; return true;
-    default: return false;
-    }
+    return dense_formats::group(dense_formats::get(type).expansion) && dense_formats::admitted(type) &&
+           block_geometry(type, block_elems, block_bytes);
 }
 
 template <typename T>
 void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, T* out, void* stream,
             int64_t ld = 0) {
     int be = 0, bb = 0;
-    if (blocks == nullptr || out == nullptr || row0 < 0 || cols <= 0 || !geometry(type, be, bb) || cols % be != 0 || rows <= 0) {
+    if (ld == 0) ld = cols;
+    if (!blocks || !out || !geometry(type, be, bb) || !dense_formats::valid_slice(type, row0, rows, cols, ld, sizeof(T))) {
         std::fprintf(stderr, "dequant: unsupported type %d or shape %lld x %lld\n", type, (long long) rows,
                      (long long) cols);
         std::exit(1);
     }
     const int64_t row_bytes = cols / be * bb, gpr = cols / 32, total = rows * gpr;
-    if (ld <= 0) ld = cols;
     const unsigned grid = (unsigned) ((total + 255) / 256);
     const uint8_t* p = (const uint8_t*) blocks;
     cudaStream_t st = (cudaStream_t) stream;
@@ -539,14 +536,15 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
         const unsigned wgrid = (unsigned) ((4 * total + 255) / 256);
 #define STRATA_DQW(TY) dequant_wide_kernel<TY, T><<<wgrid, 256, 0, st>>>(p, row_bytes, row0, (uint32_t) rows, (uint32_t) gpr, ld, out); break
         switch (type) {
-        case 2: STRATA_DQW(2);
-        case 6: STRATA_DQW(6);
-        case 7: STRATA_DQW(7);
-        case 12: STRATA_DQW(12);
-        case 13: STRATA_DQW(13);
-        case 14: STRATA_DQW(14);
-        case 20: STRATA_DQW(20);
-        case 23: STRATA_DQW(23);
+#define STRATA_DENSE_group(T)
+#define STRATA_DENSE_wide(T) case T: STRATA_DQW(T);
+#define STRATA_DENSE_flat(T)
+#define STRATA_DENSE_FORMAT(T, DOT, EXP, ADMIT) STRATA_DENSE_##EXP(T)
+#include "strata/kernels/dense_formats.def"
+#undef STRATA_DENSE_FORMAT
+#undef STRATA_DENSE_group
+#undef STRATA_DENSE_wide
+#undef STRATA_DENSE_flat
         }
 #undef STRATA_DQW
         const cudaError_t e = cudaGetLastError();
@@ -562,17 +560,15 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     else dequant_kernel<TY, T, false><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out);       \
     break
     switch (type) {
-    case 2: STRATA_DQ(2);
-    case 6: STRATA_DQ(6);
-    case 7: STRATA_DQ(7);
-    case 8: STRATA_DQ(8);
-    case 11: STRATA_DQ(11);
-    case 12: STRATA_DQ(12);
-    case 13: STRATA_DQ(13);
-    case 14: STRATA_DQ(14);
-    case 20: STRATA_DQ(20);
-    case 23: STRATA_DQ(23);
-    case 42: STRATA_DQ(42);
+#define STRATA_DENSE_group(T) case T: STRATA_DQ(T);
+#define STRATA_DENSE_wide(T) case T: STRATA_DQ(T);
+#define STRATA_DENSE_flat(T)
+#define STRATA_DENSE_FORMAT(T, DOT, EXP, ADMIT) STRATA_DENSE_##EXP(T)
+#include "strata/kernels/dense_formats.def"
+#undef STRATA_DENSE_FORMAT
+#undef STRATA_DENSE_group
+#undef STRATA_DENSE_wide
+#undef STRATA_DENSE_flat
     }
 #undef STRATA_DQ
     const cudaError_t e = cudaGetLastError();
@@ -590,7 +586,7 @@ bool dequant_bf16_supported(int ggml_type) noexcept {
 
 namespace {
 // plan v0.3 P6: the i-quant formats (llama.cpp's dequantizers, iq_kernels.cu)
-bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29; }
+bool iq_only(int t) { return dense_formats::get(t).expansion == dense_formats::Expansion::flat; }
 }  // namespace
 
 void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
@@ -601,7 +597,7 @@ void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows,
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                  void* stream) {
     if (iq_only(ggml_type)) {
-        if (blocks == nullptr || out == nullptr || row0 < 0 || rows <= 0 || cols <= 0) {
+        if (!blocks || !out || !dense_formats::valid_slice(ggml_type, row0, rows, cols, cols, sizeof(*out))) {
             std::fprintf(stderr, "dequant_f16: invalid arguments\n");
             std::exit(1);
         }
@@ -614,8 +610,8 @@ void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
 
 bool dequant_f16_ld(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, int64_t ld,
                     uint16_t* out, void* stream) {
-    int be = 0, bb = 0;
-    if (iq_only(ggml_type) || !geometry(ggml_type, be, bb) || cols % be != 0 || rows <= 0 || ld < cols || ld % 8 != 0)
+    if (!blocks || !out || ld % 8 || !dequant_bf16_supported(ggml_type) ||
+        !dense_formats::valid_slice(ggml_type, row0, rows, cols, ld, sizeof(*out)))
         return false;
     launch<H16>(ggml_type, blocks, row0, rows, cols, reinterpret_cast<H16*>(out), stream, ld);
     return true;
@@ -623,7 +619,7 @@ bool dequant_f16_ld(int ggml_type, const void* blocks, int64_t row0, int64_t row
 
 void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, float* out, void* stream) {
     if (iq_only(ggml_type)) {
-        if (blocks == nullptr || out == nullptr || row0 < 0 || rows <= 0 || cols <= 0) {
+        if (!blocks || !out || !dense_formats::valid_slice(ggml_type, row0, rows, cols, cols, sizeof(*out))) {
             std::fprintf(stderr, "dequant_f32: invalid arguments\n");
             std::exit(1);
         }

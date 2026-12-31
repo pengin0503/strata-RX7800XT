@@ -2,6 +2,14 @@
 
 [Single-GPU KFD guide (日本語)](KFD_RX7800XT.md) · [2-GPU Relay](KFD_2GPU_RELAY.md) · [Swift build](#pre-flight-verification-commands-linux-strata) · [Hardware measurements](RX7800XT_MEASURED_LEDGER.md) · [Rejected experiments](RX7800XT_REJECTED_EXPERIMENTS_SSOT.md) · [History](#history) · [量子化選定と分布の品質ゲート](QUANT_TAIL.md)
 
+## 最優先（2026-12-31）：新しいモデル・量子化・技術を早く、高速に動かす
+
+モデル固有の追加調整より、既存の高速な演算を形状・物理レイアウト・演算の意味が同じ別モデルでも使えるようにする。検証済みの Swift / Glimmer は残す。未対応のグラフは既存ローカルエンジンの候補であり、GGUF を読めたことと推論・性能が確認できたことは別。
+
+1. 各テンソルの役割・量子化・寸法、グラフと副ファイル、実際のデバイスを検査。既存の KFD・CUDA 演算が適合するかを判定し、足りない演算だけを追加する。[設計](superpowers/specs/2026-12-31-generic-local-intake.md)
+2. RX 単体と RX+RTX の両方で使える場合は、VRAM の実空きと Gen3 x4 の転送を含めて比較。重みを暗黙に CPU / SSD に逃がさない。
+3. `tools/rx7800xt_fast_board_loop.py` の短い smoke → 対比較 → 資格検証、KFD は `tools/kfd_unified_bench.py` を再利用。公開から初回正答生成、比較可能な初回測定、ネイティブ高速経路への統合までの時間を別々に記録。以下の既存記録は各アーティファクト限定。
+
 > **Active Machine & Status Snapshot (as of 2026-12-30, branch `rx7800xt-opt`):**
 > - **Host:** Ubuntu 24.04.5 LTS ONLY, Ryzen 7 9700X (Zen 5 AVX-512, iGPU `gfx1036` display — headless dGPU active; `0 B` swap `SWAP=(0,0)`).
 > - **Active 2-GPU (28 GB):** **RX 7800 XT 16 GB** (`gfx1101`, `15,872 MiB` headless cap; `15,697 MiB` verified budget on 2026-12-29) + **RTX 3060 12 GB** (`sm_86`, OCuLink Gen3 x4, `--gpu2`, `Rollovers=0`).

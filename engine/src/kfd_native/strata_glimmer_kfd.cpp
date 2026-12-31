@@ -1,3 +1,4 @@
+#include "strata/common/gfx1101_projection.hpp"
 #include "kfd_driver.hpp"
 #include "kfd_model_contract.hpp"
 #include "kfd_tree.hpp"
@@ -1459,13 +1460,14 @@ int main(int argc, char** argv) {
     int32_t lm_v_nv     = 0;
 #ifdef STRATA_KFD_HAS_CUDA_SM86
     hetero::Hetero2GpuRuntime hetero_rt{};
+    cuda_ffn::DeviceInfo nv_dev{};
     if (gpu2_cuda) {
         if (!k_post_f16_i8_h1 || !k_post_f16_i8_h2 || !k_post_f16_i8_h4 ||
             !k_post_f16_h1 || !k_post_f16_h2 || !k_post_f16_h4 || !k_post_b_f16_h) {
             std::cerr << "[FAIL] --gpu2 cuda requires rebuilt glimmer_hsaco_offline with hetero post-norm kernels\n";
             return 1;
         }
-        auto nv_dev = cuda_ffn::CudaFfnEngine::probe(0);
+        nv_dev = cuda_ffn::CudaFfnEngine::probe(0);
         if (!nv_dev.available) {
             if (gpu2_auto) {
                 std::cout << "[HETERO 2GPU] --gpu2 auto: no CUDA device found, falling back to 1-GPU RX 7800 XT\n";
@@ -1477,7 +1479,6 @@ int main(int argc, char** argv) {
         }
     }
     if (gpu2_cuda) {
-        auto nv_dev = cuda_ffn::CudaFfnEngine::probe(0);
         nv_gpu_name = nv_dev.name;
         nv_vram_total_bytes = nv_dev.total_vram_bytes;
         uint64_t sum_ffn_bytes = 0;
@@ -1490,9 +1491,21 @@ int main(int argc, char** argv) {
                                     "attn_output.weight"}) {
                 if (const auto* tv = wmap.find(p + suf)) sum_non_ffn_bytes += tv->byte_size;
             }
-            for (const char* suf : {"ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"}) {
-                if (const auto* tv = wmap.find(p + suf)) sum_ffn_bytes += tv->byte_size;
-            }
+            // Validate the complete model before allocating/uploading any CUDA FFN slices:
+            // an unsupported late layer must not spend a full load on earlier layers.
+            auto account_ffn = [&](const char* suffix, int32_t rows, int32_t cols) {
+                const auto* tv = wmap.find(p + suffix);
+                if (!tv || !hetero::valid_split_weight(tv->dims, tv->byte_size,
+                        static_cast<uint32_t>(tv->ggml_type), rows, cols) ||
+                    tv->byte_size > std::numeric_limits<uint64_t>::max() - sum_ffn_bytes) {
+                    std::cerr << "[FAIL] Incompatible FFN split weight: " << p << suffix << "\n";
+                    return false;
+                }
+                sum_ffn_bytes += tv->byte_size;
+                return true;
+            };
+            if (!account_ffn("ffn_gate.weight", I, H) || !account_ffn("ffn_up.weight", I, H) ||
+                !account_ffn("ffn_down.weight", H, I)) return 1;
         }
         if (const auto* tv = wmap.find("output_norm.weight")) sum_non_ffn_bytes += tv->byte_size;
         // Pillar 2C: 65/35 Vocab-Parallel 202K Q6_K LM-Head split (reclaims 368.2 MiB on RX 7800 XT, KL = 0)
@@ -1552,8 +1565,7 @@ int main(int argc, char** argv) {
             const uint64_t df2_extra = (!ec && fsz > (2200ull << 20)) ? (160ull << 20) : (64ull << 20);
             est_df2 = (!ec && fsz > 0ull) ? (fsz + df2_extra) : (1825ull << 20);
         }
-        // Manual splits need only fit mandatory allocations. For auto splits, only reserve
-        // the optional 502 MiB LM-Head screen if it does not push extra FFN blocks onto NV.
+        // Keep the optional screen only if it fits at the same split, including explicit k.
         const uint64_t hs_reserve = (dflash2_on || bench_v16) ? (502ull << 20) : 0ull;
         const uint64_t est_scratch = 260ull << 20;
         const auto plan_hs = hetero::compute_hetero_split_with_optional_head_screen(
@@ -1562,7 +1574,7 @@ int main(int argc, char** argv) {
             hs_reserve, !disable_head_screen,
             amd_cap, nv_free_for_ffn, gpu2_fp16_d2h);
         hetero_plan = plan_hs.plan;
-        if (gpu2_split_blocks == 0u && !plan_hs.use_head_screen) {
+        if (!plan_hs.use_head_screen) {
             disable_head_screen = true;
         }
         if (kv_est.used_codec_bytes) {
@@ -1589,7 +1601,7 @@ int main(int argc, char** argv) {
                   << " (" << (static_cast<double>(nv_dev.free_vram_bytes) / (1024.0 * 1024.0)) << " MiB free)"
                   << " | FFN split: I_amd=" << hetero_plan.I_amd << " (" << (100.0 * hetero_plan.I_amd / I) << "%)"
                   << " / I_nv=" << hetero_plan.I_nv << " (" << (100.0 * hetero_plan.I_nv / I) << "%, "
-                  << hetero_plan.split_blocks << "/78 blks)"
+                  << hetero_plan.split_blocks << "/" << (I / hetero::kQkBlockSize) << " blks)"
                   << " | verify_d2h=" << (hetero_plan.verify_fp16_d2h ? "fp16" : "fp32") << "\n";
     }
 #else
@@ -1621,14 +1633,10 @@ int main(int argc, char** argv) {
     // exact existing behavior. STRATA_KFD_DIRECT_VRAM_LOAD=1 writes the two
     // stream slots from the host through their CPU mapping instead.
     uint32_t rp_seq = slot->seq_verify_done;
-    auto repack_kernel_for = [&](uint32_t qt) -> const elf::ResolvedKernel* {
-        if (qt == 18u) return k_rep_iq3xxs;
-        if (qt == 12u) return k_rep_q4k;
-        if (qt == 21u) return k_rep_iq3s;
-        if (qt == 13u) return k_rep_q5k;
-        if (qt == 14u) return k_rep_q6k;
-        if (qt == 8u) return k_rep_q8_0;
-        return nullptr;
+    const strata::gfx1101::KernelBank<const elf::ResolvedKernel*> repack_kernels{
+        k_rep_q4k, k_rep_q5k, k_rep_q6k, k_rep_iq3xxs, k_rep_iq3s, k_rep_q8_0};
+    const auto repack_kernel_for = [&](uint32_t qt) {
+        return repack_kernels.get(strata::gfx1101::quant_op(qt).slot);
     };
     KernargArena stream_arena;
     KfdQueue stream_queue{};
@@ -1794,24 +1802,30 @@ int main(int argc, char** argv) {
         if (!t_an || !t_pan || !t_fn || !t_pfn || !t_qn || !t_kn ||
             !t_q || !t_k || !t_v || !t_g || !t_o || !t_fg || !t_fu || !t_fd) return 1;
 
+        // Validate the producer layout before any layer allocation, repack or
+        // RTX upload. A byte-equivalent transpose is not a supported matrix.
+        const auto valid_proj = [](const auto* t, int32_t n, int32_t k) {
+            if (strata::gfx1101::repack_for_row(static_cast<uint32_t>(t->ggml_type), t->dims, n, k)) return true;
+            std::cerr << "[FAIL] Incompatible GGUF row projection: " << t->name << " expected K="
+                      << k << " N=" << n << " and a supported storage codec\n";
+            return false;
+        };
+        if (!valid_proj(t_q,Q,H) || !valid_proj(t_k,KV,H) || !valid_proj(t_v,KV,H) ||
+            !valid_proj(t_g,Q,H) || !valid_proj(t_o,H,Q) || !valid_proj(t_fg,I,H) ||
+            !valid_proj(t_fu,I,H) || !valid_proj(t_fd,H,I)) return 1;
+
         const uint32_t qt_fg = static_cast<uint32_t>(t_fg->ggml_type);
         const uint32_t qt_fu = static_cast<uint32_t>(t_fu->ggml_type);
         const uint32_t qt_fd = static_cast<uint32_t>(t_fd->ggml_type);
 
-        const uint64_t sz_fg_amd = hetero_on ? (static_cast<uint64_t>(I_amd) * static_cast<uint64_t>(H / 256) * hetero::ggml_raw_block_bytes(qt_fg)) : t_fg->byte_size;
-        const uint64_t sz_fu_amd = hetero_on ? (static_cast<uint64_t>(I_amd) * static_cast<uint64_t>(H / 256) * hetero::ggml_raw_block_bytes(qt_fu)) : t_fu->byte_size;
-        const uint64_t sz_fd_amd = hetero_on ? (static_cast<uint64_t>(H) * static_cast<uint64_t>(I_amd / 256) * hetero::ggml_raw_block_bytes(qt_fd)) : t_fd->byte_size;
+        const uint64_t sz_fg_amd = hetero_on ? ffn_quant::matrix_bytes(qt_fg, I_amd, H) : t_fg->byte_size;
+        const uint64_t sz_fu_amd = hetero_on ? ffn_quant::matrix_bytes(qt_fu, I_amd, H) : t_fu->byte_size;
+        const uint64_t sz_fd_amd = hetero_on ? ffn_quant::matrix_bytes(qt_fd, H, I_amd) : t_fd->byte_size;
 
         const auto* fd_raw = static_cast<const uint8_t*>(t_fd->host_ptr);
 #ifdef STRATA_KFD_HAS_CUDA_SM86
         if (hetero_on) {
-            // Check complete payloads before any split pointer arithmetic.
-            if (!hetero::valid_split_weight(t_fg->dims, t_fg->byte_size, qt_fg, I, H) ||
-                !hetero::valid_split_weight(t_fu->dims, t_fu->byte_size, qt_fu, I, H) ||
-                !hetero::valid_split_weight(t_fd->dims, t_fd->byte_size, qt_fd, H, I)) {
-                std::cerr << "[FAIL] Incompatible FFN split weights at layer " << l << "\n";
-                return 1;
-            }
+            // Shapes and byte lengths for every layer were checked before CUDA init.
             cuda_ffn::LayerUploadDesc udesc{};
             udesc.layer_idx  = l;
             udesc.qt_gate    = qt_fg;
@@ -2632,32 +2646,31 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        const strata::gfx1101::KernelBank<const elf::ResolvedKernel*> row_kernels{
+            k_gemv_q4k, k_gemv_q5k, k_wmma_q6k, k_gemv_xxs, k_gemv_iq3s, nullptr};
         auto emit_row_proj = [&](uint64_t w_va, uint32_t qt, uint64_t x_f16_va, uint64_t x_i8_va, uint64_t x_sc_va,
                                 uint64_t y_f32_va, int32_t N, int32_t K) -> bool {
-            Result<void> r{};
-            if (qt == 12u) {
-                r = HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_gemv_q4k, static_cast<uint32_t>((N + 31) / 32) * rows, 1u, 1u, 64u, 1u, 1u,
-                    GemvTile16KQuantArgs{w_va, x_f16_va, y_f32_va, N, K, 1.0f, 0.0f});
-            } else if (qt == 13u) {
-                r = HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_gemv_q5k, static_cast<uint32_t>((N + 31) / 32) * rows, 1u, 1u, 64u, 1u, 1u,
-                    GemvTile16KQuantArgs{w_va, x_f16_va, y_f32_va, N, K, 1.0f, 0.0f});
-            } else if (qt == 14u) {
-                r = HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_wmma_q6k, static_cast<uint32_t>((N + 63) / 64), (rows + 15u) / 16u, 1u, 128u, 1u, 1u,
-                    GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K});
-            } else if (qt == 21u) {
-                r = HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_gemv_iq3s, static_cast<uint32_t>((N + 31) / 32) * iq_groups, 1u, 1u, 64u, 1u, 1u,
-                    GemvTile16Iq3I8Args{w_va, 0ull, x_i8_va, x_sc_va, y_f32_va, 0ull, N, K});
-            } else if (qt == 18u) {
-                r = HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_gemv_xxs, static_cast<uint32_t>((N + 31) / 32) * iq_groups, 1u, 1u, 64u, 1u, 1u,
-                    GemvTile16Iq3I8Args{w_va, 0ull, x_i8_va, x_sc_va, y_f32_va, 0ull, N, K});
-            } else {
-                std::cerr << "[FAIL] Unsupported qtype=" << qt << "\n";
+            using namespace strata::gfx1101;
+            const auto plan = row_projection(qt, WeightLayout::Tile16, N, K, rows);
+            if (!plan || !row_kernels.get(plan->slot)) {
+                std::cerr << "[FAIL] Unsupported row projection: qtype=" << qt
+                          << " M=" << rows << " N=" << N << " K=" << K << "\n";
                 return false;
+            }
+            const auto& kernel = *row_kernels.get(plan->slot);
+            const auto emit = [&](const auto& args) {
+                return HsacoRegistry::emit_kernel(ib, arena, drv, kernel, plan->gx, plan->gy,
+                                                  1u, plan->threads, 1u, 1u, args);
+            };
+            Result<void> r{};
+            switch (plan->family) {
+            case RowFamily::KQuantF16:
+                r = emit(GemvTile16KQuantArgs{w_va, x_f16_va, y_f32_va, N, K, 1.0f, 0.0f}); break;
+            case RowFamily::Q6Wmma:
+                r = emit(GemmWmmaTile16Args{w_va, x_f16_va, y_f32_va, m, N, K}); break;
+            case RowFamily::IQ3I8:
+                r = emit(GemvTile16Iq3I8Args{w_va, 0ull, x_i8_va, x_sc_va, y_f32_va, 0ull, N, K}); break;
+            default: return false;
             }
             if (!r) { std::cerr << "[FAIL] emit_row_proj: " << r.error().message << "\n"; return false; }
             ++dispatches;
@@ -5483,7 +5496,7 @@ int main(int argc, char** argv) {
                   << " | model=" << model_id
                   << " | ctx=" << ctx_len
                   << " | dflash2=" << df2_mode_str
-                  << " | gpu2=" << (hetero_on ? (nv_gpu_name + " (" + std::to_string(hetero_plan.split_blocks) + "/78 blks)") : "off")
+                  << " | gpu2=" << (hetero_on ? (nv_gpu_name + " (" + std::to_string(hetero_plan.split_blocks) + "/" + std::to_string(I / hetero::kQkBlockSize) + " blks)") : "off")
                   << " | prefix-kv-reuse=on | chat-cache-limit=" << (park_limit >> 20) << " MiB\n" << std::flush;
         server.serve_loop(cb, g_serve_stop);
         server.close_listener();

@@ -84,7 +84,7 @@ export function inspectGgufSet(file) {
   const count = m['split.count'] ?? 1;
   if (!Number.isInteger(count) || count < 1 || count > 256) throw new Error('This split model has an unsupported number of shards.');
   const shardDir = split ? requestedShardDir : dirname(file);
-  const files = [], names = [];
+  const files = [], names = [], tensorTypes = new Set(), nativeRoles = new Map();
   const seenShards = new Set();
   let totalTensors = 0, parameters = 0;
   for (let i = 0; i < count; i++) {
@@ -114,6 +114,8 @@ export function inspectGgufSet(file) {
     if (info.metadata['general.architecture'] && info.metadata['general.architecture'] !== arch) {
       throw new Error('These shards declare different architectures.');
     }
+    for (const type of info.tensorTypes) tensorTypes.add(type);
+    for (const [name, role] of info.nativeRoles) nativeRoles.set(name,role);
     const shardBytes = safeNonNeg(info.size);
     files.push({ path: realShard, bytes: shardBytes, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs });
     names.push(basename(path));
@@ -126,7 +128,7 @@ export function inspectGgufSet(file) {
   const bytes = files.reduce((sum, f) => sum + f.bytes, 0);
   const name = clean(m['general.name']) || basename(file).replace(/-00001-of-\d{5}/, '').replace(/\.gguf$/i, '');
   const quant = QUANTS[m['general.file_type']] ?? 'GGUF';
-  return { file, arch, m, count, files, names, parameters, bytes, name, quant };
+  return { file, arch, m, version:selected.version, count, files, names, parameters, bytes, name, quant, tensorTypes:[...tensorTypes].sort((a,b)=>a-b), nativeRoles };
 }
 
 export function inspectLocalModel(input) {

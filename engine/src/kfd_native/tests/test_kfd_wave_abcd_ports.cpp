@@ -1776,9 +1776,46 @@ void test_hetero_2gpu_ffn_split_and_sync() {
     KFD_CHECK(!HeteroSplitPlan::compute(19968, 78u, true, kFfnBytes, overhead_4k_df2, kAmdCap, kNvFree).enabled); // >= total_blocks
     KFD_CHECK(!HeteroSplitPlan::compute(19968, 0u, true, kFfnBytes, 24000ull << 20, kAmdCap, kNvFree).enabled); // impossible even combined
 
-    // Smaller valid model clamps k_speed cleanly instead of spuriously disabling
+    // New intermediate widths reuse the calibrated share, not the absolute block count.
     const auto p_small = HeteroSplitPlan::compute(4096, 0u, false, 256ull << 20, 512ull << 20, kAmdCap, kNvFree, true);
-    KFD_CHECK(p_small.enabled && p_small.split_blocks == 12u && p_small.I_amd == 1024 && p_small.I_nv == 3072);
+    KFD_CHECK(p_small.enabled && p_small.split_blocks == 5u && p_small.I_amd == 2816 && p_small.I_nv == 1280);
+
+    // A fixed split is not permission to oversubscribe an optional head screen.
+    constexpr uint64_t mib = 1ull << 20;
+    const auto fixed = [&](uint64_t overhead, uint64_t screen) {
+        return compute_hetero_split_with_optional_head_screen(4096, 5u, false, 16*mib,
+            overhead, screen, true, 205*mib, 410*mib);
+    };
+    KFD_CHECK(fixed(mib, mib).plan.split_blocks == 5u && fixed(mib, mib).use_head_screen);
+    KFD_CHECK(fixed(mib, 2*mib).plan.enabled && !fixed(mib, 2*mib).use_head_screen);
+    KFD_CHECK(!fixed(mib, UINT64_MAX).use_head_screen);
+    KFD_CHECK(!fixed(UINT64_MAX, 0).plan.enabled);
+    KFD_CHECK(!HeteroSplitPlan::compute(4096, 1, false, UINT64_MAX, mib, 300*mib, UINT64_MAX).enabled);
+    KFD_CHECK(HeteroSplitPlan::compute(4096, 0, false, 16, 0, 192*mib+16, 384*mib+(1ull<<32)).enabled);
+    const uint64_t wrapped_dims[] = {256, (1ull << 63) + 1u};
+    KFD_CHECK(!valid_split_weight(wrapped_dims, 144, 12, wrapped_dims[1], 256));
+
+    // Differential admission against direct byte arithmetic over small dense
+    // FFN shapes. Includes budgets just above/below each device's reserve.
+    for (uint32_t n = 8; n <= 96; n += 2) {
+        constexpr uint64_t block_bytes = 256;
+        const uint64_t bytes = n * block_bytes;
+        for (uint32_t afit = 0; afit <= n + 4; afit += 4) {
+            for (uint32_t nfit = 0; nfit <= n + 3; nfit += 3) {
+                const uint64_t a = 192*mib + afit*block_bytes;
+                const uint64_t v = 384*mib + nfit*block_bytes;
+                const uint32_t min_nv = afit >= n ? 1u : n - afit;
+                const uint32_t max_nv = std::min(n - 4u, nfit);
+                const auto split = HeteroSplitPlan::compute(static_cast<int32_t>(n*256),
+                                                             0, false, bytes, 0, a, v);
+                KFD_CHECK(split.enabled == (min_nv <= max_nv));
+                if (split.enabled) {
+                    KFD_CHECK(split.split_blocks >= min_nv && split.split_blocks <= max_nv);
+                    KFD_CHECK(split.I_amd + split.I_nv == static_cast<int32_t>(n*256));
+                }
+            }
+        }
+    }
 
     // slice_ffn_down_raw exact round-trip & byte conservation across all 5 quant types
     constexpr uint32_t kQuants[5] = {12u, 13u, 14u, 18u, 21u};

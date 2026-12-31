@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../glimmer/glimmer_config.hpp"
+#include "ffn_quant_contract.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -11,7 +12,7 @@ namespace strata::kfd {
 
 template <typename... Types>
 [[nodiscard]] constexpr bool needs_iq3_input(Types... types) noexcept {
-    return ((types == 18u || types == 21u) || ...);
+    return (ffn_quant::format(types).uses_i8() || ...);
 }
 
 // Row and verify IQ3 projections consume packed bytes + block scales.

@@ -10,6 +10,7 @@
 //   - Preserves all public signatures and dynamic env toggles (STRATA_Q8_WAVE, STRATA_DENSE_I8_TC_MIN_T, etc.).
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/dense_formats.hpp"
 #include "strata/kernels/q6_head_reduce.hpp"
 #include "strata/kernels/swift_q6_pack.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
@@ -689,30 +690,13 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {
-    return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
-           ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
-           ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
-           ggml_type == 21 || ggml_type == 22 || ggml_type == 29;
+    return dense_formats::admitted(ggml_type);
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
-    int block_elems, block_bytes;
-    switch (ggml_type) {
-    case 2: block_elems = 32; block_bytes = 18; break;
-    case 6: block_elems = 32; block_bytes = 22; break;
-    case 7: block_elems = 32; block_bytes = 24; break;
-    case 8: block_elems = 32; block_bytes = 34; break;
-    case 20: block_elems = 32; block_bytes = 18; break;
-    case 11: block_elems = 256; block_bytes = 110; break;
-    case 12: block_elems = 256; block_bytes = 144; break;
-    case 13: block_elems = 256; block_bytes = 176; break;
-    case 14: block_elems = 256; block_bytes = 210; break;
-    case 23: block_elems = 256; block_bytes = 136; break;
-    case 42: block_elems = 64; block_bytes = 18; break;
-    case 16: case 17: case 18: case 21: case 22: case 29:
-        block_elems = 256; block_bytes = (int) iq_row_bytes(ggml_type, 256); break;
-    default: throw std::invalid_argument("unsupported native MMVQ GGML type");
-    }
+    int block_elems = 0, block_bytes = 0;
+    if (!dense_formats::admitted(ggml_type) || !block_geometry(ggml_type, block_elems, block_bytes))
+        throw std::invalid_argument("unsupported native MMVQ GGML type");
     validate_shape(n_in, 1, block_elems);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     const std::size_t row_bytes = std::size_t(n_in / block_elems) * block_bytes;
@@ -766,6 +750,14 @@ bool try_q6_head_reduce(const void* w, const void* xq, float* scratch, int n_in,
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+    if (dense_formats::get(ggml_type).trial) {
+        if (!dense_formats::admitted(ggml_type)) throw std::invalid_argument("experimental native dense format disabled");
+        int be = 0, bb = 0;
+        if (!block_geometry(ggml_type, be, bb) || n_in <= 0 || n_in % be ||
+            n_out <= 0 || n_out > INT_MAX - 3 || ncols <= 0)
+            throw std::invalid_argument("invalid experimental native dense shape");
+        validate_pointer(weights); validate_pointer(x_q8_1); validate_pointer(y);
+    }
     const bool gfx1101 = (dev_class() == 4);
     const bool prefer_mmq = !gfx1101 || w5_prefer_mmq(ggml_type, ncols);
     if (prefer_mmq && n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16 &&
@@ -783,31 +775,24 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         if (!x_q8_1 || !y || n_in <= 0 || n_in % Q8K != 0 || n_out <= 0)
             throw std::invalid_argument("native_mmvq: invalid dimensions or null buffer");
         const std::size_t col_blocks = std::size_t(n_in / Q8K);
-        for (int j = 0; j < ncols; j += max_chunk) {
+        for (int j = 0; j < ncols;) {
             const int nj = (ncols - j < max_chunk) ? (ncols - j) : max_chunk;
             native_mmvq(ggml_type, weights, static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * col_blocks,
                         y + std::size_t(j) * std::size_t(n_out), n_in, n_out, nj, stream);
+            j += nj;
         }
         return;
     }
     strata::dispatch::kernel(strata::dispatch::kDense, 0, ggml_type, n_in, n_out, ncols);   // BW-MEASURE: the multi-column MMVQ kernels
     switch (ggml_type) {
-    case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 7: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 8: native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 20: native_iq4_nl_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 11: native_q3_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 12: native_q4_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 13: native_q5_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 14: native_q6_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 23: native_iq4_xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 21:
-        if (rdna_kq_mmvq(21, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); break; }
-        iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 16: case 17: case 18: case 22: case 29:
-        iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+// Direct expansion into each concrete kernel call, not a table of function pointers.
+#define DENSE_IQ(...) iq_mmvq(ggml_type, __VA_ARGS__)
+#define DENSE_RDNA_IQ(...) if (rdna_kq_mmvq(ggml_type, __VA_ARGS__)) { launch_check(); } else DENSE_IQ(__VA_ARGS__)
+#define STRATA_DENSE_FORMAT(T, DOT, EXP, ADMIT) case T: DOT(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+#include "strata/kernels/dense_formats.def"
+#undef STRATA_DENSE_FORMAT
+#undef DENSE_IQ
+#undef DENSE_RDNA_IQ
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
     }
 }

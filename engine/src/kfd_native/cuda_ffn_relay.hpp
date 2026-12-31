@@ -98,8 +98,7 @@ struct I8RelayChunk {
     // mirror directly. Any IQ3 projection needs [block, row], including
     // mixed pairs sharing their input with a K-quant projection.
     static constexpr bool keep_rows_for(uint32_t gate, uint32_t up) noexcept {
-        const auto iq3 = [](uint32_t qt) { return qt == kGgmlIq3Xxs || qt == kGgmlIq3S; };
-        return !iq3(gate) && !iq3(up);
+        return ffn_quant::format(gate).uses_fp16() && ffn_quant::format(up).uses_fp16();
     }
 
     [[nodiscard]] bool stage(int8_t* dst, const int8_t* x, const float* sc,

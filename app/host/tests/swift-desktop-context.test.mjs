@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ggufFixture } from './helpers/local-gguf.mjs';
+import { nativeGgufFixture } from './helpers/local-gguf.mjs';
 import {
   swiftLaunch, swiftLaunchContext, SWIFT_DEFAULT_CTX, SWIFT_SUPPORTED_CTX, SWIFT_SUPPORTED_KV,
 } from '../server/swift-desktop.mjs';
@@ -61,7 +61,7 @@ test('swiftLaunch derives --max-context, config max_ctx and active ctx from one 
     mkdirSync(join(dir, path, '..'), { recursive: true });
     writeFileSync(join(dir, path), 'fixture');
   };
-  ggufFixture(modelPath, { arch: 'qwen4exp', fileType: 23 });
+  nativeGgufFixture(modelPath, 'swift');
   truncateSync(modelPath, 15051128064); // sparse, no weights
   put('heretic-iq3xxs/pack-heretic-iq3xxs/native_experts.txt');
   writeFileSync(join(dir, 'heretic-iq3xxs/pack-heretic-iq3xxs/native_experts.txt'),

@@ -1,0 +1,21 @@
+// GGUF dense projection register: (wire ID, Q8_1 dot, prefill expansion, admission).
+// "flat" is contiguous F16/F32 only. "group"/"wide" add strided F16 and BF16.
+// Row geometry always comes from the same GGUF wire layout as the reader.
+STRATA_DENSE_FORMAT(2, native_q4_0_mmvq, wide, stable)
+STRATA_DENSE_FORMAT(3, DENSE_IQ, group, trial)
+STRATA_DENSE_FORMAT(6, native_q5_0_mmvq, wide, stable)
+STRATA_DENSE_FORMAT(7, DENSE_IQ, wide, stable)
+STRATA_DENSE_FORMAT(8, native_q8_0_mmvq, group, stable)
+STRATA_DENSE_FORMAT(11, native_q3_k_mmvq, group, stable)
+STRATA_DENSE_FORMAT(12, native_q4_k_mmvq, wide, stable)
+STRATA_DENSE_FORMAT(13, native_q5_k_mmvq, wide, stable)
+STRATA_DENSE_FORMAT(14, native_q6_k_mmvq, wide, stable)
+STRATA_DENSE_FORMAT(16, DENSE_IQ, flat, stable)
+STRATA_DENSE_FORMAT(17, DENSE_IQ, flat, stable)
+STRATA_DENSE_FORMAT(18, DENSE_IQ, flat, stable)
+STRATA_DENSE_FORMAT(20, native_iq4_nl_mmvq, wide, stable)
+STRATA_DENSE_FORMAT(21, DENSE_RDNA_IQ, flat, stable)
+STRATA_DENSE_FORMAT(22, DENSE_IQ, flat, stable)
+STRATA_DENSE_FORMAT(23, native_iq4_xs_mmvq, wide, stable)
+STRATA_DENSE_FORMAT(29, DENSE_IQ, flat, stable)
+STRATA_DENSE_FORMAT(42, native_q2_0_mmvq, group, stable)

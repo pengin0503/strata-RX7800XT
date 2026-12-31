@@ -1,3 +1,4 @@
+import { glimmerProfileMismatch } from './gguf-native-profile.mjs';
 import { isSwiftTrunk } from './swift-desktop.mjs';
 import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
@@ -13,22 +14,24 @@ function describe(input, inspected) {
     if (!stat.isFile() || !stat.size) return null;
     return { path, name: basename(path), sizeBytes: stat.size, engine: 'native', quant: ext.slice(1).toUpperCase(), shards: 1 };
   }
-  const { file, arch, bytes, count, quant, files } = inspectGgufSet(path);
+  const model = inspectGgufSet(/-\d{5}-of-\d{5}\.gguf$/i.test(input) ? input : extname(path).toLowerCase() === '.gguf' ? path : input); // preserve split symlink names
+  const { file, arch, bytes, count, quant, files, tensorTypes } = model;
   if (inspected) for (const shard of files) inspected.add(shard.path);
   const archNorm = String(arch ?? '').toLowerCase();
   const isGlimmerArch = archNorm === 'muse-glimmer' || archNorm === 'muse_glimmer' || archNorm === 'museglimmer';
-  const isSwift = isSwiftTrunk({ file, arch, count, quant, bytes });
-  const engine = isSwift ? 'swift' : isGlimmerArch && count === 1 ? 'glimmer' : 'llama';
+  const isSwift = isSwiftTrunk(model);
+  const mismatch = isGlimmerArch && count === 1 ? glimmerProfileMismatch(model) : null;
+  const engine = isSwift ? 'swift' : isGlimmerArch && count === 1 && !mismatch ? 'glimmer' : 'llama';
   const engineWarning = isGlimmerArch && count > 1
     ? 'Split Muse Glimmer GGUF requires single-file pack for the native Glimmer engine.'
-    : /plamo[-_]?3/.test(archNorm)
+    : mismatch || (/plamo[-_]?3/.test(archNorm)
       ? 'PLaMo-3 uses the dedicated PLaMo-3 engine / pack.'
       : (archNorm === 'qwen4exp' && !isSwift)
         ? 'This Qwen4 GGUF does not match the pinned Swift trunk profile.'
-        : undefined;
+        : undefined);
   return {
     path: file, name: basename(file), architecture: arch, sizeBytes: bytes, shards: count, quant,
-    engine, ...(engineWarning ? { engineWarning } : {}),
+    engine, route: { evidence: 'candidate', tensorTypes }, ...(engineWarning ? { engineWarning } : {}),
   };
 }
 

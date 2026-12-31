@@ -19,6 +19,7 @@
 
 #include "glimmer_config.hpp"
 #include "strata/artifact/dequant.hpp"
+#include "strata/quant/types.hpp"
 
 #ifndef GGML_COMMON_DECL_CPP
 #define GGML_COMMON_DECL_CPP
@@ -41,25 +42,25 @@ namespace strata::glimmer::mckp {
 
 // Canonical GGML tensor type IDs matching strata/artifact/gguf_reader.hpp
 enum class GgmlType : int32_t {
-  kF32 = 0,
-  kF16 = 1,
-  kQ4_0 = 2,
-  kQ8_0 = 8,
-  kQ2_K = 10,
-  kQ3_K = 11,
-  kQ4_K = 12,
-  kQ5_K = 13,
-  kQ6_K = 14,
-  kIQ2_XXS = 16,
-  kIQ2_XS = 17,
-  kIQ3_XXS = 18,
-  kIQ1_S = 19,
-  kIQ3_S = 21,
-  kIQ2_S = 22,
-  kIQ4_XS = 23,
-  kIQ1_M = 29,
-  kBF16 = 30,
-  kQ2_0 = 42,
+  kF32 = static_cast<int32_t>(quant::Type::F32),
+  kF16 = static_cast<int32_t>(quant::Type::F16),
+  kQ4_0 = static_cast<int32_t>(quant::Type::Q4_0),
+  kQ8_0 = static_cast<int32_t>(quant::Type::Q8_0),
+  kQ2_K = static_cast<int32_t>(quant::Type::Q2_K),
+  kQ3_K = static_cast<int32_t>(quant::Type::Q3_K),
+  kQ4_K = static_cast<int32_t>(quant::Type::Q4_K),
+  kQ5_K = static_cast<int32_t>(quant::Type::Q5_K),
+  kQ6_K = static_cast<int32_t>(quant::Type::Q6_K),
+  kIQ2_XXS = static_cast<int32_t>(quant::Type::IQ2_XXS),
+  kIQ2_XS = static_cast<int32_t>(quant::Type::IQ2_XS),
+  kIQ3_XXS = static_cast<int32_t>(quant::Type::IQ3_XXS),
+  kIQ1_S = static_cast<int32_t>(quant::Type::IQ1_S),
+  kIQ3_S = static_cast<int32_t>(quant::Type::IQ3_S),
+  kIQ2_S = static_cast<int32_t>(quant::Type::IQ2_S),
+  kIQ4_XS = static_cast<int32_t>(quant::Type::IQ4_XS),
+  kIQ1_M = static_cast<int32_t>(quant::Type::IQ1_M),
+  kBF16 = static_cast<int32_t>(quant::Type::BF16),
+  kQ2_0 = static_cast<int32_t>(quant::Type::Q2_0),
 };
 
 struct QuantBlockSpec {

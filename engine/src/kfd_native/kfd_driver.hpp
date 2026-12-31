@@ -567,8 +567,8 @@ public:
         if (::ioctl(kfd_fd_.get(), AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &alloc) != 0) {
             const int saved_errno = errno;
             arena_.release_va(domain, *va_res, sz);
-            if (uses_vram(domain)) {
-                arena_.release_vram_accounting(sz);
+            if (uses_vram(domain) && !arena_.release_vram_accounting(sz)) {
+                cleanup_failed_=true;
             }
             return make_error(KfdErrc::IoctlFailed, saved_errno, "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU failed");
         }
@@ -644,15 +644,17 @@ public:
             args.handle=b.handle;
             return ::ioctl(kfd_fd_.get(),AMDKFD_IOC_FREE_MEMORY_OF_GPU,&args)==0;
         };
+        bool ledger_ok=true;
         const auto release=[&](const KfdBuffer& b) {
             if(uses_vram(b.domain)&&!arena_.release_vram_accounting(b.size)) {
+                ledger_ok=false;
                 cleanup_failed_=true; // physical BO is gone, but ledger is inconsistent
                 std::fprintf(stderr,"[FAIL] KFD VRAM charge mismatch; VA range quarantined\n");
                 return;
             }
             arena_.release_va(b.domain,b.gpu_va,b.size);
         };
-        if(retire_kfd_buffer(buf,unmap,restore,free,release))return true;
+        if(retire_kfd_buffer(buf,unmap,restore,free,release))return ledger_ok;
         cleanup_failed_=true;
         std::fprintf(stderr,"[FAIL] KFD buffer retirement incomplete; VA and VRAM charge retained (handle=%llu)\n",
             static_cast<unsigned long long>(buf.handle));

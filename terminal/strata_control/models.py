@@ -24,6 +24,7 @@ import struct
 import sys
 from collections import deque
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 
 from strata_control import custom_models, discovery, strata_manifest
@@ -38,7 +39,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MODEL_ID = re.compile(r"[a-z0-9](?:[a-z0-9_-]|\.(?!\.)){0,127}\Z")
 MAX_CONFIG_BYTES = 1024 * 1024
 MAX_CONFIGS = 128
-MAX_IMPORT_SHARDS = 128
+MAX_IMPORT_SHARDS = 99999  # five decimal digits in the GGUF split filename
 SHARD = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf\Z", re.I)
 INKLING_ARCHS = frozenset({"inkling2", "inkling2_loop"})
 PLAMO3_ARCHS = frozenset({"plamo3"})
@@ -928,6 +929,29 @@ def is_primary_gguf(name: str) -> bool:
             and not INKLING_AUX_GGUF.fullmatch(low) and not PLE_TABLE.fullmatch(low))
 
 
+def _primary_by_contents(path: Path) -> bool:
+    """Only called for auxiliary-looking filenames. A renamed full model must
+    not disappear from the picker; malformed helper files stay out."""
+    try:
+        metadata=inspect_metadata(path)
+        arch=str(metadata.get("architecture") or "").lower()
+        if arch in {"clip","mmproj","dflash","dflash2","mtp","draft"} or metadata.get("projector_type"):
+            return False
+        types=gguf_preflight.tensor_types(path)
+        if not types:
+            # Metadata-only first shards can represent a valid split model;
+            # the normal set check still requires model tensors.
+            return bool(arch and SHARD.fullmatch(path.name))
+        return not all(re.fullmatch(r"(?:per_layer_token_embd(?:_norm)?\.weight|(?:blk\.\d+\.)?[^.]+\.lora_[ab])",name,re.I)
+                       for name in types)
+    except (ProfileError,OSError,ValueError):
+        return False
+
+
+def is_primary_gguf_file(path: Path) -> bool:
+    return path.name.lower().endswith(".gguf") and (
+        is_primary_gguf(path.name) or _primary_by_contents(path))
+
 def _list_gguf(folder: Path) -> tuple[list[Path], list[str], bool]:
     """(model files, picture-reader file names, cut) of one folder. A link to a file counts (it is followed when read); a name that
     only ends in .gguf but is a folder does not."""
@@ -950,10 +974,9 @@ def _list_gguf(folder: Path) -> tuple[list[Path], list[str], bool]:
                 # contents before any read. Directory aliases stay folders.
                 if not is_file and not (is_primary_gguf(low) and entry.is_symlink() and not entry.is_dir()):
                     continue
-                if low.startswith("mmproj"):
-                    readers.append(entry.name)
-                    continue
-                if not is_primary_gguf(low):
+                if not is_primary_gguf(low) and not _primary_by_contents(Path(entry.path)):
+                    if low.startswith("mmproj"):
+                        readers.append(entry.name)
                     continue                          # A PLE table, drafter or imatrix is not a second model (#4693)
                 if len(shards) >= MAX_LISTED:
                     cut = True
@@ -991,7 +1014,7 @@ def _folders_with_models(root: Path, *, require_complete: bool = False) -> list[
                 for entry in scan:
                     low = entry.name.lower()
                     try:
-                        if ((is_primary_gguf(low) or low.endswith((".mix", ".mix1")) or
+                        if ((is_primary_gguf_file(Path(entry.path)) or low.endswith((".mix", ".mix1")) or
                              (low.endswith(".strata") and "vision" not in low and "engram" not in low))
                                 and (entry.is_file() or (is_primary_gguf(low) and entry.is_symlink() and not entry.is_dir()))):
                             found.append(folder)
@@ -1241,27 +1264,39 @@ def plan_import(raw_path: str) -> dict:
         ignored_auxiliary = []
         try:                       # the picture reader that sits next to a chosen model file
             ignored_auxiliary = [c.name for c in path.parent.iterdir()
-                                 if c.name.lower().startswith("mmproj") and c.name.lower().endswith(".gguf")][:8]
+                                 if c.name.lower().startswith("mmproj") and c.name.lower().endswith(".gguf") and not is_primary_gguf_file(c)][:8]
         except OSError:
             pass
-        if path.name.lower().startswith("mmproj"):
+        if path.name.lower().startswith("mmproj") and not _primary_by_contents(path):
             raise ProfileError("this is a picture reader (mmproj), not a model. Choose the model's own "
                                ".gguf file; Strata finds the reader next to it", 5)
-        if PLE_TABLE.fullmatch(path.name):
+        if PLE_TABLE.fullmatch(path.name) and not _primary_by_contents(path):
             raise ProfileError("this is a PLE table, not a model. Choose the model's own .gguf or .mix file", 5)
-        if INKLING_AUX_GGUF.fullmatch(path.name.lower()) or DRAFT_LAYER.fullmatch(path.name.lower()):
+        if (INKLING_AUX_GGUF.fullmatch(path.name.lower()) or DRAFT_LAYER.fullmatch(path.name.lower())) and not _primary_by_contents(path):
             raise ProfileError("this is a drafter or calibration file, not a model. Choose the model's own "
                                ".gguf file; Strata finds helper files next to it", 5)
         match = SHARD.fullmatch(path.name)
         if match:
             total = int(match.group(3))
             if not 1 <= total <= MAX_IMPORT_SHARDS:
-                raise ProfileError("GGUF shard count must be in 1..128", 5)
+                raise ProfileError("GGUF shard count must match its five-digit filename", 5)
             if not 1 <= int(match.group(2)) <= total:
                 raise ProfileError("GGUF shard number is outside the declared set", 5)
             # The set of *observed* shards must not include generated names of absent siblings.
-            siblings = (path.with_name(f"{match.group(1)}-{i:05d}{path.name[match.end(2):]}") for i in range(1, total + 1))
-            shards = [p for p in siblings if p == path or p.is_file()]
+            # Probe present siblings in one directory walk rather than a stat
+            # for every possible zero-padded index of an incomplete set.
+            stem,suffix=match.group(1)+"-",path.name[match.end(2):]
+            shards=[]
+            with os.scandir(path.parent) as entries:
+                for entry in entries:
+                    name=entry.name
+                    if not name.startswith(stem) or not name.endswith(suffix):
+                        continue
+                    number=name[len(stem):len(name)-len(suffix)]
+                    if len(number)==5 and number.isascii() and number.isdigit() and 1<=int(number)<=total:
+                        if entry.is_file() or name==path.name:
+                            shards.append(Path(entry.path))
+            if path not in shards:shards.append(path)
         else:
             shards = [path]
     else:
@@ -1290,7 +1325,9 @@ def plan_import(raw_path: str) -> dict:
             issues.append("incomplete_or_invalid_shard_set")
             sample = next((SHARD.fullmatch(item.name) for item in members if SHARD.fullmatch(item.name)), None)
             if sample and total <= MAX_IMPORT_SHARDS:        # #3478: name the files that are not there
-                missing_shards = [f"{sample.group(1)}-{i:05d}{sample.string[sample.end(2):]}" for i in range(1, total + 1) if i not in found]
+                missing_shards = list(islice((f"{sample.group(1)}-{i:05d}{sample.string[sample.end(2):]}" for i in range(1, total + 1) if i not in found),128))
+                if total-len(found)>len(missing_shards):
+                    notes.append(f"{total-len(found)} shards are missing; the first {len(missing_shards)} are listed.")
     files = []
     source_stamps = {}
     source_inodes = set()
@@ -1323,6 +1360,8 @@ def plan_import(raw_path: str) -> dict:
         for ordinal,item in enumerate(shards):
             try:
                 inspected = inspect_metadata(item)
+                if str(inspected.get("architecture") or "").lower() in {"clip","mmproj","dflash","dflash2","mtp","draft"}:
+                    raise ProfileError("GGUF declares an auxiliary/projector architecture, not a standalone model",5)
                 if not missing_shards and set_types is not None:
                     arch = inspected["architecture"]
                     if arch and declared_architecture and arch != declared_architecture:

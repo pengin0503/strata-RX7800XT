@@ -282,6 +282,7 @@ struct DenseFfnWeights {
 // and prefix-cache reuse (captures all GDP recurrent/conv4 states + all DSA FP8 KV/indexer caches).
 struct NemoChonkStateSnapshot {
   bool valid = false;
+  bool fp8_dsa_kv = true;
   uint32_t seq_len = 0U;
   uint64_t state_epoch = 0ULL;
 
@@ -297,6 +298,8 @@ struct NemoChonkStateSnapshot {
   std::vector<std::vector<float>> dsa_k_scales;
   std::vector<std::vector<float>> dsa_v_scales;
   std::vector<std::vector<float>> dsa_idx_k_scales;
+  // FP32 stores the same live rows, without generating a second quantized image.
+  std::vector<std::vector<float>> dsa_k_f32, dsa_v_f32, dsa_idx_k_f32;
 };
 
 // ============================================================================
@@ -506,7 +509,8 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
   std::vector<float> scratch_dsa_v_;
   std::vector<float> scratch_dsa_idx_q_;
   std::vector<float> scratch_dsa_idx_k_;
-  std::vector<float> scratch_dsa_scores_;
+  DsaScoreFrontier scratch_dsa_frontier_;
+  std::vector<float> scratch_dsa_index_weights_;
   std::vector<float> scratch_dsa_attn_;
   std::vector<float> scratch_moe_logits_;
   std::vector<float> scratch_moe_latent_in_;
@@ -518,6 +522,7 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
   std::vector<float> scratch_dense_hidden_;
   std::vector<float> scratch_wide_res_;
   std::vector<float> scratch_gdp_k_hat_;
+  std::vector<float> scratch_gdp_beta_;
   std::vector<float> scratch_gdp_o_vec_;
   std::vector<float> scratch_dsa_idx_k_deq_;
   std::vector<float> scratch_dsa_k_deq_;

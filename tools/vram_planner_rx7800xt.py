@@ -6,8 +6,8 @@ RX 7800 XT (gfx1101, 16 GB VRAM / 15,872 MiB headless ROCm 10.2 safe HIP cap)
 Enforces strict hardware & quality guardrails:
   - Zero SSD I/O (combined resident VRAM + RAM <= 40.0 GiB)
   - Headless Linux ROCm 10.2 safe HIP cap = 15872 MiB (15.50 GiB; pinned <= 13.42 GiB)
-  - Rejects FP8 on gfx1101 (no native FP8 WMMA -> Q8_0 strictly faster)
-  - Blocks IQ2 quants under Fixed-Baseline KLD policy (>0.005 Reject)
+  - Estimates capacity independently of model/quant labels; backend and quality require actual verification
+  - Allows explicit model geometry, resident weight size and host/VRAM budgets
   - Leaves GPU_MAX_HW_QUEUES strictly UNSET and enforces STRATA_HIP_GRAPH=0
 """
 
@@ -19,6 +19,7 @@ import json
 import math
 import sys
 from typing import Dict, List, Optional
+from pathlib import Path
 
 WDDM_BUDGET_MIB = 15872
 SAFE_HIP_CAP_MIB = 15872
@@ -175,8 +176,11 @@ def plan_deployment(
     *,
     vram_cap_mib: int = SAFE_HIP_CAP_MIB,
     secondary_gpu_vram_gib: float = 0.0,
+    host_ram_gib: float = USABLE_RAM_GIB,
+    weight_gib: float | None = None,
+    model_spec: ModelSpec | None = None,
 ) -> Dict[str, object]:
-    if model_key not in MODELS:
+    if model_spec is None and model_key not in MODELS:
         raise ValueError(f"Unknown model '{model_key}'. Available: {list(MODELS)}")
     if isinstance(ctx_tokens, bool) or ctx_tokens < 0:
         raise ValueError(f"ctx_tokens must be >= 0, got {ctx_tokens!r}")
@@ -185,25 +189,45 @@ def plan_deployment(
     if isinstance(secondary_gpu_vram_gib, bool) or not math.isfinite(secondary_gpu_vram_gib) or secondary_gpu_vram_gib < 0.0:
         raise ValueError(f"secondary_gpu_vram_gib must be finite and >= 0, got {secondary_gpu_vram_gib!r}")
 
-    spec = MODELS[model_key]
+    if isinstance(host_ram_gib,bool) or not math.isfinite(host_ram_gib) or host_ram_gib < 0:
+        raise ValueError("host RAM budget must be finite and nonnegative")
+    if weight_gib is not None and (isinstance(weight_gib,bool) or not math.isfinite(weight_gib) or weight_gib <= 0):
+        raise ValueError("explicit weight footprint must be positive and finite")
+    spec = MODELS[model_key] if model_spec is None else model_spec
+    # An explicit geometry is a model-free estimate; require physical extents,
+    # not a catalog/model-family label or a guessed quant-size fallback.
+    if model_spec is not None:
+        ints=(spec.n_layers,spec.global_kv_layers,spec.global_kv_heads,spec.global_head_dim,
+              spec.swa_kv_layers,spec.swa_window,spec.swa_kv_heads,spec.swa_head_dim)
+        floats=(spec.runtime_scratch_gib,spec.gdn_state_gib,spec.ple_params_b,spec.ple_min_bits,spec.non_expert_core_gib)
+        if (any(type(n) is not int or n<0 for n in ints) or spec.n_layers==0
+                or (spec.global_kv_layers and not(spec.global_kv_heads and spec.global_head_dim))
+                or (spec.swa_kv_layers and not(spec.swa_window and spec.swa_kv_heads and spec.swa_head_dim))
+                or any(type(n) not in (int,float) or not math.isfinite(n) or n<0 for n in floats)
+                or (weight_gib is None and not spec.quant_weights_gib)):
+            raise ValueError("invalid or incomplete explicit model geometry/weight size")
     if not isinstance(quant, str) or not quant.strip():
         raise ValueError(f"Unknown quant '{quant}' for {model_key}. Available: {list(spec.quant_weights_gib)}")
 
-    cap_gib = (vram_cap_mib / 1024.0) + float(secondary_gpu_vram_gib)
+    primary_cap_gib=vram_cap_mib/1024.0
+    cap_gib = primary_cap_gib + float(secondary_gpu_vram_gib)
     partial_pin_gib = PARTIAL_PIN_CAP_GIB if (vram_cap_mib == SAFE_HIP_CAP_MIB and secondary_gpu_vram_gib == 0.0) else round(max(0.0, cap_gib - 1.08), 2)
 
-    weights_gib = _resolve_weights_gib(spec, quant)
+    weights_gib = _resolve_weights_gib(spec,quant) if weight_gib is None else float(weight_gib)
+    if (not math.isfinite(weights_gib) or weights_gib <= 0 or
+            (model_spec is not None and spec.non_expert_core_gib>weights_gib)):
+        raise ValueError("invalid model weight footprint or non-expert extent")
     kv_gib = compute_kv_gib(spec, ctx_tokens, kv_fmt)
     eff_ple_bits = _sanitize_ple_bits(spec, ple_bits)
     ple_gib = compute_ple_gib(spec, eff_ple_bits)
     fixed_vram = spec.gdn_state_gib + spec.runtime_scratch_gib + (3.04 if co_resident_4b else 0.0)
 
     warnings: List[str] = []
-    iq2_blocked = "IQ2" in quant.upper()
+    iq2_blocked = False # Legacy output field, not an admission rule.
     if "FP8" in quant.upper():
-        warnings.append("REJECTED_ON_GFX1101: RDNA 3 lacks native FP8 WMMA; use Q8_0 instead.")
-    if iq2_blocked:
-        warnings.append("BLOCKED_IQ2_QUANT: IQ2 quants are blocked by Fixed-Baseline KLD policy (>0.005 Reject); use IQ3_S+.")
+        warnings.append("FP8_NATIVE_WMMA_UNAVAILABLE_ON_GFX1101: actual conversion/fallback support and speed require validation.")
+    if "IQ2" in quant.upper():
+        warnings.append("IQ2_QUALITY_UNVERIFIED: measure quality for this actual artifact; capacity is evaluated normally.")
     if secondary_gpu_vram_gib > 0.0:
         warnings.append(
             f"HETEROGENEOUS_MULTI_GPU: Combined VRAM cap {cap_gib:.2f} GiB (primary {vram_cap_mib / 1024.0:.2f} GiB ROCm + "
@@ -214,14 +238,14 @@ def plan_deployment(
     if not spec.is_moe:
         if weights_gib + kv_gib + fixed_vram <= cap_gib:
             vram_used, ram_used, mode = weights_gib + kv_gib + fixed_vram, ple_gib, "100%_VRAM_ALL_RESIDENT"
-        elif weights_gib + fixed_vram <= cap_gib and (kv_gib + ple_gib) <= USABLE_RAM_GIB:
+        elif weights_gib + fixed_vram <= cap_gib and (kv_gib + ple_gib) <= host_ram_gib:
             vram_used, ram_used, mode = weights_gib + fixed_vram, kv_gib + ple_gib, "WEIGHTS_IN_VRAM_PINNED_DDR5_KV"
-        elif total_gib <= (cap_gib + USABLE_RAM_GIB):
+        elif total_gib <= (cap_gib + host_ram_gib):
             vram_used, ram_used, mode = partial_pin_gib, total_gib - partial_pin_gib, "PARTIAL_LAYER_SPLIT_DDR5_ZERO_SSD"
             warnings.append("Dense layer spill to DDR5 reduces decode speed; prefer IQ3_S/NariQ-3.0bpw.")
         else:
             vram_used, ram_used, mode = cap_gib, total_gib - cap_gib, "EXCEEDS_ZERO_SSD_BUDGET"
-            warnings.append("Exceeds VRAM + 32 GB RAM zero-SSD envelope!")
+            warnings.append(f"Exceeds combined {cap_gib:g} GiB VRAM + {host_ram_gib:g} GiB usable RAM budget.")
     else:
         min_vram = spec.non_expert_core_gib + kv_gib + fixed_vram
         routed_experts_gib = max(0.0, weights_gib - spec.non_expert_core_gib)
@@ -229,27 +253,29 @@ def plan_deployment(
             hot_expert_vram = min(routed_experts_gib, max(0.0, cap_gib - min_vram))
             vram_used = min_vram + hot_expert_vram
             ram_used = max(0.0, routed_experts_gib - hot_expert_vram) + ple_gib
-            if ram_used <= USABLE_RAM_GIB:
+            if ram_used <= host_ram_gib:
                 mode = "MOE_HYBRID_VRAM_HOT_EXPERTS_ZERO_SSD"
             else:
                 mode = "MOE_RAM_OVERFLOW_ENABLE_NGQ2_PLE"
-                warnings.append("Host RAM > 25.5 GiB; enable NGQ2 2.10-bpp PLE or smaller quant to keep 0 B SSD I/O.")
+                warnings.append(f"Host RAM > {host_ram_gib:g} GiB; enable NGQ2 2.10-bpp PLE or smaller quant to keep 0 B SSD I/O.")
         else:
             vram_used = cap_gib
             ram_used = (min_vram - cap_gib) + routed_experts_gib + ple_gib
             mode = "VRAM_EXCEEDED_REDUCE_KV_OR_SIDECAR"
             warnings.append(f"Non-expert core + KV exceeds {int(round(cap_gib * 1024))} MiB ({cap_gib:.2f} GiB) cap; shrink KV quant or disable sidecar.")
 
-    zero_ssd_ok = (vram_used <= cap_gib + 1e-6) and (ram_used <= USABLE_RAM_GIB + 1e-6)
+    zero_ssd_ok = (vram_used <= cap_gib + 1e-6) and (ram_used <= host_ram_gib + 1e-6)
     est_decode_tps: Optional[float] = None
-    if mode == "100%_VRAM_ALL_RESIDENT":
+    # The historical single-RX roofline cannot predict a split GPU path.
+    if mode == "100%_VRAM_ALL_RESIDENT" and vram_used <= primary_cap_gib:
         active_gb = (weights_gib + min(kv_gib, 0.5 if spec.family == "qwen4exp" else kv_gib)) * 1.073741824
         est_decode_tps = round(EFFECTIVE_BW_GBS / max(active_gb, 0.1), 1)
 
     rec_env: Dict[str, str] = {
         "HIP_VISIBLE_DEVICES": "0",
         "STRATA_HIP_GRAPH": "0",
-        "STRATA_PARTIAL_PIN_GIB": str(partial_pin_gib),
+        # The runtime variable budgets pinned HOST memory, not summed VRAM.
+        "STRATA_PARTIAL_PIN_GIB": str(min(PARTIAL_PIN_CAP_GIB,round(max(0.,primary_cap_gib-1.08),2),host_ram_gib)),
         "STRATA_PLE_RAM_NOPIN": "1" if spec.ple_params_b > 0 else "0",
         "STRATA_V8_MULTIMODEL": "1",
     }
@@ -265,12 +291,18 @@ def plan_deployment(
         "co_resident_4b_sidecar": co_resident_4b,
         "safe_hip_cap_mib": vram_cap_mib,
         "weights_gib": round(weights_gib, 3),
+        "weight_source": "explicit" if weight_gib is not None else "catalog_or_bpw_estimate",
+        "host_ram_budget_gib": host_ram_gib,
         "kv_gib": round(kv_gib, 3),
         "ple_ram_gib": round(ple_gib, 3),
         "vram_used_gib": round(vram_used, 3),
         "ram_used_gib": round(ram_used, 3),
         "mode": mode,
-        "zero_ssd_io_verified": zero_ssd_ok,
+        "zero_ssd_io_verified": zero_ssd_ok, # Legacy capacity-estimate field, not an observed I/O receipt.
+        "zero_ssd_capacity_estimate": zero_ssd_ok,
+        "actual_zero_ssd_io_verified": False,
+        "resident_execution_fit_estimate": zero_ssd_ok and mode!="VRAM_EXCEEDED_REDUCE_KV_OR_SIDECAR",
+        "scope":"capacity_estimate_only",
         "iq2_blocked": iq2_blocked,
         "est_base_decode_tps": est_decode_tps,
         "warnings": warnings,
@@ -300,9 +332,9 @@ def run_self_test(json_only: bool = False) -> None:
     r3 = plan_deployment("qwen4-35b-a3b", "UD-Q4_K_M", 131072, "q8_0", ple_bits=2.10, co_resident_4b=True)
     assert r3["mode"] == "MOE_HYBRID_VRAM_HOT_EXPERTS_ZERO_SSD" and r3["zero_ssd_io_verified"]
     r4 = plan_deployment("qwen4-4b", "FP8", 131072, "q8_0")
-    assert any("REJECTED_ON_GFX1101" in w for w in r4["warnings"])
+    assert any("FP8_NATIVE_WMMA_UNAVAILABLE" in w for w in r4["warnings"])
     r5 = plan_deployment("qwen4-35b-a3b", "UD-IQ2_XXS", 131072, "q8_0")
-    assert r5["iq2_blocked"] and any("BLOCKED_IQ2_QUANT" in w for w in r5["warnings"])
+    assert not r5["iq2_blocked"] and any("IQ2_QUALITY_UNVERIFIED" in w for w in r5["warnings"])
     r6 = plan_deployment("gemma4-12b", "Q4_0", 262144, "q8_0")
     assert r6["mode"] == "100%_VRAM_ALL_RESIDENT" and r6["zero_ssd_io_verified"]
 
@@ -311,7 +343,7 @@ def run_self_test(json_only: bool = False) -> None:
             "tool": "vram_planner_rx7800xt",
             "status": "PASS",
             "safe_hip_cap_mib": SAFE_HIP_CAP_MIB,
-            "iq2_blocked_enforced": True,
+            "iq2_blocked_enforced": False,
             "gpu_max_hw_queues_unset": True,
             "strata_hip_graph": "0",
             "checks_passed": 6,
@@ -322,7 +354,10 @@ def run_self_test(json_only: bool = False) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="RX 7800 XT Zero-SSD Multi-Model Planner")
-    parser.add_argument("--model", choices=sorted(MODELS.keys()), default="qwen4-27b")
+    parser.add_argument("--model",default="qwen4-27b",help="Catalog estimate or arbitrary key with --spec-json")
+    parser.add_argument("--spec-json",type=Path,help="Explicit ModelSpec geometry JSON for new models")
+    parser.add_argument("--weight-gib",type=float,help="Actual serialized/resident tensor footprint; overrides nominal model estimate")
+    parser.add_argument("--host-ram-gib",type=float,default=USABLE_RAM_GIB,help="Usable physical RAM budget after other processes/reserves")
     parser.add_argument("--quant", default="IQ3_S-GSQ")
     parser.add_argument("--ctx", type=int, default=131072)
     parser.add_argument("--kv", choices=sorted(KV_BYTES_PER_TOK_HEAD_D256.keys()), default="octave_k3v3_compact")
@@ -355,6 +390,8 @@ def main() -> None:
         args.co_resident_4b,
         vram_cap_mib=args.vram_cap_mib,
         secondary_gpu_vram_gib=args.secondary_gpu_vram_gib,
+        host_ram_gib=args.host_ram_gib,weight_gib=args.weight_gib,
+        model_spec=ModelSpec(**json.loads(args.spec_json.read_text())) if args.spec_json else None,
     )
     _emit(result, json_only=args.json_only)
 

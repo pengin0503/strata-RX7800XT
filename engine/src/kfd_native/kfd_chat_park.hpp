@@ -81,17 +81,24 @@ struct ChatParkPlan {
     };
 
     [[nodiscard]] std::optional<Packets> packets(uint64_t host, uint64_t capacity,
-            bool restore, uint64_t fence, uint32_t seq) const noexcept {
-        if (!bytes || bytes > capacity || !host || bytes - 1 > UINT64_MAX - host ||
-            !fence || fence % 4) return std::nullopt;
+            bool restore, uint64_t fence, uint32_t seq, bool coalesce=false) const noexcept {
+        if (!count || count>max_spans || !bytes || bytes > capacity ||
+            !host || bytes - 1 > UINT64_MAX - host || !fence || fence % 4) return std::nullopt;
         Packets p;
         sdma6::CommandWriter w{p.words.data(), static_cast<uint32_t>(p.words.size()), 0};
+        sdma6::LinearCopyRuns runs{};
+        uint64_t copied=0;
         for (uint32_t i = 0; i < count; ++i) {
             const auto [va, n] = spans[i];
-            w.copy_linear(restore ? host : va, restore ? va : host, n);
-            host += n;
+            if (!n || n>bytes-copied) return std::nullopt;
+            if(coalesce)runs.add(w,restore ? host : va, restore ? va : host,n);
+            else w.copy_linear(restore ? host : va, restore ? va : host,n);
+            host += n;copied+=n;
         }
+        if(copied!=bytes)return std::nullopt;
+        runs.flush(w);
         w.fence32(fence, seq);
+        if(!w.valid())return std::nullopt;
         p.count = w.count_dw;
         return p;
     }
@@ -100,21 +107,25 @@ struct ChatParkPlan {
     // instead of building and uploading a host zero buffer (~4.5 ms vs 32-75 ms).
     // By default clears SWA rings + draft KV; global layers are overwritten from token 0.
     [[nodiscard]] std::optional<ClearPackets> clear_packets(
-            uint64_t fence, uint32_t seq, bool include_global = false) const noexcept {
-        if (!count || !fence || fence % 4) return std::nullopt;
+            uint64_t fence, uint32_t seq, bool include_global = false, bool coalesce=false) const noexcept {
+        if (!count || count>max_spans || !fence || fence % 4) return std::nullopt;
         ClearPackets p;
         sdma6::CommandWriter w{p.words.data(), static_cast<uint32_t>(p.words.size()), 0};
+        sdma6::ZeroFillRuns runs{};
         for (uint32_t i = 0; i < count; ++i) {
             const bool is_draft = (i == Config::kNumLayers * 2);
             const bool is_global = !is_draft && Config::is_global_layer(i / 2);
             if (is_global && !include_global) continue;
             const auto [va, n] = spans[i];
             if (!va || !n || n > (1ull << 30)) return std::nullopt;
-            w.const_fill(va, 0u, n);
+            if(coalesce)runs.add(w,va,n);
+            else w.const_fill(va,0,n);
             p.bytes_cleared += n;
         }
         if (p.bytes_cleared == 0) return std::nullopt;
+        runs.flush(w);
         w.fence32(fence, seq);
+        if(!w.valid())return std::nullopt;
         p.count = w.count_dw;
         return p;
     }

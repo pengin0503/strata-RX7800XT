@@ -7,6 +7,8 @@
 //   4. Octave KV gfx1101 invariants (LUT3/LUT4 v_perm_b32, FWHT, norm-preserving scale hardening, 4K-1M splits).
 #include "strata/core/kv_1m_budget_planner.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/kv_launch_geometry.hpp"
+#include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/octave_kv_gfx1101.hpp"
 
 #include <array>
@@ -374,6 +376,44 @@ void test_octave_kv_gfx1101_invariants() {
 }  // namespace
 
 int main() {
+    using strata::kernels::kv_gather_grid;
+    using strata::kernels::kv_step_chunk;
+    using strata::kernels::rope_row_chunk;
+    using strata::kernels::native_text_rope_shape;
+    using strata::kernels::RopePositionLayout;
+    check(RopePositionLayout{}.position_count(65536) == 65536, "dense RoPE positions include every row");
+    check(RopePositionLayout{6, 24}.position_count(96) == 366, "strided positions include final head");
+    check(RopePositionLayout{6, 24}.position_count(6) == 6, "one token includes every head");
+    check(native_text_rope_shape(80, 48) && native_text_rope_shape(192, 192) &&
+          !native_text_rope_shape(127, 64) && !native_text_rope_shape(128, 130), "actual rotary geometry");
+    for (int n : {1, 32767, 32768, 65535, 65536, 1048576, INT32_MAX}) {
+        for (int planes : {1, 2}) {
+            int64_t done = 0;
+            while (done < n) {
+                const int c = kv_step_chunk(int(n - done), planes);
+                if (c <= 0 || c * planes > 65535) break;
+                done += c;
+            }
+            check(done == n, "KV chunk coverage up to 1M and int32 boundary");
+        }
+        int64_t done = 0;
+        while (done < n) {
+            const int c = rope_row_chunk(int(n - done));
+            if (c <= 0 || c > 65535) break;
+            done += c;
+        }
+        check(done == n, "RoPE row chunk covers every row");
+    }
+    for (int64_t ids : {1LL, 13LL, 32768LL, 1048576LL})
+        for (int64_t heads : {1LL, 2LL, 6LL, 16LL})
+            for (int vec : {4, 8, 16})
+                check(kv_gather_grid(ids, heads, 256 / vec, 256) ==
+                      uint32_t((ids * heads * (256 / vec) + 255) / 256),
+                      "Q8 gather vector coverage");
+    check(kv_gather_grid(INT32_MAX, 256, 1, 256) == uint32_t(INT32_MAX), "max CUDA grid");
+    check(kv_gather_grid(INT32_MAX, 257, 1, 256) == 0, "beyond CUDA grid");
+    check(kv_gather_grid(INT64_MAX, INT64_MAX, INT64_MAX, 256) == 0, "overflow before multiplication");
+    check(kv_gather_grid(1, INT64_MAX, INT64_MAX, 256) == 0, "overflow per-row product");
     test_opt_in_defaults();
     test_4k_to_1m_budgets_both_models();
     test_q4_q8_quantization_edge_cases();

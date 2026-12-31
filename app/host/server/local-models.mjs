@@ -120,14 +120,13 @@ function putGgufSet(key,model) {
 function ggufSetSelection(file) {
   const ext = extname(file).toLowerCase();
   if (ext !== '.gguf') throw new Error('Select a .strata, .mix, .mix1, or .gguf model file. Folders and adapters cannot be loaded as a chat model.');
-  if (/^mmproj/i.test(basename(file))) throw new Error('This is a picture reader (mmproj), not a model. Choose the model’s own .gguf file; a model that reads pictures needs its reader in the same folder.');
   const split = basename(file).match(/^(.*)-(\d{5})-of-(\d{5})(\.gguf)$/i);
   const requested = file;
   const requestedShardDir = dirname(requested);
   let firstAlias = requested;
   if (split) {
     const ordinal = Number(split[2]), count = Number(split[3]);
-    if (ordinal < 1 || ordinal > count || count > 256) throw new Error('Invalid GGUF shard number.');
+    if (ordinal < 1 || ordinal > count) throw new Error('Invalid GGUF shard number.');
     firstAlias = join(requestedShardDir, `${split[1]}-00001-of-${split[3]}${split[4]}`);
   }
   return {split,firstAlias,requestedShardDir};
@@ -169,11 +168,11 @@ export function inspectGgufSet(file,{cache=true}={}) {
   const rawArch = m['general.architecture'];
   const arch = typeof rawArch === 'string' && rawArch.trim() ? rawArch.trim() : 'custom';
   if (/^(?:clip|dflash2?|mtp|mmproj|draft)$/i.test(arch)) {
-    throw new Error('The selected file is a model auxiliary. Select the main chat model instead.');
+    throw new Error('The selected file declares an auxiliary architecture (mmproj/projector/drafter). Select the main chat model instead.');
   }
   if (m['general.type'] && m['general.type'] !== 'model') throw new Error('This is an adapter or auxiliary file. Choose the full model GGUF.');
   const count = m['split.count'] ?? 1;
-  if (!Number.isInteger(count) || count < 1 || count > 256) throw new Error('This split model has an unsupported number of shards.');
+  if (!Number.isInteger(count) || count < 1 || count > 99999) throw new Error('This split model has an invalid shard count.');
   const files = [], names = [], tensorTypes = new Set(), nativeRoles = new Map();
   let totalTensors = 0, parameters = 0, otherWireBytes=0, knownWire=true;
   const layerCount=m[arch+'.block_count'];
@@ -216,6 +215,11 @@ export function inspectGgufSet(file,{cache=true}={}) {
   if (totalTensors < 1 || (declared !== undefined && totalTensors !== declared)) {
     throw new Error('This model is missing tensors or model shards.');
   }
+  // Some standalone PLE files use their parent model's architecture and
+  // general.type. Reject only a demonstrably auxiliary-only tensor directory.
+  let auxiliaryOnly=tensorNames.size>0;
+  for(const t of tensorNames)if(!/^(?:per_layer_token_embd(?:_norm)?\.weight|(?:blk\.\d+\.)?[^.]+\.lora_[ab])$/i.test(t)){auxiliaryOnly=false;break;}
+  if(auxiliaryOnly)throw new Error('This tensor set contains only PLE or adapter weights, not a standalone model.');
   if (!files.every(currentGgufFile)) throw new Error('GGUF changed during metadata inspection; try again.');
   const bytes = files.reduce((sum, f) => sum + f.bytes, 0);
   if(!Number.isSafeInteger(bytes)||!Number.isSafeInteger(parameters))throw new Error('The model size exceeds safe metadata limits.');
@@ -224,7 +228,8 @@ export function inspectGgufSet(file,{cache=true}={}) {
   const launchFile = split || extname(file).toLowerCase()!=='.gguf' ? firstAlias : file;
   const name = clean(m['general.name']) || basename(launchFile).replace(/-00001-of-\d{5}/, '').replace(/\.gguf$/i, '');
   const quant = QUANTS[m['general.file_type']] ?? 'GGUF';
-  knownWire=knownWire&&layerWireBytes.length>0&&layerWireBytes.every(n=>Number.isSafeInteger(n)&&n>0)&&Number.isSafeInteger(otherWireBytes);
+  knownWire=knownWire&&layerWireBytes.length>0&&layerWireBytes.every(n=>Number.isSafeInteger(n)&&n>0)&&Number.isSafeInteger(otherWireBytes)&&
+    Number.isSafeInteger(layerWireBytes.reduce((total,n)=>total+n,otherWireBytes));
   const result={ file:launchFile, arch, m, version:selected.version, count, files, names, parameters, bytes, name, quant, layerWireBytes, otherWireBytes, knownWire, tensorTypes:[...tensorTypes].sort((a,b)=>a-b), nativeRoles };
   return cache?putGgufSet(firstAlias,result):result;
 }
@@ -275,7 +280,7 @@ function inspectLocalGgufModel({ file, arch, m, count, files, names, parameters,
     if (!Number.isInteger(value) || value < min || value > max) throw new Error(`Missing or invalid ${key} metadata. This model cannot be configured safely.`);
     return value;
   };
-  const context = integer(`${arch}.context_length`, 1024, 100_000_000, 32768);
+  const context = integer(`${arch}.context_length`, 1, Number.MAX_SAFE_INTEGER, 32768);
   const layers = integer(`${arch}.block_count`, 1, 4096, 1);
   const embedding = integer(`${arch}.embedding_length`, 1, 1_000_000, 1024);
   // Hybrid/sparse models may describe attention by layer. Scalar metadata
@@ -307,7 +312,7 @@ function inspectLocalGgufModel({ file, arch, m, count, files, names, parameters,
     params: parameters >= 1e9 ? `${(parameters / 1e9).toFixed(1)}B` : `${Math.round(parameters / 1e6)}M`,
     blurb: 'Local model. Engine compatibility is checked when loading.', role: 'option', tier: 'local',
     ramClass: { minGb: gb + 2, maxGb: gb + 6, label: 'From GGUF metadata' }, diskGb: gb, downloadGb: 0,
-    contextMax: Math.min(context, 1048576), layerCount: layers, experts,
+    contextMax: context, layerCount: layers, experts,
     kvKbPerToken: kvBytesPerToken / 1024,
     hasDraft: false, kvModes: ['INT8', 'FP16'], tags: ['local'], source: { repo: 'local', file: basename(file), bytes }, local,
   };

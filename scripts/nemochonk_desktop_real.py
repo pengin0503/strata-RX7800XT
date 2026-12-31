@@ -222,10 +222,16 @@ def cache_type(value):
     return value
 
 
+def model_alias(value):
+    if not value.strip() or any(ord(c)<32 or ord(c)==127 for c in value):
+        raise argparse.ArgumentTypeError("expected a nonempty model alias without control characters")
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--llama-server", required=True,
-                        help="Explicit path to a llama-server build with NemoChonk support")
+                        help="Explicit path to a llama-server build supporting the selected GGUF")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--model", type=Path,
                       help="Existing local GGUF; for split GGUFs select the first shard")
@@ -234,8 +240,16 @@ def main():
     parser.add_argument("--port", default=18088, type=bounded(1, 65535))
     parser.add_argument("--ctx", default=2048, type=bounded(1, INT_MAX))
     parser.add_argument("--threads", default=8, type=bounded(1, INT_MAX))
+    parser.add_argument("--threads-batch", type=bounded(1, INT_MAX),
+                        help="Optional independent CPU prefill thread count")
+    parser.add_argument("--alias",type=model_alias,default=ALIAS,
+                        help="Desktop/API model ID; defaults to the original Nano alias")
     parser.add_argument("--kv-type", type=cache_type,
-                        help="Opt in to matching K/V cache formats supported by your llama-server")
+                        help="Set a common K/V cache format supported by your llama-server")
+    parser.add_argument("--kv-type-k",type=cache_type,help="Explicit per-role key-cache format")
+    parser.add_argument("--kv-type-v",type=cache_type,help="Explicit per-role value-cache format")
+    parser.add_argument("--flash-attn",choices=("auto","on","off"),
+                        help="Explicit backend Flash Attention mode; omit to keep backend default")
     parser.add_argument("--prefill-batch", type=bounded(1, INT_MAX),
                         help="Maximum logical prompt batch (default: use server default)")
     parser.add_argument("--prefill-ubatch", type=bounded(1, INT_MAX),
@@ -258,6 +272,8 @@ def main():
     parser.add_argument("--fixed-placement", action="store_true",
                         help="Opt in to llama-server --fit off (no automatic placement changes)")
     parser.add_argument("--no-mmap", action="store_true", help="Opt in to eagerly reading weights into RAM instead of file-backed mmap")
+    parser.add_argument("--mlock",action="store_true",
+                        help="Request backend memory locking (requires enough physical RAM and OS permission)")
     parser.add_argument("--builtin-mtp", action="store_true",
                         help="Opt in to an embedded Nano MTP head (requires llama.cpp #35052)")
     args = parser.parse_args()
@@ -319,12 +335,20 @@ def main():
     # Keep a symlink's basename and directory, not its content-addressed target.
     cmd = [
         binary, "--host", HOST, "--port", str(args.port),
-        "--model", str(paths[0].absolute()), "--alias", ALIAS,
+        "--model", str(paths[0].absolute()), "--alias", args.alias,
         "--ctx-size", str(args.ctx), "--parallel", "1", "--threads", str(args.threads),
         "--n-gpu-layers", args.gpu_layers,
     ]
-    if args.kv_type is not None:
-        cmd += ["--cache-type-k", args.kv_type, "--cache-type-v", args.kv_type]
+    key_format=args.kv_type_k if args.kv_type_k is not None else args.kv_type
+    val_format=args.kv_type_v if args.kv_type_v is not None else args.kv_type
+    if key_format is not None:
+        cmd += ["--cache-type-k",key_format]
+    if val_format is not None:
+        cmd += ["--cache-type-v",val_format]
+    if args.threads_batch is not None:
+        cmd += ["--threads-batch",str(args.threads_batch)]
+    if args.flash_attn is not None:
+        cmd += ["--flash-attn",args.flash_attn]
     if args.prefill_batch is not None:
         cmd += ["--batch-size", str(args.prefill_batch)]
     if args.prefill_ubatch is not None:
@@ -343,6 +367,8 @@ def main():
         cmd += ["--fit", "off"]
     if args.no_mmap:
         cmd += ["--no-mmap"]
+    if args.mlock:
+        cmd += ["--mlock"]
     cmd += ["--jinja"]
 
     if args.plan:
@@ -354,7 +380,7 @@ def main():
                          indent=2))
         return
 
-    print(f"Strata Desktop: http://{HOST}:{args.port}/v1  |  Model ID: {ALIAS}",
+    print(f"Strata Desktop: http://{HOST}:{args.port}/v1  |  Model ID: {args.alias}",
           file=sys.stderr, flush=True)
     try:
         os.execve(binary, cmd, env)

@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <limits>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -24,7 +26,7 @@ bool eq_icase(const char* a, const char* b) noexcept {
 }
 
 double clamp01(double v) noexcept {
-    return std::max(0.0, std::min(1.0, v));
+    return std::isfinite(v)?std::max(0.0,std::min(1.0,v)):0.0;
 }
 
 double estimate_initial_share(double link_gbs, int cpu_workers, bool discrete, bool defaults_026,
@@ -59,8 +61,9 @@ CpuExpertsConfig parse_cpu_experts_env(const char* env) noexcept {
         return cfg;
     }
     char* end = nullptr;
+    errno=0;
     const long val = std::strtol(env, &end, 10);
-    if (end != env) {
+    if (end != env && errno != ERANGE) {
         while (*end && std::isspace((unsigned char) *end)) ++end;
         if (*end == '\0') {
             if (val <= 0) {
@@ -87,7 +90,7 @@ CpuMoeActivationPlan plan_cpu_moe_activation(const CpuMoeActivationInput& in) no
 
     // 1. Zero-overhead dormant path: when 100% (or >= cpu_on_pool_frac) of experts fit in VRAM,
     //    never activate CPU-miss execution or launch worker threads.
-    if (pool_frac >= in.thr.cpu_on_pool_frac) {
+    if (pool_frac >= 1.0 || (in.pcie_capable && pool_frac >= in.thr.cpu_on_pool_frac)) {
         p.dormant = true;
         p.cpu_miss_enabled = false;
         p.self_calibrate = false;
@@ -198,7 +201,8 @@ void CpuMoeMissPool::configure(const CpuMoeActivationPlan& plan, double link_gbs
                                const CpuMoePolicyThresholds& thr) noexcept {
     dormant_          = plan.dormant;
     cpu_miss_enabled_ = plan.cpu_miss_enabled;
-    calib_on_         = !plan.dormant && plan.self_calibrate && link_gbs > 0.0 && avg_blob_bytes > 0.0;
+    calib_on_         = !plan.dormant && plan.self_calibrate && std::isfinite(link_gbs) && link_gbs > 0.0 &&
+                        std::isfinite(avg_blob_bytes) && avg_blob_bytes > 0.0;
     discrete_         = discrete_gpu;
     defaults_026_     = defaults_026;
     k_rule_on_        = k_rule_on;
@@ -259,11 +263,24 @@ double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
         return std::fabs(cur_pcie_frac_ - cur_frac) < 0.025 ? -1.0 : cur_pcie_frac_;
     }
 
+    // Reset/invalid telemetry cannot become apparent infinite CPU speed
+    // (negative counter delta, positive work without duration) or signed
+    // arithmetic overflow. Start a new sample window instead.
+    if(!std::isfinite(ms_run)||!std::isfinite(mark_ms_)||ms_run<mark_ms_||
+       ms_run<0||mark_ms_<0||jobs<0||mark_jobs_<0||jobs<mark_jobs_) {
+        mark(ms_run,jobs);
+        acc_ms_=0;acc_jobs_=0;acc_rows_=0;acc_win_=0;
+        return -1.0;
+    }
     const double d_ms = ms_run - mark_ms_;
     const int64_t d_jobs = jobs - mark_jobs_;
     mark(ms_run, jobs);
-    if (d_ms >= 0.0) acc_ms_ += d_ms;
-    if (d_jobs > 0) acc_jobs_ += d_jobs;
+    if(d_jobs>std::numeric_limits<int64_t>::max()-acc_jobs_||
+       !std::isfinite(acc_ms_+d_ms)) {
+        acc_ms_=0;acc_jobs_=0;acc_rows_=0;acc_win_=0;return -1.;
+    }
+    acc_ms_ += d_ms;
+    acc_jobs_ += d_jobs;
     acc_rows_ += std::max(1, active_batch_rows);
     ++acc_win_;
 
@@ -303,13 +320,14 @@ double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
     dma_reprobe_trial_ = false;
     if (!was_trial) ++updates_;
 
-    if (!(tc_us > 1.0) || !(blob_bytes_ > 0.0) || !(link_gbs_ > 0.0)) return -1.0;
+    if (!std::isfinite(tc_us) || !(tc_us > 1.0) || !(blob_bytes_ > 0.0) || !(link_gbs_ > 0.0)) return -1.0;
 
     // Effective expert-byte throughput of the CPU pool (GB/s of distinct missed expert blobs).
     // In batched windows (C8/C16/C32), each distinct missed expert serves multiple tokens while being
     // read once from RAM, and GPU PCIe staging also copies each distinct blob once -- so both sides
     // amortize blob bytes identically and link_gbs vs cpu_gbs remains directly comparable!
-    const double cpu_gbs = blob_bytes_ / (tc_us * 1e-6) / 1e9;
+    const double cpu_gbs = blob_bytes_ / tc_us / 1000.0;
+    if(!std::isfinite(cpu_gbs)||cpu_gbs<=0)return -1.0;
     const double ceiling = (discrete_ && !defaults_026_) ? thr_.share_ceiling : strata::kPcieCeilingShipped;
 
     // Self-calibration guard for PCIe 3.0/4.0/5.0 links (>= cpu_off_link_gbs, default 10 GB/s):

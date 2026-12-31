@@ -4,6 +4,7 @@
 // ROCm 10.2 (gfx1101) 64-bit warp-mask portability without HIP Graphs.
 // Wave 23: RDNA3/RDNA4 (gfx11/gfx12) in-register Wave32 DPP (permlanex16 + row_xmask + readfirstlane).
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_launch_geometry.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/octave_kv_gfx1101.hpp"
@@ -249,7 +250,7 @@ kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
     if (page < 0 && hq4 == nullptr) return;
     const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
     const float* src = is_v ? vcur : kcur;
-    const float x = __ldg(src + (long long) step_idx * kv_heads * head_dim + h * head_dim + b * QK4_0 + t);
+    const float x = __ldg(src + (long long) step_idx * kv_heads * head_dim + (long long) h * head_dim + b * QK4_0 + t);
     uint8_t byte;
     const uint16_t d = use_tq4 ? q4_tq4_group(x, byte) : q4_group(x, byte);
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + pg_off, b, t, d, byte);
@@ -288,9 +289,9 @@ kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4
 __global__ void STRATA_KVQ4_LB(128, 4)
 kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
-                    const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
+                    const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size, int max_ids,
                     uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch, bool use_tq4_v) {
-    const long long n_ids = (long long) __ldg(step + kStepWidth);
+    const long long n_ids = min(__ldg(step + kStepWidth), max_ids);
     if (n_ids <= 0) return;
     const int blocks_per_head = head_dim / QK4_0;                        // 8
     const int bytes_per_head = blocks_per_head * (int) sizeof(block_q4_0);    // 144
@@ -300,10 +301,11 @@ kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict_
     if (blk_idx >= total_blocks) return;
 
     const int t = threadIdx.x;
-    const long long id = blk_idx / (kv_heads * blocks_per_head);
-    const int rem = (int) (blk_idx % (kv_heads * blocks_per_head));
-    const int h = rem / blocks_per_head;
-    const int b = rem % blocks_per_head;
+    const long long per_cell = (long long) kv_heads * blocks_per_head;
+    const long long id = blk_idx / per_cell;
+    const long long rem = blk_idx % per_cell;
+    const int h = int(rem / blocks_per_head);
+    const int b = int(rem % blocks_per_head);
     const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * QK4_0 + t);
 
     const int cell = __ldg(ids + id);
@@ -349,7 +351,7 @@ kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict_
 }
 
 void need_256(const QsaShapes& s, const char* what) {
-    if (s.head_dim != 256 || s.n_head_kv <= 0 || s.page_size <= 0) {
+    if (s.head_dim != 256 || s.n_head_kv <= 0 || s.page_size <= 0 || s.n_head_kv > INT32_MAX || s.page_size > INT32_MAX) {
         std::fprintf(stderr, "%s: head_dim must be 256 (the Hadamard transform's size), n_head_kv/page_size > 0\n",
                      what);
         std::exit(1);
@@ -365,7 +367,7 @@ void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream) {
         std::exit(1);
     }
     const int rows_per_block = 4;
-    const int64_t num_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
+    const int64_t num_blocks = (n_rows - 1) / rows_per_block + 1;
     if (num_blocks > 0x7fffffffLL) {
         std::fprintf(stderr, "fwht256: grid blocks %lld exceeds limit\n", (long long) num_blocks);
         std::exit(1);
@@ -390,17 +392,18 @@ void kv_append_q4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table,
     }
     const bool v_only = (v_q4 != nullptr && v_q4 == k_q4 && vcur == kcur);
     const int planes = (v_q4 == nullptr || v_only) ? 1 : 2;
-    if ((int64_t) n_steps * planes > 65535) {
-        std::fprintf(stderr, "kv_append_q4: n_steps * planes (%lld) exceeds 65535 grid.z limit\n",
-                     (long long) ((int64_t) n_steps * planes));
-        std::exit(1);
-    }
     const bool use_tq4 = v_only && kv_v_tq4_enabled();
-    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) (n_steps * planes));
-    kv_append_q4_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
-        k_q4, v_q4, page_table, step, step_stride, planes, v_only, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{}, use_tq4);
-    check("kv_append_q4 launch");
+    for (int offset = 0; offset < n_steps;) {
+        const int chunk = kv_step_chunk(n_steps - offset, planes);
+        const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) (chunk * planes));
+        const size_t start = size_t(offset) * s.n_head_kv * s.head_dim;
+        kv_append_q4_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
+            k_q4, v_q4, page_table, step + size_t(offset) * step_stride, step_stride, planes, v_only,
+            kcur + start, vcur ? vcur + start : nullptr, (int) s.n_head_kv, (int) s.head_dim,
+            (int) s.page_size, host ? *host : KvHostPools{}, use_tq4);
+        check("kv_append_q4 launch");
+        offset += chunk;
+    }
 }
 
 void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,
@@ -443,12 +446,15 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
         std::exit(1);
     }
     const int blocks_per_head = (int) (s.head_dim / QK4_0);
-    const int64_t total_blocks = max_ids * s.n_head_kv * blocks_per_head;
     const int rows_per_block = 4;
-    const unsigned num_blocks = (unsigned) ((total_blocks + rows_per_block - 1) / rows_per_block);
+    const unsigned num_blocks = kv_gather_grid(max_ids, s.n_head_kv, blocks_per_head, rows_per_block);
+    if (!num_blocks) {
+        std::fprintf(stderr, "kv_gather_q4: invalid gather geometry or grid exceeds limit\n");
+        std::exit(1);
+    }
     const bool use_tq4_v = (v_q4 != nullptr && v_q4 == k_q4) && kv_v_tq4_enabled();
     kv_gather_q4_kernel<<<dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
-        k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
+        k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, (int) max_ids, k_scratch,
         v_scratch, use_tq4_v);
     check("kv_gather_q4 launch");
 }

@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace strata::nemochonk {
@@ -207,6 +208,7 @@ class DsaIndexerKeyCache {
   const DsaLightningIndexerConfig& config() const noexcept { return cfg_; }
 
   void reserve(uint32_t max_tokens) {
+    if(cfg_.indexer_dim && max_tokens>std::numeric_limits<size_t>::max()/cfg_.indexer_dim) throw std::length_error("indexer reserve overflow");
     const size_t bytes = static_cast<size_t>(max_tokens) * static_cast<size_t>(cfg_.indexer_dim);
     for (auto& buf : layers_) buf.reserve(bytes);
   }
@@ -237,9 +239,14 @@ class DsaIndexerKeyCache {
   }
 
   bool append_key_fp8(uint32_t layer_idx, const uint8_t* k_fp8) {
-    uint8_t* dst = grow_slot(layer_idx, k_fp8 != nullptr);
+    if(layer_idx>=layers_.size() || !k_fp8)return false;
+    auto& buf=layers_[layer_idx];
+    const uintptr_t start=reinterpret_cast<uintptr_t>(buf.data()), src=reinterpret_cast<uintptr_t>(k_fp8);
+    const size_t offset=src>=start && src-start<buf.size() ? size_t(src-start) : SIZE_MAX;
+    if(offset!=SIZE_MAX && cfg_.indexer_dim>buf.size()-offset)return false;
+    uint8_t* dst = grow_slot(layer_idx, true);
     if (!dst) return false;
-    std::copy_n(k_fp8, static_cast<size_t>(cfg_.indexer_dim), dst);
+    std::copy_n(offset==SIZE_MAX ? k_fp8 : buf.data()+offset, static_cast<size_t>(cfg_.indexer_dim), dst);
     return true;
   }
 
@@ -266,12 +273,18 @@ class DsaIndexerKeyCache {
   }
 
  private:
-  uint8_t* grow_slot(uint32_t layer_idx, bool valid_src) {
-    if (layer_idx >= layers_.size() || !valid_src || cfg_.indexer_dim == 0U) return nullptr;
-    auto& buf = layers_[layer_idx];
-    const size_t old_size = buf.size();
-    buf.resize(old_size + static_cast<size_t>(cfg_.indexer_dim));
-    return buf.data() + old_size;
+  friend class DsaLightningIndexer;
+  uint8_t* grow_slot(uint32_t layer_idx,bool valid_src) {
+    return valid_src?grow_rows(layer_idx,1U):nullptr;
+  }
+  uint8_t* grow_rows(uint32_t layer_idx,uint32_t n) {
+    if(layer_idx>=layers_.size() || !n || !cfg_.indexer_dim)return nullptr;
+    auto& buf=layers_[layer_idx];
+    const size_t old=buf.size();
+    if(size_t(n)>(buf.max_size()-old)/cfg_.indexer_dim ||
+       n>std::numeric_limits<uint32_t>::max()-old/cfg_.indexer_dim)return nullptr;
+    buf.resize(old+size_t(n)*cfg_.indexer_dim);
+    return buf.data()+old;
   }
 
   DsaLightningIndexerConfig cfg_;
@@ -308,7 +321,10 @@ class DsaLightningIndexer {
     if (!cfg_.validate() || layer_idx >= cfg_.n_dsa_layers || !x || !w.indexer_attn_k) return false;
     if (n_tokens == 0U) return true;
 
-    std::vector<float> k_raw(static_cast<size_t>(cfg_.indexer_dim));
+    k_workspace_.resize(cfg_.indexer_dim);
+    auto& k_raw=k_workspace_;
+    uint8_t* rows=cache_.grow_rows(layer_idx,n_tokens);
+    if(!rows)return false;
     for (uint32_t t = 0U; t < n_tokens; ++t) {
       const float* x_tok = x + static_cast<size_t>(t) * static_cast<size_t>(cfg_.hidden_dim);
       linear_project_f32(x_tok, w.indexer_attn_k, w.indexer_attn_k_bias,
@@ -316,7 +332,7 @@ class DsaLightningIndexer {
       // LayerNorm's complete reductions precede writes, so normalize in place.
       layer_norm_f32(k_raw.data(), w.k_norm_w, w.k_norm_b,
                      k_raw.data(), cfg_.indexer_dim, cfg_.norm_eps);
-      if (!cache_.append_key_f32(layer_idx, k_raw.data())) return false;
+      quantize_f32_to_fp8_e4m3(k_raw.data(),rows+size_t(t)*cfg_.indexer_dim,cfg_.indexer_dim);
     }
     return true;
   }
@@ -333,7 +349,8 @@ class DsaLightningIndexer {
     res.n_kv = n_kv;
     res.topk = cfg_.topk;
     if (n_kv <= cfg_.topk) { res.valid = true; res.bypass = true; return res; }
-    if (!x || !w.indexer_attn_q_b || !w.indexer_proj) return res;
+    if (!x || !w.indexer_attn_q_b || !w.indexer_proj || (!q_positions && n_tokens>n_kv)) return res;
+    const uint8_t* keys=cache_.layers_[layer_idx].data();
 
     const uint64_t q_out_dim_u64 =
         static_cast<uint64_t>(cfg_.indexer_heads) * static_cast<uint64_t>(cfg_.indexer_dim);
@@ -341,7 +358,8 @@ class DsaLightningIndexer {
     const uint32_t q_out_dim = static_cast<uint32_t>(q_out_dim_u64);
     const float w_scale = cfg_.weight_scale();
     const float neg_inf = -std::numeric_limits<float>::infinity();
-    const size_t total_elems = static_cast<size_t>(n_tokens) * static_cast<size_t>(n_kv);
+    if((opts.materialize_additive_mask || opts.return_scores) && n_kv && n_tokens>std::numeric_limits<size_t>::max()/n_kv)return res;
+    const size_t total_elems = (opts.materialize_additive_mask || opts.return_scores) ? static_cast<size_t>(n_tokens) * static_cast<size_t>(n_kv) : 0U;
 
     res.selected_positions.resize(static_cast<size_t>(n_tokens));
     if (opts.materialize_additive_mask) res.additive_mask.assign(total_elems, neg_inf);
@@ -352,14 +370,13 @@ class DsaLightningIndexer {
     std::vector<float> head_weights(static_cast<size_t>(cfg_.indexer_heads));
     std::vector<double> k_dequant(static_cast<size_t>(cfg_.indexer_dim));
     std::vector<double> q_double(static_cast<size_t>(q_out_dim));
-    std::vector<float> row_scores;
+    DsaScoreFrontier frontier;
 
     for (uint32_t qi = 0U; qi < n_tokens; ++qi) {
       uint32_t q_pos = 0U;
       if (q_positions != nullptr) {
         q_pos = q_positions[qi];
       } else {
-        if (n_tokens > n_kv) return IndexerMaskResult{};
         q_pos = (n_kv - n_tokens) + qi;
       }
 
@@ -388,9 +405,11 @@ class DsaLightningIndexer {
       for (uint32_t h = 0U; h < cfg_.indexer_heads; ++h) head_weights[h] *= w_scale;
       std::copy(q_vec.begin(), q_vec.end(), q_double.begin());
 
-      row_scores.resize(static_cast<size_t>(n_visible));
+      const size_t row_off = static_cast<size_t>(qi) * static_cast<size_t>(n_kv);
+      float* row_scores=opts.return_scores ? res.scores.data()+row_off : nullptr;
+      if(!row_scores)frontier.reset(std::min(n_visible,cfg_.topk));
       for (uint32_t t = 0U; t < n_visible; ++t) {
-        const uint8_t* key = cache_.key_fp8(layer_idx,t);
+        const uint8_t* key = keys+size_t(t)*cfg_.indexer_dim;
         for (size_t d=0;d<k_dequant.size();++d) k_dequant[d]=kFp8E4m3Decode[key[d]];
         double total_score = 0.0;
         for (uint32_t h = 0U; h < cfg_.indexer_heads; ++h) {
@@ -405,24 +424,19 @@ class DsaLightningIndexer {
           }
           total_score += static_cast<double>(head_weights[h]) * (dot > 0.0 ? dot : 0.0);
         }
-        if (!std::isfinite(total_score)) {
-          row_scores[t] = neg_inf;
-        } else {
-          const double max_f32 = static_cast<double>(std::numeric_limits<float>::max());
-          const double clamped = std::clamp(total_score, -max_f32, max_f32);
-          row_scores[t] = static_cast<float>(clamped);
-        }
+        const double max_f32=static_cast<double>(std::numeric_limits<float>::max());
+        const float score=std::isfinite(total_score)?static_cast<float>(std::clamp(total_score,-max_f32,max_f32)):neg_inf;
+        if(row_scores)row_scores[t]=score;
+        else frontier.push(t,score);
       }
 
-      const size_t row_off = static_cast<size_t>(qi) * static_cast<size_t>(n_kv);
-      if (opts.return_scores) std::copy(row_scores.begin(), row_scores.end(), res.scores.data() + row_off);
-
-      std::vector<uint32_t> picked = select_dsa_topk_positions(row_scores, cfg_.topk);
+      auto& picked=res.selected_positions[qi];
+      if(row_scores)select_dsa_topk_positions(std::span<const float>(row_scores,n_visible),cfg_.topk,picked);
+      else frontier.finish(picked);
       if (opts.materialize_additive_mask) {
         float* dst_mask = res.additive_mask.data() + row_off;
         for (uint32_t pos : picked) dst_mask[pos] = 0.0f;
       }
-      res.selected_positions[qi] = std::move(picked);
     }
 
     res.valid = true;
@@ -437,6 +451,7 @@ class DsaLightningIndexer {
  private:
   DsaLightningIndexerConfig cfg_;
   DsaIndexerKeyCache cache_;
+  std::vector<float> k_workspace_;
 };
 
 } // namespace strata::nemochonk

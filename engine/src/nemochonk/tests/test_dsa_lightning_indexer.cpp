@@ -644,8 +644,38 @@ void test_bounded_selector_exact() {
 
 } // namespace
 
+void test_streaming_score_frontier() {
+  std::vector<float> scores(1048576);
+  uint32_t rng=17U;
+  for(size_t i=0;i<scores.size();++i) {
+    rng=rng*1664525U+1013904223U;
+    scores[i]=float(int32_t(rng%127U)-63);
+    if(i%11U==0U)scores[i]=std::numeric_limits<float>::quiet_NaN();
+    if(i%13U==0U)scores[i]=std::numeric_limits<float>::infinity();
+    if(i%17U==0U)scores[i]=-std::numeric_limits<float>::infinity();
+  }
+  for(uint32_t n:{1U,9U,64U,2049U,8192U,1048576U})for(uint32_t k:{1U,3U,64U,2048U}) {
+    DsaScoreFrontier f;
+    f.reset(std::min(n,k));
+    for(uint32_t i=0;i<n;++i)f.push(i,scores[i]);
+    std::vector<uint32_t> exact,actual;
+    select_dsa_topk_positions(std::span<const float>(scores.data(),n),k,exact);
+    f.finish(actual);
+    assert(actual==exact);
+    assert(f.workspace_bytes()<=size_t(std::min(n,k))*16U);
+  }
+  DsaLightningIndexerConfig cfg{};
+  DsaIndexerKeyCache cache(cfg);
+  std::vector<uint8_t> code(cfg.indexer_dim,0x41U);
+  assert(cache.append_key_fp8(0,code.data()));
+  for(uint32_t i=0;i<2048;++i)assert(cache.append_key_fp8(0,cache.key_fp8(0,0)));
+  assert(std::equal(code.begin(),code.end(),cache.key_fp8(0,2048)));
+  std::printf("streamed exact selector and aliased key growth: PASS\n");
+}
+
 int main() {
   test_bounded_selector_exact();
+  test_streaming_score_frontier();
   test_fp8_e4m3_indexer_key_roundtrip();
   test_fast_bypass_up_to_2048();
   run_sparse_selection_and_causal_test(4096U, 1000U, 3000U, 0x1111ULL);

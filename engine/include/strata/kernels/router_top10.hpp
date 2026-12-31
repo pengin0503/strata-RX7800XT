@@ -15,13 +15,14 @@
 namespace strata::kernels {
 
 // `stream` may be null, in which case the call synchronises before returning.  `ids` is (n_tokens, k) int32 and
-// `weights` is (n_tokens, k) f32, both device pointers.  k must be <= 64.
+// `weights` is (n_tokens, k) f32, both device pointers.  If k exceeds available experts, the remaining ranks have zero ID and weight.
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                   void* stream);
 
-/// Tests (S6, HIP only): one router kernel by name - 0 the portable kernel, 1 the AMD fast kernel (the default there
-/// for 64 < n_expert <= 512, k <= 32; bitwise the same results), 2 the fast kernel forced onto its serial-sum path.
-/// False (nothing launched) on CUDA builds or outside that geometry.
+/// Test entry: 0 portable, 1 certified fast (existing default on HIP for 65..512, opt-in CUDA
+/// STRATA_CUDA_ROUTER_CERTIFIED=1), 2 fast with forced serial summation, 3 portable minus taken-mask
+/// (opt-in STRATA_ROUTER_SENTINEL_MASK=1). Variants are restricted to <=512 experts and <=32 ranks.
+/// HIP variants 1/2 require >64 experts; all other test variants accept any positive expert count.
 bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                           void* stream, int variant);
 

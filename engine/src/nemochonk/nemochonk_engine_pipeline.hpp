@@ -1414,7 +1414,7 @@ class NemoChonk95BEngine {
       return 0.0;
     }
 
-    const double delta_kld = compute_kl_divergence_nats(target_probs, compute_exact_speculative_marginal(target_probs, draft_probs));
+    const double delta_kld = compute_exact_speculative_kld_nats(target_probs,draft_probs);
     ++draft_lm_head_verifications_;
     draft_lm_head_last_delta_kld_ = delta_kld;
     draft_lm_head_max_delta_kld_ = std::max(draft_lm_head_max_delta_kld_, delta_kld);

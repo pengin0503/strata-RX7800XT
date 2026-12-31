@@ -5,6 +5,26 @@ using namespace strata::kfd;
 int main() {
     int errors=0;
     auto check=[&](bool ok,const char* name){if(!ok){std::fprintf(stderr,"FAIL %s\n",name);++errors;}};
+    {
+        std::array<uint32_t,16> words{};
+        words.fill(0xdeadbeef);
+        const auto old=words;
+        sdma6::CommandWriter short_copy{words.data(),6,0};
+        short_copy.copy_linear(0x1000,0x2000,2);
+        check(!short_copy.valid()&&short_copy.count_dw==0&&words==old,"short copy packet rejects before writing");
+        short_copy.trap();
+        check(words==old,"failed packet writer cannot be reused");
+        sdma6::CommandWriter range{words.data(),16,0};
+        range.copy_linear(UINT64_MAX,0x1000,2);
+        check(!range.valid()&&words==old,"copy span address overflow rejected");
+        sdma6::CommandWriter fence{words.data(),16,0};
+        fence.fence64(UINT64_MAX-3,1);
+        check(!fence.valid()&&words==old,"64-bit fence cannot wrap");
+    }
+
+    static_assert(valid_strided_host_span(2,3,9));
+    static_assert(!valid_strided_host_span(2,3,uint64_t(PTRDIFF_MAX)));
+    static_assert(valid_strided_host_span(1,3,uint64_t(PTRDIFF_MAX)));
     std::array<uint8_t,16> host{};
     std::array<uint8_t,24> src{};src.fill(7);
     for(unsigned i=0;i<8;++i)src[i+16]=9;

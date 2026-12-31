@@ -33,6 +33,37 @@ int main() {
     check(!find("ive.hsaco","target"),"module basename must match exactly");
     modules.push_back({.path="/b/native.hsaco",.kernels={{.symbol="target.kd"}}});
     check(!find("native.hsaco","target"),"duplicate module ambiguity");
+    {
+        ExactKernelIndex exact;
+        exact.add(modules[0].kernels);
+        exact.add(modules[1].kernels);
+        check(exact.complete() && exact.find("target.kd")==&modules[0].kernels[0],
+            "first loaded exact symbol wins");
+        check(!exact.find("target"),"exact index never matches substring");
+        exact.clear();
+        check(exact.find("target.kd")==nullptr,"borrowed index reset");
+    }
+    {
+        std::array<uint32_t,24> packet{};
+        packet.fill(0xdeadbeefu);
+        const auto old=packet;
+        pm4::StaticIB small{packet.data(),0x1000,0,9};
+        small.emit_intra_chain_barrier();
+        check(small.failed&&small.size_dw==0&&packet==old,"short barrier cannot partially write");
+        small.emit(0);
+        check(packet==old,"failed IB rejects subsequent commands");
+        pm4::StaticIB short_pad{packet.data(),0x1000,1,1};
+        short_pad.finalize();
+        check(short_pad.failed&&packet==old,"finalize cannot overrun or loop");
+        pm4::StaticIB invalid_addr{packet.data(),0x1000,0,24};
+        invalid_addr.emit_gpu_timestamp(0x1004);
+        check(invalid_addr.failed&&packet==old,"unaligned timestamp address cannot silently round down");
+        std::array<uint32_t,64> ring_mem{};
+        volatile uint64_t put=0,bell=0;
+        auto failed_stream=invalid_addr;failed_stream.size_dw=8;
+        pm4::ComputeRing ring{ring_mem.data(),63,&put,&bell};
+        check(!ring.submit_ib_step(failed_stream,0x7000,1)&&put==0&&bell==0,"failed IB cannot publish");
+    }
     KfdDriver drv;
     elf::ResolvedKernel good{};
     good.entry_va=0x1000;good.kernarg_size=8;good.kernel_code_properties=8;
@@ -59,6 +90,8 @@ int main() {
     k=good;k.kernel_code_properties|=1u;reject(k,{},128,"unsupported user SGPR property");
     k=good;k.kernarg_size=80;k.kernarg_preload=15;reject(k,{},128,"too many user SGPRs");
     k=good;k.wave32=false;reject(k,{},128,"unsupported Wave64 entry");
+    k=good;k.group_segment_fixed_size=abi::kGfx1101LdsMaxBytes+1u;
+    reject(k,{},128,"oversized LDS remains dispatch rejection");
     reject(good,{},30,"short command buffer");
     {
         Host small_host;KernargArena small;

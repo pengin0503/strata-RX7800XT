@@ -2,6 +2,7 @@
 
 #include "nemochonk_builtin_mtp.hpp"
 #include "nemochonk_config.hpp"
+#include "nemochonk_gguf_reader.hpp"
 #include "nemochonk_quant_codec.hpp"
 #include "nemochonk_sampler.hpp"
 #include "nemochonk_spec_sam_bridge.hpp"
@@ -504,7 +505,17 @@ class DraftFp32LogitsCache {
  public:
   HeadDtype head_dtype() const noexcept { return HeadDtype::Float32; }
 
-  void clear() { rows_.clear(); }
+  void clear() {
+    // Keep at most the largest valid row count seen on this cache.
+    spare_.reserve(std::max(spare_.size(),rows_.size()));
+    for(size_t i=0;i<rows_.size();++i){if(i<spare_.size())spare_[i]=std::move(rows_[i]);else spare_.push_back(std::move(rows_[i]));}
+    rows_.clear();
+  }
+  std::vector<float> take_spare() {
+    if(spare_.empty())return {};
+    auto row=std::move(spare_.back());spare_.pop_back();return row;
+  }
+  void release() {std::vector<std::vector<float>>{}.swap(rows_);std::vector<std::vector<float>>{}.swap(spare_);}
   void reserve(size_t k) { rows_.reserve(k); }
 
   void push_fp32_logits(std::vector<float> logits) { rows_.push_back(std::move(logits)); }
@@ -516,7 +527,7 @@ class DraftFp32LogitsCache {
   const std::vector<float>& at(size_t idx) const { return rows_.at(idx); }
 
  private:
-  std::vector<std::vector<float>> rows_;
+  std::vector<std::vector<float>> rows_,spare_;
 };
 
 // ============================================================================
@@ -544,6 +555,7 @@ class QuantizedDraftLmHead {
       return false;
     }
 
+    if (cfg.vocab_size>std::numeric_limits<size_t>::max()/cfg.hidden_size) {if(out_error)*out_error="Draft head dimensions overflow addressable size.";return false;}
     const size_t expected = static_cast<size_t>(cfg.vocab_size) * static_cast<size_t>(cfg.hidden_size);
     if (fp32_weights.size() != expected) {
       if (out_error) *out_error = "FP32 lm_head weight size does not match vocab_size * hidden_size.";
@@ -572,13 +584,98 @@ class QuantizedDraftLmHead {
     return true;
   }
 
+  // Load the tensor's actual GGUF wire type and shape without widening
+  // or requantizing an already quantized draft head. This is a real reader
+  // entry point; it does not claim to start full Nano95B inference.
+  bool pack_from_gguf(const GgufReader& reader,std::string_view tensor_name,
+                      DraftLmHeadQuantConfig cfg,std::string* err=nullptr) {
+    reset();
+    auto fail=[&](const char* why){if(err)*err=why;reset();return false;};
+    const auto* t=reader.find_tensor(tensor_name);
+    if(!t || t->dims.size()!=2U || !t->dims[0] || !t->dims[1] ||
+       t->dims[0]>UINT32_MAX || t->dims[1]>UINT32_MAX)return fail("Draft head requires a row-major matrix tensor.");
+    cfg.hidden_size=static_cast<uint32_t>(t->dims[0]);
+    cfg.vocab_size=static_cast<uint32_t>(t->dims[1]);
+    const uint64_t elements=t->num_elements;
+    uint64_t blocks=0, bytes=0;
+    size_t block=0;
+    switch(t->ggml_type_id) {
+      case 0: cfg.mode=DraftLmHeadQuantMode::None_FP32; block=4;blocks=elements;break;
+      case 1: case 30: cfg.mode=DraftLmHeadQuantMode::None_FP32; block=2;blocks=elements;break;
+      case 2: cfg.mode=DraftLmHeadQuantMode::Q4_0_Block32; block=18;blocks=elements/32U;break;
+      case 39: cfg.mode=DraftLmHeadQuantMode::MXFP4_Block32; block=17;blocks=elements/32U;break;
+      default:return fail("This draft head wire format has no exact direct-load codec.");
+    }
+    const auto compat=allow_quantized_draft_with_fp32_target(cfg);
+    if(!compat.allowed)return fail("Draft head wire shape or FP32-logit contract is incompatible.");
+    if(!strata::common::checked_mul_u64(blocks,block,bytes) || bytes!=t->byte_size ||
+       blocks>std::numeric_limits<size_t>::max() ||
+       (cfg.mode==DraftLmHeadQuantMode::None_FP32 && elements>fp32_weights_.max_size()))
+      return fail("Draft head wire byte extent exceeds the tensor payload.");
+    cfg_=cfg;compat_=compat;
+    try {
+      if(cfg.mode==DraftLmHeadQuantMode::Q4_0_Block32)q4_0_blocks_.resize(static_cast<size_t>(blocks));
+      else if(cfg.mode==DraftLmHeadQuantMode::MXFP4_Block32)mxfp4_blocks_.resize(static_cast<size_t>(blocks));
+      else fp32_weights_.resize(static_cast<size_t>(elements));
+      if(t->ggml_type_id==0 && std::endian::native==std::endian::little) {
+        if(!reader.read_tensor_range(*t,0,fp32_weights_.data(),static_cast<size_t>(bytes)))
+          return fail("Short FP32 draft head payload.");
+      }else{
+        // Small bounded transient independent of vocabulary size.
+        constexpr size_t chunk=4096;
+        std::vector<uint8_t> raw(chunk*block);
+        for(uint64_t i=0;i<blocks;) {
+          const size_t n=static_cast<size_t>(std::min<uint64_t>(chunk,blocks-i));
+          if(!reader.read_tensor_range(*t,i*block,raw.data(),n*block))
+            return fail("Short draft head wire block payload.");
+          for(size_t b=0;b<n;++b) {
+            const uint8_t* src=raw.data()+b*block;
+            const size_t out=static_cast<size_t>(i)+b;
+            if(t->ggml_type_id==2) {
+              auto& dst=q4_0_blocks_[out];
+              dst.d_fp16=static_cast<uint16_t>(uint16_t(src[0]) | (uint16_t(src[1])<<8U));
+              std::copy_n(src+2,16,dst.qs.begin());
+            }else if(t->ggml_type_id==39) {
+              auto& dst=mxfp4_blocks_[out];dst.e8m0_scale=src[0];
+              // GGUF low/high nibbles encode first/second halves. The local
+              // projector expects adjacent positions; repack codes losslessly.
+              for(size_t j=0;j<16;++j) {
+                const size_t p=2*j;
+                const size_t idx=p%16U;
+                const unsigned shift=p>=16U ? 4U : 0U;
+                dst.qs[j]=static_cast<uint8_t>(((src[1+idx]>>shift)&15U) |
+                                             (((src[2+idx]>>shift)&15U)<<4U));
+              }
+            }else if(t->ggml_type_id==30){
+              const uint32_t bits=(uint32_t(src[0])<<16U)|(uint32_t(src[1])<<24U);
+              fp32_weights_[out]=std::bit_cast<float>(bits);
+            }else if(t->ggml_type_id==1){
+              const uint16_t half=static_cast<uint16_t>(uint16_t(src[0])|(uint16_t(src[1])<<8U));
+              fp32_weights_[out]=strata::quant::fp16_to_fp32(half);
+            }else{
+              const uint32_t bits=uint32_t(src[0])|(uint32_t(src[1])<<8U)|
+                                  (uint32_t(src[2])<<16U)|(uint32_t(src[3])<<24U);
+              fp32_weights_[out]=std::bit_cast<float>(bits);
+            }
+          }
+          i+=n;
+        }
+      }
+    }catch(const std::bad_alloc&){return fail("Draft head storage allocation failed.");}
+     catch(const std::length_error&){return fail("Draft head storage extent exceeds addressable capacity.");}
+    packed_=true;
+    return true;
+  }
+
   void reset() {
     packed_ = false;
-    fp32_weights_.clear();
-    fp8_codes_.clear();
-    fp8_row_scales_.clear();
-    mxfp4_blocks_.clear();
-    q4_0_blocks_.clear();
+    // clear() retained full old precision's capacity alongside the newly
+    // packed representation. Release inactive weights, not just logical size.
+    decltype(fp32_weights_){}.swap(fp32_weights_);
+    decltype(fp8_codes_){}.swap(fp8_codes_);
+    decltype(fp8_row_scales_){}.swap(fp8_row_scales_);
+    decltype(mxfp4_blocks_){}.swap(mxfp4_blocks_);
+    decltype(q4_0_blocks_){}.swap(q4_0_blocks_);
   }
 
   bool is_packed() const noexcept { return packed_; }
@@ -601,6 +698,12 @@ class QuantizedDraftLmHead {
         return static_cast<uint64_t>(q4_0_blocks_.size()) * sizeof(Q4_0Block32);
     }
     return 0ULL;
+  }
+
+  uint64_t allocated_bytes() const noexcept {
+    return uint64_t(fp32_weights_.capacity())*sizeof(float)+fp8_codes_.capacity()+
+           uint64_t(fp8_row_scales_.capacity())*sizeof(float)+
+           uint64_t(mxfp4_blocks_.capacity())*sizeof(Mxfp4Block32)+uint64_t(q4_0_blocks_.capacity())*sizeof(Q4_0Block32);
   }
 
   // Projects hidden [hidden_size] -> full vocab FP32 logits [vocab_size].
@@ -645,15 +748,15 @@ class QuantizedDraftLmHead {
       return project_to_fp32(hidden, out_fp32_logits, out_error);
     }
 
-    out_fp32_logits.assign(cfg_.vocab_size, -std::numeric_limits<float>::infinity());
-    const float* h_ptr = hidden.data();
-    for (uint32_t id : shortlist_ids) {
-      if (id >= cfg_.vocab_size) {
-        if (out_error) *out_error = "Shortlist token ID out of vocabulary range.";
-        return false;
-      }
-      out_fp32_logits[id] = project_row_fp32(id, h_ptr);
+    for(uint32_t id:shortlist_ids)if(id>=cfg_.vocab_size) {
+      if(out_error)*out_error="Shortlist token ID out of vocabulary range.";
+      return false;
     }
+    const float cold=-std::numeric_limits<float>::infinity();
+    out_fp32_logits.assign(cfg_.vocab_size,cold);
+    const float* h_ptr=hidden.data();
+    for(uint32_t id:shortlist_ids)
+      if(out_fp32_logits[id]==cold)out_fp32_logits[id]=project_row_fp32(id,h_ptr);
     return true;
   }
 
@@ -673,7 +776,7 @@ class QuantizedDraftLmHead {
                          DraftFp32LogitsCache& cache,
                          std::span<const uint32_t> shortlist_ids = {},
                          std::string* out_error = nullptr) const {
-    std::vector<float> logits;
+    auto logits=cache.take_spare();
     const bool ok = shortlist_ids.empty()
                         ? project_to_fp32(hidden, logits, out_error)
                         : project_shortlist_to_fp32(hidden, shortlist_ids, logits, out_error);
@@ -775,8 +878,8 @@ class QuantizedDraftLmHead {
         for (size_t j = 0U; j < 16U; ++j) {
           const double v0 = static_cast<double>(detail::sanitize_f32_qlm(src[j])) * inv_d;
           const double v1 = static_cast<double>(detail::sanitize_f32_qlm(src[j + 16U])) * inv_d;
-          const int q0 = std::clamp(static_cast<int>(std::floor(v0 + 8.5)), 0, 15);
-          const int q1 = std::clamp(static_cast<int>(std::floor(v1 + 8.5)), 0, 15);
+          const int q0 = std::clamp(static_cast<int>(std::clamp(std::floor(v0 + 8.5), 0.0, 15.0)), 0, 15);
+          const int q1 = std::clamp(static_cast<int>(std::clamp(std::floor(v1 + 8.5), 0.0, 15.0)), 0, 15);
           blk.qs[j] = static_cast<uint8_t>(static_cast<uint8_t>(q0) |
                                            static_cast<uint8_t>(q1 << 4));
         }
@@ -993,6 +1096,42 @@ inline std::vector<double> compute_exact_speculative_marginal(
     out[i] = accept_term + reject_term;
   }
   return out;
+}
+
+// Same probabilistic diagnostic as compute_exact_speculative_marginal
+// followed by KL, without materializing three vocab-sized double arrays.
+// Keep the exact summation and acceptance/rejection formulas, not a forced 0.
+inline double compute_exact_speculative_kld_nats(std::span<const float> p,
+                                                  std::span<const float> q) {
+  if(p.empty())return std::numeric_limits<double>::infinity();
+  double sp=0.0,sq=0.0;
+  auto mass=[](float v){return std::isfinite(v)&&v>0.0f?static_cast<double>(v):0.0;};
+  for(float v:p)sp+=mass(v);
+  if(!(sp>0.0))return 0.0;
+  if(p.size()!=q.size())return std::numeric_limits<double>::infinity();
+  for(float v:q)sq+=mass(v);
+  if(!(sq>0.0))return std::numeric_limits<double>::infinity();
+  double accept=0.0,residual=0.0;
+  for(size_t i=0;i<p.size();++i){
+    const double pn=mass(p[i])/sp,qn=mass(q[i])/sq;
+    accept+=std::min(pn,qn);
+    const double diff=pn-qn;
+    if(diff>0.0)residual+=diff;
+  }
+  const double reject=std::max(0.0,1.0-accept);
+  double kl=0.0;
+  for(size_t i=0;i<p.size();++i){
+    const double pn=mass(p[i])/sp;
+    if(pn<=0.0)continue;
+    const double qn=mass(q[i])/sq;
+    const double prob=qn>0.0?std::min(1.0,pn/qn):1.0;
+    const double accept_term=qn*prob;
+    const double reject_term=residual>0.0?reject*(std::max(0.0,pn-qn)/residual):0.0;
+    const double emitted=accept_term+reject_term;
+    if(!(emitted>0.0))return std::numeric_limits<double>::infinity();
+    kl+=pn*std::log(pn/emitted);
+  }
+  return std::max(0.0,kl);
 }
 
 // Computes KL(target_p || emitted_dist) in nats. Returns 0.0 for identical distributions.

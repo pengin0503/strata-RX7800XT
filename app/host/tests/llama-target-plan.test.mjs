@@ -64,3 +64,29 @@ test('modeled context envelope uses exact per-layer KV rates and both contiguous
  assert.equal(p.capacityEstimate.requestedContext,32768);
  assert.equal(planTargetGpu({devices:d,help,model:{...g,knownWire:false},ctx:32768}).capacityEstimate,null);
 });
+
+test('explicit backend IDs admit compatible other boards without changing default target selection',()=>{
+ const d=parseLocalDevices(devices+'\n  ROCm2: AMD Radeon RX 7700 XT (12288 MiB, 10000 MiB free)',{explicitIds:['ROCm2','CUDA1']});
+ assert.equal(d.explicit,true);
+ assert.deepEqual(planTargetGpu({devices:d,help,model,mode:'cuda'}).devices,['ROCm2','CUDA1']);
+ assert.throws(()=>parseLocalDevices(devices,{explicitIds:['Vulkan2','CUDA0']}),/AMD device/);
+ assert.throws(()=>parseLocalDevices(devices,{explicitIds:['ROCm0','CUDA5']}),/not reported/);
+});
+
+test('known wire bytes avoid overreacting to sparse/padded GGUF sizes; unknown geometry stays conservative',()=>{
+ const d=parseLocalDevices(devices);
+ const g={...model,bytes:20000*MiB,knownWire:true,layerWireBytes:Array(40).fill(100*MiB),otherWireBytes:100*MiB,
+   m:{'a.block_count':40,'a.attention.head_count':8,'a.attention.head_count_kv':2,'a.attention.key_length':128,'a.attention.value_length':128}};
+ assert.deepEqual(planTargetGpu({devices:d,help,model:g,ctx:4096}).devices,['ROCm0']);
+ assert.deepEqual(planTargetGpu({devices:d,help,model:{...g,knownWire:false},ctx:4096}).devices,['ROCm0','CUDA0']);
+});
+
+test('offload receipt keeps separate stdout/stderr framing, retains finite per-card model buffer credit',()=>{
+ const r=createOffloadReceipt(['ROCm2','CUDA4']);
+ r.push('offloaded 41/','stdout');
+ r.push('ROCm2 model buffer size = 200.00 MiB\n','stderr');
+ r.push('41 layers to GPU\nCUDA4 model buffer size = 900.00 MiB\n','stdout');
+ r.push('ROCm2 model buffer size = 200.00 MiB\n','stderr');
+ assert.deepEqual(r.modelBufferMib(),{ROCm2:200,CUDA4:900});
+ assert.equal(r.result().total,41);
+});

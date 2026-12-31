@@ -17,6 +17,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -107,6 +109,53 @@ int run_case(const char* name, const std::vector<float>& logits, int n_tokens, i
     return (int) (id_bad + w_bad);
 }
 
+// Compare actual device paths exactly, not independent rounded host softmax.
+// Include an all-nonfinite row and k>expert count to catch stale padding.
+int compare_variants(int ne, int k) {
+    constexpr int nt = 4;
+    std::vector<float> l(size_t(nt) * ne);
+    for (int e = 0; e < ne; ++e) {
+        l[e] = 0.5f;
+        l[ne + e] = float((e % 23) - 11) * 0.011f;
+        l[2 * ne + e] = std::numeric_limits<float>::quiet_NaN();
+        l[3 * ne + e] = e % 7 == 0 ? -std::numeric_limits<float>::infinity() : float(e % 5);
+    }
+    const size_t n = size_t(nt) * k;
+    float *dl = nullptr, *dw = nullptr;
+    int *di = nullptr;
+    check(cudaMalloc(&dl, l.size() * sizeof(float)), "variant logits");
+    check(cudaMalloc(&dw, n * sizeof(float)), "variant weights");
+    check(cudaMalloc(&di, n * sizeof(int)), "variant ids");
+    check(cudaMemcpy(dl, l.data(), l.size() * sizeof(float), cudaMemcpyHostToDevice), "variant upload");
+    std::vector<int> ref_ids(n), ids(n);
+    std::vector<float> ref_w(n), w(n);
+    int bad = 0;
+    for (int v = 0; v < 4; ++v) {
+#if defined(__HIP_PLATFORM_AMD__)
+        if ((v == 1 || v == 2) && ne <= 64) continue;
+#endif
+        check(cudaMemset(di, 0xA5, n * sizeof(int)), "poison variant ids");
+        check(cudaMemset(dw, 0xA5, n * sizeof(float)), "poison variant weights");
+        if (!strata::kernels::router_top10_variant(dl, nt, ne, k, di, dw, nullptr, v)) {
+            ++bad;
+            continue;
+        }
+        check(cudaMemcpy(ids.data(), di, n * sizeof(int), cudaMemcpyDeviceToHost), "variant ids back");
+        check(cudaMemcpy(w.data(), dw, n * sizeof(float), cudaMemcpyDeviceToHost), "variant weights back");
+        if (v == 0) {
+            ref_ids = ids;
+            ref_w = w;
+            for (int t = 0; t < nt; ++t) for (int i = ne; i < k; ++i)
+                if (ids[t*k+i] != 0 || w[t*k+i] != 0.0f) ++bad;
+        } else if (ids != ref_ids || std::memcmp(w.data(), ref_w.data(), n * sizeof(float))) {
+            ++bad;
+        }
+    }
+    cudaFree(dl); cudaFree(dw); cudaFree(di);
+    std::printf("  variant exact ne=%d k=%d: %d mismatches\n", ne, k, bad);
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -144,6 +193,8 @@ int main(int argc, char** argv) {
     std::vector<float> d((size_t) NT * NE, 0.0f);
     for (int t = 0; t < NT; ++t) d[(size_t) t * NE + (t % NE)] = 20.0f;
     bad += run_case("dominant expert", d, NT, NE, K, 1e-5);
+
+    for (int ne : {1, 17, 65, 256, 384, 512}) bad += compare_variants(ne, 32);
 
     // ---- THE CLAMP CANNOT TRIGGER, and that is provable rather than untested.
     // The sum of the top k of a probability vector over n outcomes is at least k/n (the minimum is the uniform

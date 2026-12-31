@@ -71,13 +71,10 @@ def make_gguf(
 
 
 class PolicyAndPathTests(unittest.TestCase):
-    def test_iq2_block_case_insensitive(self) -> None:
-        for blocked in ("UD-IQ2_XXS.gguf", "iq2_m", "model-IQ2_K.gguf", "IQ2"):
-            with self.subTest(name=blocked):
-                self.assertTrue(sc.is_iq2_blocked(blocked))
-        for allowed in ("IQ3_S-GSQ.gguf", "Q4_K_M.gguf", "q2_k.gguf", "", "Q8_0"):
-            with self.subTest(name=allowed):
-                self.assertFalse(sc.is_iq2_blocked(allowed))
+    def test_metadata_cache_never_blocks_quantization_by_filename(self) -> None:
+        for name in ("UD-IQ2_XXS.gguf","iq2_m","model-IQ2_K.gguf","IQ3_S","Q4_K_M",""):
+            with self.subTest(name=name):
+                self.assertFalse(sc.is_iq2_blocked(name))
 
     def test_default_cache_path_env_precedence(self) -> None:
         with mock.patch.dict(os.environ, {"STRATA_STARTUP_CACHE": "~/custom/cache.json"}, clear=False):
@@ -144,6 +141,17 @@ class HeaderParseTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "Unsupported GGUF value type"):
                 sc.parse_gguf_header(bad_type)
+
+    def test_truncated_skipped_final_metadata_never_claims_header(self):
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/"broken.gguf"
+            for payload in (
+                kv("misc.last",STR,struct.pack("<Q",2**63)),
+                kv("misc.last",ARR,struct.pack("<IQ",U32,2**62)),
+                kv("misc.last",ARR,struct.pack("<IQ",STR,2)+pack_str("only-one")),
+            ):
+                path.write_bytes(b"GGUF"+struct.pack("<IQQ",3,1,1)+payload)
+                with self.assertRaises(EOFError):sc.parse_gguf_header(path)
 
     def test_string_array_skip_and_fallback_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -278,6 +286,41 @@ class StartupCacheTests(unittest.TestCase):
             self.assertFalse(sh4)
             self.assertNotEqual(d4, digest)
             self.assertEqual(d4, hashlib.sha256(model.read_bytes()).hexdigest())
+
+    def test_same_size_and_restored_mtime_cannot_reuse_stale_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p=make_gguf(root/"model.gguf",vocab_size=111)
+            cache=sc.StartupCache(root/"cache.json")
+            old,_=cache.get_sha256(p);cache.get_gguf_metadata(p)
+            st=p.stat()
+            make_gguf(p,vocab_size=222)
+            os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns))
+            meta,hit=cache.get_gguf_metadata(p);fresh,sha_hit=cache.get_sha256(p)
+            self.assertFalse(hit);self.assertFalse(sha_hit)
+            self.assertEqual(meta["vocab_size"],222);self.assertNotEqual(old,fresh)
+
+    def test_mutation_during_metadata_read_is_not_published(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p=make_gguf(root/"model.gguf")
+            cache=sc.StartupCache(root/"cache.json");real=sc.parse_gguf_header
+            def mutate(path):
+                result=real(path);make_gguf(p,vocab_size=222)
+                return result
+            with mock.patch.object(sc,"parse_gguf_header",side_effect=mutate),self.assertRaises(OSError):
+                cache.get_gguf_metadata(p)
+            self.assertEqual(cache.get_gguf_metadata(p)[0]["vocab_size"],222)
+
+    def test_gpu_probe_failure_and_visibility_change_are_not_cache_hits(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache=sc.StartupCache(Path(td)/"cache.json")
+            with mock.patch.dict(os.environ,{"ROCR_VISIBLE_DEVICES":"0"}):
+                bad={"raw_ok":False,"gpus":[]}
+                self.assertFalse(cache.get_gpu_probe(probe_fn=lambda:bad)[1])
+                good={"raw_ok":True,"gpus":["gfx1101"]}
+                self.assertFalse(cache.get_gpu_probe(probe_fn=lambda:good)[1])
+                self.assertTrue(cache.get_gpu_probe(probe_fn=lambda:good)[1])
+            with mock.patch.dict(os.environ,{"ROCR_VISIBLE_DEVICES":"1"}):
+                self.assertFalse(cache.get_gpu_probe(probe_fn=lambda:good)[1])
 
     def test_symlink_target_swap_invalidates_canonical_key(self) -> None:
         with tempfile.TemporaryDirectory() as td:

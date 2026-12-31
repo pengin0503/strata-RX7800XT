@@ -73,6 +73,33 @@ int main(int argc,char**argv) {
     MockImage image;auto loaded=image.load(base);
     check(bool(loaded),"valid ELF load");auto valid=resolve_hsaco_kernels(base,*loaded);
     check(valid&&valid->size()==1&&(*valid)[0].entry_va==loaded->load_bias+vaddr+256,"valid resolver");
+    {
+        auto f=base;auto h=get<Elf64_Ehdr>(f,0);h.e_phnum=2;put(f,0,h);
+        auto seg=get<Elf64_Phdr>(f,phoff);seg.p_memsz=576;put(f,phoff,seg);
+        seg.p_vaddr=vaddr+768;seg.p_offset=900;seg.p_align=1;
+        seg.p_flags=PF_R;seg.p_filesz=16;seg.p_memsz=64;put(f,phoff+sizeof(seg),seg);
+        std::memset(f.data()+900,0x31,16);
+        std::vector<uint8_t> actual;
+        auto image=load_hsaco_pt_load(f,[&](uint64_t n,uint64_t){
+            actual.assign(n,0xa5);
+            return std::pair<uint64_t,uint8_t*>{0x100000000ull,actual.data()};
+        },false);
+        check(bool(image),"dirty HSACO allocation load");
+        if(image) {
+            std::vector<uint8_t> expected(actual.size(),0);
+            std::memcpy(expected.data()+vaddr-image->min_vaddr,f.data()+payload,512);
+            std::memcpy(expected.data()+vaddr+768-image->min_vaddr,f.data()+900,16);
+            check(actual==expected,"gaps/BSS/prefetch tail zero, files copied exactly once");
+        }
+    }
+    {
+        auto f=base;auto kd=get<AmdhsaKernelDescriptor>(f,payload);
+        kd.group_segment_fixed_size=abi::kGfx1101LdsMaxBytes+1;
+        put(f,payload,kd);MockImage a;auto image=a.load(f);
+        auto kernels=resolve_hsaco_kernels(f,*image);
+        check(kernels&&kernels->size()==1,"unused oversized descriptor is admitted; dispatch validates LDS");
+        check(!validate_gfx1101_descriptor(kd),"physical LDS limit remains");
+    }
     auto header=[&](auto tweak,const char* name){
         auto f=base;auto h=get<Elf64_Ehdr>(f,0);tweak(h);put(f,0,h);check_load_fail(f,name);
     };

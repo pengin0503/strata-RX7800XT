@@ -22,7 +22,6 @@ function ggufEntry(input,path){
  // Preserve lexical split aliases; ordinary symlinks into a canonical
  // split set may still resolve to the target set. Auxiliary names never
  // bypass the picker’s explicit refusal.
- if(/^mmproj/i.test(basename(input)))return input;
  if(splitName(input))return input;
  if(splitName(path))return path;
  return extname(input).toLowerCase()==='.gguf'?input:path;
@@ -78,7 +77,8 @@ function* candidates(items){
    if(group&&inspected.has(group))continue;
    let realPath;
    try{realPath=realpathSync(item.path);}catch{continue;}
-   const key=group??(extname(item.path).toLowerCase()==='.gguf'?item.path:realPath);
+   // Ordinary aliases to the same validated monolithic target need just one header scan. Preserve split lexical sets independently.
+   const key=group??realPath;
    if(inspected.has(key))continue;
    inspected.add(key);
    yield [item.path,realPath];
@@ -113,7 +113,7 @@ export async function previewDesktopModel(path, nativePreview, {signal}={}) {
   let stat=statSync(path);
   if (stat.isDirectory()) {
     const items = readdirSync(path, { withFileTypes: true })
-      .filter(d => (d.isFile() || d.isSymbolicLink()) && !/(?:^|[-_. ])(?:ple|mtp|dflash2?|mmproj|lora|drafter)(?:[-_. ]|$)/i.test(d.name))
+      .filter(d => (d.isFile() || d.isSymbolicLink()) && ['.gguf','.strata','.mix','.mix1'].includes(extname(d.name).toLowerCase()))
       .map(d => ({ kind: 'model', path: join(path, d.name) }));
     const choices = await desktopModelsAsync(items,{signal});
     if (choices.length > 1) return { path, choices };

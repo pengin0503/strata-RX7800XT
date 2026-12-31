@@ -68,6 +68,9 @@ __device__ __forceinline__ void rope_cs(int pos, int pair, float theta_scale, fl
     }
 }
 
+bool valid_span(const void* p, std::size_t bytes) {
+    return reinterpret_cast<std::uintptr_t>(p) <= std::numeric_limits<std::uintptr_t>::max() - bytes;
+}
 bool overlaps(const void* a, std::size_t an, const void* b, std::size_t bn) {
     const auto x = reinterpret_cast<std::uintptr_t>(a), y = reinterpret_cast<std::uintptr_t>(b);
     return x <= y ? y - x < an : x - y < bn;
@@ -171,7 +174,7 @@ constexpr int kMropeDevices = 64;
 std::atomic<const int32_t*> mrope_tab[kMropeDevices] = {};
 int mrope_dev() {
     int d = 0;
-    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= kMropeDevices) d = 0;
+    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= kMropeDevices) return -1;
     return d;
 }
 struct RopeReg { RopeTab tab; RopeScaling scaling; };
@@ -184,16 +187,30 @@ bool same_scaling(const RopeScaling& a, const RopeScaling& b) {
 }
 struct RopeLaunchCtx { float theta_scale; RopeKernelArgs k; RopeTab rt; const int32_t* mtab; cudaStream_t st; };
 RopeLaunchCtx make_rope_ctx(const RopeScaling& scaling, int n_rot, void* stream) {
+    const auto *mtab = mrope_table();
+    if (mtab && n_rot != 64)
+        throw std::invalid_argument("registered multimodal position table has a 64-channel rotation layout");
     return {powf((float) scaling.freq_base, -2.0f / n_rot), scaling.kernel_args(n_rot),
-            rope_table_for(scaling), mrope_table(), static_cast<cudaStream_t>(stream)};
+            n_rot == 64 ? rope_table_for(scaling) : RopeTab{}, mtab, static_cast<cudaStream_t>(stream)};
 }
 } // namespace
 
-void mrope_table_set(const int32_t* device_table) { mrope_tab[mrope_dev()].store(device_table, std::memory_order_relaxed); }
-const int32_t* mrope_table() { return mrope_tab[mrope_dev()].load(std::memory_order_relaxed); }
+void mrope_table_set(const int32_t* device_table) {
+    const int d = mrope_dev();
+    if (d < 0) throw std::runtime_error("cannot register multimodal positions without a supported current GPU");
+    mrope_tab[d].store(device_table, std::memory_order_relaxed);
+}
+const int32_t* mrope_table() {
+    const int d = mrope_dev();
+    return d < 0 ? nullptr : mrope_tab[d].load(std::memory_order_relaxed);
+}
 void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling) {
+    const int d = mrope_dev();
+    if (d < 0) throw std::runtime_error("cannot register rotary table without a supported current GPU");
+    if ((cos_tab == nullptr) != (sin_tab == nullptr) || (cos_tab && max_pos <= 0))
+        throw std::invalid_argument("rotary table requires cosine and sine with positive position count");
     std::lock_guard<std::mutex> lk(rope_tab_mutex());
-    rope_tab[mrope_dev()] = RopeReg{RopeTab{cos_tab, sin_tab, max_pos}, scaling};
+    rope_tab[d] = RopeReg{RopeTab{cos_tab, sin_tab, max_pos}, scaling};
 }
 void rope_table_release(const float* cos_tab) {
     std::lock_guard<std::mutex> lk(rope_tab_mutex());
@@ -202,8 +219,10 @@ void rope_table_release(const float* cos_tab) {
 }
 RopeTab rope_table_for(const RopeScaling& scaling) {
     if (!rope_table_requested(std::getenv("STRATA_ROPE_TABLE"))) return {};
+    const int d = mrope_dev();
+    if (d < 0) return {};
     std::lock_guard<std::mutex> lk(rope_tab_mutex());
-    const RopeReg& r = rope_tab[mrope_dev()];
+    const RopeReg& r = rope_tab[d];
     return r.tab.cos != nullptr && same_scaling(r.scaling, scaling) ? r.tab : RopeTab{};
 }
 void native_rope_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
@@ -225,30 +244,38 @@ bool native_norm_rope_usable(int head_dim, int n_rot) {
 
 void native_rope_apply(const float* x, float* out, int rows, int head_dim,
                        int n_rot, const RopeScaling& scaling, const int* positions, void* stream) {
-    if (!x || !out || !positions || !stream || rows < 1 || rows > 65535 ||
-        (head_dim != 128 && head_dim != 256) || n_rot != 64 || rope_scaling_invalid(scaling) != nullptr ||
+    if (!x || !out || !positions || !stream || rows < 1 ||
+        !native_text_rope_shape(head_dim, n_rot) || rope_scaling_invalid(scaling) != nullptr ||
         reinterpret_cast<std::uintptr_t>(x) % 4 || reinterpret_cast<std::uintptr_t>(out) % 4 ||
         reinterpret_cast<std::uintptr_t>(positions) % 4)
-        throw std::invalid_argument("native RoPE requires aligned F32 rows, width 128/256, rotation 64, valid base/scaling and explicit stream");
+        throw std::invalid_argument("native RoPE requires aligned F32 rows, positive even width/rotation, valid base/scaling and explicit stream");
     const std::size_t bytes = std::size_t(rows) * std::size_t(head_dim) * sizeof(float);
     const std::size_t pos_bytes = std::size_t(rows) * sizeof(int);
-    if ((x != out && overlaps(x, bytes, out, bytes)) ||
+    if (!valid_span(x, bytes) || !valid_span(out, bytes) || !valid_span(positions, pos_bytes) ||
+        (x != out && overlaps(x, bytes, out, bytes)) ||
         overlaps(positions, pos_bytes, out, bytes) || overlaps(positions, pos_bytes, x, bytes))
         throw std::invalid_argument("native RoPE buffers partially overlap");
     const auto ctx = make_rope_ctx(scaling, n_rot, stream);
     const unsigned threads = (x == out && n_rot == 64 && native_norm_rope_usable(head_dim, n_rot)) ? 32u : 128u;
-    const dim3 grid(threads == 32u ? 1u : unsigned((head_dim / 2 + 127) / 128), unsigned(rows));
-    STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, apply, grid, threads, ctx.st, x, out, rows, head_dim, n_rot, ctx.theta_scale,
-        ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
-        positions, ctx.mtab, ctx.rt);
-    check_cuda_launch();
+    const unsigned blocks = threads == 32u ? 1u : unsigned((head_dim / 2 + 127) / 128);
+    for (int offset = 0; offset < rows;) {
+        const int chunk = rope_row_chunk(rows - offset);
+        const dim3 grid(blocks, unsigned(chunk));
+        const std::size_t start = std::size_t(offset) * head_dim;
+        STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, apply, grid, threads, ctx.st,
+            x + start, out + start, chunk, head_dim, n_rot, ctx.theta_scale,
+            ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
+            positions + offset, ctx.mtab, ctx.rt);
+        check_cuda_launch();
+        offset += chunk;
+    }
 }
 
 void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma, float* out,
                               int rows, int head_dim, int n_rot, float epsilon,
                               const RopeScaling& scaling, const int* positions, void* stream,
                               RopePositionLayout layout) {
-    if (!x || !gamma || !out || !positions || !stream || !layout.valid(rows) || rows > 65535 ||
+    if (!x || !gamma || !out || !positions || !stream || !layout.valid(rows) ||
         (head_dim != 128 && head_dim != 256) || in_stride < head_dim || n_rot != 64 ||
         !std::isfinite(epsilon) || epsilon < 0.0f || rope_scaling_invalid(scaling) != nullptr ||
         reinterpret_cast<std::uintptr_t>(x) % 4 || reinterpret_cast<std::uintptr_t>(gamma) % 4 ||
@@ -257,8 +284,7 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
     const std::size_t x_bytes = (std::size_t(rows - 1) * std::size_t(in_stride) + std::size_t(head_dim)) * sizeof(float);
     const std::size_t out_bytes = std::size_t(rows) * std::size_t(head_dim) * sizeof(float);
     const std::size_t gamma_bytes = std::size_t(head_dim) * sizeof(float);
-    const int n_tok = layout.heads ? (rows / layout.heads) : 1;
-    const std::size_t pos_bytes = (n_tok > 1 ? (std::size_t(n_tok - 1) * std::size_t(layout.pitch) + 1) : 1) * sizeof(int);
+    const std::size_t pos_bytes = layout.position_count(rows) * sizeof(int);
     if (reinterpret_cast<std::uintptr_t>(x) > std::numeric_limits<std::uintptr_t>::max() - x_bytes ||
         reinterpret_cast<std::uintptr_t>(out) > std::numeric_limits<std::uintptr_t>::max() - out_bytes ||
         reinterpret_cast<std::uintptr_t>(gamma) > std::numeric_limits<std::uintptr_t>::max() - gamma_bytes ||
@@ -269,32 +295,41 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
     const auto ctx = make_rope_ctx(scaling, n_rot, stream);
     // X covers one token's heads. Dense windows keep a single grid row.
     const int width = layout.heads ? layout.heads : rows;
-    const dim3 grid(width, rows / width);
-    if (head_dim == 128) {
-        if (ctx.rt.cos != nullptr) {
-            norm_rope_kernel<true, 128><<<grid, 128, 0, ctx.st>>>(
-                x, in_stride, gamma, out, head_dim, n_rot, epsilon, ctx.theta_scale,
-                ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
-                positions, ctx.mtab, ctx.rt, layout.pitch);
+    const int tokens = rows / width;
+    for (int offset = 0; offset < tokens;) {
+        const int chunk = rope_row_chunk(tokens - offset);
+        const dim3 grid(width, chunk);
+        const std::size_t row = std::size_t(offset) * width;
+        const float* xb = x + row * in_stride;
+        float* ob = out + row * head_dim;
+        const int* pb = positions + std::size_t(offset) * layout.pitch;
+        if (head_dim == 128) {
+            if (ctx.rt.cos != nullptr) {
+                norm_rope_kernel<true, 128><<<grid, 128, 0, ctx.st>>>(
+                    xb, in_stride, gamma, ob, head_dim, n_rot, epsilon, ctx.theta_scale,
+                    ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
+                    pb, ctx.mtab, ctx.rt, layout.pitch);
+            } else {
+                norm_rope_kernel<false, 128><<<grid, 128, 0, ctx.st>>>(
+                    xb, in_stride, gamma, ob, head_dim, n_rot, epsilon, ctx.theta_scale,
+                    ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
+                    pb, ctx.mtab, ctx.rt, layout.pitch);
+            }
         } else {
-            norm_rope_kernel<false, 128><<<grid, 128, 0, ctx.st>>>(
-                x, in_stride, gamma, out, head_dim, n_rot, epsilon, ctx.theta_scale,
-                ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
-                positions, ctx.mtab, ctx.rt, layout.pitch);
+            if (ctx.rt.cos != nullptr) {
+                norm_rope_kernel<true, 256><<<grid, 256, 0, ctx.st>>>(
+                    xb, in_stride, gamma, ob, head_dim, n_rot, epsilon, ctx.theta_scale,
+                    ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
+                    pb, ctx.mtab, ctx.rt, layout.pitch);
+            } else {
+                norm_rope_kernel<false, 256><<<grid, 256, 0, ctx.st>>>(
+                    xb, in_stride, gamma, ob, head_dim, n_rot, epsilon, ctx.theta_scale,
+                    ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
+                    pb, ctx.mtab, ctx.rt, layout.pitch);
+            }
         }
-    } else {
-        if (ctx.rt.cos != nullptr) {
-            norm_rope_kernel<true, 256><<<grid, 256, 0, ctx.st>>>(
-                x, in_stride, gamma, out, head_dim, n_rot, epsilon, ctx.theta_scale,
-                ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
-                positions, ctx.mtab, ctx.rt, layout.pitch);
-        } else {
-            norm_rope_kernel<false, 256><<<grid, 256, 0, ctx.st>>>(
-                x, in_stride, gamma, out, head_dim, n_rot, epsilon, ctx.theta_scale,
-                ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
-                positions, ctx.mtab, ctx.rt, layout.pitch);
-        }
+        check_cuda_launch();
+        offset += chunk;
     }
-    check_cuda_launch();
 }
 } // namespace strata::kernels

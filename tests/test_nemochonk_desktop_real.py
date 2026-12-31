@@ -109,6 +109,23 @@ class DesktopLaunch(unittest.TestCase):
                         ("--batch-size","512"),("--ubatch-size","64")):
             self.assertEqual(args[args.index(opt)+1],val)
 
+    def test_per_role_cache_and_explicit_generic_backend_options(self):
+        result=self.launch(None,"--plan","--alias","family/new-model","--kv-type","q8_0",
+                           "--kv-type-v","future_v2","--threads-batch","12","--flash-attn","on","--mlock")
+        self.assertEqual(result.returncode,0,result.stderr)
+        argv=json.loads(result.stdout)["argv"]
+        for flag,val in (("--alias","family/new-model"),("--cache-type-k","q8_0"),
+                         ("--cache-type-v","future_v2"),("--threads-batch","12"),("--flash-attn","on")):
+            self.assertEqual(argv[argv.index(flag)+1],val)
+        self.assertIn("--mlock",argv)
+        one=self.launch(None,"--plan","--kv-type-k","future_k")
+        self.assertEqual(one.returncode,0,one.stderr)
+        argv=json.loads(one.stdout)["argv"]
+        self.assertIn("--cache-type-k",argv)
+        self.assertNotIn("--cache-type-v",argv)
+        self.assertNotIn("--flash-attn",argv)
+        self.assertNotIn("--mlock",argv)
+
     def test_plan_accepts_new_architecture_and_cache_geometry_without_loading(self):
         p = self.launch(None, "--plan", "--ctx", "2097152", "--gpu-layers", "2048",
                         "--kv-type", "future_wire_v2", "--prefill-batch", "4096",

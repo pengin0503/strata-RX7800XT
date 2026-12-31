@@ -40,7 +40,7 @@ public:
                std::string& err);
     bool owns(int64_t index) const { return index >= 0 && (size_t) index < owned_.size() && owned_[(size_t) index] != 0; }
     /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
-    bool holds(int64_t layer, int32_t expert) const { return cache_.slot_of(layer, expert) >= 0; }
+    bool holds(int64_t layer, int32_t expert) const { return cache_.peek_slot(layer, expert) >= 0; }
     bool optimized_decode() const { return remote_opt_ != nullptr; }
     bool finish(float* out, std::string& err);
     int64_t resident() const { return cache_.resident(); }
@@ -145,7 +145,8 @@ public:
     }
     int64_t reads() const override { return fallback_.reads(); }
     bool pinned(int64_t layer, int64_t expert) const override {
-        return from_helper(layer, expert) ? false : fallback_.pinned(layer, expert);
+        // If the fallback is pinned, from_helper necessarily returns false.
+        return fallback_.pinned(layer,expert);
     }
     void begin_layer(int64_t layer, const int32_t* ids, int64_t k) override {
         fallback_.begin_layer(layer, ids, k);

@@ -24,6 +24,9 @@
 #include "strata/core/cuda_dflash2_packet.hpp"
 #include "strata/core/cuda_dflash2_index.hpp"
 #include "kfd_sdma_pipeline.hpp"
+#include "kfd_chat_park.hpp"
+#include "kfd_swa_checkpoint.hpp"
+#include "kfd_http_server.hpp"
 #include "pm4_ib_engine.hpp"
 #include "sdma_v6_engine.hpp"
 #include "vram_allocator.hpp"
@@ -2592,7 +2595,42 @@ static void test_rotg4_tree_pair_plan() {
     KFD_CHECK(!rotg4_tree_pair_plan(true,32,2,128,16,0x1001,0x2000,0x3000));
     KFD_CHECK(!rotg4_tree_pair_plan(true,32,2,128,16,0x1000,0x2002,0x3000));
 }
+static void test_coalesced_kv_dma() {
+    ChatParkPlan p;
+    p.count=3;p.bytes=64;
+    p.spans[0]={0x1000,16};p.spans[1]={0x1010,16};p.spans[2]={0x2000,32};
+    const auto baseline=p.packets(0x3000,64,false,0x4000,1,false);
+    const auto combined=p.packets(0x3000,64,false,0x4000,1,true);
+    const auto restored=p.packets(0x3000,64,true,0x4000,1,true);
+    KFD_CHECK(baseline&&combined&&restored);
+    KFD_CHECK(baseline->count==25&&combined->count==18&&restored->count==18);
+    KFD_CHECK(combined->words[1]==31&&combined->words[3]==0x1000&&combined->words[5]==0x3000);
+    KFD_CHECK(restored->words[1]==31&&restored->words[3]==0x3000&&restored->words[5]==0x1000);
+    const auto zeros=p.clear_packets(0x4000,2,true,true);
+    KFD_CHECK(zeros&&zeros->count==14&&zeros->bytes_cleared==64);
+    KFD_CHECK(zeros->words[1]==0x1000&&zeros->words[4]==31);
+    p.bytes=63;
+    KFD_CHECK(!p.packets(0x3000,64,false,0x4000,1,true));
+    SwaCheckpointPlan ckpt;
+    ckpt.count=3;ckpt.bytes=64;
+    ckpt.spans[0]={0x1000,0x3000,16};
+    ckpt.spans[1]={0x1010,0x3010,16};
+    ckpt.spans[2]={0x1020,0x4000,32};
+    const auto merged=ckpt.packets(0x5000,1,false,true);
+    KFD_CHECK(merged&&merged->count==18&&merged->words[1]==31);
+    ckpt.bytes=63;KFD_CHECK(!ckpt.packets(0x5000,1,false,true));
+    http_serve::KfdServeStatus status{};
+    status.gpu2_completed_steps=2;status.gpu2_completed_nv_h2d_bytes=123456789;
+    status.gpu2_completed_nv_d2h_bytes=321;status.gpu2_omitted_tail_layers=4;
+    status.gpu2_omitted_relay_bytes=99;
+    const auto json=status.to_json();
+    KFD_CHECK(json.find("\"completed_steps\":2")!=std::string::npos);
+    KFD_CHECK(json.find("\"completed_nv_h2d_bytes\":123456789")!=std::string::npos);
+    KFD_CHECK(json.find("\"omitted_relay_bytes\":99")!=std::string::npos);
+}
+
 int main() {
+    test_coalesced_kv_dma();
     test_rotg4_tree_pair_plan();
     test_rotg4_prepared_query();
     test_static_kernargs();

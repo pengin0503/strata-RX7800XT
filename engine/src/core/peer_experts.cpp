@@ -2,6 +2,7 @@
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/expert_transport_plan.hpp"
 #include "strata/core/expert_helper_fill.hpp"
+#include "strata/core/expert_helper_plan.hpp"
 #include "strata/core/device_error_exit.hpp"
 #include "strata/core/peer_coverage.hpp"
 
@@ -41,7 +42,7 @@ bool peer_portable() { return g_peer_portable; }
 namespace {
 
 constexpr int64_t H = strata::kernels::cpu::H;
-constexpr int64_t CAP = strata::kernels::kWindowMaxT * 10;   // entries per layer: a window's rows x top-10
+constexpr int64_t CAP = strata::kernels::kWindowMaxT * std::max<int64_t>(1,strata::core::kCompiledGeometry.n_expert_used);   // compiled routing geometry
 
 struct Meta {                           // one block, uploaded with one copy per layer
     unsigned long long ptr[CAP];
@@ -334,19 +335,21 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     int64_t ff = strata::kernels::cpu::FF;
     if (lay.native)
         for (const auto& f : lay.fmt) ff = std::max<int64_t>(ff, f.n_ff);
-    const size_t scratch = std::max<size_t>((size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, H, ff),
-                                            strata::kernels::native_expert_scratch_bytes(CAP, ff));
+    // Only the native grouped kernel is dispatched by this helper.
+    const size_t scratch=strata::kernels::native_expert_scratch_bytes(CAP,ff);
+    const size_t token_input_bytes=size_t(strata::kernels::kWindowMaxT)*H*sizeof(float);
+    const size_t token_q8_bytes=size_t(strata::kernels::kWindowMaxT)*(H/32)*36;
     const bool alloc_ok =
         ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err) &&
         ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "refill stream", err) &&
         ck(cudaEventCreateWithFlags(&refill_ev_, cudaEventDisableTiming), "event", err) &&
-        ck(cudaHostAlloc((void**) &h_x_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err) &&
+        ck(cudaHostAlloc((void**) &h_x_, token_input_bytes, cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err) &&
         ck(cudaHostAlloc((void**) &h_out_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err) &&
         ck(cudaHostAlloc(&h_meta_, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
-        ck(cudaMalloc((void**) &d_x_, (size_t) CAP * H * sizeof(float)), "input", err) &&
+        ck(cudaMalloc((void**) &d_x_, token_input_bytes), "input", err) &&
         ck(cudaMalloc((void**) &d_out_, (size_t) CAP * H * sizeof(float)), "result", err) &&
         ck(cudaMalloc(&d_meta_, sizeof(Meta)), "plan", err) &&
-        ck(cudaMalloc((void**) &d_q8_, (size_t) CAP * (H / 32) * 36), "activations", err) &&
+        ck(cudaMalloc((void**) &d_q8_, token_q8_bytes), "activations", err) &&
         ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
     if (!alloc_ok) { close(); return false; }
     if (strata::kernels::cpu::hadamard_spec().any()) {   // APR: this device's copies of the sign vectors
@@ -359,27 +362,11 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     if (!ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo", err)) { close(); return false; }
     const uint64_t reserve = (uint64_t) std::max(reserve_mib, 128) << 20;
     const uint64_t budget = free_b > reserve ? free_b - reserve : 0;
-    std::vector<std::pair<int32_t, int32_t>> pick;
-    std::vector<int64_t> sizes;
-    const size_t est_slots = max_slots > 0 ? std::min<size_t>((size_t) max_slots, ranked.size()) : ranked.size();
-    pick.reserve(est_slots);
-    sizes.reserve(est_slots);
-    std::vector<uint8_t> picked(res_.size(), 0);
-    uint64_t used = 0;
-    for (const auto& pr : ranked) {
-        if (pr.first < 0 || pr.first >= n_layers || pr.second < 0 || pr.second >= n_expert) continue;
-        const size_t idx = (size_t) pr.first * (size_t) n_expert + (size_t) pr.second;
-        if (picked[idx] || primary.slot_of(pr.first, pr.second) >= 0) continue;
-        const uint64_t b = lay.blob_bytes(pr.first);
-        if (lay.native && b > (std::numeric_limits<uint64_t>::max)() - 255ull) break;
-        const uint64_t b256 = lay.native ? ((b + 255ull) & ~255ull) : lay.max_blob;
-        if (b256 > budget || used > budget - b256) continue;
-        if (max_slots > 0 && (int64_t) pick.size() >= max_slots) break;
-        picked[idx] = 1;
-        used += b256;
-        pick.push_back(pr);
-        sizes.push_back((int64_t) b);
-    }
+    auto selected=select_helper_experts(ranked,n_layers,n_expert,max_slots,budget,true,lay.native,
+        lay.max_blob,nullptr,[&](int32_t l,int32_t e){return primary.peek_slot(l,e)>=0;},
+        [&](int32_t l){return lay.blob_bytes(l);});
+    auto& pick=selected.experts;
+    auto& sizes=selected.native_sizes;
     if (pick.empty()) { err = "peer experts: no room or no expert left for the peer"; close(); return false; }
     const bool opened = lay.native ? cache_.open_sized(sizes, n_layers, n_expert, err)
                                    : cache_.open((int64_t) pick.size(), n_layers, n_expert, (int64_t) lay.max_blob, err);
@@ -437,7 +424,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     launched_direct_ = false;
     row_of_.clear();
     if (device_ < 0) { err = "peer experts: not open"; return false; }
-    if (layer < 0 || layer >= n_layers_ || n_tok < 0 || k < 0 || (k > 0 && n_tok > CAP / k)) {
+    if (layer < 0 || layer >= n_layers_ || n_tok < 0 || n_tok > strata::kernels::kWindowMaxT || k < 0 || (k > 0 && n_tok > CAP / k)) {
         err = "peer experts: invalid launch dimensions";
         return false;
     }
@@ -517,7 +504,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     int64_t input_rows = n_tok;
     const float* input = direct ? x : h_x_;
     if (compact) {
-        int32_t remap[CAP], used[CAP];
+        int32_t remap[strata::kernels::kWindowMaxT], used[strata::kernels::kWindowMaxT];
         input_rows = (int64_t) compact_expert_token_rows(m.tok, rows, n_tok, remap, used);
         if (input_rows <= 0) { err = "peer experts: invalid compact token plan"; return false; }
         if (input_rows < n_tok) {

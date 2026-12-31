@@ -120,3 +120,33 @@ class ValidatedDirectoryReuse(unittest.TestCase):
             os.mkfifo(p)
             self.assertIsNone(gp.model_metadata_hints(p))
             self.assertIsNone(gp.general_name(p))
+
+
+class OrderedHints(unittest.TestCase):
+    def test_late_architecture_and_geometry_select_correct_namespace_and_reuse_cache(self):
+        def text(raw):
+            b=raw.encode("utf8")
+            return struct.pack("<Q",len(b))+b
+        def kv(key,kind,value):
+            return text(key)+struct.pack("<I",kind)+value
+        entries=[kv("dummy"+str(i),4,struct.pack("<I",i)) for i in range(70)]
+        entries += [
+            kv("tokenizer.ggml.tokens",9,packed([b"a",b"b"])),
+            kv("vision.block_count",4,struct.pack("<I",99)),
+            kv("future_nano.block_count",10,struct.pack("<Q",40)),
+            kv("general.architecture",8,text("future_nano")),
+            kv("future_nano.embedding_length",4,struct.pack("<I",4096)),
+            kv("vision.embedding_length",4,struct.pack("<I",768)),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"model.gguf"
+            p.write_bytes(struct.pack("<4sIQQ",b"GGUF",3,0,len(entries))+b"".join(entries))
+            self.assertEqual(gp.model_metadata_hints(p,architecture_only=True)["arch"],"future_nano")
+            expected={"arch":"future_nano","layers":40,"hidden":4096,"vocab":2}
+            result=gp.model_metadata_hints(p)
+            self.assertEqual(result,expected)
+            result["layers"]=1
+            with mock.patch.object(gp._Reader,"take",side_effect=AssertionError("redundant header read")):
+                self.assertEqual(gp.model_metadata_hints(p),expected)
+            p.write_bytes(p.read_bytes().replace(b"future_nano",b"future_xxxx"))
+            self.assertEqual(gp.model_metadata_hints(p)["arch"],"future_xxxx")

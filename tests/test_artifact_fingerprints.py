@@ -151,6 +151,51 @@ for action in (lambda: fingerprint(Path(sys.argv[1]),cache_path=None),
             self.assertFalse(three.cache_hit)
             self.assertEqual(one.sha256, three.sha256)
 
+    def test_many_artifacts_one_connection_and_preflight_all(self):
+        import artifact_fingerprint as af
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);cache=root/"cache"
+            paths=[root/f"module-{i}.hsaco" for i in range(16)]
+            for i,p in enumerate(paths):p.write_bytes(bytes([i])*17)
+            with patch.object(af,"_connection",wraps=af._connection) as conn:
+                first=af.fingerprint_many(paths,cache_path=cache)
+                self.assertEqual(conn.call_count,1)
+            self.assertEqual([x.sha256 for x in first],
+                             [hashlib.sha256(p.read_bytes()).hexdigest() for p in paths])
+            with patch.object(af,"_connection",wraps=af._connection) as conn, \
+                 patch.object(af,"_hash_stream",side_effect=AssertionError("unnecessary read")):
+                warm=af.fingerprint_many(paths,cache_path=cache)
+                self.assertEqual(conn.call_count,1)
+            self.assertTrue(all(f.cache_hit for f in warm))
+            with patch.object(af,"_hash_stream",side_effect=AssertionError("preflight too late")),self.assertRaises(OSError):
+                af.fingerprint_many([*paths,root/"missing"],cache_path=None)
+
+    def test_many_rejects_earlier_artifact_replaced_during_later_hash(self):
+        import artifact_fingerprint as af
+        with tempfile.TemporaryDirectory() as d:
+            a,b=Path(d)/"a",Path(d)/"b";a.write_bytes(b"A");b.write_bytes(b"B")
+            real=af._hash_stream
+            def mutate(fd):
+                r=real(fd)
+                if os.fstat(fd.fileno()).st_ino==b.stat().st_ino:
+                    a.write_bytes(b"changed")
+                return r
+            with patch.object(af,"_hash_stream",side_effect=mutate),self.assertRaises(OSError):
+                af.fingerprint_many([a,b],cache_path=None)
+
+    def test_public_writable_digest_db_cannot_supply_forged_hash(self):
+        import artifact_fingerprint as af
+        with tempfile.TemporaryDirectory() as d:
+            f,db=Path(d)/"weights",Path(d)/"cache";f.write_bytes(b"truth")
+            key=":".join(map(str,af.stat_identity(f.stat())))
+            with sqlite3.connect(db) as conn:
+                conn.execute("CREATE TABLE hashes (stamp TEXT, full TEXT, head TEXT)")
+                conn.execute("INSERT INTO hashes VALUES (?,?,?)",(key,"f"*64,"f"*64))
+            db.chmod(0o666)
+            result=af.fingerprint(f,cache_path=db)
+            self.assertFalse(result.cache_hit)
+            self.assertEqual(result.sha256,hashlib.sha256(b"truth").hexdigest())
+
     def test_replacement_during_hash_is_rejected_not_cached(self):
         import artifact_fingerprint as af
         with tempfile.TemporaryDirectory() as d:

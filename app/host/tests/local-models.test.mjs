@@ -39,8 +39,10 @@ test('bounded reader gets real metadata and rejects fake extensions, partial ten
  ggufFixture(file,{version:1});assert.throws(()=>readGGUF(file),/version/);
  ggufFixture(file,{extra:[['general.name',8,'duplicate']]});assert.throws(()=>readGGUF(file),/duplicate/);
  ggufFixture(file,{tensorCount:0});assert.throws(()=>inspectLocalModel(file),/missing tensors/);
- ggufFixture(file,{context:512});assert.throws(()=>inspectLocalModel(file),/context_length/);
- const mmproj=join(root,'mmproj-model-f16.gguf');ggufFixture(mmproj);assert.throws(()=>inspectLocalModel(mmproj),/mmproj/);
+ ggufFixture(file,{context:512});assert.equal(inspectLocalModel(file).variant.contextMax,512);
+ ggufFixture(file,{context:2097152});assert.equal(inspectLocalModel(file).variant.contextMax,2097152);
+ const mmproj=join(root,'mmproj-model-f16.gguf');ggufFixture(mmproj,{arch:'clip'});assert.throws(()=>inspectLocalModel(mmproj),/mmproj/);
+ const full=join(root,'mmproj-named-full-mtp.gguf');ggufFixture(full);assert.equal(inspectLocalModel(full).variant.local.architecture,'qwen3next');
  const adapter=join(root,'lora.gguf');writeRawGGUF(adapter,{entries:[['general.architecture',8,'llama'],['general.type',8,'adapter']],tensors:[{dims:[16],type:0,offset:0}]});assert.throws(()=>inspectLocalModel(adapter),/adapter/);
  const oversized=Buffer.alloc(24);oversized.write('GGUF');oversized.writeUInt32LE(3,4);oversized.writeBigUInt64LE(2n**63n,8);writeFileSync(file,oversized);assert.throws(()=>readGGUF(file),/unsupported integer/);
 });

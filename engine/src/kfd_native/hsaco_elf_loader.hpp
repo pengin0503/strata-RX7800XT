@@ -334,7 +334,10 @@ Result<LoadedHsaco> load_hsaco_pt_load(std::span<const uint8_t> elf_bytes, GpuAl
         return make_error(KfdErrc::MmapFailed, 0, "KFD executable allocation failed or misaligned");
     }
 
-    if (!memory_pre_zeroed) std::memset(host_ptr, 0, alloc_size);
+    // PT_LOAD memory ranges were sorted and proved disjoint. If the
+    // allocator did not initialize VRAM, zero only leading/intersegment
+    // gaps, BSS and the trailing prefetch pad. File-backed bytes are copied once.
+    uint64_t initialized_to=0;
     for (const auto& ph : loads) {
         if (ph.p_offset > elf_bytes.size() || ph.p_filesz > elf_bytes.size() - ph.p_offset) {
             return make_error(KfdErrc::ElfInvalid, 0, "PT_LOAD segment exceeds ELF buffer");
@@ -346,8 +349,13 @@ Result<LoadedHsaco> load_hsaco_pt_load(std::span<const uint8_t> elf_bytes, GpuAl
         if (dst_off > alloc_size || ph.p_filesz > alloc_size - dst_off) {
             return make_error(KfdErrc::ElfInvalid, 0, "PT_LOAD destination exceeds image");
         }
+        if (!memory_pre_zeroed && dst_off>initialized_to)
+            std::memset(host_ptr+initialized_to,0,dst_off-initialized_to);
         std::memcpy(host_ptr + dst_off, elf_bytes.data() + ph.p_offset, ph.p_filesz);
+        initialized_to=dst_off+ph.p_filesz;
     }
+    if(!memory_pre_zeroed&&alloc_size>initialized_to)
+        std::memset(host_ptr+initialized_to,0,alloc_size-initialized_to);
 
     return LoadedHsaco{
         .gpu_base_va = gpu_va,
@@ -442,7 +450,7 @@ struct ResolvedKernel {
 inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
     std::span<const uint8_t> elf_bytes,
     const LoadedHsaco& img,
-    bool apply_rsrc1_priv_wa = true) {
+    bool apply_rsrc1_priv_wa = true, bool collect_objects = true) {
     if (elf_bytes.size() < sizeof(Elf64_Ehdr)) {
         return make_error(KfdErrc::ElfInvalid, 0, "ELF64 header truncated");
     }
@@ -530,7 +538,7 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
                 if(!nul)return make_error(KfdErrc::ElfInvalid,0,"Unterminated symbol name");
                 const std::string_view name(raw_name, static_cast<size_t>(static_cast<const char*>(nul) - raw_name));
                 if (name.size() < 3 || name.substr(name.size() - 3) != ".kd") {
-                    if ((sym.st_info & 0xFu) == 1u /*STT_OBJECT*/ && img.contains(sym.st_value,std::max<uint64_t>(1,sym.st_size))) {
+                    if (collect_objects && (sym.st_info & 0xFu) == 1u /*STT_OBJECT*/ && img.contains(sym.st_value,std::max<uint64_t>(1,sym.st_size))) {
                         img.objects.emplace_back(std::string(name), img.load_bias + sym.st_value);
                     }
                     continue;
@@ -558,11 +566,9 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
                 }
                 AmdhsaKernelDescriptor kd{};
                 std::memcpy(&kd, img.host_ptr + kd_off, sizeof(kd));
-                // Note: 0-scratch gate is enforced per-dispatched kernel in HsacoRegistry::emit_kernel
-                // so a multi-kernel .hsaco containing unused legacy kernels can still load cleanly.
-                if (kd.group_segment_fixed_size > abi::kGfx1101LdsMaxBytes) {
-                    return make_error(KfdErrc::LdsExceeded, 0, "Kernel static LDS exceeds 64 KiB on gfx1101");
-                }
+                // Scratch and LDS resource limits belong to the selected
+                // dispatch, not every unused descriptor in a module. The
+                // registry verifies static+dynamic LDS before emitting PM4.
 
                 const uint64_t kd_va = img.load_bias + sym.st_value;
                 const int64_t rel=kd.kernel_code_entry_byte_offset;

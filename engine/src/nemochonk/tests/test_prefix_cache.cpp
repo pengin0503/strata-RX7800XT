@@ -459,6 +459,23 @@ void test_randomized_stress_invariants() {
   assert_invariants(cache);
 }
 
+void test_deep_prefix_single_owned_key_and_clear() {
+  PrefixCacheConfig cfg{};
+  cfg.page_size_tokens=64;
+  cfg.gdp_snapshot_stride_pages=kMaxPositionEmbeddings/64U;
+  cfg.max_vram_bytes=8ULL<<30U;
+  cfg.max_ram_bytes=1ULL<<30U;
+  auto tokens=make_tokens(kMaxPositionEmbeddings,123);
+  CoupledHybridPrefixCache cache(cfg);
+  auto ins=cache.insert_prefix(std::span<const TokenId>(tokens),42);
+  assert(ins.ok&&cache.stats().live_nodes==16384U);
+  assert_invariants(cache);
+  auto hit=cache.match_prefix(std::span<const TokenId>(tokens));
+  assert(hit.hit&&hit.matched_tokens==tokens.size()&&hit.gdp_state_checksum==42);
+  cache.clear();
+  assert(cache.stats().live_nodes==0&&cache.stats().total_used_bytes()==0);
+  assert_invariants(cache);
+}
 } // namespace
 
 int main() {
@@ -470,6 +487,7 @@ int main() {
   test_refcount_pinning_raii_lease_and_atomic_rejection();
   test_prompt_stability_linter();
   test_randomized_stress_invariants();
+  test_deep_prefix_single_owned_key_and_clear();
 
   std::cout << "All nemochonk prefix cache tests passed!\n";
   return 0;

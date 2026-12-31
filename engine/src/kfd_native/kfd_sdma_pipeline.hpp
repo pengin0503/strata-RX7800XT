@@ -304,6 +304,12 @@ inline void stage_copy_bytes_single(void* dst, const void* src, size_t bytes,
 #endif
 }
 
+[[nodiscard]] constexpr bool valid_strided_host_span(uint64_t rows,uint64_t row_bytes,uint64_t stride) noexcept {
+    constexpr uint64_t limit=uint64_t(PTRDIFF_MAX);
+    return rows&&row_bytes&&stride>=row_bytes&&row_bytes<=limit&&
+        rows<=limit/row_bytes&&rows-1<=(limit-row_bytes)/stride;
+}
+
 // Copy `rows` contiguous destination rows from strided source rows. The
 // source round-trips through an active repack/direct-VRAM slice when the
 // destination is the packed AMD half of a row-strided GGUF matrix.
@@ -312,14 +318,36 @@ inline void stage_copy_rows_raw(void* dst, const void* src, size_t rows,
                                 bool stream_copy) noexcept {
     if (!rows || !row_bytes || dst == nullptr || src == nullptr ||
         src_stride < row_bytes) return;
+    if(!valid_strided_host_span(rows,row_bytes,src_stride))return;
     auto* out = static_cast<uint8_t*>(dst);
     const auto* in = static_cast<const uint8_t*>(src);
+    if (src_stride==row_bytes) {
+        stage_copy_bytes_single(out,in,rows*row_bytes,stream_copy);
+        return;
+    }
+    if (!stream_copy||row_bytes<256u) {
+        for(size_t r=0;r<rows;++r)std::memcpy(out+r*row_bytes,in+r*src_stride,row_bytes);
+        return;
+    }
+#if defined(STRATA_KFD_X86_TARGET_ATTRS)
+    // Hardware capability is invariant throughout a tensor's row slice.
+    // Choose the copy ISA once, rather than checking it for every row.
+    const auto backend=staging_stream_copy_backend();
+    if(backend==StreamCopyBackend::Avx512) {
+        for(size_t r=0;r<rows;++r)stream_copy_bytes_avx512(out+r*row_bytes,in+r*src_stride,row_bytes);
+        _mm_sfence();return;
+    }
+    if(backend==StreamCopyBackend::Avx2) {
+        for(size_t r=0;r<rows;++r)stream_copy_bytes_avx2(out+r*row_bytes,in+r*src_stride,row_bytes);
+        _mm_sfence();return;
+    }
+#endif
     for (size_t r = 0u; r < rows; ++r) {
         stage_copy_bytes_body(out + r * row_bytes, in + r * src_stride, row_bytes,
                               stream_copy, /*fence=*/false);
     }
 #if defined(__x86_64__) || defined(_M_X64)
-    if (stream_copy && row_bytes >= 256u) _mm_sfence();
+    _mm_sfence();
 #endif
 }
 
@@ -522,7 +550,7 @@ inline void stage_copy_bytes(void* dst, const void* src, size_t bytes,
     }
     std::array<size_t, kMaxStagingCopyThreads + 1u> bounds{};
     for (size_t i = 0u; i <= parts; ++i) {
-        bounds[i] = (i == parts) ? bytes : ((bytes * i / parts) & ~size_t{63u});
+        bounds[i] = (i == parts) ? bytes : (((bytes/parts)*i+(bytes%parts)*i/parts) & ~size_t{63u});
     }
     auto* out = static_cast<uint8_t*>(dst);
     const auto* in = static_cast<const uint8_t*>(src);
@@ -537,8 +565,7 @@ inline void stage_copy_bytes(void* dst, const void* src, size_t bytes,
 inline void stage_copy_rows(void* dst, const void* src, size_t rows, size_t row_bytes,
                             size_t src_stride, bool stream_copy,
                             uint32_t threads = 1u) noexcept {
-    if (!rows || !row_bytes || dst == nullptr || src == nullptr ||
-        src_stride < row_bytes) return;
+    if (dst==nullptr||src==nullptr||!valid_strided_host_span(rows,row_bytes,src_stride))return;
     auto* out = static_cast<uint8_t*>(dst);
     const auto* in = static_cast<const uint8_t*>(src);
     if (src_stride == row_bytes && rows <= (std::numeric_limits<size_t>::max() / row_bytes)) {
@@ -571,7 +598,7 @@ inline void stage_copy_rows(void* dst, const void* src, size_t rows, size_t row_
     }
     std::array<size_t, kMaxStagingCopyThreads + 1u> row_bounds{};
     for (size_t i = 0u; i <= parts; ++i) {
-        row_bounds[i] = (i == parts) ? rows : (rows * i / parts);
+        row_bounds[i] = (i == parts) ? rows : ((rows/parts)*i+(rows%parts)*i/parts);
     }
     pool.dispatch_rows(out, in, row_bounds, parts, row_bytes, src_stride, stream_copy);
 #else
@@ -586,7 +613,7 @@ inline void stage_copy_rows(void* dst, const void* src, size_t rows, size_t row_
     void* dst, const void* src, uint64_t bytes, bool stream_copy,
     uint32_t threads, bool publish = true) noexcept {
     if (bytes && (dst == nullptr || src == nullptr)) return false;
-    if (bytes > std::numeric_limits<size_t>::max()) return false;
+    if (bytes > uint64_t(PTRDIFF_MAX)) return false;
     if (!bytes) return true;
     stage_copy_bytes(dst, src, static_cast<size_t>(bytes), stream_copy, threads);
     if (publish) flush_cpu_vram_writes(dst);
@@ -600,9 +627,7 @@ inline void stage_copy_rows(void* dst, const void* src, size_t rows, size_t row_
     uint64_t src_stride, bool stream_copy, uint32_t threads,
     bool publish = true) noexcept {
     if (!rows || !row_bytes) return true;
-    if (dst == nullptr || src == nullptr || src_stride < row_bytes ||
-        rows > std::numeric_limits<size_t>::max() / row_bytes ||
-        rows > std::numeric_limits<size_t>::max() / src_stride) {
+    if (dst == nullptr || src == nullptr || !valid_strided_host_span(rows,row_bytes,src_stride)) {
         return false;
     }
     stage_copy_rows(dst, src, static_cast<size_t>(rows),
@@ -885,7 +910,7 @@ public:
                                      uint64_t max_gap = 0) {
         if (!bytes) return true;
         const auto cap = plan_.max_chunk_bytes();
-        if(!valid_||!cap||!valid_span(reinterpret_cast<uintptr_t>(src),bytes)||
+        if(!valid_||!cap||bytes>uint64_t(PTRDIFF_MAX)||!valid_span(reinterpret_cast<uintptr_t>(src),bytes)||
            !valid_span(dst_vram_va,bytes)||!drain_copyback())return false;
         if (pending_bytes_ && dst_vram_va != pending_dst_ + pending_bytes_) {
             const uint64_t pending_end = pending_dst_ + pending_bytes_;
@@ -907,8 +932,7 @@ public:
     [[nodiscard]] bool upload_rows(const void* src, uint64_t dst_vram_va, uint64_t rows,
                                    uint64_t row_bytes, uint64_t src_stride) {
         if (!rows || !row_bytes) return true;
-        if (!valid_ || !src || src_stride < row_bytes ||
-            rows > UINT64_MAX / row_bytes || rows > UINT64_MAX / src_stride) return false;
+        if (!valid_ || !src || !valid_strided_host_span(rows,row_bytes,src_stride)) return false;
         const uint64_t total=rows*row_bytes;
         if(!valid_span(reinterpret_cast<uintptr_t>(src),(rows-1)*src_stride+row_bytes)||
            !valid_span(dst_vram_va,total)||!drain_copyback())return false;
@@ -1070,6 +1094,7 @@ private:
         sdma6::CommandWriter w{pkt,kMaxPacketDwords,0u};
         w.copy_linear(src,dst,bytes);
         w.fence32(fence_gpu_va_,seq,sdma6::MTYPE_UC,/*sys=*/true,/*snp=*/true);
+        if(!w.valid())return false;
         if constexpr(std::is_void_v<std::invoke_result_t<SubmitFn&,const uint32_t*,uint32_t>>) {
             submit_fn_(pkt,w.count_dw);
             return true; // legacy host fixtures with synchronous void submit

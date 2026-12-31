@@ -41,6 +41,7 @@ interface GlimmerBaseModelAsset {
 interface SecondaryGpuInfo {
   available: boolean;
   name: string;
+  busId?: string;
   totalMib: number;
   freeMib: number | null;
 }
@@ -74,6 +75,9 @@ interface GlimmerLiveStatus {
   kv_global_q8: boolean;
   kv_global_fp16?: boolean;
   max_ctx: number;
+  requested_ctx?: number;
+  reported_ctx?: number;
+  context_evidence?: 'requested-only'|'server-reported';
   glob_kv_cap: number;
   vram_free_mib: number;
   vram_total_mib: number;
@@ -100,7 +104,8 @@ interface GlimmerStatusPayload {
   operation?: LocalOperation | null;
   cancelled?: boolean;
   logPath?: string;
-  activeConfig?: { modelPath: string; backend: string; preset?: string };
+  activeConfig?: { modelPath: string; backend: string; preset?: string;
+    placement?: { deviceInventory?: {id:string;name:string;freeMib:number;totalMib:number}[] } };
   chatSelection?: { connectionId: string; modelId: string };
   statusPending?: boolean;
   managedPid: number | null;
@@ -522,7 +527,13 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
       {st.live.backend === 'Swift' ? (
         <p className="xs muted">Swift · {st.live.max_ctx / 1024}K · {st.activeConfig?.preset === 'ja' ? 'DFlash-2 Agent Q4' : st.activeConfig?.preset === 'code' ? 'DFlash-2 Q8' : 'DFlash-2 オフ'}</p>
       ) : st.live.backend === 'llama-server' ? (
-        <p className="xs muted">{`llama-server · ${st.live.max_ctx.toLocaleString()} トークン${st.live.gpu_offload ? ` · ${st.live.gpu_offload.devices.join(' + ')} (${st.live.gpu_offload.offloaded}/${st.live.gpu_offload.total} 層)` : ''}`}</p>
+        <>
+          <p className="xs muted">{`llama-server · ${st.live.max_ctx.toLocaleString()} トークン${st.live.gpu_offload ? ` · ${st.live.gpu_offload.devices.join(' + ')} (${st.live.gpu_offload.offloaded}/${st.live.gpu_offload.total} 層)` : ''}`}</p>
+          {!!st.activeConfig?.placement?.deviceInventory?.length&&<p className="xs muted">起動前の空きVRAM：{st.activeConfig.placement.deviceInventory.map(d=>d.id+' '+(d.freeMib/1024).toFixed(1)+' / '+(d.totalMib/1024).toFixed(1)+' GiB').join(' · ')}</p>}
+          {st.live.context_evidence==='requested-only'&&<p className="xs muted">コンテキスト容量は設定値です。サーバーの実割当は未確認です。</p>}
+          {st.live.context_evidence==='server-reported'&&st.live.reported_ctx!==undefined&&st.live.requested_ctx!==undefined&&st.live.reported_ctx!==st.live.requested_ctx&&
+            <p className="xs muted" role={st.live.reported_ctx<st.live.requested_ctx?'status':undefined}>設定 {st.live.requested_ctx.toLocaleString()} · サーバー割当 {st.live.reported_ctx.toLocaleString()} トークン{st.live.reported_ctx<st.live.requested_ctx?'（設定より短い）':''}</p>}
+        </>
       ) : (
         <>
           {st.statusPending && <p className="xs muted">{tr('Refreshing · showing the previous reading')}</p>}
@@ -562,8 +573,8 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
           <small className="muted">この PC の llama-server で全層の GPU 配置を確認します。</small>
         </label><label className="input-field"><span>GPU 構成</span>
           <Select ariaLabel="llama-server GPU 構成" value={gpu2} onChange={v => setGpu2(v as Gpu2Mode)}
-            options={[{ value: 'auto', label: '自動 · 容量に応じて選ぶ' }, { value: 'off', label: 'RX 7800 XT 単体' }, { value: 'cuda', label: 'RX 7800 XT ＋ RTX 3060' }]}/>
-          <small className="muted">外部エンジンの対応が必要です。2枚の場合は層分割を使用します。</small>
+            options={[{ value: 'auto', label: '自動 · 容量に応じて選ぶ' }, { value: 'off', label: 'AMD 主GPU単体' }, { value: 'cuda', label: 'AMD ＋ CUDA' }]}/>
+          <small className="muted">外部エンジンの対応が必要です。2枚の場合は層分割を使用します。明示デバイス指定がない場合は RX 7800 XT / RTX 3060 を対象とします。</small>
         </label></> : <>
           {kfd && <div className="local-line">
             <strong className="small">Glimmer KFD · RX 7800 XT</strong>
@@ -580,7 +591,7 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
           </div>}
           {kfd && <label className="input-field"><span>GPU 構成</span>
             <Select ariaLabel="GPU 構成" value={gpu2} onChange={v => setGpu2(v as Gpu2Mode)}
-              options={[{ value: 'auto', label: st.secondaryGpu?.available ? '自動 · RX 7800 XT ＋ ' + st.secondaryGpu?.name : '自動' },
+              options={[{ value: 'auto', label: st.secondaryGpu?.available ? '自動 · RX 7800 XT ＋ ' + st.secondaryGpu?.name + (st.secondaryGpu.busId?' ('+st.secondaryGpu.busId+')':'') : '自動' },
                 { value: 'off', label: 'RX 7800 XT 単体' }, { value: 'cuda', label: '2 枚使用 · CUDA' }]}/>
           </label>}
           <label className="input-field"><span>コンテキスト長</span>

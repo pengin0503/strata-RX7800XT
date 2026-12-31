@@ -287,23 +287,24 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
 
-    // Four events PER LAYER rather than four reused ones: reusing them would need a synchronisation after
-    // every layer to read them before the next launch overwrote them, and a per-layer sync would report the
-    // serialised time rather than the graph's.
-    const int64_t n = g.n_layers;
-    if (n > (std::numeric_limits<int64_t>::max)() / 4) { err = "session_replay_stages: too many layers"; return false; }
-    EventGuard events((size_t) (n * 4));
+    // Three stage-end events/layer and one initial event. Adjacent
+    // layers share the same boundary; the old back-to-back stop/start
+    // records inserted a redundant timestamp on the GPU queue.
+    const int64_t n=g.n_layers;
+    if(n>((std::numeric_limits<int64_t>::max)()-1)/3 ||
+       uint64_t(n)>(SIZE_MAX-1)/3) { err="session_replay_stages: too many layers";return false; }
+    EventGuard events(size_t(n*3+1));
     if (!events.create_all()) { err = "session_replay_stages: event create"; return false; }
     auto& ev = events.ev;
 
+    if(cudaEventRecord(ev[0],cs)!=cudaSuccess){err="stages: event record";return false;}
     for (int64_t l = 0; l < n; ++l) {
-        if (cudaEventRecord(ev[(size_t) (l * 4 + 0)], cs) != cudaSuccess) { err = "stages: event record"; return false; }
         if (cudaGraphLaunch(gr.preA[l], cs) != cudaSuccess) { err = "stages: preA"; return false; }
-        if (cudaEventRecord(ev[(size_t) (l * 4 + 1)], cs) != cudaSuccess) { err = "stages: event record"; return false; }
+        if (cudaEventRecord(ev[(size_t) (l * 3 + 1)], cs) != cudaSuccess) { err = "stages: event record"; return false; }
         if (cudaGraphLaunch(gr.preB[l], cs) != cudaSuccess) { err = "stages: preB"; return false; }
-        if (cudaEventRecord(ev[(size_t) (l * 4 + 2)], cs) != cudaSuccess) { err = "stages: event record"; return false; }
+        if (cudaEventRecord(ev[(size_t) (l * 3 + 2)], cs) != cudaSuccess) { err = "stages: event record"; return false; }
         if (cudaGraphLaunch(gr.posts[l], cs) != cudaSuccess) { err = "stages: post"; return false; }
-        if (cudaEventRecord(ev[(size_t) (l * 4 + 3)], cs) != cudaSuccess) { err = "stages: event record"; return false; }
+        if (cudaEventRecord(ev[(size_t) (l * 3 + 3)], cs) != cudaSuccess) { err = "stages: event record"; return false; }
     }
     if (token_graph_sync_stream(cs) != cudaSuccess) { err = "stages: final sync"; return false; }
 
@@ -311,9 +312,9 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
     ms_ffn = 0; ms_post = 0;
     for (int64_t l = 0; l < n; ++l) {
         float a = 0, b = 0, c = 0;
-        if (cudaEventElapsedTime(&a, ev[(size_t) (l * 4 + 0)], ev[(size_t) (l * 4 + 1)]) != cudaSuccess ||
-            cudaEventElapsedTime(&b, ev[(size_t) (l * 4 + 1)], ev[(size_t) (l * 4 + 2)]) != cudaSuccess ||
-            cudaEventElapsedTime(&c, ev[(size_t) (l * 4 + 2)], ev[(size_t) (l * 4 + 3)]) != cudaSuccess) {
+        if (cudaEventElapsedTime(&a, ev[(size_t) (l * 3 + 0)], ev[(size_t) (l * 3 + 1)]) != cudaSuccess ||
+            cudaEventElapsedTime(&b, ev[(size_t) (l * 3 + 1)], ev[(size_t) (l * 3 + 2)]) != cudaSuccess ||
+            cudaEventElapsedTime(&c, ev[(size_t) (l * 3 + 2)], ev[(size_t) (l * 3 + 3)]) != cudaSuccess) {
             err = "session_replay_stages: event elapsed time failed";
             return false;
         }

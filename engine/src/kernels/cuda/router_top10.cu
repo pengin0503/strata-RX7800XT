@@ -63,6 +63,8 @@ struct RouterEnvConfig {
     bool hip_logit_first = false;
     bool hip_fast_exp = false;
     bool fuse_plan = false;
+    bool cuda_certified = false;
+    bool sentinel_mask = false;
 };
 
 inline int parse_router_env_int(const char* name) noexcept {
@@ -93,6 +95,10 @@ RouterEnvConfig load_router_env_config() noexcept {
         cfg.hip_fast_exp = std::strcmp(v, "1") == 0;
     if (const char* v = std::getenv("STRATA_FUSE_ROUTER_PLAN"))
         cfg.fuse_plan = std::strcmp(v, "1") == 0;
+    if (const char* v = std::getenv("STRATA_CUDA_ROUTER_CERTIFIED"))
+        cfg.cuda_certified = std::strcmp(v, "1") == 0;
+    if (const char* v = std::getenv("STRATA_ROUTER_SENTINEL_MASK"))
+        cfg.sentinel_mask = std::strcmp(v, "1") == 0;
     uint32_t expected = 0u;
     if (s_state.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel)) {
         s_cfg = cfg;
@@ -202,11 +208,12 @@ __device__ __forceinline__ void renormalize_row_safe(float* row_w, int k, int k_
 
 /// One BLOCK per token, so the reductions have somewhere to happen.  `n_tokens` is 1 in decode; the grid keeps
 /// the batch case working without a second code path.
+template <bool SENTINEL = false>
 __global__ void __launch_bounds__(RT_MAX_THREADS, 2)
 router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
                     int* __restrict__ ids, float* __restrict__ weights) {
     extern __shared__ __align__(16) unsigned char s_raw[];
-    const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
+    const size_t taken_bytes = SENTINEL ? 0u : ((size_t) n_expert + 15u) & ~(size_t) 15u;
     unsigned char* s_taken = s_raw;
     double* s_ex = (double*) (s_raw + taken_bytes);
     __shared__ __align__(16) float s_red[RT_MAX_THREADS / 32];
@@ -243,16 +250,21 @@ router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert
     float* s_p = (float*) (s_ex + n_expert);
     for (int e = tid; e < n_expert; e += nt) {
         s_p[e] = (float) (s_ex[e] * inv);
-        s_taken[e] = 0;
+        if constexpr (!SENTINEL) s_taken[e] = 0;
     }
 
     // k passes of deterministic block-wide argmax (ties broken by ascending expert index).
-    for (int i = 0; i < k; ++i) {
+    const int k_active = k < n_expert ? k : n_expert;
+    for (int i = 0; i < k_active; ++i) {
         float bv = -INFINITY;
         int bi = n_expert;
         for (int e = tid; e < n_expert; e += nt) {
-            if (s_taken[e]) continue;
             const float pe = s_p[e];
+            if constexpr (SENTINEL) {
+                if (pe == -INFINITY) continue;
+            } else {
+                if (s_taken[e]) continue;
+            }
             if (pe > bv || (pe == bv && e < bi)) { bv = pe; bi = e; }
         }
         float win_v = -INFINITY;
@@ -261,20 +273,22 @@ router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert
         if (tid == 0 && win_i < n_expert) {
             ids[(size_t) t * k + i] = win_i;
             weights[(size_t) t * k + i] = win_v;
-            s_taken[win_i] = 1;
+            if constexpr (SENTINEL) s_p[win_i] = -INFINITY;
+            else s_taken[win_i] = 1;
         }
-        if (i + 1 < k) STRATA_HIP_LDS_BARRIER();
+        if (i + 1 < k_active) STRATA_HIP_LDS_BARRIER();
     }
 
     // Renormalise with ggml's 2**-14 lower clamp (order preserved, NaN-safe).
     if (tid == 0) {
         float* row_w = weights + (size_t) t * k;
         double s = 0.0;
-        for (int i = 0; i < k; ++i) {
+        for (int i = k_active; i < k; ++i) ids[(size_t) t * k + i] = 0;
+        for (int i = 0; i < k_active; ++i) {
             const float wi = row_w[i];
             if (isfinite(wi)) s += (double) wi;
         }
-        renormalize_row_safe(row_w, k, k, s);
+        renormalize_row_safe(row_w, k, k_active, s);
     }
 }
 
@@ -893,7 +907,9 @@ router_top10_w32_256_resident_plan_kernel(const float* __restrict__ logits, int 
     }
 }
 
-// Bit-identical router without serial bottlenecks on Wave32 (gfx1101).
+#endif // HIP-only fused route/plan kernels
+
+// Bit-identical router without serial bottlenecks on Wave32 (gfx1101) or CUDA warps.
 // Uses a certified FP64 bracket for `inv = (float)(1.0 / sum)` (falling back to the serial sum on borderline or
 // non-finite rows), Wave32 register butterfly argmax on wave 0, and register-order renormalization.
 template <bool FORCE_SERIAL>
@@ -978,45 +994,30 @@ router_top10_fast_kernel(const float* __restrict__ logits, int n_tokens, int n_e
         if (lane == i) { my_w = bv; my_id = bi; }
         nsel = i + 1;
     }
-    if (nsel == k) {
-        double s = 0.0;
-        for (int i = 0; i < k; ++i) {
+    double s = 0.0;
+    for (int i = 0; i < nsel; ++i) {
 #if STRATA_ROUTER_DPP_W32
-            const float wi = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(my_w), i));
+        const float wi = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(my_w), i));
 #else
-            const float wi = __shfl_sync(kWarpFullMask, my_w, i);
+        const float wi = __shfl_sync(kWarpFullMask, my_w, i);
 #endif
-            if (isfinite(wi)) s += (double) wi;
-        }
-        const double sc = safe_renorm_denom(s);
-        if (lane < k) {
-            ids[(size_t) t * k + lane] = my_id;
-            weights[(size_t) t * k + lane] = isfinite(my_w) ? (float) ((double) my_w / sc) : 0.0f;
-        }
-    } else {
-        if (lane < nsel) { ids[(size_t) t * k + lane] = my_id; weights[(size_t) t * k + lane] = my_w; }
-        else if (lane < k) { ids[(size_t) t * k + lane] = 0; weights[(size_t) t * k + lane] = 0.0f; }
-        __threadfence();
-        if (lane == 0) {
-            float* row_w = weights + (size_t) t * k;
-            double s = 0.0;
-            for (int i = 0; i < k; ++i) {
-                const float wi = row_w[i];
-                if (isfinite(wi)) s += (double) wi;
-            }
-            renormalize_row_safe(row_w, k, k, s);
-        }
+        if (isfinite(wi)) s += (double) wi;
+    }
+    const double sc = safe_renorm_denom(s);
+    if (lane < k) {
+        ids[(size_t) t * k + lane] = lane < nsel ? my_id : 0;
+        weights[(size_t) t * k + lane] = lane < nsel && isfinite(my_w) ? (float) ((double) my_w / sc) : 0.0f;
     }
 }
-#endif
 
 // STRATA_MOE_DECOUPLED_K1 / STRATA_MOE_DECOUPLED_K2 (opt-in, default OFF):
 // Decoupled Reference-Set Renormalization (Chen & Yao, arXiv:2609.04575).
+template <bool SENTINEL = false>
 __global__ void __launch_bounds__(RT_MAX_THREADS, 2)
 router_decoupled_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
                         int k1, int k2, int* __restrict__ ids, float* __restrict__ weights) {
     extern __shared__ __align__(16) unsigned char s_raw[];
-    const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
+    const size_t taken_bytes = SENTINEL ? 0u : ((size_t) n_expert + 15u) & ~(size_t) 15u;
     unsigned char* s_taken = s_raw;
     double* s_ex = (double*) (s_raw + taken_bytes);
     __shared__ __align__(16) float s_red[RT_MAX_THREADS / 32];
@@ -1050,23 +1051,29 @@ router_decoupled_kernel(const float* __restrict__ logits, int n_tokens, int n_ex
     float* s_p = (float*) (s_ex + n_expert);
     for (int e = tid; e < n_expert; e += nt) {
         s_p[e] = (float) (s_ex[e] * inv);
-        s_taken[e] = 0;
+        if constexpr (!SENTINEL) s_taken[e] = 0;
     }
 
-    const int k_scan = (k2 > k ? k2 : k);
+    const int wanted = k2 > k ? k2 : k;
+    const int k_scan = wanted < n_expert ? wanted : n_expert;
     for (int i = 0; i < k_scan; ++i) {
         float bv = -INFINITY;
         int bi = n_expert;
         for (int e = tid; e < n_expert; e += nt) {
-            if (s_taken[e]) continue;
             const float pe = s_p[e];
+            if constexpr (SENTINEL) {
+                if (pe == -INFINITY) continue;
+            } else {
+                if (s_taken[e]) continue;
+            }
             if (pe > bv || (pe == bv && e < bi)) { bv = pe; bi = e; }
         }
         float win_v = -INFINITY;
         int win_i = n_expert;
         block_argmax(bv, bi, s_red, s_rid, tid, nt, n_expert, win_v, win_i);
         if (tid == 0 && win_i < n_expert) {
-            s_taken[win_i] = 1;
+            if constexpr (SENTINEL) s_p[win_i] = -INFINITY;
+            else s_taken[win_i] = 1;
             if (i < k) {
                 ids[(size_t) t * k + i] = win_i;
                 weights[(size_t) t * k + i] = (i < k1) ? win_v : 0.0f;
@@ -1077,7 +1084,9 @@ router_decoupled_kernel(const float* __restrict__ logits, int n_tokens, int n_ex
     }
 
     if (tid == 0) {
-        renormalize_row_safe(weights + (size_t) t * k, k, k1, s_ref_sum);
+        const int k_active = k1 < n_expert ? k1 : n_expert;
+        for (int i = n_expert; i < k; ++i) ids[(size_t) t * k + i] = 0;
+        renormalize_row_safe(weights + (size_t) t * k, k, k_active, s_ref_sum);
     }
 }
 
@@ -1086,8 +1095,8 @@ int router_threads(int n_expert) {
     return (threads + 31) & ~31;  // at least one full Wave32 for reductions
 }
 
-size_t router_smem_bytes(int n_expert) {
-    const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
+size_t router_smem_bytes(int n_expert, bool sentinel = false) {
+    const size_t taken_bytes = sentinel ? 0u : ((size_t) n_expert + 15u) & ~(size_t) 15u;
     return taken_bytes + (size_t) n_expert * sizeof(double) + (size_t) n_expert * sizeof(float);
 }
 
@@ -1161,7 +1170,7 @@ void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int*
             logits, n_tokens, n_expert, k, ids, weights);
         return;
     }
-    router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
+    router_top10_kernel<false><<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
         logits, n_tokens, n_expert, k, ids, weights);
 }
 #endif
@@ -1172,14 +1181,32 @@ bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k
                           void* stream, int variant) {
 #if defined(__HIPCC__)
     if (!logits || !ids || !weights) return false;
-    if (n_tokens <= 0 || n_expert <= 64 || n_expert > 512 || k <= 0 || k > 32) return false;
-    if (variant < 0 || variant > 2) return false;
-    launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, variant);
+    if (n_tokens <= 0 || n_expert <= 0 || n_expert > 512 || k <= 0 || k > 32 ||
+        variant < 0 || variant > 3 || ((variant == 1 || variant == 2) && n_expert <= 64)) return false;
+    if (variant == 3)
+        router_top10_kernel<true><<<(unsigned) n_tokens, router_threads(n_expert),
+            router_smem_bytes(n_expert, true), (cudaStream_t) stream>>>(logits, n_tokens, n_expert, k, ids, weights);
+    else
+        launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, variant);
     return cudaGetLastError() == cudaSuccess;
 #else
-    (void) logits; (void) n_tokens; (void) n_expert; (void) k; (void) ids; (void) weights; (void) stream;
-    (void) variant;
-    return false;
+    if (!logits || !ids || !weights || n_tokens <= 0 || n_expert <= 0 || n_expert > 512 ||
+        k <= 0 || k > 32 || variant < 0 || variant > 3) return false;
+    const int threads = router_threads(n_expert);
+    const size_t fast_smem = size_t(n_expert) * sizeof(double);
+    if (variant == 0)
+        router_top10_kernel<false><<<(unsigned) n_tokens, threads, router_smem_bytes(n_expert), (cudaStream_t) stream>>>(
+            logits, n_tokens, n_expert, k, ids, weights);
+    else if (variant == 1)
+        router_top10_fast_kernel<false><<<(unsigned) n_tokens, threads, fast_smem, (cudaStream_t) stream>>>(
+            logits, n_tokens, n_expert, k, ids, weights);
+    else if (variant == 2)
+        router_top10_fast_kernel<true><<<(unsigned) n_tokens, threads, fast_smem, (cudaStream_t) stream>>>(
+            logits, n_tokens, n_expert, k, ids, weights);
+    else
+        router_top10_kernel<true><<<(unsigned) n_tokens, threads, router_smem_bytes(n_expert, true), (cudaStream_t) stream>>>(
+            logits, n_tokens, n_expert, k, ids, weights);
+    return cudaGetLastError() == cudaSuccess;
 #endif
 }
 
@@ -1194,7 +1221,7 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
     // Opt-in Decoupled Reference-Set Renormalization (arXiv:2609.04575), strictly default OFF.
     const int dec_k1_env = env.dec_k1;
     const int dec_k2_env = env.dec_k2;
-    if ((dec_k1_env > 0 || dec_k2_env > 0) && k <= 64) {
+    if (dec_k1_env > 0 || dec_k2_env > 0) {
         if (n_expert > RT_MAX_THREADS * 64) {
             std::fprintf(stderr, "router_decoupled: n_expert %d is past the kernel's %d\n", n_expert,
                          RT_MAX_THREADS * 64);
@@ -1205,7 +1232,7 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         if (k2 < k1) k2 = k1;
         if (k2 > n_expert) k2 = n_expert;
         const int threads = router_threads(n_expert);
-        const size_t smem = router_smem_bytes(n_expert);
+        const size_t smem = router_smem_bytes(n_expert, env.sentinel_mask);
         constexpr size_t kMaxRouterDynSmem =
 #if defined(__HIPCC__)
             kGfx1101MaxLdsBytes - kRouterStaticLdsBytes;
@@ -1216,7 +1243,7 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
             std::fprintf(stderr, "router_decoupled: dynamic smem %zu exceeds limit %zu\n", smem, kMaxRouterDynSmem);
             std::exit(1);
         }
-        router_decoupled_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
+        (env.sentinel_mask ? router_decoupled_kernel<true> : router_decoupled_kernel<false>)<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
             logits, n_tokens, n_expert, k, k1, k2, ids, weights);
         check_launch("router_decoupled", stream);
         return;
@@ -1227,18 +1254,21 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         check_launch("router_top10", stream);
         return;
     }
-#endif
-    if (k > 64) {
-        std::fprintf(stderr, "router_top10: k %d exceeds the kernel's 64\n", k);
-        std::exit(1);
+#else
+    if (env.cuda_certified && n_expert <= 512 && k <= 32) {
+        router_top10_fast_kernel<false><<<(unsigned) n_tokens, router_threads(n_expert),
+            size_t(n_expert) * sizeof(double), (cudaStream_t) stream>>>(logits, n_tokens, n_expert, k, ids, weights);
+        check_launch("router_top10_cuda_certified", stream);
+        return;
     }
+#endif
     if (n_expert > RT_MAX_THREADS * 64) {
         std::fprintf(stderr, "router_top10: n_expert %d is past the kernel's %d\n", n_expert,
                      RT_MAX_THREADS * 64);
         std::exit(1);
     }
     const int threads = router_threads(n_expert);
-    const size_t smem = router_smem_bytes(n_expert);
+    const size_t smem = router_smem_bytes(n_expert, env.sentinel_mask);
     constexpr size_t kMaxRouterDynSmem =
 #if defined(__HIPCC__)
         kGfx1101MaxLdsBytes - kRouterStaticLdsBytes;
@@ -1249,7 +1279,7 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         std::fprintf(stderr, "router_top10: dynamic smem %zu exceeds limit %zu\n", smem, kMaxRouterDynSmem);
         std::exit(1);
     }
-    router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
+    (env.sentinel_mask ? router_top10_kernel<true> : router_top10_kernel<false>)<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
         logits, n_tokens, n_expert, k, ids, weights);
     check_launch("router_top10", stream);
 }

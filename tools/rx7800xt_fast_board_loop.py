@@ -53,7 +53,7 @@ _TOOLS_DIR = Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
-from artifact_fingerprint import DEFAULT_CACHE, HEAD_BYTES, ArtifactGroup, Fingerprint, fingerprint_group, stat_identity, open_regular
+from artifact_fingerprint import DEFAULT_CACHE, HEAD_BYTES, ArtifactGroup, Fingerprint, fingerprint_many, gguf_artifact_paths, group_from_verified_parts, stat_identity, open_regular
 import rx7800xt_telemetry_common as tc  # noqa: E402
 
 
@@ -1368,21 +1368,26 @@ def run_board_loop(
             artifacts["tokens_file"] = ArtifactGroup(prompt_fp.sha256,
                                                      ((Path(cfg.tokens_file), prompt_fp),))
             memo[prompt_fp.identity] = prompt_fp
-        for name, path in (("binary", binary_path), ("model", model_path), ("drafter", drafter_path)):
+        groups = {}
+        for name,path in (("binary",binary_path),("model",model_path),("drafter",drafter_path)):
             if path is None or (cfg.mock_runner and not path.is_file()):
                 continue
-            try:
-                fp = fingerprint_group(path, split_gguf=name == "model", memo=memo,
-                                       cache_path=None if cfg.no_sha_cache else DEFAULT_CACHE)
-            except OSError as exc:
-                raise PreflightError(f"cannot verify {name}: {exc}") from exc
-            artifacts[name] = fp
-            provenance[name + "_sha256"] = fp.sha256
-            if name != "binary":
-                provenance[name + "_sha256_head"] = fp.head_sha256
-            if name == "model":
-                provenance["model_shards"] = fp.manifest()
-                provenance["model_digest_schema"] = "sha256" if len(fp.parts) == 1 else "strata-gguf-shards-v1"
+            groups[name] = gguf_artifact_paths(path) if name in ("model","drafter") else (path,)
+        paths=tuple(dict.fromkeys(p for group in groups.values() for p in group))
+        try:
+            by_path=dict(zip(paths,fingerprint_many(paths,memo=memo,cache_path=None if cfg.no_sha_cache else DEFAULT_CACHE)))
+            for name,group in groups.items():
+                artifacts[name]=group_from_verified_parts((p,by_path[p]) for p in group)
+        except OSError as exc:
+            raise PreflightError(f"cannot verify artifact set: {exc}") from exc
+        for name in groups:
+            fp=artifacts[name]
+            provenance[name+"_sha256"]=fp.sha256
+            if name!="binary":
+                provenance[name+"_sha256_head"]=fp.head_sha256
+            if name in ("model","drafter"):
+                provenance[name+"_shards"]=fp.manifest()
+                provenance[name+"_digest_schema"]="sha256" if len(fp.parts)==1 else "strata-gguf-shards-v1"
     provenance["artifact_digest_cache_hits"] = {name: fp.cache_hit for name, fp in artifacts.items()}
 
     def changed_artifact() -> Optional[str]:

@@ -3,9 +3,12 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <climits>
+#include <memory>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -106,10 +109,16 @@ inline bool vision_tensor_f32(const VisionShardInfo& info, strata::artifact::Str
     if (!n) { err = "invalid vision tensor shape/byte length"; return false; }
     out.resize(n);
     if (t.fmt == F_F32) return vision_tensor_read(info, rd, t, out.data(), err);
-    std::vector<uint16_t> halves(n);
-    if (!vision_tensor_read(info, rd, t, halves.data(), err)) return false;
-    for (size_t i = 0; i < n; ++i)
-        out[i] = t.fmt == F_BF16 ? bf16_to_f32(halves[i]) : fp16_to_f32(halves[i]);
+    // Read packed half values into the already allocated FP32 destination.
+    // Expand backwards, reading each representation through memcpy so no
+    // aliased uint16_t objects or unread packed cells are overwritten.
+    if (!vision_tensor_read(info, rd, t, out.data(), err)) return false;
+    const auto* packed=reinterpret_cast<const uint8_t*>(out.data());
+    for (size_t i=n; i-- > 0;) {
+        uint16_t h;
+        std::memcpy(&h,packed+i*sizeof(h),sizeof(h));
+        out[i]=t.fmt==F_BF16 ? bf16_to_f32(h) : fp16_to_f32(h);
+    }
     return true;
 }
 
@@ -327,22 +336,19 @@ inline bool prepare_picture(const std::string& path, const VitCfg& cfg, ImageRec
         err = "cannot open image " + path;
         return false;
     }
-    std::vector<uint8_t> buf;
-    uint8_t tmp[65536];
-    size_t nr = 0;
-    while ((nr = std::fread(tmp, 1, sizeof(tmp), f)) > 0) buf.insert(buf.end(), tmp, tmp + nr);
+    int w=0,h=0,comp=0;
+    std::unique_ptr<uint8_t,decltype(&stbi_image_free)> rgba(stbi_load_from_file(f,&w,&h,&comp,4),stbi_image_free);
+    const bool read_error=std::ferror(f)!=0;
     std::fclose(f);
-
-    int w = 0, h = 0, comp = 0;
-    uint8_t* rgba = stbi_load_from_memory(buf.data(), static_cast<int>(buf.size()), &w, &h, &comp, 4);
-    if (!rgba) {
-        err = std::string("cannot decode image ") + path + ": " + stbi_failure_reason();
+    if (!rgba || read_error) {
+        const char* why=stbi_failure_reason();
+        err="cannot decode image "+path+": "+(read_error ? "read error" : (why?why:"unknown image error"));
         return false;
     }
-    if (w < 1 || h < 1) {
-        stbi_image_free(rgba);
-        err = "empty image dimensions";
-        return false;
+    if (w<1 || h<1 || size_t(w)>SIZE_MAX/size_t(h)/3u ||
+        cfg.patch<=0 || cfg.merge<=0 || cfg.patch>INT_MAX/cfg.merge ||
+        cfg.max_side<=0 || cfg.max_pixels<=0) {
+        err="invalid image dimensions or pixel geometry"; return false;
     }
 
     // 1. RGBA -> RGB using Inkling2ImageProcessor's exact 8x8 checkerboard (204 / 153)
@@ -351,20 +357,20 @@ inline bool prepare_picture(const std::string& path, const VitCfg& cfg, ImageRec
         for (int x = 0; x < w; ++x) {
             const size_t i4 = (static_cast<size_t>(y) * w + x) * 4;
             const size_t i3 = (static_cast<size_t>(y) * w + x) * 3;
-            const int a = rgba[i4 + 3];
+            const int a = rgba.get()[i4 + 3];
             if (a == 255) {
-                rgb[i3 + 0] = rgba[i4 + 0];
-                rgb[i3 + 1] = rgba[i4 + 1];
-                rgb[i3 + 2] = rgba[i4 + 2];
+                rgb[i3 + 0] = rgba.get()[i4 + 0];
+                rgb[i3 + 1] = rgba.get()[i4 + 1];
+                rgb[i3 + 2] = rgba.get()[i4 + 2];
             } else {
                 const int bg = (((y / 8) + (x / 8)) % 2 == 0) ? 204 : 153;
                 for (int c = 0; c < 3; ++c) {
-                    rgb[i3 + c] = static_cast<uint8_t>((rgba[i4 + c] * a + bg * (255 - a) + 127) / 255);
+                    rgb[i3 + c] = static_cast<uint8_t>((rgba.get()[i4 + c] * a + bg * (255 - a) + 127) / 255);
                 }
             }
         }
     }
-    stbi_image_free(rgba);
+    rgba.reset();
 
     // 2. Downscale proportionally only if exceeding max_side (4096) or max_pixels
     int sw = w, sh = h;
@@ -378,16 +384,20 @@ inline bool prepare_picture(const std::string& path, const VitCfg& cfg, ImageRec
         int nw = std::max(1, static_cast<int>(std::floor(sw * s)));
         int nh = std::max(1, static_cast<int>(std::floor(sh * s)));
         std::vector<uint8_t> resized(static_cast<size_t>(nw) * nh * 3);
+        struct XCoord {int x0,x1; float wx;};
+        std::vector<XCoord> xcoord(static_cast<size_t>(nw));
+        for (int x=0;x<nw;++x) {
+            const float fx=(x+0.5f)*(static_cast<float>(sw)/nw)-0.5f;
+            const int x0=std::max(0,std::min(sw-1,static_cast<int>(std::floor(fx))));
+            xcoord[x]={x0,std::min(sw-1,x0+1),std::max(0.0f,std::min(1.0f,fx-x0))};
+        }
         for (int y = 0; y < nh; ++y) {
             float fy = (y + 0.5f) * (static_cast<float>(sh) / nh) - 0.5f;
             int y0 = std::max(0, std::min(sh - 1, static_cast<int>(std::floor(fy))));
             int y1 = std::min(sh - 1, y0 + 1);
             float wy = std::max(0.0f, std::min(1.0f, fy - y0));
             for (int x = 0; x < nw; ++x) {
-                float fx = (x + 0.5f) * (static_cast<float>(sw) / nw) - 0.5f;
-                int x0 = std::max(0, std::min(sw - 1, static_cast<int>(std::floor(fx))));
-                int x1 = std::min(sw - 1, x0 + 1);
-                float wx = std::max(0.0f, std::min(1.0f, fx - x0));
+                const auto [x0,x1,wx]=xcoord[x];
                 for (int c = 0; c < 3; ++c) {
                     float v00 = rgb[(static_cast<size_t>(y0) * sw + x0) * 3 + c];
                     float v01 = rgb[(static_cast<size_t>(y0) * sw + x1) * 3 + c];
@@ -406,10 +416,14 @@ inline bool prepare_picture(const std::string& path, const VitCfg& cfg, ImageRec
 
     // 3. Pad to multiple of cell = patch * merge (40) with fill_value = -1.0 on 0..255 scale, then (x/255 - 0.5)/0.5
     const int cell = cfg.patch * cfg.merge;  // 40
-    const int rows = std::max(1, (sh + cell - 1) / cell);
-    const int cols = std::max(1, (sw + cell - 1) / cell);
-    const int ph = rows * cell;
-    const int pw = cols * cell;
+    const int rows=(sh-1)/cell+1, cols=(sw-1)/cell+1;
+    if (rows>INT_MAX/cell || cols>INT_MAX/cell || rows>INT_MAX/cols) {
+        err="padded image grid exceeds addressable geometry"; return false;
+    }
+    const int ph=rows*cell, pw=cols*cell;
+    if (size_t(pw)>rec.pixel_values.max_size()/size_t(ph)/3u) {
+        err="padded image pixels exceed addressable memory"; return false;
+    }
     const float pad_norm = (-1.0f / 255.0f - 0.5f) / 0.5f;
 
     rec.orig_w = sw;
@@ -421,18 +435,21 @@ inline bool prepare_picture(const std::string& path, const VitCfg& cfg, ImageRec
     rec.file = path;
     rec.pixel_values.assign(static_cast<size_t>(rows) * cols * cell * cell * 3, pad_norm);
 
-    for (int y = 0; y < sh; ++y) {
-        const int gr = y / cell;
-        const int ly = y % cell;
-        for (int x = 0; x < sw; ++x) {
-            const int gc = x / cell;
-            const int lx = x % cell;
-            const size_t tok = static_cast<size_t>(gr) * cols + gc;
-            const size_t dst_off = ((tok * cell + ly) * cell + lx) * 3;
-            const size_t src_off = (static_cast<size_t>(y) * sw + x) * 3;
-            for (int c = 0; c < 3; ++c) {
-                rec.pixel_values[dst_off + c] = (static_cast<float>(rgb[src_off + c]) / 255.0f - 0.5f) / 0.5f;
-            }
+    static const auto normalize=[] {
+        std::array<float,256> lut{};
+        for (size_t i=0;i<lut.size();++i) lut[i]=(static_cast<float>(i)/255.0f-0.5f)/0.5f;
+        return lut;
+    }();
+    // Contiguous cell rows replace per-pixel division/modulo and keep the
+    // exact same destination coordinates and normalization formula.
+    for (int gr=0;gr<rows;++gr) for (int gc=0;gc<cols;++gc) {
+        const int y0=gr*cell,x0=gc*cell;
+        const int valid_w=std::min(cell,sw-x0),valid_h=std::min(cell,sh-y0);
+        const size_t token=static_cast<size_t>(gr)*cols+gc;
+        for (int ly=0;ly<valid_h;++ly) {
+            float* dst=rec.pixel_values.data()+((token*cell+ly)*cell)*3;
+            const uint8_t* src=rgb.data()+(static_cast<size_t>(y0+ly)*sw+x0)*3;
+            for(size_t j=0;j<static_cast<size_t>(valid_w)*3;++j) dst[j]=normalize[src[j]];
         }
     }
     return true;
@@ -534,6 +551,46 @@ public:
             return false;
         }
 
+        // The tensor directory is format-independent, so accept any valid
+        // geometry the actual CPU operations can execute. Check precisely
+        // the arrays read below, rather than dereferencing missing/short data.
+        if (hd%4 || int64_t(H)*hd!=D || c.layers<0 || c.inter<=0 || c.proj_hidden<=0 ||
+            c.out_hidden<=0 || uint64_t(merge)*merge>uint64_t(INT_MAX)/D) {
+            err="vision encoder: incompatible attention/MLP geometry"; return false;
+        }
+        auto fits=[&](const std::string& name, std::initializer_list<size_t> dims) {
+            size_t n=1;
+            for(size_t dim:dims) {
+                if (!dim || dim>SIZE_MAX/n) { err="vision tensor size overflow: "+name; return false; }
+                n*=dim;
+            }
+            auto it=weights_.find(name);
+            if(it==weights_.end() || it->second.size()!=n) {
+                err="missing or mismatched vision tensor: "+name; return false;
+            }
+            return true;
+        };
+        const size_t dim=static_cast<size_t>(D), f=static_cast<size_t>(c.inter);
+        const size_t proj_hidden=static_cast<size_t>(c.proj_hidden);
+        const std::string emb="model.visual.backbone.embeddings.";
+        if(!fits(emb+"class_embedding",{dim}) ||
+           !fits(emb+"cls_position_embedding",{dim}) ||
+           !fits(emb+"patch_embedding.weight",{dim,size_t(patch),size_t(patch),3}) ||
+           !fits(emb+"position_embedding",{size_t(c.posemb_grid),size_t(c.posemb_grid),dim}) ||
+           !fits("model.visual.backbone.ln_pre.weight",{dim}) ||
+           !fits("model.visual.backbone.ln_pre.bias",{dim}) ||
+           !fits("model.visual.proj_in.weight",{proj_hidden,size_t(merge),size_t(merge),dim}) ||
+           !fits("model.visual.proj_out.weight",{size_t(c.out_hidden),proj_hidden})) return false;
+        for(int il=0;il<c.layers;++il) {
+            const std::string layer="model.visual.backbone.layers."+std::to_string(il);
+            for(const char* n:{".ln_1.weight",".ln_1.bias",".ln_2.weight",".ln_2.bias",".ls_1.gamma",".ls_2.gamma"})
+                if(!fits(layer+n,{dim})) return false;
+            for(const char* n:{".self_attn.q_proj",".self_attn.k_proj",".self_attn.v_proj",".self_attn.out_proj"})
+                if(!fits(layer+n+".weight",{dim,dim}) || !fits(layer+n+".bias",{dim})) return false;
+            if(!fits(layer+".mlp.c_fc.weight",{f,dim}) || !fits(layer+".mlp.c_fc.bias",{f}) ||
+               !fits(layer+".mlp.c_proj.weight",{dim,f}) || !fits(layer+".mlp.c_proj.bias",{dim})) return false;
+        }
+
         auto W = [&](const std::string& name) -> const float* {
             auto it = weights_.find(name);
             return it == weights_.end() ? nullptr : it->second.data();
@@ -552,16 +609,10 @@ public:
                 for (int mr = 0; mr < merge; ++mr) {
                     for (int mc = 0; mc < merge; ++mc) {
                         float* dst = patch_buf.data() + static_cast<size_t>(pi) * patch_in;
-                        int idx = 0;
-                        for (int py = 0; py < patch; ++py) {
-                            const int ly = mr * patch + py;
-                            for (int px = 0; px < patch; ++px) {
-                                const int lx = mc * patch + px;
-                                const float* rgb = cell_px + (static_cast<size_t>(ly) * cell + lx) * 3;
-                                dst[idx++] = rgb[0];
-                                dst[idx++] = rgb[1];
-                                dst[idx++] = rgb[2];
-                            }
+                        for (int py=0;py<patch;++py) {
+                            const int ly=mr*patch+py, lx=mc*patch;
+                            const float* src=cell_px+(static_cast<size_t>(ly)*cell+lx)*3;
+                            std::memcpy(dst+static_cast<size_t>(py)*patch*3,src,static_cast<size_t>(patch)*3*sizeof(float));
                         }
                         pos_h[pi + 1] = gr * merge + mr + 1;  // 1-indexed for patches, 0 for CLS
                         pos_w[pi + 1] = gc * merge + mc + 1;
@@ -628,18 +679,15 @@ public:
         for (int i = 0; i < n_freq; ++i) {
             inv_freq[i] = 1.0f / std::pow(c.rope_theta, static_cast<float>(2 * i) / sp_dim);
         }
-        std::vector<float> rope_cos(static_cast<size_t>(S) * hd);
-        std::vector<float> rope_sin(static_cast<size_t>(S) * hd);
-        for (int t = 0; t < S; ++t) {
-            float* rc = rope_cos.data() + static_cast<size_t>(t) * hd;
-            float* rs = rope_sin.data() + static_cast<size_t>(t) * hd;
-            for (int i = 0; i < n_freq; ++i) {
-                float aw = static_cast<float>(pos_w[t]) * inv_freq[i];
-                float ah = static_cast<float>(pos_h[t]) * inv_freq[i];
-                rc[2 * i] = rc[2 * i + 1] = std::cos(aw);
-                rs[2 * i] = rs[2 * i + 1] = std::sin(aw);
-                rc[sp_dim + 2 * i] = rc[sp_dim + 2 * i + 1] = std::cos(ah);
-                rs[sp_dim + 2 * i] = rs[sp_dim + 2 * i + 1] = std::sin(ah);
+        const int rope_positions=std::max(ph,pw)+1;
+        std::vector<float> rope_cos(static_cast<size_t>(rope_positions)*sp_dim),rope_sin(rope_cos.size());
+        for(int p=0;p<rope_positions;++p) {
+            float* rc=rope_cos.data()+static_cast<size_t>(p)*sp_dim;
+            float* rs=rope_sin.data()+static_cast<size_t>(p)*sp_dim;
+            for(int i=0;i<n_freq;++i) {
+                const float a=static_cast<float>(p)*inv_freq[i];
+                rc[2*i]=rc[2*i+1]=std::cos(a);
+                rs[2*i]=rs[2*i+1]=std::sin(a);
             }
         }
 
@@ -652,8 +700,7 @@ public:
 
         for (int il = 0; il < c.layers; ++il) {
             const std::string p = "model.visual.backbone.layers." + std::to_string(il);
-            std::memcpy(norm.data(), cur.data(), cur.size() * sizeof(float));
-            layer_norm_rows(norm.data(), W(p + ".ln_1.weight"), W(p + ".ln_1.bias"), S, D, c.ln_eps);
+            layer_norm_rows_from(cur.data(),norm.data(),W(p+".ln_1.weight"),W(p+".ln_1.bias"),S,D,c.ln_eps);
 
             linear_bias(norm.data(), W(p + ".self_attn.q_proj.weight"), W(p + ".self_attn.q_proj.bias"), q.data(), S, D, D);
             linear_bias(norm.data(), W(p + ".self_attn.k_proj.weight"), W(p + ".self_attn.k_proj.bias"), k.data(), S, D, D);
@@ -664,28 +711,37 @@ public:
             #pragma omp parallel for schedule(static)
 #endif
             for (int t = 0; t < S; ++t) {
-                const float* rc = rope_cos.data() + static_cast<size_t>(t) * hd;
-                const float* rs = rope_sin.data() + static_cast<size_t>(t) * hd;
+                const float* rc[2]={rope_cos.data()+static_cast<size_t>(pos_w[t])*sp_dim,
+                                    rope_cos.data()+static_cast<size_t>(pos_h[t])*sp_dim};
+                const float* rs[2]={rope_sin.data()+static_cast<size_t>(pos_w[t])*sp_dim,
+                                    rope_sin.data()+static_cast<size_t>(pos_h[t])*sp_dim};
                 for (int h = 0; h < H; ++h) {
                     float* qh = q.data() + (static_cast<size_t>(t) * H + h) * hd;
                     float* kh = k.data() + (static_cast<size_t>(t) * H + h) * hd;
-                    for (int j = 0; j < hd; j += 2) {
-                        float q0 = qh[j], q1 = qh[j + 1];
-                        qh[j]     = q0 * rc[j] - q1 * rs[j];
-                        qh[j + 1] = q1 * rc[j + 1] + q0 * rs[j + 1];
-                        float k0 = kh[j], k1 = kh[j + 1];
-                        kh[j]     = k0 * rc[j] - k1 * rs[j];
-                        kh[j + 1] = k1 * rc[j + 1] + k0 * rs[j + 1];
+                    for(int axis=0;axis<2;++axis) {
+                        float* qa=qh+axis*sp_dim;
+                        float* ka=kh+axis*sp_dim;
+                        for(int j=0;j<sp_dim;j+=2) {
+                            float q0=qa[j],q1=qa[j+1],k0=ka[j],k1=ka[j+1];
+                            qa[j]=q0*rc[axis][j]-q1*rs[axis][j];
+                            qa[j+1]=q1*rc[axis][j+1]+q0*rs[axis][j+1];
+                            ka[j]=k0*rc[axis][j]-k1*rs[axis][j];
+                            ka[j+1]=k1*rc[axis][j+1]+k0*rs[axis][j+1];
+                        }
                     }
                 }
             }
 
             // Full non-causal self-attention across all S tokens
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(static)
+            #pragma omp parallel
+#endif
+            {
+                std::vector<float> sc(S);
+#ifdef _OPENMP
+                #pragma omp for schedule(static)
 #endif
             for (int qi = 0; qi < S; ++qi) {
-                std::vector<float> sc(S);
                 for (int h = 0; h < H; ++h) {
                     const float* qv = q.data() + (static_cast<size_t>(qi) * H + h) * hd;
                     float mx = -1e30f;
@@ -709,6 +765,7 @@ public:
                 }
             }
 
+            } // one score scratch per thread
             linear_bias(attn_out.data(), W(p + ".self_attn.out_proj.weight"), W(p + ".self_attn.out_proj.bias"), proj.data(), S, D, D);
             const float* ls1 = W(p + ".ls_1.gamma");
             for (int t = 0; t < S; ++t) {
@@ -718,8 +775,7 @@ public:
             }
 
             // MLP sublayer
-            std::memcpy(norm.data(), cur.data(), cur.size() * sizeof(float));
-            layer_norm_rows(norm.data(), W(p + ".ln_2.weight"), W(p + ".ln_2.bias"), S, D, c.ln_eps);
+            layer_norm_rows_from(cur.data(),norm.data(),W(p+".ln_2.weight"),W(p+".ln_2.bias"),S,D,c.ln_eps);
             linear_bias(norm.data(), W(p + ".mlp.c_fc.weight"), W(p + ".mlp.c_fc.bias"), mlp_h.data(), S, c.inter, D);
             for (float& x : mlp_h) x = gelu_exact(x);
             linear_bias(mlp_h.data(), W(p + ".mlp.c_proj.weight"), W(p + ".mlp.c_proj.bias"), proj.data(), S, D, c.inter);
@@ -749,19 +805,23 @@ private:
         return 0.5f * x * (1.0f + std::erff(x * 0.7071067811865475f));
     }
 
-    static void layer_norm_rows(float* x, const float* w, const float* b, int rows, int D, float eps) {
+    static void layer_norm_rows(float* x,const float* w,const float* b,int rows,int D,float eps) {
+        layer_norm_rows_from(x,x,w,b,rows,D,eps);
+    }
+    static void layer_norm_rows_from(const float* x,float* y,const float* w,const float* b,int rows,int D,float eps) {
 #ifdef _OPENMP
         #pragma omp parallel for schedule(static)
 #endif
         for (int r = 0; r < rows; ++r) {
-            float* xr = x + static_cast<size_t>(r) * D;
+            const float* xr = x + static_cast<size_t>(r) * D;
+            float* yr=y+static_cast<size_t>(r)*D;
             float mean = 0.0f;
             for (int d = 0; d < D; ++d) mean += xr[d];
             mean /= static_cast<float>(D);
             float var = 0.0f;
             for (int d = 0; d < D; ++d) { float t = xr[d] - mean; var += t * t; }
             const float inv = 1.0f / std::sqrt(var / static_cast<float>(D) + eps);
-            for (int d = 0; d < D; ++d) xr[d] = (xr[d] - mean) * inv * w[d] + b[d];
+            for (int d = 0; d < D; ++d) yr[d] = (xr[d] - mean) * inv * w[d] + b[d];
         }
     }
 

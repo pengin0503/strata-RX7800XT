@@ -114,13 +114,23 @@ struct alignas(64) StaticIB {
     bool      has_last_res_limits{false};
     uint32_t  last_res_limits{0};
     bool      has_zero_start_xyz{false};
+    bool      failed{false};
 
+    [[nodiscard]] constexpr bool can_emit(uint32_t n) const noexcept {
+        return !failed&&cpu_ptr&&size_dw<=capacity_dw&&n<=capacity_dw-size_dw;
+    }
+    constexpr bool reserve_packet(uint32_t n) noexcept {
+        if(!can_emit(n)) {failed=true;return false;}
+        return true;
+    }
     constexpr void emit(uint32_t dw) noexcept {
-        assert(size_dw < capacity_dw);
+        if(!reserve_packet(1))return;
         cpu_ptr[size_dw++] = dw;
     }
 
     constexpr void emit_sh_reg(uint32_t abs_reg, std::span<const uint32_t> vals) noexcept {
+        if (abs_reg<SH_REG_BASE||vals.empty()||vals.size()>0x3fffu||
+            !reserve_packet(static_cast<uint32_t>(2u+vals.size()))) {failed=true;return;}
         emit(pkt3(OP_SET_SH_REG, static_cast<uint32_t>(1u + vals.size())));
         emit(abs_reg - SH_REG_BASE);
         for (uint32_t v : vals) emit(v);
@@ -128,6 +138,7 @@ struct alignas(64) StaticIB {
 
     // Minimal shader -> shader barrier: CS_PARTIAL_FLUSH + GLV_INV|GLK_INV (ZERO GL2_WB|GL2_INV)
     constexpr void emit_intra_chain_barrier() noexcept {
+        if(!reserve_packet(10))return;
         emit(pkt3(OP_EVENT_WRITE, 1u));
         emit((EV_IDX_PARTIAL_FLUSH << 8) | EV_CS_PARTIAL_FLUSH);
 
@@ -145,6 +156,7 @@ struct alignas(64) StaticIB {
     constexpr void emit_wait_mem32_ge(uint64_t addr_va, uint32_t ref_val,
                                       uint32_t mask = 0xFFFF'FFFFu,
                                       uint32_t poll_interval = 10u) noexcept {
+        if(!addr_va||(addr_va&3u)||!reserve_packet(7)){failed=true;return;}
         emit(pkt3(OP_WAIT_REG_MEM, 6u, 0x00u));
         emit(WAIT_MEM_SPACE_MEMORY | WAIT_FUNC_GE);
         emit(static_cast<uint32_t>(addr_va) & ~3u);
@@ -156,6 +168,7 @@ struct alignas(64) StaticIB {
 
     // Hardware GPU clock timestamp written at EOP into GTT (8B aligned, 0 CPU overhead)
     constexpr void emit_gpu_timestamp(uint64_t dst_va) noexcept {
+        if(!dst_va||(dst_va&7u)||!reserve_packet(8)){failed=true;return;}
         emit(pkt3(OP_RELEASE_MEM, 7u, 0x00u));
         emit((EV_IDX_EOP << 8) | EV_BOTTOM_OF_PIPE_TS);
         emit(rel_w2(REL_DATA_GPU_CLK, REL_INT_NONE, 1u));
@@ -172,7 +185,7 @@ struct alignas(64) StaticIB {
         return 27u+(user_sgprs?2u+user_sgprs:0u);
     }
     [[nodiscard]] constexpr bool can_emit_dispatch(uint32_t user_sgprs) const noexcept {
-        return cpu_ptr&&size_dw<=capacity_dw&&dispatch_dw(user_sgprs)<=capacity_dw-size_dw;
+        return user_sgprs<=16&&can_emit(dispatch_dw(user_sgprs));
     }
 
     // Return the USER_DATA payload so the builder can relocate the kernarg
@@ -182,7 +195,10 @@ struct alignas(64) StaticIB {
                                  uint32_t bx, uint32_t by, uint32_t bz,
                                  std::span<const uint32_t> user_sgprs,
                                  uint32_t* out_dim_patch_idx = nullptr) noexcept {
-        assert((k.entry_va & 0xFFull) == 0);
+        if(!k.entry_va||(k.entry_va&0xffu)||user_sgprs.size()>16||
+           !gx||!gy||!gz||!bx||!by||!bz||!reserve_packet(dispatch_dw(static_cast<uint32_t>(user_sgprs.size())))) {
+            failed=true;return nullptr;
+        }
         const uint64_t pgm = k.entry_va >> 8;
         const uint32_t pgm_w[2]   = {static_cast<uint32_t>(pgm), static_cast<uint32_t>(pgm >> 32)};
         const uint32_t rsrc12[2]  = {k.rsrc1, k.rsrc2};
@@ -221,7 +237,9 @@ struct alignas(64) StaticIB {
 
     // Pad IB to 8-DWORD (32B) alignment
     constexpr void finalize() noexcept {
-        while (size_dw & 7u) emit(0xFFFF1000u);
+        const uint32_t pad=(0u-size_dw)&7u;
+        if(!reserve_packet(pad))return;
+        for(uint32_t i=0;i<pad;++i)emit(0xFFFF1000u);
     }
 
     // Keep a dispatchable view of the commands so far. Subsequent commands
@@ -246,7 +264,7 @@ struct alignas(64) ComputeRing {
 
 private:
     [[nodiscard]] static constexpr bool valid_stream(const StaticIB& ib) noexcept {
-        return ib.gpu_va&&!(ib.gpu_va&3u)&&ib.size_dw&&
+        return !ib.failed&&ib.gpu_va&&!(ib.gpu_va&3u)&&ib.size_dw&&
             ib.size_dw<=ib.capacity_dw&&ib.size_dw<=IB_SIZE_MASK&&!(ib.size_dw&7u)&&
             4ull*ib.size_dw<=UINT64_MAX-ib.gpu_va;
     }

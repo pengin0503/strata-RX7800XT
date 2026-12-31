@@ -74,6 +74,8 @@ struct KfdServeStatus {
     int32_t     gpu2_i_amd{0};
     int32_t     gpu2_i_nv{0};
     std::string gpu2_verify_d2h{"fp16"};
+    uint64_t gpu2_completed_steps{},gpu2_completed_nv_h2d_bytes{},gpu2_completed_nv_d2h_bytes{};
+    uint64_t gpu2_omitted_tail_layers{},gpu2_omitted_relay_bytes{};
     // Live throughput & speculative / prefix telemetry
     double      tok_s{0.0};
     double      dflash2_accept_rate{0.0};
@@ -116,6 +118,11 @@ struct KfdServeStatus {
             <<   "\"i_amd\":" << gpu2_i_amd << ","
             <<   "\"i_nv\":" << gpu2_i_nv << ","
             <<   "\"verify_d2h\":\"" << serve_sse::json_escape(gpu2_verify_d2h) << "\""
+            <<   ",\"completed_steps\":" << gpu2_completed_steps
+            <<   ",\"completed_nv_h2d_bytes\":" << gpu2_completed_nv_h2d_bytes
+            <<   ",\"completed_nv_d2h_bytes\":" << gpu2_completed_nv_d2h_bytes
+            <<   ",\"omitted_tail_layers\":" << gpu2_omitted_tail_layers
+            <<   ",\"omitted_relay_bytes\":" << gpu2_omitted_relay_bytes
             << "},"
             << "\"prefix_hit_rate\":" << std::setprecision(4) << serve_sse::finite_or_zero(prefix_hit_rate) << ","
             << "\"prefix_reused_tokens\":" << prefix_reused_tokens << ","

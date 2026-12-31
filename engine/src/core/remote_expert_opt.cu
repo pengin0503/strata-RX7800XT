@@ -14,7 +14,8 @@
 namespace strata::core {
 namespace {
 constexpr int64_t H = strata::kernels::cpu::H;
-constexpr int K = 10, MAXT = strata::kernels::kWindowMaxT, CAP = MAXT * K;   // (a window's rows)
+constexpr int K = std::max<int>(1,strata::core::kCompiledGeometry.n_expert_used);
+constexpr int MAXT = strata::kernels::kWindowMaxT, CAP = MAXT * K;
 struct ReduceMeta { int32_t row[CAP]; float weight[CAP]; };
 
 bool check(cudaError_t status, std::string& err) {
@@ -33,10 +34,10 @@ void reduce_experts(const float4* __restrict__ parts, const int32_t* __restrict_
     const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
     __shared__ alignas(16) int32_t s_row[K];
     __shared__ alignas(16) float s_weight[K];
-    if (threadIdx.x < K) {
-        const int i = t * K + threadIdx.x;
-        s_row[threadIdx.x] = rows[i];
-        s_weight[threadIdx.x] = weights[i];
+    for(int j=threadIdx.x;j<K;j+=blockDim.x) {
+        const int i=t*K+j;
+        s_row[j]=rows[i];
+        s_weight[j]=weights[i];
     }
     __syncthreads();
     constexpr int64_t H4 = H / 4;

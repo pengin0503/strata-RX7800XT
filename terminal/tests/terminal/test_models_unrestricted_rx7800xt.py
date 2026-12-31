@@ -222,6 +222,33 @@ class UnrestrictedModelImportRX7800XTTests(unittest.TestCase):
                 self.assertEqual(cand["family"], arch)
                 self.assertEqual(cand["suggested_label"], Path(filename).stem)
 
+    def test_full_gguf_with_helper_looking_name_imports_by_content(self):
+        full=self.root/"mmproj-renamed-combined-mtp.gguf"
+        full.write_bytes(build_gguf(architecture="future_nano",tensors=[("blk.0.attn_q.weight",(32,),0,128)]))
+        ple=self.root/"side-ple.gguf"
+        ple.write_bytes(build_gguf(architecture="future_nano",include_tokens=False,tensors=[("per_layer_token_embd.weight",(32,),0,128)]))
+        projector=self.root/"mmproj-real.gguf"
+        projector.write_bytes(build_gguf(architecture="clip",tensors=[("clip.weight",(32,),0,128)]))
+        self.assertTrue(models.is_primary_gguf_file(full))
+        self.assertFalse(models.is_primary_gguf_file(ple))
+        self.assertFalse(models.is_primary_gguf_file(projector))
+        self.assertEqual(models.plan_import(str(full))["file_set_status"],"plausible")
+        result=models.plan_import(str(self.root))
+        self.assertEqual(result["file_set_status"],"plausible")
+        self.assertEqual(result["candidate_selection"]["family"],"future_nano")
+
+    def test_complete_many_shards_not_rejected_by_old_arbitrary_bound(self):
+        total=129
+        for i in range(total):
+            p=self.root/f"future-{i+1:05d}-of-{total:05d}.gguf"
+            p.write_bytes(build_gguf(architecture="future_nano" if i==0 else None,
+                          include_tokens=i==0,include_merges=False,
+                          split_fields={"split.no":i,"split.count":total,"split.tensors.count":total},
+                          tensors=[(f"blk.{i}.attn_q.weight",(32,),0,128)]))
+        result=models.plan_import(str(self.root/f"future-00003-of-{total:05d}.gguf"))
+        self.assertEqual(result["file_set_status"],"plausible",result["issues"])
+        self.assertEqual(len(result["files"]),total)
+
     def test_hy_v4_flash_unblocked_on_non_nvidia_amd_gpu(self) -> None:
         path = self.root / "HY4-Flash-Q4_K_M.gguf"
         # Q4_K is type_id=12 (block=256, bytes=144)

@@ -180,6 +180,11 @@ template <uint32_t MaxNodes>
     std::array<std::array<Choice, kMaxChoices>, MaxNodes> choices{};
     std::array<uint32_t, MaxNodes> count{};
     std::array<uint32_t, MaxNodes> next_child{};
+    // A parent's next candidate changes only when that parent expands.
+    // Cache its computed score, retaining the original ascending-parent
+    // scan and exact tie/non-finite behavior.
+    std::array<float, MaxNodes> next_score{};
+    std::array<bool, MaxNodes> score_ready{};
     std::array<uint8_t, MaxNodes>  depth_width{};
     depth_width[0] = 1u;
 
@@ -234,12 +239,21 @@ template <uint32_t MaxNodes>
                 for (uint32_t i = 0u; i < count[d]; ++i) sum += std::exp(row[i].logp - max_lp);
                 const float z = max_lp + std::log(sum);
                 for (uint32_t i = 0u; i < count[d]; ++i) row[i].logp -= z;
-                // Sort all choices descending by logp (stable_sort preserves primary at index 0 on ties)
-                std::stable_sort(row.begin(), row.begin() + static_cast<std::ptrdiff_t>(count[d]),
-                                 [](const Choice& a, const Choice& b) { return a.logp > b.logp; });
+                // At most six choices: insertion sort is stable on ties
+                // and never allocates (unlike std::stable_sort).
+                for(uint32_t i=1;i<count[d];++i) {
+                    const Choice v=row[i];
+                    uint32_t j=i;
+                    while(j && v.logp>row[j-1].logp){row[j]=row[j-1];--j;}
+                    row[j]=v;
+                }
             }
             if (next_child[p] >= count[d] || next_child[p] >= max_ch) continue;
-            const float sc = tree.path_logp[p] + choices[d][next_child[p]].logp - cfg.depth_decay_logp;
+            if(!score_ready[p]) {
+                next_score[p]=tree.path_logp[p] + choices[d][next_child[p]].logp - cfg.depth_decay_logp;
+                score_ready[p]=true;
+            }
+            const float sc=next_score[p];
             if (!found || sc > best) {
                 best = sc;
                 winner = p;
@@ -249,6 +263,7 @@ template <uint32_t MaxNodes>
         if (!found) break;
         const uint32_t d = tree.depth[winner];
         const Choice ch = choices[d][next_child[winner]++];
+        score_ready[winner]=false;
         tree.tokens[n] = ch.token;
         tree.parent[n] = static_cast<uint8_t>(winner);
         tree.depth[n] = static_cast<uint8_t>(d + 1u);

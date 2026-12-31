@@ -198,6 +198,17 @@ build_kfd_and_hsaco() {
   fi
 }
 
+# This script explicitly selects historical artifacts, unlike the generic
+# benchmark runner. Pin only the recipe's chosen weight/draft inputs.
+run_bench_pinned_recipe() {
+  local model="$1" draft="$2"
+  shift 2
+  local expect=()
+  if [[ "$model" == "$IQ3S_GGUF" ]]; then expect+=(--expected-model-sha256 pinned); fi
+  if [[ "$draft" == "$DF2_Q4K_GGUF" ]]; then expect+=(--expected-draft-sha256 pinned); fi
+  run_cmd "${BENCH_CMD[@]}" --model "$model" --draft-model "$draft" "${expect[@]}" "$@"
+}
+
 run_pair_ab() {
   local tag="$1"
   local base_model="$2"
@@ -220,10 +231,10 @@ run_pair_ab() {
   if [[ -n "$shared" ]]; then
     echo "[screening only: shared middle arm] $shared"
   else
-  run_cmd "${BENCH_CMD[@]}" --model "${base_model}" --draft-model "${base_df2}" --gpu2 "${base_gpu2}" --output "${base_json}"
+  run_bench_pinned_recipe "${base_model}" "${base_df2}" --gpu2 "${base_gpu2}" --output "${base_json}"
   fi
   echo "=== [A/B: ${tag}] Candidate ==="
-  run_cmd "${BENCH_CMD[@]}" --model "${cand_model}" --draft-model "${cand_df2}" --gpu2 "${cand_gpu2}" --output "${cand_json}"
+  run_bench_pinned_recipe "${cand_model}" "${cand_df2}" --gpu2 "${cand_gpu2}" --output "${cand_json}"
   echo "=== [A/B: ${tag}] Paired Markdown Diff ==="
   print_cmd "${compare_cmd[@]}"
   printf ' | tee %q\n' "${diff_md}"
@@ -235,10 +246,8 @@ run_pair_ab() {
 run_serve_bench() {
   local serve_json="${OUT_DIR}/serve_prefix_reuse.json"
   echo "=== [Serve Bench] Multi-Turn OpenAI SSE Prefix KV Reuse ==="
-  run_cmd "${BENCH_CMD[@]}" \
+  run_bench_pinned_recipe "${Q4KM_GGUF}" "${DF2_Q4K_GGUF}" \
     --serve-bench \
-    --model "${Q4KM_GGUF}" \
-    --draft-model "${DF2_Q4K_GGUF}" \
     --gpu2 auto \
     --output "${serve_json}"
 }

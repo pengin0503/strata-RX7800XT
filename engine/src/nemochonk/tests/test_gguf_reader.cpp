@@ -1,5 +1,6 @@
 #include "nemochonk_test_util.hpp"
 #include "nemochonk_gguf_reader.hpp"
+#include "nemochonk_quant_draft_lm_head.hpp"
 
 #include <atomic>
 #include <thread>
@@ -924,12 +925,60 @@ void test_parallel_payload_reads(const ScopedTempDir& dir) {
 #endif
 }
 
+void test_exact_draft_head_wire_loading(const ScopedTempDir& dir) {
+  constexpr uint32_t H=32,V=4105;
+  SyntheticTensorDef q4{"output.q4",{H,V},2,{}},mx{"output.mx",{H,V},39,{}};
+  std::vector<float> x(H),ref_q(V),ref_m(V);
+  for(uint32_t i=0;i<H;++i)x[i]=float(int32_t(i%9U)-4)*0.0625f;
+  for(uint32_t r=0;r<V;++r) {
+    push_u16(q4.payload,0x3c00U); // d=1
+    push_u8(mx.payload,127U); // exponent scale=1
+    double dq=0,dm=0;
+    for(uint32_t j=0;j<16;++j) {
+      const uint8_t lo=static_cast<uint8_t>((r+j)%16U),hi=static_cast<uint8_t>((r+2*j+3)%16U);
+      const uint8_t q=static_cast<uint8_t>(lo|(hi<<4U));
+      push_u8(q4.payload,q);push_u8(mx.payload,q);
+      dq+=double(int(lo)-8)*x[j]+double(int(hi)-8)*x[j+16];
+      dm+=double(detail::kMxfp4E2M1Lut[lo])*x[j]+double(detail::kMxfp4E2M1Lut[hi])*x[j+16];
+    }
+    ref_q[r]=static_cast<float>(dq);ref_m[r]=static_cast<float>(dm);
+  }
+  SyntheticTensorDef bf{"output.bf",{H,1},30,{}},half{"output.f16",{H,1},1,{}},fp{"output.f32",{H,1},0,{}};
+  for(uint32_t i=0;i<H;++i){push_u16(bf.payload,0x3f80U);push_u16(half.payload,0x3c00U);push_f32(fp.payload,1.0f);}
+  const auto path=dir.file("direct-head.gguf");
+  write_bytes_to_file(path,build_synthetic_gguf(3,32,{}, {q4,mx,bf,half,fp}));
+  GgufReader reader;
+  std::string err;
+  CHECK(reader.open_and_parse(path,&err));
+  DraftLmHeadQuantConfig cfg{};
+  QuantizedDraftLmHead head;
+  std::vector<float> y;
+  CHECK(head.pack_from_gguf(reader,q4.name,cfg,&err));
+  CHECK(head.storage_bytes()==q4.payload.size()&&head.allocated_bytes()==head.storage_bytes());
+  CHECK(head.project_to_fp32(x,y)&&y==ref_q);
+  CHECK(head.pack_from_gguf(reader,mx.name,cfg,&err));
+  CHECK(head.storage_bytes()==mx.payload.size()&&head.allocated_bytes()==head.storage_bytes());
+  CHECK(head.project_to_fp32(x,y)&&y==ref_m);
+  for(const auto* t:{&bf,&half,&fp}) {
+    CHECK(head.pack_from_gguf(reader,t->name,cfg,&err));
+    CHECK(head.project_to_fp32(x,y)&& y.size()==1U);
+    CHECK(y[0]==std::accumulate(x.begin(),x.end(),0.0f));
+    CHECK(head.allocated_bytes()==H*sizeof(float));
+  }
+  head.reset();CHECK(head.allocated_bytes()==0);
+  const auto* t=reader.find_tensor(fp.name);
+  CHECK(t!=nullptr);
+  std::error_code ec;
+  if(t)std::filesystem::resize_file(path,t->absolute_offset+t->byte_size-1U,ec);
+  if(!ec)CHECK(!head.pack_from_gguf(reader,fp.name,cfg,&err)&&!head.is_packed()&&head.allocated_bytes()==0);
+}
 } // namespace
 
 int main() {
   ScopedTempDir dir("nemochonk_test_gguf_reader");
 
   test_ggml_wire_layouts(dir);
+  test_exact_draft_head_wire_loading(dir);
   test_tokenizer_metadata_budget(dir);
   test_large_directory_and_alignment(dir);
   test_projected_sibling_metadata(dir);

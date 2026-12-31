@@ -9,6 +9,7 @@
 #include <limits>
 #include <numeric>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace strata::nemochonk {
@@ -107,6 +108,48 @@ inline std::vector<uint32_t> select_dsa_topk_positions(const std::vector<float>&
   select_dsa_topk_positions(indexer_scores,top_k,out);
   return out;
 }
+
+// Online exact score frontier. The host decode/indexer never needs to
+// materialize all historical scores unless the caller requests diagnostics.
+class DsaScoreFrontier {
+ public:
+  void reset(size_t k) {
+    k_ = k;
+    picks_.clear();
+    if(k_>picks_.max_size()/2U)throw std::length_error("DSA frontier extent exceeds capacity");
+    picks_.reserve(k_ * 2U);
+  }
+  void push(uint32_t id, float score) {
+    if (!k_) return;
+    Candidate x{id, std::isfinite(score) ? score : -std::numeric_limits<float>::infinity()};
+    if (picks_.size() >= k_ && !better(x, worst_)) return;
+    picks_.push_back(x);
+    if (picks_.size() == k_) update_worst();
+    if (picks_.size() == 2U*k_) trim();
+  }
+  void finish(std::vector<uint32_t>& out) {
+    trim();
+    out.resize(picks_.size());
+    for (size_t i=0;i<picks_.size();++i) out[i]=picks_[i].id;
+    std::sort(out.begin(),out.end());
+  }
+  size_t workspace_bytes() const noexcept { return picks_.capacity()*sizeof(Candidate); }
+ private:
+  struct Candidate { uint32_t id; float score; };
+  static bool better(const Candidate& a,const Candidate& b) {
+    return a.score!=b.score ? a.score>b.score : a.id<b.id;
+  }
+  void update_worst() { worst_=*std::max_element(picks_.begin(),picks_.end(),better); }
+  void trim() {
+    if (picks_.size()<=k_) return;
+    std::nth_element(picks_.begin(),picks_.begin()+static_cast<std::ptrdiff_t>(k_),picks_.end(),better);
+    picks_.resize(k_);
+    update_worst();
+  }
+  size_t k_=0;
+  Candidate worst_{0,0.0f};
+  std::vector<Candidate> picks_;
+};
 
 // Lightweight transaction/checkpoint manager for coupled DSA KV length + GDP 32-layer recurrent state.
 // Ensures MTP partial rollback restores exact pre-draft state with zero drift.

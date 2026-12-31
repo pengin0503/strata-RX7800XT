@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { swiftLaunch } from './swift-desktop.mjs';
 import { assertGgufSetCurrent, inspectGgufSetAsync } from './local-models.mjs';
 import { createOffloadReceipt, discoverLlamaTarget, llamaBinaryIdentity, planTargetGpu } from './llama-target-plan.mjs';
+import { normalizePciBus } from './device-probes.mjs';
 import { classifyGguf } from './desktop-model-picker.mjs';
 import { probeNativeProjectionCapabilities, anyProjectionFlagEnabled } from './native-projection-capabilities.mjs';
 /**
@@ -28,25 +29,46 @@ function executable(path) {
   try { accessSync(path, constants.X_OK); return true; } catch { return false; }
 }
 
-let cachedSecondaryGpu = { ts: 0, value: null };
-let gpuProbe;
+let cachedSecondaryGpu = { ts: 0, key:null, value: null };
+const gpuProbes=new Map();
+export function parseSecondaryNvidiaGpu(stdout, {visibility,order}={}) {
+  const mib=raw=>/^\d+$/.test(raw??'')&&Number.isSafeInteger(Number(raw))?Number(raw):null;
+  const rows=String(stdout??'').split(/\r?\n/).flatMap(row=>{
+    const [uuid,bus,name,total,free]=row.split(',').map(v=>v.trim());
+    const totalMib=mib(total),freeMib=mib(free),busId=normalizePciBus(bus);
+    if(!/^GPU-[a-f0-9-]+$/i.test(uuid)||!busId||!name||!(totalMib>0))return [];
+    return [{available:true,uuid,busId,name,totalMib,freeMib:freeMib!==null&&freeMib<=totalMib?freeMib:null}];
+  });
+  const distinct = new Set(rows.map(r=>r.uuid));
+  if(!rows.length||distinct.size!==rows.length||new Set(rows.map(r=>r.busId)).size!==rows.length)return null;
+  if(visibility===undefined)return rows.length===1?rows[0]:null;
+  const first=String(visibility).split(',')[0].trim();
+  if(/^GPU-/i.test(first)){
+    const matches=rows.filter(r=>r.uuid.toLowerCase().startsWith(first.toLowerCase()));
+    return matches.length===1?matches[0]:null;
+  }
+  if(!/^\d+$/.test(first))return null; // explicit -1/'': hidden
+  if(rows.length===1)return first==='0'?rows[0]:null;
+  // NVML's enumeration is not CUDA's FASTEST_FIRST order. Only use a
+  // numerical mapping on a multi-NVIDIA host with explicit PCI_BUS_ID.
+  if(order!=='PCI_BUS_ID')return null;
+  return rows.sort((a,b)=>a.busId.localeCompare(b.busId))[Number(first)]??null;
+}
 export function probeSecondaryNvidiaGpu() {
-  if (Date.now() - cachedSecondaryGpu.ts < 15000) return Promise.resolve(cachedSecondaryGpu.value);
-  return gpuProbe ??= new Promise(done => {
-    execFile('nvidia-smi', ['--query-gpu=name,memory.total,memory.free', '--format=csv,noheader,nounits'],
+  const visibility=process.env.CUDA_VISIBLE_DEVICES,order=process.env.CUDA_DEVICE_ORDER;
+  const key=JSON.stringify([visibility,order]);
+  if (cachedSecondaryGpu.key===key&&Date.now() - cachedSecondaryGpu.ts < 15000) return Promise.resolve(cachedSecondaryGpu.value);
+  if(gpuProbes.has(key))return gpuProbes.get(key);
+  const run=new Promise(done => {
+    execFile('nvidia-smi', ['--query-gpu=uuid,pci.bus_id,name,memory.total,memory.free', '--format=csv,noheader,nounits'],
       { timeout: 1200 }, (err, stdout) => {
-        // The launcher uses device 0, not whichever other device has the most VRAM.
-        const parts = !err && stdout?.trim().split('\n', 1)[0].split(',').map(s => s.trim());
-        const mib = raw => /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : null;
-        const totalMib = parts && mib(parts[1]);
-        const freeMib = parts && mib(parts[2]);
-        const value = parts?.length === 3 && parts[0] && totalMib > 0
-          ? { available: true, name: parts[0], totalMib, freeMib: freeMib !== null && freeMib <= totalMib ? freeMib : null }
-          : null;
-        cachedSecondaryGpu = { ts: Date.now(), value };
+        const value=err?null:parseSecondaryNvidiaGpu(stdout,{visibility,order});
+        cachedSecondaryGpu={ts:Date.now(),key,value};
         done(value);
       });
-  }).finally(() => { gpuProbe = undefined; });
+  }).finally(()=>gpuProbes.delete(key));
+  gpuProbes.set(key,run);
+  return run;
 }
 
 const DEFAULT_HOST = '127.0.0.1';
@@ -244,7 +266,18 @@ export function discoverGlimmerAssets(modelDir) {
   return assets;
 }
 
-const discoverAssets = discoverGlimmerAssets;
+// The status endpoint is polled while inference is running. Avoid readdir
+// and stat of every model/LoRA each poll, but force a fresh inventory before
+// explicit selection/launch. TTL also catches growing existing files.
+export function createGlimmerAssetCache({discover=discoverGlimmerAssets,clock=Date.now,ttlMs=3000}={}){
+  let entry=null;
+  return (dir,{force=false}={})=>{
+    const now=clock();
+    if(force||!entry||entry.dir!==dir||now<entry.at||now-entry.at>=ttlMs)
+      entry={dir,at:now,value:discover(dir)};
+    return structuredClone(entry.value);
+  };
+}
 
 function findLlamaServer() {
   if (process.env.STRATA_LLAMA_SERVER_BIN) return resolve(process.env.STRATA_LLAMA_SERVER_BIN);
@@ -286,6 +319,7 @@ async function waitForVramRelease(baseline) {
 // One owner of the local inference process, including the Swift HTTP bridge.
 export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaBin = findLlamaServer() } = {}) {
   const repoRoot = resolve(process.env.STRATA_DESKTOP_REPO || rootDir || join(process.cwd(), '..', '..'));
+  const discoverAssets=createGlimmerAssetCache();
   let child = null;
   let baseline = null;
   // Serialize transitions through process exit AND delayed VRAM release.
@@ -331,7 +365,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       if (!data.data?.some(m => m.id === config.alias)) return null;
       return { status: 'ok', backend: config.backend === 'swift' ? 'Swift' : 'llama-server', model: basename(config.modelPath),
         model_path: config.modelPath, max_ctx: config.effectiveCtx ?? config.ctx,
-        ...(config.backend==='llama'?{requested_ctx:config.ctx,context_evidence:config.effectiveCtx===undefined?'requested-only':'server-reported',...(config.offloadReceipt?{gpu_offload:config.offloadReceipt}:{})}:{}),
+        ...(config.backend==='llama'?{requested_ctx:config.ctx,reported_ctx:config.reportedCtx,context_evidence:config.effectiveCtx===undefined?'requested-only':'server-reported',...(config.offloadReceipt?{gpu_offload:config.offloadReceipt}:{})}:{}),
         dflash2: config.dflash2, loras: [] };
     } catch {
       return null;
@@ -352,7 +386,10 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       const props=await res.json();
       if(props.model_alias!==undefined&&props.model_alias!==config.alias)return;
       const actual=props.default_generation_settings?.n_ctx;
-      if(Number.isSafeInteger(actual)&&actual>0)config.effectiveCtx=Math.min(config.ctx,actual);
+      if(Number.isSafeInteger(actual)&&actual>0){
+        config.reportedCtx=actual;
+        config.effectiveCtx=Math.min(config.ctx,actual);
+      }
     }catch{/* optional read-only receipt, no retry on every status poll */}
   }
 
@@ -555,7 +592,11 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       const alias = 'strata-local-' + createHash('sha256').update(modelPath).digest('hex').slice(0, 20);
       const env = backendEnvironment(process.env);
       // Disable inherited server settings that could redirect the bind or select a remote model.
-      for (const key of Object.keys(env)) if (key.startsWith('LLAMA_ARG_')) delete env[key];
+      for (const key of Object.keys(env)) {
+        const upper=key.toUpperCase();
+        if(['LLAMA_ARG_','LLAMA_SERVER_','LLAMA_RPC_','GGML_RPC_'].some(prefix=>upper.startsWith(prefix))||
+           upper==='GGML_CUDA_ENABLE_UNIFIED_MEMORY')delete env[key];
+      }
       signal.throwIfAborted();
       const gpu2=opts.gpu2??'auto';
       const key=createHash('sha256').update(JSON.stringify([llamaBinaryIdentity(llamaBin),model.file,model.files.map(f=>f.identity),ctx,port,gpu2,Object.entries(env).sort(([a],[b])=>a.localeCompare(b))])).digest('hex');
@@ -573,14 +614,42 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
           return collectStatus(proc,live);
         }
       }
-      const discovery=await discoverLlamaTarget(llamaBin,env,signal);
+      const explicitIds=env.STRATA_LLAMA_TARGET_DEVICES===undefined?null:env.STRATA_LLAMA_TARGET_DEVICES.split(',').map(x=>x.trim());
+      const discovery=await discoverLlamaTarget(llamaBin,env,signal,{explicitIds});
       const cap=explicitVramCapMiB(kfdVramCapEnv(env));
       const bandwidth=env.STRATA_LLAMA_TARGET_BANDWIDTH_GBS;
       const bandwidthGbs=bandwidth===undefined?null:bandwidth.split(',').map(s=>s.trim()?Number(s):NaN);
-      const placement=planTargetGpu({...discovery,model,mode:gpu2,replacing:Boolean(child),ctx,bandwidthGbs,...(cap===null?{}:{amdCapMib:cap})});
-      const args = ['--model', modelPath, '--host', DEFAULT_HOST, '--port', String(port), '--alias', alias,
-        '--ctx-size', String(ctx), '--parallel', '1', '--no-webui', '--no-warmup', ...placement.args];
-      return runManaged(signal, llamaBin, args, env, { backend: 'llama', alias, port, ctx, modelPath, dflash2: false, gpu2, placement },()=>{assertGgufSetCurrent(model);discovery.assertCurrent();},key);
+      // A different backend/binary/visibility policy cannot establish that
+      // its former ID refers to the same physical device.
+      const identity=llamaBinaryIdentity(llamaBin);
+      const receiptKey=JSON.stringify([env.CUDA_VISIBLE_DEVICES??null,env.ROCR_VISIBLE_DEVICES??null,env.HIP_VISIBLE_DEVICES??null,explicitIds]);
+      const previousDevices=activeConfig?.placement?.deviceInventory??[];
+      const reclaimableMib=activeConfig?.backend==='llama'&&activeConfig.deviceProbeIdentity===identity&&activeConfig.deviceReceiptKey===receiptKey
+        ?Object.fromEntries([discovery.devices.amd,discovery.devices.nvidia].filter(Boolean).flatMap(dev=>
+          previousDevices.some(old=>old.id===dev.id&&old.name===dev.name&&old.totalMib===dev.totalMib)&&
+          Number.isFinite(activeConfig.modelBufferMib?.[dev.id])?[[dev.id,activeConfig.modelBufferMib[dev.id]]]:[])):null;
+      const plan = (found,replacing,credit)=>planTargetGpu({...found,model,mode:gpu2,replacing,reclaimableMib:credit,ctx,bandwidthGbs,...(cap===null?{}:{amdCapMib:cap})});
+      let placement;
+      try{placement=plan(discovery,Boolean(child),reclaimableMib);}
+      catch(err){
+        // A resident model's allocation can include unreported KV/scratch.
+        // Treat this as an advisory estimate only, then require a fresh
+        // free-memory preflight after releasing the owned process.
+        if(!child||reclaimableMib===null)throw err;
+        placement=plan(discovery,true,null);
+      }
+      const baseArgs = ['--model', modelPath, '--host', DEFAULT_HOST, '--port', String(port), '--alias', alias,
+        '--ctx-size', String(ctx), '--parallel', '1', '--no-webui', '--no-warmup'];
+      const args=[...baseArgs,...placement.args];
+      let found=discovery;
+      const config={ backend: 'llama', alias, port, ctx, modelPath, dflash2: false, gpu2, placement,deviceProbeIdentity:identity,deviceReceiptKey:receiptKey };
+      const refreshAfterRelease=child?async()=>{
+        found=await discoverLlamaTarget(llamaBin,env,signal,{explicitIds});
+        config.placement=plan(found,false,null);
+        args.splice(baseArgs.length,args.length-baseArgs.length,...config.placement.args);
+      }:null;
+      return runManaged(signal, llamaBin, args, env, config,
+        ()=>{assertGgufSetCurrent(model);found.assertCurrent();},key,refreshAfterRelease);
     }
     const binPath = opts.backend === 'kfd' ? findGlimmerKfdBinary(repoRoot) : findGlimmerBinary(repoRoot, { hipOnly: opts.backend === 'hip' });
     if (opts.backend === 'kfd' && !executable(binPath)) {
@@ -589,7 +658,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     if (!executable(binPath)) {
       throw new Error(`strata-glimmer binary not found at ${binPath}. Build with tools/FAST-BUILD-GLIMMER-LINUX.sh.`);
     }
-    const assets = discoverAssets(findModelDir());
+    const assets = discoverAssets(findModelDir(),{force:true});
     const gpu2Mode = opts.gpu2 === 'cuda' || opts.gpu2 === 'off' || opts.gpu2 === 'auto'
       ? opts.gpu2
       : 'auto';
@@ -718,7 +787,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     },nativeInputCheck);
   }
 
-  async function runManaged(signal, binPath, args, env, config, assertInputs = null, key = null) {
+  async function runManaged(signal, binPath, args, env, config, assertInputs = null, key = null, refreshAfterRelease = null) {
     signal.throwIfAborted();
     Object.assign(operation.info, { modelPath: config.modelPath, backend: config.backend });
     const reusePort = child && activeConfig?.port === config.port;
@@ -732,6 +801,8 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     }
     if (reusePort) await checkPort(config.port);
     signal.throwIfAborted();
+    if(refreshAfterRelease)await refreshAfterRelease();
+    signal.throwIfAborted();
     const { port, ctx, modelPath } = config;
     args[args.indexOf('--port') + 1] = String(port);
     baseline = await vramBaseline();
@@ -739,7 +810,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     assertInputs?.();
     lastError = '';
     activeConfig = config;
-    const proc = spawn(binPath, args, { env, stdio: ['ignore', 'ignore', 'pipe'] });
+    const proc = spawn(binPath, args, { env, stdio: ['ignore', config.placement?'pipe':'ignore', 'pipe'] });
     child = proc;
     if(key!==null)launchKeys.set(proc,key);
     operation.proc = proc;
@@ -750,8 +821,9 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     let spawnErr = null;
     proc.stderr?.on('data', chunk => {
       stderrTail = (stderrTail + String(chunk)).slice(-16384);
-      offload?.push(chunk);
+      offload?.push(chunk,'stderr');
     });
+    proc.stdout?.on('data',chunk=>offload?.push(chunk,'stdout'));
     proc.on('error', err => {
       spawnErr = err;
       if (child !== proc) return;
@@ -790,12 +862,14 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
             throw new Error('llama-server did not confirm all layers on the selected target GPU(s). No chat provider was registered.');
           }
           config.offloadReceipt=observed;
+          config.modelBufferMib=offload.modelBufferMib();
           live.gpu_offload=observed;
           await observeLlamaContext(config,signal);
           signal.throwIfAborted();
           if(child!==proc)throw new Error('Local model startup was superseded');
           if(config.effectiveCtx!==undefined){
             live.max_ctx=config.effectiveCtx;
+            live.reported_ctx=config.reportedCtx;
             live.context_evidence='server-reported';
           }
         }

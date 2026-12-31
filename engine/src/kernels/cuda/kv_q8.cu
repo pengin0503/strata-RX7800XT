@@ -6,6 +6,7 @@
 // R51 Stream 3: eliminate RDNA3 P0 nontemporal load/store hazards in favor of MALL-preserving cached
 // loads/stores on gfx1101, and skip non-resident/no-host KV writes and zero-length gathers early.
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/kv_launch_geometry.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_mall_hint.hpp"
 #include "../hip/kv_stream_disk_gfx1101.hpp"
@@ -85,7 +86,8 @@ void check(const char* what) {
 }
 
 void validate(const QsaShapes& s, const char* what) {
-    if (s.head_dim <= 0 || s.head_dim % KV_Q8_GROUP != 0 || s.n_head_kv <= 0 || s.page_size <= 0) {
+    if (s.head_dim <= 0 || s.head_dim % KV_Q8_GROUP != 0 || s.n_head_kv <= 0 || s.page_size <= 0 ||
+        s.head_dim > INT32_MAX || s.n_head_kv > INT32_MAX || s.page_size > INT32_MAX) {
         std::fprintf(stderr, "kv_q8: %s: head_dim %lld must be a positive multiple of %d\n", what,
                      (long long) s.head_dim, KV_Q8_GROUP);
         std::exit(1);
@@ -109,7 +111,7 @@ __device__ __forceinline__ int8_t quantize_q8_elem(float x, float sf, bool valid
 }
 
 // Lock-free atomic env parser for STRATA_Q8_GATHER_WIDE (default ON = 1; =0 disables wide/x16 gather for A/B).
-bool q8_gather_wide_enabled() noexcept {
+[[maybe_unused]] bool q8_gather_wide_enabled() noexcept {
     static std::atomic<int> cached{-1};
     int v = cached.load(std::memory_order_acquire);
     if (v < 0) {
@@ -144,7 +146,7 @@ bool kv_q8_nt_stream_on(uint64_t kv_bytes) noexcept {
 // MULTI (S26 STRATA_LFUSE): blockIdx.z = 2 * token + (K / V); token j reads step + j * step_stride and its rows at
 // kcur / vcur + j * cur_stride - every token's code is the single launch's.
 // R28: Single-Wave32 (32 threads = KV_Q8_GROUP / 2) barrier-free float2 load + uint16_t packed store (zero LDS).
-template <bool MULTI = false>
+template <bool MULTI = false, bool ALIGNED = true>
 __global__ void __launch_bounds__(KV_Q8_GROUP / 2, 8)
 kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
                     uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
@@ -172,7 +174,8 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     const int groups = head_dim / KV_Q8_GROUP;
     const float* src = is_v ? vcur : kcur;
     const size_t base = (size_t) h * head_dim + (size_t) g * KV_Q8_GROUP + (size_t) (t << 1);
-    const float2 v2 = __ldg(reinterpret_cast<const float2*>(src + base));
+    const float2 v2 = ALIGNED ? __ldg(reinterpret_cast<const float2*>(src + base))
+                               : make_float2(__ldg(src + base), __ldg(src + base + 1));
     const float x0 = sanitize_finite(v2.x);
     const float x1 = sanitize_finite(v2.y);
     // max |x| over the 64 values: single in-register Wave32 DPP reduction (zero LDS, zero barrier).
@@ -312,17 +315,17 @@ __global__ void __launch_bounds__(256, 2)
 kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
                     const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
-                    const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
+                    const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size, int max_ids,
                     uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
-    const long long n_ids = (long long) __ldg(step + kStepWidth);
+    const long long n_ids = min(__ldg(step + kStepWidth), max_ids);
     if (n_ids <= 0) return;
     const int per = head_dim / 4;
     const long long total = n_ids * kv_heads * per;
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
     if (i >= total) return;
     const long long id = i / (kv_heads * (long long) per);
-    const int rem = (int) (i % (kv_heads * (long long) per));
-    const int h = rem / per, q4 = rem - h * per;
+    const long long rem = i % (kv_heads * (long long) per);
+    const int h = int(rem / per), q4 = int(rem % per);
     const long long dst = (id * kv_heads + h) * (long long) per + q4;
     const bool ps4 = (page_size == 4);
     const int cell = __ldg(ids + id);
@@ -362,17 +365,17 @@ __global__ void __launch_bounds__(256, 2)
 kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
                          const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
                          const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
-                         const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
+                         const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size, int max_ids,
                          uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
-    const long long n_ids = (long long) __ldg(step + kStepWidth);
+    const long long n_ids = min(__ldg(step + kStepWidth), max_ids);
     if (n_ids <= 0) return;
     const int per = head_dim / 8;
     const long long total = n_ids * kv_heads * per;
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
     if (i >= total) return;
     const long long id = i / (kv_heads * (long long) per);
-    const int rem = (int) (i % (kv_heads * (long long) per));
-    const int h = rem / per, q8 = rem - h * per;
+    const long long rem = i % (kv_heads * (long long) per);
+    const int h = int(rem / per), q8 = int(rem % per);
     const long long dst = (id * kv_heads + h) * (long long) per + q8;
     const bool ps4 = (page_size == 4);
     const int cell = __ldg(ids + id);
@@ -408,17 +411,17 @@ __global__ void __launch_bounds__(256, 2)
 kv_gather_q8_x16_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
                         const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
                         const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
-                        const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
+                        const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size, int max_ids,
                         uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
-    const long long n_ids = (long long) __ldg(step + kStepWidth);
+    const long long n_ids = min(__ldg(step + kStepWidth), max_ids);
     if (n_ids <= 0) return;
     const int per = head_dim / 16;
     const long long total = n_ids * kv_heads * per;
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
     if (i >= total) return;
     const long long id = i / (kv_heads * (long long) per);
-    const int rem = (int) (i % (kv_heads * (long long) per));
-    const int h = rem / per, q16 = rem - h * per;
+    const long long rem = i % (kv_heads * (long long) per);
+    const int h = int(rem / per), q16 = int(rem % per);
     const long long dst2 = ((id * kv_heads + h) * (long long) per + q16) * 2;
     const bool ps4 = (page_size == 4);
     const int cell = __ldg(ids + id);
@@ -506,9 +509,10 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
         return;
     }
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), 2);
-    kv_append_q8_kernel<<<grid, KV_Q8_GROUP / 2, 0, (cudaStream_t) stream>>>(
+    const bool aligned = ((reinterpret_cast<uintptr_t>(kcur) | reinterpret_cast<uintptr_t>(vcur)) & 7u) == 0;
+    (aligned ? kv_append_q8_kernel<false, true> : kv_append_q8_kernel<false, false>)<<<grid, KV_Q8_GROUP / 2, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{});
+        (int) s.page_size, host ? *host : KvHostPools{}, 0, 0);
     check("kv_append_q8 launch");
 }
 
@@ -517,23 +521,27 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
                         int n_tok, const QsaShapes& s, void* stream, const KvHostPools* host) {
     validate(s, "kv_append_q8 (steps)");
     if (n_tok < 1) return;
-    if (n_tok > 32767) {
-        std::fprintf(stderr, "kv_q8: kv_append_q8 (steps): n_tok %d exceeds max gridDim.z/2 (32767)\n", n_tok);
-        std::exit(1);
+    const bool x4 = (cur_stride & 3) == 0 && can_append_x4(k_q, v_q, kcur, vcur, s, host);
+    const bool aligned = (cur_stride & 1) == 0 &&
+        ((reinterpret_cast<uintptr_t>(kcur) | reinterpret_cast<uintptr_t>(vcur)) & 7u) == 0;
+    for (int offset = 0; offset < n_tok;) {
+        const int chunk = kv_step_chunk(n_tok - offset, 2);
+        const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / (x4 ? 2 * KV_Q8_GROUP : KV_Q8_GROUP)), (unsigned) (2 * chunk));
+        const size_t step_off = size_t(offset) * step_stride, cur_off = size_t(offset) * cur_stride;
+        if (x4) {
+            kv_append_q8_x4_kernel<true><<<grid, 32, 0, (cudaStream_t) stream>>>(
+                k_q, v_q, k_scale, v_scale, page_table, step + step_off, kcur + cur_off, vcur + cur_off,
+                (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+                host ? *host : KvHostPools{}, step_stride, cur_stride);
+        } else {
+            (aligned ? kv_append_q8_kernel<true, true> : kv_append_q8_kernel<true, false>)<<<grid, KV_Q8_GROUP / 2, 0, (cudaStream_t) stream>>>(
+                k_q, v_q, k_scale, v_scale, page_table, step + step_off, kcur + cur_off, vcur + cur_off,
+                (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+                host ? *host : KvHostPools{}, step_stride, cur_stride);
+        }
+        check(x4 ? "kv_append_q8_x4 (steps) launch" : "kv_append_q8 (steps) launch");
+        offset += chunk;
     }
-    if ((cur_stride & 3) == 0 && can_append_x4(k_q, v_q, kcur, vcur, s, host)) {
-        const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / (2 * KV_Q8_GROUP)), (unsigned) (2 * n_tok));
-        kv_append_q8_x4_kernel<true><<<grid, 32, 0, (cudaStream_t) stream>>>(
-            k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-            (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride);
-        check("kv_append_q8_x4 (steps) launch");
-        return;
-    }
-    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * n_tok));
-    kv_append_q8_kernel<true><<<grid, KV_Q8_GROUP / 2, 0, (cudaStream_t) stream>>>(
-        k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride);
-    check("kv_append_q8 (steps) launch");
 }
 
 void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_scale, const uint16_t* v_scale,
@@ -554,24 +562,37 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
     const uint64_t kv_bytes = estimate_kv_working_set_bytes(1, max_ids, s.n_head_kv, bytes_per_cell);
     const bool nt_stream = kv_q8_nt_stream_on(kv_bytes);
     auto calc_blocks = [&](int vec_w, const char* tag) -> unsigned {
-        const long long blocks_ll = (max_ids * s.n_head_kv * (s.head_dim / vec_w) + 255) / 256;
-        if (blocks_ll <= 0 || blocks_ll > (long long) UINT32_MAX) {
-            std::fprintf(stderr, "kv_q8: %s: grid blocks %lld out of range\n", tag, blocks_ll);
+        const unsigned blocks = kv_gather_grid(max_ids, s.n_head_kv, s.head_dim / vec_w, 256);
+        if (!blocks) {
+            std::fprintf(stderr, "kv_q8: %s: invalid gather geometry or grid exceeds limit\n", tag);
             std::exit(1);
         }
-        return (unsigned) blocks_ll;
+        return blocks;
     };
 #if defined(__HIP_PLATFORM_AMD__)
-    if (q8_gather_wide_enabled()) {
+    const bool wide = q8_gather_wide_enabled();
+    constexpr int min_x16_work = 60 * 128;
+#else
+    // Opt-in on CUDA; keep existing x4 route by default, use actual SM count for x16.
+    static const bool requested = [] {
+        const char* v = std::getenv("STRATA_CUDA_KV_Q8_WIDE");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    int device = 0, sms = 0;
+    const bool wide = requested && cudaGetDevice(&device) == cudaSuccess &&
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess && sms > 0;
+    const int min_x16_work = sms * 128;
+#endif
+    if (wide) {
         const bool align16 =
             (((reinterpret_cast<uintptr_t>(k_q) | reinterpret_cast<uintptr_t>(v_q) |
                reinterpret_cast<uintptr_t>(k_scratch) | reinterpret_cast<uintptr_t>(v_scratch)) & 15u) == 0u);
-        const long long total_x16 = max_ids * s.n_head_kv * (s.head_dim / 16);
+        const unsigned blocks16 = kv_gather_grid(max_ids, s.n_head_kv, s.head_dim / 16, 256);
         // Prefer 16-wide (uint4 load -> 2x uint4 store) once there are enough threads to saturate 60 CUs.
-        if (align16 && total_x16 >= 60LL * 128LL) {
-            const unsigned blocks = calc_blocks(16, "kv_gather_q8 x16");
+        if (align16 && blocks16 && uint64_t(max_ids) * s.n_head_kv * (s.head_dim / 16) >= uint64_t(min_x16_work)) {
+            const unsigned blocks = blocks16;
             (nt_stream ? kv_gather_q8_x16_kernel<true> : kv_gather_q8_x16_kernel<false>)<<<blocks, 256, 0, (cudaStream_t) stream>>>(
-                k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+                k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, (int) max_ids,
                 k_scratch, v_scratch);
             check("kv_gather_q8 x16 launch");
             return;
@@ -582,19 +603,19 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
         if (wide_aligned) {
             const unsigned blocks = calc_blocks(8, "kv_gather_q8 wide");
             (nt_stream ? kv_gather_q8_wide_kernel<true> : kv_gather_q8_wide_kernel<false>)<<<blocks, 256, 0, (cudaStream_t) stream>>>(
-                k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+                k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, (int) max_ids,
                 k_scratch, v_scratch);
             check("kv_gather_q8 wide launch");
             return;
         }
     }
-#elif defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIP_PLATFORM_AMD__)
     const bool wide_aligned = (((reinterpret_cast<uintptr_t>(k_q) | reinterpret_cast<uintptr_t>(v_q)) & 7u) == 0u) &&
                               (((reinterpret_cast<uintptr_t>(k_scratch) | reinterpret_cast<uintptr_t>(v_scratch)) & 15u) == 0u);
     if (pre75_q8_gather() && wide_aligned) {
         const unsigned blocks = calc_blocks(8, "kv_gather_q8 wide");
         (nt_stream ? kv_gather_q8_wide_kernel<true> : kv_gather_q8_wide_kernel<false>)<<<blocks, 256, 0, (cudaStream_t) stream>>>(
-            k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+            k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, (int) max_ids,
             k_scratch, v_scratch);
         check("kv_gather_q8 wide launch");
         return;
@@ -602,7 +623,7 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
 #endif
     const unsigned blocks = calc_blocks(4, "kv_gather_q8");
     (nt_stream ? kv_gather_q8_kernel<true> : kv_gather_q8_kernel<false>)<<<blocks, 256, 0, (cudaStream_t) stream>>>(
-        k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+        k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, (int) max_ids,
         k_scratch, v_scratch);
     check("kv_gather_q8 launch");
 }

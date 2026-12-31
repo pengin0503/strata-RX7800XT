@@ -380,17 +380,25 @@ struct SwaCheckpointPlan {
     uint64_t bytes{0};
 
     [[nodiscard]] std::optional<Packets> packets(uint64_t fence, uint32_t seq,
-                                                 bool restore) const noexcept {
+                                                 bool restore, bool coalesce=false) const noexcept {
         if (!count || count > max_spans || !fence || (fence & 3ull)) return std::nullopt;
         Packets p;
         sdma6::CommandWriter w{p.words.data(), static_cast<uint32_t>(p.words.size()), 0};
+        sdma6::LinearCopyRuns runs{};
+        uint64_t copied=0;
         for (uint32_t i = 0; i < count; ++i) {
             const auto& s = spans[i];
-            if (!s.gpu_va || !s.host_va || !s.bytes || s.bytes > (1u << 30)) return std::nullopt;
-            w.copy_linear(restore ? s.host_va : s.gpu_va,
-                          restore ? s.gpu_va : s.host_va, s.bytes);
+            if (!s.bytes||s.bytes>bytes-copied) return std::nullopt;
+            if(coalesce)runs.add(w,restore ? s.host_va : s.gpu_va,
+                                  restore ? s.gpu_va : s.host_va, s.bytes);
+            else w.copy_linear(restore ? s.host_va : s.gpu_va,
+                               restore ? s.gpu_va : s.host_va,s.bytes);
+            copied+=s.bytes;
         }
+        if(copied!=bytes)return std::nullopt;
+        runs.flush(w);
         w.fence32(fence, seq, sdma6::MTYPE_UC, /*sys=*/true, /*snp=*/true);
+        if(!w.valid())return std::nullopt;
         p.count = w.count_dw;
         return p;
     }

@@ -10617,9 +10617,9 @@ def own_path_gguf_in(folder: Path) -> Path | None:
     """--gguf-dir for a family with an engine path of its own (one GGUF file): the folder's one model file when it is not under the
     published name (a renamed copy, another maker's build of the same model; #5869). The picture reader (mmproj*) and unfinished
     downloads (.part) do not count. None when there is not exactly one."""
-    from strata_control.models import is_primary_gguf
+    from strata_control.models import is_primary_gguf_file
     try:
-        found = [p for p in Path(folder).iterdir() if is_primary_gguf(p.name) and p.is_file()]
+        found = [p for p in Path(folder).iterdir() if p.is_file() and is_primary_gguf_file(p)]
     except OSError:
         return None
     return found[0] if len(found) == 1 else None

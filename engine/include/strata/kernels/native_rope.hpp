@@ -1,14 +1,23 @@
 #pragma once
 
 #include "strata/kernels/rope_scaling.hpp"
+#include <cstddef>
 
 namespace strata::kernels {
+// CUDA/HIP portable Y-grid limit. Keep existing launches identical for short windows.
+constexpr int rope_row_chunk(int remaining) noexcept {
+    return remaining > 65535 ? 65535 : remaining;
+}
+constexpr bool native_text_rope_shape(int width, int rotation) noexcept {
+    return width > 0 && (width & 1) == 0 && rotation > 0 &&
+           (rotation & 1) == 0 && rotation <= width;
+}
 void native_rope_set_enabled(bool enabled);
 bool native_rope_enabled();
 
-// Pinned CUDA text-only IMRoPE: F32 rows, 64 rotated channels, equal text positions in all four
-// IMRoPE sections. Each device position must be nonnegative. The position buffer remains live
-// through graph replay. Supports head_dim 128/256 and exact x==out; partial overlap is rejected.
+// Native NeoX F32 rows, any positive even rotation no wider than the even head dimension.
+// A registered multimodal position table describes the 64-channel IMRoPE layout only. Each device position must be nonnegative. The position buffer remains live
+// through graph replay. Supports long row windows and exact x==out; partial overlap is rejected.
 // Explicit stream required. No allocation or synchronization.
 //
 // The scaling (rope_scaling.hpp) rides in as the resolved process config: none reproduces the
@@ -23,6 +32,10 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
 struct RopePositionLayout {
     int heads = 0;
     int pitch = 0;
+    constexpr std::size_t position_count(int rows) const noexcept {
+        return heads ? std::size_t(rows / heads - 1) * std::size_t(pitch) + heads
+                     : std::size_t(rows);
+    }
     constexpr bool valid(int rows) const {
         return rows > 0 && ((heads == 0 && pitch == 0) ||
                             (heads > 0 && pitch >= heads && rows % heads == 0));

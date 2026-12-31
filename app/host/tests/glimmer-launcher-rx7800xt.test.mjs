@@ -415,3 +415,63 @@ require('node:http').createServer((req, res) => {
   await assert.rejects(launcher.start(opts), /stopping/);
   assert.equal((await stop).running, false);
 });
+
+test('secondary GPU inventory never guesses a CUDA ordinal across ambiguous NVIDIA cards',async()=>{
+ const {parseSecondaryNvidiaGpu}=await import('../server/glimmer-launcher.mjs');
+ const list='GPU-aaaa,00000000:0B:00.0,NVIDIA RTX 3060,12288,11264\nGPU-bbbb,0000:03:00.0,NVIDIA RTX 4090,24576,22528';
+ assert.equal(parseSecondaryNvidiaGpu(list),null);
+ assert.equal(parseSecondaryNvidiaGpu(list,{visibility:'1'}),null);
+ assert.equal(parseSecondaryNvidiaGpu(list,{visibility:'GPU-aaaa'}).busId,'0000:0b:00.0');
+ assert.equal(parseSecondaryNvidiaGpu(list,{visibility:'0',order:'PCI_BUS_ID'}).uuid,'GPU-bbbb');
+ assert.equal(parseSecondaryNvidiaGpu(list.split('\n')[0],{visibility:''}),null);
+});
+
+test('explicit device launch and replacement use post-release free memory and stdout/stderr proof',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'llama-device-refresh-'));
+ const bin=join(dir,'llama-server'),a=join(dir,'a.gguf'),b=join(dir,'b.gguf');
+ const previous=Object.fromEntries(['STRATA_LLAMA_TARGET_DEVICES','GGML_CUDA_ENABLE_UNIFIED_MEMORY','LLAMA_RPC_ENDPOINTS'].map(k=>[k,process.env[k]]));
+ Object.assign(process.env,{STRATA_LLAMA_TARGET_DEVICES:'ROCm2,CUDA4',GGML_CUDA_ENABLE_UNIFIED_MEMORY:'1',LLAMA_RPC_ENDPOINTS:'wrong-host'});
+ const launcher=createGlimmerLauncher({llamaBin:bin,dataDir:dir,modelProviders:null});
+ t.after(async()=>{await launcher.stop();for(const [k,v] of Object.entries(previous))if(v===undefined)delete process.env[k];else process.env[k]=v;rmSync(dir,{recursive:true,force:true});});
+ ggufFixture(a);ggufFixture(b);
+ writeFileSync(bin,`#!/usr/bin/env node
+ const fs=require('node:fs'), path=require('node:path'), base=path.dirname(__filename);
+ const arg=k=>process.argv[process.argv.indexOf(k)+1];
+ if(process.argv.includes('--help')){console.log('--device --split-mode --gpu-layers --tensor-split --fit');process.exit(0);}
+ if(process.argv.includes('--list-devices')){
+   const running=fs.existsSync(path.join(base,'running'));fs.appendFileSync(path.join(base,'probes'),running?'busy\\n':'free\\n');
+   const f=running?200:11000;
+   console.log('ROCm2: AMD Radeon RX 7700 XT (12000 MiB, '+f+' MiB free)\\nCUDA4: NVIDIA RTX 3060 Ti (12000 MiB, '+f+' MiB free)');
+   process.exit(0);
+ }
+ fs.writeFileSync(path.join(base,'running'),'1');
+ fs.writeFileSync(arg('--model')+'.env',JSON.stringify([process.env.GGML_CUDA_ENABLE_UNIFIED_MEMORY??null,process.env.LLAMA_RPC_ENDPOINTS??null,arg('--device')]));
+ process.on('SIGTERM',()=>{fs.unlinkSync(path.join(base,'running'));process.exit(0);});
+ console.log('offloaded 49/49 layers to GPU');
+ console.error('ROCm2 model buffer size = 2000 MiB');
+ console.log('CUDA4 model buffer size = 2000 MiB');
+ require('node:http').createServer((req,res)=>res.end(JSON.stringify(req.url==='/props'?{model_alias:arg('--alias'),default_generation_settings:{n_ctx:8192}}:{data:[{id:arg('--alias')}]}))).listen(+arg('--port'),'127.0.0.1');
+ `,{mode:0o755});
+ const first=await launcher.start({backend:'llama',modelPath:a,port:0,gpu2:'cuda',ctx:4096});
+ assert.equal(first.running,true);
+ assert.deepEqual(JSON.parse(readFileSync(a+'.env','utf8')),[null,null,'ROCm2,CUDA4']);
+ assert.equal(first.activeConfig.reportedCtx,8192);
+ const second=await launcher.start({backend:'llama',modelPath:b,port:0,gpu2:'cuda',ctx:4096});
+ assert.equal(second.running,true);
+ assert.notEqual(second.managedPid,first.managedPid);
+ assert.equal(second.activeConfig.placement.budgetEvidence,'current-free-memory');
+ assert.equal(readFileSync(join(dir,'probes'),'utf8'),'free\nbusy\nfree\n');
+});
+
+test('status asset inventory coalesces repeated scans, refreshes explicit launch and isolates mutations',async()=>{
+ const {createGlimmerAssetCache}=await import('../server/glimmer-launcher.mjs');
+ let now=1,calls=0;
+ const lookup=createGlimmerAssetCache({clock:()=>now,discover:dir=>({dir,baseModels:[{size:++calls}]})});
+ for(let i=0;i<20;i++){const v=lookup('/model');v.baseModels[0].size=0;}
+ assert.equal(calls,1);
+ assert.equal(lookup('/model').baseModels[0].size,1);
+ now=3001;
+ assert.equal(lookup('/model').baseModels[0].size,2);
+ assert.equal(lookup('/model',{force:true}).baseModels[0].size,3);
+ assert.equal(lookup('/other').baseModels[0].size,4);
+});

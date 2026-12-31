@@ -1,6 +1,7 @@
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/expert_transport_plan.hpp"
 #include "strata/core/expert_helper_fill.hpp"
+#include "strata/core/expert_helper_plan.hpp"
 #include "strata/core/device_error_exit.hpp"
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/remote_expert_opt.hpp"
@@ -26,7 +27,7 @@ namespace strata::core {
 namespace {
 constexpr int64_t H = strata::kernels::cpu::H;
 constexpr int64_t FF = strata::kernels::cpu::FF;
-constexpr int64_t CAP = strata::kernels::kWindowMaxT * 10;   // a window's rows x top-10
+constexpr int64_t CAP = strata::kernels::kWindowMaxT * std::max<int64_t>(1,strata::core::kCompiledGeometry.n_expert_used);   // the compiled routing geometry
 constexpr uint64_t kRx7800XtSafeHipCapBytes = 14848ULL << 20;  // 14.50 GiB Safe HIP Cap
 constexpr uint64_t kFreeMarginBytes = 512ULL << 20;            // WDDM / driver headroom
 constexpr size_t kRowFloatBytes = (size_t) CAP * (size_t) H * sizeof(float);
@@ -37,12 +38,6 @@ constexpr size_t kQ8ScaleBytes = (size_t) strata::kernels::kWindowMaxT * (size_t
 bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) {
     if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
     out = a * b;
-    return true;
-}
-
-bool align_up_256(uint64_t v, uint64_t& out) {
-    if (v > std::numeric_limits<uint64_t>::max() - 255ULL) return false;
-    out = (v + 255ULL) & ~255ULL;
     return true;
 }
 
@@ -232,9 +227,10 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     int64_t ff = FF;
     if (lay.native)
         for (const auto& f : lay.fmt) ff = (std::max)(ff, static_cast<int64_t>(f.n_ff));
-    const size_t scratch = (std::max)(
-        (size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, H, ff),
-        strata::kernels::native_expert_scratch_bytes(CAP, ff));
+    bool had_gu=false;
+    if(lay.native)for(const auto& f:lay.fmt)had_gu|=f.had_gu;
+    const size_t scratch=lay.native?strata::kernels::native_expert_scratch_bytes(CAP,ff):
+        (size_t)strata::kernels::moe_hit_grouped_scratch_bytes(CAP,H,ff);
     const size_t meta_bytes = sizeof(RemoteMeta) + (remote_opt_ ? remote_opt_->metadata_bytes() : 0);
     const bool allocated =
         check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err, device) &&
@@ -243,11 +239,11 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         check(cudaHostAlloc(&h_meta_, meta_bytes, cudaHostAllocPortable), "metadata staging", err, device) &&
         check(cudaMalloc((void**) &d_x_, kInputFloatBytes), "input", err, device) &&
         check(cudaMalloc((void**) &d_out_, kRowFloatBytes), "result", err, device) &&
-        check(cudaMalloc((void**) &d_q8_, kQ8ActBytes), "activation", err, device) &&
-        check(cudaMalloc((void**) &d_scales_, kQ8ScaleBytes), "activation scales", err, device) &&
+        check(cudaMalloc((void**) &d_q8_, lay.native?kQ8ActBytes:size_t(strata::kernels::kWindowMaxT)*H), "activation", err, device) &&
+        (lay.native || check(cudaMalloc((void**) &d_scales_, kQ8ScaleBytes), "activation scales", err, device)) &&
         check(cudaMalloc(&d_scratch_, scratch), "scratch", err, device) &&
         check(cudaMalloc(&d_meta_, meta_bytes), "group metadata", err, device) &&
-        (!strata::kernels::cpu::hadamard_spec().any() ||
+        (!had_gu ||
          check(cudaMalloc((void**) &d_xr_, kInputFloatBytes), "rotated input", err, device));
     if (!allocated) { close(); return false; }
     if (!check(cudaStreamCreateWithFlags(&read_stream_, cudaStreamNonBlocking), "cache read stream", err, device)) {
@@ -261,39 +257,28 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     size_t free_bytes = 0, total_bytes = 0;
     if (!check(cudaMemGetInfo(&free_bytes, &total_bytes), "free memory", err, device)) { close(); return false; }
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
-    // RX 7800 XT (gfx1101) Win11 WDDM Safe HIP Cap awareness: never exceed 14848 MiB.
-    const uint64_t usable_bytes = (std::min)(static_cast<uint64_t>(free_bytes), kRx7800XtSafeHipCapBytes);
+    // The measured 16-GiB gfx1101 WDDM limit is not a blanket cap for
+    // 24/32-GiB cards, integrated GPUs or a different RDNA generation.
+    cudaDeviceProp prop{};
+    const bool target=cudaGetDeviceProperties(&prop,device)==cudaSuccess &&
+        std::strncmp(prop.gcnArchName,"gfx1101",7)==0 &&
+        total_bytes>=(15ull<<30) && total_bytes<=(16ull<<30);
+    const uint64_t usable_bytes=target?std::min<uint64_t>(free_bytes,kRx7800XtSafeHipCapBytes):free_bytes;
 #else
     const uint64_t usable_bytes = (uint64_t) free_bytes;
 #endif
-    uint64_t needed = 0;
-    std::vector<std::pair<int32_t, int32_t>> selected;
-    selected.reserve(static_cast<size_t>((std::min)(static_cast<uint64_t>(slots), total_pairs)));
-    std::vector<uint8_t> picked(claimed.size(), 0);
-    for (const auto& pair : ranked) {
-        if (pair.first < 0 || pair.first >= layers || pair.second < 0 || pair.second >= experts) continue;
-        const size_t index = (size_t) pair.first * (size_t) experts + (size_t) pair.second;
-        if (primary.slot_of(pair.first, pair.second) < 0 && !claimed[index] && !picked[index]) {
-            uint64_t bytes = lay.max_blob;
-            if (lay.native && !align_up_256((uint64_t) lay.blob_bytes(pair.first), bytes)) break;
-            if (auto_size && exceeds_budget(needed, bytes, kFreeMarginBytes, usable_bytes)) continue;
-            if (bytes > std::numeric_limits<uint64_t>::max() - needed) break;
-            selected.push_back(pair);
-            needed += bytes;
-            picked[index] = 1;
-            if ((int) selected.size() >= slots) break;
-        }
-    }
+    const uint64_t budget=usable_bytes>kFreeMarginBytes?usable_bytes-kFreeMarginBytes:0;
+    auto selection=select_helper_experts(ranked,layers,experts,slots,budget,auto_size,lay.native,
+        lay.max_blob,&claimed,[&](int32_t l,int32_t e){return primary.peek_slot(l,e)>=0;},
+        [&](int32_t l){return lay.blob_bytes(l);});
+    auto& selected=selection.experts;
+    const uint64_t needed=selection.bytes;
     if (selected.empty()) {
         err = dev_prefix(device) + (auto_size ? "no unclaimed expert fits with 512 MiB free"
                                               : "no unclaimed experts remain");
         close(); return false;
     }
-    std::vector<int64_t> sizes;
-    if (lay.native) {
-        sizes.reserve(selected.size());
-        for (const auto& pair : selected) sizes.push_back((int64_t) lay.blob_bytes(pair.first));
-    }
+    const auto& sizes=selection.native_sizes;
     if (exceeds_budget(needed, 0, kFreeMarginBytes, usable_bytes)) {
         err = dev_prefix(device) + "slots leave less than 512 MiB free; reduce --expert-cache-device" +
               std::to_string(device);
@@ -437,7 +422,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     const bool compact = compact_expert_transport_enabled();
     int64_t input_rows = n_tok;
     if (compact) {
-        int32_t remap[CAP], used[CAP];
+        int32_t remap[strata::kernels::kWindowMaxT], used[strata::kernels::kWindowMaxT];
         input_rows = (int64_t) compact_expert_token_rows(tok_.data(), tok_.size(), n_tok, remap, used);
         if (input_rows <= 0) { err = dev_prefix(device_) + "invalid compact token plan"; return false; }
         copy_expert_input_rows(h_x_, x, H, used, (size_t) input_rows);
@@ -587,14 +572,15 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
         const int32_t slot = cache_.slot_of(layers[i], experts[i]);
         if (slot < 0) continue;
         const size_t bytes = (size_t) lay.blob_bytes(layers[i]);
-        if (!bytes || bytes > cache_.slot_capacity(slot) || !cache_.device_slot(slot)) {
+        const auto* ptr=cache_.device_slot(slot);
+        if (!bytes || bytes > cache_.slot_capacity(slot) || !ptr) {
             err = dev_prefix(device_) + "cache read: invalid resident byte extent";
             if (queued) if (const auto fence = cudaStreamSynchronize(read_stream_); fence != cudaSuccess)
                 exit_device_error("remote expert read: outstanding D2H", cudaGetErrorString(fence));
             return false;
         }
         if (bytes > 0) {
-            if (!check(cudaMemcpyAsync(dst[i], cache_.device_slot(slot), bytes, cudaMemcpyDeviceToHost, read_stream_),
+            if (!check(cudaMemcpyAsync(dst[i], ptr, bytes, cudaMemcpyDeviceToHost, read_stream_),
                        "cache read", err, device_)) {
                 if (const auto fence = cudaStreamSynchronize(read_stream_); fence != cudaSuccess)
                     exit_device_error("remote expert read: outstanding D2H", cudaGetErrorString(fence));
@@ -611,12 +597,12 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
 }
 
 bool RemotePrefillSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
-    if (dst != nullptr && layer >= 0 && layer <= INT32_MAX && expert >= 0 && expert <= INT32_MAX && from_helper(layer, expert)) {
+    if (dst != nullptr && layer >= 0 && layer <= INT32_MAX && expert >= 0 && expert <= INT32_MAX && !fallback_.pinned(layer,expert)) {
         const int32_t l = (int32_t) layer, e = (int32_t) expert;
         uint8_t* d = dst;
         std::string err;
         for (RemoteExperts* h : helpers_) {
-            if (h == nullptr) continue;
+            if (h == nullptr || !h->holds(layer,e)) continue;
             uint8_t got = 0;
             const bool ok = h->copy_cached_blobs(&l, &e, &d, 1, &got, err);
             if (got) {
@@ -636,47 +622,33 @@ bool RemotePrefillSource::copy_blobs(const int32_t* layers, const int32_t* exper
     if (n == 0) return true;
     if (layers == nullptr || experts == nullptr || dst == nullptr) return false;
     if (helpers_.empty()) return fallback_.copy_blobs(layers, experts, dst, n);
-    thread_local std::vector<int32_t> hl, he;
-    thread_local std::vector<uint8_t*> hd;
-    thread_local std::vector<size_t> idx;
-    thread_local std::vector<uint8_t> got;
-    thread_local std::vector<uint8_t> served;
-    thread_local std::vector<int32_t> ml, me;
+    thread_local std::vector<HelperReadBatch> batches;
+    thread_local std::vector<uint8_t> got,served;
+    thread_local std::vector<int32_t> ml,me;
     thread_local std::vector<uint8_t*> md;
-    thread_local std::vector<int> which;
-    which.assign(n, -1);
-    bool any_helper = false;
-    for (size_t i = 0; i < n; ++i) {
-        if (dst[i] == nullptr || fallback_.pinned(layers[i], experts[i])) continue;
-        for (size_t k = 0; k < helpers_.size(); ++k)
-            if (helpers_[k] != nullptr && helpers_[k]->holds(layers[i], experts[i])) {
-                which[i] = (int) k;
-                any_helper = true;
-                break;
-            }
-    }
-    if (!any_helper) return fallback_.copy_blobs(layers, experts, dst, n);
-    served.assign(n, 0);
-    uint64_t blobs = 0, bytes = 0;
-    const auto& lay = strata::kernels::cpu::expert_layout();
+    auto owner=[&](int32_t l,int32_t e) {
+        if(fallback_.pinned(l,e))return helpers_.size();
+        for(size_t k=0;k<helpers_.size();++k)
+            if(helpers_[k]&&helpers_[k]->holds(l,e))return k;
+        return helpers_.size();
+    };
+    if(!group_helper_reads(layers,experts,dst,n,helpers_.size(),owner,batches))
+        return fallback_.copy_blobs(layers,experts,dst,n);
+    served.assign(n,0);
+    uint64_t blobs=0,bytes=0;
+    const auto& lay=strata::kernels::cpu::expert_layout();
     std::string err;
-    for (size_t k = 0; k < helpers_.size(); ++k) {
-        if (helpers_[k] == nullptr) continue;
-        hl.clear(); he.clear(); hd.clear(); idx.clear();
-        for (size_t i = 0; i < n; ++i)
-            if (which[i] == (int) k) {
-                hl.push_back(layers[i]); he.push_back(experts[i]); hd.push_back(dst[i]); idx.push_back(i);
-            }
-        if (hl.empty()) continue;
-        got.assign(hl.size(), 0);
+    for(size_t k=0;k<batches.size();++k) {
+        auto& b=batches[k];
+        if(b.original.empty())continue;
+        got.resize(b.original.size());
         err.clear();
-        if (!helpers_[k]->copy_cached_blobs(hl.data(), he.data(), hd.data(), hl.size(), got.data(), err)) warn(err);
-        for (size_t j = 0; j < got.size(); ++j)
-            if (got[j]) {
-                served[idx[j]] = 1;
-                ++blobs;
-                bytes += lay.blob_bytes(hl[j]);
-            }
+        if(!helpers_[k]->copy_cached_blobs(b.layers.data(),b.experts.data(),b.dst.data(),
+                                           b.original.size(),got.data(),err))warn(err);
+        for(size_t j=0;j<got.size();++j)if(got[j]) {
+            served[b.original[j]]=1;
+            ++blobs;bytes+=lay.blob_bytes(b.layers[j]);
+        }
     }
     if (blobs != 0) {
         helper_blobs_.fetch_add(blobs, std::memory_order_relaxed);

@@ -459,8 +459,42 @@ void test_rx7800xt_memory_and_bandwidth_metrics() {
 
 } // namespace
 
+void test_fused_kld_workspace_and_extreme_pack() {
+  using namespace strata::nemochonk;
+  uint32_t rng=19;
+  for(size_t n:{1U,7U,97U,4096U})for(unsigned rep=0;rep<64;++rep){
+    std::vector<float> p(n),q(n);
+    for(size_t i=0;i<n;++i){
+      rng=rng*1664525U+1013904223U;p[i]=float(rng%19U)*0.25f;
+      rng=rng*1664525U+1013904223U;q[i]=float(rng%13U)*0.0625f;
+      if(i%11U==0U && rep%5U==0U)q[i]=std::numeric_limits<float>::quiet_NaN();
+      if(rep==0U)p[i]=0;
+      if(rep==1U)q[i]=0;
+    }
+    const double a=compute_kl_divergence_nats(p,compute_exact_speculative_marginal(p,q));
+    const double b=compute_exact_speculative_kld_nats(p,q);
+    check(a==b,"fused KLD is exactly old marginal+KL");
+  }
+  DraftLmHeadQuantConfig cfg{};cfg.vocab_size=3;cfg.hidden_size=32;cfg.mode=DraftLmHeadQuantMode::Q4_0_Block32;
+  QuantizedDraftLmHead head;
+  std::vector<float> w(96,std::numeric_limits<float>::max());
+  w[1]=-std::numeric_limits<float>::max();
+  check(head.pack_from_fp32(cfg,w),"extreme finite Q4 pack");
+  std::vector<float> hidden(32,1.0f), logits;
+  std::vector<uint32_t> shortlist{0,0,2};
+  check(head.project_shortlist_to_fp32(hidden,shortlist,logits),"duplicate shortlist");
+  auto old=logits;shortlist.push_back(3);
+  check(!head.project_shortlist_to_fp32(hidden,shortlist,logits)&&old==logits,"invalid shortlist not partially published");
+  DraftFp32LogitsCache cache;
+  check(head.project_and_cache(hidden,cache),"cache row");
+  const float* ptr=cache.at(0).data();cache.clear();
+  check(cache.empty()&&head.project_and_cache(hidden,cache)&&ptr==cache.at(0).data(),"reused cache logits storage");
+  cache.release();check(cache.empty(),"explicit release");
+}
+
 int main() {
   test_vllm75378_fp32_target_compat();
+  test_fused_kld_workspace_and_extreme_pack();
   test_quantized_packing_and_projection_accuracy();
   test_lossless_rejection_delta_kld_zero();
   test_rx7800xt_memory_and_bandwidth_metrics();

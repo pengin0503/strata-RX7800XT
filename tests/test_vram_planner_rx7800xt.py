@@ -168,16 +168,28 @@ class TestPlanDeployment(unittest.TestCase):
 
     def test_warnings_and_heterogeneous_secondary_gpu(self) -> None:
         fp8 = vp.plan_deployment("qwen4-4b", "FP8", 131072, "q8_0")
-        self.assertTrue(any("REJECTED_ON_GFX1101" in w for w in fp8["warnings"]))
+        self.assertTrue(any("FP8_NATIVE_WMMA_UNAVAILABLE" in w for w in fp8["warnings"]))
         iq2 = vp.plan_deployment("qwen4-35b-a3b", "UD-IQ2_XXS", 131072, "q8_0")
-        self.assertTrue(iq2["iq2_blocked"])
-        self.assertTrue(any("BLOCKED_IQ2_QUANT" in w for w in iq2["warnings"]))
+        self.assertFalse(iq2["iq2_blocked"])
+        self.assertTrue(any("IQ2_QUALITY_UNVERIFIED" in w for w in iq2["warnings"]))
         hetero = vp.plan_deployment("qwen4-4b", "Q4_K_M", 131072, "q8_0", secondary_gpu_vram_gib=11.0)
         self.assertEqual(hetero["combined_vram_cap_gib"], 26.5)
         self.assertEqual(hetero["secondary_gpu_vram_gib"], 11.0)
-        self.assertEqual(hetero["recommended_env"]["STRATA_PARTIAL_PIN_GIB"], "25.42")
+        self.assertEqual(hetero["recommended_env"]["STRATA_PARTIAL_PIN_GIB"], "13.42")
         self.assertEqual(hetero["recommended_env"]["CUDA_VISIBLE_DEVICES"], "0")
         self.assertTrue(any("HETEROGENEOUS_MULTI_GPU" in w for w in hetero["warnings"]))
+
+    def test_explicit_future_model_geometry_and_physical_budget(self):
+        spec=vp.ModelSpec("future","Future","generic",False,32,16,4,1.0)
+        good=vp.plan_deployment("future","future-wire",1024,"q8_0",model_spec=spec,weight_gib=26,
+                                secondary_gpu_vram_gib=11,host_ram_gib=8)
+        self.assertEqual(good["weight_source"],"explicit")
+        self.assertTrue(good["zero_ssd_capacity_estimate"])
+        self.assertFalse(good["actual_zero_ssd_io_verified"])
+        self.assertEqual(good["recommended_env"]["STRATA_PARTIAL_PIN_GIB"],"8")
+        bad=vp.plan_deployment("future","future-wire",1024,"q8_0",model_spec=spec,weight_gib=40,
+                               secondary_gpu_vram_gib=11,host_ram_gib=8)
+        self.assertFalse(bad["zero_ssd_capacity_estimate"])
 
     def test_validation_rejects_bad_arguments(self) -> None:
         good = dict(model_key="qwen4-4b", quant="Q4_K_M", ctx_tokens=131072, kv_fmt="q8_0")

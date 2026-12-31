@@ -565,8 +565,7 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
       prompt_len > 1U) {
     const uint32_t lookup_len = prompt_len - 1U;
     if (lookup_len >= prefix_cache_->config().page_size_tokens) {
-      std::vector<TokenId> lookup_tokens(
-          prompt_tokens.begin(), prompt_tokens.begin() + static_cast<std::ptrdiff_t>(lookup_len));
+      const std::span<const TokenId> lookup_tokens(prompt_tokens.data(),lookup_len);
       auto [match, lease] = prefix_cache_->acquire_prefix(lookup_tokens);
       if (match.hit && match.matched_tokens > 0U) {
         if (!backend_.restore_prefix(match)) {
@@ -705,8 +704,7 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
       if ((cur_page % cache_stride == 0U) || (pos == aligned_prompt_len)) {
         const uint64_t checksum =
             backend_.compute_gdp_checksum ? backend_.compute_gdp_checksum(pos) : 0ULL;
-        std::vector<TokenId> prefix_slice(
-            prompt_tokens.begin(), prompt_tokens.begin() + static_cast<std::ptrdiff_t>(pos));
+        const std::span<const TokenId> prefix_slice(prompt_tokens.data(),pos);
         const PrefixInsertResult ins = prefix_cache_->insert_prefix(prefix_slice, checksum);
         if (ins.ok && (ins.inserted_new_pages > 0U || ins.attached_new_gdp_snapshots > 0U) &&
             backend_.save_prefix) {
@@ -1023,8 +1021,7 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
                 compute_softmax_probs_f32(target_lv, cfg.sampling.temperature);
             const std::vector<float> draft_q =
                 compute_softmax_probs_f32(draft_lv, cfg.sampling.temperature);
-            const std::vector<double> emitted = compute_exact_speculative_marginal(target_p, draft_q);
-            double kl = compute_kl_divergence_nats(target_p, emitted);
+            double kl = compute_exact_speculative_kld_nats(target_p, draft_q);
             if (kl < 1e-12) {
               kl = 0.0;
             }

@@ -14,16 +14,28 @@ const HELP_LIMIT = 8;
 const helpCache = new Map();
 const hasOption = (help,option) => new RegExp(`(?:^|[\\s,])${option}(?=$|[\\s,=])`,'m').test(help);
 
-export function parseLocalDevices(output) {
-  const amd=[],nvidia=[];
+export function parseLocalDevices(output,{explicitIds=null}={}) {
+  const amd=[],nvidia=[], all=new Map(),ambiguous=new Set();
   for (const line of output.split(/\r?\n/)) {
     const m=line.match(/^\s*([A-Za-z][A-Za-z0-9_-]{0,47}):\s+(.+?)\s+\((\d+) MiB,\s*(\d+) MiB free\)\s*$/);
     if(!m)continue;
     const id=m[1],name=m[2],totalMib=Number(m[3]),freeMib=Number(m[4]);
-    if(!Number.isSafeInteger(totalMib)||totalMib<4096||!Number.isSafeInteger(freeMib)||freeMib<0||freeMib>totalMib)continue;
+    if(!Number.isSafeInteger(totalMib)||totalMib<=0||!Number.isSafeInteger(freeMib)||freeMib<0||freeMib>totalMib)continue;
     const device={id,name,totalMib,freeMib};
+    if(all.has(id) && (all.get(id).name!==name||all.get(id).totalMib!==totalMib||all.get(id).freeMib!==freeMib))ambiguous.add(id);
+    else all.set(id,device);
+    if(totalMib<4096)continue; // default board recommendation only, not explicit device admission
     if(/\bRX\s*7800\s*XT\b/i.test(name)&&/^(?:ROCm|HIP|Vulkan)\d+$/i.test(id))amd.push(device);
     if(/\bRTX\s*3060\b(?!\s*(?:Ti|Laptop))/i.test(name)&&/^CUDA\d+$/i.test(id))nvidia.push(device);
+  }
+  if(explicitIds!==null){
+    if(!Array.isArray(explicitIds)||explicitIds.length<1||explicitIds.length>2||new Set(explicitIds).size!==explicitIds.length||
+        !/^(?:ROCm|HIP|Vulkan)\d+$/i.test(explicitIds[0])||(explicitIds.length===2&&!/^CUDA\d+$/i.test(explicitIds[1])))
+      throw new Error('Choose one explicit AMD backend ID and optional distinct CUDA ID from --list-devices.');
+    const rows=explicitIds.map(id=>{if(ambiguous.has(id))throw new Error('Ambiguous explicit GPU identity: '+id);const d=all.get(id);if(!d)throw new Error('Selected device not reported: '+id);return d;});
+    if(/^Vulkan/i.test(rows[0].id)&&!/\b(?:AMD|Radeon|RADV)\b/i.test(rows[0].name))
+      throw new Error('The primary Vulkan ID must unambiguously name an AMD device.');
+    return {amd:rows[0],nvidia:rows[1]??null,explicit:true};
   }
   // Never count the same physical GPU twice because the binary exposes both
   // HIP and Vulkan. Two matches within one preferred backend are ambiguous.
@@ -98,6 +110,8 @@ function estimatePartition(model,kv,budgets,bandwidth=null) {
   const wire=model.layerWireBytes;
   if(!model.knownWire||!kv||wire.length!==kv.length||wire.length<2)return null;
   const weights=wire.map((n,i)=>n+kv[i]);
+  if(!weights.every(n=>Number.isSafeInteger(n)&&n>0)||!Number.isSafeInteger(model.otherWireBytes)||
+      model.otherWireBytes<0||!budgets.every(n=>Number.isSafeInteger(n)&&n>0))return null;
   const total=weights.reduce((a,b)=>a+b,model.otherWireBytes);
   if(!Number.isSafeInteger(total))return null;
   let prefix=0, best=null;
@@ -123,7 +137,7 @@ function estimatePartition(model,kv,budgets,bandwidth=null) {
     ...(bandwidth?{wireTimeFloorSeconds:score,bandwidthInputGbs:[...bandwidth],evidence:'wire-bytes-plus-attention-bandwidth-model'}:{evidence:'wire-bytes-plus-attention-estimate'})};
 }
 
-export function planTargetGpu({devices,help,model,mode='auto',replacing=false,ctx=0,amdCapMib=OS_RUNTIME_PROFILES.linux_rocm_headless.vramCapMiB,bandwidthGbs=null}) {
+export function planTargetGpu({devices,help,model,mode='auto',replacing=false,reclaimableMib=null,ctx=0,amdCapMib=devices.explicit?devices.amd?.totalMib:OS_RUNTIME_PROFILES.linux_rocm_headless.vramCapMiB,bandwidthGbs=null}) {
   if(!['auto','off','cuda'].includes(mode))throw new Error('Unknown target GPU mode.');
   if(bandwidthGbs!==null&&(!Array.isArray(bandwidthGbs)||bandwidthGbs.length!==2||!bandwidthGbs.every(n=>Number.isFinite(n)&&n>0)))throw new Error('Target bandwidth must be two positive finite GB/s values (AMD, CUDA).');
   const {amd,nvidia}=devices;
@@ -137,7 +151,13 @@ export function planTargetGpu({devices,help,model,mode='auto',replacing=false,ct
   // A fit heuristic, never a capacity guarantee. Current free bytes include a
   // replaced model, so use capped totals during a model switch. Reserve 1 GiB
   // per card for scratch/state beyond the on-disk weight-size approximation.
-  const budget = d => Math.max(0,Math.min(d===amd?amdCapMib:d.totalMib,replacing?d.totalMib:d.freeMib)-1024);
+  const budget = d => {
+    // Credit only the previous process's recorded model buffer on this same
+    // enumerated device, never all busy VRAM as if it belonged to us.
+    const reclaim=replacing?(reclaimableMib===null?Math.max(0,d.totalMib-d.freeMib):
+      Number.isFinite(reclaimableMib[d.id])&&reclaimableMib[d.id]>0?reclaimableMib[d.id]:0):0;
+    return Math.max(0,Math.min(d===amd?amdCapMib:d.totalMib,d.totalMib,d.freeMib+reclaim)-1024);
+  };
   // For long/unknown contexts, let a two-card candidate share the load even
   // when the weights alone would fit the RX. Do not infer KV geometry from
   // the filename or reduce context silently.
@@ -145,12 +165,16 @@ export function planTargetGpu({devices,help,model,mode='auto',replacing=false,ct
   const scaled=Number.isSafeInteger(ctx)&&ctx>0?kvPerToken?.map(n=>n*ctx):null;
   const kv=scaled?.every(Number.isSafeInteger)?scaled:null;
   const kvTotal=kv?.reduce((a,b)=>a+b,0);
-  const estimated=Number.isSafeInteger(kvTotal)&&Number.isSafeInteger(model.bytes+kvTotal)?model.bytes+kvTotal:null;
+  const wireBytes=model.knownWire&&Array.isArray(model.layerWireBytes)&&model.layerWireBytes.every(n=>Number.isSafeInteger(n)&&n>0)&&
+    Number.isSafeInteger(model.otherWireBytes)&&model.otherWireBytes>=0
+    ?model.layerWireBytes.reduce((sum,n)=>sum+n,model.otherWireBytes):null;
+  const modelBytes=Number.isSafeInteger(wireBytes)&&wireBytes>0&&wireBytes<=model.bytes?wireBytes:model.bytes;
+  const estimated=Number.isSafeInteger(kvTotal)&&Number.isSafeInteger(modelBytes+kvTotal)?modelBytes+kvTotal:null;
   const largeUnknownContext=estimated===null&&ctx>32768;
   const splitSupported=hasOption(help,'--tensor-split');
   if(mode==='cuda'&&!splitSupported)throw new Error('Installed llama-server lacks --tensor-split for explicit CUDA placement.');
   if(budget(amd)<=0||(mode==='cuda'&&budget(nvidia)<=0))throw new Error('Insufficient free GPU VRAM for required scratch reserve.');
-  const dual=mode==='cuda'||(mode==='auto'&&nvidia&&splitSupported&&budget(nvidia)>0&&(largeUnknownContext||(estimated??model.bytes)>budget(amd)*MIB));
+  const dual=mode==='cuda'||(mode==='auto'&&nvidia&&splitSupported&&budget(nvidia)>0&&(largeUnknownContext||(estimated??modelBytes)>budget(amd)*MIB));
   let selected=dual?[amd,nvidia]:[amd], free=null, partition=null;
   if(dual&&hasOption(help,'--tensor-split')) {
     free=selected.map(budget);
@@ -178,7 +202,8 @@ export function planTargetGpu({devices,help,model,mode='auto',replacing=false,ct
   if(hasOption(help,'--no-mmproj-auto'))args.push('--no-mmproj-auto');
   const available=nvidia&&splitSupported&&budget(nvidia)>0?[amd,nvidia]:[amd];
   const capacityEstimate=estimateContextEnvelope(model,kvPerToken,available.map(d=>budget(d)*MIB),available.map(d=>d.id),ctx);
-  return {args,devices:selected.map(d=>d.id),mode:dual?'layer':'none',partition,capacityEstimate,requestedLayers:validLayers?layers+1:null};
+  return {args,devices:selected.map(d=>d.id),deviceInventory:selected.map(d=>({id:d.id,name:d.name,totalMib:d.totalMib,freeMib:d.freeMib})),
+    budgetEvidence:replacing?'replacement-estimate':'current-free-memory',mode:dual?'layer':'none',partition,capacityEstimate,requestedLayers:validLayers?layers+1:null};
 }
 
 export function llamaBinaryIdentity(bin) {
@@ -186,7 +211,7 @@ export function llamaBinaryIdentity(bin) {
   return [real,s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs].join('|');
 }
 
-export async function discoverLlamaTarget(bin,env,signal) {
+export async function discoverLlamaTarget(bin,env,signal,{explicitIds=null}={}) {
   const real=realpathSync(bin), s=statSync(real,{bigint:true});
   const identity=JSON.stringify([real,String(s.dev),String(s.ino),String(s.size),String(s.mtimeNs),String(s.ctimeNs),createHash('sha256').update(JSON.stringify(Object.entries(env).sort(([a],[b])=>a.localeCompare(b)))).digest('hex')]);
   const probe=async flag=>{
@@ -195,7 +220,7 @@ export async function discoverLlamaTarget(bin,env,signal) {
   };
   const prior=helpCache.get(identity);
   const [help,list]=await Promise.all([prior??probe('--help'),probe('--list-devices')]);
-  signal.throwIfAborted();
+  signal?.throwIfAborted();
   const assertCurrent=()=>{
     const after=statSync(real,{bigint:true});
     if(['dev','ino','size','mtimeNs','ctimeNs'].some(k=>s[k]!==after[k])||realpathSync(bin)!==real)
@@ -204,22 +229,24 @@ export async function discoverLlamaTarget(bin,env,signal) {
   assertCurrent();
   if(!prior){if(helpCache.size>=HELP_LIMIT)helpCache.delete(helpCache.keys().next().value);helpCache.set(identity,help);}
   // Device free memory is deliberately uncached.
-  return {help,devices:parseLocalDevices(list),assertCurrent};
+  return {help,devices:parseLocalDevices(list,{explicitIds}),assertCurrent};
 }
 
 export function createOffloadReceipt(devices) {
-  let pending='',skipLine=false,layers=null,conflict=!devices.length||new Set(devices).size!==devices.length; const observed=new Set(), targets=new Set(devices);
+  let layers=null,conflict=!devices.length||new Set(devices).size!==devices.length; const observed=new Map(), targets=new Set(devices), streams=new Map();
   const scan=line=>{
     const m=line.match(/\boffloaded (\d+)\/(\d+) layers to GPU\b/);
     if(m){const offloaded=Number(m[1]),total=Number(m[2]);if(layers&&(offloaded!==layers.offloaded||total!==layers.total))conflict=true;layers={offloaded,total};}
     const buf=line.match(/\b([A-Za-z][A-Za-z0-9_-]{0,47})\s+model buffer size\s*=\s*(\d+(?:\.\d+)?) MiB\b/);
-    if(buf&&Number(buf[2])>0){
-      if(targets.has(buf[1]))observed.add(buf[1]);
+    if(buf&&Number.isFinite(Number(buf[2]))&&Number(buf[2])>0){
+      if(targets.has(buf[1]))observed.set(buf[1],Math.max(observed.get(buf[1])??0,Number(buf[2])));
       else if(/^(?:CUDA|ROCm|HIP|Vulkan)\d+$/i.test(buf[1]))conflict=true;
     }
   };
   return {
-    push(chunk){
+    push(chunk,source='stderr'){
+      if(source!=='stderr'&&source!=='stdout')return;
+      let {pending='',skipLine=false}=streams.get(source)??{};
       const text=String(chunk);let start=0,end;
       while((end=text.indexOf('\n',start))!==-1){
         if(!skipLine&&pending.length+end-start<=4096)scan(pending+text.slice(start,end));
@@ -229,7 +256,9 @@ export function createOffloadReceipt(devices) {
         if(pending.length+text.length-start>4096){pending='';skipLine=true;}
         else pending+=text.slice(start);
       }
+      streams.set(source,{pending,skipLine});
     },
+    modelBufferMib(){return !conflict?Object.fromEntries(observed):{};},
     result(){return !conflict&&layers&&Number.isSafeInteger(layers.total)&&layers.total>0&&layers.offloaded===layers.total&&devices.every(d=>observed.has(d))?{...layers,devices:[...devices],evidence:'server-load-log'}:null;},
   };
 }

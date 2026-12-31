@@ -2,6 +2,7 @@
 #include "strata/core/cpu_moe_pool.hpp"
 
 #include <cmath>
+#include <limits>
 #include <cstdio>
 
 namespace {
@@ -328,6 +329,27 @@ int main() {
         CHECK(near(pool.current_pcie_frac(), 1.0));
     }
 
+    {
+        CpuMoeActivationInput in{};
+        in.pool_frac=0.992;
+        in.pcie_capable=false;
+        auto p=plan_cpu_moe_activation(in);
+        CHECK(!p.dormant && p.cpu_miss_enabled);
+        in.pool_frac=std::numeric_limits<double>::quiet_NaN();
+        p=plan_cpu_moe_activation(in);
+        CHECK(!p.dormant && p.cpu_miss_enabled);
+        CHECK(parse_cpu_experts_env("99999999999999999999999999999999").mode==CpuExpertsMode::Auto);
+        in.pool_frac=.4;in.pcie_capable=true;in.link_gbs=3.19;
+        p=plan_cpu_moe_activation(in);
+        CpuMoeMissPool pool;
+        pool.configure(p,3.19,2e6,0,16,true,false,true,false);
+        pool.mark(1000.,1000);
+        CHECK(pool.on_window(0.,std::numeric_limits<int64_t>::min(),pool.current_pcie_frac(),nullptr,nullptr)==-1.);
+        CHECK(pool.on_window(100.,100,pool.current_pcie_frac(),nullptr,nullptr)==-1.);
+        CHECK(pool.on_window(std::numeric_limits<double>::infinity(),200,pool.current_pcie_frac(),nullptr,nullptr)==-1.);
+        CHECK(pool.on_window(200.,200,pool.current_pcie_frac(),nullptr,nullptr)==-1.);
+        CHECK(std::isfinite(pool.current_pcie_frac()));
+    }
     if (fails == 0) std::printf("cpu_moe_pool_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

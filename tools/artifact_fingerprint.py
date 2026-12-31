@@ -1,7 +1,7 @@
 """Share exact local artifact digests, never cached timings or promotion decisions."""
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
 import json
@@ -54,11 +54,15 @@ class Fingerprint:
 def _hash_stream(fd):
     full, head = hashlib.sha256(), hashlib.sha256()
     remaining = HEAD_BYTES
-    while chunk := fd.read(8 * 1024 * 1024):
+    # Reuse one exact read buffer; small HSACO modules do not allocate 8 MiB.
+    storage = bytearray(max(1,min(os.fstat(fd.fileno()).st_size,8 * 1024 * 1024)))
+    view = memoryview(storage)
+    while n := fd.readinto(storage):
+        chunk = view[:n]
         full.update(chunk)
         if remaining:
-            take = min(remaining, len(chunk))
-            head.update(memoryview(chunk)[:take])
+            take = min(remaining, n)
+            head.update(chunk[:take])
             remaining -= take
     return full.hexdigest(), head.hexdigest()
 
@@ -77,48 +81,83 @@ def _connection(path: Path):
     for candidate in (path,Path(str(path)+"-journal"),Path(str(path)+"-wal"),Path(str(path)+"-shm")):
         try:info=candidate.lstat()
         except FileNotFoundError:continue
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_mode&0o022 or
                 (owner is not None and info.st_uid!=owner)):
             raise OSError("untrusted artifact cache file")
     return sqlite3.connect(str(path), timeout=0.15)
 
 
-def fingerprint(path: Path, *, cache_path: Path | None = DEFAULT_CACHE) -> Fingerprint:
-    """One streaming pass on a cold read, no payload reads for a stable local file.
+def fingerprint_many(paths, *, cache_path: Path | None = DEFAULT_CACHE,
+                     memo: dict | None = None) -> tuple[Fingerprint, ...]:
+    """One trusted DB connection/transaction for a complete artifact set.
 
-    The FD and original path must still describe the same revision after lookup
-    or hashing (including symlink retarget). A broken/locked cache only costs a
-    cold read. Callers on filesystems without reliable change times should set
-    cache_path=None. Returning a digest does not prove a GPU run or graph match.
+    Stat every member before reading large weights. Recheck the entire set
+    after the last hash, and never hold a write lock during a payload read.
+    Missing/locked/untrusted DB only loses cache reuse, not correctness.
     """
-    path = Path(path)
-    with open_regular(path) as fd:
-        first = os.fstat(fd.fileno())
-        if not stat.S_ISREG(first.st_mode):
+    paths = tuple(map(Path, paths))
+    stamps = []
+    for path in paths:
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode):
             raise OSError(f"not a regular artifact: {path}")
-        ident = stat_identity(first)
-        key = ":".join(map(str, ident))
-        vals = None
-        if cache_path is not None:
+        stamps.append(stat_identity(st))
+    known = {} if memo is None else dict(memo)
+    pending = {}
+    out = []
+    with ExitStack() as stack:
+        db = None
+        if cache_path is not None and paths:
             try:
-                with closing(_connection(cache_path)) as db:
-                    row = db.execute("SELECT full,head FROM hashes WHERE stamp=?", (key,)).fetchone()
-                    if row and all(isinstance(v, str) and _DIGEST.fullmatch(v) for v in row):
-                        vals = row
+                db = _connection(cache_path)
+                stack.callback(db.close)
+                # Create once, commit before any potentially long file read.
+                db.execute("CREATE TABLE IF NOT EXISTS hashes (stamp TEXT PRIMARY KEY, full TEXT, head TEXT)")
+                db.commit()
             except (sqlite3.Error, OSError):
-                pass
-        hit = vals is not None
-        full, head = vals if hit else _hash_stream(fd)
-        if ident != stat_identity(os.fstat(fd.fileno())) or ident != stat_identity(path.stat()):
-            raise OSError(f"artifact changed while verifying: {path}")
-        if not hit and cache_path is not None:
+                db = None
+        for path, ident in zip(paths, stamps):
+            fp = known.get(ident)
+            if fp is None:
+                with open_regular(path) as fd:
+                    if ident != stat_identity(os.fstat(fd.fileno())):
+                        raise OSError(f"artifact changed before verifying: {path}")
+                    key = ":".join(map(str, ident))
+                    vals = None
+                    if db is not None:
+                        try:
+                            row = db.execute("SELECT full,head FROM hashes WHERE stamp=?", (key,)).fetchone()
+                            if row and len(row)==2 and all(isinstance(v,str) and _DIGEST.fullmatch(v) for v in row):
+                                vals = row
+                        except sqlite3.Error:
+                            db = None
+                    hit = vals is not None
+                    full, head = vals if hit else _hash_stream(fd)
+                    if ident != stat_identity(os.fstat(fd.fileno())):
+                        raise OSError(f"artifact changed while verifying: {path}")
+                    fp = Fingerprint(full, head, ident, hit)
+                    known[ident] = fp
+                    if not hit:
+                        pending[key] = (key,full,head)
+            if fp.identity != ident or not fp.still_current(path):
+                raise OSError(f"artifact changed while verifying: {path}")
+            out.append(fp)
+        if not all(fp.still_current(path) for path,fp in zip(paths,out)):
+            raise OSError("artifact set changed while verifying")
+        if db is not None and pending:
             try:
-                with closing(_connection(cache_path)) as db, db:
-                    db.execute("CREATE TABLE IF NOT EXISTS hashes (stamp TEXT PRIMARY KEY, full TEXT, head TEXT)")
-                    db.execute("INSERT OR REPLACE INTO hashes VALUES (?,?,?)", (key, full, head))
-            except (sqlite3.Error, OSError):
+                with db:
+                    db.executemany("INSERT OR REPLACE INTO hashes VALUES (?,?,?)",pending.values())
+            except sqlite3.Error:
                 pass
-    return Fingerprint(full, head, ident, hit)
+    if memo is not None:
+        memo.update(known)
+    return tuple(out)
+
+
+def fingerprint(path: Path, *, cache_path: Path | None = DEFAULT_CACHE) -> Fingerprint:
+    """Stable full digest or cache hit. No model contents or tokens persisted."""
+    return fingerprint_many((path,),cache_path=cache_path)[0]
 
 # Match native gguf_split_paths, preserving symlink spelling and extension case.
 _SPLIT_GGUF = re.compile(r"(.+)-([0-9]{5})-of-([0-9]{5})(\.[gG][gG][uU][fF])")
@@ -155,6 +194,22 @@ class ArtifactGroup:
                 for path, fp in self.parts]
 
 
+def group_from_verified_parts(parts) -> ArtifactGroup:
+    """Build a path-independent ordered manifest from a batch fingerprint."""
+    parts=tuple(parts)
+    if not parts:
+        raise ValueError("empty artifact group")
+    digest=parts[0][1].sha256
+    if len(parts)>1:
+        ordered=[[fp.identity[2],fp.sha256] for _,fp in parts]
+        digest=hashlib.sha256(b"strata-gguf-shards-v1\0"+
+                              json.dumps(ordered,separators=(",",":")).encode("ascii")).hexdigest()
+    group=ArtifactGroup(digest,parts)
+    if not group.still_current():
+        raise OSError("artifact set changed while verifying")
+    return group
+
+
 def fingerprint_group(path: Path, *, split_gguf: bool = False,
                       cache_path: Path | None = DEFAULT_CACHE,
                       memo: dict | None = None) -> ArtifactGroup:
@@ -165,29 +220,4 @@ def fingerprint_group(path: Path, *, split_gguf: bool = False,
     their previous meaning. Record original paths to catch symlink retargets.
     """
     paths = gguf_artifact_paths(Path(path)) if split_gguf else (Path(path),)
-    stamps = []
-    for member in paths:
-        st = member.stat()
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(f"not a regular artifact: {member}")
-        stamps.append(stat_identity(st))
-    if memo is None:
-        memo = {}
-    parts = []
-    for member, stamp in zip(paths, stamps):
-        fp = memo.get(stamp)
-        if fp is None:
-            fp = fingerprint(member, cache_path=cache_path)
-            memo[stamp] = fp
-        if fp.identity != stamp or not fp.still_current(member):
-            raise OSError(f"artifact changed while verifying: {member}")
-        parts.append((member, fp))
-    digest = parts[0][1].sha256
-    if len(parts) > 1:
-        ordered = [[fp.identity[2], fp.sha256] for _, fp in parts]
-        digest = hashlib.sha256(b"strata-gguf-shards-v1\0" +
-                                json.dumps(ordered, separators=(",", ":")).encode("ascii")).hexdigest()
-    group = ArtifactGroup(digest, tuple(parts))
-    if not group.still_current():
-        raise OSError(f"artifact set changed while verifying: {path}")
-    return group
+    return group_from_verified_parts(zip(paths,fingerprint_many(paths,cache_path=cache_path,memo=memo)))

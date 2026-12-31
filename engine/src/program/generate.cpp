@@ -349,8 +349,8 @@ static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token
         // X28 (#11529): keep at most 20 candidates in a fixed stack array instead of
         // writing and partial_sort-ing a vocab-sized index vector on every token.
         // Non-finite rows, ties, and k > 20 keep the exact legacy selection order.
-        std::vector<int32_t> top_id;
-        std::vector<float> top_val;
+        static std::vector<int32_t> top_id;
+        static std::vector<float> top_val;
         if (strata::program::logprobs::select_top_bounded(row, k, top_id, top_val) ==
             strata::program::logprobs::SelectStatus::Bounded) {
             for (size_t j = 0; j < top_id.size(); ++j)

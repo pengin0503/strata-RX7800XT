@@ -926,6 +926,41 @@ void test_dsa_lazy_capacity_and_causal_overwrite() {
   std::printf("[PASS] test_dsa_lazy_capacity_and_causal_overwrite\n");
 }
 
+void test_fp32_snapshot_branch_and_logical_clear() {
+  auto dims=NemoChonkModelDims::compact_synthetic(32U,16U);
+  Synthetic72LayerModel model(dims,0xCFEU);
+  NemoChonkBackendOpts opts{};
+  opts.max_context_tokens=32;
+  opts.fp8_dsa_kv=false;
+  CpuNemoChonkBackend a,b,c;
+  CHECK(a.init(dims,opts)&&b.init(dims,opts)&&c.init(dims,opts));
+  std::vector<float> x,y;
+  for(uint32_t p=0;p<7;++p) {
+    CHECK(model.forward_token(a,p+3,p,x));
+    CHECK(model.forward_token(b,p+3,p,y));
+  }
+  NemoChonkStateSnapshot snap;
+  CHECK(a.snapshot_state(snap)&&!snap.fp8_dsa_kv);
+  CHECK(snap.dsa_k_fp8.empty()&&snap.dsa_k_f32.size()==dims.num_dsa_layers);
+  for(uint32_t p=7;p<12;++p)CHECK(model.forward_token(a,p,p,x));
+  CHECK(a.restore_state(snap)&&c.restore_state(snap));
+  CHECK(model.forward_token(a,23,7,x)&&model.forward_token(b,23,7,y));
+  CHECK(std::memcmp(x.data(),y.data(),x.size()*sizeof(float))==0);
+  CHECK(model.forward_token(c,23,7,y));
+  CHECK(std::memcmp(x.data(),y.data(),x.size()*sizeof(float))==0);
+  auto malformed=snap; malformed.seq_len=8;
+  CHECK(!a.restore_state(malformed));
+  CHECK(a.current_seq_len()==8);
+  opts.fp8_dsa_kv=true;
+  CpuNemoChonkBackend fp8;
+  CHECK(fp8.init(dims,opts)&&!fp8.restore_state(snap));
+  a.reset_state();b.reset_state();
+  CHECK(model.forward_token(a,44,0,x)&&model.forward_token(b,44,0,y));
+  CHECK(std::memcmp(x.data(),y.data(),x.size()*sizeof(float))==0);
+  CHECK(a.snapshot_state(snap)&&snap.seq_len==1);
+  for(auto& layer:snap.dsa_k_f32)CHECK(layer.size()==dims.dsa_head_dim);
+  CHECK(fp8.snapshot_state(snap)&&snap.dsa_k_f32.empty());
+}
 void test_small_valid_moe_geometry() {
   auto dims=NemoChonkModelDims::compact_synthetic(16U,4U);
   dims.moe_top_k=2U;
@@ -955,6 +990,7 @@ int main() {
   test_router_and_intrusive_lru_reference_parity();
   test_dsa_lazy_capacity_and_causal_overwrite();
   test_small_valid_moe_geometry();
+  test_fp32_snapshot_branch_and_logical_clear();
   std::printf("ALL CPU BACKEND TESTS PASSED\n");
   return (strata::nemochonk::test_util::g_failures == 0) ? 0 : 1;
 }

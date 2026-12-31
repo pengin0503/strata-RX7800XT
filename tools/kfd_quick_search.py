@@ -341,7 +341,7 @@ def main(argv=None):
     p.add_argument("--include-wrap",action="store_true")
     p.add_argument("--long-prompt-file",action="append",type=Path,default=[])
     p.add_argument("--long-max-new",type=int,default=129)
-    p.add_argument("--expected-model-sha256",default="auto",help="Pinned digest or explicit new-model SHA-256")
+    p.add_argument("--expected-model-sha256",default="auto",help="Actual digest (auto), historical pinned recipe (pinned), or explicit SHA-256")
     p.add_argument("--expected-draft-sha256",default="auto")
     p.add_argument("--variant",choices=("default","prefill1","prefill16","prefill32","prefill64","prefill128","prefill256","prefill512"),default="default")
     p.add_argument("--plan",action="store_true",help="show exact work, no files or GPU runs")

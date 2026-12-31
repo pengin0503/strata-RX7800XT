@@ -207,6 +207,7 @@ _NAME_NOT_CACHED = object()
 _DirectoryEntry=namedtuple("_DirectoryEntry","offset tensors name rows split_fields summary")
 _directory_cache = OrderedDict()
 _native_summary_cache = OrderedDict()
+_hint_cache = OrderedDict()
 _directory_lock = Lock()
 
 def _policy_key():
@@ -353,9 +354,9 @@ def _read_split_field(reader, kind):
 def model_metadata_hints(path, *, architecture_only: bool = False) -> dict | None:
     """Read local identification hints without copying a fixed MiB or reading tokenizer words.
 
-    Both existing lightweight users keep their limits and interpretation. The retired-model
-    check stops at 64 keys or an array; drafting looks at up to 4096 keys and can skip array
-    bodies. This is not a payload/import validation and deliberately stops at the vocabulary count.
+    Identification may appear anywhere in the bounded metadata region, not
+    necessarily before a tokenizer array. Never infer a language decoder's
+    geometry from an unrelated projector/vision metadata namespace.
     """
     facts = {"arch": None, "layers": None, "hidden": None, "vocab": None}
     try:
@@ -363,12 +364,24 @@ def model_metadata_hints(path, *, architecture_only: bool = False) -> dict | Non
             details = os.fstat(stream.fileno())
             if not stat.S_ISREG(details.st_mode):
                 return None
+            stamp=GGUFFile._stamp(details)
+            cache_key=(stamp,_policy_key(),HINT_HEADER_BYTES,HINT_METADATA_KEYS,architecture_only)
+            cached=_cache_get(_hint_cache,cache_key)
+            if cached is not None:
+                return dict(cached) if _source_current(stream,path,stamp) else None
+            def remember():
+                if not _source_current(stream,path,stamp):
+                    return None
+                if isinstance(facts["arch"],str) and len(facts["arch"])<=4096:
+                    _cache_put(_hint_cache,cache_key,dict(facts))
+                return facts
             reader = _Reader(stream, details.st_size, limit=HINT_HEADER_BYTES)
             if reader.take(4) != b"GGUF":
                 return None
             reader.skip(12)  # version and tensor count are not prerequisites for these hints
             keys = reader.u64()
-            for _ in range(min(keys, 64 if architecture_only else HINT_METADATA_KEYS)):
+            geometry = {}
+            for _ in range(min(keys, HINT_METADATA_KEYS)):
                 key = reader.string(capture=True, errors="replace")
                 kind = reader.u32()
                 if kind == 8:
@@ -377,21 +390,26 @@ def model_metadata_hints(path, *, architecture_only: bool = False) -> dict | Non
                     if wanted:
                         facts["arch"] = value
                         if architecture_only:
-                            return facts if _source_current(stream,path,GGUFFile._stamp(details)) else None
-                elif kind in (4, 5) and not architecture_only and key.endswith((".block_count", ".embedding_length")):
-                    value = struct.unpack("<I" if kind == 4 else "<i", reader.take(4))[0]
+                            return remember()
+                elif kind in (4, 5, 10, 11) and not architecture_only and key.endswith((".block_count", ".embedding_length")):
+                    fmt = {4:"<I",5:"<i",10:"<Q",11:"<q"}[kind]
+                    value = struct.unpack(fmt, reader.take(SCALAR_BYTES[kind]))[0]
                     if value > 0:
-                        facts["layers" if key.endswith(".block_count") else "hidden"] = value
+                        geometry[key] = value
                 elif kind in SCALAR_BYTES:
                     size = SCALAR_BYTES[kind]
                     if size > reader.remaining:
                         break
                     reader.skip(size)
-                elif kind == 9 and not architecture_only:
+                elif kind == 9:
                     element_type, count = reader.u32(), reader.u64()
-                    if key == "tokenizer.ggml.tokens":
+                    if key == "tokenizer.ggml.tokens" and not architecture_only:
                         if element_type == 8 and 0 < count <= MAX_ARRAY_ITEMS:
                             facts["vocab"] = count
+                        arch = facts["arch"]
+                        if arch and arch+".block_count" in geometry and arch+".embedding_length" in geometry:
+                            break
+                    if count > MAX_ARRAY_ITEMS:
                         break
                     if element_type in SCALAR_BYTES:
                         size = count * SCALAR_BYTES[element_type]
@@ -406,7 +424,11 @@ def model_metadata_hints(path, *, architecture_only: bool = False) -> dict | Non
                         break
                 else:
                     break
-            return facts if _source_current(stream,path,GGUFFile._stamp(details)) else None
+            arch = facts["arch"]
+            if arch:
+                facts["layers"] = geometry.get(arch+".block_count")
+                facts["hidden"] = geometry.get(arch+".embedding_length")
+            return remember()
     except (ProfileError, OSError, TypeError, ValueError, OverflowError, MemoryError, struct.error):
         return None
 

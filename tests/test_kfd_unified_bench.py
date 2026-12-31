@@ -389,6 +389,43 @@ class BenchmarkCommandTest(unittest.TestCase):
                 rc = exc.code
         return rc, stdout.getvalue(), stderr.getvalue()
 
+    def test_new_quant_names_record_digest_and_historical_pin_is_explicit(self):
+        target=self.root/"Next-Nano-IQ3_S.gguf";target.write_bytes(b"new weights")
+        draft=self.root/"Next-Nano-INT4-Q4_K.gguf";draft.write_bytes(b"new draft")
+        self.argv[self.argv.index("--model")+1]=str(target)
+        self.argv[self.argv.index("--draft-model")+1]=str(draft)
+        output=self.root/"new-quant.json"
+        rc,_,err=self.run_benchmark(output)
+        self.assertEqual(rc,0,err)
+        doc=json.loads(output.read_text())
+        self.assertEqual(doc["hashes"]["model"],bench.hashlib.sha256(b"new weights").hexdigest())
+        with patch.object(bench,"run_with_telemetry",side_effect=AssertionError("must not launch")):
+            rc,_,_=self.run_benchmark(output,"--expected-model-sha256","pinned")
+        self.assertNotEqual(rc,0)
+
+    def test_complete_split_models_and_changed_draft_shard(self):
+        target=[self.root/f"base-{i:05d}-of-00002.gguf" for i in (1,2)]
+        draft=[self.root/f"draft-{i:05d}-of-00002.gguf" for i in (1,2)]
+        for i,p in enumerate([*target,*draft]): p.write_bytes(bytes([i])*32)
+        self.argv[self.argv.index("--model")+1]=str(target[0])
+        self.argv[self.argv.index("--draft-model")+1]=str(draft[0])
+        a,b=self.root/"base.json",self.root/"candidate.json"
+        rc,_,err=self.run_benchmark(a)
+        self.assertEqual(rc,0,err)
+        doc=json.loads(a.read_text())
+        self.assertEqual(len(doc["artifact_manifests"]["model"]),2)
+        self.assertEqual(len(doc["artifact_manifests"]["draft_model"]),2)
+        self.assertEqual(doc["artifact_digest_schema"]["model"],"strata-gguf-shards-v1")
+        draft[1].write_bytes(b"replaced")
+        with patch.object(bench,"run_with_telemetry",side_effect=AssertionError("must not launch")):
+            rc,_,err=self.run_benchmark(b,"--baseline-json",str(a))
+        self.assertEqual(rc,2)
+        self.assertIn("Baseline draft_model SHA-256 differs",err)
+        draft[1].unlink()
+        with patch.object(bench,"run_with_telemetry",side_effect=AssertionError("must not launch")):
+            rc,_,err=self.run_benchmark(b)
+        self.assertEqual(rc,2)
+
     def test_screen_rejects_changed_hsaco_before_model_load(self):
         a,b=self.root/"base.json",self.root/"candidate.json"
         rc,_,err=self.run_benchmark(a,"--screen")
@@ -458,7 +495,7 @@ class BenchmarkCommandTest(unittest.TestCase):
         self.assertEqual(len(doc["fixed"]),3)
         self.assertEqual(doc["fixed"][-1]["id"],"long_0")
         f.write_text("changed long prompt "*200)
-        with patch.object(bench,"fingerprint",side_effect=AssertionError("reject changed workload before hash")):
+        with patch.object(bench,"fingerprint_many",side_effect=AssertionError("reject changed workload before hash")):
             rc,_,err=self.run_benchmark(self.root/"bad-long.json","--screen","--long-prompt-file",str(f),
                                         "--long-max-new","512","--baseline-json",str(dst))
         self.assertNotEqual(rc,0)
@@ -473,7 +510,7 @@ class BenchmarkCommandTest(unittest.TestCase):
         self.assertFalse(data["release_gate_eligible"])
         self.assertEqual(tuple(len(data[s]) for s in ("fixed","chat","needle")), (2,2,3))
         full = self.make_baseline()
-        with patch.object(bench,"fingerprint",side_effect=AssertionError("must reject workload before reading weights")):
+        with patch.object(bench,"fingerprint_many",side_effect=AssertionError("must reject workload before reading weights")):
             rc, _, error = self.run_benchmark(self.root/"bad.json", "--screen", "--baseline-json", str(full))
         self.assertNotEqual(rc, 0)
         self.assertIn("workload differs", error)
@@ -522,6 +559,28 @@ class BenchmarkCommandTest(unittest.TestCase):
                 self.assertEqual(args[args.index(flag) + 1], expected)
             self.assertEqual(cap, '14000')
         self.assertEqual((ref[1], cand[1]), ('1', None))
+
+    @unittest.skipUnless(importlib.util.find_spec('numpy'), 'optional KL probe needs NumPy')
+    def test_probe_vocab_geometry_is_explicit_and_recorded(self):
+        probe=self.root/"probe";probe.mkdir()
+        (probe/"test.hsaco").touch()
+        runner=probe/"runner"
+        runner.write_text(f"#!{sys.executable}\nimport sys,struct\n"
+                          "assert len(sys.stdin.buffer.read())==64\n"
+                          "sys.stderr.buffer.write(struct.pack('<5f',5,4,3,2,1)*17)\n")
+        runner.chmod(0o755)
+        conf=json.loads(self.depth.read_text());conf["quality"]=[{"case":"0","forced":[4]*16}]
+        self.depth.write_text(json.dumps(conf))
+        dst=self.root/"geometry.json"
+        rc,_,err=self.run_benchmark(dst,"--probe-dir",str(probe),"--probe-vocab-size","5")
+        self.assertEqual(rc,0,err)
+        doc=json.loads(dst.read_text())
+        self.assertTrue(doc["gates"]["kl_ok"])
+        self.assertEqual(doc["quality_probe"]["vocab_size"],5)
+        self.assertEqual(doc["kl_probe"][0]["argmax_match"],17)
+        with patch.object(bench,"run_with_telemetry",side_effect=AssertionError("must not launch")):
+            rc,_,_=self.run_benchmark(dst,"--probe-dir",str(probe),"--probe-vocab-size","4")
+        self.assertEqual(rc,2)
 
     @unittest.skipUnless(importlib.util.find_spec('numpy'), 'optional KL probe needs NumPy')
     def test_probe_stops_on_changed_code_object_and_preserves_failure(self):

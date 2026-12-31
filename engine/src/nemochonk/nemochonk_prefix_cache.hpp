@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <span>
 
 namespace strata::nemochonk {
 
@@ -219,6 +220,7 @@ class CoupledHybridPrefixCache {
     root_ = std::make_unique<RadixNode>();
   }
 
+  ~CoupledHybridPrefixCache() { clear(); }
   CoupledHybridPrefixCache(const CoupledHybridPrefixCache&) = delete;
   CoupledHybridPrefixCache& operator=(const CoupledHybridPrefixCache&) = delete;
   CoupledHybridPrefixCache(CoupledHybridPrefixCache&&) = delete;
@@ -230,7 +232,7 @@ class CoupledHybridPrefixCache {
   uint64_t gdp_snapshot_bytes() const { return gdp_snapshot_bytes_; }
   const PrefixCacheStats& stats() const { return stats_; }
 
-  PrefixInsertResult insert_prefix(const std::vector<TokenId>& tokens,
+  PrefixInsertResult insert_prefix(std::span<const TokenId> tokens,
                                    uint64_t terminal_gdp_checksum = 0) {
     PrefixInsertResult res{};
     auto reject = [&](const char* msg) {
@@ -253,7 +255,7 @@ class CoupledHybridPrefixCache {
     RadixNode* curr = root_.get();
     uint32_t matched_pages = 0;
     std::vector<RadixNode*> existing_path;
-    existing_path.reserve(num_pages);
+    existing_path.reserve(std::min<uint64_t>(num_pages,stats_.live_nodes));
     while (matched_pages < num_pages) {
       const size_t off = static_cast<size_t>(matched_pages) * cfg_.page_size_tokens;
       auto it = curr->children.find(TokenChunkView(tokens.data()+off, cfg_.page_size_tokens));
@@ -339,7 +341,7 @@ class CoupledHybridPrefixCache {
       child->node_id = next_node_id_++;
       child->parent = curr;
       const size_t off = static_cast<size_t>(p) * cfg_.page_size_tokens;
-      child->chunk_key = TokenChunkKey(tokens.data()+off, cfg_.page_size_tokens);
+      TokenChunkKey key(tokens.data()+off, cfg_.page_size_tokens);
       child->depth_pages = p + 1U;
       child->dsa_page_id = next_dsa_page_id_++;
       child->dsa_kv_bytes = dsa_page_bytes_;
@@ -356,7 +358,9 @@ class CoupledHybridPrefixCache {
 
       RadixNode* raw_child = child.get();
       node_by_id_[raw_child->node_id] = raw_child;
-      curr->children.emplace(raw_child->chunk_key, std::move(child));
+      auto [stored, inserted] = curr->children.emplace(std::move(key), std::move(child));
+      (void)inserted; // new child of the previously unmatched branch
+      raw_child->chunk_key=&stored->first;
       curr = raw_child;
     }
 
@@ -366,7 +370,7 @@ class CoupledHybridPrefixCache {
     return build_insert_result(curr, num_pages, matched_pages, new_pages, new_gdp_snapshots, false);
   }
 
-  PrefixMatchResult match_prefix(const std::vector<TokenId>& tokens, bool pin = false) {
+  PrefixMatchResult match_prefix(std::span<const TokenId> tokens, bool pin = false) {
     PrefixMatchResult res{};
     const size_t num_pages_sz =
         config_valid_ ? (tokens.size() / static_cast<size_t>(cfg_.page_size_tokens)) : 0;
@@ -417,7 +421,7 @@ class CoupledHybridPrefixCache {
     return res;
   }
 
-  std::pair<PrefixMatchResult, PrefixLease> acquire_prefix(const std::vector<TokenId>& tokens) {
+  std::pair<PrefixMatchResult, PrefixLease> acquire_prefix(std::span<const TokenId> tokens) {
     PrefixMatchResult match = match_prefix(tokens, /*pin=*/true);
     if (!match.hit) return {std::move(match), PrefixLease{}};
     const NodeId nid = match.matched_node_id;
@@ -465,7 +469,7 @@ class CoupledHybridPrefixCache {
     ++stats_.evictions;
 
     node_by_id_.erase(map_it);
-    auto child_it = parent->children.find(victim->chunk_key);
+    auto child_it = parent->children.find(*victim->chunk_key);
     if (child_it != parent->children.end()) {
       parent->children.erase(child_it);
     }
@@ -482,7 +486,18 @@ class CoupledHybridPrefixCache {
   void clear() {
     evictable_lru_.clear();
     node_by_id_.clear();
-    root_->children.clear();
+    // Erase leaves iteratively so a native 1M-token path cannot recurse
+    // thousands of frames during cache teardown. Keys belong to map nodes;
+    // rehash does not relocate them while the child is alive.
+    RadixNode* node=root_.get();
+    while(node) {
+      if(!node->children.empty()) {node=node->children.begin()->second.get();continue;}
+      if(node==root_.get())break;
+      RadixNode* parent=node->parent;
+      auto it=parent->children.find(*node->chunk_key);
+      parent->children.erase(it);
+      node=parent;
+    }
     stats_.vram_dsa_kv_bytes = 0;
     stats_.vram_gdp_state_bytes = 0;
     stats_.ram_gdp_state_bytes = 0;
@@ -504,7 +519,10 @@ class CoupledHybridPrefixCache {
     uint64_t walked_gdp_snaps = 0, walked_pinned = 0, walked_evictable = 0;
 
     std::vector<const RadixNode*> stack;
-    for (const auto& kv : root_->children) stack.push_back(kv.second.get());
+    for (const auto& kv : root_->children) {
+      if(kv.second->parent!=root_.get() || kv.second->chunk_key!=&kv.first)return fail("broken root child key");
+      stack.push_back(kv.second.get());
+    }
 
     while (!stack.empty()) {
       const RadixNode* n = stack.back();
@@ -534,7 +552,7 @@ class CoupledHybridPrefixCache {
         return fail("node_by_id_ out of sync with radix tree");
       }
       for (const auto& kv : n->children) {
-        if (kv.second->parent != n) return fail("broken parent pointer in radix tree");
+        if (kv.second->parent != n || kv.second->chunk_key != &kv.first) return fail("broken parent/key pointer in radix tree");
         stack.push_back(kv.second.get());
       }
     }
@@ -558,7 +576,8 @@ class CoupledHybridPrefixCache {
   struct RadixNode {
     NodeId node_id = kInvalidNodeId;
     RadixNode* parent = nullptr;
-    TokenChunkKey chunk_key;
+    // Non-owning pointer to stable unordered_map key; one owning token buffer per page.
+    const TokenChunkKey* chunk_key = nullptr;
     uint32_t depth_pages = 0;
     DsaPageId dsa_page_id = kInvalidDsaPageId;
     uint64_t dsa_kv_bytes = 0;

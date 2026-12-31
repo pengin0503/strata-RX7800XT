@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::kfd {
@@ -67,7 +68,7 @@ public:
     [[nodiscard]] Placement finish_static(std::initializer_list<const pm4::StaticIB*> slices) noexcept {
         Placement result{0, pending_.size(), 0};
         const auto span_valid=[](const pm4::StaticIB* ib) {
-            if(!ib||!ib->cpu_ptr||!ib->gpu_va||!ib->size_dw||ib->size_dw>ib->capacity_dw)
+            if(!ib||ib->failed||!ib->cpu_ptr||!ib->gpu_va||!ib->size_dw||ib->size_dw>ib->capacity_dw)
                 return false;
             const uint64_t bytes=4ull*ib->capacity_dw;
             return bytes<=UINT64_MAX-ib->gpu_va&&bytes<=UINTPTR_MAX-reinterpret_cast<uintptr_t>(ib->cpu_ptr);
@@ -181,9 +182,38 @@ private:
     uint64_t  cursor_{0};
 };
 
+// The registry owns immutable symbol strings. Borrowed names point to
+// kernel vector storage (stable when a module moves); first load wins,
+// exactly as the old linear lookup. No allocations on exact lookup.
+class ExactKernelIndex {
+    std::unordered_map<std::string_view,const elf::ResolvedKernel*> by_name_;
+    bool complete_=true;
+public:
+    void add(std::span<const elf::ResolvedKernel> ks) noexcept {
+        if(!complete_)return;
+        try {
+            by_name_.reserve(by_name_.size()+ks.size());
+            for (const auto& k:ks) by_name_.try_emplace(k.symbol,&k);
+        } catch(...) {
+            // Lookup acceleration is optional; memory pressure must not
+            // prevent execution or change exact/substring precedence.
+            by_name_.clear();complete_=false;
+        }
+    }
+    void clear() noexcept {by_name_.clear();complete_=true;}
+    [[nodiscard]] bool complete() const noexcept {return complete_;}
+    [[nodiscard]] const elf::ResolvedKernel* find(std::string_view name) const noexcept {
+        auto it=by_name_.find(name);
+        return it==by_name_.end()?nullptr:it->second;
+    }
+};
+
 // Multi-.hsaco registry & zero-HIP PM4 StaticIB kernel emitter for RX 7800 XT (gfx1101).
 class HsacoRegistry {
 public:
+    HsacoRegistry()=default;
+    HsacoRegistry(const HsacoRegistry&)=delete;
+    HsacoRegistry& operator=(const HsacoRegistry&)=delete;
     struct LoadedModule {
         std::string               path;
         KfdBuffer                 code_buf{};
@@ -216,7 +246,7 @@ public:
         }
 
         auto kernels = elf::resolve_hsaco_kernels(
-            elf_bytes, *loaded, drv.topology().requires_rsrc1_priv_workaround());
+            elf_bytes, *loaded, drv.topology().requires_rsrc1_priv_workaround(), /*collect_objects=*/false);
         if (!kernels) {
             drv.free_buffer(code_buf);
             return Unexpected(kernels.error());
@@ -226,13 +256,15 @@ public:
         modules_.push_back(LoadedModule{
             .path     = hsaco_path,
             .code_buf = code_buf,
-            .image    = *loaded,
+            .image    = std::move(*loaded),
             .kernels  = std::move(*kernels),
         });
+        exact_.add(modules_.back().kernels);
         return n;
     }
 
     void destroy(KfdDriver& drv) noexcept {
+        exact_.clear();
         for (auto& m : modules_) {
             drv.free_buffer(m.code_buf);
         }
@@ -279,10 +311,11 @@ public:
 
     // Legacy lookup: exact match or first substring (preserve existing order).
     [[nodiscard]] const elf::ResolvedKernel* find(std::string_view pattern) const noexcept {
-        for (const auto& m : modules_) {
-            for (const auto& k : m.kernels) {
-                if (k.symbol == pattern) return &k;
-            }
+        if (const auto* k=exact_.find(pattern)) return k;
+        if(!exact_.complete()) {
+            for (const auto& m : modules_)
+                for (const auto& k : m.kernels)
+                    if(k.symbol==pattern)return &k;
         }
         for (const auto& m : modules_) {
             for (const auto& k : m.kernels) {
@@ -372,12 +405,14 @@ public:
             .wave32     = rk.wave32,
         };
         auto* payload = ib.emit_dispatch(kd, gx, gy, gz, bx, by, bz, std::span<const uint32_t>(sgprs, n_sgpr));
+        if(ib.failed)return make_error(KfdErrc::RingOverflow,0,"PM4 dispatch emission failed");
         if (rk.kernel_code_properties & (1u << 3)) arena.record(*packed, payload, rk.kernarg_size);
         return {};
     }
 
 private:
     std::vector<LoadedModule> modules_;
+    ExactKernelIndex exact_;
 };
 
 } // namespace strata::kfd

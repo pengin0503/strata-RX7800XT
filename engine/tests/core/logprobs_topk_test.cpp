@@ -94,10 +94,30 @@ static void check_nonfinite_and_ties() {
     std::puts("PASS non-finite rows, top-k/boundary ties and safe outside ties");
 }
 
+static void check_ties_that_leave_the_cutoff() {
+    std::mt19937 rng(4123);
+    std::vector<int32_t> id;
+    std::vector<float> val;
+    for (int trial=0;trial<10000;++trial) {
+        std::vector<float> row(37);
+        for (auto& f:row) f=float(rng()%32);
+        const int k=1+(rng()%20);
+        auto sorted=row;
+        std::sort(sorted.begin(),sorted.end(),std::greater<float>());
+        bool ambiguous=false;
+        for(int i=1;i<=k;++i) if(sorted[i-1]==sorted[i]) ambiguous=true;
+        const auto st=select_top_bounded(row,k,id,val);
+        assert((st==SelectStatus::Fallback)==ambiguous);
+        if(!ambiguous) assert(id==legacy_topk(row,k));
+    }
+    std::puts("PASS 10000 final cutoff tie classifications");
+}
+
 int main() {
     check_distinct_vocab();
     check_boundaries();
     check_nonfinite_and_ties();
+    check_ties_that_leave_the_cutoff();
     std::puts("logprobs_topk_test: ALL PASS");
     return 0;
 }

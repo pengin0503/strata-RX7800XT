@@ -39,7 +39,8 @@ from typing import Any
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
-from artifact_fingerprint import DEFAULT_CACHE, fingerprint, open_regular, stat_identity
+from artifact_fingerprint import (DEFAULT_CACHE, fingerprint, fingerprint_many, gguf_artifact_paths,
+                                  group_from_verified_parts, open_regular, stat_identity)
 import kfd_placement_screen as placement
 import kfd_flag_screen as flag_screen
 from gen3_cuda_link_probe import CudaDriver, ProbeError, profile_env as gen3_profile_env
@@ -97,10 +98,16 @@ def sha256_file_cached(
 
 
 def resolve_expected_sha256(path: pathlib.Path, requested: str, default_iq3_sha: str, iq3_hint: str) -> str:
-    """Apply strict default SHA-256 for the IQ3_S/INT4 baseline while permitting Q4_K_M/Q8_0 cleanly."""
-    if requested == "auto":
-        return default_iq3_sha if iq3_hint.lower() in path.name.lower() else ""
-    return requested
+    """Generic auto records the actual digest, irrespective of the filename.
+    Historical recipes can explicitly request their pinned artifact.
+    """
+    if requested in ("auto", ""):
+        return ""
+    if requested == "pinned":
+        return default_iq3_sha
+    if re.fullmatch(r"[0-9a-fA-F]{64}",requested):
+        return requested.lower()
+    raise ValueError("expected SHA-256 must be auto, pinned, or 64 hexadecimal characters")
 
 
 def read_pswp() -> dict[str, int]:
@@ -1146,7 +1153,7 @@ def load_prompt_suites(depth_json: pathlib.Path, *, data=None) -> tuple[list[dic
     return fixed, chat
 
 
-def prepare_kl_cases(probe_dir: pathlib.Path, depth_json: pathlib.Path, *, data=None) -> list[tuple[str, str, list[int]]]:
+def prepare_kl_cases(probe_dir: pathlib.Path, depth_json: pathlib.Path, *, data=None, vocab_size=None) -> list[tuple[str, str, list[int]]]:
     """Validate the fixed-shape probe before the (potentially long) timing suite."""
     if compute_row_kl is None:
         raise ValueError("verify_kld_gate.compute_row_kl unavailable")
@@ -1156,6 +1163,7 @@ def prepare_kl_cases(probe_dir: pathlib.Path, depth_json: pathlib.Path, *, data=
         raise ValueError("--probe-dir needs an executable runner and probe HSACO files")
     if data is None:data=load_stable_json(depth_json)
     cases = []
+    vocab_size=VOCAB_SIZE if vocab_size is None else vocab_size
     seen = set()
     for case in data["quality"]:
         if "forced" not in case:
@@ -1164,7 +1172,7 @@ def prepare_kl_cases(probe_dir: pathlib.Path, depth_json: pathlib.Path, *, data=
         prompts = [x["prompt"] for x in data["chat"] if x["run"] == f"chat-tree-{name}"]
         if (name in seen or len(prompts) != 1 or not isinstance(prompts[0], str) or not prompts[0]
                 or not isinstance(ids, list) or len(ids) != 16
-                or any(type(i) is not int or not 0 <= i < VOCAB_SIZE for i in ids)):
+                or any(type(i) is not int or not 0 <= i < vocab_size for i in ids)):
             raise ValueError(f"Invalid or duplicate KL case {name!r}: expected one prompt and 16 vocabulary IDs")
         cases.append((name, prompts[0], ids))
         seen.add(name)
@@ -1181,12 +1189,13 @@ def run_kl_probe(
     cand_flags: list[str],
     kl_tol: float,
     require_exact_zero: bool,
-    *, guard=lambda:None, timeout=600.,
+    *, guard=lambda:None, timeout=600., vocab_size=None,
 ) -> list[dict[str, Any]]:
     if compute_row_kl is None:
         raise RuntimeError("verify_kld_gate.compute_row_kl unavailable")
     import numpy as np  # local import so timing-only mode has zero numpy dependency
 
+    vocab_size=VOCAB_SIZE if vocab_size is None else vocab_size
     results: list[dict[str, Any]] = []
     for name, prompt, ids in cases:
         seq = np.asarray(ids, dtype="<i4")
@@ -1211,23 +1220,31 @@ def run_kl_probe(
                 *flags,
             ]
             guard()
-            p = subprocess.run(cmd, env=env, input=seq.tobytes(), capture_output=True, check=True, timeout=timeout)
+            # Probe protocol sends binary logits on stderr; diagnostic stdout
+            # is not evidence and need not occupy host memory.
+            p = subprocess.run(cmd, env=env, input=seq.tobytes(), stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, check=True, timeout=timeout)
             guard()
-            arr = np.frombuffer(p.stderr, dtype="<f4").reshape(17, VOCAB_SIZE)
-            if not np.isfinite(arr).all():
-                raise ValueError(f"Non-finite logits on case {name}")
-            return arr
+            return np.frombuffer(p.stderr, dtype="<f4").reshape(17, vocab_size)
 
         try:
             ref = run_one(["--prefill1"], full_head=True)
+            # Check reference immediately (one row of scratch), avoiding a
+            # second model load for a broken reference.
+            if not all(np.isfinite(row).all() for row in ref):
+                raise ValueError(f"Non-finite reference logits on case {name}")
             cand = run_one(cand_flags, full_head=False)
-            same=(ref == cand).all(axis=1)
-            # Exact matches have an analytically zero KL; don't scan the
-            # vocabulary for a second time inside compute_row_kl.
+            # Avoid a full 17*vocab temporary and two argmax sweeps for
+            # identical rows: equality to a finite reference proves finiteness.
+            same=[bool(np.array_equal(a,b)) for a,b in zip(ref,cand)]
+            if not all(equal or np.isfinite(row).all() for equal,row in zip(same,cand)):
+                raise ValueError(f"Non-finite candidate logits on case {name}")
             kls=[0.0 if equal else compute_row_kl(memoryview(a),memoryview(b))
                  for equal,a,b in zip(same,ref,cand)]
             max_kl=max(kls)
-            identical=int(same.sum())
+            identical=sum(same)
+            argmax_match=sum(equal or bool(a.argmax()==b.argmax())
+                             for equal,a,b in zip(same,ref,cand))
             passed=(max_kl == 0.0 and identical == 17) if require_exact_zero else (max_kl <= kl_tol)
             passed=bool(passed and all(math.isfinite(v) and v>=0.0 for v in kls))
         except (OSError,ValueError,subprocess.SubprocessError) as exc:
@@ -1238,7 +1255,7 @@ def run_kl_probe(
                 "case": name,
                 "max_kl": max_kl,
                 "identical_rows": identical,
-                "argmax_match": int((ref.argmax(1) == cand.argmax(1)).sum()),
+                "argmax_match": argmax_match,
                 "pass": passed,
             }
         )
@@ -1376,8 +1393,9 @@ def run_self_test() -> int:
         d_c3 = sha256_file_cached(f, cache_path=cache_f)
         assert d_c3 != digest
 
-        # Auto expected SHA resolution: IQ3_S enforces pinned SHA, Q4_K_M allows auto-record
-        assert resolve_expected_sha256(pathlib.Path("Muse-Glimmer-IQ3_S.gguf"), "auto", EXPECTED_TARGET_SHA256, "iq3_s") == EXPECTED_TARGET_SHA256
+        # Auto is filename-independent; historical identity is explicit.
+        assert resolve_expected_sha256(pathlib.Path("Muse-Glimmer-IQ3_S.gguf"), "auto", EXPECTED_TARGET_SHA256, "iq3_s") == ""
+        assert resolve_expected_sha256(pathlib.Path("Muse-Glimmer-IQ3_S.gguf"), "pinned", EXPECTED_TARGET_SHA256, "iq3_s") == EXPECTED_TARGET_SHA256
         assert resolve_expected_sha256(pathlib.Path("Muse-Glimmer-Q4_K_M.gguf"), "auto", EXPECTED_TARGET_SHA256, "iq3_s") == ""
 
     # Exact-zero KL on identical logits, positive KL on shifted logits
@@ -1515,9 +1533,9 @@ def main() -> int:
     ap.add_argument("--model", type=pathlib.Path, default=None)
     ap.add_argument("--draft-model", type=pathlib.Path, default=None)
     ap.add_argument("--expected-model-sha256", default="auto",
-                    help="Expected target SHA-256 ('auto' enforces pinned IQ3_S SHA and auto-records Q4_K_M; '' skips)")
+                    help="Expected target digest ('auto' records actual, 'pinned' requires historical IQ3_S)")
     ap.add_argument("--expected-draft-sha256", default="auto",
-                    help="Expected draft SHA-256 ('auto' enforces pinned INT4-Q4_K SHA and auto-records Q8_0; '' skips)")
+                    help="Expected draft digest ('auto' records actual, 'pinned' requires historical INT4-Q4_K)")
     ap.add_argument("--no-sha-cache", action="store_true", help="Read every artifact in full instead of reusing stable local file digests")
     ap.add_argument(
         "--depth-json",
@@ -1557,6 +1575,8 @@ def main() -> int:
     ap.add_argument("--baseline-json", type=pathlib.Path, default=None,
                     help="Require output parity with a report from this runner using matching prompts and models")
     ap.add_argument("--probe-dir", type=pathlib.Path, default=None)
+    ap.add_argument("--probe-vocab-size",type=int,default=None,
+                    help="Actual vocabulary columns for a compatible 17-row forced-token probe (default: historical probe geometry)")
     ap.add_argument("--kl-tol", type=float, default=0.0)
     ap.add_argument("--probe-timeout",type=float,default=600.,help="seconds per forced KL process including model load")
     ap.add_argument("--output", type=pathlib.Path, default=None)
@@ -1629,11 +1649,14 @@ def main() -> int:
         ap.error("--kl-tol must be finite and nonnegative")
     if args.kl_tol and not args.probe_dir:
         ap.error("--kl-tol requires --probe-dir")
+    if args.probe_vocab_size is not None and (not args.probe_dir or not 0 < args.probe_vocab_size <= 0x80000000):
+        ap.error("--probe-vocab-size requires a probe and positive signed-token-ID extent")
+    probe_vocab=VOCAB_SIZE if args.probe_vocab_size is None else args.probe_vocab_size
     if args.probe_dir and args.dflash2 != "tree":
         ap.error("This forced 17-row KL probe qualifies --dflash2 tree only")
     try:
         depth_data=load_stable_json(args.depth_json)
-        probe_cases = prepare_kl_cases(args.probe_dir, args.depth_json,data=depth_data) if args.probe_dir else []
+        probe_cases = prepare_kl_cases(args.probe_dir, args.depth_json,data=depth_data,vocab_size=probe_vocab) if args.probe_dir else []
     except (OSError, ImportError, KeyError, TypeError, ValueError) as exc:
         ap.error(f"KL preflight: {exc}")
     try:
@@ -1797,15 +1820,24 @@ def main() -> int:
                 and any(args.hsaco_dir.glob("*.hsaco"))):
             ap.error("missing executable, model, draft or HSACO input")
     use_sha_cache = not args.no_sha_cache
-    artifacts = {}
-    def record(path):
-        fp = fingerprint(path, cache_path=DEFAULT_CACHE if use_sha_cache else None)
-        artifacts[path] = fp
-        return fp.sha256
-    model_sha = record(args.model)
-    draft_sha = record(args.draft_model)
-    exp_model_sha = resolve_expected_sha256(args.model, args.expected_model_sha256, EXPECTED_TARGET_SHA256, "iq3_s")
-    exp_draft_sha = resolve_expected_sha256(args.draft_model, args.expected_draft_sha256, EXPECTED_DRAFT_SHA256, "int4-q4_k")
+    try:
+        exp_model_sha = resolve_expected_sha256(args.model, args.expected_model_sha256, EXPECTED_TARGET_SHA256, "iq3_s")
+        exp_draft_sha = resolve_expected_sha256(args.draft_model, args.expected_draft_sha256, EXPECTED_DRAFT_SHA256, "int4-q4_k")
+        model_paths = gguf_artifact_paths(args.model)
+        draft_paths = gguf_artifact_paths(args.draft_model)
+        hsaco_paths = tuple(sorted(args.hsaco_dir.glob("*.hsaco")))
+        probe_paths = tuple(sorted(args.probe_dir.glob("*.hsaco"))) if args.probe_dir else ()
+        if not hsaco_paths or (args.probe_dir and not probe_paths):
+            raise ValueError("missing HSACO artifact set")
+        probe_artifacts = ((args.probe_dir/"runner",*probe_paths) if args.probe_dir else ())
+        # Cheap preflight of every member before the multi-GB model hash.
+        paths = tuple(dict.fromkeys((*model_paths,*draft_paths,args.binary,*hsaco_paths,*probe_artifacts)))
+        artifacts = dict(zip(paths,fingerprint_many(paths,cache_path=DEFAULT_CACHE if use_sha_cache else None)))
+        group_model = group_from_verified_parts((p,artifacts[p]) for p in model_paths)
+        group_draft = group_from_verified_parts((p,artifacts[p]) for p in draft_paths)
+    except (OSError,ValueError) as exc:
+        ap.error(f"artifact fingerprint: {exc}")
+    model_sha,draft_sha=group_model.sha256,group_draft.sha256
     if exp_model_sha and model_sha != exp_model_sha:
         raise SystemExit(f"TARGET SHA-256 MISMATCH: {model_sha} != {exp_model_sha}")
     if exp_draft_sha and draft_sha != exp_draft_sha:
@@ -1814,17 +1846,18 @@ def main() -> int:
     hashes = {
         "model": model_sha,
         "draft_model": draft_sha,
-        "binary": record(args.binary),
-        "hsaco": {p.name: record(p) for p in sorted(args.hsaco_dir.glob("*.hsaco"))},
+        "binary": artifacts[args.binary].sha256,
+        "hsaco": {p.name: artifacts[p].sha256 for p in hsaco_paths},
     }
+    artifact_manifests = {"model":group_model.manifest(),"draft_model":group_draft.manifest()}
+    digest_schema = {k:"sha256" if len(v)==1 else "strata-gguf-shards-v1" for k,v in artifact_manifests.items()}
 
     quality_probe=None
     if args.probe_dir:
-        quality_probe=dict(runner_sha256=record(args.probe_dir/"runner"),
-                           hsaco={p.name:record(p) for p in sorted(args.probe_dir.glob("*.hsaco"))},
+        quality_probe=dict(runner_sha256=artifacts[args.probe_dir/"runner"].sha256,
+                           hsaco={p.name:artifacts[p].sha256 for p in probe_paths},
                            workload_sha256=hashlib.sha256(json.dumps(probe_cases,sort_keys=True).encode()).hexdigest(),
-                           case_count=len(probe_cases),tolerance=args.kl_tol)
-        if not quality_probe["hsaco"]:ap.error("probe HSACO set missing")
+                           case_count=len(probe_cases),tolerance=args.kl_tol,vocab_size=probe_vocab,rows_per_case=17)
 
     if baseline is not None:
         model_matches = compare_model_hashes(baseline.get("hashes") or {}, hashes)
@@ -2017,7 +2050,7 @@ def main() -> int:
                      ["--model", str(args.model), "--dflash2-model", str(args.draft_model),
                       "--ctx", str(args.ctx), "--df2-shortlist", str(args.shortlist)],
                      env, variant_flags, args.kl_tol, args.kl_tol == 0.0,
-                      guard=probe_guard,timeout=args.probe_timeout)
+                      guard=probe_guard,timeout=args.probe_timeout,vocab_size=probe_vocab)
         if args.probe_dir
         else []
     )
@@ -2052,6 +2085,8 @@ def main() -> int:
     report["placement_context"] = host_context
     if gen3_calibration is not None:
         report["gen3_calibration"]=gen3_calibration
+    report["artifact_manifests"] = artifact_manifests
+    report["artifact_digest_schema"] = digest_schema
     report["artifact_set_stable"] = artifacts_current()
     report["gates"]["artifact_set_stable"] = report["artifact_set_stable"]
     report["process_energy"] = summarize_process_energy(process_energy_records)

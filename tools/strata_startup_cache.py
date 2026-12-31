@@ -3,11 +3,11 @@
 tools/strata_startup_cache.py - Cross-platform (Windows 11 + Linux) startup metadata cache for Strata.
 
 Caches (standard-library only, Python 3.8+):
-  1. GGUF v2/v3 header metadata keyed by (canonical_file_path, file_size, mtime_ns).
-  2. Streaming SHA-256 verification digests keyed by (canonical_file_path, file_size, mtime_ns).
+  1. GGUF v2/v3 header metadata keyed by (canonical path, device, inode, size, mtime_ns, ctime_ns).
+  2. Streaming SHA-256 verification digests keyed by (canonical path, device, inode, size, mtime_ns, ctime_ns).
   3. TTL-based GPU probe (rocminfo / hipInfo) results.
 
-Hardware guardrails: RX 7800 XT (gfx1101) Safe HIP Cap = 15872 MiB (headless ROCm 10.2), IQ2 blocked, 0-SSD wear.
+Hardware reference: RX 7800 XT (gfx1101) Safe HIP Cap = 15872 MiB (headless ROCm 10.2). This cache does not admit or reject models.
 """
 
 from __future__ import annotations
@@ -21,13 +21,16 @@ from pathlib import Path
 import re
 import shutil
 import struct
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-CACHE_SCHEMA_VERSION = 1
+from artifact_fingerprint import open_regular, stat_identity
+
+CACHE_SCHEMA_VERSION = 2
 DEFAULT_GPU_PROBE_TTL_S = 3600.0
 SAFE_HIP_CAP_MIB = 15872
 
@@ -51,8 +54,8 @@ _SCALAR_BYTE_SIZE: Dict[int, int] = {k: struct.calcsize(v) for k, v in _SCALAR_S
 
 
 def is_iq2_blocked(name: str) -> bool:
-    """Enforce Fixed-Baseline KLD invariant: IQ2 quantizations are strictly blocked."""
-    return "IQ2" in name.upper()
+    """Deprecated compatibility field; metadata inspection never gates by filename."""
+    return False
 
 
 def default_cache_path() -> Path:
@@ -78,6 +81,37 @@ def _file_stat_key(path: os.PathLike[str] | str) -> Tuple[str, int, int]:
     return canon, int(st.st_size), int(st.st_mtime_ns)
 
 
+def _file_revision(path):
+    canon=_canonical_path(path)
+    st=Path(canon).stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"not a regular model artifact: {canon}")
+    return canon,stat_identity(st)
+
+
+class _BoundedHeader:
+    """Checked metadata cursor; skips cannot seek beyond the physical file."""
+    def __init__(self,fd,size):
+        self.fd=fd
+        self.limit=size
+        self.pos=0
+
+    def tell(self): return self.pos
+
+    def read(self,n):
+        if n<0 or n>self.limit-self.pos:
+            raise EOFError("GGUF metadata exceeds physical file")
+        buf=self.fd.read(n)
+        self.pos+=len(buf)
+        return buf
+
+    def seek(self,n,mode=os.SEEK_CUR):
+        if mode!=os.SEEK_CUR or n<0 or n>self.limit-self.pos:
+            raise EOFError("GGUF metadata skip exceeds physical file")
+        self.fd.seek(n,mode)
+        self.pos+=n
+
+
 def _read_exact(f: Any, n: int) -> bytes:
     buf = f.read(n)
     if len(buf) != n:
@@ -93,9 +127,27 @@ def _read_gguf_string(f: Any) -> str:
 def _skip_gguf_array_body(f: Any, elem_type: int, count: int) -> None:
     if elem_type in _SCALAR_BYTE_SIZE:
         f.seek(count * _SCALAR_BYTE_SIZE[elem_type], os.SEEK_CUR)
-    else:
+    elif elem_type == GGUF_TYPE_STRING:
+        # No string allocation or generic recursive type dispatch for the
+        # large tokenizer arrays. Every element still consumes a length word.
         for _ in range(count):
-            _skip_gguf_value(f, elem_type)
+            (length,)=struct.unpack("<Q",_read_exact(f,8))
+            f.seek(length,os.SEEK_CUR)
+    elif elem_type == GGUF_TYPE_ARRAY:
+        # Iterative traversal avoids recursion overflow on nested arrays.
+        stack=[count]
+        while stack:
+            if not stack[-1]:
+                stack.pop()
+                continue
+            stack[-1]-=1
+            child,n=struct.unpack("<IQ",_read_exact(f,12))
+            if child==GGUF_TYPE_ARRAY:
+                stack.append(n)
+            else:
+                _skip_gguf_array_body(f,child,n)
+    else:
+        raise ValueError(f"Unsupported GGUF value type: {elem_type}")
 
 
 def _skip_gguf_value(f: Any, vtype: int) -> None:
@@ -122,7 +174,9 @@ def _read_gguf_scalar_or_string(f: Any, vtype: int) -> Any:
 def parse_gguf_header(path: os.PathLike[str] | str) -> Dict[str, Any]:
     """Fast GGUF v2/v3 header metadata parser that never reads tensor weights."""
     canon = _canonical_path(path)
-    with open(canon, "rb") as f:
+    with open_regular(Path(path).expanduser()) as fd:
+        before=stat_identity(os.fstat(fd.fileno()))
+        f=_BoundedHeader(fd,before[2])
         magic = _read_exact(f, 4)
         if magic != b"GGUF":
             raise ValueError(f"Invalid GGUF magic {magic!r} in {canon}")
@@ -153,6 +207,8 @@ def parse_gguf_header(path: os.PathLike[str] | str) -> Dict[str, Any]:
                 _skip_gguf_value(f, vtype)
 
         header_bytes = f.tell()
+        if before!=stat_identity(os.fstat(fd.fileno())) or _file_revision(path)!=(canon,before):
+            raise OSError("GGUF artifact changed while reading metadata")
 
     vocab_size = pending_vocab.get(f"{arch}.vocab_size") if arch else None
     context_length = pending_ctx.get(f"{arch}.context_length") if arch else None
@@ -175,9 +231,14 @@ def parse_gguf_header(path: os.PathLike[str] | str) -> Dict[str, Any]:
 def compute_sha256(path: os.PathLike[str] | str, chunk_size: int = 4 * 1024 * 1024) -> str:
     eff_chunk = chunk_size if isinstance(chunk_size, int) and not isinstance(chunk_size, bool) and chunk_size > 0 else 4 * 1024 * 1024
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(eff_chunk), b""):
-            h.update(chunk)
+    with open_regular(Path(path).expanduser()) as f:
+        before=stat_identity(os.fstat(f.fileno()))
+        buf=bytearray(max(1,min(eff_chunk,8*1024*1024,before[2])))
+        view=memoryview(buf)
+        while n:=f.readinto(buf):
+            h.update(view[:n])
+        if before!=stat_identity(os.fstat(f.fileno())) or before!=_file_revision(path)[1]:
+            raise OSError("artifact changed while hashing")
     return h.hexdigest()
 
 
@@ -217,7 +278,11 @@ class StartupCache:
         if not self.path.exists():
             return self._empty()
         try:
-            with open(self.path, "r", encoding="utf-8") as f:
+            st=self.path.lstat()
+            if (not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or
+                    (os.name=="posix" and (st.st_uid!=os.getuid() or st.st_mode&0o022 or self.path.parent.stat().st_mode&0o022))):
+                return self._empty()
+            with open_regular(self.path) as f:
                 obj = json.load(f)
             if not isinstance(obj, dict) or obj.get("schema_version") != CACHE_SCHEMA_VERSION:
                 return self._empty()
@@ -253,20 +318,22 @@ class StartupCache:
         expected_type: type,
         compute_fn: Callable[[str], Any],
     ) -> Tuple[Any, bool]:
-        canon, size, mtime_ns = _file_stat_key(file_path)
+        canon, revision = _file_revision(file_path)
         entry = self.data[bucket].get(canon)
-        if (
-            isinstance(entry, dict)
-            and entry.get("file_size") == size
-            and entry.get("mtime_ns") == mtime_ns
-            and isinstance(entry.get(value_key), expected_type)
-        ):
-            val = entry[value_key]
-            return (dict(val) if expected_type is dict else val), True
-        val = compute_fn(canon)
-        self.data[bucket][canon] = {"file_size": size, "mtime_ns": mtime_ns, value_key: val}
-        self.save()
-        return val, False
+        if (isinstance(entry,dict) and entry.get("revision")==list(revision)
+                and isinstance(entry.get(value_key),expected_type)
+                and (bucket!="sha256" or re.fullmatch(r"[0-9a-f]{64}",entry[value_key]))):
+            val=entry[value_key]
+            if _file_revision(file_path)!=(canon,revision):
+                raise OSError("artifact changed while checking cache")
+            return (dict(val) if expected_type is dict else val),True
+        val=compute_fn(canon)
+        if _file_revision(file_path)!=(canon,revision):
+            raise OSError("artifact changed while computing cache entry")
+        self.data[bucket][canon]={"revision":list(revision),value_key:val}
+        try:self.save()
+        except OSError:pass # advisory cache, never block actual metadata/hash
+        return (dict(val) if expected_type is dict else val),False
 
     def get_gguf_metadata(self, file_path: os.PathLike[str] | str) -> Tuple[Dict[str, Any], bool]:
         return self._get_stat_cached("gguf", file_path, "metadata", dict, parse_gguf_header)
@@ -286,8 +353,21 @@ class StartupCache:
             if isinstance(ttl_s, (int, float)) and not isinstance(ttl_s, bool) and math.isfinite(ttl_s) and ttl_s >= 0.0
             else DEFAULT_GPU_PROBE_TTL_S
         )
+        env_keys=("ROCR_VISIBLE_DEVICES","HIP_VISIBLE_DEVICES","CUDA_VISIBLE_DEVICES",
+                  "GPU_DEVICE_ORDINAL","HSA_OVERRIDE_GFX_VERSION","PATH","LD_LIBRARY_PATH")
+        # A device visibility or topology change invalidates the TTL even when
+        # the probe itself is still within the age window.
+        topology=[]
+        for card in sorted(Path("/sys/class/drm").glob("card*")):
+            if re.fullmatch(r"card[0-9]+",card.name):
+                try:
+                    dev=(card/"device").resolve(strict=True)
+                    topology.append([str(dev),*stat_identity(dev.stat())])
+                except OSError:pass
+        visibility={"env":{k:os.environ.get(k) for k in env_keys},"topology":topology}
         entry = self.data.get("gpu_probe")
-        if isinstance(entry, dict) and isinstance(entry.get("result"), dict):
+        if (isinstance(entry, dict) and isinstance(entry.get("result"),dict)
+                and entry["result"].get("raw_ok") is True and entry.get("visibility")==visibility):
             ts = entry.get("timestamp")
             if (
                 isinstance(ts, (int, float))
@@ -298,9 +378,13 @@ class StartupCache:
             ):
                 return dict(entry["result"]), True
         res = probe_fn()
-        self.data["gpu_probe"] = {"timestamp": now, "ttl_s": eff_ttl, "result": res}
-        self.save()
-        return res, False
+        if res.get("raw_ok") is True:
+            self.data["gpu_probe"]={"timestamp":now,"ttl_s":eff_ttl,"result":res,"visibility":visibility}
+        else:
+            self.data["gpu_probe"]=None
+        try:self.save()
+        except OSError:pass
+        return dict(res),False
 
 
 def _pack_gguf_str(s: str) -> bytes:
@@ -419,13 +503,13 @@ def run_self_test(json_only: bool = False) -> int:
 
         # 6. Hardware & KLD policy invariants
         assert SAFE_HIP_CAP_MIB == 15872
-        assert is_iq2_blocked("UD-IQ2_XXS.gguf") and not is_iq2_blocked("IQ3_S-GSQ.gguf")
+        assert not is_iq2_blocked("UD-IQ2_XXS.gguf") and not is_iq2_blocked("IQ3_S-GSQ.gguf")
 
         summary = {
             "tool": "strata_startup_cache",
             "status": "PASS",
             "safe_hip_cap_mib": SAFE_HIP_CAP_MIB,
-            "iq2_blocked": True,
+            "iq2_blocked": False,
             "checks_passed": 6,
             "gguf_header_bytes": meta_cold["header_bytes"],
             "gguf_file_bytes": file_size,
@@ -438,10 +522,10 @@ def run_self_test(json_only: bool = False) -> int:
             print(f"[PASS] GGUF v3 fast header parse: arch={meta_cold['arch']} vocab={meta_cold['vocab_size']} "
                   f"ctx={meta_cold['context_length']} tensors={meta_cold['tensor_count']} header_bytes={meta_cold['header_bytes']}/{file_size}")
             print(f"[PASS] GGUF cache speedup: cold={cold_ms:.3f}ms warm={warm_ms:.3f}ms ({gguf_speedup:.1f}x)")
-            print("[PASS] GGUF invalidation: mtime_ns + file_size verified")
+            print("[PASS] GGUF invalidation: full artifact revision verified")
             print(f"[PASS] SHA-256 cache speedup: cold={sha_cold_ms:.3f}ms warm={sha_warm_ms:.3f}ms ({sha_speedup:.1f}x)")
             print("[PASS] GPU probe TTL cache: cold=miss -> +30s=hit -> +61s=miss (calls=2)")
-            print("[PASS] Invariants: safe_hip_cap_mib=15872, iq2_blocked=True")
+            print("[PASS] Invariants: safe_hip_cap_mib=15872, iq2_blocked=False")
             print("ALL strata_startup_cache.py SELF-TESTS PASSED")
         return 0
 

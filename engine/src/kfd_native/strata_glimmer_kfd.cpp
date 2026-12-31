@@ -4674,6 +4674,10 @@ int main(int argc, char** argv) {
     bool sys_prefix_active = false;
     bool sys_prefix_failed = false;
     const LiveSwaReuse* swa_ckpt_live = nullptr;
+    const bool coalesce_kv_dma = []{
+        const char* v = std::getenv("STRATA_KFD_COALESCE_KV_DMA");
+        return v && std::string_view(v)=="1";
+    }();
     const uint64_t swa_ckpt_fence = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_ckpt_done);
     const auto draft_ckpt_ring = df2_engine.context_ring();
     const KfdBuffer& draft_ckpt_kv = df2_engine.context_kv();
@@ -4981,7 +4985,7 @@ int main(int argc, char** argv) {
             return true;
         }
         const uint32_t seq = ++swa_ckpt_seq;
-        const auto commands = plan->packets(swa_ckpt_fence, seq, /*restore=*/false);
+        const auto commands = plan->packets(swa_ckpt_fence, seq, /*restore=*/false,coalesce_kv_dma);
         if (!commands) {
             swa_ckpt_state.clear_slot(ckpt_slot);
             return true;
@@ -5021,7 +5025,7 @@ int main(int argc, char** argv) {
         if (!plan) return false;
         if (!plan->count) return true;
         const uint32_t seq = ++swa_ckpt_seq;
-        const auto commands = plan->packets(swa_ckpt_fence, seq, /*restore=*/true);
+        const auto commands = plan->packets(swa_ckpt_fence, seq, /*restore=*/true,coalesce_kv_dma);
         if (!commands) return false;
         // Drain dirty cache lines from the previous turn before SDMA writes
         // either SWA ring, matching the chat-parking restore path.
@@ -5075,7 +5079,7 @@ int main(int argc, char** argv) {
             return true;
         }
         const uint32_t seq = ++swa_ckpt_seq;
-        const auto commands = plan->packets(swa_ckpt_fence, seq, /*restore=*/false);
+        const auto commands = plan->packets(swa_ckpt_fence, seq, /*restore=*/false,coalesce_kv_dma);
         if (!commands) {
             sys_prefix_ckpt.clear();
             return true;
@@ -5113,7 +5117,7 @@ int main(int argc, char** argv) {
         if (!plan) return false;
         if (!plan->count) return true;
         const uint32_t seq = ++swa_ckpt_seq;
-        const auto commands = plan->packets(swa_ckpt_fence, seq, /*restore=*/true);
+        const auto commands = plan->packets(swa_ckpt_fence, seq, /*restore=*/true,coalesce_kv_dma);
         if (!commands) return false;
         if (!cq_ring.submit_release(fence_va,++step_seq)||!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) return false;
         return sdma_ring.submit_dwords(commands->words.data(),commands->count)&&spin_wait_gtt_seq(&slot->seq_ckpt_done, seq, 500'000'000u);
@@ -5836,7 +5840,7 @@ int main(int argc, char** argv) {
             const auto plan = ChatParkPlan::build(layers, swa_kv_bytes, glob_kv_bytes,
                                                    draft_kv.gpu_va, draft_kv.size, tokens);
             if (!plan.bytes) return ParkTransfer::skip;
-            const auto commands = plan.clear_packets(park_fence, ++park_seq);
+            const auto commands = plan.clear_packets(park_fence, ++park_seq, false, coalesce_kv_dma);
             if (!commands) return ParkTransfer::error;
             if (!cq_ring.submit_release(fence_va,++step_seq)||!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u))
                 return ParkTransfer::error;
@@ -5873,7 +5877,7 @@ int main(int argc, char** argv) {
             if (!snapshot_worker.wait_idle()) return ParkTransfer::error;
             const uint32_t seq = ++park_seq;
             const auto commands = plan.packets(parked_kv.gpu_va + host_offset, capacity, restore,
-                                               park_fence, seq);
+                                               park_fence, seq, coalesce_kv_dma);
             if (!commands) return ParkTransfer::error;
             // All context projections were joined before the last generation
             // returned. Drain dirty cache lines even on a prefill-only turn.
@@ -5922,6 +5926,13 @@ int main(int argc, char** argv) {
             st.gpu2_name = nv_gpu_name;
 #ifdef STRATA_KFD_HAS_CUDA_SM86
             st.gpu2_vram_used_mib = hetero_on ? (static_cast<double>(hetero_rt.nv_vram_used_bytes()) / (1024.0 * 1024.0)) : 0.0;
+            if (hetero_on) {
+                st.gpu2_completed_steps=hetero_rt.completed_jobs();
+                st.gpu2_completed_nv_h2d_bytes=hetero_rt.nv_h2d_bytes_completed();
+                st.gpu2_completed_nv_d2h_bytes=hetero_rt.nv_d2h_bytes_completed();
+                st.gpu2_omitted_tail_layers=hetero_rt.omitted_relay_layers_completed();
+                st.gpu2_omitted_relay_bytes=hetero_rt.omitted_relay_bytes_completed();
+            }
 #else
             st.gpu2_vram_used_mib = 0.0;
 #endif

@@ -5,6 +5,10 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <string_view>
+#include <climits>
+#include "../program/generate_numeric.hpp"
 #include <atomic>
 #include <chrono>
 #include <cerrno>
@@ -59,9 +63,17 @@ inline void proto(const char* fmt, ...) {
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_list copy;
+    va_copy(copy, ap);
+    const int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    fputs(buf, stdout);
+    if (n >= 0 && static_cast<size_t>(n) < sizeof(buf)) fputs(buf, stdout);
+    else if (n >= 0) {
+        std::string long_line(static_cast<size_t>(n)+1, '\0');
+        if (vsnprintf(long_line.data(), long_line.size(), fmt, copy) == n)
+            fwrite(long_line.data(), 1, static_cast<size_t>(n), stdout);
+    }
+    va_end(copy);
     fputc('\n', stdout);
     fflush(stdout);
 }
@@ -87,33 +99,38 @@ struct SampleOpts {
 // The K best token ids of lg[0..V-1], best first: larger logit first, the smaller id first on equal logits.  Exactly what
 // std::partial_sort over an iota with that order leaves in idx[0..K-1], but one pass over the row (about 0.1 ms for V = 200058
 // instead of a few ms), because every sampled token of every slot pays it on the host (#6779: 16..64 slots, temperature > 0).
-inline void ink_top_k_ids(const float* lg, int V, int K, std::vector<int>& idx) {
-    K = std::max(0, std::min(K, V));
-    idx.assign((size_t)K, 0);
-    if (K == 0) return;
-    std::vector<float> val((size_t)K);
+inline void ink_top_k_into(const float* lg, int V, int K, int* idx, float* val) {
     int n = 0;
     for (int i = 0; i < V; ++i) {
         const float v = lg[i];
-        if (n == K && !(v > val[K - 1])) continue;   // a later id with an equal logit sorts after the kept ones
+        if (n == K && !(v > val[K - 1])) continue;
         int j = (n < K) ? n++ : K - 1;
         while (j > 0 && v > val[j - 1]) { val[j] = val[j - 1]; idx[j] = idx[j - 1]; --j; }
         val[j] = v;
         idx[j] = i;
     }
 }
+inline void ink_top_k_ids(const float* lg, int V, int K, std::vector<int>& idx) {
+    K = std::max(0, std::min(K, V));
+    idx.resize(static_cast<size_t>(K));
+    if (K == 0) return;
+    std::array<float,128> small;
+    std::vector<float> large;
+    if (K > 128) large.resize(static_cast<size_t>(K));
+    ink_top_k_into(lg,V,K,idx.data(),K<=128 ? small.data() : large.data());
+}
 
 // The sampling step once the K best candidates are known: tv[i] is the logit of token ti[i], best first (larger logit first, the
 // smaller id first on equal logits), K = min(top_k, vocab, 128).  Shared by sample_logits (candidates found on the host) and the
 // candidate rows a backend returns (forward_batch_cand), so both give the same token for the same seed.
 inline int32_t ink_sample_top(const float* tv, const int* ti, int K, const SampleOpts& s, std::mt19937_64& rng) {
-    std::vector<double> p(K);
+    std::array<double,128> p;
     double mx = tv[0], sum = 0.0;
     for (int i = 0; i < K; ++i) {
         p[i] = std::exp((tv[i] - mx) / static_cast<double>(s.temperature));
         sum += p[i];
     }
-    for (double& x : p) x /= sum;
+    for (int i=0;i<K;++i) p[i] /= sum;
     int keep = K;
     if (s.min_p > 0.0f) {
         const double thr = static_cast<double>(s.min_p) * p[0];
@@ -149,7 +166,8 @@ inline int32_t sample_candidates(const float* cv, const int32_t* ci, int V, cons
     return ink_sample_top(cv, ci, K, s, rng);
 }
 
-inline int32_t sample_logits(float* lg, int V, const SampleOpts& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
+inline int32_t sample_logits(float* lg, int V, const SampleOpts& s, const std::vector<int32_t>& hist, std::mt19937_64& rng,
+                             const std::vector<int32_t>* extra=nullptr) {
     if (s.penalties() && s.last_n > 0) {
         strata::common::PenaltyConfig pcfg;
         pcfg.repeat = s.rep;
@@ -160,7 +178,8 @@ inline int32_t sample_logits(float* lg, int V, const SampleOpts& s, const std::v
         std::vector<int> pen_scratch;
         strata::common::apply_penalty_window(
             lg, V, pcfg, reinterpret_cast<const int*>(hist.data()), static_cast<int>(hist.size()),
-            nullptr, 0, pen_scratch);
+            extra ? reinterpret_cast<const int*>(extra->data()) : nullptr,
+            extra ? static_cast<int>(extra->size()) : 0, pen_scratch);
     }
     if (s.greedy()) {
         int32_t best = 0;
@@ -171,10 +190,9 @@ inline int32_t sample_logits(float* lg, int V, const SampleOpts& s, const std::v
         return best;
     }
     const int K = std::min(std::max(1, s.top_k), std::min(V, 128));
-    std::vector<int> idx;
-    ink_top_k_ids(lg, V, K, idx);
-    std::vector<float> tv((size_t)K);
-    for (int i = 0; i < K; ++i) tv[(size_t)i] = lg[idx[(size_t)i]];
+    std::array<int,128> idx;
+    std::array<float,128> tv;
+    ink_top_k_into(lg,V,K,idx.data(),tv.data());
     return ink_sample_top(tv.data(), idx.data(), K, s, rng);
 }
 
@@ -192,10 +210,11 @@ inline bool finite_logits(const float* lg, int V) noexcept {
 // Marginal distribution of emitted tokens is 100% mathematically identical to sample_logits()!
 inline int32_t verify_draft_logits(
     float* lg, int V, const SampleOpts& s, const std::vector<int32_t>& hist,
-    std::mt19937_64& rng, int32_t draft_tok, bool& accepted) {
+    std::mt19937_64& rng, int32_t draft_tok, bool& accepted,
+    const std::vector<int32_t>* extra=nullptr) {
     accepted = false;
     if (s.greedy()) {
-        const int32_t tok = sample_logits(lg, V, s, hist, rng);
+        const int32_t tok = sample_logits(lg, V, s, hist, rng, extra);
         accepted = (tok == draft_tok);
         return tok;
     }
@@ -209,18 +228,20 @@ inline int32_t verify_draft_logits(
         std::vector<int> pen_scratch;
         strata::common::apply_penalty_window(
             lg, V, pcfg, reinterpret_cast<const int*>(hist.data()), static_cast<int>(hist.size()),
-            nullptr, 0, pen_scratch);
+            extra ? reinterpret_cast<const int*>(extra->data()) : nullptr,
+            extra ? static_cast<int>(extra->size()) : 0, pen_scratch);
     }
     const int K = std::min(std::max(1, s.top_k), std::min(V, 128));
-    std::vector<int> idx;
-    ink_top_k_ids(lg, V, K, idx);
-    std::vector<double> p(K);
-    double mx = lg[idx[0]], sum = 0.0;
+    std::array<int,128> idx;
+    std::array<float,128> tv;
+    ink_top_k_into(lg,V,K,idx.data(),tv.data());
+    std::array<double,128> p;
+    double mx = tv[0], sum = 0.0;
     for (int i = 0; i < K; ++i) {
-        p[i] = std::exp((lg[idx[i]] - mx) / static_cast<double>(s.temperature));
+        p[i] = std::exp((tv[i] - mx) / static_cast<double>(s.temperature));
         sum += p[i];
     }
-    for (double& x : p) x /= sum;
+    for (int i=0;i<K;++i) p[i] /= sum;
     int keep = K;
     if (s.min_p > 0.0f) {
         const double thr = static_cast<double>(s.min_p) * p[0];
@@ -307,87 +328,100 @@ inline int parse_int_lenient(const char* s, int fallback = 0) noexcept {
     return (end == s) ? fallback : static_cast<int>(v);
 }
 
-inline bool parse_id_list(const std::string& s, std::vector<int32_t>& out, std::string& err) {
+inline bool parse_id_list(std::string_view s, std::vector<int32_t>& out, std::string& err) {
     return strata::common::parse_token_id_list<int32_t>(s, out, &err);
 }
 
 inline bool parse_gen_cmd(const std::string& line, ParsedGen& r, std::string& err) {
-    std::vector<std::string> w;
-    size_t i = 0;
-    while (i < line.size()) {
-        while (i < line.size() && line[i] == ' ') ++i;
-        size_t j = i;
-        while (j < line.size() && line[j] != ' ') ++j;
-        if (j > i) w.push_back(line.substr(i, j - i));
-        i = j;
+    namespace num = strata::program::generate_numeric;
+    r = ParsedGen{};
+    std::vector<std::string_view> w;
+    const std::string_view view(line);
+    for (size_t i=0; i<view.size();) {
+        size_t j=view.find(' ',i);
+        if (j==std::string_view::npos) j=view.size();
+        if (j>i) w.push_back(view.substr(i,j-i));
+        i=(j==view.size())?j:j+1;
     }
     if (w.empty()) return false;
     r.cmd = w[0];
-    size_t arg_idx = 1;
-    if (r.cmd == "BGEN") {
-        if (w.size() < 4) { err = "expected: BGEN <slot> <max_new> [k=v ...] <ids>"; return false; }
-        r.slot = parse_int_lenient(w[1].c_str(), 0);
-        arg_idx = 2;
-    } else if (r.cmd == "GENERATE") {
-        if (w.size() < 4) { err = "expected: GENERATE <req_id> <max_new> [k=v ...] <ids>"; return false; }
-        r.req_id = w[1];
-        arg_idx = 2;
-    } else if (r.cmd == "GEN") {
-        if (w.size() < 3) { err = "expected: GEN <max_new> [k=v ...] <ids>"; return false; }
-        r.slot = 0;
-        arg_idx = 1;
-    } else {
-        err = "unknown command " + r.cmd;
-        return false;
-    }
-    char* e = nullptr;
-    errno = 0;
-    long mn = std::strtol(w[arg_idx].c_str(), &e, 10);
-    if (errno == ERANGE || e == w[arg_idx].c_str() || *e || mn < 0 || mn > INT_MAX) { err = "bad max_new"; return false; }
-    r.max_new = static_cast<int>(mn);
-
-    for (size_t k = arg_idx + 1; k + 1 < w.size(); ++k) {
-        size_t eq = w[k].find('=');
-        if (eq == std::string::npos) { err = "bad key " + w[k]; return false; }
-        std::string key = w[k].substr(0, eq), val = w[k].substr(eq + 1);
-        double d = std::atof(val.c_str());
-        if (key == "temperature") r.s.temperature = static_cast<float>(d);
-        else if (key == "top_p") r.s.top_p = static_cast<float>(d);
-        else if (key == "top_k") r.s.top_k = std::max(1, std::min(128, static_cast<int>(d)));
-        else if (key == "min_p") r.s.min_p = static_cast<float>(d);
-        else if (key == "penalty_repeat") r.s.rep = static_cast<float>(d);
-        else if (key == "penalty_freq") r.s.freq = static_cast<float>(d);
-        else if (key == "penalty_present") r.s.pres = static_cast<float>(d);
-        else if (key == "penalty_last_n") r.s.last_n = static_cast<int>(d);
-        else if (key == "pen_from") r.s.pen_from = static_cast<int>(d);
-        else if (key == "seed") r.s.seed = std::strtoull(val.c_str(), nullptr, 10);
-        else if (key == "pin") {
-            char* end = nullptr;
-            const long n = std::strtol(val.c_str(), &end, 10);
-            if (end == val.c_str() || *end || n <= 0 || n > INT32_MAX) {
-                err = "bad pin boundary";
-                return false;
-            }
-            r.pin = static_cast<int>(n);
-        }
-        else if (key == "prefill") r.prefill_only = (d != 0.0);
-        else if (key == "slot_read") r.slot_read = (d != 0.0);
-        else if (key == "ckpt") r.no_ckpt = (d == 0.0);
-        else if (key == "image") r.images.push_back(pct_decode(val));
-        else if (key == "hold") {
-            size_t col = val.find(':');
-            if (col != std::string::npos) {
-                r.s.hold_budget = parse_int_lenient(val.substr(0, col).c_str(), 0);
-                r.s.hold_token_id = parse_int_lenient(val.substr(col + 1).c_str(), 0);
-            }
-        } else if (key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") {
+    size_t arg_idx=1;
+    auto fail=[&](std::string_view label) { err="bad "; err+=label; return false; };
+    auto parse_integer=[&](std::string_view v, int& dst) {
+        const std::string sv(v);
+        const auto n=num::number<int>(sv.c_str());
+        if (!n || v.find('\0')!=std::string_view::npos) return false;
+        dst=*n; return true;
+    };
+    if (r.cmd=="BGEN") {
+        if (w.size()<4 || !parse_integer(w[1],r.slot)) return fail("BGEN slot");
+        arg_idx=2;
+    } else if (r.cmd=="GENERATE") {
+        if (w.size()<4) return fail("GENERATE arguments");
+        r.req_id=w[1];
+        if (r.req_id.find('\0')!=std::string::npos) return fail("request id");
+        arg_idx=2;
+    } else if (r.cmd=="GEN") {
+        if (w.size()<3) return fail("GEN arguments");
+    } else { err="unknown command "+r.cmd; return false; }
+    if (!parse_integer(w[arg_idx],r.max_new) || r.max_new<0) return fail("max_new");
+    for (size_t k=arg_idx+1;k+1<w.size();++k) {
+        const size_t eq=w[k].find('=');
+        if (eq==std::string_view::npos) return fail("key");
+        const auto key=w[k].substr(0,eq), val=w[k].substr(eq+1);
+        if (key=="image") {
+            r.images.push_back(pct_decode(std::string(val)));
             continue;
-        } else {
-            err = "unsupported key " + key;
-            return false;
         }
+        if (key=="pcie_frac" || key=="spec_min_p" || key=="prefill_pipe") continue;
+        if (val.find('\0')!=std::string_view::npos) return fail(key);
+        if (key=="seed") {
+            const std::string sv(val);
+            const auto n=num::seed(sv.c_str());
+            if (!n) return fail(key);
+            r.s.seed=*n; continue;
+        }
+        if (key=="hold") {
+            const size_t col=val.find(':');
+            if (col==std::string_view::npos || !parse_integer(val.substr(0,col),r.s.hold_budget) ||
+                !parse_integer(val.substr(col+1),r.s.hold_token_id)) return fail(key);
+            continue;
+        }
+        int* integer=nullptr;
+        if (key=="top_k") integer=&r.s.top_k;
+        else if (key=="penalty_last_n") integer=&r.s.last_n;
+        else if (key=="pen_from") integer=&r.s.pen_from;
+        else if (key=="pin") integer=&r.pin;
+        if (integer) {
+            if (!parse_integer(val,*integer)) return fail(key);
+            if (key=="top_k") r.s.top_k=std::clamp(r.s.top_k,1,128);
+            if (key=="pin" && r.pin<=0) return fail(key);
+            continue;
+        }
+        float* fp=nullptr;
+        if (key=="temperature") fp=&r.s.temperature;
+        else if (key=="top_p") fp=&r.s.top_p;
+        else if (key=="min_p") fp=&r.s.min_p;
+        else if (key=="penalty_repeat") fp=&r.s.rep;
+        else if (key=="penalty_freq") fp=&r.s.freq;
+        else if (key=="penalty_present") fp=&r.s.pres;
+        const std::string sv(val);
+        if (fp) {
+            const auto n=num::number<float>(sv.c_str());
+            if (!n) return fail(key);
+            *fp=*n; continue;
+        }
+        if (key=="prefill" || key=="slot_read" || key=="ckpt") {
+            const auto n=num::number<double>(sv.c_str());
+            if (!n) return fail(key);
+            if (key=="prefill") r.prefill_only=*n!=0;
+            else if (key=="slot_read") r.slot_read=*n!=0;
+            else r.no_ckpt=*n==0;
+            continue;
+        }
+        err="unsupported key "; err+=key; return false;
     }
-    return parse_id_list(w.back(), r.ids, err);
+    return parse_id_list(w.back(),r.ids,err);
 }
 
 // ---- Non-blocking stdin reader thread ----
@@ -405,22 +439,27 @@ public:
             std::string line;
             while (std::getline(*in_ptr, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                if (line == "STOP") st->solo_stop.store(true, std::memory_order_release);
+                const bool quit = line == "QUIT";
                 std::lock_guard<std::mutex> lk(st->m);
                 st->q.push_back(std::move(line));
+                st->has_lines.store(true,std::memory_order_release);
+                line.clear();
+                if (line.capacity()<st->spare.capacity()) line.swap(st->spare);
                 st->cv.notify_one();
+                if (quit) break;
             }
             std::lock_guard<std::mutex> lk(st->m);
-            st->eof = true;
+            std::string{}.swap(st->spare);
+            st->eof.store(true,std::memory_order_release);
             st->cv.notify_all();
         }).detach();
     }
 
     bool poll(std::string& out) {
+        if (!st_->has_lines.load(std::memory_order_acquire)) return false;
         std::lock_guard<std::mutex> lk(st_->m);
         if (st_->q.empty()) return false;
-        out = std::move(st_->q.front());
-        st_->q.pop_front();
+        pop_locked(out);
         return true;
     }
 
@@ -428,8 +467,7 @@ public:
         std::unique_lock<std::mutex> lk(st_->m);
         st_->cv.wait(lk, [this] { return !st_->q.empty() || st_->eof; });
         if (st_->q.empty()) return false;
-        out = std::move(st_->q.front());
-        st_->q.pop_front();
+        pop_locked(out);
         return true;
     }
 
@@ -438,12 +476,12 @@ public:
         std::unique_lock<std::mutex> lk(st_->m);
         st_->cv.wait_for(lk, std::chrono::milliseconds(std::max(1, ms)), [this] { return !st_->q.empty() || st_->eof; });
         if (st_->q.empty()) return st_->eof ? -1 : 0;
-        out = std::move(st_->q.front());
-        st_->q.pop_front();
+        pop_locked(out);
         return 1;
     }
 
     bool is_eof() {
+        if (!st_->eof.load(std::memory_order_acquire)) return false;
         std::lock_guard<std::mutex> lk(st_->m);
         return st_->eof && st_->q.empty();
     }
@@ -453,10 +491,18 @@ private:
         std::mutex m;
         std::condition_variable cv;
         std::deque<std::string> q;
-        std::atomic<bool> solo_stop{false};
-        bool eof = false;
+        std::string spare;
+        std::atomic<bool> has_lines{false}, eof{false};
     };
     std::shared_ptr<State> st_ = std::make_shared<State>();
+    void pop_locked(std::string& out) {
+        out.clear();
+        if (out.capacity()>st_->spare.capacity() && out.capacity()<=4u*1024u*1024u)
+            out.swap(st_->spare);
+        out=std::move(st_->q.front());
+        st_->q.pop_front();
+        st_->has_lines.store(!st_->q.empty(),std::memory_order_release);
+    }
 };
 
 /// After QUIT, with the backend already released: leave the process without exit()'s own teardown.  The stdin reader above is a detached thread
@@ -487,7 +533,6 @@ struct ActiveReq {
     std::vector<int32_t> prompt_img_idx;
     std::vector<float> img_embeds;
     bool cache_has_images = false; // KV identity persists across failed admissions
-    std::vector<int32_t> hist;
     std::vector<int32_t> gen_ids;
     std::vector<int32_t> cached_prefix;       // tokens currently resident in slot KV
     std::vector<int32_t> prompt_ckpt_prefix;  // prompt-end checkpoint prefix saved before generation (#6627)
@@ -667,7 +712,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.active = false;
     };
 
-    auto prepare_req = [&](const ParsedGen& pg, ActiveReq& rq, std::string& err) -> bool {
+    auto prepare_req = [&](ParsedGen& pg, ActiveReq& rq, std::string& err) -> bool {
         rq.active = true;
         rq.is_solo = (pg.cmd == "GEN");
         rq.is_ext_gen = (pg.cmd == "GENERATE");
@@ -730,6 +775,15 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 rq.active = false;
                 return false;
             }
+            size_t total_values=0;
+            for (const auto& rec:recs) {
+                const size_t rows=static_cast<size_t>(rec.num_lm_tokens());
+                if (c.hidden<=0 || rows>(rq.img_embeds.max_size()-total_values)/static_cast<size_t>(c.hidden)) {
+                    err="image embeddings exceed addressable memory"; rq.active=false; return false;
+                }
+                total_values+=rows*static_cast<size_t>(c.hidden);
+            }
+            if (recs.size()>1) rq.img_embeds.reserve(total_values);
             // Encode images (try GPU backend first, fallback to CPU ViT)
             for (size_t k = 0; k < recs.size(); ++k) {
                 std::vector<float> emb;
@@ -748,20 +802,22 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     rq.active = false;
                     return false;
                 }
-                rq.img_embeds.insert(rq.img_embeds.end(), emb.begin(), emb.end());
+                if (recs.size()==1) rq.img_embeds=std::move(emb);
+                else rq.img_embeds.insert(rq.img_embeds.end(), emb.begin(), emb.end());
                 proto("IMG %zu %d %d %d", k, recs[k].grid_h, recs[k].grid_w, recs[k].num_lm_tokens());
             }
         } else {
-            rq.prompt_ids = pg.ids;
-            rq.prompt_img_idx.assign(rq.prompt_ids.size(), -1);
+            rq.prompt_ids = std::move(pg.ids);
+            // Empty map is the exact text-only sentinel; no per-token image
+            // metadata is needed for a million-token text prompt.
         }
 
-        rq.prompt_len = static_cast<int>(rq.prompt_ids.size());
-        if (rq.prompt_len <= 0 || rq.prompt_len >= eff_max_ctx) {
+        if (rq.prompt_ids.empty() || rq.prompt_ids.size() >= static_cast<size_t>(eff_max_ctx)) {
             err = "prompt length out of range (1.." + std::to_string(eff_max_ctx - 1) + ")";
             rq.active = false;
             return false;
         }
+        rq.prompt_len = static_cast<int>(rq.prompt_ids.size());
         // Upstream Hy4 v0.2.47: clamp against the final (image-expanded)
         // prompt, not the number of input placeholders.
         rq.max_new = std::min(rq.max_new, eff_max_ctx - rq.prompt_len);
@@ -796,20 +852,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             reuse = static_cast<int>(rq.cached_prefix.size()); // same live slot, no synthetic rewind
         }
         if (pg.images.empty() && !had_images && !kvq_no_prefix) {
-            int full_match = 0;
-            if (!rq.cached_prefix.empty() && static_cast<int>(rq.cached_prefix.size()) < rq.prompt_len) {
-                const int clen = static_cast<int>(rq.cached_prefix.size());
-                int m = 0;
-                while (m < clen && rq.cached_prefix[m] == rq.prompt_ids[m]) ++m;
-                if (m == clen) full_match = clen;
-            }
-            int ckpt_match = 0;
-            if (!rq.prompt_ckpt_prefix.empty() && static_cast<int>(rq.prompt_ckpt_prefix.size()) < rq.prompt_len) {
-                const int plen = static_cast<int>(rq.prompt_ckpt_prefix.size());
-                int m = 0;
-                while (m < plen && rq.prompt_ckpt_prefix[m] == rq.prompt_ids[m]) ++m;
-                if (m == plen) ckpt_match = plen;
-            }
+            auto matched = [&](const std::vector<int32_t>& prefix) {
+                return !prefix.empty() && prefix.size()<rq.prompt_ids.size() &&
+                    std::equal(prefix.begin(),prefix.end(),rq.prompt_ids.begin()) ? static_cast<int>(prefix.size()) : 0;
+            };
+            int full_match = matched(rq.cached_prefix);
+            // A shorter checkpoint cannot beat a matching live prefix.
+            int ckpt_match = rq.prompt_ckpt_prefix.size()>static_cast<size_t>(full_match) ? matched(rq.prompt_ckpt_prefix) : 0;
             int shared_match = 0;
             if (pg.pin > 0 && static_cast<int>(rq.shared_prefix.size()) == pg.pin &&
                 std::equal(rq.shared_prefix.begin(), rq.shared_prefix.end(), rq.prompt_ids.begin())) {
@@ -855,7 +904,6 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.prefill_pos = reuse;
         rq.cur_pos = reuse;
         backend.hint_prompt_len(rq.slot, rq.prompt_len);
-        rq.hist = rq.prompt_ids;
         rq.next_tok = -1;
         rq.gov_plain_left = 0; rq.gov_win_steps = 0; rq.gov_win_emit = 0; rq.gov_gain = -1.0;
         rq.gov_calib_left = (spec_adapt && gov_t_plain <= 0.0) ? 4 : 0;
@@ -905,7 +953,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 int s = parse_int_lenient(line.substr(4, sp - 4).c_str(), -1);
                 std::vector<int32_t> cids;
                 std::string cerr;
-                if (s >= 0 && s < P && !reqs[s].active && parse_id_list(line.substr(sp + 1), cids, cerr)) {
+                if (s >= 0 && s < P && !reqs[s].active && parse_id_list(std::string_view(line).substr(sp+1), cids, cerr)) {
                     backend.reset_slot(s);
                     reqs[s].cached_prefix.clear();
                     reqs[s].cache_has_images = false;
@@ -930,6 +978,10 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 return true;
             }
             if (pg.cmd == "GENERATE") {
+                if (req_id_to_slot.find(pg.req_id)!=req_id_to_slot.end()) {
+                    proto("ERR GENERATE: request id is already active");
+                    return true;
+                }
                 int free_s = -1;
                 for (int s = 0; s < P; ++s) if (!reqs[s].active) { free_s = s; break; }
                 if (free_s < 0) {
@@ -1043,8 +1095,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     const char* fin = nullptr;
                     for (int i = 0; i < n_emit; ++i) {
                         const int32_t tok = emitted[i];
-                        rq.hist.push_back(tok);
-                        rq.gen_ids.push_back(tok);
+                        if (cfg.anti_loop || (rq.s.penalties() && rq.s.last_n>0)) rq.gen_ids.push_back(tok);
                         rq.cached_prefix.push_back(i == 0 ? rq.next_tok : emitted[i - 1]);
                         ++rq.generated;
                         ++kept;
@@ -1095,8 +1146,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     const char* fin = nullptr;
                     for (int i = 0; i < n_emit; ++i) {
                         const int32_t tok = emitted[i];
-                        rq.hist.push_back(tok);
-                        rq.gen_ids.push_back(tok);
+                        if (cfg.anti_loop || (rq.s.penalties() && rq.s.last_n>0)) rq.gen_ids.push_back(tok);
                         rq.cached_prefix.push_back(i == 0 ? rq.next_tok : emitted[i - 1]);
                         ++rq.generated;
                         ++kept;
@@ -1159,10 +1209,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     }
                     bool draft_ok = false;
                     int32_t tok = (i < nd)
-                        ? verify_draft_logits(lg, V, rq.s, rq.hist, rq.rng, draft_ids[i], draft_ok)
-                        : sample_logits(lg, V, rq.s, rq.hist, rq.rng);
-                    rq.hist.push_back(tok);
-                    rq.gen_ids.push_back(tok);
+                        ? verify_draft_logits(lg, V, rq.s, rq.prompt_ids, rq.rng, draft_ids[i], draft_ok, &rq.gen_ids)
+                        : sample_logits(lg, V, rq.s, rq.prompt_ids, rq.rng, &rq.gen_ids);
+                    if (cfg.anti_loop || (rq.s.penalties() && rq.s.last_n>0)) rq.gen_ids.push_back(tok);
                     rq.cached_prefix.push_back(i == 0 ? rq.next_tok : draft_ids[i - 1]);
                     ++rq.generated;
                     if (rq.is_solo) proto("T %d", tok);
@@ -1237,8 +1286,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         const char* fin = nullptr;
                         for (int i = 0; i < ne; ++i) {
                             const int32_t tok = bs_emit[static_cast<size_t>(b) * 8 + i];
-                            rq.hist.push_back(tok);
-                            rq.gen_ids.push_back(tok);
+                            if (cfg.anti_loop || (rq.s.penalties() && rq.s.last_n>0)) rq.gen_ids.push_back(tok);
                             rq.cached_prefix.push_back(i == 0 ? rq.next_tok : bs_emit[static_cast<size_t>(b) * 8 + i - 1]);
                             ++rq.generated;
                             ++kept;
@@ -1326,7 +1374,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     for (int k = 0; k < take; ++k) {
                         const int p_i = rq.prefill_pos + k;
                         const bool is_last = (p_i == rq.prompt_len - 1);
-                        const int img_idx = append_image_row(rq.img_embeds, rq.prompt_img_idx[p_i], c.hidden, merged_img_embeds);
+                        const int img_idx = rq.prompt_img_idx.empty() ? -1 : append_image_row(rq.img_embeds, rq.prompt_img_idx[p_i], c.hidden, merged_img_embeds);
                         if (img_idx < -1) { proto("ERR inconsistent image row"); return 1; }
                         batch.push(s, p_i, rq.prompt_ids[p_i], is_last, img_idx);
                         if (is_last) logit_slots.push_back(s);
@@ -1348,7 +1396,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         for (int k = 0; k < take; ++k) {
                             const int p_i = rq.prefill_pos + k;
                             const bool is_last = (p_i == rq.prompt_len - 1);
-                            const int img_idx = append_image_row(rq.img_embeds, rq.prompt_img_idx[p_i], c.hidden, merged_img_embeds);
+                            const int img_idx = rq.prompt_img_idx.empty() ? -1 : append_image_row(rq.img_embeds, rq.prompt_img_idx[p_i], c.hidden, merged_img_embeds);
                             if (img_idx < -1) { proto("ERR inconsistent image row"); return 1; }
                             batch.push(s, p_i, rq.prompt_ids[p_i], is_last, img_idx);
                             if (is_last) logit_slots.push_back(s);
@@ -1472,9 +1520,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             int32_t tok = use_cand
                 ? sample_candidates(cand.val.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates,
                                     cand.idx.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates, V, rq.s, rq.rng)
-                : sample_logits(lg, V, rq.s, rq.hist, rq.rng);
-            rq.hist.push_back(tok);
-            rq.gen_ids.push_back(tok);
+                : sample_logits(lg, V, rq.s, rq.prompt_ids, rq.rng, &rq.gen_ids);
+            if (cfg.anti_loop || (rq.s.penalties() && rq.s.last_n>0)) rq.gen_ids.push_back(tok);
             rq.next_tok = tok;
             ++rq.generated;
 

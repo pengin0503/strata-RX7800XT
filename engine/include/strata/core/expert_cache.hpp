@@ -24,6 +24,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
 #include <limits>
 #include <memory>
 #include <string>
@@ -163,22 +164,15 @@ public:
     /// `(layer, expert)` -> slot index, or `kNotResident`.  Bounds-checked: a bad layer or expert returns
     /// `kNotResident` rather than reading whatever is adjacent in the table.
     int32_t slot_of(int64_t layer, int64_t expert) const;
+    /// Placement/advisory query: does not count as an execution hit.
+    int32_t peek_slot(int64_t layer,int64_t expert) const;
     /// Claims the next free slot for `(layer, expert)`.  Returns the slot, or `kNotResident` when the cache is
     /// full - **it never evicts**, because eviction policy is a measured question (`R4.1`'s LFU-decay vs LRU
     /// sweep) and a placeholder policy would set the hit rate that everything downstream is then sized against.
     int32_t admit(int64_t layer, int64_t expert);
 
     /// Publish a same-layer replacement after its slot copy has completed.
-    void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
-        if (layer < 0 || layer >= n_layers_ || old_expert < 0 || old_expert >= n_expert_ ||
-            new_expert < 0 || new_expert >= n_expert_ || old_expert == new_expert) {
-            return;
-        }
-        const size_t base = static_cast<size_t>(layer) * static_cast<size_t>(n_expert_);
-        auto& old = residency_[base + static_cast<size_t>(old_expert)];
-        residency_[base + static_cast<size_t>(new_expert)] = old;
-        old = kNotResident;
-    }
+    void replace(int64_t layer, int32_t old_expert, int32_t new_expert);
 
     /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
     ///
@@ -318,6 +312,8 @@ private:
     /// R4.2g.  `per_layer_` off (the default) leaves `next_free_` as the only admission counter, so the
     /// pre-existing path is untouched.
     bool per_layer_ = false;
+    std::vector<int32_t> layer_end_;    ///< precomputed layer quota ends
+    std::atomic<bool> lfu_registered_{false};
     std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;

@@ -216,3 +216,13 @@ test('two-GPU external route requires real load receipts, not only a ready HTTP 
  writeFileSync(mode,'yes');await assert.rejects(launcher.start(cfg),/did not confirm all layers/);assert.equal(modelProviders.list().connections.length,0);
  rmSync(mode);const ready=await launcher.start(cfg);assert.deepEqual(ready.live.gpu_offload.devices,['ROCm0','CUDA0']);assert.equal(ready.live.gpu_offload.total,49);assert.equal(modelProviders.list().connections.length,1);await launcher.stop();
 });
+
+test('folder preflight admits full combined MTP and mmproj-named models by metadata, excludes real auxiliaries',async t=>{
+ const {dir,add}=files(t);
+ const mtp=add('nano-95b-MTP-Q4.gguf','future_nano');
+ const named=add('mmproj-combined-language-model.gguf','newarch');
+ add('ordinary-filename.gguf','clip');
+ add('plain-name.gguf','qwen4exp',{tensorName:'per_layer_token_embd.weight'});
+ const result=await previewDesktopModel(dir,noImport);
+ assert.deepEqual(result.choices.map(r=>r.path).sort(),[mtp,named].sort());
+});

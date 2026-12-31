@@ -244,6 +244,20 @@ void test_custom_future_codec_registration_and_determinism() {
   bad.alignment_bytes = 48U;
   assert(!bridge.register_custom_codec(bad, &dot_row_ternary158_g64));
 
+  // Existing physical IDs, names and activations cannot be silently
+  // reinterpreted by a custom registry entry.
+  QuantEngineContract invalid_wire = *bridge.find_contract("Q8_0");
+  invalid_wire.codec_id = "ConflictingQ8";
+  invalid_wire.bytes_per_block = 32U;
+  assert(!bridge.register_custom_codec(invalid_wire, &dot_row_ternary158_g64));
+  invalid_wire = *bridge.find_contract("Q8_0");
+  invalid_wire.codec_id = "DuplicateWireQ8";
+  assert(!bridge.register_custom_codec(invalid_wire));
+  invalid_wire = *bridge.find_contract("Q8_0");
+  invalid_wire.activation_format = StrataActivationFormat::kF32;
+  assert(!bridge.register_custom_codec(invalid_wire));
+  assert(!bridge.register_alias("Q8_0","Q4_K"));
+
   // Register valid future 1.58-bit ternary codec.
   QuantEngineContract ternary{};
   ternary.codec_id = "Ternary158_G64";

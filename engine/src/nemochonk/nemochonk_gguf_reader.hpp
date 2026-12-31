@@ -1,6 +1,10 @@
 #pragma once
 
+#if __has_include("strata/common/owned_string_map.hpp")
 #include "strata/common/owned_string_map.hpp"
+#else
+#include "../../include/strata/common/owned_string_map.hpp"
+#endif
 #include "nemochonk_checkpoint_loader.hpp"
 #include "nemochonk_config.hpp"
 #include "nemochonk_quant_codec.hpp"
@@ -474,6 +478,7 @@ class GgufReader {
 
   // Convenience helper to register both a new QuantFormatSpec and its GGML type ID mapping.
   bool register_future_quant_codec(uint32_t type_id, const QuantFormatSpec& spec) {
+    if (const auto* known = ggml_block_layout(type_id); known && spec.name != known->name) return false;
     if (!codec_registry_.register_codec(spec)) return false;
     return register_ggml_type_mapping(type_id, spec.name);
   }
@@ -642,7 +647,9 @@ class GgufReader {
       }
 
       // Resolve GGML type ID -> codec and compute packed byte size.
-      auto mapped_codec = resolve_ggml_type_name(t.ggml_type_id);
+      const auto* known = ggml_block_layout(t.ggml_type_id);
+      auto mapped_codec = known ? std::optional<std::string>(known->name)
+                                : resolve_ggml_type_name(t.ggml_type_id);
       if (!mapped_codec) {
         if (!limits.allow_unknown_ggml_types) {
           if (err) {
@@ -654,16 +661,27 @@ class GgufReader {
         t.codec_name = "UNKNOWN_" + std::to_string(t.ggml_type_id);
         t.byte_size = 0ULL;
       } else {
-        t.codec_name = *mapped_codec;
-        const TensorExtent extent{t.name, t.codec_name, t.dims};
-        const auto validated = detail::validate_tensor_extent_impl(
-            extent, codec_registry_, 0, /*check_payload_bounds=*/false, /*gguf=*/true);
-        if (!validated.valid) {
-          if (err) *err = validated.error;
-          return false;
+        t.codec_name = std::move(*mapped_codec);
+        if (known) {
+          const auto bytes = fixed_block_wire_bytes(known->elements, known->bytes, t.num_elements, t.dims.front());
+          if (!bytes) {
+            if (err) *err = "invalid GGML row width or byte count for " + t.name;
+            return false;
+          }
+          t.byte_size = *bytes;
+          const auto* spec = codec_registry_.find_spec(t.codec_name);
+          t.reasoning_quality_warning = spec && !spec->reasoning_quality_safe;
+        } else {
+          const TensorExtent extent{t.name, t.codec_name, t.dims};
+          const auto validated = detail::validate_tensor_extent_impl(
+              extent, codec_registry_, 0, /*check_payload_bounds=*/false, /*gguf=*/true);
+          if (!validated.valid) {
+            if (err) *err = validated.error;
+            return false;
+          }
+          t.byte_size = validated.expected_min_bytes;
+          t.reasoning_quality_warning = validated.reasoning_quality_warning;
         }
-        t.byte_size = validated.expected_min_bytes;
-        t.reasoning_quality_warning = validated.reasoning_quality_warning;
       }
 
       t.tier = classify_gguf_tensor_tier(t.name);
@@ -710,18 +728,40 @@ class GgufReader {
     }
 
     if (limits.strict_tensor_bounds && tensors_.size() > 1U) {
-      std::vector<std::pair<uint64_t, uint64_t>> spans;
-      spans.reserve(tensors_.size());
+      bool ordered = true;
+      bool have_previous = false;
+      uint64_t previous_start = 0, previous_end = 0;
       for (const auto& t : tensors_) {
-        if (t.byte_size > 0ULL) {
-          spans.emplace_back(t.absolute_offset, t.absolute_offset + t.byte_size);
+        if (!t.byte_size) continue;
+        if (have_previous && t.absolute_offset < previous_start) {
+          ordered = false;
+          break;
         }
-      }
-      std::sort(spans.begin(), spans.end());
-      for (size_t i = 1; i < spans.size(); ++i) {
-        if (spans[i].first < spans[i - 1].second) {
+        if (have_previous && t.absolute_offset < previous_end) {
           if (err) *err = "GGUF tensor byte ranges overlap";
           return false;
+        }
+        previous_start = t.absolute_offset;
+        previous_end = t.absolute_offset + t.byte_size;
+        have_previous = true;
+      }
+      // GGUF often stores directory entries in physical offset order. They
+      // require no temporary vector or O(N log N) sort. Retain the general
+      // bracket validation when the directory is genuinely out of order.
+      if (!ordered) {
+        std::vector<std::pair<uint64_t, uint64_t>> spans;
+        spans.reserve(tensors_.size());
+        for (const auto& t : tensors_) {
+          if (t.byte_size > 0ULL) {
+            spans.emplace_back(t.absolute_offset, t.absolute_offset + t.byte_size);
+          }
+        }
+        std::sort(spans.begin(), spans.end());
+        for (size_t i = 1; i < spans.size(); ++i) {
+          if (spans[i].first < spans[i - 1].second) {
+            if (err) *err = "GGUF tensor byte ranges overlap";
+            return false;
+          }
         }
       }
     }
@@ -874,8 +914,8 @@ class GgufReader {
       if (err) *err = "GGUF tensor byte_size exceeds read safety bound";
       return false;
     }
-    if (t->byte_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-      if (err) *err = "GGUF tensor byte_size exceeds addressable size_t";
+    if (t->byte_size > static_cast<uint64_t>(out.max_size())) {
+      if (err) *err = "GGUF tensor byte_size exceeds output vector capacity";
       return false;
     }
     bool ovf = false;
@@ -884,8 +924,8 @@ class GgufReader {
       if (err) *err = "GGUF tensor bounds exceed file size";
       return false;
     }
-    if (t->absolute_offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
-      if (err) *err = "GGUF tensor offset exceeds off_t range";
+    if (end_off > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+      if (err) *err = "GGUF tensor range exceeds off_t range";
       return false;
     }
 
@@ -894,12 +934,8 @@ class GgufReader {
       if (err) *err = "GGUF file handle is not open";
       return false;
     }
-    if (::fseeko(payload.get(), static_cast<off_t>(t->absolute_offset), SEEK_SET) != 0) {
-      if (err) *err = "failed to seek to GGUF tensor offset";
-      return false;
-    }
     out.resize(static_cast<size_t>(t->byte_size));
-    if (t->byte_size > 0ULL && !payload.read_exact(out.data(), out.size())) {
+    if (!payload.read_exact_at(out.data(), out.size(), t->absolute_offset)) {
       out.clear();
       if (err) *err = "short read while reading GGUF tensor payload";
       return false;

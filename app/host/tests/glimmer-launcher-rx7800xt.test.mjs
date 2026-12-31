@@ -351,7 +351,7 @@ test('a cancel targets one load, waits for cleanup and cannot stop the next mode
       return { connections };
     },
   };
-  const launcher = createGlimmerLauncher({ llamaBin, dataDir: dir, modelProviders });
+  const launcher = createGlimmerLauncher({ llamaBin, dataDir: dir, modelProviders, readSwap:async()=>'Filename Type Size Used Priority\n' });
   t.after(async () => {
     await launcher.stop();
     rmSync(dir, { recursive: true, force: true });
@@ -359,6 +359,11 @@ test('a cancel targets one load, waits for cleanup and cannot stop the next mode
   ggufFixture(modelPath);
   writeFileSync(llamaBin, `#!/usr/bin/env node
 const arg = key => process.argv[process.argv.indexOf(key) + 1];
+if(process.argv.includes('--help')) { console.log('--device --split-mode --gpu-layers --tensor-split --fit --lazy-mode');process.exit(0); }
+if(process.argv.includes('--list-devices')) { console.log('  ROCm0: AMD Radeon RX 7800 XT (16368 MiB, 15000 MiB free)');process.exit(0); }
+console.error('load_tensors: offloaded 49/49 layers to GPU');
+console.error('load_tensors: ROCm0 model buffer size = 5.00 MiB');
+
 require('node:http').createServer((req, res) => {
   require('node:fs').writeFileSync(arg('--model') + '.env', process.env.HSA_OVERRIDE_GFX_VERSION ?? 'unset');
   const ready = require('node:fs').existsSync(arg('--model') + '.ready');

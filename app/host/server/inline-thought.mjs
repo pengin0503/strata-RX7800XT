@@ -38,7 +38,7 @@ export function createInlineThought(onReasoning, onAnswer) {
       emitReasoning(combined);
       return;
     }
-    const idx = asciiLower(combined).indexOf(CLOSE);
+    const idx = combined.search(closeTag);
     if (idx >= 0) {
       held = '';
       emitReasoning(combined.slice(0, idx));

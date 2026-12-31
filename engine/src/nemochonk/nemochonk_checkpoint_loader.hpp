@@ -1,6 +1,10 @@
 #pragma once
 
+#if __has_include("strata/common/owned_string_map.hpp")
 #include "strata/common/owned_string_map.hpp"
+#else
+#include "../../include/strata/common/owned_string_map.hpp"
+#endif
 #include "nemochonk_config.hpp"
 
 #include "nemochonk_quant_codec.hpp"
@@ -18,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -132,6 +137,15 @@ class ScopedFile {
 
   bool file_size(uint64_t& out_size) const {
     if (!fp_) return false;
+#if !defined(_WIN32)
+    // Weight/checkpoint files are regular files. Fetch size directly from
+    // the same open inode without disturbing stdio's position or buffers.
+    struct stat st{};
+    if (::fstat(::fileno(fp_), &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
+      out_size = static_cast<uint64_t>(st.st_size);
+      return true;
+    }
+#endif
     const auto saved = ::ftello(fp_);
     if (saved < 0) return false;
     if (::fseeko(fp_, 0, SEEK_END) != 0) return false;
@@ -145,6 +159,17 @@ class ScopedFile {
     if (!fp_) return false;
     if (n == 0) return true;
     return std::fread(dst, 1, n, fp_) == n;
+  }
+
+  bool read_exact_at(void* dst, size_t n, uint64_t offset) const {
+    if (!fp_) return false;
+#if !defined(_WIN32)
+    return strata::common::pread_exact_fd(::fileno(fp_), dst, n, offset);
+#else
+    const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    if (offset > max_off || n > max_off - offset) return false;
+    return ::fseeko(fp_, static_cast<off_t>(offset), SEEK_SET) == 0 && read_exact(dst,n);
+#endif
   }
 
   bool read_bounded_string(size_t max_bytes, std::string& out, std::string* err = nullptr) const {
@@ -325,6 +350,51 @@ inline bool round_trunk_bf16_to_e4m3_grid_checked(float w,
   return true;
 }
 
+// Bulk BF16 trunk conversion. The existing scalar routine is the oracle,
+// including signed zero, saturation, rounding mode and error semantics.
+// A tensor has one qscale, and BF16 has only 2^16 bit patterns. Memoize
+// encountered patterns rather than repeating expensive div/frexp/ldexp
+// for every weight. The tiny-tensor path avoids cache allocation.
+inline bool round_bf16_trunk_grid_bulk(std::vector<float>& weights, float qscale,
+                                      float& max_abs_after, std::string* err = nullptr) {
+  constexpr size_t kCacheThreshold = 1U << 16U;
+  constexpr size_t kPatterns = 1U << 16U;
+  std::vector<float> values;
+  // Each page of entries carries a validity bit. Zero initialization avoids
+  // touching the 256 KiB value table on a small tensor.
+  std::vector<uint64_t> valid;
+  if (weights.size() >= kCacheThreshold) {
+    values.resize(kPatterns);
+    valid.resize(kPatterns / 64U);
+  }
+  max_abs_after = 0.0f;
+  for (float& w : weights) {
+    float rounded = 0.0f;
+    const uint32_t bits = std::bit_cast<uint32_t>(w);
+    if (!valid.empty() && (bits & 0xFFFFU) == 0U) {
+      const uint32_t key = bits >> 16U;
+      const uint64_t mask = uint64_t{1} << (key % 64U);
+      auto& word = valid[key / 64U];
+      if (word & mask) {
+        rounded = values[key];
+      } else {
+        if (!round_trunk_bf16_to_e4m3_grid_checked(
+                w, qscale, TrunkScaleMode::E4M3GridRoundOnly, rounded, err)) return false;
+        values[key] = rounded;
+        word |= mask;
+      }
+    } else {
+      // This path deliberately preserves exact scalar behavior for non-BF16
+      // float input too, even though the loader only supplies widened BF16.
+      if (!round_trunk_bf16_to_e4m3_grid_checked(
+              w, qscale, TrunkScaleMode::E4M3GridRoundOnly, rounded, err)) return false;
+    }
+    w = rounded;
+    max_abs_after = std::max(max_abs_after, std::fabs(w));
+  }
+  return true;
+}
+
 // ============================================================================
 // Overflow-Checked Tensor Offset & Size Validation
 // ============================================================================
@@ -413,7 +483,7 @@ inline TensorValidationResult validate_tensor_extent_impl(const TensorExtent& t,
     res.expected_min_bytes = exact;
     res.expected_aligned_bytes = exact;
   } else {
-    auto spec = reg.find(t.dtype_or_codec);
+    const auto* spec = reg.find_spec(t.dtype_or_codec);
     if (!spec) {
       res.error = "unknown quantization codec/dtype '" + t.dtype_or_codec + "' for " + t.name;
       return res;
@@ -423,17 +493,9 @@ inline TensorValidationResult validate_tensor_extent_impl(const TensorExtent& t,
 
     // Look up by resolved name so custom IDs aliased to a standard type
     // also validate with the exact physical layout.
-    const GgmlBlockLayout* wire = nullptr;
-    if (gguf) {
-      for (const auto& layout : kGgmlBlockLayouts) {
-        if (layout.name == t.dtype_or_codec) {
-          wire = &layout;
-          break;
-        }
-      }
-    }
-    if (wire) {
-      const auto bytes = ggml_tensor_bytes(wire->id, t.shape.front(), res.num_elements);
+    if (gguf && spec->exact_block_bytes) {
+      const auto bytes = fixed_block_wire_bytes(spec->block_size, spec->exact_block_bytes,
+                                                res.num_elements, t.shape.front());
       if (!bytes) {
         res.error = "invalid GGML row width or byte count for " + t.name;
         return res;
@@ -1279,25 +1341,27 @@ inline constexpr uint32_t kMoePlacementUpperBoundSublayer = 69;
 // modifying engine code.
 class GgufTypeMapper {
  public:
-  GgufTypeMapper() { register_defaults(); }
+  GgufTypeMapper() = default;
 
   bool register_type_id(uint32_t ggml_type_id, std::string codec_name) {
     if (codec_name.empty()) return false;
+    if (const auto* known = ggml_block_layout(ggml_type_id)) {
+      // Existing physical wire IDs cannot be reinterpreted as unrelated
+      // codecs. Add new IDs or aliases instead.
+      return codec_name == known->name;
+    }
     id_to_codec_[ggml_type_id] = std::move(codec_name);
     return true;
   }
 
   std::optional<std::string> resolve(uint32_t ggml_type_id) const {
+    if (const auto* known = ggml_block_layout(ggml_type_id)) return std::string(known->name);
     auto it = id_to_codec_.find(ggml_type_id);
     if (it == id_to_codec_.end()) return std::nullopt;
     return it->second;
   }
 
  private:
-  void register_defaults() {
-    for (const auto& layout : kGgmlBlockLayouts) id_to_codec_[layout.id] = layout.name;
-  }
-
   std::unordered_map<uint32_t, std::string> id_to_codec_;
 };
 

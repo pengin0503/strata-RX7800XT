@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import re
 import subprocess
 import unittest
@@ -227,11 +229,34 @@ class TestRx7800XtRepoInvariants(unittest.TestCase):
                 self.assertIn(patch_name, ps1, f"ci_phase0_invariants.ps1 missing patch in manifest: {patch_name}")
 
     def test_round25_build_and_launcher_invariants(self) -> None:
-        sh = (TOOLS_DIR / "FAST-BUILD-GLIMMER-LINUX.sh").read_text(encoding="utf-8")
-        for token in ("-DCMAKE_CXX_STANDARD=23", "-DGLIMMER_ENABLE_ZEN5_AVX512=ON", "-DCMAKE_HIP_ARCHITECTURES=gfx1101"):
-            self.assertIn(token, sh, f"FAST-BUILD-GLIMMER-LINUX.sh missing {token}")
-        for token in ("HSA_OVERRIDE_GFX_VERSION", "GPU_MAX_HW_QUEUES", "STRATA_DRIVE_TEMP"):
-            self.assertIn(token, sh, f"FAST-BUILD-GLIMMER-LINUX.sh missing {token} unset")
+        # Observe the actual launcher -> guarded target loop contract rather
+        # than requiring the previous shell's literal -D spelling. The fake
+        # Python command runs no build and proves the unsafe env is removed.
+        from tools.cmake_target_loop import define_values
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            fake = d / "python3"
+            fake.write_text(
+                '#!/bin/sh\n'
+                'for name in HSA_OVERRIDE_GFX_VERSION GPU_MAX_HW_QUEUES STRATA_DRIVE_TEMP; do\n'
+                '  if printenv "$name" >/dev/null; then exit 93; fi\n'
+                'done\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+            fake.chmod(0o755)
+            env = dict(os.environ, PATH=str(d)+os.pathsep+os.environ.get("PATH", ""),
+                       ROCM_PATH=str(d/"rocm"), GLIMMER_FAST_BUILD_DIR=str(d/"build"),
+                       STRATA_BUILD_JOBS="2", HSA_OVERRIDE_GFX_VERSION="bogus",
+                       GPU_MAX_HW_QUEUES="99", STRATA_DRIVE_TEMP="bad")
+            r = subprocess.run(["bash", str(TOOLS_DIR/"FAST-BUILD-GLIMMER-LINUX.sh"), "strata-glimmer"],
+                               env=env, capture_output=True, text=True, check=True)
+            argv = r.stdout.splitlines()
+            self.assertEqual(Path(argv[0]), TOOLS_DIR/"cmake_target_loop.py")
+            self.assertEqual(Path(argv[argv.index("--source")+1]), ROOT/"engine/src/glimmer")
+            defines = define_values([argv[i+1] for i, a in enumerate(argv) if a == "--define"])
+            for k,v in {"CMAKE_CXX_STANDARD":"23", "CMAKE_HIP_STANDARD":"23",
+                        "GLIMMER_ENABLE_ZEN5_AVX512":"ON", "CMAKE_HIP_ARCHITECTURES":"gfx1101",
+                        "GLIMMER_ENABLE_HIP":"ON", "CMAKE_BUILD_TYPE":"Release"}.items():
+                self.assertEqual(defines.get(k), v, f"FAST-BUILD-GLIMMER-LINUX.sh missing {k}")
+            self.assertEqual(argv[argv.index("--target")+1], "strata-glimmer")
 
 
 if __name__ == "__main__":

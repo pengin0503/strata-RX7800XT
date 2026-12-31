@@ -78,6 +78,7 @@ interface GlimmerLiveStatus {
   vram_free_mib: number;
   vram_total_mib: number;
   gpu2?: GlimmerLiveGpu2;
+  gpu_offload?: { offloaded: number; total: number; devices: string[]; evidence: string };
   prefix_hit_rate?: number;
   prefix_reused_tokens?: number;
   tok_s?: number;
@@ -414,7 +415,7 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
       const data = await api.post<GlimmerStatusPayload>('/api/glimmer/start', swift ? {
         backend: 'swift', modelPath: effectiveModelPath, preset, ctx, kv: 'int8',
       } : llama ? {
-        backend: 'llama', modelPath: effectiveModelPath, ctx,
+        backend: 'llama', modelPath: effectiveModelPath, ctx, gpu2, reuseIfRunning: !same,
       } : {
         backend: kfd ? 'kfd' : 'hip',
         compressedKv: useCompression,
@@ -521,7 +522,7 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
       {st.live.backend === 'Swift' ? (
         <p className="xs muted">Swift · 32K · {st.activeConfig?.preset === 'ja' ? 'DFlash-2 Agent Q4' : st.activeConfig?.preset === 'code' ? 'DFlash-2 Q8' : 'DFlash-2 オフ'}</p>
       ) : st.live.backend === 'llama-server' ? (
-        <p className="xs muted">{`llama-server · ${st.live.max_ctx.toLocaleString()} トークン`}</p>
+        <p className="xs muted">{`llama-server · ${st.live.max_ctx.toLocaleString()} トークン${st.live.gpu_offload ? ` · ${st.live.gpu_offload.devices.join(' + ')} (${st.live.gpu_offload.offloaded}/${st.live.gpu_offload.total} 層)` : ''}`}</p>
       ) : (
         <>
           {st.statusPending && <p className="xs muted">{tr('Refreshing · showing the previous reading')}</p>}
@@ -556,10 +557,14 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
         {swift ? <label className="input-field"><span>コンテキスト長（Swift）</span>
           <Select ariaLabel="Swift コンテキスト長" value={String(swiftCtx)} onChange={v => setSwiftCtx(Number(v))}
             options={swiftContextSizes.map(n => ({ value: String(n), label: `${n / 1024}K トークン` }))}/>
-        </label> : llama ? <label className="input-field"><span>コンテキスト長（トークン）</span>
+        </label> : llama ? <><label className="input-field"><span>コンテキスト長（トークン）</span>
           <input className="st-input" type="number" min="1" value={llamaCtx} onChange={e => setLlamaCtx(e.target.value)}/>
-          <small className="muted">この PC の llama-server を使用します。GPU への配置は自動です。</small>
-        </label> : <>
+          <small className="muted">この PC の llama-server で全層の GPU 配置を確認します。</small>
+        </label><label className="input-field"><span>GPU 構成</span>
+          <Select ariaLabel="llama-server GPU 構成" value={gpu2} onChange={v => setGpu2(v as Gpu2Mode)}
+            options={[{ value: 'auto', label: '自動 · 容量に応じて選ぶ' }, { value: 'off', label: 'RX 7800 XT 単体' }, { value: 'cuda', label: 'RX 7800 XT ＋ RTX 3060' }]}/>
+          <small className="muted">外部エンジンの対応が必要です。2枚の場合は層分割を使用します。</small>
+        </label></> : <>
           {kfd && <div className="local-line">
             <strong className="small">Glimmer KFD · RX 7800 XT</strong>
             <Btn size="sm" onClick={() => {

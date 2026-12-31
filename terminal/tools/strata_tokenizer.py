@@ -1123,6 +1123,8 @@ class Plamo3Tokenizer:
         self._always_map: dict[str, int] = {}
         self._pieces: dict[str, tuple[int, int]] = {}
         lengths: dict[str, set[int]] = {}
+        self._segment_cache = OrderedDict()
+        self._segment_lock = threading.Lock()
         self._token_bytes: list[bytes] = [b""] * self.vocab_size
 
         for idx, tok in enumerate(self.tokens):
@@ -1214,33 +1216,87 @@ class Plamo3Tokenizer:
             i = nxt
         return out
 
-    def _encode_plain(self, text: str) -> list[int]:
-        if not text:
-            return []
-        # Split around consecutive spaces (>=2) and repeated chars (>=4) matching PLaMo 3
-        ids: list[int] = []
-        def _emit_segment(seg: str) -> None:
+    PIECE_CACHE_MAX = 2048
+    PIECE_CACHE_MAX_LEN = 128
+
+    def clear_caches(self) -> None:
+        with self._segment_lock:
+            self._segment_cache.clear()
+
+    def _cached_chunk(self, chunk):
+        # Only independently segmented DP runs can be reused; never slice a
+        # long unsegmented run or reuse partial DP state across boundaries.
+        if len(chunk) > self.PIECE_CACHE_MAX_LEN or self.PIECE_CACHE_MAX <= 0:
+            return self._encode_chunk_dp(chunk)
+        with self._segment_lock:
+            value = self._segment_cache.get(chunk)
+            if value is not None:
+                self._segment_cache.move_to_end(chunk)
+                return value
+        value = tuple(self._encode_chunk_dp(chunk))
+        with self._segment_lock:
+            old = self._segment_cache.get(chunk)
+            if old is not None:
+                return old
+            while len(self._segment_cache) >= self.PIECE_CACHE_MAX:
+                self._segment_cache.popitem(last=False)
+            self._segment_cache[chunk] = value
+        return value
+
+    def _plain_chunks(self, text: str):
+        # Split around consecutive spaces (>=2) and repeated chars (>=4)
+        # exactly once for both count-only and ID-producing paths.
+        def segments(seg):
             if len(seg) < 4:
-                ids.extend(self._encode_chunk_dp(seg))
+                if seg:
+                    yield seg
                 return
             spos = 0
             for rm in self._REPEAT_RE.finditer(seg):
                 if rm.start() > spos:
-                    ids.extend(self._encode_chunk_dp(seg[spos:rm.start()]))
-                ids.extend(self._encode_chunk_dp(rm.group(0)))
+                    yield seg[spos:rm.start()]
+                yield rm.group(0)
                 spos = rm.end()
             if spos < len(seg):
-                ids.extend(self._encode_chunk_dp(seg[spos:]))
-
+                yield seg[spos:]
         pos = 0
         for m in self._SPACES_RE.finditer(text):
             if m.start() > pos:
-                _emit_segment(text[pos:m.start()])
-            _emit_segment(m.group(0))
+                yield from segments(text[pos:m.start()])
+            yield from segments(m.group(0))
             pos = m.end()
         if pos < len(text):
-            _emit_segment(text[pos:])
+            yield from segments(text[pos:])
+
+    def _encode_plain(self, text: str) -> list[int]:
+        ids: list[int] = []
+        for chunk in self._plain_chunks(text):
+            ids.extend(self._cached_chunk(chunk))
         return ids
+
+    def _count_plain(self, text: str) -> int:
+        return sum(len(self._cached_chunk(chunk)) for chunk in self._plain_chunks(text))
+
+    def encode_count(self, text: str, parse_special: bool = False, plain=()) -> int:
+        pat = self._special_re if parse_special else self._always_re
+        if not text or pat is None:
+            return self._count_plain(text)
+        total, pos = 0, 0
+        spans = iter(sorted(plain or ()))
+        span = next(spans, None)
+        for m in pat.finditer(text):
+            start = m.start()
+            while span and span[1] <= start:
+                span = next(spans, None)
+            if span and span[0] <= start:
+                continue
+            if start > pos:
+                total += self._count_plain(text[pos:start])
+            total += 1
+            pos = m.end()
+        if pos < len(text):
+            total += self._count_plain(text[pos:])
+        return total
 
     def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:
         return self._encode(text, parse_special, plain, None)

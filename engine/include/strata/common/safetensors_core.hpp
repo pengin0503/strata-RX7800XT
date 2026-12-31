@@ -7,7 +7,7 @@
 //
 // Pure C++17/20 header-only; zero GPU/CUDA/HIP dependencies.
 
-#include "strata/common/checked_io.hpp"
+#include "checked_io.hpp"
 
 #include <cstddef>
 #include <cstdint>

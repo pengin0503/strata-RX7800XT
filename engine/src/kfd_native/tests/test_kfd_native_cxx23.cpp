@@ -9,9 +9,11 @@
 #include "kfd_ioctl_abi.hpp"
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_model_contract.hpp"
+#include "kfd_rope_phase.hpp"
 #include "../glimmer/hip/glimmer_post_norm_contract.hpp"
 #include <bit>
 #include "kfd_hetero_2gpu.hpp"
+#include "hetero_lm_partition.hpp"
 #include "strata/kernels/df2_topk_sorted_runs.hpp"
 #include "strata/kernels/df2_sm86_work_plan.hpp"
 #include "cuda_ffn_relay.hpp"
@@ -722,6 +724,116 @@ static void test_k_quant_bytes() {
     }
 }
 
+static void test_reusable_rope_phase() {
+    using namespace strata::glimmer::rope_phase;
+    constexpr RopePhaseGeometry good{32,2,128,true,true,true};
+    using Stage=QkPrefixStage;
+    for(int failure:{-1,0,1,2,3}){
+        std::vector<int> event;
+        auto op=[&](int n){event.push_back(n);return n!=failure;};
+        auto done=[&](Stage x){event.push_back(10+static_cast<int>(x));};
+        auto publish=[&]{event.push_back(20);};
+        const bool ok=emit_qk_prefix_partition([&]{return op(0);},[&]{return op(1);},
+            publish,[&]{return op(2);},[&]{return op(3);},done);
+        const std::vector<int> full{0,10,1,11,20,2,12,3,13};
+        const auto it=failure<0?full.end():std::find(full.begin(),full.end(),failure)+1;
+        KFD_CHECK(ok==(failure<0));
+        KFD_CHECK(event==std::vector<int>(full.begin(),it));
+    }
+
+    // Exercise the real StaticIB prefix view as used by row/WMMA builds,
+    // including its alignment padding and actual intra-chain barriers.
+    std::array<uint32_t,128> packets{};
+    pm4::StaticIB full{packets.data(),0x10000,0,static_cast<uint32_t>(packets.size())},partial{};
+    auto emit_marker=[&](uint32_t v){full.emit(v);return true;};
+    KFD_CHECK(emit_qk_prefix_partition([&]{return emit_marker(0xa1b2c301u);},
+        [&]{return emit_marker(0xa1b2c302u);},[&]{partial=full.finalized_prefix();},
+        [&]{return emit_marker(0xa1b2c303u);},[&]{return emit_marker(0xa1b2c304u);},
+        [&](Stage){full.emit_intra_chain_barrier();}));
+    KFD_CHECK(partial.cpu_ptr==full.cpu_ptr&&partial.gpu_va==full.gpu_va);
+    KFD_CHECK(partial.size_dw%8==0&&partial.size_dw<full.size_dw);
+    KFD_CHECK(std::find(packets.begin(),packets.begin()+partial.size_dw,0xa1b2c301u)!=packets.begin()+partial.size_dw);
+    KFD_CHECK(std::find(packets.begin(),packets.begin()+partial.size_dw,0xa1b2c302u)!=packets.begin()+partial.size_dw);
+    KFD_CHECK(std::find(packets.begin(),packets.begin()+partial.size_dw,0xa1b2c303u)==packets.begin()+partial.size_dw);
+    KFD_CHECK(std::find(packets.begin(),packets.begin()+partial.size_dw,0xa1b2c304u)==packets.begin()+partial.size_dw);
+    for(uint32_t rows:{1u,8u,16u,64u,128u,512u}){
+        constexpr uint64_t address=0x10000,pos=0x2000;
+        const uint64_t bytes=uint64_t(rows)*64*8;
+        const auto plan=rope_phase_plan(true,true,good,rows,address,bytes,pos);
+        const auto kv_plan=qk_cache_only_plan(true,true,good,rows,false,true);
+        KFD_CHECK(kv_plan&&kv_plan->heads==34&&kv_plan->rows==rows);
+        KFD_CHECK(!qk_cache_only_plan(true,true,good,rows,true,true));
+        KFD_CHECK(!qk_cache_only_plan(true,true,good,rows,false,false));
+        KFD_CHECK(!qk_cache_only_plan(false,true,good,rows,false,true));
+        KFD_CHECK(!qk_cache_only_plan(true,false,good,rows,false,true));
+        auto varied=good;varied.same_theta=false;
+        KFD_CHECK(qk_cache_only_plan(true,true,varied,rows,false,true));
+        varied.linear=false;
+        KFD_CHECK(!qk_cache_only_plan(true,true,varied,rows,false,true));
+        const auto split=qk_prefix_split_plan(true,true,good,rows,true,true);
+        KFD_CHECK(bool(split)==(rows>1));
+        if(split){
+            KFD_CHECK(split->kv.first==32&&split->kv.count==2&&split->q.first==0&&split->q.count==32);
+            for(uint32_t b=0;b<34;b++){
+                const bool kv=b>=split->kv.first&&b<split->kv.first+split->kv.count;
+                const bool q=b>=split->q.first&&b<split->q.first+split->q.count;
+                KFD_CHECK(kv!=q); // exactly one producer for every head
+            }
+        }
+        KFD_CHECK(!qk_prefix_split_plan(false,true,good,rows,true,true));
+        KFD_CHECK(!qk_prefix_split_plan(true,false,good,rows,true,true));
+        KFD_CHECK(!qk_prefix_split_plan(true,true,good,rows,false,true));
+        KFD_CHECK(!qk_prefix_split_plan(true,true,good,rows,true,false));
+        KFD_CHECK(!qk_prefix_split_plan(true,true,varied,rows,true,true));
+        KFD_CHECK(plan&&plan->rows==rows&&plan->heads==34&&plan->bytes==bytes);
+        KFD_CHECK(!rope_phase_plan(false,true,good,rows,address,bytes,pos));
+        KFD_CHECK(!rope_phase_plan(true,false,good,rows,address,bytes,pos));
+        KFD_CHECK(!rope_phase_plan(true,true,good,rows,address,bytes-1,pos));
+        KFD_CHECK(!rope_phase_plan(true,true,good,rows,address+1,bytes,pos));
+        KFD_CHECK(!rope_phase_plan(true,true,good,rows,address,bytes,pos+1));
+        for(int variant=0;variant<4;variant++){
+            auto bad=good;
+            if(variant==0)bad.head_dim=256;
+            if(variant==1)bad.interleaved=false;
+            if(variant==2)bad.linear=false;
+            if(variant==3)bad.same_theta=false;
+            KFD_CHECK(!rope_phase_plan(true,true,bad,rows,address,bytes,pos));
+        }
+        for(int first:{0,1,2031,2047,2048,32768,524287})for(uint32_t r=0;r<rows;r++){
+            KFD_CHECK(linear_position(first,r)==first+static_cast<int>(r));
+            for(int pair=0;pair<64;pair++){
+                KFD_CHECK(phase_index(r,pair)==size_t(r)*64+pair);
+                // Original angle and rotation arithmetic versus shared
+                // phase arithmetic. CPU test is not a physical GPU claim.
+                float theta=-std::log2(500000.0f)/64.f;
+                float old_angle=static_cast<float>(first+int(r))*exp2f(theta*float(pair));
+                float new_angle=phase_angle(theta,first+int(r),pair);
+                KFD_CHECK(std::bit_cast<uint32_t>(old_angle)==std::bit_cast<uint32_t>(new_angle));
+                float so,co,sn,cn;
+                sincosf(old_angle,&so,&co);sincosf(new_angle,&sn,&cn);
+                float y0=float(pair)/19.f,y1=float(r)/31.f;
+                auto z=rotate(y0,y1,sn,cn);
+                KFD_CHECK(std::bit_cast<uint32_t>(z.first)==std::bit_cast<uint32_t>(y0*co-y1*so));
+                KFD_CHECK(std::bit_cast<uint32_t>(z.second)==std::bit_cast<uint32_t>(y1*co+y0*so));
+            }
+        }
+    }
+    uint64_t slots=0;
+    for(int cap:{1,32,2048,2080,4096,65536,-1})for(int pos=0;pos<524288;pos+=31){
+        const int global=cap<0&&pos>=64?64+((pos-64)&2047):pos;
+        KFD_CHECK(linear_kv_slot(pos,cap,false)==global);
+        if(cap>0)KFD_CHECK(linear_kv_slot(pos,cap,true)==pos%cap);
+        else KFD_CHECK(linear_kv_slot(pos,cap,true)==-1);
+        ++slots;
+    }
+    KFD_CHECK(linear_kv_slot(-1,2048,true)==-1);
+    KFD_CHECK(linear_kv_slot(10,0,true)==-1);
+    std::cout<<"linear QK cache slots: "<<slots<<" positions/caps exact\n";
+    KFD_CHECK(linear_position(-1,0)==-1);
+    KFD_CHECK(linear_position(INT32_MAX,1)==-1);
+    KFD_CHECK(!rope_phase_plan(true,true,good,513,0x10000,1u<<20,0x2000));
+    KFD_CHECK(!rope_phase_plan(true,true,good,1,UINT64_MAX-7,512,0x2000));
+}
 static void test_ffn_down_inputs() {
     using strata::glimmer::df2_hip::postnorm_i8_input;
     auto round=[](float x){ return std::bit_cast<uint16_t>(_Float16(x)); };
@@ -923,6 +1035,78 @@ static void test_mma_outputs() {
             KFD_CHECK(tile[r][MmaOutput::shared_column(r, c)] == r * 32 + c + 1);
 }
 
+static void test_ampere_execution_receipt() {
+    using namespace cuda_ffn;
+    AmpereExecutionReceipt disabled(false),captured(true),process(true);
+    disabled.note_mixed(true,true);disabled.note_cp(true,true);
+    KFD_CHECK(disabled.mixed_eligible==0 && disabled.cp_eligible==0);
+    captured.note_mixed(true,true);captured.note_mixed(true,false);captured.note_mixed(false,false);
+    captured.note_cp(true,true);captured.note_cp(true,false);captured.note_cp(true,true);
+    captured.note_q6(true,true);captured.note_q6(true,false);captured.note_q6(false,false);
+    // Merely recording a CUDA Graph did not commit an execution.
+    KFD_CHECK(process.mixed_eligible==0 && process.cp_eligible==0);
+    process.add_if_complete(captured,false);
+    KFD_CHECK(process.mixed_eligible==0 && process.cp_eligible==0);
+    process.add_if_complete(captured,true);process.add_if_complete(captured,true);
+    KFD_CHECK(process.mixed_eligible==4 && process.mixed_selected==2);
+    KFD_CHECK(process.cp_eligible==6 && process.cp_selected==4);
+    KFD_CHECK(process.q6_eligible==4 && process.q6_selected==2);
+    AmpereExecutionReceipt direct(true);
+    direct.note_cp(true,false);direct.note_mixed(true,false);
+    process.add_if_complete(direct,true);
+    KFD_CHECK(process.cp_eligible==7 && process.cp_selected==4 && process.mixed_eligible==5 && process.mixed_selected==2);
+}
+
+static void test_ampere_q6_fused_contract() {
+    using namespace cuda_ffn;
+    constexpr uint32_t types[]{kGgmlIq3Xxs,kGgmlIq3S,kGgmlQ4K,kGgmlQ5K,kGgmlQ6K};
+    for(unsigned g=0;g<5;++g) for(unsigned u=0;u<5;++u) for(bool enabled:{false,true}) {
+        const bool expected=enabled && g>=2 && u>=2 && (g==4 || u==4);
+        KFD_CHECK(ampere_fuse_q6_gu(enabled,types[g],types[u])==expected);
+        for(int rows=1;rows<=64;++rows) for(bool mixed:{false,true}) {
+            KFD_CHECK(ampere_needs_generic_gu(mixed,rows,types[g],types[u],enabled)==
+                (ampere_needs_generic_gu(mixed,rows,types[g],types[u])&&!expected));
+        }
+    }
+    KFD_CHECK(!ampere_fuse_q6_gu(true,255,kGgmlQ6K));
+    // Eight-warp MT4 shared X and output ownership: four warps per
+    // projection, each logical element published once before epilogue.
+    int writes[2][4][16][32]{},reads[4][16][32]{},xstage[16][32]{};
+    for(int tid=0;tid<256;++tid) {
+        const int proj=tid/128,local=tid%128,warp=tid/32,lane=tid%32;
+        for(int it=0;it<2;++it) {
+            const int idx=tid+it*256,r=idx/32,c=idx%32;
+            ++xstage[r][c^(r&7)];
+        }
+        for(int mt=0;mt<4;++mt) for(int half=0;half<2;++half) {
+            const int r=MmaOutput::row(local,mt,half)&15,c=MmaOutput::column(local);
+            ++writes[proj][mt][r][c];++writes[proj][mt][r][c+1];
+            ++reads[mt][warp+half*8][lane];
+        }
+    }
+    for(auto& proj:writes)for(auto& mt:proj)for(auto& row:mt)for(auto count:row)KFD_CHECK(count==1);
+    for(auto& mt:reads)for(auto& row:mt)for(auto count:row)KFD_CHECK(count==1);
+    for(auto& row:xstage)for(auto count:row)KFD_CHECK(count==1);
+
+    // Per-projection FMA association is preserved when the two independent
+    // accumulators are interleaved over K tiles. Model the exact ordering
+    // and final SiLU product for multiple tile extents.
+    uint32_t rng=0xe652c0u; // deterministic below; only finite values
+    auto draw=[&](){rng=rng*1664525u+1013904223u;return float(int(rng%257)-128)/64.0f;};
+    for(int blocks:{1,8,16,32}) for(int trial=0;trial<128;++trial) {
+        std::vector<float> x(blocks*256),g(blocks*256),u(blocks*256);
+        for(size_t i=0;i<x.size();++i){x[i]=draw();g[i]=draw();u[i]=draw();}
+        float sep_g=0,sep_u=0,fused_g=0,fused_u=0;
+        for(size_t i=0;i<x.size();++i)sep_g=std::fma(g[i],x[i],sep_g);
+        for(size_t i=0;i<x.size();++i)sep_u=std::fma(u[i],x[i],sep_u);
+        for(int b=0;b<blocks;++b) {
+            for(int j=0;j<256;++j){const auto i=b*256+j;fused_g=std::fma(g[i],x[i],fused_g);}
+            for(int j=0;j<256;++j){const auto i=b*256+j;fused_u=std::fma(u[i],x[i],fused_u);}
+        }
+        KFD_CHECK(std::memcmp(&sep_g,&fused_g,4)==0 && std::memcmp(&sep_u,&fused_u,4)==0);
+    }
+}
+
 static void test_ampere_stage_contract() {
     using namespace cuda_ffn;
     KFD_CHECK(!ampere_opt_in(nullptr) && !ampere_opt_in("0") && !ampere_opt_in("10"));
@@ -1086,6 +1270,94 @@ static void test_df2_context_pipeline() {
         }
     }
 }
+static void test_cuda_lm_upload_layout() {
+    using namespace hetero;
+    constexpr uint64_t MiB=1ull<<20;
+    const auto old=CudaLmUploadLayout::make(70720,3360,false);
+    const auto pipe=CudaLmUploadLayout::make(70720,3360,true);
+    KFD_CHECK(old.slot_bytes==4096ull*3360 && old.slots==1);
+    KFD_CHECK(pipe.slot_bytes<=4*MiB && pipe.slot_bytes%(8*3360)==0 && pipe.slots==2);
+    KFD_CHECK(pipe.device_bytes()<old.device_bytes() && pipe.host_bytes()<old.host_bytes());
+    for(uint32_t v:{32u,128u,8192u,70720u,248320u}) for(uint64_t row:{210u,840u,3360u,6720u}) {
+        for(bool piped:{false,true}) {
+            const auto layout=CudaLmUploadLayout::make(v,row,piped);
+            KFD_CHECK(layout.valid() && layout.slot_bytes%(8*row)==0);
+            if(piped) KFD_CHECK(layout.slot_bytes<=4*MiB);
+            const auto shape=HeteroExecutionShape{4096,52,64,false,true,piped};
+            KFD_CHECK(shape.lm_host_bytes(v,row)==32ull*(8192+8)+layout.host_bytes());
+            KFD_CHECK(shape.lm_device_extra_bytes(v,row)==cuda_lm_live_device_bytes(4096,v)+layout.device_bytes());
+            KFD_CHECK(cuda_lm_live_device_bytes(4096,v)==32ull*(8192+8+v/32*8));
+            const size_t rows_per=layout.slot_bytes/row;
+            size_t done=0;
+            for(size_t first=0;first<v;first+=rows_per) {
+                const auto n=std::min<size_t>(rows_per,v-first);
+                KFD_CHECK(first==done && n%8==0 && n*row<=layout.slot_bytes);
+                done+=n;
+            }
+            KFD_CHECK(done==v);
+        }
+    }
+    KFD_CHECK(!CudaLmUploadLayout::make(31,3360,true).valid());
+    KFD_CHECK(!CudaLmUploadLayout::make(32,UINT64_MAX,true).valid());
+    KFD_CHECK(!CudaLmUploadLayout::make(32,MiB,true).valid());
+}
+
+static void test_generic_lm_partition() {
+    using namespace hetero;
+    constexpr uint64_t MiB=1ull<<20;
+    constexpr HeteroExecutionShape shape{4096,52,64};
+    constexpr uint64_t ff=8450*MiB, row=3360, amd=15872*MiB,nv=11300*MiB,base=6200*MiB;
+    for(int vocab:{32768,65536,131072,202048,248320,320000}) {
+        const auto baseline=HeteroSplitPlan::compute(19968,0,false,ff,base+uint64_t(vocab)*row,amd,nv,true,shape);
+        auto p=GenericLmPartition::compute(19968,0,0,ff,base,amd,nv,128*MiB,vocab,row,true,shape,baseline);
+        KFD_CHECK(p.ffn.enabled && p.amd_rows+p.nv_rows==vocab && p.amd_rows%128==0 && p.nv_rows%32==0);
+        KFD_CHECK(p.host_bytes<=128*MiB && p.nv_reserve<=nv);
+        const auto exact=HeteroSplitPlan::compute(19968,p.ffn.split_blocks,false,ff,base+uint64_t(p.amd_rows)*row,amd,nv-p.nv_reserve,true,shape);
+        KFD_CHECK(exact.enabled && exact.I_nv==p.ffn.I_nv);
+        KFD_CHECK(p.estimated_seconds<GenericLmPartition::unsplit_seconds(vocab,row));
+    }
+    // Explicit split and host budget are both hard constraints.
+    auto p=GenericLmPartition::compute(19968,26,131328,ff,base,amd,nv,128*MiB,202048,row,true,shape,{});
+    KFD_CHECK(p.ffn.enabled && p.ffn.split_blocks==26 && p.amd_rows==131328);
+    KFD_CHECK(!GenericLmPartition::compute(19968,26,131329,ff,base,amd,nv,128*MiB,202048,row,true,shape,{}).ffn.enabled);
+    KFD_CHECK(!GenericLmPartition::compute(19968,26,0,ff,base,amd,nv,1,202048,row,true,shape,{}).ffn.enabled);
+    KFD_CHECK(!GenericLmPartition::compute(19968,26,0,ff,base,amd,nv,128*MiB,202049,row,true,shape,{}).ffn.enabled);
+    KFD_CHECK(!GenericLmPartition::compute(19968,0,0,ff,base,amd,nv,128*MiB,202048,UINT64_MAX,true,shape,{}).ffn.enabled);
+    // If both devices have zero feasible split capacity, never claim fit.
+    KFD_CHECK(!GenericLmPartition::compute(19968,0,0,ff,base,1*MiB,1*MiB,128*MiB,248320,row,true,shape,{}).ffn.enabled);
+    // Exhaustive small-shape oracle: every feasible k/prefix must agree
+    // with binary interval admission and the nominal cost choice.
+    constexpr HeteroExecutionShape small{1024,28,64};
+    constexpr uint64_t small_ff=1024*MiB,small_row=840,small_base=120*MiB;
+    constexpr int32_t inter=4096;
+    const auto ref=HeteroSplitPlan::compute(inter,0,false,small_ff,0,UINT64_MAX,UINT64_MAX,true,small);
+    for(int v:{4096,8192,32768}) for(uint64_t ac:{500*MiB,900*MiB,1500*MiB})
+      for(uint64_t nc:{500*MiB,900*MiB,1400*MiB}) for(uint64_t hc:{1*MiB,64*MiB}) {
+        const auto base_plan=HeteroSplitPlan::compute(inter,0,false,small_ff,small_base+uint64_t(v)*small_row,ac,nc,true,small);
+        const auto got=GenericLmPartition::compute(inter,0,0,small_ff,small_base,ac,nc,hc,v,small_row,true,small,base_plan);
+        uint32_t best_distance=UINT32_MAX;double best_time=1e9;
+        for(uint32_t k=1;k<=12;++k) for(int a=128;a<=v-32;a+=128) {
+            const uint32_t n=v-a;
+            const auto reserve=GenericLmPartition::reserve_nv(small,n,small_row);
+            const auto delta=GenericLmPartition::distance(k,ref.split_blocks);
+            const auto cost=GenericLmPartition::split_seconds(a,n,small_row,small.hidden);
+            if (small.lm_host_bytes(n,small_row)>hc || reserve>nc ||
+                (base_plan.enabled && (delta>GenericLmPartition::distance(base_plan.split_blocks,ref.split_blocks) ||
+                cost>=GenericLmPartition::unsplit_seconds(v,small_row))))continue;
+            const auto valid=HeteroSplitPlan::compute(inter,k,false,small_ff,small_base+uint64_t(a)*small_row,ac,nc-reserve,true,small);
+            if(valid.enabled&&(delta<best_distance || (delta==best_distance && cost<best_time))) {
+                best_distance=delta;best_time=cost;
+            }
+        }
+        KFD_CHECK(got.ffn.enabled==(best_distance!=UINT32_MAX));
+        if(got.ffn.enabled) {
+            KFD_CHECK(GenericLmPartition::distance(got.ffn.split_blocks,ref.split_blocks)==best_distance);
+            KFD_CHECK(got.estimated_seconds==best_time);
+        }
+      }
+
+}
+
 static void test_df2_sm86_work_plan() {
     using namespace strata::kernels;
     for (int width: {512,1024,1536,2048,2560,3072}) for (int d=1;d<=7;++d)
@@ -1523,10 +1795,14 @@ int main() {
     test_mma_outputs();
     test_split_upload();
     test_ampere_stage_contract();
+    test_ampere_q6_fused_contract();
+    test_ampere_execution_receipt();
     test_cuda_ple_compact();
     test_df2_relay_packet();
     test_cuda_ple_dedup();
     test_df2_context_pipeline();
+    test_cuda_lm_upload_layout();
+    test_generic_lm_partition();
     test_df2_sm86_work_plan();
     test_df2_attention_tiles();
     test_df2_bf16_ring_contract();
@@ -1537,6 +1813,7 @@ int main() {
     test_hetero_relay();
     test_board_vram_budget();
     test_k_quant_bytes();
+    test_reusable_rope_phase();
     test_ffn_down_inputs();
     test_prompt_ring();
     using T = strata::glimmer::SpecialTokens;

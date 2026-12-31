@@ -53,7 +53,7 @@ _TOOLS_DIR = Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
-from artifact_fingerprint import DEFAULT_CACHE, HEAD_BYTES, fingerprint
+from artifact_fingerprint import DEFAULT_CACHE, HEAD_BYTES, fingerprint, stat_identity
 import rx7800xt_telemetry_common as tc  # noqa: E402
 
 
@@ -358,15 +358,21 @@ def resolve_edit_timestamp(cfg: "LoopConfig", loop_start_wall: float) -> Tuple[O
     try:
         binary = Path(cfg.binary).resolve(strict=True)
         build_dir = Path(cfg.build_dir).resolve() if cfg.build_dir else binary.parent
+        if (not cfg.build_dir and not (build_dir/LAST_BUILD_META_FILENAME).is_file()
+                and build_dir.name in ("bin","src","Release")):
+            build_dir=build_dir.parent
         artifact = binary.stat()
         meta_path = build_dir / LAST_BUILD_META_FILENAME
-        if binary.parent == build_dir and (meta := json.loads(meta_path.read_text(encoding="utf-8"))):
+        if binary.is_relative_to(build_dir) and (meta := json.loads(meta_path.read_text(encoding="utf-8"))):
             started = meta.get("build_started_epoch")
             finished = meta.get("build_finished_epoch")
+            relative=str(binary.relative_to(build_dir))
+            matches=any(entry.get("path")==relative and entry.get("identity")==list(stat_identity(artifact))
+                        for entry in meta.get("target_binary_artifacts",{}).values()
+                        if isinstance(entry,dict))
             if (_is_valid_past_epoch(started, loop_start_wall)
                     and _is_valid_past_epoch(finished, loop_start_wall)
-                    and started <= finished and artifact.st_mtime <= finished
-                    and meta.get("target_binary_sizes_bytes", {}).get(binary.name) == artifact.st_size):
+                    and started <= finished and artifact.st_mtime <= finished and matches):
                 return (float(started), f"build_meta:{meta_path}")
     except (OSError, ValueError, AttributeError, RuntimeError):
         pass

@@ -20,6 +20,16 @@ function describe(input, path = realpathSync(input), receipt = {}) {
   // Dedupe complete ordered backing sets, not the first shard. Distinct
   // quantized variants can share one metadata/weight shard via symlinks.
   receipt.key=JSON.stringify(files.map(shard=>shard.path));
+  const { engine, engineWarning }=classifyGguf(model);
+  return {
+    path: file, name: basename(file), architecture: arch, sizeBytes: bytes, shards: count, quant,
+    engine, route: { evidence: 'candidate', tensorTypes }, ...(engineWarning ? { engineWarning } : {}),
+  };
+}
+
+// One metadata-driven classification for both the picker and API auto launch.
+export function classifyGguf(model) {
+  const {arch,count}=model;
   const archNorm = String(arch ?? '').toLowerCase();
   const isGlimmerArch = archNorm === 'muse-glimmer' || archNorm === 'muse_glimmer' || archNorm === 'museglimmer';
   const isSwift = isSwiftTrunk(model);
@@ -32,10 +42,7 @@ function describe(input, path = realpathSync(input), receipt = {}) {
       : (archNorm === 'qwen4exp' && !isSwift)
         ? 'This Qwen4 GGUF does not match the pinned Swift trunk profile.'
         : undefined);
-  return {
-    path: file, name: basename(file), architecture: arch, sizeBytes: bytes, shards: count, quant,
-    engine, route: { evidence: 'candidate', tensorTypes }, ...(engineWarning ? { engineWarning } : {}),
-  };
+  return {engine,engineWarning};
 }
 
 export function desktopModels(items) {

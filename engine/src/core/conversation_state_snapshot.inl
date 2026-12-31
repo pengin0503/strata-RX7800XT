@@ -298,7 +298,7 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     // Token IDs are read before individual K/V parts. A page-rounded byte
     // limit may fit one extra logical token, or a later layer may be smaller.
     const auto shape = strata::kernels::qsa_real_shapes();
-    if (shape.page_size <= 0 || (layers && shape.idx_block <= 0))
+    if (shape.page_size <= 0 || (layers && g.has_indexer() && shape.idx_block <= 0))
         return fail(error, "invalid K/V page/index geometry");
     const auto saturated_mul = [](uint64_t a, uint64_t b) {
         return b && a > UINT64_MAX / b ? UINT64_MAX : a * b;
@@ -316,7 +316,7 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
         return true;
     };
     for (size_t j = 0; j < layers; ++j)
-        if (!bound(owned(ss, j), true)) return fail(error, "invalid QSA context capacity");
+        if (!bound(owned(ss, j), g.has_indexer())) return fail(error, "invalid QSA context capacity");
     if (draft && !bound(*draft, false)) return fail(error, "invalid draft context capacity");
     size_t tails = 0, dead = 0, block_pos = 0;
     if (!product(tails, {layers, z.tail}) || !product(dead, {layers, z.dead}) ||

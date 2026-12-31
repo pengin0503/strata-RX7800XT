@@ -1,0 +1,176 @@
+/** The external llama-server is an interim route, not the native KFD engine.
+ * Discover this installed binary's supported devices/options, then require its
+ * actual layer and device receipts before registering a strict GPU launch.
+ * See ggml-org/llama.cpp docs/multi-gpu.md and src/llama-model.cpp.
+ */
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { statSync, realpathSync } from 'node:fs';
+import { OS_RUNTIME_PROFILES } from './rx7800xt/os-runtime-profile.mjs';
+const run = promisify(execFile);
+const MIB = 1024 ** 2;
+const HELP_LIMIT = 8;
+const helpCache = new Map();
+const hasOption = (help,option) => new RegExp(`(?:^|[\\s,])${option}(?=$|[\\s,=])`,'m').test(help);
+
+/** A configured swap device is unacceptable even when its used count is 0.
+ * No settings are changed; the owner can prepare the machine before launch.
+ */
+export function assertNoTargetSwap(text) {
+  const lines=String(text).trim().split(/\r?\n/);
+  if(!/^Filename\s+Type\s+Size\s+Used\s+Priority\s*$/.test(lines[0]))throw new Error('Cannot validate Linux swap state.');
+  if(lines.slice(1).some(line=>line.trim()))throw new Error('Linux swap is enabled. Disable it before starting a target GPU model.');
+}
+
+export function parseLocalDevices(output) {
+  const amd=[],nvidia=[];
+  for (const line of output.split(/\r?\n/)) {
+    const m=line.match(/^\s*([A-Za-z][A-Za-z0-9_-]{0,47}):\s+(.+?)\s+\((\d+) MiB,\s*(\d+) MiB free\)\s*$/);
+    if(!m)continue;
+    const id=m[1],name=m[2],totalMib=Number(m[3]),freeMib=Number(m[4]);
+    if(!Number.isSafeInteger(totalMib)||totalMib<4096||!Number.isSafeInteger(freeMib)||freeMib<0||freeMib>totalMib)continue;
+    const device={id,name,totalMib,freeMib};
+    if(/\bRX\s*7800\s*XT\b/i.test(name)&&/^(?:ROCm|HIP|Vulkan)\d+$/i.test(id))amd.push(device);
+    if(/\bRTX\s*3060\b(?!\s*(?:Ti|Laptop))/i.test(name)&&/^CUDA\d+$/i.test(id))nvidia.push(device);
+  }
+  // Never count the same physical GPU twice because the binary exposes both
+  // HIP and Vulkan. Two matches within one preferred backend are ambiguous.
+  const prefer=(list,rx)=>{
+    const selected=list.filter(d=>rx.test(d.id));
+    const candidates=selected.length?selected:list;
+    // A repeated row in stdout/stderr is not a second card.
+    const byId=new Map();
+    for(const d of candidates){
+      const old=byId.get(d.id);
+      if(old&&(old.name!==d.name||old.totalMib!==d.totalMib||old.freeMib!==d.freeMib))throw new Error('Ambiguous target GPU identity.');
+      byId.set(d.id,d);
+    }
+    const distinct=[...byId.values()];
+    if(distinct.length>1)throw new Error('Ambiguous target GPU identities in llama-server device list.');
+    return distinct[0]??null;
+  };
+  return {amd:prefer(amd,/^(?:ROCm|HIP)\d+$/i),nvidia:prefer(nvidia,/^CUDA\d+$/i)};
+}
+
+// FP16 attention cache geometry for the external server's default cache.
+// Recurrent state, backend padding, tied weights and scratch remain unknown.
+function layerAttentionBytes(model,ctx) {
+  const n=model.m[model.arch+'.block_count'];
+  if(!Number.isSafeInteger(n)||n<1||n>4096||!Number.isSafeInteger(ctx)||ctx<1)return null;
+  const get=(key)=>model.m[model.arch+'.'+key];
+  const expand=(v)=>Number.isSafeInteger(v)?Array(n).fill(v):v?.values;
+  const heads=expand(get('attention.head_count')),kv=expand(get('attention.head_count_kv'));
+  const safe=a=>Array.isArray(a)&&a.length===n&&a.every(x=>Number.isSafeInteger(x)&&x>=0&&x<=1000000);
+  if(!safe(heads)||!safe(kv))return null;
+  const emb=get('embedding_length');
+  const defaultKey=Number.isSafeInteger(emb)?heads.map(h=>h&&emb%h===0?emb/h:0):null;
+  const k=expand(get('attention.key_length'))??defaultKey,v=expand(get('attention.value_length'))??k;
+  if(!safe(k)||!safe(v))return null;
+  const bytes=kv.map((h,i)=>2*ctx*h*(k[i]+v[i]));
+  if(kv.some((h,i)=>h>0&&(!heads[i]||!k[i]||!v[i]))||!bytes.every(Number.isSafeInteger))return null;
+  return bytes;
+}
+function estimatePartition(model,ctx,budgets) {
+  const wire=model.layerWireBytes, kv=layerAttentionBytes(model,ctx);
+  if(!model.knownWire||!kv||wire.length!==kv.length||wire.length<2)return null;
+  const weights=wire.map((n,i)=>n+kv[i]);
+  const total=weights.reduce((a,b)=>a+b,model.otherWireBytes);
+  if(!Number.isSafeInteger(total))return null;
+  let prefix=0, best=null;
+  // Layer-mode proportions are cumulative layer indices, not byte fractions.
+  // Choose an integer boundary using actual unequal layer wire sizes and KV
+  // geometry; pessimistically charge every non-block tensor to the suffix.
+  for(let k=1;k<weights.length;k++){
+    prefix+=weights[k-1];const suffix=total-prefix;
+    const demand=Math.max(prefix/budgets[0],suffix/budgets[1]);
+    if(demand<=1&&(!best||demand<best.demand))best={prefixLayers:k,demand,prefixBytes:prefix,suffixBytes:suffix};
+  }
+  if(!best)return null;
+  const all=weights.length+1;
+  // Midpoint between two integer indices makes float rounding at an exact
+  // split threshold impossible at the bounded layer counts.
+  return {...best,shares:[2*best.prefixLayers-1,2*all-2*best.prefixLayers+1],evidence:'wire-bytes-plus-attention-estimate'};
+}
+
+export function planTargetGpu({devices,help,model,mode='auto',replacing=false,ctx=0,amdCapMib=OS_RUNTIME_PROFILES.linux_rocm_headless.vramCapMiB}) {
+  if(!['auto','off','cuda'].includes(mode))throw new Error('Unknown target GPU mode.');
+  const {amd,nvidia}=devices;
+  if(!amd)throw new Error('The installed llama-server does not expose RX 7800 XT.');
+  if(mode==='cuda'&&!nvidia)throw new Error('The installed llama-server does not expose RTX 3060 via CUDA.');
+  for(const opt of ['--device','--split-mode','--gpu-layers'])if(!hasOption(help,opt))throw new Error(`Installed llama-server lacks ${opt}.`);
+  const layers=model.m[model.arch+'.block_count'];
+  const validLayers=Number.isSafeInteger(layers)&&layers>=1&&layers<=4096;
+  const allSupported=help.split(/\r?\n/).some(line=>hasOption(line,'--gpu-layers')&&/\ball\b/.test(line)) || /--gpu-layers[^\n]*(?:\n[^\n]*){0,2}['"]all['"]/.test(help);
+  if(!validLayers&&!allSupported)throw new Error('Missing valid model layer count for full GPU layer offload.');
+  // A fit heuristic, never a capacity guarantee. Current free bytes include a
+  // replaced model, so use capped totals during a model switch. Reserve 1 GiB
+  // per card for scratch/state beyond the on-disk weight-size approximation.
+  const budget = d => Math.max(0,Math.min(d===amd?amdCapMib:d.totalMib,replacing?d.totalMib:d.freeMib)-1024);
+  // For long/unknown contexts, let a two-card candidate share the load even
+  // when the weights alone would fit the RX. Do not infer KV geometry from
+  // the filename or reduce context silently.
+  const kv=layerAttentionBytes(model,ctx);
+  const kvTotal=kv?.reduce((a,b)=>a+b,0);
+  const estimated=Number.isSafeInteger(kvTotal)&&Number.isSafeInteger(model.bytes+kvTotal)?model.bytes+kvTotal:null;
+  const largeUnknownContext=estimated===null&&ctx>32768;
+  const dual=mode==='cuda'||(mode==='auto'&&nvidia&&(largeUnknownContext||(estimated??model.bytes)>budget(amd)*MIB));
+  const selected=dual?[amd,nvidia]:[amd];
+  const args=['--device',selected.map(d=>d.id).join(','),'--split-mode',dual?'layer':'none','--gpu-layers',validLayers?String(layers+1):'all'];
+  let partition=null;
+  if(dual&&hasOption(help,'--tensor-split')) {
+    const free=selected.map(budget);
+    if(free.every(x=>x>0)){
+      partition=estimatePartition(model,ctx,free.map(n=>n*MIB));
+      args.push('--tensor-split',(partition?.shares??free).join(','));
+    }
+  }
+  // Recent llama.cpp can silently reduce unset options for fit, and lazily
+  // reload parts of embeddings. Disable these modes only when supported.
+  if(hasOption(help,'--fit'))args.push('--fit','off');
+  if(hasOption(help,'--lazy-mode'))args.push('--lazy-mode','off');
+  if(hasOption(help,'--no-mmproj-auto'))args.push('--no-mmproj-auto');
+  return {args,devices:selected.map(d=>d.id),mode:dual?'layer':'none',partition,requestedLayers:validLayers?layers+1:null};
+}
+
+export function llamaBinaryIdentity(bin) {
+  const real=realpathSync(bin),s=statSync(real,{bigint:true});
+  return [real,s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs].join('|');
+}
+
+export async function discoverLlamaTarget(bin,env,signal) {
+  const real=realpathSync(bin), s=statSync(real,{bigint:true});
+  const identity=[real,s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs,env.PATH,env.LD_LIBRARY_PATH].join('|');
+  const probe=async flag=>{
+    const r=await run(real,[flag],{env,signal,timeout:6000,maxBuffer:512*1024});
+    return r.stdout+'\n'+r.stderr;
+  };
+  const prior=helpCache.get(identity);
+  const [help,list]=await Promise.all([prior??probe('--help'),probe('--list-devices')]);
+  signal.throwIfAborted();
+  const assertCurrent=()=>{
+    const after=statSync(real,{bigint:true});
+    if(['dev','ino','size','mtimeNs','ctimeNs'].some(k=>s[k]!==after[k])||realpathSync(bin)!==real)
+      throw new Error('llama-server changed while probing. Try again.');
+  };
+  assertCurrent();
+  if(!prior){if(helpCache.size>=HELP_LIMIT)helpCache.delete(helpCache.keys().next().value);helpCache.set(identity,help);}
+  // Device free memory is deliberately uncached.
+  return {help,devices:parseLocalDevices(list),assertCurrent};
+}
+
+export function createOffloadReceipt(devices) {
+  let pending='',layers=null,conflict=false; const observed=new Set();
+  const scan=line=>{
+    const m=line.match(/\boffloaded (\d+)\/(\d+) layers to GPU\b/);
+    if(m){const offloaded=Number(m[1]),total=Number(m[2]);if(layers&&(offloaded!==layers.offloaded||total!==layers.total))conflict=true;layers={offloaded,total};}
+    const buf=line.match(/\b([A-Za-z][A-Za-z0-9_-]{0,47})\s+model buffer size\s*=\s*(\d+(?:\.\d+)?) MiB\b/);
+    if(buf&&Number(buf[2])>0){
+      if(devices.includes(buf[1]))observed.add(buf[1]);
+      else if(/^(?:CUDA|ROCm|HIP|Vulkan)\d+$/i.test(buf[1]))conflict=true;
+    }
+  };
+  return {
+    push(chunk){const lines=(pending+String(chunk)).split(/\r?\n/);pending=lines.pop().slice(-4096);for(const line of lines)scan(line);},
+    result(){scan(pending);return !conflict&&layers&&Number.isSafeInteger(layers.total)&&layers.total>0&&layers.offloaded===layers.total&&devices.every(d=>observed.has(d))?{...layers,devices:[...devices],evidence:'server-load-log'}:null;},
+  };
+}

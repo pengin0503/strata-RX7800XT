@@ -395,11 +395,20 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   }
 
   const reader = res.body.getReader();
-  const stopListening = cancelOnAbort(reader, signal);   // the engine's request ends when the person leaves, even if fetch's own abort is not heard (stream-abort.mjs)
+  // One underlying cancel across user abort, trailer timeout and final
+  // cleanup. The proxy owns the bounded wait; the parser must not wait for
+  // the same blocked cancellation a second time.
+  let cancellation;
+  const cancelOnce = (reason) => cancellation ??= (()=>{
+    try { return Promise.resolve(reader.cancel(reason)).catch(()=>{}); }
+    catch { return Promise.resolve(); }
+  })();
+  const stopListening = cancelOnAbort({cancel:cancelOnce}, signal);
   let out = null;
   let promptTokens = null;
   let cachedTokens = null;
   let firstTokenAt = null;
+  let lastTokenAt = null;
   let streaming = true;
   let writing = false;
   let timings=null,finishReason=null;
@@ -407,7 +416,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
      (one per streamed chunk, or characters / 4 when the server batches) over the time since the first token, never the visible
      answer over the whole wall time. The engine's own numbers replace it when the answer is done. */
   let chunks=0,chars=0,lastStats=0;
-  const liveStats=()=>{if(supervised||firstTokenAt===null)return;const now=Date.now();if(now-lastStats<400)return;const seconds=(now-firstTokenAt)/1000;if(seconds<.5)return;lastStats=now;
+  const liveStats=now=>{if(supervised||firstTokenAt===null)return;if(now-lastStats<400)return;const seconds=(now-firstTokenAt)/1000;if(seconds<.5)return;lastStats=now;
    const tokens=chars/Math.max(1,chunks)<8?chunks:Math.ceil(chars/4);emitFrame({type:'stats',tokensOut:tokens,tps:Number((tokens/seconds).toFixed(1)),source:'stream'});};
 
   let metricsInFlight = false;
@@ -432,25 +441,29 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   const PARTIAL = 'Partial output is preserved: the engine stream ended without a confirmed result.';
   const emitReasoning = (text) => {
     if (!text) return;
+    const t=Date.now();
     if (firstTokenAt === null) {
       engine?.beginThinking();
-      firstTokenAt = Date.now();
+      firstTokenAt = t;
     }
+    lastTokenAt=t;
     chunks++; chars += text.length;
     emitFrame({ type: 'reasoning', text });
     signal?.throwIfAborted();
-    liveStats();
+    liveStats(t);
     signal?.throwIfAborted();
   };
   const emitAnswer = (text) => {
     if (!text) return;
+    const t=Date.now();
     if (!writing) { engine?.beginGenerating(); writing = true; }
-    if (firstTokenAt === null) firstTokenAt = Date.now();
+    if (firstTokenAt === null) firstTokenAt = t;
+    lastTokenAt=t;
     chunks++; chars += text.length;
     hasAnswer ||= /\S/.test(text);
     emitFrame({ type: 'delta', text });
     signal?.throwIfAborted();
-    liveStats();
+    liveStats(t);
     signal?.throwIfAborted();
   };
   // X02: structured reasoning wins; only a leading inline <think> in a plain content stream
@@ -464,6 +477,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
       signal,
       fatalUtf8: true,
       strictFrames: true,
+      cancelOnTermination: false,
       onEvent: (parsed) => {
         if (parsed.strata_mcp) {
           emitFrame({ type: 'native-tool', event: parsed.strata_mcp });
@@ -514,7 +528,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
     let cancelTimer = null;
     try {
       await Promise.race([
-        Promise.resolve(reader.cancel()).catch(() => {}),
+        cancelOnce(),
         new Promise((r) => {
           cancelTimer = setTimeout(r, 1000);
           cancelTimer.unref?.();
@@ -539,7 +553,9 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   if (finishReason === null) finishReason = 'stop';
   const endedAt = Date.now();
   const durationMs = Math.max(0, endedAt - started);
-  const decodeMs = firstTokenAt !== null ? Math.max(0, endedAt - firstTokenAt) : durationMs;
+  // The observed decode interval ends at the last received token, not after
+  // a usage trailer or a slow cancellation. Wall duration remains separate.
+  const decodeMs = firstTokenAt !== null && lastTokenAt !== null ? Math.max(0,lastTokenAt-firstTokenAt) : 0;
   // D1 / X02: an engine-reported timing frame is authoritative; a speed derived from stream
   // text or wall time is always flagged as estimated, never shown as engine-measured.
   const engineMeasured = Number.isFinite(timings?.predicted_per_second) && timings.predicted_per_second >= 0;

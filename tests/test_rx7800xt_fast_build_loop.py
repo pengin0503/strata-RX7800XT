@@ -207,7 +207,7 @@ class TestRx7800XtFastBuildLoop(unittest.TestCase):
             bld = timer.build_compile_command(
                 build_dir=tmp_path / "b",
                 jobs=8,
-                targets=["strata", "hip_pf_cover_test"],
+                targets=["strata", "hip_pf_cover_test", "strata"],
             )
             self.assertEqual(
                 bld,
@@ -219,7 +219,6 @@ class TestRx7800XtFastBuildLoop(unittest.TestCase):
                     "8",
                     "--target",
                     "strata",
-                    "--target",
                     "hip_pf_cover_test",
                 ],
             )
@@ -356,6 +355,8 @@ class TestRx7800XtFastBuildLoop(unittest.TestCase):
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             self.assertEqual(meta["git_commit"], "90d708a")
             self.assertEqual(meta["targets"], ["strata"])
+            self.assertEqual(meta["target_binary_artifacts"]["strata"]["path"],"strata")
+            self.assertEqual(meta["target_binary_artifacts"]["strata"]["identity"][2],1024)
             self.assertFalse(meta["warm_build"])
             self.assertLessEqual(meta["build_started_epoch"], meta["build_finished_epoch"])
             self.assertEqual(meta["object_files_recompiled"], 2)

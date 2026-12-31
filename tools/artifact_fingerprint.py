@@ -17,7 +17,7 @@ DEFAULT_CACHE = Path(tempfile.gettempdir()) / f"strata-artifacts-{getattr(os, 'g
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 
 
-def _identity(st: os.stat_result) -> tuple[int, ...]:
+def stat_identity(st: os.stat_result) -> tuple[int, ...]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
@@ -30,7 +30,7 @@ class Fingerprint:
 
     def still_current(self, path: Path) -> bool:
         try:
-            return self.identity == _identity(path.stat())
+            return self.identity == stat_identity(path.stat())
         except OSError:
             return False
 
@@ -71,7 +71,7 @@ def fingerprint(path: Path, *, cache_path: Path | None = DEFAULT_CACHE) -> Finge
         first = os.fstat(fd.fileno())
         if not stat.S_ISREG(first.st_mode):
             raise OSError(f"not a regular artifact: {path}")
-        ident = _identity(first)
+        ident = stat_identity(first)
         key = ":".join(map(str, ident))
         vals = None
         if cache_path is not None:
@@ -84,7 +84,7 @@ def fingerprint(path: Path, *, cache_path: Path | None = DEFAULT_CACHE) -> Finge
                 pass
         hit = vals is not None
         full, head = vals if hit else _hash_stream(fd)
-        if ident != _identity(os.fstat(fd.fileno())) or ident != _identity(path.stat()):
+        if ident != stat_identity(os.fstat(fd.fileno())) or ident != stat_identity(path.stat()):
             raise OSError(f"artifact changed while verifying: {path}")
         if not hit and cache_path is not None:
             try:

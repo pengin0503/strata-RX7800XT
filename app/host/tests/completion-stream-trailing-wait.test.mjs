@@ -194,3 +194,30 @@ test('line buffer and abort signal both fail cleanly without leaking timers', as
   await assert.rejects(() => promise);
   assert.equal(clock.pending(), 0);
 });
+
+test('one abort listener covers the full generation, not every network read',async()=>{
+ const count=2048, controller=new AbortController(); let added=0,removed=0;
+ const real=controller.signal;
+ const signal={get aborted(){return real.aborted;},get reason(){return real.reason;},throwIfAborted(){real.throwIfAborted();},addEventListener(...args){added++;real.addEventListener(...args);},removeEventListener(...args){removed++;real.removeEventListener(...args);}};
+ const item=Buffer.from(delta('abc'));let reads=0;
+ const reader={read(){return Promise.resolve(reads++<count?{done:false,value:item}:{done:false,value:Buffer.from('data: [DONE]\n\n')});}};
+ const r=await readCompletionStream({reader,signal});assert.equal(r.frames,count);assert.equal(added,1);assert.equal(removed,1);
+});
+
+test('caller-owned cancellation does not cancel twice on a trail timeout',async()=>{
+ const clock=fakeClock(),src=controlledReader([delta('answer','stop')]);
+ const p=readCompletionStream({reader:src.reader,cancelOnTermination:false,timer:clock.timer,clearTimer:clock.clearTimer,now:clock.now});
+ await tick();clock.advance(TRAIL_WAIT_MS);const result=await p;assert.equal(result.trailTimedOut,true);assert.equal(src.cancelCalls,0);await src.reader.cancel();assert.equal(src.cancelCalls,1);
+});
+
+test('abort inside a coalesced frame stops delivery immediately',async()=>{
+ const controller=new AbortController(),src=controlledReader([delta('one')+delta('two')+'data: [DONE]\n\n']);const events=[];
+ await assert.rejects(readCompletionStream({reader:src.reader,signal:controller.signal,onEvent:e=>{events.push(e);controller.abort();}}));
+ assert.equal(events.length,1);assert.equal(src.cancelCalls,1);
+});
+
+test('a synchronous reader abort with rejection is observed without an orphaned rejection',async()=>{
+ const controller=new AbortController();let cancel=0;
+ const reader={read(){controller.abort();return Promise.reject(new Error('reader error after abort'));},cancel(){cancel++;return Promise.resolve();}};
+ await assert.rejects(readCompletionStream({reader,signal:controller.signal}));await tick();assert.equal(cancel,1);
+});

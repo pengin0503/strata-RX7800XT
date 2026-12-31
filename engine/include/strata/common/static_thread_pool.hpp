@@ -3,7 +3,7 @@
 // and L3-aware row tiling helpers.
 #pragma once
 
-#include "strata/common/cpu_simd_utils.hpp"
+#include "cpu_simd_utils.hpp"
 
 #include <algorithm>
 #include <atomic>

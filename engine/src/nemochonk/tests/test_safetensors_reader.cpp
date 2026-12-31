@@ -326,6 +326,14 @@ void test_multi_shard_valid_loading_and_qscale_guard() {
   CHECK(std::fabs(out_f32[0] - 0.224f) < 1e-3f);
   CHECK(std::fabs(out_f32[1] + 0.112f) < 1e-3f);
 
+  // A second successful read into an existing sufficiently-large output
+  // must reuse the allocation rather than hold two float buffers.
+  auto* previous_buffer = out_f32.data();
+  CHECK(reader.read_bf16_trunk_tensor("layers.0.attention.wq.weight",
+                                      out_f32, TrunkScaleMode::E4M3GridRoundOnly,
+                                      &report, &err));
+  CHECK(out_f32.data() == previous_buffer);
+
   // 5. Unpaired BF16 tensor loads cleanly via direct path
   err.clear();
   CHECK(reader.read_bf16_trunk_tensor("tok_embeddings.weight",
@@ -364,6 +372,27 @@ void test_multi_shard_valid_loading_and_qscale_guard() {
   std::vector<uint8_t> empty_bytes;
   CHECK(reader.read_tensor_bytes("empty.placeholder", empty_bytes, &err));
   CHECK(empty_bytes.empty());
+
+  // Bound descriptor pointers remain valid across move construction,
+  // move-assignment over a populated directory, and close/reopen.
+  ConsolidatedSafetensorsReader moved(std::move(reader));
+  CHECK(moved.read_tensor_bytes("layers.10.feed_forward.experts.0.w1.weight", empty_bytes, &err));
+  CHECK(empty_bytes == mxfp4_raw);
+  CHECK(reader.open_directory(tmp.path().string(), &err));
+  reader = std::move(moved);
+  CHECK(reader.read_tensor_bytes("layers.10.feed_forward.experts.0.w1.weight", empty_bytes, &err));
+  CHECK(empty_bytes == mxfp4_raw);
+  CHECK(reader.resolve("layers.0.attention.wq.weight", &err)->tensor.file_offset == loc_wq->tensor.file_offset);
+  CHECK(reader.read_bf16_trunk_tensor("layers.0.attention.wq.weight", out_f32,
+                                      TrunkScaleMode::E4M3GridRoundOnly, &report, &err));
+  reader.close();
+  CHECK(!reader.is_open() && reader.tensor_count() == 0U);
+  CHECK(!reader.has_tensor("layers.0.attention.wq.weight"));
+  CHECK(!reader.read_tensor_bytes("layers.10.feed_forward.experts.0.w1.weight", empty_bytes, &err));
+  CHECK(empty_bytes.empty());
+  CHECK(reader.open_directory(tmp.path().string(), &err));
+  CHECK(reader.read_tensor_bytes("layers.10.feed_forward.experts.0.w1.weight", empty_bytes, &err));
+  CHECK(empty_bytes == mxfp4_raw);
 }
 
 void test_corrupted_and_out_of_bounds_shards() {
@@ -519,10 +548,119 @@ void test_corrupted_index_and_bad_qscale_ratio() {
   CHECK(!err.empty());
 }
 
+
+void test_bulk_bf16_grid_scalar_parity() {
+  // Exercise all finite BF16 bit patterns in the cached path, repeated,
+  // at normal/subnormal scale and at a scale that may saturate. Include
+  // non-BF16 floats to check the generic scalar fallback.
+  std::vector<float> original;
+  for (unsigned r=0; r<2; ++r) {
+    for (uint32_t bits=0; bits<65536; ++bits) {
+      const float w = bf16_to_f32(static_cast<uint16_t>(bits));
+      if (std::isfinite(w)) original.push_back(w);
+    }
+  }
+  original.push_back(0.100001f);
+  for (float qscale : {0.0005f, std::numeric_limits<float>::denorm_min(), 1.f, 17.3f}) {
+    auto out = original;
+    float max_abs=0, ref_max=0;
+    std::string err;
+    CHECK(round_bf16_trunk_grid_bulk(out, qscale, max_abs, &err));
+    for (size_t i=0; i<out.size(); ++i) {
+      float expected=0;
+      CHECK(round_trunk_bf16_to_e4m3_grid_checked(original[i],qscale,
+          TrunkScaleMode::E4M3GridRoundOnly,expected,&err));
+      CHECK(std::bit_cast<uint32_t>(out[i])==std::bit_cast<uint32_t>(expected));
+      ref_max=std::max(ref_max,std::fabs(expected));
+    }
+    CHECK(max_abs==ref_max);
+  }
+  auto invalid=original;
+  invalid.back()=std::numeric_limits<float>::infinity();
+  float max_abs=0;
+  CHECK(!round_bf16_trunk_grid_bulk(invalid,1.f,max_abs));
+  invalid=original;
+  CHECK(!round_bf16_trunk_grid_bulk(invalid,0.f,max_abs));
+}
+
+
+void test_mxfp4_in_place_blocks_and_tails() {
+  ScopedTempDir tmp("nemochonk_mxfp4_in_place");
+  const auto path = tmp.path()/"weights.safetensors";
+  // Every valid exponent, every nibble, and tail lengths 1-33. The scalar
+  // reference uses the old ldexp + explicit interleaved nibble formula.
+  for (uint32_t n : {1u, 2u, 3u, 4u, 5u, 15u, 16u, 17u, 31u, 32u, 33u, 255u*32u+7u}) {
+    const size_t blocks = (n+31)/32;
+    std::vector<uint8_t> raw(blocks*17);
+    for (size_t b=0; b<blocks; ++b) {
+      for (unsigned i=0; i<16; ++i) raw[b*17+i]=static_cast<uint8_t>(i | ((15-i)<<4));
+      raw[b*17+16]=static_cast<uint8_t>(b%255);
+    }
+    const auto json = "{\"x\":{\"dtype\":\"MXFP4\",\"shape\":["+std::to_string(n)+
+                      "],\"data_offsets\":[0,"+std::to_string(raw.size())+"]}}";
+    write_safetensors_file(path,json,raw);
+    SafetensorsShardReader shard;
+    std::string err; CHECK(shard.open(path.string(),&err));
+    std::vector<float> actual, decoded;
+    CHECK(shard.read_mxfp4_as_f32("x",actual,&err));
+    CHECK(decode_mxfp4_blocks(raw.data(),raw.size(),n,decoded,&err));
+    CHECK(actual.size()==n && decoded.size()==n);
+    for (size_t i=0; i<actual.size() && i<decoded.size(); ++i) {
+      const size_t b=i/32, j=i%32;
+      const auto packed=raw[b*17+j/2];
+      const auto code=static_cast<unsigned>((j%2)?packed>>4:packed&15U);
+      const float ref=kSharedMxfp4E2M1Lut[code]*std::ldexp(1.f,int(raw[b*17+16])-127);
+      CHECK(std::bit_cast<uint32_t>(actual[i])==std::bit_cast<uint32_t>(ref));
+      CHECK(std::bit_cast<uint32_t>(decoded[i])==std::bit_cast<uint32_t>(ref));
+    }
+    // Reopen modified bytes to test strictly invalid E8M0 sentinel.
+    raw.back()=255;
+    shard.close(); write_safetensors_file(path,json,raw);
+    CHECK(shard.open(path.string(),&err));
+    CHECK(!shard.read_mxfp4_as_f32("x",actual,&err) && actual.empty());
+  }
+}
+
+
+void test_exact_multiblock_wire_geometry() {
+  QuantCodecRegistry reg;
+  uint64_t elements=0, bytes=0;
+  std::string err;
+  CHECK(compute_exact_safetensors_byte_length("IQ2_S",{256,4},reg,elements,bytes,&err));
+  CHECK(elements==1024 && bytes==328);
+  CHECK(compute_exact_safetensors_byte_length("IQ3_S",{256,2},reg,elements,bytes,&err));
+  CHECK(elements==512 && bytes==220);
+  CHECK(compute_exact_safetensors_byte_length("IQ3_XXS",{256,100},reg,elements,bytes,&err));
+  CHECK(elements==25600 && bytes==9800);
+  CHECK(!compute_exact_safetensors_byte_length("Q4_K_M",{256,4},reg,elements,bytes,&err));
+  CHECK(!reg.register_codec({"IQ2_S",256,2500,0,64,true,true,true,80}));
+  CHECK(!reg.register_codec({"IQ2_S",128,2500,0,64,true,true,true,82}));
+  CHECK(reg.register_codec({"CustomFixed",64,1585,2,64,true,true,true,16}));
+  CHECK(compute_exact_safetensors_byte_length("CustomFixed",{130},reg,elements,bytes,&err));
+  CHECK(elements==130 && bytes==48);
+  CHECK(reg.register_codec({"LegacyNominal",64,1585,2,64,true,true,true}));
+  CHECK(!compute_exact_safetensors_byte_length("LegacyNominal",{130},reg,elements,bytes,&err));
+  ScopedTempDir tmp("nemo_exact_physical_wire");
+  const auto path=tmp.path()/"weights.safetensors";
+  auto header=[](uint64_t bytes){
+    return "{\"x\":{\"dtype\":\"IQ2_S\",\"shape\":[256,4],\"data_offsets\":[0,"+
+           std::to_string(bytes)+"]}}";
+  };
+  SafetensorsShardReader shard;
+  write_safetensors_file(path,header(328),std::vector<uint8_t>(328));
+  CHECK(shard.open(path.string(),&err));
+  shard.close();
+  write_safetensors_file(path,header(320),std::vector<uint8_t>(320));
+  CHECK(!shard.open(path.string(),&err));
+}
+
 } // namespace
 
 int main() {
   test_bf16_in_place_widen_all_values();
+  test_bulk_bf16_grid_scalar_parity();
+  test_mxfp4_in_place_blocks_and_tails();
+  test_exact_multiblock_wire_geometry();
   test_multi_shard_valid_loading_and_qscale_guard();
   test_corrupted_and_out_of_bounds_shards();
   test_corrupted_index_and_bad_qscale_ratio();

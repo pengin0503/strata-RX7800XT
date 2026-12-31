@@ -1,6 +1,10 @@
 #pragma once
 
+#if __has_include("strata/common/owned_string_map.hpp")
 #include "strata/common/owned_string_map.hpp"
+#else
+#include "../../include/strata/common/owned_string_map.hpp"
+#endif
 #include "nemochonk_checkpoint_loader.hpp"
 #include "nemochonk_config.hpp"
 #include "nemochonk_quant_codec.hpp"
@@ -133,17 +137,15 @@ inline bool compute_exact_safetensors_byte_length(std::string_view dtype,
     return true;
   }
 
-  // Fallback for packed quantization codecs registered in QuantCodecRegistry (e.g., MXFP4).
-  if (auto spec = codec_reg.find(dtype)) {
-    QuantFormatSpec exact_spec = *spec;
-    exact_spec.alignment_bytes = 1U;
-    bool ovf = false;
-    const uint64_t total_bytes = packed_weight_bytes(elems, exact_spec, &ovf);
-    if (ovf) {
-      if (err) *err = "packed codec tensor byte length overflowed uint64_t";
+  // Packed Safetensors dtypes require complete fixed-block byte geometry.
+  // Mixed file labels and nominal bpw alone cannot prove the payload length.
+  if (const auto* spec = codec_reg.find_spec(dtype)) {
+    const auto wire = fixed_block_wire_bytes(spec->block_size, spec->exact_block_bytes, elems);
+    if (!wire) {
+      if (err) *err = "packed codec requires exact fixed-block wire geometry: " + std::string(dtype);
       return false;
     }
-    out_expected_bytes = total_bytes;
+    out_expected_bytes = *wire;
     return true;
   }
 
@@ -160,15 +162,52 @@ inline float decode_fp4_e2m1_nibble(uint8_t nibble) noexcept {
 }
 
 inline float decode_e8m0_scale(uint8_t exponent_bits) noexcept {
-  if (exponent_bits == 0xFFU) {
-    return std::numeric_limits<float>::quiet_NaN();
-  }
-  const int exp_unbiased = static_cast<int>(exponent_bits) - 127;
-  return std::ldexp(1.0f, exp_unbiased);
+  // Preserve Safetensors' stricter NaN sentinel rejection while sharing the
+  // exact finite OCP E8M0 power-of-two decoder with other quantized paths.
+  return exponent_bits == 0xFFU ? std::numeric_limits<float>::quiet_NaN()
+                                : decode_e8m0_scale_canonical(exponent_bits);
 }
 
-// Decodes packed MXFP4 blocks (32 weights per block: 16 nibble bytes + 1 E8M0 scale byte = 17 B)
-// into FP32 weights.
+inline constexpr size_t kSafetensorsMxfp4Elements = 32;
+inline constexpr size_t kSafetensorsMxfp4Bytes = 17;
+
+inline bool validate_mxfp4_layout(uint64_t num_elements, uint64_t raw_size,
+                                  size_t max_elements, uint64_t& num_blocks,
+                                  std::string* err = nullptr) {
+  num_blocks = ceil_div_u64_safe(num_elements, kSafetensorsMxfp4Elements);
+  bool overflow = false;
+  const uint64_t required_bytes = checked_mul_u64(num_blocks, kSafetensorsMxfp4Bytes, &overflow);
+  if (overflow || required_bytes != raw_size) {
+    if (err) *err = "MXFP4 raw byte size does not match expected block layout";
+    return false;
+  }
+  if (num_elements > max_elements) {
+    if (err) *err = "MXFP4 element count exceeds host vector capacity";
+    return false;
+  }
+  return true;
+}
+
+// This Safetensors layout interleaves low/high nibbles and stores E8M0 LAST.
+// Do not substitute the distinct GGUF MXFP4 wire layout.
+inline bool expand_safetensors_mxfp4_block(const uint8_t* block, float* dst,
+                                          size_t count, std::string* err) {
+  const float scale = decode_e8m0_scale(block[16]);
+  if (!std::isfinite(scale)) {
+    if (err) *err = "non-finite E8M0 scale in MXFP4 block";
+    return false;
+  }
+  // Complete pairs have no per-nibble output bounds branch.
+  const size_t pairs = count / 2;
+  for (size_t i = 0; i < pairs; ++i) {
+    const uint8_t packed = block[i];
+    dst[2*i] = decode_fp4_e2m1_nibble(packed) * scale;
+    dst[2*i+1] = decode_fp4_e2m1_nibble(static_cast<uint8_t>(packed >> 4U)) * scale;
+  }
+  if (count % 2) dst[count-1] = decode_fp4_e2m1_nibble(block[pairs]) * scale;
+  return true;
+}
+
 inline bool decode_mxfp4_blocks(const uint8_t* raw_bytes,
                                 size_t raw_size,
                                 uint64_t num_elements,
@@ -180,38 +219,16 @@ inline bool decode_mxfp4_blocks(const uint8_t* raw_bytes,
     if (err) *err = "null MXFP4 input buffer";
     return false;
   }
-  constexpr uint64_t kBlockElems = 32ULL;
-  constexpr uint64_t kBlockBytes = 17ULL; // 16 bytes (32 x 4-bit) + 1 byte E8M0 scale
-  const uint64_t num_blocks =
-      (num_elements / kBlockElems) + ((num_elements % kBlockElems) != 0ULL ? 1ULL : 0ULL);
-  bool ovf = false;
-  const uint64_t required_bytes = checked_mul_u64(num_blocks, kBlockBytes, &ovf);
-  if (ovf || required_bytes != static_cast<uint64_t>(raw_size)) {
-    if (err) *err = "MXFP4 raw byte size does not match expected block layout";
-    return false;
-  }
-  if (num_elements > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-    if (err) *err = "MXFP4 element count exceeds host size_t";
-    return false;
-  }
-
+  uint64_t num_blocks = 0;
+  if (!validate_mxfp4_layout(num_elements, raw_size, out_f32.max_size(), num_blocks, err)) return false;
   out_f32.resize(static_cast<size_t>(num_elements));
-  uint64_t out_idx = 0;
   for (uint64_t b = 0; b < num_blocks; ++b) {
-    const uint8_t* blk = raw_bytes + static_cast<size_t>(b * kBlockBytes);
-    const float scale = decode_e8m0_scale(blk[16]);
-    if (!std::isfinite(scale)) {
+    const size_t i = static_cast<size_t>(b * kSafetensorsMxfp4Elements);
+    const size_t count = std::min(kSafetensorsMxfp4Elements, out_f32.size() - i);
+    if (!expand_safetensors_mxfp4_block(raw_bytes + b*kSafetensorsMxfp4Bytes,
+                                       out_f32.data() + i, count, err)) {
       out_f32.clear();
-      if (err) *err = "non-finite E8M0 scale in MXFP4 block";
       return false;
-    }
-    for (size_t i = 0; i < 16U && out_idx < num_elements; ++i) {
-      const uint8_t packed = blk[i];
-      out_f32[static_cast<size_t>(out_idx++)] = decode_fp4_e2m1_nibble(packed & 0x0FU) * scale;
-      if (out_idx < num_elements) {
-        out_f32[static_cast<size_t>(out_idx++)] =
-            decode_fp4_e2m1_nibble(static_cast<uint8_t>((packed >> 4U) & 0x0FU)) * scale;
-      }
     }
   }
   return true;
@@ -495,7 +512,31 @@ class SafetensorsShardReader {
     return names;
   }
 
-  bool read_tensor_bytes(std::string_view name,
+  bool read_tensor_bytes(std::string_view name, std::vector<uint8_t>& out_bytes,
+                         std::string* err = nullptr,
+                         uint64_t max_bytes = 256ULL * 1024ULL * 1024ULL) const {
+    return read_tensor_bytes_resolved(find_tensor(name), name, out_bytes, err, max_bytes);
+  }
+
+  bool read_scalar_f32(std::string_view name, float& out_val, std::string* err = nullptr) const {
+    return read_scalar_f32_resolved(find_tensor(name), name, out_val, err);
+  }
+
+  bool read_bf16_as_f32(std::string_view name, std::vector<float>& out_f32,
+                        std::string* err = nullptr) const {
+    return read_bf16_as_f32_resolved(find_tensor(name), name, out_f32, err);
+  }
+
+  bool read_mxfp4_as_f32(std::string_view name, std::vector<float>& out_f32,
+                         std::string* err = nullptr) const {
+    return read_mxfp4_as_f32_resolved(find_tensor(name), name, out_f32, err);
+  }
+
+ private:
+  friend class ConsolidatedSafetensorsReader;
+
+  bool read_tensor_bytes_resolved(const SafetensorsTensorDescriptor* desc,
+                                 std::string_view name,
                          std::vector<uint8_t>& out_bytes,
                          std::string* err = nullptr,
                          uint64_t max_bytes = 256ULL * 1024ULL * 1024ULL) const {
@@ -504,7 +545,6 @@ class SafetensorsShardReader {
       if (err) *err = "safetensors shard is not open";
       return false;
     }
-    const auto* desc = find_tensor(name);
     if (!desc) {
       if (err) *err = "tensor not found in shard: " + std::string(name);
       return false;
@@ -518,8 +558,8 @@ class SafetensorsShardReader {
     return true;
   }
 
-  bool read_scalar_f32(std::string_view name, float& out_val, std::string* err = nullptr) const {
-    const auto* desc = find_tensor(name);
+  bool read_scalar_f32_resolved(const SafetensorsTensorDescriptor* desc,
+                                 std::string_view name, float& out_val, std::string* err = nullptr) const {
     if (!desc) {
       if (err) *err = "scalar tensor not found: " + std::string(name);
       return false;
@@ -582,11 +622,11 @@ class SafetensorsShardReader {
     return false;
   }
 
-  bool read_bf16_as_f32(std::string_view name,
+  bool read_bf16_as_f32_resolved(const SafetensorsTensorDescriptor* desc,
+                                 std::string_view name,
                         std::vector<float>& out_f32,
                         std::string* err = nullptr) const {
     out_f32.clear();
-    const auto* desc = find_tensor(name);
     if (!desc) {
       if (err) *err = "BF16 tensor not found: " + std::string(name);
       return false;
@@ -632,7 +672,57 @@ class SafetensorsShardReader {
     return true;
   }
 
- private:
+  bool read_mxfp4_as_f32_resolved(const SafetensorsTensorDescriptor* desc,
+                                 std::string_view name, std::vector<float>& out_f32,
+                         std::string* err = nullptr) const {
+    out_f32.clear();
+    if (!desc) {
+      if (err) *err = "tensor not found in shard: " + std::string(name);
+      return false;
+    }
+    if (desc->dtype != "MXFP4") {
+      if (err) *err = "expected MXFP4 dtype for expert tensor '" + std::string(name) + "', got " + desc->dtype;
+      return false;
+    }
+    if (!file_.is_open()) { if (err) *err = "safetensors shard is not open"; return false; }
+    constexpr uint64_t kLimit = 256ULL*1024ULL*1024ULL;
+    uint64_t blocks = 0;
+    if (!validate_payload_range(desc, name, kLimit, err) ||
+        !validate_mxfp4_layout(desc->num_elements, desc->byte_length, out_f32.max_size(), blocks, err)) return false;
+    if (blocks == 0) return true;
+    const size_t count = static_cast<size_t>(desc->num_elements);
+    // The final FP32 allocation doubles as the packed staging area. Only
+    // 1-4 weights need a 17-byte stack staging area instead.
+    out_f32.resize(count);
+    std::array<uint8_t, kSafetensorsMxfp4Bytes> tile{};
+    if (desc->byte_length > count * sizeof(float)) {
+      if (!read_payload(desc, name, tile.data(), err) ||
+          !expand_safetensors_mxfp4_block(tile.data(), out_f32.data(), count, err)) {
+        out_f32.clear();
+        return false;
+      }
+      return true;
+    }
+    auto* raw = reinterpret_cast<uint8_t*>(out_f32.data());
+    if (!read_payload(desc, name, raw, err)) {
+      out_f32.clear();
+      return false;
+    }
+    while (blocks > 0) {
+      --blocks;
+      const size_t pos = static_cast<size_t>(blocks * kSafetensorsMxfp4Elements);
+      // Copy only this block before expanding backward. Earlier packed
+      // blocks remain untouched by the much wider output rows.
+      std::memcpy(tile.data(), raw + blocks*kSafetensorsMxfp4Bytes, tile.size());
+      const size_t active = std::min(kSafetensorsMxfp4Elements, count-pos);
+      if (!expand_safetensors_mxfp4_block(tile.data(), out_f32.data()+pos, active, err)) {
+        out_f32.clear();
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool validate_payload_range(const SafetensorsTensorDescriptor* desc,std::string_view name,
                               uint64_t max_bytes,std::string* err) const {
     if (desc->byte_length > max_bytes) {
@@ -654,37 +744,10 @@ class SafetensorsShardReader {
 
   bool read_payload(const SafetensorsTensorDescriptor* desc,std::string_view name,
                     uint8_t* dst,std::string* err) const {
-    if (desc->byte_length == 0ULL) return true;
-
-#if !defined(_WIN32)
-    const int fd = ::fileno(file_.get());
-    if (fd < 0) {
-
-      if (err) *err = "invalid file descriptor for shard: " + std::string(name);
-      return false;
-    }
-    size_t done = 0U;
-    while (done < static_cast<size_t>(desc->byte_length)) {
-      ssize_t got = -1;
-      do {
-        got = ::pread(fd, dst + done, static_cast<size_t>(desc->byte_length) - done,
-                      static_cast<off_t>(desc->file_offset + static_cast<uint64_t>(done)));
-      } while (got < 0 && errno == EINTR);
-      if (got <= 0) {
-
-        if (err) *err = "short pread while reading tensor bytes: " + std::string(name);
-        return false;
-      }
-      done += static_cast<size_t>(got);
-    }
-#else
-    if (::fseeko(file_.get(), static_cast<off_t>(desc->file_offset), SEEK_SET) != 0 ||
-        !file_.read_exact(dst, static_cast<size_t>(desc->byte_length))) {
-
+    if (!file_.read_exact_at(dst, static_cast<size_t>(desc->byte_length), desc->file_offset)) {
       if (err) *err = "short read while reading tensor bytes: " + std::string(name);
       return false;
     }
-#endif
     return true;
   }
 
@@ -776,94 +839,81 @@ class ConsolidatedSafetensorsReader {
       opened_shards.emplace(shard_name, std::move(shard));
     }
 
-    // Verify that every tensor in weight_map exists in its designated shard.
-    for (const auto& [tensor_name, shard_name] : parsed_index.weight_map) {
-      const auto it = opened_shards.find(shard_name);
-      if (it == opened_shards.end() || !it->second.has_tensor(tensor_name)) {
-        if (err) {
-          *err = "weight_map tensor '" + tensor_name + "' not found in shard '" + shard_name + "'";
-        }
+    // Resolve every indexed tensor once against the immutable open shard
+    // headers. std::unordered_map node addresses survive move with these
+    // standard allocators. No descriptor/path copies or repeated shard
+    // and local tensor lookups on subsequent reads.
+    strata::common::OwnedStringMap<BoundTensor> bound;
+    bound.reserve(parsed_index.weight_map.size());
+    for (auto it = parsed_index.weight_map.begin(); it != parsed_index.weight_map.end();) {
+      auto node = parsed_index.weight_map.extract(it++);
+      const auto& tensor_name = node.key();
+      const auto& shard_name = node.mapped();
+      const auto sh = opened_shards.find(shard_name);
+      const auto* desc = sh == opened_shards.end() ? nullptr : sh->second.find_tensor(tensor_name);
+      if (!desc) {
+        if (err) *err = "weight_map tensor '" + tensor_name + "' not found in shard '" + shard_name + "'";
         return false;
       }
+      bound.emplace(std::move(node.key()), BoundTensor{&sh->first, &sh->second, desc});
     }
 
-    checkpoint_dir_ = base;
-    index_ = std::move(parsed_index);
+    declared_total_size_ = parsed_index.declared_total_size;
     shards_ = std::move(opened_shards);
+    bound_ = std::move(bound);
     return true;
   }
 
   void close() noexcept {
+    bound_.clear();
     shards_.clear();
-    index_ = SafetensorsIndexMetadata{};
-    checkpoint_dir_.clear();
+    declared_total_size_ = 0;
   }
 
   bool is_open() const noexcept { return !shards_.empty(); }
-  uint64_t declared_total_size() const noexcept { return index_.declared_total_size; }
+  uint64_t declared_total_size() const noexcept { return declared_total_size_; }
   size_t shard_count() const noexcept { return shards_.size(); }
-  size_t tensor_count() const noexcept { return index_.weight_map.size(); }
+  size_t tensor_count() const noexcept { return bound_.size(); }
 
   bool has_tensor(std::string_view tensor_name) const {
-    return strata::common::find_string(index_.weight_map, tensor_name) != index_.weight_map.end();
+    return find_bound(tensor_name) != nullptr;
   }
 
   std::optional<ResolvedTensorLocation> resolve(std::string_view tensor_name,
                                                 std::string* err = nullptr) const {
-    const auto wm_it = strata::common::find_string(index_.weight_map, tensor_name);
-    if (wm_it == index_.weight_map.end()) {
+    const auto* bound = find_bound(tensor_name);
+    if (!bound) {
       if (err) *err = "tensor not found in weight_map: " + std::string(tensor_name);
       return std::nullopt;
     }
-    const auto sh_it = shards_.find(wm_it->second);
-    if (sh_it == shards_.end()) {
-      if (err) *err = "shard not loaded for tensor: " + std::string(tensor_name);
-      return std::nullopt;
-    }
-    const auto* desc = sh_it->second.find_tensor(tensor_name);
-    if (!desc) {
-      if (err) *err = "tensor missing in shard header: " + std::string(tensor_name);
-      return std::nullopt;
-    }
     ResolvedTensorLocation loc{};
-    loc.shard_filename = wm_it->second;
-    loc.shard_path = sh_it->second.path();
-    loc.tensor = *desc;
+    loc.shard_filename = *bound->shard_name;
+    loc.shard_path = bound->shard->path();
+    loc.tensor = *bound->desc;
     return loc;
   }
 
   bool read_tensor_bytes(std::string_view tensor_name,
                          std::vector<uint8_t>& out_bytes,
                          std::string* err = nullptr) const {
-    const auto wm_it = strata::common::find_string(index_.weight_map, tensor_name);
-    if (wm_it == index_.weight_map.end()) {
+    const auto* bound = find_bound(tensor_name);
+    if (!bound) {
       out_bytes.clear();
       if (err) *err = "tensor not found in weight_map: " + std::string(tensor_name);
       return false;
     }
-    const auto sh_it = shards_.find(wm_it->second);
-    if (sh_it == shards_.end()) {
-      out_bytes.clear();
-      if (err) *err = "shard not loaded for tensor: " + std::string(tensor_name);
-      return false;
-    }
-    return sh_it->second.read_tensor_bytes(tensor_name, out_bytes, err);
+    return bound->shard->read_tensor_bytes_resolved(bound->desc, tensor_name, out_bytes, err);
   }
 
   bool read_scalar_f32(std::string_view tensor_name,
                        float& out_val,
                        std::string* err = nullptr) const {
-    const auto wm_it = strata::common::find_string(index_.weight_map, tensor_name);
-    if (wm_it == index_.weight_map.end()) {
+    const auto* bound = find_bound(tensor_name);
+    if (!bound) {
       if (err) *err = "scalar tensor not found in weight_map: " + std::string(tensor_name);
       return false;
     }
-    const auto sh_it = shards_.find(wm_it->second);
-    if (sh_it == shards_.end()) {
-      if (err) *err = "shard not loaded for scalar tensor: " + std::string(tensor_name);
-      return false;
-    }
-    return sh_it->second.read_scalar_f32(tensor_name, out_val, err);
+    return bound->shard->read_scalar_f32_resolved(bound->desc, tensor_name, out_val, err);
   }
 
   // Reads a BF16 trunk tensor with mandatory qscale_weight E4M3 Grid Guard:
@@ -893,19 +943,17 @@ class ConsolidatedSafetensorsReader {
       return false;
     }
 
-    const auto wm_it = strata::common::find_string(index_.weight_map, tensor_name);
-    if (wm_it == index_.weight_map.end()) {
+    const auto* bound = find_bound(tensor_name);
+    if (!bound) {
       if (err) *err = "BF16 trunk tensor not found in weight_map: " + std::string(tensor_name);
       return false;
     }
-    const auto sh_it = shards_.find(wm_it->second);
-    if (sh_it == shards_.end()) {
-      if (err) *err = "shard not loaded for BF16 trunk tensor: " + std::string(tensor_name);
-      return false;
-    }
 
+    // Reuse the caller's previous output allocation while keeping it empty
+    // until all qscale validation and grid conversion succeeds.
     std::vector<float> weights;
-    if (!sh_it->second.read_bf16_as_f32(tensor_name, weights, err)) {
+    weights.swap(out_f32);
+    if (!bound->shard->read_bf16_as_f32_resolved(bound->desc, tensor_name, weights, err)) {
       return false;
     }
 
@@ -920,9 +968,9 @@ class ConsolidatedSafetensorsReader {
     }
 
     const std::string qscale_name = paired_qscale_tensor_name(tensor_name);
-    const bool has_qscale = has_tensor(qscale_name);
+    const auto* qscale_bound = find_bound(qscale_name);
 
-    if (has_qscale) {
+    if (qscale_bound) {
       if (mode != TrunkScaleMode::E4M3GridRoundOnly) {
         if (err) {
           *err = "BF16 trunk tensor '" + std::string(tensor_name) + "' is paired with '" +
@@ -932,7 +980,7 @@ class ConsolidatedSafetensorsReader {
       }
 
       float qscale = 0.0f;
-      if (!read_scalar_f32(qscale_name, qscale, err)) {
+      if (!qscale_bound->shard->read_scalar_f32_resolved(qscale_bound->desc, qscale_name, qscale, err)) {
         return false;
       }
       if (!std::isfinite(qscale) || qscale <= 0.0f) {
@@ -957,16 +1005,7 @@ class ConsolidatedSafetensorsReader {
       }
 
       float max_abs_after = 0.0f;
-      for (float& w : weights) {
-        float rounded = 0.0f;
-        if (!round_trunk_bf16_to_e4m3_grid_checked(
-                w, qscale, TrunkScaleMode::E4M3GridRoundOnly, rounded, err)) {
-          return false;
-        }
-        w = rounded;
-        const float aw = std::fabs(w);
-        if (aw > max_abs_after) max_abs_after = aw;
-      }
+      if (!round_bf16_trunk_grid_bulk(weights, qscale, max_abs_after, err)) return false;
 
       if (report) {
         report->has_qscale_weight = true;
@@ -997,24 +1036,28 @@ class ConsolidatedSafetensorsReader {
                                 std::vector<float>& out_f32,
                                 std::string* err = nullptr) const {
     out_f32.clear();
-    const auto loc = resolve(tensor_name, err);
-    if (!loc) return false;
-    if (loc->tensor.dtype != "MXFP4") {
-      if (err) {
-        *err = "expected MXFP4 dtype for expert tensor '" + std::string(tensor_name) + "', got " +
-               loc->tensor.dtype;
-      }
+    const auto* bound = find_bound(tensor_name);
+    if (!bound) {
+      if (err) *err = "tensor not found in weight_map: " + std::string(tensor_name);
       return false;
     }
-    std::vector<uint8_t> raw;
-    if (!read_tensor_bytes(tensor_name, raw, err)) return false;
-    return decode_mxfp4_blocks(raw.data(), raw.size(), loc->tensor.num_elements, out_f32, err);
+    return bound->shard->read_mxfp4_as_f32_resolved(bound->desc, tensor_name, out_f32, err);
   }
 
  private:
-  std::string checkpoint_dir_;
-  SafetensorsIndexMetadata index_{};
+  struct BoundTensor {
+    const std::string* shard_name;
+    const SafetensorsShardReader* shard;
+    const SafetensorsTensorDescriptor* desc;
+  };
+  const BoundTensor* find_bound(std::string_view name) const {
+    const auto it = strata::common::find_string(bound_, name);
+    return it == bound_.end() ? nullptr : &it->second;
+  }
+
+  uint64_t declared_total_size_ = 0;
   std::unordered_map<std::string, SafetensorsShardReader> shards_;
+  strata::common::OwnedStringMap<BoundTensor> bound_;
 };
 
 } // namespace strata::nemochonk

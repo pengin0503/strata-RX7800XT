@@ -20,6 +20,35 @@ class QuickSearch(unittest.TestCase):
         self.assertEqual(len(suites["fixed"]),4)
         self.assertEqual(len(out["chat"]),2)
 
+    def test_long_inputs_do_not_displace_short_screen_or_duplicate(self):
+        with tempfile.TemporaryDirectory() as d:
+            a,b=Path(d)/"a",Path(d)/"b"
+            a.write_text("日本語 " * 500);b.write_text("code " * 900)
+            long=search.long_cases([a,b],2048)
+            self.assertEqual([r["max_tokens"] for r in long],[2048,2048])
+            suites={"fixed":[dict(id=str(i),prompt="x"*n) for i,n in enumerate([10,50,3,12])]+long,
+                    "chat":[],"needle":[],"wrap":[]}
+            selected=search.screen_cases(suites)
+            self.assertEqual([r["id"] for r in selected["fixed"]],["1","2","long_0","long_1"])
+            with self.assertRaises(ValueError): search.long_cases([a,a],2048)
+            b.write_bytes(b"bad\x00")
+            with self.assertRaises(ValueError): search.long_cases([b],2048)
+
+    def test_rank_long_and_original_short_independently(self):
+        from tests.test_kfd_placement_screen import report
+        a,b=report(),report()
+        a["fixed"].append(dict(a["fixed"][0],id="long_0",prefill_tok=4096,prefill_ms=1000))
+        b["fixed"].append(dict(a["fixed"][1],prefill_ms=500))
+        b["fixed"][0]["prefill_ms"]*=2
+        comp=kfd.matched_placement_screen(a,b)
+        self.assertTrue(comp["comparable"])
+        self.assertEqual(comp["rates"]["short_fixed"]["prefill"]["candidate_over_baseline"],0.5)
+        self.assertEqual(comp["long_case_rates"]["long_0"]["prefill"]["candidate_over_baseline"],2.)
+        self.assertEqual(search.vector(a,b,kfd.matched_placement_screen)[0],0.5)
+        self.assertEqual(search.vector(a,b,kfd.matched_placement_screen)[4],2.)
+        b["fixed"][1]["decode_tok"]=0
+        self.assertFalse(kfd.matched_placement_screen(a,b)["comparable"])
+
     def test_only_explicit_split_candidates_and_no_identical_trials(self):
         self.assertEqual(search.splits("auto,22,off"),["auto","22","off"])
         for bad in ("", "off,off", "0", "-1", "02", "auto,2,2","--gpu2"):

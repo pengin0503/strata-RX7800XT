@@ -28,11 +28,14 @@ import re
 import resource
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
 import tempfile
 from typing import Any, Callable, Sequence
+
+from artifact_fingerprint import stat_identity
 
 
 DEFAULT_BUILD_DIR_NAME = "build-rx7800xt-fast"
@@ -403,25 +406,27 @@ def count_recompiled_objects(build_output: str) -> int:
     )
 
 
-def collect_target_binary_sizes(build_dir: Path, targets: Sequence[str]) -> dict[str, int]:
-    """Inspect built target binaries under build_dir and return {target: size_bytes}."""
-    names = list(targets) if targets else ["strata", "strata-nemochonk"]
-    sizes: dict[str, int] = {}
+def collect_target_binary_artifacts(build_dir: Path, targets: Sequence[str]) -> dict[str,dict[str,Any]]:
+    """Inspect each known output once; no recursive scan or payload hashing."""
+    names = list(dict.fromkeys(targets)) if targets else ["strata", "strata-nemochonk"]
+    build_dir=build_dir.resolve()
+    artifacts={}
     for name in names:
-        candidates = (
-            build_dir / name,
-            build_dir / "bin" / name,
-            build_dir / "src" / name,
-            build_dir / "Release" / name,
-        )
-        for cand in candidates:
-            if cand.is_file():
-                try:
-                    sizes[name] = cand.stat().st_size
-                except OSError:
-                    pass
+        for candidate in (build_dir/name,build_dir/"bin"/name,build_dir/"src"/name,build_dir/"Release"/name):
+            try:
+                resolved=candidate.resolve(strict=True)
+                st=resolved.stat()
+                if not stat.S_ISREG(st.st_mode) or not resolved.is_relative_to(build_dir):
+                    continue
+                artifacts[name]=dict(path=str(resolved.relative_to(build_dir)),identity=list(stat_identity(st)))
                 break
-    return sizes
+            except (OSError,RuntimeError):
+                continue
+    return artifacts
+
+
+def collect_target_binary_sizes(build_dir: Path, targets: Sequence[str]) -> dict[str, int]:
+    return {k:v["identity"][2] for k,v in collect_target_binary_artifacts(build_dir,targets).items()}
 
 
 def get_children_peak_rss_mib() -> float:
@@ -480,6 +485,7 @@ def write_last_build_meta(
     warm_build: bool,
     object_files_recompiled: int,
     target_binary_sizes_bytes: dict[str, int],
+    target_binary_artifacts: dict[str, Any],
 ) -> Path:
     """Write .strata_last_build_meta.json for automatic build-to-board handoff."""
     build_dir.mkdir(parents=True, exist_ok=True)
@@ -494,6 +500,7 @@ def write_last_build_meta(
         "build_dir": str(build_dir),
         "object_files_recompiled": object_files_recompiled,
         "target_binary_sizes_bytes": target_binary_sizes_bytes,
+        "target_binary_artifacts":target_binary_artifacts,
     }
     _write_json_atomic(meta_path, payload)
     return meta_path
@@ -605,8 +612,8 @@ def build_compile_command(
     targets: Sequence[str],
 ) -> list[str]:
     cmd = ["cmake", "--build", str(build_dir), "-j", str(jobs)]
-    for target in targets:
-        cmd.extend(["--target", target])
+    if targets:
+        cmd.extend(["--target", *dict.fromkeys(targets)])
     return cmd
 
 
@@ -972,7 +979,7 @@ def run_build_loop(
     if args.all_targets:
         targets = []
     elif args.targets:
-        targets = list(args.targets)
+        targets = list(dict.fromkeys(args.targets))
     else:
         targets = list(DEFAULT_TARGETS)
 
@@ -1147,9 +1154,8 @@ def run_build_loop(
         else None
     )
     host_peak_rss_mib = get_children_peak_rss_mib()
-    target_binary_sizes_bytes = (
-        {} if args.dry_run else collect_target_binary_sizes(active_build_dir, targets)
-    )
+    target_artifacts={} if args.dry_run else collect_target_binary_artifacts(active_build_dir,targets)
+    target_binary_sizes_bytes={k:v["identity"][2] for k,v in target_artifacts.items()}
 
     build_finished_epoch = time.time()
     total_s = round(time.monotonic() - t_total_start, 4)
@@ -1166,6 +1172,7 @@ def run_build_loop(
             warm_build=warm_build,
             object_files_recompiled=object_files_recompiled,
             target_binary_sizes_bytes=target_binary_sizes_bytes,
+            target_binary_artifacts=target_artifacts,
         )
         last_build_meta_path = str(meta_path)
     elif not args.dry_run and status not in ("ok", "invalid_clean_target"):
@@ -1199,6 +1206,7 @@ def run_build_loop(
         "total_s": total_s,
         "object_files_recompiled": object_files_recompiled,
         "target_binary_sizes_bytes": target_binary_sizes_bytes,
+        "target_binary_artifacts":target_artifacts,
         "host_peak_rss_mib": host_peak_rss_mib,
         "swap_delta_kb": swap_delta_kb,
         "ccache_stats_before": ccache_stats_before,

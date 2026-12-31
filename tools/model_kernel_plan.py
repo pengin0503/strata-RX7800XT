@@ -6,6 +6,7 @@ runtime promotion follows from the result.
 """
 from __future__ import annotations
 import argparse
+from contextlib import redirect_stdout
 from collections import defaultdict
 import os
 import subprocess
@@ -204,9 +205,52 @@ def bind_steps(plan, catalog, build_dir):
     return plan
 
 
+def local_catalog(build_dir):
+    return json.loads(subprocess.check_output(
+        ["ctest","--test-dir",str(build_dir),"--show-only=json-v1"],text=True,timeout=30))
+
+
+def selected_unbuilt_targets(plan,catalog):
+    """CTest still lists test names when executable paths are not built yet."""
+    names={str(t.get("name","")).lower() for t in catalog.get("tests",[]) if not any(
+           p.get("name") in ("WILL_FAIL","DISABLED") and p.get("value") for p in t.get("properties",[]))}
+    targets=[]
+    if "native_dense_parity" in names and any(d["selector_available"] for d in plan["dense"]):
+        targets.append("native_dense_parity")
+    for e in plan["experts"]:
+        pair=f"{e['gate_up']}_{e['down']}".lower()
+        if any(prefix+pair in names for prefix in (
+               "native_expert_parity_","native_expert_parity_v31_","native_expert_parity_new_")):
+            targets.append("native_expert_parity")
+            break
+    return targets
+
+
+def build_selected(plan,build_dir,backend,catalog,jobs):
+    from tools.cmake_target_loop import run,cache_snapshot
+    validate_backend(build_dir,backend)
+    snap=cache_snapshot(build_dir,ROOT/"engine")
+    if snap is None or snap["values"].get("STRATA_BUILD_TESTS")!="ON":
+        raise ValueError("configure a local backend build with STRATA_BUILD_TESTS=ON first")
+    targets=selected_unbuilt_targets(plan,catalog)
+    if not targets:
+        raise ValueError("no relevant positive fixture targets in this configured backend")
+    # Preserve the current explicit GPU architecture set and backend. Do not
+    # toggle production/test settings or move to another configured graph.
+    defines=[f"{key}={snap['values'][key]}" for key in
+             ("STRATA_ENABLE_HIP","STRATA_ENABLE_CUDA","STRATA_BUILD_TESTS")]
+    def launch(cmd,**kwargs):
+        return subprocess.run(cmd,stdout=sys.stderr,**kwargs)
+    with redirect_stdout(sys.stderr):
+        plan["incremental_fixture_build"]=run(ROOT/"engine",build_dir,defines,targets,jobs,launch=launch)
+    return local_catalog(build_dir)
+
+
 def validate_backend(build_dir,backend):
     cache=build_dir/"CMakeCache.txt"
     c=dict(line.split("=",1) for line in cache.read_text().splitlines() if "=" in line and not line.startswith(("#","//")))
+    if c.get("CMAKE_HOME_DIRECTORY:INTERNAL")!=str(ROOT/"engine") or c.get("CMAKE_CACHEFILE_DIR:INTERNAL")!=str(build_dir.resolve()):
+        raise ValueError("fixture build must belong to this checkout and build directory")
     want={"STRATA_ENABLE_HIP:BOOL":"ON" if backend=="hip" else "OFF",
           "STRATA_ENABLE_CUDA:BOOL":"ON" if backend=="cuda" else "OFF"}
     if any(c.get(k)!=v for k,v in want.items()):
@@ -233,11 +277,12 @@ def receipt_ok(step,log):
     return False
 
 
-def execute_steps(plan, build_dir, backend, amd, nv, timeout):
+def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None):
     from tools.strata_mixed_native_config import gpu_pair
     from tools.kfd_placement_screen import zero_swap_used
     from tools.kfd_unified_bench import read_pswp,SWAP_COUNTERS
     from tools.artifact_fingerprint import fingerprint
+    from tools import synthetic_receipt_cache as reuse
     if not zero_swap_used() or set(read_pswp())!=set(SWAP_COUNTERS):
         raise ValueError("swap is in use or observations unavailable")
     validate_backend(build_dir,backend)
@@ -250,21 +295,54 @@ def execute_steps(plan, build_dir, backend, amd, nv, timeout):
     plan["backend"]=backend
     plan["gpu_uuid"]=env["ROCR_VISIBLE_DEVICES" if backend=="hip" else "CUDA_VISIBLE_DEVICES"]
     plan["results"]=[]
+    # Read each unchanged executable only once even when many dense formats
+    # share it. Cache only validated prior synthetic receipts when opted in.
+    identity_by_path={}
+    dependencies={}
+    store=reuse.ReceiptStore(reuse_dir) if reuse_dir is not None else None
+    boot=reuse.boot_identity(backend) if store is not None else None
     for step in plan["fixture_commands"]:
         start=time.monotonic()
         exe=Path(step["argv"][0])
-        ident=fingerprint(exe,cache_path=None)
+        ident=identity_by_path.get(exe)
+        if ident is None:
+            ident=fingerprint(exe) if store is not None else fingerprint(exe,cache_path=None)
+            identity_by_path[exe]=ident
+        elif not ident.still_current(exe):
+            raise ValueError("fixture executable changed between selected cases")
         before=read_pswp()
         if not zero_swap_used() or set(before)!=set(SWAP_COUNTERS):
             raise ValueError("swap is in use or observations unavailable")
+        run_env={**env,**step["env"]}
+        proof=None
+        if boot:
+            if exe not in dependencies:
+                dependencies[exe]=reuse.linked_dependencies(exe,run_env,backend)
+            deps=dependencies[exe]
+            if deps is not None:
+                proof=reuse.identity(exe,step["argv"],run_env,build_dir,backend,plan["gpu_uuid"],
+                                     boot,deps,known=identity_by_path)
+        if proof is not None and proof.current():
+            cached=store.find(proof.key,lambda log:receipt_ok(step,log))
+            if cached is not None and proof.current() and read_pswp()==before and zero_swap_used():
+                plan["results"].append(dict(argv=step["argv"],env=step["env"],binary_sha256=ident.sha256,
+                                            synthetic_receipt_ok=True,executed_this_run=False,wall_s=None,
+                                            prior_receipt_utc=cached["created_utc"],receipt_key=proof.key,
+                                            reuse_check_s=time.monotonic()-start))
+                continue
         try:
-            proc=subprocess.run(step["argv"],env={**env,**step["env"]},capture_output=True,text=True,
+            run_start=time.monotonic()
+            proc=subprocess.run(step["argv"],env=run_env,capture_output=True,text=True,
                                 cwd=build_dir,timeout=timeout,check=False)
+            run_wall=time.monotonic()-run_start
             passed=(proc.returncode==0 and receipt_ok(step,proc.stdout) and ident.still_current(exe)
-                    and read_pswp()==before and zero_swap_used())
+                    and (proof is None or proof.current()) and read_pswp()==before and zero_swap_used())
+            if passed and proof is not None:
+                store.save(proof.key,proc.stdout)
             plan["results"].append(dict(argv=step["argv"],env=step["env"],binary_sha256=ident.sha256,
-                                        returncode=proc.returncode,synthetic_receipt_ok=passed,
-                                        wall_s=time.monotonic()-start,stdout=proc.stdout,stderr=proc.stderr))
+                                        returncode=proc.returncode,synthetic_receipt_ok=passed,executed_this_run=True,
+                                        wall_s=run_wall,stdout=proc.stdout,stderr=proc.stderr,
+                                        receipt_key=proof.key if proof else None))
         except subprocess.TimeoutExpired:
             plan["results"].append(dict(argv=step["argv"],synthetic_receipt_ok=False,reason="timeout"))
             return 1
@@ -278,11 +356,17 @@ def main(argv=None):
     p.add_argument("--ctest-json",type=Path,help="ctest --show-only=json-v1 output from one configured backend")
     p.add_argument("--build-dir",type=Path,help="existing build root for suggested fixture commands")
     p.add_argument("--execute",action="store_true",help="run existing built positive fixtures; re-read actual local CTest, no model load")
+    p.add_argument("--build-selected",action="store_true",help="incrementally build only selected positive fixture targets before execution")
+    p.add_argument("--jobs",type=int,default=os.cpu_count() or 4)
+    p.add_argument("--reuse-receipts",type=Path,help="opt-in private directory of prior same-boot synthetic evidence; never a current qualification")
     p.add_argument("--backend",choices=("hip","cuda"))
     p.add_argument("--amd-uuid")
     p.add_argument("--nvidia-uuid")
     p.add_argument("--timeout",type=int,default=600)
     a=p.parse_args(argv)
+    if (a.reuse_receipts or a.build_selected) and not a.execute:
+        p.error("--reuse-receipts/--build-selected require --execute")
+    if a.jobs<1:p.error("--jobs must be positive")
     try:
         plan=inventory(a.model)
         rc=0
@@ -290,10 +374,16 @@ def main(argv=None):
             if a.ctest_json or not (a.build_dir and a.backend and a.amd_uuid and a.nvidia_uuid and 1<=a.timeout<=3600):
                 p.error("--execute requires local --build-dir, --backend and both device UUIDs; do not pass a saved catalog")
             a.build_dir=a.build_dir.resolve()
-            catalog=json.loads(subprocess.check_output(["ctest","--test-dir",str(a.build_dir),"--show-only=json-v1"],text=True,timeout=30))
+            catalog=local_catalog(a.build_dir)
+            if a.build_selected:
+                catalog=build_selected(plan,a.build_dir,a.backend,catalog,a.jobs)
             bind_steps(plan,catalog,a.build_dir)
-            rc=execute_steps(plan,a.build_dir,a.backend,a.amd_uuid,a.nvidia_uuid,a.timeout)
-            plan["status"]="SELECTED_SYNTHETIC_FIXTURES_PASS" if rc==0 else "SELECTED_SYNTHETIC_FIXTURE_FAILED"
+            rc=execute_steps(plan,a.build_dir,a.backend,a.amd_uuid,a.nvidia_uuid,a.timeout,a.reuse_receipts)
+            reused=sum(r.get("executed_this_run") is False for r in plan["results"])
+            plan["reused_receipts"]=reused
+            plan["current_board_execution_complete"]=rc==0 and reused==0
+            plan["status"]=("SELECTED_SYNTHETIC_FIXTURE_FAILED" if rc else
+                            "PRIOR_SYNTHETIC_RECEIPTS_REUSED" if reused else "SELECTED_SYNTHETIC_FIXTURES_PASS")
         elif a.ctest_json:
             if not a.build_dir:
                 p.error("--ctest-json requires --build-dir")

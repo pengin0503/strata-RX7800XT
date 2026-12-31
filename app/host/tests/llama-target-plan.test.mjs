@@ -1,0 +1,43 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseLocalDevices, planTargetGpu, createOffloadReceipt, assertNoTargetSwap } from '../server/llama-target-plan.mjs';
+const devices=`ggml_cuda_init: found 1 CUDA devices\nAvailable devices:\n  Vulkan1: AMD Radeon RX 7800 XT (16368 MiB, 15200 MiB free)\n  ROCm0: AMD Radeon RX 7800 XT (16368 MiB, 15200 MiB free)\n  Vulkan2: NVIDIA GeForce RTX 3060 (12288 MiB, 11900 MiB free)\n  CUDA0: NVIDIA GeForce RTX 3060 (12288 MiB, 11900 MiB free)\n  ROCm1: AMD Radeon Graphics (512 MiB, 300 MiB free)\n  CUDA1: NVIDIA GeForce RTX 4090 (24576 MiB, 24576 MiB free)`;
+const help='--device --split-mode --gpu-layers --tensor-split --fit --lazy-mode --no-mmproj-auto';
+const MiB=1024**2;
+const model={bytes:12000*MiB,arch:'a',m:{'a.block_count':40}};
+test('only target cards are chosen; native HIP/CUDA preferred to duplicate Vulkan',()=>{
+ const d=parseLocalDevices(devices); assert.equal(d.amd.id,'ROCm0');assert.equal(d.nvidia.id,'CUDA0');
+ const small=planTargetGpu({devices:d,help,model,mode:'auto'});assert.deepEqual(small.devices,['ROCm0']);assert.deepEqual(small.args.slice(0,6),['--device','ROCm0','--split-mode','none','--gpu-layers','41']);
+ const dual=planTargetGpu({devices:d,help,model:{...model,bytes:21000*MiB},mode:'auto'});assert.deepEqual(dual.devices,['ROCm0','CUDA0']);assert.ok(dual.args.includes('layer'));assert.ok(dual.args.includes('--tensor-split'));assert.ok(dual.args.includes('--fit'));assert.ok(dual.args.includes('--lazy-mode'));
+ assert.deepEqual(planTargetGpu({devices:d,help,model,mode:'cuda'}).devices,['ROCm0','CUDA0']);
+ assert.deepEqual(planTargetGpu({devices:d,help,model,mode:'off'}).devices,['ROCm0']);
+});
+test('unknown device memory, duplicate identities, missing required options are fail closed',()=>{
+ assert.throws(()=>planTargetGpu({devices:parseLocalDevices('  CUDA0: NVIDIA GeForce RTX 3060 (12288 MiB, 11900 MiB free)'),help,model,mode:'off'}),/7800/);
+ assert.throws(()=>parseLocalDevices(devices+'\n  ROCm2: AMD Radeon RX 7800 XT (16368 MiB, 15200 MiB free)'),/ambiguous/i);
+ assert.throws(()=>planTargetGpu({devices:parseLocalDevices('  ROCm0: AMD Radeon RX 7800 XT (16368 MiB, 15200 MiB free)'),help,model,mode:'cuda'}),/3060/);
+ assert.throws(()=>planTargetGpu({devices:parseLocalDevices(devices),help:'--device-draft --gpu-layers --split-mode',model,mode:'off'}),/--device/);
+});
+test('observes exact complete layer offload and actual target model buffers, including split log chunks',()=>{
+ const r=createOffloadReceipt(['ROCm0','CUDA0']);
+ r.push('load_tensors: offloaded 41/');r.push('41 layers to GPU\nload_tensors: ROCm0 model buffer size = 10000.00 MiB\n');
+ assert.equal(r.result(),null);r.push('load_tensors: CUDA0 model buffer size = 9000.00 MiB\n');
+ assert.deepEqual(r.result(),{offloaded:41,total:41,devices:['ROCm0','CUDA0'],evidence:'server-load-log'});
+ const partial=createOffloadReceipt(['ROCm0']);partial.push('offloaded 30/41 layers to GPU\nROCm0 model buffer size = 100.00 MiB\n');assert.equal(partial.result(),null);
+ const falsePositive=createOffloadReceipt(['ROCm0']);falsePositive.push('offloaded 41/41 layers to GPU\nROCm0 compute buffer size = 100.00 MiB\n');assert.equal(falsePositive.result(),null);
+ const wrong=createOffloadReceipt(['ROCm0']);wrong.push('offloaded 41/41 layers to GPU\nROCm0 model buffer size = 100.00 MiB\nVulkan1 model buffer size = 10.00 MiB\n');assert.equal(wrong.result(),null);
+});
+
+test('unequal layer weights and hybrid attention choose a feasible contiguous layer boundary',()=>{
+ const d=parseLocalDevices(devices);
+ const g={arch:'a',bytes:22000*MiB,knownWire:true,layerWireBytes:[9000,2000,1000,8000].map(n=>n*MiB),otherWireBytes:2000*MiB,m:{'a.block_count':4,'a.embedding_length':1024,'a.attention.head_count':8,'a.attention.head_count_kv':{values:[0,2,2,0]},'a.attention.key_length':128,'a.attention.value_length':128}};
+ const p=planTargetGpu({devices:d,help,model:g,mode:'cuda',ctx:8192});
+ assert.equal(p.partition?.prefixLayers,3);assert.equal(p.partition?.evidence,'wire-bytes-plus-attention-estimate');
+ const [a,b]=p.args[p.args.indexOf('--tensor-split')+1].split(',').map(Number);
+ assert.equal(Array.from({length:5},(_,i)=>i/5<a/(a+b)).filter(Boolean).length,3);
+ const unknown={...g,knownWire:false};assert.equal(planTargetGpu({devices:d,help,model:unknown,mode:'cuda',ctx:8192}).partition,null);
+});
+
+test('target refuses configured swap even at zero usage, never edits the host',()=>{
+ const hdr='Filename Type Size Used Priority\n';assert.doesNotThrow(()=>assertNoTargetSwap(hdr));assert.throws(()=>assertNoTargetSwap(hdr+'/swapfile file 4096 0 -2\n'),/swap is enabled/);assert.throws(()=>assertNoTargetSwap('unknown'),/validate/);
+});

@@ -202,13 +202,30 @@ void test_moe_down_vec4_scatter_parity() {
         }
     }
 
+    // A separately rounded product must not be silently contracted into an FMA.
+    // (1+2^-23)*(1-2^-23) rounds to 1; cancellation with -1 is exact zero.
+    const float a = 1.0f + 0x1p-23f, b = 1.0f - 0x1p-23f;
+    const float vals[] = {-1, -1, -1, -1, a, a, a, a, 2, 3, 4, 5};
+    const int32_t slots[] = {0, 1, -1};
+    const float weights[] = {1, b, 9};
+    for (int cn = w3::kMinCn; cn <= w3::kMaxCn; ++cn) {
+        float actual[4]{};
+        check(w3::moe_down_vec4_scatter_w3_host_dispatch(vals, slots, weights, actual, 1, 2, 4, cn), "cancellation dispatch");
+        for (float x : actual) check(x == 0.0f, "no unintended FMA contraction");
+        // The GPU path treats a negative slot as zero without dereferencing it.
+        float ref[4]{};
+        w3::moe_down_scalar_scatter_ref_host(vals, slots, weights, ref, 1, 3, 4);
+        check(w3::moe_down_vec4_scatter_w3_host_dispatch(vals, slots, weights, actual, 1, 3, 4, cn), "negative slot dispatch");
+        for (int i = 0; i < 4; ++i) check(std::bit_cast<uint32_t>(actual[i]) == std::bit_cast<uint32_t>(ref[i]) && actual[i] == 0.0f, "negative slot parity");
+    }
+
     // Verify invalid cn rejected
     float dummy = 0.0f;
     int32_t slot = 0;
     check(!w3::moe_down_vec4_scatter_w3_host_dispatch(&dummy, &slot, &dummy, &dummy, 1, 1, 4, 0), "cn=0 rejected");
     check(!w3::moe_down_vec4_scatter_w3_host_dispatch(&dummy, &slot, &dummy, &dummy, 1, 1, 4, 7), "cn=7 rejected");
 
-    std::printf("[PASS] moe_down_vec4_scatter_parity (T=1..6, top_k=8, n_embd=2048, cn=1..6, bit_mismatch=0)\n");
+    if (g_failures == 0) std::printf("[PASS] moe_down_vec4_scatter_parity (T=1..6, top_k=8, n_embd=2048, cn=1..6, bit_mismatch=0)\n");
 }
 
 }  // namespace

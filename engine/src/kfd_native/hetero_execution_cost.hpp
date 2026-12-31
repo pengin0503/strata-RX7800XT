@@ -11,6 +11,29 @@ inline constexpr uint64_t kCudaUploadSlotBytes = 4u << 20;
 inline constexpr int32_t kCudaFfnBatch = 64;
 inline constexpr int32_t kCudaLmMaxRows = 32;
 inline constexpr int32_t kCudaLmChunkRows = 4096;
+// Whole Tile8 groups; the optional pipelined path owns one device stage
+// and two pinned host slots only when a second chunk exists.
+struct CudaLmUploadLayout {
+    uint64_t slot_bytes{};
+    uint32_t slots{};
+    [[nodiscard]] constexpr bool valid() const noexcept {return slot_bytes && slots;}
+    [[nodiscard]] constexpr uint64_t host_bytes() const noexcept {return slot_bytes*slots;}
+    [[nodiscard]] constexpr uint64_t device_bytes() const noexcept {return slot_bytes;}
+    static constexpr CudaLmUploadLayout make(uint32_t vocab,uint64_t row,bool pipe) noexcept {
+        if(!vocab || vocab%32 || !row || row>UINT64_MAX/vocab)return {};
+        const uint64_t nominal=uint64_t{std::min<uint32_t>(vocab,kCudaLmChunkRows)}*row;
+        if(!pipe)return {nominal,1};
+        const uint64_t cap=std::min<uint64_t>(nominal,kCudaUploadSlotBytes);
+        if(row>cap/8)return {};
+        const uint64_t group=8*row;
+        const uint64_t slot=cap/group*group;
+        return {slot,uint64_t{vocab}*row>slot?2u:1u};
+    }
+};
+[[nodiscard]] constexpr uint64_t cuda_lm_live_device_bytes(uint32_t hidden,uint32_t vocab_nv) noexcept {
+    return uint64_t{kCudaLmMaxRows}*(2ull*hidden+8ull+uint64_t{vocab_nv/32}*8);
+}
+
 // Intermediate activation ownership is exclusive on stream_comp. INT8 and
 // FP32 scales are contiguous in one view; FP16 views the same scratch.
 struct CudaFfnIntermediateLayout {
@@ -29,7 +52,7 @@ struct CudaFfnIntermediateLayout {
 };
 struct HeteroExecutionShape {
     uint32_t hidden{}, layers{}, cuda_batch{};
-    bool compact_scratch{false}, generic_gu{true};
+    bool compact_scratch{false}, generic_gu{true}, lm_upload_pipe{false};
 
     [[nodiscard]] constexpr bool valid() const noexcept {
         return hidden && hidden % 256 == 0 && layers && layers <= 64 &&
@@ -69,13 +92,15 @@ struct HeteroExecutionShape {
     }
     [[nodiscard]] constexpr uint64_t lm_host_bytes(uint32_t vocab_nv, uint64_t row_bytes) const noexcept {
         if (!valid() || !vocab_nv) return 0;
-        return sat_add(uint64_t{kCudaLmMaxRows}*(2ull*hidden + 8),
-                       sat_mul(std::min<uint32_t>(vocab_nv, kCudaLmChunkRows), row_bytes));
+        const auto upload=CudaLmUploadLayout::make(vocab_nv,row_bytes,lm_upload_pipe);
+        if(!upload.valid())return UINT64_MAX;
+        return sat_add(uint64_t{kCudaLmMaxRows}*(2ull*hidden + 8),upload.host_bytes());
     }
     [[nodiscard]] constexpr uint64_t lm_device_extra_bytes(uint32_t vocab_nv, uint64_t row_bytes) const noexcept {
-        // Pinned and device upload scratch have the same extent. In addition,
-        // device partial argmax stores a float + int32 per tile and live row.
-        return sat_add(lm_host_bytes(vocab_nv, row_bytes), uint64_t{kCudaLmMaxRows}*(vocab_nv/32)*8);
+        if(!valid() || !vocab_nv)return 0;
+        const auto upload=CudaLmUploadLayout::make(vocab_nv,row_bytes,lm_upload_pipe);
+        if(!upload.valid())return UINT64_MAX;
+        return sat_add(cuda_lm_live_device_bytes(hidden,vocab_nv),upload.device_bytes());
     }
     // Optimistic serial wire-time estimate using measured stable Gen3 x4
     // host relay bandwidth (3.19 GB/s), not Gen4 or full-duplex peak claims.

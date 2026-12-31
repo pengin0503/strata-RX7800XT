@@ -373,9 +373,25 @@ class BenchmarkCommandTest(unittest.TestCase):
             self.assertEqual(rc,1,error)
             self.assertFalse(json.loads(dst.read_text())["gates"]["flag_adoption_ok"])
         with patch.object(bench,"run_with_telemetry",side_effect=AssertionError("unsupported flag must stop before launch")):
-            rc,_,error=self.run_benchmark(dst,"--observe-flag","STRATA_KFD_PF_CU_TAIL")
+            rc,_,error=self.run_benchmark(dst,"--observe-flag","STRATA_CUDA_SM86_CP_ASYNC_MT1")
             self.assertEqual(rc,2)
-            self.assertIn("no runtime execution receipt",error)
+            self.assertIn("requires CUDA placement",error)
+
+    def test_explicit_long_prompt_is_a_new_case_and_workload_identity(self):
+        f=self.root/"long.txt"
+        f.write_text("one long prompt "*200)
+        dst=self.root/"long-result.json"
+        rc,_,err=self.run_benchmark(dst,"--screen","--long-prompt-file",str(f),"--long-max-new","512")
+        self.assertEqual(rc,0,err)
+        doc=json.loads(dst.read_text())
+        self.assertEqual(len(doc["fixed"]),3)
+        self.assertEqual(doc["fixed"][-1]["id"],"long_0")
+        f.write_text("changed long prompt "*200)
+        with patch.object(bench,"fingerprint",side_effect=AssertionError("reject changed workload before hash")):
+            rc,_,err=self.run_benchmark(self.root/"bad-long.json","--screen","--long-prompt-file",str(f),
+                                        "--long-max-new","512","--baseline-json",str(dst))
+        self.assertNotEqual(rc,0)
+        self.assertIn("workload differs",err)
 
     def test_short_screen_retains_needle_and_does_not_match_full_baseline(self):
         quick = self.root/"short.json"

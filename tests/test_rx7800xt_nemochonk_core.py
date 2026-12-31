@@ -36,6 +36,13 @@ CPP_TEST_SOURCE = textwrap.dedent(
     #include "engine/src/nemochonk/nemochonk_dsa_kv.hpp"
     #include "engine/src/nemochonk/nemochonk_moe_scheduler.hpp"
     #include "engine/src/nemochonk/nemochonk_mtp_controller.hpp"
+    // Public loader and codec headers must remain usable with only -I repository root.
+    #include "engine/src/nemochonk/nemochonk_gguf_reader.hpp"
+    #include "engine/src/nemochonk/nemochonk_safetensors_reader.hpp"
+    #include "engine/src/nemochonk/nemochonk_builtin_mtp.hpp"
+    #include "engine/src/nemochonk/nemochonk_mistral_params_loader.hpp"
+    #include "engine/src/nemochonk/nemochonk_tekken_tokenizer.hpp"
+    #include "engine/src/nemochonk/cpu/nemochonk_quant_engine_bridge.hpp"
 
     #include <cmath>
     #include <cstdint>

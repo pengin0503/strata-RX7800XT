@@ -290,3 +290,19 @@ test('.mix files are listed in browseLocalModels and accepted by inspectLocalMod
  assert.equal(preview.variant.local.path,mixFile);
  assert.deepEqual(preview.files,['Qwen4-35B-A3B-mix-s.mix']);
 });
+
+test('GGUF layer wire ledger is per-shard, complete and copied from cache',t=>{
+ const root=fixture(t), f=join(root,'ledger.gguf');
+ writeRawGGUF(f,{entries:[['general.architecture',8,'test'],['test.block_count',4,2]],tensors:[{name:'blk.0.a.weight',dims:[32],type:0,offset:0},{name:'blk.1.b.weight',dims:[16],type:0,offset:128},{name:'output.weight',dims:[16],type:0,offset:192}],payloadBytes:256});
+ const cold=inspectGgufSet(f);assert.equal(cold.knownWire,true);assert.deepEqual(cold.layerWireBytes,[128,64]);assert.equal(cold.otherWireBytes,64);cold.layerWireBytes[0]=1;
+ assert.deepEqual(inspectGgufSet(f).layerWireBytes,[128,64]);
+ writeRawGGUF(f,{entries:[['general.architecture',8,'test'],['test.block_count',4,2]],tensors:[{name:'blk.0.a.weight',dims:[16],type:255,offset:0},{name:'blk.1.b.weight',dims:[16],type:0,offset:32}],payloadBytes:96});
+ assert.equal(inspectGgufSet(f).knownWire,false);
+});
+
+test('GGUF scratch buffers expose only initialized bytes on short reads',t=>{
+ const root=fixture(t),file=join(root,'short-read.gguf');ggufFixture(file);
+ const actual=readGGUF(file), original=fs.readSync;
+ fs.readSync=(fd,b,offset,n,position)=>original(fd,b,offset,Math.min(n,7),position);syncBuiltinESMExports();
+ try {assert.deepEqual(readGGUF(file),actual);} finally {fs.readSync=original;syncBuiltinESMExports();}
+});

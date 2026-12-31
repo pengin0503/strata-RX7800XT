@@ -730,6 +730,31 @@ void test_token_key() {
         CHECK(token_key(mixed.data(), n) == wire_reference(mixed.data(), n));
 }
 
+// Host prefix cache: compare against the historical wire algorithm after
+// branches, differing token storage/types, images and steering changes.
+void test_exact_prefix_keys() {
+    ExactPrefixKey cache;
+    std::vector<int32_t> ids(65537);
+    for (size_t i=0; i<ids.size(); ++i) ids[i]=int32_t(i*979u^0xe677ba11u);
+    std::vector<ImageKey> imgs{{5,1},{4097,2},{32770,3}};
+    for (int64_t n : {1,4095,4096,4097,8193,65535,32771,65537,65537}) {
+        CHECK(cache.key(ids.data(),n,true,imgs)==state_key(ids.data(),n,true,imgs));
+        CHECK(cache.key(ids.data(),n,false,imgs)==state_key(ids.data(),n,false,imgs));
+    }
+    for (size_t changed : {size_t(0),size_t(4095),size_t(4096),size_t(32770),ids.size()-1}) {
+        ids[changed]^=0x519;
+        CHECK(cache.key(ids.data(),ids.size(),true,imgs)==state_key(ids.data(),ids.size(),true,imgs));
+        std::vector<int64_t> wide(ids.begin(),ids.end());
+        wide[changed]+=INT64_C(1)<<32; // the wire key uses the low 32 bits
+        CHECK(cache.key(wide.data(),wide.size(),false,imgs)==state_key(wide.data(),wide.size(),false,imgs));
+        imgs[0].hash++;
+        CHECK(cache.key(ids.data(),4097,true,imgs)==state_key(ids.data(),4097,true,imgs));
+    }
+    std::vector<int32_t> large(ExactPrefixKey::kMaxTokens+1,100);
+    CHECK(cache.key(large.data(),large.size(),true,imgs)==state_key(large.data(),large.size(),true,imgs));
+    CHECK(cache.key(ids.data(),ids.size(),true,imgs)==state_key(ids.data(),ids.size(),true,imgs));
+}
+
 // Exercise lazy prefix keys across a large context, branch rollback, replacement
 // history, steering and non-monotonic LRU lookups. Independent token_key is the
 // existing stateless wire oracle.
@@ -1059,6 +1084,69 @@ void test_images_link() {
     CHECK(rc == 0);
 }
 
+// Exercise a peer that fragments the *existing* wire at arbitrary byte
+// boundaries, not just the sender's aligned max-payload chunks.
+void test_fragmented_image_wire() {
+    Pair s;
+    StubBackend backend;
+    int rc = -1;
+    std::string serr, err;
+    std::thread worker([&] { rc = serve_front(s.worker, backend, serr); });
+    SharedRegion region;
+    CHECK(make_region(region));
+    RemoteFrontStage front(s.host, 5000);
+    const auto id = test_identity();
+    CHECK(front.hello(id, region, err));
+    const auto im = picture(20, 2, 2, 0x1234, id.n_embd, 0.25f);
+    const auto bytes = encode_images(im);
+    uint64_t seq = 5000;
+    auto piece = [&](size_t off, size_t len, int64_t total, bool expected) {
+        Frame f;
+        f.op = Op::Images;
+        f.seq = ++seq;
+        f.a = total;
+        f.b = (int64_t) off;
+        f.payload.assign(bytes.begin() + off, bytes.begin() + off + len);
+        CHECK(send_frame(s.host, f, -1, 5000, err));
+        Frame reply;
+        CHECK(recv_frame(s.host, reply, nullptr, 5000, err) == Recv::Ok);
+        CHECK(reply.op == Op::Reply && reply.seq == seq && (reply.a == 0) == expected);
+    };
+    // Split header/span at every byte. The position and float data also
+    // straddle element boundaries (including the last byte).
+    for (size_t off = 0; off < bytes.size();) {
+        const size_t len = std::min(bytes.size() - off, off < 80 ? size_t(1) : size_t(127));
+        piece(off, len, (int64_t) bytes.size(), true);
+        off += len;
+    }
+    CHECK(backend.last_images.n == im.n && backend.last_images.mrope == im.mrope &&
+          backend.last_images.rows == im.rows && backend.last_images.images.size() == 1);
+    CHECK(backend.last_images.images[0].start == 2 && backend.last_images.images[0].hash == 0x1234);
+    piece(0, 40, (int64_t)bytes.size(), true);
+    piece(40, 24, (int64_t)bytes.size() + 1, false); // inconsistent total
+    piece(40, 24, (int64_t)bytes.size(), false);     // cannot resume failed stream
+    piece(0, 40, INT64_MAX, false);                 // huge advertised allocation but tiny real layout
+    piece(0, 40, (int64_t)bytes.size(), true);
+    CHECK(front.session(SessionOp::Reset, 0, 0, err)); // interrupted partial image
+    piece(40, 24, (int64_t)bytes.size(), false);
+    piece(0, bytes.size(), (int64_t)bytes.size(), true);
+    CHECK(backend.last_images.rows == im.rows);
+    CHECK(front.shutdown(err));
+    worker.join();
+    CHECK(rc == 0);
+
+    FrontImages decoded;
+    CHECK(decode_images(bytes, id, decoded, err));
+    CHECK(decoded.rows == im.rows);
+    auto malformed = bytes;
+    const uint64_t impossible = UINT64_MAX;
+    std::memcpy(malformed.data() + 32, &impossible, sizeof impossible);
+    auto huge = id;
+    huge.max_context = INT64_MAX;
+    CHECK(!decode_images(malformed, huge, decoded, err));
+    CHECK(decoded.rows == im.rows); // unsuccessful decode never publishes a partial image
+}
+
 // Pictures in the front stage's keys: two requests with the same tokens and different pictures never share a state,
 // and a session holding one picture is not continued by a request with another.
 void test_session_images() {
@@ -1284,6 +1372,7 @@ void test_prefill_ahead() {
 int main(int argc, char** argv) {
     test_front_placement();
     test_token_key();
+    test_exact_prefix_keys();
     test_long_session_prefix_keys();
     test_pipelined_link();
     test_prefill_ahead();
@@ -1295,6 +1384,7 @@ int main(int argc, char** argv) {
     test_session_steer();
     test_image_key();
     test_images_link();
+    test_fragmented_image_wire();
     test_session_images();
     test_shared_region();
     test_link_round_trip();

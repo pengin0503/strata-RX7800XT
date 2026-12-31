@@ -84,3 +84,28 @@ as the full-model graph, placement, routing, Hadamard semantics, attention,
 real expert counts, speed or release qualification. A successfully tested
 synthetic pair does not by itself authorize changing runtime flags or
 enabling a new model path.
+
+For successive model drops, optionally add `--reuse-receipts /path/private-fixture-receipts`
+to `--execute`. This is a **prior synthetic evidence cache**, not a current board
+qualification. The same fixture executable is fingerprinted once per invocation;
+cross-invocation reuse binds the exact argv, full runtime environment digest,
+selected GPU UUID/backend, working directory, current Linux boot/kernel/driver
+identity, executable digest, resolved linked-library digests and visible GPU
+driver-library candidates. A changed dependency, configuration or reboot
+forces a fresh execution. Unresolved loader inventory, instrumentation
+preloads and nonprivate cache directories cannot provide reusable evidence.
+A valid cache hit is labeled `executed_this_run=false`, preserves the prior
+receipt date and has no measured wall time; the report explicitly says current
+board execution was not complete. No model data, generation output, throughput,
+placement or release decision is cached. Runtime libraries loaded by arbitrary
+external plugins or later device changes are not proven by a past receipt.
+Omit the reuse option for a fresh model-free run; full model quality and real
+performance gates always remain separate.
+
+A configured local HIP/CUDA build with tests enabled can instead use
+`--execute --build-selected --jobs N`. The unbuilt CTest catalog determines
+which positive native dense/expert fixtures can apply; the guarded CMake loop
+builds just those targets once, then reads the catalog again to get the actual
+executables. No unrelated full build or CUDA test on a HIP-only configuration
+is requested. The optional same-boot receipt cache can still avoid repeating
+successful synthetic execution after CMake confirms its binary is unchanged.

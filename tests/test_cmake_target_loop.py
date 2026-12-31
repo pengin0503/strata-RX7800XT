@@ -1,0 +1,52 @@
+"""Real local CMake fixture: skip only a still-valid configure, always build target."""
+from pathlib import Path
+import tempfile
+import unittest
+import shutil
+from tools import cmake_target_loop as c
+
+@unittest.skipUnless(shutil.which("cmake"),"requires host CMake")
+class Incremental(unittest.TestCase):
+    def make(self,root):
+        src=root/"src";src.mkdir()
+        (src/"CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\nproject(probe NONE)\n"
+            'option(FEATURE "test" OFF)\nfile(WRITE "${CMAKE_BINARY_DIR}/configured.txt" "${FEATURE}")\n'
+            'add_custom_target(one COMMAND ${CMAKE_COMMAND} -E touch "${CMAKE_BINARY_DIR}/one")\n'
+            'add_custom_target(two COMMAND ${CMAKE_COMMAND} -E touch "${CMAKE_BINARY_DIR}/two")\n')
+        return src
+    def test_unchanged_cache_skips_configure_and_dedups_targets(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);src=self.make(root);build=root/"build"
+            a=c.run(src,build,["FEATURE=ON"],["one","two","one"],2)
+            self.assertEqual(a["configure_runs"],1)
+            self.assertEqual(a["targets"],["one","two"])
+            self.assertTrue((build/"one").exists() and (build/"two").exists())
+            b=c.run(src,build,["FEATURE=ON"],["one"],2)
+            self.assertEqual(b["configure_runs"],0)
+            self.assertEqual(b["build_runs"],1)
+            # Request changes are not silently ignored.
+            d=c.run(src,build,["FEATURE=OFF"],["one"],2)
+            self.assertEqual(d["configure_runs"],1)
+            self.assertEqual((build/"configured.txt").read_text(),"OFF")
+    def test_wrong_checkout_refused_and_manual_reconfigure_detected(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);src=self.make(root);build=root/"build"
+            c.run(src,build,["FEATURE=ON"],["one"],2)
+            path=build/"CMakeCache.txt";path.write_text(path.read_text().replace("FEATURE:BOOL=ON","FEATURE:BOOL=OFF"))
+            self.assertEqual(c.run(src,build,["FEATURE=ON"],["one"],2)["configure_runs"],1)
+            elsewhere=root/"other";elsewhere.mkdir()
+            with self.assertRaisesRegex(ValueError,"source"):
+                c.run(elsewhere,build,["FEATURE=ON"],["one"],2)
+    def test_changed_compiler_refuses_old_objects_before_build(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);src=self.make(root);build=root/"build"
+            exe=root/"compiler";exe.write_bytes(b"first")
+            opts=["FEATURE=ON",f"STRATA_OFFLINE_HIPCLANG:FILEPATH={exe}"]
+            c.run(src,build,opts,["one"],2)
+            exe.write_bytes(b"second")
+            with self.assertRaisesRegex(ValueError,"toolchain"):
+                c.run(src,build,opts,["one"],2)
+
+if __name__=="__main__":
+    unittest.main()

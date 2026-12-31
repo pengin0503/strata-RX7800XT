@@ -293,7 +293,7 @@ if(STRATA_BUILD_OFFLINE_HSACO)
         "-I${CMAKE_CURRENT_SOURCE_DIR}/.." "-I${CMAKE_CURRENT_SOURCE_DIR}/../../include"
         -Xclang -dependency-file -Xclang "${_out}.d" -Xclang -MT -Xclang "${_out}"
         -o "${_out}" "${_src}"
-      DEPENDS "${_src}"
+      DEPENDS "${_src}" "${STRATA_OFFLINE_HIPCLANG}"
       DEPFILE "${_out}.d"
       COMMENT "Compiling offline gfx1101 .hsaco: ${_stem}.gfx1101.hsaco"
       VERBATIM
@@ -307,6 +307,7 @@ if(STRATA_BUILD_OFFLINE_HSACO)
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_hsaco_metadata.py"
       --llvm-readobj "${STRATA_LLVM_READOBJ}" --strict-gfx1101 --output "${_meta_hdr}" ${_hsaco_outputs}
     DEPENDS ${_hsaco_outputs} "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_hsaco_metadata.py"
+      "${STRATA_LLVM_READOBJ}" "${Python3_EXECUTABLE}"
     COMMENT "Generating C++23 constexpr HSACO metadata header"
     VERBATIM
   )

@@ -75,6 +75,45 @@ inline constexpr bool align_up_u64_checked(uint64_t value,
 // Read-Only RAII File Descriptor (O_RDONLY | O_CLOEXEC, EINTR-Safe pread)
 // ============================================================================
 
+// Read the complete range from an already-authorized/open file descriptor.
+// Unlike seek+read this is independent of the shared file position, so
+// immutable parsed weight readers can safely serve concurrent requests.
+inline bool pread_exact_fd(int fd, void* dst, size_t len, uint64_t offset) noexcept {
+#if !defined(_WIN32)
+  if (fd < 0) return false;
+  if (len == 0U) return true;
+  if (dst == nullptr) return false;
+
+  constexpr uint64_t kMaxOff =
+      static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+  const uint64_t len64 = static_cast<uint64_t>(len);
+  if (offset > kMaxOff || len64 > kMaxOff - offset) return false;
+
+  auto* out = static_cast<unsigned char*>(dst);
+  size_t done = 0U;
+  constexpr size_t kMaxPreadChunk = 0x7ffff000U;
+  while (done < len) {
+    const off_t cur_off =
+        static_cast<off_t>(offset + static_cast<uint64_t>(done));
+    const size_t chunk = (len - done > kMaxPreadChunk) ? kMaxPreadChunk : (len - done);
+    const ssize_t n = ::pread(fd, out + done, chunk, cur_off);
+    if (n > 0) {
+      done += static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    return false;
+  }
+  return true;
+#else
+  (void)fd;
+  (void)dst;
+  (void)len;
+  (void)offset;
+  return false;
+#endif
+}
+
 class RoFileDescriptor {
  public:
   RoFileDescriptor() noexcept = default;
@@ -160,38 +199,7 @@ class RoFileDescriptor {
   }
 
   bool pread_exact(void* dst, size_t len, uint64_t offset) const noexcept {
-#if !defined(_WIN32)
-    if (fd_ < 0) return false;
-    if (len == 0U) return true;
-    if (dst == nullptr) return false;
-
-    constexpr uint64_t kMaxOff =
-        static_cast<uint64_t>(std::numeric_limits<off_t>::max());
-    const uint64_t len64 = static_cast<uint64_t>(len);
-    if (offset > kMaxOff || len64 > kMaxOff - offset) return false;
-
-    auto* out = static_cast<unsigned char*>(dst);
-    size_t done = 0U;
-    constexpr size_t kMaxPreadChunk = 0x7ffff000U;
-    while (done < len) {
-      const off_t cur_off =
-          static_cast<off_t>(offset + static_cast<uint64_t>(done));
-      const size_t chunk = (len - done > kMaxPreadChunk) ? kMaxPreadChunk : (len - done);
-      const ssize_t n = ::pread(fd_, out + done, chunk, cur_off);
-      if (n > 0) {
-        done += static_cast<size_t>(n);
-        continue;
-      }
-      if (n < 0 && errno == EINTR) continue;
-      return false;
-    }
-    return true;
-#else
-    (void)dst;
-    (void)len;
-    (void)offset;
-    return false;
-#endif
+    return pread_exact_fd(fd_, dst, len, offset);
   }
 
  private:

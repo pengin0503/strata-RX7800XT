@@ -440,15 +440,22 @@ inline void moe_down_vec4_scatter_w3_host(
                 float    reg_w[CN]{};
                 for (int j = 0; j < chunk; ++j) {
                     const int slot = tok_slots[base_slot + k0 + j];
+                    if (slot < 0) continue;
                     const float* src = expert_out + static_cast<std::size_t>(slot) * static_cast<std::size_t>(n_embd) + static_cast<std::size_t>(v) * 4u;
                     reg_w[j] = tok_weights[base_slot + k0 + j];
                     reg_v[j] = Float4W3{src[0], src[1], src[2], src[3]};
                 }
                 for (int j = 0; j < chunk; ++j) {
-                    acc.x += reg_w[j] * reg_v[j].x;
-                    acc.y += reg_w[j] * reg_v[j].y;
-                    acc.z += reg_w[j] * reg_v[j].z;
-                    acc.w += reg_w[j] * reg_v[j].w;
+                    // Force the same two rounding points as the scalar oracle.
+                    // This is a host-only correctness fixture, not the GPU hot path.
+                    const volatile float px = reg_w[j] * reg_v[j].x;
+                    const volatile float py = reg_w[j] * reg_v[j].y;
+                    const volatile float pz = reg_w[j] * reg_v[j].z;
+                    const volatile float pw = reg_w[j] * reg_v[j].w;
+                    acc.x += px;
+                    acc.y += py;
+                    acc.z += pz;
+                    acc.w += pw;
                 }
             }
             float* dst = out_row + static_cast<std::size_t>(v) * 4u;
@@ -470,7 +477,8 @@ inline bool moe_down_vec4_scatter_w3_host_dispatch(
     int top_k,
     int n_embd,
     int cn) noexcept {
-    if (n_tokens <= 0 || top_k <= 0 || n_embd <= 0 || (n_embd & 3) != 0) return false;
+    if (!expert_out || !tok_slots || !tok_weights || !token_out ||
+        n_tokens <= 0 || top_k <= 0 || n_embd <= 0 || (n_embd & 3) != 0) return false;
     switch (cn) {
         case 1: moe_down_vec4_scatter_w3_host<1>(expert_out, tok_slots, tok_weights, token_out, n_tokens, top_k, n_embd); return true;
         case 2: moe_down_vec4_scatter_w3_host<2>(expert_out, tok_slots, tok_weights, token_out, n_tokens, top_k, n_embd); return true;
@@ -498,8 +506,10 @@ inline void moe_down_scalar_scatter_ref_host(
             float acc = 0.0f;
             for (int k = 0; k < top_k; ++k) {
                 const int slot = tok_slots[base_slot + k];
+                if (slot < 0) { acc += 0.0f; continue; }
                 const float w = tok_weights[base_slot + k];
-                acc += w * expert_out[static_cast<std::size_t>(slot) * static_cast<std::size_t>(n_embd) + static_cast<std::size_t>(i)];
+                const volatile float product = w * expert_out[static_cast<std::size_t>(slot) * static_cast<std::size_t>(n_embd) + static_cast<std::size_t>(i)];
+                acc += product;
             }
             out_row[i] = acc;
         }

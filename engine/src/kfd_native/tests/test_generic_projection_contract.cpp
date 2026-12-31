@@ -1,5 +1,6 @@
 // No GPU/weights: compare actual command geometry against the historical five kernel ABIs.
 #include "strata/common/gfx1101_projection.hpp"
+#include "kfd_prefill_receipt.hpp"
 #include "strata/gfx1101/rdna_fast_mmvq_rows.hpp"
 #include <cassert>
 #include <climits>
@@ -124,7 +125,28 @@ static void test_external_mmvq_rows() {
         assert(!rdna_fast_trial_rows1(true,false,type,cols));
     }
 }
+static void test_completed_projection_receipt() {
+ using Receipt=strata::kfd::PrefillSelectionReceipt;
+ Receipt r;
+ r.record(0x1000,16,32,true); r.record(0x1000,64,96,true);
+ r.record(0x2000,16,32,false);
+ assert(r.count().eligible==0); // construction proves no execution
+ r.complete(0x1000,48,{}); // KV prefix excludes final projection
+ const Receipt::Range omitted[]{ {16,32} };
+ r.complete(0x1000,128,omitted); // actual omitted packet span
+ r.complete(0x1000,128,omitted); // repeated replay uses same shape
+ r.complete(0x2000,32,{}); // baseline route
+ assert(r.valid() && r.count().selected==3 && r.count().eligible==4);
+ const Receipt::Range partial[]{ {24,40} };
+ r.complete(0x1000,128,partial);
+ assert(!r.valid() && r.count().eligible==4);
+ Receipt cut;
+ cut.record(0x1000,16,32,true); cut.complete(0x1000,24,{});
+ assert(!cut.valid());
+}
+
 int main() {
+ test_completed_projection_receipt();
  test_external_mmvq_rows();
  test_rdna_cu_tail();
  test_wmma();

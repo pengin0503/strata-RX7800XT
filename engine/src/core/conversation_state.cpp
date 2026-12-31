@@ -1,4 +1,6 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/checkpoint_dma_ring.hpp"
+#include "strata/core/device_error_exit.hpp"
 #include "strata/platform/host_helpers.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
@@ -93,12 +95,15 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
     if (ss.max_cells < 0 || tokens > (uint64_t) ss.max_cells || (z.gdn && !ss.gdn_state) ||
         (owned_qsa(ss) && !ss.qsa_states)) return fail(error, "invalid session running-state targets");
     const auto block = strata::kernels::qsa_real_shapes().idx_block;
-    if (owned_qsa(ss) && block <= 0) return fail(error, "invalid indexer block size");
+    const bool index = g.has_indexer();
+    if (index && owned_qsa(ss) && block <= 0) return fail(error, "invalid indexer block size");
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
+        if (st.max_cells < 0 || tokens > (uint64_t) st.max_cells)
+            return fail(error, "invalid attention running-state target");
+        if (!index) continue;
         size_t pooled_bytes = 0;
         if (!st.idx_tail || !st.idx_dead || !st.idx_block_pos || !st.idx_pooled ||
-            st.max_cells < 0 || tokens > (uint64_t) st.max_cells ||
             (tokens && tokens / (uint64_t) block >= (uint64_t) (std::max<int64_t>)(0, st.idx_pooled_rows)) ||
             !product(pooled_bytes, {tokens / (uint64_t) block + 1, (uint64_t) g.idx_key_dim, sizeof(float)}))
             return fail(error, "invalid indexer running-state target");
@@ -184,21 +189,37 @@ void join_snapshot_transfers(const SavedConversation& image) {
 bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z, std::string& error) {
     z = {};
     const auto key = geometry_key(g);
-    for (size_t i = 0; i < key.size(); ++i)
-        if (key[i] < 0 || (i != 1 && key[i] == 0)) return fail(error, "invalid model geometry");
+    for (int64_t dim : key)
+        if (dim < 0) return fail(error, "invalid model geometry");
+    if (g.n_embd <= 0 || g.qsa_interval <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 ||
+        (g.idx_q_heads == 0) != (g.idx_key_dim == 0) || (g.hc == 0) != (g.hc_lr == 0) ||
+        (g.n_expert > 0 && g.n_ff <= 0))
+        return fail(error, "invalid model geometry");
     if (g.n_gdn_layers() < 0 || g.n_qsa_layers() < 0) return fail(error, "invalid model geometry");
-    const auto idx_block = strata::kernels::qsa_real_shapes().idx_block;
-    if (idx_block < 1) return fail(error, "invalid indexer block size");
-    size_t recurrence = 0, convolution = 0;
-    if (!product(recurrence, {(uint64_t) g.ssm_state_size, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size}) ||
-        !product(convolution, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1)}) ||
-        !add(recurrence, convolution) ||
-        !product(z.gdn, {(uint64_t) g.n_gdn_layers(), recurrence, sizeof(float)}) ||
-        !product(z.ple, {strata::kernels::NG_HIST, strata::kernels::NG_HC_DIM, sizeof(float)}) ||
-        !product(z.tail, {(uint64_t) (idx_block - 1), (uint64_t) g.idx_key_dim, sizeof(float)}) ||
-        !product(z.dead, {(uint64_t) g.idx_key_dim, sizeof(float)}))
-        return fail(error, "running-state byte count overflow");
-    z.block_pos = sizeof(int32_t);
+    // Dense attention and non-indexed GQA families have no sparse indexer,
+    // and pure-attention families have no recurrent state. Do not require
+    // absent feature dimensions or invent their checkpoint bytes.
+    if (g.n_gdn_layers() > 0) {
+        if (g.ssm_state_size <= 0 || g.ssm_k_heads <= 0 || g.ssm_v_heads <= 0 ||
+            g.ssm_d_conv <= 0 || g.ssm_conv_channels <= 0 || g.ssm_value_dim <= 0)
+            return fail(error, "invalid recurrent model geometry");
+        size_t recurrence = 0, convolution = 0;
+        if (!product(recurrence, {(uint64_t) g.ssm_state_size, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size}) ||
+            !product(convolution, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1)}) ||
+            !add(recurrence, convolution) ||
+            !product(z.gdn, {(uint64_t) g.n_gdn_layers(), recurrence, sizeof(float)}))
+            return fail(error, "running-state byte count overflow");
+    }
+    if (!product(z.ple, {strata::kernels::NG_HIST, strata::kernels::NG_HC_DIM, sizeof(float)}))
+        return fail(error, "PLE byte count overflow");
+    if (g.has_indexer()) {
+        const auto idx_block = strata::kernels::qsa_real_shapes().idx_block;
+        if (idx_block < 1) return fail(error, "invalid indexer block size");
+        if (!product(z.tail, {(uint64_t) (idx_block - 1), (uint64_t) g.idx_key_dim, sizeof(float)}) ||
+            !product(z.dead, {(uint64_t) g.idx_key_dim, sizeof(float)}))
+            return fail(error, "running-state byte count overflow");
+        z.block_pos = sizeof(int32_t);
+    }
     size_t total = 0;
     if (!product(total, {(uint64_t) g.n_qsa_layers(), z.tail}) ||
         !product(total, {(uint64_t) g.n_qsa_layers(), z.dead}) ||
@@ -234,6 +255,7 @@ struct CkptAsync {
     void* stage = nullptr;
     void* host = nullptr;   // pinned: the DMA lands here, then a plain memcpy (no driver staging beside the decode)
     cudaStream_t stream = nullptr;
+    cudaEvent_t done[2] = {nullptr, nullptr};
     size_t cap = 0;
     int dev = -1;
 };
@@ -334,7 +356,7 @@ int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const C
     // the pieces in the vectors' order, queued on the private stream (in order), then the one copy to the host
     uint8_t* s = (uint8_t*) a.stage;
     if (!gcopy(s, ss.ple_hist, ple)) return -1;
-    for (size_t j = 0; j < layers; ++j) {
+    for (size_t j = 0; z.block_pos && j < layers; ++j) {
         const auto& st = owned(ss, j);
         if (!gcopy(s + ple + j * z.tail, st.idx_tail, z.tail) ||
             !gcopy(s + ple + tails + j * z.dead, st.idx_dead, z.dead) ||
@@ -352,8 +374,15 @@ int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const C
 // the copy in flight (all of them: only == nullptr; else only the one writing `only`) has landed; the caller holds a.mu
 void join_locked(CkptAsync& a, const void* only) {
     if (a.pending.valid() && (only == nullptr || only == a.dst)) {
-        const cudaError_t e = a.pending.get();
-        if (e != cudaSuccess) std::fprintf(stderr, "strata: STRATA_CKPT_ASYNC: a checkpoint copy failed (%s)\n", cudaGetErrorString(e));
+        // Every existing caller of join assumes that c.gdn is complete.
+        // There is no recoverable error channel on this void API. A partial
+        // recurrent state must never become a restored or disk-saved prefix.
+        cudaError_t e = cudaSuccess;
+        try { e = a.pending.get(); }
+        catch (...) { exit_device_error("STRATA_CKPT_ASYNC", "background checkpoint copy threw"); }
+        if (e != cudaSuccess)
+            exit_device_error("STRATA_CKPT_ASYNC checkpoint copy", cudaGetErrorString(e));
+        a.dst = nullptr;
     }
 }
 }  // namespace
@@ -373,14 +402,15 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
                      bool& staged) {
     staged = false;
     const bool atr = park_trace_on();
-    const auto j0 = std::chrono::steady_clock::now();
+    const auto tick = [atr] { return atr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
+    const auto j0 = tick();
     conversation_checkpoint_join(nullptr);   // (the staging buffer is reused)
     if (atr) std::fprintf(stderr, "strata parktrace: save join %.2f ms\n", elapsed_ms(j0, std::chrono::steady_clock::now()));
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     const size_t layers = owned_qsa(ss);
     const bool ready = c.gdn.size() == z.gdn;   // (a pooled checkpoint's pages are in; a fresh vector faults them all)
-    const auto r0 = std::chrono::steady_clock::now();
+    const auto r0 = tick();
     const long rf0 = atr ? conversation_trace::thread_minflt() : 0;
     c.dev_tag = 0;   // clear any stale VRAM slot tag from recycled checkpoint storage before save
     const size_t ple_bytes = ss.ple_hist ? z.ple : 0;
@@ -412,21 +442,34 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             const int cur = dev;
             (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host);
             if (a.stream) (void) cudaStreamDestroy(a.stream);
+            for (auto& event : a.done) {
+                if (event) (void) cudaEventDestroy(event);
+                event = nullptr;
+            }
             (void) cudaSetDevice(cur);
             a.stage = a.host = nullptr; a.stream = nullptr; a.cap = 0;
         }
         if (have_dev && a.stage == nullptr) {
-            if (cudaMalloc(&a.stage, c.gdn.size()) == cudaSuccess && cudaMallocHost(&a.host, c.gdn.size()) == cudaSuccess &&
-                cudaStreamCreateWithFlags(&a.stream, cudaStreamNonBlocking) == cudaSuccess) { a.cap = c.gdn.size(); a.dev = dev; }
-            else {
+            constexpr unsigned event_flags = cudaEventDisableTiming | cudaEventBlockingSync;
+            if (cudaMalloc(&a.stage, c.gdn.size()) == cudaSuccess &&
+                cudaMallocHost(&a.host, checkpoint_dma_pinned_bytes(c.gdn.size())) == cudaSuccess &&
+                cudaStreamCreateWithFlags(&a.stream, cudaStreamNonBlocking) == cudaSuccess &&
+                cudaEventCreateWithFlags(&a.done[0], event_flags) == cudaSuccess &&
+                cudaEventCreateWithFlags(&a.done[1], event_flags) == cudaSuccess) {
+                a.cap = c.gdn.size(); a.dev = dev;
+            } else {
                 if (a.stage) (void) cudaFree(a.stage);
                 if (a.host) (void) cudaFreeHost(a.host);
                 if (a.stream) (void) cudaStreamDestroy(a.stream);
+                for (auto& event : a.done) {
+                    if (event) (void) cudaEventDestroy(event);
+                    event = nullptr;
+                }
                 a.stage = a.host = nullptr; a.stream = nullptr; a.cap = 0;
             }
         }
         (void) cudaGetLastError();
-        const auto q0 = std::chrono::steady_clock::now();
+        const auto q0 = tick();
         VramSlot* slot = (have_dev && vram_slots_n() > 0) ? vram_slot_for(c.gdn.size(), dev) : nullptr;
         if (slot != nullptr) slot->tag = 0;   // (being rewritten)
         void* dsrc = slot != nullptr ? slot->p : a.stage;
@@ -434,7 +477,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
         // (a VRAM slot without the pinned buffer and stream - their allocation failed - has nowhere to copy to: plain copy)
         if (have_dev && dsrc != nullptr && a.host != nullptr && a.stream != nullptr &&
             copy(dsrc, ss.gdn_state, c.gdn.size(), error)) {   // device to device: fast
-            const auto q1 = std::chrono::steady_clock::now();
+            const auto q1 = tick();
             if (slot != nullptr) {
                 VramSlots& v = vram_slots();
                 slot->tag = c.dev_tag = ++v.next_tag;
@@ -451,35 +494,23 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             // the decode's own small reads would otherwise wait for the whole 100+ MB at the link's ~1.6 GB/s
             try {
                 a.dst = dst;
-                a.pending = std::async(std::launch::async, [dst, host, stage, n, st, dev] {
+                const std::array<cudaEvent_t, 2> done{a.done[0], a.done[1]};
+                a.pending = std::async(std::launch::async, [dst, host, stage, n, st, dev, done] {
                     conversation_detail::background_thread_placement();
-                    cudaEvent_t done[2] = {nullptr, nullptr};
                     cudaError_t e = cudaSetDevice(dev);
                     ckpt_test_point(2);
-                    if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming | cudaEventBlockingSync);
-                    if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming | cudaEventBlockingSync);
-                    constexpr size_t PIECE = (size_t) 4 << 20;
-                    // Double-buffer 4 MiB D2H DMA pieces so PCIe transfer overlaps with host DDR5 memcpy.
-                    size_t pend_o[2] = {0, 0}, pend_k[2] = {0, 0};
-                    int slot_idx = 0;
-                    auto land = [&](int s) {
-                        if (pend_k[s] == 0 || e != cudaSuccess) return;
-                        e = cudaEventSynchronize(done[s]);
-                        if (e == cudaSuccess) std::memcpy(dst + pend_o[s], (const uint8_t*) host + pend_o[s], pend_k[s]);
-                        pend_k[s] = 0;
-                    };
-                    for (size_t o = 0; e == cudaSuccess && o < n; o += PIECE) {
-                        const size_t k = (std::min)(PIECE, n - o);
-                        land(slot_idx);
-                        if (e == cudaSuccess) e = cudaMemcpyAsync((uint8_t*) host + o, stage + o, k, cudaMemcpyDeviceToHost, st);
-                        if (e == cudaSuccess) e = cudaEventRecord(done[slot_idx], st);
-                        if (e == cudaSuccess) { pend_o[slot_idx] = o; pend_k[slot_idx] = k; }
-                        slot_idx ^= 1;
-                    }
-                    land(slot_idx);
-                    land(slot_idx ^ 1);
-                    if (e != cudaSuccess) (void) cudaStreamSynchronize(st);
-                    for (cudaEvent_t d : done) if (d) (void) cudaEventDestroy(d);
+                    if (e != cudaSuccess) return e;
+                    const bool ok = checkpoint_dma_ring_fill(dst, static_cast<uint8_t*>(host), n,
+                        [&](size_t slot, uint8_t* bounce, size_t off, size_t bytes) {
+                            e = cudaMemcpyAsync(bounce, stage + off, bytes, cudaMemcpyDeviceToHost, st);
+                            if (e == cudaSuccess) e = cudaEventRecord(done[slot], st);
+                            return e == cudaSuccess;
+                        },
+                        [&](size_t slot) {
+                            e = cudaEventSynchronize(done[slot]);
+                            return e == cudaSuccess;
+                        });
+                    if (!ok) (void) cudaStreamSynchronize(st);
                     return e;
                 });
                 staged = true;
@@ -494,7 +525,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
         error.clear();
         if (!copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
     }
-    const auto s0 = std::chrono::steady_clock::now();
+    const auto s0 = tick();
     const bool ok = [&] {
         if (ple_bytes == 0 && tail_bytes == 0 && dead_bytes == 0 && bpos_bytes == 0) return true;
         // STRATA_CKPT_GATHER=1: the small vectors through one device gather and one copy (else one copy each)
@@ -510,7 +541,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             return copy(dst, src, bytes, error, true);
         };
         if (!scopy(c.ple.data(), ss.ple_hist, c.ple.size())) return false;
-        for (size_t j = 0; j < layers; ++j) {
+        for (size_t j = 0; z.block_pos && j < layers; ++j) {
             const auto& st = owned(ss, j);
             if (!scopy(c.tails.data() + j * z.tail, st.idx_tail, z.tail) ||
                 !scopy(c.dead.data() + j * z.dead, st.idx_dead, z.dead) ||
@@ -574,8 +605,8 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         if (!qcopy(ss.gdn_state, c.gdn.data(), c.gdn.size())) return false;
     }
     if (!qcopy(ss.ple_hist, c.ple.data(), c.ple.size())) return false;
-    const size_t pooled_row = c.ids.empty() ? 0 : c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-    for (size_t j = 0; j < owned_qsa(ss); ++j) {
+    const size_t pooled_row = !z.block_pos || c.ids.empty() ? 0 : c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+    for (size_t j = 0; z.block_pos && j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
         if (!qcopy(st.idx_tail, c.tails.data() + j * z.tail, z.tail) ||
             !qcopy(st.idx_dead, c.dead.data() + j * z.dead, z.dead) ||
@@ -599,7 +630,8 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     if (!checkpoint_targets(from, g, ids.size(), zf, error) || !checkpoint_targets(to, g, ids.size(), zt, error))
         return false;
     if (zf.gdn != zt.gdn || zf.tail != zt.tail || zf.dead != zt.dead || zf.block_pos != zt.block_pos ||
-        owned_qsa(from) != owned_qsa(to) || (from.ple_hist != nullptr) != (to.ple_hist != nullptr))
+        owned_qsa(from) != owned_qsa(to) || from.qsa_ord0 != to.qsa_ord0 ||
+        from.layer_lo != to.layer_lo || from.layer_hi != to.layer_hi || (from.ple_hist != nullptr) != (to.ple_hist != nullptr))
         return fail(error, "direct copy between differently carved sessions");
     if (&from == &to) {
         set_ple_prev_from_ids(to, ids);
@@ -613,8 +645,8 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     };
     if (!acopy(to.gdn_state, from.gdn_state, zf.gdn) ||
         !acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;
-    const size_t pooled_row = ids.empty() ? 0 : ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-    for (size_t j = 0; j < owned_qsa(from); ++j) {
+    const size_t pooled_row = !zf.block_pos || ids.empty() ? 0 : ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+    for (size_t j = 0; zf.block_pos && j < owned_qsa(from); ++j) {
         const auto& a = owned(from, j);
         const auto& b = owned(to, j);
         if (!acopy(b.idx_tail, a.idx_tail, zf.tail) || !acopy(b.idx_dead, a.idx_dead, zf.dead) ||

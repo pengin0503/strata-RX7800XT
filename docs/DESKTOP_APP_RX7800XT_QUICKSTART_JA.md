@@ -62,6 +62,8 @@ bash tools/INSTALL-DESKTOP-LAUNCHER-LINUX.sh --uninstall
 | Muse Glimmer 1.5 Q4_K_M | 長文用 256K、GPU 自動、DFlash-2 | RX 7800 XT ＋ RTX 3060、KV FP16 |
 | Heretic IQ3_XXS trunk40 | Strata Swift、32K、Agent Q4 / Q8 / オフ | RX 7800 XT 単体、別ファイルの PLE Q8_0 |
 
+まだ専用エンジンが対応していない新しい GGUF は、対応済みの `llama-server` を使う汎用起動経路を選べます。RX 7800 XT 単体または RTX 3060 との層分割を指定し、全層の GPU 配置を確認できた場合にチャットへ接続します。外部エンジンの速度はモデル・ビルドによって異なります。[準備と確認手順](GENERIC_GGUF_DESKTOP_TARGET.md)
+
 読み込み中はモデル名、現在の処理、経過秒数が表示されます。画面を開き直しても「キャンセル」で中止できます。モデルを切り替えると、前のモデルの停止と VRAM 解放を待ってから新しいモデルを読み込みます。停止済みのモデルはキャンセルしても自動復帰しません。
 
 - **モデルが起動しない場合**は、表示された原因に応じて設定を変更し、「再試行」を押します。「詳細を表示」でエンジンのログを確認できます。

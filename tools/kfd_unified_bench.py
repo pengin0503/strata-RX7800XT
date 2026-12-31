@@ -42,7 +42,7 @@ sys.path.insert(0, str(REPO_ROOT / "tools"))
 from artifact_fingerprint import DEFAULT_CACHE, fingerprint
 import kfd_placement_screen as placement
 import kfd_flag_screen as flag_screen
-from kfd_quick_search import screen_cases
+from kfd_quick_search import screen_cases, long_cases
 
 try:
     from rx7800xt_glimmer_i8_quality_gate import NEEDLE_CASES  # noqa: E402
@@ -1443,6 +1443,8 @@ def main() -> int:
     ap.add_argument("--fail-fast", action="store_true", help="Stop single-load benchmark on failed flushed case or VRAM/swap observation")
     ap.add_argument("--screen", action="store_true", help="Short placement screen: two fixed and two chat extremes plus all Needle cases; never qualification")
     ap.add_argument("--include-wrap", action="store_true")
+    ap.add_argument("--long-prompt-file", action="append", type=pathlib.Path, default=[])
+    ap.add_argument("--long-max-new", type=int, default=129)
     ap.add_argument("--max-vram-mib", type=int, default=15872,
                     help="upper bound in MiB for KFD and peak VRAM, also limited by display and environment")
     ap.add_argument("--baseline-json", type=pathlib.Path, default=None,
@@ -1458,6 +1460,8 @@ def main() -> int:
         ap.error("--screen requires single-load fixed allocation and no separate quality/serve test")
     if args.require_flag_speed and (not args.compare_ab or args.require_matched_speed or args.observe_flag):
         ap.error("--require-flag-speed needs --compare-ab and is separate from placement comparison/observation")
+    if args.observe_flag==flag_screen.PF_TAIL and args.variant in ("prefill1","prefill16","prefill32","prefill64"):
+        ap.error("PF CU tail screening requires a >=128-row prefill variant")
     if args.observe_flag and args.observe_flag not in flag_screen.OBSERVABLE_FLAGS:
         ap.error("this flag has no runtime execution receipt yet; no board time taken")
     if args.observe_flag and (args.compare_ab or args.isolated or args.serve_bench or args.probe_dir):
@@ -1534,9 +1538,12 @@ def main() -> int:
     env = os.environ.copy()
     env["STRATA_HIP_SAFE_CAP_MIB"] = env["STRATA_VRAM_CAP_MIB"] = str(args.max_vram_mib)
     env.pop("STRATA_BENCH_FLAG_RECEIPT",None)
+    env.pop("STRATA_CUDA_SM86_RECEIPTS",None)
     flag_trial=None
     if args.observe_flag:
         env["STRATA_BENCH_FLAG_RECEIPT"]=args.observe_flag
+        if args.observe_flag in flag_screen.COUNTER_FLAGS:
+            env["STRATA_CUDA_SM86_RECEIPTS"]="1"
         try:
             flag_trial=flag_screen.request_info(args.observe_flag,env)
         except ValueError as exc:
@@ -1570,6 +1577,13 @@ def main() -> int:
         "needle": [{"id": nid, "prompt": prm, "chat": True, "max_tokens": 64} for nid, prm, _ in needle_specs],
         "wrap": [{"id": WRAP_ID, "prompt": WRAP_PROMPT, "chat": True, "max_tokens": 32}] if args.include_wrap else [],
     }
+    try:
+        extra_long=long_cases(args.long_prompt_file,args.long_max_new)
+        if extra_long and args.long_max_new>args.ctx:
+            raise ValueError("long generation limit must fit context")
+    except (OSError,ValueError) as exc:
+        ap.error(str(exc))
+    case_suites["fixed"].extend(extra_long)
     if args.screen:
         case_suites = screen_cases(case_suites)
     batch_items = [case for suite in RUN_SUITES for case in case_suites[suite]]
@@ -1678,7 +1692,7 @@ def main() -> int:
             ]
             early = ({"guard": BatchEarlyGuard(out_jsonl,batch_items,expect_by_id,baseline_hashes),
                       "max_vram_mib":args.max_vram_mib} if args.fail_fast else {})
-            stdout, _, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv, **early)
+            stdout, stderr, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv, **early)
             load_repack_ib_s["batch"] = parse_load_repack_ib_s(stdout)
             if sample_nv:
                 gpu2_plans["batch"] = parse_gpu2_plan(stdout)
@@ -1689,7 +1703,7 @@ def main() -> int:
                 expect_substr_by_id=expect_by_id,
             )
             if flag_trial is not None:
-                receipt=flag_screen.observe(args.observe_flag,flag_trial["requested"],stdout,all_parsed)
+                receipt=flag_screen.observe(args.observe_flag,flag_trial["requested"],stdout+"\n"+stderr,all_parsed)
                 flag_trial["observed_processes"]={"batch":receipt} if receipt is not None else {}
             # The native engine emits its first token from prefill; decode_tok is
             # gen_ids.size() - 1 in both JSONL and isolated mode. Do not change

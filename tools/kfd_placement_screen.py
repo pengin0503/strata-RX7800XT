@@ -114,6 +114,7 @@ def evaluate(base, cand, *, complete_timings, compare_case_hashes, aggregate_rat
                 return [(r["id"],r["prefill_tok"],r["decode_tok"]) for r in rep.get(suite,[])]
             need(signature(base)==signature(cand), f"{suite}: order or actual token counts differ")
         rates={}
+        long_rates={}
         if not reasons:
             for suite in ("fixed","chat"):
                 a=aggregate_rates(base[suite]); b=aggregate_rates(cand[suite])
@@ -124,10 +125,26 @@ def evaluate(base, cand, *, complete_timings, compare_case_hashes, aggregate_rat
                     if _positive(a[k]) and _positive(b[k]):
                         rates[suite][stage]=dict(baseline_tok_s=a[k],candidate_tok_s=b[k],
                                                  candidate_over_baseline=b[k]/a[k])
+            # Don't allow a long prompt to hide a regression on the original
+            # short fixed cases, or vice versa. Use raw time/token observations.
+            aa=[r for r in base["fixed"] if r["id"].startswith("long_")]
+            bb=[r for r in cand["fixed"] if r["id"].startswith("long_")]
+            if aa:
+                groups=[("short_fixed",[r for r in base["fixed"] if not r["id"].startswith("long_")],
+                         [r for r in cand["fixed"] if not r["id"].startswith("long_")],rates)]
+                groups.extend((a["id"],[a],[b],long_rates) for a,b in zip(aa,bb))
+                for label, ar, br, dest in groups:
+                    a,b=aggregate_rates(ar),aggregate_rates(br)
+                    dest[label]={}
+                    for stage in ("prefill","decode"):
+                        k=stage+"_summed_tok_s"
+                        need(_positive(a[k]) and _positive(b[k]),f"{label}: no positive {stage} rate")
+                        if _positive(a[k]) and _positive(b[k]):
+                            dest[label][stage]=dict(baseline_tok_s=a[k],candidate_tok_s=b[k],candidate_over_baseline=b[k]/a[k])
     except (TypeError,ValueError,KeyError,AttributeError,OverflowError):
         reasons.append("malformed or incomplete report")
     return dict(comparable=not reasons, reasons=reasons, rates=None if reasons else rates,
-                release_gate_eligible=False)
+                long_case_rates=None if reasons else long_rates,release_gate_eligible=False)
 
 
 def _positive(n):

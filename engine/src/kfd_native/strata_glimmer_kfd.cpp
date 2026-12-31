@@ -1,10 +1,12 @@
 #include "strata/common/gfx1101_projection.hpp"
 #include "kfd_driver.hpp"
 #include "kfd_model_contract.hpp"
+#include "kfd_rope_phase.hpp"
 #include "kfd_tree.hpp"
 #include "kfd_reasoning_guard.hpp"
 #include "kfd_shared_row_attn.hpp"
 #include "kfd_pf64_prefill.hpp"
+#include "kfd_prefill_receipt.hpp"
 #include "kfd_global_kv_2bit.hpp"
 #include "kfd_single_shot_fp16_budget.hpp"
 #include "kfd_df2_speculative.hpp"
@@ -13,6 +15,7 @@
 #include "vram_allocator.hpp"
 #include "kfd_sdma_pipeline.hpp"
 #include "kfd_hetero_2gpu.hpp"
+#include "hetero_lm_partition.hpp"
 #include "ampere_ffn_experiments.hpp"
 #include "kfd_hetero_codec_kv_estimate.hpp"
 #include "kfd_http_server.hpp"
@@ -34,6 +37,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
@@ -992,8 +996,15 @@ int main(int argc, char** argv) {
     const bool f32_half_i8_requested=f32_half_i8_flag&&std::strcmp(f32_half_i8_flag,"1")==0;
     const char* silu_half_i8_flag=std::getenv("STRATA_KFD_SILU_HALF_I8");
     const bool silu_half_i8_requested=silu_half_i8_flag&&std::strcmp(silu_half_i8_flag,"1")==0;
+    const char* rope_phase_flag=std::getenv("STRATA_KFD_ROPE_PHASE");
+    const bool rope_phase_requested=rope_phase_flag&&std::strcmp(rope_phase_flag,"1")==0;
+    const char* qk_cache_only_flag=std::getenv("STRATA_KFD_QKNORM_CACHE_ONLY");
+    const bool qk_cache_only_requested=qk_cache_only_flag&&std::strcmp(qk_cache_only_flag,"1")==0;
+    const char* prefix_kv_only_flag=std::getenv("STRATA_KFD_PREFIX_KV_ONLY");
+    const bool prefix_kv_only_requested=prefix_kv_only_flag&&std::strcmp(prefix_kv_only_flag,"1")==0;
     bool has_native_norm=false;
-    if(half_only_norm_requested||entry_norm_requested||f32_half_i8_requested||silu_half_i8_requested) {
+    if(half_only_norm_requested||entry_norm_requested||f32_half_i8_requested||silu_half_i8_requested||
+       rope_phase_requested||qk_cache_only_requested||prefix_kv_only_requested) {
         const auto n_norm=reg.load_file(drv,hsaco_dir+"/glimmer_native_norm_gfx1101.gfx1101.hsaco");
         has_native_norm=static_cast<bool>(n_norm);
     }
@@ -1117,6 +1128,25 @@ int main(int argc, char** argv) {
     const bool f32_half_i8_ready=valid_half_only_norm(k_f32_half_i8,sizeof(F32HalfI8Args));
     const auto* k_silu_half_i8=silu_half_i8_requested&&has_native_norm?reg.find("glimmer_silu_half_round_i8_kernel"):nullptr;
     const bool silu_half_i8_ready=valid_half_only_norm(k_silu_half_i8,sizeof(SiluHalfI8Args));
+    const auto* k_rope_phase_build=rope_phase_requested&&has_native_norm?
+        reg.find("glimmer_rope_phase_build_kernel"):nullptr;
+    const auto* k_qk_shared_phase=rope_phase_requested&&has_native_norm?
+        reg.find("glimmer_qknorm_rope_shared_phase_kernel"):nullptr;
+    const bool rope_phase_ready=valid_half_only_norm(k_rope_phase_build,sizeof(RopePhaseBuildArgs))&&
+        valid_half_only_norm(k_qk_shared_phase,sizeof(QkNormRopeSharedPhaseArgs));
+    const auto* k_qk_cache_only=qk_cache_only_requested&&has_native_norm?
+        reg.find("glimmer_qknorm_cache_only_kernel"):nullptr;
+    const auto* k_qk_cache_only_phase=qk_cache_only_requested&&has_native_norm?
+        reg.find("glimmer_qknorm_cache_only_phase_kernel"):nullptr;
+    const bool qk_cache_only_ready=valid_half_only_norm(k_qk_cache_only,sizeof(QkNormKvOnlyArgs));
+    const bool qk_cache_only_phase_ready=valid_half_only_norm(k_qk_cache_only_phase,sizeof(QkNormRopeSharedPhaseArgs));
+    const auto* k_qk_subset=prefix_kv_only_requested&&has_native_norm?
+        reg.find("glimmer_qknorm_cache_subset_kernel"):nullptr;
+    const auto* k_qk_phase_subset=prefix_kv_only_requested&&has_native_norm?
+        reg.find("glimmer_qknorm_phase_subset_kernel"):nullptr;
+    const bool qk_subset_ready=valid_half_only_norm(k_qk_subset,sizeof(QkNormSubsetArgs));
+    const bool qk_phase_subset_ready=valid_half_only_norm(k_qk_phase_subset,sizeof(QkNormPhaseSubsetArgs));
+
 
 
 
@@ -1523,6 +1553,7 @@ int main(int argc, char** argv) {
         nv_vram_total_bytes = nv_dev.total_vram_bytes;
         const bool compact_scratch = cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_COMPACT_SCRATCH"));
         const bool fuse_mixed_m1 = cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_FUSE_Q45_M1"));
+        const bool fuse_q6_gu=cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_FUSE_Q6_GU"));
         bool generic_gu = false;
         uint64_t sum_ffn_bytes = 0;
         uint64_t sum_non_ffn_bytes = tok_embd_buf->size;
@@ -1552,14 +1583,15 @@ int main(int argc, char** argv) {
             if (!account_ffn("ffn_gate.weight", I, H, &gate_type) ||
                 !account_ffn("ffn_up.weight", I, H, &up_type) ||
                 !account_ffn("ffn_down.weight", H, I)) return 1;
-            generic_gu |= cuda_ffn::ampere_needs_generic_gu(fuse_mixed_m1,1,gate_type,up_type);
+            generic_gu |= cuda_ffn::ampere_needs_generic_gu(fuse_mixed_m1,1,gate_type,up_type,fuse_q6_gu);
         }
         if (const auto* tv = wmap.find("output_norm.weight")) sum_non_ffn_bytes += tv->byte_size;
         // Pillar 2C: 65/35 Vocab-Parallel 202K Q6_K LM-Head split (reclaims 368.2 MiB on RX 7800 XT, KL = 0)
         const char* no_lm_split_env = std::getenv("STRATA_KFD_NO_LM_SPLIT");
         const bool force_no_lm_split = no_lm_split_env && no_lm_split_env[0] == '1';
+        const bool lm_stage_pipe=cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_LM_STAGE_PIPE"));
         const hetero::HeteroExecutionShape exec_shape{
-            static_cast<uint32_t>(H), static_cast<uint32_t>(L), hetero::kCudaFfnBatch, compact_scratch, generic_gu};
+            static_cast<uint32_t>(H), static_cast<uint32_t>(L), hetero::kCudaFfnBatch, compact_scratch, generic_gu,lm_stage_pipe};
         uint64_t nv_lm_host_bytes = 0;
         uint64_t nv_lm_reserve_bytes = 0ull;
         if (!force_no_lm_split && dump_logits_path.empty() &&
@@ -1581,8 +1613,8 @@ int main(int argc, char** argv) {
                 lm_split_on = true;
                 lm_v_amd = kVAmd;
                 lm_v_nv  = kVNv;
-                nv_lm_reserve_bytes = nv_lm_b + std::max<uint64_t>(32ull << 20,
-                    exec_shape.lm_device_extra_bytes(kVNv, lm_row_b));
+                nv_lm_reserve_bytes = hetero::HeteroExecutionShape::sat_add(nv_lm_b,std::max<uint64_t>(32ull << 20,
+                    exec_shape.lm_device_extra_bytes(kVNv, lm_row_b)));
                 nv_lm_host_bytes = exec_shape.lm_host_bytes(kVNv, lm_row_b);
                 // 70/30 exact split supersedes the 502 MiB 3-bit screen on RX 7800 XT.
                 disable_head_screen = true;
@@ -1620,14 +1652,50 @@ int main(int argc, char** argv) {
         // Keep the optional screen only if it fits at the same split, including explicit k.
         const uint64_t hs_reserve = (dflash2_on || bench_v16) ? (502ull << 20) : 0ull;
         const uint64_t est_scratch = 260ull << 20;
+        using Shape=hetero::HeteroExecutionShape;
+        const uint64_t amd_base=Shape::sat_add(Shape::sat_add(sum_non_ffn_bytes,est_swa_kv),
+            Shape::sat_add(est_glob_kv,Shape::sat_add(est_df2,est_scratch)));
         const auto plan_hs = hetero::compute_hetero_split_with_optional_head_screen(
-            I, gpu2_split_blocks, dflash2_on, sum_ffn_bytes,
-            sum_non_ffn_bytes + est_swa_kv + est_glob_kv + est_df2 + est_scratch,
+            I, gpu2_split_blocks, dflash2_on, sum_ffn_bytes,amd_base,
             hs_reserve, !disable_head_screen,
             amd_cap, nv_free_for_ffn, gpu2_fp16_d2h, exec_shape);
         hetero_plan = plan_hs.plan;
-        if (!plan_hs.use_head_screen) {
-            disable_head_screen = true;
+        if (!plan_hs.use_head_screen) disable_head_screen = true;
+        const auto relay_layout=hetero::HeteroGttLayout::compute(H,32,std::max<int32_t>(max_prefill_m,64));
+        const auto host_budget=probe_host_ram_budget();
+        const uint64_t host_base=Shape::sat_add(exec_shape.cuda_host_bytes(),relay_layout.total_bytes);
+        // Other vocab sizes reuse the Q6_K argmax primitive with exact physical
+        // capacities rather than inheriting the measured 202048-row split.
+        // Do not truncate a drafter's candidate vocabulary: the legacy
+        // 202048 path is untouched, other speculative routes are excluded.
+        if (!lm_split_on && !force_no_lm_split && !dflash2_on && V!=202048 &&
+            dump_logits_path.empty() && k_lm_red_pair && k_lm_red_pair->private_segment_fixed_size==0u &&
+            t_out_w && t_out_w->ggml_type==mckp::GgmlType::kQ6_K &&
+            cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_GENERIC_LM_SPLIT")) &&
+            hetero::valid_split_weight(t_out_w->dims,t_out_w->byte_size,static_cast<uint32_t>(t_out_w->ggml_type),V,H) &&
+            amd_base>=t_out_w->byte_size && host_budget.safe_pin_ceiling_bytes>=host_base) {
+            int32_t requested_amd=0;
+            bool valid_override=true;
+            if(const char* raw=std::getenv("STRATA_KFD_LM_V_AMD")) {
+                const std::string_view value(raw);
+                const auto parsed=std::from_chars(value.data(),value.data()+value.size(),requested_amd);
+                valid_override=parsed.ec==std::errc{} && parsed.ptr==value.data()+value.size() && requested_amd>=0;
+            }
+            if(valid_override) {
+                const uint64_t row=t_out_w->byte_size/static_cast<uint64_t>(V);
+                const auto lm=hetero::GenericLmPartition::compute(I,gpu2_split_blocks,requested_amd,
+                    sum_ffn_bytes,amd_base-t_out_w->byte_size,amd_cap,nv_dev.free_vram_bytes,
+                    host_budget.safe_pin_ceiling_bytes-host_base,V,row,gpu2_fp16_d2h,exec_shape,hetero_plan);
+                if(lm.ffn.enabled) {
+                    hetero_plan=lm.ffn;
+                    lm_split_on=true; lm_v_amd=lm.amd_rows; lm_v_nv=lm.nv_rows;
+                    nv_lm_reserve_bytes=lm.nv_reserve; nv_lm_host_bytes=lm.host_bytes;
+                    disable_head_screen=true;
+                    std::cout<<"[HETERO GENERIC LM] AMD="<<lm_v_amd<<" NV="<<lm_v_nv
+                             <<" predicted LM="<<lm.estimated_seconds*1000<<" ms (nominal bandwidth, not measured)"
+                             <<" CUDA resident+scratch="<<lm.nv_reserve<<" B\n";
+                }
+            }
         }
         if (kv_est.used_codec_bytes) {
             std::cout << "[PORT46] est_glob_kv=" << kv_est.bytes
@@ -1641,9 +1709,7 @@ int main(int argc, char** argv) {
             std::cerr << "[FAIL] Unable to compute valid heterogeneous 2-GPU split plan\n";
             return 1;
         }
-        const auto relay_layout = hetero::HeteroGttLayout::compute(H, 32, std::max<int32_t>(max_prefill_m, 64));
-        const uint64_t additional_pin = exec_shape.cuda_host_bytes() + nv_lm_host_bytes + relay_layout.total_bytes;
-        const auto host_budget = probe_host_ram_budget();
+        const uint64_t additional_pin=Shape::sat_add(host_base,nv_lm_host_bytes);
         // Existing system/cgroup pin policy; no pageable/SSD fallback when
         // these mandatory CUDA and KFD relay allocations cannot fit.
         if (additional_pin > host_budget.safe_pin_ceiling_bytes) {
@@ -2722,6 +2788,95 @@ int main(int argc, char** argv) {
         }
         return true;
     };
+    // Entry FP32 norm scratch has no live reader after the entry
+    // conversion barrier (and is unused for WMMA entry). Preserve that
+    // ownership until every local Q/K norm in the same static IB retires.
+    const auto make_rope_phase_plan=[&](uint32_t rows,bool linear_route) {
+        constexpr RopePhaseGeometry geometry{GlimmerConfig::kNumQHeads,
+            GlimmerConfig::kNumKvHeads,GlimmerConfig::kHeadDim,true,true,true};
+        return rope_phase_plan(rope_phase_requested,rope_phase_ready&&linear_route,geometry,
+            rows,d_norm->gpu_va,d_norm->size,pos_va_top);
+    };
+    const auto emit_rope_phase=[&](pm4::StaticIB& dst,RopePhasePlan plan,uint32_t& count) {
+        if(!HsacoRegistry::emit_kernel(dst,arena,drv,*k_rope_phase_build,
+            plan.rows,1u,1u,64u,1u,1u,RopePhaseBuildArgs{
+                pos_va_top,d_norm->gpu_va,static_cast<int32_t>(plan.rows),neg_log2_theta_div64}))return false;
+        ++count;
+        dst.emit_intra_chain_barrier();
+        return true;
+    };
+    const auto emit_qk_shared_phase=[&](pm4::StaticIB& dst,RopePhasePlan plan,
+            const LayerVram& lv,int32_t cap,uint32_t& count) {
+        if(cap<=0)return false;
+        if(!HsacoRegistry::emit_kernel(dst,arena,drv,*k_qk_shared_phase,
+            plan.heads,plan.rows,1u,64u,1u,1u,QkNormRopeSharedPhaseArgs{
+                d_q_va,d_k_va,d_v_va,lv.attn_q_norm,lv.attn_k_norm,lv.k_cache,lv.v_cache,
+                pos_va_top,d_norm->gpu_va,static_cast<int32_t>(plan.rows),
+                GlimmerConfig::kNumQHeads,GlimmerConfig::kNumKvHeads,cap,eps_pre}))return false;
+        ++count;
+        return true;
+    };
+    // Ordinary row/WMMA attention consumes the F32 Q and FP16 K/V
+    // caches, never the materialized normalized F32 K. Tree/verify,
+    // probes and legacy non-linear input contracts stay on old symbols.
+    const auto choose_qk_cache_only=[&](uint32_t rows,bool linear,bool shared) {
+        constexpr RopePhaseGeometry geometry{GlimmerConfig::kNumQHeads,
+            GlimmerConfig::kNumKvHeads,GlimmerConfig::kHeadDim,true,true,true};
+        return qk_cache_only_plan(qk_cache_only_requested,
+            linear&&(shared?qk_cache_only_phase_ready:qk_cache_only_ready),geometry,
+            rows,false,true);
+    };
+    const auto emit_qk_cache_only=[&](pm4::StaticIB& dst,QkCacheOnlyPlan plan,
+            const LayerVram& lv,int32_t cap,int32_t is_swa,bool shared,uint32_t& count) {
+        if(is_swa&&cap<=0)return false;
+        if(shared){
+            if(!HsacoRegistry::emit_kernel(dst,arena,drv,*k_qk_cache_only_phase,
+                plan.heads,plan.rows,1u,64u,1u,1u,QkNormRopeSharedPhaseArgs{
+                    d_q_va,d_k_va,d_v_va,lv.attn_q_norm,lv.attn_k_norm,lv.k_cache,lv.v_cache,
+                    pos_va_top,d_norm->gpu_va,static_cast<int32_t>(plan.rows),
+                    GlimmerConfig::kNumQHeads,GlimmerConfig::kNumKvHeads,cap,eps_pre}))return false;
+        }else{
+            if(!HsacoRegistry::emit_kernel(dst,arena,drv,*k_qk_cache_only,
+                plan.heads,plan.rows,1u,64u,1u,1u,QkNormKvOnlyArgs{
+                    d_q_va,d_k_va,d_v_va,lv.attn_q_norm,lv.attn_k_norm,lv.k_cache,lv.v_cache,
+                    pos_va_top,0ull,static_cast<int32_t>(plan.rows),GlimmerConfig::kNumQHeads,
+                    GlimmerConfig::kNumKvHeads,cap,is_swa,is_swa?neg_log2_theta_div64:0.0f,eps_pre}))return false;
+        }
+        ++count;return true;
+    };
+    // The prefix view stops at the final-layer cache fence. Its Q and
+    // gate are not used by any cache/tap consumer. Split the last
+    // Q/KV stage only for batched linear prompt streams; scalar decode
+    // must not acquire an extra per-token launch or barrier.
+    const auto choose_qk_prefix=[&](uint32_t rows,bool linear,bool final_layer,
+            bool has_prefix,bool shared) {
+        constexpr RopePhaseGeometry geometry{GlimmerConfig::kNumQHeads,
+            GlimmerConfig::kNumKvHeads,GlimmerConfig::kHeadDim,true,true,true};
+        return qk_prefix_split_plan(prefix_kv_only_requested,
+            linear&&(shared?qk_phase_subset_ready:qk_subset_ready),geometry,rows,
+            final_layer,has_prefix);
+    };
+    const auto emit_qk_subset=[&](pm4::StaticIB& dst,QkPrefixSplitPlan plan,QkHeadRange part,
+            const LayerVram& lv,int32_t cap,int32_t is_swa,bool shared,uint32_t& count) {
+        if(is_swa&&cap<=0)return false;
+        if(shared){
+            if(!HsacoRegistry::emit_kernel(dst,arena,drv,*k_qk_phase_subset,
+                part.count,plan.rows,1u,64u,1u,1u,QkNormPhaseSubsetArgs{
+                    d_q_va,d_k_va,d_v_va,lv.attn_q_norm,lv.attn_k_norm,lv.k_cache,lv.v_cache,
+                    pos_va_top,d_norm->gpu_va,static_cast<int32_t>(plan.rows),
+                    GlimmerConfig::kNumQHeads,GlimmerConfig::kNumKvHeads,cap,eps_pre,
+                    static_cast<int32_t>(part.first)}))return false;
+        }else{
+            if(!HsacoRegistry::emit_kernel(dst,arena,drv,*k_qk_subset,
+                part.count,plan.rows,1u,64u,1u,1u,QkNormSubsetArgs{
+                    d_q_va,d_k_va,d_v_va,lv.attn_q_norm,lv.attn_k_norm,lv.k_cache,lv.v_cache,
+                    pos_va_top,0ull,static_cast<int32_t>(plan.rows),GlimmerConfig::kNumQHeads,
+                    GlimmerConfig::kNumKvHeads,cap,is_swa,is_swa?neg_log2_theta_div64:0.0f,eps_pre,
+                    static_cast<int32_t>(part.first)}))return false;
+        }
+        ++count;
+        return true;
+    };
     auto build_rows = [&](pm4::StaticIB& ib, uint32_t rows, pm4::StaticIB* kv_out, uint32_t& dispatches) -> int {
         const int m = static_cast<int>(rows);
         const uint32_t iq_groups = rows == 1 ? 1u : pf64_iq3_groups(static_cast<int32_t>(rows), 8);
@@ -2851,6 +3006,10 @@ int main(int argc, char** argv) {
             ib.emit_intra_chain_barrier();
         }
 
+        // Linear position base is identical to scalar state.pos for M=1
+        // and to the existing batched Q/K norm for wider admitted rows.
+        const auto rope_plan=make_rope_phase_plan(rows,rows==1||k_pf64_qknorm);
+        if(rope_plan&&!emit_rope_phase(ib,*rope_plan,dispatches))return 1;
         int m1_tap_idx = 0;
         for (uint32_t l = 0; l < L; ++l) {
             if (dflash2_on && m1_tap_idx < 5 && l == kTapLayers[static_cast<size_t>(m1_tap_idx)]) {
@@ -2866,45 +3025,68 @@ int main(int argc, char** argv) {
             // Q, K, V, Gate (fuse Q+Gate into single W20A pair kernel when both IQ3_XXS!)
             const bool defer_gate = use_shared_row && rows <= 16 && !(cold && is_global) &&
                                     !(lv.qt_q == 18u && lv.qt_gate == 18u);
-            if (lv.qt_q == 18u && lv.qt_gate == 18u) {
-                const uint32_t nb_n = static_cast<uint32_t>((Q + 31) / 32);
-                if (!HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_gemv_xxs_p, nb_n * 2u * iq_groups, 1u, 1u, 64u, 1u, 1u,
-                    GemvTile16Iq3I8Args{lv.w_q, lv.w_gate, d_xi8->gpu_va, d_xscale->gpu_va, d_q_va, d_gate_va, Q, H})) return 1;
-                ++dispatches;
-            } else {
-                if (!emit_row_proj(lv.w_q, lv.qt_q, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_q_va, Q, H)) return 1;
-                if (!defer_gate &&
-                    !emit_row_proj(lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_gate_va, Q, H)) return 1;
-            }
-            if (!emit_row_proj(lv.w_k, lv.qt_k, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_k_va, KV, H)) return 1;
-            if (!emit_row_proj(lv.w_v, lv.qt_v, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_v_va, KV, H)) return 1;
-            ib.emit_intra_chain_barrier();
-
-            // QK-Norm + RoPE + KV Store (batched 1-dispatch when PF64 kernel present)
-            if (rows > 1 && k_pf64_qknorm) {
-                if (!HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_pf64_qknorm, 34u, rows, 1u, 64u, 1u, 1u,
-                    Pf64BatchedQkNormRopeArgs{
-                        d_q_va, d_k_va, d_v_va, lv.attn_q_norm, lv.attn_k_norm,
-                        lv.k_cache, lv.v_cache, pos_va_top, m, is_swa, cap,
-                        is_swa ? neg_log2_theta_div64 : 0.0f, eps_pre})) return 1;
-                ++dispatches;
-            } else {
-                for (uint32_t r = 0; r < rows; ++r) {
-                    const auto row_state = rows == 1 ? state_va : states_va + r * sizeof(GttControlSlot::PromptState);
+            const auto emit_qg=[&]() -> bool {
+                if (lv.qt_q == 18u && lv.qt_gate == 18u) {
+                    const uint32_t nb_n = static_cast<uint32_t>((Q + 31) / 32);
                     if (!HsacoRegistry::emit_kernel(
-                        ib, arena, drv, *k_qknorm, 34u, 1u, 1u, 64u, 1u, 1u,
-                        QkNormRopeKvStoreIndirectArgs{
-                            d_q_va + r * Q * 4, d_k_va + r * KV * 4, d_v_va + r * KV * 4, lv.attn_q_norm, lv.attn_k_norm,
-                            lv.k_cache, lv.v_cache, row_state, is_swa, cap,
+                        ib, arena, drv, *k_gemv_xxs_p, nb_n * 2u * iq_groups, 1u, 1u, 64u, 1u, 1u,
+                        GemvTile16Iq3I8Args{lv.w_q, lv.w_gate, d_xi8->gpu_va, d_xscale->gpu_va, d_q_va, d_gate_va, Q, H})) return false;
+                    ++dispatches;
+                } else {
+                    if (!emit_row_proj(lv.w_q, lv.qt_q, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_q_va, Q, H)) return false;
+                    if (!defer_gate &&
+                        !emit_row_proj(lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_gate_va, Q, H)) return false;
+                }
+                return true;
+            };
+            const auto emit_kv=[&]() -> bool {
+                if (!emit_row_proj(lv.w_k, lv.qt_k, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_k_va, KV, H)) return false;
+                if (!emit_row_proj(lv.w_v, lv.qt_v, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_v_va, KV, H)) return false;
+                return true;
+            };
+            const bool shared_phase=rope_plan&&is_swa;
+            const bool prefix_room=kv_out&&ib.size_dw<=ib.capacity_dw&&ib.capacity_dw-ib.size_dw>=4096u;
+            const auto prefix=choose_qk_prefix(rows,rows==1||k_pf64_qknorm,l+1==L,prefix_room,shared_phase);
+            if(prefix){
+                if(!emit_qk_prefix_partition(emit_kv,
+                    [&]{return emit_qk_subset(ib,*prefix,prefix->kv,lv,cap,is_swa,shared_phase,dispatches);},
+                    [&]{*kv_out=ib.finalized_prefix();},emit_qg,
+                    [&]{return emit_qk_subset(ib,*prefix,prefix->q,lv,cap,is_swa,shared_phase,dispatches);},
+                    [&](QkPrefixStage){ib.emit_intra_chain_barrier();}))return 1;
+            }else{
+                if(!emit_qg()||!emit_kv())return 1;
+                ib.emit_intra_chain_barrier();
+
+                // QK-Norm + RoPE + KV Store (batched 1-dispatch when PF64 kernel present)
+                const auto kv_only=choose_qk_cache_only(rows,rows==1||k_pf64_qknorm,shared_phase);
+                if(kv_only){
+                    if(!emit_qk_cache_only(ib,*kv_only,lv,cap,is_swa,shared_phase,dispatches))return 1;
+                }else if(shared_phase){
+                    if(!emit_qk_shared_phase(ib,*rope_plan,lv,cap,dispatches))return 1;
+                }else if (rows > 1 && k_pf64_qknorm) {
+                    if (!HsacoRegistry::emit_kernel(
+                        ib, arena, drv, *k_pf64_qknorm, 34u, rows, 1u, 64u, 1u, 1u,
+                        Pf64BatchedQkNormRopeArgs{
+                            d_q_va, d_k_va, d_v_va, lv.attn_q_norm, lv.attn_k_norm,
+                            lv.k_cache, lv.v_cache, pos_va_top, m, is_swa, cap,
                             is_swa ? neg_log2_theta_div64 : 0.0f, eps_pre})) return 1;
                     ++dispatches;
+                } else {
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        const auto row_state = rows == 1 ? state_va : states_va + r * sizeof(GttControlSlot::PromptState);
+                        if (!HsacoRegistry::emit_kernel(
+                            ib, arena, drv, *k_qknorm, 34u, 1u, 1u, 64u, 1u, 1u,
+                            QkNormRopeKvStoreIndirectArgs{
+                                d_q_va + r * Q * 4, d_k_va + r * KV * 4, d_v_va + r * KV * 4, lv.attn_q_norm, lv.attn_k_norm,
+                                lv.k_cache, lv.v_cache, row_state, is_swa, cap,
+                                is_swa ? neg_log2_theta_div64 : 0.0f, eps_pre})) return 1;
+                        ++dispatches;
+                    }
                 }
-            }
-            ib.emit_intra_chain_barrier();
+                ib.emit_intra_chain_barrier();
 
-            if (l + 1 == L && kv_out != nullptr) *kv_out = ib.finalized_prefix();
+                if (l + 1 == L && kv_out != nullptr) *kv_out = ib.finalized_prefix();
+            }
             // GQA-16 Gated Attention (Shared-Row split64 or PF64 batched or legacy per-row)
             const bool shared_route = use_shared_row && rows <= 16 && !(cold && is_global);
             const auto* combine_kernel=sr_wave4_ready?k_sr_wave4:k_sr_combine;
@@ -3180,6 +3362,9 @@ int main(int argc, char** argv) {
     auto lm_input_slot = [](uint32_t tile) constexpr noexcept -> size_t {
         return (tile == 384u) ? 10u : static_cast<size_t>(std::countr_zero(tile));
     };
+    const char* pf_receipt_flag = std::getenv("STRATA_BENCH_FLAG_RECEIPT");
+    const bool pf_receipt_on = pf_receipt_flag && std::strcmp(pf_receipt_flag,"STRATA_KFD_PF_CU_TAIL")==0;
+    PrefillSelectionReceipt pf_receipt;
     auto build_wmma_prefill = [&](pm4::StaticIB& ib, uint32_t rows, pm4::StaticIB* kv_out, uint32_t& dispatches, bool compressed = false) -> int {
         const bool do_pf_prof = profile_pf && !compressed && rows == static_cast<uint32_t>(max_prefill_m) && pf_prof_spans.empty();
         auto pf_mark = [&]() -> uint32_t {
@@ -3215,9 +3400,12 @@ int main(int argc, char** argv) {
         auto emit_wmma_proj = [&](uint64_t w_va, uint32_t qt, uint64_t x_f16_va, uint64_t y_f32_va, int32_t N, int32_t K) -> bool {
             const auto bank=pf_kernels.get(quant_op(qt).slot);
             auto plan=prefill_projection(qt,WeightLayout::Tile16,InputPrecision::F16,N,K,rows,bank);
-            if(tune_tail && plan) {
-                *plan=tune_prefill_cu_tail(*plan,bank,cu_count,
+            bool receipt_eligible=false;
+            if((tune_tail || (pf_receipt_on && cu_count==60)) && plan) {
+                const auto alternative=tune_prefill_cu_tail(*plan,bank,cu_count,
                     eligible_pf128(bank.pf128_narrow),eligible_pf128(bank.pf128_wide));
+                receipt_eligible=pf_receipt_on && alternative.kernel!=plan->kernel;
+                if(tune_tail) *plan=alternative;
             }
             if(!plan || !plan->kernel->wave32) {
                 std::cerr << "[FAIL] Unsupported WMMA prefill qtype=" << qt << " M=" << rows
@@ -3229,7 +3417,9 @@ int main(int argc, char** argv) {
                 if(!r)std::cerr << "[FAIL] emit_wmma_proj: " << r.error().message << "\n";
                 return bool(r);
             };
+            const auto receipt_begin=ib.size_dw;
             if(!emit_wmma_arguments(*plan,w_va,x_f16_va,0,0,y_f32_va,emit))return false;
+            if(receipt_eligible) pf_receipt.record(ib.gpu_va,receipt_begin,ib.size_dw,tune_tail);
             ++dispatches;
             return true;
         };
@@ -3253,6 +3443,8 @@ int main(int argc, char** argv) {
             RmsNormBatchedF16Args{d_x->gpu_va, layers[0].attn_norm, 0ull, d_xf16->gpu_va, H, eps_pre})) return 1;
         ++dispatches;
         ib.emit_intra_chain_barrier();
+        const auto rope_plan=make_rope_phase_plan(rows,k_pf64_qknorm!=nullptr);
+        if(rope_plan&&!emit_rope_phase(ib,*rope_plan,dispatches))return 1;
         uint32_t pf_cur = pf_mark();
         pf_rec("embed+norm0", pf_t0_all, pf_cur);
 
@@ -3268,32 +3460,62 @@ int main(int argc, char** argv) {
             const int32_t is_swa = is_global ? 0 : 1;
             const int32_t cap    = is_global ? (compressed ? -1 : glob_fp16_cap) : swa_cap;
 
-            if (lv.qt_q == 18u && lv.qt_gate == 18u && rows < 256u) {
-                const uint32_t gx = static_cast<uint32_t>((Q + 63) / 64);
-                if (!HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_wmma_xxs_pair64, gx * 2u, gy64, 1u, 128u, 1u, 1u,
-                    GemmWmmaPairPf64Args{lv.w_q, lv.w_gate, d_xf16->gpu_va, d_q_va, d_gate_va, m, Q, H})) return 1;
-                ++dispatches;
-            } else {
-                if (!emit_wmma_proj(lv.w_q, lv.qt_q, d_xf16->gpu_va, d_q_va, Q, H)) return 1;
-                if (!emit_wmma_proj(lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_gate_va, Q, H)) return 1;
+            const auto emit_qg=[&]() -> bool {
+                if (lv.qt_q == 18u && lv.qt_gate == 18u && rows < 256u) {
+                    const uint32_t gx = static_cast<uint32_t>((Q + 63) / 64);
+                    if (!HsacoRegistry::emit_kernel(
+                        ib, arena, drv, *k_wmma_xxs_pair64, gx * 2u, gy64, 1u, 128u, 1u, 1u,
+                        GemmWmmaPairPf64Args{lv.w_q, lv.w_gate, d_xf16->gpu_va, d_q_va, d_gate_va, m, Q, H})) return false;
+                    ++dispatches;
+                } else {
+                    if (!emit_wmma_proj(lv.w_q, lv.qt_q, d_xf16->gpu_va, d_q_va, Q, H)) return false;
+                    if (!emit_wmma_proj(lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_gate_va, Q, H)) return false;
+                }
+                return true;
+            };
+            const auto emit_kv=[&]() -> bool {
+                if (!emit_wmma_proj(lv.w_k, lv.qt_k, d_xf16->gpu_va, d_k_va, KV, H)) return false;
+                if (!emit_wmma_proj(lv.w_v, lv.qt_v, d_xf16->gpu_va, d_v_va, KV, H)) return false;
+                return true;
+            };
+            const bool shared_phase=rope_plan&&is_swa;
+            const bool prefix_room=kv_out&&ib.size_dw<=ib.capacity_dw&&ib.capacity_dw-ib.size_dw>=4096u;
+            const auto prefix=choose_qk_prefix(rows,k_pf64_qknorm!=nullptr,l+1==L,prefix_room,shared_phase);
+            if(prefix){
+                constexpr const char* tags[]{"prefix_kv_proj","prefix_kv_norm","terminal_qg_proj","terminal_q_norm"};
+                if(!emit_qk_prefix_partition(emit_kv,
+                    [&]{return emit_qk_subset(ib,*prefix,prefix->kv,lv,cap,is_swa,shared_phase,dispatches);},
+                    [&]{*kv_out=ib.finalized_prefix();},emit_qg,
+                    [&]{return emit_qk_subset(ib,*prefix,prefix->q,lv,cap,is_swa,shared_phase,dispatches);},
+                    [&](QkPrefixStage stage){
+                        ib.emit_intra_chain_barrier();
+                        uint32_t t=pf_mark();pf_rec(tags[static_cast<unsigned>(stage)],pf_cur,t);pf_cur=t;
+                    }))return 1;
+            }else{
+                if(!emit_qg()||!emit_kv())return 1;
+                ib.emit_intra_chain_barrier();
+                { uint32_t t1 = pf_mark(); pf_rec("qkv_proj", pf_cur, t1); pf_cur = t1; }
+
+                const auto kv_only=choose_qk_cache_only(rows,k_pf64_qknorm!=nullptr,shared_phase);
+                if(kv_only){
+                    if(!emit_qk_cache_only(ib,*kv_only,lv,cap,is_swa,shared_phase,dispatches))return 1;
+                }else if(shared_phase) {
+                    if(!emit_qk_shared_phase(ib,*rope_plan,lv,cap,dispatches))return 1;
+                }else {
+                    if (!HsacoRegistry::emit_kernel(
+                        ib, arena, drv, *k_pf64_qknorm, 34u, rows, 1u, 64u, 1u, 1u,
+                        Pf64BatchedQkNormRopeArgs{
+                            d_q_va, d_k_va, d_v_va, lv.attn_q_norm, lv.attn_k_norm,
+                            lv.k_cache, lv.v_cache, pos_va_top, m, is_swa, cap,
+                            is_swa ? neg_log2_theta_div64 : 0.0f, eps_pre})) return 1;
+                    ++dispatches;
+                }
+                ib.emit_intra_chain_barrier();
+                { uint32_t t1 = pf_mark(); pf_rec("qknorm_rope", pf_cur, t1); pf_cur = t1; }
+
+                if (l + 1 == L && kv_out != nullptr) *kv_out = ib.finalized_prefix();
+
             }
-            if (!emit_wmma_proj(lv.w_k, lv.qt_k, d_xf16->gpu_va, d_k_va, KV, H)) return 1;
-            if (!emit_wmma_proj(lv.w_v, lv.qt_v, d_xf16->gpu_va, d_v_va, KV, H)) return 1;
-            ib.emit_intra_chain_barrier();
-            { uint32_t t1 = pf_mark(); pf_rec("qkv_proj", pf_cur, t1); pf_cur = t1; }
-
-            if (!HsacoRegistry::emit_kernel(
-                ib, arena, drv, *k_pf64_qknorm, 34u, rows, 1u, 64u, 1u, 1u,
-                Pf64BatchedQkNormRopeArgs{
-                    d_q_va, d_k_va, d_v_va, lv.attn_q_norm, lv.attn_k_norm,
-                    lv.k_cache, lv.v_cache, pos_va_top, m, is_swa, cap,
-                    is_swa ? neg_log2_theta_div64 : 0.0f, eps_pre})) return 1;
-            ++dispatches;
-            ib.emit_intra_chain_barrier();
-            { uint32_t t1 = pf_mark(); pf_rec("qknorm_rope", pf_cur, t1); pf_cur = t1; }
-
-            if (l + 1 == L && kv_out != nullptr) *kv_out = ib.finalized_prefix();
 
             // W12 WMMA FlashAttention-2 -> writes FP16 directly to d_xf16 (0 f32->f16 launch!)
             if (compressed && is_global) {
@@ -4294,14 +4516,18 @@ int main(int argc, char** argv) {
         return true;
     };
     auto submit_store = [&](const pm4::StaticIB* prefix, const pm4::StaticIB& stream,
-                            uint64_t done, uint32_t seq, std::span<const pm4::IbRange> skips = {}) {
+                            uint64_t done, uint32_t seq, std::span<const pm4::IbRange> skips = {},
+                            std::span<const pm4::IbRange>* actual_skips = nullptr) {
         const bool flush_gl2 = step_exit_gl2_flush || bench_v16;
+        if (actual_skips) *actual_skips={};
         if (skips.empty() || !cq_ring.submit_skipping(stream, skips, done, seq, prefix, flush_gl2)) {
             if (!prefix) {
                 cq_ring.submit_ib_step(stream, done, seq, false, 0u, flush_gl2);
                 return true;
             }
             if (!cq_ring.submit_skipping(stream, {}, done, seq, prefix, flush_gl2)) return false;
+        } else if (actual_skips) {
+            *actual_skips=skips;
         }
         if (prefix) ++kv2b_cold_blocks;
         return true;
@@ -4767,7 +4993,9 @@ int main(int argc, char** argv) {
                     skips = (hot_tile128 && tile == 128) ? hot128_taps :
                             hot_tile ? hot_taps : prompt_taps;
                 }
-                if (!submit_store(eviction, stream, tap_fva, tap_seq, skips)) return out;
+                std::span<const pm4::IbRange> actual_skips;
+                if (!submit_store(eviction, stream, tap_fva, tap_seq, skips,
+                                  pf_receipt_on ? &actual_skips : nullptr)) return out;
                 const auto ctx = (project && tile <= 16) ? df2_engine.launch_prefill_rows_async(tap_seq, pos, 0) : 0u;
                 int32_t* pf_lm_ids = !last ? nullptr : (tile <= 16 ? slot->argmax : slot->pf64_argmax);
                 if (!spin_wait_gtt_seq(&slot->seq_tap_done, tap_seq, 500'000'000u) ||
@@ -4775,6 +5003,15 @@ int main(int argc, char** argv) {
                     (project && tile <= 16 && !df2_engine.wait_ctx_done(ctx))) {
                     std::cerr << "[FAIL] Row prefill timeout at pos=" << pos << "\n";
                     return out;
+                }
+                if (pf_receipt_on) {
+                    // At most five actual exclusions. A failed skip submission
+                    // fell back to the full IB, with actual_skips empty.
+                    std::array<PrefillSelectionReceipt::Range,kTapLayers.size()> gaps{};
+                    for (size_t j=0;j<actual_skips.size();++j)
+                        gaps[j]={actual_skips[j].begin,actual_skips[j].end};
+                    pf_receipt.complete(stream.gpu_va,stream.size_dw,
+                                         std::span(gaps.data(),actual_skips.size()));
                 }
                 if (project && tile <= 16) {
                     draft_write_end = std::max(draft_write_end, static_cast<size_t>(pos) + 16u);
@@ -5820,6 +6057,11 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (pf_receipt_on && pf_receipt.valid()) {
+        const auto cnt=pf_receipt.count();
+        std::cout << "[STRATA FLAG] STRATA_KFD_PF_CU_TAIL selected=" << cnt.selected
+                  << " eligible=" << cnt.eligible << "\n";
+    }
     if (swa_ckpt_buf.size) drv.free_buffer(swa_ckpt_buf);
     if (sys_prefix_buf.size) drv.free_buffer(sys_prefix_buf);
     if (dump_logits_buf.size) drv.free_buffer(dump_logits_buf);

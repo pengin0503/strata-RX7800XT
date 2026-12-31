@@ -86,6 +86,11 @@ test('local GGUF uses only the selected file, a loopback server and a dedicated 
   const bin = join(dir, 'mock-server');
   writeFileSync(bin, `#!/usr/bin/env node
 const args = process.argv;
+if(process.argv.includes('--help')) { console.log('--device --split-mode --gpu-layers --tensor-split --fit --lazy-mode');process.exit(0); }
+if(process.argv.includes('--list-devices')) { console.log('  ROCm0: AMD Radeon RX 7800 XT (16368 MiB, 15000 MiB free)');process.exit(0); }
+console.error('load_tensors: offloaded 49/49 layers to GPU');
+console.error('load_tensors: ROCm0 model buffer size = 5.00 MiB');
+
 const get = flag => args[args.indexOf(flag)+1];
 if (get('--model') !== ${JSON.stringify(modelPath)} || get('--host') !== '127.0.0.1' ||
     args.includes('--dflash-model') || get('--ctx-size') !== '512') process.exit(3);
@@ -95,16 +100,19 @@ require('node:http').createServer((req,res) => {
   res.end(JSON.stringify({data:[{id:get('--alias')}]}));
 }).listen(+get('--port'),get('--host'));
 `, { mode: 0o755 });
-  const launcher = createGlimmerLauncher({ modelProviders, dataDir: dir, llamaBin: bin });
+  const launcher = createGlimmerLauncher({ modelProviders, dataDir: dir, llamaBin: bin, readSwap: async()=>'Filename Type Size Used Priority\n' });
   t.after(() => launcher.stop());
-  const config = { backend: 'llama', modelPath, ctx: 512, port: 0 };
+  const config = { backend: 'auto', modelPath, ctx: 512, port: 0 };
   const live = await launcher.start(config);
   assert.equal(live.live.backend, 'llama-server');
+  assert.deepEqual(live.live.gpu_offload,{offloaded:49,total:49,devices:['ROCm0'],evidence:'server-load-log'});
   assert.equal(live.activeConfig.modelPath, modelPath);
   assert.equal(modelProviders.resolve(live.chatSelection).model.contextMax, 384);
   assert.equal(live.live.context_evidence,'server-reported');
   assert.equal(live.live.requested_ctx,512);
   assert.equal((await launcher.status()).live.max_ctx,384);
+  const reused=await launcher.start({...config,reuseIfRunning:true});
+  assert.equal(reused.managedPid,live.managedPid);
   await assert.rejects(launcher.start({ ...config, modelPath: join(dir, 'missing.gguf') }));
   const damaged=join(dir,'damaged.gguf');writeFileSync(damaged,'not a GGUF');
   await assert.rejects(launcher.start({ ...config, modelPath: damaged }),/GGUF/);
@@ -153,4 +161,25 @@ test('Heretic desktop profile checks the selected pack and only requires the cho
     assert.equal(plan.env.STRATA_DRIVE_TEMP, undefined);
     assert.equal(args[args.indexOf('--conversation-spill-mib') + 1], '0');
   }
+});
+
+test('two-GPU external route requires real load receipts, not only a ready HTTP endpoint',async t=>{
+ const {createGlimmerLauncher}=await import('../server/glimmer-launcher.mjs');
+ const {createModelProviders}=await import('../server/model-providers.mjs');
+ const {dir,add}=files(t),modelPath=add('future.gguf','future-model',{context:4096});
+ const modelProviders=createModelProviders({directory:dir});
+ const bin=join(dir,'mock-dual'), mode=join(dir,'partial');
+ writeFileSync(bin,`#!/usr/bin/env node
+ const args=process.argv,get=k=>args[args.indexOf(k)+1];
+ if(args.includes('--help')){console.log('--device --split-mode --gpu-layers --tensor-split --fit');process.exit(0);}
+ if(args.includes('--list-devices')){console.log('  ROCm0: AMD Radeon RX 7800 XT (16368 MiB, 15500 MiB free)\\n  CUDA0: NVIDIA GeForce RTX 3060 (12288 MiB, 11000 MiB free)');process.exit(0);}
+ if(get('--device')!=='ROCm0,CUDA0'||get('--split-mode')!=='layer'||get('--gpu-layers')!=='49')process.exit(4);
+ let partial=require('node:fs').existsSync(${JSON.stringify(mode)});
+ console.error('load_tensors: offloaded '+(partial?'48':'49')+'/49 layers to GPU');console.error('load_tensors: ROCm0 model buffer size = 6.00 MiB');console.error('load_tensors: CUDA0 model buffer size = 5.00 MiB');
+ require('node:http').createServer((q,r)=>r.end(JSON.stringify(q.url==='/props'?{model_alias:get('--alias'),default_generation_settings:{n_ctx:512}}:{data:[{id:get('--alias')}]}))).listen(+get('--port'),get('--host'));
+ `,{mode:0o755});
+ const launcher=createGlimmerLauncher({modelProviders,dataDir:dir,llamaBin:bin,readSwap:async()=>'Filename Type Size Used Priority\n'});t.after(()=>launcher.stop());
+ const cfg={backend:'auto',modelPath,ctx:512,port:0,gpu2:'cuda'};
+ writeFileSync(mode,'yes');await assert.rejects(launcher.start(cfg),/did not confirm all layers/);assert.equal(modelProviders.list().connections.length,0);
+ rmSync(mode);const ready=await launcher.start(cfg);assert.deepEqual(ready.live.gpu_offload.devices,['ROCm0','CUDA0']);assert.equal(ready.live.gpu_offload.total,49);assert.equal(modelProviders.list().connections.length,1);await launcher.stop();
 });

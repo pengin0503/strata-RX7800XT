@@ -1,6 +1,10 @@
 #pragma once
 
+#if __has_include("strata/common/owned_string_map.hpp")
 #include "strata/common/owned_string_map.hpp"
+#else
+#include "../../include/strata/common/owned_string_map.hpp"
+#endif
 #include "nemochonk_config.hpp"
 #include "nemochonk_mtp_controller.hpp"
 #include "nemochonk_sampler.hpp"

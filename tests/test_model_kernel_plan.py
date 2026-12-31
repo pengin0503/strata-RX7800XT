@@ -73,6 +73,16 @@ class ModelKernelPlan(unittest.TestCase):
             self.assertEqual(len(bound["unsupported_expert_groups"]),1)
             self.assertFalse(bound["dense_fixture_registered"])
 
+    def test_build_targets_from_unbuilt_fixture_catalog_ignores_refusal(self):
+        data={"dense":[{"selector_available":True}],
+              "experts":[{"gate_up":"Q6_K","down":"Q8_0"},{"gate_up":"Q4_K","down":"Q8_0"}]}
+        catalog={"tests":[{"name":"native_dense_parity"},
+                 {"name":"native_expert_parity_q6_K_q8_0","properties":[{"name":"WILL_FAIL","value":True}]},
+                 {"name":"native_expert_parity_refuses_q4_K_q8_0"}]}
+        self.assertEqual(p.selected_unbuilt_targets(data,catalog),["native_dense_parity"])
+        catalog["tests"].append({"name":"native_expert_parity_q4_K_q8_0"})
+        self.assertEqual(p.selected_unbuilt_targets(data,catalog),["native_dense_parity","native_expert_parity"])
+
     def test_skip_or_missing_receipt_is_never_success(self):
         e={"argv":["/tmp/native_expert_parity","--synthetic","q4_0/q8_0"]}
         done="native_expert_parity: 0 failures\n"

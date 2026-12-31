@@ -1393,10 +1393,11 @@ struct MixedSplitHost {
     /// session does not hold those tokens.
     /// `steer`: the control-vector switch the state was computed with (vanilla's cvec_cached / SavedConversation::cvec;
     /// true without a vector).  `imgs`: the state's pictures (vanilla's ConversationCheckpoint::imgs; those below n count).
+    strata::mixed_split::ExactPrefixKey checkpoint_keys;  // exact token-verified hash reuse for the live conversation
     template <class T, class K>
     bool at(strata::mixed_split::SessionOp op, const T* ids, int64_t n, bool steer, const std::vector<K>& imgs, std::string& err) {
         if (!drop_window(err)) return false;
-        if (timed(kTSession, [&] { return link->session(op, strata::mixed_split::state_key(ids, n, steer, imgs), n, err); })) return true;
+        if (timed(kTSession, [&] { return link->session(op, checkpoint_keys.key(ids, n, steer, imgs), n, err); })) return true;
         err = "mixed split: the front stage: " + err;
         return false;
     }

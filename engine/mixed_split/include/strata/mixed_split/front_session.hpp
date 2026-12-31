@@ -15,6 +15,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <new>
+#include <type_traits>
 #include <list>
 #include <optional>
 #include <string>
@@ -82,6 +85,82 @@ template <class T, class K>
 inline int64_t state_key(const T* ids, int64_t n, bool steer, const std::vector<K>& imgs) {
     return image_key(steer_key(token_key(ids, n), steer), imgs, n);
 }
+
+/// Host snapshot/park keys often revisit successively longer prefixes of the
+/// same prompt. FNV's token words are composable, but only reuse a hash after
+/// comparing the actual 32-bit wire tokens, never based on the caller's
+/// address, length alone, or a probabilistic hash. Cap retained IDs at 1M
+/// tokens (~4 MiB); short/oversized requests use the original stateless key.
+class ExactPrefixKey {
+public:
+    static constexpr size_t kStride = 1024;
+    static constexpr size_t kMaxTokens = size_t(1) << 20;
+
+    template <class T, class K>
+    int64_t key(const T* ids, int64_t n, bool steer, const std::vector<K>& imgs) {
+        if (n < 4 * (int64_t) kStride || n > (int64_t) kMaxTokens)
+            return state_key(ids, n, steer, imgs);
+        try {
+            const size_t count = size_t(n), common = std::min(count, ids_.size());
+            size_t matched = 0;
+            for (; matched < common;) {
+                const size_t len = std::min(kStride, common - matched);
+                if (!same(ids + matched, ids_.data() + matched, len)) break;
+                matched += len;
+            }
+            uint64_t raw;
+            if (matched == common && count <= ids_.size()) {
+                // A shorter request does not invalidate an unchanged longer
+                // prefix. Rehash at most the incomplete block.
+                if (count == ids_.size()) raw = end_hash_;
+                else {
+                    const size_t block = count / kStride;
+                    raw = block ? boundaries_[block - 1] : detail::token_seed;
+                    for (size_t i = block*kStride; i < count; ++i)
+                        detail::mix_token_word(raw, uint32_t(ids_[i]));
+                }
+            } else {
+                // Extension reuses even the partial final block; divergence
+                // truncates to the last fully verified block boundary.
+                if (matched == ids_.size()) raw = end_hash_;
+                else {
+                    const size_t block = matched / kStride;
+                    matched = block*kStride;
+                    raw = block ? boundaries_[block - 1] : detail::token_seed;
+                    ids_.resize(matched);
+                    boundaries_.resize(block);
+                }
+                if (ids_.capacity() < count)
+                    ids_.reserve(std::min(kMaxTokens, std::max(count, 2*ids_.capacity())));
+                if (boundaries_.capacity() < count/kStride)
+                    boundaries_.reserve(std::min(kMaxTokens/kStride, std::max(count/kStride, 2*boundaries_.capacity())));
+                for (size_t i = matched; i < count; ++i) {
+                    const int32_t v = static_cast<int32_t>(ids[i]);
+                    ids_.push_back(v);
+                    detail::mix_token_word(raw, uint32_t(v));
+                    if ((i+1) % kStride == 0) boundaries_.push_back(raw);
+                }
+                end_hash_ = raw;
+            }
+            return image_key(steer_key(detail::finish_token_key(raw,n),steer),imgs,n);
+        } catch (const std::bad_alloc&) {
+            // Cache admission is optional and cannot break a session.
+            ids_.clear(); boundaries_.clear(); end_hash_ = detail::token_seed;
+            return state_key(ids,n,steer,imgs);
+        }
+    }
+private:
+    std::vector<int32_t> ids_;
+    std::vector<uint64_t> boundaries_;
+    uint64_t end_hash_ = detail::token_seed;
+
+    template <class T>
+    static bool same(const T* src, const int32_t* prior, size_t n) {
+        if constexpr (std::is_same_v<T, int32_t>) return std::memcmp(src,prior,n*sizeof(int32_t)) == 0;
+        for (size_t i=0; i<n; ++i) if (static_cast<int32_t>(src[i]) != prior[i]) return false;
+        return true;
+    }
+};
 
 /// The keys of `imgs` that start below `n`, as ImageKey.
 template <class K>

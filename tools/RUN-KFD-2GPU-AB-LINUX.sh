@@ -19,6 +19,7 @@ unset GPU_MAX_HW_QUEUES HSA_OVERRIDE_GFX_VERSION STRATA_DRIVE_TEMP
 
 MODE="q4km-vs-iq3s"
 SKIP_BUILD=0
+RECONFIGURE=0
 DRY_RUN=0
 ISOLATED=0
 SHARE_MIDDLE=0
@@ -45,6 +46,7 @@ Modes (--mode):
 Options:
   --mode <MODE>        Benchmark matrix mode
   --skip-build         Skip incremental HSACO + strata-glimmer-kfd rebuild
+  --reconfigure        Force CMake configure (unchanged warm configurations are skipped)
   --share-middle       In full screening, reuse the just-measured identical middle arm
                        (4 rather than 5 suites; not independent A/B qualification)
   --isolated           Start a separate process for each prompt (default: one model load)
@@ -66,6 +68,7 @@ while [[ $# -gt 0 ]]; do
     --mode) MODE="${2:?missing value for --mode}"; shift 2 ;;
     --share-middle) SHARE_MIDDLE=1; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
+    --reconfigure) RECONFIGURE=1; shift ;;
     --isolated) ISOLATED=1; shift ;;
     --include-wrap) INCLUDE_WRAP=1; shift ;;
     --ctx) CTX="${2:?missing value for --ctx}"; shift 2 ;;
@@ -177,11 +180,22 @@ build_kfd_and_hsaco() {
     cuda_args=(-DSTRATA_KFD_ENABLE_CUDA_SM86=ON)
   fi
 
-  configure_kfd "${BUILD_HSACO_DIR}" -DSTRATA_BUILD_OFFLINE_HSACO=ON -DSTRATA_KFD_ENABLE_CUDA_SM86=OFF
-
-  configure_kfd "${BUILD_KFD_DIR}" -DSTRATA_BUILD_OFFLINE_HSACO=OFF "${cuda_args[@]}"
-  run_cmd cmake --build "${BUILD_HSACO_DIR}" --target glimmer_hsaco_offline -j"$JOBS"
-  run_cmd cmake --build "${BUILD_KFD_DIR}" --target strata-glimmer-kfd -j"$JOBS"
+  if [[ "$DRY_RUN" == 1 ]]; then
+    # Display the conservative command plan without probing or modifying caches.
+    configure_kfd "${BUILD_HSACO_DIR}" -DSTRATA_BUILD_OFFLINE_HSACO=ON -DSTRATA_KFD_ENABLE_CUDA_SM86=OFF
+    configure_kfd "${BUILD_KFD_DIR}" -DSTRATA_BUILD_OFFLINE_HSACO=OFF "${cuda_args[@]}"
+    run_cmd cmake --build "${BUILD_HSACO_DIR}" --target glimmer_hsaco_offline -j"$JOBS"
+    run_cmd cmake --build "${BUILD_KFD_DIR}" --target strata-glimmer-kfd -j"$JOBS"
+  else
+    local force=()
+    if [[ "$RECONFIGURE" == 1 ]]; then force=(--reconfigure); fi
+    local helper=(python3 "${SCRIPT_DIR}/cmake_target_loop.py" --source "${REPO_ROOT}/engine/src/kfd_native"
+                  --jobs "$JOBS" --define CMAKE_BUILD_TYPE=Release "${force[@]}")
+    run_cmd "${helper[@]}" --build-dir "$BUILD_HSACO_DIR" --define STRATA_BUILD_OFFLINE_HSACO=ON \
+      --define STRATA_KFD_ENABLE_CUDA_SM86=OFF --target glimmer_hsaco_offline
+    run_cmd "${helper[@]}" --build-dir "$BUILD_KFD_DIR" --define STRATA_BUILD_OFFLINE_HSACO=OFF \
+      --define "${cuda_args[0]#-D}" --target strata-glimmer-kfd
+  fi
 }
 
 run_pair_ab() {

@@ -17,14 +17,35 @@ import time
 AXES = tuple((s, t) for s in ("fixed", "chat") for t in ("prefill", "decode"))
 
 
+def long_cases(paths, max_new):
+    """Explicit UTF-8 prompts for long-prefill / long-output screening."""
+    if len(paths)>4 or not 1<=max_new<=1048576:
+        raise ValueError("at most four long prompt files and positive bounded output length")
+    rows=[]
+    seen=set()
+    for path in paths:
+        with path.open("rb") as f:
+            raw=f.read(4*1024*1024+1)
+        if len(raw)>4*1024*1024:
+            raise ValueError("long prompt file exceeds 4 MiB")
+        prompt=raw.decode("utf-8")
+        if not prompt.strip() or "\0" in prompt or prompt in seen:
+            raise ValueError("empty, NUL or duplicate long prompt")
+        seen.add(prompt)
+        rows.append(dict(id=f"long_{len(rows)}",prompt=prompt,chat=False,max_tokens=max_new))
+    return rows
+
+
 def screen_cases(suites):
-    """Cover both prompt-length extremes in each timing suite (bytes, not token counts)."""
+    """Cover original short-case extremes plus every explicit long prompt."""
     result = dict(suites)
     for name in ("fixed", "chat"):
-        src = suites[name]
+        src = [r for r in suites[name] if not r["id"].startswith("long_")]
+        extra = [r for r in suites[name] if r["id"].startswith("long_")]
         if len(src) > 2:
             order = sorted(range(len(src)), key=lambda i: (len(src[i]["prompt"].encode("utf-8")), i))
-            result[name] = [src[i] for i in sorted((order[0], order[-1]))]
+            src = [src[i] for i in sorted((order[0], order[-1]))]
+        result[name]=src+extra
     return result
 
 
@@ -41,7 +62,9 @@ def vector(base, candidate, compare):
     if report.get("comparable") is not True:
         return None
     try:
-        v = [report["rates"][s][stage]["candidate_over_baseline"] for s, stage in AXES]
+        v = [report["rates"]["short_fixed" if s=="fixed" and "short_fixed" in report["rates"] else s][stage]["candidate_over_baseline"] for s, stage in AXES]
+        for name in sorted(report.get("long_case_rates",{})):
+            v.extend(report["long_case_rates"][name][s]["candidate_over_baseline"] for s in ("prefill","decode"))
         if all(type(x) in (float, int) and math.isfinite(x) and x > 0 for x in v):
             return v
     except (KeyError, TypeError):
@@ -85,7 +108,9 @@ def run_search(common, output, candidates, rounds, timeout, compare, launch=_run
     trial_reports = {}
     base = candidates[0]
     summary = dict(scope="short-placement-screen", release_gate_eligible=False, complete=False,
-                   axes=[list(x) for x in AXES], trials=rows, pareto=[], ratios={})
+                   axes=[list(x) for x in AXES] + [[f"long_{i}",stage]
+                       for i in range(common.count("--long-prompt-file")) for stage in ("prefill","decode")],
+                   trials=rows, pareto=[], ratios={})
     def save():
         p = output/"summary.tmp"
         p.write_text(json.dumps(summary, indent=2)+"\n")
@@ -134,7 +159,7 @@ def run_search(common, output, candidates, rounds, timeout, compare, launch=_run
     eligible = []
     for name in candidates:
         vals = [vector(trial_reports[n,base], trial_reports[n,name], compare) for n in range(rounds)]
-        if all(v is not None for v in vals):
+        if all(v is not None and len(v)==len(summary["axes"]) for v in vals):
             med = [statistics.median(x) for x in zip(*vals)]
             summary["ratios"][name] = dict(medians=med, minima=[min(x) for x in zip(*vals)],
                                            maxima=[max(x) for x in zip(*vals)])
@@ -162,6 +187,8 @@ def main(argv=None):
     p.add_argument("--card",default="auto")
     p.add_argument("--max-vram-mib",type=int,default=15872)
     p.add_argument("--include-wrap",action="store_true")
+    p.add_argument("--long-prompt-file",action="append",type=Path,default=[])
+    p.add_argument("--long-max-new",type=int,default=129)
     p.add_argument("--expected-model-sha256",default="auto",help="Pinned digest or explicit new-model SHA-256")
     p.add_argument("--expected-draft-sha256",default="auto")
     p.add_argument("--variant",choices=("default","prefill1","prefill16","prefill32","prefill64","prefill128","prefill256","prefill512"),default="default")
@@ -169,19 +196,24 @@ def main(argv=None):
     a=p.parse_args(argv)
     try:
         candidates=splits(a.splits)
-    except ValueError as exc:
+        long_cases(a.long_prompt_file,a.long_max_new)  # validate cheap inputs before starting any board work
+    except (OSError,ValueError) as exc:
         p.error(str(exc))
     if not (2<=len(candidates)<=16 and 1<=a.rounds<=5 and math.isfinite(a.timeout) and a.timeout>0
-            and a.ctx>0 and a.shortlist>0 and a.max_vram_mib>0):
+            and a.ctx>0 and a.shortlist>0 and a.max_vram_mib>0 and a.long_max_new<=a.ctx):
         p.error("2..16 placements and 1..5 rounds; finite positive timeout, context and limits required")
     common=[sys.executable,str(Path(__file__).with_name("kfd_unified_bench.py")),"--screen","--fail-fast"]
     for key in ("binary","hsaco-dir","model","draft-model","depth-json","ctx","shortlist","dflash2","card","max-vram-mib","expected-model-sha256","expected-draft-sha256","variant"):
         common.extend(("--"+key,str(getattr(a,key.replace("-","_")))))
     if a.include_wrap:
         common.append("--include-wrap")
+    for path in a.long_prompt_file:
+        common.extend(("--long-prompt-file",str(path)))
+    if a.long_prompt_file:
+        common.extend(("--long-max-new",str(a.long_max_new)))
     if a.plan:
         print(json.dumps(dict(common=common,candidates=candidates,rounds=a.rounds,
-                              model_loads=len(candidates)*a.rounds, max_prompt_runs=(8 if a.include_wrap else 7)*len(candidates)*a.rounds,
+                              model_loads=len(candidates)*a.rounds, max_prompt_runs=((8 if a.include_wrap else 7)+len(a.long_prompt_file))*len(candidates)*a.rounds,
                               timeout_per_arm_s=a.timeout,release_gate_eligible=False),indent=2))
         return 0
     return run_search(common,a.output_dir,candidates,a.rounds,a.timeout,matched_placement_screen)

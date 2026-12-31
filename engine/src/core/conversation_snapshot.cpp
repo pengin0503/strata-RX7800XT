@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/verified_host_copy.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/core/kv_ring_verify_spans.hpp"
 #include "strata/platform/host_helpers.hpp"
@@ -60,8 +61,8 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     }
     const auto s = strata::kernels::qsa_real_shapes();
     const bool int8_keys = st.kv_int8 || st.kv_hybrid;
-    if (g.n_head_kv <= 0 || g.head_dim <= 0 || g.head_dim > INT32_MAX || g.idx_key_dim <= 0 ||
-        (index && s.idx_block <= 0) ||
+    if (g.n_head_kv <= 0 || g.head_dim <= 0 || g.head_dim > INT32_MAX || g.idx_key_dim < 0 ||
+        (index && g.has_indexer() && (g.idx_key_dim <= 0 || s.idx_block <= 0)) ||
         (st.kv_q4 && g.head_dim % 32) || (int8_keys && !st.kv_q4 && g.head_dim % 64)) {
         error = "conversation snapshot: invalid K/V geometry";
         return false;
@@ -71,7 +72,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
                               : (size_t) g.head_dim * (int8_keys ? 1 : 2);
     // Include the moving spare row, not only completed blocks. The checkpoint
     // restore reconstructs that row when rewinding to an earlier prefix.
-    const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
+    const int64_t pooled = index && g.has_indexer() && upto > 0 ? upto / s.idx_block + 1 : 0;
     // Snapshot tags include the hybrid V codec; never pass them to the block movers. Rotated INT8 K/V (#293,
     // STRATA_KV_ROT=1) and rotated K8V4 K (STRATA_KV_ROT=1) are distinct formats (+16): their bytes mean nothing
     // to a state that does not rotate, so a snapshot or prompt checkpoint taken with the rotation never restores
@@ -468,15 +469,17 @@ bool park_host_memcpy_on() {
 }
 
 uint8_t* host_cpu_ptr(const QsaState& st, void* alias, size_t need) {
-    if (!alias) return nullptr;
-    if (st.host_cpu_base && st.host_device_base && st.host_allocation_bytes > 0) {
-        const uintptr_t a = reinterpret_cast<uintptr_t>(alias);
-        const uintptr_t b = reinterpret_cast<uintptr_t>(st.host_device_base);
-        if (a >= b && a - b <= st.host_allocation_bytes && need <= st.host_allocation_bytes - (a - b)) {
-            return st.host_cpu_base + (a - b);
-        }
+    return verified_host_alias(st.host_cpu_base, st.host_device_base, st.host_allocation_bytes, alias, need);
+}
+
+bool host_parts(const QsaState& st, const std::array<void*, 5>& aliases,
+                const std::array<size_t, 5>& sizes, std::array<uint8_t*, 4>& ptrs) {
+    if (st.kv_mode == 0) return false;
+    for (size_t i = 0; i < ptrs.size(); ++i) {
+        ptrs[i] = sizes[i] ? host_cpu_ptr(st, aliases[i], sizes[i]) : nullptr;
+        if (sizes[i] && !ptrs[i]) return false;
     }
-    return static_cast<uint8_t*>(alias);
+    return true;
 }
 
 int park_copy_threads() {
@@ -583,6 +586,15 @@ void parallel_host_memcpy(const std::vector<HostCopySpan>& spans) {
         if (!conversation_detail::add(needed, parts)) { needed = (std::numeric_limits<size_t>::max)(); break; }
     }
     if (needed == 0) return;
+    if (needed == 1) {
+        // One chunk cannot use more than one core. Do not start the pool
+        // for a short conversation or wake workers merely to find no work.
+        for (const auto& s : spans) if (s.n && s.dst != s.src) {
+            std::memcpy(s.dst, s.src, s.n);
+            core::progress_beat();
+        }
+        return;
+    }
     static HostCopyPool* pool = new HostCopyPool(park_copy_threads());
     thread_local std::vector<HostCopySpan> chunks;
     chunks.clear();
@@ -659,7 +671,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         // Pre-validate reusable prefixes and source buffers before mutating `image` metadata or buffers.
         size_t keep = 0;
         if (i == 4) {
-            if (index && idx_block > 0) {
+            if (index && g.has_indexer() && idx_block > 0) {
                 if (!conversation_detail::product(keep, {(uint64_t) (unchanged_tokens / idx_block), (uint64_t) g.idx_key_dim, sizeof(float)})) {
                     error = "conversation snapshot: reusable prefix overflow";
                     return false;
@@ -695,7 +707,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
     ParkAsync& a = park_async();
     image.dev_tag = a.slot != nullptr ? vram_kv().next_tag++ : 0;
-    const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
+    std::array<uint8_t*, 4> hsrcs{};
+    const bool fast_host = park_host_memcpy_on() && host_parts(st, src, sizes, hsrcs);
     const bool trace = park_trace_on();
     auto tick = [trace] { return trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
     auto elapsed_ms = [](std::chrono::steady_clock::time_point x, std::chrono::steady_clock::time_point y) {
@@ -721,7 +734,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                 }
             }
             if (delta > 0) {
-                const uint8_t* hsrc = host_cpu_ptr(st, src[i], sizes[i]);
+                const uint8_t* hsrc = hsrcs[i];
                 if (!dst[i]->visit(keep, delta, [&](uint8_t* p, size_t n, size_t at) {
                         if (n > 0 && p != hsrc + at) host_spans.push_back({p, hsrc + at, n});
                         return true;
@@ -972,15 +985,25 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     const auto src = pools(from);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
-    bool any_enqueued = false;
-    for (size_t i = 0; i < sizes.size(); ++i) {
-        if (!sizes[i]) continue;
-        if (!src[i] || !dst[i]) {
-            if (any_enqueued) drain_queued_on_error();
+    // Same-device slot admission has already synchronized its source
+    // and target stages. On verified streamed host pools, use the existing
+    // parallel CPU copy rather than a GPU runtime transfer between host
+    // aliases. Opt-in pending physical throughput/visibility measurement.
+    std::array<uint8_t*, 4> hsrc{}, hdst{};
+    const std::array<size_t, 4> host_sizes{sizes[0], sizes[1], sizes[2], sizes[3]};
+    const bool host_direct = ::strata::platform::env_bool("STRATA_SLOT_COPY_HOST_MEMCPY", false) &&
+        host_parts(from, src, sizes, hsrc) && host_parts(to, dst, sizes, hdst) &&
+        nonoverlapping_host_copies(hsrc, hdst, host_sizes);
+    for (size_t i = 0; i < sizes.size(); ++i)
+        if (sizes[i] && (!src[i] || !dst[i])) {
             error = "conversation snapshot: missing state buffer";
             return false;
         }
-        if (dst[i] == src[i]) continue;
+    bool any_enqueued = false;
+    // Enqueue the pooled index first so D2D can overlap the host planes.
+    const size_t start = host_direct ? 4 : 0;
+    for (size_t i = start; i < sizes.size(); ++i) {
+        if (!sizes[i] || dst[i] == src[i]) continue;
         const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], true);
         if (e != cudaSuccess) {
             if (any_enqueued) drain_queued_on_error();
@@ -988,6 +1011,20 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
             return false;
         }
         any_enqueued = true;
+    }
+    if (host_direct) {
+        try {
+            thread_local std::vector<HostCopySpan> spans;
+            spans.clear();
+            for (size_t i = 0; i < host_sizes.size(); ++i)
+                if (host_sizes[i] && hsrc[i] != hdst[i]) spans.push_back({hdst[i], hsrc[i], host_sizes[i]});
+            parallel_host_memcpy(spans);
+            spans.clear();
+        } catch (const std::exception&) {
+            if (any_enqueued) drain_queued_on_error();
+            error = "conversation snapshot direct host copy: planning allocation failed";
+            return false;
+        }
     }
     if (!queued && any_enqueued && !sync_queued(error)) return false;
     if (queued && any_enqueued && to.kv_mode != 0) {
@@ -1058,14 +1095,15 @@ bool restore_kv_parts(const ConversationKv& image, const QsaState& st, const Mod
         error = "conversation snapshot: background K/V transfer failed";
         return false;
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
+    std::array<uint8_t*, 4> hdsts{};
+    if (park_host_memcpy_on() && host_parts(st, dst, sizes, hdsts)) {
         thread_local std::vector<HostCopySpan> host_spans;
         host_spans.clear();
         if (host_spans.capacity() < 16) host_spans.reserve(16);
         for (size_t i = 0; i < 4; ++i) {
             if (!sizes[i]) continue;
             if (!dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-            uint8_t* hdst = host_cpu_ptr(st, dst[i], sizes[i]);
+            uint8_t* hdst = hdsts[i];
             if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                     if (n > 0 && hdst + at != p) host_spans.push_back({hdst + at, p, n});
                     return true;

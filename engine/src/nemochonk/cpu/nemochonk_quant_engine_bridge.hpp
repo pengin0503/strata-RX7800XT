@@ -239,80 +239,13 @@ inline constexpr uint32_t sk_superblock_bytes(StrataSkCodeId code) noexcept {
 
 // Exact parity with `engine/src/quant/types.cpp` and `strata-quant-common.h`.
 inline constexpr uint32_t gguf_block_size(StrataGgufTypeId id) noexcept {
-  switch (id) {
-    case StrataGgufTypeId::kF32:
-    case StrataGgufTypeId::kF16:
-    case StrataGgufTypeId::kBF16:
-      return 1U;
-    case StrataGgufTypeId::kQ4_0:
-    case StrataGgufTypeId::kQ4_1:
-    case StrataGgufTypeId::kQ5_0:
-    case StrataGgufTypeId::kQ5_1:
-    case StrataGgufTypeId::kQ8_0:
-    case StrataGgufTypeId::kQ8_1:
-    case StrataGgufTypeId::kIQ4_NL:
-    case StrataGgufTypeId::kMXFP4:
-      return 32U;
-    case StrataGgufTypeId::kNVFP4:
-    case StrataGgufTypeId::kQ2_0:
-      return 64U;
-    case StrataGgufTypeId::kQ1_0:
-      return 128U;
-    case StrataGgufTypeId::kQ2_K:
-    case StrataGgufTypeId::kQ3_K:
-    case StrataGgufTypeId::kQ4_K:
-    case StrataGgufTypeId::kQ5_K:
-    case StrataGgufTypeId::kQ6_K:
-    case StrataGgufTypeId::kQ8_K:
-    case StrataGgufTypeId::kIQ2_XXS:
-    case StrataGgufTypeId::kIQ2_XS:
-    case StrataGgufTypeId::kIQ3_XXS:
-    case StrataGgufTypeId::kIQ1_S:
-    case StrataGgufTypeId::kIQ3_S:
-    case StrataGgufTypeId::kIQ2_S:
-    case StrataGgufTypeId::kIQ4_XS:
-    case StrataGgufTypeId::kIQ1_M:
-      return 256U;
-    case StrataGgufTypeId::kNone:
-    default:
-      return 0U;
-  }
+  const auto* layout = ggml_block_layout(static_cast<uint32_t>(id));
+  return layout ? layout->elements : 0U;
 }
 
 inline constexpr uint32_t gguf_block_bytes(StrataGgufTypeId id) noexcept {
-  switch (id) {
-    case StrataGgufTypeId::kF32: return 4U;
-    case StrataGgufTypeId::kF16: return 2U;
-    case StrataGgufTypeId::kBF16: return 2U;
-    case StrataGgufTypeId::kQ4_0: return 18U;
-    case StrataGgufTypeId::kQ4_1: return 20U;
-    case StrataGgufTypeId::kQ5_0: return 22U;
-    case StrataGgufTypeId::kQ5_1: return 24U;
-    case StrataGgufTypeId::kQ8_0: return 34U;
-    case StrataGgufTypeId::kQ8_1: return 36U;
-    case StrataGgufTypeId::kQ2_K: return 84U;
-    case StrataGgufTypeId::kQ3_K: return 110U;
-    case StrataGgufTypeId::kQ4_K: return 144U;
-    case StrataGgufTypeId::kQ5_K: return 176U;
-    case StrataGgufTypeId::kQ6_K: return 210U;
-    case StrataGgufTypeId::kQ8_K: return 292U;
-    case StrataGgufTypeId::kIQ2_XXS: return 66U;
-    case StrataGgufTypeId::kIQ2_XS: return 74U;
-    case StrataGgufTypeId::kIQ3_XXS: return 98U;
-    case StrataGgufTypeId::kIQ1_S: return 50U;
-    case StrataGgufTypeId::kIQ4_NL: return 18U;
-    case StrataGgufTypeId::kIQ3_S: return 110U;
-    case StrataGgufTypeId::kIQ2_S: return 82U;
-    case StrataGgufTypeId::kIQ4_XS: return 136U;
-    case StrataGgufTypeId::kIQ1_M: return 56U;
-    case StrataGgufTypeId::kMXFP4: return 17U;
-    case StrataGgufTypeId::kNVFP4: return 36U;
-    case StrataGgufTypeId::kQ1_0: return 18U;
-    case StrataGgufTypeId::kQ2_0: return 18U;
-    case StrataGgufTypeId::kNone:
-    default:
-      return 0U;
-  }
+  const auto* layout = ggml_block_layout(static_cast<uint32_t>(id));
+  return layout ? layout->bytes : 0U;
 }
 
 inline constexpr bool is_power_of_two_u32(uint32_t v) noexcept {
@@ -426,6 +359,23 @@ class QuantEngineBridgeRegistry {
     if (contract.codec_id.empty() || contract.block_size == 0U || contract.bytes_per_block == 0U) {
       return false;
     }
+    const auto direct = contracts_.find(contract.codec_id);
+    // Existing named formats retain their physical and activation semantics.
+    // Attaching a faster implementation uses bind_dot_kernel instead.
+    if (direct != contracts_.end() &&
+        (direct->second.block_size != contract.block_size ||
+         direct->second.bytes_per_block != contract.bytes_per_block ||
+         direct->second.gguf_type_id != contract.gguf_type_id ||
+         direct->second.sk_code_id != contract.sk_code_id ||
+         direct->second.activation_format != contract.activation_format)) return false;
+    if (aliases_.find(contract.codec_id) != aliases_.end()) return false;
+    if (contract.gguf_type_id != StrataGgufTypeId::kNone) {
+      const auto* physical = ggml_block_layout(static_cast<uint32_t>(contract.gguf_type_id));
+      if (physical && (physical->elements != contract.block_size ||
+                       physical->bytes != contract.bytes_per_block)) return false;
+      const auto* existing = find_by_gguf_type(contract.gguf_type_id);
+      if (existing && existing->codec_id != contract.codec_id) return false;
+    }
     if (contract.alignment_bytes == 0U) {
       contract.alignment_bytes = kStrataCacheLineBytes;
     }
@@ -473,6 +423,7 @@ class QuantEngineBridgeRegistry {
   bool register_alias(std::string alias_name, std::string canonical_codec_id) {
     if (alias_name.empty() || canonical_codec_id.empty()) return false;
     if (contracts_.find(canonical_codec_id) == contracts_.end()) return false;
+    if (contracts_.find(alias_name) != contracts_.end()) return alias_name == canonical_codec_id;
     aliases_[std::move(alias_name)] = std::move(canonical_codec_id);
     return true;
   }
@@ -490,11 +441,12 @@ class QuantEngineBridgeRegistry {
   // Verifies block-size & cache-line alignment parity against `QuantCodecRegistry`.
   bool verify_codec_registry_parity(const QuantCodecRegistry& codec_reg,
                                     std::string_view codec_id) const {
-    const auto spec = codec_reg.find(codec_id);
+    const auto* spec = codec_reg.find_spec(codec_id);
     const QuantEngineContract* contract = find_contract(codec_id);
     if (!spec || !contract) return false;
     if (spec->block_size != contract->block_size) return false;
     if (spec->alignment_bytes != contract->alignment_bytes) return false;
+    if (spec->exact_block_bytes && spec->exact_block_bytes != contract->bytes_per_block) return false;
     return true;
   }
 

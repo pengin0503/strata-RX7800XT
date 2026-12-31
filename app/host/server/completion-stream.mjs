@@ -36,6 +36,7 @@ export async function readCompletionStream({
   now = Date.now,
   fatalUtf8 = false,
   strictFrames = false,
+  cancelOnTermination = true,
 }) {
   const decoder = new TextDecoder('utf-8', { fatal: fatalUtf8 });
   let pending = '';
@@ -48,7 +49,7 @@ export async function readCompletionStream({
   let trailDeadline = null;
   let trailTimer = null;
   let wakeTrail = null;
-  let abortCleanup = null;
+  let activeAbort = null;
   let trailTimedOut = false;
   let frames = 0;
   let invalidFrames = 0;
@@ -74,21 +75,22 @@ export async function readCompletionStream({
     trailTimer?.unref?.();
   };
 
-  // The user's abort wins over a blocked read even when no external abort
-  // listener cancels the reader for us.
+  // One listener for the whole generation, not one registration/removal
+  // per network read. Only the current blocked reader has a reject callback.
+  const onAbort = () => activeAbort?.(signal.reason ?? new Error('Aborted'));
   const raceWithAbort = (promise) => {
     if (!signal) return promise;
-    if (signal.aborted) return Promise.reject(signal.reason ?? new Error('Aborted'));
+    if (signal.aborted) {
+      // read() may synchronously cause an abort while returning a rejected
+      // promise. Observe that promise even though the abort has won.
+      void promise.catch(()=>{});
+      return Promise.reject(signal.reason ?? new Error('Aborted'));
+    }
     return new Promise((resolve, reject) => {
-      const onAbort = () => {
-        abortCleanup = null;
-        reject(signal.reason ?? new Error('Aborted'));
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-      abortCleanup = () => signal.removeEventListener('abort', onAbort);
+      activeAbort = reject;
       promise.then(
-        (value) => { abortCleanup?.(); abortCleanup = null; resolve(value); },
-        (err) => { abortCleanup?.(); abortCleanup = null; reject(err); },
+        (value) => { if(activeAbort===reject)activeAbort=null; resolve(value); },
+        (err) => { if(activeAbort===reject)activeAbort=null; reject(err); },
       );
     });
   };
@@ -98,7 +100,10 @@ export async function readCompletionStream({
   const readWithDeadline = (readPromise) => {
     if (trailDeadline === null) return readPromise;
     const remaining = trailDeadline - now();
-    if (remaining <= 0) return Promise.resolve({ trailTimeout: true });
+    if (remaining <= 0) {
+      void readPromise.catch(()=>{});
+      return Promise.resolve({ trailTimeout: true });
+    }
     return new Promise((resolve, reject) => {
       wakeTrail = () => {
         wakeTrail = null;
@@ -145,6 +150,7 @@ export async function readCompletionStream({
     const reason = parsed.choices?.[0]?.finish_reason;
     if (reason) finishReason = reason;
     onEvent?.(parsed);
+    signal?.throwIfAborted();
     if (reason) armTrail();
   };
   const flushEvent = () => {
@@ -157,6 +163,7 @@ export async function readCompletionStream({
     dispatch(obj);
   };
   try {
+    signal?.addEventListener('abort', onAbort, { once: true });
     for (;;) {
       signal?.throwIfAborted();
       if (trailDeadline !== null && now() >= trailDeadline) {
@@ -229,9 +236,9 @@ export async function readCompletionStream({
     }
   } finally {
     clearTrail();
-    abortCleanup?.();
-    abortCleanup = null;
-    if (trailTimedOut || signal?.aborted) await cancelBounded();
+    signal?.removeEventListener('abort', onAbort);
+    activeAbort = null;
+    if (cancelOnTermination && (trailTimedOut || signal?.aborted)) await cancelBounded();
   }
   return { doneSignal, finishReason, trailTimedOut, eofBeforeDone, frames, invalidFrames };
 }

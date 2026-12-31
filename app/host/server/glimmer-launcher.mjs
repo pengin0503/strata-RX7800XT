@@ -2,13 +2,15 @@ import { backendEnvironment } from './rx7800xt/os-runtime-profile.mjs';
 import { discoverRx7800XtCard } from './rx7800xt/linux-rocm-telemetry.mjs';
 import { readFile } from 'node:fs/promises';
 import { swiftLaunch } from './swift-desktop.mjs';
-import { inspectGgufSet } from './local-models.mjs';
+import { assertGgufSetCurrent, inspectGgufSet } from './local-models.mjs';
+import { assertNoTargetSwap, createOffloadReceipt, discoverLlamaTarget, llamaBinaryIdentity, planTargetGpu } from './llama-target-plan.mjs';
+import { classifyGguf } from './desktop-model-picker.mjs';
 /**
  * Managed local launcher for `strata-glimmer --serve` (Muse Glimmer 1.5-30B on RX 7800 XT).
  * Exposes start/stop/status/LoRA scale controls for the Strata Desktop App and registers
  * the running OpenAI-compatible SSE endpoint into `modelProviders`.
  */
-import { kfdVramCapEnv } from './rx7800xt/vram-budget.mjs';
+import { explicitVramCapMiB, kfdVramCapEnv } from './rx7800xt/vram-budget.mjs';
 import { createServer } from 'node:net';
 import { createHash, randomUUID } from 'node:crypto';
 import { modelLoadLog } from './model-load-log.mjs';
@@ -281,7 +283,7 @@ async function waitForVramRelease(baseline) {
 }
 
 // One owner of the local inference process, including the Swift HTTP bridge.
-export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaBin = findLlamaServer() } = {}) {
+export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaBin = findLlamaServer(), readSwap = () => readFile('/proc/swaps', 'utf8') } = {}) {
   const repoRoot = resolve(process.env.STRATA_DESKTOP_REPO || rootDir || join(process.cwd(), '..', '..'));
   let child = null;
   let baseline = null;
@@ -307,6 +309,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
   let lastError = '';
   // KFD serves status and chat serially. Never reuse a snapshot across processes.
   const snapshots = new WeakMap();
+  const launchKeys = new WeakMap();
 
   const baseUrlOf = (port = DEFAULT_PORT) => `http://${DEFAULT_HOST}:${port}`;
 
@@ -327,7 +330,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       if (!data.data?.some(m => m.id === config.alias)) return null;
       return { status: 'ok', backend: config.backend === 'swift' ? 'Swift' : 'llama-server', model: basename(config.modelPath),
         model_path: config.modelPath, max_ctx: config.effectiveCtx ?? config.ctx,
-        ...(config.backend==='llama'?{requested_ctx:config.ctx,context_evidence:config.effectiveCtx===undefined?'requested-only':'server-reported'}:{}),
+        ...(config.backend==='llama'?{requested_ctx:config.ctx,context_evidence:config.effectiveCtx===undefined?'requested-only':'server-reported',...(config.offloadReceipt?{gpu_offload:config.offloadReceipt}:{})}:{}),
         dflash2: config.dflash2, loras: [] };
     } catch {
       return null;
@@ -497,6 +500,14 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
 
   async function launch(opts, signal) {
     if (opts.backend != null && !['auto','glimmer','hip','kfd','swift','llama'].includes(opts.backend)) throw new Error('Unknown local model backend.');
+    if (opts.backend==='auto'&&typeof opts.modelPath==='string'&&/\.gguf$/i.test(opts.modelPath)) {
+      // Auto is explicit: use the same complete artifact/geometry classifier
+      // as the picker, rather than accidentally launching Glimmer on any GGUF.
+      const model=inspectGgufSet(resolve(opts.modelPath));
+      const {engine}=classifyGguf(model);
+      const backend=engine==='glimmer'&&!executable(findGlimmerBinary(repoRoot))?'llama':engine;
+      return launch({...opts,backend,modelPath:model.file},signal);
+    }
     if (opts.backend === 'swift') {
       const swift = swiftLaunch(repoRoot, opts);
       try {
@@ -523,9 +534,30 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       const env = backendEnvironment(process.env);
       // Disable inherited server settings that could redirect the bind or select a remote model.
       for (const key of Object.keys(env)) if (key.startsWith('LLAMA_ARG_')) delete env[key];
+      if(process.platform==='linux')assertNoTargetSwap(await readSwap());
+      signal.throwIfAborted();
+      const gpu2=opts.gpu2??'auto';
+      const key=createHash('sha256').update(JSON.stringify([llamaBinaryIdentity(llamaBin),model.file,model.files.map(f=>f.identity),ctx,port,gpu2,Object.entries(env).sort(([a],[b])=>a.localeCompare(b))])).digest('hex');
+      // Reopening an identical already-ready model need not destroy its VRAM
+      // residency. This is opt-in and bound to the binary, all backing files,
+      // context, requested placement and launch environment. No unverified
+      // snapshot may establish readiness.
+      if(opts.reuseIfRunning===true&&child&&launchKeys.get(child)===key&&snapshots.has(child)){
+        const proc=child,live=await probeLive(activeConfig.port);
+        signal.throwIfAborted();assertGgufSetCurrent(model);
+        if(proc===child&&live?.status==='ok'&&live.gpu_offload){
+          operation.committed=true;
+          const selection=activeConfig.chatSelection;
+          if(!selection||!modelProviders?.list().connections.some(c=>c.id===selection.connectionId&&c.models.some(m=>m.id===selection.modelId)))ensureProviderRegistered(activeConfig.port,live,ctx);
+          return collectStatus(proc,live);
+        }
+      }
+      const discovery=await discoverLlamaTarget(llamaBin,env,signal);
+      const cap=explicitVramCapMiB(kfdVramCapEnv(env));
+      const placement=planTargetGpu({...discovery,model,mode:gpu2,replacing:Boolean(child),ctx,...(cap===null?{}:{amdCapMib:cap})});
       const args = ['--model', modelPath, '--host', DEFAULT_HOST, '--port', String(port), '--alias', alias,
-        '--ctx-size', String(ctx), '--parallel', '1', '--no-webui', '--no-warmup'];
-      return runManaged(signal, llamaBin, args, env, { backend: 'llama', alias, port, ctx, modelPath, dflash2: false });
+        '--ctx-size', String(ctx), '--parallel', '1', '--no-webui', '--no-warmup', ...placement.args];
+      return runManaged(signal, llamaBin, args, env, { backend: 'llama', alias, port, ctx, modelPath, dflash2: false, gpu2, placement },()=>{assertGgufSetCurrent(model);discovery.assertCurrent();},key);
     }
     const binPath = opts.backend === 'kfd' ? findGlimmerKfdBinary(repoRoot) : findGlimmerBinary(repoRoot, { hipOnly: opts.backend === 'hip' });
     if (opts.backend === 'kfd' && !executable(binPath)) {
@@ -639,12 +671,13 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     });
   }
 
-  async function runManaged(signal, binPath, args, env, config) {
+  async function runManaged(signal, binPath, args, env, config, assertInputs = null, key = null) {
     signal.throwIfAborted();
     Object.assign(operation.info, { modelPath: config.modelPath, backend: config.backend });
     const reusePort = child && activeConfig?.port === config.port;
     if (!reusePort) config.port = await checkPort(config.port);
     signal.throwIfAborted();
+    assertInputs?.();
     if (child) {
       operation.info.phase = 'releasing';
       await stopChild();
@@ -656,17 +689,21 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     args[args.indexOf('--port') + 1] = String(port);
     baseline = await vramBaseline();
     signal.throwIfAborted();
+    assertInputs?.();
     lastError = '';
     activeConfig = config;
     const proc = spawn(binPath, args, { env, stdio: ['ignore', 'ignore', 'pipe'] });
     child = proc;
+    if(key!==null)launchKeys.set(proc,key);
     operation.proc = proc;
     operation.info.phase = 'loading';
 
     let stderrTail = '';
+    const offload=config.placement?createOffloadReceipt(config.placement.devices):null;
     let spawnErr = null;
     proc.stderr?.on('data', chunk => {
       stderrTail = (stderrTail + String(chunk)).slice(-16384);
+      offload?.push(chunk);
     });
     proc.on('error', err => {
       spawnErr = err;
@@ -700,6 +737,13 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       signal.throwIfAborted();
       if (child === proc && live?.status === 'ok') {
         if(config.backend==='llama'){
+          const observed=offload?.result();
+          if(!observed || (config.placement.requestedLayers!==null&&observed.total!==config.placement.requestedLayers)){
+            await stopChild();
+            throw new Error('llama-server did not confirm all layers on the selected target GPU(s). No chat provider was registered.');
+          }
+          config.offloadReceipt=observed;
+          live.gpu_offload=observed;
           await observeLlamaContext(config,signal);
           signal.throwIfAborted();
           if(child!==proc)throw new Error('Local model startup was superseded');
@@ -757,6 +801,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     if (!child) return;
     const proc = child;
     const previous = baseline;
+    const previousConfig=activeConfig;
     child = null;
     activeConfig = null;
     const exited = new Promise(resolve => {
@@ -782,6 +827,12 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
         // ignore
       }
       await Promise.race([exited, new Promise(r => setTimeout(r, 500))]);
+    }
+    if(proc.pid&&proc.exitCode===null&&!proc.signalCode){
+      // A sent signal does not prove exit. Retain ownership so that a retry
+      // cannot start another large model while this process may hold VRAM.
+      child=proc;activeConfig=previousConfig;
+      throw new Error('Previous model process has not exited. Refusing to start another model.');
     }
     await waitForVramRelease(previous);
   }

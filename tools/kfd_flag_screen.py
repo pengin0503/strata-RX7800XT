@@ -5,9 +5,10 @@ import json
 import re
 
 SORTED="STRATA_GLIMMER_DF2_SORTED_MERGE"
-COUNTER_FLAGS=("STRATA_KFD_PF_CU_TAIL","STRATA_CUDA_SM86_FUSE_Q45_M1","STRATA_CUDA_SM86_CP_ASYNC_MT1")
-FLAGS=(SORTED,*COUNTER_FLAGS)
-OBSERVABLE_FLAGS=(SORTED,)  # extend only when engine completion receipts exist
+PF_TAIL="STRATA_KFD_PF_CU_TAIL"
+COUNTER_FLAGS=("STRATA_CUDA_SM86_FUSE_Q45_M1","STRATA_CUDA_SM86_CP_ASYNC_MT1","STRATA_CUDA_SM86_FUSE_Q6_GU")
+FLAGS=(SORTED,PF_TAIL,*COUNTER_FLAGS)
+OBSERVABLE_FLAGS=FLAGS  # CUDA completion receipts supplied by the paired R6 engine patch
 DIGEST=re.compile(r"[a-f0-9]{64}")
 
 
@@ -38,18 +39,24 @@ def observe(name,requested,stdout,rows):
                 or neural>sum(counts) or selected!=(neural if requested else 0)):
             return None
         return dict(method="completed-neural-ib",selected=selected,neural=neural)
+    if name==PF_TAIL:
+        prefix="[STRATA FLAG] "+name+" "
+        lines=[v for v in stdout.splitlines() if v.startswith(prefix)]
+        if len(lines)!=1: return None
+        m=re.fullmatch(re.escape(prefix)+r"selected=(0|[1-9]\d*) eligible=([1-9]\d*)",lines[0])
+        if not m: return None
+        selected,eligible=map(int,m.groups())
+        if selected!=(eligible if requested else 0): return None
+        return dict(method="completed-eligible-prefill-projections",selected=selected,eligible=eligible)
     if name in COUNTER_FLAGS:
-        # Contract for a future engine-emitted end-of-process execution counter.
-        # A requested flag, eligible shape, captured graph, or allocated scratch
-        # does not satisfy this contract. Current engines with no receipt fail.
         prefix="[STRATA FLAG] "+name+" "
         lines=[line for line in stdout.splitlines() if line.startswith(prefix)]
         if len(lines)!=1: return None
-        match=re.fullmatch(re.escape(prefix)+r"selected=(0|[1-9]\d*)",lines[0])
-        if not match: return None
-        count=int(match[1])
-        if (count>0)!=bool(requested): return None
-        return dict(method="runtime-selected-executions",selected=count)
+        m=re.fullmatch(re.escape(prefix)+r"selected=(0|[1-9]\d*) eligible=([1-9]\d*)",lines[0])
+        if not m:return None
+        selected,eligible=map(int,m.groups())
+        if selected!=(eligible if requested else 0):return None
+        return dict(method="completed-eligible-cuda-executions",selected=selected,eligible=eligible)
     return None
 
 
@@ -62,6 +69,7 @@ def evaluate(base,cand,name,compare,suites):
         envs=[]
         originals=[]
         neural_counts=[]
+        eligible_counts=[]
         for side, rep, requested in (("baseline",base,0),("candidate",cand,1)):
             trial=rep.get("flag_trial") or {}
             need(trial.get("name")==name and type(trial.get("requested")) is int
@@ -88,14 +96,26 @@ def evaluate(base,cand,name,compare,suites):
                      and receipt["selected"]==(neural if requested else 0),
                      f"{side}: sorted-merge successful neural IB receipt missing")
                 neural_counts.append(neural)
+            elif name==PF_TAIL:
+                eligible=receipt.get("eligible")
+                need(type(eligible) is int and eligible>0
+                     and receipt.get("method")=="completed-eligible-prefill-projections"
+                     and type(receipt.get("selected")) is int
+                     and receipt["selected"]==(eligible if requested else 0),
+                     f"{side}: eligible PF projection completion receipt missing")
+                eligible_counts.append(eligible)
             else:
-                selected=receipt.get("selected")
-                need(receipt.get("method")=="runtime-selected-executions" and type(selected) is int
-                     and (selected>0 if requested else selected==0),
-                     f"{side}: actual selected execution counter missing or wrong")
+                eligible=receipt.get("eligible")
+                need(type(eligible) is int and eligible>0
+                     and receipt.get("method")=="completed-eligible-cuda-executions"
+                     and type(receipt.get("selected")) is int
+                     and receipt["selected"]==(eligible if requested else 0),
+                     f"{side}: eligible CUDA completion receipt missing")
+                eligible_counts.append(eligible)
             if name.startswith("STRATA_CUDA_"):
                 need(rep.get("gpu2") in ("cuda","auto"),f"{side}: CUDA trial not on a CUDA placement")
         if name==SORTED: need(neural_counts[0]==neural_counts[1],"completed neural IB count changed")
+        if name!=SORTED: need(eligible_counts[0]==eligible_counts[1],"completed eligible operation count changed")
         need(envs[0]==envs[1],"other environment changed")
         need(originals[0]!=originals[1],"full environment did not change")
         for key in ("scope","gpu2","ffn_split_nv","gpu2_plans","gpu2_graph_disabled","dflash2",

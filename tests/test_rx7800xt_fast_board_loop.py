@@ -7,6 +7,7 @@ Compatible with both `pytest` and `python3 -m unittest`.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -375,6 +376,7 @@ print(f'decode                   {a.max_new} tokens in 10.0 ms  ->  100.00 tok/s
                 "build_started_epoch": started_epoch,
                 "build_finished_epoch": time.time(),
                 "target_binary_sizes_bytes": {"strata": binary.stat().st_size},
+                "target_binary_artifacts":{"strata":{"path":"strata","identity":list(fbl.stat_identity(binary.stat()))}},
                 "git_commit": "abcdef123456",
                 "targets": ["strata"],
                 "total_s": 15.0,
@@ -386,10 +388,29 @@ print(f'decode                   {a.max_new} tokens in 10.0 ms  ->  100.00 tok/s
         self.assertIsNotNone(report["timings"]["edit_to_first_valid_result_s"])
         self.assertGreaterEqual(report["timings"]["edit_to_first_valid_result_s"], 42.0)
         self.assertTrue(report["timings"]["edit_timestamp_source"].startswith("build_meta:"))
+        # An in-place same-size replacement with restored mtime must not
+        # accidentally borrow the preceding build's elapsed-time receipt.
+        previous=binary.stat()
+        binary.write_bytes(b"x"*previous.st_size)
+        os.utime(binary,ns=(previous.st_atime_ns,previous.st_mtime_ns))
+        _, stale_source=fbl.resolve_edit_timestamp(cfg,time.time())
+        self.assertFalse(stale_source.startswith("build_meta:"))
         cfg.binary = str(self.fake_bin)  # same basename/bytes, not the artifact from that build
         ts, source = fbl.resolve_edit_timestamp(cfg, time.time())
         self.assertFalse(source.startswith("build_meta:"))
         self.assertNotEqual(ts, started_epoch)
+
+    def test_nested_binary_build_receipt_uses_exact_relative_artifact(self):
+        root=self.tmp_dir/"nested";(root/"bin").mkdir(parents=True)
+        binary=root/"bin"/"strata";binary.write_bytes(b"new artifact")
+        started=time.time()-3
+        (root/fbl.LAST_BUILD_META_FILENAME).write_text(json.dumps({
+            "build_started_epoch":started,"build_finished_epoch":time.time(),
+            "target_binary_artifacts":{"strata":{"path":"bin/strata","identity":list(fbl.stat_identity(binary.stat()))}}}))
+        cfg=self._base_cfg(binary=str(binary),build_dir="",edit_timestamp=None)
+        stamp,source=fbl.resolve_edit_timestamp(cfg,time.time())
+        self.assertEqual(stamp,started)
+        self.assertTrue(source.startswith("build_meta:"))
 
     # ------------------------------------------------------------------
     # 5. Stage 4 — Structured JSON + Markdown Report & Full Telemetry

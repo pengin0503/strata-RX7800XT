@@ -14,6 +14,9 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #include <utility>
+#include <type_traits>
+#include <new>
+#include <stdexcept>
 
 #if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "the front link's wire format is little-endian; both processes run on the same little-endian host"
@@ -135,8 +138,14 @@ bool read_exact(int fd, uint8_t* p, size_t n, const Deadline& d, int* got_fd, bo
 }
 
 bool send_frame_raw(int fd, Op op, uint64_t seq, int64_t a, int64_t b, int64_t c,
-                    const uint8_t* payload, size_t payload_len, int pass_fd, int timeout_ms, std::string& err) {
-    if (payload_len > kLinkMaxPayload) { err = "front link: payload too large"; return false; }
+                    const uint8_t* payload, size_t payload_len, int pass_fd, int timeout_ms, std::string& err,
+                    const uint8_t* payload2 = nullptr, size_t len2 = 0,
+                    const uint8_t* payload3 = nullptr, size_t len3 = 0) {
+    if (payload_len > kLinkMaxPayload || len2 > kLinkMaxPayload - payload_len ||
+        len3 > kLinkMaxPayload - payload_len - len2) {
+        err = "front link: payload too large"; return false;
+    }
+    const size_t total_len = payload_len + len2 + len3;
     uint8_t head[kHeader];
     uint8_t* p = head;
     put<uint32_t>(p, kLinkMagic);
@@ -146,22 +155,27 @@ bool send_frame_raw(int fd, Op op, uint64_t seq, int64_t a, int64_t b, int64_t c
     put<int64_t>(p, a);
     put<int64_t>(p, b);
     put<int64_t>(p, c);
-    put<uint32_t>(p, (uint32_t) payload_len);
+    put<uint32_t>(p, (uint32_t) total_len);
     put<uint32_t>(p, 0);
     const Deadline d(timeout_ms);
     size_t sent = 0;
-    if (pass_fd >= 0 || payload_len > 0) {
-        // Run/Prefill/Images carry both a header and raw payload. Offer them in one
-        // nonblocking zero-copy scatter/gather syscall; a descriptor rides the first bytes.
-        struct iovec iov[2] {};
-        iov[0].iov_base = head;
-        iov[0].iov_len = kHeader;
-        iov[1].iov_base = const_cast<uint8_t*>(payload);   // sendmsg does not modify its input
-        iov[1].iov_len = payload_len;
+    const uint8_t* segments[] = {head, payload, payload2, payload3};
+    const size_t lengths[] = {kHeader, payload_len, len2, len3};
+    if (pass_fd >= 0 || total_len > 0) {
+        // Borrow the already-contiguous typed source segments, including
+        // images crossing the position/embedding boundary. One sendmsg,
+        // no full-size packing buffer or change to wire bytes.
+        struct iovec iov[4] {};
+        size_t niov = 0;
+        for (size_t i = 0; i < 4; ++i) {
+            if (!lengths[i]) continue;
+            iov[niov].iov_base = const_cast<uint8_t*>(segments[i]);
+            iov[niov++].iov_len = lengths[i];
+        }
         alignas(struct cmsghdr) char ctl[CMSG_SPACE(sizeof(int))] {};
         struct msghdr msg {};
         msg.msg_iov = iov;
-        msg.msg_iovlen = payload_len == 0 ? 1 : 2;
+        msg.msg_iovlen = niov;
         if (pass_fd >= 0) {
             msg.msg_control = ctl;
             msg.msg_controllen = sizeof ctl;
@@ -187,10 +201,12 @@ bool send_frame_raw(int fd, Op op, uint64_t seq, int64_t a, int64_t b, int64_t c
             break;
         }
     }
-    if (sent < kHeader && !write_rest(fd, head + sent, kHeader - sent, d, err)) return false;
-    const size_t payload_sent = sent > kHeader ? sent - kHeader : 0;
-    return payload_sent == payload_len ||
-           write_rest(fd, payload + payload_sent, payload_len - payload_sent, d, err);
+    for (size_t i = 0; i < 4; ++i) {
+        if (sent >= lengths[i]) { sent -= lengths[i]; continue; }
+        if (!write_rest(fd, segments[i] + sent, lengths[i] - sent, d, err)) return false;
+        sent = 0;
+    }
+    return true;
 }
 
 bool send_reply(int fd, uint64_t seq, bool ok, const std::string& text, std::string& err) {
@@ -309,10 +325,133 @@ bool parse_hello(const Frame& f, int got, LinkIdentity& id, SharedRegion& region
     return SharedRegion::adopt(got, sizes, region, why);   // adopt owns `got` from here
 }
 
+/// Incremental parser for the existing v5 wire. Only the current wire frame,
+/// one header/span, and the final typed vectors are resident. Validate the
+/// complete layout before allocating any embedding storage.
+struct ImageInput {
+    FrontImages value;
+    size_t total = 0, consumed = 0, n_img = 0, n_pos = 0, n_rows = 0;
+    size_t pos_bytes = 0, row_bytes = 0;
+    uint8_t scratch[kImagesHeader]{};
+    size_t have = 0;
+    int64_t end = 0;
+    uint64_t rows = 0;
+    bool header = false, spans_done = false;
+
+    bool take(const uint8_t*& p, size_t& n, size_t want) {
+        const size_t k = std::min(n, want - have);
+        if (k) std::memcpy(scratch + have, p, k);
+        have += k;
+        p += k;
+        n -= k;
+        return have == want;
+    }
+
+    bool append(int64_t advertised_total, int64_t off, const uint8_t* p, size_t n,
+                const LinkIdentity& id, std::string& why) {
+        if (off == 0) {
+            *this = {};
+            if (advertised_total < (int64_t) kImagesHeader ||
+                uint64_t(advertised_total) > SIZE_MAX) {
+                why = "bad image input piece"; return false;
+            }
+            total = size_t(advertised_total);
+        }
+        if (advertised_total < 0 || uint64_t(advertised_total) != total || off < 0 ||
+            uint64_t(off) != consumed || n == 0 || n > total - consumed) {
+            why = "bad image input piece"; return false;
+        }
+        consumed += n;
+        if (!header) {
+            if (!take(p, n, kImagesHeader)) return true;
+            const uint8_t* q = scratch;
+            if (get<uint32_t>(q) != kImagesMagic) { why = "not an image input"; return false; }
+            (void) get<uint32_t>(q);
+            const int64_t len = get<int64_t>(q);
+            const uint64_t ni = get<uint64_t>(q), np = get<uint64_t>(q), nr = get<uint64_t>(q);
+            if (len < 1 || len > id.max_context || id.n_embd <= 0) {
+                why = "image input: bad prompt length"; return false;
+            }
+            // Bound using division and subtracting from the advertised size:
+            // no count multiplication (including max_context*n_embd) can wrap.
+            auto count_fits = [](uint64_t count, uint64_t max, uint64_t mul) {
+                return max > UINT64_MAX / mul || count <= max * mul;
+            };
+            if (ni > uint64_t(len) || !count_fits(np, uint64_t(id.max_context) + 4096, 3) ||
+                np % 3 != 0 || !count_fits(nr, uint64_t(len), uint64_t(id.n_embd))) {
+                why = "image input: bad counts"; return false;
+            }
+            size_t left = total - kImagesHeader;
+            auto consume = [&](uint64_t count, size_t width) {
+                if (count > left / width) return false;
+                left -= size_t(count) * width;
+                return true;
+            };
+            if (!consume(ni, 24) || !consume(np, sizeof(int32_t)) ||
+                !consume(nr, sizeof(float)) || left != 0) {
+                why = "image input: bad size"; return false;
+            }
+            if ((ni == 0) != (np == 0)) {
+                why = "image input: a position table goes with images and only with them"; return false;
+            }
+            value.n = len;
+            n_img = size_t(ni); n_pos = size_t(np); n_rows = size_t(nr);
+            // No allocation from unreceived span counts. Build spans as they
+            // arrive, so a rejected first span never reserves a huge table.
+            header = true;
+            have = 0;
+        }
+        while (value.images.size() < n_img) {
+            if (!take(p, n, 24)) return true;
+            const uint8_t* q = scratch;
+            ImageSpan span;
+            span.start = get<int64_t>(q);
+            span.hash = get<uint64_t>(q);
+            span.rows = get<int64_t>(q);
+            if (span.start < end || span.rows < 1 || span.rows > value.n - span.start) {
+                why = "image input: images outside the prompt or out of order"; return false;
+            }
+            end = span.start + span.rows;
+            rows += uint64_t(span.rows);
+            value.images.push_back(span);
+            have = 0;
+        }
+        if (!spans_done) {
+            if (n_rows % size_t(id.n_embd) != 0 || rows != n_rows / size_t(id.n_embd)) {
+                why = "image input: the rows do not match the images"; return false;
+            }
+            spans_done = true;
+        }
+        auto copy = [&](auto& v, size_t count, size_t& offset) {
+            constexpr size_t width = sizeof(typename std::decay_t<decltype(v)>::value_type);
+            const size_t k = std::min(n, count * width - offset);
+            if (k) {
+                // Reserve once but construct only received cells. In
+                // particular, a truncated row stream never zero-touches its
+                // claimed (potentially multi-GiB) full embedding allocation.
+                if (v.capacity() < count) v.reserve(count);
+                const size_t used = offset + k;
+                v.resize(used / width + (used % width != 0));
+                std::memcpy(reinterpret_cast<uint8_t*>(v.data()) + offset, p, k);
+            }
+            offset += k; p += k; n -= k;
+        };
+        copy(value.mrope, n_pos, pos_bytes);
+        copy(value.rows, n_rows, row_bytes);
+        if (n != 0) { why = "image input: bad size"; return false; }
+        return true;
+    }
+
+    bool complete() const {
+        return total != 0 && consumed == total && spans_done &&
+               pos_bytes == n_pos * sizeof(int32_t) && row_bytes == n_rows * sizeof(float);
+    }
+};
+
 int serve_loop(int fd, FrontBackend& backend, std::string& err, bool greeted, LinkIdentity id) {
     int window = 0;   // the rows of the window that waits for its commit
     int pl_t[2] = {0, 0};   // the rows of each parity's last pipelined window (0: none since the last other operation)
-    std::vector<uint8_t> images;   // the image input received so far (Op::Images)
+    ImageInput images;   // typed, incremental image input received so far (Op::Images)
     int pf_pending = -1;           // the prompt row buffer of the chunk read ahead and not waited for (-1: none)
     Frame f;
     std::vector<int32_t> tok;      // reused across Run/PlRun/Prefill/PfStart to avoid per-RPC heap traffic
@@ -341,6 +480,10 @@ int serve_loop(int fd, FrontBackend& backend, std::string& err, bool greeted, Li
         }
         if (!greeted) return fatal("an operation before the hello");
         bool ok = false;
+        if (f.op != Op::Images && images.total != 0) {
+            // An interleaved request cannot resume an earlier partial image.
+            images = {};
+        }
         if (f.op != Op::PfStart && f.op != Op::PfWait) pf_pending = -1;   // (the backend waits for the chunk first)
         switch (f.op) {
         case Op::Run: {
@@ -427,25 +570,26 @@ int serve_loop(int fd, FrontBackend& backend, std::string& err, bool greeted, Li
             break;
         }
         case Op::Images: {   // one piece of a request's image input; the last one hands the whole to the backend
-            const int64_t total = f.a, off = f.b;
-            const uint64_t cap = kImagesHeader + (uint64_t) id.max_context * 24 + ((uint64_t) id.max_context + 4096) * 12 +
-                                 (uint64_t) id.max_context * (uint64_t) id.n_embd * 4;
-            if (off == 0) images.clear();
-            if (total < (int64_t) kImagesHeader || (uint64_t) total > cap || off != (int64_t) images.size() ||
-                f.payload.empty() || (uint64_t) off + f.payload.size() > (uint64_t) total) {
-                images.clear();
-                e = "bad image input piece";
+            if (window != 0) {
+                images = {};
+                std::vector<uint8_t>().swap(f.payload);
+                e = "a window is still waiting for its commit";
                 break;
             }
-            if (window != 0) { images.clear(); e = "a window is still waiting for its commit"; break; }
             pl_t[0] = pl_t[1] = 0;
-            if (off == 0) images.reserve((size_t) total);
-            images.insert(images.end(), f.payload.begin(), f.payload.end());
-            if ((int64_t) images.size() < total) { ok = true; break; }
-            FrontImages im;
-            ok = decode_images(images, id, im, e) && backend.images(im, e);
-            images.clear();
-            images.shrink_to_fit();
+            try {
+                ok = images.append(f.a, f.b, f.payload.data(), f.payload.size(), id, e);
+                if (ok && images.complete()) {
+                    ok = backend.images(images.value, e);
+                    images = {};
+                }
+            } catch (const std::bad_alloc&) {
+                ok = false; e = "image input: allocation failed";
+            } catch (const std::length_error&) {
+                ok = false; e = "image input: allocation too large";
+            }
+            if (!ok) images = {};
+            if (images.total == 0) std::vector<uint8_t>().swap(f.payload);
             break;
         }
         case Op::Shutdown:
@@ -585,45 +729,23 @@ std::vector<uint8_t> encode_images(const FrontImages& im) {
 
 bool decode_images(const std::vector<uint8_t>& bytes, const LinkIdentity& id, FrontImages& im, std::string& why) {
     if (bytes.size() < kImagesHeader) { why = "short image input"; return false; }
-    const uint8_t* p = bytes.data();
-    if (get<uint32_t>(p) != kImagesMagic) { why = "not an image input"; return false; }
-    (void) get<uint32_t>(p);
-    const int64_t n = get<int64_t>(p);
-    const uint64_t n_img = get<uint64_t>(p), n_mrope = get<uint64_t>(p), n_rows = get<uint64_t>(p);
-    if (n < 1 || n > id.max_context) { why = "image input: bad prompt length"; return false; }
-    // (every count bounded before it is multiplied)
-    const uint64_t max_cells = (uint64_t) id.max_context + 4096;
-    if (n_img > (uint64_t) n || n_mrope > max_cells * 3 || n_mrope % 3 != 0 || n_rows > (uint64_t) n * (uint64_t) id.n_embd) {
-        why = "image input: bad counts";
-        return false;
+    if (bytes.size() > size_t(INT64_MAX)) { why = "image input: bad size"; return false; }
+    ImageInput input;
+    try {
+        if (!input.append((int64_t) bytes.size(), 0, bytes.data(), bytes.size(), id, why)) return false;
+        if (!input.complete()) { why = "image input: bad size"; return false; }
+        im = std::move(input.value);
+        return true;
+    } catch (const std::bad_alloc&) {
+        why = "image input: allocation failed"; return false;
+    } catch (const std::length_error&) {
+        why = "image input: allocation too large"; return false;
     }
-    if (bytes.size() != kImagesHeader + n_img * 24 + n_mrope * sizeof(int32_t) + n_rows * sizeof(float)) {
-        why = "image input: bad size";
-        return false;
-    }
-    if ((n_img == 0) != (n_mrope == 0)) { why = "image input: a position table goes with images and only with them"; return false; }
-    im.n = n;
-    im.images.resize((size_t) n_img);
-    int64_t end = 0;
-    uint64_t rows = 0;
-    for (ImageSpan& s : im.images) {
-        s.start = get<int64_t>(p);
-        s.hash = get<uint64_t>(p);
-        s.rows = get<int64_t>(p);
-        if (s.start < end || s.rows < 1 || s.rows > n - s.start) { why = "image input: images outside the prompt or out of order"; return false; }
-        end = s.start + s.rows;
-        rows += (uint64_t) s.rows;
-    }
-    if (rows * (uint64_t) id.n_embd != n_rows) { why = "image input: the rows do not match the images"; return false; }
-    im.mrope.resize((size_t) n_mrope);
-    if (n_mrope > 0) { std::memcpy(im.mrope.data(), p, (size_t) n_mrope * sizeof(int32_t)); p += n_mrope * sizeof(int32_t); }
-    im.rows.resize((size_t) n_rows);
-    if (n_rows > 0) std::memcpy(im.rows.data(), p, (size_t) n_rows * sizeof(float));
-    return true;
 }
 
 bool RemoteFrontStage::call_raw(Op op, int64_t a, int64_t b, int64_t c,
-                                const void* payload, size_t payload_len, int pass_fd, std::string& err) {
+                                const void* payload, size_t payload_len, int pass_fd, std::string& err,
+                                const void* payload2, size_t len2, const void* payload3, size_t len3) {
     if (broken_) { err = broken_why_; return false; }
     auto broke = [&](const std::string& why) {
         broken_ = true;
@@ -634,7 +756,8 @@ bool RemoteFrontStage::call_raw(Op op, int64_t a, int64_t b, int64_t c,
     const uint64_t seq = ++seq_;
     std::string e;
     if (!send_frame_raw(fd_, op, seq, a, b, c, static_cast<const uint8_t*>(payload), payload_len,
-                        pass_fd, timeout_ms_, e)) {
+                        pass_fd, timeout_ms_, e, static_cast<const uint8_t*>(payload2), len2,
+                        static_cast<const uint8_t*>(payload3), len3)) {
         return broke(e);
     }
     const Recv r = recv_frame(fd_, reply_, nullptr, timeout_ms_, e);
@@ -712,10 +835,8 @@ bool RemoteFrontStage::session(SessionOp op, int64_t a, int64_t b, std::string& 
 
 bool RemoteFrontStage::images(FrontImages& im, std::string& err) {
     if (!greeted_) { err = "front link: no hello yet"; return false; }
-    // Never retain a full duplicate of a large vision request. Whole pieces
-    // inside mRoPE/rows borrow the contiguous typed source; only a piece
-    // spanning a segment boundary needs scratch. Keep the old number of RPCs
-    // and exact wire bytes (including arbitrary chunk boundaries).
+    // Send the prefix and typed position/row data without a copy even when
+    // they share one frame. The old chunk boundaries and RPC count remain.
     const size_t prefix_size = images_prefix_size(im);
     const size_t pos_bytes = im.mrope.size() * sizeof(int32_t);
     const size_t row_bytes = im.rows.size() * sizeof(float);
@@ -725,37 +846,26 @@ bool RemoteFrontStage::images(FrontImages& im, std::string& err) {
         return false;
     }
     const size_t total = prefix_size + pos_bytes + row_bytes;
-    if (total <= kLinkMaxPayload) {
-        const auto bytes = encode_images(im);
-        return call_raw(Op::Images, (int64_t)total, 0, 0, bytes.data(), total, -1, err);
-    }
     std::vector<uint8_t> prefix(prefix_size);
     write_images_prefix(prefix.data(), im);
     const uint8_t* segs[] = {prefix.data(), reinterpret_cast<const uint8_t*>(im.mrope.data()),
                             reinterpret_cast<const uint8_t*>(im.rows.data())};
     const size_t sizes[] = {prefix.size(), pos_bytes, row_bytes};
     size_t seg = 0, within = 0;
-    std::vector<uint8_t> scratch;
     for (size_t off = 0; off < total;) {
         const size_t len = std::min(kLinkMaxPayload, total - off);
-        while (within == sizes[seg]) { ++seg; within = 0; }
-        const uint8_t* bytes;
-        if (len <= sizes[seg] - within) {
-            bytes = segs[seg] + within;
-            within += len;
-        } else {
-            scratch.resize(len);
-            size_t done = 0;
-            while (done < len) {
-                while (within == sizes[seg]) { ++seg; within = 0; }
-                const size_t take = std::min(len - done, sizes[seg] - within);
-                std::memcpy(scratch.data() + done, segs[seg] + within, take);
-                within += take;
-                done += take;
-            }
-            bytes = scratch.data();
+        const uint8_t* pieces[3] = {};
+        size_t lengths[3] = {}, nparts = 0, done = 0;
+        while (done < len) {
+            while (within == sizes[seg]) { ++seg; within = 0; }
+            const size_t take = std::min(len - done, sizes[seg] - within);
+            pieces[nparts] = segs[seg] + within;
+            lengths[nparts++] = take;
+            within += take;
+            done += take;
         }
-        if (!call_raw(Op::Images, (int64_t)total, (int64_t)off, 0, bytes, len, -1, err)) return false;
+        if (!call_raw(Op::Images, (int64_t)total, (int64_t)off, 0,
+                      pieces[0], lengths[0], -1, err, pieces[1], lengths[1], pieces[2], lengths[2])) return false;
         off += len;
     }
     return true;

@@ -1,6 +1,10 @@
 #pragma once
 
+#if __has_include("strata/common/owned_string_map.hpp")
 #include "strata/common/owned_string_map.hpp"
+#else
+#include "../../include/strata/common/owned_string_map.hpp"
+#endif
 #include "nemochonk_config.hpp"
 #if __has_include("strata/common/checked_io.hpp")
 #include "strata/common/checked_io.hpp"
@@ -47,22 +51,40 @@ inline constexpr GgmlBlockLayout kGgmlBlockLayouts[] = {
     {23, "IQ4_XS", 256, 136}, {24, "I8", 1, 1},         {25, "I16", 1, 2},
     {26, "I32", 1, 4},        {27, "I64", 1, 8},        {28, "F64", 1, 8},
     {29, "IQ1_M", 256, 56},   {30, "BF16", 1, 2},       {39, "MXFP4", 32, 17},
-    {40, "NVFP4", 64, 36},
+    {40, "NVFP4", 64, 36},     {41, "Q1_0", 128, 18},       {42, "Q2_0", 64, 18},
 };
+
+inline constexpr const GgmlBlockLayout* ggml_block_layout(uint32_t id) noexcept {
+  for (const auto& layout : kGgmlBlockLayouts)
+    if (layout.id == id) return &layout;
+  return nullptr;
+}
+inline constexpr const GgmlBlockLayout* ggml_block_layout(std::string_view name) noexcept {
+  for (const auto& layout : kGgmlBlockLayouts)
+    if (layout.name == name) return &layout;
+  return nullptr;
+}
+
+// Physical fixed-block bytes are a different contract from nominal bpw or
+// executable-kernel support. row_width==0 is a flat packed wire (tail block
+// allowed); nonzero row_width is GGUF where every row must own full blocks.
+inline std::optional<uint64_t> fixed_block_wire_bytes(uint32_t block_elements, uint32_t block_bytes,
+                                                       uint64_t elements,
+                                                       uint64_t row_width = 0) noexcept {
+  if (!block_elements || !block_bytes) return std::nullopt;
+  if (row_width && (!elements || elements % row_width != 0 || row_width % block_elements != 0))
+    return std::nullopt;
+  const uint64_t blocks = elements / block_elements + (elements % block_elements != 0);
+  uint64_t bytes = 0;
+  if (!strata::common::checked_mul_u64(blocks, block_bytes, bytes)) return std::nullopt;
+  return bytes;
+}
 
 inline std::optional<uint64_t> ggml_tensor_bytes(uint32_t type_id, uint64_t row_width,
                                                  uint64_t num_elements) noexcept {
-  if (row_width == 0 || num_elements == 0 || num_elements % row_width != 0) return std::nullopt;
-  for (const auto& layout : kGgmlBlockLayouts) {
-    if (layout.id != type_id) continue;
-    uint64_t bytes = 0;
-    if (row_width % layout.elements != 0 ||
-        !strata::common::checked_mul_u64(num_elements / layout.elements, layout.bytes, bytes)) {
-      return std::nullopt;
-    }
-    return bytes;
-  }
-  return std::nullopt;
+  const auto* layout = ggml_block_layout(type_id);
+  if (!layout || !row_width) return std::nullopt;
+  return fixed_block_wire_bytes(layout->elements, layout->bytes, num_elements, row_width);
 }
 
 // Quantization-agnostic codec descriptor so future quantization formats (IQ3 variants,
@@ -77,6 +99,9 @@ struct QuantFormatSpec {
   bool supports_rdna3_gpu = true;
   bool supports_zen5_avx512 = true;
   bool reasoning_quality_safe = true;  // false for ultra-low uniform 2-bit quants prone to reasoning loops
+  // Zero means planning only/legacy nominal sizing. A custom fixed wire
+  // must declare the COMPLETE per-block size, including its scale/metadata.
+  uint32_t exact_block_bytes = 0;
 };
 
 inline uint64_t checked_mul_u64(uint64_t a, uint64_t b, bool* overflow = nullptr) noexcept {
@@ -126,39 +151,50 @@ inline uint16_t f32_to_fp16_bits_canonical(float f) noexcept {
 }
 
 // Computes packed byte footprint for `num_params` weights in a given QuantFormatSpec.
-// Uses exact integer ceiling arithmetic in milli-bits/weight, plus block alignment padding.
+// Fixed-wire descriptors use exact block bytes; planning-only formats retain
+// nominal integer ceiling arithmetic. Both include allocation alignment.
 inline uint64_t packed_weight_bytes(uint64_t num_params,
                                     const QuantFormatSpec& spec,
                                     bool* overflow = nullptr) {
   if (num_params == 0 || spec.block_size == 0) return 0;
-  // Round param count up to whole blocks.
-  const uint64_t bs = static_cast<uint64_t>(spec.block_size);
-  bool ovf = false;
-  const uint64_t blocks = (num_params / bs) + ((num_params % bs) != 0 ? 1ULL : 0ULL);
-  const uint64_t padded_params = checked_mul_u64(blocks, bs, &ovf);
-  if (ovf) {
-    if (overflow) *overflow = true;
-    return std::numeric_limits<uint64_t>::max();
-  }
+  uint64_t total = 0;
+  if (spec.exact_block_bytes != 0U) {
+    const auto wire = fixed_block_wire_bytes(spec.block_size, spec.exact_block_bytes, num_params);
+    if (!wire) {
+      if (overflow) *overflow = true;
+      return std::numeric_limits<uint64_t>::max();
+    }
+    total = *wire;
+  } else {
+    // Round param count up to whole blocks.
+    const uint64_t bs = static_cast<uint64_t>(spec.block_size);
+    bool ovf = false;
+    const uint64_t blocks = (num_params / bs) + ((num_params % bs) != 0 ? 1ULL : 0ULL);
+    const uint64_t padded_params = checked_mul_u64(blocks, bs, &ovf);
+    if (ovf) {
+      if (overflow) *overflow = true;
+      return std::numeric_limits<uint64_t>::max();
+    }
 
-  // Payload bytes from bits_per_weight_x1000: ceil(padded_params * bpw_x1000 / 8000).
-  const uint64_t milli_bits = checked_mul_u64(padded_params, spec.bits_per_weight_x1000, &ovf);
-  if (ovf) {
-    if (overflow) *overflow = true;
-    return std::numeric_limits<uint64_t>::max();
-  }
-  const uint64_t payload_bytes = (milli_bits / 8000ULL) + ((milli_bits % 8000ULL) != 0 ? 1ULL : 0ULL);
-  const uint64_t scale_bytes = checked_mul_u64(blocks, spec.scale_bytes_per_block, &ovf);
-  if (ovf) {
-    if (overflow) *overflow = true;
-    return std::numeric_limits<uint64_t>::max();
-  }
+    // Payload bytes from bits_per_weight_x1000: ceil(padded_params * bpw_x1000 / 8000).
+    const uint64_t milli_bits = checked_mul_u64(padded_params, spec.bits_per_weight_x1000, &ovf);
+    if (ovf) {
+      if (overflow) *overflow = true;
+      return std::numeric_limits<uint64_t>::max();
+    }
+    const uint64_t payload_bytes = (milli_bits / 8000ULL) + ((milli_bits % 8000ULL) != 0 ? 1ULL : 0ULL);
+    const uint64_t scale_bytes = checked_mul_u64(blocks, spec.scale_bytes_per_block, &ovf);
+    if (ovf) {
+      if (overflow) *overflow = true;
+      return std::numeric_limits<uint64_t>::max();
+    }
 
-  if (payload_bytes > std::numeric_limits<uint64_t>::max() - scale_bytes) {
-    if (overflow) *overflow = true;
-    return std::numeric_limits<uint64_t>::max();
+    if (payload_bytes > std::numeric_limits<uint64_t>::max() - scale_bytes) {
+      if (overflow) *overflow = true;
+      return std::numeric_limits<uint64_t>::max();
+    }
+    total = payload_bytes + scale_bytes;
   }
-  uint64_t total = payload_bytes + scale_bytes;
   if (spec.alignment_bytes > 1) {
     const uint64_t align = static_cast<uint64_t>(spec.alignment_bytes);
     const uint64_t rem = total % align;
@@ -183,14 +219,25 @@ class QuantCodecRegistry {
         spec.alignment_bytes == 0) {
       return false;
     }
-    codecs_[spec.name] = spec;
+    QuantFormatSpec normalized = spec;
+    if (const auto* layout = ggml_block_layout(spec.name)) {
+      if (spec.block_size != layout->elements ||
+          (spec.exact_block_bytes && spec.exact_block_bytes != layout->bytes)) return false;
+      normalized.exact_block_bytes = layout->bytes;
+    }
+    codecs_[spec.name] = std::move(normalized);
     return true;
   }
 
-  std::optional<QuantFormatSpec> find(std::string_view name) const {
+  const QuantFormatSpec* find_spec(std::string_view name) const {
     auto it = strata::common::find_string(codecs_, name);
-    if (it == codecs_.end()) return std::nullopt;
-    return it->second;
+    return it == codecs_.end() ? nullptr : &it->second;
+  }
+  // Existing value-returning API stays available. Internals use the borrowed
+  // spec and do not allocate/copy a name for each tensor or layer.
+  std::optional<QuantFormatSpec> find(std::string_view name) const {
+    const auto* spec = find_spec(name);
+    return spec ? std::optional<QuantFormatSpec>(*spec) : std::nullopt;
   }
 
   std::vector<std::string> list_names() const {
@@ -205,8 +252,8 @@ class QuantCodecRegistry {
   void register_builtins() {
     // Trunk / high-precision formats
     register_codec({"BF16", 1, 16000, 0, 64, true, true, true});
-    register_codec({"FP16", 1, 16000, 0, 64, true, true, true});
-    register_codec({"MXFP8", 32, 8000, 1, 64, true, true, true});
+    register_codec({"FP16", 1, 16000, 0, 64, true, true, true, 2});
+    register_codec({"MXFP8", 32, 8000, 1, 64, true, true, true, 33});
     register_codec({"Q8_0", 32, 8000, 2, 64, true, true, true});
     // Native routed-expert format (4-bit codes + 1B E8M0 scale / 32 weights = 4.25 bpw)
     register_codec({"MXFP4", 32, 4000, 1, 64, true, true, true});
@@ -217,7 +264,7 @@ class QuantCodecRegistry {
     register_codec({"IQ3_S", 256, 3440, 0, 64, true, true, true});
     register_codec({"IQ3_XS", 256, 3300, 0, 64, true, true, true});
     register_codec({"IQ3_XXS", 256, 3060, 0, 64, true, true, true});
-    register_codec({"BlockGTQ_3_0b", 64, 3000, 0, 64, true, true, true});
+    register_codec({"BlockGTQ_3_0b", 64, 3000, 0, 64, true, true, true, 28});
     register_codec({"BlockGTQ_2_75b", 64, 2750, 0, 64, true, true, true});
     register_codec({"IQ2_M", 256, 2700, 0, 64, true, true, true});
     register_codec({"IQ2_S", 256, 2500, 0, 64, true, true, false});
@@ -289,9 +336,9 @@ inline ZeroSsdPlanResult evaluate_zero_ssd_plan(const QuantCodecRegistry& reg,
     res.error = "context_tokens exceeds 1M max position embeddings";
     return res;
   }
-  auto trunk_spec = reg.find(plan.trunk_codec);
-  auto hot_spec = reg.find(plan.hot_expert_codec);
-  auto cold_spec = reg.find(plan.cold_expert_codec);
+  const auto* trunk_spec = reg.find_spec(plan.trunk_codec);
+  const auto* hot_spec = reg.find_spec(plan.hot_expert_codec);
+  const auto* cold_spec = reg.find_spec(plan.cold_expert_codec);
   if (!trunk_spec || !hot_spec || !cold_spec) {
     res.error = "unknown quantization codec in plan";
     return res;

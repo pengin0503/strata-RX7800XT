@@ -69,6 +69,10 @@ function currentGgufFile(file) {
     return s.isFile() && ggufStatIdentity(s) === file.identity;
   } catch { return false; }
 }
+export function assertGgufSetCurrent(model) {
+  if (!model?.files?.length || !model.files.every(currentGgufFile))
+    throw new Error('GGUF changed during launch preparation; try again.');
+}
 function copyGgufSummary(model) {
   // The metadata reader publishes scalar values and bounded array counts only.
   // Preserve the null prototype and isolate the few nested containers without
@@ -77,7 +81,7 @@ function copyGgufSummary(model) {
   for(const [key,v] of Object.entries(model.m))m[key]=v&&typeof v==='object'?{...v,...(Array.isArray(v.values)?{values:v.values.slice()}: {})}:v;
   const nativeRoles=new Map();
   for(const [key,v] of model.nativeRoles)nativeRoles.set(key,{type:v.type,shape:v.shape.slice()});
-  return {...model,m,nativeRoles,files:model.files.map(f=>({...f})),names:model.names.slice(),tensorTypes:model.tensorTypes.slice()};
+  return {...model,m,nativeRoles,layerWireBytes:model.layerWireBytes.slice(),files:model.files.map(f=>({...f})),names:model.names.slice(),tensorTypes:model.tensorTypes.slice()};
 }
 function getGgufSet(key) {
   const cached = ggufSetCache.get(key);
@@ -99,9 +103,6 @@ export function inspectGgufSet(file) {
   const ext = extname(file).toLowerCase();
   if (ext !== '.gguf') throw new Error('Select a .strata, .mix, .mix1, or .gguf model file. Folders and adapters cannot be loaded as a chat model.');
   if (/^mmproj/i.test(basename(file))) throw new Error('This is a picture reader (mmproj), not a model. Choose the model’s own .gguf file; a model that reads pictures needs its reader in the same folder.');
-  if (!statSync(file).isFile()) throw new Error('Select the model’s .gguf file, rather than its folder.');
-  accessSync(file, constants.R_OK);
-  const tensorNames = new Set();
   const split = basename(file).match(/^(.*)-(\d{5})-of-(\d{5})(\.gguf)$/i);
   const requested = file;
   const requestedShardDir = dirname(requested);
@@ -110,6 +111,15 @@ export function inspectGgufSet(file) {
     const ordinal = Number(split[2]), count = Number(split[3]);
     if (ordinal < 1 || ordinal > count || count > 256) throw new Error('Invalid GGUF shard number.');
     firstAlias = join(requestedShardDir, `${split[1]}-00001-of-${split[3]}${split[4]}`);
+  }
+  // The cached complete set already revalidates every alias and inode. Do
+  // not stat/access the requested shard and resolve the first shard twice.
+  const cached = getGgufSet(firstAlias);
+  if (cached) return cached;
+  if (!statSync(file).isFile()) throw new Error('Select the model’s .gguf file, rather than its folder.');
+  accessSync(file, constants.R_OK);
+  const tensorNames = new Set();
+  if (split) {
     try {
       file = realpathSync(firstAlias);
       if (!statSync(file).isFile()) throw new Error('not a file');
@@ -119,8 +129,6 @@ export function inspectGgufSet(file) {
   } else {
     file = realpathSync(firstAlias);
   }
-  const cached = getGgufSet(firstAlias);
-  if (cached) return cached;
   const selected = readGGUF(file, tensorNames);
   const m = selected.metadata;
   const declared = m['split.tensors.count'];
@@ -138,7 +146,9 @@ export function inspectGgufSet(file) {
   const shardDir = split ? requestedShardDir : dirname(firstAlias);
   const files = [], names = [], tensorTypes = new Set(), nativeRoles = new Map();
   const seenShards = new Set();
-  let totalTensors = 0, parameters = 0;
+  let totalTensors = 0, parameters = 0, otherWireBytes=0, knownWire=true;
+  const layerCount=m[arch+'.block_count'];
+  const layerWireBytes=Number.isSafeInteger(layerCount)&&layerCount>0&&layerCount<=4096?Array(layerCount).fill(0):[];
   for (let i = 0; i < count; i++) {
     const path = count === 1 ? firstAlias : join(shardDir, `${split[1]}-${String(i + 1).padStart(5, '0')}-of-${split[3]}${split[4]}`);
     let info;
@@ -168,6 +178,12 @@ export function inspectGgufSet(file) {
       throw new Error('These shards declare different architectures.');
     }
     for (const type of info.tensorTypes) tensorTypes.add(type);
+    knownWire=knownWire&&!info.unknownTypes.length;
+    otherWireBytes+=info.otherWireBytes;
+    for(const [l,n] of info.layerWireBytes){
+      if(l>=layerWireBytes.length)knownWire=false;
+      else layerWireBytes[l]+=n;
+    }
     for (const [name, role] of info.nativeRoles) nativeRoles.set(name,role);
     const shardBytes = safeNonNeg(info.size);
     files.push({ path: realShard, ...(path!==realShard?{alias:path}:{}), bytes: shardBytes, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, identity:info.identity });
@@ -186,7 +202,8 @@ export function inspectGgufSet(file) {
   const launchFile = split || extname(file).toLowerCase()!=='.gguf' ? firstAlias : file;
   const name = clean(m['general.name']) || basename(launchFile).replace(/-00001-of-\d{5}/, '').replace(/\.gguf$/i, '');
   const quant = QUANTS[m['general.file_type']] ?? 'GGUF';
-  return putGgufSet(firstAlias,{ file:launchFile, arch, m, version:selected.version, count, files, names, parameters, bytes, name, quant, tensorTypes:[...tensorTypes].sort((a,b)=>a-b), nativeRoles });
+  knownWire=knownWire&&layerWireBytes.length>0&&layerWireBytes.every(n=>Number.isSafeInteger(n)&&n>0)&&Number.isSafeInteger(otherWireBytes);
+  return putGgufSet(firstAlias,{ file:launchFile, arch, m, version:selected.version, count, files, names, parameters, bytes, name, quant, layerWireBytes, otherWireBytes, knownWire, tensorTypes:[...tensorTypes].sort((a,b)=>a-b), nativeRoles });
 }
 
 export function inspectLocalModel(input) {

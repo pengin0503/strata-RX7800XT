@@ -45,7 +45,8 @@ export function filler() {
     let t = Math.imul((a ^ (a >>> 15)) >>> 0, (1 | a) >>> 0) >>> 0;
     t = ((t + (Math.imul((t ^ (t >>> 7)) >>> 0, (61 | t) >>> 0) >>> 0)) ^ t) >>> 0;
     const r = (t ^ (t >>> 14)) >>> 0;
-    return Number((BigInt(r) * BigInt(n)) >> 32n);
+    // n <= 65535 for every caller; the product fits exactly in 48 bits.
+    return Math.floor(r * n / 0x100000000);
   };
   const parts = [];
   let len = 0;

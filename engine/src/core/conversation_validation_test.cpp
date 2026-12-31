@@ -355,6 +355,69 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
 #endif
 }
 
+// Newly admitted GQA families can have no indexer or residual hyperconnection;
+// a dense attention-only family can also have no MoE or recurrent dimensions.
+void indexless_fixture(bool dense) {
+    ModelGeometry g;
+    g.n_layers = dense ? 1 : 2;
+    g.qsa_interval = dense ? 1 : 2;
+    g.hc = g.hc_lr = g.idx_q_heads = g.idx_key_dim = 0;
+    g.n_head_kv = 1; g.head_dim = 64;
+    if (dense) {
+        g.n_expert = g.n_expert_used = g.n_ff = g.n_ff_shexp = 0;
+        g.n_ff_dense = 64;
+        g.ssm_state_size = g.ssm_k_heads = g.ssm_v_heads = g.ssm_d_conv =
+            g.ssm_conv_channels = g.ssm_value_dim = 0;
+    } else {
+        g.ssm_state_size = 2; g.ssm_v_heads = 2; g.ssm_conv_channels = 8;
+    }
+    std::string error;
+    ConversationStateSizes z;
+    check(conversation_state_sizes(g,z,error), "indexless geometry has valid state layout");
+    check(z.tail == 0 && z.dead == 0 && z.block_pos == 0 && (z.gdn == 0) == dense,
+          "absent recurrent/indexer features charge no phantom state");
+    Pools pool(g,0);
+    auto& st = pool.st;
+    st.idx_tail = st.idx_dead = st.idx_pooled = nullptr;
+    st.idx_block_pos = nullptr;
+    st.idx_pooled_rows = 0;
+    std::vector<uint8_t> gd(z.gdn,13);
+    SessionState ss;
+    ss.max_cells=96; ss.layer_hi=g.n_layers; ss.gdn_alloc=g.n_gdn_layers();
+    ss.qsa_alloc=1; ss.qsa_states=&st; ss.gdn_state=(float*)gd.data();
+    SavedConversation image;
+    image.geometry = {g.n_embd,g.n_layers,g.qsa_interval,g.ssm_state_size,g.ssm_k_heads,g.ssm_v_heads,
+                      g.ssm_d_conv,g.ssm_conv_channels,g.ssm_value_dim,g.n_head,g.n_head_kv,g.head_dim,
+                      g.idx_q_heads,g.idx_key_dim,g.hc,g.hc_lr,g.n_expert,g.n_ff};
+    image.layer_hi = g.n_layers;
+    image.live.ids = {1,2,3,4,5,6,7,8,9}; image.live.gdn=gd;
+    image.kv.emplace_back(pool.image(g,false));
+    check(conversation_snapshot_validate(image,ss,g,nullptr,error),"indexless KV image validates without dummy buffers");
+    size_t estimate=0;
+    const ConversationView view{image.live.ids,image.live.imgs,image.checkpoints,true};
+    check(conversation_snapshot_bytes(view,ss,g,nullptr,estimate,error) && estimate==image.bytes(),
+          "indexless memory estimate exact");
+    SessionReadLimits limits;
+    check(conversation_session_read_limits(limits,ss,g,nullptr,96,1,error) &&
+          limits.max_tokens==96 && limits.max_kv_bytes.size()==1 && limits.max_kv_bytes[0][4]==0 &&
+          limits.max_state_bytes[2]==0 && limits.max_state_bytes[3]==0 && limits.max_state_bytes[4]==0,
+          "disk limits ignore nonexistent indexer capacity");
+    auto broken=image;
+    broken.live.dead.push_back(1);
+    check(!conversation_snapshot_validate(broken,ss,g,nullptr,error), "unexpected indexer payload rejected");
+    auto invalid=g; invalid.idx_q_heads=1;
+    check(!conversation_state_sizes(invalid,z,error), "half-specified indexer rejected");
+    auto other=ss; other.layer_lo=1;
+    check(!conversation_checkpoint_copy(ss,other,image.live.ids,g,error), "same-size different carve copy rejected");
+#if defined(CONVERSATION_TEST_TRANSFERS)
+    SavedConversation captured;
+    check(conversation_snapshot_save(captured,view,ss,g,nullptr,error), "indexless actual capture through mock transfer");
+    check(captured.live.tails.empty() && captured.kv.front().pooled.empty(), "capture creates no phantom indexer state");
+    check(conversation_snapshot_restore(captured,ss,g,nullptr,error)==ConversationRestore::restored,
+          "indexless actual restore through mock transfer");
+#endif
+}
+
 #if defined(CONVERSATION_TEST_TRANSFERS) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 void swap_transfer_failure() {
     ModelGeometry g;
@@ -547,6 +610,8 @@ int main() {
 #if defined(CONVERSATION_TEST_TRANSFERS) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     swap_transfer_failure();
 #endif
+    indexless_fixture(false);
+    indexless_fixture(true);
     for (int format : {0,1,2}) for (int experts : {256,512})
         for (bool zero_qsa : {false,true}) for (bool ple : {false,true}) fixture(format,experts,zero_qsa,ple);
     std::printf("conversation_validation_test: %d host-only checks passed\n", checks);

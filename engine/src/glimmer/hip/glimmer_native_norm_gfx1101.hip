@@ -5,6 +5,8 @@
 #include <cmath>
 #include "glimmer_device_common.cuh"
 #include "glimmer_post_norm_contract.hpp"
+#include "glimmer_rope_phase_contract.hpp"
+#include "glimmer_kv_slot.hpp"
 
 namespace strata::glimmer::df2_hip {
 using strata::glimmer::hip_common::wave32_sum;
@@ -288,6 +290,177 @@ glimmer_silu_half_round_i8_kernel(
     const float* __restrict__ gate,const float* __restrict__ up,
     int8_t* __restrict__ out,float* __restrict__ scales,int M,int K) {
   pointwise_half_i8_body<true>(gate,up,out,scales,M,K);
+}
+
+// One table is published after entry norm retires. All interleaved
+// local-attention layers with the same theta share it. F32 sin/cos values
+// (not a lossy half cache), calculated with the old expression.
+extern "C" __global__ void __launch_bounds__(64)
+glimmer_rope_phase_build_kernel(const int32_t* __restrict__ base,
+        float2* __restrict__ phase,int32_t rows,float theta) {
+  const int row=static_cast<int>(blockIdx.x),pair=static_cast<int>(threadIdx.x);
+  if(rows<=0||row>=rows||pair>=64||!base||!phase)return;
+  const int pos=rope_phase::linear_position(*base,static_cast<uint32_t>(row));
+  if(pos<0)return;
+  const float angle=rope_phase::phase_angle(theta,pos,pair);
+  float s,c;
+  sincosf(angle,&s,&c);
+  phase[rope_phase::phase_index(static_cast<uint32_t>(row),pair)]=make_float2(s,c);
+}
+
+// New cache-only liveness variants share the linear 128-dimensional
+// norm/rotation/cache implementation. SharedPhase controls only trig;
+// neither writes the dead F32 K projection. Keep the earlier separately
+// verified shared-phase symbol untouched below.
+template<bool RequireSharedPhase,bool Subset=false>
+__device__ __forceinline__ void qknorm_cache_body(
+    float* __restrict__ q,const float* __restrict__ k,const float* __restrict__ v,
+    const float* __restrict__ q_norm,const float* __restrict__ k_norm,
+    uint16_t* __restrict__ k_cache,uint16_t* __restrict__ v_cache,
+    const int32_t* __restrict__ pos_base,const float2* __restrict__ phase,
+    int32_t rows,int32_t q_heads,int32_t kv_heads,int32_t cap,
+    int32_t is_swa,float theta,float eps,int32_t head_first=0) {
+  const int row=static_cast<int>(blockIdx.y);
+  const int b=static_cast<int>(blockIdx.x)+(Subset?head_first:0);
+  if(row>=rows||rows<=0||!pos_base||(RequireSharedPhase&&!phase)||(is_swa&&cap<=0)||
+      q_heads<=0||kv_heads<=0||(Subset&&(head_first<0||b<0))||b>=q_heads+kv_heads)return;
+  const int pos=rope_phase::linear_position(*pos_base,static_cast<uint32_t>(row));
+  if(pos<0)return;
+  const int slot=rope_phase::linear_kv_slot(pos,cap,is_swa);
+  const int tid=static_cast<int>(threadIdx.x),warp=tid>>5,lane=tid&31;
+  __shared__ float s_w[2];
+  const bool is_q=b<q_heads;
+  const int h=is_q?b:b-q_heads;
+  const size_t vec_offset=(static_cast<size_t>(row)*(is_q?q_heads:kv_heads)+h)*128;
+  const float* vec=is_q?q+vec_offset:k+vec_offset;
+  const float* nw=is_q?q_norm:k_norm;
+  const int d0=2*tid,d1=d0+1;
+  const float x0=vec[d0],x1=vec[d1];
+  float ss=x0*x0+x1*x1;
+  ss=wave32_sum(ss);
+  if(lane==0)s_w[warp]=ss;
+  __syncthreads();
+  const float rms_raw=(s_w[0]+s_w[1])/128.0f+eps;
+  const float inv=isfinite(rms_raw)?rsqrtf(fmaxf(rms_raw,1.0e-12f)):0.0f;
+  const float y0=x0*inv*nw[d0],y1=x1*inv*nw[d1];
+  auto r=rope_phase::Pair{y0,y1};
+  if(is_swa){
+    float2 sc;
+    if constexpr(RequireSharedPhase)sc=phase[rope_phase::phase_index(static_cast<uint32_t>(row),tid)];
+    else {
+      const float angle=rope_phase::phase_angle(theta,pos,tid);
+      sincosf(angle,&sc.x,&sc.y);
+    }
+    r=rope_phase::rotate(y0,y1,sc.x,sc.y);
+  }
+  if(is_q){q[vec_offset+d0]=r.first;q[vec_offset+d1]=r.second;}
+  if(!is_q){
+    const size_t base=(static_cast<size_t>(slot)*kv_heads+h)*128;
+    k_cache[base+d0]=hip_common::f32_to_f16_bits(r.first);
+    k_cache[base+d1]=hip_common::f32_to_f16_bits(r.second);
+    const float* vh=v+(static_cast<size_t>(row)*kv_heads+h)*128;
+    v_cache[base+d0]=hip_common::f32_to_f16_bits(vh[d0]);
+    v_cache[base+d1]=hip_common::f32_to_f16_bits(vh[d1]);
+  }
+}
+
+// Same two-wave RMSNorm, interleaved rotation, and FP16 cache conversion
+// as the existing scalar and PF64 kernels. Only consume the shared phase;
+// NoPE/global and tree/verify paths remain on their original kernels.
+// Accept arbitrary admitted GQA ratios for 128-dimensional heads.
+extern "C" __global__ void __launch_bounds__(64)
+glimmer_qknorm_rope_shared_phase_kernel(
+    float* __restrict__ q,float* __restrict__ k,const float* __restrict__ v,
+    const float* __restrict__ q_norm,const float* __restrict__ k_norm,
+    uint16_t* __restrict__ k_cache,uint16_t* __restrict__ v_cache,
+    const int32_t* __restrict__ pos_base,const float2* __restrict__ phase,
+    int32_t rows,int32_t q_heads,int32_t kv_heads,int32_t swa_cap,
+    float eps,uint32_t /*reserved*/) {
+  const int row=static_cast<int>(blockIdx.y),b=static_cast<int>(blockIdx.x);
+  if(row>=rows||rows<=0||!pos_base||!phase||swa_cap<=0||q_heads<=0||kv_heads<=0||
+      b>=q_heads+kv_heads)return;
+  const int pos=rope_phase::linear_position(*pos_base,static_cast<uint32_t>(row));
+  if(pos<0)return;
+  const bool pow2=(swa_cap&(swa_cap-1))==0;
+  const int slot=pow2?pos&(swa_cap-1):pos%swa_cap;
+  const int tid=static_cast<int>(threadIdx.x),warp=tid>>5,lane=tid&31;
+  __shared__ float s_w[2];
+  const bool is_q=b<q_heads;
+  const int h=is_q?b:b-q_heads;
+  float* vec=is_q?q+(static_cast<size_t>(row)*q_heads+h)*128:
+                   k+(static_cast<size_t>(row)*kv_heads+h)*128;
+  const float* nw=is_q?q_norm:k_norm;
+  const int d0=2*tid,d1=d0+1;
+  const float x0=vec[d0],x1=vec[d1];
+  float ss=x0*x0+x1*x1;
+  ss=wave32_sum(ss);
+  if(lane==0)s_w[warp]=ss;
+  __syncthreads();
+  const float rms_raw=(s_w[0]+s_w[1])/128.0f+eps;
+  const float inv=isfinite(rms_raw)?rsqrtf(fmaxf(rms_raw,1.0e-12f)):0.0f;
+  const float y0=x0*inv*nw[d0],y1=x1*inv*nw[d1];
+  const float2 sc=phase[rope_phase::phase_index(static_cast<uint32_t>(row),tid)];
+  const auto r=rope_phase::rotate(y0,y1,sc.x,sc.y);
+  vec[d0]=r.first;vec[d1]=r.second;
+  if(!is_q){
+    const size_t base=(static_cast<size_t>(slot)*kv_heads+h)*128;
+    k_cache[base+d0]=hip_common::f32_to_f16_bits(r.first);
+    k_cache[base+d1]=hip_common::f32_to_f16_bits(r.second);
+    const float* vh=v+(static_cast<size_t>(row)*kv_heads+h)*128;
+    v_cache[base+d0]=hip_common::f32_to_f16_bits(vh[d0]);
+    v_cache[base+d1]=hip_common::f32_to_f16_bits(vh[d1]);
+  }
+}
+
+// The old phase symbol above remains verbatim to avoid changing
+// its generated instructions when adding a separate output-liveness ABI.
+extern "C" __global__ void __launch_bounds__(64)
+glimmer_qknorm_cache_only_phase_kernel(
+    float* __restrict__ q,const float* __restrict__ k,const float* __restrict__ v,
+    const float* __restrict__ q_norm,const float* __restrict__ k_norm,
+    uint16_t* __restrict__ k_cache,uint16_t* __restrict__ v_cache,
+    const int32_t* __restrict__ pos_base,const float2* __restrict__ phase,
+    int32_t rows,int32_t q_heads,int32_t kv_heads,int32_t swa_cap,
+    float eps,uint32_t /*reserved*/) {
+  qknorm_cache_body<true>(q,k,v,q_norm,k_norm,k_cache,v_cache,pos_base,phase,
+      rows,q_heads,kv_heads,swa_cap,1,0.0f,eps);
+}
+extern "C" __global__ void __launch_bounds__(64)
+glimmer_qknorm_cache_only_kernel(
+    float* __restrict__ q,const float* __restrict__ k,const float* __restrict__ v,
+    const float* __restrict__ q_norm,const float* __restrict__ k_norm,
+    uint16_t* __restrict__ k_cache,uint16_t* __restrict__ v_cache,
+    const int32_t* __restrict__ pos_base,const float2* __restrict__ phase,
+    int32_t rows,int32_t q_heads,int32_t kv_heads,int32_t cap,int32_t is_swa,
+    float theta,float eps,uint32_t /*reserved*/) {
+  qknorm_cache_body<false>(q,k,v,q_norm,k_norm,k_cache,v_cache,pos_base,phase,
+      rows,q_heads,kv_heads,cap,is_swa,theta,eps);
+}
+
+// Disjoint head ranges: cache-only K/V prefix and Q-only terminal
+// continuation. A subset covers exactly whole heads and never touches the
+// other output class. The host records the prefix after the KV fence.
+extern "C" __global__ void __launch_bounds__(64)
+glimmer_qknorm_cache_subset_kernel(
+    float* __restrict__ q,const float* __restrict__ k,const float* __restrict__ v,
+    const float* __restrict__ q_norm,const float* __restrict__ k_norm,
+    uint16_t* __restrict__ k_cache,uint16_t* __restrict__ v_cache,
+    const int32_t* __restrict__ pos_base,const float2* __restrict__ phase,
+    int32_t rows,int32_t q_heads,int32_t kv_heads,int32_t cap,int32_t is_swa,
+    float theta,float eps,int32_t head_first) {
+  qknorm_cache_body<false,true>(q,k,v,q_norm,k_norm,k_cache,v_cache,pos_base,phase,
+      rows,q_heads,kv_heads,cap,is_swa,theta,eps,head_first);
+}
+extern "C" __global__ void __launch_bounds__(64)
+glimmer_qknorm_phase_subset_kernel(
+    float* __restrict__ q,const float* __restrict__ k,const float* __restrict__ v,
+    const float* __restrict__ q_norm,const float* __restrict__ k_norm,
+    uint16_t* __restrict__ k_cache,uint16_t* __restrict__ v_cache,
+    const int32_t* __restrict__ pos_base,const float2* __restrict__ phase,
+    int32_t rows,int32_t q_heads,int32_t kv_heads,int32_t swa_cap,
+    float eps,int32_t head_first) {
+  qknorm_cache_body<true,true>(q,k,v,q_norm,k_norm,k_cache,v_cache,pos_base,phase,
+      rows,q_heads,kv_heads,swa_cap,1,0.0f,eps,head_first);
 }
 
 } // namespace strata::glimmer::df2_hip

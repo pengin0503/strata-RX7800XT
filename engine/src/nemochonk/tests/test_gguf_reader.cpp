@@ -1,6 +1,8 @@
 #include "nemochonk_test_util.hpp"
 #include "nemochonk_gguf_reader.hpp"
 
+#include <atomic>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -255,6 +257,9 @@ void test_ggml_wire_layouts(const ScopedTempDir& dir) {
   const auto path = dir.file("wire.gguf");
   GgufReader reader;
   GgufTypeMapper mapper;
+  CHECK(!mapper.register_type_id(18, "Q8_0"));
+  CHECK(!reader.register_ggml_type_mapping(22,"IQ4_XS"));
+  CHECK(!reader.register_future_quant_codec(22, {"conflicting",32,4000,0,64,true,true,true}));
   for (const auto& [id, name, width, bytes] : cases) {
     CHECK(reader.resolve_ggml_type_name(id) == name);
     CHECK(mapper.resolve(id) == name);
@@ -280,11 +285,39 @@ void test_ggml_wire_layouts(const ScopedTempDir& dir) {
   write_bytes_to_file(path, build_synthetic_gguf(3, 32, {}, {partial}));
   CHECK(!reader.open_and_parse(path));
 
+  // A new explicitly sized block type gets strict GGUF row validation
+  // without any executable GPU/CPU claim.
+  CHECK(reader.register_future_quant_codec(250, {"FutureFixed",64,1585,2,64,false,false,true,16}));
+  const SyntheticTensorDef fixed{"fixed", {64,2}, 250, std::vector<uint8_t>(32)};
+  write_bytes_to_file(path, build_synthetic_gguf(3,32,{}, {fixed}));
+  CHECK(reader.open_and_parse(path));
+  CHECK(reader.find_tensor("fixed") && reader.find_tensor("fixed")->byte_size==32U);
+  const SyntheticTensorDef fixed_partial{"fixed", {32,4}, 250, std::vector<uint8_t>(32)};
+  write_bytes_to_file(path,build_synthetic_gguf(3,32,{}, {fixed_partial}));
+  CHECK(!reader.open_and_parse(path));
+
   // The final two tensors overlap by two bytes (offsets are 32-byte aligned).
   const SyntheticTensorDef first{"first", {8}, 0, std::vector<uint8_t>(32)};
   const SyntheticTensorDef middle{"middle", {256}, 18, std::vector<uint8_t>(96)};
   const SyntheticTensorDef last{"last", {8}, 0, std::vector<uint8_t>(32)};
   write_bytes_to_file(path, build_synthetic_gguf(3, 32, {}, {first, middle, last}));
+  CHECK(!reader.open_and_parse(path));
+
+  auto out_of_order = [](uint64_t last_offset) {
+    std::vector<uint8_t> wire;
+    push_u32(wire,kGgufMagic); push_u32(wire,3); push_u64(wire,3); push_u64(wire,0);
+    for (const auto& [name, offset] : std::vector<std::pair<std::string,uint64_t>>{
+            {"b",32}, {"a",0}, {"c",last_offset}}) {
+      push_gguf_string(wire,name); push_u32(wire,1); push_u64(wire,8); push_u32(wire,0);
+      push_u64(wire,offset);
+    }
+    while(wire.size()%32) wire.push_back(0);
+    wire.resize(wire.size()+96);
+    return wire;
+  };
+  write_bytes_to_file(path,out_of_order(64));
+  CHECK(reader.open_and_parse(path));
+  write_bytes_to_file(path,out_of_order(32));
   CHECK(!reader.open_and_parse(path));
 }
 
@@ -783,6 +816,48 @@ void test_malformed_truncated_and_adversarial_files(const ScopedTempDir& dir) {
   }
 }
 
+
+void test_parallel_payload_reads(const ScopedTempDir& dir) {
+#if !defined(_WIN32)
+  std::vector<SyntheticTensorDef> tensors;
+  for (unsigned j=0; j<8; ++j) {
+    SyntheticTensorDef t{};
+    t.name="tensor."+std::to_string(j);
+    t.dims={32768};
+    t.ggml_type_id=30U;
+    t.payload.assign(65536,static_cast<uint8_t>(j+17));
+    tensors.push_back(std::move(t));
+  }
+  const std::string path=dir.file("parallel.gguf");
+  write_bytes_to_file(path,build_synthetic_gguf(3U,32ULL,{},tensors));
+  GgufReader reader;
+  std::string err;
+  CHECK(reader.open_and_parse(path,&err));
+  std::atomic<unsigned> ready{0}, mismatch{0};
+  std::vector<std::thread> threads;
+  for (unsigned j=0;j<8;++j) threads.emplace_back([&,j]{
+    std::vector<uint8_t> raw;
+    ready.fetch_add(1);
+    while(ready.load()!=8) std::this_thread::yield();
+    for(unsigned i=0;i<128;++i){
+      const auto& t=tensors[(i+j)%tensors.size()];
+      if (!reader.read_tensor_bytes(t.name,raw) || raw!=t.payload) mismatch.fetch_add(1);
+    }
+  });
+  for(auto& thread:threads)thread.join();
+  CHECK(mismatch.load()==0);
+  // A shortened file must not return buffered stale payload or partial bytes.
+  std::error_code ec;
+  std::filesystem::resize_file(path,std::filesystem::file_size(path)-1,ec);
+  if(!ec) {
+    std::vector<uint8_t> raw;
+    CHECK(!reader.read_tensor_bytes(tensors.back().name,raw,&err) && raw.empty());
+  }
+#else
+  (void)dir; // positional concurrent reads are a Linux contract.
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -791,6 +866,7 @@ int main() {
   test_ggml_wire_layouts(dir);
   test_tokenizer_metadata_budget(dir);
   test_valid_gguf_v3_and_v2_parsing(dir);
+  test_parallel_payload_reads(dir);
   test_future_ggml_type_registration(dir);
   test_zero_ssd_72_sublayer_placement_classifier(dir);
   test_malformed_truncated_and_adversarial_files(dir);

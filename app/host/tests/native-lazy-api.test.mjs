@@ -120,3 +120,30 @@ test('a legacy engine retains its model list and a failed lazy launch leaks no p
   assert.equal(JSON.stringify(result.body).includes('private'), false);
   assert.equal(f.control.readyInstances().length, 0);
 });
+
+test('the last check before spawning an on-demand engine forbids unloading a legacy engine', async t => {
+  let wouldUnload = false;
+  const f = nativeFixture({ beforeLoad({ onDemand } = {}) {
+    if (onDemand) throw new Error('Legacy model became active');
+    wouldUnload = true;
+  } });
+  t.after(() => f.cleanup());
+  await f.control.refresh(true);
+  f.control.save('iq2_xs', { values: { lazy_load: true } });
+  const result = await client(f.control)('/v1/messages', { model: 'iq2_xs', messages: [] });
+  assert.equal(result.status, 503);
+  assert.equal(wouldUnload, false);
+  assert.equal(f.control.readyInstances().length, 0);
+});
+
+test('a stopped child can be started again on the next request', async t => {
+  const f = await fixture(t);
+  const first = await f.control.ensureLazyLoaded('iq2_xs');
+  const child = f.children.find(c => c.exitCode === null && !c.stdin);
+  child.exitCode = 1;
+  child.emit('exit', 1);
+  assert.equal(f.control.readyInstances().length, 0);
+  const second = await f.control.ensureLazyLoaded('iq2_xs');
+  assert.notEqual(second.id, first.id);
+  assert.equal(second.status, 'ready');
+});

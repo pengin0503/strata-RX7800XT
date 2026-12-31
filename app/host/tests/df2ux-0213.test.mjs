@@ -237,6 +237,17 @@ test('a restart of the stopped models fetches it before the start, and so does e
   assert.match(restart, /await autoDrafterFor\(job,instance\.model,[^)]*\);[\s\S]*await control\.start\(instance\.profile/, 'before the engine starts again');
   const tune = source.slice(source.indexOf('async function autotune'), source.indexOf('function operation'));
   assert.match(tune, /await autoDrafterFor\(job,args\.model,/);
-  assert.match(source, /if\(args\.values\?\.drafting===undefined&&drafts\?\.needed===true\)\{const got=await fetchAutoDrafter\(/, 'a plain load');
+  assert.match(source, /if\(!onDemand&&args\.values\?\.drafting===undefined&&drafts\?\.needed===true\)\{const got=await fetchAutoDrafter\(/, 'a plain load');
   assert.match(source, /!autoChoice\(readJson\(configFile\)\.drafting\)\)return false/, 'a saved choice wins');
+});
+
+test('first API request uses local files without starting a drafter download', async () => {
+  const f = fixture({ plan: planAfterFetch, config: { lazy_load: true } });
+  try {
+    await f.native.refresh(true);
+    const live = await f.native.ensureLazyLoaded('ud_q4_k_xl');
+    assert.equal(live.status, 'ready');
+    assert.deepEqual(f.state.fetchCalls, []);
+    assert.equal(f.state.installs, 0);
+  } finally { await f.native.close(); f.cleanup(); }
 });

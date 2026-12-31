@@ -268,7 +268,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     if (pendingLazy?.model === model) return pendingLazy.promise;
     const ready = [...instances.values()].find(i => i.model === model && i.status === 'ready');
     if (ready) return ready;
-    if (closing || instances.size || !lazy.has(model)) throw new Error('Automatic load unavailable.');
+    if (closing || !lazy.has(model) || [...instances.values()].some(i => i.status !== 'error')) throw new Error('Automatic load unavailable.');
     const args = { model, multiple: true };
     validateOperation('load', args, { packaged, snapshot, componentKinds: COMPONENT_KINDS, engineRefusal });
     const promise = begin('load', job => loadEngine(job, args, true), { model }, { wait: true })
@@ -556,6 +556,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     const { entry, path: configFile } = recordFile(args.model);
     if (entry.retired) throw new Error(entry.retired.refusal);
     let config = checkedSettingsConfig(readFileSync(configFile, 'utf8'));
+    if (onDemand) await dropFailedInstances();
     if (onDemand && (config.lazy_load !== true || instances.size || !snapshot.available)) {
       throw new Error('Automatic load is no longer available.');
     }
@@ -577,7 +578,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     const { cfg, resources, visionPreferences, parallelChoice, parallelNote: chosenNote } = buildConfig(args, config, drafts?.choice === 'dflash2' && drafts.needed === true && args.values?.drafting === undefined ? 'mtp' : drafts?.choice ?? null);
     let parallelNote = chosenNote;
     await prepareDrafter(job,args,cfg,configFile,drafts,{noSplit});if(job.state!=='running')return;
-    const slot = await prepareLoadSlot({ directory, packaged, repo, job, args, cfg, instances, defaultId, findFreePort, modelPort, beforeLoad, requests, unload });
+    const slot = await prepareLoadSlot({ directory, packaged, repo, job, args, cfg, instances, defaultId, findFreePort, modelPort, beforeLoad: () => beforeLoad({ onDemand }), requests, unload });
     if (slot.alreadyReady) return slot.alreadyReady;
     if (slot.cancelled) return;
     const { id, apiModelId, fingerprint, wasDefault, key, work, configPath, py } = slot;

@@ -13,7 +13,7 @@ const FAMILIES = [
   ['nemochonk', /^nemochonk(?:-nano-95b-a7b)?(?=-|$)/],
   ['muse-glimmer', /^(?:muse-glimmer(?:-1\.5-30b)?|glimmer)(?=-|$)/],
   ['deepseek41', /^(?:deepseek-v4\.1-flash(?:-1214)?|deepseek41)(?=-|$)/],
-  ['qwen4-35b-a3b', /^(?:qwen4(?:-35b-a3b)?(?:-swift)?|swift)(?=-|$)/],
+  ['qwen4-35b-a3b', /^qwen4(?:-35b-a3b)?(?:-swift)?(?=-|$)/],
 ];
 const ARCH_FAMILY = {
   hy4flash: 'hy4-flash',
@@ -68,16 +68,15 @@ export const sameModelName = (asked, loaded, loadedFamily = null) => {
   if (!a.raw || !l.raw || !a.bare || !l.bare) return false;
   if (a.raw === l.raw) return true;
   const effectiveLoadedFamily = l.family ?? (loadedFamily ? (modelFamily(loadedFamily) ?? loadedFamily) : null);
-  // RX also serves older packs identified by a quant alone. Do not infer
-  // Swift or Glimmer weights from that legacy name without family evidence.
-  if (!effectiveLoadedFamily && (a.family === 'qwen4-35b-a3b' || a.family === 'muse-glimmer')) return false;
   if (a.family && effectiveLoadedFamily && a.family !== effectiveLoadedFamily) return false;
   return a.bare === l.bare;
 };
 
 /** Match `asked` against a loaded instance's `apiModelId` and `aliases`, keeping bare aliases scoped to the instance's family (#11829). */
 export const matchesLoadedInstance = (asked, instance) => {
-  const family = instanceFamily(instance);
+  // On RX the original Flash-Next catalog alone uses unqualified size
+  // IDs. "swift-*" is a legacy Flash-Next variant, not a Qwen4 prefix.
+  const family = instanceFamily(instance) ?? 'qwen3.8-flash-next';
   return [instance?.apiModelId, ...(instance?.aliases ?? [])].some(n => sameModelName(asked, n, family));
 };
 

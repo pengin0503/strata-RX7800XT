@@ -143,3 +143,20 @@ test('equal quant suffixes never make explicitly different model families identi
   assert.equal(record.status, 404);
   assert.deepEqual(record.calls, []);
 });
+
+test('legacy Flash-Next and Swift 1.5 names cannot supply other families', async () => {
+  for (const [loaded, asked] of [
+    [ready('swift-iq3_s'), 'qwen4-35b-a3b-iq3_s'],
+    [ready('iq2_xs'), 'deepseek41-iq2_xs'],
+    [ready('iq2_xs'), 'nemochonk-iq2_xs'],
+    [ready('iq2_xs'), 'ling-3.2-air-iq2_xs'],
+  ]) {
+    const { record, done } = gateway([loaded], asked);
+    await done;
+    assert.equal(record.status, 404, asked);
+    assert.deepEqual(record.calls, []);
+  }
+  const legacy = gateway([ready('swift-iq3_s')], 'qwen3.8-flash-next-swift-iq3_s');
+  await legacy.done;
+  assert.deepEqual(legacy.record.calls, ['swift-iq3_s']);
+});

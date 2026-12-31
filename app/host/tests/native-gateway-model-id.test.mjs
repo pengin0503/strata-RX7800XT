@@ -131,7 +131,7 @@ test('two loaded families sharing a variant suffix route qualified names indepen
 });
 
 test('RX Swift names and bare aliases stay scoped to Qwen4', () => {
-  for (const id of ['swift-iq3_xxs', 'qwen4-swift-iq3_xxs', 'qwen4-35b-a3b-iq3_xxs']) {
+  for (const id of ['qwen4-swift-iq3_xxs', 'qwen4-35b-a3b-iq3_xxs']) {
     assert.equal(sameModelName(id, 'iq3_xxs', 'muse-glimmer'), false);
     assert.equal(sameModelName(id, 'iq3_xxs', 'qwen4-35b-a3b'), true);
   }

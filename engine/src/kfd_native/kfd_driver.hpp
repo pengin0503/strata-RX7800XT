@@ -281,6 +281,7 @@ struct SdmaRing {
     volatile uint64_t* doorbell64{nullptr};
     uint64_t           put_dw{0};
     const volatile uint64_t* rptr_mem{nullptr}; // SDMA read cursor in bytes
+    bool bulk_copy{false};
 
     // Submits count_dw DWORDs already written at ring_dw[(put_dw + i) & ring_mask_dw]
     // or copies from a linear CommandWriter buffer into the circular SDMA v6 ring.
@@ -296,8 +297,20 @@ struct SdmaRing {
             const uint64_t used=(put_dw-read_bytes/4u)&ring_mask_dw;
             if(count_dw>uint64_t(ring_mask_dw)-used)return false;
         }
-        for (uint32_t i = 0; i < count_dw; ++i) {
-            ring_dw[put_dw++ & ring_mask_dw] = src_dw[i];
+        const uintptr_t source=reinterpret_cast<uintptr_t>(src_dw);
+        const uintptr_t target=reinterpret_cast<uintptr_t>(ring_dw);
+        const uint64_t source_bytes=uint64_t(count_dw)*sizeof(uint32_t);
+        const uint64_t ring_bytes=capacity*sizeof(uint32_t);
+        const bool disjoint=source<=target ? target-source>=source_bytes:source-target>=ring_bytes;
+        if(bulk_copy&&disjoint&&source_bytes<=UINTPTR_MAX-source&&ring_bytes<=UINTPTR_MAX-target) {
+            const auto begin=put_dw&ring_mask_dw;
+            const auto first=std::min<uint64_t>(count_dw,capacity-begin);
+            std::memcpy(ring_dw+begin,src_dw,first*sizeof(uint32_t));
+            if(first<count_dw)std::memcpy(ring_dw,src_dw+first,(count_dw-first)*sizeof(uint32_t));
+            put_dw+=count_dw;
+        }else {
+            // Preserve the original behavior for prewritten/aliased input.
+            for(uint32_t i=0;i<count_dw;++i)ring_dw[put_dw++&ring_mask_dw]=src_dw[i];
         }
         const uint64_t put_bytes = put_dw * 4ull;
         std::atomic_thread_fence(std::memory_order_release);
@@ -347,6 +360,7 @@ struct KfdQueue {
             .doorbell64   = doorbell64,
             .put_dw       = 0ull,
             .rptr_mem     = rptr,
+            .bulk_copy    = []{const char* v=std::getenv("STRATA_KFD_SDMA_BULK_RING");return v&&std::string_view(v)=="1";}(),
         };
     }
 };

@@ -33,9 +33,14 @@ class PromptWire(unittest.TestCase):
             e.lines.put("DONE 1 4096 1 1 stop 0 0 0")
             list(e.generate(ids, 8, {}, threading.Event()))
             cancel = threading.Event()
-            cancel.set()
             e.lines.put("ERR idsuffix1 miss 2\n")
-            self.assertEqual(list(e.generate(ids, 8, {}, cancel)), [])
+            get=e.lines.get
+            def cancel_on_miss(*a,**kw):
+                line=get(*a,**kw)
+                cancel.set()
+                return line
+            with mock.patch.object(e.lines,"get",side_effect=cancel_on_miss):
+                self.assertEqual(list(e.generate(ids,8,{},cancel)),[])
             self.assertEqual(e.proc.stdin.getvalue().count("GEN "), 2)
             self.assertFalse(e._prompt_wire.previous)
 
@@ -122,8 +127,13 @@ class PromptWire(unittest.TestCase):
                 else:
                     if mode == "late":
                         e.lines.put("T 7")
-                    if mode == "cancel":
-                        cancel.set()
+                    if mode=="cancel":
+                        get=e.lines.get
+                        def cancel_on_miss(*a,**kw):
+                            line=get(*a,**kw)
+                            cancel.set()
+                            return line
+                        e.lines.get=cancel_on_miss
                     e.lines.put("ERR idprefix2 miss 2" if mode != "wrong" else "ERR idsuffix1 miss 2")
                 e.lines.put("DONE 1 4097 1 1 stop 0 0 0")
                 gen = e.generate(ids + [9], 8, {}, cancel)

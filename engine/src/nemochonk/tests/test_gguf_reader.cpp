@@ -3,6 +3,9 @@
 #include "nemochonk_quant_draft_lm_head.hpp"
 #include "nemochonk_backend.hpp"
 #include "cpu/nemochonk_packed_gguf_matrix.hpp"
+#include "cpu/nemochonk_packed_weight_bank.hpp"
+#include "cpu/nemochonk_packed_forward.hpp"
+#include <cfenv>
 
 #include <atomic>
 #include <cassert>
@@ -1107,7 +1110,25 @@ void test_packed_cpu_matrix_and_moe(const ScopedTempDir& dir) {
     for(uint32_t i=0;i<L;++i)ref[i]+=pick[p].weight*float(sum);
   }
   CHECK(y==ref);
-  CHECK(backend.stats().moe_ram_hits==kMoeTopK&&backend.stats().moe_vram_hits==0);
+  // Actual CPU packed expert execution, not an isolated threadpool shim.
+  // Reuse the same immutable resident up/down weights under 1/4/8 threads.
+  for(uint32_t threads:{4U,8U}) {
+    NemoChonkBackendOpts parallel_opts{};parallel_opts.cpu_threads=threads;
+    CpuNemoChonkBackend parallel;
+    CHECK(parallel.init(dims,parallel_opts,&err));
+    std::vector<float> output(D),serial(D);
+    const int prior=std::fegetround();
+    for(int mode:{FE_TONEAREST,FE_UPWARD,FE_DOWNWARD}) {
+      CHECK(std::fesetround(mode)==0);
+      CHECK(backend.moe_512_top10_step(0,x.data(),w,serial.data()));
+      CHECK(parallel.moe_512_top10_step(0,x.data(),w,output.data()));
+      CHECK(std::memcmp(serial.data(),output.data(),output.size()*sizeof(float))==0);
+    }
+    std::fesetround(prior);
+    CHECK(parallel.stats().packed_parallel_dispatches==3&&parallel.stats().packed_parallel_fallbacks==0);
+    CHECK(parallel.stats().moe_vram_hits==0);
+  }
+  CHECK(backend.stats().moe_ram_hits==7U*kMoeTopK&&backend.stats().moe_vram_hits==0);
   w.packed_cpu_experts=std::span<const PackedGgufExpertPair>(pairs).first(E-1);
   CHECK(!backend.moe_512_top10_step(0,x.data(),w,y.data(),&diag));
   w.packed_cpu_experts=pairs;
@@ -1145,6 +1166,36 @@ void test_packed_cpu_matrix_and_moe(const ScopedTempDir& dir) {
 
 
 
+  PackedCpuWeightBank bank;
+  std::vector<PackedCpuBindingRequest> req{
+    {"embed","dense_up",0,0,128,64},
+    {"tied_head","dense_up",0,0,128,64},
+    {"fused_q","dense_up",0,0,64,64},
+    {"fused_k","dense_up",0,64,32,64},
+    {"fused_v","dense_up",0,96,32,64},
+    {"fused_v","dense_up",0,96,32,64},
+    {"subset1","dense_down",0,4,4,128},
+    {"subset2","dense_down",0,10,2,128}};
+  std::vector<std::string> slots;
+  slots.reserve(E);
+  for(uint32_t e=0;e<E;++e)slots.push_back("expert"+std::to_string(e));
+  for(uint32_t e=0;e<E;++e)req.push_back({slots[e],"up",e,0,H,L});
+  const uint64_t expected_bytes=dense_up.payload.size()+up.payload.size()+6U*128U*2U;
+  CHECK(bank.load_gguf(reader,req,expected_bytes,&err));
+  CHECK(bank.physical_regions()==4&&bank.logical_bindings()==7+E&&bank.storage_bytes()==expected_bytes);
+  CHECK(bank.view("embed").rows()==128&&bank.view("tied_head").rows()==128&&!bank.view("missing").valid());
+  std::vector<float> row64(64),row64b(64),row128(128);
+  CHECK(bank.view("fused_k").decode_row(2,row64)&&du.matrix().decode_row(66,row64b)&&row64==row64b);
+  CHECK(bank.view("subset2").decode_row(1,row128)&&dd.matrix().decode_row(11,std::span<float>(df).first(128)));
+  CHECK(std::equal(row128.begin(),row128.end(),df.begin()));
+  CHECK(bank.view("expert5").decode_row(13,a)&&u.matrix(5).decode_row(13,b)&&a==b);
+  CHECK(!bank.load_gguf(reader,req,expected_bytes,&err)); // old + new
+  auto conflict=req;conflict.push_back({"embed","dense_down",0,0,64,128});
+  CHECK(!bank.load_gguf(reader,conflict,expected_bytes*2,&err)&&bank.storage_bytes()==expected_bytes);
+  auto moved=std::move(bank);
+  CHECK(!bank.view("embed").valid()&&bank.storage_bytes()==0&&moved.storage_bytes()==expected_bytes);
+  bank=std::move(moved);
+  CHECK(bank.view("tied_head").decode_row(0,row64)&&!moved.view("embed").valid());
   std::error_code ec;
   const auto* last=reader.find_tensor(tensors.back().name);
   CHECK(last!=nullptr);
@@ -1215,18 +1266,27 @@ void test_packed_attention_and_moe_projections(const ScopedTempDir& dir) {
   GgufReader reader;std::string err;
   CHECK(reader.open_and_parse(path,&err));
   for(auto* m:matrices)CHECK(m->load(reader,&err));
+  PackedCpuWeightBank bank;
+  std::vector<PackedCpuBindingRequest> bindings;
+  uint64_t resident=0;
+  for(const auto* m:matrices) {
+    bindings.push_back({m->name,m->name,0,0,m->rows,m->cols});
+    resident+=m->owner.storage_bytes();
+  }
+  CHECK(bank.load_gguf(reader,bindings,resident,&err)&&bank.storage_bytes()==resident);
+  auto wired=[&](const PackedFixtureMatrix& m){return bank.view(m.name);};
 
   GdpStepWeights dense_g{};dense_g.conv_weight=conv.ref.data();dense_g.w_q=q.ref.data();
   dense_g.w_k_h3=k.ref.data();dense_g.w_v_h3=v.ref.data();dense_g.w_beta_h3=beta.ref.data();
   dense_g.w_decay=decay.ref.data();dense_g.w_z_gate=z.ref.data();dense_g.w_out=go.ref.data();
-  PackedGgufGdpWeights wg{conv.view(),q.view(),k.view(),v.view(),beta.view(),decay.view(),z.view(),go.view()};
+  PackedGgufGdpWeights wg{wired(conv),wired(q),wired(k),wired(v),wired(beta),wired(decay),wired(z),wired(go)};
   GdpStepWeights packed_g{};packed_g.packed_wire=&wg;
   // Deliberately mix retained FP32 with packed wire matrices on later runs.
   GdpStepWeights mixed_g=packed_g;mixed_g.w_decay=decay.ref.data();
   PackedGgufGdpWeights mixed_wg=wg;mixed_wg.decay.reset();mixed_g.packed_wire=&mixed_wg;
   DsaStepWeights dense_d{};dense_d.w_q=dq.ref.data();dense_d.w_k=dk.ref.data();dense_d.w_v=dv.ref.data();
   dense_d.w_o=doo.ref.data();dense_d.w_idx_q=dqi.ref.data();dense_d.w_idx_k=dki.ref.data();
-  PackedGgufDsaWeights wd{dq.view(),dk.view(),dv.view(),doo.view(),dqi.view(),dki.view()};
+  PackedGgufDsaWeights wd{wired(dq),wired(dk),wired(dv),wired(doo),wired(dqi),wired(dki)};
   DsaStepWeights packed_d{};packed_d.packed_wire=&wd;
 
   const auto dims=NemoChonkModelDims::compact_synthetic(64,16);
@@ -1275,7 +1335,7 @@ void test_packed_attention_and_moe_projections(const ScopedTempDir& dir) {
   std::vector<BottleneckExpertWeights> table(16,{up.data(),down.data(),17,34});
   MoeStepWeights dm{};dm.w_router=mr.ref.data();dm.w_latent_down=mld.ref.data();dm.w_latent_up=mlu.ref.data();
   dm.w_shared_up=msu.ref.data();dm.w_shared_down=msd.ref.data();dm.routed_experts=table.data();dm.num_routed_experts=16;
-  PackedGgufMoeWeights wm{mr.view(),mld.view(),mlu.view(),msu.view(),msd.view()};
+  PackedGgufMoeWeights wm{wired(mr),wired(mld),wired(mlu),wired(msu),wired(msd)};
   MoeStepWeights mp=dm;mp.w_router=nullptr;mp.w_latent_down=nullptr;mp.w_latent_up=nullptr;mp.w_shared_up=nullptr;mp.w_shared_down=nullptr;mp.packed_wire=&wm;
   CpuNemoChonkBackend ref,packed;
   CHECK(ref.init(dims,NemoChonkBackendOpts{},&err)&&packed.init(dims,NemoChonkBackendOpts{},&err));
@@ -1288,6 +1348,85 @@ void test_packed_attention_and_moe_projections(const ScopedTempDir& dir) {
   }
   auto invalid=wm;invalid.shared_down=go.view();mp.packed_wire=&invalid;
   CHECK(!packed.moe_512_top10_step(0,x.data(),mp,b.data()));
+  // A real compact 72-sublayer forward chain on resident file-backed
+  // operators. Layer weights intentionally tied for a small test fixture;
+  // this is not a downloaded/verified production 95B model.
+  mp.packed_wire=&wm;
+  PackedGgufDenseFfnWeights dense_wire{wired(dq),wired(doo),std::nullopt};
+  DenseFfnWeights dense{};dense.packed_wire=&dense_wire;
+  std::vector<float> norm(dims.dim,1.0f);
+  std::vector<PackedCpuLayerBinding> layers;
+  for(char c:dims.hybrid_pattern) {
+    PackedCpuLayerBinding l;l.norm=norm;
+    if(c=='M')l.op=packed_g;
+    else if(c=='*')l.op=packed_d;
+    else if(c=='E'){l.op=mp;l.shortcut_from_previous_mixer=true;}
+    else l.op=dense;
+    layers.push_back(l);
+  }
+  PackedCpuForwardPlan plan{wired(dq),wired(dq),layers,norm,{},0};
+  CpuNemoChonkBackend one_backend,batch_backend;
+  CHECK(one_backend.init(dims,NemoChonkBackendOpts{},&err)&&batch_backend.init(dims,NemoChonkBackendOpts{},&err));
+  PackedCpuForwardRunner one(one_backend,plan),batched(batch_backend,plan);
+  CHECK(one.valid()&&batched.valid());
+  std::array<TokenId,7> prompt{1,8,7,13,29,21,17};
+  std::vector<float> a_head,b_head;
+  for(uint32_t i=0;i<prompt.size();++i)
+    CHECK(one.forward_tokens(i,std::span<const TokenId>(prompt).subspan(i,1),true,a_head));
+  CHECK(batched.forward_tokens(0,prompt,false,b_head));
+  CHECK(a_head==b_head&&batched.head_rows_projected()==1&&one.head_rows_projected()==prompt.size());
+  CHECK(batched.begin_speculative(7,3));
+  const std::array<TokenId,4> verify{4,5,6,7};
+  CHECK(batched.forward_tokens(7,verify,true,b_head)&&batched.finish_speculative(9));
+  CHECK(batched.replayed_tokens()==2&&batched.position()==9);
+  for(uint32_t i=0;i<2;++i) {
+    CHECK(one.forward_tokens(7+i,std::span<const TokenId>(verify).subspan(i,1),true,a_head));
+    CHECK(std::equal(a_head.begin(),a_head.end(),b_head.begin()+static_cast<std::ptrdiff_t>(i*dims.vocab_size)));
+  }
+  const std::array<TokenId,1> next{22};
+  CHECK(one.forward_tokens(9,next,true,a_head)&&batched.forward_tokens(9,next,true,b_head)&&a_head==b_head);
+  CHECK(batched.begin_speculative(10,1));
+  const std::array<TokenId,2> accepted{2,3};
+  CHECK(batched.forward_tokens(10,accepted,true,b_head)&&batched.finish_speculative(12));
+  CHECK(batched.begin_speculative(12,1)); // all accepted released the previous mark
+  batched.abort_speculative();
+  CHECK(batched.position()==12);
+  // Actual NemoChonkLoop hook path on a fresh CPU runner, with no synthetic
+  // drafter or prefix-restore routines.
+  batched.reset();
+  auto hooks=batched.loop_hooks();
+  NemoChonkLoop loop(hooks,nullptr);
+  NemoChonkLoopConfig cfg{};cfg.enable_prefix_cache=false;cfg.enable_snapshot_prefix_cache=false;
+  cfg.enable_hisparse_kv=false;cfg.enable_mall_residency=false;cfg.enable_mtp=false;
+  cfg.sampling.max_tokens=2;cfg.sampling.temperature=0;cfg.dsa_kv.max_context_tokens=64;
+  auto result=loop.run(std::vector<TokenId>(prompt.begin(),prompt.end()),cfg);
+  CHECK(result.ok&&result.output_tokens.size()==2&&batched.position()>=prompt.size());
+  // Actual target logits are used for every verification. The test drafter
+  // proposes either a previously observed greedy target token or a wrong
+  // ID to exercise both the new commit hook and rollback/replay hook.
+  cfg.enable_mtp_shortcut_pre_norm_guard=false;cfg.sampling.max_tokens=8;
+  batched.reset();
+  NemoChonkLoop plain(batched.loop_hooks(),nullptr);
+  const auto baseline=plain.run(std::vector<TokenId>(prompt.begin(),prompt.end()),cfg);
+  CHECK(baseline.ok&&baseline.output_tokens.size()==8);
+  for(bool reject:{false,true}) {
+    batched.reset();
+    auto verify_hooks=batched.loop_hooks();
+    verify_hooks.mtp_draft=[&](uint32_t pos,TokenId,uint32_t k) {
+      std::vector<TokenId> drafts;
+      const size_t off=pos-prompt.size()+1;
+      for(uint32_t i=0;i<k&&off+i<baseline.output_tokens.size();++i)
+        drafts.push_back(reject&&i==0?(baseline.output_tokens[off+i]+1U)%dims.vocab_size:baseline.output_tokens[off+i]);
+      return drafts;
+    };
+    cfg.enable_mtp=true;
+    NemoChonkLoop verify_loop(verify_hooks,nullptr);
+    const auto verified=verify_loop.run(std::vector<TokenId>(prompt.begin(),prompt.end()),cfg);
+    CHECK(verified.ok&&verified.output_tokens==baseline.output_tokens);
+    CHECK(reject?verified.mtp_total_rolled_back>0:verified.mtp_total_rolled_back==0);
+  }
+  std::puts("[PASS] real compact 72-layer packed runner, terminal-only head, batched head, accepted/rejected MTP replay and loop hooks");
+
   std::puts("[PASS] mixed packed GDP/DSA state and MoE projection reference parity");
 }
 

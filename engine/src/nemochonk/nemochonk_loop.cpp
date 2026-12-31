@@ -993,10 +993,18 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
       if (!session.checkpoint().begin_speculative_verify(actual_k)) {
         return fail("HybridStateCheckpoint::begin_speculative_verify failed.");
       }
+      struct SpeculativeBackendGuard {
+        const NemoChonkBackend* backend;
+        bool active=false;
+        ~SpeculativeBackendGuard() {
+          if(active&&backend->abort_speculative)try{backend->abort_speculative();}catch(...){}
+        }
+      } backend_guard{&backend_};
       if (backend_.begin_speculative && !backend_.begin_speculative(cur_seq, actual_k)) {
         return fail("Backend begin_speculative hook failed.");
       }
 
+      backend_guard.active=bool(backend_.begin_speculative);
       std::vector<std::vector<float>> verify_logits;
       if (!backend_.step_forward(cur_seq, verify_batch, /*return_all_logits=*/true,
                                  verify_logits)) {
@@ -1077,7 +1085,10 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
         if (!backend_.rollback_state(session.checkpoint().seq_len())) {
           return fail("Backend rollback_state failed after partial MTP rejection.");
         }
+      } else if(rolled_back==0U && backend_.commit_speculative) {
+        if(!backend_.commit_speculative())return fail("Backend speculative commit hook failed.");
       }
+      backend_guard.active=false;
 
       // Publish only committed inputs, once after rollback. No speculative
       // vector copies, page allocation, state snapshots or later undo.

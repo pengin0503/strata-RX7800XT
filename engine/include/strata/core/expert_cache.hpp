@@ -173,6 +173,9 @@ public:
 
     /// Publish a same-layer replacement after its slot copy has completed.
     void replace(int64_t layer, int32_t old_expert, int32_t new_expert);
+    /// Hide a possibly partially overwritten resident slot after a failed copy.
+    /// Its physical allocation remains claimed until explicitly refilled or closed.
+    void discard_resident(int64_t layer,int32_t expert);
 
     /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
     ///

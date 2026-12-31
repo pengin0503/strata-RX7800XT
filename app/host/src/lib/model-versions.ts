@@ -3,7 +3,7 @@ export type VersionFit = {zone:'fast'|'slower'|'too-big'|'unknown';needed:number
 /** Fit uses detected pools without double-counting unified memory. No speed benchmark is implied. */
 export function versionFit(v:ModelVariant, hardware:Hardware|null, context=32768):VersionFit {
  const needed=v.diskGb+(v.kvKbPerToken??0)*context/1024**2+(v.experts?2.5:1.2);
- if(!hardware||!Number.isFinite(needed)||needed<0||!Number.isFinite(context)||context<=0||!Number.isFinite(hardware.memory.totalGb)||!Number.isFinite(hardware.accelerator.usableVramGb))return {zone:'unknown',needed:Number.isFinite(needed)?needed:0,fastBudget:0,budget:0,over:0};
+ if(!hardware||v.local?.kvEstimateKnown===false||!Number.isFinite(needed)||needed<0||!Number.isFinite(context)||context<=0||!Number.isFinite(hardware.memory.totalGb)||!Number.isFinite(hardware.accelerator.usableVramGb))return {zone:'unknown',needed:Number.isFinite(needed)?needed:0,fastBudget:0,budget:0,over:0};
  const ram=Math.max(0,hardware.memory.totalGb);
  const unified=hardware.accelerator.unified;
  const combinedVram=typeof hardware.accelerator.combinedVramGb==='number'&&Number.isFinite(hardware.accelerator.combinedVramGb)&&hardware.accelerator.combinedVramGb>0?hardware.accelerator.combinedVramGb:0;
@@ -14,7 +14,7 @@ export function versionFit(v:ModelVariant, hardware:Hardware|null, context=32768
  const cpu=hardware.accelerator.backend==='cpu';
  const fastBudget=cpu?0:unified?Math.min(freeRam,ram*.72):Math.min(availableGpu,gpu*.92);
  const budget=unified?Math.min(freeRam,ram*.9):(cpu?0:availableGpu)+Math.min(freeRam,ram*.6);
- const zone=context>v.contextMax||needed>budget?'too-big':needed<=fastBudget?'fast':'slower';
+ const zone=(v.local?.contextDeclared!==false&&context>v.contextMax)||needed>budget?'too-big':needed<=fastBudget?'fast':'slower';
  return {zone,needed,fastBudget,budget,over:Math.max(0,needed-budget)};
 }
 export function modelFamilies(library:ModelLibrary){return [...new Set(library.variants.map(v=>v.family))];}

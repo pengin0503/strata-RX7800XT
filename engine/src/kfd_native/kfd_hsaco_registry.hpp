@@ -4,6 +4,7 @@
 #include "kfd_driver.hpp"
 #include "pm4_ib_engine.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -38,6 +39,8 @@ public:
             if (!b) return Unexpected(b.error());
             buf_ = *b;
         }
+        const char* compact=std::getenv("STRATA_KFD_COMPACT_KERNARGS");
+        compact_records_=compact&&std::string_view(compact)=="1";
         reset();
         return {};
     }
@@ -53,6 +56,8 @@ public:
         pending_.clear();
     }
 
+    void set_compact_records(bool enabled) noexcept {compact_records_=enabled;}
+    [[nodiscard]] uint64_t bytes_used() const noexcept{return cursor_;}
     void begin_static() {
         // Every packed record includes 256 implicit bytes. Preallocate so
         // recording in the noexcept emission path cannot grow the vector.
@@ -141,29 +146,34 @@ public:
     // Packs explicit kernargs + 8B-aligned 256B Cov5ImplicitArgs, returns 64B-aligned GPU VA.
     template <typename ExplicitArgsT>
     Result<PackedArg> pack(const ExplicitArgsT& explicit_args,
-                           const elf::Cov5ImplicitArgs& implicit_args) noexcept {
-        const uint64_t imp_off = abi::align_up(sizeof(ExplicitArgsT), 8ull);
-        constexpr uint64_t total=record_bytes<ExplicitArgsT>();
+                           const elf::Cov5ImplicitArgs& implicit_args,
+                           uint32_t descriptor_bytes=0) noexcept {
+        constexpr uint64_t imp_off=abi::align_up(sizeof(ExplicitArgsT),8ull);
+        constexpr uint64_t full_abi=imp_off+sizeof(elf::Cov5ImplicitArgs);
+        if(descriptor_bytes>full_abi)
+            return make_error(KfdErrc::ElfInvalid,0,"Kernarg descriptor exceeds argument ABI");
+        // Default-off experiment: descriptors for hand-written kernels can
+        // end at their explicit arguments. Keep full space for mutable
+        // records (peek_next_host_ptr contract) and unknown descriptors.
+        const bool compact=compact_records_&&!mutable_next_&&descriptor_bytes;
+        const uint64_t end=compact?std::max<uint64_t>(sizeof(ExplicitArgsT),descriptor_bytes):full_abi;
+        const uint64_t total=abi::align_up(end,64ull);
         const uint64_t off=abi::align_up(cursor_,64ull);
-        if(!record_fits(off,total)) {
-            return make_error(KfdErrc::VaArenaExhausted, 0, "KernargArena exhausted");
-        }
-        auto* dst = static_cast<uint8_t*>(buf_.host_ptr) + off;
-        std::memcpy(dst, &explicit_args, sizeof(ExplicitArgsT));
-        if (imp_off > sizeof(ExplicitArgsT)) {
-            std::memset(dst + sizeof(ExplicitArgsT), 0, imp_off - sizeof(ExplicitArgsT));
-        }
-        std::memcpy(dst + imp_off, &implicit_args, sizeof(elf::Cov5ImplicitArgs));
-        const uint64_t end_off = imp_off + sizeof(elf::Cov5ImplicitArgs);
-        if (total > end_off) {
-            std::memset(dst + end_off, 0, total - end_off);
-        }
-        cursor_ = off + total;
-        return PackedArg{
-            .gpu_va  = buf_.gpu_va + off,
-            .cpu_u32 = reinterpret_cast<const uint32_t*>(dst),
-            .static_bytes = std::exchange(mutable_next_, false) ? 0u : uint32_t(total),
-        };
+        if(!record_fits(off,total))
+            return make_error(KfdErrc::VaArenaExhausted,0,"KernargArena exhausted");
+        auto* dst=static_cast<uint8_t*>(buf_.host_ptr)+off;
+        std::memcpy(dst,&explicit_args,sizeof(ExplicitArgsT));
+        const auto pad_end=std::min(end,imp_off);
+        if(pad_end>sizeof(ExplicitArgsT))
+            std::memset(dst+sizeof(ExplicitArgsT),0,pad_end-sizeof(ExplicitArgsT));
+        if(end>imp_off)
+            std::memcpy(dst+imp_off,&implicit_args,end-imp_off);
+        if(total>end)
+            std::memset(dst+end,0,total-end);
+        cursor_=off+total;
+        return PackedArg{.gpu_va=buf_.gpu_va+off,
+                         .cpu_u32=reinterpret_cast<const uint32_t*>(dst),
+                         .static_bytes=std::exchange(mutable_next_,false)?0u:uint32_t(total)};
     }
 
 private:
@@ -177,7 +187,7 @@ private:
     }
     struct Pending { uint32_t* payload; const uint32_t* source; uint32_t bytes; };
     std::vector<Pending> pending_;
-    bool recording_{false}, mutable_next_{false};
+    bool recording_{false}, mutable_next_{false},compact_records_{false};
     KfdBuffer buf_{};
     uint64_t  cursor_{0};
 };
@@ -376,7 +386,7 @@ public:
         imp.private_base     = static_cast<uint32_t>(drv.apertures().scratch_base >> 32);
         imp.shared_base      = static_cast<uint32_t>(drv.apertures().lds_base >> 32);
 
-        auto packed = arena.pack(explicit_args, imp);
+        auto packed=arena.pack(explicit_args,imp,rk.kernarg_size);
         if (!packed) return Unexpected(packed.error());
 
         uint32_t sgprs[16]{};

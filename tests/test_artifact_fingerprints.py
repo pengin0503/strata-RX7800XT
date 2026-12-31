@@ -170,6 +170,41 @@ for action in (lambda: fingerprint(Path(sys.argv[1]),cache_path=None),
             with patch.object(af,"_hash_stream",side_effect=AssertionError("preflight too late")),self.assertRaises(OSError):
                 af.fingerprint_many([*paths,root/"missing"],cache_path=None)
 
+    def test_batch_cache_lookup_and_no_copy_of_large_memo(self):
+        import artifact_fingerprint as af
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);cache=root/"cache"
+            paths=[root/f"asset-{i}" for i in range(600)]
+            for i,p in enumerate(paths): p.write_bytes(str(i).encode())
+            cold=af.fingerprint_many(paths,cache_path=cache)
+            sql=[]
+            original=af._connection
+            def traced(path):
+                db=original(path);db.set_trace_callback(sql.append);return db
+            with patch.object(af,"_connection",side_effect=traced),patch.object(af,"_hash_stream",side_effect=AssertionError("cache miss")):
+                warm=af.fingerprint_many(paths,cache_path=cache)
+            self.assertLess(len([q for q in sql if q.startswith("SELECT")]), 10)
+            self.assertEqual([x.sha256 for x in cold],[x.sha256 for x in warm])
+            # Use a mapping with only point lookup and update support. No
+            # sweep of unrelated artifact identities is needed on this path.
+            class LookupOnly:
+                def __init__(self): self.inner={warm[0].identity:warm[0]}
+                def get(self,k,default=None):return self.inner.get(k,default)
+                def update(self,values):self.inner.update(values)
+            m=LookupOnly()
+            self.assertEqual(af.fingerprint_many(paths[:1],cache_path=None,memo=m)[0],warm[0])
+
+    def test_small_artifact_single_hash_context_head_is_full(self):
+        import artifact_fingerprint as af
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"module";path.write_bytes(b"abc")
+            real=hashlib.sha256
+            with patch.object(af.hashlib,"sha256",wraps=real) as sha:
+                result=af.fingerprint(path,cache_path=None)
+                self.assertEqual(sha.call_count,1)
+            self.assertEqual(result.head_sha256,result.sha256)
+            self.assertEqual(result.sha256,real(b"abc").hexdigest())
+
     def test_many_rejects_earlier_artifact_replaced_during_later_hash(self):
         import artifact_fingerprint as af
         with tempfile.TemporaryDirectory() as d:

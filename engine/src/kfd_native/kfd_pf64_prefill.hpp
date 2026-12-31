@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <limits>
 
 namespace strata::kfd {
 
@@ -26,7 +27,10 @@ struct Pf64PrefillConfig {
 // SWA slack required when a single prefill block writes `max_tile` rows before row 0 reads.
 [[nodiscard]] constexpr int32_t prompt_kv_capacity_for_tile(
     int32_t window, int32_t context, int32_t max_tile) noexcept {
-    return window + ((context > window) ? max_tile : 0);
+    if(window<=0||context<=0||max_tile<0)return 0;
+    const int32_t extra=context>window?max_tile:0;
+    if(extra>std::numeric_limits<int32_t>::max()-window)return 0;
+    return window+extra;
 }
 
 // Replay starts back at the end of the prompt. Retain its oldest visible
@@ -90,7 +94,11 @@ static_assert(kInt8Wmma64x64x128.scratch_bytes == 0u);
 // Include the padded tail without exceeding the allocated context. The live
 // bound already includes the speculative stores of linear DFlash-2.
 [[nodiscard]] constexpr int32_t bounded_fp16_rows(uint64_t live, uint32_t capacity) noexcept {
-    return static_cast<int32_t>(std::min<uint64_t>((live + 15u) & ~uint64_t{15}, capacity));
+    if(capacity>static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))return 0;
+    // The cap already covers the result if the unrounded live length is
+    // larger. Bound first to avoid a wrapped 64-bit tail rounding.
+    const uint64_t bounded=std::min<uint64_t>(live,capacity);
+    return static_cast<int32_t>(std::min<uint64_t>((bounded+15u)&~uint64_t{15},capacity));
 }
 
 struct WindowKvPlan {
@@ -102,11 +110,34 @@ struct WindowKvPlan {
 // After wrap, reserve enough extra slots to store a tile before reading row 0.
 [[nodiscard]] constexpr WindowKvPlan plan_window_kv(
     uint32_t live, int32_t window, int32_t max_tile) noexcept {
-    const auto ring = prompt_kv_capacity_for_tile(window, static_cast<int32_t>(live), max_tile);
+    if(live>static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))return {};
+    const auto ring=prompt_kv_capacity_for_tile(window,static_cast<int32_t>(live),max_tile);
+    if(!ring)return {};
     const auto capacity = bounded_fp16_rows(live, ring);
     return {std::min(window, capacity), capacity};
 }
 
+// The post-verify slice also owns the immutable KV binding table and
+// compressed eviction command stream. Those remain live without verify
+// whenever cold KV is in use. The pure plan is shared by allocation/build.
+inline constexpr uint32_t kVerifyBindingBytes=1536u;
+inline constexpr uint32_t kKvEvictionIbBytes=8192u;
+struct LiveVerifyResources {
+    bool build_verify,capture_taps,split_k;
+    uint32_t pre_bytes,post_bytes,repack_bytes;
+};
+[[nodiscard]] constexpr LiveVerifyResources plan_live_verify_resources(bool requested,
+        bool speculation,bool bench,bool staged_prefill,bool cold,bool tree32,
+        bool split_pair,bool needs_repack) noexcept {
+    const bool verify=!requested||speculation||bench||staged_prefill;
+    return {verify,!requested||speculation,!requested||(verify&&!tree32&&split_pair),
+            verify?1u<<20:0u,verify?256u<<10:cold?kVerifyBindingBytes+kKvEvictionIbBytes:0u,
+            (!requested||verify||needs_repack)?256u<<10:0u};
+}
+[[nodiscard]] constexpr bool scalar_only_scratch(bool opt_in,bool row_prefill,
+        LiveVerifyResources verify) noexcept {
+    return opt_in&&!row_prefill&&!verify.build_verify;
+}
 struct PrefillScratchRows {
     uint64_t activation, norm, quant, attention, projection, verify;
 };
@@ -158,7 +189,7 @@ struct LayerScratchLayout {
 
 [[nodiscard]] constexpr LayerScratchLayout layer_scratch_layout(
     PrefillScratchRows rows, uint32_t q_width, uint32_t kv_width, uint32_t hidden,
-    FfnScratchBytes ffn, uint64_t partial_bytes) noexcept {
+    FfnScratchBytes ffn,uint64_t partial_bytes,uint32_t shared_live_rows=16) noexcept {
     const uint64_t q = rows.activation * q_width * sizeof(float);
     const uint64_t kv = rows.activation * kv_width * sizeof(float);
     const uint64_t proj = ffn.gate + ffn.up;
@@ -167,7 +198,7 @@ struct LayerScratchLayout {
     const uint64_t required = std::max(2 * (q + kv), proj + rows.projection * hidden * sizeof(float));
     // Shared-row attention only runs for M <= 16, after K and V have
     // reached the cache. Keep the first 16 rows of Q and gate live.
-    const uint64_t partial = q + 16ull * q_width * sizeof(float);
+    const uint64_t partial=q+uint64_t(shared_live_rows)*q_width*sizeof(float);
     return {q, 2*q, 2*q + kv, ffn.gate, proj, partial, required,
             std::max(required, partial + partial_bytes)};
 }

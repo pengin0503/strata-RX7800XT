@@ -2,6 +2,7 @@
 #include "strata/core/expert_transport_plan.hpp"
 #include "strata/core/expert_helper_fill.hpp"
 #include "strata/core/expert_helper_plan.hpp"
+#include "strata/core/helper_read_dedup.hpp"
 #include "strata/core/device_error_exit.hpp"
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/remote_expert_opt.hpp"
@@ -83,14 +84,20 @@ struct DeviceScope {
             failed_step = "cudaGetDevice";
             return;
         }
-        status = cudaSetDevice(device);
-        if (status != cudaSuccess) {
-            failed_step = "cudaSetDevice";
-            return;
-        }
+        if(previous!=device) {
+            status = cudaSetDevice(device);
+            if (status != cudaSuccess) {
+                failed_step = "cudaSetDevice";
+                previous=-1;
+                return;
+            }
+        } else previous=-1;
         ok = true;
     }
-    ~DeviceScope() { if (previous >= 0) cudaSetDevice(previous); }
+    ~DeviceScope() { if (previous >= 0) {
+        if(const auto e=cudaSetDevice(previous);e!=cudaSuccess)
+            exit_device_error("remote experts: restore caller device",cudaGetErrorString(e));
+    } }
     std::string error(int device) const {
         return dev_prefix(device) + (failed_step ? failed_step : "device switch") +
                "(" + std::to_string(device) + ") failed: " + cudaGetErrorString(status) +
@@ -103,9 +110,6 @@ bool check(cudaError_t result, const char* what, std::string& err, int device) {
     err = dev_prefix(device) + what + ": " + cudaGetErrorString(result);
     return false;
 }
-
-constexpr int kMaxTrackedRemoteDevices = 32;
-std::array<std::atomic<uint8_t>, kMaxTrackedRemoteDevices> g_remote_spin_for_dev{};
 
 bool remote_env_flag(const char* name, bool default_on) {
     const char* v = std::getenv(name);
@@ -121,11 +125,6 @@ bool remote_spin_enabled() {
     return remote_env_flag("STRATA_REMOTE_SPIN", true);
 }
 
-void refresh_remote_spin_flag(int device) {
-    if (device >= 0 && device < kMaxTrackedRemoteDevices) {
-        g_remote_spin_for_dev[(size_t) device].store(remote_spin_enabled() ? 1u : 0u, std::memory_order_relaxed);
-    }
-}
 } // namespace
 
 RemoteExperts::~RemoteExperts() { close(); }
@@ -141,11 +140,8 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
         err = dev_prefix(device) + "the helper cannot be the primary device (STRATA_PRIMARY_DEVICE)";
         return false;
     }
-    refresh_remote_spin_flag(device);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-    if (device < kMaxTrackedRemoteDevices
-            ? g_remote_spin_for_dev[(size_t) device].load(std::memory_order_relaxed) != 0
-            : remote_spin_enabled()) {
+    if (remote_spin_enabled()) {
         cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
     }
     cudaGetLastError();
@@ -189,6 +185,7 @@ void RemoteExperts::close() {
     z_x_ = z_out_ = nullptr;
     zero_copy_ = false;
     groups_ = 0;
+    owned_rows_=0;
     compute_pending_ = launched_reduce_ = false;
     h_meta_ = d_meta_ = nullptr;
     d_q8_ = nullptr;
@@ -222,6 +219,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     DeviceScope scope(device);
     if (!scope.ok) { err = scope.error(device); return false; }
     device_ = device;
+    spin_=remote_spin_enabled();
     n_expert_ = experts;
     const auto& lay = strata::kernels::cpu::expert_layout();
     int64_t ff = FF;
@@ -232,13 +230,23 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     const size_t scratch=lay.native?strata::kernels::native_expert_scratch_bytes(CAP,ff):
         (size_t)strata::kernels::moe_hit_grouped_scratch_bytes(CAP,H,ff);
     const size_t meta_bytes = sizeof(RemoteMeta) + (remote_opt_ ? remote_opt_->metadata_bytes() : 0);
-    const bool allocated =
+    const bool trim=remote_env_flag("STRATA_REMOTE_ZERO_COPY_TRIM",false);
+    const bool host_allocated =
         check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err, device) &&
         check(cudaHostAlloc((void**) &h_x_, kInputFloatBytes, cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err, device) &&
         check(cudaHostAlloc((void**) &h_out_, kRowFloatBytes, cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err, device) &&
-        check(cudaHostAlloc(&h_meta_, meta_bytes, cudaHostAllocPortable), "metadata staging", err, device) &&
-        check(cudaMalloc((void**) &d_x_, kInputFloatBytes), "input", err, device) &&
-        check(cudaMalloc((void**) &d_out_, kRowFloatBytes), "result", err, device) &&
+        check(cudaHostAlloc(&h_meta_, meta_bytes, cudaHostAllocPortable), "metadata staging", err, device);
+    if(!host_allocated){close();return false;}
+    auto resolve_aliases=[&]() {
+        zero_copy_ = remote_env_flag("STRATA_REMOTE_ZEROCOPY",true) &&
+                     cudaHostGetDevicePointer((void**)&z_x_,h_x_,0)==cudaSuccess && z_x_ &&
+                     cudaHostGetDevicePointer((void**)&z_out_,h_out_,0)==cudaSuccess && z_out_;
+        (void)cudaGetLastError();
+    };
+    if(trim)resolve_aliases();
+    const bool allocated =
+        ((trim && zero_copy_) || check(cudaMalloc((void**) &d_x_, kInputFloatBytes), "input", err, device)) &&
+        ((trim && zero_copy_ && !remote_opt_) || check(cudaMalloc((void**) &d_out_, kRowFloatBytes), "result", err, device)) &&
         check(cudaMalloc((void**) &d_q8_, lay.native?kQ8ActBytes:size_t(strata::kernels::kWindowMaxT)*H), "activation", err, device) &&
         (lay.native || check(cudaMalloc((void**) &d_scales_, kQ8ScaleBytes), "activation scales", err, device)) &&
         check(cudaMalloc(&d_scratch_, scratch), "scratch", err, device) &&
@@ -301,11 +309,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         close(); return false;
     }
 
-    refresh_remote_spin_flag(device);
-    zero_copy_ = remote_env_flag("STRATA_REMOTE_ZEROCOPY", true) &&
-                 cudaHostGetDevicePointer((void**) &z_x_, h_x_, 0) == cudaSuccess &&
-                 cudaHostGetDevicePointer((void**) &z_out_, h_out_, 0) == cudaSuccess;
-    cudaGetLastError();
+    if(!trim)resolve_aliases();
     auto* meta = (RemoteMeta*) d_meta_;
     d_ptr_ = meta->ptr;
     d_start_ = meta->start;
@@ -348,6 +352,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     }
     const int64_t n = (int64_t) n_u64;
     std::fill(owned_.begin(), owned_.begin() + n, 0);
+    owned_rows_=n;
     groups_ = 0;
     group_id_.clear(); ptr_.clear(); start_.clear(); dst_.clear(); tok_.clear(); original_row_.clear();
     if (!layers_present_[(size_t) layer]) return true;
@@ -436,6 +441,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     meta->count = (int32_t) group_id_.size();
     const bool reduce = remote_opt_ && remote_opt_->active();
     reduce_compact_ = false;
+    reduce_packed_ = false;
     reduce_tokens_.clear();
     const size_t reduce_bytes = reduce ? remote_opt_->prepare(*this, meta + 1, compact, n_tok) : 0;
     auto* dm = (RemoteMeta*) d_meta_;
@@ -518,14 +524,15 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
 
 bool RemoteExperts::finish(float* out, std::string& err) {
     if (!compute_pending_) return true;
+    if(launched_reduce_ && (!remote_opt_ || !remote_opt_->active())) {
+        err=dev_prefix(device_)+"reduction ended before helper result was consumed";return false;
+    }
+    if(!launched_reduce_ && !out){err=dev_prefix(device_)+"finish: null output buffer";return false;}
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
     const auto w0 = std::chrono::steady_clock::now();
 #if defined(STRATA_USE_HIP)
-    const bool spin = (device_ >= 0 && device_ < kMaxTrackedRemoteDevices)
-                          ? (g_remote_spin_for_dev[(size_t) device_].load(std::memory_order_relaxed) != 0)
-                          : remote_spin_enabled();
-    if (spin) {
+    if (spin_) {
         cudaError_t e;
         while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
             strata_cpu_pause();
@@ -540,14 +547,9 @@ bool RemoteExperts::finish(float* out, std::string& err) {
     ms_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
     compute_pending_ = false;
     if (launched_reduce_) {
-        if (!remote_opt_ || !remote_opt_->active()) {
-            err = dev_prefix(device_) + "reduction ended before helper result was consumed";
-            return false;
-        }
         remote_opt_->accumulate(*this);
         return true;
     }
-    if (out == nullptr) { err = dev_prefix(device_) + "finish: null output buffer"; return false; }
     scatter_expert_output_rows(out, h_out_, H, original_row_.data(), original_row_.size());
     return true;
 }
@@ -565,6 +567,45 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
     const auto& lay = strata::kernels::cpu::expert_layout();
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
+    if(n>1 && remote_env_flag("STRATA_REMOTE_READ_DEDUP",false)){
+        thread_local std::vector<HelperReadSpan> spans;
+        thread_local HelperReadDedup dedup;
+        bool ready=false;
+        try {
+            spans.assign(n,{});
+            ready=true;
+        }catch(const std::bad_alloc&){}catch(const std::length_error&){}
+        if(ready){
+            for(size_t i=0;i<n;++i){
+                if(!dst[i] || layers[i]<0 || (size_t)layers[i]>=layers_present_.size() ||
+                   experts[i]<0 || experts[i]>=n_expert_)continue;
+                const int32_t slot=cache_.peek_slot(layers[i],experts[i]);
+                if(slot<0)continue;
+                const auto bytes=(size_t)lay.blob_bytes(layers[i]);
+                const auto* ptr=cache_.device_slot(slot);
+                if(!bytes || bytes>cache_.slot_capacity(slot) || !ptr){ready=false;break;}
+                spans[i]={ptr,dst[i],bytes};
+            }
+        }
+        if(ready && dedup.prepare(spans)){
+            bool queued=false,ok=true;
+            for(size_t i=0;i<n;++i){
+                const auto& x=spans[i];
+                if(!x.bytes)continue;
+                // Preserve the existing per-access cache statistics.
+                (void)cache_.slot_of(layers[i],experts[i]);
+                if(dedup.first[i]!=i)continue;
+                queued=true; // an error may still have submitted work
+                if(!check(cudaMemcpyAsync(x.dest,x.source,x.bytes,cudaMemcpyDeviceToHost,read_stream_),
+                          "cache read",err,device_)){ok=false;break;}
+                hit[i]=1;
+            }
+            if(queued && !check(cudaStreamSynchronize(read_stream_),"cache read wait",err,device_))
+                exit_device_error("remote expert read: outstanding D2H",err.c_str());
+            dedup.land(spans,hit);
+            return ok;
+        }
+    }
     bool queued = false;
     for (size_t i = 0; i < n; ++i) {
         if (dst[i] == nullptr || layers[i] < 0 || (size_t) layers[i] >= layers_present_.size() ||
@@ -632,9 +673,16 @@ bool RemotePrefillSource::copy_blobs(const int32_t* layers, const int32_t* exper
             if(helpers_[k]&&helpers_[k]->holds(l,e))return k;
         return helpers_.size();
     };
-    if(!group_helper_reads(layers,experts,dst,n,helpers_.size(),owner,batches))
-        return fallback_.copy_blobs(layers,experts,dst,n);
-    served.assign(n,0);
+    try {
+        if(!group_helper_reads(layers,experts,dst,n,helpers_.size(),owner,batches))
+            return fallback_.copy_blobs(layers,experts,dst,n);
+        served.assign(n,0);
+        size_t max_group=0;
+        for(const auto& b:batches)max_group=std::max(max_group,b.original.size());
+        got.reserve(max_group);
+        ml.reserve(n);me.reserve(n);md.reserve(n);
+    }catch(const std::bad_alloc&){return fallback_.copy_blobs(layers,experts,dst,n);}
+     catch(const std::length_error&){return fallback_.copy_blobs(layers,experts,dst,n);}
     uint64_t blobs=0,bytes=0;
     const auto& lay=strata::kernels::cpu::expert_layout();
     std::string err;

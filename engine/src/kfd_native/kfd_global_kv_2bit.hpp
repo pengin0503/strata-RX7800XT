@@ -127,7 +127,9 @@ struct alignas(64) GlobalKvPool2BitLayout {
     GlobalKvPool2BitLayout layout{};
     layout.slab_base_va = slab_base_va;
     layout.slab_bytes = GlobalKvPool2BitLayout::bytes_for(ctx);
-    if (!layout.slab_bytes) return layout;
+    if(!layout.slab_bytes||!slab_base_va||(slab_base_va&255u)||layout.slab_bytes>UINT64_MAX-slab_base_va){
+        layout.slab_bytes=0;layout.slab_base_va=0;return layout;
+    }
     const auto blocks = GlobalKvPool2BitLayout::blocks_for(ctx);
     uint64_t off = slab_base_va;
     auto bind_one = [&](GlobalKvLayer2BitDesc& d) noexcept {
@@ -187,7 +189,9 @@ static_assert(RotG4KvLayout::bytes_for(RotG4KvLayout::kMaxCtx) <= (uint64_t{Oska
     GlobalKvPool2BitLayout layout{};
     layout.slab_base_va = slab_base_va;
     layout.slab_bytes = RotG4KvLayout::bytes_for(ctx);
-    if (!layout.slab_bytes) return layout;
+    if(!layout.slab_bytes||!slab_base_va||(slab_base_va&255u)||layout.slab_bytes>UINT64_MAX-slab_base_va){
+        layout.slab_bytes=0;layout.slab_base_va=0;return layout;
+    }
     const uint64_t blocks = RotG4KvLayout::blocks_for(ctx);
     uint64_t off = slab_base_va;
     auto bind_kv = [&](GlobalKvLayer2BitDesc& d, uint64_t blk_bytes) noexcept {
@@ -209,6 +213,17 @@ static_assert(RotG4KvLayout::bytes_for(RotG4KvLayout::kMaxCtx) <= (uint64_t{Oska
     return layout;
 }
 
+// Physical current allocation and both upcoming KV slabs, not the
+// historical fixed 30B/DFlash budget. Driver allocations continue enforcing
+// the real per-device no-substitution cap for all later workspace.
+[[nodiscard]] constexpr bool fits_live_kv_budget(uint64_t used,uint64_t cap,
+        uint64_t fp16_bytes,uint64_t codec_bytes,uint64_t page=4096) noexcept {
+    if(!codec_bytes||!page||(page&(page-1))||used>cap)return false;
+    if(fp16_bytes>UINT64_MAX-(page-1)||codec_bytes>UINT64_MAX-(page-1))return false;
+    const auto rounded=[&](uint64_t bytes)->uint64_t{return (bytes+page-1)&~(page-1);};
+    const auto a=rounded(fp16_bytes),b=rounded(codec_bytes);
+    return a<=cap-used&&b<=cap-used-a;
+}
 // IEEE-754 float32 <-> float16 helpers (hardware-free C++23)
 [[nodiscard]] inline uint16_t f32_to_f16_bits(float v) noexcept {
     const uint32_t u = std::bit_cast<uint32_t>(v);

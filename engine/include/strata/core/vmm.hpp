@@ -8,6 +8,12 @@
 #include <cstdint>
 #include <limits>
 #include <vector>
+#include <new>
+#include <stdexcept>
+#include <algorithm>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 namespace strata::core {
 
@@ -48,13 +54,30 @@ inline constexpr uint64_t aligned_reserve_bytes(uint64_t bytes, uint64_t gran) n
     return n * gran;
 }
 
+/// First and last chunk indices, or false for an overflow/outside span.
+inline bool byte_chunk_span(size_t count,uint64_t gran,uint64_t begin,uint64_t size,
+                            uint64_t& first,uint64_t& last) noexcept {
+    if(!gran || !size || size-1>UINT64_MAX-begin)return false;
+    first=begin/gran;last=(begin+size-1)/gran;
+    return last<count;
+}
+
+inline unsigned trailing_zero64(uint64_t v) noexcept {
+    if(!v)return 64;
+#if defined(__GNUC__) || defined(__clang__)
+    return static_cast<unsigned>(__builtin_ctzll(v));
+#elif defined(_MSC_VER) && defined(_WIN64)
+    unsigned long n=0;_BitScanForward64(&n,v);return (unsigned)n;
+#else
+    unsigned n=0;while((v&1u)==0){++n;v>>=1;}return n;
+#endif
+}
+
 /// True only for a nonempty byte span whose first, last and intervening chunks exist.
 inline bool covers_bytes(const std::vector<VmmChunk>& handles, uint64_t gran,
                          uint64_t begin, uint64_t size) noexcept {
-    if (!gran || !size || size - 1 > std::numeric_limits<uint64_t>::max() - begin) return false;
-    const uint64_t first = begin / gran;
-    const uint64_t last = (begin + (size - 1)) / gran;
-    if (last >= handles.size()) return false;
+    uint64_t first=0,last=0;
+    if(!byte_chunk_span(handles.size(),gran,begin,size,first,last))return false;
     for (uint64_t i = first; i <= last; ++i)
         if (!handles[static_cast<std::size_t>(i)]) return false;
     return true;
@@ -195,39 +218,21 @@ public:
     bool for_each_unset_run(int64_t lo, int64_t hi, Fn&& fn) const {
         const ChunkRange r = clamp_chunk_range(lo, hi, bits_);
         if (r.empty()) return true;
-        int64_t run = -1;
-        int64_t i = r.lo;
-        while (i < r.hi) {
-            if ((i & 63) == 0 && r.hi - i >= 64) {
-                const uint64_t w = words_[static_cast<std::size_t>(i >> 6)];
-                if (w == ~uint64_t{0}) {
-                    if (run >= 0) {
-                        if (!fn(run, i)) return false;
-                        run = -1;
-                    }
-                    i += 64;
-                    continue;
-                }
-                if (w == 0ull) {
-                    if (run < 0) run = i;
-                    i += 64;
-                    continue;
-                }
-            }
-            if (test(i)) {
-                if (run >= 0) {
-                    if (!fn(run, i)) return false;
-                    run = -1;
-                }
-            } else if (run < 0) {
-                run = i;
-            }
-            ++i;
+        int64_t run=-1,i=r.lo;
+        while(i<r.hi){
+            const unsigned bit=static_cast<unsigned>(i&63);
+            const uint64_t tail=words_[static_cast<size_t>(i>>6)]>>bit;
+            const unsigned width=static_cast<unsigned>((std::min)(int64_t(64-bit),r.hi-i));
+            const bool set=(tail&1u)!=0;
+            // Jump directly to next bit transition (including a partial
+            // word). Uniform words and sparse holes no longer scan bits.
+            const unsigned length=(std::min)(width,trailing_zero64(set?~tail:tail));
+            if(set){
+                if(run>=0){if(!fn(run,i))return false;run=-1;}
+            }else if(run<0)run=i;
+            i+=length;
         }
-        if (run >= 0) {
-            if (!fn(run, r.hi)) return false;
-        }
-        return true;
+        return run<0 || fn(run,r.hi);
     }
 
 private:
@@ -262,7 +267,15 @@ public:
     /// A borrowed chunk keeps its virtual address but has no physical backing.
     /// Use the granularity of this reservation, not the thread's current device.
     bool covers_bytes(uint64_t begin, uint64_t size) const noexcept {
-        return vmm_detail::covers_bytes(h_, gran_, begin, size);
+        uint64_t first=0,last=0;
+        if(!vmm_detail::byte_chunk_span(h_.size(),gran_,begin,size,first,last))return false;
+        if(mapped_count_==chunks())return true;
+        // An RW receipt proves physical backing, but its absence does not
+        // prove a hole (another device may own the access). Verify those
+        // exceptional ranges against handles.
+        if(access_bits_.size()==chunks() && access_bits_.all_set((int64_t)first,(int64_t)last+1))return true;
+        for(uint64_t i=first;i<=last;++i)if(!h_[(size_t)i])return false;
+        return true;
     }
     int64_t mapped_count() const { return mapped_count_; }
     uint64_t mapped_bytes() const { return (uint64_t) mapped_count_ * gran_; }
@@ -297,23 +310,28 @@ template <class Take> bool VmmRange::map_range(int64_t lo, int64_t hi, Take take
     const int64_t n = chunks();
     const vmm_detail::ChunkRange r = vmm_detail::clamp_chunk_range(lo, hi, n);
     if (r.empty() || mapped_count_ >= n) return true;
-    int64_t run = -1;   // access is set once per run of newly mapped chunks (it costs as much as the map)
-    for (int64_t i = r.lo; i < r.hi; ++i) {
-        if (h_[static_cast<std::size_t>(i)] != 0) {
-            if (run >= 0 && !commit_run(run, i)) return false;
-            run = -1;
-            continue;
+    if(access_bits_.size()==n && access_bits_.all_set(r.lo,r.hi))return true;
+    auto map_unknown=[&](int64_t begin,int64_t end) {
+        int64_t run=-1;
+        for(int64_t i=begin;i<end;++i){
+            if(h_[static_cast<size_t>(i)]){
+                if(run>=0 && !commit_run(run,i))return false;
+                run=-1;continue;
+            }
+            VmmChunk h=take();
+            if(!h)h=vmm_chunk_new();
+            if(!h || !map_one(i,h)){
+                if(h)vmm_chunk_free(h);
+                if(run>=0)(void)commit_run(run,i);
+                return false;
+            }
+            if(run<0)run=i;
         }
-        VmmChunk h = take();
-        if (h == 0) h = vmm_chunk_new();
-        if (h == 0 || !map_one(i, h)) {
-            if (h != 0) vmm_chunk_free(h);
-            if (run >= 0) commit_run(run, i);
-            return false;
-        }
-        if (run < 0) run = i;
-    }
-    return run < 0 || commit_run(run, r.hi);
+        return run<0 || commit_run(run,end);
+    };
+    if(access_bits_.size()==n)
+        return access_bits_.for_each_unset_run(r.lo,r.hi,map_unknown);
+    return map_unknown(r.lo,r.hi);
 }
 
 template <class Give> int64_t VmmRange::unmap_range(int64_t lo, int64_t hi, Give give) {
@@ -322,9 +340,14 @@ template <class Give> int64_t VmmRange::unmap_range(int64_t lo, int64_t hi, Give
     int64_t count = 0;
     vmm_detail::for_each_mapped_run(h_.data(), r.lo, r.hi, [&](int64_t run_lo, int64_t run_hi) {
         const int64_t run_len = run_hi - run_lo;
-        if (run_len > 1 && unmap_contiguous_va(run_lo, run_hi)) {
-            std::vector<VmmChunk> released;
-            released.reserve(static_cast<std::size_t>(run_len));
+        std::vector<VmmChunk> released;
+        bool batch=run_len>1;
+        // No allocation after the driver has already removed the mapping.
+        // Memory pressure falls back to the per-chunk safe path.
+        if(batch)try {released.reserve(static_cast<size_t>(run_len));}
+        catch(const std::bad_alloc&){batch=false;}
+        catch(const std::length_error&){batch=false;}
+        if (batch && unmap_contiguous_va(run_lo, run_hi)) {
             for (int64_t i = run_lo; i < run_hi; ++i) {
                 released.push_back(h_[static_cast<std::size_t>(i)]);
                 h_[static_cast<std::size_t>(i)] = 0;

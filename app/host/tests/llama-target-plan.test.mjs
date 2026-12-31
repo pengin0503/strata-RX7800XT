@@ -90,3 +90,22 @@ test('offload receipt keeps separate stdout/stderr framing, retains finite per-c
  assert.deepEqual(r.modelBufferMib(),{ROCm2:200,CUDA4:900});
  assert.equal(r.result().total,41);
 });
+
+test('manual CUDA-only route works without claiming AMD or changing automatic mixed preference',()=>{
+ const d=parseLocalDevices(devices,{explicitIds:['CUDA1']});
+ const g={arch:'a',bytes:8000*MiB,knownWire:true,layerWireBytes:[3000*MiB,4000*MiB],otherWireBytes:1000*MiB,m:{'a.block_count':2,'a.context_length':262144,'a.attention.head_count':8,'a.embedding_length':1024}};
+ const p=planTargetGpu({devices:d,help,model:g,ctx:4096});
+ assert.deepEqual(p.devices,['CUDA1']);assert.equal(p.mode,'none');assert.equal(p.capacityEstimate.primaryDevice,'CUDA1');assert.ok(p.capacityEstimate.primaryOnlyMaxContext>4096);assert.equal(p.capacityEstimate.amdOnlyMaxContext,undefined);
+ assert.throws(()=>planTargetGpu({devices:d,help,model:g,mode:'cuda'}),/mixed/i);
+ assert.equal(parseLocalDevices(devices).amd.id,'ROCm0');
+});
+
+test('external LoRA setup validates explicit scale support, duplicate files and replacement identity',async t=>{
+ const {planExternalLoras}=await import('../server/llama-target-plan.mjs'),{mkdtempSync,rmSync,writeFileSync}=await import('node:fs'),{tmpdir}=await import('node:os'),{join}=await import('node:path');
+ const dir=mkdtempSync(join(tmpdir(),'lora-plan-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const adapter=join(dir,'a.gguf');writeFileSync(adapter,'fixture');
+ assert.throws(()=>planExternalLoras([{path:adapter,scale:0.4}],help),/LoRA/);
+ assert.throws(()=>planExternalLoras([adapter,adapter],help+' --lora'),/Duplicate/);
+ const plan=planExternalLoras([{path:adapter,scale:0.4}],help+' --lora-scaled');assert.deepEqual(plan.args,['--lora-scaled',adapter,'0.4']);plan.assertCurrent();
+ writeFileSync(adapter,'changed');assert.throws(plan.assertCurrent,/changed/);
+});

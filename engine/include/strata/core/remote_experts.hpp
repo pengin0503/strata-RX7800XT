@@ -38,7 +38,7 @@ public:
     bool begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                int64_t k, const int32_t* kind, const int32_t* primary_res,
                std::string& err);
-    bool owns(int64_t index) const { return index >= 0 && (size_t) index < owned_.size() && owned_[(size_t) index] != 0; }
+    bool owns(int64_t index) const { return index >= 0 && (size_t) index < owned_rows_ && owned_[(size_t) index] != 0; }
     /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
     bool holds(int64_t layer, int32_t expert) const { return cache_.peek_slot(layer, expert) >= 0; }
     bool optimized_decode() const { return remote_opt_ != nullptr; }
@@ -84,6 +84,7 @@ private:
     float* z_x_ = nullptr;     ///< h_x_ as the helper GPU sees it (zero-copy: no input copy per layer)
     float* z_out_ = nullptr;   ///< h_out_ as the helper GPU sees it (zero-copy: no result copy)
     bool zero_copy_ = false;
+    bool spin_ = true;
     float* d_out_ = nullptr;
     uint8_t* d_q8_ = nullptr;
     float* d_scales_ = nullptr;
@@ -98,6 +99,7 @@ private:
     int32_t* d_count_ = nullptr;
     unsigned long long* d_ptr_ = nullptr;
     std::vector<uint8_t> owned_;
+    size_t owned_rows_=0;
     std::vector<uint8_t> layers_present_;
     std::vector<int32_t> group_of_, group_id_;
     std::vector<int32_t> start_, dst_, tok_, original_row_;
@@ -105,6 +107,7 @@ private:
     // Ordered original token rows for the current compact remote sum.
     std::vector<int32_t> reduce_tokens_;
     bool reduce_compact_ = false;
+    bool reduce_packed_ = false;
     bool compute_pending_ = false;
     bool launched_reduce_ = false;
 };

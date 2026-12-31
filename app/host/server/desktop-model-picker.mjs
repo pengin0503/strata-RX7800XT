@@ -3,7 +3,7 @@ import { projectionFlagsEnabled } from './native-projection-capabilities.mjs';
 import { isSwiftTrunk } from './swift-desktop.mjs';
 import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
-import { inspectGgufSet, inspectGgufSetAsync } from './local-models.mjs';
+import { inspectGgufSet, inspectGgufSetAsync, inspectLocalModel, findNamedShardAlias } from './local-models.mjs';
 
 const splitName = input => basename(input).match(/^(.*)-\d{5}-of-(\d{5})(\.gguf)$/i);
 function describe(input, path = realpathSync(input), receipt = {}) {
@@ -11,10 +11,9 @@ function describe(input, path = realpathSync(input), receipt = {}) {
   const ext = inputExt === '.gguf' ? '.gguf' : extname(path).toLowerCase();
   if (ext !== '.gguf') {
     if (!['.mix', '.mix1', '.strata'].includes(ext)) return null;
-    const stat = statSync(path);
-    if (!stat.isFile() || !stat.size) return null;
-    receipt.key=JSON.stringify([stat.dev,stat.ino]);
-    return { path, name: basename(path), sizeBytes: stat.size, engine: 'native', quant: ext.slice(1).toUpperCase(), shards: 1 };
+    const preview=inspectLocalModel(path), file=preview.variant.local.files[0];
+    receipt.key=JSON.stringify([file.identity]);
+    return {path,name:basename(path),sizeBytes:file.bytes,engine:'native',quant:ext.slice(1).toUpperCase(),shards:1,route:{evidence:'container-prefix-only'}};
   }
   return describeGguf(inspectGgufSet(ggufEntry(input,path)),receipt);
 }
@@ -22,8 +21,6 @@ function ggufEntry(input,path){
  // Preserve lexical split aliases; ordinary symlinks into a canonical
  // split set may still resolve to the target set. Auxiliary names never
  // bypass the picker’s explicit refusal.
- if(splitName(input))return input;
- if(splitName(path))return path;
  return extname(input).toLowerCase()==='.gguf'?input:path;
 }
 async function describeAsync(input,path=realpathSync(input),receipt={},signal){
@@ -78,7 +75,8 @@ function* candidates(items){
    let realPath;
    try{realPath=realpathSync(item.path);}catch{continue;}
    // Ordinary aliases to the same validated monolithic target need just one header scan. Preserve split lexical sets independently.
-   const key=group??realPath;
+   const named=!group&&item.path!==realPath&&extname(item.path).toLowerCase()==='.gguf'?findNamedShardAlias(item.path,realPath):null;
+   const key=group??(named?join(dirname(named),basename(named).replace(/-\d{5}-of-/i,'-00001-of-')):realPath);
    if(inspected.has(key))continue;
    inspected.add(key);
    yield [item.path,realPath];

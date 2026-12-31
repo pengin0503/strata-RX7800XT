@@ -545,16 +545,6 @@ struct alignas(8) Pf64BatchedGqa16Args {
 };
 static_assert(sizeof(Pf64BatchedGqa16Args) == 64);
 
-struct GlobalKv2BitSlabSpec {
-    uint64_t fixed_subtotal_bytes = uint64_t{kv2bit::OskarKivi2BitConfig::kFixedSubtotalMiB} << 20;
-    uint64_t slab_bytes{};
-    uint64_t vram_cap_bytes       = uint64_t{kv2bit::OskarKivi2BitConfig::kHeadlessVramMiB} << 20;
-    [[nodiscard]] bool fits_headless_budget() const noexcept {
-        return slab_bytes && slab_bytes <= (uint64_t{kv2bit::OskarKivi2BitConfig::kGlobalKvCapMiB} << 20) &&
-               (fixed_subtotal_bytes + slab_bytes) <= vram_cap_bytes;
-    }
-};
-
 struct LayerVram {
     KfdBuffer slab{};
     uint64_t attn_norm{0}, post_attn_norm{0}, ffn_norm{0}, post_ffw_norm{0};
@@ -1060,6 +1050,12 @@ int main(int argc, char** argv) {
         (has_q8_projection||has_q4_0_projection||has_iq4_nl_projection||has_q4_1_projection)&&
         static_cast<bool>(reg.load_file(drv,hsaco_dir+"/glimmer_block32_gu_gfx1101.gfx1101.hsaco"));
 
+    const bool lazy_verify_resources = []{
+        const char* v=std::getenv("STRATA_KFD_LAZY_VERIFY_RESOURCES");
+        return v&&std::string_view(v)=="1";
+    }();
+    const bool need_verify_ibs=!lazy_verify_resources||dflash2_on||bench_v16||prefill16;
+    const bool need_taps=!lazy_verify_resources||dflash2_on;
     // Resolve all required production Glimmer kernels (all verified 0-scratch & Wave32)
     const auto* k_rmsnorm    = reg.find("14rmsnorm_kernelEPKfS4_Pfif.kd");
     const auto* k_f32_to_f16 = reg.find("17f32_to_f16_kernelEPKfPti.kd");
@@ -1354,16 +1350,14 @@ int main(int argc, char** argv) {
     const auto* k_hs_refine  = reg.find("gemm_wmma_q6k_lmhead_refine_argmax_kernel.kd");
 
     if (!k_rmsnorm || !k_f32_to_f16 || !k_post_f16 || !k_qknorm || !k_gqa16 || !k_gqa_fused || !k_gqa_vec4 ||
-        !k_rep_iq3xxs || !k_rep_q4k || !k_rep_iq3s || !k_rep_q5k || !k_rep_q6k ||
         !k_post_f16_sk1 || !k_post_f16_sk2 || !k_post_f16_sk4 ||
         !k_post_f16_i8 || !k_quant_i8 || !k_gemv_xxs_single || !k_gemv_xxs_p_single || !k_gemv_iq3s_single ||
         !k_gu_xxs_xxs_single || !k_gu_xxs_iq3s_single || !k_gu_iq3s_iq3s_single ||
-        !k_init_grid || !k_rms_b_f16 || !k_rms_b_i8 || !k_wmma_xxs_i8 || !k_wmma_xxs_p || !k_wmma_gu_xx ||
+        !k_rms_b_f16 || !k_rms_b_i8 || !k_wmma_xxs_i8 || !k_wmma_xxs_p || !k_wmma_gu_xx ||
         !k_wmma_iq3s_i8 || !k_wmma_gu_xs || !k_wmma_gu_ss ||
-        !k_silu_b_f16 || !k_pack_tap || !k_qk_batched || !k_wmma_q4k || !k_wmma_q5k ||
+        !k_silu_b_f16 || (need_taps&&!k_pack_tap) || !k_qk_batched || !k_wmma_q4k || !k_wmma_q5k ||
         !k_gemv_q4k_single || !k_gemv_q5k_single || !k_wmma_q6k || !k_wmma_iq3s || !k_wmma_iq3xx ||
-        !k_kv_12_13 || !k_kv_12_14 || !k_kv_13_13 || !k_kv_13_14 ||
-        !k_lm_q6k || !k_lm_q6k_4 || !k_lm_red) {
+        !k_lm_q6k || (need_verify_ibs&&!k_lm_q6k_4) || !k_lm_red) {
         std::cerr << "[FAIL] Missing one or more required .hsaco kernel symbols\n";
         return 1;
     }
@@ -1376,6 +1370,14 @@ int main(int argc, char** argv) {
                       << " sym=" << rk->symbol << "\n";
         }
     }
+
+    const strata::gfx1101::KernelBank<const elf::ResolvedKernel*> repack_kernels{
+        k_rep_q4k, k_rep_q5k, k_rep_q6k, k_rep_iq3xxs, k_rep_iq3s, k_rep_q8_0,
+        q4_0_native_ready?k_rep_q4_0:nullptr,iq4_nl_native_ready?k_rep_iq4_nl:nullptr,
+        q4_1_native_ready?k_rep_q4_1:nullptr};
+    const auto repack_kernel_for = [&](uint32_t qt) {
+        return repack_kernels.get(strata::gfx1101::quant_op(qt).slot);
+    };
 
     // 3. Inspect the existing mapped GGUF & load tokenizer (pure C++, 0 HIP)
     std::jthread df2_prefetch_thread;
@@ -1572,6 +1574,24 @@ int main(int argc, char** argv) {
     if(!target_layers||!valid_native_norm(t_out_norm,H)){
         std::cerr<<"[FAIL] "<<(!target_layers?layer_error:"Incompatible F32 norm vector: output_norm.weight")<<"\n";
         return 1;
+    }
+    bool needs_iq3_grid=!lazy_verify_resources||dflash2_on;
+    if(!skip_repack){
+        for(const auto& layer:*target_layers)for(size_t r=0;r<layer_specs.size();++r){
+            if(!layer_specs[r].k)continue;
+            const auto qt=static_cast<uint32_t>(layer[r]->ggml_type);
+            if(!native_repacker_compatible(repack_kernel_for(qt),sizeof(RepackTile16Args))){
+                std::cerr<<"[FAIL] No matching Tile16 repacker for "<<layer[r]->name<<"\n";return 1;
+            }
+            needs_iq3_grid|=needs_iq3_input(qt);
+        }
+        if(!native_repacker_compatible(repack_kernel_for(static_cast<uint32_t>(t_out_w->ggml_type)),
+                                      sizeof(RepackTile16Args))){
+            std::cerr<<"[FAIL] No matching Tile16 repacker for output.weight\n";return 1;
+        }
+        if(needs_iq3_grid&&!k_init_grid){
+            std::cerr<<"[FAIL] Missing needed IQ3 signed-grid initialization kernel\n";return 1;
+        }
     }
     const float eps_pre  = GlimmerConfig::kPreNormEps;
     const float eps_post = GlimmerConfig::kPostNormEps;
@@ -1977,13 +1997,6 @@ int main(int argc, char** argv) {
     // exact existing behavior. STRATA_KFD_DIRECT_VRAM_LOAD=1 writes the two
     // stream slots from the host through their CPU mapping instead.
     uint32_t rp_seq = slot->seq_verify_done;
-    const strata::gfx1101::KernelBank<const elf::ResolvedKernel*> repack_kernels{
-        k_rep_q4k, k_rep_q5k, k_rep_q6k, k_rep_iq3xxs, k_rep_iq3s, k_rep_q8_0,
-        q4_0_native_ready?k_rep_q4_0:nullptr,iq4_nl_native_ready?k_rep_iq4_nl:nullptr,
-        q4_1_native_ready?k_rep_q4_1:nullptr};
-    const auto repack_kernel_for = [&](uint32_t qt) {
-        return repack_kernels.get(strata::gfx1101::quant_op(qt).slot);
-    };
     KernargArena stream_arena;
     KfdQueue stream_queue{};
     pm4::ComputeRing stream_cq_ring{};
@@ -2377,10 +2390,10 @@ int main(int argc, char** argv) {
     }
     kv2bit::GlobalKvPool2BitLayout kv2bit_layout{};
     KfdBuffer kv2bit_slab{};
-    GlobalKv2BitSlabSpec kv2bit_spec{
-        .slab_bytes = kv2bit::codec_slab_bytes(static_cast<uint32_t>(ctx_len), use_rotg4)};
-    if (cold && !kv2bit_spec.fits_headless_budget()) {
-        std::cerr << "[FAIL] GlobalKv2BitSlabSpec exceeds 15,872 MiB headless VRAM budget\n";
+    const uint64_t compressed_kv_bytes=kv2bit::codec_slab_bytes(static_cast<uint32_t>(ctx_len),use_rotg4);
+    if(cold&&!kv2bit::fits_live_kv_budget(drv.vram_used_bytes(),amd_cap,total_kv_bytes,
+                                         compressed_kv_bytes,abi::kGpuPageSize)){
+        std::cerr<<"[FAIL] Actual allocated weights + required KV slabs exceed this GPU VRAM cap\n";
         return 1;
     }
     KfdBuffer gtt_tree32_buf{};
@@ -2411,9 +2424,29 @@ int main(int argc, char** argv) {
     };
     const bool all_wide_fused = max_prefill_m >= 128 &&
         std::all_of(layers.begin(), layers.end(), [&](const auto& lv) { return wide_gu(lv) != nullptr; });
+    const auto select_kv_split_kernel=[&](const LayerVram& lv)->const elf::ResolvedKernel* {
+        if(lv.qt_k==12u&&lv.qt_v==13u)return k_kv_12_13;
+        if(lv.qt_k==12u&&lv.qt_v==14u)return k_kv_12_14;
+        if(lv.qt_k==13u&&lv.qt_v==13u)return k_kv_13_13;
+        if(lv.qt_k==13u&&lv.qt_v==14u)return k_kv_13_14;
+        if(lv.qt_k==14u&&lv.qt_v==14u)return k_kv_14_14;
+        return nullptr;
+    };
+    const bool split_pair=std::any_of(layers.begin(),layers.end(),[&](const auto& lv){
+        return select_kv_split_kernel(lv)!=nullptr;
+    });
+    static_assert(kVerifyBindingBytes==sizeof(kv_batch::Bindings));
+    const auto verify_resources=plan_live_verify_resources(lazy_verify_resources,
+        dflash2_on,bench_v16,prefill16,cold,tree32_mode,split_pair,!skip_repack);
+    // Zero bytes is a deliberate absence, not an allocation failure.
+    auto alloc_live=[&](MemoryDomain domain,uint64_t bytes,bool mapped=false,bool executable=false,bool zero=true)->Result<KfdBuffer>{
+        if(!bytes)return KfdBuffer{};
+        return drv.alloc_buffer(domain,bytes,mapped,abi::kGpuPageSize,executable,zero);
+    };
     const int32_t verify_m = tree32_mode ? 32 : 16;
-    const auto scratch = prefill_scratch_rows(max_prefill_m, verify_m, has_wmma_pf_kernels,
-                                              k_post_b_f16 != nullptr, cold);
+    const bool scalar_scratch=scalar_only_scratch(lazy_verify_resources,row_prefill,verify_resources);
+    const auto scratch=prefill_scratch_rows(scalar_scratch?1u:static_cast<uint32_t>(max_prefill_m),
+        scalar_scratch?1u:static_cast<uint32_t>(verify_m),has_wmma_pf_kernels,k_post_b_f16!=nullptr,cold);
     const int32_t lm_tiles = (lm_v_amd + 31) / 32; // bn_waves = 2 -> 32 rows/tile
     const int32_t max_width = std::max(H, I_amd);
     const auto xf16_bytes = fp16_activation_bytes(scratch.activation, std::max(H, Q), I_amd, all_wide_fused);
@@ -2424,22 +2457,29 @@ int main(int argc, char** argv) {
     auto d_xf16      = drv.alloc_buffer(MemoryDomain::VramData, xf16_bytes, false);
     auto d_xi8       = drv.alloc_buffer(MemoryDomain::VramData, scratch.quant * max_width, false);
     auto d_xscale    = drv.alloc_buffer(MemoryDomain::VramData, scratch.quant * (max_width / 32) * 4, false);
-    auto d_k_part    = drv.alloc_buffer(MemoryDomain::VramData, 4 * scratch.verify * KV * 4, false);
-    auto d_v_part    = drv.alloc_buffer(MemoryDomain::VramData, 4 * scratch.verify * KV * 4, false);
+    const auto kv_part_bytes=verify_resources.split_k?4*scratch.verify*KV*4:0;
+    auto d_k_part=alloc_live(MemoryDomain::VramData,kv_part_bytes);
+    auto d_v_part=alloc_live(MemoryDomain::VramData,kv_part_bytes);
+    if(bool(d_k_part)!=bool(d_v_part)) {
+        auto& allocated=d_k_part?*d_k_part:*d_v_part;
+        if(!drv.free_buffer(allocated))return 1;
+    }
     auto d_attn_out  = drv.alloc_buffer(MemoryDomain::VramData, scratch.attention * Q * 4, false);
     const auto ffn = ffn_scratch_bytes(scratch.activation, I_amd, all_wide_fused);
     // Wide prefill projects just its final row. Only verify and short tails
     // reduce more logits, with at most 16 (or Tree32's 32) rows.
     auto d_part_val  = drv.alloc_buffer(MemoryDomain::VramData, scratch.verify * lm_tiles * 4, false);
     auto d_part_idx  = drv.alloc_buffer(MemoryDomain::VramData, scratch.verify * lm_tiles * 4, false);
-    auto d_btaps_f16 = drv.alloc_buffer(MemoryDomain::VramData, (dflash2_on ? scratch.activation : scratch.verify) * 5 * H * 2, false);
+    auto d_btaps_f16=alloc_live(MemoryDomain::VramData,verify_resources.capture_taps?
+                               (dflash2_on?scratch.activation:scratch.verify)*5*H*2:0);
     const bool hot_pf128_mode =
         enable_pf128_hot && cold && row_prefill && has_wmma_pf_kernels &&
         max_prefill_m >= 128;
     const bool split_hot =
         cold && row_prefill && (max_prefill_m == 64 || hot_pf128_mode) &&
         has_wmma_pf_kernels;
-    constexpr uint32_t decode_bytes = 1u << 20;
+    constexpr uint32_t decode_slice_bytes=256u<<10;
+    const uint32_t decode_bytes=(lazy_verify_resources&&!row_prefill)?decode_slice_bytes:1u<<20;
     enable_pf384 = enable_pf384 && (max_prefill_m >= 512);
     const auto ib_bytes = decode_bytes + prefill_ib_bytes(max_prefill_m, split_hot, enable_pf384);
     // Command buffers are fully emitted by the host before any dispatch; an
@@ -2457,9 +2497,9 @@ int main(int argc, char** argv) {
         }
         d_pf_btoks = *buf;
     }
-    auto ib_v16_pre  = drv.alloc_buffer(MemoryDomain::VramData, 1u << 20, true, abi::kGpuPageSize, true, /*zero_init=*/false);
-    auto ib_v16_post = drv.alloc_buffer(MemoryDomain::VramData, 256u << 10, true, abi::kGpuPageSize, true, /*zero_init=*/false);
-    auto ib_repack   = drv.alloc_buffer(MemoryDomain::GttCoherent, 256u << 10, true, abi::kGpuPageSize, true, /*zero_init=*/false);
+    auto ib_v16_pre=alloc_live(MemoryDomain::VramData,verify_resources.pre_bytes,true,true,false);
+    auto ib_v16_post=alloc_live(MemoryDomain::VramData,verify_resources.post_bytes,true,true,false);
+    auto ib_repack=alloc_live(MemoryDomain::GttCoherent,verify_resources.repack_bytes,true,true,false);
     if (!d_x || !d_norm || !d_xf16 || !d_xi8 || !d_xscale || !d_attn_out ||
         !d_part_val || !d_part_idx || !d_btaps_f16 ||
         !ib_decode || !ib_v16_pre || !ib_v16_post || !ib_repack) {
@@ -2471,7 +2511,7 @@ int main(int argc, char** argv) {
     // target prefill retires. Overlapped verification keeps separate scratch.
     const auto sr = has_shared_row_kernels ? shared_row_scratch_bytes(row_prefill, swa_ar, ctx_len, cold)
                                            : SharedRowScratchBytes{};
-    const auto layout = layer_scratch_layout(scratch, Q, KV, H, ffn, sr.total);
+    const auto layout=layer_scratch_layout(scratch,Q,KV,H,ffn,sr.total,scalar_scratch?1u:16u);
     auto layer_buf = drv.alloc_buffer(MemoryDomain::VramData, layout.total, false);
     if (!layer_buf && layout.total > layout.required) {
         // As before, lack of space for optional split attention is nonfatal.
@@ -2540,12 +2580,9 @@ int main(int argc, char** argv) {
 
         auto repack_one = [&](uint64_t w_va, uint32_t qt, uint64_t bytes, int32_t N, int32_t K) -> bool {
             const elf::ResolvedKernel* rk = repack_kernel_for(qt);
-            if (!rk) {
-                if (strata::gfx1101::is_block32(strata::gfx1101::quant_op(qt).slot)) {
-                    std::cerr << "[FAIL] block32 tensor requires its exact native Tile16 repacker\n";
-                    return false;
-                }
-                return true;
+            if(!native_repacker_compatible(rk,sizeof(RepackTile16Args))){
+                std::cerr<<"[FAIL] Required Tile16 repacker unavailable for wire type "<<qt<<"\n";
+                return false;
             }
 
             const uint32_t batch = repack_batch_rows_cap(bytes, N, tmp_rp.size);
@@ -2627,6 +2664,7 @@ int main(int argc, char** argv) {
                       << std::chrono::duration<double, std::milli>(t_rp1 - t_rp0).count() << " ms\n";
         }
 
+        if(needs_iq3_grid){
         // Initialize g_iq3_signed_grid[4096] in GPU VRAM for INT8 WMMA IQ3_XXS/IQ3_S Verify kernels
         arena.reset();
         pm4::StaticIB rib{static_cast<uint32_t*>(ib_repack->host_ptr), ib_repack->gpu_va, 0u, (256u << 10) / 4u};
@@ -2642,6 +2680,7 @@ int main(int argc, char** argv) {
         if (!spin_wait_gtt_seq(&slot->seq_verify_done, gseq, 100'000'000u)) {
             std::cerr << "[FAIL] init_iq3_signed_grid timeout\n";
             return 1;
+        }
         }
     }
     // The upload staging slots are only needed while weights and the drafter
@@ -2684,7 +2723,9 @@ int main(int argc, char** argv) {
     std::cout << "[SDMA UPLOAD] bytes=" << sdma_snap.bytes_copied
               << " packets=" << sdma_snap.copy_packets
               << " stalls=" << sdma_snap.ring_stalls
-              << " peak_staging=" << (sdma_snap.peak_staging_bytes >> 20) << " MiB\n";
+              << " peak_staging=" << (sdma_snap.peak_staging_bytes >> 20) << " MiB"
+              << " completed_copyback_bytes="<<sdma_snap.copyback_bytes_completed
+              <<" completed_copyback_packets="<<sdma_snap.copyback_packets_completed<<"\n";
 
     // Neither target nor draft weight repacking uses the target KV addresses.
     // Allocate both caches after releasing kRepackBytes, before any attention
@@ -2705,7 +2746,7 @@ int main(int argc, char** argv) {
     }
 
     if (cold) {
-        auto s_res = drv.alloc_buffer(MemoryDomain::VramData, kv2bit_spec.slab_bytes, false);
+        auto s_res = drv.alloc_buffer(MemoryDomain::VramData, compressed_kv_bytes, false);
         if (!s_res) {
             std::cerr << "[FAIL] Global 2-bit KV slab alloc failed (used="
                       << (drv.vram_used_bytes() >> 20) << " MiB)\n";
@@ -2715,6 +2756,7 @@ int main(int argc, char** argv) {
         kv2bit_layout = use_rotg4
             ? kv2bit::init_global_kv_rotg4_layout(kv2bit_slab.gpu_va, ctx_len)
             : kv2bit::init_global_kv_2bit_layout(kv2bit_slab.gpu_va, ctx_len);
+        if(kv2bit_layout.slab_bytes!=compressed_kv_bytes)return 1;
         std::cout << "  Global KV slab bytes=" << kv2bit_layout.slab_bytes
                   << " cold_stream=" << cold << (use_rotg4 ? " codec=rotg4:k5v4" : " codec=2bit") << "\n";
         for (uint32_t l = 0; l < L; ++l) {
@@ -2724,7 +2766,7 @@ int main(int argc, char** argv) {
                 layers[l].v_cache = kv2bit_layout.v_desc[g_idx].sink_fp16_va;
             }
         }
-        total_kv_bytes += kv2bit_spec.slab_bytes;
+        total_kv_bytes += compressed_kv_bytes;
     }
 
     // Reserve the aligned prefix for read-only per-layer KV addresses.
@@ -2736,9 +2778,9 @@ int main(int argc, char** argv) {
     kv_batch::Bindings bindings{};
     for (uint32_t l = 0; l < L; ++l) bindings.target[l] = {layers[l].k_cache, layers[l].v_cache};
     if (cold) bindings.bind_eviction(kv2bit_layout);
-    std::memcpy(ib_v16_post->host_ptr, &bindings, binding_bytes);
+    if(ib_v16_post->host_ptr)std::memcpy(ib_v16_post->host_ptr,&bindings,binding_bytes);
     // Even legacy binaries need at most 26 dispatches and one barrier.
-    constexpr uint32_t eviction_bytes = 8192;
+    constexpr uint32_t eviction_bytes = kKvEvictionIbBytes;
     static_assert(26 * 64 + 16 + 7 <= eviction_bytes / 4);
     const uint32_t post_offset = binding_bytes + (cold ? eviction_bytes : 0u);
 
@@ -2829,10 +2871,13 @@ int main(int argc, char** argv) {
     const uint64_t pos_va_top = gtt_buf->gpu_va + offsetof(GttControlSlot, pos);
     // The first MiB is split between decode (256 KiB), 8 rows (256 KiB)
     // and 16 rows (512 KiB). Append only the required wide streams.
-    constexpr uint32_t slice = decode_bytes / (4 * sizeof(uint32_t));
-    ib.capacity_dw = slice;
-    pm4::StaticIB tail_ib{ib.cpu_ptr + slice, ib.gpu_va + sizeof(uint32_t) * slice, 0, slice};
-    pm4::StaticIB row_ib{ib.cpu_ptr + 2 * slice, ib.gpu_va + 2 * sizeof(uint32_t) * slice, 0, 2 * slice};
+    constexpr uint32_t slice=decode_slice_bytes/sizeof(uint32_t);
+    ib.capacity_dw=slice;
+    pm4::StaticIB tail_ib{},row_ib{};
+    if(decode_bytes>=4u*decode_slice_bytes){
+        tail_ib={ib.cpu_ptr+slice,ib.gpu_va+sizeof(uint32_t)*slice,0,slice};
+        row_ib={ib.cpu_ptr+2*slice,ib.gpu_va+2*sizeof(uint32_t)*slice,0,2*slice};
+    }
     auto pf_slice = [&](uint32_t index) {
         const uint32_t offset = decode_bytes + index * kPrefillSliceBytes;
         if (offset + kPrefillSliceBytes > ib_decode->size) return pm4::StaticIB{};
@@ -4002,9 +4047,12 @@ int main(int argc, char** argv) {
     // 8b. Build Split-Tap M=16 Verify StaticIBs:
     //     - ib_v16_pre : layers 0..49 (captures all 5 DFlash-2 hook taps {2,14,26,38,50} -> RELEASE_MEM(seq_tap_done))
     //     - ib_v16_post: layers 50..51 + M=16 Q6_K LM-Head + Argmax -> GttControlSlot::argmax[0..15]
-    pm4::StaticIB ib_pre{static_cast<uint32_t*>(ib_v16_pre->host_ptr), ib_v16_pre->gpu_va, 0u, (1u << 20) / 4u};
-    pm4::StaticIB ib_post{static_cast<uint32_t*>(ib_v16_post->host_ptr) + post_offset / 4,
-                          bindings_va + post_offset, 0u, ((256u << 10) - post_offset) / 4u};
+    pm4::StaticIB ib_pre{},ib_post{};
+    if(verify_resources.build_verify) {
+        ib_pre={static_cast<uint32_t*>(ib_v16_pre->host_ptr),ib_v16_pre->gpu_va,0u,verify_resources.pre_bytes/4u};
+        ib_post={static_cast<uint32_t*>(ib_v16_post->host_ptr)+post_offset/4,
+                 bindings_va+post_offset,0u,(verify_resources.post_bytes-post_offset)/4u};
+    }
     uint32_t v16_kernels = 0;
 
     // Optional --profile-v16 per-stage GPU clock profiler (0 overhead when OFF)
@@ -4064,7 +4112,11 @@ int main(int argc, char** argv) {
                 } else {
                     hs_ib.finalize();
                     const uint32_t hs_seq = slot->seq_verify_done + 1u;
-                    if(cq_ring.submit_ib_step(hs_ib,fence_va,hs_seq,false)&&spin_wait_gtt_seq(&slot->seq_verify_done, hs_seq, 100'000'000u)) {
+                    if(cq_ring.submit_ib_step(hs_ib,fence_va,hs_seq,false)) {
+                        if(!spin_wait_gtt_seq(&slot->seq_verify_done,hs_seq,100'000'000u)){
+                            std::cerr<<"[FAIL] head_screen build submitted but completion unconfirmed; refusing buffer reuse\n";
+                            return 1;
+                        }
                         head_screen_on = true;
                         auto t_hs1 = std::chrono::steady_clock::now();
                         std::cout << "[KFD HEAD-SCREEN] 3-bit signed Tile16-SOA ready ("
@@ -4072,13 +4124,16 @@ int main(int argc, char** argv) {
                                   << hs.hot << ", max_u=" << hs_max_unique << ", build="
                                   << std::chrono::duration<double, std::milli>(t_hs1 - t_hs0).count() << " ms)\n";
                     } else {
-                        std::cerr << "[WARN] head_screen build timeout; falling back to full Q6_K LM-Head\n";
+                        std::cerr<<"[WARN] head_screen build not submitted; falling back to full Q6_K LM-Head\n";
                     }
                 }
+                if(!head_screen_on){
+                    if(!drv.free_buffer(d_hs_w3)||!drv.free_buffer(d_hs_bmax)||!drv.free_buffer(d_hs_meta))return 1;
+                }
             } else {
-                if (r_w3) drv.free_buffer(*r_w3);
-                if (r_bmax) drv.free_buffer(*r_bmax);
-                if (r_meta) drv.free_buffer(*r_meta);
+                if(r_w3&&!drv.free_buffer(*r_w3))return 1;
+                if(r_bmax&&!drv.free_buffer(*r_bmax))return 1;
+                if(r_meta&&!drv.free_buffer(*r_meta))return 1;
             }
         }
     }
@@ -4140,10 +4195,10 @@ int main(int argc, char** argv) {
     const uint64_t acc_len32_va = tree32_mode ? (gtt_tree32_buf.gpu_va + offsetof(GttTreeControl32, accepted_len)) : 0ull;
     const uint64_t tree_stride = scratch.verify * KV * sizeof(uint16_t);
     // Repacking has completed. Reuse its command storage for the path commit.
-    pm4::StaticIB commit{static_cast<uint32_t*>(ib_repack->host_ptr), ib_repack->gpu_va,
-                         0u, (256u << 10) / 4u};
+    pm4::StaticIB commit{static_cast<uint32_t*>(ib_repack->host_ptr),ib_repack->gpu_va,
+                         0u,verify_resources.repack_bytes/4u};
     // Start after the one-shot screen builder, whose IB is reused by commit.
-    if (vram_kernargs) arena.begin_static();
+    if (vram_kernargs&&verify_resources.build_verify) arena.begin_static();
     KfdBuffer tree_kv{};
     if (tree_mode) {
         if (tree32_mode) {
@@ -4175,9 +4230,11 @@ int main(int argc, char** argv) {
         }
     }
 
+    uint32_t prof_t_start=0,prof_t_end=0;
+    if(verify_resources.build_verify) {
     // Pre-tap StaticIB: embed M=16 + weightless norm + layer 0 norm (f16+i8) + layers 0..48 + tap[4] at entry of layer 49
     ib_pre.emit_intra_chain_barrier();
-    const uint32_t prof_t_start = prof_mark(ib_pre);
+    prof_t_start=prof_mark(ib_pre);
     if (!with_native_embedding_args(*embedding,tok_embd_buf->gpu_va,verify_btoks_va,d_x->gpu_va,
              verify_m,H,true,eps_pre,[&](const auto& args) {
                  return static_cast<bool>(HsacoRegistry::emit_kernel(
@@ -4200,14 +4257,18 @@ int main(int argc, char** argv) {
         pm4::StaticIB& cur_ib = (l < kTapLayers[4]) ? ib_pre : ib_post;
         if (l == kTapLayers[4]) {
             // Capture final tap[4] at layer 49 input at the end of ib_pre (before switching to ib_post!)
-            if (!emit_tap(ib_pre, 4, verify_mu)) return 1;
-            ++v16_kernels;
+            if(verify_resources.capture_taps){
+                if(!emit_tap(ib_pre,4,verify_mu))return 1;
+                ++v16_kernels;
+            }
             ib_pre.finalize();
             ib_post.emit_intra_chain_barrier();
             tap_idx = 5;
         } else if (tap_idx < 4 && l == kTapLayers[static_cast<size_t>(tap_idx)]) {
-            if (!emit_tap(cur_ib, tap_idx, verify_mu)) return 1;
-            ++v16_kernels;
+            if(verify_resources.capture_taps){
+                if(!emit_tap(cur_ib,tap_idx,verify_mu))return 1;
+                ++v16_kernels;
+            }
             ++tap_idx;
         }
 
@@ -4239,14 +4300,9 @@ int main(int argc, char** argv) {
             if (!emit_proj_m16(cur_ib, lv.w_q, lv.qt_q, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_q_va, Q, H, verify_m)) return 1;
             if (!emit_proj_m16(cur_ib, lv.w_gate, lv.qt_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_gate_va, Q, H, verify_m)) return 1;
         }
-        const elf::ResolvedKernel* k_kv_sk = nullptr;
-        if (lv.qt_k == 12u && lv.qt_v == 13u) k_kv_sk = k_kv_12_13;
-        else if (lv.qt_k == 12u && lv.qt_v == 14u) k_kv_sk = k_kv_12_14;
-        else if (lv.qt_k == 13u && lv.qt_v == 13u) k_kv_sk = k_kv_13_13;
-        else if (lv.qt_k == 13u && lv.qt_v == 14u) k_kv_sk = k_kv_13_14;
-        else if (lv.qt_k == 14u && lv.qt_v == 14u) k_kv_sk = k_kv_14_14;
-
-        const bool use_kv_sk = (!tree32_mode && k_kv_sk != nullptr && d_k_part && d_v_part);
+        const auto* k_kv_sk=select_kv_split_kernel(lv);
+        const bool use_kv_sk=!tree32_mode&&k_kv_sk&&d_k_part&&d_v_part&&
+            d_k_part->gpu_va&&d_v_part->gpu_va;
         if (use_kv_sk) {
             if (!HsacoRegistry::emit_kernel(
                 cur_ib, arena, drv, *k_kv_sk, static_cast<uint32_t>((KV + 15) / 16), 2u, 4u, 32u, 1u, 1u,
@@ -4520,7 +4576,7 @@ int main(int argc, char** argv) {
     }
 
     const uint32_t ps_lm0 = prof_mark(ib_post);
-    uint32_t prof_t_end = 0u;
+
     if (head_screen_on) {
         const uint64_t hs_u_blocks_va  = d_hs_meta.gpu_va;
         const uint64_t hs_u_count_va   = d_hs_meta.gpu_va + hs.count_offset;
@@ -4599,6 +4655,7 @@ int main(int argc, char** argv) {
         prof_rec("lm_head_q6k+red", ps_lm0, prof_t_end);
     }
     ib_post.finalize();
+    }
 
     // Staged --prefill16 must commit the target even outside draft attention.
     const bool track_swa = serve_mode && row_prefill && (!dflash2_on || (tree_mode && !tree32_mode));
@@ -4709,14 +4766,18 @@ int main(int argc, char** argv) {
 
     const auto verify_args = arena.finish_static({&ib_pre, &ib_post});
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    (void)*reinterpret_cast<const volatile uint32_t*>(ib_v16_pre->host_ptr);
-    (void)*reinterpret_cast<const volatile uint32_t*>(ib_v16_post->host_ptr);
+    if(ib_v16_pre->host_ptr)(void)*reinterpret_cast<const volatile uint32_t*>(ib_v16_pre->host_ptr);
+    if(ib_v16_post->host_ptr)(void)*reinterpret_cast<const volatile uint32_t*>(ib_v16_post->host_ptr);
+    if(lazy_verify_resources&&!verify_resources.build_verify&&ib_repack->gpu_va&&!drv.free_buffer(*ib_repack))return 1;
+    if(lazy_verify_resources)std::cout<<"[KFD LIVE VERIFY] active="<<verify_resources.build_verify
+        <<" taps="<<verify_resources.capture_taps<<" split_k="<<verify_resources.split_k
+        <<" pre_bytes="<<verify_resources.pre_bytes<<" post_bytes="<<verify_resources.post_bytes<<"\n";
     if (vram_kernargs) {
         std::cout << "[KFD] Static kernargs in VRAM: decode+prefill=" << prompt_args.placed
                   << "/" << prompt_args.eligible << " verify+draft=" << verify_args.placed
                   << "/" << verify_args.eligible << " bytes=" << prompt_args.bytes + verify_args.bytes << "\n";
     } else {
-        std::cout << "[KFD] Static kernargs in GTT\n";
+        std::cout<<"[KFD] Static kernargs in GTT (arena used="<<arena.bytes_used()<<" bytes)\n";
     }
     if (tree_mode) std::cout << "[KFD] Target KV commit dispatches=" << (batch_commit ? 1u : L) << "\n";
     auto t_ready = std::chrono::steady_clock::now();

@@ -1,3 +1,5 @@
+#include "kfd_global_kv_2bit.hpp"
+#include "kfd_pf64_prefill.hpp"
 #include <iostream>
 #include "../../glimmer/glimmer_runtime_gguf_map.hpp"
 #include <fstream>
@@ -491,7 +493,58 @@ static void test_runtime_upload_ranges() {
  tensors.at("w2").n_bytes=UINT64_MAX;
  assert(!plan_runtime_upload(tensors,true,[](const auto&){return true;}));
 }
+static void test_live_verify_resources() {
+ using namespace strata::kfd;
+ for(bool spec:{false,true})for(bool bench:{false,true})for(bool staged:{false,true})
+ for(bool cold:{false,true})for(bool tree32:{false,true})for(bool pair:{false,true}) {
+   auto old=plan_live_verify_resources(false,spec,bench,staged,cold,tree32,pair,true);
+   assert(old.build_verify && old.capture_taps && old.split_k && old.pre_bytes==1048576 && old.post_bytes==262144);
+   auto p=plan_live_verify_resources(true,spec,bench,staged,cold,tree32,pair,true);
+   const bool need=spec||bench||staged;
+   assert(p.build_verify==need && p.capture_taps==spec);
+   assert(p.split_k==(need&&!tree32&&pair));
+   assert(p.pre_bytes==(need?1048576u:0u));
+   assert(p.post_bytes==(need?262144u:cold?9728u:0u));
+   assert(p.repack_bytes==262144u);
+   auto skip=plan_live_verify_resources(true,spec,bench,staged,cold,tree32,pair,false);
+   assert(skip.repack_bytes==(need?262144u:0u));
+   assert(scalar_only_scratch(true,false,p)==!need);
+   assert(!scalar_only_scratch(true,true,p));
+   assert(!scalar_only_scratch(false,false,p));
+ }
+ struct Descriptor{uint64_t entry_va;bool wave32;uint32_t private_segment_fixed_size,kernarg_size;};
+ Descriptor d{0x1000,true,0,24};
+ assert(native_repacker_compatible(&d,24));
+ d.kernarg_size=16;assert(!native_repacker_compatible(&d,24));
+ d.kernarg_size=280;assert(native_repacker_compatible(&d,24));
+ d.private_segment_fixed_size=1;assert(!native_repacker_compatible(&d,24));
+ const auto a=prefill_scratch_rows(16,16,true,true,false);
+ const auto b=prefill_scratch_rows(1,1,true,true,false);
+ const auto la=layer_scratch_layout(a,4096,256,6656,ffn_scratch_bytes(a.activation,19968,false),0);
+ const auto lb=layer_scratch_layout(b,4096,256,6656,ffn_scratch_bytes(b.activation,19968,false),0,1);
+ assert(a.activation==16&&b.activation==1&&b.projection==4&&la.total>lb.total);
+ assert(lb.partial>=2u*4096*4&&lb.required>=lb.proj+b.projection*6656*4);
+ std::cout<<"[PASS] scalar-only layer scratch "<<la.total<<" -> "<<lb.total<<" bytes (host plan)\n";
+}
+static void test_generic_kv_and_head_bounds() {
+ using namespace strata::kfd;
+ assert(head_screen_layout(0,16,8).bytes==0);
+ assert(head_screen_layout(INT32_MAX,INT32_MAX,INT32_MAX).bytes==0);
+ assert(bounded_fp16_rows(UINT64_MAX,4096)==4096);
+ assert(plan_window_kv(UINT32_MAX,2048,128).capacity==0);
+ assert(prompt_kv_capacity_for_tile(INT32_MAX-1,INT32_MAX,16)==0);
+ using namespace kv2bit;
+ assert(fits_live_kv_budget(10ull<<30,15ull<<30,512ull<<20,3ull<<30));
+ assert(!fits_live_kv_budget(13ull<<30,15ull<<30,512ull<<20,3ull<<30));
+ assert(!fits_live_kv_budget(4096,12287,1,1));
+ assert(fits_live_kv_budget(4096,12288,1,1));
+ assert(!init_global_kv_2bit_layout(UINT64_MAX-255,8192).slab_bytes);
+ assert(!init_global_kv_rotg4_layout(0x1001,8192).slab_bytes);
+ assert(init_global_kv_2bit_layout(0x1000,8192).slab_bytes==GlobalKvPool2BitLayout::bytes_for(8192));
+}
 int main() {
+ test_generic_kv_and_head_bounds();
+ test_live_verify_resources();
  test_runtime_upload_ranges();
  test_hip_runtime_physical_map();
  test_embedding_wire_routes();

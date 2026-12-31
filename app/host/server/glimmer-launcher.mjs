@@ -3,7 +3,7 @@ import { discoverRx7800XtCard } from './rx7800xt/linux-rocm-telemetry.mjs';
 import { readFile } from 'node:fs/promises';
 import { swiftLaunch } from './swift-desktop.mjs';
 import { assertGgufSetCurrent, inspectGgufSetAsync } from './local-models.mjs';
-import { createOffloadReceipt, discoverLlamaTarget, llamaBinaryIdentity, planTargetGpu } from './llama-target-plan.mjs';
+import { createOffloadReceipt, discoverLlamaTarget, llamaBinaryIdentity, planTargetGpu, planExternalLoras } from './llama-target-plan.mjs';
 import { normalizePciBus } from './device-probes.mjs';
 import { classifyGguf } from './desktop-model-picker.mjs';
 import { probeNativeProjectionCapabilities, anyProjectionFlagEnabled } from './native-projection-capabilities.mjs';
@@ -19,7 +19,7 @@ import { modelLoadLog } from './model-load-log.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { accessSync, constants, existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, delimiter, isAbsolute } from 'node:path';
 
 function fileStat(path) {
   try { const st = statSync(path); return st.isFile() ? st : null; } catch { return null; }
@@ -54,10 +54,10 @@ export function parseSecondaryNvidiaGpu(stdout, {visibility,order}={}) {
   if(order!=='PCI_BUS_ID')return null;
   return rows.sort((a,b)=>a.busId.localeCompare(b.busId))[Number(first)]??null;
 }
-export function probeSecondaryNvidiaGpu() {
+export function probeSecondaryNvidiaGpu({force=false}={}) {
   const visibility=process.env.CUDA_VISIBLE_DEVICES,order=process.env.CUDA_DEVICE_ORDER;
   const key=JSON.stringify([visibility,order]);
-  if (cachedSecondaryGpu.key===key&&Date.now() - cachedSecondaryGpu.ts < 15000) return Promise.resolve(cachedSecondaryGpu.value);
+  if (!force&&cachedSecondaryGpu.key===key&&Date.now() - cachedSecondaryGpu.ts < 15000) return Promise.resolve(cachedSecondaryGpu.value);
   if(gpuProbes.has(key))return gpuProbes.get(key);
   const run=new Promise(done => {
     execFile('nvidia-smi', ['--query-gpu=uuid,pci.bus_id,name,memory.total,memory.free', '--format=csv,noheader,nounits'],
@@ -279,10 +279,18 @@ export function createGlimmerAssetCache({discover=discoverGlimmerAssets,clock=Da
   };
 }
 
+export function localStartupTimeoutMs(value=process.env.STRATA_LOCAL_START_TIMEOUT_MS){
+ if(value===undefined||value===null||value==='')return 240000;
+ const n=typeof value==='number'||typeof value==='string'&&/^\d+$/.test(value)?Number(value):NaN;
+ if(!Number.isSafeInteger(n)||n<1||!Number.isSafeInteger(Date.now()+n))throw new Error('Invalid local model startup timeout in milliseconds.');
+ return n;
+}
+
 function findLlamaServer() {
   if (process.env.STRATA_LLAMA_SERVER_BIN) return resolve(process.env.STRATA_LLAMA_SERVER_BIN);
-  const bins = [join(homedir(), 'llama.cpp/build/bin/llama-server'),
-    ...(process.env.PATH || '').split(':').filter(p => p.startsWith('/')).map(p => join(p, 'llama-server'))];
+  const executableName=process.platform==='win32'?'llama-server.exe':'llama-server';
+  const bins = [join(homedir(),'llama.cpp/build/bin',executableName),
+    ...(process.env.PATH||'').split(delimiter).filter(isAbsolute).map(p=>join(p,executableName))];
   return bins.find(executable) ?? bins[0];
 }
 
@@ -348,14 +356,14 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
 
   const baseUrlOf = (port = DEFAULT_PORT) => `http://${DEFAULT_HOST}:${port}`;
 
-  async function probeLive(port = DEFAULT_PORT) {
+  async function probeLive(port = DEFAULT_PORT,signal=null) {
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), 1500);
     t.unref?.();
     try {
       const config = activeConfig;
       const useModels = config?.backend === 'llama' || config?.backend === 'swift';
-      const res = await fetch(`${baseUrlOf(port)}/v1/${useModels ? 'models' : 'status'}`, { signal: ctrl.signal, redirect: 'error' });
+      const res = await fetch(`${baseUrlOf(port)}/v1/${useModels ? 'models' : 'status'}`, { signal: signal?AbortSignal.any([ctrl.signal,signal]):ctrl.signal, redirect: 'error' });
       if (!res.ok) {
         await res.body?.cancel?.().catch(() => {});
         return null;
@@ -366,7 +374,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       return { status: 'ok', backend: config.backend === 'swift' ? 'Swift' : 'llama-server', model: basename(config.modelPath),
         model_path: config.modelPath, max_ctx: config.effectiveCtx ?? config.ctx,
         ...(config.backend==='llama'?{requested_ctx:config.ctx,reported_ctx:config.reportedCtx,context_evidence:config.effectiveCtx===undefined?'requested-only':'server-reported',...(config.offloadReceipt?{gpu_offload:config.offloadReceipt}:{})}:{}),
-        dflash2: config.dflash2, loras: [] };
+        dflash2: config.dflash2, loras: [],...(config.backend==='llama'?{requested_loras:config.loras??[]}: {}) };
     } catch {
       return null;
     } finally {
@@ -540,6 +548,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
   }
 
   async function launch(opts, signal, prepared=null) {
+    const startupMs=localStartupTimeoutMs(opts.startupTimeoutMs);
     if (opts.gpu2 != null && !['auto','off','cuda'].includes(opts.gpu2)) throw new Error('Unknown target GPU mode.');
     if (opts.backend != null && !['auto','glimmer','hip','kfd','swift','llama'].includes(opts.backend)) throw new Error('Unknown local model backend.');
     if (opts.backend==='auto'&&typeof opts.modelPath==='string'&&/\.gguf$/i.test(opts.modelPath)) {
@@ -563,14 +572,16 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
           return launch({...opts,backend:'llama',modelPath:model.file},signal,{model});
         }
       }
-      const backend=engine==='glimmer'&&!executable(findGlimmerBinary(repoRoot))?'llama':engine;
+      const native=engine==='glimmer'?findGlimmerBinary(repoRoot):null;
+      const mixedRequired=opts.gpu2==='cuda';
+      const backend=engine==='glimmer'&&(!executable(native)||(mixedRequired&&resolve(native)!==resolve(findGlimmerKfdBinary(repoRoot))&&!/strata-glimmer-kfd$/.test(native)))?'llama':engine;
       return launch({...opts,backend,modelPath:model.file},signal,{model});
     }
     if (opts.backend === 'swift') {
       const model=prepared?.model??await inspectGgufSetAsync(resolve(opts.modelPath),{signal});
       const swift = swiftLaunch(repoRoot, opts,{model});
       try {
-        return await runManaged(signal, 'python3', swift.args, swift.env, swift.config,swift.assertCurrent);
+        return await runManaged(signal, 'python3', swift.args, swift.env, {...swift.config,startupMs},swift.assertCurrent);
       } finally {
         swift.cleanup();
       }
@@ -600,14 +611,20 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       }
       signal.throwIfAborted();
       const gpu2=opts.gpu2??'auto';
-      const key=createHash('sha256').update(JSON.stringify([llamaBinaryIdentity(llamaBin),model.file,model.files.map(f=>f.identity),ctx,port,gpu2,Object.entries(env).sort(([a],[b])=>a.localeCompare(b))])).digest('hex');
+      if(opts.compressedKv===true)throw new Error('The external llama-server route cannot preserve native 2-bit KV compression.');
+      if(opts.dflash2===true||opts.dflashModelPath&&opts.dflash2!==false)throw new Error('The external llama-server route cannot preserve the requested DFlash-2 drafter.');
+      const explicitIds=env.STRATA_LLAMA_TARGET_DEVICES===undefined?null:env.STRATA_LLAMA_TARGET_DEVICES.split(',').map(x=>x.trim());
+      // Discover capabilities before a requested adapter could be silently
+      // ignored or before the resident model is released.
+      const inputLoras=planExternalLoras(opts.loras,null);
+      const key=createHash('sha256').update(JSON.stringify([llamaBinaryIdentity(llamaBin),model.file,model.files.map(f=>f.identity),ctx,port,gpu2,inputLoras.identities,Object.entries(env).sort(([a],[b])=>a.localeCompare(b))])).digest('hex');
       // Reopening an identical already-ready model need not destroy its VRAM
       // residency. This is opt-in and bound to the binary, all backing files,
       // context, requested placement and launch environment. No unverified
       // snapshot may establish readiness.
       if(opts.reuseIfRunning===true&&child&&launchKeys.get(child)===key&&snapshots.has(child)){
         const proc=child,live=await probeLive(activeConfig.port);
-        signal.throwIfAborted();assertGgufSetCurrent(model);
+        signal.throwIfAborted();assertGgufSetCurrent(model);inputLoras.assertCurrent();
         if(proc===child&&live?.status==='ok'&&live.gpu_offload){
           operation.committed=true;
           const selection=activeConfig.chatSelection;
@@ -615,8 +632,10 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
           return collectStatus(proc,live);
         }
       }
-      const explicitIds=env.STRATA_LLAMA_TARGET_DEVICES===undefined?null:env.STRATA_LLAMA_TARGET_DEVICES.split(',').map(x=>x.trim());
       const discovery=await discoverLlamaTarget(llamaBin,env,signal,{explicitIds});
+      inputLoras.assertCurrent();
+      const loras=planExternalLoras(opts.loras,discovery.help);
+      if(JSON.stringify(loras.identities)!==JSON.stringify(inputLoras.identities))throw new Error('LoRA adapter changed during preparation.');
       const cap=explicitVramCapMiB(kfdVramCapEnv(env));
       const bandwidth=env.STRATA_LLAMA_TARGET_BANDWIDTH_GBS;
       const bandwidthGbs=bandwidth===undefined?null:bandwidth.split(',').map(s=>s.trim()?Number(s):NaN);
@@ -640,17 +659,17 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
         placement=plan(discovery,true,null);
       }
       const baseArgs = ['--model', modelPath, '--host', DEFAULT_HOST, '--port', String(port), '--alias', alias,
-        '--ctx-size', String(ctx), '--parallel', '1', '--no-webui', '--no-warmup'];
+        '--ctx-size', String(ctx), '--parallel', '1', '--no-webui', '--no-warmup',...loras.args];
       const args=[...baseArgs,...placement.args];
       let found=discovery;
-      const config={ backend: 'llama', alias, port, ctx, modelPath, dflash2: false, gpu2, placement,deviceProbeIdentity:identity,deviceReceiptKey:receiptKey };
+      const config={ backend: 'llama', alias, port, ctx, startupMs, modelPath, dflash2: false, gpu2, loras:loras.identities.map(({path,scale})=>({path,scale})), placement,deviceProbeIdentity:identity,deviceReceiptKey:receiptKey };
       const refreshAfterRelease=child?async()=>{
         found=await discoverLlamaTarget(llamaBin,env,signal,{explicitIds});
         config.placement=plan(found,false,null);
         args.splice(baseArgs.length,args.length-baseArgs.length,...config.placement.args);
       }:null;
       return runManaged(signal, llamaBin, args, env, config,
-        ()=>{assertGgufSetCurrent(model);found.assertCurrent();},key,refreshAfterRelease);
+        ()=>{assertGgufSetCurrent(model);found.assertCurrent();loras.assertCurrent();},key,refreshAfterRelease);
     }
     const binPath = opts.backend === 'kfd' ? findGlimmerKfdBinary(repoRoot) : findGlimmerBinary(repoRoot, { hipOnly: opts.backend === 'hip' });
     if (opts.backend === 'kfd' && !executable(binPath)) {
@@ -666,7 +685,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     const isKfdBin = resolve(binPath) === resolve(findGlimmerKfdBinary(repoRoot)) || /strata-glimmer-kfd$/.test(binPath);
     if (opts.backend === 'hip' && isKfdBin) throw new Error('Explicit HIP backend resolved to KFD.');
     if (!isKfdBin && gpu2Mode === 'cuda') throw new Error('CUDA layer split requires the KFD backend.');
-    const secondaryGpu = !isKfdBin || gpu2Mode === 'off' ? null : await probeSecondaryNvidiaGpu();
+    const secondaryGpu = !isKfdBin || gpu2Mode === 'off' ? null : await probeSecondaryNvidiaGpu({force:true});
     let modelPath = opts.modelPath && opts.modelPath !== 'auto' ? opts.modelPath : '';
     if (!modelPath) {
       const preferred = selectPreferredGlimmerModel(assets.baseModels, {
@@ -771,9 +790,21 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       }
     }
 
+    const nativeFiles=[binPath,modelPath,...(dflashPath?[dflashPath]:[]),...loras.map(l=>typeof l==='string'?l:l.path)];
+    if(isKfdBin){
+      const dir=args[args.indexOf('--hsaco-dir')+1];
+      for(const stem of ['glimmer_e2e','glimmer_dflash2','glimmer_attention'])nativeFiles.push(join(dir,stem+'_gfx1101.gfx1101.hsaco'));
+    }
+    const stamp=p=>{
+      const st=statSync(p,{bigint:true});
+      if(!st.isFile())throw new Error('Native launch input is not a regular file: '+p);
+      return [st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].join(':');
+    };
+    const identities=nativeFiles.map(p=>[p,stamp(p)]);
+    const assertNative=()=>{nativeInputCheck?.();for(const [p,expected] of identities)if(stamp(p)!==expected)throw new Error('Native launch input changed: '+p);};
     return runManaged(signal, binPath, args, env, {
       backend: isKfdBin ? 'kfd' : 'hip',
-      port,
+      startupMs,port,
       ctx,
       modelPath,
       dflashPath,
@@ -785,7 +816,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       ffnSplitNv,
       gpu2Fp32D2h,
       loras: loras.map(l => (typeof l === 'string' ? { path: l, scale: 1.0 } : l)),
-    },nativeInputCheck);
+    },assertNative);
   }
 
   async function runManaged(signal, binPath, args, env, config, assertInputs = null, key = null, refreshAfterRelease = null) {
@@ -806,7 +837,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     signal.throwIfAborted();
     const { port, ctx, modelPath } = config;
     args[args.indexOf('--port') + 1] = String(port);
-    baseline = await vramBaseline();
+    baseline = config.backend==='llama'&&config.placement.devices.every(d=>/^CUDA\d+$/i.test(d))?null:await vramBaseline();
     signal.throwIfAborted();
     assertInputs?.();
     lastError = '';
@@ -843,7 +874,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     });
 
     // Cold GGUF reads can exceed 30 seconds on a desktop.
-    const deadline = Date.now() + 240000;
+    const deadline = Date.now() + config.startupMs;
     while (Date.now() < deadline) {
       signal.throwIfAborted();
       if (spawnErr) {
@@ -853,7 +884,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
         throw new Error(stderrTail.trim() || `${basename(binPath)} exited early (${proc.signalCode || proc.exitCode})`);
       }
       if (child !== proc) throw new Error('Local model startup was superseded');
-      const live = await probeLive(port);
+      const live = await probeLive(port,signal);
       signal.throwIfAborted();
       if (child === proc && live?.status === 'ok') {
         if(config.backend==='llama'){

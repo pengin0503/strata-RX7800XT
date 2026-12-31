@@ -42,6 +42,7 @@ import os
 from pathlib import Path
 import shlex
 import signal
+import stat
 import tempfile
 import statistics
 import subprocess
@@ -196,6 +197,7 @@ class RunExecutionResult:
     live_swap_peak_kb: int = 0
     live_swap_delta_in: int = 0
     live_swap_delta_out: int = 0
+    live_swap_observed: bool = True
 
     # Parsed Strata inference metrics (all 5 engines)
     ttft_ms: Optional[float] = None
@@ -226,8 +228,18 @@ class RunExecutionResult:
         return max(delta_snap, self.live_swap_delta_out)
 
     @property
+    def swap_evidence_valid(self) -> bool:
+        if not self.live_swap_observed:
+            return False
+        a,b=self.swap_pre,self.swap_post
+        if any(s is not None and not s.observed for s in (a,b)):
+            return False
+        return a is None or b is None or (b.pswpin>=a.pswpin and b.pswpout>=a.pswpout)
+
+    @property
     def had_swap_activity(self) -> bool:
-        return self.swap_delta_in > 0 or self.swap_delta_out > 0 or self.live_swap_peak_kb > 0
+        return self.swap_delta_in > 0 or self.swap_delta_out > 0 or self.live_swap_peak_kb > 0 or any(
+            s is not None and s.swap_used_kb>0 for s in (self.swap_pre,self.swap_post))
 
 
 # ---------------------------------------------------------------------------
@@ -253,7 +265,7 @@ def probe_git_provenance(repo_root: Path) -> Tuple[str, bool]:
         ).strip()
         dirty = bool(status)
     except Exception:
-        dirty = False
+        dirty = True  # failed status is not evidence of a clean checkout
     return commit, dirty
 
 
@@ -305,32 +317,27 @@ def _gpu_snapshot_to_sample(snap: GpuSnapshot) -> tc.GpuTelemetrySample:
 
 
 def _newest_dirty_git_mtime(repo_root: Path, max_epoch: float) -> Optional[float]:
-    """Return the newest mtime among dirty/untracked git files <= max_epoch."""
+    """Use NUL-delimited Git paths (including rename, Unicode and newlines)."""
     try:
         out = subprocess.check_output(
-            ["git", "-C", str(repo_root), "status", "--porcelain"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=5,
-        )
+            ["git", "-C", str(repo_root), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            stderr=subprocess.DEVNULL,timeout=5)
     except Exception:
         return None
-    newest: Optional[float] = None
-    for line in out.splitlines():
-        if len(line) < 4:
-            continue
-        rel = line[3:].strip()
-        if " -> " in rel:
-            rel = rel.split(" -> ", 1)[1].strip()
-        rel = rel.strip('"')
-        p = repo_root / rel
+    newest=None
+    records=iter(out.split(b"\0"))
+    for row in records:
+        if len(row)<4:continue
+        status=row[:2]
+        # -z renames are destination first, followed by original as a
+        # separate NUL record. Do not interpret the original as a status.
+        if b"R" in status or b"C" in status:next(records,None)
+        p=repo_root/os.fsdecode(row[3:])
         try:
-            if p.is_file():
-                mt = p.stat().st_mtime
-                if mt <= max_epoch and (newest is None or mt > newest):
-                    newest = mt
-        except OSError:
-            continue
+            st=p.stat()
+            if stat.S_ISREG(st.st_mode) and st.st_mtime<=max_epoch and (newest is None or st.st_mtime>newest):
+                newest=st.st_mtime
+        except OSError:continue
     return newest
 
 
@@ -461,6 +468,8 @@ def evaluate_early_stop(
             return f"swap_spill:pswpin=+{result.swap_delta_in},pswpout=+{result.swap_delta_out}"
         if result.swap_post is not None and result.swap_post.swap_used_kb > 0:
             return f"swap_spill:swap_used_kb={result.swap_post.swap_used_kb}"
+        if not result.swap_evidence_valid:
+            return "swap_evidence_unavailable_or_reset"
     if result.vram_spill or result.free_vram_mib < 0:
         return "vram_spill"
     peak_vram = max(result.peak_vram_mib, result.vram_peak_mib)
@@ -510,9 +519,39 @@ def _native_timing_evidence(result: RunExecutionResult, prompt: Sequence[int], c
         return "missing_output_token_ids"
     if len(result.tokens) != count or result.tokens_generated != count:
         return "unexpected_output_token_count"
-    receipts = [line.split() for line in result.stdout.splitlines() if line.startswith("prompt ")]
-    if receipts != [["prompt", ":", *map(str, prompt)]]:
-        return "missing_or_different_prompt_receipt"
+    # Exact canonical prompt receipts typically have one space per ID. Fast
+    # compare bounded blocks, falling back to whitespace-token streaming for
+    # noncanonical spacing. Never allocate two context-sized token-string lists.
+    text=result.stdout
+    linebreaks="\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+    first=None;cursor=0
+    while (start:=text.find("prompt ",cursor))>=0:
+        cursor=start+7
+        if start and text[start-1] not in linebreaks:continue
+        if first is not None:return "missing_or_different_prompt_receipt"
+        first=start
+    if first is None:return "missing_or_different_prompt_receipt"
+    start=first
+    boundary=re.compile(r"[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]").search(text,start)
+    end=boundary.start() if boundary else len(text)
+    pos=start
+    canonical=text.startswith("prompt :",pos,end)
+    if canonical:
+        pos+=8
+        for off in range(0,len(prompt),4096):
+            piece=" "+" ".join(map(str,prompt[off:off+4096]))
+            if not text.startswith(piece,pos,end):
+                canonical=False;break
+            pos+=len(piece)
+    if not canonical or pos!=end:
+        tokens=re.compile(r"\S+").finditer(text,start,end)
+        for expected in ("prompt",":"):
+            m=next(tokens,None)
+            if m is None or m.group()!=expected:return "missing_or_different_prompt_receipt"
+        for number in prompt:
+            m=next(tokens,None)
+            if m is None or m.group()!=str(number):return "missing_or_different_prompt_receipt"
+        if next(tokens,None) is not None:return "missing_or_different_prompt_receipt"
     if not math.isfinite(result.warm_steady_tok_s) or result.warm_steady_tok_s <= 0:
         return "missing_or_invalid_decode_rate"
     return None
@@ -800,6 +839,7 @@ class SubprocessRunner(BaseRunner):
             live_swap_peak_kb=live_summary.swap_peak_kb if live_summary is not None else 0,
             live_swap_delta_in=live_summary.swap_delta_in if live_summary is not None else 0,
             live_swap_delta_out=live_summary.swap_delta_out if live_summary is not None else 0,
+            live_swap_observed=live_summary.swap_observed if live_summary is not None else True,
             # Parsed inference metrics
             ttft_ms=parsed["ttft_ms"],
             prefill_tok_s=parsed["prefill_tok_s"],
@@ -1293,7 +1333,12 @@ def run_board_loop(
     preflight_errors: List[str] = []
 
     # 1a. 0-swap check
-    if swap_pre.swap_used_kb > 0:
+    if not swap_pre.observed:
+        msg="0-swap evidence unavailable in preflight"
+        permitted=cfg.mock_runner or cfg.dry_run or cfg.allow_swap_for_debug
+        preflight_checks.append({"check":"zero_swap","status":"WARN" if permitted else "FAIL","detail":msg})
+        if not permitted:preflight_errors.append(msg)
+    elif swap_pre.swap_used_kb > 0:
         if cfg.allow_swap_for_debug:
             preflight_checks.append({
                 "check": "zero_swap",
@@ -1623,10 +1668,10 @@ def run_board_loop(
             swap_post_all = swap_probe()
             zero_swap_ok = (
                 not cfg.allow_swap_for_debug
-                and swap_pre.swap_used_kb == 0
-                and swap_post_all.swap_used_kb == 0
+                and swap_pre.zero_ssd_ok and swap_post_all.zero_ssd_ok
+                and swap_post_all.pswpin==swap_pre.pswpin and swap_post_all.pswpout==swap_pre.pswpout
                 and not any(
-                    r.had_swap_activity
+                    r.had_swap_activity or not r.swap_evidence_valid
                     for r in ([smoke_result] if smoke_result else [])
                     + arm_a_results + arm_b_results + qualify_results
                 )

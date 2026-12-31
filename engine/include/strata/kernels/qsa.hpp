@@ -135,7 +135,10 @@ inline double qsa_freq_base() { return 1e7; }
 /// own bound is 2,051, and `ref/qsa.py` L292-294 records the disagreement.  Below the bound the selection is
 /// the IDENTITY, which `topk_512` is required to reproduce exactly rather than approximately.
 inline int64_t qsa_selection_width(int64_t n_kv, const QsaShapes& s) {
-    const int64_t w = s.idx_top_k + s.idx_block - 1;
+    if (n_kv <= 0 || s.idx_top_k < 0 || s.idx_block <= 0) return 0;
+    const int64_t tail = s.idx_block - 1;
+    if (s.idx_top_k > INT64_MAX - tail) return n_kv;
+    const int64_t w = s.idx_top_k + tail;
     return n_kv < w ? n_kv : w;
 }
 
@@ -308,9 +311,9 @@ void qsa_index(const float* pooled, int64_t n_bid, const float* q_idx, const flo
 /// refuses rather than truncating.  The `-1` padding that `docs/capture-format.md` L66-73 describes is the
 /// capture writer's job, not this kernel's: the padded width is a property of the run, not of one token.
 ///
-/// `n_kv` must be <= 32768 (`kTopkMaxCells`): the selection runs in ONE block, which is what makes the
-/// ascending tie rule deterministic without a second pass over global memory.  Phase 3 replaces this with a
-/// radix select and Phase 7 raises the cap; until then a longer context is refused loudly.
+/// The one-block radix reference route accepts int32 cell counts; prefer block-level selection for long contexts.
+/// kTopkMaxCells is the historical reference/benchmark size, no longer a runtime cap.
+/// Set STRATA_QSA_TOPK_IDENTITY=1 for the opt-in no-score-read identity candidate.
 inline constexpr int64_t kTopkMaxCells = 32768;
 
 void topk_512(const float* cell_scores, int64_t n_kv, const QsaShapes& s, int64_t cap, int32_t* ids,
@@ -375,7 +378,7 @@ void qsa_gate_apply_f32(const float* attn, const float* q_full, const QsaShapes&
 void qsa_index_step(const float* pooled, const float* q_idx, const float* bias, const QsaShapes& s,
                     const int32_t* step, int64_t max_blocks, float* cell_scores, void* stream);
 
-/// `cap` must be `qsa_selection_width(kTopkMaxCells, s)` - the largest width the kernel can ever write.
+/// `cap` must cover the largest live selection width of this workspace; the kernel bounds writes to it.
 void topk_512_step(const float* cell_scores, const QsaShapes& s, int64_t cap, const int32_t* step,
                    int32_t* ids, void* stream);
 
@@ -385,7 +388,9 @@ void kv_gather_step(const uint16_t* k_pool, const uint16_t* v_pool, const int32_
                     uint16_t* k_scratch, uint16_t* v_scratch, void* stream);
 
 /// `max_ids` must be at least the largest selection the geometry can produce, because it sizes the SHARED
-/// memory the softmax works in.
+/// memory the softmax works in. If it exceeds hardware shared memory, the caller-owned nonnull weights
+/// [n_head,max_ids] buffer may serve as workspace (output still densely packed [n_head,n_ids]).
+/// STRATA_QSA_ATTEND_NORMALIZE_ONCE=1 enables exact weight reuse, default OFF.
 void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* v_scratch,
                      const int32_t* step, int64_t max_ids, const QsaShapes& s, float* attn, float* weights,
                      void* stream);

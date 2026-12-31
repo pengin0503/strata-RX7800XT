@@ -909,6 +909,19 @@ int main(int argc, char** argv) {
         }
     }
 
+    {
+        // No geometry/model-name veto on the reference selector: independent
+        // ascending tie oracle above the old 32768-cell launch limit.
+        constexpr int n=65537;
+        std::vector<float> scores(n,1.0f);
+        const int64_t width=strata::kernels::qsa_selection_width(n,S);
+        Dev<float> ds(n); ds.put(scores);
+        Dev<int32_t> di(width);
+        strata::kernels::topk_512(ds.p,n,S,width,di.p,nullptr);
+        const auto result=di.get(width);
+        bool exact=true; for(int64_t i=0;i<width;++i) exact &= result[i]==i;
+        require("65537-cell reference radix ties retain exact ascending IDs",exact,"");
+    }
     // ================= 5. qsa_attend on the loud-cell fixture =================
     // `ref/qsa.py` PROPERTY 8's own numbers: a key with 100 in its first dim against zeros, a value of 10
     // against 1, and q[:,0] = 1.  The logit gap is 100/sqrt(256) = 6.25, so the loud cell takes ~99% of its
@@ -946,6 +959,18 @@ int main(int argc, char** argv) {
         // the scratch is written directly here (no pool), so this section is about the attention alone
         strata::kernels::qsa_attend(dq.p, dks.p, dvs.p, N, S, dattn.p, dwt.p, nullptr);
         const std::vector<double> out_all = as_d(dattn.get((size_t) NH * HD));
+        const auto w_shared=dwt.get((size_t)NH*N);
+        Dev<int32_t> long_step(strata::kernels::kStepCount);
+        std::vector<int32_t> hstep(strata::kernels::kStepCount);
+        strata::kernels::qsa_step_fill(hstep.data(),N-1,S);
+        long_step.put(hstep);
+        // Large capacity forces global scratch, even for a short live row. The
+        // dense output workspace is caller-owned; no extra GPU allocation in the kernel.
+        constexpr int long_cap=65536;
+        Dev<float> global_weights(size_t(NH)*long_cap);
+        strata::kernels::qsa_attend_step(dq.p,dks.p,dvs.p,long_step.p,long_cap,S,dattn.p,global_weights.p,nullptr);
+        require("long selection global workspace matches shared softmax",
+                as_d(dattn.get((size_t)NH*HD))==out_all && global_weights.get(size_t(NH)*N)==w_shared,"");
         strata::kernels::qsa_attend(dq.p, dks.p, dvs.p, N - 1, S, dattn.p, nullptr, nullptr);
         const std::vector<double> out_sel = as_d(dattn.get((size_t) NH * HD));
         const std::vector<double> wts = as_d(dwt.get((size_t) NH * N));

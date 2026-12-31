@@ -1,0 +1,247 @@
+#pragma once
+
+#include "../nemochonk_backend.hpp"
+#include "../nemochonk_loop.hpp"
+#include "nemochonk_packed_gguf_matrix.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <span>
+#include <variant>
+#include <vector>
+
+namespace strata::nemochonk::cpu {
+
+// Explicit semantic plan supplied by a model adapter. The runner does not
+// infer an arbitrary model's recurrence, residual semantics or weights
+// from names. It executes real CPU operators on the supplied resident
+// matrices, and never substitutes canned/synthetic logits or disk loads.
+struct PackedCpuLayerBinding {
+  std::variant<GdpStepWeights,DsaStepWeights,MoeStepWeights,DenseFfnWeights> op;
+  std::span<const float> norm;
+  uint32_t read_stream=0;
+  std::span<const float> mix;
+  std::span<const float> inject;
+  bool shortcut_from_previous_mixer=false;
+};
+
+struct PackedCpuForwardPlan {
+  PackedGgufCpuMatrixView embedding,head;
+  std::span<const PackedCpuLayerBinding> layers;
+  std::span<const float> final_norm,head_bias;
+  uint32_t final_read_stream=0;
+};
+
+// Borrowed immutable plan/weights/backend; the owner must keep them alive.
+// Reconfigure/reset after a nonrecoverable operator error. An active
+// speculative transaction is append-only and can always be undone.
+class PackedCpuForwardRunner {
+ public:
+  PackedCpuForwardRunner(CpuNemoChonkBackend& backend,const PackedCpuForwardPlan& plan)
+    :backend_(&backend),plan_(&plan),cursor_(backend.current_seq_len()),
+     limit_(backend.stats().max_context_tokens) {
+    valid_=validate();
+    need_previous_mixer_=std::any_of(plan.layers.begin(),plan.layers.end(),
+      [](const PackedCpuLayerBinding& l){return l.shortcut_from_previous_mixer;});
+  }
+  PackedCpuForwardRunner(const PackedCpuForwardRunner&)=delete;
+  PackedCpuForwardRunner& operator=(const PackedCpuForwardRunner&)=delete;
+  ~PackedCpuForwardRunner(){abort_speculative();}
+
+  bool valid() const noexcept {return valid_&&!failed_;}
+  uint32_t position() const noexcept {return cursor_;}
+  uint64_t head_rows_projected() const noexcept {return head_rows_projected_;}
+  uint64_t replayed_tokens() const noexcept {return replayed_tokens_;}
+
+  void reset() {
+    abort_speculative();
+    backend_->reset_state();
+    cursor_=0;failed_=false;head_rows_projected_=replayed_tokens_=0;
+  }
+
+  bool forward_tokens(uint32_t start,std::span<const TokenId> tokens,bool all_logits,
+                      std::vector<float>& logits) {
+    if(!valid()||tokens.empty()||start!=cursor_||cursor_>limit_||
+       tokens.size()>limit_-cursor_||
+       (backend_->dims().num_dsa_layers&&backend_->current_seq_len()!=cursor_))return false;
+    const auto& dims=backend_->dims();
+    for(TokenId t:tokens)if(t>=dims.vocab_size)return false;
+    const size_t count=all_logits?tokens.size():1U;
+    if(count>std::numeric_limits<size_t>::max()/dims.dim||
+       count>std::numeric_limits<size_t>::max()/dims.vocab_size)return false;
+    if(mark_active_&&(!pending_.empty()||tokens.size()!=expected_verify_))return false;
+    bool entered_operator=false;
+    try {
+      // Allocate every output/scratch extent before entering the recurrent
+      // operators. A prefill chunk needs only its final normalized row.
+      prepare_scratch();
+      hidden_batch_.resize(count*dims.dim);
+      logits.resize(count*dims.vocab_size);
+      if(mark_active_)pending_.assign(tokens.begin(),tokens.end());
+      for(size_t i=0;i<tokens.size();++i) {
+        float* head_input=(all_logits||i+1==tokens.size())
+          ? hidden_batch_.data()+(all_logits?i:0)*dims.dim : nullptr;
+        entered_operator=true;
+        if(!execute_token(tokens[i],head_input))return fail_forward();
+      }
+      // Decode each head matrix row once for a multi-token verification.
+      if(!backend_->lm_head_logits_packed_batch(hidden_batch_,plan_->head,plan_->head_bias,logits))
+        return fail_forward();
+      head_rows_projected_+=count;
+      return true;
+    }catch(const std::bad_alloc&) {
+      if(!entered_operator&&!mark_active_)return false; // retry smaller chunk; backend unchanged
+      return fail_forward();
+    }catch(const std::length_error&) {
+      if(!entered_operator&&!mark_active_)return false;
+      return fail_forward();
+    }
+  }
+
+  bool begin_speculative(uint32_t pos,uint32_t drafts) {
+    if(!valid()||mark_active_||pos!=cursor_||drafts==UINT32_MAX)return false;
+    const uint32_t verify=drafts+1;
+    if(cursor_>limit_||verify>limit_-cursor_||
+       (backend_->dims().num_dsa_layers&&backend_->current_seq_len()!=cursor_))return false;
+    try {pending_.clear();pending_.reserve(verify);}
+    catch(const std::bad_alloc&){return false;}
+    catch(const std::length_error&){return false;}
+    if(!backend_->begin_append_checkpoint())return false;
+    mark_start_=pos;expected_verify_=verify;mark_active_=true;
+    return true;
+  }
+
+  bool finish_speculative(uint32_t target) {
+    if(!valid()||!mark_active_||target<mark_start_||target>cursor_||
+       target-mark_start_>pending_.size())return false;
+    if(target==cursor_) {
+      if(!backend_->commit_append_checkpoint())return false;
+      mark_active_=false;pending_.clear();return true;
+    }
+    const uint32_t keep=target-mark_start_;
+    if(!backend_->rollback_append_checkpoint())return false;
+    cursor_=mark_start_;mark_active_=false;
+    // Exact partial acceptance: replay only accepted input tokens, never
+    // repeat output-head GEMVs for state reconstruction.
+    try {
+      for(uint32_t i=0;i<keep;++i) {
+        if(!execute_token(pending_[i],nullptr)){failed_=true;pending_.clear();return false;}
+        ++replayed_tokens_;
+      }
+    }catch(const std::bad_alloc&){failed_=true;pending_.clear();return false;}
+     catch(const std::length_error&){failed_=true;pending_.clear();return false;}
+    pending_.clear();
+    return true;
+  }
+
+  void abort_speculative() noexcept {
+    if(mark_active_) {
+      if(backend_->rollback_append_checkpoint())cursor_=mark_start_;
+      else failed_=true;
+      mark_active_=false;pending_.clear();
+    }
+  }
+
+  // Loop integration uses real logits. A drafter, tokenizer and any
+  // prefix-state storage are separate explicit callbacks supplied by its
+  // owner; no fabricated neural draft/prefix restore is advertised.
+  NemoChonkBackend loop_hooks() {
+    NemoChonkBackend result{};
+    result.step_forward=[this](uint32_t pos,std::span<const TokenId> ids,bool all,std::vector<std::vector<float>>& out) {
+      if(!forward_tokens(pos,ids,all,hook_flat_))return false;
+      const size_t n=all?ids.size():1U,v=backend_->dims().vocab_size;
+      try {
+        out.resize(n);
+        for(size_t i=0;i<n;++i)
+          out[i].assign(hook_flat_.begin()+static_cast<std::ptrdiff_t>(i*v),hook_flat_.begin()+static_cast<std::ptrdiff_t>((i+1)*v));
+      }catch(const std::bad_alloc&){return fail_forward();}
+       catch(const std::length_error&){return fail_forward();}
+      return true;
+    };
+    result.begin_speculative=[this](uint32_t p,uint32_t k){return begin_speculative(p,k);};
+    result.rollback_state=[this](uint32_t p){return finish_speculative(p);};
+    result.commit_speculative=[this]{return finish_speculative(cursor_);};
+    result.abort_speculative=[this]{abort_speculative();};
+    return result;
+  }
+
+ private:
+  bool validate() const {
+    const auto& d=backend_->dims();
+    if(!d.validate()||!limit_||
+       !plan_->embedding.valid()||plan_->embedding.rows()!=d.vocab_size||plan_->embedding.cols()!=d.dim||
+       !plan_->head.valid()||plan_->head.rows()!=d.vocab_size||plan_->head.cols()!=d.dim||
+       plan_->layers.size()!=d.num_sublayers||plan_->final_read_stream>=d.wide_residuals||
+       (!plan_->final_norm.empty()&&plan_->final_norm.size()!=d.dim)||
+       (!plan_->head_bias.empty()&&plan_->head_bias.size()!=d.vocab_size))return false;
+    bool have_mixer=false;
+    for(size_t i=0;i<plan_->layers.size();++i) {
+      const auto& l=plan_->layers[i];
+      constexpr char ids[]={'M','*','E','-'};
+      if(l.op.valueless_by_exception()||ids[l.op.index()]!=d.hybrid_pattern[i]||
+         l.read_stream>=d.wide_residuals||(!l.norm.empty()&&l.norm.size()!=d.dim)||
+         (!l.mix.empty()&&l.mix.size()!=size_t(d.wide_residuals)*d.wide_residuals)||
+         (!l.inject.empty()&&l.inject.size()!=d.wide_residuals)||
+         (l.shortcut_from_previous_mixer&&(!have_mixer||l.op.index()!=2)))return false;
+      have_mixer|=l.op.index()<2;
+    }
+    return true;
+  }
+
+  void prepare_scratch() {
+    const auto& d=backend_->dims();
+    streams_.resize(size_t(d.wide_residuals)*d.dim);
+    embedding_.resize(d.dim);normed_.resize(d.dim);update_.resize(d.dim);
+    if(need_previous_mixer_)previous_mixer_.resize(d.dim);
+  }
+
+  bool execute_token(TokenId token,float* head_input) {
+    const auto& d=backend_->dims();
+    if(!plan_->embedding.decode_row(token,embedding_))return false;
+    for(uint32_t s=0;s<d.wide_residuals;++s)
+      std::copy(embedding_.begin(),embedding_.end(),streams_.begin()+static_cast<std::ptrdiff_t>(size_t(s)*d.dim));
+    uint32_t gdp=0,dsa=0,moe=0;
+    for(const auto& l:plan_->layers) {
+      if(!backend_->rmsnorm(streams_.data()+size_t(l.read_stream)*d.dim,l.norm.empty()?nullptr:l.norm.data(),
+                            normed_.data(),d.dim,d.rms_eps))return false;
+      bool ok=false;
+      switch(l.op.index()) {
+        case 0:ok=backend_->gdp_linear_step(gdp++,normed_.data(),std::get<GdpStepWeights>(l.op),update_.data());break;
+        case 1:ok=backend_->dsa_sparse_mqa_step(dsa++,cursor_,normed_.data(),std::get<DsaStepWeights>(l.op),update_.data());break;
+        case 2:{
+          auto w=std::get<MoeStepWeights>(l.op);
+          if(l.shortcut_from_previous_mixer)w.shortcut_residual=previous_mixer_.data();
+          ok=backend_->moe_512_top10_step(moe++,normed_.data(),w,update_.data());
+          break;
+        }
+        case 3:ok=backend_->dense_ffn_step(normed_.data(),std::get<DenseFfnWeights>(l.op),update_.data());break;
+        default:return false;
+      }
+      if(!ok)return false;
+      if(need_previous_mixer_&&l.op.index()<2)std::copy(update_.begin(),update_.end(),previous_mixer_.begin());
+      if(!backend_->wide_residual_mix(streams_.data(),d.wide_residuals,update_.data(),
+         l.mix.empty()?nullptr:l.mix.data(),l.inject.empty()?nullptr:l.inject.data(),d.dim))return false;
+    }
+    if(head_input&&!backend_->rmsnorm(streams_.data()+size_t(plan_->final_read_stream)*d.dim,
+       plan_->final_norm.empty()?nullptr:plan_->final_norm.data(),head_input,d.dim,d.rms_eps))return false;
+    ++cursor_;
+    return true;
+  }
+
+  bool fail_forward() {
+    if(mark_active_)abort_speculative();
+    else failed_=true;
+    return false;
+  }
+
+  CpuNemoChonkBackend* backend_;
+  const PackedCpuForwardPlan* plan_;
+  uint32_t cursor_=0,limit_=0,mark_start_=0,expected_verify_=0;
+  uint64_t head_rows_projected_=0,replayed_tokens_=0;
+  bool valid_=false,failed_=false,mark_active_=false,need_previous_mixer_=false;
+  std::vector<TokenId> pending_;
+  std::vector<float> embedding_,streams_,normed_,update_,previous_mixer_,hidden_batch_,hook_flat_;
+};
+
+} // namespace strata::nemochonk::cpu

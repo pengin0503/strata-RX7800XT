@@ -7,6 +7,7 @@ import {createHash} from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { statSync, realpathSync } from 'node:fs';
+import {resolve} from 'node:path';
 import { OS_RUNTIME_PROFILES } from './rx7800xt/os-runtime-profile.mjs';
 const run = promisify(execFile);
 const MIB = 1024 ** 2;
@@ -30,12 +31,12 @@ export function parseLocalDevices(output,{explicitIds=null}={}) {
   }
   if(explicitIds!==null){
     if(!Array.isArray(explicitIds)||explicitIds.length<1||explicitIds.length>2||new Set(explicitIds).size!==explicitIds.length||
-        !/^(?:ROCm|HIP|Vulkan)\d+$/i.test(explicitIds[0])||(explicitIds.length===2&&!/^CUDA\d+$/i.test(explicitIds[1])))
-      throw new Error('Choose one explicit AMD backend ID and optional distinct CUDA ID from --list-devices.');
+        !(/^(?:ROCm|HIP|Vulkan)\d+$/i.test(explicitIds[0])||(explicitIds.length===1&&/^CUDA\d+$/i.test(explicitIds[0])))||(explicitIds.length===2&&!/^CUDA\d+$/i.test(explicitIds[1])))
+      throw new Error('Choose a single CUDA ID, or one AMD backend ID and optional distinct CUDA ID from --list-devices.');
     const rows=explicitIds.map(id=>{if(ambiguous.has(id))throw new Error('Ambiguous explicit GPU identity: '+id);const d=all.get(id);if(!d)throw new Error('Selected device not reported: '+id);return d;});
     if(/^Vulkan/i.test(rows[0].id)&&!/\b(?:AMD|Radeon|RADV)\b/i.test(rows[0].name))
       throw new Error('The primary Vulkan ID must unambiguously name an AMD device.');
-    return {amd:rows[0],nvidia:rows[1]??null,explicit:true};
+    return /^CUDA/i.test(rows[0].id)?{amd:null,nvidia:rows[0],explicit:true}:{amd:rows[0],nvidia:rows[1]??null,explicit:true};
   }
   // Never count the same physical GPU twice because the binary exposes both
   // HIP and Vulkan. Two matches within one preferred backend are ambiguous.
@@ -63,7 +64,7 @@ function layerAttentionBytes(model,ctx) {
   if(!Number.isSafeInteger(n)||n<1||n>4096||!Number.isSafeInteger(ctx)||ctx<1)return null;
   const get=(key)=>model.m[model.arch+'.'+key];
   const expand=(v)=>Number.isSafeInteger(v)?Array(n).fill(v):v?.values;
-  const heads=expand(get('attention.head_count')),kv=expand(get('attention.head_count_kv'));
+  const heads=expand(get('attention.head_count')),kv=get('attention.head_count_kv')===undefined?heads:expand(get('attention.head_count_kv'));
   const safe=a=>Array.isArray(a)&&a.length===n&&a.every(x=>Number.isSafeInteger(x)&&x>=0&&x<=1000000);
   if(!safe(heads)||!safe(kv))return null;
   const emb=get('embedding_length');
@@ -102,7 +103,7 @@ function estimateContextEnvelope(model,kvPerToken,budgets,ids,requested){
  }
  return {evidence:'wire-and-fp16-attention-budget-only',runtimeFitVerified:false,
    requestedContext:Number.isSafeInteger(requested)&&requested>0?requested:null,
-   amdOnlyMaxContext,dualMaxContext,bestOrder,bestPrefixLayers,
+   primaryDevice:ids[0],primaryOnlyMaxContext:amdOnlyMaxContext,...(!/^CUDA/i.test(ids[0])?{amdOnlyMaxContext}:{}),dualMaxContext,bestOrder,bestPrefixLayers,
    excludes:'backend-allocation-recurrent-state-padding-and-scratch'};
 }
 
@@ -141,11 +142,12 @@ export function planTargetGpu({devices,help,model,mode='auto',replacing=false,re
   if(!['auto','off','cuda'].includes(mode))throw new Error('Unknown target GPU mode.');
   if(bandwidthGbs!==null&&(!Array.isArray(bandwidthGbs)||bandwidthGbs.length!==2||!bandwidthGbs.every(n=>Number.isFinite(n)&&n>0)))throw new Error('Target bandwidth must be two positive finite GB/s values (AMD, CUDA).');
   const {amd,nvidia}=devices;
-  if(!amd)throw new Error('The installed llama-server does not expose RX 7800 XT.');
-  if(mode==='cuda'&&!nvidia)throw new Error('The installed llama-server does not expose RTX 3060 via CUDA.');
+  const primary=amd??(devices.explicit?nvidia:null);
+  if(!primary)throw new Error('The installed llama-server does not expose RX 7800 XT. Select a compatible device explicitly to use another GPU.');
+  if(mode==='cuda'&&(!amd||!nvidia))throw new Error('Explicit mixed mode requires AMD and RTX 3060 (or selected CUDA device).');
   for(const opt of ['--device','--split-mode','--gpu-layers'])if(!hasOption(help,opt))throw new Error(`Installed llama-server lacks ${opt}.`);
   const layers=model.m[model.arch+'.block_count'];
-  const validLayers=Number.isSafeInteger(layers)&&layers>=1&&layers<=4096;
+  const validLayers=Number.isSafeInteger(layers)&&layers>=1&&layers<Number.MAX_SAFE_INTEGER;
   const allSupported=help.split(/\r?\n/).some(line=>hasOption(line,'--gpu-layers')&&/\ball\b/.test(line)) || /--gpu-layers[^\n]*(?:\n[^\n]*){0,2}['"]all['"]/.test(help);
   if(!validLayers&&!allSupported)throw new Error('Missing valid model layer count for full GPU layer offload.');
   // A fit heuristic, never a capacity guarantee. Current free bytes include a
@@ -173,9 +175,9 @@ export function planTargetGpu({devices,help,model,mode='auto',replacing=false,re
   const largeUnknownContext=estimated===null&&ctx>32768;
   const splitSupported=hasOption(help,'--tensor-split');
   if(mode==='cuda'&&!splitSupported)throw new Error('Installed llama-server lacks --tensor-split for explicit CUDA placement.');
-  if(budget(amd)<=0||(mode==='cuda'&&budget(nvidia)<=0))throw new Error('Insufficient free GPU VRAM for required scratch reserve.');
-  const dual=mode==='cuda'||(mode==='auto'&&nvidia&&splitSupported&&budget(nvidia)>0&&(largeUnknownContext||(estimated??modelBytes)>budget(amd)*MIB));
-  let selected=dual?[amd,nvidia]:[amd], free=null, partition=null;
+  if(budget(primary)<=0||(mode==='cuda'&&budget(nvidia)<=0))throw new Error('Insufficient free GPU VRAM for required scratch reserve.');
+  const dual=mode==='cuda'||(mode==='auto'&&amd&&nvidia&&splitSupported&&budget(nvidia)>0&&(largeUnknownContext||(estimated??modelBytes)>budget(amd)*MIB));
+  let selected=dual?[amd,nvidia]:[primary], free=null, partition=null;
   if(dual&&hasOption(help,'--tensor-split')) {
     free=selected.map(budget);
     if(free.every(x=>x>0)){
@@ -200,7 +202,7 @@ export function planTargetGpu({devices,help,model,mode='auto',replacing=false,re
   if(hasOption(help,'--fit'))args.push('--fit','off');
   if(hasOption(help,'--lazy-mode'))args.push('--lazy-mode','off');
   if(hasOption(help,'--no-mmproj-auto'))args.push('--no-mmproj-auto');
-  const available=nvidia&&splitSupported&&budget(nvidia)>0?[amd,nvidia]:[amd];
+  const available=amd&&nvidia&&splitSupported&&budget(nvidia)>0?[amd,nvidia]:[primary];
   const capacityEstimate=estimateContextEnvelope(model,kvPerToken,available.map(d=>budget(d)*MIB),available.map(d=>d.id),ctx);
   return {args,devices:selected.map(d=>d.id),deviceInventory:selected.map(d=>({id:d.id,name:d.name,totalMib:d.totalMib,freeMib:d.freeMib})),
     budgetEvidence:replacing?'replacement-estimate':'current-free-memory',mode:dual?'layer':'none',partition,capacityEstimate,requestedLayers:validLayers?layers+1:null};
@@ -208,11 +210,13 @@ export function planTargetGpu({devices,help,model,mode='auto',replacing=false,re
 
 export function llamaBinaryIdentity(bin) {
   const real=realpathSync(bin),s=statSync(real,{bigint:true});
+  if(!s.isFile()||s.size<=0n)throw new Error('llama-server is not a nonempty regular executable.');
   return [real,s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs].join('|');
 }
 
 export async function discoverLlamaTarget(bin,env,signal,{explicitIds=null}={}) {
   const real=realpathSync(bin), s=statSync(real,{bigint:true});
+  if(!s.isFile()||s.size<=0n)throw new Error('llama-server is not a nonempty regular executable.');
   const identity=JSON.stringify([real,String(s.dev),String(s.ino),String(s.size),String(s.mtimeNs),String(s.ctimeNs),createHash('sha256').update(JSON.stringify(Object.entries(env).sort(([a],[b])=>a.localeCompare(b)))).digest('hex')]);
   const probe=async flag=>{
     const r=await run(real,[flag],{env,signal,timeout:6000,maxBuffer:512*1024});
@@ -230,6 +234,29 @@ export async function discoverLlamaTarget(bin,env,signal,{explicitIds=null}={}) 
   if(!prior){if(helpCache.size>=HELP_LIMIT)helpCache.delete(helpCache.keys().next().value);helpCache.set(identity,help);}
   // Device free memory is deliberately uncached.
   return {help,devices:parseLocalDevices(list,{explicitIds}),assertCurrent};
+}
+
+export function planExternalLoras(items,help){
+ if(items===undefined||items===null)return {args:[],identities:[],assertCurrent(){}};
+ if(!Array.isArray(items))throw new Error('LoRA settings must be a list.');
+ const args=[],identities=[],seen=new Set();
+ const artifact=path=>{
+   const real=realpathSync(path),s=statSync(real,{bigint:true});
+   if(!s.isFile()||s.size<=0n)throw new Error('LoRA adapter is not a nonempty regular file: '+path);
+   return [real,s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs].join('|');
+ };
+ for(const row of items){
+  const rawPath=typeof row==='string'?row:row?.path,scale=typeof row==='string'?1:row?.scale??1;
+  if(typeof rawPath!=='string'||!rawPath.trim()||!Number.isFinite(scale))throw new Error('Invalid LoRA adapter path or scale.');
+  const path=resolve(rawPath),identity=artifact(path);
+  if(seen.has(identity))throw new Error('Duplicate LoRA adapter selection.');
+  seen.add(identity);identities.push({path,scale,identity});
+  if(help===null)continue;
+  if(scale===1&&hasOption(help,'--lora'))args.push('--lora',path);
+  else if(hasOption(help,'--lora-scaled'))args.push('--lora-scaled',path,String(scale));
+  else throw new Error('Installed llama-server cannot apply the requested LoRA scale/adapter.');
+ }
+ return {args,identities,assertCurrent(){for(const row of identities)if(artifact(row.path)!==row.identity)throw new Error('LoRA adapter changed during launch preparation: '+row.path);}};
 }
 
 export function createOffloadReceipt(devices) {

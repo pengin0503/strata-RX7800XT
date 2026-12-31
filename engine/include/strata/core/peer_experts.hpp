@@ -114,6 +114,7 @@ public:
 private:
     int device_ = -1;
     bool p2p_ = false;
+    bool direct_snapshot_ = true;
     int64_t n_layers_ = 0, n_expert_ = 0;
     ExpertCache cache_;
     ExpertSource* src_ = nullptr;

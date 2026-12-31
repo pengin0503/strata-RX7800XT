@@ -498,16 +498,25 @@ def _strata_header(path: Path) -> dict:
             details = os.fstat(stream.fileno())
             if not stat.S_ISREG(details.st_mode) or details.st_size < 32:
                 raise ProfileError("STRATA file is not a nonempty regular file", 5)
-            head = stream.read(len(STRATA_MAGIC))
+            head = stream.read(16)
             if not gguf_preflight._source_current(stream,path,gguf_preflight.GGUFFile._stamp(details)):
                 raise ProfileError("STRATA file changed during header inspection",5)
     except ProfileError:
         raise
     except (OSError,ValueError):
         raise ProfileError("STRATA file is unreadable", 5) from None
-    if head != STRATA_MAGIC:
+    if head[:len(STRATA_MAGIC)] != STRATA_MAGIC or len(head)<16:
         raise ProfileError("file does not begin with a STRATA v1.1 header", 5)
-    return {"name": path.name, "path": str(path), "bytes": details.st_size, "strata_version": 1}
+    return {"name": path.name, "path": str(path), "bytes": details.st_size, "strata_version": 1, "profile": struct.unpack_from("<H",head,12)[0]}
+
+
+def _strata_role(path: Path) -> int | None:
+    """Actual container profile; absence/corruption is left for full intake
+    to report, never inferred from a marketing name."""
+    try:
+        return _strata_header(path)["profile"]
+    except (ProfileError, OSError):
+        return None
 
 
 def _list_strata(folder: Path) -> tuple[list[Path], list[str]]:
@@ -526,11 +535,13 @@ def _list_strata(folder: Path) -> tuple[list[Path], list[str]]:
                     is_file = False
                 if not is_file:
                     continue
-                if "vision" in low or "engram" in low:
-                    if "vision" in low:
+                p=Path(entry.path)
+                role=_strata_role(p)
+                if role in (2,3):
+                    if role==3:
                         visions.append(entry.name)
                     continue
-                models.append(Path(entry.path))
+                models.append(p)
     except OSError:
         raise ProfileError("cannot inspect model directory", 5) from None
     return sorted(models, key=lambda p: p.name), sorted(visions)
@@ -603,19 +614,21 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
                                      "model": _strata_build_for(fam, size, p.name) if fam else None})
         model_dir = path
     else:
-        if "vision" in path.name.lower():
-            raise ProfileError("this is a picture reader shard, not a model. Choose the model's own "
-                               ".strata or .gguf file; Strata finds the reader next to it", 5)
+        if _strata_role(path) in (2,3):
+            raise ProfileError("this header declares a picture reader or helper shard, not a model. Choose the model's own "
+                               ".strata or .gguf file", 5)
         shards = [path]
         model_dir = path.parent
         visions = [c.name for c in model_dir.iterdir()
-                   if c.is_file() and c.name.lower().endswith(".strata") and "vision" in c.name.lower()][:4]
+                   if c.is_file() and c.name.lower().endswith(".strata") and _strata_role(c)==3]
     files: list[dict] = []
     stamps={}
     for item in shards:
         try:
             before=gguf_preflight.GGUFFile._stamp(item.stat())
             info=_strata_header(item)
+            if info["profile"] in (2,3):
+                raise ProfileError("this header declares an auxiliary shard, not a model",5)
             if gguf_preflight.GGUFFile._stamp(item.stat())!=before:
                 raise ProfileError("STRATA model changed during prefix inspection",5)
             stamps[item]=before
@@ -630,6 +643,8 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
             identity = strata_manifest.inspect(shards[0])
             if gguf_preflight.GGUFFile._stamp(shards[0].stat())!=stamps[shards[0]]:
                 raise ValueError("STRATA model changed during manifest inspection")
+            if identity.get("profile") in (2,3) or identity.get("arch")=="inkling2_vision":
+                raise ValueError("this .strata manifest declares an auxiliary shard, not a model")
             family = identity["family"]
             if family is None:
                 family = "qwen"
@@ -642,7 +657,7 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
     candidate = None
     arch = None
     if family and not issues:
-        if family in ("inkling-2-mini", "hy4-flash"):
+        if family in ("inkling-2-mini", "hy4-flash") and not identity.get("guessed"):
             build = _strata_build_for(family, total_bytes, shards[0].name)
             arch = "inkling2_loop" if family == "inkling-2-mini" else "hy4flash"
             basis = "inkling2_strata" if family == "inkling-2-mini" else "hy4_strata"
@@ -665,8 +680,19 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
         names = [f"{h['family']} {h['model']} ({h['file']})" if h.get("model") else h["file"] for h in folder_holds[:8]]
         messages.append(f"The folder holds {len(folder_holds)} models: " + "; ".join(names) +
                         ". Choose the folder of the one you want, or type the path of its .strata or .gguf file.")
+    projectors=[]
     if visions and family:
-        messages.append(f"{visions[0]} is the picture reader shard for {title}; pictures will work.")
+        for name in visions:
+            try:
+                reader=strata_manifest.inspect(model_dir/name)
+                compatible=(reader.get("profile")==3 and reader.get("family")==family
+                            and not reader.get("guessed") and (reader.get("manifest_read") or reader.get("read_by_engine")))
+            except (OSError,ValueError):
+                compatible=False
+            message=(f"{name} declares a picture reader for {title}; engine compatibility is checked on load." if compatible
+                     else f"{name} declares a picture reader profile, but compatibility with {title} is unverified.")
+            projectors.append({"name":name,"status":"ok" if compatible else "unverified","pinned":False,"plain":message})
+        messages.extend(p["plain"] for p in projectors)
     return {"source": str(path), "model_dir": str(model_dir), "scope": "local_gguf_candidate", "files": files,
             "file_count": len(files), "total_bytes": total_bytes, "file_kind": "strata",
             "custom": bool(candidate and candidate.get("custom")),
@@ -677,10 +703,9 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
             "plain_issues": list(dict.fromkeys(plain_issue(i) for i in issues)),
             "observed_expert_types": [], "observed_tensor_count": 0,
             "ignored_auxiliary_files": sorted(visions),
-            "projectors": [{"name": v, "status": "ok", "pinned": True,
-                            "plain": f"{v} is the picture reader shard for {title}; pictures will work."} for v in visions] if family else [],
+            "projectors": projectors,
             "messages": messages, "already_set_up": _already_set_up(shards, candidate),
-            "reads_pictures": bool(visions) and not issues,
+            "reads_pictures": any(p["status"]=="ok" for p in projectors) and not issues,
             "folder_holds": folder_holds, "missing_shards": [],
             "file_set_status": "plausible" if not issues and candidate is not None else "invalid_or_incomplete",
             "issues": issues, "adoption_status": "requires_architecture_quantization_tokenizer_and_engine_checks",
@@ -1015,7 +1040,7 @@ def _folders_with_models(root: Path, *, require_complete: bool = False) -> list[
                     low = entry.name.lower()
                     try:
                         if ((is_primary_gguf_file(Path(entry.path)) or low.endswith((".mix", ".mix1")) or
-                             (low.endswith(".strata") and "vision" not in low and "engram" not in low))
+                             (low.endswith(".strata") and _strata_role(Path(entry.path)) not in (2,3)))
                                 and (entry.is_file() or (is_primary_gguf(low) and entry.is_symlink() and not entry.is_dir()))):
                             found.append(folder)
                             break

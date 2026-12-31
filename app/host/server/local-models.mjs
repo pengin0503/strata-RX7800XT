@@ -1,5 +1,5 @@
 /** Local GGUF, STRATA, and MIX references. Adding/removing a reference never copies or deletes the user's weights. */
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash,randomUUID } from 'node:crypto';
 import { basename, dirname, extname, isAbsolute, join,resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -79,18 +79,25 @@ function deleteGgufSet(key){
  if(entry){ggufCacheBytes-=entry.charge;ggufSetCache.delete(key);}
 }
 export function createFileReadinessProbe({stat=statSync,realpath=realpathSync}={}){
- const stats=new Map(),aliases=new Map();
+ const stats=new Map(),aliases=new Map(),namedAliases=new Map();
  const cached=(map,key,read)=>{
    if(!map.has(key)){try{map.set(key,read(key));}catch{map.set(key,null);}}
    return map.get(key);
  };
- return {stat:path=>cached(stats,path,p=>stat(p,{bigint:true})),realpath:path=>cached(aliases,path,realpath)};
+ return {stat:path=>cached(stats,path,p=>stat(p,{bigint:true})),realpath:path=>cached(aliases,path,realpath),namedAlias:(path,real)=>cached(namedAliases,path,p=>findNamedShardAlias(p,real))};
 }
 function currentGgufFile(file,probe=null) {
   try {
     const readAlias=p=>probe?probe.realpath(p):realpathSync(p);
     if(file.alias&&readAlias(file.alias)!==file.path)return false;
     if(file.aliases&&(!Array.isArray(file.aliases)||file.aliases.some(p=>readAlias(p)!==file.path)))return false;
+    const namedAlias=p=>probe?.namedAlias?probe.namedAlias(p,file.path):findNamedShardAlias(p,file.path);
+    if(file.aliasBindings&&Object.entries(file.aliasBindings).some(([p,named])=>namedAlias(p)!==named))return false;
+    // Older saved alias records kept only the final backing inode. Bind an
+    // ordinary alias to its original lexical shard whenever that name is
+    // available, rather than accepting a different split set sharing it.
+    const oldNamed=file.alias??file.path;
+    if(/-\d{5}-of-\d{5}\.gguf$/i.test(basename(oldNamed))&&file.aliases?.some(p=>!Object.hasOwn(file.aliasBindings??{},p)&&namedAlias(p)!==oldNamed))return false;
     const s=probe?probe.stat(file.path):statSync(file.path,{bigint:true});
     return !!s?.isFile() && ggufStatIdentity(s) === file.identity;
   } catch { return false; }
@@ -107,7 +114,7 @@ function copyGgufSummary(model) {
   for(const [key,v] of Object.entries(model.m))m[key]=v&&typeof v==='object'?{...v,...(Array.isArray(v.values)?{values:v.values.slice()}: {})}:v;
   const nativeRoles=new Map();
   for(const [key,v] of model.nativeRoles)nativeRoles.set(key,{type:v.type,shape:v.shape.slice()});
-  return {...model,m,nativeRoles,layerWireBytes:model.layerWireBytes.slice(),files:model.files.map(f=>({...f,...(f.aliases?{aliases:[...f.aliases]}:{})})),names:model.names.slice(),tensorTypes:model.tensorTypes.slice()};
+  return {...model,m,nativeRoles,layerWireBytes:model.layerWireBytes.slice(),files:model.files.map(f=>({...f,...(f.aliases?{aliases:[...f.aliases]}:{}),...(f.aliasBindings?{aliasBindings:{...f.aliasBindings}}:{})})),names:model.names.slice(),tensorTypes:model.tensorTypes.slice()};
 }
 function getGgufSet(key) {
   const entry = ggufSetCache.get(key);
@@ -123,7 +130,7 @@ function putGgufSet(key,model) {
   for(const [k,v] of Object.entries(model.m))rough+=128+k.length*2+
     (typeof v==='string'?v.length*2:Array.isArray(v?.values)?v.values.length*8:0);
   for(const [k,v] of model.nativeRoles)rough+=192+k.length*2+v.shape.length*8;
-  for(const f of model.files)rough+=512+2*(f.path.length+(f.alias?.length??0)+f.identity.length+(f.aliases??[]).reduce((n,p)=>n+p.length,0));
+  for(const f of model.files)rough+=512+2*(f.path.length+(f.alias?.length??0)+f.identity.length+(f.aliases??[]).reduce((n,p)=>n+p.length,0)+Object.entries(f.aliasBindings??{}).reduce((n,[p,q])=>n+p.length+q.length+64,0));
   deleteGgufSet(key);
   if (rough > MAX_GGUF_SUMMARY_BYTES) return model;
   while(ggufSetCache.size>=MAX_GGUF_SETS||ggufCacheBytes+rough>MAX_GGUF_CACHE_BYTES)
@@ -147,6 +154,20 @@ function ggufSetSelection(file) {
     firstAlias = join(requestedShardDir, `${split[1]}-00001-of-${split[3]}${split[4]}`);
   }
   return {split,firstAlias,requestedShardDir};
+}
+
+/** Preserve a shard name anywhere in a symlink chain (including aliases
+ * to Hugging Face blob-backed split snapshots). The real inode is checked
+ * again against that complete lexical set before trusting it. */
+export function findNamedShardAlias(input,real){
+ const splitName=p=>/-\d{5}-of-\d{5}\.gguf$/i.test(basename(p));
+ let current=input;const seen=new Set();
+ while(!seen.has(current)){
+  seen.add(current);
+  if(splitName(current))return current;
+  try{current=resolve(dirname(current),readlinkSync(current));}catch{break;}
+ }
+ return splitName(real)?real:null;
 }
 
 export function inspectGgufSet(file,{cache=true}={}) {
@@ -176,15 +197,13 @@ export function inspectGgufSet(file,{cache=true}={}) {
   }
   file=shardPaths[0].path;
   if(!split&&file!==firstAlias){
-    let namedTarget=file;
-    if(!/-\d{5}-of-\d{5}\.gguf$/i.test(basename(namedTarget))){
-      try{namedTarget=resolve(dirname(firstAlias),readlinkSync(firstAlias));}catch{/* ordinary alias resolution */}
-    }
-    if(/-\d{5}-of-\d{5}\.gguf$/i.test(basename(namedTarget))){
+    const namedTarget=findNamedShardAlias(firstAlias,file);
+    if(namedTarget){
       const model=inspectGgufSet(namedTarget,{cache});
       const backing=model.files.find(f=>f.path===file&&f.identity===shardPaths[0].identity);
       if(!backing||realpathSync(firstAlias)!==file)throw new Error('GGUF split alias changed during inspection; try again.');
       backing.aliases=[...new Set([...(backing.aliases??[]),firstAlias])];
+      backing.aliasBindings={...backing.aliasBindings,[firstAlias]:namedTarget};
       assertGgufSetCurrent(model);
       return cache?putGgufSet(firstAlias,model):model;
     }
@@ -276,8 +295,12 @@ export async function inspectGgufSetAsync(file,{signal}={}) {
   // stat the first lexical member; the worker validates every member and the
   // actual descriptor before reading any bytes.
   let size;
-  try{size=statSync(firstAlias).size;}catch{return inspectGgufSet(file);}
-  if(size<8*1024**2&&!split)return inspectGgufSet(file);
+  try{const stat=lstatSync(firstAlias);size=stat.size;
+    // An ordinary tiny symlink may point through a split snapshot to a
+    // metadata-only shard with several huge siblings; never scan that set
+    // synchronously on the HTTP event loop.
+    if(stat.isFile()&&size<1024**2&&!split)return inspectGgufSet(file);
+  }catch{return inspectGgufSet(file);}
   const model=await inspectInWorker(firstAlias,{signal});
   signal?.throwIfAborted();
   assertGgufSetCurrent(model);
@@ -337,7 +360,9 @@ function inspectLocalGgufModel({ file, arch, m, count, files, names, parameters,
   if(!Number.isSafeInteger(kvBytesPerToken))throw new Error('This model has an oversized KV layout.');
   const id = `local-${createHash('sha256').update(file).digest('hex').slice(0, 24)}`;
   const gb = bytes / 1024 ** 3;
-  const local = { path: file, files, architecture: arch, hasChatTemplate: !!m['tokenizer.chat_template'], contextLength: context, shards: count, metadataSignature: createHash('sha256').update(JSON.stringify(m)).digest('hex') };
+  const contextDeclared=m[arch+'.context_length']!==undefined;
+  const kvEstimateKnown=[arch+'.block_count',arch+'.embedding_length',arch+'.attention.head_count'].every(k=>m[k]!==undefined);
+  const local = { path: file, files, architecture: arch, contextDeclared,kvEstimateKnown,hasChatTemplate: !!m['tokenizer.chat_template'], contextLength: context, shards: count, metadataSignature: createHash('sha256').update(JSON.stringify(m)).digest('hex') };
   const variant = {
     id, name, family: 'Local models', quant, label: `${name} · ${quant}`,
     params: parameters >= 1e9 ? `${(parameters / 1e9).toFixed(1)}B` : `${Math.round(parameters / 1e6)}M`,
@@ -353,6 +378,8 @@ function inspectLocalGgufModel({ file, arch, m, count, files, names, parameters,
     warnings: [
       ...(hasTokenizer ? [] : ['No embedded tokenizer metadata was declared; the engine will look for a companion tokenizer if needed.']),
       ...(local.hasChatTemplate ? [] : ['No chat template was declared. Response formatting depends on the engine.']),
+      ...(!contextDeclared?['No context limit was declared; the selected engine must validate the requested context.']:[]),
+      ...(!kvEstimateKnown?['Attention geometry is incomplete; capacity is unverified.']:[]),
       ...(kvHeads.some(h=>h===0)?['KV estimate covers attention layers only; recurrent state and other runtime memory are not measured.']:[]),
       'Memory is estimated from metadata; engine support and actual allocation are checked when loading.',
     ],
@@ -378,31 +405,32 @@ function inspectOpaqueFile(file,minBytes,ext,magic=null){
    if(!exact.isFile())throw new Error(`Select the model’s ${ext} file, rather than its folder.`);
    if(exact.size<BigInt(minBytes))throw new Error(`This ${ext} file is empty or cut short.`);
    if(exact.size>BigInt(Number.MAX_SAFE_INTEGER))throw new Error(`This ${ext} file is too large to inspect.`);
-   if(magic){
-     const head=Buffer.allocUnsafe(magic.length);
+   const head=Buffer.allocUnsafe(16);
+   {
      let got=0;
      while(got<head.length){
        const n=readSync(fd,head,got,head.length-got,got);
-       if(n<=0)throw new Error('This file has a truncated STRATA header.');
+       if(n<=0)throw new Error('This file has a truncated '+ext+' header.');
        got+=n;
      }
-     if(!head.equals(magic))throw new Error('This file does not begin with a STRATA header. Choose a complete .strata model file.');
+     if(magic&&!head.subarray(0,magic.length).equals(magic))throw new Error('This file does not begin with a STRATA header. Choose a complete .strata model file.');
    }
    if(ggufStatIdentity(fstatSync(fd,{bigint:true}))!==identity||ggufStatIdentity(statSync(file,{bigint:true}))!==identity)
      throw new Error('The model changed during header inspection.');
    const ms=ns=>Number(ns/1000000n)+Number(ns%1000000n)/1000000;
-   return {size:Number(exact.size),mtimeMs:ms(exact.mtimeNs),ctimeMs:ms(exact.ctimeNs),identity};
+   return {size:Number(exact.size),mtimeMs:ms(exact.mtimeNs),ctimeMs:ms(exact.ctimeNs),identity,head};
  }finally{closeSync(fd);}
 }
 
 /** A local .strata file: only its 8-byte magic and its size are read (no tensor parse; Strata's engine reads the manifest when it loads). */
 function inspectStrataFile(file) {
-  if (/vision|engram/i.test(basename(file))) throw new Error('This is a picture reader or helper shard, not a model. Choose the model’s own .strata file; Strata finds helper files next to it.');
   const stat=inspectOpaqueFile(file,STRATA_MIN_BYTES,'.strata',STRATA_MAGIC);
+  const profile=stat.head.readUInt16LE(12);
+  if(profile===2||profile===3)throw new Error('This header declares a picture reader or helper shard, not a model. Select the main model file.');
   const name = cleanLabel(basename(file).replace(/\.strata$/i, '')) || 'Local model';
   const id = `local-${createHash('sha256').update(file).digest('hex').slice(0, 24)}`;
   const gb = stat.size / 1024 ** 3;
-  const local = { path: file, files: [{ path: file, bytes: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, identity:stat.identity }], architecture: 'strata', hasChatTemplate: false, contextLength: 32768, shards: 1, metadataSignature: createHash('sha256').update(`${stat.size}:${basename(file)}`).digest('hex') };
+  const local = { path: file, files: [{ path: file, bytes: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, identity:stat.identity }], architecture: 'strata', containerProfile:profile, contextDeclared:false,kvEstimateKnown:false, hasChatTemplate: false, contextLength: 32768, shards: 1, metadataSignature: createHash('sha256').update(`${stat.size}:${basename(file)}`).digest('hex') };
   const variant = {
     id, name, family: 'Local models', quant: 'STRATA', label: `${name} · STRATA`, params: '',
     blurb: 'Local model file. Engine compatibility is checked when loading.', role: 'option', tier: 'local',
@@ -415,12 +443,14 @@ function inspectStrataFile(file) {
 
 /** A local .mix file: verified as a readable non-empty file (no tensor parse; Strata's mix engine reads its manifest when it loads). */
 function inspectMixFile(file) {
-  if (/vision|engram/i.test(basename(file))) throw new Error('This is a picture reader or helper shard, not a model. Choose the model’s own .mix file; Strata finds helper files next to it.');
   const stat=inspectOpaqueFile(file,MIX_MIN_BYTES,'.mix');
+  const mix1=stat.head.subarray(0,4).toString('ascii')==='MIX1';
+  const version=mix1?stat.head.readUInt32LE(4):null;
+  if(mix1&&version===1&&(stat.size<248||stat.head.readBigUInt64LE(8)!==BigInt(stat.size)))throw new Error('MIX1 v1 header declares an invalid file extent.');
   const name = cleanLabel(basename(file).replace(/\.mix1?$/i, '')) || 'Local model';
   const id = `local-${createHash('sha256').update(file).digest('hex').slice(0, 24)}`;
   const gb = stat.size / 1024 ** 3;
-  const local = { path: file, files: [{ path: file, bytes: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, identity:stat.identity }], architecture: 'mix', hasChatTemplate: false, contextLength: 32768, shards: 1, metadataSignature: createHash('sha256').update(`${stat.size}:${basename(file)}`).digest('hex') };
+  const local = { path: file, files: [{ path: file, bytes: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, identity:stat.identity }], architecture: 'mix', containerVersion:version, contextDeclared:false,kvEstimateKnown:false, hasChatTemplate: false, contextLength: 32768, shards: 1, metadataSignature: createHash('sha256').update(`${stat.size}:${basename(file)}`).digest('hex') };
   const variant = {
     id, name, family: 'Local models', quant: 'MIX', label: `${name} · MIX`, params: '',
     blurb: 'Local model file. Engine compatibility is checked when loading.', role: 'option', tier: 'local',
@@ -443,9 +473,10 @@ export function createLocalModels(dataDir) {
     try{const s=statSync(file,{bigint:true});return ggufStatIdentity(s);}
     catch(e){if(e.code==='ENOENT')return null;throw e;}
   };
+  const validBindings=f=>f.aliasBindings===undefined||!!f.aliasBindings&&typeof f.aliasBindings==='object'&&!Array.isArray(f.aliasBindings)&&Object.entries(f.aliasBindings).every(([a,b])=>isSafeAbsolutePath(a)&&isSafeAbsolutePath(b));
   const validRecord=v=>typeof v?.id==='string'&&v.id.startsWith('local-')&&isSafeAbsolutePath(v.local?.path)&&
     Array.isArray(v.local?.files)&&v.local.files.length>0&&v.local.files.every(f=>isSafeAbsolutePath(f?.path)&&
-      (f.alias===undefined||isSafeAbsolutePath(f.alias))&&(f.aliases===undefined||(Array.isArray(f.aliases)&&f.aliases.every(isSafeAbsolutePath))));
+      (f.alias===undefined||isSafeAbsolutePath(f.alias))&&(f.aliases===undefined||(Array.isArray(f.aliases)&&f.aliases.every(isSafeAbsolutePath)))&&validBindings(f));
   function refresh(){
     try{
       const now=fileStamp();
@@ -460,7 +491,7 @@ export function createLocalModels(dataDir) {
         const saved=JSON.parse(readFileSync(fd,'utf8'));
         if(!saved||typeof saved!=='object'||!Array.isArray(saved.models))throw new Error('Local model references file is invalid.');
         if(fileStamp()!==now||ggufStatIdentity(fstatSync(fd,{bigint:true}))!==now)throw new Error('Local model references changed during inspection.');
-        records=saved.models.filter(validRecord);
+        records=saved.models.filter(validRecord).map(v=>['strata','mix'].includes(v.local.architecture)&&v.local.contextDeclared===undefined?{...v,local:{...v.local,contextDeclared:false,kvEstimateKnown:false}}:v);
         stamp=now;loadError=null;failedStamp=undefined;revision++;
       }finally{if(fd!==undefined)closeSync(fd);}
     }catch(e){loadError=e;}
@@ -478,10 +509,11 @@ export function createLocalModels(dataDir) {
   refresh();
   const ready = (v,probe=null) => Array.isArray(v?.local?.files) && v.local.files.length > 0 && v.local.files.every(f => {
       try {
-        if (!isSafeAbsolutePath(f?.path)||(f.alias!==undefined&&!isSafeAbsolutePath(f.alias))||(f.aliases!==undefined&&(!Array.isArray(f.aliases)||!f.aliases.every(isSafeAbsolutePath)))) return false;
+        if (!isSafeAbsolutePath(f?.path)||(f.alias!==undefined&&!isSafeAbsolutePath(f.alias))||(f.aliases!==undefined&&(!Array.isArray(f.aliases)||!f.aliases.every(isSafeAbsolutePath)))||!validBindings(f)) return false;
         if (typeof f.identity==='string') return currentGgufFile(f,probe);
         if(f.alias&&realpathSync(f.alias)!==f.path)return false;
         if(f.aliases?.some(p=>realpathSync(p)!==f.path))return false;
+        if(f.aliasBindings&&Object.entries(f.aliasBindings).some(([p,named])=>findNamedShardAlias(p,f.path)!==named))return false;
         const s = statSync(f.path);
         return s.isFile() && s.size === f.bytes && s.mtimeMs === f.mtimeMs && s.ctimeMs === f.ctimeMs;
       } catch {

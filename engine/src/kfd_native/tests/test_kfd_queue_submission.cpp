@@ -42,6 +42,21 @@ int main() {
     check(sr.submit_dwords(sdma.data(),12)&&wptr==288&&db==288&&sr.put_dw==72,
           "SDMA wrap and byte doorbell accounting");
 
+    {
+        // Native bulk write must produce identical circular packet bytes
+        // and byte-oriented doorbell at every aligned ring cursor.
+        std::array<uint32_t,64> a{},b{},packet{};
+        for(unsigned i=0;i<64;++i)packet[i]=i*123u+7u;
+        for(uint32_t off=0;off<64;++off)for(uint32_t n=1;n<=63;++n){
+            a.fill(0xdeadbeef);b=a;
+            volatile uint64_t ap=4ull*off,bp=ap,ad=ap,bd=ap,read=ap;
+            SdmaRing x{a.data(),63,&ap,&ad,off,&read},y{b.data(),63,&bp,&bd,off,&read};
+            y.bulk_copy=true;
+            check(x.submit_dwords(packet.data(),n)&&y.submit_dwords(packet.data(),n)&&
+                  a==b&&ap==bp&&ad==bd&&x.put_dw==y.put_dw,"bulk SDMA ring parity");
+        }
+    }
+
     std::array<uint8_t,16> host{},data{};
     data.fill(7);
     volatile uint32_t fence=0;
@@ -66,5 +81,9 @@ int main() {
           "failed copy-back enqueue cannot consume a sequence");
     fail=false;
     check(staging.copy_back(0x10000,0x20000,4)&&fence==2,"copy back retries after enqueue rejection");
+    const auto completed=stats.snapshot();
+    check(completed.bytes_copied==8&&completed.copy_packets==1&&completed.chunks_submitted==1&&
+          completed.copyback_bytes_completed==4&&completed.copyback_packets_completed==1,
+          "separate completed repack DMA and staged H2D telemetry");
     return errors?1:0;
 }

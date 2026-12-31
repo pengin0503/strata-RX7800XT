@@ -14,6 +14,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <random>
+#include <chrono>
 
 namespace {
 
@@ -245,6 +247,54 @@ bool test_access_bitset_dedup_and_boundaries() {
     return true;
 }
 
+bool test_sparse_word_transition() {
+    using namespace strata::core::vmm_detail;
+    AccessBitset bits;bits.reset(8195);
+    std::vector<uint8_t> plain(8195,0);
+    std::mt19937 rng(0xA18);
+    for(int trial=0;trial<2000;++trial){
+        int a=int(rng()%8195),b=std::min(8195,a+int(rng()%200));
+        bool set=(rng()%2)==0;
+        if(set)bits.set_range(a,b);else bits.clear_range(a,b);
+        std::fill(plain.begin()+a,plain.begin()+b,set);
+        int lo=int(rng()%8195),hi=std::min(8195,lo+int(rng()%8195));
+        std::vector<std::pair<int64_t,int64_t>> expected,actual;
+        for(int i=lo;i<hi;){
+            if(plain[i]){++i;continue;}
+            int end=i+1;while(end<hi&&!plain[end])++end;
+            expected.push_back({i,end});i=end;
+        }
+        if(!expect(bits.for_each_unset_run(lo,hi,[&](int64_t x,int64_t y){actual.push_back({x,y});return true;})
+                   &&expected==actual,"sparse/partial word runs exact"))return false;
+    }
+    bits.set_range(0,8195);
+    std::vector<uint64_t> oldwords((8195+63)/64,UINT64_MAX);
+    for(int i=47;i<8195;i+=113){bits.clear_bit(i);oldwords[i/64]&=~(uint64_t(1)<<(i%64));}
+    uint64_t old_sum=0,new_sum=0;
+    const auto t0=std::chrono::steady_clock::now();
+    for(int rep=0;rep<20000;++rep){
+        int64_t run=-1;
+        for(int i=0;i<8195;){
+            if((i&63)==0 && 8195-i>=64){
+                const auto w=oldwords[i/64];
+                if(w==UINT64_MAX){if(run>=0){old_sum+=uint64_t(run+i);run=-1;}i+=64;continue;}
+                if(w==0){if(run<0)run=i;i+=64;continue;}
+            }
+            if(!bits.test(i)){if(run<0)run=i;}
+            else if(run>=0){old_sum+=uint64_t(run+i);run=-1;}
+            ++i;
+        }
+        if(run>=0)old_sum+=uint64_t(run+8195);
+    }
+    const auto t1=std::chrono::steady_clock::now();
+    for(int rep=0;rep<20000;++rep)bits.for_each_unset_run(0,8195,[&](int64_t a,int64_t b){new_sum+=uint64_t(a+b);return true;});
+    const auto t2=std::chrono::steady_clock::now();
+    if(!expect(old_sum==new_sum,"sparse word-transition checksum exact"))return false;
+    std::printf("VMM sparse receipt scan 8195 chunks x20K %.3f -> %.3f ms\n",
+        std::chrono::duration<double,std::milli>(t1-t0).count(),std::chrono::duration<double,std::milli>(t2-t1).count());
+    return true;
+}
+
 bool read_file_text(const char* path, std::string& out) {
     std::ifstream in(path);
     if (!in.is_open()) return false;
@@ -302,6 +352,7 @@ int main() {
     if (!test_granularity_and_chunk_alignment()) return 1;
     if (!test_clamp_and_coalesced_runs()) return 1;
     if (!test_access_bitset_dedup_and_boundaries()) return 1;
+    if (!test_sparse_word_transition()) return 1;
     if (!test_static_hygiene()) return 1;
     std::printf("rx7800xt_vmm_opt_test PASS (%d checks)\n", g_checks);
     return 0;

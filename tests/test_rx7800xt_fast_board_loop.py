@@ -50,6 +50,41 @@ def _idle_gpu() -> fbl.GpuSnapshot:
 
 
 class TestFastBoardLoop(unittest.TestCase):
+    def test_native_prompt_receipt_long_exact_without_token_list_copies(self):
+        import tracemalloc
+        ids=list(range(100000))
+        stdout="noise\nprompt : " + " ".join(map(str,ids)) + "\noutput : 1\n"
+        r=fbl.RunExecutionResult("s","A",0,1,0,12,1,stdout=stdout,tokens=[1],tokens_generated=1)
+        tracemalloc.start()
+        self.assertIsNone(fbl._native_timing_evidence(r,ids,1))
+        peak=tracemalloc.get_traced_memory()[1];tracemalloc.stop()
+        self.assertLess(peak,500000)
+        r.stdout=stdout+"prompt : 0\n"
+        self.assertEqual(fbl._native_timing_evidence(r,ids,1),"missing_or_different_prompt_receipt")
+        r.stdout="prompt : 00 1\n"
+        self.assertEqual(fbl._native_timing_evidence(r,[0,1],1),"missing_or_different_prompt_receipt")
+        r.stdout="noise\rprompt : 0 1\routput : 1"
+        self.assertIsNone(fbl._native_timing_evidence(r,[0,1],1))
+
+    def test_dirty_timestamp_nul_paths_and_rename(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            def git(*parts): return subprocess.check_output(["git","-C",str(root),*parts],stderr=subprocess.DEVNULL)
+            git("init"); (root/"old").write_text("x");git("add","old");git("-c","user.name=test","-c","user.email=test@example.invalid","commit","-m","base")
+            file=root/"日本語 -> 名前\n.cpp";git("mv","old",file.name)
+            mt=time.time()-10;os.utime(file,(mt,mt))
+            self.assertAlmostEqual(fbl._newest_dirty_git_mtime(root,time.time()),mt,places=3)
+            nested=root/"new folder";nested.mkdir();other=nested/"untracked.cpp";other.write_text("x")
+            self.assertAlmostEqual(fbl._newest_dirty_git_mtime(root,time.time()),other.stat().st_mtime,places=3)
+
+    def test_unknown_or_regressing_swap_counters_are_not_zero_swap(self):
+        r=fbl.RunExecutionResult("s","A",0,1,0,12,1,swap_pre=fbl.SwapSnapshot(pswpin=4,pswpout=9),swap_post=fbl.SwapSnapshot(pswpin=1,pswpout=9))
+        self.assertEqual(fbl.evaluate_early_stop(r),"swap_evidence_unavailable_or_reset")
+        r.swap_post=fbl.SwapSnapshot(pswpin=4,pswpout=9,observed=False)
+        self.assertEqual(fbl.evaluate_early_stop(r),"swap_evidence_unavailable_or_reset")
+        self.assertIsNone(fbl.evaluate_early_stop(r,allow_swap_for_debug=True))
+
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="fbl_test_")
         self.tmp_dir = Path(self._tmp.name)

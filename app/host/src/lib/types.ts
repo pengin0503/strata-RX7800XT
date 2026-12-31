@@ -96,7 +96,7 @@ export type VariantState =
   | 'error';
 
 export interface ModelVariant {
-  local?: { path: string; files: { path: string; bytes: number; mtimeMs: number; ctimeMs: number }[]; architecture: string; contextLength: number; hasChatTemplate: boolean; shards: number; metadataSignature: string };
+  local?: { path: string; files: { path: string; bytes: number; mtimeMs: number; ctimeMs: number }[]; architecture: string; contextLength: number; contextDeclared?: boolean; kvEstimateKnown?:boolean; hasChatTemplate: boolean; shards: number; metadataSignature: string };
   source?: { repo: string; file: string; bytes?: number };
   downloadUrl?: string;
   kvKbPerToken?: number;

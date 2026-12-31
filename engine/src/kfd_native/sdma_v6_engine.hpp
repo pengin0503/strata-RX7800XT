@@ -139,7 +139,8 @@ struct LinearCopyRuns {
     constexpr void add(CommandWriter& w,uint64_t s,uint64_t d,uint32_t n) noexcept {
         if(!CommandWriter::valid_bytes(s,n)||!CommandWriter::valid_bytes(d,n)){w.reject();return;}
         if(bytes && n <= (1u<<30)-bytes && s>=src && d>=dst &&
-            s-src==bytes && d-dst==bytes){bytes+=n;return;}
+            s-src==bytes && d-dst==bytes &&
+            (src<=dst?dst-src:src-dst)>=uint64_t(bytes)+n){bytes+=n;return;}
         flush(w);
         src=s;dst=d;bytes=n;
     }

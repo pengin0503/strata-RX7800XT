@@ -6,6 +6,7 @@
 // R51 Stream 3: replace RDNA3 P0 nontemporal loads with MALL-preserving cached loads, alignas(16) LDS,
 // and skip zero-length / redundant self-copy KV page writes cleanly.
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/kv_stream_geometry.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -137,33 +138,40 @@ struct Runs {
 };
 
 Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
-    const int rows = (int) (s.n_head_kv * s.page_size);
+    const auto geom = kv_page_runs(fmt, s.n_head_kv, s.page_size, s.head_dim);
+    if (!geom.n) {
+        std::fprintf(stderr, "kv_stream: unsupported wire geometry or overflowing plane size\n");
+        std::exit(1);
+    }
     Runs r{};
     if (fmt == kKvHybrid) {   // K8V4: int8 K codes, their scales, rotated q4_0 V
-        const int codes = rows * (int) s.head_dim, scales = rows * (int) (s.head_dim / KV_Q8_GROUP) * 2;
-        const int v = rows * (int) kv_q4_bytes_per_head((int) s.head_dim);
+        const int codes = geom.len[0], scales = geom.len[1], v = geom.len[2];
         r.src[0] = (const uint8_t*) host.k_q;     r.dst[0] = (uint8_t*) slots.k_q;     r.len[0] = codes;
         r.src[1] = (const uint8_t*) host.k_scale; r.dst[1] = (uint8_t*) slots.k_scale; r.len[1] = scales;
         r.src[2] = (const uint8_t*) host.v_q4;    r.dst[2] = (uint8_t*) slots.v_q4;    r.len[2] = v;
         r.n = 3;
     } else if (fmt == kKvQ4) {
-        const int bytes = rows * (int) kv_q4_bytes_per_head((int) s.head_dim);
+        const int bytes = geom.len[0];
         r.src[0] = (const uint8_t*) host.k_q4; r.dst[0] = (uint8_t*) slots.k_q4; r.len[0] = bytes;
         r.src[1] = (const uint8_t*) host.v_q4; r.dst[1] = (uint8_t*) slots.v_q4; r.len[1] = bytes;
         r.n = 2;
     } else if (fmt == kKvInt8) {
         r.cold = host.cold;
-        const int codes = rows * (int) s.head_dim, scales = rows * (int) (s.head_dim / KV_Q8_GROUP) * 2;
+        const int codes = geom.len[0], scales = geom.len[2];
         r.src[0] = (const uint8_t*) host.k_q;     r.dst[0] = (uint8_t*) slots.k_q;     r.len[0] = codes;
         r.src[1] = (const uint8_t*) host.v_q;     r.dst[1] = (uint8_t*) slots.v_q;     r.len[1] = codes;
         r.src[2] = (const uint8_t*) host.k_scale; r.dst[2] = (uint8_t*) slots.k_scale; r.len[2] = scales;
         r.src[3] = (const uint8_t*) host.v_scale; r.dst[3] = (uint8_t*) slots.v_scale; r.len[3] = scales;
         r.n = 4;
     } else {
-        const int bytes = rows * (int) s.head_dim * 2;
+        const int bytes = geom.len[0];
         r.src[0] = (const uint8_t*) host.k_pool; r.dst[0] = (uint8_t*) slots.k_pool; r.len[0] = bytes;
         r.src[1] = (const uint8_t*) host.v_pool; r.dst[1] = (uint8_t*) slots.v_pool; r.len[1] = bytes;
         r.n = 2;
+    }
+    if (host.cold.active() && (fmt != kKvInt8 || (host.cold.begin % r.len[0]) || (host.cold.end % r.len[0]))) {
+        std::fprintf(stderr, "kv_stream: packed cold interval is incompatible with page wire geometry\n");
+        std::exit(1);
     }
     return r;
 }
@@ -209,10 +217,10 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         if constexpr (Hot) {
             // Per sequence, not global across groups. Read live positions on replay, never latch a high
             // water mark: rejected speculation and prefix reuse can shorten the next window.
-            const int cells = steps[q * kStepCount + kStepNKv];
+            const int cells = steps[int64_t(q) * kStepCount + kStepNKv];
             if (cells > live) live = cells;
         }
-        const int raw_width = steps[q * kStepCount + kStepWidth];
+        const int raw_width = steps[int64_t(q) * kStepCount + kStepWidth];
         const int width = raw_width < 0 ? 0 : (raw_width > cap ? cap : raw_width);
         const int32_t* qi = ids + (long long) q * cap;
         if constexpr (StrictQsaPages) {
@@ -233,7 +241,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
                     }
                 }
             };
-            const int dense = qsa_dense_page_count(width, steps[q * kStepCount + kStepNKv]);
+            const int dense = qsa_dense_page_count(width, steps[int64_t(q) * kStepCount + kStepNKv]);
             if (dense) {
                 for (int b = threadIdx.x; b < dense; b += RT) visit_page(b);
             } else {
@@ -289,19 +297,21 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     KvHotWindow window{};
     if constexpr (Hot) window = kv_hot_window(m.hot, live, page_size);
     int got = 0;
-    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
-        const int j = SwiftClock ? kv_clock_advance(hand, (int) threadIdx.x, n)
-                                 : (int) (((long long) hand + threadIdx.x) % n);
-        const bool mine = m.slot_stamp[j] == epoch;
-        const int block = m.slot_block[j];
-        bool cand = !mine && (block < 0 || m.slot_ref[j] == 0);
+    const int sweep = kv_sweep_width(n, RT);
+    for (int64_t scanned = 0; got < need && scanned < int64_t(3) * n; scanned += sweep) {
+        const bool active = int(threadIdx.x) < sweep;
+        const int j = active ? (SwiftClock ? kv_clock_advance(hand, (int) threadIdx.x, n)
+                                 : (int) (((long long) hand + threadIdx.x) % n)) : 0;
+        const bool mine = active && m.slot_stamp[j] == epoch;
+        const int block = active ? m.slot_block[j] : -1;
+        bool cand = active && !mine && (block < 0 || m.slot_ref[j] == 0);
         // Protected slots still age below. Never skip a current hit, evict a token, or consume a
         // slot just to warm it. The third pass can take any unselected slot even under full pressure.
-        if constexpr (Hot) cand = cand && !window.protect(block, scanned + (int) threadIdx.x, n);
+        if constexpr (Hot) cand = cand && !window.protect(block, (int) min(scanned + int64_t(threadIdx.x), int64_t(INT32_MAX)), n);
         int total = 0;
         const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
         const int want = need - got;
-        if (threadIdx.x == 0) s_cut = RT;
+        if (threadIdx.x == 0) s_cut = sweep;
         kv_stream_lds_barrier();
         if (cand && rank == want - 1) s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
         kv_stream_lds_barrier();
@@ -309,7 +319,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         if (cand && rank < want) {
             m.miss_slot[got + rank] = j;
             m.slot_stamp[j] = epoch;   // taken: a sweep that wraps around must not take it twice
-        } else if ((int) threadIdx.x < cut && !mine) {
+        } else if (active && (int) threadIdx.x < cut && !mine) {
             m.slot_ref[j] = 0;
         }
         got += total < want ? total : want;
@@ -473,6 +483,11 @@ __global__ void STRATA_KVS_LB(128, 4) stage_cold_kernel(Runs r, int64_t n_blocks
     for (int64_t b = blockIdx.x; b < n_blocks; b += gridDim.x) copy_page(r, b, b);
 }
 
+__global__ void STRATA_KVS_LB(128, 4) ring_cold_kernel(Runs r, int64_t first, int64_t last, int64_t slots) {
+    for (int64_t b = first + blockIdx.x; b < last; b += gridDim.x)
+        copy_page(r, b, b % slots);
+}
+
 // One block-row per distinct streamed slot (blockIdx.y = g): copies that slot's missed blocks from host into VRAM.
 __global__ void STRATA_KVS_LB(128, 4) copy_groups_kernel(KvCopyGroups cg) {
     const unsigned g = blockIdx.y;
@@ -540,7 +555,7 @@ __global__ void STRATA_KVS_LB(256, 4) identity_table_kernel(int32_t* table, int6
 
 void validate_map_ptrs(const KvStreamMap& m, const char* what) {
     if (!m.page_table || !m.slot_block || !m.slot_stamp || !m.slot_ref || !m.ctl || !m.miss_block || !m.miss_slot ||
-        m.n_blocks <= 0 || m.n_slots <= 0) {
+        m.n_blocks <= 0 || m.n_slots <= 0 || m.n_blocks > INT32_MAX || m.n_slots > INT32_MAX) {
         std::fprintf(stderr, "kv_stream: %s: invalid KvStreamMap (n_blocks=%lld, n_slots=%lld)\n", what,
                      (long long) m.n_blocks, (long long) m.n_slots);
         std::exit(1);
@@ -550,13 +565,7 @@ void validate_map_ptrs(const KvStreamMap& m, const char* what) {
 }  // namespace
 
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
-    const uint64_t rows = (uint64_t) (s.n_head_kv * s.page_size);
-    if (fmt == kKvHybrid)
-        return rows * (uint64_t) s.head_dim + rows * (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 +
-               rows * kv_q4_bytes_per_head((int) s.head_dim);
-    if (fmt == kKvQ4) return rows * kv_q4_bytes_per_head((int) s.head_dim) * 2;
-    return fmt == kKvInt8 ? rows * (uint64_t) s.head_dim * 2 + rows * (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 * 2
-                : rows * (uint64_t) s.head_dim * 2 * 2;
+    return kv_page_runs(fmt, s.n_head_kv, s.page_size, s.head_dim).bytes();
 }
 
 void kv_stream_reset(const KvStreamMap& m, void* stream) {
@@ -593,22 +602,13 @@ bool kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                        void* stream, bool strict_qsa_pages) {
     if (n_q <= 0) return false;
     validate_map_ptrs(m, "resolve");
-    if (s.n_head_kv <= 0 || s.page_size <= 0 || s.head_dim <= 0 || (s.head_dim % KV_Q8_GROUP) != 0 || cap <= 0) {
-        std::fprintf(stderr, "kv_stream: resolve: invalid shapes/cap\n");
+    if (!ids || !steps || cap <= 0 || cap > INT32_MAX || n_q > INT32_MAX / cap ||
+        s.page_size > INT32_MAX || !kv_page_runs(fmt, s.n_head_kv, s.page_size, s.head_dim).n) {
+        std::fprintf(stderr, "kv_stream: resolve: invalid shapes/cap or counter range\n");
         std::exit(1);
     }
-    if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
-        std::fprintf(stderr, "kv_stream: a block's scale run must be a multiple of 16 bytes\n");
-        std::exit(1);
-    }
-    // one sweep step looks at RT consecutive slots `(hand + thread) % n_slots`; with fewer slots than RT two
-    // threads see the same slot and may both take it for two different misses.  The engine never streams with fewer
-    // than qsa_kv_resident_min() / page_size = 5,120 slots, so this is a guard, not a limit.
-    if (m.n_slots < RT) {
-        std::fprintf(stderr, "kv_stream: %lld slots is fewer than the resolve block (%d): the clock sweep would take a "
-                             "slot twice\n", (long long) m.n_slots, RT);
-        std::exit(1);
-    }
+    const Runs runs = runs_of(slots, host, fmt, s);
+    // Sub-RT pools are supported by an active-lane clock sweep.
     bool swift_clock = false;
     const bool hot = fmt == kKvInt8 && m.hot.enabled();
 #if defined(STRATA_USE_HIP) && defined(__linux__)
@@ -636,9 +636,9 @@ bool kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
         resolve_kernel<false><<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
 #if defined(__HIP_PLATFORM_AMD__)
-    copy_kernel<<<kRx7800XtCopyBlocks, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+    copy_kernel<<<kRx7800XtCopyBlocks, 128, 0, (cudaStream_t) stream>>>(m, runs);
 #else
-    copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+    copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs);
 #endif
     check("copy");
 #if defined(STRATA_USE_HIP) && defined(__linux__)
@@ -654,12 +654,8 @@ bool kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
         std::fprintf(stderr, "kv_stream_resolve_groups: ng %d exceeds %d\n", g.ng, kKvResolveMaxGroups);
         std::exit(1);
     }
-    if (s.n_head_kv <= 0 || s.page_size <= 0 || s.head_dim <= 0 || (s.head_dim % KV_Q8_GROUP) != 0 || cap <= 0) {
+    if (!ids || !steps || cap <= 0 || cap > INT32_MAX || s.page_size <= 0 || s.page_size > INT32_MAX) {
         std::fprintf(stderr, "kv_stream_resolve_groups: invalid shapes/cap\n");
-        std::exit(1);
-    }
-    if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
-        std::fprintf(stderr, "kv_stream_resolve_groups: a block's scale run must be a multiple of 16 bytes\n");
         std::exit(1);
     }
     KvResolveMapGroups mg{};
@@ -672,7 +668,10 @@ bool kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
     bool swift_clock = false;
 #endif
     for (int i = 0; i < g.ng; ++i) {
-        if (g.ntok[i] < 1 || g.map[i].n_slots < RT || !g.map[i].page_table || !g.map[i].ctl ||
+        if (g.ntok[i] < 1 || g.first[i] < 0 || g.ntok[i] > INT32_MAX / cap ||
+            g.map[i].n_slots <= 0 || g.map[i].n_slots > INT32_MAX || g.map[i].n_blocks > INT32_MAX ||
+            !kv_page_runs(g.fmt[i], s.n_head_kv, s.page_size, s.head_dim).n ||
+            !g.map[i].page_table || !g.map[i].ctl ||
             !g.map[i].slot_block || !g.map[i].slot_stamp || !g.map[i].slot_ref ||
             !g.map[i].miss_block || !g.map[i].miss_slot || g.map[i].n_blocks <= 0) {
             std::fprintf(stderr, "kv_stream_resolve_groups: invalid group %d (ntok=%d, n_slots=%lld)\n", i, g.ntok[i],
@@ -728,7 +727,7 @@ bool kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {
     if (n_blocks <= 0) return;
-    if (page_table == nullptr || n_slots <= 0) {
+    if (page_table == nullptr || n_slots <= 0 || n_slots > INT32_MAX || n_blocks > INT32_MAX) {
         std::fprintf(stderr, "kv_stream: kv_ring_table invalid args (n_blocks=%lld, n_slots=%lld)\n",
                      (long long) n_blocks, (long long) n_slots);
         std::exit(1);
@@ -750,6 +749,18 @@ bool kv_identity_table(int32_t* page_table, int64_t n_blocks, void* stream) {
 }
 #endif
 
+static void validate_copy_spans(const Runs& r, int64_t src_end, int64_t dst_end, const char* label) {
+    for (int a = 0; a < r.n; ++a) {
+        if (!r.src[a] || !r.dst[a]) continue;
+        if (!kv_run_span(src_end, r.len[a]) || !kv_run_span(dst_end, r.len[a]) ||
+            uint64_t(src_end) * r.len[a] > UINTPTR_MAX - reinterpret_cast<uintptr_t>(r.src[a]) ||
+            uint64_t(dst_end) * r.len[a] > UINTPTR_MAX - reinterpret_cast<uintptr_t>(r.dst[a])) {
+            std::fprintf(stderr, "kv_stream: %s: invalid or overflowing transfer span\n", label);
+            std::exit(1);
+        }
+    }
+}
+
 void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
                      int64_t n_slots, const QsaShapes& s, void* stream) {
     if (b1 <= b0) return;
@@ -760,13 +771,16 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
     }
     const cudaStream_t cs = (cudaStream_t) stream;
     guard_not_capturing(cs, "kv_ring_restore");
-    if (host.cold.active()) {
-        std::fprintf(stderr, "kv_stream: kv_ring_restore does not support packed cold host pools\n");
-        std::exit(1);
-    }
     // Ring invariant: only the newest `n_slots` blocks can be resident simultaneously; avoid redundant H2D overwrites.
     const int64_t start_b = (b1 - b0 > n_slots) ? (b1 - n_slots) : b0;
     const Runs r = runs_of(slots, host, fmt, s);
+    validate_copy_spans(r, b1, n_slots, "ring restore");
+    if (r.cold.active()) {
+        ring_cold_kernel<<<(unsigned) std::min<int64_t>(b1 - start_b, 1024), 128, 0, cs>>>(
+            r, start_b, b1, n_slots);
+        check("ring restore cold");
+        return;
+    }
     for (int64_t b = start_b; b < b1;) {
         const int64_t sl = b % n_slots;
         const int64_t run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
@@ -788,6 +802,7 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
     const cudaStream_t cs = (cudaStream_t) stream;
     guard_not_capturing(cs, "kv_stage_from_host");
     const Runs r = runs_of(stage, host, fmt, s);
+    validate_copy_spans(r, n_blocks, n_blocks, "stage");
     if (r.cold.active()) {
         stage_cold_kernel<<<(unsigned) std::min<int64_t>(n_blocks, 1024), 128, 0, cs>>>(r, n_blocks);
         check("stage cold");
@@ -815,6 +830,7 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
         std::exit(1);
     }
     const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
+    validate_copy_spans(r, b1, b1, "unstage");
     for (int a = 0; a < r.n; ++a) {
         if (r.src[a] == nullptr || r.dst[a] == nullptr || r.len[a] <= 0 || r.dst[a] == r.src[a]) continue;
         const size_t len64 = (size_t) r.len[a];

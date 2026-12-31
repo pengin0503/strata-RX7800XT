@@ -46,14 +46,17 @@ function dispatch(){
    dispatch();return;
  }
  active=job;
+ // Time spent waiting behind a large, valid model is not that model's
+ // execution deadline. Only the active worker consumes the deadline.
+ job.timer=setTimeout(()=>{if(active===job)loseWorker(proc,new Error('GGUF inspection worker exceeded its deadline.'));},DEADLINE_MS);
+ job.timer.unref?.();
  proc.ref();
  try{proc.postMessage({id:job.id,file:job.file});}catch(err){loseWorker(proc,err);}
 }
 
 // Only one message is posted to the worker at a time: cancelling the last
-// consumer of a queued job removes it before any IO. Running work may finish
-// and admit a new subscriber; neither cancellation nor a timed-out queued
-// request terminates unrelated inspections.
+// consumer of a queued job removes it before IO. An active job without
+// subscribers is cancelled after a microtask; other jobs remain queued.
 export function inspectInWorker(file,{signal}={}){
  if(signal?.aborted)return Promise.reject(signal.reason);
  let job=jobs.get(file);
@@ -61,18 +64,20 @@ export function inspectInWorker(file,{signal}={}){
    if(jobs.size>=MAX_PENDING)return Promise.reject(new Error('Too many pending GGUF inspections. Try again shortly.'));
    job={id:nextId++,file,subscribers:new Set(),timer:null};
    jobs.set(file,job);
-   job.timer=setTimeout(()=>{
-     const reason=new Error('GGUF inspection worker exceeded its deadline.');
-     if(active===job)loseWorker(worker,reason);else settle(job,reason);
-   },DEADLINE_MS);
-   job.timer.unref?.();
+
  }
  return new Promise((resolve,reject)=>{
    const subscriber={resolve,reject,signal,abort:null};
    subscriber.abort=()=>{
      if(!job.subscribers.delete(subscriber))return;
      reject(signal.reason??new Error('GGUF inspection cancelled.'));
-     if(!job.subscribers.size&&active!==job){clearTimeout(job.timer);jobs.delete(file);}
+     if(!job.subscribers.size){
+       if(active===job){
+         // Give an already-scheduled coalescing consumer a chance to join,
+         // then cancel the orphaned disk scan so the queue can move on.
+         queueMicrotask(()=>{if(active===job&&!job.subscribers.size)loseWorker(worker,signal.reason??new Error('GGUF inspection cancelled.'));});
+       }else{clearTimeout(job.timer);jobs.delete(file);}
+     }
    };
    job.subscribers.add(subscriber);
    signal?.addEventListener('abort',subscriber.abort,{once:true});

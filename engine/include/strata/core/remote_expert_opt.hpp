@@ -41,7 +41,7 @@ private:
     bool reduce(RemoteExperts& remote, const void* metadata, std::string& err);
     void accumulate(const RemoteExperts& remote);
 
-    struct Peer { RemoteExperts* remote; float* sum = nullptr; };
+    struct Peer { RemoteExperts* remote; float* sum = nullptr; int owner = -1; };
     std::vector<Peer> peers_;
     float* h_sum_ = nullptr;
     float* m_sum_ = nullptr;

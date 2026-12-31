@@ -1,5 +1,7 @@
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_transport_plan.hpp"
+#include "strata/core/helper_read_dedup.hpp"
+#include "strata/core/device_error_exit.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -10,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 
 namespace strata::core {
 namespace {
@@ -89,31 +92,54 @@ void copy_cpu_rows(float4* __restrict__ dst, const volatile float4* src, const i
 } // namespace
 
 void RemoteExpertOpt::attach(RemoteExperts& remote) {
+    for(const auto& p:peers_)if(p.remote==&remote)return;
+    peers_.push_back({&remote}); // publish only after successful allocation
     remote.remote_opt_ = this;
-    peers_.push_back({&remote});
 }
 
 bool RemoteExpertOpt::init(std::string& err) {
-    if (h_sum_ != nullptr) return true;
-    void* mapped = nullptr;
-    if (!check(cudaHostAlloc((void**) &h_sum_, MAXT * (H + K) * sizeof(float),
-                             cudaHostAllocPortable | cudaHostAllocMapped), err) ||
-        !check(cudaHostGetDevicePointer(&mapped, h_sum_, 0), err)) return false;
-    m_sum_ = (float*) mapped;
-    h_mask_ = reinterpret_cast<int32_t*>(h_sum_ + MAXT * H);
-    m_mask_ = reinterpret_cast<int32_t*>(m_sum_ + MAXT * H);
-    for (auto& p : peers_) {
-        const OnDevice on(p.remote->device_);
-        if (!check(cudaMalloc((void**) &p.sum, MAXT * H * sizeof(float)), err)) return false;
+    if (!h_sum_) {
+        float* host=nullptr;void* mapped=nullptr;
+        if(!check(cudaHostAlloc((void**)&host,MAXT*(H+K)*sizeof(float),
+                               cudaHostAllocPortable|cudaHostAllocMapped),err))return false;
+        if(!check(cudaHostGetDevicePointer(&mapped,host,0),err) || !mapped){
+            if(cudaFreeHost(host)!=cudaSuccess)exit_device_error("remote sum: failed to release unpublished host allocation","cudaFreeHost");
+            if(err.empty())err="remote sum: missing mapped host address";
+            return false;
+        }
+        h_sum_=host;m_sum_=(float*)mapped;
+        h_mask_=reinterpret_cast<int32_t*>(h_sum_+MAXT*H);
+        m_mask_=reinterpret_cast<int32_t*>(m_sum_+MAXT*H);
+    }
+    const char* trim_env=std::getenv("STRATA_REMOTE_ZERO_COPY_TRIM");
+    const bool trim=trim_env && std::strcmp(trim_env,"1")==0;
+    for(auto& p:peers_){
+        if(p.sum)continue; // retry only a missing allocation after a partial failure
+        const int dev=p.remote->device_;
+        if(dev<0){err="remote sum: helper is not open";return false;}
+        if(trim && p.remote->zero_copy_)continue; // reduction writes directly into mapped output
+        const OnDevice on(dev);
+        if(!on.ok()){err="remote sum: cannot select helper device";return false;}
+        float* sum=nullptr;
+        if(!check(cudaMalloc((void**)&sum,MAXT*H*sizeof(float)),err))return false;
+        p.sum=sum;p.owner=dev;
     }
     return true;
 }
 
 RemoteExpertOpt::~RemoteExpertOpt() {
     for (auto& p : peers_) {
-        const OnDevice on(p.remote->device_);
-        if (p.remote->stream_) cudaStreamSynchronize(p.remote->stream_);
-        if (p.sum) cudaFree(p.sum);
+        const int owner=p.owner>=0?p.owner:p.remote->device_;
+        const OnDevice on(owner);
+        if(!on.ok())exit_device_error("remote sum: select allocation owner",cudaGetErrorString(on.err));
+        if (p.remote->stream_) {
+            const auto e=cudaStreamSynchronize(p.remote->stream_);
+            if(e!=cudaSuccess)exit_device_error("remote sum: outstanding helper compute",cudaGetErrorString(e));
+        }
+        if (p.sum) {
+            const auto e=cudaFree(p.sum);
+            if(e!=cudaSuccess)exit_device_error("remote sum: release helper allocation",cudaGetErrorString(e));
+        }
         p.remote->remote_opt_ = nullptr;
     }
     if (h_sum_) cudaFreeHost(h_sum_);
@@ -122,12 +148,13 @@ RemoteExpertOpt::~RemoteExpertOpt() {
 size_t RemoteExpertOpt::metadata_bytes() { return sizeof(ReduceMeta); }
 
 void RemoteExpertOpt::begin(const float* weights, int token_begin, int tokens) {
-    weights_ = weights;
-    if (!h_sum_ || !h_mask_ || token_begin < 0 || tokens < 0 || token_begin > MAXT - tokens) {
+    weights_=nullptr;
+    if (!weights || !h_sum_ || !h_mask_ || token_begin < 0 || tokens < 0 || token_begin > MAXT - tokens) {
         token_begin_ = 0;
         tokens_ = 0;
         return;
     }
+    weights_=weights;
     token_begin_ = token_begin;
     tokens_ = tokens;
     std::memset(h_sum_ + (int64_t) token_begin * H, 0, (size_t) tokens * (size_t) H * sizeof(float));
@@ -151,9 +178,18 @@ size_t RemoteExpertOpt::prepare(RemoteExperts& remote, void* metadata, bool comp
         if (used != 0) {
             remote.reduce_tokens_.resize(used);
             remote.reduce_compact_ = true;
-            return used*K*(sizeof(int32_t)+sizeof(float));
+            remote.reduce_packed_ = true;
+            return helper_active_reduce_bytes(used,K);
         }
         remote.reduce_tokens_.clear();
+    }
+    const char* packed=std::getenv("STRATA_REMOTE_ACTIVE_META");
+    if(packed && std::strcmp(packed,"1")==0){
+        // Preserve every token and expert order, but pack only the active
+        // rows/weights even when token reduction itself is not compacted.
+        std::memcpy(m->row+nk,weights_,(size_t)nk*sizeof(float));
+        remote.reduce_packed_=true;
+        return helper_active_reduce_bytes(tokens_,K);
     }
     std::memcpy(m->weight, weights_, (size_t) nk * sizeof(float));
     return sizeof(ReduceMeta);
@@ -170,9 +206,10 @@ bool RemoteExpertOpt::reduce(RemoteExperts& remote, const void* metadata, std::s
     // write the reduced rows there directly, avoiding a separate device-to-host copy for every layer.
     if (tokens_ <= 0 || tokens_ > MAXT) return true;
     float* sum = remote.zero_copy_ ? remote.z_out_ : p.sum;
+    if(!sum || !remote.d_out_){err="remote sum: missing reduction allocation";return false;}
     const int output_tokens = remote.reduce_compact_ ? (int) remote.reduce_tokens_.size() : tokens_;
     const auto* m = (const ReduceMeta*) metadata;
-    const float* weight = remote.reduce_compact_
+    const float* weight = remote.reduce_packed_
         ? reinterpret_cast<const float*>(m->row + output_tokens*K) : m->weight;
     reduce_experts<<<dim3(((H / 4) + 255) / 256, output_tokens), 256, 0, remote.stream_>>>(
         reinterpret_cast<const float4*>(remote.d_out_), m->row, weight,
@@ -196,7 +233,7 @@ void RemoteExpertOpt::accumulate(const RemoteExperts& remote) {
     }
     int32_t* __restrict__ mask = h_mask_ + (int64_t) token_begin_ * K;
     const uint8_t* __restrict__ owned = remote.owned_.data();
-    const size_t nk = (std::min)((size_t) tokens_ * (size_t) K, remote.owned_.size());
+    const size_t nk = (std::min)((size_t) tokens_ * (size_t) K, remote.owned_rows_);
     for (size_t i = 0; i < nk; ++i) mask[i] |= owned[i] != 0;
 }
 
@@ -219,7 +256,7 @@ void RemoteExpertOpt::combine(float* dst, float* scratch, int token_begin, int t
 
 bool RemoteExpertOpt::owns(int64_t layer, int32_t expert) const {
     for (const auto& p : peers_)
-        if (p.remote->cache_.slot_of(layer, expert) >= 0) return true;
+        if (p.remote->cache_.peek_slot(layer, expert) >= 0) return true;
     return false;
 }
 
@@ -241,7 +278,7 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
             const size_t base = (size_t) l * (size_t) r.n_expert_;
             if (base >= resident.size()) break;
             for (int32_t e = 0; e < r.n_expert_ && base + (size_t) e < resident.size(); ++e)
-                if (r.cache_.slot_of(l, e) >= 0) resident[base + (size_t) e] = 1;
+                if (r.cache_.peek_slot(l, e) >= 0) resident[base + (size_t) e] = 1;
         }
     }
     struct Swap { float gain; int32_t layer, in, out; };
@@ -264,7 +301,7 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
                 const float u = usage[base + (size_t) e];
                 if (!std::isfinite(u)) continue;
                 if (primary[base + (size_t) e] >= 0) primary_cold = (std::min)(primary_cold, u);
-                if (r.cache_.slot_of(l, e) >= 0) victims.emplace_back(u, e);
+                if (r.cache_.peek_slot(l, e) >= 0) victims.emplace_back(u, e);
                 else if (!resident[base + (size_t) e] && u >= 2.0f) candidates.emplace_back(u, e);
             }
             const size_t n = (std::min)(candidates.size(), victims.size());
@@ -283,43 +320,45 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
         std::sort(swaps.begin(), swaps.end(), [](auto& a, auto& b) { return a.gain > b.gain; });
         if ((int) swaps.size() > max_swaps) swaps.resize((size_t) max_swaps);
         if (swaps.empty()) continue;
+        const char* one_read_env=std::getenv("STRATA_REMOTE_ADAPT_SINGLE_READ");
+        const bool one_read=one_read_env && std::strcmp(one_read_env,"1")==0;
         bool blobs_ok = true;
         for (const auto& s : swaps) {
-            if (source.blob(s.layer, s.in) == nullptr || r.cache_.slot_of(s.layer, s.out) < 0) {
+            if ((!one_read && source.blob(s.layer, s.in)==nullptr) || r.cache_.peek_slot(s.layer,s.out)<0) {
                 blobs_ok = false;
                 break;
             }
         }
         if (!blobs_ok) return false;
         const OnDevice on(r.device_);
-        size_t submitted = 0;
-        for (const auto& s : swaps) {
-            const uint8_t* in_blob = source.blob(s.layer, s.in);
-            if (!in_blob || !r.cache_.fill_slot(r.cache_.slot_of(s.layer, s.out), in_blob,
-                                    r.stream_, err, (int64_t) lay.blob_bytes(s.layer))) {
-                if (submitted > 0 && cudaStreamSynchronize(r.stream_) == cudaSuccess) {
-                    for (size_t j = 0; j < submitted; ++j) {
-                        const auto& done = swaps[j];
-                        r.cache_.replace(done.layer, done.out, done.in);
-                        const size_t base = (size_t) done.layer * (size_t) r.n_expert_;
-                        if (base + (size_t) done.out < resident.size()) resident[base + (size_t) done.out] = 0;
-                        if (base + (size_t) done.in < resident.size()) resident[base + (size_t) done.in] = 1;
-                    }
-                }
+        if(!on.ok())return false;
+        size_t submitted=0;
+        auto publish=[&](size_t count){
+            for(size_t j=0;j<count;++j){
+                const auto& done=swaps[j];
+                r.cache_.replace(done.layer,done.out,done.in);
+                const size_t base=(size_t)done.layer*(size_t)r.n_expert_;
+                if(base+(size_t)done.out<resident.size())resident[base+(size_t)done.out]=0;
+                if(base+(size_t)done.in<resident.size())resident[base+(size_t)done.in]=1;
+            }
+        };
+        auto fence=[&]{
+            const auto e=cudaStreamSynchronize(r.stream_);
+            if(e!=cudaSuccess)exit_device_error("remote expert adapt: outstanding refill",cudaGetErrorString(e));
+        };
+        for(const auto& s:swaps){
+            const uint8_t* in_blob=source.blob(s.layer,s.in);
+            const int32_t slot=r.cache_.peek_slot(s.layer,s.out);
+            if(!in_blob || slot<0){if(submitted){fence();publish(submitted);}return false;}
+            if(!r.cache_.fill_slot(slot,in_blob,r.stream_,err,(int64_t)lay.blob_bytes(s.layer))){
+                fence();publish(submitted);
+                r.cache_.discard_resident(s.layer,s.out);
                 return false;
             }
-            source.note_async_read(in_blob, r.stream_);   // #1237
+            source.note_async_read(in_blob,r.stream_);
             ++submitted;
         }
-        if (!check(cudaStreamSynchronize(r.stream_), err)) {
-            return false;
-        }
-        for (const auto& s : swaps) {
-            r.cache_.replace(s.layer, s.out, s.in);
-            const size_t base = (size_t) s.layer * (size_t) r.n_expert_;
-            if (base + (size_t) s.out < resident.size()) resident[base + (size_t) s.out] = 0;
-            if (base + (size_t) s.in < resident.size()) resident[base + (size_t) s.in] = 1;
-        }
+        if(submitted){fence();publish(submitted);}
     }
     return true;
 }

@@ -37,6 +37,7 @@ import collections
 import base64
 import hashlib
 import itertools
+import operator
 from array import array
 from io import BytesIO
 import json
@@ -927,6 +928,30 @@ def _prompt_csv(ids, *, prefix="", suffix="", native=False):
             return ",".join(parts)
 
 
+def _prefill_progress(line):
+    fields=line.split()
+    if len(fields)<3 or not all(v.isascii() and v.isdecimal() for v in fields[1:3]):
+        return None
+    try:
+        done,total=int(fields[1]),int(fields[2])
+    except ValueError:
+        return None
+    if done>total:
+        return None
+    try:
+        ms=float(fields[3]) if len(fields)>=4 else 0.0
+        ms=ms if math.isfinite(ms) and ms>=0 else 0.0
+    except ValueError:
+        ms=0.0
+    try:
+        rate=float(fields[4]) if len(fields)>=5 else None
+        if rate is not None and (not math.isfinite(rate) or rate<0):
+            rate=None
+    except ValueError:
+        rate=None
+    return (done,total),ms,rate
+
+
 class _PromptWire:
     """One exact, process-local text mirror. No reference to engine KV state.
 
@@ -992,7 +1017,7 @@ class _PromptWire:
         # Keep nonstandard conversions, shorts and prompts above the
         # negotiated bound on the legacy path. Freeze exact IDs for retry.
         if (type(ids) not in (list, tuple) or not 4096 <= len(ids) <= self.limit or
-                not all(type(t) is int for t in ids)):
+                not all(map(operator.is_,map(type,ids),itertools.repeat(int)))):
             return _prompt_csv(ids, prefix=prefix, suffix=suffix), None, None
         try:
             snapshot = array("i", ids).tobytes()
@@ -1002,7 +1027,7 @@ class _PromptWire:
         base = self.serial if prior and snapshot.startswith(prior) else 0
         self.serial += 1
         if self.branch and prior and not base:
-            keep = self._shared_ids(prior, snapshot)
+            keep = len(view) if prior.startswith(snapshot) else self._shared_ids(prior,snapshot)
             if keep:
                 frame = _prompt_csv(view[keep:], native=True, suffix=suffix,
                                     prefix=f"{prefix}^{self.serial}:{self.serial - 1}:{len(view)}:{keep}:")
@@ -1684,27 +1709,41 @@ class StrataEngine:
                     self.slot_cv.notify_all()    # new engine, or (it did not start) end with a clean EngineDied
         self.info = {**info, **self.info}
 
-    def _parse_done(self, line):
-        f = line.split()
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
-        if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
-            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
-        if len(f) >= 11:                                  # decode hit rate fields
-            self.last.update(hits=int(f[9]), lookups=int(f[10]))
-        if len(f) >= 14:                                  # the expert tiers (engine 0.1.31+): RAM / file blobs, file MB
-            self.last.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
-        if len(f) >= 15:                                  # #471 (engine 0.1.36+): the prompt tokens actually read
-            self.last.update(prompt_read=int(f[14]))
-        if len(f) >= 16:                                  # #588 (engine 0.1.39+): routed experts read over PCIe
-            self.last.update(offloaded=int(f[15]))
-        for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
-            key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
-            if eq and key in ("chunk", "experts_streamed", "prefill_expert_bytes"):
+    def _parse_done(self,line):
+        f=line.split()
+        def count(i):
+            v=int(f[i])
+            if v<0: raise ValueError("negative DONE counter")
+            return v
+        def timing(i):
+            v=float(f[i])
+            if not math.isfinite(v) or v<0:
+                raise ValueError("invalid DONE timing")
+            return v
+        try:
+            last={"generated":count(1),"prompt_tokens":count(2),"prompt_ms":timing(3),
+                  "decode_ms":timing(4),"finish":f[5]}
+            if len(f)>=9:
+                last.update(drafts_accepted=count(6),drafts_offered=count(7),reused=count(8))
+            if len(f)>=11:
+                last.update(hits=count(9),lookups=count(10))
+            if len(f)>=14:
+                last.update(ram_blobs=count(11),file_blobs=count(12),file_mb=timing(13))
+            if len(f)>=15:
+                last["prompt_read"]=count(14)
+            if len(f)>=16:
+                last["offloaded"]=count(15)
+        except (IndexError,ValueError,OverflowError) as exc:
+            raise ValueError("malformed engine DONE receipt") from exc
+        for tok in f[16:]:
+            key,eq,value=tok.partition("=")
+            if eq and key in ("chunk","experts_streamed","prefill_expert_bytes"):
                 try:
-                    self.last[key] = int(value)
+                    n=int(value)
+                    if n>=0: last[key]=n
                 except ValueError:
                     pass
+        self.last=last
 
     @contextlib.contextmanager
     def _exclusive_control(self):
@@ -1905,24 +1944,26 @@ class StrataEngine:
         on = sampling.get("experimental_speed_projection")
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
-    def _send(self, text: str):
-        btrace("send>", text[:60])
+    def _send(self,text: str, *, born=None):
+        btrace("send>",text[:60])
+        proc0=self.proc
+        generation=getattr(self,"gen",None) if born is None else born
         try:
             with self.wlock:
-                self.proc.stdin.write(text + "\n")
-                self.proc.stdin.flush()
-        except (OSError, AttributeError, ValueError):    # the pipe is gone (or a restart's close() took the process;
-            # #6055: close() closed stdin - a write then raises ValueError, which reached the client as a 400 "malformed")
-            if getattr(self, "closing", False):
+                if self.proc is not proc0 or getattr(self,"gen",None)!=generation:
+                    raise EngineDied("the engine restarted before the command was sent")
+                proc0.stdin.write(text+"\n")
+                proc0.stdin.flush()
+        except (OSError,AttributeError,ValueError):
+            if getattr(self,"closing",False):
                 raise EngineClosing("this instance is draining; retry against the next instance") from None
-            raise self._engine_died() from None
+            raise self._engine_died(proc0) from None
 
-    def _send_for(self, born: int, text: str):
-        """#4451: a line meant for the engine process `born`.  After a restart the same slot number belongs to another
-        request of the new process: a BSTOP or BYIELD that followed the old request would end that one."""
-        if self.gen != born:
+    def _send_for(self,born: int,text: str):
+        """Send a command only to the generation owning its request/slot."""
+        if self.gen!=born:
             raise EngineDied("the engine restarted while this request was running; it was not completed")
-        self._send(text)
+        self._send(text,born=born)
 
     def _quarantine_control(self, until: str, born: int, lines_q, slot, holding: bool) -> None:
         """#4451: a request left (cancel, disconnect, error) and the engine has not yet given the line that ends its
@@ -1976,12 +2017,19 @@ class StrataEngine:
         beat = monotonic()
         held = NO_LINE                               # a line read while looking for a token's LP line
         lines_q = self.lines if lines_q is None else lines_q   # #4451: the request's own engine's lines (a restart makes new ones)
-        lines_get = lines_q.get
+        lines_get=lines_q.get
+        born=getattr(self,"gen",None)
+        proc0=getattr(self,"proc",None)
+
+        def still_owned():
+            return lines_q is self.lines and getattr(self,"gen",None)==born
 
         def send_stop():
-            if lines_q is self.lines:               # (a STOP to the engine that replaced this one would stop another request)
-                self._send("STOP")
+            if still_owned():
+                self._send("STOP",born=born)
         while True:
+            if not still_owned():
+                raise EngineDied("the engine restarted during its control exchange")
             if held is not NO_LINE:
                 line, held = held, NO_LINE
             else:
@@ -1999,10 +2047,12 @@ class StrataEngine:
                         beat = monotonic()
                         yield None
                     continue
-            beat = monotonic()
+            beat=monotonic()
+            if not still_owned():
+                raise EngineDied("the engine restarted during its control exchange")
             if line is None:
                 raise self._engine_died()
-            if not line.startswith(("PP ", "INFO")):
+            if not line.startswith(("PP ","INFO")):
                 btrace("ctl<", self._ctl_mode, line.strip()[:60])
             if line.startswith("T "):
                 t = int(line[2:])
@@ -2018,17 +2068,17 @@ class StrataEngine:
                         if own is not None:
                             own.append((t, held))
                         held = NO_LINE
+                if not still_owned():
+                    raise EngineDied("the engine restarted while reading its token")
                 on_token(t)
                 if not stopped and (cancel_is_set() or (stop_when is not None and stop_when())):
                     send_stop()
                     stopped = True
                 yield False                              # a token is pending (not a heartbeat)
             elif line.startswith("PP "):
-                f = line.split()
-                if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                    self.progress = (int(f[1]), int(f[2]))
-                    self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
-                    self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                progress=_prefill_progress(line)
+                if progress is not None:
+                    self.progress,self.progress_ms,self.prefill_tok_s_mean=progress
                 if not stopped and cancel_is_set():
                     # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
                     # silence, which a stream of PP lines never allows): the engine read the whole prompt first
@@ -2048,8 +2098,12 @@ class StrataEngine:
                 except (IndexError, ValueError):
                     pass
             elif line.startswith("DONE"):
-                self._parse_done(line)
-                self._last_done = line
+                try:
+                    self._parse_done(line)
+                except ValueError as exc:
+                    self._ctl_erred=True
+                    raise self._silent("malformed engine DONE receipt",proc=proc0) from exc
+                self._last_done=line
                 if self._ctl_mode == "solo":
                     self._ctl_result = ("done", None)
                     return
@@ -2092,6 +2146,7 @@ class StrataEngine:
         wait_s = self.DRAIN_TIMEOUT_S if timeout is None else timeout
         end = time.monotonic() + wait_s
         lines_q = self.lines if lines_q is None else lines_q
+        proc0=getattr(self,"proc",None)
         while time.monotonic() < end:
             if born is not None and (self.gen != born or not self.alive()):
                 return None
@@ -2099,11 +2154,15 @@ class StrataEngine:
                 line = lines_q.get(timeout=max(0.1, min(1.0, end - time.monotonic())))
             except queue.Empty:
                 continue
-            if line is None:
+            if line is None or (born is not None and (self.gen!=born or lines_q is not self.lines)):
                 return None
-            end = time.monotonic() + wait_s                  # any line is progress
+            end = time.monotonic() + wait_s
             if line.startswith("DONE"):
-                self._parse_done(line)
+                try:
+                    self._parse_done(line)
+                except ValueError:
+                    self._silent("malformed engine DONE receipt",proc=proc0)
+                    return None
             if line.startswith(until) or line.startswith("ERR"):
                 return line
         return None
@@ -2111,15 +2170,24 @@ class StrataEngine:
     def _apply_bdone(self, f: list[str]) -> None:
         """BDONE counts the admission token too, but its clock starts after the admission's DONE."""
         if len(f) >= 5 and isinstance(self.last, dict):
-            admission_ms = self.last.get("decode_ms")
-            self.last = {**self.last, "finish": f[3],
-                         "decode_ms": admission_ms + float(f[4]) if admission_ms is not None else None,
-                         "generated": int(f[2]) if f[2].isdigit() else None}
+            admission_ms=self.last.get("decode_ms")
+            try:
+                leg_ms=float(f[4])
+                decode_ms=admission_ms+leg_ms if admission_ms is not None and math.isfinite(leg_ms) and leg_ms>=0 else None
+            except (TypeError,ValueError,OverflowError):
+                decode_ms=None
+            try:
+                generated=int(f[2]) if f[2].isascii() and f[2].isdecimal() else None
+            except ValueError:
+                generated=None
+            self.last={**self.last,"finish":f[3],"decode_ms":decode_ms,"generated":generated}
             for tok in f[5:]:                                # read=<ms>: the turn's read in the slot itself (slot_read)
                 key, eq, value = tok.partition("=")
                 if eq and key == "read":
                     try:
-                        self.last["prompt_ms"] = (self.last.get("prompt_ms") or 0.0) + float(value)
+                        ms=float(value)
+                        if math.isfinite(ms) and ms>=0:
+                            self.last["prompt_ms"]=(self.last.get("prompt_ms") or 0.0)+ms
                     except ValueError:
                         pass
                 elif eq and key == "drafts":                 # drafts=<checked>:<kept>: the slot's own --batch-mtp counters (#5890)
@@ -2163,8 +2231,9 @@ class StrataEngine:
         """#4451: the engine did not give a line it owes (a BDONE after BSTOP, a DONE / BADM after STOP) within the
         quarantine: what it may still print can not be told from a later request's lines, so the engine is ended (the
         same end as a silent one, #481) and the next request starts it again.  Only the engine process it concerns."""
-        if self.gen == born and self.alive():
-            self._silent(what)
+        proc0=self.proc
+        if self.gen==born and self.alive():
+            self._silent(what,proc=proc0)
 
     def _release_slot_when_done(self, slot: int, stream: list[int] | None = None, born: int | None = None):
         """A slot whose consumer left (a stop token, a stop string, a disconnect): BSTOP it and free it once the engine
@@ -2176,9 +2245,11 @@ class StrataEngine:
             return                                      # (and the wait below would read) a request of the NEW engine
         born = self.gen if born is None else born
         try:
-            self._send(f"BSTOP {slot}")
+            self._send_for(born,f"BSTOP {slot}")
         except EngineDied:
             pass
+        if self.gen!=born or slot>=len(self.slot_q):
+            return
         q, busy, held = self.slot_q[slot], self.slot_busy, self.slot_held   # this process's: restart() replaces them
         releasing, claims = self.slot_releasing, self.slot_claims
         if self.gen != born:     # #5657: a restart came in since the check above (its number moves before its objects
@@ -2196,11 +2267,11 @@ class StrataEngine:
             have_prompt = bool(stream)
             tail = stream if have_prompt else []
             confirmed = False
-            while time.monotonic() < end:
+            while self.gen==born and time.monotonic()<end:
                 try:
-                    line = q.get(timeout=5.0)
+                    line=q.get(timeout=max(0.0,min(.5,end-time.monotonic())))
                 except queue.Empty:
-                    if self.gen != born or not self.alive():
+                    if self.gen!=born or not self.alive():
                         break
                     continue
                 if line is None:
@@ -2444,7 +2515,9 @@ class StrataEngine:
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
         picked = []
+        born=self.gen
         total = len(lead_prompt)
+        wait_deadline=time.monotonic()+max(0,COALESCE_WAIT_MS)/1000.0
 
         def seen_locked() -> int:
             now = time.monotonic()
@@ -2464,18 +2537,18 @@ class StrataEngine:
             recent = seen_locked()
             if recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
                 # Wait for a neighbour's arrival, up to the same 10 ms deadline as before.
-                deadline = time.monotonic() + 0.010
-                while recent < COALESCE_MIN_REQS and not cancel.is_set():
+                deadline=min(wait_deadline,time.monotonic()+.010)
+                while recent<COALESCE_MIN_REQS and not cancel.is_set() and self.gen==born:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
                     self.slot_cv.wait(min(remaining, 0.010))
                     recent = seen_locked()
-            if cancel.is_set() or recent < COALESCE_MIN_REQS:
+            if cancel.is_set() or recent<COALESCE_MIN_REQS or self.gen!=born:
                 return                               # one or two requests on this engine: a plain read, at most 10 ms lost
             if COALESCE_WAIT_MS > 0:
-                deadline = time.monotonic() + COALESCE_WAIT_MS / 1000.0
-                while not cancel.is_set():
+                deadline=wait_deadline
+                while not cancel.is_set() and self.gen==born:
                     free = self.slot_busy.count(False)
                     room = COALESCE_TOKENS - total
                     cap = min(free, COALESCE_PREFILL - 1)
@@ -2495,9 +2568,11 @@ class StrataEngine:
                     if remaining <= 0:
                         break
                     self.slot_cv.wait(min(remaining, 0.010))
-            if cancel.is_set():
+            if cancel.is_set() or self.gen!=born:
                 return
         with self.slot_cv:
+            if self.gen!=born or cancel.is_set():
+                return
             for e in self.wait_lens:
                 if len(picked) >= COALESCE_PREFILL - 1:
                     break
@@ -2517,7 +2592,7 @@ class StrataEngine:
                 total += len(prompt)
                 picked.append((slot, prompt))
         for slot, prompt in picked:
-            self._send(f"BCO {slot} {_prompt_csv(prompt)}")
+            self._send_for(born,_prompt_csv(prompt,prefix=f"BCO {slot} "))
         if picked:
             print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
@@ -2810,7 +2885,7 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    self._send(f"{head} {_prompt_csv(prompt)}")
+                    self._send_for(born,_prompt_csv(prompt,prefix=head+" "))
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -2958,7 +3033,7 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings:
                         self._coalesce(cancel, prompt)
-                    self._send(f"{head} {_prompt_csv(prompt)}")
+                    self._send_for(born,_prompt_csv(prompt,prefix=head+" "))
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -3366,6 +3441,8 @@ class StrataEngine:
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
+        if cancel.is_set():
+            return
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
@@ -3412,6 +3489,10 @@ class StrataEngine:
                     raise EngineClosing("this instance is draining; retry against the next instance") from None
                 raise self._engine_died(proc0) from None
 
+        if cancel.is_set():
+            return
+        if self.proc is not proc0:
+            raise self._engine_died(proc0)
         write_prompt(payload)
         del payload
         done = False
@@ -3431,24 +3512,30 @@ class StrataEngine:
         stall_state: dict = {}
         try:
             while True:
+                if self.proc is not proc0:
+                    done=True
+                    raise self._engine_died(proc0)
                 wait = 10.0
                 if allow > 0:
                     wait = min(wait, allow - (monotonic() - heard))
                     if wait <= 0:
                         done = True                       # no STOP and no drain: nothing is listening
                         raise self._silent(f"the engine said nothing for {monotonic() - heard:.0f} s during "
-                                           "the request")
+                                           "the request",proc=proc0)
                 try:
                     if carry is not NO_LINE:              # the line read after a token for its LP line
                         line, carry = carry, NO_LINE
                     else:
                         line = lines_get(timeout=min(wait, 0.5))
                 except queue.Empty:
+                    if self.proc is not proc0:
+                        done=True
+                        raise self._engine_died(proc0)
                     if cancel_is_set():
                         return
                     if stall_s > 0:
                         try:
-                            self._stall_check(heard, stall_state, stall_s)
+                            self._stall_check(heard,stall_state,stall_s,proc=proc0)
                         except EngineSilent:
                             done = True                   # as above: nothing is listening
                             raise
@@ -3459,8 +3546,8 @@ class StrataEngine:
                         beat = now_m
                         yield None                        # polling cancellation does not add HTTP heartbeats
                     continue
-                if line is None:
-                    done = True
+                if self.proc is not proc0 or line is None:
+                    done=True
                     raise self._engine_died(proc0)
                 # Only an exact first-line, pre-generation rejection may
                 # replay, once, to the same pipe. Never replay after output.
@@ -3498,21 +3585,12 @@ class StrataEngine:
                             carry = NO_LINE
                     yield t
                 elif line.startswith("PP "):
-                    f = line.split()
-                    if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                        self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
-                        try:
-                            ms = float(f[3]) if len(f) >= 4 else 0.0
-                            self.progress_ms = ms if math.isfinite(ms) else 0.0
-                        except ValueError:
-                            self.progress_ms = 0.0
-                        try:
-                            pm = float(f[4]) if len(f) >= 5 else None
-                            self.prefill_tok_s_mean = pm if (pm is not None and math.isfinite(pm)) else None
-                        except ValueError:
-                            self.prefill_tok_s_mean = None
-                        rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
-                        read_to = int(f[1])
+                    progress=_prefill_progress(line)
+                    if progress is not None:
+                        self.progress,self.progress_ms,self.prefill_tok_s_mean=progress
+                        at=self.progress[0]
+                        rate,chunk=self.prefill_tok_s_mean or 0.0,at-read_to
+                        read_to=max(read_to,at)
                         if silence > 0 and math.isfinite(rate) and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
                             allow = max(silence, PP_SLACK * chunk / rate)
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
@@ -3524,8 +3602,11 @@ class StrataEngine:
                     except (IndexError, ValueError):
                         pass
                 elif line.startswith("DONE"):
-                    self._parse_done(line)
-                    done = True
+                    done=True
+                    try:
+                        self._parse_done(line)
+                    except ValueError as exc:
+                        raise self._silent("malformed engine DONE receipt",proc=proc0) from exc
                     if self.last.get("finish") == "nonfinite":   # #879
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     self._raise_if_closed_under(self.last.get("finish"), cancel)
@@ -3556,22 +3637,29 @@ class StrataEngine:
                 # answers.  An engine that honours STOP gets the current allowance in all (a STOP during a prompt
                 # chunk is seen after it); an older one runs on to max_new, so each line only has to come in time.
                 heard = time.monotonic()
-                while True:
-                    left = allow - (time.monotonic() - heard) if allow > 0 else None
+                while self.proc is proc0:
+                    left=allow-(time.monotonic()-heard) if allow>0 else None
                     try:
                         if carry is not NO_LINE:          # read already, after the last token
                             line, carry = carry, NO_LINE
                         elif left is not None and left <= 0:
                             raise queue.Empty
                         else:
-                            line = lines_q.get(timeout=left)
+                            line=lines_q.get(timeout=min(left,.5) if left is not None else .5)
                     except queue.Empty:
+                        if self.proc is not proc0:
+                            break
+                        if left is None or time.monotonic()-heard<allow:
+                            continue
                         raise self._silent("the engine did not finish the request after it was stopped (STOP) "
-                                           f"within {allow:.0f} s") from None
-                    if line is None or line.startswith("ERR"):
+                                           f"within {allow:.0f} s",proc=proc0) from None
+                    if self.proc is not proc0 or line is None or line.startswith("ERR"):
                         break
                     if line.startswith("DONE"):
-                        self._parse_done(line)
+                        try:
+                            self._parse_done(line)
+                        except ValueError:
+                            self._silent("malformed engine DONE receipt while draining",proc=proc0)
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
@@ -3605,7 +3693,7 @@ class StrataEngine:
         except Exception:  # noqa: BLE001 - psutil missing, the process gone, no permission: no reading
             return None
 
-    def _stall_check(self, heard: float, state: dict, stall_s: float) -> None:
+    def _stall_check(self, heard: float, state: dict, stall_s: float, *, proc=None) -> None:
         """#1317: called while the engine is silent.  Takes a baseline soon after the last line, and at stall_s of silence
         compares: no CPU and no I/O in all that time -> the engine is ended (EngineSilent); work going on -> one warning."""
         age = time.monotonic() - heard
@@ -3621,7 +3709,7 @@ class StrataEngine:
             gpu_working = False
         if now is not None and not gpu_working and engine_frozen(state["base"], now):
             raise self._silent(f"the engine said nothing for {age:.0f} s and used no CPU or disk in that time (frozen; "
-                               "STRATA_ENGINE_STALL_S sets this, 0 = off)")
+                               "STRATA_ENGINE_STALL_S sets this, 0 = off)",proc=proc)
         if now is not None:   # working: look again after another window from here, and say so once
             state["base"], state["next"] = now, age + stall_s
             if not state.get("warned"):
@@ -3631,14 +3719,16 @@ class StrataEngine:
         else:
             state["next"] = float("inf")   # no reading (psutil missing): nothing to decide on
 
-    def _silent(self, what: str) -> EngineSilent:
+    def _silent(self, what: str, *, proc=None) -> EngineSilent:
         """#481: end an engine that lost step with the server (its main thread waits for a command the server never
         sends), so the next request starts it again: killed now, its GPU and RAM go back with the process."""
+        proc=self.proc if proc is None else proc
+        if self.proc is not proc:
+            return EngineSilent(f"{what}; that engine was replaced")
         self.silent_note = ("The engine and the server lost step (issue #481; a very slow PC can raise "
                             "\"engine_silence_s\" in the config, 0 = wait forever). If it happens again, please add "
                             "the end of the engine log to github.com/Niko1221/Strata/issues/481.")
         self.ended = True                               # not alive from now: the next request restarts it
-        proc = self.proc
         try:
             proc.kill()
             proc.wait(timeout=20)                       # restart() -> close() handles one that is still exiting
@@ -3672,48 +3762,62 @@ class StrataEngine:
         a step that blocks in one call (a flush, the device transfer): until the next line the wait is that step's
         explicit allowance (at most SESSION_WAIT_MAX_S) when it is longer than engine_silence_s - no more, so a step
         that never ends is still ended."""
-        if action not in ("save", "restore") or any(c in path for c in "\r\n\0"):
+        if action not in ("save","restore") or not isinstance(path,str) or not path or any(c in path for c in "\r\n\0"):
             raise ValueError("invalid session command")
+        proc0,lines_q=self.proc,self.lines
+        if proc0 is None:
+            raise self._engine_died(proc0)
         if action == "restore" and getattr(self, "_prompt_wire", None) is not None:
             self._prompt_wire.previous = b""
         try:
-            self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
-            self.proc.stdin.flush()
-        except OSError:
-            raise self._engine_died() from None
+            proc0.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
+            proc0.stdin.flush()
+        except (OSError,ValueError,AttributeError):
+            raise self._engine_died(proc0) from None
         silence = float(self.silence_s or 0)
         heard = time.monotonic()
         want = "SAVED" if action == "save" else "RESTORED"
 
         def out_of_step(line: str) -> EngineDied:
-            self.ended = True                               # not alive from now: the next request restarts it
+            if self.proc is proc0:
+                self.ended = True
             try:
-                self.proc.kill()
-                self.proc.wait(timeout=20)
+                proc0.kill()
+                proc0.wait(timeout=20)
             except (OSError, AttributeError, subprocess.TimeoutExpired):
                 pass
             return EngineDied(f"the engine answered a session {action} with {line.strip()[:200]!r}; "
                               "the server ended the engine")
 
         def count(s: str) -> int:
-            if not s.isdigit():                             # no sign, no blank, no fraction
+            if not s.isascii() or not s.isdecimal():        # exact native integer spelling
                 raise ValueError
             return int(s)
 
         last_done = -1
+        last_total = None
         allow = 0.0                                         # the announced blocking step's allowance, seconds
         while True:
-            limit = max(silence, allow)
-            left = limit - (time.monotonic() - heard) if silence > 0 else None
+            if self.proc is not proc0:
+                raise self._engine_died(proc0)
+            limit = max(silence,allow)
+            left = limit - (time.monotonic()-heard) if silence>0 else None
             try:
                 if left is not None and left <= 0:
                     raise queue.Empty
-                line = self.lines.get(timeout=left)
+                # Poll only for a process replacement when no line comes;
+                # keep the actual session deadline and don't treat the poll as silence.
+                line = lines_q.get(timeout=min(left,0.5) if left is not None else 0.5)
             except queue.Empty:
+                if self.proc is not proc0:
+                    raise self._engine_died(proc0)
+                if left is None or time.monotonic()-heard<limit:
+                    continue
                 raise self._silent(f"the engine said nothing for {limit:.0f} s during a session {action}"
-                                   + (f" (in a blocking step allowed {allow:.0f} s)" if allow > silence else "")) from None
-            if line is None:
-                raise self._engine_died()
+                                   + (f" (in a blocking step allowed {allow:.0f} s)" if allow > silence else ""),
+                                   proc=proc0) from None
+            if self.proc is not proc0 or line is None:
+                raise self._engine_died(proc0)
             f = line.split()
             head = f[0] if f else ""
             if head == "SESSION":                          # a large file moving: progress, and a heartbeat
@@ -3721,12 +3825,15 @@ class StrataEngine:
                     if len(f) != 3:
                         raise ValueError
                     done, total = count(f[1]), count(f[2])
-                    if done > total or done < last_done:
+                    if done>total or done<last_done or (last_total is not None and total!=last_total):
                         raise ValueError
                 except ValueError:
                     raise out_of_step(line) from None
-                last_done = done
-                heard, allow = time.monotonic(), 0.0
+                # Duplicate/no-progress lines do not extend the deadline.
+                if done>last_done:
+                    heard=time.monotonic()
+                last_done,last_total=done,total
+                allow=0.0
                 continue
             if head == "SWAIT":                            # a blocking step starts: its bounded allowance
                 try:
@@ -3740,6 +3847,8 @@ class StrataEngine:
                 heard, allow = time.monotonic(), float(seconds)
                 continue
             if head == "FATAL":
+                if self.proc is proc0:
+                    self.ended=True
                 raise EngineDied(line[6:].strip() or "the engine ended during a session restore")
             if head == "SERR":
                 parts = line.rstrip("\r\n").split(" ", 3)

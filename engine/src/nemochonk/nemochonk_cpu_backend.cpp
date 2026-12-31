@@ -59,6 +59,18 @@ inline float dot_f32(const float* a, const float* b, uint32_t k) noexcept {
   return std::isfinite(out) ? out : 0.0f;
 }
 
+template<bool Finite>
+inline std::pair<float,float> paired_dot_f32(const float* a,const float* b,const float* x,uint32_t n) noexcept {
+  double da=0.0,db=0.0;
+  for(uint32_t i=0;i<n;++i) {
+    const double v=static_cast<double>(Finite?x[i]:sanitize_f32(x[i]));
+    da+=static_cast<double>(sanitize_f32(a[i]))*v;
+    db+=static_cast<double>(sanitize_f32(b[i]))*v;
+  }
+  const auto finish=[](double v){return std::isfinite(v)?sanitize_f32(static_cast<float>(v)):0.0f;};
+  return {finish(da),finish(db)};
+}
+
 inline float dot_finite_f32(const float* a,const float* b,uint32_t n) noexcept {
   double acc=0.0;
   for(uint32_t i=0;i<n;++i) acc+=static_cast<double>(a[i])*static_cast<double>(b[i]);
@@ -171,13 +183,13 @@ inline uint8_t f32_to_fp8_e4m3fn(float x) noexcept {
   return static_cast<uint8_t>((sign << 7U) | (static_cast<uint32_t>(biased) << 3U) | (m & 7U));
 }
 
-inline void quantize_vec_fp8_e4m3fn(const float* src,
+inline void quantize_finite_vec_fp8_e4m3fn(const float* src,
                                     uint32_t n,
                                     uint8_t* dst_fp8,
                                     float* scale_out) noexcept {
   float max_abs = 0.0f;
   for (uint32_t i = 0U; i < n; ++i) {
-    const float v = std::fabs(sanitize_f32(src[i]));
+    const float v = std::fabs(src[i]);
     if (v > max_abs) max_abs = v;
   }
   const float scale = (max_abs > 0.0f) ? (max_abs / kFp8E4M3Max) : 1.0f;
@@ -187,7 +199,7 @@ inline void quantize_vec_fp8_e4m3fn(const float* src,
   // legacy lrintf semantics for an explicitly changed host rounding mode.
   const bool nearest=std::fegetround()==FE_TONEAREST;
   for (uint32_t i = 0U; i < n; ++i) {
-    const float v=sanitize_f32(src[i])*inv_scale;
+    const float v=src[i]*inv_scale;
     dst_fp8[i]=nearest ? (std::isfinite(v)?f32_to_fp8_e4m3(v):uint8_t{0}) : f32_to_fp8_e4m3fn(v);
   }
 }
@@ -232,6 +244,11 @@ NemoChonkBackendStats CpuNemoChonkBackend::stats() const {
     st.dsa_kv_allocated_bytes += static_cast<uint64_t>(d.v_f32.capacity()) * sizeof(float);
     st.dsa_kv_allocated_bytes += static_cast<uint64_t>(d.idx_k_f32.capacity()) * sizeof(float);
   }
+  for(const auto& g:append_saved_gdp_)
+    st.append_checkpoint_bytes+=uint64_t(g.conv_state.capacity()+g.recurrent_state.capacity())*sizeof(float);
+  st.append_checkpoint_bytes+=uint64_t(append_saved_lengths_.capacity())*sizeof(uint32_t);
+  st.packed_parallel_dispatches=packed_parallel_dispatches_;
+  st.packed_parallel_fallbacks=packed_parallel_fallbacks_;
   st.moe_ram_hits=packed_cpu_expert_reads_;
   for (const auto& tc : moe_tier_caches_) {
     st.moe_vram_hits += tc.vram_hits();
@@ -263,6 +280,15 @@ bool CpuNemoChonkBackend::init(const NemoChonkModelDims& dims,
   seq_len_ = 0U;
   state_epoch_ = 0ULL;
   packed_cpu_expert_reads_=0;
+  append_checkpoint_active_=false;
+  // Model reconfiguration may have different shapes. Release the previous
+  // checkpoint/worker capacities instead of retaining an unrelated model.
+  decltype(append_saved_gdp_){}.swap(append_saved_gdp_);
+  decltype(append_saved_lengths_){}.swap(append_saved_lengths_);
+  packed_expert_pool_.reset();
+  decltype(packed_worker_scratch_){}.swap(packed_worker_scratch_);
+  decltype(packed_pick_outputs_){}.swap(packed_pick_outputs_);
+  packed_parallel_dispatches_=packed_parallel_fallbacks_=0;
 
   // Allocate GDP recurrent + conv4 states
   gdp_states_.clear();
@@ -320,7 +346,9 @@ bool CpuNemoChonkBackend::init(const NemoChonkModelDims& dims,
   scratch_moe_routed_out_.resize(dims_.dim);
 
   scratch_dense_hidden_.resize(dims_.hidden_dim);
-  scratch_wide_res_.resize(static_cast<size_t>(dims_.wide_residuals) * dims_.dim);
+  scratch_wide_inputs_.resize(dims_.wide_residuals);
+  scratch_wide_inject_.resize(dims_.wide_residuals);
+  scratch_wide_coeffs_.clear();
   scratch_gdp_k_hat_.resize(size_t(dims_.gdp_qk_dim)*dims_.gdp_householder_order);
   scratch_gdp_beta_.resize(dims_.gdp_householder_order);
   scratch_gdp_o_vec_.resize(dims_.gdp_v_dim);
@@ -328,6 +356,8 @@ bool CpuNemoChonkBackend::init(const NemoChonkModelDims& dims,
   scratch_dsa_k_deq_.resize(dims_.dsa_head_dim);
   scratch_dsa_v_deq_.resize(dims_.dsa_head_dim);
   scratch_dsa_max_logits_.resize(dims_.dsa_num_heads);
+  scratch_dsa_inv_sum_.resize(dims_.dsa_num_heads);
+  scratch_dsa_active_index_heads_.reserve(dims_.dsa_indexer_heads);
   scratch_dsa_selected_.reserve(std::min<uint32_t>(max_ctx_, dims_.dsa_top_k));
   scratch_dsa_attn_logits_.clear();
   rope_cache_valid_=false;
@@ -373,6 +403,7 @@ const NemoChonkModelDims& CpuNemoChonkBackend::dims() const noexcept {
 }
 
 void CpuNemoChonkBackend::reset_state() {
+  append_checkpoint_active_=false;
   seq_len_ = 0U;
   state_epoch_ = 0ULL;
   for (auto& g : gdp_states_) {
@@ -382,7 +413,10 @@ void CpuNemoChonkBackend::reset_state() {
   // Inactive DSA rows are private allocation capacity, not model state.
   // Every new row is fully published by dsa_sparse_mqa_step before length
   // advances; snapshots and attention can only read below logical length.
-  for(auto& d:dsa_kv_)d.seq_len=0U;
+  for(auto& d:dsa_kv_) {
+    d.seq_len=0U;
+    d.k_f32_finite=d.v_f32_finite=d.idx_f32_finite=true;
+  }
 }
 
 uint32_t CpuNemoChonkBackend::current_seq_len() const noexcept {
@@ -419,15 +453,26 @@ bool CpuNemoChonkBackend::rmsnorm(const float* x,
   if (!x || !out || n == 0U) return false;
   const float safe_eps = (std::isfinite(eps) && eps > 0.0f) ? eps : 1.0e-6f;
   double sum_sq = 0.0;
+  bool input_finite=true;
   for (uint32_t i = 0U; i < n; ++i) {
-    const float v = sanitize_f32(x[i]);
+    const float raw=x[i];
+    const bool finite=std::isfinite(raw);
+    input_finite&=finite;
+    const float v=finite?raw:0.0f;
     sum_sq += static_cast<double>(v) * static_cast<double>(v);
   }
   const double mean_sq = sum_sq / static_cast<double>(n);
   const float inv_rms = static_cast<float>(1.0 / std::sqrt(mean_sq + static_cast<double>(safe_eps)));
-  for (uint32_t i = 0U; i < n; ++i) {
-    const float w = (weight != nullptr) ? sanitize_f32(weight[i]) : 1.0f;
-    out[i] = sanitize_f32(sanitize_f32(x[i]) * inv_rms * w);
+  if(input_finite) {
+    for(uint32_t i=0;i<n;++i) {
+      const float w=weight?sanitize_f32(weight[i]):1.0f;
+      out[i]=sanitize_f32(x[i]*inv_rms*w);
+    }
+  }else{
+    for(uint32_t i=0;i<n;++i) {
+      const float w=weight?sanitize_f32(weight[i]):1.0f;
+      out[i]=sanitize_f32(sanitize_f32(x[i])*inv_rms*w);
+    }
   }
   return true;
 }
@@ -611,6 +656,7 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
   if (!initialized_ || dsa_layer_idx >= dims_.num_dsa_layers || pos >= max_ctx_) return false;
   if (!x_in || !y_out)return false;
   auto& cache=dsa_kv_[dsa_layer_idx];
+  if(append_checkpoint_active_ && pos<append_saved_lengths_[dsa_layer_idx])return false;
   const uint32_t new_len=pos+1U; // overwriting a row invalidates its future suffix
   const bool sparse_select=new_len>dims_.dsa_top_k;
   if(pos>cache.seq_len)return false;
@@ -620,6 +666,16 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
   const uint32_t head_dim = dims_.dsa_head_dim;
   const uint32_t idx_heads = dims_.dsa_indexer_heads;
   const uint32_t idx_dim = dims_.dsa_indexer_head_dim;
+  auto& active_index_heads=scratch_dsa_active_index_heads_;
+  active_index_heads.clear();
+  if(sparse_select) {
+    for(uint32_t ih=0;ih<idx_heads;++ih) {
+      const float w=weights.idx_head_weights?sanitize_f32(weights.idx_head_weights[ih]):1.0f;
+      scratch_dsa_index_weights_[ih]=w;
+      if(w!=0.0f)active_index_heads.push_back(ih);
+    }
+  }
+  const bool score_indexer=sparse_select&&!active_index_heads.empty();
 
   using PD=cpu::PackedGgufDsaWeights;
   const auto* pw=weights.packed_wire;
@@ -630,8 +686,8 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
   const auto iq=resolve_projection(weights.w_idx_q,pw,&PD::idx_q,idx_heads*idx_dim,dim);
   const auto ik=resolve_projection(weights.w_idx_k,pw,&PD::idx_k,idx_dim,dim);
   if(!qproj.valid()||!kproj.valid()||!vproj.valid()||!oproj.valid()||!ik.valid()||
-     (sparse_select&&!iq.valid()) ||
-     !prepare_projection_scratch(scratch_wire_row_,{qproj,kproj,vproj,oproj,ik,sparse_select?iq:CpuProjection{}})||
+     (score_indexer&&!iq.valid()) ||
+     !prepare_projection_scratch(scratch_wire_row_,{qproj,kproj,vproj,oproj,ik,score_indexer?iq:CpuProjection{}})||
      !ensure_dsa_rows(cache,new_len))return false;
 
   // Stage 1: Decode rows in the actual Q/K/V and indexer tensor formats.
@@ -639,8 +695,23 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
   if(!qproj.project(x_in,scratch_dsa_q_.data(),scratch_wire_row_) ||
      !kproj.project(x_in,scratch_dsa_k_.data(),scratch_wire_row_) ||
      !vproj.project(x_in,scratch_dsa_v_.data(),scratch_wire_row_) ||
-     (sparse_select&&!iq.project(x_in,scratch_dsa_idx_q_.data(),scratch_wire_row_)) ||
      !ik.project(x_in,scratch_dsa_idx_k_.data(),scratch_wire_row_))return false;
+  if(score_indexer) {
+    if(active_index_heads.size()==idx_heads) {
+      if(!iq.project(x_in,scratch_dsa_idx_q_.data(),scratch_wire_row_))return false;
+    }else {
+      // Indexer Q has one contiguous row group per head. Inactive
+      // groups never contribute a score; avoid their projection too.
+      for(uint32_t h:active_index_heads) {
+        const uint32_t first=h*idx_dim;
+        float* dst=scratch_dsa_idx_q_.data()+first;
+        if(iq.packed) {
+          const auto view=iq.packed->subrows(first,idx_dim);
+          if(!view.gemv(std::span<const float>(x_in,dim),std::span<float>(dst,idx_dim),scratch_wire_row_))return false;
+        }else gemv_f32(iq.fp32+size_t(first)*dim,x_in,dst,idx_dim,dim);
+      }
+    }
+  }
 
   // Stage 2: Apply RoPE (theta = dims_.rope_theta == 10000) to Q and single-KV-head K
   if (weights.apply_rope) {
@@ -650,13 +721,13 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
 
   // Stage 3: Write K, V, Indexer K into KV cache at `pos` (reject sparse gaps > cache.seq_len)
   if (opts_.fp8_dsa_kv) {
-    quantize_vec_fp8_e4m3fn(scratch_dsa_k_.data(), head_dim,
+    quantize_finite_vec_fp8_e4m3fn(scratch_dsa_k_.data(), head_dim,
                             cache.k_fp8.data() + static_cast<size_t>(pos) * head_dim,
                             &cache.k_scales[pos]);
-    quantize_vec_fp8_e4m3fn(scratch_dsa_v_.data(), head_dim,
+    quantize_finite_vec_fp8_e4m3fn(scratch_dsa_v_.data(), head_dim,
                             cache.v_fp8.data() + static_cast<size_t>(pos) * head_dim,
                             &cache.v_scales[pos]);
-    quantize_vec_fp8_e4m3fn(scratch_dsa_idx_k_.data(), idx_dim,
+    quantize_finite_vec_fp8_e4m3fn(scratch_dsa_idx_k_.data(), idx_dim,
                             cache.idx_k_fp8.data() + static_cast<size_t>(pos) * idx_dim,
                             &cache.idx_k_scales[pos]);
   } else {
@@ -678,12 +749,13 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
   // Stage 4: Indexer scores are unnecessary while every causal position
   // fits in the selected set. Still store indexer K for subsequent long turns.
   auto& selected=scratch_dsa_selected_;
-  if (!sparse_select) {
-    selected.resize(new_len);
+  if (!score_indexer) {
+    // Zero weighted indexer heads give exactly tied scores. Choose the
+    // same earliest IDs as DsaScoreFrontier, with no historical scan.
+    selected.resize(std::min(new_len,dims_.dsa_top_k));
     std::iota(selected.begin(),selected.end(),0U);
   } else {
   scratch_dsa_frontier_.reset(dims_.dsa_top_k);
-  for(uint32_t ih=0;ih<idx_heads;++ih) scratch_dsa_index_weights_[ih]=weights.idx_head_weights ? sanitize_f32(weights.idx_head_weights[ih]) : 1.0f;
   auto& idx_k_deq = scratch_dsa_idx_k_deq_;
   for (uint32_t t = 0U; t < new_len; ++t) {
     const float* idx_k_ptr = nullptr;
@@ -696,12 +768,15 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
       idx_k_ptr = idx_k_deq.data();
     } else {
       const float* kp=cache.idx_k_f32.data()+size_t(t)*idx_dim;
-      for(uint32_t d=0;d<idx_dim;++d) idx_k_deq[d]=sanitize_f32(kp[d]);
-      idx_k_ptr=idx_k_deq.data();
+      if(cache.idx_f32_finite)idx_k_ptr=kp;
+      else {
+        for(uint32_t d=0;d<idx_dim;++d)idx_k_deq[d]=sanitize_f32(kp[d]);
+        idx_k_ptr=idx_k_deq.data();
+      }
     }
 
     float total_score = 0.0f;
-    for (uint32_t ih = 0U; ih < idx_heads; ++ih) {
+    for(uint32_t ih:active_index_heads) {
       const float* iq = scratch_dsa_idx_q_.data() + static_cast<size_t>(ih) * idx_dim;
       float d_dot = dot_finite_f32(iq, idx_k_ptr, idx_dim);
       if (weights.indexer_use_relu) d_dot = std::fmax(0.0f, d_dot);
@@ -740,8 +815,11 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
       key=k_deq.data();
     } else {
       const float* kp=cache.k_f32.data()+size_t(t)*head_dim;
-      for(uint32_t d=0;d<head_dim;++d) k_deq[d]=sanitize_f32(kp[d]);
-      key=k_deq.data();
+      if(cache.k_f32_finite)key=kp;
+      else {
+        for(uint32_t d=0;d<head_dim;++d)k_deq[d]=sanitize_f32(kp[d]);
+        key=k_deq.data();
+      }
     }
     for(uint32_t h=0;h<n_heads;++h) {
       const float* q=scratch_dsa_q_.data()+size_t(h)*head_dim;
@@ -757,8 +835,9 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
       const float w=std::exp(scores[si]-maxima[h]);
       scores[si]=w; sum_exp+=static_cast<double>(w);
     }
-    const float inv_sum=sum_exp>0.0 ? static_cast<float>(1.0/sum_exp) : 0.0f;
-    for(size_t si=0;si<ns;++si) scores[si]*=inv_sum;
+    // Keep unnormalized exp scores resident. Form exactly the same
+    // FP32 probability on first use instead of another full read/write.
+    scratch_dsa_inv_sum_[h]=sum_exp>0.0 ? static_cast<float>(1.0/sum_exp) : 0.0f;
   }
   for(size_t si=0;si<ns;++si) {
     const uint32_t t=selected[si];
@@ -770,11 +849,14 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
       value=v_deq.data();
     } else {
       const float* vp=cache.v_f32.data()+size_t(t)*head_dim;
-      for(uint32_t d=0;d<head_dim;++d) v_deq[d]=sanitize_f32(vp[d]);
-      value=v_deq.data();
+      if(cache.v_f32_finite)value=vp;
+      else {
+        for(uint32_t d=0;d<head_dim;++d)v_deq[d]=sanitize_f32(vp[d]);
+        value=v_deq.data();
+      }
     }
     for(uint32_t h=0;h<n_heads;++h) {
-      const float prob=attn_logits[size_t(h)*ns+si];
+      const float prob=attn_logits[size_t(h)*ns+si]*scratch_dsa_inv_sum_[h];
       float* out_h=scratch_dsa_attn_.data()+size_t(h)*head_dim;
       for(uint32_t d=0;d<head_dim;++d) out_h[d]=sanitize_f32(out_h[d]+prob*value[d]);
     }
@@ -790,6 +872,74 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
   }
   ++state_epoch_;
   return true;
+}
+
+bool CpuNemoChonkBackend::run_parallel_packed_experts(
+    const MoeStepWeights& weights,const std::array<RoutedExpertPick,kMoeTopK>& picks,
+    uint32_t top_k,uint32_t latent,uint32_t hidden) {
+  std::array<uint32_t,kMoeTopK> active{};
+  uint32_t active_count=0;
+  for(uint32_t p=0;p<top_k;++p)
+    if(sanitize_f32(picks[p].weight)!=0.0f)active[active_count++]=p;
+  if(active_count<2||opts_.cpu_threads==1)return false;
+  const uint32_t hardware=std::max(1U,std::thread::hardware_concurrency());
+  const uint32_t wanted=std::min(top_k,opts_.cpu_threads?opts_.cpu_threads:hardware);
+  const uint64_t per_expert=uint64_t(latent)*hidden;
+  // Auto only dispatches enough work to amortize the barrier. An explicit
+  // thread request remains honored for every valid shape.
+  if(wanted<2||(opts_.cpu_threads==0&&per_expert<(1ULL<<20)/active_count))return false;
+  try {
+    if(!packed_expert_pool_||packed_expert_pool_->num_threads()!=wanted) {
+      auto staged=std::make_unique<strata::common::StaticThreadPool>(wanted);
+      packed_worker_scratch_.resize(wanted);
+      packed_expert_pool_=std::move(staged);
+    }
+    const size_t stride=(size_t(latent)+15)/16*16+16; // gap prevents false sharing even with unaligned base
+    if(stride>std::numeric_limits<size_t>::max()/top_k)return false;
+    packed_pick_stride_=stride;
+    if(packed_pick_outputs_.size()<size_t(top_k)*stride)packed_pick_outputs_.resize(size_t(top_k)*stride);
+    const uint32_t workers=std::min(wanted,active_count);
+    for(uint32_t w=0;w<workers;++w) {
+      auto& s=packed_worker_scratch_[w];
+      s.hidden.resize(hidden);
+      if(s.row.size()<std::max(latent,hidden))s.row.resize(std::max(latent,hidden));
+    }
+    std::fenv_t caller_env;
+    if(std::fegetenv(&caller_env)!=0){++packed_parallel_fallbacks_;return false;}
+    std::atomic<bool> ok{true};
+    packed_expert_pool_->parallel_for_static_with_worker(active_count,[&](uint32_t worker,uint32_t begin,uint32_t end) {
+      std::fenv_t previous;
+      if(std::fegetenv(&previous)!=0||std::fesetenv(&caller_env)!=0) {
+        ok.store(false,std::memory_order_relaxed);
+        return;
+      }
+      struct RestoreEnv {
+        std::fenv_t previous;
+        ~RestoreEnv(){(void)std::fesetenv(&previous);}
+      } restore{previous};
+      auto& scratch=packed_worker_scratch_[worker];
+      for(uint32_t j=begin;j<end;++j) {
+        const uint32_t p=active[j];
+        const auto& e=weights.packed_cpu_experts[picks[p].expert_id];
+        auto output=std::span<float>(packed_pick_outputs_).subspan(size_t(p)*stride,latent);
+        if(!e.up.gemv(scratch_moe_latent_in_,scratch.hidden,scratch.row)) {
+          ok.store(false,std::memory_order_relaxed);return;
+        }
+        for(float& x:scratch.hidden)x=squared_relu_tanh_clamp16(x);
+        if(!e.down.gemv(scratch.hidden,output,scratch.row)) {
+          ok.store(false,std::memory_order_relaxed);return;
+        }
+      }
+    });
+    if(!ok.load(std::memory_order_relaxed)){++packed_parallel_fallbacks_;return false;}
+    ++packed_parallel_dispatches_;
+    return true;
+  }catch(const std::exception&){
+    // Same explicit CPU physical row path, only serial. Expose the failed
+    // parallel dispatch; never claim GPU execution or change arithmetic.
+    ++packed_parallel_fallbacks_;
+    return false;
+  }
 }
 
 bool CpuNemoChonkBackend::moe_512_top10_step(uint32_t moe_layer_idx,
@@ -860,6 +1010,7 @@ bool CpuNemoChonkBackend::moe_512_top10_step(uint32_t moe_layer_idx,
   uint32_t ram_hits = 0U;
   const cpu::DotKernelEntry* hot_entry=nullptr;
   const cpu::DotKernelEntry* cold_entry=nullptr;
+  const bool parallel_ready=wire_cpu&&run_parallel_packed_experts(weights,picks,top_k,latent_dim,expert_hidden);
 
   for (uint32_t p = 0U; p < top_k; ++p) {
     const uint16_t eid = picks[p].expert_id;
@@ -876,7 +1027,10 @@ bool CpuNemoChonkBackend::moe_512_top10_step(uint32_t moe_layer_idx,
 
     if (route_w == 0.0f) continue;
 
-    if(wire_cpu) {
+    const float* expert_out=scratch_moe_expert_out_.data();
+    if(parallel_ready) {
+      expert_out=packed_pick_outputs_.data()+size_t(p)*packed_pick_stride_;
+    }else if(wire_cpu) {
       const auto& e=weights.packed_cpu_experts[eid];
       scratch_moe_hidden_.resize(expert_hidden);
       if(!e.up.gemv(scratch_moe_latent_in_,scratch_moe_hidden_,scratch_wire_row_))return false;
@@ -901,7 +1055,7 @@ bool CpuNemoChonkBackend::moe_512_top10_step(uint32_t moe_layer_idx,
     }
     for (uint32_t i = 0U; i < latent_dim; ++i) {
       scratch_moe_latent_accum_[i] =
-          sanitize_f32(scratch_moe_latent_accum_[i] + route_w * scratch_moe_expert_out_[i]);
+          sanitize_f32(scratch_moe_latent_accum_[i] + route_w * expert_out[i]);
     }
   }
 
@@ -963,16 +1117,20 @@ bool CpuNemoChonkBackend::dense_ffn_step(const float* x_in,
     return w.down.gemv(scratch_dense_hidden_,std::span<float>(y_out,dim),scratch_wire_row_);
   }
 
+  const bool finite=std::all_of(x_in,x_in+dim,[](float x){return std::isfinite(x);});
   if (weights.w_gate != nullptr) {
-    for (uint32_t j = 0U; j < hid; ++j) {
-      const float up_v = dot_f32(weights.w_up + static_cast<size_t>(j) * dim, x_in, dim);
-      const float gate_v = dot_f32(weights.w_gate + static_cast<size_t>(j) * dim, x_in, dim);
-      scratch_dense_hidden_[j] = sanitize_f32(squared_relu_tanh_clamp16(gate_v) * up_v);
+    for(uint32_t j=0;j<hid;++j) {
+      const float* up=weights.w_up+size_t(j)*dim;
+      const float* gate=weights.w_gate+size_t(j)*dim;
+      const auto [up_v,gate_v]=finite?paired_dot_f32<true>(up,gate,x_in,dim)
+                                           :paired_dot_f32<false>(up,gate,x_in,dim);
+      scratch_dense_hidden_[j]=sanitize_f32(squared_relu_tanh_clamp16(gate_v)*up_v);
     }
   } else {
-    for (uint32_t j = 0U; j < hid; ++j) {
-      const float up_v = dot_f32(weights.w_up + static_cast<size_t>(j) * dim, x_in, dim);
-      scratch_dense_hidden_[j] = squared_relu_tanh_clamp16(up_v);
+    for(uint32_t j=0;j<hid;++j) {
+      const float* up=weights.w_up+size_t(j)*dim;
+      const float v=finite?dot_f32<true>(up,x_in,dim):dot_f32<false>(up,x_in,dim);
+      scratch_dense_hidden_[j]=squared_relu_tanh_clamp16(v);
     }
   }
 
@@ -1020,34 +1178,42 @@ bool CpuNemoChonkBackend::wide_residual_mix(float* streams_flat,
                                             uint32_t dim) {
   if (!streams_flat || !sublayer_out || num_streams == 0U || dim == 0U) return false;
 
-  const size_t total = static_cast<size_t>(num_streams) * static_cast<size_t>(dim);
-  scratch_wide_res_.resize(total);
-
-  const float retention = std::isfinite(dims_.wide_residual_retention_init)
-                              ? dims_.wide_residual_retention_init
-                              : kWideResidualRetentionInit;
-  const float off_diag =
-      (num_streams > 1U) ? ((1.0f - retention) / static_cast<float>(num_streams - 1U)) : 0.0f;
-
-  for (uint32_t s = 0U; s < num_streams; ++s) {
-    const float inj = (inject_weights != nullptr)
-                          ? sanitize_f32(inject_weights[s])
-                          : ((s == 0U) ? 1.0f : 0.0f);
-    float* dst = scratch_wide_res_.data() + static_cast<size_t>(s) * dim;
-    for (uint32_t d = 0U; d < dim; ++d) {
-      double acc = static_cast<double>(inj) * static_cast<double>(sanitize_f32(sublayer_out[d]));
-      for (uint32_t k = 0U; k < num_streams; ++k) {
-        const float m_sk = (mix_matrix != nullptr)
-                               ? sanitize_f32(mix_matrix[static_cast<size_t>(s) * num_streams + k])
-                               : ((s == k) ? retention : off_diag);
-        const float src_val = sanitize_f32(streams_flat[static_cast<size_t>(k) * dim + d]);
-        acc += static_cast<double>(m_sk) * static_cast<double>(src_val);
-      }
-      dst[d] = std::isfinite(acc) ? static_cast<float>(acc) : 0.0f;
+  if(num_streams>std::numeric_limits<size_t>::max()/sizeof(float)/dim||
+     num_streams>std::numeric_limits<size_t>::max()/sizeof(float)/num_streams)return false;
+  const size_t total=size_t(num_streams)*dim;
+  const size_t coeffs=size_t(num_streams)*num_streams;
+  const std::less<const void*> lt{};
+  const bool update_alias=lt(streams_flat,sublayer_out+dim)&&lt(sublayer_out,streams_flat+total);
+  try {
+    scratch_wide_inputs_.resize(num_streams);
+    scratch_wide_inject_.resize(num_streams);
+    scratch_wide_coeffs_.resize(coeffs);
+    if(update_alias)scratch_wide_update_.assign(sublayer_out,sublayer_out+dim);
+  }catch(const std::bad_alloc&){return false;}
+   catch(const std::length_error&){return false;}
+  const float* update=update_alias?scratch_wide_update_.data():sublayer_out;
+  const float retention=std::isfinite(dims_.wide_residual_retention_init)
+      ? dims_.wide_residual_retention_init : kWideResidualRetentionInit;
+  const float off_diag=num_streams>1?((1.0f-retention)/float(num_streams-1)):0.0f;
+  // Copy coefficients once (even if caller aliases them with streams),
+  // then read each source column into tiny scratch before writing in place.
+  for(uint32_t s=0;s<num_streams;++s) {
+    scratch_wide_inject_[s]=inject_weights?sanitize_f32(inject_weights[s]):(s==0?1.0f:0.0f);
+    for(uint32_t k=0;k<num_streams;++k)
+      scratch_wide_coeffs_[size_t(s)*num_streams+k]=mix_matrix?
+          sanitize_f32(mix_matrix[size_t(s)*num_streams+k]):(s==k?retention:off_diag);
+  }
+  for(uint32_t d=0;d<dim;++d) {
+    const double u=static_cast<double>(sanitize_f32(update[d]));
+    for(uint32_t k=0;k<num_streams;++k)scratch_wide_inputs_[k]=sanitize_f32(streams_flat[size_t(k)*dim+d]);
+    for(uint32_t s=0;s<num_streams;++s) {
+      double acc=static_cast<double>(scratch_wide_inject_[s])*u;
+      for(uint32_t k=0;k<num_streams;++k)
+        acc+=static_cast<double>(scratch_wide_coeffs_[size_t(s)*num_streams+k])*static_cast<double>(scratch_wide_inputs_[k]);
+      streams_flat[size_t(s)*dim+d]=std::isfinite(acc)?static_cast<float>(acc):0.0f;
     }
   }
 
-  std::memcpy(streams_flat, scratch_wide_res_.data(), total * sizeof(float));
   return true;
 }
 
@@ -1149,7 +1315,8 @@ bool CpuNemoChonkBackend::restore_state(const NemoChonkStateSnapshot& snap) {
   for (size_t l=0;l<dsa_kv_.size();++l)
     if (!ensure_dsa_rows(dsa_kv_[l],snap.dsa_layer_seq_lens[l])) return false;
 
-  // Commit bit-exact restore
+  // Commit bit-exact restore. A full restore supersedes an append mark.
+  append_checkpoint_active_=false;
   seq_len_ = snap.seq_len;
   state_epoch_ = snap.state_epoch;
   for (size_t l = 0U; l < gdp_states_.size(); ++l) {
@@ -1172,11 +1339,58 @@ bool CpuNemoChonkBackend::restore_state(const NemoChonkStateSnapshot& snap) {
     }else{
       copy_prefix(c.k_f32,snap.dsa_k_f32[l]);copy_prefix(c.v_f32,snap.dsa_v_f32[l]);
       copy_prefix(c.idx_k_f32,snap.dsa_idx_k_f32[l]);
+      const auto finite=[](const auto& v){return std::all_of(v.begin(),v.end(),[](float x){return std::isfinite(x);});};
+      c.k_f32_finite=finite(snap.dsa_k_f32[l]);
+      c.v_f32_finite=finite(snap.dsa_v_f32[l]);
+      c.idx_f32_finite=finite(snap.dsa_idx_k_f32[l]);
     }
     // Suffix bytes are unreachable and are overwritten on a later append.
     c.seq_len=snap.dsa_layer_seq_lens[l];
   }
 
+  return true;
+}
+
+bool CpuNemoChonkBackend::begin_append_checkpoint() {
+  if(!initialized_||append_checkpoint_active_)return false;
+  try {
+    append_saved_gdp_.resize(gdp_states_.size());
+    for(size_t l=0;l<gdp_states_.size();++l) {
+      append_saved_gdp_[l].conv_state=gdp_states_[l].conv_state;
+      append_saved_gdp_[l].recurrent_state=gdp_states_[l].recurrent_state;
+    }
+    append_saved_lengths_.resize(dsa_kv_.size());
+    for(size_t l=0;l<dsa_kv_.size();++l)append_saved_lengths_[l]=dsa_kv_[l].seq_len;
+  }catch(const std::bad_alloc&){return false;}
+   catch(const std::length_error&){return false;}
+  append_saved_seq_len_=seq_len_;
+  append_saved_epoch_=state_epoch_;
+  append_checkpoint_active_=true;
+  return true;
+}
+
+bool CpuNemoChonkBackend::rollback_append_checkpoint() {
+  if(!initialized_||!append_checkpoint_active_)return false;
+  // No old row can have been overwritten while the mark was active.
+  // Preserve all accepted KV bytes, trim only unpublished suffix lengths.
+  gdp_states_.swap(append_saved_gdp_);
+  for(size_t l=0;l<dsa_kv_.size();++l)dsa_kv_[l].seq_len=append_saved_lengths_[l];
+  seq_len_=append_saved_seq_len_;
+  state_epoch_=append_saved_epoch_;
+  append_checkpoint_active_=false;
+  return true;
+}
+
+bool CpuNemoChonkBackend::commit_append_checkpoint() {
+  if(!initialized_||!append_checkpoint_active_)return false;
+  append_checkpoint_active_=false;
+  return true;
+}
+
+bool CpuNemoChonkBackend::release_append_checkpoint_storage() noexcept {
+  if(append_checkpoint_active_)return false;
+  decltype(append_saved_gdp_){}.swap(append_saved_gdp_);
+  decltype(append_saved_lengths_){}.swap(append_saved_lengths_);
   return true;
 }
 

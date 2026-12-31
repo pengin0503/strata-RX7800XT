@@ -140,7 +140,7 @@ bool hot_eviction(k::KvStreamMap m, const Pools& slots, const Pools& host, const
         ck(cudaMemcpy(steps + first * k::kStepCount, st, sizeof(st), cudaMemcpyHostToDevice), "probe step");
         if (grouped) {
             k::KvResolveGroups g{};
-            g.ng = 1; g.map[0] = m; g.slots[0] = slots.attn(m.page_table); g.host[0] = host.p;
+            g.ng = 1; g.map[0] = m; g.map[0].n_slots = 7; g.slots[0] = slots.attn(m.page_table); g.host[0] = host.p;
             g.fmt[0] = k::kKvInt8; g.first[0] = first; g.ntok[0] = 1;
             k::kv_stream_resolve_groups(g, ids, steps, n, s, nullptr);
         } else {
@@ -237,6 +237,19 @@ bool cold_roundtrip(k::KvStreamMap m, const Pools& ref, const Pools& slots, k::K
     for (int j = 0; j < 4; ++j) ck(cudaMemset(planes(slots.p)[j], 0, expected[j].size()), "cold clear");
     k::kv_stage_from_host(slots.attn(identity), hp, k::kKvInt8, pages, s, nullptr);
     if (!compare(nullptr)) return false;
+    // Nonzero ring head and wrap: cold pages follow exactly the same packed expansion as staging.
+    // Shift the destination table's logical pages by choosing ring offset via b % pages.
+    // For the five-page source, a smaller ring drops the first two pages.
+    k::kv_ring_restore(slots.attn(identity),hp,k::kKvInt8,0,pages,pages-2,s,nullptr);
+    ck(cudaDeviceSynchronize(),"cold ring restore");
+    for (int j=0;j<4;++j) {
+        const auto bytes=expected[j].size()/pages;
+        std::vector<int8_t> data(bytes);
+        for(int p=2;p<pages;++p) {
+            ck(cudaMemcpy(data.data(),(int8_t*)planes(slots.p)[j]+bytes*(p%(pages-2)),bytes,cudaMemcpyDeviceToHost),"cold ring slot");
+            if(std::memcmp(data.data(),expected[j].data()+bytes*p,bytes)) return false;
+        }
+    }
     k::kv_stream_reset(m, nullptr);
     const int32_t request[] = {cells - 1, cells, pages, pages, 0, 4, 8, 12, 16};
     ck(cudaMemcpy(steps, request, sizeof(request), cudaMemcpyHostToDevice), "cold request");

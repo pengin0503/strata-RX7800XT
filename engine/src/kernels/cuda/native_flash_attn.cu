@@ -106,23 +106,27 @@ __device__ __forceinline__ float safe_expf(float diff) {
 // D=256,ncols=1,F16/F16; 128 threads, nthreads_KQ=nthreads_V=8,
 // four values (float2) per load, four V columns per iteration. Padded length256
 // gives ntiles_KV=ceil(256/D)=1, so the pinned launcher selects grid.y=1.
+template<bool General>
 STRATA_FA_LAUNCH_BOUNDS(128, 2)
 __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
                        const half* __restrict__ v, const int32_t* __restrict__ step,
                        int max_context, int padded_length, float scale, float* __restrict__ out, int32_t* __restrict__ status,
-                       const half* __restrict__ mask) {
+                       const half* __restrict__ mask, int kv_heads_runtime, int group_runtime, int idx_block_runtime) {
     const int lane = threadIdx.x, warp = threadIdx.y, tid = warp * 32 + lane;
     static_assert(strata::core::kCompiledGeometry.n_head % 2 == 0, "native_flash_attn requires even n_head");
     constexpr int kGqaGroup = (int)(strata::core::kCompiledGeometry.n_head / 2);
-    const int head = blockIdx.x, kv = head / kGqaGroup;
+    const int kv_heads = General ? kv_heads_runtime : 2;
+    const int idx_block = General ? idx_block_runtime : 4;
+    const int head = blockIdx.x, kv = head / (General ? group_runtime : kGqaGroup);
+    const std::size_t head_base = std::size_t(head)*256;
     const int width = step[kStepWidth], nkv = step[kStepNKv];
     const bool valid = width >= 1 && width <= max_context && nkv == width &&
-                       step[kStepPos] == width - 1 && step[kStepNBid] == width / 4;
+                       step[kStepPos] == width - 1 && step[kStepNBid] == width / idx_block;
     if (head == 0 && tid == 0)
         *status = valid ? kNativeFlashAttnSuccess : kNativeFlashAttnUnsupportedStep;
     if (!valid) {
-        out[head * 256 + tid] = __int_as_float(0x7fc00000);
-        out[head * 256 + tid + 128] = __int_as_float(0x7fc00000);
+        out[head_base + tid] = __int_as_float(0x7fc00000);
+        out[head_base + tid + 128] = __int_as_float(0x7fc00000);
         return;
     }
     float2 qreg[16];
@@ -140,8 +144,8 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int d = 2 * (i + j);
-            qreg[i0 / 8 + j] = make_float2(q[head * 256 + d] * scale,
-                                          q[head * 256 + d + 1] * scale);
+            qreg[i0 / 8 + j] = make_float2(q[head_base + d] * scale,
+                                          q[head_base + d + 1] * scale);
         }
     }
     for (int base = 0; base < padded_length; base += 128) {
@@ -158,7 +162,7 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
                     const int d = 2 * (i + j);
                     float a = 0.0f, b = 0.0f;
                     if (cell < width) {
-                        const half* kp = k + (static_cast<int64_t>(cell) * 2 + kv) * 256 + d;
+                        const half* kp = k + (static_cast<int64_t>(cell) * kv_heads + kv) * 256 + d;
                         if (k_aligned4) {
                             const float2 kf = __half22float2(__ldg(reinterpret_cast<const half2*>(kp)));
                             a = kf.x; b = kf.y;
@@ -199,7 +203,7 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
                     const int d = 2 * (i + j);
                     float a = 0.0f, b = 0.0f;
                     if (cell < width) {
-                        const half* vp = v + (static_cast<int64_t>(cell) * 2 + kv) * 256 + d;
+                        const half* vp = v + (static_cast<int64_t>(cell) * kv_heads + kv) * 256 + d;
                         if (v_aligned4) {
                             const float2 vf = __half22float2(__ldg(reinterpret_cast<const half2*>(vp)));
                             a = vf.x; b = vf.y;
@@ -258,7 +262,7 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
             for (int group = 0; group < 4; ++group)
                 result += tile[w * 4 * 256 + group * 256 + i0 + tid];
         }
-        out[head * 256 + i0 + tid] = valid_sum ? (result / sum) : 0.0f;
+        out[head_base + i0 + tid] = valid_sum ? (result / sum) : 0.0f;
     }
 }
 struct Span { const void* p; std::size_t n, alignment; };
@@ -281,15 +285,20 @@ void native_flash_attn_short_step(const float* q, const uint16_t* k, const uint1
                                   const QsaShapes& shapes, float* output, int32_t* status,
                                   const uint16_t* mask, void* stream) {
     constexpr int kNH = (int) strata::core::kCompiledGeometry.n_head;
-    if (!stream || shapes.n_head != kNH || shapes.n_head_kv != 2 || shapes.head_dim != 256 ||
-        shapes.idx_block != 4 || shapes.idx_top_k < 256 || capacity < 256 ||
-        uint64_t(capacity) > std::numeric_limits<std::size_t>::max() / 1024 ||
-        max_context < 1 || max_context > 256)
-        throw std::invalid_argument("native FlashAttention supports only compiled n_headx256/KV2x256, capacity>=256 and context1..256 on an explicit stream");
-    const std::size_t kv_bytes = std::size_t(capacity) * 1024;
-    const Span spans[] = {{q, (std::size_t) kNH * 256 * 4, 4}, {k, kv_bytes, 2}, {v, kv_bytes, 2},
-                          {step, kStepCount * 4, 4}, {output, (std::size_t) kNH * 256 * 4, 4},
-                          {status, 4, 4}, {mask, 256 * 2, 2}};
+    if (!stream || shapes.n_head <= 0 || shapes.n_head > INT32_MAX ||
+        shapes.n_head_kv <= 0 || shapes.n_head_kv > shapes.n_head ||
+        shapes.n_head % shapes.n_head_kv || shapes.head_dim != 256 ||
+        shapes.idx_block <= 0 || shapes.idx_block > INT32_MAX ||
+        max_context < 1 || max_context > 256 || capacity < max_context ||
+        qsa_selection_width(max_context, shapes) != max_context ||
+        uint64_t(capacity) > SIZE_MAX / 512 / uint64_t(shapes.n_head_kv) ||
+        uint64_t(shapes.n_head) > SIZE_MAX / 1024)
+        throw std::invalid_argument("native FlashAttention requires full-identity selection, D256, valid grouped heads, context1..256 and an explicit stream");
+    const std::size_t kv_bytes = std::size_t(capacity) * std::size_t(shapes.n_head_kv) * 512;
+    const std::size_t q_bytes = std::size_t(shapes.n_head) * 1024;
+    const Span spans[] = {{q, q_bytes, 4}, {k, kv_bytes, 2}, {v, kv_bytes, 2},
+                          {step, kStepCount * 4, 4}, {output, q_bytes, 4},
+                          {status, 4, 4}, {mask, std::size_t(max_context) * 2, 2}};
     validate_spans(spans, mask ? 7 : 6);
 #if defined(__HIP_PLATFORM_AMD__)
     namespace bridge_b = strata::kernels::gfx1101_bridge_b;
@@ -306,8 +315,16 @@ void native_flash_attn_short_step(const float* q, const uint16_t* k, const uint1
         bridge_b::flash_k5v4::flash_decode_persistent_scratch_bytes() == 0u;
     (void)k5v4_bridge_eligible;
 #endif
-    attend<<<kNH, dim3(32, 4), 0, static_cast<cudaStream_t>(stream)>>>(q, reinterpret_cast<const half*>(k),
-        reinterpret_cast<const half*>(v), step, max_context, 256, 0.0625f, output, status, reinterpret_cast<const half*>(mask));
+    const int group = int(shapes.n_head / shapes.n_head_kv);
+    const auto launch = [&](auto kernel) {
+        kernel<<<unsigned(shapes.n_head), dim3(32,4), 0, static_cast<cudaStream_t>(stream)>>>(
+            q,reinterpret_cast<const half*>(k),reinterpret_cast<const half*>(v),step,max_context,256,
+            0.0625f,output,status,reinterpret_cast<const half*>(mask),int(shapes.n_head_kv),group,int(shapes.idx_block));
+    };
+    if (shapes.n_head == kNH && shapes.n_head_kv == 2 && shapes.idx_block == 4)
+        launch(attend<false>);
+    else
+        launch(attend<true>);
     const auto result = cudaGetLastError();
     if (result != cudaSuccess)
         throw std::runtime_error(std::string("native FlashAttention launch: ") + cudaGetErrorString(result));

@@ -11,7 +11,7 @@ export function modelReservation(model, config, hardware, gpuIds, checkCapacity 
   const expert = Object.fromEntries((Array.isArray(config?.expert) ? config.expert : []).map(p => [p.id, p.value]));
   const label = config?.beginner?.contextLength === 'recommended' ? '128k' : config?.beginner?.contextLength;
   const context = Number.parseInt(String(label ?? '128k'), 10) * 1024;
-  if (!Number.isFinite(context) || context < 1024 || (checkCapacity && context > model.contextMax)) {
+  if (!Number.isFinite(context) || context < 1024 || (checkCapacity && model.local?.contextDeclared!==false && context > model.contextMax)) {
     throw new Error('Choose a supported conversation context.');
   }
   const gpus = Array.isArray(hardware?.gpus) ? hardware.gpus : [];

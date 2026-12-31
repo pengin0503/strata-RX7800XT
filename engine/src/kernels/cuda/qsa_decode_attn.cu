@@ -625,7 +625,7 @@ constexpr float kAttnScale = 0.0625f;  // exact 1.0f / sqrtf(256.0f)
 static_assert(HD == 256, "kAttnScale assumes HD == 256 (1/sqrt(256) == 0.0625f)");
 
 AttnScratchLayout make_scratch_layout(int64_t cap, const QsaShapes& s, float* scratch, bool batched = true) {
-    const int64_t n_chunks64 = (cap + CHUNK - 1) / CHUNK;
+    const int64_t n_chunks64 = (cap - 1) / CHUNK + 1;
     const int n_chunks = (int) n_chunks64;
     const size_t n_ch_heads = (size_t) n_chunks64 * (size_t) s.n_head;
     float* pm = scratch + n_ch_heads * (size_t) HD;
@@ -810,12 +810,36 @@ void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, c
 
 bool valid_attn_geom(const QsaShapes& s, int64_t cap, const float* q, const float* attn,
                      const float* scratch, const int32_t* ids, const int32_t* steps) {
-    const int64_t n_chunks = (cap > 0) ? ((cap + CHUNK - 1) / CHUNK) : 0;
-    return s.head_dim == HD && s.n_head_kv > 0 && s.n_head == (int64_t) G * s.n_head_kv &&
-           s.page_size > 0 && cap > 0 && cap <= INT32_MAX &&
-           ::strata::core::rdna3_v0238::check_grid_dim_fits_u32(n_chunks) &&
-           ::strata::core::rdna3_v0238::check_grid_dim_fits_u32(s.n_head_kv) &&
+    const int64_t n_chunks = (cap > 0) ? ((cap - 1) / CHUNK + 1) : 0;
+    return s.head_dim == HD && s.n_head_kv > 0 && s.n_head_kv <= 65535 &&
+           s.n_head == (int64_t) G * s.n_head_kv && s.page_size > 0 && s.page_size <= INT32_MAX &&
+           cap > 0 && cap <= INT32_MAX && n_chunks <= INT32_MAX &&
+           qsa_decode_attn_scratch_floats(cap,s) != 0 &&
            q && attn && scratch && ids && steps;
+}
+
+bool valid_batch_span(int64_t n_q, int64_t cap, const QsaShapes& s) {
+    const uint64_t stride = qsa_decode_attn_scratch_floats(cap,s);
+    return n_q > 0 && stride && uint64_t(n_q) <= SIZE_MAX/sizeof(float)/stride &&
+        uint64_t(n_q) <= SIZE_MAX/sizeof(float)/uint64_t(s.n_head*HD) &&
+        uint64_t(n_q) <= SIZE_MAX/sizeof(int32_t)/uint64_t(cap) &&
+        uint64_t(n_q) <= SIZE_MAX/sizeof(int32_t)/kStepCount;
+}
+void launch_batch_chunks(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                        int64_t cap,const QsaShapes& s,float* scratch,float* attn,int64_t n_q,
+                        cudaStream_t st,int kernel,int merge,bool allow_photon = true) {
+    const size_t stride=qsa_decode_attn_scratch_floats(cap,s);
+    const size_t q_stride=size_t(s.n_head)*HD;
+    for (int64_t off=0;off<n_q;) {
+        const int64_t count=n_q-off > 65535 ? 65535 : n_q-off;
+        if (q)
+            launch_chunks_batch(q+size_t(off)*q_stride,pools,ids+size_t(off)*cap,steps+size_t(off)*kStepCount,
+                                cap,s,scratch+size_t(off)*stride,count,st,kernel);
+        if (attn)
+            launch_merge_batch(steps+size_t(off)*kStepCount,cap,s,scratch+size_t(off)*stride,
+                               attn+size_t(off)*q_stride,count,merge,st,allow_photon);
+        off+=count;
+    }
 }
 
 bool valid_attn_pools(const QsaAttnPools& p, int kv_mode) {
@@ -832,13 +856,12 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return;
     if (!valid_attn_geom(s, cap, q, attn, scratch, ids, steps) ||
-        !valid_attn_pools(pools, attn_kernel_mode(pools)) || n_q > 65535) {
+        !valid_attn_pools(pools, attn_kernel_mode(pools)) || !valid_batch_span(n_q,cap,s)) {
         std::fprintf(stderr, "qsa_decode_attn_batch: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
     cudaStream_t st = (cudaStream_t) stream;
-    launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
-    launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
+    launch_batch_chunks(q,pools,ids,steps,cap,s,scratch,attn,n_q,st,-1,attn_merge_v2());
     check_attn_cuda("qsa_decode_attn_batch");
 }
 
@@ -1076,8 +1099,10 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
 
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
     if (cap <= 0 || s.n_head <= 0) return 64;
-    const int64_t chunks = (cap + CHUNK - 1) / CHUNK;
-    return (uint64_t) chunks * (uint64_t) s.n_head * (HD + 2) + 64;
+    const int64_t chunks = (cap - 1) / CHUNK + 1;
+    const uint64_t max_floats=SIZE_MAX/sizeof(float);
+    if (uint64_t(s.n_head) > (max_floats-64)/(HD+2)/uint64_t(chunks)) return 0;
+    return uint64_t(chunks)*uint64_t(s.n_head)*(HD+2)+64;
 }
 
 void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* step,
@@ -1134,26 +1159,31 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                  int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, int daily_chunk,
                                  void* stream) {
-    if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head_kv <= 0 || s.page_size <= 0 ||
-        s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || cap > INT32_MAX || !scratch ||
-        !q || !ids || !steps || !valid_attn_pools(pools, attn_kernel_mode(pools)) ||
+    if (!valid_attn_geom(s,cap,q,q,scratch,ids,steps) || !valid_batch_span(n_q,cap,s) ||
+        !valid_attn_pools(pools, attn_kernel_mode(pools)) ||
         (daily_chunk != 0 && daily_chunk != 1)) {
         std::fprintf(stderr, "qsa_decode_attn_chunks_only: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
-    launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, (cudaStream_t) stream, daily_chunk);
+    launch_batch_chunks(q,pools,ids,steps,cap,s,scratch,nullptr,n_q,(cudaStream_t)stream,daily_chunk,0,false);
     check_attn_cuda("qsa_decode_attn_chunks_only");
 }
 
 void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShapes& s, const float* scratch,
                                 float* attn, int64_t n_q, int v2, void* stream) {
-    if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head_kv <= 0 ||
-        s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || cap > INT32_MAX || !scratch ||
-        (v2 != 0 && v2 != 1 && v2 != 2) || !steps || !attn) {
+    if (!valid_attn_geom(s,cap,attn,attn,scratch,steps,steps) || !valid_batch_span(n_q,cap,s) ||
+        (v2 != 0 && v2 != 1 && v2 != 2)) {
         std::fprintf(stderr, "qsa_decode_attn_merge_only: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
-    launch_merge_batch(steps, cap, s, scratch, attn, n_q, v2, (cudaStream_t) stream, /*allow_photon=*/false);
+    // No chunk launch: scratch already contains all per-query partials.
+    const size_t stride=qsa_decode_attn_scratch_floats(cap,s);
+    for (int64_t off=0;off<n_q;) {
+        const int64_t count=n_q-off > 65535 ? 65535 : n_q-off;
+        launch_merge_batch(steps+size_t(off)*kStepCount,cap,s,scratch+size_t(off)*stride,
+                           attn+size_t(off)*s.n_head*HD,count,v2,(cudaStream_t)stream,false);
+        off+=count;
+    }
     check_attn_cuda("qsa_decode_attn_merge_only");
 }
 

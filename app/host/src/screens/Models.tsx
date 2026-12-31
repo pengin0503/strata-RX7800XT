@@ -46,7 +46,7 @@ function ModelLibraryScreen({ embedded = false, contextOverride, onChoose }: {
     const version = versions.find(v => v.id === selected) ?? versions.find(v => v.id === running?.id) ?? recommended ?? versions[0];
     if (!version)
         return <Screen title={tr("Model")}><p>{tr("No model versions are available.")}</p></Screen>;
-    function planningLabel(v: typeof version) { const preview = planMemory(estimate(v, hardware, execution(undefined, context)), hardware, 'shared',1,false); return Number.isFinite(v.contextMax) && context > v.contextMax ? 'Context too long' : !preview ? 'Fit unknown' : !preview.cacheFits ? 'Context needs more memory' : preview.total>preview.budget ? 'More resident memory needed' : 'Fits in memory'; }
+    function planningLabel(v: typeof version) { const preview = planMemory(estimate(v, hardware, execution(undefined, context)), hardware, 'shared',1,false); return v.local?.contextDeclared!==false && Number.isFinite(v.contextMax) && context > v.contextMax ? 'Context too long' : !preview ? 'Fit unknown' : !preview.cacheFits ? 'Context needs more memory' : preview.total>preview.budget ? 'More resident memory needed' : 'Fits in memory'; }
     const fit = versionFit(version, hardware, context), loaded = version.id === library.loaded, installed = ['loaded', 'installed'].includes(version.state), working = ['loading', 'downloading', 'unloading'].includes(version.state);
     const freeGb = library.disk?.freeGb;
     const usedGb = library.disk?.usedGb;

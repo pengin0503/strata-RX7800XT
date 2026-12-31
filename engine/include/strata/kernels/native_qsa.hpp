@@ -10,7 +10,9 @@ bool native_qsa_enabled();
 // Pinned single-token CUDA F32 arithmetic from llama.cpp
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d. No allocation or synchronization;
 // both functions require a nonnull caller-owned stream and four-byte alignment.
-// Positive dimensions with n_cols*n_rows (or head_dim*n_head) <= INT_MAX.
+// Positive dimensions with representable byte spans and device grids.
+// Optional STRATA_NATIVE_QSA_NORM_REG_CACHE=1 / STRATA_NATIVE_QSA_GATE_VECTOR4=1
+// reuse exact register inputs and vectorize aligned gate traffic; both default OFF.
 // Finite inputs and finite intermediate sums/products are caller preconditions.
 
 // Contiguous input/output [n_cols,n_rows], gamma[n_cols] broadcast over rows.

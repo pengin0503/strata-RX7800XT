@@ -22,6 +22,18 @@ int main() {
         check(!fence.valid()&&words==old,"64-bit fence cannot wrap");
     }
 
+    {
+        std::array<uint32_t,32> commands{};
+        sdma6::CommandWriter w{commands.data(),commands.size(),0};
+        sdma6::LinearCopyRuns runs;
+        // Each packet is disjoint, but the merged source/destination
+        // would alias. Preserve ordered copies instead of merging.
+        runs.add(w,0x1000,0x1100,256);
+        runs.add(w,0x1100,0x1200,256);
+        runs.flush(w);
+        check(w.valid()&&w.count_dw==14&&commands[1]==255&&commands[8]==255,
+              "adjacent ordered copy chain cannot coalesce into overlapping COPY");
+    }
     static_assert(valid_strided_host_span(2,3,9));
     static_assert(!valid_strided_host_span(2,3,uint64_t(PTRDIFF_MAX)));
     static_assert(valid_strided_host_span(1,3,uint64_t(PTRDIFF_MAX)));
@@ -55,6 +67,20 @@ int main() {
         check(!ring.copy_back(0,0x2000,4)&&submitted==before,"null source address");
         check(!ring.copy_back(0x1000,0x1001,4)&&submitted==before,"overlapping copy_back");
         check(!ring.upload_tensor(src.data(),0,1)&&submitted==before,"null destination address");
+    }
+    {
+        SdmaStagingRing ring(slots,&fence,0x3000,submit,wrong_wait);
+        const auto before=submitted;
+        check(!ring.upload_tensor(host.data(),0x2000,8)&&submitted==before,
+              "host source aliases staging slot");
+        check(!ring.upload_rows(host.data(),0x2000,2,3,4)&&submitted==before,
+              "strided host source aliases staging slot");
+        check(!ring.upload_tensor(src.data(),0x3000,4)&&submitted==before,
+              "upload cannot overwrite its own completion fence");
+        check(!ring.upload_tensor(src.data(),0x1000,8)&&submitted==before,
+              "upload cannot overwrite staging source");
+        check(!ring.copy_back(0x2000,0x3000,4)&&submitted==before,
+              "copyback cannot overwrite completion fence");
     }
     {
         auto overlapping=slots;overlapping[1].host_ptr=host.data()+4;

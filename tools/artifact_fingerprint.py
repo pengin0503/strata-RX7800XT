@@ -52,10 +52,13 @@ class Fingerprint:
 
 
 def _hash_stream(fd):
-    full, head = hashlib.sha256(), hashlib.sha256()
-    remaining = HEAD_BYTES
-    # Reuse one exact read buffer; small HSACO modules do not allocate 8 MiB.
-    storage = bytearray(max(1,min(os.fstat(fd.fileno()).st_size,8 * 1024 * 1024)))
+    size = os.fstat(fd.fileno()).st_size
+    full = hashlib.sha256()
+    # HSACOs and other small artifacts have identical full and head hashes.
+    # The caller revalidates the descriptor revision before publication.
+    head = hashlib.sha256() if size > HEAD_BYTES else None
+    remaining = HEAD_BYTES if head is not None else 0
+    storage = bytearray(max(1,min(size,8 * 1024 * 1024)))
     view = memoryview(storage)
     while n := fd.readinto(storage):
         chunk = view[:n]
@@ -64,7 +67,8 @@ def _hash_stream(fd):
             take = min(remaining, n)
             head.update(chunk[:take])
             remaining -= take
-    return full.hexdigest(), head.hexdigest()
+    digest = full.hexdigest()
+    return digest, head.hexdigest() if head is not None else digest
 
 
 def _connection(path: Path):
@@ -102,7 +106,9 @@ def fingerprint_many(paths, *, cache_path: Path | None = DEFAULT_CACHE,
         if not stat.S_ISREG(st.st_mode):
             raise OSError(f"not a regular artifact: {path}")
         stamps.append(stat_identity(st))
-    known = {} if memo is None else dict(memo)
+    # Point lookup into caller's previously verified memo; publish only the
+    # new records once all paths have been revalidated. No O(memo) copy.
+    known = {}
     pending = {}
     out = []
     with ExitStack() as stack:
@@ -116,21 +122,32 @@ def fingerprint_many(paths, *, cache_path: Path | None = DEFAULT_CACHE,
                 db.commit()
             except (sqlite3.Error, OSError):
                 db = None
+        cached = {}
+        if db is not None:
+            try:
+                # SQLite parameter batching is an I/O optimization, not an
+                # artifact count cap. Avoid querying the same inode twice.
+                keys = [":".join(map(str, ident)) for ident in dict.fromkeys(stamps)
+                        if memo is None or memo.get(ident) is None]
+                for offset in range(0, len(keys), 256):
+                    chunk = keys[offset:offset+256]
+                    query = "SELECT stamp,full,head FROM hashes WHERE stamp IN (" + ",".join("?" for _ in chunk) + ")"
+                    for key,full,head in db.execute(query,chunk):
+                        if all(isinstance(v,str) and _DIGEST.fullmatch(v) for v in (full,head)):
+                            cached[key] = (full,head)
+            except sqlite3.Error:
+                db = None
+                cached.clear()
         for path, ident in zip(paths, stamps):
             fp = known.get(ident)
+            if fp is None and memo is not None:
+                fp = memo.get(ident)
             if fp is None:
                 with open_regular(path) as fd:
                     if ident != stat_identity(os.fstat(fd.fileno())):
                         raise OSError(f"artifact changed before verifying: {path}")
                     key = ":".join(map(str, ident))
-                    vals = None
-                    if db is not None:
-                        try:
-                            row = db.execute("SELECT full,head FROM hashes WHERE stamp=?", (key,)).fetchone()
-                            if row and len(row)==2 and all(isinstance(v,str) and _DIGEST.fullmatch(v) for v in row):
-                                vals = row
-                        except sqlite3.Error:
-                            db = None
+                    vals = cached.get(key)
                     hit = vals is not None
                     full, head = vals if hit else _hash_stream(fd)
                     if ident != stat_identity(os.fstat(fd.fileno())):

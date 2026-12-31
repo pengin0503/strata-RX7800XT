@@ -53,6 +53,7 @@ bool VmmRange::reserve(uint64_t bytes) {
     assert(bytes == sizeof memory && pending.empty());
     base_ = (uintptr_t) memory;
     h_.assign(bytes / G, 0);
+    gran_=G;access_bits_.reset((int64_t)h_.size());
     mapped_count_ = 0;
     std::memset(memory, 0xab, bytes);
     std::fill_n(writable, 12, false);
@@ -74,7 +75,7 @@ bool VmmRange::commit_run(int64_t lo, int64_t hi) {
     trace.insert(trace.end(), {20, int(lo), int(hi)});
     const bool ok = lo != fail_access;
     for (int64_t i = lo; i < hi; ++i) {
-        if (ok) writable[i] = true;
+        if (ok) {writable[i] = true;access_bits_.set_bit(i); }
         else unmap(i);
     }
     return ok;
@@ -84,6 +85,7 @@ VmmChunk VmmRange::unmap(int64_t i) {
     trace.insert(trace.end(), {40, int(i)});
     if (i == fail_unmap) return 0;
     writable[i] = false;
+    access_bits_.clear_bit(i);
     --mapped_count_;
     return std::exchange(h_[i], 0);
 }

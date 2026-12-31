@@ -207,10 +207,11 @@ class SwapAndFaultSnapshot:
     pswpout: int = 0
     pgmajfault: int = 0
     swaps_active_count: int = 0
+    observed: bool = True  # synthetic callers explicitly provide counters
 
     @property
     def zero_ssd_ok(self) -> bool:
-        return self.swap_used_kb == 0
+        return self.observed and self.swap_used_kb == 0
 
 
 @dataclass
@@ -259,6 +260,7 @@ class LiveTelemetrySummary:
     swap_peak_kb: int = 0
     swap_delta_in: int = 0
     swap_delta_out: int = 0
+    swap_observed: bool = False
     pgmajfault_delta: int = 0
     process_max_rss_mib: float = 0.0
     thermal_throttle_suspected: bool = False
@@ -387,7 +389,7 @@ def _parse_active_power_profile(path: Path) -> Optional[str]:
 
 
 def _read_hwmon_metrics(
-    dev_dir: Path,
+    dev_dir: Path, *, want_sclk: bool = True, want_mclk: bool = True,
 ) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float], Optional[int], Optional[int], Optional[int]]:
     """Return (edge_c, junction_c, mem_c, power_w, fan_rpm, sclk_fb_mhz, mclk_fb_mhz)."""
     hwmon_root = dev_dir / "hwmon"
@@ -402,6 +404,7 @@ def _read_hwmon_metrics(
     hwmon_dir = hwmon_dirs[0]
 
     labeled_temps: Dict[str, float] = {}
+    input_temps: Dict[str, float] = {}
     try:
         temp_inputs = sorted(hwmon_dir.glob("temp*_input"))
     except OSError:
@@ -411,6 +414,7 @@ def _read_hwmon_metrics(
         if raw is None:
             continue
         temp_c = round(raw / 1000.0, 1)
+        input_temps[input_path.name] = temp_c
         label_path = input_path.with_name(input_path.name.replace("_input", "_label"))
         label = (_read_text(label_path) or "").strip().lower()
         if label:
@@ -420,8 +424,7 @@ def _read_hwmon_metrics(
         for lbl in labels:
             if lbl in labeled_temps:
                 return labeled_temps[lbl]
-        raw = _read_int(hwmon_dir / fallback_name)
-        return round(raw / 1000.0, 1) if raw is not None else None
+        return input_temps.get(fallback_name)
 
     edge_c = _pick_temp(("edge",), "temp1_input")
     junction_c = _pick_temp(("junction", "hotspot"), "temp2_input")
@@ -434,9 +437,9 @@ def _read_hwmon_metrics(
 
     fan_rpm = _read_int(hwmon_dir / "fan1_input")
 
-    raw_f1 = _read_int(hwmon_dir / "freq1_input")
+    raw_f1 = _read_int(hwmon_dir / "freq1_input") if want_sclk else None
     sclk_fb = int(round(raw_f1 / 1_000_000.0)) if raw_f1 is not None and raw_f1 > 0 else None
-    raw_f2 = _read_int(hwmon_dir / "freq2_input")
+    raw_f2 = _read_int(hwmon_dir / "freq2_input") if want_mclk else None
     mclk_fb = int(round(raw_f2 / 1_000_000.0)) if raw_f2 is not None and raw_f2 > 0 else None
 
     return edge_c, junction_c, mem_c, power_w, fan_rpm, sclk_fb, mclk_fb
@@ -563,7 +566,7 @@ def read_gpu_telemetry_sample(
         sclk = _parse_dpm_active_clock_mhz(dev / "pp_dpm_sclk")
         mclk = _parse_dpm_active_clock_mhz(dev / "pp_dpm_mclk")
         profile = _parse_active_power_profile(dev / "pp_power_profile_mode")
-        edge_c, junc_c, mem_c, power_w, fan_rpm, sclk_fb, mclk_fb = _read_hwmon_metrics(dev)
+        edge_c, junc_c, mem_c, power_w, fan_rpm, sclk_fb, mclk_fb = _read_hwmon_metrics(dev,want_sclk=sclk is None,want_mclk=mclk is None)
 
         vram_tot_mib = round(vram_tot_b / BYTES_PER_MIB, 2) if vram_tot_b is not None else None
         vram_used_mib = round(vram_used_b / BYTES_PER_MIB, 2) if vram_used_b is not None else None
@@ -611,17 +614,22 @@ def read_swap_and_fault_snapshot(
     vmstat_path: Path = Path("/proc/vmstat"),
     swaps_path: Path = Path("/proc/swaps"),
 ) -> SwapAndFaultSnapshot:
-    snap = SwapAndFaultSnapshot()
+    snap = SwapAndFaultSnapshot(observed=False)
+    vals: Dict[str, int] = {}
+    invalid=set()
     mem_txt = _read_text(meminfo_path)
+    required_mem={"SwapTotal","SwapFree"}
     if mem_txt:
-        vals: Dict[str, int] = {}
         for line in mem_txt.splitlines():
             parts = line.split()
-            if len(parts) >= 2:
-                try:
-                    vals[parts[0].rstrip(":")] = int(parts[1])
-                except ValueError:
-                    continue
+            if not parts:
+                continue
+            key=parts[0].rstrip(":")
+            if key not in ("MemTotal","MemAvailable","SwapTotal","SwapFree"):
+                continue
+            if key in vals or len(parts)!=3 or parts[2]!="kB" or not parts[1].isascii() or not parts[1].isdecimal():
+                invalid.add(key);continue
+            vals[key]=int(parts[1])
         mem_tot_kb = vals.get("MemTotal", 0)
         mem_avail_kb = vals.get("MemAvailable", 0)
         snap.mem_total_mib = round(mem_tot_kb / KIB_PER_MIB, 2)
@@ -631,17 +639,20 @@ def read_swap_and_fault_snapshot(
         snap.swap_free_kb = vals.get("SwapFree", snap.swap_total_kb)
         snap.swap_used_kb = max(0, snap.swap_total_kb - snap.swap_free_kb)
 
+    counters = {}
     vm_txt = _read_text(vmstat_path)
     if vm_txt:
         for line in vm_txt.splitlines():
             parts = line.split()
-            if len(parts) >= 2:
-                key = parts[0]
-                if key in ("pswpin", "pswpout", "pgmajfault"):
-                    try:
-                        setattr(snap, key, int(parts[1]))
-                    except ValueError:
-                        continue
+            if not parts or parts[0] not in ("pswpin","pswpout","pgmajfault"):
+                continue
+            key=parts[0]
+            if key in counters or len(parts)!=2 or not parts[1].isascii() or not parts[1].isdecimal():
+                invalid.add(key);continue
+            counters[key]=int(parts[1]);setattr(snap,key,counters[key])
+    required_vm={"pswpin","pswpout"}
+    snap.observed=(required_mem<=vals.keys() and required_vm<=counters.keys()
+                   and not (required_mem|required_vm)&invalid and snap.swap_free_kb<=snap.swap_total_kb)
 
     swaps_txt = _read_text(swaps_path)
     if swaps_txt:
@@ -712,13 +723,15 @@ class BackgroundTelemetrySampler:
         self._lock = threading.Lock()
         self._started: bool = False
         self._stopped: bool = False
+        self._generation = 0
+        self._sampling_complete = False
         self._start_mono: float = 0.0
         self._last_duration_s: float = 0.0
         self._gpu_samples: List[GpuTelemetrySample] = []
         self._swap_samples: List[SwapAndFaultSnapshot] = []
         self._rss_max_mib: float = 0.0
 
-    def _collect_once(self) -> None:
+    def _collect_once(self, generation: int, pid: Optional[int]) -> None:
         try:
             g = self._gpu_probe()
         except Exception:
@@ -726,9 +739,8 @@ class BackgroundTelemetrySampler:
         try:
             s = self._swap_probe()
         except Exception:
-            s = SwapAndFaultSnapshot()
+            s = SwapAndFaultSnapshot(observed=False)
         rss_peak = 0.0
-        pid = self._pid
         if pid is not None and pid > 0:
             try:
                 rss, hwm = self._rss_probe(pid)
@@ -736,21 +748,27 @@ class BackgroundTelemetrySampler:
             except Exception:
                 rss_peak = 0.0
         with self._lock:
+            if generation != self._generation:
+                return
             self._gpu_samples.append(g)
             self._swap_samples.append(s)
             if rss_peak > self._rss_max_mib:
                 self._rss_max_mib = rss_peak
 
-    def _run_loop(self) -> None:
-        while not self._stop_event.wait(self.interval_s):
-            self._collect_once()
+    def _run_loop(self, stop_event, generation, pid) -> None:
+        while not stop_event.wait(self.interval_s):
+            self._collect_once(generation,pid)
 
     def start(self, pid: Optional[int] = None) -> "BackgroundTelemetrySampler":
         if self._thread is not None and self._thread.is_alive():
             return self
         self._pid = pid
-        self._stop_event.clear()
+        # A timed-out old probe retains its own stop event and generation.
+        # Never clear the event it relies on or publish into the next run.
+        self._stop_event = threading.Event()
         with self._lock:
+            self._generation += 1
+            generation=self._generation
             self._gpu_samples.clear()
             self._swap_samples.clear()
             self._rss_max_mib = 0.0
@@ -758,9 +776,10 @@ class BackgroundTelemetrySampler:
         self._last_duration_s = 0.0
         self._started = True
         self._stopped = False
-        self._collect_once()  # Synchronous baseline sample (guarantees >=1 sample even for <200ms runs)
+        self._sampling_complete = True
+        self._collect_once(generation,pid)  # synchronous baseline for short runs
         self._thread = threading.Thread(
-            target=self._run_loop,
+            target=self._run_loop,args=(self._stop_event,generation,pid),
             name="rx7800xt-telemetry-sampler",
             daemon=True,
         )
@@ -771,23 +790,31 @@ class BackgroundTelemetrySampler:
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=max(1.0, self.interval_s * 5.0))
+            if self._thread.is_alive():
+                with self._lock:
+                    self._generation += 1
+                    self._sampling_complete = False
             self._thread = None
         if not self._started:
             return LiveTelemetrySummary()
         if not self._stopped:
-            self._collect_once()  # Synchronous final sample
+            if self._sampling_complete:
+                self._collect_once(self._generation,self._pid)  # synchronous final sample
             self._last_duration_s = max(0.0, time.monotonic() - self._start_mono)
             self._stopped = True
         with self._lock:
             gpu_samples = list(self._gpu_samples)
             swap_samples = list(self._swap_samples)
             rss_max = self._rss_max_mib
-        return aggregate_telemetry_samples(
+        result=aggregate_telemetry_samples(
             gpu_samples=gpu_samples,
             swap_samples=swap_samples,
             duration_s=self._last_duration_s,
             process_max_rss_mib=rss_max,
         )
+        if not self._sampling_complete:
+            result.swap_observed=False
+        return result
 
     def __enter__(self) -> "BackgroundTelemetrySampler":
         return self.start()
@@ -828,6 +855,9 @@ def aggregate_telemetry_samples(
 
     ram_avail_vals = [s.mem_avail_mib for s in swap_samples if s.mem_total_mib > 0 or s.mem_avail_mib > 0]
     swap_peak_kb = max((s.swap_used_kb for s in swap_samples), default=0)
+    swap_observed = bool(swap_samples) and all(s.observed for s in swap_samples) and all(
+        swap_samples[i].pswpin>=swap_samples[i-1].pswpin and swap_samples[i].pswpout>=swap_samples[i-1].pswpout
+        for i in range(1,len(swap_samples)))
     swap_delta_in = max(0, swap_samples[-1].pswpin - swap_samples[0].pswpin) if len(swap_samples) >= 2 else 0
     swap_delta_out = max(0, swap_samples[-1].pswpout - swap_samples[0].pswpout) if len(swap_samples) >= 2 else 0
     pgmajfault_delta = max(0, swap_samples[-1].pgmajfault - swap_samples[0].pgmajfault) if len(swap_samples) >= 2 else 0
@@ -857,6 +887,7 @@ def aggregate_telemetry_samples(
         swap_peak_kb=swap_peak_kb,
         swap_delta_in=swap_delta_in,
         swap_delta_out=swap_delta_out,
+        swap_observed=swap_observed,
         pgmajfault_delta=pgmajfault_delta,
         process_max_rss_mib=round(process_max_rss_mib, 2),
         thermal_throttle_suspected=(junc_max is not None and junc_max >= THERMAL_THROTTLE_JUNCTION_C),
@@ -877,32 +908,59 @@ def _last_match(pattern: re.Pattern[str], text: str) -> Optional[re.Match[str]]:
 
 
 def _extract_nemochonk_timings_json(text: str) -> Optional[Dict[str, Any]]:
-    """Find the last Nemochonk JSON payload containing `timings` or `ttft_first_token_ms`."""
-    candidates: List[str] = []
-    stripped = text.strip()
-    if stripped.startswith("{") and stripped.endswith("}"):
-        candidates.append(stripped)
-    for line in text.splitlines():
-        ls = line.strip()
-        if ls.startswith("data:"):
-            ls = ls[5:].strip()
-        if ls.startswith("{") and ls.endswith("}") and ("ttft_first_token_ms" in ls or '"timings"' in ls):
-            candidates.append(ls)
-    for raw in reversed(candidates):
+    """Find the final valid timings object without materializing all SSE lines."""
+    if '"timings"' not in text and "ttft_first_token_ms" not in text:
+        return None
+
+    def parse(raw):
         try:
             obj = json.loads(raw)
         except ValueError:
-            continue
-        if isinstance(obj, dict):
-            if isinstance(obj.get("timings"), dict):
-                return obj["timings"]
-            if "ttft_first_token_ms" in obj:
-                return obj
+            return None
+        if isinstance(obj,dict):
+            if isinstance(obj.get("timings"),dict):return obj["timings"]
+            if "ttft_first_token_ms" in obj:return obj
+        return None
+
+    end=len(text)
+    while end:
+        newline=text.rfind("\n",0,end)
+        start=newline+1
+        if text.find('"timings"',start,end)>=0 or text.find("ttft_first_token_ms",start,end)>=0:
+            line=text[start:end].strip()
+            if line.startswith("data:"):
+                line=line[5:].strip()
+            if line.startswith("{") and line.endswith("}"):
+                obj=parse(line)
+                if obj is not None:return obj
+        if newline<0:break
+        end=newline
+    # Whole multiline JSON was a lower-priority candidate in the old parser.
+    start=0;end=len(text)
+    while start<end and text[start].isspace():start+=1
+    while end>start and text[end-1].isspace():end-=1
+    if start<end and text[start]=="{" and text[end-1]=="}":
+        return parse(text)
     return None
 
 
+_TOKEN_SEPARATORS=re.compile(r"[, \t]+")
+
 def _parse_int_list(raw: str) -> List[int]:
-    return [int(p) for p in re.split(r"[, 	]+", raw.strip()) if p.isdigit()]
+    # Large token receipts can exceed a million IDs. Split bounded chunks at
+    # real delimiters so temporary strings scale with a chunk, not context.
+    raw=raw.strip()
+    tokens=[];start=0;total=len(raw)
+    while start<total:
+        end=min(total,start+65536)
+        if end<total and raw[end-1] not in ", \t":
+            match=_TOKEN_SEPARATORS.search(raw,end)
+            end=match.end() if match else total
+        chunk=raw[start:end]
+        parts=chunk.split(" ") if "," not in chunk and "\t" not in chunk else _TOKEN_SEPARATORS.split(chunk)
+        tokens.extend(int(part) for part in parts if part.isdigit())
+        start=end
+    return tokens
 
 
 def parse_strata_inference_metrics(stdout: str, stderr: str = "") -> Dict[str, Any]:
@@ -975,9 +1033,9 @@ def parse_strata_inference_metrics(stdout: str, stderr: str = "") -> Dict[str, A
     if m_s_tg:
         hip_graph_flushes = int(m_s_tg.group(3))
         hip_graph_hits = int(m_s_tg.group(4))
-    cap_matches = list(_STRATA_TOKEN_GRAPH_CAP_RE.finditer(combined))
-    if cap_matches:
-        hip_graph_captures = len(cap_matches)
+    captures = sum(1 for _ in _STRATA_TOKEN_GRAPH_CAP_RE.finditer(combined))
+    if captures:
+        hip_graph_captures = captures
 
     m_s_r4 = _last_match(_STRATA_R4_CACHE_RE, combined)
     if m_s_r4:
@@ -1025,12 +1083,12 @@ def parse_strata_inference_metrics(stdout: str, stderr: str = "") -> Dict[str, A
         if rounds_n > 0:
             warm_steady_ms = round((dec_s * 1000.0) / rounds_n, 4)
 
-    m_q4_acc_line = _last_match(_Q4L_ACC_LINE_RE, combined)
-    acc_scope = m_q4_acc_line.group(0) if m_q4_acc_line else combined
-    q4_steps = _Q4L_ACC_STEP_RE.findall(acc_scope)
-    if q4_steps and mtp_accept_rate is None:
-        tot_acc = sum(int(s[2]) for s in q4_steps)
-        tot_prop = sum(int(s[3]) for s in q4_steps)
+    if mtp_accept_rate is None:
+        m_q4_acc_line = _last_match(_Q4L_ACC_LINE_RE, combined)
+        start,end = m_q4_acc_line.span() if m_q4_acc_line else (0,len(combined))
+        tot_acc=tot_prop=0
+        for step in _Q4L_ACC_STEP_RE.finditer(combined,start,end):
+            tot_acc += int(step.group(3));tot_prop += int(step.group(4))
         if tot_prop > 0:
             mtp_accept_rate = round(tot_acc / tot_prop, 4)
 

@@ -145,8 +145,10 @@ struct HeadScreenLayout {
 // possible distinct IDs so deduplication never drops a block by atomic order.
 [[nodiscard]] constexpr HeadScreenLayout head_screen_layout(
     int32_t blocks, int32_t rows, int32_t requested_hot) noexcept {
-    const int32_t hot = std::clamp(requested_hot, 1, blocks);
-    const int32_t picks = rows * hot;
+    if(blocks<=0||rows<=0)return {};
+    const int32_t hot=std::clamp(requested_hot,1,blocks);
+    if(rows>std::numeric_limits<int32_t>::max()/hot)return {};
+    const int32_t picks=rows*hot;
     const int32_t unique = std::min(blocks, picks);
     const uint64_t count_offset = static_cast<uint64_t>(unique) * sizeof(uint32_t);
     const uint64_t picks_offset = (count_offset + sizeof(uint32_t) + 255u) & ~uint64_t{255};
@@ -154,6 +156,15 @@ struct HeadScreenLayout {
             picks_offset + static_cast<uint64_t>(picks) * sizeof(uint32_t)};
 }
 
+// A Tile16 consumer can only ingest the representation produced by an
+// actually installed compatible repacker. Check descriptor/ABI before the
+// first weight upload rather than defaulting missing kernels to raw GGUF.
+template<class Kernel>
+[[nodiscard]] constexpr bool native_repacker_compatible(const Kernel* k,uint32_t args_bytes) noexcept {
+    return k&&k->entry_va&&!(k->entry_va&255u)&&k->wave32&&
+        !k->private_segment_fixed_size&&k->kernarg_size>=args_bytes&&
+        uint64_t(k->kernarg_size)<=uint64_t(args_bytes)+256u;
+}
 // Native embedding kernels consume raw GGUF rows, not the Tile16 projection
 // layout. Three exact kernarg ABIs serve five physical representations.
 enum class EmbeddingAbi : uint8_t { Q4K, IQ3S, Rows };

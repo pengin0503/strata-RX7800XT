@@ -704,20 +704,20 @@ struct SdmaTelemetrySnapshot {
     uint64_t chunks_submitted{0};
     uint64_t ring_stalls{0};
     uint64_t peak_staging_bytes{0};
+    uint64_t copyback_bytes_completed{0},copyback_packets_completed{0};
 };
 
 // Zero-copy atomic counters safe for concurrent reader/telemetry polling.
 struct SdmaTelemetryCounters {
     std::atomic<uint64_t> bytes_copied{0};
     std::atomic<uint64_t> copy_packets{0};
-    std::atomic<uint64_t> chunks_submitted{0};
     std::atomic<uint64_t> ring_stalls{0};
     std::atomic<uint64_t> peak_staging_bytes{0};
+    std::atomic<uint64_t> copyback_bytes_completed{0},copyback_packets_completed{0};
 
     void record_copy(uint64_t bytes, uint64_t staging_in_flight_bytes) noexcept {
         bytes_copied.fetch_add(bytes, std::memory_order_relaxed);
         copy_packets.fetch_add(1ull, std::memory_order_relaxed);
-        chunks_submitted.fetch_add(1ull, std::memory_order_relaxed);
 
         uint64_t prev = peak_staging_bytes.load(std::memory_order_relaxed);
         while (staging_in_flight_bytes > prev &&
@@ -727,6 +727,10 @@ struct SdmaTelemetryCounters {
         }
     }
 
+    void record_copyback(uint64_t bytes) noexcept {
+        copyback_bytes_completed.fetch_add(bytes,std::memory_order_relaxed);
+        copyback_packets_completed.fetch_add(1u,std::memory_order_relaxed);
+    }
     void record_stall() noexcept {
         ring_stalls.fetch_add(1ull, std::memory_order_relaxed);
     }
@@ -734,18 +738,22 @@ struct SdmaTelemetryCounters {
     void reset() noexcept {
         bytes_copied.store(0ull, std::memory_order_relaxed);
         copy_packets.store(0ull, std::memory_order_relaxed);
-        chunks_submitted.store(0ull, std::memory_order_relaxed);
         ring_stalls.store(0ull, std::memory_order_relaxed);
-        peak_staging_bytes.store(0ull, std::memory_order_relaxed);
+        peak_staging_bytes.store(0ull,std::memory_order_relaxed);
+        copyback_bytes_completed.store(0u,std::memory_order_relaxed);
+        copyback_packets_completed.store(0u,std::memory_order_relaxed);
     }
 
     [[nodiscard]] SdmaTelemetrySnapshot snapshot() const noexcept {
+        const auto packets=copy_packets.load(std::memory_order_relaxed);
         return SdmaTelemetrySnapshot{
             .bytes_copied       = bytes_copied.load(std::memory_order_relaxed),
-            .copy_packets       = copy_packets.load(std::memory_order_relaxed),
-            .chunks_submitted   = chunks_submitted.load(std::memory_order_relaxed),
+            .copy_packets       = packets,
+            .chunks_submitted   = packets,
             .ring_stalls        = ring_stalls.load(std::memory_order_relaxed),
             .peak_staging_bytes = peak_staging_bytes.load(std::memory_order_relaxed),
+            .copyback_bytes_completed=copyback_bytes_completed.load(std::memory_order_relaxed),
+            .copyback_packets_completed=copyback_packets_completed.load(std::memory_order_relaxed),
         };
     }
 };
@@ -910,12 +918,12 @@ public:
                                      uint64_t max_gap = 0) {
         if (!bytes) return true;
         const auto cap = plan_.max_chunk_bytes();
-        if(!valid_||!cap||bytes>uint64_t(PTRDIFF_MAX)||!valid_span(reinterpret_cast<uintptr_t>(src),bytes)||
-           !valid_span(dst_vram_va,bytes)||!drain_copyback())return false;
+        if(!valid_||!cap||bytes>uint64_t(PTRDIFF_MAX)||!source_safe(reinterpret_cast<uintptr_t>(src),bytes)||
+           !destination_safe(dst_vram_va,bytes)||!drain_copyback())return false;
         if (pending_bytes_ && dst_vram_va != pending_dst_ + pending_bytes_) {
             const uint64_t pending_end = pending_dst_ + pending_bytes_;
             if (max_gap && dst_vram_va > pending_end &&
-                dst_vram_va - pending_end <= max_gap) {
+                dst_vram_va-pending_end<=max_gap&&destination_safe(pending_end,dst_vram_va-pending_end)) {
                 if (!stage_span(pending_end, nullptr, dst_vram_va - pending_end,
                                 /*zero=*/true)) return false;
             } else {
@@ -934,9 +942,9 @@ public:
         if (!rows || !row_bytes) return true;
         if (!valid_ || !src || !valid_strided_host_span(rows,row_bytes,src_stride)) return false;
         const uint64_t total=rows*row_bytes;
-        if(!valid_span(reinterpret_cast<uintptr_t>(src),(rows-1)*src_stride+row_bytes)||
-           !valid_span(dst_vram_va,total)||!drain_copyback())return false;
-        if (src_stride == row_bytes) return upload_tensor(src, dst_vram_va, total);
+        if(src_stride==row_bytes)return upload_tensor(src,dst_vram_va,total);
+        if(!source_safe(reinterpret_cast<uintptr_t>(src),(rows-1)*src_stride+row_bytes)||
+           !destination_safe(dst_vram_va,total)||!drain_copyback())return false;
         const auto cap = plan_.max_chunk_bytes();
         if (!cap) return false;
         const auto* base = static_cast<const uint8_t*>(src);
@@ -976,6 +984,7 @@ public:
     [[nodiscard]] bool copy_back(uint64_t src, uint64_t dst, uint64_t bytes) {
         if(!valid_||bytes>SdmaDoubleBufferPlan::kSdmaMaxCopy||
            !valid_span(src,bytes)||!valid_span(dst,bytes)||overlap(src,bytes,dst,bytes)||
+           overlap(src,bytes,fence_gpu_va_,4)||overlap(dst,bytes,fence_gpu_va_,4)||
            !drain_copyback())return false;
         if(!submit_pending())return false;
         auto next=plan_;
@@ -983,13 +992,15 @@ public:
         if(!submit_copy(src,dst,static_cast<uint32_t>(bytes),seq))return false;
         plan_=next;
         copyback_pending_=seq;
+        copyback_pending_bytes_=bytes;
         return drain_copyback();
     }
 
     [[nodiscard]] bool flush_all() {
         if(!valid_||!drain_copyback())return false;
         if(!submit_pending())return false;
-        uint32_t observed = *fence_ptr_;
+        const uint32_t observed=*fence_ptr_;
+        std::atomic_thread_fence(std::memory_order_acquire);
         plan_.mark_completed(observed);
         uint32_t max_pending = 0u;
         bool has_pending = false;
@@ -1016,10 +1027,25 @@ private:
     [[nodiscard]] static constexpr bool overlap(uint64_t a,uint64_t na,uint64_t b,uint64_t nb) noexcept {
         return a<=b?b-a<na:a-b<nb;
     }
+    [[nodiscard]] bool source_safe(uint64_t base,uint64_t bytes) const noexcept {
+        if(!valid_span(base,bytes)||overlap(base,bytes,
+            reinterpret_cast<uintptr_t>(const_cast<uint32_t*>(fence_ptr_)),4))return false;
+        for(const auto& slot:slots_)
+            if(overlap(base,bytes,reinterpret_cast<uintptr_t>(slot.host_ptr),slot.size_bytes))return false;
+        return true;
+    }
+    [[nodiscard]] bool destination_safe(uint64_t base,uint64_t bytes) const noexcept {
+        if(!valid_span(base,bytes)||overlap(base,bytes,fence_gpu_va_,4))return false;
+        for(const auto& slot:slots_)
+            if(overlap(base,bytes,slot.gpu_va,slot.size_bytes))return false;
+        return true;
+    }
     // The wait callback may time out or erroneously report success before a
     // DMA fence is visible. Only the observed fence retires staging storage.
     [[nodiscard]] bool wait_confirm(uint32_t target) {
-        if(!wait_fn_(target))return false;
+        // A completed command need not enter a wait callback. Conversely
+        // a timeout racing a real observed completion may retire safely.
+        if(!SdmaDoubleBufferPlan::seq_reached(*fence_ptr_,target))(void)wait_fn_(target);
         const uint32_t observed=*fence_ptr_;
         std::atomic_thread_fence(std::memory_order_acquire);
         if(!SdmaDoubleBufferPlan::seq_reached(observed,target))return false;
@@ -1033,7 +1059,9 @@ private:
         if(SdmaDoubleBufferPlan::seq_reached(observed,copyback_pending_))
             plan_.mark_completed(observed);
         else if(!wait_confirm(copyback_pending_))return false;
+        if(telemetry_)telemetry_->record_copyback(copyback_pending_bytes_);
         copyback_pending_=0;
+        copyback_pending_bytes_=0;
         return true;
     }
 
@@ -1113,6 +1141,7 @@ private:
     uint64_t               pending_dst_{0};
     uint64_t               pending_bytes_{0};
     uint32_t               copyback_pending_{0};
+    uint64_t               copyback_pending_bytes_{0};
     bool                   valid_{false};
 };
 

@@ -39,7 +39,8 @@ test('a .strata file without the magic, a cut-short file, a helper shard and a f
   assert.throws(() => inspectLocalModel(bad), /STRATA header/);
   const tiny = join(root, 'tiny.strata'); writeFileSync(tiny, MAGIC);
   assert.throws(() => inspectLocalModel(tiny), /empty or cut short/);
-  const vision = join(root, 'Inkling-2-Mini-Vision.strata'); strataFixture(vision);
+  const vision = join(root,'renamed-aux.strata');const visionBytes=strataFixture(vision);visionBytes.writeUInt16LE(3,12);writeFileSync(vision,visionBytes);
+  const valid=join(root,'Vision-model-full.strata');strataFixture(valid);assert.equal(inspectLocalModel(valid).variant.local.containerProfile,0);
   assert.throws(() => inspectLocalModel(vision), /picture reader or helper/);
   mkdirSync(join(root, 'dir.strata'));
   assert.throws(() => inspectLocalModel(join(root, 'dir.strata')), /rather than its folder/);
@@ -73,7 +74,7 @@ test('GGUF files of Strata engine architectures (inkling2, inkling2_loop, hy4) a
   for (const arch of ['clip', 'mtp', 'dflash2', 'draft', 'mmproj']) {
     const file = join(root, 'renamed-' + arch + '.gguf');
     ggufFixture(file, { arch });
-    assert.throws(() => inspectLocalModel(file), /model auxiliary/);
+    assert.throws(() => inspectLocalModel(file), /auxiliary architecture/);
   }
 });
 

@@ -122,13 +122,14 @@ export function LocalModelImport({ open, directory, onClose, onChoose }: {
     };
     const totalPreviewBytes = preview ? preview.variant.local!.files.reduce((n, f) => n + (Number.isFinite(f.bytes) && f.bytes >= 0 ? f.bytes : 0), 0) : 0;
     const rawContextLength = preview?.variant.local?.contextLength ?? 0;
-    const contextK = Number.isFinite(rawContextLength) && rawContextLength > 0 ? Math.floor(rawContextLength / 1024).toLocaleString(localeTag()) : '0';
+    const knownContext=preview?.variant.local?.contextDeclared!==false&&Number.isFinite(rawContextLength)&&rawContextLength>0;
+    const contextLabel=!knownContext?tr('Not declared'):rawContextLength%1024===0?((rawContextLength/1024).toLocaleString(localeTag())+'K '+tr('tokens')):(rawContextLength.toLocaleString(localeTag())+' '+tr('tokens'));
     const plainError = error ? importFailureText(error) : '';
 
     return <Dialog open={open} title={tr("Use a local model")} className="local-model-dialog" onClose={close} actions={<><Btn disabled={pending} onClick={preview ? () => { setPreview(null); setError(''); } : close}>{tr(preview ? 'Choose another file' : 'Cancel')}</Btn>{preview ? <Btn variant="primary" icon="models" disabled={pending || !name.trim()} onClick={() => void useModel()}>{tr(pending ? 'Adding…' : 'Use this model')}</Btn> : null}</>}>
   {preview ? <div className="local-model-review">
    <div className="local-model-review__identity"><Icon name="model-file" size={25}/><div><strong>{preview.variant.name}</strong><small>{tr("Local model file \u00B7 ")}{tr(preview.variant.local!.shards === 1 ? 'One file' : `${preview.variant.local!.shards} files found`)}</small></div></div>
-   <dl className="local-model-facts"><div><dt>{tr("Architecture")}</dt><dd>{preview.variant.local!.architecture}</dd></div><div><dt>{tr("Quantization")}</dt><dd>{preview.variant.quant}</dd></div><div><dt>{tr("Size")}</dt><dd>{fileSize(totalPreviewBytes)}</dd></div><div><dt>{tr("Context limit")}</dt><dd>{contextK}{tr("K tokens")}</dd></div></dl>
+   <dl className="local-model-facts"><div><dt>{tr("Architecture")}</dt><dd>{preview.variant.local!.architecture}</dd></div><div><dt>{tr("Quantization")}</dt><dd>{preview.variant.quant}</dd></div><div><dt>{tr("Size")}</dt><dd>{fileSize(totalPreviewBytes)}</dd></div><div><dt>{tr("Context limit")}</dt><dd>{contextLabel}</dd></div></dl>
    <label className="local-model-name">{tr("Display name")}<input className="st-input" value={name} maxLength={160} onChange={e => setName(e.target.value)} disabled={pending} {...ime.events} onKeyDown={e => { if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); } if (e.key === 'Enter') e.preventDefault(); return; } if (e.key === 'Enter' && !pending && name.trim()) { e.preventDefault(); void useModel(); } }}/></label>
    <details className="local-model-files"><summary>{tr(preview.variant.local!.shards === 1 ? 'File location' : 'Model files')}</summary><code>{preview.variant.local!.path}</code>{preview.files.length > 1 ? <ul>{preview.files.map(file => <li key={file}>{file}</li>)}</ul> : null}</details>
    <p className="small muted">{tr("Strata uses these files in place. You can load the model after adding it.")}</p>

@@ -146,16 +146,11 @@ VmmChunk vmm_chunk_new() {
     int dev = -1;
     if (!current_device(a, dev)) return 0;
     const uint64_t max_bytes = vmm_opt_in_max_bytes();
-    if (max_bytes > 0) {
-        uint64_t cur = g_vmm_live_bytes.load(std::memory_order_relaxed);
-        for (;;) {
-            if (cur > max_bytes || a.gran > max_bytes - cur) {
-                return 0;
-            }
-            if (g_vmm_live_bytes.compare_exchange_weak(cur, cur + a.gran, std::memory_order_relaxed)) break;
-        }
-    } else {
-        g_vmm_live_bytes.fetch_add(a.gran, std::memory_order_relaxed);
+    uint64_t cur=g_vmm_live_bytes.load(std::memory_order_relaxed);
+    for(;;){
+        const uint64_t limit=max_bytes?max_bytes:UINT64_MAX;
+        if(cur>limit || a.gran>limit-cur)return 0;
+        if(g_vmm_live_bytes.compare_exchange_weak(cur,cur+a.gran,std::memory_order_relaxed))break;
     }
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -173,14 +168,14 @@ void vmm_chunk_free(VmmChunk h) {
     if (h == 0) return;
     const Api& a = api();
     if (a.ok) {
-        (void) a.release((CUmemGenericAllocationHandle) h);
-        release_live_bytes(a.gran);
+        if(a.release((CUmemGenericAllocationHandle)h)==CUDA_SUCCESS)
+            release_live_bytes(a.gran);
     }
 }
 
 bool VmmRange::reserve(uint64_t bytes) {
     release();
-    if (bytes == 0) return false;
+    if (base_!=0 || bytes == 0) return false;
     const Api& a = api();
     if (!a.ok || a.gran == 0) return false;
     // Overflow-safe ceiling chunk count and total byte size check.
@@ -209,51 +204,16 @@ bool VmmRange::reserve(uint64_t bytes) {
 }
 
 void VmmRange::release() {
-    if (base_ == 0) {
-        if (!h_.empty()) h_.clear();
-        access_bits_.clear();
-        mapped_count_ = 0;
-        gran_ = 0;
-        access_dev_ = -1;
-        return;
+    if(base_!=0){
+        const Api& a=api();
+        if(!a.ok || !gran_)return;
+        if(mapped_count_>0)
+            vmm_detail::for_each_mapped_run(h_.data(),0,chunks(),
+                [&](int64_t lo,int64_t hi){unmap_and_free_run(lo,hi);});
+        if(mapped_count_!=0)return; // failed unmap remains owned, may be retried
+        if(a.free_va((CUdeviceptr)base_,(size_t)(h_.size()*gran_))!=CUDA_SUCCESS)return;
     }
-    const Api& a = api();
-    const uint64_t gran = gran_ != 0 ? gran_ : a.gran;
-    if (a.ok && gran > 0) {
-        if (mapped_count_ > 0) {
-            uint64_t freed_chunks = 0;
-            vmm_detail::for_each_mapped_run(h_.data(), 0, static_cast<int64_t>(h_.size()),
-                [&](int64_t run_lo, int64_t run_hi) {
-                    const uint64_t run_len = static_cast<uint64_t>(run_hi - run_lo);
-                    if (a.unmap((CUdeviceptr) (base_ + static_cast<uint64_t>(run_lo) * gran),
-                                (size_t) (run_len * gran)) != CUDA_SUCCESS) {
-                        for (int64_t i = run_lo; i < run_hi; ++i) {
-                            (void) a.unmap((CUdeviceptr) (base_ + static_cast<uint64_t>(i) * gran), (size_t) gran);
-                        }
-                    }
-                    for (int64_t i = run_lo; i < run_hi; ++i) {
-                        const VmmChunk h = h_[static_cast<size_t>(i)];
-                        h_[static_cast<size_t>(i)] = 0;
-                        if (h != 0) {
-                            (void) a.release((CUmemGenericAllocationHandle) h);
-                            ++freed_chunks;
-                        }
-                    }
-                });
-            if (freed_chunks > 0) {
-                release_live_bytes(freed_chunks * gran);
-            }
-        }
-        if (!h_.empty()) {
-            (void) a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * gran));
-        }
-    }
-    base_ = 0;
-    h_.clear();
-    access_bits_.clear();
-    mapped_count_ = 0;
-    gran_ = 0;
-    access_dev_ = -1;
+    base_=0;h_.clear();access_bits_.clear();mapped_count_=0;gran_=0;access_dev_=-1;
 }
 
 bool VmmRange::map_one(int64_t i, VmmChunk h) {
@@ -344,17 +304,18 @@ void VmmRange::unmap_and_free_run(int64_t lo, int64_t hi) {
     const uint64_t gran = gran_ != 0 ? gran_ : a.gran;
     if (!a.ok || gran == 0) return;
     uint64_t freed_chunks = 0;
+    uint64_t unmapped_chunks=0;
     if (hi - lo > 1 && unmap_contiguous_va(lo, hi)) {
         for (int64_t c = lo; c < hi; ++c) {
             const VmmChunk h = h_[static_cast<size_t>(c)];
             h_[static_cast<size_t>(c)] = 0;
             if (h != 0) {
-                (void) a.release((CUmemGenericAllocationHandle) h);
-                ++freed_chunks;
+                ++unmapped_chunks;
+                if(a.release((CUmemGenericAllocationHandle)h)==CUDA_SUCCESS)++freed_chunks;
             }
         }
         access_bits_.clear_range(lo, hi);
-        const int64_t delta = static_cast<int64_t>(freed_chunks);
+        const int64_t delta = static_cast<int64_t>(unmapped_chunks);
         mapped_count_ = mapped_count_ >= delta ? (mapped_count_ - delta) : 0;
         if (freed_chunks > 0) release_live_bytes(freed_chunks * gran);
         return;
@@ -362,8 +323,7 @@ void VmmRange::unmap_and_free_run(int64_t lo, int64_t hi) {
     for (int64_t c = lo; c < hi; ++c) {
         const VmmChunk h = unmap(c);
         if (h != 0) {
-            (void) a.release((CUmemGenericAllocationHandle) h);
-            ++freed_chunks;
+            if(a.release((CUmemGenericAllocationHandle)h)==CUDA_SUCCESS)++freed_chunks;
         }
     }
     if (freed_chunks > 0) release_live_bytes(freed_chunks * gran);
@@ -545,16 +505,11 @@ VmmChunk vmm_chunk_new() {
     int dev = -1;
     if (!current_device(a, dev)) return 0;
     const uint64_t max_bytes = vmm_opt_in_max_bytes();
-    if (max_bytes > 0) {
-        uint64_t cur = g_vmm_live_bytes.load(std::memory_order_relaxed);
-        for (;;) {
-            if (cur > max_bytes || a.gran > max_bytes - cur) {
-                return 0;  // Clean OOM guardrail: refuse allocation past opt-in VMM ceiling
-            }
-            if (g_vmm_live_bytes.compare_exchange_weak(cur, cur + a.gran, std::memory_order_relaxed)) break;
-        }
-    } else {
-        g_vmm_live_bytes.fetch_add(a.gran, std::memory_order_relaxed);
+    uint64_t cur=g_vmm_live_bytes.load(std::memory_order_relaxed);
+    for(;;){
+        const uint64_t limit=max_bytes?max_bytes:UINT64_MAX;
+        if(cur>limit || a.gran>limit-cur)return 0;
+        if(g_vmm_live_bytes.compare_exchange_weak(cur,cur+a.gran,std::memory_order_relaxed))break;
     }
     const hipMemAllocationProp prop = alloc_prop(dev);
     hipMemGenericAllocationHandle_t h = nullptr;
@@ -581,7 +536,7 @@ void vmm_chunk_free(VmmChunk h) {
 
 bool VmmRange::reserve(uint64_t bytes) {
     release();
-    if (bytes == 0 || vmm_env_disabled()) return false;
+    if (base_!=0 || bytes == 0 || vmm_env_disabled()) return false;
     const Api& a = api();
     if (!a.ok || a.gran == 0) return false;
     // Overflow-safe ceiling chunk count and total byte size check.
@@ -615,59 +570,17 @@ bool VmmRange::reserve(uint64_t bytes) {
 }
 
 void VmmRange::release() {
-    if (base_ == 0) {
-        if (!h_.empty()) h_.clear();
-        access_bits_.clear();
-        mapped_count_ = 0;
-        gran_ = 0;
-        access_dev_ = -1;
-        return;
+    if(base_!=0){
+        const Api& a=api();
+        if(!a.ok || !gran_)return;
+        if(mapped_count_>0)
+            vmm_detail::for_each_mapped_run(h_.data(),0,chunks(),
+                [&](int64_t lo,int64_t hi){unmap_and_free_run(lo,hi);});
+        if(mapped_count_!=0)return;
+        const auto e=hipMemAddressFree((void*)(uintptr_t)base_,(size_t)(h_.size()*gran_));
+        if(e!=hipSuccess){fail("hipMemAddressFree",e);return;}
     }
-    const Api& a = api();
-    const uint64_t gran = gran_ != 0 ? gran_ : a.gran;
-    if (a.ok && gran > 0) {
-        if (mapped_count_ > 0) {
-            uint64_t freed_chunks = 0;
-            vmm_detail::for_each_mapped_run(h_.data(), 0, static_cast<int64_t>(h_.size()),
-                [&](int64_t run_lo, int64_t run_hi) {
-                    const uint64_t run_len = static_cast<uint64_t>(run_hi - run_lo);
-                    const hipError_t e = hipMemUnmap(
-                        (void*) (uintptr_t) (base_ + static_cast<uint64_t>(run_lo) * gran),
-                        static_cast<size_t>(run_len * gran));
-                    if (e != hipSuccess) {
-                        for (int64_t i = run_lo; i < run_hi; ++i) {
-                            const hipError_t e1 = hipMemUnmap(
-                                (void*) (uintptr_t) (base_ + static_cast<uint64_t>(i) * gran),
-                                static_cast<size_t>(gran));
-                            if (e1 != hipSuccess) fail("hipMemUnmap", e1);
-                        }
-                    }
-                    hip_vmm_note_unmap();
-                    for (int64_t i = run_lo; i < run_hi; ++i) {
-                        const VmmChunk h = h_[static_cast<size_t>(i)];
-                        h_[static_cast<size_t>(i)] = 0;
-                        if (h != 0) {
-                            const hipError_t re = hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h);
-                            if (re != hipSuccess) fail("hipMemRelease", re);
-                            else ++freed_chunks;
-                        }
-                    }
-                });
-            if (freed_chunks > 0) {
-                release_live_bytes(freed_chunks * gran);
-            }
-        }
-        if (!h_.empty()) {
-            const hipError_t e = hipMemAddressFree((void*) (uintptr_t) base_, (size_t) ((uint64_t) h_.size() * gran));
-            if (e != hipSuccess) fail("hipMemAddressFree", e);
-        }
-    }
-    base_ = 0;
-    h_.clear();
-    access_bits_.clear();
-    mapped_count_ = 0;
-    gran_ = 0;
-    access_dev_ = -1;
+    base_=0;h_.clear();access_bits_.clear();mapped_count_=0;gran_=0;access_dev_=-1;
 }
 
 bool VmmRange::map_one(int64_t i, VmmChunk h) {

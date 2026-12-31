@@ -30,6 +30,15 @@ class PackedGgufCpuMatrixView {
   uint32_t rows() const noexcept { return rows_; }
   uint32_t cols() const noexcept { return cols_; }
   size_t row_bytes() const noexcept { return grid_lut_?cols_:decoder_.row_bytes(); }
+  // Contiguous row views of fused resident tensors: no repacking, new
+  // allocation or pointer relocation. Borrowed lifetime matches the owner.
+  PackedGgufCpuMatrixView subrows(uint32_t first,uint32_t count) const noexcept {
+    if(!valid()||!count||first>=rows_||count>rows_-first)return {};
+    auto result=*this;
+    result.data_+=size_t(first)*row_bytes();
+    result.rows_=count;
+    return result;
+  }
   bool decode_row(uint32_t row,std::span<float> out) const {
     if(!valid()||row>=rows_||out.size()!=cols_)return false;
     const auto* src=data_+size_t(row)*row_bytes();

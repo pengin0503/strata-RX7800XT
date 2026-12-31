@@ -582,7 +582,7 @@ class CoalesceWait(unittest.TestCase):
         e.slot_busy, e.slot_claims = [True, False, False], {0}       # the leader owns slot 0
         e.slot_held, e.sent = [[], [], []], []
         e.slot_cv, e.arrivals, e.wait_lens, e.waiting = threading.Condition(), [], [], 0
-        e._send = e.sent.append
+        e._send = lambda text,**kwargs: e.sent.append(text)
         e.pick_slot = lambda prompt: next((b for b in range(e.batch) if not e.slot_busy[b]), None)
         return e
 

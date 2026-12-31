@@ -6,6 +6,8 @@
 //   to match host reference bit-exact without FMA contraction.
 #include "strata/core/emulate.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/element_launch_geometry.hpp"
+#include "strata/kernels/kv_launch_geometry.hpp"
 
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_mall_hint.hpp"
@@ -62,7 +64,9 @@ void finish_launch(const char* what, void* stream) {
 
 void validate(const QsaShapes& s, const char* who) {
     if (s.n_head <= 0 || s.n_head_kv <= 0 || s.head_dim <= 0 || s.idx_dim <= 0 || s.idx_n_head <= 0 ||
-        s.idx_block < 2 || s.page_size < 1) {
+        s.idx_block < 2 || s.page_size < 1 || s.idx_top_k < 0 ||
+        s.n_head > INT32_MAX || s.n_head_kv > INT32_MAX || s.page_size > INT32_MAX ||
+        s.idx_block > INT32_MAX) {
         std::fprintf(stderr, "qsa: %s: geometry is not set up\n", who);
         std::exit(1);
     }
@@ -167,11 +171,12 @@ __global__ void __launch_bounds__(THREADS, 4) kv_append_kernel(
         pos_in_page = pos - log_page * page_size;
     }
     const long long page = (long long) __ldg(table + log_page);
+    if (page < 0 && host.k_pool == nullptr) return;
     if constexpr (VEC_ELEMS == 8) {
         const int per = head_dim >> 3;
-        const int i8 = blockIdx.x * blockDim.x + threadIdx.x;
-        if (i8 >= kv_heads * per) return;
-        const int h = i8 / per, q = i8 - h * per;
+        const long long i8 = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+        if (i8 >= (long long) kv_heads * per) return;
+        const int h = int(i8 / per), q = int(i8 % per);
         const float4* k4 = reinterpret_cast<const float4*>(kcur);
         const float4* v4 = reinterpret_cast<const float4*>(vcur);
         const float4 kf0 = __ldg(k4 + (i8 << 1));
@@ -194,9 +199,9 @@ __global__ void __launch_bounds__(THREADS, 4) kv_append_kernel(
         }
     } else if constexpr (VEC_ELEMS == 4) {
         const int per = head_dim >> 2;
-        const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
-        if (i4 >= kv_heads * per) return;
-        const int h = i4 / per, q = i4 - h * per;
+        const long long i4 = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+        if (i4 >= (long long) kv_heads * per) return;
+        const int h = int(i4 / per), q = int(i4 % per);
         const float4 kf = __ldg(reinterpret_cast<const float4*>(kcur) + i4);
         const float4 vf = __ldg(reinterpret_cast<const float4*>(vcur) + i4);
         const uint2 kpack = make_uint2(pack_f16x2(kf.x, kf.y), pack_f16x2(kf.z, kf.w));
@@ -212,9 +217,9 @@ __global__ void __launch_bounds__(THREADS, 4) kv_append_kernel(
             reinterpret_cast<uint2*>(host.v_pool)[dst] = vpack;
         }
     } else {
-        const int i = blockIdx.x * blockDim.x + threadIdx.x;
-        if (i >= kv_heads * head_dim) return;
-        const int h = i / head_dim, d = i - h * head_dim;
+        const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= (long long) kv_heads * head_dim) return;
+        const int h = int(i / head_dim), d = int(i % head_dim);
         const uint16_t kh = f16_from_f32(__ldg(kcur + i));
         const uint16_t vh = f16_from_f32(__ldg(vcur + i));
         if (page >= 0) {
@@ -233,6 +238,7 @@ __global__ void __launch_bounds__(THREADS, 4) kv_append_kernel(
 // ================= 2. indexer_key_append =================
 
 // Appends raw key and, on block completion, pools and rotates the pooled row in-place (graph-capturable).
+template<bool ONCE>
 __global__ void __launch_bounds__(1024, 1) indexer_key_append_kernel(
     const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
     int pos_base, const float* __restrict__ w_k_norm, float eps,
@@ -251,12 +257,26 @@ __global__ void __launch_bounds__(1024, 1) indexer_key_append_kernel(
 
     if (pos == 0) {
         const double p = (double) raw[d];
-        double ss = 0.0;
-        for (int i = 0; i < idx_dim; ++i) {
-            const double v = (double) raw[i];
-            ss = __dadd_rn(ss, __dmul_rn(v, v));
+        double inv;
+        if constexpr (ONCE) {
+            if (d == 0) {
+                double ss = 0.0;
+                for (int i=0;i<idx_dim;++i) {
+                    const double v = (double) raw[i];
+                    ss = __dadd_rn(ss, __dmul_rn(v,v));
+                }
+                s_mean[0] = __ddiv_rn(1.0, __dsqrt_rn(ss / (double) idx_dim + (double) eps));
+            }
+            STRATA_HIP_LDS_BARRIER();
+            inv = s_mean[0];
+        } else {
+            double ss = 0.0;
+            for (int i = 0; i < idx_dim; ++i) {
+                const double v = (double) raw[i];
+                ss = __dadd_rn(ss, __dmul_rn(v, v));
+            }
+            inv = __ddiv_rn(1.0, __dsqrt_rn(ss / (double) idx_dim + (double) eps));
         }
-        const double inv = __ddiv_rn(1.0, __dsqrt_rn(ss / (double) idx_dim + (double) eps));
         float y = (float) (p * inv * (double) w_k_norm[d]);
         // Spare rotates at position 0 (sin == 0, cos_tab[pair] carries YaRN mscale).
         const int half = n_rot >> 1;
@@ -273,9 +293,20 @@ __global__ void __launch_bounds__(1024, 1) indexer_key_append_kernel(
     s_mean[d] = m;
     STRATA_HIP_LDS_BARRIER();
 
-    double ss = 0.0;
-    for (int i = 0; i < idx_dim; ++i) ss = __dadd_rn(ss, __dmul_rn(s_mean[i], s_mean[i]));
-    const double inv = __ddiv_rn(1.0, __dsqrt_rn(ss / (double) idx_dim + (double) eps));
+    double inv;
+    if constexpr (ONCE) {
+        if (d == 0) {
+            double ss = 0.0;
+            for (int i = 0; i < idx_dim; ++i) ss = __dadd_rn(ss, __dmul_rn(s_mean[i], s_mean[i]));
+            s_mean[0] = __ddiv_rn(1.0, __dsqrt_rn(ss / (double) idx_dim + (double) eps));
+        }
+        STRATA_HIP_LDS_BARRIER();
+        inv = s_mean[0];
+    } else {
+        double ss = 0.0;
+        for (int i = 0; i < idx_dim; ++i) ss = __dadd_rn(ss, __dmul_rn(s_mean[i], s_mean[i]));
+        inv = __ddiv_rn(1.0, __dsqrt_rn(ss / (double) idx_dim + (double) eps));
+    }
 
     pooled[(size_t) b * idx_dim + d] = (float) (m * inv * (double) w_k_norm[d]);
     pooled[(size_t) (b + 1) * idx_dim + d] = dead[d];
@@ -301,7 +332,7 @@ __global__ void __launch_bounds__(1024, 1) qsa_index_kernel(
     const long long n_kv = (long long) __ldg(step + kStepNKv);
     __shared__ __align__(16) double s_dot[32];
     const long long b = blockIdx.x;
-    if (b > n_bid) return;
+    if (b > n_bid || b * r >= n_kv) return;
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
 
     double acc = 0.0;
@@ -340,10 +371,19 @@ __device__ __forceinline__ uint32_t order_key(float s) {
 
 constexpr int TOPK_THREADS = 256;
 
+template<bool IDENTITY>
 __global__ void __launch_bounds__(TOPK_THREADS, 2) topk_kernel(
-    const float* __restrict__ scores, const int32_t* __restrict__ step, int* __restrict__ out_ids) {
+    const float* __restrict__ scores, const int32_t* __restrict__ step, int* __restrict__ out_ids, int max_width) {
     const long long n_kv = (long long) __ldg(step + kStepNKv);
-    const long long width = (long long) __ldg(step + kStepWidth);
+    const long long width = __ldg(step+kStepWidth);
+    if (width < 0 || width > max_width || width > n_kv) { __trap(); return; }
+    if (width == 0) return;
+    if constexpr (IDENTITY) {
+        if (width == n_kv && width > 0) {
+            for (long long j=threadIdx.x;j<width;j+=blockDim.x) out_ids[j]=(int) j;
+            return;
+        }
+    }
     __shared__ __align__(16) int s_a[TOPK_THREADS];
     __shared__ __align__(16) int s_b[TOPK_THREADS];
     __shared__ int s_tot;
@@ -434,17 +474,18 @@ template <int VEC_ELEMS, bool NT_STREAM = false>
 __global__ void __launch_bounds__(256, 4) kv_gather_kernel(
     const uint16_t* __restrict__ k_pool, const uint16_t* __restrict__ v_pool,
     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
-    const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
+    const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size, int max_ids,
     uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
-    const long long n_ids = (long long) __ldg(step + kStepWidth);
+    const long long n_ids = __ldg(step + kStepWidth);
+    if (n_ids < 0 || n_ids > max_ids) { __trap(); return; }
     const int per = (VEC_ELEMS == 8) ? (head_dim >> 3) : ((VEC_ELEMS == 4) ? (head_dim >> 2) : head_dim);
     const long long head_per = (long long) kv_heads * per;
     const long long total = n_ids * head_per;
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
     if (i >= total) return;
     const long long id = i / head_per;
-    const int rem = (int) (i - id * head_per);
-    const int h = rem / per, q = rem - h * per;
+    const long long rem = i - id * head_per;
+    const int h = int(rem / per), q = int(rem % per);
     const int cell = __ldg(ids + id);
     const long long dst = (id * kv_heads + h) * (long long) per + q;
     const int log_page = (cell >= 0) ? (cell / page_size) : -1;
@@ -496,16 +537,18 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+template<bool NORMALIZE, bool GLOBAL>
 __global__ void __launch_bounds__(1024, 1) qsa_attend_kernel(
     const float* __restrict__ q, const uint16_t* __restrict__ k_scratch,
     const uint16_t* __restrict__ v_scratch, const int32_t* __restrict__ step,
-    int n_head, int n_head_kv, int head_dim,
+    int n_head, int n_head_kv, int head_dim, int max_ids,
     float* __restrict__ attn, float* __restrict__ weights) {
-    const long long n_ids = (long long) __ldg(step + kStepWidth);
+    const long long n_ids = __ldg(step + kStepWidth);
+    if (n_ids < 0 || n_ids > max_ids) { __trap(); return; }
     extern __shared__ __align__(16) float s_w[];  // 32 floats for reductions + CAPACITY floats for scores/weights
     float* red = s_w;
-    float* w = s_w + 32;
     const int h = blockIdx.x;
+    float* w = GLOBAL ? weights + (size_t) h * n_ids : s_w + 32;
     const int d = threadIdx.x;
     if (n_ids <= 0) {
         for (int i = d; i < head_dim; i += blockDim.x) attn[(size_t) h * head_dim + i] = 0.0f;
@@ -562,6 +605,7 @@ __global__ void __launch_bounds__(1024, 1) qsa_attend_kernel(
         mx = fmaxf(mx, sc);
     }
 
+    if constexpr (GLOBAL) __syncthreads();
     mx = warp_max(mx);
     if (nwarp > 1) {
         if (lane == 0) red[wid] = mx;
@@ -601,6 +645,11 @@ __global__ void __launch_bounds__(1024, 1) qsa_attend_kernel(
         STRATA_HIP_LDS_BARRIER();
     }
 
+    if constexpr (NORMALIZE) {
+        for (long long j=d;j<n_ids;j+=blockDim.x) w[j] = __fmul_rn(w[j],inv);
+        if constexpr (GLOBAL) __syncthreads();
+        else STRATA_HIP_LDS_BARRIER();
+    } else if constexpr (GLOBAL) __syncthreads();
     float acc = 0.0f;
     const size_t v_stride = (size_t) n_head_kv * (size_t) head_dim;
     const uint16_t* vbase = v_scratch + (size_t) kv * (size_t) head_dim + d;
@@ -610,16 +659,23 @@ __global__ void __launch_bounds__(1024, 1) qsa_attend_kernel(
         const float v1 = h2f(__ldg(vbase + (size_t) (j + 1) * v_stride));
         const float v2 = h2f(__ldg(vbase + (size_t) (j + 2) * v_stride));
         const float v3 = h2f(__ldg(vbase + (size_t) (j + 3) * v_stride));
-        acc += (w[j + 0] * inv) * v0;
-        acc += (w[j + 1] * inv) * v1;
-        acc += (w[j + 2] * inv) * v2;
-        acc += (w[j + 3] * inv) * v3;
+        acc += (NORMALIZE ? w[j + 0] : w[j + 0] * inv) * v0;
+        acc += (NORMALIZE ? w[j + 1] : w[j + 1] * inv) * v1;
+        acc += (NORMALIZE ? w[j + 2] : w[j + 2] * inv) * v2;
+        acc += (NORMALIZE ? w[j + 3] : w[j + 3] * inv) * v3;
     }
     for (; j < n_ids; ++j)
-        acc += (w[j] * inv) * h2f(__ldg(vbase + (size_t) j * v_stride));
+        acc += (NORMALIZE ? w[j] : w[j] * inv) * h2f(__ldg(vbase + (size_t) j * v_stride));
     attn[(size_t) h * head_dim + d] = acc;
-    if (weights != nullptr) {
-        for (long long k = d; k < n_ids; k += blockDim.x) weights[(size_t) h * n_ids + k] = w[k] * inv;
+    if constexpr (GLOBAL) {
+        // All readers must retire before overwriting scores in the diagnostic output.
+        if constexpr (!NORMALIZE) {
+            __syncthreads();
+            for (long long k=d;k<n_ids;k+=blockDim.x) w[k] *= inv;
+        }
+    } else if (weights != nullptr) {
+        for (long long k = d; k < n_ids; k += blockDim.x)
+            weights[(size_t) h * n_ids + k] = NORMALIZE ? w[k] : w[k] * inv;
     }
 }
 
@@ -645,7 +701,9 @@ __global__ void __launch_bounds__(256, 4) qsa_gate_apply_impl_kernel(
 }
 
 inline unsigned grid_for(long long n, int threads) {
-    return (unsigned) ((n + threads - 1) / threads);
+    const unsigned grid = element_grid(n, threads);
+    if (!grid) fail("invalid or overflowing launch grid");
+    return grid;
 }
 
 template <int VEC_ELEMS>
@@ -653,15 +711,15 @@ void launch_kv_gather(
     const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
     const int32_t* ids, const int32_t* step, int64_t max_ids, const QsaShapes& s,
     uint16_t* k_scratch, uint16_t* v_scratch, bool nt_stream, void* stream) {
-    const long long total = max_ids * s.n_head_kv * (s.head_dim / VEC_ELEMS);
-    const unsigned grid = grid_for(total, 256);
+    const unsigned grid = kv_gather_grid(max_ids, s.n_head_kv, s.head_dim / VEC_ELEMS, 256);
+    if (!grid) fail("kv_gather: invalid or overflowing launch grid");
     if (nt_stream) {
         kv_gather_kernel<VEC_ELEMS, true><<<grid, 256, 0, (cudaStream_t) stream>>>(
-            k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+            k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, (int) max_ids,
             k_scratch, v_scratch);
     } else {
         kv_gather_kernel<VEC_ELEMS, false><<<grid, 256, 0, (cudaStream_t) stream>>>(
-            k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+            k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, (int) max_ids,
             k_scratch, v_scratch);
     }
 }
@@ -706,6 +764,7 @@ const int32_t* step_upload(int64_t pos, int64_t n_kv_hint, const QsaShapes& s) {
 }
 
 const int32_t* step_upload_width(int64_t width, const QsaShapes& s) {
+    if (width < 0 || width > INT32_MAX) fail("step upload: invalid width");
     int32_t h[kStepCount] = {};
     h[kStepWidth] = (int32_t) width;
     (void) s;
@@ -761,30 +820,48 @@ void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tab
     const bool stride_al16 = (kv_stride % 4) == 0;
     const bool vec8 = stride_al16 && (s.head_dim % 8 == 0) && ((cur_mask & 15u) == 0u) && ((pool_mask & 15u) == 0u);
     const bool vec4 = !vec8 && stride_al16 && (s.head_dim % 4 == 0) && ((cur_mask & 15u) == 0u) && ((pool_mask & 7u) == 0u);
-    if (vec8) {
-        const long long n8 = s.n_head_kv * (s.head_dim / 8);
-        kv_append_kernel<8><<<dim3(grid_for(n8, THREADS), (unsigned) n_tok), THREADS, 0, (cudaStream_t) stream>>>(
-            k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, hp,
-            step_stride, kv_stride);
-    } else if (vec4) {
-        const long long n4 = s.n_head_kv * (s.head_dim / 4);
-        kv_append_kernel<4><<<dim3(grid_for(n4, THREADS), (unsigned) n_tok), THREADS, 0, (cudaStream_t) stream>>>(
-            k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, hp,
-            step_stride, kv_stride);
-    } else {
-        const long long n = s.n_head_kv * s.head_dim;
-        kv_append_kernel<1><<<dim3(grid_for(n, THREADS), (unsigned) n_tok), THREADS, 0, (cudaStream_t) stream>>>(
-            k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, hp,
-            step_stride, kv_stride);
+    if (step_stride < 0 || kv_stride < 0)
+        fail("kv_append_steps: invalid stride");
+    const int vec = vec8 ? 8 : (vec4 ? 4 : 1);
+    const unsigned grid = grid_for(s.n_head_kv * (s.head_dim / vec), THREADS);
+    for (int off=0;off<n_tok;) {
+        const int count=kv_step_chunk(n_tok-off,1);
+        const dim3 launch(grid,unsigned(count));
+        if (vec8) kv_append_kernel<8><<<launch, THREADS, 0, (cudaStream_t) stream>>>(
+            k_pool,v_pool,page_table,step+size_t(off)*step_stride,kcur+size_t(off)*kv_stride,vcur+size_t(off)*kv_stride,
+            int(s.n_head_kv),int(s.head_dim),int(s.page_size),hp,step_stride,kv_stride);
+        else if (vec4) kv_append_kernel<4><<<launch, THREADS, 0, (cudaStream_t) stream>>>(
+            k_pool,v_pool,page_table,step+size_t(off)*step_stride,kcur+size_t(off)*kv_stride,vcur+size_t(off)*kv_stride,
+            int(s.n_head_kv),int(s.head_dim),int(s.page_size),hp,step_stride,kv_stride);
+        else kv_append_kernel<1><<<launch, THREADS, 0, (cudaStream_t) stream>>>(
+            k_pool,v_pool,page_table,step+size_t(off)*step_stride,kcur+size_t(off)*kv_stride,vcur+size_t(off)*kv_stride,
+            int(s.n_head_kv),int(s.head_dim),int(s.page_size),hp,step_stride,kv_stride);
+        check_launch("kv_append_steps");
+        off += count;
     }
     finish_launch("kv_append_steps", stream);
 }
+
+namespace {
+bool qsa_topk_identity() {
+    const char* v = std::getenv("STRATA_QSA_TOPK_IDENTITY");
+    return v && v[0]=='1' && !v[1];
+}
+bool qsa_index_norm_once() {
+    const char* v = std::getenv("STRATA_QSA_INDEX_NORM_ONCE");
+    return v && v[0]=='1' && !v[1];
+}
+bool qsa_attend_normalize_once() {
+    const char* v = std::getenv("STRATA_QSA_ATTEND_NORMALIZE_ONCE");
+    return v && v[0]=='1' && !v[1];
+}
+} // namespace
 
 void qsa_index_step(const float* pooled, const float* q_idx, const float* bias, const QsaShapes& s,
                     const int32_t* step, int64_t max_blocks, float* cell_scores, void* stream) {
     validate(s, "qsa_index");
     if (step == nullptr) fail("qsa_index: step is null");
-    if (max_blocks <= 0) fail("qsa_index: max_blocks must be positive");
+    if (max_blocks <= 0 || max_blocks > INT32_MAX) fail("qsa_index: invalid X-grid");
     const int threads = 32 * (int) s.idx_n_head;
     qsa_index_kernel<<<(unsigned) max_blocks, threads, 0, (cudaStream_t) stream>>>(
         pooled, q_idx, bias, (int) s.idx_n_head, (int) s.idx_dim, s.idx_block, step, cell_scores);
@@ -795,13 +872,9 @@ void topk_512_step(const float* cell_scores, const QsaShapes& s, int64_t cap, co
                    int32_t* ids, void* stream) {
     validate(s, "topk_512");
     if (step == nullptr) fail("topk_512: step is null");
-    const int64_t width_max = qsa_selection_width(kTopkMaxCells, s);
-    if (cap < width_max) {
-        std::fprintf(stderr, "qsa: topk_512: cap %lld < the largest possible selection width %lld\n",
-                     (long long) cap, (long long) width_max);
-        std::exit(1);
-    }
-    topk_kernel<<<1, TOPK_THREADS, 0, (cudaStream_t) stream>>>(cell_scores, step, ids);
+    if (cap <= 0 || cap > INT32_MAX || !cell_scores || !ids) fail("topk_512: invalid capacity/buffers");
+    if (qsa_topk_identity()) topk_kernel<true><<<1, TOPK_THREADS, 0, (cudaStream_t) stream>>>(cell_scores, step, ids, (int)cap);
+    else topk_kernel<false><<<1, TOPK_THREADS, 0, (cudaStream_t) stream>>>(cell_scores, step, ids, (int)cap);
     finish_launch("topk_512", stream);
 }
 
@@ -811,6 +884,7 @@ void kv_gather_step(const uint16_t* k_pool, const uint16_t* v_pool, const int32_
     validate(s, "kv_gather");
     if (step == nullptr) fail("kv_gather: step is null");
     if (max_ids <= 0) return;
+    if (max_ids > INT32_MAX) fail("kv_gather: capacity exceeds int32 steps");
     const uintptr_t ptr_mask = reinterpret_cast<uintptr_t>(k_pool) | reinterpret_cast<uintptr_t>(v_pool) |
                                reinterpret_cast<uintptr_t>(k_scratch) | reinterpret_cast<uintptr_t>(v_scratch);
     const bool vec8 = (s.head_dim % 8 == 0) && ((ptr_mask & 15u) == 0u);
@@ -833,44 +907,44 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
     validate(s, "qsa_attend");
     if (step == nullptr) fail("qsa_attend: step is null");
     if (max_ids <= 0) fail("qsa_attend: max_ids must be positive");
-    const size_t smem = (size_t) (max_ids + 32) * sizeof(float);
-    static std::atomic<size_t> s_configured_dev[64] = {};
+    if (max_ids > INT32_MAX || !attn) fail("qsa_attend: invalid capacity/output");
+    const bool normalize = qsa_attend_normalize_once();
+    const size_t requested = (size_t(max_ids) + 32) * sizeof(float);
+    static std::atomic<size_t> s_configured_dev[64][2] = {};
     static std::atomic<int> s_max_shared_dev[64] = {};
     static std::mutex s_attend_smem_mu;
     int cur_dev = 0;
-    if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev < 0 || cur_dev >= 64) {
+    if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev < 0 || cur_dev >= 64)
         fail("qsa_attend: cudaGetDevice failed");
-    }
-    const int dev_idx = cur_dev;
-    std::atomic<size_t>& s_configured = s_configured_dev[dev_idx];
-    if (smem > s_configured.load(std::memory_order_acquire)) {
+    auto& configured = s_configured_dev[cur_dev][normalize ? 1 : 0];
+    bool global = false;
+    if (requested > configured.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(s_attend_smem_mu);
-        if (smem > s_configured.load(std::memory_order_relaxed)) {
-            int max_shared = s_max_shared_dev[dev_idx].load(std::memory_order_relaxed);
-            if (max_shared == 0) {
-                if (cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, cur_dev) != cudaSuccess ||
-                    max_shared <= 0) {
-                    fail("qsa_attend: cudaDeviceGetAttribute(MaxSharedMemoryPerBlockOptin) failed");
-                }
+        if (requested > configured.load(std::memory_order_relaxed)) {
+            int max_shared = s_max_shared_dev[cur_dev].load(std::memory_order_relaxed);
+            if (!max_shared) {
+                if (cudaDeviceGetAttribute(&max_shared,cudaDevAttrMaxSharedMemoryPerBlockOptin,cur_dev)!=cudaSuccess || max_shared<=0)
+                    fail("qsa_attend: shared-memory capability query failed");
                 max_shared = strata::smem_optin_of(max_shared);
-                s_max_shared_dev[dev_idx].store(max_shared, std::memory_order_release);
+                s_max_shared_dev[cur_dev].store(max_shared,std::memory_order_release);
             }
-            if (smem > static_cast<size_t>(max_shared)) {
-                std::fprintf(stderr, "qsa: qsa_attend: max_ids %lld needs %zu B of shared, over the %d B limit\n",
-                             (long long) max_ids, smem, max_shared);
-                std::exit(1);
+            if (requested > size_t(max_shared)) {
+                if (!weights) fail("qsa_attend: long selection requires caller-owned weights workspace");
+                global = true;
+            } else {
+                const auto e = normalize ?
+                    cudaFuncSetAttribute(qsa_attend_kernel<true,false>,cudaFuncAttributeMaxDynamicSharedMemorySize,(int) requested) :
+                    cudaFuncSetAttribute(qsa_attend_kernel<false,false>,cudaFuncAttributeMaxDynamicSharedMemorySize,(int) requested);
+                if (e != cudaSuccess) fail("qsa_attend: shared opt-in failed");
+                configured.store(requested,std::memory_order_release);
             }
-            const cudaError_t e =
-                cudaFuncSetAttribute(qsa_attend_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-            if (e != cudaSuccess) {
-                std::fprintf(stderr, "qsa: qsa_attend: shared opt-in: %s\n", cudaGetErrorString(e));
-                std::exit(1);
-            }
-            s_configured.store(smem, std::memory_order_release);
         }
     }
-    qsa_attend_kernel<<<(unsigned) s.n_head, (unsigned) s.head_dim, smem, (cudaStream_t) stream>>>(
-        q, k_scratch, v_scratch, step, (int) s.n_head, (int) s.n_head_kv, (int) s.head_dim, attn, weights);
+#define STRATA_ATTEND_LAUNCH(N,G,B) qsa_attend_kernel<N,G><<<(unsigned)s.n_head,(unsigned)s.head_dim,B,(cudaStream_t)stream>>>(q,k_scratch,v_scratch,step,int(s.n_head),int(s.n_head_kv),int(s.head_dim),int(max_ids),attn,weights)
+    if (global) { STRATA_ATTEND_LAUNCH(true,true,32*sizeof(float)); }
+    else if (normalize) { STRATA_ATTEND_LAUNCH(true,false,requested); }
+    else { STRATA_ATTEND_LAUNCH(false,false,requested); }
+#undef STRATA_ATTEND_LAUNCH
     finish_launch("qsa_attend", stream);
 }
 
@@ -901,7 +975,10 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
         fail("indexer_key_append: the indexer buffers are not all set (tail/dead/pooled/block_pos)");
     const int threads = (int) s.idx_dim;
     const size_t smem = (size_t) s.idx_dim * sizeof(double);
-    indexer_key_append_kernel<<<1, threads, smem, (cudaStream_t) stream>>>(
+    if (qsa_index_norm_once()) indexer_key_append_kernel<true><<<1, threads, smem, (cudaStream_t) stream>>>(
+        raw, pos_dev, (int) pos_base, w_k_norm, eps, b.tail, b.dead, b.pooled, b.block_pos, (int) s.idx_dim,
+        (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table());
+    else indexer_key_append_kernel<false><<<1, threads, smem, (cudaStream_t) stream>>>(
         raw, pos_dev, (int) pos_base, w_k_norm, eps, b.tail, b.dead, b.pooled, b.block_pos, (int) s.idx_dim,
         (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table());
     finish_launch("indexer_key_append", stream);
@@ -923,12 +1000,16 @@ void topk_512(const float* cell_scores, int64_t n_kv, const QsaShapes& s, int64_
               void* stream) {
     validate(s, "topk_512");
     if (n_kv <= 0) return;
-    if (n_kv > kTopkMaxCells) {
-        std::fprintf(stderr, "qsa: topk_512: n_kv %lld > kTopkMaxCells %lld (one block; phase 3 replaces this)\n",
-                     (long long) n_kv, (long long) kTopkMaxCells);
+    if (n_kv > INT32_MAX) {
+        std::fprintf(stderr, "qsa: topk_512: n_kv %lld exceeds int32 cell count %lld\n",
+                     (long long) n_kv, (long long) INT32_MAX);
         std::exit(1);
     }
-    topk_512_step(cell_scores, s, cap, step_upload(n_kv - 1, n_kv, s), ids, stream);
+    if (cap > INT32_MAX || cap < qsa_selection_width(n_kv,s)) fail("topk_512: output capacity too small");
+    const int32_t* step = step_upload(n_kv-1,n_kv,s);
+    if (qsa_topk_identity()) topk_kernel<true><<<1,TOPK_THREADS,0,(cudaStream_t)stream>>>(cell_scores,step,ids,(int)cap);
+    else topk_kernel<false><<<1,TOPK_THREADS,0,(cudaStream_t)stream>>>(cell_scores,step,ids,(int)cap);
+    finish_launch("topk_512",stream);
 }
 
 void kv_gather(const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table, const int32_t* ids,
@@ -945,7 +1026,7 @@ void qsa_attend(const float* q, const uint16_t* k_scratch, const uint16_t* v_scr
     if (n_ids < 0) fail("qsa_attend: n_ids < 0");
     if (n_ids == 0) {
         qsa_attend_step(q, k_scratch, v_scratch, step_upload_width(0, s),
-                        qsa_selection_width(kTopkMaxCells, s), s, attn, weights, stream);
+                        1, s, attn, weights, stream);
         return;
     }
     qsa_attend_step(q, k_scratch, v_scratch, step_upload_width(n_ids, s), n_ids, s, attn, weights, stream);

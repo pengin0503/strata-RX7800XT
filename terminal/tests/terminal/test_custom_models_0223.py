@@ -706,3 +706,31 @@ class RemoveKeepsTheWeights(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ContainerRoleAdmission(Base):
+    def test_roles_are_not_inferred_from_filename(self):
+        f=self.folder("roles")
+        model=f/"Vision-language-model.strata"
+        model.write_bytes(inkling_strata())
+        aux=f/"renamed-reader.strata"
+        aux.write_bytes(synthetic_strata({"arch":"inkling2_vision"},profile=3))
+        helper=f/"generic.strata"
+        helper.write_bytes(synthetic_strata({"arch":"inkling2_loop"},profile=2))
+        plan=models.plan_import(str(f))
+        self.assertEqual(plan["file_count"],1)
+        self.assertEqual(plan["candidate_selection"]["family"],"inkling-2-mini")
+        self.assertIn(aux.name,plan["ignored_auxiliary_files"])
+        self.assertEqual(plan["projectors"][0]["pinned"],False)
+        self.assertEqual(models.plan_import(str(model))["issues"],[])
+        for path in (aux,helper):
+            self.assertRaises(ProfileError,models.plan_import,str(path))
+
+    def test_undecoded_manifest_is_advisory_not_native_admission(self):
+        f=self.folder("advisory")
+        p=f/"hy4-renamed.strata";p.write_bytes(hy4_strata())
+        with mock.patch.object(strata_manifest,"_decompress",side_effect=strata_manifest.NeedsZstd("unavailable")),mock.patch.object(strata_manifest,"_engine_programs",return_value=[]):
+            plan=models.plan_import(str(p))
+        candidate=plan["candidate_selection"]
+        self.assertTrue(candidate["requires_engine_validation"])
+        self.assertEqual(plan["execution_compatibility"],"unverified")
+        self.assertNotIn("setup_args_hint",candidate)

@@ -35,9 +35,9 @@
 
 namespace strata::core {
 
-static bool g_peer_portable = false;
-void set_peer_portable(bool on) { g_peer_portable = on; }
-bool peer_portable() { return g_peer_portable; }
+static std::atomic<bool> g_peer_portable{false};
+void set_peer_portable(bool on) { g_peer_portable.store(on,std::memory_order_release); }
+bool peer_portable() { return g_peer_portable.load(std::memory_order_acquire); }
 
 namespace {
 
@@ -53,8 +53,6 @@ struct Meta {                           // one block, uploaded with one copy per
     int32_t out_row[CAP];               // multi-GPU: compact row -> entry row in the host `out`
 };
 
-constexpr int kMaxTrackedPeerDevices = 32;
-std::array<std::atomic<uint8_t>, kMaxTrackedPeerDevices> g_peer_direct_for_dev{};
 
 bool parse_peer_env_int(const char* name, int& out) {
     const char* v = std::getenv(name);
@@ -81,7 +79,10 @@ struct On {
             switched = true;
         }
     }
-    ~On() { if (switched) cudaSetDevice(prev); }
+    ~On() { if(switched) {
+        if(const auto e=cudaSetDevice(prev);e!=cudaSuccess)
+            exit_device_error("peer experts: restore caller device",cudaGetErrorString(e));
+    } }
 };
 
 /// #2666: `cudaDeviceCanAccessPeer` said yes and `cudaDeviceEnablePeerAccess` succeeded, and on a pair of GPUs behind a host bridge
@@ -299,19 +300,22 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         }
         if (p2p_) {
             cudaError_t e0 = cudaSuccess, e1 = cudaSuccess;
+            bool own0=false,own1=false;
             {
                 On on0(primary_device());
                 e0 = cudaDeviceEnablePeerAccess(device, 0);
+                own0=e0==cudaSuccess;
                 if (e0 == cudaErrorPeerAccessAlreadyEnabled) { (void) cudaGetLastError(); e0 = cudaSuccess; }
             }
             {
                 On on1(device);
                 e1 = cudaDeviceEnablePeerAccess(primary_device(), 0);
+                own1=e1==cudaSuccess;
                 if (e1 == cudaErrorPeerAccessAlreadyEnabled) { (void) cudaGetLastError(); e1 = cudaSuccess; }
             }
             if (e0 != cudaSuccess || e1 != cudaSuccess) {
-                if (e0 == cudaSuccess) { On q0(primary_device()); (void) cudaDeviceDisablePeerAccess(device); }
-                if (e1 == cudaSuccess) { On q1(device); (void) cudaDeviceDisablePeerAccess(primary_device()); }
+                if (own0) { On q0(primary_device()); (void) cudaDeviceDisablePeerAccess(device); }
+                if (own1) { On q1(device); (void) cudaDeviceDisablePeerAccess(primary_device()); }
                 (void) cudaGetLastError();
                 p2p_ = false;
             }
@@ -320,15 +324,13 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
                 std::fprintf(stderr, "strata: peer GPU %d: peer access is enabled but a test copy between the two GPUs arrived wrong "
                                      "(a host bridge between them, no real P2P): the prompt path takes the host route instead "
                                      "(STRATA_PEER_NO_P2P=1 does that by hand)\n", device);
-                { On q0(primary_device()); cudaDeviceDisablePeerAccess(device); cudaGetLastError(); }
-                { On q1(device); cudaDeviceDisablePeerAccess(primary_device()); cudaGetLastError(); }
+                if(own0){ On q0(primary_device()); cudaDeviceDisablePeerAccess(device); cudaGetLastError(); }
+                if(own1){ On q1(device); cudaDeviceDisablePeerAccess(primary_device()); cudaGetLastError(); }
                 p2p_ = false;
             }
         }
     }
-    if (device >= 0 && device < kMaxTrackedPeerDevices) {
-        g_peer_direct_for_dev[(size_t) device].store(direct_mode() ? 1u : 0u, std::memory_order_relaxed);
-    }
+    direct_snapshot_=direct_mode();
     On on(device);
     device_ = device;
     // scratch first, so the slots take what is really left
@@ -434,10 +436,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         err = "peer experts: null launch inputs";
         return false;
     }
-    const bool direct = out != nullptr &&
-        (device_ < kMaxTrackedPeerDevices
-             ? g_peer_direct_for_dev[(size_t) device_].load(std::memory_order_relaxed) != 0
-             : direct_mode());
+    const bool direct=out!=nullptr && direct_snapshot_;
     Meta& m = *(Meta*) h_meta_;
     // O(N) grouping via generation-stamped expert-id table, preserving routing order
     struct PeerGroupScratch {
@@ -575,7 +574,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
 
 bool PeerExperts::finish(float* out, std::string& err) {
     if (launched_rows_ == 0) return true;
-    ++launches;
+    if(!launched_direct_ && !out){err="peer experts: null output buffer";return false;}
     const auto t0 = std::chrono::steady_clock::now();
     {
         On on(device_);
@@ -584,11 +583,11 @@ bool PeerExperts::finish(float* out, std::string& err) {
         while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
             strata_cpu_pause();
         }
-        if (!ck(e, "finish", err)) { launched_rows_ = 0; return false; }
+        if (!ck(e, "finish", err)) return false;
     }
     ms_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ++launches;
     if (launched_direct_) { launched_rows_ = 0; return true; }
-    if (out == nullptr) { launched_rows_ = 0; err = "peer experts: null output buffer"; return false; }
     scatter_expert_output_rows(out, h_out_, H, row_of_.data(), row_of_.size());
     launched_rows_ = 0;
     return true;
@@ -634,6 +633,9 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
     } else {
         std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
     }
+    try {pending_.reserve(swaps.size());}
+    catch(const std::bad_alloc&){err="peer experts: no refill receipt storage";return false;}
+    catch(const std::length_error&){err="peer experts: refill receipt extent overflow";return false;}
     const bool gated = gate_landed_ != nullptr && gate_has_ != nullptr && gate_last_ != nullptr;
     if (gated) {   // the copies go in layer order and each layer's landing raises the gate's counter
         std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
@@ -661,54 +663,47 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         gate_landed_->store(layer, std::memory_order_release);
         return true;
     };
+    auto abort_refill=[&]() {
+        const auto e=cudaStreamSynchronize(refill_);
+        if(e!=cudaSuccess)exit_device_error("peer experts: outstanding refill",cudaGetErrorString(e));
+        // The successful earlier copies are now usable, but no stale event
+        // may be used as a receipt for a failed or unsubmitted copy.
+        flip_pending();pending_.clear();
+        if(gated){
+            if(h_gate_)*h_gate_=(int32_t)n_layers_;
+            gate_landed_->store((int32_t)n_layers_,std::memory_order_release);
+        }
+        return false;
+    };
     for (const Swap& s : swaps) {
         const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.layer * n_expert_ + s.out);
         const int32_t slot = res_[out];
         const uint8_t* b = src_->blob(s.layer, s.in);
         if (slot < 0 || b == nullptr) continue;
-        if (gated && issued_layer >= 0 && issued_layer != s.layer && !tick(issued_layer)) {
-            (void) cudaStreamSynchronize(refill_);
-            if (h_gate_ != nullptr) *h_gate_ = (int32_t) n_layers_;
-            gate_landed_->store((int32_t) n_layers_, std::memory_order_release);
-            if (!pending_.empty()) (void) cudaEventRecord(refill_ev_, refill_);
-            return false;
+        if (gated && issued_layer >= 0 && issued_layer != s.layer && !tick(issued_layer))
+            return abort_refill();
+        const size_t bb=(size_t)lay.blob_bytes(s.layer);
+        if(!bb)continue;
+        // The slot may be partially overwritten even when a runtime call
+        // reports failure. It is no longer the old expert once submission
+        // starts; fallback CPU can compute it as a miss.
+        res_[out]=kNotResident;
+        if(!cache_.fill_slot(slot,b,refill_,err,(int64_t)bb)){
+            if(resident_>0)--resident_;
+            return abort_refill();
         }
-        const size_t bb = (size_t) lay.blob_bytes(s.layer);
-        if (bb > 0 && !cache_.fill_slot(slot, b, refill_, err, (int64_t) bb)) {
-            (void) cudaStreamSynchronize(refill_);
-            if (gated) {
-                if (h_gate_ != nullptr) *h_gate_ = (int32_t) n_layers_;
-                gate_landed_->store((int32_t) n_layers_, std::memory_order_release);
-            }
-            if (!pending_.empty()) (void) cudaEventRecord(refill_ev_, refill_);
-            return false;
-        }
-        if (bb > 0) src_->note_async_read(b, refill_);
+        src_->note_async_read(b,refill_);
         if (gated) {
             (*gate_has_)[(size_t) s.layer] = 1;
             *gate_last_ = std::max(*gate_last_, s.layer);
             issued_layer = s.layer;
         }
-        res_[out] = kNotResident;              // evicted now: the CPU computes it meanwhile
         pending_.emplace_back((int32_t) in, slot);
         ++swaps_;
     }
-    if (gated && issued_layer >= 0 && !tick(issued_layer)) {
-        (void) cudaStreamSynchronize(refill_);
-        if (h_gate_ != nullptr) *h_gate_ = (int32_t) n_layers_;
-        gate_landed_->store((int32_t) n_layers_, std::memory_order_release);
-        if (!pending_.empty()) (void) cudaEventRecord(refill_ev_, refill_);
-        return false;
-    }
-    if (!ck(cudaEventRecord(refill_ev_, refill_), "refill event", err)) {
-        // No event means no future apply_pending() receipt. Retire all work
-        // before publishing the successfully enqueued refills.
-        const auto fence = cudaStreamSynchronize(refill_);
-        if (fence != cudaSuccess) exit_device_error("peer experts: outstanding refill",cudaGetErrorString(fence));
-        flip_pending();
-        pending_.clear();
-        return false;
-    }
+    if (gated && issued_layer >= 0 && !tick(issued_layer))return abort_refill();
+    if(pending_.empty())return true;
+    if (!ck(cudaEventRecord(refill_ev_,refill_),"refill event",err))return abort_refill();
 #if defined(_WIN32)
     // #2188: hand the copies and their landing signals to the GPU now (WDDM batches a stream's work until a driver
     // call flushes it, and the verify window only spins on the pinned int; Linux submits at once)

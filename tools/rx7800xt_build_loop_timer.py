@@ -29,6 +29,7 @@ from pathlib import Path
 import re
 import resource
 import shlex
+import signal
 import shutil
 import stat
 import subprocess
@@ -427,10 +428,16 @@ def compute_ccache_delta(
     after: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
     """Compute hits_delta, misses_delta, and hit_rate_pct between pre- and post-build stats."""
-    if not before or not after:
+    if not before or not after or before.get("tool") != after.get("tool"):
         return None
-    hits_delta = max(0, int(after.get("hits", 0)) - int(before.get("hits", 0)))
-    misses_delta = max(0, int(after.get("misses", 0)) - int(before.get("misses", 0)))
+    counters = [stats.get(key) for stats in (before, after) for key in ("hits", "misses")]
+    if any(type(v) is not int or v < 0 for v in counters):
+        return None
+    hits_delta = counters[2] - counters[0]
+    misses_delta = counters[3] - counters[1]
+    # A stats reset or concurrent cache replacement is not a 0-miss build.
+    if hits_delta < 0 or misses_delta < 0:
+        return None
     total = hits_delta + misses_delta
     hit_rate_pct = round((100.0 * hits_delta) / total, 2) if total > 0 else None
     return {
@@ -451,6 +458,41 @@ def count_recompiled_objects(build_output: str) -> int:
         for ln in re.split(r"[\r\n]+", cleaned)
         if _RE_BUILD_OBJECT.search(ln)
     )
+
+
+def stream_build_output(cmd, *, env, output=None):
+    """Stream command diagnostics and count actual compile lines in one pass.
+
+    Build logs may be hundreds of MiB; do not retain stdout/stderr or create
+    a second split copy. Keep diagnostics visible while a large TU compiles.
+    Own the child process group so Ctrl-C or a broken output pipe cannot
+    leave compiler workers running after our guarded build lock is released.
+    """
+    output = sys.stdout if output is None else output
+    with subprocess.Popen(cmd,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+                          text=True,encoding="utf-8",errors="replace",bufsize=1,
+                          start_new_session=True) as proc:
+        count = 0
+        last_flush = 0.0
+        try:
+            for line in proc.stdout:
+                output.write(line)
+                clean = _RE_ANSI_ESCAPE.sub("",line) if "\x1b" in line else line
+                count += bool(_RE_BUILD_OBJECT.search(clean))
+                now = time.monotonic()
+                if now - last_flush >= 0.1:
+                    output.flush()
+                    last_flush = now
+            output.flush()
+            return proc.wait(), count
+        except BaseException:
+            # The command and descendants are exclusively our build group.
+            # Terminating the parent alone could release our build-directory
+            # lock while a compiler child is still writing its object file.
+            try: os.killpg(proc.pid,signal.SIGKILL)
+            except ProcessLookupError: pass
+            proc.wait()
+            raise
 
 
 def collect_target_binary_artifacts(build_dir: Path, targets: Sequence[str]) -> dict[str,dict[str,Any]]:
@@ -691,7 +733,12 @@ def build_precheck_commands(
     cmds: list[list[str]] = []
     nemochonk_src = repo_root / "engine" / "src" / "nemochonk"
     if nemochonk_src.is_dir():
-        if not (precheck_build_dir / "CMakeCache.txt").is_file():
+        snap=cache_snapshot(precheck_build_dir.resolve(),nemochonk_src.resolve())
+        expected={"CMAKE_BUILD_TYPE":"Release", "NEMOCHONK_ENABLE_HIP":"OFF", "NEMOCHONK_BUILD_CLI":"OFF", "NEMOCHONK_BUILD_TESTS":"ON"}
+        values=snap["values"] if snap else {}
+        if any(values.get(key)!=value for key,value in expected.items()):
+            # Keep the precheck's own generator, not the GPU directory's.
+            pre_generator=values.get("CMAKE_GENERATOR",generator)
             cmds.append(
                 [
                     "cmake",
@@ -700,7 +747,7 @@ def build_precheck_commands(
                     "-B",
                     str(precheck_build_dir),
                     "-G",
-                    generator,
+                    pre_generator,
                     "-DCMAKE_BUILD_TYPE=Release",
                     "-DNEMOCHONK_ENABLE_HIP=OFF",
                     "-DNEMOCHONK_BUILD_CLI=OFF",
@@ -1280,24 +1327,17 @@ def _run_build_loop(
         planned_commands.append(bld_cmd)
         if not args.dry_run:
             t0 = time.monotonic()
-            proc = run_cmd(
-                bld_cmd,
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
+            if run_cmd is subprocess.run:
+                build_rc, object_files_recompiled = stream_build_output(bld_cmd,env=env)
+            else:
+                # Keep the injectable runner interface for hardware-free tests.
+                proc = run_cmd(bld_cmd,env=env,capture_output=True,text=True,encoding="utf-8",errors="replace",check=False)
+                if proc.stdout: sys.stdout.write(proc.stdout)
+                if proc.stderr: sys.stderr.write(proc.stderr)
+                object_files_recompiled = count_recompiled_objects(f"{proc.stdout or ''}\n{proc.stderr or ''}")
+                build_rc = proc.returncode
             build_s = round(time.monotonic() - t0, 4)
-            if proc.stdout:
-                sys.stdout.write(proc.stdout)
-            if proc.stderr:
-                sys.stderr.write(proc.stderr)
-            object_files_recompiled = count_recompiled_objects(
-                f"{proc.stdout or ''}\n{proc.stderr or ''}"
-            )
-            if proc.returncode != 0:
+            if build_rc != 0:
                 status = "build_failed"
             elif (evidence is None or fast_config_evidence(active_build_dir,source,which,env)!=evidence
                     or sdk_evidence(cache_report.rocm_path,os.environ.get("HIP_CLANG_PATH",""),which)[0]!=cache_report.sdk_revision):

@@ -66,6 +66,42 @@ class TestRx7800xtTelemetryCommon(unittest.TestCase):
     # ------------------------------------------------------------------
     # 1. dGPU discovery & sysfs/hwmon/DPM parsing
     # ------------------------------------------------------------------
+    def test_missing_swap_fields_never_report_observed_zero(self):
+        mem=self.tmp/"mem";vm=self.tmp/"vm";sw=self.tmp/"swaps"
+        mem.write_text("MemTotal: 100 kB\nSwapTotal: 0 kB\n")
+        vm.write_text("pswpin 1\npswpout 2\n")
+        self.assertFalse(tc.read_swap_and_fault_snapshot(mem,vm,sw).zero_ssd_ok)
+        mem.write_text("SwapTotal: 0 kB\nSwapFree: 0 kB\n")
+        snap=tc.read_swap_and_fault_snapshot(mem,vm,sw)
+        self.assertTrue(snap.observed)
+        vm.write_text("pswpin 1\npswpin 0\npswpout 2\n")
+        self.assertFalse(tc.read_swap_and_fault_snapshot(mem,vm,sw).observed)
+
+    def test_hardware_sensor_inputs_read_once_and_skip_unused_clock_fallback(self):
+        from unittest.mock import patch
+        drm,dev=self._create_fake_drm();hw=dev/"hwmon/hwmon2"
+        (hw/"temp1_label").unlink(); (hw/"temp2_label").unlink(); (hw/"temp3_label").unlink()
+        (hw/"freq1_input").write_text("900000000")
+        old=tc._read_int
+        calls=[]
+        def read(p):calls.append(Path(p).name);return old(p)
+        with patch.object(tc,"_read_int",side_effect=read):
+            sample=tc.read_gpu_telemetry_sample(dev,use_rocm_smi_fallback=False)
+        self.assertEqual(sample.edge_temp_c,64.5)
+        self.assertEqual(calls.count("temp1_input"),1)
+        self.assertNotIn("freq1_input",calls)
+        self.assertNotIn("freq2_input",calls)
+
+    def test_large_log_json_last_record_and_packed_ids_exact(self):
+        import tracemalloc
+        text="".join(f'data: {{"timings":{{"completion_tokens":{i}}}}}\n' for i in range(30000))
+        text+='data: {"timings":invalid}\n'
+        tracemalloc.start();timings=tc._extract_nemochonk_timings_json(text);peak=tracemalloc.get_traced_memory()[1];tracemalloc.stop()
+        self.assertEqual(timings,{"completion_tokens":29999})
+        self.assertLess(peak,500000)
+        self.assertEqual(tc._parse_int_list("0, 1\t2,abc,3"),[0,1,2,3])
+        self.assertEqual(tc._parse_int_list("0 "*65535+"123456789 42"),[0]*65535+[123456789,42])
+
     def test_find_dgpu_skips_512mib_igpu_and_selects_rx7800xt(self) -> None:
         drm, dgpu = self._create_fake_drm()
         found = tc.find_dgpu_drm_device(drm)
@@ -492,6 +528,29 @@ class TestRx7800xtTelemetryCommon(unittest.TestCase):
         m_evil = tc.parse_strata_inference_metrics(evil, "")
         self.assertFalse(m_evil["has_nan_or_inf"])
         self.assertLess(time.monotonic() - t0, 0.5)
+
+    def test_slow_old_probe_cannot_publish_into_restarted_sampler(self):
+        import threading
+        entered=threading.Event();release=threading.Event();calls=0
+        def gpu():
+            nonlocal calls
+            calls+=1
+            if calls==2:
+                entered.set();release.wait(4)
+                return tc.GpuTelemetrySample(source="sysfs",gpu_busy_percent=99)
+            return tc.GpuTelemetrySample(source="sysfs",gpu_busy_percent=7)
+        sampler=tc.BackgroundTelemetrySampler(interval_s=.01,gpu_probe=gpu,swap_probe=tc.SwapAndFaultSnapshot)
+        try:
+            sampler.start();self.assertTrue(entered.wait(1))
+            result=sampler.stop()
+            self.assertFalse(result.swap_observed)
+            self.assertEqual(result.gpu_busy_max_pct,7)
+            sampler.start();release.set();time.sleep(.05)
+            latest=sampler.stop()
+            self.assertEqual(latest.gpu_busy_max_pct,7)
+            self.assertTrue(latest.swap_observed)
+        finally:
+            release.set();sampler.stop()
 
     def test_background_sampler_sub200ms_probe_exceptions_and_idempotent_stop(self) -> None:
         # 1. stop() before start() must return duration_s == 0.0 (not system uptime)

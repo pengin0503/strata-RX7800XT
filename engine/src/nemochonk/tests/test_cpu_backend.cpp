@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <type_traits>
 
 namespace {
 
@@ -982,7 +983,126 @@ void test_small_valid_moe_geometry() {
 
 } // namespace
 
+void test_append_checkpoint_and_finite_dsa_paths() {
+  const auto dims=NemoChonkModelDims::compact_synthetic(64,16);
+  Synthetic72LayerModel model(dims,0xA18U);
+  for(bool fp8:{false,true}) {
+    NemoChonkBackendOpts opts{};opts.max_context_tokens=64;opts.fp8_dsa_kv=fp8;
+    CpuNemoChonkBackend a,b;
+    CHECK(a.init(dims,opts)&&b.init(dims,opts));
+    std::vector<float> x,y;
+    for(uint32_t pos=0;pos<20;++pos) {
+      CHECK(model.forward_token(a,pos+1,pos,x)&&model.forward_token(b,pos+1,pos,y));
+      CHECK(std::memcmp(x.data(),y.data(),x.size()*sizeof(float))==0);
+    }
+    NemoChonkStateSnapshot saved,after;
+    CHECK(b.snapshot_state(saved));
+    CHECK(a.supports_append_checkpoint()&&a.begin_append_checkpoint());
+    CHECK(!a.begin_append_checkpoint()&&!a.release_append_checkpoint_storage());
+    const auto backup=a.stats().append_checkpoint_bytes;
+    uint64_t full=0;
+    auto add=[&](const auto& outer){for(const auto& row:outer)full+=row.size()*sizeof(typename std::decay_t<decltype(row)>::value_type);};
+    add(saved.gdp_conv_states);add(saved.gdp_recurrent_states);
+    add(saved.dsa_k_fp8);add(saved.dsa_v_fp8);add(saved.dsa_idx_k_fp8);
+    add(saved.dsa_k_scales);add(saved.dsa_v_scales);add(saved.dsa_idx_k_scales);
+    add(saved.dsa_k_f32);add(saved.dsa_v_f32);add(saved.dsa_idx_k_f32);
+    CHECK(backup<full);
+    for(uint32_t pos=20;pos<25;++pos)CHECK(model.forward_token(a,pos+7,pos,x));
+    const auto w=model.dsa_layers[0].view();
+    std::vector<float> activation(dims.dim,0.25f),out(dims.dim);
+    CHECK(!a.dsa_sparse_mqa_step(0,19,activation.data(),w,out.data()));
+    // Only post-mark positions can be overwritten; original prefix stays immutable.
+    CHECK(a.dsa_sparse_mqa_step(0,22,activation.data(),w,out.data()));
+    CHECK(a.rollback_append_checkpoint()&&!a.rollback_append_checkpoint());
+    CHECK(a.stats().append_checkpoint_bytes==backup&&a.snapshot_state(after));
+    CHECK(after.seq_len==saved.seq_len&&after.state_epoch==saved.state_epoch&&
+      after.gdp_conv_states==saved.gdp_conv_states&&after.gdp_recurrent_states==saved.gdp_recurrent_states&&
+      after.dsa_layer_seq_lens==saved.dsa_layer_seq_lens&&after.dsa_k_fp8==saved.dsa_k_fp8&&
+      after.dsa_v_fp8==saved.dsa_v_fp8&&after.dsa_idx_k_fp8==saved.dsa_idx_k_fp8&&
+      after.dsa_k_scales==saved.dsa_k_scales&&after.dsa_v_scales==saved.dsa_v_scales&&after.dsa_idx_k_scales==saved.dsa_idx_k_scales&&
+      after.dsa_k_f32==saved.dsa_k_f32&&after.dsa_v_f32==saved.dsa_v_f32&&after.dsa_idx_k_f32==saved.dsa_idx_k_f32);
+    CHECK(model.forward_token(a,43,20,x)&&model.forward_token(b,43,20,y));
+    CHECK(std::memcmp(x.data(),y.data(),x.size()*sizeof(float))==0);
+    CHECK(a.begin_append_checkpoint()&&model.forward_token(a,51,21,x)&&a.commit_append_checkpoint());
+    CHECK(model.forward_token(b,51,21,y));
+    CHECK(std::memcmp(x.data(),y.data(),x.size()*sizeof(float))==0);
+    CHECK(a.release_append_checkpoint_storage()&&a.stats().append_checkpoint_bytes==0);
+    CHECK(a.begin_append_checkpoint()&&a.restore_state(saved)&&!a.rollback_append_checkpoint());
+    CHECK(a.begin_append_checkpoint());a.reset_state();CHECK(!a.rollback_append_checkpoint());
+    std::printf("[PASS] append checkpoint %s: %llu backup bytes vs %llu full snapshot bytes\n",
+                fp8?"FP8":"FP32",static_cast<unsigned long long>(backup),static_cast<unsigned long long>(full));
+  }
+
+  // A malformed external FP32 snapshot may contain non-finite values.
+  // The optimized direct row path must retain bytes but sanitize on reads.
+  NemoChonkBackendOpts opts{};opts.fp8_dsa_kv=false;opts.max_context_tokens=64;
+  CpuNemoChonkBackend a,b;
+  CHECK(a.init(dims,opts)&&b.init(dims,opts));
+  std::vector<float> x(dims.dim,0.125f),y(dims.dim),z(dims.dim);
+  auto w=model.dsa_layers[0].view();
+  for(uint32_t pos=0;pos<12;++pos)CHECK(a.dsa_sparse_mqa_step(0,pos,x.data(),w,y.data()));
+  NemoChonkStateSnapshot dirty,clean;
+  CHECK(a.snapshot_state(dirty));clean=dirty;
+  dirty.dsa_k_f32[0][3]=std::numeric_limits<float>::quiet_NaN();
+  dirty.dsa_v_f32[0][5]=std::numeric_limits<float>::infinity();
+  dirty.dsa_idx_k_f32[0][7]=-std::numeric_limits<float>::infinity();
+  clean.dsa_k_f32[0][3]=clean.dsa_v_f32[0][5]=clean.dsa_idx_k_f32[0][7]=0.0f;
+  CHECK(a.restore_state(dirty)&&b.restore_state(clean));
+  DsaStepDiagnostics da,db;
+  CHECK(a.dsa_sparse_mqa_step(0,12,x.data(),w,y.data(),&da));
+  CHECK(b.dsa_sparse_mqa_step(0,12,x.data(),w,z.data(),&db));
+  CHECK(da.selected_positions==db.selected_positions&&std::memcmp(y.data(),z.data(),y.size()*sizeof(float))==0);
+  std::vector<float> zero(dims.dsa_indexer_heads,0.0f);
+  zero[1]=-0.0f;zero[2]=std::numeric_limits<float>::quiet_NaN();
+  w.idx_head_weights=zero.data();w.w_idx_q=nullptr;
+  CHECK(a.dsa_sparse_mqa_step(0,13,x.data(),w,y.data(),&da));
+  CHECK(da.selected_count==dims.dsa_top_k);
+  for(uint32_t i=0;i<dims.dsa_top_k;++i)CHECK(da.selected_positions[i]==i);
+  std::puts("[PASS] restored nonfinite FP32 guard and zero-weight indexer exact ties");
+}
+
+void test_wide_residual_alias_and_dense_pairs() {
+  auto dims=NemoChonkModelDims::compact_synthetic(16,16);
+  CpuNemoChonkBackend b;CHECK(b.init(dims,NemoChonkBackendOpts{}));
+  // Independent old-style full output scratch oracle, including coefficients
+  // and update aliased into source stream rows at non-column-aligned offsets.
+  std::vector<float> storage(3*17),expected(storage.size());
+  for(size_t i=0;i<storage.size();++i)storage[i]=float(int(i%11)-5)*0.125f;
+  storage[13]=std::numeric_limits<float>::quiet_NaN();
+  auto finite=[](float x){return std::isfinite(x)?x:0.0f;};
+  for(uint32_t s=0;s<3;++s)for(uint32_t d=0;d<17;++d) {
+    double a=double(finite(storage[2+s]))*double(finite(storage[3+d]));
+    for(uint32_t k=0;k<3;++k)a+=double(finite(storage[4+s*3+k]))*double(finite(storage[k*17+d]));
+    expected[s*17+d]=std::isfinite(a)?float(a):0.0f;
+  }
+  CHECK(b.wide_residual_mix(storage.data(),3,storage.data()+3,storage.data()+4,storage.data()+2,17));
+  CHECK(std::memcmp(storage.data(),expected.data(),storage.size()*sizeof(float))==0);
+
+  Synthetic72LayerModel model(dims,54321);
+  auto f=model.dense_layers[0].view();
+  f.w_gate=model.dense_layers[0].w_up.data(); // legal distinct logical projection, same weights
+  std::vector<float> x(dims.dim),y(dims.dim),ref(dims.dim),h(dims.hidden_dim);
+  for(uint32_t i=0;i<dims.dim;++i)x[i]=float(int(i%17)-8)*0.125f;
+  x[2]=std::numeric_limits<float>::infinity();
+  const auto dot=[&](const float* w,const float* a,uint32_t n){
+    double sum=0.0;
+    for(uint32_t i=0;i<n;++i)sum+=double(finite(w[i]))*double(finite(a[i]));
+    return std::isfinite(sum)?finite(float(sum)):0.0f;
+  };
+  for(uint32_t j=0;j<dims.hidden_dim;++j){
+    const float up=dot(f.w_up+size_t(j)*dims.dim,x.data(),dims.dim);
+    const float gate=dot(f.w_gate+size_t(j)*dims.dim,x.data(),dims.dim);
+    h[j]=finite(squared_relu_tanh_clamp16(gate)*up);
+  }
+  for(uint32_t j=0;j<dims.dim;++j)ref[j]=dot(f.w_down+size_t(j)*dims.hidden_dim,h.data(),dims.hidden_dim);
+  CHECK(b.dense_ffn_step(x.data(),f,y.data()));
+  CHECK(std::memcmp(ref.data(),y.data(),y.size()*sizeof(float))==0);
+  std::puts("[PASS] wide residual overlapping inputs and paired dense dot oracle");
+}
+
 int main() {
+  test_append_checkpoint_and_finite_dsa_paths();
+  test_wide_residual_alias_and_dense_pairs();
   test_dims_and_core_primitives();
   test_full_72_sublayer_forward_pass();
   test_mtp_snapshot_rollback_exactness();

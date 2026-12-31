@@ -226,3 +226,39 @@ test('folder preflight admits full combined MTP and mmproj-named models by metad
  const result=await previewDesktopModel(dir,noImport);
  assert.deepEqual(result.choices.map(r=>r.path).sort(),[mtp,named].sort());
 });
+
+test('model picker uses role evidence for native containers, not names or empty file suffixes',async t=>{
+ const {dir}=files(t),model=join(dir,'vision-language-full.strata'),aux=join(dir,'renamed.strata'),bad=join(dir,'bad.strata');
+ const prefix=Buffer.alloc(4096);prefix.write('STRATA\0\x01',0,'latin1');writeFileSync(model,prefix);prefix.writeUInt16LE(3,12);writeFileSync(aux,prefix);writeFileSync(bad,'bad');
+ const rows=desktopModels([model,aux,bad].map(path=>({path,kind:'model'})));
+ assert.deepEqual(rows.map(r=>r.path),[model]);assert.equal(rows[0].route.evidence,'container-prefix-only');
+ const result=await previewDesktopModel(dir,path=>({path}));assert.equal(result.path,model);
+});
+
+test('real launcher entry preserves requested external LoRA scale and refuses unsupported native features before replacing a model',async t=>{
+ const {createGlimmerLauncher,localStartupTimeoutMs}=await import('../server/glimmer-launcher.mjs');
+ const {readFileSync}=await import('node:fs');
+ const {dir,add}=files(t),modelPath=add('future.gguf','future-model',{context:4096});
+ const adapter=join(dir,'adapter.gguf'),calls=join(dir,'launch-args.json'),bin=join(dir,'mock-external');writeFileSync(adapter,'adapter fixture');
+ writeFileSync(bin,`#!/usr/bin/env node
+ const args=process.argv;
+ if(args.includes('--help')){console.log('--device --split-mode --gpu-layers --lora-scaled');process.exit(0);}
+ if(args.includes('--list-devices')){console.log('ROCm0: AMD RX 7800 XT (16384 MiB, 15000 MiB free)');process.exit(0);}
+ require('node:fs').writeFileSync(${JSON.stringify(calls)},JSON.stringify(args));
+ const get=flag=>args[args.indexOf(flag)+1];
+ console.error('load_tensors: offloaded 49/49 layers to GPU');
+ console.error('load_tensors: ROCm0 model buffer size = 5 MiB');
+ require('node:http').createServer((req,res)=>{if(req.url==='/props')return res.end(JSON.stringify({model_alias:get('--alias'),default_generation_settings:{n_ctx:4096}}));res.end(JSON.stringify({data:[{id:get('--alias')}]}));}).listen(+get('--port'),get('--host'));
+ `,{mode:0o755});
+ const launcher=createGlimmerLauncher({dataDir:dir,llamaBin:bin});t.after(()=>launcher.stop());
+ const config={backend:'llama',modelPath,ctx:4096,port:0,loras:[{path:adapter,scale:0.75}],startupTimeoutMs:5000};
+ const result=await launcher.start(config),args=JSON.parse(readFileSync(calls,'utf8'));
+ const at=args.indexOf('--lora-scaled');assert.deepEqual(args.slice(at,at+3),['--lora-scaled',adapter,'0.75']);
+ assert.deepEqual(result.live.requested_loras,config.loras);
+ await assert.rejects(launcher.start({...config,compressedKv:true}),/preserve native/);
+ await assert.rejects(launcher.start({...config,dflash2:true}),/DFlash-2/);
+ assert.equal((await launcher.status()).managedPid,result.managedPid);
+ assert.equal((await launcher.start({...config,reuseIfRunning:true})).managedPid,result.managedPid);
+ writeFileSync(adapter,'different adapter');const replaced=await launcher.start({...config,reuseIfRunning:true});assert.notEqual(replaced.managedPid,result.managedPid);
+ assert.equal(localStartupTimeoutMs(600000),600000);assert.throws(()=>localStartupTimeoutMs(-1),/timeout/);
+});

@@ -8,6 +8,7 @@
 #include "strata/core/kv_1m_budget_planner.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_launch_geometry.hpp"
+#include "strata/kernels/kv_stream_geometry.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/octave_kv_gfx1101.hpp"
 
@@ -414,6 +415,35 @@ int main() {
     check(kv_gather_grid(INT32_MAX, 257, 1, 256) == 0, "beyond CUDA grid");
     check(kv_gather_grid(INT64_MAX, INT64_MAX, INT64_MAX, 256) == 0, "overflow before multiplication");
     check(kv_gather_grid(1, INT64_MAX, INT64_MAX, 256) == 0, "overflow per-row product");
+    using namespace strata::kernels;
+    auto f16=kv_page_runs(kKvF16,1,1,48);
+    check(f16.n==2 && f16.bytes()==192 && f16.len[0]==96, "F16 small unpadded page geometry");
+    auto q8=kv_page_runs(kKvInt8,1,1,64);
+    check(q8.n==4 && q8.bytes()==132 && q8.len[2]==2, "Q8 two-byte scale planes");
+    auto q4=kv_page_runs(kKvQ4,1,1,32);
+    check(q4.n==2 && q4.bytes()==36 && q4.len[0]==18, "Q4 unaligned 18-byte planes");
+    auto hybrid=kv_page_runs(kKvHybrid,1,1,64);
+    check(hybrid.n==3 && hybrid.bytes()==102 && hybrid.len[2]==36, "hybrid actual wire planes");
+    check(!kv_page_runs(kKvQ4,1,1,48).n && !kv_page_runs(kKvInt8,1,1,32).n,
+          "reject invalid groups not arbitrary padding");
+    check(kv_page_runs(kKvQ4,1,1,INT32_MAX-31).n==2, "packed run can exceed logical int32 bytes");
+    check(!kv_page_runs(kKvF16,INT32_MAX,INT32_MAX,INT32_MAX).n &&
+          !kv_page_runs(5,2,4,256).n, "overflow/unsupported wire geometry");
+    check(kv_run_span(1<<20,2048) && !kv_run_span(-1,1024) && !kv_run_span(INT64_MAX,4096),
+          "transfer spans checked before multiplication");
+    for (int n : {1,2,3,31,32,33,127,255,511,1023,1024,1025,2048}) {
+        const int width=kv_sweep_width(n,1024);
+        std::vector<int> seen(n);
+        for(int t=0;t<width;++t) ++seen[(n-1+t)%n];
+        bool unique=true; for(int v:seen) unique &= v<=1;
+        check(unique && width==std::min(n,1024), "clock sweep visits unique active slots");
+    }
+    QsaShapes long_s{};
+    long_s.idx_block=4; long_s.idx_top_k=INT64_MAX;
+    check(qsa_selection_width(INT64_MAX,long_s)==INT64_MAX, "QSA selection addition saturates");
+    long_s.idx_top_k=2048;
+    check(qsa_selection_width(2052,long_s)==2051 && qsa_selection_width(-1,long_s)==0,
+          "QSA selection normal and invalid");
     test_opt_in_defaults();
     test_4k_to_1m_budgets_both_models();
     test_q4_q8_quantization_edge_cases();

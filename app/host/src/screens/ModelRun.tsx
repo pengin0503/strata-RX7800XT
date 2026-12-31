@@ -173,8 +173,9 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
     const baseMemory = useMemo(() => planMemory(baseExperience, executionHardware, use, parallel, baseExperience.source==='demo' && config?.expert['mem.mmap'] !== false && config?.expert['mem.lock'] !== true), [baseExperience, executionHardware, use, parallel, config?.expert]);
     const memory = baseMemory && placementPlan ? { ...baseMemory, total: placementPlan.memory.totalGb, ram: placementPlan.memory.ramGb, gpu: placementPlan.memory.gpuGb, ssd: placementPlan.memory.spillGb } : baseMemory;
     const experience = demoRunExperience(baseExperience, memory, use);
-    const contextMax = Math.max(1, Math.floor((Number.isFinite(model?.contextMax) && (model?.contextMax ?? 0) > 0 ? model!.contextMax : 1048576) / 1024));
-    const unsupportedContext = !!model && ctx > model.contextMax;
+    const contextKnown=model?.local?.contextDeclared!==false;
+    const contextMax = Math.max(1, Math.floor((contextKnown&&Number.isFinite(model?.contextMax) && (model?.contextMax ?? 0) > 0 ? model!.contextMax : 1048576) / 1024));
+    const unsupportedContext = !!model && contextKnown && ctx > model.contextMax;
     const invalid = expert && deviceChoice === 'custom' && !gpuIds.length || !!parsed.error || issues.some(i => i.level === 'error') || unsupportedContext;
     useEffect(() => {
         if (!hardware || !model || !engine || initialized.current)
@@ -324,7 +325,7 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
             if (engine && hardware) {
                 const nextConfig = recommendedConfig(engine, hardware);
                 if (next?.local) {
-                    const k = LOCAL_CONTEXT_STEPS.filter(k => k * 1024 <= next.contextMax).at(-1) ?? 1;
+                    const k = LOCAL_CONTEXT_STEPS.filter(k => next.local?.contextDeclared===false||k * 1024 <= next.contextMax).at(-1) ?? 1;
                     const context = Math.min(32, k);
                     nextConfig.beginner.contextLength = `${context}k`;
                     nextConfig.expert['ctx.length'] = `${context}K`;
@@ -495,7 +496,7 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
             if (e.target.value && Number.isFinite(v) && v >= 1)
                 setContext(Math.floor(v));
         }}/><span>{tr("K")}</span></label></div>
-            {tr(unsupportedContext ? <p className="inline-error xs">{tr("This model supports up to ")}{tr(contextMax)}{tr("K. Choose a supported context to run it.")}</p> : null)}
+            {tr(unsupportedContext ? <p className="inline-error xs">{tr("This model supports up to ")}{tr(contextMax)}{tr("K. Choose a supported context to run it.")}</p> : !contextKnown?<p className="xs muted">{tr('The model does not declare a context limit; the engine will validate this choice.')}</p>:null)}
           </section>
           <section className="run-card run-resources"><div className="run-card__head"><span><Icon name="computer" size={19}/><h2>{tr("Computer use")}</h2></span></div>
             <div className="run-resource-options">{tr(COMPUTER_USE_OPTIONS.map(option => <button key={option.id} aria-pressed={use === option.id} disabled={!hardware} onClick={() => chooseComputerUse(option.id)}><span><Icon name={option.icon} size={20}/><i>{tr(use === option.id ? <Icon name="check" size={12}/> : null)}</i></span><strong>{tr(option.title)}</strong><small>{tr(option.hint)}</small></button>))}</div>

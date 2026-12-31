@@ -234,7 +234,7 @@ export function predict(beginner, hw, v, expert = getStore()?.expert ?? {}) {
     }
   }
   const advertisedMax = Number.isFinite(Number(v?.contextMax)) && Number(v.contextMax) > 0 ? Number(v.contextMax) : 32768;
-  if (ctx > advertisedMax) {
+  if (v?.local?.contextDeclared!==false && ctx > advertisedMax) {
     notes.push(`Beyond the model's advertised context. Output reliability is not verified past ${(advertisedMax / 1024).toFixed(0)}K.`);
   }
 
@@ -355,7 +355,7 @@ export async function validate(draft = {}) {
   const memTotalGb = Number.isFinite(Number(hw?.memory?.totalGb)) ? Number(hw.memory.totalGb) : 0;
   const headroom = fastHeadroomGb(hw);
 
-  if (v && Number.isFinite(v.contextMax) && ctx > v.contextMax) {
+  if (v && v.local?.contextDeclared!==false && Number.isFinite(v.contextMax) && ctx > v.contextMax) {
     issues.push({ level: 'warn', message: `${ctx / 1024}K exceeds ${v.label}'s trained context — quality beyond that limit is not verified.` });
   }
   if (v && headroom) {

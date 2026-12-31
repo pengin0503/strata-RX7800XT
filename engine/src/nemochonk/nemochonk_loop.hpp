@@ -176,6 +176,9 @@ struct NemoChonkBackend {
   RestoreSnapshotPrefixFn restore_snapshot_prefix;
   // An ID-based backend may avoid constructing an unused full KV page table.
   bool prefix_page_table_required=true;
+  std::function<bool()> commit_speculative;
+  std::function<void()> abort_speculative;
+
 };
 
 struct NemoChonkLoopConfig {

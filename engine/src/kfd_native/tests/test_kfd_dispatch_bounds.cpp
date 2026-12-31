@@ -131,6 +131,26 @@ int main() {
         check(bool(HsacoRegistry::emit_kernel(two,packed,drv,good,1,1,1,32,1,1,uint64_t{2})),"two emit");
         check(packed.finish_static({&one,&two}).placed==0,"overlapping live GPU slices cannot be relocated");
     }
+    {
+        Host h;KernargArena compact;
+        h.bytes.fill(0x5a);
+        check(bool(compact.init(h,h.bytes.size())),"compact arena init");
+        compact.set_compact_records(true);
+        elf::Cov5ImplicitArgs imp{};
+        imp.block_count_x=77;
+        const auto a=compact.pack(uint64_t{11},imp,8);
+        const auto b=compact.pack(uint64_t{22},imp,12);
+        check(a&&b&&a->static_bytes==64&&b->gpu_va-a->gpu_va==64,"descriptor-only record uses one cache line");
+        check(b&&b->cpu_u32[2]==77u,"partial implicit prefix preserved");
+        check(h.bytes[128]==0x5a,"unused implicit bytes untouched");
+        auto* patch=compact.peek_next_host_ptr<uint64_t>();
+        const auto c=compact.pack(uint64_t{33},imp,8);
+        check(c&&patch==reinterpret_cast<const uint8_t*>(c->cpu_u32)&&c->static_bytes==0,
+                "mutable record still has stable full allocation");
+        const auto d=compact.pack(uint64_t{44},imp,264);
+        check(d&&d->gpu_va-c->gpu_va==320&&d->static_bytes==320,"full implicit ABI preserved");
+        check(!compact.pack(uint64_t{1},imp,265),"descriptor overflow rejected");
+    }
     Host host;KernargArena arena;check(bool(arena.init(host,host.bytes.size())),"valid arena");
     std::array<uint32_t,128> cmd{};
     pm4::StaticIB ib{cmd.data(),0x200000000ull,0,cmd.size()};

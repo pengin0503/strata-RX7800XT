@@ -1,4 +1,5 @@
 #include "strata/core/expert_helper_plan.hpp"
+#include "strata/core/helper_read_dedup.hpp"
 #include "strata/core/expert_cache_lfu_state.hpp"
 #include <cassert>
 #include <iostream>
@@ -50,6 +51,43 @@ int main() {
       std::fill(d.begin(),d.end(),nullptr);
       assert(!group_helper_reads(l.data(),e.data(),d.data(),l.size(),helpers,owner,b));
       for(auto& x:b)assert(x.original.empty());
+    }
+    {
+      constexpr size_t n=96, unique=12, blob=64*1024;
+      std::vector<uint8_t> source(unique*blob), output(n*blob,0xa5);
+      for(size_t i=0;i<source.size();++i)source[i]=(uint8_t)((i*31+(i>>8))%251);
+      std::vector<HelperReadSpan> spans(n);
+      std::vector<uint8_t> hit(n,0);
+      HelperReadDedup plan;
+      for(size_t i=0;i<n;++i)spans[i]={source.data()+((i*5)%unique)*blob,output.data()+i*blob,blob};
+      assert(plan.prepare(spans));
+      size_t copies=0;
+      for(size_t i=0;i<n;++i)if(plan.first[i]==i){
+          const auto& s=spans[i];std::memcpy(s.dest,s.source,s.bytes);hit[i]=1;++copies;
+      }
+      plan.land(spans,hit.data());assert(copies==unique);
+      for(size_t i=0;i<n;++i)assert(hit[i]&&std::memcmp(spans[i].dest,spans[i].source,blob)==0);
+      std::fill(hit.begin(),hit.end(),0);
+      std::fill(output.begin(),output.end(),0xa5);
+      // Simulate failure on the third submitted source. Only successful
+      // source receipts can publish their duplicates after the fence.
+      size_t completed=0;
+      for(size_t i=0;i<n;++i)if(plan.first[i]==i && completed<2){
+          std::memcpy(spans[i].dest,spans[i].source,blob);hit[i]=1;++completed;
+      }
+      plan.land(spans,hit.data());
+      size_t landed=0;
+      for(size_t i=0;i<n;++i){
+          if(hit[i]){assert(std::memcmp(spans[i].dest,spans[i].source,blob)==0);++landed;}
+          else assert(spans[i].dest[0]==0xa5);
+      }
+      assert(landed==16);
+      spans[7].dest=spans[6].dest+1;
+      assert(!plan.prepare(spans)); // overlap retains original ordered DMA
+      assert(helper_active_reduce_bytes(1,8)==64&&helper_active_reduce_bytes(16,8)==1024);
+      assert(helper_active_reduce_bytes(SIZE_MAX,8)==0);
+      std::cout<<"helper duplicate D2H: "<<n<<" -> "<<copies<<" blobs ("<<n*blob
+               <<" -> "<<copies*blob<<" bytes), partial success exact; active 1/16-row reduce metadata 1024 -> 64 B\n";
     }
     LfuGuardState st;st.reset(4,8,4);
     std::vector<int32_t> residents(32,-1);residents[2]=0;residents[16]=1;

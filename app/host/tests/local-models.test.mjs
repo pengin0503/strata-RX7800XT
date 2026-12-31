@@ -417,3 +417,18 @@ test('directory pagination cannot hide arbitrary model filenames or miscount onb
  const search=browseLocalModels(root,{query:'1001'});
  assert.equal(search.totalModels,1002);assert.equal(search.totalEntries,1);assert.equal(search.entries[0].bytes,7);
 });
+
+test('known MIX1 extent is checked, unknown future container remains an unverified reference',t=>{
+ const root=fixture(t),f=join(root,'Vision-main.mix');
+ const bytes=Buffer.alloc(248); bytes.write('MIX1');bytes.writeUInt32LE(1,4);bytes.writeBigUInt64LE(248n,8);writeFileSync(f,bytes);
+ assert.equal(inspectLocalModel(f).variant.local.containerVersion,1);
+ bytes.writeBigUInt64LE(247n,8);writeFileSync(f,bytes);assert.throws(()=>inspectLocalModel(f),/extent/);
+ bytes.writeUInt32LE(2,4);writeFileSync(f,bytes);assert.equal(inspectLocalModel(f).variant.local.containerVersion,2);
+});
+
+test('opaque or metadata-incomplete containers do not manufacture a maximum context limit',t=>{
+ const root=fixture(t),g=join(root,'unknown.gguf');
+ writeRawGGUF(g,{entries:[['general.architecture',8,'unknown']],tensors:[{dims:[16],type:0}]});
+ const p=inspectLocalModel(g);assert.equal(p.variant.local.contextDeclared,false);assert.equal(p.variant.local.kvEstimateKnown,false);assert.ok(p.warnings.some(w=>w.includes('No context limit')));
+ const m=join(root,'opaque.mix');writeFileSync(m,Buffer.alloc(32));assert.equal(inspectLocalModel(m).variant.local.contextDeclared,false);
+});

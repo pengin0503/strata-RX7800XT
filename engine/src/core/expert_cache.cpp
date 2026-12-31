@@ -922,6 +922,18 @@ void ExpertCache::replace(int64_t layer,int32_t old_expert,int32_t new_expert) {
     } else publish();
 }
 
+void ExpertCache::discard_resident(int64_t layer,int32_t expert){
+    if(layer<0||layer>=n_layers_||expert<0||expert>=n_expert_)return;
+    const size_t at=(size_t)layer*(size_t)n_expert_+(size_t)expert;
+    if(at>=residency_.size())return;
+    auto hide=[&]{const int32_t slot=residency_[at];residency_[at]=kNotResident;return slot;};
+    if(lfu_registered_.load(std::memory_order_acquire)){
+        auto& reg=lfu_guard_registry();std::lock_guard<std::mutex> lk(reg.mu);
+        const int32_t slot=hide();
+        if(auto* st=reg.find_locked(this))st->bind_slot(slot,LfuGuardState::no_owner);
+    }else (void)hide();
+}
+
 int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (sealed_ || base_ == nullptr) return kNotResident;   // STRATA_EXPERT_NIBBLE: nothing is admitted (and so filled) after the startup fill
     if (static_cast<uint64_t>(layer) >= static_cast<uint64_t>(n_layers_) ||

@@ -14,6 +14,7 @@
 #include <limits>
 #include <initializer_list>
 #include <span>
+#include "strata/common/static_thread_pool.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -236,6 +237,9 @@ struct NemoChonkBackendStats {
   uint64_t dsa_kv_allocated_bytes = 0ULL;
   uint64_t moe_vram_hits = 0ULL;
   uint64_t moe_ram_hits = 0ULL;
+  uint64_t append_checkpoint_bytes=0;
+  uint64_t packed_parallel_dispatches=0;
+  uint64_t packed_parallel_fallbacks=0;
   const char* active_simd_isa = "scalar";
 };
 
@@ -428,6 +432,15 @@ class INemoChonkBackend {
   // Bit-exact state checkpointing for MTP speculative rollback and prefix cache.
   virtual bool snapshot_state(NemoChonkStateSnapshot& out) const = 0;
   virtual bool restore_state(const NemoChonkStateSnapshot& snap) = 0;
+  // Optional append-only speculative transaction: an implementation may
+  // retain existing KV rows and copy only the recurrent state. Full
+  // snapshots remain the explicit general branch/overwrite mechanism.
+  virtual bool supports_append_checkpoint() const noexcept {return false;}
+  virtual bool begin_append_checkpoint() {return false;}
+  virtual bool rollback_append_checkpoint() {return false;}
+  virtual bool commit_append_checkpoint() {return false;}
+  virtual bool release_append_checkpoint_storage() noexcept {return false;}
+
 };
 
 // ============================================================================
@@ -516,6 +529,12 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
 
   bool snapshot_state(NemoChonkStateSnapshot& out) const override;
   bool restore_state(const NemoChonkStateSnapshot& snap) override;
+  bool supports_append_checkpoint() const noexcept override {return true;}
+  bool begin_append_checkpoint() override;
+  bool rollback_append_checkpoint() override;
+  bool commit_append_checkpoint() override;
+  bool release_append_checkpoint_storage() noexcept override;
+
 
  private:
   struct GdpLayerState {
@@ -526,6 +545,9 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
   struct DsaLayerKvCache {
     uint32_t seq_len = 0U;
     uint32_t allocated_rows = 0U;
+    // Generated projections are finite. A full restored external snapshot
+    // may contain non-finite values; preserve its bytes and guard on read.
+    bool k_f32_finite=true,v_f32_finite=true,idx_f32_finite=true;
     std::vector<uint8_t> k_fp8;      // [max_ctx * dsa_head_dim]
     std::vector<uint8_t> v_fp8;      // [max_ctx * dsa_head_dim]
     std::vector<uint8_t> idx_k_fp8;  // [max_ctx * dsa_indexer_head_dim]
@@ -549,6 +571,11 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
   QuantCodecRegistry quant_registry_{};
 
   std::vector<GdpLayerState> gdp_states_;
+  std::vector<GdpLayerState> append_saved_gdp_;
+  std::vector<uint32_t> append_saved_lengths_;
+  uint32_t append_saved_seq_len_=0;
+  uint64_t append_saved_epoch_=0;
+  bool append_checkpoint_active_=false;
   std::vector<DsaLayerKvCache> dsa_kv_;
   std::vector<ZeroSsdExpertTierCache> moe_tier_caches_;
 
@@ -575,12 +602,25 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
   std::vector<float> scratch_moe_expert_out_;
   std::vector<float> scratch_moe_hidden_;
   std::vector<float> scratch_wire_row_;
+  struct alignas(64) PackedWorkerScratch {
+    std::vector<float> hidden,row;
+  };
+  std::unique_ptr<strata::common::StaticThreadPool> packed_expert_pool_;
+  std::vector<PackedWorkerScratch> packed_worker_scratch_;
+  std::vector<float> packed_pick_outputs_;
+  size_t packed_pick_stride_=0;
+  uint64_t packed_parallel_dispatches_=0,packed_parallel_fallbacks_=0;
+  bool run_parallel_packed_experts(const MoeStepWeights&,const std::array<RoutedExpertPick,kMoeTopK>&,
+                                   uint32_t top_k,uint32_t latent,uint32_t hidden);
   std::vector<float> scratch_moe_shared_hidden_;
   std::vector<float> scratch_moe_shared_out_;
   std::vector<float> scratch_moe_routed_out_;
   std::vector<float> scratch_dense_hidden_;
   std::vector<float> scratch_dense_gate_;
-  std::vector<float> scratch_wide_res_;
+  std::vector<float> scratch_wide_inputs_;
+  std::vector<float> scratch_wide_coeffs_;
+  std::vector<float> scratch_wide_inject_;
+  std::vector<float> scratch_wide_update_;
   std::vector<float> scratch_gdp_k_hat_;
   std::vector<float> scratch_gdp_beta_;
   std::vector<float> scratch_gdp_o_vec_;
@@ -589,6 +629,8 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
   std::vector<float> scratch_dsa_attn_logits_;
   std::vector<float> scratch_dsa_v_deq_;
   std::vector<float> scratch_dsa_max_logits_;
+  std::vector<float> scratch_dsa_inv_sum_;
+  std::vector<uint32_t> scratch_dsa_active_index_heads_;
   std::vector<uint32_t> scratch_dsa_selected_;
   uint32_t rope_cache_head_dim_ = 0U;
   uint32_t rope_cache_pos_ = 0U;

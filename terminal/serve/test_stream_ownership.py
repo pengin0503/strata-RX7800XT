@@ -605,9 +605,9 @@ class BatchOwnership(FakeEngines, unittest.TestCase):
         sent = []
         orig_send = self.engine._send
 
-        def spy_send(text):
+        def spy_send(text,**kwargs):
             sent.append(text.split()[0])
-            return orig_send(text)
+            return orig_send(text,**kwargs)
 
         bg = self.start_busy(n=2)
         self.assertTrue(wait_until(lambda: sum(self.engine.slot_busy) >= 2))

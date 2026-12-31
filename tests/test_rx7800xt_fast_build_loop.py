@@ -54,6 +54,37 @@ def _fake_run_ok(stdout_map: dict[str, str] | None = None):
 
 
 class TestRx7800XtFastBuildLoop(unittest.TestCase):
+    def test_streaming_build_output_preserves_count_status_and_live_lines(self):
+        import io,os
+        out=io.StringIO()
+        script=("import sys;print('[1/3] Building CXX object one.o',flush=True);"
+                "sys.stderr.write('warning\\n');sys.stderr.flush();"
+                "print('\\x1b[32m[ 66%] Building HIP object two.o\\x1b[0m',flush=True);"
+                "print('[3/3] Linking CXX executable strata',flush=True);sys.exit(7)")
+        rc,count=timer.stream_build_output([sys.executable,"-c",script],env=os.environ,output=out)
+        self.assertEqual((rc,count),(7,2))
+        self.assertIn("warning",out.getvalue())
+        self.assertIn("Linking",out.getvalue())
+
+    def test_cache_delta_reset_or_launcher_change_is_unknown(self):
+        self.assertIsNone(timer.compute_ccache_delta({"tool":"ccache","hits":3,"misses":10},{"tool":"ccache","hits":4,"misses":2}))
+        self.assertIsNone(timer.compute_ccache_delta({"tool":"ccache","hits":3,"misses":10},{"tool":"sccache","hits":4,"misses":11}))
+        self.assertIsNone(timer.compute_ccache_delta({"tool":"ccache","hits":3,"misses":10},{"tool":"ccache","hits":"unknown","misses":11}))
+
+    def test_host_precheck_mismatched_cached_features_reconfigures(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);source=root/"engine/src/nemochonk";source.mkdir(parents=True);(source/"CMakeLists.txt").touch()
+            build=root/"host";build.mkdir()
+            (build/"CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={source}\nCMAKE_CACHEFILE_DIR:INTERNAL={build}\n"
+              "CMAKE_GENERATOR:INTERNAL=Unix Makefiles\nCMAKE_BUILD_TYPE:STRING=Debug\nNEMOCHONK_ENABLE_HIP:BOOL=ON\n")
+            cmds,_=timer.build_precheck_commands(repo_root=root,precheck_build_dir=build,generator="Ninja",jobs=2,which=_fake_which({}))
+            self.assertIn("-DNEMOCHONK_ENABLE_HIP=OFF",cmds[0])
+            self.assertIn("-DCMAKE_BUILD_TYPE=Release",cmds[0])
+            self.assertIn("Unix Makefiles",cmds[0])
+            (build/"CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={root}\nCMAKE_CACHEFILE_DIR:INTERNAL={build}\n")
+            with self.assertRaisesRegex(ValueError,"another source"):
+                timer.build_precheck_commands(repo_root=root,precheck_build_dir=build,generator="Ninja",jobs=2,which=_fake_which({}))
+
     def test_real_warm_configure_evidence_detects_manual_cache_and_nested_input(self):
         import shutil,os
         if not shutil.which("cmake") or not shutil.which("make"):self.skipTest("requires CMake and Make")

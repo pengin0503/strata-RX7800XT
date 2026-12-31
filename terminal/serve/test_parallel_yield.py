@@ -25,7 +25,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
                 q = queue.Queue()
                 for line in ("BT 0 bad", "BT 0 10", "BT 0 11", "BDONE 0 0 stop"):
                     q.put(line)
-                e = SimpleNamespace(slot_q=[q], gen=7, _send=lambda _: None, slot_busy=[True],
+                e = SimpleNamespace(slot_q=[q], gen=7, _send_for=lambda *_: None, slot_busy=[True],
                                     slot_held=[[9]], slot_releasing=set(), slot_claims={0},
                                     slot_cv=threading.Condition(), QUARANTINE_S=2)
                 with mock.patch.object(tp.server.threading, "Thread",
@@ -89,7 +89,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
         old = (e.gen, e.slot_q, e.slot_busy, e.slot_held, e.slot_claims, e.slot_releasing)
         new_claims, new_releasing = {0}, set()
 
-        def bstop_then_restart(line):
+        def bstop_then_restart(line,**_kwargs):
             e.gen = born + 1                                   # restart(): the number first, then the new objects
             e.slot_q = [queue.Queue(), queue.Queue()]
             e.slot_busy = [True, False]

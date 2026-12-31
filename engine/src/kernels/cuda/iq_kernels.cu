@@ -6,6 +6,8 @@
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/iq_format_contract.hpp"
+#include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/element_launch_geometry.hpp"
 #include "strata/prefill/swift_embedding.hpp"
 #if !defined(__HIP_PLATFORM_AMD__)
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
@@ -120,8 +122,10 @@ size_t iq_row_bytes(int t, int64_t n) noexcept { return iq_contract::row_bytes(t
 
 void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
     if (n_rows <= 0 || n_cols <= 0 || (n_cols % 32) != 0 || !x || !y) return;
-    const long long n = (long long) n_rows * n_cols;
-    quantize_q8_1_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
+    const long long n = positive_product(n_rows, n_cols);
+    const unsigned grid = element_grid(n, 256);
+    if (!grid) { std::fprintf(stderr, "quantize_q8_1_rows: invalid element count or grid\n"); std::exit(1); }
+    quantize_q8_1_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
     check("quantize_q8_1_rows");
 }
 
@@ -148,6 +152,19 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
     check("iq_dequant_f16");
 }
 
+bool iq_dequant_rows16(int t, const void* src, int64_t row0, int64_t rows,
+                       int64_t cols, int64_t ld, uint16_t* dst, bool bf16, void* stream) {
+    if (!src || !dst || !iq_contract::rows16_grid(t, row0, rows, cols, ld)) return false;
+    const auto* base = static_cast<const uint8_t*>(src) + size_t(row0) * iq_row_bytes(t, cols);
+    const unsigned grid = unsigned(rows * (cols / 256));
+    if (bf16)
+        dequant_rows16_kernel<uint16_t><<<grid, 32, 0, (cudaStream_t) stream>>>(t, base, dst, cols / 256, ld);
+    else
+        dequant_rows16_kernel<__half><<<grid, 32, 0, (cudaStream_t) stream>>>(t, base, reinterpret_cast<__half*>(dst), cols / 256, ld);
+    check("iq_dequant_rows16");
+    return true;
+}
+
 namespace {
 #if defined(__HIP_PLATFORM_AMD__)
 __global__ void __launch_bounds__(32, 4) embed_rows_kernel(
@@ -168,10 +185,16 @@ int ty, const uint8_t* __restrict__ table, size_t row_bytes,
 void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
                    float* out, void* stream) {
     if (n_tok <= 0) return;
-    if (!iq_contract::flat_grid(n_embd,4) || n_tok > 65535 || row_bytes < iq_row_bytes(t,n_embd) || !table || !tokens || !out || !embed_type_supported(t)) { std::fprintf(stderr, "iq_embed_rows: bad arguments\n"); std::exit(1); }
-    embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) n_tok), 32, 0, (cudaStream_t) stream>>>(
-        t, (const uint8_t*) table, row_bytes, tokens, n_embd, out);
-    check("iq_embed_rows");
+    if (!iq_contract::embed_rows_grid(t, row_bytes, n_tok, n_embd) || !table || !tokens || !out) {
+        std::fprintf(stderr, "iq_embed_rows: bad arguments\n"); std::exit(1);
+    }
+    for (int64_t off = 0; off < n_tok;) {
+        const int64_t chunk = n_tok - off < 65535 ? n_tok - off : 65535;
+        embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) chunk), 32, 0, (cudaStream_t) stream>>>(
+            t, (const uint8_t*) table, row_bytes, tokens + off, n_embd, out + size_t(off) * n_embd);
+        check("iq_embed_rows");
+        off += chunk;
+    }
 }
 
 #if defined(STRATA_USE_HIP) && defined(__linux__)

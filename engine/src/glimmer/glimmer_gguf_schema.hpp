@@ -166,11 +166,12 @@ struct ClassifiedTensor {
           valid = false;
           break;
         }
-        idx = idx * 10U + static_cast<uint32_t>(c - '0');
-        if (idx >= 64U) {
+        const uint32_t digit=static_cast<uint32_t>(c-'0');
+        if (idx > (static_cast<uint32_t>(INT32_MAX)-digit)/10u) {
           valid = false;
           break;
         }
+        idx=idx*10u+digit;
       }
       if (valid) {
         t.layer_idx = static_cast<int32_t>(idx);

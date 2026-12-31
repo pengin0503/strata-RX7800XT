@@ -1,3 +1,4 @@
+#include <array>
 #include "nemochonk_prefix_cache.hpp"
 
 #include <cassert>
@@ -478,7 +479,51 @@ void test_deep_prefix_single_owned_key_and_clear() {
 }
 } // namespace
 
+void test_real_terminal_snapshots_and_retirement() {
+  PrefixCacheConfig cfg{};
+  cfg.page_size_tokens=64;cfg.gdp_snapshot_stride_pages=2;
+  cfg.gdp_snapshot_tier=StateTier::Ram;
+  cfg.max_vram_bytes=64ULL*1024*1024;
+  cfg.max_ram_bytes=512ULL*1024*1024;
+  struct Released {std::array<GdpSnapshotId,8> ids{};size_t count=0;} released;
+  {
+    CoupledHybridPrefixCache cache(cfg);
+    cache.set_snapshot_release_callback(&released,[](void* ctx,GdpSnapshotId id) noexcept {
+      auto& r=*static_cast<Released*>(ctx);
+      if(r.count<r.ids.size())r.ids[r.count++]=id;
+    });
+    auto p=make_tokens(256,700);
+    auto p2=make_tokens(128,700);
+    const auto terminal=cache.insert_prefix(p,0x44,true,false);
+    assert(terminal.ok&&terminal.attached_new_gdp_snapshots==1&&terminal.dsa_kv_page_table.empty());
+    assert(cache.stats().live_gdp_snapshots==1&&!cache.match_prefix(p2).hit);
+    const auto compact=cache.match_prefix(p,false,false);
+    assert(compact.hit&&compact.gdp_snapshot_id==terminal.gdp_snapshot_id&&compact.dsa_kv_page_table.empty());
+    const auto normal=cache.match_prefix(p);
+    assert(normal.hit&&normal.dsa_kv_page_table.size()==4);
+    const auto shorter=cache.insert_prefix(p2,0x22,true,false);
+    assert(shorter.ok&&shorter.attached_new_gdp_snapshots==1&&cache.stats().live_gdp_snapshots==2);
+    assert(!cache.invalidate_snapshot(terminal.leaf_node_id,shorter.gdp_snapshot_id));
+    assert(cache.invalidate_snapshot(terminal.leaf_node_id,terminal.gdp_snapshot_id));
+    assert(!cache.invalidate_snapshot(terminal.leaf_node_id,terminal.gdp_snapshot_id));
+    assert(released.count==1&&released.ids[0]==terminal.gdp_snapshot_id);
+    assert(cache.match_prefix(p).gdp_snapshot_id==shorter.gdp_snapshot_id);
+    const auto retried=cache.insert_prefix(p,0x55,true,false);
+    assert(retried.ok&&!retried.was_duplicate&&retried.attached_new_gdp_snapshots==1);
+    assert(retried.gdp_snapshot_id!=terminal.gdp_snapshot_id&&cache.match_prefix(p).gdp_state_checksum==0x55);
+    assert(cache.evict_lru_one()&&released.count==2&&released.ids[1]==retried.gdp_snapshot_id);
+    cache.clear();
+    assert(released.count==3&&released.ids[2]==shorter.gdp_snapshot_id);
+    assert(cache.verify_invariants());
+    // Destroying a cache does not invoke borrowed callback context.
+    assert(cache.insert_prefix(p,0x66,true,false).ok);
+  }
+  assert(released.count==3);
+  std::puts("[PASS] terminal-only published states, optional page lists and exact retirement");
+}
+
 int main() {
+  test_real_terminal_snapshots_and_retirement();
   test_architecture_constants_and_config_validation();
   test_coupled_insert_match_and_branch_sharing();
   test_strided_gdp_atomic_rollback_and_upgrade();

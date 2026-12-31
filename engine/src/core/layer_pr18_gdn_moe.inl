@@ -305,6 +305,7 @@ inline void quantize_pair_activations(const WeightRef& wa, const WeightRef& wb, 
                            (!wb.native_data && (wb.code_bits == 2 || !wb.wants_q8k()));
     const bool need_q8_k = (!wa.native_data && wa.code_bits != 2 && wa.wants_q8k()) ||
                            (!wb.native_data && wb.code_bits != 2 && wb.wants_q8k());
+    if (need_q8_k && need_q8_0 && quantize_pair_images_try(x, n, x_q8_0, x_q8k, nullptr, stream)) return;
     if (need_q8_k) quantize_q8_K(x, x_q8k, n, stream);
     if (need_q8_0) quantize_q8_0(x, x_q8_0, n, stream);
 }

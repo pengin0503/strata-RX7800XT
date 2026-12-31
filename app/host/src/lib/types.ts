@@ -57,6 +57,8 @@ export interface Hardware {
     backend: string;
     label: string;
     usableVramGb: number;
+    freeVramGb?: number;
+    combinedFreeVramGb?: number;
     unified: boolean;
     safeHipCapMib?: number;
     safeHipCapGb?: number;
@@ -72,6 +74,7 @@ export interface Hardware {
       vendor?: string;
       name: string;
       vramGb: number;
+      freeVramGb?: number;
       backend?: string;
       arch?: string;
       safeCudaCapMib?: number;
@@ -123,7 +126,7 @@ export interface ModelVariant {
 }
 
 export interface LocalModelPreview { variant: ModelVariant; files: string[]; warnings: string[] }
-export interface LocalModelFolder { directory: string; parent: string | null; entries: { name: string; path: string; kind: 'folder' | 'model'; bytes?: number }[]; truncated: boolean; shortcuts: { name: string; path: string }[] }
+export interface LocalModelFolder { directory: string; parent: string | null; entries: { name: string; path: string; kind: 'folder' | 'model'; bytes?: number }[]; truncated: boolean; offset?: number; query?: string; nextOffset?: number | null; totalEntries?: number; totalModels?: number; shortcuts: { name: string; path: string }[] }
 
 export interface ModelLibrary {
   mode?: 'real' | 'simulated';

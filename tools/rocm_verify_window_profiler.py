@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+from decimal import Decimal, InvalidOperation
+import heapq
 import functools
 import json
 import math
@@ -20,6 +22,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -110,6 +113,7 @@ _DURATION_COL_CANDIDATES: tuple[tuple[str, float], ...] = (
     ("totaldurationms", 1_000_000.0),
     ("durationms", 1_000_000.0),
     ("totaldurations", 1_000_000_000.0),
+    ("durations", 1_000_000_000.0),
 )
 
 _CALLS_COL_CANDIDATES: tuple[str, ...] = (
@@ -172,6 +176,7 @@ class ScratchReport:
 
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_DECIMAL_NUMBER = re.compile(r"[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
 
 
 def _normalize_col(name: str) -> str:
@@ -357,30 +362,67 @@ def _find_duration_column(
     for cand, mult in _DURATION_COL_CANDIDATES:
         if cand in norm_to_orig:
             return norm_to_orig[cand], mult
+    # Do not mistake Average/Min/Max duration for aggregate duration.
+    # Accept unknown spelling only if the normalized column is explicitly total.
     for norm, orig in norm_to_orig.items():
-        if "duration" in norm:
-            if norm.endswith("ms"):
-                return orig, 1_000_000.0
-            if norm.endswith("us"):
-                return orig, 1_000.0
-            return orig, 1.0
+        if norm.startswith("totalduration"):
+            for suffix,mult in (("ns",1),("us",1000),("ms",1000000),("s",1000000000)):
+                if norm == "totalduration" + suffix:
+                    return orig,mult
     raise ValueError(
         "Could not locate a duration column (e.g. TotalDurationNs, "
         f"TotalDuration, DurationNs) in CSV headers: {list(norm_to_orig.values())}"
     )
 
 
-def _parse_number(raw: str | None) -> float:
-    if raw is None:
-        return 0.0
-    text = raw.strip().replace(",", "")
-    if not text:
-        return 0.0
-    try:
-        val = float(text)
-    except ValueError:
-        return 0.0
-    return val if math.isfinite(val) else 0.0
+def _strict_scaled_int(raw: str, multiplier: int = 1, *, count: bool = False) -> int:
+    """Use the integer fast path; only decimal units require conversion.
+
+    Counter fields are integral, finite and nonnegative. Never turn a missing
+    or malformed entry into a zero-duration or zero-scratch observation.
+    """
+    text = raw.strip()
+    if "," in text:
+        if not re.fullmatch(r"[+]?[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?", text):
+            raise ValueError(f"invalid grouped number {raw!r}")
+        text = text.replace(",", "")
+    if text.startswith("-"):
+        raise ValueError(f"negative number {raw!r}")
+    if not text.removeprefix("+").isascii() or not text.removeprefix("+").isdecimal():
+        if not _DECIMAL_NUMBER.fullmatch(text):
+            raise ValueError(f"invalid number {raw!r}")
+        try:
+            decimal = Decimal(text)
+            if not decimal.is_finite() or decimal < 0:
+                raise ValueError(f"invalid number {raw!r}")
+            # Convert exactly via ratio instead of Decimal's default precision
+            # (or binary64, which drops integer nanoseconds past 2**53).
+            numerator, denominator = decimal.as_integer_ratio()
+            whole, fraction = divmod(numerator * multiplier, denominator)
+            if count and fraction:
+                raise ValueError(f"non-integral count {raw!r}")
+            return whole + int(fraction * 2 > denominator or fraction * 2 == denominator and whole % 2 == 1)
+        except (InvalidOperation, OverflowError) as exc:
+            raise ValueError(f"invalid number {raw!r}") from exc
+    return int(text) * multiplier
+
+
+def _normalized_columns(fieldnames):
+    columns = {}
+    for name in fieldnames:
+        normalized = _normalize_col(name)
+        if not normalized:
+            continue
+        if normalized in columns:
+            raise ValueError(f"ambiguous duplicate CSV header {name!r}")
+        columns[normalized] = name
+    return columns
+
+
+def _cell(row, idx, context):
+    if idx >= len(row) or not row[idx].strip():
+        raise ValueError(f"missing {context} at CSV row")
+    return row[idx]
 
 
 def parse_scratch_csv(path: str | Path) -> ScratchReport:
@@ -398,41 +440,32 @@ def parse_scratch_csv(path: str | Path) -> ScratchReport:
         reader = csv.reader(fh)
         fieldnames = next(reader, None)
         if not fieldnames:
-            return ScratchReport(
-                path=str(csv_path),
-                events=0,
-                nonzero_events=0,
-                total_bytes=0,
-                max_bytes=0,
-                spill_pass=True,
-            )
-
-        norm_to_orig = {_normalize_col(h): h for h in fieldnames if h}
+            raise ValueError(f"missing scratch trace header: {csv_path}")
+        norm_to_orig = _normalized_columns(fieldnames)
         name_to_idx = {h: i for i, h in enumerate(fieldnames) if h}
         size_col = _find_column(norm_to_orig, _SCRATCH_SIZE_COL_CANDIDATES)
         op_col = _find_column(norm_to_orig, _SCRATCH_OP_COL_CANDIDATES)
-        size_idx = name_to_idx[size_col] if size_col is not None else -1
+        if size_col is None:
+            raise ValueError("missing allocation size column in scratch trace")
+        size_idx = name_to_idx[size_col]
         op_idx = name_to_idx[op_col] if op_col is not None else -1
 
         for row in reader:
             if not row or not any(cell.strip() for cell in row):
                 continue
             events += 1
-            n_row = len(row)
-
-            op_text = row[op_idx].strip().upper() if 0 <= op_idx < n_row else ""
+            if len(row) != len(fieldnames):
+                raise ValueError(f"malformed scratch row {reader.line_num}")
+            op_text = _cell(row,op_idx,"scratch operation").strip().upper() if op_idx >= 0 else ""
             is_free_only = "FREE" in op_text and "ALLOC" not in op_text
 
-            if size_idx >= 0:
-                alloc_bytes = int(round(_parse_number(row[size_idx] if size_idx < n_row else None)))
-                if alloc_bytes > 0 and not is_free_only:
-                    nonzero_events += 1
-                    total_bytes += alloc_bytes
-                    if alloc_bytes > max_bytes:
-                        max_bytes = alloc_bytes
-            else:
-                if not is_free_only:
-                    nonzero_events += 1
+            if is_free_only:
+                continue
+            alloc_bytes = _strict_scaled_int(_cell(row,size_idx,"allocation size"), count=True)
+            if alloc_bytes > 0:
+                nonzero_events += 1
+                total_bytes += alloc_bytes
+                max_bytes = max(max_bytes, alloc_bytes)
 
     spill_pass = (nonzero_events == 0) and (total_bytes == 0)
     return ScratchReport(
@@ -461,6 +494,7 @@ def parse_kernel_stats_csv(
     bucket_ns: dict[str, int] = {b: 0 for b in BUCKETS}
     bucket_calls: dict[str, int] = {b: 0 for b in BUCKETS}
     kernel_rows = 0
+    kernels: dict[str, list[Any]] = {}
 
     with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
         reader = csv.reader(fh)
@@ -468,7 +502,7 @@ def parse_kernel_stats_csv(
         if not fieldnames:
             raise ValueError(f"CSV file has no header row: {csv_path}")
 
-        norm_to_orig = {_normalize_col(h): h for h in fieldnames if h}
+        norm_to_orig = _normalized_columns(fieldnames)
         name_to_idx = {h: i for i, h in enumerate(fieldnames) if h}
         name_col = _find_column(norm_to_orig, _NAME_COL_CANDIDATES)
         if name_col is None:
@@ -483,25 +517,31 @@ def parse_kernel_stats_csv(
         calls_idx = name_to_idx[calls_col] if calls_col is not None else -1
 
         for row in reader:
-            n_row = len(row)
-            if n_row <= name_idx:
+            if not row or not any(cell.strip() for cell in row):
                 continue
-            kname = row[name_idx].strip()
-            if not kname:
-                continue
-            dur_ns = max(0, int(round(_parse_number(row[dur_idx] if dur_idx < n_row else None) * dur_mult_to_ns)))
-            calls = (
-                max(0, int(round(_parse_number(row[calls_idx] if calls_idx < n_row else None))))
-                if calls_idx >= 0
-                else 1
-            )
-            bucket = classify_kernel(kname)
+            if len(row) != len(fieldnames):
+                raise ValueError(f"malformed kernel row {reader.line_num}")
+            kname = _cell(row,name_idx,"kernel name").strip()
+            dur_ns = _strict_scaled_int(_cell(row,dur_idx,"duration"), int(dur_mult_to_ns))
+            calls = _strict_scaled_int(_cell(row,calls_idx,"calls"), count=True) if calls_idx >= 0 else 1
+            if calls == 0 and dur_ns > 0:
+                raise ValueError(f"positive duration with zero calls at row {reader.line_num}")
+            # Classify each distinct kernel exactly once, retaining useful
+            # per-symbol hotspots even when an architecture has new names.
+            stats = kernels.get(kname)
+            if stats is None:
+                stats = kernels[kname] = [classify_kernel(kname), 0, 0]
+            bucket = stats[0]
+            stats[1] += dur_ns
+            stats[2] += calls
             bucket_ns[bucket] += dur_ns
             bucket_calls[bucket] += calls
             kernel_rows += 1
 
     total_ns = sum(bucket_ns.values())
     total_calls = sum(bucket_calls.values())
+    if not kernel_rows or not total_calls or not total_ns:
+        raise ValueError(f"no positive-duration dispatched kernel evidence in {csv_path}")
     total_ms_per_round = (total_ns / 1_000_000.0) / rounds
 
     buckets_summary: dict[str, dict[str, Any]] = {}
@@ -519,14 +559,20 @@ def parse_kernel_stats_csv(
         buckets_summary[b] = asdict(stats)
 
     mtp_ms = buckets_summary["MTP"]["ms_per_round"]
-    mtp_pass = mtp_ms <= MTP_BUDGET_MS
+    mtp_pass = buckets_summary["MTP"]["total_ns"] <= int(MTP_BUDGET_MS * 1_000_000) * rounds
 
     scratch_report: ScratchReport | None = None
     if scratch_csv is not None:
         scratch_report = parse_scratch_csv(scratch_csv)
 
+    # Display the biggest symbols without sorting the whole symbol table.
+    top = heapq.nsmallest(20, kernels.items(), key=lambda item: (-item[1][1], item[0]))
     return {
         "source_csv": str(csv_path),
+        "timing_semantics": "aggregate kernel duration (not wall time; concurrent dispatches may overlap)",
+        "unique_kernels": len(kernels),
+        "top_kernels": [dict(name=name, bucket=entry[0], total_ns=entry[1], calls=entry[2],
+                             ms_per_round=round(entry[1] / 1_000_000 / rounds, 6)) for name,entry in top],
         "rounds": rounds,
         "kernel_rows": kernel_rows,
         "total_ns": total_ns,
@@ -534,6 +580,7 @@ def parse_kernel_stats_csv(
         "total_calls": total_calls,
         "buckets": buckets_summary,
         "win11_anchor": {
+            "comparison_scope": "diagnostic aggregate duration, not a wall-clock speed comparison",
             "low_ms": WIN11_ANCHOR_LOW_MS,
             "high_ms": WIN11_ANCHOR_HIGH_MS,
             "delta_vs_low_ms": round(total_ms_per_round - WIN11_ANCHOR_LOW_MS, 6),
@@ -581,6 +628,15 @@ def format_markdown_report(report: Mapping[str, Any]) -> str:
     )
     lines.append("")
 
+    if "timing_semantics" in report:
+        lines.append(f"- Timing: {report['timing_semantics']}. Historical anchor and budget comparisons are diagnostic only.")
+    top = report.get("top_kernels", [])
+    if top:
+        lines.extend(["", "| Kernel | Bucket | ms/round | Calls |", "| --- | --- | ---: | ---: |"])
+        for item in top:
+            name = item["name"].replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+            lines.append(f"| {name} | {item['bucket']} | {item['ms_per_round']:.3f} | {item['calls']} |")
+        lines.append("")
     anchor = report["win11_anchor"]
     delta_low = anchor["delta_vs_low_ms"]
     delta_high = anchor["delta_vs_high_ms"]
@@ -613,18 +669,18 @@ def format_markdown_report(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _find_latest_file(directory: Path, pattern: str) -> Path | None:
-    candidates: list[tuple[float, Path]] = []
-    for p in directory.glob(pattern):
-        try:
-            if p.is_file():
-                candidates.append((p.stat().st_mtime, p))
-        except OSError:
-            continue
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    return candidates[0][1]
+def _trace_snapshot(directory: Path) -> dict[Path, tuple[int, ...]]:
+    """Only report output produced by this invocation, not older traces."""
+    result = {}
+    for pattern in ("*_kernel_stats.csv", "*_scratch_memory_trace.csv"):
+        for p in directory.glob(pattern):
+            try:
+                st = p.stat()
+                if p.is_file():
+                    result[p] = (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+            except OSError:
+                continue
+    return result
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -644,7 +700,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mode_group.add_argument(
         "--run",
         action="store_true",
-        help="Execute rocprofv3 targeting --out-dir and --command, then parse outputs if present.",
+        help="Execute rocprofv3 in a unique child of --out-dir, then parse that invocation's output.",
     )
     mode_group.add_argument(
         "--parse-csv",
@@ -739,8 +795,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         cap = check_hip_safe_cap(mode=args.display_mode)
         if cap.warning:
             print(f"[WARN] {cap.warning}", file=sys.stderr)
-        out_path = Path(args.out_dir)
-        out_path.mkdir(parents=True, exist_ok=True)
+        out_root = Path(args.out_dir)
+        out_root.mkdir(parents=True, exist_ok=True)
+        # The profiler owns its output directory. Two jobs sharing an output
+        # root cannot make one job consume the other's trace or replace it.
+        out_path = Path(tempfile.mkdtemp(prefix="run-", dir=out_root))
         cmd_argv = build_rocprofv3_argv(
             out_dir=out_path,
             command=args.command,
@@ -759,6 +818,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             else DEFAULT_RUN_TIMEOUT_S
         )
+        before = _trace_snapshot(out_path)
         try:
             proc = subprocess.run(cmd_argv, env=run_env, timeout=timeout_s, check=False)
         except subprocess.TimeoutExpired:
@@ -767,18 +827,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if proc.returncode != 0:
             return proc.returncode
 
-        kernel_csv = _find_latest_file(out_path, "*_kernel_stats.csv")
-        if kernel_csv is None:
-            print(
-                f"[WARN] rocprofv3 finished but no *_kernel_stats.csv found in {out_path}",
-                file=sys.stderr,
-            )
-            return 0
-        scratch_csv = (
-            Path(args.scratch_csv)
-            if args.scratch_csv
-            else _find_latest_file(out_path, "*_scratch_memory_trace.csv")
-        )
+        updated = {p for p, identity in _trace_snapshot(out_path).items() if before.get(p) != identity}
+        kernel_files = [p for p in updated if p.name.endswith("_kernel_stats.csv")]
+        if len(kernel_files) != 1:
+            print(f"[ERR] expected one fresh kernel stats CSV, found {len(kernel_files)}; parse a specific file for multiprocess traces", file=sys.stderr)
+            return 1
+        kernel_csv = kernel_files[0]
+        paired_scratch = kernel_csv.with_name(kernel_csv.name.removesuffix("_kernel_stats.csv") + "_scratch_memory_trace.csv")
+        scratch_csv = Path(args.scratch_csv) if args.scratch_csv else paired_scratch if paired_scratch in updated else None
         report = parse_kernel_stats_csv(
             path=kernel_csv,
             rounds=args.rounds,

@@ -472,6 +472,9 @@ class NemoChonk95BEngine {
         snapshot_prefix_cache_(std::make_unique<SnapshotPrefixCache>(make_snapshot_cache_config(config_))),
         sampler_(config_.default_sampling, config_.rng_seed),
         cpu_backend_(make_cpu_backend()) {
+    prefix_cache_.set_snapshot_release_callback(&saved_prefix_states_,[](void* ctx,GdpSnapshotId id) noexcept {
+      static_cast<decltype(saved_prefix_states_)*>(ctx)->erase(id);
+    });
     tokenizer_.init_synthetic();
     init_synthetic_cold_expert_fixture();
     quant_dispatch_plan_ = quant_bridge_executor_.build_dispatch_plan(quant_bridge_registry_, "MXFP4");
@@ -978,6 +981,7 @@ class NemoChonk95BEngine {
       return state_hash_history[pos - history_base];
     };
     NemoChonkBackend loop_backend{};
+    loop_backend.prefix_page_table_required=false; // this ID/checksum adapter does not consume page lists
     loop_backend.restore_prefix = [&](const PrefixMatchResult& match) -> bool {
       auto it = saved_prefix_states_.find(match.gdp_snapshot_id);
       if (it == saved_prefix_states_.end() || it->second.seq_len != match.matched_tokens ||

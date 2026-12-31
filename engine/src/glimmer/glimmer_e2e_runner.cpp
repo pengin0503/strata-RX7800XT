@@ -30,6 +30,7 @@
 #include "hip/glimmer_iq_repack_gfx1101.hpp"
 
 #ifdef STRATA_ENABLE_HIP
+#include "glimmer_runtime_gguf_map.hpp"
 #include <hip/hip_runtime.h>
 // ROCm 7+/10.2 deprecation guard (ported from upstream v0.2.38 664b737c): use hipFreeHost on HIP >= 7.
 #ifndef STRATA_GLIMMER_HIP_FREE_HOST_DEFINED
@@ -120,221 +121,6 @@ namespace w5 = ::strata::gfx1101::ext_wave5;
   }
   return false;
 }
-
-struct GgufTensorEntry {
-  std::string name;
-  uint32_t n_dims = 0;
-  uint64_t dims[4] = {};
-  uint32_t qtype = 0;
-  uint64_t offset = 0;
-  uint64_t n_bytes = 0;
-};
-
-struct GgufParsedFile {
-  void* mmap_base = nullptr;
-  size_t file_size = 0;
-  uint64_t data_offset = 0;
-  std::unordered_map<std::string, GgufTensorEntry> tensors;
-  std::unordered_map<std::string, float> kv_f32;
-  std::unordered_map<std::string, uint64_t> kv_u64;
-  std::unordered_map<std::string, std::string> kv_str;
-  std::unordered_map<std::string, std::vector<int32_t>> kv_i32_arr;
-
-  ~GgufParsedFile() { close(); }
-  GgufParsedFile() = default;
-  GgufParsedFile(const GgufParsedFile&) = delete;
-  GgufParsedFile& operator=(const GgufParsedFile&) = delete;
-
-  void close() {
-    if (mmap_base && mmap_base != MAP_FAILED) {
-      munmap(mmap_base, file_size);
-    }
-    mmap_base = nullptr;
-    file_size = 0;
-    tensors.clear();
-  }
-
-  static bool tensor_nbytes_checked(uint32_t qtype, uint64_t n_elem, uint64_t& out) {
-    uint64_t blk = 1ULL;
-    uint64_t bpb = 2ULL;
-    switch (qtype) {
-      case 0:  blk = 1ULL;   bpb = 4ULL;   break; // F32
-      case 1:  blk = 1ULL;   bpb = 2ULL;   break; // F16
-      case 2:  blk = 32ULL;  bpb = 18ULL;  break; // Q4_0
-      case 8:  blk = 32ULL;  bpb = 34ULL;  break; // Q8_0
-      case 10: blk = 256ULL; bpb = 84ULL;  break; // Q2_K
-      case 11: blk = 256ULL; bpb = 110ULL; break; // Q3_K
-      case 12: blk = 256ULL; bpb = 144ULL; break; // Q4_K
-      case 13: blk = 256ULL; bpb = 176ULL; break; // Q5_K
-      case 14: blk = 256ULL; bpb = 210ULL; break; // Q6_K
-      case 16: blk = 256ULL; bpb = 66ULL;  break; // IQ2_XXS
-      case 17: blk = 256ULL; bpb = 74ULL;  break; // IQ2_XS
-      case 18: blk = 256ULL; bpb = 98ULL;  break; // IQ3_XXS
-      case 19: blk = 256ULL; bpb = 50ULL;  break; // IQ1_S
-      case 21: blk = 256ULL; bpb = 110ULL; break; // IQ3_S
-      case 22: blk = 256ULL; bpb = 82ULL;  break; // IQ2_S
-      case 23: blk = 256ULL; bpb = 136ULL; break; // IQ4_XS
-      case 29: blk = 256ULL; bpb = 56ULL;  break; // IQ1_M
-      case 30: blk = 1ULL;   bpb = 2ULL;   break; // BF16
-      case 42: blk = 64ULL;  bpb = 18ULL;  break; // Q2_0 (GSQ-RCO)
-      default: blk = 1ULL;   bpb = 2ULL;   break;
-    }
-    const uint64_t n_blocks = n_elem / blk;
-    if (bpb != 0ULL && n_blocks > std::numeric_limits<uint64_t>::max() / bpb) return false;
-    out = n_blocks * bpb;
-    return true;
-  }
-
-  bool open(const std::string& path, std::string& err) {
-    close();
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) { err = "cannot open: " + path; return false; }
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 24) {
-      ::close(fd);
-      err = "cannot stat regular file: " + path;
-      return false;
-    }
-    file_size = static_cast<size_t>(st.st_size);
-    mmap_base = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    ::close(fd);
-    if (mmap_base == MAP_FAILED) {
-      mmap_base = nullptr;
-      err = "mmap failed: " + path;
-      return false;
-    }
-
-    const auto* base = static_cast<const uint8_t*>(mmap_base);
-    size_t pos = 0;
-    // Wave s11p38: overflow-safe bounds checks in GGUF parser.
-    auto rd = [&](void* dst, size_t n) -> bool {
-      if (n > file_size - pos) return false;
-      std::memcpy(dst, base + pos, n);
-      pos += n;
-      return true;
-    };
-    auto rd_u32 = [&](uint32_t& v) { return rd(&v, 4); };
-    auto rd_u64 = [&](uint64_t& v) { return rd(&v, 8); };
-    auto rd_str = [&](std::string& s) -> bool {
-      uint64_t len = 0;
-      if (!rd_u64(len) || len > static_cast<uint64_t>(file_size - pos)) return false;
-      s.assign(reinterpret_cast<const char*>(base + pos), static_cast<size_t>(len));
-      pos += static_cast<size_t>(len);
-      return true;
-    };
-    auto skip_val = [&](uint32_t t, const std::string* key) -> bool {
-      switch (t) {
-        case 0: { uint8_t v; if (!rd(&v, 1)) return false; if (key) kv_u64[*key] = v; return true; }
-        case 1: { int8_t v; if (!rd(&v, 1)) return false; return true; }
-        case 2: { uint16_t v; if (!rd(&v, 2)) return false; if (key) kv_u64[*key] = v; return true; }
-        case 3: { int16_t v; if (!rd(&v, 2)) return false; return true; }
-        case 4: { uint32_t v; if (!rd(&v, 4)) return false; if (key) kv_u64[*key] = v; return true; }
-        case 5: { int32_t v; if (!rd(&v, 4)) return false; if (key) kv_u64[*key] = static_cast<uint64_t>(v); return true; }
-        case 6: { float v; if (!rd(&v, 4)) return false; if (key) kv_f32[*key] = v; return true; }
-        case 7: { uint8_t v; if (!rd(&v, 1)) return false; if (key) kv_u64[*key] = v; return true; }
-        case 8: { std::string s; if (!rd_str(s)) return false; if (key && s.size() < 256) kv_str[*key] = s; return true; }
-        case 9: {
-          uint32_t et = 0; uint64_t cnt = 0;
-          if (!rd_u32(et) || !rd_u64(cnt)) return false;
-          static constexpr size_t kSz[13] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
-          if (et < 13 && kSz[et] > 0) {
-            if (cnt > static_cast<uint64_t>((file_size - pos) / kSz[et])) return false;
-            const size_t bytes = static_cast<size_t>(cnt) * kSz[et];
-            if (key && (et == 4 || et == 5) && cnt <= 64) {
-              std::vector<int32_t> vals(static_cast<size_t>(cnt));
-              std::memcpy(vals.data(), base + pos, bytes);
-              kv_i32_arr[*key] = std::move(vals);
-            }
-            pos += bytes;
-            return true;
-          }
-          if (et == 8) {
-            for (uint64_t i = 0; i < cnt; ++i) {
-              uint64_t sl = 0;
-              if (!rd_u64(sl) || sl > static_cast<uint64_t>(file_size - pos)) return false;
-              pos += static_cast<size_t>(sl);
-            }
-            return true;
-          }
-          return false;
-        }
-        case 10: { uint64_t v; if (!rd(&v, 8)) return false; if (key) kv_u64[*key] = v; return true; }
-        case 11: { int64_t v; if (!rd(&v, 8)) return false; return true; }
-        case 12: { double v; if (!rd(&v, 8)) return false; if (key) kv_f32[*key] = static_cast<float>(v); return true; }
-        default: return false;
-      }
-    };
-
-    char magic[4] = {};
-    uint32_t ver = 0;
-    uint64_t n_tensors = 0, n_kv = 0;
-    if (!rd(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0 ||
-        !rd_u32(ver) || !rd_u64(n_tensors) || !rd_u64(n_kv)) {
-      err = "invalid GGUF header";
-      return false;
-    }
-    uint64_t alignment = 32;
-    for (uint64_t i = 0; i < n_kv; ++i) {
-      std::string k;
-      uint32_t t = 0;
-      if (!rd_str(k) || !rd_u32(t) || !skip_val(t, &k)) {
-        err = "failed reading GGUF KV";
-        return false;
-      }
-      if (k == "general.alignment" && kv_u64.count(k) && kv_u64[k] > 0ULL) alignment = kv_u64[k];
-    }
-    if (alignment == 0ULL) alignment = 32ULL;
-    for (uint64_t i = 0; i < n_tensors; ++i) {
-      GgufTensorEntry e{};
-      if (!rd_str(e.name) || !rd_u32(e.n_dims) || e.n_dims > 4) {
-        err = "failed reading tensor header";
-        return false;
-      }
-      uint64_t ne = 1;
-      for (uint32_t d = 0; d < e.n_dims; ++d) {
-        if (!rd_u64(e.dims[d])) return false;
-        if (e.dims[d] > 0ULL && ne > (std::numeric_limits<uint64_t>::max() / e.dims[d])) {
-          err = "tensor element count overflow";
-          return false;
-        }
-        ne *= e.dims[d];
-      }
-      // Ported from upstream v0.2.38 (cfa9ebd3): trim trailing singleton dims on 4D GGUF tensors.
-      while (e.n_dims > 1 && e.dims[e.n_dims - 1] == 1ULL) {
-        --e.n_dims;
-      }
-      if (!rd_u32(e.qtype) || !rd_u64(e.offset)) return false;
-      if (!tensor_nbytes_checked(e.qtype, ne, e.n_bytes)) {
-        err = "gguf tensor byte size overflow: " + e.name;
-        return false;
-      }
-      tensors.emplace(e.name, std::move(e));
-    }
-    const uint64_t pos_u64 = static_cast<uint64_t>(pos);
-    if (alignment - 1ULL > std::numeric_limits<uint64_t>::max() - pos_u64) {
-      err = "gguf data_offset overflow";
-      return false;
-    }
-    data_offset = ((pos_u64 + alignment - 1ULL) / alignment) * alignment;
-    if (data_offset > static_cast<uint64_t>(file_size)) {
-      err = "gguf data_offset exceeds file_size";
-      return false;
-    }
-    for (const auto& kv : tensors) {
-      const auto& te = kv.second;
-      if (te.offset > static_cast<uint64_t>(file_size) - data_offset ||
-          te.n_bytes > static_cast<uint64_t>(file_size) - data_offset - te.offset) {
-        err = "gguf tensor exceeds file bounds: " + te.name;
-        return false;
-      }
-    }
-    return true;
-  }
-
-  const uint8_t* tensor_host_ptr(const GgufTensorEntry& e) const {
-    return static_cast<const uint8_t*>(mmap_base) + data_offset + e.offset;
-  }
-};
 
 struct LayerDevicePtrs {
   const uint8_t* w_q = nullptr;
@@ -569,6 +355,22 @@ class GlimmerE2EGpuRunner {
     if (gguf_.kv_f32.count("muse-glimmer.final_logit_softcapping"))
       cfg_.final_logit_softcap = gguf_.kv_f32["muse-glimmer.final_logit_softcapping"];
 
+    // Never mistake new wire geometry support for HIP compute support.
+    // Bind the actual target roles before allocating the GPU slab. (Native
+    // KFD has independently admitted Q4_1/IQ4_NL through its own kernels.)
+    const auto head=gguf_.tensors.find("output.weight");
+    if(head==gguf_.tensors.end()||!legacy_hip_head_wire(head->second.qtype))
+      return fail("No matching legacy HIP output projection kernel");
+    static constexpr const char* projections[]{"attn_q.weight","attn_k.weight","attn_v.weight",
+        "attn_gate.weight","attn_output.weight","ffn_gate.weight","ffn_up.weight","ffn_down.weight"};
+    for(uint32_t l=0;l<cfg_.num_layers;++l){
+      const std::string prefix="blk."+std::to_string(l)+".";
+      for(const auto* role:projections){
+        const auto t=gguf_.tensors.find(prefix+role);
+        if(t==gguf_.tensors.end()||!legacy_hip_projection_wire(t->second.qtype))
+          return fail("No matching legacy HIP projection kernel for "+prefix+role);
+      }
+    }
     max_ctx_ = std::clamp<uint32_t>(max_ctx, cfg_.swa_window, GlimmerConfig::kMaxContext);
 
     // Load embedded BPE tokenizer from GGUF (allow large chat_template & 439,802 merges)
@@ -576,7 +378,8 @@ class GlimmerE2EGpuRunner {
     tokenizer::TokenizerLimits tok_lim{};
     tok_lim.max_merge_bytes = 256U * 1024U;
     tok_lim.max_total_kv_bytes = 256ULL * 1024ULL * 1024ULL;
-    tokenizer_loaded_ = tokenizer_.load_from_gguf_file(gguf_path, tok_lim, &tok_err);
+    tokenizer_loaded_ = tokenizer_.load_from_gguf_bytes(
+        {static_cast<const uint8_t*>(gguf_.mmap_base),gguf_.file_size},tok_lim,&tok_err);
     if (!tokenizer_loaded_) {
       std::fprintf(stderr, "[WARN] tokenizer load failed: %s\n", tok_err.c_str());
     }
@@ -607,50 +410,45 @@ class GlimmerE2EGpuRunner {
       if (te_it != gguf_.tensors.end() && strata::glimmer::embd::is_supported_qtype(te_it->second.qtype)) {
         size_t total_with_embd = 0;
         for (const auto& [name, e] : gguf_.tensors) {
-          total_with_embd = (total_with_embd + 255ULL) & ~255ULL;
-          total_with_embd += e.n_bytes;
+          size_t offset=0;
+          if(!add_runtime_slab_payload(total_with_embd,e.n_bytes,offset))
+            return fail("target weight slab size overflow");
         }
         size_t free_vram = 0, total_vram = 0;
         constexpr size_t kMinAutoHeadroomBytes = 512ULL * 1024ULL * 1024ULL;
         if (hipMemGetInfo(&free_vram, &total_vram) == hipSuccess &&
-            free_vram < total_with_embd + kMinAutoHeadroomBytes) {
+            (free_vram<total_with_embd || free_vram-total_with_embd<kMinAutoHeadroomBytes)) {
           embd_cpu_resident_ = true;
         }
       }
     }
     h_tok_embd_ = nullptr;
 
-    size_t total_bytes = 0;
-    std::vector<std::pair<std::string, size_t>> layout;
-    layout.reserve(gguf_.tensors.size());
-    for (const auto& [name, e] : gguf_.tensors) {
-      if (embd_cpu_resident_ && name == "token_embd.weight") {
-        h_tok_embd_ = gguf_.tensor_host_ptr(e);
-        h_tok_embd_tbl_ = strata::glimmer::embd::HostEmbdTable{
-            h_tok_embd_, e.n_bytes, e.qtype, cfg_.vocab_size, cfg_.hidden_size};
-        continue;
-      }
-      total_bytes = (total_bytes + 255ULL) & ~255ULL;
-      layout.emplace_back(name, total_bytes);
-      total_bytes += e.n_bytes;
+    if(embd_cpu_resident_){
+      const auto it=gguf_.tensors.find("token_embd.weight");
+      if(it==gguf_.tensors.end())return fail("missing CPU token embedding tensor");
+      const auto& e=it->second;
+      h_tok_embd_=gguf_.tensor_host_ptr(e);
+      h_tok_embd_tbl_=strata::glimmer::embd::HostEmbdTable{
+          h_tok_embd_,e.n_bytes,e.qtype,cfg_.vocab_size,cfg_.hidden_size};
     }
-
-    if (hipMalloc(&d_weights_slab_, total_bytes) != hipSuccess) {
-      return fail("hipMalloc failed for weights slab");
-    }
-    weights_slab_bytes_ = total_bytes;
-
-    std::unordered_map<std::string, uint8_t*> dev_ptrs;
-    dev_ptrs.reserve(layout.size());
-    auto* slab_u8 = static_cast<uint8_t*>(d_weights_slab_);
-    for (const auto& [name, off] : layout) {
-      const auto& e = gguf_.tensors.at(name);
-      uint8_t* dst = slab_u8 + off;
-      if (hipMemcpy(dst, gguf_.tensor_host_ptr(e), e.n_bytes, hipMemcpyHostToDevice) != hipSuccess) {
-        return fail("hipMemcpy failed for tensor: " + name);
-      }
-      dev_ptrs.emplace(name, dst);
-    }
+    const bool coalesce_upload=runtime_upload_coalesce_enabled(std::getenv("STRATA_GLIMMER_COALESCE_WEIGHT_UPLOAD"));
+    const auto upload=plan_runtime_upload(gguf_.tensors,coalesce_upload,[&](const auto& t){
+      return !(embd_cpu_resident_&&t.name=="token_embd.weight");
+    });
+    if(!upload||!upload->bytes)return fail("invalid target weight slab size");
+    if(hipMalloc(&d_weights_slab_,upload->bytes)!=hipSuccess)return fail("hipMalloc failed for weights slab");
+    weights_slab_bytes_=upload->bytes;
+    std::unordered_map<std::string,uint8_t*> dev_ptrs;
+    dev_ptrs.reserve(upload->entries.size());
+    auto* slab_u8=static_cast<uint8_t*>(d_weights_slab_);
+    const auto* src=static_cast<const uint8_t*>(gguf_.mmap_base)+gguf_.data_offset;
+    for(const auto& range:upload->copies)
+      if(hipMemcpy(slab_u8+range.destination,src+range.source,range.bytes,hipMemcpyHostToDevice)!=hipSuccess)
+        return fail("hipMemcpy failed for weight byte range at "+std::to_string(range.source));
+    for(const auto& e:upload->entries)dev_ptrs.emplace(e.tensor->name,slab_u8+e.destination);
+    if(coalesce_upload)std::cerr<<"[GLIMMER WEIGHT UPLOAD] tensors="<<upload->entries.size()
+                                 <<" copies="<<upload->copies.size()<<"\n";
 
     auto get_u8 = [&](const std::string& n) -> const uint8_t* {
       auto it = dev_ptrs.find(n);
@@ -1059,42 +857,20 @@ class GlimmerE2EGpuRunner {
     else adapter->alpha = 1.0f;
     if (!std::isfinite(adapter->alpha)) adapter->alpha = 1.0f;
 
-    size_t total_bytes = 0;
-    std::vector<std::pair<std::string, size_t>> layout;
-    for (const auto& [name, e] : lf.tensors) {
-      if (total_bytes > std::numeric_limits<size_t>::max() - 255ULL) {
-        err = "LoRA slab size overflow: " + lora_path;
-        return false;
+    const bool coalesce_upload=runtime_upload_coalesce_enabled(std::getenv("STRATA_GLIMMER_COALESCE_WEIGHT_UPLOAD"));
+    const auto upload=plan_runtime_upload(lf.tensors,coalesce_upload,[](const auto&){return true;});
+    if(!upload||!upload->bytes){err="invalid LoRA slab size: "+lora_path;return false;}
+    if(hipMalloc(&adapter->d_slab,upload->bytes)!=hipSuccess){err="hipMalloc failed for LoRA: "+lora_path;return false;}
+    adapter->slab_bytes=upload->bytes;
+    std::unordered_map<std::string,std::pair<const void*,const GgufTensorEntry*>> dev_map;
+    dev_map.reserve(upload->entries.size());
+    auto* slab_u8=static_cast<uint8_t*>(adapter->d_slab);
+    const auto* src=static_cast<const uint8_t*>(lf.mmap_base)+lf.data_offset;
+    for(const auto& range:upload->copies)
+      if(hipMemcpy(slab_u8+range.destination,src+range.source,range.bytes,hipMemcpyHostToDevice)!=hipSuccess){
+        err="hipMemcpy failed for LoRA byte range at "+std::to_string(range.source);return false;
       }
-      total_bytes = (total_bytes + 255ULL) & ~255ULL;
-      if (e.n_bytes > std::numeric_limits<size_t>::max() - total_bytes) {
-        err = "LoRA slab size overflow: " + lora_path;
-        return false;
-      }
-      layout.emplace_back(name, total_bytes);
-      total_bytes += e.n_bytes;
-    }
-    if (total_bytes == 0) {
-      err = "LoRA file contains no tensor bytes: " + lora_path;
-      return false;
-    }
-    if (hipMalloc(&adapter->d_slab, total_bytes) != hipSuccess) {
-      err = "hipMalloc failed for LoRA: " + lora_path;
-      return false;
-    }
-    adapter->slab_bytes = total_bytes;
-
-    std::unordered_map<std::string, std::pair<const void*, const GgufTensorEntry*>> dev_map;
-    auto* slab_u8 = static_cast<uint8_t*>(adapter->d_slab);
-    for (const auto& [name, off] : layout) {
-      const auto& e = lf.tensors.at(name);
-      uint8_t* dst = slab_u8 + off;
-      if (hipMemcpy(dst, lf.tensor_host_ptr(e), e.n_bytes, hipMemcpyHostToDevice) != hipSuccess) {
-        err = "hipMemcpy failed for LoRA tensor: " + name;
-        return false;
-      }
-      dev_map.emplace(name, std::make_pair(dst, &e));
-    }
+    for(const auto& e:upload->entries)dev_map.emplace(e.tensor->name,std::make_pair(slab_u8+e.destination,e.tensor));
 
     auto bind_pair = [&](const std::string& base, LoraPairDevice& dst_pair) {
       auto ita = dev_map.find(base + ".lora_a");
@@ -1737,18 +1513,20 @@ class GlimmerE2EGpuRunner {
     std::vector<std::pair<std::string, size_t>> layout;
     layout.reserve(df.tensors.size());
     for (const auto& [name, e] : df.tensors) {
-      total_bytes = (total_bytes + 255ULL) & ~255ULL;
-      layout.emplace_back(name, total_bytes);
+      uint64_t bytes=e.n_bytes;
       if (is_bf16_selector_tensor(name) && e.qtype != 30U) {
         const uint64_t ne = tensor_numel(e);
         if (ne > (std::numeric_limits<size_t>::max() / sizeof(uint16_t))) {
           err = "DFlash-2 selector tensor element count overflow: " + name;
           return false;
         }
-        total_bytes += static_cast<size_t>(ne) * sizeof(uint16_t);
-      } else {
-        total_bytes += e.n_bytes;
+        bytes=ne*sizeof(uint16_t);
       }
+      size_t offset=0;
+      if(!add_runtime_slab_payload(total_bytes,bytes,offset)){
+        err="DFlash-2 slab size overflow: "+name;return false;
+      }
+      layout.emplace_back(name,offset);
     }
     if (hipMalloc(&df2_.d_slab, total_bytes) != hipSuccess) {
       err = "hipMalloc failed for DFlash-2 weights (" + std::to_string(total_bytes / (1024 * 1024)) + " MiB)";

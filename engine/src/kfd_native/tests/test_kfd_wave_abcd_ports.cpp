@@ -4614,6 +4614,15 @@ void test_gguf_memory_load_path() {
     KFD_CHECK(tok_mem.decode(id_f, true) == "hello the world <|eot|>");
     KFD_CHECK(!tok_mem.load_from_gguf_bytes({}, tlim, &err));
 
+    // Async parser borrows the exact mapped bytes held by caller, not a
+    // separate filename resolution. The mapping remains live through join.
+    AsyncGgufTokenizerLoader async_bytes;
+    GlimmerBpeTokenizer async_tok;
+    KFD_CHECK(async_bytes.start_bytes(map_mem.file.bytes(),tlim));
+    KFD_CHECK(async_bytes.join(async_tok,&err));
+    std::vector<int32_t> async_ids;
+    KFD_CHECK(async_tok.encode("hello the world <|eot|>",async_ids,true));
+    KFD_CHECK(async_ids==id_f);
     // Opt-in flat vocabulary hash path loads the same file/bytes through both
     // entry points and produces identical encoding/decoding.
     KFD_CHECK(::setenv("STRATA_KFD_TOKENIZER_FLAT_HASH", "1", 1) == 0);

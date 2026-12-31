@@ -4,6 +4,7 @@ import os
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from serve import split as sp
 from serve.server import EngineDied, SessionRefused
@@ -73,6 +74,33 @@ class Config(unittest.TestCase):
             path, note = sp.arena_path({"args": ["--pack", "/no/such/pack"]}, spec)      # nothing to size it from
             self.assertIsNone(path)
             self.assertIn("experts.bin", note)
+
+    def test_ram_only_directory_not_implicit_disk(self):
+        with patch.object(sp.os.path,"isdir",return_value=False), patch.object(sp.tempfile,"mkdtemp") as make:
+            self.assertIsNone(sp.session_dir({}))
+            make.assert_not_called()
+        with patch.object(sp.os.path,"isdir",return_value=True), patch.object(sp.os,"access",return_value=True), \
+             patch.object(sp,"_mount_kind",return_value="disk"), patch.object(sp.tempfile,"mkdtemp") as make:
+            self.assertIsNone(sp.session_dir({}))
+            make.assert_not_called()
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(os.path.dirname(sp.session_dir({"dir":root})),root)
+
+    def test_start_without_ram_directory_loads_only_decode_engine(self):
+        from serve import server
+        from types import SimpleNamespace
+        spec=split_spec({"split_serve":{"prefill_gpu":0,"decode_gpu":1}})
+        eng=SimpleNamespace(info={})
+        with patch.object(sp,"session_dir",return_value=None), patch.object(sp,"arena_path") as arena, \
+             patch.object(server,"StrataEngine",return_value=eng) as start, \
+             patch.object(server,"engine_args",side_effect=lambda cfg,*a,**k:["--gpu",str(cfg["gpu"])]), \
+             patch.object(server,"child_env",return_value={}), patch.object(server,"mtp_retry_args",return_value=None), \
+             patch.object(server,"nodraft_retry_args",return_value=None):
+            self.assertIs(server.start_split({},spec,"strata",[],False),eng)
+        arena.assert_not_called()
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args[1],["--gpu","1"])
+        self.assertIn("split_serve_fallback",eng.info)
 
     def test_common_prefix(self):
         self.assertEqual(common_prefix([1, 2, 3], [1, 2, 9, 4]), 2)
@@ -266,6 +294,58 @@ class Handover(unittest.TestCase):
         self.assertEqual(out, [])
         self.assertEqual(self.d.log, [])
         self.assertEqual(self.e.held, [])
+
+    def test_prefill_capacity_not_global_limit(self):
+        self.p.max_context=200
+        self.assertEqual(self.e.max_context,4096)
+        self.assertEqual(self.run_one(list(range(500))),[100,101,102])
+        self.assertEqual(self.p.log,[])
+
+    def test_short_save_never_restored(self):
+        orig = self.p.session_file
+        self.p.session_file = lambda action,path: {**orig(action,path),"tokens":10}
+        self.assertEqual(self.run_one(list(range(500))),[100,101,102])
+        self.assertEqual(self.e.stats["fallbacks"],1)
+        self.assertEqual(self.d.log,[("generate",500,0)])
+
+    def test_partial_restore_not_success(self):
+        orig=self.d.session_file
+        self.d.session_file=lambda action,path: {**orig(action,path),"tokens":10}
+        self.assertEqual(self.run_one(list(range(500))),[100,101,102])
+        self.assertEqual(self.e.stats["fallbacks"],1)
+        self.assertEqual(self.e.stats["handed_over"],0)
+
+    def test_cancel_after_save_not_restore(self):
+        orig=self.p.session_file
+        def saved(action,path):
+            result=orig(action,path)
+            self.cancel.set()
+            return result
+        self.p.session_file=saved
+        self.assertEqual(self.run_one(list(range(500))),[])
+        self.assertEqual(self.d.log,[])
+        self.assertEqual(self.d.session,[])
+        self.assertEqual(self.e.held,[])
+
+    def test_mismatch_transfer_bytes_not_success(self):
+        orig=self.d.session_file
+        self.d.session_file=lambda action,path: {**orig(action,path),"bytes":17}
+        self.assertEqual(self.run_one(list(range(500))),[100,101,102])
+        self.assertEqual(self.e.stats["fallbacks"],1)
+        self.assertEqual(self.e.stats["handed_over"],0)
+
+    def test_held_exact_to_committed_and_images_not_reused(self):
+        ids=list(range(500))
+        self.run_one(ids)
+        self.assertEqual(self.e.held, self.d.session)
+        list(self.e.generate(ids,3,{},self.cancel,embeddings="image"))
+        self.assertEqual(self.e.held,[])
+
+    def test_pre_cancel_no_gpu_calls(self):
+        self.cancel.set()
+        self.assertEqual(self.run_one(list(range(500))),[])
+        self.assertEqual(self.p.log,[])
+        self.assertEqual(self.d.log,[])
 
     def test_attributes_come_from_the_decode_engine(self):
         self.assertEqual(self.e.max_context, 4096)

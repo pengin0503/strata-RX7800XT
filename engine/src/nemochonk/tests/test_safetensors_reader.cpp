@@ -1,6 +1,8 @@
 #include <array>
 #include "nemochonk_test_util.hpp"
 #include "nemochonk_safetensors_reader.hpp"
+#include "cpu/nemochonk_packed_gguf_matrix.hpp"
+#include <cfenv>
 
 #include <cmath>
 #include <cstdint>
@@ -385,6 +387,27 @@ void test_multi_shard_valid_loading_and_qscale_guard() {
   CHECK(std::fabs(expert_f32[32] - 1.0f) < 1e-6f);
   CHECK(std::fabs(expert_f32[63] - 1.0f) < 1e-6f);
 
+  cpu::PackedGgufCpuMatrix packed;
+  for(const std::string tensor:{"layers.0.attention.wq.weight","layers.1.attention.wk.weight","tok_embeddings.weight"}) {
+    packed.reset();
+    CHECK(packed.load_safetensors(reader,tensor,4096,&err));
+    std::vector<float> oracle;
+    CHECK(reader.read_bf16_trunk_tensor(tensor,oracle,TrunkScaleMode::E4M3GridRoundOnly,nullptr,&err));
+    const auto m=packed.matrix();
+    const size_t n=static_cast<size_t>(m.rows())*m.cols();
+    std::vector<float> got(n);
+    for(uint32_t r=0;r<m.rows();++r)CHECK(m.decode_row(r,std::span<float>(got).subspan(size_t(r)*m.cols(),m.cols())));
+    CHECK(oracle.size()==got.size()&&std::memcmp(got.data(),oracle.data(),got.size()*sizeof(float))==0);
+    CHECK(packed.uses_scaled_e4m3_grid()==(tensor!="tok_embeddings.weight"));
+  }
+  packed.reset();CHECK(packed.load_safetensors(reader,name,34,&err));
+  CHECK(packed.storage_bytes()==34&&!packed.uses_scaled_e4m3_grid()&&packed.uses_safetensors_mxfp4());
+  std::vector<float> mx(64);
+  CHECK(packed.matrix().decode_row(0,std::span<float>(mx).first(32)));
+  CHECK(packed.matrix().decode_row(1,std::span<float>(mx).last(32)));
+  CHECK(mx.size()==expert_f32.size()&&std::memcmp(mx.data(),expert_f32.data(),mx.size()*sizeof(float))==0);
+
+
   // 7. Zero-element tensor edge case
   std::vector<uint8_t> empty_bytes;
   CHECK(reader.read_tensor_bytes("empty.placeholder", empty_bytes, &err));
@@ -671,10 +694,59 @@ void test_exact_multiblock_wire_geometry() {
   CHECK(!shard.open(path.string(),&err));
 }
 
+// All finite BF16 patterns plus repeated values: exact old dense grid
+// rounding versus one-byte scaled E4M3 resident codes, across rounding modes.
+void test_packed_grid_all_finite_bf16() {
+  ScopedTempDir tmp("nemo_packed_grid_all");
+  const auto path=tmp.path()/"grid.safetensors";
+  std::vector<uint16_t> values;
+  for(uint32_t b=0;b<65536;++b)
+    if((b&0x7f80U)!=0x7f80U)values.push_back(static_cast<uint16_t>(b));
+  values.resize(65536,0x3f80);
+  for(float scale:{0.0005f,1.0f,1e-32f,1e30f}) {
+    std::vector<uint8_t> raw;
+    for(uint16_t b:values)append_le_u16(raw,b);
+    append_le_f32(raw,scale);
+    const auto n=values.size()*2;
+    const std::string hdr="{\"grid.weight\":{\"dtype\":\"BF16\",\"shape\":[256,256],\"data_offsets\":[0,"+
+      std::to_string(n)+"]},\"grid.qscale_weight\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":["+
+      std::to_string(n)+","+std::to_string(n+4)+"]}}";
+    write_safetensors_file(path,hdr,raw);
+    SafetensorsShardReader reader;std::string err;
+    CHECK(reader.open(path.string(),&err));
+    const int prior=std::fegetround();
+    for(int mode:{FE_TONEAREST,FE_DOWNWARD,FE_UPWARD,FE_TOWARDZERO}) {
+      CHECK(std::fesetround(mode)==0);
+      cpu::PackedGgufCpuMatrix packed;
+      const uint64_t persistent=values.size()+1024;
+      // Tight real RAM budget gives a bounded odd conversion chunk; large
+      // budget allows memoization of repeated BF16 bit patterns.
+      for(uint64_t budget:{persistent+510,persistent+131072+65536}) {
+        packed.reset();
+        CHECK(packed.load_safetensors(reader,"grid.weight",budget,&err,false));
+        CHECK(packed.storage_bytes()==persistent&&packed.uses_scaled_e4m3_grid());
+        std::vector<float> got(256);
+        for(uint32_t r=0;r<256;++r) {
+          CHECK(packed.matrix().decode_row(r,got));
+          for(uint32_t c=0;c<256;++c) {
+            const float want=round_trunk_bf16_to_e4m3_grid(bf16_to_f32(values[r*256+c]),scale);
+            CHECK(std::bit_cast<uint32_t>(want)==std::bit_cast<uint32_t>(got[c]));
+          }
+        }
+      }
+      CHECK(!packed.load_safetensors(reader,"grid.weight",packed.storage_bytes(),&err,false));
+      CHECK(packed.uses_scaled_e4m3_grid());
+    }
+    std::fesetround(prior);
+  }
+  std::puts("[PASS] 2,097,152 exact packed-grid BF16 conversions (4 scales, 4 rounding modes, 2 budgets)");
+}
+
 } // namespace
 
 int main() {
   test_bf16_in_place_widen_all_values();
+  test_packed_grid_all_finite_bf16();
   test_bulk_bf16_grid_scalar_parity();
   test_mxfp4_in_place_blocks_and_tails();
   test_exact_multiblock_wire_geometry();

@@ -19,7 +19,12 @@ import re
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 SCHEMA_NAME = "BENCHMARK_RECORD_SCHEMA"
 SCHEMA_VERSION = "1.4.0"
@@ -361,25 +366,112 @@ def _default_run_id(kind: str, record: Dict[str, Any]) -> str:
     return "default"
 
 
-def read_ledger(ledger_path: str | Path) -> List[Dict[str, Any]]:
-    """Read all JSONL entries from a ledger file (returns [] if file does not exist)."""
+def _lock_ledger(fh, *, exclusive: bool) -> None:
+    if os.name == "nt":
+        # Lock a single byte on Windows; close releases it. The POSIX path
+        # can use shared readers and an exclusive writer on the entire file.
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK if exclusive else msvcrt.LK_RLCK, 1)
+    else:
+        fcntl.flock(fh, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+
+
+def _ledger_rows(fh, path: Path) -> Iterator[Dict[str, Any]]:
+    for lineno, line in enumerate(fh, start=1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Malformed JSONL at {path}:{lineno}: {exc}") from exc
+        if not isinstance(item, dict):
+            raise ValueError(f"Expected JSON object at {path}:{lineno}.")
+        yield item
+
+
+def read_ledger(ledger_path: str | Path, *, run_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Read a consistent ledger snapshot; discard unrelated runs as they stream."""
     path = Path(ledger_path)
-    if not path.exists():
+    try:
+        fh = path.open("r", encoding="utf-8")
+    except FileNotFoundError:
         return []
-    entries: List[Dict[str, Any]] = []
-    with path.open("r", encoding="utf-8", errors="replace") as fh:
-        for lineno, line in enumerate(fh, start=1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                item = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Malformed JSONL at {path}:{lineno}: {exc}") from exc
-            if not isinstance(item, dict):
-                raise ValueError(f"Expected JSON object at {path}:{lineno}.")
-            entries.append(item)
-    return entries
+    with fh:
+        _lock_ledger(fh, exclusive=False)
+        return [row for row in _ledger_rows(fh, path) if run_id is None or row.get("run_id") == run_id]
+
+
+def ingest_records(
+    ledger_path: str | Path,
+    records: Iterable[Dict[str, Any]],
+    *,
+    kind: Optional[str] = None,
+    run_id: Optional[str] = None,
+    timestamp_utc: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Prevalidate a batch, scan once, serialize concurrent writers, fsync once.
+
+    Keep only digest/run-id metadata from the historical ledger. Holding the
+    same file lock across lookup and append prevents concurrent duplicate rows.
+    Input validation errors cannot leave a partly validated batch appended.
+    """
+    prepared = []
+    for record in records:
+        resolved_kind = validate_record(record, kind=kind)
+        digest = compute_record_sha256(resolved_kind, record)
+        entry = {
+            "schema": SCHEMA_NAME, "schema_version": SCHEMA_VERSION,
+            "timestamp_utc": timestamp_utc or _utc_now_iso(),
+            "run_id": run_id or _default_run_id(resolved_kind, record),
+            "kind": resolved_kind, "sha256": digest,
+            "summary": _extract_entry_summary(resolved_kind, record), "record": record,
+        }
+        # Retain only publication metadata and serialized bytes; no second
+        # reference to all parsed records is needed while scanning history.
+        line = _canonical_json(entry) + "\n"
+        prepared.append((digest, resolved_kind, entry["run_id"], line))
+    if not prepared:
+        return []
+    path = Path(ledger_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    reports = []
+    with path.open("a+", encoding="utf-8", newline="") as fh:
+        _lock_ledger(fh, exclusive=True)
+        # Binary end-byte check on the same descriptor works for UTF-8 and
+        # never reopens the path between validation and the append.
+        size = os.fstat(fh.fileno()).st_size
+        needs_leading_nl = False
+        if size:
+            os.lseek(fh.fileno(), size - 1, os.SEEK_SET)
+            needs_leading_nl = os.read(fh.fileno(), 1) != b"\n"
+        fh.seek(0)
+        existing = {}
+        count = 0
+        for row in _ledger_rows(fh, path):
+            count += 1
+            digest = row.get("sha256")
+            if isinstance(digest, str):
+                existing.setdefault(digest, row.get("run_id"))
+        fh.seek(0, os.SEEK_END)
+        pending = []
+        for digest, resolved_kind, entry_run_id, line in prepared:
+            duplicate = digest in existing
+            if not duplicate:
+                existing[digest] = entry_run_id
+                pending.append(line)
+                count += 1
+            reports.append({
+                "schema": SCHEMA_NAME, "schema_version": SCHEMA_VERSION, "action": "ingest",
+                "appended": not duplicate, "duplicate": duplicate, "kind": resolved_kind,
+                "run_id": existing[digest], "sha256": digest, "ledger_entries": count,
+            })
+        if pending:
+            if needs_leading_nl:
+                fh.write("\n")
+            fh.writelines(pending)
+            fh.flush()
+            os.fsync(fh.fileno())
+    return reports
 
 
 def ingest_record(
@@ -390,48 +482,9 @@ def ingest_record(
     run_id: Optional[str] = None,
     timestamp_utc: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Validate and append a record to the JSONL ledger with SHA-256 deduplication."""
-    resolved_kind = validate_record(record, kind=kind)
-    digest = compute_record_sha256(resolved_kind, record)
-    path = Path(ledger_path)
-
-    existing = read_ledger(path)
-    for row in existing:
-        if row.get("sha256") == digest:
-            return {
-                "schema": SCHEMA_NAME, "schema_version": SCHEMA_VERSION, "action": "ingest",
-                "appended": False, "duplicate": True, "kind": resolved_kind,
-                "run_id": row.get("run_id"), "sha256": digest, "ledger_entries": len(existing),
-            }
-
-    entry: Dict[str, Any] = {
-        "schema": SCHEMA_NAME,
-        "schema_version": SCHEMA_VERSION,
-        "timestamp_utc": timestamp_utc or _utc_now_iso(),
-        "run_id": run_id or _default_run_id(resolved_kind, record),
-        "kind": resolved_kind,
-        "sha256": digest,
-        "summary": _extract_entry_summary(resolved_kind, record),
-        "record": record,
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    needs_leading_nl = False
-    if path.exists() and path.stat().st_size > 0:
-        with path.open("rb") as rfh:
-            rfh.seek(-1, os.SEEK_END)
-            needs_leading_nl = rfh.read(1) != b"\n"
-    with path.open("a", encoding="utf-8") as fh:
-        if needs_leading_nl:
-            fh.write("\n")
-        fh.write(_canonical_json(entry) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-
-    return {
-        "schema": SCHEMA_NAME, "schema_version": SCHEMA_VERSION, "action": "ingest",
-        "appended": True, "duplicate": False, "kind": resolved_kind,
-        "run_id": entry["run_id"], "sha256": digest, "ledger_entries": len(existing) + 1,
-    }
+    """Backward-compatible single-record entry point."""
+    return ingest_records(ledger_path, [record], kind=kind, run_id=run_id,
+                          timestamp_utc=timestamp_utc)[0]
 
 
 def _audit_track1_record(
@@ -918,8 +971,7 @@ def _load_json_file(path_str: str) -> Dict[str, Any]:
 
 
 def _load_ledger_entries(ledger_path: str, run_id: Optional[str]) -> List[Dict[str, Any]]:
-    entries = read_ledger(ledger_path)
-    return [e for e in entries if e.get("run_id") == run_id] if run_id else entries
+    return read_ledger(ledger_path, run_id=run_id or None)
 
 
 def _entries_to_bundle(entries: Sequence[Dict[str, Any]]) -> List[Tuple[str, Dict[str, Any]]]:
@@ -939,7 +991,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_ing = sub.add_parser("ingest", help="Validate and append a JSON record into a JSONL ledger.")
     p_ing.add_argument("--ledger", required=True, help="Path to JSONL ledger file.")
-    p_ing.add_argument("--input", "-i", required=True, help="Path to JSON record (or '-' for stdin).")
+    p_ing.add_argument("--input", "-i", required=True, action="append", help="Path to JSON record (repeat for a batch; '-' for stdin once).")
     p_ing.add_argument("--kind", choices=list(VALID_KINDS), default=None, help="Explicit record kind.")
     p_ing.add_argument("--run-id", default=None, help="Run identifier for grouping bundles.")
     p_ing.add_argument("--timestamp", default=None, help="Optional UTC ISO-8601 timestamp override.")
@@ -977,11 +1029,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.command == "ingest":
-        res = ingest_record(
-            args.ledger, _load_json_file(args.input),
+        if args.input.count("-") > 1:
+            parser.error("stdin can be read only once")
+        results = ingest_records(
+            args.ledger, (_load_json_file(p) for p in args.input),
             kind=args.kind, run_id=args.run_id, timestamp_utc=args.timestamp,
         )
-        print(format_compact_json(res))
+        if len(results) == 1:
+            print(format_compact_json(results[0]))
+        else:
+            print(_canonical_json({"records": results, "appended": sum(r["appended"] for r in results)}))
         return 0
 
     if args.command == "audit":

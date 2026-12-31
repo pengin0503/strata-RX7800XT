@@ -585,7 +585,9 @@ void dequant_set_wide(int mode) { g_dequant_wide.store(mode, std::memory_order_r
 
 bool dequant_bf16_supported(int ggml_type) noexcept {
     int a, b;
-    return geometry(ggml_type, a, b);
+    return geometry(ggml_type, a, b) ||
+           (dense_formats::get(ggml_type).expansion == dense_formats::Expansion::flat &&
+            dense_formats::admitted(ggml_type) && iq_supported(ggml_type));
 }
 
 namespace {
@@ -595,6 +597,12 @@ bool iq_only(int t) { return dense_formats::get(t).expansion == dense_formats::E
 
 void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                   void* stream) {
+    if (iq_only(ggml_type)) {
+        if (!iq_dequant_rows16(ggml_type, blocks, row0, rows, cols, cols, out, true, stream)) {
+            std::fprintf(stderr, "dequant_bf16: invalid IQ arguments\n"); std::exit(1);
+        }
+        return;
+    }
     launch<uint16_t>(ggml_type, blocks, row0, rows, cols, out, stream);
 }
 
@@ -614,9 +622,11 @@ void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
 
 bool dequant_f16_ld(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, int64_t ld,
                     uint16_t* out, void* stream) {
-    if (!blocks || !out || ld % 8 || !dequant_bf16_supported(ggml_type) ||
+    if (!blocks || !out || !dequant_bf16_supported(ggml_type) ||
         !dense_formats::valid_slice(ggml_type, row0, rows, cols, ld, sizeof(*out)))
         return false;
+    if (iq_only(ggml_type))
+        return iq_dequant_rows16(ggml_type, blocks, row0, rows, cols, ld, out, false, stream);
     launch<H16>(ggml_type, blocks, row0, rows, cols, reinterpret_cast<H16*>(out), stream, ld);
     return true;
 }

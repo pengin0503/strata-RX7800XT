@@ -461,6 +461,7 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         v = it->second;
         stage_epoch_[v] = epoch_;
         stage_used_[v] = seq;
+        stage_age_order_.touch(v,seq,epoch_);
         if (!ahead && stage_pf_[v]) {   // a layer asked for what was read ahead
             stage_pf_[v] = 0;
             io_pf_used_.fetch_add(1, std::memory_order_relaxed);
@@ -472,19 +473,8 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         return true;
     }
     const size_t n_stage = stage_buf_.size();
-    v = n_stage;
-    uint64_t oldest = (std::numeric_limits<uint64_t>::max)();
-    const auto* const busy = stage_busy_.data();
-    const uint64_t* const ep = stage_epoch_.data();
-    const uint64_t* const used = stage_used_.data();
-    for (size_t i = 0; i < n_stage; ++i) {
-        if (busy[i] || used[i] >= oldest) continue;
-        if ((epoch_ >= ep[i] && epoch_ - ep[i] >= kStageAge) ||
-            (seq >= used[i] && seq - used[i] >= kStageSeq)) {
-            oldest = used[i];
-            v = i;
-        }
-    }
+    v=stage_age_order_.victim(stage_busy_.data(),stage_epoch_.data(),stage_used_.data(),
+                              epoch_,seq,kStageAge,kStageSeq);
     if (v == n_stage) {
         if (stage_blob_ == 0 || stage_blob_ > (std::numeric_limits<size_t>::max)()) return false;   // no valid buffer size
         // Pinned, where the driver allows: a stage buffer is the source of the cache fill's cudaMemcpyAsync,
@@ -556,6 +546,7 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
             if (stage_used_.capacity() < want_cap) stage_used_.reserve(want_cap);
             if (stage_busy_.capacity() < want_cap) stage_busy_.reserve(want_cap);
             if (stage_pf_.capacity() < want_cap) stage_pf_.reserve(want_cap);
+            stage_age_order_.reserve(want_cap);
             if (!stage_idx_.emplace(raw,n_stage).second) return false;
             if (!rekey_stage_directory(stage_of_,int64_t(-1),key,n_stage)) {
                 stage_idx_.erase(raw);
@@ -585,6 +576,7 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         stage_used_.push_back(0);
         stage_busy_.push_back(0);
         stage_pf_.push_back(0);
+        stage_age_order_.append();
         if (stage_buf_.size() == 512 && !stage_grew_) {
             stage_grew_ = true;
             std::fprintf(stderr, "FileExpertSource: %zu blobs assembled from the GGUF are in use at once (%.2f GiB)\n",
@@ -596,6 +588,9 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         if (v >= stage_ev_.size())
             exit_device_error("FileExpertSource: invalid stage event directory", "DMA completion state missing");
         for (auto& f:stage_ev_[v].slots) {
+            if (!f.live) continue;
+            const OnDevice on(f.device);
+            if (!on.ok()) return false;
             const auto status = complete_stage_read(f.live, f.event != nullptr,
                 cudaSuccess, cudaErrorNotReady, cudaErrorInvalidValue,
                 [&] { return cudaEventQuery((cudaEvent_t) f.event); },
@@ -613,6 +608,7 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
     stage_key_[v] = key;
     stage_epoch_[v] = epoch_;
     stage_used_[v] = seq;
+    stage_age_order_.touch(v,seq,epoch_);
     stage_busy_[v] = 1;
     fill = true;
     return false;
@@ -834,7 +830,10 @@ void FileExpertSource::note_async_read(const uint8_t* blob, void* stream) {
             auto switched=cudaSetDevice(f.device);
             if(switched!=cudaSuccess) return switched;
             auto r=complete(f);
-            if(r==cudaSuccess) r=cudaEventDestroy((cudaEvent_t)f.event);
+            if(r==cudaSuccess) {
+                r=cudaEventDestroy((cudaEvent_t)f.event);
+                if(r==cudaSuccess) f={}; // even if restoring caller device fails, handle is destroyed
+            }
             const auto back=cudaSetDevice(dev);
             return back==cudaSuccess?r:back;
         },
@@ -849,7 +848,7 @@ void FileExpertSource::note_async_read(const uint8_t* blob, void* stream) {
             auto r=cudaEventRecord((cudaEvent_t)e,(cudaStream_t)st);
             if(r!=cudaSuccess) (void)cudaGetLastError();
             return r;
-        },sync);
+        },sync,expert_source_env_bool("STRATA_STAGE_RECEIPT_LOCAL",false));
     fail_fatal(status);
 }
 
@@ -859,15 +858,23 @@ void FileExpertSource::stage_free_events() {
     if (stage_buf_.size() != stage_ev_.size())
         exit_device_error("FileExpertSource: invalid stage event directory", "DMA completion state missing");
     for (auto& bank : stage_ev_) for (auto& f : bank.slots) {
+        if (!f.event && !f.live) continue;
+        const OnDevice on(f.device);
+        if (!on.ok())
+            exit_device_error("FileExpertSource: unable to select pinned DMA owner",cudaGetErrorString(on.err));
         const auto status = complete_stage_read(f.live, f.event != nullptr,
             cudaSuccess, cudaErrorNotReady, cudaErrorInvalidValue,
             [&] { return cudaEventQuery((cudaEvent_t) f.event); },
             [&] { return cudaEventSynchronize((cudaEvent_t) f.event); });
         if (status != cudaSuccess)
             exit_device_error("FileExpertSource: unable to retire pinned DMA source", cudaGetErrorString(status));
+        if (f.event) {
+            const auto e=cudaEventDestroy((cudaEvent_t)f.event);
+            if (e!=cudaSuccess)
+                exit_device_error("FileExpertSource: unable to destroy DMA receipt",cudaGetErrorString(e));
+            f={};
+        }
     }
-    for (auto& bank : stage_ev_) for (auto& f : bank.slots)
-        if (f.event != nullptr) { (void) cudaEventDestroy((cudaEvent_t) f.event); f = {}; }
     stage_ev_.clear();
     stage_ev_.shrink_to_fit();
     std::unordered_map<const uint8_t*, size_t>().swap(stage_idx_);

@@ -8,9 +8,9 @@
 //
 // Modes (STRATA_DMA_BATCH, read per submission; `dma_batch_mode()`):
 //   0  one cudaMemcpyAsync per blob: exactly the loop the engine always ran
-//   1  cudaMemcpyBatchAsync (CUDA 13+, groups of 2..128), the copies in any order, the batch in the stream's
+//   1  cudaMemcpyBatchAsync (CUDA 13+, groups of 2..128), the copies in any order, each bounded batch ordered on the stream
 //   2  as 1, plus CUDA 13.4's cudaMemcpyFlagPreferOverlapWithCompute (a hint)
-// Every other build (HIP, CUDA before 13) and every single copy or group over 128 takes the loop.  A batch the
+// Every other build (HIP, CUDA before 13) and every single nonempty copy takes the loop. Larger opt-in groups are split into stack-bounded batches. A batch the
 // runtime refuses is redone as the loop (with one warning), never dropped: readiness is signalled only for
 // uploads that were submitted.
 #include <cuda_runtime.h>
@@ -23,7 +23,6 @@
 #include <cstdlib>
 #include <limits>
 #include <mutex>
-#include <unordered_map>
 
 namespace strata::core {
 
@@ -46,38 +45,91 @@ inline constexpr bool has_batch_api = true;
 inline constexpr bool has_batch_api = false;
 #endif
 
-// A registered Windows host pointer may differ from its device-visible alias; the batch API needs the alias
-// (cudaMemcpyAsync(kind=HostToDevice) resolves it itself).  The experts' blobs are fixed, so each is looked up once.
-struct DevicePtrKey {
-    int dev = 0;
-    const void* ptr = nullptr;
-    bool operator==(const DevicePtrKey& o) const noexcept { return dev == o.dev && ptr == o.ptr; }
-};
-struct DevicePtrKeyHash {
-    std::size_t operator()(const DevicePtrKey& k) const noexcept {
-        return std::hash<const void*>{}(k.ptr) ^ (std::hash<int>{}(k.dev) * 0x9E3779B9u);
-    }
-};
-
+// Device aliases belong to live registrations, not to numeric host
+// addresses. Sessions can unpin/reallocate a blob at the same address;
+// a persistent process-wide pointer cache would then return a stale alias.
 inline cudaError_t host_alias(const void* p, const void** out) {
     if (!p || !out) return cudaErrorInvalidValue;
-    int dev = 0;
-    const cudaError_t de = cudaGetDevice(&dev);
-    if (de != cudaSuccess) { (void) cudaGetLastError(); return de; }
-    const DevicePtrKey key{dev, p};
-    static std::mutex mu;
-    static std::unordered_map<DevicePtrKey, const void*, DevicePtrKeyHash> cache;
-    {
-        std::lock_guard<std::mutex> lk(mu);
-        const auto it = cache.find(key);
-        if (it != cache.end()) { *out = it->second; return cudaSuccess; }
-    }
     void* alias = nullptr;
     const cudaError_t e = cudaHostGetDevicePointer(&alias, const_cast<void*>(p), 0);
-    if (e != cudaSuccess) { (void) cudaGetLastError(); return e; }
-    std::lock_guard<std::mutex> lk(mu);
-    const auto [it, _] = cache.emplace(key, alias);
-    *out = it->second;
+    if (e != cudaSuccess) { (void)cudaGetLastError(); return e; }
+    if (!alias) return cudaErrorInvalidValue;
+    *out=alias;
+    return cudaSuccess;
+}
+
+inline constexpr size_t batch_cap=128;
+
+// The accessors keep the ordinary HIP and single-copy paths allocation
+// free and avoid constructing redundant dst/src/length arrays in the
+// verifier. Pack only nonempty operations; a zero-length descriptor never
+// needs a pointer alias or a driver call.
+template<class Dst,class Src,class Bytes>
+cudaError_t copy_chunks(size_t n,Dst dst,Src src,Bytes bytes,cudaStream_t stream,int mode) {
+    if(!n)return cudaSuccess;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    if(mode==1 || mode==2) {
+        size_t begin=0;
+        while(begin<n) {
+            std::array<void*,batch_cap> dsts;
+            std::array<const void*,batch_cap> sources,aliases;
+            std::array<size_t,batch_cap> sizes;
+            size_t count=0;
+            while(begin<n && count<batch_cap) {
+                const size_t len=bytes(begin);
+                if(len) {
+                    dsts[count]=dst(begin);
+                    sources[count]=src(begin);
+                    sizes[count]=len;
+                    if(!dsts[count] || !sources[count])return cudaErrorInvalidValue;
+                    ++count;
+                }
+                ++begin;
+            }
+            if(!count)continue;
+            bool aliased=count>1;
+            if(aliased) for(size_t i=0;i<count;++i) {
+                // The current submission owns all registration lifetimes.
+                // Reusing adjacent repeated source pointers is safe only
+                // within that submission.
+                if(i && sources[i]==sources[i-1]) aliases[i]=aliases[i-1];
+                else if(host_alias(sources[i],&aliases[i])!=cudaSuccess){aliased=false;break;}
+            }
+            if(aliased){
+                cudaMemcpyAttributes attr{};
+                attr.srcAccessOrder=cudaMemcpySrcAccessOrderStream;
+#if CUDART_VERSION >= 13040
+                if(mode==2)attr.flags=cudaMemcpyFlagPreferOverlapWithCompute;
+#endif
+                size_t first=0;
+                const auto e=cudaMemcpyBatchAsync(dsts.data(),aliases.data(),sizes.data(),count,&attr,&first,1,stream);
+                if(e==cudaSuccess)continue;
+                static std::once_flag warning;
+                std::call_once(warning,[e]{
+                    std::fprintf(stderr,"strata: cudaMemcpyBatchAsync failed (%s); the uploads go one copy at a time\n",cudaGetErrorString(e));
+                });
+                (void)cudaGetLastError();
+            }
+            // Retry this chunk alone; successful earlier chunks are not
+            // submitted again. Source order and stream readiness unchanged.
+            for(size_t i=0;i<count;++i){
+                const auto e=cudaMemcpyAsync(dsts[i],sources[i],sizes[i],cudaMemcpyHostToDevice,stream);
+                if(e!=cudaSuccess)return e;
+            }
+        }
+        return cudaSuccess;
+    }
+#else
+    (void)mode;
+#endif
+    for(size_t i=0;i<n;++i){
+        const size_t len=bytes(i);
+        if(!len)continue;
+        const auto d=dst(i);const auto s=src(i);
+        if(!d || !s)return cudaErrorInvalidValue;
+        const auto e=cudaMemcpyAsync(d,s,len,cudaMemcpyHostToDevice,stream);
+        if(e!=cudaSuccess)return e;
+    }
     return cudaSuccess;
 }
 
@@ -91,41 +143,8 @@ inline cudaError_t copy_blobs(void* const* dst, const void* const* src, const st
                               cudaStream_t stream, int batch_mode) {
     if (n == 0) return cudaSuccess;
     if (!dst || !src || !bytes) return cudaErrorInvalidValue;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(CUDART_VERSION) && CUDART_VERSION >= 13000
-    constexpr std::size_t cap = 128;
-    if ((batch_mode == 1 || batch_mode == 2) && n > 1 && n <= cap) {
-        std::array<const void*, cap> srcs{};
-        bool aliased = true;
-        for (size_t i = 0; i < n; ++i)
-            if (detail::host_alias(src[i], &srcs[i]) != cudaSuccess) { aliased = false; break; }
-        if (aliased) {
-            cudaMemcpyAttributes attr{};
-            attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-#if CUDART_VERSION >= 13040
-            if (batch_mode == 2) attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
-#endif
-            size_t first = 0;
-            std::array<void*, cap> dsts{};
-            std::array<size_t, cap> sizes{};
-            for (size_t i = 0; i < n; ++i) { dsts[i] = dst[i]; sizes[i] = bytes[i]; }
-            const cudaError_t e = cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), n, &attr, &first, 1, stream);
-            if (e == cudaSuccess) return cudaSuccess;
-            static std::once_flag warning;
-            std::call_once(warning, [e] {
-                std::fprintf(stderr, "strata: cudaMemcpyBatchAsync failed (%s); the uploads go one copy at a time\n",
-                             cudaGetErrorString(e));
-            });
-            (void) cudaGetLastError();
-        }
-    }
-#else
-    (void) batch_mode;
-#endif
-    for (size_t i = 0; i < n; ++i) {
-        const cudaError_t e = cudaMemcpyAsync(dst[i], src[i], bytes[i], cudaMemcpyHostToDevice, stream);
-        if (e != cudaSuccess) return e;
-    }
-    return cudaSuccess;
+    return detail::copy_chunks(n,[&](size_t i){return dst[i];},[&](size_t i){return src[i];},
+                               [&](size_t i){return bytes[i];},stream,batch_mode);
 }
 
 /// The verifier's form: `n` blobs of `bytes` each into consecutive slots of `dst`.
@@ -134,19 +153,10 @@ inline cudaError_t copy_expert_blobs(std::uint8_t* dst, const std::uint8_t* cons
     if (n <= 0 || bytes == 0) return cudaSuccess;
     if (!dst || !src) return cudaErrorInvalidValue;
     if (bytes > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(n)) return cudaErrorInvalidValue;
-    constexpr std::size_t cap = 128;
-    if (!detail::has_batch_api || (batch_mode != 1 && batch_mode != 2) || n == 1 || static_cast<std::size_t>(n) > cap) {   // the old loop, with no staging of its own
-        for (int i = 0; i < n; ++i) {
-            const cudaError_t e = cudaMemcpyAsync(dst + static_cast<std::size_t>(i) * bytes, src[i], bytes, cudaMemcpyHostToDevice, stream);
-            if (e != cudaSuccess) return e;
-        }
-        return cudaSuccess;
-    }
-    void* d[cap] = {};   // plain arrays: nvcc on Linux (13.0, g++) rejects std::array<T, cap> here ("template argument 2 is invalid")
-    const void* s[cap] = {};
-    size_t b[cap] = {};
-    for (int i = 0; i < n; ++i) { d[i] = dst + (size_t) i * bytes; s[i] = src[i]; b[i] = bytes; }
-    return copy_blobs(d, s, b, (size_t) n, stream, batch_mode);
+    return detail::copy_chunks(static_cast<size_t>(n),
+        [&](size_t i){return static_cast<void*>(dst+i*bytes);},
+        [&](size_t i){return static_cast<const void*>(src[i]);},
+        [&](size_t){return bytes;},stream,batch_mode);
 }
 
 }  // namespace strata::core

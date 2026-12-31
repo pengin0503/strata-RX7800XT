@@ -64,6 +64,19 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(stats['exclusive_ns'], active.count([key]))
                 self.assertEqual(stats['summed_ns'], sum(v.count(key) for v in active))
 
+    def test_ordered_low_memory_path_matches_unordered(self):
+        rng = random.Random(1701)
+        header = 'Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp,VGPR_Count,LDS_Block_Size,Scratch_Size\n'
+        for _ in range(100):
+            rows = sorted([(rng.randrange(0,200), rng.randrange(1,30), rng.choice('ABCD'), rng.randrange(32,128))
+                           for _ in range(100)])
+            data = header + ''.join(f'1,{k},{a},{a+d},{v},1024,0\n' for a,d,k,v in rows)
+            normal = summarize(io.StringIO(data), '1', 10, 190, resources=True)
+            streamed = summarize(io.StringIO(data), '1', 10, 190, resources=True, ordered_start=True)
+            self.assertEqual(normal, streamed)
+        with self.assertRaisesRegex(ValueError, 'start timestamp order'):
+            summarize(io.StringIO(header + '1,A,20,30,32,0,0\n1,B,1,7,32,0,0\n'), '1', 0, 40, ordered_start=True)
+
     def test_invalid_evidence(self):
         header = 'Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp\n'
         for row in ('1,A,9,3\n', '1,A,NaN,4\n', '1,A,2,2\n', '2,A,1,2\n', '1,A,20,30\n',

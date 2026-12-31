@@ -123,7 +123,7 @@ class TestTrack07AdversarialBenchTools(unittest.TestCase):
             self.assertEqual(res["kernels"]["k_a"]["exclusive_ns"], 50)
             self.assertEqual(res["kernels"]["k_b"]["exclusive_ns"], 50)
 
-    def test_rocm_verify_window_profiler_clamps_negative_values(self):
+    def test_rocm_verify_window_profiler_rejects_negative_evidence(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "kernel_stats.csv"
             p.write_text(
@@ -132,11 +132,8 @@ class TestTrack07AdversarialBenchTools(unittest.TestCase):
                 "strata_moe_mmvq,2,1000000\n",
                 encoding="utf-8",
             )
-            rep = rvp.parse_kernel_stats_csv(p, rounds=1)
-            self.assertEqual(rep["total_ns"], 1_000_000)
-            self.assertEqual(rep["buckets"]["GDN"]["total_ns"], 0)
-            self.assertEqual(rep["buckets"]["GDN"]["calls"], 0)
-            self.assertAlmostEqual(rep["buckets"]["MoE"]["pct_of_round"], 100.0, places=3)
+            with self.assertRaisesRegex(ValueError, "negative number"):
+                rvp.parse_kernel_stats_csv(p, rounds=1)
 
     def test_rocm_power_thermal_cost_collect_live_data_parallel(self):
         amd_sample, sensors_sample = rptc.get_dry_run_samples()

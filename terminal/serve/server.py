@@ -12295,8 +12295,18 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
     front hands a long prompt from the first to the second."""
     from serve import split as sp
     sp.check_cfg(cfg, spec)
-    arena, arena_note = sp.arena_path(cfg, spec)
     work = sp.session_dir(spec)
+    if work is None:
+        # No implicit session writes to an SSD, and no second full model
+        # allocation for an unavailable RAM-only hand-over.
+        rc = sp.role_cfg(cfg, spec, "decode")
+        print("[strata] split serving unavailable: no writable RAM session directory; the decode card serves alone", flush=True)
+        eng = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
+                           env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end),
+                           retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc))
+        eng.info["split_serve_fallback"] = "no writable RAM session directory"
+        return eng
+    arena, arena_note = sp.arena_path(cfg, spec)
     print(f"[strata] split serving: the prompt is read on card {spec['prefill_gpu']}, the answer is made on card "
           f"{spec['decode_gpu']} (prompts with {spec['min_prompt_tokens']}+ new tokens are handed over); {arena_note}",
           flush=True)

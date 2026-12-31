@@ -5,6 +5,7 @@ namespace {
 template<typename dst_t> __device__ __forceinline__ dst_t cvt(float v);
 template<> __device__ __forceinline__ float cvt<float>(float v) { return v; }
 template<> __device__ __forceinline__ __half cvt<__half>(float v) { return __float2half(v); }
+template<> __device__ __forceinline__ uint16_t cvt<uint16_t>(float v) { return bf16_from_f32(v); }
 
 template<typename dst_t>
 __device__ void dq_iq2_xxs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -349,7 +350,10 @@ __device__ void dq_q8_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
 template<typename dst_t>
 __device__ void dq_bf16(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const uint16_t* x = (const uint16_t*) vx + ibs * 256 + tid * 8;
-    for (int j = 0; j < 8; ++j) yy[tid * 8 + j] = cvt<dst_t>(__uint_as_float((uint32_t) x[j] << 16));
+    for (int j = 0; j < 8; ++j) {
+        if constexpr (std::is_same_v<dst_t, uint16_t>) yy[tid * 8 + j] = x[j];
+        else yy[tid * 8 + j] = cvt<dst_t>(__uint_as_float((uint32_t) x[j] << 16));
+    }
 }
 
 // NVFP4: one "superblock" = 256 values = 4 blocks of 64; thread tid writes 8 values of block tid / 8.
@@ -466,6 +470,39 @@ __global__ void STRATA_IQ_DQ_LAUNCH_BOUNDS dequant_flat_kernel(int ty, const voi
             const int j = threadIdx.x * 8 + k;
             y[i * QK_K + j] = cvt<dst_t>((float) y[i * QK_K + j] * sc);
         }
+    }
+}
+// Compile-time registry projection, not a device call to a host constexpr
+// function. Thus nvcc doesn't need relaxed constexpr for this dispatch.
+template<int Type> inline constexpr bool kFlatRowImage = false;
+#define STRATA_FLAT_IMAGE_flat true
+#define STRATA_FLAT_IMAGE_group false
+#define STRATA_FLAT_IMAGE_wide false
+#define STRATA_DENSE_FORMAT(T,DOT,EXP,ADMIT) template<> inline constexpr bool kFlatRowImage<T> = STRATA_FLAT_IMAGE_##EXP;
+#include "strata/kernels/dense_formats.def"
+#undef STRATA_DENSE_FORMAT
+#undef STRATA_FLAT_IMAGE_flat
+#undef STRATA_FLAT_IMAGE_group
+#undef STRATA_FLAT_IMAGE_wide
+
+// The same per-block decoder, writing directly into contiguous or pitched
+// FP16/BF16 destination rows. No FP32 temporary and no double rounding.
+template<typename dst_t>
+__global__ void STRATA_IQ_DQ_LAUNCH_BOUNDS dequant_rows16_kernel(
+    int ty, const void* __restrict__ vx, dst_t* __restrict__ y, int64_t per_row, int64_t ld) {
+    const int64_t i = blockIdx.x;
+    const int64_t r = i / per_row, c = i % per_row;
+    dst_t* dst = y + r * ld + c * QK_K;
+    // Instantiate only the shared registry's flat formats. The other
+    // formats already have a group/width-specific direct row kernel.
+    switch (ty) {
+#define ROW(X,T,B,F,G,D,V,Q) case T: \
+        if constexpr (kFlatRowImage<T>) \
+            F(vx, i, dst, threadIdx.x); \
+        break;
+        STRATA_IQ_FORMATS(ROW, unused)
+#undef ROW
+        default: break;
     }
 }
 // gate/up: superblock i of a role matrix (n_embd/256 per row) -> interleaved row 2r + parity

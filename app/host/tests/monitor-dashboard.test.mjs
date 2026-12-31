@@ -191,3 +191,32 @@ test('PCIe path encoding bandwidth uses each actual hop, not independent min gen
   assert.deepEqual(rates.get(1),{rx:null,tx:10});
   assert.equal(rates.has(2),false);
 });
+
+test('KFD topology is keyed by exact PCI domain and does not classify small discrete AMD as integrated',async()=>{
+ const {parseKfdNode,readKfdTopology,amdUnifiedByIdentity,detectDrmGpus,parseNvidiaDevices}=await import('../server/device-probes.mjs');
+ const node='domain 1\nlocation_id 768\ngfx_target_version 110001\n';
+ assert.deepEqual(parseKfdNode(node),{busId:'0001:03:00.0',arch:'gfx1101'});
+ assert.equal(parseKfdNode('gfx_target_version 110001'),null);
+ const topology=await readKfdTopology({root:'/kfd',listNodes:async()=>['0','1','2'],readAttr:async p=>p.includes('/0/')?'gfx_target_version 0':p.includes('/1/')?node:node});
+ assert.equal(topology.size,0);
+ assert.equal(amdUnifiedByIdentity({vendor:'amd',deviceId:'0x73ff',arch:'gfx1032',vramGb:4}),false);
+ assert.equal(amdUnifiedByIdentity({vendor:'amd',deviceId:'0x164e'}),true);
+ let calls=0;
+ const drm=await detectDrmGpus({root:'/drm',listCards:async()=>['card0','card1','card1-DP-1'],
+ resolve:async p=>p.includes('card0')?'/sys/0000:03:00.0':'/sys/0001:03:00.0',
+ readAttr:async p=>p.endsWith('/vendor')?'0x1002':p.endsWith('/device')?'0x73ff':p.endsWith('/mem_info_vram_total')?String(4*2**30):p.endsWith('/mem_info_vram_used')?String(1*2**30):'',
+ runProbe:async()=>{calls++;return '0000:03:00.0 VGA compatible controller: AMD discrete 0\n0001:03:00.0 VGA compatible controller: AMD discrete 1';}});
+ assert.equal(calls,1);assert.deepEqual(drm.map(g=>[g.busId,g.name,g.unified,g.freeVramGb]),[['0000:03:00.0','AMD discrete 0',false,3],['0001:03:00.0','AMD discrete 1',false,3]]);
+ const nv=parseNvidiaDevices('2,GPU-a,00000000:0b:00.0,NVIDIA RTX 3090,24576,560,8.6,1000\n2,GPU-a,00000000:0b:00.0,NVIDIA RTX 3090,24576,560,8.6,1000');
+ assert.equal(nv.length,1);assert.equal(nv[0].arch,'sm_86');assert.equal(nv[0].freeVramGb,1000/1024);
+});
+
+test('RTX 3060 profile applies only to the 12 GiB non-Ti card, not arbitrary Ampere devices',async()=>{
+ const {pickAccelerator,rtx3060CapacityProfile}=await import('../server/hardware.mjs');
+ const device=(name,vramGb,freeVramGb)=>({name,vendor:'nvidia',arch:'sm_86',backend:'cuda',vramGb,freeVramGb});
+ assert.equal(rtx3060CapacityProfile(device('NVIDIA GeForce RTX 3060',12,11)).safeCudaCapMib,11264);
+ for(const gpu of [device('RTX 3060 Ti',8,7),device('RTX 3060',8,7),device('RTX 3090',24,22)])
+  assert.deepEqual(rtx3060CapacityProfile(gpu),{});
+ const mixed=pickAccelerator([{...device('RTX 3060',12,9),id:'nv'}, {name:'RX 7800 XT',vendor:'amd',backend:'vulkan',arch:'gfx1101',id:'amd',vramGb:16,freeVramGb:14}],{},32);
+ assert.equal(mixed.combinedVramGb,28);assert.equal(mixed.combinedFreeVramGb,23);
+});

@@ -1,3 +1,8 @@
+#include <iostream>
+#include "../../glimmer/glimmer_runtime_gguf_map.hpp"
+#include <fstream>
+#include <filesystem>
+#include "../../glimmer/glimmer_quant_dequant.hpp"
 // No GPU/weights: compare actual command geometry against the historical five kernel ABIs.
 #include "strata/common/gfx1101_projection.hpp"
 #include "strata/common/gfx1101_tile16_block32.hpp"
@@ -352,7 +357,145 @@ static void test_block32_gu_plan() {
     assert(!block32_gu_plan(true,caps,3,3,1,19968,6656,true,false,ks,{x.va,1},out,0x1000,0x2000));
     assert(!block32_gu_plan(true,caps,3,3,1,19968,6656,true,false,ks,x,{out.va,1},0x1000,0x2000));
 }
+static void test_native_wire_admission_and_cpu_reference() {
+ using namespace strata::glimmer;
+ for (const auto [type, bytes] : {std::pair{3u,20u},{6u,22u},{7u,24u},{20u,18u}}) {
+   loader::TensorExtent ext;
+   const uint64_t dims[]{64,3};
+   assert(loader::compute_tensor_extent(type,dims,ext));
+   assert(ext.byte_size==6*bytes && ext.qk==32 && ext.block_bytes==bytes);
+   std::array<uint8_t,48> payload{};
+   // Two blocks, finite FP16 scale 1, minimum 0.5 for affine.
+   for (size_t b=0;b<2;++b) {
+     payload[b*bytes+1]=0x3c;
+     if(type==3 || type==7)payload[b*bytes+3]=0x38;
+     for(size_t j=0;j<16;++j)payload[b*bytes+bytes-16+j]=(j<<4)|(15-j);
+   }
+   std::array<float,64> out{};
+   assert(quant::dequantize_row(static_cast<mckp::GgmlType>(type),payload.data(),2*bytes,out.data(),64));
+   for(int i=0;i<16;++i)for(int b=0;b<2;++b) {
+     const float lo=type==3?15-i+0.5f:type==6?15-i-16:type==7?15-i+0.5f:float(strata::kvalues_iq4nl[15-i]);
+     const float hi=type==3?i+0.5f:type==6?i-16:type==7?i+0.5f:float(strata::kvalues_iq4nl[i]);
+     assert(out[32*b+i]==lo && out[32*b+16+i]==hi);
+   }
+   assert(!quant::dequantize_row(static_cast<mckp::GgmlType>(type),payload.data(),2*bytes-1,out.data(),64));
+ }
+ const auto l=classify_glimmer_tensor("blk.107.ffn_up.weight");
+ assert(l.layer_idx==107 && l.role==GlimmerTensorRole::kFfnUp);
+ assert(classify_glimmer_tensor("blk.2147483648.ffn_up.weight").layer_idx==-1);
+}
+static void test_embedding_wire_routes() {
+ using namespace strata::kfd;
+ // New representation is admitted only with the installed matching ABI.
+ for(uint32_t wire:{12u,21u,14u,8u,30u}) {
+   auto f=native_embedding_format(wire,6656);
+   assert(f && f->symbol && f->row_bytes>0);
+   assert(f->row_bytes==(wire==12?3744u:wire==21?2860u:wire==14?5460u:wire==8?7072u:13312u));
+   struct Descriptor {uint64_t entry_va;bool wave32;uint32_t private_segment_fixed_size,kernarg_size;};
+   Descriptor k{0x1000,true,0,wire==21?304u:296u};
+   assert(native_embedding_kernel_compatible(*f,&k));
+   k.kernarg_size=8;
+   assert(!native_embedding_kernel_compatible(*f,&k));
+   k.kernarg_size=512;
+   assert(!native_embedding_kernel_compatible(*f,&k));
+   for(bool norm:{false,true}) {
+     bool called=false;
+     assert(with_native_embedding_args(*f,100,200,300,16,6656,norm,1e-5f,[&](const auto& args){
+       called=true;
+       assert(args.weight==100&&args.tokens==200&&args.out==300&&args.h==6656&&args.normalize==norm&&args.eps==1e-5f);
+       if constexpr(requires{args.m;})assert(args.m==16);
+       if constexpr(requires{args.single_tok;})assert(args.single_tok==0&&args.pad==0);
+       assert(sizeof(args)==(wire==21?48u:40u));
+       return true;
+     }));
+     assert(called);
+   }
+ }
+ assert(!native_embedding_format(14,257));
+ assert(!native_embedding_format(8,33));
+ assert(!native_embedding_format(30,0));
+ assert(!native_embedding_format(3,6656));
+}
+static void test_hip_runtime_physical_map() {
+ using namespace strata::glimmer;
+ const std::string path=(std::filesystem::temp_directory_path()/("strata-r17-map-"+std::to_string(::getpid())+".gguf")).string();
+ auto write=[&](const auto& bytes) {std::ofstream f(path,std::ios::binary);f.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());};
+ loader::SyntheticGgufBuilder b;
+ b.add_kv_u32("general.alignment",32);
+ b.add_tensor("q4_1",static_cast<mckp::GgmlType>(3),{32,2},std::vector<uint8_t>(40,17));
+ b.add_tensor("iq4_nl",static_cast<mckp::GgmlType>(20),{32,2},std::vector<uint8_t>(36,111));
+ b.add_tensor("q2_0",static_cast<mckp::GgmlType>(42),{64,3},std::vector<uint8_t>(54,42));
+ b.add_kv_string("general.name","one");
+ write(b.build());
+ e2e::GgufParsedFile f;std::string err;
+ assert(f.open(path,err));
+ assert(f.tensors.at("q4_1").n_bytes==40);
+ assert(f.tensors.at("iq4_nl").n_bytes==36);
+ assert(f.tensor_host_ptr(f.tensors.at("iq4_nl"))[35]==111);
+ assert(f.tensors.at("q2_0").n_bytes==54);
+ assert(f.tensor_host_ptr(f.tensors.at("q2_0"))[53]==42);
+ uint64_t q2_size=0;
+ assert(e2e::GgufParsedFile::tensor_nbytes_checked(42,192,64,q2_size)&&q2_size==54);
+ assert(!e2e::GgufParsedFile::tensor_nbytes_checked(42,64,32,q2_size));
+ loader::SyntheticGgufBuilder fresh;
+ fresh.add_tensor("tiny",mckp::GgmlType::kF32,{1},std::vector<uint8_t>(4));
+ // Replace directory while the previous mmap still exists: close releases
+ // the old mapping before opening the new one, clearing all metadata.
+ const std::string replacement=path+".new";
+ {std::ofstream o(replacement,std::ios::binary);const auto bytes=fresh.build();o.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());}
+ assert(::rename(replacement.c_str(),path.c_str())==0);
+ assert(f.open(path,err));
+ assert(!f.kv_str.contains("general.name"));
+ assert(f.tensors.size()==1);
+ loader::SyntheticGgufBuilder malformed;
+ malformed.add_tensor("bad",static_cast<mckp::GgmlType>(3),{16,2},std::vector<uint8_t>(40));
+ f.close();write(malformed.build());
+ assert(!f.open(path,err));
+ assert(f.mmap_base==nullptr&&f.tensors.empty()&&f.file_size==0);
+ std::filesystem::remove(path);
+}
+static void test_runtime_upload_ranges() {
+ using namespace strata::glimmer::e2e;
+ for(uint32_t q:{3u,6u,7u,20u,43u,145u})
+   assert(!legacy_hip_projection_wire(q)&&!legacy_hip_head_wire(q));
+ for(uint32_t q:{8u,12u,18u,21u,13u,14u,42u,10u,16u,17u,22u,19u,29u,23u,11u})
+   assert(legacy_hip_projection_wire(q));
+ std::unordered_map<std::string,GgufTensorEntry> tensors;
+ for(unsigned i=0;i<4;++i){
+   const std::string name="w"+std::to_string(i);
+   GgufTensorEntry t{};t.name=name;t.offset=i*256;t.n_bytes=256;
+   tensors.emplace(name,std::move(t));
+ }
+ auto p=plan_runtime_upload(tensors,true,[](const auto& t){return t.name!="w2";});
+ assert(p && p->bytes==768 && p->entries.size()==3 && p->copies.size()==2);
+ assert(p->copies[0].source==0 && p->copies[0].destination==0 && p->copies[0].bytes==512);
+ assert(p->copies[1].source==768 && p->copies[1].destination==512 && p->copies[1].bytes==256);
+ auto legacy=plan_runtime_upload(tensors,false,[](const auto&){return true;});
+ assert(legacy && legacy->copies.size()==4 && legacy->bytes==1024);
+ // Representative contiguous 52-layer Glimmer-shaped raw geometry:
+ // no model weights are allocated and every source payload is a multiple
+ // of the actual 256-byte GPU slab alignment.
+ const auto specs=strata::kfd::native_layer_role_specs(6656,4096,256,19968,128);
+ std::unordered_map<std::string,GgufTensorEntry> target;
+ uint64_t offset=0;
+ for(unsigned l=0;l<52;++l)for(const auto& r:specs){
+   GgufTensorEntry t{};t.name="blk."+std::to_string(l)+"."+r.suffix;t.offset=offset;
+   t.n_bytes=r.k?strata::kfd::ffn_quant::matrix_bytes(21,r.n,r.k):uint64_t(r.n)*4;
+   assert(t.n_bytes&&!(t.n_bytes%256));
+   offset+=t.n_bytes;target.emplace(t.name,std::move(t));
+ }
+ const auto c=plan_runtime_upload(target,true,[](const auto&){return true;});
+ const auto u=plan_runtime_upload(target,false,[](const auto&){return true;});
+ assert(c&&u&&c->copies.size()==1&&u->copies.size()==728&&c->bytes==u->bytes&&c->bytes==offset);
+ std::cout<<"[PASS] contiguous raw upload plan: 728 -> 1 copies, unchanged "<<offset<<" bytes (host fixture only)\n";
+ tensors.at("w2").n_bytes=UINT64_MAX;
+ assert(!plan_runtime_upload(tensors,true,[](const auto&){return true;}));
+}
 int main() {
+ test_runtime_upload_ranges();
+ test_hip_runtime_physical_map();
+ test_embedding_wire_routes();
+ test_native_wire_admission_and_cpu_reference();
  test_block32_gu_plan();
  test_extended_block32_native_projection();
  test_block32_direct_m1_selection();

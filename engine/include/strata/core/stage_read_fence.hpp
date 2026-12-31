@@ -35,7 +35,7 @@ struct StageReadEvents {
 
 template<class Status, class Query, class Complete, class Retire, class Create, class Record, class Sync>
 Status record_stage_read(StageReadEvents& bank,int device,void* stream,Status success,Status not_ready,Status invalid,
-                         Query&& query,Complete&& complete,Retire&& retire,Create&& create,Record&& record,Sync&& sync) {
+                         Query&& query,Complete&& complete,Retire&& retire,Create&& create,Record&& record,Sync&& sync,bool prefer_owner=false) {
     StageReadEvent* target=nullptr;
     // Reuse a completed event from the same runtime device, or query a
     // pending one exactly once. Never query/re-record a foreign-device
@@ -53,15 +53,27 @@ Status record_stage_read(StageReadEvents& bank,int device,void* stream,Status su
     }
     if(!target)
         for(auto& s:bank.slots) if(!s.event) { target=&s; break; }
+    if(!target && prefer_owner) {
+        // A completed foreign-device receipt is cheaper than waiting for
+        // an in-flight one, and same-owner pending receipts avoid device
+        // switch if every slot is live.
+        for(auto& s:bank.slots)if(!s.live){target=&s;break;}
+    }
     if(!target) {
         // Bounded memory under arbitrary concurrent callers. Only when all
         // receipts are occupied do we wait; do not serialize ordinary reads.
-        target=&bank.slots[bank.next++ % bank.slots.size()];
+        if(prefer_owner) for(size_t i=0;i<bank.slots.size();++i){
+            auto& s=bank.slots[(bank.next+i)%bank.slots.size()];
+            if(s.device==device){target=&s;bank.next+=static_cast<uint32_t>(i+1);break;}
+        }
+        if(!target)target=&bank.slots[bank.next++ % bank.slots.size()];
+    }
+    if(target->event) {
         if(target->device!=device) {
             const auto r=retire(*target);
             if(r!=success) return r;
             *target=StageReadEvent{};
-        } else {
+        } else if(target->live) {
             const auto r=complete(*target);
             if(r!=success) return r;
         }

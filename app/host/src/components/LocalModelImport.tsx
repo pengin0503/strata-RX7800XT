@@ -24,6 +24,7 @@ export function LocalModelImport({ open, directory, onClose, onChoose }: {
 }) {
     const [folder, setFolder] = useState<LocalModelFolder | null>(null), [path, setPath] = useState(''), [preview, setPreview] = useState<LocalModelPreview | null>(null);
     const [name, setName] = useState(''), [pending, setPending] = useState(false), [error, setError] = useState('');
+    const [query,setQuery]=useState('');
     const ime = useImeKeys();
     const mountedRef = useRef(true);
     const browseAbortRef = useRef<AbortController | null>(null);
@@ -49,7 +50,7 @@ export function LocalModelImport({ open, directory, onClose, onChoose }: {
         }
     }, [open, directory]);
 
-    async function browse(input: string) {
+    async function browse(input: string, offset=0, filter='') {
         browseAbortRef.current?.abort();
         const controller = new AbortController();
         browseAbortRef.current = controller;
@@ -57,9 +58,10 @@ export function LocalModelImport({ open, directory, onClose, onChoose }: {
         setPending(true);
         setError('');
         try {
-            const next = await api.get<LocalModelFolder>(`/api/local-models/browse?directory=${encodeURIComponent(input)}`, controller.signal);
+            const next = await api.get<LocalModelFolder>(`/api/local-models/browse?directory=${encodeURIComponent(input)}&offset=${offset}&query=${encodeURIComponent(filter)}`, controller.signal);
             if (!mountedRef.current || reqSeqRef.current !== seq) return;
             setFolder(next);
+            setQuery(filter);
             setPath(next.directory);
             setPreview(null);
         }
@@ -75,18 +77,19 @@ export function LocalModelImport({ open, directory, onClose, onChoose }: {
     }
     async function inspect(file: string) {
         browseAbortRef.current?.abort();
-        browseAbortRef.current = null;
+        const controller=new AbortController();
+        browseAbortRef.current=controller;
         const seq = ++reqSeqRef.current;
         setPending(true);
         setError('');
         try {
-            const next = await api.post<LocalModelPreview>('/api/local-models/inspect', { path: file });
+            const next = await api.post<LocalModelPreview>('/api/local-models/inspect', { path: file }, controller.signal);
             if (!mountedRef.current || reqSeqRef.current !== seq) return;
             setPreview(next);
             setName(next.variant.name);
         }
         catch (e) {
-            if (!mountedRef.current || reqSeqRef.current !== seq) return;
+            if (!mountedRef.current || reqSeqRef.current !== seq || controller.signal.aborted) return;
             setError(e instanceof Error ? e.message : String(e));
         }
         finally {
@@ -115,8 +118,7 @@ export function LocalModelImport({ open, directory, onClose, onChoose }: {
         }
     }
     const close = () => {
-        if (!pending)
-            onClose();
+        if (!pending) onClose();
     };
     const totalPreviewBytes = preview ? preview.variant.local!.files.reduce((n, f) => n + (Number.isFinite(f.bytes) && f.bytes >= 0 ? f.bytes : 0), 0) : 0;
     const rawContextLength = preview?.variant.local?.contextLength ?? 0;
@@ -141,7 +143,7 @@ export function LocalModelImport({ open, directory, onClose, onChoose }: {
             }}><input className="st-input" aria-label={tr("Model file or folder path")} placeholder={tr("Model file or folder path")} value={path} disabled={pending} onChange={e => setPath(e.target.value)} {...ime.events} onKeyDown={e => { if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') { if (e.key === 'Enter') e.preventDefault(); if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); } return; } }}/><Btn type="submit" disabled={pending || !path.trim()}>{tr("Go")}</Btn></form>
    <div className="local-model-browser__navigation"><div>{folder?.shortcuts.map(shortcut => <Btn key={shortcut.path} size="sm" icon="folder" disabled={pending} onClick={() => void browse(shortcut.path)}>{tr(shortcut.name)}</Btn>)}</div><Btn size="sm" disabled={pending || !folder?.parent} onClick={() => folder?.parent && void browse(folder.parent)}>{tr("Up a folder")}</Btn></div>
    <div className="local-model-browser__list" aria-label={tr("Local model files")} aria-busy={pending}>{pending ? <p className="small muted" role="status">{tr("Reading files\u2026")}</p> : folder?.entries.length ? folder.entries.map(entry => <button key={entry.path} className="local-model-file" aria-label={tr("{0} {1}", [entry.kind === 'folder' ? tr('Open folder') : tr('Choose file'), entry.name])} onClick={() => void (entry.kind === 'folder' ? browse(entry.path) : inspect(entry.path))}><Icon name={entry.kind === 'folder' ? 'folder' : 'model-file'} size={19}/><span title={entry.name}>{entry.name}</span>{entry.kind === 'folder' ? <Icon name="chevron" size={15}/> : <small>{fileSize(entry.bytes ?? 0)}</small>}</button>) : <div className="local-model-browser__empty"><Icon name="folder" size={26}/><strong>{tr("No model files here")}</strong><p className="small muted">{tr("Open another folder or enter a model\u2019s full path above.")}</p></div>}</div>
-   {folder?.truncated ? <p className="small muted">{tr("Showing the first 1,000 items. Enter a path to open a specific file.")}</p> : null}
+   {folder ? <div className="local-model-browser__navigation"><form onSubmit={e=>{e.preventDefault();void browse(folder.directory,0,query);}}><input className="st-input" aria-label={tr("Filter model files")} value={query} onChange={e=>setQuery(e.target.value)}/><Btn size="sm" type="submit" disabled={pending}>{tr("Search")}</Btn></form><div><Btn size="sm" disabled={pending||!((folder.offset??0)>0)} onClick={()=>void browse(folder.directory,Math.max(0,(folder.offset??0)-1000),folder.query??'')}>{tr("Previous")}</Btn><Btn size="sm" disabled={pending||folder.nextOffset==null} onClick={()=>void browse(folder.directory,folder.nextOffset??0,folder.query??'')}>{tr("Next")}</Btn></div></div> : null}
    <p className="xs muted">{tr("Only folders and .strata or .gguf files are shown. LoRA adapters and image projectors need separate support.")}</p>
   </div>}
   {error ? <ErrorNotice message={plainError} detail={plainError !== error ? error : undefined} next={tr("Choose a complete text model file (.strata or .gguf).")}/> : null}

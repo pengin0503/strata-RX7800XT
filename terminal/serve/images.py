@@ -256,7 +256,7 @@ def _png_chunk(t: bytes, d: bytes) -> bytes:
     return _U32_BE.pack(len(d)) + t + d + _U32_BE.pack(zlib.crc32(d, zlib.crc32(t)) & 0xFFFFFFFF)
 
 
-def _png_chunks(data: bytes) -> list[tuple[bytes, bytes]]:
+def _png_chunks(data: bytes, *, views=False) -> list[tuple[bytes, bytes | memoryview]]:
     """[(type, the whole chunk's bytes)] of a PNG; ValueError on anything malformed."""
     if data[:8] != PNG_SIG:
         raise ValueError("not a PNG")
@@ -270,7 +270,7 @@ def _png_chunks(data: bytes) -> list[tuple[bytes, bytes]]:
         t = data[i + 4:i + 8]
         if _U32_BE.unpack_from(mv, end - 4)[0] != zlib.crc32(mv[i + 4:end - 4]) & 0xFFFFFFFF:
             raise ValueError(f"bad CRC in {t!r}")
-        out.append((t, data[i:end]))
+        out.append((t, mv[i:end] if views else data[i:end]))
         i = end
         if t == b"IEND":
             break
@@ -293,21 +293,39 @@ def _rgba_pixels(data: bytes, w: int, h: int, cs):
                     return a
     except (ImportError, OSError, ValueError, TypeError, AttributeError):
         pass
-    raw = zlib.decompress(b"".join(c[8:-4] for t, c in cs if t == b"IDAT"))
     stride = w * 4
-    if len(raw) != h * (1 + stride):
+    expected = h * (1 + stride)
+    # Each IDAT is a view of the original file. Decode one bounded stream
+    # instead of copying the compressed chunks into another full buffer.
+    dec = zlib.decompressobj()
+    raw = bytearray()
+    for t,c in cs:
+        if t != b"IDAT":
+            continue
+        # Exact structural upper bound from IHDR, not a model/image size cap.
+        compressed = memoryview(c)[8:-4]
+        for start in range(0,len(compressed),65536):
+            pending=compressed[start:start+65536]
+            while pending:
+                raw.extend(dec.decompress(pending,min(1<<20,expected+1-len(raw))))
+                if len(raw)>expected or dec.unused_data:
+                    raise ValueError("IDAT size")
+                pending=dec.unconsumed_tail
+    if len(raw) != expected or not dec.eof:
         raise ValueError("IDAT size")
     rows = np.frombuffer(raw, np.uint8).reshape(h, 1 + stride)
-    out = np.zeros((h, stride), np.uint8)
-    prev = np.zeros(stride, np.int32)
+    out = np.empty((h, stride), np.uint8)
+    prev = np.zeros(stride, np.uint8)
     for y in range(h):
-        f, line = int(rows[y, 0]), rows[y, 1:].astype(np.int32)
+        f, line = int(rows[y,0]), rows[y,1:]
         if f == 0:
             cur = line
         elif f == 1:
-            cur = np.cumsum(line.reshape(w, 4), axis=0).reshape(-1) & 255
+            # PNG filters use byte modular arithmetic. Keep cumulative
+            # sums and Up rows in uint8, not int64/int32 temporaries.
+            cur = np.cumsum(line.reshape(w,4),axis=0,dtype=np.uint8).reshape(-1)
         elif f == 2:
-            cur = (line + prev) & 255
+            cur = np.add(line,prev,dtype=np.uint8)
         elif f in (3, 4):
             ln, pv = line.tolist(), prev.tolist()
             cl = [0] * stride
@@ -321,11 +339,11 @@ def _rgba_pixels(data: bytes, w: int, h: int, cs):
                     p = a + b - c
                     pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
                     cl[x] = (ln[x] + (a if pa <= pb and pa <= pc else (b if pb <= pc else c))) & 255
-            cur = np.array(cl, np.int32)
+            cur = np.array(cl,np.uint8)
         else:
             raise ValueError(f"PNG filter {f}")
         out[y] = cur
-        prev = cur
+        prev = out[y]
     return out.reshape(h, w, 4)
 
 
@@ -339,18 +357,27 @@ def flatten_png(data: bytes) -> bytes:
     [0, 1]), every chunk other than IHDR / IDAT copied byte for byte.  Any other PNG comes back unchanged.
     Raises on a malformed PNG (the caller then keeps the original)."""
     import numpy as np
-    cs = _png_chunks(data)
+    cs = _png_chunks(data,views=True)
     w, h, depth, ctype, comp, filt, inter = _IHDR_STRUCT.unpack_from(cs[0][1], 8)
     if ctype != 6 or depth != 8:
         return data                                  # RGB (or anything else): nothing to flatten
     if comp or filt or inter or w == 0 or h == 0:
         raise ValueError("unsupported PNG layout")
     rgba = _rgba_pixels(data, w, h, cs)
-    a = rgba[..., 3:4].astype(np.uint16)
-    rgb = ((rgba[..., :3].astype(np.uint16) * a + 255 * (255 - a) + 127) // 255).astype(np.uint8)
     raw_buf = np.empty((h, 1 + w * 3), np.uint8)
-    raw_buf[:, 0] = 0
-    raw_buf[:, 1:] = rgb.reshape(h, w * 3)
+    raw_buf[:,0] = 0
+    # Composite in bounded rows rather than holding full-image alpha,
+    # converted RGB and arithmetic intermediates at the same time. For
+    # integer alpha, round(x/255) == 255-round((65025-x)/255).
+    for y in range(0,h,64):
+        src=rgba[y:y+64]
+        dst=raw_buf[y:y+64,1:]
+        tile=np.subtract(255,src[...,:3],dtype=np.uint16)
+        np.multiply(tile,src[...,3:4],out=tile)
+        tile+=127
+        tile//=255
+        np.subtract(255,tile,out=tile)
+        dst[:]=tile.reshape(len(src),w*3)
     out, idat_done = [PNG_SIG], False
     for t, c in cs:
         if t == b"IHDR":

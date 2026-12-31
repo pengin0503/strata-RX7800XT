@@ -17,7 +17,8 @@ test('model picker, monitor and loaded-model errors use plain words and alert se
   assert.match(picker, /import \{ plainFailureText \} from '\.\.\/lib\/plain-errors'/);
   assert.equal((picker.match(/setError\(plainFailureText\(/g) ?? []).length, 3, 'all three catch paths');
   assert.doesNotMatch(picker, /setError\(e instanceof Error \? e\.message/);
-  assert.equal((picker.match(/className="small inline-error" role="alert"/g) ?? []).length, 3, 'both catch paths + dialog memory warning');
+  assert.equal((picker.match(/className="small inline-error" role="alert"/g) ?? []).length, 2, 'both catch paths remain errors');
+  assert.match(picker, /tooBig \? <p className="small inline-error" role="status"/, 'memory estimate is advisory, not a failed load');
 
   const monitor = read('NativeMonitor.tsx');
   assert.match(monitor, /className="inline-error" role="alert">\{tr\(plainFailureText\(i\.error\)\.message\)\}/);

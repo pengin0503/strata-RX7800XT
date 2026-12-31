@@ -674,7 +674,9 @@ bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts,
     if (base_ == nullptr) return false;
     thread_local std::vector<Fill> fills;
     fills.clear();
-    if (fills.capacity() < n) fills.reserve(n);
+    try {if (fills.capacity() < n) fills.reserve(n);}
+    catch(const std::bad_alloc&) {return ExpertSource::copy_blobs(layers,experts,dst,n);}
+    catch(const std::length_error&) {return ExpertSource::copy_blobs(layers,experts,dst,n);}
     uint64_t bytes = 0;
     for (size_t i = 0; i < n; ++i) {
         const int64_t l = layers[i], e = experts[i];
@@ -708,7 +710,11 @@ bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts,
     }
     if (fills.empty()) return true;
     const auto t0 = std::chrono::steady_clock::now();
-    if (!read_direct(fills.data(), fills.size()))
+    bool read_ok=false;
+    try {read_ok=read_direct(fills.data(),fills.size());}
+    catch(const std::bad_alloc&){}
+    catch(const std::length_error&){}
+    if (!read_ok)
         for (const Fill& f : fills)   // a failed batch: each blob on its own (copy_from_files falls back to the mapping)
             if (!copy_from_files(f.layer, f.e, f.dst)) return false;
     file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),

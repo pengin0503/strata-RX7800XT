@@ -1477,29 +1477,17 @@ class AsyncGgufTokenizerLoader {
   AsyncGgufTokenizerLoader& operator=(const AsyncGgufTokenizerLoader&) = delete;
 
   [[nodiscard]] bool start(const std::string& path, const TokenizerLimits& limits) {
-    if (worker_.joinable()) worker_.join();
-    tok_ = GlimmerBpeTokenizer{};
-    path_ = path;
-    limits_ = limits;
-    err_.clear();
-    loaded_ = false;
-    try {
-      worker_ = std::jthread([this]() {
-        try {
-          loaded_ = tok_.load_from_gguf_file(path_, limits_, &err_);
-        } catch (...) {
-          loaded_ = false;
-          err_ = "tokenizer load exception";
-        }
-      });
-    } catch (...) {
-      loaded_ = false;
-      err_ = "tokenizer thread start failed";
-      return false;
-    }
-    return true;
+    return start_impl(limits,[path](GlimmerBpeTokenizer& tok,const TokenizerLimits& lim,std::string& err) {
+      return tok.load_from_gguf_file(path,lim,&err);
+    });
   }
-
+  // The caller owns bytes and must keep the mapping live until join (also
+  // on early-exit teardown). Capturing a span does not copy model weights.
+  [[nodiscard]] bool start_bytes(std::span<const uint8_t> bytes,const TokenizerLimits& limits) {
+    return start_impl(limits,[bytes](GlimmerBpeTokenizer& tok,const TokenizerLimits& lim,std::string& err) {
+      return tok.load_from_gguf_bytes(bytes,lim,&err);
+    });
+  }
   [[nodiscard]] bool join(GlimmerBpeTokenizer& out, std::string* err = nullptr) {
     if (worker_.joinable()) worker_.join();
     if (err && !loaded_) *err = err_;
@@ -1510,9 +1498,20 @@ class AsyncGgufTokenizerLoader {
   [[nodiscard]] bool joinable() const noexcept { return worker_.joinable(); }
 
  private:
+  template<class Load>
+  [[nodiscard]] bool start_impl(const TokenizerLimits& limits,Load load) {
+    if(worker_.joinable())worker_.join();
+    tok_=GlimmerBpeTokenizer{};
+    err_.clear();loaded_=false;
+    try {
+      worker_=std::jthread([this,limits,load=std::move(load)] {
+        try {loaded_=load(tok_,limits,err_);}
+        catch (...) {loaded_=false;err_="tokenizer load exception";}
+      });
+    } catch (...) {err_="tokenizer thread start failed";return false;}
+    return true;
+  }
   GlimmerBpeTokenizer tok_;
-  TokenizerLimits limits_{};
-  std::string path_;
   std::string err_;
   bool loaded_{false};
   std::jthread worker_;

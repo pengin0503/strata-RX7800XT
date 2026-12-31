@@ -42,7 +42,7 @@ constexpr bool valid_slice(int t, int64_t row0, int64_t rows, int64_t cols,
     const auto row_bytes = cols / be * bb;
     if (row0 > limit / row_bytes - rows ||
         ld > limit / bytes_per_output / rows) return false;
-    if (e == Expansion::flat) return cols % 256 == 0 && ld == cols && rows <= INT_MAX / (cols / 256);
+    if (e == Expansion::flat) return cols % 256 == 0 && rows <= INT_MAX / (cols / 256);
     // Packed Q8 is the largest launch (4 lanes per group, 256 lanes per CTA).
     return cols / 32 <= INT_MAX && rows <= (int64_t(INT_MAX) * 64) / (cols / 32);
 }

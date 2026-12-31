@@ -220,7 +220,12 @@ class CoupledHybridPrefixCache {
     root_ = std::make_unique<RadixNode>();
   }
 
-  ~CoupledHybridPrefixCache() { clear(); }
+  ~CoupledHybridPrefixCache() {
+    // Borrowed release context belongs to the backend; it may already
+    // have been destroyed. Explicit clear/evict notifies while it lives.
+    release_snapshot_=nullptr;
+    clear();
+  }
   CoupledHybridPrefixCache(const CoupledHybridPrefixCache&) = delete;
   CoupledHybridPrefixCache& operator=(const CoupledHybridPrefixCache&) = delete;
   CoupledHybridPrefixCache(CoupledHybridPrefixCache&&) = delete;
@@ -232,8 +237,37 @@ class CoupledHybridPrefixCache {
   uint64_t gdp_snapshot_bytes() const { return gdp_snapshot_bytes_; }
   const PrefixCacheStats& stats() const { return stats_; }
 
+  // Backend-owned snapshot storage can retire exactly with metadata. The
+  // callback is nonthrowing, must not re-enter this cache, and its context
+  // must outlive explicit cache operations (destruction never invokes it).
+  using SnapshotReleaseFn=void(*)(void*,GdpSnapshotId) noexcept;
+  void set_snapshot_release_callback(void* context,SnapshotReleaseFn fn) noexcept {
+    release_context_=context;release_snapshot_=fn;
+  }
+
+  bool invalidate_snapshot(NodeId id,GdpSnapshotId snapshot) {
+    const auto it=node_by_id_.find(id);
+    if(it==node_by_id_.end())return false;
+    auto* node=it->second;
+    if(!node->has_gdp_snapshot||node->gdp_snapshot_id!=snapshot||node->ref_count!=0)return false;
+    gdp_tier_bytes(node->gdp_tier)-=node->gdp_state_bytes;
+    --stats_.live_gdp_snapshots;
+    if(release_snapshot_)release_snapshot_(release_context_,snapshot);
+    node->has_gdp_snapshot=false;
+    node->gdp_snapshot_id=kInvalidGdpSnapshotId;
+    node->gdp_state_bytes=0;
+    node->gdp_state_checksum=0;
+    return true;
+  }
+
+
+  // Legacy planner can materialize intermediate stride metadata. An
+  // executing backend with only the terminal state must set
+  // terminal_snapshot_only so imaginary intermediate states cannot hit.
   PrefixInsertResult insert_prefix(std::span<const TokenId> tokens,
-                                   uint64_t terminal_gdp_checksum = 0) {
+                                   uint64_t terminal_gdp_checksum = 0,
+                                   bool terminal_snapshot_only=false,
+                                   bool include_page_table=true) {
     PrefixInsertResult res{};
     auto reject = [&](const char* msg) {
       ++stats_.rejected_inserts;
@@ -270,6 +304,8 @@ class CoupledHybridPrefixCache {
     const bool need_gdp_on_existing_terminal = (new_pages == 0 && !curr->has_gdp_snapshot);
     if (need_gdp_on_existing_terminal) {
       new_gdp_snapshots = 1;
+    } else if (new_pages > 0 && terminal_snapshot_only) {
+      new_gdp_snapshots=1;
     } else if (new_pages > 0) {
       const uint32_t stride = cfg_.gdp_snapshot_stride_pages;
       new_gdp_snapshots = num_pages/stride - matched_pages/stride + (num_pages%stride != 0U);
@@ -278,7 +314,7 @@ class CoupledHybridPrefixCache {
     if (new_pages == 0 && !need_gdp_on_existing_terminal) {
       touch_path(curr);
       ++stats_.duplicate_inserts;
-      return build_insert_result(curr, num_pages, num_pages, 0, 0, true);
+      return build_insert_result(curr, num_pages, num_pages, 0, 0, true,include_page_table);
     }
 
     // Phase 2: Overflow-safe VRAM/RAM budget check.
@@ -352,7 +388,7 @@ class CoupledHybridPrefixCache {
       ++stats_.live_dsa_pages;
 
       const uint32_t depth = child->depth_pages;
-      if ((depth % cfg_.gdp_snapshot_stride_pages == 0U) || (depth == num_pages)) {
+      if (depth==num_pages || (!terminal_snapshot_only && depth%cfg_.gdp_snapshot_stride_pages==0U)) {
         attach_gdp_snapshot(child.get(), (depth == num_pages) ? terminal_gdp_checksum : 0ULL);
       }
 
@@ -367,10 +403,11 @@ class CoupledHybridPrefixCache {
     if (temp_pinned_anchor) unpin_node_internal(existing_path.back());
     if (is_evictable_leaf(curr)) add_to_evictable(curr);
 
-    return build_insert_result(curr, num_pages, matched_pages, new_pages, new_gdp_snapshots, false);
+    return build_insert_result(curr, num_pages, matched_pages, new_pages, new_gdp_snapshots, false,include_page_table);
   }
 
-  PrefixMatchResult match_prefix(std::span<const TokenId> tokens, bool pin = false) {
+  PrefixMatchResult match_prefix(std::span<const TokenId> tokens, bool pin = false,
+                                 bool include_page_table=true) {
     PrefixMatchResult res{};
     const size_t num_pages_sz =
         config_valid_ ? (tokens.size() / static_cast<size_t>(cfg_.page_size_tokens)) : 0;
@@ -384,7 +421,7 @@ class CoupledHybridPrefixCache {
     size_t best_coupled_pages = 0;
     std::vector<DsaPageId> dsa_pages;
     // Do not allocate for the entire request when only a short prefix exists.
-    dsa_pages.reserve(std::min<uint64_t>(num_pages_sz, stats_.live_dsa_pages));
+    if(include_page_table)dsa_pages.reserve(std::min<uint64_t>(num_pages_sz, stats_.live_dsa_pages));
 
     for (size_t p = 0; p < num_pages_sz; ++p) {
       const size_t off = p * static_cast<size_t>(cfg_.page_size_tokens);
@@ -392,10 +429,10 @@ class CoupledHybridPrefixCache {
           TokenChunkView(tokens.data() + off, static_cast<size_t>(cfg_.page_size_tokens)));
       if (it == curr->children.end()) break;
       curr = it->second.get();
-      dsa_pages.push_back(curr->dsa_page_id);
+      if(include_page_table)dsa_pages.push_back(curr->dsa_page_id);
       if (curr->has_gdp_snapshot) {
         best_coupled = curr;
-        best_coupled_pages = dsa_pages.size();
+        best_coupled_pages=curr->depth_pages;
       }
     }
 
@@ -404,7 +441,7 @@ class CoupledHybridPrefixCache {
       return res;
     }
 
-    dsa_pages.resize(best_coupled_pages);
+    if(include_page_table)dsa_pages.resize(best_coupled_pages);
     touch_path(best_coupled);
     if (pin) pin_node_internal(best_coupled);
 
@@ -421,8 +458,9 @@ class CoupledHybridPrefixCache {
     return res;
   }
 
-  std::pair<PrefixMatchResult, PrefixLease> acquire_prefix(std::span<const TokenId> tokens) {
-    PrefixMatchResult match = match_prefix(tokens, /*pin=*/true);
+  std::pair<PrefixMatchResult, PrefixLease> acquire_prefix(std::span<const TokenId> tokens,
+                                                            bool include_page_table=true) {
+    PrefixMatchResult match = match_prefix(tokens, /*pin=*/true,include_page_table);
     if (!match.hit) return {std::move(match), PrefixLease{}};
     const NodeId nid = match.matched_node_id;
     return {std::move(match), PrefixLease(this, nid)};
@@ -465,6 +503,7 @@ class CoupledHybridPrefixCache {
     if (victim->has_gdp_snapshot) {
       gdp_tier_bytes(victim->gdp_tier) -= victim->gdp_state_bytes;
       --stats_.live_gdp_snapshots;
+      if(release_snapshot_)release_snapshot_(release_context_,victim->gdp_snapshot_id);
     }
     ++stats_.evictions;
 
@@ -493,6 +532,7 @@ class CoupledHybridPrefixCache {
     while(node) {
       if(!node->children.empty()) {node=node->children.begin()->second.get();continue;}
       if(node==root_.get())break;
+      if(node->has_gdp_snapshot&&release_snapshot_)release_snapshot_(release_context_,node->gdp_snapshot_id);
       RadixNode* parent=node->parent;
       auto it=parent->children.find(*node->chunk_key);
       parent->children.erase(it);
@@ -609,7 +649,7 @@ class CoupledHybridPrefixCache {
   PrefixInsertResult build_insert_result(const RadixNode* leaf, uint32_t aligned_pages,
                                          uint32_t reused_pages, uint32_t inserted_new_pages,
                                          uint32_t attached_new_gdp_snapshots,
-                                         bool was_duplicate) const {
+                                         bool was_duplicate,bool include_page_table) const {
     PrefixInsertResult res{};
     res.ok = true;
     res.leaf_node_id = leaf->node_id;
@@ -619,7 +659,7 @@ class CoupledHybridPrefixCache {
     res.inserted_new_pages = inserted_new_pages;
     res.attached_new_gdp_snapshots = attached_new_gdp_snapshots;
     res.was_duplicate = was_duplicate;
-    res.dsa_kv_page_table = collect_dsa_pages(leaf);
+    if(include_page_table)res.dsa_kv_page_table = collect_dsa_pages(leaf);
     res.gdp_snapshot_id = leaf->gdp_snapshot_id;
     res.gdp_snapshot_tier = leaf->gdp_tier;
     return res;
@@ -752,6 +792,8 @@ class CoupledHybridPrefixCache {
   GdpSnapshotId next_gdp_snapshot_id_ = 1;
   uint64_t access_clock_ = 0;
   PrefixCacheStats stats_{};
+  void* release_context_=nullptr;
+  SnapshotReleaseFn release_snapshot_=nullptr;
 };
 
 // Prompt Stability Lint Helper: detects timestamps, dates, UUIDs, Unix epochs, and dynamic IDs.

@@ -57,6 +57,19 @@ class SwiftDecimal(unittest.TestCase):
                 self.assertEqual(tok.encode(text), want)
                 self.assertEqual(tok.encode_count(text), len(want))
 
+    def test_new_vocab_decimal_capability_without_model_identity(self):
+        tok=model(name="not-swift",architecture="other",leading=300)
+        self.assertIsNone(tok._swift_digits)
+        ref=model(name="not-swift",architecture="other",leading=300)
+        self.assertTrue(tok.enable_decimal_fast())
+        self.assertIsNone(tok._swift_digit_table)
+        text=("hello 1234567 / 東京 ٣１２ <|im_end|>\n"*10000)
+        self.assertGreater(len(text),262144)
+        self.assertEqual(tok.encode(text,True),ref.encode(text,True))
+        self.assertEqual(tok.encode_count(text,True),len(ref.encode(text,True)))
+        self.assertFalse(model(name="other",architecture="other",digit_special=True).enable_decimal_fast())
+        self.assertFalse(model(pre="qwen2",name="other").enable_decimal_fast())
+
     def test_current_swift_decimal_ids_use_byte_translation(self):
         tok, ref = model(), model(name="other")
         text = "9075" * 512

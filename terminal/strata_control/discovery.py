@@ -542,13 +542,21 @@ def parse_hf_resolve_url(url: str, environ=None) -> tuple[str, str, str] | None:
     """Parse a Hugging Face file resolve URL into ``(repo_id, revision, relpath)``, or None if not one.
     Accepts huggingface.co, hf.co, hf-mirror.com and any configured HF_ENDPOINT host; rejects path traversal."""
     import urllib.parse
-    parsed = urllib.parse.urlsplit(str(url or "").strip())
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+        host = (parsed.hostname or "").lower()
+        if parsed.username is not None or parsed.password is not None:
+            return None
+    except ValueError:
+        return None
     if parsed.scheme not in ("http", "https"):
         return None
-    host = (parsed.hostname or "").lower()
     env = os.environ if environ is None else environ
     ep = (env.get("HF_ENDPOINT") or "").strip()
-    ep_host = (urllib.parse.urlsplit(ep).hostname or "").lower() if ep else ""
+    try:
+        ep_host = (urllib.parse.urlsplit(ep).hostname or "").lower() if ep else ""
+    except ValueError:
+        ep_host = ""
     is_hf = (host == "huggingface.co" or host.endswith(".huggingface.co")
              or host == "hf.co" or host.endswith(".hf.co")
              or host == "hf-mirror.com" or host.endswith(".hf-mirror.com")
@@ -558,13 +566,25 @@ def parse_hf_resolve_url(url: str, environ=None) -> tuple[str, str, str] | None:
     parts = [p for p in parsed.path.split("/") if p]
     if len(parts) < 5 or parts[2] != "resolve":
         return None
-    org, repo, _resolve, rev = parts[0], parts[1], parts[2], urllib.parse.unquote(parts[3])
-    rel_parts = [urllib.parse.unquote(p) for p in parts[4:]]
-    if not org or not repo or not rev or not rel_parts:
+    try:
+        org, repo, rev = (urllib.parse.unquote(parts[i], errors="strict") for i in (0, 1, 3))
+        rel_parts = [urllib.parse.unquote(p, errors="strict") for p in parts[4:]]
+    except UnicodeError:
         return None
-    if any(seg in ("", ".", "..") or "/" in seg or "\\" in seg for seg in (org, repo, rev, *rel_parts)):
+    # A slash in an encoded revision (refs/pr/42, branch names) is a
+    # legitimate Hub revision, not a filesystem path. Only SHA revisions
+    # may be joined to snapshots below. Repository and file components must
+    # themselves be normal path segments.
+    def safe_segment(seg):
+        return (seg not in ("", ".", "..") and "/" not in seg and "\\" not in seg
+                and not any(ord(c) < 32 or ord(c) == 127 for c in seg)
+                and (os.name != "nt" or ":" not in seg))
+    if not all(safe_segment(seg) for seg in (org, repo, *rel_parts)):
+        return None
+    if not all(safe_segment(seg) for seg in rev.split("/")):
         return None
     return f"{org}/{repo}", rev, "/".join(rel_parts)
+
 
 
 def _is_commit_sha(rev: str) -> bool:
@@ -574,12 +594,22 @@ def _is_commit_sha(rev: str) -> bool:
 def _sha256_path(path: Path) -> str:
     import hashlib
     h = hashlib.sha256()
-    with path.open("rb") as f:
+    import stat
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "rb") as f:
+        before = os.fstat(f.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise OSError("Cache object is not a regular file")
         while True:
             chunk = f.read(1 << 20)
             if not chunk:
                 break
             h.update(chunk)
+        after = os.fstat(f.fileno())
+        current = path.stat()
+        stamp = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+        if stamp(before) != stamp(after) or stamp(before) != stamp(current):
+            raise OSError("Cache object changed while hashing")
     return h.hexdigest().lower()
 
 
@@ -593,45 +623,68 @@ def find_in_hf_cache(url: str, *, expected_size: int | None = None, expected_sha
         return None
     repo_id, rev, relpath = parsed
     want_sha = expected_sha256.strip().lower() if expected_sha256 else None
+    # An unpinned floating revision is never trusted without a hash; avoid
+    # scanning every (potentially thousands of) cached snapshot directories.
+    pinned = _is_commit_sha(rev)
+    if not want_sha and not pinned:
+        return None
+    if want_sha and (len(want_sha) != 64 or any(c not in "0123456789abcdef" for c in want_sha)):
+        return None
+    if expected_size is not None and expected_size < 0:
+        return None
     rel_parts = relpath.split("/")
     repo_dir_name = "models--" + repo_id.replace("/", "--")
+    hashed: dict[tuple, str] = {}
+    import stat
+    def identity(s):
+        return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+    def verify(cand):
+        try:
+            before = cand.stat()
+            if not stat.S_ISREG(before.st_mode) or (expected_size is not None and before.st_size != expected_size):
+                return False
+            if not want_sha:
+                return before.st_size > 0 or expected_size == 0
+            stamp = identity(before)
+            got = hashed.get(stamp)
+            if got is None:
+                got = str((hash_fn(cand, before.st_size) if hash_fn is not None else _sha256_path(cand)) or "").strip().lower()
+            # Hash each shared blob only once per search. A changed/repointed
+            # candidate cannot inherit the previous inode's receipt.
+            if identity(cand.stat()) != stamp:
+                return False
+            hashed[stamp] = got
+            return got == want_sha
+        except OSError:
+            return False
     for root in hf_cache_roots(environ=environ):
         snaps_dir = root / repo_dir_name / "snapshots"
-        if not snaps_dir.is_dir():
+        # Pinned revision wins and usually succeeds without directory walk.
+        exact = snaps_dir / rev.lower() if pinned else None
+        if exact is not None:
+            cand = exact.joinpath(*rel_parts)
+            if verify(cand):
+                return cand
+        if not want_sha:
             continue
-        snaps: list[Path] = []
-        exact = snaps_dir / rev
-        if exact.is_dir():
-            snaps.append(exact)
+        others = []
         try:
-            others = [p for p in snaps_dir.iterdir() if p.is_dir() and p != exact]
-            others.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-            snaps.extend(others)
-        except OSError:
-            pass
-        for snap in snaps:
-            cand = snap.joinpath(*rel_parts)
-            try:
-                if not cand.is_file():
-                    continue
-                size = cand.stat().st_size
-            except OSError:
-                continue
-            if want_sha:
-                if expected_size is not None and size != expected_size:
+            for p in snaps_dir.iterdir():
+                if p == exact:
                     continue
                 try:
-                    got = (hash_fn(cand, size) if hash_fn is not None else _sha256_path(cand))
+                    st = p.stat()
+                    if stat.S_ISDIR(st.st_mode):
+                        others.append((st.st_mtime_ns, p))
                 except OSError:
                     continue
-                if str(got or "").strip().lower() == want_sha:
-                    return cand
-            elif snap.name == rev and _is_commit_sha(rev):
-                if expected_size is not None:
-                    if size == expected_size:
-                        return cand
-                elif size > 0:
-                    return cand
+        except OSError:
+            continue
+        for _, snap in sorted(others, key=lambda item: (-item[0], str(item[1]))):
+            cand = snap.joinpath(*rel_parts)
+            if verify(cand):
+                return cand
+
     return None
 
 

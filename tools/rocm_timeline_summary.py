@@ -3,6 +3,7 @@
 import argparse
 import csv
 import hashlib
+import heapq
 import io
 import os
 import json
@@ -13,7 +14,7 @@ COLUMNS = ('Agent_Id', 'Kernel_Name', 'Start_Timestamp', 'End_Timestamp')
 RESOURCES = ('VGPR_Count', 'LDS_Block_Size', 'Scratch_Size')
 
 
-def summarize(stream, agent, start, end, *, resources=False):
+def summarize(stream, agent, start, end, *, resources=False, ordered_start=False):
     if type(start) is not int or type(end) is not int or not 0 <= start < end:
         raise ValueError('invalid observation window')
     if not isinstance(agent, str) or not agent.strip():
@@ -35,6 +36,33 @@ def summarize(stream, agent, start, end, *, resources=False):
     kernel_ids, stats = {}, []
     header_len = len(header)
 
+    # For chronological exports retain only currently running interval ends.
+    # The general unordered path below keeps endpoint deltas and sorts them.
+    # Validate start order rather than guessing it from a sample.
+    pending = []
+    last_start = -1
+    active_id_sum = count = busy = overlap = 0
+    previous = start
+
+    def advance(timestamp):
+        nonlocal previous,busy,overlap
+        elapsed = timestamp - previous
+        if count:
+            busy += elapsed
+            if count > 1:
+                overlap += elapsed
+            else:
+                stats[active_id_sum]['exclusive_ns'] += elapsed
+        previous = timestamp
+
+    def expire(through):
+        nonlocal count,active_id_sum
+        while pending and pending[0][0] <= through:
+            stop,index = heapq.heappop(pending)
+            advance(stop)
+            count -= 1
+            active_id_sum -= index
+
     for row in reader:
         if not row:
             continue
@@ -50,6 +78,10 @@ def summarize(stream, agent, start, end, *, resources=False):
         a, b = int(start_raw), int(end_raw)
         if a >= b:
             raise ValueError('invalid kernel interval')
+        if ordered_start:
+            if a < last_start:
+                raise ValueError('dispatch CSV is not in start timestamp order; retry without --ordered-start')
+            last_start = a
         if a < start:
             a = start
         if b > end:
@@ -61,16 +93,23 @@ def summarize(stream, agent, start, end, *, resources=False):
             index = len(stats)
             kernel_ids[name] = index
             stats.append({'calls': 0, 'summed_ns': 0, 'exclusive_ns': 0})
-        prev_a = events_get(a)
-        if prev_a is None:
-            events[a] = (1, index)
+        if ordered_start:
+            expire(a)
+            advance(a)
+            heapq.heappush(pending, (b,index))
+            count += 1
+            active_id_sum += index
         else:
-            events[a] = (prev_a[0] + 1, prev_a[1] + index)
-        prev_b = events_get(b)
-        if prev_b is None:
-            events[b] = (-1, -index)
-        else:
-            events[b] = (prev_b[0] - 1, prev_b[1] - index)
+            prev_a = events_get(a)
+            if prev_a is None:
+                events[a] = (1, index)
+            else:
+                events[a] = (prev_a[0] + 1, prev_a[1] + index)
+            prev_b = events_get(b)
+            if prev_b is None:
+                events[b] = (-1, -index)
+            else:
+                events[b] = (prev_b[0] - 1, prev_b[1] - index)
         entry = stats[index]
         entry['calls'] += 1
         entry['summed_ns'] += b - a
@@ -81,22 +120,16 @@ def summarize(stream, agent, start, end, *, resources=False):
                 if not value.isdecimal():
                     raise ValueError('invalid resource field ' + field)
                 peaks[field] = max(peaks.get(field, 0), int(value))
-    if not events:
+    if not stats:
         raise ValueError('no kernel intervals on selected agent within window')
-    active_id_sum = count = busy = overlap = 0
-    previous = start
-    for timestamp in sorted(events):
-        elapsed = timestamp - previous
-        if count:
-            busy += elapsed
-        if count > 1:
-            overlap += elapsed
-        elif count == 1:
-            stats[active_id_sum]['exclusive_ns'] += elapsed
-        count_delta, id_delta = events[timestamp]
-        count += count_delta
-        active_id_sum += id_delta
-        previous = timestamp
+    if ordered_start:
+        expire(end)
+    else:
+        for timestamp in sorted(events):
+            advance(timestamp)
+            count_delta, id_delta = events[timestamp]
+            count += count_delta
+            active_id_sum += id_delta
     return dict(agent=agent, start_ns=start, end_ns=end, window_ns=end-start,
                 kernel_busy_ns=busy, kernel_overlap_ns=overlap, uncovered_ns=end-start-busy,
                 summed_kernel_ns=sum(k['summed_ns'] for k in stats),
@@ -119,7 +152,7 @@ class _HashingRawStream(io.RawIOBase):
         return n
 
 
-def summarize_file(path, agent, start, end, *, resources=False):
+def summarize_file(path, agent, start, end, *, resources=False, ordered_start=False):
     """Hash the exact CSV bytes consumed, without loading the whole file."""
     digest = hashlib.sha256()
     with Path(path).open('rb', buffering=0) as raw_stream:
@@ -127,7 +160,7 @@ def summarize_file(path, agent, start, end, *, resources=False):
         buffered = io.BufferedReader(_HashingRawStream(raw_stream, digest), buffer_size=262144)
         text_stream = io.TextIOWrapper(buffered, encoding='utf-8-sig', newline='')
         try:
-            result = summarize(text_stream, agent, start, end, resources=resources)
+            result = summarize(text_stream, agent, start, end, resources=resources, ordered_start=ordered_start)
         finally:
             text_stream.detach()
             buffered.detach()
@@ -146,9 +179,11 @@ def main(argv=None):
     parser.add_argument('--end-ns', type=int, required=True)
     parser.add_argument('--resources', action='store_true',
                         help='Include per-kernel maxima for VGPR count, LDS bytes and scratch bytes')
+    parser.add_argument('--ordered-start', action='store_true',
+                        help='Stream chronological CSV with memory proportional to live dispatches; validate start order')
     args = parser.parse_args(argv)
     try:
-        result = summarize_file(args.csv, args.agent, args.start_ns, args.end_ns, resources=args.resources)
+        result = summarize_file(args.csv, args.agent, args.start_ns, args.end_ns, resources=args.resources, ordered_start=args.ordered_start)
         print(json.dumps(result, indent=2))
         return 0
     except (OSError, ValueError, TypeError, KeyError, csv.Error) as exc:

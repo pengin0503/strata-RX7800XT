@@ -10,13 +10,15 @@ using strata::core::PinnedRing;
 using namespace ring_mock;
 
 namespace {
-void option(bool on) {
+void option(bool on, bool best=false) {
 #ifdef _WIN32
     _putenv_s("STRATA_PINNED_RING_READY_SLOT", on ? "1" : "0");
     _putenv_s("STRATA_TEST_PAGEABLE", "0");
+    _putenv_s("STRATA_PINNED_RING_BEST_FIT",best?"1":"0");
 #else
     setenv("STRATA_PINNED_RING_READY_SLOT", on ? "1" : "0", 1);
     setenv("STRATA_TEST_PAGEABLE", "0", 1);
+    setenv("STRATA_PINNED_RING_BEST_FIT",best?"1":"0",1);
 #endif
 }
 void failed_event_wait() {
@@ -128,6 +130,49 @@ void capacity_case(bool enabled) {
     ring.release();
     CHECK(dst == 2 && live.empty());
 }
+void borrowed_slot_validation() {
+    option(false);
+    Stream stream;
+    PinnedRing ring;
+    unsigned char dst=0, external=5;
+    auto* p=static_cast<unsigned char*>(ring.acquire(1));CHECK(p);*p=13;
+    CHECK(!ring.acquire(1));
+    CHECK(!ring.reserve(128*1024));
+    CHECK(ring.h2d(&dst,&external,1,&stream)==cudaErrorInvalidValue);
+    CHECK(ring.d2h_sync(&dst,&external,1,&stream)==cudaErrorInvalidValue);
+    CHECK(ring.submit(&dst,&external,1,&stream)==cudaErrorInvalidValue);
+    CHECK(ring.submit(&dst,p,64*1024+1,&stream)==cudaErrorInvalidValue);
+    CHECK(stream.queue.empty());
+    current=1;
+    CHECK(ring.submit(&dst,p,1,&stream)==cudaErrorInvalidValue);
+    current=0;
+    CHECK(ring.submit(&dst,p,1,&stream)==cudaSuccess);
+    ring.release();
+    CHECK(dst==13 && live.empty());
+}
+void best_fit_case(bool enabled){
+    option(false,enabled);
+    PinnedRing ring;
+    std::array<Stream,6> streams{};
+    std::array<unsigned char,6> dst{};
+    // Fill every slot, only slot zero owns a large allocation.
+    for(int i=0;i<4;++i){
+        unsigned char* p=static_cast<unsigned char*>(ring.acquire(i?1:128*1024));
+        CHECK(p);*p=static_cast<unsigned char>(i+1);
+        CHECK(ring.submit(&dst[i],p,1,&streams[i])==cudaSuccess);
+    }
+    for(int i=0;i<4;++i)finish(streams[i],streams[i].submitted);
+    const int before=allocations;
+    unsigned char small=5;
+    CHECK(ring.h2d(&dst[4],&small,1,&streams[4])==cudaSuccess);
+    unsigned char* p=static_cast<unsigned char*>(ring.acquire(128*1024));
+    CHECK(p);*p=6;
+    CHECK(ring.submit(&dst[5],p,1,&streams[5])==cudaSuccess);
+    CHECK(allocations-before==(enabled?0:1));
+    ring.release();
+    CHECK((dst==std::array<unsigned char,6>{1,2,3,4,5,6}) && live.empty());
+}
+
 }
 int main() {
     failed_event_wait();
@@ -139,5 +184,8 @@ int main() {
     CHECK(ready_case(true) == 0);
     capacity_case(false);
     capacity_case(true);
+    borrowed_slot_validation();
+    best_fit_case(false);
+    best_fit_case(true);
     std::puts("pinned ring: deferred DMA failure safety, owner release, ready-slot reuse passed");
 }

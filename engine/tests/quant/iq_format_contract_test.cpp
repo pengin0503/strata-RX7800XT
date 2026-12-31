@@ -25,6 +25,14 @@ int main() {
         check(row_bytes(t,-ref->blck)==0 && row_bytes(t,0)==0);
         if(ref->blck>1) check(row_bytes(t,ref->blck+1)==0);
         check(f.embed && ((!f.gu && !f.down) || f.dequant));
+        check(embed_rows_grid(t, row_bytes(t,256), 65536, 256));
+        check(embed_rows_grid(t, row_bytes(t,256), 1048576, 256));
+        check(!embed_rows_grid(t, row_bytes(t,256)-1, 65536, 256));
+        check(!embed_rows_grid(t, row_bytes(t,256), INT64_MAX, 256));
+        check(rows16_grid(t,1,3,256,259)==(f.dequant && strata::kernels::dense_formats::get(t).expansion == strata::kernels::dense_formats::Expansion::flat));
+        check(!rows16_grid(t,1,3,256,255));
+        check(!rows16_grid(t,INT64_MAX,3,256,259));
+        check(!rows16_grid(t,0,INT64_MAX,256,259));
         for(int d=0;d<150;++d) {
             auto df=roles(d);
             for(auto ff : {512,640}) {

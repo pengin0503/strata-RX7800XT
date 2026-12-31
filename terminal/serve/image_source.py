@@ -72,6 +72,7 @@ _PATH_SEP_RE = re.compile(r"[\\/]")
 _WIN_BAD_CHAR_RE = re.compile(r'[:*?"<>|\x00-\x1f]')
 _FILE_HOST_RE = re.compile(r"[A-Za-z]:|localhost", re.IGNORECASE)
 _WS = {ord(c): None for c in " \t\r\n\f\v"}
+_B64_WS = " \t\r\n\f\v"
 
 _V4_NOT_PUBLIC = tuple(ipaddress.ip_network(n) for n in (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
@@ -341,7 +342,8 @@ def _read_data(source: str, kind: Kind = IMAGE) -> bytes:
         raise ValueError("a data: URL needs a comma before its payload")
     if ";base64" not in head.lower():
         raise ValueError("a data: URL must be base64")
-    payload = payload.translate(_WS)
+    if any(c in payload for c in _B64_WS):
+        payload = payload.translate(_WS)
     if not payload:
         raise ValueError("a data: URL's payload is empty")
     limit = kind.max_bytes
@@ -566,10 +568,12 @@ class _WatchedHTTPS(_Watched, urllib.request.HTTPSHandler):
 
 def _read_response(r: Any, limit: int) -> bytes:
     read_chunk = getattr(r, "read1", r.read)
+    if isinstance(getattr(r,"length",None),int) and r.length>limit:
+        raise OverflowError
     parts: list[bytes] = []
     total = 0
     while True:
-        piece = read_chunk(_READ_CHUNK_BYTES)
+        piece = read_chunk(min(_READ_CHUNK_BYTES,limit+1-total))
         if not piece:
             if getattr(r, "length", None):
                 raise http.client.IncompleteRead(b"", r.length)

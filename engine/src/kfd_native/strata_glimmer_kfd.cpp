@@ -66,29 +66,6 @@ using namespace strata::kfd;
 using namespace strata::glimmer;
 
 // Exact COv5 kernarg structs verified against glimmer_e2e_gfx1101.hsaco & glimmer_dflash2_gfx1101.hsaco
-struct alignas(8) EmbdIq3sBatchedArgs {
-    uint64_t d_tok_embd;
-    uint64_t d_tokens;
-    int32_t  single_tok;
-    int32_t  pad0;
-    uint64_t d_out_f32;
-    int32_t  M;
-    int32_t  H;
-    int32_t  apply_embd_norm;
-    float    eps;
-};
-static_assert(sizeof(EmbdIq3sBatchedArgs) == 48);
-
-struct alignas(8) EmbdQ4kBatchedArgs {
-    uint64_t d_tok_embd;
-    uint64_t d_tokens;
-    uint64_t d_out_f32;
-    int32_t  H;
-    int32_t  apply_embd_norm;
-    float    eps;
-};
-static_assert(sizeof(EmbdQ4kBatchedArgs) == 40);
-
 struct alignas(8) RmsNormArgs {
     uint64_t d_in;
     uint64_t d_w;
@@ -978,16 +955,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Default-OFF load-time overlap: parse the tokenizer from its GGUF file on
+    // One mapped inode supplies both tokenizer and weight directory. Declare
+    // owners before the worker so all failure exits join before unmapping.
+    std::string err;
+    loader::MappedGgufFile mapped;
+    loader::GlimmerModelWeightMap wmap;
+    if(!mapped.open(model_path,true,&err)){
+        std::cerr<<"[FAIL] MappedGgufFile::open: "<<err<<"\n";return 1;
+    }
+    // Default-OFF load-time overlap: parse the tokenizer from mapped GGUF bytes on
     // a worker thread while the KFD driver, HSACO images and target weights
     // load. Only multi-request runs without --fit-batch-kv can defer tokenizer
     // use past the weight upload; other modes join immediately after weights.
     tokenizer::AsyncGgufTokenizerLoader async_tokenizer;
     bool async_tokenizer_pending = false;
-    if (tokenizer::overlap_tokenizer_load_enabled(std::getenv("STRATA_KFD_OVERLAP_TOKENIZER")) &&
-        !enable_gguf_mmap_parse) {
+    if (tokenizer::overlap_tokenizer_load_enabled(std::getenv("STRATA_KFD_OVERLAP_TOKENIZER"))) {
         tokenizer::TokenizerLimits tlim{};
-        async_tokenizer_pending = async_tokenizer.start(model_path, tlim);
+        async_tokenizer_pending = async_tokenizer.start_bytes(mapped.bytes(), tlim);
         if (async_tokenizer_pending) {
             std::cout << "[KFD] Tokenizer load overlapped with startup\n";
         }
@@ -1077,8 +1061,6 @@ int main(int argc, char** argv) {
         static_cast<bool>(reg.load_file(drv,hsaco_dir+"/glimmer_block32_gu_gfx1101.gfx1101.hsaco"));
 
     // Resolve all required production Glimmer kernels (all verified 0-scratch & Wave32)
-    const auto* k_embd_iq3s  = reg.find("24embd_iq3s_batched_kernel");
-    const auto* k_embd_q4k   = reg.find("23embd_q4k_batched_kernel");
     const auto* k_rmsnorm    = reg.find("14rmsnorm_kernelEPKfS4_Pfif.kd");
     const auto* k_f32_to_f16 = reg.find("17f32_to_f16_kernelEPKfPti.kd");
     const auto* k_post_f16   = reg.find("34post_norm_res_next_norm_f16_kernel");
@@ -1371,7 +1353,7 @@ int main(int argc, char** argv) {
     const auto* k_hs_dedup   = reg.find("lm_head_3bit_dedup_hot_kernel.kd");
     const auto* k_hs_refine  = reg.find("gemm_wmma_q6k_lmhead_refine_argmax_kernel.kd");
 
-    if (!k_embd_iq3s || !k_rmsnorm || !k_f32_to_f16 || !k_post_f16 || !k_qknorm || !k_gqa16 || !k_gqa_fused || !k_gqa_vec4 ||
+    if (!k_rmsnorm || !k_f32_to_f16 || !k_post_f16 || !k_qknorm || !k_gqa16 || !k_gqa_fused || !k_gqa_vec4 ||
         !k_rep_iq3xxs || !k_rep_q4k || !k_rep_iq3s || !k_rep_q5k || !k_rep_q6k ||
         !k_post_f16_sk1 || !k_post_f16_sk2 || !k_post_f16_sk4 ||
         !k_post_f16_i8 || !k_quant_i8 || !k_gemv_xxs_single || !k_gemv_xxs_p_single || !k_gemv_iq3s_single ||
@@ -1395,13 +1377,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 3. Memory-map GGUF & load tokenizer (pure C++, 0 HIP)
-    std::string err;
-    loader::MappedGgufFile mapped;
-    if (!mapped.open(model_path, true, &err)) {
-        std::cerr << "[FAIL] MappedGgufFile::open: " << err << "\n";
-        return 1;
-    }
+    // 3. Inspect the existing mapped GGUF & load tokenizer (pure C++, 0 HIP)
     std::jthread df2_prefetch_thread;
     if (loader::gguf_prefetch_enabled(std::getenv("STRATA_KFD_GGUF_PREFETCH"))) {
         const bool prefetched = mapped.prefetch_willneed();
@@ -1420,7 +1396,6 @@ int main(int argc, char** argv) {
             }
         }
     }
-    loader::GlimmerModelWeightMap wmap;
     if (!wmap.load_from_mapped(std::move(mapped), loader::ArtifactKind::kTargetModel, err,
                                enable_gguf_mmap_parse)) {
         std::cerr << "[FAIL] load_from_mapped: " << err << "\n";
@@ -1432,9 +1407,7 @@ int main(int argc, char** argv) {
     if (!async_tokenizer_pending) {
         tokenizer::TokenizerLimits tlim{};
         std::string tok_err;
-        const bool tok_loaded = enable_gguf_mmap_parse
-            ? tok.load_from_gguf_bytes(wmap.file.bytes(), tlim, &tok_err)
-            : tok.load_from_gguf_file(model_path, tlim, &tok_err);
+        const bool tok_loaded = tok.load_from_gguf_bytes(wmap.file.bytes(),tlim,&tok_err);
         if (!tok_loaded) {
             std::cerr << "[FAIL] tokenizer load: " << tok_err << "\n";
             return 1;
@@ -1571,9 +1544,12 @@ int main(int argc, char** argv) {
         return 1;
     }
     const uint32_t tok_embd_qt = static_cast<uint32_t>(embd_tv->ggml_type);
-    if (tok_embd_qt != 21u && (tok_embd_qt != 12u || !k_embd_q4k)) {
-        std::cerr << "[FAIL] Unsupported token_embd.weight ggml_type=" << tok_embd_qt
-                  << " (supported: IQ3_S=21, Q4_K=12)\n";
+    const auto embedding=native_embedding_format(tok_embd_qt,H);
+    const auto* k_embd=embedding ? reg.find_in_module(kNativeQ8.dependency_hsaco,embedding->symbol,true) : nullptr;
+    if (!embedding || !native_embedding_kernel_compatible(*embedding,k_embd) ||
+        embedding->row_bytes*static_cast<uint64_t>(V)!=embd_tv->byte_size) {
+        std::cerr<<"[FAIL] Missing compatible native embedding kernel or raw row layout for wire type "
+                 <<tok_embd_qt<<"\n";
         return 1;
     }
     const auto* t_out_w = wmap.find("output.weight");
@@ -2697,6 +2673,7 @@ int main(int argc, char** argv) {
         std::cout << "[KFD DIRECT VRAM] host-mapped upload bytes=" << direct_load_bytes
                   << " (token_embd + target slabs + head + drafter)\n";
     }
+    if (!finish_async_tokenizer()) return 1;
     if (enable_gguf_drop_cache) {
         const bool dropped = wmap.file.drop_page_cache();
         wmap.file.close();
@@ -2708,7 +2685,6 @@ int main(int argc, char** argv) {
               << " packets=" << sdma_snap.copy_packets
               << " stalls=" << sdma_snap.ring_stalls
               << " peak_staging=" << (sdma_snap.peak_staging_bytes >> 20) << " MiB\n";
-    if (!finish_async_tokenizer()) return 1;
 
     // Neither target nor draft weight repacking uses the target KV addresses.
     // Allocate both caches after releasing kRepackBytes, before any attention
@@ -2804,11 +2780,11 @@ int main(int argc, char** argv) {
                   << " d_q=0x" << d_q_va << " d_part_idx_end=0x" << (d_part_idx->gpu_va + d_part_idx->size)
                   << " lv0.w_q=0x" << lv.w_q << std::dec << " qt_q=" << lv.qt_q << "\n";
         slot->token_id = 200000; slot->pos = 0;
-        if (tok_embd_qt == 12u) {
-            if (!run_one("embd_q4k", *k_embd_q4k, 1, 1, 1, 256, 1, 1, EmbdQ4kBatchedArgs{tok_embd_buf->gpu_va, state_va, d_x->gpu_va, H, 1, eps_pre})) return 1;
-        } else {
-            if (!run_one("embd_iq3s", *k_embd_iq3s, 1, 1, 1, 256, 1, 1, EmbdIq3sBatchedArgs{tok_embd_buf->gpu_va, state_va, 0, 0, d_x->gpu_va, 1, H, 1, eps_pre})) return 1;
-        }
+        if (!with_native_embedding_args(*embedding,tok_embd_buf->gpu_va,state_va,d_x->gpu_va,
+                 1,H,true,eps_pre,[&](const auto& args) {
+                    return run_one(tok_embd_qt==12u?"embd_q4k":tok_embd_qt==21u?"embd_iq3s":"embd_rows",
+                                   *k_embd,1,1,1,256,1,1,args);
+                 })) return 1;
         if (!run_one("rmsnorm0", *k_rmsnorm, 1, 1, 1, 256, 1, 1, RmsNormArgs{d_x->gpu_va, 0ull, d_x->gpu_va, H, eps_pre})) return 1;
         if (!run_one("rmsnorm_an", *k_rmsnorm, 1, 1, 1, 256, 1, 1, RmsNormArgs{d_x->gpu_va, lv.attn_norm, d_norm->gpu_va, H, eps_pre})) return 1;
         if (!run_one("f32_to_f16", *k_f32_to_f16, ((H+1)/2+255)/256, 1, 1, 256, 1, 1, F32ToF16Args{d_norm->gpu_va, d_xf16->gpu_va, H})) return 1;
@@ -3219,16 +3195,12 @@ int main(int argc, char** argv) {
 
         // Step-entry GLK/GLV invalidate so GPU sees fresh host writes in GttControlSlot
         ib.emit_intra_chain_barrier();
-        // Fused GPU IQ3_S/Q4_K token_embd lookup + weightless post-embedding RMSNorm (0 CPU copy!)
-        if (tok_embd_qt == 12u) {
-            if (!HsacoRegistry::emit_kernel(
-                ib, arena, drv, *k_embd_q4k, rows, 1u, 1u, 256u, 1u, 1u,
-                EmbdQ4kBatchedArgs{tok_embd_buf->gpu_va, toks_va, d_x->gpu_va, H, 1, eps_pre})) return 1;
-        } else {
-            if (!HsacoRegistry::emit_kernel(
-                ib, arena, drv, *k_embd_iq3s, rows, 1u, 1u, 256u, 1u, 1u,
-                EmbdIq3sBatchedArgs{tok_embd_buf->gpu_va, toks_va, 0, 0, d_x->gpu_va, m, H, 1, eps_pre})) return 1;
-        }
+        // Fused GPU raw token_embd lookup + weightless post-embedding RMSNorm (0 CPU copy!)
+        if (!with_native_embedding_args(*embedding,tok_embd_buf->gpu_va,toks_va,d_x->gpu_va,
+                 m,H,true,eps_pre,[&](const auto& args) {
+                     return static_cast<bool>(HsacoRegistry::emit_kernel(
+                         ib,arena,drv,*k_embd,rows,1u,1u,256u,1u,1u,args));
+                 })) { std::cerr<<"[FAIL] KFD embedding dispatch failed\n"; return 1; }
         ++dispatches;
         ib.emit_intra_chain_barrier();
         // Entry consumers determine representation liveness, not a model-wide
@@ -3702,15 +3674,11 @@ int main(int argc, char** argv) {
         ib.emit_intra_chain_barrier();
         const uint32_t pf_t0_all = pf_mark();
         if (do_pf_prof) pf_prof_t_start = pf_t0_all;
-        if (tok_embd_qt == 12u) {
-            if (!HsacoRegistry::emit_kernel(
-                ib, arena, drv, *k_embd_q4k, rows, 1u, 1u, 256u, 1u, 1u,
-                EmbdQ4kBatchedArgs{tok_embd_buf->gpu_va, pf64_bt_va, d_x->gpu_va, H, 1, eps_pre})) return 1;
-        } else {
-            if (!HsacoRegistry::emit_kernel(
-                ib, arena, drv, *k_embd_iq3s, rows, 1u, 1u, 256u, 1u, 1u,
-                EmbdIq3sBatchedArgs{tok_embd_buf->gpu_va, pf64_bt_va, 0, 0, d_x->gpu_va, m, H, 1, eps_pre})) return 1;
-        }
+        if (!with_native_embedding_args(*embedding,tok_embd_buf->gpu_va,pf64_bt_va,d_x->gpu_va,
+                 m,H,true,eps_pre,[&](const auto& args) {
+                     return static_cast<bool>(HsacoRegistry::emit_kernel(
+                         ib,arena,drv,*k_embd,rows,1u,1u,256u,1u,1u,args));
+                 })) { std::cerr<<"[FAIL] KFD embedding dispatch failed\n"; return 1; }
         ++dispatches;
         ib.emit_intra_chain_barrier();
         if (!HsacoRegistry::emit_kernel(
@@ -4210,15 +4178,11 @@ int main(int argc, char** argv) {
     // Pre-tap StaticIB: embed M=16 + weightless norm + layer 0 norm (f16+i8) + layers 0..48 + tap[4] at entry of layer 49
     ib_pre.emit_intra_chain_barrier();
     const uint32_t prof_t_start = prof_mark(ib_pre);
-    if (tok_embd_qt == 12u) {
-        if (!HsacoRegistry::emit_kernel(
-            ib_pre, arena, drv, *k_embd_q4k, verify_mu, 1u, 1u, 256u, 1u, 1u,
-            EmbdQ4kBatchedArgs{tok_embd_buf->gpu_va, verify_btoks_va, d_x->gpu_va, H, 1, eps_pre})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
-    } else {
-        if (!HsacoRegistry::emit_kernel(
-            ib_pre, arena, drv, *k_embd_iq3s, verify_mu, 1u, 1u, 256u, 1u, 1u,
-            EmbdIq3sBatchedArgs{tok_embd_buf->gpu_va, verify_btoks_va, 0, 0, d_x->gpu_va, verify_m, H, 1, eps_pre})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
-    }
+    if (!with_native_embedding_args(*embedding,tok_embd_buf->gpu_va,verify_btoks_va,d_x->gpu_va,
+             verify_m,H,true,eps_pre,[&](const auto& args) {
+                 return static_cast<bool>(HsacoRegistry::emit_kernel(
+                     ib_pre,arena,drv,*k_embd,verify_mu,1u,1u,256u,1u,1u,args));
+             })) { std::cerr<<"[FAIL] KFD embedding dispatch failed\n"; return 1; }
     ++v16_kernels;
     ib_pre.emit_intra_chain_barrier();
     if (!HsacoRegistry::emit_kernel(

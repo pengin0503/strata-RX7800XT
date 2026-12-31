@@ -205,49 +205,20 @@ uint64_t FileExpertSource::io_budget_now() const {
     if (io_budget_fixed_ > 0) return io_budget_fixed_;
     if (io_bw_ <= 0.0 || io_win_us_ <= 0.0) return 256ull << 20;
     const double b = io_bw_ * (double) std::max(1, io_threads_) * io_win_us_ * io_budget_frac_ * io_scale_;
-    return (uint64_t) std::max(16.0 * 1048576.0, b);
+    return bounded_io_budget(b,16ull<<20);
 }
 
-namespace {
-std::atomic<bool> g_io_pf_sort_conf{false};
-std::atomic<size_t> g_io_enqueue_max_q{512u};
-
-// Per-FileExpertSource O(1) dedup set for io_jobs_ (protected by each source's io_mu_,
-// created in set_io_prefetch() and erased in io_stop() for leak-free teardown).
-std::mutex g_io_dedup_mu;
-std::unordered_map<const FileExpertSource*, std::shared_ptr<std::unordered_set<int64_t>>> g_io_dedup_map;
-
-std::shared_ptr<std::unordered_set<int64_t>> io_dedup_get(const FileExpertSource* owner) {
-    std::lock_guard<std::mutex> lk(g_io_dedup_mu);
-    const auto it = g_io_dedup_map.find(owner);
-    return it != g_io_dedup_map.end() ? it->second : nullptr;
-}
-
-std::shared_ptr<std::unordered_set<int64_t>> io_dedup_reset(const FileExpertSource* owner) {
-    auto s = std::make_shared<std::unordered_set<int64_t>>();
-    s->reserve(128);
-    std::lock_guard<std::mutex> lk(g_io_dedup_mu);
-    g_io_dedup_map[owner] = s;
-    return s;
-}
-
-void io_dedup_erase(const FileExpertSource* owner) {
-    std::lock_guard<std::mutex> lk(g_io_dedup_mu);
-    g_io_dedup_map.erase(owner);
-}
-
-void refresh_io_pf_env_snapshots() noexcept {
+void FileExpertSource::refresh_io_pf_env_snapshots() noexcept {
     const bool sort_conf = [] {
         const char* v = std::getenv("STRATA_IO_PF_SORT_CONF");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
-    g_io_pf_sort_conf.store(sort_conf, std::memory_order_relaxed);
+    io_pf_sort_conf_.store(sort_conf, std::memory_order_relaxed);
     const size_t max_q = ple_predictive_prefetch_enabled()
                              ? static_cast<size_t>(ple_predictive_queue_depth(kPleDefaultQueueDepth, kPleMaxQueueDepth))
                              : 512u;
-    g_io_enqueue_max_q.store(max_q, std::memory_order_relaxed);
+    io_enqueue_max_q_.store(max_q, std::memory_order_relaxed);
 }
-}  // namespace
 
 void FileExpertSource::io_window_tick() {
     refresh_io_pf_env_snapshots();
@@ -283,60 +254,66 @@ void FileExpertSource::warm_scored(int64_t layer, const int64_t* experts, const 
     if (bytes == 0) return;
     // Pre-filter out-of-range and RAM-resident candidates and sort by confidence outside io_mu_
     // so the mutex is never acquired when all candidates are already resident.
-    const bool sort_conf = g_io_pf_sort_conf.load(std::memory_order_relaxed);
-    int cand_idx[64];
-    int cand_n = 0;
-    const bool use_stack_filter = (n <= 64);
+    const bool sort_conf = io_pf_sort_conf_.load(std::memory_order_relaxed);
+    int64_t stack_idx[64];
+    thread_local std::vector<int64_t> big_idx;
+    int64_t* cand_idx=stack_idx;
+    int64_t cand_n=0;
+    bool use_filter=n<=64;
+    if(!use_filter){
+        // Preserve the same confidence and resident filtering on wider
+        // future expert fanouts. Metadata OOM falls back to the old scan.
+        try {big_idx.resize(static_cast<size_t>(n));cand_idx=big_idx.data();use_filter=true;}
+        catch(const std::bad_alloc&){}
+        catch(const std::length_error&){}
+    }
     const int64_t layer_base = layer * n_expert_;
-    if (use_stack_filter) {
+    if (use_filter) {
         for (int64_t j = 0; j < n; ++j) {
             const int64_t e = experts[j];
             if (e < 0 || e >= n_expert_) continue;
             const size_t index = (size_t) (layer_base + e);
             if (complement_ready_ && resident_blob(index) != nullptr) continue;   // in the RAM copy
-            cand_idx[cand_n++] = (int) j;
+            if (!override_.empty() && override_[index]) continue;
+            cand_idx[cand_n++] = j;
         }
         if (cand_n == 0) return;
         // PR #11 Wave 3 (opt-in, default OFF): STRATA_IO_PF_SORT_CONF=1 sorts candidates by
         // descending router confidence so highest-value experts always win the NVMe I/O budget first.
         if (sort_conf && conf != nullptr && cand_n > 1) {
-            std::sort(cand_idx, cand_idx + cand_n, [&](int a, int b) { return conf[a] > conf[b]; });
+            std::sort(cand_idx, cand_idx + cand_n, [&](int64_t a, int64_t b) {
+                return scheduling_confidence(conf[a]) > scheduling_confidence(conf[b]);
+            });
         }
     }
     const uint64_t deadline = io_epoch_.load(std::memory_order_relaxed) + (uint64_t) std::max(1, ahead);
-    auto dedup = io_dedup_get(this);
     bool any = false;
     {
         std::lock_guard<std::mutex> lk(io_mu_);
+        if(io_quit_) return;
         const uint64_t budget = io_budget_now();
         const double inv_budget = 1.0 / (double) std::max<uint64_t>(1, budget);
         const double minconf = (double) io_minconf_;
         const double conf_span = 1.0 - minconf;
-        const int64_t count = use_stack_filter ? (int64_t) cand_n : n;
+        const int64_t count = use_filter ? (int64_t) cand_n : n;
         for (int64_t j_it = 0; j_it < count; ++j_it) {
-            const int64_t j = use_stack_filter ? (int64_t) cand_idx[j_it] : j_it;
+            const int64_t j = use_filter ? (int64_t) cand_idx[j_it] : j_it;
             const int64_t e = experts[j];
-            if (!use_stack_filter) {
+            if (!use_filter) {
                 if (e < 0 || e >= n_expert_) continue;
                 const size_t index = (size_t) (layer_base + e);
                 if (complement_ready_ && resident_blob(index) != nullptr) continue;   // in the RAM copy
+                if (!override_.empty() && override_[index]) continue;
             }
             warm_count_.fetch_add(1, std::memory_order_relaxed);
             const double pressure = std::min(1.0, (double) io_q_bytes_ * inv_budget);
             const double bar = minconf + conf_span * pressure;
-            const float c = conf != nullptr ? conf[j] : 1.0f;
+            const float c = conf != nullptr ? scheduling_confidence(conf[j]) : 1.0f;
             if ((double) c < bar) { io_pf_rej_conf_.fetch_add(1, std::memory_order_relaxed); continue; }
             if (bytes > budget || io_win_bytes_ > budget - bytes) { io_pf_rej_budget_.fetch_add(1, std::memory_order_relaxed); continue; }
             const int64_t job_key = layer_base + e;
-            if (dedup) {
-                if (!dedup->insert(job_key).second) continue;
-            } else {
-                bool dup = false;
-                for (const IoJob& q : io_jobs_)
-                    if (q.layer == (int32_t) layer && q.expert == (int32_t) e) { dup = true; break; }
-                if (dup) continue;
-            }
-            io_jobs_.push_back({(int32_t) layer, (int32_t) e, c, deadline, bytes});
+            if(bytes>UINT64_MAX-io_q_bytes_)continue;
+            if(!append_unique_io_job(io_job_keys_,io_jobs_,job_key,IoJob{(int32_t)layer,(int32_t)e,c,deadline,bytes}))continue;
             io_q_bytes_ += bytes;
             io_win_bytes_ += bytes;
             any = true;
@@ -404,7 +381,7 @@ void FileExpertSource::set_io_prefetch(bool on, int threads) {
         for (int64_t i = 0; i < n_layers_ * n_expert_; ++i) pf_mark_[(size_t) i].store(0, std::memory_order_relaxed);
     }
     io_jobs_.reserve(128);
-    (void) io_dedup_reset(this);
+    io_job_keys_.reserve(128);
     io_workers_.reserve((size_t) io_threads_);
     for (int i = 0; i < io_threads_; ++i) io_workers_.emplace_back([this] { io_worker(); });
 #else
@@ -413,7 +390,6 @@ void FileExpertSource::set_io_prefetch(bool on, int threads) {
 }
 
 void FileExpertSource::io_stop() {
-    auto dedup = io_dedup_get(this);
     {
         std::lock_guard<std::mutex> lk(io_mu_);
         io_quit_ = true;
@@ -421,7 +397,7 @@ void FileExpertSource::io_stop() {
         io_q_.shrink_to_fit();
         io_jobs_.clear();
         io_jobs_.shrink_to_fit();
-        if (dedup) dedup->clear();
+        std::unordered_set<int64_t>().swap(io_job_keys_);
         io_q_bytes_ = 0;
     }
     io_cv_.notify_all();
@@ -429,7 +405,6 @@ void FileExpertSource::io_stop() {
         if (t.joinable()) t.join();
     io_workers_.clear();
     io_workers_.shrink_to_fit();
-    io_dedup_erase(this);
 #if defined(__linux__)
     for (int f : io_fds_) ::close(f);
 #endif
@@ -440,9 +415,10 @@ void FileExpertSource::io_stop() {
 }
 
 void FileExpertSource::io_enqueue(int64_t layer, int64_t expert, bool ahead) {
-    const size_t max_q = g_io_enqueue_max_q.load(std::memory_order_relaxed);
+    const size_t max_q = io_enqueue_max_q_.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(io_mu_);
+        if(io_quit_ || max_q==0)return;
         while (io_q_.size() >= max_q) {   // the predictions run ahead of the reads: the oldest are the stalest
             io_q_.pop_front();
             io_pf_dropped_.fetch_add(1, std::memory_order_relaxed);
@@ -456,7 +432,6 @@ void FileExpertSource::io_enqueue(int64_t layer, int64_t expert, bool ahead) {
 // staged, and otherwise reads the whole blob into a staging buffer (copy_from_files preads what is not cached).
 void FileExpertSource::io_worker() {
     strata::platform::name_this_thread("strata-io");
-    const auto dedup = io_dedup_get(this);
     for (;;) {
         int32_t layer, expert;
         bool ahead = true;   // a prediction (marked for the used / unused count), not a layer's own demand read
@@ -471,7 +446,7 @@ void FileExpertSource::io_worker() {
                 size_t best = SIZE_MAX;
                 for (size_t i = 0; i < io_jobs_.size();) {
                     if (io_jobs_[i].deadline <= now) {
-                        if (dedup) dedup->erase((int64_t) io_jobs_[i].layer * n_expert_ + (int64_t) io_jobs_[i].expert);
+                        io_job_keys_.erase((int64_t) io_jobs_[i].layer * n_expert_ + (int64_t) io_jobs_[i].expert);
                         io_q_bytes_ -= std::min(io_q_bytes_, io_jobs_[i].bytes);
                         io_jobs_[i] = io_jobs_.back();
                         io_jobs_.pop_back();
@@ -486,7 +461,7 @@ void FileExpertSource::io_worker() {
                 if (best == SIZE_MAX) continue;   // all were late
                 layer = io_jobs_[best].layer;
                 expert = io_jobs_[best].expert;
-                if (dedup) dedup->erase((int64_t) layer * n_expert_ + (int64_t) expert);
+                io_job_keys_.erase((int64_t) layer * n_expert_ + (int64_t) expert);
                 io_q_bytes_ -= std::min(io_q_bytes_, io_jobs_[best].bytes);
                 io_jobs_[best] = io_jobs_.back();
                 io_jobs_.pop_back();
@@ -890,6 +865,7 @@ void FileExpertSource::close() {
         stage_epoch_.shrink_to_fit();
         stage_used_.clear();
         stage_used_.shrink_to_fit();
+        stage_age_order_.clear();
         stage_busy_.clear();
         stage_busy_.shrink_to_fit();
         stage_pf_.clear();

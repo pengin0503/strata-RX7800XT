@@ -551,7 +551,7 @@ export function createCoreApiRoutes(ctx) {
     // --- models -------------------------------------------------------------
     ['GET /api/local-models/browse', (_req, res, url) => {
       const shortcuts = [{ name: 'Model directory', path: store.MODELS_DIR }, { name: 'Home', path: process.env.USERPROFILE ?? process.env.HOME }].filter(s => s.path);
-      try { return json(res, 200, { ...browseLocalModels(url.searchParams.get('directory') ?? store.MODELS_DIR), shortcuts }); }
+      try { return json(res, 200, { ...browseLocalModels(url.searchParams.get('directory')??store.MODELS_DIR,{offset:Number(url.searchParams.get('offset')??0),query:url.searchParams.get('query')??''}), shortcuts }); }
       catch (err) { return error(res, 400, err.message); }
     }],
     ['POST /api/local-models/inspect', async (req, res) => {

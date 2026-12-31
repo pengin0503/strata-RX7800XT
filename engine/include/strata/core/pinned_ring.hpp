@@ -28,7 +28,9 @@ class PinnedRing {
 public:
     static constexpr int kSlots = 4;
 
-    PinnedRing() = default;
+    // New policy is selected once per ring, retaining the ordinary
+    // round-robin fast path without another getenv per tiny DMA.
+    PinnedRing() : best_fit_(best_fit_requested()) {}
     PinnedRing(const PinnedRing&) = delete;
     PinnedRing& operator=(const PinnedRing&) = delete;
     ~PinnedRing() { release(); }
@@ -36,18 +38,18 @@ public:
     // dst (device) <- bytes from src (host, any kind of memory); src is free to change when this returns
     cudaError_t h2d(void* dst, const void* src, size_t bytes, cudaStream_t s) {
         if (bytes == 0) return cudaSuccess;
-        if (dst == nullptr || src == nullptr) return cudaErrorInvalidValue;
+        if (dst == nullptr || src == nullptr || acquired_ != nullptr) return cudaErrorInvalidValue;
         void* stage = acquire(bytes);
         if (stage == nullptr) return direct(dst, src, bytes, s);
         std::memcpy(stage, src, bytes);
-        return submit(dst, stage, bytes, s);
+        return submit_acquired(dst,stage,bytes,s,false);
     }
 
     // For a caller that gathers many small pieces into one upload: acquire() hands out a pinned slot of at least
     // `bytes` (nullptr: none could be had - use direct()), the caller fills it, then submit() queues the copy and
     // guards the slot.  An acquired slot must be submitted before the next acquire().
     void* acquire(size_t bytes) {
-        if (bytes == 0 || pageable_forced()) return nullptr;
+        if (bytes == 0 || pageable_forced() || acquired_ != nullptr) return nullptr;
         int cur = -1;
         if (cudaGetDevice(&cur) != cudaSuccess) { cudaGetLastError(); return nullptr; }
         if (dev_ < 0) dev_ = cur;
@@ -61,8 +63,30 @@ public:
     }
 
     cudaError_t submit(void* dst, const void* stage, size_t bytes, cudaStream_t s) {
+        return submit_acquired(dst,stage,bytes,s,true);
+    }
+
+private:
+    cudaError_t submit_acquired(void* dst, const void* stage, size_t bytes, cudaStream_t s, bool check_device) {
         Slot* sl = (acquired_ != nullptr && stage == acquired_->p) ? acquired_ : nullptr;
-        if (sl != nullptr) acquired_ = nullptr;
+        if (sl != nullptr) {
+            if(check_device){
+                int cur=-1;
+                const auto d=cudaGetDevice(&cur);
+                if(d!=cudaSuccess)return d;
+                if(cur!=dev_)return cudaErrorInvalidValue;
+            }
+            if(bytes>sl->cap || (bytes && !dst))return cudaErrorInvalidValue;
+            acquired_=nullptr;
+        } else {
+            // The current borrowed slot may not be silently lost by
+            // submitting an unrelated address. A released slot's pointer
+            // also cannot bypass its completion receipt.
+            if(acquired_ != nullptr)return cudaErrorInvalidValue;
+            for(const auto& candidate:slots_)if(stage && stage==candidate.p)return cudaErrorInvalidValue;
+        }
+        if(!bytes)return cudaSuccess;
+        if(!stage || !dst)return cudaErrorInvalidValue;
         cudaError_t e = cudaMemcpyAsync(dst, stage, bytes, cudaMemcpyHostToDevice, s);
         if (e != cudaSuccess) {
             // A failed runtime call can surface earlier asynchronous errors.
@@ -82,6 +106,7 @@ public:
         return e;
     }
 
+public:
     // the same copy without a pinned slot: from the caller's memory, the stream waited for
     static cudaError_t direct(void* dst, const void* src, size_t bytes, cudaStream_t s) {
         if (bytes == 0) return cudaSuccess;
@@ -94,7 +119,7 @@ public:
     // dst (pageable host) <- device bytes; the stream is drained and the bytes are in dst on return
     cudaError_t d2h_sync(void* dst, const void* src, size_t bytes, cudaStream_t s) {
         if (bytes == 0) return cudaSuccess;
-        if (dst == nullptr || src == nullptr) return cudaErrorInvalidValue;
+        if (dst == nullptr || src == nullptr || acquired_ != nullptr) return cudaErrorInvalidValue;
         void* stage = acquire(bytes);
         Slot* sl = stage != nullptr ? acquired_ : nullptr;
         if (sl != nullptr) {
@@ -117,6 +142,7 @@ public:
     // not be had (its uploads then grow it, or go up from the caller's memory, as before).
     bool reserve(size_t bytes) {
         if (bytes == 0 || pageable_forced()) return true;
+        if(acquired_)return false;
         int cur = -1;
         if (cudaGetDevice(&cur) != cudaSuccess) { cudaGetLastError(); return false; }
         if (dev_ < 0) dev_ = cur;
@@ -203,22 +229,36 @@ private:
         return false;
     }
     int choose_slot(size_t bytes) {
+        const bool best=best_fit_;
         const auto& nominal = slots_[next_];
-        if (nominal.pending == Pending::None && nominal.cap >= bytes) return next_;
+        if (!best && nominal.pending == Pending::None && nominal.cap >= bytes && nominal.ev) return next_;
         const char* e = std::getenv("STRATA_PINNED_RING_READY_SLOT");
-        if (e == nullptr || std::strcmp(e, "1") != 0) return next_;
-        // Reuse an already allocated, completed slot before blocking or
-        // growing memory. No added allocation, no forced wait on this search.
+        if (!best && (e == nullptr || std::strcmp(e, "1") != 0)) return next_;
+        // Optional best-fit avoids consuming the only large reusable slot
+        // with a small packet, and grows a free slot instead of waiting on
+        // an unrelated asynchronous stream when no existing slot fits.
+        int fit=-1, idle=-1;
         for (int i = 0; i < kSlots; ++i) {
             const int at = (next_ + i) % kSlots;
-            if (ready(slots_[at], bytes)) return at;
+            auto& slot=slots_[at];
+            if(best && slot.pending==Pending::None && slot.cap<bytes && idle<0) idle=at;
+            if (fit>=0 && slot.cap>=slots_[fit].cap) continue;
+            if (ready(slot,bytes)) {
+                if(!best || slot.cap==bytes)return at;
+                fit=at;
+            }
         }
-        return next_;
+        return fit>=0?fit:(best && idle>=0?idle:next_);
+    }
+    static bool best_fit_requested() noexcept {
+        const char* e=std::getenv("STRATA_PINNED_RING_BEST_FIT");
+        return e && std::strcmp(e,"1")==0;
     }
     static bool pageable_forced() noexcept {
         const char* e = std::getenv("STRATA_TEST_PAGEABLE");
         return e != nullptr && e[0] == '1' && e[1] == '\0';
     }
+    const bool best_fit_;
     Slot slots_[kSlots];
     Slot* acquired_ = nullptr;
     int next_ = 0;

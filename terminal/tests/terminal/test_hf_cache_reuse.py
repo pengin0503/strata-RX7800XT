@@ -86,6 +86,31 @@ class FindInHfCacheTests(unittest.TestCase):
             cached,
         )
 
+    def test_pinned_match_avoids_snapshot_enumeration(self):
+        hub=self.base/"hub"
+        rev="a"*40
+        cached,size,sha=self._put(hub,"org/model",rev,"a.gguf",b"weights")
+        with mock.patch.object(Path,"iterdir",side_effect=AssertionError("unneeded snapshot scan")):
+            self.assertEqual(discovery.find_in_hf_cache(f"https://hf.co/org/model/resolve/{rev}/a.gguf",expected_size=size,expected_sha256=sha,environ={"HF_HUB_CACHE":str(hub)}),cached)
+            self.assertIsNone(discovery.find_in_hf_cache("https://hf.co/org/model/resolve/main/a.gguf",expected_size=size,environ={"HF_HUB_CACHE":str(hub)}))
+
+    def test_shared_blob_hash_once_and_retarget_rejected(self):
+        hub=self.base/"hub"
+        a,size,sha=self._put(hub,"org/model","a"*40,"a.gguf",b"aaaa")
+        b,_,_=self._put(hub,"org/model","b"*40,"a.gguf",b"bbbb")
+        b.unlink();b.symlink_to(a)
+        url="https://hf.co/org/model/resolve/refs%2Fpr%2F42/a.gguf"
+        with mock.patch.object(discovery,"_sha256_path",wraps=discovery._sha256_path) as hash_fn:
+            self.assertIsNone(discovery.find_in_hf_cache(url,expected_sha256="0"*64,environ={"HF_HUB_CACHE":str(hub)}))
+            self.assertEqual(hash_fn.call_count,1)
+        def mutate(path,length):
+            a.write_bytes(b"bbbb")
+            return sha
+        self.assertIsNone(discovery.find_in_hf_cache(url,expected_sha256=sha,hash_fn=mutate,environ={"HF_HUB_CACHE":str(hub)}))
+        self.assertEqual(discovery.parse_hf_resolve_url(url),("org/model","refs/pr/42","a.gguf"))
+        for bad in ["https://[broken","https://hf.co/org/model/resolve/main/%00","https://hf.co/org/model/resolve/refs%2F..%2F42/a.gguf"]:
+            self.assertIsNone(discovery.parse_hf_resolve_url(bad))
+
     def test_transfer_download_reuses_hf_cache_without_network(self):
         hub = self.base / "hub"
         rev = "f" * 40

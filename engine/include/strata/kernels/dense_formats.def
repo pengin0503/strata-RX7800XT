@@ -1,5 +1,5 @@
 // GGUF dense projection register: (wire ID, Q8_1 dot, prefill expansion, admission).
-// "flat" is contiguous F16/F32 only. "group"/"wide" add strided F16 and BF16.
+// "flat" decodes 256-element superblocks; direct pitched F16/BF16 is also supported. Group/wide use 32-value groups.
 // Row geometry always comes from the same GGUF wire layout as the reader.
 STRATA_DENSE_FORMAT(2, native_q4_0_mmvq, wide, stable)
 STRATA_DENSE_FORMAT(3, DENSE_IQ, group, trial)

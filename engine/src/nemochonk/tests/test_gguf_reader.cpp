@@ -1029,6 +1029,14 @@ void test_packed_cpu_matrix_and_moe(const ScopedTempDir& dir) {
   slice.reset();CHECK(slice.storage_bytes()==0 && !slice.matrix().valid());
   CHECK(slice.load_experts(reader,"up",0,2,2U*H*18U,&err));
   CHECK(!slice.matrix(2).valid()&&!slice.matrix().decode_row(H,a));
+  slice.reset();
+  CHECK(slice.load_rows(reader,"up",5,12,3,3U*18U,&err));
+  CHECK(slice.matrix().rows()==3U&&slice.storage_bytes()==54U);
+  CHECK(slice.matrix().decode_row(1,a)&&u.matrix(5).decode_row(13,b)&&a==b);
+  CHECK(!slice.load_rows(reader,"up",E,0,2,1024,&err));
+  CHECK(!slice.load_rows(reader,"up",5,H-1,2,1024,&err));
+  CHECK(!slice.load_rows(reader,"up",5,0,0,1024,&err));
+
 
   // All recognized executable formats use the common canonical decoder,
   // with no separate registry admission or quant-guessing by filename.
@@ -1051,6 +1059,26 @@ void test_packed_cpu_matrix_and_moe(const ScopedTempDir& dir) {
       CHECK(y[row]==(std::isfinite(v)?v:0.0f));
     }
     CHECK(m.storage_bytes()==t.payload.size()&&scratch.size()==(t.ggml_type_id==0?0U:256U));
+    std::vector<float> multi(5*256),out(5*3),oracle(5*3);
+    for(size_t k=0;k<multi.size();++k)multi[k]=float(int(k%31)-15)*0.015625f;
+    multi[256+5]=std::numeric_limits<float>::infinity();
+    multi[4*256+2]=std::numeric_limits<float>::quiet_NaN();
+    CHECK(m.matrix().gemv_batch(multi,out,scratch));
+    for(size_t bidx=0;bidx<5;++bidx)
+      CHECK(m.matrix().gemv(std::span<const float>(multi).subspan(bidx*256,256),
+                            std::span<float>(oracle).subspan(bidx*3,3),scratch));
+    CHECK(std::memcmp(out.data(),oracle.data(),out.size()*sizeof(float))==0);
+    const std::array<uint32_t,5> ids{2,2,0,1,1};
+    std::vector<float> emb(ids.size()*256);
+    CHECK(m.matrix().gather_rows(ids,emb));
+    for(size_t n=0;n<ids.size();++n) {
+      CHECK(m.matrix().decode_row(ids[n],r));
+      CHECK(std::memcmp(emb.data()+n*256,r.data(),r.size()*sizeof(float))==0);
+    }
+    auto before=emb;
+    const std::array<uint32_t,5> badids{2,2,3,1,1};
+    CHECK(!m.matrix().gather_rows(badids,emb)&&std::memcmp(emb.data(),before.data(),emb.size()*sizeof(float))==0);
+
   }
 
   std::vector<PackedGgufExpertPair> pairs(E);
@@ -1109,6 +1137,12 @@ void test_packed_cpu_matrix_and_moe(const ScopedTempDir& dir) {
   CHECK(backend.lm_head_logits(x.data(),uf.data(),lb.data(),logits1.data(),128));
   CHECK(backend.lm_head_logits_packed(x,du.matrix(),lb,logits2)&&logits1==logits2);
   CHECK(!backend.lm_head_logits_packed(x,dd.matrix(),lb,logits2));
+  std::vector<float> batch(7*64),out_batch(7*128),ref_batch(7*128);
+  for(size_t i=0;i<batch.size();++i)batch[i]=float(int(i%15)-7)*0.125f;
+  CHECK(backend.lm_head_logits_packed_batch(batch,du.matrix(),lb,out_batch));
+  for(size_t i=0;i<7;++i)CHECK(backend.lm_head_logits(batch.data()+i*64,uf.data(),lb.data(),ref_batch.data()+i*128,128));
+  CHECK(std::memcmp(out_batch.data(),ref_batch.data(),out_batch.size()*sizeof(float))==0);
+
 
 
   std::error_code ec;
@@ -1118,6 +1152,145 @@ void test_packed_cpu_matrix_and_moe(const ScopedTempDir& dir) {
   if(!ec)CHECK(!slice.load(reader,tensors.back().name,tensors.back().payload.size()+slice.storage_bytes(),&err));
 }
 
+struct PackedFixtureMatrix {
+  std::string name;
+  uint32_t cols=0,rows=0,type=0;
+  cpu::PackedGgufCpuMatrix owner;
+  std::vector<float> ref;
+
+  SyntheticTensorDef def() const {
+    SyntheticTensorDef t{name,{cols,rows},type,{}};
+    const uint32_t n=cols*rows;
+    if(type==0||type==1||type==30) {
+      for(uint32_t i=0;i<n;++i) {
+        const float w=float(int((i*13U+17U)%31U)-15)*0.00390625f;
+        const uint32_t bits=std::bit_cast<uint32_t>(w);
+        if(type==0)push_u32(t.payload,bits);
+        else if(type==1)push_u16(t.payload,strata::quant::fp32_to_fp16(w));
+        else push_u16(t.payload,static_cast<uint16_t>(bits>>16U));
+      }
+    }else{
+      assert(cols%32==0);
+      for(uint32_t b=0;b<n/32;++b) {
+        if(type==39){push_u8(t.payload,121U);}
+        else push_u16(t.payload,0x2400U); // scale 1/64
+        if(type==3)push_u16(t.payload,0xac00U); // offset -1/16
+        if(type==8) {
+          for(uint32_t j=0;j<32;++j)push_u8(t.payload,static_cast<uint8_t>(int((b*7+j)%17)-8));
+        }else{
+          for(uint32_t j=0;j<16;++j)push_u8(t.payload,static_cast<uint8_t>((b*13+j*37)&255U));
+        }
+      }
+    }
+    return t;
+  }
+
+  bool load(const GgufReader& reader,std::string* err) {
+    const auto* t=reader.find_tensor(name);
+    if(!t||!owner.load(reader,name,t->byte_size,err))return false;
+    ref.resize(size_t(rows)*cols);
+    for(uint32_t r=0;r<rows;++r)
+      if(!owner.matrix().decode_row(r,std::span<float>(ref).subspan(size_t(r)*cols,cols)))return false;
+    return true;
+  }
+  cpu::PackedGgufCpuMatrixView view() const {return owner.matrix();}
+};
+
+void test_packed_attention_and_moe_projections(const ScopedTempDir& dir) {
+  using namespace strata::nemochonk::cpu;
+  // Real file payloads, compact 72-layer architecture dimensions. No
+  // model download or claim of full Nano95B native inference.
+  PackedFixtureMatrix conv{"conv",4,64,1,{},{}},
+    q{"gq",64,32,2,{},{}},k{"gk",64,96,30,{},{}},v{"gv",64,96,3,{},{}},
+    beta{"gb",64,6,0,{},{}},decay{"gd",64,2,1,{},{}},z{"gz",64,32,8,{},{}},go{"go",32,64,39,{},{}},
+    dq{"dq",64,128,3,{},{}},dk{"dk",64,32,30,{},{}},dv{"dv",64,32,2,{},{}},
+    dqi{"dqi",64,64,0,{},{}},dki{"dki",64,16,1,{},{}},doo{"do",128,64,2,{},{}},
+    mr{"mr",64,16,30,{},{}},mld{"mld",64,32,2,{},{}},mlu{"mlu",32,64,2,{},{}},
+    msu{"msu",64,64,3,{},{}},msd{"msd",64,64,30,{},{}};
+  std::array<PackedFixtureMatrix*,19> matrices{&conv,&q,&k,&v,&beta,&decay,&z,&go,&dq,&dk,&dv,&dqi,&dki,&doo,&mr,&mld,&mlu,&msu,&msd};
+  std::vector<SyntheticTensorDef> defs;
+  for(const auto* m:matrices)defs.push_back(m->def());
+  const auto path=(dir.path()/"packed-trunk.gguf").string();
+  write_bytes_to_file(path,build_synthetic_gguf(3,32,{},defs));
+  GgufReader reader;std::string err;
+  CHECK(reader.open_and_parse(path,&err));
+  for(auto* m:matrices)CHECK(m->load(reader,&err));
+
+  GdpStepWeights dense_g{};dense_g.conv_weight=conv.ref.data();dense_g.w_q=q.ref.data();
+  dense_g.w_k_h3=k.ref.data();dense_g.w_v_h3=v.ref.data();dense_g.w_beta_h3=beta.ref.data();
+  dense_g.w_decay=decay.ref.data();dense_g.w_z_gate=z.ref.data();dense_g.w_out=go.ref.data();
+  PackedGgufGdpWeights wg{conv.view(),q.view(),k.view(),v.view(),beta.view(),decay.view(),z.view(),go.view()};
+  GdpStepWeights packed_g{};packed_g.packed_wire=&wg;
+  // Deliberately mix retained FP32 with packed wire matrices on later runs.
+  GdpStepWeights mixed_g=packed_g;mixed_g.w_decay=decay.ref.data();
+  PackedGgufGdpWeights mixed_wg=wg;mixed_wg.decay.reset();mixed_g.packed_wire=&mixed_wg;
+  DsaStepWeights dense_d{};dense_d.w_q=dq.ref.data();dense_d.w_k=dk.ref.data();dense_d.w_v=dv.ref.data();
+  dense_d.w_o=doo.ref.data();dense_d.w_idx_q=dqi.ref.data();dense_d.w_idx_k=dki.ref.data();
+  PackedGgufDsaWeights wd{dq.view(),dk.view(),dv.view(),doo.view(),dqi.view(),dki.view()};
+  DsaStepWeights packed_d{};packed_d.packed_wire=&wd;
+
+  const auto dims=NemoChonkModelDims::compact_synthetic(64,16);
+  auto huge=dims;huge.gdp_qk_dim=UINT32_MAX;
+  CHECK(!huge.validate(&err));
+  huge=dims;huge.dsa_head_dim=UINT32_MAX-1U;
+  CHECK(!huge.validate(&err));
+  for(bool fp8:{false,true}) {
+    NemoChonkBackendOpts opts{};opts.fp8_dsa_kv=fp8;
+    CpuNemoChonkBackend ref,packed;
+    CHECK(ref.init(dims,opts,&err)&&packed.init(dims,opts,&err));
+    std::vector<float> x(64),a(64),b(64);
+    for(uint32_t t=0;t<32;++t) {
+      for(uint32_t i=0;i<64;++i)x[i]=float(int((t*11+i*7)%23)-11)*0.03125f;
+      CHECK(ref.gdp_linear_step(0,x.data(),dense_g,a.data()));
+      CHECK(packed.gdp_linear_step(0,x.data(),t%2?packed_g:mixed_g,b.data()));
+      CHECK(std::memcmp(a.data(),b.data(),a.size()*sizeof(float))==0);
+      DsaStepDiagnostics da,db;
+      CHECK(ref.dsa_sparse_mqa_step(0,t,x.data(),dense_d,a.data(),&da));
+      CHECK(packed.dsa_sparse_mqa_step(0,t,x.data(),packed_d,b.data(),&db));
+      CHECK(std::memcmp(a.data(),b.data(),a.size()*sizeof(float))==0&&da.selected_positions==db.selected_positions);
+    }
+    NemoChonkStateSnapshot sa,sb;
+    CHECK(ref.snapshot_state(sa)&&packed.snapshot_state(sb));
+    CHECK(sa.gdp_conv_states==sb.gdp_conv_states&&sa.gdp_recurrent_states==sb.gdp_recurrent_states&&
+      sa.dsa_layer_seq_lens==sb.dsa_layer_seq_lens&&sa.dsa_k_fp8==sb.dsa_k_fp8&&sa.dsa_v_fp8==sb.dsa_v_fp8&&
+      sa.dsa_idx_k_fp8==sb.dsa_idx_k_fp8&&sa.dsa_k_scales==sb.dsa_k_scales&&sa.dsa_v_scales==sb.dsa_v_scales&&
+      sa.dsa_idx_k_scales==sb.dsa_idx_k_scales&&sa.dsa_k_f32==sb.dsa_k_f32&&sa.dsa_v_f32==sb.dsa_v_f32&&
+      sa.dsa_idx_k_f32==sb.dsa_idx_k_f32);
+    // Present invalid packed view must refuse before committing recurrence,
+    // even if a legitimate legacy FP32 pointer exists.
+    auto badg=wg;badg.out=q.view();GdpStepWeights g=dense_g;g.packed_wire=&badg;
+    CHECK(!packed.gdp_linear_step(0,x.data(),g,b.data()));
+    auto badd=wd;badd.idx_q=dk.view();DsaStepWeights d=dense_d;d.packed_wire=&badd;
+    CHECK(!packed.dsa_sparse_mqa_step(0,32,x.data(),d,b.data()));
+    NemoChonkStateSnapshot after;CHECK(packed.snapshot_state(after));
+    CHECK(after.state_epoch==sb.state_epoch&&after.gdp_conv_states==sb.gdp_conv_states&&
+          after.gdp_recurrent_states==sb.gdp_recurrent_states&&after.dsa_layer_seq_lens==sb.dsa_layer_seq_lens);
+  }
+
+  // Packed router, latent and shared projections against the legacy FP32
+  // projections with the same physical routed-expert table.
+  std::vector<uint8_t> up(64*17),down(32*34);
+  for(size_t i=0;i<up.size();i+=17){up[i]=121;std::fill_n(up.begin()+static_cast<std::ptrdiff_t>(i+1),16,uint8_t(0x11));}
+  for(size_t i=0;i<down.size();i+=17){down[i]=121;std::fill_n(down.begin()+static_cast<std::ptrdiff_t>(i+1),16,uint8_t(0x22));}
+  std::vector<BottleneckExpertWeights> table(16,{up.data(),down.data(),17,34});
+  MoeStepWeights dm{};dm.w_router=mr.ref.data();dm.w_latent_down=mld.ref.data();dm.w_latent_up=mlu.ref.data();
+  dm.w_shared_up=msu.ref.data();dm.w_shared_down=msd.ref.data();dm.routed_experts=table.data();dm.num_routed_experts=16;
+  PackedGgufMoeWeights wm{mr.view(),mld.view(),mlu.view(),msu.view(),msd.view()};
+  MoeStepWeights mp=dm;mp.w_router=nullptr;mp.w_latent_down=nullptr;mp.w_latent_up=nullptr;mp.w_shared_up=nullptr;mp.w_shared_down=nullptr;mp.packed_wire=&wm;
+  CpuNemoChonkBackend ref,packed;
+  CHECK(ref.init(dims,NemoChonkBackendOpts{},&err)&&packed.init(dims,NemoChonkBackendOpts{},&err));
+  std::vector<float> x(64),a(64),b(64);
+  for(uint32_t t=0;t<10;++t) {
+    for(uint32_t i=0;i<64;++i)x[i]=float(int((t*11+i*7)%23)-11)*0.03125f;
+    CHECK(ref.moe_512_top10_step(0,x.data(),dm,a.data()));
+    CHECK(packed.moe_512_top10_step(0,x.data(),mp,b.data()));
+    CHECK(std::memcmp(a.data(),b.data(),a.size()*sizeof(float))==0);
+  }
+  auto invalid=wm;invalid.shared_down=go.view();mp.packed_wire=&invalid;
+  CHECK(!packed.moe_512_top10_step(0,x.data(),mp,b.data()));
+  std::puts("[PASS] mixed packed GDP/DSA state and MoE projection reference parity");
+}
+
 } // namespace
 
 int main() {
@@ -1125,6 +1298,7 @@ int main() {
 
   test_ggml_wire_layouts(dir);
   test_packed_cpu_matrix_and_moe(dir);
+  test_packed_attention_and_moe_projections(dir);
   test_exact_draft_head_wire_loading(dir);
   test_tokenizer_metadata_budget(dir);
   test_large_directory_and_alignment(dir);

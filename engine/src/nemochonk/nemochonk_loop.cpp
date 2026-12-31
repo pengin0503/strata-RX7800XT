@@ -566,7 +566,7 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
     const uint32_t lookup_len = prompt_len - 1U;
     if (lookup_len >= prefix_cache_->config().page_size_tokens) {
       const std::span<const TokenId> lookup_tokens(prompt_tokens.data(),lookup_len);
-      auto [match, lease] = prefix_cache_->acquire_prefix(lookup_tokens);
+      auto [match, lease] = prefix_cache_->acquire_prefix(lookup_tokens,backend_.prefix_page_table_required);
       if (match.hit && match.matched_tokens > 0U) {
         if (!backend_.restore_prefix(match)) {
           return fail("Backend restore_prefix failed on coupled prefix-cache hit.");
@@ -705,10 +705,13 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
         const uint64_t checksum =
             backend_.compute_gdp_checksum ? backend_.compute_gdp_checksum(pos) : 0ULL;
         const std::span<const TokenId> prefix_slice(prompt_tokens.data(),pos);
-        const PrefixInsertResult ins = prefix_cache_->insert_prefix(prefix_slice, checksum);
+        const PrefixInsertResult ins = prefix_cache_->insert_prefix(
+            prefix_slice,checksum,/*terminal_snapshot_only=*/true,backend_.prefix_page_table_required);
         if (ins.ok && (ins.inserted_new_pages > 0U || ins.attached_new_gdp_snapshots > 0U) &&
             backend_.save_prefix) {
           if (!backend_.save_prefix(ins, pos)) {
+            // A failed save must not publish a restorable snapshot ID.
+            (void)prefix_cache_->invalidate_snapshot(ins.leaf_node_id,ins.gdp_snapshot_id);
             return fail("Backend save_prefix failed when committing prefix boundary.");
           }
         }

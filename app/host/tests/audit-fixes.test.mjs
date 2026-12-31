@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { build } from 'esbuild';
 async function moduleAt(path) { const result=await build({entryPoints:[fileURLToPath(new URL(path,import.meta.url))],bundle:true,write:false,platform:'node',format:'esm'}); const code=result.outputFiles[0].text; return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`); }
 const {formatModelName,userError}=await moduleAt('../src/lib/format.ts');
-const {versionFit,recommendedVersion}=await moduleAt('../src/lib/model-versions.ts');
+const {versionFit,recommendedVersion,automaticGpuCandidates,selectedHardware}=await moduleAt('../src/lib/model-versions.ts');
 const {memoryReading}=await moduleAt('../src/lib/hardware-summary.ts');
 const {chatMetrics}=await moduleAt('../src/lib/chat-metrics.ts');
 test('model labels preserve real family and remove fixture prefixes from visible failures',()=>{
@@ -45,4 +45,26 @@ test('raw JSON errors identify their line and column across malformed structures
  for(const [text,offset] of [['{\n  "bad": }',11],['{"a": [1,]}',9],['{"a" 1}',5],['{"a":true} extra',11],['{"a": "bad\\q"}',11]])assert.equal(jsonErrorOffset(text),offset,text);
  assert.throws(()=>readConfig('{\n  "bad": }'),/Line 2, column 10/);
  assert.doesNotThrow(()=>readConfig('{"beginner":{},"expert":{}}'));
+});
+
+test('fit uses actual available pools, treats CPU separately, and accepts unsorted catalog recommendations',()=>{
+ const v=(id,diskGb)=>({id,diskGb,contextMax:1048576,kvKbPerToken:0,experts:0});
+ const gpu={memory:{totalGb:32,freeGb:3},accelerator:{usableVramGb:16,combinedVramGb:28,combinedFreeVramGb:5,unified:false,backend:'vulkan'}};
+ assert.equal(versionFit(v('a',8),gpu).zone,'too-big');
+ const cpu={memory:{totalGb:32,freeGb:24},accelerator:{usableVramGb:16,unified:true,backend:'cpu'}};
+ assert.equal(versionFit(v('a',8),cpu).zone,'slower');
+ const roomy={memory:{totalGb:64},accelerator:{usableVramGb:24,unified:false,backend:'cuda'}};
+ assert.equal(recommendedVersion([v('large',16),v('small',4),v('medium',8)],roomy).id,'large');
+});
+
+test('automatic uses dedicated cards; manual subset capacity and backend do not inherit unrelated GPUs',()=>{
+ const amd={id:'amd',vendor:'amd',backend:'vulkan',name:'RX 7800 XT',vramGb:16,freeVramGb:13,unified:false};
+ const nv={id:'nv',vendor:'nvidia',backend:'cuda',name:'RTX 3060',vramGb:12,freeVramGb:10,unified:false};
+ const apu={id:'apu',vendor:'amd',backend:'vulkan',name:'iGPU',vramGb:2,unified:true};
+ const hw={memory:{totalGb:32},accelerator:{backend:'vulkan',usableVramGb:16,combinedVramGb:28,unified:false},gpus:[amd,nv,apu]};
+ assert.deepEqual(automaticGpuCandidates(hw.gpus).map(g=>g.id),['amd','nv']);
+ assert.deepEqual(automaticGpuCandidates([apu]).map(g=>g.id),['apu']);
+ const only=selectedHardware(hw,[nv]);assert.equal(only.accelerator.backend,'cuda');assert.equal(only.accelerator.usableVramGb,12);assert.equal(only.accelerator.combinedVramGb,undefined);
+ const both=selectedHardware(hw,[amd,nv,apu]);assert.equal(both.accelerator.combinedVramGb,28);assert.equal(both.accelerator.combinedFreeVramGb,23);
+ const cpu=selectedHardware(hw,[]);assert.equal(cpu.accelerator.backend,'cpu');assert.equal(cpu.accelerator.usableVramGb,0);
 });

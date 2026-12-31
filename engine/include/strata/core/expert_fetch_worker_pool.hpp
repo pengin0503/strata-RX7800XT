@@ -43,6 +43,8 @@ public:
     template<class Fn> std::shared_ptr<Batch> submit(size_t count, Fn&& fn) {
         if (count == 0) return nullptr;
         std::shared_ptr<Batch> b;
+        size_t wake_count=0;
+        bool wake_all=false;
         try {
             std::unique_lock<std::mutex> lk(mu_);
             if (quit_) return nullptr;
@@ -67,10 +69,14 @@ public:
             // Last potentially throwing step. A nullptr receipt means
             // no worker ever received this batch; caller can fill inline.
             queue_.push_back(b);
+            wake_count=(std::min)(count,workers_.size());
+            wake_all=wake_count==workers_.size() && wake_count>1;
         } catch (const std::bad_alloc&) { return nullptr; }
           catch (const std::length_error&) { return nullptr; }
-        if (count == 1) cv_.notify_one();
-        else cv_.notify_all();
+        // Wake only as many workers as this batch can use, rather than
+        // interrupting all dormant workers for a two- or three-expert layer.
+        if(wake_all)cv_.notify_all();
+        else for(size_t i=0;i<wake_count;++i)cv_.notify_one();
         return b;
     }
 
@@ -96,9 +102,8 @@ public:
         }
         {
             std::unique_lock<std::mutex> lk(b->done_mu);
-            b->done_cv.wait(lk, [&] { return b->remaining.load(std::memory_order_acquire) == 0; });
+            b->done_cv.wait(lk, [&] { return b->finished.load(std::memory_order_acquire); });
         }
-        while (!b->finished.load(std::memory_order_acquire)) cpu_pause();
     }
 
     void wait_and_recycle(std::shared_ptr<Batch>& b) {
@@ -119,7 +124,14 @@ public:
         // orphan a running batch while its source is being closed/reused.
         std::lock_guard<std::mutex> lk(async_mu_);
         for(const auto& v:active_async_)if(v.first==owner)return false;
-        try {active_async_.reserve(active_async_.size()+1);}
+        try {
+            if(active_async_.size()==active_async_.capacity()){
+                const auto cap=active_async_.capacity();
+                const auto max=active_async_.max_size();
+                if(cap==max)return false;
+                active_async_.reserve(cap>max/2?max:(std::max)(size_t(1),cap*2));
+            }
+        }
         catch(const std::bad_alloc&){return false;}
         catch(const std::length_error&){return false;}
         has_async_.store(true,std::memory_order_release);
@@ -185,9 +197,9 @@ private:
                     if (b->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                         {
                             std::lock_guard<std::mutex> lk(b->done_mu);
-                            b->done_cv.notify_all();
+                            b->finished.store(true, std::memory_order_release);
                         }
-                        b->finished.store(true, std::memory_order_release);
+                        b->done_cv.notify_all();
                     }
                 }
             } done_guard{b.get()};

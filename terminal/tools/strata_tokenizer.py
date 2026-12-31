@@ -241,6 +241,7 @@ class Tokenizer:
         self.pre = pre
         self._swift_digits: dict[str, int] | None = None
         self._swift_group_split = None
+        self._swift_group_iter = None
         self._swift_digit_table: bytes | None = None
         # Qwen4-35B-A3B's "qwen4" pre-tokenizer is qwen35's split rule with ignore_merges on, as llama.cpp reads it
         # (src/llama-vocab.cpp: pre_type = QWEN35; ignore_merges = true).
@@ -334,11 +335,22 @@ class Tokenizer:
         # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
         self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
         self._has_nl_special = any("\n" in t for t in self.special_tokens)
+        if os.getenv("STRATA_TOKENIZER_DECIMAL_FAST") == "1":
+            self.enable_decimal_fast()
 
     def enable_swift_decimal(self) -> bool:
-        """Enable only for a tokenizer that came from the pinned Swift GGUF family."""
-        if (self.pre not in ("qwen4", "qwen35") or len(self.tokens) != _SWIFT_QWEN4_VOCAB
-                or any(t[0] in _ASCII_DECIMAL for t in self.special_tokens)):
+        """Keep the existing measured Swift-pack activation."""
+        if self.pre not in ("qwen4", "qwen35") or len(self.tokens) != _SWIFT_QWEN4_VOCAB:
+            return False
+        return self.enable_decimal_fast()
+
+    def enable_decimal_fast(self) -> bool:
+        """Optional equivalent accelerator selected by actual split rule and vocabulary."""
+        if self._swift_digits is not None:
+            return True
+        if pre_tokenizer_kind(self.pre) != "qwen35" or any(
+            t and t[0] in _ASCII_DECIMAL for t in self.special_tokens
+        ):
             return False
         ids = {ch: self.ids[ch] for ch in _ASCII_DECIMAL if ch in self.ids}
         if len(ids) != 10:
@@ -353,8 +365,9 @@ class Tokenizer:
         # Combine only consecutive ASCII digit matches. The original \p{N}
         # alternative still handles all other Unicode numbers one at a time;
         # neither a word/mark nor a punctuation alternative can absorb a digit.
-        self._swift_group_split = regex.compile(
-            QWEN35_PATTERN.replace(r"|\p{N}", r"|[0-9]+|\p{N}", 1)).findall
+        grouped = regex.compile(QWEN35_PATTERN.replace(r"|\p{N}", r"|[0-9]+|\p{N}", 1))
+        self._swift_group_split = grouped.findall
+        self._swift_group_iter = grouped.finditer
         return True
 
     def _swift_grouped(self, text: str) -> bool:
@@ -609,6 +622,8 @@ class Tokenizer:
 
     def _pieces_for(self, text, grouped=False):
         if grouped:
+            if len(text) >= 262144:
+                return (m.group() for m in self._swift_group_iter(text))
             return self._swift_group_split(text)
         if len(text) >= 262144 and self._stream_split is not None:
             return (m.group() for m in self._stream_split(text))
@@ -700,7 +715,7 @@ class Tokenizer:
         return next(iter(initials)) if len(initials) == 1 else None
 
     def _skip_special_search(self, text: str, pat, plain) -> bool:
-        if not isinstance(plain, (list, tuple)) or plain:
+        if not isinstance(plain, (list, tuple)):
             return False
         initial = (self._special_initial if pat is self._special_re else
                    self._always_initial if pat is self._always_re else None)
@@ -773,6 +788,8 @@ class Tokenizer:
         """Return IDs and (character offset, ID count) for special tokens and safe line breaks."""
         marks: list[tuple[int, int]] = []
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, marks), marks
+
+    _builtin_encode_marked = encode_marked
 
     def _encode_count_matching(self, text: str, pat, plain=()) -> int:
         if pat is None:
@@ -905,6 +922,37 @@ def plain_agree_until(a, b, limit: int) -> int:
     return limit
 
 
+def _canonical_plain(plain, n):
+    if not plain:
+        return ()
+    merged=[]
+    for a,b in sorted(map(tuple,plain)):
+        a,b=max(0,a),min(n,b)
+        if a>=b:
+            continue
+        if merged and a<=merged[-1][1]:
+            if b>merged[-1][1]:
+                merged[-1]=(merged[-1][0],b)
+        else:
+            merged.append((a,b))
+    return tuple(merged)
+
+
+class _ResumeMarks:
+    """Packed offsets/counts with a list-like append for the BPE traversal."""
+    __slots__=("ends","counts","char_base","id_base")
+
+    def __init__(self, ends=None, counts=None, char_base=0, id_base=0):
+        self.ends=array("Q") if ends is None else ends
+        self.counts=array("Q") if counts is None else counts
+        self.char_base,self.id_base=char_base,id_base
+
+    def append(self, pair):
+        end,count=pair
+        self.ends.append(self.char_base+end)
+        self.counts.append(self.id_base+count)
+
+
 class PromptEncoder:
     """`tok.encode(text, parse_special=True, plain=...)` for chat prompts, reusing the ids of an earlier prompt.
 
@@ -934,7 +982,7 @@ class PromptEncoder:
     def __init__(self, tok, keep: int = 4):
         self.tok, self.keep = tok, max(1, int(keep))
         # (text, plain spans, ids, mark ends, mark counts)
-        self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
+        self.entries: list[tuple[str, tuple, list[int], array, array]] = []
         self.lock = threading.Lock()
         self._cold_lock = threading.Lock()
         self.last_reused = 0                            # characters taken from an earlier prompt (for tests)
@@ -972,7 +1020,7 @@ class PromptEncoder:
         return False, src, cut_k, best, src[4][cut_k], rest
 
     def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
-        plain = tuple(sorted(map(tuple, plain))) if plain else ()
+        plain = _canonical_plain(plain,len(text))
         source = self._source(text, plain, promote=store)
         if store and len(text) - source[3] > 8192:
             # Only long cache misses wait. Re-check after another request may have
@@ -990,8 +1038,20 @@ class PromptEncoder:
         # external tokenizers whose only promised API is encode_marked.
         if not store and type(self.tok) is Tokenizer:
             tail = self.tok.encode(text[c:], parse_special=True, plain=rest)
+        elif store:
+            resume = _ResumeMarks(src[3][:cut_k+1] if src is not None else None,
+                                  src[4][:cut_k+1] if src is not None else None,c,n)
+            if (type(self.tok) is Tokenizer and
+                getattr(self.tok.encode_marked,"__func__",None) is Tokenizer._builtin_encode_marked):
+                # Record directly into the retained packed mark arrays, not a
+                # list of Python pairs that is split/copied after encoding.
+                tail = self.tok._encode_matching(text[c:],self.tok._special_re,rest,resume)
+            else:
+                tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
+                for mark in marks:
+                    resume.append(mark)
         else:
-            tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
+            tail, _ = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
         if src is None:
             ids = tail
         else:
@@ -1000,13 +1060,7 @@ class PromptEncoder:
         self.last_reused = c
         if not store:
             return ids
-        if src is None:
-            ends, counts = [m[0] for m in marks], [m[1] for m in marks]
-        else:
-            ends = src[3][:cut_k + 1]
-            ends.extend(c + m[0] for m in marks)
-            counts = src[4][:cut_k + 1]
-            counts.extend(n + m[1] for m in marks)
+        ends,counts=resume.ends,resume.counts
         # every rendered prompt starts with the template's header, so sharing a special boundary does not make two
         # prompts one conversation: only the entry whose text is mostly reused is replaced
         old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
@@ -1021,7 +1075,7 @@ class PromptEncoder:
     def count(self, text: str, plain=()) -> int:
         """Token count of `text` with the same prefix reuse as encode(..., store=False), without copying the
         prefix's ids or storing an entry."""
-        plain = tuple(sorted(map(tuple, plain))) if plain else ()
+        plain = _canonical_plain(plain,len(text))
         exact, _, _, c, n, rest = self._source(text, plain)
         if exact:
             self.last_reused = c

@@ -165,11 +165,11 @@ function LegacyChatModelPicker() {
       <button role="menuitem" className="menu__item model-picker-manage" onClick={() => { setOpen(false); setSettingsSection('Models'); go('settings'); }}><Icon name="plus" size={16}/>{tr("Manage API models")}</button>
       {tr(error ? <p className="small inline-error" role="alert">{tr(error)}</p> : null)}
     </FloatingMenu> : null)}
-    <Dialog open={!!version} compact title={tr(status?.busy ? `${status.label} ${version?.name ?? ''}` : `Switch to ${version?.name ?? ''}?`)} onClose={() => !pending && setSelected(null)} actions={<><Btn disabled={pending} onClick={() => setSelected(null)}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={pending || status?.busy || !status?.installed || tooBig || !lifecycle.allowed} onClick={() => void apply()}>{tr(pending ? 'Working…' : status?.busy ? status.label : status?.action)}</Btn></>}>
+    <Dialog open={!!version} compact title={tr(status?.busy ? `${status.label} ${version?.name ?? ''}` : `Switch to ${version?.name ?? ''}?`)} onClose={() => !pending && setSelected(null)} actions={<><Btn disabled={pending} onClick={() => setSelected(null)}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={pending || status?.busy || !status?.installed || !lifecycle.allowed} onClick={() => void apply()}>{tr(pending ? 'Working…' : status?.busy ? status.label : status?.action)}</Btn></>}>
       {tr(version ? <div className="stack stack--sm"><p><strong>{tr(version.family)}</strong><br /><span className="small muted">{tr(version.name)} · {tr(version.quant)} · {tr(safeDiskGb(version.diskGb))}</span></p>
         <p className="small">{tr("This switches the model version for all chats. Your conversations stay saved.")}</p>
         {tr(status?.busy ? <><Bar value={safePct} label={tr(version.progress?.stage ?? status.label)}/><span className="sr-only" role="status" aria-live="polite" key={switchStage}>{switchStage}</span></> : null)}
-        {tr(tooBig ? <p className="small inline-error" role="alert">{tr("This version needs more memory at the current context. Choose a smaller version or reduce context in Engine.")}</p> : null)}
+        {tr(tooBig ? <p className="small inline-error" role="status">{tr("The current memory estimate is high. Actual engine checks run before loading; a shorter context may help.")}</p> : null)}
         {tr(!lifecycle.allowed ? <p className="small muted" role="status">{tr(lifecycle.reason)}</p> : null)}
         {tr(error || version.error ? <ErrorNotice message={error || version.error!}/> : null)}
       </div> : null)}

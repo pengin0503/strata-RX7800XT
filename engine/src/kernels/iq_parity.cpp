@@ -13,6 +13,9 @@
 // activation rounding (a few 1e-3 relative), for 1 to 8 columns, every column of a multi-column call bitwise
 // equal to a one-column call on it.
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/dense_formats.hpp"
+#include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
@@ -65,6 +68,35 @@ int main(int argc, char** argv) {
             double num = 0, den = 0;
             for (size_t i = 0; i < ref.size(); ++i) { num += std::fabs(got[i] - ref[i]); den += std::fabs(ref[i]); }
             dq_err = num / (den + 1e-30);
+        }
+        if (strata::kernels::dense_formats::get(type).expansion == strata::kernels::dense_formats::Expansion::flat &&
+            strata::kernels::iq_supported(type) && cols % 256 == 0 && rows > 1) {
+            // Compare the actual pitched destination with one direct FP32 decode,
+            // not a half->BF16 conversion (which would round twice).
+            const int n = std::min(rows - 1, 3), ld = cols + 3;
+            uint16_t* d16 = nullptr;
+            cudaMalloc(&d16, size_t(n) * ld * 2);
+            std::vector<float> f32(ref.size());
+            cudaStreamSynchronize(s);
+            cudaMemcpy(f32.data(), dq, f32.size() * 4, cudaMemcpyDeviceToHost);
+            for (bool bf : {false, true}) {
+                cudaMemsetAsync(d16, 0xa5, size_t(n) * ld * 2, s);
+                const bool launched = strata::kernels::iq_dequant_rows16(type,dw,1,n,cols,ld,d16,bf,s);
+                cudaStreamSynchronize(s);
+                std::vector<uint16_t> got(size_t(n)*ld);
+                cudaMemcpy(got.data(),d16,got.size()*2,cudaMemcpyDeviceToHost);
+                size_t bad = !launched;
+                for (int r=0;r<n;++r) {
+                    for (int c=0;c<cols;++c) {
+                        const float v=f32[size_t(r+1)*cols+c];
+                        const uint16_t want=bf?strata::kernels::bf16_from_f32(v):strata::kernels::f16_from_f32(v);
+                        if (got[size_t(r)*ld+c]!=want) ++bad;
+                    }
+                    for(int c=cols;c<ld;++c) if(got[size_t(r)*ld+c]!=0xa5a5u) ++bad;
+                }
+                if (bad) { std::printf("%s pitched %s: %zu mismatches\n",nm,bf?"BF16":"F16",bad); ++failures; }
+            }
+            cudaFree(d16);
         }
         // the dot, ncols 1..8: each column of an ncols call bitwise equal to a one-column call on it (the
         // exact multi-column layout, the default), all of them within the activation rounding of the float product

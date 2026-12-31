@@ -174,6 +174,8 @@ struct NemoChonkBackend {
   // Phase 6/7 optional extensions (safe empty defaults for 100% backward compatibility)
   MtpDraftHiddenFn mtp_draft_hidden;
   RestoreSnapshotPrefixFn restore_snapshot_prefix;
+  // An ID-based backend may avoid constructing an unused full KV page table.
+  bool prefix_page_table_required=true;
 };
 
 struct NemoChonkLoopConfig {

@@ -758,7 +758,14 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
             ("engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp", "enum class LmHeadQuantW3"),
             ("engine/src/glimmer/hip/glimmer_lmhead_w3_gfx1101.hpp", "sanitize_logit_w3"),
             ("engine/src/glimmer/glimmer_vocab_shortlist_lmhead.hpp", "lmhead_row_bytes_for_ggml_type"),
-            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "case 42: blk = 64ULL;  bpb = 18ULL;"),
+            # The active HIP loader now uses the same wire registry as the
+            # native loader. Require the call chain, not obsolete duplicate
+            # literal geometry; the host GGUF fixture exercises Q2_0 bytes.
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", '#include "glimmer_runtime_gguf_map.hpp"'),
+            ("engine/src/glimmer/glimmer_e2e_runner.cpp", "GgufParsedFile gguf_"),
+            ("engine/src/glimmer/glimmer_runtime_gguf_map.hpp", "gguf_wire_layout(qtype)"),
+            ("engine/src/glimmer/glimmer_runtime_gguf_map.hpp", "fixed_block_wire_bytes(wire->elements,wire->bytes,n_elem,row_width)"),
+            ("engine/src/glimmer/glimmer_runtime_gguf_map.hpp", "tensor_nbytes_checked(e.qtype,ne,e.dims[0],e.n_bytes)"),
             ("terminal/strata_control/gguf_preflight.py", "GSQ_RCO_14_TYPES"),
             ("terminal/strata_control/gguf_preflight.py", "estimate_gsq_rco_vram_split"),
             ("tests/test_speed_quality_s11p57.cpp", "test_gsq_rco_14_type_specs_and_alignment"),

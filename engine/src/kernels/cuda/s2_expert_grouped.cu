@@ -168,9 +168,18 @@ void launch_hit_swiglu_q8(bool fast, float* gate_up, uint8_t* h_q8_0, float* h_s
     if (fast && x_scales != nullptr && swiglu_q8_on()) {
         const long long n_blocks = pairs >> 5;
         const int warps = THREADS / 32;
-        swiglu_quantize_q8_0_scaled_kernel<<<(unsigned) ((n_blocks + warps - 1) / warps), THREADS, 0, cs>>>(
-            gate_up, pairs, h_q8_0, h_scales);
+        if (swilu_quantize_no_product_enabled())
+            swiglu_quantize_q8_0_scaled_kernel<false><<<(unsigned) ((n_blocks + warps - 1) / warps), THREADS, 0, cs>>>(
+                gate_up, pairs, h_q8_0, h_scales);
+        else
+            swiglu_quantize_q8_0_scaled_kernel<true><<<(unsigned) ((n_blocks + warps - 1) / warps), THREADS, 0, cs>>>(
+                gate_up, pairs, h_q8_0, h_scales);
         check(tag, stream);
+    } else if (swilu_quantize_no_product_enabled()) {
+        if (x_scales)
+            swilu_quantize_q8_0_scaled(gate_up, gate_up + pairs, nullptr, pairs, 1, h_q8_0, h_scales, stream);
+        else
+            swilu_quantize_q8_0(gate_up, gate_up + pairs, nullptr, pairs, 1, h_q8_0, stream);
     } else {
 #if defined(STRATA_EXPERIMENTAL_SM60)
         if (strata::kernels::fuse_decode()) {

@@ -44,6 +44,10 @@ namespace strata::glimmer::mckp {
 enum class GgmlType : int32_t {
   kF32 = static_cast<int32_t>(quant::Type::F32),
   kF16 = static_cast<int32_t>(quant::Type::F16),
+  kQ4_1 = static_cast<int32_t>(quant::Type::Q4_1),
+  kQ5_0 = static_cast<int32_t>(quant::Type::Q5_0),
+  kQ5_1 = static_cast<int32_t>(quant::Type::Q5_1),
+  kIQ4_NL = static_cast<int32_t>(quant::Type::IQ4_NL),
   kQ4_0 = static_cast<int32_t>(quant::Type::Q4_0),
   kQ8_0 = static_cast<int32_t>(quant::Type::Q8_0),
   kQ2_K = static_cast<int32_t>(quant::Type::Q2_K),
@@ -75,7 +79,14 @@ struct QuantBlockSpec {
 [[nodiscard]] constexpr QuantBlockSpec quant_spec(GgmlType t) noexcept {
   switch (t) {
     case GgmlType::kQ4_0:
+    case GgmlType::kIQ4_NL:
       return {t, 32, 18, 2, 0, false};
+    case GgmlType::kQ4_1:
+      return {t, 32, 20, 2, 0, true};
+    case GgmlType::kQ5_0:
+      return {t, 32, 22, 2, 0, false};
+    case GgmlType::kQ5_1:
+      return {t, 32, 24, 2, 0, true};
     case GgmlType::kQ8_0:
       return {t, 32, 34, 2, 0, false};
     case GgmlType::kQ2_K:
@@ -162,29 +173,8 @@ static_assert(GlimmerConfig::kKvDim % 256U == 0U);
 }
 
 [[nodiscard]] constexpr bool is_supported_ggml_type(uint32_t raw_type) noexcept {
-  switch (static_cast<GgmlType>(raw_type)) {
-    case GgmlType::kF32:
-    case GgmlType::kF16:
-    case GgmlType::kQ4_0:
-    case GgmlType::kQ8_0:
-    case GgmlType::kQ2_K:
-    case GgmlType::kQ3_K:
-    case GgmlType::kQ4_K:
-    case GgmlType::kQ5_K:
-    case GgmlType::kQ6_K:
-    case GgmlType::kIQ2_XXS:
-    case GgmlType::kIQ2_XS:
-    case GgmlType::kIQ3_XXS:
-    case GgmlType::kIQ1_S:
-    case GgmlType::kIQ3_S:
-    case GgmlType::kIQ2_S:
-    case GgmlType::kIQ4_XS:
-    case GgmlType::kIQ1_M:
-    case GgmlType::kBF16:
-    case GgmlType::kQ2_0:
-      return true;
-  }
-  return false;
+  const auto spec=quant_spec(static_cast<GgmlType>(raw_type));
+  return spec.qk!=0 && spec.block_bytes!=0;
 }
 
 [[nodiscard]] constexpr std::size_t row_bytes(GgmlType t, std::size_t n_in) noexcept {
@@ -505,6 +495,30 @@ inline void dequantize_iq3_xxs_block(const uint8_t* blk, float* y) noexcept {
       for (std::size_t b = 0; b < nb; ++b) {
         strata::dequantize_q4_0(p + b * spec.block_bytes, dst.data() + b * spec.qk);
       }
+      return true;
+    case GgmlType::kQ4_1:
+      for (size_t b = 0; b < nb; ++b) {
+        const uint8_t* blk=p+b*spec.block_bytes;
+        const float d=strata::fp16_to_fp32(strata::read_u16(blk));
+        const float m=strata::fp16_to_fp32(strata::read_u16(blk+2));
+        float* y=dst.data()+b*spec.qk;
+        for(size_t j=0;j<16;++j) {
+          y[j]=d*float(blk[4+j]&15u)+m;
+          y[j+16]=d*float(blk[4+j]>>4u)+m;
+        }
+      }
+      return true;
+    case GgmlType::kQ5_0:
+      for (size_t b=0;b<nb;++b)
+        strata::dequantize_q5_0(p+b*spec.block_bytes,dst.data()+b*spec.qk);
+      return true;
+    case GgmlType::kQ5_1:
+      for (size_t b=0;b<nb;++b)
+        strata::dequantize_q5_1(p+b*spec.block_bytes,dst.data()+b*spec.qk);
+      return true;
+    case GgmlType::kIQ4_NL:
+      for (size_t b=0;b<nb;++b)
+        strata::dequantize_iq4_nl(p+b*spec.block_bytes,dst.data()+b*spec.qk);
       return true;
     case GgmlType::kQ8_0:
       for (std::size_t b = 0; b < nb; ++b) {

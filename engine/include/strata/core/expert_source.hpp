@@ -23,6 +23,8 @@
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/stage_read_fence.hpp"
+#include "strata/core/stage_directory.hpp"
+#include "strata/core/expert_io_queue.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
@@ -43,6 +45,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <string>
 #include <vector>
@@ -1223,6 +1226,7 @@ private:
     std::vector<std::unique_ptr<uint8_t[], StageBufFree>> stage_buf_;
     std::vector<int64_t> stage_key_;
     std::vector<uint64_t> stage_epoch_, stage_used_;
+    StageAgeOrder stage_age_order_;
     std::vector<char> stage_busy_;            ///< being filled (outside stage_mu_): never a victim
     std::condition_variable stage_cv_;
     int fetch_threads_ = 8;
@@ -1278,6 +1282,10 @@ private:
     float io_minconf_ = 0.5f;                          ///< STRATA_IO_PF_MINCONF: the bar with an empty queue
     uint64_t io_budget_fixed_ = 0;                     ///< STRATA_IO_PF_BUDGET_MB (0: auto from the measured rates)
     double io_budget_frac_ = 0.5;                      ///< STRATA_IO_PF_BUDGET_FRAC: share of what the drive can read in a window
+    std::unordered_set<int64_t> io_job_keys_;           ///< same owner/lock as io_jobs_
+    std::atomic<bool> io_pf_sort_conf_{false};
+    std::atomic<size_t> io_enqueue_max_q_{512u};
+    void refresh_io_pf_env_snapshots() noexcept;
     std::vector<IoJob> io_jobs_;                       ///< (under io_mu_) admitted, not yet started
     uint64_t io_q_bytes_ = 0;                          ///< (under io_mu_) their bytes
     uint64_t io_win_bytes_ = 0;                        ///< (under io_mu_) admitted in the current window

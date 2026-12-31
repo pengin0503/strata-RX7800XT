@@ -78,10 +78,13 @@ export function parseWindowsProcessors(raw, arch) {
 
 export function parseNvidiaDevices(raw) {
   if (typeof raw !== 'string' || !raw.trim()) return [];
+  const seen=new Set();
   return raw.split('\n').flatMap(line => {
-    const [index, uuid, bus, name, memory, driver] = line.split(',').map(s => s.trim());
+    const [index, uuid, bus, name, memory, driver, computeCap, free] = line.split(',').map(s => s.trim());
     const idx = number(index);
-    if (!uuid?.startsWith('GPU-') || !name || idx === null || !Number.isInteger(idx) || idx < 0) return [];
+    if (!uuid?.startsWith('GPU-') || !name || idx === null || !Number.isInteger(idx) || idx < 0 || seen.has(uuid)) return [];
+    seen.add(uuid);
+    const cap=/^(\d+)\.(\d+)$/.exec(computeCap??''),total=positive(memory),available=positive(free);
     return [{
       id: uuid,
       index: idx,
@@ -89,7 +92,10 @@ export function parseNvidiaDevices(raw) {
       busId: normalizePciBus(bus) ?? undefined,
       vendor: 'nvidia',
       name,
-      vramGb: round((positive(memory) ?? 0) / 1024, 1),
+      vramGb: round((total ?? 0) / 1024, 1),
+      ...(total>0?{vramTotalGb:total/1024}:{}),
+      ...(total>0&&available!==null&&available<=total?{freeVramGb:available/1024}:{}),
+      ...(cap?{arch:'sm_'+cap[1]+cap[2],archEvidence:'driver'}:{}),
       unified: false,
       backend: 'cuda',
       driver,
@@ -189,35 +195,70 @@ export function pickGpuTemperature(inputs) {
   return chosen ? chosen.milli / 1000 : null;
 }
 
-const PCI_BUS_RE = /^[0-9a-fA-F:.]+$/;
-export async function detectDrmGpus() {
-  const result = [];
-  for (const card of (await list('/sys/class/drm')).filter(n => /^card\d+$/.test(n))) {
-    const device = `/sys/class/drm/${card}/device`;
+/** Exact PCI identity from KFD topology. A CPU node has no gfx target;
+ * duplicate location records are ambiguous and never certify a device. */
+export function parseKfdNode(raw) {
+ const p=new Map();
+ for(const line of String(raw??'').split('\n')){
+  const m=/^(\w+)\s+(\d+)\s*$/.exec(line);
+  if(m&&!p.has(m[1]))p.set(m[1],Number(m[2]));
+ }
+ const version=integerRange(p.get('gfx_target_version'),1,999999),domain=integerRange(p.get('domain'),0,65535),location=integerRange(p.get('location_id'),0,65535);
+ if(version===null||domain===null||location===null)return null;
+ const hex=(n,width)=>n.toString(16).padStart(width,'0');
+ const busId=hex(domain,4)+':'+hex(location>>8,2)+':'+hex((location>>3)&31,2)+'.'+(location&7);
+ const arch='gfx'+Math.floor(version/10000)+Math.floor(version/100%100).toString(16)+(version%100).toString(16);
+ return {busId,arch};
+}
+export async function readKfdTopology({root='/sys/class/kfd/kfd/topology/nodes',listNodes=list,readAttr=read}={}) {
+ const ids=(await listNodes(root)).filter(n=>/^\d+$/.test(n));
+ const rows=await Promise.all(ids.map(async n=>parseKfdNode(await readAttr(root+'/'+n+'/properties'))));
+ const found=new Map(),ambiguous=new Set();
+ for(const row of rows){
+  if(!row||ambiguous.has(row.busId))continue;
+  if(found.has(row.busId)){found.delete(row.busId);ambiguous.add(row.busId);continue;}
+  found.set(row.busId,row);
+ }
+ return found;
+}
+const integratedAmdIds=new Set(['0x1586','0x150e','0x15bf','0x15c8','0x164f','0x1900','0x1901','0x1114','0x1902','0x164e','0x1681','0x1638','0x1636','0x15d8','0x15e7']);
+const integratedAmdArchs=new Set(['gfx1035','gfx1036','gfx1037','gfx1103','gfx1150','gfx1151','gfx1152','gfx90c']);
+export function amdUnifiedByIdentity(gpu){return gpu.vendor==='amd'&&(integratedAmdIds.has(gpu.deviceId)||integratedAmdArchs.has(gpu.arch));}
+export async function detectDrmGpus({root='/sys/class/drm',listCards=list,resolve=realpath,readAttr=read,runProbe=probe}={}) {
+ const cards=(await listCards(root)).filter(n=>/^card\d+$/.test(n));
+ if(!cards.length)return [];
+ const names=new Map();
+ // A single lspci call covers every GPU. Use domain-qualified IDs to avoid
+ // accidentally merging cards on different PCI roots.
+ const pci=await runProbe('lspci',['-D'],2000);
+ for(const line of String(pci??'').split('\n')){
+  const match=/^(\S+)\s+[^:]+:\s*(.+)$/.exec(line),bus=normalizePciBus(match?.[1]);
+  if(bus)names.set(bus,match[2]);
+ }
+ const result=await Promise.all(cards.map(async card=>{
+    const device=root+'/'+card+'/device';
     let resolved;
-    try { resolved = await realpath(device); } catch { continue; }
-    const busId = resolved.split('/').at(-1) ?? '';
-    const vendorId = (await read(`${device}/vendor`)).toLowerCase();
-    const vendor = { '0x1002': 'amd', '0x8086': 'intel', '0x10de': 'nvidia' }[vendorId] ?? 'unknown';
-    const name = PCI_BUS_RE.test(busId) ? await probe('lspci', ['-s', busId], 2000) : '';
-    let bytes = number(await read(`${device}/mem_info_vram_total`));
-    if (bytes === null && vendor === 'intel') {
-      bytes = number(await read(`${device}/tile0/physical_vram_size_bytes`)) ?? number(await read(`${device}/lmem_total_bytes`));
+    try { resolved=await resolve(device); } catch{return null;}
+    const busId=normalizePciBus(resolved.split('/').at(-1)??'');
+    const [vendorId,devId,total,used]=await Promise.all(['vendor','device','mem_info_vram_total','mem_info_vram_used'].map(k=>readAttr(device+'/'+k)));
+    const vendor={'0x1002':'amd','0x8086':'intel','0x10de':'nvidia'}[String(vendorId).toLowerCase()]??'unknown';
+    let bytes=positive(total);
+    if(bytes===null&&vendor==='intel'){
+      const [tile,lmem]=await Promise.all([readAttr(device+'/tile0/physical_vram_size_bytes'),readAttr(device+'/lmem_total_bytes')]);
+      bytes=positive(tile)??positive(lmem);
     }
-    if (!isComputeAdapter(vendor, bytes)) continue;
-    result.push({
-      id: `drm:${busId}`,
-      index: result.length,
-      busId,
-      vendor,
-      name: name.replace(/^[^ ]+\s+[^:]+:\s*/, '') || `${vendor.toUpperCase()} GPU`,
-      vramGb: bytes === null || bytes < 0 ? 0 : round(bytes / 1024 ** 3, 1),
-      unified: vendor === 'intel' && !(bytes > 0),
-      backend: 'vulkan',
-      sensorPath: device,
-    });
-  }
-  return result;
+    if(!isComputeAdapter(vendor,bytes))return null;
+    const usedBytes=positive(used),deviceId=String(devId??'').toLowerCase();
+    const name=(busId&&names.get(busId))||vendor.toUpperCase()+' GPU';
+    const unified=vendor==='intel'&&!(bytes>0) || amdUnifiedByIdentity({vendor,deviceId});
+    return {id:'drm:'+(busId??card),busId:busId??undefined,vendor,name,deviceId,
+      vramGb:bytes===null?0:round(bytes/1024**3,1),
+      ...(bytes>0?{vramTotalGb:bytes/1024**3}:{}),
+      ...(bytes>0&&usedBytes!==null&&usedBytes<=bytes?{freeVramGb:(bytes-usedBytes)/1024**3}:{}),
+      unified,backend:'vulkan',sensorPath:device};
+ }));
+ const seen=new Set();
+ return result.filter(row=>row&&!seen.has(row.id)&&seen.add(row.id)).map((row,index)=>({...row,index}));
 }
 
 const PCIE_SPEED_TO_GEN = { 2.5: 1, 5: 2, 8: 3, 16: 4, 32: 5, 64: 6 };

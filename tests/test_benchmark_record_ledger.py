@@ -159,6 +159,58 @@ class TestBenchmarkRecordLedger(unittest.TestCase):
             self.assertEqual(entries[0]["timestamp_utc"], "2026-12-10T10:00:00Z")
             self.assertEqual(entries[0]["kind"], ledger.KIND_M9)
 
+    def test_batch_ingest_matches_sequential_and_deduplicates(self):
+        with tempfile.TemporaryDirectory() as td:
+            batch = Path(td) / "batch.jsonl"
+            serial = Path(td) / "serial.jsonl"
+            records = [_make_m9(adapter=f"case_{i}") for i in range(40)]
+            records += records[5:10]
+            kwargs = dict(run_id="group", timestamp_utc="2027-01-01T00:00:00Z")
+            expected = [ledger.ingest_record(serial, r, **kwargs) for r in records]
+            got = ledger.ingest_records(batch, records, **kwargs)
+            self.assertEqual(got, expected)
+            self.assertEqual(batch.read_bytes(), serial.read_bytes())
+            self.assertEqual(ledger.read_ledger(batch, run_id="other"), [])
+            self.assertEqual(ledger.read_ledger(batch, run_id="group"), ledger.read_ledger(batch))
+
+    def test_batch_validation_precedes_append(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "ledger.jsonl"
+            ledger.ingest_record(path, _make_m9())
+            prior = path.read_bytes().rstrip(b"\n")
+            path.write_bytes(prior)
+            with self.assertRaises(ValueError):
+                ledger.ingest_records(path, [_make_m9(adapter="new"), {}])
+            self.assertEqual(path.read_bytes(), prior)
+            result = ledger.ingest_records(path, [_make_m9(adapter="new"), _make_m9()])
+            self.assertEqual([r["appended"] for r in result], [True,False])
+            self.assertEqual(len(ledger.read_ledger(path)), 2)
+
+    def test_repeatable_cli_inputs_and_group_filter(self):
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/"ledger.jsonl"
+            one=Path(td)/"one.json"; two=Path(td)/"two.json"
+            one.write_text(json.dumps(_make_m9(adapter="one")),encoding="utf-8")
+            two.write_text(json.dumps(_make_m9(adapter="two")),encoding="utf-8")
+            cmd=[sys.executable,str(TOOLS_DIR/"benchmark_record_ledger.py"),"ingest","--ledger",str(path),"--run-id","batch"]
+            result=json.loads(subprocess.check_output(cmd+["--input",str(one),"--input",str(two),"--input",str(one)]))
+            self.assertEqual(result["appended"],2)
+            self.assertEqual([r["duplicate"] for r in result["records"]],[False,False,True])
+            self.assertEqual(len(ledger.read_ledger(path,run_id="batch")),2)
+
+    def test_multiprocess_dedup_locked(self):
+        import concurrent.futures
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "ledger.jsonl"
+            source = Path(td) / "input.json"
+            source.write_text(json.dumps(_make_m9()), encoding="utf-8")
+            cmd = [sys.executable, str(TOOLS_DIR / "benchmark_record_ledger.py"),
+                   "ingest", "--ledger", str(path), "--input", str(source)]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                reports = list(ex.map(lambda _: json.loads(subprocess.check_output(cmd)), range(16)))
+            self.assertEqual(sum(r["appended"] for r in reports), 1)
+            self.assertEqual(len(ledger.read_ledger(path)), 1)
+
     def test_cross_audit_all_gates_accept_and_power_math(self) -> None:
         bundle = [
             (ledger.KIND_TRACK1, _make_track1_raw(tok_per_s=60.0, avg_power_w=200.0)),

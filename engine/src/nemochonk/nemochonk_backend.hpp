@@ -11,13 +11,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <limits>
+#include <initializer_list>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace strata::nemochonk {
-namespace cpu { struct PackedGgufExpertPair; struct PackedGgufDenseFfnWeights; class PackedGgufCpuMatrixView; }
+namespace cpu { struct PackedGgufExpertPair; struct PackedGgufDenseFfnWeights; class PackedGgufCpuMatrixView; struct PackedGgufGdpWeights; struct PackedGgufDsaWeights; struct PackedGgufMoeWeights; }
 
 // ============================================================================
 // Model Dimensions (Production 95B-A7B AND Compact Synthetic Test Configs)
@@ -148,6 +150,39 @@ struct NemoChonkModelDims {
       return fail("invalid MoE dimensions");
     }
 
+    // Check only physical integer/addressability bounds, not arbitrary
+    // architecture names or model-size limits. The current CPU operator
+    // APIs express rows/columns in uint32_t and allocate float arrays.
+    auto fits=[](std::initializer_list<uint32_t> factors,uint64_t limit) {
+      uint64_t value=1;
+      for(uint32_t f:factors) {
+        if(!f||value>limit/f)return false;
+        value*=f;
+      }
+      return true;
+    };
+    constexpr uint64_t projection_limit=std::numeric_limits<uint32_t>::max();
+    constexpr uint64_t float_limit=std::numeric_limits<size_t>::max()/sizeof(float);
+    if(!fits({gdp_num_qk_heads,gdp_qk_dim},projection_limit)||
+       !fits({gdp_num_qk_heads,gdp_householder_order,gdp_qk_dim},projection_limit)||
+       !fits({gdp_num_v_heads,gdp_householder_order,gdp_v_dim},projection_limit)||
+       !fits({gdp_num_v_heads,gdp_householder_order},projection_limit)||
+       !fits({gdp_num_v_heads,gdp_v_dim},projection_limit)||
+       !fits({dsa_num_heads,dsa_head_dim},projection_limit)||
+       !fits({dsa_indexer_heads,dsa_indexer_head_dim},projection_limit)||
+       !fits({gdp_num_v_heads,gdp_v_dim,gdp_qk_dim},float_limit)||
+       !fits({dim,gdp_conv_kernel},float_limit)||
+       !fits({wide_residuals,dim},float_limit)||
+       !fits({dim,hidden_dim},float_limit)||
+       !fits({dim,vocab_size},float_limit)||
+       !fits({dim,moe_expert_latent_dim},float_limit)||
+       !fits({moe_expert_hidden_dim,moe_expert_latent_dim},float_limit)||
+       !fits({dim,gdp_num_qk_heads,gdp_householder_order,gdp_qk_dim},float_limit)||
+       !fits({dim,gdp_num_v_heads,gdp_householder_order,gdp_v_dim},float_limit)||
+       !fits({dim,dsa_num_heads,dsa_head_dim},float_limit)||
+       !fits({dim,dsa_indexer_heads,dsa_indexer_head_dim},float_limit))
+      return fail("model geometry exceeds physical projection/address extent");
+
     uint32_t c_gdp = 0U;
     uint32_t c_dsa = 0U;
     uint32_t c_moe = 0U;
@@ -220,6 +255,7 @@ struct GdpStepWeights {
   const float* rms_weight = nullptr;    // [gdp_v_dim] (optional; defaults to 1.0f)
   const float* w_out = nullptr;         // [dim, gdp_num_v_heads * gdp_v_dim]
   float rms_eps = 1.0e-6f;
+  const cpu::PackedGgufGdpWeights* packed_wire=nullptr;
 };
 
 // Weights for one DSA sparse-MQA sublayer step (single KV head + FP8 indexer).
@@ -234,6 +270,7 @@ struct DsaStepWeights {
   float sm_scale = 0.0f;                   // 0 => 1 / sqrt(dsa_head_dim)
   bool indexer_use_relu = true;
   bool apply_rope = true;
+  const cpu::PackedGgufDsaWeights* packed_wire=nullptr;
 };
 
 struct DsaStepDiagnostics {
@@ -267,6 +304,7 @@ struct MoeStepWeights {
   // Explicit resident wire-decoded CPU experts; each up/down tensor may
   // have a different real GGUF format. Never treat these as GPU transfers.
   std::span<const cpu::PackedGgufExpertPair> packed_cpu_experts{};
+  const cpu::PackedGgufMoeWeights* packed_wire=nullptr;
 
 };
 
@@ -471,6 +509,11 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
                              std::span<const float> lm_head_bias,
                              std::span<float> logits_out);
 
+  bool lm_head_logits_packed_batch(std::span<const float> hidden_tokens,
+                                   const cpu::PackedGgufCpuMatrixView& lm_head_weight,
+                                   std::span<const float> lm_head_bias,
+                                   std::span<float> logits_tokens);
+
   bool snapshot_state(NemoChonkStateSnapshot& out) const override;
   bool restore_state(const NemoChonkStateSnapshot& snap) override;
 
@@ -533,6 +576,7 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
   std::vector<float> scratch_moe_hidden_;
   std::vector<float> scratch_wire_row_;
   std::vector<float> scratch_moe_shared_hidden_;
+  std::vector<float> scratch_moe_shared_out_;
   std::vector<float> scratch_moe_routed_out_;
   std::vector<float> scratch_dense_hidden_;
   std::vector<float> scratch_dense_gate_;

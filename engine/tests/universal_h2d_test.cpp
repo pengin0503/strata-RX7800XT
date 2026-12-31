@@ -448,6 +448,7 @@ void stage_multiple_stream_receipts() {
     int creates=0,records=0,queries=0,completions=0,retires=0,syncs=0;
     std::unordered_map<void*,bool> busy;
     bool mark_ready=false,fail_create=false,fail_record=false,fail_sync=false,fail_complete=false;
+    bool prefer_owner=false;
     auto note=[&](int dev,void* stream) {
         return record_stage_read(bank,dev,stream,0,1,9,
             [&](StageReadEvent& old){++queries;if(mark_ready)busy[old.event]=false;return busy[old.event]?1:0;},
@@ -455,7 +456,7 @@ void stage_multiple_stream_receipts() {
             [&](StageReadEvent& old){++retires;if(fail_complete)return 7;busy.erase(old.event);old.live=0;return 0;},
             [&](void*& out){++creates;out=fail_create?nullptr:reinterpret_cast<void*>(uintptr_t(100+creates));return fail_create?4:0;},
             [&](void* ev,void*){CHECK(!busy[ev]);++records;busy[ev]=true;return fail_record?5:0;},
-            [&](void*){++syncs; if(fail_sync)return 8;for(auto& kv:busy)kv.second=false;return 0;});
+            [&](void*){++syncs; if(fail_sync)return 8;for(auto& kv:busy)kv.second=false;return 0;},prefer_owner);
     };
     CHECK(note(0,a)==0 && creates==1 && records==1 && !queries && !completions && !syncs);
     CHECK(note(0,a)==0 && creates==2 && records==2 && queries==1 && !completions && !syncs);
@@ -480,6 +481,18 @@ void stage_multiple_stream_receipts() {
     CHECK(note(1,b)==0 && syncs==3);
     fail_sync=true;
     CHECK(note(1,b)==8);
+    // Opt-in local event reuse: all four receipts live, owners alternate.
+    // The fifth submission needs no foreign-device retire/create.
+    bank={};busy.clear();creates=records=queries=completions=retires=syncs=0;
+    prefer_owner=true;mark_ready=fail_create=fail_record=fail_sync=fail_complete=false;
+    for(int i=0;i<4;++i)CHECK(note(i%2,a)==0);
+    bank.next=0;
+    CHECK(note(1,b)==0 && creates==4 && completions==1 && retires==0);
+    // When a foreign-device handle is idle, use it before blocking on
+    // any of the other pending ones.
+    bank.slots[2].live=0;busy[bank.slots[2].event]=false;
+    CHECK(note(2,b)==0 && creates==5 && completions==1 && retires==1);
+
 }
 int main() {
     stage_multiple_stream_receipts();

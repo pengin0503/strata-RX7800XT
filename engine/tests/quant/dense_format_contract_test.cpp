@@ -46,7 +46,8 @@ int main(int argc, char** argv) {
         check(!d::valid_slice(t, 0, 2, be, be - 1, 2));
         check(!d::valid_slice(t, INT64_MAX, 1, be, be, 2));
         check(!d::valid_slice(t, 0, INT64_MAX, be, be, 4));
-        check(d::valid_slice(t, 0, 3, be, be + 8, 2) == d::group(f.expansion));
+        check(d::valid_slice(t, 0, 3, be, be + 8, 2));
+        check(d::valid_slice(t, 0, 3, be, be + 1, 2));
     }
     check(count == 19 && trial == 2);
     const bool expect_trial = argc == 2 && std::strcmp(argv[1], "--q4-1-opt-in") == 0;

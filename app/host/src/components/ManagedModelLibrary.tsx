@@ -66,9 +66,9 @@ export function ManagedModelLibrary({ contextOverride, familyOverride, selectedV
     function memoryNote(v: ModelVariant) {
         if (!['installed', 'loaded'].includes(v.state) && !v.installedAt)
             return;
-        const memory = planMemory(estimate(v, hardware, execution(undefined, context)), hardware, 'shared');
-        if (memory && Number.isFinite(memory.ssd) && memory.ssd > .05)
-            return 'SSD spill likely. Part of this model may be read from storage, so responses can be slower.';
+        const memory = planMemory(estimate(v, hardware, execution(undefined, context)), hardware, 'shared',1,false);
+        if (memory && memory.total>memory.budget)
+            return 'Estimated RAM/VRAM shortfall. Review placement and context; storage spill is not assumed.';
     }
     async function act(action: () => Promise<boolean | void>) {
         if (pendingRef.current) return;

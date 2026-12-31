@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
+import heapq
 import json
 import math
 import sqlite3
@@ -134,7 +135,7 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return default
     try:
         f = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return f if math.isfinite(f) else default
 
@@ -142,6 +143,13 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
 def _safe_int(val: Any, default: int = 0) -> int:
     if val is None or val == "" or isinstance(val, bool):
         return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        try:
+            return int(val)
+        except ValueError:
+            pass
     try:
         f = float(val)
         if not math.isfinite(f):
@@ -188,7 +196,7 @@ def _load_string_map(conn: sqlite3.Connection) -> Dict[int, str]:
                     conn.execute(f"SELECT {_quote_ident(id_col)}, {_quote_ident(val_col)} FROM {_quote_ident(tbl)}")
                 ) as cur:
                     out: Dict[int, str] = {}
-                    for r in cur.fetchall():
+                    for r in cur:
                         if r[0] is not None:
                             try:
                                 out[int(r[0])] = str(r[1])
@@ -201,10 +209,7 @@ def _load_string_map(conn: sqlite3.Connection) -> Dict[int, str]:
 def _open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
     """Open SQLite DB read-only with busy timeout, avoiding accidental DB creation."""
     uri = f"file:{_url_quote(db_path.resolve().as_posix(), safe='/:')}?mode=ro"
-    try:
-        return sqlite3.connect(uri, uri=True, timeout=5.0)
-    except sqlite3.Error:
-        return sqlite3.connect(str(db_path), timeout=5.0)
+    return sqlite3.connect(uri, uri=True, timeout=5.0)
 
 
 _PMC_SQL_LIST = "('GL2C_HIT','GL2C_MISS','FETCH_SIZE','WRITE_SIZE')"
@@ -221,7 +226,10 @@ def _extract_trace_views(conn: sqlite3.Connection) -> Dict[str, Any]:
     total_kernel_ns = 0
     intervals: List[Tuple[int, int]] = []
     kernel_count = 0
-    event_ids = set()
+    # Per-event bit masks share membership and duplicate detection across all
+    # four PMC keys. Trace-only captures need no event-ID index at all.
+    has_pmc = _table_exists(conn, "pmc_events")
+    event_masks = {} if has_pmc else None
     scopes = set()
     bad_time = False
     with contextlib.closing(
@@ -229,7 +237,8 @@ def _extract_trace_views(conn: sqlite3.Connection) -> Dict[str, Any]:
     ) as kcur:
         for guid, pid, agent, event, name, start, end in kcur:
             scopes.add((guid, pid, agent))
-            event_ids.add(event)
+            if event_masks is not None:
+                event_masks.setdefault(event, 0)
             if (type(start) is not int or type(end) is not int
                     or start < 0 or end <= start):
                 bad_time = True
@@ -279,9 +288,10 @@ def _extract_trace_views(conn: sqlite3.Connection) -> Dict[str, Any]:
     paired = timed and launches > 0 and hip_scopes == {scope[:2] for scope in scopes}
 
     pmc = dict.fromkeys(("GL2C_HIT", "GL2C_MISS", "FETCH_SIZE", "WRITE_SIZE"), 0.0)
-    seen = {key: set() for key in pmc}
+    counts = dict.fromkeys(pmc, 0)
+    key_masks = {key: 1 << i for i,key in enumerate(pmc)}
     invalid = set()
-    if timed and _table_exists(conn, "pmc_events"):
+    if timed and event_masks is not None:
         scope_guid = scope0[0]
         _isfinite = math.isfinite
         with contextlib.closing(
@@ -291,8 +301,9 @@ def _extract_trace_views(conn: sqlite3.Connection) -> Dict[str, Any]:
             )
         ) as pcur:
             for key, guid, event, raw in pcur:
-                s_key = seen[key]
-                if guid != scope_guid or event is None or event not in event_ids or event in s_key:
+                mask = event_masks.get(event)
+                bit = key_masks[key]
+                if guid != scope_guid or event is None or mask is None or mask & bit:
                     invalid.add(key)
                     continue
                 t_raw = type(raw)
@@ -311,10 +322,11 @@ def _extract_trace_views(conn: sqlite3.Connection) -> Dict[str, Any]:
                     if not _isfinite(value) or value < 0.0:
                         invalid.add(key)
                         continue
-                s_key.add(event)
+                event_masks[event] = mask | bit
+                counts[key] += 1
                 pmc[key] += value
-    covered = {k for k in pmc if timed and len(event_ids) == kernel_count and len(seen[k]) == kernel_count
-               and k not in invalid and math.isfinite(pmc[k])}
+    covered = {k for k in pmc if timed and event_masks is not None and len(event_masks) == kernel_count
+               and counts[k] == kernel_count and k not in invalid and math.isfinite(pmc[k])}
     return {
         "agg": agg, "total_kernel_ns": total_kernel_ns, "intervals": intervals,
         "kernel_count": kernel_count,
@@ -332,6 +344,8 @@ def _extract_from_sqlite(
 ) -> Dict[str, Any]:
     """Extract kernel dispatches, PMC counters, and HIP API records from rocpd SQLite."""
     with contextlib.closing(_open_sqlite_readonly(db_path)) as conn:
+        # Keep kernel, API and PMC queries in the same SQLite read snapshot.
+        conn.execute("BEGIN")
         if (_table_exists(conn, "kernels") and _table_exists(conn, "regions")
                 and {"guid", "pid", "agent_abs_index", "event_id"} <= _table_columns(conn, "kernels").keys()):
             return _extract_trace_views(conn)
@@ -816,11 +830,8 @@ def summarize_rocpd(
             if e > s:
                 intervals.append((s, e))
 
-    sorted_kernels = sorted(
-        agg.items(), key=lambda kv: kv[1][0], reverse=True
-    )
     top3 = []
-    for kname, stats in sorted_kernels[:3]:
+    for kname, stats in heapq.nlargest(3, agg.items(), key=lambda kv: kv[1][0]):
         share = (
             round(100.0 * stats[0] / total_kernel_ns, 2)
             if total_kernel_ns > 0

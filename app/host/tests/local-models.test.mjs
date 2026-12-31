@@ -407,3 +407,13 @@ test('readiness scan reuses shared backing and alias probes but independent laun
  assert.equal(stats,1); assert.ok(aliases<=1);
  writeFileSync(file,'changed');assert.equal(service.ready(a),false);
 });
+
+test('directory pagination cannot hide arbitrary model filenames or miscount onboarding inventory',t=>{
+ const root=fixture(t);
+ for(let i=0;i<1002;i++)writeFileSync(join(root,'model-'+String(i).padStart(4,'0')+'.gguf'),'fixture');
+ const first=browseLocalModels(root),second=browseLocalModels(root,{offset:first.nextOffset});
+ assert.equal(first.entries.length,1000);assert.equal(first.totalModels,1002);
+ assert.deepEqual(second.entries.map(e=>e.name),['model-1000.gguf','model-1001.gguf']);assert.equal(second.truncated,false);
+ const search=browseLocalModels(root,{query:'1001'});
+ assert.equal(search.totalModels,1002);assert.equal(search.totalEntries,1);assert.equal(search.entries[0].bytes,7);
+});

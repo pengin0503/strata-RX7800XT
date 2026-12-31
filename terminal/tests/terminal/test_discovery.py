@@ -213,12 +213,15 @@ class GuiLayout(unittest.TestCase):
         self.assertNotIn("multiple_model_groups", text)
         self.assertNotIn("not a model size", text)
 
-    def test_import_still_refuses_gyro_s_with_the_wrong_expert_format(self):
+    def test_import_keeps_wrong_expert_format_as_unverified_external_candidate(self):
         folder = self.base / "wrong"
         folder.mkdir()
         (folder / GYRO_S).write_bytes(gyro_m_bytes())               # TQ2_T experts under the Gyro-S name
         plan = models.plan_import(str(folder))
-        self.assertIn("missing_or_unexpected_expert_quantization", plan["issues"])
+        self.assertEqual(plan["issues"], [])
+        self.assertEqual(plan["execution_compatibility"], "unverified")
+        self.assertTrue(plan["candidate_selection"]["external_engine_candidate"])
+        self.assertNotIn("setup_args_hint", plan["candidate_selection"])
 
     def test_a_renamed_file_is_known_by_its_header(self):
         data = gyro_s_bytes()
@@ -231,7 +234,11 @@ class GuiLayout(unittest.TestCase):
         table = {"gyro/Gyro-S": {"arch": "qwen4exp", "tensors": 2, "bytes": None, "expert_bytes": {"TQK6": 52, "TQK7": 60},
                                  "files": [GYRO_S], "repo": "x"}}
         first = models.plan_import(str(folder / "my-copy.gguf"))
-        self.assertIsNone(first["candidate_selection"])           # not in the real table under another name
+        # Not in the real fingerprint table: retain intake as an external
+        # candidate, never claim the known native path from its name.
+        self.assertTrue(first["candidate_selection"]["external_engine_candidate"])
+        self.assertEqual(first["candidate_selection"]["basis"], "custom_gguf")
+        self.assertNotIn("setup_args_hint", first["candidate_selection"])
         table["gyro/Gyro-S"]["bytes"] = first["metadata"]["payload_bytes_required"]
         (fake_root / "data" / "gguf_fingerprints.json").write_text(json.dumps(table))
         with mock.patch.object(models, "ROOT", fake_root):
@@ -257,7 +264,11 @@ class GuiLayout(unittest.TestCase):
         self.assertEqual(plan["candidate_selection"]["basis"], "same_layout_other_build")
         self.assertEqual(plan["candidate_selection"]["model"], "Gyro-S")           # the closest by expert formats
         self.assertTrue(any("not exactly a build Strata has tested" in m for m in plan["messages"]))
-        self.assertIn("unrecognized_or_unsupported_model_variant", models.plan_import(str(folder))["issues"])   # the real table has 1224 tensors
+        unverified=models.plan_import(str(folder))  # the real table has 1224 tensors
+        self.assertEqual(unverified["issues"], [])
+        self.assertEqual(unverified["execution_compatibility"], "unverified")
+        self.assertTrue(unverified["candidate_selection"]["external_engine_candidate"])
+        self.assertNotIn("setup_args_hint", unverified["candidate_selection"])
 
     # ---- T05: where it is, what is missing
     def test_the_folder_defaults_to_where_the_model_is(self):

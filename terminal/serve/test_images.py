@@ -284,6 +284,76 @@ class Transparency(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
             self.check(images_api.flatten_png(self.src))
 
+    def test_all_rgba_channel_values_across_tiles_and_idat_splits(self):
+        import numpy as np
+        import struct,zlib
+        rgba=np.empty((256,256,4),np.uint8)
+        rgba[...,:3]=np.arange(256,dtype=np.uint8)[:,None,None]
+        rgba[...,3]=np.arange(256,dtype=np.uint8)[None,:]
+        raw=np.empty((256,1+256*4),np.uint8)
+        raw[:,0]=0
+        raw[:,1:]=rgba.reshape(256,-1)
+        compressed=zlib.compress(raw)
+        chunk=images_api._png_chunk
+        png=(images_api.PNG_SIG+chunk(b"IHDR",struct.pack(">IIBBBBB",256,256,8,6,0,0,0))+
+             b"".join(chunk(b"IDAT",compressed[i:i+11]) for i in range(0,len(compressed),11))+chunk(b"IEND",b""))
+        with mock.patch.dict(sys.modules,{"PIL":None,"PIL.Image":None}):
+            out=images_api.flatten_png(png)
+        rgb=np.array(rgb_pixels(out),dtype=np.uint8)
+        a=rgba[...,3:4].astype(np.uint16)
+        ref=((rgba[...,:3].astype(np.uint16)*a+255*(255-a)+127)//255).astype(np.uint8)
+        self.assertTrue(np.array_equal(rgb,ref))
+
+    def test_all_png_filters_byte_exact_fallback(self):
+        import numpy as np
+        import random,struct,zlib
+        w,h=257,11
+        rng=random.Random(781)
+        pixels=[[rng.randrange(256) for _ in range(w*4)] for _ in range(h)]
+        prev=[0]*(w*4)
+        raw=bytearray()
+        for y,row in enumerate(pixels):
+            filt=y%5
+            raw.append(filt)
+            for x,v in enumerate(row):
+                a=row[x-4] if x>=4 else 0
+                b=prev[x]
+                c=prev[x-4] if x>=4 else 0
+                if filt==0: prediction=0
+                elif filt==1: prediction=a
+                elif filt==2: prediction=b
+                elif filt==3: prediction=(a+b)//2
+                else:
+                    p=a+b-c
+                    prediction=min((a,b,c), key=lambda q:abs(p-q))
+                raw.append((v-prediction)&255)
+            prev=row
+        chunk=images_api._png_chunk
+        png=images_api.PNG_SIG+chunk(b"IHDR",struct.pack(">IIBBBBB",w,h,8,6,0,0,0))+chunk(b"IDAT",zlib.compress(raw))+chunk(b"IEND",b"")
+        with mock.patch.dict(sys.modules,{"PIL":None,"PIL.Image":None}):
+            out=images_api._rgba_pixels(png,w,h,images_api._png_chunks(png,views=True))
+        self.assertTrue(np.array_equal(out,np.array(pixels,dtype=np.uint8).reshape(h,w,4)))
+
+    def test_idat_over_one_megabyte_single_chunk_decodes(self):
+        import numpy as np
+        import struct,zlib
+        w,h=1024,1024
+        raw=b"\0"*((w*4+1)*h)
+        chunk=images_api._png_chunk
+        png=images_api.PNG_SIG+chunk(b"IHDR",struct.pack(">IIBBBBB",w,h,8,6,0,0,0))+chunk(b"IDAT",zlib.compress(raw))+chunk(b"IEND",b"")
+        with mock.patch.dict(sys.modules,{"PIL":None,"PIL.Image":None}):
+            out=images_api._rgba_pixels(png,w,h,images_api._png_chunks(png,views=True))
+        self.assertEqual(out.shape,(h,w,4))
+        self.assertEqual(np.count_nonzero(out),0)
+
+    def test_idat_expands_past_ihdr_refused(self):
+        import struct,zlib
+        chunk=images_api._png_chunk
+        png=images_api.PNG_SIG+chunk(b"IHDR",struct.pack(">IIBBBBB",1,1,8,6,0,0,0))+chunk(b"IDAT",zlib.compress(b"\0"*10000))+chunk(b"IEND",b"")
+        with mock.patch.dict(sys.modules,{"PIL":None,"PIL.Image":None}):
+            with self.assertRaises(ValueError):
+                images_api.flatten_png(png)
+
     def test_rgb_passes_untouched(self):
         rgb = self.fake.png(512, 512, 7, "a sloth")
         self.assertIs(images_api.flatten_png(rgb), rgb)

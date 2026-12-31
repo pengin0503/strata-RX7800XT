@@ -154,6 +154,77 @@ class TestRocmVerifyWindowProfiler(unittest.TestCase):
             self.assertIs(report_fail["scratch_spill_pass"], False)
             self.assertEqual(report_fail["scratch_total_bytes"], 65536)
 
+    def test_exact_totals_and_ranked_kernel_hotspots(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "stats.csv"
+            path.write_text("Name,Calls,DurationNs\nother,2,9007199254740993\n"
+                            "gdn_x,1,100\ngdn_x,3,200\n", encoding="utf-8")
+            report = profiler.parse_kernel_stats_csv(path)
+            self.assertEqual(report["total_ns"], 9007199254741293)
+            self.assertEqual(report["top_kernels"][1]["name"], "gdn_x")
+            self.assertEqual(report["top_kernels"][1]["calls"], 4)
+            self.assertEqual(report["top_kernels"][1]["total_ns"], 300)
+            self.assertEqual(report["unique_kernels"], 2)
+            self.assertIn("aggregate", report["timing_semantics"])
+
+    def test_bad_or_empty_data_cannot_look_like_fast_result(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "stats.csv"
+            for csv_data in ("Name,Calls,DurationNs\n", "Name,Calls,DurationNs\nx,1,nan\n",
+                             "Name,Calls,DurationNs\nx,1,-4\n", "Name,Calls,DurationNs\nx,2\n",
+                             "Name,Calls,DurationNs,Duration Ns\nx,1,2,3\n",
+                             "Name,Calls,AverageDurationNs\nx,1,2\n",
+                             "Name,Calls,DurationNs\nx,0,9\n", "Name,Calls,DurationNs\nx,1,0\n",
+                             "Name,Calls,DurationNs\nx,1,1_2\n"):
+                path.write_text(csv_data, encoding="utf-8")
+                with self.subTest(csv_data=csv_data), self.assertRaises(ValueError):
+                    profiler.parse_kernel_stats_csv(path)
+
+    def test_scratch_missing_or_invalid_is_not_zero_spill(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "scratch.csv"
+            for csv_data in ("", "Operation,Size\nALLOC,nan\n", "Operation,Size\nALLOC,-1\n",
+                             "Operation\nALLOC\n", "Operation,Size\nALLOC,\n", "Operation,Size\nFREE\n", "Operation,Size\n,0\n"):
+                path.write_text(csv_data, encoding="utf-8")
+                with self.subTest(csv_data=csv_data):
+                    try:
+                        report = profiler.parse_scratch_csv(path)
+                    except ValueError:
+                        continue
+                    self.assertFalse(report.spill_pass)
+
+    def test_elapsed_time_not_implied_by_sum_of_overlapping_kernels(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "stats.csv"
+            path.write_text("Name,Calls,DurationUs\nnew_attention,2,0.125\n", encoding="utf-8")
+            report = profiler.parse_kernel_stats_csv(path)
+            self.assertEqual(report["total_ns"], 125)
+            self.assertIn("not wall", report["timing_semantics"])
+            self.assertIn("not wall", profiler.format_markdown_report(report))
+
+    def test_run_never_uses_stale_or_unpaired_rocprof_output(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stale = root / "prior_kernel_stats.csv"
+            stale.write_text("Name,Calls,TotalDurationNs\nold,1,100\n", encoding="utf-8")
+            (root / "prior_scratch_memory_trace.csv").write_text("Operation,AllocationSize\n", encoding="utf-8")
+            args = ["--run", "--out-dir", td, "--command", "./probe", "--json"]
+            with mock.patch.object(profiler.subprocess, "run", return_value=mock.Mock(returncode=0)), redirect_stderr(io.StringIO()):
+                self.assertNotEqual(profiler.main(args), 0)
+            def launch(argv, **kw):
+                directory=Path(argv[argv.index("--output-directory")+1])
+                self.assertNotEqual(directory,root)
+                (directory / "new_kernel_stats.csv").write_text("Name,Calls,TotalDurationNs\nlatest,1,200\n", encoding="utf-8")
+                return mock.Mock(returncode=0)
+            out = io.StringIO()
+            with mock.patch.object(profiler.subprocess, "run", side_effect=launch), redirect_stdout(out):
+                self.assertEqual(profiler.main(args), 0)
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["total_ns"],200)
+            self.assertIsNone(report["scratch_spill_pass"])
+            self.assertEqual(len(list(root.glob("run-*"))),2)
+            self.assertIn("not a wall-clock",report["win11_anchor"]["comparison_scope"])
+
 
 if __name__ == "__main__":
     unittest.main()

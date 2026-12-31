@@ -1006,6 +1006,7 @@ void FileExpertSource::release_startup_stage() {
     stage_epoch_.shrink_to_fit();
     stage_used_.clear();
     stage_used_.shrink_to_fit();
+    stage_age_order_.clear();
     stage_busy_.clear();
     stage_busy_.shrink_to_fit();
     stage_pf_.clear();

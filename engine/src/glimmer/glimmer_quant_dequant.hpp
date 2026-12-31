@@ -436,6 +436,10 @@ inline bool dequantize_row_iq3_s(const uint8_t* src, float* dst, size_t n) noexc
     case mckp::GgmlType::kQ6_K:    return dequantize_row_q6_k(src, dst, n);
     case mckp::GgmlType::kIQ3_XXS: return dequantize_row_iq3_xxs(src, dst, n);
     case mckp::GgmlType::kIQ3_S:   return dequantize_row_iq3_s(src, dst, n);
+    case mckp::GgmlType::kQ4_1:
+    case mckp::GgmlType::kQ5_0:
+    case mckp::GgmlType::kQ5_1:
+    case mckp::GgmlType::kIQ4_NL:
     case mckp::GgmlType::kQ2_0:
     case mckp::GgmlType::kQ2_K:
     case mckp::GgmlType::kIQ2_XXS:

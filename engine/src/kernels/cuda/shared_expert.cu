@@ -534,6 +534,14 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
             run_gate_up_separate();
             if (fuse_product) {
                 native_swiglu_quantize_q8_1(gate, up, native->q8_1, (int) n_ff, 1, stream);
+            } else if (!native_projection && !native_down && swilu_quantize_no_product_enabled()) {
+                // The following down projection reads only the quantized image.
+                if (down_form.act_kind == 1) {
+                    require_q8k_divisible(n_ff);
+                    swilu_quantize_q8_K(gate, up, nullptr, n_ff, 0, h_q8k, stream);
+                } else {
+                    swilu_quantize_q8_0(gate, up, nullptr, n_ff, 0, h_q8_0, stream);
+                }
             } else {
                 launch_swiglu(native_projection, gate, up, gate, (int) n_ff, cs);
                 quantize_down_intermediate();

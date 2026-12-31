@@ -1,3 +1,4 @@
+import { automaticGpuCandidates, selectedHardware } from '../lib/model-versions';
 import '../styles/model-run.css';
 import { tr } from '../lib/i18n';
 import { useImeKeys } from '../lib/ime-keys';
@@ -158,18 +159,18 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
     const effectiveDevice = expert ? deviceChoice : 'auto';
     const customGpusKey = customGpus.join(',');
     const runRolesKey = useMemo(() => JSON.stringify(runRoles), [runRoles]);
-    const gpuIds = useMemo(() => hardware ? (rolesMode ? roleOrder(effectiveRoles, roleCards).map(i => gpuId(hardware.gpus[i])) : effectiveDevice === 'auto' ? hardware.gpus.map(gpuId) : effectiveDevice === 'cpu' ? [] : effectiveDevice === 'custom' ? customGpus : [effectiveDevice]) : [], [hardware, rolesMode, effectiveRoles, roleCards, effectiveDevice, customGpus]);
+    const gpuIds = useMemo(() => hardware ? (rolesMode ? roleOrder(effectiveRoles, roleCards).map(i => gpuId(hardware.gpus[i])) : effectiveDevice === 'auto' ? automaticGpuCandidates(hardware.gpus).map(gpuId) : effectiveDevice === 'cpu' ? [] : effectiveDevice === 'custom' ? customGpus : [effectiveDevice]) : [], [hardware, rolesMode, effectiveRoles, roleCards, effectiveDevice, customGpus]);
     const executionHardware = useMemo(() => {
         if (!hardware) return null;
         const idSet = new Set(gpuIds);
         const activeGpus = hardware.gpus.filter(g => idSet.has(gpuId(g)));
-        return { ...hardware, gpus: activeGpus, accelerator: { ...hardware.accelerator, backend: gpuIds.length ? hardware.accelerator.backend : 'cpu', unified: gpuIds.length ? hardware.accelerator.unified : false, usableVramGb: activeGpus.reduce((n, g) => n + (Number.isFinite(g.vramGb) && g.vramGb > 0 ? g.vramGb : 0), 0) } };
+        return selectedHardware(hardware,activeGpus);
     }, [hardware, gpuIds]);
     const cfg = useMemo(() => execution({ ...config?.expert, ...(!expert ? { 'gpu.layers': gpuIds.length ? 'Automatic' : 'CPU only' } : !gpuIds.length ? { 'gpu.layers': 'CPU only' } : {}) }, ctx), [config?.expert, expert, gpuIds.length, ctx]);
     const rawParallel = Number(config?.expert['server.parallel'] ?? 1);
     const parallel = Number.isFinite(rawParallel) && rawParallel > 0 ? rawParallel : 1;
     const baseExperience = useMemo(() => estimate(model, executionHardware, cfg, 'document', library?.mode === 'simulated' && !model?.local), [model, executionHardware, cfg, library?.mode]);
-    const baseMemory = useMemo(() => planMemory(baseExperience, executionHardware, use, parallel, config?.expert['mem.mmap'] !== false && config?.expert['mem.lock'] !== true), [baseExperience, executionHardware, use, parallel, config?.expert]);
+    const baseMemory = useMemo(() => planMemory(baseExperience, executionHardware, use, parallel, baseExperience.source==='demo' && config?.expert['mem.mmap'] !== false && config?.expert['mem.lock'] !== true), [baseExperience, executionHardware, use, parallel, config?.expert]);
     const memory = baseMemory && placementPlan ? { ...baseMemory, total: placementPlan.memory.totalGb, ram: placementPlan.memory.ramGb, gpu: placementPlan.memory.gpuGb, ssd: placementPlan.memory.spillGb } : baseMemory;
     const experience = demoRunExperience(baseExperience, memory, use);
     const contextMax = Math.max(1, Math.floor((Number.isFinite(model?.contextMax) && (model?.contextMax ?? 0) > 0 ? model!.contextMax : 1048576) / 1024));

@@ -31,7 +31,9 @@ function fullPath(input, preserveGgufAlias = false) {
   }
 }
 
-export function browseLocalModels(input) {
+export function browseLocalModels(input,{offset=0,query=""}={}) {
+  if(!Number.isSafeInteger(offset)||offset<0)throw new Error("Invalid model directory offset.");
+  const filter=typeof query==="string"?query.trim().toLocaleLowerCase():"";
   const directory = fullPath(input);
   if (!statSync(directory).isDirectory()) throw new Error('Choose a folder to browse.');
   const entries = readdirSync(directory, { withFileTypes: true })
@@ -44,7 +46,7 @@ export function browseLocalModels(input) {
         // regular files. Stat only model candidates and ambiguous/symlink
         // entries, retaining size/target checks for actual models.
         if(e.isDirectory())return {name:e.name,path,kind:'folder'};
-        if(e.isFile()&&!modelExt)return null;
+        if(e.isFile())return modelExt?{name:e.name,path,kind:'model'}:null;
         const s=statSync(path);
         if (s.isDirectory()) return { name: e.name, path, kind: 'folder' };
         if (s.isFile() && modelExt) {
@@ -55,7 +57,14 @@ export function browseLocalModels(input) {
     })
     .filter(Boolean)
     .sort((a, b) => (a.kind === 'folder' ? 0 : 1) - (b.kind === 'folder' ? 0 : 1) || a.name.localeCompare(b.name));
-  return { directory, parent: dirname(directory) === directory ? null : dirname(directory), entries: entries.slice(0, 1000), truncated: entries.length > 1000 };
+  const totalModels=entries.reduce((n,e)=>n+Number(e.kind==='model'),0);
+  const matched=filter?entries.filter(e=>e.name.toLocaleLowerCase().includes(filter)):entries;
+  const nextOffset=offset+1000<matched.length?offset+1000:null;
+  const page=matched.slice(offset,offset+1000).flatMap(e=>{
+    if(e.kind!=='model'||e.bytes!==undefined)return [e];
+    try{const s=statSync(e.path);return s.isFile()?[{...e,bytes:s.size}]:[];}catch{return [];}
+  });
+  return {directory,parent:dirname(directory)===directory?null:dirname(directory),entries:page,truncated:nextOffset!==null,offset,nextOffset,query:filter,totalEntries:matched.length,totalModels};
 }
 
 // Preview, add-reference, picker and native-launch may inspect the same

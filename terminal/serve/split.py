@@ -12,7 +12,7 @@ Opt-in, in the run config (nothing changes without it):
     prefill_gpu / decode_gpu   the card of each engine, numbered as nvidia-smi numbers them (required, different)
     min_prompt_tokens          hand a request over only when the decode engine would read at least this many new tokens
                                itself (default 2048); a shorter tail is read by the decode engine in place
-    dir                        where the session files go (default /dev/shm when it has room, else the temp folder)
+    dir                        where the session files go (default /dev/shm only; no automatic disk fallback)
     shared_arena               true (default): one copy of the experts in RAM for both engines (Linux, a file in /dev/shm
                                when the experts fit there); false: each engine keeps its own copy; a path: that file
     prefill_args / decode_args extra engine arguments for one role (a bigger expert cache for the decode engine, say)
@@ -37,6 +37,8 @@ import threading
 import time
 
 from serve.server_parts.engines_mix import matching_tokens
+from serve.disk_watch import _mount_kind
+from pathlib import Path
 
 MIN_TOKENS = 2048                    # the decode engine's own tail below this is read in place
 KNOWN_KEYS = frozenset({"prefill_gpu", "decode_gpu", "min_prompt_tokens", "dir", "shared_arena", "prefill_args", "decode_args"})
@@ -174,8 +176,9 @@ def arena_path(cfg: dict, spec: dict) -> tuple[str | None, str]:
         need = os.path.getsize(experts)
     except OSError:
         return None, ("cannot size experts.bin for a shared arena: each engine keeps its own copy of the experts")
-    if not (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)):
-        return None, ("/dev/shm is not writable: each engine keeps its own copy of the experts in RAM")
+    if not (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)
+            and _mount_kind(Path("/dev/shm"))=="memory"):
+        return None, ("/dev/shm is not writable RAM-backed storage: each engine keeps its own copy of the experts in RAM")
     try:
         free = shutil.disk_usage("/dev/shm").free
     except OSError:
@@ -187,7 +190,7 @@ def arena_path(cfg: dict, spec: dict) -> tuple[str | None, str]:
     return f"/dev/shm/strata-split-arena-{os.getpid()}.bin", f"one shared expert arena in /dev/shm ({need / 2**30:.1f} GiB)"
 
 
-def session_dir(spec: dict) -> str:
+def session_dir(spec: dict) -> str | None:
     d = spec.get("dir")
     if d:
         d = d.strip()
@@ -195,11 +198,12 @@ def session_dir(spec: dict) -> str:
         return tempfile.mkdtemp(prefix="strata-split-", dir=d)
     shm = "/dev/shm"
     try:
-        if os.name != "nt" and os.path.isdir(shm) and os.access(shm, os.W_OK) and shutil.disk_usage(shm).free > (6 << 30):
+        if (os.name != "nt" and os.path.isdir(shm) and os.access(shm, os.W_OK)
+            and _mount_kind(Path(shm))=="memory" and shutil.disk_usage(shm).free > 0):
             return tempfile.mkdtemp(prefix="strata-split-", dir=shm)
     except OSError:
         pass
-    return tempfile.mkdtemp(prefix="strata-split-")
+    return None
 
 
 def common_prefix(a, b) -> int:
@@ -243,7 +247,7 @@ class SplitEngine:
         d["prefill"], d["decode"] = prefill, decode
         d["cur"] = decode                      # the engine the request is on now (progress, last)
         d["min_tokens"] = int(min_tokens)
-        d["work_dir"] = work_dir or tempfile.mkdtemp(prefix="strata-split-")
+        d["work_dir"] = work_dir if work_dir is not None else session_dir({})
         d["arena_file"] = arena_file
         d["say"] = say
         d["held"] = []                         # the tokens the decode engine's session holds (an estimate: ids + answer)
@@ -296,7 +300,8 @@ class SplitEngine:
 
     @property
     def max_context(self) -> int:
-        return min((e.max_context for e in (self.prefill, self.decode) if getattr(e, "max_context", 0) and e.alive()), default=0)
+        # The decode engine can still serve a longer request by itself.
+        return getattr(self.decode,"max_context",0) if self.decode.alive() else 0
 
     @property
     def unloaded(self) -> bool:
@@ -364,7 +369,8 @@ class SplitEngine:
                 e.close()
             except BaseException as x:           # noqa: BLE001
                 err = err or x
-        shutil.rmtree(self.work_dir, ignore_errors=True)
+        if self.work_dir is not None:
+            shutil.rmtree(self.work_dir, ignore_errors=True)
         if self.arena_file and self.arena_file.startswith("/dev/shm/strata-split-"):
             try:
                 os.unlink(self.arena_file)       # RAM until it is gone
@@ -404,7 +410,8 @@ class SplitEngine:
         # Only the first n-1 tokens can be handed over. Use the same bounded
         # native equality walks as slot selection, not a Python loop per ID.
         need = (n - 1) - matching_tokens(self.held, ids, n - 1)
-        return need >= max(1, self.min_tokens) and self.prefill.alive(), need
+        cap = getattr(self.prefill, "max_context", 0)
+        return need >= max(1, self.min_tokens) and (not cap or n <= cap) and self.prefill.alive(), need
 
     def _wait(self, fn):
         """Run a blocking engine call on a thread; yields None as a keep-alive while it runs.  -> its result."""
@@ -417,10 +424,15 @@ class SplitEngine:
                 box["e"] = e
         th = threading.Thread(target=run, daemon=True)
         th.start()
-        while th.is_alive():
-            th.join(HEARTBEAT_S)
-            if th.is_alive():
-                yield None
+        try:
+            while th.is_alive():
+                th.join(HEARTBEAT_S)
+                if th.is_alive():
+                    yield None
+        finally:
+            # Closing a cancelled stream must not unlink its session file or
+            # start another engine command while save/restore is still running.
+            th.join()
         if "e" in box:
             raise box["e"]
         return box.get("r")
@@ -455,6 +467,13 @@ class SplitEngine:
             rec["p_last"] = p_last
             try:
                 saved = yield from self._wait(lambda: P.session_file("save", path))
+                if cancel.is_set():
+                    return
+                # Never restore a session that the sender did not finish.
+                if (not isinstance(saved,dict) or type(saved.get("tokens")) is not int or
+                    saved["tokens"]!=n-1 or type(saved.get("bytes")) is not int or saved["bytes"]<=0):
+                    self.say("[strata] split: missing or incomplete saved session; the decode engine reads the prompt itself")
+                    return
                 self.__dict__["cur"] = D
                 restored = yield from self._wait(lambda: D.session_file("restore", path))
             except SessionRefused as e:
@@ -475,11 +494,13 @@ class SplitEngine:
             saved_bytes = _nonneg_int(saved.get("bytes"))
             restored_tokens = _nonneg_int(restored.get("tokens"))
             rec.update(save_ms=save_ms, restore_ms=restore_ms, bytes=saved_bytes,
-                       tokens=restored_tokens, ok=restored_tokens == n - 1)
+                       tokens=restored_tokens, ok=(type(restored.get("tokens")) is int and restored_tokens==n-1
+                           and type(restored.get("bytes")) is int and restored["bytes"]==saved_bytes))
             if not rec["ok"]:
                 self.say(f"[strata] split: the decode engine restored {restored_tokens} tokens, not the {n - 1} the "
-                         "prompt needs; it reads the rest itself")
-                rec["ok"] = restored_tokens > 0
+                         "prompt needs, or transfer counts differ; the decode engine verifies the session itself")
+                # A partial restore is not a completed hand-over receipt;
+                # the decode engine still validates its cache at admission.
         finally:
             self.__dict__["cur"] = D
             try:
@@ -489,11 +510,13 @@ class SplitEngine:
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         D = self.decode
+        if cancel.is_set():
+            return
         ids = list(ids)
         st = self.stats
         st["requests"] += 1
         rec: dict = {}
-        use, need = (False, 0) if embeddings is not None else self.wants_handover(ids)
+        use, need = (False, 0) if embeddings is not None or self.work_dir is None else self.wants_handover(ids)
         if not use:
             if embeddings is None and need >= max(1, self.min_tokens) and not self.prefill.alive():
                 self.heal()
@@ -525,7 +548,13 @@ class SplitEngine:
                 yield t
             ok = True
         finally:
-            self.__dict__["held"] = ((ids + produced) if produced else ids) if ok else []
+            # The last emitted token is not fed yet; image-bearing KV has a
+            # different identity even when the placeholder token IDs match.
+            # On cancel the backend may not have consumed the full prompt.
+            if ok and not cancel.is_set() and embeddings is None:
+                self.__dict__["held"] = (ids + produced[:-1]) if produced else ids[:-1]
+            else:
+                self.__dict__["held"] = []
             if rec.get("ok") and ok:
                 self._account(ids, rec)
 

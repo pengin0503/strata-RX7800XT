@@ -6,8 +6,9 @@
  */
 import os from 'node:os';
 import { access, readFile } from 'node:fs/promises';
-import { parseCpuTopology, parseWindowsProcessors, parseNvidiaDevices, detectDrmGpus } from './device-probes.mjs';
-import { CONTEXT_TOKENS, VARIANTS, footprint } from './catalog.mjs';
+import {constants} from 'node:fs';
+import { parseCpuTopology, parseWindowsProcessors, parseNvidiaDevices, detectDrmGpus, normalizePciBus, readKfdTopology, amdUnifiedByIdentity } from './device-probes.mjs';
+import { CONTEXT_TOKENS, VARIANTS, footprint, refreshLocalCatalog } from './catalog.mjs';
 import { MODELS_DIR, diskFreeGb, diskTotalGb } from './store.mjs';
 import { probe, round } from './util.mjs';
 import { utf8Script } from './powershell-utf8.mjs';
@@ -21,14 +22,13 @@ const MEM_AVAIL_RE = /MemAvailable:\s+(\d+)/;
 const PAGE_SIZE_RE = /page size of (\d+)/;
 const VM_STAT_PAGES_RE = /Pages (?:free|inactive|speculative|purgeable):\s+(\d+)/g;
 const CPUINFO_BLOCK_RE = /\n\s*\n/;
-const PCI_BUS_PREFIX_RE = /^0000([0-9a-f]{4}:)/;
 const LOCAL_SUFFIX_RE = /\.local$/;
 const DISPLAY_RE = /display/i;
 const APPLE_RE = /apple/i;
 const AMD_RE = /amd|radeon/i;
 const INTEL_RE = /intel/i;
 const NVIDIA_RE = /nvidia/i;
-const RTX_3060_RE = /\brtx\s*3060\b/i;
+const RTX_3060_RE = /\brtx\s*3060\b(?!\s*ti\b)/i;
 const MB_RE = /MB/i;
 
 /** Secondary NVIDIA RTX 3060 (12 GiB, sm_86) conservative CUDA headroom cap (11,264 MiB = 11.0 GiB). */
@@ -38,7 +38,7 @@ export const RTX_3060_SAFE_CUDA_CAP_GB = RTX_3060_SAFE_CUDA_CAP_MIB / 1024;
 export function isRtx3060(nameOrDevice) {
   if (!nameOrDevice) return false;
   if (typeof nameOrDevice === 'string') return RTX_3060_RE.test(nameOrDevice);
-  return RTX_3060_RE.test(String(nameOrDevice.name ?? '')) || String(nameOrDevice.arch ?? '').toLowerCase() === 'sm_86';
+  return nameOrDevice.vendor==='nvidia'&&RTX_3060_RE.test(String(nameOrDevice.name??''));
 }
 
 const PS_BASE_ARGS = ['-NoProfile', '-NonInteractive', '-Command'];
@@ -47,7 +47,7 @@ const PS_GPU_SCRIPT = utf8Script('Get-CimInstance Win32_VideoController | Select
 
 let cached = null;
 let cachedAt = 0;
-let inflight = null;
+let inflight = null, probeGeneration=0;
 
 function safeRound(value, decimals = 1) {
   const num = Number(value);
@@ -55,18 +55,19 @@ function safeRound(value, decimals = 1) {
 }
 
 function finiteVram(gpu) {
-  const v = Number(gpu?.vramGb);
+  const v = Number(gpu?.vramTotalGb??gpu?.vramGb);
   return Number.isFinite(v) && v >= 0 ? v : 0;
 }
 
 function normBus(b) {
-  return typeof b === 'string' ? b.trim().toLowerCase().replace(PCI_BUS_PREFIX_RE, '$1') : '';
+  return normalizePciBus(b)??'';
 }
 
 export function invalidate() {
   cached = null;
   cachedAt = 0;
   inflight = null;
+  ++probeGeneration;
 }
 
 /** The last detected hardware, synchronously (returns null before the first detection). */
@@ -87,15 +88,18 @@ function testHardware() {
 
 export async function detect({ force = false } = {}) {
   if (!force) {
-    if (cached && Date.now() - cachedAt < CACHE_TTL_MS) return cached;
     if (inflight) return inflight;
+    if (cached && Date.now() - cachedAt < CACHE_TTL_MS) return cached;
   }
-  const run = runDetect();
-  if (!force) {
-    inflight = run;
-    run.finally(() => { if (inflight === run) inflight = null; });
-  }
-  return run;
+  const generation=++probeGeneration;
+  const run=runDetect().then(hw=>{
+    // A slow probe that started before force-refresh/invalidate must not
+    // replace the newer inventory (e.g. after a hot-plug).
+    if(generation===probeGeneration){cached=hw;cachedAt=Date.now();}
+    return hw;
+  });
+  inflight=run;
+  try{return await run;}finally{if(inflight===run)inflight=null;}
 }
 
 async function runDetect() {
@@ -152,8 +156,6 @@ async function runDetect() {
   hw.verdict = buildVerdict(hw);
   hw.recommendedVariantId = recommend(hw);
 
-  cached = hw;
-  cachedAt = Date.now();
   return hw;
 }
 
@@ -163,7 +165,7 @@ export async function availableMemoryGb(platform) {
     try {
       const raw = await readFile('/proc/meminfo', 'utf8');
       const available = Number(MEM_AVAIL_RE.exec(raw)?.[1]);
-      return Number.isFinite(available) && available > 0 ? available / KIB_PER_GIB : null;
+      return Number.isFinite(available) && available >= 0 ? available / KIB_PER_GIB : null;
     } catch { return null; }
   }
   if (platform !== 'darwin') return null;
@@ -288,61 +290,46 @@ async function detectGpus(platform, totalGb) {
     }
   }
 
-  const smiPromise = probe('nvidia-smi', ['--query-gpu=index,uuid,pci.bus_id,name,memory.total,driver_version', '--format=csv,noheader,nounits']);
+  // Include actual driver compute capability and free capacity. Older
+  // drivers may not implement the combined query; retain the legacy probe
+  // without inferring an architecture from an Ampere product family.
+  const smiFields='index,uuid,pci.bus_id,name,memory.total,driver_version';
+  const smiPromise=(async()=>{
+    const out=await probe('nvidia-smi',['--query-gpu='+smiFields+',compute_cap,memory.free','--format=csv,noheader,nounits']);
+    if(out&&parseNvidiaDevices(out).length)return out;
+    return probe('nvidia-smi',['--query-gpu='+smiFields,'--format=csv,noheader,nounits']);
+  })();
   if (platform === 'linux') {
-    const [smi, drm, hasKfd] = await Promise.all([
+    const [smi, drm, hasKfd, topology] = await Promise.all([
       smiPromise,
       detectDrmGpus(),
-      access('/dev/kfd').then(() => true, () => false),
+      access('/dev/kfd',constants.R_OK|constants.W_OK).then(() => true, () => false),
+      readKfdTopology(),
     ]);
     for (const nv of parseNvidiaDevices(smi)) {
-      if (!nv.arch && isRtx3060(nv)) nv.arch = 'sm_86';
+      if (!nv.arch && isRtx3060(nv)) {nv.arch='sm_86';nv.archEvidence='product';}
       gpus.push(nv);
     }
-    const byBus = new Map();
-    for (const g of gpus) {
-      const key = normBus(g.busId);
-      if (key) byBus.set(key, g);
-    }
-    const pendingAmd = [];
-    for (const gpu of drm) {
-      const key = normBus(gpu.busId);
-      const existing = key ? byBus.get(key) : null;
-      if (existing) {
-        existing.sensorPath = gpu.sensorPath;
-        continue;
+    const byBus=new Map(gpus.map(g=>[normBus(g.busId),g]).filter(([key])=>key));
+    for(const gpu of drm){
+      const key=normBus(gpu.busId),existing=key?byBus.get(key):null;
+      if(existing){existing.sensorPath=gpu.sensorPath;continue;}
+      if(gpu.vendor==='amd'){
+        const kfd=key?topology.get(key):null;
+        if(kfd){gpu.arch=kfd.arch;gpu.archEvidence='kfd-topology';}
+        else if(gpu.deviceId==='0x747e'){gpu.arch='gfx1101';gpu.archEvidence='pci-device';}
+        if(amdUnifiedByIdentity(gpu))gpu.unified=true;
+        // A single /dev/kfd node is not proof every AMD adapter has compute.
+        if(hasKfd&&kfd)gpu.kfdReady=true;
       }
       gpus.push(gpu);
-      if (gpu.vendor === 'amd' && gpu.sensorPath) pendingAmd.push(gpu);
+      if(key)byBus.set(key,gpu);
     }
-    if (pendingAmd.length) {
-      await Promise.all(pendingAmd.map(async (gpu) => {
-        const [devRaw, vramRaw] = await Promise.all([
-          readFile(`${gpu.sensorPath}/device`, 'utf8').catch(() => ''),
-          !(Number(gpu.vramGb) > 0) ? readFile(`${gpu.sensorPath}/mem_info_vram_total`, 'utf8').catch(() => '') : Promise.resolve(''),
-        ]);
-        const devId = devRaw.trim().toLowerCase();
-        if (devId) gpu.deviceId = devId;
-        if (devId === '0x747e') gpu.arch = 'gfx1101';
-        if (vramRaw) {
-          const vramBytes = Number(vramRaw.trim());
-          if (Number.isFinite(vramBytes) && vramBytes > 0) gpu.vramGb = safeRound(vramBytes / GIB, 1);
-        }
-        if (hasKfd && (finiteVram(gpu) >= 8 || gpu.deviceId === '0x747e')) gpu.rocmReady = true;
-      }));
-    }
-    // Tag AMD integrated GPUs (e.g. Ryzen 7 9700X iGPU <= 4 GB) as unified when a discrete GPU is present.
-    const hasDiscrete = gpus.some((g) => !g.unified && (finiteVram(g) >= 8 || g.deviceId === '0x747e'));
-    if (hasDiscrete) {
-      for (const g of gpus) {
-        if (g.vendor === 'amd' && g.deviceId !== '0x747e' && finiteVram(g) <= 4) g.unified = true;
-      }
-    }
-    gpus.sort((a, b) => Number(Boolean(a.unified)) - Number(Boolean(b.unified)) || finiteVram(b) - finiteVram(a));
+    gpus.sort((a,b)=>Number(Boolean(a.unified))-Number(Boolean(b.unified))||finiteVram(b)-finiteVram(a));
   } else {
     const smi = await smiPromise;
     for (const nv of parseNvidiaDevices(smi)) {
-      if (!nv.arch && isRtx3060(nv)) nv.arch = 'sm_86';
+      if (!nv.arch && isRtx3060(nv)) {nv.arch='sm_86';nv.archEvidence='product';}
       gpus.push(nv);
     }
   }
@@ -363,7 +350,11 @@ async function detectGpus(platform, totalGb) {
   return gpus;
 }
 
-function pickAccelerator(gpus, cpu, totalGb) {
+export function rtx3060CapacityProfile(gpu){
+ if(!isRtx3060(gpu)||finiteVram(gpu)<11.9||finiteVram(gpu)>12.1)return {};
+ return {safeCudaCapMib:RTX_3060_SAFE_CUDA_CAP_MIB,safeCudaCapGb:RTX_3060_SAFE_CUDA_CAP_GB};
+}
+export function pickAccelerator(gpus, cpu, totalGb) {
   const discreteGpus = [];
   let best = null, bestVram = -1, fallbackBest = null, fallbackVram = -1;
   for (const g of gpus) {
@@ -378,30 +369,33 @@ function pickAccelerator(gpus, cpu, totalGb) {
   }
   const chosen = best ?? fallbackBest;
   if (chosen) {
-    const profile = isRx7800Xt(chosen) ? reportingOsRuntimeProfile() : null;
+    const profile = isRx7800Xt(chosen)&&finiteVram(chosen)>=15.9&&finiteVram(chosen)<=16.1 ? reportingOsRuntimeProfile() : null;
     const result = {
       backend: chosen.backend,
       label: chosen.name,
       usableVramGb: finiteVram(chosen),
       unified: Boolean(chosen.unified),
       ...(profile ? { safeHipCapMib: profile.vramCapMiB, safeHipCapGb: profile.vramCapGiB } : {}),
-      ...(isRtx3060(chosen) ? { safeCudaCapMib: RTX_3060_SAFE_CUDA_CAP_MIB, safeCudaCapGb: RTX_3060_SAFE_CUDA_CAP_GB } : {}),
+      ...rtx3060CapacityProfile(chosen),
+      ...(Number.isFinite(chosen.freeVramGb)?{freeVramGb:chosen.freeVramGb}:{}),
     };
     if (discreteGpus.length > 1) {
-      let combinedVram = 0;
+      let combinedVram = 0, combinedFree=0, freeKnown=true;
       const backends = new Set();
       const vendors = new Set();
       const secondaryGpus = [];
       for (const g of discreteGpus) {
         const vram = finiteVram(g);
         combinedVram += vram;
+        if(Number.isFinite(g.freeVramGb))combinedFree+=g.freeVramGb;else freeKnown=false;
         if (g.backend) backends.add(g.backend);
         if (g.vendor) vendors.add(g.vendor);
         if (g !== chosen) {
           secondaryGpus.push({
             id: g.id, vendor: g.vendor, name: g.name, vramGb: vram, backend: g.backend,
             ...(g.arch ? { arch: g.arch } : {}),
-            ...(isRtx3060(g) ? { safeCudaCapMib: RTX_3060_SAFE_CUDA_CAP_MIB, safeCudaCapGb: RTX_3060_SAFE_CUDA_CAP_GB } : {}),
+            ...rtx3060CapacityProfile(g),
+            ...(Number.isFinite(g.freeVramGb)?{freeVramGb:g.freeVramGb}:{}),
           });
         }
       }
@@ -409,6 +403,7 @@ function pickAccelerator(gpus, cpu, totalGb) {
         result.multiGpu = true;
         result.discreteGpuCount = discreteGpus.length;
         result.combinedVramGb = safeRound(combinedVram, 1);
+        if(freeKnown)result.combinedFreeVramGb=combinedFree;
         result.backends = [...backends];
         result.heterogeneousMultiGpu = vendors.size > 1;
         result.secondaryGpus = secondaryGpus;
@@ -433,17 +428,17 @@ function buildChecks(hw) {
   const free = hw.disk.freeGb;
   return [
     accel.backend === 'cpu'
-      ? mkCheck('gpu', 'GPU and driver', 'warn', 'No GPU accelerator found — Strata will run on the CPU', accel.label)
+      ? mkCheck('gpu', 'GPU and driver', 'warn', 'No GPU accelerator found — choose a compatible execution backend', accel.label)
       : mkCheck(
           'gpu', 'GPU and driver', 'pass',
-          accel.multiGpu ? `Compatible multi-GPU setup (${accel.discreteGpuCount} GPUs · ${accel.combinedVramGb} GB combined VRAM)` : 'Compatible GPU found',
+          accel.multiGpu ? `Detected multi-GPU setup (${accel.discreteGpuCount} GPUs · ${accel.combinedVramGb} GB combined VRAM; execution support depends on the engine)` : 'GPU detected; execution support depends on the engine',
           accel.multiGpu ? `${accel.label} + ${accel.secondaryGpus.map((g) => g.name).join(' + ')}` : `${accel.label} · ${accel.backend}`,
         ),
     total >= 32
       ? mkCheck('memory', 'System memory', 'pass', 'Enough for recommended model', `${Math.round(total)} GB`)
       : total >= 16
         ? mkCheck('memory', 'System memory', 'pass', 'Enough for the smallest model', `${Math.round(total)} GB`)
-        : mkCheck('memory', 'System memory', 'fail', 'Below the 16 GB minimum', `${Math.round(total)} GB`),
+        : mkCheck('memory', 'System memory', 'warn', 'Below the default model recommendation; smaller models may fit', `${Math.round(total)} GB`),
     cores >= 8
       ? mkCheck('cpu', 'CPU', 'pass', 'Supported', `${cores} cores`)
       : cores >= 4
@@ -485,16 +480,19 @@ function buildVerdict(hw) {
 }
 
 /** Recommend the heaviest variant that fits fast memory at default context, falling back to smallest. */
-function recommend(hw) {
+export function recommend(hw) {
+  refreshLocalCatalog();
   const totalMem = Number.isFinite(hw?.memory?.totalGb) ? hw.memory.totalGb : 0;
   const usableVram = Number.isFinite(hw?.accelerator?.usableVramGb) ? hw.accelerator.usableVramGb : 0;
-  const usable = hw?.accelerator?.unified ? totalMem * 0.72 : usableVram + totalMem * 0.35;
+  const freeRam=Number.isFinite(hw?.memory?.freeGb)?Math.max(0,hw.memory.freeGb):totalMem;
+  const plannedVram=Number.isFinite(hw?.accelerator?.freeVramGb)?Math.min(usableVram,hw.accelerator.freeVramGb):usableVram;
+  const usable = hw?.accelerator?.unified ? Math.min(freeRam,totalMem*.72) : plannedVram + Math.min(freeRam,totalMem*.35);
   const ctx = CONTEXT_TOKENS.recommended;
 
   let bestViable = null, bestViableGb = -1;
   let smallest = null, smallestGb = Infinity;
   for (const v of VARIANTS) {
-    const totalGb = footprint(v, ctx).totalGb;
+    const totalGb = footprint(v, Math.min(ctx,v.contextMax??ctx)).totalGb;
     if (!Number.isFinite(totalGb)) continue;
     if (totalGb <= usable && totalGb > bestViableGb) { bestViable = v; bestViableGb = totalGb; }
     if (totalGb < smallestGb) { smallest = v; smallestGb = totalGb; }

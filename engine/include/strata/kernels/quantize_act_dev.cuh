@@ -50,6 +50,9 @@ __device__ __forceinline__ void quantize_q8_0_block(const float* __restrict__ xb
     out[1] = (uint8_t) (d16bits >> 8);
     for (int i = 0; i < Q8_0_BLOCK; ++i) {
         double q = rint((double) xb[i] / (double) d32);
+        // NaN -> zero rather than an undefined floating-to-integer cast.
+        // Finite overflow still follows the original saturation below.
+        if (isnan(q)) q = 0.0;
         if (q > 127.0) q = 127.0;
         if (q < -128.0) q = -128.0;
         out[2 + i] = (uint8_t) (int8_t) q;
@@ -70,7 +73,7 @@ __device__ __forceinline__ void quantize_q8_0_scaled_block(const float* __restri
     out[1] = (uint8_t) (d16bits >> 8);
     for (int i = 0; i < Q8_0_BLOCK; ++i) {
         const float t = xb[i] * inv;
-        const float r = t + (t >= 0.f ? 0.5f : -0.5f);
+        const float r = isfinite(t) ? (t + (t >= 0.f ? 0.5f : -0.5f)) : 0.f;
         int v = (int) r;
         v = v < -127 ? -127 : (v > 127 ? 127 : v);
         out[2 + i] = (uint8_t) (int8_t) v;
@@ -80,9 +83,10 @@ __device__ __forceinline__ void quantize_q8_0_scaled_block(const float* __restri
 /// `block_q8_K` for one 256-element block - the `quantize_q8_K_kernel` body, verbatim (including the
 /// zero-block divergence note: bsums are zeroed where ggml leaves them unwritten).
 __device__ __forceinline__ void quantize_q8_K_block(const float* __restrict__ xb, uint8_t* __restrict__ out) {
-    float* d = (float*) out;
+    // GGUF q8_K is a byte wire format, so the output base need not be
+    // float/int16 aligned. Keep code bytes and use unaligned-safe stores.
     int8_t* qs = (int8_t*) (out + 4);
-    int16_t* bsums = (int16_t*) (out + 4 + Q8_K_BLOCK);
+    uint8_t* bsums = out + 4 + Q8_K_BLOCK;
     float max = 0.0f, amax = 0.0f;
     for (int j = 0; j < Q8_K_BLOCK; ++j) {
         const float ax = fabsf(xb[j]);
@@ -92,9 +96,13 @@ __device__ __forceinline__ void quantize_q8_K_block(const float* __restrict__ xb
         }
     }
     if (amax == 0.0f) {
-        *d = 0.0f;
+        const float zero = 0.0f;
+        __builtin_memcpy(out, &zero, sizeof(zero));
         for (int j = 0; j < Q8_K_BLOCK; ++j) qs[j] = 0;
-        for (int j = 0; j < Q8_K_BLOCK / 16; ++j) bsums[j] = 0;
+        for (int j = 0; j < Q8_K_BLOCK / 16; ++j) {
+            const int16_t sum = 0;
+            __builtin_memcpy(bsums + j * 2, &sum, sizeof(sum));
+        }
         return;
     }
     const float iscale = -127.0f / max;
@@ -105,9 +113,11 @@ __device__ __forceinline__ void quantize_q8_K_block(const float* __restrict__ xb
     for (int j = 0; j < Q8_K_BLOCK / 16; ++j) {
         int sum = 0;
         for (int ii = 0; ii < 16; ++ii) sum += qs[j * 16 + ii];
-        bsums[j] = (int16_t) sum;
+        const int16_t stored = (int16_t) sum;
+        __builtin_memcpy(bsums + j * 2, &stored, sizeof(stored));
     }
-    *d = 1.0f / iscale;
+    const float d = 1.0f / iscale;
+    __builtin_memcpy(out, &d, sizeof(d));
 }
 
 }  // namespace strata::kernels

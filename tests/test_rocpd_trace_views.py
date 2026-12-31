@@ -116,6 +116,34 @@ class TraceViews(unittest.TestCase):
         self.assertIsNone(s["metrics"]["host_dispatch_gap_pct"])
         self.assertIsNone(s["trace"]["kernel_gap_ns"])
 
+    def test_exact_integer_timestamp_legacy_and_stable_top3(self):
+        self.assertEqual(summary._safe_int(9007199254740993),9007199254740993)
+        self.assertEqual(summary._safe_int("9007199254740993"),9007199254740993)
+        self.c.executescript("""INSERT INTO k VALUES ('a',11,0,1,'z',0,10),
+            ('a',11,0,2,'b',12,22),('a',11,0,3,'x',23,33),('a',11,0,4,'a',34,44);""")
+        self.assertEqual([x['name'] for x in self.get()['top3_kernels']], ['z','b','x'])
+
+    def test_duplicate_or_unmatched_counter_rows_never_complete_coverage(self):
+        self.paired()
+        for event in range(1,4):
+            for name in ('GL2C_HIT','GL2C_MISS','FETCH_SIZE','WRITE_SIZE'):
+                self.c.execute("INSERT INTO p VALUES ('a',?,?,1)",(event,name))
+        self.assertTrue(self.get(2)['trace']['bw'])
+        self.c.execute("INSERT INTO p VALUES ('a',1,'FETCH_SIZE',1)")
+        broken = self.get(2)
+        self.assertFalse(broken['trace']['bw'])
+        self.assertTrue(broken['trace']['l2'])
+        self.c.execute("DELETE FROM p WHERE rowid=(SELECT max(rowid) FROM p)")
+        self.c.execute("INSERT INTO p VALUES ('other',1,'GL2C_HIT',1)")
+        self.assertFalse(self.get(2)['trace']['l2'])
+
+    def test_readonly_open_does_not_fall_back_to_writable(self):
+        from unittest.mock import patch
+        with patch.object(summary.sqlite3,'connect',side_effect=sqlite3.OperationalError('denied')) as connect:
+            with self.assertRaises(sqlite3.OperationalError):
+                summary._open_sqlite_readonly(self.db)
+            self.assertEqual(connect.call_count,1)
+
 
 if __name__ == "__main__":
     unittest.main()

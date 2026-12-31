@@ -34,7 +34,7 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
 // One kernel where two ran: the standalone SwiGLU pass wrote the products and the quantizer read them back.
 // The products are computed in registers, stored to `gate_out` exactly as the standalone kernels stored them,
 // and quantized from those same values - the bytes out are what the two-kernel pipeline produced, with one
-// launch and one round trip over the intermediate gone.  `gate_out` may alias `gate`.
+// launch and one round trip over the intermediate gone.  `gate_out` may alias `gate` or be null if the product is not consumed.
 //
 // `swilu_kind` selects the SwiGLU expression this replaces: 0 = the double-precision `ref/moe.py` form
 // (`shared_expert`'s legacy kernel), 1 = the S2 expert path's float `__expf` form, 2 = the pinned CUDA
@@ -57,9 +57,14 @@ void swilu_quantize_q8_K(const float* gate, const float* up, float* gate_out, in
 // The layer start wants 2-3 images of the SAME x (ggml block_q8_0, block_q8_K, bf16) and the engine ran one
 // kernel per image - three reads and three launches.  This produces whichever images the caller asks for in
 // one pass; a null pointer skips that image.  The bytes of each image are what its standalone kernel wrote
-// (the per-block math is shared with those kernels).  n must be a multiple of 256 (the Q8_K block).
+// (the per-block math is shared with those kernels).  n must cover complete blocks of the requested quantization; BF16-only accepts any positive element count.
 void quantize_act_images(const float* x, int64_t n, uint8_t* q8_0_blocks, uint8_t* q8_K_blocks,
                          uint16_t* bf16, void* stream);
+
+// Opt-in aligned dual-dot path: one 256-value input read, two exact images.
+bool quantize_pair_images_try(const float* x, int64_t n, uint8_t* q80, uint8_t* q8k,
+                              uint16_t* bf16, void* stream);
+bool swilu_quantize_no_product_enabled();
 
 // The inverse, for round-trip checks: each element becomes `q * d16`.
 void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream);

@@ -384,6 +384,24 @@ class BoundedTokenWork(unittest.TestCase):
             self.assertEqual(tok.decode(iter(ids), errors="strict"), "x" * 4095 + "ひら😀")
         self.assertEqual([c.args[-1] for c in bounded.call_args_list], [4096] * 5)
 
+    def test_packed_resume_marks_and_canonical_plain(self):
+        tok=byte_tokenizer(["<extra>"])
+        text=("<extra> one\n"*40000)+"end"
+        enc=ST.PromptEncoder(tok)
+        ids,marks=tok.encode_marked(text,True)
+        self.assertEqual(enc.encode(text),ids)
+        ends,counts=enc.entries[0][3:]
+        self.assertGreater(len(ends),10000)
+        self.assertEqual(list(zip(ends,counts)),marks)
+        self.assertEqual(ends.itemsize+counts.itemsize,16)
+        a=((0,3),(2,7),(8,8))
+        b=((0,7),)
+        self.assertEqual(enc.encode(text,a),tok.encode(text,True,a))
+        self.assertEqual(enc.encode(text,b),tok.encode(text,True,b))
+        self.assertEqual(enc.last_reused,len(text))
+        self.assertEqual(enc.encode(text+"extra",b),tok.encode(text+"extra",True,b))
+        self.assertEqual(enc.count(text+"tail",a),len(tok.encode(text+"tail",True,a)))
+
     def test_exact_entry_without_resume_marks_and_writable_result(self):
         tok = byte_tokenizer(["<extra>"])
         enc = ST.PromptEncoder(tok)

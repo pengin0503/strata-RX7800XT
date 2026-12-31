@@ -382,6 +382,36 @@ void test_checkpoint_capability_and_large_prefill_window() {
   const auto cut = collecting.run(prompt,cfg);
   assert(cut.ok && cut.prefilled_tokens == prompt.size() && calls == 3 && mock.save_calls == 2);
 }
+void test_failed_prefix_save_does_not_publish_hit() {
+  const auto prompt=make_prompt(150,4);
+  PrefixCacheConfig cc{};cc.gdp_snapshot_stride_pages=1;
+  CoupledHybridPrefixCache cache(cc);
+  StatefulHybridMockBackend mock;
+  NemoChonkBackend backend{};
+  backend.step_forward=[&](uint32_t p,std::span<const TokenId> tok,bool all,std::vector<std::vector<float>>& out){
+    return mock.step_forward(p,tok,all,out);
+  };
+  backend.restore_prefix=[&](const PrefixMatchResult& m){return mock.restore_prefix(m);};
+  backend.compute_gdp_checksum=[&](uint32_t pos){return mock.compute_checksum(pos);};
+  backend.prefix_page_table_required=false;
+  backend.save_prefix=[&](const PrefixInsertResult& m,uint32_t p) {
+    assert(m.dsa_kv_page_table.empty());
+    return p!=128&&mock.save_prefix(m,p);
+  };
+  NemoChonkLoopConfig cfg{};cfg.enable_prefix_cache=true;cfg.enable_snapshot_prefix_cache=false;
+  cfg.enable_mtp=false;cfg.sampling.max_tokens=0;
+  NemoChonkLoop loop(backend,&cache);
+  auto failed=loop.run(prompt,cfg);
+  assert(!failed.ok&&cache.stats().live_gdp_snapshots==1&&cache.verify_invariants());
+  auto match=cache.match_prefix(prompt);
+  assert(match.hit&&match.matched_tokens==64); // earlier successful state survived
+  mock.reset_runtime();
+  backend.save_prefix=[&](const PrefixInsertResult& m,uint32_t p){return mock.save_prefix(m,p);};
+  NemoChonkLoop retry(backend,&cache);
+  auto result=retry.run(prompt,cfg);
+  assert(result.ok&&result.prefix_cache_hit&&result.cached_prefix_tokens==64&&cache.verify_invariants());
+  assert(cache.match_prefix(prompt).matched_tokens==128);
+}
 void test_dual_ttft_separation_and_streaming_callback() {
   // Scripted token stream with split [THINK] and [/THINK] tags, whitespace, then answer + EOS.
   const std::vector<std::string> vocab_text = {
@@ -1057,6 +1087,7 @@ void test_mistral5_13_mtp_shortcut_pre_norm_ordering_bugfix() {
 int main() {
   test_bit_identical_greedy_across_no_mtp_mtp_rollback_and_prefix_cache();
   test_checkpoint_capability_and_large_prefill_window();
+  test_failed_prefix_save_does_not_publish_hit();
   test_dual_ttft_separation_and_streaming_callback();
   test_budget_exhausted_inside_think_sets_finish_reason_length();
   test_adaptive_mtp_cooldown_reprobe_and_stop_in_drafts();
@@ -1067,6 +1098,6 @@ int main() {
   test_phase6_quant_draft_lm_head_live_proposals_and_zero_delta_kld();
   test_phase6_mall_64mib_residency_and_telemetry_bounds();
   test_mistral5_13_mtp_shortcut_pre_norm_ordering_bugfix();
-  std::cout << "test_nemochonk_loop: ALL 12 TESTS PASSED\n";
+  std::cout << "test_nemochonk_loop: ALL 13 TESTS PASSED\n";
   return 0;
 }

@@ -13,6 +13,7 @@
 //     round trip = q * d16
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/bf16_bits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -236,6 +237,84 @@ long long run_case_k(const char* name, const std::vector<float>& x, bool check_b
     return byte_bad + val_bad;
 }
 
+// Actual device-byte A/B, independent of host exp/reciprocal approximation.
+int candidate_parity() {
+    using namespace strata::kernels;
+    constexpr int N = 1024, B80 = N/32*34, BK=N/256*292;
+    std::vector<float> h(N), u(N);
+    for(int i=0;i<N;++i) {
+        h[i] = float((i*17)%253-126)/13.0f;
+        u[i] = float((i*31)%101-50)/7.0f;
+    }
+    h[0] = 127.0f; h[1] = -127.0f;
+    float *x=nullptr,*up=nullptr,*prod=nullptr,*da=nullptr,*db=nullptr;
+    uint8_t *qa=nullptr,*qb=nullptr,*ka=nullptr,*kb=nullptr;
+    uint16_t* bf=nullptr;
+    check(cudaMalloc(&x,N*4),"candidate x"); check(cudaMalloc(&up,N*4),"candidate up");
+    check(cudaMalloc(&prod,N*4),"candidate product");
+    check(cudaMalloc(&da,N*4),"candidate dequant a"); check(cudaMalloc(&db,N*4),"candidate dequant b");
+    check(cudaMalloc(&qa,B80),"candidate q80 a"); check(cudaMalloc(&qb,B80),"candidate q80 b");
+    check(cudaMalloc(&ka,BK),"candidate q8k a"); check(cudaMalloc(&kb,BK+1),"candidate q8k b");
+    check(cudaMalloc(&bf,N*2),"candidate BF16");
+    check(cudaMemcpy(x,h.data(),N*4,cudaMemcpyHostToDevice),"candidate upload");
+    check(cudaMemcpy(up,u.data(),N*4,cudaMemcpyHostToDevice),"candidate up upload");
+    auto flag = [](const char* key,const char* value) {
+#if defined(_WIN32)
+        _putenv_s(key,value);
+#else
+        setenv(key,value,1);
+#endif
+    };
+    auto same = [&](const void* a,const void* b,size_t bytes) {
+        std::vector<uint8_t> ha(bytes),hb(bytes);
+        check(cudaDeviceSynchronize(),"candidate sync");
+        check(cudaMemcpy(ha.data(),a,bytes,cudaMemcpyDeviceToHost),"candidate read a");
+        check(cudaMemcpy(hb.data(),b,bytes,cudaMemcpyDeviceToHost),"candidate read b");
+        return ha==hb;
+    };
+    int bad=0;
+    flag("STRATA_CUDA_Q8K_WAVE32","0"); flag("STRATA_QA_PAIR_IMAGES","0");
+    flag("STRATA_QA_DEQUANT_WAVE","0"); flag("STRATA_QA_SWILU_Q8K_WAVE","0");
+    quantize_q8_0(x,qa,N,nullptr);
+    quantize_q8_K(x,ka,N,nullptr);
+    flag("STRATA_CUDA_Q8K_WAVE32","1");
+    quantize_q8_K(x,kb,N,nullptr);
+    if(!same(ka,kb,BK)) ++bad;
+    // Unaligned q8_K wire output must still write all bytes.
+    quantize_q8_K(x,kb+1,N,nullptr);
+    if(!same(ka,kb+1,BK)) ++bad;
+    flag("STRATA_QA_PAIR_IMAGES","1");
+    if (quantize_pair_images_try(x,N,qb,kb,bf,nullptr)) {
+        if(!same(qa,qb,B80)||!same(ka,kb,BK)) ++bad;
+    }
+    dequant_q8_0(qa,da,N,nullptr); flag("STRATA_QA_DEQUANT_WAVE","1");
+    dequant_q8_0(qa,db,N,nullptr); if(!same(da,db,N*4)) ++bad;
+    flag("STRATA_QA_DEQUANT_WAVE","0");
+    dequant_q8_K(ka,da,N,nullptr); flag("STRATA_QA_DEQUANT_WAVE","1");
+    dequant_q8_K(ka,db,N,nullptr); if(!same(da,db,N*4)) ++bad;
+    for(int kind:{0,1,2}) {
+        swilu_quantize_q8_0(x,up,prod,N,kind,qa,nullptr);
+        swilu_quantize_q8_0(x,up,nullptr,N,kind,qb,nullptr);
+        if(!same(qa,qb,B80)) ++bad;
+        flag("STRATA_QA_SWILU_Q8K_WAVE","0");
+        swilu_quantize_q8_K(x,up,prod,N,kind,ka,nullptr);
+        // Compare same reference policy by materializing a second output.
+        flag("STRATA_QA_SWILU_Q8K_WAVE","1");
+        swilu_quantize_q8_K(x,up,prod,N,kind,kb,nullptr);
+        if(!same(ka,kb,BK)) ++bad;
+    }
+    quantize_act_images(x,7,nullptr,nullptr,bf,nullptr);
+    std::vector<uint16_t> got(7);
+    check(cudaMemcpy(got.data(),bf,got.size()*2,cudaMemcpyDeviceToHost),"BF16-only read");
+    for(int i=0;i<7;++i) if(got[i]!=bf16_from_f32(h[i])) ++bad;
+    for(void* p : {static_cast<void*>(x),static_cast<void*>(up),static_cast<void*>(prod),
+                   static_cast<void*>(da),static_cast<void*>(db),static_cast<void*>(qa),
+                   static_cast<void*>(qb),static_cast<void*>(ka),static_cast<void*>(kb),static_cast<void*>(bf)})
+        cudaFree(p);
+    std::printf("  candidate device-byte A/B: %d mismatches\n",bad);
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -414,5 +493,6 @@ int main(int argc, char** argv) {
     std::printf("\nquantize_act: %lld failures over 5 Q8_0 + 4 Q8_K distributions\n", bad + bad_k);
     if (bad + bad_k) return 1;
     if (selftest) std::printf("quantize_act_parity OK\n");
+    if (candidate_parity()) return 1;
     return 0;
 }

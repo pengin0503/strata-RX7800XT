@@ -166,6 +166,7 @@ __global__ void __launch_bounds__(THREADS, 4) swiglu_vec4_kernel(float4* __restr
                               s2_swiglu_op(g.z, u.z), s2_swiglu_op(g.w, u.w));
 }
 
+template<bool WRITE = true>
 __global__ void __launch_bounds__(THREADS, 4)
 swiglu_quantize_q8_0_scaled_kernel(float* __restrict__ gate_up, long long n_pairs,
                                    uint8_t* __restrict__ blocks, float* __restrict__ scales) {
@@ -175,7 +176,7 @@ swiglu_quantize_q8_0_scaled_kernel(float* __restrict__ gate_up, long long n_pair
     const int lane = threadIdx.x & 31;
     const long long idx = b * 32 + lane;
     const float xv = s2_swiglu_op(gate_up[idx], gate_up[n_pairs + idx]);
-    gate_up[idx] = xv;
+    if constexpr (WRITE) gate_up[idx] = xv;
     uint8_t* out = blocks + b * 34;
 
     const float amax = warp_max_xor(fabsf(xv));

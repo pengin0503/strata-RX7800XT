@@ -3,6 +3,7 @@
 #include "../glimmer/glimmer_config.hpp"
 #include "ffn_quant_contract.hpp"
 #include "strata/common/gfx1101_projection.hpp"
+#include "strata/quant/gguf_wire_layout.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -151,6 +152,72 @@ struct HeadScreenLayout {
     const uint64_t picks_offset = (count_offset + sizeof(uint32_t) + 255u) & ~uint64_t{255};
     return {hot, picks, unique, count_offset, picks_offset,
             picks_offset + static_cast<uint64_t>(picks) * sizeof(uint32_t)};
+}
+
+// Native embedding kernels consume raw GGUF rows, not the Tile16 projection
+// layout. Three exact kernarg ABIs serve five physical representations.
+enum class EmbeddingAbi : uint8_t { Q4K, IQ3S, Rows };
+struct NativeEmbeddingFormat {
+    const char* symbol;
+    EmbeddingAbi abi;
+    uint64_t row_bytes;
+};
+[[nodiscard]] constexpr std::optional<NativeEmbeddingFormat> native_embedding_format(
+        uint32_t wire,int32_t h) noexcept {
+    if(h<=0)return {};
+    const auto format=strata::quant::gguf_wire_layout(wire);
+    if(!format||h%format->elements)return {};
+    const uint64_t bytes=uint64_t(h/format->elements)*format->bytes;
+    switch(wire) {
+        case 12: return NativeEmbeddingFormat{"23embd_q4k_batched_kernel",EmbeddingAbi::Q4K,bytes};
+        case 21: return NativeEmbeddingFormat{"24embd_iq3s_batched_kernel",EmbeddingAbi::IQ3S,bytes};
+        case 14: return NativeEmbeddingFormat{"23embd_q6k_batched_kernel",EmbeddingAbi::Rows,bytes};
+        case 8:  return NativeEmbeddingFormat{"24embd_q8_0_batched_kernel",EmbeddingAbi::Rows,bytes};
+        case 30: return NativeEmbeddingFormat{"24embd_bf16_batched_kernel",EmbeddingAbi::Rows,bytes};
+        default: return {};
+    }
+}
+struct alignas(8) NativeEmbdQ4KArgs {
+    uint64_t weight,tokens,out;
+    int32_t h,normalize;
+    float eps;
+};
+struct alignas(8) NativeEmbdIQ3SArgs {
+    uint64_t weight,tokens;
+    int32_t single_tok{},pad{};
+    uint64_t out;
+    int32_t m,h,normalize;
+    float eps;
+};
+struct alignas(8) NativeEmbdRowsArgs {
+    uint64_t weight,tokens,out;
+    int32_t m,h,normalize;
+    float eps;
+};
+static_assert(sizeof(NativeEmbdQ4KArgs)==40&&sizeof(NativeEmbdIQ3SArgs)==48&&sizeof(NativeEmbdRowsArgs)==40);
+// COv5 descriptor size includes the explicit arguments and possibly
+// implicit ABI tail; reject an undersized or incompatible installed kernel.
+template<class Kernel>
+[[nodiscard]] constexpr bool native_embedding_kernel_compatible(NativeEmbeddingFormat f,
+        const Kernel* k) noexcept {
+    const uint32_t explicit_size=f.abi==EmbeddingAbi::IQ3S?48u:40u;
+    const uint32_t minimum=f.abi==EmbeddingAbi::Q4K?36u:explicit_size;
+    return k&&k->entry_va&&!(k->entry_va&255u)&&k->wave32&&
+        !k->private_segment_fixed_size&&k->kernarg_size>=minimum&&
+        k->kernarg_size<=explicit_size+256u;
+}
+// The callback owns either the normal asynchronous IB dispatch or the
+// model-free replay harness. No reinterpret_cast between unlike ABIs.
+template<typename Emit>
+[[nodiscard]] bool with_native_embedding_args(NativeEmbeddingFormat f,uint64_t weight,
+        uint64_t tokens,uint64_t out,int32_t m,int32_t h,bool normalize,float eps,Emit&& emit) {
+    if(!weight||!tokens||!out||m<=0||h<=0)return false;
+    switch(f.abi) {
+        case EmbeddingAbi::Q4K: return emit(NativeEmbdQ4KArgs{weight,tokens,out,h,normalize,eps});
+        case EmbeddingAbi::IQ3S: return emit(NativeEmbdIQ3SArgs{weight,tokens,0,0,out,m,h,normalize,eps});
+        case EmbeddingAbi::Rows: return emit(NativeEmbdRowsArgs{weight,tokens,out,m,h,normalize,eps});
+    }
+    return false;
 }
 
 // The KFD embedding and Q6_K output kernels address the same V x H matrix

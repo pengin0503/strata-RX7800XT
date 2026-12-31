@@ -10,6 +10,8 @@
 2. RX 単体と RX+RTX の両方で使える場合は、VRAM の実空きと Gen3 x4 の転送を含めて比較。重みを暗黙に CPU / SSD に逃がさない。
 3. `tools/rx7800xt_fast_board_loop.py` の短い smoke → 対比較 → 資格検証、KFD は `tools/kfd_unified_bench.py` を再利用。公開から初回正答生成、比較可能な初回測定、ネイティブ高速経路への統合までの時間を別々に記録。以下の既存記録は各アーティファクト限定。
 
+**デスクトップの応答待ち（2026-12-31）**　[配布ホストと直接送信の比較・改善設計](superpowers/specs/2026-12-31-desktop-response-latency.md)を記録済み。次は `rx7800xt-opt` で Swift の思考指定がチャットとエージェントの両経路で反映されるかをテストする。
+
 > **Active Machine & Status Snapshot (as of 2026-12-31, branch `rx7800xt-opt`):**
 > - **Host:** Ubuntu 24.04.5 LTS ONLY, Ryzen 7 9700X (Zen 5 AVX-512, iGPU `gfx1036` display — headless dGPU active; `0 B` swap `SWAP=(0,0)`).
 > - **Active 2-GPU (28 GB):** **RX 7800 XT 16 GB** (`gfx1101`, `15,872 MiB` headless cap; `15,697 MiB` verified budget on 2026-12-29) + **RTX 3060 12 GB** (`sm_86`, OCuLink Gen3 x4, `--gpu2`, `Rollovers=0`).

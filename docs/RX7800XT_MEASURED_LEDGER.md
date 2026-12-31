@@ -8,6 +8,10 @@
 
 ---
 
+## 2026-12-31 — Desktop chat latency [Linux-ROCm10.2-headless]
+
+`rx7800xt-opt` at `91e4722e7`, 15872 MiB cap, RX 7800 XT + RTX 3060. **NEUTRAL** for the packaged chat-only host vs direct replay on the same running server. Matched warm Japanese prose examples (host/direct, approximate streamed tok/s including reasoning) were Glimmer 1.5 KLDQ-v4 KFD DFlash-2 Q4_K_M 32K 39.4/39.4, IQ3_S 32K 43.9/43.8, Q4_K_M 256K 31.4/31.4 and Swift Heretic IQ3_XXS 32K Japanese DFlash-2 93.5/93.4. First visible answer on a short Swift question took 5.431 s with the agent versus 0.772 s in chat only, with 8000 versus 65 input tokens. Different modes and cache states, no kernel change or historical regression claim. Swap usage and paging deltas zero. Prefill throughput, peak VRAM, SSD I/O, KLD and Needle unmeasured. [Design and method](superpowers/specs/2026-12-31-desktop-response-latency.md) · [72 requests](bench-results/desktop-latency-20261231/requests.csv).
+
 <a id="hetero-2gpu-20261231-s4f"></a>
 
 ## 2026-12-31 — Stage 4 (Wave 4F): Universal `4,000+ tok/s` 256K Prefill, `Group 1..16` QSA WMMA Q4, `WQT=32` MALL-Swizzled Block Scorer & Zero-Flag `1.48 ms/r` RTX 3060 `sm_86` DFlash2 [Linux-ROCm10.2-headless-iGPU-cable]

@@ -5341,8 +5341,12 @@ void test_va_free_list_reuse() {
     KFD_CHECK(g1 && *g1 == *g0);
     reused.release_va(MemoryDomain::VramData, 0, 4ull << 20);
     reused.release_va(MemoryDomain::VramData, *v4, 0);
-    reused.release_vram_accounting(16ull << 20);
-    KFD_CHECK(reused.vram_used_bytes() == 0u);
+    // v3 is still live. A mismatched debit must not erase that charge.
+    KFD_CHECK(!reused.release_vram_accounting(16ull << 20));
+    KFD_CHECK(reused.vram_used_bytes()==(4ull<<20));
+    reused.release_va(MemoryDomain::VramData,*v3,4ull<<20);
+    KFD_CHECK(reused.release_vram_accounting(4ull<<20));
+    KFD_CHECK(reused.vram_used_bytes()==0u);
     // Disabling reuse leaves existing free ranges unused.
     reused.set_va_reuse(false);
     auto off_after = reused.alloc_va(MemoryDomain::VramData, 4ull << 20);
@@ -5366,7 +5370,7 @@ void test_step_exit_gl2_flush_gate() {
     volatile uint64_t default_wptr = 0, default_db = 0;
     pm4::ComputeRing default_ring{default_ring_mem.data(), 63u, &default_wptr,
                                   &default_db, 0ull};
-    default_ring.submit_release(0x300000000ull, 42u);
+    KFD_CHECK(default_ring.submit_release(0x300000000ull, 42u));
     KFD_CHECK((default_ring_mem[1] & pm4::REL_GCR_GL2_WB) != 0u);
     KFD_CHECK((default_ring_mem[1] & pm4::REL_GCR_GL2_INV) != 0u);
     KFD_CHECK(default_ring.submit_skipping(ib, {}, 0x300000000ull, 43u));
@@ -5376,7 +5380,7 @@ void test_step_exit_gl2_flush_gate() {
     std::array<uint32_t, 64> skip_ring_mem{};
     volatile uint64_t skip_wptr = 0, skip_db = 0;
     pm4::ComputeRing skip_ring{skip_ring_mem.data(), 63u, &skip_wptr, &skip_db, 0ull};
-    skip_ring.submit_release(0x300000000ull, 42u, false, 0u, false);
+    KFD_CHECK(skip_ring.submit_release(0x300000000ull, 42u, false, 0u, false));
     KFD_CHECK((skip_ring_mem[1] & (pm4::REL_GCR_GL2_WB | pm4::REL_GCR_GL2_INV)) == 0u);
     KFD_CHECK((skip_ring_mem[1] & (pm4::REL_GCR_GLV_INV | pm4::REL_GCR_GL1_INV)) ==
               (pm4::REL_GCR_GLV_INV | pm4::REL_GCR_GL1_INV));

@@ -148,6 +148,9 @@ class RoFileDescriptor {
       return false;
     }
     int flags = O_RDONLY;
+#if defined(O_NONBLOCK)
+    flags |= O_NONBLOCK;
+#endif
 #if defined(O_CLOEXEC)
     flags |= O_CLOEXEC;
 #endif
@@ -155,8 +158,15 @@ class RoFileDescriptor {
     do {
       new_fd = ::open(path.c_str(), flags);
     } while (new_fd < 0 && errno == EINTR);
+    if (new_fd < 0) return false;
+    struct stat st{};
+    if (::fstat(new_fd,&st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+      (void)::close(new_fd);
+      errno = EINVAL;
+      return false;
+    }
     fd_ = new_fd;
-    return fd_ >= 0;
+    return true;
 #else
     (void)path;
     return false;
@@ -176,6 +186,7 @@ class RoFileDescriptor {
 
   bool valid() const noexcept { return fd_ >= 0; }
   int fd() const noexcept { return fd_; }
+  int release() noexcept { return std::exchange(fd_, -1); }
 
   void advise_sequential() const noexcept {
 #if !defined(_WIN32) && defined(POSIX_FADV_SEQUENTIAL)

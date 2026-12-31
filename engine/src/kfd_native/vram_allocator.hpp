@@ -106,6 +106,11 @@ enum class MemoryDomain : uint8_t {
     return resident < cap ? cap - resident : 0;
 }
 
+[[nodiscard]] constexpr bool valid_memory_domain(MemoryDomain domain) noexcept {
+    return domain==MemoryDomain::VramData||domain==MemoryDomain::GttCoherent||
+        domain==MemoryDomain::ExecutableHsaco||domain==MemoryDomain::ScratchRing;
+}
+
 [[nodiscard]] constexpr bool uses_vram(MemoryDomain domain) noexcept {
     return domain != MemoryDomain::GttCoherent;
 }
@@ -220,6 +225,8 @@ public:
     GpuVaArena& operator=(const GpuVaArena&) = delete;
 
     Result<void> reserve(uint64_t vram_cap_bytes = uint64_t{abi::kVramCapHeadlessMiB} << 20) {
+        if(!vram_cap_bytes||vram_cap_bytes>kVramSlabBytes)
+            return make_error(KfdErrc::VramCapExceeded,EINVAL,"Invalid VRAM arena cap");
         if (raw_mmap_ != nullptr && (gtt_live_ != 0 || vram_used_bytes_.load(std::memory_order_acquire) != 0u)) {
             return make_error(KfdErrc::ArenaBusy, EBUSY,
                               "Cannot re-reserve GPU VA arena while GPU allocations are live");
@@ -253,7 +260,7 @@ public:
 
     Result<uint64_t> alloc_va(MemoryDomain domain, uint64_t bytes,
                               uint64_t align = abi::kGpuPageSize) noexcept {
-        if (!bytes || bytes > kVramSlabBytes || !std::has_single_bit(align)) {
+        if (!valid_memory_domain(domain)||!bytes || bytes > kVramSlabBytes || !std::has_single_bit(align)) {
             return make_error(KfdErrc::VaArenaExhausted, EINVAL, "Invalid GPU allocation size or alignment");
         }
         const uint64_t sz = abi::align_up(bytes, abi::kGpuPageSize);
@@ -281,20 +288,24 @@ public:
         return result;
     }
 
-    void release_vram_accounting(uint64_t bytes) noexcept {
-        const uint64_t sz = abi::align_up(bytes, abi::kGpuPageSize);
-        uint64_t cur = vram_used_bytes_.load(std::memory_order_acquire);
-        while (cur > 0) {
-            const uint64_t next = (cur > sz) ? (cur - sz) : 0ull;
-            if (vram_used_bytes_.compare_exchange_weak(cur, next, std::memory_order_acq_rel)) break;
+    bool release_vram_accounting(uint64_t bytes) noexcept {
+        if(!bytes||bytes>kVramSlabBytes)return false;
+        const uint64_t sz=abi::align_up(bytes,abi::kGpuPageSize);
+        uint64_t cur=vram_used_bytes_.load(std::memory_order_acquire);
+        while(cur>=sz) {
+            if(vram_used_bytes_.compare_exchange_weak(cur,cur-sz,std::memory_order_acq_rel))
+                return true;
         }
+        // An oversized debit is a caller bug, not permission to erase the
+        // charges belonging to other, still-live allocations.
+        return false;
     }
 
     void set_va_reuse(bool enabled) noexcept { reuse_va_ = enabled; }
     [[nodiscard]] bool va_reuse() const noexcept { return reuse_va_; }
 
     void release_va(MemoryDomain domain, uint64_t va, uint64_t bytes) noexcept {
-        if (!va || !bytes || (va & (abi::kGpuPageSize - 1ull)) != 0ull) return;
+        if (!valid_memory_domain(domain)||!va || !bytes || (va & (abi::kGpuPageSize - 1ull)) != 0ull) return;
         const uint64_t sz = abi::align_up(bytes, abi::kGpuPageSize);
         if (sz < bytes) return;
         const VaArenaPartition& part = domain == MemoryDomain::GttCoherent ? gtt_

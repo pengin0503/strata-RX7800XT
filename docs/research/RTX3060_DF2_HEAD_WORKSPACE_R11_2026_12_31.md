@@ -1,0 +1,9 @@
+# RTX3060 DFlash2 head workspace audit R11
+
+Four distinct improvements:
+1. The existing opt-in screened Q6_K head never consumes dense logits or the unscreened Top16 partial buffer. Allocate them only for the ordinary path, transfer their ownership/accounting into the head bind, and release them on rebind. For a 95,000-row vocabulary this removes 2,660,000 B logits + 57,344 B partials = 2.59 MiB device memory while retaining the exact Q6_K rescore and existing selector.
+2. Existing `STRATA_CUDA_SM86_DF2_HEAD_STAGE=1` now also bounds HS2 host conversion staging to 4096 rows. 95,000 × 32 × 18 B = 54,720,000 B → 2,359,296 B peak code+scale vectors (52.19→2.25 MiB); each row's original conversion arithmetic remains unchanged and the destination row-major planes are identical by construction. The original one-shot conversion remains the default.
+3. Join all already-created host conversion workers even if another thread's creation throws; avoid excess threads for tiny chunks. The old partially constructed std::thread vector would terminate the process.
+4. Head binding reports allocation/thread exceptions via the existing C ABI error buffer, not exceptions escaping the C entry point. The checked fence/accounting guards remain effective across unwinding, and the caller's VRAM result is cleared on failure.
+
+Host C++23 missing-workspace RED → full suite GREEN, exercising 1, 4095, 4096, 4097, 95k and 248320 row chunks, no duplicate/gap in actual publication spans. CUDA 13.2 SM86 C++20 target TU 35 kernels compiles with no spills/warnings/errors; extracted cubin byte-identical to preceding R11 parser version SHA256 `e0a0a6480361aa2bd89b1bd945589e402beae84821f687454f5a7fa55a5fdba7` and all corresponding baseline .text byte hashes equal. GPU actual speed/quality, screened-model load and chunked conversion throughput still need hardware measurements.

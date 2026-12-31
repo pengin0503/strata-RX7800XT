@@ -1,8 +1,9 @@
 import { backendEnvironment } from './rx7800xt/os-runtime-profile.mjs';
-import { accessSync, constants, closeSync, existsSync, mkdtempSync, openSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, closeSync, existsSync, fstatSync, mkdtempSync, openSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { inspectGgufSet } from './local-models.mjs';
+import { inspectGgufSet,assertGgufSetCurrent } from './local-models.mjs';
+import { ggufStatIdentity } from './gguf.mjs';
 
 // This profile uses offsets from the matching split pack. Never apply it to
 // the unsplit shards or another quantization just because it says Qwen4.
@@ -42,9 +43,9 @@ export function swiftLaunchContext(opts = {}) {
   return { ctx, kv };
 }
 
-export function swiftLaunch(root, opts) {
+export function swiftLaunch(root, opts,{model=inspectGgufSet(resolve(opts.modelPath))}={}) {
   const { ctx, kv } = swiftLaunchContext(opts);
-  const model = inspectGgufSet(resolve(opts.modelPath));
+  assertGgufSetCurrent(model);
   if (!isSwiftTrunk(model)) throw new Error('Swift 用の Heretic IQ3_XXS trunk40 を選択してください。');
   const dir = dirname(model.file);
   const pack = join(dir, 'pack-heretic-iq3xxs');
@@ -63,16 +64,28 @@ export function swiftLaunch(root, opts) {
   const index = join(pack, 'native_experts.txt');
   const required = [exe, join(repo, server), ple, profile, index, join(pack, 'index.txt'),
     join(pack, 'dense.bin'), join(tokenizer, 'vocab.json'), join(tokenizer, 'merges.txt'), ...(draft ? [draft, vocab] : [])];
-  const missing = required.filter(path => {
-    const stat = statSync(path, { throwIfNoEntry: false });
-    return !stat?.isFile() || !stat.size;
-  });
+  const stamps=new Map();
+  const recordArtifact=path=>{
+    const stat=statSync(path,{bigint:true,throwIfNoEntry:false});
+    if(!stat?.isFile()||stat.size<=0n)return false;
+    stamps.set(path,ggufStatIdentity(stat));return true;
+  };
+  const assertCurrent=()=>{
+    assertGgufSetCurrent(model);
+    for(const [path,identity] of stamps){
+      const st=statSync(path,{bigint:true,throwIfNoEntry:false});
+      if(!st?.isFile()||ggufStatIdentity(st)!==identity)throw new Error('Swift launch artifact changed: '+path);
+    }
+    accessSync(exe,constants.X_OK);
+  };
+  const missing = required.filter(path=>!recordArtifact(path));
   if (missing.length) throw new Error('Swift の起動に必要なファイルがありません。\n' + missing.join('\n'));
   try { accessSync(exe, constants.X_OK); } catch { throw new Error('Swift バイナリを実行できません。\n' + exe); }
   // Only the bounded first line identifies the trunk. Never read the whole expert table
   // or look for the model name outside the index header.
-  const fd = openSync(index, 'r');
+  const fd = openSync(index, constants.O_RDONLY|constants.O_NONBLOCK);
   try {
+    if(ggufStatIdentity(fstatSync(fd,{bigint:true}))!==stamps.get(index))throw new Error('Swift index changed during preparation.');
     const prefix = Buffer.alloc(4096);
     const n = readSync(fd, prefix, 0, prefix.length, 0);
     const head = prefix.subarray(0,n);
@@ -80,6 +93,7 @@ export function swiftLaunch(root, opts) {
     if ((eol < 0 && n === prefix.length) ||
       !head.subarray(0, eol < 0 ? n : eol).toString('utf8').includes('absolute offsets in ' + basename(model.file) + ','))
       throw new Error('選択したモデルと pack が一致しません。\n' + index);
+    if(ggufStatIdentity(fstatSync(fd,{bigint:true}))!==stamps.get(index))throw new Error('Swift index changed during preparation.');
   } finally { closeSync(fd); }
   const alias = 'strata-local-swift-heretic';
   // Native IQ requires a multi-row verifier even with no drafter (bench_swift_q4lite).
@@ -103,17 +117,18 @@ export function swiftLaunch(root, opts) {
   // Never pass CUDA_VISIBLE_DEVICES to a HIP process (masks ROCm devices).
   const cudaPleLib = join(repo, 'build-kfd-native/libstrata_cuda_ple_sm86.so');
   const cudaDf2Lib = join(repo, 'build-kfd-native/libstrata_cuda_dflash2_sm86.so');
-  if (statSync(cudaPleLib, { throwIfNoEntry: false })?.isFile()) {
+  if (recordArtifact(cudaPleLib)) {
     delete env.CUDA_VISIBLE_DEVICES;
     env.STRATA_PLE_CUDA_VRAM ||= '1';
     env.STRATA_PLE_CUDA_RESERVE_MIB ||= '2048';
     env.STRATA_STRICT_ZERO_SSD ||= '1';
   }
-  if (draft && ctx >= 65536 && statSync(cudaDf2Lib, { throwIfNoEntry: false })?.isFile()) {
+  if (draft && ctx >= 65536 && recordArtifact(cudaDf2Lib)) {
     delete env.CUDA_VISIBLE_DEVICES;
     env.STRATA_DFLASH2_CUDA ||= '1';
     env.STRATA_DF2_GEMM_TC ||= '1';
   }
+  assertCurrent();
   const temp = mkdtempSync(join(tmpdir(), 'strata-swift-'));
   const cleanup = () => rmSync(temp, { recursive: true, force: true });
   const config = join(temp, 'swift.json');
@@ -121,7 +136,7 @@ export function swiftLaunch(root, opts) {
     writeFileSync(config, JSON.stringify({ exe, cwd: repo, args, tokenizer, model_name: alias,
       arch: 'qwen4exp_q4_lite', max_ctx: ctx }));
   } catch (err) { cleanup(); throw err; }
-  return { cleanup, env, args: [join(repo, server), '--engine', 'strata', '--config', config, '--offline',
+  return { cleanup, assertCurrent, env, args: [join(repo, server), '--engine', 'strata', '--config', config, '--offline',
     '--host', '127.0.0.1', '--port', '8091', '--parallel', '1', '--no-api-key', '--strict-model'],
     config: { backend: 'swift', alias, port: 8091, ctx, modelPath: model.file, preset, dflash2: !!draft } };
 }

@@ -11,6 +11,7 @@ a guess for the person to check. A manifest in a zstd frame of stored blocks (wh
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -33,69 +34,161 @@ class NeedsZstd(RuntimeError):
     """Section 0 is compressed and this Python has no zstd module."""
 
 
-def _raw_frame(raw: bytes) -> bytes:
-    """A zstd frame whose blocks are all stored (raw or run-length): decoded here with no module. Anything compressed raises NeedsZstd."""
-    if len(raw) < 6 or struct.unpack_from("<I", raw, 0)[0] != 0xFD2FB528:
+def _scan_frame(raw: bytes):
+    """Validate one bounded Zstd frame and optional skippable alignment.
+
+    Return raw/RLE payload when possible. Compressed/checksummed frames must
+    be decoded by a real Zstd implementation, never guessed from a prefix.
+    """
+    if len(raw) < 6 or struct.unpack_from("<I",raw,0)[0] != 0xFD2FB528:
         raise ValueError("Section 0 is not a zstd frame")
-    d = raw[4]
-    pos = 5
-    single = bool(d >> 5 & 1)
+    d=raw[4]
+    if d & 0x08:
+        raise ValueError("Section 0 uses a reserved Zstd frame bit")
+    pos=5
+    single=bool(d & 0x20)
+    checksum=bool(d & 0x04)
+    def uint(n):
+        nonlocal pos
+        if pos+n>len(raw):
+            raise ValueError("Section 0 frame header is cut short")
+        value=int.from_bytes(raw[pos:pos+n],"little")
+        pos+=n
+        return value
+    window=None
     if not single:
-        pos += 1
-    pos += (0, 1, 2, 4)[d & 3]
-    pos += {0: 1 if single else 0, 1: 2, 2: 4, 3: 8}[d >> 6]
-    out = bytearray()
-    while True:
-        if pos + 3 > len(raw):
-            raise ValueError("Section 0 is cut short")
-        h = raw[pos] | raw[pos + 1] << 8 | raw[pos + 2] << 16
-        pos += 3
-        last, kind, size = h & 1, h >> 1 & 3, h >> 3
-        if kind == 0:
-            out += raw[pos:pos + size]
-            pos += size
-        elif kind == 1:
-            out += raw[pos:pos + 1] * size
-            pos += 1
-        else:
-            raise NeedsZstd("Section 0 is compressed and this Python has no zstd module")
-        if len(out) > MAX_MANIFEST:
-            raise ValueError("Section 0 is larger than Strata reads")
+        wd=uint(1)
+        base=1 << (10+(wd>>3))
+        window=base+(base>>3)*(wd&7)
+    dictionary=uint((0,1,2,4)[d&3])
+    if dictionary:
+        raise ValueError("Section 0 requires an unsupported Zstd dictionary")
+    fcs_n={0:1 if single else 0,1:2,2:4,3:8}[d>>6]
+    content=uint(fcs_n) if fcs_n else None
+    if fcs_n==2:
+        content+=256
+    if single:
+        window=content
+    if (window is not None and window>MAX_MANIFEST) or (content is not None and content>MAX_MANIFEST):
+        raise ValueError("Section 0 exceeds the bounded Zstd content/window size")
+    out=bytearray()
+    block_limit=min(128<<10,window) if window is not None else 128<<10
+    for _ in range(65536):
+        h=uint(3)
+        last,kind,size=h&1,(h>>1)&3,h>>3
+        if kind==3 or size>block_limit:
+            raise ValueError("Section 0 contains an invalid Zstd block")
+        length=1 if kind==1 else size
+        if pos+length>len(raw):
+            raise ValueError("Section 0 block is cut short")
+        if kind==2:
+            out=None
+        elif out is not None:
+            if size>MAX_MANIFEST-len(out):
+                raise ValueError("Section 0 is larger than Strata reads")
+            if kind==0:
+                out.extend(memoryview(raw)[pos:pos+size])
+            else:
+                out.extend(raw[pos:pos+1]*size)
+        pos+=length
         if last:
+            break
+    else:
+        raise ValueError("Section 0 has too many Zstd blocks")
+    if checksum:
+        uint(4)
+    frame_end=pos
+    if out is not None and content is not None and len(out)!=content:
+        raise ValueError("Section 0 Zstd declared size differs from decoded blocks")
+    while pos<len(raw):
+        magic=uint(4)
+        if (magic & 0xfffffff0)!=0x184d2a50:
+            raise ValueError("Section 0 has unexpected trailing data")
+        length=uint(4)
+        if length>len(raw)-pos:
+            raise ValueError("Section 0 alignment frame is cut short")
+        pos+=length
+    return frame_end,content,None if checksum or out is None else bytes(out)
+
+
+def _raw_frame(raw: bytes) -> bytes:
+    """Decode valid raw/RLE frames without a dependency; real compression
+    and checksum verification require Zstd."""
+    _end,_size,out=_scan_frame(raw)
+    if out is None:
+        raise NeedsZstd("Section 0 requires a real Zstd decoder")
+    return out
+
+
+def _bounded_stream(reader):
+    out=bytearray()
+    while True:
+        part=reader.read(min(1<<20,MAX_MANIFEST-len(out)+1))
+        if not part:
             return bytes(out)
+        if len(part)>MAX_MANIFEST-len(out):
+            raise ValueError("Section 0 is larger than Strata reads")
+        out.extend(part)
 
 
 def _decompress(raw: bytes) -> bytes:
+    end,content,out=_scan_frame(raw)
+    if out is not None:
+        return out
+    frame=io.BytesIO(raw[:end])
     try:
-        from compression import zstd as module                      # Python 3.14
-        return module.decompress(raw)
+        from compression import zstd as module
     except ImportError:
-        pass
+        module=None
+    if module is not None:
+        with module.ZstdFile(frame,"rb") as reader:
+            out=_bounded_stream(reader)
+    else:
+        try:
+            import zstandard
+        except ImportError:
+            raise NeedsZstd("Section 0 requires a real Zstd decoder") from None
+        with zstandard.ZstdDecompressor().stream_reader(frame,read_across_frames=False) as reader:
+            out=_bounded_stream(reader)
+    if content is not None and len(out)!=content:
+        raise ValueError("Section 0 decompressed size differs from the frame header")
+    return out
+
+
+def _stamp(info):
+    return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+
+def _current(path,stream,stamp):
     try:
-        import zstandard
-    except ImportError:
-        return _raw_frame(raw)
-    return zstandard.ZstdDecompressor().decompress(raw, max_output_size=MAX_MANIFEST)
+        return _stamp(os.fstat(stream.fileno()))==stamp and _stamp(Path(path).stat())==stamp
+    except OSError:
+        return False
+
+
+def _header_from_stream(path,stream):
+    from tools import inkling_tokenizer
+    details=os.fstat(stream.fileno())
+    stamp=_stamp(details)
+    frame=stream.read(4096)
+    if frame[:8]!=MAGIC:
+        raise ValueError("the file does not begin with a STRATA v1.0/v1.1 header")
+    try:
+        offset,length=inkling_tokenizer._section0(frame,details.st_size)
+    except ValueError as exc:
+        raise ValueError(f"the .strata header is not valid: {exc}") from None
+    if not _current(path,stream,stamp):
+        raise ValueError("the .strata file changed during header inspection")
+    layout="16k" if _is_16k(frame,details.st_size) else "4k"
+    return {"size":details.st_size,"layout":layout,"section0":(offset,length),
+            "profile":struct.unpack_from("<H",frame,12)[0],"_source_stamp":stamp}
 
 
 def read_header(path: Path) -> dict:
-    """{"size", "layout": "4k"|"16k", "section0": (offset, length), "profile"} of one .strata file; ValueError says in words what is wrong with it
-    (no magic, a section table that points nowhere or outside the file, a file cut short)."""
-    from tools import inkling_tokenizer
-    real = os.path.realpath(path)
-    with open(real, "rb") as stream:
-        details = os.fstat(stream.fileno())
-        if not stat.S_ISREG(details.st_mode):
-            raise ValueError("the .strata file is not a regular file")
-        frame = stream.read(4096)
-    if frame[:8] != MAGIC:
-        raise ValueError("the file does not begin with a STRATA v1.0/v1.1 header")
-    try:
-        offset, length = inkling_tokenizer._section0(frame, details.st_size)       # noqa: SLF001 - the one rule both layouts share
-    except ValueError as exc:
-        raise ValueError(f"the .strata header is not valid: {exc}") from None
-    layout = "16k" if _is_16k(frame, details.st_size) else "4k"
-    return {"size": details.st_size, "layout": layout, "section0": (offset, length), "profile": struct.unpack_from("<H", frame, 12)[0]}
+    """Validated Section 0 location and descriptor identity, no weights read."""
+    from tools.gguf_reader import open_regular
+    with open_regular(path) as stream:
+        return _header_from_stream(path,stream)
 
 
 def _is_16k(frame: bytes, size: int) -> bool:
@@ -114,13 +207,21 @@ def _is_16k(frame: bytes, size: int) -> bool:
 
 def read_manifest(path: Path, header: dict | None = None) -> dict:
     """Section 0 as a dict. ValueError: the file is not a valid .strata. NeedsZstd: valid, but its manifest cannot be unpacked here."""
-    head = header or read_header(path)
-    offset, length = head["section0"]
-    if length > MAX_MANIFEST:
-        raise ValueError("the manifest is larger than Strata reads")
-    with open(os.path.realpath(path), "rb") as stream:
+    from tools.gguf_reader import open_regular
+    with open_regular(path) as stream:
+        head=_header_from_stream(path,stream)
+        if header is not None:
+            if header.get("_source_stamp") not in (None,head["_source_stamp"]):
+                raise ValueError("the .strata file changed after header inspection")
+            if any(header.get(k)!=head[k] for k in ("section0","size","layout")):
+                raise ValueError("the supplied .strata header no longer matches Section 0")
+        offset,length=head["section0"]
+        if length>MAX_MANIFEST:
+            raise ValueError("the manifest is larger than Strata reads")
         stream.seek(offset)
-        raw = stream.read(length)
+        raw=stream.read(length)
+        if len(raw)!=length or not _current(path,stream,head["_source_stamp"]):
+            raise ValueError("the .strata file changed or manifest is cut short")
     try:
         text = _decompress(raw)
     except NeedsZstd:
@@ -128,7 +229,8 @@ def read_manifest(path: Path, header: dict | None = None) -> dict:
     except Exception as exc:                                         # noqa: BLE001 - a bad frame is a damaged file
         raise ValueError(f"the .strata manifest cannot be read: {exc}") from None
     try:
-        value = json.loads(text.decode("utf-8"))
+        from strata_control.json_helpers import strict_json_loads
+        value = strict_json_loads(text.decode("utf-8"),reject_duplicates=True)
     except (UnicodeError, ValueError):
         raise ValueError("the .strata manifest is not valid JSON") from None
     if not isinstance(value, dict):
@@ -140,13 +242,22 @@ def family_of_manifest(manifest: dict) -> str | None:
     """The setup family a manifest's own words name ("inkling-2-mini", "hy4-flash"), None when it names none Strata's engines run."""
     config = manifest.get("config") if isinstance(manifest.get("config"), dict) else {}
     text = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
-    words = " ".join(str(v).lower() for v in (manifest.get("arch"), manifest.get("model_type"), config.get("model_type"), text.get("model_type"),
-                                                  *(config.get("architectures") or [] if isinstance(config.get("architectures"), list) else [])) if v)
-    if _INKLING_WORDS.search(words):
-        return INKLING
-    if _HY4_WORDS.search(words):
-        return HY4
-    return None
+    fields=(manifest.get("arch"),manifest.get("model_type"),config.get("model_type"),text.get("model_type"))
+    archs=config.get("architectures")
+    if isinstance(archs,list):
+        fields=(*fields,*archs)
+    inkling=hy4=False
+    for value in fields:
+        if value is None:
+            continue
+        if not isinstance(value,str):
+            raise ValueError("the .strata model family fields must be strings")
+        word=value.lower()
+        inkling |= bool(_INKLING_WORDS.search(word))
+        hy4 |= bool(_HY4_WORDS.search(word))
+    if inkling and hy4:
+        raise ValueError("the .strata manifest names conflicting model families")
+    return INKLING if inkling else HY4 if hy4 else None
 
 
 def family_from_hints(name: str, size: int) -> str | None:
@@ -183,22 +294,47 @@ def _engine_programs() -> list:
 def _run_info(exe: Path, path: Path, timeout: float = INFO_TIMEOUT) -> str | None:
     """`exe --info FILE`: the program's own account of the pack's header (it reads Section 0 and starts no graphics card, loads no weights); its output, or None when it fails."""
     import subprocess
+    import sys
     from strata_control.childenv import quiet_crash_env
+    from strata_control import native_helpers
+    exe=Path(exe).absolute()
+    argv=[str(exe),"--info",str(Path(path).absolute())]
+    env=quiet_crash_env(dict(os.environ))
     try:
-        done = subprocess.run([str(exe), "--info", str(path)], capture_output=True, text=True, errors="replace", timeout=timeout,
-                              env=quiet_crash_env(dict(os.environ)), cwd=str(Path(exe).parent), stdin=subprocess.DEVNULL,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))        # no console window flashes on Windows, as for every engine call
-    except (OSError, subprocess.SubprocessError):
+        before=_stamp(exe.stat())
+        if sys.platform=="linux":
+            done=native_helpers._bounded_linux_run(argv,timeout,env,cwd=str(exe.parent))
+            output=done.stdout.decode("utf-8",errors="replace")
+        else:
+            done=subprocess.run(argv,capture_output=True,timeout=timeout,env=env,cwd=str(exe.parent),
+                                stdin=subprocess.DEVNULL,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+            if len(done.stdout)>native_helpers.MAX_OUTPUT or len(done.stderr)>native_helpers.MAX_OUTPUT:
+                return None
+            output=done.stdout.decode("utf-8",errors="replace")
+        if _stamp(exe.stat())!=before:
+            return None
+    except (OSError,subprocess.SubprocessError,native_helpers.Unavailable):
         return None
-    return done.stdout if done.returncode == 0 else None
+    return output if done.returncode==0 else None
 
 
 def parse_info(text: str | None) -> dict:
     """The key=value facts of an engine's `--info` line (arch=inkling2_loop layers=24 hidden=2304 ...); {} when there is none."""
+    result=None
     for line in str(text or "").splitlines():
-        if line.startswith("arch="):
-            return dict(p.split("=", 1) for p in line.split() if "=" in p)
-    return {}
+        if not line.startswith("arch="):
+            continue
+        if result is not None:
+            return {}
+        result={}
+        for part in line.split():
+            if "=" not in part:
+                continue
+            key,value=part.split("=",1)
+            if not key or not value or key in result:
+                return {}
+            result[key]=value
+    return result or {}
 
 
 def family_from_engine(path: Path) -> tuple[str | None, dict]:
@@ -223,7 +359,12 @@ def inspect(path: Path) -> dict:
     try:
         manifest = read_manifest(path, head)
     except NeedsZstd:
-        family, facts = family_from_engine(path)                     # first: the installed engine's own reading of the header
+        family, facts = family_from_engine(path)                     # first: installed engine header reading
+        try:
+            if _stamp(Path(path).stat())!=head["_source_stamp"]:
+                raise ValueError("the .strata file changed during engine inspection")
+        except OSError:
+            raise ValueError("the .strata file changed during engine inspection") from None
         if family is not None:
             result.update(family=family, arch=facts.get("arch"), engine_facts=facts, read_by_engine=True)
             return result

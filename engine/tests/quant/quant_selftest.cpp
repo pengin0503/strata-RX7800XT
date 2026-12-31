@@ -66,6 +66,17 @@ int main() {
                 std::string why;
                 const bool ok = sq::selfcheck(*ks[i], &why);
                 CHECK(ok, "%s", why.c_str());
+                alignas(64) uint8_t tiny[16]{};
+                float malformed=93.0f;
+                ks[i]->fn(ti->blck+1,&malformed,tiny,tiny);
+                CHECK(malformed==0.0f,"%s partial block guard",ks[i]->name);
+                malformed=93.0f;
+                ks[i]->fn(ti->blck,&malformed,nullptr,tiny);
+                CHECK(malformed==0.0f,"%s null weight guard",ks[i]->name);
+                malformed=93.0f;
+                ks[i]->fn(ti->blck,&malformed,tiny,nullptr);
+                CHECK(malformed==0.0f,"%s null activation guard",ks[i]->name);
+                ks[i]->fn(ti->blck,nullptr,tiny,tiny);
                 ++dots;
             }
         }
@@ -79,10 +90,45 @@ int main() {
             if (k == nullptr || k->arith != a) continue;
             std::string why;
             CHECK(sq::selfcheck(*k, &why), "%s", why.c_str());
+            alignas(64) unsigned char sentinel[16];
+            std::memset(sentinel,0x5a,sizeof(sentinel));
+            float tiny=0.0f;
+            k->fn(&tiny,sentinel,sq::type_info(t)->blck+1);
+            CHECK(sentinel[0]==0x5a && sentinel[15]==0x5a,"%s invalid block leaves output untouched",k->name);
             ++acts;
         }
     for (sq::Type t : {sq::Type::Q8_0, sq::Type::Q8_1, sq::Type::Q8_K}) { CHECK(sq::checked_act_kernel(t, sq::Arith::Generic) != nullptr, "no checked Generic activation kernel"); CHECK(sq::checked_act_kernel(t, sq::default_arith()) != nullptr, "no checked activation kernel of the default contract"); }
 
+    for(int type=0;type<150;++type) {
+        const auto* ti=sq::type_info(type);
+        if(!ti) continue;
+        for(auto isa:{sq::Isa::Avx2,sq::Isa::Avx512}) {
+            const auto* k=sq::dot_x4_kernel(ti->type,sq::Arith::Avx2,isa);
+            if(!k)continue;
+            alignas(64) uint8_t tiny=0;
+            float out[4]{1,2,3,4};
+            k->fn(ti->blck,out,&tiny,1,&tiny);
+            CHECK(out[0]==0 && out[1]==0 && out[2]==0 && out[3]==0,"%s short stride guard",k->name);
+            out[0]=out[1]=out[2]=out[3]=1;
+            k->fn(ti->blck,out,&tiny,std::numeric_limits<size_t>::max()/3,&tiny);
+            CHECK(out[0]==0 && out[1]==0 && out[2]==0 && out[3]==0,"%s complete span overflow guard",k->name);
+        }
+    }
+    // Padded strides remain legal and bit-exact.
+    if(const auto* k=sq::dot_x4_kernel(sq::Type::Q8_0,sq::Arith::Avx2)) {
+        alignas(64) unsigned char rows[4][64]{}, act[64]{};
+        float input[32];for(int i=0;i<32;++i)input[i]=float(i)-16;
+        sq::quantize_q8_0_ref(input,act,32);
+        for(int r=0;r<4;++r) {
+            input[0]=float(r+1);sq::quantize_q8_0_ref(input,rows[r],32);
+        }
+        float out[4]{};k->fn(32,out,rows,64,act);
+        const auto* one=sq::dot_kernel(sq::Type::Q8_0,k->arith);
+        for(int r=0;r<4;++r) {
+            float single=0;one->fn(32,&single,rows[r],act);
+            CHECK(out[r]==single,"padded x4 row equals single dot");
+        }
+    }
     // the Q4_0 requantizer: a ramp of 32 values 0..31 -> d = max/-8 with max = 31 -> d = -3.875, ids from the ggml rule
     float ramp[32];
     for (int i = 0; i < 32; ++i) ramp[i] = (float) i;

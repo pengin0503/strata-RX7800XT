@@ -135,6 +135,24 @@ class RangeAdmission(unittest.TestCase):
             self.assertIsNone(cache.get(url, 128, 64, 64))
             self.assertEqual(cache.get(url, 128, 0, 64), b"a" * 64)
 
+    def test_optional_cache_write_does_not_wait_for_other_process_lock(self):
+        import tempfile,threading
+        with tempfile.TemporaryDirectory() as d:
+            cache=Q.HeaderRangeCache(Path(d))
+            url="https://huggingface.co/org/r/resolve/"+("ab"*20)+"/m.gguf"
+            done=threading.Event()
+            def put():
+                try: cache.put(url,64,0,b"x"*64)
+                finally: done.set()
+            with cache._locked():
+                t=threading.Thread(target=put,daemon=True)
+                t.start()
+                completed=done.wait(.25)
+            t.join(2)
+            self.assertTrue(completed,"optional range cache blocked on an unrelated writer")
+            cache.put(url,64,0,b"x"*64)
+            self.assertEqual(cache.get(url,64,0,64),b"x"*64)
+
     def test_broken_optional_cache_lock_does_not_block_header_inspection(self):
         import os
         import tempfile
@@ -218,6 +236,11 @@ class PinnedHeaderGroups(unittest.TestCase):
             self.assertEqual(heads[0].path.name,"m-Q8.gguf")
             with self.assertRaisesRegex(ValueError,"incomplete"):Q.hf_headers("org/repo","rev","dir",model_set="dir/partial-00001-of-00002.gguf")
             with self.assertRaisesRegex(ValueError,"not present"):Q.hf_headers("org/repo","rev","dir",model_set="dir/absent.gguf")
+
+    def test_local_glob_inventory_is_bounded_before_opening_headers(self):
+        with mock.patch.object(Q,"_MAX_LOCAL_FILES",3,create=True),             mock.patch.object(Q.glob,"iglob",return_value=(f"/fake/{i}.gguf" for i in range(4))),             mock.patch.object(Q.glob,"glob",return_value=[f"/fake/{i}.gguf" for i in range(4)]):
+            with self.assertRaisesRegex(ValueError,"limit|too many"):
+                Q.local_headers(["/fake/*.gguf"])
 
     def test_local_selects_siblings_and_routing_actual_shapes(self):
         import tempfile

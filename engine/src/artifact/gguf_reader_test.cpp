@@ -437,6 +437,44 @@ int main() {
         } catch (const std::exception& e) {
             err = e.what();
         }
+        // Corrupt one independent physical field at a time; all remain
+        // within the file so merely checking mmap bounds cannot suffice.
+        const auto pristine=b;
+        auto reject=[&](auto mutate,const char* what) {
+            b=pristine;
+            mutate();
+            std::ofstream(mpath,std::ios::binary|std::ios::trunc)
+                .write(reinterpret_cast<const char*>(b.data()),static_cast<std::streamsize>(b.size()));
+            bool rejected=false;
+            try {Mix1Reader r(mpath.string());}
+            catch(const std::runtime_error&) {rejected=true;}
+            check(rejected,what);
+        };
+        reject([&]{put_at(56+7*16,pl_off);}, "MIX1 overlapping data/plane sections rejected");
+        reject([&]{put_at(dir_off+104,enc_off);}, "MIX1 payload pointing into metadata rejected");
+        reject([&]{put_at(pl_off,data_off+32);}, "MIX1 plane pointing into adjacent tensor rejected");
+        reject([&]{put_at(dir_off+32,INT64_MAX);}, "MIX1 shape product overflow rejected");
+        reject([&]{put_at(dir_off,off_opt);}, "MIX1 empty tensor name rejected");
+        reject([&]{std::memset(b.data()+enc_off+56,0,24);}, "MIX1 empty plane role rejected");
+        reject([&]{
+            // Two role descriptors with the same name. Also point the
+            // spans into the same entry so the encoding is the first fault.
+            put_at(enc_off+48,int32_t{2});
+            std::memcpy(b.data()+enc_off+56+64,b.data()+enc_off+56,64);
+            put_at(dir_off+92,uint32_t{2});
+            put_at(dir_off+kMix1EntrySize+92,uint32_t{2});
+            put_at(dir_off+kMix1EntrySize+96,uint64_t{0});
+        }, "MIX1 ambiguous duplicate plane role rejected");
+        // Failed optional plane lookup must not leave the size of a previous success.
+        b=pristine;
+        std::ofstream(mpath,std::ios::binary|std::ios::trunc)
+                .write(reinterpret_cast<const char*>(b.data()),static_cast<std::streamsize>(b.size()));
+        {
+            Mix1Reader r(mpath.string());
+            uint64_t bytes=99;
+            check(r.plane_ptr(r.entries()[0],"no such plane",&bytes)==nullptr && bytes==0,
+                  "MIX1 missing plane clears output byte count");
+        }
         std::filesystem::remove(mpath);
         check(err.empty() && ok, "Mix1Reader zero-copy string_view find() and memchr string parsing");
     }

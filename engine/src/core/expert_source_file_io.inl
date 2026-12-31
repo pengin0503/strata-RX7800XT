@@ -589,7 +589,8 @@ void FileExpertSource::io_worker() {
             stage_pf_[v] = 1;
             dst = stage_buf_[v].get();
         }
-        const bool ok = copy_from_files(layer, expert, dst);
+        bool ok=false;
+        try {ok=copy_from_files(layer,expert,dst);}catch(...){ok=false;}
         io_pf_blobs_.fetch_add(1, std::memory_order_relaxed);
         if (ok) {
             const uint64_t b = layer_blob_bytes_[(size_t) layer];

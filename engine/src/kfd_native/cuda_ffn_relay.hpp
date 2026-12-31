@@ -2,6 +2,7 @@
 
 #include "cuda_ffn_sm86.hpp"
 #include "ampere_ffn_experiments.hpp"
+#include "hetero_execution_cost.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -15,9 +16,9 @@ namespace strata::kfd::cuda_ffn {
 // use grid.y=K/256 and several batched projections use grid.y=M. Reject
 // impossible geometry before allocation or narrowing.
 [[nodiscard]] constexpr bool valid_cuda_ffn_geometry(uint32_t layers,int32_t h,int32_t i,int32_t batch) noexcept {
-    constexpr int64_t imax=std::numeric_limits<int32_t>::max();
-    return layers&&h>0&&i>0&&h%256==0&&i%256==0&&batch>0&&batch<=65535&&
-        h/256<=65535&&i/256<=65535&&int64_t(h)*batch<=imax&&int64_t(i)*batch<=imax;
+    return layers&&h>0&&i>0&&batch>0&&
+        hetero::cuda_ffn_axis_valid(uint32_t(h),uint32_t(batch))&&
+        hetero::cuda_ffn_axis_valid(uint32_t(i),uint32_t(batch));
 }
 [[nodiscard]] constexpr bool valid_cuda_ffn_host_rows(int32_t rows,int32_t width,size_t elem) noexcept {
     return rows>0&&width>0&&elem&&uint64_t(rows)*uint64_t(width)<=
@@ -45,6 +46,24 @@ public:
 };
 
 
+// Source pointer displacement must be representable as ptrdiff_t, not
+// merely size_t. Validate the whole original GGUF row-strided slice before
+// allocating any device weights or touching the first staging row.
+[[nodiscard]] constexpr bool weight_upload_span_valid(uint64_t rows,uint64_t row_bytes,uint64_t stride) noexcept {
+    constexpr uint64_t limit=uint64_t(std::numeric_limits<ptrdiff_t>::max());
+    if(!rows||!row_bytes||row_bytes>limit)return false;
+    if(!stride)stride=row_bytes;
+    return stride>=row_bytes && rows-1<=(limit-row_bytes)/stride;
+}
+[[nodiscard]] constexpr bool ffn_upload_resident_fits(uint64_t resident,uint64_t gate,uint64_t up,
+                                                       uint64_t down,uint64_t extra) noexcept {
+    for(uint64_t b:{gate,up,down,extra}) {
+        if(b>UINT64_MAX-resident)return false;
+        resident+=b;
+    }
+    return true;
+}
+
 // Optional continuation keeps the same two pinned host slot owners across
 // matrices; the caller's one ordered compute stream serializes device scratch.
 // Without a continuation the original single-matrix recipe is unchanged.
@@ -57,12 +76,10 @@ template<class Wait, class Submit>
                                        size_t rows, size_t row_bytes, size_t stride,
                                        Wait wait, Submit submit, size_t row_group=1,
                                        WeightUploadSlots* continuation=nullptr) {
-    constexpr size_t limit=std::numeric_limits<size_t>::max();
-    if(!slots||!src||!row_group||!rows||rows%row_group||!row_bytes||
-       row_bytes>capacity||capacity>limit/2||(stride&&stride<row_bytes)||
-       rows>limit/row_bytes)return false;
+    constexpr auto limit=uint64_t(std::numeric_limits<ptrdiff_t>::max());
+    if(!slots||!src||!row_group||!rows||rows%row_group||
+       row_bytes>capacity||capacity>limit/2||!weight_upload_span_valid(rows,row_bytes,stride))return false;
     if(!stride)stride=row_bytes;
-    if(rows-1>(limit-row_bytes)/stride)return false;
     // Tile8 cannot span a submission boundary; also keep the exact original
     // row-granular path for existing callers.
     const size_t per_slot=(capacity/row_bytes/row_group)*row_group;

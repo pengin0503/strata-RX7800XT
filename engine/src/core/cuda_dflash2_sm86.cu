@@ -12,6 +12,7 @@
 
 #include "strata/core/cuda_dflash2_sm86.h"
 #include "strata/core/cuda_dflash2_packet.hpp"
+#include "strata/core/cuda_dflash2_index.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/df2_sm86_work_plan.hpp"
 
@@ -28,6 +29,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <stdexcept>
@@ -648,15 +650,24 @@ inline void build_hs2_weights_from_q6k_host(
     int n_out,
     std::vector<uint4>& out_codes,
     std::vector<uint16_t>& out_scales) {
+    if(!raw_blks || n_in!=2048 || n_out<=0)
+        throw std::invalid_argument("cuda_df2: invalid HS2 host row geometry");
     const int n_groups = n_in / kHs2Group;  // 32 for N=2048
     const int nb_row = n_in / 256;          // 8 for N=2048
     const size_t total = (size_t)n_out * (size_t)n_groups;
     out_codes.resize(total);
     out_scales.resize(total);
 
-    const unsigned n_threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    const unsigned n_threads = std::min(unsigned(n_out),std::max(1u,std::min(16u,std::thread::hardware_concurrency())));
     std::vector<std::thread> pool;
     pool.reserve(n_threads);
+    // If a later pthread creation fails, already launched workers must
+    // join before vectors/raw input unwind; std::thread destruction otherwise
+    // terminates the process on a joinable thread.
+    struct JoinPool {
+        std::vector<std::thread>& threads;
+        ~JoinPool(){for(auto& t:threads)if(t.joinable())t.join();}
+    } join_pool{pool};
     for (unsigned ti = 0; ti < n_threads; ++ti) {
         pool.emplace_back([&, ti]() {
             const int r0 = (int)((int64_t)n_out * ti / n_threads);
@@ -802,15 +813,7 @@ __global__ void __launch_bounds__(256, 4) df2_cuda_bf16_head_sm86_kernel(
     }
 }
 
-struct TensorMeta {
-    std::string name;
-    std::string dtype;
-    int64_t rows = 0;
-    int64_t cols = 0;
-    uint64_t off = 0;
-    uint64_t bytes = 0;
-    bool is_q4() const { return dtype == "q4_0"; }
-};
+using TensorMeta = strata::core::Df2CudaTensorMeta;
 
 struct MatDesc {
     const void* ptr = nullptr;
@@ -1480,7 +1483,7 @@ void cleanup_engine(CudaDf2Engine* eng) {
 
 extern "C" {
 
-void* strata_df2_cuda_open(
+static void* df2_cuda_open_impl(
     const StrataDf2CudaConfig* cfg,
     StrataDf2CudaInfo* out_info,
     char* err_buf,
@@ -1495,7 +1498,11 @@ void* strata_df2_cuda_open(
         set_err(err_buf, err_cap, "cuda_df2: no CUDA devices available");
         return nullptr;
     }
-    const int dev_id = (cfg->device_id >= 0 && cfg->device_id < dev_cnt) ? cfg->device_id : 0;
+    if(!strata::core::df2_cuda_device_ordinal_admitted(cfg->device_id,dev_cnt)) {
+        set_err(err_buf,err_cap,"cuda_df2: requested CUDA device ordinal unavailable");
+        return nullptr;
+    }
+    const int dev_id=cfg->device_id;
     if (cudaSetDevice(dev_id) != cudaSuccess) {
         set_err(err_buf, err_cap, "cuda_df2: cudaSetDevice failed");
         return nullptr;
@@ -1522,14 +1529,39 @@ void* strata_df2_cuda_open(
         set_err(err_buf, err_cap, "cuda_df2: invalid DF2P index size");
         return nullptr;
     }
+    const uint64_t data_off=12ULL+uint64_t(hdr[2]);
+    if(fseeko(f,0,SEEK_END)!=0) {
+        set_err(err_buf,err_cap,"cuda_df2: failed determining pack size");
+        return nullptr;
+    }
+    const auto file_end=ftello(f);
+    if(file_end<0 || uint64_t(file_end)<data_off || fseeko(f,12,SEEK_SET)!=0) {
+        set_err(err_buf,err_cap,"cuda_df2: truncated DF2P index");
+        return nullptr;
+    }
     std::string index(hdr[2], ' ');
     if (!fread_full(index.data(), hdr[2], f)) {
         set_err(err_buf, err_cap, "cuda_df2: truncated DF2P index");
         return nullptr;
     }
-    const uint64_t data_off = 12ULL + (uint64_t)hdr[2];
 
-    auto* eng = new CudaDf2Engine();
+    strata::core::Df2CudaPackIndex metadata;
+    std::string parse_error;
+    if(!strata::core::parse_df2_cuda_pack_index(index,metadata,parse_error)) {
+        set_err(err_buf,err_cap,parse_error);
+        return nullptr;
+    }
+    // Reject impossible payload before allocating engine/workspaces. Drop
+    // the possibly large text index now; tensor metadata owns its own names.
+    if(metadata.total_blob>uint64_t(file_end)-data_off) {
+        set_err(err_buf,err_cap,"cuda_df2: tensor extent exceeds pack file");
+        return nullptr;
+    }
+    std::string{}.swap(index);
+    // Every early return and C++ exception destroys partial CUDA ownership
+    // exactly once. The public C ABI never propagates an allocation exception.
+    std::unique_ptr<CudaDf2Engine,decltype(&cleanup_engine)> owner(new CudaDf2Engine(),cleanup_engine);
+    auto* eng=owner.get();
     eng->device_id = dev_id;
     eng->device_name = prop.name;
     const auto on = [](const char* name) {
@@ -1551,52 +1583,13 @@ void* strata_df2_cuda_open(
     eng->enable_fork = (cfg->enable_fork != 0);
     eng->enable_causal = (cfg->enable_causal != 0);
 
-    uint64_t total_blob = 0;
-    for (size_t i = 0; i < index.size();) {
-        const size_t j = index.find('\n', i);
-        if (j == std::string::npos) break;
-        const std::string line = index.substr(i, j - i);
-        i = j + 1;
-        char a[256], b[64], c[256];
-        long long v1, v2, v3, v4;
-        if (std::sscanf(line.c_str(), "cfg %63s %255s", b, c) == 2) {
-            const std::string key(b);
-            if (key == "hidden") eng->N = std::atoi(c);
-            else if (key == "layers") eng->L = std::atoi(c);
-            else if (key == "heads") eng->NH = std::atoi(c);
-            else if (key == "kv_heads") eng->NKV = std::atoi(c);
-            else if (key == "head_dim") eng->HD = std::atoi(c);
-            else if (key == "inter") eng->I = std::atoi(c);
-            else if (key == "window") eng->window = std::atoi(c);
-            else if (key == "rope_theta") eng->theta = (float)std::atof(c);
-            else if (key == "eps") eng->eps = (float)std::atof(c);
-            else if (key == "conv_group") eng->group = std::atoi(c);
-            else if (key == "rank") eng->rank = std::atoi(c);
-            else if (key == "mask_token") eng->mask_token = std::atoi(c);
-            else if (key == "vocab") eng->vocab = std::atoll(c);
-            else if (key == "tap") eng->pack_tap = c;
-            else if (key == "source") eng->pack_source = c;
-            else if (key == "taps") {
-                eng->taps.clear();
-                for (const char* q = c; *q;) {
-                    eng->taps.push_back(std::atoi(q));
-                    while (*q && *q != ',') ++q;
-                    if (*q == ',') ++q;
-                }
-            }
-        } else if (std::sscanf(line.c_str(), "t %255s %63s %lld %lld %lld %lld", a, b, &v1, &v2, &v3, &v4) == 6) {
-            if (v1 < 0 || v2 < 0 || v3 < 0 || v4 < 0) {
-                set_err(err_buf, err_cap, "cuda_df2: negative tensor metadata");
-                cleanup_engine(eng);
-                return nullptr;
-            }
-            TensorMeta tm;
-            tm.name = a; tm.dtype = b; tm.rows = v1; tm.cols = v2;
-            tm.off = (uint64_t)v3; tm.bytes = (uint64_t)v4;
-            eng->tensors.push_back(tm);
-            total_blob = std::max(total_blob, tm.off + tm.bytes);
-        }
-    }
+    const uint64_t total_blob=metadata.total_blob;
+    eng->N=metadata.N; eng->L=metadata.L; eng->NH=metadata.NH; eng->NKV=metadata.NKV;
+    eng->HD=metadata.HD; eng->I=metadata.I; eng->window=metadata.window; eng->group=metadata.group;
+    eng->rank=metadata.rank; eng->mask_token=metadata.mask_token; eng->vocab=metadata.vocab;
+    eng->theta=metadata.theta; eng->eps=metadata.eps;
+    eng->taps=std::move(metadata.taps); eng->pack_tap=std::move(metadata.tap);
+    eng->pack_source=std::move(metadata.source); eng->tensors=std::move(metadata.tensors);
 
     const auto geom=strata::core::Df2CudaPackGeometry::make(
         eng->N,eng->NH,eng->NKV,eng->HD,eng->I,eng->group,eng->taps.size(),eng->window,eng->vocab);
@@ -1605,7 +1598,6 @@ void* strata_df2_cuda_open(
         !std::isfinite(eng->theta) || eng->theta<=0 || !std::isfinite(eng->eps) || eng->eps<=0 ||
         !strata::core::df2_cuda_anchor_valid(eng->mask_token,eng->vocab)) {
         set_err(err_buf, err_cap, "cuda_df2: unsupported DF2P geometry");
-        cleanup_engine(eng);
         return nullptr;
     }
 
@@ -1665,7 +1657,6 @@ void* strata_df2_cuda_open(
     }
     if (!contracts) {
         set_err(err_buf,err_cap,tensor_error);
-        cleanup_engine(eng);
         return nullptr;
     }
 
@@ -1674,7 +1665,6 @@ void* strata_df2_cuda_open(
         if (!strata::kernels::df2_bf16_ring_admitted(prop.major,prop.minor,eng->NH,eng->NKV,
                                                       eng->general_tc_attn,!(tc_env && tc_env[0]=='0'))) {
             set_err(err_buf,err_cap,"cuda_df2: BF16 ring requires sm_86 and admitted BF16 TC attention (for other GQA shapes set STRATA_CUDA_SM86_DF2_GENERAL_TC_ATTN=1)");
-            cleanup_engine(eng);
             return nullptr;
         }
     }
@@ -1686,13 +1676,11 @@ void* strata_df2_cuda_open(
         cudaEventCreateWithFlags(&eng->ev_hs[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&eng->ev_hs[1], cudaEventDisableTiming) != cudaSuccess) {
         set_err(err_buf, err_cap, "cuda_df2: stream/event creation failed");
-        cleanup_engine(eng);
         return nullptr;
     }
     for (int l = 0; l < eng->L; ++l) {
         if (cudaEventCreateWithFlags(&eng->ev_ctx[l], cudaEventDisableTiming) != cudaSuccess) {
             set_err(err_buf, err_cap, "cuda_df2: ctx event creation failed");
-            cleanup_engine(eng);
             return nullptr;
         }
     }
@@ -1705,45 +1693,18 @@ void* strata_df2_cuda_open(
         }
         if (!ok) {
             set_err(err_buf,err_cap,"cuda_df2: context DMA pipeline creation failed");
-            cleanup_engine(eng);
             return nullptr;
         }
     }
 
-    // Validate the actual open file extent before allocating. No tensor
-    // may alias another or extend past the immutable payload read below.
-    if (fseeko(f,0,SEEK_END)!=0) {
-        set_err(err_buf,err_cap,"cuda_df2: failed determining pack size");
-        cleanup_engine(eng); return nullptr;
-    }
-    const auto file_end=ftello(f);
-    if(file_end<0 || uint64_t(file_end)<data_off || total_blob>uint64_t(file_end)-data_off) {
-        set_err(err_buf,err_cap,"cuda_df2: tensor extent exceeds pack file");
-        cleanup_engine(eng); return nullptr;
-    }
+    // The checked parser already validated duplicate names, alignment and
+    // sorted extents against one another. Reuse that result for staging sizes.
     const bool bounded_pack_stage=prop.major==8 && prop.minor==6 && on("STRATA_CUDA_SM86_DF2_PACK_STAGE");
     const auto is_tiled=[](const TensorMeta& t){return t.dtype=="q8_0" || (t.dtype=="q4_0" && t.name.find("_codebook")==std::string::npos);};
     uint64_t max_tbytes=0,max_tiled=0;
-    {
-        std::vector<const TensorMeta*> ordered;
-        ordered.reserve(eng->tensors.size());
-        for(const auto& t:eng->tensors) ordered.push_back(&t);
-        std::sort(ordered.begin(),ordered.end(),[](const auto* a,const auto* b){return a->off<b->off;});
-        uint64_t prev_end=0;
-        for(const auto* t:ordered) {
-            if(!t->bytes || t->off<prev_end || (t->off&15u)!=0) {
-                set_err(err_buf,err_cap,"cuda_df2: empty/overlapping/unaligned tensor "+t->name);
-                cleanup_engine(eng); return nullptr;
-            }
-            prev_end=t->off+t->bytes;
-            max_tbytes=std::max(max_tbytes,t->bytes);
-            if(is_tiled(*t)) max_tiled=std::max(max_tiled,t->bytes);
-        }
-        std::sort(ordered.begin(),ordered.end(),[](const auto* a,const auto* b){return a->name<b->name;});
-        for(size_t i=1;i<ordered.size();++i) if(ordered[i-1]->name==ordered[i]->name) {
-            set_err(err_buf,err_cap,"cuda_df2: duplicate tensor "+ordered[i]->name);
-            cleanup_engine(eng); return nullptr;
-        }
+    for(const auto& t:eng->tensors) {
+        max_tbytes=std::max(max_tbytes,t.bytes);
+        if(is_tiled(t))max_tiled=std::max(max_tiled,t.bytes);
     }
     constexpr size_t cap=4u<<20;
     const size_t stage_bytes=bounded_pack_stage?std::min<uint64_t>(max_tbytes,cap):max_tbytes;
@@ -1751,7 +1712,7 @@ void* strata_df2_cuda_open(
     for(const auto& t:eng->tensors) if(is_tiled(t) &&
         !strata::kernels::Df2PackTilePlan::make(t.rows,t.cols,t.bytes,t.dtype=="q4_0",device_bytes).chunk_rows) {
         set_err(err_buf,err_cap,"cuda_df2: invalid tiled shape or staging cap for "+t.name);
-        cleanup_engine(eng); return nullptr;
+        return nullptr;
     }
 
     // Upload pack weights and tile Q8_0 / Q4_0 on RTX 3060. Raw tensors
@@ -1759,14 +1720,14 @@ void* strata_df2_cuda_open(
     // allocating the inference workspace or the head.
     if (!dev_alloc(&eng->blob, (size_t)total_blob, eng->vram_bytes)) {
         set_err(err_buf,err_cap,"cuda_df2: OOM allocating weight blob on RTX 3060");
-        cleanup_engine(eng); return nullptr;
+        return nullptr;
     }
     try {
         std::vector<uint8_t> stage(stage_bytes);
         uint8_t* tmp_dev=nullptr;
         if(device_bytes && cudaMalloc((void**)&tmp_dev,device_bytes)!=cudaSuccess) {
             set_err(err_buf,err_cap,"cuda_df2: OOM allocating upload scratch on RTX 3060");
-            cleanup_engine(eng); return nullptr;
+            return nullptr;
         }
         struct TmpGuard {uint8_t* p; cudaStream_t cs; ~TmpGuard(){(void)cudaStreamSynchronize(cs);if(p)(void)cudaFree(p);}} tmp_guard{tmp_dev,eng->cs};
         for (const auto& t : eng->tensors) {
@@ -1803,7 +1764,7 @@ void* strata_df2_cuda_open(
             }
         }
     } catch(const std::exception& e) {
-        set_err(err_buf,err_cap,e.what()); cleanup_engine(eng); return nullptr;
+        set_err(err_buf,err_cap,e.what()); return nullptr;
     }
 
     // Resolve all weight pointers
@@ -1843,7 +1804,6 @@ void* strata_df2_cuda_open(
     }
     if (!ok_res) {
         set_err(err_buf, err_cap, rerr);
-        cleanup_engine(eng);
         return nullptr;
     }
 
@@ -1907,7 +1867,6 @@ void* strata_df2_cuda_open(
         dev_alloc(&eng->topval, (size_t)kDrafts * 16, eng->vram_bytes) &&
         dev_alloc(&eng->toptok, (size_t)kDrafts * 16, eng->vram_bytes) &&
         dev_alloc(&eng->hsel, (size_t)kDrafts * (size_t)eng->rank, eng->vram_bytes) &&
-        dev_alloc(&eng->topscratch, (size_t)kDrafts * strata::kernels::kDf2TopBlocks * strata::kernels::kDf2TopK * 2, eng->vram_bytes) &&
         dev_alloc(&eng->tag, (size_t)kRing, eng->vram_bytes);
 
     for (int l = 0; l < eng->L && ok_alloc; ++l) {
@@ -1958,7 +1917,6 @@ void* strata_df2_cuda_open(
 
     if (!ok_alloc || !ok_pin) {
         set_err(err_buf, err_cap, "cuda_df2: OOM allocating workspace/pinned buffers on RTX 3060");
-        cleanup_engine(eng);
         return nullptr;
     }
 
@@ -1970,7 +1928,6 @@ void* strata_df2_cuda_open(
         cudaMemsetAsync(eng->xqc,0,xc_bytes,eng->cs)!=cudaSuccess ||
         cudaMemsetAsync(eng->xdc,0,xc_scales*sizeof(float),eng->cs)!=cudaSuccess) {
         set_err(err_buf,err_cap,"cuda_df2: workspace initialization failed");
-        cleanup_engine(eng);
         return nullptr;
     }
     const size_t ring_bytes=strata::kernels::df2_ring_plane_bytes(kRing,eng->NKV,eng->HD,eng->bf16_ring);
@@ -1979,14 +1936,12 @@ void* strata_df2_cuda_open(
         void* vp=eng->bf16_ring?static_cast<void*>(eng->vring16[l]):eng->vring[l];
         if (cudaMemsetAsync(kp,0,ring_bytes,eng->cs)!=cudaSuccess || cudaMemsetAsync(vp,0,ring_bytes,eng->cs)!=cudaSuccess) {
             set_err(err_buf,err_cap,"cuda_df2: ring initialization failed");
-            cleanup_engine(eng);
             return nullptr;
         }
     }
     strata::kernels::df2_rope_inv(eng->theta, eng->rope_inv, eng->cs);
     if (cudaGetLastError()!=cudaSuccess || cudaStreamSynchronize(eng->cs)!=cudaSuccess) {
         set_err(err_buf, err_cap, "cuda_df2: init kernel/fence failed");
-        cleanup_engine(eng);
         return nullptr;
     }
 
@@ -2014,10 +1969,24 @@ void* strata_df2_cuda_open(
         std::snprintf(out_info->pack_source, sizeof(out_info->pack_source), "%s", eng->pack_source.c_str());
         std::snprintf(out_info->device_name, sizeof(out_info->device_name), "%s", eng->device_name.c_str());
     }
-    return static_cast<void*>(eng);
+    return static_cast<void*>(owner.release());
 }
 
-int strata_df2_cuda_bind_head(
+void* strata_df2_cuda_open(
+    const StrataDf2CudaConfig* cfg, StrataDf2CudaInfo* out_info,
+    char* err_buf, size_t err_cap) {
+    if(out_info)std::memset(out_info,0,sizeof(*out_info));
+    try {
+        return df2_cuda_open_impl(cfg,out_info,err_buf,err_cap);
+    } catch(const std::exception& e) {
+        if(err_buf&&err_cap)std::snprintf(err_buf,err_cap,"cuda_df2: open exception: %s",e.what());
+    } catch(...) {
+        if(err_buf&&err_cap)std::snprintf(err_buf,err_cap,"cuda_df2: open exception");
+    }
+    return nullptr;
+}
+
+static int df2_cuda_bind_head_impl(
     void* handle,
     int32_t head_type,
     const void* host_head_weights,
@@ -2044,7 +2013,8 @@ int strata_df2_cuda_bind_head(
     }
     const size_t expected_row=strata::kernels::df2_head_wire_row_bytes(static_cast<uint32_t>(head_type),eng->N);
     const bool screened=head_type==14 && eng->N==2048 && hs2_env_enabled();
-    if (!expected_row || uint64_t(row_bytes)!=expected_row || n_dvocab>std::numeric_limits<int>::max() ||
+    const auto work=strata::core::Df2CudaHeadWorkspace::make(n_dvocab,screened,eng->bounded_head_stage);
+    if (!work.valid() || !expected_row || uint64_t(row_bytes)!=expected_row || n_dvocab>std::numeric_limits<int>::max() ||
         uint64_t(n_dvocab)>std::numeric_limits<size_t>::max()/expected_row ||
         (!screened && n_dvocab>strata::kernels::kDf2TopBlocks*strata::kernels::kDf2TopBlockSpan)) {
         set_err(err_buf,err_cap,"cuda_df2: draft head wire or top-k extent mismatch");
@@ -2069,6 +2039,7 @@ int strata_df2_cuda_bind_head(
     dev_free(eng->head_raw_or_packed);
     dev_free(eng->d_vocab);
     dev_free(eng->logits);
+    dev_free(eng->topscratch);
     dev_free(eng->d_hs2_codes);
     dev_free(eng->d_hs2_scales);
     dev_free(eng->d_hs2_cand_scores);
@@ -2116,9 +2087,11 @@ int strata_df2_cuda_bind_head(
         }
     }
 
-    // Allocate logits buffer [kDrafts][n_dvocab]
-    if (!dev_alloc(&eng->logits, (size_t)kDrafts * (size_t)n_dvocab, eng->vram_bytes)) {
-        set_err(err_buf, err_cap, "cuda_df2: OOM allocating draft logits");
+    // Screened HS2 performs only sparse candidate rescore, never reads
+    // the full logits or unscreened TopK partials. Charge those only when live.
+    if (!dev_alloc(&eng->logits,work.logits_elems,eng->vram_bytes) ||
+        !dev_alloc(&eng->topscratch,work.topk_words,eng->vram_bytes)) {
+        set_err(err_buf, err_cap, "cuda_df2: OOM allocating draft logits/top-k scratch");
         return 0;
     }
 
@@ -2186,29 +2159,41 @@ int strata_df2_cuda_bind_head(
             return 0;
         }
         if (screened) {
-            std::vector<uint4> h_codes;
-            std::vector<uint16_t> h_scales;
-            build_hs2_weights_from_q6k_host(reinterpret_cast<const Q6KBlock*>(host_head_weights),
-                                            eng->N, (int)n_dvocab, h_codes, h_scales);
             const int n_blocks_p1 = (int)((n_dvocab + kHs2RowsPerBlock - 1) / kHs2RowsPerBlock);
             const size_t n_cand = (size_t)n_blocks_p1 * (size_t)kHs2CandsPerBlock;
-            if (!dev_alloc(&eng->d_hs2_codes, h_codes.size(), eng->vram_bytes) ||
-                !dev_alloc(&eng->d_hs2_scales, h_scales.size(), eng->vram_bytes) ||
+            if (!dev_alloc(&eng->d_hs2_codes, work.screen_elems, eng->vram_bytes) ||
+                !dev_alloc(&eng->d_hs2_scales, work.screen_elems, eng->vram_bytes) ||
                 !dev_alloc(&eng->d_hs2_cand_scores, (size_t)kDrafts * n_cand, eng->vram_bytes) ||
                 !dev_alloc(&eng->d_hs2_cand_ids, (size_t)kDrafts * n_cand, eng->vram_bytes) ||
                 !dev_alloc(&eng->d_hs2_top_ids, (size_t)kDrafts * kHs2Buckets, eng->vram_bytes) ||
-                !dev_alloc(&eng->d_hs2_top_scores, (size_t)kDrafts * kHs2Buckets, eng->vram_bytes) ||
-                cudaMemcpyAsync(eng->d_hs2_codes,h_codes.data(),h_codes.size()*sizeof(uint4),cudaMemcpyHostToDevice,eng->cs)!=cudaSuccess ||
-                cudaMemcpyAsync(eng->d_hs2_scales,h_scales.data(),h_scales.size()*sizeof(uint16_t),cudaMemcpyHostToDevice,eng->cs)!=cudaSuccess ||
-                cudaStreamSynchronize(eng->cs)!=cudaSuccess) {
-                // A partial upload may still reference the two local host vectors.
-                (void)cudaStreamSynchronize(eng->cs);
-                set_err(err_buf, err_cap, "cuda_df2: failed uploading 2-bit screened draft head");
+                !dev_alloc(&eng->d_hs2_top_scores, (size_t)kDrafts * kHs2Buckets, eng->vram_bytes)) {
+                set_err(err_buf,err_cap,"cuda_df2: OOM allocating screened draft head");
                 return 0;
+            }
+            std::vector<uint4> h_codes;
+            std::vector<uint16_t> h_scales;
+            const auto* raw=static_cast<const Q6KBlock*>(host_head_weights);
+            const size_t raw_row_blocks=size_t(eng->N)/256;
+            for(size_t first=0;first<work.vocab;) {
+                const auto stage=work.stage(first);
+                build_hs2_weights_from_q6k_host(raw+first*raw_row_blocks,eng->N,int(stage.rows),h_codes,h_scales);
+                if(h_codes.size()!=stage.elements||h_scales.size()!=stage.elements||
+                   cudaMemcpyAsync(eng->d_hs2_codes+stage.element_offset,h_codes.data(),
+                                   stage.elements*sizeof(uint4),cudaMemcpyHostToDevice,eng->cs)!=cudaSuccess ||
+                   cudaMemcpyAsync(eng->d_hs2_scales+stage.element_offset,h_scales.data(),
+                                   stage.elements*sizeof(uint16_t),cudaMemcpyHostToDevice,eng->cs)!=cudaSuccess ||
+                   cudaStreamSynchronize(eng->cs)!=cudaSuccess) {
+                    // Drain before local staging destruction; a failed drain
+                    // quarantines the engine instead of reusing uncertain state.
+                    if(cudaStreamSynchronize(eng->cs)!=cudaSuccess)eng->faulted=true;
+                    set_err(err_buf,err_cap,"cuda_df2: failed uploading screened draft head");
+                    return 0;
+                }
+                first+=stage.rows;
             }
             eng->hs2_blocks_p1 = n_blocks_p1;
             eng->use_hs2 = true;
-            const double hs2_mib = (double)(h_codes.size() * sizeof(uint4) + h_scales.size() * sizeof(uint16_t)) / 1048576.0;
+            const double hs2_mib = double(work.screen_elems*(sizeof(uint4)+sizeof(uint16_t)))/1048576.0;
             std::fprintf(stderr, "strata dflash2 cuda: 2-bit screened draft head enabled (%lld x %d, +%.1f MiB NV VRAM, K=256 planar Q6_K rescore -> top-16)\n",
                          (long long)n_dvocab, eng->N, hs2_mib);
         }
@@ -2240,6 +2225,23 @@ int strata_df2_cuda_bind_head(
     eng->bound = true;
     if (out_vram_bytes) *out_vram_bytes = eng->vram_bytes;
     return 1;
+}
+
+
+int strata_df2_cuda_bind_head(
+    void* handle, int32_t head_type,const void* host_head_weights,int64_t n_dvocab,
+    int64_t row_bytes,const int32_t* vocab_ids,const float* mask_emb_f32,
+    uint64_t* out_vram_bytes,char* err_buf,size_t err_cap) {
+    if(out_vram_bytes)*out_vram_bytes=0;
+    try {
+        return df2_cuda_bind_head_impl(handle,head_type,host_head_weights,n_dvocab,row_bytes,
+                                      vocab_ids,mask_emb_f32,out_vram_bytes,err_buf,err_cap);
+    } catch(const std::exception& e) {
+        if(err_buf&&err_cap)std::snprintf(err_buf,err_cap,"cuda_df2: bind exception: %s",e.what());
+    } catch(...) {
+        if(err_buf&&err_cap)std::snprintf(err_buf,err_cap,"cuda_df2: bind exception");
+    }
+    return 0;
 }
 
 int strata_df2_cuda_set_max_drafts(

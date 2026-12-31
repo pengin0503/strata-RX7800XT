@@ -217,7 +217,7 @@ export async function discoverLlamaTarget(bin,env,signal) {
 }
 
 export function createOffloadReceipt(devices) {
-  let pending='',layers=null,conflict=!devices.length||new Set(devices).size!==devices.length; const observed=new Set(), targets=new Set(devices);
+  let pending='',skipLine=false,layers=null,conflict=!devices.length||new Set(devices).size!==devices.length; const observed=new Set(), targets=new Set(devices);
   const scan=line=>{
     const m=line.match(/\boffloaded (\d+)\/(\d+) layers to GPU\b/);
     if(m){const offloaded=Number(m[1]),total=Number(m[2]);if(layers&&(offloaded!==layers.offloaded||total!==layers.total))conflict=true;layers={offloaded,total};}
@@ -228,7 +228,17 @@ export function createOffloadReceipt(devices) {
     }
   };
   return {
-    push(chunk){const lines=(pending+String(chunk)).split(/\r?\n/);pending=lines.pop().slice(-4096);for(const line of lines)scan(line);},
+    push(chunk){
+      const text=String(chunk);let start=0,end;
+      while((end=text.indexOf('\n',start))!==-1){
+        if(!skipLine&&pending.length+end-start<=4096)scan(pending+text.slice(start,end));
+        pending='';skipLine=false;start=end+1;
+      }
+      if(!skipLine){
+        if(pending.length+text.length-start>4096){pending='';skipLine=true;}
+        else pending+=text.slice(start);
+      }
+    },
     result(){return !conflict&&layers&&Number.isSafeInteger(layers.total)&&layers.total>0&&layers.offloaded===layers.total&&devices.every(d=>observed.has(d))?{...layers,devices:[...devices],evidence:'server-load-log'}:null;},
   };
 }

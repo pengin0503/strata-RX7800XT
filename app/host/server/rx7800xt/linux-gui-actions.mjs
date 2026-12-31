@@ -27,7 +27,8 @@ function round2(value) {
 function escapeDesktopExecArg(arg) {
   // Desktop Entry Specification Exec quoting for arguments containing reserved chars.
   const str = String(arg);
-  const escaped = str
+  if(/[\x00-\x1f\x7f]/.test(str))throw new Error('Desktop Exec path contains control characters.');
+  const escaped = str.replaceAll("%","%%")
     .replaceAll('\\', '\\\\')
     .replaceAll('"', '\\"')
     .replaceAll('`', '\\`')
@@ -404,13 +405,18 @@ export async function runNativePicker({
   };
 }
 
-function resolveAutostartDesktopPath(homeDir) {
-  const baseHome = typeof homeDir === 'string' && homeDir.trim() ? homeDir.trim() : os.homedir();
+function resolveAutostartDesktopPath({homeDir,desktopPath,env=process.env}={}) {
+  if(typeof desktopPath==='string'&&path.isAbsolute(desktopPath))return desktopPath;
+  const explicit=env?.STRATA_RX7800XT_AUTOSTART_DIR;
+  if(typeof explicit==='string'&&path.isAbsolute(explicit))return path.join(explicit,AUTOSTART_DESKTOP_FILENAME);
+  const xdg=env?.XDG_CONFIG_HOME;
+  if(typeof xdg==='string'&&path.isAbsolute(xdg))return path.join(xdg,'autostart',AUTOSTART_DESKTOP_FILENAME);
+  const baseHome = typeof homeDir === 'string' && homeDir.trim() ? homeDir.trim() : env?.HOME||os.homedir();
   return path.join(baseHome, '.config', 'autostart', AUTOSTART_DESKTOP_FILENAME);
 }
 
 export function buildAutostartDesktopEntry({ workspaceRoot = process.cwd() } = {}) {
-  const scriptPath = path.join(workspaceRoot, LAUNCH_SCRIPT_RELATIVE_PATH);
+  const scriptPath = path.resolve(workspaceRoot, LAUNCH_SCRIPT_RELATIVE_PATH);
   const execLine = `Exec=env STRATA_KV_FP8=0 ${escapeDesktopExecArg(scriptPath)}`;
   return [
     '[Desktop Entry]',
@@ -429,17 +435,22 @@ export function buildAutostartDesktopEntry({ workspaceRoot = process.cwd() } = {
 /**
  * Read ~/.config/autostart/strata-rx7800xt.desktop status.
  */
-export function getAutostartStatus({ homeDir, fsApi = fs } = {}) {
-  const desktopPath = resolveAutostartDesktopPath(homeDir);
+export function getAutostartStatus({ homeDir, desktopPath:configuredPath, env=homeDir?{}:process.env,fsApi = fs } = {}) {
+  const desktopPath = resolveAutostartDesktopPath({homeDir,desktopPath:configuredPath,env});
   try {
     const content = fsApi.readFileSync(desktopPath, 'utf8');
     const text = typeof content === 'string' ? content : String(content);
-    const execMatch = text.match(/^Exec=(.*)$/m);
-    const hiddenMatch = text.match(/^Hidden=(true|false)$/im);
-    const enabledMatch = text.match(/^X-GNOME-Autostart-enabled=(true|false)$/im);
+    const lines=text.split(/\r?\n/);
+    const start=lines.indexOf('[Desktop Entry]');
+    let end=start+1;
+    while(end<lines.length&&!lines[end].startsWith('['))end++;
+    const section=start<0?'':lines.slice(start+1,end).join('\n');
+    const execMatch = section.match(/^Exec=(.*)$/m);
+    const hiddenMatch = section.match(/^Hidden=(true|false)$/im);
+    const enabledMatch = section.match(/^X-GNOME-Autostart-enabled=(true|false)$/im);
     const isHidden = hiddenMatch ? hiddenMatch[1].toLowerCase() === 'true' : false;
     const isExplicitlyDisabled = enabledMatch ? enabledMatch[1].toLowerCase() === 'false' : false;
-    const enabled = !isHidden && !isExplicitlyDisabled;
+    const enabled = /^Type=Application$/m.test(section)&&Boolean(execMatch?.[1].trim())&&!isHidden&&!isExplicitlyDisabled;
     return {
       ok: true,
       enabled,
@@ -480,25 +491,35 @@ export function setAutostartEnabled({
   enabled,
   workspaceRoot = process.cwd(),
   homeDir,
+  desktopPath: configuredPath,
+  env=homeDir?{}:process.env,
   fsApi = fs,
 } = {}) {
   if (typeof enabled !== 'boolean') {
     return {
       ok: false,
       enabled: false,
-      desktopPath: resolveAutostartDesktopPath(homeDir),
+      desktopPath: resolveAutostartDesktopPath({homeDir,desktopPath:configuredPath,env}),
       changed: false,
       messageJa: 'enabled は boolean で指定してください。',
     };
   }
 
-  const desktopPath = resolveAutostartDesktopPath(homeDir);
+  const desktopPath = resolveAutostartDesktopPath({homeDir,desktopPath:configuredPath,env});
   if (enabled) {
     const dir = path.dirname(desktopPath);
-    const content = buildAutostartDesktopEntry({ workspaceRoot });
     try {
+      const content = buildAutostartDesktopEntry({ workspaceRoot });
+      try {
+        if(!fsApi.lstatSync(desktopPath).isSymbolicLink()&&fsApi.readFileSync(desktopPath,'utf8')===content)
+          return {ok:true,enabled:true,desktopPath,changed:false,content,messageJa:'ログイン時の自動起動はすでに有効です。'};
+      } catch(err){if(err?.code!=='ENOENT')throw err;}
       fsApi.mkdirSync(dir, { recursive: true });
-      fsApi.writeFileSync(desktopPath, content, 'utf8');
+      const temp=path.join(dir,'.'+path.basename(desktopPath)+'.'+process.pid+'.'+Math.random().toString(36).slice(2)+'.tmp');
+      try{
+        fsApi.writeFileSync(temp,content,{encoding:'utf8',mode:0o600,flag:'wx'});
+        fsApi.renameSync(temp,desktopPath);
+      }catch(err){if(err?.code!=='EEXIST')try{fsApi.unlinkSync(temp);}catch{}throw err;}
       return {
         ok: true,
         enabled: true,

@@ -1162,6 +1162,47 @@ void test_gguf_wire() {
         GgufCursor truncated(blob.data(),blob.size()-1,limits);
         assert(!truncated.read_string_bounded(out,6,true,&error) && out==std::string("ab\0cde",6));
     }
+    // Bulk reads after scalar read-ahead must span any number of cache
+    // blocks. A mid-stream toggle is ignored, as documented by the cursor.
+    {
+        std::vector<uint8_t> bytes(65537), got(bytes.size());
+        for (size_t i=0;i<bytes.size();++i) bytes[i]=static_cast<uint8_t>(i%251);
+        for (size_t prefix : {size_t(0),size_t(1),size_t(16383),size_t(16384),size_t(16385)}) {
+            auto* f=make_mem_tmpfile(bytes);
+            GgufCursor cur(f,bytes.size());cur.set_buffered_read(true);
+            assert(cur.read_bytes(got.data(),prefix));
+            if (prefix) cur.set_buffered_read(false);
+            assert(cur.read_bytes(got.data()+prefix,got.size()-prefix));
+            assert(got==bytes && cur.pos()==bytes.size());
+            std::fclose(f);
+        }
+        bytes.resize(4500);
+        auto* f=make_mem_tmpfile(bytes);
+        GgufCursor cur(f,65537);cur.set_buffered_skip(true);
+        assert(!cur.skip_bytes(8192) && cur.pos()==bytes.size());
+        std::fclose(f);
+    }
+    {
+        // Skipping uninteresting metadata must not bypass wire validation.
+        const uint32_t boolean=static_cast<uint32_t>(GgufValueType::Bool);
+        std::vector<uint8_t> bytes(4097,1);bytes.back()=2;
+        GgufCursor mem(bytes.data(),bytes.size());
+        assert(!mem.skip_array_elements(boolean,bytes.size()));
+        for(bool buffered : {false,true}) {
+            auto* f=make_mem_tmpfile(bytes);
+            GgufCursor file(f,bytes.size());file.set_buffered_read(buffered);
+            assert(!file.skip_array_elements(boolean,bytes.size()) && file.pos()==mem.pos());
+            std::fclose(f);
+        }
+        const uint8_t invalid=2;
+        GgufCursor cur(&invalid,1);
+        assert(!cur.skip_value(boolean));
+        assert(!cur.skip_array_elements(99,0));
+        GgufCursorLimits limit;limit.max_array_elements=1;limit.max_array_depth=1;
+        GgufCursor limited(bytes.data(),bytes.size(),limit);
+        assert(!limited.skip_array_elements(0,2));
+        assert(!limited.skip_array_elements(0,1));
+    }
     static_assert(is_valid_gguf_value_type(0u));
     static_assert(is_valid_gguf_value_type(12u));
     static_assert(!is_valid_gguf_value_type(13u));
@@ -1549,7 +1590,12 @@ void test_wave4_adversarial_edge_cases() {
     {
         uint64_t bytes = 123ull;
         const std::vector<uint64_t> ov_then_zero = {std::numeric_limits<uint64_t>::max(), 2ull, 0ull};
-        assert(!compute_exact_safetensors_byte_length("F16", ov_then_zero, bytes) && bytes == 0ull);
+        // A zero dimension determines the exact element count regardless
+        // of its position (R10's order-independent empty-tensor contract).
+        assert(compute_exact_safetensors_byte_length("F16", ov_then_zero, bytes) && bytes == 0ull);
+        const std::vector<uint64_t> zero_then_ov = {0ull, std::numeric_limits<uint64_t>::max(), 2ull};
+        assert(compute_exact_safetensors_byte_length("F16", zero_then_ov, bytes) && bytes == 0ull);
+        assert(!compute_exact_safetensors_byte_length("F16", {std::numeric_limits<uint64_t>::max(), 2ull}, bytes));
     }
 
     // 3. http_json_core.hpp: strict numeric edge cases, NaN bounds, SSE newline injection, control escaping

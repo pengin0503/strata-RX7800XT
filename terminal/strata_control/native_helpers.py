@@ -101,7 +101,7 @@ def parse(text: str) -> dict:
     return value
 
 
-def _bounded_linux_run(argv: list[str], timeout: float, env=None) -> subprocess.CompletedProcess:
+def _bounded_linux_run(argv: list[str], timeout: float, env=None, cwd=None) -> subprocess.CompletedProcess:
     """Read at most the contract's output budget, not a whole untrusted pipe.
 
     Both streams are drained fairly; stderr is counted but not retained. A
@@ -112,7 +112,7 @@ def _bounded_linux_run(argv: list[str], timeout: float, env=None) -> subprocess.
     deadline = time.monotonic() + timeout
     with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, start_new_session=True,
-                          bufsize=0, env=env) as proc:
+                          bufsize=0, env=env, cwd=cwd) as proc:
         output = bytearray()
         stderr_bytes = 0
         try:

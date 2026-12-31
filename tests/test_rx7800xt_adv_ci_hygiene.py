@@ -68,6 +68,72 @@ class TestAdvT08CiSpeedup(unittest.TestCase):
             self.assertEqual(rc, 0, msg=f"stderr={stderr}")
             self.assertIn("marker.sh", stdout)
 
+    @unittest.skipUnless(os.name!="nt","POSIX process groups")
+    def test_child_left_by_successful_parent_is_not_a_valid_gate(self):
+        with tempfile.TemporaryDirectory() as d:
+            code=("import subprocess,sys; "
+                  "subprocess.Popen([sys.executable,'-c','import time; time.sleep(2)'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)")
+            rc,_,_,_,err=self.ci._run_subprocess([sys.executable,"-c",code],cwd=Path(d),timeout_sec=5)
+            self.assertNotEqual(rc,0)
+            self.assertEqual(err,"PROCESS_GROUP_LEAK")
+
+    def test_weighted_nested_gate_workers_never_exceed_jobs(self):
+        import threading
+        lock=threading.Lock();active=0;peak=0
+        def job(idx,weight):
+            def run():
+                nonlocal active,peak
+                with lock:active+=weight;peak=max(peak,active)
+                time.sleep(0.02)
+                with lock:active-=weight
+                return idx
+            return run
+        weights=[4,2,1,1,1,2,1,1,1,1]
+        res=self.ci._run_weighted([(i,job(i,w),w) for i,w in enumerate(weights)],8)
+        self.assertEqual(res,{i:i for i in range(len(weights))})
+        self.assertEqual(peak,8)
+        self.assertEqual(active,0)
+
+    def test_expected_failures_only_cannot_satisfy_positive_gate(self):
+        footer="Ran 2 tests in 0.1s\n\nOK (expected failures=2)\n"
+        result=self.ci._finalize_unittest_result("python","Python",0,"",footer,1.,["test"],{},
+                      lambda _:"pass",lambda *_:"fail")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error_code,"NO_TESTS_EXECUTED")
+        self.assertIsNone(self.ci._unittest_positive_count("Ran 1 test in 0.1s\n\nOK (unexpected successes=1)\n"))
+
+    @unittest.skipUnless(shutil.which("node"),"requires Node")
+    def test_node_failure_mentioning_concurrency_is_not_retried(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);tdir=root/"tests";tdir.mkdir();(tdir/"a.test.mjs").touch()
+            with mock.patch.object(self.ci,"_run_subprocess",return_value=(1,"TAP version 13","test --test-concurrency failed",1.,None)) as call:
+                gate=self.ci.run_node_esm_tests_gate(root)
+                self.assertFalse(gate.ok)
+                self.assertEqual(call.call_count,1)
+
+    def test_custom_loader_heavy_module_is_not_split_and_omitted(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"test_custom.py"
+            path.write_text("import subprocess,unittest\n"
+              "def load_tests(loader,tests,pattern): return tests\n"
+              "class X(unittest.TestCase):\n"
+              "    def test_a(self): _=['g++','-fsanitize=address']\n"
+              "    def test_b(self): pass\n")
+            plan=self.ci._plan_python_unittest_batches([path],workers=2)
+            self.assertEqual(plan[0][2],["test_custom"])
+
+    @unittest.skipUnless(shutil.which("node"),"Node required")
+    def test_desktop_gate_rejects_bare_file_and_missing_summary(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);path=root/"app/host/tests/glimmer-launcher-rx7800xt.test.mjs"
+            path.parent.mkdir(parents=True);path.write_text("// no actual tests\n")
+            gate=self.ci.run_desktop_launcher_tests_gate(root)
+            self.assertFalse(gate.ok)
+            from unittest.mock import patch
+            with patch.object(self.ci,"_run_subprocess",return_value=(0,"not TAP","",1.,None)):
+                gate=self.ci.run_desktop_launcher_tests_gate(root)
+                self.assertFalse(gate.ok)
+
     def test_lpt_plan_splits_fixture_free_heavy_cpp_tests_and_batches_fast_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)

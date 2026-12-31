@@ -29,10 +29,23 @@ def _fake_which(available: dict[str, str]):
     return _which
 
 
+def _mock_configure_metadata(cmd):
+    if not cmd or cmd[0]!="cmake" or "-S" not in cmd or "-B" not in cmd:return
+    source=Path(cmd[cmd.index("-S")+1]);build=Path(cmd[cmd.index("-B")+1])
+    build.mkdir(parents=True,exist_ok=True)
+    (build/"CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={source}\nCMAKE_CACHEFILE_DIR:INTERNAL={build}\n")
+    reply=build/".cmake/api/v1/reply";reply.mkdir(parents=True,exist_ok=True)
+    (reply/"index-test.json").write_text(json.dumps({"reply":{"cmakeFiles-v1":{"jsonFile":"cmakeFiles-v1-test.json"}}}))
+    (reply/"cmakeFiles-v1-test.json").write_text(json.dumps({"kind":"cmakeFiles","version":{"major":1},
+         "paths":{"source":str(source),"build":str(build)},"inputs":[{"path":"CMakeLists.txt"}]}))
+    target_dir=build/"CMakeFiles";target_dir.mkdir(exist_ok=True)
+    (target_dir/"TargetDirectories.txt").write_text(f"{target_dir}/strata.dir\n{target_dir}/hip_pf_cover_test.dir\n")
+
 def _fake_run_ok(stdout_map: dict[str, str] | None = None):
     stdout_map = stdout_map or {}
 
     def _run(cmd, **_kwargs):
+        _mock_configure_metadata(cmd)
         key = cmd[0] if isinstance(cmd, list) and cmd else str(cmd)
         out = stdout_map.get(key, "")
         return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
@@ -41,6 +54,91 @@ def _fake_run_ok(stdout_map: dict[str, str] | None = None):
 
 
 class TestRx7800XtFastBuildLoop(unittest.TestCase):
+    def test_real_warm_configure_evidence_detects_manual_cache_and_nested_input(self):
+        import shutil,os
+        if not shutil.which("cmake") or not shutil.which("make"):self.skipTest("requires CMake and Make")
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);engine=root/"engine";engine.mkdir()
+            top=engine/"CMakeLists.txt";inc=engine/"sub.cmake"
+            top.write_text("cmake_minimum_required(VERSION 3.20)\nproject(probe NONE)\ninclude(sub.cmake)\n")
+            inc.write_text("add_custom_target(one)\n")
+            build=root/"build"
+            args=timer.build_arg_parser().parse_args(["--repo-root",str(root),"--build-dir",str(build),
+                "--no-ccache","--no-ledger","--target","one","--generator","Unix Makefiles","--linker","default"])
+            def run():
+                rc,doc=timer.run_build_loop(args)
+                self.assertEqual(rc,0,doc)
+                return any("-S" in cmd for cmd in doc["commands"])
+            self.assertTrue(run())
+            self.assertFalse(run())
+            with (build/"CMakeCache.txt").open("a") as fd:fd.write("MANUAL_KEY:STRING=changed\n")
+            self.assertTrue(run())
+            old=inc.stat();inc.write_text("add_custom_target(one)\n# changed\n")
+            os.utime(inc,ns=(old.st_atime_ns,old.st_mtime_ns))
+            self.assertTrue(run())
+            self.assertFalse(run())
+            # A newly installed Ninja should not switch a proven Make build.
+            args.generator=None
+            def newly_available(name):
+                return "/usr/bin/ninja" if name=="ninja" else shutil.which(name)
+            rc,doc=timer.run_build_loop(args,which=newly_available)
+            self.assertEqual(rc,0)
+            self.assertEqual(doc["generator"],"Unix Makefiles")
+            self.assertFalse(any("-S" in cmd for cmd in doc["commands"]))
+
+    def test_build_loops_share_lock_even_during_clean(self):
+        from cmake_target_loop import build_guard
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);build=root/"build";build.mkdir()
+            args=timer.build_arg_parser().parse_args(["--repo-root",str(REPO_ROOT),
+                "--build-dir",str(build),"--clean","--no-ledger","--no-ccache"])
+            with build_guard(build),self.assertRaisesRegex(ValueError,"busy"):
+                timer.run_build_loop(args,run_cmd=lambda *_a,**_k:self.fail("busy build launched"))
+            self.assertTrue(build.is_dir())
+
+    def test_same_version_sdk_bitcode_replacement_changes_cache_key(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);hipcc=root/"bin/hipcc";hipcc.parent.mkdir();hipcc.write_bytes(b"compiler")
+            lib=root/"amdgcn/bitcode/ocml.bc";lib.parent.mkdir(parents=True);lib.write_bytes(b"old")
+            launcher=root/"sccache";launcher.touch()
+            def key():
+                return timer.compute_and_verify_cache_key(rocm_path=str(root),gpu_targets="gfx1101",
+                    build_type="Release",extra_flags=[],which=_fake_which({"sccache":str(launcher)}),
+                    run_cmd=_fake_run_ok({str(hipcc):"HIP 10.2"}),strict_local=True)
+            a=key();self.assertTrue(a.verified)
+            old=lib.stat();lib.write_bytes(b"new");os.utime(lib,ns=(old.st_atime_ns,old.st_mtime_ns))
+            b=key();self.assertNotEqual(a.fingerprint_sha256,b.fingerprint_sha256)
+            with patch.dict(os.environ,{"SCCACHE_C_CUSTOM_CACHE_BUSTER":"custom"}):
+                self.assertIn(b.fingerprint_sha256,timer.sanitized_build_env(b)["SCCACHE_C_CUSTOM_CACHE_BUSTER"])
+            lib.unlink();self.assertFalse(key().verified)
+
+    def test_transient_swap_even_when_final_usage_zero_rejects_build_handoff(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);build=root/"build"
+            mem=root/"meminfo";mem.write_text("SwapTotal: 1024 kB\nSwapFree: 1024 kB\n")
+            vm=root/"vmstat";vm.write_text("pswpin 3\npswpout 2\n")
+            args=timer.build_arg_parser().parse_args(["--repo-root",str(REPO_ROOT),"--build-dir",str(build),
+                 "--no-ccache","--no-ledger"])
+            def launch(cmd,**kwargs):
+                _mock_configure_metadata(cmd)
+                if "--build" in cmd:
+                    (build/"strata").write_bytes(b"binary")
+                    vm.write_text("pswpin 4\npswpout 3\n")
+                return subprocess.CompletedProcess(cmd,0,stdout="",stderr="")
+            rc,doc=timer.run_build_loop(args,which=_fake_which({}),run_cmd=launch,meminfo_path=mem,vmstat_path=vm)
+            self.assertEqual(rc,1)
+            self.assertEqual(doc["status"],"swap_activity_during_build")
+            self.assertEqual(doc["swap_delta_kb"],0)
+            self.assertEqual(doc["swap_page_deltas"],{"pswpin":1,"pswpout":1})
+            self.assertFalse((build/timer.LAST_BUILD_META_FILENAME).exists())
+
+    def test_extra_cmake_args_cannot_redirect_build_or_invoke_another_mode(self):
+        for args in (["-B/tmp/other"],["--build","/tmp/other"],["-U*"],["-D"],["-Pfoo.cmake"]):
+            with self.subTest(args=args),self.assertRaises(ValueError):timer.validate_extra_defines(args)
+        timer.validate_extra_defines(["-DFOO:BOOL=ON","-D","BAR=a b","-UOLD"])
+
     def test_cli_argument_parsing_defaults_and_repeatable_targets(self) -> None:
         parser = timer.build_arg_parser()
         args = parser.parse_args(
@@ -295,6 +393,7 @@ class TestRx7800XtFastBuildLoop(unittest.TestCase):
             ccache_calls = {"n": 0}
 
             def _mock_run(cmd, **_kwargs):
+                _mock_configure_metadata(cmd)
                 if cmd[0] == "git":
                     return subprocess.CompletedProcess(cmd, 0, stdout="90d708a\n", stderr="")
                 if cmd[0] == "/usr/bin/ccache" and "--print-stats" in cmd:
@@ -368,8 +467,6 @@ class TestRx7800XtFastBuildLoop(unittest.TestCase):
             self.assertIn("ccache_hit_rate=75.0%", summary)
             self.assertIn("peak_rss_mib=", summary)
 
-            # Simulate CMake having written CMakeCache.txt on the cold run
-            (build_dir / "CMakeCache.txt").write_text("# mock cache\n", encoding="utf-8")
 
             # 2. Warm run -> skips configure, updates .strata_last_build_meta.json with warm_build=True
             args_warm = parser.parse_args(
@@ -622,6 +719,7 @@ class TestRx7800XtFastBuildLoop(unittest.TestCase):
             should_fail = {"flag": False}
 
             def _mock_run(cmd, **_kwargs):
+                _mock_configure_metadata(cmd)
                 if cmd and cmd[0] == "git":
                     return subprocess.CompletedProcess(cmd, 0, stdout="dc7cab5\n", stderr="")
                 if cmd and cmd[0] == "cmake" and "--build" in cmd:
@@ -672,7 +770,7 @@ class TestRx7800XtFastBuildLoop(unittest.TestCase):
             )
             rc1, _ = timer.run_build_loop(args1, which=fake_which, run_cmd=_fake_run_ok())
             self.assertEqual(rc1, 0)
-            (build_dir / "CMakeCache.txt").write_text("# mock\n", encoding="utf-8")
+            with (build_dir/"CMakeCache.txt").open("a") as fd:fd.write("EXTRA:STRING=manual\n")
 
             # Switching to a test target enables STRATA_BUILD_TESTS=ON and must reconfigure.
             args2 = parser.parse_args(

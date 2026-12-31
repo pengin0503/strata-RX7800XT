@@ -337,7 +337,8 @@ def _newest_dirty_git_mtime(repo_root: Path, max_epoch: float) -> Optional[float
 def _is_valid_past_epoch(val: Any, max_epoch: float) -> bool:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return False
-    fval = float(val)
+    try:fval = float(val)
+    except (OverflowError,ValueError):return False
     return math.isfinite(fval) and 0.0 < fval <= max_epoch
 
 
@@ -363,7 +364,13 @@ def resolve_edit_timestamp(cfg: "LoopConfig", loop_start_wall: float) -> Tuple[O
             build_dir=build_dir.parent
         artifact = binary.stat()
         meta_path = build_dir / LAST_BUILD_META_FILENAME
-        if binary.is_relative_to(build_dir) and (meta := json.loads(meta_path.read_text(encoding="utf-8"))):
+        if not binary.is_relative_to(build_dir):raise ValueError("binary outside build")
+        with open_regular(meta_path) as fd:
+            before=stat_identity(os.fstat(fd.fileno()))
+            raw=fd.read(1024*1024+1)
+            if len(raw)>1024*1024 or before!=stat_identity(os.fstat(fd.fileno())) or before!=stat_identity(meta_path.stat()):
+                raise ValueError("build handoff metadata changed or oversized")
+        if meta:=json.loads(raw):
             started = meta.get("build_started_epoch")
             finished = meta.get("build_finished_epoch")
             relative=str(binary.relative_to(build_dir))

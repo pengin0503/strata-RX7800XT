@@ -8,7 +8,6 @@
 
 void quantize_q8_0(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
     assert(QK8_0 == 32);
-    assert(k % QK8_0 == 0);
     if (k <= 0 || (k % QK8_0) != 0 || x == nullptr || vy == nullptr) return;
     const int64_t nb = k / QK8_0;
 
@@ -50,7 +49,6 @@ void quantize_q8_0(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
 }
 
 void quantize_q8_1(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
-    assert(k % QK8_1 == 0);
     if (k <= 0 || (k % QK8_1) != 0 || x == nullptr || vy == nullptr) return;
     const int64_t nb = k / QK8_1;
 
@@ -98,7 +96,6 @@ void quantize_q8_1(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
 }
 
 void quantize_q8_K(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
-    assert(k % QK_K == 0);
     if (k <= 0 || (k % QK_K) != 0 || x == nullptr || vy == nullptr) return;
     const int64_t nb = k / QK_K;
     block_q8_K* STRATA_RESTRICT y = (block_q8_K*) vy;

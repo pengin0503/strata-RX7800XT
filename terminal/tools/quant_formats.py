@@ -78,7 +78,7 @@ class HeaderRangeCache:
         fd=os.open(self.directory/".header-range-cache.lock",os.O_CREAT|os.O_RDWR|getattr(os,"O_NOFOLLOW",0),0o600)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):raise ValueError("invalid range cache lock")
-            self.fcntl.flock(fd,self.fcntl.LOCK_EX)
+            self.fcntl.flock(fd,self.fcntl.LOCK_EX|self.fcntl.LOCK_NB)
             yield
         finally:
             os.close(fd)
@@ -428,21 +428,33 @@ def _check_named_shards(paths):
             raise ValueError(f"incomplete GGUF shard set: {base}")
 
 
+_MAX_LOCAL_FILES=4096
+
+
 def local_headers(paths):
     """Selecting any shard expands its lexical sibling set; no weight reads."""
     selected=set()
+    matched=0
     for expression in paths:
-        for file in glob.glob(expression):
+        for file in glob.iglob(expression):
+            matched+=1
+            if matched>_MAX_LOCAL_FILES:
+                raise ValueError("local GGUF inventory limit exceeded; choose a narrower model set")
             p=pathlib.Path(os.path.abspath(file))
             match=_SHARD.fullmatch(p.name)
             if not match:
                 selected.add(p)
+                if len(selected)>_MAX_LOCAL_FILES:
+                    raise ValueError("too many local GGUF files")
                 continue
             base,ordinal,count,ext=match.groups()
             count,ordinal=int(count),int(ordinal)
             if not 1<=ordinal<=count<=256:
                 raise ValueError(f"invalid GGUF shard name: {p.name}")
-            selected.update(p.with_name(f"{base}-{i:05d}-of-{count:05d}{ext}") for i in range(1,count+1))
+            for i in range(1,count+1):
+                selected.add(p.with_name(f"{base}-{i:05d}-of-{count:05d}{ext}"))
+                if len(selected)>_MAX_LOCAL_FILES:
+                    raise ValueError("too many expanded local GGUF shards")
     if not selected:
         raise ValueError("no GGUF files match the supplied paths")
     # Missing siblings are discovered before any large directory is parsed.

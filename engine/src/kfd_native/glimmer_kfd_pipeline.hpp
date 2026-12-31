@@ -41,9 +41,7 @@ struct GlimmerNativePipeline {
         std::atomic_thread_fence(std::memory_order_release);
 
         const uint64_t fence_va = gtt_slot_gpu_va + offsetof(GttControlSlot, seq_verify_done);
-        gfx_ring.submit_ib_step(ib_decode_m1, fence_va, seq, /*send_irq=*/false);
-
-        if (!spin_wait_gtt_seq(&gtt_slot->seq_verify_done, seq, spin_budget)) {
+        if (!gfx_ring.submit_ib_step(ib_decode_m1,fence_va,seq,false)||!spin_wait_gtt_seq(&gtt_slot->seq_verify_done, seq, spin_budget)) {
             return -1;
         }
         return gtt_slot->argmax[0];

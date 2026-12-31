@@ -19,6 +19,7 @@
 #include <optional>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -893,7 +894,7 @@ public:
                 if (!stage_span(pending_end, nullptr, dst_vram_va - pending_end,
                                 /*zero=*/true)) return false;
             } else {
-                submit_pending();
+                if(!submit_pending())return false;
             }
         }
         return stage_span(dst_vram_va, static_cast<const uint8_t*>(src), bytes, /*zero=*/false);
@@ -918,7 +919,7 @@ public:
         uint64_t copied = 0;
         while (copied < total) {
             if (pending_bytes_ && dst_vram_va + copied != pending_dst_ + pending_bytes_) {
-                submit_pending();
+                if(!submit_pending())return false;
             }
             const auto target = plan_.current_slot;
             if (!pending_bytes_) {
@@ -940,7 +941,7 @@ public:
                                      static_cast<size_t>(chunk),
                                      stream_copy_, copy_threads_);
             pending_bytes_ += chunk;
-            if (pending_bytes_ == cap) submit_pending();
+            if(pending_bytes_==cap&&!submit_pending())return false;
             copied += chunk;
         }
         return true;
@@ -952,15 +953,18 @@ public:
         if(!valid_||bytes>SdmaDoubleBufferPlan::kSdmaMaxCopy||
            !valid_span(src,bytes)||!valid_span(dst,bytes)||overlap(src,bytes,dst,bytes)||
            !drain_copyback())return false;
-        submit_pending();
-        copyback_pending_=plan_.issue_fence();
-        submit_copy(src,dst,static_cast<uint32_t>(bytes),copyback_pending_);
+        if(!submit_pending())return false;
+        auto next=plan_;
+        const auto seq=next.issue_fence();
+        if(!submit_copy(src,dst,static_cast<uint32_t>(bytes),seq))return false;
+        plan_=next;
+        copyback_pending_=seq;
         return drain_copyback();
     }
 
     [[nodiscard]] bool flush_all() {
         if(!valid_||!drain_copyback())return false;
-        submit_pending();
+        if(!submit_pending())return false;
         uint32_t observed = *fence_ptr_;
         plan_.mark_completed(observed);
         uint32_t max_pending = 0u;
@@ -1017,7 +1021,7 @@ private:
         const auto cap = plan_.max_chunk_bytes();
         while (bytes) {
             if (pending_bytes_ && dst_vram_va != pending_dst_ + pending_bytes_) {
-                submit_pending();
+                if(!submit_pending())return false;
             }
             const auto target = plan_.current_slot;
             if (!pending_bytes_) {
@@ -1040,27 +1044,36 @@ private:
                 data += chunk;
             }
             pending_bytes_ += chunk;
-            if (pending_bytes_ == cap) submit_pending();
+            if(pending_bytes_==cap&&!submit_pending())return false;
             dst_vram_va += chunk;
             bytes -= chunk;
         }
         return true;
     }
 
-    void submit_pending() {
-        if (!pending_bytes_) return;
-        const auto desc = plan_.next_chunk(0, pending_dst_, pending_bytes_);
-        if (telemetry_) telemetry_->record_copy(desc.bytes, plan_.in_flight_bytes(*fence_ptr_));
-        submit_copy(slots_[desc.slot].gpu_va, desc.dst_va, desc.bytes, desc.fence_seq);
-        pending_bytes_ = 0;
+    [[nodiscard]] bool submit_pending() {
+        if(!pending_bytes_)return true;
+        // Build the prospective ownership state, but publish it only after
+        // the physical queue accepted the complete COPY/FENCE packet.
+        auto next=plan_;
+        const auto desc=next.next_chunk(0,pending_dst_,pending_bytes_);
+        const auto inflight=next.in_flight_bytes(*fence_ptr_);
+        if(!submit_copy(slots_[desc.slot].gpu_va,desc.dst_va,desc.bytes,desc.fence_seq))return false;
+        if(telemetry_)telemetry_->record_copy(desc.bytes,inflight);
+        plan_=next;
+        pending_bytes_=0;
+        return true;
     }
 
-    void submit_copy(uint64_t src, uint64_t dst, uint32_t bytes, uint32_t seq) {
+    [[nodiscard]] bool submit_copy(uint64_t src,uint64_t dst,uint32_t bytes,uint32_t seq) {
         uint32_t pkt[kMaxPacketDwords]{};
-        sdma6::CommandWriter w{pkt, kMaxPacketDwords, 0u};
-        w.copy_linear(src, dst, bytes);
-        w.fence32(fence_gpu_va_, seq, sdma6::MTYPE_UC, /*sys=*/true, /*snp=*/true);
-        submit_fn_(pkt, w.count_dw);
+        sdma6::CommandWriter w{pkt,kMaxPacketDwords,0u};
+        w.copy_linear(src,dst,bytes);
+        w.fence32(fence_gpu_va_,seq,sdma6::MTYPE_UC,/*sys=*/true,/*snp=*/true);
+        if constexpr(std::is_void_v<std::invoke_result_t<SubmitFn&,const uint32_t*,uint32_t>>) {
+            submit_fn_(pkt,w.count_dw);
+            return true; // legacy host fixtures with synchronous void submit
+        }else return static_cast<bool>(submit_fn_(pkt,w.count_dw));
     }
 
     std::array<SdmaStagingSlot, SdmaDoubleBufferPlan::kSlotCount> slots_{};

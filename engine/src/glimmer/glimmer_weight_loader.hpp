@@ -61,12 +61,9 @@ inline constexpr uint64_t kDefaultMlockMaxBytes = 12ULL * 1024ULL * 1024ULL * 10
 // descriptor. Used to overlap drafter I/O with target model parsing/upload.
 [[nodiscard]] inline bool gguf_prefetch_path(const std::string& path) noexcept {
 #if defined(__linux__) && defined(POSIX_FADV_WILLNEED)
-  if (path.empty()) return false;
-  const int fd = ::open(path.c_str(), O_RDONLY);
-  if (fd < 0) return false;
-  const int rc = ::posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED);
-  ::close(fd);
-  return rc == 0;
+  strata::common::RoFileDescriptor fd;
+  if (!fd.open(path)) return false;
+  return ::posix_fadvise(fd.fd(), 0, 0, POSIX_FADV_WILLNEED) == 0;
 #else
   (void)path;
   return false;
@@ -187,20 +184,18 @@ class MappedGgufFile {
     close();
     path_ = path;
 #if defined(__unix__) || defined(__APPLE__)
-    const int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
+    strata::common::RoFileDescriptor fd;
+    if (!fd.open(path)) {
       if (err) *err = "failed to open GGUF file: " + path;
       return false;
     }
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-      ::close(fd);
+    uint64_t size = 0;
+    if (!fd.file_size(size) || !size || size > std::numeric_limits<size_t>::max()) {
       if (err) *err = "failed to stat GGUF file or file is empty: " + path;
       return false;
     }
-    const size_t sz = static_cast<size_t>(st.st_size);
-    void* ptr = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
-    ::close(fd);
+    const size_t sz = static_cast<size_t>(size);
+    void* ptr = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd.fd(), 0);
     if (ptr == MAP_FAILED) {
       if (err) *err = "mmap failed for GGUF file: " + path;
       return false;
@@ -212,9 +207,9 @@ class MappedGgufFile {
 #endif
     mlocked_ = false;
     if (mlock_weights) {
-#if defined(POSIX_MADV_WILLNEED)
-      (void)::posix_madvise(ptr, sz, POSIX_MADV_WILLNEED);
-#endif
+      // mlock itself faults in pages; do not issue an extra whole-file
+      // WILLNEED before checking the host limit. Explicit prefetch remains
+      // a separate, user-controlled option.
       // Wave s11p65: guard mlock against 32 GiB DDR5 pressure and RLIMIT_MEMLOCK.
       bool allow_mlock = (sz <= mlock_max_bytes);
 #if defined(RLIMIT_MEMLOCK)
@@ -232,6 +227,7 @@ class MappedGgufFile {
     mapped_ptr_ = static_cast<const uint8_t*>(ptr);
     mapped_size_ = sz;
     using_mmap_ = true;
+    mapped_fd_ = std::move(fd);
     return true;
 #else
     (void)sequential_hint;
@@ -279,6 +275,7 @@ class MappedGgufFile {
       ::munmap(const_cast<uint8_t*>(mapped_ptr_), mapped_size_);
     }
 #endif
+    mapped_fd_.close();
     mapped_ptr_ = nullptr;
     mapped_size_ = 0U;
     using_mmap_ = false;
@@ -309,12 +306,8 @@ class MappedGgufFile {
   // readable (subsequent accesses fault from the file again).
   [[nodiscard]] bool drop_page_cache() const noexcept {
 #if defined(__linux__)
-    if (!using_mmap_ || path_.empty()) return false;
-    const int fd = ::open(path_.c_str(), O_RDONLY);
-    if (fd < 0) return false;
-    const int rc = ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-    ::close(fd);
-    return rc == 0;
+    return using_mmap_ && mapped_fd_.valid() &&
+           ::posix_fadvise(mapped_fd_.fd(), 0, 0, POSIX_FADV_DONTNEED) == 0;
 #else
     return false;
 #endif
@@ -323,6 +316,7 @@ class MappedGgufFile {
  private:
   void move_from(MappedGgufFile&& other) noexcept {
     path_ = std::move(other.path_);
+    mapped_fd_ = std::move(other.mapped_fd_);
     owned_buf_ = std::move(other.owned_buf_);
     mlocked_ = other.mlocked_;
     other.mlocked_ = false;
@@ -335,6 +329,7 @@ class MappedGgufFile {
   }
 
   std::string path_;
+  strata::common::RoFileDescriptor mapped_fd_;
   std::vector<uint8_t> owned_buf_;
   const uint8_t* mapped_ptr_ = nullptr;
   size_t mapped_size_ = 0U;
@@ -393,9 +388,12 @@ struct GlimmerModelWeightMap {
     }
 
     GlimmerGgufSummary parsed{};
-    const bool inspected = inspect_from_mapping
-                               ? inspect_glimmer_gguf_bytes(mapped.bytes(), parsed, err)
-                               : inspect_glimmer_gguf(mapped.path(), parsed, err);
+    // Always validate the bytes of the actual mapping. Reopening an
+    // identically-named replacement can pair unrelated metadata and weights.
+    // The legacy flag is accepted for CLI compatibility; both arms now use
+    // the safe mapping path.
+    (void)inspect_from_mapping;
+    const bool inspected = inspect_glimmer_gguf_bytes(mapped.bytes(), parsed, err);
     if (!inspected) {
       return false;
     }
@@ -405,20 +403,19 @@ struct GlimmerModelWeightMap {
 
     struct RangeCheck {
       uint64_t start;
-      uint64_t end;
       size_t idx;
     };
-    std::vector<RangeCheck> ranges;
+    bool ordered = true;
+    uint64_t last_start=0;
     std::vector<LoadedTensorView> staged_tensors;
     std::unordered_map<std::string, size_t, StringHash, std::equal_to<>> staged_by_name;
     uint64_t staged_total_bytes = 0ULL;
-    ranges.reserve(parsed.tensors.size());
     staged_tensors.reserve(parsed.tensors.size());
     staged_by_name.reserve(parsed.tensors.size());
 
     for (size_t i = 0; i < parsed.tensors.size(); ++i) {
       const auto& t = parsed.tensors[i];
-      if (staged_by_name.find(t.name) != staged_by_name.end()) {
+      if (!staged_by_name.emplace(t.name,staged_tensors.size()).second) {
         err = "duplicate tensor name in GGUF: " + t.name;
         return false;
       }
@@ -463,20 +460,32 @@ struct GlimmerModelWeightMap {
                            ? mem::Residency::kPinnedHostRam
                            : mem::Residency::kGpuVram;
 
-      staged_by_name.emplace(view.name, staged_tensors.size());
-      ranges.push_back(RangeCheck{abs_off, abs_end, staged_tensors.size()});
+      if (!staged_tensors.empty() && abs_off < last_start) ordered = false;
+      last_start = abs_off;
       staged_tensors.push_back(std::move(view));
     }
 
-    // Reject overlapping tensor payloads (malformed / aliased GGUF).
-    std::sort(ranges.begin(), ranges.end(),
-              [](const RangeCheck& a, const RangeCheck& b) { return a.start < b.start; });
-    for (size_t i = 1; i < ranges.size(); ++i) {
-      if (ranges[i].start < ranges[i - 1].end) {
-        err = "overlapping tensor payloads between " + staged_tensors[ranges[i - 1].idx].name +
-              " and " + staged_tensors[ranges[i].idx].name;
-        return false;
+    // Sorted physical directories are usual: avoid the second range
+    // vector and sort entirely on this path. Preserve the sorted fallback.
+    const auto overlap = [&](size_t a, size_t b) {
+      const auto& first=staged_tensors[a]; const auto& second=staged_tensors[b];
+      if (second.file_offset >= first.file_offset + first.byte_size) return false;
+      err = "overlapping tensor payloads between " + first.name + " and " + second.name;
+      return true;
+    };
+    if (ordered) {
+      for (size_t i=1;i<staged_tensors.size();++i) if (overlap(i-1,i)) return false;
+    } else {
+      std::vector<RangeCheck> ranges;
+      ranges.reserve(staged_tensors.size());
+      for (size_t i=0;i<staged_tensors.size();++i) {
+        const auto& t=staged_tensors[i];
+        ranges.push_back({t.file_offset,i});
       }
+      std::sort(ranges.begin(), ranges.end(),
+                [](const RangeCheck& a, const RangeCheck& b) { return a.start < b.start; });
+      for (size_t i=1;i<ranges.size();++i)
+        if (overlap(ranges[i-1].idx,ranges[i].idx)) return false;
     }
 
     // Wave s11p55: commit atomically only after full validation succeeds.

@@ -177,20 +177,26 @@ class AskTheEngine(Base):
     def test_parse_info_and_the_call_to_the_program(self):
         self.assertEqual(strata_manifest.parse_info("noise\n" + self.INK)["vocab"], "200058")
         self.assertEqual(strata_manifest.parse_info(None), {})
-        import subprocess
-        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("x", 1)):
-            self.assertIsNone(strata_manifest._run_info(Path("/e/strata-hy4"), Path("/f.strata")))
-        done = mock.Mock(stdout=self.HY4, returncode=0)
-        with mock.patch("subprocess.run", return_value=done) as called:
-            self.assertEqual(strata_manifest._run_info(Path("/e/strata-hy4"), Path("/f.strata")), self.HY4)
-        self.assertEqual(called.call_args[0][0][1], "--info")
         import subprocess as sp
-        self.assertEqual(called.call_args[1]["creationflags"], getattr(sp, "CREATE_NO_WINDOW", 0))     # no console window on Windows
-        with mock.patch.object(sp, "CREATE_NO_WINDOW", 0x08000000, create=True), mock.patch("subprocess.run", return_value=done) as called:
-            strata_manifest._run_info(Path("/e/strata-hy4"), Path("/f.strata"))
-        self.assertEqual(called.call_args[1]["creationflags"], 0x08000000)
-        self.assertIs(called.call_args[1]["stdin"], sp.DEVNULL)
-        self.assertEqual(called.call_args[1]["timeout"], strata_manifest.INFO_TIMEOUT)
+        import sys
+        from strata_control import native_helpers
+        exe=self.root/"strata-hy4"
+        exe.write_bytes(b"synthetic executable identity")
+        model=self.root/"f.strata"
+        done=mock.Mock(stdout=self.HY4.encode(),stderr=b"",returncode=0)
+        if sys.platform=="linux":
+            with mock.patch.object(native_helpers,"_bounded_linux_run",side_effect=sp.TimeoutExpired("x",1)):
+                self.assertIsNone(strata_manifest._run_info(exe,model))
+            with mock.patch.object(native_helpers,"_bounded_linux_run",return_value=done) as called:
+                self.assertEqual(strata_manifest._run_info(exe,model),self.HY4)
+            self.assertEqual(called.call_args[0][0],[str(exe),"--info",str(model)])
+            self.assertEqual(called.call_args[1]["cwd"],str(exe.parent))
+        # Exercise the Windows adapter contract without launching a process.
+        with mock.patch.object(sys,"platform","win32"), mock.patch.object(sp,"CREATE_NO_WINDOW",0x08000000,create=True), mock.patch("subprocess.run",return_value=done) as called:
+            self.assertEqual(strata_manifest._run_info(exe,model),self.HY4)
+        self.assertEqual(called.call_args[1]["creationflags"],0x08000000)
+        self.assertIs(called.call_args[1]["stdin"],sp.DEVNULL)
+        self.assertEqual(called.call_args[1]["timeout"],strata_manifest.INFO_TIMEOUT)
 
 
 class StrataImportPlan(Base):

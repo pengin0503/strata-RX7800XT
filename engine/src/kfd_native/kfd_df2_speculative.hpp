@@ -1108,6 +1108,7 @@ public:
         (void)*reinterpret_cast<const volatile uint32_t*>(ib_ctx16_buf_.host_ptr);
         (void)*reinterpret_cast<const volatile uint32_t*>(ib_draft_buf_.host_ptr);
 
+        ctx_submit_failed_=false;
         ctx_seq_   = slot_->seq_ctx_done;
         draft_seq_ = slot_->seq_draft_done;
 
@@ -1140,8 +1141,7 @@ public:
         std::atomic_thread_fence(std::memory_order_release);
         const uint32_t target = ++ctx_seq_;
         const uint64_t ctx_fva = gtt_va_ + offsetof(GttControlSlot, seq_ctx_done);
-        main_cq_->submit_ib_step(ib_ctx1_, ctx_fva, target, /*send_irq=*/false, 0u, /*flush_gl2=*/false);
-        return spin_wait_gtt_seq(&slot_->seq_ctx_done, target, 500'000'000u);
+        return main_cq_->submit_ib_step(ib_ctx1_,ctx_fva,target,false,0u,false)&&spin_wait_gtt_seq(&slot_->seq_ctx_done, target, 500'000'000u);
     }
 
     uint32_t launch_ctx16_async(uint32_t wait_tap_seq, int32_t start_pos) {
@@ -1186,11 +1186,9 @@ public:
         const uint64_t ctx_fva   = gtt_va_ + offsetof(GttControlSlot, seq_ctx_done);
         const uint64_t draft_fva = gtt_va_ + offsetof(GttControlSlot, seq_draft_done);
         auto t0 = std::chrono::steady_clock::now();
-        main_cq_->submit_wait_ib_step(
-            wait_ctx_seq ? ctx_fva : 0ull, wait_ctx_seq,
-            ib_draft_, draft_fva, target,
-            /*send_irq=*/false, 0u, /*flush_gl2=*/false);
-        if (!spin_wait_gtt_seq(&slot_->seq_draft_done, target, 500'000'000u)) {
+        if (ctx_submit_failed_||!main_cq_->submit_wait_ib_step(
+            wait_ctx_seq?ctx_fva:0ull,wait_ctx_seq,ib_draft_,draft_fva,target,false,0u,false)||
+            !spin_wait_gtt_seq(&slot_->seq_draft_done, target, 500'000'000u)) {
             std::cerr << "[FAIL] Df2 draft16 timeout (ctx=" << slot_->seq_ctx_done
                       << "/" << wait_ctx_seq << " draft=" << slot_->seq_draft_done << "/" << target << ")\n";
             return -1.0;
@@ -1243,6 +1241,7 @@ public:
 
     // Wait for ACE async context commit when Draft IB is skipped (e.g. N-gram HistoryProposal copy hit)
     bool wait_ctx_done(uint32_t wait_ctx_seq) const {
+        if(ctx_submit_failed_)return false;
         if (wait_ctx_seq == 0u) return true;
         return spin_wait_gtt_seq(&slot_->seq_ctx_done, wait_ctx_seq, 500'000'000u);
     }
@@ -1255,6 +1254,9 @@ public:
                       << (sorted_receipt_selected_ ? sorted_receipt_neural_ : 0)
                       << " neural=" << sorted_receipt_neural_ << "\n";
         }
+        // Retire ACE first. The same queue may still reference every
+        // following allocation if a fence or queue destroy failed.
+        if(!drv_->destroy_queue(ace_q_))return;
         if (df2_prof_buf_.size) drv_->free_buffer(df2_prof_buf_);
         if (ib_draft_buf_.size) drv_->free_buffer(ib_draft_buf_);
         if (ib_ctx16_buf_.size) drv_->free_buffer(ib_ctx16_buf_);
@@ -1266,7 +1268,6 @@ public:
         request_tiles_ = {};
         if (kv_slab_.size) drv_->free_buffer(kv_slab_);
         if (weight_slab_.size) drv_->free_buffer(weight_slab_);
-        drv_->destroy_queue(ace_q_);
         initialized_ = false;
     }
 
@@ -1283,8 +1284,8 @@ private:
         const uint32_t target = ++ctx_seq_;
         const uint64_t tap_fva = gtt_va_ + offsetof(GttControlSlot, seq_tap_done);
         const uint64_t ctx_fva = gtt_va_ + offsetof(GttControlSlot, seq_ctx_done);
-        ace_ring_.submit_wait_ib_step(tap_fva, wait_tap_seq, ib, ctx_fva, target,
-                                     /*send_irq=*/false, 0u, /*flush_gl2=*/false);
+        if(!ace_ring_.submit_wait_ib_step(tap_fva,wait_tap_seq,ib,ctx_fva,target,false,0u,false))
+            ctx_submit_failed_=true;
         return target;
     }
 
@@ -1337,6 +1338,7 @@ private:
     int32_t* p_ctx1_start_pos_{nullptr};
     int32_t* p_ctx16_start_pos_{nullptr};
     uint64_t* p_ctx16_btaps_va_{nullptr};
+    bool ctx_submit_failed_{false};
     uint32_t ctx_seq_{0};
     uint32_t draft_seq_{0};
     bool sorted_receipt_{false}, sorted_receipt_selected_{false};

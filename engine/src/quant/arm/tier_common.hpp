@@ -6,6 +6,7 @@
 
 #define STRATA_QUANT_TABLES
 #include "../internal.hpp"
+#include "../dot_guard.hpp"
 
 #include <arm_neon.h>
 

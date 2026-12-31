@@ -6,6 +6,7 @@
 // Float accumulation is sequential in block order, exactly as in ggml's `_generic` code.
 #define STRATA_QUANT_TABLES
 #include "internal.hpp"
+#include "dot_guard.hpp"
 
 #include <cassert>
 #include <cstdlib>
@@ -111,7 +112,7 @@ void dot_q2_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     const int nb = n / qk;
     if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
-    assert(n % qk == 0);
+    if ((n % qk) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_q2_0* STRATA_RESTRICT x = (const block_q2_0*) vx;
     const block_q8_0* STRATA_RESTRICT y = (const block_q8_0*) vy;
@@ -160,7 +161,7 @@ void dot_q4_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     const int nb = n / qk;
     if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
-    assert(n % qk == 0);
+    if ((n % qk) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_q4_0* STRATA_RESTRICT x = (const block_q4_0*) vx;
     const block_q8_0* STRATA_RESTRICT y = (const block_q8_0*) vy;
@@ -200,7 +201,7 @@ void dot_q4_1_q8_1_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     const int nb = n / qk;
     if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
-    assert(n % qk == 0);
+    if ((n % qk) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_q4_1* STRATA_RESTRICT x = (const block_q4_1*) vx;
     const block_q8_1* STRATA_RESTRICT y = (const block_q8_1*) vy;
@@ -243,7 +244,7 @@ void dot_q5_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     int ib = 0;
     float sumf = 0;
 
-    assert(n % qk == 0);
+    if ((n % qk) != 0) [[unlikely]] { *s = 0.0f; return; }
     assert(qk == QK5_0);
 
     const block_q5_0* STRATA_RESTRICT x = (const block_q5_0*) vx;
@@ -290,7 +291,7 @@ void dot_q5_1_q8_1_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     int ib = 0;
     float sumf = 0;
 
-    assert(n % qk == 0);
+    if ((n % qk) != 0) [[unlikely]] { *s = 0.0f; return; }
     assert(qk == QK5_1);
 
     const block_q5_1* STRATA_RESTRICT x = (const block_q5_1*) vx;
@@ -334,7 +335,7 @@ void dot_q8_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     const int nb = n / qk;
     if (nb <= 0) [[unlikely]] { *s = 0.0f; return; }
 
-    assert(n % qk == 0);
+    if ((n % qk) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_q8_0* STRATA_RESTRICT x = (const block_q8_0*) vx;
     const block_q8_0* STRATA_RESTRICT y = (const block_q8_0*) vy;
@@ -363,7 +364,7 @@ void dot_q8_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 
 void dot_iq4_nl_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
-    assert(n % QK4_NL == 0);
+    if ((n % QK4_NL) != 0) [[unlikely]] { *s = 0.0f; return; }
     static_assert(QK4_NL == QK8_0, "QK4_NL and QK8_0 must be the same");
 
     const block_iq4_nl* STRATA_RESTRICT x = (const block_iq4_nl*) vx;
@@ -386,7 +387,7 @@ void dot_iq4_nl_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA
 
 void dot_mxfp4_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
-    assert(n % QK_MXFP4 == 0);
+    if ((n % QK_MXFP4) != 0) [[unlikely]] { *s = 0.0f; return; }
     static_assert(QK_MXFP4 == QK8_0, "QK_MXFP4 and QK8_0 must be the same");
 
     const block_mxfp4* STRATA_RESTRICT x = (const block_mxfp4*) vx;
@@ -421,7 +422,7 @@ void dot_mxfp4_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
 
 void dot_nvfp4_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
-    assert(n % QK_NVFP4 == 0);
+    if ((n % QK_NVFP4) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_nvfp4* STRATA_RESTRICT x = (const block_nvfp4*) vx;
     const block_q8_0* STRATA_RESTRICT y = (const block_q8_0*) vy;
@@ -460,7 +461,7 @@ void dot_nvfp4_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
 
 void dot_q2_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
-    assert(n % QK_K == 0);
+    if ((n % QK_K) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_q2_K* STRATA_RESTRICT x = (const block_q2_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -514,7 +515,7 @@ void dot_q2_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 
 void dot_q3_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
-    assert(n % QK_K == 0);
+    if ((n % QK_K) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const uint32_t kmask1 = 0x03030303;
     const uint32_t kmask2 = 0x0f0f0f0f;
@@ -573,7 +574,7 @@ void dot_q3_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 
 void dot_q4_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
-    assert(n % QK_K == 0);
+    if ((n % QK_K) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_q4_K* STRATA_RESTRICT x = (const block_q4_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -625,7 +626,7 @@ void dot_q4_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 
 void dot_q5_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
-    assert(n % QK_K == 0);
+    if ((n % QK_K) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_q5_K* STRATA_RESTRICT x = (const block_q5_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -680,7 +681,7 @@ void dot_q5_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 
 void dot_q6_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
-    assert(n % QK_K == 0);
+    if ((n % QK_K) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_q6_K* STRATA_RESTRICT x = (const block_q6_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -728,7 +729,7 @@ void dot_q6_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 
 void dot_iq1_s_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
-    assert(n % QK_K == 0);
+    if ((n % QK_K) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_iq1_s* STRATA_RESTRICT x = (const block_iq1_s*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -772,7 +773,7 @@ void dot_iq1_s_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
 
 void dot_iq1_m_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
-    assert(n % QK_K == 0);
+    if ((n % QK_K) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_iq1_m* STRATA_RESTRICT x = (const block_iq1_m*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -833,7 +834,7 @@ void dot_iq1_m_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
 
 void dot_iq2_xxs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
-    assert(n % QK_K == 0);
+    if ((n % QK_K) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_iq2_xxs* STRATA_RESTRICT x = (const block_iq2_xxs*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -874,7 +875,7 @@ void dot_iq2_xxs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRAT
 
 void dot_iq2_xs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
-    assert(n % QK_K == 0);
+    if ((n % QK_K) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_iq2_xs* STRATA_RESTRICT x = (const block_iq2_xs*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -917,7 +918,7 @@ void dot_iq2_xs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA
 
 void dot_iq2_s_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
-    assert(n % QK_K == 0);
+    if ((n % QK_K) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_iq2_s* STRATA_RESTRICT x = (const block_iq2_s*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -965,7 +966,7 @@ void dot_iq2_s_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
 
 void dot_iq3_xxs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
-    assert(n % QK_K == 0);
+    if ((n % QK_K) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_iq3_xxs* STRATA_RESTRICT x = (const block_iq3_xxs*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -1007,7 +1008,7 @@ void dot_iq3_xxs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRAT
 
 void dot_iq3_s_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
-    assert(n % QK_K == 0);
+    if ((n % QK_K) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_iq3_s* STRATA_RESTRICT x = (const block_iq3_s*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -1042,7 +1043,7 @@ void dot_iq3_s_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
 
 void dot_iq4_xs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
-    assert(n % QK_K == 0);
+    if ((n % QK_K) != 0) [[unlikely]] { *s = 0.0f; return; }
 
     const block_iq4_xs* STRATA_RESTRICT x = (const block_iq4_xs*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;

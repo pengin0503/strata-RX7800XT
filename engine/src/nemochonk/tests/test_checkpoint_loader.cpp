@@ -272,6 +272,26 @@ void test_mistral_safetensors_validation_and_io() {
     CHECK(tv.valid);
   }
 
+  // Known primitive byte extents must be valid before any metadata is
+  // published to a placement caller. Zero-sized shapes must not overflow.
+  const auto write_shard = [&](const std::string& header, size_t payload) {
+    std::vector<uint8_t> bytes;
+    write_le_u64(bytes, header.size());
+    bytes.insert(bytes.end(), header.begin(),header.end());
+    bytes.resize(bytes.size()+payload);
+    std::ofstream ofs(st_path,std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+  };
+  write_shard(R"({"a":{"dtype":"F32","shape":[2048],"data_offsets":[0,4]}})",4);
+  CHECK(!parse_safetensors_file_header(st_path.string(),tensors,data_sz,&err));
+  CHECK(tensors.empty() && data_sz==0);
+  write_shard(R"({"__metadata__":4})",0);
+  CHECK(!parse_safetensors_file_header(st_path.string(),tensors,data_sz,&err));
+  write_shard(R"({"":{"dtype":"F32","shape":[],"data_offsets":[0,4]}})",4);
+  CHECK(!parse_safetensors_file_header(st_path.string(),tensors,data_sz,&err));
+  uint64_t zero=42;
+  CHECK(checked_tensor_num_elements({UINT64_MAX,UINT64_MAX,0},zero) && zero==0);
+
   // Wrong tekken version / vocab rejected
   TekkenMetadata bad_tekken{};
   bad_tekken.version = "v7";
@@ -315,6 +335,16 @@ void test_checkpoint_json_plain_spans_and_index_transfer() {
   CHECK(index.weight_map.at("model.layers.00002.expert.456.weight")=="model-00002-of-00002.safetensors");
   for(const auto invalid : {R"({"weight_map":{"a":"../x"}})",R"({"weight_map":{"a":""}})",R"({"weight_map":{"a":"x","a":"y"}})",R"({"weight_map":{"a":2}})"})
     CHECK(!parse_safetensors_index_json(invalid,index));
+  for(const auto invalid : {
+      R"({"weight_map":{"a":"C:relative"}})",
+      R"({"weight_map":{"a":"CON"}})",
+      R"({"weight_map":{"":"file.safetensors"}})",
+      R"({"metadata":{"total_size":-1},"weight_map":{"a":"file.safetensors"}})",
+      R"({"metadata":{"total_size":"bad"},"weight_map":{"a":"file.safetensors"}})",
+      R"({"metadata":1,"weight_map":{"a":"file.safetensors"}})"}) {
+    CHECK(!parse_safetensors_index_json(invalid,index));
+    CHECK(index.declared_total_size==42 && index.weight_map.size()==2);
+  }
   CHECK(parse_safetensors_index_json(R"({"weight_map":{"new":"file.safetensors"}})",index));
   CHECK(index.weight_map.size()==1 && index.weight_map.at("new")=="file.safetensors");
 }

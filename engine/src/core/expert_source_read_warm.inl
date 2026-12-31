@@ -66,6 +66,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const uint64_t span = (uint64_t) f.e * per;
             if (span > (std::numeric_limits<uint64_t>::max)() - base_off) return false;
             if (!push_win(rf, base_off + span, per, at, f.dst)) return false;
+            if(per>std::numeric_limits<uint64_t>::max()-at)return false;
             at += per;
         }
     }
@@ -110,12 +111,17 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         if (sc.buf == nullptr) { sc.cap = 0; return false; }
         sc.cap = next_cap;
     }
+    // All potentially throwing metadata allocations precede overlapped
+    // submission; even a caller's OOM fallback may reuse these loaned bytes.
+    sc.ev.reserve(sc.req.size());
     while (sc.ev.size() < sc.req.size()) {
         HANDLE e = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (e == nullptr) return false;
         sc.ev.push_back(e);
     }
     sc.ov.assign(sc.req.size(), OVERLAPPED{});
+    std::vector<DWORD>& got=sc.got;
+    got.assign(sc.req.size(),0);
     // every request in flight before the first wait: the drive sees the whole batch as one queue
     size_t issued = 0;
     bool ok = true;
@@ -132,10 +138,18 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         }
         ++issued;
     }
-    std::vector<DWORD>& got = sc.got;
-    got.assign(sc.req.size(), 0);
-    for (size_t q = 0; q < issued; ++q)
-        if (!GetOverlappedResult(sc.req[q].h, &sc.ov[q], &got[q], TRUE)) ok = false;
+    for (size_t q=0;q<issued;++q) {
+        if(!GetOverlappedResult(sc.req[q].h,&sc.ov[q],&got[q],TRUE)) {
+            ok=false;
+            if(!HasOverlappedIoCompleted(&sc.ov[q])) {
+                (void)CancelIoEx(sc.req[q].h,&sc.ov[q]);
+                DWORD ignored=0;
+                (void)GetOverlappedResult(sc.req[q].h,&sc.ov[q],&ignored,TRUE);
+                if(!HasOverlappedIoCompleted(&sc.ov[q]))
+                    exit_device_error("expert direct I/O receipt","overlapped read still pending after cancellation");
+            }
+        }
+    }
     if (!ok || issued < sc.req.size()) return false;
     for (const Window& x : sc.win) {
         // a request may run past the end of the file: only the role's own bytes have to arrive
@@ -165,9 +179,15 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         std::vector<iocb> cb;
         std::vector<iocb*> cbp;
         std::vector<io_event> ev;
+        void retire_context() noexcept {
+            if(!retire_expert_aio_context(ctx,[](aio_context_t c){return syscall(SYS_io_destroy,c);},[]{return errno;}))
+                exit_device_error("expert direct I/O receipt","io_destroy failed: completion cannot be proven");
+        }
         ~Scratch() {
+            // The kernel may still own the bounce or a direct-final staging
+            // address. Destruction must be positively fenced before free.
+            retire_context();
             std::free(buf);
-            if (ctx != 0) (void) syscall(SYS_io_destroy, ctx);
         }
     };
     thread_local Scratch sc;
@@ -374,29 +394,33 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             size_t queued = 0;
             while (queued < wn) {
                 const long r = syscall(SYS_io_submit, sc.ctx, (long) (wn - queued), sc.cbp.data() + queued);
-                if (r > 0) { queued += (size_t) r; continue; }
+                if (r > 0) {
+                    if(size_t(r)>wn-queued){sc.retire_context();return false;}
+                    queued+=size_t(r);continue;
+                }
                 if (r < 0 && errno == EINTR) continue;
                 ok = false;
                 break;
             }
+            ExpertAioWaveReceipt<(size_t)kDepth> receipt(w0,queued);
             for (size_t done = 0; done < queued;) {
                 const long remain = (long) (queued - done);
                 const long r = syscall(SYS_io_getevents, sc.ctx, remain, remain, sc.ev.data(), nullptr);
                 if (r < 0) {
                     if (errno == EINTR) continue;
-                    // the context is in an unknown state: drop it (io_destroy waits for what is still in flight)
-                    (void) syscall(SYS_io_destroy, sc.ctx);
-                    sc.ctx = 0;
-                    return false;
+                    // Unknown completion: fallback may overwrite the same
+                    // buffers only after successful destruction (not merely
+                    // an attempted syscall or resetting the context number).
+                    sc.retire_context();return false;
                 }
-                if (r == 0) {
-                    (void) syscall(SYS_io_destroy, sc.ctx);
-                    sc.ctx = 0;
-                    return false;
-                }
-                for (long j = 0; j < r; ++j) {
-                    const io_event& e = sc.ev[(size_t) j];
-                    if (e.data >= sc.got.size()) { ok = false; continue; }
+                if(r==0 || r>remain){sc.retire_context();return false;}
+                for(long j=0;j<r;++j) {
+                    const io_event& e=sc.ev[(size_t)j];
+                    if(e.data<w0 || e.data-w0>=queued ||
+                       !receipt.accept(e.data,(uintptr_t)e.obj,(uintptr_t)&sc.cb[(size_t)e.data-w0],
+                                       e.res,e.res2,sc.req[(size_t)e.data].size)) {
+                        sc.retire_context();return false;
+                    }
                     int64_t res = e.res;
                     if (res < 0) {
                         ok = false;
@@ -417,6 +441,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
                 }
                 done += (size_t) r;
             }
+            if(!receipt.complete()){sc.retire_context();return false;}
         }
     }
     if (!ok) return false;

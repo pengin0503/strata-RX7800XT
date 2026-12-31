@@ -67,7 +67,8 @@ test('the chat routes: named page only, other sites refused, save / read / list 
     assert.equal(JSON.stringify((await (await fetch(`${h.base}/api/chats/s_big`, { headers: named('w1') })).json()).session), body);
 
     const dataFiles = (await readdir(join(home, 'data', 'chats'))).sort();
-    assert.deepEqual(dataFiles, ['index.json', 's_big.json', 's_small.json']);
+    assert.ok(dataFiles.includes('history.sqlite'),'derived history index exists');
+    assert.deepEqual(dataFiles.filter(n=>!/^history\.sqlite(?:-wal|-shm)?$/.test(n)), ['index.json', 's_big.json', 's_small.json']);
     if (process.platform !== 'win32') assert.equal((await stat(join(home, 'data', 'chats', 's_big.json'))).mode & 0o777, 0o600);
 
     assert.deepEqual(await (await fetch(`${h.base}/api/chats/s_small`, { method: 'DELETE', headers: named('w2') })).json(), { id: 's_small', removed: true });
@@ -137,6 +138,8 @@ test('a chat file the host cannot read is listed over HTTP, and its delete clear
     assert.deepEqual(after.damaged, [], 'the deleted id is gone from the list at once, with no restart');
     assert.deepEqual(after.newer, ['s_next']);
     assert.deepEqual(after.chats.map(c => c.id), ['s_ok'], 'the healthy chat is untouched');
-    assert.deepEqual(await readdir(join(home, 'data', 'chats')), ['index.json', 's_next.json', 's_ok.json'], 'the file is unlinked');
+    const remaining=await readdir(join(home,'data','chats'));
+    assert.ok(remaining.includes('history.sqlite'));
+    assert.deepEqual(remaining.filter(n=>!/^history\.sqlite(?:-wal|-shm)?$/.test(n)).sort(), ['index.json', 's_next.json', 's_ok.json'], 'the file is unlinked');
   } finally { await h.stop(); await rm(home, { recursive: true, force: true }).catch(() => {}); }
 });

@@ -34,7 +34,7 @@ Stock RX 7800 XT (`gfx1101`, 60 CUs, Wave32, LDS <= 32,768 B, 64 MiB MALL, 16 GB
 - OS swap and unintended SSD spill: **0 B**. Keep `STRATA_DRIVE_TEMP` UNSET. Deliberate RAM/SSD PLE placement is allowed when measured.
 - Adopt reproducible target-hardware gains with **ΔKLD ≤ 0.005 (hard cap 0.006)**, **Needle 3/3**, stability, and zero unintended spill. Delete superseded paths directly after validation; Git history is the rollback mechanism.
 - Never delete `docs/bench-results/`, `docs/history/`, `docs/research/` or `PROGRESS.md`.
-- Keep shared helpers clean where it does not hurt hot-path performance; never let deduplication or abstraction rules block kernel specialization, inlining, or zero-overhead dispatch.
+- Keep shared helpers clean where it does not hurt hot-path performance; never let deduplication or abstraction rules block kernel specialization, inlining, or zero-overhead dispatch. See the shared contracts in [MODEL_DEDUP_ARCHITECTURE.md](docs/MODEL_DEDUP_ARCHITECTURE.md).
 
 [RX 7800 XT invariants][os] are always-on; [kernel rules][kernels] apply to `engine/**`.
 

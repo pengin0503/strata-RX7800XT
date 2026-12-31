@@ -1,5 +1,6 @@
 """End-to-end file discovery: preserve an explicit model, separate PLE from model files."""
 from pathlib import Path
+import struct
 from unittest import mock
 
 import setup
@@ -9,6 +10,12 @@ from strata_control.profiles import ProfileError
 from tests.terminal.test_own_files import Base, Q2, gguf_bytes
 
 PLE = "Qwen4-35B-A3B-PLE-Q8_0.gguf"
+
+
+def mix_header(size=248,version=1,declared=None):
+    """Physical MIX1 header only, not a claim the model graph is executable."""
+    return struct.pack("<4sIQ",b"MIX1",version,size if declared is None else declared)+bytes(size-16)
+
 
 
 class Discovery(Base):
@@ -66,6 +73,49 @@ class Discovery(Base):
         self.assertEqual(len(plan["folder_holds"]), 64)
         self.assertLessEqual(len(reads), 1)
 
+    def test_incomplete_recursive_inventory_never_selects_a_subset_as_complete(self):
+        folder=self.put(self.base/"a",Q2,["Q2_0"])
+        self.put(self.base/"b",["custom.gguf"],["IQ3_S"])
+        with mock.patch.object(models,"MAX_TREE_DIRS",2):
+            self.assertIsNone(models.own_path_problem(str(self.base)))
+            with self.assertRaisesRegex(ProfileError,"inventory|narrower"):
+                models.plan_import(str(self.base))
+            self.assertEqual(models.plan_import(str(folder/Q2[1]))["issues"],[])
+
+    def test_truncated_directory_inventory_requires_explicit_file(self):
+        self.put(self.base,Q2,[ "Q2_0" ])
+        self.put(self.base,["something.gguf"],["IQ3_S"])
+        with mock.patch.object(models,"MAX_LISTED",1):
+            with self.assertRaisesRegex(ProfileError,"inventory|too many|choose"):
+                models.plan_import(str(self.base))
+            self.assertEqual(models.plan_import(str(self.base/Q2[0]))["issues"],[])
+
+    def test_mix_preview_validates_physical_header_and_extent(self):
+        p=self.base/"x.mix"
+        for data in (b"MIX1",b"ZZZZ"+mix_header()[4:],mix_header(version=2),mix_header(declared=500)):
+            with self.subTest(data=data[:16]):
+                p.write_bytes(data)
+                plan=models.plan_import(str(p))
+                self.assertTrue(plan["issues"])
+                self.assertIsNone(plan["candidate_selection"])
+        p.write_bytes(mix_header())
+        self.assertEqual(models.plan_import(str(p))["issues"],[])
+        p.write_bytes(b"bad")
+        with mock.patch.object(setup,"_OWN_FIRST",p),self.assertRaises(SystemExit):
+            setup._own_model_file(self.base,"published.gguf",True)
+
+    def test_mix1_suffix_uses_the_same_native_wire_header(self):
+        p=self.base/"native.mix1"
+        p.write_bytes(mix_header())
+        self.assertEqual(models.plan_import(str(p))["file_kind"],"mix")
+        self.assertEqual(models.plan_import(str(self.base))["file_kind"],"mix")
+        (self.base/PLE).write_bytes(b"sidecar")
+        chosen,ple=setup._own_model_file(self.base,"not-here.gguf",True)
+        self.assertEqual((chosen,ple),(p,self.base/PLE))
+        from strata_cli.launch.runner import _mix_inputs,files_present
+        self.assertEqual(_mix_inputs({"model":str(p),"ple":str(self.base/PLE)}),(str(p),str(self.base/PLE)))
+        self.assertEqual(files_present({"args":[str(self.base/"missing.mix1")]}),[str(self.base/"missing.mix1")])
+
     def test_mix_cannot_silently_override_native_files(self):
         folder = self.put(self.base, Q2, ["Q2_0"])
         (folder / "old.mix").write_bytes(b"old")
@@ -78,7 +128,7 @@ class Discovery(Base):
     def test_nested_mix_and_ple_are_not_mislabeled_gguf(self):
         folder = self.base / "mix"
         folder.mkdir()
-        (folder / "legacy.mix").write_bytes(b"old")
+        (folder / "legacy.mix").write_bytes(mix_header())
         (folder / PLE).write_bytes(b"sidecar")
         plan = models.plan_import(str(self.base))
         self.assertEqual(plan["issues"], [])
@@ -89,7 +139,7 @@ class Discovery(Base):
 
     def test_two_mix_files_require_explicit_choice(self):
         for name in ("a.mix", "b.mix"):
-            (self.base / name).write_bytes(b"old")
+            (self.base / name).write_bytes(mix_header())
         plan = models.plan_import(str(self.base))
         self.assertEqual(plan["issues"], ["multiple_model_groups"])
         self.assertIsNone(plan["candidate_selection"])
@@ -102,7 +152,7 @@ class Discovery(Base):
         model.write_bytes(gguf_bytes(["Q2_0"]))
         (self.base / PLE).write_bytes(b"sidecar")
         mix = self.base / "a.mix"
-        mix.write_bytes(b"old")
+        mix.write_bytes(mix_header())
         self.assertEqual(models.plan_import(str(mix))["ignored_auxiliary_files"], [PLE])
         self.assertEqual(setup.own_path_gguf_in(self.base), model)
         with self.assertRaisesRegex(ProfileError, "PLE"):
@@ -112,7 +162,7 @@ class Discovery(Base):
         native = self.base / "swift.gguf"
         native.write_bytes(gguf_bytes(["Q2_0"]))
         for name in ("a.mix", "z.mix", PLE):
-            (self.base / name).write_bytes(b"other")
+            (self.base / name).write_bytes(mix_header() if name.endswith(".mix") else b"other")
         with mock.patch.object(setup, "_OWN_FIRST", native):
             self.assertEqual(setup._own_model_file(self.base, "published.gguf", True), (native, None))
         other = self.base / "z.mix"

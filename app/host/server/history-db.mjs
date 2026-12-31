@@ -22,7 +22,6 @@ export const HISTORY_DB_NAME = 'history.sqlite';
 const WEEK = 7 * 86400_000;
 
 export const HISTORY_SCHEMA = `
-  PRAGMA user_version = 1;
   CREATE TABLE IF NOT EXISTS deleted (id TEXT COLLATE NOCASE PRIMARY KEY);
   CREATE TABLE IF NOT EXISTS ui_resume (
     profile TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, edited INTEGER NOT NULL,
@@ -35,7 +34,7 @@ export const HISTORY_SCHEMA = `
   END;
   CREATE TABLE IF NOT EXISTS chat_index (
     id TEXT PRIMARY KEY, rev INTEGER NOT NULL, saved TEXT, title TEXT NOT NULL,
-    updatedAt TEXT, digest TEXT NOT NULL
+    updatedAt TEXT, digest TEXT NOT NULL, sourceIdentity TEXT
   );
   CREATE TABLE IF NOT EXISTS chat_messages (
     id TEXT NOT NULL, seq INTEGER NOT NULL, role TEXT NOT NULL, messageId TEXT NOT NULL,
@@ -60,6 +59,33 @@ export function openHistoryDb(dir, { now = () => Date.now() } = {}) {
     db.exec('PRAGMA busy_timeout = 5000');
     db.exec('PRAGMA foreign_keys = ON');
     db.exec(HISTORY_SCHEMA);
+    // Older versions indexed tool/system message bodies even though the
+    // history search is for visible user/assistant text. Clean that derived
+    // data once, including on existing profiles whose chat digest is unchanged.
+    const version=db.prepare('PRAGMA user_version').get().user_version;
+    if(version<2){
+      db.exec(`BEGIN IMMEDIATE;
+        DELETE FROM chat_fts WHERE EXISTS(
+          SELECT 1 FROM chat_messages m WHERE m.id=chat_fts.id AND m.seq=chat_fts.seq AND m.role NOT IN ('user','assistant')
+        );
+        DELETE FROM chat_messages WHERE role NOT IN ('user','assistant');
+        PRAGMA user_version=2;
+        COMMIT;`);
+    }
+    if(version<3){
+      if(!db.prepare('PRAGMA table_info(chat_index)').all().some(col=>col.name==='sourceIdentity'))
+        db.exec('ALTER TABLE chat_index ADD COLUMN sourceIdentity TEXT');
+      db.exec('PRAGMA user_version=3');
+    }
+    // SQL candidate admission must check all query terms before LIMIT.
+    // Cache the split for successive rows of a search; each text is folded once.
+    let previousQuery=null,terms=[];
+    db.function('strata_contains',{deterministic:true},(content,query)=>{
+      if(typeof content!=='string'||typeof query!=='string')return 0;
+      if(query!==previousQuery){previousQuery=query;terms=query.split(' ').filter(Boolean);}
+      const lower=content.toLowerCase();
+      return terms.every(term=>lower.includes(term))?1:0;
+    });
     try { chmodSync(path, 0o600); } catch { /* best effort on filesystems without POSIX modes */ }
   } catch (e) {
     try { db?.close(); } catch { /* ignore */ }

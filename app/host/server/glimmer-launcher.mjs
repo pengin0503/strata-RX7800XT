@@ -472,12 +472,18 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     };
   }
 
+  async function guardSwap(signal) {
+    if(process.platform==='linux')assertNoTargetSwap(await readSwap());
+    signal.throwIfAborted();
+  }
+
   async function start(opts = {}) {
     if (operation) throw new Error('A local model is already starting or stopping.');
     const task = begin('checking', opts);
     const { signal } = task.controller;
     lastError = '';
     try {
+      await guardSwap(signal);
       const result = await launch(opts, signal);
       signal.throwIfAborted();
       modelLoadLog(dataDir, 'ready', result.activeConfig?.modelPath, result.live?.backend);
@@ -528,9 +534,10 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       return launch({...opts,backend,modelPath:model.file},signal,{model});
     }
     if (opts.backend === 'swift') {
-      const swift = swiftLaunch(repoRoot, opts);
+      const model=prepared?.model??await inspectGgufSetAsync(resolve(opts.modelPath),{signal});
+      const swift = swiftLaunch(repoRoot, opts,{model});
       try {
-        return await runManaged(signal, 'python3', swift.args, swift.env, swift.config);
+        return await runManaged(signal, 'python3', swift.args, swift.env, swift.config,swift.assertCurrent);
       } finally {
         swift.cleanup();
       }
@@ -554,7 +561,6 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       const env = backendEnvironment(process.env);
       // Disable inherited server settings that could redirect the bind or select a remote model.
       for (const key of Object.keys(env)) if (key.startsWith('LLAMA_ARG_')) delete env[key];
-      if(process.platform==='linux')assertNoTargetSwap(await readSwap());
       signal.throwIfAborted();
       const gpu2=opts.gpu2??'auto';
       const key=createHash('sha256').update(JSON.stringify([llamaBinaryIdentity(llamaBin),model.file,model.files.map(f=>f.identity),ctx,port,gpu2,Object.entries(env).sort(([a],[b])=>a.localeCompare(b))])).digest('hex');
@@ -722,7 +728,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     Object.assign(operation.info, { modelPath: config.modelPath, backend: config.backend });
     const reusePort = child && activeConfig?.port === config.port;
     if (!reusePort) config.port = await checkPort(config.port);
-    signal.throwIfAborted();
+    await guardSwap(signal);
     assertInputs?.();
     if (child) {
       operation.info.phase = 'releasing';
@@ -734,7 +740,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     const { port, ctx, modelPath } = config;
     args[args.indexOf('--port') + 1] = String(port);
     baseline = await vramBaseline();
-    signal.throwIfAborted();
+    await guardSwap(signal);
     assertInputs?.();
     lastError = '';
     activeConfig = config;

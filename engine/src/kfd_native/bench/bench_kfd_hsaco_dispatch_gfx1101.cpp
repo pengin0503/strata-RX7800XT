@@ -205,8 +205,7 @@ int main(int argc, char** argv) {
     ib.finalize();
 
     // 4. First dispatch + bit-exact CPU reference verification
-    cq_ring.submit_ib_step(ib, fence_va, 1u, /*send_irq=*/false);
-    if (!strata::kfd::spin_wait_gtt_seq(&slot->seq_verify_done, 1u, 20'000'000u)) {
+    if (!cq_ring.submit_ib_step(ib, fence_va, 1u, /*send_irq=*/false)||!strata::kfd::spin_wait_gtt_seq(&slot->seq_verify_done, 1u, 20'000'000u)) {
         std::cerr << "[FAIL] HSACO dispatch timeout (rptr=" << *cq_res->rptr
                   << " wptr=" << *cq_res->wptr << ")\n";
         drv.destroy_queue(*cq_res);
@@ -240,8 +239,7 @@ int main(int argc, char** argv) {
     us_samples.reserve(kIters);
     for (uint32_t seq = 2; seq <= 1 + kWarmup + kIters; ++seq) {
         auto t0 = std::chrono::steady_clock::now();
-        cq_ring.submit_ib_step(ib, fence_va, seq, /*send_irq=*/false);
-        if (!strata::kfd::spin_wait_gtt_seq(&slot->seq_verify_done, seq, 20'000'000u)) {
+        if (!cq_ring.submit_ib_step(ib, fence_va, seq, /*send_irq=*/false)||!strata::kfd::spin_wait_gtt_seq(&slot->seq_verify_done, seq, 20'000'000u)) {
             std::cerr << "[FAIL] Timeout during timed loop at seq=" << seq << "\n";
             drv.destroy_queue(*cq_res);
             return 1;
@@ -312,8 +310,7 @@ int main(int argc, char** argv) {
     ib4.finalize();
 
     const uint32_t seq_base = 2u + kWarmup + kIters;
-    cq_ring.submit_ib_step(ib4, fence_va, seq_base, /*send_irq=*/false);
-    if (!strata::kfd::spin_wait_gtt_seq(&slot->seq_verify_done, seq_base, 20'000'000u)) {
+    if (!cq_ring.submit_ib_step(ib4, fence_va, seq_base, /*send_irq=*/false)||!strata::kfd::spin_wait_gtt_seq(&slot->seq_verify_done, seq_base, 20'000'000u)) {
         std::cerr << "[FAIL] 4-chain HSACO timeout\n";
         drv.destroy_queue(*cq_res);
         return 1;
@@ -338,8 +335,7 @@ int main(int argc, char** argv) {
     for (uint32_t i = 1; i <= kWarmup + kIters; ++i) {
         const uint32_t seq = seq_base + i;
         auto t0 = std::chrono::steady_clock::now();
-        cq_ring.submit_ib_step(ib4, fence_va, seq, /*send_irq=*/false);
-        if (!strata::kfd::spin_wait_gtt_seq(&slot->seq_verify_done, seq, 20'000'000u)) {
+        if (!cq_ring.submit_ib_step(ib4, fence_va, seq, /*send_irq=*/false)||!strata::kfd::spin_wait_gtt_seq(&slot->seq_verify_done, seq, 20'000'000u)) {
             std::cerr << "[FAIL] 4-chain timed timeout\n";
             drv.destroy_queue(*cq_res);
             return 1;

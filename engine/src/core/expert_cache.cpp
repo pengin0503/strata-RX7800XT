@@ -1,5 +1,6 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/device_error_exit.hpp"
 #include "strata/core/auto_cache.hpp"
 #include "strata/core/layer_knapsack_cache.hpp"
 #include "strata/core/expert_cache_refuse.hpp"
@@ -938,7 +939,8 @@ void ExpertCache::close() {
 #if defined(STRATA_USE_HIP)
     {
         std::string pipe_err;
-        (void) drain_pipelined_fills(pipe_err);
+        if (!drain_pipelined_fills(pipe_err) && !drain_pipelined_fills(pipe_err))
+            exit_device_error("ExpertCache::close: pending pipeline DMA", pipe_err.c_str());
     }
     if (blocking_staging_) (void) cudaFreeHost(blocking_staging_);
     blocking_staging_ = nullptr;
@@ -1164,6 +1166,11 @@ bool validate_slot_fill(uint8_t* dst, size_t cap, int32_t slot, int64_t slots,
     out_n = bytes > 0 ? (size_t) bytes : cap;
     return true;
 }
+void retire_failed_cache_copy(cudaStream_t stream) {
+    (void) cudaGetLastError();
+    const auto fence = cudaStreamSynchronize(stream);
+    if (fence != cudaSuccess) exit_device_error("ExpertCache: failed async fill", cudaGetErrorString(fence));
+}
 }  // namespace
 
 bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes) {
@@ -1180,6 +1187,7 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
         e = cudaMemsetAsync(dst + n, 0, std::min<size_t>(512, cap - n), (cudaStream_t) stream);
     }
     if (e != cudaSuccess) {
+        retire_failed_cache_copy((cudaStream_t) stream);
         err = std::string("ExpertCache::fill_slot: ") + cudaGetErrorString(e);
         return false;
     }
@@ -1229,222 +1237,7 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
     return true;
 }
 
-bool ExpertCache::fill_slot_pipelined(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
-#if !defined(STRATA_USE_HIP)
-    return fill_slot_blocking(slot, host_blob, err, bytes);
-#else
-    if (sealed_) sealed_write("fill_slot_pipelined", slot);
-    uint8_t* dst = nullptr;
-    size_t cap = 0;
-    (void) resolve_slot(base_, live_slots_, blob_, off_, slot, dst, cap);
-    size_t n = 0;
-    if (!validate_slot_fill(dst, cap, slot, slots_, host_blob, bytes, "fill_slot_pipelined", n, err)) return false;
-    if (n == 0) return true;
-
-    const size_t want_bytes = ((std::max<size_t>(cap, n) + 63u) & ~size_t{63u});
-    if (!pipe_stream_) {
-        cudaStream_t st = nullptr;
-        cudaError_t e = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
-        if (e != cudaSuccess) {
-            err = std::string("ExpertCache::fill_slot_pipelined: stream create: ") + cudaGetErrorString(e);
-            return false;
-        }
-        pipe_stream_ = st;
-        for (int k = 0; k < kPipeRing; ++k) {
-            cudaEvent_t ev = nullptr;
-            e = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
-            if (e != cudaSuccess) {
-                std::string derr;
-                (void) drain_pipelined_fills(derr);
-                err = std::string("ExpertCache::fill_slot_pipelined: event create: ") + cudaGetErrorString(e);
-                return false;
-            }
-            pipe_ev_[k] = ev;
-            pipe_armed_[k] = false;
-        }
-        pipe_idx_ = 0;
-    }
-    if (want_bytes > pipe_buf_bytes_) {
-        cudaStream_t st = static_cast<cudaStream_t>(pipe_stream_);
-        cudaError_t e = cudaStreamSynchronize(st);
-        if (e != cudaSuccess) {
-            err = std::string("ExpertCache::fill_slot_pipelined: sync before grow: ") + cudaGetErrorString(e);
-            return false;
-        }
-        for (int k = 0; k < kPipeRing; ++k) {
-            if (pipe_buf_[k]) { (void) cudaFreeHost(pipe_buf_[k]); pipe_buf_[k] = nullptr; }
-            pipe_armed_[k] = false;
-            void* p = nullptr;
-            e = cudaHostAlloc(&p, want_bytes, cudaHostAllocDefault);
-            if (e != cudaSuccess) {
-                std::string derr;
-                (void) drain_pipelined_fills(derr);
-                err = std::string("ExpertCache::fill_slot_pipelined: cudaHostAlloc: ") + cudaGetErrorString(e);
-                return false;
-            }
-            pipe_buf_[k] = static_cast<uint8_t*>(p);
-        }
-        pipe_buf_bytes_ = want_bytes;
-    }
-
-    const int b = pipe_idx_ & (kPipeRing - 1);
-    cudaStream_t st = static_cast<cudaStream_t>(pipe_stream_);
-    if (pipe_armed_[b]) {
-        const cudaError_t we = cudaEventSynchronize(static_cast<cudaEvent_t>(pipe_ev_[b]));
-        if (we != cudaSuccess) {
-            err = std::string("ExpertCache::fill_slot_pipelined: event sync: ") + cudaGetErrorString(we);
-            return false;
-        }
-        pipe_armed_[b] = false;
-    }
-    std::memcpy(pipe_buf_[b], host_blob, n);
-    cudaError_t e = cudaMemcpyAsync(dst, pipe_buf_[b], n, cudaMemcpyHostToDevice, st);
-    if (e == cudaSuccess && n < cap) {
-        e = cudaMemsetAsync(dst + n, 0, std::min<size_t>(512, cap - n), st);
-    }
-    if (e == cudaSuccess) {
-        e = cudaEventRecord(static_cast<cudaEvent_t>(pipe_ev_[b]), st);
-    }
-    if (e != cudaSuccess) {
-        std::string derr;
-        (void) drain_pipelined_fills(derr);
-        err = std::string("ExpertCache::fill_slot_pipelined: ") + cudaGetErrorString(e);
-        return false;
-    }
-    pipe_armed_[b] = true;
-    ++pipe_idx_;
-    ++fills_;
-    return true;
-#endif
-}
-
-bool ExpertCache::fill_slot_pipelined_parts(int32_t slot, const BlobPart* parts, int n, std::string& err) {
-#if !defined(STRATA_USE_HIP)
-    return fill_slot_queued_parts(slot, parts, n, err);
-#else
-    if (sealed_) sealed_write("fill_slot_pipelined_parts", slot);
-    uint8_t* dst = nullptr;
-    size_t cap = 0;
-    if (!resolve_slot(base_, live_slots_, blob_, off_, slot, dst, cap) || parts == nullptr || n <= 0) {
-        err = "ExpertCache::fill_slot_pipelined_parts: slot outside the arena or no pieces";
-        return false;
-    }
-    size_t total = 0;
-    for (int i = 0; i < n; ++i) {
-        if (parts[i].p == nullptr || parts[i].n == 0 || parts[i].at > cap || parts[i].n > cap - parts[i].at) {
-            err = "ExpertCache::fill_slot_pipelined_parts: piece outside slot";
-            return false;
-        }
-        total = std::max<size_t>(total, parts[i].at + parts[i].n);
-    }
-    if (total == 0) return true;
-
-    const size_t want_bytes = ((std::max<size_t>(cap, total) + 63u) & ~size_t{63u});
-    if (!pipe_stream_) {
-        cudaStream_t st = nullptr;
-        cudaError_t e = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
-        if (e != cudaSuccess) {
-            err = std::string("ExpertCache::fill_slot_pipelined_parts: stream create: ") + cudaGetErrorString(e);
-            return false;
-        }
-        pipe_stream_ = st;
-        for (int k = 0; k < kPipeRing; ++k) {
-            cudaEvent_t ev = nullptr;
-            e = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
-            if (e != cudaSuccess) {
-                std::string derr;
-                (void) drain_pipelined_fills(derr);
-                err = std::string("ExpertCache::fill_slot_pipelined_parts: event create: ") + cudaGetErrorString(e);
-                return false;
-            }
-            pipe_ev_[k] = ev;
-            pipe_armed_[k] = false;
-        }
-        pipe_idx_ = 0;
-    }
-    if (want_bytes > pipe_buf_bytes_) {
-        cudaStream_t st = static_cast<cudaStream_t>(pipe_stream_);
-        cudaError_t e = cudaStreamSynchronize(st);
-        if (e != cudaSuccess) {
-            err = std::string("ExpertCache::fill_slot_pipelined_parts: sync before grow: ") + cudaGetErrorString(e);
-            return false;
-        }
-        for (int k = 0; k < kPipeRing; ++k) {
-            if (pipe_buf_[k]) { (void) cudaFreeHost(pipe_buf_[k]); pipe_buf_[k] = nullptr; }
-            pipe_armed_[k] = false;
-            void* p = nullptr;
-            e = cudaHostAlloc(&p, want_bytes, cudaHostAllocDefault);
-            if (e != cudaSuccess) {
-                std::string derr;
-                (void) drain_pipelined_fills(derr);
-                err = std::string("ExpertCache::fill_slot_pipelined_parts: cudaHostAlloc: ") + cudaGetErrorString(e);
-                return false;
-            }
-            pipe_buf_[k] = static_cast<uint8_t*>(p);
-        }
-        pipe_buf_bytes_ = want_bytes;
-    }
-
-    const int b = pipe_idx_ & (kPipeRing - 1);
-    cudaStream_t st = static_cast<cudaStream_t>(pipe_stream_);
-    if (pipe_armed_[b]) {
-        const cudaError_t we = cudaEventSynchronize(static_cast<cudaEvent_t>(pipe_ev_[b]));
-        if (we != cudaSuccess) {
-            err = std::string("ExpertCache::fill_slot_pipelined_parts: event sync: ") + cudaGetErrorString(we);
-            return false;
-        }
-        pipe_armed_[b] = false;
-    }
-    for (int i = 0; i < n; ++i) {
-        std::memcpy(pipe_buf_[b] + parts[i].at, parts[i].p, parts[i].n);
-    }
-    cudaError_t e = cudaMemcpyAsync(dst, pipe_buf_[b], total, cudaMemcpyHostToDevice, st);
-    if (e == cudaSuccess && total < cap) {
-        e = cudaMemsetAsync(dst + total, 0, std::min<size_t>(512, cap - total), st);
-    }
-    if (e == cudaSuccess) {
-        e = cudaEventRecord(static_cast<cudaEvent_t>(pipe_ev_[b]), st);
-    }
-    if (e != cudaSuccess) {
-        std::string derr;
-        (void) drain_pipelined_fills(derr);
-        err = std::string("ExpertCache::fill_slot_pipelined_parts: ") + cudaGetErrorString(e);
-        return false;
-    }
-    pipe_armed_[b] = true;
-    ++pipe_idx_;
-    ++fills_;
-    return true;
-#endif
-}
-
-bool ExpertCache::drain_pipelined_fills(std::string& err) {
-#if !defined(STRATA_USE_HIP)
-    (void) err;
-    return true;
-#else
-    bool ok = true;
-    if (pipe_stream_) {
-        const cudaError_t e = cudaStreamSynchronize(static_cast<cudaStream_t>(pipe_stream_));
-        if (e != cudaSuccess) {
-            err = std::string("ExpertCache::drain_pipelined_fills: ") + cudaGetErrorString(e);
-            ok = false;
-        }
-    }
-    for (int k = 0; k < kPipeRing; ++k) {
-        if (pipe_ev_[k]) { (void) cudaEventDestroy(static_cast<cudaEvent_t>(pipe_ev_[k])); pipe_ev_[k] = nullptr; }
-        if (pipe_buf_[k]) { (void) cudaFreeHost(pipe_buf_[k]); pipe_buf_[k] = nullptr; }
-        pipe_armed_[k] = false;
-    }
-    if (pipe_stream_) {
-        (void) cudaStreamDestroy(static_cast<cudaStream_t>(pipe_stream_));
-        pipe_stream_ = nullptr;
-    }
-    pipe_buf_bytes_ = 0;
-    pipe_idx_ = 0;
-    return ok;
-#endif
-}
+#include "expert_pipelined_fill.inl"
 
 namespace {
 
@@ -1453,6 +1246,23 @@ namespace {
 
 bool drain_universal_h2d_if_active(std::string& err) {
     return universal_h2d_pool().sync_and_handoff(err, nullptr, true);
+}
+
+// A caller that receives false will not register a source-lifetime event.
+// If direct DMA could not be retired, continuing would allow the source to
+// be overwritten even though the process-wide staging ring is poisoned.
+bool submit_universal_h2d(uint8_t* dst, const BlobPart* parts, int n, size_t end,
+                          size_t cap, bool& staged, std::string& err) {
+    auto& ring = universal_h2d_pool();
+    bool ok = false;
+    try { ok = ring.try_submit(dst, parts, n, end, cap, staged, err); }
+    catch (...) {
+        if (ring.poisoned()) exit_device_error("ExpertCache: borrowed H2D", "completion unproven");
+        throw;
+    }
+    if (!ok && ring.poisoned())
+        exit_device_error("ExpertCache: borrowed H2D", err.c_str());
+    return ok;
 }
 
 }  // namespace
@@ -1468,7 +1278,7 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
     const size_t tail_len = (n < cap) ? std::min<size_t>(512, cap - n) : 0;
     const BlobPart part{host_blob, n, 0};
     bool staged = false;
-    if (!universal_h2d_pool().try_submit(dst, &part, 1, n, cap, staged, err)) return false;
+    if (!submit_universal_h2d(dst, &part, 1, n, cap, staged, err)) return false;
     if (staged) {
         ++fills_;
         return true;
@@ -1478,6 +1288,7 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
         e = cudaMemsetAsync(dst + n, 0, tail_len, (cudaStream_t) 0);
     }
     if (e != cudaSuccess) {
+        retire_failed_cache_copy((cudaStream_t) 0);
         err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
         return false;
     }
@@ -1515,7 +1326,7 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
     if (total == 0) return true;
     const size_t tail_len = (max_end < (uint64_t) cap) ? std::min<size_t>(512, cap - (size_t) max_end) : 0;
     bool staged = false;
-    if (!universal_h2d_pool().try_submit(dst, parts, n, (size_t) max_end, cap, staged, err)) return false;
+    if (!submit_universal_h2d(dst, parts, n, (size_t) max_end, cap, staged, err)) return false;
     if (!staged) {
         for (int i = 0; i < n; ) {
             if (parts[i].n == 0) { ++i; continue; }
@@ -1535,6 +1346,7 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
             const cudaError_t e = cudaMemcpyAsync(dst + dst_at, src_p, (size_t) run_n, cudaMemcpyHostToDevice,
                                                   (cudaStream_t) 0);
             if (e != cudaSuccess) {
+                retire_failed_cache_copy((cudaStream_t) 0);
                 err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
                 return false;
             }
@@ -1543,6 +1355,7 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
         if (tail_len > 0) {
             const cudaError_t e = cudaMemsetAsync(dst + max_end, 0, tail_len, (cudaStream_t) 0);
             if (e != cudaSuccess) {
+                retire_failed_cache_copy((cudaStream_t) 0);
                 err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
                 return false;
             }

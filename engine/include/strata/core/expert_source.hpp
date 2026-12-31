@@ -286,12 +286,13 @@ public:
     /// a pending expert still works: it waits for that blob.  Default: the synchronous `prefetch`, nothing pending.
     virtual int64_t prefetch_begin(int64_t layer, const int64_t* experts, int64_t n, uint8_t* pending) {
         prefetch(layer, experts, n);
-        for (int64_t i = 0; i < n; ++i) pending[i] = 0;
+        if(pending)for (int64_t i = 0; i < n; ++i) pending[i] = 0;
         return 0;
     }
     virtual int64_t wait_landed(int64_t layer, const int64_t* experts, int64_t n, uint8_t* state) {
         (void) layer; (void) experts;
         int64_t got = 0;
+        if(!state)return 0;
         for (int64_t i = 0; i < n; ++i)
             if (state[i] == 1) { state[i] = 2; ++got; }
         return got;

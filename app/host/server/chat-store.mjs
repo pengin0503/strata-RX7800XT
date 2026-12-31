@@ -15,7 +15,7 @@
  * - Owner-only: the folder is created private (POSIX 0700 and files 0600; on Windows the folder gets a protected ACL that its files
  *   inherit), the same level as the rest of the profile.
  */
-import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, lstatSync, unlinkSync } from 'node:fs';
 import { open, readFile, rename, unlink, mkdir, copyFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { sameInterruptedSnapshot } from './interrupted-snapshot.mjs';
@@ -24,6 +24,8 @@ export const CHAT_FORMAT = 1;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d|index|import|conflicts)(\.|$)/i;
 const KEEP_CONFLICTS = 5;
+let tempSequence=0;
+const activeTemps=new Set();
 
 export class ChatStoreError extends Error {
   constructor(message, status, code) { super(message); this.status = status; this.code = code; }
@@ -32,7 +34,7 @@ export class ChatStoreError extends Error {
 /** The disk operations, replaceable in tests to make a disk full, a permission failure or a crash in the middle of a write. */
 export const realIo = {
   async writeFile(path, text, { sync = true } = {}) {
-    const handle = await open(path, 'w', 0o600);
+    const handle = await open(path, 'wx', 0o600);
     try { await handle.writeFile(text, 'utf8'); if (sync !== false) await handle.sync(); } finally { await handle.close(); }
   },
   rename, unlink, copyFile, readFile, readdir, mkdir,
@@ -58,7 +60,6 @@ export function createChatStore(opts = {}) {
   const conflictsDir = join(root, 'conflicts');
   try { mkdirSync(root, { recursive: true, mode: 0o700 }); } catch (e) { throw storeFailure(e); }
   try { privateDir(root); } catch { /* the folder is inside the profile; the tighter ACL is best effort */ }
-  let tmpCount = 0;
   let index = new Map();   // id -> entry
   let indexDirty = false;
   const damaged = new Set();
@@ -67,46 +68,54 @@ export function createChatStore(opts = {}) {
 
   const fileOf = id => join(root, `${id}.json`);
   const bytesOf = text => Buffer.byteLength(text, 'utf8');
-  const entryOf = (id, rev, session, bytes) => ({ id, rev, createdAt: session?.createdAt ?? null, updatedAt: session?.updatedAt ?? null, bytes, title: typeof session?.title === 'string' ? session.title.slice(0, 200) : '' });
+  const stamp = id => {
+    const st=lstatSync(fileOf(id),{bigint:true});
+    if(!st.isFile())throw new Error('Not a regular chat file.');
+    return [st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].map(String).join(':');
+  };
+  const textOrNull=v=>typeof v==='string'?v:null;
+  const entryOf = (id, rev, session, bytes, identity) => ({ id, rev, createdAt: textOrNull(session?.createdAt), updatedAt: textOrNull(session?.updatedAt), bytes, title: typeof session?.title === 'string' ? session.title.slice(0, 200) : '', identity });
 
   // A chain, so saves of one host never overlap: the file, the index and the conflicts folder change one save at a time.
   let chain = Promise.resolve();
   const queue = work => { const run = chain.then(work, work); chain = run.catch(() => {}); return run; };
 
   function loadSync() {
-    // Temporary files from a write that never finished.
+    // Temporary files from a write that never finished. Another host can
+    // open the same profile during a save, so leave a live writer alone.
+    const alive=pid=>{try{process.kill(pid,0);return true;}catch(err){return err?.code!=='ESRCH';}};
     let names = [];
     try { names = readdirSync(root); } catch { /* empty */ }
-    for (const name of names) if (/\.tmp-\d+-\d+$/.test(name)) { try { unlinkSync(join(root, name)); } catch { /* left */ } }
+    for (const name of names) { const m=name.match(/\.tmp-(\d+)-\d+$/);if(m){const file=join(root,name),pid=Number(m[1]);if(pid===process.pid?!activeTemps.has(file):!alive(pid))try{unlinkSync(file);}catch{/* left */}} }
     const files = names.filter(n => n.endsWith('.json') && n !== 'index.json' && !/\.tmp-/.test(n)).map(n => n.slice(0, -5)).filter(validChatId);
     const map = new Map();
     // A chat rename can succeed before its index write fails or the host exits. Even a valid index can be behind for an existing id:
     // recover from the chat envelope so the next save cannot reuse a revision or miss an older window's conflict. Such a chat file is
     // never older than the index (the index is written after the chat), so an index entry is still used for a file that is older than
     // the index and has the size the index recorded: a start reads only the chats saved since (#5359 review: no full read of a large history).
-    let saved = null, indexMs = -1;
+    let saved = null;
     try {
       const path = join(root, 'index.json');
       const parsed = JSON.parse(readFileSync(path, 'utf8'));
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.v === CHAT_FORMAT && Array.isArray(parsed.chats)) {
         saved = new Map(parsed.chats.filter(e => e && typeof e === 'object' && !Array.isArray(e) && validChatId(e.id) && Number.isInteger(e.rev) && e.rev >= 1 && Number.isFinite(e.bytes) && e.bytes >= 0).map(e => [e.id, e]));
-        indexMs = statSync(path).mtimeMs;
+
       }
     } catch { /* every chat is read below */ }
     for (const id of files) {
       const known = saved?.get(id);
-      if (known) {
-        try { const st = statSync(fileOf(id)); if (st.mtimeMs < indexMs && st.size === known.bytes) { map.set(id, known); continue; } } catch { /* read below */ }
-      }
       try {
+        const identity=stamp(id);
+        if(known?.identity===identity){map.set(id,{...known,createdAt:textOrNull(known.createdAt),updatedAt:textOrNull(known.updatedAt),title:typeof known.title==='string'?known.title.slice(0,200):''});continue;}
         const raw = readFileSync(fileOf(id), 'utf8');
+        if(stamp(id)!==identity)throw new Error('Chat changed during index read.');
         const parsed = JSON.parse(raw);
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not a chat file');
         // A chat saved by a newer Strata (a higher format) is not damaged: it is kept apart, never offered for deletion, never overwritten.
         if (Number.isInteger(parsed.v) && parsed.v > CHAT_FORMAT) { newer.add(id); continue; }
         if (parsed.v !== CHAT_FORMAT || !parsed.session || typeof parsed.session !== 'object' || Array.isArray(parsed.session) || parsed.session.id !== id) throw new Error('not a chat file');
         const rev = Number.isInteger(parsed.rev) && parsed.rev >= 1 ? parsed.rev : 1;
-        map.set(id, entryOf(id, rev, parsed.session, bytesOf(raw)));
+        map.set(id, entryOf(id, rev, parsed.session, bytesOf(raw),identity));
       } catch { damaged.add(id); }
     }
     index = map;
@@ -114,7 +123,8 @@ export function createChatStore(opts = {}) {
   loadSync();
 
   async function writeAtomic(path, text, { sync = true } = {}) {
-    const temp = `${path}.tmp-${process.pid}-${++tmpCount}`;
+    const temp = `${path}.tmp-${process.pid}-${++tempSequence}`;
+    activeTemps.add(temp);
     try {
       await io.writeFile(temp, text, { sync });
       for (let attempt = 0; ; attempt++) {
@@ -122,9 +132,9 @@ export function createChatStore(opts = {}) {
         catch (e) { if (attempt >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) throw e; await new Promise(r => { const t = setTimeout(r, 40 * (attempt + 1)); t.unref?.(); }); }   // an antivirus scan holds the file for a moment on Windows
       }
     } catch (e) {
-      try { await io.unlink(temp); } catch { /* nothing to remove */ }
+      if(e?.code!=='EEXIST')try { await io.unlink(temp); } catch { /* nothing to remove */ }
       throw e;
-    }
+    } finally {activeTemps.delete(temp);}
   }
 
   async function writeIndex() {
@@ -152,11 +162,12 @@ export function createChatStore(opts = {}) {
     root,
     /** The chats, newest first. */
     list() {
-      const chats = [...index.values()].sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')) || a.id.localeCompare(b.id));
+      const chats = [...index.values()].sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')) || a.id.localeCompare(b.id)).map(({identity,...entry})=>entry);
       return { v: CHAT_FORMAT, chats, damaged: [...damaged], newer: [...newer] };
     },
     has: id => index.has(id),
     rev: id => index.get(id)?.rev ?? 0,
+    identity: id => index.get(id)?.identity ?? null,
     /** The stored file text of a chat ({"v","rev","savedAt","session"}), or null. */
     async read(id) {
       if (!validChatId(id) || !index.has(id)) return null;
@@ -167,7 +178,7 @@ export function createChatStore(opts = {}) {
      * Save one chat. `sessionText` is the chat's JSON as the page wrote it. Resolves { id, rev, bytes, conflict }.
      * Rejects with a ChatStoreError (status 400 for a chat that is not a chat, 507 disk full, 403 refused, 500 other): nothing was changed.
      */
-    save(id, sessionText, { baseRev = null, durable = true } = {}) {
+    save(id, sessionText, { baseRev = null, durable = true, onlyIfAbsent=false,returnIndexText=false } = {}) {
       if (!validChatId(id)) return Promise.reject(new ChatStoreError('That is not a chat id.', 400, 'bad-id'));
       if (newer.has(id)) return Promise.reject(new ChatStoreError(NEWER_TEXT, 409, 'newer-format'));
       if (typeof sessionText !== 'string') return Promise.reject(new ChatStoreError('The chat must be JSON.', 400, 'bad-json'));
@@ -177,6 +188,7 @@ export function createChatStore(opts = {}) {
       const body = sessionText.trim();
       return queue(async () => {
         const current = index.get(id);
+        if(onlyIfAbsent&&current)return {id,skipped:true};
         const rev = (current?.rev ?? 0) + 1;
         let conflict = false;
         if (current && baseRev !== null && Number(baseRev) !== current.rev) {
@@ -197,12 +209,15 @@ export function createChatStore(opts = {}) {
         const sync = durable !== false;
         try { await writeAtomic(fileOf(id), text, { sync }); } catch (e) { throw storeFailure(e); }
         const bytes = bytesOf(text);
-        index.set(id, entryOf(id, rev, session, bytes));
+        let identity;try{identity=stamp(id);}catch{}
+        index.set(id, entryOf(id, rev, session, bytes,identity));
         damaged.delete(id);
         // Periodic streaming checkpoints skip fsync and defer index.json rewrites when the chat is already indexed (#7435).
         if (!sync && current) indexDirty = true;
         else await writeIndex();
-        return { id, rev, bytes, conflict };
+        const result={ id, rev, bytes, conflict };
+        if(returnIndexText)Object.defineProperty(result,'indexText',{value:text,enumerable:false});
+        return result;
       });
     },
     /** Delete a chat (the person deleted it). A chat that is not there is already gone. */
@@ -225,8 +240,8 @@ export function createChatStore(opts = {}) {
         const had = index.delete(id);
         // A chat the start-up read could not parse is in `damaged`, never in `index`: its file is now gone,
         // so the list must forget it too, or the page keeps showing an id with nothing behind it (#5421).
-        damaged.delete(id);
-        await writeIndex();
+        const hadDamaged=damaged.delete(id);
+        if(had||hadDamaged||indexDirty)await writeIndex();
         return { id, removed: had };
       });
     },
@@ -237,7 +252,7 @@ export function createChatStore(opts = {}) {
         const id = session?.id;
         if (!validChatId(id)) { failed.push({ id: String(id ?? ''), error: 'not a chat id' }); continue; }
         if (index.has(id)) { skipped.push(id); continue; }
-        try { await this.save(id, JSON.stringify(session)); imported.push(id); }
+        try { const result=await this.save(id, JSON.stringify(session),{onlyIfAbsent:true}); (result.skipped?skipped:imported).push(id); }
         catch (e) { failed.push({ id, error: e.message, code: e.code }); if (e.code === 'disk-full') break; }
       }
       return { imported, skipped, failed };

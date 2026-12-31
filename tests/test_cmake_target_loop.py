@@ -15,6 +15,45 @@ class Incremental(unittest.TestCase):
             'add_custom_target(one COMMAND ${CMAKE_COMMAND} -E touch "${CMAKE_BINARY_DIR}/one")\n'
             'add_custom_target(two COMMAND ${CMAKE_COMMAND} -E touch "${CMAKE_BINARY_DIR}/two")\n')
         return src
+    def test_relative_launcher_with_args_is_resolved(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);src=self.make(root);build=root/"build"
+            wrapper=root/"local-launcher";wrapper.write_text("#!/bin/sh\nexec \"$@\"\n");wrapper.chmod(0o755)
+            opts=["FEATURE=ON","CMAKE_CXX_COMPILER_LAUNCHER:STRING=local-launcher;--arg"]
+            with patch.dict(os.environ,{"PATH":str(root)+":"+os.environ["PATH"]}):
+                c.run(src,build,opts,["one"],1)
+                self.assertEqual(c.run(src,build,opts,["one"],1)["configure_runs"],0)
+                wrapper.write_text("#!/bin/sh\n# revised\nexec \"$@\"\n")
+                with self.assertRaisesRegex(ValueError,"toolchain"):
+                    c.run(src,build,opts,["one"],1)
+
+    def test_build_program_revision_forces_configure_not_fake_warm_build(self):
+        import os, subprocess
+        if not shutil.which("make"):self.skipTest("requires Make")
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);src=self.make(root);build=root/"build"
+            ninja=shutil.which("make")
+            wrapper=root/"ninja-wrapper"
+            wrapper.write_text(f"#!/bin/sh\nexec {ninja} \"$@\"\n");wrapper.chmod(0o755)
+            subprocess.run(["cmake","-G","Unix Makefiles","-S",str(src),"-B",str(build),f"-DCMAKE_MAKE_PROGRAM={wrapper}"],
+                           capture_output=True,check=True)
+            c.run(src,build,["FEATURE=ON"],["one"],1)
+            wrapper.write_text(f"#!/bin/sh\n# new revision\nexec {ninja} \"$@\"\n")
+            self.assertEqual(c.run(src,build,["FEATURE=ON"],["one"],1)["configure_runs"],1)
+            self.assertEqual(c.run(src,build,["FEATURE=ON"],["one"],1)["configure_runs"],0)
+
+    def test_nonregular_cache_or_lock_fails_without_launching_cmake(self):
+        import os
+        for name in ("CMakeCache.txt",c.LOCK):
+            with self.subTest(name=name),tempfile.TemporaryDirectory() as d:
+                root=Path(d);src=self.make(root);build=root/"build";build.mkdir()
+                os.mkfifo(build/name)
+                with self.assertRaises((OSError,ValueError)):
+                    c.run(src,build,["FEATURE=ON"],["one"],1,
+                          launch=lambda *_a,**_k:self.fail("nonregular metadata must not launch"))
+
     def test_unchanged_cache_skips_configure_and_dedups_targets(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);src=self.make(root);build=root/"build"

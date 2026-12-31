@@ -84,8 +84,8 @@ struct ForesightSwap {
     void predict(ExpertSource* src, int64_t layer, int32_t expert);
     /// #2134: the adaptive tier moves this expert's bytes in the RAM copy (an exchange, its two halves or a rotation),
     /// so a copy issued from its old place may land holding another expert's bytes.  Its slot is dropped (never served;
-    /// refilled only once `depth` windows finished, like any slot a window may still read; a copy in flight finishes
-    /// first) and no copy of it is issued until `unhold`, when its bytes sit at their new place.  Any thread.
+    /// refilled only once `depth` windows finished, like any slot a window may still read; a queued copy is canceled,
+    /// a copy in flight finishes before hold returns) and no copy of it is issued until `unhold`, when its bytes sit at their new place.  Any thread.
     void hold(int64_t layer, int32_t expert);
     void unhold(int64_t layer, int32_t expert);
     std::string report() const;
@@ -96,6 +96,7 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<int64_t> queue_;              ///< slot indices whose copy the filler issues
+    bool antithrash_ = true;                 ///< immutable per-instance admission policy
     bool stop_ = false;
     std::thread filler_;
     void fill_loop();

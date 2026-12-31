@@ -40,6 +40,36 @@ void test_malformed_vocab_and_base64() {
   CHECK(t.encode("a")==std::vector<uint32_t>{1007});
   CHECK(t.decode(t.encode("a"))=="a");
 }
+void test_long_sparse_merge_and_special_spans_r11() {
+  TekkenTokenizer t; std::string err;
+  // Only "ab" is an initial pair; the longer rank chain consumes bytes
+  // to its left and right. Trimming may not assume that unmergeable
+  // adjacent original bytes are permanent BPE boundaries.
+  const auto json=R"({"vocab":[{"rank":256,"token_bytes":"YWI="},{"rank":257,"token_bytes":"YWJj"},{"rank":258,"token_bytes":"eGFiYw=="},{"rank":259,"token_bytes":"eHhhYmM="},{"rank":260,"token_bytes":"eHhhYmN4"}],"special_tokens":[{"rank":70,"token_str":"@abc"},{"rank":71,"token_str":"#x"}]})";
+  CHECK(t.load_from_json(json,&err));
+  const auto byte=t.encode("_",false,false,false)[0];
+  std::string long_text(32768,'_');
+  long_text.replace(16384,6,"xxabcx");
+  auto ids=t.encode(long_text,false,false,false);
+  CHECK(ids.size()==long_text.size()-5);
+  CHECK(ids[16384]==1260);
+  CHECK(std::all_of(ids.begin(),ids.begin()+16384,[&](uint32_t id){return id==byte;}));
+  CHECK(std::all_of(ids.begin()+16385,ids.end(),[&](uint32_t id){return id==byte;}));
+  CHECK(t.decode(ids)==long_text);
+  std::string controls=std::string(2000,'_')+"@abc#x"+std::string(2000,'_');
+  ids=t.encode(controls);
+  CHECK(ids.size()==4002 && ids[2000]==70 && ids[2001]==71);
+  CHECK(t.decode(ids)==controls);
+  CHECK(t.decode(t.encode(controls,false,false,false))==controls);
+  test_util::ScopedTempDir tmp("r11_tekken_file_cap");
+  const auto path=tmp.path()/"tekken.json";
+  {std::ofstream f(path,std::ios::binary);f<<json;}
+  CHECK(t.load_from_file(path.string(),&err));
+  std::error_code ec;
+  std::filesystem::resize_file(path,TekkenTokenizer::kMaxTokenizerJsonBytes+1,ec);
+  if(!ec) CHECK(!t.load_from_file(path.string(),&err));
+  CHECK(t.encode("xxabcx",false,false,false)==std::vector<uint32_t>{1260});
+}
 void test_fast_bpe_boundary_cases() {
   TekkenTokenizer tok;
   std::string err;
@@ -393,6 +423,7 @@ void test_v15_chat_template_formatting() {
 
 int main() {
   test_malformed_vocab_and_base64();
+  test_long_sparse_merge_and_special_spans_r11();
   test_fast_bpe_boundary_cases();
   test_dense_and_sparse_vocab_storage();
   test_synthetic_init_and_special_tokens();

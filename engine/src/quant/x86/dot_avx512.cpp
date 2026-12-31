@@ -96,13 +96,8 @@ alignas(16) static constexpr uint8_t kAbsIq4nl[16] = {127, 104, 83, 65, 49, 35, 
         return;                                                                     \
     }
 
-#define STRATA_DOTX4_GUARD(BLK, ROW_T)                                                      \
-    if (out == nullptr) [[unlikely]] return;                                                \
-    if (n <= 0 || (n % (BLK)) != 0 || w_base == nullptr || vy == nullptr ||                 \
-        row_bytes > (SIZE_MAX / 3u)) [[unlikely]] {                                         \
-        out[0] = out[1] = out[2] = out[3] = 0.0f;                                           \
-        return;                                                                             \
-    }                                                                                       \
+#define STRATA_DOTX4_GUARD(BLK, ROW_T) \
+    if (!::strata::quant::detail::dot_x4_args_valid(n, (BLK), sizeof(ROW_T), out, w_base, row_bytes, vy)) return; \
     const int nb = n / (BLK);                                                               \
     if (nb <= 0) [[unlikely]] {                                                             \
         out[0] = out[1] = out[2] = out[3] = 0.0f;                                           \

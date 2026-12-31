@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -49,7 +50,10 @@ public:
 #if defined(__unix__) || defined(__APPLE__)
         int fd = -1;
         do {
-            fd = ::open(path.c_str(), O_RDONLY
+            // fstat rejects non-regular files below. Nonblocking open
+            // prevents a FIFO supplied in place of an HSACO from hanging
+            // before that check; regular mappings are unaffected.
+            fd = ::open(path.c_str(), O_RDONLY|O_NONBLOCK
 #ifdef O_CLOEXEC
                         | O_CLOEXEC
 #endif
@@ -236,6 +240,12 @@ struct LoadedHsaco {
     uint64_t min_vaddr{0};
     mutable std::vector<std::pair<std::string, uint64_t>> objects{};
     std::vector<Elf64_Phdr> segments{};
+    [[nodiscard]] bool matches_file_span(uint64_t address,uint64_t bytes,uint64_t file_offset) const noexcept {
+        for(const auto& ph:segments)
+            if(address>=ph.p_vaddr&&elf_range(address-ph.p_vaddr,bytes,ph.p_filesz)&&
+               ph.p_offset+(address-ph.p_vaddr)==file_offset)return true;
+        return false;
+    }
     [[nodiscard]] bool contains(uint64_t address,uint64_t bytes,bool file_backed=false,bool executable=false) const noexcept {
         for(const auto& ph:segments) {
             if(executable&&!(ph.p_flags&PF_X))continue;
@@ -289,6 +299,7 @@ Result<LoadedHsaco> load_hsaco_pt_load(std::span<const uint8_t> elf_bytes, GpuAl
         if (ph.p_filesz > ph.p_memsz || ph.p_vaddr > UINT64_MAX - ph.p_memsz) {
             return make_error(KfdErrc::ElfInvalid, 0, "PT_LOAD size/vaddr overflow");
         }
+        if(ph.p_memsz==0)continue; // no image bytes and no alignment contribution
         const uint64_t seg_end = static_cast<uint64_t>(ph.p_vaddr) + static_cast<uint64_t>(ph.p_memsz);
         loads.push_back(ph);
         min_vaddr = std::min(min_vaddr, static_cast<uint64_t>(ph.p_vaddr));
@@ -302,6 +313,10 @@ Result<LoadedHsaco> load_hsaco_pt_load(std::span<const uint8_t> elf_bytes, GpuAl
         return make_error(KfdErrc::ElfInvalid, 0, "No PT_LOAD segments in .hsaco");
     }
 
+    std::sort(loads.begin(),loads.end(),[](const auto& a,const auto& b){return a.p_vaddr<b.p_vaddr;});
+    for(size_t i=1;i<loads.size();++i)
+        if(loads[i].p_vaddr<loads[i-1].p_vaddr+loads[i-1].p_memsz)
+            return make_error(KfdErrc::ElfInvalid,0,"Overlapping PT_LOAD memory ranges");
     const uint64_t base_align = std::max<uint64_t>(max_align, abi::kGpuPageSize);
     min_vaddr = abi::align_down(min_vaddr, base_align);
     if(!exec_end||exec_end>UINT64_MAX-(kGfx11PrefetchAlign-1)-kGfx11CodeEndTailBytes)
@@ -489,6 +504,7 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
 
     // 2. Scan SHT_DYNSYM (preferred) or SHT_SYMTAB for *.kd symbols
     std::vector<ResolvedKernel> kernels;
+    std::unordered_set<std::string_view> descriptor_names;
     for (uint32_t target_type : {static_cast<uint32_t>(SHT_DYNSYM), static_cast<uint32_t>(SHT_SYMTAB)}) {
         if (!kernels.empty()) break;
         for (uint32_t i = 0; i < ehdr.e_shnum; ++i) {
@@ -506,11 +522,12 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
                 if (sizeof(Elf64_Sym) > elf_bytes.size() - s_off) continue;
                 Elf64_Sym sym{};
                 std::memcpy(&sym, elf_bytes.data() + s_off, sizeof(sym));
-                if (sym.st_name >= str_sh.sh_size) continue;
+                if(sym.st_name>=str_sh.sh_size)
+                    return make_error(KfdErrc::ElfInvalid,0,"Symbol name outside linked string table");
                 const size_t max_len = static_cast<size_t>(str_sh.sh_size - sym.st_name);
                 const char* raw_name = strtab + sym.st_name;
                 const void* nul = std::memchr(raw_name, '\0', max_len);
-                if (!nul) continue;
+                if(!nul)return make_error(KfdErrc::ElfInvalid,0,"Unterminated symbol name");
                 const std::string_view name(raw_name, static_cast<size_t>(static_cast<const char*>(nul) - raw_name));
                 if (name.size() < 3 || name.substr(name.size() - 3) != ".kd") {
                     if ((sym.st_info & 0xFu) == 1u /*STT_OBJECT*/ && img.contains(sym.st_value,std::max<uint64_t>(1,sym.st_size))) {
@@ -524,6 +541,17 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
                    !img.contains(sym.st_value,sizeof(AmdhsaKernelDescriptor),true)) {
                     return make_error(KfdErrc::ElfInvalid, 0, "Kernel descriptor below loaded image base");
                 }
+                Elf64_Shdr descriptor_section{};
+                if(!read_shdr(sym.st_shndx,descriptor_section)||
+                   descriptor_section.sh_type!=SHT_PROGBITS||!(descriptor_section.sh_flags&SHF_ALLOC)||
+                   sym.st_value<descriptor_section.sh_addr||
+                   !elf_range(sym.st_value-descriptor_section.sh_addr,sizeof(AmdhsaKernelDescriptor),descriptor_section.sh_size)||
+                   !elf_range(descriptor_section.sh_offset,descriptor_section.sh_size,elf_bytes.size())||
+                   !img.matches_file_span(sym.st_value,sizeof(AmdhsaKernelDescriptor),
+                       descriptor_section.sh_offset+(sym.st_value-descriptor_section.sh_addr)))
+                    return make_error(KfdErrc::ElfInvalid,0,"Kernel descriptor section and loaded file mapping differ");
+                if(!descriptor_names.insert(name).second)
+                    return make_error(KfdErrc::ElfInvalid,0,"Duplicate kernel descriptor symbol");
                 const uint64_t kd_off = sym.st_value - img.min_vaddr;
                 if (kd_off > img.alloc_size || sizeof(AmdhsaKernelDescriptor) > img.alloc_size - kd_off) {
                     return make_error(KfdErrc::ElfInvalid, 0, "Kernel descriptor out of loaded image bounds");

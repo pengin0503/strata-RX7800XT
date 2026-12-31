@@ -6,6 +6,8 @@
 #include <fstream>
 #include <iterator>
 #include <vector>
+#include <sys/wait.h>
+#include <signal.h>
 using namespace strata::kfd;
 using namespace strata::kfd::elf;
 namespace {
@@ -94,6 +96,16 @@ int main(int argc,char**argv) {
         p.p_filesz=0;p.p_memsz=4095;p.p_offset=0;put(f,phoff+sizeof(p),p);
         check_load_fail(f,"non-executable tail makes page rounding overflow");
     }
+    {
+        auto f=base;auto h=get<Elf64_Ehdr>(f,0);h.e_phnum=2;put(f,0,h);
+        auto p=get<Elf64_Phdr>(f,phoff);p.p_vaddr+=256;p.p_offset+=256;
+        p.p_filesz=p.p_memsz=128;put(f,phoff+sizeof(p),p);
+        check_load_fail(f,"overlapping PT_LOAD cannot overwrite an earlier segment");
+        p.p_filesz=p.p_memsz=0;p.p_vaddr=1ull<<62;p.p_offset=0;
+        put(f,phoff+sizeof(p),p);
+        MockImage empty_tail;auto r=empty_tail.load(f);
+        check(r&&r->alloc_size==loaded->alloc_size,"empty PT_LOAD does not inflate allocation");
+    }
     auto d=[&](auto tweak,const char* name){
         auto f=base;auto kd=get<AmdhsaKernelDescriptor>(f,payload);tweak(kd);put(f,payload,kd);check_resolve_fail(f,name);
     };
@@ -125,6 +137,44 @@ int main(int argc,char**argv) {
         check(bool(apply_rela_entry(*loaded,noop,0)),"NONE must not dereference target");
         const Elf64_Rela wrap{vaddr+128,ELF64_R_INFO(0,kR_AMDGPU_ABS64),INT64_MAX};
         check(bool(apply_rela_entry(*loaded,wrap,1)),"unsigned relocation modulo arithmetic");
+    }
+    {
+        auto f=base;auto sh=get<Elf64_Shdr>(f,shoff+128);
+        sh.sh_size=3*sizeof(Elf64_Sym);put(f,shoff+128,sh);
+        auto sym=get<Elf64_Sym>(f,symoff+24);
+        put(f,symoff+48,sym);
+        check_resolve_fail(f,"duplicate descriptor name");
+        sym.st_name=6;put(f,symoff+48,sym);
+        check_resolve_fail(f,"invalid symbol name offset not silently ignored");
+    }
+    {
+        auto f=base;auto sym=get<Elf64_Sym>(f,symoff+24);
+        sym.st_shndx=125;put(f,symoff+24,sym);
+        check_resolve_fail(f,"descriptor must refer to a real section");
+    }
+    section(1,[](auto& s){s.sh_offset+=128;},"descriptor section file mapping must match loaded segment");
+    {
+        // A FIFO opened O_RDONLY would wait forever before fstat. Bound the
+        // old behavior in a child, never leave a blocking test process.
+        char dir[]="/tmp/strata-hsaco-fifo-XXXXXX";
+        if(::mkdtemp(dir)) {
+            const std::string fifo=std::string(dir)+"/pipe";
+            if(::mkfifo(fifo.c_str(),0600)==0) {
+                const auto pid=::fork();
+                if(pid==0){MappedReadOnlyFile file;_exit(file.open(fifo)?1:0);}
+                else if(pid>0) {
+                    int status=0;bool completed=false;
+                    for(int i=0;i<100;++i){
+                        if(::waitpid(pid,&status,WNOHANG)==pid){completed=true;break;}
+                        ::usleep(1000);
+                    }
+                    if(!completed){::kill(pid,SIGKILL);::waitpid(pid,&status,0);}
+                    check(completed&&WIFEXITED(status)&&WEXITSTATUS(status)==0,"nonregular FIFO rejected without blocking");
+                }else check(false,"fork FIFO fixture");
+                ::unlink(fifo.c_str());
+            }else check(false,"create FIFO fixture");
+            ::rmdir(dir);
+        }else check(false,"create FIFO fixture directory");
     }
     for(int i=1;i<argc;++i){
         MappedReadOnlyFile file;

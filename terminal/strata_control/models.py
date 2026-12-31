@@ -20,6 +20,7 @@ import os
 import re
 import shlex
 import stat
+import struct
 import sys
 from collections import deque
 from functools import lru_cache
@@ -492,13 +493,16 @@ def _strata_header(path: Path) -> dict:
     """Validate the 8-byte STRATA v1.1 header of one local .strata model file."""
     real = real_model_file(path)
     try:
-        descriptor = os.open(real, os.O_RDONLY)
-        with os.fdopen(descriptor, "rb") as stream:
+        with gguf_preflight.open_regular(real) as stream:
             details = os.fstat(stream.fileno())
             if not stat.S_ISREG(details.st_mode) or details.st_size < 32:
                 raise ProfileError("STRATA file is not a nonempty regular file", 5)
             head = stream.read(len(STRATA_MAGIC))
-    except OSError:
+            if not gguf_preflight._source_current(stream,path,gguf_preflight.GGUFFile._stamp(details)):
+                raise ProfileError("STRATA file changed during header inspection",5)
+    except ProfileError:
+        raise
+    except (OSError,ValueError):
         raise ProfileError("STRATA file is unreadable", 5) from None
     if head != STRATA_MAGIC:
         raise ProfileError("file does not begin with a STRATA v1.1 header", 5)
@@ -606,10 +610,16 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
         visions = [c.name for c in model_dir.iterdir()
                    if c.is_file() and c.name.lower().endswith(".strata") and "vision" in c.name.lower()][:4]
     files: list[dict] = []
+    stamps={}
     for item in shards:
         try:
-            files.append(_strata_header(item))
-        except ProfileError as exc:
+            before=gguf_preflight.GGUFFile._stamp(item.stat())
+            info=_strata_header(item)
+            if gguf_preflight.GGUFFile._stamp(item.stat())!=before:
+                raise ProfileError("STRATA model changed during prefix inspection",5)
+            stamps[item]=before
+            files.append(info)
+        except (ProfileError,OSError) as exc:
             issues.append(f"{item.name}: {exc}")
     total_bytes = sum(f["bytes"] for f in files)
     family: str | None = None
@@ -617,6 +627,8 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
     if files and not issues and len(shards) == 1:
         try:
             identity = strata_manifest.inspect(shards[0])
+            if gguf_preflight.GGUFFile._stamp(shards[0].stat())!=stamps[shards[0]]:
+                raise ValueError("STRATA model changed during manifest inspection")
             family = identity["family"]
             if family is None:
                 family = "qwen"
@@ -932,7 +944,11 @@ def _list_gguf(folder: Path) -> tuple[list[Path], list[str], bool]:
                     is_file = entry.is_file()
                 except OSError:
                     is_file = False
-                if not is_file:
+                # Keep a primary-looking broken link in the inspection set
+                # so the planner can name the missing shards. It is never
+                # admitted as a file: real_model_file still requires regular
+                # contents before any read. Directory aliases stay folders.
+                if not is_file and not (is_primary_gguf(low) and entry.is_symlink() and not entry.is_dir()):
                     continue
                 if low.startswith("mmproj"):
                     readers.append(entry.name)
@@ -948,12 +964,13 @@ def _list_gguf(folder: Path) -> tuple[list[Path], list[str], bool]:
     return shards, readers, cut
 
 
-def _folders_with_models(root: Path) -> list[Path]:
+def _folders_with_models(root: Path, *, require_complete: bool = False) -> list[Path]:
     """The folders under `root` (a Strata data folder, a whole Hugging Face repository, a drive's model folder) that hold model files,
     breadth first, `TREE_DEPTH` levels deep. A folder with models is not searched further."""
     found: list[Path] = []
     seen: set[str] = set()
     queue = deque([(root, 0)])
+    truncated=False
     while queue and len(seen) < MAX_TREE_DIRS:
         folder, depth = queue.popleft()
         try:
@@ -964,25 +981,36 @@ def _folders_with_models(root: Path) -> list[Path]:
             continue
         seen.add(key)
         children = []
+        child_cut=False
+        # Bound actual queued directory entries, not merely the count of
+        # directories eventually visited. Avoid retaining arbitrarily many
+        # DirEntry objects while searching an enormous directory tree.
+        remaining=max(0,MAX_TREE_DIRS-len(seen)-len(queue))
         try:
             with os.scandir(folder) as scan:
                 for entry in scan:
                     low = entry.name.lower()
                     try:
-                        if ((is_primary_gguf(low) or low.endswith(".mix") or
+                        if ((is_primary_gguf(low) or low.endswith((".mix", ".mix1")) or
                              (low.endswith(".strata") and "vision" not in low and "engram" not in low))
-                                and entry.is_file()):
+                                and (entry.is_file() or (is_primary_gguf(low) and entry.is_symlink() and not entry.is_dir()))):
                             found.append(folder)
                             break
                         if depth < TREE_DEPTH and not low.startswith(".") and low not in SKIP_DIRS and entry.is_dir():
-                            children.append(entry)
+                            if len(children)<remaining:
+                                children.append(entry)
+                            else:
+                                child_cut=True
                     except OSError:
                         continue
                 else:
                     # Sort directories only. A large folder of weights need not be buffered or sorted.
                     queue.extend((Path(e.path), depth + 1) for e in sorted(children, key=lambda e: e.name.lower()))
+                    truncated |= child_cut
         except OSError:
             continue
+    if require_complete and (truncated or queue):
+        raise ProfileError("model directory inventory exceeded its search budget; choose a narrower folder or model file",5)
     return found
 
 
@@ -1036,7 +1064,7 @@ def own_path_problem(picked: str) -> tuple[str, str] | None:
     """(what is wrong, what to do) when the path a person gave for their own model files is not there or holds no model file, in plain
     words; None when there is something to look at. Said before anything is installed or downloaded, with the path the person typed."""
     path = Path(absolute(picked))
-    kind = "file" if path.name.lower().endswith((".gguf", ".strata", ".mix")) else "folder"
+    kind = "file" if path.name.lower().endswith((".gguf", ".strata", ".mix", ".mix1")) else "folder"
     try:
         if not path.exists():
             if path.is_symlink():
@@ -1045,11 +1073,13 @@ def own_path_problem(picked: str) -> tuple[str, str] | None:
             return (f"This {kind} does not exist: {path}.",
                     "Check the spelling, and that the drive or folder is connected (in Docker or a virtual machine it has to be shared with it). "
                     "Nothing was downloaded or changed.")
-        if path.is_dir() and not _folders_with_models(path):
+        if path.is_dir() and not _folders_with_models(path,require_complete=True):
             return (f"There are no .gguf or .strata model files in {path}, nor in the folders inside it.",
                     "Point it at the folder that holds the model's .gguf or .strata files (names like ...-00001-of-00002.gguf), or at one of the files. "
                     "Nothing was downloaded or changed.")
-    except OSError:
+    except (OSError,ProfileError):
+        # A truncated inventory is not an empty folder. The authoritative
+        # import planner will report the bounded-search problem.
         return None
     return None
 
@@ -1057,7 +1087,7 @@ def own_path_problem(picked: str) -> tuple[str, str] | None:
 def _list_mix(folder: Path) -> list[Path]:
     try:
         with os.scandir(folder) as scan:
-            return sorted((Path(e.path) for e in scan if e.name.lower().endswith(".mix") and e.is_file()),
+            return sorted((Path(e.path) for e in scan if e.name.lower().endswith((".mix", ".mix1")) and e.is_file()),
                           key=lambda p: p.name.lower())
     except OSError:
         return []
@@ -1065,6 +1095,28 @@ def _list_mix(folder: Path) -> list[Path]:
 
 def ple_tables(folder: Path) -> list[Path]:
     return sorted((p for p in folder.iterdir() if PLE_TABLE.fullmatch(p.name) and p.is_file()), key=lambda p: p.name.lower())
+
+
+def _mix_header(path: Path) -> int:
+    """Check only the physical MIX1 v1 prefix/extent, not a model graph."""
+    real=real_model_file(path)
+    try:
+        with gguf_preflight.open_regular(real) as stream:
+            info=os.fstat(stream.fileno())
+            stamp=gguf_preflight.GGUFFile._stamp(info)
+            head=stream.read(16)
+            if info.st_size<248 or len(head)!=16:
+                raise ProfileError("MIX1 file is shorter than its header",5)
+            magic,version,size=struct.unpack("<4sIQ",head)
+            if magic!=b"MIX1" or version!=1 or size!=info.st_size:
+                raise ProfileError("MIX1 magic, version or declared file size is invalid",5)
+            if not gguf_preflight._source_current(stream,path,stamp):
+                raise ProfileError("MIX1 file changed during header inspection",5)
+            return info.st_size
+    except (OSError,ValueError) as exc:
+        if isinstance(exc,ProfileError):
+            raise
+        raise ProfileError("MIX1 model file is unreadable",5) from None
 
 
 def _plan_import_mix(path: Path, mix_files: list[Path], alternatives: list[dict] | None = None) -> dict:
@@ -1076,6 +1128,12 @@ def _plan_import_mix(path: Path, mix_files: list[Path], alternatives: list[dict]
     except OSError:
         raise ProfileError("cannot inspect .mix model files", 5) from None
     ambiguous = len(mix_files) > 1 or bool(alternatives)
+    issues = ["multiple_model_groups"] if ambiguous else []
+    if not ambiguous:
+        try:
+            total_bytes=_mix_header(primary)
+        except ProfileError as exc:
+            issues.append(f"{primary.name}: {exc}")
     holds = []
     if ambiguous:
         holds = [{"file": p.name, "files": 1, "folder": str(p.parent), "family": "qwen36", "model": "UD-Q4_K_XL"}
@@ -1092,14 +1150,14 @@ def _plan_import_mix(path: Path, mix_files: list[Path], alternatives: list[dict]
         "suggested_label": primary.stem,
     }
     return {
-        "source": str(path), "scope": "local_mix_candidate", "file_kind": "mix", "custom": not ambiguous,
+        "source": str(path), "scope": "local_mix_candidate", "file_kind": "mix", "custom": not issues,
         "model_dir": str(folder),
         "file_count": len(mix_files),
         "total_bytes": total_bytes,
         "files": [p.name for p in mix_files],
         "metadata": {},
-        "candidate_selection": None if ambiguous else candidate,
-        "plain_issues": [plain_issue("multiple_model_groups")] if ambiguous else [],
+        "candidate_selection": None if issues else candidate,
+        "plain_issues": [plain_issue(i) for i in issues],
         "observed_expert_types": [],
         "observed_tensor_count": 0,
         "ignored_auxiliary_files": ple_files,
@@ -1109,8 +1167,8 @@ def _plan_import_mix(path: Path, mix_files: list[Path], alternatives: list[dict]
         "reads_pictures": False,
         "folder_holds": holds,
         "missing_shards": [],
-        "file_set_status": "invalid_or_incomplete" if ambiguous else "plausible",
-        "issues": ["multiple_model_groups"] if ambiguous else [],
+        "file_set_status": "invalid_or_incomplete" if issues else "plausible",
+        "issues": issues,
         "adoption_status": "requires_architecture_quantization_tokenizer_and_engine_checks",
         "execution_compatibility": "unverified",
         "would_write": False,
@@ -1138,16 +1196,16 @@ def plan_import(raw_path: str) -> dict:
     missing_shards: list[str] = []
     if stat.S_ISDIR(details.st_mode):
         shards, ignored_auxiliary, cut = _list_gguf(path)
+        if cut:
+            raise ProfileError(f"GGUF directory inventory has too many files (limit {MAX_LISTED}); choose a specific model file",5)
         mix_here = _list_mix(path)
         if mix_here:
             return _plan_import_mix(path, mix_here, _holds([(path, _split_groups(shards))]))
-        if cut:
-            notes.append(f"This folder holds more than {MAX_LISTED} GGUF files; only the first {MAX_LISTED} were looked at.")
         if not shards:
             strata_here, _ = _list_strata(path)
             if strata_here:
                 return _plan_import_strata(path, is_dir=True)
-            places = _folders_with_models(path)
+            places = _folders_with_models(path,require_complete=True)
             if not places:
                 raise ProfileError("no GGUF files found at the model import path (or in the folders inside it)", 5)
             scanned = []
@@ -1157,7 +1215,7 @@ def plan_import(raw_path: str) -> dict:
                 if files:
                     scanned.append((place, files, readers))
                     if truncated:
-                        notes.append(f"Only the first {MAX_LISTED} GGUF files in {place} were looked at.")
+                        raise ProfileError(f"GGUF inventory has too many files in {place}; choose a specific model file",5)
                 mixes.extend(_list_mix(place))
             if mixes:
                 return _plan_import_mix(path, mixes, _holds([(p, _split_groups(f)) for p, f, _ in scanned]))
@@ -1175,7 +1233,7 @@ def plan_import(raw_path: str) -> dict:
                     folder_holds = _holds([(p, _split_groups(f)) for p, f, _r in scanned])
                 else:
                     notes.append(f"The model files are in {place}.")
-    elif stat.S_ISREG(details.st_mode) and path.name.lower().endswith(".mix"):
+    elif stat.S_ISREG(details.st_mode) and path.name.lower().endswith((".mix", ".mix1")):
         return _plan_import_mix(path, [path])
     elif stat.S_ISREG(details.st_mode) and path.name.lower().endswith(".strata"):
         return _plan_import_strata(path, is_dir=False)
@@ -1238,7 +1296,11 @@ def plan_import(raw_path: str) -> dict:
     source_inodes = set()
     for item in shards:
         try:
-            stamp = gguf_preflight.GGUFFile._stamp(item.stat())
+            try:
+                stamp = gguf_preflight.GGUFFile._stamp(item.stat())
+            except OSError:
+                real_model_file(item)  # report a broken alias instead of a raw path errno
+                raise
             file_info = _gguf_header(item)
             if gguf_preflight.GGUFFile._stamp(item.stat()) != stamp:
                 raise ProfileError("GGUF changed during header inspection",5)

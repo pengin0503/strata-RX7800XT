@@ -118,10 +118,19 @@ struct UniversalDoubleBufH2D {
         return true;
     }
 
-    bool fail(const char* where, cudaError_t e, std::string& err) {
+    bool fail(const char* where, cudaError_t e, std::string& err, bool borrowed = false) {
+        // Resolve ownership before constructing error messages, which can throw.
+        cudaError_t fence = cudaSuccess;
+        if (active.load(std::memory_order_acquire)) {
+            fence = cudaStreamSynchronize(copy_stream);
+            if (fence == cudaSuccess) completed_batch();
+            else {
+                must_drain = true;
+                if (borrowed) poisoned_.store(true, std::memory_order_release);
+            }
+        }
         err = std::string("UniversalDoubleBufH2D: ") + where + ": " + cudaGetErrorString(e);
-        std::string detail;
-        if (!drain(detail)) err += "; " + detail;
+        if (fence != cudaSuccess) err += std::string("; stream sync failed: ") + cudaGetErrorString(fence);
         return false;
     }
 
@@ -266,15 +275,7 @@ struct UniversalDoubleBufH2D {
         }
         bool borrowed = false;
         const auto reject = [&](const char* where, cudaError_t code) {
-            fail(where, code, err);  // synchronously drain any partial submission
-            if (borrowed && active.load(std::memory_order_acquire)) {
-                // The caller cannot record note_async_read after a rejected
-                // submission. Poison the ring so further submissions and buffer
-                // recycling are blocked, and return false cleanly.
-                poisoned_.store(true, std::memory_order_release);
-                std::fprintf(stderr, "%s; ring poisoned to block further submissions/recycling\n", err.c_str());
-            }
-            return false;
+            return fail(where, code, err, borrowed);
         };
         for (int i = 0; i < count; ++i) {
             const auto& part = parts[i];
@@ -291,10 +292,12 @@ struct UniversalDoubleBufH2D {
                         ++i;
                     }
                 }
-                e = cudaMemcpyAsync(dst + part.at, part.p, run_len, cudaMemcpyHostToDevice, copy_stream);
-                if (e != cudaSuccess) return reject("pinned copy", e);
+                // Publish the possibly-borrowed range BEFORE calling the
+                // runtime; a reported error is not a positive DMA receipt.
                 borrowed = true;
                 active.store(true, std::memory_order_release);
+                e = cudaMemcpyAsync(dst + part.at, part.p, run_len, cudaMemcpyHostToDevice, copy_stream);
+                if (e != cudaSuccess) return reject("pinned copy", e);
                 continue;
             }
             for (size_t off = 0; off < part.n;) {
@@ -321,9 +324,9 @@ struct UniversalDoubleBufH2D {
                         ++i;
                     }
                 }
+                active.store(true, std::memory_order_release);
                 e = cudaMemcpyAsync(dst + part.at + off, slot, queued, cudaMemcpyHostToDevice, copy_stream);
                 if (e != cudaSuccess) return fail("copy", e, err);
-                active.store(true, std::memory_order_release); // even a failed event recording now requires a drain
                 e = cudaEventRecord(buf_ready[b], copy_stream);
                 if (e != cudaSuccess) return fail("slot record", e, err);
                 pending[b] = true;
@@ -332,9 +335,9 @@ struct UniversalDoubleBufH2D {
             }
         }
         if (end < cap) {
+            active.store(true, std::memory_order_release);
             e = cudaMemsetAsync(dst + end, 0, (std::min)(size_t{512}, cap - end), copy_stream);
             if (e != cudaSuccess) return reject("tail clear", e);
-            active.store(true, std::memory_order_release);
         }
         if (direct && (borrowed || end < cap)) {
             e = cudaEventRecord(handoff_ev, copy_stream);

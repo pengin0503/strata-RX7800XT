@@ -1,6 +1,7 @@
 #pragma once
 // SPDX-License-Identifier: MIT
 #include "strata/artifact/gguf_block_geometry.hpp"
+#include "strata/kernels/dflash2.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -76,6 +77,27 @@ constexpr bool df2_cuda_codebook(std::string_view dtype,int64_t rows,int64_t col
     return dtype=="q4_0" ? df2_cuda_pack_wire(rows,cols,bytes,strata::quant::Type::Q4_0) :
            dtype=="bf16" && df2_cuda_pack_wire(rows,cols,bytes,strata::quant::Type::BF16);
 }
+// Screened Q6_K still uses the exact planar rescore, not the full logits
+// or the unscreened partial top-k scratch. Host 2-bit rows are independent,
+// allowing optional bounded, identical row-major publication.
+struct Df2CudaHeadWorkspace {
+    static constexpr size_t drafts=strata::kernels::kDf2Rows-1;
+    static constexpr size_t groups=2048/64;
+    size_t vocab{},logits_elems{},topk_words{},screen_elems{},stage_rows{};
+    struct Stage {size_t rows{},element_offset{},elements{};};
+    constexpr bool valid() const noexcept {return vocab>0;}
+    static constexpr Df2CudaHeadWorkspace make(int64_t vocab,bool screen,bool bounded) noexcept {
+        if(vocab<=0||vocab>INT32_MAX||uint64_t(vocab)>SIZE_MAX/groups)return {};
+        const size_t v=size_t(vocab);
+        if(!screen)return {v,drafts*v,drafts*strata::kernels::kDf2TopBlocks*strata::kernels::kDf2TopK*2,0,0};
+        return {v,0,0,v*groups,bounded?std::min(v,size_t(4096)):v};
+    }
+    constexpr Stage stage(size_t first) const noexcept {
+        if(!stage_rows||first>=vocab)return {};
+        const size_t n=std::min(stage_rows,vocab-first);
+        return {n,first*groups,n*groups};
+    }
+};
 // Existing byte payload: metadata, anchor and the live tap rows.
 struct Df2RelayPacket {
     size_t anchor_offset{}, taps_offset{}, row_bytes{}, capacity{};

@@ -1,3 +1,4 @@
+#include "test_loader_integrity.hpp"
 #include "test_history_proposal.hpp"
 #include "test_round_integrity.hpp"
 #include <array>
@@ -14227,6 +14228,7 @@ int main() {
   test_phase3_hip_graph_wddm_and_dflash2_cow();
   test_phase3_lora_q8_0_rank_and_cvec_projection();
   test_phase3_json_security_and_zen5_offload();
+  test_glimmer_loader_integrity_r11();
   test_phase4_weight_loader_and_synthetic_gguf();
   test_phase4_runtime_engine_ar_dflash2_and_stops();
   test_phase4_posix_http_server_and_sse();

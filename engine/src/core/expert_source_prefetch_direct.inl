@@ -4,180 +4,6 @@ namespace {
 // Keeps worker threads alive across layers so Linux thread_local aio_context_t
 // (SYS_io_setup(256)) and aligned O_DIRECT bounce buffers in read_direct() are
 // initialized once per worker instead of torn down and recreated every layer.
-class FetchWorkerPool {
-public:
-    struct Batch {
-        std::function<void()> fn;
-        size_t to_claim = 0;
-        alignas(64) std::atomic<size_t> remaining{0};
-        alignas(64) std::atomic<bool> finished{false};
-        std::mutex done_mu;
-        std::condition_variable done_cv;
-    };
-
-    ~FetchWorkerPool() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            quit_ = true;
-            free_batches_.clear();
-        }
-        cv_.notify_all();
-        for (std::thread& t : workers_) {
-            if (t.joinable()) t.join();
-        }
-    }
-
-    std::shared_ptr<Batch> submit(size_t count, std::function<void()> fn) {
-        if (count == 0) return nullptr;
-        std::shared_ptr<Batch> b;
-        {
-            std::unique_lock<std::mutex> lk(mu_);
-            if (quit_) return nullptr;
-            if (!free_batches_.empty()) {
-                b = std::move(free_batches_.back());
-                free_batches_.pop_back();
-            } else {
-                lk.unlock();
-                b = std::make_shared<Batch>();
-                lk.lock();
-                if (quit_) return nullptr;
-            }
-            ensure_workers_locked(count);
-            if (workers_.empty()) {
-                if (free_batches_.size() < 16) free_batches_.push_back(std::move(b));
-                return nullptr;
-            }
-            b->fn = std::move(fn);
-            b->to_claim = count;
-            b->remaining.store(count, std::memory_order_relaxed);
-            b->finished.store(false, std::memory_order_relaxed);
-            queue_.push_back(b);
-        }
-        if (count == 1) cv_.notify_one();
-        else cv_.notify_all();
-        return b;
-    }
-
-    static void cpu_pause() noexcept {
-#if defined(__x86_64__) || defined(_M_X64)
-#if defined(__GNUC__) || defined(__clang__)
-        __builtin_ia32_pause();
-#elif defined(_MSC_VER)
-        _mm_pause();
-#endif
-#elif defined(__aarch64__)
-        __asm__ __volatile__("yield");
-#endif
-    }
-
-    static void wait(const std::shared_ptr<Batch>& b) {
-        if (!b) return;
-        if (b->finished.load(std::memory_order_acquire)) return;
-        // Brief Zen 5 pause-spin avoids futex sleep/wake overhead when workers finish right after caller work().
-        for (int spin = 0; spin < 64; ++spin) {
-            if (b->finished.load(std::memory_order_acquire)) return;
-            cpu_pause();
-        }
-        {
-            std::unique_lock<std::mutex> lk(b->done_mu);
-            b->done_cv.wait(lk, [&] { return b->remaining.load(std::memory_order_acquire) == 0; });
-        }
-        while (!b->finished.load(std::memory_order_acquire)) cpu_pause();
-    }
-
-    void wait_and_recycle(std::shared_ptr<Batch>& b) {
-        if (!b) return;
-        wait(b);
-        b->fn = nullptr;
-        if (b.use_count() == 1) {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (!quit_ && free_batches_.size() < 16) free_batches_.push_back(std::move(b));
-        }
-        b.reset();
-    }
-
-    bool start_async(const FileExpertSource* owner, size_t count, std::function<void()> fn) {
-        auto b = submit(count, std::move(fn));
-        if (!b) return false;
-        std::lock_guard<std::mutex> lk(async_mu_);
-        for (auto& kv : active_async_) {
-            if (kv.first == owner) { kv.second = std::move(b); return true; }
-        }
-        active_async_.emplace_back(owner, std::move(b));
-        has_async_.store(true, std::memory_order_release);
-        return true;
-    }
-
-    bool wait_async(const FileExpertSource* owner) {
-        if (!has_async_.load(std::memory_order_acquire)) return false;
-        std::shared_ptr<Batch> b;
-        {
-            std::lock_guard<std::mutex> lk(async_mu_);
-            for (size_t i = 0; i < active_async_.size(); ++i) {
-                if (active_async_[i].first == owner) {
-                    b = std::move(active_async_[i].second);
-                    if (i + 1 < active_async_.size()) active_async_[i] = std::move(active_async_.back());
-                    active_async_.pop_back();
-                    if (active_async_.empty()) has_async_.store(false, std::memory_order_release);
-                    break;
-                }
-            }
-        }
-        if (!b) return false;
-        wait_and_recycle(b);
-        return true;
-    }
-
-private:
-    void ensure_workers_locked(size_t need) {
-        const size_t target = std::min<size_t>(need, 64);
-        while (workers_.size() < target) {
-            try {
-                workers_.emplace_back([this] { worker_loop(); });
-            } catch (const std::exception&) {
-                break;
-            }
-        }
-    }
-
-    void worker_loop() {
-        for (;;) {
-            std::shared_ptr<Batch> b;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [this] { return quit_ || !queue_.empty(); });
-                if (quit_ && queue_.empty()) return;
-                b = queue_.front();
-                if (--b->to_claim == 0) queue_.pop_front();
-            }
-            struct DoneGuard {
-                Batch* b;
-                ~DoneGuard() {
-                    if (b->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        {
-                            std::lock_guard<std::mutex> lk(b->done_mu);
-                            b->done_cv.notify_all();
-                        }
-                        b->finished.store(true, std::memory_order_release);
-                    }
-                }
-            } done_guard{b.get()};
-            b->fn();
-        }
-    }
-
-    alignas(64) std::mutex mu_;
-    std::condition_variable cv_;
-    std::deque<std::shared_ptr<Batch>> queue_;
-    std::vector<std::shared_ptr<Batch>> free_batches_;
-    std::vector<std::thread> workers_;
-    bool quit_ = false;
-
-    alignas(64) std::mutex async_mu_;
-    std::vector<std::pair<const FileExpertSource*, std::shared_ptr<Batch>>> active_async_;
-    alignas(64) std::atomic<bool> has_async_{false};
-};
-
 FetchWorkerPool& fetch_worker_pool() {
     static FetchWorkerPool pool;
     return pool;
@@ -249,41 +75,48 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
     if (layer_blob_bytes_[(size_t) layer] == 0) return;
     const bool has_override = !override_.empty();
     const int64_t layer_base = layer * n_expert_;
-    thread_local std::vector<char> zc_ok;
-    zc_ok.clear();
-    const auto& layout = strata::kernels::cpu::expert_layout();
-    if (zc && !role_ptr_.empty() && !unmapped_ && direct_.empty() && layout.native &&
-        (size_t) layer < layout.fmt.size() && layout.fmt[(size_t) layer].tail_off == 0) {
-        zc_ok.assign((size_t) n, 0);
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t e = experts[i];
-            if (e < 0 || e >= n_expert_) continue;
-            const size_t index = (size_t) (layer_base + e);
-            if (complement_ready_ && resident_blob(index) != nullptr) continue;   // in the RAM copy: no residency query
-            if (has_override && override_[index] != nullptr) continue;
-            uint64_t total = 0;
-            const uint64_t c = cached_bytes(layer, e, total, true);
-            zc_ok[(size_t) i] = total > 0 && c >= total ? 1 : 0;   // no residency query (not Linux): never
-        }
-    }
-    // experts.bin with io prefetch: a blob whose pages are cached is handed out as the mapping (io_blob); only the
-    // uncached ones are read here, together, on the fetch threads
-    const bool only_uncached = io_pf_ && role_ptr_.empty() && direct_.empty();
+    const bool only_uncached=io_pf_ && role_ptr_.empty() && direct_.empty();
     thread_local std::vector<char> cold;
-    cold.clear();
-    if (only_uncached) {
-        cold.assign((size_t) n, 0);
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t e = experts[i];
-            if (e < 0 || e >= n_expert_) continue;
-            const size_t index = (size_t) (layer_base + e);
-            if (complement_ready_ && resident_blob(index) != nullptr) continue;   // in the RAM copy: skip mincore()
-            if (has_override && override_[index] != nullptr) continue;
-            uint64_t total = 0;
-            cold[(size_t) i] = cached_bytes(layer, e, total, false) < total ? 1 : 0;
+    thread_local std::vector<char> zc_ok;
+    try {
+        zc_ok.clear();
+        const auto& layout = strata::kernels::cpu::expert_layout();
+        if (zc && !role_ptr_.empty() && !unmapped_ && direct_.empty() && layout.native &&
+            (size_t) layer < layout.fmt.size() && layout.fmt[(size_t) layer].tail_off == 0) {
+            zc_ok.assign((size_t) n, 0);
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t e = experts[i];
+                if (e < 0 || e >= n_expert_) continue;
+                const size_t index = (size_t) (layer_base + e);
+                if (complement_ready_ && resident_blob(index) != nullptr) continue;   // in the RAM copy: no residency query
+                if (has_override && override_[index] != nullptr) continue;
+                uint64_t total = 0;
+                const uint64_t c = cached_bytes(layer, e, total, true);
+                zc_ok[(size_t) i] = total > 0 && c >= total ? 1 : 0;   // no residency query (not Linux): never
+            }
         }
-    }
-    if (todo.capacity() < todo.size() + (size_t) n) todo.reserve(todo.size() + (size_t) n);
+        // experts.bin with io prefetch: a blob whose pages are cached is handed out as the mapping (io_blob); only the
+        // uncached ones are read here, together, on the fetch threads
+        cold.clear();
+        if (only_uncached) {
+            cold.assign((size_t) n, 0);
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t e = experts[i];
+                if (e < 0 || e >= n_expert_) continue;
+                const size_t index = (size_t) (layer_base + e);
+                if (complement_ready_ && resident_blob(index) != nullptr) continue;   // in the RAM copy: skip mincore()
+                if (has_override && override_[index] != nullptr) continue;
+                uint64_t total = 0;
+                cold[(size_t) i] = cached_bytes(layer, e, total, false) < total ? 1 : 0;
+            }
+        }
+        if ((uint64_t)n>todo.max_size()-todo.size())return;
+        if (todo.capacity() < todo.size() + (size_t) n) todo.reserve(todo.size() + (size_t) n);
+        // No allocation of zero-copy identities after claiming a busy
+        // slot; if planning OOMs, leave every expert for on-demand reads.
+        if(!zc_ok.empty() && zc_keys_.capacity()<(size_t)n)zc_keys_.reserve((size_t)n);
+    } catch(const std::bad_alloc&) {zc_keys_.clear();return;}
+      catch(const std::length_error&) {zc_keys_.clear();return;}
     const bool has_zc = !zc_ok.empty();
     const bool has_warm = static_cast<bool>(warm_stamp_);
     uint64_t warm_hit_delta = 0;
@@ -335,6 +168,7 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
         return 0;
     }
     prefetch_end();
+    if(pending==nullptr){prefetch(layer,experts,n);return 0;}
     async_todo_.clear();
     async_fill_us_ = 0;
     const int mode_env = cold_overlap_env();
@@ -371,9 +205,12 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
             for (size_t at; (at = async_next_.fetch_add(16, std::memory_order_relaxed)) < todo.size();) {
                 const size_t k = std::min<size_t>(16, todo.size() - at);
                 const auto t0 = std::chrono::steady_clock::now();
-                const bool ok = read_direct(todo.data() + at, k);
-                if (ok)
-                    for (size_t j = at; j < at + k; ++j) verify_blob(todo[j].layer, todo[j].e, todo[j].dst);
+                bool ok=false;
+                try {
+                    ok=read_direct(todo.data()+at,k);
+                    if(ok)for(size_t j=at;j<at+k;++j)verify_blob(todo[j].layer,todo[j].e,todo[j].dst);
+                }catch(...){ok=false;} // the existing per-blob fallback owns every claim
+
                 const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
                 for (size_t i = at; i < at + k; ++i) {
                     const Fill& f = todo[i];
@@ -566,9 +403,12 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
             for (size_t at; (at = next.fetch_add(16, std::memory_order_relaxed)) < todo.size();) {
                 const size_t k = std::min<size_t>(16, todo.size() - at);
                 const auto t0 = std::chrono::steady_clock::now();
-                const bool ok = read_direct(todo.data() + at, k);
-                if (ok)
-                    for (size_t j = at; j < at + k; ++j) verify_blob(todo[j].layer, todo[j].e, todo[j].dst);
+                bool ok=false;
+                try {
+                    ok=read_direct(todo.data()+at,k);
+                    if(ok)for(size_t j=at;j<at+k;++j)verify_blob(todo[j].layer,todo[j].e,todo[j].dst);
+                }catch(...){ok=false;} // the existing per-blob fallback owns every claim
+
                 const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
                 for (size_t i = at; i < at + k; ++i) {
                     const Fill& f = todo[i];
@@ -588,6 +428,7 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
         }
         return;
     }
+    try {
 #if defined(_WIN32)
     // One PrefetchVirtualMemory call for every slice about to be copied: the memory manager reads them in large
     // requests, all queued at once, where the copies' page faults would read a few clusters each.  The copies below
@@ -641,6 +482,7 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
         }
     }
 #endif
+    }catch(const std::bad_alloc&){}catch(const std::length_error&){} // advisory only: fill all owned claims below
     // the page faults of a mapped read are one outstanding request each: several threads keep the SSD's queue full
     alignas(64) std::atomic<size_t> next{0};
     const bool dec = tl_decode;

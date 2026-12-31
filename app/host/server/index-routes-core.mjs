@@ -127,7 +127,18 @@ export function createCoreApiRoutes(ctx) {
   // Bounded so a large history does not delay the first HTTP response; saves
   // while the host runs keep the index current incrementally.
   let historyIndexReady = Promise.resolve();
-  try { historyIndexReady = syncChatIndex(historyDb, chatStore, { limit: 400 }).catch(err => console.warn('[strata] Chat history search index start-up sync failed:', err?.code)); }
+  try {
+    historyIndexReady = syncChatIndex(historyDb, chatStore, { limit: 64 }).catch(err => {console.warn('[strata] Chat history search index start-up sync failed:', err?.code);return null;});
+    // Continue bounded batches between event-loop turns instead of leaving
+    // every conversation beyond the startup cap permanently unsearchable.
+    // A corrupt/unreadable entry must not create an endless retry loop.
+    void historyIndexReady.then(async result=>{
+      while(result&&(result.pending||result.stalePending)&&(result.indexed||result.removed)){
+        await new Promise(resolve=>setImmediate(resolve));
+        result=await syncChatIndex(historyDb,chatStore,{limit:64});
+      }
+    }).catch(err=>console.warn('[strata] Chat history search continuation failed:',err?.code));
+  }
   catch (err) { console.warn('[strata] Chat history search index start-up sync failed:', err?.code); }
 
   const resolvedDefaultWorkspace = resolve(WORKSPACE);
@@ -771,7 +782,7 @@ export function createCoreApiRoutes(ctx) {
       const q = url.searchParams.get('q') ?? '';
       const limit = url.searchParams.get('limit');
       await historyIndexReady;
-      return json(res, 200, { results: searchChatIndex(historyDb, q, { limit: limit ? Number(limit) : undefined }) });
+      return json(res, 200, { results: searchChatIndex(historyDb, q, { limit: limit ? Number(limit) : undefined, allowId: id=>chatStore.has(id) }) });
     }
 
     // --- persistent UI resume journal (Web UI R4): unsent drafts and location.
@@ -814,7 +825,7 @@ export function createCoreApiRoutes(ctx) {
             });
             for (const imported of result.imported) {
               const text = await chatStore.read(imported);
-              if (text) indexChat(historyDb, imported, text);
+              if (text) indexChat(historyDb, imported, text,{sourceIdentity:chatStore.identity(imported)});
             }
             for (const imported of result.imported) hub.send('chats', { id: imported, rev: chatStore.rev(imported), from });
             return json(res, 200, result);
@@ -832,11 +843,11 @@ export function createCoreApiRoutes(ctx) {
               const text = (await readRaw(req, 256 * 1024 * 1024)).toString('utf8');
               const base = req.headers['x-strata-base-rev'];
               const saveMode = req.headers['x-strata-save-mode'];
-              return chatStore.save(id, text, { baseRev: typeof base === 'string' && DIGITS_ONLY_RE.test(base) ? Number(base) : null, durable: saveMode !== 'checkpoint' });
+              return chatStore.save(id, text, { baseRev: typeof base === 'string' && DIGITS_ONLY_RE.test(base) ? Number(base) : null, durable: saveMode !== 'checkpoint',returnIndexText:true });
             });
             try {
-              const text = await chatStore.read(id);
-              if (text) indexChat(historyDb, id, text);
+              const text=saved.indexText;
+              if(text&&chatStore.rev(id)===saved.rev)indexChat(historyDb,id,text,{sourceIdentity:chatStore.identity(id)});
             } catch (indexErr) { console.warn('[strata] Chat search index update failed:', indexErr?.code); }
             hub.send('chats', { id, rev: saved.rev, from });
             return json(res, 200, saved);

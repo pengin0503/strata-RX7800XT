@@ -1,64 +1,6 @@
 // ---- Foresight swap space (see include/strata/core/foresight_swap.hpp) ------------------------------------------
 
 namespace {
-struct ForesightAntithrashTable {
-    std::mutex mu;
-    std::vector<std::pair<const ForesightSwap*, bool>> entries;
-    std::atomic<const ForesightSwap*> fast_owner{nullptr};
-    std::atomic<bool> fast_val{true};
-};
-
-ForesightAntithrashTable& fs_antithrash_table() {
-    static ForesightAntithrashTable tbl;
-    return tbl;
-}
-
-void fs_set_antithrash(const ForesightSwap* self, bool enabled) {
-    auto& tbl = fs_antithrash_table();
-    std::lock_guard<std::mutex> lk(tbl.mu);
-    for (auto& kv : tbl.entries) {
-        if (kv.first == self) {
-            kv.second = enabled;
-            if (tbl.fast_owner.load(std::memory_order_relaxed) == self)
-                tbl.fast_val.store(enabled, std::memory_order_relaxed);
-            return;
-        }
-    }
-    tbl.entries.emplace_back(self, enabled);
-    tbl.fast_val.store(enabled, std::memory_order_relaxed);
-    tbl.fast_owner.store(self, std::memory_order_release);
-}
-
-bool fs_get_antithrash(const ForesightSwap* self) noexcept {
-    auto& tbl = fs_antithrash_table();
-    if (tbl.fast_owner.load(std::memory_order_acquire) == self)
-        return tbl.fast_val.load(std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lk(tbl.mu);
-    for (const auto& kv : tbl.entries)
-        if (kv.first == self) return kv.second;
-    return true;
-}
-
-void fs_erase_antithrash(const ForesightSwap* self) {
-    auto& tbl = fs_antithrash_table();
-    std::lock_guard<std::mutex> lk(tbl.mu);
-    for (size_t i = 0; i < tbl.entries.size(); ++i) {
-        if (tbl.entries[i].first == self) {
-            if (i + 1 < tbl.entries.size()) tbl.entries[i] = tbl.entries.back();
-            tbl.entries.pop_back();
-            break;
-        }
-    }
-    if (tbl.fast_owner.load(std::memory_order_relaxed) == self) {
-        if (!tbl.entries.empty()) {
-            tbl.fast_val.store(tbl.entries.back().second, std::memory_order_relaxed);
-            tbl.fast_owner.store(tbl.entries.back().first, std::memory_order_release);
-        } else {
-            tbl.fast_owner.store(nullptr, std::memory_order_release);
-        }
-    }
-}
-
 int fs_env_int_clamped(const char* name, int def, int lo, int hi) noexcept {
     if (name == nullptr) return def;
     const char* e = std::getenv(name);
@@ -70,16 +12,21 @@ int fs_env_int_clamped(const char* name, int def, int lo, int hi) noexcept {
     return static_cast<int>(parsed);
 }
 
-bool fs_stream_sync_if_busy(cudaStream_t s) {
-    const cudaError_t q = cudaStreamQuery(s);
-    if (q == cudaSuccess) return true;
-    return q == cudaErrorNotReady && cudaStreamSynchronize(s) == cudaSuccess;
+// Exceptional DMA paths must not release a borrowed host/device range on an
+// error return alone.  Recover only once the owning stream proves completion.
+void fs_drain(cudaStream_t s) {
+    const cudaError_t q = cudaStreamSynchronize(s);
+    if (q != cudaSuccess) exit_device_error("foresight DMA drain", cudaGetErrorString(q));
+}
+
+void fs_require_device(const OnDevice& on) {
+    if (!on.ok()) exit_device_error("foresight DMA owner device", cudaGetErrorString(on.err));
 }
 }  // namespace
 
 bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
                          const std::vector<int>& devices, std::string& err) {
-    if (filler_.joinable()) {
+    if (slot || filler_.joinable()) {
         err = "foresight swap already initialized";
         return false;
     }
@@ -87,7 +34,11 @@ bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, c
         layers <= 0 || experts <= 0 || devices.empty() ||
         (int64_t) card_of_layer.size() < layers ||
         layers > (std::numeric_limits<int64_t>::max)() / slots_per_layer ||
-        layers > (std::numeric_limits<int64_t>::max)() / experts) {
+        layers > (std::numeric_limits<int64_t>::max)() / experts ||
+        (uint64_t) layers > (std::numeric_limits<size_t>::max)() / (uint64_t) experts ||
+        (uint64_t) layers > (std::numeric_limits<size_t>::max)() / (uint64_t) slots_per_layer ||
+        experts > (std::numeric_limits<int32_t>::max)() ||
+        devices.size() > (size_t)(std::numeric_limits<int>::max)()) {
         err = "invalid foresight swap dimensions";
         return false;
     }
@@ -97,7 +48,30 @@ bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, c
             return false;
         }
     }
-    fs_set_antithrash(this, expert_source_env_bool("STRATA_FS_ANTITHRASH", true));
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (lay.native && lay.bytes.size() < (size_t) layers) {
+        err = "missing foresight layer geometry";
+        return false;
+    }
+    // Calculate all card sizes before allocating any device memory.  A new model
+    // may have different per-layer expert blob sizes.
+    std::vector<size_t> sizes(devices.size(), 0);
+    for (int64_t l = 0; l < layers; ++l) {
+        const uint64_t bb = lay.blob_bytes(l);
+        const uint64_t limit = (std::numeric_limits<size_t>::max)();
+        if (bb == 0 || bb > limit - 255) {
+            err = "invalid foresight blob size";
+            return false;
+        }
+        const uint64_t aligned = (bb + 255) & ~255ULL;
+        auto& size = sizes[(size_t) card_of_layer[(size_t) l]];
+        if (aligned > (limit - size) / (uint64_t) slots_per_layer) {
+            err = "foresight allocation size overflow";
+            return false;
+        }
+        size += (size_t) aligned * (size_t) slots_per_layer;
+    }
+    antithrash_ = expert_source_env_bool("STRATA_FS_ANTITHRASH", true);
     slots = slots_per_layer;
     n_layers = layers;
     n_expert = experts;
@@ -108,21 +82,16 @@ bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, c
     miss_at.assign((size_t) (layers * experts), 0);
     layer_card = card_of_layer;
     layer_dev.resize((size_t) layers);
-    card_dev = devices;
     card_stream.assign(devices.size(), nullptr);
     card_mem.assign(devices.size(), nullptr);
+    card_dev = devices;
     card_round.assign(devices.size(), ~0ull);
     card_used.assign(devices.size(), 0);
-    const auto& lay = strata::kernels::cpu::expert_layout();
     for (size_t c = 0; c < devices.size(); ++c) {
-        uint64_t bytes = 0;
-        for (int64_t l = 0; l < layers; ++l)
-            if (card_of_layer[(size_t) l] == (int) c) {
-                const uint64_t bb_aligned = ((uint64_t) lay.blob_bytes(l) + 255ULL) & ~255ULL;
-                bytes += (uint64_t) slots * bb_aligned;
-            }
+        const size_t bytes = sizes[c];
         if (bytes == 0) continue;
         const OnDevice on(devices[c]);
+        if (!on.ok()) { err = "cannot select foresight CUDA device"; return false; }
         cudaStream_t s = nullptr;
         if (cudaMalloc(&card_mem[c], bytes) != cudaSuccess ||
             cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
@@ -164,10 +133,11 @@ ForesightSwap::~ForesightSwap() {
     }
     cv_.notify_all();
     if (filler_.joinable()) filler_.join();
-    fs_erase_antithrash(this);
     for (size_t c = 0; c < card_dev.size(); ++c) {
+        if (!card_stream[c] && !card_mem[c]) continue;
         const OnDevice on(card_dev[c]);
-        if (card_stream[c]) (void) fs_stream_sync_if_busy((cudaStream_t) card_stream[c]);
+        fs_require_device(on);
+        if (card_stream[c]) fs_drain((cudaStream_t) card_stream[c]);
         if (slot) {
             for (int64_t l = 0; l < n_layers; ++l) {
                 if (l < (int64_t) layer_card.size() && layer_card[(size_t) l] == (int) c) {
@@ -187,34 +157,38 @@ void ForesightSwap::fill_loop() {
     strata::platform::name_this_thread("strata-fill");
     try {
         int cur_dev = -1;
-        std::vector<int64_t> batch;
-        batch.reserve(32);
         for (;;) {
-            batch.clear();
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
-                if (stop_) return;
-                while (!queue_.empty()) {
-                    batch.push_back(queue_.front());
-                    queue_.pop_front();
-                }
-            }
-            for (const int64_t idx : batch) {
-                Slot& sl = slot[(size_t) idx];
-                const int64_t l = idx / slots;
-                const int dev = layer_dev[(size_t) l];
-                if (dev != cur_dev) { cudaSetDevice(dev); cur_dev = dev; }
-                cudaStream_t s = (cudaStream_t) card_stream[(size_t) layer_card[(size_t) l]];
-                const bool copy_ok = (sl.bytes == 0) ||
-                    (sl.src != nullptr && cudaMemcpyAsync((void*) sl.dptr, sl.src, sl.bytes, cudaMemcpyHostToDevice, s) == cudaSuccess);
-                if (!copy_ok || cudaEventRecord((cudaEvent_t) sl.ev, s) != cudaSuccess) {
+            // Submission and queue cancellation share this mutex. Once hold()
+            // obtains it, the copy is either still queued (cancel safely) or
+            // it has a real event receipt. Never race a host arena rewrite.
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+            if (stop_ || failed.load(std::memory_order_acquire)) return;
+            const int64_t idx = queue_.front();
+            queue_.pop_front();
+            Slot& sl = slot[(size_t) idx];
+            const int64_t l = idx / slots;
+            const int dev = layer_dev[(size_t) l];
+            if (dev != cur_dev) {
+                if (cudaSetDevice(dev) != cudaSuccess) {
                     cudaGetLastError();
-                    if (!failed.exchange(true)) std::fprintf(stderr, "strata serve: foresight swap: a copy failed - swap space off\n");
-                    continue;   // never marked issued: the slot is never used
+                    failed.store(true, std::memory_order_release);
+                    return;
                 }
-                sl.issued.store(true, std::memory_order_release);
+                cur_dev = dev;
             }
+            cudaStream_t s = (cudaStream_t) card_stream[(size_t) layer_card[(size_t) l]];
+            const bool copy_ok = (sl.bytes == 0) ||
+                (sl.src != nullptr && cudaMemcpyAsync((void*) sl.dptr, sl.src, sl.bytes, cudaMemcpyHostToDevice, s) == cudaSuccess);
+            if (!copy_ok || cudaEventRecord((cudaEvent_t) sl.ev, s) != cudaSuccess) {
+                // Event recording can fail after the DMA was submitted.
+                // Drain while the host source is still protected by mu_.
+                cudaGetLastError();
+                fs_drain(s);
+                if (!failed.exchange(true)) std::fprintf(stderr, "strata serve: foresight swap: a copy failed - swap space off\n");
+                return;
+            }
+            sl.issued.store(true, std::memory_order_release);
         }
     } catch (const std::exception& e) {
         if (!failed.exchange(true))
@@ -229,41 +203,51 @@ bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr)
     if (layer < 0 || layer >= n_layers || expert < 0 || expert >= n_expert) return false;
     std::lock_guard<std::mutex> smu_lk(smu_);
     const int s = where[(size_t) (layer * n_expert + expert)];
-    if (s < 0) return false;
+    if (s < 0 || failed.load(std::memory_order_acquire)) return false;
     Slot& sl = slot[(size_t) (layer * slots + s)];
     if (!sl.ready) {
         if (!sl.loading || !sl.issued.load(std::memory_order_acquire)) { ++pending; return false; }
         const OnDevice on_ev(layer_dev[(size_t) layer]);
+        if (!on_ev.ok()) { failed.store(true, std::memory_order_release); return false; }
         const cudaError_t q = cudaEventQuery((cudaEvent_t) sl.ev);
         if (q != cudaSuccess) {
-            if (q != cudaErrorNotReady) cudaGetLastError();
+            if (q != cudaErrorNotReady) {
+                cudaGetLastError();
+                failed.store(true, std::memory_order_release);
+            }
             ++pending;
             return false;
         }
-        sl.ready = true;
-        sl.loading = false;
         if (verify) {   // test mode: the bytes the GPU will read must be the expert's own
             bool same = true;
             if (sl.bytes > 0) {
                 thread_local std::vector<uint8_t> back;
-                back.resize((size_t) sl.bytes);
-                const OnDevice on(layer_dev[(size_t) layer]);
+                try { back.resize((size_t) sl.bytes); }
+                catch (const std::bad_alloc&) { return false; }
+                catch (const std::length_error&) { return false; }
                 cudaStream_t st = (cudaStream_t) card_stream[(size_t) layer_card[(size_t) layer]];
-                same = sl.src != nullptr &&
-                       cudaMemcpyAsync(back.data(), (const void*) sl.dptr, (size_t) sl.bytes, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
-                       fs_stream_sync_if_busy(st) &&
-                       std::memcmp(back.data(), sl.src, (size_t) sl.bytes) == 0;
+                if (sl.src == nullptr) same = false;
+                else {
+                    const bool read_ok = cudaMemcpyAsync(back.data(), (const void*) sl.dptr, (size_t) sl.bytes,
+                                                        cudaMemcpyDeviceToHost, st) == cudaSuccess;
+                    if (!read_ok) cudaGetLastError();
+                    fs_drain(st);  // also on a partial failed async read
+                    same = read_ok && std::memcmp(back.data(), sl.src, (size_t) sl.bytes) == 0;
+                }
             }
             if (same) ++verify_ok;
             else {
                 cudaGetLastError();
                 ++verify_bad;
                 sl.ready = false;                           // never serve it
+                sl.loading = false;
                 where[(size_t) (layer * n_expert + expert)] = -1;
                 sl.expert = -1;
                 return false;
             }
         }
+        sl.ready = true;
+        sl.loading = false;
     }
     sl.last_ref = completed.load(std::memory_order_acquire);
     ptr = sl.dptr;
@@ -279,7 +263,29 @@ void ForesightSwap::hold(int64_t layer, int32_t expert) {
     where[key] = kHeld;
     if (s < 0) return;
     Slot& sl = slot[(size_t) (layer * slots + s)];
-    sl.expert = kDropped;   // `loading` and `last_ref` stay: a copy in flight and a window that read it are waited for
+    // A dropped slot may still be read by an inference window, and its
+    // host source may be about to be overwritten. Cancel unsubmitted work,
+    // otherwise wait for the exact H2D event before returning to that writer.
+    if (sl.loading) {
+        std::lock_guard<std::mutex> submit_lk(mu_);
+        const int64_t idx = layer * slots + s;
+        const auto queued = std::find(queue_.begin(), queue_.end(), idx);
+        if (queued != queue_.end()) {
+            queue_.erase(queued);
+        } else if (sl.issued.load(std::memory_order_acquire)) {
+            const OnDevice on(layer_dev[(size_t) layer]);
+            fs_require_device(on);
+            if (cudaEventSynchronize((cudaEvent_t) sl.ev) != cudaSuccess) {
+                cudaGetLastError();
+                fs_drain((cudaStream_t) card_stream[(size_t) layer_card[(size_t) layer]]);
+                failed.store(true, std::memory_order_release);
+            }
+        }
+        // Unissued, nonqueued work can only be an already drained failure.
+        sl.loading = false;
+    }
+    sl.src = nullptr;
+    sl.expert = kDropped;   // last_ref still protects the windows reading device bytes
     sl.ready = false;
     ++dropped;
 }
@@ -320,7 +326,7 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
     if (src == nullptr || !src->pinned(layer, expert)) return;   // async copies need the pinned arena
     const uint8_t* b = src->blob(layer, expert);
     if (b == nullptr) return;
-    const bool fs_antithrash = fs_get_antithrash(this);
+    const bool fs_antithrash = antithrash_;
     int best = -1;
     uint64_t best_ref = ~0ull;
     uint8_t best_cnt = 255u;
@@ -329,10 +335,18 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
         if (sl.loading) {   // copied in but never asked for since: landed long ago -> an ordinary candidate
             if (sl.last_ref + (uint64_t) depth > now || !sl.issued.load(std::memory_order_acquire)) continue;
             const OnDevice on_ev(layer_dev[(size_t) layer]);
+            if (!on_ev.ok()) { failed.store(true, std::memory_order_release); return; }
             const cudaError_t q = cudaEventQuery((cudaEvent_t) sl.ev);
-            if (q != cudaSuccess) { if (q != cudaErrorNotReady) cudaGetLastError(); continue; }
-            sl.loading = false;
-            sl.ready = true;
+            if (q != cudaSuccess) {
+                if (q != cudaErrorNotReady) {
+                    cudaGetLastError();
+                    failed.store(true, std::memory_order_release);
+                    return;
+                }
+                continue;
+            }
+            // This scan does not publish readiness: a later take() must
+            // still perform its optional content verification.
         }
         if (sl.expert == -1) { best = s; break; }      // never used (a dropped slot, kDropped, waits like a used one)
         if (sl.last_ref + (uint64_t) depth > now) continue;
@@ -355,6 +369,13 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
         }
     }
     if (best < 0) { ++busy; return; }
+    // Allocate/publish the queue node before mutating the slot directory.
+    // The worker cannot consume it until the borrowing metadata is ready.
+    std::lock_guard<std::mutex> submit_lk(mu_);
+    if (failed.load(std::memory_order_acquire) || stop_) return;
+    try { queue_.push_back(layer * slots + best); }
+    catch (const std::bad_alloc&) { return; }
+    catch (const std::length_error&) { return; }
     Slot& sl = slot[(size_t) (layer * slots + best)];
     if (sl.expert >= 0) {
         const size_t ev_key = (size_t) (layer * n_expert + sl.expert);
@@ -371,10 +392,6 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
     ++card_used[(size_t) c];
     ++copies;
     if (predicted_copy) ++predicted;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        queue_.push_back(layer * slots + best);
-    }
     cv_.notify_one();
 }
 
@@ -401,19 +418,21 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
                              "resident layers without the host)\n");
         return nullptr;
     }
-    auto* f = new ForesightSwap();
+    auto f = std::make_unique<ForesightSwap>();
     f->budget = fs_env_int_clamped("STRATA_FS_BUDGET", 32, 1, (std::numeric_limits<int>::max)());
     f->admit = fs_env_int_clamped("STRATA_FS_ADMIT", 1, 1, 255);
     f->depth = fs_env_int_clamped("STRATA_FS_DEPTH", 4, 2, (std::numeric_limits<int>::max)());
     f->verify = expert_source_env_bool("STRATA_FS_VERIFY", false);
     std::string err;
-    if (!f->init(slots, layers, experts, card_of_layer, devices, err)) {
+    bool ok = false;
+    try { ok = f->init(slots, layers, experts, card_of_layer, devices, err); }
+    catch (const std::exception& e) { err = e.what(); }
+    if (!ok) {
         std::fprintf(stderr, "strata serve: foresight swap: %s - swap space off\n", err.c_str());
-        delete f;
         return nullptr;
     }
     std::fprintf(stderr, "strata serve: foresight swap: %d slots per layer on %zu card(s), up to %d copies per card and "
                          "window, admit after %d miss(es), reuse after %d windows\n",
                  f->slots, devices.size(), f->budget, f->admit, f->depth);
-    return f;
+    return f.release();
 }

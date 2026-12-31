@@ -9914,18 +9914,38 @@ def make_handler(svc: Service):
         def _body(self, limit: int | None = None) -> bytes:
             self.body_read = True
             limit = body_limit() if limit is None else min(limit, body_limit())
-            if self._chunked():
-                return self._read_chunked(limit)
-            length = self._content_length()
-            if length > limit:
-                self.close_connection = True               # the body is not read: the connection ends with the answer
-                raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
-                                   "(STRATA_MAX_BODY_MIB raises the limit)")
-            body = self.rfile.read(length)
-            if len(body) != length:
-                self.close_connection = True
-                raise BadBody(400, "the request body ended before Content-Length")
-            return body
+            try:
+                if self._chunked():
+                    return self._read_chunked(limit)
+                length = self._content_length()
+                if length > limit:
+                    self.close_connection = True
+                    raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
+                                       "(STRATA_MAX_BODY_MIB raises the limit)")
+                # CPython's buffered read(n) can reserve n bytes even
+                # when the peer has sent very little. Retain the small
+                # request fast path; large requests grow from actual data.
+                if length <= 1 << 20:
+                    body=self.rfile.read(length)
+                    if len(body)==length:
+                        return body
+                else:
+                    data=BytesIO()
+                    left=length
+                    read=getattr(self.rfile,"read1",self.rfile.read)
+                    while left:
+                        piece=read(min(left,1<<20))
+                        if not piece:
+                            break
+                        data.write(piece)
+                        left-=len(piece)
+                    if not left:
+                        return data.getvalue()
+                self.close_connection=True
+                raise BadBody(400,"the request body ended before Content-Length")
+            except TimeoutError:
+                self.close_connection=True
+                raise BadBody(408,"the request body stalled before completion") from None
 
         def _drain_body(self):
             """An answer sent before the body was read (a 401, a 403, /load, a method with no handler) must not close

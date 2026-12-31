@@ -56,26 +56,16 @@ def _section0(frame: bytes, file_size: int) -> tuple[int, int]:
 
 
 def read_manifest(path) -> dict:
-    """Read Section 0 of a `.strata` v1.1 file as a dict. Raises RuntimeError if Python has no zstd module."""
-    with open(path, "rb") as f:
-        frame = f.read(4096)
-        if frame[:8] != b"STRATA\x00\x01":
-            raise ValueError(f"{path} is not a .strata file (no STRATA\\x00\\x01 magic)")
-        f.seek(0, 2)
-        size = f.tell()
-        off, length = _section0(frame, size)   # either header layout (4 KiB or 16 KiB aligned)
-        f.seek(off)
-        raw = f.read(length)
+    """Use the same bounded, descriptor-bound manifest as model intake."""
+    # The script can also be invoked directly outside terminal/.
+    root=str(Path(__file__).resolve().parents[1])
+    if root not in sys.path:
+        sys.path.insert(0,root)
+    from strata_control import strata_manifest
     try:
-        from compression import zstd as _z
-        text = _z.decompress(raw)
-    except ImportError:
-        try:
-            import zstandard
-            text = zstandard.ZstdDecompressor().decompress(raw, max_output_size=1 << 30)
-        except ImportError:
-            raise RuntimeError("this Python cannot read zstd: use --hf-json and --template or strata-inkling --export-tokenizer") from None
-    return json.loads(text.decode("utf-8"))
+        return strata_manifest.read_manifest(Path(path))
+    except strata_manifest.NeedsZstd:
+        raise RuntimeError("this Python cannot read zstd: use --hf-json and --template or strata-inkling --export-tokenizer") from None
 
 
 def _check_pre(tok: dict) -> None:

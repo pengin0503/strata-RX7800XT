@@ -7,11 +7,16 @@
 #include "vram_allocator.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cstdlib>
+#include <cstdio>
+#include <limits>
 #include <cerrno>
 #include <chrono>
+#include <charconv>
+#include <sstream>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -59,48 +64,91 @@ inline Result<abi::GpuTopology> discover_gfx1101_topology(
         return make_error(KfdErrc::SysfsParseError, errno, "KFD sysfs topology directory missing");
     }
 
-    for (const auto& entry : fs::directory_iterator(kfd_nodes_root, ec)) {
-        if (!entry.is_directory()) continue;
-        std::ifstream gid_f(entry.path() / "gpu_id");
-        uint32_t gpu_id = 0;
-        if (!(gid_f >> gpu_id) || gpu_id == 0u) continue;
+    for(fs::directory_iterator it(kfd_nodes_root,ec),end;it!=end;it.increment(ec)) {
+        if(ec)break;
+        std::error_code entry_ec;
+        const auto& entry=*it;
+        if(!entry.is_directory(entry_ec)||entry_ec)continue;
+        const auto node_name=entry.path().filename().string();
+        uint32_t node_index{};
+        const auto [node_end,node_err]=std::from_chars(node_name.data(),node_name.data()+node_name.size(),node_index);
+        if(node_err!=std::errc{}||node_end!=node_name.data()+node_name.size())continue;
+        std::ifstream gid_f(entry.path()/"gpu_id");
+        uint64_t gpu_id=0;
+        if(!(gid_f>>gpu_id)||!gpu_id||gpu_id>UINT32_MAX)continue;
 
         abi::GpuTopology topo{};
-        topo.gpu_id = gpu_id;
-        std::ifstream prop_f(entry.path() / "properties");
-        std::string key;
-        uint64_t val = 0;
-        while (prop_f >> key >> val) {
-            if (key == "drm_render_minor") topo.drm_render_minor = static_cast<uint32_t>(val);
-            else if (key == "gfx_target_version") topo.gfx_target_version = static_cast<uint32_t>(val);
-            else if (key == "simd_count") topo.simd_count = static_cast<uint32_t>(val);
-            else if (key == "simd_per_cu") topo.simd_per_cu = static_cast<uint32_t>(val);
-            else if (key == "max_waves_per_simd") topo.max_waves_per_simd = static_cast<uint32_t>(val);
-            else if (key == "array_count") topo.array_count = static_cast<uint32_t>(val);
-            else if (key == "simd_arrays_per_engine") topo.simd_arrays_per_engine = static_cast<uint32_t>(val);
-            else if (key == "cu_per_simd_array") topo.cu_per_simd_array = static_cast<uint32_t>(val);
-            else if (key == "lds_size_in_kb") topo.lds_size_in_kb = static_cast<uint32_t>(val);
-            else if (key == "max_slots_scratch_cu") topo.max_slots_scratch_cu = static_cast<uint32_t>(val);
-            else if (key == "num_xcc" && val > 0) topo.num_xcc = static_cast<uint32_t>(val);
+        topo.node_index=node_index;
+        topo.gpu_id=uint32_t(gpu_id);
+        std::ifstream prop_f(entry.path()/"properties");
+        struct Property {std::string_view name;uint32_t* value;bool required;bool seen=false;};
+        std::array<Property,11> fields{{
+            {"drm_render_minor",&topo.drm_render_minor,true},
+            {"gfx_target_version",&topo.gfx_target_version,true},
+            {"simd_count",&topo.simd_count,true},
+            {"simd_per_cu",&topo.simd_per_cu,true},
+            {"max_waves_per_simd",&topo.max_waves_per_simd,true},
+            {"array_count",&topo.array_count,false},
+            {"simd_arrays_per_engine",&topo.simd_arrays_per_engine,false},
+            {"cu_per_simd_array",&topo.cu_per_simd_array,false},
+            {"lds_size_in_kb",&topo.lds_size_in_kb,false},
+            {"max_slots_scratch_cu",&topo.max_slots_scratch_cu,false},
+            {"num_xcc",&topo.num_xcc,false}}};
+        std::string line;
+        bool invalid=false;
+        while(std::getline(prop_f,line)) {
+            std::istringstream row(line);
+            std::string key;
+            row>>key;
+            for(auto& f:fields) {
+                if(key!=f.name)continue;
+                uint64_t value{};
+                std::string trailing;
+                if(!(row>>value)||value>UINT32_MAX||(row>>trailing)){invalid=true;break;}
+                // Older single-XCC nodes can report zero (or omit it).
+                // Keep the existing gfx1101 single-XCC interpretation.
+                if(key=="num_xcc"&&value==0)value=1;
+                if(f.seen&&*f.value!=value){invalid=true;break;}
+                *f.value=uint32_t(value);f.seen=true;
+                break;
+            }
+            if(invalid)break;
         }
+        for(const auto& f:fields)if(f.required&&!f.seen)invalid=true;
+        if(invalid||prop_f.bad()||topo.gfx_target_version!=abi::kGfx1101TargetVersion||
+           topo.drm_render_minor<128u||!abi::compute_gfx1101_cwsr(topo).total_alloc_size)continue;
 
-        if (topo.gfx_target_version != abi::kGfx1101TargetVersion) continue;
-
-        auto read_ip = [&](std::string_view block) -> abi::IpVersion {
+        // Older kernels may not expose the optional IP discovery tree.
+        // Retain that fallback, but a present numeric identity must be
+        // complete and compatible with the native command formats.
+        bool invalid_ip=false;
+        auto read_ip=[&](std::string_view block,bool used) -> abi::IpVersion {
             abi::IpVersion ip{};
-            fs::path p = fs::path(drm_root) / ("renderD" + std::to_string(topo.drm_render_minor))
-                       / "device" / "ip_discovery" / "die" / "0" / block / "0";
-            std::ifstream(p / "major") >> ip.major;
-            std::ifstream(p / "minor") >> ip.minor;
-            std::ifstream(p / "revision") >> ip.revision;
-            return ip;
+            const fs::path p=fs::path(drm_root)/("renderD"+std::to_string(topo.drm_render_minor))
+                /"device"/"ip_discovery"/"die"/"0"/block/"0";
+            std::error_code ip_ec;
+            if(!fs::exists(p,ip_ec)) {
+                if(used&&ip_ec)invalid_ip=true;
+                return ip;
+            }
+            uint64_t major{},minor{},revision{};
+            if(!(std::ifstream(p/"major")>>major)||!(std::ifstream(p/"minor")>>minor)||
+               !(std::ifstream(p/"revision")>>revision)||major>UINT32_MAX||minor>UINT32_MAX||revision>UINT32_MAX||
+               (used&&major==0)) {
+                if(used)invalid_ip=true;
+                return ip;
+            }
+            return abi::IpVersion{uint32_t(major),uint32_t(minor),uint32_t(revision)};
         };
-        topo.gc    = read_ip("GC");
-        topo.sdma0 = read_ip("SDMA0");
-        topo.nbif  = read_ip("NBIF");
+        topo.gc=read_ip("GC",true);
+        topo.sdma0=read_ip("SDMA0",true);
+        topo.nbif=read_ip("NBIF",false);
+        if(invalid_ip||(topo.gc.major&&(topo.gc.major!=11||topo.gc.minor!=0||topo.gc.revision>4))||
+           (topo.sdma0.major&&topo.sdma0.major!=6))continue;
         return topo;
     }
-    return make_error(KfdErrc::NoGfx1101Found, 0, "No AMD RX 7800 XT (gfx1101) KFD node found");
+    if(ec)return make_error(KfdErrc::SysfsParseError,ec.value(),"KFD topology directory enumeration failed");
+    return make_error(KfdErrc::NoGfx1101Found,0,"No valid AMD RX 7800 XT (gfx1101) KFD topology found");
 }
 
 // The CLI, desktop and older launch scripts use different cap names.
@@ -203,17 +251,51 @@ struct KfdBuffer {
     bool         cpu_mapped{false};
 };
 
+// Retirement is ordered and resumable. Only a confirmed GPU unmap,
+// restored CPU reservation, and successful driver free permit the VA
+// range and VRAM charge to be returned. Failed calls retain ownership.
+template<class Unmap,class Restore,class Free,class Release>
+[[nodiscard]] bool retire_kfd_buffer(KfdBuffer& b,Unmap&& unmap,Restore&& restore,
+        Free&& free,Release&& release) noexcept {
+    if(!b.handle)return !b.gpu_va&&!b.size&&!b.host_ptr&&!b.cpu_mapped&&!b.mapped_to_gpu;
+    if(b.mapped_to_gpu) {
+        if(!unmap(b))return false;
+        b.mapped_to_gpu=false;
+    }
+    if(b.cpu_mapped) {
+        const bool restored=restore(b);
+        b.host_ptr=nullptr;
+        if(!restored)return false;
+        b.cpu_mapped=false;
+    }
+    if(!free(b))return false;
+    release(b);
+    b={};
+    return true;
+}
+
 struct SdmaRing {
     uint32_t*          ring_dw{nullptr};
     uint32_t           ring_mask_dw{0};
     volatile uint64_t* wptr_mem{nullptr};
     volatile uint64_t* doorbell64{nullptr};
     uint64_t           put_dw{0};
+    const volatile uint64_t* rptr_mem{nullptr}; // SDMA read cursor in bytes
 
     // Submits count_dw DWORDs already written at ring_dw[(put_dw + i) & ring_mask_dw]
     // or copies from a linear CommandWriter buffer into the circular SDMA v6 ring.
     // Note: SDMA v6 wptr & doorbell are in BYTES (put_dw * 4), unlike Compute PM4 (DWORDs).
-    void submit_dwords(const uint32_t* src_dw, uint32_t count_dw) noexcept {
+    [[nodiscard]] bool submit_dwords(const uint32_t* src_dw,uint32_t count_dw) noexcept {
+        const uint64_t capacity=uint64_t(ring_mask_dw)+1u;
+        if(!ring_dw||!wptr_mem||!doorbell64||!src_dw||!count_dw||
+           (capacity&(capacity-1u))||count_dw>capacity||put_dw>UINT64_MAX/4u-count_dw)
+            return false;
+        if(rptr_mem) {
+            const uint64_t read_bytes=__atomic_load_n(rptr_mem,__ATOMIC_ACQUIRE);
+            if(read_bytes&3u)return false;
+            const uint64_t used=(put_dw-read_bytes/4u)&ring_mask_dw;
+            if(count_dw>uint64_t(ring_mask_dw)-used)return false;
+        }
         for (uint32_t i = 0; i < count_dw; ++i) {
             ring_dw[put_dw++ & ring_mask_dw] = src_dw[i];
         }
@@ -226,6 +308,7 @@ struct SdmaRing {
         std::atomic_thread_fence(std::memory_order_seq_cst);
 #endif
         *doorbell64 = put_bytes;
+        return true;
     }
 };
 
@@ -263,9 +346,33 @@ struct KfdQueue {
             .wptr_mem     = wptr,
             .doorbell64   = doorbell64,
             .put_dw       = 0ull,
+            .rptr_mem     = rptr,
         };
     }
 };
+
+// Stop the queue before freeing *any* resource it may reference. A
+// failed destroy is not proof of retirement; leave the entire queue live.
+template<class Stop,class UnmapDoorbell,class FreeBuffer>
+[[nodiscard]] bool retire_kfd_queue(KfdQueue& q,Stop&& stop,UnmapDoorbell&& unmap_doorbell,
+        FreeBuffer&& free_buffer) noexcept {
+    if(q.active) {
+        if(!stop(q))return false;
+        q.active=false;
+    }
+    if(q.doorbell_mmap) {
+        if(!unmap_doorbell(q))return false;
+        q.doorbell_mmap=nullptr;
+        q.doorbell_mmap_size=0;
+    }
+    q.doorbell64=nullptr;
+    q.wptr=q.rptr=nullptr;
+    bool ok=true;
+    for(auto* b:{&q.ptr_buf,&q.cwsr_buf,&q.eop_buf,&q.ring_buf})
+        if(!free_buffer(*b))ok=false;
+    if(ok)q={};
+    return ok;
+}
 
 struct ProcessApertures {
     uint64_t lds_base{0};
@@ -279,7 +386,14 @@ struct ProcessApertures {
 // Pure C++23 Linux /dev/kfd + /dev/dri/renderD* direct driver (0 HIP, 0 ROCr).
 class KfdDriver {
 public:
-    KfdDriver() = default;
+    KfdDriver()=default;
+    ~KfdDriver() {
+        // In the fail-closed quarantine path retain the VA mapping until
+        // the driver descriptors have been closed. No unconfirmed resource
+        // is recycled while an active queue can still address it.
+        kfd_fd_.reset();
+        drm_fd_.reset();
+    }
     KfdDriver(const KfdDriver&) = delete;
     KfdDriver& operator=(const KfdDriver&) = delete;
 
@@ -414,12 +528,14 @@ public:
     [[nodiscard]] uint64_t resident_bytes() const noexcept { return resident_bytes_; }
     [[nodiscard]] uint64_t vram_used_bytes() const noexcept { return arena_.vram_used_bytes(); }
     [[nodiscard]] uint64_t vram_cap_bytes() const noexcept { return arena_.vram_cap_bytes(); }
+    [[nodiscard]] bool cleanup_failed() const noexcept { return cleanup_failed_; }
 
     Result<KfdBuffer> alloc_buffer(MemoryDomain domain, uint64_t bytes,
                                    bool cpu_map = false,
                                    uint64_t align = abi::kGpuPageSize,
                                    bool executable = false,
                                    bool zero_init = true) {
+        if(cleanup_failed_)return make_error(KfdErrc::ArenaBusy,0,"KFD resource retirement failed; allocations disabled");
         const uint64_t sz = abi::align_up(bytes, abi::kGpuPageSize);
         auto va_res = arena_.alloc_va(domain, bytes, align);
         if (!va_res) return Unexpected(va_res.error());
@@ -468,6 +584,10 @@ public:
         // so KFD/MES ioctls and mmu_notifier see the exact DRM BO VMA.
         {
             const int prot = cpu_map ? (PROT_READ | PROT_WRITE) : PROT_NONE;
+            // MAP_FIXED can discard a reservation before failing. Once a
+            // fixed replacement is attempted, retirement MUST restore the
+            // PROT_NONE arena span before making its VA reusable.
+            buf.cpu_mapped=true;
             void* p = ::mmap(reinterpret_cast<void*>(buf.gpu_va), sz,
                              prot, MAP_SHARED | MAP_FIXED,
                              drm_fd_.get(), static_cast<off_t>(alloc.mmap_offset));
@@ -477,7 +597,6 @@ public:
                 return make_error(KfdErrc::MmapFailed, saved_errno, "DRM mmap_offset MAP_FIXED failed");
             }
             buf.host_ptr   = cpu_map ? p : nullptr;
-            buf.cpu_mapped = true;
             if (cpu_map && zero_init) {
                 std::memset(buf.host_ptr, 0, sz);
             }
@@ -500,40 +619,53 @@ public:
         return buf;
     }
 
-    void free_buffer(KfdBuffer& buf) noexcept {
-        if (buf.cpu_mapped && buf.gpu_va != 0) {
-            // Restore PROT_NONE reservation in VA arena
-            (void)::mmap(reinterpret_cast<void*>(buf.gpu_va), buf.size, PROT_NONE,
-                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-            buf.host_ptr   = nullptr;
-            buf.cpu_mapped = false;
-        }
-        if (buf.mapped_to_gpu && buf.handle != 0) {
-            uint32_t dev_id = topo_.gpu_id;
-            kfd_ioctl_unmap_memory_from_gpu_args unmap{};
-            unmap.handle               = buf.handle;
-            unmap.device_ids_array_ptr = reinterpret_cast<uint64_t>(&dev_id);
-            unmap.n_devices            = 1u;
-            (void)::ioctl(kfd_fd_.get(), AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &unmap);
-            buf.mapped_to_gpu = false;
-        }
-        if (buf.handle != 0) {
-            kfd_ioctl_free_memory_of_gpu_args fr{};
-            fr.handle = buf.handle;
-            (void)::ioctl(kfd_fd_.get(), AMDKFD_IOC_FREE_MEMORY_OF_GPU, &fr);
-            buf.handle = 0;
-            if (uses_vram(buf.domain) && buf.size != 0) {
-                arena_.release_vram_accounting(buf.size);
+    bool free_buffer(KfdBuffer& buf) noexcept {
+        // A still-live queue can reference arbitrary buffers, not only its
+        // ring. Quarantine all further allocations and frees after an
+        // unconfirmed queue stop; process/driver teardown owns the resources.
+        if(unsafe_queue_)return false;
+        const auto unmap=[&](const KfdBuffer& b) {
+            uint32_t dev_id=topo_.gpu_id;
+            kfd_ioctl_unmap_memory_from_gpu_args args{};
+            args.handle=b.handle;
+            args.device_ids_array_ptr=reinterpret_cast<uint64_t>(&dev_id);
+            args.n_devices=1u;
+            if(::ioctl(kfd_fd_.get(),AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU,&args)!=0)return false;
+            if(args.n_success!=1u){errno=EIO;return false;}
+            return true;
+        };
+        const auto restore=[](const KfdBuffer& b) {
+            void* p=::mmap(reinterpret_cast<void*>(b.gpu_va),b.size,PROT_NONE,
+                MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED,-1,0);
+            return p!=MAP_FAILED&&reinterpret_cast<uint64_t>(p)==b.gpu_va;
+        };
+        const auto free=[&](const KfdBuffer& b) {
+            kfd_ioctl_free_memory_of_gpu_args args{};
+            args.handle=b.handle;
+            return ::ioctl(kfd_fd_.get(),AMDKFD_IOC_FREE_MEMORY_OF_GPU,&args)==0;
+        };
+        const auto release=[&](const KfdBuffer& b) {
+            if(uses_vram(b.domain)&&!arena_.release_vram_accounting(b.size)) {
+                cleanup_failed_=true; // physical BO is gone, but ledger is inconsistent
+                std::fprintf(stderr,"[FAIL] KFD VRAM charge mismatch; VA range quarantined\n");
+                return;
             }
-            arena_.release_va(buf.domain, buf.gpu_va, buf.size);
-        }
+            arena_.release_va(b.domain,b.gpu_va,b.size);
+        };
+        if(retire_kfd_buffer(buf,unmap,restore,free,release))return true;
+        cleanup_failed_=true;
+        std::fprintf(stderr,"[FAIL] KFD buffer retirement incomplete; VA and VRAM charge retained (handle=%llu)\n",
+            static_cast<unsigned long long>(buf.handle));
+        return false;
     }
 
     Result<KfdQueue> create_compute_queue(uint32_t ring_size_bytes = 65536u,
                                           uint32_t priority = 7u) {
-        if (ring_size_bytes < abi::kGpuPageSize || (ring_size_bytes & (ring_size_bytes - 1u)) != 0u) {
-            return make_error(KfdErrc::IoctlFailed, EINVAL, "Compute ring_size_bytes must be power-of-2 >= 4096");
-        }
+        if(ring_size_bytes<abi::kGpuPageSize||(ring_size_bytes&(ring_size_bytes-1u))||
+           priority>KFD_MAX_QUEUE_PRIORITY)
+            return make_error(KfdErrc::IoctlFailed,EINVAL,"Compute ring size/queue priority invalid");
+        const auto cwsr_sz=abi::compute_gfx1101_cwsr(topo_);
+        if(!cwsr_sz.total_alloc_size)return make_error(KfdErrc::UnsupportedGfxTarget,0,"Invalid gfx1101 CWSR geometry");
         KfdQueue q{};
         q.queue_type      = abi::kQueueTypeCompute;
         q.ring_size_bytes = ring_size_bytes;
@@ -546,7 +678,6 @@ public:
         if (!eop) { destroy_queue(q); return Unexpected(eop.error()); }
         q.eop_buf = *eop;
 
-        const auto cwsr_sz = abi::compute_gfx1101_cwsr(topo_);
         auto cwsr = alloc_buffer(MemoryDomain::VramData, cwsr_sz.total_alloc_size, false, abi::kGpuPageSize, true);
         if (!cwsr) { destroy_queue(q); return Unexpected(cwsr.error()); }
         q.cwsr_buf = *cwsr;
@@ -574,8 +705,9 @@ public:
         args.ctl_stack_size           = cwsr_sz.ctl_stack_size;
 
         if (::ioctl(kfd_fd_.get(), AMDKFD_IOC_CREATE_QUEUE, &args) != 0) {
+            const int saved_errno=errno;
             destroy_queue(q);
-            return make_error(KfdErrc::IoctlFailed, errno, "AMDKFD_IOC_CREATE_QUEUE (compute) failed");
+            return make_error(KfdErrc::IoctlFailed,saved_errno,"AMDKFD_IOC_CREATE_QUEUE (compute) failed");
         }
         q.queue_id = args.queue_id;
         q.active   = true;
@@ -616,8 +748,9 @@ public:
         args.queue_priority        = 7u;
 
         if (::ioctl(kfd_fd_.get(), AMDKFD_IOC_CREATE_QUEUE, &args) != 0) {
+            const int saved_errno=errno;
             destroy_queue(q);
-            return make_error(KfdErrc::IoctlFailed, errno, "AMDKFD_IOC_CREATE_QUEUE (sdma) failed");
+            return make_error(KfdErrc::IoctlFailed,saved_errno,"AMDKFD_IOC_CREATE_QUEUE (sdma) failed");
         }
         q.queue_id = args.queue_id;
         q.active   = true;
@@ -628,22 +761,21 @@ public:
         return q;
     }
 
-    void destroy_queue(KfdQueue& q) noexcept {
-        if (q.doorbell_mmap != nullptr) {
-            ::munmap(q.doorbell_mmap, q.doorbell_mmap_size);
-            q.doorbell_mmap = nullptr;
-            q.doorbell64    = nullptr;
-        }
-        if (q.active) {
+    bool destroy_queue(KfdQueue& q) noexcept {
+        const auto stop=[&](const KfdQueue& queue) {
             kfd_ioctl_destroy_queue_args args{};
-            args.queue_id = q.queue_id;
-            (void)::ioctl(kfd_fd_.get(), AMDKFD_IOC_DESTROY_QUEUE, &args);
-            q.active = false;
-        }
-        free_buffer(q.ptr_buf);
-        free_buffer(q.cwsr_buf);
-        free_buffer(q.eop_buf);
-        free_buffer(q.ring_buf);
+            args.queue_id=queue.queue_id;
+            if(::ioctl(kfd_fd_.get(),AMDKFD_IOC_DESTROY_QUEUE,&args)==0)return true;
+            unsafe_queue_=true;
+            return false;
+        };
+        const auto unmap=[](const KfdQueue& queue) {
+            return ::munmap(queue.doorbell_mmap,queue.doorbell_mmap_size)==0;
+        };
+        if(retire_kfd_queue(q,stop,unmap,[&](KfdBuffer& b){return free_buffer(b);}))return true;
+        cleanup_failed_=true;
+        std::fprintf(stderr,"[FAIL] KFD queue retirement incomplete; resources quarantined (queue=%u)\n",q.queue_id);
+        return false;
     }
 
 private:
@@ -651,6 +783,8 @@ private:
         constexpr uint64_t kWin = abi::kDoorbellWindowBytes; // 0x2000 (8 KiB)
         const uint64_t base_off = doorbell_offset & ~(kWin - 1ull);
         const uint64_t in_off   = doorbell_offset & (kWin - 1ull);
+        if((in_off&7u)||in_off>kWin-sizeof(uint64_t)||base_off>uint64_t(std::numeric_limits<off_t>::max()))
+            return make_error(KfdErrc::MmapFailed,EINVAL,"Invalid KFD doorbell offset");
         void* p = ::mmap(nullptr, kWin, PROT_READ | PROT_WRITE, MAP_SHARED,
                          kfd_fd_.get(), static_cast<off_t>(base_off));
         if (p == MAP_FAILED) {
@@ -671,6 +805,8 @@ private:
     uint64_t         resident_bytes_{};
     uint32_t         kfd_major_{0};
     uint32_t         kfd_minor_{0};
+    bool             cleanup_failed_{false};
+    bool             unsafe_queue_{false};
 };
 
 #endif // STRATA_HAS_LINUX_KFD_IOCTL_H

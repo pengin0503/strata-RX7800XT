@@ -10609,7 +10609,7 @@ def own_path_gguf_in(folder: Path) -> Path | None:
 
 def _own_model_file(folder: Path, published: str, local: bool) -> tuple[Path, Path | None]:
     """Resolve the actual file before deciding whether to use the legacy .mix engine."""
-    from strata_control.models import _list_mix, ple_tables
+    from strata_control.models import _list_mix, _mix_header, ple_tables
     gguf = folder / published
     if _OWN_FIRST is not None and _OWN_FIRST.parent == folder and _OWN_FIRST.is_file():
         gguf = _OWN_FIRST
@@ -10621,7 +10621,11 @@ def _own_model_file(folder: Path, published: str, local: bool) -> tuple[Path, Pa
             gguf = mixes[0]
         elif local:
             gguf = own_path_gguf_in(folder) or gguf
-    if gguf.suffix.lower() == ".mix":
+    if gguf.suffix.lower() in (".mix", ".mix1"):
+        try:
+            _mix_header(gguf)
+        except (ValueError,OSError) as exc:
+            fail(f"{gguf.name} is not a usable MIX1 model: {exc}")
         tables = ple_tables(folder)
         return gguf, tables[0] if tables else None
     return gguf, None
@@ -10711,7 +10715,7 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     folder = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / tag
     published = fam["file"].format(q=model)           # the published file's name: its pinned size and SHA-256
     gguf, ple_file = _own_model_file(folder, published, bool(a.gguf_dir))
-    is_mix = gguf.suffix.lower() == ".mix"
+    is_mix = gguf.suffix.lower() in (".mix", ".mix1")
     size = fam["sha256"][published][0]
     part = gguf.with_name(gguf.name + ".part")
     def have(p: Path) -> bool:                         # --gguf-dir: the person's own file has no finish mark; verify_sha256 checks and writes it
@@ -12572,7 +12576,7 @@ def main() -> int:
         a.custom_source = os.path.abspath(os.path.expanduser(str(a.gguf_dir)))
         chosen = Path(a.custom_source)
         if chosen.is_file() and ((chosen.suffix.lower() == ".gguf" and a.family not in INKLING_FAMILIES) or
-                                 (chosen.suffix.lower() == ".mix" and a.family == "qwen36")):
+                                 (chosen.suffix.lower() in (".mix", ".mix1") and a.family == "qwen36")):
             global _OWN_FIRST
             _OWN_FIRST = _picked_model_file(chosen)
             a.gguf_dir = str(_OWN_FIRST.parent)

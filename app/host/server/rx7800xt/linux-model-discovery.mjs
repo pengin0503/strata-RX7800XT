@@ -243,25 +243,25 @@ export function discoverLinuxModels({
       ? Math.floor(maxDepth)
       : 3;
 
-  const visitedDirs = new Set();
-  const seenFiles = new Set();
+  const visitedDirs = new Map();
+  const seenFiles = new Map();
   const discovered = [];
 
-  function walk(dirPath, depth) {
+  function walk(dirPath, depth, knownStat=null) {
     if (depth > depthLimit) return;
     if (typeof dirPath !== "string" || !dirPath.trim()) return;
 
     const resolvedDir = path.resolve(dirPath);
-    const dirStat = safeStat(fsApi, resolvedDir);
+    const dirStat = knownStat??safeStat(fsApi, resolvedDir);
     if (!dirStat || typeof dirStat.isDirectory !== "function" || !dirStat.isDirectory()) {
       return;
     }
 
     const canonicalDir = safeRealpath(fsApi, resolvedDir);
-    if (!canonicalDir || visitedDirs.has(canonicalDir)) {
+    if (!canonicalDir || (visitedDirs.get(canonicalDir)??Infinity)<=depth) {
       return;
     }
-    visitedDirs.add(canonicalDir);
+    visitedDirs.set(canonicalDir,depth);
 
     const entries = safeReaddir(fsApi, resolvedDir);
     if (!entries) return;
@@ -281,12 +281,13 @@ export function discoverLinuxModels({
         continue;
       }
 
+      let targetStat=null;
       if (isSymlinkEntry) {
-        const targetStat = safeStat(fsApi, fullPath);
+        targetStat = safeStat(fsApi, fullPath);
         if (!targetStat) continue;
         if (typeof targetStat.isDirectory === "function" && targetStat.isDirectory()) {
           if (depth < depthLimit) {
-            walk(fullPath, depth + 1);
+            walk(fullPath, depth + 1,targetStat);
           }
           continue;
         }
@@ -298,17 +299,23 @@ export function discoverLinuxModels({
       const ext = path.extname(entryName).toLowerCase();
       if (!SUPPORTED_EXTENSIONS.has(ext)) continue;
 
-      const fileStat = safeStat(fsApi, fullPath);
-      if (!fileStat || typeof fileStat.isFile !== "function" || !fileStat.isFile()) {
+      const fileStat = targetStat??safeStat(fsApi, fullPath);
+      if (!fileStat || typeof fileStat.isFile !== "function" || !fileStat.isFile() || !Number.isSafeInteger(fileStat.size) || fileStat.size<=0) {
         continue;
       }
 
-      const canonicalFile = safeRealpath(fsApi, fullPath) || fullPath;
-      if (seenFiles.has(canonicalFile)) continue;
-      seenFiles.add(canonicalFile);
-
+      const canonicalFile = safeRealpath(fsApi, fullPath);
+      if (!canonicalFile) continue;
       const lowerName = entryName.toLowerCase();
-      const kind = classifyKind(lowerName);
+      // Vision readers are auxiliary, never suggest an mmproj as the chat model.
+      if(/^mmproj/i.test(entryName))continue;
+      const kind=ext===".df2p"?"drafter":classifyKind(lowerName);
+      // A split loader discovers siblings from the lexical input. Separate
+      // split sets may share a physical first shard (symlinks into packs).
+      const split=/^.*-\d{5}-of-\d{5}\.gguf$/i.test(entryName);
+      const key=split?fullPath:canonicalFile;
+      const previous=seenFiles.get(key);
+      if(previous!==undefined&&(discovered[previous].path===canonicalFile||fullPath!==canonicalFile))continue;
       const family = classifyFamily(entryName, fullPath);
       const item = {
         kind,
@@ -320,7 +327,8 @@ export function discoverLinuxModels({
       if (kind === "model") {
         item.recommendedPresetId = recommendPresetIdForModel(item);
       }
-      discovered.push(item);
+      if(previous===undefined){seenFiles.set(key,discovered.length);discovered.push(item);}
+      else discovered[previous]=item;
     }
   }
 
@@ -396,7 +404,22 @@ export function matchDiscoveredPathsForPreset(discovered, presetId) {
     return empty;
   }
 
-  const models = discovered.filter((item) => item && item.kind === "model" && typeof item.path === "string");
+  const allModels = discovered.filter((item) => item && item.kind === "model" && typeof item.path === "string");
+  const groups=new Map(),models=[];
+  for(const item of allModels){
+    const name=path.basename(item.path),m=name.match(/^(.*)-(\d{5})-of-(\d{5})(\.gguf)$/i);
+    if(!m){models.push(item);continue;}
+    const ordinal=Number(m[2]),count=Number(m[3]);
+    if(ordinal<1||ordinal>count||count>256)continue;
+    const key=path.join(path.dirname(item.path),m[1]+"-00001-of-"+m[3]+m[4]);
+    let group=groups.get(key);if(!group)groups.set(key,group={count,parts:new Map()});
+    group.parts.set(ordinal,item);
+  }
+  for(const {parts,count} of groups.values()){
+    if(parts.size!==count)continue;
+    const bytes=[...parts.values()].reduce((n,item)=>n+(item.sizeBytes??0),0),first=parts.get(1);
+    if(first&&Number.isSafeInteger(bytes))models.push({...first,sizeBytes:bytes});
+  }
   const ples = discovered.filter((item) => item && item.kind === "ple" && typeof item.path === "string");
   const drafters = discovered.filter((item) => item && item.kind === "drafter" && typeof item.path === "string");
   const loras = discovered.filter((item) => item && item.kind === "lora" && typeof item.path === "string");

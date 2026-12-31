@@ -1643,7 +1643,7 @@ int main(int argc, char** argv) {
         }},
         &slot->seq_ctx_done,
         sdma_fva,
-        [&](const uint32_t* dw, uint32_t count) noexcept { sdma_ring.submit_dwords(dw, count); },
+        [&](const uint32_t* dw, uint32_t count) noexcept { return sdma_ring.submit_dwords(dw,count); },
         [&](uint32_t target_seq) noexcept { return spin_wait_gtt_seq(&slot->seq_ctx_done, target_seq, 50'000'000u); },
         &sdma_stats,
         stage_stream_copy,
@@ -2086,7 +2086,7 @@ int main(int argc, char** argv) {
             }
             ib.finalize();
             const uint32_t seq = ++stream_seq;
-            stream_cq_ring.submit_ib_step(ib, stream_fence_va, seq, /*send_irq=*/false);
+            if(!stream_cq_ring.submit_ib_step(ib, stream_fence_va, seq, /*send_irq=*/false))return false;
             stream_pending_seq[s] = seq;
             ++stream_chunks;
         }
@@ -2535,7 +2535,7 @@ int main(int argc, char** argv) {
                         RepackTile16Args{start, tmp_rp.gpu_va, static_cast<int32_t>(rows), static_cast<int32_t>(nb)}))
                     return false;
                 rp_ib.finalize();
-                cq_ring.submit_ib_step(rp_ib, fence_va, ++rp_seq, false);
+                if(!cq_ring.submit_ib_step(rp_ib, fence_va, ++rp_seq, false))return false;
                 if (!spin_wait_gtt_seq(&slot->seq_verify_done, rp_seq, 50'000'000u)) return false;
 
                 if (!staging.copy_back(tmp_rp.gpu_va, start, rows * row_bytes)) return false;
@@ -2610,7 +2610,7 @@ int main(int argc, char** argv) {
         }
         rib.finalize();
         const uint32_t gseq = ++rp_seq;
-        cq_ring.submit_ib_step(rib, fence_va, gseq, /*send_irq=*/false);
+        if(!cq_ring.submit_ib_step(rib, fence_va, gseq, /*send_irq=*/false))return 1;
         if (!spin_wait_gtt_seq(&slot->seq_verify_done, gseq, 100'000'000u)) {
             std::cerr << "[FAIL] init_iq3_signed_grid timeout\n";
             return 1;
@@ -2628,7 +2628,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         const auto stream_end = std::chrono::steady_clock::now();
-        drv.destroy_queue(stream_queue);
+        if(!drv.destroy_queue(stream_queue))return 1;
         stream_arena.destroy(drv);
         drv.free_buffer(stream_ib);
         drv.free_buffer(stream_tmp);
@@ -2737,7 +2737,7 @@ int main(int argc, char** argv) {
             if (!er) { std::cerr << "[PROBE FAIL emit] " << label << ": " << er.error().message << "\n"; return false; }
             sub_ib.finalize();
             ib.size_dw += sub_ib.size_dw;
-            cq_ring.submit_ib_step(sub_ib, fence_va, ++pseq, false);
+            if(!cq_ring.submit_ib_step(sub_ib, fence_va, ++pseq, false))return false;
             if (!spin_wait_gtt_seq(&slot->seq_verify_done, pseq, 50'000'000u)) {
                 std::cerr << "[PROBE TIMEOUT] " << label << " entry=0x" << std::hex << rk.entry_va
                           << " rsrc1=0x" << rk.rsrc1 << " rsrc2=0x" << rk.rsrc2
@@ -4044,8 +4044,7 @@ int main(int argc, char** argv) {
                 } else {
                     hs_ib.finalize();
                     const uint32_t hs_seq = slot->seq_verify_done + 1u;
-                    cq_ring.submit_ib_step(hs_ib, fence_va, hs_seq, /*send_irq=*/false);
-                    if (spin_wait_gtt_seq(&slot->seq_verify_done, hs_seq, 100'000'000u)) {
+                    if(cq_ring.submit_ib_step(hs_ib,fence_va,hs_seq,false)&&spin_wait_gtt_seq(&slot->seq_verify_done, hs_seq, 100'000'000u)) {
                         head_screen_on = true;
                         auto t_hs1 = std::chrono::steady_clock::now();
                         std::cout << "[KFD HEAD-SCREEN] 3-bit signed Tile16-SOA ready ("
@@ -4762,8 +4761,7 @@ int main(int argc, char** argv) {
         if (actual_skips) *actual_skips={};
         if (skips.empty() || !cq_ring.submit_skipping(stream, skips, done, seq, prefix, flush_gl2)) {
             if (!prefix) {
-                cq_ring.submit_ib_step(stream, done, seq, false, 0u, flush_gl2);
-                return true;
+                return cq_ring.submit_ib_step(stream,done,seq,false,0u,flush_gl2);
             }
             if (!cq_ring.submit_skipping(stream, {}, done, seq, prefix, flush_gl2)) return false;
         } else if (actual_skips) {
@@ -4864,7 +4862,7 @@ int main(int argc, char** argv) {
         }
         dib.finalize();
         const uint32_t dseq = ++step_seq;
-        cq_ring.submit_ib_step(dib, fence_va, dseq, /*flush_gl2=*/true);
+        if(!cq_ring.submit_ib_step(dib, fence_va, dseq, /*flush_gl2=*/true))return false;
         if (!spin_wait_gtt_seq(&slot->seq_verify_done, dseq, 500'000'000u)) {
             std::cerr << "[FAIL] --dump-logits timeout\n";
             return false;
@@ -4931,16 +4929,14 @@ int main(int argc, char** argv) {
             swa_ckpt_state.clear_slot(ckpt_slot);
             return true;
         }
-        cq_ring.submit_release(fence_va, ++step_seq);
-        if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
+        if (!cq_ring.submit_release(fence_va,++step_seq)||!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
             std::cerr << "[FAIL] SWA checkpoint drain timeout, disabling\n";
             swa_ckpt_active = false;
             swa_ckpt_failed = true;
             swa_ckpt_state.clear();
             return false;
         }
-        sdma_ring.submit_dwords(commands->words.data(), commands->count);
-        if (!spin_wait_gtt_seq(&slot->seq_ckpt_done, seq, 500'000'000u)) {
+        if (!sdma_ring.submit_dwords(commands->words.data(),commands->count)||!spin_wait_gtt_seq(&slot->seq_ckpt_done, seq, 500'000'000u)) {
             // The copy only writes this slot's GTT buffer, never live KV.
             std::cerr << "[WARN] SWA checkpoint save timeout, disabling\n";
             swa_ckpt_active = false;
@@ -4972,10 +4968,8 @@ int main(int argc, char** argv) {
         if (!commands) return false;
         // Drain dirty cache lines from the previous turn before SDMA writes
         // either SWA ring, matching the chat-parking restore path.
-        cq_ring.submit_release(fence_va, ++step_seq);
-        if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) return false;
-        sdma_ring.submit_dwords(commands->words.data(), commands->count);
-        return spin_wait_gtt_seq(&slot->seq_ckpt_done, seq, 500'000'000u);
+        if (!cq_ring.submit_release(fence_va,++step_seq)||!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) return false;
+        return sdma_ring.submit_dwords(commands->words.data(),commands->count)&&spin_wait_gtt_seq(&slot->seq_ckpt_done, seq, 500'000'000u);
     };
 
     // Port 35: capture the target/draft ring tails at the first system-message
@@ -5029,16 +5023,14 @@ int main(int argc, char** argv) {
             sys_prefix_ckpt.clear();
             return true;
         }
-        cq_ring.submit_release(fence_va, ++step_seq);
-        if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
+        if (!cq_ring.submit_release(fence_va,++step_seq)||!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
             std::cerr << "[FAIL] System-prefix checkpoint drain timeout, disabling\n";
             sys_prefix_active = false;
             sys_prefix_failed = true;
             sys_prefix_ckpt.clear();
             return false;
         }
-        sdma_ring.submit_dwords(commands->words.data(), commands->count);
-        if (!spin_wait_gtt_seq(&slot->seq_ckpt_done, seq, 500'000'000u)) {
+        if (!sdma_ring.submit_dwords(commands->words.data(),commands->count)||!spin_wait_gtt_seq(&slot->seq_ckpt_done, seq, 500'000'000u)) {
             // The copy only writes the dedicated GTT slot, never live KV.
             std::cerr << "[WARN] System-prefix checkpoint save timeout, disabling\n";
             sys_prefix_active = false;
@@ -5066,10 +5058,8 @@ int main(int argc, char** argv) {
         const uint32_t seq = ++swa_ckpt_seq;
         const auto commands = plan->packets(swa_ckpt_fence, seq, /*restore=*/true);
         if (!commands) return false;
-        cq_ring.submit_release(fence_va, ++step_seq);
-        if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) return false;
-        sdma_ring.submit_dwords(commands->words.data(), commands->count);
-        return spin_wait_gtt_seq(&slot->seq_ckpt_done, seq, 500'000'000u);
+        if (!cq_ring.submit_release(fence_va,++step_seq)||!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) return false;
+        return sdma_ring.submit_dwords(commands->words.data(),commands->count)&&spin_wait_gtt_seq(&slot->seq_ckpt_done, seq, 500'000'000u);
     };
 
     struct GenerationOutput {
@@ -5349,7 +5339,7 @@ int main(int argc, char** argv) {
                     return out;
                 }
                 if (tree_mode) {
-                    cq_ring.submit_ib_step(project ? commit : target_commit, fence_va, ++step_seq, false);
+                    if(!cq_ring.submit_ib_step(project ? commit : target_commit, fence_va, ++step_seq, false))return out;
                     if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u)) {
                         std::cerr << "[FAIL] Prefill KV commit timeout at pos=" << pos << "\n";
                         return out;
@@ -5786,11 +5776,9 @@ int main(int argc, char** argv) {
             if (!plan.bytes) return ParkTransfer::skip;
             const auto commands = plan.clear_packets(park_fence, ++park_seq);
             if (!commands) return ParkTransfer::error;
-            cq_ring.submit_release(fence_va, ++step_seq);
-            if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u))
+            if (!cq_ring.submit_release(fence_va,++step_seq)||!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u))
                 return ParkTransfer::error;
-            sdma_ring.submit_dwords(commands->words.data(), commands->count);
-            if (!spin_wait_gtt_seq(&slot->seq_park_done, park_seq, 500'000'000u)) {
+            if (!sdma_ring.submit_dwords(commands->words.data(),commands->count)||!spin_wait_gtt_seq(&slot->seq_park_done, park_seq, 500'000'000u)) {
                 snapshot_worker.mark_failed();
                 return ParkTransfer::error;
             }
@@ -5827,12 +5815,10 @@ int main(int argc, char** argv) {
             if (!commands) return ParkTransfer::error;
             // All context projections were joined before the last generation
             // returned. Drain dirty cache lines even on a prefill-only turn.
-            cq_ring.submit_release(fence_va, ++step_seq);
-            if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u))
+            if (!cq_ring.submit_release(fence_va,++step_seq)||!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u))
                 return ParkTransfer::error;
             auto submit_and_wait = [&sdma_ring, &snapshot_worker, slot, cmds = *commands, seq]() {
-                sdma_ring.submit_dwords(cmds.words.data(), cmds.count);
-                if (!spin_wait_gtt_seq(&slot->seq_park_done, seq, 500'000'000u)) {
+                if (!sdma_ring.submit_dwords(cmds.words.data(),cmds.count)||!spin_wait_gtt_seq(&slot->seq_park_done, seq, 500'000'000u)) {
                     snapshot_worker.mark_failed();
                 }
             };
@@ -6302,6 +6288,16 @@ int main(int argc, char** argv) {
         std::cout << "[STRATA FLAG] STRATA_KFD_PF_CU_TAIL selected=" << cnt.selected
                   << " eligible=" << cnt.eligible << "\n";
     }
+    // Quiesce host snapshots and retire hardware queues BEFORE freeing
+    // the buffers they reference (including checkpoint and shared layers).
+    const bool snapshot_idle=snapshot_worker.wait_idle();
+    if(!snapshot_idle)park_error=true;
+    if(!drv.destroy_queue(*sq_res))park_error=true;
+    if(!drv.destroy_queue(*cq_res))park_error=true;
+    df2_engine.destroy();
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+    hetero_rt.destroy();
+#endif
     if (swa_ckpt_buf.size) drv.free_buffer(swa_ckpt_buf);
     if (sys_prefix_buf.size) drv.free_buffer(sys_prefix_buf);
     if (dump_logits_buf.size) drv.free_buffer(dump_logits_buf);
@@ -6317,17 +6313,9 @@ int main(int argc, char** argv) {
     if (pf_prof_ts_buf.size) drv.free_buffer(pf_prof_ts_buf);
     if (prof_ts_buf.size) drv.free_buffer(prof_ts_buf);
     if (tree32_mode && gtt_tree32_buf.size) drv.free_buffer(gtt_tree32_buf);
-    const bool snapshot_idle = snapshot_worker.wait_idle();
-    if (!snapshot_idle) park_error = true;
-    drv.destroy_queue(*sq_res);
-    if (snapshot_idle && parked_kv.size) drv.free_buffer(parked_kv);
-    df2_engine.destroy();
-#ifdef STRATA_KFD_HAS_CUDA_SM86
-    hetero_rt.destroy();
-#endif
-    drv.destroy_queue(*cq_res);
+    if (snapshot_idle&&parked_kv.size)drv.free_buffer(parked_kv);
     arena.destroy(drv);
     reg.destroy(drv);
-    return park_error ? 1 : 0;
+    return park_error||drv.cleanup_failed()?1:0;
 #endif
 }

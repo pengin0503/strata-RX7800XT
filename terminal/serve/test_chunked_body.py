@@ -4,6 +4,7 @@ apply an otherwise valid JSON body.
 
     python -m unittest serve.test_chunked_body -v
 """
+import io
 import json
 import socket
 import tracemalloc
@@ -104,6 +105,33 @@ class ChunkedBody(unittest.TestCase):
         req = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20}).encode()
         status, body = self.chat(b"Content-Length: %d" % len(req) + CRLF, req)
         self.assertEqual(status, 200, body)
+
+    def test_large_fixed_body_never_requests_an_allocation_the_size_of_the_body(self):
+        body=b"x"*(3<<20)
+        class Reader(io.BytesIO):
+            def read(self,n=-1):
+                if n>1<<20:
+                    raise AssertionError("unbounded fixed-body read")
+                return super().read(n)
+            def read1(self,n):
+                if n>1<<20:
+                    raise AssertionError("unbounded fixed-body read1")
+                return super().read(min(n,137021))
+        h=object.__new__(self.httpd.RequestHandlerClass)
+        h.headers={"Content-Length":str(len(body))}
+        h.rfile=Reader(body)
+        self.assertEqual(h._body(),body)
+
+    def test_body_read_timeout_has_an_explicit_status(self):
+        class Reader:
+            def read(self,n=-1): raise TimeoutError("stalled")
+            read1=read
+        h=object.__new__(self.httpd.RequestHandlerClass)
+        h.headers={"Content-Length":"16"}
+        h.rfile=Reader()
+        with self.assertRaises(server.BadBody) as cm:
+            h._body()
+        self.assertEqual(cm.exception.status,408)
 
     def test_a_bad_chunk_size_is_a_400(self):
         status, body = self.chat(b"Transfer-Encoding: chunked" + CRLF, b"zz" + CRLF + b"{}" + CRLF + b"0" + CRLF + CRLF)

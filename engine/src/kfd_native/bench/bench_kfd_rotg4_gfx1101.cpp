@@ -229,8 +229,7 @@ int main(int argc, char** argv) {
 
     auto run_ib = [&](const pm4::StaticIB& ib) {
         ++seq;
-        ring.submit_ib_step(ib, fence_va, seq, false);
-        if (!spin_wait_gtt_seq(&ctrl->seq_verify_done, seq, 200'000'000u)) {
+        if (!ring.submit_ib_step(ib, fence_va, seq, false)||!spin_wait_gtt_seq(&ctrl->seq_verify_done, seq, 200'000'000u)) {
             std::cerr << "[FAIL] KFD timeout at seq=" << seq << "\n";
             std::exit(1);
         }

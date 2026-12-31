@@ -1,6 +1,7 @@
 #pragma once
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <cstring>
@@ -20,6 +21,17 @@ namespace strata::kfd::hetero {
     return nv>amd||(nv==amd&&ni<ai);
 }
 
+
+// Shared CUDA kernel admission. Tile8 repackers use grid.y=width/256;
+// activation kernels use signed M*width indexing. A capacity-only plan
+// cannot advertise a split that the real CUDA entry must later reject.
+inline constexpr uint32_t cuda_ffn_axis_max_blocks(uint32_t batch) noexcept {
+    return batch&&batch<=65535?
+        std::min<uint32_t>(65535,uint32_t(std::numeric_limits<int32_t>::max())/batch/256):0;
+}
+inline constexpr bool cuda_ffn_axis_valid(uint32_t width,uint32_t batch) noexcept {
+    return width&&width%256==0&&width/256<=cuda_ffn_axis_max_blocks(batch);
+}
 
 // Shared preflight for native relay only (not external layer splitting).
 inline constexpr uint64_t kCudaUploadSlotBytes = 4u << 20;
@@ -88,7 +100,7 @@ struct CudaLmUploadLayout {
     [[nodiscard]] constexpr uint64_t host_bytes() const noexcept {return slot_bytes*slots;}
     [[nodiscard]] constexpr uint64_t device_bytes() const noexcept {return slot_bytes;}
     static constexpr CudaLmUploadLayout make(uint32_t vocab,uint64_t row,bool pipe) noexcept {
-        if(!vocab || vocab%32 || !row || row>UINT64_MAX/vocab)return {};
+        if(!vocab||vocab%32||!row||row>uint64_t(std::numeric_limits<ptrdiff_t>::max())/vocab)return {};
         const uint64_t nominal=uint64_t{std::min<uint32_t>(vocab,kCudaLmChunkRows)}*row;
         if(!pipe)return {nominal,1};
         const uint64_t cap=std::min<uint64_t>(nominal,kCudaUploadSlotBytes);
@@ -114,6 +126,7 @@ struct CudaFfnIntermediateLayout {
         return std::max(i8_bytes()+scales_bytes(), fp16_bytes());
     }
     [[nodiscard]] constexpr uint64_t total_bytes(bool compact, bool generic_gu) const noexcept {
+        if(!cuda_ffn_axis_valid(width,rows))return UINT64_MAX;
         return (compact ? compact_bytes() : i8_bytes()+scales_bytes()+fp16_bytes()) +
                ((!compact || generic_gu) ? 2*gu_bytes() : 0);
     }
@@ -123,8 +136,11 @@ struct HeteroExecutionShape {
     bool compact_scratch{false}, generic_gu{true}, lm_upload_pipe{false};
 
     [[nodiscard]] constexpr bool valid() const noexcept {
-        return hidden && hidden % 256 == 0 && layers && layers <= 64 &&
-               cuda_batch&&(cuda_batch<=64||cuda_batch==128||cuda_batch==256);
+        return layers&&layers<=64&&cuda_ffn_axis_valid(hidden,cuda_batch)&&
+               (cuda_batch<=64||cuda_batch==128||cuda_batch==256);
+    }
+    [[nodiscard]] constexpr uint32_t max_nv_blocks() const noexcept {
+        return valid()?cuda_ffn_axis_max_blocks(cuda_batch):0;
     }
     static constexpr uint64_t sat_mul(uint64_t a, uint64_t b) noexcept {
         return b && a > std::numeric_limits<uint64_t>::max() / b
@@ -146,7 +162,7 @@ struct HeteroExecutionShape {
     [[nodiscard]] constexpr uint64_t cuda_scratch_bytes(uint32_t i_nv) const noexcept {
         // Two input/output slots each hold i8+f32 scales, fp16 input,
         // FP32 and FP16 output; intermediate has i8+scales, fp16 and g/u FP32.
-        if (!valid()) return 0;
+        if(!valid()||!cuda_ffn_axis_valid(i_nv,cuda_batch))return UINT64_MAX;
         const uint64_t h = hidden;
         return uint64_t{cuda_batch} * 2*(h + h/8 + 2*h + 4*h + 2*h) +
                CudaFfnIntermediateLayout{cuda_batch,i_nv}.total_bytes(compact_scratch,generic_gu);
@@ -155,7 +171,7 @@ struct HeteroExecutionShape {
         // Preserve measured legacy reserve unless concrete allocations exceed it.
         // Driver/allocator/graph overhead is still a margin, not an allocation guarantee.
         return std::max<uint64_t>(384ull << 20,
-                                  (192ull << 20) + kCudaUploadSlotBytes + cuda_scratch_bytes(i_nv));
+            sat_add((192ull << 20)+kCudaUploadSlotBytes,cuda_scratch_bytes(i_nv)));
     }
     [[nodiscard]] constexpr uint64_t cuda_host_bytes() const noexcept {
         if (!valid()) return 0;

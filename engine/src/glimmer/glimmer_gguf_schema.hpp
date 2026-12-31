@@ -1,6 +1,7 @@
 #pragma once
 
 #include "glimmer_config.hpp"
+#include "strata/quant/gguf_wire_layout.hpp"
 
 #if defined(__has_include)
 #if __has_include("strata/common/gguf_wire.hpp")
@@ -23,6 +24,8 @@
 #endif
 
 #include <algorithm>
+#include <array>
+#include <unordered_set>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -113,11 +116,12 @@ struct ClassifiedTensor {
   uint64_t data_offset = 0;
 };
 
-[[nodiscard]] inline ClassifiedTensor classify_glimmer_tensor(
-    std::string_view name, uint32_t ggml_type = 0,
-    std::vector<uint64_t> dims = {}, uint64_t offset = 0) {
+[[nodiscard]] inline ClassifiedTensor classify_glimmer_tensor_owned(
+    std::string owned_name, uint32_t ggml_type,
+    std::vector<uint64_t> dims, uint64_t offset) {
   ClassifiedTensor t;
-  t.name = std::string(name);
+  t.name = std::move(owned_name);
+  const std::string_view name(t.name);
   t.ggml_type = ggml_type;
   t.dims = std::move(dims);
   t.data_offset = offset;
@@ -190,6 +194,12 @@ struct ClassifiedTensor {
   return t;
 }
 
+[[nodiscard]] inline ClassifiedTensor classify_glimmer_tensor(
+    std::string_view name, uint32_t ggml_type = 0,
+    std::vector<uint64_t> dims = {}, uint64_t offset = 0) {
+  return classify_glimmer_tensor_owned(std::string(name),ggml_type,std::move(dims),offset);
+}
+
 // ============================================================================
 // GGUF v2/v3 File Inspector (Reuses strata::common::GgufCursor & RoFileDescriptor)
 // ============================================================================
@@ -240,10 +250,16 @@ struct GlimmerGgufSummary {
     return true;
   };
 
+  // Header metadata is unique. Use one set owning bytes only once per
+  // key; failed parses are not published by the public wrappers below.
+  std::unordered_set<std::string> keys;
+  std::string key;
   for (uint64_t i = 0; i < hdr.kv_count; ++i) {
-    std::string key;
     if (!cursor.read_string(key, true, &err)) {
       return false;
+    }
+    if (!keys.emplace(key).second) {
+      err = "duplicate GGUF metadata key: " + key; return false;
     }
     uint32_t raw_type = 0;
     if (!cursor.read_u32(raw_type, &err)) {
@@ -277,30 +293,38 @@ struct GlimmerGgufSummary {
         dst = static_cast<uint32_t>(v);
         return true;
       }
-      return cursor.skip_value(raw_type, 0, &err);
+      err = "invalid integer type for GGUF key: " + key;
+      return false;
     };
 
-    if (key == GgufKeys::kGeneralArchitecture && vtype == strata::common::GgufValueType::String) {
+    if (key == GgufKeys::kGeneralArchitecture) {
+      if (vtype != strata::common::GgufValueType::String) {err="invalid GGUF field type: "+key;return false;}
       if (!cursor.read_string(out.architecture, true, &err)) return false;
       out.is_muse_glimmer = (out.architecture == GlimmerConfig::kGgufArchitecture);
       out.is_dflash_drafter = (out.architecture == GlimmerConfig::kDFlashArchitecture);
-    } else if (key == GgufKeys::kGeneralName && vtype == strata::common::GgufValueType::String) {
+    } else if (key == GgufKeys::kGeneralName) {
+      if (vtype != strata::common::GgufValueType::String) {err="invalid GGUF field type: "+key;return false;}
       if (!cursor.read_string(out.model_name, true, &err)) return false;
-    } else if (key == GgufKeys::kGeneralBaseModel0Name && vtype == strata::common::GgufValueType::String) {
+    } else if (key == GgufKeys::kGeneralBaseModel0Name) {
+      if (vtype != strata::common::GgufValueType::String) {err="invalid GGUF field type: "+key;return false;}
       if (!cursor.read_string(out.base_model_name, true, &err)) return false;
-    } else if (key == GgufKeys::kTokenizerPre && vtype == strata::common::GgufValueType::String) {
+    } else if (key == GgufKeys::kTokenizerPre) {
+      if (vtype != strata::common::GgufValueType::String) {err="invalid GGUF field type: "+key;return false;}
       if (!cursor.read_string(out.tokenizer_pre, true, &err)) return false;
-    } else if (key == "tokenizer.ggml.tokens" &&
-               vtype == strata::common::GgufValueType::Array) {
+    } else if (key == "tokenizer.ggml.tokens") {
+      if (vtype != strata::common::GgufValueType::Array) {err="invalid tokenizer token type";return false;}
       uint32_t elem_type = 0U;
       uint64_t count = 0ULL;
       if (!cursor.read_array_header(elem_type, count, &err)) return false;
+      if (elem_type != static_cast<uint32_t>(strata::common::GgufValueType::String)) {
+        err="GGUF tokenizer tokens must be strings";return false;
+      }
       out.tokenizer_token_count = count;
       if (!cursor.skip_array_elements(elem_type, count, 0U, &err)) return false;
     } else if (key == GgufKeys::kDFlashContextLength) {
       if (!read_u32_or_u64(out.dflash_context_length)) return false;
-    } else if (key == GgufKeys::kGeneralAlignment &&
-               vtype == strata::common::GgufValueType::Uint32) {
+    } else if (key == GgufKeys::kGeneralAlignment) {
+      if (vtype != strata::common::GgufValueType::Uint32) {err="invalid GGUF field type: "+key;return false;}
       uint32_t align = 0;
       if (!cursor.read_u32(align, &err)) return false;
       if (!strata::common::is_power_of_two_u64(align) ||
@@ -330,14 +354,17 @@ struct GlimmerGgufSummary {
       if (!read_u32_or_u64(out.parsed_config.swa_window)) return false;
     } else if (key == GgufKeys::kAttnSlidingPattern) {
       if (!read_u32_or_u64(out.parsed_config.global_period)) return false;
-    } else if (key == GgufKeys::kAttnRmsEps && vtype == strata::common::GgufValueType::Float32) {
+    } else if (key == GgufKeys::kAttnRmsEps) {
+      if (vtype != strata::common::GgufValueType::Float32) {err="invalid GGUF field type: "+key;return false;}
       if (!read_finite_f32(out.parsed_config.pre_norm_eps, key)) return false;
-    } else if (key == GgufKeys::kRopeFreqBase && vtype == strata::common::GgufValueType::Float32) {
+    } else if (key == GgufKeys::kRopeFreqBase) {
+      if (vtype != strata::common::GgufValueType::Float32) {err="invalid GGUF field type: "+key;return false;}
       if (!read_finite_f32(out.parsed_config.rope_theta_local, key)) return false;
-    } else if (key == GgufKeys::kFinalLogitSoftcap &&
-               vtype == strata::common::GgufValueType::Float32) {
+    } else if (key == GgufKeys::kFinalLogitSoftcap) {
+      if (vtype != strata::common::GgufValueType::Float32) {err="invalid GGUF field type: "+key;return false;}
       if (!read_finite_f32(out.parsed_config.final_logit_softcap, key)) return false;
-    } else if (key == GgufKeys::kLogitScale && vtype == strata::common::GgufValueType::Float32) {
+    } else if (key == GgufKeys::kLogitScale) {
+      if (vtype != strata::common::GgufValueType::Float32) {err="invalid GGUF field type: "+key;return false;}
       if (!read_finite_f32(out.parsed_config.output_multiplier, key)) return false;
     } else if (key == GgufKeys::kDFlashBlockSize) {
       if (!read_u32_or_u64(out.parsed_dflash.block_size)) return false;
@@ -352,19 +379,26 @@ struct GlimmerGgufSummary {
     }
   }
 
+  if (hdr.tensor_count > cursor.remaining()/32) {
+    err="GGUF tensor count exceeds remaining header";return false;
+  }
   out.tensors.reserve(static_cast<size_t>(std::min(hdr.tensor_count, kMaxTensorReserve)));
   for (uint64_t t = 0; t < hdr.tensor_count; ++t) {
     std::string tname;
     if (!cursor.read_string(tname, false, &err)) return false;
     uint32_t ndims = 0;
     if (!cursor.read_u32(ndims, &err)) return false;
-    if (ndims > strata::common::kGgufMaxTensorDims) {
+    if (ndims == 0 || ndims > strata::common::kGgufMaxTensorDims) {
       err = "tensor ndims exceeds limit for tensor: " + tname;
       return false;
     }
-    std::vector<uint64_t> dims(ndims, 0);
-    for (uint32_t d = 0; d < ndims; ++d) {
-      if (!cursor.read_u64(dims[d], &err)) return false;
+    std::vector<uint64_t> dims(ndims);
+    if (!cursor.read_le_integral_array(dims.data(),dims.size(),&err)) return false;
+    uint64_t elements=1;
+    for (uint64_t dim : dims) {
+      if (!dim || !strata::common::checked_mul_u64(elements,dim,elements)) {
+        err="invalid or overflowing GGUF tensor dimensions: "+tname; return false;
+      }
     }
     // Ported from upstream v0.2.38 (cfa9ebd3): trim trailing singleton dims (e.g. 4D GGUF [K,N,1,1] -> [K,N]).
     while (dims.size() > 1 && dims.back() == 1ULL) {
@@ -374,7 +408,7 @@ struct GlimmerGgufSummary {
     uint64_t rel_offset = 0;
     if (!cursor.read_u32(ggml_type, &err)) return false;
     if (!cursor.read_u64(rel_offset, &err)) return false;
-    out.tensors.push_back(classify_glimmer_tensor(tname, ggml_type, std::move(dims), rel_offset));
+    out.tensors.push_back(classify_glimmer_tensor_owned(std::move(tname), ggml_type, std::move(dims), rel_offset));
   }
 
   uint64_t aligned_data_off = 0;
@@ -386,58 +420,28 @@ struct GlimmerGgufSummary {
     err = "GGUF tensor data offset exceeds file size";
     return false;
   }
-  auto ggml_type_block = [](uint32_t gt, uint64_t& qk, uint64_t& bb) -> bool {
-    switch (gt) {
-      case 0:  qk = 1;   bb = 4;   return true;  // F32
-      case 1:  qk = 1;   bb = 2;   return true;  // F16
-      case 2:  qk = 32;  bb = 18;  return true;  // Q4_0
-      case 3:  qk = 32;  bb = 20;  return true;  // Q4_1
-      case 8:  qk = 32;  bb = 34;  return true;  // Q8_0
-      case 10: qk = 256; bb = 84;  return true;  // Q2_K
-      case 11: qk = 256; bb = 110; return true;  // Q3_K
-      case 12: qk = 256; bb = 144; return true;  // Q4_K
-      case 13: qk = 256; bb = 176; return true;  // Q5_K
-      case 14: qk = 256; bb = 210; return true;  // Q6_K
-      case 16: qk = 256; bb = 66;  return true;  // IQ2_XXS
-      case 17: qk = 256; bb = 74;  return true;  // IQ2_XS
-      case 18: qk = 256; bb = 98;  return true;  // IQ3_XXS
-      case 19: qk = 256; bb = 50;  return true;  // IQ1_S
-      case 21: qk = 256; bb = 110; return true;  // IQ3_S
-      case 22: qk = 256; bb = 82;  return true;  // IQ2_S
-      case 23: qk = 256; bb = 136; return true;  // IQ4_XS
-      case 29: qk = 256; bb = 56;  return true;  // IQ1_M
-      case 30: qk = 1;   bb = 2;   return true;  // BF16
-      case 42: qk = 64;  bb = 18;  return true;  // Q2_0 (GSQ-RCO)
-      default: return false;
-    }
-  };
   const uint64_t avail_payload = file_size - aligned_data_off;
   for (const auto& t : out.tensors) {
     if (t.data_offset > avail_payload) {
       err = "GGUF tensor offset exceeds file size: " + t.name;
       return false;
     }
-    uint64_t qk = 0ULL;
-    uint64_t bb = 0ULL;
-    if (ggml_type_block(t.ggml_type, qk, bb) && !t.dims.empty() && t.dims[0] > 0ULL &&
-        (t.dims[0] % qk) == 0ULL) {
-      uint64_t rows = 1ULL;
-      bool ok = true;
-      for (size_t di = 1; di < t.dims.size(); ++di) {
-        if (t.dims[di] == 0ULL || !strata::common::checked_mul_u64(rows, t.dims[di], rows)) {
-          ok = false;
-          break;
+    // Inspect every recognized *physical* wire format, including formats
+    // that this backend does not yet admit for execution.
+    if (t.data_offset % out.alignment != 0) {
+      err="GGUF tensor offset is not aligned: "+t.name;
+      return false;
+    }
+    if (const auto* layout=strata::quant::gguf_wire_layout(t.ggml_type)) {
+      uint64_t elements=1;
+      for (auto dim:t.dims)
+        if (!strata::common::checked_mul_u64(elements,dim,elements)) {
+          err="GGUF tensor element count overflow: "+t.name;return false;
         }
-      }
-      uint64_t row_b = 0ULL;
-      uint64_t total_b = 0ULL;
-      if (ok &&
-          strata::common::checked_mul_u64(t.dims[0] / qk, bb, row_b) &&
-          strata::common::checked_mul_u64(row_b, rows, total_b)) {
-        if (total_b > avail_payload - t.data_offset) {
-          err = "GGUF tensor payload exceeds file size: " + t.name;
-          return false;
-        }
+      const auto bytes=strata::quant::fixed_block_wire_bytes(layout->elements,layout->bytes,elements,t.dims[0]);
+      if (!bytes || *bytes > avail_payload-t.data_offset) {
+        err="GGUF tensor payload exceeds file size or invalid wire shape: "+t.name;
+        return false;
       }
     }
   }
@@ -467,7 +471,13 @@ struct GlimmerGgufSummary {
   struct FileCloser {
     void operator()(std::FILE* f) const noexcept { if (f) std::fclose(f); }
   };
-  std::unique_ptr<std::FILE, FileCloser> fp(std::fopen(path.c_str(), "rb"));
+#if !defined(_WIN32)
+  const int opened=fd.release();
+  std::unique_ptr<std::FILE, FileCloser> fp(::fdopen(opened,"rb"));
+  if (!fp) ::close(opened);
+#else
+  std::unique_ptr<std::FILE, FileCloser> fp(nullptr);
+#endif
   if (!fp) {
     err = "failed to open buffered GGUF stream: " + path;
     return false;
@@ -477,7 +487,10 @@ struct GlimmerGgufSummary {
   strata::common::GgufCursor cursor(fp.get(), file_size, limits);
   cursor.set_buffered_read(true);
   cursor.set_buffered_skip(gguf_fast_skip_enabled(std::getenv("STRATA_KFD_GGUF_FAST_SKIP")));
-  return inspect_glimmer_gguf_cursor(cursor, file_size, out, err);
+  GlimmerGgufSummary staged;
+  if (!inspect_glimmer_gguf_cursor(cursor,file_size,staged,err)) return false;
+  out=std::move(staged);
+  return true;
 }
 
 [[nodiscard]] inline bool inspect_glimmer_gguf_bytes(std::span<const uint8_t> bytes,
@@ -489,7 +502,10 @@ struct GlimmerGgufSummary {
   }
   strata::common::GgufCursorLimits limits;
   strata::common::GgufCursor cursor(bytes.data(), static_cast<uint64_t>(bytes.size()), limits);
-  return inspect_glimmer_gguf_cursor(cursor, static_cast<uint64_t>(bytes.size()), out, err);
+  GlimmerGgufSummary staged;
+  if (!inspect_glimmer_gguf_cursor(cursor,static_cast<uint64_t>(bytes.size()),staged,err)) return false;
+  out=std::move(staged);
+  return true;
 }
 
 }  // namespace strata::glimmer

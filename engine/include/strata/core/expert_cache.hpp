@@ -277,6 +277,9 @@ public:
 private:
 #if defined(STRATA_USE_HIP)
     bool ensure_blocking_staging(std::size_t bytes, std::string& err);
+    bool prepare_pipelined_fill(size_t payload, std::string& err);
+    bool submit_pipelined_fill(uint8_t* dst, size_t cap, const BlobPart* parts, int n,
+                               size_t payload, size_t end, bool adjacent, std::string& err);
     uint8_t* blocking_staging_ = nullptr;
     std::size_t blocking_staging_bytes_ = 0;
     static constexpr int kPipeRing = 8;
@@ -285,6 +288,8 @@ private:
     uint8_t* pipe_buf_[kPipeRing] = {};
     std::size_t pipe_buf_bytes_ = 0;
     int pipe_idx_ = 0;
+    int pipe_device_ = -1;
+    bool pipe_needs_drain_ = false;
     bool pipe_armed_[kPipeRing] = {};
 #endif
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }

@@ -85,7 +85,6 @@ inline bool avx512_all_finite(__m512 v) noexcept {
 #endif
 
 void q8_0_ref(const float* STRATA_RESTRICT x, block_q8_0* STRATA_RESTRICT y, int64_t k) {
-    assert(k % QK8_0 == 0);
     if (k <= 0 || (k % QK8_0) != 0 || x == nullptr || y == nullptr) return;
     const int64_t nb = k / QK8_0;
 
@@ -153,7 +152,6 @@ void q8_0_ref(const float* STRATA_RESTRICT x, block_q8_0* STRATA_RESTRICT y, int
 
 void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int64_t k) {
     assert(QK8_1 == 32);
-    assert(k % QK8_1 == 0);
     if (k <= 0 || (k % QK8_1) != 0 || x == nullptr || y == nullptr) return;
     const int64_t nb = k / QK8_1;
 
@@ -233,7 +231,6 @@ void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int
 }
 
 void q8_K_ref(const float* STRATA_RESTRICT x, block_q8_K* STRATA_RESTRICT y, int64_t k) {
-    assert(k % QK_K == 0);
     if (k <= 0 || (k % QK_K) != 0 || x == nullptr || y == nullptr) return;
     const int64_t nb = k / QK_K;
 
@@ -350,7 +347,6 @@ void q8_K_ref(const float* STRATA_RESTRICT x, block_q8_K* STRATA_RESTRICT y, int
 void q4_0_ref(const float* STRATA_RESTRICT x, block_q4_0* STRATA_RESTRICT y, int64_t k) {
     static const int qk = QK4_0;
 
-    assert(k % qk == 0);
     if (k <= 0 || (k % qk) != 0 || x == nullptr || y == nullptr) return;
 
     const int64_t nb = k / qk;

@@ -260,13 +260,14 @@ test('import: only chats the host does not have are taken, the ones it has are l
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-// #5359 review: a start reads only the chats saved since the index was written; an unchanged chat older than the index comes from it.
-test('a chat older than the index with the size it records is taken from the index; a newer or resized one is read', async () => {
+// A start reuses unchanged inode/stat identity and rejects changed files even with older preserved mtime.
+test('same-size and resized altered chats are both revalidated, unchanged chat stays listed', async () => {
   const dir = scratch();
   try {
     const store = createChatStore({ dir });
     await store.save('s_old', text(chat('s_old', 2, 10)));
     await store.save('s_size', text(chat('s_size', 2, 10)));
+    await store.save('s_unchanged', text(chat('s_unchanged', 2, 10)));
     const index = join(dir, 'chats', 'index.json'), old = join(dir, 'chats', 's_old.json'), resized = join(dir, 'chats', 's_size.json');
     const past = new Date(Date.now() - 60_000), now = new Date();
     // the same size, other bytes, older than the index: a start that read it would report it damaged
@@ -275,9 +276,9 @@ test('a chat older than the index with the size it records is taken from the ind
     writeFileSync(resized, 'y'.repeat(statSync(resized).size + 3)); utimesSync(resized, past, past);
     utimesSync(index, now, now);
     const restarted = createChatStore({ dir });
-    assert.deepEqual(restarted.list().chats.map(c => c.id), ['s_old'], 'taken from the index without reading the file');
-    assert.equal(restarted.rev('s_old'), 1);
-    assert.deepEqual(restarted.list().damaged, ['s_size']);
+    assert.deepEqual(restarted.list().chats.map(c => c.id), ['s_unchanged']);
+    assert.equal(restarted.rev('s_unchanged'), 1);
+    assert.deepEqual(restarted.list().damaged.sort(), ['s_old','s_size']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -92,13 +92,17 @@ struct GpuTopology {
     IpVersion nbif{};
 
     [[nodiscard]] constexpr uint32_t cu_count() const noexcept {
-        return simd_count / (simd_per_cu ? simd_per_cu : 1u) / (num_xcc ? num_xcc : 1u);
+        if(!simd_per_cu||!num_xcc||simd_count%simd_per_cu)return 0;
+        const uint32_t whole=simd_count/simd_per_cu;
+        return whole%num_xcc?0u:whole/num_xcc;
     }
     [[nodiscard]] constexpr uint32_t waves_per_cu() const noexcept {
-        return max_waves_per_simd * simd_per_cu;
+        const uint64_t n=uint64_t(max_waves_per_simd)*simd_per_cu;
+        return n<=UINT32_MAX?static_cast<uint32_t>(n):0u;
     }
     [[nodiscard]] constexpr uint32_t wave_count() const noexcept {
-        return cu_count() * waves_per_cu();
+        const uint64_t n=uint64_t(cu_count())*waves_per_cu();
+        return n<=UINT32_MAX?static_cast<uint32_t>(n):0u;
     }
     // GC 11.0.0..11.0.3 require COMPUTE_PGM_RSRC1.PRIV=1; GC 11.0.4 must leave PRIV=0
     [[nodiscard]] constexpr bool requires_rsrc1_priv_workaround() const noexcept {
@@ -126,20 +130,22 @@ struct CwsrSizes {
     constexpr uint64_t kSgrpPerCu  = 0x4000ull;  // 16 KiB
     constexpr uint64_t kLdsPerCu   = 0x10000ull; // 64 KiB
     constexpr uint64_t kHwregPerCu = 0x1000ull;  // 4 KiB
-    const uint64_t cu_cnt   = t.cu_count();
-    const uint64_t wave_cnt = t.wave_count();
-    const uint64_t xccs     = t.num_xcc ? t.num_xcc : 1ull;
-
+    // gfx1101 native support is single-XCC. Reject malformed geometry
+    // instead of truncating the ABI's 32-bit size fields and allocating
+    // too little context storage for the GPU.
+    const uint64_t cu_cnt=t.cu_count();
+    const uint64_t wave_cnt=t.wave_count();
+    if(t.num_xcc!=1u||!cu_cnt||!wave_cnt)return {};
+    const uint64_t wg=align_up((kVgprPerCu+kSgrpPerCu+kLdsPerCu+kHwregPerCu)*cu_cnt,kGpuPageSize);
+    const uint64_t ctl=align_up(12ull*wave_cnt+8ull+40ull,kGpuPageSize);
+    const uint64_t dbg=align_up(wave_cnt*32ull,64ull);
+    if(wg>UINT32_MAX||ctl>UINT32_MAX||wg+ctl>UINT32_MAX||dbg>UINT32_MAX)return {};
     CwsrSizes out{};
-    out.wg_data_size = static_cast<uint32_t>(
-        align_up((kVgprPerCu + kSgrpPerCu + kLdsPerCu + kHwregPerCu) * cu_cnt, kGpuPageSize));
-    out.ctl_stack_size = static_cast<uint32_t>(
-        align_up(12ull * wave_cnt + 8ull + 40ull, kGpuPageSize));
-    out.ctx_save_restore_size = out.wg_data_size + out.ctl_stack_size;
-    out.debug_memory_size = static_cast<uint32_t>(align_up(wave_cnt * 32ull, 64ull));
-    out.total_alloc_size = align_up(
-        (static_cast<uint64_t>(out.ctx_save_restore_size) + out.debug_memory_size) * xccs,
-        kGpuPageSize);
+    out.wg_data_size=uint32_t(wg);
+    out.ctl_stack_size=uint32_t(ctl);
+    out.ctx_save_restore_size=uint32_t(wg+ctl);
+    out.debug_memory_size=uint32_t(dbg);
+    out.total_alloc_size=align_up(wg+ctl+dbg,kGpuPageSize);
     return out;
 }
 

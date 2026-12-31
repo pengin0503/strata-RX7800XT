@@ -85,8 +85,7 @@ int main(int argc, char** argv) {
         const uint64_t sdma_fence_va = gtt_res->gpu_va + offsetof(strata::kfd::GttControlSlot, seq_ctx_done);
         sw.fence32(sdma_fence_va, 1u);
         auto s0 = std::chrono::steady_clock::now();
-        sdma_ring.submit_dwords(sdma_pkts, sw.count_dw);
-        if (!strata::kfd::spin_wait_gtt_seq(&slot->seq_ctx_done, 1u, 50'000'000u)) {
+        if (!sdma_ring.submit_dwords(sdma_pkts, sw.count_dw)||!strata::kfd::spin_wait_gtt_seq(&slot->seq_ctx_done, 1u, 50'000'000u)) {
             std::cerr << "[FAIL] SDMA v6 timeout (rptr=" << *sq_res->rptr
                       << " wptr=" << *sq_res->wptr << ")\n";
             drv.destroy_queue(*sq_res);
@@ -188,8 +187,7 @@ int main(int argc, char** argv) {
 
     for (uint32_t seq = 1; seq <= kWarmup + kIters; ++seq) {
         auto t0 = std::chrono::steady_clock::now();
-        cq_ring.submit_ib_step(ib, fence_va, seq, /*send_irq=*/false);
-        if (!strata::kfd::spin_wait_gtt_seq(&slot->seq_verify_done, seq, 5'000'000u)) {
+        if (!cq_ring.submit_ib_step(ib, fence_va, seq, /*send_irq=*/false)||!strata::kfd::spin_wait_gtt_seq(&slot->seq_verify_done, seq, 5'000'000u)) {
             std::cerr << "[FAIL] PM4 ComputeRing timeout at seq=" << seq
                       << " observed=" << slot->seq_verify_done
                       << " rptr=" << *cq_res->rptr << " wptr=" << *cq_res->wptr << "\n";
@@ -232,8 +230,7 @@ int main(int argc, char** argv) {
     sw.fence32(sdma_fence_va, 1u);
 
     auto s0 = std::chrono::steady_clock::now();
-    sdma_ring.submit_dwords(sdma_pkts, sw.count_dw);
-    if (!strata::kfd::spin_wait_gtt_seq(&slot->seq_ctx_done, 1u, 50'000'000u)) {
+    if (!sdma_ring.submit_dwords(sdma_pkts, sw.count_dw)||!strata::kfd::spin_wait_gtt_seq(&slot->seq_ctx_done, 1u, 50'000'000u)) {
         std::cerr << "[FAIL] SDMA v6 timeout (rptr=" << *sq_res->rptr
                   << " wptr=" << *sq_res->wptr << ")\n";
         drv.destroy_queue(*sq_res);

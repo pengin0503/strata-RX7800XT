@@ -22,6 +22,7 @@
 #include <cmath>
 #include "strata/ngram/cuda_ple_compact.hpp"
 #include "strata/core/cuda_dflash2_packet.hpp"
+#include "strata/core/cuda_dflash2_index.hpp"
 #include "kfd_sdma_pipeline.hpp"
 #include "pm4_ib_engine.hpp"
 #include "sdma_v6_engine.hpp"
@@ -348,10 +349,10 @@ static void test_pm4_ib_and_sdma6_packets() {
         std::array<uint32_t, 64> packets{};
         volatile uint64_t write = 0, doorbell = 0;
         pm4::ComputeRing ace{packets.data(), 63u, &write, &doorbell};
-        ace.submit_wait_ib_step(0x1000, 7, ib, 0x2000, 8);
+        KFD_CHECK(ace.submit_wait_ib_step(0x1000, 7, ib, 0x2000, 8));
         KFD_CHECK(doorbell == 19 && write == 19); // WAIT, one combined IB, RELEASE
         KFD_CHECK((packets[10] & pm4::IB_SIZE_MASK) == ib.size_dw);
-        ace.submit_wait_ib_step(0x1000, 9, projection, 0x2000, 10);
+        KFD_CHECK(ace.submit_wait_ib_step(0x1000, 9, projection, 0x2000, 10));
         KFD_CHECK((packets[29] & pm4::IB_SIZE_MASK) == projection.size_dw);
     }
 
@@ -371,7 +372,7 @@ static void test_pm4_ib_and_sdma6_packets() {
     std::array<uint32_t, 64> ring_mem{};
     volatile uint64_t wptr = 0, db = 0;
     pm4::ComputeRing ring{ring_mem.data(), 63u, &wptr, &db, 0ull};
-    ring.submit_ib_step(ib, 0x3'0000'0000ull, 42ull, false);
+    KFD_CHECK(ring.submit_ib_step(ib, 0x3'0000'0000ull, 42ull, false));
     assert(wptr == 12ull && db == 12ull); // 4 DW IB + 8 DW RELEASE_MEM
     assert(ring_mem[0] == pm4::pkt3(pm4::OP_INDIRECT_BUFFER, 3u, 0x00u));
     assert((ring_mem[3] & pm4::IB_VALID) != 0u);
@@ -380,7 +381,7 @@ static void test_pm4_ib_and_sdma6_packets() {
         std::array<uint32_t, 64> barrier{};
         volatile uint64_t write = 0, doorbell = 0;
         pm4::ComputeRing compute{barrier.data(), 63u, &write, &doorbell};
-        compute.submit_release(0x300000000ull, 42u);
+        KFD_CHECK(compute.submit_release(0x300000000ull, 42u));
         KFD_CHECK(write == 8 && doorbell == 8);
         KFD_CHECK(std::equal(barrier.begin(), barrier.begin()+8, ring_mem.begin()+4));
         KFD_CHECK((barrier[1] & pm4::REL_GCR_GL2_WB) && (barrier[1] & pm4::REL_GCR_GL2_INV));
@@ -1044,6 +1045,9 @@ static void test_mma_outputs() {
 
 static void test_hetero_relay_boundary_safety() {
     using namespace hetero;
+    KFD_CHECK(valid_hetero_upload_phase(true,false));
+    KFD_CHECK(!valid_hetero_upload_phase(false,false));
+    KFD_CHECK(!valid_hetero_upload_phase(true,true));
     KFD_CHECK(valid_hetero_step(HeteroStepMode::I8_F32,1,64,64,512,1,0,false));
     KFD_CHECK(valid_hetero_step(HeteroStepMode::I8_F16,512,64,64,512,1,511,true));
     KFD_CHECK(valid_hetero_step(HeteroStepMode::I8_F32,32,63,64,512,0,0,true));
@@ -1078,6 +1082,20 @@ static void test_hetero_relay_boundary_safety() {
 
 static void test_cuda_ffn_execution_safety() {
     using namespace cuda_ffn;
+    constexpr auto pmax=uint64_t(std::numeric_limits<ptrdiff_t>::max());
+    KFD_CHECK(weight_upload_span_valid(4,16,32));
+    KFD_CHECK(weight_upload_span_valid(4,16,0));
+    KFD_CHECK(weight_upload_span_valid(1,16,pmax));
+    KFD_CHECK(!weight_upload_span_valid(2,16,pmax));
+    KFD_CHECK(!weight_upload_span_valid(2,16,pmax+1));
+    KFD_CHECK(!weight_upload_span_valid(pmax,16,16));
+    KFD_CHECK(!weight_upload_span_valid(4,16,15));
+    KFD_CHECK(!weight_upload_span_valid(0,16,16));
+    KFD_CHECK(!weight_upload_span_valid(1,0,0));
+    KFD_CHECK(ffn_upload_resident_fits(100,20,30,40,10));
+    KFD_CHECK(!ffn_upload_resident_fits(UINT64_MAX-10,1,2,3,5));
+    KFD_CHECK(!ffn_upload_resident_fits(0,UINT64_MAX,1,0,0));
+    KFD_CHECK(!ffn_upload_resident_fits(0,1,2,UINT64_MAX,0));
     KFD_CHECK(valid_cuda_ffn_geometry(1,256,256,1));
     KFD_CHECK(valid_cuda_ffn_geometry(64,6656,6144,256));
     KFD_CHECK(!valid_cuda_ffn_geometry(0,256,256,1));
@@ -1648,6 +1666,78 @@ static void test_df2_execution_bounds() {
     KFD_CHECK(df2_cuda_anchor_valid(99,100));
 }
 
+static void test_df2_cuda_pack_index() {
+    using namespace strata::core;
+    Df2CudaPackIndex dst;
+    std::string err;
+    const std::string valid="cfg hidden 2048\ncfg layers 5\ncfg rope_theta 1e7\ncfg eps 1e-6\n"
+        "cfg block 8\ncfg conv_kernel 2\ncfg taps 19,23,27,31,35\ncfg source future_model_v2\n"
+        "cfg other future\nt fc.weight q4_0 2048 10240 0 11796480\nend\n     ";
+    KFD_CHECK(parse_df2_cuda_pack_index(valid,dst,err));
+    KFD_CHECK(dst.N==2048 && dst.L==5 && dst.theta==1e7f && dst.taps.size()==5);
+    KFD_CHECK(dst.tensors.size()==1 && dst.total_blob==11796480 && dst.source=="future_model_v2");
+    const std::vector<std::string> bad={
+        "cfg hidden 2048xyz\nend\n",
+        "cfg hidden 999999999999999999999999\nend\n",
+        "cfg rope_theta nan\nend\n", "cfg eps 1e-999\nend\n",
+        "cfg hidden 2048\ncfg hidden 2560\nend\n",
+        "cfg taps 19,,23\nend\n", "cfg taps 19,\nend\n",
+        "cfg taps -1,23\nend\n", "cfg taps 19junk\nend\n",
+        "cfg block 4\nend\n", "cfg conv_kernel 3\nend\n",
+        "t a q4_0 1 1 18446744073709551615 1\nend\n",
+        "t a q4_0 999999999999999999999999 1 0 1\nend\n",
+        "t a q4_0 1 1 -1 1\nend\n", "t a q4_0 1 1 0 0\nend\n",
+        "t a q4_0 1 1 0 1 extra\nend\n", "t a q4_0 1 1 0 1\n",
+        "t a q4_0 1 1 0 1\nt a q4_0 1 1 16 1\nend\n",
+        "end\nt a q4_0 1 1 0 1\n", "cfg hidden 2048\nunknown\nend\n"
+    };
+    for(auto x:bad) {
+        if(x.rfind("cfg ",0)==0 && x.find("\nt ")==std::string::npos)
+            x.insert(x.rfind("end"),"t a q4_0 1 1 0 16\n");
+        KFD_CHECK(!parse_df2_cuda_pack_index(x,dst,err));
+        KFD_CHECK(!err.empty() && dst.N==2048 && dst.total_blob==11796480);
+    }
+    KFD_CHECK(!parse_df2_cuda_pack_index(std::string("cfg hidden 2048\0junk\nend\n",25),dst,err));
+    KFD_CHECK(parse_df2_cuda_pack_index("cfg taps 0,1\r\nt a q8_0 1 32 0 34\r\nend\r\n",dst,err));
+    KFD_CHECK(dst.taps.size()==2 && dst.total_blob==34);
+    KFD_CHECK(parse_df2_cuda_pack_index("cfg tap_kind layer_input\nt a q8_0 1 32 0 34\nend\n",dst,err));
+    KFD_CHECK(dst.tap=="block-input");
+    KFD_CHECK(!parse_df2_cuda_pack_index("cfg tap output\ncfg tap_kind layer_input\nt a q8_0 1 32 0 34\nend\n",dst,err));
+    KFD_CHECK(!parse_df2_cuda_pack_index("cfg tap_kind future_unknown\nt a q8_0 1 32 0 34\nend\n",dst,err));
+    KFD_CHECK(!parse_df2_cuda_pack_index("t a q8_0 1 32 0 34\nt b f32 1 1 32 4\nend\n",dst,err));
+    KFD_CHECK(!parse_df2_cuda_pack_index("t a q8_0 1 32 1 34\nend\n",dst,err));
+    KFD_CHECK(df2_cuda_device_ordinal_admitted(1,2) && !df2_cuda_device_ordinal_admitted(2,2));
+    KFD_CHECK(!df2_cuda_device_ordinal_admitted(-1,2) && !df2_cuda_device_ordinal_admitted(0,0));
+}
+
+static void test_df2_cuda_head_stage_contract() {
+    using namespace strata::core;
+    const auto plain=Df2CudaHeadWorkspace::make(95000,false,false);
+    KFD_CHECK(plain.logits_elems==7*95000 && plain.topk_words==7*64*16*2);
+    KFD_CHECK(plain.screen_elems==0 && plain.stage_rows==0);
+    const auto screened=Df2CudaHeadWorkspace::make(95000,true,true);
+    KFD_CHECK(screened.logits_elems==0 && screened.topk_words==0);
+    KFD_CHECK(screened.screen_elems==95000*32 && screened.stage_rows==4096);
+    KFD_CHECK(!Df2CudaHeadWorkspace::make(0,true,true).valid());
+    KFD_CHECK(!Df2CudaHeadWorkspace::make(int64_t(INT32_MAX)+1,true,true).valid());
+    for(int rows:{1,4095,4096,4097,95000,248320}) {
+        const auto all=Df2CudaHeadWorkspace::make(rows,true,false);
+        const auto chunk=Df2CudaHeadWorkspace::make(rows,true,true);
+        KFD_CHECK(all.stage_rows==size_t(rows) && chunk.stage_rows<=4096);
+        size_t offset=0;
+        for(size_t first=0;first<size_t(rows);) {
+            const auto part=chunk.stage(first);
+            KFD_CHECK(part.rows>0 && part.rows<=chunk.stage_rows);
+            KFD_CHECK(part.element_offset==offset);
+            KFD_CHECK(part.elements==part.rows*32);
+            offset+=part.elements;
+            first+=part.rows;
+        }
+        KFD_CHECK(offset==all.screen_elems && offset==chunk.screen_elems);
+        KFD_CHECK(chunk.stage(size_t(rows)).rows==0);
+    }
+}
+
 static void test_df2_cuda_pack_contract() {
     using namespace strata::core;
     const auto qwen = Df2CudaPackGeometry::make(2048,16,2,128,6144,16,5,2048,248320);
@@ -1799,6 +1889,28 @@ static void test_cuda_lm_upload_layout() {
     KFD_CHECK(!CudaLmUploadLayout::make(31,3360,true).valid());
     KFD_CHECK(!CudaLmUploadLayout::make(32,UINT64_MAX,true).valid());
     KFD_CHECK(!CudaLmUploadLayout::make(32,MiB,true).valid());
+}
+
+static void test_hetero_cuda_geometry_admission() {
+    using namespace hetero;
+    constexpr HeteroExecutionShape max_grid{65535u*256,1,1};
+    constexpr HeteroExecutionShape bad_grid{65536u*256,1,1};
+    constexpr HeteroExecutionShape bad_index{65535u*256,1,256};
+    KFD_CHECK(max_grid.valid() && !bad_grid.valid() && !bad_index.valid());
+    constexpr HeteroExecutionShape normal{4096,52,256};
+    KFD_CHECK(normal.max_nv_blocks()==uint32_t(INT32_MAX)/256/256);
+    KFD_CHECK(normal.cuda_reserve(0)==UINT64_MAX);
+    KFD_CHECK(normal.cuda_reserve(257)==UINT64_MAX);
+    const uint32_t cap=normal.max_nv_blocks()*256;
+    KFD_CHECK(normal.cuda_reserve(cap)!=UINT64_MAX);
+    KFD_CHECK(normal.cuda_reserve(cap+256)==UINT64_MAX);
+    KFD_CHECK(!HeteroSplitPlan::compute(int32_t(cap+2048),normal.max_nv_blocks()+1,false,1ull<<40,
+                                       0,UINT64_MAX,UINT64_MAX,true,normal).enabled);
+    KFD_CHECK(HeteroSplitPlan::compute(int32_t(cap+2048),normal.max_nv_blocks(),false,1ull<<40,
+                                      0,UINT64_MAX,UINT64_MAX,true,normal).enabled);
+    KFD_CHECK(!CudaLmUploadLayout::make(32,uint64_t(PTRDIFF_MAX)/32+1,false).valid());
+    KFD_CHECK(!CudaLmUploadLayout::make(32,uint64_t(PTRDIFF_MAX)/32+1,true).valid());
+    KFD_CHECK((CudaFfnIntermediateLayout{UINT32_MAX,UINT32_MAX}.total_bytes(true,true)==UINT64_MAX));
 }
 
 static void test_generic_lm_partition() {
@@ -2447,11 +2559,14 @@ int main() {
     test_ampere_execution_receipt();
     test_cuda_ple_compact();
     test_df2_execution_bounds();
+    test_df2_cuda_pack_index();
+    test_df2_cuda_head_stage_contract();
     test_df2_cuda_pack_contract();
     test_df2_relay_packet();
     test_cuda_ple_dedup();
     test_df2_context_pipeline();
     test_cuda_lm_upload_layout();
+    test_hetero_cuda_geometry_admission();
     test_generic_lm_partition();
     test_df2_sm86_work_plan();
     test_df2_attention_tiles();

@@ -7,6 +7,9 @@
 #pragma once
 
 #include <cstdint>
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <limits>
 #include <cstring>
 #include <stdexcept>
@@ -132,6 +135,8 @@ public:
 
     void open(const std::string& path) {
         close();
+        if (path.empty() || path.find('\0') != std::string::npos)
+            throw std::runtime_error("Mix1Reader: empty or NUL-containing path");
         path_ = path;
 #ifdef _WIN32
         const int wlen = MultiByteToWideChar(CP_UTF8, 0, path_.c_str(), -1, nullptr, 0);
@@ -211,6 +216,7 @@ public:
         size_ = 0;
         str_off_ = 0;
         str_bytes_ = 0;
+        data_off_ = data_bytes_ = 0;
         arch_id_.clear();
         model_name_.clear();
         quant_.clear();
@@ -249,11 +255,13 @@ public:
     }
 
     const uint8_t* plane_ptr(const Mix1Entry& e, const char* role, uint64_t* out_bytes = nullptr) const {
+        if (out_bytes) *out_bytes = 0;
         const auto& enc = encodings_.at(e.enc_index);
         const int idx = enc.find_plane(role);
         if (idx < 0 || idx >= (int)e.planes.size()) return nullptr;
         const auto& sp = e.planes[idx];
-        if (sp.offset > size_ || sp.nbytes > size_ - sp.offset) {
+        if (!contains(data_off_, data_bytes_, sp.offset, sp.nbytes) ||
+            !contains(e.offset, e.nbytes, sp.offset, sp.nbytes)) {
             throw std::runtime_error("Mix1Reader: plane out of bounds for " + e.name);
         }
         if (out_bytes) *out_bytes = sp.nbytes;
@@ -261,6 +269,10 @@ public:
     }
 
 private:
+    static bool contains(uint64_t base, uint64_t len, uint64_t off, uint64_t bytes) noexcept {
+        return off >= base && off - base <= len && bytes <= len - (off - base);
+    }
+
     template <typename T>
     T read_at(uint64_t off) const {
         if (off > size_ || sizeof(T) > size_ - off) {
@@ -307,6 +319,26 @@ private:
             sec_off[i] = read_at<uint64_t>(56 + (uint64_t)i * 16);
             sec_cnt[i] = read_at<uint64_t>(56 + (uint64_t)i * 16 + 8);
         }
+        // The physical widths of all known sections. Metadata section 1
+        // remains opaque (unused here); do not guess its record layout.
+        constexpr uint64_t widths[8] = {1,0,kMix1EntrySize,kMix1PlaneSize,kMix1EncSize,1,kMix1ProfSize,1};
+        std::array<std::pair<uint64_t,uint64_t>,7> spans{};
+        size_t nspans = 0;
+        for (size_t i = 0; i < 8; ++i) {
+            if (!sec_cnt[i]) continue;
+            if (sec_off[i] < kMix1HeaderSize || sec_off[i] > size_)
+                throw std::runtime_error("Mix1Reader: section overlaps header or EOF");
+            if (!widths[i]) continue;
+            if (sec_cnt[i] > (size_ - sec_off[i]) / widths[i])
+                throw std::runtime_error("Mix1Reader: section exceeds file");
+            spans[nspans++] = {sec_off[i], sec_off[i] + sec_cnt[i] * widths[i]};
+        }
+        std::sort(spans.begin(),spans.begin()+nspans);
+        for (size_t i = 1; i < nspans; ++i)
+            if (spans[i].first < spans[i-1].second)
+                throw std::runtime_error("Mix1Reader: overlapping sections");
+        data_off_ = sec_off[7];
+        data_bytes_ = sec_cnt[7];
         str_off_ = sec_off[0];
         str_bytes_ = sec_cnt[0];
         if (str_bytes_ == 0 || str_off_ > size_ || str_bytes_ > size_ - str_off_) {
@@ -341,6 +373,11 @@ private:
                 const uint64_t pb = base + 56 + (uint64_t)p * 64;
                 auto& pd = ev.planes[(size_t)p];
                 pd.role = fixed_str(base_ + pb, 24);
+                if (pd.role.empty())
+                    throw std::runtime_error("Mix1Reader: empty encoding plane role");
+                for (int j=0; j<p; ++j)
+                    if (ev.planes[static_cast<size_t>(j)].role == pd.role)
+                        throw std::runtime_error("Mix1Reader: duplicate encoding plane role");
                 pd.dtype_id = read_at<uint32_t>(pb + 24);
                 pd.kind = read_at<uint32_t>(pb + 28);
                 pd.block[0] = read_at<int64_t>(pb + 32);
@@ -361,6 +398,8 @@ private:
         if (pl_cnt > 0 && (pl_off > size_ || pl_cnt > (size_ - pl_off) / kMix1PlaneSize)) {
             throw std::runtime_error("Mix1Reader: plane section out of bounds");
         }
+        if (dir_cnt > static_cast<uint64_t>(INT32_MAX))
+            throw std::runtime_error("Mix1Reader: directory index exceeds int32");
         entries_.resize((size_t)dir_cnt);
         by_name_.reserve((size_t)dir_cnt);
         for (uint64_t i = 0; i < dir_cnt; ++i) {
@@ -368,6 +407,7 @@ private:
             auto& e = entries_[(size_t)i];
             e.index = (int32_t)i;
             e.name = str_at(read_at<uint64_t>(b + 0));
+            if (e.name.empty()) throw std::runtime_error("Mix1Reader: empty tensor name");
             e.quantizer = str_at(read_at<uint64_t>(b + 8));
             e.options = str_at(read_at<uint64_t>(b + 16));
             e.enc_index = read_at<uint32_t>(b + 24);
@@ -381,6 +421,9 @@ private:
                     throw std::runtime_error("Mix1Reader: non-positive shape dim for " + e.name);
                 }
             }
+            const int64_t rows = e.rows();
+            if (rows == 0 || rows > INT64_MAX / e.cols())
+                throw std::runtime_error("Mix1Reader: tensor shape product overflow for " + e.name);
             e.layer = read_at<int32_t>(b + 80);
             e.expert = read_at<int32_t>(b + 84);
             e.slot = read_at<int32_t>(b + 88);
@@ -388,7 +431,7 @@ private:
             const uint64_t pfirst = read_at<uint64_t>(b + 96);
             e.offset = read_at<uint64_t>(b + 104);
             e.nbytes = read_at<uint64_t>(b + 112);
-            if (e.offset > size_ || e.nbytes > size_ - e.offset) {
+            if (!contains(data_off_,data_bytes_,e.offset,e.nbytes)) {
                 throw std::runtime_error("Mix1Reader: tensor byte span out of file range for " + e.name);
             }
             if (pfirst > pl_cnt || n_pl > pl_cnt - pfirst ||
@@ -400,10 +443,18 @@ private:
                 const uint64_t pb = pl_off + (pfirst + p) * kMix1PlaneSize;
                 e.planes[p].offset = read_at<uint64_t>(pb + 0);
                 e.planes[p].nbytes = read_at<uint64_t>(pb + 8);
-                if (e.planes[p].offset > size_ || e.planes[p].nbytes > size_ - e.planes[p].offset) {
+                if (!contains(e.offset,e.nbytes,e.planes[p].offset,e.planes[p].nbytes)) {
                     throw std::runtime_error("Mix1Reader: plane span out of file range for " + e.name);
                 }
             }
+            // A tensor's different planes are different components, not
+            // aliases of arbitrary payload bytes in an adjacent plane.
+            for (size_t p=0; p<e.planes.size(); ++p)
+                for (size_t q=0; q<p; ++q) {
+                    const auto& a=e.planes[p]; const auto& b=e.planes[q];
+                    if (a.nbytes && b.nbytes && a.offset < b.offset+b.nbytes && b.offset < a.offset+a.nbytes)
+                        throw std::runtime_error("Mix1Reader: overlapping tensor planes for " + e.name);
+                }
             if (!by_name_.emplace(std::string_view(e.name), i).second) {
                 throw std::runtime_error("Mix1Reader: duplicate entry name " + e.name);
             }
@@ -435,6 +486,9 @@ private:
                 throw std::runtime_error("Mix1Reader: vocab token table out of bounds");
             }
             if (nt > 0) {
+                for (int32_t id : {vocab_bos_,vocab_eos_,vocab_eot_,vocab_pad_})
+                    if (id < -1 || (id >= 0 && static_cast<uint32_t>(id) >= nt))
+                        throw std::runtime_error("Mix1Reader: special token ID exceeds vocabulary");
                 vocab_tokens_.resize(nt);
                 for (uint32_t i = 0; i < nt; ++i) {
                     const uint64_t rel = read_at<uint64_t>(tok_text_off + static_cast<uint64_t>(i) * 8u);
@@ -456,6 +510,8 @@ private:
             profile_[(size_t)i].expert = read_at<int32_t>(pb + 4);
             profile_[(size_t)i].weight = read_at<float>(pb + 8);
             profile_[(size_t)i].score = read_at<float>(pb + 12);
+            if (!std::isfinite(profile_[(size_t)i].weight) || !std::isfinite(profile_[(size_t)i].score))
+                throw std::runtime_error("Mix1Reader: non-finite expert profile");
         }
     }
 
@@ -470,6 +526,7 @@ private:
 #endif
     uint64_t str_off_ = 0;
     uint64_t str_bytes_ = 0;
+    uint64_t data_off_ = 0, data_bytes_ = 0;
     std::string arch_id_;
     std::string model_name_;
     std::string quant_;

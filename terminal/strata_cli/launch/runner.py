@@ -307,7 +307,7 @@ def _inside(path: Path, folder: Path) -> bool:
 def _mix_inputs(cfg: dict) -> tuple[str, str]:
     """Legacy MIX uses top-level paths instead of the native argv. Keep these aliases in sync with prepare_mix_serve_launch."""
     model = str(cfg.get("model") or cfg.get("mix_model") or "")
-    if model.lower().endswith(".mix") or cfg.get("engine_kind") == "strata-mix" or str(cfg.get("arch")).endswith("_mix1"):
+    if model.lower().endswith((".mix", ".mix1")) or cfg.get("engine_kind") == "strata-mix" or str(cfg.get("arch")).endswith("_mix1"):
         return model, str(cfg.get("ple") or cfg.get("ple_path") or "")
     return "", ""
 
@@ -315,7 +315,7 @@ def _mix_inputs(cfg: dict) -> tuple[str, str]:
 def files_present(cfg: dict) -> list[str]:
     """The model files a run config names that are missing, each checked once (Swift can reuse shard 1 as PLE)."""
     args = [str(a) for a in cfg.get("args") or []]
-    files = [arg for arg in args if arg.lower().endswith((".gguf", ".strata", ".mix"))]
+    files = [arg for arg in args if arg.lower().endswith((".gguf", ".strata", ".mix", ".mix1"))]
     files.extend(path for path in _mix_inputs(cfg) if path)
     for i, flag in enumerate(args[:-1]):
         if flag not in ("--pack", "--mtp"):
@@ -1651,7 +1651,7 @@ class Runner:
                 mix, _ = _mix_inputs(cfg)
                 primary = [mix] if mix else [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "--native"]
                 if not primary:
-                    primary = [a for a in args if a.lower().endswith((".gguf", ".strata", ".mix"))]
+                    primary = [a for a in args if a.lower().endswith((".gguf", ".strata", ".mix", ".mix1"))]
                 model_files = [Path(a).expanduser().resolve() for a in dict.fromkeys(primary)]
                 if not model_files or not all(_inside(g, folder) for g in model_files):
                     return False
@@ -1707,7 +1707,7 @@ class Runner:
             if not p.is_dir():
                 return p
             from strata_control.models import is_primary_gguf
-            return min((f for f in p.iterdir() if (is_primary_gguf(f.name) or f.suffix.lower() == ".mix") and f.is_file()), default=None)
+            return min((f for f in p.iterdir() if (is_primary_gguf(f.name) or f.suffix.lower() in (".mix", ".mix1")) and f.is_file()), default=None)
         except OSError:
             return None
 

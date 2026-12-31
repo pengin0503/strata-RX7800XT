@@ -132,7 +132,7 @@ struct HeteroSplitPlan {
         if (execution.valid()) {
             // Monotone in k: each extra block adds resident weights and
             // intermediates. Find the true contiguous feasible range in O(log I).
-            uint32_t low = 0, high = max_blocks_for_nv;
+            uint32_t low=0, high=std::min(max_blocks_for_nv,execution.max_nv_blocks());
             while (low < high) {
                 const uint32_t mid = low + (high - low + 1u)/2u;
                 const uint64_t reserve = execution.cuda_reserve(mid * kQkBlockSize);
@@ -305,6 +305,12 @@ static_assert(sizeof(GttHeteroSyncBlock) == (kMaxHeteroLayers + 1) * 128);
 // relay selects a single stream or pipelined chunks from the live row count.
 enum class HeteroStepMode : uint8_t { I8_F32, I8_F16 };
 
+// Weight upload mutates graph pointers and CUDA stream/event ownership.
+// Once the dedicated relay worker exists, those operations are no longer
+// allowed through the coordinator's loading API.
+[[nodiscard]] constexpr bool valid_hetero_upload_phase(bool active,bool worker_started) noexcept {
+    return active&&!worker_started;
+}
 [[nodiscard]] constexpr bool valid_hetero_step(HeteroStepMode mode,int32_t m,uint32_t layers,
     uint32_t layer_cap,int32_t row_cap,int32_t lm_rows,int32_t lm_offset,bool split_lm) noexcept {
     if((mode!=HeteroStepMode::I8_F32&&mode!=HeteroStepMode::I8_F16)||m<=0||m>row_cap||
@@ -434,13 +440,17 @@ public:
     }
 
     bool upload_layer(const cuda_ffn::LayerUploadDesc& desc, std::string* err = nullptr) {
+        if(!valid_hetero_upload_phase(active_,worker_.joinable())) {
+            if(err)*err="Hetero2GpuRuntime weight upload outside loading phase";
+            return false;
+        }
         return cuda_eng_.upload_layer(desc, err);
     }
 
     bool upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int32_t V_offset,
                             float out_mult, std::string* err = nullptr) {
-        if (!active_) {
-            if (err) *err = "Hetero2GpuRuntime not active";
+        if(!valid_hetero_upload_phase(active_,worker_.joinable())) {
+            if(err)*err="Hetero2GpuRuntime LM upload outside loading phase";
             return false;
         }
         return cuda_eng_.upload_lm_head_q6k(raw_q6k, V_nv, V_offset, out_mult, err);

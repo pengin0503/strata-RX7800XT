@@ -2937,6 +2937,9 @@ struct CudaFfnEngine::Impl {
 
     // Optional 70/30 Vocab-Parallel Q6_K LM-Head slice on RTX 3060 (Pillar 2C)
     static constexpr int32_t kLmMaxRows = hetero::kCudaLmMaxRows;
+    // Upload staging retains ownership if a failed DMA cannot be fenced.
+    uint8_t*          d_lm_upload_tmp{nullptr};
+    uint8_t*          h_lm_upload_tmp{nullptr};
     uint8_t*          d_lm_w{nullptr};
     uint64_t          lm_resident_bytes{0};
     int32_t           lm_v_nv{0};
@@ -3368,7 +3371,7 @@ struct CudaFfnEngine::Impl {
         cudaGraph_t graph = nullptr;
         const auto end = cudaStreamEndCapture(stream_comp, &graph);
         if (ce == cudaSuccess) ce = end;
-        if (ce == cudaSuccess) ce = cudaGraphInstantiateWithFlags(&target.exec, graph, 0);
+        if(ce==cudaSuccess)ce=graph?cudaGraphInstantiateWithFlags(&target.exec,graph,0):cudaErrorUnknown;
         if (graph) (void)cudaGraphDestroy(graph);
         if (ce != cudaSuccess) return ce;
         target.shape=shape;
@@ -3439,6 +3442,8 @@ struct CudaFfnEngine::Impl {
         if (lm_graph_m1)  { (void)cudaGraphExecDestroy(lm_graph_m1);  lm_graph_m1  = nullptr; }
         if (lm_graph_m16) { (void)cudaGraphExecDestroy(lm_graph_m16); lm_graph_m16 = nullptr; }
         if (lm_graph_m32) { (void)cudaGraphExecDestroy(lm_graph_m32); lm_graph_m32 = nullptr; }
+        free_dev(d_lm_upload_tmp);
+        free_pin(h_lm_upload_tmp);
         free_dev(d_lm_w);
         free_dev(d_lm_x_f16);
         free_dev(d_lm_part_val);
@@ -3701,18 +3706,30 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
     const uint64_t exp_d = ffn_quant::matrix_bytes(desc.qt_down, d.H, d.I_nv);
     if (!exp_g || !exp_u || !exp_d || desc.bytes_gate != exp_g || desc.bytes_up != exp_u || desc.bytes_down != exp_d ||
         !desc.raw_gate || !desc.raw_up || !desc.raw_down ||
-        (desc.down_stride && desc.down_stride < exp_d / d.H)) {
+        !weight_upload_span_valid(d.I_nv,exp_g/d.I_nv,0) ||
+        !weight_upload_span_valid(d.I_nv,exp_u/d.I_nv,0) ||
+        !weight_upload_span_valid(d.H,exp_d/d.H,desc.down_stride)) {
         if (err) *err = "Layer slice byte size mismatch";
         return false;
     }
 
+    if (std::max({desc.bytes_gate / d.I_nv, desc.bytes_up / d.I_nv,
+                  desc.bytes_down / d.H}) > Impl::kUploadSlotBytes / 8) {
+        if (err) *err = "FFN row group exceeds tiled upload capacity";
+        return false;
+    }
+    const bool allocate_gu=d.compact_scratch && !d.d_g_f32 &&
+        ampere_needs_generic_gu(d.fuse_mixed_m1,1,desc.qt_gate,desc.qt_up,d.fuse_q6_gu);
+    const hetero::CudaFfnIntermediateLayout layout{static_cast<uint32_t>(d.max_batch),
+                                                  static_cast<uint32_t>(d.I_nv)};
+    if(!ffn_upload_resident_fits(d.vram_used,exp_g,exp_u,exp_d,allocate_gu?2*layout.gu_bytes():0)) {
+        if(err)*err="CUDA FFN cumulative resident bytes overflow";
+        return false;
+    }
     cudaError_t ce = cudaSetDevice(d.device_index);
     if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaSetDevice"); return false; }
 
-    if (d.compact_scratch && !d.d_g_f32 &&
-        ampere_needs_generic_gu(d.fuse_mixed_m1,1,desc.qt_gate,desc.qt_up,d.fuse_q6_gu)) {
-        const hetero::CudaFfnIntermediateLayout layout{static_cast<uint32_t>(d.max_batch),
-                                                        static_cast<uint32_t>(d.I_nv)};
+    if(allocate_gu) {
         float *g = nullptr, *u = nullptr;
         ce = cudaMalloc(&g,layout.gu_bytes());
         if (ce == cudaSuccess) ce = cudaMalloc(&u,layout.gu_bytes());
@@ -3729,17 +3746,20 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
     // Every Tile8 group is independent; a full-matrix raw duplicate is unnecessary.
     const uint64_t max_b = std::min<uint64_t>(Impl::kUploadSlotBytes,
                                               std::max({desc.bytes_gate, desc.bytes_up, desc.bytes_down}));
-    if (std::max({desc.bytes_gate / d.I_nv, desc.bytes_up / d.I_nv,
-                  desc.bytes_down / d.H}) > Impl::kUploadSlotBytes / 8) {
-        if (err) *err = "FFN row group exceeds tiled upload capacity";
-        return false;
-    }
     if (!d.h_upload_stg) {
         ce = cudaHostAlloc(&d.h_upload_stg, 2 * Impl::kUploadSlotBytes, cudaHostAllocDefault);
         if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaHostAlloc upload_stg"); return false; }
     }
     if (max_b > d.d_repack_cap) {
-        if (d.d_repack_tmp) { (void)cudaFree(d.d_repack_tmp); d.d_repack_tmp = nullptr; }
+        if(d.d_repack_tmp) {
+            ce=cudaFree(d.d_repack_tmp);
+            if(ce!=cudaSuccess) {
+                d.execution_fault.poison();
+                if(err)*err=cuda_err_str(ce,"free old upload scratch");
+                return false;
+            }
+            d.d_repack_tmp=nullptr;
+        }
         d.d_repack_cap = 0;
         ce = cudaMalloc(&d.d_repack_tmp, max_b);
         if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaMalloc repack_tmp"); return false; }
@@ -3756,9 +3776,13 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
     // until a successful fence/free; an incomplete failed pointer cannot be
     // overwritten on retry and remains visible to destroy().
     auto rollback=[&]() {
-        if(cudaStreamSynchronize(d.stream_comp)!=cudaSuccess)return false;
+        if(cudaStreamSynchronize(d.stream_comp)!=cudaSuccess){
+            d.execution_fault.poison();return false;
+        }
         auto release=[&](uint8_t*& ptr,uint64_t bytes) {
-            if(ptr&&cudaFree(ptr)==cudaSuccess){ptr=nullptr;d.vram_used-=bytes;}
+            if(!ptr)return;
+            if(cudaFree(ptr)==cudaSuccess){ptr=nullptr;d.vram_used-=bytes;}
+            else d.execution_fault.poison();
         };
         release(lv.d_gate,desc.bytes_gate);release(lv.d_up,desc.bytes_up);release(lv.d_down,desc.bytes_down);
         return false;
@@ -3856,7 +3880,8 @@ bool CudaFfnEngine::upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int
     if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaSetDevice"); return false; }
 
     ce=cudaStreamSynchronize(d.stream_comp);
-    if (ce!=cudaSuccess || d.lm_resident_bytes>d.vram_used) {
+    if (ce!=cudaSuccess || d.lm_resident_bytes>d.vram_used || d.d_lm_upload_tmp || d.h_lm_upload_tmp) {
+        d.execution_fault.poison();
         if(err)*err="LM-Head prior fence/accounting failed"; return false;
     }
     const int32_t nb=d.H/256;
@@ -3865,7 +3890,8 @@ bool CudaFfnEngine::upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int
     const uint64_t total_bytes=uint64_t{static_cast<uint32_t>(V_nv)}*row_bytes;
     const uint64_t resident=hetero::HeteroExecutionShape::sat_add(total_bytes,
         hetero::cuda_lm_live_device_bytes(static_cast<uint32_t>(d.H),static_cast<uint32_t>(V_nv)));
-    if(!layout.valid() || resident==UINT64_MAX || resident>UINT64_MAX-(d.vram_used-d.lm_resident_bytes)) {
+    if(!layout.valid() || !weight_upload_span_valid(V_nv,row_bytes,0) ||
+       resident==UINT64_MAX || resident>UINT64_MAX-(d.vram_used-d.lm_resident_bytes)) {
         if(err)*err="LM-Head upload/resident geometry exceeds capacity contract"; return false;
     }
     const int32_t n_tiles=V_nv/32;
@@ -3899,12 +3925,18 @@ bool CudaFfnEngine::upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int
     }
 
     const size_t chunk_bytes=layout.device_bytes();
-    uint8_t* d_tmp=nullptr;
-    uint8_t* h_tmp=nullptr;
+    auto& d_tmp=d.d_lm_upload_tmp;
+    auto& h_tmp=d.h_lm_upload_tmp;
+    auto release_tmp=[&]() {
+        bool ok=true;
+        if(d_tmp){if(cudaFree(d_tmp)==cudaSuccess)d_tmp=nullptr;else ok=false;}
+        if(h_tmp){if(cudaFreeHost(h_tmp)==cudaSuccess)h_tmp=nullptr;else ok=false;}
+        if(!ok)d.execution_fault.poison();
+        return ok;
+    };
     if((ce=cudaMalloc(&d_tmp,chunk_bytes))!=cudaSuccess ||
        (ce=cudaHostAlloc(&h_tmp,layout.host_bytes(),cudaHostAllocDefault))!=cudaSuccess) {
-        if(d_tmp)(void)cudaFree(d_tmp);
-        if(h_tmp)(void)cudaFreeHost(h_tmp);
+        (void)release_tmp();
         free_lm(); if(err)*err=cuda_err_str(ce,"LM-Head repack scratch alloc");return false;
     }
     const auto t0=std::chrono::steady_clock::now();
@@ -3937,8 +3969,17 @@ bool CudaFfnEngine::upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int
         }
     }
     const auto drained=cudaStreamSynchronize(d.stream_comp);
-    if(ce==cudaSuccess)ce=drained;
-    (void)cudaFree(d_tmp);(void)cudaFreeHost(h_tmp);
+    if(drained!=cudaSuccess) {
+        // Unknown DMA completion: retain both temporary buffers and resident
+        // partial weights as engine-owned, unusable until destroy/init.
+        d.execution_fault.poison();
+        if(err)*err=cuda_err_str(drained,"LM-Head upload fence");
+        return false;
+    }
+    if(!release_tmp()) {
+        if(err)*err="LM-Head staging release failed";
+        return false;
+    }
     if(!uploaded || ce!=cudaSuccess) {
         free_lm(); if(err)*err=ce==cudaSuccess?"LM-Head invalid upload chunk":cuda_err_str(ce,"LM-Head repack");
         return false;
@@ -4022,19 +4063,39 @@ int32_t CudaFfnEngine::lm_head_v_offset() const noexcept { return impl_ ? impl_-
 bool CudaFfnEngine::finalize_uploads(std::string* err, int32_t replay_rows) {
     auto& d = *impl_;
     if (!d.initialized || !d.execution_fault.ready()) return false;
-    cudaError_t ce = cudaSetDevice(d.device_index);
-    if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaSetDevice"); return false; }
-    if (d.d_repack_tmp) { (void)cudaFree(d.d_repack_tmp); d.d_repack_tmp = nullptr; d.d_repack_cap = 0; }
-    if (d.h_upload_stg) { (void)cudaFreeHost(d.h_upload_stg); d.h_upload_stg = nullptr; }
-    for (uint32_t l = 0; l < d.num_layers; ++l) {
-        if (!d.layers[l].uploaded) {
-            if (err) *err = "Layer " + std::to_string(l) + " was not uploaded";
+    for(uint32_t l=0;l<d.num_layers;++l) {
+        if(!d.layers[l].uploaded) {
+            if(err)*err="Layer "+std::to_string(l)+" was not uploaded";
             return false;
         }
     }
-    if (replay_rows < 0 || replay_rows > d.max_batch) {
-        if (err) *err = "Invalid CUDA graph row count";
+    if(replay_rows<0||replay_rows>d.max_batch) {
+        if(err)*err="Invalid CUDA graph row count";
         return false;
+    }
+    if(!bind_current_thread()) {
+        if(err)*err="CUDA graph preparation set device failed";return false;
+    }
+    cudaError_t ce=cudaStreamSynchronize(d.stream_comp);
+    if(ce!=cudaSuccess) {
+        d.execution_fault.poison();
+        if(err)*err=cuda_err_str(ce,"FFN upload final fence");return false;
+    }
+    if(d.d_repack_tmp) {
+        ce=cudaFree(d.d_repack_tmp);
+        if(ce!=cudaSuccess) {
+            d.execution_fault.poison();
+            if(err)*err=cuda_err_str(ce,"FFN staging release");return false;
+        }
+        d.d_repack_tmp=nullptr;d.d_repack_cap=0;
+    }
+    if(d.h_upload_stg) {
+        ce=cudaFreeHost(d.h_upload_stg);
+        if(ce!=cudaSuccess) {
+            d.execution_fault.poison();
+            if(err)*err=cuda_err_str(ce,"FFN pinned staging release");return false;
+        }
+        d.h_upload_stg=nullptr;
     }
     d.clear_graphs();
     if (!replay_rows) return true;
@@ -4048,9 +4109,10 @@ bool CudaFfnEngine::finalize_uploads(std::string* err, int32_t replay_rows) {
         }
     }
     const auto drained = cudaStreamSynchronize(d.stream_comp);
+    if(drained!=cudaSuccess)d.execution_fault.poison();
     if (ce == cudaSuccess) ce = drained;
     if (ce != cudaSuccess) {
-        d.clear_graphs();
+        if(drained==cudaSuccess)d.clear_graphs();
         if (err) *err = cuda_err_str(ce, "FFN graph preparation (try --gpu2-no-graph)");
         return false;
     }

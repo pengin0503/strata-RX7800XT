@@ -40,7 +40,8 @@ struct GenericLmPartition {
            requested_amd_rows<0 || (requested_amd_rows &&
              (requested_amd_rows%128 || requested_amd_rows>=vocab)))return best;
         const uint32_t total=static_cast<uint32_t>(intermediate/256);
-        if(requested_blocks>total-4u)return best;
+        const uint32_t kernel_cap=std::min(total-4u,shape.max_nv_blocks());
+        if(!kernel_cap||requested_blocks>kernel_cap)return best;
         const uint64_t per=ffn_bytes/total+(ffn_bytes%total!=0);
         const auto preferred_plan=HeteroSplitPlan::compute(intermediate,requested_blocks,false,
             ffn_bytes,0,UINT64_MAX,UINT64_MAX,fp16_return,shape);
@@ -49,7 +50,7 @@ struct GenericLmPartition {
         const uint32_t base_distance=baseline.enabled?distance(baseline.split_blocks,preferred):UINT32_MAX;
         uint32_t best_distance=UINT32_MAX;
         const uint32_t first=requested_blocks?requested_blocks:1u;
-        const uint32_t last=requested_blocks?requested_blocks:total-4u;
+        const uint32_t last=requested_blocks?requested_blocks:kernel_cap;
         // For any fixed FFN k, feasible prefixes are an interval: moving a
         // vocabulary row to AMD consumes AMD headroom but monotonically
         // frees CUDA weight, partials and pinned input/upload reservation.

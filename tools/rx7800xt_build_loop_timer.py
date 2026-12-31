@@ -18,9 +18,11 @@ preserving correctness and clean-build release gates:
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import dataclasses
 import datetime as dt
 import hashlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -36,6 +38,8 @@ import tempfile
 from typing import Any, Callable, Sequence
 
 from artifact_fingerprint import stat_identity
+from cmake_target_loop import (build_guard, cache_snapshot,configure_inputs,ensure_file_api_query,
+                               generated_targets,generator_stamps,stable_bytes,same_initial_env,CONFIG_ENV,INITIAL_ENV)
 
 
 DEFAULT_BUILD_DIR_NAME = "build-rx7800xt-fast"
@@ -68,6 +72,7 @@ class CacheKeyReport:
     verified: bool
     reason: str
     cache_mode: str
+    sdk_revision: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +87,7 @@ class CacheKeyReport:
             "verified": self.verified,
             "reason": self.reason,
             "cache_mode": self.cache_mode,
+            "sdk_revision":self.sdk_revision,
         }
 
 
@@ -158,6 +164,29 @@ def probe_hipcc_version(
     return "unavailable"
 
 
+def sdk_evidence(rocm_path,hip_clang_path,which):
+    """Cheap actual SDK identity, including device bitcode implicitly loaded by clang."""
+    root=Path(rocm_path)
+    tools=[root/"bin/hipcc",root/"llvm/bin/amdclang++",root/"llvm/bin/clang++",root/"llvm/bin/ld.lld"]
+    if hip_clang_path:
+        tools.extend(Path(hip_clang_path)/x for x in ("clang","clang++","amdclang++","ld.lld"))
+    for name in ("hipcc","amdclang++"):
+        if p:=which(name):tools.append(Path(p))
+    dirs={root/"amdgcn/bitcode",root/"llvm/amdgcn/bitcode",root/"lib/amdgcn/bitcode"}
+    dirs.update(root.glob("llvm/lib/clang/*/lib/amdgcn"))
+    for name in ("HIP_DEVICE_LIB_PATH","ROCM_DEVICE_LIB_PATH"):
+        if p:=os.environ.get(name):dirs.add(Path(p))
+    bitcode={p for d in dirs if d.is_dir() for p in d.glob("*.bc")}
+    def stamp(p):
+        st=p.stat()
+        if not stat.S_ISREG(st.st_mode):raise ValueError(f"non-regular SDK input {p}")
+        return [str(p),str(p.resolve(strict=True)),*stat_identity(st)]
+    tool_stamps=[stamp(p) for p in sorted(set(tools)) if p.exists()]
+    libs=[stamp(p) for p in sorted(bitcode)]
+    payload=dict(tools=tool_stamps,device_libraries=libs)
+    return hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest(),bool(tool_stamps and libs)
+
+
 def compute_and_verify_cache_key(
     *,
     rocm_path: str,
@@ -170,6 +199,7 @@ def compute_and_verify_cache_key(
     hip_clang_path: str | None = None,
     which: WhichFn = shutil.which,
     run_cmd: RunFn = subprocess.run,
+    strict_local:bool=False,
 ) -> CacheKeyReport:
     """Compute a strict ROCm/HIP cache-key fingerprint and verify cache safety."""
     norm_rocm = os.path.normpath(rocm_path) if rocm_path else ""
@@ -191,7 +221,10 @@ def compute_and_verify_cache_key(
             which=which, preferred=preferred_launcher
         )
 
+    sdk_revision,sdk_complete=sdk_evidence(norm_rocm,norm_hip_clang,which)
     payload = {
+        "sdk_revision":sdk_revision,
+        "compiler_env":{k:os.environ.get(k) for k in INITIAL_ENV},
         "hipcc_version": hipcc_ver,
         "rocm_path": norm_rocm,
         "hip_clang_path": norm_hip_clang,
@@ -215,6 +248,7 @@ def compute_and_verify_cache_key(
             build_type=build_type,
             extra_flags=norm_flags,
             fingerprint_sha256=digest,
+            sdk_revision=sdk_revision,
             verified=False,
             reason="disabled by --no-ccache",
             cache_mode="disabled:no-ccache",
@@ -230,12 +264,13 @@ def compute_and_verify_cache_key(
             build_type=build_type,
             extra_flags=norm_flags,
             fingerprint_sha256=digest,
+            sdk_revision=sdk_revision,
             verified=False,
             reason="neither ccache nor sccache found on PATH",
             cache_mode="disabled:no-launcher",
         )
 
-    if not norm_targets or "generic" in norm_targets.lower():
+    if not re.fullmatch(r"gfx[0-9][0-9a-f]{2,4}(?::(?:xnack|sramecc)[+-])*(?:;gfx[0-9][0-9a-f]{2,4}(?::(?:xnack|sramecc)[+-])*)*",norm_targets):
         return CacheKeyReport(
             launcher=launcher_name,
             launcher_path=launcher_path,
@@ -245,6 +280,7 @@ def compute_and_verify_cache_key(
             build_type=build_type,
             extra_flags=norm_flags,
             fingerprint_sha256=digest,
+            sdk_revision=sdk_revision,
             verified=False,
             reason=f"invalid GPU_TARGETS={norm_targets!r} (must be explicit, e.g. gfx1101)",
             cache_mode="disabled:unverified-key",
@@ -260,6 +296,7 @@ def compute_and_verify_cache_key(
             build_type=build_type,
             extra_flags=norm_flags,
             fingerprint_sha256=digest,
+            sdk_revision=sdk_revision,
             verified=False,
             reason="ROCM_PATH is empty",
             cache_mode="disabled:unverified-key",
@@ -275,10 +312,18 @@ def compute_and_verify_cache_key(
             build_type=build_type,
             extra_flags=norm_flags,
             fingerprint_sha256=digest,
+            sdk_revision=sdk_revision,
             verified=False,
             reason="hipcc/amdclang++ version unavailable; refusing unverified HIP cache",
             cache_mode="disabled:unverified-key",
         )
+
+    if strict_local and (not sdk_complete or not Path(launcher_path).is_file() or hipcc_version_override is not None):
+        return CacheKeyReport(launcher=launcher_name,launcher_path=launcher_path,hipcc_version=hipcc_ver,
+            rocm_path=norm_rocm,gpu_targets=norm_targets,build_type=build_type,extra_flags=norm_flags,
+            fingerprint_sha256=digest,sdk_revision=sdk_revision,verified=False,
+            reason="actual compiler/device bitcode/cache executable or live version evidence incomplete",
+            cache_mode="disabled:unverified-key")
 
     if any("-fgpu-rdc" in f for f in norm_flags) or "-fgpu-rdc" in os.environ.get("HIPFLAGS", ""):
         return CacheKeyReport(
@@ -290,6 +335,7 @@ def compute_and_verify_cache_key(
             build_type=build_type,
             extra_flags=norm_flags,
             fingerprint_sha256=digest,
+            sdk_revision=sdk_revision,
             verified=False,
             reason="-fgpu-rdc is incompatible with HIP compiler caching",
             cache_mode="disabled:unverified-key",
@@ -304,6 +350,7 @@ def compute_and_verify_cache_key(
         build_type=build_type,
         extra_flags=norm_flags,
         fingerprint_sha256=digest,
+            sdk_revision=sdk_revision,
         verified=True,
         reason="ok",
         cache_mode=f"verified:{launcher_name}",
@@ -439,24 +486,24 @@ def get_children_peak_rss_mib() -> float:
 
 
 def read_swap_used_kb(meminfo_path: Path = Path("/proc/meminfo")) -> int | None:
-    """Read current swap usage in KiB from /proc/meminfo (None if unavailable)."""
-    if not meminfo_path.is_file():
-        return None
-    swap_total: int | None = None
-    swap_free: int | None = None
+    """Malformed or inconsistent telemetry is not evidence of zero swap."""
     try:
-        for line in meminfo_path.read_text(encoding="utf-8").splitlines():
-            if line.startswith("SwapTotal:"):
-                swap_total = int(line.split()[1])
-            elif line.startswith("SwapFree:"):
-                swap_free = int(line.split()[1])
-            if swap_total is not None and swap_free is not None:
-                break
-    except (OSError, ValueError, IndexError):
-        return None
-    if swap_total is None or swap_free is None:
-        return None
-    return max(0, swap_total - swap_free)
+        if not meminfo_path.is_file():return None
+        rows=re.findall(r"(?m)^(SwapTotal|SwapFree):[ \t]+([0-9]+) kB$",meminfo_path.read_text())
+        if len(rows)!=2 or {k for k,_ in rows}!={"SwapTotal","SwapFree"}:return None
+        values={k:int(v) for k,v in rows}
+        total,free=values["SwapTotal"],values["SwapFree"]
+        return total-free if 0<=free<=total else None
+    except (OSError,ValueError):return None
+
+
+def read_swap_pages(vmstat_path:Path=Path("/proc/vmstat")):
+    try:
+        if not vmstat_path.is_file():return None
+        rows=re.findall(r"(?m)^(pswpin|pswpout) ([0-9]+)$",vmstat_path.read_text())
+        if len(rows)!=2 or {k for k,_ in rows}!={"pswpin","pswpout"}:return None
+        return {k:int(v) for k,v in rows}
+    except (OSError,ValueError):return None
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -534,6 +581,21 @@ def _managed_defines(args: Sequence[str]) -> set[str]:
         if match:
             keys.add(match[1])
     return keys
+
+
+def validate_extra_defines(args):
+    it=iter(args)
+    for token in it:
+        if token in ("-D","-U"):
+            option=token;value=next(it,"")
+        else:
+            option=token[:2];value=token[2:]
+        if option=="-D":
+            valid=re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?::[A-Za-z_][A-Za-z0-9_]*)?=.*",value,re.S)
+        elif option=="-U":
+            valid=re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*",value)
+        else:valid=False
+        if not valid:raise ValueError("extra CMake args must be explicit -DKEY=VALUE or -UKEY")
 
 
 def build_configure_command(
@@ -700,8 +762,19 @@ def sanitized_build_env(cache_report: CacheKeyReport) -> dict[str, str]:
         prefix = env.get("CCACHE_NAMESPACE", "")
         env["CCACHE_NAMESPACE"] = f"{prefix}:strata:{cache_report.fingerprint_sha256}"
         env["CCACHE_COMPILERCHECK"] = "content"
+        # https://ccache.dev/manual/latest.html: these relax compiler/header hash checks.
+        # Explicit empty values also override a user's permissive config file.
+        for key in ("CCACHE_SLOPPINESS","CCACHE_IGNOREHEADERS","CCACHE_IGNOREOPTIONS"):
+            env[key]=""
+        env.pop("CCACHE_NOHASHDIR",None)
+        env["CCACHE_HASHDIR"]="1"
         if not env.get("CCACHE_EXTRAFILES"):
             env.pop("CCACHE_EXTRAFILES", None)
+    elif cache_report.verified and cache_report.launcher=="sccache":
+        # https://github.com/mozilla/sccache#separating-caches-between-invocations
+        # Unlike STRATA_CACHE_KEY_SHA256, this participates in sccache's C/C++ key.
+        prefix=env.get("SCCACHE_C_CUSTOM_CACHE_BUSTER","")
+        env["SCCACHE_C_CUSTOM_CACHE_BUSTER"]=f"{prefix}:strata:{cache_report.fingerprint_sha256}"
     return env
 
 
@@ -738,29 +811,36 @@ def read_cache_stamp(build_dir: Path) -> dict[str, Any] | None:
     if not stamp_path.is_file():
         return None
     try:
-        value = json.loads(stamp_path.read_text(encoding="utf-8"))
+        value = json.loads(stable_bytes(stamp_path))
         return value if isinstance(value, dict) else None
-    except (OSError, UnicodeError, json.JSONDecodeError):
+    except (OSError, UnicodeError, ValueError):
         return None
 
 
-def write_cache_stamp(build_dir: Path, cache_report: CacheKeyReport, generator: str, linker: str) -> None:
+def write_cache_stamp(build_dir: Path, cache_report: CacheKeyReport, generator: str, linker: str, evidence=None,built_targets=()) -> None:
     build_dir.mkdir(parents=True, exist_ok=True)
     stamp = {
         "fingerprint_sha256": cache_report.fingerprint_sha256,
         "cache_mode": cache_report.cache_mode,
+        "sdk_revision":cache_report.sdk_revision,
         "generator": generator,
         "linker": linker,
         "extra_defines": sorted(_managed_defines(cache_report.extra_flags)),
         "recorded_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "configure_evidence":evidence,
+        "built_targets":sorted(set(built_targets)),
     }
     _write_json_atomic(build_dir / CACHE_STAMP_FILENAME, stamp)
 
 
 def append_ledger_entry(ledger_path: Path, entry: dict[str, Any]) -> None:
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    with ledger_path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, sort_keys=True) + "\n")
+    fd=os.open(ledger_path,os.O_WRONLY|os.O_CREAT|os.O_APPEND|os.O_NONBLOCK|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    with os.fdopen(fd,"a",encoding="utf-8") as fh:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):raise ValueError("build ledger must be regular")
+        fcntl.flock(fd,fcntl.LOCK_EX)
+        fh.write(json.dumps(entry,sort_keys=True)+"\n")
+        fh.flush()
 
 
 def format_summary(entry: dict[str, Any], ledger_path: Path | None) -> str:
@@ -943,12 +1023,51 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_build_loop(
+def fast_config_evidence(build,source,which,env,*,snap=None):
+    snap=cache_snapshot(build,source) if snap is None else snap
+    if snap is None:return None
+    inputs=configure_inputs(build,source)
+    if inputs is None:return None
+    return dict(cache_sha256=snap["cache_sha256"],inputs=inputs,toolchain=snap["toolchain"],
+                generator_tools=generator_stamps(snap["values"],which("cmake")),
+                config_env={k:env.get(k) for k in CONFIG_ENV},
+                initial_env={k:env.get(k) for k in INITIAL_ENV},
+                targets=sorted(generated_targets(build)))
+
+
+def run_build_loop(args,*,which=shutil.which,run_cmd=subprocess.run,meminfo_path=Path("/proc/meminfo"),
+                   vmstat_path=Path("/proc/vmstat")):
+    repo=args.repo_root.resolve()
+    base=args.build_dir.resolve() if args.build_dir else repo/DEFAULT_BUILD_DIR_NAME
+    build=Path(f"{base}-clean-check") if args.clean_check else base
+    kw=dict(which=which,run_cmd=run_cmd,meminfo_path=meminfo_path,vmstat_path=vmstat_path)
+    if args.dry_run or args.verify_cache_key:
+        return _run_build_loop(args,**kw)
+    if args.clean or args.clean_check:
+        original=args.build_dir if args.clean and args.build_dir and not args.clean_check else build
+        if validate_clean_target(original,repo) is not None:
+            return _run_build_loop(args,**kw)
+    elif build==repo or build in repo.parents or build==repo/"engine":
+        raise ValueError("refusing in-source or repository ancestor build directory")
+    with ExitStack() as stack:
+        dirs=[build]
+        if args.precheck:
+            pre=args.precheck_dir.resolve() if args.precheck_dir else Path(f"{base}-host-precheck")
+            if pre.resolve()==build.resolve():raise ValueError("host precheck and GPU build directories must differ")
+            if pre.resolve()==repo or pre.resolve() in repo.parents or pre.resolve()==repo/"engine":
+                raise ValueError("host precheck must use an out-of-source directory")
+            dirs.append(pre)
+        for directory in sorted(dirs):stack.enter_context(build_guard(directory))
+        return _run_build_loop(args,**kw)
+
+
+def _run_build_loop(
     args: argparse.Namespace,
     *,
     which: WhichFn = shutil.which,
     run_cmd: RunFn = subprocess.run,
     meminfo_path: Path = Path("/proc/meminfo"),
+    vmstat_path: Path = Path("/proc/vmstat"),
 ) -> tuple[int, dict[str, Any]]:
     build_started_epoch = time.time()
     t_total_start = time.monotonic()
@@ -970,7 +1089,13 @@ def run_build_loop(
         else (args.ledger.resolve() if args.ledger else (base_build_dir / DEFAULT_LEDGER_FILENAME))
     )
 
-    generator = detect_generator(which=which, requested=args.generator)
+    source=(repo_root/"engine").resolve()
+    do_clean=bool(args.clean or args.clean_check)
+    initial_snap=cache_snapshot(active_build_dir,source) if not do_clean else None
+    configured_generator=initial_snap["values"].get("CMAKE_GENERATOR") if initial_snap else None
+    if configured_generator and args.generator and configured_generator!=args.generator:
+        raise ValueError("configured generator differs; use another build directory or explicit --clean")
+    generator = configured_generator or detect_generator(which=which, requested=args.generator)
     linker_name, linker_flag = detect_fast_linker(
         which=which, rocm_path=args.rocm_path, requested=args.linker
     )
@@ -988,7 +1113,10 @@ def run_build_loop(
 
     if args.jobs < 1:
         raise ValueError(f"--jobs must be >= 1 (got {args.jobs})")
+    if any(not re.fullmatch(r"[A-Za-z0-9_.+-]+",t) or t.startswith("-") for t in targets):
+        raise ValueError("explicit CMake target names required")
 
+    validate_extra_defines(args.extra_cmake_args)
     extra_flags_for_key = list(args.extra_cmake_args)
     extra_flags_for_key.append(f"FAST_HIP_BUILD={int(fast_hip_build)}")
     extra_flags_for_key.append(f"ZNVER5={int(args.znver5)}")
@@ -1005,6 +1133,7 @@ def run_build_loop(
         hipcc_version_override=args.hipcc_version_override,
         which=which,
         run_cmd=run_cmd,
+        strict_local=(not args.dry_run and run_cmd is subprocess.run),
     )
 
     if args.verify_cache_key:
@@ -1014,17 +1143,29 @@ def run_build_loop(
     git_commit = get_git_commit(repo_root, run_cmd=run_cmd)
     existing_cache = (active_build_dir / "CMakeCache.txt").is_file()
     existing_stamp = read_cache_stamp(active_build_dir)
+    env = sanitized_build_env(cache_report)
+    query=active_build_dir/".cmake/api/v1/query/cmakeFiles-v1"
+    query_ok=query.is_file() and not query.is_symlink()
+    evidence=fast_config_evidence(active_build_dir,source,which,env,snap=initial_snap) if existing_cache and not do_clean and query_ok else None
+    recorded=existing_stamp.get("configure_evidence") if existing_stamp else None
+    if not do_clean and evidence and recorded:
+        if not same_initial_env(recorded.get("initial_env"),evidence["initial_env"]) or any(
+                evidence["toolchain"].get(k)!=v for k,v in recorded.get("toolchain",{}).items()):
+            raise ValueError("compiler selection or executable changed; use a fresh build directory")
+    if (not do_clean and existing_cache and existing_stamp and existing_stamp.get("sdk_revision")
+            and existing_stamp["sdk_revision"]!=cache_report.sdk_revision):
+        raise ValueError("ROCm compiler or device library revision changed; use a fresh build directory")
     stamp_matches = (
         existing_stamp is not None
         and existing_stamp.get("fingerprint_sha256") == cache_report.fingerprint_sha256
         and existing_stamp.get("generator") == generator
         and existing_stamp.get("linker") == linker_name
+        and evidence is not None and evidence==recorded
+        and set(targets)<=(set(evidence["targets"])|set(existing_stamp.get("built_targets",[])))
     )
-    do_clean = bool(args.clean or args.clean_check)
     warm_build = bool(existing_cache and not do_clean)
     need_configure = bool(do_clean or args.reconfigure or not existing_cache or not stamp_matches)
 
-    env = sanitized_build_env(cache_report)
     planned_commands: list[list[str]] = []
 
     precheck_s = 0.0
@@ -1035,6 +1176,12 @@ def run_build_loop(
     lean_status = "disabled"
 
     swap_before_kb = None if args.dry_run else read_swap_used_kb(meminfo_path)
+    swap_pages_before=None if args.dry_run else read_swap_pages(vmstat_path)
+    if not args.dry_run and (swap_before_kb!=0 or swap_pages_before is None):
+        status="swap_active_or_unobservable"
+    def zero_swap_current():
+        return (swap_pages_before is not None and read_swap_pages(vmstat_path)==swap_pages_before
+                and read_swap_used_kb(meminfo_path)==0)
     ccache_stats_before = (
         None
         if (args.dry_run or not cache_report.verified)
@@ -1048,8 +1195,12 @@ def run_build_loop(
             print(f"[ERROR] {clean_err}", file=sys.stderr)
             status = "invalid_clean_target"
 
+    if not args.dry_run and status=="ok":
+        stale=active_build_dir/LAST_BUILD_META_FILENAME
+        stale.unlink(missing_ok=True)
+
     # Phase 1: Optional host-side pre-gate (before GPU/board build time).
-    if args.precheck and status != "invalid_clean_target":
+    if args.precheck and status in ("ok","dry_run"):
         pre_cmds, lean_status = build_precheck_commands(
             repo_root=repo_root,
             precheck_build_dir=precheck_dir,
@@ -1065,6 +1216,10 @@ def run_build_loop(
                 if proc.returncode != 0:
                     precheck_s = round(time.monotonic() - t0, 4)
                     status = "precheck_failed"
+                    break
+                if not zero_swap_current():
+                    precheck_s=round(time.monotonic()-t0,4)
+                    status="swap_activity_during_precheck"
                     break
             else:
                 precheck_s = round(time.monotonic() - t0, 4)
@@ -1102,13 +1257,18 @@ def run_build_loop(
             )
             planned_commands.append(cfg_cmd)
             if not args.dry_run:
+                ensure_file_api_query(active_build_dir)
                 t0 = time.monotonic()
                 proc = run_cmd(cfg_cmd, env=env, check=False)
                 configure_s = round(time.monotonic() - t0, 4)
                 if proc.returncode != 0:
                     status = "configure_failed"
                 else:
-                    write_cache_stamp(active_build_dir, cache_report, generator, linker_name)
+                    evidence=fast_config_evidence(active_build_dir,source,which,env)
+                    if evidence is None:
+                        status="configure_evidence_missing"
+                    elif not zero_swap_current():
+                        status="swap_activity_during_configure"
 
     # Phase 3: Target-scoped build (capturing output to count recompiled translation units).
     if status in ("ok", "dry_run"):
@@ -1139,6 +1299,12 @@ def run_build_loop(
             )
             if proc.returncode != 0:
                 status = "build_failed"
+            elif (evidence is None or fast_config_evidence(active_build_dir,source,which,env)!=evidence
+                    or sdk_evidence(cache_report.rocm_path,os.environ.get("HIP_CLANG_PATH",""),which)[0]!=cache_report.sdk_revision):
+                status="configuration_changed_during_build"
+            else:
+                prior_targets=(existing_stamp.get("built_targets",[]) if stamp_matches else [])
+                write_cache_stamp(active_build_dir,cache_report,generator,linker_name,evidence,[*prior_targets,*targets])
 
     ccache_stats_after = (
         None
@@ -1148,6 +1314,11 @@ def run_build_loop(
     ccache_delta = compute_ccache_delta(ccache_stats_before, ccache_stats_after)
 
     swap_after_kb = None if args.dry_run else read_swap_used_kb(meminfo_path)
+    swap_pages_after=None if args.dry_run else read_swap_pages(vmstat_path)
+    swap_page_deltas=({k:swap_pages_after[k]-v for k,v in swap_pages_before.items()}
+                       if swap_pages_before is not None and swap_pages_after is not None else None)
+    swap_boundary_ok=(swap_before_kb==swap_after_kb==0 and swap_page_deltas=={"pswpin":0,"pswpout":0})
+    if status=="ok" and not swap_boundary_ok:status="swap_activity_during_build"
     swap_delta_kb = (
         (swap_after_kb - swap_before_kb)
         if (swap_before_kb is not None and swap_after_kb is not None)
@@ -1209,6 +1380,8 @@ def run_build_loop(
         "target_binary_artifacts":target_artifacts,
         "host_peak_rss_mib": host_peak_rss_mib,
         "swap_delta_kb": swap_delta_kb,
+        "swap_page_deltas":swap_page_deltas,
+        "swap_boundary_ok":None if args.dry_run else swap_boundary_ok,
         "ccache_stats_before": ccache_stats_before,
         "ccache_stats_after": ccache_stats_after,
         "ccache_delta": ccache_delta,

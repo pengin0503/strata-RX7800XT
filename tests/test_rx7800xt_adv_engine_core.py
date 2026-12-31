@@ -265,7 +265,11 @@ class TestAdvR2T01CoreDeep(unittest.TestCase):
         self.assertIn("if (b.joinable()) b.join();", src)
 
     def test_fetch_worker_pool_quit_and_spawn_failure_guards(self) -> None:
-        src = (REPO_ROOT / "engine/src/core/expert_source_prefetch_direct.inl").read_text(encoding="utf-8")
+        # The production class is now shared directly with the fault-injection
+        # host fixture; inspect the actual header used by expert_source.cpp.
+        use = (REPO_ROOT / "engine/src/core/expert_source.cpp").read_text(encoding="utf-8")
+        self.assertIn('strata/core/expert_fetch_worker_pool.hpp', use)
+        src = (REPO_ROOT / "engine/include/strata/core/expert_fetch_worker_pool.hpp").read_text(encoding="utf-8")
         self.assertGreaterEqual(src.count("if (quit_) return nullptr;"), 2)
         self.assertIn("if (workers_.empty()) {", src)
         self.assertIn("workers_.emplace_back([this] { worker_loop(); });", src)

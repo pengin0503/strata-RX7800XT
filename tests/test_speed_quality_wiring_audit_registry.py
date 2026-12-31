@@ -745,7 +745,11 @@ class TestSpeedQualityWiringAuditRegistry(unittest.TestCase):
             ("engine/src/glimmer/glimmer_mckp_quant_dispatch.hpp", "is_gsq_rco_14_type"),
             ("engine/src/glimmer/glimmer_mckp_quant_dispatch.hpp", "sizeof(block_q2_0)"),
             ("engine/src/glimmer/glimmer_mckp_quant_dispatch.hpp", "sizeof(block_iq1_m)"),
-            ("engine/src/glimmer/glimmer_gguf_schema.hpp", "case 42: qk = 64;  bb = 18;"),
+            # Physical Q2_0 geometry now comes from the shared registry,
+            # not a duplicated Glimmer switch.
+            ("engine/src/glimmer/glimmer_gguf_schema.hpp", "gguf_wire_layout(t.ggml_type)"),
+            ("engine/src/glimmer/glimmer_gguf_schema.hpp", "fixed_block_wire_bytes(layout->elements,layout->bytes"),
+            ("engine/include/strata/quant/gguf_wire_layout.hpp", '{42, "Q2_0", 64, 18}'),
             ("engine/src/glimmer/glimmer_memory_planner.hpp", "kGsqRcoIq3Xxs"),
             ("engine/src/glimmer/glimmer_memory_planner.hpp", "preset_7800xt_gsq_rco_iq3xxs"),
             ("engine/src/glimmer/glimmer_fused_down_residual.hpp", "fused_down_residual_rmsnorm_q8_1_quant"),

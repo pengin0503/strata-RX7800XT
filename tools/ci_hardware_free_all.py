@@ -22,7 +22,7 @@ from __future__ import annotations
 import argparse
 import ast
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED
 from dataclasses import asdict, dataclass, field
 import json
 import math
@@ -228,7 +228,7 @@ _RE_UNITTEST_FOOTER = re.compile(
 _RE_UNITTEST_STAT = re.compile(r"(failures|errors|skipped)=(\d+)")
 _RE_PATCH_PREFIX = re.compile(r"^(?:a/|b/|\./)+")
 _RE_REL_DOT_PREFIX = re.compile(r"^(?:\./)+")
-_RE_NODE_TAP_STAT = re.compile(r"(?m)^# (tests|pass|fail|cancelled|skipped)\s+(\d+)\s*$")
+_RE_NODE_TAP_STAT = re.compile(r"(?m)^# (tests|pass|fail|cancelled|skipped|todo)\s+([0-9]+)\s*$")
 _RE_HEAVY_CPP_COMPILE = re.compile(r"-std=c\+\+|-fsanitize=(?:address|undefined)|(?:\bg\+\+|\bclang\+\+)\b")
 _RE_ASAN_COMPILE = re.compile(r"-fsanitize=(?:address|undefined)")
 _RE_SUBPROCESS_TEST = re.compile(r"\bsubprocess\b")
@@ -243,7 +243,7 @@ _RE_GLIMMER_STATIC_SCRATCH = re.compile(r"\bstatic\s+float\s*\*\s*s_scratch\b")
 _RE_GLIMMER_SPLICE_MARKER = re.compile(r"(?:\bSECTION\s+[0-9]+:|^\s*#\s*PART\s+D:)", re.MULTILINE)
 _RE_LEAN_SORRY = re.compile(r"\b(?:sorry|admit|axiom)\b")
 _RE_LEAN_THEOREM = re.compile(r"(?m)^\s*(?:(?:private|protected)\s+)?theorem\s+[A-Za-z_][A-Za-z0-9_']*")
-_FIXTURE_HOOK_NAMES: frozenset[str] = frozenset({"setUpClass", "tearDownClass", "setUpModule", "tearDownModule"})
+_FIXTURE_HOOK_NAMES: frozenset[str] = frozenset({"setUpClass", "tearDownClass", "setUpModule", "tearDownModule", "load_tests", "__getattr__"})
 _GATE_RUN_PRIORITY: dict[str, int] = {
     "python_unittests": 0,
     "node_esm_tests": 1,
@@ -327,25 +327,30 @@ def _read_stream_bounded(
     out_buf.append(bytes(prefix) + marker + b"".join(tail))
 
 
+def _group_alive(proc):
+    if os.name=="nt":return proc.poll() is None
+    try:os.killpg(proc.pid,0);return True
+    except ProcessLookupError:return False
+    except PermissionError:return True
+
+
 def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
-        return
     if os.name != "nt":
-        for sig, fallback in ((signal.SIGTERM, proc.terminate), (signal.SIGKILL, proc.kill)):
-            try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                return
-            except OSError:
-                try:
-                    fallback()
-                except OSError:
-                    pass
-            try:
-                proc.wait(timeout=3.0)
-                return
-            except subprocess.TimeoutExpired:
-                pass
+        if not _group_alive(proc):return
+        try:os.killpg(proc.pid,signal.SIGTERM)
+        except ProcessLookupError:return
+        except OSError:
+            if proc.poll() is None:proc.terminate()
+        try:proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:pass
+        # The session leader can exit while a compiler/GPU helper ignores
+        # TERM. Always kill the remaining group, not just the direct child.
+        try:os.killpg(proc.pid,signal.SIGKILL)
+        except ProcessLookupError:pass
+        except OSError:
+            if proc.poll() is None:proc.kill()
+        try:proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:pass
     else:
         for fn in (proc.terminate, proc.kill):
             try:
@@ -354,7 +359,6 @@ def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
                 return
             except (OSError, subprocess.TimeoutExpired):
                 pass
-
 
 def _sanitized_child_env(extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Build a hermetic child env without shell init hooks (BASH_ENV/ENV) that can alter cwd."""
@@ -371,6 +375,7 @@ def _run_subprocess(
     timeout_sec: int,
     max_output_bytes: int = MAX_SUBPROCESS_OUTPUT_BYTES,
     extra_env: Mapping[str, str] | None = None,
+    stdout_tail: bool = False,
 ) -> tuple[int | None, str, str, float, str | None]:
     """Execute a subprocess with process-group cleanup and bounded UTF-8 capture."""
     t0 = time.perf_counter()
@@ -392,7 +397,7 @@ def _run_subprocess(
     err_chunks: list[bytes] = []
     t_out = threading.Thread(
         target=_read_stream_bounded, args=(proc.stdout, max_output_bytes, out_chunks),
-        kwargs={"keep_tail": False}, daemon=True
+        kwargs={"keep_tail": stdout_tail}, daemon=True
     )
     t_err = threading.Thread(
         target=_read_stream_bounded, args=(proc.stderr, max_output_bytes, err_chunks), daemon=True
@@ -401,22 +406,26 @@ def _run_subprocess(
     t_err.start()
 
     timed_out = False
+    leaked=False
     try:
         proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
         timed_out = True
         _terminate_process_group(proc)
     finally:
-        if proc.poll() is None:
+        if _group_alive(proc):
+            leaked=not timed_out
             _terminate_process_group(proc)
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
+        leaked=leaked or t_out.is_alive() or t_err.is_alive()
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     out = (out_chunks[0] if out_chunks else b"").decode("utf-8", errors="replace")
     err = (err_chunks[0] if err_chunks else b"").decode("utf-8", errors="replace")
     if timed_out:
         return 124, out, err or f"Timed out after {timeout_sec}s", elapsed_ms, "TIMEOUT"
+    if leaked:return 125,out,err or "gate left a child process or undrained output pipes",elapsed_ms,"PROCESS_GROUP_LEAK"
     return proc.returncode, out, err, elapsed_ms, None
 
 
@@ -618,12 +627,30 @@ def _extract_unittest_failures(stderr: str, stdout: str, max_items: int = 20) ->
 def _parse_unittest_counts(stderr: str) -> dict[str, int]:
     counts: dict[str, int] = {"tests_ran": 0, "failures": 0, "errors": 0, "skipped": 0}
     for ran, _, stats in _RE_UNITTEST_FOOTER.findall(stderr):
+        if len(ran)>10:continue
         counts = {"tests_ran": int(ran), "failures": 0, "errors": 0, "skipped": 0}
         # "expected failures" is a separate unittest field, not "failures".
         for field in stats.split(","):
-            if match := _RE_UNITTEST_STAT.fullmatch(field.strip()):
+            if (match := _RE_UNITTEST_STAT.fullmatch(field.strip())) and len(match[2])<=10:
                 counts[match[1]] = int(match[2])
     return counts
+
+
+def _unittest_positive_count(stderr):
+    """No actual passing tests if every executed test is expected-failing/skipped."""
+    footers=_RE_UNITTEST_FOOTER.findall(stderr)
+    if not footers:return None
+    raw_n,status,raw_stats=footers[-1]
+    if len(raw_n)>10:return None
+    n=int(raw_n)
+    stats={}
+    for field in raw_stats.split(",") if raw_stats else ():
+        m=re.fullmatch(r"(failures|errors|skipped|expected failures|unexpected successes)=([0-9]{1,10})",field.strip())
+        if not m or m[1] in stats:return None
+        stats[m[1]]=int(m[2])
+    if sum(stats.values())>n:return None
+    if status=="OK" and any(stats.get(k,0) for k in ("failures","errors","unexpected successes")):return None
+    return n-sum(stats.values())
 
 
 def run_hip_prototypes_gate(
@@ -1470,7 +1497,8 @@ def _finalize_unittest_result(
     fail_prefix_fn: Any,
 ) -> GateResult:
     counts = _parse_unittest_counts(stderr)
-    if rc == 0 and counts["tests_ran"] <= counts["skipped"]:
+    positive=_unittest_positive_count(stderr)
+    if rc == 0 and (positive==0 or counts["tests_ran"]<=counts["skipped"]):
         detail = "No unittest ran; discovery found no tests, all were skipped, or the summary is missing"
         return _finalize_gate(
             gate_id, name, rc, elapsed_ms, cmd, "",
@@ -1478,7 +1506,8 @@ def _finalize_unittest_result(
             fail_error_code="NO_TESTS_EXECUTED",
         )
     footers = _RE_UNITTEST_FOOTER.findall(stderr)
-    ok = (rc == 0 and bool(footers) and footers[-1][1] == "OK"
+    ok = (rc == 0 and positive is not None and positive>0
+          and bool(footers) and footers[-1][1] == "OK"
           and not counts["failures"] and not counts["errors"])
     failed_items = [] if ok else _extract_unittest_failures(stderr, stdout)
     tail = _summarize_failure_tail(stderr, stdout)
@@ -1847,7 +1876,9 @@ def _split_heavy_unittest_methods(test_file: Path, source_text: str) -> list[str
         ]
         if not cls_methods:
             continue
-        if not _is_direct_unittest_testcase(cls):
+        if not _is_direct_unittest_testcase(cls) or cls.decorator_list:
+            return None
+        if any(isinstance(item,ast.FunctionDef) and item.decorator_list for item in cls.body):
             return None
         for item in cls.body:
             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in _FIXTURE_HOOK_NAMES:
@@ -1970,6 +2001,7 @@ def run_python_unittests_gate(
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     total_counts = {"tests_ran": 0, "failures": 0, "errors": 0, "skipped": 0}
+    total_positive=0
     failed_items: list[str] = []
     error_tails: list[str] = []
     first_nonzero_rc: int | None = None
@@ -1995,8 +2027,11 @@ def run_python_unittests_gate(
         if (rc == 5 and counts["tests_ran"] == 0 and not out.strip()
                 and re.fullmatch(r"\s*-+\s*Ran 0 tests? in [\d.]+s\s*NO TESTS RAN\s*", err)):
             continue
+        positive=_unittest_positive_count(err)
+        if positive is not None:total_positive+=positive
         batch_ok = (
             rc == 0
+            and positive is not None
             and bool(footers)
             and footers[-1][1] == "OK"
             and counts["failures"] == 0
@@ -2019,7 +2054,7 @@ def run_python_unittests_gate(
             {"test_files": len(test_files), "parallel_workers": workers, "batches": len(plan)},
         )
 
-    if first_err_code is None and first_nonzero_rc is None and total_counts["tests_ran"] <= total_counts["skipped"]:
+    if first_err_code is None and first_nonzero_rc is None and total_positive<=0:
         detail = "No unittest ran; discovery found no tests, all were skipped, or the summary is missing"
         return _finalize_gate(
             gate_id,
@@ -2071,12 +2106,26 @@ def run_python_unittests_gate(
     )
 
 def _parse_node_tap_counts(stdout: str) -> dict[str, int] | None:
-    """Parse Node `--test` TAP summary counters (`# tests`, `# pass`, `# fail`, `# skipped`)."""
-    matches = _RE_NODE_TAP_STAT.findall(stdout)
-    if not matches:
-        return None
-    counts = {key: int(val) for key, val in matches}
-    return counts if {"tests", "pass", "fail", "cancelled", "skipped"} <= counts.keys() else None
+    """Require one internally consistent Node TAP footer, including TODO."""
+    matches=_RE_NODE_TAP_STAT.findall(stdout)
+    keys={"tests","pass","fail","cancelled","skipped","todo"}
+    if len(matches)!=len(keys) or set(k for k,_ in matches)!=keys:return None
+    try:counts={k:int(v) for k,v in matches}
+    except ValueError:return None
+    if counts["tests"]!=sum(counts[k] for k in keys-{"tests"}):return None
+    return counts
+
+
+def _node_positive_counts(stdout,counts,paths):
+    # A file with no registered tests has an implicit "pass". With truncated
+    # output we cannot know which files were implicit, so subtract a safe
+    # upper bound. Never report guessed coverage as an exact count.
+    truncated="\n...[truncated]...\n" in stdout
+    files={str(p) for p in paths}
+    implicit=(len(files) if truncated else
+              sum(name in files for name in re.findall(r"(?m)^ok \d+ - ([^\r\n]+)$",stdout)))
+    n=min(implicit,counts["pass"],counts["tests"])
+    return {**counts,"tests":counts["tests"]-n,"pass":counts["pass"]-n},truncated
 
 
 def run_node_esm_tests_gate(
@@ -2112,21 +2161,28 @@ def run_node_esm_tests_gate(
             metrics={"test_files": len(mjs_files)}, errors=[msg],
         )
     effective_jobs = min(8, os.cpu_count() or 4) if jobs is None else max(1, jobs)
-    node_concurrency = 1 if effective_jobs <= 1 else min(len(mjs_files), max(4, min(8, effective_jobs)))
+    node_concurrency = min(len(mjs_files),min(8,effective_jobs))
     cmd = [node_bin, "--test", "--test-reporter=tap", f"--test-concurrency={node_concurrency}", *(str(p) for p in mjs_files)]
-    rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
-    if err_code is None and rc != 0 and "--test-concurrency" in stderr:
-        # Older Node versions without --test-concurrency support: retry cleanly without the flag.
+    rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec,stdout_tail=True)
+    retried=False
+    if (err_code is None and rc != 0 and not stdout.strip() and
+            re.search(r"(?im)^(?:node(?:\.exe)?:\s*)?(?:bad option|unknown option|unrecognized option)\s*:?\s*--test-concurrency(?:=[0-9]+)?\s*$",stderr)):
+        # Only actual CLI parser rejection may retry. Never rerun an executed
+        # failing test merely because its diagnostic mentions the flag.
+        retried=True
         node_concurrency = 1
         cmd = [node_bin, "--test", "--test-reporter=tap", *(str(p) for p in mjs_files)]
-        rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
+        previous_ms=elapsed_ms
+        rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec,stdout_tail=True)
+        elapsed_ms+=previous_ms
     if err_code is not None:
         return _exec_fail(
             gate_id, name, err_code, rc, elapsed_ms, cmd, stderr,
             {"test_files": len(mjs_files), "node_concurrency": node_concurrency},
         )
     tap_counts = _parse_node_tap_counts(stdout)
-    metrics: dict[str, Any] = {"test_files": len(mjs_files), "node_concurrency": node_concurrency}
+    metrics: dict[str, Any] = {"test_files": len(mjs_files), "node_concurrency": node_concurrency,
+                               "concurrency_flag_retry":retried}
     if rc == 0 and tap_counts is None:
         return _finalize_gate(
             gate_id, name, 0, elapsed_ms, cmd, "", metrics,
@@ -2135,10 +2191,8 @@ def run_node_esm_tests_gate(
     if tap_counts is not None:
         # Node gives a file with no registered tests an implicit passing test
         # named after the file. It is not executed test coverage.
-        file_paths = {str(p) for p in mjs_files}
-        implicit = sum(name in file_paths for name in re.findall(r"(?m)^ok \d+ - ([^\r\n]+)$", stdout))
-        tap_counts["tests"] = max(0, tap_counts["tests"] - implicit)
-        tap_counts["pass"] = max(0, tap_counts["pass"] - implicit)
+        tap_counts,truncated=_node_positive_counts(stdout,tap_counts,mjs_files)
+        if truncated:metrics["coverage_lower_bound"]=True
         metrics.update({
             "tests_ran": tap_counts["tests"],
             "passed": tap_counts["pass"],
@@ -2193,12 +2247,14 @@ def run_desktop_launcher_tests_gate(
             metrics={"test_files": 1}, errors=[msg],
         )
     cmd = [node_bin, "--test", "--test-reporter=tap", str(test_file)]
-    rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
+    rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec,stdout_tail=True)
     if err_code is not None:
         return _exec_fail(gate_id, name, err_code, rc, elapsed_ms, cmd, stderr, {"test_files": 1})
     tap_counts = _parse_node_tap_counts(stdout)
     metrics: dict[str, Any] = {"test_files": 1}
     if tap_counts is not None:
+        tap_counts,truncated=_node_positive_counts(stdout,tap_counts,[test_file])
+        if truncated:metrics["coverage_lower_bound"]=True
         metrics.update({
             "tests_ran": tap_counts["tests"],
             "passed": tap_counts["pass"],
@@ -2211,7 +2267,7 @@ def run_desktop_launcher_tests_gate(
         if tap_counts is not None
         else "Desktop launcher Node tests: PASS"
     )
-    ok = rc == 0 and (tap_counts is None or (tap_counts["fail"] == 0 and tap_counts["cancelled"] == 0 and tap_counts["pass"] > 0))
+    ok = rc == 0 and tap_counts is not None and tap_counts["fail"] == 0 and tap_counts["cancelled"] == 0 and tap_counts["pass"] > 0
     return _finalize_gate(
         gate_id, name, 0 if ok else (rc or 1), elapsed_ms, cmd,
         pass_detail, metrics, [] if ok else [tail],
@@ -2266,6 +2322,31 @@ def _gate_matches_changed_paths(gate_id: str, changed_paths: set[str]) -> bool:
     return False
 
 
+def _run_weighted(tasks,capacity):
+    """Keep nested test workers and other compiling gates in one CPU budget."""
+    pending=list(tasks)
+    running={}
+    result={}
+    used=0
+    if any(not 1<=weight<=capacity for _,_,weight in pending):
+        raise ValueError("invalid gate worker weight")
+    with ThreadPoolExecutor(max_workers=capacity) as executor:
+        while pending or running:
+            while True:
+                slot=next((i for i,(_,_,w) in enumerate(pending) if w<=capacity-used),None)
+                if slot is None:break
+                idx,fn,weight=pending.pop(slot)
+                used+=weight
+                running[executor.submit(fn)]=(idx,weight)
+            if running:
+                done,_=wait(running,return_when=FIRST_COMPLETED)
+                for job in done:
+                    idx,weight=running.pop(job)
+                    used-=weight
+                    result[idx]=job.result()
+    return result
+
+
 def run_all_gates(
     repo_root: Path,
     *,
@@ -2283,6 +2364,10 @@ def run_all_gates(
 
     default_jobs = min(8, os.cpu_count() or 4)
     effective_jobs = default_jobs if jobs is None else max(1, jobs)
+    # When both heavyweight suites run, reserve more of the budget for the
+    # compile-heavy Python suite. They share the same outer gate budget.
+    python_jobs=max(1,min(8,effective_jobs//2))
+    node_jobs=max(1,min(8,effective_jobs//4))
     changed_paths = (
         _detect_changed_paths(resolved_root, timeout_sec=min(30, gate_timeout_sec))
         if changed_only
@@ -2309,8 +2394,8 @@ def run_all_gates(
         ("nextgen_static_parity", "Next-Gen HIP & MuseReasoningGuard Static Parity", lambda: run_nextgen_static_parity_gate(resolved_root, strict=strict)),
         ("kfd_unified_bench_self_test", "KFD Unified Bench Self-Test", lambda: run_kfd_unified_bench_self_test_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("gen_hsaco_metadata_self_test", "HSACO Metadata Strict-gfx1101 Self-Test", lambda: run_gen_hsaco_metadata_self_test_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
-        ("python_unittests", "Python Unittest Suite", lambda: run_python_unittests_gate(resolved_root, quick=quick, strict=strict, jobs=effective_jobs, timeout_sec=test_timeout_sec)),
-        ("node_esm_tests", "Node ESM Test Suite", lambda: run_node_esm_tests_gate(resolved_root, quick=quick, strict=strict, jobs=effective_jobs, timeout_sec=test_timeout_sec)),
+        ("python_unittests", "Python Unittest Suite", lambda: run_python_unittests_gate(resolved_root, quick=quick, strict=strict, jobs=python_jobs, timeout_sec=test_timeout_sec)),
+        ("node_esm_tests", "Node ESM Test Suite", lambda: run_node_esm_tests_gate(resolved_root, quick=quick, strict=strict, jobs=node_jobs, timeout_sec=test_timeout_sec)),
     ]
     if kfd_fast:
         gate_specs.append((
@@ -2342,6 +2427,9 @@ def run_all_gates(
         else:
             runnable.append((idx, fn))
 
+    kinds={gate_specs[idx][0] for idx,_ in runnable} if not quick else set()
+    if "python_unittests" in kinds and "node_esm_tests" not in kinds:python_jobs=min(8,effective_jobs)
+    if "node_esm_tests" in kinds and "python_unittests" not in kinds:node_jobs=min(8,effective_jobs)
     if effective_jobs <= 1 or len(runnable) <= 1:
         for idx, fn in runnable:
             results_by_idx[idx] = fn()
@@ -2350,9 +2438,10 @@ def run_all_gates(
             runnable,
             key=lambda item: (_GATE_RUN_PRIORITY.get(gate_specs[item[0]][0], 10), item[0]),
         )
-        with ThreadPoolExecutor(max_workers=min(effective_jobs, len(ordered_runnable))) as executor:
-            executed = list(executor.map(lambda item: item[1](), ordered_runnable))
-        for (idx, _), res in zip(ordered_runnable, executed):
+        weighted=[(idx,fn,python_jobs if gate_specs[idx][0]=="python_unittests" and not quick
+                         else node_jobs if gate_specs[idx][0]=="node_esm_tests" and not quick
+                         else 1) for idx,fn in ordered_runnable]
+        for idx,res in _run_weighted(weighted,effective_jobs).items():
             results_by_idx[idx] = res
 
     gates: list[GateResult] = [g for g in results_by_idx if g is not None]

@@ -163,7 +163,7 @@ class GgufCursor {
   // is discarded. Output bytes, logical position and errors match the
   // unbuffered path.
   void set_buffered_read(bool enabled) noexcept {
-    if (buffered_read_ == enabled) return;
+    if (buffered_read_ == enabled || pos_ != 0ULL) return;
     buffered_read_ = enabled;
     read_buf_len_ = 0U;
     read_buf_start_ = 0ULL;
@@ -209,6 +209,31 @@ class GgufCursor {
             pos_ += take;
             done += take;
             if (done == n) return true;
+          }
+          // A bulk array/string larger than our cache should be read into
+          // its destination directly. The file is already positioned at pos_
+          // after the cached prefix (if any) was consumed.
+          if (n - done >= kReadBufferBytes) {
+            read_buf_len_ = 0U;
+            read_buf_start_ = 0ULL;
+            const int saved_errno = errno;
+            errno = 0;
+            const size_t got = std::fread(out + done, 1U, n - done, file_);
+            const int read_errno = errno;
+            errno = saved_errno;
+            pos_ += got;
+            if (got == n - done) return true;
+            if (err) {
+              if (std::feof(file_)) {
+                *err = "unexpected EOF while reading GGUF file";
+              } else if (std::ferror(file_)) {
+                *err = "I/O error while reading GGUF file (errno=" +
+                       std::to_string(read_errno) + ")";
+              } else {
+                *err = "short read from GGUF file";
+              }
+            }
+            return false;
           }
           const uint64_t left = file_size_ - pos_;
           if (left == 0ULL) {
@@ -326,8 +351,8 @@ class GgufCursor {
         const size_t got = std::fread(scratch, 1U, chunk, file_);
         const int read_errno = errno;
         errno = saved_errno;
+        pos_ += static_cast<uint64_t>(got);
         if (got != chunk) {
-          pos_ += static_cast<uint64_t>(got);
           if (err) {
             if (std::feof(file_)) {
               *err = "unexpected EOF while skipping GGUF file";
@@ -342,7 +367,6 @@ class GgufCursor {
         }
         left -= static_cast<uint64_t>(chunk);
       }
-      pos_ += n;
       return true;
     }
     const int saved_errno = errno;
@@ -580,6 +604,22 @@ class GgufCursor {
   bool skip_array_elements(uint32_t elem_type, uint64_t count,
                            uint32_t depth = 0U,
                            std::string* err = nullptr) {
+    if (!is_valid_gguf_value_type(elem_type)) {
+      if (err) *err = "unknown GGUF array element value type";
+      return false;
+    }
+    if (count > limits_.max_array_elements) {
+      if (err) *err = "GGUF array element count exceeds safety bound";
+      return false;
+    }
+    if (depth >= limits_.max_array_depth ||
+        (count && limits_.max_array_depth - depth <= 1U)) {
+      if (err) *err = "GGUF array nesting depth exceeds safety limit";
+      return false;
+    }
+    if (elem_type == static_cast<uint32_t>(GgufValueType::Bool)) {
+      return skip_checked_bools(count, err);
+    }
     if (const uint64_t fixed_elem = gguf_fixed_scalar_bytes(elem_type);
         fixed_elem > 0ULL) {
       uint64_t skip_n = 0ULL;
@@ -610,6 +650,9 @@ class GgufCursor {
       if (err) *err = "GGUF array nesting depth exceeds safety limit";
       return false;
     }
+    if (vtype == static_cast<uint32_t>(GgufValueType::Bool)) {
+      return skip_checked_bools(1U, err);
+    }
     if (const uint64_t fixed = gguf_fixed_scalar_bytes(vtype); fixed > 0ULL) {
       return skip_bytes(fixed, err);
     }
@@ -633,6 +676,39 @@ class GgufCursor {
   }
 
  private:
+  bool skip_checked_bools(uint64_t count, std::string* err) {
+    if (count > remaining()) {
+      if (err) *err = "GGUF BOOL payload exceeds remaining file bytes";
+      return false;
+    }
+    // BOOL is the only fixed-width wire scalar with invalid bit patterns.
+    // Validate unknown/skipped metadata too, without one fread per element.
+    auto valid = [](const uint8_t* data, size_t len) {
+      for (size_t i = 0; i < len; ++i) {
+        if (data[i] > 1U) return false;
+      }
+      return true;
+    };
+    if (!count) return true;
+    uint8_t scratch[4096];
+    while (count) {
+      const size_t chunk = static_cast<size_t>(count < sizeof(scratch) ? count : sizeof(scratch));
+      const uint8_t* data = scratch;
+      if (memory_) {
+        data = memory_ + pos_;
+        pos_ += chunk;
+      } else if (!read_bytes(scratch, chunk, err)) {
+        return false;
+      }
+      if (!valid(data, chunk)) {
+        if (err) *err = "invalid GGUF BOOL encoding";
+        return false;
+      }
+      count -= chunk;
+    }
+    return true;
+  }
+
   static constexpr uint64_t kBufferedSkipMaxBytes = 64ULL * 1024ULL;
   static constexpr size_t kReadBufferBytes = 16U * 1024U;
   std::FILE* file_ = nullptr;

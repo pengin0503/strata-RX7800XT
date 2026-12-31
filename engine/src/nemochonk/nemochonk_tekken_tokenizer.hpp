@@ -6,12 +6,18 @@
 #include "../../include/strata/common/owned_string_map.hpp"
 #endif
 #include "nemochonk_config.hpp"
+#if __has_include("strata/common/checked_io.hpp")
+#include "strata/common/checked_io.hpp"
+#else
+#include "../../include/strata/common/checked_io.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -618,7 +624,13 @@ class TekkenTokenizer {
   }
 
   // Loads a minimal or standard Mistral tekken.json from an in-memory JSON string.
+  static constexpr size_t kMaxTokenizerJsonBytes=128ULL*1024ULL*1024ULL;
+
   bool load_from_json(std::string_view json_text, std::string* err = nullptr) {
+    if (json_text.size() > kMaxTokenizerJsonBytes) {
+      if (err) *err = "tekken.json exceeds bounded tokenizer size";
+      return false;
+    }
     tekken_detail::JsonValue root;
     tekken_detail::MiniJsonParser parser(json_text);
     if (!parser.parse(root, err) || root.kind != tekken_detail::JsonValue::Kind::Object) {
@@ -783,18 +795,37 @@ class TekkenTokenizer {
 
   // Loads tekken.json from disk.
   bool load_from_file(const std::string& path, std::string* err = nullptr) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs.is_open()) {
-      if (err) *err = "Failed to open tekken.json file: " + path;
+    if (path.empty() || path.find('\0') != std::string::npos) {
+      if (err) *err="Invalid tekken.json path";
       return false;
     }
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    if (!ifs.good() && !ifs.eof()) {
-      if (err) *err = "Failed to read tekken.json file: " + path;
+#if !defined(_WIN32)
+    strata::common::RoFileDescriptor file;
+    uint64_t size=0;
+    if (!file.open(path) || !file.file_size(size) || size > kMaxTokenizerJsonBytes) {
+      if (err) *err="Could not open bounded regular tekken.json: "+path;
       return false;
     }
-    return load_from_json(oss.str(), err);
+    std::string content(static_cast<size_t>(size),'\0');
+    if (!file.pread_exact(content.data(),content.size(),0)) {
+      if (err) *err="Short read of tekken.json: "+path;
+      return false;
+    }
+#else
+    std::ifstream ifs(path,std::ios::binary|std::ios::ate);
+    const auto size=ifs.tellg();
+    if (!ifs || size<0 || static_cast<uint64_t>(size)>kMaxTokenizerJsonBytes) {
+      if (err) *err="Could not open bounded tekken.json: "+path;
+      return false;
+    }
+    std::string content(static_cast<size_t>(size),'\0');
+    ifs.seekg(0);
+    if (!ifs.read(content.data(),static_cast<std::streamsize>(content.size()))) {
+      if (err) *err="Short read of tekken.json: "+path;
+      return false;
+    }
+#endif
+    return load_from_json(content,err);
   }
 
   // Metadata accessors
@@ -847,7 +878,24 @@ class TekkenTokenizer {
       } else {
         std::size_t cursor = 0;
         std::size_t plain_start = 0;
+        // Track the next occurrence of each special-token initial byte.
+        // A plain long span visits candidates, not every ordinary byte.
+        // Refresh only consumed matches, avoiding repeated scans to the end.
+        const bool seek_starts=special_start_count_>0 && special_start_count_<=special_starts_.size() &&
+                               text.size()>=128;
+        std::array<size_t,4> next{};
+        auto find_next=[&](size_t i,size_t from) {
+          const auto* found=static_cast<const char*>(std::memchr(text.data()+from,special_starts_[i],text.size()-from));
+          return found?static_cast<size_t>(found-text.data()):text.size();
+        };
+        if(seek_starts) for(size_t i=0;i<special_start_count_;++i) next[i]=find_next(i,0);
         while (cursor < text.size()) {
+          if (seek_starts) {
+            for(size_t i=0;i<special_start_count_;++i)
+              if(next[i]<cursor) next[i]=find_next(i,cursor);
+            cursor=*std::min_element(next.begin(),next.begin()+special_start_count_);
+            if(cursor==text.size()) break;
+          }
           uint32_t matched_id = 0;
           std::size_t matched_len = 0;
           if (match_special_at(text, cursor, matched_id, matched_len)) {
@@ -1159,6 +1207,7 @@ class TekkenTokenizer {
     special_id_to_str_.clear();
     special_str_to_id_.clear();
     for(auto& bucket:special_buckets_) bucket.clear();
+    special_start_count_=0;
     vocab_id_to_bytes_.clear();
     dense_vocab_.clear();
     loaded_vocab_count_=0;
@@ -1257,10 +1306,18 @@ class TekkenTokenizer {
     for(auto& bucket:special_buckets_) bucket.clear();
     for(const auto& [str,id]:special_str_to_id_)
       if(!str.empty()) special_buckets_[static_cast<uint8_t>(str.front())].emplace_back(str,id);
-    for(auto& bucket:special_buckets_)
+    special_start_count_=0;
+    for(size_t i=0;i<special_buckets_.size();++i) {
+      auto& bucket=special_buckets_[i];
+      if(!bucket.empty()) {
+        if(special_start_count_<special_starts_.size())
+          special_starts_[special_start_count_]=static_cast<uint8_t>(i);
+        ++special_start_count_;
+      }
       std::sort(bucket.begin(),bucket.end(),[](const auto& a,const auto& b){
         return a.first.size()!=b.first.size() ? a.first.size()>b.first.size() : a.second<b.second;
       });
+    }
   }
 
   bool match_special_at(std::string_view text,
@@ -1302,15 +1359,33 @@ class TekkenTokenizer {
 
     // A byte pair must exist before any higher-rank spelling can merge.
     // No need for the per-byte linked list or heap on unmergeable spans.
-    const auto direct_bytes=[&](){
-      for(unsigned char b:span) out.push_back(byte_to_id_[b]);
+    const auto direct_bytes=[&](std::string_view run){
+      for(unsigned char b:run) out.push_back(byte_to_id_[b]);
     };
-    if(!has_merges_ || byte_pair_ranks_.empty() || span.size()==1) {direct_bytes();return;}
-    const size_t n=span.size();
+    if(!has_merges_ || byte_pair_ranks_.empty() || span.size()==1) {direct_bytes(span);return;}
+    size_t n=span.size();
     size_t first=0;
     while(first+1<n && byte_pair_ranks_[pair_index(span[first],span[first+1])]==kInvalidByteId) ++first;
-    if(first+1==n){direct_bytes();return;}
+    if(first+1==n){direct_bytes(span);return;}
     if(n==2) {out.push_back(num_special_tokens_+byte_pair_ranks_[pair_index(span[0],span[1])]);return;}
+
+    // Every non-singleton final token includes at least one *initial*
+    // two-byte merge, and is no wider than max_bpe_bytes_. Hence no such
+    // token can reach past these prefix/suffix boundaries. Emit them
+    // directly rather than allocating one BpeNode per immutable byte.
+    std::string_view suffix;
+    if (n>=256 && max_bpe_bytes_>=2 && max_bpe_bytes_<=n/8) {
+      size_t last=n-2;
+      while(last>first && byte_pair_ranks_[pair_index(span[last],span[last+1])]==kInvalidByteId) --last;
+      const size_t radius=max_bpe_bytes_-2;
+      const size_t begin=first>radius?first-radius:0;
+      const size_t end=last+std::min(max_bpe_bytes_,n-last);
+      direct_bytes(span.substr(0,begin));
+      suffix=span.substr(end);
+      span=span.substr(begin,end-begin);
+      first-=begin;
+      n=span.size();
+    }
 
     // Initialize each node once instead of value-initializing then
     // overwriting its fields. Preserve native size_t index range.
@@ -1382,6 +1457,7 @@ class TekkenTokenizer {
     for (std::size_t cur = 0; cur != kInvalidNode; cur = nodes[cur].next) {
       out.push_back(nodes[cur].token_id);
     }
+    direct_bytes(suffix);
   }
 
   bool initialized_ = false;
@@ -1393,6 +1469,8 @@ class TekkenTokenizer {
   std::unordered_map<uint32_t, std::string> special_id_to_str_;
   ByteRankMap special_str_to_id_;
   std::array<std::vector<std::pair<std::string,uint32_t>>,256> special_buckets_;
+  std::array<uint8_t,4> special_starts_{};
+  size_t special_start_count_=0;
 
   std::unordered_map<uint32_t, std::string> vocab_id_to_bytes_;
   std::vector<std::string> dense_vocab_;

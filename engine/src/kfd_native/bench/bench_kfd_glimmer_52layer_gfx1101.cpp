@@ -194,8 +194,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < kH; ++i) sum_sq += static_cast<double>(x_h[i]) * static_cast<double>(x_h[i]);
     const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sum_sq / kH) + kEps);
 
-    cq_ring.submit_ib_step(ib1, fence_va, 1u, false);
-    if (!strata::kfd::spin_wait_gtt_seq(&slot->seq_verify_done, 1u, 50'000'000u)) {
+    if (!cq_ring.submit_ib_step(ib1, fence_va, 1u, false)||!strata::kfd::spin_wait_gtt_seq(&slot->seq_verify_done, 1u, 50'000'000u)) {
         std::cerr << "[FAIL] Production Glimmer kernel chain timeout\n";
         drv.destroy_queue(*cq_res);
         return 1;
@@ -253,8 +252,7 @@ int main(int argc, char** argv) {
     for (uint32_t i = 1; i <= kWarmup + kIters; ++i) {
         const uint32_t seq = 1u + i;
         auto t0 = std::chrono::steady_clock::now();
-        cq_ring.submit_ib_step(ib1, fence_va, seq, false);
-        if (!strata::kfd::spin_wait_gtt_seq(&slot->seq_verify_done, seq, 200'000'000u)) {
+        if (!cq_ring.submit_ib_step(ib1, fence_va, seq, false)||!strata::kfd::spin_wait_gtt_seq(&slot->seq_verify_done, seq, 200'000'000u)) {
             std::cerr << "[FAIL] 52-layer StaticIB timeout at iter=" << i << "\n";
             drv.destroy_queue(*cq_res);
             return 1;

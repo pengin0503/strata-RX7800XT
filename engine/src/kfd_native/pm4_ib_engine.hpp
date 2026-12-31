@@ -252,7 +252,8 @@ private:
     }
     [[nodiscard]] bool can_submit(uint64_t required_dw) const noexcept {
         const uint64_t capacity=uint64_t(ring_mask_dw)+1u;
-        if(!ring_dw||!wptr_mem||!doorbell64||(capacity&(capacity-1u))||required_dw>capacity)
+        if(!ring_dw||!wptr_mem||!doorbell64||(capacity&(capacity-1u))||
+           required_dw>capacity||required_dw>UINT64_MAX-put_dw)
             return false;
         if(rptr_mem) {
             const auto read_dw=__atomic_load_n(rptr_mem,__ATOMIC_ACQUIRE);
@@ -272,11 +273,13 @@ private:
 
 public:
     // Single 4-DWORD IB push + single step-exit RELEASE_MEM (32-bit seq) + single 64-bit doorbell write
-    void submit_ib_step(const StaticIB& ib, uint64_t fence_va, uint32_t fence_val,
+    [[nodiscard]] bool submit_ib_step(const StaticIB& ib, uint64_t fence_va, uint32_t fence_val,
                         bool send_irq = false, uint32_t int_ctxid = 0u,
                         bool flush_gl2 = true) noexcept {
+        if(!valid_stream(ib)||!fence_va||(fence_va&3u)||!can_submit(12u))return false;
         append_ib(ib.gpu_va, ib.size_dw);
-        submit_release(fence_va, fence_val, send_irq, int_ctxid, flush_gl2);
+        release_unchecked(fence_va,fence_val,send_irq,int_ctxid,flush_gl2);
+        return true;
     }
 
     // Replay immutable target spans in order with one release and doorbell.
@@ -302,14 +305,22 @@ public:
             from = end;
         }
         append_ib(ib.gpu_va + 4ull * from, ib.size_dw - from);
-        submit_release(fence_va, fence_val, false, 0u, flush_gl2);
+        release_unchecked(fence_va,fence_val,false,0u,flush_gl2);
         return true;
     }
 
     // A standalone release drains the shared GL2 after ACE has retired
     // its last context projection and before SDMA touches either KV ring.
-    void submit_release(uint64_t fence_va, uint32_t fence_val, bool send_irq = false,
-                        uint32_t int_ctxid = 0u, bool flush_gl2 = true) noexcept {
+    [[nodiscard]] bool submit_release(uint64_t fence_va,uint32_t fence_val,bool send_irq=false,
+                        uint32_t int_ctxid=0u,bool flush_gl2=true) noexcept {
+        if(!fence_va||(fence_va&3u)||!can_submit(8u))return false;
+        release_unchecked(fence_va,fence_val,send_irq,int_ctxid,flush_gl2);
+        return true;
+    }
+
+private:
+    void release_unchecked(uint64_t fence_va,uint32_t fence_val,bool send_irq,
+                           uint32_t int_ctxid,bool flush_gl2) noexcept {
         auto push = [&](uint32_t w) noexcept { ring_dw[put_dw++ & ring_mask_dw] = w; };
         const uint32_t gcr = flush_gl2 ? REL_GCR_STEP_EXIT
                                        : (REL_GCR_GLV_INV | REL_GCR_GL1_INV);
@@ -330,6 +341,7 @@ public:
         *doorbell64 = put_dw;
     }
 
+public:
     // Batched Split-Tap pair: IB_a + RELEASE_MEM_a + IB_b + RELEASE_MEM_b with a SINGLE release fence & doorbell!
     [[nodiscard]] bool submit_ib_pair_step(const StaticIB& ib_a, uint64_t fence_va_a, uint32_t fence_val_a, bool flush_gl2_a,
                              const StaticIB& ib_b, uint64_t fence_va_b, uint32_t fence_val_b, bool flush_gl2_b,
@@ -369,10 +381,13 @@ public:
     }
 
     // Hardware cross-queue WAIT_REG_MEM(wait_va >= wait_val) + IB + RELEASE_MEM + 1 doorbell!
-    void submit_wait_ib_step(uint64_t wait_va, uint32_t wait_val,
+    [[nodiscard]] bool submit_wait_ib_step(uint64_t wait_va, uint32_t wait_val,
                              const StaticIB& ib, uint64_t fence_va, uint32_t fence_val,
                              bool send_irq = false, uint32_t int_ctxid = 0u,
                              bool flush_gl2 = false) noexcept {
+        const bool waits=wait_val!=0u;
+        if(!valid_stream(ib)||!fence_va||(fence_va&3u)||
+           (waits&&(!wait_va||(wait_va&3u)))||!can_submit(waits?19u:12u))return false;
         auto push = [&](uint32_t w) noexcept {
             ring_dw[put_dw++ & ring_mask_dw] = w;
         };
@@ -407,6 +422,7 @@ public:
         __builtin_ia32_sfence();
 #endif
         *doorbell64 = put_dw;
+        return true;
     }
 };
 

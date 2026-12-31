@@ -32,6 +32,7 @@ std::deque<Transfer> dma;
 int legacy_wait = -1, legacy_sync = 0;
 int current = 0, submitted = 0, completed = 0, waits = 0, drains = 0, allocations = 0;
 int fail_copy = -1;
+bool fail_copy_after_submit = false;
 bool fail_publish = false, shutdown_runtime = false, free_reports_error = false;
 int reverse_waits = 0, forward_waits = 0, event_records = 0;
 bool fail_record = false, fail_sync = false, fail_wait = false, fail_tail = false;
@@ -77,10 +78,11 @@ void complete(int seq) {
 int cudaMemcpyAsync(void* d, const void* p, size_t n, int kind, Stream* s) {
     CHECK(s && current == s->owner && kind == cudaMemcpyHostToDevice);
     CHECK(reinterpret_cast<uintptr_t>(p) % 64 == 0);
-    if (submitted == fail_copy) return 1;
+    const bool failing = submitted == fail_copy;
+    if (failing && !fail_copy_after_submit) return 1;
     dma.push_back({d, p, n});
     ++submitted;
-    return 0;
+    return failing ? 1 : 0;
 }
 int cudaMemsetAsync(void* d, int v, size_t n, Stream* s) {
     CHECK(s && current == s->owner && !v);
@@ -507,6 +509,22 @@ int main() {
     pack_capacity_cases();
     CHECK(current == 1 && !pinned && dma.empty());
 #endif
+    {
+        // The driver may report an error even after work was accepted.
+        // A failure of the FIRST submission used to see active==false.
+        UniversalDoubleBufH2D ring;
+        alignas(64) uint8_t src[64] = {}, dst[64] = {};
+        std::string err; bool staged = false;
+        for (const uint8_t* p : {static_cast<const uint8_t*>(src),
+                                 static_cast<const uint8_t*>(pinned_src)}) {
+            BlobPart part{p, 64, 0};
+            fail_copy = submitted;
+            fail_copy_after_submit = true;
+            CHECK(!ring.try_submit(dst,&part,1,64,64,staged,err,true) && dma.empty() && !ring.poisoned());
+            fail_copy_after_submit = false;
+            fail_copy = -1;
+        }
+    }
     growth_cases();
     {
         UniversalDoubleBufH2D ring;

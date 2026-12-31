@@ -564,6 +564,9 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         } catch (const std::bad_alloc&) {
             stage_idx_.erase(raw);
             return false;
+        } catch (const std::length_error&) {
+            stage_idx_.erase(raw);
+            return false;
         }
         // All vector pushes below are capacity-proven and nonthrowing;
         // only now publish the stable payload address to the slot arrays.
@@ -774,7 +777,9 @@ void FileExpertSource::gate_capacity() {
 // Fills buffer `v` (reserved by claim_stage) outside the lock, then publishes it.
 bool FileExpertSource::fill_stage(size_t v, int64_t layer, int64_t expert, uint8_t* dst) {
     const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = copy_from_files(layer, expert, dst);
+    bool ok=false;
+    try {ok=copy_from_files(layer,expert,dst);}catch(...){ok=false;}
+    // Even allocation/read exceptions must publish failure and wake waiters.
     publish_stage(v, layer, ok, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
     return ok;
 }

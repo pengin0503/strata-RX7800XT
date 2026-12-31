@@ -7,6 +7,7 @@
 
 #define STRATA_QUANT_TABLES
 #include "../internal.hpp"
+#include "../dot_guard.hpp"
 
 #include <immintrin.h>
 

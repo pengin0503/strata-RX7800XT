@@ -103,8 +103,7 @@ int main(int argc,char** argv) {
     auto* fence=static_cast<uint32_t*>(gtt->host_ptr);*fence=0;uint32_t seq=0;
     auto run=[&](pm4::StaticIB& ib){
         ib.emit_intra_chain_barrier();ib.finalize();
-        ring.submit_ib_step(ib,gtt->gpu_va,++seq,false);
-        return spin_wait_gtt_seq(fence,seq,200'000'000u);
+        return ring.submit_ib_step(ib,gtt->gpu_va,++seq,false)&&spin_wait_gtt_seq(fence,seq,200'000'000u);
     };
     auto fresh=[&](){
         arena.reset();pm4::StaticIB ib{static_cast<uint32_t*>(ibb->host_ptr),ibb->gpu_va,0,16384};

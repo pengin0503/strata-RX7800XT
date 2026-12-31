@@ -8,6 +8,11 @@
 #include "nemochonk_config.hpp"
 
 #include "nemochonk_quant_codec.hpp"
+#if __has_include("strata/common/safetensors_core.hpp")
+#include "strata/common/safetensors_core.hpp"
+#else
+#include "../../include/strata/common/safetensors_core.hpp"
+#endif
 
 #if defined(__has_include)
 #if __has_include("strata/common/gguf_wire.hpp")
@@ -438,6 +443,9 @@ struct TensorValidationResult {
 inline bool checked_tensor_num_elements(const std::vector<uint64_t>& shape, uint64_t& out_elems) {
   uint64_t acc = 1;
   bool ovf = false;
+  if (std::find(shape.begin(),shape.end(),uint64_t{0})!=shape.end()) {
+    out_elems=0; return true;
+  }
   for (uint64_t d : shape) {
     acc = checked_mul_u64(acc, d, &ovf);
     if (ovf) return false;
@@ -447,20 +455,13 @@ inline bool checked_tensor_num_elements(const std::vector<uint64_t>& shape, uint
 }
 
 inline std::optional<uint64_t> primitive_dtype_bytes(std::string_view dtype) {
-  if (dtype == "F8_E4M3" || dtype == "FP8_E4M3" || dtype == "F8_E5M2" ||
-      dtype == "U8" || dtype == "I8" || dtype == "BOOL") {
-    return 1ULL;
-  }
-  if (dtype == "BF16" || dtype == "F16" || dtype == "FP16" || dtype == "I16" || dtype == "U16") {
-    return 2ULL;
-  }
-  if (dtype == "F32" || dtype == "FP32" || dtype == "I32" || dtype == "U32") {
-    return 4ULL;
-  }
-  if (dtype == "F64" || dtype == "FP64" || dtype == "I64" || dtype == "U64") {
-    return 8ULL;
-  }
-  return std::nullopt;
+  // Retain legacy aliases while sharing the actual Safetensors primitive
+  // layout, including newer F8_E8M0 and C64 wire types.
+  if (dtype=="FP8_E4M3") dtype="F8_E4M3";
+  else if (dtype=="FP16") dtype="F16";
+  else if (dtype=="FP32") dtype="F32";
+  else if (dtype=="FP64") dtype="F64";
+  return strata::common::safetensors_dtype_element_bytes(dtype);
 }
 
 namespace detail {
@@ -1058,16 +1059,17 @@ inline bool parse_safetensors_index_json(std::string_view json_text,
     return false;
   }
 
-  out = SafetensorsIndexMetadata{};
+  SafetensorsIndexMetadata staged;
   if (const auto* meta = root.find("metadata")) {
-    if (meta->kind == detail::JsonValue::Kind::Object) {
-      if (const auto* ts = meta->find("total_size")) {
-        if (ts->kind == detail::JsonValue::Kind::Number) {
-          ts->as_u64(out.declared_total_size);
-        } else if (ts->kind == detail::JsonValue::Kind::String) {
-          parse_u64_strict(ts->str_val, out.declared_total_size);
-        }
-      }
+    if (meta->kind != detail::JsonValue::Kind::Object) {
+      if (err) *err="safetensors index metadata must be an object"; return false;
+    }
+    if (const auto* ts=meta->find("total_size")) {
+      const bool ok=ts->kind==detail::JsonValue::Kind::Number
+          ? ts->as_u64(staged.declared_total_size)
+          : ts->kind==detail::JsonValue::Kind::String &&
+             parse_u64_strict(ts->str_val,staged.declared_total_size);
+      if (!ok) {if (err) *err="invalid safetensors index total_size";return false;}
     }
   }
 
@@ -1077,7 +1079,7 @@ inline bool parse_safetensors_index_json(std::string_view json_text,
     if (err) *err = "safetensors index missing 'weight_map' object";
     return false;
   }
-  out.weight_map.reserve(wm->obj_val.size());
+  staged.weight_map.reserve(wm->obj_val.size());
   // The JSON tree dies here. Transfer its already-owned filename and
   // tensor-name allocations instead of holding a duplicate index in RAM.
   // Validate each member before moving it, and release each old JSON node
@@ -1086,16 +1088,15 @@ inline bool parse_safetensors_index_json(std::string_view json_text,
     auto node=wm->obj_val.extract(wm->obj_val.begin());
     const auto& tname=node.key();
     auto& sval=node.mapped();
-    if (sval.kind != detail::JsonValue::Kind::String || sval.str_val.empty() ||
-        sval.str_val == "." || sval.str_val == ".." ||
-        sval.str_val.find('\0') != std::string::npos ||
-        sval.str_val.find('/') != std::string::npos ||
-        sval.str_val.find('\\') != std::string::npos) {
+    if (tname.empty() || sval.kind != detail::JsonValue::Kind::String ||
+        !strata::common::is_safe_shard_filename(sval.str_val) ||
+        sval.str_val.find('/') != std::string::npos) {
       if (err) *err = "invalid shard filename in weight_map for tensor: " + tname;
       return false;
     }
-    out.weight_map.emplace(std::move(node.key()), std::move(sval.str_val));
+    staged.weight_map.emplace(std::move(node.key()), std::move(sval.str_val));
   }
+  out=std::move(staged);
   return true;
 }
 
@@ -1131,7 +1132,8 @@ inline bool parse_safetensors_file_header(const std::string& path,
 
   bool ovf = false;
   const uint64_t header_end = checked_add_u64(8ULL, header_len, &ovf);
-  if (ovf || header_len == 0 || header_len > max_header_bytes || header_end > total_file_size) {
+  if (ovf || header_len == 0 || header_len > max_header_bytes ||
+       header_len > std::numeric_limits<size_t>::max() || header_end > total_file_size) {
     if (err) *err = "invalid or oversized safetensors header length";
     return false;
   }
@@ -1149,10 +1151,18 @@ inline bool parse_safetensors_file_header(const std::string& path,
     return false;
   }
 
-  out_data_section_size = total_file_size - header_end;
+  const uint64_t data_section_size = total_file_size - header_end;
+  std::vector<TensorExtent> staged;
+  staged.reserve(root.obj_val.size());
 
   for (const auto& [name, val] : root.obj_val) {
-    if (name == "__metadata__") continue;
+    if (name == "__metadata__") {
+      if (val.kind != detail::JsonValue::Kind::Object) {
+        if (err) *err="invalid safetensors metadata";return false;
+      }
+      continue;
+    }
+    if (name.empty()) {if(err)*err="empty tensor name";return false;}
     if (val.kind != detail::JsonValue::Kind::Object) {
       if (err) *err = "safetensors tensor entry is not an object: " + name;
       return false;
@@ -1172,6 +1182,7 @@ inline bool parse_safetensors_file_header(const std::string& path,
       if (err) *err = "safetensors tensor missing shape array: " + name;
       return false;
     }
+    if (sh->arr_val.size()>128) {if(err)*err="tensor rank exceeds safety cap";return false;}
     ext.shape.reserve(sh->arr_val.size());
     for (const auto& dim_v : sh->arr_val) {
       uint64_t d = 0;
@@ -1193,18 +1204,26 @@ inline bool parse_safetensors_file_header(const std::string& path,
       if (err) *err = "invalid integer in data_offsets for: " + name;
       return false;
     }
-    if (end_off < start_off || end_off > out_data_section_size) {
+    if (end_off < start_off || end_off > data_section_size) {
       if (err) *err = "data_offsets out of bounds for: " + name;
       return false;
     }
     ext.data_offset = start_off;
     ext.data_size = end_off - start_off;
     ext.has_data_size = true;
-    out_tensors.push_back(std::move(ext));
+    if (auto elem=primitive_dtype_bytes(ext.dtype_or_codec)) {
+      uint64_t n=0, expected=0;
+      if(!checked_tensor_num_elements(ext.shape,n) || !strata::common::checked_mul_u64(n,*elem,expected)
+          || expected!=ext.data_size) {
+        if(err)*err="inconsistent tensor byte length for "+name;
+        return false;
+      }
+    }
+    staged.push_back(std::move(ext));
   }
   std::vector<std::pair<uint64_t, uint64_t>> spans;
-  spans.reserve(out_tensors.size());
-  for (const auto& t : out_tensors) {
+  spans.reserve(staged.size());
+  for (const auto& t : staged) {
     if (t.data_size > 0U) {
       spans.emplace_back(t.data_offset, t.data_offset + t.data_size);
     }
@@ -1213,10 +1232,11 @@ inline bool parse_safetensors_file_header(const std::string& path,
   for (size_t i = 1U; i < spans.size(); ++i) {
     if (spans[i].first < spans[i - 1U].second) {
       if (err) *err = "overlapping tensor data_offsets in safetensors header";
-      out_tensors.clear();
       return false;
     }
   }
+  out_tensors=std::move(staged);
+  out_data_section_size=data_section_size;
   return true;
 }
 
@@ -1331,47 +1351,30 @@ inline MistralCheckpointValidationResult inspect_mistral_checkpoint_dir(
   const std::string base =
       (!dir_path.empty() && dir_path.back() == '/') ? dir_path : (dir_path + "/");
 
-  auto read_text = [&](const std::string& filename, std::string& out) -> bool {
-    std::string io_err;
-    ScopedFile f = ScopedFile::open_read(base + filename, &io_err);
-    if (!f.is_open()) {
-      res.errors.push_back(io_err);
+  auto read_then_parse = [&](const std::string& filename, auto parse) {
+    std::string content, err;
+    ScopedFile f=ScopedFile::open_read(base+filename,&err);
+    if (!f.is_open() || !f.read_bounded_string(max_json_bytes,content,&err)) {
+      res.errors.push_back(filename+": "+err);
       return false;
     }
-    if (!f.read_bounded_string(max_json_bytes, out, &io_err)) {
-      res.errors.push_back(filename + ": " + io_err);
+    if (!parse(content,err)) {
+      res.errors.push_back(filename+" parse error: "+err);
       return false;
     }
     return true;
   };
-
-  std::string params_str;
-  std::string index_str;
-  std::string tekken_str;
-  const bool ok_p = read_text("params.json", params_str);
-  const bool ok_i = read_text("consolidated.safetensors.index.json", index_str);
-  const bool ok_t = read_text("tekken.json", tekken_str);
-  if (!ok_p || !ok_i || !ok_t) {
-    res.valid = false;
-    return res;
-  }
-
   MistralParamsMetadata params{};
   SafetensorsIndexMetadata index{};
   TekkenMetadata tekken{};
-  std::string parse_err;
-  if (!parse_mistral_params_json(params_str, params, &parse_err)) {
-    res.errors.push_back("params.json parse error: " + parse_err);
-  }
-  if (!parse_safetensors_index_json(index_str, index, &parse_err)) {
-    res.errors.push_back("consolidated.safetensors.index.json parse error: " + parse_err);
-  }
-  if (!parse_tekken_json(tekken_str, tekken, &parse_err)) {
-    res.errors.push_back("tekken.json parse error: " + parse_err);
-  }
-  if (!res.errors.empty()) {
-    res.valid = false;
-    return res;
+  // Release the input buffer and parsed tree of each JSON before opening
+  // the next one. In particular, do not retain a complete tekken vocabulary
+  // string while parsing a large weight index.
+  const bool ok_p=read_then_parse("params.json",[&](const auto& text,auto& err){return parse_mistral_params_json(text,params,&err);});
+  const bool ok_i=read_then_parse("consolidated.safetensors.index.json",[&](const auto& text,auto& err){return parse_safetensors_index_json(text,index,&err);});
+  const bool ok_t=read_then_parse("tekken.json",[&](const auto& text,auto& err){return parse_tekken_json(text,tekken,&err);});
+  if (!ok_p || !ok_i || !ok_t) {
+    res.valid=false; return res;
   }
   return validate_mistral_checkpoint(params, index, tekken, requested_scale_mode);
 }

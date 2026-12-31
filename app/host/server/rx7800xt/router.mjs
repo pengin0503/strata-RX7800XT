@@ -265,6 +265,7 @@ export function createRx7800xtRouter({
   zeroCliSettingsStore = null,
   zeroCliJobRunner = null,
   autostartHomeDir = null,
+  autostartDesktopPath = null,
   execFileImpl = null,
   spawnImpl = null,
   preflightFn = null,
@@ -1328,6 +1329,8 @@ export function createRx7800xtRouter({
     ['/api/rx7800xt/gui-actions/autostart', async (_req, res) => {
       const status = getAutostartStatus({
         ...(autostartHomeDir ? { homeDir: autostartHomeDir } : {}),
+        ...(autostartDesktopPath ? {desktopPath:autostartDesktopPath}:{}),
+        env,
       });
       return sendJson(res, 200, { ok: true, ...status });
     }],
@@ -1340,6 +1343,8 @@ export function createRx7800xtRouter({
     ['/api/rx7800xt/doctor/report', async (_req, res) => {
       const autostartStatus = getAutostartStatus({
         ...(autostartHomeDir ? { homeDir: autostartHomeDir } : {}),
+        ...(autostartDesktopPath ? {desktopPath:autostartDesktopPath}:{}),
+        env,
       });
       const report = await buildZeroCliDoctorReport({
         workspaceRoot,
@@ -1364,6 +1369,8 @@ export function createRx7800xtRouter({
     ['/api/rx7800xt/doctor/export', async (_req, res) => {
       const autostartStatus = getAutostartStatus({
         ...(autostartHomeDir ? { homeDir: autostartHomeDir } : {}),
+        ...(autostartDesktopPath ? {desktopPath:autostartDesktopPath}:{}),
+        env,
       });
       const presetStore = getOptimizedPresetsStore();
       const report = await buildZeroCliDoctorReport({
@@ -1955,6 +1962,8 @@ export function createRx7800xtRouter({
         enabled: body.enabled,
         workspaceRoot,
         ...(autostartHomeDir ? { homeDir: autostartHomeDir } : {}),
+        ...(autostartDesktopPath ? {desktopPath:autostartDesktopPath}:{}),
+        env,
       });
       return sendJson(res, 200, { ok: true, ...result });
     }],

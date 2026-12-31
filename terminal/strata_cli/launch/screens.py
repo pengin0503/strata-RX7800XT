@@ -2258,7 +2258,8 @@ class AccessScreen(Base):
         beyond = s.access != "local"
         t = Text()
         t.append(f"\n   Port      [ {s.port} ]   press p to change\n")
-        t.append(f"   API key   [ {'on' if on else 'off'} ]   {acc.mask_key(s.api_key) if s.api_key else (s.api_key_env or "off")}  ", style=FG if on else WARN)
+        key_label = acc.mask_key(s.api_key) if s.api_key else (s.api_key_env or "off")
+        t.append(f"   API key   [ {'on' if on else 'off'} ]   {key_label}  ", style=FG if on else WARN)
         # #5948: a key that is on is checked on this computer too, so a local launch with one does not say it is not needed
         t.append(("(recommended for anything beyond this computer; t = no key)" if on else "(t = make a key)") if beyond else
                  "(apps on this computer must send it too; t = no key)" if on else "(not needed on this computer)", style=MUTE)

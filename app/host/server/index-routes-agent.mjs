@@ -8,7 +8,7 @@ import { setCompactionChoice, compactionNumber } from './agent/profile.mjs';
 import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
 import { keepStreamAlive } from './stream-beat.mjs';
 import { nativeGateway } from './native-gateway.mjs';
-import { nativeModelEntries } from './native-models.mjs';
+import { nativeModelEntries, lazyModelEntries, lazyTargets } from './native-models.mjs';
 import { validChatId } from './chat-store.mjs';
 import { createLlmProxy, samplingFromExpert } from './agent/llm-shape.mjs';
 import { busyHelper, recordFor, validHelperId } from './chat-helper-records.mjs';
@@ -491,14 +491,46 @@ export function createAgentAndOpenAiRoutes(ctx) {
   async function routeInference(req, res, path, method, via) {
     // Formatting a native snapshot also formats its jobs, hardware and
     // catalog. One snapshot is enough to select and answer the route.
+    const listing = path === '/v1/models' && method === 'GET';
+    const inference = method === 'POST' && NATIVE_V1_POST_PATHS.has(path);
+    if (inference && store.get().serving?.pauseServing) return error(res, 503, 'New API requests are paused.');
+    const lazy = listing || inference ? await native.discoverLazyModels?.() ?? [] : [];
     const snapshot = native.state();
-    if (snapshot.instances.length) {
-      if (path === '/v1/models' && method === 'GET') return json(res, 200, { object: 'list', data: nativeModelEntries(snapshot.instances) });
-      if (method === 'POST' && NATIVE_V1_POST_PATHS.has(path)) {
-        if (store.get().serving?.pauseServing) return error(res, 503, 'New API requests are paused.');
+    const active = snapshot.instances.length > 0;
+    // A running legacy engine keeps ownership of its API. Its load must not
+    // be displaced by an unrelated client's first request.
+    if (active || (lazy.length && !runtimeState().instances?.length)) {
+      if (listing) {
+        const live = nativeModelEntries(snapshot.instances);
+        const pending = lazyModelEntries(lazy, new Set(live.map(m => m.id)));
+        return json(res, 200, { object: 'list', data: [...live, ...pending] });
+      }
+      if (inference) {
         if (path === '/v1/responses' && !snapshot.capabilities.responses) return error(res, 501, 'Update the native Strata installation to use the Responses API.');
+        const body = await readJsonObject(req, 12 * 1024 * 1024);
+        if (lazy.length) {
+          const asked = body.model;
+          if (asked !== undefined && (typeof asked !== 'string' || !asked.trim())) return error(res, 400, 'Choose a model ID.');
+          const live = snapshot.instances.filter(i => i.status === 'ready');
+          const alreadyLoaded = live.some(i => !asked || i.apiModelId === asked || i.id === asked || i.aliases?.includes(asked));
+          const matches = alreadyLoaded ? [] : lazyTargets(lazy, asked);
+          if (matches.length > 1) return error(res, 400, 'Choose an exact installed model ID.');
+          if (matches.length) {
+            if (live.length) return error(res, 409, 'Unload the running model before switching models.');
+            try {
+              const instance = await native.ensureLazyLoaded(matches[0].model);
+              body.model = instance.id;
+            } catch {
+              return error(res, 503, 'Automatic model load failed. Check the model in Strata.');
+            }
+            if (res.destroyed || res.writableEnded) return;
+            if (store.get().serving?.pauseServing) return error(res, 503, 'New API requests are paused.');
+          } else if (!active) {
+            return json(res, 404, { error: { message: 'Choose an installed model from /v1/models.', type: 'invalid_request_error', param: 'model', code: 'model_not_found' } });
+          }
+        }
         return nativeGateway({
-          req, res, path, body: await readJsonObject(req, 12 * 1024 * 1024), control: native, serving,
+          req, res, path, body, control: native, serving,
           mcpAllowed: model => serving.mcpToolsAllowed(req, via, model),
         });
       }

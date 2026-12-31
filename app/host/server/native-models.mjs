@@ -34,3 +34,44 @@ export function nativeModelEntries(instances) {
   }
   return rows;
 }
+
+// A canonical name wins over an alias. Never advertise a shared alias as
+// pointing at just one of its owners, or shadow a running model.
+export function lazyModelEntries(models, existingIds = new Set()) {
+  const key = id => id.trim().toLowerCase();
+  const reserved = new Set([...existingIds].map(key));
+  const ids = new Set(models.map(m => key(m.apiModelId)));
+  const counts = new Map();
+  for (const model of models) {
+    for (const name of new Set(model.aliases.map(key))) counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  const rows = [];
+  for (const model of models) {
+    const id = model.apiModelId;
+    if (reserved.has(key(id))) continue;
+    const n_ctx = tokens(model.context);
+    const aliases = model.aliases.filter(a => !reserved.has(key(a)) && !ids.has(key(a)) && counts.get(key(a)) === 1);
+    const entry = {
+      id, object: 'model', owned_by: 'strata',
+      status: { value: 'unloaded', lazy_load: true },
+      architecture: { input_modalities: model.vision ? ['text', 'image'] : ['text'], output_modalities: ['text'] },
+      ...(n_ctx ? { context_length: n_ctx } : {}),
+      meta: { label: model.label, lazy_load: true, aliases, ...(n_ctx ? { n_ctx } : {}) },
+    };
+    rows.push(entry);
+    reserved.add(key(id));
+    for (const alias of aliases) {
+      if (reserved.has(key(alias))) continue;
+      reserved.add(key(alias));
+      rows.push({ ...entry, id: alias, alias_of: id });
+    }
+  }
+  return rows;
+}
+
+export function lazyTargets(models, asked) {
+  if (asked === undefined) return models;
+  const needle = asked.trim().toLowerCase();
+  const exact = models.filter(m => m.apiModelId.toLowerCase() === needle);
+  return exact.length ? exact : models.filter(m => m.aliases.some(a => a.toLowerCase() === needle));
+}

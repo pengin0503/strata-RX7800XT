@@ -240,7 +240,48 @@ export function createNativeControl({ directory, requests = () => [], changed = 
   }
   const modelArena = id => ({ arenaGb: findCatalogSizeById(snapshot.catalog, id)?.experts_gb, engineVersion: snapshot.engine?.version ?? snapshot.installed?.engine?.version ?? null });
 
+  // Cache only the public discovery fields. Keep config I/O off the inference path.
+  const lazy = new Map();
+  let pendingLazy = null;
+  function updateLazy(entry, cfg) {
+    lazy.delete(entry.model);
+    if (!entry.ready || entry.retired || !entry.model || cfg?.lazy_load !== true) return;
+    const aliases = Array.isArray(cfg.aliases) ? cfg.aliases :
+      typeof cfg.aliases === 'string' ? cfg.aliases.split(',') : [];
+    let vision = false;
+    if (!entry.picturesMissing && cfg.ui_vision_enabled !== false) {
+      try { vision = !!(runtimeVision(cfg) || hy4VisionShard(cfg) || inklingVisionShard(cfg)); }
+      catch { return; } // Incomplete settings must not hide other installed models.
+    }
+    lazy.set(entry.model, {
+      model: entry.model, apiModelId: entry.model, label: entry.model_name || entry.model,
+      aliases: [...new Set(aliases.filter(a => typeof a === 'string').map(a => a.trim()).filter(Boolean))],
+      context: entry.context || cfg.context, vision,
+    });
+  }
+  function lazyModels() {
+    if (!snapshot.available) return [];
+    const running = new Set([...instances.values()].filter(i => i.status === 'ready').map(i => i.model));
+    return [...lazy.values()].filter(m => !running.has(m.model));
+  }
+  async function ensureLazyLoaded(model) {
+    if (pendingLazy?.model === model) return pendingLazy.promise;
+    const ready = [...instances.values()].find(i => i.model === model && i.status === 'ready');
+    if (ready) return ready;
+    if (closing || instances.size || !lazy.has(model)) throw new Error('Automatic load unavailable.');
+    const args = { model, multiple: true };
+    validateOperation('load', args, { packaged, snapshot, componentKinds: COMPONENT_KINDS, engineRefusal });
+    const promise = begin('load', job => loadEngine(job, args, true), { model }, { wait: true })
+      .then(job => {
+        if (job.state !== 'done' || !job.result?.instanceId) throw new Error('Automatic load failed.');
+        return resolveInstance(job.result.instanceId);
+      }).finally(() => { pendingLazy = null; });
+    pendingLazy = { model, promise };
+    return promise;
+  }
+
   function installedInfo(info, catalog) {
+    lazy.clear();
     if (!info) return info;
     let cachedRepo;
     const getRepo = () => (cachedRepo ??= repo());
@@ -248,6 +289,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
       ...info,
       models: (info.models ?? []).map(entry => {
         const cfg = STRATA_CONFIG_FILE_RE.test(entry.config ?? '') ? readJson(entry.configPath ?? join(getRepo(), entry.config)) : {};
+        updateLazy(entry, cfg);
         return {
           ...entry, ...(packaged ? { kv: savedKv(cfg, entry.model, catalog) } : {}),
           ...inspectInstalledEntry(entry, cfg, info, instances),
@@ -509,25 +551,29 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     refresh, emit, append, PICTURES_WORDS, PLAIN_PICTURE_CODES,
   });
 
-  async function loadEngine(job, args) {
+  async function loadEngine(job, args, onDemand = false) {
     repairAllControlPaths(); await refresh(true); if (job.state !== 'running') return;
     const { entry, path: configFile } = recordFile(args.model);
     if (entry.retired) throw new Error(entry.retired.refusal);
     let config = checkedSettingsConfig(readFileSync(configFile, 'utf8'));
+    if (onDemand && (config.lazy_load !== true || instances.size || !snapshot.available)) {
+      throw new Error('Automatic load is no longer available.');
+    }
     if (packaged && !isHy4(config) && !isInkling(config)) { const engine = await control.engine(); if (!engine.usable) throw new Error(ENGINE_NOT_RECOGNISED+(engine.notice ? ` ${engine.notice}` : '')); }
     if (!entry.ready) { const error = missingFilesError(args.model, entry.missing); append(args.model, error.details[0]); throw error; }
     if (externalRunning().length) throw new Error('A Strata server is already running outside this UI. Stop it before loading here, or connect its API in Settings → Models.');
     if (args.multiple && instances.size >= 8) throw new Error('Unload an instance before adding another. Up to eight native instances can run here.');
     let picturesNote = null;
-    { const got = await ensurePictures(job, args, configFile, config, { missing: entry.picturesMissing === true }); if (job.state !== 'running') return; config = got.config; args = got.args; picturesNote = got.note; }
+    if (onDemand && entry.picturesMissing) args = { ...args, visionUnavailable: true };
+    if (!onDemand) { const got = await ensurePictures(job, args, configFile, config, { missing: entry.picturesMissing === true }); if (job.state !== 'running') return; config = got.config; args = got.args; picturesNote = got.note; }
     let drafts = await draftPlan(args, configFile), noSplit = false;
-    if(drafts?.mtp_needed===true&&(args.values?.drafting!==undefined||(drafts.split===true||args.firstLoad===true)&&(config.drafting==null||String(config.drafting).toLowerCase()==='auto'))){
+    if(!onDemand&&drafts?.mtp_needed===true&&(args.values?.drafting!==undefined||(drafts.split===true||args.firstLoad===true)&&(config.drafting==null||String(config.drafting).toLowerCase()==='auto'))){
       await installMtpLayer(job, args, config); if (job.state !== 'running') return;
       await refresh(true); config = checkedSettingsConfig(readFileSync(recordFile(args.model).path, 'utf8')); drafts = await draftPlan(args, configFile);
       if (job.drafterNote === MTP_OFFLINE_NOTE && typeof drafts?.drafter === 'string' && drafts.drafter !== 'off') { job.drafterNote = undefined; emit(); }
       if (drafts?.split === true && drafts.mtp_needed === true) { noSplit = true; job.drafterNote = job.drafterNote ?? 'The MTP drafter could not be downloaded.'; job.summary = 'Loading the model…'; emit(); drafts = await draftPlan(args, configFile, { noSplit: true }); }
     }
-    if(args.values?.drafting===undefined&&drafts?.needed===true){const got=await fetchAutoDrafter(job,args,configFile,drafts,{noSplit,after:'Loading the model…'});if(job.state!=='running')return;if(got){drafts=await draftPlan(args,configFile,{noSplit});if(job.drafterNote===MTP_OFFLINE_NOTE){job.drafterNote=undefined;emit();}}}
+    if(!onDemand&&args.values?.drafting===undefined&&drafts?.needed===true){const got=await fetchAutoDrafter(job,args,configFile,drafts,{noSplit,after:'Loading the model…'});if(job.state!=='running')return;if(got){drafts=await draftPlan(args,configFile,{noSplit});if(job.drafterNote===MTP_OFFLINE_NOTE){job.drafterNote=undefined;emit();}}}
     const { cfg, resources, visionPreferences, parallelChoice, parallelNote: chosenNote } = buildConfig(args, config, drafts?.choice === 'dflash2' && drafts.needed === true && args.values?.drafting === undefined ? 'mtp' : drafts?.choice ?? null);
     let parallelNote = chosenNote;
     await prepareDrafter(job,args,cfg,configFile,drafts,{noSplit});if(job.state!=='running')return;
@@ -667,7 +713,18 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     autoLoad, saveAutoLoad, settingsHints, tuneStatus, tuneEffective, tuneOff,
     tunePresets: { list: () => autotuner.list(), action: (kind, id, extra) => autotuner.action(kind, id, extra), undoFor: async args => withTuneConfig(directory, tuneConfig(args), path => autotuner.undoFor(path)) },
     refresh, localPreview, configure, setDownloadDirectory, planModelsFolder, startModelsFolder, interruptedMove, finishInterruptedMove, leaveInterruptedMove,
-    plan, settings, save, settingsFile, openSettingsFile, operation, dismissRestart, cancel, unload, resolveInstance, poll,
+    lazyModels, ensureLazyLoaded,
+    async discoverLazyModels() {
+      if (!everRead) await refresh();
+      return lazyModels();
+    },
+    save(model, patch) {
+      const result = save(model, patch);
+      const { entry, config } = record(model);
+      updateLazy(entry, config);
+      return result;
+    },
+    plan, settings, settingsFile, openSettingsFile, operation, dismissRestart, cancel, unload, resolveInstance, poll,
     hasPollTimer: () => health.hasPollTimer(), hasMcpClient: () => mcp.hasMcpClient(),
     logs: readLogs, benchmarkReport: () => readJson(join(directory, 'native-benchmark.json'), null),
     setDefault(id) { defaultId = resolveInstance(id).id; emit(); return publicState(); },

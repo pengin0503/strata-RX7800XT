@@ -525,12 +525,12 @@ export function createJobLifecycle({
   invalidateDiskSpace, disconnect, resetLastRead, refresh, unload,
   setClosing, stopPoll, clearMcpIdle, jobStore,
 }) {
-  function begin(kind, run, metadata = {}) {
+  function begin(kind, run, metadata = {}, { wait = false } = {}) {
     if (hasRunningJob(jobs)) throw new Error('Finish or cancel the current engine operation first.');
     const job = { id: randomUUID(), kind, state: 'running', startedAt: new Date().toISOString(), summary: 'Starting…', result: null, error: null, ...metadata };
     for (const [id, old] of jobs) if (jobs.size >= 12 && old.state !== 'running') jobs.delete(id);
     jobs.set(job.id, job); emit();
-    void run(job).then(result => {
+    const completion = run(job).then(result => {
       if (job.state === 'running') Object.assign(job, { state: 'done', summary: result?.summary ?? 'Complete', result, finishedAt: new Date().toISOString() });
     }).catch(error => {
       const msg = error?.message ?? String(error);
@@ -540,6 +540,7 @@ export function createJobLifecycle({
       if (job.kind.startsWith('update') || job.kind === 'rollback') disconnect();
       resetLastRead(); emit(); void refresh(true).catch(() => {});
     });
+    if (wait) return completion.then(() => job);
     return getState().jobs.find(j => j.id === job.id);
   }
 

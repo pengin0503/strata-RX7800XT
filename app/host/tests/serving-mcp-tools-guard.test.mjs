@@ -114,7 +114,7 @@ test('the host passes the listener a request came in on', () => {
   const routes = readFileSync(new URL('../server/index-routes-agent.mjs', import.meta.url), 'utf8');
   assert.match(routes, /async function openai\(req, res, path, method, via\) \{[\s\S]*?return await routeInference\(req, res, path, method, via\);/);
   assert.match(routes, /async function routeInference\(req, res, path, method, via\)/);
-  assert.match(routes, /return nativeGateway\(\{\s*req, res, path, body: await readJsonObject\(req, 12 \* 1024 \* 1024\), control: native, serving,\s*mcpAllowed: model => serving\.mcpToolsAllowed\(req, via, model\),\s*\}\)/);
+  assert.match(routes, /const body = await readJsonObject\(req, 12 \* 1024 \* 1024\);[\s\S]*?return nativeGateway\(\{\s*req, res, path, body, control: native, serving,\s*mcpAllowed: model => serving\.mcpToolsAllowed\(req, via, model\),\s*\}\)/);
   const host = src + '\n' + routes;
   assert.equal((host.match(/[^.\w]openai\(req, res/g) ?? []).length, 4, 'the definition and three callers: no caller without a listener');
   assert.equal((host.match(/openai\(req, res, [^\n]*?, '(?:app|share|tunnel)'\)/g) ?? []).length, 3);

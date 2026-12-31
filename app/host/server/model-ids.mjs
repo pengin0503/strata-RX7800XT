@@ -68,6 +68,9 @@ export const sameModelName = (asked, loaded, loadedFamily = null) => {
   if (!a.raw || !l.raw || !a.bare || !l.bare) return false;
   if (a.raw === l.raw) return true;
   const effectiveLoadedFamily = l.family ?? (loadedFamily ? (modelFamily(loadedFamily) ?? loadedFamily) : null);
+  // RX also serves older packs identified by a quant alone. Do not infer
+  // Swift or Glimmer weights from that legacy name without family evidence.
+  if (!effectiveLoadedFamily && (a.family === 'qwen4-35b-a3b' || a.family === 'muse-glimmer')) return false;
   if (a.family && effectiveLoadedFamily && a.family !== effectiveLoadedFamily) return false;
   return a.bare === l.bare;
 };

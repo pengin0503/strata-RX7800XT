@@ -278,6 +278,83 @@ glimmer_shared_row_attn_split64_f16_kernel(
   }
 }
 
+// Linear M=1 specialization: all four waves reuse the same KV tile, but
+// each lane needs only one query vector, four value accumulators and two
+// statistics. Keep absolute split ownership and all arithmetic in the
+// original ascending order; no tree or other attention geometry admitted.
+extern "C" __global__ void __launch_bounds__(128, 1)
+glimmer_shared_row_attn_split64_m1_kernel(
+    const float* __restrict__ Q,
+    const uint16_t* __restrict__ k_cache_f16,
+    const uint16_t* __restrict__ v_cache_f16,
+    const uint16_t* /*tree_k_f16*/, const uint16_t* /*tree_v_f16*/,
+    const int32_t* /*depth*/, const uint16_t* /*masks*/,
+    float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
+    int32_t M, int32_t start_pos, int32_t is_swa, int32_t swa_window,
+    int32_t kv_cap, int32_t num_splits, int32_t is_tree, int32_t /*pad0*/,
+    const int32_t* __restrict__ d_pos_ptr) {
+    if(M!=1 || is_tree || blockIdx.y!=0)return;
+    const int tid=threadIdx.x, lane=tid&31;
+    const int qh=blockIdx.x*kQHeadsPerCta+(tid>>5), kvh=qh>>4;
+    const int sid=blockIdx.z;
+    const auto span=single_row_span(d_pos_ptr?*d_pos_ptr:start_pos,is_swa,swa_window,kv_cap,num_splits,sid);
+    const size_t ml=static_cast<size_t>(qh)*num_splits+sid;
+    if(!span.valid)return;
+    if(!span.active()){
+        if(lane==0)part_l[ml]=0.0f;
+        return;
+    }
+    __shared__ uint16_t sk[kTileKeys][kKStride];
+    __shared__ uint16_t sv[kHeadDim][kVStride];
+    const int d0=lane*4;
+    const size_t qoff=static_cast<size_t>(qh)*kHeadDim+d0;
+    const float qr0=Q[qoff+0]*kAttnScale,qr1=Q[qoff+1]*kAttnScale;
+    const float qr2=Q[qoff+2]*kAttnScale,qr3=Q[qoff+3]*kAttnScale;
+    float m=-1e30f,l=0.0f,o0=0.0f,o1=0.0f,o2=0.0f,o3=0.0f;
+    for(int s=span.first;s<=span.last;s+=num_splits){
+        for(int tile=0;tile<4;tile++){
+            const int start=s*kSplitKeys+tile*kTileKeys;
+            const auto range=single_row_tile(span,start);
+            if(range.begin>=range.end)continue;
+            const int slot_base=sr_ring_slot(range.begin,is_swa,kv_cap);
+            for(int idx=tid;idx<kTileKeys*kHeadDim;idx+=128){
+                const int kr=idx>>7,d=idx&127,kp=start+kr;
+                uint16_t k=0,v=0;
+                if(kp>=range.begin && kp<range.end){
+                    int slot=slot_base+(kp-range.begin);
+                    if(is_swa && slot>=kv_cap)slot=kv_cap>=kTileKeys?slot-kv_cap:slot%kv_cap;
+                    const size_t off=(static_cast<size_t>(slot)*kNumKvHeads+kvh)*kHeadDim+d;
+                    k=k_cache_f16[off];v=v_cache_f16[off];
+                }
+                sk[kr][d]=k;sv[d][kr]=v;
+            }
+            __syncthreads();
+            for(int kr=range.begin-start;kr<range.end-start;kr++){
+                const float k0=sr_f16_to_f32(sk[kr][d0+0]),k1=sr_f16_to_f32(sk[kr][d0+1]);
+                const float k2=sr_f16_to_f32(sk[kr][d0+2]),k3=sr_f16_to_f32(sk[kr][d0+3]);
+                const float v0=sr_f16_to_f32(sv[d0+0][kr]),v1=sr_f16_to_f32(sv[d0+1][kr]);
+                const float v2=sr_f16_to_f32(sv[d0+2][kr]),v3=sr_f16_to_f32(sv[d0+3][kr]);
+                float dot=qr0*k0+qr1*k1+qr2*k2+qr3*k3;
+                dot+=__shfl_xor(dot,16,32);dot+=__shfl_xor(dot,8,32);
+                dot+=__shfl_xor(dot,4,32);dot+=__shfl_xor(dot,2,32);dot+=__shfl_xor(dot,1,32);
+                if(isfinite(dot)){
+                    const float new_max=fmaxf(m,dot);
+                    const float a_exp=(m-new_max)*kLog2E,p_exp=(dot-new_max)*kLog2E;
+                    const float alpha=(l==0.0f || a_exp< -126.9f)?0.0f:exp2f(a_exp);
+                    const float p=(p_exp< -126.9f)?0.0f:exp2f(p_exp);
+                    l=l*alpha+p;
+                    o0=o0*alpha+p*v0;o1=o1*alpha+p*v1;
+                    o2=o2*alpha+p*v2;o3=o3*alpha+p*v3;m=new_max;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    if(lane==0){part_m[ml]=m;part_l[ml]=l;}
+    const size_t out=ml*kHeadDim+d0;
+    part_o[out+0]=o0;part_o[out+1]=o1;part_o[out+2]=o2;part_o[out+3]=o3;
+}
+
 // Pass 2: Deterministic ascending split merge + fused sigmoid gate.
 // Grid  = (32, M, 1)
 // Block = (128, 1, 1) -> 1 thread per head dim d in 0..127
@@ -325,6 +402,73 @@ glimmer_shared_row_attn_combine_gate_kernel(
 
   if (out_f32) out_f32[out_off] = y;
   if (out_f16) out_f16[out_off] = sr_f32_to_f16(y);
+}
+
+// Same split order/epilogue; one Wave32, each lane owns four components.
+// Neither the partial layout nor the producer path is changed.
+extern "C" __global__ void __launch_bounds__(32)
+glimmer_shared_row_attn_combine_gate_wave4_kernel(
+    const float* __restrict__ Gate,const float* __restrict__ part_o,
+    const float* __restrict__ part_m,const float* __restrict__ part_l,
+    float* __restrict__ out_f32,uint16_t* __restrict__ out_f16,
+    int32_t M,int32_t num_splits) {
+    const int qh=blockIdx.x,row=blockIdx.y,d0=threadIdx.x*4;
+    if(row>=M||qh>=kNumQHeads||d0>=kHeadDim||num_splits<=0)return;
+    const size_t h=(static_cast<size_t>(row)*kNumQHeads+qh);
+    const size_t base=h*static_cast<size_t>(num_splits);
+    float o[4];
+    const float l=merge_ordered_partial4(part_o+base*kHeadDim+d0,part_m+base,part_l+base,
+                                          num_splits,kHeadDim,o);
+    const float inv_l=(l>0.0f&&isfinite(l))?1.0f/l:0.0f;
+#pragma unroll
+    for(int d=0;d<4;d++){
+        const size_t off=h*kHeadDim+d0+d;
+        const float g=Gate[off];
+        const float sig=!isfinite(g)?0.0f:((g< -88.0f)?0.0f:((g>88.0f)?1.0f:1.0f/(1.0f+exp2f(-g*kLog2E))));
+        const float raw=(o[d]*inv_l)*sig;
+        const float y=isfinite(raw)?raw:0.0f;
+        if(out_f32)out_f32[off]=y;
+        if(out_f16)out_f16[off]=sr_f32_to_f16(y);
+    }
+}
+
+// Same ordered merge and sigmoid, with exact F16 rounding retained in
+// registers. Four singleton groups of eight lanes yield the four Q8
+// blocks per head. Scale layout is block-major (blk*M + row).
+extern "C" __global__ void __launch_bounds__(32)
+glimmer_shared_row_attn_combine_gate_i8_kernel(
+    const float* __restrict__ Gate,const float* __restrict__ part_o,
+    const float* __restrict__ part_m,const float* __restrict__ part_l,
+    int8_t* __restrict__ out_i8,float* __restrict__ scales,
+    int32_t M,int32_t num_splits) {
+    const int qh=blockIdx.x,row=blockIdx.y,lane=threadIdx.x,d0=lane*4;
+    if(row>=M||qh>=kNumQHeads||d0>=kHeadDim||num_splits<=0||!out_i8||!scales)return;
+    const size_t h=static_cast<size_t>(row)*kNumQHeads+qh;
+    const size_t base=h*static_cast<size_t>(num_splits);
+    float o[4];
+    const float l=merge_ordered_partial4(part_o+base*kHeadDim+d0,part_m+base,part_l+base,
+                                          num_splits,kHeadDim,o);
+    const float inv_l=(l>0.0f&&isfinite(l))?1.0f/l:0.0f;
+#pragma unroll
+    for(int d=0;d<4;d++){
+        const float g=Gate[h*kHeadDim+d0+d];
+        const float sig=!isfinite(g)?0.0f:((g< -88.0f)?0.0f:((g>88.0f)?1.0f:1.0f/(1.0f+exp2f(-g*kLog2E))));
+        const float raw=(o[d]*inv_l)*sig;
+        const float y=isfinite(raw)?raw:0.0f;
+        o[d]=sr_f16_to_f32(sr_f32_to_f16(y));
+    }
+    float amax=packed_absmax4(o);
+    amax=fmaxf(amax,__shfl_xor(amax,4,32));
+    amax=fmaxf(amax,__shfl_xor(amax,2,32));
+    amax=fmaxf(amax,__shfl_xor(amax,1,32));
+    const float id=(amax>0.0f)?127.0f/amax:0.0f;
+#pragma unroll
+    for(int d=0;d<4;d++){
+        int q=__float2int_rn(o[d]*id);
+        q=q< -127?-127:(q>127?127:q);
+        out_i8[h*kHeadDim+d0+d]=static_cast<int8_t>(q);
+    }
+    if((lane&7)==0)scales[packed_scale_index(qh,lane,row,M)]=(amax>0.0f)?amax/127.0f:0.0f;
 }
 
 } // namespace strata::glimmer::df2_hip::shared_row

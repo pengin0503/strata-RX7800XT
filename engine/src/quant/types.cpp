@@ -1,6 +1,7 @@
 // src/quant/types.cpp - the quant type table.
 #include "strata/quant/types.hpp"
 
+#include <array>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -67,22 +68,44 @@ constexpr bool table_invariants_ok() noexcept {
 
 static_assert(table_invariants_ok(), "kTable must be strictly sorted by id with valid names and positive geometry");
 
+// Compact wire-ID -> table-index mapping derived exclusively from kTable.
+constexpr size_t kLastWireId=static_cast<size_t>(kTable[kTableCount-1].type);
+constexpr size_t kWireIdCount=std::min<size_t>(kLastWireId+1,256);
+static_assert(static_cast<int>(kTable[0].type)>=0,"negative wire ID");
+static_assert(kTableCount < 255,"compact type index sentinel must stay distinct");
+constexpr auto kByWireId=[](){
+    std::array<uint8_t,kWireIdCount> result{};
+    for(auto& x:result) x=255;
+    for(size_t i=0;i<kTableCount;++i) {
+        const auto id=static_cast<size_t>(kTable[i].type);
+        if (id < result.size()) result[id]=static_cast<uint8_t>(i);
+    }
+    return result;
+}();
+
 }  // namespace
 
 const TypeInfo* type_info(int type) noexcept {
-    const TypeInfo* const begin = kTable;
-    const TypeInfo* const end = kTable + kTableCount;
-    const TypeInfo* const it = std::lower_bound(
-        begin, end, type, [](const TypeInfo& entry, int key) noexcept {
-            return static_cast<int>(entry.type) < key;
-        });
-    if (it != end && static_cast<int>(it->type) == type) return it;
-    return nullptr;
+    if(static_cast<unsigned>(type)>=kWireIdCount) {
+        // Unregistered IDs fail closed. A future sparse extension above 255
+        // need not allocate a giant dense table.
+        if constexpr(kLastWireId>=kWireIdCount) {
+            if(static_cast<unsigned>(type)>kLastWireId) return nullptr;
+            const TypeInfo* end=kTable+kTableCount;
+            auto it=std::lower_bound(kTable,end,type,[](const TypeInfo& x,int key){
+                return static_cast<int>(x.type)<key;
+            });
+            return it!=end && static_cast<int>(it->type)==type?it:nullptr;
+        }
+        return nullptr;
+    }
+    const auto idx=kByWireId[static_cast<size_t>(type)];
+    return idx==255?nullptr:&kTable[idx];
 }
 
 size_t row_bytes(int type, int64_t n) noexcept {
     const TypeInfo* t = type_info(type);
-    if (t == nullptr || t->blck <= 0 || t->bytes == 0 || n < 0 || (n % t->blck) != 0) return 0;
+    if (t == nullptr || n < 0 || (n % t->blck) != 0) return 0;
     const uint64_t blocks = static_cast<uint64_t>(n / t->blck);
     if (blocks > (std::numeric_limits<size_t>::max() / t->bytes)) return 0;
     return static_cast<size_t>(blocks) * t->bytes;

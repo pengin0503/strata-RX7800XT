@@ -128,6 +128,14 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(test_scoria_sorted_merge PRIVATE strata_kfd_native)
     target_compile_options(test_scoria_sorted_merge PRIVATE -UNDEBUG)
     add_test(NAME kfd_sorted_merge COMMAND test_scoria_sorted_merge)
+    add_executable(test_shared_row_m1 tests/test_shared_row_m1.cpp)
+    target_link_libraries(test_shared_row_m1 PRIVATE strata_kfd_native)
+    target_compile_options(test_shared_row_m1 PRIVATE -UNDEBUG)
+    add_test(NAME kfd_shared_row_m1 COMMAND test_shared_row_m1)
+    add_executable(test_shared_row_combine tests/test_shared_row_combine.cpp)
+    target_link_libraries(test_shared_row_combine PRIVATE strata_kfd_native)
+    target_compile_options(test_shared_row_combine PRIVATE -UNDEBUG)
+    add_test(NAME kfd_shared_row_combine COMMAND test_shared_row_combine)
     add_test(NAME kfd_v247_host COMMAND test_v247_host_ports)
     add_test(NAME kfd_native_host COMMAND test_kfd_native_cxx23)
     add_test(NAME kfd_wave_host COMMAND test_kfd_wave_abcd_ports)
@@ -140,7 +148,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endif()
     add_custom_target(check-kfd-host
       COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure -R "^kfd_"
-      DEPENDS test_scoria_sorted_merge test_generic_projection_contract test_v247_host_ports test_kfd_native_cxx23 test_kfd_wave_abcd_ports test_citri_ports_cxx23 strata-glimmer-kfd
+      DEPENDS test_shared_row_combine test_shared_row_m1 test_scoria_sorted_merge test_generic_projection_contract test_v247_host_ports test_kfd_native_cxx23 test_kfd_wave_abcd_ports test_citri_ports_cxx23 strata-glimmer-kfd
       USES_TERMINAL VERBATIM)
   endif()
 endif()

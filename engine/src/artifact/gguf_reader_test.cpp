@@ -230,6 +230,53 @@ int main() {
         }
     }
     {
+        using strata::MetaType;
+        // Nested array tail validates its sampled nodes/depth/bounds without
+        // allocating them, and leaves the cursor at precisely the next key.
+        std::vector<uint8_t> b;
+        put<uint32_t>(b,(uint32_t)MetaType::ARRAY); put<uint64_t>(b,128);
+        for(int i=0;i<128;++i) {
+            put<uint32_t>(b,(uint32_t)MetaType::STRING); put<uint64_t>(b,128);
+            for(int j=0;j<128;++j) put_str(b,"long-vocabulary-fragment-"+std::to_string(j));
+        }
+        const size_t end=b.size();
+        put<uint32_t>(b,0xabcdef01u);
+        const size_t charged=1+128*(1+64);
+        size_t budget=charged;
+        strata::Cursor c(b.data(),b.size());
+        auto v=read_value(c,MetaType::ARRAY,0,&budget);
+        check(v.items.size()==64 && v.items.back().items.size()==64 &&
+              v.items.back().items.back().s=="long-vocabulary-fragment-63" &&
+              budget==0 && c.pos()==end && c.read<uint32_t>()==0xabcdef01u,
+              "discarded nested metadata preserves budget, sample and cursor");
+        bool refused=false;
+        try { strata::Cursor cut(b.data(),end-1); (void)read_value(cut,MetaType::ARRAY); }
+        catch(const std::runtime_error&) {refused=true;}
+        check(refused,"discarded nested metadata rejects truncation");
+        refused=false;
+        try { strata::Cursor full(b.data(),b.size()); size_t budget2=charged-1; (void)read_value(full,MetaType::ARRAY,0,&budget2); }
+        catch(const std::runtime_error&) {refused=true;}
+        check(refused,"discarded nested metadata rejects exhausted budget");
+    }
+    {
+        // All accepted spelling and short/long boundary combinations give the
+        // same companion names, and callback view does not outlive the buffer.
+        for (const auto n : {0,6,7,14,244,245,256,512}) {
+            std::string weight(static_cast<size_t>(n),'x');
+            for (bool suffixed : {false,true}) {
+                const std::string src=weight+(suffixed?".weight":"");
+                const auto expect=(suffixed && !weight.empty()?weight:src)+".input_scale";
+                check(strata::gguf_input_scale_name(src)==expect,"companion owning name");
+                bool called=false;
+                strata::gguf_find_input_scale(src,[&](std::string_view key)->const strata::TensorInfo* {
+                    called=key==expect;
+                    return nullptr;
+                });
+                check(called,"companion stack/heap lookup name");
+            }
+        }
+    }
+    {
         // Synthetic minimal MIX1 v1 container verifying zero-copy string_view lookup,
         // memchr-based fixed_str/str_at parsing, and safe close/reopen lifecycle.
         using namespace strata::artifact;

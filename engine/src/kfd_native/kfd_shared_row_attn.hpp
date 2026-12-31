@@ -128,6 +128,14 @@ struct alignas(8) SharedRowAttnCombineArgs {
 static_assert(sizeof(SharedRowAttnCombineArgs) == 56);
 static_assert(offsetof(SharedRowAttnCombineArgs, num_splits) == 0x34);
 
+// Separate ABI type prevents a packed output pointer from being cast to FP16.
+struct alignas(8) SharedRowAttnCombineI8Args {
+    uint64_t gate{}, part_o{}, part_m{}, part_l{}, out_i8{}, out_scale{};
+    int32_t m{1}, num_splits{kSharedRowMinSplits};
+};
+static_assert(sizeof(SharedRowAttnCombineI8Args)==56);
+static_assert(offsetof(SharedRowAttnCombineI8Args,num_splits)==0x34);
+
 // Sticky adaptive split selector: MUST be identical for M=1 decode and M=8/16 verify.
 [[nodiscard]] constexpr int32_t select_shared_row_splits(
     int32_t is_swa, int32_t swa_window, int32_t max_context_or_pos) noexcept {
@@ -162,9 +170,10 @@ struct SharedRowGeometry {
     SharedRowPrecision precision;
     SharedRowGate gate;
 };
-struct SharedRowDispatchPlan { uint32_t gx,gy,gz,combine_x,combine_y; };
+struct SharedRowDispatchPlan { uint32_t gx,gy,gz,combine_x,combine_y,combine_threads; };
 [[nodiscard]] constexpr std::optional<SharedRowDispatchPlan> shared_row_attention_plan(
-        SharedRowGeometry g, const SharedRowAttnSplitArgs& a, const SharedRowAttnCombineArgs& b) noexcept {
+        SharedRowGeometry g, const SharedRowAttnSplitArgs& a, const SharedRowAttnCombineArgs& b,
+        bool wave4=false) noexcept {
     if (g.q_heads!=kSharedRowNumQHeads || g.kv_heads!=2 || g.head_dim!=kSharedRowHeadDim ||
         g.precision!=SharedRowPrecision::F32QF16KV || g.gate!=SharedRowGate::Sigmoid ||
         a.m<1 || a.m>16 || a.m!=b.m || a.num_splits!=b.num_splits ||
@@ -178,7 +187,30 @@ struct SharedRowDispatchPlan { uint32_t gx,gy,gz,combine_x,combine_y; };
         a.part_m!=b.part_m || a.part_l!=b.part_l || !b.gate || (!b.out_f32 && !b.out_f16)) return {};
     return SharedRowDispatchPlan{static_cast<uint32_t>(kSharedRowQHeadGroups),
         static_cast<uint32_t>((a.m+15)/16),static_cast<uint32_t>(a.num_splits),
-        g.q_heads,static_cast<uint32_t>(b.m)};
+        g.q_heads,static_cast<uint32_t>(b.m),wave4?32u:128u};
+}
+
+[[nodiscard]] constexpr std::optional<SharedRowDispatchPlan> shared_row_attention_plan(
+        SharedRowGeometry g,const SharedRowAttnSplitArgs& a,const SharedRowAttnCombineI8Args& b,
+        bool wave4) noexcept {
+    if(!wave4||!b.out_i8||!b.out_scale||b.out_i8==b.out_scale)return {};
+    // Reuse the shape/partial contract, not the output representation.
+    return shared_row_attention_plan(g,a,SharedRowAttnCombineArgs{
+        b.gate,b.part_o,b.part_m,b.part_l,b.out_i8,0,b.m,b.num_splits},true);
+}
+
+// The split-combine ABI can already finalize straight into binary16. Only
+// use it when the chosen route and its downstream projection are known;
+// legacy/cold producers retain their FP32 result plus the separate cast.
+struct SharedRowOutputPlan {
+    uint64_t out_f32, out_f16;
+    bool separate_conversion;
+};
+[[nodiscard]] constexpr SharedRowOutputPlan shared_row_output_plan(
+    bool requested, bool shared_route, bool compatible, uint64_t f32, uint64_t f16) noexcept {
+    if (requested && shared_route && compatible && f16 && f16 != f32)
+        return {0, f16, false};
+    return {f32, 0, true};
 }
 
 using glimmer::df2_hip::shared_row::first_owned_split;
@@ -187,7 +219,7 @@ using glimmer::df2_hip::shared_row::publish_empty_split;
 #if STRATA_HAS_LINUX_KFD_IOCTL_H
 // Host-side PM4 StaticIB emitter for Pass 1 + optional overlapped mid-hook + barrier + Pass 2.
 // Ensures both normal and deferred-gate paths share the exact same validated grid dimensions.
-template <typename MidHook>
+template <typename CombineArgs,typename MidHook>
 [[nodiscard]] inline Result<void> emit_shared_row_attention_with_hook(
     pm4::StaticIB& ib,
     KernargArena& arena,
@@ -196,9 +228,9 @@ template <typename MidHook>
     const elf::ResolvedKernel& rk_combine,
     SharedRowGeometry geometry,
     const SharedRowAttnSplitArgs& split_args,
-    const SharedRowAttnCombineArgs& combine_args,
-    MidHook&& mid_hook) {
-    const auto plan=shared_row_attention_plan(geometry,split_args,combine_args);
+    const CombineArgs& combine_args,
+    MidHook&& mid_hook, bool wave4=false) {
+    const auto plan=shared_row_attention_plan(geometry,split_args,combine_args,wave4);
     if(!plan || !rk_split.wave32 || !rk_combine.wave32)
         return make_error(KfdErrc::ParityMismatch, EINVAL, "Shared-row geometry, scratch view or kernel incompatible");
     if (auto r = HsacoRegistry::emit_kernel(
@@ -213,10 +245,11 @@ template <typename MidHook>
     return HsacoRegistry::emit_kernel(
         ib, arena, drv, rk_combine,
         plan->combine_x, plan->combine_y, 1u,
-        128u, 1u, 1u,
+        plan->combine_threads, 1u, 1u,
         combine_args, /*dynamic_lds_bytes=*/0u);
 }
 
+template <typename CombineArgs>
 [[nodiscard]] inline Result<void> emit_shared_row_attention(
     pm4::StaticIB& ib,
     KernargArena& arena,
@@ -225,10 +258,10 @@ template <typename MidHook>
     const elf::ResolvedKernel& rk_combine,
     SharedRowGeometry geometry,
     const SharedRowAttnSplitArgs& split_args,
-    const SharedRowAttnCombineArgs& combine_args) noexcept {
+    const CombineArgs& combine_args, bool wave4=false) noexcept {
     return emit_shared_row_attention_with_hook(
         ib, arena, drv, rk_split, rk_combine, geometry, split_args, combine_args,
-        []() noexcept { return true; });
+        []() noexcept { return true; },wave4);
 }
 
 #endif // STRATA_HAS_LINUX_KFD_IOCTL_H

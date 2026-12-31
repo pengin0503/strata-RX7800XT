@@ -679,8 +679,9 @@ bool can_dequant(Type t) noexcept {
 
 bool dequant_row(Type t, const void* src, float* dst, int64_t n) {
     const DequantFn fn = dequant_fn_for(t);
+    if (fn == nullptr) [[unlikely]] return false;
     const TypeInfo* ti = type_info(t);
-    if (fn == nullptr || ti == nullptr || ti->blck <= 0) [[unlikely]] return false;
+    if (ti == nullptr || ti->blck <= 0) [[unlikely]] return false;
     if (n < 0 || (n % ti->blck) != 0) [[unlikely]] return false;
     if (n == 0) [[unlikely]] return true;
     if (src == nullptr || dst == nullptr) [[unlikely]] return false;

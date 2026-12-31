@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <string_view>
 
@@ -37,13 +38,8 @@ inline bool parse_i64_strict(std::string_view s,
                              int64_t max_val,
                              int64_t& out) noexcept {
   if (s.empty()) return false;
-  // Reject leading whitespace or '+' explicitly.
-  const char first = s.front();
-  if (!(first == '-' || (first >= '0' && first <= '9'))) return false;
-  if (first == '-' && s.size() == 1U) return false;
-  for (size_t i = 1U; i < s.size(); ++i) {
-    if (s[i] < '0' || s[i] > '9') return false;
-  }
+  // from_chars(base 10) rejects whitespace and leading '+', and
+  // requiring full consumption rejects every non-digit after optional '-'.
   int64_t val = 0;
   const auto res = std::from_chars(s.data(), s.data() + s.size(), val, 10);
   if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || val < min_val || val > max_val) {
@@ -58,9 +54,6 @@ inline bool parse_u64_strict(std::string_view s,
                              uint64_t max_val,
                              uint64_t& out) noexcept {
   if (s.empty()) return false;
-  for (char c : s) {
-    if (c < '0' || c > '9') return false;
-  }
   uint64_t val = 0U;
   const auto res = std::from_chars(s.data(), s.data() + s.size(), val, 10);
   if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || val < min_val || val > max_val) {
@@ -82,15 +75,22 @@ inline bool parse_f64_strict(std::string_view s,
     const unsigned char uc = static_cast<unsigned char>(c);
     if (uc <= 0x20U || uc == 0x7FU || c == 'x' || c == 'X') return false;
   }
-  std::string buf(s);
+  // Preserve strtod's underflow, locale and rounding behavior. Most API
+  // numeric parameters fit in this reusable stack C string.
+  char local[128];
+  std::string heap;
+  const char* buf;
+  if (s.size()<sizeof(local)) {
+    std::memcpy(local,s.data(),s.size()); local[s.size()]='\0'; buf=local;
+  } else { heap.assign(s); buf=heap.c_str(); }
   const int saved_errno = errno;
   errno = 0;
   char* endptr = nullptr;
-  const double v = std::strtod(buf.c_str(), &endptr);
+  const double v = std::strtod(buf, &endptr);
   const int parse_errno = errno;
   errno = saved_errno;
   const bool overflow = (parse_errno == ERANGE && !std::isfinite(v));
-  if (overflow || !endptr || endptr != buf.c_str() + buf.size() ||
+  if (overflow || !endptr || endptr != buf + s.size() ||
       !std::isfinite(v) || !(v >= min_val && v <= max_val)) {
     return false;
   }
@@ -98,13 +98,18 @@ inline bool parse_f64_strict(std::string_view s,
   return true;
 }
 
-inline std::string json_escape(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + (s.size() / 4U) + 8U);
-  for (size_t i = 0U; i < s.size(); ++i) {
-    const char ch = s[i];
-    const unsigned char c = static_cast<unsigned char>(ch);
-    switch (c) {
+inline void append_json_escaped(std::string& out,std::string_view s) {
+  size_t start=0;
+  for (size_t i=0;i<s.size();++i) {
+    const unsigned char c=static_cast<unsigned char>(s[i]);
+    // The overwhelmingly common bytes (text, numbers and Japanese UTF8)
+    // stay in one span. Only actual escapes append individually.
+    const bool line_sep=c==0xE2U && s.size()-i>=3 &&
+        static_cast<unsigned char>(s[i+1])==0x80U &&
+        (static_cast<unsigned char>(s[i+2])==0xA8U || static_cast<unsigned char>(s[i+2])==0xA9U);
+    if (c>=0x20U && c!='"' && c!='\\' && !line_sep) continue;
+    if (i>start) out.append(s.data()+start,i-start);
+    switch(c) {
       case '"': out += "\\\""; break;
       case '\\': out += "\\\\"; break;
       case '\b': out += "\\b"; break;
@@ -112,32 +117,33 @@ inline std::string json_escape(std::string_view s) {
       case '\n': out += "\\n"; break;
       case '\r': out += "\\r"; break;
       case '\t': out += "\\t"; break;
-      default:
-        if (c < 0x20U) {
-          static constexpr char kHex[] = "0123456789abcdef";
-          out += "\\u00";
-          out.push_back(kHex[(c >> 4U) & 0x0FU]);
-          out.push_back(kHex[c & 0x0FU]);
-        } else if (c == 0xE2U && i + 2U < s.size() &&
-                   static_cast<unsigned char>(s[i + 1U]) == 0x80U &&
-                   (static_cast<unsigned char>(s[i + 2U]) == 0xA8U ||
-                    static_cast<unsigned char>(s[i + 2U]) == 0xA9U)) {
-          out += (static_cast<unsigned char>(s[i + 2U]) == 0xA8U) ? "\\u2028" : "\\u2029";
-          i += 2U;
-        } else {
-          out.push_back(ch);
-        }
-        break;
+    default:
+      if(line_sep) {
+        out += static_cast<unsigned char>(s[i+2])==0xA8U?"\\u2028":"\\u2029";
+        i+=2;
+      } else {
+        static constexpr char kHex[]="0123456789abcdef";
+        char escape[6]={'\\','u','0','0',kHex[c>>4],kHex[c&15]};
+        out.append(escape,6);
+      }
     }
+    start=i+1;
   }
+  if(start<s.size()) out.append(s.data()+start,s.size()-start);
+}
+
+inline std::string json_escape(std::string_view s) {
+  std::string out;
+  out.reserve(s.size()+(s.size()/4U)+8U);
+  append_json_escaped(out,s);
   return out;
 }
 
 inline std::string json_string(std::string_view s) {
   std::string out;
-  out.reserve(s.size() + 2U);
+  out.reserve(s.size()+2U);
   out.push_back('"');
-  out += json_escape(s);
+  append_json_escaped(out,s);
   out.push_back('"');
   return out;
 }
@@ -188,19 +194,16 @@ inline std::string format_sse_data_frame(std::string_view json_payload) {
   std::string out;
   out.reserve(json_payload.size() + 8U);
   out += "data: ";
-  for (size_t i = 0U; i < json_payload.size(); ++i) {
-    const char c = json_payload[i];
-    if (c == '\r') {
-      if (i + 1U < json_payload.size() && json_payload[i + 1U] == '\n') {
-        ++i;
-      }
-      out += "\ndata: ";
-    } else if (c == '\n') {
-      out += "\ndata: ";
-    } else {
-      out.push_back(c);
-    }
+  size_t start=0;
+  for(size_t i=0;i<json_payload.size();++i) {
+    const char c=json_payload[i];
+    if(c!='\r' && c!='\n') continue;
+    if(i>start) out.append(json_payload.data()+start,i-start);
+    if(c=='\r' && i+1<json_payload.size() && json_payload[i+1]=='\n') ++i;
+    out += "\ndata: ";
+    start=i+1;
   }
+  if(start<json_payload.size()) out.append(json_payload.data()+start,json_payload.size()-start);
   out += "\n\n";
   return out;
 }

@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mutex>
+#include <memory>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -325,8 +326,10 @@ struct CudaPleEngine {
     uint8_t* d_table{nullptr};
     uint8_t* host_tail{nullptr}; // mmap anonymous (MADV_HUGEPAGE), 0 when 100% VRAM
     bool compact_resident_rows{false};
+    bool dedup_rows{false};
     bool host_tail_locked{false};
-    uint32_t compact_positions[kMaxChunkRows]{};
+    uint32_t compact_positions[2][kMaxChunkRows]{};
+    std::unique_ptr<strata::ngram::CudaPleUniquePlan<kMaxChunkRows>[]> unique_plan;
 
     // Double-buffered streams and staging (strictly cudaHostAlloc, ZERO cudaHostRegisterMapped!)
     cudaStream_t streams[2]{nullptr, nullptr};
@@ -398,43 +401,52 @@ int graph_index_for_count(size_t n) noexcept {
 }
 
 // Reuse the same raw and FP32 kernels, compacting request IDs only.
+struct CompactPending {
+    uint8_t* out=nullptr;
+    size_t count=0, selected=0;
+};
+
 template<bool Raw>
-cudaError_t gather_compact_chunk(CudaPleEngine& eng, const uint32_t* ids,
-                                size_t count, void* output) {
+cudaError_t enqueue_compact_chunk(CudaPleEngine& eng, const uint32_t* ids,
+                                size_t count, void* output, int slot, CompactPending& pending) {
     const size_t row_size = Raw ? eng.row_bytes : eng.head_dim*sizeof(float);
     auto* out = static_cast<uint8_t*>(output);
-    auto* gpu_out = Raw ? eng.d_out_raw[0] : reinterpret_cast<uint8_t*>(eng.d_out_f32[0]);
-    auto* host_out = Raw ? eng.h_out_raw[0] : reinterpret_cast<uint8_t*>(eng.h_out_f32[0]);
-    const size_t selected = strata::ngram::compact_cuda_ple_rows(
-        ids, count, eng.vram_rows, eng.h_ids[0], eng.compact_positions);
+    auto* gpu_out = Raw ? eng.d_out_raw[slot] : reinterpret_cast<uint8_t*>(eng.d_out_f32[slot]);
+    auto* host_out = Raw ? eng.h_out_raw[slot] : reinterpret_cast<uint8_t*>(eng.h_out_f32[slot]);
+    const size_t selected = eng.dedup_rows
+        ? eng.unique_plan[slot].build(ids,count,eng.vram_rows,eng.total_rows,
+                                       eng.h_ids[slot],eng.compact_positions[slot])
+        : strata::ngram::compact_cuda_ple_rows(ids,count,eng.vram_rows,
+                                                eng.h_ids[slot],eng.compact_positions[slot]);
     cudaError_t ce = cudaSuccess;
     if (selected) {
         const int graph = graph_index_for_count(selected);
-        const auto exec = graph >= 0 ? (Raw ? eng.raw_graphs[graph] : eng.f32_graphs[graph]) : nullptr;
-        if (exec) ce = cudaGraphLaunch(exec, eng.streams[0]);
+        const auto exec = slot == 0 && graph >= 0 ? (Raw ? eng.raw_graphs[graph] : eng.f32_graphs[graph]) : nullptr;
+        if (exec) ce = cudaGraphLaunch(exec, eng.streams[slot]);
         else {
-            ce = cudaMemcpyAsync(eng.d_ids[0], eng.h_ids[0], selected*sizeof(uint32_t),
-                                 cudaMemcpyHostToDevice, eng.streams[0]);
+            ce = cudaMemcpyAsync(eng.d_ids[slot], eng.h_ids[slot], selected*sizeof(uint32_t),
+                                 cudaMemcpyHostToDevice, eng.streams[slot]);
             if (ce == cudaSuccess) {
                 if constexpr (Raw) {
-                    ple_gather_raw_kernel<<<static_cast<uint32_t>(selected), eng.row_bytes, 0, eng.streams[0]>>>(
-                        eng.d_table, eng.d_ids[0], eng.d_out_raw[0], eng.vram_rows, eng.row_bytes, eng.format);
+                    ple_gather_raw_kernel<<<static_cast<uint32_t>(selected), eng.row_bytes, 0, eng.streams[slot]>>>(
+                        eng.d_table, eng.d_ids[slot], eng.d_out_raw[slot], eng.vram_rows, eng.row_bytes, eng.format);
                 } else {
                     launch_dequant_f32(eng.format, static_cast<uint32_t>(selected), eng.head_dim,
-                        eng.row_bytes, eng.d_table, eng.d_ids[0], eng.d_out_f32[0], eng.vram_rows, eng.streams[0]);
+                        eng.row_bytes, eng.d_table, eng.d_ids[slot], eng.d_out_f32[slot], eng.vram_rows, eng.streams[slot]);
                 }
                 ce = cudaGetLastError();
                 if (ce == cudaSuccess)
                     ce = cudaMemcpyAsync(host_out, gpu_out, selected*row_size,
-                                         cudaMemcpyDeviceToHost, eng.streams[0]);
+                                         cudaMemcpyDeviceToHost, eng.streams[slot]);
             }
         }
         if (ce != cudaSuccess) {
-            (void)cudaStreamSynchronize(eng.streams[0]);
+            (void)cudaStreamSynchronize(eng.streams[slot]);
             return ce;
         }
     }
     for (size_t i=0; i<count; ++i) {
+        if (eng.dedup_rows && !eng.unique_plan[slot].is_first(i)) continue;
         const uint64_t id = ids[i];
         if (id < eng.vram_rows) continue;
         auto* dst = out + i*row_size;
@@ -447,13 +459,63 @@ cudaError_t gather_compact_chunk(CudaPleEngine& eng, const uint32_t* ids,
             else host_dequant_row(eng.format, row, eng.head_dim, reinterpret_cast<float*>(dst));
         }
     }
-    if (selected) {
-        ce = cudaStreamSynchronize(eng.streams[0]);
+    pending={out,count,selected};
+    return cudaSuccess;
+}
+
+template<bool Raw>
+cudaError_t retire_compact_chunk(CudaPleEngine& eng, int slot, CompactPending& pending) {
+    if (!pending.out) return cudaSuccess;
+    const size_t row_size = Raw ? eng.row_bytes : eng.head_dim*sizeof(float);
+    auto* out = pending.out;
+    const auto* host_out = Raw ? eng.h_out_raw[slot] : reinterpret_cast<uint8_t*>(eng.h_out_f32[slot]);
+    if (pending.selected) {
+        const auto ce = cudaStreamSynchronize(eng.streams[slot]);
         if (ce != cudaSuccess) return ce;
-        strata::ngram::scatter_cuda_ple_runs(eng.compact_positions, selected,
-            [&](size_t src, size_t dst, size_t len) {
-                std::memcpy(out + dst*row_size, host_out + src*row_size, len*row_size);
+        strata::ngram::scatter_cuda_ple_runs(eng.compact_positions[slot],pending.selected,
+            [&](size_t src,size_t dst,size_t len) {
+                std::memcpy(out+dst*row_size,host_out+src*row_size,len*row_size);
             });
+    }
+    if (eng.dedup_rows)
+        eng.unique_plan[slot].scatter_duplicates(pending.count,[&](size_t src,size_t dst,size_t len) {
+            std::memcpy(out+dst*row_size,out+src*row_size,len*row_size);
+        });
+    pending={};
+    return cudaSuccess;
+}
+
+template<bool Raw>
+cudaError_t gather_compact_chunk(CudaPleEngine& eng, const uint32_t* ids,
+                                size_t count, void* output) {
+    CompactPending pending{};
+    auto ce=enqueue_compact_chunk<Raw>(eng,ids,count,output,0,pending);
+    return ce==cudaSuccess ? retire_compact_chunk<Raw>(eng,0,pending) : ce;
+}
+
+template<bool Raw>
+cudaError_t gather_dedup_requests(CudaPleEngine& eng,const uint32_t* ids,size_t count,void* output) {
+    const size_t row_size=Raw?eng.row_bytes:eng.head_dim*sizeof(float);
+    auto* out=static_cast<uint8_t*>(output);
+    CompactPending pending[2]{};
+    int slot=0;
+    auto drain_error=[&](cudaError_t ce) {
+        // Other slot may still own pending pinned/device buffers.
+        (void)cudaStreamSynchronize(eng.streams[0]);
+        (void)cudaStreamSynchronize(eng.streams[1]);
+        return ce;
+    };
+    for (size_t off=0;off<count;) {
+        auto ce=retire_compact_chunk<Raw>(eng,slot,pending[slot]);
+        if (ce!=cudaSuccess) return drain_error(ce);
+        const size_t n=std::min(kMaxChunkRows,count-off);
+        ce=enqueue_compact_chunk<Raw>(eng,ids+off,n,out+off*row_size,slot,pending[slot]);
+        if (ce!=cudaSuccess) return drain_error(ce);
+        off+=n; slot^=1;
+    }
+    for(int i=0;i<2;++i) {
+        const auto ce=retire_compact_chunk<Raw>(eng,i,pending[i]);
+        if (ce!=cudaSuccess) return drain_error(ce);
     }
     return cudaSuccess;
 }
@@ -491,6 +553,7 @@ void* strata_ple_cuda_open(
         return nullptr;
     }
     const char* compact = std::getenv("STRATA_CUDA_SM86_PLE_COMPACT");
+    const char* dedup = std::getenv("STRATA_CUDA_SM86_PLE_DEDUP");
     const char* strict = std::getenv("STRATA_STRICT_ZERO_SSD");
     const bool require_locked_host = strict && std::strcmp(strict, "1") == 0;
     int dev_count = 0;
@@ -539,6 +602,15 @@ void* strata_ple_cuda_open(
     if (!eng) { set_err(err_buf, err_cap, "cuda_ple_sm86: OOM engine"); return nullptr; }
     eng->device_index = device_index;
     eng->compact_resident_rows = compact && std::strcmp(compact, "1") == 0;
+    eng->dedup_rows = dedup && std::strcmp(dedup, "1") == 0;
+    if (eng->dedup_rows) {
+        eng->unique_plan.reset(new (std::nothrow) strata::ngram::CudaPleUniquePlan<kMaxChunkRows>[2]);
+        if (!eng->unique_plan) {
+            set_err(err_buf, err_cap, "cuda_ple_sm86: OOM dedup workspace");
+            delete eng;
+            return nullptr;
+        }
+    }
     eng->format       = format;
     eng->head_dim     = head_dim;
     eng->row_bytes    = row_bytes;
@@ -720,6 +792,10 @@ int strata_ple_cuda_gather_f32(
         return 0;
     }
     auto* eng = static_cast<CudaPleEngine*>(handle);
+    if (n_rows_req > SIZE_MAX / (eng->head_dim*sizeof(float))) {
+        set_err(err_buf, err_cap, "cuda_ple_sm86: gather size overflow");
+        return 0;
+    }
     std::lock_guard<std::mutex> lk(eng->mu);
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -730,7 +806,10 @@ int strata_ple_cuda_gather_f32(
     const bool fully_vram = (eng->host_rows == 0);
 
     // Fast path: single chunk (covers all decode/verify windows and <= 256-token prefills)
-    if (n_rows_req <= kMaxChunkRows && eng->compact_resident_rows && !fully_vram) {
+    if (eng->dedup_rows) {
+        ce = gather_dedup_requests<false>(*eng,row_ids,n_rows_req,out_f32);
+        if (ce!=cudaSuccess) { set_cuda_err(err_buf,err_cap,"dedup gather_f32",ce); return 0; }
+    } else if (n_rows_req <= kMaxChunkRows && eng->compact_resident_rows && !fully_vram) {
         ce = gather_compact_chunk<false>(*eng, row_ids, n_rows_req, out_f32);
         if (ce != cudaSuccess) { set_cuda_err(err_buf, err_cap, "compact gather_f32", ce); return 0; }
     } else if (n_rows_req <= kMaxChunkRows) {
@@ -864,6 +943,10 @@ int strata_ple_cuda_gather_raw(
         return 0;
     }
     auto* eng = static_cast<CudaPleEngine*>(handle);
+    if (n_rows_req > SIZE_MAX / (eng->row_bytes)) {
+        set_err(err_buf, err_cap, "cuda_ple_sm86: gather size overflow");
+        return 0;
+    }
     std::lock_guard<std::mutex> lk(eng->mu);
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -873,6 +956,10 @@ int strata_ple_cuda_gather_raw(
     const uint32_t rb = eng->row_bytes;
     const bool fully_vram = (eng->host_rows == 0);
 
+    if (eng->dedup_rows) {
+        ce=gather_dedup_requests<true>(*eng,row_ids,n_rows_req,out_raw);
+        if (ce!=cudaSuccess) { set_cuda_err(err_buf,err_cap,"dedup gather_raw",ce); return 0; }
+    } else
     for (size_t off = 0; off < n_rows_req; off += kMaxChunkRows) {
         const size_t cnt = std::min(kMaxChunkRows, n_rows_req - off);
         if (eng->compact_resident_rows && !fully_vram) {

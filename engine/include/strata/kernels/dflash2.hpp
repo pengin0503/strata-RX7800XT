@@ -57,6 +57,8 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
 /// df2_rope_table with the inverse frequencies computed once (df2_rope_inv: the same double-precision pow per i), so a round pays no pow: the same table, bitwise.
 void df2_rope_inv(float theta, double* inv, void* stream);
 void df2_rope_table_inv(const int32_t* pos, int rows, const double* inv, float* table, void* stream);
+/// SM86 draft-only: leave unused context slots uncomputed; keep block slots 8..15.
+void df2_rope_table_inv_sm86_live(const int32_t* pos, int live_context, const double* inv, float* table, void* stream);
 /// Fill pos[i] = pos0 + i for i in 0..rows-1 on the device (async batched context updates without host sync).
 void df2_iota_pos(int32_t* pos, int32_t pos0, int rows, void* stream);
 /// The same table computed on the host (double precision, bitwise the CUDA kernel up to sincosf): table [rows][2][64].  The SYCL port uses this one: a kernel with FP64 operations on an Arc Alchemist (IGC DP emulation) slows every later kernel of the process by 2x or more, so the drafter has no device FP64.
@@ -101,6 +103,8 @@ inline constexpr int df2_selector_offset(bool enabled, bool final_ready, int wid
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
 /// RMS norm (weights gamma) of `rows` rows of N, written to xn (optional) and quantized.
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream);
+/// Native CUDA SM86 exact RMS and quantization reuse for seven identical masks.
+void df2_mask_rms_quant_sm86(float* h, const float* gamma, float* xn, int width, float eps, void* xq, float* xd, void* stream);
 
 #if (defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)) && defined(__linux__)
 /// Native gfx1101 DFlash2 block only: h[0:2] = anchor,mask. Populate all
@@ -140,6 +144,11 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
 // lane_winners is a gfx1101 trial over the same complete logits and scratch.
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val,
               int32_t* tok, void* stream, bool lane_winners = false);
+
+/// Native CUDA SM86 opt-in: lane-local winner reuse and exact sorted-run merge.
+void df2_topk_sm86(const float* logits, int n, const int32_t* idx_map, int rows,
+                   uint32_t* scratch, float* val, int32_t* tok, void* stream,
+                   bool lane_winners, bool sorted_merge);
 
 /// The candidate selector's walk: for row i = 0..rows-1 the 16 candidates' scores are unary[i][j] + dot(succ[tok[i][j]],
 /// pred[prev] * hp[i]) over `rank` values (codebooks are bf16 rows of `rank`), the pick is the argmax, prev = the pick.  Writes

@@ -1,6 +1,8 @@
 // src/kernels/cuda/dflash2.cu - the small kernels of the DFlash2 drafter. See include/strata/kernels/dflash2.hpp.
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/df2_topk_lane.hpp"
+#include "strata/kernels/df2_topk_sorted_runs.hpp"
+#include "strata/kernels/df2_sm86_work_plan.hpp"
 #include "strata/kernels/dflash2_mask.hpp"
 
 #include "strata/kernels/dp4a.hpp"
@@ -322,7 +324,7 @@ __global__ void __launch_bounds__(256) rms_quant_kernel(const float* __restrict_
     }
 }
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+#if (defined(__HIP_PLATFORM_AMD__) && defined(__linux__)) || !defined(__HIPCC__)
 // Match rms_quant_kernel's lane order and runtime division, then retain
 // quant_block's values in registers instead of reading back the first mask.
 // Only the second group fans out; the anchor never touches any mask row.
@@ -605,6 +607,48 @@ __global__ void __launch_bounds__(256) topk_merge_kernel(const float* __restrict
     }
 }
 
+#if !defined(__HIP_PLATFORM_AMD__)
+// Existing part kernel emits 64 sorted top-16 runs. Keep one live head per
+// run rather than repeatedly scanning all 1024 entries in shared memory.
+// Same total ordering (logit, original column index), map only after merge.
+__global__ void __launch_bounds__(64) topk_merge_sorted_sm86_kernel(
+    const float* __restrict__ cval, const int32_t* __restrict__ cidx,
+    const int32_t* __restrict__ idx_map, float* __restrict__ val, int32_t* __restrict__ tok) {
+    static_assert(kDf2TopBlocks == 64);
+    const int run = threadIdx.x, row = blockIdx.x;
+    const size_t base = ((size_t)row*kDf2TopBlocks + run)*kDf2TopK;
+    const float* scores = cval + base;
+    const int32_t* ids = cidx + base;
+    Df2RunHead head{};
+    head.load(scores, ids, kDf2TopK);
+    __shared__ float warp_v[2];
+    __shared__ int warp_i[2], warp_run[2], winner;
+    for (int k=0; k<kDf2TopK; ++k) {
+        float v = head.value.score;
+        int ix = head.value.index;
+        int src = head.valid() ? run : -1;
+        df2_topk_step3<16>(v,ix,src);
+        df2_topk_step3<8>(v,ix,src);
+        df2_topk_step3<4>(v,ix,src);
+        df2_topk_step3<2>(v,ix,src);
+        df2_topk_step3<1>(v,ix,src);
+        if ((run&31)==0) { warp_v[run/32]=v; warp_i[run/32]=ix; warp_run[run/32]=src; }
+        __syncthreads();
+        if (run==0) {
+            const int w=better(warp_v[1],warp_i[1],warp_v[0],warp_i[0]) ? 1 : 0;
+            winner=warp_run[w];
+            const size_t out=(size_t)row*kDf2TopK+k;
+            val[out]=warp_v[w];
+            tok[out]=winner>=0 ? (idx_map ? idx_map[warp_i[w]] : warp_i[w]) : 0;
+        }
+        __syncthreads();
+        if (run==winner && k+1<kDf2TopK) head.advance(scores,ids,kDf2TopK);
+        // All lanes consume winner before the next iteration's publication.
+        // The first CTA barrier of that iteration precedes its next write.
+    }
+}
+#endif
+
 __device__ __forceinline__ float q4row_at(const uint8_t* row, int i) {
     const uint8_t* blk = row + (size_t) (i >> 5) * 18;
     const float d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(blk)));
@@ -816,6 +860,20 @@ void df2_rope_table_inv(const int32_t* pos, int rows, const double* inv, float* 
     rope_table_inv_kernel<<<(unsigned) rows, 64, 0, (cudaStream_t) stream>>>(pos, rows, inv, table);
     check("rope_table_inv");
 }
+
+#if !defined(__HIPCC__)
+__global__ void __launch_bounds__(64) rope_table_inv_sm86_live_kernel(
+    const int32_t* __restrict__ pos, int live_context, const double* __restrict__ inv, float* __restrict__ table) {
+    const int r=df2_sm86_rope_slot(blockIdx.x,live_context), i=threadIdx.x;
+    df2_rope_write_cos_sin_f32(static_cast<float>(inv[i]),pos[r],table,r,i);
+}
+void df2_rope_table_inv_sm86_live(const int32_t* pos,int live_context,const double* inv,float* table,void* stream) {
+    if (live_context<=0 || live_context>8 || !pos || !inv || !table) return;
+    rope_table_inv_sm86_live_kernel<<<live_context+8,64,0,(cudaStream_t)stream>>>(pos,live_context,inv,table);
+    check("rope_table_inv_sm86_live");
+}
+#endif
+
 
 void df2_iota_pos(int32_t* pos, int32_t pos0, int rows, void* stream) {
     if (rows <= 0 || !pos) return;
@@ -1043,6 +1101,14 @@ void df2_mask_rms_quant(float* h, const float* gamma, float* xn, float eps, void
 }
 #endif
 
+#if !defined(__HIPCC__)
+void df2_mask_rms_quant_sm86(float* h,const float* gamma,float* xn,int width,float eps,void* xq,float* xd,void* stream) {
+    if (width<=0 || width%32 || !h || !gamma || !xn || !xq || !xd) return;
+    mask_rms_quant_kernel<<<2,256,0,(cudaStream_t)stream>>>(h,gamma,xn,width,eps,static_cast<int8_t*>(xq),xd);
+    check("mask_rms_quant_sm86");
+}
+#endif
+
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream) {
     if (rows <= 0 || N <= 0 || (N & 31) != 0 || !h || !gamma || !xq || !xd) return;
     rms_quant_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(h, gamma, xn, N, eps, static_cast<int8_t*>(xq), xd);
@@ -1090,6 +1156,31 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
     topk_merge_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(cval, cidx, idx_map, val, tok);
     check("topk_merge");
 }
+
+#if !defined(__HIP_PLATFORM_AMD__)
+void df2_topk_sm86(const float* logits, int n, const int32_t* idx_map, int rows,
+                   uint32_t* scratch, float* val, int32_t* tok, void* stream,
+                   bool lane_winners, bool sorted_merge) {
+    if (!lane_winners && !sorted_merge)
+        return df2_topk(logits,n,idx_map,rows,scratch,val,tok,stream,false);
+    if (rows<=0 || n<=0 || !logits || !scratch || !val || !tok) return;
+    const int span=1+(n-1)/kDf2TopBlocks;
+    if (span>TK_CHUNK_MAX) throw std::invalid_argument("df2_topk_sm86: too many logits per row");
+    float* cval=reinterpret_cast<float*>(scratch);
+    int32_t* cidx=reinterpret_cast<int32_t*>(scratch+(size_t)rows*kDf2TopBlocks*kDf2TopK);
+    const dim3 grid((unsigned)rows,kDf2TopBlocks);
+    if (lane_winners)
+        topk_part_kernel<true><<<grid,256,(size_t)span*sizeof(float),(cudaStream_t)stream>>>(logits,n,cval,cidx);
+    else
+        topk_part_kernel<false><<<grid,256,0,(cudaStream_t)stream>>>(logits,n,cval,cidx);
+    check("topk_part_sm86");
+    if (sorted_merge)
+        topk_merge_sorted_sm86_kernel<<<(unsigned)rows,64,0,(cudaStream_t)stream>>>(cval,cidx,idx_map,val,tok);
+    else
+        topk_merge_kernel<<<(unsigned)rows,256,0,(cudaStream_t)stream>>>(cval,cidx,idx_map,val,tok);
+    check("topk_merge_sm86");
+}
+#endif
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4) {

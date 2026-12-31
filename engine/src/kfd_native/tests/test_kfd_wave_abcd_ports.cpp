@@ -1454,7 +1454,11 @@ void test_wave2_shared_row_attn_lds_and_scratch() {
         a.m=b.m=m;a.num_splits=b.num_splits=ns;
         const auto plan=shared_row_attention_plan(geometry,a,b);
         KFD_CHECK(plan && plan->gx==8 && plan->gy==1 && plan->gz==uint32_t(ns) &&
-                  plan->combine_x==32 && plan->combine_y==uint32_t(m));
+                  plan->combine_x==32 && plan->combine_y==uint32_t(m) && plan->combine_threads==128);
+        const auto trial=shared_row_attention_plan(geometry,a,b,true);
+        KFD_CHECK(trial && trial->combine_threads==32 && trial->gx==plan->gx &&
+                  trial->gy==plan->gy && trial->gz==plan->gz &&
+                  trial->combine_x==plan->combine_x && trial->combine_y==plan->combine_y);
     }
     b.num_splits=32; KFD_CHECK(!shared_row_attention_plan(geometry,a,b));b.num_splits=a.num_splits;
     b.part_m=9; KFD_CHECK(!shared_row_attention_plan(geometry,a,b));b.part_m=a.part_m;

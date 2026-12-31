@@ -139,9 +139,58 @@ struct MetaValue {
     }
 };
 
-inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, size_t* node_budget = nullptr) {
+// Match the budget and depth contract of read_value for discarded nested
+// metadata; only published samples need to materialize MetaValue nodes.
+inline uint64_t gguf_sample_count(MetaType elem,uint64_t count) {
+    return (elem != MetaType::STRING && elem != MetaType::ARRAY && count <= 1024)
+        ? count : std::min<uint64_t>(count,64);
+}
+inline void gguf_charge_node(int depth,size_t* node_budget) {
     if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
-    if (node_budget && (*node_budget)-- == 0) throw std::runtime_error("GGUF: metadata node budget exceeded");
+    if (node_budget) {
+        if (*node_budget == 0) throw std::runtime_error("GGUF: metadata node budget exceeded");
+        --*node_budget;
+    }
+}
+inline size_t gguf_meta_scalar_bytes(MetaType t) {
+    switch(t) {
+    case MetaType::U8: case MetaType::I8: case MetaType::BOOL: return 1;
+    case MetaType::U16: case MetaType::I16: return 2;
+    case MetaType::U32: case MetaType::I32: case MetaType::F32: return 4;
+    case MetaType::U64: case MetaType::I64: case MetaType::F64: return 8;
+    default: return 0;
+    }
+}
+inline void gguf_skip_sampled_value(Cursor& c,MetaType t,int depth,size_t* node_budget);
+inline void gguf_skip_array_tail(Cursor& c,MetaType elem,size_t tail,int child_depth,size_t* node_budget) {
+    if (const size_t bytes=gguf_meta_scalar_bytes(elem)) {
+        // count is bounded by 2^24 at the header; max width 8.
+        c.skip(bytes*tail);
+    } else if (elem == MetaType::STRING) {
+        for (size_t i=0;i<tail;++i) (void)c.view();
+    } else if (elem == MetaType::ARRAY) {
+        for (size_t i=0;i<tail;++i) gguf_skip_sampled_value(c,elem,child_depth,node_budget);
+    }
+}
+inline void gguf_skip_sampled_value(Cursor& c,MetaType t,int depth,size_t* node_budget) {
+    gguf_charge_node(depth,node_budget);
+    if (const size_t bytes=gguf_meta_scalar_bytes(t)) { c.skip(bytes); return; }
+    if (t == MetaType::STRING) {
+        if (c.view().size() > (64u<<20)) throw std::runtime_error("GGUF: string exceeds maximum length");
+        return;
+    }
+    if (t != MetaType::ARRAY) throw std::runtime_error("GGUF: unknown metadata value type");
+    const auto elem=(MetaType)c.read<uint32_t>();
+    if (uint32_t(elem)>uint32_t(MetaType::F64)) throw std::runtime_error("GGUF: unknown metadata array element type");
+    const uint64_t count=c.read<uint64_t>();
+    if (count > (1u<<24)) throw std::runtime_error("GGUF: implausible array length");
+    const size_t keep=static_cast<size_t>(gguf_sample_count(elem,count));
+    for (size_t i=0;i<keep;++i) gguf_skip_sampled_value(c,elem,depth+1,node_budget);
+    gguf_skip_array_tail(c,elem,static_cast<size_t>(count)-keep,depth+1,node_budget);
+}
+
+inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, size_t* node_budget = nullptr) {
+    gguf_charge_node(depth,node_budget);
     MetaValue v;
     v.type = t;
     switch (t) {
@@ -192,24 +241,10 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, size_t* node_b
         if (v.count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
         // Keep full per-layer numeric arrays. Validate but don't allocate or decode the discarded
         // tail of a vocabulary, merge table, token-type array, etc.
-        const uint64_t keep = (v.elem != MetaType::STRING && v.elem != MetaType::ARRAY && v.count <= 1024)
-                                  ? v.count : std::min<uint64_t>(v.count, 64);
+        const uint64_t keep = gguf_sample_count(v.elem,v.count);
         v.items.reserve((size_t)keep);
         for (uint64_t i = 0; i < keep; ++i) v.items.push_back(read_value(c, v.elem, depth + 1, node_budget));
-        const size_t tail = (size_t)(v.count - keep);
-        if (!tail) break;
-        switch (v.elem) {
-        case MetaType::U8: case MetaType::I8: case MetaType::BOOL: c.skip(tail); break;
-        case MetaType::U16: case MetaType::I16: c.skip(2 * tail); break;
-        case MetaType::U32: case MetaType::I32: case MetaType::F32: c.skip(4 * tail); break;
-        case MetaType::U64: case MetaType::I64: case MetaType::F64: c.skip(8 * tail); break;
-        case MetaType::STRING:
-            for (size_t i = 0; i < tail; ++i) c.view();
-            break;
-        case MetaType::ARRAY:
-            for (size_t i = 0; i < tail; ++i) read_value(c, v.elem, depth + 1, node_budget);
-            break;
-        }
+        gguf_skip_array_tail(c,v.elem,static_cast<size_t>(v.count-keep),depth+1,node_budget);
         break;
     }
     default:
@@ -218,12 +253,32 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, size_t* node_b
     return v;
 }
 
+inline std::string_view gguf_input_scale_stem(std::string_view weight) {
+    if(weight.size()>7 && weight.substr(weight.size()-7)==".weight") weight.remove_suffix(7);
+    return weight;
+}
 inline std::string gguf_input_scale_name(const std::string& weight_name) {
-    static constexpr const char* kSuf = ".weight";
-    const size_t n = weight_name.size();
-    return (n > 7 && weight_name.compare(n - 7, 7, kSuf) == 0)
-               ? (weight_name.substr(0, n - 7) + ".input_scale")
-               : (weight_name + ".input_scale");
+    const auto stem=gguf_input_scale_stem(weight_name);
+    std::string result;
+    result.reserve(stem.size()+12);
+    result.append(stem).append(".input_scale");
+    return result;
+}
+// Keep std::string_view bound to a live local buffer throughout find().
+template<class Find>
+inline const TensorInfo* gguf_find_input_scale(std::string_view weight_name,Find&& find) {
+    const auto stem=gguf_input_scale_stem(weight_name);
+    constexpr std::string_view suffix=".input_scale";
+    char key[256];
+    if(stem.size() <= sizeof(key)-suffix.size()) {
+        if(!stem.empty()) std::memcpy(key,stem.data(),stem.size());
+        std::memcpy(key+stem.size(),suffix.data(),suffix.size());
+        return find(std::string_view(key,stem.size()+suffix.size()));
+    }
+    std::string heap;
+    heap.reserve(stem.size()+suffix.size());
+    heap.append(stem).append(suffix);
+    return find(heap);
 }
 
 class GgufFile {
@@ -258,7 +313,7 @@ public:
     }
     /// Companion `<stem>.input_scale` lookup for calibrated NVFP4 tensors (strata/quant/nvfp4_recipe.hpp).
     const TensorInfo* find_input_scale_for(const std::string& weight_name) const {
-        return find(gguf_input_scale_name(weight_name));
+        return gguf_find_input_scale(weight_name,[this](std::string_view key){return find(key);});
     }
     uint64_t count_type(const char* tn) const {
         uint64_t n = 0;
@@ -393,8 +448,17 @@ private:
         if (cache_on) {
             constexpr size_t kMaxHeaderCacheEntries = 64;
             std::lock_guard<std::mutex> lk(cache_mu);
-            if (cache.size() >= kMaxHeaderCacheEntries && !cache.count(path_)) cache.erase(cache.begin());
-            cache.insert_or_assign(path_, Entry{stamp, header_});
+            if (cache.size() < kMaxHeaderCacheEntries) {
+                // The common non-full path needs only one hash lookup.
+                cache.insert_or_assign(path_,Entry{stamp,header_});
+            } else {
+                auto it=cache.find(path_);
+                if (it!=cache.end()) it->second=Entry{stamp,header_};
+                else {
+                    cache.erase(cache.begin());
+                    cache.emplace(path_,Entry{stamp,header_});
+                }
+            }
         }
     }
     void close() {
@@ -545,6 +609,9 @@ class GgufModel {
                 // Compare control blocks, not addresses that could be recycled after cache eviction.
                 matched = !expected.owner_before(shard->header_) && !shard->header_.owner_before(expected);
             }
+            if (!shard->tensors().empty())
+                sole_tensor_shard_ = sole_tensor_shard_ == kNoTensorShard
+                    ? shards_.size() : kMultipleTensorShards;
             shards_.push_back(std::move(shard));
         }
         if (matched) {
@@ -552,7 +619,10 @@ class GgufModel {
             return;
         }
         validate_split();
-        if (shards_.size() == 1) return; // already indexed by GgufFile
+        // Metadata-only split files are common. If only one directory owns
+        // tensors, its validated local index is already complete. Avoid
+        // constructing a third hash table and hashing every tensor again.
+        if (sole_tensor_shard_ != kMultipleTensorShards) return;
         const auto duplicate = [&](const TensorInfo& t, size_t first, size_t second) {
             throw std::runtime_error("GGUF: tensor " + t.name + " is in two shards (" +
                                      shards_[first]->path() + " and " + shards_[second]->path() + ")");
@@ -602,8 +672,14 @@ public:
     const GgufFile& meta() const { return *shards_[0]; }
     /// The tensor named `name` (its shard index in `*shard`), or nullptr.
     const TensorInfo* find(std::string_view name, size_t* shard = nullptr) const {
+        if (sole_tensor_shard_ != kMultipleTensorShards) {
+            if (sole_tensor_shard_ >= shards_.size()) return nullptr;
+            const auto* t=shards_[sole_tensor_shard_]->find(name);
+            if (t && shard) *shard=sole_tensor_shard_;
+            return t;
+        }
         if (index_.empty()) {
-            // Single-shard, validated narrow native loads, and warm
+            // Validated narrow native loads, and warm
             // receipts resolve names in their existing shard directories.
             for (size_t i = 0; i < shards_.size(); ++i)
                 if (const auto* t = shards_[i]->find(name)) {
@@ -619,7 +695,7 @@ public:
     }
     /// Companion `<stem>.input_scale` lookup across split GGUF shards for calibrated NVFP4 tensors.
     const TensorInfo* find_input_scale_for(const std::string& weight_name, size_t* shard = nullptr) const {
-        return find(gguf_input_scale_name(weight_name), shard);
+        return gguf_find_input_scale(weight_name,[this,shard](std::string_view key){return find(key,shard);});
     }
     /// Whether `t` (a tensor of shard `s`) has a known byte count that lies inside its file.
     bool in_bounds(const TensorInfo& t, size_t s) const {
@@ -682,6 +758,9 @@ private:
     bool reused_ = false;
     std::vector<std::unique_ptr<GgufFile>> shards_;
     // Built from the ordered shard owners above; the views cannot outlive the owned (not mapped) names.
+    static constexpr size_t kNoTensorShard=(std::numeric_limits<size_t>::max)();
+    static constexpr size_t kMultipleTensorShards=kNoTensorShard-1;
+    size_t sole_tensor_shard_=kNoTensorShard;
     std::unordered_map<std::string_view, std::pair<size_t, const TensorInfo*>> index_;
 };
 

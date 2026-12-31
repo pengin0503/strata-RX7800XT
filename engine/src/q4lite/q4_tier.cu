@@ -864,11 +864,21 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
             i = j;
         }
         for (int b = 0; b < n_stage_bufs; ++b) {
-            if (ev_armed[b]) cudaEventSynchronize(ev[b]);
+            if (ev_armed[b]) {
+                e = cudaEventSynchronize(ev[b]);
+                if (e != cudaSuccess && ok) {
+                    err = cuda_err(e, "cudaEventSynchronize (final stage)");
+                    ok = false;
+                }
+            }
             if (ev[b]) cudaEventDestroy(ev[b]);
         }
+        // In particular, a failed event record can leave DMA queued without an
+        // armed event. Drain that stream before releasing its pinned source.
+        // The successful path already retired both events; no extra wait.
+        if (!ok) destroy_xfer();
         cudaFreeHost(st);
-        if (!ok) { destroy_xfer(); rollback_pools(); return false; }
+        if (!ok) { rollback_pools(); return false; }
     }
 
     // ---- tables

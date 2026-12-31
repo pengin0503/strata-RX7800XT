@@ -90,7 +90,11 @@ bool read_exact(int fd, uint8_t* p, size_t n, const Deadline& d, int* got_fd, bo
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
         if (got_fd != nullptr) { msg.msg_control = ctl; msg.msg_controllen = sizeof ctl; }
-        const ssize_t r = ::recvmsg(fd, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+        // Only the frame header can carry a descriptor. The payload needs
+        // neither the ancillary-buffer syscall nor control-message iteration.
+        const ssize_t r = got_fd != nullptr
+            ? ::recvmsg(fd, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT)
+            : ::recv(fd, p + have, n - have, MSG_DONTWAIT);
         if (r < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -100,14 +104,26 @@ bool read_exact(int fd, uint8_t* p, size_t n, const Deadline& d, int* got_fd, bo
             err = std::string("front link: recv: ") + std::strerror(errno);
             return false;
         }
-        if (got_fd != nullptr)
-            for (struct cmsghdr* c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(&msg, c))
-                if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+        if (got_fd != nullptr) {
+            bool invalid = (msg.msg_flags & MSG_CTRUNC) != 0;
+            for (struct cmsghdr* c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(&msg, c)) {
+                if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+                if (c->cmsg_len < CMSG_LEN(0)) { invalid = true; continue; }
+                const size_t bytes = c->cmsg_len - CMSG_LEN(0);
+                if (bytes != sizeof(int)) invalid = true;
+                for (size_t off = 0; off + sizeof(int) <= bytes; off += sizeof(int)) {
                     int v = -1;
-                    std::memcpy(&v, CMSG_DATA(c), sizeof v);
-                    if (*got_fd >= 0) (void) ::close(*got_fd);
-                    *got_fd = v;
+                    std::memcpy(&v, CMSG_DATA(c) + off, sizeof v);
+                    if (*got_fd >= 0) {
+                        (void) ::close(v);
+                        invalid = true;
+                    } else {
+                        *got_fd = v;  // recv_frame_impl owns this descriptor even on error
+                    }
                 }
+            }
+            if (invalid) { err = "front link: invalid descriptor transfer"; return false; }
+        }
         if (r == 0) {
             if (have == 0 && eof_at_start != nullptr) { *eof_at_start = true; return false; }
             err = "front link: the peer closed the socket inside a frame";
@@ -198,7 +214,20 @@ bool send_frame(int fd, const Frame& f, int pass_fd, int timeout_ms, std::string
     return send_frame_raw(fd, f.op, f.seq, f.a, f.b, f.c, f.payload.data(), f.payload.size(), pass_fd, timeout_ms, err);
 }
 
-Recv recv_frame(int fd, Frame& f, int* got_fd, int timeout_ms, std::string& err) {
+namespace {
+bool is_token_op(Op op) {
+    return op == Op::Run || op == Op::PlRun || op == Op::Prefill || op == Op::PfStart;
+}
+
+bool valid_token_range(int64_t n, int64_t pos, int64_t limit, size_t bytes) {
+    // Bound before multiplying or adding; signed wire fields may be malformed.
+    return n > 0 && pos >= 0 && pos <= limit && n <= limit - pos &&
+           uint64_t(n) <= kLinkMaxPayload / sizeof(int32_t) &&
+           bytes == size_t(n) * sizeof(int32_t);
+}
+
+Recv recv_frame_impl(int fd, Frame& f, int* got_fd, int timeout_ms, std::string& err,
+                     std::vector<int32_t>* tokens, size_t& payload_len) {
     int passed = -1;
     uint8_t head[kHeader];
     const Deadline d(timeout_ms);
@@ -221,11 +250,29 @@ Recv recv_frame(int fd, Frame& f, int* got_fd, int timeout_ms, std::string& err)
     if (magic != kLinkMagic) { err = "front link: not a front-link frame"; return fail(); }
     if (len > kLinkMaxPayload) { err = "front link: payload too large"; return fail(); }
     f.op = (Op) op;
-    f.payload.resize(len);
-    if (len > 0 && !read_exact(fd, f.payload.data(), len, d, nullptr, nullptr, err)) return fail();
+    payload_len = len;
+    // Receive token RPCs straight into aligned, live int32 objects. Reuse the
+    // high-water allocation across prompt and decode RPCs; never read unused
+    // elements. Non-token/malformed payloads keep the original byte path.
+    if (tokens != nullptr && is_token_op(f.op) && len % sizeof(int32_t) == 0) {
+        const size_t n = len / sizeof(int32_t);
+        if (tokens->size() < n) tokens->resize(n);
+        f.payload.clear();
+        if (len > 0 && !read_exact(fd, reinterpret_cast<uint8_t*>(tokens->data()), len, d, nullptr, nullptr, err))
+            return fail();
+    } else {
+        f.payload.resize(len);
+        if (len > 0 && !read_exact(fd, f.payload.data(), len, d, nullptr, nullptr, err)) return fail();
+    }
     if (got_fd != nullptr) *got_fd = passed;
     else if (passed >= 0) (void) ::close(passed);
     return Recv::Ok;
+}
+} // namespace
+
+Recv recv_frame(int fd, Frame& f, int* got_fd, int timeout_ms, std::string& err) {
+    size_t bytes = 0;
+    return recv_frame_impl(fd, f, got_fd, timeout_ms, err, nullptr, bytes);
 }
 
 namespace {
@@ -271,7 +318,8 @@ int serve_loop(int fd, FrontBackend& backend, std::string& err, bool greeted, Li
     std::vector<int32_t> tok;      // reused across Run/PlRun/Prefill/PfStart to avoid per-RPC heap traffic
     for (;;) {
         int got = -1;
-        const Recv r = recv_frame(fd, f, &got, -1, err);
+        size_t payload_len = 0;
+        const Recv r = recv_frame_impl(fd, f, &got, -1, err, &tok, payload_len);
         if (r == Recv::Eof) return 0;   // the host closed the socket: a clean end
         if (r == Recv::Error) return 1;
         if (f.op != Op::Hello && got >= 0) { (void) ::close(got); got = -1; }
@@ -297,14 +345,11 @@ int serve_loop(int fd, FrontBackend& backend, std::string& err, bool greeted, Li
         switch (f.op) {
         case Op::Run: {
             const int64_t T = f.a, pos0 = f.b;
-            if (T < 1 || T > id.max_rows || f.payload.size() != (size_t) T * sizeof(int32_t) || pos0 < 0 ||
-                pos0 + T > id.max_context) {
+            if (T > id.max_rows || !valid_token_range(T, pos0, id.max_context, payload_len)) {
                 e = "bad window";
                 break;
             }
             if (window != 0) { e = "a window is still waiting for its commit"; break; }
-            tok.resize((size_t) T);
-            std::memcpy(tok.data(), f.payload.data(), f.payload.size());
             pl_t[0] = pl_t[1] = 0;
             ok = backend.run((int) T, tok.data(), pos0, e);
             if (ok) window = (int) T;
@@ -312,14 +357,11 @@ int serve_loop(int fd, FrontBackend& backend, std::string& err, bool greeted, Li
         }
         case Op::PlRun: {
             const int64_t T = f.a, pos0 = f.b, q = f.c;
-            if (q < 0 || q > 1 || T < 1 || T > id.max_rows || f.payload.size() != (size_t) T * sizeof(int32_t) || pos0 < 0 ||
-                pos0 + T > id.max_context) {
+            if (q < 0 || q > 1 || T > id.max_rows || !valid_token_range(T, pos0, id.max_context, payload_len)) {
                 e = "bad pipelined window";
                 break;
             }
             if (window != 0) { e = "a window is still waiting for its commit"; break; }
-            tok.resize((size_t) T);
-            std::memcpy(tok.data(), f.payload.data(), f.payload.size());
             pl_t[q] = 0;   // (a failed launch leaves nothing to commit or undo)
             ok = backend.pl_run((int) q, (int) T, tok.data(), pos0, e);
             if (ok) pl_t[q] = (int) T;
@@ -349,28 +391,24 @@ int serve_loop(int fd, FrontBackend& backend, std::string& err, bool greeted, Li
         }
         case Op::Prefill: {
             const int64_t n = f.a, pos0 = f.b;
-            if (n < 1 || f.payload.size() != (size_t) n * sizeof(int32_t) || pos0 < 0 || pos0 + n > id.max_context) {
+            if (!valid_token_range(n, pos0, id.max_context, payload_len)) {
                 e = "bad prompt chunk";
                 break;
             }
             if (window != 0) { e = "a window is still waiting for its commit"; break; }
             pl_t[0] = pl_t[1] = 0;
-            tok.resize((size_t) n);
-            std::memcpy(tok.data(), f.payload.data(), f.payload.size());
             ok = backend.prefill(tok.data(), n, pos0, f.c != 0, e);
             break;
         }
         case Op::PfStart: {
             const int64_t n = f.a, pos0 = f.b, buf = f.c;
-            if (n < 1 || f.payload.size() != (size_t) n * sizeof(int32_t) || pos0 < 0 || pos0 + n > id.max_context || buf < 0 || buf > 1) {
+            if (!valid_token_range(n, pos0, id.max_context, payload_len) || buf < 0 || buf > 1) {
                 e = "bad prompt chunk";
                 break;
             }
             if (window != 0) { e = "a window is still waiting for its commit"; break; }
             if (pf_pending >= 0) { e = "a prompt chunk is still in flight"; break; }
             pl_t[0] = pl_t[1] = 0;
-            tok.resize((size_t) n);
-            std::memcpy(tok.data(), f.payload.data(), f.payload.size());
             ok = backend.prefill_start(tok.data(), n, pos0, (int) buf, e);
             if (ok) pf_pending = (int) buf;
             break;
@@ -511,10 +549,15 @@ uint64_t model_fingerprint(const std::string& pack_dir, const std::vector<std::s
     return h == 0 ? 1 : h;
 }
 
-std::vector<uint8_t> encode_images(const FrontImages& im) {
-    std::vector<uint8_t> out(kImagesHeader + im.images.size() * 24 + im.mrope.size() * sizeof(int32_t) +
-                             im.rows.size() * sizeof(float));
-    uint8_t* p = out.data();
+namespace {
+// The serialized prefix is independent of the large already-contiguous
+// position table and embedding rows. Both the public encoder and streaming
+// sender use the very same byte layout.
+size_t images_prefix_size(const FrontImages& im) {
+    return kImagesHeader + im.images.size() * 24;
+}
+
+void write_images_prefix(uint8_t* p, const FrontImages& im) {
     put<uint32_t>(p, kImagesMagic);
     put<uint32_t>(p, 0);
     put<int64_t>(p, im.n);
@@ -526,6 +569,15 @@ std::vector<uint8_t> encode_images(const FrontImages& im) {
         put<uint64_t>(p, s.hash);
         put<int64_t>(p, s.rows);
     }
+}
+} // namespace
+
+std::vector<uint8_t> encode_images(const FrontImages& im) {
+    const size_t prefix = images_prefix_size(im);
+    std::vector<uint8_t> out(prefix + im.mrope.size() * sizeof(int32_t) +
+                            im.rows.size() * sizeof(float));
+    write_images_prefix(out.data(), im);
+    uint8_t* p = out.data() + prefix;
     if (!im.mrope.empty()) { std::memcpy(p, im.mrope.data(), im.mrope.size() * sizeof(int32_t)); p += im.mrope.size() * sizeof(int32_t); }
     if (!im.rows.empty()) std::memcpy(p, im.rows.data(), im.rows.size() * sizeof(float));
     return out;
@@ -646,7 +698,7 @@ bool RemoteFrontStage::commit(int n_keep, std::string& err) {
 
 bool RemoteFrontStage::prefill(const int32_t* tokens, int64_t n, int64_t pos0, bool last, std::string& err) {
     if (!greeted_) { err = "front link: no hello yet"; return false; }
-    if (n < 1 || tokens == nullptr || (size_t) n * sizeof(int32_t) > kLinkMaxPayload) {
+    if (n < 1 || tokens == nullptr || uint64_t(n) > kLinkMaxPayload / sizeof(int32_t)) {
         err = "front link: bad prompt chunk";
         return false;
     }
@@ -660,11 +712,50 @@ bool RemoteFrontStage::session(SessionOp op, int64_t a, int64_t b, std::string& 
 
 bool RemoteFrontStage::images(FrontImages& im, std::string& err) {
     if (!greeted_) { err = "front link: no hello yet"; return false; }
-    const std::vector<uint8_t> bytes = encode_images(im);
-    for (size_t off = 0; off < bytes.size();) {
-        const size_t len = std::min(kLinkMaxPayload, bytes.size() - off);
-        if (!call_raw(Op::Images, (int64_t) bytes.size(), (int64_t) off, 0, bytes.data() + off, len, -1, err))
-            return false;
+    // Never retain a full duplicate of a large vision request. Whole pieces
+    // inside mRoPE/rows borrow the contiguous typed source; only a piece
+    // spanning a segment boundary needs scratch. Keep the old number of RPCs
+    // and exact wire bytes (including arbitrary chunk boundaries).
+    const size_t prefix_size = images_prefix_size(im);
+    const size_t pos_bytes = im.mrope.size() * sizeof(int32_t);
+    const size_t row_bytes = im.rows.size() * sizeof(float);
+    if (prefix_size > size_t(INT64_MAX) || pos_bytes > size_t(INT64_MAX) - prefix_size ||
+        row_bytes > size_t(INT64_MAX) - prefix_size - pos_bytes) {
+        err = "front link: image input too large";
+        return false;
+    }
+    const size_t total = prefix_size + pos_bytes + row_bytes;
+    if (total <= kLinkMaxPayload) {
+        const auto bytes = encode_images(im);
+        return call_raw(Op::Images, (int64_t)total, 0, 0, bytes.data(), total, -1, err);
+    }
+    std::vector<uint8_t> prefix(prefix_size);
+    write_images_prefix(prefix.data(), im);
+    const uint8_t* segs[] = {prefix.data(), reinterpret_cast<const uint8_t*>(im.mrope.data()),
+                            reinterpret_cast<const uint8_t*>(im.rows.data())};
+    const size_t sizes[] = {prefix.size(), pos_bytes, row_bytes};
+    size_t seg = 0, within = 0;
+    std::vector<uint8_t> scratch;
+    for (size_t off = 0; off < total;) {
+        const size_t len = std::min(kLinkMaxPayload, total - off);
+        while (within == sizes[seg]) { ++seg; within = 0; }
+        const uint8_t* bytes;
+        if (len <= sizes[seg] - within) {
+            bytes = segs[seg] + within;
+            within += len;
+        } else {
+            scratch.resize(len);
+            size_t done = 0;
+            while (done < len) {
+                while (within == sizes[seg]) { ++seg; within = 0; }
+                const size_t take = std::min(len - done, sizes[seg] - within);
+                std::memcpy(scratch.data() + done, segs[seg] + within, take);
+                within += take;
+                done += take;
+            }
+            bytes = scratch.data();
+        }
+        if (!call_raw(Op::Images, (int64_t)total, (int64_t)off, 0, bytes, len, -1, err)) return false;
         off += len;
     }
     return true;
@@ -688,7 +779,7 @@ bool RemoteFrontStage::pl_undo(int parity, std::string& err) {
 
 bool RemoteFrontStage::prefill_start(const int32_t* tokens, int64_t n, int64_t pos0, int buf, std::string& err) {
     if (!greeted_) { err = "front link: no hello yet"; return false; }
-    if (n < 1 || tokens == nullptr || buf < 0 || buf > 1 || (size_t) n * sizeof(int32_t) > kLinkMaxPayload) {
+    if (n < 1 || tokens == nullptr || buf < 0 || buf > 1 || uint64_t(n) > kLinkMaxPayload / sizeof(int32_t)) {
         err = "front link: bad prompt chunk";
         return false;
     }

@@ -2057,6 +2057,7 @@ struct CudaFfnEngine::Impl {
     bool     initialized{false};
     bool     fuse_mixed_m1{false};
     bool     cp_async_mt1{false};
+    bool     compact_scratch{false};
 
     uint64_t vram_used{0};
     double   repack_ms{0.0};
@@ -2078,6 +2079,7 @@ struct CudaFfnEngine::Impl {
 
     int8_t*   d_x_i8[2]{nullptr, nullptr};
     uint16_t* d_x_f16[2]{nullptr, nullptr};
+    uint8_t*  d_h_storage{nullptr}; // owner of mutually exclusive activation views
     int8_t*   d_h_i8{nullptr};
     float*    d_h_sc{nullptr};
     uint16_t* d_h_f16{nullptr};
@@ -2319,7 +2321,7 @@ struct CudaFfnEngine::Impl {
                     d_x_i8[slot], scales, d_x_f16[slot], M, H);
             }
         }
-        if (gate.family == ffn_quant::Family::q45 && up.family == ffn_quant::Family::q45) {
+        if (!ampere_needs_generic_gu(fuse_mixed_m1,M,lv.qt_gate,lv.qt_up)) {
             if (M == 1 && lv.qt_gate == kGgmlQ4K && lv.qt_up == kGgmlQ4K) {
                 const uint32_t gx = static_cast<uint32_t>((I_nv + 31) / 32);
                 ffn_gu_silu_m1_q4k_kernel<false, false><<<gx, 128, 0, st>>>(
@@ -2440,7 +2442,12 @@ struct CudaFfnEngine::Impl {
             if (ev_comp_done[s]) { (void)cudaEventDestroy(ev_comp_done[s]); ev_comp_done[s] = nullptr; }
             if (ev_d2h_done[s])  { (void)cudaEventDestroy(ev_d2h_done[s]);  ev_d2h_done[s]  = nullptr; }
         }
-        free_dev(d_h_i8); free_dev(d_h_sc); free_dev(d_h_f16);
+        if (d_h_storage) {
+            free_dev(d_h_storage);
+            d_h_i8 = nullptr; d_h_sc = nullptr; d_h_f16 = nullptr;
+        } else {
+            free_dev(d_h_i8); free_dev(d_h_sc); free_dev(d_h_f16);
+        }
         free_dev(d_g_f32); free_dev(d_u_f32);
         free_dev(d_repack_tmp);
         free_pin(h_upload_stg);
@@ -2541,6 +2548,8 @@ bool CudaFfnEngine::init(int device_index, uint32_t num_layers, int32_t H, int32
     d.use_fp16_d2h = use_fp16_d2h;
     d.fuse_mixed_m1 = ampere_opt_in(std::getenv("STRATA_CUDA_SM86_FUSE_Q45_M1"));
     d.cp_async_mt1 = ampere_opt_in(std::getenv("STRATA_CUDA_SM86_CP_ASYNC_MT1"));
+    d.compact_scratch = max_batch <= hetero::kCudaFfnBatch &&
+        ampere_opt_in(std::getenv("STRATA_CUDA_SM86_COMPACT_SCRATCH"));
     d.layers.assign(num_layers, Impl::LayerDev{});
 
     auto check = [&](cudaError_t e, const char* what) -> bool {
@@ -2591,11 +2600,21 @@ bool CudaFfnEngine::init(int device_index, uint32_t num_layers, int32_t H, int32
         if (!alloc_d(&d.d_y_f32[s], y_f32_b, "d_y_f32")) return false;
         if (!alloc_d(&d.d_y_f16[s], y_f16_b, "d_y_f16")) return false;
     }
-    if (!alloc_d(&d.d_h_i8,  h_i8_b,   "d_h_i8"))  return false;
-    if (!alloc_d(&d.d_h_sc,  h_sc_b,   "d_h_sc"))  return false;
-    if (!alloc_d(&d.d_h_f16, h_f16_b,  "d_h_f16")) return false;
-    if (!alloc_d(&d.d_g_f32, gu_f32_b, "d_g_f32")) return false;
-    if (!alloc_d(&d.d_u_f32, gu_f32_b, "d_u_f32")) return false;
+    if (d.compact_scratch) {
+        const hetero::CudaFfnIntermediateLayout layout{static_cast<uint32_t>(max_batch),
+                                                        static_cast<uint32_t>(I_nv)};
+        if (!alloc_d(&d.d_h_storage, layout.compact_bytes(), "d_h_storage")) return false;
+        d.d_h_i8 = reinterpret_cast<int8_t*>(d.d_h_storage);
+        d.d_h_sc = reinterpret_cast<float*>(d.d_h_storage + layout.i8_bytes());
+        d.d_h_f16 = reinterpret_cast<uint16_t*>(d.d_h_storage);
+        // FP32 Gate/Up planes are allocated only when a layer cannot fuse.
+    } else {
+        if (!alloc_d(&d.d_h_i8,  h_i8_b,   "d_h_i8"))  return false;
+        if (!alloc_d(&d.d_h_sc,  h_sc_b,   "d_h_sc"))  return false;
+        if (!alloc_d(&d.d_h_f16, h_f16_b,  "d_h_f16")) return false;
+        if (!alloc_d(&d.d_g_f32, gu_f32_b, "d_g_f32")) return false;
+        if (!alloc_d(&d.d_u_f32, gu_f32_b, "d_u_f32")) return false;
+    }
 
     // Request 100 KiB SMEM carveout on Ampere sm_86 for MT=4 (32 KiB SMEM -> 3 CTA/SM vs 1-2)
     // and IQ3 MT=4 (20 KiB SMEM -> 4-5 CTA/SM) XOR MMA kernels.
@@ -2643,6 +2662,23 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
 
     cudaError_t ce = cudaSetDevice(d.device_index);
     if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaSetDevice"); return false; }
+
+    if (d.compact_scratch && !d.d_g_f32 &&
+        ampere_needs_generic_gu(d.fuse_mixed_m1,1,desc.qt_gate,desc.qt_up)) {
+        const hetero::CudaFfnIntermediateLayout layout{static_cast<uint32_t>(d.max_batch),
+                                                        static_cast<uint32_t>(d.I_nv)};
+        float *g = nullptr, *u = nullptr;
+        ce = cudaMalloc(&g,layout.gu_bytes());
+        if (ce == cudaSuccess) ce = cudaMalloc(&u,layout.gu_bytes());
+        if (ce != cudaSuccess) {
+            if (g) (void)cudaFree(g);
+            if (u) (void)cudaFree(u);
+            if (err) *err = cuda_err_str(ce,"cudaMalloc generic Gate/Up");
+            return false;
+        }
+        d.d_g_f32 = g; d.d_u_f32 = u;
+        d.vram_used += 2*layout.gu_bytes();
+    }
 
     // Every Tile8 group is independent; a full-matrix raw duplicate is unnecessary.
     const uint64_t max_b = std::min<uint64_t>(Impl::kUploadSlotBytes,

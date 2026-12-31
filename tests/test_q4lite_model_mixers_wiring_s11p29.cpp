@@ -8,7 +8,7 @@
 //      and RDNA3 W9-W10 headers wired into q4_model.cu, q4_mixers_fn.cu,
 //      q4_tier.cu, and q4_draft.cpp.
 //   2. Source-level wiring assertions across all 4 owned files ensuring every
-//      header has a direct #include + active caller and preserves RX 7800 XT
+//      header has a direct #include and its actual runtime or compile-time contract preserves RX 7800 XT
 //      (gfx1101) invariants (SCR = 0 B, no v_dot4_i32_i8, no static float* s_scratch).
 
 #include "swift_hipgraph_contract_w4_gfx1101.hpp"
@@ -165,13 +165,27 @@ void test_source_wiring_assertions() {
 
     const std::string q4_tier = read_file_all("engine/src/q4lite/q4_tier.cu");
     require_contains(q4_tier, "#include \"../kernels/hip/rdna3_w10_gpu_flag_sync_sdma_q8_gfx1101.hpp\"", "q4_tier.cu");
-    require_contains(q4_tier, "w10_sdma::SdmaQ8OverlapPlan::ring_slot_for_chunk(", "q4_tier.cu");
+    // The removed ring-slot marker was a dead planning probe, not GPU
+    // synchronization. Check the actual event-gated staging path instead.
+    require_contains(q4_tier, "w10_sdma::kCaptureAllocBytes == 0u", "q4_tier.cu");
+    require_contains(q4_tier, "e = cudaEventSynchronize(ev[buf]);", "q4_tier.cu");
+    require_contains(q4_tier, "e = cudaMemcpyAsync(sec4_ + pos[k], stage", "q4_tier.cu");
+    require_contains(q4_tier, "e = cudaEventRecord(ev[buf], xfer_stream);", "q4_tier.cu");
+    require_contains(q4_tier, "if (n_stage_bufs > 1) buf ^= 1;", "q4_tier.cu");
+    // A failed event record can leave a transfer in flight without an armed
+    // event. Drain the stream before freeing pinned memory on any error.
+    require_contains(q4_tier, "e = cudaEventSynchronize(ev[b]);", "q4_tier.cu");
+    require_contains(q4_tier, "if (!ok) destroy_xfer();\n        cudaFreeHost(st);", "q4_tier.cu");
     require_absent(q4_tier, "v_dot4_i32_i8", "q4_tier.cu");
     require_absent(q4_tier, "static float* s_scratch", "q4_tier.cu");
 
     const std::string q4_draft = read_file_all("engine/src/q4lite/q4_draft.cpp");
     require_contains(q4_draft, "#include \"../kernels/hip/swift_kq_t26_head2bit_w4_gfx1101.hpp\"", "q4_draft.cpp");
-    require_contains(q4_draft, "kq_w4::plan_kq_t26(", "q4_draft.cpp");
+    // HostDrafter delegates suffix work to the shared matcher; the KQ plan
+    // call was a discarded probe, not a real kernel dispatch.
+    require_contains(q4_draft, "kq_w4::kRowsPerWarp == 1", "q4_draft.cpp");
+    require_contains(q4_draft, "sfx_->propose(max_k", "q4_draft.cpp");
+    require_contains(q4_draft, "strata::spec::swift_sam_hybrid_skip_min(is_dflash2)", "q4_draft.cpp");
     require_absent(q4_draft, "v_dot4_i32_i8", "q4_draft.cpp");
     require_absent(q4_draft, "static float* s_scratch", "q4_draft.cpp");
 }

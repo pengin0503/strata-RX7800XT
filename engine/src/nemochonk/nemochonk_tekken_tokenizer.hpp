@@ -179,7 +179,7 @@ inline std::string json_escape_string(std::string_view input) {
 inline bool base64_decode(std::string_view encoded, std::string& out, std::string* err = nullptr) {
   static constexpr auto kDecodeTable = []() {
     std::array<int8_t, 256> tbl{};
-    tbl.fill(-1);
+    for (auto& entry : tbl) entry = -1;
     for (int i = 0; i < 26; ++i) {
       tbl[static_cast<std::size_t>('A' + i)] = static_cast<int8_t>(i);
       tbl[static_cast<std::size_t>('a' + i)] = static_cast<int8_t>(i + 26);
@@ -805,7 +805,7 @@ class TekkenTokenizer {
     }
 
     if (!text.empty()) {
-      if (!parse_special || special_tokens_by_len_desc_.empty()) {
+      if (!parse_special || special_str_to_id_.empty()) {
         encode_bytes_bpe(text, tokens);
       } else {
         std::size_t cursor = 0;
@@ -1088,6 +1088,15 @@ class TekkenTokenizer {
   static constexpr uint32_t kInvalidByteId = std::numeric_limits<uint32_t>::max();
   static constexpr std::size_t kInvalidNode = std::numeric_limits<std::size_t>::max();
 
+  struct ByteStringHash {
+    using is_transparent=void;
+    size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+  };
+  using ByteRankMap=std::unordered_map<std::string,uint32_t,ByteStringHash,std::equal_to<>>;
+
+  static size_t pair_index(char a,char b) noexcept {
+    return (size_t(static_cast<uint8_t>(a))<<8U) | static_cast<uint8_t>(b);
+  }
   void clear_tables() {
     initialized_ = false;
     has_merges_ = false;
@@ -1096,9 +1105,11 @@ class TekkenTokenizer {
     num_special_tokens_ = kDefaultNumSpecialTokens;
     special_id_to_str_.clear();
     special_str_to_id_.clear();
-    special_tokens_by_len_desc_.clear();
+    for(auto& bucket:special_buckets_) bucket.clear();
     vocab_id_to_bytes_.clear();
     bytes_to_rank_.clear();
+    byte_pair_ranks_.clear();
+    max_bpe_bytes_=0;
     byte_to_id_.fill(kInvalidByteId);
   }
 
@@ -1155,9 +1166,12 @@ class TekkenTokenizer {
       has_merges_ = true;
     }
 
-    auto it = bytes_to_rank_.find(bytes);
-    if (it == bytes_to_rank_.end() || rank < it->second) {
-      bytes_to_rank_[bytes] = rank;
+    auto [it,inserted]=bytes_to_rank_.try_emplace(bytes,rank);
+    if(!inserted && rank<it->second) it->second=rank;
+    max_bpe_bytes_=std::max(max_bpe_bytes_,bytes.size());
+    if(bytes.size()==2) {
+      if(byte_pair_ranks_.empty()) byte_pair_ranks_.assign(65536,kInvalidByteId);
+      byte_pair_ranks_[pair_index(bytes[0],bytes[1])]=it->second;
     }
     vocab_id_to_bytes_[token_id] = std::move(bytes);
   }
@@ -1187,19 +1201,13 @@ class TekkenTokenizer {
   }
 
   void rebuild_special_matcher() {
-    special_tokens_by_len_desc_.clear();
-    special_tokens_by_len_desc_.reserve(special_str_to_id_.size());
-    for (const auto& [str, id] : special_str_to_id_) {
-      special_tokens_by_len_desc_.emplace_back(str, id);
-    }
-    std::sort(special_tokens_by_len_desc_.begin(),
-              special_tokens_by_len_desc_.end(),
-              [](const auto& a, const auto& b) {
-                if (a.first.size() != b.first.size()) {
-                  return a.first.size() > b.first.size();
-                }
-                return a.second < b.second;
-              });
+    for(auto& bucket:special_buckets_) bucket.clear();
+    for(const auto& [str,id]:special_str_to_id_)
+      if(!str.empty()) special_buckets_[static_cast<uint8_t>(str.front())].emplace_back(str,id);
+    for(auto& bucket:special_buckets_)
+      std::sort(bucket.begin(),bucket.end(),[](const auto& a,const auto& b){
+        return a.first.size()!=b.first.size() ? a.first.size()>b.first.size() : a.second<b.second;
+      });
   }
 
   bool match_special_at(std::string_view text,
@@ -1207,7 +1215,7 @@ class TekkenTokenizer {
                         uint32_t& out_id,
                         std::size_t& out_len) const noexcept {
     const std::size_t remaining = text.size() - pos;
-    for (const auto& [tok, id] : special_tokens_by_len_desc_) {
+    for (const auto& [tok,id] : special_buckets_[static_cast<uint8_t>(text[pos])]) {
       if (tok.size() <= remaining && text.compare(pos, tok.size(), tok) == 0) {
         out_id = id;
         out_len = tok.size();
@@ -1218,12 +1226,10 @@ class TekkenTokenizer {
   }
 
   struct BpeNode {
-    std::size_t start = 0;
-    std::size_t len = 0;
+    std::size_t len = 0;  // zero marks a consumed node; start is always its index
     uint32_t token_id = 0;
     std::size_t prev = kInvalidNode;
     std::size_t next = kInvalidNode;
-    bool alive = true;
   };
 
   struct MergeCandidate {
@@ -1241,60 +1247,72 @@ class TekkenTokenizer {
   void encode_bytes_bpe(std::string_view span, std::vector<uint32_t>& out) const {
     if (span.empty()) return;
 
-    // Fast path when only single-byte fallback tokens are loaded.
-    if (!has_merges_ || span.size() == 1U) {
-      for (char ch : span) {
-        const uint8_t b = static_cast<uint8_t>(ch);
-        out.push_back(byte_to_id_[b]);
-      }
-      return;
-    }
-
-    const std::size_t n = span.size();
-    std::vector<BpeNode> nodes(n);
-    for (std::size_t i = 0; i < n; ++i) {
-      const uint8_t b = static_cast<uint8_t>(span[i]);
-      nodes[i].start = i;
-      nodes[i].len = 1U;
-      nodes[i].token_id = byte_to_id_[b];
-      nodes[i].prev = (i == 0U) ? kInvalidNode : (i - 1U);
-      nodes[i].next = (i + 1U < n) ? (i + 1U) : kInvalidNode;
-      nodes[i].alive = true;
-    }
-
-    std::priority_queue<MergeCandidate, std::vector<MergeCandidate>, std::greater<MergeCandidate>> pq;
-    std::string scratch;
-
-    auto try_push_pair = [&](std::size_t left_idx) {
-      if (left_idx == kInvalidNode || !nodes[left_idx].alive) return;
-      const std::size_t right_idx = nodes[left_idx].next;
-      if (right_idx == kInvalidNode || !nodes[right_idx].alive) return;
-      const std::size_t merged_len = nodes[left_idx].len + nodes[right_idx].len;
-      scratch.assign(span.data() + nodes[left_idx].start, merged_len);
-      const auto it = bytes_to_rank_.find(scratch);
-      if (it != bytes_to_rank_.end()) {
-        pq.push(MergeCandidate{it->second, left_idx, nodes[left_idx].len, nodes[right_idx].len});
-      }
+    // A byte pair must exist before any higher-rank spelling can merge.
+    // No need for the per-byte linked list or heap on unmergeable spans.
+    const auto direct_bytes=[&](){
+      for(unsigned char b:span) out.push_back(byte_to_id_[b]);
     };
+    if(!has_merges_ || byte_pair_ranks_.empty() || span.size()==1) {direct_bytes();return;}
+    const size_t n=span.size();
+    size_t first=0;
+    while(first+1<n && byte_pair_ranks_[pair_index(span[first],span[first+1])]==kInvalidByteId) ++first;
+    if(first+1==n){direct_bytes();return;}
+    if(n==2) {out.push_back(num_special_tokens_+byte_pair_ranks_[pair_index(span[0],span[1])]);return;}
 
-    for (std::size_t i = 0; i + 1U < n; ++i) {
-      try_push_pair(i);
+    // Initialize each node once instead of value-initializing then
+    // overwriting its fields. Preserve native size_t index range.
+    std::vector<BpeNode> nodes;
+    nodes.reserve(n);
+    for(size_t i=0;i<n;++i)
+      nodes.push_back({1,byte_to_id_[static_cast<uint8_t>(span[i])],
+                      i==0?kInvalidNode:i-1,i+1<n?i+1:kInvalidNode});
+
+    // Heapify the initial candidates in one pass. Direct two-byte ranks
+    // are identical to the original byte-spelling lookup (min rank wins).
+    std::vector<MergeCandidate> initial;
+    for(size_t i=first;i+1<n;++i) {
+      auto rank=byte_pair_ranks_[pair_index(span[i],span[i+1])];
+      if(rank!=kInvalidByteId) initial.push_back({rank,i,1,1});
     }
+    std::priority_queue<MergeCandidate,std::vector<MergeCandidate>,std::greater<MergeCandidate>>
+      pq(std::greater<MergeCandidate>{},std::move(initial));
+#if !defined(__cpp_lib_generic_unordered_lookup) || __cpp_lib_generic_unordered_lookup<201811L
+    std::string scratch;
+#endif
+    auto try_push_pair=[&](size_t left_idx) {
+      if(left_idx==kInvalidNode || nodes[left_idx].len==0) return;
+      const size_t right_idx=nodes[left_idx].next;
+      if(right_idx==kInvalidNode || nodes[right_idx].len==0) return;
+      const size_t len=nodes[left_idx].len+nodes[right_idx].len;
+      if(len>max_bpe_bytes_) return;
+      uint32_t rank=kInvalidByteId;
+      if(len==2) rank=byte_pair_ranks_[pair_index(span[left_idx],span[left_idx+1])];
+      else {
+#if defined(__cpp_lib_generic_unordered_lookup) && __cpp_lib_generic_unordered_lookup>=201811L
+        const auto it=bytes_to_rank_.find(span.substr(left_idx,len));
+#else
+        scratch.assign(span.data()+left_idx,len);
+        const auto it=bytes_to_rank_.find(scratch);
+#endif
+        if(it!=bytes_to_rank_.end()) rank=it->second;
+      }
+      if(rank!=kInvalidByteId) pq.push({rank,left_idx,nodes[left_idx].len,nodes[right_idx].len});
+    };
 
     while (!pq.empty()) {
       const MergeCandidate cand = pq.top();
       pq.pop();
 
       BpeNode& left = nodes[cand.left];
-      if (!left.alive || left.len != cand.left_len) continue;
+      if (left.len != cand.left_len) continue;
       const std::size_t right_idx = left.next;
       if (right_idx == kInvalidNode) continue;
       BpeNode& right = nodes[right_idx];
-      if (!right.alive || right.len != cand.right_len) continue;
+      if (right.len != cand.right_len) continue;
 
       left.len += right.len;
       left.token_id = num_special_tokens_ + cand.rank;
-      right.alive = false;
+      right.len = 0;
       left.next = right.next;
       if (left.next != kInvalidNode) {
         nodes[left.next].prev = cand.left;
@@ -1321,10 +1339,12 @@ class TekkenTokenizer {
 
   std::unordered_map<uint32_t, std::string> special_id_to_str_;
   std::unordered_map<std::string, uint32_t> special_str_to_id_;
-  std::vector<std::pair<std::string, uint32_t>> special_tokens_by_len_desc_;
+  std::array<std::vector<std::pair<std::string,uint32_t>>,256> special_buckets_;
 
   std::unordered_map<uint32_t, std::string> vocab_id_to_bytes_;
-  std::unordered_map<std::string, uint32_t> bytes_to_rank_;
+  ByteRankMap bytes_to_rank_;
+  std::vector<uint32_t> byte_pair_ranks_;
+  size_t max_bpe_bytes_=0;
   std::array<uint32_t, 256> byte_to_id_{};
 };
 

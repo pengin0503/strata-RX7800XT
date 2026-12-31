@@ -149,8 +149,12 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
             cmd += extra_args
 
         env = os.environ.copy()
-        env.setdefault("XDG_SESSION_TYPE", "wayland")
-        env.setdefault("WAYLAND_DISPLAY", "wayland-0")
+        # The DRM, rocminfo and display are all fixtures. Runner/headless
+        # ambient variables (including present-but-empty strings) must not
+        # change the expected preflight warning count.
+        env["XDG_SESSION_TYPE"] = "wayland"
+        env["WAYLAND_DISPLAY"] = "wayland-0"
+        env.pop("DISPLAY", None)
         if env_overrides:
             for k, v in env_overrides.items():
                 if v is None:
@@ -330,6 +334,14 @@ class TestLaunchStrataDesktopLinux(unittest.TestCase):
         self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
         self.assertIn("Preflight summary: 0 fail(s), 0 warning(s)", res_ok.stdout)
         self.assertNotIn("DRY-RUN", res_ok.stdout)
+
+        # Explicit headless state still emits the production warning.
+        res_headless = self.run_launcher(["--check-only"], env_overrides={
+            "XDG_SESSION_TYPE": "tty", "WAYLAND_DISPLAY": "", "DISPLAY": "",
+        })
+        self.assertEqual(res_headless.returncode, 0, msg=res_headless.stderr)
+        self.assertIn("Neither DISPLAY nor WAYLAND_DISPLAY is set", res_headless.stdout)
+        self.assertIn("Preflight summary: 0 fail(s), 1 warning(s)", res_headless.stdout)
 
         # Warnings: rw mount, swappiness=60, low memlock
         rw_mounts = write_text(

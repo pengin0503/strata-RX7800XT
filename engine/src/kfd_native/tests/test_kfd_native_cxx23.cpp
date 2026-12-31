@@ -10,6 +10,8 @@
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_model_contract.hpp"
 #include "kfd_hetero_2gpu.hpp"
+#include "strata/kernels/df2_topk_sorted_runs.hpp"
+#include "strata/kernels/df2_sm86_work_plan.hpp"
 #include "cuda_ffn_relay.hpp"
 #include "strata/ngram/cuda_ple_compact.hpp"
 #include "strata/core/cuda_dflash2_packet.hpp"
@@ -814,6 +816,35 @@ static void test_ampere_stage_contract() {
     KFD_CHECK(ampere_fuse_mixed_m1(true,1,kGgmlQ4K,kGgmlQ5K));
     KFD_CHECK(ampere_fuse_mixed_m1(true,1,kGgmlQ5K,kGgmlQ4K));
     KFD_CHECK(ampere_fuse_mixed_m1(true,1,kGgmlQ5K,kGgmlQ5K));
+    constexpr uint32_t types[]{kGgmlIq3Xxs,kGgmlIq3S,kGgmlQ4K,kGgmlQ5K,kGgmlQ6K};
+    for (bool opt : {false,true}) for (unsigned g=0; g<5; ++g) for (unsigned u=0; u<5; ++u) {
+        bool any_generic=false;
+        for (int rows=1; rows<=64; ++rows) {
+            const bool expected = !((g<2 && u<2) ||
+                (g>=2 && g<=3 && u>=2 && u<=3 && (rows>1 || (g==2 && u==2) || opt)));
+            KFD_CHECK(ampere_needs_generic_gu(opt,rows,types[g],types[u])==expected);
+            any_generic|=expected;
+        }
+        KFD_CHECK(ampere_needs_generic_gu(opt,1,types[g],types[u])==any_generic);
+    }
+    KFD_CHECK(ampere_needs_generic_gu(true,1,255,kGgmlQ4K));
+    for (uint32_t m : {1u,16u,32u,64u}) for (uint32_t w : {256u,2048u,6656u,131072u}) {
+        const hetero::CudaFfnIntermediateLayout a{m,w};
+        const auto elements=uint64_t{m}*w;
+        KFD_CHECK(a.i8_bytes()==elements && a.scales_bytes()==elements/8 && a.fp16_bytes()==2*elements);
+        KFD_CHECK(a.compact_bytes()==2*elements && a.i8_bytes()%alignof(float)==0);
+        KFD_CHECK(a.total_bytes(false,false)==elements*(3+8)+elements/8);
+        KFD_CHECK(a.total_bytes(true,false)==2*elements);
+        KFD_CHECK(a.total_bytes(true,true)==10*elements);
+        const hetero::HeteroExecutionShape old{4096,52,m};
+        const hetero::HeteroExecutionShape shared{4096,52,m,true,false};
+        const hetero::HeteroExecutionShape shared_gu{4096,52,m,true,true};
+        KFD_CHECK(old.cuda_scratch_bytes(w)-shared.cuda_scratch_bytes(w)==9*elements+elements/8);
+        KFD_CHECK(old.cuda_scratch_bytes(w)-shared_gu.cuda_scratch_bytes(w)==elements+elements/8);
+        KFD_CHECK(old.cuda_host_bytes()==shared.cuda_host_bytes());
+        KFD_CHECK(shared.cuda_reserve(w)>=384ull*1024*1024);
+    }
+
 }
 static void test_cuda_ple_compact() {
     using namespace strata::ngram;
@@ -860,6 +891,131 @@ static void test_df2_relay_packet() {
                 for(size_t i=shape.live_bytes(rows);i<gpu.size();++i) KFD_CHECK(gpu[i]==0xFF);
             }
         }
+}
+
+static void test_cuda_ple_dedup() {
+    using namespace strata::ngram;
+    constexpr size_t n=4096;
+    CudaPleUniquePlan<n> plan{};
+    std::vector<uint32_t> ids(n),selected(n),positions(n),output(n),reference(n);
+    uint32_t rng=3;
+    for (size_t count : {size_t(1),16ul,96ul,127ul,4096ul})
+        for (int trial=0;trial<64;++trial) {
+            const uint64_t total=trial==1?uint64_t{UINT32_MAX}+1:110;
+            const uint64_t resident=trial==2?0:55;
+            for (size_t i=0;i<count;++i) {
+                rng=rng*1664525u+1013904223u;
+                ids[i]=trial==0?7u:trial==1?UINT32_MAX:trial==3?(uint32_t)i:rng%128;
+                reference[i]=ids[i]>=total?0:ids[i]+1;
+                output[i]=0xdeadbeef;
+            }
+            const auto sends=plan.build(ids.data(),count,resident,total,selected.data(),positions.data());
+            size_t expect=0;
+            for(size_t i=0;i<count;++i) {
+                size_t first=i;
+                for(size_t j=0;j<i;++j) if(reference[j]==reference[i]) {first=j;break;}
+                KFD_CHECK(plan.first[i]==first);
+                if (first==i && ids[i]<resident) {
+                    KFD_CHECK(selected[expect]==ids[i] && positions[expect]==i);
+                    ++expect;
+                }
+                if (first==i && ids[i]>=resident) output[i]=reference[i];
+            }
+            KFD_CHECK(expect==sends);
+            scatter_cuda_ple_runs(positions.data(),sends,[&](size_t src,size_t dst,size_t len) {
+                for(size_t j=0;j<len;++j) output[dst+j]=selected[src+j]+1;
+            });
+            plan.scatter_duplicates(count,[&](size_t src,size_t dst,size_t len) {
+                std::memcpy(output.data()+dst,output.data()+src,len*sizeof(uint32_t));
+            });
+            KFD_CHECK(std::equal(output.begin(),output.begin()+count,reference.begin()));
+        }
+}
+
+static void test_df2_context_pipeline() {
+    using strata::kernels::Df2ContextSlot;
+    for (int n=1;n<=32;++n) {
+        int host_owner[2]{-1,-1},dev_owner[2]{-1,-1};
+        // A tiny event-DAG simulation: enqueue DMA after old consume,
+        // and consume after this tile's DMA. The slot identities never collide.
+        for(int t=0;t<n;++t) {
+            const Df2ContextSlot s(t);
+            KFD_CHECK(s.slot==(t%2) && s.reused==(t>=2));
+            if(s.reused) {
+                KFD_CHECK(host_owner[s.slot]==t-2 && dev_owner[s.slot]==t-2);
+            } else {
+                KFD_CHECK(host_owner[s.slot]==-1 && dev_owner[s.slot]==-1);
+            }
+            host_owner[s.slot]=t; dev_owner[s.slot]=t;
+        }
+    }
+}
+static void test_df2_sm86_work_plan() {
+    using namespace strata::kernels;
+    for (int width: {512,1024,1536,2048,2560,3072}) for (int d=1;d<=7;++d)
+        for (int causal=0;causal<=1;++causal) for (int flags=0;flags<8;++flags) {
+            const auto p=Df2Sm86WorkPlan::make(width,width,d,causal,flags&1,flags&2,flags&4);
+            KFD_CHECK(p.mask_reuse==bool(flags&1));
+            KFD_CHECK(p.selector_offset==((flags&2)?width:0));
+            const bool cut=causal && d<7 && (flags&4);
+            KFD_CHECK(p.terminal_live==(cut?d+1:8) && p.terminal_begin==(cut?1:0));
+            KFD_CHECK(p.terminal_rows==(cut?d:8));
+            KFD_CHECK(p.terminal_rows+p.terminal_begin>=d+1);
+        }
+    KFD_CHECK(!Df2Sm86WorkPlan::make(4096,4096,3,true,true,true,true).mask_reuse);
+    KFD_CHECK(!Df2Sm86WorkPlan::make(2048,1024,3,true,true,true,true).selector_offset);
+    for(int ctx=1;ctx<=8;++ctx) {
+        bool seen[16]{};
+        for(int block=0;block<ctx+8;++block) {
+            const int i=df2_sm86_rope_slot(block,ctx);
+            KFD_CHECK(i>=0 && i<16 && !seen[i]); seen[i]=true;
+        }
+        for(int i=0;i<16;++i) KFD_CHECK(seen[i]==(i<ctx || i>=8));
+    }
+}
+
+static void test_df2_sorted_runs() {
+    using namespace strata::kernels;
+    struct Candidate {float score; int id;};
+    auto better=[](Candidate a,Candidate b) {
+        return a.score > b.score || (a.score==b.score && a.id<b.id);
+    };
+    constexpr int runs=64, width=16;
+    uint32_t rng=0x8badf00du;
+    for (int trial=0;trial<256;++trial) {
+        float vals[runs][width]{};
+        int32_t ids[runs][width]{};
+        Df2RunHead head[runs]{};
+        std::vector<Candidate> flat;
+        for (int r=0;r<runs;++r) {
+            std::vector<Candidate> sorted;
+            for (int k=0;k<width;++k) {
+                rng=rng*1664525u+1013904223u;
+                if (trial==0 || (rng%19)==0) continue;
+                float v=(rng%23)==0 ? std::numeric_limits<float>::infinity() :
+                    (float)(static_cast<int>(rng%13)-6);
+                sorted.push_back({v,r*width+k});
+            }
+            std::sort(sorted.begin(),sorted.end(),better);
+            flat.insert(flat.end(),sorted.begin(),sorted.end());
+            for (int k=0;k<width;++k) {
+                vals[r][k]=k<(int)sorted.size()?sorted[k].score:-std::numeric_limits<float>::infinity();
+                ids[r][k]=k<(int)sorted.size()?sorted[k].id:-1;
+            }
+            head[r].load(vals[r],ids[r],width);
+        }
+        std::sort(flat.begin(),flat.end(),better);
+        for(int k=0;k<width;++k) {
+            Candidate best{-std::numeric_limits<float>::infinity(),INT32_MAX}; int run=-1;
+            for(int r=0;r<runs;++r) if(head[r].valid()) {
+                const Candidate c{head[r].value.score,head[r].value.index};
+                if(better(c,best)) {best=c;run=r;}
+            }
+            if(k<(int)flat.size()) KFD_CHECK(best.score==flat[k].score && best.id==flat[k].id);
+            else KFD_CHECK(run==-1);
+            if(run>=0) head[run].advance(vals[run],ids[run],width);
+        }
+    }
 }
 
 static void test_hetero_repack_budget() {
@@ -1093,6 +1249,10 @@ int main() {
     test_ampere_stage_contract();
     test_cuda_ple_compact();
     test_df2_relay_packet();
+    test_cuda_ple_dedup();
+    test_df2_context_pipeline();
+    test_df2_sm86_work_plan();
+    test_df2_sorted_runs();
     test_hetero_repack_budget();
     test_hetero_relay();
     test_board_vram_budget();

@@ -11,8 +11,25 @@ inline constexpr uint64_t kCudaUploadSlotBytes = 4u << 20;
 inline constexpr int32_t kCudaFfnBatch = 64;
 inline constexpr int32_t kCudaLmMaxRows = 32;
 inline constexpr int32_t kCudaLmChunkRows = 4096;
+// Intermediate activation ownership is exclusive on stream_comp. INT8 and
+// FP32 scales are contiguous in one view; FP16 views the same scratch.
+struct CudaFfnIntermediateLayout {
+    uint32_t rows{}, width{};
+    [[nodiscard]] constexpr uint64_t i8_bytes() const noexcept { return uint64_t{rows}*width; }
+    [[nodiscard]] constexpr uint64_t scales_bytes() const noexcept { return uint64_t{rows}*(width/32)*4; }
+    [[nodiscard]] constexpr uint64_t fp16_bytes() const noexcept { return 2*i8_bytes(); }
+    [[nodiscard]] constexpr uint64_t gu_bytes() const noexcept { return 4*i8_bytes(); }
+    [[nodiscard]] constexpr uint64_t compact_bytes() const noexcept {
+        return std::max(i8_bytes()+scales_bytes(), fp16_bytes());
+    }
+    [[nodiscard]] constexpr uint64_t total_bytes(bool compact, bool generic_gu) const noexcept {
+        return (compact ? compact_bytes() : i8_bytes()+scales_bytes()+fp16_bytes()) +
+               ((!compact || generic_gu) ? 2*gu_bytes() : 0);
+    }
+};
 struct HeteroExecutionShape {
     uint32_t hidden{}, layers{}, cuda_batch{};
+    bool compact_scratch{false}, generic_gu{true};
 
     [[nodiscard]] constexpr bool valid() const noexcept {
         return hidden && hidden % 256 == 0 && layers && layers <= 64 &&
@@ -35,8 +52,9 @@ struct HeteroExecutionShape {
         // Two input/output slots each hold i8+f32 scales, fp16 input,
         // FP32 and FP16 output; intermediate has i8+scales, fp16 and g/u FP32.
         if (!valid()) return 0;
-        const uint64_t h = hidden, i = i_nv;
-        return uint64_t{cuda_batch} * (2*(h + h/8 + 2*h + 4*h + 2*h) + i+i/8+2*i+8*i);
+        const uint64_t h = hidden;
+        return uint64_t{cuda_batch} * 2*(h + h/8 + 2*h + 4*h + 2*h) +
+               CudaFfnIntermediateLayout{cuda_batch,i_nv}.total_bytes(compact_scratch,generic_gu);
     }
     [[nodiscard]] constexpr uint64_t cuda_reserve(uint32_t i_nv) const noexcept {
         // Preserve measured legacy reserve unless concrete allocations exceed it.

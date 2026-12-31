@@ -10,10 +10,12 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <limits>
 
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <dirent.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <thread>
@@ -337,6 +339,110 @@ void test_protocol_errors() {
     }
 }
 
+// A malformed peer must not wrap position + count, and prompt payloads
+// can be much larger than the speculative row limit. Check all token IDs.
+void test_token_frame_bounds_and_contents() {
+    struct ExactBackend : StubBackend {
+        std::vector<int32_t> expected;
+        bool prefill(const int32_t* ids, int64_t n, int64_t, bool, std::string&) override {
+            return n == (int64_t)expected.size() &&
+                   std::equal(expected.begin(), expected.end(), ids);
+        }
+        bool prefill_start(const int32_t* ids, int64_t n, int64_t pos, int, std::string& e) override {
+            return prefill(ids, n, pos, false, e);
+        }
+    } backend;
+    Pair s;
+    SharedRegion region;
+    CHECK(make_region(region));
+    auto id = test_identity();
+    id.max_context = 65536;
+    backend.expected.resize(32768);
+    for (size_t i = 0; i < backend.expected.size(); ++i)
+        backend.expected[i] = static_cast<int32_t>(i * 147u ^ 0x8f432108u);
+    int rc = -1;
+    std::string serr, err;
+    std::thread worker([&] { rc = serve_front(s.worker, backend, serr); });
+    RemoteFrontStage front(s.host, 5000);
+    CHECK(front.hello(id, region, err));
+    const int32_t t = 123;
+    const auto bad = std::numeric_limits<int64_t>::max();
+    CHECK(!front.run(1, &t, bad, err));
+    // Clear any incorrect legacy window so the next check can run even before the fix.
+    CHECK(front.session(SessionOp::Reset, 0, 0, err));
+    CHECK(!front.pl_run(0, 1, &t, bad, err));
+    CHECK(front.session(SessionOp::Reset, 0, 0, err));
+    CHECK(!front.prefill(&t, 1, bad, true, err));
+    CHECK(!front.prefill_start(&t, 1, bad, 0, err));
+    CHECK(front.session(SessionOp::Reset, 0, 0, err));
+    const int64_t wrap_n = (INT64_C(1) << 62) + 1;
+    CHECK(!front.prefill(&t, wrap_n, 0, true, err));
+    CHECK(!front.prefill_start(&t, wrap_n, 0, 0, err));
+    for (auto op : {Op::Run, Op::PlRun, Op::Prefill, Op::PfStart}) {
+        Frame malformed;
+        malformed.op = op;
+        malformed.seq = 999;
+        malformed.a = 1;
+        malformed.payload = {1, 2, 3}; // not a whole token
+        CHECK(send_frame(s.host, malformed, -1, 1000, err));
+        Frame reply;
+        CHECK(recv_frame(s.host, reply, nullptr, 1000, err) == Recv::Ok);
+        CHECK(reply.op == Op::Reply && reply.a == 1);
+    }
+    CHECK(front.prefill(backend.expected.data(), backend.expected.size(), 0, true, err));
+    CHECK(front.prefill_start(backend.expected.data(), backend.expected.size(), 32768, 0, err));
+    CHECK(front.prefill_wait(0, err));
+    CHECK(front.run(1, &t, 65535, err));
+    CHECK(front.commit(1, err));
+    CHECK(front.shutdown(err));
+    worker.join();
+    CHECK(rc == 0);
+}
+
+// Linux may fit two SCM_RIGHTS descriptors into CMSG_SPACE(sizeof(int))
+// (padding). Reject the whole ambiguous frame, and close every received fd.
+int count_open_fds() {
+    DIR* d = ::opendir("/proc/self/fd");
+    if (!d) return -1;
+    int n = 0;
+    while (::readdir(d)) ++n;
+    ::closedir(d);
+    return n;
+}
+
+void test_multiple_received_fds() {
+    Pair payload, s;
+    Frame f;
+    f.op = Op::Commit;
+    f.seq = 123;
+    std::string err;
+    CHECK(send_frame(payload.host, f, -1, 1000, err));
+    uint8_t bytes[48];
+    CHECK(::recv(payload.worker, bytes, sizeof bytes, MSG_WAITALL) == (ssize_t)sizeof bytes);
+    SharedRegion region;
+    CHECK(make_region(region));
+    const int descriptors[2] = {region.descriptor(), region.descriptor()};
+    alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof descriptors)]{};
+    iovec iov{bytes, sizeof bytes};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctl;
+    msg.msg_controllen = sizeof ctl;
+    cmsghdr* c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof descriptors);
+    std::memcpy(CMSG_DATA(c), descriptors, sizeof descriptors);
+    const int before = count_open_fds();
+    CHECK(::sendmsg(s.host, &msg, MSG_NOSIGNAL) == (ssize_t)sizeof bytes);
+    int fd = -1;
+    CHECK(recv_frame(s.worker, f, &fd, 1000, err) == Recv::Error);
+    CHECK(fd == -1);
+    if (fd >= 0) ::close(fd);
+    CHECK(count_open_fds() == before);
+}
+
 void test_worker_lost_and_timeout() {
     {   // the worker goes away between two calls
         Pair s;
@@ -604,6 +710,76 @@ void test_token_key() {
     CHECK(token_key(a32, 4) != token_key(b32, 4));
     CHECK(token_key(a32, 3) != token_key(a32, 4));
     CHECK(token_key(a32, 0) > 0);
+    auto wire_reference = [](const int64_t* ids, int64_t n) {
+        uint64_t h = UINT64_C(1469598103934665603);
+        auto mix = [&](uint32_t v) {
+            for (unsigned shift = 0; shift < 32; shift += 8) {
+                h ^= (v >> shift) & 255u;
+                h *= UINT64_C(1099511628211);
+            }
+        };
+        for (int64_t i = 0; i < n; ++i) mix(uint32_t(ids[i]));
+        mix(uint32_t(n));
+        mix(uint32_t(uint64_t(n) >> 32));
+        h &= UINT64_C(0x7fffffffffffffff);
+        return int64_t(h ? h : 1);
+    };
+    std::vector<int64_t> mixed(4097);
+    for (size_t i = 0; i < mixed.size(); ++i) mixed[i] = int64_t(i) * INT64_C(-7781477);
+    for (int64_t n : {0, 1, 1023, 1024, 1025, 4096, 4097})
+        CHECK(token_key(mixed.data(), n) == wire_reference(mixed.data(), n));
+}
+
+// Exercise lazy prefix keys across a large context, branch rollback, replacement
+// history, steering and non-monotonic LRU lookups. Independent token_key is the
+// existing stateless wire oracle.
+void test_long_session_prefix_keys() {
+    FrontSessionBook<int64_t, int> book(64, 1);
+    std::vector<int32_t> ids(32771);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = int32_t(i * 919u ^ 0x8765ab00u);
+    std::vector<ImageKey> images{{5, 11}, {1027, 42}, {32000, 77}};
+    book.set_request_images(images);
+    std::string err;
+    CHECK(book.on_prefill(ids.data(), ids.size(), 0, err));
+    auto check = [&]() {
+        const int64_t n = book.history().size();
+        const auto key = state_key(book.history().data(), n, book.steer(), book.images_held());
+        CHECK(book.check(key, n, "snapshot", err));
+        CHECK(!book.check(key ^ 1, n, "snapshot", err));
+    };
+    check();
+    for (int64_t n : {32771, 1024, 8193, 31, 16384, 1025, 10000, 30000}) {
+        auto key = state_key(ids.data(), n, true, images);
+        book.put_part(key, n, int64_t(key));
+    }
+    CHECK(book.parts_on(32771, [](int64_t v) { return v; }).size() == 8);
+    CHECK(book.parts_on(1024, [](int64_t v) { return v; }).size() == 2);
+    book.set_steer(false);
+    check();
+    CHECK(book.parts_on(32771, [](int64_t v) { return v; }).empty());
+    book.set_steer(true);
+    ids.resize(1023);
+    book.set_history(ids, images); // restores only the first image
+    check();
+    const int32_t proposal[4] = {1, 3, 5, 7};
+    CHECK(book.on_pl_run(0, proposal, 4, 1023, err));
+    CHECK(book.on_pl_commit(0, 4, err)); // crosses the cached prefix boundary
+    check();
+    CHECK(book.on_pl_undo(0, err));
+    check();
+    CHECK(book.on_pl_commit(0, 2, err));
+    check();
+    auto replacement = book.history();
+    replacement[0] ^= 7;
+    replacement.back() ^= 17;
+    book.set_history(replacement, images);
+    check();
+    CHECK(book.parts_on(1025, [](int64_t v) { return v; }).empty());
+    book.on_reset();
+    check();
+    book.set_request_images({});
+    CHECK(book.on_prefill(proposal, 4, 0, err));
+    check();
 }
 
 // The session operations the host sends for vanilla's checkpoints and conversation cache (Snapshot, Restore, Park,
@@ -837,13 +1013,13 @@ void test_images_link() {
     std::string err;
     const LinkIdentity id = test_identity();
     CHECK(front.hello(id, region, err));
-    // 2,000 rows of 2,560 floats: about 20 MB, two pieces
-    FrontImages big = picture(3000, 10, 2000, 0x1234, id.n_embd, 0.25f);
+    // 3,400 rows of 2,560 floats: about 35 MB, three pieces (crossing + full + tail)
+    FrontImages big = picture(4000, 10, 3400, 0x1234, id.n_embd, 0.25f);
     const FrontImages sent = big;
-    CHECK(encode_images(sent).size() > kLinkMaxPayload);
+    CHECK(encode_images(sent).size() > 2 * kLinkMaxPayload);
     CHECK(front.images(big, err));
-    CHECK(backend.last_images.n == 3000 && backend.last_images.images.size() == 1);
-    CHECK(backend.last_images.images[0].start == 10 && backend.last_images.images[0].rows == 2000 &&
+    CHECK(backend.last_images.n == 4000 && backend.last_images.images.size() == 1);
+    CHECK(backend.last_images.images[0].start == 10 && backend.last_images.images[0].rows == 3400 &&
           backend.last_images.images[0].hash == 0x1234);
     CHECK(backend.last_images.mrope == sent.mrope);
     CHECK(backend.last_images.rows == sent.rows);
@@ -1108,6 +1284,7 @@ void test_prefill_ahead() {
 int main(int argc, char** argv) {
     test_front_placement();
     test_token_key();
+    test_long_session_prefix_keys();
     test_pipelined_link();
     test_prefill_ahead();
     test_window_runner();
@@ -1126,6 +1303,8 @@ int main(int argc, char** argv) {
     test_fingerprint();
     test_identity_refused();
     test_protocol_errors();
+    test_token_frame_bounds_and_contents();
+    test_multiple_received_fds();
     test_worker_lost_and_timeout();
     test_send_deadline_when_worker_stops_reading();
     test_send_coalesced_frame_partial_writes();

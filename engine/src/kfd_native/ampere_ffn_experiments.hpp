@@ -12,6 +12,16 @@ namespace strata::kfd::cuda_ffn {
            ffn_quant::format(up).family == ffn_quant::Family::q45 &&
            (gate == kGgmlQ5K || up == kGgmlQ5K);
 }
+// The same admission is used by dispatch, startup allocation and preflight.
+// M=1 is the least capable row shape; if it fuses, all supported M fuse.
+[[nodiscard]] constexpr bool ampere_needs_generic_gu(bool mixed_m1, int rows,
+                                                       uint32_t gate, uint32_t up) noexcept {
+    const auto g = ffn_quant::format(gate), u = ffn_quant::format(up);
+    return !((g.uses_i8() && u.uses_i8()) ||
+             (g.family == ffn_quant::Family::q45 && u.family == ffn_quant::Family::q45 &&
+              (rows > 1 || (gate == kGgmlQ4K && up == kGgmlQ4K) ||
+               ampere_fuse_mixed_m1(mixed_m1,rows,gate,up))));
+}
 #if defined(__CUDACC__)
 #define STRATA_AMPERE_HD __host__ __device__
 #else

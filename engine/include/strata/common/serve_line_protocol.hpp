@@ -179,20 +179,27 @@ inline bool copy_short_cstr(std::string_view v, char (&buf)[128]) noexcept {
 
 // Percent-decode protocol strings (%20 -> space, %25 -> '%', any %XX -> byte).
 inline std::string pct_decode(std::string_view s) {
+  auto pct=s.find('%');
+  if(pct==std::string_view::npos) return std::string(s);
   std::string out;
   out.reserve(s.size());
-  for (size_t i = 0U; i < s.size(); ++i) {
-    if (s[i] == '%' && i + 2U < s.size()) {
-      const int hi = detail::hex_digit(s[i + 1U]);
-      const int lo = detail::hex_digit(s[i + 2U]);
-      if (hi >= 0 && lo >= 0) {
-        out.push_back(static_cast<char>((hi << 4) | lo));
-        i += 2U;
+  size_t start=0;
+  while(pct!=std::string_view::npos) {
+    if(pct>start) out.append(s.data()+start,pct-start);
+    if(s.size()-pct>=3) {
+      const int hi=detail::hex_digit(s[pct+1]), lo=detail::hex_digit(s[pct+2]);
+      if(hi>=0 && lo>=0) {
+        out.push_back(static_cast<char>((hi<<4)|lo));
+        start=pct+3;
+        pct=s.find('%',start);
         continue;
       }
     }
-    out.push_back(s[i]);
+    out.push_back('%');
+    start=pct+1;
+    pct=s.find('%',start);
   }
+  if(start<s.size()) out.append(s.data()+start,s.size()-start);
   return out;
 }
 

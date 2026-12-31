@@ -1,0 +1,83 @@
+"""A short search never weakens a qualification report."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from tools import kfd_unified_bench as kfd
+from tools import kfd_quick_search as search
+
+
+class QuickSearch(unittest.TestCase):
+    def test_screen_keeps_extreme_lengths_and_all_needles(self):
+        fixed=[dict(id=str(i),prompt="x"*n,max_tokens=129) for i,n in enumerate([10,50,3,12])]
+        chat=[dict(id=str(i+4),prompt="y"*n,max_tokens=96) for i,n in enumerate([8,1,9,40,20,7])]
+        suites=dict(fixed=fixed,chat=chat,needle=[dict(id=str(i)) for i in range(10,13)],wrap=[])
+        out=search.screen_cases(suites)
+        self.assertEqual([r["id"] for r in out["fixed"]],["1","2"])
+        self.assertEqual([r["id"] for r in out["chat"]],["5","7"])
+        self.assertEqual(out["needle"],suites["needle"])
+        self.assertEqual(len(suites["fixed"]),4)
+        self.assertEqual(len(out["chat"]),2)
+
+    def test_only_explicit_split_candidates_and_no_identical_trials(self):
+        self.assertEqual(search.splits("auto,22,off"),["auto","22","off"])
+        for bad in ("", "off,off", "0", "-1", "02", "auto,2,2","--gpu2"):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                search.splits(bad)
+
+    def test_pareto_keeps_prefill_decode_tradeoffs_and_no_fake_winner(self):
+        result=search.pareto([("A",[2,1,2,1]),("B",[1,2,1,2]),("C",[0.9,0.9,0.9,0.9]),
+                              ("D",[2,1,2,1])])
+        self.assertEqual(result,["A","B","D"])
+
+    def test_search_uses_one_load_per_arm_and_reverses_order(self):
+        def compare(a,b):
+            ratio=b["speed"]/a["speed"]
+            return {"comparable": True, "rates": {s:{k:{"candidate_over_baseline":ratio}
+                    for k in ("prefill","decode")} for s in ("fixed","chat")}}
+        def launch(cmd, timeout):
+            log.append(cmd)
+            path=Path(cmd[cmd.index("--output")+1])
+            gpu2=cmd[cmd.index("--gpu2")+1]
+            split=22 if gpu2!="off" else 0
+            row=dict(scope="short-placement-screen", speed=2 if split else 1,gpu2=gpu2,
+                     ffn_split_nv=split, gpu2_plans={"batch":"cuda 22/78 FP16"})
+            path.write_text(json.dumps(row))
+            return 0
+        with tempfile.TemporaryDirectory() as d:
+            log=[]
+            out=Path(d)/"run"
+            self.assertEqual(search.run_search(["bench"],out,["off","22"],2,10,compare,launch),0)
+            doc=json.loads((out/"summary.json").read_text())
+            self.assertEqual([r["split"] for r in doc["trials"]],["off","22","22","off"])
+            self.assertEqual(doc["pareto"],["22"])
+            self.assertEqual(doc["ratios"]["22"]["minima"],[2,2,2,2])
+            self.assertFalse(doc["release_gate_eligible"])
+            self.assertEqual(len(log),4)
+
+    def test_nonzero_arm_stops_search_and_preserves_receipt(self):
+        with tempfile.TemporaryDirectory() as d:
+            out=Path(d)/"run"
+            log=[]
+            def fail(cmd, timeout):
+                log.append(cmd)
+                return 1
+            self.assertEqual(search.run_search(["bench"],out,["off","auto","22"],2,10,None,fail),1)
+            self.assertEqual(len(log),1)
+            doc=json.loads((out/"summary.json").read_text())
+            self.assertFalse(doc["complete"])
+            self.assertEqual(doc["trials"][0]["split"],"off")
+
+    def test_incomplete_or_nonfinite_report_never_ranked(self):
+        baseline={"id":"baseline"}
+        yes={"comparable":True,"rates":{s:{k:{"candidate_over_baseline":2} for k in ("prefill","decode")} for s in ("fixed","chat")}}
+        for report in ({"comparable":False,"rates":None}, {"comparable":True,"rates":{}},
+                       {"comparable":True,"rates":{s:{k:{"candidate_over_baseline":float("nan")} for k in ("prefill","decode")} for s in ("fixed","chat")}}):
+            with patch.object(kfd,"matched_placement_screen",return_value=report):
+                self.assertIsNone(search.vector(baseline,baseline,kfd.matched_placement_screen))
+        self.assertEqual(search.vector(baseline,baseline,lambda a,b:yes),[2,2,2,2])
+
+
+if __name__ == "__main__":
+    unittest.main()

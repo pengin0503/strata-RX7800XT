@@ -357,6 +357,20 @@ class BenchmarkCommandTest(unittest.TestCase):
                 rc = exc.code
         return rc, stdout.getvalue(), stderr.getvalue()
 
+    def test_short_screen_retains_needle_and_does_not_match_full_baseline(self):
+        quick = self.root/"short.json"
+        rc, _, error = self.run_benchmark(quick, "--screen")
+        self.assertEqual(rc, 0, error)
+        data = json.loads(quick.read_text())
+        self.assertEqual(data["scope"], "short-placement-screen")
+        self.assertFalse(data["release_gate_eligible"])
+        self.assertEqual(tuple(len(data[s]) for s in ("fixed","chat","needle")), (2,2,3))
+        full = self.make_baseline()
+        with patch.object(bench,"fingerprint",side_effect=AssertionError("must reject workload before reading weights")):
+            rc, _, error = self.run_benchmark(self.root/"bad.json", "--screen", "--baseline-json", str(full))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("workload differs", error)
+
     def make_baseline(self):
         base = self.root / "base.json"
         self.assertEqual(self.run_benchmark(base)[0], 0)

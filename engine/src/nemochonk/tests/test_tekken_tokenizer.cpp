@@ -25,6 +25,31 @@ int g_failures = 0;
     }                                                                                    \
   } while (0)
 
+void test_fast_bpe_boundary_cases() {
+  TekkenTokenizer tok;
+  std::string err;
+  const auto json=R"({"config":{"default_vocab_size":4096,"default_num_special_tokens":1000},"special_tokens":[{"rank":70,"token_str":"@a"},{"rank":71,"token_str":"@ab"}],"vocab":[{"rank":270,"token_bytes":"YWE="},{"rank":260,"token_bytes":"YWE="},{"rank":258,"token_bytes":"YWI="},{"rank":259,"token_bytes":"YmE="},{"rank":262,"token_bytes":"YWFi"},{"rank":263,"token_bytes":"YWFh"},{"rank":264,"token_bytes":"YWJh"},{"rank":267,"token_bytes":"AAE="}]})";
+  CHECK(tok.load_from_json(json,&err));
+  const std::vector<uint32_t> a={1260};  // min rank of identical byte spelling
+  CHECK(tok.encode("aa")==a);
+  const std::vector<uint32_t> special={71};
+  CHECK(tok.encode("@ab")==special);
+  CHECK(tok.encode("@ab",false,false,false).size()==2); // '@' + merged 'ab'
+  const std::vector<uint32_t> aba={1264}; // 'ab'(258) and 'a' -> 'aba'(264)
+  CHECK(tok.encode("aba")==aba);
+  const std::vector<uint32_t> nul={1267};
+  CHECK(tok.encode(std::string_view("\0\1",2))==nul);
+  const std::string unmergeable(8192,'x');
+  auto ids=tok.encode(unmergeable);
+  CHECK(ids.size()==unmergeable.size() && tok.decode(ids)==unmergeable);
+  auto copy=tok;
+  tok.init_synthetic(); // resets all auxiliary tables and matcher
+  CHECK(tok.encode("aa").size()==2);
+  CHECK(copy.encode("aa")==a);
+  tok=std::move(copy);
+  CHECK(tok.encode("aa")==a);
+}
+
 void test_synthetic_init_and_special_tokens() {
   TekkenTokenizer tok;
   CHECK(tok.is_initialized());
@@ -286,7 +311,7 @@ void test_v15_chat_template_formatting() {
     CHECK(prompt.find("[TOOL_CALLS]") != std::string::npos);
     CHECK(prompt.find("[TOOL_RESULTS]") != std::string::npos);
     CHECK(prompt.find("[/TOOL_RESULTS]") != std::string::npos);
-    CHECK(prompt.ends_with("[THINK]"));
+    CHECK(prompt.size()>=7 && prompt.compare(prompt.size()-7,7,"[THINK]")==0);
 
     const auto encoded = tok.encode_v15_chat_prompt(conversation, effort, tools_json, true);
     CHECK(!encoded.empty());
@@ -313,6 +338,7 @@ void test_v15_chat_template_formatting() {
 } // namespace
 
 int main() {
+  test_fast_bpe_boundary_cases();
   test_synthetic_init_and_special_tokens();
   TekkenTokenizer synthetic_tok;
   test_roundtrip_utf8_japanese_emoji_and_binary(synthetic_tok);

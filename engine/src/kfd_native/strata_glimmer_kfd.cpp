@@ -13,6 +13,7 @@
 #include "vram_allocator.hpp"
 #include "kfd_sdma_pipeline.hpp"
 #include "kfd_hetero_2gpu.hpp"
+#include "ampere_ffn_experiments.hpp"
 #include "kfd_hetero_codec_kv_estimate.hpp"
 #include "kfd_http_server.hpp"
 #include "kfd_batch.hpp"
@@ -1010,7 +1011,33 @@ int main(int argc, char** argv) {
         k_w12_attn_f16 && k_wmma_iq3s_pf64 && k_wmma_xxs_pf64 && k_wmma_xxs_pair64 &&
         k_wmma_xxs_gu64 && k_wmma_q4k_pf && k_wmma_q5k_pf && k_wmma_q6k_pf && k_pf64_qknorm;
     const auto* k_sr_split = has_attn_hsaco ? reg.find("glimmer_shared_row_attn_split64_f16_kernel") : nullptr;
+    const auto* k_sr_m1 = has_attn_hsaco ? reg.find("glimmer_shared_row_attn_split64_m1_kernel") : nullptr;
+    const char* shared_row_m1_flag=std::getenv("STRATA_KFD_SHARED_ROW_M1");
+    const bool shared_row_m1_requested=shared_row_m1_flag && std::strcmp(shared_row_m1_flag,"1")==0;
+    const bool shared_row_m1_ready=shared_row_m1_requested && k_sr_m1 && k_sr_m1->wave32 &&
+        !k_sr_m1->private_segment_fixed_size && k_sr_m1->group_segment_fixed_size<=32768u &&
+        k_sr_m1->kernarg_size==sizeof(SharedRowAttnSplitArgs);
+    if(shared_row_m1_requested&&!shared_row_m1_ready)
+        std::cerr<<"[WARN] M1 shared-row kernel unavailable, retaining original split kernel\n";
     const auto* k_sr_combine = has_attn_hsaco ? reg.find("glimmer_shared_row_attn_combine_gate_kernel") : nullptr;
+    const auto* k_sr_wave4 = has_attn_hsaco ? reg.find("glimmer_shared_row_attn_combine_gate_wave4_kernel") : nullptr;
+    const char* sr_wave4_flag=std::getenv("STRATA_KFD_SHARED_ROW_WAVE4");
+    const bool sr_wave4_requested=sr_wave4_flag&&std::strcmp(sr_wave4_flag,"1")==0;
+    const bool sr_wave4_ready=sr_wave4_requested && k_sr_wave4 && k_sr_wave4->wave32 &&
+        !k_sr_wave4->private_segment_fixed_size && !k_sr_wave4->group_segment_fixed_size &&
+        k_sr_wave4->kernarg_size==sizeof(SharedRowAttnCombineArgs);
+    if(sr_wave4_requested&&!sr_wave4_ready)
+        std::cerr<<"[WARN] Shared-row wave4 combine unavailable, retaining original combine kernel\n";
+    const char* direct_sr_flag = std::getenv("STRATA_KFD_SHARED_ROW_DIRECT_F16");
+    const bool direct_sr_requested = direct_sr_flag && std::strcmp(direct_sr_flag,"1")==0;
+    const auto* k_sr_packed = has_attn_hsaco ? reg.find("glimmer_shared_row_attn_combine_gate_i8_kernel") : nullptr;
+    const char* sr_packed_flag = std::getenv("STRATA_KFD_SHARED_ROW_PACKED_I8");
+    const bool sr_packed_requested = sr_packed_flag && std::strcmp(sr_packed_flag,"1")==0;
+    const bool sr_packed_ready = sr_packed_requested && k_sr_packed && k_sr_packed->wave32 &&
+        !k_sr_packed->private_segment_fixed_size && !k_sr_packed->group_segment_fixed_size &&
+        k_sr_packed->kernarg_size==sizeof(SharedRowAttnCombineI8Args);
+    if(sr_packed_requested&&!sr_packed_ready)
+        std::cerr<<"[WARN] Packed shared-row combine unavailable, retaining original output route\n";
     const bool has_shared_row_kernels =
         (k_sr_split != nullptr) && (k_sr_combine != nullptr) &&
         (k_sr_split->private_segment_fixed_size == 0u) &&
@@ -1439,6 +1466,9 @@ int main(int argc, char** argv) {
     if (gpu2_cuda) {
         nv_gpu_name = nv_dev.name;
         nv_vram_total_bytes = nv_dev.total_vram_bytes;
+        const bool compact_scratch = cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_COMPACT_SCRATCH"));
+        const bool fuse_mixed_m1 = cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_FUSE_Q45_M1"));
+        bool generic_gu = false;
         uint64_t sum_ffn_bytes = 0;
         uint64_t sum_non_ffn_bytes = tok_embd_buf->size;
         for (uint32_t l = 0; l < L; ++l) {
@@ -1451,7 +1481,7 @@ int main(int argc, char** argv) {
             }
             // Validate the complete model before allocating/uploading any CUDA FFN slices:
             // an unsupported late layer must not spend a full load on earlier layers.
-            auto account_ffn = [&](const char* suffix, int32_t rows, int32_t cols) {
+            auto account_ffn = [&](const char* suffix, int32_t rows, int32_t cols, uint32_t* type = nullptr) {
                 const auto* tv = wmap.find(p + suffix);
                 if (!tv || !hetero::valid_split_weight(tv->dims, tv->byte_size,
                         static_cast<uint32_t>(tv->ggml_type), rows, cols) ||
@@ -1460,17 +1490,21 @@ int main(int argc, char** argv) {
                     return false;
                 }
                 sum_ffn_bytes += tv->byte_size;
+                if (type) *type = static_cast<uint32_t>(tv->ggml_type);
                 return true;
             };
-            if (!account_ffn("ffn_gate.weight", I, H) || !account_ffn("ffn_up.weight", I, H) ||
+            uint32_t gate_type=0, up_type=0;
+            if (!account_ffn("ffn_gate.weight", I, H, &gate_type) ||
+                !account_ffn("ffn_up.weight", I, H, &up_type) ||
                 !account_ffn("ffn_down.weight", H, I)) return 1;
+            generic_gu |= cuda_ffn::ampere_needs_generic_gu(fuse_mixed_m1,1,gate_type,up_type);
         }
         if (const auto* tv = wmap.find("output_norm.weight")) sum_non_ffn_bytes += tv->byte_size;
         // Pillar 2C: 65/35 Vocab-Parallel 202K Q6_K LM-Head split (reclaims 368.2 MiB on RX 7800 XT, KL = 0)
         const char* no_lm_split_env = std::getenv("STRATA_KFD_NO_LM_SPLIT");
         const bool force_no_lm_split = no_lm_split_env && no_lm_split_env[0] == '1';
         const hetero::HeteroExecutionShape exec_shape{
-            static_cast<uint32_t>(H), static_cast<uint32_t>(L), hetero::kCudaFfnBatch};
+            static_cast<uint32_t>(H), static_cast<uint32_t>(L), hetero::kCudaFfnBatch, compact_scratch, generic_gu};
         uint64_t nv_lm_host_bytes = 0;
         uint64_t nv_lm_reserve_bytes = 0ull;
         if (!force_no_lm_split && dump_logits_path.empty() &&
@@ -2752,6 +2786,18 @@ int main(int argc, char** argv) {
 
             if (l + 1 == L && kv_out != nullptr) *kv_out = ib.finalized_prefix();
             // GQA-16 Gated Attention (Shared-Row split64 or PF64 batched or legacy per-row)
+            const bool shared_route = use_shared_row && rows <= 16 && !(cold && is_global);
+            const auto* combine_kernel=sr_wave4_ready?k_sr_wave4:k_sr_combine;
+            const auto o_plan = strata::gfx1101::row_projection(lv.qt_o,
+                strata::gfx1101::WeightLayout::Tile16,H,Q,rows);
+            const auto attn_output = shared_row_output_plan(direct_sr_requested,shared_route,
+                combine_kernel && combine_kernel->wave32 &&
+                combine_kernel->kernarg_size==sizeof(SharedRowAttnCombineArgs) &&
+                o_plan && row_kernels.get(o_plan->slot),
+                d_attn_out->gpu_va,d_xf16->gpu_va);
+            const bool direct_packed = sr_packed_ready && shared_route &&
+                o_plan && o_plan->family==strata::gfx1101::RowFamily::IQ3I8 &&
+                row_kernels.get(o_plan->slot);
             if (cold && is_global) {
                 if (!emit_cold_attention(ib, l, rows)) return 1;
                 ++dispatches;
@@ -2768,20 +2814,31 @@ int main(int argc, char** argv) {
                 sargs.num_splits = ns; sargs.d_pos_ptr = pos_va_top;
                 SharedRowAttnCombineArgs cargs{};
                 cargs.gate = d_gate_va; cargs.part_o = part_o; cargs.part_m = part_m; cargs.part_l = part_l;
-                cargs.out_f32 = d_attn_out->gpu_va; cargs.m = m; cargs.num_splits = ns;
-                if (defer_gate) {
+                cargs.out_f32 = attn_output.out_f32; cargs.out_f16 = attn_output.out_f16;
+                cargs.m = m; cargs.num_splits = ns;
+                const auto* split_kernel=(shared_row_m1_ready && rows==1 && !sargs.is_tree)?k_sr_m1:k_sr_split;
+                if (direct_packed) {
+                    const SharedRowAttnCombineI8Args packed{d_gate_va,part_o,part_m,part_l,
+                        d_xi8->gpu_va,d_xscale->gpu_va,m,ns};
+                    if(!emit_shared_row_attention_with_hook(ib,arena,drv,*split_kernel,*k_sr_packed,
+                        geometry,sargs,packed,[&]() -> bool {
+                            return !defer_gate || emit_row_proj(lv.w_gate,lv.qt_gate,
+                                d_xf16->gpu_va,d_xi8->gpu_va,d_xscale->gpu_va,d_gate_va,Q,H);
+                        },true)) return 1;
+                    dispatches+=2u;
+                } else if (defer_gate) {
                     // Overlap independent gate projection with k_sr_split (does not read d_gate_va)
                     // while preserving exact validated grid dimensions for both split and combine.
                     if (!emit_shared_row_attention_with_hook(
-                            ib, arena, drv, *k_sr_split, *k_sr_combine, geometry, sargs, cargs,
+                            ib, arena, drv, *split_kernel, *combine_kernel, geometry, sargs, cargs,
                             [&]() -> bool {
                                 return emit_row_proj(lv.w_gate, lv.qt_gate,
                                                      d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
                                                      d_gate_va, Q, H);
-                            })) return 1;
+                            },sr_wave4_ready)) return 1;
                     dispatches += 2u;
                 } else {
-                    if (!emit_shared_row_attention(ib, arena, drv, *k_sr_split, *k_sr_combine, geometry, sargs, cargs)) return 1;
+                    if (!emit_shared_row_attention(ib, arena, drv, *split_kernel, *combine_kernel, geometry, sargs, cargs,sr_wave4_ready)) return 1;
                     dispatches += 2u;
                 }
             } else if (rows > 1 && k_pf64_gqa16) {
@@ -2804,13 +2861,15 @@ int main(int argc, char** argv) {
             }
             ib.emit_intra_chain_barrier();
 
-            // AttnOut f32->f16 (+ f16->i8 only if O proj is IQ3_XXS/IQ3_S) -> O proj
-            if (!HsacoRegistry::emit_kernel(
-                ib, arena, drv, *k_f32_to_f16, static_cast<uint32_t>(((m * Q + 1) / 2 + 255) / 256), 1u, 1u, 256u, 1u, 1u,
-                F32ToF16Args{d_attn_out->gpu_va, d_xf16->gpu_va, m * Q})) return 1;
-            ++dispatches;
-            ib.emit_intra_chain_barrier();
-            if (lv.qt_o == 18u || lv.qt_o == 21u) {
+            // F16 (direct from combine or legacy cast) -> optional IQ3 quantize -> O projection.
+            if (!direct_packed && attn_output.separate_conversion) {
+                if (!HsacoRegistry::emit_kernel(
+                    ib, arena, drv, *k_f32_to_f16, static_cast<uint32_t>(((m * Q + 1) / 2 + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                    F32ToF16Args{d_attn_out->gpu_va, d_xf16->gpu_va, m * Q})) return 1;
+                ++dispatches;
+                ib.emit_intra_chain_barrier();
+            }
+            if (!direct_packed && (lv.qt_o == 18u || lv.qt_o == 21u)) {
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_quant_i8, static_cast<uint32_t>(((Q >> 5) + 3) / 4), rows, 1u, 32u, 4u, 1u,
                     QuantizeF16ToI8Args{d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, m, Q})) return 1;

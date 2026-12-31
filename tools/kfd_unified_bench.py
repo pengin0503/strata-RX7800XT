@@ -41,6 +41,7 @@ sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 from artifact_fingerprint import DEFAULT_CACHE, fingerprint
 import kfd_placement_screen as placement
+from kfd_quick_search import screen_cases
 
 try:
     from rx7800xt_glimmer_i8_quality_gate import NEEDLE_CASES  # noqa: E402
@@ -183,10 +184,12 @@ def resolve_vram_cap(
 
 
 def read_drm_bytes(card: str, filename: str) -> int:
+    """Negative means unavailable, distinct from a real zero-byte reading."""
     try:
-        return int((pathlib.Path("/sys/class/drm") / card / "device" / filename).read_text().strip())
+        n = int((pathlib.Path("/sys/class/drm") / card / "device" / filename).read_text().strip())
+        return n if n >= 0 else -1
     except (OSError, ValueError):
-        return 0
+        return -1
 
 
 def read_amd_power_w(card: str) -> float | None:
@@ -308,8 +311,21 @@ def run_with_telemetry(
     card: str,
     poll_s: float = 0.05,
     sample_nv: bool = False,
+    guard: BatchEarlyGuard | None = None,
+    max_vram_mib: float | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     pswp_before = read_pswp()
+    if max_vram_mib is not None:
+        if not placement.zero_swap_used() or set(pswp_before) != set(SWAP_COUNTERS):
+            raise RuntimeError("Cannot screen: swap active or swap counters unavailable")
+        total = read_drm_bytes(card, "mem_info_vram_total")
+        used = read_drm_bytes(card, "mem_info_vram_used")
+        gtt = read_drm_bytes(card, "mem_info_gtt_used")
+        if total <= 0 or not 0 <= used <= total or gtt < 0:
+            raise RuntimeError("Cannot screen: selected card VRAM telemetry unavailable")
+        if used > max_vram_mib * 1024**2:
+            raise RuntimeError("Cannot screen: pre-existing VRAM exceeds cap")
+    abort_reason = []
     peak: dict[str, Any] = {
         "vram_bytes": 0,
         "gtt_bytes": 0,
@@ -362,9 +378,29 @@ def run_with_telemetry(
 
         def sampler() -> None:
             while not stop.is_set():
-                peak["vram_bytes"] = max(peak["vram_bytes"], read_drm_bytes(card, "mem_info_vram_used"))
-                peak["gtt_bytes"] = max(peak["gtt_bytes"], read_drm_bytes(card, "mem_info_gtt_used"))
+                vram = read_drm_bytes(card, "mem_info_vram_used")
+                gtt = read_drm_bytes(card, "mem_info_gtt_used")
+                peak["vram_bytes"] = max(peak["vram_bytes"], vram)
+                peak["gtt_bytes"] = max(peak["gtt_bytes"], gtt)
                 peak["rss_bytes"] = max(peak["rss_bytes"], read_proc_rss_bytes(proc.pid))
+                if max_vram_mib is not None or guard is not None:
+                    try:
+                        if max_vram_mib is not None:
+                            if vram < 0 or gtt < 0:
+                                raise ValueError("VRAM telemetry unavailable during run")
+                            if peak["vram_bytes"] > max_vram_mib * 1024**2:
+                                raise ValueError("VRAM cap exceeded")
+                            if read_pswp() != pswp_before or not placement.zero_swap_used():
+                                raise ValueError("swap activity or unavailable counter")
+                        if guard is not None:
+                            guard.check()
+                    except (OSError, ValueError, TypeError, KeyError) as exc:
+                        abort_reason.append(str(exc))
+                        if proc.poll() is None:
+                            proc.terminate()
+                            if not stop.wait(2) and proc.poll() is None:
+                                proc.kill()
+                        return
                 stop.wait(poll_s)
 
         t = threading.Thread(target=sampler, daemon=True)
@@ -380,9 +416,20 @@ def run_with_telemetry(
 
 
     stderr = stderr_bytes.decode("utf-8", errors="replace")
+    if abort_reason:
+        raise RuntimeError("Early stop: " + abort_reason[0])
     if proc.returncode != 0:
         raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{stderr[-2000:]}")
 
+    if max_vram_mib is not None and (
+            pswp_after != pswp_before or not placement.zero_swap_used()
+            or read_drm_bytes(card, "mem_info_vram_total") <= 0
+            or read_drm_bytes(card, "mem_info_vram_used") < 0
+            or read_drm_bytes(card, "mem_info_gtt_used") < 0
+            or not 0 < peak["vram_bytes"] <= max_vram_mib * 1024**2):
+        raise RuntimeError("Early stop: failed final VRAM/swap receipt")
+    if guard is not None:
+        guard.check(final=True)
     for counter in SWAP_COUNTERS:
         if counter in pswp_before and counter in pswp_after:
             peak[f"{counter}_delta"] = pswp_after[counter] - pswp_before[counter]
@@ -566,6 +613,66 @@ def parse_batch_jsonl_records(
             rec["needle_ok"] = expect_substr_by_id[cid] in text
         records.append(rec)
     return records
+
+
+class BatchEarlyGuard:
+    """Incrementally consume the engine's flushed JSONL before another case completes.
+
+    This is a negative gate, not a success receipt. The final normal parser and
+    report gates still run over the complete output and telemetry.
+    """
+    max_record_bytes = 16 * 1024 * 1024
+
+    def __init__(self, output, cases, needle_answers, baseline_hashes):
+        self.output = output
+        self.cases = cases
+        self.needle_answers = needle_answers
+        self.baseline_hashes = baseline_hashes
+        self.offset = 0
+        self.pending = b""
+        self.seen = 0
+
+    def check(self, final=False):
+        try:
+            with self.output.open("rb") as fd:
+                fd.seek(self.offset)
+                while chunk := fd.read(64 * 1024):
+                    self.offset += len(chunk)
+                    lines = (self.pending + chunk).split(b"\n")
+                    self.pending = lines.pop()
+                    if len(self.pending) > self.max_record_bytes:
+                        raise ValueError("oversized partial batch record")
+                    for line in lines:
+                        if len(line) > self.max_record_bytes:
+                            raise ValueError("oversized batch record")
+                        if not line.strip():
+                            continue
+                        self._record(line)
+        except FileNotFoundError:
+            if final:
+                raise ValueError("batch result is missing")
+            return
+        if final and (self.pending or self.seen != len(self.cases)):
+            raise ValueError("incomplete batch result")
+
+    def _record(self, line):
+        if self.seen >= len(self.cases):
+            raise ValueError("extra batch receipt")
+        case = self.cases[self.seen]
+        record = parse_batch_jsonl_records(
+            line.decode("utf-8"), peak={}, max_vram_mib=math.inf,
+            expect_substr_by_id=self.needle_answers)[0]
+        cid = record["id"]
+        if cid != case["id"]:
+            raise ValueError(f"batch receipt out of order: {cid!r}")
+        if not record["timings_ok"] or record["decode_tok"] + 1 > case["max_tokens"]:
+            raise ValueError(f"invalid timing or token count: {cid}")
+        if record.get("needle_ok") is False or record.get("wrap_ok") is False:
+            raise ValueError(f"failed Needle/wrap: {cid}")
+        if (self.baseline_hashes is not None and
+                compare_digests(self.baseline_hashes.get(cid), record["output_sha256"]) is not True):
+            raise ValueError(f"output hash mismatch: {cid}")
+        self.seen += 1
 
 
 def aggregate_rates(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1323,6 +1430,8 @@ def main() -> int:
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--shortlist", type=int, default=49152)
     ap.add_argument("--card", default="auto", help="DRM card for telemetry (default: detect gfx1101 from KFD)")
+    ap.add_argument("--fail-fast", action="store_true", help="Stop single-load benchmark on failed flushed case or VRAM/swap observation")
+    ap.add_argument("--screen", action="store_true", help="Short placement screen: two fixed and two chat extremes plus all Needle cases; never qualification")
     ap.add_argument("--include-wrap", action="store_true")
     ap.add_argument("--max-vram-mib", type=int, default=15872,
                     help="upper bound in MiB for KFD and peak VRAM, also limited by display and environment")
@@ -1333,6 +1442,10 @@ def main() -> int:
     ap.add_argument("--output", type=pathlib.Path, default=None)
     args = ap.parse_args()
 
+    if args.fail_fast and (args.isolated or args.serve_bench or args.probe_dir):
+        ap.error("--fail-fast applies to a single-load batch, not isolated/serve/probe")
+    if args.screen and (args.fit_batch_kv or args.isolated or args.serve_bench or args.probe_dir):
+        ap.error("--screen requires single-load fixed allocation and no separate quality/serve test")
     if args.require_matched_speed and not args.compare_ab:
         ap.error("--require-matched-speed needs --compare-ab BASE CAND")
     if args.fit_batch_kv and (args.isolated or args.serve_bench or args.kv_2bit):
@@ -1384,28 +1497,6 @@ def main() -> int:
         args.max_vram_mib = resolve_vram_cap(args.card, os.environ, args.max_vram_mib)
     except ValueError as exc:
         ap.error(str(exc))
-    use_sha_cache = not args.no_sha_cache
-    artifacts = {}
-    def record(path):
-        fp = fingerprint(path, cache_path=DEFAULT_CACHE if use_sha_cache else None)
-        artifacts[path] = fp
-        return fp.sha256
-    model_sha = record(args.model)
-    draft_sha = record(args.draft_model)
-    exp_model_sha = resolve_expected_sha256(args.model, args.expected_model_sha256, EXPECTED_TARGET_SHA256, "iq3_s")
-    exp_draft_sha = resolve_expected_sha256(args.draft_model, args.expected_draft_sha256, EXPECTED_DRAFT_SHA256, "int4-q4_k")
-    if exp_model_sha and model_sha != exp_model_sha:
-        raise SystemExit(f"TARGET SHA-256 MISMATCH: {model_sha} != {exp_model_sha}")
-    if exp_draft_sha and draft_sha != exp_draft_sha:
-        raise SystemExit(f"DRAFT SHA-256 MISMATCH: {draft_sha} != {exp_draft_sha}")
-
-    hashes = {
-        "model": model_sha,
-        "draft_model": draft_sha,
-        "binary": record(args.binary),
-        "hsaco": {p.name: record(p) for p in sorted(args.hsaco_dir.glob("*.hsaco"))},
-    }
-
     variant_flags = [] if args.variant == "default" else [f"--{args.variant}"]
     if args.wmma_tail:
         variant_flags.append("--wmma-tail")
@@ -1447,6 +1538,8 @@ def main() -> int:
         "needle": [{"id": nid, "prompt": prm, "chat": True, "max_tokens": 64} for nid, prm, _ in needle_specs],
         "wrap": [{"id": WRAP_ID, "prompt": WRAP_PROMPT, "chat": True, "max_tokens": 32}] if args.include_wrap else [],
     }
+    if args.screen:
+        case_suites = screen_cases(case_suites)
     batch_items = [case for suite in RUN_SUITES for case in case_suites[suite]]
     expected_ids = {case["id"] for case in batch_items}
     if len(expected_ids) != len(batch_items):
@@ -1466,6 +1559,49 @@ def main() -> int:
             ap.error("Regenerate the baseline with this benchmark runner to record the workload fingerprint")
         if not workload_match:
             ap.error("Baseline workload differs. Use matching prompts and --include-wrap settings or regenerate the baseline")
+    baseline_hashes = None
+    if args.fail_fast and baseline is not None:
+        rows = [r for suite in RUN_SUITES for r in baseline.get(suite,[])]
+        baseline_hashes = {r["id"]: r.get("output_sha256") for r in rows}
+        if (len(rows) != len(baseline_hashes) or set(baseline_hashes) != expected_ids
+                or not all(compare_digests(h,h) is True for h in baseline_hashes.values())):
+            ap.error("baseline case identity/output hash missing or inconsistent")
+
+    if args.fail_fast:
+        if not zero_swap_start or set(read_pswp()) != set(SWAP_COUNTERS):
+            ap.error("swap active or counters unavailable")
+        total = read_drm_bytes(args.card,"mem_info_vram_total")
+        used = read_drm_bytes(args.card,"mem_info_vram_used")
+        if (total <= 0 or not 0 <= used <= min(total,args.max_vram_mib * 1024**2)
+                or read_drm_bytes(args.card,"mem_info_gtt_used") < 0):
+            ap.error("selected VRAM telemetry unavailable or already over cap")
+        if not (args.binary.is_file() and os.access(args.binary,os.X_OK)
+                and args.model.is_file() and args.draft_model.is_file()
+                and any(args.hsaco_dir.glob("*.hsaco"))):
+            ap.error("missing executable, model, draft or HSACO input")
+    use_sha_cache = not args.no_sha_cache
+    artifacts = {}
+    def record(path):
+        fp = fingerprint(path, cache_path=DEFAULT_CACHE if use_sha_cache else None)
+        artifacts[path] = fp
+        return fp.sha256
+    model_sha = record(args.model)
+    draft_sha = record(args.draft_model)
+    exp_model_sha = resolve_expected_sha256(args.model, args.expected_model_sha256, EXPECTED_TARGET_SHA256, "iq3_s")
+    exp_draft_sha = resolve_expected_sha256(args.draft_model, args.expected_draft_sha256, EXPECTED_DRAFT_SHA256, "int4-q4_k")
+    if exp_model_sha and model_sha != exp_model_sha:
+        raise SystemExit(f"TARGET SHA-256 MISMATCH: {model_sha} != {exp_model_sha}")
+    if exp_draft_sha and draft_sha != exp_draft_sha:
+        raise SystemExit(f"DRAFT SHA-256 MISMATCH: {draft_sha} != {exp_draft_sha}")
+
+    hashes = {
+        "model": model_sha,
+        "draft_model": draft_sha,
+        "binary": record(args.binary),
+        "hsaco": {p.name: record(p) for p in sorted(args.hsaco_dir.glob("*.hsaco"))},
+    }
+
+    if baseline is not None:
         model_matches = compare_model_hashes(baseline.get("hashes") or {}, hashes)
         for key, match in model_matches.items():
             if match is None:
@@ -1495,7 +1631,9 @@ def main() -> int:
                 *(["--fit-batch-kv"] if args.fit_batch_kv else []),
                 *variant_flags,
             ]
-            stdout, _, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv)
+            early = ({"guard": BatchEarlyGuard(out_jsonl,batch_items,expect_by_id,baseline_hashes),
+                      "max_vram_mib":args.max_vram_mib} if args.fail_fast else {})
+            stdout, _, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv, **early)
             load_repack_ib_s["batch"] = parse_load_repack_ib_s(stdout)
             if sample_nv:
                 gpu2_plans["batch"] = parse_gpu2_plan(stdout)
@@ -1632,6 +1770,8 @@ def main() -> int:
         baseline_mismatches=baseline_mismatches, max_vram_mib=args.max_vram_mib,
         serve_bench=serve_bench_res, workload_sha256=workload_sha256,
     )
+    report["scope"] = "short-placement-screen" if args.screen else "standard-benchmark"
+    report["release_gate_eligible"] = False  # qualification is separate
     report["zero_swap_at_bounds"] = zero_swap_start and placement.zero_swap_used()
     report["placement_context"] = host_context
     report["artifact_set_stable"] = (all(fp.still_current(path) for path, fp in artifacts.items())

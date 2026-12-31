@@ -744,6 +744,48 @@ void test_sampling_http_line_protocol() {
                std::bit_cast<uint32_t>(lg_sort[static_cast<size_t>(i)]));
     }
 
+    // Long history with sparse invalid prefix: histogram vs exact hash
+    // reference (effective counts identical across seq/extra and cfg.from).
+    std::vector<int> hist_seq(1, 123456);
+    hist_seq.insert(hist_seq.end(), 4096, -3);
+    hist_seq.insert(hist_seq.end(), seq_small.begin(), seq_small.begin()+100);
+    auto hist_cfg=pcfg; hist_cfg.last_n=-1; hist_cfg.from=1;
+    auto lg_hist=base_lg;
+    apply_penalty_window(lg_hist.data(), kVocab, hist_cfg, hist_seq.data(),
+        static_cast<int>(hist_seq.size()), seq_small.data()+100, 100, scratch);
+    assert(std::memcmp(lg_hist.data(), lg_hash.data(), kVocab*sizeof(float))==0);
+
+    // A cached committed-text scan must still take precedence over a newer
+    // token status while the pending word grows. Reset invalidates the cache.
+    LoopDetectorConfig lc{};
+    lc.min_consecutive_repeats_unigram=3;
+    RepetitionLoopDetector detector(lc);
+    assert(detector.observe_text("foo foo foo ").text_template_loop);
+    detector.observe_token(9); detector.observe_token(9);
+    auto ts=detector.observe_token(9);
+    assert(ts.token_ngram_loop && ts.reason.find("Consecutive token")!=std::string::npos);
+    ts=detector.observe_text("pending");
+    assert(ts.token_ngram_loop && ts.text_template_loop && ts.repeat_count==3 &&
+           ts.reason.find("Normalized text template")!=std::string::npos);
+    detector.reset();
+    assert(!detector.observe_text("word").loop_detected);
+
+    // Greedy non-overlapping matching across separated occurrences, not
+    // just testing a hash; the last suffix is counted exactly once.
+    lc.min_ngram_len=3; lc.max_ngram_len=3;
+    lc.min_window_occurrences=3;
+    lc.min_consecutive_repeats_short=0;
+    RepetitionLoopDetector separated(lc);
+    const uint32_t pieces[]={1,2,3,99,1,2,3,98,1,2,3};
+    for (size_t i=0;i<std::size(pieces);++i) {
+      ts=separated.observe_token(pieces[i]);
+      assert(ts.loop_detected==(i+1==std::size(pieces)));
+    }
+    assert(ts.detected_period==3 && ts.repeat_count==3);
+    separated.reset();
+    for(int i=0;i<8;++i) assert(!separated.observe_token(5).loop_detected);
+    assert(separated.observe_token(5).repeat_count==3);
+
     // Xoshiro256PlusPlus determinism & ranges
     Xoshiro256PlusPlus rng1(12345ULL), rng2(12345ULL);
     for (int i = 0; i < 64; ++i) {
@@ -763,6 +805,12 @@ void test_sampling_http_line_protocol() {
     const float all_nan[] = {std::numeric_limits<float>::quiet_NaN()};
     assert(argmax_logits(all_nan, 1u, &has_valid) == 0u && !has_valid);
 
+    const float zeros[]={-0.0f,0.0f,-1.0f};
+    assert(argmax_logits(zeros,3,&has_valid)==0 && has_valid);
+    const float infs[]={1.0f,std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(),std::numeric_limits<float>::infinity()};
+    assert(argmax_logits(infs,4,&has_valid)==2 && has_valid);
+
     // http_json_core
     assert(ascii_lower("Content-Type") == "content-type");
     assert(trim_ows(" \t hello \t ") == "hello");
@@ -780,6 +828,18 @@ void test_sampling_http_line_protocol() {
 
     assert(json_escape("a\"b\\c\n\t\x01") == "a\\\"b\\\\c\\n\\t\\u0001");
     assert(json_string("hi") == "\"hi\"");
+    // Shared codecs: spans must preserve raw bytes and exact escape rules,
+    // including malformed percent sequences, CRLF joining and NUL.
+    const std::string weird("plain\0end",9);
+    assert(json_string(weird)=="\"plain\\u0000end\"");
+    assert(json_escape("abc\xe2\x80\xa8" "def\xe2\x80\xa9")=="abc\\u2028def\\u2029");
+    assert(format_sse_data_frame("a\r\nb\rc\nd")=="data: a\ndata: b\ndata: c\ndata: d\n\n");
+    const std::string pct_expect("x\0%Z%2%yz",9);
+    assert(pct_decode("x%00%Z%2%yz")==pct_expect);
+    assert(parse_i64_strict("-0",INT64_MIN,INT64_MAX,i64) && i64==0);
+    assert(!parse_u64_strict("-0",0,UINT64_MAX,u64));
+    assert(parse_f64_strict("-1e-9999",-1e300,1e300,f64) && f64==0.0 && std::signbit(f64));
+    assert(parse_f64_strict("0."+std::string(160,'0')+"1",0.0,1.0,f64) && f64>0.0);
     assert(has_valid_header_token("X-Custom-Header"));
     assert(!has_valid_header_token("Bad:Header"));
     assert(has_disallowed_control_chars(std::string_view("a\r\nb", 4u)));

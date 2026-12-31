@@ -86,6 +86,37 @@ inline void apply_penalty_window(float* lg,
   const int64_t total_window = total_n - lo;
   if (total_window <= 0) return;
 
+  auto apply_count = [&](int tok, int64_t count) {
+    float& x = lg[static_cast<size_t>(tok)];
+    if (use_repeat && std::isfinite(x)) {
+      const float scaled = (x > 0.0f) ? (x / cfg.repeat) : (x * cfg.repeat);
+      if (std::isfinite(scaled)) x = scaled;
+      else x = (x > 0.0f) ? std::numeric_limits<float>::max()
+                        : std::numeric_limits<float>::lowest();
+    }
+    const float sub = pen_freq * static_cast<float>(count) + pen_present;
+    if (std::isfinite(x) && std::isfinite(sub)) x -= sub;
+  };
+
+  // For full/long-context penalties use a dense histogram when no more
+  // scratch is required than the old sort (vocab <= active window).
+  // The integer histogram is safe through INT_MAX visits; larger windows
+  // retain the old size_t run-length path. Each logit is updated once,
+  // exactly as in the sorted run implementation.
+  if (total_window >= 2048 && total_window >= vocab && vocab <= (1 << 20) &&
+      total_window <= std::numeric_limits<int>::max()) {
+    scratch.assign(static_cast<size_t>(vocab), 0);
+    auto count_tok = [&](int tok) {
+      if (tok >= 0 && tok < vocab) ++scratch[static_cast<size_t>(tok)];
+    };
+    for (int64_t i = lo; i < seq_n; ++i) count_tok(seq_data[static_cast<size_t>(i)]);
+    const int64_t extra_lo = std::max<int64_t>(lo, seq_n) - seq_n;
+    for (int64_t i = extra_lo; i < extra_n; ++i) count_tok(extra_data[static_cast<size_t>(i)]);
+    for (int tok = 0; tok < vocab; ++tok)
+      if (scratch[static_cast<size_t>(tok)] != 0) apply_count(tok, scratch[static_cast<size_t>(tok)]);
+    return;
+  }
+
   constexpr int kSmallWindowMax = 256;
   if (total_window <= kSmallWindowMax) {
     constexpr uint32_t kCap = 512U;
@@ -118,20 +149,7 @@ inline void apply_penalty_window(float* lg,
 
     for (int u = 0; u < n_used; ++u) {
       const uint16_t slot = used_slots[u];
-      float& x = lg[static_cast<size_t>(keys[slot])];
-      if (use_repeat && std::isfinite(x)) {
-        const float scaled = (x > 0.0f) ? (x / cfg.repeat) : (x * cfg.repeat);
-        if (std::isfinite(scaled)) {
-          x = scaled;
-        } else {
-          x = (x > 0.0f) ? std::numeric_limits<float>::max()
-                         : std::numeric_limits<float>::lowest();
-        }
-      }
-      const float sub = pen_freq * static_cast<float>(counts[slot]) + pen_present;
-      if (std::isfinite(x) && std::isfinite(sub)) {
-        x -= sub;
-      }
+      apply_count(keys[slot], counts[slot]);
     }
     return;
   }
@@ -150,20 +168,7 @@ inline void apply_penalty_window(float* lg,
   for (size_t a = 0U; a < scratch.size();) {
     size_t b = a;
     while (b < scratch.size() && scratch[b] == scratch[a]) ++b;
-    float& x = lg[static_cast<size_t>(scratch[a])];
-    if (use_repeat && std::isfinite(x)) {
-      const float scaled = (x > 0.0f) ? (x / cfg.repeat) : (x * cfg.repeat);
-      if (std::isfinite(scaled)) {
-        x = scaled;
-      } else {
-        x = (x > 0.0f) ? std::numeric_limits<float>::max()
-                       : std::numeric_limits<float>::lowest();
-      }
-    }
-    const float sub = pen_freq * static_cast<float>(b - a) + pen_present;
-    if (std::isfinite(x) && std::isfinite(sub)) {
-      x -= sub;
-    }
+    apply_count(scratch[a], static_cast<int64_t>(b - a));
     a = b;
   }
 }
@@ -236,28 +241,25 @@ inline uint32_t argmax_logits(const float* logits, size_t n, bool* out_has_valid
     return 0U;
   }
 
-  bool found = false;
   uint32_t best_idx = 0U;
   float best_val = -std::numeric_limits<float>::infinity();
-
+  const float positive_inf = std::numeric_limits<float>::infinity();
   const size_t limit = std::min<size_t>(n, static_cast<size_t>(std::numeric_limits<uint32_t>::max()));
+  // IEEE comparisons ignore NaN, and -Inf cannot beat the sentinel. A
+  // finite-ness classification of every vocab entry is therefore redundant.
+  // The strict > also preserves the first occurrence of signed-zero ties.
   for (size_t i = 0U; i < limit; ++i) {
     const float v = logits[i];
-    if (std::isnan(v)) continue;
-    if (std::isinf(v) && v > 0.0f) {
-      if (out_has_valid) *out_has_valid = true;
-      return static_cast<uint32_t>(i);
-    }
-    if (!found || v > best_val) {
-      if (std::isfinite(v)) {
-        found = true;
-        best_val = v;
-        best_idx = static_cast<uint32_t>(i);
+    if (std::isgreater(v, best_val)) {
+      best_idx = static_cast<uint32_t>(i);
+      best_val = v;
+      if (v == positive_inf) {
+        if (out_has_valid) *out_has_valid = true;
+        return best_idx;
       }
     }
   }
-
-  if (out_has_valid) *out_has_valid = found;
+  if (out_has_valid) *out_has_valid = best_val != -positive_inf;
   return best_idx;
 }
 
@@ -295,6 +297,10 @@ class RepetitionLoopDetector {
     token_window_.clear();
     word_window_.clear();
     pending_word_.clear();
+    token_matches_.clear();
+    text_dirty_ = true;
+    text_period_ = 0;
+    text_repeats_ = 0;
     last_status_ = {};
   }
 
@@ -365,6 +371,7 @@ class RepetitionLoopDetector {
   void commit_pending_word() {
     if (pending_word_.empty()) return;
     word_window_.push_back(normalize_word(pending_word_));
+    text_dirty_ = true;
     pending_word_.clear();
     if (word_window_.size() > cfg_.text_word_window_size) {
       word_window_.pop_front();
@@ -413,27 +420,33 @@ class RepetitionLoopDetector {
     }
 
     // 2. Non-adjacent rolling-window n-gram frequency check (n >= 3).
+    // Every trailing n-gram ends in the same token. Find candidate endings
+    // once, extend their exact suffix matches once, and reuse them for every
+    // legal period instead of comparing the full window for each period.
     const size_t freq_min_n = std::max<size_t>(3U, cfg_.min_ngram_len);
-    for (size_t n = freq_min_n; n <= std::min(cfg_.max_ngram_len, sz); ++n) {
-      if (cfg_.min_window_occurrences < 2U ||
-          sz / n < static_cast<size_t>(cfg_.min_window_occurrences)) continue;
+    const size_t needed = cfg_.min_window_occurrences;
+    if (needed < 2U) return;
+    const size_t freq_max = std::min(cfg_.max_ngram_len, sz / needed);
+    if (freq_max < freq_min_n) return;
+    const auto last = token_window_.back();
+    token_matches_.clear();
+    for (size_t end = freq_min_n - 1; end < sz - freq_min_n; ++end) {
+      if (token_window_[end] != last) continue;
+      size_t match = 1U;
+      const size_t limit = std::min({freq_max, end + 1, sz - end - 1});
+      while (match < limit && token_window_[end-match] == token_window_[sz-1-match]) ++match;
+      if (match >= freq_min_n) token_matches_.push_back({end,match});
+    }
+    if (token_matches_.size() < needed - 1U) return;
+    for (size_t n = freq_min_n; n <= freq_max; ++n) {
       uint32_t count = 1U;
+      size_t next_start = 0;
       const size_t tail_start = sz - n;
-      size_t pos = 0U;
-      while (pos + n <= tail_start) {
-        bool match = true;
-        for (size_t j = 0U; j < n; ++j) {
-          if (token_window_[pos + j] != token_window_[tail_start + j]) {
-            match = false;
-            break;
-          }
-        }
-        if (match) {
-          ++count;
-          pos += n;
-        } else {
-          ++pos;
-        }
+      for (const auto& m : token_matches_) {
+        if (m.end >= tail_start) break;
+        if (m.length < n || m.end + 1 - n < next_start) continue;
+        ++count;
+        next_start = m.end + 1;
       }
       if (count >= cfg_.min_window_occurrences) {
         last_status_.loop_detected = true;
@@ -448,6 +461,24 @@ class RepetitionLoopDetector {
   }
 
   void check_text_template_loops() {
+    if (text_dirty_) {
+      text_dirty_ = false;
+      text_period_ = 0;
+      text_repeats_ = 0;
+      scan_text_template();
+    }
+    if (!text_period_) return;
+    // A token observation can overwrite reason/period while the committed
+    // text window is unchanged. Reapply its cached outcome (not merely skip).
+    last_status_.loop_detected = true;
+    last_status_.text_template_loop = true;
+    last_status_.detected_period = text_period_;
+    last_status_.repeat_count = text_repeats_;
+    last_status_.reason = "Normalized text template (period " + std::to_string(text_period_) +
+                          ") repeated " + std::to_string(text_repeats_) + " times.";
+  }
+
+  void scan_text_template() {
     const size_t sz = word_window_.size();
     const size_t max_n = std::min(cfg_.max_template_ngram_len, sz / 2U);
 
@@ -472,12 +503,8 @@ class RepetitionLoopDetector {
       }
 
       if (repeats >= needed) {
-        last_status_.loop_detected = true;
-        last_status_.text_template_loop = true;
-        last_status_.detected_period = n;
-        last_status_.repeat_count = repeats;
-        last_status_.reason = "Normalized text template (period " + std::to_string(n) +
-                              ") repeated " + std::to_string(repeats) + " times.";
+        text_period_ = n;
+        text_repeats_ = repeats;
         return;
       }
     }
@@ -485,6 +512,11 @@ class RepetitionLoopDetector {
 
   LoopDetectorConfig cfg_{};
   std::deque<uint32_t> token_window_;
+  struct TokenMatch { size_t end, length; };
+  std::vector<TokenMatch> token_matches_;
+  bool text_dirty_ = true;
+  size_t text_period_ = 0;
+  uint32_t text_repeats_ = 0;
   std::deque<std::string> word_window_;
   std::string pending_word_;
   LoopDetectionStatus last_status_{};

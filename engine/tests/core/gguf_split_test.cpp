@@ -117,6 +117,34 @@ int real_model(const std::string& any) {
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--real") return real_model(argv[2]);
     std::printf("gguf_split_test\n");
+    // All metadata-only shards, sole tensor shard at any ordinal, and a
+    // warm receipt must preserve the shard index and miss semantics without
+    // a cross-shard index allocation.
+    for(int owner=-1;owner<4;++owner) {
+        TempDir d;
+        const auto paths = write_model(d.path,[&](int i,auto&,auto& tensors,uint64_t&){
+            tensors.clear();
+            if(i==owner) tensors.push_back({"only.weight",{16},F32,17});
+        },owner<0?0:1);
+        strata::GgufModel full(paths);
+        size_t at=99;
+        const auto* t=full.find("only.weight",&at);
+        check((owner<0 ? !t && at==99 : t && at==size_t(owner) &&
+              full.in_bounds(*t,at) && full.shard(at).find(t->name)==t),
+              "sole data-directory lookup preserves owner/miss");
+        auto prior=full.validation();
+        auto native=strata::GgufModel::native_weights(paths,&prior);
+        size_t other=99;
+        const auto* u=native.find("only.weight",&other);
+        check(bool(t)==bool(u) && at==other,"native narrow lookup preserves owner");
+        at=77;
+        check(!full.find("only.weigh",&at)&&at==77,"direct directory missing prefix leaves output shard unchanged");
+        strata::GgufModel moved(std::move(full));
+        at=99;
+        check(bool(moved.find("only.weight",&at))==bool(t) && at==other,
+              "direct directory index survives model move");
+    }
+
     {
         TempDir d;
         const auto check_arch = [&](const fixture::Kv& k) {

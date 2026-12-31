@@ -523,7 +523,7 @@ class QuantEngineBridgeRegistry {
 
     add_gguf("Q4_0",    "avx512_q4_0_q8_0",      StrataGgufTypeId::kQ4_0,    StrataActivationFormat::kQ8_0, kZen5Avx512VnniMask, true,  true);
     add_gguf("Q8_0",    "avx512_q8_0_q8_0",      StrataGgufTypeId::kQ8_0,    StrataActivationFormat::kQ8_0, kZen5Avx512VnniMask, true,  true);
-    add_gguf("MXFP4",   "avx512_mxfp4_q8_0",     StrataGgufTypeId::kMXFP4,   StrataActivationFormat::kQ8_0, kZen5Avx512CoreMask, true,  true);
+    add_gguf("MXFP4_GGUF",   "avx512_mxfp4_q8_0",     StrataGgufTypeId::kMXFP4,   StrataActivationFormat::kQ8_0, kZen5Avx512CoreMask, true,  true);
     add_gguf("NVFP4",   "avx512_nvfp4_q8_0",     StrataGgufTypeId::kNVFP4,   StrataActivationFormat::kQ8_0, kZen5Avx512CoreMask, true,  false);
     add_gguf("IQ4_NL",  "avx512_iq4_nl_q8_0",    StrataGgufTypeId::kIQ4_NL,  StrataActivationFormat::kQ8_0, kZen5Avx512CoreMask, true,  false);
     add_gguf("Q2_K",    "avx2_q2_K_q8_K",        StrataGgufTypeId::kQ2_K,    StrataActivationFormat::kQ8_K, kZen5FeatureAvx2 | kZen5FeatureFma, false, false);
@@ -628,6 +628,21 @@ class QuantEngineBridgeRegistry {
       mx8.required_zen5_features = kZen5Avx512CoreMask;
       mx8.has_avx512_dot = true;
       add_builtin(std::move(mx8));
+    }
+
+    // The historical NemoChonk CPU registry consumes adjacent nibble
+    // pairs (Safetensors MXFP4 and the local fixture packer). GGUF type
+    // 39 instead packs the two halves of each block. Identical byte size
+    // is not a layout contract; only MXFP4_GGUF owns the GGUF type id.
+    {
+      auto local=*find_contract("MXFP4_GGUF");
+      local.codec_id="MXFP4";
+      local.strata_kernel_symbol="nemochonk::dot_row_mxfp4";
+      local.gguf_type_id=StrataGgufTypeId::kNone;
+      local.family=StrataQuantEngineFamily::kCustomExternal;
+      local.activation_format=StrataActivationFormat::kF32;
+      local.has_avx512_dot_x4=false;
+      add_builtin(std::move(local));
     }
 
     // 4. Built-in NemoChonk custom-external BlockGTQ_3_0b (already implemented in

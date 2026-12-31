@@ -143,6 +143,41 @@ int main() {
         check(small.live_requested() == 0, "all pooled bytes given back");
         segment_pool_uninstall_for_test();
     }
+    {
+        // Capacity accounting across reused destinations, copy/move and
+        // partial shrinking; visits reveal actual allocator capacity.
+        auto payload=[](const ConversationBuffer& b) {
+            size_t n=0;b.visit_allocations([&](const uint8_t*,size_t bytes,size_t){n+=bytes;return true;});return n;
+        };
+        ConversationBuffer a,b;
+        a.resize(1*MiB,7);a.resize(2*MiB+17,9);
+        const auto dir=a.bytes()-payload(a);
+        const auto old_payload=payload(a);
+        a.resize(1);
+        check(a.bytes()==payload(a)+dir&&payload(a)<=old_payload,"shrink ledger reflects actual released payload");
+        b.resize(4*MiB,3);
+        b=a;
+        check(b==a&&b.bytes()>=payload(b),"reuse copy keeps actual allocation ledger");
+        ConversationBuffer c(std::move(b));
+        check(c==a&&b.size()==0&&b.bytes()==0,"move transfers payload accounting");
+        const size_t n=ConversationBuffer::segment_bytes+123;
+        const size_t m=ConversationBuffer::segment_bytes+4099;
+        for(bool growing:{false,true}) {
+            size_t parked_n=growing?n:m,active_n=growing?m:n;
+            ConversationBuffer parked;
+            parked.resize(std::max(parked_n,active_n),17);
+            std::vector<uint8_t> active(std::max(parked_n,active_n),39),scratch(65537);
+            bool wrote=false;
+            check(conversation_buffer_exchange(parked,active.data(),active_n,parked_n,scratch.data(),scratch.size(),wrote)&&wrote,
+                  "single-pass exchange handles segment-crossing unequal histories");
+            check(std::all_of(active.begin(),active.begin()+parked_n,[](uint8_t v){return v==17;}),
+                  "exchange restores every parked byte");
+            bool all=true;
+            parked.visit(0,active_n,[&](const uint8_t* p,size_t n,size_t){
+                all&=std::all_of(p,p+n,[](uint8_t v){return v==39;});return true;});
+            check(all,"exchange retains every outgoing byte");
+        }
+    }
     std::printf("conversation_buffer_pool_test: %d checks passed\n", checks);
     return 0;
 }

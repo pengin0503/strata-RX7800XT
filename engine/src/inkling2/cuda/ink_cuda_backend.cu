@@ -1132,9 +1132,12 @@ public:
     bool supports_candidates() const noexcept override { return initialized_; }
 
     bool forward_batch_cand(const StepBatch& batch, CandRows& out, std::string& err) override {
+        out.retry_safe=false;
         if (!initialized_) { err = "CUDA backend not initialized"; return false; }
         // the scratch is allocated before anything runs, so a failure here leaves the step untouched (the caller keeps the full-row path)
-        if (!topk_.ensure(std::max(64, batch.count_logits()))) { err = "no memory for the candidate scratch"; return false; }
+        if (!topk_.ensure(std::max(64, batch.count_logits()))) {
+            err = "no memory for the candidate scratch"; out.retry_safe=true; return false;
+        }
         const int V = model_.man.c.vocab_unpadded;
         const int nrows = batch.count_logits();
         out.rows = nrows;

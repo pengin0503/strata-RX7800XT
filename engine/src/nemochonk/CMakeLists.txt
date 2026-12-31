@@ -29,6 +29,18 @@ add_library(nemochonk_runtime STATIC
   nemochonk_loop.cpp
 )
 target_link_libraries(nemochonk_runtime PUBLIC nemochonk_headers Threads::Threads)
+# Use the same physical GGUF decoder as the main engine. Standalone Nano
+# builds contain only the three relevant sources, not a second quant codec.
+if(TARGET strata_quant)
+  target_link_libraries(nemochonk_runtime PUBLIC strata_quant)
+else()
+  add_library(nemochonk_row_decoder STATIC
+    ../quant/dequant.cpp ../quant/types.cpp ../quant/isa.cpp)
+  target_include_directories(nemochonk_row_decoder PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
+  target_include_directories(nemochonk_row_decoder PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../quant")
+  target_link_libraries(nemochonk_runtime PUBLIC nemochonk_row_decoder)
+endif()
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(nemochonk_runtime PRIVATE -Wall -Wextra -Wconversion -Werror)
   if(NEMOCHONK_ENABLE_ZEN5_AVX512)

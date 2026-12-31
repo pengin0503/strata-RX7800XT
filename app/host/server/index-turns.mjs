@@ -430,7 +430,7 @@ function clientName(req) {
 }
 
 
-async function runRemoteTurn({ selection, message, history, images = [], thinking, onFrame, signal, workspaceId }) {
+async function runRemoteTurn({ selection, message, history, images = [], thinking, maxTokens, onFrame, signal, workspaceId }) {
   const controller = new AbortController();
   const combinedSignal = combineAbortSignals(signal ? [signal, controller.signal] : [controller.signal]);
   const requestSignal = combinedSignal.signal;
@@ -446,12 +446,12 @@ async function runRemoteTurn({ selection, message, history, images = [], thinkin
     const shapedHistory = Array.isArray(history) && history.length ? historyWithSkills(state.skillState, history, workspaceId) : history;
     entry = serving.open({ client: 'Strata chat', endpoint: connection.protocol === 'anthropic' ? '/messages' : connection.protocol === 'openai-responses' ? '/responses' : '/chat/completions', model: `${connection.name} · ${model.name}`, cancel: () => controller.abort(new DOMException('Cancelled by the user', 'AbortError')) });
     serving.mark(entry.id, { state: 'generating' });
-    const result = await modelProviders.stream({ selection, message: withSkills(state.skillState, message, workspaceId), history: shapedHistory, images, thinking, signal: requestSignal, systemPrompt: remoteSystemPrompt, onFrame: frame => {
+    const result = await modelProviders.stream({ selection, message: withSkills(state.skillState, message, workspaceId), history: shapedHistory, images, thinking,maxTokens, signal: requestSignal, systemPrompt: remoteSystemPrompt, onFrame: frame => {
       if (frame.type === 'start') noteSkillUse(appliedSkills);
       if (frame.type === 'done') serving.mark(entry.id, { tokensIn: frame.tokensIn, tokensOut: frame.tokensOut, usageSource: frame.usageSource });
       onFrame({ ...frame, requestId: entry.id, model: model.name, contextMax: model.contextMax, remoteModel: true, ...(frame.type === 'start' ? { skills: appliedSkillNames } : {}) });
     } });
-    serving.mark(entry.id,{tps:result.tps??null});
+    serving.mark(entry.id,{tps:result.tps??null,promptTps:result.promptTps??null});
     serving.finish(entry.id, { tokensOut: result.tokensOut, durationMs: Date.now() - started });
     return result;
   } catch (err) {
@@ -564,8 +564,8 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
   }
 }
 
-async function runTurn({ message, history = [], onFrame, signal, client, workspaceId = null, sessionId = null, remoteModel = null, runtimeModelId = undefined, nativeModelId, images=[], useTools=false, thinking='medium', thinkingBudget, rx7800xtAutoTune=null }) {
-  if (remoteModel) return runRemoteTurn({ selection: remoteModel, message, history, images, thinking, onFrame, signal, workspaceId });
+async function runTurn({ message, history = [], onFrame, signal, client, workspaceId = null, sessionId = null, remoteModel = null, runtimeModelId = undefined, nativeModelId, images=[], useTools=false, thinking='medium', thinkingBudget, maxTokens, rx7800xtAutoTune=null }) {
+  if (remoteModel) return runRemoteTurn({ selection: remoteModel, message, history, images, thinking,maxTokens, onFrame, signal, workspaceId });
   if(native.hasLive()||nativeModelId){
     let instance;try{instance=native.resolveInstance(nativeModelId??native.state().defaultId);}catch(e){const message=plainNoModel(e.message);onFrame({type:'error',message});return {error:message};}const started=Date.now(),cancel=new AbortController(),nativeCombined=combineAbortSignals(signal?[signal,cancel.signal]:[cancel.signal]);
     const entry=serving.open({client:client??'Strata chat',endpoint:'/chat/completions',model:instance.apiModelId,instanceId:instance.id,gpuIds:Array.isArray(instance.gpus)&&instance.gpus.length?instance.gpus.map(String):EMPTY_STRING_ARRAY,cancel:()=>cancel.abort()});

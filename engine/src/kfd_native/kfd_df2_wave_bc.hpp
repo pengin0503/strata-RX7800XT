@@ -14,6 +14,9 @@
 #include <numeric>
 #include <span>
 #include <vector>
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 namespace strata::kfd {
 
@@ -143,19 +146,27 @@ struct Df2DraftWorkspace {
 // Logical tile -> original REPACK16 group. An empty table means identity.
 // Select recent prompt groups first and fill every other slot in vocabulary
 // order. Strictly increasing tile IDs preserve the top-k tie break.
-[[nodiscard]] inline std::vector<int32_t> draft_tiles(
-    int32_t vocab, int32_t rows, std::span<const int32_t> prompt_with_bos) {
-    if (rows <= 0 || rows >= vocab || rows % 16 || vocab % 16 || prompt_with_bos.empty()) return {};
+struct DraftTileWorkspace {
+    std::vector<uint8_t> chosen;
+    std::vector<int32_t> tiles;
+};
+// Fill reusable host scratch. No GPU mapping reads are needed.
+inline void build_draft_tiles(int32_t vocab, int32_t rows,
+    std::span<const int32_t> prompt_with_bos,DraftTileWorkspace& ws) {
+    auto& tiles=ws.tiles;
+    tiles.clear();
+    if (rows <= 0 || rows >= vocab || rows % 16 || vocab % 16 || prompt_with_bos.empty()) return;
     // The runner prepends BOS even for raw text. It gives no evidence of
     // which vocabulary the request needs. Later occurrences still count.
     const auto prompt = prompt_with_bos.subspan(1);
     if (std::none_of(prompt.begin(), prompt.end(), [=](int32_t id) {
             return id >= rows && id < vocab;
-        })) return {};
+        })) return;
 
     const int32_t count = rows / 16;
     const int32_t fixed = count - count / 3;
-    std::vector<uint8_t> chosen(static_cast<size_t>(vocab / 16));
+    auto& chosen=ws.chosen;
+    chosen.assign(static_cast<size_t>(vocab/16),0);
     int32_t left = count - fixed;
     for (auto it = prompt.rbegin(); it != prompt.rend() && left; ++it) {
         if (*it < fixed * 16 || *it >= vocab) continue;
@@ -165,26 +176,52 @@ struct Df2DraftWorkspace {
             --left;
         }
     }
-    std::vector<int32_t> tiles;
     tiles.reserve(count);
-    for (int32_t i = 0; i < vocab / 16; ++i) {
+    // Once count slots are present, every selected high ID has necessarily
+    // been emitted (fixed + selected + left == count). Stop scanning vocab.
+    for (int32_t i = 0; i < vocab / 16 && tiles.size()<static_cast<size_t>(count); ++i) {
         if (i < fixed || chosen[i]) tiles.push_back(i);
         else if (left) {
             tiles.push_back(i);
             --left;
         }
     }
-    if (tiles.back() == count - 1) return {};
-    return tiles;
+    if (tiles.size()!=static_cast<size_t>(count)||tiles.back()==count-1)tiles.clear();
+}
+[[nodiscard]] inline std::vector<int32_t> draft_tiles(
+    int32_t vocab,int32_t rows,std::span<const int32_t> prompt_with_bos) {
+    DraftTileWorkspace ws;
+    build_draft_tiles(vocab,rows,prompt_with_bos,ws);
+    return std::move(ws.tiles);
 }
 
 // A multi-request IB keeps the same GPU pointer. Restore the identity
 // mapping explicitly when a new prompt needs no high-vocabulary tiles.
-inline void prepare_draft_tiles(std::span<int32_t> resident, int32_t vocab,
+struct DraftTilePublication {
+    DraftTileWorkspace work;
+    std::vector<int32_t> published;
+    bool primed{};
+    const int32_t* owner{};
+    size_t owner_size{};
+    // The GPU consumes the immutable map but never writes it. Skip only
+    // an identical, already published map, including identity transitions.
+    bool prepare(std::span<int32_t> resident,int32_t vocab,
+                 std::span<const int32_t> prompt,bool skip_identical) {
+        if (resident.size()>size_t(INT32_MAX)/16 || resident.empty()) return false;
+        build_draft_tiles(vocab,static_cast<int32_t>(resident.size()*16),prompt,work);
+        if(skip_identical&&primed&&owner==resident.data()&&owner_size==resident.size()&&published==work.tiles)return false;
+        if(work.tiles.empty())std::iota(resident.begin(),resident.end(),0);
+        else std::copy(work.tiles.begin(),work.tiles.end(),resident.begin());
+        published.swap(work.tiles);
+        primed=true;owner=resident.data();owner_size=resident.size();
+        return true;
+    }
+    void reset() noexcept {primed=false;owner=nullptr;owner_size=0;published.clear();}
+};
+inline void prepare_draft_tiles(std::span<int32_t> resident,int32_t vocab,
                                 std::span<const int32_t> prompt_with_bos) {
-    const auto tiles = draft_tiles(vocab, static_cast<int32_t>(resident.size() * 16), prompt_with_bos);
-    if (tiles.empty()) std::iota(resident.begin(), resident.end(), 0);
-    else std::copy(tiles.begin(), tiles.end(), resident.begin());
+    DraftTilePublication p;
+    (void)p.prepare(resident,vocab,prompt_with_bos,false);
 }
 
 struct alignas(8) Df2Q6kTop2ShortlistArgs {
@@ -478,8 +515,19 @@ public:
             if (tokens_[end - 1u] != last_tok) return;
             uint32_t len = 1u;
             const uint32_t lim = std::min(end, cfg.max_match_len);
-            while (len < lim &&
-                   tokens_[end - 1u - len] == tokens_[n - 1u - len]) ++len;
+            // Most hash collisions diverge immediately. Prove the first
+            // four tokens, then compare longer repeated runs in vectorized
+            // blocks; finish scalar at the exact divergent token.
+            while (len < std::min(lim,4u) &&
+                   tokens_[end-1u-len]==tokens_[n-1u-len]) ++len;
+            if(len>=4u) {
+                constexpr uint32_t block=16;
+                while (lim-len>=block &&
+                    std::memcmp(tokens_.data()+end-len-block,
+                                tokens_.data()+n-len-block,block*sizeof(int32_t))==0)
+                    len+=block;
+                while(len<lim&&tokens_[end-1u-len]==tokens_[n-1u-len])++len;
+            }
             if (len < min_len || len < best.match_len) return;
             const uint32_t available = std::min({15u, cfg.max_copy_horizon, n - end});
             if (len > best.match_len) {
@@ -716,7 +764,7 @@ struct Df2MatrixLayout {
     return static_cast<uint16_t>((bits + round_bias) >> 16);
 }
 
-inline void df2_dequant_q8_0_blocks_to_bf16(
+inline void df2_dequant_q8_0_blocks_to_bf16_scalar(
     const uint8_t* src, uint16_t* dst, size_t n_blocks) noexcept {
     for (size_t b = 0; b < n_blocks; ++b) {
         const uint8_t* blk = src + b * 34ull;
@@ -729,6 +777,42 @@ inline void df2_dequant_q8_0_blocks_to_bf16(
             out[i] = df2_f32_to_bf16_rne(v);
         }
     }
+}
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+inline void df2_dequant_q8_0_blocks_to_bf16_avx2(
+    const uint8_t* src,uint16_t* dst,size_t n_blocks) noexcept {
+    const auto absmask=_mm256_set1_epi32(0x7fffffff);
+    const auto inf=_mm256_set1_epi32(0x7f800000);
+    const auto one=_mm256_set1_epi32(1);
+    const auto bias=_mm256_set1_epi32(0x7fff);
+    const auto qnan=_mm256_set1_epi32(0x40);
+    for(size_t b=0;b<n_blocks;++b) {
+        const uint8_t* blk=src+b*34;
+        const uint16_t bits=uint16_t(blk[0])|uint16_t(uint16_t(blk[1])<<8);
+        const auto scale=_mm256_set1_ps(df2_fp16_to_f32(bits));
+        for(size_t i=0;i<32;i+=8) {
+            const auto q=_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(blk+2+i)));
+            const auto f=_mm256_mul_ps(scale,_mm256_cvtepi32_ps(q));
+            const auto raw=_mm256_castps_si256(f);
+            const auto hi=_mm256_srli_epi32(raw,16);
+            const auto rounded=_mm256_srli_epi32(_mm256_add_epi32(raw,
+                _mm256_add_epi32(bias,_mm256_and_si256(hi,one))),16);
+            const auto nan=_mm256_cmpgt_epi32(_mm256_and_si256(raw,absmask),inf);
+            const auto result=_mm256_blendv_epi8(rounded,_mm256_or_si256(hi,qnan),nan);
+            const auto packed=_mm_packus_epi32(_mm256_castsi256_si128(result),_mm256_extracti128_si256(result,1));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst+b*32+i),packed);
+        }
+    }
+}
+#endif
+inline void df2_dequant_q8_0_blocks_to_bf16(
+    const uint8_t* src,uint16_t* dst,size_t n_blocks) noexcept {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    static const bool avx2=__builtin_cpu_supports("avx2");
+    if(avx2) {df2_dequant_q8_0_blocks_to_bf16_avx2(src,dst,n_blocks);return;}
+#endif
+    df2_dequant_q8_0_blocks_to_bf16_scalar(src,dst,n_blocks);
 }
 
 } // namespace strata::kfd

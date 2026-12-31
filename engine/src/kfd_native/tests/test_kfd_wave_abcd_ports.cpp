@@ -6713,7 +6713,92 @@ void test_sdma_staging_gap_fill() {
 
 } // namespace
 
+static void test_r16_glimmer_runtime_workspaces() {
+    using namespace strata::glimmer;
+    using namespace strata::glimmer::tokenizer;
+    using namespace strata::kfd;
+    {
+        auto tok=GlimmerBpeTokenizer::make_synthetic();
+        ChatPromptCache cached(tok,"user","assistant to=user");
+        std::vector<ChatPromptCache::Message> messages;
+        for(auto role:{"user","assistant","tool","developer","system","arbitrary",""}) {
+            messages.emplace_back(role,"hello 日本語");
+            ChatPromptCache fresh(tok,"user","assistant to=user");
+            KFD_CHECK(cached.encode(messages)==fresh.encode(messages));
+        }
+        messages[1].second="the";
+        ChatPromptCache fresh(tok,"user","assistant to=user");
+        KFD_CHECK(cached.encode(messages)==fresh.encode(messages));
+#ifdef GLIMMER_HAVE_PCRE2
+        std::vector<std::string> outer,reference,inner;
+        KFD_CHECK(split_llama4("Hello 日本語 123", [&](std::string_view s){ reference.emplace_back(s); }));
+        KFD_CHECK(split_llama4("Hello 日本語 123", [&](std::string_view s){
+            outer.emplace_back(s);
+            KFD_CHECK(split_llama4(" nested!", [&](std::string_view p){inner.emplace_back(p);}));
+        }));
+        KFD_CHECK(outer==reference&&!inner.empty());
+#endif
+        // Previously the old KFD-specific 512,000 vocab override refused
+        // this valid packed-ID geometry. Keep explicit caller caps available.
+        std::vector<std::string> vocab(512001,"same");
+        vocab[0]="x";
+        GlimmerBpeTokenizer large;
+        KFD_CHECK(large.load_from_vocab(std::move(vocab),{}, {},0,1,{},nullptr,true));
+        KFD_CHECK(large.vocab_size()==512001);
+        std::vector<int32_t> ids;
+        KFD_CHECK(large.encode("xxxxx",ids)&&ids==std::vector<int32_t>(5,0));
+    }
+    {
+        serve_prefix::PrefixKvCacheState cache;
+        cache.cached_tokens={1,2,3,4,5};cache.cached_tokens.reserve(32);
+        const auto* owner=cache.cached_tokens.data();
+        std::vector<int32_t> prompt{1,2,7,8},output{9};
+        cache.record_turn_completion(prompt,output,2,0);
+        KFD_CHECK(cache.cached_tokens==std::vector<int32_t>({1,2,7,8,9})&&cache.cached_tokens.data()==owner);
+        cache.record_turn_completion(std::vector<int32_t>{8,9},output,0,0);
+        KFD_CHECK(cache.cached_tokens==std::vector<int32_t>({8,9,9})&&cache.cached_tokens.data()==owner);
+        cache.record_turn_completion(cache.cached_tokens,output,3,0);
+        KFD_CHECK(cache.cached_tokens==std::vector<int32_t>({8,9,9,9}));
+        std::array<size_t,8> pos{0,30000,1000,20000,1000,16384,18000,32000};
+        const auto th=serve_prefix::thin_checkpoints(pos,32000,1000);
+        KFD_CHECK(th.front()==1000&&th.back()==32000&&std::is_sorted(th.begin(),th.end()));
+    }
+    {
+        DraftTilePublication p;
+        std::vector<int32_t> map(3072,-1),other(3072,-1);
+        std::vector<int32_t> prompt{1,2,3};
+        KFD_CHECK(p.prepare(map,202048,prompt,true));
+        KFD_CHECK(!p.prepare(map,202048,prompt,true));
+        KFD_CHECK(p.prepare(other,202048,prompt,true)&&other==map);
+        prompt={1,160000,150000,140000};
+        KFD_CHECK(p.prepare(map,202048,prompt,true));
+        KFD_CHECK(map==draft_tiles(202048,49152,prompt));
+        KFD_CHECK(!p.prepare(map,202048,prompt,true));
+        prompt={1,2,3};KFD_CHECK(p.prepare(map,202048,prompt,true)&&map.front()==0&&map.back()==3071);
+        p.reset();KFD_CHECK(p.prepare(map,202048,prompt,true));
+    }
+    {
+        // Exhaustive signed int8 byte / FP16 scale combinations including
+        // +/- zero, all subnormals, both infinities and NaNs.
+        constexpr size_t blocks=65536;
+        std::vector<uint8_t> raw(blocks*34);
+        std::vector<uint16_t> ref(blocks*32),got(ref.size());
+        for(unsigned shift=0;shift<8;++shift) {
+            for(unsigned i=0;i<blocks;++i) {
+                auto* q=raw.data()+i*34;
+                q[0]=static_cast<uint8_t>(i);q[1]=static_cast<uint8_t>(i>>8);
+                for(unsigned k=0;k<32;++k)q[k+2]=static_cast<uint8_t>(k*8+shift);
+            }
+            df2_dequant_q8_0_blocks_to_bf16_scalar(raw.data(),ref.data(),blocks);
+            df2_dequant_q8_0_blocks_to_bf16(raw.data(),got.data(),blocks);
+            KFD_CHECK(ref==got);
+        }
+    }
+    std::cout<<"[PASS] R16 tokenizer, prefix, tile publication, exhaustive BF16 parity\n";
+}
+
 int main() {
+    test_r16_glimmer_runtime_workspaces();
     {
         strata::kfd::VaFreeList f;
         for(unsigned i=0;i<64;++i) f.add(100+4*i,1);

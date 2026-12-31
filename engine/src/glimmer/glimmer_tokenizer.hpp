@@ -56,27 +56,48 @@ namespace strata::glimmer::tokenizer {
 #ifdef GLIMMER_HAVE_PCRE2
 // Original GPT4O pattern documented in third_party/strata-llama/src/llama-vocab.cpp
 // (tokenizer.ggml.pre = llama4). Keep byte spans in the input, not encoded copies.
-template <typename Emit>
-[[nodiscard]] inline bool split_llama4(std::string_view text, Emit emit) {
-  using Pattern = std::unique_ptr<pcre2_code_8, decltype(&pcre2_code_free_8)>;
-  using Match = std::unique_ptr<pcre2_match_data_8, decltype(&pcre2_match_data_free_8)>;
-  static const Pattern pattern = [] {
+using Llama4Pattern = std::unique_ptr<pcre2_code_8, decltype(&pcre2_code_free_8)>;
+using Llama4Match = std::unique_ptr<pcre2_match_data_8, decltype(&pcre2_match_data_free_8)>;
+
+inline const Llama4Pattern& llama4_pattern() {
+  static const Llama4Pattern pattern = [] {
     constexpr char regex[] = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
     int error = 0;
     PCRE2_SIZE offset = 0;
-    Pattern code(pcre2_compile_8(reinterpret_cast<PCRE2_SPTR8>(regex), sizeof(regex) - 1,
+    Llama4Pattern code(pcre2_compile_8(reinterpret_cast<PCRE2_SPTR8>(regex), sizeof(regex) - 1,
                                  PCRE2_UTF | PCRE2_UCP | PCRE2_ANCHORED,
                                  &error, &offset, nullptr), pcre2_code_free_8);
     return code;
   }();
+  return pattern;
+}
+inline bool llama4_jit_ready() {
+  const auto& pattern=llama4_pattern();
+  static const bool ready=pattern&&pcre2_jit_compile_8(pattern.get(),PCRE2_JIT_COMPLETE)==0;
+  return ready;
+}
+
+struct Llama4MatchCache {Llama4Match match{nullptr,pcre2_match_data_free_8};bool busy{};};
+inline Llama4MatchCache& llama4_match_cache() {
+  static thread_local Llama4MatchCache cache;
+  return cache;
+}
+template <typename Emit>
+[[nodiscard]] inline bool split_llama4(std::string_view text, Emit emit) {
+  const auto& pattern=llama4_pattern();
   if (!pattern) return false;
-  // Compile JIT once before the hot loop. pcre2_jit_match skips the
-  // interpreter-dispatch checks inside pcre2_match. It does not validate
-  // UTF-8, so the first call below still uses pcre2_match over the whole
-  // subject; later calls reuse that validated span.
-  static const bool jit_ready = pcre2_jit_compile_8(pattern.get(), PCRE2_JIT_COMPLETE) == 0;
-  Match match(pcre2_match_data_create_from_pattern_8(pattern.get(), nullptr), pcre2_match_data_free_8);
-  if (!match) return false;
+  const bool jit_ready=llama4_jit_ready();
+  // Splitters of every callback type share one compiled pattern. A caller
+  // can emit recursively: lease scratch instead of aliasing the active
+  // match data. The nested call owns its own temporary.
+  auto& cache=llama4_match_cache();
+  Llama4Match nested{nullptr,pcre2_match_data_free_8};
+  const bool lease=!cache.busy;
+  auto& match=lease?cache.match:nested;
+  if(!match)match.reset(pcre2_match_data_create_from_pattern_8(pattern.get(),nullptr));
+  if(!match)return false;
+  struct Lease { bool* busy; ~Lease(){if(busy)*busy=false;} } guard{lease?&cache.busy:nullptr};
+  if(lease)cache.busy=true;
   for (size_t pos = 0; pos < text.size();) {
     // First call validates the entire UTF-8 subject. Advance only by complete matches.
     const uint32_t flags = pos ? PCRE2_NO_UTF_CHECK : 0;
@@ -92,16 +113,20 @@ template <typename Emit>
     if (rc < 1) return false;
     const auto* bounds = pcre2_get_ovector_pointer_8(match.get());
     if (bounds[0] != pos || bounds[1] <= pos) return false;
-    emit(text.substr(pos, bounds[1] - pos));
-    pos = bounds[1];
+    const size_t end=bounds[1];
+    emit(text.substr(pos,end-pos));
+    pos=end;
   }
   return true;
 }
 #endif
 
 struct TokenizerLimits {
-  uint32_t max_vocab_size = 202048U;
-  uint32_t max_merges = 400000U;
+  // Intrinsic packed 21-bit ID/rank capacity rather than the training
+  // vocabulary size of a previous model. Explicit smaller caller limits
+  // and the metadata byte budget still apply.
+  uint32_t max_vocab_size = (1U<<21U)-1U;
+  uint32_t max_merges = (1U<<21U);
   uint32_t max_token_bytes = 4096U;
   uint32_t max_merge_bytes = 8192U;
   uint64_t max_total_kv_bytes = 64ULL * 1024ULL * 1024ULL;
@@ -1292,6 +1317,13 @@ class GlimmerBpeTokenizer {
       // Stack-resident fast path for the short pieces produced by llama4
       // splitting: no vector writes/capacity checks and no heap allocation.
       const int32_t n = static_cast<int32_t>(seg.size());
+      uint64_t heap[2*kShortNodes - 2];
+      size_t heap_n=0U;
+      if(direct_pairs) {
+        scan_initial_pairs([&](uint64_t key){heap[heap_n++]=key;});
+        if(!heap_n)return append_unmerged();
+        std::make_heap(heap,heap+heap_n,std::greater<uint64_t>{});
+      }
       BpeSymbolNode local_nodes[kShortNodes];
       for (int32_t i = 0; i < n; ++i) {
         const int32_t id = byte_ids_[static_cast<unsigned char>(seg[static_cast<size_t>(i)])];
@@ -1303,8 +1335,6 @@ class GlimmerBpeTokenizer {
       // two neighbors, for net +1, and there are at most n-1 successful
       // merges. Stale candidates may linger; max live candidates <= 2n-2.
       // A 64-item heap is NOT sufficient for a 64-byte piece.
-      uint64_t heap[2*kShortNodes - 2];
-      size_t heap_n = 0U;
       const auto push_heap_key = [&](uint64_t key) {
         size_t i = heap_n++;
         while (i > 0U) {
@@ -1324,18 +1354,8 @@ class GlimmerBpeTokenizer {
           push_heap_key(pack_pair(rank, static_cast<uint32_t>(i)));
         }
       };
-      if (direct_pairs) {
-        for (int32_t i = 0; i < n - 1; ++i) {
-          const unsigned char b0 = static_cast<unsigned char>(seg[static_cast<size_t>(i)]);
-          const unsigned char b1 = static_cast<unsigned char>(seg[static_cast<size_t>(i) + 1U]);
-          const uint32_t rank = byte_pair_ranks_[(static_cast<size_t>(b0) << 8U) | b1];
-          if (rank != FlatMergeRanks::kNotFound) {
-            push_heap_key(pack_pair(rank, static_cast<uint32_t>(i)));
-          }
-        }
-      } else {
+      if (!direct_pairs)
         for (int32_t i = 0; i < n - 1; ++i) add_pair(i);
-      }
       while (heap_n > 0U) {
         const uint64_t item = heap[0];
         const uint64_t last = heap[--heap_n];

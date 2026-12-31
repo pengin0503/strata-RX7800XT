@@ -33,13 +33,27 @@ const BUILT_IN_VARIANTS = process.env.STRATA_REAL_ENGINE === '1' ? REAL_VARIANTS
   };
 }));
 export const localModels = createLocalModels(DATA_DIR);
-export const VARIANTS = [...BUILT_IN_VARIANTS, ...localModels.list()];
+const initialLocal=localModels.snapshot();
+export const VARIANTS = [...BUILT_IN_VARIANTS, ...initialLocal.models];
+let localRevision=initialLocal.revision;
+const variantsById=new Map(VARIANTS.map((v,i)=>[v.id,i]));
 export function refreshLocalCatalog() {
-  VARIANTS.splice(BUILT_IN_VARIANTS.length, VARIANTS.length - BUILT_IN_VARIANTS.length, ...localModels.list());
+  const current=localModels.revision();
+  if(current===localRevision)return;
+  for(let i=BUILT_IN_VARIANTS.length;i<VARIANTS.length;i++)variantsById.delete(VARIANTS[i].id);
+  const snap=localModels.snapshot();const locals=snap.models;
+  VARIANTS.splice(BUILT_IN_VARIANTS.length, VARIANTS.length-BUILT_IN_VARIANTS.length,...locals);
+  locals.forEach((v,i)=>variantsById.set(v.id,BUILT_IN_VARIANTS.length+i));
+  localRevision=snap.revision;
 }
 
 export function variant(id) {
-  return VARIANTS.find((v) => v.id === id) ?? null;
+  if(typeof id==='string'&&id.startsWith('local-'))refreshLocalCatalog();
+  const i=variantsById.get(id);
+  if(i!==undefined&&VARIANTS[i]?.id===id)return VARIANTS[i];
+  const found=VARIANTS.findIndex(v=>v.id===id);
+  if(found<0)return null;
+  variantsById.set(id,found);return VARIANTS[found];
 }
 
 /** Direct download URL for a variant's weights. */

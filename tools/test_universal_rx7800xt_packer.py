@@ -177,7 +177,7 @@ class TestGemma5MoeTemplate(unittest.TestCase):
         self.assertEqual(v_gqa_1m.verdict, "FAIL")
         self.assertFalse(v_gqa_1m.zero_ssd_ok)
 
-    def test_optional_ple_and_fp8_rejection(self) -> None:
+    def test_optional_ple_and_fp8_capability_advisory(self) -> None:
         spec_ple = packer.build_gemma5_moe_spec(
             total_params_b=40.0, active_params_b=4.0, kv_mode="hybrid_swa", ple_params_b=16.0
         )
@@ -185,11 +185,27 @@ class TestGemma5MoeTemplate(unittest.TestCase):
         self.assertTrue(any("PLE_FLOOR_WARNING" in w for w in v_q4_ple.warnings))
 
         v_fp8 = packer.pack_model(spec_ple, "FP8", 131072, kv_format="k8v4", ple_quant="none")
-        self.assertEqual(v_fp8.verdict, "FAIL")
-        self.assertTrue(any("REJECTED_ON_GFX1101" in viol for viol in v_fp8.violations))
+        self.assertTrue(any("FP8_NATIVE_WMMA_UNAVAILABLE" in w for w in v_fp8.warnings))
+        self.assertFalse(any("REJECTED_ON_GFX1101" in viol for viol in v_fp8.violations))
 
 
 class TestCliInterface(unittest.TestCase):
+    def test_explicit_new_model_geometry_and_exact_short_context(self):
+        import tempfile
+        from pathlib import Path
+        from dataclasses import asdict,replace
+        spec=replace(packer.MODEL_CATALOG["gemma4-12b-unified"],key="future",name="Future",family="future")
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"geometry.json";p.write_text(json.dumps(asdict(spec)))
+            buf=io.StringIO()
+            with redirect_stdout(buf):
+                rc=packer.main(["--model","future","--spec-json",str(p),"--quant","Q4_0","--ctx","512t","--kv","q8_0","--json"])
+            self.assertEqual(rc,0)
+            result=json.loads(buf.getvalue())
+            self.assertEqual(result["model_key"],"future")
+            self.assertEqual(result["ctx_tokens"],512)
+            self.assertEqual(packer.parse_ctx_tokens("512"),512*1024)
+
     def test_cli_json_output_and_exit_codes(self) -> None:
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -238,6 +254,45 @@ class TestDualGpu28GbPacker(unittest.TestCase):
         self.assertLessEqual(plan.amd_vram_used_mib, 15872.0)
         self.assertLessEqual(plan.nv_vram_used_mib, 12157.0)
         self.assertEqual(plan.ssd_spill_mib, 0.0)
+
+    def test_optional_secondary_without_usable_scratch_does_not_reject_primary_fit(self):
+        spec=packer.MODEL_CATALOG["gemma4-12b-unified"]
+        p=packer.pack_model_dual_gpu(spec,"Q4_0",4096,kv_format="q8_0",nv_vram_cap_mib=0)
+        self.assertEqual(p.verdict,"PASS")
+        self.assertEqual(p.nv_vram_used_mib,0)
+
+    def test_explicit_weight_first_tier_budget_and_actual_primary_kv_capacity(self):
+        spec=packer.MODEL_CATALOG["qwen4-35b-a3b"]
+        ple=packer.pack_model_dual_gpu(spec,"IQ3_XXS",262144,kv_format="k8v4",ple_quant="Q4")
+        weights=packer.pack_model_dual_gpu(spec,"IQ3_XXS",262144,kv_format="k8v4",ple_quant="Q4",
+                                          residency_priority="weights")
+        self.assertGreaterEqual(weights.nv_weights_mib,ple.nv_weights_mib)
+        self.assertLessEqual(weights.ple_nv_vram_mib,ple.ple_nv_vram_mib)
+        self.assertLessEqual(weights.nv_vram_used_mib,weights.nv_vram_cap_mib)
+        from dataclasses import replace
+        # The entire AMD-only KV state cannot be placed across combined VRAM slots.
+        small=replace(packer.MODEL_CATALOG["gemma4-12b-unified"],
+                      global_kv_layers=4,global_kv_heads=4,global_head_dim=256)
+        plan=packer.pack_model_dual_gpu(small,"Q4_0",1048576,kv_format="fp16",
+                                      hw=packer.HardwareBudget(vram_cap_gib=4),nv_vram_cap_mib=30000)
+        self.assertGreater(plan.kv_ram_mib,0)
+        self.assertEqual(plan.kv_vram_mib,0)
+
+    def test_reverse_expert_allocator_matches_original_stable_selection(self):
+        import heapq
+        from dataclasses import replace
+        spec=replace(packer.MODEL_CATALOG["qwen4-35b-a3b"],n_moe_layers=7,experts_per_layer=31)
+        z,w=packer._default_zipf_scores(spec),packer._default_layer_weights(spec)
+        for clamped in range(1,spec.total_routed_experts):
+            floor=min(4,clamped//spec.n_moe_layers)
+            slots=[floor]*spec.n_moe_layers
+            heap=[(-w[i]*z[i][floor],i) for i in range(spec.n_moe_layers)]
+            heapq.heapify(heap)
+            for _ in range(clamped-floor*spec.n_moe_layers):
+                _,i=heapq.heappop(heap);slots[i]+=1
+                if slots[i]<spec.experts_per_layer:
+                    heapq.heappush(heap,(-w[i]*z[i][slots[i]],i))
+            self.assertEqual(packer.allocate_moe_slots(spec,clamped).layer_slots,tuple(slots))
 
     def test_muse_glimmer_q4km_256k_fp16_kv_and_dflash2_q8_0(self) -> None:
         spec = packer.MODEL_CATALOG["muse-glimmer-1.5-30b"]

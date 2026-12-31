@@ -1,4 +1,5 @@
 #include "nemochonk_backend.hpp"
+#include "cpu/nemochonk_packed_gguf_matrix.hpp"
 #include "nemochonk_dsa_lightning_indexer.hpp"
 
 #include <algorithm>
@@ -194,6 +195,7 @@ NemoChonkBackendStats CpuNemoChonkBackend::stats() const {
     st.dsa_kv_allocated_bytes += static_cast<uint64_t>(d.v_f32.capacity()) * sizeof(float);
     st.dsa_kv_allocated_bytes += static_cast<uint64_t>(d.idx_k_f32.capacity()) * sizeof(float);
   }
+  st.moe_ram_hits=packed_cpu_expert_reads_;
   for (const auto& tc : moe_tier_caches_) {
     st.moe_vram_hits += tc.vram_hits();
     st.moe_ram_hits += tc.ram_hits();
@@ -219,6 +221,7 @@ bool CpuNemoChonkBackend::init(const NemoChonkModelDims& dims,
   max_ctx_ = std::min<uint32_t>(opts.max_context_tokens, dims.max_position_embeddings);
   seq_len_ = 0U;
   state_epoch_ = 0ULL;
+  packed_cpu_expert_reads_=0;
 
   // Allocate GDP recurrent + conv4 states
   gdp_states_.clear();
@@ -728,7 +731,7 @@ bool CpuNemoChonkBackend::moe_512_top10_step(uint32_t moe_layer_idx,
                                              MoeStepDiagnostics* diag_out) {
   if (!initialized_ || moe_layer_idx >= dims_.num_moe_layers) return false;
   if (!x_in || !y_out || !weights.w_router || !weights.w_latent_down ||
-      !weights.w_latent_up || !weights.routed_experts) {
+      !weights.w_latent_up || (!weights.routed_experts && weights.packed_cpu_experts.empty())) {
     return false;
   }
 
@@ -737,6 +740,8 @@ bool CpuNemoChonkBackend::moe_512_top10_step(uint32_t moe_layer_idx,
       (weights.num_routed_experts != 0U) ? weights.num_routed_experts : dims_.moe_num_routed_experts;
   const uint32_t top_k = std::min<uint32_t>(dims_.moe_top_k, kMoeTopK);
   if (top_k == 0U || num_experts < top_k || num_experts > kMoeNumRoutedExperts) return false;
+  const bool wire_cpu=!weights.packed_cpu_experts.empty();
+  if(wire_cpu && weights.packed_cpu_experts.size()<num_experts)return false;
 
   const uint32_t latent_dim = dims_.moe_expert_latent_dim;
   const uint32_t expert_hidden = dims_.moe_expert_hidden_dim;
@@ -758,6 +763,12 @@ bool CpuNemoChonkBackend::moe_512_top10_step(uint32_t moe_layer_idx,
     for (uint32_t p = top_k; p < kMoeTopK; ++p) picks[p] = RoutedExpertPick{};
   }
 
+  if(wire_cpu)for(uint32_t p=0;p<top_k;++p) {
+    if(picks[p].weight!=0.0f &&
+       (picks[p].expert_id>=num_experts ||
+        !weights.packed_cpu_experts[picks[p].expert_id].compatible(latent_dim,expert_hidden)))return false;
+  }
+
   // Stage 2: Down-project into bottleneck latent space (dim -> latent_dim)
   gemv_f32(weights.w_latent_down, x_in, scratch_moe_latent_in_.data(), latent_dim, dim);
   std::fill(scratch_moe_latent_accum_.begin(), scratch_moe_latent_accum_.end(), 0.0f);
@@ -776,29 +787,38 @@ bool CpuNemoChonkBackend::moe_512_top10_step(uint32_t moe_layer_idx,
     const float route_w = sanitize_f32(picks[p].weight);
     if (eid >= num_experts) return false;
 
-    const bool is_vram_hit = tier_cache.access(eid, weights.promote_threshold);
+    const bool is_vram_hit = !wire_cpu && tier_cache.access(eid, weights.promote_threshold);
     if (is_vram_hit) {
       ++vram_hits;
     } else {
       ++ram_hits;
-    }
-
-    std::string_view codec = is_vram_hit ? weights.hot_expert_codec : weights.cold_expert_codec;
-    if (codec.empty()) {
-      codec = is_vram_hit ? weights.cold_expert_codec : weights.hot_expert_codec;
+      if(wire_cpu)++packed_cpu_expert_reads_;
     }
 
     if (route_w == 0.0f) continue;
 
-    auto*& entry=is_vram_hit ? hot_entry : cold_entry;
-    if (!entry) entry=dot_registry_.find(codec);
-    if (!entry || !cpu::run_bottleneck_expert_ffn_resolved(*entry,
+    if(wire_cpu) {
+      const auto& e=weights.packed_cpu_experts[eid];
+      scratch_moe_hidden_.resize(expert_hidden);
+      if(!e.up.gemv(scratch_moe_latent_in_,scratch_moe_hidden_,scratch_wire_row_))return false;
+      for(float& x:scratch_moe_hidden_)x=squared_relu_tanh_clamp16(x);
+      if(!e.down.gemv(scratch_moe_hidden_,scratch_moe_expert_out_,scratch_wire_row_))return false;
+    }else{
+      std::string_view codec = is_vram_hit ? weights.hot_expert_codec : weights.cold_expert_codec;
+      if (codec.empty()) {
+        codec = is_vram_hit ? weights.cold_expert_codec : weights.hot_expert_codec;
+      }
+
+      auto*& entry=is_vram_hit ? hot_entry : cold_entry;
+      if (!entry) entry=dot_registry_.find(codec);
+      if (!entry || !cpu::run_bottleneck_expert_ffn_resolved(*entry,
                                         weights.routed_experts[eid],
                                         scratch_moe_latent_in_.data(),
                                         scratch_moe_expert_out_.data(),
                                         bdims,
                                         &scratch_moe_hidden_)) {
-      return false;
+        return false;
+      }
     }
     for (uint32_t i = 0U; i < latent_dim; ++i) {
       scratch_moe_latent_accum_[i] =
@@ -848,10 +868,25 @@ bool CpuNemoChonkBackend::moe_512_top10_step(uint32_t moe_layer_idx,
 bool CpuNemoChonkBackend::dense_ffn_step(const float* x_in,
                                          const DenseFfnWeights& weights,
                                          float* y_out) {
-  if (!initialized_ || !x_in || !y_out || !weights.w_up || !weights.w_down) return false;
+  if (!initialized_ || !x_in || !y_out || (!weights.packed_wire && (!weights.w_up || !weights.w_down))) return false;
   const uint32_t dim = dims_.dim;
   const uint32_t hid = dims_.hidden_dim;
   scratch_dense_hidden_.resize(hid);
+
+  if(weights.packed_wire) {
+    const auto& w=*weights.packed_wire;
+    if(!w.compatible(dim,hid) ||
+       !w.up.gemv(std::span<const float>(x_in,dim),scratch_dense_hidden_,scratch_wire_row_))return false;
+    if(w.gate) {
+      scratch_dense_gate_.resize(hid);
+      if(!w.gate->gemv(std::span<const float>(x_in,dim),scratch_dense_gate_,scratch_wire_row_))return false;
+      for(uint32_t i=0;i<hid;++i)
+        scratch_dense_hidden_[i]=sanitize_f32(squared_relu_tanh_clamp16(scratch_dense_gate_[i])*scratch_dense_hidden_[i]);
+    }else{
+      for(float& x:scratch_dense_hidden_)x=squared_relu_tanh_clamp16(x);
+    }
+    return w.down.gemv(scratch_dense_hidden_,std::span<float>(y_out,dim),scratch_wire_row_);
+  }
 
   if (weights.w_gate != nullptr) {
     for (uint32_t j = 0U; j < hid; ++j) {
@@ -867,6 +902,23 @@ bool CpuNemoChonkBackend::dense_ffn_step(const float* x_in,
   }
 
   gemv_f32(weights.w_down, scratch_dense_hidden_.data(), y_out, dim, hid);
+  return true;
+}
+
+bool CpuNemoChonkBackend::lm_head_logits_packed(std::span<const float> hidden_in,
+                                               const cpu::PackedGgufCpuMatrixView& weight,
+                                               std::span<const float> bias,
+                                               std::span<float> logits_out) {
+  if(!initialized_ || hidden_in.size()!=dims_.dim ||
+     (!bias.empty() && bias.size()!=logits_out.size()))return false;
+  if(!bias.empty()) {
+    const std::less<const void*> lt{};
+    if(lt(bias.data(),logits_out.data()+logits_out.size()) &&
+       lt(logits_out.data(),bias.data()+bias.size())) return false;
+  }
+  if(!weight.gemv(hidden_in,logits_out,scratch_wire_row_))return false;
+  if(!bias.empty())for(size_t i=0;i<logits_out.size();++i)
+    logits_out[i]=sanitize_f32(logits_out[i]+sanitize_f32(bias[i]));
   return true;
 }
 

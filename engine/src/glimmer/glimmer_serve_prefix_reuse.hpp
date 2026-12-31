@@ -91,6 +91,10 @@ struct PrefixKvCacheState {
                        block * sizeof(int32_t)) == 0) {
       lcp += block;
     }
+    constexpr size_t tail_block=16;
+    while(min_len-lcp>=tail_block &&
+          std::memcmp(cached_tokens.data()+lcp,new_prompt.data()+lcp,tail_block*sizeof(int32_t))==0)
+      lcp+=tail_block;
     while (lcp < min_len && cached_tokens[lcp] == new_prompt[lcp]) {
       ++lcp;
     }
@@ -148,16 +152,23 @@ struct PrefixKvCacheState {
     if (max_cached_tokens && total > max_cached_tokens) {
       // Never retain a truncated view of live KV state.
       cached_tokens.clear();
-    } else if (kept && reused_tokens == kept && kept <= prompt_size &&
-               &prompt_tokens != &cached_tokens && &generated_tokens != &cached_tokens &&
-               std::memcmp(cached_tokens.data(), prompt_tokens.data(), kept * sizeof(int32_t)) == 0) {
-      // Recheck the public caller's reuse hint. Reserve both tails before mutation.
-      if (total > cached_tokens.capacity()) {
-        const size_t limit = max_cached_tokens ? max_cached_tokens : cached_tokens.max_size();
-        cached_tokens.reserve(std::max(total, std::min(limit, kept + kept / 2)));
+    } else if (&prompt_tokens != &cached_tokens && &generated_tokens != &cached_tokens) {
+      // The reuse hint can also identify a valid *partial* prefix. Verify the
+      // exact bytes, reserve before mutation, then retain just that prefix.
+      size_t common=std::min({reused_tokens,kept,prompt_size});
+      if (common && std::memcmp(cached_tokens.data(),prompt_tokens.data(),common*sizeof(int32_t))!=0)
+        common=0;
+      if (total>cached_tokens.capacity()) {
+        const size_t limit=max_cached_tokens?std::min(max_cached_tokens,cached_tokens.max_size()):cached_tokens.max_size();
+        const size_t grow=kept+std::min(kept/2,limit-std::min(kept,limit));
+        cached_tokens.reserve(std::max(total,std::min(limit,grow)));
       }
-      cached_tokens.insert(cached_tokens.end(), prompt_tokens.begin() + kept, prompt_tokens.end());
-      cached_tokens.insert(cached_tokens.end(), generated_tokens.begin(), generated_tokens.end());
+      // Even cold/diverging turns reuse existing capacity. int32_t insertion
+      // cannot throw after reserve. Aliasing public callers keep the old
+      // transactional temporary below.
+      cached_tokens.resize(common);
+      cached_tokens.insert(cached_tokens.end(),prompt_tokens.begin()+common,prompt_tokens.end());
+      cached_tokens.insert(cached_tokens.end(),generated_tokens.begin(),generated_tokens.end());
     } else {
       std::vector<int32_t> next_tokens;
       next_tokens.reserve(total);
@@ -260,33 +271,30 @@ struct CheckpointScheduleConfig {
     std::span<const size_t> positions, size_t tail, size_t system_end = 0U,
     const CheckpointScheduleConfig& cfg = CheckpointScheduleConfig{}) {
   std::vector<size_t> older;
-  older.reserve(positions.size());
+  older.reserve(positions.size() + size_t(positions.size()<older.max_size()));
   for (size_t p : positions) {
     if (p < tail) older.push_back(p);
   }
-  std::sort(older.begin(), older.end());
+  if (!std::is_sorted(older.begin(),older.end())) std::sort(older.begin(), older.end());
   older.erase(std::unique(older.begin(), older.end()), older.end());
 
-  std::vector<size_t> kept;
-  kept.push_back(tail);
-  for (size_t idx = older.size(); idx-- > 0;) {
-    const size_t pos = older[idx];
-    if (system_end > 0U && pos == system_end) {
-      kept.push_back(pos);
-      continue;
-    }
-    // Distance from this candidate to the nearest kept checkpoint to its right.
-    const size_t gap = (kept.back() > pos) ? (kept.back() - pos) : 0U;
-    const double growth = (cfg.growth > 0.0) ? cfg.growth : 0.0;
-    const double min_gap = std::max(
-        static_cast<double>(cfg.spacing),
-        growth * static_cast<double>(tail > kept.back() ? tail - kept.back() : 0U));
-    if (static_cast<double>(gap) >= min_gap) {
-      kept.push_back(pos);
+  // Fill selected positions from the right within the already sorted array.
+  // The write cursor always stays at/after the read cursor, so no unread
+  // position is overwritten and no second allocation or reversal is needed.
+  size_t write=older.size(),nearest=tail;
+  const double growth=cfg.growth>0.0?cfg.growth:0.0;
+  for (size_t idx=older.size();idx-- >0;) {
+    const size_t pos=older[idx];
+    const size_t gap=nearest>pos?nearest-pos:0U;
+    const double min_gap=std::max(static_cast<double>(cfg.spacing),
+        growth*static_cast<double>(tail>nearest?tail-nearest:0U));
+    if((system_end>0U&&pos==system_end)||static_cast<double>(gap)>=min_gap) {
+      older[--write]=pos;nearest=pos;
     }
   }
-  std::reverse(kept.begin(), kept.end());
-  return kept;
+  older.erase(older.begin(),older.begin()+static_cast<std::ptrdiff_t>(write));
+  older.push_back(tail);
+  return older;
 }
 
 }  // namespace strata::glimmer::serve_prefix

@@ -26,10 +26,14 @@ void drain_mock() {
     pending_mock.clear();
 }
 size_t copied_bytes = 0;
+const void* dead_source0=nullptr;
+const void* dead_source1=nullptr;
+int dead_source_reads=0;
 }
 extern "C" cudaError_t __wrap_cudaMemcpy(void* dst, const void* src, size_t n, cudaMemcpyKind) {
     if (++copy_calls == fail_copy) return cudaErrorInvalidValue;
     copied_bytes += n;
+    if(src&&(src==dead_source0||src==dead_source1))++dead_source_reads;
     if (defer_mock) pending_mock.push_back({dst, src, n});
     else std::memcpy(dst, src, n);
     return cudaSuccess;
@@ -265,6 +269,30 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
         ss.ple_prev[0] = ss.ple_prev[1] = -1;
         copy_calls = sync_calls = stream_sync_calls = fail_copy = fail_sync = 0;
     };
+    {
+        // Mock backend: compare the existing restore with the selectable
+        // dead-row H2D-once path. The source address check demonstrates
+        // that the second copy reads the already restored device row.
+        const char* prev=std::getenv("STRATA_CKPT_DEAD_D2D");
+        const bool had=prev!=nullptr;
+        const std::string saved=prev?prev:"";
+        dead_source0=first.st.idx_dead;dead_source1=last.st.idx_dead;
+        ::unsetenv("STRATA_CKPT_DEAD_D2D");
+        reset();dead_source_reads=0;
+        check(conversation_checkpoint_restore(image.live,ss,g,error)&&dead_source_reads==0,
+              "legacy checkpoint restore copies both rows from host");
+        const auto first_expected=first.data,last_expected=last.data;
+        const auto gdn_expected=gdn,history_expected=history;
+        ::setenv("STRATA_CKPT_DEAD_D2D","1",1);
+        reset();dead_source_reads=0;
+        check(conversation_checkpoint_restore(image.live,ss,g,error)&&dead_source_reads==2,
+              "opt-in restore copies each pooled row from its device dead row");
+        check(first.data==first_expected&&last.data==last_expected&&gdn==gdn_expected&&history==history_expected,
+              "dead-row D2D option preserves all restored running-state bytes");
+        dead_source0=dead_source1=nullptr;
+        if(had)::setenv("STRATA_CKPT_DEAD_D2D",saved.c_str(),1);
+        else ::unsetenv("STRATA_CKPT_DEAD_D2D");
+    }
     reset(); fail_sync = 1;
     check(conversation_snapshot_restore(image,ss,g,draft.st,error)==ConversationRestore::transfer_failed,
           "pre-transfer CUDA synchronization failure is fatal");

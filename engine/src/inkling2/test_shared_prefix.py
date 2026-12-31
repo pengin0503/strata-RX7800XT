@@ -74,6 +74,50 @@ class Engine:
             raise AssertionError(f"engine exit {self.p.returncode}")
 
 
+class CandidateFallback(unittest.TestCase):
+    def test_retry_safe_matches_plain(self):
+        with patch.dict(os.environ, {"INK_TEST_CANDIDATE": "safe"}):
+            retry = Engine()
+            try:
+                a = retry.request(A)
+                b = retry.request(B)
+            finally:
+                retry.close()
+        plain = Engine()
+        try:
+            self.assertEqual(a, plain.request(A))
+            self.assertEqual(b, plain.request(B))
+        finally:
+            plain.close()
+
+    def test_post_mutation_never_replays(self):
+        with patch.dict(os.environ, {"INK_TEST_CANDIDATE": "mutated"}):
+            proc = Engine()
+        try:
+            self.assertEqual(proc.request(A), "ERR fatal GPU error: candidate step already modified KV")
+            self.assertEqual(proc.p.wait(timeout=10), 1)
+        finally:
+            proc.p.stdin.close()
+            proc.p.stdout.close()
+
+    def test_hold_ordinary_path(self):
+        with patch.dict(os.environ, {"INK_TEST_HOLD": "1"}):
+            proc = Engine()
+        try:
+            proc.p.stdin.write("GENERATE holdreq 8 hold=2:62 " + ",".join(map(str,A)) + "\n")
+            proc.p.stdin.flush()
+            lines=[]
+            while True:
+                line=proc.p.stdout.readline()
+                self.assertTrue(line)
+                lines.append(line)
+                if line.startswith("DONE ") or line.startswith("ERR "): break
+            self.assertEqual(sum(line.startswith("T holdreq ") for line in lines),2)
+            self.assertTrue(lines[-1].startswith("DONE "), lines)
+        finally:
+            proc.close()
+
+
 class ImagePrefix(unittest.TestCase):
     def test_exact_continuation_and_image_text_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:

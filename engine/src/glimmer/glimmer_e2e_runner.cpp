@@ -574,7 +574,6 @@ class GlimmerE2EGpuRunner {
     // Load embedded BPE tokenizer from GGUF (allow large chat_template & 439,802 merges)
     std::string tok_err;
     tokenizer::TokenizerLimits tok_lim{};
-    tok_lim.max_merges = 1000000U;
     tok_lim.max_merge_bytes = 256U * 1024U;
     tok_lim.max_total_kv_bytes = 256ULL * 1024ULL * 1024ULL;
     tokenizer_loaded_ = tokenizer_.load_from_gguf_file(gguf_path, tok_lim, &tok_err);

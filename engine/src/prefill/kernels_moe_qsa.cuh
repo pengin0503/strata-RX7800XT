@@ -139,6 +139,14 @@ __global__ void __launch_bounds__(256, 4) gather_rows16_kernel(const uint16_t* _
     const int64_t r = i / per, j = i - r * per;
     reinterpret_cast<uint4*>(dst)[r * per + j] = reinterpret_cast<const uint4*>(x)[(int64_t) src[r] * per + j];
 }
+__global__ void __launch_bounds__(256, 4) gather_rows16_scalar_kernel(
+    const uint16_t* __restrict__ x, const int32_t* __restrict__ src,
+    uint16_t* __restrict__ dst, int64_t n, int64_t width) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n * width) return;
+    const int64_t r = i / width, c = i - r * width;
+    dst[i] = x[int64_t(src[r]) * width + c];
+}
 __global__ void __launch_bounds__(256, 4) moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                    const float* __restrict__ w, const float* __restrict__ shared,
                                    const float* __restrict__ sg, float* __restrict__ bo, int64_t T,

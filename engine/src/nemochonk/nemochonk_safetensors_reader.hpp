@@ -62,6 +62,8 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <span>
+#include <new>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -519,6 +521,13 @@ class SafetensorsShardReader {
     return read_tensor_bytes_resolved(find_tensor(name), name, out_bytes, err, max_bytes);
   }
 
+  // Caller-owned packed storage; reads only requested bytes, including
+  // large expert tensors that need not fit a temporary vector.
+  bool read_tensor_range(std::string_view name,uint64_t relative,std::span<uint8_t> out,
+                         std::string* err=nullptr) const {
+    return read_tensor_range_resolved(find_tensor(name),name,relative,out,err);
+  }
+
   bool read_scalar_f32(std::string_view name, float& out_val, std::string* err = nullptr) const {
     return read_scalar_f32_resolved(find_tensor(name), name, out_val, err);
   }
@@ -536,6 +545,25 @@ class SafetensorsShardReader {
  private:
   friend class ConsolidatedSafetensorsReader;
 
+  bool read_tensor_range_resolved(const SafetensorsTensorDescriptor* desc,std::string_view name,
+                                  uint64_t relative,std::span<uint8_t> out,std::string* err) const {
+    if(!file_.is_open() || !desc) {
+      if(err)*err="safetensors tensor not found or shard closed: "+std::string(name);
+      return false;
+    }
+    if(relative>desc->byte_length || out.size()>desc->byte_length-relative ||
+       desc->file_offset>file_size_ || relative>file_size_-desc->file_offset ||
+       out.size()>file_size_-desc->file_offset-relative) {
+      if(err)*err="safetensors tensor range exceeds payload: "+std::string(name);
+      return false;
+    }
+    if(!file_.read_exact_at(out.data(),out.size(),desc->file_offset+relative)) {
+      if(err)*err="short read while reading tensor range: "+std::string(name);
+      return false;
+    }
+    return true;
+  }
+
   bool read_tensor_bytes_resolved(const SafetensorsTensorDescriptor* desc,
                                  std::string_view name,
                          std::vector<uint8_t>& out_bytes,
@@ -551,7 +579,12 @@ class SafetensorsShardReader {
       return false;
     }
     if (!validate_payload_range(desc,name,max_bytes,err)) return false;
-    out_bytes.resize(static_cast<size_t>(desc->byte_length));
+    if(desc->byte_length>out_bytes.max_size()) {
+      if(err)*err="tensor exceeds output vector capacity";
+      return false;
+    }
+    try { out_bytes.resize(static_cast<size_t>(desc->byte_length)); }
+    catch(const std::bad_alloc&) { if(err)*err="tensor payload allocation failed";return false; }
     if (!read_payload(desc,name,out_bytes.data(),err)) {
       out_bytes.clear();
       return false;
@@ -726,6 +759,10 @@ class SafetensorsShardReader {
 
   bool validate_payload_range(const SafetensorsTensorDescriptor* desc,std::string_view name,
                               uint64_t max_bytes,std::string* err) const {
+    if(desc->file_offset>file_size_ || desc->byte_length>file_size_-desc->file_offset) {
+      if(err)*err="tensor range exceeds shard size: "+std::string(name);
+      return false;
+    }
     if (desc->byte_length > max_bytes) {
       if (err) *err = "tensor byte length exceeds safety cap: " + std::string(name);
       return false;
@@ -896,14 +933,25 @@ class ConsolidatedSafetensorsReader {
 
   bool read_tensor_bytes(std::string_view tensor_name,
                          std::vector<uint8_t>& out_bytes,
-                         std::string* err = nullptr) const {
+                         std::string* err = nullptr,
+                         uint64_t max_bytes=256ULL*1024ULL*1024ULL) const {
     const auto* bound = find_bound(tensor_name);
     if (!bound) {
       out_bytes.clear();
       if (err) *err = "tensor not found in weight_map: " + std::string(tensor_name);
       return false;
     }
-    return bound->shard->read_tensor_bytes_resolved(bound->desc, tensor_name, out_bytes, err);
+    return bound->shard->read_tensor_bytes_resolved(bound->desc, tensor_name, out_bytes, err,max_bytes);
+  }
+
+  bool read_tensor_range(std::string_view tensor_name,uint64_t relative,std::span<uint8_t> out,
+                         std::string* err=nullptr) const {
+    const auto* b=find_bound(tensor_name);
+    if(!b) {
+      if(err)*err="tensor not found in weight_map: "+std::string(tensor_name);
+      return false;
+    }
+    return b->shard->read_tensor_range_resolved(b->desc,tensor_name,relative,out,err);
   }
 
   bool read_scalar_f32(std::string_view tensor_name,

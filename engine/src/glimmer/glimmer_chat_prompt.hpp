@@ -2,6 +2,7 @@
 
 #include "glimmer_chat_template.hpp"
 #include "glimmer_tokenizer.hpp"
+#include <array>
 
 namespace strata::glimmer {
 
@@ -35,18 +36,37 @@ class ChatPromptCache {
       ids_.insert(ids_.end(), part.begin(), part.end());
       return true;
     };
+    auto append_header = [&](std::string_view header) {
+      // Common fixed headers recur in every request. Tokenizer is immutable
+      // for this cache; arbitrary role spellings still use the normal BPE path.
+      static constexpr std::array<std::string_view,4> common{"user","system","tool","developer"};
+      size_t idx=header_cache_.size();
+      if(header==assistant_header_)idx=0;
+      else if(header==default_role_)idx=1;
+      else for(size_t i=0;i<common.size();++i)if(header==common[i]){idx=i+2;break;}
+      if(idx==header_cache_.size())return append(header);
+      auto& entry=header_cache_[idx];
+      if(!entry.ready) {
+        if(!tok_.encode_with_workspace(header,entry.ids,false,nullptr,encode_workspace_)){
+          ids_.clear();previous_.clear();return false;
+        }
+        entry.ready=true;
+      }
+      ids_.insert(ids_.end(),entry.ids.begin(),entry.ids.end());
+      return true;
+    };
     for (const auto& message : messages.subspan(keep)) {
       const auto& [role, content] = message;
       ids_.push_back(SpecialTokens::kStart);
       const auto& header = role.empty() ? default_role_ : role;
-      if (!append(header == "assistant" ? assistant_header_ : header)) return ids_;
+      if (!append_header(header == "assistant" ? assistant_header_ : header)) return ids_;
       ids_.push_back(SpecialTokens::kMessage);
       if (!append(content)) return ids_;
       ids_.push_back(SpecialTokens::kEot);
       previous_.push_back({message, ids_.size()});
     }
     ids_.push_back(SpecialTokens::kStart);
-    if (!append(assistant_header_)) return ids_;
+    if (!append_header(assistant_header_)) return ids_;
     ids_.push_back(SpecialTokens::kMessage);
     return ids_;
   }
@@ -59,6 +79,8 @@ class ChatPromptCache {
   const tokenizer::GlimmerBpeTokenizer& tok_;
   std::string default_role_;
   std::string assistant_header_;
+  struct HeaderEntry {std::vector<int32_t> ids;bool ready=false;};
+  std::array<HeaderEntry,6> header_cache_{};
   std::vector<Entry> previous_;
   std::vector<int32_t> ids_;
   tokenizer::GlimmerBpeTokenizer::EncodeWorkspace encode_workspace_;

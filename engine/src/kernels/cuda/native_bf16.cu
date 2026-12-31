@@ -87,7 +87,7 @@ __device__ __forceinline__ void mmvf_chk_note(float a, float b, int blk, int t, 
     }
 }
 
-template <int BLOCK_SIZE>
+template <int BLOCK_SIZE, bool SCALAR = false>
 __global__ void __launch_bounds__(BLOCK_SIZE, (BLOCK_SIZE <= 128 ? 4 : 2)) bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                     float* __restrict__ y, int n_in, int fast) {
     constexpr int NW = BLOCK_SIZE > 32 ? BLOCK_SIZE / 32 : 1;
@@ -97,7 +97,17 @@ __global__ void __launch_bounds__(BLOCK_SIZE, (BLOCK_SIZE <= 128 ? 4 : 2)) bf16_
     const float2* inputs2 = reinterpret_cast<const float2*>(x);
     __shared__ alignas(16) float partials[NW];
     float acc = 0.0f;
-    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2560) {
+    if constexpr (SCALAR) {
+        // A row can be 2-byte aligned and activation 4-byte aligned. Keep
+        // each lane's ordered pairs and handle the final odd value once.
+        for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+            const int i = pair * 2;
+            acc = __fmaf_rn(f32_from_bf16(__ldg(row + i)), __ldg(x + i), acc);
+            acc = __fmaf_rn(f32_from_bf16(__ldg(row + i + 1)), __ldg(x + i + 1), acc);
+        }
+        if ((n_in & 1) && t == (n_in / 2) % BLOCK_SIZE)
+            acc = __fmaf_rn(f32_from_bf16(__ldg(row + n_in - 1)), __ldg(x + n_in - 1), acc);
+    } else if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2560) {
         // STRATA_SMALL_UNR bit 0: the router-shaped single-column read, five passes of one weight pair each (all in range), constant
         // trip count so the weight and activation loads of the five passes are in flight together.  The same FMAs in the same order.
         uint32_t wv[5];
@@ -700,7 +710,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream) {
     // exactly the conditions under which both calls would take the rows / multi kernels at the same block size
-    if (n_out < 64 || n_out > std::numeric_limits<int>::max() || n_tok < 2 || n_tok > 8 ||
+    if (n_out < 64 || n_out >= std::numeric_limits<int>::max() || n_tok < 2 || n_tok > 8 ||
         n_in <= 0 || n_in > std::numeric_limits<int>::max() || (n_in & 1) != 0 ||
         ldx < n_in || ldy < n_out || ldy_aux < 1 || (ldx & 1) != 0 ||
         x == nullptr || w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr ||
@@ -737,15 +747,32 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
-    if (n_tok == 1) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
-    if (mmvf_wave_on() && bf16_gemv_fp32_mmvf_wave(x, ldx, w, y, ldy, n_in, n_out, n_tok, stream)) return;   // STRATA_MMVF_WAVE=1
-    if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || n_in > std::numeric_limits<int>::max() ||
-        (n_in & 1) != 0 || n_out <= 0 || n_out > std::numeric_limits<int>::max() ||
-        ldx < n_in || ldy < n_out || (ldx & 1) != 0 ||
+    if (n_tok < 1 || n_in <= 0 || n_in > std::numeric_limits<int>::max() ||
+        n_out <= 0 || n_out > std::numeric_limits<int>::max() || ldx < n_in || ldy < n_out ||
         x == nullptr || w == nullptr || y == nullptr ||
-        (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
-        (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
-        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");
+        (reinterpret_cast<uintptr_t>(x) & 3u) || (reinterpret_cast<uintptr_t>(w) & 1u) ||
+        (reinterpret_cast<uintptr_t>(y) & 3u) ||
+        uint64_t(n_tok) > SIZE_MAX / sizeof(float) / uint64_t(ldx) ||
+        uint64_t(n_tok) > SIZE_MAX / sizeof(float) / uint64_t(ldy))
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: invalid dimensions, stride or pointer alignment");
+    if (n_tok == 1) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
+    const bool pair_aligned = (n_in & 1) == 0 && (ldx & 1) == 0 &&
+        (reinterpret_cast<uintptr_t>(x) & 7u) == 0 && (reinterpret_cast<uintptr_t>(w) & 3u) == 0;
+    if (!pair_aligned) {
+        for (int i = 0; i < n_tok; ++i)
+            bf16_gemv_fp32_mmvf(x + size_t(i) * ldx, w, y + size_t(i) * ldy, n_in, n_out, stream);
+        return;
+    }
+    if (n_tok > kWindowMaxT) {
+        for (int i = 0; i < n_tok;) {
+            const int chunk = n_tok - i < kWindowMaxT ? n_tok - i : kWindowMaxT;
+            bf16_gemv_fp32_mmvf_multi(x + size_t(i) * ldx, ldx, w, y + size_t(i) * ldy,
+                                     ldy, n_in, n_out, chunk, stream);
+            i += chunk;
+        }
+        return;
+    }
+    if (mmvf_wave_on() && bf16_gemv_fp32_mmvf_wave(x, ldx, w, y, ldy, n_in, n_out, n_tok, stream)) return;
     const cudaStream_t st = (cudaStream_t) stream;
 #if defined(__linux__) && defined(STRATA_USE_HIP)
     if (n_out == 256 && n_tok == 3 && ldx == n_in && ldy == n_out &&
@@ -798,14 +825,24 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
 
 void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
                          int64_t n_in, int64_t n_out, void* stream) {
-    if (n_in <= 0 || (n_in & 1) != 0 || n_in > std::numeric_limits<int>::max() ||
+    if (n_in <= 0 || n_in > std::numeric_limits<int>::max() ||
         n_out <= 0 || n_out > std::numeric_limits<int>::max())
-        throw std::invalid_argument("bf16_gemv_fp32_mmvf: require positive even n_in and positive n_out <= INT_MAX");
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf: require positive n_in and n_out <= INT_MAX");
     if (x == nullptr || w == nullptr || y == nullptr ||
-        (reinterpret_cast<uintptr_t>(x) & 7u) != 0 ||
-        (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
-        (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
+        (reinterpret_cast<uintptr_t>(x) & 3u) || (reinterpret_cast<uintptr_t>(w) & 1u) ||
+        (reinterpret_cast<uintptr_t>(y) & 3u))
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
+    if ((n_in & 1) || (reinterpret_cast<uintptr_t>(x) & 7u) || (reinterpret_cast<uintptr_t>(w) & 3u)) {
+#define STRATA_MMVF_SCALAR(N) case N: \
+        bf16_f32_mmvf_kernel<N, true><<<(unsigned) n_out, N, 0, (cudaStream_t) stream>>>(x, w, y, (int) n_in, 0); break
+        switch (mmvf_block_size(n_in)) {
+            STRATA_MMVF_SCALAR(32); STRATA_MMVF_SCALAR(64); STRATA_MMVF_SCALAR(96); STRATA_MMVF_SCALAR(128);
+            STRATA_MMVF_SCALAR(160); STRATA_MMVF_SCALAR(192); STRATA_MMVF_SCALAR(224); STRATA_MMVF_SCALAR(256);
+        }
+#undef STRATA_MMVF_SCALAR
+        check_mmvf_launch("bf16_gemv_fp32_mmvf_scalar");
+        return;
+    }
     if (mmvf_wave_on() && bf16_gemv_fp32_mmvf_wave(x, n_in, w, y, n_out, n_in, n_out, 1, stream)) return;   // STRATA_MMVF_WAVE=1
     const cudaStream_t st = (cudaStream_t) stream;
 #if defined(__linux__) && defined(STRATA_USE_HIP)
@@ -830,13 +867,17 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
 void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int ncols,
                               void* stream) {
     if (ncols <= 0 || n_in <= 0 || n_out <= 0) return;
-    // columns contiguous: the existing multi-row kernel (weight read once, each output bitwise its one-row call),
-    // up to 8 rows per launch
-    for (int c0 = 0; c0 < ncols; c0 += 8) {
-        const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+    // Wider compiled windows avoid rereading router weights for each group of 8.
+    // Existing opt-in wave/rows diagnostics retain their established dispatch.
+    const int group = kWindowMaxT > 8 && bf16_env_flag("STRATA_MMVF_COLS_WIDE") &&
+                      !mmvf_rows_on() && !mmvf_wave_on() && !bf16_env_flag("STRATA_MMVF_CHECK")
+                    ? kWindowMaxT : kVerifyNarrowT;
+    for (int c0 = 0; c0 < ncols;) {
+        const int nc = ncols - c0 < group ? ncols - c0 : group;
         if (nc == 1) bf16_gemv_fp32_mmvf(x + (size_t) c0 * n_in, w, y + (size_t) c0 * n_out, n_in, n_out, stream);
         else bf16_gemv_fp32_mmvf_multi(x + (size_t) c0 * n_in, n_in, w, y + (size_t) c0 * n_out, n_out, n_in, n_out, nc,
                                        stream);
+        c0 += nc;
     }
 }
 

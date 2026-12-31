@@ -14,6 +14,7 @@ from functools import lru_cache
 import heapq
 import json
 import math
+from pathlib import Path
 import re
 import sys
 from typing import Any, Mapping, Sequence
@@ -197,6 +198,50 @@ class ModelArchSpec:
     @property
     def total_routed_experts(self) -> int:
         return self.n_moe_layers * self.experts_per_layer if self.is_moe else 0
+
+
+def read_model_spec(path: Path) -> ModelArchSpec:
+    """Explicit physical model/quant geometry, without name-based catalog admission."""
+    raw=json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw,dict):raise ValueError("expected a model geometry object")
+    data=dict(raw)
+    for key in ("quants","ple_variants"):
+        variants=data.get(key,{})
+        if not isinstance(variants,dict):raise ValueError(f"{key} must map names to actual variants")
+        cls=QuantVariant if key=="quants" else PleVariant
+        result={}
+        for name,values in variants.items():
+            if not isinstance(values,dict):raise ValueError("invalid variant geometry")
+            fields={"name":name,**values}
+            if fields["name"]!=name:raise ValueError("variant name/key mismatch")
+            if cls is QuantVariant:
+                fields.setdefault("quality_score",0.0)
+            v=cls(**fields)
+            numbers=((v.weights_gib,v.eff_bpw,v.trunk_gib,v.strip_embd_save_mib) if cls is QuantVariant
+                     else (v.bits_per_param,v.ram_gib))
+            if any(type(x) not in (int,float) or not math.isfinite(x) or x<0 for x in numbers):
+                raise ValueError("invalid variant physical geometry")
+            if cls is QuantVariant and (v.weights_gib<=0 or v.eff_bpw<=0 or v.trunk_gib>v.weights_gib
+                                       or v.strip_embd_save_mib>v.weights_gib*MIB_PER_GIB):
+                raise ValueError("inconsistent quant footprint")
+            result[name]=v
+        data[key]=result
+    if not data["quants"]:raise ValueError("explicit geometry needs at least one actual quant footprint")
+    spec=ModelArchSpec(**data)
+    ints=(spec.n_layers,spec.hidden_dim,spec.native_ctx,spec.global_kv_layers,spec.global_kv_heads,
+          spec.global_head_dim,spec.swa_kv_layers,spec.swa_kv_heads,spec.swa_head_dim,spec.swa_window,
+          spec.n_kv_shared,spec.n_moe_layers,spec.experts_per_layer,spec.active_experts_per_tok)
+    numbers=(spec.total_params_b,spec.active_params_b,spec.runtime_scratch_mib,spec.mtp_head_mib,
+             spec.gdn_active_vram_mib,spec.ple_params_b,spec.ple_min_bits)
+    if (any(type(x) is not int or x<0 for x in ints) or min(ints[:3])<=0
+            or any(type(x) not in (int,float) or not math.isfinite(x) or x<0 for x in numbers)
+            or spec.total_params_b<=0 or spec.active_params_b<=0
+            or spec.global_kv_layers and not (spec.global_kv_heads and spec.global_head_dim)
+            or spec.swa_kv_layers and not (spec.swa_kv_heads and spec.swa_head_dim and spec.swa_window)
+            or spec.n_kv_shared>spec.swa_kv_layers
+            or spec.is_moe and not (spec.n_moe_layers and 0<spec.active_experts_per_tok<=spec.experts_per_layer)):
+        raise ValueError("incomplete or invalid physical model geometry")
+    return spec
 
 
 def _make_ple_variants(ple_params_b: float, *, exact_qwen4: bool = False) -> dict[str, PleVariant]:
@@ -429,14 +474,16 @@ class PackVerdict:
 
 
 def parse_ctx_tokens(raw: int | str) -> int:
-    """Parse context size such as 262144, '256K', '512k', or '1M' into tokens."""
+    """Historical bare small values are KiTokens; use 512t for exactly 512 tokens."""
     if isinstance(raw, bool):
         raise ValueError(f"Context tokens must be > 0, got {raw!r}")
     if isinstance(raw, int):
         val = raw * 1024 if raw <= 2048 else raw
     else:
         s = str(raw).strip().lower()
-        if s.endswith(("k", "m")):
+        if s.endswith("t"):
+            val=int(s[:-1])
+        elif s.endswith(("k", "m")):
             num = float(s[:-1])
             if not math.isfinite(num):
                 raise ValueError(f"Context tokens must be finite, got {raw!r}")
@@ -491,15 +538,32 @@ def allocate_moe_slots(spec: ModelArchSpec, total_slots: int, *, min_per_layer: 
     else:
         zipf, weights = _default_zipf_scores(spec), _default_layer_weights(spec)
         base_min = max(0, min(min_per_layer, clamped // n_layers, e_per_layer))
-        slots, remaining = [base_min] * n_layers, clamped - base_min * n_layers
-        heap = [(-(weights[i] * zipf[i][base_min]), i) for i in range(n_layers) if base_min < e_per_layer]
-        heapq.heapify(heap)
-        while remaining > 0 and heap:
-            _, i = heapq.heappop(heap)
-            slots[i] += 1
-            remaining -= 1
-            if slots[i] < e_per_layer:
-                heapq.heappush(heap, (-(weights[i] * zipf[i][slots[i]]), i))
+        remaining=clamped-base_min*n_layers
+        cold=total_experts-clamped
+        if remaining<=cold:
+            slots=[base_min]*n_layers
+            heap=[(-(weights[i]*zipf[i][base_min]),i) for i in range(n_layers) if base_min<e_per_layer]
+            heapq.heapify(heap)
+            while remaining>0 and heap:
+                _,i=heap[0]
+                slots[i]+=1
+                remaining-=1
+                if slots[i]<e_per_layer:
+                    heapq.heapreplace(heap,(-(weights[i]*zipf[i][slots[i]]),i))
+                else:heapq.heappop(heap)
+        else:
+            # Same concave greedy ordering, approached from the cold tail:
+            # lower score removed first; higher layer index removed on ties.
+            # Near full residency costs only O(cold experts log layers).
+            slots=[e_per_layer]*n_layers
+            heap=[(weights[i]*zipf[i][e_per_layer-1],-i) for i in range(n_layers) if e_per_layer>base_min]
+            heapq.heapify(heap)
+            while cold>0 and heap:
+                _,neg=heap[0];i=-neg
+                slots[i]-=1;cold-=1
+                if slots[i]>base_min:
+                    heapq.heapreplace(heap,(weights[i]*zipf[i][slots[i]-1],-i))
+                else:heapq.heappop(heap)
         hit_rate = sum(sum(zipf[i][: slots[i]]) for i in range(n_layers)) / float(n_layers)
     pinned = sum(slots)
     return MoePinSummary(
@@ -620,7 +684,7 @@ def pack_model(
     warnings: list[str] = []
 
     if qspec.is_fp8 or "FP8" in quant.upper():
-        violations.append("REJECTED_ON_GFX1101: RDNA 3 lacks native FP8 WMMA; use Q8_0 instead.")
+        warnings.append("FP8_NATIVE_WMMA_UNAVAILABLE_ON_GFX1101: verify actual conversion/kernel support; capacity remains an estimate.")
     if qspec.is_iq2_or_sub3:
         (violations if strict_kld_gate else warnings).append(
             f"KLD_POLICY_WARNING: {quant} is sub-3-bit/IQ2; verify against Fixed-Baseline KLD gate (<=0.005)."
@@ -700,6 +764,7 @@ def pack_model(
             "100%_VRAM_ALL_RESIDENT" if moe_pin.cold_slots == 0 and kv_ram_mib == 0.0
             else "MOE_100%_EXPERTS_VRAM_HYBRID_KV" if moe_pin.cold_slots == 0
             else "MOE_HYBRID_VRAM_HOT_EXPERTS" if moe_pin.pinned_slots > 0
+            else "MOE_HOST_EXPERTS_CAPACITY_ESTIMATE" if non_expert_vram<=vram_cap_mib
             else "VRAM_EXCEEDED_NON_EXPERT_CORE"
         )
 
@@ -709,9 +774,8 @@ def pack_model(
     vram_headroom_gib, free_ram_gib = hw.vram_cap_gib - vram_used_gib, hw.total_system_ram_gib - ram_used_gib
 
     vram_ok = vram_used_gib <= hw.vram_cap_gib + 1e-6
-    if spec.is_moe and moe_pin.pinned_slots == 0:
-        vram_ok = False
-        violations.append(f"ZERO_MOE_EXPERTS_IN_VRAM: No expert fits within the {hw.vram_cap_gib:.2f} GiB VRAM cap.")
+    if spec.is_moe and moe_pin.pinned_slots == 0 and vram_ok:
+        warnings.append("NO_RESIDENT_EXPERTS: capacity may fit in RAM; actual host expert backend and speed need verification.")
     if not vram_ok:
         violations.append(f"VRAM_CAP_EXCEEDED: {vram_used_gib:.2f} GiB > {hw.vram_cap_gib:.2f} GiB cap.")
     ram_ok = ram_used_gib <= hw.ram_cap_gib + 1e-6
@@ -737,7 +801,9 @@ def pack_model(
             "STRATA_Q6_PACKED": "1" if q6_q8_packed else "0", "STRATA_Q8_PACKED": "1" if q6_q8_packed else "0",
             "STRATA_Q8_INPLACE": "0" if q6_q8_packed else "1", "STRATA_STATETIER_INT8": "1" if statetier_int8 else "0",
         })
-    elif spec.family == "nemochonk":
+    elif spec is MODEL_CATALOG.get("nemochonk_nano_95b_a7b"):
+        # Only the explicit historical geometry preset has these DSA/shared
+        # expert constants. A future family member needs its own actual data.
         env_vars.update({
             "STRATA_NEMOCHONK_TRUNK_BLOCKS": "40",
             "STRATA_NEMOCHONK_GDP_LAYERS": "32",
@@ -852,6 +918,7 @@ def pack_model_dual_gpu(
     amd_safety_margin_mib: float = 192.0,
     strip_unused_embd: bool = True,
     dflash2_override_mib: float | None = None,
+    residency_priority: str = "ple",
 ) -> DualGpuPackPlan:
     """Plan 0-SSD 28 GB heterogeneous 2-GPU placement (RX 7800 XT + RTX 3060 12 GB).
 
@@ -864,8 +931,16 @@ def pack_model_dual_gpu(
     """
     if isinstance(ctx_tokens, bool) or ctx_tokens <= 0:
         raise ValueError(f"ctx_tokens must be > 0, got {ctx_tokens}")
-    if not (math.isfinite(nv_vram_cap_mib) and nv_vram_cap_mib > RTX3060_NV_SCRATCH_MIB):
-        raise ValueError(f"nv_vram_cap_mib must be > {RTX3060_NV_SCRATCH_MIB}, got {nv_vram_cap_mib}")
+    if type(nv_vram_cap_mib) not in (int,float) or not math.isfinite(nv_vram_cap_mib) or nv_vram_cap_mib<0:
+        raise ValueError("secondary VRAM budget must be finite and nonnegative")
+    for name,value in (("amd_safety_margin_mib",amd_safety_margin_mib),("dflash2_override_mib",dflash2_override_mib)):
+        if value is not None and (type(value) not in (int,float) or not math.isfinite(value) or value<0):
+            raise ValueError(f"{name} must be finite and nonnegative")
+    if residency_priority not in ("ple","weights"):
+        raise ValueError("residency_priority must be ple or weights")
+    for name,value in (("primary VRAM",hw.vram_cap_gib),("host RAM",hw.ram_cap_gib)):
+        if type(value) not in (int,float) or not math.isfinite(value) or value<=0:
+            raise ValueError(f"{name} budget must be positive and finite")
 
     kv_key = normalize_kv_format(kv_format)
     kv_spec = KV_FORMATS[kv_key]
@@ -874,7 +949,7 @@ def pack_model_dual_gpu(
     notes: list[str] = []
 
     if qspec.is_fp8 or "FP8" in quant.upper():
-        violations.append("REJECTED_ON_GFX1101: RDNA 3 lacks native FP8 WMMA; use Q8_0 instead.")
+        notes.append("FP8_NATIVE_WMMA_UNAVAILABLE_ON_GFX1101: verify actual conversion/kernel support; capacity remains an estimate.")
 
     resolved_ple: str | None = None
     ple_total_mib = 0.0
@@ -907,7 +982,7 @@ def pack_model_dual_gpu(
     ple_ram_mib = 0.0
     ple_placement = "NONE"
 
-    if ple_total_mib > 0.0:
+    if ple_total_mib > 0.0 and residency_priority=="ple":
         if ple_total_mib <= nv_avail_mib:
             ple_nv_mib = ple_total_mib
             ple_placement = "RTX3060_VRAM_100%_RESIDENT"
@@ -930,12 +1005,13 @@ def pack_model_dual_gpu(
     kv_vram_mib = total_kv_mib
     kv_ram_mib = 0.0
     kv_host_meta_mib = 0.0
-    if amd_fixed_mib + kv_vram_mib + total_weights_mib > amd_usable_mib + nv_free_for_weights:
+    if (amd_fixed_mib + kv_vram_mib > amd_usable_mib or
+            amd_fixed_mib + kv_vram_mib + total_weights_mib > amd_usable_mib + nv_free_for_weights):
         # Demote KV to pinned DDR5 RAM if even combined 28 GB VRAM cannot hold weights + KV
         kv_ram_mib = total_kv_mib
         kv_vram_mib = 0.0
         kv_host_meta_mib = kv_spec.host_meta_mib_per_256k * (ctx_tokens / 262144.0)
-        notes.append("KV demoted to pinned DDR5 RAM to keep maximum model weights in 28 GB VRAM.")
+        notes.append("KV planned in physical DDR5 RAM because primary-only KV/fixed buffers or total resident budget exceed available GPU memory; no automatic runtime spill.")
 
     amd_wt_cap = max(0.0, amd_usable_mib - amd_fixed_mib - kv_vram_mib)
     if total_weights_mib <= amd_wt_cap:
@@ -948,12 +1024,23 @@ def pack_model_dual_gpu(
         amd_weights_mib = min(total_weights_mib - nv_weights_mib, amd_wt_cap)
         ram_weights_mib = max(0.0, total_weights_mib - amd_weights_mib - nv_weights_mib)
 
+    if ple_total_mib>0 and residency_priority=="weights":
+        ple_nv_mib=min(ple_total_mib,max(0.0,nv_avail_mib-nv_weights_mib))
+        ple_ram_mib=ple_total_mib-ple_nv_mib
+        ple_placement=("RTX3060_VRAM_100%_RESIDENT" if ple_ram_mib==0 else
+                       "RTX3060_VRAM_HOT_SPLIT_RAM" if ple_nv_mib>0 else "DDR5_RAM")
+        notes.append("Explicit weight-first policy: fill secondary resident weight budget before PLE; retain remainder in physical RAM only.")
+    elif ple_total_mib>0 and ple_nv_mib==0:
+        ple_placement="DDR5_RAM"
+
     if ple_nv_mib > 0.0 and nv_weights_mib == 0.0:
         strategy = "PLE_RESIDENT_RTX3060"
     elif spec.is_moe and nv_weights_mib > 0.0:
         strategy = "MOE_EXPERT_SPLIT_2GPU"
     elif nv_weights_mib > 0.0:
         strategy = "FFN_COLUMN_SPLIT_2GPU"
+    elif ram_weights_mib>0:
+        strategy = "AMD_PLUS_RAM_CAPACITY_ESTIMATE"
     else:
         strategy = "SINGLE_AMD_SUFFICIENT"
 
@@ -961,11 +1048,11 @@ def pack_model_dual_gpu(
     nv_used_mib = (RTX3060_NV_SCRATCH_MIB + ple_nv_mib + nv_weights_mib) if (ple_nv_mib > 0.0 or nv_weights_mib > 0.0) else 0.0
     ram_used_mib = hw.os_baseline_ram_gib * MIB_PER_GIB + ple_ram_mib + kv_ram_mib + kv_host_meta_mib + ram_weights_mib
 
-    amd_ok = amd_used_mib <= amd_cap_mib + 1e-6
+    amd_ok = amd_used_mib <= amd_usable_mib + 1e-6
     nv_ok = nv_used_mib <= nv_vram_cap_mib + 1e-6
     ram_ok = ram_used_mib <= hw.ram_cap_mib + 1e-6
     if not amd_ok:
-        violations.append(f"AMD_VRAM_EXCEEDED: {amd_used_mib:.1f} MiB > {amd_cap_mib:.1f} MiB")
+        violations.append(f"AMD_VRAM_EXCEEDED: {amd_used_mib:.1f} MiB > {amd_usable_mib:.1f} MiB usable after explicit reserve")
     if not nv_ok:
         violations.append(f"NV_VRAM_EXCEEDED: {nv_used_mib:.1f} MiB > {nv_vram_cap_mib:.1f} MiB")
     if not ram_ok:
@@ -1027,13 +1114,15 @@ def _format_dual_gpu_human(p: DualGpuPackPlan) -> str:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="RX 7800 XT 0-SSD auto-packer. Use --vram-cap-gib 15 for display mode.")
-    p.add_argument("--model", choices=sorted(MODEL_CATALOG), default="qwen4-35b-a3b")
+    p.add_argument("--model",default="qwen4-35b-a3b",help="Catalog estimate or explicit model geometry")
+    p.add_argument("--spec-json",type=Path,help="Explicit ModelArchSpec JSON with actual quant footprint(s)")
     p.add_argument("--quant", default=None, help="Model quant (omit with --matrix to sweep all quants)")
     p.add_argument("--ple", default=None, help="PLE quant (Q4, Q5_1, Q8_0, or none)")
-    p.add_argument("--ctx", default="256K", help="Context length (e.g. 128K, 256K, 512K, 1M, or token count)")
+    p.add_argument("--ctx", default="256K", help="Context length (e.g. 128K, 1M, or 512t for exactly 512 tokens)")
     p.add_argument("--kv", default="k8v4", help="KV cache format (fp16, q8_0, k8v4, q4_0, block_gtq_3.5b, octave_3b)")
     p.add_argument("--gpu2", choices=["off", "rtx3060"], default="off", help="Enable 28 GB 2-GPU planner (RX 7800 XT + RTX 3060 12 GB)")
     p.add_argument("--nv-vram-cap-mib", type=float, default=RTX3060_SECONDARY_VRAM_CAP_MIB)
+    p.add_argument("--residency-priority",choices=("ple","weights"),default="ple",help="Explicit dual-GPU capacity plan: secondary PLE first (legacy) or weights first")
     p.add_argument("--vram-cap-gib", type=float, default=VRAM_HARD_CAP_GIB)
     p.add_argument("--ram-cap-gib", type=float, default=RAM_HARD_CAP_GIB)
     p.add_argument("--strict-kld-gate", action="store_true", help="Fail sub-3-bit/IQ2 quants under KLD gate")
@@ -1054,19 +1143,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not (math.isfinite(val) and val > 0.0):
                 raise ValueError(f"{flag} must be finite and > 0, got {val}")
         hw = HardwareBudget(vram_cap_gib=args.vram_cap_gib, ram_cap_gib=args.ram_cap_gib)
-        spec = (
-            build_gemma5_moe_spec(
+        if args.spec_json:
+            spec=read_model_spec(args.spec_json)
+        elif args.model not in MODEL_CATALOG:
+            raise ValueError(f"no catalog estimate for {args.model!r}; provide --spec-json with actual geometry")
+        else:
+            spec = (
+                build_gemma5_moe_spec(
                 total_params_b=args.gemma5_total_b, active_params_b=args.gemma5_active_b,
                 kv_mode=args.gemma5_kv_mode, ple_params_b=args.gemma5_ple_b,
                 native_ctx=max(131072, min(1048576, ctx_tokens)),
             )
-            if args.model == "gemma5-moe-template" else MODEL_CATALOG[args.model]
-        )
+                if args.model == "gemma5-moe-template" else MODEL_CATALOG[args.model]
+            )
         if args.gpu2 == "rtx3060":
             q = args.quant or next(iter(spec.quants))
             plan = pack_model_dual_gpu(
                 spec, q, ctx_tokens, kv_format=args.kv, ple_quant=args.ple,
-                hw=hw, nv_vram_cap_mib=args.nv_vram_cap_mib,
+                hw=hw, nv_vram_cap_mib=args.nv_vram_cap_mib,residency_priority=args.residency_priority,
             )
             if args.json:
                 d = asdict(plan)
@@ -1087,7 +1181,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         verdict = pack_model(spec, args.quant, ctx_tokens, kv_format=args.kv, ple_quant=args.ple, hw=hw, strict_kld_gate=args.strict_kld_gate)
         print(json.dumps(verdict_to_dict(verdict), indent=2, ensure_ascii=False, allow_nan=False) if args.json else _format_human(verdict))
         return 0 if verdict.verdict == "PASS" else 2
-    except ValueError as exc:
+    except (ValueError,TypeError,OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

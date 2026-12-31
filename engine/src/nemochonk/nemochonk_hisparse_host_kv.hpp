@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <list>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -622,34 +622,60 @@ class SparseMqaPrefillRebase {
       return res;
     }
 
-    const uint32_t q_global = prefix_cached_tokens_ + local_query_idx;
-    std::vector<uint32_t> filtered;
-    filtered.reserve(std::min<size_t>(raw_global_candidates.size(), static_cast<size_t>(top_k)));
-    for (uint32_t pos : raw_global_candidates) {
-      if (pos <= q_global) {
-        filtered.push_back(pos);
-      }
-    }
-
-    return finish_selection(local_query_idx, std::move(filtered), top_k);
+    const uint32_t q_global=prefix_cached_tokens_+local_query_idx;
+    return finish_selection(local_query_idx,causal_recent(raw_global_candidates,q_global,0U,top_k));
   }
 
  private:
-  RebasedChunkSelection finish_selection(uint32_t local_query_idx, std::vector<uint32_t> filtered,
-                                         uint32_t top_k) const {
-    RebasedChunkSelection res{};
-    res.query_global_pos = prefix_cached_tokens_ + local_query_idx;
-    res.chunk_start_offset = prefix_cached_tokens_;
-    res.chunk_len = chunk_len_;
-    if (!std::is_sorted(filtered.begin(), filtered.end()))
-      std::sort(filtered.begin(), filtered.end());
-    filtered.erase(std::unique(filtered.begin(), filtered.end()), filtered.end());
-    if (filtered.size() > static_cast<size_t>(top_k)) {
-      // Keep the most recent causal positions if caller passed more than top_k.
-      const size_t drop = filtered.size() - static_cast<size_t>(top_k);
-      filtered.erase(filtered.begin(),
-                     filtered.begin() + static_cast<std::ptrdiff_t>(drop));
+  static void trim_recent(std::vector<uint32_t>& values,size_t limit) {
+    if(!std::is_sorted(values.begin(),values.end()))std::sort(values.begin(),values.end());
+    values.erase(std::unique(values.begin(),values.end()),values.end());
+    if(values.size()>limit)
+      values.erase(values.begin(),values.end()-static_cast<std::ptrdiff_t>(limit));
+  }
+
+  static std::vector<uint32_t> causal_recent(std::span<const uint32_t> input,uint32_t causal_max,
+                                              uint32_t offset,uint32_t top_k) {
+    std::vector<uint32_t> out;
+    const size_t k=std::min<size_t>(top_k,input.size());
+    if(!k)return out;
+    // The Lightning indexer normally returns sorted IDs. Reverse from the
+    // last causal row and stop at K unique IDs, not a whole-history copy.
+    if(std::is_sorted(input.begin(),input.end())) {
+      out.reserve(k);
+      auto at=std::upper_bound(input.begin(),input.end(),causal_max);
+      while(at!=input.begin() && out.size()<k) {
+        const uint32_t id=*--at+offset;
+        if(out.empty()||out.back()!=id)out.push_back(id);
+      }
+      std::reverse(out.begin(),out.end());
+      return out;
     }
+    // Arbitrarily long unsorted input: bound workspace to 2K, deduplicate
+    // before dropping old rows. A discarded smaller position cannot become
+    // one of the latest K unique positions by adding further candidates.
+    const size_t batch=k+std::min(k,input.size()-k);
+    out.reserve(batch);
+    uint32_t floor=0;
+    bool full=false;
+    for(uint32_t pos:input)if(pos<=causal_max) {
+      const uint32_t id=pos+offset;
+      if(full && id<=floor)continue;
+      out.push_back(id);
+      if(out.size()==batch) {
+        trim_recent(out,k);
+        if(out.size()==k){full=true;floor=out.front();}
+      }
+    }
+    trim_recent(out,k);
+    return out;
+  }
+
+  RebasedChunkSelection finish_selection(uint32_t local_query_idx,std::vector<uint32_t> filtered) const {
+    RebasedChunkSelection res{};
+    res.query_global_pos=prefix_cached_tokens_+local_query_idx;
+    res.chunk_start_offset=prefix_cached_tokens_;
+    res.chunk_len=chunk_len_;
 
     res.global_topk_rows = std::move(filtered);
     res.host_page_ids.resize(res.global_topk_rows.size());
@@ -673,11 +699,8 @@ class SparseMqaPrefillRebase {
       return {};
     }
     if (top_k == 0U) return {};
-    std::vector<uint32_t> global_candidates;
-    global_candidates.reserve(local_indices.size());
-    for (uint32_t idx : local_indices)
-      if (idx <= local_query_idx) global_candidates.push_back(prefix_cached_tokens_ + idx);
-    return finish_selection(local_query_idx, std::move(global_candidates), top_k);
+    return finish_selection(local_query_idx,
+        causal_recent(local_indices,local_query_idx,prefix_cached_tokens_,top_k));
   }
 
  private:
@@ -838,7 +861,7 @@ class HiSparseHostKvPool {
     const uint64_t effective_page_budget =
         checked_mul_u64(page_bytes_all_layers_, host_replica_mult, &ovf);
 
-    if (ovf || gpu_hot_bytes > cfg_.max_gpu_vram_bytes ||
+    if (ovf || !row_bytes_all_layers_ || page_bytes_all_layers_ > std::numeric_limits<size_t>::max() || gpu_hot_bytes > cfg_.max_gpu_vram_bytes ||
         gpu_hot_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
         effective_page_budget == 0ULL || effective_page_budget > cfg_.max_host_ram_bytes) {
       valid_ = false;
@@ -864,9 +887,9 @@ class HiSparseHostKvPool {
                            static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
 
     gpu_slot_to_token_.assign(cfg_.gpu_hot_cache_rows, kInvalidToken);
-    gpu_slot_lru_it_.resize(cfg_.gpu_hot_cache_rows);
+    gpu_lru_.resize(cfg_.gpu_hot_cache_rows);
 
-    gpu_slabs_.push_back({0U, std::vector<uint8_t>(cfg_.allocate_backing_storage ? static_cast<size_t>(gpu_hot_bytes) : 0U)});
+    gpu_slabs_.push_back({0U, alloc_bytes(static_cast<size_t>(gpu_hot_bytes))});
 
     valid_ = true;
   }
@@ -913,13 +936,14 @@ class HiSparseHostKvPool {
     }
 
     if (cfg_.allocate_backing_storage) {
-      uint8_t* dst = host_pages_[page_id].data() +
+      uint8_t* dst = host_pages_[page_id].get() +
                      static_cast<size_t>(offset_in_page) *
                          static_cast<size_t>(row_bytes_all_layers_);
       std::memcpy(dst, row_bytes.data(), static_cast<size_t>(row_bytes_all_layers_));
     }
 
     ++seq_len_;
+    update_window_start();
     if (promote_to_gpu_hot) {
       bool was_hit = false;
       (void)touch_or_insert_gpu_hot(token_idx, /*pin_local=*/true, &was_hit);
@@ -942,7 +966,8 @@ class HiSparseHostKvPool {
     if (length == 0) {
       host_pages_.clear();
       token_to_gpu_slot_.clear();
-      lru_order_.clear();
+      oldest_slot_=newest_slot_=kInvalidSlot;
+      outside_count_=0;
       recycled_slots_.clear();
       std::fill_n(gpu_slot_to_token_.begin(), next_free_slot_, kInvalidToken);
       next_free_slot_ = 0U;
@@ -951,7 +976,8 @@ class HiSparseHostKvPool {
       auto forget = [&](auto it) {
         uint32_t slot = it->second;
         recycled_slots_.push_back(slot);
-        lru_order_.erase(gpu_slot_lru_it_[slot]);
+        unlink_lru(slot);
+        if(it->first<window_start_) --outside_count_;
         gpu_slot_to_token_[slot] = kInvalidToken;
         return token_to_gpu_slot_.erase(it);
       };
@@ -968,16 +994,11 @@ class HiSparseHostKvPool {
       }
       const uint32_t keep_pages = static_cast<uint32_t>(ceil_div_u64(length, cfg_.sparse_block_tokens));
       host_pages_.resize(keep_pages);
-      uint32_t partial = length % cfg_.sparse_block_tokens;
-      if (partial && cfg_.allocate_backing_storage) {
-        auto& tail = host_pages_.back();
-        size_t first = static_cast<size_t>(partial * row_bytes_all_layers_);
-        size_t bytes = static_cast<size_t>(std::min(seq_len_ - length, cfg_.sparse_block_tokens - partial)
-                                           * row_bytes_all_layers_);
-        std::memset(tail.data() + first, 0, bytes);
-      }
+      // Inaccessible rejected rows need not be scrubbed. Every append
+      // publishes a fully written row, including synthetic zero bulk rows.
     }
     seq_len_ = length;
+    update_window_start();
     trim_unused_slabs(keep_for_tokens);
     return true;
   }
@@ -998,7 +1019,19 @@ class HiSparseHostKvPool {
         return false;
       }
     }
+    // New pages are uninitialized: fill only the rows we actually publish.
+    // Previously rewinds scrubbed tails even when immediately overwritten.
+    if(cfg_.allocate_backing_storage) {
+      for(uint32_t at=seq_len_;at<new_seq_len;) {
+        const uint32_t off=at%cfg_.sparse_block_tokens;
+        const uint32_t n=std::min(new_seq_len-at,cfg_.sparse_block_tokens-off);
+        std::memset(host_pages_[at/cfg_.sparse_block_tokens].get()+size_t(off*row_bytes_all_layers_),
+                    0,size_t(n*row_bytes_all_layers_));
+        at+=n;
+      }
+    }
     seq_len_ = new_seq_len;
+    update_window_start();
 
     if (promote_tail_local_window) {
       const uint32_t win = std::min(seq_len_, cfg_.local_window_tokens);
@@ -1032,7 +1065,7 @@ class HiSparseHostKvPool {
     if (page_id >= host_pages_.size()) {
       return {};
     }
-    const uint8_t* ptr = host_pages_[page_id].data() +
+    const uint8_t* ptr = host_pages_[page_id].get() +
                          static_cast<size_t>(offset_in_page) *
                              static_cast<size_t>(row_bytes_all_layers_);
     return std::span<const uint8_t>(ptr, static_cast<size_t>(row_bytes_all_layers_));
@@ -1062,7 +1095,8 @@ class HiSparseHostKvPool {
     const uint32_t local_window_start =
         (seq_len_ > cfg_.local_window_tokens) ? (seq_len_ - cfg_.local_window_tokens) : 0U;
 
-    std::vector<uint32_t> rows;
+    auto& rows=gather_rows_;
+    rows.clear();
     rows.reserve(selected_topk_rows.size() +
                  (include_local_window ? static_cast<size_t>(seq_len_ - local_window_start) : 0U));
     for (uint32_t tok : selected_topk_rows) {
@@ -1093,7 +1127,7 @@ class HiSparseHostKvPool {
     // Lazily scan LRU only when the first miss actually needs a victim.
     // Every inserted/touched row belongs to this request, so the relative
     // order of unprotected victims remains unchanged throughout the gather.
-    GatherVictims victims{rows, {}, {}, 0, 0, false};
+    GatherVictims victims{rows, gather_outside_, gather_inside_, 0, 0, false};
 
     plan.entries.reserve(rows.size());
     for (uint32_t tok : rows) {
@@ -1143,11 +1177,7 @@ class HiSparseHostKvPool {
       return false;
     }
     while (host_pages_.size() <= static_cast<size_t>(page_id)) {
-      if (cfg_.allocate_backing_storage) {
-        host_pages_.emplace_back(static_cast<size_t>(page_bytes_all_layers_), 0U);
-      } else {
-        host_pages_.emplace_back();
-      }
+      host_pages_.push_back(alloc_bytes(static_cast<size_t>(page_bytes_all_layers_)));
     }
     return true;
   }
@@ -1168,7 +1198,7 @@ class HiSparseHostKvPool {
     recycled_slots_.erase(std::remove_if(recycled_slots_.begin(), recycled_slots_.end(),
         [&](uint32_t s) { return s >= gpu_capacity_rows_; }), recycled_slots_.end());
     gpu_slot_to_token_.resize(gpu_capacity_rows_);
-    gpu_slot_lru_it_.resize(gpu_capacity_rows_);
+    gpu_lru_.resize(gpu_capacity_rows_);
     cfg_.gpu_hot_cache_rows = gpu_capacity_rows_;
   }
 
@@ -1183,11 +1213,11 @@ class HiSparseHostKvPool {
     if (new_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return false;
     try {
       gpu_slot_to_token_.resize(static_cast<size_t>(target), kInvalidToken);
-      gpu_slot_lru_it_.resize(static_cast<size_t>(target));
+      gpu_lru_.resize(static_cast<size_t>(target));
       // Metadata-only runs keep identical slab boundaries without payload.
       const size_t delta = cfg_.allocate_backing_storage
           ? static_cast<size_t>((target - gpu_capacity_rows_) * row_bytes_all_layers_) : 0U;
-      gpu_slabs_.push_back({gpu_capacity_rows_, std::vector<uint8_t>(delta)});
+      gpu_slabs_.push_back({gpu_capacity_rows_, alloc_bytes(delta)});
     } catch (...) {
       return false;
     }
@@ -1196,7 +1226,41 @@ class HiSparseHostKvPool {
     return true;
   }
 
-  struct GpuSlab { uint32_t first; std::vector<uint8_t> bytes; };
+  // Payload is private until a token or slot is published. Avoid writing
+  // entire unused pages/slabs at allocation, especially on long contexts.
+  std::unique_ptr<uint8_t[]> alloc_bytes(size_t n) const {
+    return cfg_.allocate_backing_storage ? std::make_unique_for_overwrite<uint8_t[]>(n) : nullptr;
+  }
+  struct GpuSlab { uint32_t first; std::unique_ptr<uint8_t[]> bytes; };
+  struct SlotLinks { uint32_t prev=kInvalidSlot,next=kInvalidSlot; };
+  void unlink_lru(uint32_t s) noexcept {
+    const auto [p,n]=gpu_lru_[s];
+    if(p!=kInvalidSlot)gpu_lru_[p].next=n;else oldest_slot_=n;
+    if(n!=kInvalidSlot)gpu_lru_[n].prev=p;else newest_slot_=p;
+    gpu_lru_[s]={};
+  }
+  void push_recent(uint32_t s) noexcept {
+    gpu_lru_[s]={newest_slot_,kInvalidSlot};
+    if(newest_slot_!=kInvalidSlot)gpu_lru_[newest_slot_].next=s;else oldest_slot_=s;
+    newest_slot_=s;
+  }
+  // Maintain only a count, not a second ordered structure. Window changes
+  // touch just crossing positions, or scan residents if the jump is larger.
+  // Knowing there are no outside-window victims makes all-local insertion
+  // O(1), even when the recent window is much larger than the cache.
+  void update_window_start() noexcept {
+    const uint32_t next=seq_len_>cfg_.local_window_tokens ? seq_len_-cfg_.local_window_tokens : 0U;
+    const uint32_t lo=std::min(window_start_,next),hi=std::max(window_start_,next);
+    if(hi-lo<=token_to_gpu_slot_.size()) {
+      for(uint32_t t=lo;t<hi;++t)if(token_to_gpu_slot_.contains(t)) {
+        if(next>window_start_)++outside_count_;else --outside_count_;
+      }
+    }else{
+      outside_count_=0;
+      for(const auto& [t,slot]:token_to_gpu_slot_)if(t<next)++outside_count_;
+    }
+    window_start_=next;
+  }
   size_t gpu_slab_for(uint32_t slot) const noexcept {
     if (gpu_slabs_.size()==1U) return 0U;
     const auto next = std::upper_bound(gpu_slabs_.begin()+1,gpu_slabs_.end(),slot,
@@ -1205,11 +1269,11 @@ class HiSparseHostKvPool {
   }
   const uint8_t* gpu_slot_bytes(uint32_t slot) const noexcept {
     const auto& slab = gpu_slabs_[gpu_slab_for(slot)];
-    return slab.bytes.data() + static_cast<size_t>((slot-slab.first)*row_bytes_all_layers_);
+    return slab.bytes.get() + static_cast<size_t>((slot-slab.first)*row_bytes_all_layers_);
   }
   uint8_t* gpu_slot_bytes(uint32_t slot) noexcept {
     auto& slab = gpu_slabs_[gpu_slab_for(slot)];
-    return slab.bytes.data() + static_cast<size_t>((slot-slab.first)*row_bytes_all_layers_);
+    return slab.bytes.get() + static_cast<size_t>((slot-slab.first)*row_bytes_all_layers_);
   }
 
   void copy_host_row_to_gpu_slot(uint32_t token_idx, uint32_t slot) noexcept {
@@ -1218,7 +1282,7 @@ class HiSparseHostKvPool {
     }
     const uint32_t page_id = token_idx / cfg_.sparse_block_tokens;
     const uint32_t offset_in_page = token_idx % cfg_.sparse_block_tokens;
-    const uint8_t* src = host_pages_[page_id].data() +
+    const uint8_t* src = host_pages_[page_id].get() +
                          static_cast<size_t>(offset_in_page) *
                              static_cast<size_t>(row_bytes_all_layers_);
     uint8_t* dst = gpu_slot_bytes(slot);
@@ -1234,7 +1298,8 @@ class HiSparseHostKvPool {
 
   struct GatherVictims {
     std::span<const uint32_t> protected_rows;
-    std::vector<uint32_t> outside, inside;
+    std::vector<uint32_t>& outside;
+    std::vector<uint32_t>& inside;
     size_t outside_at = 0, inside_at = 0;
     bool built = false;
   };
@@ -1246,7 +1311,8 @@ class HiSparseHostKvPool {
     auto it = token_to_gpu_slot_.find(token_idx);
     if (it != token_to_gpu_slot_.end()) {
       const uint32_t slot = it->second;
-      lru_order_.splice(lru_order_.end(), lru_order_, gpu_slot_lru_it_[slot]);
+      unlink_lru(slot);
+      push_recent(slot);
       if (out_was_hit != nullptr) *out_was_hit = true;
       return slot;
     }
@@ -1264,8 +1330,8 @@ class HiSparseHostKvPool {
       const uint32_t slot = recycled_slots_.empty() ? next_free_slot_++ : recycled_slots_.back();
       if (!recycled_slots_.empty()) recycled_slots_.pop_back();
       gpu_slot_to_token_[slot] = token_idx;
-      lru_order_.push_back(slot);
-      gpu_slot_lru_it_[slot] = std::prev(lru_order_.end());
+      push_recent(slot);
+      if(token_idx<window_start_)++outside_count_;
       token_to_gpu_slot_.emplace(token_idx, slot);
       copy_host_row_to_gpu_slot(token_idx, slot);
       return slot;
@@ -1279,12 +1345,15 @@ class HiSparseHostKvPool {
         victims->built = true;
         // Slot IDs are dense even at 1M token positions; one byte per
         // live slot replaces thousands of binary searches and node allocations.
-        std::vector<uint8_t> protected_slots(next_free_slot_, 0);
+        victims->outside.clear();
+        victims->inside.clear();
+        auto& protected_slots=gather_protected_slots_;
+        protected_slots.assign(next_free_slot_,0);
         for (uint32_t tok : victims->protected_rows) {
           auto it = token_to_gpu_slot_.find(tok);
           if (it != token_to_gpu_slot_.end()) protected_slots[it->second] = 1;
         }
-        for (uint32_t s : lru_order_) {
+        for (uint32_t s=oldest_slot_;s!=kInvalidSlot;s=gpu_lru_[s].next) {
           const uint32_t resident = gpu_slot_to_token_[s];
           if (protected_slots[s]) continue;
           (resident < local_window_start ? victims->outside : victims->inside).push_back(s);
@@ -1292,8 +1361,10 @@ class HiSparseHostKvPool {
       }
       if (victims->outside_at < victims->outside.size()) victim = victims->outside[victims->outside_at++];
       else if (victims->inside_at < victims->inside.size()) victim = victims->inside[victims->inside_at++];
+    } else if(outside_count_==0) {
+      victim=oldest_slot_;
     } else {
-      for (uint32_t s : lru_order_) {
+      for (uint32_t s=oldest_slot_;s!=kInvalidSlot;s=gpu_lru_[s].next) {
         if (victim == kInvalidSlot) victim = s;
         if (gpu_slot_to_token_[s] < local_window_start) { victim=s; break; }
       }
@@ -1303,10 +1374,15 @@ class HiSparseHostKvPool {
     }
 
     const uint32_t evicted_token = gpu_slot_to_token_[victim];
-    token_to_gpu_slot_.erase(evicted_token);
+    // Recycle the hash node too: no allocation per full-cache miss.
+    auto map_node=token_to_gpu_slot_.extract(evicted_token);
+    map_node.key()=token_idx;
+    token_to_gpu_slot_.insert(std::move(map_node));
+    if(evicted_token<window_start_)--outside_count_;
+    if(token_idx<window_start_)++outside_count_;
     gpu_slot_to_token_[victim] = token_idx;
-    lru_order_.splice(lru_order_.end(), lru_order_, gpu_slot_lru_it_[victim]);
-    token_to_gpu_slot_.emplace(token_idx, victim);
+    unlink_lru(victim);
+    push_recent(victim);
     copy_host_row_to_gpu_slot(token_idx, victim);
     return victim;
   }
@@ -1322,11 +1398,14 @@ class HiSparseHostKvPool {
   uint32_t seq_len_ = 0U;
   std::vector<uint32_t> recycled_slots_;
   uint32_t next_free_slot_ = 0U;
-  std::vector<std::vector<uint8_t>> host_pages_{};
+  std::vector<std::unique_ptr<uint8_t[]>> host_pages_{};
   std::vector<GpuSlab> gpu_slabs_{};
   std::vector<uint32_t> gpu_slot_to_token_{};
-  std::list<uint32_t> lru_order_{};
-  std::vector<std::list<uint32_t>::iterator> gpu_slot_lru_it_{};
+  std::vector<SlotLinks> gpu_lru_{};
+  std::vector<uint32_t> gather_rows_,gather_outside_,gather_inside_;
+  std::vector<uint8_t> gather_protected_slots_;
+  uint32_t oldest_slot_=kInvalidSlot,newest_slot_=kInvalidSlot;
+  uint32_t window_start_=0,outside_count_=0;
   std::unordered_map<uint32_t, uint32_t> token_to_gpu_slot_{};
 };
 

@@ -26,6 +26,44 @@ class Reuse(unittest.TestCase):
             self.assertNotEqual(a.key,key().key)
             self.assertFalse(a.current())
 
+    def test_identity_template_matches_previous_canonical_key_and_reuses_common_state(self):
+        import hashlib,json
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);exe=root/"fixture";exe.write_bytes(b"fixture")
+            lib=root/"lib";lib.mkdir();dep=lib/"dep.so";dep.write_bytes(b"dependency")
+            env={"A":"value","LD_LIBRARY_PATH":str(lib)}
+            template=c.identity_template(exe,env,root,"hip","GPU","boot",[dep])
+            for args in ([str(exe),"--shape=32x4"],[str(exe),"--shape=64x7"]):
+                proof=template.make(args)
+                old=dict(version=2,argv=args,env=env,cwd=str(root),backend="hip",gpu="GPU",boot="boot",
+                         files=[(str(p),f.sha256) for p,f in proof.files],
+                         loader=[(str(p),stamp) for p,stamp in proof.watched])
+                self.assertEqual(proof.key,hashlib.sha256(json.dumps(old,sort_keys=True).encode()).hexdigest())
+                self.assertTrue(proof.current())
+            dep.write_bytes(b"mutated")
+            self.assertFalse(template.make([str(exe)]).current())
+
+    def test_batched_readelf_preserves_per_file_origin(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);a=root/"a"/"kernel";b=root/"b"/"lib.so"
+            out=f"\nFile: {a}\n0x00 (RUNPATH) Library runpath: [$ORIGIN/first]\nFile: {b}\n0x00 (RPATH) Library rpath: [${{ORIGIN}}/second]\n"
+            with patch.object(c.subprocess,"run",return_value=subprocess.CompletedProcess([],0,stdout=out,stderr="")) as run:
+                self.assertEqual(c._elf_search_dirs([a,b],{}),{a.parent/"first",b.parent/"second"})
+                self.assertEqual(run.call_count,1)
+
+    def test_receipt_hardlink_and_replaced_private_directory_are_not_trusted(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);cache=c.ReceiptStore(root/"receipts");k="a"*64
+            cache.save(k,"valid")
+            os.link(cache.path(k),root/"alias")
+            self.assertIsNone(cache.find(k,lambda _:True))
+            (root/"alias").unlink()
+            self.assertIsNotNone(cache.find(k,lambda _:True))
+            cache.root.rename(root/"old")
+            cache.root.mkdir(mode=0o700)
+            c.ReceiptStore(cache.root).save(k,"replacement")
+            self.assertIsNone(cache.find(k,lambda _:True))
+
     def test_loader_search_directory_change_invalidates_proof(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);exe=root/"fixture";exe.write_bytes(b"binary")
@@ -170,6 +208,22 @@ class Reuse(unittest.TestCase):
                 self.assertEqual(plan.execute_steps(data,root,"hip","AMD",None,60),1)
                 self.assertLessEqual(run.call_count,1)
                 self.assertTrue(all(not r["synthetic_receipt_ok"] for r in data["results"]))
+
+    def test_final_physical_device_change_does_not_publish_receipt(self):
+        good="synthetic q4_0 /q8_0 blob 123 cpu rel 1e-2 gpu rel 1e-2 cpu-gpu 0 ok\nnative_expert_parity: 0 failures\n"
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);exe=root/"native_expert_parity";exe.write_bytes(b"fixture");exe.chmod(0o700)
+            dep=root/"driver";dep.write_bytes(b"driver")
+            data={"fixture_commands":[{"argv":[str(exe),"--synthetic","q4_0/q8_0"],"env":{}}]}
+            store=root/"cache"
+            with patch.object(plan,"verify_fixture_devices",side_effect=[("AMD",None),("DIFFERENT",None)]), \
+                 patch.object(plan,"validate_backend"),patch("tools.kfd_placement_screen.zero_swap_used",return_value=True), \
+                 patch("tools.kfd_unified_bench.read_pswp",return_value={"pswpin":0,"pswpout":0}), \
+                 patch.object(c,"boot_identity",return_value="boot"),patch.object(c,"linked_dependencies",return_value=[dep]), \
+                 patch.object(plan.subprocess,"run",return_value=subprocess.CompletedProcess([],0,stdout=good,stderr="")):
+                self.assertEqual(plan.execute_steps(data,root,"hip","AMD",None,60,store),1)
+            self.assertFalse(data["results"][0]["synthetic_receipt_ok"])
+            self.assertFalse(list(store.glob("*.json")))
 
     def test_missing_later_executable_abort_before_first_fixture(self):
         with tempfile.TemporaryDirectory() as d:

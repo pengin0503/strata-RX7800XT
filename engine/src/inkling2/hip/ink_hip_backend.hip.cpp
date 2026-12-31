@@ -11,6 +11,8 @@
 // MIT License - Copyright (c) 2026 Niko1221 and the Strata contributors.
 
 #define INKLING_NO_STBI_IMPL
+#include <hip/hip_runtime.h>
+#include "../../common/device_math.cuh"
 #include "ink_backend.h"
 #include "ink_gguf_transcode.h"
 #include "../ink_cold_store.hpp"
@@ -5263,10 +5265,11 @@ public:
             }
             size_t logit_cursor = 0;
             const std::vector<int> cuts = batch_cuts(batch, chunk_cap);
+            StepBatch sub;
+            TapCapture sub_taps;
             for (size_t ci = 0; ci + 1 < cuts.size(); ++ci) {
                 const int off = cuts[ci];
                 const int sub_n = cuts[ci + 1] - off;
-                StepBatch sub;
                 sub.n_tokens = sub_n;
                 sub.slot_ids.assign(batch.slot_ids.begin() + off, batch.slot_ids.begin() + off + sub_n);
                 sub.pos.assign(batch.pos.begin() + off, batch.pos.begin() + off + sub_n);
@@ -5277,7 +5280,6 @@ public:
                 sub.capture_taps = batch.capture_taps;
                 const int sub_want = sub.count_logits();
                 float* sub_logits = (logits_out && sub_want > 0) ? (logits_out + logit_cursor * V) : nullptr;
-                TapCapture sub_taps;
                 if (!forward_batch_chunk(sub, sub_logits, taps_out ? &sub_taps : nullptr, err)) return false;
                 if (taps_out) {
                     for (int k = 0; k < 4; ++k) {
@@ -5296,7 +5298,7 @@ public:
             const int s0 = batch.slot_ids[0];
             df2_time = s0 >= 0 && s0 < max_slots_ && slots_[s0].has_snap && slots_[s0].snap_seq_len == batch.pos[0];
         }
-        const auto df2_t0 = std::chrono::steady_clock::now();
+        const auto df2_t0 = df2_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const bool fb_ok = forward_batch_chunk(batch, logits_out, taps_out, err);
         if (fb_ok && df2_time) df2_note(B_tot, batch.pos[0], std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - df2_t0).count());
         if (fb_ok && dbg_hash_on_) dbg_hash_print("fwd", B_tot, batch.pos.data(), -1, nullptr, batch.token_ids.data(), nullptr);
@@ -5304,9 +5306,10 @@ public:
     }
 
     bool forward_batch_cand(const StepBatch& batch, CandRows& out, std::string& err) override {
+        out.retry_safe=false;
         if (!r9700_ || !r9700_->cfg.cand_rows) {
             err = "hip: candidate rows require STRATA_INK_R9700=1";
-            return false;
+            out.retry_safe=true; return false;
         }
         const int B_tot = batch.n_tokens;
         out.rows = 0;
@@ -5326,10 +5329,15 @@ public:
         const int chunk_cap = batch_token_cap(batch);
         if (B_tot > chunk_cap || r9700_fp8_split(batch) > 0) {
             const std::vector<int> cuts = batch_cuts(batch, chunk_cap);
+            StepBatch sub;
+            CandRows sub_out;
+            const size_t rows=static_cast<size_t>(batch.count_logits());
+            out.val.reserve(rows*kInkCandidates);
+            out.idx.reserve(rows*kInkCandidates);
+            out.finite.reserve(rows);
             for (size_t ci = 0; ci + 1 < cuts.size(); ++ci) {
                 const int off = cuts[ci];
                 const int sub_n = cuts[ci + 1] - off;
-                StepBatch sub;
                 sub.n_tokens = sub_n;
                 sub.slot_ids.assign(batch.slot_ids.begin() + off, batch.slot_ids.begin() + off + sub_n);
                 sub.pos.assign(batch.pos.begin() + off, batch.pos.begin() + off + sub_n);
@@ -5338,7 +5346,8 @@ public:
                 sub.want_logits.assign(batch.want_logits.begin() + off, batch.want_logits.begin() + off + sub_n);
                 sub.img_embeds = batch.img_embeds;
                 sub.capture_taps = batch.capture_taps;
-                CandRows sub_out;
+                sub_out.rows=0;
+                sub_out.val.clear(); sub_out.idx.clear(); sub_out.finite.clear();
                 if (!forward_batch_chunk(sub, nullptr, nullptr, err, &sub_out)) return false;
                 if (sub_out.rows > 0) {
                     out.rows += sub_out.rows;

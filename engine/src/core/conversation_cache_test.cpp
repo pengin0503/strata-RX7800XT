@@ -129,11 +129,11 @@ void publication_allocation_failures() {
     // a particular standard library's block size or adding a production hook.
     size_t seed_count = 0, serial_allocations = 0;
     {
-        std::deque<uint64_t> serials;
+        std::deque<detail::ConversationCacheEntryRecord> serials;
         std::deque<SavedConversation> entries;
         for (size_t n = 0; n < 4096; ++n) {
             allocation_count = 0; count_allocations = true;
-            serials.push_back(n);
+            serials.push_back(detail::ConversationCacheEntryRecord{n});
             count_allocations = false;
             const size_t serial_calls = allocation_count;
             allocation_count = 0; count_allocations = true;
@@ -1794,6 +1794,21 @@ int main() {
         check(!short_cache.put(std::move(im)) && short_cache.size()==0, "stage directory cannot overcommit the cache budget");
         check(exact.put(std::move(im)) && exact.bytes()==first+directory+extra_bytes,
               "exact stage-inclusive budget can park the image");
+    }
+    {
+        ConversationCache original(64u<<20,8);
+        auto im=image({1,2,3});
+        im.live.ids.reserve(30000);
+        im.live.gdn.reserve(10000);
+        check(original.put(std::move(im)),"put image with spare capacity");
+        auto match=original.best(std::vector<int32_t>{1,2,3,4},{},true);
+        auto copy=original;
+        check(copy.find(match.serial)&&copy.bytes()==copy.find(match.serial)->bytes(),
+              "copied cache rebuilds immutable byte ledger from its actual allocations");
+        auto taken=copy.take(0);
+        check(copy.bytes()==0&&taken.live.ids.size()==3,"take uses cloned record's real byte size");
+        check(original.find(match.serial)&&original.bytes()==original.find(match.serial)->bytes(),
+              "copy accounting does not mutate source");
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

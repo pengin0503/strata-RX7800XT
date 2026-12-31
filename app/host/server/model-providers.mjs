@@ -34,7 +34,10 @@ export const PROVIDER_CATALOG = [
 ];
 const PROTOCOLS = ['openai-chat', 'openai-responses', 'anthropic'];
 const fail = message => { throw new Error(message); };
-const text = (value, max = 160) => typeof value === 'string' ? value.trim().slice(0, max) : '';
+const text = (value,max=160)=>typeof value==='string'?value.trim().slice(0,max):'';
+const exactText=value=>typeof value==='string'?value.trim():'';
+const modelIdText=value=>{const id=exactText(value);return /[\x00-\x1f\x7f]/.test(id)?'':id;};
+const tokenCount=value=>Number.isSafeInteger(value)&&value>=0?value:null;
 /** The answer speed of a model API's reply: the tokens it reports over the time from its first streamed token to the end, never over the whole
  *  wait (that would put the time to the first token, often seconds of prompt reading, into the speed). null when it reported no tokens;
  *  with no usable first-token time (or under a quarter of a second) the whole time is the best there is. */
@@ -48,24 +51,31 @@ export function answerSpeed(tokensOut, durationMs, firstTokenMs) {
 }
 
 export function normalizeBaseUrl(value) {
-  let url; try { url = new URL(text(value, 2048)); } catch { fail('Enter a full http:// or https:// API address.'); }
+  let url; try { url = new URL(exactText(value)); } catch { fail('Enter a full http:// or https:// API address.'); }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) fail('Use an HTTP or HTTPS base URL without credentials, a query, or a fragment.');
   if (/\/(chat\/completions|responses|messages|models)\/?$/.test(url.pathname)) fail('Enter the API base URL, without /chat/completions, /responses, /messages, or /models.');
   return url.href.replace(/\/+$/, '');
 }
-function withTimeoutSignal(signal, ms) {
+function isNumericLoopback(baseUrl) {
+  try {
+    const url=new URL(baseUrl);
+    return ['http:','https:'].includes(url.protocol)&&['127.0.0.1','[::1]'].includes(url.hostname);
+  }catch{return false;}
+}
+export function withTimeoutSignal(signal, ms, {idle=false}={}) {
   const controller = new AbortController();
   const onAbort = () => controller.abort(signal.reason);
   if (signal?.aborted) {
     onAbort();
-    return { signal: controller.signal, cleanup: () => {} };
+    return { signal: controller.signal, cleanup: () => {}, activity:()=>{} };
   }
   if (signal) signal.addEventListener('abort', onAbort, { once: true });
   const timer = setTimeout(() => controller.abort(new Error('The model API request timed out.')), ms);
   timer.unref?.();
-  return { signal: controller.signal, cleanup: () => { clearTimeout(timer); signal?.removeEventListener?.('abort', onAbort); } };
+  return { signal: controller.signal, activity:()=>{if(idle&&!controller.signal.aborted)timer.refresh();},
+    cleanup: () => { clearTimeout(timer); signal?.removeEventListener?.('abort', onAbort); } };
 }
-const publicConnection = ({ apiKey, ...connection }) => ({ ...connection, apiKeySet: !!apiKey });
+const publicConnection = ({ apiKey, ...connection }) => ({ ...connection, models:connection.models.map(m=>({...m})), apiKeySet: !!apiKey });
 const numeric = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 
 /**
@@ -78,41 +88,48 @@ export const HISTORY_PICTURES_MAX = 4;
 function historyPicture(url) {
   try { return validateChatImages([{ url }])[0].url; } catch { return null; }
 }
-function providerHistory(history, protocol, vision, currentPictures) {
-  const picturesAllowed = protocol === 'openai-chat' && vision !== false;
-  const rows = (Array.isArray(history) ? history : []).filter(m => m && ['user', 'assistant'].includes(m.role)).map(m => {
-    if (typeof m.content === 'string') return { role: m.role, parts: [{ type: 'text', text: m.content }], plain: true };
-    if (!Array.isArray(m.content)) return null;
-    const parts = [];
-    for (const part of m.content) {
-      if (!part || typeof part !== 'object' || Array.isArray(part)) continue;
-      if (part.type === 'text' && typeof part.text === 'string') parts.push({ type: 'text', text: part.text });
-      else if (part.type === 'image_url' && picturesAllowed && m.role === 'user') {
-        const url = historyPicture(part.image_url?.url);
-        if (url) parts.push({ type: 'image_url', image_url: { url } });
+function providerHistory(history, protocol, vision, currentPictures,{limit=40}={}) {
+  const picturesAllowed=protocol==='openai-chat'&&vision!==false;
+  const source=Array.isArray(history)?history:[];
+  let room=Math.max(0,HISTORY_PICTURES_MAX-currentPictures),accepted=0;
+  const rows=[];
+  // Traverse newest first. A remote's bounded history does not scan older
+  // discarded strings or validate their base64 pictures. Local text keeps all
+  // supplied turns and relies on the real server context contract, not a
+  // hardcoded message count unrelated to token length.
+  for(let i=source.length-1;i>=0&&accepted<limit;--i){
+    const m=source[i];if(!m||!['user','assistant'].includes(m.role))continue;
+    if(typeof m.content==='string'){rows.push({role:m.role,content:m.content});accepted++;continue;}
+    if(!Array.isArray(m.content))continue;
+    const parts=[];
+    let hasValid=false;
+    for(let k=m.content.length-1;k>=0;--k){
+      const part=m.content[k];
+      if(!part||typeof part!=='object'||Array.isArray(part))continue;
+      if(part.type==='text'&&typeof part.text==='string'){parts.push({type:'text',text:part.text});hasValid=true;}
+      else if(part.type==='image_url'&&picturesAllowed&&m.role==='user'){
+        // In bounded legacy history an image-only turn used to count toward
+        // the last 40 even if the pixels were removed. Preserve that policy
+        // for remote APIs. Unlimited local history can skip unused old pixels.
+        if(!room&&limit===Infinity)continue;
+        const url=historyPicture(part.image_url?.url);if(!url)continue;
+        hasValid=true;
+        if(room){--room;parts.push({type:'image_url',image_url:{url}});}
       }
     }
-    return parts.length ? { role: m.role, parts } : null;
-  }).filter(Boolean).slice(-40);
-  let room = Math.max(0, HISTORY_PICTURES_MAX - currentPictures);
-  for (let r = rows.length - 1; r >= 0; r--) {            // newest first: older pictures give way, their words stay
-    const kept = [];
-    for (let k = rows[r].parts.length - 1; k >= 0; k--) {
-      const part = rows[r].parts[k];
-      if (part.type !== 'image_url') kept.unshift(part);
-      else if (room > 0) { room--; kept.unshift(part); }
+    if(!hasValid)continue;
+    accepted++;
+    parts.reverse();
+    if(parts.some(p=>p.type==='image_url'))rows.push({role:m.role,content:parts});
+    else{
+      const words=parts.map(p=>p.text).join('\n');
+      if(words)rows.push({role:m.role,content:words});
     }
-    rows[r].parts = kept;
   }
-  return rows.map(({ role, parts, plain }) => {
-    if (plain) return { role, content: parts[0].text };
-    if (parts.some(p => p.type === 'image_url')) return { role, content: parts };
-    const words = parts.map(p => p.text).join('\n');
-    return words ? { role, content: words } : null;
-  }).filter(Boolean);
+  return rows.reverse();
 }
 
-export function createModelProviders({ directory, changed = () => {}, fetchImpl = fetch, knownThinks = () => null }) {
+export function createModelProviders({ directory, changed = () => {}, fetchImpl = fetch, knownThinks = () => null, localIdleMs=10*60*1000 }) {
   mkdirSync(directory, { recursive: true });
   const file = join(directory, 'model-providers.json');
   let connections = [];
@@ -151,25 +168,29 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     const baseUrl = normalizeBaseUrl(body.baseUrl || catalog?.baseUrl);
     const sameDestination = existing && existing.baseUrl === baseUrl && existing.protocol === protocol;
     // An unchanged blank key means keep it; changing the destination requires a new key.
-    const apiKey = body.clearKey ? '' : text(body.apiKey, 4096) || (sameDestination ? existing.apiKey : '') || '';
+    const apiKey = body.clearKey ? '' : exactText(body.apiKey) || (sameDestination ? existing.apiKey : '') || '';
     if (/[\r\n]/.test(apiKey)) fail('The API key contains an invalid character.');
     if (kind === 'provider' && !catalog?.localNoKey && !apiKey) fail('Enter this provider’s API key.');
     const rows = Array.isArray(body.models) ? body.models : [];
-    if (rows.length > 100) fail('Add up to 100 models to one connection.');
     const models = rows.map(row => {
       if (!row || typeof row !== 'object') fail('Every model needs a model ID.');
-      const id = text(row.id, 256); if (!id || /[\r\n]/.test(id)) fail('Every model needs a model ID.');
-      return { id, name: text(row.name) || id, contextMax: numeric(row.contextMax), maxOutput: numeric(row.maxOutput), vision: row.vision === true ? true : row.vision === false ? false : null, reasoning: row.reasoning === true ? true : row.reasoning === false ? false : null };
+      const id = modelIdText(row.id); if (!id) fail('Every model needs a model ID.');
+      return { id, name: row.name===id?id:text(row.name) || id, contextMax: numeric(row.contextMax), maxOutput: numeric(row.maxOutput), vision: row.vision === true ? true : row.vision === false ? false : null, reasoning: row.reasoning === true ? true : row.reasoning === false ? false : null };
     });
     if (new Set(models.map(m => m.id)).size !== models.length) fail('Each model ID must be unique within this connection.');
-    return { id: existing?.id ?? randomUUID(), kind, provider: catalog?.id ?? null, name, baseUrl, protocol, apiKey, models, ...(reasoningFormat !== 'auto' ? { reasoningFormat } : {}) };
+    const streamUsage=isNumericLoopback(baseUrl)&&protocol==='openai-chat'&&
+      (body.streamUsage===true||(body.streamUsage===undefined&&sameDestination&&existing?.streamUsage===true));
+    return { id: existing?.id ?? randomUUID(), kind, provider: catalog?.id ?? null, name, baseUrl, protocol, apiKey, models,
+      ...(streamUsage?{streamUsage:true}:{}),...(reasoningFormat !== 'auto' ? { reasoningFormat } : {}) };
   }
   function save(body) {
     const connection = draft(body);
     if (!connection.models.length) fail('Choose at least one model or add its ID.');
-    return persist(connections.some(c => c.id === connection.id) ? connections.map(c => c.id === connection.id ? connection : c) : [...connections, connection]);
+    const previous=connections.find(c=>c.id===connection.id);
+    if(previous&&JSON.stringify(previous)===JSON.stringify(connection))return list();
+    return persist(previous ? connections.map(c => c.id === connection.id ? connection : c) : [...connections, connection]);
   }
-  function remove(id) { return persist(connections.filter(c => c.id !== id)); }
+  function remove(id) { return connections.some(c=>c.id===id)?persist(connections.filter(c => c.id !== id)):list(); }
   function resolve(selection) {
     const connection = connections.find(c => c.id === selection?.connectionId);
     const model = connection?.models.find(m => m.id === selection?.modelId);
@@ -200,7 +221,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
   async function discover(body, signal) {
     const connection = draft(body);
     const { signal: requestSignal, cleanup } = withTimeoutSignal(signal, 20000);
-    let data, rows = [], after = null;
+    let data, rows = new Map(), after = null;const seenCursors=new Set();let incomplete=false;
     try {
       // Anthropic paginates /models. Most compatible APIs return the list in one page.
       for (let page = 0; page < 20; page++) {
@@ -208,28 +229,39 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
         const res = await request(connection, path, { signal: requestSignal });
         try { data = await res.json(); } catch { fail('The API did not return a model list. You can add a model ID manually.'); }
         if (!data || typeof data !== 'object' || !Array.isArray(data.data)) fail('The API did not return a model list. You can add a model ID manually.');
-        rows.push(...data.data);
+        for(const row of data.data){
+          const id=row&&typeof row==='object'?modelIdText(row.id):'';
+          if(id)rows.set(id,row);
+        }
         if (connection.protocol !== 'anthropic' || !data.has_more) break;
-        after = data.last_id; if (!after) break;
+        after = data.last_id; if (typeof after!=='string'||!after||seenCursors.has(after)){incomplete=true;break;}
+        seenCursors.add(after);if(page===19)incomplete=true;
       }
     } finally { cleanup(); }
-    const models = [...new Map(rows.filter(m => m && typeof m === 'object' && text(m.id, 256)).map(m => [m.id, { id: text(m.id, 256), name: text(m.display_name ?? m.name) || text(m.id, 256), contextMax: numeric(m.context_length ?? m.max_context_length ?? m.context_window), maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens), vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m) }])).values()];
-    return { models: models.sort((a, b) => a.name.localeCompare(b.name)) };
+    const models = [...new Map([...rows.values()].map(m => [modelIdText(m.id), { id: modelIdText(m.id), name: text(m.display_name ?? m.name) || modelIdText(m.id), contextMax: numeric(m.context_length ?? m.max_context_length ?? m.context_window), maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens), vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m) }])).values()];
+    return { models: models.sort((a, b) => a.name.localeCompare(b.name)),...(incomplete?{incomplete:true}:{}) };
   }
-  async function stream({ selection, message, history = [], systemPrompt = '', images = [], thinking, signal, onFrame }) {
+  async function stream({ selection, message, history = [], systemPrompt = '', images = [], thinking, maxTokens, signal, onFrame }) {
     const { connection, model } = resolve(selection);
     const started = Date.now();
     // Pictures only go to OpenAI-style servers (the one protocol every local server shares); other protocols keep the text.
     const safeImages = Array.isArray(images) ? images : [];
     const pics = connection.protocol === 'openai-chat' ? safeImages : [];
-    const messages = providerHistory(history, connection.protocol, model.vision, pics.length);
+    const loopback=isNumericLoopback(connection.baseUrl);
+    const messages = providerHistory(history, connection.protocol, model.vision, pics.length,{limit:loopback?Infinity:40});
     messages.push({ role: 'user', content: pics.length ? [{ type: 'text', text: message }, ...pics.map(i => ({ type: 'image_url', image_url: { url: i?.url } }))] : message });
     const protocol = connection.protocol;
     const payload = protocol === 'anthropic'
       ? { model: model.id, messages, system: systemPrompt, max_tokens: 8192, stream: true }
       : protocol === 'openai-responses'
         ? { model: model.id, input: messages, instructions: systemPrompt, stream: true, store: false }
-        : { model: model.id, messages: [...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []), ...messages], stream: true, ...(['openai', 'deepseek', 'openrouter', 'google', 'moonshotai', 'strata-glimmer', 'strata-plamo3'].includes(connection.provider) ? { stream_options: { include_usage: true } } : {}) };
+        : { model: model.id, messages: [...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []), ...messages], stream: true, ...((connection.streamUsage===true&&loopback||['openai', 'deepseek', 'openrouter', 'google', 'moonshotai', 'strata-glimmer', 'strata-plamo3'].includes(connection.provider)) ? { stream_options: { include_usage: true } } : {}) };
+    // Never silently cap an explicit output budget; the selected backend
+    // decides whether it can honor it. Preserve existing unspecified defaults.
+    if(maxTokens!==undefined){
+      if(!Number.isSafeInteger(maxTokens)||maxTokens<0)fail('Invalid output token budget.');
+      if(maxTokens>0)payload[protocol==='openai-responses'?'max_output_tokens':'max_tokens']=maxTokens;
+    }
     // Match the native composer's effort names. Unknown support and other protocols keep provider defaults.
     const choice = typeof thinking === 'string' ? thinking.toLowerCase() : '';
     const efforts = connectionReasoningEfforts(connection, { reasoning: model.reasoning ?? knownThinks(connection, model.id) });
@@ -250,14 +282,15 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
           payload.reasoning_effort = effort;
       }
     }
-    const { signal: requestSignal, cleanup: cleanupSignal } = withTimeoutSignal(signal, 10 * 60 * 1000);
+    const { signal: requestSignal, cleanup: cleanupSignal, activity } = withTimeoutSignal(
+      signal,loopback?localIdleMs:10*60*1000,{idle:loopback});
     let res;
     try {
       res = await request(connection, protocol === 'anthropic' ? 'messages' : protocol === 'openai-responses' ? 'responses' : 'chat/completions', { method: 'POST', body: JSON.stringify(payload), signal: requestSignal });
     } catch (err) { cleanupSignal(); throw err; }
     if (!res.body) { cleanupSignal(); fail('The model API returned an empty response.'); }
     onFrame({ type: 'start', model: model.name, contextMax: model.contextMax, demo: false });
-    let tokensIn = null, tokensOut = null, textLength = 0, firstToken = null, finished = false;
+    let tokensIn = null, tokensOut = null, textLength = 0, firstToken = null, finished = false, serverTiming=null;
     function emit(type, value) {
       if (typeof value !== 'string' || !value) return;
       if (firstToken === null) firstToken = Date.now() - started;
@@ -266,8 +299,8 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     }
     function usage(value) {
       if (!value) return;
-      tokensIn = numeric(value.prompt_tokens ?? value.input_tokens) ?? tokensIn;
-      tokensOut = numeric(value.completion_tokens ?? value.output_tokens) ?? tokensOut;
+      tokensIn = tokenCount(value.prompt_tokens ?? value.input_tokens) ?? tokensIn;
+      tokensOut = tokenCount(value.completion_tokens ?? value.output_tokens) ?? tokensOut;
     }
     function consume(data) {
       if (!data || typeof data !== 'object' || Array.isArray(data)) return;
@@ -287,6 +320,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
         emit('delta', choice?.delta?.content ?? choice?.delta?.refusal);
         emit('reasoning', choice?.delta?.reasoning_content ?? choice?.delta?.reasoning);
         usage(data.usage);
+        if(loopback&&data.timings&&typeof data.timings==='object')serverTiming=data.timings;
         if (choice?.finish_reason) finished = true;
       }
     }
@@ -312,10 +346,15 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
+        if(value?.byteLength)activity();
         buffer += decoder.decode(value, { stream: true });
-        if (buffer.length > MAX_STREAM_EVENT_CHARS) fail('The model API sent an oversized stream event.');
-        let end;
-        while ((end = buffer.indexOf('\n')) >= 0) { line(buffer.slice(0, end).replace(/\r$/, '')); buffer = buffer.slice(end + 1); }
+        let end,start=0;
+        while ((end = buffer.indexOf('\n',start)) >= 0) {
+          if(end-start>MAX_STREAM_EVENT_CHARS)fail('The model API sent an oversized stream event.');
+          line(buffer.slice(start,end).replace(/\r$/,''));start=end+1;
+        }
+        if(start)buffer=buffer.slice(start);
+        if(buffer.length>MAX_STREAM_EVENT_CHARS)fail('The model API sent an oversized stream event.');
       }
       buffer += decoder.decode();
       if (buffer) line(buffer.replace(/\r$/, '')); line('');
@@ -329,7 +368,10 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       try { reader.releaseLock(); } catch { /* already released */ }
     }
     const durationMs = Math.max(0, Date.now() - started);
-    const result = { tokensIn, tokensOut, usageSource: tokensIn !== null && tokensOut !== null ? 'reported' : 'unavailable', durationMs, ttftMs: firstToken, tps: answerSpeed(tokensOut, durationMs, firstToken) };
+    const serverRate=(count,ms)=>Number.isSafeInteger(count)&&count>0&&Number.isFinite(ms)&&ms>0?count*1000/ms:null;
+    const decode=serverTiming?.predicted_n===tokensOut?serverRate(tokensOut,serverTiming?.predicted_ms):null;
+    const prefill=Number.isSafeInteger(tokensIn)&&serverTiming?.prompt_n<=tokensIn?serverRate(serverTiming?.prompt_n,serverTiming?.prompt_ms):null;
+    const result = { tokensIn, tokensOut, usageSource: tokensIn !== null && tokensOut !== null ? 'reported' : 'unavailable', durationMs, ttftMs: firstToken, tps: decode??answerSpeed(tokensOut, durationMs, firstToken),...(decode!==null?{tpsSource:'server-timing'}:{}),...(prefill!==null?{promptTps:prefill}:{}) };
     onFrame({ type: 'done', ...result }); return result;
   }
   /** Connections WITH their keys, for the host's own agent bridge only; never serialised to a client. */

@@ -449,7 +449,8 @@ bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
     if (fused_pre) {
         fused_gdn_conv_l2(b.conv_state, b.qkv, conv_kernel, b.h, (int) C, (int) (2 * g.ssm_k_heads), RMS_EPS, stream);
     } else try {
-        if (native_gdn) native_gdn_conv_silu(b.conv_state, b.qkv, conv_kernel, b.conv_out, b.h, C, g.ssm_d_conv, stream);
+        if (native_gdn) native_gdn_conv_silu(b.conv_state, b.qkv, conv_kernel,
+            native_gdn_preprocess_fusion_enabled() ? nullptr : b.conv_out, b.h, C, g.ssm_d_conv, stream);
         else {
             gdn_conv_step(b.conv_state, b.qkv, conv_kernel, b.conv_out, C, g.ssm_d_conv, stream);
             if (cudaMemcpyAsync(b.h, b.conv_out, (size_t) C * 4, cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
@@ -464,8 +465,12 @@ bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
     const int64_t qk = g.ssm_state_size * g.ssm_k_heads;
     if (!fused_pre) try {
         if (native_gdn) {
-            native_gdn_l2_norm(b.h, g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
-            native_gdn_l2_norm(b.h + qk, g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
+            if (native_gdn_preprocess_fusion_enabled())
+                native_gdn_l2_norm(b.h, 2 * g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
+            else {
+                native_gdn_l2_norm(b.h, g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
+                native_gdn_l2_norm(b.h + qk, g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
+            }
         } else {
             gdn_l2_norm(b.h, g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
             gdn_l2_norm(b.h + qk, g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
@@ -483,8 +488,12 @@ bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
         project_bf16(mixed, b.x_bf16, (const uint16_t*) w_beta->data, b.beta, g.n_embd, g.ssm_v_heads, true, stream);
         try {
             if (native_gdn) {
-                native_gdn_beta_gate(b.beta, g.ssm_v_heads, stream);
-                native_gdn_gate(b.alpha, dt, ssm_a, b.gate, g.ssm_v_heads, stream);
+                if (native_gdn_preprocess_fusion_enabled())
+                    native_gdn_beta_and_gate(b.beta, b.alpha, dt, ssm_a, b.gate, g.ssm_v_heads, stream);
+                else {
+                    native_gdn_beta_gate(b.beta, g.ssm_v_heads, stream);
+                    native_gdn_gate(b.alpha, dt, ssm_a, b.gate, g.ssm_v_heads, stream);
+                }
             } else {
                 gdn_beta_gate(b.beta, g.ssm_v_heads, stream);
                 gdn_gate(b.alpha, dt, ssm_a, b.gate, 1, g.ssm_v_heads, stream);

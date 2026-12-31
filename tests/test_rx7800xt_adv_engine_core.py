@@ -240,7 +240,9 @@ class TestAdvR2T01CoreDeep(unittest.TestCase):
     def test_conversation_state_async_exception_and_setdevice_check(self) -> None:
         src = (REPO_ROOT / "engine/src/core/conversation_state.cpp").read_text(encoding="utf-8")
         self.assertIn("cudaError_t e = cudaSetDevice(dev);", src)
-        self.assertIn("catch (const std::exception&) {\n                a.dst = nullptr;", src)
+        self.assertIn("std::atomic<const void*> dst{nullptr}",src)
+        self.assertIn("catch (const std::exception&) {\n                a.dst.store(nullptr,std::memory_order_release);",src)
+        self.assertIn("a.dst.load(std::memory_order_acquire)!=only",src)
         self.assertIn("if (slot != nullptr) { slot->tag = 0; c.dev_tag = 0; }", src)
 
     def test_conversation_disk_close_race_and_thread_spawn_rollback(self) -> None:

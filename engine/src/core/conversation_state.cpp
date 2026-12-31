@@ -88,10 +88,11 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (ss.max_cells < 0 || tokens > (uint64_t) ss.max_cells || (z.gdn && !ss.gdn_state) ||
         (owned_qsa(ss) && !ss.qsa_states)) return fail(error, "invalid session running-state targets");
-    const auto block = strata::kernels::qsa_real_shapes().idx_block;
-    const bool index = g.has_indexer();
-    if (index && owned_qsa(ss) && block <= 0) return fail(error, "invalid indexer block size");
-    for (size_t j = 0; j < owned_qsa(ss); ++j) {
+    const size_t layers=owned_qsa(ss);
+    const bool index=g.has_indexer()&&layers!=0;
+    const auto block=index?strata::kernels::qsa_real_shapes().idx_block:0;
+    if (index && block <= 0) return fail(error, "invalid indexer block size");
+    for(size_t j=0;j<layers;++j) {
         const auto& st = owned(ss, j);
         if (st.max_cells < 0 || tokens > (uint64_t) st.max_cells)
             return fail(error, "invalid attention running-state target");
@@ -106,11 +107,13 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
 }
 
 bool checkpoint_payload(const ConversationCheckpoint& c, const SessionState& ss,
-                        const ConversationStateSizes& z, std::string& error) {
-    const size_t layers = owned_qsa(ss);
-    if (c.gdn.size() != z.gdn || c.ple.size() != (ss.ple_hist ? z.ple : 0) ||
-        c.tails.size() != layers * z.tail || c.dead.size() != layers * z.dead ||
-        c.block_pos.size() != layers * z.block_pos || !image_keys(c.imgs, c.ids.size()))
+                        const ConversationStateSizes& z,std::string& error,bool images_validated=false) {
+    const size_t layers=owned_qsa(ss);
+    size_t tails=0,dead=0,positions=0;
+    if(!product(tails,{layers,z.tail})||!product(dead,{layers,z.dead})||!product(positions,{layers,z.block_pos})||
+       c.gdn.size()!=z.gdn||c.ple.size()!=(ss.ple_hist?z.ple:0)||
+       c.tails.size()!=tails||c.dead.size()!=dead||c.block_pos.size()!=positions||
+       (!images_validated&&!image_keys(c.imgs,c.ids.size())))
         return fail(error, "invalid checkpoint running-state payload");
     return true;
 }
@@ -124,15 +127,16 @@ bool checkpoint_in_view(const ConversationCheckpoint& c, const ConversationView&
     if (!c.stage_parts.empty() || c.ids.empty() || c.ids.size() > view.ids.size() ||
         !token_prefix_equal(c.ids, view.ids, c.ids.size()))
         return fail(error, "checkpoint is not a live token prefix");
-    if (!checkpoint_payload(c, ss, z, error)) return false;
-    size_t image = 0;
-    for (const auto& key : view.images) {
-        if ((uint64_t) key.start >= c.ids.size()) break;
-        if (image >= c.imgs.size() || !(c.imgs[image++] == key))
-            return fail(error, "checkpoint image identity differs");
-    }
-    if (image != c.imgs.size()) return fail(error, "checkpoint image prefix differs");
-    return true;
+    // The live images are already validated and strictly sorted. Exact
+    // equality with the length-delimited prefix proves order/bounds too;
+    // avoid validating the same checkpoint images in a second pass.
+    const auto end=std::lower_bound(view.images.begin(),view.images.end(),c.ids.size(),
+        [](const auto& key,size_t tokens){return uint64_t(key.start)<tokens;});
+    if(size_t(end-view.images.begin())!=c.imgs.size())
+        return fail(error,"checkpoint image prefix differs");
+    if(!std::equal(c.imgs.begin(),c.imgs.end(),view.images.begin()))
+        return fail(error,"checkpoint image identity differs");
+    return checkpoint_payload(c,ss,z,error,true);
 }
 
 bool view_validate(const ConversationView& view, const SessionState& ss,
@@ -174,8 +178,11 @@ double elapsed_ms(std::chrono::steady_clock::time_point a, std::chrono::steady_c
 }
 
 void join_snapshot_transfers(const SavedConversation& image) {
-    conversation_checkpoint_join(image.live.gdn.data());
-    for (const auto& c : image.checkpoints) conversation_checkpoint_join(c.gdn.data());
+    // Only the owners of unfinished host payloads need to join. An
+    // empty recurrent-state vector (pure attention) must not accidentally
+    // request the global nullptr/all-checkpoints barrier.
+    if(image.live_pending)image.wait_live();else image.live.wait_gdn();
+    for(const auto& c:image.checkpoints)c.wait_gdn();
     conversation_park_join_for(image);
 }
 } // namespace
@@ -245,7 +252,7 @@ namespace {
 struct CkptAsync {
     std::mutex mu;
     std::future<cudaError_t> pending;
-    const void* dst = nullptr;   // the checkpoint bytes the copy in flight writes
+    std::atomic<const void*> dst{nullptr}; // published live copy destination
     void* stage = nullptr;
     void* host = nullptr;   // pinned: the DMA lands here, then a plain memcpy (no driver staging beside the decode)
     cudaStream_t stream = nullptr;
@@ -367,7 +374,7 @@ int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const C
 }
 // the copy in flight (all of them: only == nullptr; else only the one writing `only`) has landed; the caller holds a.mu
 void join_locked(CkptAsync& a, const void* only) {
-    if (a.pending.valid() && (only == nullptr || only == a.dst)) {
+    if (a.pending.valid() && (only == nullptr || only == a.dst.load(std::memory_order_relaxed))) {
         // Every existing caller of join assumes that c.gdn is complete.
         // There is no recoverable error channel on this void API. A partial
         // recurrent state must never become a restored or disk-saved prefix.
@@ -376,7 +383,7 @@ void join_locked(CkptAsync& a, const void* only) {
         catch (...) { exit_device_error("STRATA_CKPT_ASYNC", "background checkpoint copy threw"); }
         if (e != cudaSuccess)
             exit_device_error("STRATA_CKPT_ASYNC checkpoint copy", cudaGetErrorString(e));
-        a.dst = nullptr;
+        a.dst.store(nullptr,std::memory_order_release);
     }
 }
 }  // namespace
@@ -385,6 +392,10 @@ void conversation_checkpoint_test_hook(void (*hook)(int point)) { ckpt_test_hook
 
 void conversation_checkpoint_join(const void* only) {
     CkptAsync& a = ckpt_async();
+    // Selective joins avoid the mutex entirely if a different image
+    // owns the in-flight copy. Acquire also observes the completed
+    // prior write when the publisher clears/reuses its destination.
+    if(only&&a.dst.load(std::memory_order_acquire)!=only)return;
     std::lock_guard<std::mutex> lk(a.mu);
     join_locked(a, only);
 }
@@ -398,7 +409,10 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     const bool atr = park_trace_on();
     const auto tick = [atr] { return atr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
     const auto j0 = tick();
-    conversation_checkpoint_join(nullptr);   // (the staging buffer is reused)
+    // Overwriting a recycled image waits only for its own payload.
+    // The async branch separately serializes the global staging ring
+    // with join_locked under the same mutex before it reuses anything.
+    c.wait_gdn();
     c.gdn_completion=nullptr;
     if (atr) std::fprintf(stderr, "strata parktrace: save join %.2f ms\n", elapsed_ms(j0, std::chrono::steady_clock::now()));
     ConversationStateSizes z;
@@ -488,7 +502,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             // the DMA in 4 MiB pieces, one in flight: a D2H copy queues behind the one before it on the copy engine, and
             // the decode's own small reads would otherwise wait for the whole 100+ MB at the link's ~1.6 GB/s
             try {
-                a.dst = dst;
+                a.dst.store(dst,std::memory_order_release);
                 const std::array<cudaEvent_t, 2> done{a.done[0], a.done[1]};
                 a.pending = std::async(std::launch::async, [dst, host, stage, n, st, dev, done] {
                     conversation_detail::background_thread_placement();
@@ -511,7 +525,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
                 c.gdn_completion=&conversation_checkpoint_join;
                 staged = true;
             } catch (const std::exception&) {
-                a.dst = nullptr;
+                a.dst.store(nullptr,std::memory_order_release);
                 if (slot != nullptr) { slot->tag = 0; c.dev_tag = 0; }
                 staged = false;
             }
@@ -598,17 +612,19 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         return copy(dst, src, bytes, error, true);
     };
     if (!from_slot) {
-        conversation_checkpoint_join(c.gdn.data());
+        c.wait_gdn();
         if (!qcopy(ss.gdn_state, c.gdn.data(), c.gdn.size())) return false;
     }
     if (!qcopy(ss.ple_hist, c.ple.data(), c.ple.size())) return false;
     const size_t pooled_row = !z.block_pos || c.ids.empty() ? 0 : c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+    const bool dead_d2d=::strata::platform::env_bool("STRATA_CKPT_DEAD_D2D",false);
     for (size_t j = 0; z.block_pos && j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
         if (!qcopy(st.idx_tail, c.tails.data() + j * z.tail, z.tail) ||
             !qcopy(st.idx_dead, c.dead.data() + j * z.dead, z.dead) ||
             !qcopy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos)) return false;
-        if (!c.ids.empty() && !qcopy(st.idx_pooled + pooled_row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead))
+        if (!c.ids.empty() && !qcopy(st.idx_pooled + pooled_row * g.idx_key_dim,
+            dead_d2d?static_cast<const void*>(st.idx_dead):static_cast<const void*>(c.dead.data()+j*z.dead),z.dead))
             return false;
     }
     set_ple_prev_from_ids(ss, c.ids);

@@ -359,6 +359,16 @@ void test_multi_shard_valid_loading_and_qscale_guard() {
   err.clear();
   CHECK(reader.read_tensor_bytes("layers.10.feed_forward.experts.0.w1.weight", mxfp4_raw, &err));
   CHECK(mxfp4_raw.size() == 34U);
+  std::array<uint8_t,17> packed_slice{};
+  constexpr auto name="layers.10.feed_forward.experts.0.w1.weight";
+  CHECK(reader.read_tensor_range(name,17,packed_slice,&err));
+  CHECK(std::equal(packed_slice.begin(),packed_slice.end(),mxfp4_raw.begin()+17));
+  CHECK(!reader.read_tensor_range(name,18,packed_slice,&err));
+  CHECK(!reader.read_tensor_range(name,UINT64_MAX,packed_slice,&err));
+  CHECK(!reader.read_tensor_range("missing",0,packed_slice,&err));
+  CHECK(reader.read_tensor_range(name,34,{},&err));
+  CHECK(!reader.read_tensor_bytes(name,mxfp4_raw,&err,33));
+  CHECK(reader.read_tensor_bytes(name,mxfp4_raw,&err,34));
 
   std::vector<float> expert_f32;
   err.clear();

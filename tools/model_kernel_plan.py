@@ -17,6 +17,7 @@ import time
 import json
 from pathlib import Path
 import re
+import stat
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,10 +39,7 @@ DENSE_SHAPE_MAX_CASES=8
 
 def shard_paths(first):
     from tools.artifact_fingerprint import gguf_artifact_paths
-    paths=list(gguf_artifact_paths(Path(first)))
-    if len(paths)>32:
-        raise ValueError("at most 32 shards for bounded intake")
-    return paths
+    return list(gguf_artifact_paths(Path(first)))
 
 
 def registry():
@@ -61,6 +59,8 @@ def known_dense_selectors():
 
 def file_stamp(path):
     st=path.stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"not a regular artifact: {path}")
     return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
 
 
@@ -110,11 +110,13 @@ def primitive_groups(shapes,layers,dense_ffn,unknown,types,selectors):
                 native_ffn_uncovered=ffn_unknown)
 
 
-def inventory(path, types=None, selectors=None, shared_headers=None, shared_keys=()):
+def inventory(path, types=None, selectors=None, shared_headers=None, shared_keys=(), prepared=None):
     path=Path(path)
     seen=set(); shapes=defaultdict(Counter); layers=defaultdict(dict); dense_ffn=defaultdict(dict); unknown=[]; unclassified=defaultdict(int)
-    paths=shard_paths(path); architecture=None
-    stamps={p:file_stamp(p) for p in paths}
+    paths=shard_paths(path) if prepared is None else prepared[0]
+    stamps={p:file_stamp(p) for p in paths} if prepared is None else prepared[1]
+    architecture=None
+    declared_total=None
     types=registry() if types is None else types
     selectors=known_dense_selectors() if selectors is None else selectors
     for i,part in enumerate(paths):
@@ -123,16 +125,23 @@ def inventory(path, types=None, selectors=None, shared_headers=None, shared_keys
         if key!=stamps[part]:raise ValueError("artifact changed during intake")
         g=shared_headers.get(key) if shared_headers is not None else None
         if g is None:
-            g=GGUFFile(part,keep_metadata=lambda k:k in ("general.architecture","split.count","split.no"))
+            g=GGUFFile(part,keep_metadata=lambda k:k in ("general.architecture","split.count","split.no","split.tensors.count"))
             if shared_headers is not None and key in shared_keys:
                 shared_headers[key]=g
-        if g.metadata.get("split.count",1)!=len(paths) or g.metadata.get("split.no",0)!=i:
+        count,ordinal=g.metadata.get("split.count",1),g.metadata.get("split.no",0)
+        if type(count) is not int or type(ordinal) is not int or count!=len(paths) or ordinal!=i:
             raise ValueError("split metadata mismatch")
+        num_tensors=g.metadata.get("split.tensors.count")
+        if num_tensors is not None:
+            if type(num_tensors) is not int or num_tensors<0 or (declared_total is not None and num_tensors!=declared_total):
+                raise ValueError("inconsistent declared split tensor count")
+            declared_total=num_tensors
         arch=g.metadata.get("general.architecture")
-        if i==0:
-            architecture=arch
-        elif arch is not None and arch!=architecture:
-            raise ValueError("shard architecture mismatch")
+        if arch is not None:
+            if not isinstance(arch,str) or not arch:
+                raise ValueError("invalid architecture metadata")
+            if architecture is None:architecture=arch
+            elif arch!=architecture:raise ValueError("shard architecture mismatch")
         if g.data_start>st.st_size:
             raise ValueError("truncated tensor data start")
         intervals=[]
@@ -172,6 +181,8 @@ def inventory(path, types=None, selectors=None, shared_headers=None, shared_keys
         latest=part.stat()
         if (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)!=(latest.st_dev,latest.st_ino,latest.st_size,latest.st_mtime_ns,latest.st_ctime_ns):
             raise ValueError("artifact changed during intake")
+    if declared_total is not None and declared_total!=len(seen):
+        raise ValueError("complete split tensor count differs from declared total")
     if any(file_stamp(p)!=stamp for p,stamp in stamps.items()):
         raise ValueError("artifact changed during intake")
     groups=primitive_groups(shapes,layers,dense_ffn,unknown,types,selectors)
@@ -184,40 +195,42 @@ def inventory(path, types=None, selectors=None, shared_headers=None, shared_keys
 
 def inventory_many(paths):
     """Union equivalent synthetic primitives across distinct model artifact sets."""
-    if not 1<=len(paths)<=8: raise ValueError("inspect 1..8 related model artifacts at a time")
+    if not paths:raise ValueError("inspect at least one model artifact")
     sets=set(); retained=[]; duplicates=[]; stamps={}
     for path in map(Path,paths):
         parts=shard_paths(path)
         identity=tuple(file_stamp(part) for part in parts)
-        if identity in sets:
-            duplicates.append(str(path));continue
-        sets.add(identity);retained.append(path)
+        # Even aliases eliminated from later parsing remain part of the
+        # input identity boundary; a retargeted duplicate cannot disappear.
         for part,stamp in zip(parts,identity):
             if part in stamps and stamps[part]!=stamp:
                 raise ValueError("shared shard changed while enumerating model sets")
             stamps[part]=stamp
+        if identity in sets:
+            duplicates.append(str(path));continue
+        sets.add(identity)
+        retained.append((path,(parts,dict(zip(parts,identity)))))
     counts=Counter(i for identity in sets for i in identity)
     shared_keys={k for k,n in counts.items() if n>1}
     header_cache={}
     types,selectors=registry(),known_dense_selectors()
-    models=[inventory(path,types,selectors,header_cache,shared_keys) for path in retained]
+    models=[inventory(path,types,selectors,header_cache,shared_keys,prepared=prepared) for path,prepared in retained]
     if any(file_stamp(path)!=stamp for path,stamp in stamps.items()):
         raise ValueError("model artifact set changed during joint intake")
     return merge_inventories(models,duplicates,sum(counts[k]-1 for k in shared_keys))
 
 
 def merge_inventories(models,duplicates,shared_header_reuses=0):
-    dense={};experts={};unknown=[];unclassified=Counter();ffn={};ffn_unknown=[]
+    dense={};dense_counts=defaultdict(Counter);dense_shapes=defaultdict(lambda:{"exact_fixture_shapes":set(),"other_shapes":set()})
+    experts={};unknown=[];unclassified=Counter();ffn={};ffn_unknown=[]
     for i,model in enumerate(models):
         for row in model["dense"]:
             key=row["wire_id"],row["format"]
             d=dense.setdefault(key,{**row,"tensors":0,"exact_fixture_shapes":[],"other_shapes":[],"models":[],"shape_counts":[]})
             d["tensors"]+=row["tensors"];d["models"].append(i)
-            count=Counter({tuple(x["shape"]):x["tensors"] for x in d["shape_counts"]})
-            count.update({tuple(x["shape"]):x["tensors"] for x in row["shape_counts"]})
-            d["shape_counts"]=[dict(shape=list(x),tensors=n) for x,n in sorted(count.items())]
+            dense_counts[key].update({tuple(x["shape"]):x["tensors"] for x in row["shape_counts"]})
             for k in ("exact_fixture_shapes","other_shapes"):
-                d[k]=[list(x) for x in sorted({tuple(s) for s in d[k]+row[k]})]
+                dense_shapes[key][k].update(tuple(shape) for shape in row[k])
         for row in model["experts"]:
             key=tuple(row[k] for k in ("hidden","ff","gate_up","down"))
             e=experts.setdefault(key,{k:row[k] for k in ("hidden","ff","gate_up","down")})
@@ -231,6 +244,10 @@ def merge_inventories(models,duplicates,shared_header_reuses=0):
         ffn_unknown.extend({**r,"model":i} for r in model["native_ffn_uncovered"])
         for row in model["unclassified"]:
             unclassified[row["role"],row["wire_id"],row["format"],tuple(row["shape"])]+=row["tensors"]
+    for key,d in dense.items():
+        d["shape_counts"]=[dict(shape=list(x),tensors=n) for x,n in sorted(dense_counts[key].items())]
+        for k,values in dense_shapes[key].items():
+            d[k]=[list(x) for x in sorted(values)]
     return dict(models=models,duplicate_model_inputs=duplicates,
                 dense=[dense[k] for k in sorted(dense)],experts=[experts[k] for k in sorted(experts)],
                 uncovered=unknown,shared_header_reuses=shared_header_reuses,
@@ -252,14 +269,16 @@ def _unique_json(pairs):
     return out
 
 
-def read_operator_ledger(path):
+def read_operator_ledger(path,max_bytes=LEDGER_MAX_BYTES):
     """A bounded immutable JSON report, never access remote payloads."""
     from tools.artifact_fingerprint import stat_identity,open_regular
+    if type(max_bytes) is not int or max_bytes<=0:
+        raise ValueError("explicit ledger memory/read budget must be positive")
     with open_regular(path) as f:
         first=stat_identity(os.fstat(f.fileno()))
-        if first[2]>LEDGER_MAX_BYTES:raise ValueError("operator ledger exceeds bounded size")
-        raw=f.read(LEDGER_MAX_BYTES+1)
-        if (len(raw)>LEDGER_MAX_BYTES or first!=stat_identity(os.fstat(f.fileno()))
+        if first[2]>max_bytes:raise ValueError("operator ledger exceeds bounded size; increase explicit --ledger-max-bytes for a larger report")
+        raw=f.read(first[2]+1)
+        if (len(raw)!=first[2] or first!=stat_identity(os.fstat(f.fileno()))
                 or first!=file_stamp(Path(path))):raise ValueError("operator ledger changed during reading")
     return json.loads(raw,object_pairs_hook=_unique_json),hashlib.sha256(raw).hexdigest()
 
@@ -271,26 +290,24 @@ def inventory_operator_ledger(doc,digest,path,types=None,selectors=None):
             or doc.get("operator_evidence")!="directory-only-not-runtime-admission"):
         raise ValueError("complete directory-only operator ledger for one selected model group required")
     rows=doc.get("operator_shapes")
-    if not isinstance(rows,list) or not 1<=len(rows)<=8192:raise ValueError("invalid operator ledger rows")
+    if not isinstance(rows,list) or not rows:raise ValueError("invalid operator ledger rows")
     seen=set();assigned=set();shapes=defaultdict(Counter);layers=defaultdict(dict);dense_ffn=defaultdict(dict)
-    unclassified=Counter();unknown=[];layer_count=0
+    unclassified=Counter();unknown=[]
     for row in rows:
         if not isinstance(row,dict):raise ValueError("invalid operator ledger row")
         role=row.get("role");wire=row.get("type_id");shape=row.get("shape");count=row.get("count")
         where=row.get("layers");wire_bytes=row.get("wire_bytes");unknown_count=row.get("unknown_tensors")
-        if (not isinstance(role,str) or not role or len(role)>128
+        if (not isinstance(role,str) or not role
                 or type(wire) is not int or not 0<=wire<2**32
                 or not isinstance(shape,list) or not 1<=len(shape)<=4
                 or any(type(d) is not int or not 1<=d<=2**63-1 for d in shape)
-                or type(count) is not int or not 1<=count<=1_000_000
+                or type(count) is not int or not 1<=count<=2**63-1
                 or not isinstance(where,list) or not 1<=len(where)<=count
-                or any(type(l) is not int or not -1<=l<=1_000_000 for l in where)
+                or any(type(l) is not int or not -1<=l<=2**63-1 for l in where)
                 or len(set(where))!=len(where)
                 or type(wire_bytes) is not int or not 0<=wire_bytes<2**128
                 or type(unknown_count) is not int or unknown_count not in (0,count)):
             raise ValueError("invalid operator ledger row fields")
-        layer_count+=len(where)
-        if layer_count>65536:raise ValueError("operator ledger exceeds layer-entry budget")
         key=(role,wire,tuple(shape))
         if key in seen:raise ValueError("duplicate operator ledger shape group")
         seen.add(key)
@@ -335,16 +352,21 @@ def inventory_operator_ledger(doc,digest,path,types=None,selectors=None):
                 model_supported=False,release_gate_eligible=False)
 
 
-def inventory_operator_ledgers(paths):
-    if not 1<=len(paths)<=8:raise ValueError("choose 1..8 complete operator ledgers")
+def inventory_operator_ledgers(paths,max_bytes=LEDGER_MAX_BYTES):
+    if not paths:raise ValueError("choose at least one complete operator ledger")
+    paths=tuple(map(Path,paths))
+    stamps={p:file_stamp(p) for p in paths}
     seen=set();models=[];duplicates=[]
     types,selectors=registry(),known_dense_selectors()
     for path in paths:
-        doc,digest=read_operator_ledger(path)
+        if file_stamp(path)!=stamps[path]:raise ValueError("operator ledger changed before intake")
+        doc,digest=read_operator_ledger(path,max_bytes)
         if digest in seen:
             duplicates.append(str(path))
             continue
         seen.add(digest);models.append(inventory_operator_ledger(doc,digest,path,types,selectors))
+    if any(file_stamp(path)!=stamp for path,stamp in stamps.items()):
+        raise ValueError("operator ledger set changed during intake")
     if len(models)==1:
         return {**models[0],"duplicate_model_inputs":duplicates}
     return {**merge_inventories(models,duplicates),"candidate_source":"directory-ledger-advisory",
@@ -636,7 +658,7 @@ def verify_no_swap():
 def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,verified_devices=None,swap_boundary=None):
     from tools.kfd_placement_screen import zero_swap_used
     from tools.kfd_unified_bench import read_pswp,SWAP_COUNTERS
-    from tools.artifact_fingerprint import fingerprint,DEFAULT_CACHE
+    from tools.artifact_fingerprint import fingerprint_many,DEFAULT_CACHE
     from tools import synthetic_receipt_cache as reuse
     from tools.qualification_environment import validate_execution_environment
     validate_execution_environment(os.environ)
@@ -645,6 +667,7 @@ def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,ver
             or (swap_boundary is not None and first!=swap_boundary)):
         raise ValueError("swap is in use or observations unavailable")
     validate_backend(build_dir,backend)
+    requested_amd,requested_nv=amd,nv
     amd,nv=verify_fixture_devices(backend,amd,nv) if verified_devices is None else verified_devices
     if not plan["fixture_commands"]:
         raise ValueError("no positive configured fixtures selected")
@@ -667,8 +690,8 @@ def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,ver
         if (not exe.is_file() or root not in exe.resolve(strict=True).parents
                 or not os.access(exe,os.X_OK)):
             raise ValueError(f"selected fixture executable missing, non-executable or outside build: {exe}")
-        if exe not in identity_by_path:
-            identity_by_path[exe]=fingerprint(exe,cache_path=None if reuse_dir is None else DEFAULT_CACHE)
+        identity_by_path.setdefault(exe,None)
+    identity_by_path=dict(zip(identity_by_path,fingerprint_many(identity_by_path,cache_path=None if reuse_dir is None else DEFAULT_CACHE)))
     def all_current():
         return (zero_swap_used() and read_pswp()==first and
                 all(fp.still_current(path) for path,fp in identity_by_path.items())
@@ -681,6 +704,7 @@ def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,ver
         return 1
     store=reuse.ReceiptStore(reuse_dir) if reuse_dir is not None else None
     boot=reuse.boot_identity(backend) if store is not None else None
+    pending=[]
     for step in plan["fixture_commands"]:
         start=time.monotonic()
         exe=Path(step["argv"][0])
@@ -690,14 +714,16 @@ def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,ver
         run_env={**env,**step["env"]}
         validate_execution_environment(run_env)
         proof=None
+        template=None
         if boot:
             loader_key=(exe,tuple(sorted((k,v) for k,v in run_env.items() if k.startswith("LD_"))))
             if loader_key not in dependencies:
                 dependencies[loader_key]=reuse.linked_dependencies(exe,run_env,backend)
             deps=dependencies[loader_key]
             if deps is not None:
-                proof=reuse.identity(exe,step["argv"],run_env,build_dir,backend,plan["gpu_uuid"],
-                                     boot,deps,known=identity_by_path)
+                template=reuse.identity_template(exe,run_env,build_dir,backend,plan["gpu_uuid"],
+                                                boot,deps,known=identity_by_path)
+                proof=template.make(step["argv"])
                 loader_proofs.setdefault(loader_key,proof)
         cases=exact_step_cases(step) if proof is not None and proof.current() else []
         case_proofs={}
@@ -706,8 +732,7 @@ def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,ver
             missing=[]
             for k,n in cases:
                 one_arg=[*step["argv"][:2],f"--shape={k}x{n}"]
-                one=reuse.identity(exe,one_arg,run_env,build_dir,backend,plan["gpu_uuid"],
-                                   boot,deps,known=identity_by_path)
+                one=template.make(one_arg)
                 key=case_key(one)
                 case_proofs[k,n]=one,key
                 cached=store.find(key,lambda log,shape=(k,n):shape in (dense_case_receipts(fmt,log) or ()))
@@ -728,8 +753,7 @@ def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,ver
                 continue
             if len(missing)!=len(cases):
                 step={**step,"argv":[*step["argv"][:2],*[f"--shape={k}x{n}" for k,n in missing]]}
-                proof=reuse.identity(exe,step["argv"],run_env,build_dir,backend,plan["gpu_uuid"],
-                                     boot,deps,known=identity_by_path)
+                proof=template.make(step["argv"])
             cases=missing
         if proof is not None and proof.current():
             cached=store.find(proof.key,lambda log:receipt_ok(step,log))
@@ -737,7 +761,7 @@ def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,ver
                 if cases and dense_case_receipts(fmt,cached["stdout"])==set(cases):
                     for shape in cases:
                         one,key=case_proofs[shape]
-                        if one.current():store.save(key,cached["stdout"],created_utc=cached["created_utc"])
+                        if one.current():pending.append((one,key,cached["stdout"],cached["created_utc"]))
                 plan["results"].append(dict(argv=step["argv"],env=step["env"],binary_sha256=ident.sha256,
                                             synthetic_receipt_ok=True,executed_this_run=False,wall_s=None,
                                             prior_receipt_utc=cached["created_utc"],receipt_key=proof.key,
@@ -753,11 +777,11 @@ def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,ver
             inputs_ok=all_current() and (proof is None or proof.current())
             passed=proc.returncode==0 and receipt_ok(step,proc.stdout) and inputs_ok
             if passed and proof is not None:
-                store.save(proof.key,proc.stdout)
+                pending.append((proof,proof.key,proc.stdout,None))
                 if cases and dense_case_receipts(fmt,proc.stdout)==set(cases):
                     for shape in cases:
                         one,key=case_proofs[shape]
-                        if one.current():store.save(key,proc.stdout)
+                        if one.current():pending.append((one,key,proc.stdout,None))
             plan["results"].append(dict(argv=step["argv"],env=step["env"],binary_sha256=ident.sha256,
                                         returncode=proc.returncode,synthetic_receipt_ok=passed,executed_this_run=True,
                                         wall_s=run_wall,stdout=proc.stdout,stderr=proc.stderr,
@@ -767,7 +791,19 @@ def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,ver
             return 1
         if not inputs_ok:return boundary_failure()
         if not passed: return 1
-    return 0 if all_current() else boundary_failure()
+    # Do not publish earlier fixture receipts if a later board/driver/binary
+    # transition invalidates the run boundary. Verify actual selected IDs
+    # again, not just the cached selection or a successful exit code.
+    try:
+        stable=all_current() and verify_fixture_devices(backend,requested_amd,requested_nv)==(amd,nv)
+    except (OSError,ValueError,subprocess.SubprocessError):
+        stable=False
+    if not stable or (boot is not None and reuse.boot_identity(backend)!=boot):
+        return boundary_failure()
+    for proof,key,stdout,created in pending:
+        if proof.current():
+            store.save(key,stdout,created_utc=created)
+    return 0
 
 
 def prepare_backend_plan(plan,build_dir,backend,args):
@@ -802,6 +838,8 @@ def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("model",type=Path,nargs="?")
     p.add_argument("--operator-ledger",type=Path,action="append",default=[],help="complete directory-only JSON report; advisory synthetic fixture intake, no model payload")
+    p.add_argument("--ledger-max-bytes",type=int,default=LEDGER_MAX_BYTES,
+                   help="Explicit per-ledger read/memory budget (default 16 MiB, not a model size limit)")
     p.add_argument("--related-model",type=Path,action="append",default=[],help="Additional GGUFs; deduplicate identical synthetic primitive trials")
     p.add_argument("--ctest-json",type=Path,help="ctest --show-only=json-v1 output from one configured backend")
     p.add_argument("--build-dir",type=Path,help="existing build root for suggested fixture commands")
@@ -827,6 +865,7 @@ def main(argv=None):
     if (a.reuse_receipts or a.build_selected) and not a.execute:
         p.error("--reuse-receipts/--build-selected require --execute")
     if a.jobs<1:p.error("--jobs must be positive")
+    if a.ledger_max_bytes<1:p.error("--ledger-max-bytes must be positive")
     if (a.kfd_m1_direct or a.kfd_fused_gu) and a.backend not in ("kfd","native-both"):p.error("KFD fixture options require --backend kfd or native-both")
     if (a.native_cuda_exact or a.native_cuda_share_x) and a.backend not in ("native-cuda","native-both"):
         p.error("native CUDA fixture options require --backend native-cuda")
@@ -835,7 +874,7 @@ def main(argv=None):
         if a.execute:
             from tools.qualification_environment import validate_execution_environment
             validate_execution_environment(os.environ)
-        plan=inventory_operator_ledgers(a.operator_ledger) if a.operator_ledger else (inventory_many([a.model,*a.related_model]) if a.related_model else inventory(a.model))
+        plan=inventory_operator_ledgers(a.operator_ledger,a.ledger_max_bytes) if a.operator_ledger else (inventory_many([a.model,*a.related_model]) if a.related_model else inventory(a.model))
         plan["exact_dense_limit"]=a.exact_dense_limit
         rc=0
         if a.backend=="native-both":
@@ -908,6 +947,12 @@ def main(argv=None):
                         rc=1
                     else:
                         ready.append((backend,build_dir,local))
+                if rc:
+                    # A requested joint screen is incomplete. Do not spend
+                    # board time on one arm when its peer cannot execute.
+                    for _,_,local in ready:
+                        local.update(status="PEER_BACKEND_PREFLIGHT_FAILED",results=[],current_board_execution_complete=False)
+                    ready=[]
                 for _,build_dir,local in ready:
                     for step in local.get("fixture_commands",[]):
                         path=Path(step["argv"][0])

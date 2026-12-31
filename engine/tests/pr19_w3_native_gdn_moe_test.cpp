@@ -16,6 +16,7 @@
 //
 // Windows 11 (MSVC / Clang-CL) + Linux (GCC / Clang) portable C++17 test, 0 GPU required.
 
+#include "strata/kernels/element_launch_geometry.hpp"
 #include <algorithm>
 #include <array>
 #include <cfloat>
@@ -443,6 +444,22 @@ void test_source_contracts() {
 }  // namespace
 
 int main() {
+    using strata::kernels::positive_product;
+    using strata::kernels::element_grid;
+    using strata::kernels::vector_rows_usable;
+    CHECK(positive_product(INT64_MAX, 1) == INT64_MAX);
+    CHECK(positive_product(INT64_MAX, 2) == 0);
+    CHECK(positive_product(0, 5) == 0);
+    CHECK(positive_product(65536, 128) == 8388608);
+    CHECK(element_grid(INT64_MAX, 256) == 0);
+    CHECK(element_grid(int64_t(INT32_MAX) * 256, 256) == uint32_t(INT32_MAX));
+    CHECK(element_grid(int64_t(INT32_MAX) * 256 + 1, 256) == 0);
+    for (int64_t n : {1LL, 2LL, 7LL, 8LL, 65535LL, 65536LL, 1048576LL})
+        for (int t : {1, 32, 128, 256})
+            CHECK(element_grid(n, t) == uint32_t((n + t - 1) / t));
+    for (int w = 1; w <= 256; ++w)
+        for (uint64_t a : {0x1000ull, 0x1002ull, 0x1004ull})
+            CHECK(vector_rows_usable(w, a, a, 8, 16) == (w % 8 == 0 && a % 16 == 0));
     test_gdn_parity_and_guards();
     test_gdn_preprocess_guards();
     test_mmvq_load_b2_and_reductions();

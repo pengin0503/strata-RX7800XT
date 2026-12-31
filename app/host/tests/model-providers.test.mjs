@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createModelProviders, normalizeBaseUrl, PROVIDER_CATALOG } from '../server/model-providers.mjs';
+import { createModelProviders, normalizeBaseUrl, PROVIDER_CATALOG, withTimeoutSignal } from '../server/model-providers.mjs';
 import { createMockModelApi } from './mock-model-api.mjs';
 import { assertPrivate } from './helpers/assert-private.mjs';
 
@@ -97,4 +97,38 @@ test('every API key preset discovers and streams with its configured protocol', 
     else if (preset.protocol === 'openai-chat' && !['deepseek','openrouter','google','moonshotai'].includes(preset.id)) assert.equal(request.body.stream_options, undefined, 'optional usage parameter is not assumed for newly added providers');
   }
   assert.throws(() => service.save({ kind: 'provider', provider: 'qwen', apiKey: 'test-key', models: [{ id: 'test' }] }), /full http/);
+});
+
+test('local capabilities preserve long IDs, explicit budgets, and server timings; snapshots are isolated', async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'strata-provider-common-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ let changes=0,body;
+ const service=createModelProviders({directory,changed:()=>changes++,fetchImpl:async(url,options)=>{
+  body=JSON.parse(options.body);
+  return new Response(':'+'x'.repeat(100000)+'\n'+(': '+ 'x'.repeat(100000)+'\n').repeat(45)+'data: '+JSON.stringify({choices:[{delta:{content:'answer'},finish_reason:'stop'}],usage:{prompt_tokens:8,completion_tokens:4},timings:{prompt_n:8,prompt_ms:20,predicted_n:4,predicted_ms:10}})+'\n\n');
+ }});
+ const longId='local/'+'x'.repeat(300),models=[{id:longId},...Array.from({length:120},(_,i)=>({id:'model-'+i}))];
+ const conn=service.save({kind:'custom',name:'Local',baseUrl:'http://127.0.0.1:9/v1',protocol:'openai-chat',streamUsage:true,models}).connections[0];
+ assert.equal(conn.models.length,121); assert.equal(conn.models[0].id,longId);
+ conn.models[0].id='mutated';
+ const current=service.list().connections[0];assert.equal(current.models[0].id,longId);
+ const before=changes; service.save(current);service.remove('missing');assert.equal(changes,before);
+ const result=await service.stream({selection:{connectionId:conn.id,modelId:longId},message:'test',maxTokens:20000,onFrame:()=>{}});
+ assert.equal(body.model,longId);assert.equal(body.max_tokens,20000);assert.deepEqual(body.stream_options,{include_usage:true});
+ assert.equal(result.tps,400);assert.equal(result.promptTps,400);assert.equal(result.tpsSource,'server-timing');
+});
+
+test('discovery stops repeated pagination cursors and retains distinct long identifiers',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'strata-provider-page-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ let calls=0;const longId='x'.repeat(300);
+ const service=createModelProviders({directory,fetchImpl:async()=>{calls++;return Response.json({data:[{id:longId},{id:longId+'2'}],has_more:true,last_id:'repeat'});}});
+ const result=await service.discover({kind:'custom',name:'Mock',baseUrl:'http://127.0.0.1:9/v1',protocol:'anthropic'});
+ assert.equal(calls,2);assert.equal(result.incomplete,true);assert.deepEqual(new Set(result.models.map(m=>m.id)),new Set([longId,longId+'2']));
+});
+
+test('local streaming activity renews inactivity deadline but remote absolute timeout does not',async t=>{
+ const local=withTimeoutSignal(null,120,{idle:true}),remote=withTimeoutSignal(null,120);
+ t.after(()=>{local.cleanup();remote.cleanup();});
+ for(let i=0;i<4;i++){await new Promise(r=>setTimeout(r,40));local.activity();remote.activity();}
+ assert.equal(local.signal.aborted,false);assert.equal(remote.signal.aborted,true);
+ await new Promise(r=>setTimeout(r,150));assert.equal(local.signal.aborted,true);
 });

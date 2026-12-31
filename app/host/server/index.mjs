@@ -898,6 +898,7 @@ async function api(req, res, path, method, url) {
         workspaceId,
         sessionId: typeof body.sessionId === 'string' ? body.sessionId : null,
         remoteModel: body.remoteModel ?? null,
+        maxTokens:body.maxTokens,
         nativeModelId:body.nativeModelId,
         images,useTools:body.useTools===true,thinking:body.thinking??'high',thinkingBudget:Number.isInteger(body.thinkingBudget)&&body.thinkingBudget>=0?Math.min(body.thinkingBudget,262144):undefined,rx7800xtAutoTune:(body.rx7800xtAutoTune&&typeof body.rx7800xtAutoTune==='object'&&!Array.isArray(body.rx7800xtAutoTune))?body.rx7800xtAutoTune:null,
       });

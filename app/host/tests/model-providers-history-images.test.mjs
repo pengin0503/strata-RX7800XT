@@ -8,7 +8,7 @@ const PNG = 'data:image/png;base64,iVBORw0KGgo=';
 const WEBP = 'data:image/webp;base64,UklGRg==';
 const text = value => ({ type: 'text', text: value });
 const image = url => ({ type: 'image_url', image_url: { url } });
-function setup(t, { protocol = 'openai-chat', vision = true } = {}) {
+function setup(t, { protocol = 'openai-chat', vision = true, baseUrl='http://127.0.0.1:9/v1' } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'strata-provider-history-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const requests = [];
@@ -22,7 +22,7 @@ function setup(t, { protocol = 'openai-chat', vision = true } = {}) {
     return new Response(events.map(e => `data: ${JSON.stringify(e)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } });
   };
   const service = createModelProviders({ directory, fetchImpl });
-  const connection = service.save({ kind: 'custom', name: 'Local API', baseUrl: 'http://127.0.0.1:9/v1', protocol,
+  const connection = service.save({ kind: 'custom', name: 'Local API', baseUrl, protocol,
     models: ['model-a', 'model-b'].map(id => ({ id, vision })) }).connections[0];
   const send = (options = {}) => service.stream({ selection: { connectionId: connection.id, modelId: 'model-a' }, message: 'What color was it?', onFrame: () => {}, ...options });
   return { service, connection, send, requests };
@@ -80,12 +80,12 @@ for (const protocol of ['openai-responses', 'anthropic']) test(`${protocol} keep
   assert.deepEqual((requests[0].body.messages ?? requests[0].body.input)[0], { role: 'user', content: 'Question\nExtra detail' });
 });
 
-for (const protocol of ['openai-chat', 'openai-responses', 'anthropic']) test(`${protocol} string history keeps exact content, roles and the last 40 entries`, async t => {
-  const { send, requests } = setup(t, { protocol });
+for (const protocol of ['openai-chat', 'openai-responses', 'anthropic']) for(const local of [false,true]) test(`${protocol} ${local?'local full':'remote last 40'} string history keeps exact content and roles`, async t => {
+  const { send, requests } = setup(t, { protocol, ...(local?{}:{baseUrl:'https://example.com/v1'}) });
   const history = Array.from({ length: 45 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: i === 44 ? '' : `  unchanged ${i}\n` }));
   history.splice(8, 0, { role: 'system', content: 'ignored' }, { role: 'user', content: 12 });
   await send({ history });
-  const expected = history.filter(m => ['user', 'assistant'].includes(m.role) && typeof m.content === 'string').slice(-40).map(m => ({ role: m.role, content: m.content }));
+  const expected = history.filter(m => ['user', 'assistant'].includes(m.role) && typeof m.content === 'string').slice(local?0:-40).map(m => ({ role: m.role, content: m.content }));
   assert.deepEqual((requests[0].body.messages ?? requests[0].body.input).slice(0, -1), expected);
 });
 

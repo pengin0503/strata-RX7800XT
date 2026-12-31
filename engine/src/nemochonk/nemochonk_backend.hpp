@@ -11,11 +11,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace strata::nemochonk {
+namespace cpu { struct PackedGgufExpertPair; struct PackedGgufDenseFfnWeights; class PackedGgufCpuMatrixView; }
 
 // ============================================================================
 // Model Dimensions (Production 95B-A7B AND Compact Synthetic Test Configs)
@@ -262,6 +264,10 @@ struct MoeStepWeights {
   bool apply_shortcut_moe_pos1 = kShortcutMoePos1;
   float routed_scale = kMoeRoutedScale;
   uint32_t promote_threshold = 2U;
+  // Explicit resident wire-decoded CPU experts; each up/down tensor may
+  // have a different real GGUF format. Never treat these as GPU transfers.
+  std::span<const cpu::PackedGgufExpertPair> packed_cpu_experts{};
+
 };
 
 struct MoeStepDiagnostics {
@@ -276,6 +282,7 @@ struct DenseFfnWeights {
   const float* w_up = nullptr;    // [hidden_dim, dim]
   const float* w_down = nullptr;  // [dim, hidden_dim]
   const float* w_gate = nullptr;  // [hidden_dim, dim] (optional gated SqReLU path)
+  const cpu::PackedGgufDenseFfnWeights* packed_wire=nullptr;
 };
 
 // Complete bit-exact backend state snapshot for MTP speculative partial rollback
@@ -458,6 +465,12 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
                       float* logits_out,
                       uint32_t vocab_size = 0U) override;
 
+  // Explicit CPU resident-wire output head path, not an automatic fallback.
+  bool lm_head_logits_packed(std::span<const float> hidden_in,
+                             const cpu::PackedGgufCpuMatrixView& lm_head_weight,
+                             std::span<const float> lm_head_bias,
+                             std::span<float> logits_out);
+
   bool snapshot_state(NemoChonkStateSnapshot& out) const override;
   bool restore_state(const NemoChonkStateSnapshot& snap) override;
 
@@ -487,6 +500,7 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
   uint32_t max_ctx_ = 0U;
   uint32_t seq_len_ = 0U;
   uint64_t state_epoch_ = 0ULL;
+  uint64_t packed_cpu_expert_reads_=0;
 
   cpu::ExpertDequantDotRegistry dot_registry_{};
   QuantCodecRegistry quant_registry_{};
@@ -517,9 +531,11 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
   std::vector<float> scratch_moe_latent_accum_;
   std::vector<float> scratch_moe_expert_out_;
   std::vector<float> scratch_moe_hidden_;
+  std::vector<float> scratch_wire_row_;
   std::vector<float> scratch_moe_shared_hidden_;
   std::vector<float> scratch_moe_routed_out_;
   std::vector<float> scratch_dense_hidden_;
+  std::vector<float> scratch_dense_gate_;
   std::vector<float> scratch_wide_res_;
   std::vector<float> scratch_gdp_k_hat_;
   std::vector<float> scratch_gdp_beta_;

@@ -243,6 +243,7 @@ public:
     }
 
     bool forward_batch_cand(const StepBatch& batch, CandRows& out, std::string& err) override {
+        out.retry_safe=false;
         if (batch.n_tokens <= 0) { out.rows = 0; out.k = 0; return true; }
         const int M_tot = batch.n_tokens;
         const int D = mod_.man.c.hidden;

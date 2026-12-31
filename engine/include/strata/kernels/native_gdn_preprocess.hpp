@@ -9,7 +9,7 @@ namespace strata::kernels {
 // No function allocates or synchronizes. All pointers are caller-owned.
 
 // Four-tap convolution, then FP32 fast-math SiLU. History is [channels,3], oldest
-// first; weights are [channels,4]. Both outputs are required, mutually disjoint,
+// first; weights are [channels,4]. Raw output may be null when it is dead; provided outputs are mutually disjoint,
 // and disjoint from input/weights/history. History must not alias other spans.
 void native_gdn_conv_silu(float* history, const float* input, const float* weights,
                           float* raw_output, float* silu_output, int64_t channels,
@@ -20,6 +20,10 @@ void native_gdn_conv_silu(float* history, const float* input, const float* weigh
 // Epsilon is finite/nonnegative; epsilon=0 additionally requires nonzero rows.
 void native_gdn_l2_norm(float* input, int64_t rows, int64_t cols, float epsilon, void* stream);
 
+// Explicit opt-in until hardware parity/performance qualification. All three
+// independent reductions use the same existing scalar arithmetic.
+bool native_gdn_preprocess_fusion_enabled();
+
 // In-place sigmoid over per-head beta; one token.
 void native_gdn_beta_gate(float* beta, int64_t heads, void* stream);
 
@@ -27,6 +31,10 @@ void native_gdn_beta_gate(float* beta, int64_t heads, void* stream);
 // log(1+exp(x)) expression and threshold 20. Output is disjoint from inputs.
 void native_gdn_gate(const float* alpha, const float* dt, const float* ssm_a,
                      float* gate, int64_t heads, void* stream);
+
+// Combined beta and gate, same independent per-head FP32 expressions.
+void native_gdn_beta_and_gate(float* beta, const float* alpha, const float* dt,
+                              const float* ssm_a, float* gate, int64_t heads, void* stream);
 
 // [heads,128]: rms_norm(output,epsilon)*gamma*sigmoid(z). Gamma contains only
 // 128 floats and broadcasts across heads. Destination is disjoint from inputs.

@@ -121,14 +121,15 @@ class KfdModelFixture(unittest.TestCase):
                  patch("tools.cmake_target_loop.cache_snapshot",return_value={"values":{"STRATA_BUILD_OFFLINE_HSACO":"ON"}}), \
                  patch("tools.cmake_target_loop.run",return_value={"build_runs":1}) as build, \
                  patch.object(q.subprocess,"run",side_effect=launch) as run, \
-                 patch.object(q,"fingerprint",wraps=q.fingerprint) as digest:
+                 patch.object(q,"fingerprint_many",wraps=q.fingerprint_many) as digest:
                 self.assertEqual(q.run(plan,root,build_selected=True),0)
                 self.assertEqual(build.call_count,1)
                 self.assertEqual(build.call_args.args[3],["build_kfd_q8_projection_fixture","build_kfd_q4_projection_fixture"])
                 self.assertEqual(run.call_count,2)
                 self.assertNotIn("--q4_0",run.call_args_list[0].args[0])
                 self.assertIn("--q4_0",run.call_args_list[1].args[0])
-                self.assertEqual(digest.call_count,4) # shared binary + three distinct objects
+                self.assertEqual(digest.call_count,1) # one batch, same exact shared binary + three distinct objects
+                self.assertEqual(len(set(digest.call_args.args[0])),4)
                 self.assertEqual(len(plan["kfd_q8_projection"]["artifact_sha256"]),3)
                 self.assertEqual(len(plan["kfd_q4_projection"]["artifact_sha256"]),2)
 

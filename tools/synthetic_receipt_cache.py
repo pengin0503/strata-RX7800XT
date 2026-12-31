@@ -10,7 +10,7 @@ import re
 import stat
 import subprocess
 import tempfile
-from tools.artifact_fingerprint import fingerprint, Fingerprint, stat_identity
+from tools.artifact_fingerprint import fingerprint_many, Fingerprint, stat_identity
 
 KEY=re.compile(r"[0-9a-f]{64}")
 MAX_RECEIPT=4*1024*1024
@@ -71,48 +71,82 @@ class Identity:
         return _watch_current(self.watched)
 
 
-def identity(exe,args,env,cwd,backend,gpu,boot,deps,known=None):
-    """Exact recorded inputs; digest-only env, no credentials in the cache."""
+@dataclass
+class IdentityTemplate:
+    files:list
+    watched:list
+    suffix:str
+
+    def make(self,args):
+        # argv sorts before all other v2 fields. Keep EXACT existing key
+        # bytes, without serializing full env/dependency evidence per shape.
+        raw='{"argv": '+json.dumps(args,sort_keys=True)+', '+self.suffix
+        return Identity(hashlib.sha256(raw.encode()).hexdigest(),self.files,self.watched)
+
+
+def identity_template(exe,env,cwd,backend,gpu,boot,deps,known=None):
+    """Validate common input identity once for multiple related trial keys."""
     known={} if known is None else known
-    paths=[Path(exe),*sorted(set(map(Path,deps)))]
-    files=[]
-    for path in dict.fromkeys(paths):
-        fp=known.get(path)
-        if fp is None:
-            fp=fingerprint(path)
-            known[path]=fp
-        elif not fp.still_current(path):
+    paths=list(dict.fromkeys([Path(exe),*sorted(set(map(Path,deps)))]))
+    for path in paths:
+        if path in known and not known[path].still_current(path):
             raise OSError(f"fixture dependency changed during run: {path}")
-        files.append((path,fp))
+    missing=[p for p in paths if p not in known]
+    if missing:
+        memo={fp.identity:fp for fp in known.values()}
+        known.update(zip(missing,fingerprint_many(missing,memo=memo)))
+    files=[(path,known[path]) for path in paths]
+    if not all(fp.still_current(path) for path,fp in files):
+        raise OSError("fixture dependencies changed while preparing receipt keys")
     watched=getattr(deps,"watched",None)
     if watched is None:
         watched=_watch_paths([p.parent for p in paths[1:]]+
                              [Path(d) for d in env.get("LD_LIBRARY_PATH","").split(":") if d])
     if not _watch_current(watched):
         raise OSError("loader search directories changed after dependency discovery")
-    payload=dict(version=2,argv=args,env=env,cwd=str(cwd),backend=backend,gpu=gpu,boot=boot,
+    payload=dict(version=2,env=env,cwd=str(cwd),backend=backend,gpu=gpu,boot=boot,
                  files=[(str(p),f.sha256) for p,f in files],
                  loader=[(str(p),stamp) for p,stamp in watched])
-    digest=hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()
-    return Identity(digest,files,watched)
+    return IdentityTemplate(files,watched,json.dumps(payload,sort_keys=True)[1:])
+
+
+def identity(exe,args,env,cwd,backend,gpu,boot,deps,known=None):
+    """Exact recorded inputs; digest-only env, no credentials in the cache."""
+    return identity_template(exe,env,cwd,backend,gpu,boot,deps,known).make(args)
 
 
 def _elf_search_dirs(paths,env):
-    """Account for ELF RUNPATH/RPATH even when its earlier entries are empty."""
+    """Batch readelf; retain each dependency's own ORIGIN and search paths."""
     dirs={Path(d) for d in env.get("LD_LIBRARY_PATH","").split(":") if d}
-    for path in paths:
-        output=subprocess.run(["/usr/bin/readelf","-d",str(path)],env=env,
+    paths=list(dict.fromkeys(map(Path,paths)))
+    for offset in range(0,len(paths),64):
+        group=paths[offset:offset+64]
+        # Physical fixture paths with ambiguous output labels cannot support
+        # reuse. Inference/fixture execution itself remains available.
+        if any("\n" in str(p) or "\r" in str(p) for p in group):
+            raise ValueError("ambiguous ELF filename")
+        output=subprocess.run(["/usr/bin/readelf","-d","--",*map(str,group)],env=env,
                               capture_output=True,text=True,timeout=10,check=True).stdout
+        path=group[0] if len(group)==1 else None
+        seen={path} if path is not None else set()
+        expected=set(group)
         for line in output.splitlines():
+            if line.startswith("File: "):
+                path=Path(line[6:])
+                if path not in expected or path in seen:
+                    raise ValueError("ambiguous batched ELF inventory")
+                seen.add(path)
+                continue
             if "(RUNPATH)" not in line and "(RPATH)" not in line:continue
             match=re.search(r"\[([^\]]*)\]",line)
-            if not match:raise ValueError("unknown ELF loader search path")
+            if not match or path is None:raise ValueError("unknown ELF loader search path")
             for token in match[1].split(":"):
                 token=token.replace("${ORIGIN}",str(path.parent)).replace("$ORIGIN",str(path.parent))
                 p=Path(token)
                 if not token or "$" in token or not p.is_absolute():
                     raise ValueError("unresolved ELF loader search path")
                 dirs.add(p)
+        if seen!=expected:raise ValueError("incomplete batched ELF inventory")
     return dirs
 
 
@@ -216,6 +250,14 @@ class ReceiptStore:
         st=self.root.lstat()
         if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode&0o077:
             raise ValueError("fixture receipt directory must be private and owned by this user")
+        self._root_id=(st.st_dev,st.st_ino)
+
+    def _root_current(self):
+        try:
+            st=self.root.lstat()
+            return (stat.S_ISDIR(st.st_mode) and st.st_uid==os.getuid() and not st.st_mode&0o077
+                    and (st.st_dev,st.st_ino)==self._root_id)
+        except OSError:return False
 
     def path(self,key):
         if not KEY.fullmatch(key):raise ValueError("invalid receipt key")
@@ -223,17 +265,18 @@ class ReceiptStore:
 
     def find(self,key,validate):
         try:
+            if not self._root_current():return None
             path=self.path(key)
             fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
             with os.fdopen(fd,"rb") as f:
                 st=os.fstat(f.fileno())
-                if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode&0o077:return None
+                if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode&0o077 or st.st_nlink!=1:return None
                 if st.st_size>MAX_RECEIPT:return None
                 raw=f.read(MAX_RECEIPT+1)
                 if (len(raw)>MAX_RECEIPT or stat_identity(os.fstat(f.fileno()))!=stat_identity(st)
                         or stat_identity(path.lstat())!=stat_identity(st)):return None
                 data=json.loads(raw,object_pairs_hook=_unique_json)
-            if (data.get("version")==1 and data.get("key")==key
+            if (self._root_current() and data.get("version")==1 and data.get("key")==key
                     and _valid_utc(data.get("created_utc")) and isinstance(data.get("stdout"),str)
                     and validate(data["stdout"])):
                 return data
@@ -242,6 +285,7 @@ class ReceiptStore:
         return None
 
     def save(self,key,stdout,*,created_utc=None):
+        if not self._root_current():return
         if created_utc is not None and not _valid_utc(created_utc):return
         payload=json.dumps(dict(version=1,key=key,created_utc=created_utc or datetime.now(timezone.utc).isoformat(),stdout=stdout)).encode()
         if len(payload)>MAX_RECEIPT:return
@@ -250,7 +294,8 @@ class ReceiptStore:
             with tempfile.NamedTemporaryFile(dir=self.root,delete=False) as f:
                 tmp=Path(f.name)
                 f.write(payload)
-            os.replace(tmp,self.path(key))
+            if self._root_current():
+                os.replace(tmp,self.path(key))
         except OSError:
             pass
         finally:

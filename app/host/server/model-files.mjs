@@ -1,18 +1,23 @@
 /** Locate catalog weights in a Strata folder or directly inside an existing GGUF folder. */
-import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute, join, relative } from 'node:path';
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, sep } from 'node:path';
+import {ggufStatIdentity} from './gguf.mjs';
 
 export function matchesGGUF(file, bytes, directory) {
   let fd;
   try {
-    if (!existsSync(file)) return false;
-    const path = relative(realpathSync(directory), realpathSync(file));
-    if (path.startsWith('..') || isAbsolute(path)) return false;
-    const stat = statSync(file);
-    if (!stat.isFile() || stat.size !== bytes) return false;
-    fd = openSync(file, 'r');
-    const magic = Buffer.alloc(4); readSync(fd, magic, 0, 4, 0);
-    return magic.toString() === 'GGUF';
+    const root=realpathSync(directory), resolved=realpathSync(file);
+    const inside=relative(root,resolved);
+    if(inside==='..'||inside.startsWith('..'+sep)||isAbsolute(inside))return false;
+    fd=openSync(resolved,constants.O_RDONLY|constants.O_NONBLOCK);
+    const stat=fstatSync(fd,{bigint:true});
+    if(!stat.isFile()||!Number.isSafeInteger(bytes)||bytes<4||stat.size!==BigInt(bytes))return false;
+    const identity=ggufStatIdentity(stat);
+    const magic=Buffer.allocUnsafe(4);
+    let got=0;
+    while(got<magic.length){const n=readSync(fd,magic,got,magic.length-got,got);if(!n)return false;got+=n;}
+    return magic.toString()==='GGUF'&&realpathSync(file)===resolved&&
+      ggufStatIdentity(fstatSync(fd,{bigint:true}))===identity&&ggufStatIdentity(statSync(resolved,{bigint:true}))===identity;
   } catch { return false; }
   finally { if (fd !== undefined) closeSync(fd); }
 }

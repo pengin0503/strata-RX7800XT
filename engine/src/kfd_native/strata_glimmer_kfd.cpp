@@ -987,8 +987,6 @@ int main(int argc, char** argv) {
     if (tokenizer::overlap_tokenizer_load_enabled(std::getenv("STRATA_KFD_OVERLAP_TOKENIZER")) &&
         !enable_gguf_mmap_parse) {
         tokenizer::TokenizerLimits tlim{};
-        tlim.max_vocab_size = 512000u;
-        tlim.max_merges = 1048576u;
         async_tokenizer_pending = async_tokenizer.start(model_path, tlim);
         if (async_tokenizer_pending) {
             std::cout << "[KFD] Tokenizer load overlapped with startup\n";
@@ -1433,8 +1431,6 @@ int main(int argc, char** argv) {
     const bool llama4_split = wmap.summary.tokenizer_pre == "llama4";
     if (!async_tokenizer_pending) {
         tokenizer::TokenizerLimits tlim{};
-        tlim.max_vocab_size = 512000u;
-        tlim.max_merges     = 1048576u;
         std::string tok_err;
         const bool tok_loaded = enable_gguf_mmap_parse
             ? tok.load_from_gguf_bytes(wmap.file.bytes(), tlim, &tok_err)

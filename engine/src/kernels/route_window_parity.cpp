@@ -77,6 +77,32 @@ int main() {
         }
     }
     }
+    // Odd head width and deliberately scalar-aligned inputs must match
+    // an even, zero-padded dot when the adaptive block choice is identical.
+    {
+        constexpr int N = 65, padded = 66, R = 3, T = 19;
+        std::vector<uint16_t> w(R*N+1), wp(R*padded, 0);
+        std::vector<float> x(T*N+1), xp(T*padded, 0.0f);
+        for (int r=0; r<R; ++r) for (int i=0; i<N; ++i)
+            wp[r*padded+i] = w[1+r*N+i] = bf16(float((r*3+i)%17 - 8)/17.0f);
+        for (int t=0; t<T; ++t) for (int i=0; i<N; ++i)
+            xp[t*padded+i] = x[1+t*N+i] = float((t+i)%13 - 6)/13.0f;
+        uint16_t *dw,*dwp; float *dx,*dxp,*a,*b;
+        ck(cudaMalloc(&dw,w.size()*2),"odd w"); ck(cudaMalloc(&dwp,wp.size()*2),"padded w");
+        ck(cudaMalloc(&dx,x.size()*4),"odd x"); ck(cudaMalloc(&dxp,xp.size()*4),"padded x");
+        ck(cudaMalloc(&a,T*R*4),"odd result"); ck(cudaMalloc(&b,T*R*4),"padded result");
+        ck(cudaMemcpy(dw,w.data(),w.size()*2,cudaMemcpyHostToDevice),"odd upload");
+        ck(cudaMemcpy(dwp,wp.data(),wp.size()*2,cudaMemcpyHostToDevice),"padded upload");
+        ck(cudaMemcpy(dx,x.data(),x.size()*4,cudaMemcpyHostToDevice),"odd x upload");
+        ck(cudaMemcpy(dxp,xp.data(),xp.size()*4,cudaMemcpyHostToDevice),"padded x upload");
+        strata::kernels::bf16_gemv_fp32_mmvf_multi(dx+1,N,dw+1,a,R,N,R,T,nullptr);
+        strata::kernels::bf16_gemv_fp32_mmvf_multi(dxp,padded,dwp,b,R,padded,R,T,nullptr);
+        std::vector<float> ha(T*R),hb(T*R);
+        ck(cudaMemcpy(ha.data(),a,ha.size()*4,cudaMemcpyDeviceToHost),"odd down");
+        ck(cudaMemcpy(hb.data(),b,hb.size()*4,cudaMemcpyDeviceToHost),"padded down");
+        if (std::memcmp(ha.data(),hb.data(),ha.size()*4)) ++bad;
+        cudaFree(dw);cudaFree(dwp);cudaFree(dx);cudaFree(dxp);cudaFree(a);cudaFree(b);
+    }
     std::printf(bad ? "route_window_parity: %d FAILURES\n" : "route_window_parity OK\n", bad);
     return bad ? 1 : 0;
 }

@@ -510,20 +510,26 @@ public:
     }
 
     bool forward_batch_cand(const StepBatch& batch, CandRows& out, std::string& err) override {
+        out.retry_safe=false;
         if (!supports_candidates()) return InkBackend::forward_batch_cand(batch, out, err);
         if (batch.n_tokens <= 0) { out.k = 128; out.rows = 0; out.idx.clear(); out.val.clear(); out.finite.clear(); return true; }
         if (batch.n_tokens > runner_.max_batch) {
             out.k = 128; out.rows = 0; out.idx.clear(); out.val.clear(); out.finite.clear();
+            StepBatch sub;
+            CandRows sub_out;
+            const size_t rows=static_cast<size_t>(batch.count_logits());
+            out.idx.reserve(rows*kInkCandidates); out.val.reserve(rows*kInkCandidates); out.finite.reserve(rows);
             for (int off = 0; off < batch.n_tokens; off += runner_.max_batch) {
                 const int take = std::min(runner_.max_batch, batch.n_tokens - off);
-                StepBatch sub;
+                sub.clear();
                 sub.capture_taps = batch.capture_taps;
                 sub.img_embeds = batch.img_embeds;
                 for (int i = 0; i < take; ++i) {
                     const int k = off + i;
                     sub.push(batch.slot_ids[k], batch.pos[k], batch.token_ids[k], batch.want_logits[k] != 0, batch.img_embed_idx[k]);
                 }
-                CandRows sub_out;
+                sub_out.rows=0;
+                sub_out.idx.clear();sub_out.val.clear();sub_out.finite.clear();
                 if (!forward_batch_cand(sub, sub_out, err)) return false;
                 if (sub_out.rows > 0) {
                     out.rows += sub_out.rows;
@@ -542,7 +548,7 @@ public:
             out.k = 128; out.rows = 0; out.idx.clear(); out.val.clear(); out.finite.clear();
             return runner_.forward_batch(st, nullptr, nullptr, err);
         }
-        if (n_want > 64) { err = "metal: more than 64 candidate rows in one batch"; return false; }
+        if (n_want > 64) { err = "metal: more than 64 candidate rows in one batch"; out.retry_safe=true; return false; }
         if (n_want == 1) {
             for (int m = 0; m < st.M; ++m) if (batch.want_logits[m]) { st.logits_last_only_idx = m; break; }
         } else {

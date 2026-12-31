@@ -6,6 +6,7 @@
 //                     second launch (deterministic)
 // Exit 0 pass, 1 fail, 77 no CUDA device (ctest SKIP_RETURN_CODE).
 #include "strata/prefill/kernels.hpp"
+#include "strata/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -147,6 +148,42 @@ void check_scatter(int64_t tokens, int64_t rows, int max_per_tok, uint32_t seed)
     cudaFree(d_ur);
 }
 
+void check_conversion_tails() {
+    for (int n : {1, 7, 8, 9, 17, 33}) for (int off : {0, 1}) {
+        std::vector<uint16_t> h(n+off);
+        for (int i = 0; i < n+off; ++i) h[i] = uint16_t(0x3c00u + i);
+        auto* src = dalloc<uint16_t>(h.size()); up(src, h);
+        auto* dst = dalloc<float>(h.size() + 1);
+        ck(cudaMemset(dst, 0xa5, (h.size()+1)*4), "conversion guard");
+        strata::prefill::f16_to_f32_wide(dst+off, src+off, n, nullptr);
+        std::vector<float> got(h.size()+1);
+        if (!ck(cudaMemcpy(got.data(), dst, got.size()*4, cudaMemcpyDeviceToHost), "conversion copy")) ++fails;
+        for (int i = off; i < n+off; ++i)
+            if (got[i] != strata::kernels::f32_from_f16(h[i])) ++fails;
+        uint32_t guard;
+        std::memcpy(&guard, &got.back(), 4);
+        if (guard != 0xa5a5a5a5u) ++fails;
+        cudaFree(src); cudaFree(dst);
+    }
+    for (int width : {1, 7, 8, 9, 16, 33}) for (int off : {0, 1}) {
+        constexpr int n = 3;
+        std::vector<uint16_t> h(4*width + off);
+        for (size_t i = 0; i < h.size(); ++i) h[i] = uint16_t(i*37u);
+        std::vector<int32_t> ids{3, 0, 2};
+        auto* src = dalloc<uint16_t>(h.size()); up(src,h);
+        auto* id = dalloc<int32_t>(ids.size()); up(id,ids);
+        auto* dst = dalloc<uint16_t>(n*width+off+1);
+        ck(cudaMemset(dst,0xa5,(n*width+off+1)*2),"gather guard");
+        strata::prefill::gather_rows16(src+off,id,dst+off,n,width,nullptr);
+        std::vector<uint16_t> got(n*width+off+1);
+        if (!ck(cudaMemcpy(got.data(),dst,got.size()*2,cudaMemcpyDeviceToHost),"gather copy")) ++fails;
+        for (int r=0;r<n;++r) for(int c=0;c<width;++c)
+            if (got[off+r*width+c] != h[off+ids[r]*width+c]) ++fails;
+        if (got.back() != 0xa5a5u) ++fails;
+        cudaFree(src); cudaFree(id); cudaFree(dst);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -155,6 +192,7 @@ int main() {
         std::printf("SKIP: no CUDA device\n");
         return 77;
     }
+    check_conversion_tails();
     std::mt19937 g(7);
     check_shared_init(1, g);
     check_shared_init(512, g);

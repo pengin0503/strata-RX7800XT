@@ -75,7 +75,7 @@ void test_gguf_and_sk_contract_parity() {
       {"Q5_K",    StrataGgufTypeId::kQ5_K,    256U, 176U, StrataActivationFormat::kQ8_K, true,  true},
       {"Q6_K",    StrataGgufTypeId::kQ6_K,    256U, 210U, StrataActivationFormat::kQ8_K, true,  true},
       {"Q8_0",    StrataGgufTypeId::kQ8_0,    32U,  34U,  StrataActivationFormat::kQ8_0, true,  true},
-      {"MXFP4",   StrataGgufTypeId::kMXFP4,   32U,  17U,  StrataActivationFormat::kQ8_0, true,  true},
+      {"MXFP4_GGUF",   StrataGgufTypeId::kMXFP4,   32U,  17U,  StrataActivationFormat::kQ8_0, true,  true},
       {"NVFP4",   StrataGgufTypeId::kNVFP4,   64U,  36U,  StrataActivationFormat::kQ8_0, true,  false},
       {"F32",     StrataGgufTypeId::kF32,     1U,   4U,   StrataActivationFormat::kF32,  true,  false},
       {"F16",     StrataGgufTypeId::kF16,     1U,   2U,   StrataActivationFormat::kF16,  true,  false},
@@ -95,6 +95,12 @@ void test_gguf_and_sk_contract_parity() {
     assert(!c->is_custom_codec);
     assert(bridge.find_by_gguf_type(tc.id) == c);
   }
+
+  // A real GGUF descriptor must never resolve the adjacent-nibble
+  // local MXFP4 kernel even though both block sizes are 17 bytes.
+  assert(bridge.find_by_gguf_type(StrataGgufTypeId::kMXFP4)==bridge.find_contract("MXFP4_GGUF"));
+  assert(bridge.find_contract("MXFP4")->gguf_type_id==StrataGgufTypeId::kNone);
+  assert(!bridge.has_executable_kernel("MXFP4_GGUF") && bridge.has_executable_kernel("MXFP4"));
 
   // Verify BF16 requires AVX-512 BF16 feature flag on Zen 5.
   const QuantEngineContract* bf16 = bridge.find_contract("BF16");

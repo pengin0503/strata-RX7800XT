@@ -46,8 +46,9 @@ void bf16_gemv_split(const uint16_t* x, const uint16_t* w, float* y, int64_t n_i
 /// Single-token, contiguous 2D BF16-weight/F32-activation MMVF from the pinned llama.cpp CUDA path.
 /// Preserves pair accumulation, adaptive block size and warp-XOR reduction order. This is a separate
 /// opt-in entry point; the legacy BF16-activation kernels above retain their behavior.
-/// `w[o*n_in+i]` is BF16 bits; x/y are F32. n_in must be positive and even, n_out positive, both <= INT_MAX.
-/// x must be 8-byte aligned, w 4-byte aligned, and y 4-byte aligned. Throws on invalid geometry/pointers.
+/// `w[o*n_in+i]` is BF16 bits; x/y are F32. n_in and n_out must be positive, both <= INT_MAX.
+/// x/y must be 4-byte aligned, w 2-byte aligned. The original pair path is retained for even, vector-aligned rows;
+/// odd or scalar-aligned rows use the same ordered per-lane pairs plus the last element.
 /// The device buffers must not overlap; allocation bounds remain the caller's responsibility.
 /// No allocations or synchronization, including when stream is null (the CUDA default stream).
 void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,

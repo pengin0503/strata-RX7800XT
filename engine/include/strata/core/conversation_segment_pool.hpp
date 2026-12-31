@@ -143,12 +143,14 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (need == 0 || need > n_) {++misses_;return nullptr;}
         size_t best = n_, best_len = 0;
-        for (size_t i = 0; i < n_;) {
+        if(used_granules_==0&&filling_==0){best=0;best_len=n_;}
+        else for (size_t i = 0; i < n_;) {
             if (!is_free(state_[i])) { ++i; continue; }
             size_t j = i;
             while (j < n_ && is_free(state_[j])) ++j;
             const size_t len = j - i;
             if (len >= need && (best_len == 0 || len < best_len)) { best = i; best_len = len; }
+            if(best_len==need)break; // exact fit cannot be improved
             i = j;
         }
         if (best_len == 0) { ++misses_; return nullptr; }
@@ -173,6 +175,7 @@ public:
             i = j;
         }
         for (size_t i = best; i < best + need; ++i) state_[i] = kUsed;
+        used_granules_+=need;
         live_requested_ += bytes;
         ++hits_;
         return base_ + best * granule;
@@ -190,6 +193,7 @@ public:
         for (size_t i = first; i < first + need; ++i)
             if (state_[i] != kUsed) fatal("a freed range is not in use");
         for (size_t i = first; i < first + need; ++i) state_[i] = kFreeWarm;
+        used_granules_-=need;
         live_requested_ -= bytes;
         return true;
     }
@@ -203,7 +207,8 @@ public:
         size_t first = n_, count = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            for (size_t i = 0; i < n_ && count == 0; ++i) {
+            if(resident_==n_)return 0;
+            for (size_t i = first_cold_hint_; i < n_ && count == 0; ++i) {
                 if (state_[i] != kFreeCold) continue;
                 first = i;
                 while (i < n_ && state_[i] == kFreeCold && count < want) { state_[i] = kFilling; ++count; ++i; }
@@ -211,6 +216,8 @@ public:
             // Off-lock population may overlap a request's RAM admission.
             // Charge the entire in-flight extent before the OS can fault it.
             resident_+=count;
+            filling_+=count;
+            if(count)first_cold_hint_=first+count;
         }
         if (count == 0) return 0;
         auto finish_failed=[&] {
@@ -220,7 +227,8 @@ public:
             released=release_confirmed(base_+first*granule,count*granule);
             std::lock_guard<std::mutex> lk(mu_);
             for(size_t i=first;i<first+count;++i)state_[i]=released?kFreeCold:kFreeWarm;
-            if(released)resident_-=count;
+            filling_-=count;
+            if(released){resident_-=count;first_cold_hint_=std::min(first_cold_hint_,first);}
             populate_failed_=true;
         };
         bool ok = false;
@@ -229,12 +237,14 @@ public:
         if(!ok){finish_failed();return 0;}
         std::lock_guard<std::mutex> lk(mu_);
         for(size_t i=first;i<first+count;++i)state_[i]=kFreeWarm;
+        filling_-=count;
         return count*granule;
     }
 
     size_t shrink(size_t want) override {
         if (base_ == nullptr || want == 0) return 0;
         std::lock_guard<std::mutex> lk(mu_);
+        if(resident_==used_granules_+filling_)return 0;
         size_t given = 0;
         for (size_t i = n_; i-- > 0 && given < want;) {   // from the top: the low granules stay warm for the next best fit
             if (state_[i] != kFreeWarm) continue;
@@ -243,6 +253,7 @@ public:
             if(release_confirmed(base_+lo*granule,(i+1-lo)*granule)) {
                 for(size_t k=lo;k<=i;++k)state_[k]=kFreeCold;
                 resident_-=i+1-lo;
+                first_cold_hint_=std::min(first_cold_hint_,lo);
                 given+=(i+1-lo)*granule;
             } // a failed discard is still resident; do not claim freed bytes
             i = lo;
@@ -260,9 +271,7 @@ public:
     }
     size_t cold_free_bytes() const {
         std::lock_guard<std::mutex> lk(mu_);
-        size_t c = 0;
-        for (uint8_t s : state_) c += s == kFreeCold;
-        return c * granule;
+        return (n_-resident_)*granule;
     }
     uint64_t hits() const { std::lock_guard<std::mutex> lk(mu_); return hits_; }
     uint64_t misses() const { std::lock_guard<std::mutex> lk(mu_); return misses_; }
@@ -285,6 +294,7 @@ private:
     mutable std::mutex mu_;
     std::vector<uint8_t> state_;
     size_t resident_ = 0;        // charged granules: free warm + used + filling (including uncertain OS failures)
+    size_t used_granules_=0,filling_=0,first_cold_hint_=0;
     size_t live_requested_ = 0;  // bytes, the sum of the sizes asked for by live segments
     uint64_t hits_ = 0, misses_ = 0;
     bool populate_failed_ = false;

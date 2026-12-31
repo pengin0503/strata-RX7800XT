@@ -103,7 +103,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     auto maybe_now = [ptr]() -> Clock::time_point { return ptr ? Clock::now() : Clock::time_point{}; };
     auto ms = elapsed_ms;
     const auto pj = maybe_now();
-    conversation_checkpoint_join(nullptr);   // the last turn checkpoint's DMA (STRATA_CKPT_ASYNC)
+    // Individual running checkpoints join their own payloads when copied.
     conversation_park_join();                // the previous park's K/V DMA
     const auto p0 = maybe_now();
     size_t estimate = 0;
@@ -132,7 +132,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     if (moved != nullptr && !moved->empty()) {
         captured.checkpoints.reserve(captured.checkpoints.size() + moved->size());
         for (auto& c : *moved) {
-            conversation_checkpoint_join(c.gdn.data());
+            // Moving the checkpoint also moves its completion receipt.
             captured.checkpoints.push_back(std::move(c));
         }
     }
@@ -272,7 +272,7 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
     captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
     if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
     // STRATA_CKPT_ASYNC: the caller writes `meta` to the session file at once, so the running state's copy lands first
-    conversation_checkpoint_join(captured.live.gdn.data());
+    captured.live.wait_gdn();
     const int64_t upto = (int64_t) view.ids.size();
     const size_t layers = owned_qsa(ss);
     std::vector<SessionKvSource> out(layers + (draft ? 1 : 0));

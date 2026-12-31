@@ -12,6 +12,7 @@ import { MODELS_DIR, diskFreeGb, get as getStore, update } from './store.mjs';
 import * as supervisor from './supervisor.mjs';
 import { nowIso, round, uid } from './util.mjs';
 import { locateModelFile } from './model-files.mjs';
+import {createFileReadinessProbe} from './local-models.mjs';
 
 /** Set STRATA_REAL_ENGINE=1 to use the real path (Hugging Face download + supervised llama.cpp engine). */
 export const REAL = process.env.STRATA_REAL_ENGINE === '1';
@@ -34,6 +35,21 @@ function localDiskGb(v) {
   return bytes / GIB;
 }
 
+// Multiple selected variants may share split GGUF metadata/weight shards via
+// symlinks or hard links. Keep the per-model logical size, but count the
+// backing file only once in library disk usage.
+export function uniqueLocalUsageGb(v, seen) {
+ let bytes=0;
+ for(const f of v.local?.files??[]){
+  const identity=typeof f.identity==='string'?f.identity.match(/^([0-9]+:[0-9]+):/):null;
+  const key=identity?'inode:'+identity[1]:'path:'+f.path;
+  if(seen.has(key))continue;
+  seen.add(key);
+  if(Number.isFinite(f.bytes)&&f.bytes>0)bytes+=f.bytes;
+ }
+ return bytes/GIB;
+}
+
 function statSizeGb(filePath, fallbackGb) {
   if (!filePath) return fallbackGb;
   try {
@@ -44,10 +60,10 @@ function statSizeGb(filePath, fallbackGb) {
 }
 
 /** Single-pass disk presence + usage check for a known variant and store snapshot. */
-function variantDiskInfo(v, store) {
+function variantDiskInfo(v, store, probe=null) {
   if (!v) return { onDisk: false, usageGb: 0 };
   if (v.local) {
-    const ready = localModels.ready(v);
+    const ready = localModels.ready(v,probe);
     return { onDisk: ready, usageGb: ready ? localDiskGb(v) : 0 };
   }
   const simFallback = REAL ? 0 : (Number.isFinite(v.diskGb) ? v.diskGb : 0);
@@ -113,10 +129,11 @@ export function init(hub) {
   const s = getStore();
   const diskSet = new Set();
   const onDisk = [];
+  const probe=createFileReadinessProbe();
   runtime.clear();
   for (const v of VARIANTS) {
     const present = v.local
-      ? localModels.ready(v)
+      ? localModels.ready(v,probe)
       : (!REAL && !!s.installed?.[v.id]?.simulated) || !!(v.id && v.source?.file && locateModelFile(MODELS_DIR, v));
     if (present) { diskSet.add(v.id); onDisk.push(v); }
     runtime.set(v.id, { state: present ? 'installed' : 'available' });
@@ -140,6 +157,8 @@ export function init(hub) {
 }
 
 export function library() {
+  refreshLocalCatalog();
+  const probe=createFileReadinessProbe(), localInodes=new Set();
   const s = getStore();
   const engine = supervisor.status();
   let activeDownloads = 0;
@@ -148,8 +167,9 @@ export function library() {
 
   const variants = VARIANTS.map((v) => {
     const entry = runtime.get(v.id) ?? { state: 'available' };
-    const { onDisk, usageGb } = variantDiskInfo(v, s);
-    usedGb += usageGb;
+    const { onDisk, usageGb } = variantDiskInfo(v,s,probe);
+    if(v.local&&onDisk)usedGb+=uniqueLocalUsageGb(v,localInodes);
+    else usedGb+=usageGb;
     const loading = REAL ? engine.status === 'starting' && engine.modelId === v.id : entry.state === 'loading';
     const isLoaded = REAL ? engine.running && engine.modelId === v.id : s.loaded === v.id;
     const state = loading ? 'loading' : entry.state === 'error' ? 'error' : onDisk ? (isLoaded ? 'loaded' : 'installed') : v.local ? 'error' : entry.state;

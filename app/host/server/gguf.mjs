@@ -83,6 +83,8 @@ export function readGGUF(file, names = new Set()) {
    const key=string(true,65535,true);if(keys.has(key))throw new Error('GGUF metadata contains a duplicate key.');keys.add(key);
    const keep=/^(general\.(architecture|name|type|file_type|alignment|size_label)|split\.(no|count|tensors\.count)|tokenizer\.(ggml\.model|ggml\.tokens|chat_template))$/.test(key)||/\.(context_length|block_count|embedding_length|expert_count|expert_used_count|feed_forward_length|final_logit_softcapping|logit_scale|rope\.freq_base|attention\.(head_count|head_count_kv|key_length|value_length|sliding_window|sliding_window_pattern|layer_norm_rms_epsilon))$/.test(key);
    const type = u32();
+   if(key==='general.alignment'&&![0,1,2,3,4,5,10,11].includes(type))
+     throw new Error('GGUF alignment metadata must contain an integer.');
    if (key.startsWith('split.') && keep && ![0,1,2,3,4,5,10,11].includes(type)) {
      throw new Error('GGUF split metadata must contain integers.');
    }

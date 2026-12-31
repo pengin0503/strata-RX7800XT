@@ -8,6 +8,7 @@
 #include "rdna3_vgpr_audit.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include "../common/device_math.cuh"
 #include <limits>
@@ -213,7 +214,16 @@ void qk_norm_and_rope_head(std::span<float> head_vec,
       std::vector<float> cos_tab;
       std::vector<float> sin_tab;
     };
-    thread_local RopeCache cache;
+    // Alternating global and sliding-window RoPE bases previously evicted
+    // one another every layer. Two entries retain each geometry/position;
+    // numerical pow/cos/sin inputs and evaluation order stay unchanged.
+    struct RopeCaches {std::array<RopeCache,2> entry;size_t recent=0;};
+    thread_local RopeCaches caches;
+    size_t selected=caches.recent;
+    auto matches=[&](size_t i){return caches.entry[i].d==d&&caches.entry[i].theta==rope_theta;};
+    if(!matches(selected))selected^=1U;
+    caches.recent=selected;
+    auto& cache=caches.entry[selected];
     if (cache.d != d || cache.theta != rope_theta) {
       cache.d = d;
       cache.theta = rope_theta;

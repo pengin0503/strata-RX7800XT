@@ -51,6 +51,7 @@
 #include <type_traits>
 
 #include "strata/core/geometry.hpp"
+#include "strata/kernels/element_launch_geometry.hpp"
 
 namespace strata::prefill {
 namespace {
@@ -105,7 +106,7 @@ inline int pf_env_gdn_rec_warp() { static strata::src_common::CachedEnvInt c; re
 #endif
 inline unsigned blocks_capped(int64_t n, int64_t cap) {
     if (n <= 0 || cap <= 0) return 0u;
-    const int64_t b = (n + 255) >> 8;
+    const int64_t b = (n - 1) / 256 + 1;
     return (unsigned) (b < cap ? b : cap);
 }
 }  // namespace
@@ -925,7 +926,7 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
 
 void swiglu_split_f16(const float* gu, uint16_t* h16, int64_t rows, int n_ff, bool interleaved, void* stream) {
     if (rows <= 0 || n_ff <= 0 || !gu || !h16) return;
-    swiglu_split_f16_kernel<<<blocks_for(rows * (int64_t) n_ff), 256, 0, (GpuStream) stream>>>(gu, h16, rows, n_ff, interleaved);
+    swiglu_split_f16_kernel<<<blocks_for(strata::kernels::positive_product(rows, n_ff)), 256, 0, (GpuStream) stream>>>(gu, h16, rows, n_ff, interleaved);
     check("swiglu_split_f16");
 }
 
@@ -1011,8 +1012,13 @@ int copy_i32_pair(const char* flag, int32_t* dst_a, const int32_t* src_a,
 #endif
 
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream) {
-    if (n <= 0 || width < 8 || !x16 || !src || !dst16) return;
-    gather_rows16_kernel<<<blocks_for(n * (width >> 3)), 256, 0, (GpuStream) stream>>>(x16, src, dst16, n, width);
+    if (n <= 0 || width <= 0 || !x16 || !src || !dst16) return;
+    if (strata::kernels::vector_rows_usable(width, (uintptr_t) x16, (uintptr_t) dst16, 8, 16))
+        gather_rows16_kernel<<<blocks_for(strata::kernels::positive_product(n, width >> 3)), 256, 0, (GpuStream) stream>>>(
+            x16, src, dst16, n, width);
+    else
+        gather_rows16_scalar_kernel<<<blocks_for(strata::kernels::positive_product(n, width)), 256, 0, (GpuStream) stream>>>(
+            x16, src, dst16, n, width);
     check("gather_rows16");
 }
 
@@ -1220,13 +1226,14 @@ void sums_to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
 }
 
 void f16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream) {
+    if (n <= 0 || !dst || !src) return;
     const int64_t n8 = n >> 3;
-    if (n8 <= 0 || !dst || !src) return;
-    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15) == 0) {
+    if (n8 > 0 && ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15) == 0) {
         f16_to_f32_wide_kernel<<<blocks_for(n8), 256, 0, (GpuStream) stream>>>(reinterpret_cast<float4*>(dst),
                                                                                reinterpret_cast<const uint4*>(src), n8);
+        if (n & 7) f16_to_f32_scalar_kernel<<<1, 32, 0, (GpuStream) stream>>>(dst + (n8 << 3), src + (n8 << 3), n & 7);
     } else {
-        f16_to_f32_scalar_kernel<<<blocks_for(n8 << 3), 256, 0, (GpuStream) stream>>>(dst, src, n8 << 3);
+        f16_to_f32_scalar_kernel<<<blocks_for(n), 256, 0, (GpuStream) stream>>>(dst, src, n);
     }
     check("f16_to_f32_wide");
 }
@@ -1359,7 +1366,9 @@ void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off
 
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {
     if (rows <= 0 || cols <= 0 || !x || !w) return;
-    rms_rows_kernel<<<(unsigned) rows, 256, 0, (GpuStream) stream>>>(x, w, cols, ld, eps);
+    if (ld < cols || !strata::kernels::positive_product(rows, ld))
+        strata::core::exit_device_error("prefill rms_rows", "invalid row stride or size overflow");
+    rms_rows_kernel<<<blocks_for(rows, 1), 256, 0, (GpuStream) stream>>>(x, w, cols, ld, eps);
     check("rms_rows");
 }
 
@@ -1380,18 +1389,29 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
         std::fprintf(stderr, "prefill rope: invalid rope scaling: %s\n", why);
         std::exit(1);
     }
+    const int64_t packed = strata::kernels::positive_product(heads, dim);
+    if (dim < 64 || !packed || ld < packed || !strata::kernels::positive_product(T, ld) ||
+        heads > INT32_MAX || pos0 < 0 || pos0 > INT32_MAX || T - 1 > INT32_MAX - pos0)
+        strata::core::exit_device_error("prefill rope", "invalid rotary geometry or position overflow");
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
     const strata::kernels::RopeKernelArgs k = scaling.kernel_args(64);
     const strata::kernels::RopeTab rt = strata::kernels::rope_table_for(scaling);
-    if (rt.cos != nullptr)
-        rope_kernel<true><<<(unsigned) (T * heads), 32, 0, (GpuStream) stream>>>(
-            x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
-            strata::kernels::mrope_table(), rt);
-    else
-        rope_kernel<false><<<(unsigned) (T * heads), 32, 0, (GpuStream) stream>>>(
-            x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
-            strata::kernels::mrope_table(), rt);
-    check("rope");
+    const auto* mtab = strata::kernels::mrope_table();
+    const int64_t cap = INT32_MAX / heads;
+    for (int64_t off = 0; off < T;) {
+        const int64_t chunk = T - off < cap ? T - off : cap;
+        const unsigned blocks = unsigned(chunk * heads);
+        if (rt.cos != nullptr)
+            rope_kernel<true><<<blocks, 32, 0, (GpuStream) stream>>>(
+                x + off * ld, heads, dim, ld, pos0 + off, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+                k.ext_factor, k.attn_factor, mtab, rt);
+        else
+            rope_kernel<false><<<blocks, 32, 0, (GpuStream) stream>>>(
+                x + off * ld, heads, dim, ld, pos0 + off, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+                k.ext_factor, k.attn_factor, mtab, rt);
+        check("rope");
+        off += chunk;
+    }
 }
 
 #if defined(__HIPCC__) && defined(__linux__)

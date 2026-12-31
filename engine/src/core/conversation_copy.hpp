@@ -388,10 +388,9 @@ inline void copy_checkpoint_into(ConversationCheckpoint& o, const ConversationCh
 /// `storage` (optional): dropped checkpoints whose vectors the copies go into, taken from its back while it lasts
 inline std::vector<ConversationCheckpoint> copy_checkpoints_beating(const std::vector<ConversationCheckpoint>& cs,
                                                                     std::vector<ConversationCheckpoint>* storage = nullptr) {
-    for (const auto& c : cs) {
-        core::conversation_checkpoint_join(c.gdn.data());
-        for (const auto& part : c.stage_parts) core::conversation_checkpoint_join(part.gdn.data());
-    }
+    // Both copy paths wait for the exact checkpoint (including nested
+    // stages) before reading its GDN bytes. Do not pre-wait for the
+    // newest pending image before copying earlier completed checkpoints.
     std::vector<ConversationCheckpoint> out;
     out.reserve(cs.size());
     for (const auto& c : cs) {

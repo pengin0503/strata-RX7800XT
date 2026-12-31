@@ -1,5 +1,6 @@
 // src/kernels/cuda/elementwise.cu - P2.S5 + PR #19 W2-04: Wave32-tuned glue kernels.
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/element_launch_geometry.hpp"
 #include "strata/kernels/mapped_copy_grid.hpp"
 #include "strata/kernels/swift_verify_positions.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -73,11 +74,11 @@ __device__ __forceinline__ void copy_vec_block(const float* __restrict__ x, floa
         const float4* x4 = reinterpret_cast<const float4*>(x);
         float4* xo4 = reinterpret_cast<float4*>(x_out);
         const int n4 = n >> 2;
-        for (int i = threadIdx.x; i < n4; i += blockDim.x) xo4[i] = x4[i];
+        for (int64_t i = threadIdx.x; i < n4; i += blockDim.x) xo4[i] = x4[i];
         const int tail0 = n4 << 2;
-        for (int i = tail0 + (int) threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+        for (int64_t i = int64_t(tail0) + threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
     } else {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+        for (int64_t i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
     }
 }
 
@@ -89,14 +90,25 @@ inline bool is_aligned_f4(const void* a, const void* b, int64_t n) {
     return (n & 3) == 0 && ptrs_aligned_16(a, b);
 }
 
-inline void require_aligned_f4(const char* what, const void* a, const void* b, int64_t n) {
-    if (!is_aligned_f4(a, b, n)) {
-        std::fprintf(stderr, "%s: count/width must be a multiple of 4 and both pointers 16-byte aligned\n", what);
+inline void require_f32(const char* what, const void* a, const void* b) {
+    if (!a || !b || ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b)) & 3u)) {
+        std::fprintf(stderr, "%s: expected nonnull 4-byte-aligned pointers\n", what);
         std::exit(1);
     }
 }
 
-inline unsigned grid_for(int64_t n, int threads = THREADS) { return (unsigned) ((n + threads - 1) / threads); }
+inline unsigned grid_for(int64_t n, int threads = THREADS) {
+    const unsigned blocks = element_grid(n, threads);
+    if (!blocks) {
+        std::fprintf(stderr, "elementwise: grid out of range\n");
+        std::exit(1);
+    }
+    return (unsigned) blocks;
+}
+inline unsigned capped_grid(int64_t n, int threads, int cap = kRx7800XtMaxGrid) {
+    const int64_t blocks = n > 0 ? (n - 1) / threads + 1 : 1;
+    return unsigned(blocks < cap ? blocks : cap);
+}
 
 inline void check_launch(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -438,11 +450,12 @@ rms_norm_weighted_f4_kernel(float4* __restrict__ x, const float4* __restrict__ w
     }
 }
 
+template<class Word>
 __global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
-scatter_rows_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows, int64_t w4) {
+scatter_rows_kernel(const Word* __restrict__ src, Word* dst, const int32_t* __restrict__ rows, int64_t w4) {
     const int64_t r = blockIdx.x;
-    const float4* s = src + r * w4;
-    float4* d = dst + (int64_t) rows[r] * w4;
+    const Word* s = src + r * w4;
+    Word* d = dst + (int64_t) rows[r] * w4;
     for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) d[i] = s[i];
 }
 
@@ -458,15 +471,16 @@ doorbell_wait_kernel(const volatile uint32_t* flag, const volatile uint32_t* seq
     __threadfence_system();
 }
 
+template<class Word>
 __global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
-copy_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t n4) {
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x)
-        dst[i] = const_cast<const float4*>(src)[i];
+copy_from_mapped_kernel(Word* __restrict__ dst, const volatile Word* src, int64_t words) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < words; i += (int64_t) gridDim.x * blockDim.x)
+        dst[i] = const_cast<const Word*>(src)[i];
 }
 
-template <bool MaskHits>
+template <bool MaskHits, class Word = float4>
 __global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
-copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
+copy_rows_from_mapped_kernel(Word* __restrict__ dst, const volatile Word* src, int64_t row4,
                              const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
                              const volatile uint32_t* wait_flag = nullptr, uint32_t wait_value = 0) {
     const int row = blockIdx.x;
@@ -492,12 +506,13 @@ copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* sr
         hit = h;
     }
     __syncthreads();  // Full VMEM/system-fence visibility required before reading host-mapped src
-    float4* d = dst + (int64_t) row * row4;
+    Word* d = dst + (int64_t) row * row4;
     if (hit) {
-        for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = Word{};
     } else {
-        const volatile float4* sr = src + (int64_t) row * row4;
-        for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = const_cast<const float4*>(sr)[i];
+        const volatile Word* sr = src + (int64_t) row * row4;
+        for (int64_t i = threadIdx.x; i < row4; i += blockDim.x)
+            d[i] = const_cast<const Word*>(sr)[i];
     }
 }
 
@@ -507,9 +522,9 @@ doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__
                         const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
                         float* w_out, uint32_t* seq, uint32_t value) {
     copy_vec_block(x, x_out, n);
-    if ((int) threadIdx.x < k) {
-        ids_out[threadIdx.x] = ids[threadIdx.x];
-        if (w_out != nullptr && w != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
+    for (int64_t i = threadIdx.x; i < k; i += blockDim.x) {
+        ids_out[i] = ids[i];
+        if (w_out != nullptr && w != nullptr) w_out[i] = w[i];
     }
     __threadfence_system();
     __syncthreads();
@@ -528,9 +543,9 @@ doorbell_publish_res_kernel(const float* __restrict__ x, const int32_t* __restri
                             const int32_t* __restrict__ d_res, int n_expert, int n, int k,
                             float* x_out, int32_t* ids_out, uint32_t* seq) {
     int any_miss = 0;
-    if ((int) threadIdx.x < k) {
-        const int32_t id = ids[threadIdx.x];
-        ids_out[threadIdx.x] = id;
+    for (int64_t i = threadIdx.x; i < k; i += blockDim.x) {
+        const int32_t id = ids[i];
+        ids_out[i] = id;
         if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
     }
     if (__syncthreads_or(any_miss)) {
@@ -632,7 +647,7 @@ void f32_to_half16_bulk_impl(const char* what, const float* x, uint16_t* y, int6
 void embedding_gather(const uint8_t* codes, const float* scales, const float* offsets,
                       int64_t n, int code_bits, int code_bias, int group_elems,
                       float* out, void* stream) {
-    if (n <= 0 || !codes || !scales || !offsets || !out || code_bits <= 0 || code_bits > 8 || (8 % code_bits) != 0 || group_elems <= 0) return;
+    if (n <= 0 || !codes || !scales || !out || code_bits <= 0 || code_bits > 8 || (8 % code_bits) != 0 || group_elems <= 0) return;
     if (n >= 4 && out != nullptr && ((uintptr_t) out & 15u) == 0u && (group_elems & 3) == 0) {
         const int64_t work = (n >> 2) + ((n & 3) ? 1 : 0);
         embedding_gather_f4_kernel<<<grid_for(work), THREADS, 0, (cudaStream_t) stream>>>(
@@ -647,7 +662,11 @@ void embedding_gather(const uint8_t* codes, const float* scales, const float* of
 void gdn_gate(const float* alpha, const float* dt, const float* ssm_a, float* gate, int64_t n_tokens,
               int64_t h_v, void* stream) {
     if (n_tokens <= 0 || h_v <= 0 || !alpha || !dt || !ssm_a || !gate) return;
-    const int64_t n = n_tokens * h_v;
+    const int64_t n = positive_product(n_tokens, h_v);
+    if (!n) {
+        std::fprintf(stderr, "gdn_gate: element count overflow\n");
+        std::exit(1);
+    }
     if ((h_v & 3) == 0 && is_aligned_f4(alpha, gate, n) && is_aligned_f4(dt, ssm_a, h_v)) {
         const int64_t n4 = n >> 2;
         gdn_gate_f4_kernel<<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>(
@@ -711,52 +730,76 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) 
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream) {
     if (n <= 0 || width <= 0) return;
     if (rows == nullptr) { std::fprintf(stderr, "scatter_rows_f32: null rows\n"); std::exit(1); }
-    require_aligned_f4("scatter_rows_f32", dst, src, width);
-    scatter_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width >> 2);
+    require_f32("scatter_rows_f32", dst, src);
+    const unsigned grid = grid_for(n, 1);
+    if (is_aligned_f4(dst, src, width))
+        scatter_rows_kernel<float4><<<grid, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width >> 2);
+    else
+        scatter_rows_kernel<float><<<grid, 128, 0, (cudaStream_t) stream>>>(src, dst, rows, width);
     check_launch("scatter_rows_f32");
 }
 
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream) {
     if (rows <= 0 || width <= 0 || !hit_rows || !count) return;
-    require_aligned_f4("copy_rows_from_mapped", dst, src, width);
-    copy_rows_from_mapped_kernel<true><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
-        (float4*) dst, (const volatile float4*) src, width >> 2, hit_rows, count);
+    require_f32("copy_rows_from_mapped", dst, src);
+    const unsigned grid = grid_for(rows, 1);
+    if (is_aligned_f4(dst, src, width))
+        copy_rows_from_mapped_kernel<true, float4><<<grid, 128, 0, (cudaStream_t) stream>>>(
+            (float4*) dst, (const volatile float4*) src, width >> 2, hit_rows, count);
+    else
+        copy_rows_from_mapped_kernel<true, float><<<grid, 128, 0, (cudaStream_t) stream>>>(
+            dst, (const volatile float*) src, width, hit_rows, count);
     check_launch("copy_rows_from_mapped");
 }
 
 void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
                                  int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream) {
     if (rows <= 0 || width <= 0 || !hit_rows || !count) return;
-    require_aligned_f4("copy_rows_from_mapped_after", dst, src, width);
-    copy_rows_from_mapped_kernel<true><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
-        (float4*) dst, (const volatile float4*) src, width >> 2, hit_rows, count, (const volatile uint32_t*) flag, value);
+    require_f32("copy_rows_from_mapped_after", dst, src);
+    const unsigned grid = grid_for(rows, 1);
+    if (is_aligned_f4(dst, src, width))
+        copy_rows_from_mapped_kernel<true, float4><<<grid, 128, 0, (cudaStream_t) stream>>>(
+            (float4*) dst, (const volatile float4*) src, width >> 2, hit_rows, count, (const volatile uint32_t*) flag, value);
+    else
+        copy_rows_from_mapped_kernel<true, float><<<grid, 128, 0, (cudaStream_t) stream>>>(
+            dst, (const volatile float*) src, width, hit_rows, count, (const volatile uint32_t*) flag, value);
     check_launch("copy_rows_from_mapped_after");
 }
 
 void copy_unmasked_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src,
                                          int64_t rows, int64_t width, void* stream) {
     if (rows <= 0 || width <= 0) return;
-    require_aligned_f4("copy_unmasked_rows_from_mapped_after", dst, src, width);
-    copy_rows_from_mapped_kernel<false><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
-        (float4*) dst, (const volatile float4*) src, width >> 2, nullptr, nullptr,
-        (const volatile uint32_t*) flag, value);
+    require_f32("copy_unmasked_rows_from_mapped_after", dst, src);
+    const unsigned grid = grid_for(rows, 1);
+    if (is_aligned_f4(dst, src, width))
+        copy_rows_from_mapped_kernel<false, float4><<<grid, 128, 0, (cudaStream_t) stream>>>(
+            (float4*) dst, (const volatile float4*) src, width >> 2, nullptr, nullptr, (const volatile uint32_t*) flag, value);
+    else
+        copy_rows_from_mapped_kernel<false, float><<<grid, 128, 0, (cudaStream_t) stream>>>(
+            dst, (const volatile float*) src, width, nullptr, nullptr, (const volatile uint32_t*) flag, value);
     check_launch("copy_unmasked_rows_from_mapped_after");
 }
 
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
-    require_aligned_f4("copy_from_mapped", dst, src, n);
+    require_f32("copy_from_mapped", dst, src);
+    if (!is_aligned_f4(dst, src, n)) {
+        copy_from_mapped_kernel<float><<<capped_grid(n, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
+            dst, (const volatile float*) src, n);
+        check_launch("copy_from_mapped scalar");
+        return;
+    }
     const int64_t n4 = n >> 2;
-    const int blocks = (int) ((n4 + 255) / 256 < kRx7800XtMaxGrid ? (n4 + 255) / 256 : kRx7800XtMaxGrid);
-    copy_from_mapped_kernel<<<blocks, THREADS, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4);
+    const unsigned blocks = capped_grid(n4, THREADS);
+    copy_from_mapped_kernel<float4><<<blocks, THREADS, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4);
     check_launch("copy_from_mapped");
 }
 
 void doorbell_publish_value(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k,
                             float* x_out, int32_t* ids_out, float* weights_out, uint32_t* d_seq, uint32_t value,
                             void* stream) {
-    if (k < 0 || k > 1024 || n < 0 || n > INT_MAX || !d_seq || (n > 0 && (!x || !x_out)) || (k > 0 && (!ids || !ids_out))) { std::fprintf(stderr, "doorbell_publish: invalid arguments\n"); std::exit(1); }
+    if (k < 0 || k > INT_MAX || n < 0 || n > INT_MAX || !d_seq || (n > 0 && (!x || !x_out)) || (k > 0 && (!ids || !ids_out))) { std::fprintf(stderr, "doorbell_publish: invalid arguments\n"); std::exit(1); }
     doorbell_publish_kernel<true><<<1, 1024, 0, (cudaStream_t) stream>>>(
         x, ids, weights, (int) n, (int) k, x_out, ids_out, weights_out, d_seq, value);
     check_launch("doorbell_publish_value");
@@ -764,7 +807,7 @@ void doorbell_publish_value(const float* x, const int32_t* ids, const float* wei
 
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
                       int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream) {
-    if (k < 0 || k > 1024 || n < 0 || n > INT_MAX || !d_seq || (n > 0 && (!x || !x_out)) || (k > 0 && (!ids || !ids_out))) { std::fprintf(stderr, "doorbell_publish: invalid arguments\n"); std::exit(1); }
+    if (k < 0 || k > INT_MAX || n < 0 || n > INT_MAX || !d_seq || (n > 0 && (!x || !x_out)) || (k > 0 && (!ids || !ids_out))) { std::fprintf(stderr, "doorbell_publish: invalid arguments\n"); std::exit(1); }
     doorbell_publish_kernel<false><<<1, 1024, 0, (cudaStream_t) stream>>>(
         x, ids, weights, (int) n, (int) k, x_out, ids_out, weights_out, d_seq, 0u);
     check_launch("doorbell_publish");
@@ -772,7 +815,7 @@ void doorbell_publish(const float* x, const int32_t* ids, const float* weights, 
 
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
                           float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream) {
-    if (k < 0 || k > 1024 || n < 0 || n > INT_MAX || !d_seq || (n > 0 && (!x || !x_out)) || (k > 0 && (!ids || !ids_out))) { std::fprintf(stderr, "doorbell_publish_res: invalid arguments\n"); std::exit(1); }
+    if (k < 0 || k > INT_MAX || n < 0 || n > INT_MAX || !d_seq || (n > 0 && (!x || !x_out)) || (k > 0 && (!ids || !ids_out))) { std::fprintf(stderr, "doorbell_publish_res: invalid arguments\n"); std::exit(1); }
     doorbell_publish_res_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(
         x, ids, d_res, n_expert, (int) n, (int) k, x_out, ids_out, d_seq);
     check_launch("doorbell_publish_res");
@@ -781,12 +824,12 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
     if (n <= 0) return;
     if (n >= 4 && ptrs_aligned_16(dst, src)) {
-        const int64_t n4 = (n + 3) >> 2;
-        const unsigned bx = (unsigned) ((n4 + 127) / 128 < kRx7800XtMaxGrid ? (n4 + 127) / 128 : kRx7800XtMaxGrid);
+        const int64_t n4 = (n - 1) / 4 + 1;
+        const unsigned bx = capped_grid(n4, 128);
         copy_i32_from_mapped_u4_kernel<<<bx < 1 ? 1 : bx, 128, 0, (cudaStream_t) stream>>>(
             dst, (const volatile int32_t*) src, n);
     } else {
-        const unsigned bx = (unsigned) ((n + 127) / 128 < kRx7800XtMaxGrid ? (n + 127) / 128 : kRx7800XtMaxGrid);
+        const unsigned bx = capped_grid(n, 128);
         copy_i32_from_mapped_kernel<<<bx < 1 ? 1 : bx, 128, 0, (cudaStream_t) stream>>>(
             dst, (const volatile int32_t*) src, n);
     }
@@ -808,7 +851,23 @@ void copy_swift_verify_packet(int rows, int pitch, int32_t* tok, const int32_t* 
 
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
     if (n <= 0 || copies == nullptr) return;
-    if (n > 8) { std::fprintf(stderr, "copy_from_mapped_multi: at most 8 copies\n"); std::exit(1); }
+    // Validate before any launch, including when a longer list is split across
+    // several argument packets. A caller may supply arbitrary copy count.
+    for (int i = 0; i < n; ++i) {
+        if (copies[i].words < 0 || (copies[i].words > 0 &&
+            (!copies[i].dst || !copies[i].src))) {
+            std::fprintf(stderr, "copy_from_mapped_multi: invalid copy span\n");
+            std::exit(1);
+        }
+    }
+    if (n > 8) {
+        for (int i = 0; i < n;) {
+            const int chunk = n - i < 8 ? n - i : 8;
+            copy_from_mapped_multi(copies + i, chunk, stream);
+            i += chunk;
+        }
+        return;
+    }
     const bool s_disable_multi = [] {
         const char* multi_e = std::getenv("STRATA_MTP_MULTI_COPY");
         return multi_e != nullptr && multi_e[0] == '0';
@@ -827,7 +886,6 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
     MappedGrid grid{};
     int widest = 0;
     for (int i = 0; i < n; ++i) {
-        if (copies[i].words > 0 && (!copies[i].dst || !copies[i].src)) return;
         a.c[i] = copies[i];
         const int start = grid.total;
         grid.add(i, copies[i].words);
@@ -842,8 +900,8 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
         int64_t most = 0;
         for (int i = 0; i < n; ++i)
             if (copies[i].words > most) most = copies[i].words;
-        const int64_t units = (most + 3) / 4;
-        const unsigned bx = (unsigned) ((units + 255) / 256 < 32 ? (units + 255) / 256 : 32);
+        const int64_t units = most > 0 ? (most - 1) / 4 + 1 : 0;
+        const unsigned bx = capped_grid(units, THREADS, 32);
         const unsigned legacy_blocks = (bx < 1 ? 1 : bx) * (unsigned) n;
         const MappedCopyGrid g = mapped_copy_grid(copies, n, THREADS);
         if (g.blocks && g.blocks < legacy_blocks) {
@@ -869,7 +927,7 @@ void doorbell_ring(uint32_t* d_seq, void* stream) {
 void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, float eps, void* stream) {
     if (rows <= 0 || cols <= 0 || !x) return;
     constexpr unsigned warps_per_block = 4;
-    const unsigned grid = (unsigned) ((rows + warps_per_block - 1) / warps_per_block);
+    const unsigned grid = grid_for(rows, warps_per_block);
     if (cols > 256 && universal_fused_act_enabled() && is_aligned_f4(x, w ? w : x, cols)) {
         rms_norm_weighted_f4_kernel<<<grid, warps_per_block * kWarpSize, 0, (cudaStream_t) stream>>>(
             (float4*) x, (const float4*) w, rows, cols >> 2, eps);

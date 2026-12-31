@@ -1,7 +1,7 @@
 /** Local GGUF, STRATA, and MIX references. Adding/removing a reference never copies or deletes the user's weights. */
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
-import { basename, dirname, extname, isAbsolute, join } from 'node:path';
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash,randomUUID } from 'node:crypto';
+import { basename, dirname, extname, isAbsolute, join,resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { ggufStatIdentity, readGGUF } from './gguf.mjs';
 import { modelFileTypes as QUANTS } from './gguf-wire-registry.mjs';
@@ -69,17 +69,25 @@ function deleteGgufSet(key){
  const entry=ggufSetCache.get(key);
  if(entry){ggufCacheBytes-=entry.charge;ggufSetCache.delete(key);}
 }
-function currentGgufFile(file) {
+export function createFileReadinessProbe({stat=statSync,realpath=realpathSync}={}){
+ const stats=new Map(),aliases=new Map();
+ const cached=(map,key,read)=>{
+   if(!map.has(key)){try{map.set(key,read(key));}catch{map.set(key,null);}}
+   return map.get(key);
+ };
+ return {stat:path=>cached(stats,path,p=>stat(p,{bigint:true})),realpath:path=>cached(aliases,path,realpath)};
+}
+function currentGgufFile(file,probe=null) {
   try {
-    // An originally canonical filename is bound by the inode/stat stamp;
-    // only a lexical alias needs its target resolved again.
-    if (file.alias && realpathSync(file.alias) !== file.path) return false;
-    const s = statSync(file.path,{bigint:true});
-    return s.isFile() && ggufStatIdentity(s) === file.identity;
+    const readAlias=p=>probe?probe.realpath(p):realpathSync(p);
+    if(file.alias&&readAlias(file.alias)!==file.path)return false;
+    if(file.aliases&&(!Array.isArray(file.aliases)||file.aliases.some(p=>readAlias(p)!==file.path)))return false;
+    const s=probe?probe.stat(file.path):statSync(file.path,{bigint:true});
+    return !!s?.isFile() && ggufStatIdentity(s) === file.identity;
   } catch { return false; }
 }
 export function assertGgufSetCurrent(model) {
-  if (!model?.files?.length || !model.files.every(currentGgufFile))
+  if (!model?.files?.length || !model.files.every(f=>currentGgufFile(f)))
     throw new Error('GGUF changed during launch preparation; try again.');
 }
 function copyGgufSummary(model) {
@@ -90,12 +98,12 @@ function copyGgufSummary(model) {
   for(const [key,v] of Object.entries(model.m))m[key]=v&&typeof v==='object'?{...v,...(Array.isArray(v.values)?{values:v.values.slice()}: {})}:v;
   const nativeRoles=new Map();
   for(const [key,v] of model.nativeRoles)nativeRoles.set(key,{type:v.type,shape:v.shape.slice()});
-  return {...model,m,nativeRoles,layerWireBytes:model.layerWireBytes.slice(),files:model.files.map(f=>({...f})),names:model.names.slice(),tensorTypes:model.tensorTypes.slice()};
+  return {...model,m,nativeRoles,layerWireBytes:model.layerWireBytes.slice(),files:model.files.map(f=>({...f,...(f.aliases?{aliases:[...f.aliases]}:{})})),names:model.names.slice(),tensorTypes:model.tensorTypes.slice()};
 }
 function getGgufSet(key) {
   const entry = ggufSetCache.get(key);
   if (!entry) return null;
-  if (!entry.model.files.every(currentGgufFile)) { deleteGgufSet(key); return null; }
+  if (!entry.model.files.every(f=>currentGgufFile(f))) { deleteGgufSet(key); return null; }
   ggufSetCache.delete(key); ggufSetCache.set(key,entry);
   return copyGgufSummary(entry.model);
 }
@@ -106,7 +114,7 @@ function putGgufSet(key,model) {
   for(const [k,v] of Object.entries(model.m))rough+=128+k.length*2+
     (typeof v==='string'?v.length*2:Array.isArray(v?.values)?v.values.length*8:0);
   for(const [k,v] of model.nativeRoles)rough+=192+k.length*2+v.shape.length*8;
-  for(const f of model.files)rough+=512+2*(f.path.length+(f.alias?.length??0)+f.identity.length);
+  for(const f of model.files)rough+=512+2*(f.path.length+(f.alias?.length??0)+f.identity.length+(f.aliases??[]).reduce((n,p)=>n+p.length,0));
   deleteGgufSet(key);
   if (rough > MAX_GGUF_SUMMARY_BYTES) return model;
   while(ggufSetCache.size>=MAX_GGUF_SETS||ggufCacheBytes+rough>MAX_GGUF_CACHE_BYTES)
@@ -158,6 +166,20 @@ export function inspectGgufSet(file,{cache=true}={}) {
     }
   }
   file=shardPaths[0].path;
+  if(!split&&file!==firstAlias){
+    let namedTarget=file;
+    if(!/-\d{5}-of-\d{5}\.gguf$/i.test(basename(namedTarget))){
+      try{namedTarget=resolve(dirname(firstAlias),readlinkSync(firstAlias));}catch{/* ordinary alias resolution */}
+    }
+    if(/-\d{5}-of-\d{5}\.gguf$/i.test(basename(namedTarget))){
+      const model=inspectGgufSet(namedTarget,{cache});
+      const backing=model.files.find(f=>f.path===file&&f.identity===shardPaths[0].identity);
+      if(!backing||realpathSync(firstAlias)!==file)throw new Error('GGUF split alias changed during inspection; try again.');
+      backing.aliases=[...new Set([...(backing.aliases??[]),firstAlias])];
+      assertGgufSetCurrent(model);
+      return cache?putGgufSet(firstAlias,model):model;
+    }
+  }
   const tensorNames=new Set();
   const selected = readGGUF(file, tensorNames);
   const m = selected.metadata;
@@ -220,7 +242,7 @@ export function inspectGgufSet(file,{cache=true}={}) {
   let auxiliaryOnly=tensorNames.size>0;
   for(const t of tensorNames)if(!/^(?:per_layer_token_embd(?:_norm)?\.weight|(?:blk\.\d+\.)?[^.]+\.lora_[ab])$/i.test(t)){auxiliaryOnly=false;break;}
   if(auxiliaryOnly)throw new Error('This tensor set contains only PLE or adapter weights, not a standalone model.');
-  if (!files.every(currentGgufFile)) throw new Error('GGUF changed during metadata inspection; try again.');
+  if (!files.every(f=>currentGgufFile(f))) throw new Error('GGUF changed during metadata inspection; try again.');
   const bytes = files.reduce((sum, f) => sum + f.bytes, 0);
   if(!Number.isSafeInteger(bytes)||!Number.isSafeInteger(parameters))throw new Error('The model size exceeds safe metadata limits.');
   // A split loader discovers siblings from the entry name, not the target of
@@ -407,28 +429,50 @@ function isSafeAbsolutePath(p) {
 export function createLocalModels(dataDir) {
   mkdirSync(dataDir, { recursive: true });
   const file = join(dataDir, 'local-models.json');
-  let records = [];
-  try {
-    const saved = JSON.parse(readFileSync(file, 'utf8'));
-    if (saved && typeof saved === 'object' && Array.isArray(saved.models)) {
-      records = saved.models.filter(v =>
-        typeof v?.id === 'string' && v.id.startsWith('local-')
-        && isSafeAbsolutePath(v.local?.path)
-        && Array.isArray(v.local?.files) && v.local.files.length > 0
-        && v.local.files.every(f => isSafeAbsolutePath(f?.path)&&(f.alias===undefined||isSafeAbsolutePath(f.alias)))
-      );
-    }
-  } catch {}
-  const persist = next => {
-    const temp = `${file}.${process.pid}.tmp`;
-    writeFileSync(temp, JSON.stringify({ schema: 1, models: next }, null, 2));
-    renameSync(temp, file);
-    records = next;
+  let records=[],stamp=undefined,revision=0,loadError=null,failedStamp=undefined;
+  const fileStamp=()=>{
+    try{const s=statSync(file,{bigint:true});return ggufStatIdentity(s);}
+    catch(e){if(e.code==='ENOENT')return null;throw e;}
   };
-  const ready = v => Array.isArray(v?.local?.files) && v.local.files.length > 0 && v.local.files.every(f => {
+  const validRecord=v=>typeof v?.id==='string'&&v.id.startsWith('local-')&&isSafeAbsolutePath(v.local?.path)&&
+    Array.isArray(v.local?.files)&&v.local.files.length>0&&v.local.files.every(f=>isSafeAbsolutePath(f?.path)&&
+      (f.alias===undefined||isSafeAbsolutePath(f.alias))&&(f.aliases===undefined||(Array.isArray(f.aliases)&&f.aliases.every(isSafeAbsolutePath))));
+  function refresh(){
+    try{
+      const now=fileStamp();
+      if(now===stamp&&!loadError||loadError&&now===failedStamp)return;
+      failedStamp=now;
+      if(now===null){if(stamp!==null)revision++;records=[];stamp=null;loadError=null;failedStamp=undefined;return;}
+      let fd;
+      try{
+        fd=openSync(file,constants.O_RDONLY|constants.O_NONBLOCK);
+        const s=fstatSync(fd,{bigint:true});
+        if(!s.isFile()||ggufStatIdentity(s)!==now)throw new Error('Local model references changed during inspection.');
+        const saved=JSON.parse(readFileSync(fd,'utf8'));
+        if(!saved||typeof saved!=='object'||!Array.isArray(saved.models))throw new Error('Local model references file is invalid.');
+        if(fileStamp()!==now||ggufStatIdentity(fstatSync(fd,{bigint:true}))!==now)throw new Error('Local model references changed during inspection.');
+        records=saved.models.filter(validRecord);
+        stamp=now;loadError=null;failedStamp=undefined;revision++;
+      }finally{if(fd!==undefined)closeSync(fd);}
+    }catch(e){loadError=e;}
+  }
+  const persist = next => {
+    if(loadError)throw new Error('Local model references cannot be updated until their file is readable: '+loadError.message);
+    const temp=`${file}.${randomUUID()}.tmp`;
+    try{
+      writeFileSync(temp,JSON.stringify({schema:1,models:next},null,2),{mode:0o600,flag:'wx'});
+      if(fileStamp()!==stamp)throw new Error('Local model references changed in another window; reload and retry.');
+      renameSync(temp,file);
+      records=next;stamp=fileStamp();revision++;
+    }catch(e){try{unlinkSync(temp);}catch{}throw e;}
+  };
+  refresh();
+  const ready = (v,probe=null) => Array.isArray(v?.local?.files) && v.local.files.length > 0 && v.local.files.every(f => {
       try {
-        if (!isSafeAbsolutePath(f?.path)||(f.alias!==undefined&&!isSafeAbsolutePath(f.alias))) return false;
-        if (typeof f.identity==='string') return currentGgufFile(f);
+        if (!isSafeAbsolutePath(f?.path)||(f.alias!==undefined&&!isSafeAbsolutePath(f.alias))||(f.aliases!==undefined&&(!Array.isArray(f.aliases)||!f.aliases.every(isSafeAbsolutePath)))) return false;
+        if (typeof f.identity==='string') return currentGgufFile(f,probe);
+        if(f.alias&&realpathSync(f.alias)!==f.path)return false;
+        if(f.aliases?.some(p=>realpathSync(p)!==f.path))return false;
         const s = statSync(f.path);
         return s.isFile() && s.size === f.bytes && s.mtimeMs === f.mtimeMs && s.ctimeMs === f.ctimeMs;
       } catch {
@@ -436,8 +480,11 @@ export function createLocalModels(dataDir) {
       }
     });
   return {
-    list: () => structuredClone(records),
+    list: () => {refresh();return structuredClone(records);},
+    revision:()=>{refresh();return revision;},
+    snapshot:()=>{refresh();return {revision,models:structuredClone(records)};},
     add: preview => {
+      refresh();
       const v = structuredClone(preview.variant);
       if (!ready(v)) throw new Error('Model changed or is unavailable before reference commit; inspect it again.');
       const previous = records.find(row => row.id === v.id);
@@ -446,7 +493,7 @@ export function createLocalModels(dataDir) {
         persist([...records.filter(row => row.id !== v.id),next]);
       return structuredClone(v);
     },
-    remove: id => { if(records.some(v=>v.id===id))persist(records.filter(v => v.id !== id)); },
+    remove: id => { refresh();if(records.some(v=>v.id===id))persist(records.filter(v => v.id !== id)); },
     ready,
   };
 }

@@ -76,8 +76,14 @@ class TestQwen435BSwiftGgufR27R28(unittest.TestCase):
     def test_r28_qsa_decode_kv_and_prompt_wmma(self):
         kv = (ROOT / "engine/src/kernels/cuda/kv_q8.cu").read_text()
         self.assertIn("__launch_bounds__(KV_Q8_GROUP / 2, 8)", kv)
-        self.assertIn("kv_append_q8_kernel<<<grid, KV_Q8_GROUP / 2", kv)
-        self.assertIn("kv_append_q8_kernel<true><<<grid, KV_Q8_GROUP / 2", kv)
+        # R15 generalized the same barrier-free Wave32 recipe to aligned
+        # and scalar-safe input specializations, and chunks the multi-token
+        # grid. Require all four explicit dispatches (not stale literal syntax).
+        self.assertIn("(aligned ? kv_append_q8_kernel<false, true> : kv_append_q8_kernel<false, false>)<<<grid, KV_Q8_GROUP / 2",kv)
+        self.assertIn("(aligned ? kv_append_q8_kernel<true, true> : kv_append_q8_kernel<true, false>)<<<grid, KV_Q8_GROUP / 2",kv)
+        self.assertIn("const int chunk = kv_step_chunk(n_tok - offset, 2);",kv)
+        self.assertIn("step + step_off, kcur + cur_off, vcur + cur_off",kv)
+        self.assertIn("make_float2(__ldg(src + base), __ldg(src + base + 1))",kv)
         qsa_dec = (ROOT / "engine/src/kernels/cuda/qsa_decode_attn_kernels.cuh").read_text()
         self.assertIn("stage_v_scales_lds<KV_MODE, NT_KV>(p, srow, n_here, t, sv_scale);", qsa_dec)
         self.assertIn("load_v4_prescaled<KV_MODE, NT_KV>", qsa_dec)

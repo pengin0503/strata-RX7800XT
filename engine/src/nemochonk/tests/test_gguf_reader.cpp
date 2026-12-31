@@ -1,8 +1,11 @@
 #include "nemochonk_test_util.hpp"
 #include "nemochonk_gguf_reader.hpp"
 #include "nemochonk_quant_draft_lm_head.hpp"
+#include "nemochonk_backend.hpp"
+#include "cpu/nemochonk_packed_gguf_matrix.hpp"
 
 #include <atomic>
+#include <cassert>
 #include <thread>
 #include <cmath>
 #include <cstdint>
@@ -972,12 +975,156 @@ void test_exact_draft_head_wire_loading(const ScopedTempDir& dir) {
   if(t)std::filesystem::resize_file(path,t->absolute_offset+t->byte_size-1U,ec);
   if(!ec)CHECK(!head.pack_from_gguf(reader,fp.name,cfg,&err)&&!head.is_packed()&&head.allocated_bytes()==0);
 }
+// File-backed, physical GGUF bytes reach the real CPU MoE entry point,
+// not a synthetic serve/checksum stand-in. No model weights are downloaded.
+void test_packed_cpu_matrix_and_moe(const ScopedTempDir& dir) {
+  using namespace strata::nemochonk::cpu;
+  constexpr uint32_t E=16,H=64,L=32,D=64;
+  SyntheticTensorDef up{"up",{L,H,E},2,{}},down{"down",{H,L,E},30,{}};
+  // Q4_0: d=1/8, q nibble=9 -> 1/8 (up).
+  for(uint32_t e=0;e<E;++e)for(uint32_t r=0;r<H;++r) {
+    push_u16(up.payload,0x3000);
+    up.payload.insert(up.payload.end(),16,uint8_t(0x99U+(e%4)*0x11U));
+  }
+  // BF16: distinct expert values, down stays on its own actual wire type.
+  for(uint32_t e=0;e<E;++e)for(uint32_t i=0;i<H*L;++i)
+    push_u16(down.payload,static_cast<uint16_t>(0x3d80U+32U*(e%4)));
+  std::vector<SyntheticTensorDef> tensors{up,down};
+  constexpr uint32_t wire_ids[]={0,1,2,3,6,7,8,10,11,12,13,14,16,17,18,19,20,21,22,23,29,30,39,40,42};
+  for(uint32_t id:wire_ids) {
+    const auto* layout=strata::quant::gguf_wire_layout(id);
+    assert(layout);
+    SyntheticTensorDef t{"q"+std::to_string(id),{256,3},id,{}};
+    t.payload.resize(size_t(256/layout->elements)*layout->bytes*3);
+    uint32_t rng=3+id;
+    for(auto& b:t.payload){rng=rng*1664525U+1013904223U;b=static_cast<uint8_t>(rng>>24);}
+    tensors.push_back(std::move(t));
+  }
+  const size_t wire_end=tensors.size();
+  SyntheticTensorDef dense_up{"dense_up",{64,128},2,{}};
+  for(uint32_t i=0;i<256;++i) {
+    push_u16(dense_up.payload,0x3000);
+    dense_up.payload.insert(dense_up.payload.end(),16,uint8_t(0x99+i%4));
+  }
+  SyntheticTensorDef dense_down{"dense_down",{128,64},30,{}};
+  for(uint32_t i=0;i<128*64;++i)push_u16(dense_down.payload,static_cast<uint16_t>(0x3c00+i%4*16));
+  SyntheticTensorDef dense_gate{"dense_gate",{64,128},1,{}};
+  for(uint32_t i=0;i<64*128;++i)push_u16(dense_gate.payload,static_cast<uint16_t>(0x2800+i%4*16));
+  tensors.push_back(dense_up);tensors.push_back(dense_down);tensors.push_back(dense_gate);
+  const auto path=(dir.path()/"packed-mixed.gguf").string();
+  write_bytes_to_file(path,build_synthetic_gguf(3,32,{},tensors));
+  GgufReader reader;std::string err;
+  CHECK(reader.open_and_parse(path,&err));
+  PackedGgufCpuMatrix u,d,slice;
+  CHECK(u.load(reader,"up",up.payload.size(),&err));CHECK(d.load(reader,"down",down.payload.size(),&err));
+  CHECK(u.storage_bytes()==up.payload.size()&&u.matrix_count()==E && u.wire_type()==2);
+  CHECK(d.storage_bytes()==down.payload.size()&&d.matrix_count()==E && d.wire_type()==30);
+  CHECK(slice.load_experts(reader,"up",4,2,2U*H*18U,&err));
+  CHECK(slice.matrix_count()==2&&slice.storage_bytes()==2U*H*18U);
+  std::vector<float> a(L),b(L);
+  CHECK(slice.matrix(1).decode_row(13,a));CHECK(u.matrix(5).decode_row(13,b)&&a==b);
+  CHECK(!slice.load_experts(reader,"up",E,1,up.payload.size(),&err));
+  CHECK(!slice.load_experts(reader,"up",0,2,2U*H*18U,&err)); // old+new peak budget
+  CHECK(slice.matrix(1).decode_row(13,a)&&a==b); // failed reload preserved previous resident
+  slice.reset();CHECK(slice.storage_bytes()==0 && !slice.matrix().valid());
+  CHECK(slice.load_experts(reader,"up",0,2,2U*H*18U,&err));
+  CHECK(!slice.matrix(2).valid()&&!slice.matrix().decode_row(H,a));
+
+  // All recognized executable formats use the common canonical decoder,
+  // with no separate registry admission or quant-guessing by filename.
+  for(size_t i=2;i<wire_end;++i) {
+    const auto& t=tensors[i];
+    PackedGgufCpuMatrix m;
+    CHECK(m.load(reader,t.name,t.payload.size(),&err));
+    std::vector<float> x(256),r(256),ref(256),y(3),scratch;
+    for(size_t k=0;k<x.size();++k)x[k]=float(int(k%17)-8)*0.03125f;
+    const auto dec=strata::quant::prepare_f32_row_decoder(static_cast<strata::quant::Type>(t.ggml_type_id),256);
+    CHECK(bool(dec));if(!dec)continue;
+    CHECK(m.matrix().gemv(x,y,scratch));
+    for(uint32_t row=0;row<3;++row) {
+      CHECK(m.matrix().decode_row(row,r));
+      CHECK(dec.decode(t.payload.data()+size_t(row)*dec.row_bytes(),ref.data()));
+      CHECK(std::memcmp(r.data(),ref.data(),r.size()*4U)==0);
+      double dot=0.0;
+      for(size_t c=0;c<x.size();++c)dot+=double(std::isfinite(ref[c])?ref[c]:0.0f)*double(x[c]);
+      const float v=float(dot);
+      CHECK(y[row]==(std::isfinite(v)?v:0.0f));
+    }
+    CHECK(m.storage_bytes()==t.payload.size()&&scratch.size()==(t.ggml_type_id==0?0U:256U));
+  }
+
+  std::vector<PackedGgufExpertPair> pairs(E);
+  for(uint32_t e=0;e<E;++e)pairs[e]={u.matrix(e),d.matrix(e)};
+  const auto dims=NemoChonkModelDims::compact_synthetic(16,E);
+  CpuNemoChonkBackend backend;
+  CHECK(backend.init(dims,NemoChonkBackendOpts{},&err));
+  // Identity latent projections; first ten experts chosen by a distinct bias.
+  std::vector<float> router(E*D,0),bias(E),ld(D*L,0),lu(D*L,0),x(D,0),y(D),ref(D,0);
+  for(uint32_t e=0;e<E;++e)bias[e]=float(E-e);
+  for(uint32_t i=0;i<L;++i){ld[size_t(i)*D+i]=1;lu[size_t(i)*L+i]=1;x[i]=float(i%7)*0.125f;}
+  MoeStepWeights w{};w.w_router=router.data();w.router_load_balance_bias=bias.data();
+  w.w_latent_down=ld.data();w.w_latent_up=lu.data();w.num_routed_experts=E;w.packed_cpu_experts=pairs;
+  MoeStepDiagnostics diag;
+  CHECK(backend.moe_512_top10_step(0,x.data(),w,y.data(),&diag));
+  CHECK(diag.num_picks==kMoeTopK && diag.vram_hits==0 && diag.ram_hits==kMoeTopK);
+  // Independent ordered dense reference, without invoking packed GEMV.
+  const auto pick=route_512_top10_normalized_sigmoid(router.data(),bias.data(),E,w.routed_scale);
+  for(uint32_t p=0;p<kMoeTopK;++p) {
+    const uint32_t e=pick[p].expert_id;
+    double dot=0.0;
+    for(uint32_t i=0;i<L;++i)dot+=double(float(1+e%4)*0.125f)*double(x[i]);
+    const float h=squared_relu_tanh_clamp16(float(dot));
+    const float dw=strata::quant::f32_from_bf16(static_cast<uint16_t>(0x3d80U+32U*(e%4)));
+    double sum=0.0;for(uint32_t j=0;j<H;++j)sum+=double(dw)*double(h);
+    for(uint32_t i=0;i<L;++i)ref[i]+=pick[p].weight*float(sum);
+  }
+  CHECK(y==ref);
+  CHECK(backend.stats().moe_ram_hits==kMoeTopK&&backend.stats().moe_vram_hits==0);
+  w.packed_cpu_experts=std::span<const PackedGgufExpertPair>(pairs).first(E-1);
+  CHECK(!backend.moe_512_top10_step(0,x.data(),w,y.data(),&diag));
+  w.packed_cpu_experts=pairs;
+  pairs[0].down={};CHECK(!backend.moe_512_top10_step(0,x.data(),w,y.data(),&diag));
+
+  PackedGgufCpuMatrix du,dd,dg;
+  CHECK(du.load(reader,dense_up.name,dense_up.payload.size(),&err));
+  CHECK(dd.load(reader,dense_down.name,dense_down.payload.size(),&err));
+  CHECK(dg.load(reader,dense_gate.name,dense_gate.payload.size(),&err));
+  std::vector<float> uf(64*128),df(128*64),gf(64*128);
+  for(uint32_t i=0;i<128;++i) {
+    CHECK(du.matrix().decode_row(i,std::span<float>(uf).subspan(i*64,64)));
+    CHECK(dg.matrix().decode_row(i,std::span<float>(gf).subspan(i*64,64)));
+  }
+  for(uint32_t i=0;i<64;++i)CHECK(dd.matrix().decode_row(i,std::span<float>(df).subspan(i*128,128)));
+  DenseFfnWeights ff{};ff.w_up=uf.data();ff.w_down=df.data();
+  PackedGgufDenseFfnWeights packed_ff{du.matrix(),dd.matrix(),std::nullopt};
+  DenseFfnWeights fp{};fp.packed_wire=&packed_ff;
+  CHECK(backend.dense_ffn_step(x.data(),ff,ref.data()));
+  CHECK(backend.dense_ffn_step(x.data(),fp,y.data())&&y==ref);
+  ff.w_gate=gf.data();packed_ff.gate=dg.matrix();
+  CHECK(backend.dense_ffn_step(x.data(),ff,ref.data()));
+  CHECK(backend.dense_ffn_step(x.data(),fp,y.data())&&y==ref);
+  packed_ff.gate=dd.matrix();CHECK(!backend.dense_ffn_step(x.data(),fp,y.data()));
+
+  std::vector<float> logits1(128),logits2(128),lb(128,0.125f);
+  CHECK(backend.lm_head_logits(x.data(),uf.data(),lb.data(),logits1.data(),128));
+  CHECK(backend.lm_head_logits_packed(x,du.matrix(),lb,logits2)&&logits1==logits2);
+  CHECK(!backend.lm_head_logits_packed(x,dd.matrix(),lb,logits2));
+
+
+  std::error_code ec;
+  const auto* last=reader.find_tensor(tensors.back().name);
+  CHECK(last!=nullptr);
+  if(last)std::filesystem::resize_file(path,last->absolute_offset+last->byte_size-1,ec);
+  if(!ec)CHECK(!slice.load(reader,tensors.back().name,tensors.back().payload.size()+slice.storage_bytes(),&err));
+}
+
 } // namespace
 
 int main() {
   ScopedTempDir dir("nemochonk_test_gguf_reader");
 
   test_ggml_wire_layouts(dir);
+  test_packed_cpu_matrix_and_moe(dir);
   test_exact_draft_head_wire_loading(dir);
   test_tokenizer_metadata_budget(dir);
   test_large_directory_and_alignment(dir);

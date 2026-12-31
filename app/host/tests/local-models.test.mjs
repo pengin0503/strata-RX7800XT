@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import { readGGUF } from '../server/gguf.mjs';
-import { browseLocalModels, inspectGgufSet, inspectLocalModel, createLocalModels } from '../server/local-models.mjs';
+import { browseLocalModels, inspectGgufSet, inspectLocalModel, createLocalModels, createFileReadinessProbe } from '../server/local-models.mjs';
 import { ggufFixture } from './helpers/local-gguf.mjs';
 const cwd=fileURLToPath(new URL('..',import.meta.url)),pause=ms=>new Promise(r=>setTimeout(r,ms));
 function fixture(t){const root=mkdtempSync(join(tmpdir(),'strata-local-model-'));t.after(()=>rmSync(root,{recursive:true,force:true}));return root;}
@@ -367,4 +367,43 @@ test('GGUF scratch buffers expose only initialized bytes on short reads',t=>{
  const actual=readGGUF(file), original=fs.readSync;
  fs.readSync=(fd,b,offset,n,position)=>original(fd,b,offset,Math.min(n,7),position);syncBuiltinESMExports();
  try {assert.deepEqual(readGGUF(file),actual);} finally {fs.readSync=original;syncBuiltinESMExports();}
+});
+
+test('local registry follows external edits, avoids overwriting corrupt references and retains last valid snapshot',t=>{
+ const root=fixture(t),data=join(root,'data'),a=join(root,'a.gguf'),b=join(root,'b.gguf');
+ ggufFixture(a);ggufFixture(b);const one=createLocalModels(data),two=createLocalModels(data);
+ one.add(inspectLocalModel(a));assert.equal(two.list().length,1);
+ two.add(inspectLocalModel(b));assert.equal(one.list().length,2);
+ const file=join(data,'local-models.json');writeFileSync(file,'broken');
+ assert.equal(one.list().length,2);assert.throws(()=>one.remove(one.list()[0].id),/cannot be updated|invalid/);
+ assert.equal(readFileSync(file,'utf8'),'broken');
+});
+
+test('general.alignment must be an integer metadata wire type',t=>{
+ const root=fixture(t),file=join(root,'alignment.gguf');
+ // 32.0 encoded as IEEE754 FP32, not a GGUF integer field.
+ const raw=writeRawGGUF(file,{entries:[['general.alignment',4,32]],tensors:[{dims:[16],type:0}]});
+ const offset=raw.indexOf('general.alignment')+'general.alignment'.length;
+ raw.writeUInt32LE(6,offset);raw.writeFloatLE(32,offset+4);writeFileSync(file,raw);
+ assert.throws(()=>readGGUF(file),/alignment/i);
+});
+
+test('ordinary alias to a named split shard discovers all members and invalidates when retargeted',t=>{
+ const root=fixture(t),one=join(root,'m-00001-of-00002.gguf'),two=join(root,'m-00002-of-00002.gguf'),alias=join(root,'selected.gguf');
+ ggufFixture(one,{splitNo:0,splitCount:2,tensorName:'a.weight'});ggufFixture(two,{splitNo:1,splitCount:2,tensorName:'b.weight'});
+ symlinkSync(two,alias);
+ const preview=inspectLocalModel(alias); assert.equal(preview.variant.local.shards,2);assert.equal(preview.variant.local.path,one);
+ const refs=createLocalModels(join(root,'data'));refs.add(preview);assert.equal(refs.ready(refs.list()[0]),true);
+ rmSync(alias);symlinkSync(one,alias);assert.equal(refs.ready(refs.list()[0]),false);
+});
+
+test('readiness scan reuses shared backing and alias probes but independent launch readiness rechecks',t=>{
+ const root=fixture(t),file=join(root,'model.gguf'),alias=join(root,'alias.gguf');
+ ggufFixture(file);symlinkSync(file,alias);
+ const a=inspectLocalModel(alias).variant,b=inspectLocalModel(file).variant, service=createLocalModels(join(root,'data'));
+ let stats=0,aliases=0;
+ const probe=createFileReadinessProbe({stat:(...args)=>{stats++;return statSync(...args)},realpath:p=>{aliases++;return fs.realpathSync(p)}});
+ assert.equal(service.ready(a,probe),true); assert.equal(service.ready(b,probe),true);
+ assert.equal(stats,1); assert.ok(aliases<=1);
+ writeFileSync(file,'changed');assert.equal(service.ready(a),false);
 });

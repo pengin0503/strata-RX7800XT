@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from tools.artifact_fingerprint import fingerprint
+from tools.artifact_fingerprint import fingerprint_many
 from tools import synthetic_receipt_cache as reuse
 from tools.native_fixture_registry import load_registry,standalone_defines
 
@@ -184,8 +184,10 @@ def run(plan,build,*,build_selected=False,jobs=4,timeout=600,reuse_dir=None,dire
     safety={"STRATA_HIP_SAFE_CAP_MIB","STRATA_VRAM_CAP_MIB","STRATA_SAFE_HIP_CAP_MIB",
             "STRATA_OS_PROFILE","STRATA_DGPU_DISPLAY"}
     env={k:v for k,v in os.environ.items() if not k.startswith("STRATA_") or k in safety}
-    known={path:fingerprint(path) for path in dict.fromkeys(paths)}
+    unique_paths=tuple(dict.fromkeys(paths))
+    known=dict(zip(unique_paths,fingerprint_many(unique_paths)))
     proofs=[]
+    pending=[]
     def current_inputs(proof=None):
         return (all(fp.still_current(path) for path,fp in known.items())
                 and (proof is None or proof.current()) and all(p.loader_current() for p in proofs) and device_identity()==device
@@ -225,15 +227,18 @@ def run(plan,build,*,build_selected=False,jobs=4,timeout=600,reuse_dir=None,dire
             continue
         wall=time.monotonic()-start
         passed=proc.returncode==0 and receipt_ok(device,proc.stdout,fmt,direct,gu) and current_inputs(proof)
-        if passed and proof is not None:store.save(proof.key,proc.stdout)
+        if passed and proof is not None:pending.append((proof,proc.stdout))
         selected.update(status="SELECTED_SYNTHETIC_FIXTURE_PASS" if passed else "SELECTED_SYNTHETIC_FIXTURE_FAILED",
                         synthetic_receipt_ok=passed,executed_this_run=True,current_board_execution_complete=passed,
                         wall_s=wall,returncode=proc.returncode,stdout=proc.stdout,stderr=proc.stderr,
                         receipt_key=proof.key if proof else None)
         rc=0 if passed else 1
-    if not current_inputs():
+    if not current_inputs() or (boot is not None and reuse.boot_identity("kfd")!=boot):
         for selected in active.values():
             selected.update(status="FIXTURE_ARTIFACT_OR_BOARD_CHANGED",synthetic_receipt_ok=False,
                             current_board_execution_complete=False)
         rc=1
+    else:
+        for proof,stdout in pending:
+            if proof.current():store.save(proof.key,stdout)
     return rc

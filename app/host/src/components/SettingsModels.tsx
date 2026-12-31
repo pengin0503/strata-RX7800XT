@@ -101,6 +101,7 @@ export function SettingsModels() {
             const raw = await response.json().catch(() => null) as unknown;
             const data = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as {
                 models?: ApiModel[];
+                incomplete?: boolean;
                 error?: string;
             };
             controller.signal.throwIfAborted();
@@ -110,7 +111,7 @@ export function SettingsModels() {
                 throw new Error(typeof data.error === 'string' && data.error ? data.error : 'Could not fetch the model list.');
             const list = Array.isArray(data.models) ? data.models : [];
             setAvailable(list);
-            setNotice(list.length ? `Found ${list.length} models. Choose the ones to show in chat.` : 'This API returned no models. Add a model ID below.');
+            setNotice(data.incomplete ? `Found ${list.length} models so far. The server's list is incomplete; add other IDs manually below.` : list.length ? `Found ${list.length} models. Choose the ones to show in chat.` : 'This API returned no models. Add a model ID below.');
         }
         catch (err) {
             if (mounted.current && !controller.signal.aborted)

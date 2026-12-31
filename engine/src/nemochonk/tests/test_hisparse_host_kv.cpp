@@ -557,7 +557,72 @@ static void test_large_gather_slot_identity() {
   std::puts("[PASS] 500 large gather exact original LRU slot/hit identities");
 }
 
+static void test_bounded_rebase_oracle() {
+  using namespace strata::nemochonk;
+  uint32_t rng=41;auto next=[&]{rng=rng*1664525U+1013904223U;return rng;};
+  SparseMqaPrefillRebase r(32000,32768,256,1048576);
+  std::vector<uint32_t> ids(131072);
+  for(uint32_t iter=0;iter<80;++iter) {
+    for(auto& x:ids)x=next()%((iter%3==0)?4096U:65536U);
+    if(iter%2==0)std::sort(ids.begin(),ids.end());
+    const uint32_t k=1+next()%2048,q=next()%32768;
+    for(int local=0;local<2;++local) {
+      const auto result=local?r.rebase_local_indices(q,ids,k):r.rebase_selection(q,ids,k);
+      std::vector<uint32_t> want;
+      for(uint32_t v:ids)if(v<=(local?q:32000+q))want.push_back(v+(local?32000U:0U));
+      std::sort(want.begin(),want.end());
+      want.erase(std::unique(want.begin(),want.end()),want.end());
+      if(want.size()>k)want.erase(want.begin(),want.end()-k);
+      assert(result.valid&&result.global_topk_rows==want);
+      for(size_t i=0;i<want.size();++i)assert(result.host_page_ids[i]==want[i]/256&&result.offsets_in_page[i]==want[i]%256);
+    }
+  }
+  std::puts("[PASS] 160 long causal rebase cases match full-sort oracle");
+}
+
+static void test_mixed_row_publication_and_window_changes() {
+  using namespace strata::nemochonk;
+  HiSparsePoolConfig c{};c.num_sparse_layers=1;c.gpu_hot_cache_rows=8;c.max_gpu_hot_cache_rows=32;
+  c.kv_grow=true;c.local_window_tokens=12;c.top_k=8;c.sparse_block_tokens=8;c.indexer_page_tokens=2;
+  HiSparseHostKvPool pool(c);
+  std::vector<uint8_t> row(pool.row_bytes_all_layers());
+  std::vector<uint8_t> expected;
+  uint32_t rng=42;auto next=[&]{rng=rng*1664525U+1013904223U;return rng;};
+  for(uint32_t step=0;step<1200;++step) {
+    const auto action=next()%7;
+    if(action==0 && !expected.empty()) {
+      const uint32_t n=next()%static_cast<uint32_t>(expected.size());
+      assert(pool.rewind_to(n,n+8));
+      expected.resize(n);
+    }else if(action==1) {
+      const uint32_t n=1+next()%12;
+      assert(pool.append_bulk_rows(n,next()%2!=0));
+      expected.resize(expected.size()+n,0);
+    }else{
+      const uint8_t v=static_cast<uint8_t>(next()>>24);
+      std::fill(row.begin(),row.end(),v);
+      assert(pool.append_token_row(row,next()%2!=0));
+      expected.push_back(v);
+    }
+    if(expected.empty())continue;
+    std::vector<uint32_t> ids(8);
+    for(auto& t:ids)t=next()%static_cast<uint32_t>(expected.size());
+    const auto plan=pool.attend_paged_hisparse(ids,true);
+    assert(plan.valid);
+    for(const auto& entry:plan.entries) {
+      const auto h=pool.read_host_row(entry.global_token_idx);
+      const auto g=pool.read_gpu_hot_slot(entry.gpu_hot_slot);
+      assert(h.size()==row.size() && g.size()==h.size());
+      assert(std::all_of(h.begin(),h.end(),[&](uint8_t v){return v==expected[entry.global_token_idx];}));
+      assert(std::equal(h.begin(),h.end(),g.begin(),g.end()));
+    }
+  }
+  std::puts("[PASS] 1200 mixed append, bulk zero, rewind, grow, trim and gather row publications");
+}
+
 int main() {
+  test_bounded_rebase_oracle();
+  test_mixed_row_publication_and_window_changes();
   test_large_gather_slot_identity();
   {
     HiSparsePoolConfig c{}; c.num_sparse_layers = 1; c.gpu_hot_cache_rows = 4;

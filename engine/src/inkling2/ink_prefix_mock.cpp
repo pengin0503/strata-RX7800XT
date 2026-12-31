@@ -73,6 +73,17 @@ public:
         for (size_t i = 0; i < out.size(); ++i) out[i] = img.pixel_values[i * 40 * 40 * 3];
         return true;
     }
+    bool supports_candidates() const noexcept override { return std::getenv("INK_TEST_CANDIDATE"); }
+    bool forward_batch_cand(const ink2::StepBatch& b, ink2::CandRows& out, std::string& err) override {
+        const std::string mode = std::getenv("INK_TEST_CANDIDATE");
+        if (mode=="safe") { out.retry_safe=true; return false; }
+        std::vector<float> logits(static_cast<size_t>(std::max(1,b.count_logits()))*64);
+        require(forward_batch(b,logits.data(),nullptr,err));
+        err="candidate step already modified KV";
+        return false;
+    }
+    bool dspark_ready() const override { return std::getenv("INK_TEST_HOLD"); }
+    int dspark_draft(int,int32_t,int,int,int32_t*,std::string&) override { std::abort(); }
     bool forward_batch(const ink2::StepBatch& b, float* logits, ink2::TapCapture*, std::string&) override {
         int row = 0;
         for (int i = 0; i < b.n_tokens; ++i) {
@@ -103,7 +114,7 @@ int main() {
     cfg.bopts.parallel = 2;
     cfg.bopts.chunk = 64;
     cfg.bopts.max_ctx = 32768;
-    cfg.draft_mode = "off";
+    cfg.draft_mode = std::getenv("INK_TEST_HOLD") ? "auto" : "off";
     if (const char* v = std::getenv("INK_TEST_VISION")) {
         cfg.vision_path = v;
         cfg.bopts.vision_reader = "gpu";

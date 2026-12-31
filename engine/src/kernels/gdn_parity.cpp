@@ -19,6 +19,7 @@
 // reference: (S, h_v, S) with j fastest instead of (S, S, h_v).  A layout mix-up is silent, so the state is
 // filled with a value that encodes its own coordinates.
 #include "strata/kernels/gdn.hpp"
+#include "strata/kernels/native_gdn_preprocess.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -620,6 +621,50 @@ int main(int argc, char** argv) {
             lb_bad += requested;
         }
         bad += lb_bad;
+    }
+
+    // Native optional preprocessing uses the same expressions and state.
+    {
+        using namespace strata::kernels;
+        constexpr int C = 256, H = 37, R = 2;
+        std::vector<float> hist(3*C), in(C), w(4*C), ab(4*H), norms(R*128);
+        for (size_t i = 0; i < hist.size(); ++i) hist[i] = float(int(i % 23) - 11) / 19.0f;
+        for (size_t i = 0; i < in.size(); ++i) in[i] = float(int(i % 17) - 8) / 13.0f;
+        for (size_t i = 0; i < w.size(); ++i) w[i] = float(int(i % 11) - 5) / 17.0f;
+        for (size_t i = 0; i < ab.size(); ++i) ab[i] = float(int(i % 29) - 14) / 3.0f;
+        for (size_t i = 0; i < norms.size(); ++i) norms[i] = float(int(i % 19) - 9) / 5.0f;
+        cudaStream_t stream = nullptr;
+        check(cudaStreamCreate(&stream), "native preprocess stream");
+        auto upload = [&](const std::vector<float>& h) {
+            float* d = nullptr;
+            check(cudaMalloc(&d, h.size() * 4), "native preprocess allocation");
+            check(cudaMemcpy(d, h.data(), h.size() * 4, cudaMemcpyHostToDevice), "native preprocess upload");
+            return d;
+        };
+        auto equal = [&](float* a, float* b, size_t n) {
+            std::vector<float> ha(n), hb(n);
+            check(cudaStreamSynchronize(stream), "native preprocess sync");
+            check(cudaMemcpy(ha.data(), a, n * 4, cudaMemcpyDeviceToHost), "native preprocess a");
+            check(cudaMemcpy(hb.data(), b, n * 4, cudaMemcpyDeviceToHost), "native preprocess b");
+            return std::memcmp(ha.data(), hb.data(), n * 4) == 0;
+        };
+        float *ha = upload(hist), *hb = upload(hist), *di = upload(in), *dw = upload(w);
+        float *raw = upload(in), *sa = upload(in), *sb = upload(in);
+        native_gdn_conv_silu(ha, di, dw, raw, sa, C, 4, stream);
+        native_gdn_conv_silu(hb, di, dw, nullptr, sb, C, 4, stream);
+        if (!equal(ha, hb, hist.size()) || !equal(sa, sb, in.size())) ++bad;
+        float *na = upload(norms), *nb = upload(norms);
+        native_gdn_l2_norm(na, 1, 128, 1e-6f, stream);
+        native_gdn_l2_norm(na + 128, 1, 128, 1e-6f, stream);
+        native_gdn_l2_norm(nb, R, 128, 1e-6f, stream);
+        if (!equal(na, nb, norms.size())) ++bad;
+        float *params = upload(ab), *ba = upload(ab), *bb = upload(ab), *ga = upload(ab), *gb = upload(ab);
+        native_gdn_beta_gate(ba, H, stream);
+        native_gdn_gate(params, params+H, params+2*H, ga, H, stream);
+        native_gdn_beta_and_gate(bb, params, params+H, params+2*H, gb, H, stream);
+        if (!equal(ba, bb, H) || !equal(ga, gb, H)) ++bad;
+        for (float* ptr : {ha,hb,di,dw,raw,sa,sb,na,nb,params,ba,bb,ga,gb}) cudaFree(ptr);
+        cudaStreamDestroy(stream);
     }
 
     std::printf("\ngdn: %d failures\n", bad);

@@ -462,6 +462,8 @@ public:
             return true;
         };
         std::vector<uint16_t> q8_bf16_chunk;
+        const char* direct_expand_env=std::getenv("STRATA_KFD_DF2_DIRECT_BF16_EXPAND");
+        const bool direct_expand=direct_vram_load&&slab_host&&direct_expand_env&&std::string_view(direct_expand_env)=="1";
         const bool use_stream_repack = static_cast<bool>(stream_repack);
         double stream_repack_ms = 0.0;
         for (auto& entry : plan) {
@@ -479,19 +481,33 @@ public:
             } else if (entry.upload == Upload::ExpandBf16) {
                 const size_t total_blocks = static_cast<size_t>(entry.tv->byte_size / 34ull);
                 constexpr size_t kChunkBlocks = 16384u; // 1 MiB BF16 per chunk
-                if (q8_bf16_chunk.size() < kChunkBlocks * 32u) {
-                    q8_bf16_chunk.resize(kChunkBlocks * 32u);
-                }
+                const size_t scratch_count=std::min(total_blocks,kChunkBlocks)*32u;
+                if (!direct_expand&&q8_bf16_chunk.size()<scratch_count) q8_bf16_chunk.resize(scratch_count);
                 const auto* src_bytes = static_cast<const uint8_t*>(entry.tv->host_ptr);
                 uint64_t dst_va = *entry.out_va;
                 for (size_t off = 0; off < total_blocks; off += kChunkBlocks) {
                     const size_t nb = std::min(kChunkBlocks, total_blocks - off);
-                    df2_dequant_q8_0_blocks_to_bf16(src_bytes + off * 34ull, q8_bf16_chunk.data(), nb);
                     const uint64_t chunk_bytes = static_cast<uint64_t>(nb) * 64ull;
-                    const bool uploaded = direct_vram_load
-                        ? direct_write(dst_va, q8_bf16_chunk.data(), chunk_bytes)
-                        : staging.upload_tensor(q8_bf16_chunk.data(), dst_va, chunk_bytes,
-                                                upload_max_gap);
+                    bool uploaded=false;
+                    if(direct_expand) {
+                        const uint64_t offset=dst_va-weight_slab_.gpu_va;
+                        if(dst_va>=weight_slab_.gpu_va && chunk_bytes<=weight_slab_.size &&
+                            offset<=weight_slab_.size-chunk_bytes && !(offset&1u)) {
+                            // The existing direct upload path already owns
+                            // a writable BAR mapping; avoid host scratch and
+                            // its redundant copy. One final slab flush remains.
+                            df2_dequant_q8_0_blocks_to_bf16(src_bytes+off*34ull,
+                                reinterpret_cast<uint16_t*>(slab_host+offset),nb);
+                            if(direct_vram_bytes)*direct_vram_bytes+=chunk_bytes;
+                            uploaded=true;
+                        }
+                    } else {
+                        df2_dequant_q8_0_blocks_to_bf16(src_bytes + off * 34ull, q8_bf16_chunk.data(), nb);
+                        uploaded=direct_vram_load
+                            ? direct_write(dst_va, q8_bf16_chunk.data(), chunk_bytes)
+                            : staging.upload_tensor(q8_bf16_chunk.data(), dst_va, chunk_bytes,
+                                                    upload_max_gap);
+                    }
                     if (!uploaded) {
                         std::cerr << "[FAIL] Df2 Q8_0->BF16 selector upload failed\n";
                         return false;
@@ -662,6 +678,7 @@ public:
             auto* dst = static_cast<int32_t*>(scratch_bufs_.back().host_ptr);
             if (per_request) {
                 request_tiles_ = {dst, count};
+                request_tile_publication_.reset();
             } else {
                 std::memcpy(dst, tiles.data(), bytes);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1127,7 +1144,8 @@ public:
     // ReBAR write before launching this request's first speculative round.
     void prepare_shortlist(std::span<const int32_t> prompt) {
         if (request_tiles_.empty()) return;
-        prepare_draft_tiles(request_tiles_, V_out_w_, prompt);
+        const char* reuse=std::getenv("STRATA_KFD_DF2_REUSE_TILE_UPLOAD");
+        if(!request_tile_publication_.prepare(request_tiles_,V_out_w_,prompt,reuse&&std::string_view(reuse)=="1"))return;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         (void)*static_cast<const volatile int32_t*>(request_tiles_.data());
     }
@@ -1159,7 +1177,14 @@ public:
     }
 
     uint32_t launch_wide_context(uint32_t tap_seq, int32_t pos, uint64_t tap_offset, int rows) {
+        // Only emit a built wide stream with actual legal projection geometry.
+        // An unsupported row count is a bad runtime request, not a model gate.
+        if(rows<32||rows>wide_limit_||!std::has_single_bit(static_cast<unsigned>(rows))||
+           rows>128||pos<0||tap_offset>UINT64_MAX-d_btaps_f16_va_) {
+            ctx_submit_failed_=true;return 0;
+        }
         auto& stream = wide_ctx_[std::countr_zero(unsigned(rows)) - 5];
+        if(!stream.taps||!stream.position||!stream.ib.size_dw) {ctx_submit_failed_=true;return 0;}
         *stream.taps = d_btaps_f16_va_ + tap_offset;
         *stream.position = pos;
         std::atomic_thread_fence(std::memory_order_release);
@@ -1266,6 +1291,7 @@ public:
         }
         scratch_bufs_.clear();
         request_tiles_ = {};
+        request_tile_publication_.reset();
         if (kv_slab_.size) drv_->free_buffer(kv_slab_);
         if (weight_slab_.size) drv_->free_buffer(weight_slab_);
         initialized_ = false;
@@ -1274,6 +1300,9 @@ public:
 private:
     uint32_t launch_context(uint32_t wait_tap_seq, int32_t start_pos,
                             uint64_t tap_offset, const pm4::StaticIB& ib) {
+        if(!p_ctx16_btaps_va_||start_pos<0||tap_offset>UINT64_MAX-d_btaps_f16_va_||!ib.size_dw) {
+            ctx_submit_failed_=true;return 0;
+        }
         if (p_ctx16_start_pos_) *p_ctx16_start_pos_ = start_pos;
         *p_ctx16_btaps_va_ = d_btaps_f16_va_ + tap_offset;
         std::atomic_thread_fence(std::memory_order_release);
@@ -1312,6 +1341,7 @@ private:
     KfdBuffer ib_draft_buf_{};
     std::vector<KfdBuffer> scratch_bufs_;
     std::span<int32_t> request_tiles_;
+    DraftTilePublication request_tile_publication_{};
 
     KfdQueue         ace_q_{};
     pm4::ComputeRing ace_ring_{};

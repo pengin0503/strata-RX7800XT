@@ -78,6 +78,9 @@ struct CandRows {
     std::vector<float> val;
     std::vector<int32_t> idx;
     std::vector<uint8_t> finite;
+    // Set only on a known pre-execution failure. Zero logit rows alone
+    // does not prove no prefill/KV state changed.
+    bool retry_safe = false;
 };
 
 class InkBackend {
@@ -159,7 +162,8 @@ public:
     // true when the card table asks for candidate rows in the --bench decode loop (RTX 50 fast mode); false everywhere else, so --bench is the shipped loop.
     virtual bool prefers_candidate_rows() const noexcept { return false; }
     virtual bool forward_batch_cand(const StepBatch& batch, CandRows& out, std::string& err) {
-        (void)batch; (void)out;
+        (void)batch;
+        out.retry_safe = true;
         err = "this backend does not return candidate rows";
         return false;
     }

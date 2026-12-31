@@ -36,6 +36,21 @@ int main() {
               verify_draft_logits(y.data(),300,cfg,prompt,r2,42,b,&continuation));
         CHECK(a==b && x==y && r1==r2);
     }
+    ActiveReq history;
+    std::vector<int32_t> full;
+    std::mt19937 engine(2026);
+    for(int i=0;i<10000;++i) {
+        const int32_t tok=(i>=9500)?(i%32):static_cast<int32_t>(engine()%10000);
+        full.push_back(tok);
+        note_emitted(history,true,tok);
+        CHECK(history.gen_ids.size()<=640);
+        CHECK(detect_repetition_loop(history.gen_ids)==detect_repetition_loop(full));
+    }
+    CHECK(detect_repetition_loop(history.gen_ids));
+    history.s.rep=1.2f; history.s.last_n=4096;
+    history.gen_ids.clear();
+    for(auto tok : full) note_emitted(history,true,tok);
+    CHECK(history.gen_ids==full);
     std::istringstream input("STOP\r\nGEN 1 1,2\nQUIT\nSHOULD_NOT_READ\n");
     ServeInput q; q.start(input);
     std::string line;

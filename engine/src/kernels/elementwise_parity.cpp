@@ -486,8 +486,8 @@ int main(int argc, char** argv) {
         using namespace strata::kernels;
         constexpr size_t count = 40000;
         constexpr size_t bytes = count * sizeof(uint32_t);
-        const size_t off[] = {4, 32776, 33001, 33200, 33301};
-        const int64_t len[] = {32768, 64, 65, 0, 4099};
+        const size_t off[] = {4, 32776, 33001, 33200, 33301, 37408, 37425, 37500, 38001, 39000};
+        const int64_t len[] = {32768, 64, 65, 0, 4099, 7, 15, 16, 31, 32};
         uint32_t* host = nullptr;
         uint32_t* alias = nullptr;
         uint32_t* dev = nullptr;
@@ -496,8 +496,8 @@ int main(int argc, char** argv) {
         check(cudaHostGetDevicePointer((void**) &alias, host, 0), "multi-copy alias");
         check(cudaMalloc(&dev, bytes), "multi-copy output");
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "multi-copy stream");
-        MappedCopy copies[5];
-        for (int i = 0; i < 5; ++i) copies[i] = {dev + off[i], alias + off[i], len[i]};
+        MappedCopy copies[10];
+        for (int i = 0; i < 10; ++i) copies[i] = {dev + off[i], alias + off[i], len[i]};
         const char* old_multi = std::getenv("STRATA_MTP_MULTI_COPY");
         const char* old_packed = std::getenv("STRATA_MTP_MULTI_COPY_PACK_GRID");
         const bool had_multi = old_multi != nullptr, had_packed = old_packed != nullptr;
@@ -510,13 +510,13 @@ int main(int argc, char** argv) {
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t exec = nullptr;
             check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "multi-copy capture");
-            copy_from_mapped_multi(copies, 5, stream);
+            copy_from_mapped_multi(copies, 10, stream);
             check(cudaStreamEndCapture(stream, &graph), "multi-copy capture end");
             check(cudaGraphInstantiate(&exec, graph, 0), "multi-copy instantiate");
             for (uint32_t pass = 0; pass < 2; ++pass) {
                 for (size_t j = 0; j < count; ++j) host[j] = uint32_t(j * 2654435761u) ^ (pass * 0x12345678u);
                 std::fill(want.begin(), want.end(), 0xa5a5a5a5u);
-                for (int i = 0; i < 5; ++i)
+                for (int i = 0; i < 10; ++i)
                     std::memcpy(want.data() + off[i], host + off[i], size_t(len[i]) * sizeof(uint32_t));
                 check(cudaMemsetAsync(dev, 0xa5, bytes, stream), "multi-copy output guards");
                 check(cudaGraphLaunch(exec, stream), "multi-copy replay");

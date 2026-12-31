@@ -164,6 +164,7 @@ def run(plan,build,uuid,*,build_selected=False,jobs=4,timeout=600,reuse_dir=None
     boot=reuse.boot_identity("cuda") if store else None
     deps=reuse.linked_dependencies(exe,env,"cuda") if boot else None
     gpu_id=verified+"@"+bdf
+    template=reuse.identity_template(exe,env,build,"cuda",gpu_id,boot,deps,known=known) if deps is not None else None
     proofs=[]
     def artifact_swap_current(proof=None):
         return (all(f.still_current(p) for p,f in known.items())
@@ -178,7 +179,7 @@ def run(plan,build,uuid,*,build_selected=False,jobs=4,timeout=600,reuse_dir=None
     for raw in report["requested_triplets"]:
         triple=tuple(raw)
         argv=triplet_argv(exe,[triple],share_x)
-        proof=reuse.identity(exe,argv,env,build,"cuda",gpu_id,boot,deps,known=known) if deps is not None else None
+        proof=template.make(argv) if template is not None else None
         if proof is not None and not proofs:proofs.append(proof)
         key=triplet_key(proof) if proof else None
         cases[triple]=(proof,key)
@@ -198,7 +199,7 @@ def run(plan,build,uuid,*,build_selected=False,jobs=4,timeout=600,reuse_dir=None
             report["results"].append(dict(triplets=as_lists,status="NOT_EXECUTED_AFTER_FAILURE",current_board_execution_complete=False))
             continue
         argv=triplet_argv(exe,batch,share_x)
-        proof=reuse.identity(exe,argv,env,build,"cuda",gpu_id,boot,deps,known=known) if deps is not None else None
+        proof=template.make(argv) if template is not None else None
         if not artifact_swap_current(proof):raise ValueError("native CUDA fixture inputs changed before launch")
         start=time.monotonic()
         try:
@@ -219,7 +220,8 @@ def run(plan,build,uuid,*,build_selected=False,jobs=4,timeout=600,reuse_dir=None
                     wall_s=wall,returncode=proc.returncode,stdout=proc.stdout,stderr=proc.stderr,
                     receipt_keys=[cases[t][1] for t in batch] if proof else []))
         rc=0 if passed else 1
-    if verify_nv_gpu(uuid)!=(verified,bdf) or not artifact_swap_current():
+    if (verify_nv_gpu(uuid)!=(verified,bdf) or not artifact_swap_current()
+            or (boot is not None and reuse.boot_identity("cuda")!=boot)):
         for row in report["results"]:
             row.update(status="FIXTURE_ARTIFACT_OR_BOARD_CHANGED",synthetic_receipt_ok=False,current_board_execution_complete=False)
         rc=1

@@ -31,6 +31,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <initializer_list>
 #include <stdexcept>
 
@@ -97,11 +99,12 @@ __device__ __forceinline__ float sigmoid(float value) {
     return isfinite(s) ? s : 0.0f;
 }
 
+template<bool RAW>
 __global__ void __launch_bounds__(kGdnPreprocessThreads, 2)
 conv_silu(float* __restrict__ history, const float* __restrict__ input,
           const float* __restrict__ weights, float* __restrict__ raw_output,
-          float* __restrict__ silu_output, int channels) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+          float* __restrict__ silu_output, int64_t channels) {
+    const int64_t c = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     float values[4] = {history[c * 3], history[c * 3 + 1], history[c * 3 + 2], input[c]};
     float sum = 0.0f;
@@ -109,7 +112,7 @@ conv_silu(float* __restrict__ history, const float* __restrict__ input,
     for (int tap = 0; tap < 4; ++tap) sum += values[tap] * weights[c * 4 + tap];
     // The native SSM kernel adds its zero bias even when there is no bias input.
     sum = __fadd_rn(sum, 0.0f);
-    raw_output[c] = sum;
+    if constexpr (RAW) raw_output[c] = sum;
     silu_output[c] = isfinite(sum) ? (sum / (1.0f + expf(-sum))) : (isnan(sum) ? sum : (sum > 0.0f ? sum : 0.0f));
 #pragma unroll
     for (int tap = 0; tap < 3; ++tap) history[c * 3 + tap] = values[tap + 1];
@@ -130,16 +133,19 @@ l2_norm(float* input, float epsilon, float scale_after) {
 }
 
 __global__ void __launch_bounds__(kGdnGateThreads, 4)
-beta_sigmoid(float* beta, int count) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+beta_sigmoid(float* beta, int64_t count) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < count) beta[i] = sigmoid(beta[i]);
 }
 
+template<bool BETA>
 __global__ void __launch_bounds__(kGdnGateThreads, 4)
 gate_softplus(const float* __restrict__ alpha, const float* __restrict__ dt,
-              const float* __restrict__ ssm_a, float* __restrict__ gate, int count) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+              const float* __restrict__ ssm_a, float* __restrict__ gate, int64_t count,
+              float* __restrict__ beta = nullptr) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
+    if constexpr (BETA) beta[i] = sigmoid(beta[i]);
     const float value = __fadd_rn(alpha[i], dt[i]);
     float softplus = value > 20.0f ? value : log1pf(expf(value));   // 1 + e^v loses e^v below ~1e-7
     if (!isfinite(softplus) || fabsf(softplus) < kGdnSubnormalFloor) softplus = 0.0f;
@@ -173,12 +179,21 @@ void disjoint(Span a, Span b) {
     if (ap < bp + b.bytes && bp < ap + a.bytes)
         throw std::invalid_argument("native GDN preprocessing requires disjoint writable spans");
 }
-void count_and_stream(int64_t count, void* stream) {
-    if (!stream || count <= 0 || count > 65535)
-        throw std::invalid_argument("native GDN preprocessing requires a stream and count in [1,65535]");
+unsigned count_grid(int64_t count, int work_per_block, void* stream) {
+    if (!stream || count <= 0)
+        throw std::invalid_argument("native GDN preprocessing requires an ordered stream and positive count");
+    const int64_t blocks = (count - 1) / work_per_block + 1;
+    if (blocks > INT32_MAX)
+        throw std::invalid_argument("native GDN preprocessing exceeds GPU X-grid capacity");
+    return unsigned(blocks);
+}
+size_t span_bytes(int64_t count, size_t width) {
+    if (count <= 0 || uint64_t(count) > SIZE_MAX / width)
+        throw std::invalid_argument("native GDN preprocessing span size overflow");
+    return size_t(count) * width;
 }
 void norm_geometry(int64_t rows, int64_t cols, float epsilon, void* stream) {
-    count_and_stream(rows, stream);
+    count_grid(rows, 1, stream);
     if (cols != S || !std::isfinite(epsilon) || epsilon < 0.0f)
         throw std::invalid_argument("native GDN norm requires width 128 and finite nonnegative epsilon");
 }
@@ -191,56 +206,76 @@ void check_launch() {
 void native_gdn_conv_silu(float* history, const float* input, const float* weights,
                           float* raw_output, float* silu_output, int64_t channels,
                           int64_t d_conv, void* stream) {
-    count_and_stream(channels, stream);
+    const unsigned blocks = count_grid(channels, kGdnPreprocessThreads, stream);
     if (d_conv != 4) throw std::invalid_argument("native GDN convolution requires four taps");
-    const size_t bytes = size_t(channels) * sizeof(float);
-    const Span writable[] = {{history, 3 * bytes}, {raw_output, bytes}, {silu_output, bytes}};
+    const size_t bytes = span_bytes(channels, sizeof(float));
+    span_bytes(channels, 4 * sizeof(float));
+    const Span writable[] = {{history, 3 * bytes}, {silu_output, bytes}, {raw_output, bytes}};
+    const int n_writable = raw_output ? 3 : 2;
     const Span inputs[] = {{input, bytes}, {weights, 4 * bytes}};
-    for (auto span : writable) valid(span);
+    for (int i = 0; i < n_writable; ++i) valid(writable[i]);
     for (auto span : inputs) valid(span);
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < n_writable; ++i) {
         for (int j = 0; j < i; ++j) disjoint(writable[i], writable[j]);
         for (auto span : inputs) disjoint(writable[i], span);
     }
-    conv_silu<<<unsigned((channels + kGdnPreprocessThreads - 1) / kGdnPreprocessThreads),
+    (raw_output ? conv_silu<true> : conv_silu<false>)<<<blocks,
                 kGdnPreprocessThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-        history, input, weights, raw_output, silu_output, int(channels));
+        history, input, weights, raw_output, silu_output, channels);
     check_launch();
 }
 void native_gdn_l2_norm(float* input, int64_t rows, int64_t cols, float epsilon, void* stream) {
     norm_geometry(rows, cols, epsilon, stream);
-    valid({input, size_t(rows) * S * sizeof(float)});
+    valid({input, span_bytes(rows, S * sizeof(float))});
     l2_norm<<<unsigned(rows), kGdnNormThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         input, epsilon / S, 1.0f / sqrtf(float(S)));
     check_launch();
 }
 void native_gdn_beta_gate(float* beta, int64_t heads, void* stream) {
-    count_and_stream(heads, stream);
-    valid({beta, size_t(heads) * sizeof(float)});
-    beta_sigmoid<<<unsigned((heads + kGdnGateThreads - 1) / kGdnGateThreads),
-                   kGdnGateThreads, 0, static_cast<cudaStream_t>(stream)>>>(beta, int(heads));
+    const unsigned blocks = count_grid(heads, kGdnGateThreads, stream);
+    valid({beta, span_bytes(heads, sizeof(float))});
+    beta_sigmoid<<<blocks, kGdnGateThreads, 0, static_cast<cudaStream_t>(stream)>>>(beta, heads);
     check_launch();
 }
 void native_gdn_gate(const float* alpha, const float* dt, const float* ssm_a,
                      float* gate, int64_t heads, void* stream) {
-    count_and_stream(heads, stream);
-    const size_t bytes = size_t(heads) * sizeof(float);
+    const unsigned blocks = count_grid(heads, kGdnGateThreads, stream);
+    const size_t bytes = span_bytes(heads, sizeof(float));
     const Span output{gate, bytes};
     valid(output);
     for (auto input : {Span{alpha, bytes}, Span{dt, bytes}, Span{ssm_a, bytes}}) {
         valid(input);
         disjoint(output, input);
     }
-    gate_softplus<<<unsigned((heads + kGdnGateThreads - 1) / kGdnGateThreads),
-                    kGdnGateThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-        alpha, dt, ssm_a, gate, int(heads));
+    gate_softplus<false><<<blocks, kGdnGateThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        alpha, dt, ssm_a, gate, heads);
+    check_launch();
+}
+bool native_gdn_preprocess_fusion_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_NATIVE_GDN_PREPROCESS_FUSE");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return enabled;
+}
+void native_gdn_beta_and_gate(float* beta, const float* alpha, const float* dt,
+                              const float* ssm_a, float* gate, int64_t heads, void* stream) {
+    const unsigned blocks = count_grid(heads, kGdnGateThreads, stream);
+    const size_t bytes = span_bytes(heads, sizeof(float));
+    const Span b{beta, bytes}, g{gate, bytes};
+    valid(b); valid(g); disjoint(b, g);
+    for (auto input : {Span{alpha, bytes}, Span{dt, bytes}, Span{ssm_a, bytes}}) {
+        valid(input); disjoint(b, input); disjoint(g, input);
+    }
+    gate_softplus<true><<<blocks, kGdnGateThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        alpha, dt, ssm_a, gate, heads, beta);
     check_launch();
 }
 void native_gdn_out_norm(const float* output, const float* z, const float* gamma,
                          float* destination, int64_t heads, int64_t cols,
                          float epsilon, void* stream) {
     norm_geometry(heads, cols, epsilon, stream);
-    const size_t bytes = size_t(heads) * S * sizeof(float);
+    const size_t bytes = span_bytes(heads, S * sizeof(float));
     const Span writable{destination, bytes};
     valid(writable);
     for (auto input : {Span{output, bytes}, Span{z, bytes}, Span{gamma, S * sizeof(float)}}) {

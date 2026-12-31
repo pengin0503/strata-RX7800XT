@@ -94,6 +94,66 @@ class ModelKernelPlan(unittest.TestCase):
             self.assertEqual(steps[0]["argv"][2:],["q4_0/q8_0"])
             self.assertFalse(merged["model_supported"])
 
+    def test_more_than_32_complete_shards_and_8_models(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            packs=[]
+            for i in range(35):
+                packs.append(file(root/f"future-{i+1:05d}-of-00035.gguf",
+                                  [(f"blk.{i}.attn_q.weight",[32,4],2,72)],
+                                  {"split.count":35,"split.no":i,"split.tensors.count":35}))
+            result=p.inventory(packs[-1])
+            self.assertEqual(len(result["shards"]),35)
+            self.assertEqual(result["dense"][0]["tensors"],35)
+            related=[file(root/f"q{i}.gguf",[(f"blk.{i}.attn_q.weight",[32,4],2,72)]) for i in range(10)]
+            merged=p.inventory_many(related)
+            self.assertEqual(len(merged["models"]),10)
+            self.assertEqual(merged["dense"][0]["tensors"],10)
+
+    def test_deduplicated_alias_is_still_watched(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            a=file(root/"a.gguf",[("blk.0.attn_q.weight",[32,4],2,72)])
+            b=file(root/"b.gguf",[("blk.1.attn_q.weight",[32,4],2,72)])
+            alias=root/"alias.gguf";alias.symlink_to(a)
+            original=p.GGUFFile
+            def parse(path,*args,**kwargs):
+                result=original(path,*args,**kwargs)
+                if Path(path)==a:
+                    alias.unlink();alias.symlink_to(b)
+                return result
+            with patch.object(p,"GGUFFile",side_effect=parse),self.assertRaisesRegex(ValueError,"joint intake"):
+                p.inventory_many([a,alias])
+
+    def test_declared_split_tensor_count_and_architecture_are_consistent(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            a=root/"pack-00001-of-00002.gguf";b=root/"pack-00002-of-00002.gguf"
+            file(a,[("blk.0.attn_q.weight",[32,4],2,72)],{"split.count":2,"split.no":0,"split.tensors.count":2})
+            file(b,[("blk.1.attn_q.weight",[32,4],2,72)],{"split.count":2,"split.no":1,"split.tensors.count":3})
+            with self.assertRaisesRegex(ValueError,"tensor count"):p.inventory(a)
+            file(b,[("blk.1.attn_q.weight",[32,4],2,72)],{"split.count":2,"split.no":1,"split.tensors.count":2})
+            self.assertEqual(p.inventory(a)["dense"][0]["tensors"],2)
+
+    def test_both_preflight_does_not_run_one_backend_if_other_has_no_fixture(self):
+        from unittest.mock import patch
+        from io import StringIO
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);target=file(root/"model.gguf",[("blk.0.attn_q.weight",[32,4],2,72)])
+            hip=root/"hip";cuda=root/"cuda";hip.mkdir();cuda.mkdir()
+            def prepare(local,build,backend,args):
+                local.update(fixture_commands=[],status="NO_POSITIVE_CONFIGURED_FIXTURE" if backend=="cuda" else "READY")
+                return backend=="hip"
+            with patch.object(p,"verify_no_swap",return_value={"pswpin":0,"pswpout":0}), \
+                 patch.object(p,"verify_fixture_devices",return_value=("AMD","NV")), \
+                 patch.object(p,"validate_backend"),patch.object(p,"prepare_backend_plan",side_effect=prepare), \
+                 patch.object(p,"run_backend_plan",side_effect=AssertionError("cannot start partial pair")),redirect_stdout(StringIO()):
+                rc=p.main([str(target),"--backend","both","--hip-build-dir",str(hip),"--cuda-build-dir",str(cuda),
+                           "--execute","--amd-uuid","AMD","--nvidia-uuid","NV"])
+            self.assertEqual(rc,1)
+
     def test_build_targets_from_unbuilt_fixture_catalog_ignores_refusal(self):
         data={"dense":[{"selector_available":True}],
               "experts":[{"gate_up":"Q6_K","down":"Q8_0"},{"gate_up":"Q4_K","down":"Q8_0"}]}

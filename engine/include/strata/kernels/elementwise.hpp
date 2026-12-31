@@ -184,7 +184,7 @@ struct MappedGrid {
     }
 };
 
-/// Up to 8 copies from mapped host memory in one launch: `words` 4-byte words each (16 bytes a load where both
+/// Up to 8 copies from mapped host memory per launch (longer lists use ordered packets): `words` 4-byte words each (16 bytes a load where both
 /// ends are 16-byte aligned and the count a multiple of 4).  Graph-capturable.
 struct MappedCopy {
     void* dst = nullptr;

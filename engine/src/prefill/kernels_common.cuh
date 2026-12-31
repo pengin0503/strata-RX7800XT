@@ -178,4 +178,8 @@ void check(const char* what) {
         strata::core::exit_device_error(name, cudaGetErrorString(e));
     }
 }
-unsigned blocks_for(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t); }
+unsigned blocks_for(int64_t n, int t = 256) {
+    const unsigned blocks = strata::kernels::element_grid(n, t);
+    if (!blocks) strata::core::exit_device_error("prefill launch", "invalid or overflowing X-grid");
+    return blocks;
+}

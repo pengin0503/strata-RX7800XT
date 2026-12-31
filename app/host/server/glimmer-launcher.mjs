@@ -414,6 +414,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
         name: custom ? 'Strata · ' + live.backend : 'Muse Glimmer 1.5-30B (Local RX 7800 XT)',
         baseUrl: targetUrl,
         protocol: 'openai-chat',
+        streamUsage:live.backend==='llama-server',
         apiKey: '',
         models: [
           {

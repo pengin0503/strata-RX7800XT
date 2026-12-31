@@ -476,6 +476,11 @@ struct StepBatch {
         capture_taps = false;
     }
 
+    void reserve(size_t n) {
+        slot_ids.reserve(n); pos.reserve(n); token_ids.reserve(n);
+        img_embed_idx.reserve(n); want_logits.reserve(n);
+    }
+
     void push(int32_t slot, int32_t position, int32_t tok, bool logits, int32_t img_idx = -1) {
         slot_ids.push_back(slot);
         pos.push_back(position);

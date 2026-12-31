@@ -45,7 +45,11 @@ public:
             return true;
         });
     }
-    ConversationBuffer(const ConversationBuffer&) = default;
+    ConversationBuffer(const ConversationBuffer& other)
+        : segments_(other.segments_),size_(other.size_) {
+        // std::vector copies need not retain unused capacity.
+        for(const auto& segment:segments_)payload_capacity_+=segment.capacity();
+    }
     ConversationBuffer& operator=(const ConversationBuffer& other) {
         if(this==&other)return *this;
         const size_t old=segments_.size(), count=other.segments_.size();
@@ -54,11 +58,20 @@ public:
         // logical bytes or offsets. Unlike copy-and-swap, reuse allocated
         // destination capacity and do not duplicate all existing K/V RAM.
         segments_.reserve(count);
-        for(size_t i=0;i<common;++i)segments_[i].reserve(other.segments_[i].size());
+        for(size_t i=0;i<common;++i) {
+            const size_t before=segments_[i].capacity();
+            segments_[i].reserve(other.segments_[i].size());
+            payload_capacity_+=segments_[i].capacity()-before;
+        }
+        const size_t old_payload=payload_capacity_;
         try {
-            for(size_t i=old;i<count;++i)segments_.push_back(other.segments_[i]);
+            for(size_t i=old;i<count;++i) {
+                segments_.push_back(other.segments_[i]);
+                payload_capacity_+=segments_.back().capacity();
+            }
         } catch (...) {
             segments_.resize(old);
+            payload_capacity_=old_payload;
             throw;
         }
         for(size_t i=0;i<common;++i) {
@@ -67,16 +80,19 @@ public:
             if(!src.empty())std::memcpy(dst.data(),src.data(),src.size());
             dst.begin=src.begin;
         }
+        for(size_t i=count;i<old;++i)payload_capacity_-=segments_[i].capacity();
         segments_.resize(count);
         size_=other.size_;
         return *this;
     }
     ConversationBuffer(ConversationBuffer&& other) noexcept
-        : segments_(std::move(other.segments_)), size_(std::exchange(other.size_, 0)) {}
+        : segments_(std::move(other.segments_)), size_(std::exchange(other.size_, 0)),
+          payload_capacity_(std::exchange(other.payload_capacity_,0)) {}
     ConversationBuffer& operator=(ConversationBuffer&& other) noexcept {
         if (this == &other) return *this;
         segments_ = std::move(other.segments_);
         size_ = std::exchange(other.size_, 0);
+        payload_capacity_=std::exchange(other.payload_capacity_,0);
         return *this;
     }
 
@@ -86,10 +102,7 @@ public:
     size_t bytes() const {
         if (segments_.capacity() > SIZE_MAX / sizeof(Segment)) return SIZE_MAX;
         size_t n = segments_.capacity() * sizeof(Segment);
-        for (const auto& segment : segments_) {
-            if (!add(n, segment.capacity())) return SIZE_MAX;
-        }
-        return n;
+        return add(n,payload_capacity_)?n:SIZE_MAX;
     }
     // Includes the old directory while reserve allocates its replacement.
     // Saturation makes an overflowing estimate fail admission before resize.
@@ -122,6 +135,7 @@ public:
             if (need > segments_.capacity()) segments_.reserve(directory_capacity_for(need));
             const size_t old=segments_.size();
             size_t planned=size_+extend;
+            size_t added=0;
             // Grow into new allocations before publishing the extension
             // of the existing last segment or logical size. On OOM, restore
             // the old image exactly (directory spare capacity may remain).
@@ -134,6 +148,7 @@ public:
                     segment.reserve(segment_capacity(count,previous,growing,held));
                     if(value)segment.resize(count,*value);
                     else segment.resize(count);
+                    added+=segment.capacity();
                     segments_.push_back(std::move(segment));
                     planned+=count;
                     progress_beat();
@@ -147,10 +162,12 @@ public:
                 if(value)last.resize(last.size()+extend,*value);
                 else last.resize(last.size()+extend);
             }
+            payload_capacity_+=added;
             size_=planned;
         } else {
             while (!segments_.empty() && size_ - segments_.back().size() >= n) {
                 size_ -= segments_.back().size();
+                payload_capacity_-=segments_.back().capacity();
                 segments_.pop_back();
             }
             if (size_ > n) segments_.back().resize(segments_.back().size() - (size_ - n));
@@ -184,6 +201,7 @@ public:
         });
     }
     bool operator==(const ConversationBuffer& other) const {
+        if(this==&other)return true;
         if (size_ != other.size_) return false;
         size_t a = 0, b = 0, x = 0, y = 0;
         while (a < segments_.size() && b < other.segments_.size()) {
@@ -266,6 +284,7 @@ private:
     }
     std::vector<Segment> segments_;
     size_t size_ = 0;
+    size_t payload_capacity_=0;
 };
 
 // The caller has validated non-overlapping CPU ranges and grown `parked` to
@@ -288,28 +307,27 @@ inline bool conversation_buffer_exchange(ConversationBuffer& parked, uint8_t* ac
         }
     };
     const size_t common = std::min(active_bytes, parked_bytes);
-    for (size_t at = 0; at < common;) {
-        const size_t n = std::min(block_bytes, common - at);
-        copy(scratch, active + at, n);
-        if (!parked.visit(at, n, [&](uint8_t* p, size_t count, size_t pos) {
-                written = true;
-                copy(active + pos, p, count);
-                copy(p, scratch + (pos - at), count);
-                return true;
-            })) return false;
-        at += n;
-    }
-    const size_t end = std::max(active_bytes, parked_bytes);
-    for (size_t at = common; at < end;) {
-        const size_t n = std::min(block_bytes, end - at);
-        if (!parked.visit(at, n, [&](uint8_t* p, size_t count, size_t pos) {
-                written = true;
-                if (active_bytes > parked_bytes) copy(p, active + pos, count);
-                else copy(active + pos, p, count);
-                return true;
-            })) return false;
-        at += n;
-    }
+    // Walk the segmented directory only once. Each independent segment
+    // reuses the same bounded scratch; no binary seek per small block.
+    if(!parked.visit(0,common,[&](uint8_t* p,size_t n,size_t pos) {
+        for(size_t at=0;at<n;) {
+            const size_t take=std::min(block_bytes,n-at);
+            copy(scratch,active+pos+at,take);
+            written=true;
+            copy(active+pos+at,p+at,take);
+            copy(p+at,scratch,take);
+            at+=take;
+        }
+        return true;
+    }))return false;
+    const size_t end=std::max(active_bytes,parked_bytes);
+    // The disjoint tail needs no exchange scratch or per-block seek.
+    if(!parked.visit(common,end-common,[&](uint8_t* p,size_t n,size_t pos) {
+        written=true;
+        if(active_bytes>parked_bytes)copy(p,active+pos,n);
+        else copy(active+pos,p,n);
+        return true;
+    }))return false;
     return true;
 }
 

@@ -193,6 +193,8 @@ if(STRATA_BUILD_TESTS)
   add_executable(ink_serve_spans_test tests/test_serve_spans.cpp)
   target_include_directories(ink_serve_spans_test PRIVATE ${_ink_engine_root}/include)
   add_test(NAME ink_serve_spans_test COMMAND ink_serve_spans_test)
+  add_executable(ink_schedule_test tests/test_schedule.cpp)
+  add_test(NAME ink_schedule_test COMMAND ink_schedule_test)
 endif()
 
 # Optional GPU backend plug-ins (automatically wired when backend lane lands its subfolder!)

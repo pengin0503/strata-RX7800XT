@@ -1,7 +1,7 @@
 /** Preserve native protocol events and tool payloads; the gateway owns identity and cancellation. */
 import { once } from 'node:events';
 import { cancelOnAbort } from './stream-abort.mjs';
-import { looksLikeStrataModelId, sameModelName, notLoadedMessage } from './model-ids.mjs';
+import { looksLikeStrataModelId, matchesLoadedInstance, notLoadedMessage } from './model-ids.mjs';
 
 const MAX_INSPECT_LINE = 2 * 1024 * 1024;
 
@@ -41,8 +41,8 @@ export async function nativeGateway({req,res,path,body,control,serving,fetcher=f
      try {
        ready = control.readyInstances?.() ?? control.state?.().instances?.filter(i => i.status === 'ready') ?? [];
      } catch {}
-     const matches = ready.filter(i => [i.apiModelId, ...(i.aliases ?? [])].some(n => sameModelName(asked, n)));
-     if (matches.length > 1) return refuse('This alias matches more than one instance. Choose its exact model ID.');
+     const matches = ready.filter(i => matchesLoadedInstance(asked, i));
+     if (matches.length > 1) return refuse(`This alias matches more than one instance. Choose an exact model ID: ${matches.map(i => i.apiModelId).join(', ')}.`);
      if (!matches.length) return refuse(notLoadedMessage(asked, ready.map(i => i.apiModelId)), 404);
      try { instance = control.resolveInstance(matches[0].id); }
      catch (e) { return refuse(unknownModelMessage(e, asked, control)); }
